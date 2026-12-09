@@ -108,6 +108,9 @@ static int pvrsgx_runtime_suspend(struct device *dev)
 {
 	struct pvrsgx_device *sdev = dev_get_drvdata(dev);
 
+	/* None while a device is only being identified (pvrsgx_of.c). */
+	if (!sdev)
+		return 0;
 	/* Forbidden in pvrsgx_power_init(); allowed by hand, a stop would gate the island. */
 	if (island_always_on(sdev))
 		return -EBUSY;
@@ -129,6 +132,8 @@ static int pvrsgx_runtime_resume(struct device *dev)
 {
 	struct pvrsgx_device *sdev = dev_get_drvdata(dev);
 
+	if (!sdev)
+		return 0;
 	/* A failed start loses the device: run_job then fails every job with -EIO. */
 	mutex_lock(&sdev->reset_lock);
 	if (!sdev->lost && pvrsgx_fw_start(sdev)) {

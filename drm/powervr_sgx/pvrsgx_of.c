@@ -7,8 +7,15 @@
  * domain of its own: its ti-sysc parent module enables both, and applies the
  * SGX interrupt quirk, when the GPU device is runtime-resumed. Every register
  * access happens with the parent held awake.
+ *
+ * On the Allwinner A31 the GPU node has its own clocks, reset and power
+ * domain. Its SGX544MP2 is not a core this driver can run: it is powered,
+ * identified and refused (docs/porting/cores/sgx544-a31.md).
  */
 
+#include <linux/bitfield.h>
+#include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -16,6 +23,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
+#include <linux/reset.h>
 #include <linux/sizes.h>
 
 #include "pvrsgx_device.h"
@@ -50,7 +58,93 @@ static void probe_heaps(struct pvrsgx_device *sdev)
 	dev_warn(sdev->base.dev, "probe: kernel data heap at 0x%08x\n", probe_kdata_base);
 }
 
-static int pvrsgx_of_probe(struct platform_device *pdev)
+struct pvrsgx_of_soc {
+	unsigned int core;
+	int (*probe)(struct platform_device *pdev, const struct pvrsgx_of_soc *soc);
+};
+
+/*
+ * SGX544MP2 registers, from docs/porting/cores/sgx544-a31.md: the per-core ID
+ * registers sit at the SGX544's offsets, the master registers from 0x4000.
+ */
+#define SGX544_CR_CORE_ID			0x0020
+#define SGX544_CR_CORE_REVISION			0x0024
+#define SGX544_CR_MASTER_CORE_ID		0x4010
+#define   SGX544_CR_MASTER_CORE_ID_CORES	GENMASK(11, 8)
+#define SGX544_CR_MASTER_CORE_REVISION		0x4014
+
+/* The DDK's wait between clearing the R_PRCM GPU gate and the reset. */
+#define SUN6I_GPU_POWER_UP_US			2000
+
+/* In the order the A31's DDK enables them; disabled in reverse. */
+static const char * const sun6i_gpu_clks[] = { "hyd", "core", "sys", "mem" };
+#define SUN6I_GPU_CLK_CORE			1
+
+static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
+				 const struct pvrsgx_of_soc *soc)
+{
+	struct clk_bulk_data clks[ARRAY_SIZE(sun6i_gpu_clks)];
+	struct device *dev = &pdev->dev;
+	struct reset_control *rst;
+	struct resource *res;
+	void __iomem *regs;
+	unsigned int i;
+	u32 id, rev;
+	int err;
+
+	regs = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+	if (IS_ERR(regs))
+		return PTR_ERR(regs);
+	if (resource_size(res) < SGX544_CR_MASTER_CORE_REVISION + 4)
+		return -ENODEV;
+
+	for (i = 0; i < ARRAY_SIZE(clks); i++)
+		clks[i].id = sun6i_gpu_clks[i];
+	err = devm_clk_bulk_get(dev, ARRAY_SIZE(clks), clks);
+	if (err)
+		return dev_err_probe(dev, err, "getting the clocks\n");
+	rst = devm_reset_control_get_exclusive(dev, NULL);
+	if (IS_ERR(rst))
+		return dev_err_probe(dev, PTR_ERR(rst), "getting the reset\n");
+
+	/* The power domain: runtime resume clears the R_PRCM GPU gate. */
+	err = devm_pm_runtime_enable(dev);
+	if (err)
+		return err;
+	err = pm_runtime_resume_and_get(dev);
+	if (err)
+		return dev_err_probe(dev, err, "powering the GPU domain\n");
+	fsleep(SUN6I_GPU_POWER_UP_US);
+
+	err = reset_control_deassert(rst);
+	if (err)
+		goto out_power;
+	err = clk_bulk_prepare_enable(ARRAY_SIZE(clks), clks);
+	if (err)
+		goto out_reset;
+
+	/* Safe before any reset sequence; logged first, should the master reads hang. */
+	id = readl(regs + SGX544_CR_CORE_ID);
+	rev = readl(regs + SGX544_CR_CORE_REVISION);
+	dev_info(dev, "SGX core id 0x%08x revision 0x%08x (SGX%u, %lu MHz)\n",
+		 id, rev, soc->core, clk_get_rate(clks[SUN6I_GPU_CLK_CORE].clk) / 1000000);
+	id = readl(regs + SGX544_CR_MASTER_CORE_ID);
+	rev = readl(regs + SGX544_CR_MASTER_CORE_REVISION);
+	dev_info(dev, "SGX master core id 0x%08x revision 0x%08x (%lu cores)\n",
+		 id, rev, FIELD_GET(SGX544_CR_MASTER_CORE_ID_CORES, id));
+	dev_info(dev, "this driver can't run an SGX%u yet; not touching it further\n",
+		 soc->core);
+
+	clk_bulk_disable_unprepare(ARRAY_SIZE(clks), clks);
+out_reset:
+	reset_control_assert(rst);
+out_power:
+	pm_runtime_put_sync(dev);
+	return err ?: -ENODEV;
+}
+
+static int pvrsgx_of_probe_ti(struct platform_device *pdev,
+			      const struct pvrsgx_of_soc *soc)
 {
 	struct device *dev = &pdev->dev;
 	struct pvrsgx_device *sdev;
@@ -83,7 +177,7 @@ static int pvrsgx_of_probe(struct platform_device *pdev)
 	sdev = pvrsgx_alloc(dev);
 	if (IS_ERR(sdev))
 		return PTR_ERR(sdev);
-	sdev->family = pvrsgx_core_family_get((uintptr_t)device_get_match_data(dev));
+	sdev->family = pvrsgx_core_family_get(soc->core);
 	if (sdev->family)
 		probe_heaps(sdev);
 	sdev->irq = irq;
@@ -104,6 +198,13 @@ static int pvrsgx_of_probe(struct platform_device *pdev)
 	return err;
 }
 
+static int pvrsgx_of_probe(struct platform_device *pdev)
+{
+	const struct pvrsgx_of_soc *soc = device_get_match_data(&pdev->dev);
+
+	return soc->probe(pdev, soc);
+}
+
 static void pvrsgx_of_remove(struct platform_device *pdev)
 {
 	pvrsgx_remove_common(platform_get_drvdata(pdev));
@@ -114,8 +215,20 @@ static void pvrsgx_of_shutdown(struct platform_device *pdev)
 	pvrsgx_shutdown_common(platform_get_drvdata(pdev));
 }
 
+/* The GPU node sits in a ti-sysc module, which clocks and powers it. */
+static const struct pvrsgx_of_soc pvrsgx_of_ti_sgx530 = {
+	.core = 530,
+	.probe = pvrsgx_of_probe_ti,
+};
+
+static const struct pvrsgx_of_soc pvrsgx_of_sun6i_a31 = {
+	.core = 544,
+	.probe = pvrsgx_of_probe_sun6i,
+};
+
 static const struct of_device_id pvrsgx_of_ids[] = {
-	{ .compatible = "img,powervr-sgx530", .data = (void *)530 },
+	{ .compatible = "allwinner,sun6i-a31-gpu", .data = &pvrsgx_of_sun6i_a31 },
+	{ .compatible = "img,powervr-sgx530", .data = &pvrsgx_of_ti_sgx530 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, pvrsgx_of_ids);

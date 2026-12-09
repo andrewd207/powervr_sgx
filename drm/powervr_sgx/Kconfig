@@ -3,7 +3,7 @@
 
 config DRM_POWERVR_SGX
 	tristate "PowerVR SGX5xx (SGX545: Intel CE5300, Cedarview, Clover Trail)"
-	depends on DRM && PCI && MMU && PAGE_SIZE_4KB && (X86 || ARM || COMPILE_TEST)
+	depends on DRM && (PCI || OF) && MMU && PAGE_SIZE_4KB && (X86 || ARM || COMPILE_TEST)
 	select DRM_EXEC
 	select DRM_GEM_SHMEM_HELPER
 	select DRM_GPUVM
@@ -45,7 +45,7 @@ config DRM_POWERVR_SGX_GMA500
 	  Say Y if this kernel runs on a Cedarview machine.
 
 config DRM_POWERVR_SGX_OF
-	bool "SGX on device tree SoCs (TI OMAP3630 SGX530)"
+	bool "SGX on device tree SoCs (TI OMAP3630 SGX530, Allwinner A31)"
 	depends on DRM_POWERVR_SGX && OF
 	help
 	  Bind to an SGX described by the img,powervr-sgx device tree
@@ -54,6 +54,10 @@ config DRM_POWERVR_SGX_OF
 	  clients aren't isolated from the firmware or from each other, so
 	  the driver runs it only with powervr_sgx.allow_unisolated=1, for
 	  bring-up. Dma-buf import isn't supported on ARM yet.
+
+	  On the Allwinner A31 it only powers the SGX544MP2 up, logs its core
+	  ID and revision, powers it down and refuses it: the driver can't
+	  run that core yet.
 
 	  Say N unless this kernel is for such an SoC.
 

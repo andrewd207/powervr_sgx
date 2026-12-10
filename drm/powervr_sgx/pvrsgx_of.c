@@ -83,7 +83,7 @@ static const char * const sun6i_gpu_clks[] = { "hyd", "core", "sys", "mem" };
 static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
 				 const struct pvrsgx_of_soc *soc)
 {
-	struct clk_bulk_data clks[ARRAY_SIZE(sun6i_gpu_clks)];
+	struct clk_bulk_data *clks;
 	struct device *dev = &pdev->dev;
 	struct reset_control *rst;
 	struct resource *res;
@@ -98,9 +98,16 @@ static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
 	if (resource_size(res) < SGX544_CR_MASTER_CORE_REVISION + 4)
 		return -ENODEV;
 
-	for (i = 0; i < ARRAY_SIZE(clks); i++)
+	/*
+	 * devm: the bulk-put reads this array at unbind or when probe fails,
+	 * so it must outlive probe.
+	 */
+	clks = devm_kcalloc(dev, ARRAY_SIZE(sun6i_gpu_clks), sizeof(*clks), GFP_KERNEL);
+	if (!clks)
+		return -ENOMEM;
+	for (i = 0; i < ARRAY_SIZE(sun6i_gpu_clks); i++)
 		clks[i].id = sun6i_gpu_clks[i];
-	err = devm_clk_bulk_get(dev, ARRAY_SIZE(clks), clks);
+	err = devm_clk_bulk_get(dev, ARRAY_SIZE(sun6i_gpu_clks), clks);
 	if (err)
 		return dev_err_probe(dev, err, "getting the clocks\n");
 	rst = devm_reset_control_get_exclusive(dev, NULL);
@@ -119,7 +126,7 @@ static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
 	err = reset_control_deassert(rst);
 	if (err)
 		goto out_power;
-	err = clk_bulk_prepare_enable(ARRAY_SIZE(clks), clks);
+	err = clk_bulk_prepare_enable(ARRAY_SIZE(sun6i_gpu_clks), clks);
 	if (err)
 		goto out_reset;
 
@@ -135,7 +142,7 @@ static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
 	dev_info(dev, "this driver can't run an SGX%u yet; not touching it further\n",
 		 soc->core);
 
-	clk_bulk_disable_unprepare(ARRAY_SIZE(clks), clks);
+	clk_bulk_disable_unprepare(ARRAY_SIZE(sun6i_gpu_clks), clks);
 out_reset:
 	reset_control_assert(rst);
 out_power:

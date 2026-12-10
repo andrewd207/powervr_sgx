@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
+"""The USSE2 corpus: one-feature GLSL ES 1.00 shaders for usse2c, printed to
+stdout in the corpus format of tools/isa/corpus ("@frag name" / "@vert name"
+then the source).
+
+Inputs come from varyings (fragment) or attributes (vertex), so the work stays
+in the main program; uniform-only math moves to the secondary update program.
+Families vary one thing from a base shader (a register, a constant, an
+operator, a predicate) so a diff of two outputs names the bits it moves.
+
+  gen.py                    the u1 corpus
+  gen.py --rewrite-bases    the bases for UniFlex opcode rewrites (corpus.sh)
+  gen.py --consts           the constant family alone (corpus.sh compiles it
+                            with almost no constant SAs, so constants load
+                            from memory)"""
+
+FHEAD = ("precision highp float;\n"
+         "varying vec4 a; varying vec4 b; varying vec4 c; varying vec4 d;\n"
+         "uniform vec4 u; uniform vec4 v; uniform vec4 ua[16]; uniform int n;\n"
+         "uniform sampler2D s;\n")
+VHEAD = ("attribute vec4 p; attribute vec4 q; attribute vec4 r; attribute vec4 t;\n"
+         "uniform vec4 k; uniform vec4 ka[16]; uniform int n;\n"
+         "varying vec4 o0; varying vec4 o1;\n")
+
+
+def frag(name, body, decl="", prec="highp"):
+    head = FHEAD.replace("highp", prec, 1)
+    return f"@frag {name}\n{head}{decl}void main() {{ {body} }}\n"
+
+
+def vert(name, body, decl=""):
+    return f"@vert {name}\n{VHEAD}{decl}void main() {{ {body} }}\n"
+
+
+def fl(x):
+    s = repr(float(x))
+    return s if "e" not in s else f"{x:.10f}"
+
+
+def moves():
+    out = []
+    # register numbers: which varying / which output
+    for i, v in enumerate("abcd"):
+        out.append(frag(f"mv_{v}", f"gl_FragColor = {v};"))
+    for i, v in enumerate("pqrt"):
+        out.append(vert(f"vmv_{v}", f"gl_Position = {v};"))
+    out.append(vert("vmv_o0", "gl_Position = p; o0 = q;"))
+    out.append(vert("vmv_o1", "gl_Position = p; o1 = q;"))
+    out.append(vert("vmv_o01", "gl_Position = p; o0 = q; o1 = r;"))
+    # write masks and swizzles of a single move
+    for m in ["x", "y", "z", "w", "xy", "xyz"]:
+        out.append(vert(f"vwm_{m}", f"gl_Position = vec4(0.0); gl_Position.{m} = q.{m};"))
+    for sw in ["yzwx", "xxxx", "wzyx", "wwww"]:
+        out.append(vert(f"vsw_{sw}", f"gl_Position = p.{sw};"))
+    return out
+
+
+def consts():
+    out = []
+    # immediate loads: a constant the hardware constant table lacks
+    for nm, x in [("1", 1.0), ("2", 2.0), ("3_25", 3.25), ("m7_5", -7.5), ("100", 100.0),
+                  ("0_1", 0.1), ("1e6", 1e6), ("pi", 3.14159265)]:
+        out.append(vert(f"vk_{nm}", f"gl_Position = vec4({fl(x)});"))
+        out.append(vert(f"vkx_{nm}", f"gl_Position = vec4(p.xyz, {fl(x)});"))
+        out.append(vert(f"vkm_{nm}", f"gl_Position = p * {fl(x)};"))
+    for nm, x in [("3_25", 3.25), ("0_1", 0.1), ("5", 5.0)]:
+        out.append(frag(f"fk_{nm}", f"gl_FragColor = a + vec4({fl(x)});"))
+    out.append(vert("vk_mix", "gl_Position = vec4(1.0, 2.0, 3.0, 4.0);"))
+    out.append(vert("vk_odd", "gl_Position = vec4(3.25, -7.5, 100.0, 0.125);"))
+    out.append(vert("vk_zero", "gl_Position = vec4(0.0);"))
+    return out
+
+
+def alu():
+    out = []
+    ops = {"add": "p + q", "sub": "p - q", "mul": "p * q", "mad": "p * q + r",
+           "min": "min(p, q)", "max": "max(p, q)", "dp3": "vec4(dot(p.xyz, q.xyz))",
+           "dp4": "vec4(dot(p, q))", "neg": "-p", "abs": "abs(p)", "rcp": "1.0 / p",
+           "rsq": "inversesqrt(p)", "sqrt": "sqrt(p)", "exp2": "exp2(p)", "log2": "log2(p)",
+           "floor": "floor(p)", "fract": "fract(p)", "sign": "sign(p)", "step": "step(p, q)",
+           "addx": "vec4(p.x + q.x)", "mulx": "vec4(p.x * q.x)", "madx": "vec4(p.x * q.x + r.x)",
+           "addk": "p + k", "mulk": "p * k"}
+    for nm, e in ops.items():
+        out.append(vert(f"v_{nm}", f"gl_Position = {e};"))
+    fops = {"add": "a + b", "mul": "a * b", "mad": "a * b + c", "addx": "vec4(a.x + b.x)",
+            "mulu": "a * u"}
+    for nm, e in fops.items():
+        for pr in ["highp", "mediump", "lowp"]:
+            out.append(frag(f"f_{nm}_{pr[0]}", f"gl_FragColor = {e};", prec=pr))
+    return out
+
+
+def integer():
+    out = []
+    # GLSL ES 1.00 int: does the compiler use integer instructions at all?
+    ex = {"i2f": "float(int(p.x))", "iadd": "float(int(p.x) + int(q.x))",
+          "imul": "float(int(p.x) * int(q.x))", "idiv": "float(int(p.x) / int(q.x))",
+          "iadd3": "float(int(p.x) + 3)", "imul4": "float(int(p.x) * 4)",
+          "idiv4": "float(int(p.x) / 4)", "ineg": "float(-int(p.x))",
+          "iadd_n": "float(int(p.x) + n)", "ilt": "float(int(p.x) < int(q.x))",
+          "ieq": "float(int(p.x) == int(q.x))", "bnot": "float(!(p.x < q.x))",
+          "band": "float(p.x < q.x && p.y < q.y)", "bor": "float(p.x < q.x || p.y < q.y)",
+          "bxor": "float(p.x < q.x ^^ p.y < q.y)"}
+    for nm, e in ex.items():
+        out.append(vert(f"vi_{nm}", f"gl_Position = vec4({e});"))
+    return out
+
+
+def flow():
+    out = []
+    # compare and select, compare and branch, loops, discard
+    cmps = {"gt": ">", "ge": ">=", "lt": "<", "le": "<=", "eq": "==", "ne": "!="}
+    for nm, op in cmps.items():
+        out.append(vert(f"vsel_{nm}", f"gl_Position = p.x {op} q.x ? r : t;"))
+    out.append(vert("vif", "vec4 x = p; if (p.x > q.x) x = r * t + q; gl_Position = x;"))
+    out.append(vert("vif_else", "vec4 x; if (p.x > q.x) x = r * t + q; else x = q * r + t; "
+                    "gl_Position = x;"))
+    out.append(vert("vif_big", "vec4 x = p; if (p.x > q.x) { x = r * t + q; x = x * x + r; "
+                    "x = x * t + p; x = x * q + r; x = sqrt(x); } gl_Position = x;"))
+    out.append(vert("vloop_n", "vec4 x = vec4(0.0); for (int i = 0; i < 64; i++) { "
+                    "if (i >= n) break; x += p * q; } gl_Position = x;"))
+    out.append(vert("vloop_f", "vec4 x = p; for (int i = 0; i < 32; i++) { "
+                    "if (x.x > q.x) break; x = x * r + t; } gl_Position = x;"))
+    out.append(vert("vloop_k", "vec4 x = p; for (int i = 0; i < 4; i++) x = x * q + r; "
+                    "gl_Position = x;"))
+    out.append(frag("fdisc", "if (a.x > b.x) discard; gl_FragColor = c;"))
+    out.append(frag("fdisc_lt", "if (a.x < b.x) discard; gl_FragColor = c;"))
+    out.append(frag("fif", "vec4 x = a; if (a.x > b.x) x = c * d + b; gl_FragColor = x;"))
+    out.append(frag("floop_n", "vec4 x = vec4(0.0); for (int i = 0; i < 64; i++) { "
+                    "if (i >= n) break; x += a * b; } gl_FragColor = x;"))
+    return out
+
+
+def memory():
+    out = []
+    # dynamically indexed uniforms (loads) and temporaries (loads and stores)
+    out.append(vert("vld_ka", "gl_Position = p * ka[int(q.x)];"))
+    out.append(vert("vld_ka1", "gl_Position = p * ka[int(q.x) + 1];"))
+    out.append(vert("vld_kan", "gl_Position = p * ka[n];"))
+    out.append(frag("fld_ua", "gl_FragColor = a * ua[int(b.x)];"))
+    tmp = "vec4 m[4]; m[0] = p; m[1] = q; m[2] = r; m[3] = t; "
+    out.append(vert("vst_tmp", tmp + "m[int(q.x)] = r * t; gl_Position = m[0] + m[1] + m[2] + m[3];"))
+    out.append(vert("vld_tmp", tmp + "gl_Position = m[int(q.x)];"))
+    out.append(vert("vld_tmp1", tmp + "gl_Position = m[int(q.y)];"))
+    out.append(vert("vldst_tmp", tmp + "m[int(q.x)] = r; gl_Position = m[int(q.y)];"))
+    out.append(vert("vst_f", "float m[8]; for (int i = 0; i < 8; i++) m[i] = p.x; "
+                    "m[int(q.x)] = r.x; gl_Position = vec4(m[int(q.y)]);"))
+    # the scratch size the secondary program loads with limm grows with the
+    # array, up to every immediate bit
+    for n in [2, 4, 16, 1024, 2048, 4096, 32768, 65536, 1048576]:
+        out.append(vert(f"varr_{n}", f"vec4 m[{n}]; m[int(q.z)] = p; m[int(q.x)] = q; "
+                        "gl_Position = m[int(q.y)];"))
+    for n in [3, 5, 1001]:
+        out.append(vert(f"varrf_{n}", f"float m[{n}]; m[int(q.z)] = p.x; m[int(q.x)] = q.x; "
+                        "gl_Position = vec4(m[int(q.y)]);"))
+    out.append(frag("fst_tmp", "vec4 m[4]; m[0] = a; m[1] = b; m[2] = c; m[3] = d; "
+                    "m[int(a.x)] = c * d; gl_FragColor = m[int(b.x)];"))
+    return out
+
+
+def texture():
+    out = []
+    out.append(frag("ftex", "gl_FragColor = texture2D(s, a.xy);"))
+    out.append(frag("ftex_dep", "gl_FragColor = texture2D(s, a.xy * b.xy);"))
+    out.append(vert("vtex", "gl_Position = p; o0 = vec4(1.0);",
+                    decl="uniform sampler2D vs;\n").replace("vec4(1.0)", "texture2DLod(vs, q.xy, 0.0)"))
+    return out
+
+
+def rewrite_bases():
+    """Bases for UniFlex opcode rewrites (usse2c -u 0:OP): each has one
+    UniFlex ADD (opcode 0), with operands of different kinds and widths."""
+    out = []
+    out.append(vert("rb_vec4", "gl_Position = p + q;"))
+    out.append(vert("rb_x", "gl_Position = vec4(p.x + q.x);"))
+    out.append(vert("rb_xy", "gl_Position = vec4(p.xy + q.xy, 0.0, 1.0);"))
+    out.append(vert("rb_xyz", "gl_Position = vec4(p.xyz + q.xyz, 1.0);"))
+    out.append(vert("rb_k", "gl_Position = p + k;"))
+    out.append(vert("rb_kx", "gl_Position = vec4(p.x + k.x);"))
+    out.append(vert("rb_o0", "gl_Position = p; o0 = q + r;"))
+    out.append(vert("rb_rq", "gl_Position = vec4(r.x + q.y);"))
+    out.append(frag("rb_frag", "gl_FragColor = a + b;"))
+    out.append(frag("rb_fragx", "gl_FragColor = vec4(a.x + b.x);"))
+    return out
+
+
+def main():
+    import sys
+    fams = (moves, consts, alu, integer, flow, memory, texture)
+    if sys.argv[1:] == ["--rewrite-bases"]:
+        fams = (rewrite_bases,)
+    elif sys.argv[1:] == ["--consts"]:
+        fams = (consts,)
+    out = []
+    for fam in fams:
+        out += fam()
+    print("".join(out), end="")
+
+
+if __name__ == "__main__":
+    main()

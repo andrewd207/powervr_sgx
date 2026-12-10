@@ -1,0 +1,319 @@
+# USSE2 (SGX544 rev 115): the instruction set, first facts
+
+**Status: spec side, 2026-12-10. Nothing here has run on the GPU.** This is stage 3 of
+the [SGX544 plan](sgx544-a31-plan.md): what the stock SGX544 shader compiler emits,
+read word by word, with the microkernel's subset first (plan §1.5: end of program, `limm`,
+integer and/or/shift/add, test and branch, load and store with their fences). The
+SGX545's instruction set, USSE1, is [ISA.md](../../ISA.md); this page uses its bit names
+(`l<n>`/`h<n>`: bit n of the low or high 32-bit word, the low word stored first), its
+operand slots and its text notation, and says where USSE2 departs from it.
+
+## Where the words come from
+
+[tools/usse2](../../../tools/usse2/README.md) runs the A31's own compiler (SGX544 rev 115,
+DDK 1.9@2291151: `libglslcompiler.so` and `libusc.so` from the tablet's Android) on a PC
+under `qemu-arm`, offline, and records the finished programs libusc returns
+(`PVRUniFlexCompileToHw`: main and secondary update programs, branches resolved). The
+compiler is a black box: words come out, nothing of its code is read.
+
+The corpus (`tools/usse2/corpus.sh`; words kept outside the repository):
+
+| set | what | shaders |
+|---|---|---|
+| c1, c2, c3 | the SGX545 corpora, `tools/isa/corpus` | 107, 261, 182 |
+| u1 | `tools/usse2/gen.py`: moves, constants, float ops, GLSL ints, compares, branches and loops, discard, indexed uniforms, temporary arrays from 2 to 1048576 elements, textures | 146 |
+| k_mem | u1's constants with only two constant SAs left (`usse2c -x 0x24:0x1f4`), so they load from memory | 30 |
+| r_and .. r_xor | ten one-ADD shaders whose UniFlex ADD is rewritten to AND, OR, XOR, NOT, SHL, SHR, ASR (`usse2c -u`) before libusc compiles it | 7 × 10 |
+
+1612 programs, 3997 words, 1591 distinct.
+
+### Tags
+
+- **corpus**: the compiler's words for a one-feature shader, and what changes between
+  two shaders that differ in one thing.
+- **rewrite**: the compiler's words for a UniFlex program usse2c edited, an input GLSL
+  ES 1.00 can't express (bitwise ops). libusc names its UniFlex opcodes itself
+  (`usse2c -l`), so which operation was asked for is known.
+- **usse1-fit**: the field is where ISA.md puts it on the SGX545, and every USSE2 word of
+  the class decodes with the SGX545 tables (`sgx-disasm`, `tools/usse2/classes.py`) with
+  no unexplained bit and with operands that fit the shader (the right registers, counts
+  and constants). Strong for a field's position; its meaning is the SGX545's until a
+  hardware test says otherwise.
+- **unconfirmed**, **guess**: as in ISA.md.
+- No fact on this page is **hardware** yet. Stage 4 of the plan (one EDM program that
+  stores one word) is the first test that can make any of them so.
+
+In CLEANROOM.md's terms corpus, rewrite and usse1-fit are all `oracle`.
+
+## The word and the classes
+
+64 bits, low word first; the class is h27-31 (**corpus**: every special-class and memory
+word in the corpus has the SGX545's class there, and the classes split cleanly by what
+they do). Per class (`classes.py`; "decodes" = the SGX545 tables explain every bit):
+
+| class | USSE1 (SGX545) | seen on USSE2 | distinct words, decodes | layout |
+|---|---|---|---|---|
+| 0x00-0x05 | fmad, scalar functions, dot products, min/max, derivatives, moves | float math (ALU tests of `p + q`, `1.0 / p`, `dot()` ...) | 0x01: 300, 0; 0x02: 105, 8; the others partly | **differs** (most words don't decode; those that do make no sense for their shader, e.g. `|pa0|` on an unsigned input) |
+| 0x06 | fmad16 | 192 words | 192, 192 | unknown (decodes, meaning not checked) |
+| 0x07 | efo | vector moves and selects: `gl_Position = p` is one word, `83000000 38801521`, for four components | 123, 123 | **differs** (decodes only by accident) |
+| 0x08 | pck | conversions, swizzled moves, the fragment color pack | 174, 174 | unknown |
+| 0x09, 0x0f | test, testmask | compares | 90, 90; 52, 52 | usse1-fit (below) |
+| 0x0a-0x0d | and/or, xor, shl/rol, shr/asr | bitwise; `or d, s, #0` as the compiler's scalar move | 117, 117 | usse1-fit, one difference (below) |
+| 0x10-0x12, 0x18, 0x19 | sop2, sop3, sopwm, dot3/4, fpma | lowp (C10) math | 38, 38 | unknown |
+| 0x14, 0x15, 0x1a | ima16, imae, ima32 | index and address arithmetic | 5, 5; 98, 98; 4, 4 | usse1-fit (below) |
+| 0x1c | smp | dependent texture reads | 20, 20 | unknown (not needed by the microkernel) |
+| 0x1d, 0x1e | ld, st | uniform arrays, temporary arrays, constants in memory | 24, 24; 82, 82 | usse1-fit, one difference (below) |
+| 0x1f | special | nop, br, lapc, limm, wdf, smlsi | 62, 53 | usse1-fit, one difference (below) |
+
+So far USSE2 looks like USSE1 with the float and vector classes (0x00-0x08) re-encoded,
+and the integer, bitwise, test, memory and special classes kept. Every form the
+microkernel needs lies in the kept classes. Its encodings below are the SGX545's, with
+the differences each section names; the open microkernel's instruction text may then
+carry over largely unchanged, but **no field below is confirmed on the SGX544 until
+stage 4 runs it**.
+
+## The microkernel's subset
+
+### End of program: unknown
+
+The compiler never sets an end flag: no bit is set in every last instruction and clear in
+the others, over all 1612 programs (**corpus**), and the sweep of libusc's parameter flags
+didn't produce one either. On the SGX545 the driver's finalizer adds it (ISA.md, "The USP
+container", flags B 2), and the stock GLES2 driver here does the same work in its own
+code (it links the USP patcher), which this harness doesn't run.
+
+The SGX545 puts end at **h18** in `nop`, `limm`, the bitwise classes, `pck`, `emit` and
+`phas` (ISA.md). USSE2 keeps those classes' other fields, so h18 is the first candidate
+(**guess**). In the corpus no `nop`, `limm`, `br`, `wdf` or bitwise word sets h18; the
+only special-class words with it are `smlsi`, where the SGX545 has nosched there too
+(**corpus**). So `nop` with h18 set (`00000000 f8040140`, not a corpus word) is free to
+test.
+
+How to establish it: stage 4's store test, as two programs, `st` then `nop` with h18, and
+the same with h18 clear: only the first should end the task (the second runs on into
+whatever follows). A capture of the stock driver's finalized programs on the tablet
+would show it too.
+
+### nop
+
+`00000000 f8000940` (`nop [nosched]`), first word of every secondary update program (178
+uses); `00000000 f8000140` (`nop`), where a discard's feedback goes (c1 `discard`, u1
+`fdisc`). Flow-control group (h20-22 = 0), op h6-8 = 5, h11 nosched: the SGX545's words
+exactly (**usse1-fit**, **corpus**).
+
+### limm
+
+`limm dst, #imm32` in the other group (h20-22 = 2, op h24-26 = 4): destination slot
+(l21-27, bank h0-1, extension h19), immediate bits 0-20 in l0-20, 21-25 in h4-8, 26-31
+in h12-17, h23 skipinv (**usse1-fit**). Every immediate bit position is backed by a
+**corpus** word: the secondary program loads the scratch stride of a temporary array with
+`limm r124, #n`, and n grows with the array (u1 `varr_*`, `varrf_*`):
+
+| shader | word | immediate | bits |
+|---|---|---|---|
+| varrf_3 | `0f800c00 fca00000` | 3072 | l10-11 |
+| varr_1024 | `0f900000 fca00000` | 0x100000 | l20 |
+| varr_2048 | `0f800000 fca00010` | 0x200000 | h4 = bit 21 |
+| varr_4096 | `0f800000 fca00020` | 0x400000 | h5 = bit 22 |
+| varr_32768 | `0f800000 fca00100` | 0x2000000 | h8 = bit 25 |
+| varr_65536 | `0f800000 fca01000` | 0x4000000 | h12 = bit 26 |
+| varr_1048576 | `0f800000 fca10000` | 0x40000000 | h16 = bit 30 |
+
+(The stride is 1024 × the array's dwords, so bits 27-29 and 31 have no word yet; their
+place follows from the field being contiguous, **usse1-fit**.) Destinations seen: r124
+(the internal register i0's alias) and pa10-pa29 (`03400004 fca00002`, `limm pa26, #4`:
+bank 2 = pa in the destination slot) (**corpus**).
+
+### Bitwise: and, or, xor, not, shl, shr, asr
+
+From the rewrite set (**rewrite**): the operation is the one libusc was asked for, the
+words decode with the SGX545's bitwise classes (**usse1-fit**):
+
+| UniFlex op | word (vec4 `p OP q` into gl_Position) | text |
+|---|---|---|
+| AND | `a0000200 50803001` | `and o0, pa4, pa0 [rpt=4]` |
+| OR | `a0000200 50803009` | `or o0, pa4, pa0 [rpt=4]` |
+| XOR | `a0000200 58803001` | `xor o0, pa4, pa0 [rpt=4]` |
+| NOT | `a0000000 58813801` | `xor.inv o0, pa0, #0 [rpt=4]` (not = xor with ~0) |
+| SHL | `a0000004 60803001` | `shl o0, pa0, pa4 [rpt=4]` |
+| SHR | `a0000004 68803001` | `shr o0, pa0, pa4 [rpt=4]` |
+| ASR | `a0000004 68803009` | `asr o0, pa0, pa4 [rpt=4]` |
+
+- Classes and sub-op: 0x0a h3 = 0 and / 1 or, 0x0b xor, 0x0c shl, 0x0d h3 = 0 shr / 1
+  asr; h11 inv (src2 inverted). As the SGX545 (**rewrite**, **usse1-fit**). rol (0x0c h3)
+  and rlp (0x0e) weren't asked for; UniFlex has no rotate.
+- Operands: dst l21-27 + bank h0-1 (o = 1, pa = 2, r = 0: `e0000600 50810008` is
+  `or r0, sa12, #0`), src1 l7-13 + bank l30-31, src2 l0-6 + bank l28-29, sa = bank 3
+  (`rb_k`: `e0000500 50803001`, `and o0, sa10, pa0`, k in sa10). For the shifts src1 is
+  the value and src2 the count (`p << q` is `shl o0, pa0, pa4`, p in pa0, q in pa4)
+  (**rewrite**).
+- **Difference: h12-15 is a repeat count, without h21.** The SGX545 reads h12-15 as a
+  write mask unless h21 (rcnt) is set. Here h21 is never set and h12-15 = components - 1:
+  0 for `p.x OP q.x` (`50800002`), 1 for `.xy` (`50801002`), 2 for `.xyz` (`50802002`), 3
+  for a vec4 (`50803001`), each a single instruction over that many consecutive
+  registers (**rewrite**: rb_x, rb_xy, rb_xyz, rb_vec4). The compiler's own moves agree:
+  `or pa0, pa8, #0` with h12-15 = 7 copies two vec4s in c3 `fn_call` (**corpus**). The
+  text above writes it `rpt=n`; the SGX545 disassembler prints `mask=n-1`.
+- Immediate sources (#n in src2 with the SGX545's 16-bit compressed immediate and rotate
+  in h4-10) don't appear: the compiler's only immediate here is `#0` in moves and `not`.
+  Whether USSE2 keeps the SGX545's immediate compression is **unconfirmed**.
+- The compiler's scalar and vector register copies are `or d, s, #0` (0x0a, h3 = 1, src2 =
+  #0, i.e. bank 2 + extension h16): 60 of the 71 class-0x0a words (**corpus**). The
+  SGX545's `mov` (class 0x05) isn't used; class 0x05 here holds 19 words the SGX545
+  tables mostly don't decode, so `mov` is **unknown** on USSE2 and the microkernel's moves
+  can be `or #0`.
+
+### Integer add and multiply: imae, ima16, ima32
+
+No GLSL ES 1.00 integer operation reaches the integer ALU: `int` math compiles to float
+operations (u1 `vi_*`: `int(p.x) + int(q.x)` is truncations and a float add) (**corpus**),
+and UniFlex has no integer add. The compiler's address arithmetic does use them
+(**corpus**), decoding with the SGX545 layout (**usse1-fit**: dst = src0 × src1 + src2):
+
+| word | text | where |
+|---|---|---|
+| `b000480a a8820886` | `imae.sgn pa0, pa1, #16, sa10 [t2=u32]` | index × 16 bytes + the array's offset (u1 `vst_tmp`) |
+| `5346b6d1 a8c30086` | `imae pa26, pa26, g45, g17 [nosched t2=u32]` | secondary program: scratch base from the instance (u1 `vld_tmp`; g17 is the per-instance stride on the SGX545 too) |
+| `a01f0d00 a8800082` | `imae pa0, r124, pa26, pa0 [t2=u32]` | stride (from `limm r124`) × instance + base |
+| `a01f0500 d0000002` | `ima32 pa0, r124, pa10, pa0` | the same when the stride passes 16 bits (u1 `varr_1048576`, `varr_2048`) |
+| `b03f010a a08a0842` | `ima16.sgn idx1, r124, #2, sa10 [f1=u8]` | uniform array index into idx1 (c3 `vix_a`) |
+
+So an add is `imae d, a, #1, b`, as the open microkernel writes it on the SGX545
+(**usse1-fit**; the `#1` form itself isn't in the corpus).
+
+### test and testmask
+
+Class 0x09 writes a predicate, 0x0f a mask (**usse1-fit**: all 142 words). The condition
+fields (h7 combine, h8-9 zero, h10-11 sign), the ALU op (l14-19) and the predicate
+destination (h2-3) are where the SGX545 has them, and each GLSL comparison gets the
+SGX545's condition (**corpus**):
+
+| shader (u1 `vsel_*`, c3 `fl_*_y`) | testmask word | test word | condition |
+|---|---|---|---|
+| `a > b` | `a0138002 78c08aa2` | `a0038006 4888ca91` | gt |
+| `a >= b` | `a0138002 78c08922` | `a0038006 4888c911` | ge |
+| `a < b` | `a0138002 78c086a2` | `a0038006 4888c691` | lt |
+| `a <= b` | `a0138002 78c08522` | `a0038006 4888c511` | le |
+| `a == b` | `a0138002 78c081a2` | `a0038006 4888c191` | eq |
+| `a != b` | `a0138002 78c082a2` | `a0038006 4888c291` | ne |
+
+- The ALU op is `fsub` (0x0e) for float compares; `test.and.ne p1, #0, #0` (c3
+  `dc_always`, `a00c0000 488b0285`) shows the bitwise group (op 0x30) is there too
+  (**corpus**).
+- Destinations: p0 for branches, p1 for discard with the inverted condition (u1 `fdisc`:
+  `if (a.x > b.x) discard` is `test.fsub.le p1`) (**corpus**), as on the SGX545.
+- h12-15 holds 0, 4, 8 or 12 in test words (and the SGX545 tables read it as a write
+  mask with `chan` in h4-6). What it means on USSE2, given the bitwise classes' repeat
+  count, is **unknown**; the compiler's branch tests use 8 or 12.
+
+### Branches: br, call, lapc
+
+Flow-control group (h20-22 = 0), as the SGX545 (**usse1-fit**): op h6-8 (0 ba, 1 br,
+2 lapc, 5 nop), predicate h24-26 (0 always, 1 p0, 5 !p0 in the corpus), h9 link (call),
+h23 syncend. One difference:
+
+- **The target is 20 bits, l0-19, signed, relative to the branch itself.** Backward
+  branches have l18-19 set, which the SGX545's 18-bit field leaves out:
+  `000ffffa f9000040` is `(p0) br #-6`. u1 `vloop_n`
+  (`for (i = 0; i < 64; i++) { if (i >= n) break; x += p * q; }`) (**corpus**):
+
+  ```
+   4  c0008280 488c8901  test.alu02.ge p0, sa5, r0       i >= n
+   5  00000006 f9000040  (p0) br #6                      to 11, past the end
+   6  ...                                                x += p * q; i++
+   9  40008300 488ec691  test.alu02.lt p0, c6, r0        i < 64
+  10  000ffffa f9000040  (p0) br #-6                     to 4
+  ```
+
+  Every forward and backward target in the corpus lands on the instruction the shader's
+  control flow needs, counted from the branch's own index (**corpus**: c1 `loop4`,
+  `loop_dyn`, c3 `lp_*`, u1 `vloop_*`). 20 bits of instructions cover 8 MiB, the
+  `USE_CODE_BASE` window spacing the plan gives for the SGX543/544 (§1.5), where the
+  SGX545's 18 bits cover 2 MiB (**guess** that this is the reason; whether the
+  hardware sign-extends from bit 19 is for stage 4).
+- Call and return (c3 `fn_call`, **corpus**): `000ffff7 f8000240` is `br #-9 [link]` (h9)
+  to the function at instruction 0, which ends with `lapc` (`00000000 f8000080`). The
+  program's entry is then not instruction 0 (the function comes first); where the HW
+  result records the entry is **unknown**.
+- `(!p0) br #6 [syncend]` (`00000006 fd800040`, c3 `tx_dep_if`) shows h23 (**corpus**).
+- `ba` (absolute), `setl`, `savl`: not in the corpus (**unknown** on USSE2).
+
+### Loads, stores and fences: ld, st, wdf
+
+Classes 0x1d and 0x1e with the SGX545's fields (**usse1-fit**: all 106 words): dst
+l21-27 (bank h7: r or pa), base l14-20 with bank h2 + h18, offset in the src1 slot,
+data (st) in the src2 slot, h10-11 mode, h4-5 size, h12-15 repeat count - 1, h0 DRC,
+h21 moe, h22 nosched on stores.
+
+| word | text | shader |
+|---|---|---|
+| `e0000500 f0a4f404` | `st.l.d sa0, sa10, pa0 [moe rpt=16]` | u1 `vld_tmp`: `vec4 m[4] = {p, q, r, t}` stored in one instruction, 16 dwords from pa0 |
+| `a0000002 f0a40404` | `st.l.d sa0, pa0, pa2 [moe]` | u1 `vst_tmp`: one dword to a computed offset |
+| `a0005000 f0a60404` | `st.l.d sa1, #32, pa0 [moe]` | c3 `ix_comp`: immediate offset |
+| `e0400500 e8a51484` | `ld.l.d pa2, sa0, sa10 [moe rpt=2]` | u1 `vst_tmp` |
+| `e0800800 e8a51485` | `ld.l.d pa4, sa0, sa16 [drc=1 moe rpt=2]` | u1 `vst_tmp`: the second DRC |
+| `a0000000 e8870004` | `ld.a.d r0, sa0, #0` | k_mem `vkm_0_1`: a float constant from memory |
+| `60000000 e8871034` | `ld.a.q r0, sa0, c0 [rpt=2]` | k_mem `vk_odd`: a vec4 constant from memory |
+| `00000000 f9200000` | `wdf` | after every load, before the first use |
+| `00000000 f9200001` | `wdf [drc=1]` | after the drc=1 loads |
+
+- Modes: `l` (h10-11 = 1) for temporary arrays, base sa0 or sa1 (the scratch address the
+  secondary program computes); `a` (0) for constants in memory, base sa0 (**corpus**).
+- Loads alternate DRC 0 and 1 and each DRC gets its own `wdf` before its data is used
+  (u1 `vst_tmp`), as on the SGX545 (**corpus**). `wdf` is the other group's op 1
+  (`f9200000`), the SGX545's word exactly.
+- **Difference: size 3 (`q`) is used.** The SGX545's assembler rejects size 3. Here a vec4
+  constant loads with `ld.a.q` and repeat 2, then one vector move copies four dwords to
+  the output, so size 3 is most likely a 64-bit load into two registers (**corpus**; the
+  width is a **guess** until a hardware test).
+- Address arithmetic: on the SGX545, `ld.a.d #i` reads base + 4·(i + 1) (ISA.md,
+  hardware). For the SGX544 it is **unknown**: the compiler reads a lone constant with
+  `#0` and stores array elements at byte offsets from imae (index × 16), which fits
+  either base + offset or the SGX545's rule with an adjusted base. Stage 4's store test
+  settles it: `st.a.d` to a probe page with offsets #0 and #1.
+- `st.a` (absolute store), `ld`/`st` sizes `b` and `w`, the range form (h6), pre/post
+  increment (h8, h9) and `idf`: not in the corpus (**unknown**).
+
+### MOE: smlsi
+
+`smlsi` (MOE control group, h20-22 = 1, op h24-26 = 2) brackets repeated and swizzled
+operations: `01010101 fa100000` `smlsi #1, #1, #1, #1`, `01014401 fa100002` with a
+swizzle on src1 (h1), `0201ffff fa140000` `smlsi #2, #1, #-1, #-1 [nosched]` (h18)
+(**usse1-fit**, **corpus**: 10 words). The microkernel's repeated loads and stores need
+the increments set the way they run; the open microkernel already does this on the
+SGX545.
+
+## What USSE2 changes, so far
+
+1. Classes 0x00-0x08 (float, vector, conversion) are re-encoded (most words don't decode
+   with the SGX545 tables). Not needed by the microkernel; Mesa needs them later.
+2. Branch targets are 20 bits (l0-19), not 18.
+3. The bitwise classes' h12-15 is a repeat count (components - 1) without h21.
+4. Loads use size 3.
+
+Everything else seen keeps the SGX545's encoding: the special class (nop, br, lapc,
+limm, wdf, smlsi), ld/st, test/testmask, the bitwise classes, imae, ima16, ima32.
+
+## Still unknown, for the microkernel
+
+In the order the plan's stage 4 and 5 need them:
+
+| what | why it's open | how to settle it |
+|---|---|---|
+| end of program | the compiler never emits it | stage 4: `nop` with h18 set and clear after a store |
+| `ld.a`/`st.a` address rule (offset unit, the SGX545's +1) | the compiler's offsets fit more than one rule | stage 4: stores at #0, #1, #2 to a probe page |
+| `st.a.d`, `idf` | not emitted | stage 4, then the instrument |
+| `ba`, `setl`, `savl` | not emitted (the SGX545's `setl`/`savl` came from the hardware, not an oracle) | the instrument (stage 4) |
+| bitwise immediates (compression and rotate in h4-10) | the compiler only uses #0 | the instrument; or a UniFlex operand type that is an immediate (usse2c `-s`; not found yet) |
+| `imae d, a, #1, b` as an add | only #16 and register multipliers in the corpus | the instrument |
+| test h12-15 | values 0, 4, 8, 12 without a clear meaning | the instrument: a test per value, read through a predicated store |
+| bits 27-29 and 31 of `limm` | no word sets them | the instrument (load and store a value with those bits) |
+| `mov` (class 0x05) | not usable from the corpus | not needed: `or d, s, #0` |
+| the event PDS, `EDM_TASK_REG` and `USE_CODE_BASE` unit | not ISA (plan §5 items 4-5) | stage 4 |
+
+## Using this page
+
+Implementation-side sessions write `sgx2.xml` and the USSE2 microkernel from this page
+(CLEANROOM.md), not from the corpus. To check an encoder blind, compare its words with
+the ones quoted here; a mismatch goes back to this page as a fix. Corpus words are
+quoted only as encoding examples; the corpus itself is not in the repository.

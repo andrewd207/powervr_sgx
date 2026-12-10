@@ -247,7 +247,9 @@ Kernel only; no USSE code runs.
 
 ### Stage 3: the USSE2 ISA, enough for the microkernel (PC; corpus from T)
 
-Spec side first ([isa.md](../isa.md) §2), then the implementation side.
+Spec side first ([isa.md](../isa.md) §2), then the implementation side. The spec side's
+first pass is [usse2-isa.md](usse2-isa.md): the stock compiler run on the PC
+([tools/usse2](../../../tools/usse2/README.md)), the subset below except the end flag.
 - From the stage 0 corpus: the end flag, `limm` (or the closest), integer and/or/shift/add,
   a predicate test and conditional branch, memory load and store with their fences. That
   is the microkernel's subset (§1.5).

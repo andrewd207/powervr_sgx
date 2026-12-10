@@ -17,7 +17,7 @@ microkernel source. A new core is added as data in each of them, not by copying 
 | SGX535 | USSE | Intel Poulsbo (GMA 500), Apple A4 | Wanted |
 | SGX530 | USSE | TI OMAP3, TI AM335x and AM3517 | In bring-up on an OMAP3630 board; fact sheet: [cores/sgx530.md](cores/sgx530.md); a host-tiled 3D path proposal: [cores/sgx530-host-tiling.md](cores/sgx530-host-tiling.md) |
 | SGX540 | USSE | TI OMAP4 | Wanted |
-| SGX543, SGX544, SGX554 | USSE2 | TI OMAP5 and AM57xx, Allwinner A31 and A83T, some MediaTek SoCs | Wanted; needs USSE2 support in the compiler and assembler. SGX544MP2 (Allwinner A31) power-up facts: [cores/sgx544-a31.md](cores/sgx544-a31.md) |
+| SGX543, SGX544, SGX554 | USSE2 | TI OMAP5 and AM57xx, Allwinner A31 and A83T, some MediaTek SoCs | Wanted; needs USSE2 support in the compiler and assembler. SGX544MP2 (Allwinner A31) power-up facts: [cores/sgx544-a31.md](cores/sgx544-a31.md); bring-up plan: [cores/sgx544-a31-plan.md](cores/sgx544-a31-plan.md) |
 
 A new board of a core already supported is only platform glue, and gets a note instead of
 a row: [cores/clovertrail.md](cores/clovertrail.md) is the SGX545 of Intel Clover Trail

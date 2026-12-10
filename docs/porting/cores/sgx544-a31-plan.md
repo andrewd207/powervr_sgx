@@ -1,0 +1,365 @@
+# SGX544MP2 (Allwinner A31): the bring-up plan
+
+**Status: a proposal (2026-12-09), not yet reviewed by Joseph.** It plans the open stack on
+the SGX544MP2 of the Allwinner A31, from the power-up and identification already written
+([sgx544-a31.md](sgx544-a31.md), not yet run on the board) to OpenGL ES 2 under a Wayland
+compositor. The test board is a Nextway F9X tablet. Vulkan is a separate, later goal; this
+page only notes what would matter for it.
+
+The order follows the SGX530 bring-up ([sgx530.md](sgx530.md),
+[first-output.md](../first-output.md), [sgx530-host-tiling.md](sgx530-host-tiling.md)) and
+the [porting guides](../README.md). The difference that sets the size of the job: the SGX530
+shares the SGX545's instruction set, and the SGX544 doesn't. Every USSE word in the stack,
+the microkernel's included, has to be written again for USSE2, and `docs/` has nothing on
+USSE2 yet ([isa.md](../isa.md) §2; [UKERNEL-TOOLING.md](../../UKERNEL-TOOLING.md) §1).
+
+Tags as in [sgx544-a31.md](sgx544-a31.md): **K** the A31 DDK's GPL/MIT kernel side
+(1.10@2379759, `modules/eurasia_km` of the tree that sheet names; paths below are relative
+to it), **L** mainline Linux, **D** derived, **G** a guess, **U** unknown. **R** is this
+repository's own code or docs. The SGX545's header is this repository's
+`kernel/src/services4/srvkm/hwdefs/sgx545defs.h` (K, written "545defs" below).
+
+## 1. What differs from the SGX545, layer by layer
+
+### 1.1 Features and errata
+
+| Fact | SGX544 (A31) | SGX545 | Source |
+|---|---|---|---|
+| Shared | 32 address bits, multiple memory contexts, 4 USE pipes, automatic clock gating, monolithic microkernel, multi event kick, no instruction pairing, unlimited phases, EDM vertex PDS address full range | the same | K `services4/srvkm/hwdefs/sgxfeaturedefs.h:109-135`, `:137-162` |
+| BIF directory lists | **8** | 16 | K `sgxfeaturedefs.h:116`, `:147` |
+| PDS data interleave (2 dwords) | **no**: the 8-word layout the SGX530 uses | yes | K `sgxfeaturedefs.h:150` (545 only) |
+| PDS pipes | not set (G: 1) | 2 | K `sgxfeaturedefs.h:153` |
+| Volume textures, texture stride extension, host alloc from DPM, external Z, native backward blit, 512 TA render targets, secondary needs USE kick, write-back DCU, wide tiling | **none** | all | K `sgxfeaturedefs.h:137-162` |
+| 2D hardware, PTLA | only with `SGX_FEATURE_MP` (set on the A31) | no | K `sgxfeaturedefs.h:124-127` |
+| MP | `SGX_FEATURE_MP := 1`, `SGX_FEATURE_MP_CORE_COUNT := 2`, `SUPPORT_SLC := 1`, `SUPPORT_SGX_LOW_LATENCY_SCHEDULING := 1` | none | K `eurasiacon/build/linux2/sunxi_android/Makefile` |
+| Errata for rev 115 | `BRN_31780` (µK), `BRN_36513` (µK and services), `BRN_33657` (µK, only with low-latency scheduling and MP) | | K `sgxerrata.h:381-386` |
+| What those errata cost the host | a PTLA write-back buffer (31780); eight "clear clip workaround" buffers: VDM and index streams, PDS, USE, parameters, PM page table, TPC, region header (36513) | | K `services4/include/sgxinfo.h:90-92`, `:112-121` |
+
+The two rev 115 errata with host-side buffers name the PTLA and a clear/clip path. Their
+mechanism isn't in the K sources (U). Both are microkernel workarounds, so ours needs them
+only once it runs the PTLA or hits the clear/clip case (G).
+
+### 1.2 Register map
+
+From a diff of the two headers' register offsets and fields (`sgx544defs.h` against
+`545defs`). Offsets are within one core's 16 KiB bank (§1.3).
+
+**Moved:**
+
+| Register | SGX544 | SGX545 | Driver today |
+|---|---|---|---|
+| `CORE_ID` | 0x0020 (`sgx544defs.h:236`) | 0x001c | `pvrsgx_regs.h:29`, 0x001c |
+| `CORE_REVISION` | 0x0024 | 0x0020 | 0x0020 |
+| `EVENT_KICK1` | 0x0ab0 (`:716`) | 0x0ae4 | |
+| `EVENT_KICK2` | **0x0ac0** (`:721`) | 0x0ae8 | `pvrsgx_regs.h:56`: starts the µK |
+| `EVENT_KICK3` | 0x0ad8 (`:754`) | 0x0aec | |
+| `PDS_INV3` | 0x0adc (`:759`) | 0x0ad8 | |
+
+**Fields changed:**
+
+| Field | SGX544 | SGX545 | Source |
+|---|---|---|---|
+| `SOFT_RESET` | BIF b0, VDM b1, DPM b2, TE b3, MTE b4, ISP b5, ISP2 b6, TSP b7, PDS b8, PBE b9, TCU_L2 b10, UCACHEL2 b11, ITR b13, TEX b14, **USE b15**, IDXFIFO b16, **TA b17**, DCU_L2 b18, DCU_L0L1 b19 | BIF b0, DPM b1, TA b2, USE b3, ISP b4, TSP b5 (and more) | `sgx544defs.h:280-335`; R `pvrsgx_regs.h:31-37` |
+| `CLKGATECTL` units | ISP, ISP2, TSP, TE, MTE, DPM, VDM, PDS, IDXFIFO, TA, BIF_CORE in b0-21; auto b24; SYSTEM b28 | b0-15 | `sgx544defs.h:46-83` |
+| `CLKGATECTL2` units | PBE, TCU_L2, UCACHEL2, USE0, ITR0, TEX0 in b0-11; USE1, ITR1, TEX1, DCU_L2, DCU1/DCU0 L0L1 in b14-27 | b0-23 (with MADD0/1, PDS1) | `sgx544defs.h:87-121`; 545defs `:59-92` |
+| `CLKGATESTATUS` | DPM still b5; TA b20, BIF_CORE b24 | DPM b5 | `sgx544defs.h:125-192` |
+| `CORE_ID` | config multi b0, base b1, config b2-7, **cores b8-11**, SLC b12-15, id b16-31 | config b0-15, id b16-31 | `sgx544defs.h:236-253`; 545defs `:181-187` |
+| `BIF_CTRL` | **no `INVALDC` (b3) or `FLUSH` (b2)**; bypass bits move up one (PBE b12, TSPP b13, ISP b14, USE b15), TA b10, PTLA and master bypasses b16-19 | INVALDC b3 | diff; 545defs `:803` |
+| `BIF_CTRL_INVAL` | **new, 0x0c34**: PTE b2, ALL b3. The DDK invalidates the directory cache here when the register exists | | `sgx544defs.h:942-946`; K `devices/sgx/sgxreset.c:385-392` |
+| `BIF_MMU_CTRL` | new, 0x0cd0: prefetch b0, address hash b1-2, write burst collate b3, DC TLB b4, burst expansion off b5 | (0x0cd0 is `BIF_TILE0_ADDR_EXT`) | `sgx544defs.h:1063-1076` |
+| `BIF_DIR_LIST_BASEn` | address b12-31; lists 0-7 only | b8-31, lists 0-15 | diff |
+| `BIF_BANK0` | EDM b0-3, TA b4-7, 3D b12-15, **PTLA b16-19**; no host or 2D index | EDM, TA, host b8-11, 3D, 2D b16-19 | `sgx544defs.h:1005-1015`; 545defs `:1032-1047` |
+| `BIF_INT_STAT` fault requestor | b0-13 | b0-15 | diff |
+| `USE_CODE_BASE(n)` | address b0-25, data master b26-27 | b0-24, b25-26 | `sgx544defs.h:1259-1262` |
+| `EVENT_STATUS2` | TRIG_DL b2, TRIG_3D b3, TRIG_TA b4, TE_RGNHDR_INIT b5, MTE_STATE_FLUSHED b6, DCU_INVAL b7, ISP2_ZLS_CSW b8, MTE_CONTEXT_DRAINED b9, data breakpoints b10-11 | other positions (TRIG_TA b7 ...) | diff |
+| `EVENT_STATUS` | as the SGX545 except TCU_INVALCOMPLETE b26 and OTPM_LOADED b21 | MADD inval b26, ISP2 ZLS CSW b21, visibility fail b16 | diff |
+| `PDS_EXEC_BASE` (0x0ab8) | **not in the SGX544 header** | 0x0ab8 | 545defs `:746` |
+
+Unchanged (same offset, same named fields): `CLKGATECTL` 0x0000, `CLKGATECTL2` 0x0004,
+`CLKGATESTATUS` 0x0008, `CLKGATECTLOVR` 0x000c, `SOFT_RESET` 0x0080, the event
+status/enable/clear pairs 0x0110-0x0134, `TIMER` 0x0144, `USE_CODE_BASE` 0x0a0c,
+`EVENT_KICKER` 0x0ac4, `EVENT_KICK` 0x0ac8, `EVENT_TIMER` 0x0acc, `PDS_INV0/1`, `PDS_INV_CSC`,
+`BIF_CTRL` 0x0c00, `BIF_INT_STAT`, `BIF_FAULT`, `BIF_DIR_LIST_BASE0` 0x0c84, `BIF_BANK_SET`,
+`BIF_TA_REQ_BASE`, `BIF_3D_REQ_BASE`, `BIF_ZLS_REQ_BASE` (K, by the diff).
+
+Not in either header, so **U** for the SGX544: the event PDS registers our microkernel start
+uses (0x0a58, 0x0a68-0x0a70), `EDM_TASK_REG0/1`, and every TA, 3D, DPM, ISP, TSP, PBE and
+PDS state register (R `pvrsgx_hw.h:18-38`). The SGX530 ran with the SGX545's event PDS
+offsets (R `pvrsgx_core.c:94-128`, [sgx530.md](sgx530.md) gap 3), so they are the first guess
+here (G). `PDS_EXEC_BASE` missing from the header may mean only that the host doesn't write
+it on this core (G).
+
+### 1.3 The MP2 register window and multi-core handling
+
+| Fact | Value | Source |
+|---|---|---|
+| Banks | 16 KiB each: bank 1 is the master ("hydra") at 0x4000, core *i* at (i + 2) × 0x4000, so core 0 at **0x8000** and core 1 at **0xc000**. Four banks fill the A31's 64 KiB window exactly | K `services4/include/sgx_mkif_km.h:52-59`; L the DT's `reg` 0x10000 |
+| Bank 0 (0x0000-0x3fff) | the DDK writes the reset-time BIF setup and the clock gating there (`BIF_CTRL`, `BIF_BANK0`, the directory lists, `CLKGATECTL`) and reads `EVENT_STATUS` and `EVENT_HOST_ENABLE` there in its interrupt handler | K `sgxreset.c:100-138`, `:66-80`; `sgxinit.c:1786-1787` |
+| What bank 0 is | **G:** writes broadcast to the cores, reads come from the master's view of core 0. Not stated anywhere in K | |
+| Per-core reads | debug dumps read `CORE_ID`, `EVENT_STATUS`, the BIF and clock registers through core *i*'s bank | K `sgxinit.c:1200`, `:1246-1260` |
+| Kicks | the µK is started and kicked through **core 0's** bank: `EVENT_KICK2` at 0x8ac0 | K `sgxinit.c:587-597` |
+| Cores enabled | `MASTER_CORE` (0x4000) b0-1 holds the number of enabled cores minus 1 | K `sgxpower.c:384-387`; `sgxmpdefs.h:299-300` |
+| Reset | through `MASTER_SOFT_RESET` (0x4080): BIF, IPF, DPM, VDM (and MCI on recovery), PTLA, SLC, and a hard reset of each core (b0-3); sleep; `MASTER_BIF_CTRL` = 0; SLC setup; release; per-core clock gating; `BIF_MMU_CTRL` in the master and each core's bank; then the BIF contexts | K `sgxreset.c:678-812`; `sgxmpdefs.h:338-360` |
+| Master clock gating | read from registers srvinit names (`ui32MasterClkGateStatusReg`, `...Status2Reg`), not in K | K `sgxinit.c:291-295`; U |
+| SLC | `MASTER_SLC_CTRL` 0x4d00, bypass 0x4d04, invalidate/flush 0x4d28-0x4d34 | K `sgxmpdefs.h:88-249` |
+| Master units | IPF, DPM, VDM, MCI, PTLA live in the master (from the reset and bypass bit names, D). How the TA and 3D work is split across the two cores is U |
+
+So the A31 has three things the SGX545 driver doesn't know: a master register bank, per-core
+banks, and a master reset. The fact sheet's probe reads `CORE_ID` at 0x0020 (bank 0, R
+`pvrsgx_of.c:126-131`); the DDK reads it at core 0's 0x8020. Both reads belong in the first
+run (stage 1).
+
+### 1.4 The MMU and BIF
+
+- Page tables: 2 levels, 4 KiB pages, 32-bit entries, the same PTE flags (valid, write-only,
+  read-only, cache-consistent, EDM-protect) and the same PDE page-size field. Without the
+  36-bit MMU the PDE and directory-list addresses are not shifted (K `sgxmmu.h:59-93`). Our
+  driver already writes unshifted addresses (R `pvrsgx_mmu.c:135-138`), so `pvrsgx_mmu.c`
+  needs nothing (D).
+- 8 directory lists: the microkernel's goes on list 7, the DDK's
+  `SGX_BIF_DIR_LIST_INDEX_EDM` = lists − 1 (K `sgx_mkif_km.h:357`). R `pvrsgx_device.c:263-313`
+  already takes the last list from `num_dir_lists`.
+- Directory-cache invalidate: `BIF_CTRL_INVAL` (0x0c34) b3, not `BIF_CTRL` b3. R
+  `pvrsgx_device.c:251-255` (`inval_dc()`) writes the SGX545's bit, and the microkernel's
+  invalidates do the same (UKERNEL.md §6): both need a per-core register.
+- New: `BIF_MMU_CTRL` per core and in the master. The DDK writes it only under errata the A31
+  doesn't have (K `sgxreset.c:767-805`), so its reset value stands on rev 115 (D).
+- `BIF_BANK0`'s 2D index is the PTLA's on this core.
+
+### 1.5 The instruction set (USSE2)
+
+| Fact | Source |
+|---|---|
+| USSE2 extends USSE with vector operations and co-issue | Imagination's SGX543 announcement ([design-reuse](https://design-reuse.com/news/19837/graphics-ip-core.html)) |
+| Encoding: unknown. Nothing in `docs/` | [isa.md](../isa.md) §2 |
+| No instruction pairing, unlimited phases: the same feature flags as the SGX545 | K `sgxfeaturedefs.h:112-113` |
+| `USE_CODE_BASE` windows 8 MiB apart (23 bits) on 543/544/554, 512 KiB (19 bits) on the rest | K `include4/sgxapi_km.h:100-104`; R `pvrsgx_fw.h:29` (`PVRSGX_USSE_WINDOW_LOG2` 19), `pvrsgx_core.h:89` (per layout) |
+| `USE_CODE_BASE` address unit | U. 26 address bits ending at b31 would make it 64 bytes (G; the SGX545's 25 bits are 128-byte units, R `pvrsgx_core.c:48`) |
+| Two USE/ITR/TEX clock domains, as on the SGX545 | K `sgx544defs.h:97-112` |
+
+Everything the stack encodes in USSE is affected:
+- the microkernel (`ukernel/ukernel.py`): 1253 instruction lines, but only about 20 forms
+  (`wdf`, `limm`, `ld.a.d`, `st.a.d`, `idf`, `test.*`, `ba`, `imae`, `or`, `and`, `xor`,
+  `shl`, `shr`, `mov`, `setl`, counted from the source). Integer, memory, branch and
+  predicate work only, so a USSE2 microkernel needs a small subset of the ISA first (D);
+- the kernel's shader validator, a table generated from `sgx.xml` and indexed by
+  `family.isa` (R `pvrsgx_usse.c:66-74`, `pvrsgx_core.h:54-57`);
+- the offline µK emulator (`tools/ukernel/sgxsim.py`), the assembler `sgx-asm`, the
+  hardware test rig (`tools/isa/hwt*`, `sgx_hwt`);
+- Mesa's compiler (`mesa/src/sgx/compiler`, 8142 lines in `sgx_compile.c`) and its fixed
+  programs.
+
+**PDS:** whether the SGX544's PDS shares the SGX545's encoding is U. It lacks the 2-dword
+interleave, as the SGX530 does, and the stack already has that path
+(`PVRSGX_FEATURE_PDS_DATA_INTERLEAVE_2DWORDS` unset, R `pvrsgx_core.h:20-21`).
+
+### 1.6 Tiling, ISP, TSP, PBE
+
+Nothing in K: these registers aren't in the host headers for any core. For the SGX544 the
+tile size, the TA command and state words, the region header and control-stream format,
+the PBE emit, the texture state words and formats are all **U**. The SGX530 found its own
+values by observing the stock stack ([sgx530.md](sgx530.md), "Observed on the stock stack")
+and by deltas on its own frames. One A31-specific lead: with MP, the TA and 3D likely
+distribute across the cores through the master's VDM and DPM (G, from the master's unit
+names).
+
+### 1.7 Firmware load and start
+
+- The vendor microkernel isn't in the GPL kernel module; srvinit in user space supplies it
+  and the init scripts (K `sgxinit.c:905`, `services4/include/sgxinfo.h:83-135`). Our
+  microkernel replaces both, as on the SGX545 (R [SRVINIT.md](../../SRVINIT.md)).
+- Start: write the host control block, then `EVENT_KICK2` in core 0's bank (K
+  `sgxinit.c:587-597`). The SGX545 path (R `pvrsgx_fw.c`, [kernel.md](../kernel.md) §5)
+  applies with the SGX544's `event_kick2` (0x0ac0, through core 0's bank: G whether bank 0's
+  0x0ac0 kicks it too).
+- The image is per core and per ISA: `powervr_sgx/sgx544_ukernel.bin` from
+  `ukernel/cores/sgx544.py` and a USSE2 assembler (§3).
+
+## 2. The staged plan
+
+Each stage has a milestone that can be checked, and doesn't start before the previous one's
+is met. Stages that need the tablet are marked **T**; the rest run on the PC. Hardware runs
+follow the [microkernel guide's](../microkernel.md) safety rules: named registers only,
+kernels from RAM (the F9X boots ours from SD or FEL; NAND is never written), one session on
+the board at a time.
+
+### Stage 0: decisions before code (Andrew, then Joseph)
+
+1. **Where USSE2 knowledge may come from.** Nothing can run on the GPU before some USSE2
+   words are known: the event PDS starts a USSE task for the microkernel, so even "the
+   processor boots our code" needs an end-of-program and a store. The options, all black-box
+   unless said otherwise, and each needing approval:
+   - **(a) Captures from the stock stack.** The tablet's own Android (DDK 1.10, SGX544 rev 115
+     MP2 blobs on its NAND, read only) compiling one-feature shaders under a capture tool
+     ([state.md](../state.md) §1, `tools/trace`); or our kernel with a GPL DDK kernel module
+     (the A31's, or openpvrsgx's A83T port) and stock user space loaded into RAM, as the
+     SGX530 did ([first-output.md](../first-output.md), "Observing the stock stack"). The
+     Android user space is bionic, so the second needs libhybris or an Android chroot (G).
+   - **(b) An offline vendor compiler** as an oracle (Imagination once shipped offline
+     compilers for its Series5XT; whether one can still be had, and its licence, are U).
+   - **(c) Static analysis of the stock microkernel or compiler.** [CLEANROOM.md](../../CLEANROOM.md)
+     allows it on the spec side only, with every fact confirmed by hardware before code uses
+     it. It also forces the session that does it to stay on the spec side.
+   - **(d) Third-party write-ups.** A "reverse-engineered datasheet" for the SGX544 exists
+     ([pvrsgx-hwdoc](https://pvrsgx-hwdoc.readthedocs.io/en/latest/search.html)); its
+     provenance and licence are U. The SGX530 used third-party sources only after Joseph
+     cleared them.
+   Recommended: (a) for the corpus, (d) as leads once cleared, (c) only if (a) can't produce
+   a microkernel-sized subset.
+2. **Licences.** The vendor blobs (Android's, TI's) are proprietary: they may run as oracles
+   on the board, never enter a repository, a CI artifact or a doc. The TI user-space trees in
+   this workspace are empty, so nothing of TI's is here yet.
+3. **Roles.** Per [CLEANROOM.md](../../CLEANROOM.md): one spec-side session writes the USSE2
+   ISA doc from captures; implementation-side sessions write `sgx2.xml`, the µK port and the
+   compiler from that doc only.
+4. **Where it lands.** A "New SGX core" issue on the project; the core stays out of the
+   driver's table until its microkernel starts ([kernel.md](../kernel.md), "What a new
+   core's entry needs").
+
+### Stage 1 (T): identify, for real
+
+The code is written (R `pvrsgx_of.c:83-144`) but has not run.
+- Boot it and record: `CORE_ID`/`CORE_REVISION` in bank 0 and in core 0's bank (0x8020,
+  0x8024), `MASTER_CORE_ID`/`REVISION`, `MASTER_CORE`; core 1's bank (0xc020) last, since
+  reading a core held in reset might hang (G).
+- **Milestone:** the same values boot after boot; `CORE_REVISION` 0x00010105; 2 cores in
+  `MASTER_CORE_ID` b8-11; the fact sheet's gaps 1-2 marked **C**.
+- Then gap 3 (reads with the gate set), only on a board that can be power-cycled.
+
+### Stage 2 (T): a core family, the MP reset and the interrupt
+
+Kernel only; no USSE code runs.
+- `pvrsgx_core.c`: an SGX544 `pvrsgx_core_regs` from §1.2 (core ID 0x0020, kick2 0x0ac0,
+  `pds_inv3` 0x0adc, clock-gating unit masks, `SOFT_RESET` bits, `USE_CODE_BASE` shifts,
+  fault fields), 8 directory lists, `PVRSGX_FEATURE_IMPORT_DMA_SYNC` (non-coherent ARM, as the
+  SGX530), the SGX545 heap layout with the window at 23 bits (G), and a new
+  `PVRSGX_ISA_USSE2` the validator refuses everything for until its table exists.
+- New per-family hooks: an MP reset (`MASTER_SOFT_RESET` sequence of §1.3), register access
+  through a chosen bank, the `BIF_CTRL_INVAL` invalidate, and a 64 KiB map
+  (`PVRSGX_REGS_MIN` is 16 KiB today, R `pvrsgx_drv.h:20`).
+- `pvrsgx_of.c`: hand the A31 to `pvrsgx_probe_common()` with its clocks, reset and power
+  domain in runtime PM, behind a module parameter until stage 5 (a part that doesn't start
+  its microkernel stays out of the table).
+- **Milestone:** reset completes; written directory lists and `BIF_BANK0` read back in each
+  core's bank; `EVENT_TIMER` set from the host raises `EVENT_STATUS` b29 and the interrupt
+  reaches the handler (debugfs `status` IRQ count); runtime PM cycles 20 times with the IDs
+  still right after each resume. KUnit `powervr_sgx_core` passes with the new entry.
+
+### Stage 3: the USSE2 ISA, enough for the microkernel (PC; corpus from T)
+
+Spec side first ([isa.md](../isa.md) §2), then the implementation side.
+- From the stage 0 corpus: the end flag, `limm` (or the closest), integer and/or/shift/add,
+  a predicate test and conditional branch, memory load and store with their fences. That
+  is the microkernel's subset (§1.5).
+- Write it as a USSE2 section of the ISA docs, then `sgx2.xml` (isaspec, sharing the
+  generators but no bitsets with `sgx.xml`, as UKERNEL-TOOLING.md §1 left room for), and
+  `sgx-asm`/`sgx-disasm` built from it.
+- **Milestone:** text → words → text round-trips for every corpus word with no unexplained
+  bit; a blind encoder (`tools/isa/blind.py`'s shape) scores every corpus word exact.
+
+### Stage 4 (T): the first USSE2 task, and an instrument
+
+- Start an EDM task that stores one known word to a probe page, through the existing
+  event-PDS path (the first-output recipe's step 3, run from the EDM instead of a pixel
+  task).
+- **Milestone:** the word lands (`probe_kpage`), with no BIF fault, three boots running.
+- Then the instrument: an EDM program that runs one instruction and stores its result. It
+  needs no TA, 3D or PBE, so it confirms integer and float forms before any frame works
+  (the SGX545's `hwt` read results through pixels; here the store is the readout).
+
+### Stage 5 (T): the open microkernel on USSE2
+
+- `ukernel/cores/sgx544.py` (register map, init table, bounded-wait masks) and an assembler
+  backend so `ukernel.py`'s handlers emit USSE2. The handler logic stays shared; if its
+  instruction text can't be shared, a per-ISA macro layer is the change (decision for
+  Joseph: it touches the SGX545 golden image, which must stay byte-identical).
+- Bring-up order as [microkernel.md](../microkernel.md) stages 1-3, on **one core**
+  (`MASTER_CORE` = 0 if the hardware takes it, G).
+- **Milestone:** `microkernel started`; `powervr_sgx_test submit-null-job` completes; a
+  host kick advances the CCB read offset twice.
+
+### Stage 6 (T): first output, 3D only
+
+[first-output.md](../first-output.md) on this core: a transfer with a background object.
+- Find the 3D-side invalidate-done mask, the tile width, the DOUTU and PDS data forms
+  (8-word layout), `0xa64`.
+- **Milestone:** `powervr_sgx_blit -v -c` reads back every pixel right, first by stores from
+  the pixel task, then through the PBE; then copies (`powervr_sgx_blit -n 10`).
+
+### Stage 7 (T): geometry, by the TA or by host tiling
+
+- TA first, on one core ([microkernel.md](../microkernel.md) stages 4-6). If the TA stalls
+  as the SGX530's did, take the host-tiled path ([sgx530-host-tiling.md](sgx530-host-tiling.md),
+  `sgx_core.host_tiled`) to keep Mesa moving, and come back to the TA.
+- **Milestone:** `powervr_sgx_frame -n 30 -k 1` all right with 0 recoveries (or the
+  host-tiled frame tests, if that path is taken).
+
+### Stage 8 (T): the second core
+
+- Enable both cores; find how the master splits TA and 3D work (per-core `CLKGATESTATUS`
+  shows which core ran), and what the microkernel must do in the master (SLC, master DPM and
+  VDM).
+- **Milestone:** stage 7's frames on two cores, both cores' clocks active, frame time
+  measurably lower than on one. If MP stays blocked, ship MP1: it is a working GPU.
+
+### Stage 9: Mesa (compiler on PC, results on T)
+
+- `sgx_core.c` entry (`SGX_USSE2`), then a USSE2 backend for the compiler: instruction
+  selection, register allocation and scheduling of its own ([mesa.md](../mesa.md), "The
+  compiler"), sharing the NIR lowering and the gallium driver.
+- Milestones in [mesa.md](../mesa.md)'s order: `sgx_frame_test` job and fence; the first
+  clear in memory; one flat triangle; textures; `functional.shaders.*`; blending, depth and
+  stencil; then a dEQP-GLES2 mustpass run with no recoveries and a triaged failure list.
+  piglit's GLES2 subset after that.
+
+### Stage 10 (T): display and Wayland
+
+- Pair the render node with mainline's sun4i-drm through kmsro (patch 0004's render-only
+  path) and GBM; scanout stays linear.
+- **Milestones:** `kmscube`; `eglinfo` naming the SGX544; `weston-simple-egl` under Weston's
+  GL renderer; then the compositor of choice (wlroots, Weston) on GLES2 with clients moved
+  and resized, and no recoveries in an hour.
+
+### Stage 11: robustness and power
+
+[kernel.md](../kernel.md) §8-10: `powervr_sgx_hang -n 5`, runtime PM through the R_PRCM
+domain, several clients, PB out-of-memory partial renders ([microkernel.md](../microkernel.md)
+stage 9), the rev 115 errata once their paths are reached.
+
+## 3. What can be tested without the tablet
+
+| Without the tablet (PC) | Needs the tablet |
+|---|---|
+| Cross-building the kernel driver for ARM (Linux 7.4) and checkpatch | Every register read, the IDs, the reset |
+| KUnit: `powervr_sgx_core` with the new family, the `pvrsgx_usse` validator, `pvrsgx_mmu` (all run under `kunit.py` on UML or QEMU) | Whether bank 0 broadcasts; master register behavior |
+| The ISA: `sgx2.xml` round trip, `sgx-asm`/`sgx-disasm`, the blind encoder, the validator's generated table and its host fuzzer (`drm/tests/usse_fuzz`) | Every encoding's meaning (only hardware establishes it) |
+| The microkernel: `ukernel/build.sh`, the SGX545 golden staying byte-identical, a USSE2 image building reproducibly | The µK booting, kicks, TA, 3D, timing |
+| Mesa: cross-build for armhf (`mesa/cross`), `meson test --suite sgx`, compiler gtests with USSE2 words decoded | dEQP, piglit, kmscube, Weston |
+| Decoding captures and diffing them, once taken | Taking captures from the stock stack |
+
+The offline µK emulator (`tools/ukernel/sgxsim.py`) decodes USSE1. Extending it to USSE2
+is worthwhile only once stage 3's subset is known; until then stage 4's store test on the
+board is quicker.
+
+## 4. Vulkan, later
+
+Only what would matter, none of it planned:
+- The kernel side is already Vulkan-shaped: `drm_gpuvm`, `drm_sched`, syncobj with timelines
+  (AGENTS.md §3.2). A USSE2 backend shared with GL would serve a Vulkan driver too.
+- The SGX544 is a GLES2 part. Whether it meets Vulkan 1.0's required limits (2D images to
+  4096, 16 samplers per stage, robust buffer access) and has a compute path is U, and likely
+  not (G). A Vulkan driver here would probably be non-conformant, as on other GLES2-class
+  GPUs.
+- GLES 3.0 (AGENTS.md M7) work on the SGX545 shows what this family's hardware can't do;
+  read it before scoping Vulkan.
+
+## 5. Open questions, in the order they block
+
+1. Which USSE2 source stage 0 approves (blocks stage 3 onward).
+2. What bank 0 is on an MP core (stage 1 answers it).
+3. Whether `MASTER_CORE` can hold the GPU at one core (stage 5).
+4. The event PDS and `EDM_TASK_REG` offsets on the SGX544 (stage 4).
+5. The `USE_CODE_BASE` unit (stage 4).
+6. The tile size and the TA/3D split across cores (stages 6-8).
+7. Whether a per-ISA macro layer in `ukernel.py` keeps the SGX545 image byte-identical
+   (stage 5; Joseph's call).

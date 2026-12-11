@@ -93,7 +93,9 @@ CR_INV_DONE = _sgx545.CR_INV_DONE
 CR_EVENT_HOST_CLEAR_0x140 = _sgx545.CR_EVENT_HOST_CLEAR_0x140
 # UK_INV_DONE_TA / UK_INV_DONE_3D build an image with other masks.
 INV_DONE_TA = int(os.environ.get("UK_INV_DONE_TA", "0"), 0) or _sgx545.INV_DONE_TA
-INV_DONE_3D = int(os.environ.get("UK_INV_DONE_3D", "0"), 0) or _sgx545.INV_DONE_3D
+# The 3D side's: 0x138 reads 0x5 when the SGX545's 0x4b never comes (the fact
+# sheet, "First transfers", C 2026-12-11).
+INV_DONE_3D = int(os.environ.get("UK_INV_DONE_3D", "0"), 0) or 0x5
 # So the waits are bounded here: after WAIT_BOUND polls a wait goes on, and
 # leaves its number at control block +0xa0 (the `_waitN` label in the
 # manifest), a count at +0xa4 and the last value it polled at +0xa8, which
@@ -161,14 +163,24 @@ D3_RD = _sgx545.D3_RD
 D3_CONST = _sgx545.D3_CONST
 T3_CMD = _sgx545.T3_CMD
 T3_CONST = _sgx545.T3_CONST
-# k_transfer programs the SGX545's T3_CMD registers here (G: the same offsets,
-# stage 6 checks them), but not PDS_EXEC_BASE (0x0ab8), which the SGX544
-# header doesn't have (plan §1.2): the driver hands the pixel-event program
-# (0xa5c) a device address, as EVENT_PDS_BASE takes one here
-# (EDM_VERTEX_PDSADDR_FULL_RANGE). UK_XFER_PDS_EXEC_BASE=1 builds it back in,
-# for the driver's probe_pds_event_offset=1.
+# k_transfer programs the SGX545's T3_CMD registers here (G: the same offsets;
+# 0x4c4 is an offset from BIF_3D_REQ_BASE as there, C), but not
+# PDS_EXEC_BASE (0x0ab8), which the SGX544 header doesn't have (plan §1.2) and
+# writing which changed nothing; 0xa5c takes a full device address (the fact
+# sheet, "First transfers", C 2026-12-11). UK_XFER_PDS_EXEC_BASE=1 builds it
+# back in, for the driver's probe_pds_event_offset=1.
 XFER_PDS_EXEC_BASE = os.environ.get("UK_XFER_PDS_EXEC_BASE") == "1"
 # BIF_BANK0's EDM index: the last directory list, 7 of 8 (the driver's reset
 # writes the same, pvrsgx_dirlist_edm()); TA b4-7 and 3D b12-15 as the SGX545's
 # (plan §1.2, K).
 BANK0_EDM = 0x7
+# k_transfer's 3D kick (0x0428), by default as the other registers: the plain
+# index, whichever bank that reaches. UK_3D_KICK_BANKS="0,0x4000,0xc000" also
+# writes it at those offsets added to 0x0428 (0x4428 the master's copy, 0x8428
+# core 0's, 0xc428 core 1's), as str indexes 0x110a, 0x210a, 0x310a: str's
+# index has 14 bits, so it spans the whole 64 KiB window, but whether an index
+# past 0xfff reaches another bank or wraps into the same one is U.
+XFER_3D_KICK_BANKS = [int(b, 0) for b in os.environ.get("UK_3D_KICK_BANKS", "0").split(",")]
+for _b in XFER_3D_KICK_BANKS:
+    if _b % 0x4000 or not 0 <= _b < 0x10000:
+        raise ValueError(f"UK_3D_KICK_BANKS: {_b:#x} is not a bank (0, 0x4000, 0x8000, 0xc000)")

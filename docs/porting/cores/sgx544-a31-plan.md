@@ -357,7 +357,18 @@ What is in place for the first runs (2026-12-11), and what each run settles:
   after 65535 polls a wait goes on and leaves its number at control block +0xa0 (the
   `_waitN` label in `build/sgx544_ukernel.json`; `k_transfer`'s 3D invalidate is `_wait5`),
   a count at +0xa4 and the last value polled at +0xa8. Build variants: `UK_INV_DONE_3D=0x..`
-  (the done mask, the SGX545's 0x4b by default), `UK_XFER_PDS_EXEC_BASE=1`, `UK_WAIT_BOUND`.
+  (the done mask: 0x5 since the first transfers), `UK_XFER_PDS_EXEC_BASE=1`, `UK_WAIT_BOUND`,
+  `UK_3D_KICK_BANKS` (the 3D kick also at 0x4428/0x8428/0xc428 as `str` indexes; whether an
+  index past 0xfff reaches another bank is **U**).
+- **After the first transfers** ([sgx544-a31.md](sgx544-a31.md), "First transfers"): the
+  background block's PDS words are full device addresses >> 4 with no rows (`sgxtex`
+  `bg_pds_full`; `powervr_sgx_blit -r n` puts the rows at bit n for testing), 0xa5c a full
+  device address, 0x0ab8 not needed, the 3D done mask 0x5. For the stop after TRIG_3D:
+  `probe_mp_regs=1` adds the events, BIF fault, clocks, 0x0b10/0x0b1c, 0x0a74, BIF_BANK0,
+  DIR_LIST_BASE1 and the transfer's 3D registers in bank 0, the master's and each core's
+  bank to the hang dump and debugfs `status`, `probe_dump=` any offsets in the window;
+  `powervr_sgx_blit -s addr` (0: a page of its own, read back) makes the clear task store
+  0x600dc0de before its loop.
 - **powervr_sgx_blit.** On core id 0x0119: 8-word PDS data (**K**), tiles 16 wide unless
   `-l 5` (**U**), DOUTU offsets in instructions (the EDM's form, a lead here). Only `-c`
   runs: the clear as stores from the pixel task (`sgxtex_usse2_clear_stores`: `st.a.d

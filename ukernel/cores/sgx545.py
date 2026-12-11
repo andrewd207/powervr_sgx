@@ -342,4 +342,6 @@ BANK0_EDM = 0xF
 # The cache waits spin until the done bits come (0: unbounded).
 WAIT_BOUND = 0
 WAIT_TIMEOUT_WORD = 0x28
+# k_transfer's 3D kick: CR_3D_KICK + each of these, as a register index.
+XFER_3D_KICK_BANKS = [0]
 TRANSFERCMD_SHARED = 0xac     # ui32SharedCmdCCBOffset points here; command base is 0xac before

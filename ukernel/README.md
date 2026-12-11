@@ -153,7 +153,8 @@ index (`BANK0_EDM`, 7). Build variants of the SGX544 image:
 
 | variable | effect |
 |---|---|
-| `UK_INV_DONE_3D`, `UK_INV_DONE_TA` | the invalidate-done masks the waits spin on (default the SGX545's 0x4b and its TA mask) |
+| `UK_INV_DONE_3D`, `UK_INV_DONE_TA` | the invalidate-done masks the waits spin on (default 0x5 for the 3D side, from the board; the SGX545's TA mask) |
+| `UK_3D_KICK_BANKS` | `k_transfer` writes the 3D kick at 0x0428 plus each of these offsets (default `0`; e.g. `0,0x4000,0xc000`), as `str` indexes into the 64 KiB window: whether an index past 0xfff reaches another bank is unknown |
 | `UK_WAIT_BOUND` | polls before a wait gives up (default 0xffff; 0: unbounded, as the SGX545's) |
 | `UK_XFER_PDS_EXEC_BASE=1` | `k_transfer` writes 0x0ab8 from command word 15 (for the driver's `probe_pds_event_offset=1`) |
 

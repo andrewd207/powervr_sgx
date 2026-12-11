@@ -12,14 +12,15 @@ sgx2-asm. Checks:
     only the guessed words left undecoded, and as many of them as were
     guessed;
   - every ld/st carries moe (h21: base + 4*i on the SGX544);
-  - h18 is set only in nop (the end flag the hardware confirmed), and the
+  - h18 is set only in nop (the end flag the hardware confirmed) and in the
+    fixed word fa440700, and the
     task ends only there;
   - every br lands on the instruction its label resolved to (the targets are
     relative, 20 bits, signed);
   - the control-block patch site is a limm with the 0xdbeef placeholder the
     driver's loader checks for (pvrsgx_fw.c, fw_limm());
   - the event task (EVENT_EMIT) is limm r0, the emitpds patch site, limm r4,
-    emit and nop [end], with no memory operation, and the worker after it
+    emit, fa440700 and nop [end], with no memory operation, and the worker after it
     starts with the ctlblk patch site;
   - idf=drop builds and leaves no idf word.
 """
@@ -88,11 +89,12 @@ def main():
         ldst = [i for i, c in enumerate(cls) if c in (0x1d, 0x1e)]
         check(all(w[i][1] >> 21 & 1 for i in ldst), f"{len(ldst)} ld/st, every one with moe")
 
-        h18 = [i for i, (lo, hi) in enumerate(w) if hi >> 18 & 1]
+        # the fixed word fa440700 has h18 set too; it is not a task end
+        h18 = [i for i, (lo, hi) in enumerate(w) if hi >> 18 & 1 and text[i] != "fa440700"]
         nop_end = [i for i in h18 if text[i].startswith("nop") and "end" in text[i]]
         # smlsi has nosched at h18 (usse2-isa.md); the microkernel has none
         check(h18 == nop_end and len(nop_end) > 0,
-              f"h18 only in nop [end] ({len(nop_end)} task ends)")
+              f"h18 only in nop [end] and fa440700 ({len(nop_end)} task ends)")
 
         entries = {v // 8 for v in man["entries"].values()}
         bad = []
@@ -111,16 +113,18 @@ def main():
         check(text[off].startswith("limm r17") and (lo & 0x1fffff) == 0xdbeef
               and not (hi & 0x0003f1f0), "ctlblk patch site: limm r17, #0xdbeef")
 
-        # EVENT_EMIT: the event task is five words with no memory operation and
-        # no core register access, ending in nop [end]; emitpds is r2's limm
+        # EVENT_EMIT: the event task is six words with no memory operation and
+        # no core register access, fa440700 before nop [end]; emitpds is r2's limm
         ev, wk = man["entries"]["event"] // 8, man["entries"]["worker"] // 8
         epds = man["patches"]["emitpds"] // 8
         lo, hi = w[epds]
         check(text[ev:wk] == ["limm r0, #8390912", text[epds], "limm r4, #0", "emit",
-                              "nop [end]"] and epds == ev + 1 and w[ev + 3] == (0x00c00082, 0xfb20b108)
+                              "fa440700", "nop [end]"] and epds == ev + 1
+              and w[ev + 3] == (0x00c00082, 0xfb20b108) and w[ev + 4] == (0, 0xfa440700)
               and text[epds].startswith("limm r2") and (lo & 0x1fffff) == 0xdbeef
               and not (hi & 0x0003f1f0),
-              "event task: limm r0 #0x00800900, limm r2 #emitpds, limm r4 #0, emit, nop [end]")
+              "event task: limm r0 #0x00800900, limm r2 #emitpds, limm r4 #0, emit, "
+              "fa440700, nop [end]")
         check(man["patches"]["ctlblk"] // 8 == wk, "the worker starts with the ctlblk limm")
 
         p, b, j = build(tmp, "ldr,str,setl,savl,idf=drop")

@@ -119,13 +119,14 @@ operations, loads and stores alike, and a task started by `emit` with bit 24 of
 its control word clear has no such limit (`docs/porting/cores/sgx544-a31.md`,
 "Ten memory operations per event task"). So `event` makes none: `limm r0,
 #0x00800900`, `limm r2` with the emitted PDS program's address >> 4 (the
-`emitpds` patch site), `limm r4, #0`, `emit`, `nop [end]`. The loader writes
+`emitpds` patch site), `limm r4, #0`, `emit`, `00000000 fa440700` (without it the emitted task never
+starts; what it does is unknown), `nop [end]`. The loader writes
 that PDS program (data `DOUTU0 DOUTU1 0 0`, code `07000185 af000000`, 16-byte
 aligned; DOUTU0 = the `worker` entry in 8-byte instructions << 4 | 0xf,
 DOUTU1 = 1), and `worker` is the SGX545's event entry, unchanged.
 
 `usse2.py` keeps what `sgx2.xml` encodes (`docs/porting/cores/usse2-isa.md`;
-`emit` included), rewrites `ba LABEL` to the relative `br` and `mov d, s` to `or d, s, #0`, drops
+`emit` and `fa440700` included), rewrites `ba LABEL` to the relative `br` and `mov d, s` to `or d, s, #0`, drops
 `phas.i`, and refuses the forms no USSE2 word is known for: `ldr`, `str`,
 `idf`, `setl`, `savl`. A build that should have them anyway names them:
 

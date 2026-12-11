@@ -97,7 +97,7 @@ task"). So the open microkernel's SGX544 image (`EVENT_EMIT` in
 
 | task | started by | does |
 |---|---|---|
-| event | the event PDS program (a bare `DOUTU` to image offset 0) | `limm r0, #0x00800900`; `limm r2` with the emitted program's address >> 4 (patch value 7); `limm r4, #0`; `emit`; `nop [end]`. No memory operation and no core register access |
+| event | the event PDS program (a bare `DOUTU` to image offset 0) | `limm r0, #0x00800900`; `limm r2` with the emitted program's address >> 4 (patch value 7); `limm r4, #0`; `emit`; `00000000 fa440700`; `nop [end]`. No memory operation and no core register access. Without `fa440700` the emitted task never starts; what it does is unknown |
 | worker | the emitted PDS program | the event entry of the other cores, unchanged: the control-block base, the init check, the dispatch and every handler |
 
 The emitted program is four data words `DOUTU0 DOUTU1 0 0`, then `DOUTU`

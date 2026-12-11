@@ -306,11 +306,13 @@ first pass is [usse2-isa.md](usse2-isa.md): the stock compiler run on the PC
 - The event entry is two tasks on this core: a task the event PDS starts may make only ten
   memory operations, one started by `emit` with control-word bit 24 clear has no limit
   (fact sheet, "Ten memory operations per event task"). The event task makes none (`limm`
-  r0, r2, r4, `emit`, `nop [end]`) and emits the worker, which is the SGX545's event entry
+  r0, r2, r4, `emit`, `00000000 fa440700`, `nop [end]`; without that word the emitted task
+  never starts) and emits the worker, which is the SGX545's event entry
   unchanged ([UKERNEL.md](../../UKERNEL.md) §1, "The SGX544: the event task emits a
   worker"; `EVENT_EMIT` in `ukernel/cores/sgx544.py`). `INIT_SKIP_CB_ZERO` stays: the
   driver zeroes the control block before every start.
-- Status 2026-12-11: the image and the driver path exist, not yet run. `sgx544_bringup=2`
+- Status 2026-12-11: the image and the driver path exist. The first run didn't start
+  (init status 0, no fault): the event task lacked `fa440700`, which it now has. `sgx544_bringup=2`
   loads `powervr_sgx/sgx544_ukernel.bin` and starts it as on the other cores, with the
   SGX544's event PDS values, the event program, the emitted program and the kicks in core
   0's bank, code base 15 in bank 0 and core 0, and the GPU kept awake. The image is built

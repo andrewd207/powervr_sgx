@@ -112,7 +112,8 @@ INIT_SKIP_CB_ZERO = True
 #
 # So the event task makes no memory operation: r0 = EMIT_CTRL, r2 = the
 # emitted PDS program's address >> 4 (loader-patched, `emitpds`), r4 = 0,
-# `emit`, `nop [end]`. The PDS program (four data words DOUTU0 DOUTU1 0 0,
+# `emit`, the word `00000000 fa440700` (without it the emitted task never
+# starts; what it does is U), `nop [end]`. The PDS program (four data words DOUTU0 DOUTU1 0 0,
 # then DOUTU and halt, 16-byte aligned; the loader writes it) starts the
 # `worker` label, which is the SGX545's event entry unchanged: the control-
 # block load, the init check, the dispatch and the handlers.

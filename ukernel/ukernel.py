@@ -403,13 +403,14 @@ def build(a):
         # it emits the worker below as a task of its own, with no such limit.
         # r0 = control word, r2 = the emitted PDS program's address >> 4 (the
         # loader patches it and writes the program), r4 = 0 (docs/porting/
-        # cores/sgx544-a31.md, "Ten memory operations per event task"). It
-        # ends with a plain nop [end]: an event task that ends with fa440700
-        # leaves edm_busy reading busy.
+        # cores/sgx544-a31.md, "Ten memory operations per event task"). The
+        # word fa440700 must come between the emit and the end, or the
+        # emitted task never starts; what it does is unknown.
         a.i(f"limm r0, #{EMIT_CTRL:#x}")
         a.patch(2, "emitpds")
         a.i("limm r4, #0")
         a.i("emit")
+        a.i("fa440700")
         a.end()
         # The worker: the event entry of a core that runs it in the event task.
         a.label("worker")

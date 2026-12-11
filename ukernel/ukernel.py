@@ -306,6 +306,15 @@ class Asm:
         self.i(f"limm r{r}, #0")
         self.i(f"str #{CR_BIF_INVAL // 4}, r{r}")
 
+    def cache_inval(self, inv):
+        """one cache unit's invalidate: its register = 1, wait for its done bit,
+        clear it (inv = (register, status, done bit, clear register)). Clobbers
+        r5, r6 (and r18, r19 with WAIT_BOUND)."""
+        reg, status, done, clear = inv
+        self.i("limm r5, #1")
+        self.i(f"str #{reg // 4}, r5")
+        self.wait(status, done, clear)
+
     def madd_request(self):
         """request the MADD (data) cache invalidate: CR_MADD_INVAL |= MADD_INVAL_BIT.
         Only on a core with the MADD (HAS_MADD); its done bit is EV_MADD_DONE."""
@@ -452,6 +461,9 @@ def build(a):
                                                    # entry (writing it here wedges init). The
                                                    # handlers therefore derive host-control / CCB
                                                    # pointers from r17.
+    if EVENT_DCU_INVAL:
+        # before the first load: host-written words must not come from the DCU
+        a.cache_inval(DCU_INVAL)
     # init not done yet (ui32InitStatus == 0) -> init. host control = *(ctlblk + 1).
     a.i(f"ld.a.d r2, r17, #{SA_HOSTCTL} [moe]")
     a.i("wdf")
@@ -1192,6 +1204,12 @@ def build(a):
     a.program(9, (T3_CMD if XFER_PDS_EXEC_BASE else [t for t in T3_CMD if t[0] != 0xab8]) + XFER_EXTRA)
     a.consts(T3_CONST)
     a.st_sa(SA_SELF, SC_XFER, 16)                   # remember the transfer in flight
+    if XFER_CACHE_INVAL:
+        # the caches the transfer's units read through, before its 3D starts
+        a.cache_inval(DCU_INVAL)
+        a.cache_inval(TCU_INVAL)
+        a.i("limm r5, #1")
+        a.i(f"str #{CACHE_INVAL_LAST // 4}, r5")
     # route the transfer's 3D requestor to list 1 (the ctx PD set in 0xc38 above), as
     # do_3d does for a render -- EUR_CR_BIF_BANK0 = 0x101f (EDM=15, TA/3D=list 1). Without
     # it BANK0 stays at its 0x0f idle default (EDM only), so the 3D's client-address reads

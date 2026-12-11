@@ -105,6 +105,22 @@ INV_DONE_3D = int(os.environ.get("UK_INV_DONE_3D", "0"), 0) or 0x5
 WAIT_BOUND = int(os.environ.get("UK_WAIT_BOUND", "0xffff"), 0)
 WAIT_TIMEOUT_WORD = 0x28
 
+# The cache units' control registers, 0x0800-0x0818 (the fact sheet, "Cache
+# units", G: to test). The DCU invalidate: 0x0810 = 1, then EVENT_STATUS2 b7, cleared
+# through EVENT_HOST_CLEAR2. The TCU's: 0x0808 = 1, then EVENT_STATUS b26,
+# cleared through EVENT_HOST_CLEAR. Then 0x0a08 = 1, with no done bit.
+DCU_INVAL = (0x810, CR_EVENT_STATUS2, DCU_INVALID, CR_EVENT_HOST_CLEAR2)
+TCU_INVAL = (0x808, CR_EVENT_STATUS, 0x04000000, CR_EVENT_HOST_CLEAR)
+CACHE_INVAL_LAST = 0xa08
+# With the DCU on (0x0814 = 0xffff, the driver's sgx544_dcu=1) the
+# microkernel's loads go through it, and host-written words (the kernel CCB's
+# offsets, the commands) read stale unless it is invalidated first: each event
+# task invalidates it before its first load, and k_transfer invalidates DCU,
+# TCU and 0x0a08 before the 3D kick. The waits are bounded (WAIT_BOUND), so
+# with the DCU off and no done bit the task still goes on. UK_DCU_INVAL=0
+# builds the image without either.
+EVENT_DCU_INVAL = XFER_CACHE_INVAL = os.environ.get("UK_DCU_INVAL", "1") != "0"
+
 # ---- init -------------------------------------------------------------------
 # init writes nothing to the DPM here: the SGX545's load-select and slot-select
 # registers are U on this core. The event timer init arms is above.

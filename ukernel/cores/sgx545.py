@@ -346,4 +346,14 @@ WAIT_TIMEOUT_WORD = 0x28
 XFER_3D_KICK_BANKS = [0]
 # k_transfer: more (register, command word) pairs after T3_CMD (none here).
 XFER_EXTRA = []
+# Data-cache (DCU) and texture-cache (TCU) invalidates by register, each a
+# (register, status register, done bit, clear register): none here, and no
+# third invalidate register (CACHE_INVAL_LAST). With DCU_INVAL, each event
+# task invalidates the DCU before its first load; with XFER_CACHE_INVAL,
+# k_transfer invalidates DCU, TCU and the last register before its 3D kick.
+DCU_INVAL = None
+TCU_INVAL = None
+CACHE_INVAL_LAST = None
+EVENT_DCU_INVAL = False
+XFER_CACHE_INVAL = False
 TRANSFERCMD_SHARED = 0xac     # ui32SharedCmdCCBOffset points here; command base is 0xac before

@@ -122,6 +122,10 @@
  *                              operand f (with ds0[1]), into ds0[0x30]: which data word an
  *                              operand reads (A runs only if it holds A's task word)
  *                fill=mask     A's task word in the data words of mask (b0 word 0 .. b11)
+ *                r<i><t>=v     task t's (a, b, c) emit register r<i> (0-5): a value, s the
+ *                              destination's address, e its extents (r4a etc. as before)
+ *                dump=1        each task first stores r0-r3 and pa0-pa3 as it starts (at its
+ *                              page + 0x800; printed), and doesn't count
  *                count=0       no counting (one store per task)
  *                temps=n       the tasks' temporaries (default 8)
  *                r4a, r4b, r4c each task's r4; emit=mask  which tasks emit (b0 A; default 7)
@@ -418,8 +422,8 @@ static struct {
 	uint32_t cc[2], inv[2], tb;	/* the two branches: condition, b23, target base */
 	uint32_t w1[2], w2[2];		/* paths A and B: DOUTU words 1 and 2 */
 	uint32_t m, c, w2c;		/* path C: word 1 = (in0 & m) | c, word 2 */
-	int c_task, hi, douta, count, c2, w1_task[2], w2_task[2], probe_s1, probe_s2;
-	uint32_t fill, raw[40], raw_n;
+	int c_task, hi, douta, count, c2, dump, rk[3][6], w1_task[2], w2_task[2], probe_s1, probe_s2;
+	uint32_t fill, raw[40], raw_n, rkv[3][6];
 	uint8_t raw_tok[40];		/* --pe-raw: 1, 2, 3 for the tokens A, B, C */
 	uint32_t temps, r4[3], emit;	/* the tasks' temporaries, r4, which of them emit (b0 A) */
 } pe3c = {
@@ -528,13 +532,26 @@ static uint32_t pe3_task(uint32_t *w, int k, const struct sgxtex_surface *dst)
 		eot_emit_r5_zero ? 0 : (dst->w - 1) | (dst->h - 1) << 12,
 	};
 
-	for (int i = 0; i < 6; i++)
+	for (int i = 0; i < 6; i++) {
 		if (eot_r_set[i] && i != 4)
 			r[i] = eot_r_val[i];
+		/* r<i><task>=: 1 a value, 2 the destination's address, 3 its extents */
+		if (pe3c.rk[k][i])
+			r[i] = pe3c.rk[k][i] == 2 ? dst->addr :
+			       pe3c.rk[k][i] == 3 ? (dst->w - 1) | (dst->h - 1) << 12 : pe3c.rkv[k][i];
+	}
+	if (pe3c.dump) {	/* r0-r3 and pa0-pa3 as the task starts, to base + 0x800 */
+		sgxtex_usse2_limm(w + n, 7, base + 0x800), w[n + 1] |= SKIPINV, n += 2;
+		for (uint32_t i = 0; i < 8; i++) {
+			/* st.a.d r7, #i, r<i> or pa<i - 4> [moe] (sgx2-asm) */
+			w[n++] = (i < 4 ? 0x8001c000u : 0xa001c000u) | i << 7 | (i & 3);
+			w[n++] = 0xf0220000u | SKIPINV;
+		}
+	}
 	sgxtex_usse2_limm(w + n, 0, base), w[n + 1] |= SKIPINV, n += 2;
 	sgxtex_usse2_limm(w + n, 1, PE3_MARK(k)), w[n + 1] |= SKIPINV, n += 2;
 	n += put_si(w + n, u2_st_r0_0_r1);
-	if (pe3c.count) {
+	if (pe3c.count && !pe3c.dump) {
 		n += put_si(w + n, u2_ld_r1_r0_3);
 		n += put_si(w + n, u2_wdf_w);
 		if (pe3c.douta) {
@@ -1473,7 +1490,14 @@ static int parse_pe3(char *arg)
 			pe3c.hi = !!x;
 		else if (!strcmp(t, "douta"))
 			pe3c.douta = x & 3;
-		else if (!strcmp(t, "c2"))
+		else if (!strcmp(t, "dump"))
+			pe3c.dump = !!x;
+		else if (t[0] == 'r' && t[1] >= '0' && t[1] <= '5' && t[2] >= 'a' && t[2] <= 'c' && !t[3]) {
+			int i = t[1] - '0', j = t[2] - 'a';
+
+			pe3c.rk[j][i] = *v == 's' ? 2 : *v == 'e' ? 3 : 1;
+			pe3c.rkv[j][i] = x;
+		} else if (!strcmp(t, "c2"))
 			pe3c.c2 = !!x;
 		else if (!strcmp(t, "count"))
 			pe3c.count = !!x;
@@ -1520,7 +1544,10 @@ static void pe3_report(void)
 
 		printf("--pe3 task %c: %s (0x%08x), count %u", 'A' + k,
 		       p[0] == PE3_MARK(k) ? "ran" : "no marker", p[0], cnt);
-		if (pe3c.douta) {
+		if (pe3c.dump)
+			printf(", at entry r0-r3 %08x %08x %08x %08x pa0-pa3 %08x %08x %08x %08x",
+			       p[0x200], p[0x201], p[0x202], p[0x203], p[0x204], p[0x205], p[0x206], p[0x207]);
+		if (pe3c.douta && !pe3c.dump) {
 			printf(", last pa0 %08x pa1 %08x; log (pa0 pa1):", p[1], p[2]);
 			for (uint32_t i = 0; i < cnt && i < 64; i++)
 				printf(" %08x/%08x", p[4 + 2 * i], p[5 + 2 * i]);

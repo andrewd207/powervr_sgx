@@ -73,6 +73,28 @@ struct pvrsgx_of_soc {
 #define   SGX544_CR_MASTER_CORE_ID_CORES	GENMASK(11, 8)
 #define SGX544_CR_MASTER_CORE_REVISION		0x4014
 
+/*
+ * "The MP register window": 64 KiB of 16 KiB banks, bank 0, the master at
+ * 0x4000 and core i at (i + 2) * 0x4000.
+ */
+#define SGX544_MP_WINDOW_SIZE			SZ_64K
+#define SGX544_MP_BANK_SIZE			SZ_16K
+#define SGX544_MP_CORE_BANK(i)			(((i) + 2) * SGX544_MP_BANK_SIZE)
+#define SGX544_MP_MAX_CORES			2
+
+/*
+ * "Core clocks before the first core access": after power-up the cores'
+ * clocks are off and any read of bank 0 or a core bank hangs the bus. These
+ * three master-bank writes, in this order, switch them on. Their fields are
+ * not known.
+ */
+#define SGX544_CR_MASTER_CORE			0x4000	/* reads 0x3 after power-up */
+#define   SGX544_MASTER_CORE_CLOCKS_ON		0x00000001
+#define SGX544_CR_MASTER_CLK_CTRL_4020		0x4020	/* core clock control 0x4020 */
+#define   SGX544_MASTER_CLK_CTRL_4020_ON	0x000002aa
+#define SGX544_CR_MASTER_CLK_CTRL_4004		0x4004	/* core clock control 0x4004 */
+#define   SGX544_MASTER_CLK_CTRL_4004_ON	0x0000000a
+
 /* The DDK's wait between clearing the R_PRCM GPU gate and the reset. */
 #define SUN6I_GPU_POWER_UP_US			2000
 
@@ -88,14 +110,15 @@ static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
 	struct reset_control *rst;
 	struct resource *res;
 	void __iomem *regs;
-	unsigned int i;
-	u32 id, rev;
+	unsigned int i, cores;
+	u32 id, rev, cid, crev;
 	int err;
 
 	regs = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(regs))
 		return PTR_ERR(regs);
-	if (resource_size(res) < SGX544_CR_MASTER_CORE_REVISION + 4)
+	/* The whole MP window, core banks included. */
+	if (resource_size(res) < SGX544_MP_WINDOW_SIZE)
 		return -ENODEV;
 
 	/*
@@ -130,15 +153,32 @@ static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
 	if (err)
 		goto out_reset;
 
-	/* Safe before any reset sequence; logged first, should the master reads hang. */
-	id = readl(regs + SGX544_CR_CORE_ID);
-	rev = readl(regs + SGX544_CR_CORE_REVISION);
-	dev_info(dev, "SGX core id 0x%08x revision 0x%08x (SGX%u, %lu MHz)\n",
-		 id, rev, soc->core, clk_get_rate(clks[SUN6I_GPU_CLK_CORE].clk) / 1000000);
+	/* Only the master bank answers until the cores' clocks are on. */
 	id = readl(regs + SGX544_CR_MASTER_CORE_ID);
 	rev = readl(regs + SGX544_CR_MASTER_CORE_REVISION);
-	dev_info(dev, "SGX master core id 0x%08x revision 0x%08x (%lu cores)\n",
-		 id, rev, FIELD_GET(SGX544_CR_MASTER_CORE_ID_CORES, id));
+	cores = FIELD_GET(SGX544_CR_MASTER_CORE_ID_CORES, id);
+	dev_info(dev, "SGX master core id 0x%08x revision 0x%08x (%u cores, %lu MHz)\n",
+		 id, rev, cores, clk_get_rate(clks[SUN6I_GPU_CLK_CORE].clk) / 1000000);
+	if (cores > SGX544_MP_MAX_CORES) {
+		dev_warn(dev, "%u cores reported; reading the first %u\n",
+			 cores, SGX544_MP_MAX_CORES);
+		cores = SGX544_MP_MAX_CORES;
+	}
+
+	writel(SGX544_MASTER_CORE_CLOCKS_ON, regs + SGX544_CR_MASTER_CORE);
+	writel(SGX544_MASTER_CLK_CTRL_4020_ON, regs + SGX544_CR_MASTER_CLK_CTRL_4020);
+	writel(SGX544_MASTER_CLK_CTRL_4004_ON, regs + SGX544_CR_MASTER_CLK_CTRL_4004);
+
+	id = readl(regs + SGX544_CR_CORE_ID);
+	rev = readl(regs + SGX544_CR_CORE_REVISION);
+	dev_info(dev, "SGX core id 0x%08x revision 0x%08x (SGX%u)\n", id, rev, soc->core);
+	for (i = 0; i < cores; i++) {
+		cid = readl(regs + SGX544_MP_CORE_BANK(i) + SGX544_CR_CORE_ID);
+		crev = readl(regs + SGX544_MP_CORE_BANK(i) + SGX544_CR_CORE_REVISION);
+		dev_info(dev, "SGX core %u id 0x%08x revision 0x%08x\n", i, cid, crev);
+		if (cid != id || crev != rev)
+			dev_warn(dev, "SGX core %u differs from bank 0\n", i);
+	}
 	dev_info(dev, "this driver can't run an SGX%u yet; not touching it further\n",
 		 soc->core);
 

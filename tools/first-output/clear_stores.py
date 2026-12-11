@@ -19,8 +19,41 @@ no more temporaries. Any other block (or --unrolled) is one store per pixel (the
 store offset is 7 bits, so the pointer moves on once a row) and must fit one code
 base window (32 KiB on an SGX530: about 32 x 32 pixels).
 See docs/porting/first-output.md.
+
+    clear_stores.py --usse2 [--no-end-word] ADDR COLOUR W H PITCH_PIXELS > clear.s
+    sgx2-asm clear.s > clear.hex
+
+The same clear for a USSE2 core (the SGX544), with only what sgx2.xml encodes:
+no phas or idf; st.a.d with [moe], which stores to base + 4*i there
+(usse2-isa.md, "Settled on the hardware"); wdf; then the word fa440700 (left
+out with --no-end-word) and nop [end]. A full-width block is one loop, any
+other one loop a row. powervr_sgx_blit builds this itself on the SGX544
+(sgxtex_usse2_clear_stores, which tools/tex/check_c.py compares with this).
 """
 import sys
+
+
+def usse2(argv):
+    end_word = "--no-end-word" not in argv
+    addr, colour, w, h, pitch = (int(a, 0) for a in argv if not a.startswith("--"))
+    one = pitch == w
+    rows, count = (1, w * h) if one else (h, w)
+    if not 0 < count <= 0xffff:
+        sys.exit("the loop's 16-bit counter: W x H (full width) or W must be 1-65535")
+    out = [f"limm r1, #{colour:#x}", "limm r3, #4"]
+    for y in range(rows):
+        out += [f"limm r0, #{addr + y * pitch * 4:#x}", f"limm r2, #{count}",
+                "st.a.d r0, #0, r1 [moe]",       # base + 4*0 with moe
+                "imae r0, r3, #1, r0 [t2=u32]",  # r0 += 4
+                "test.isubu16.ne p0, r2, r2, #1",
+                "(p0) br #-3"]                   # relative to the branch, in instructions
+    out += ["wdf"] + (["fa440700"] if end_word else []) + ["nop [end]"] + ["nop"] * 16
+    return out
+
+
+if sys.argv[1:2] == ["--usse2"]:
+    print("\n".join(usse2(sys.argv[2:])))
+    sys.exit(0)
 
 unrolled = sys.argv[1:2] == ["--unrolled"]
 addr, colour, w, h, pitch = (int(a, 0) for a in sys.argv[1 + unrolled:6 + unrolled])

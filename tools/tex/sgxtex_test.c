@@ -61,5 +61,23 @@ int main(void)
 			printf("\n");
 		}
 	}
+	{
+		/* the SGX544's clear of stores: check_c.py assembles clear_stores.py --usse2 to compare */
+		static const uint32_t cl[][6] = { { 0x3000a000, 0xff00ff00, 64, 64, 64, 1 },
+						  { 0x3000a000, 0x12345678, 16, 16, 64, 1 },
+						  { 0x30010000, 0xcafef00d, 1, 1, 64, 0 } };
+		uint32_t w[2048];
+
+		for (unsigned i = 0; i < sizeof cl / sizeof *cl; i++) {
+			uint32_t n = sgxtex_usse2_clear_stores(w, 2048, cl[i][0], cl[i][1], cl[i][2], cl[i][3],
+							       cl[i][4], cl[i][5]);
+
+			printf("usse2clear %#x %#x %u %u %u %u", cl[i][0], cl[i][1], cl[i][2], cl[i][3], cl[i][4],
+			       cl[i][5]);
+			for (uint32_t j = 0; j < n; j++)
+				printf(" %#x", w[j]);
+			printf("\n");
+		}
+	}
 	return 0;
 }

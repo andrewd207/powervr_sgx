@@ -58,6 +58,17 @@
  *              iterator word; or: ORed into its DOUTU word 0; first: the DOUTI before the DOUTU
  *   -F val     tile (0,0) of the clear's destination starts as val, not 0
  *   -M w0,w1,w2,w3[,ctl]   the end of tile DMAs these into pa0-pa3 (ctl default 0x80000003)
+ *   -l n       tiles 2^n pixels wide (the SGX544's default 4; its width is open)
+ *   -N         (USSE2) programs end with `nop [end]` alone, not `fa440700; nop [end]`
+ *
+ * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
+ * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
+ * instance writing the whole block with st.a.d [moe]), the end-of-tile task, the emit
+ * slot and the secondary program `fa440700; nop [end]`, a pixel-event program of one
+ * DOUTU (as -V, word 1 0 unless given) and the clear task 4 temporaries (-t 1) unless
+ * -t is given. The copies need the PBE, and no USSE2 emit to the PBE is in sgx2.xml,
+ * so they are refused. -S replaces the clear as on any core (sgx2-asm words). The
+ * driver takes USSE2 code only with allow_unisolated=1.
  *
  * Cases, 64x64 BGRA8888:
  *   clear    nothing  -> strided            every pixel the clear shader's colour
@@ -303,6 +314,11 @@ static int temps_set;
 static int ev_temps_set;
 static uint32_t ev_temps;
 static uint32_t temps_field;
+/* -l: tile width log2; -N (USSE2): no fa440700 before nop [end] */
+static int tile_log2_set, no_end_word;
+/* -S given (USSE2: -K alone only changes the colour of the clear of stores) */
+static int clear_s;
+static uint32_t tile_log2;
 static int pbe_set[5];
 static uint32_t pbe_val[5];
 /* -K (bring-up): the clear writes 0x12345678 instead, to tell its pixels from other writes */
@@ -391,6 +407,13 @@ static void programs(void)
 	if (pe_tile535 || core_cfg.sgx530)
 		put(&usse, emit, (const uint32_t[2]){ 0, 0xf8348000 }, 2);
 	put(&usse, nop, sgxtex_nop_shader, 4);
+	if (core_cfg.usse2) {	/* the SGX545's emit shader is USSE1: its slot ends too */
+		uint32_t w[4];
+		uint32_t n = sgxtex_usse2_nop(w, !no_end_word);
+
+		put(&usse, emit, w, n);
+		put(&usse, nop, w, n);
+	}
 	if (obj_words && obj_in_usse) {	/* below 0x200: uploaded with the static programs */
 		obj_use = usse.va + obj_in_usse;
 		put(&usse, obj_use, obj_shader, obj_words);
@@ -402,9 +425,11 @@ static void programs(void)
 	}
 	if (core_cfg.sgx530)
 		put(&usse, X.copy_use, sgxtex_copy_shader_530, 2);
-	else
+	else if (!core_cfg.usse2)
 		put(&usse, X.copy_use, sgxtex_copy_shader, 4);
-	if (clear_words * 4 > 0x200 - clear_off) {
+	if (core_cfg.usse2 && !clear_user) {
+		/* USSE2: the clear of stores, once main() knows its destination (usse2_clear) */
+	} else if (clear_words * 4 > 0x200 - clear_off) {
 		clear_bo = bo(DRM_POWERVR_SGX_HEAP_USSE_PIXEL, clear_bo_off + clear_words * 4);
 		clear_use = clear_bo.va + clear_bo_off;
 		put(&clear_bo, clear_use, clear_shader, clear_words);
@@ -585,7 +610,10 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	}
 	if (eot_nop) {
 		memset(b.eot, 0, sizeof(b.eot));
-		memcpy(b.eot, sgxtex_nop_shader, sizeof(sgxtex_nop_shader));
+		if (core_cfg.usse2)
+			sgxtex_usse2_nop(b.eot, !no_end_word);
+		else
+			memcpy(b.eot, sgxtex_nop_shader, sizeof(sgxtex_nop_shader));
 	}
 	if (eot_n) {
 		put(&usse, X.eot_use, eot_words, eot_n);
@@ -710,6 +738,25 @@ static uint32_t clear_colour(uint32_t x, uint32_t y)
 }
 
 /*
+ * USSE2 (SGX544): the clear as stores of CLEAR_COLOUR into the clear_w x clear_w
+ * block at dst (pitch 64), in a code object of its own; -t is its temporaries.
+ */
+static void usse2_clear(uint32_t dst)
+{
+	clear_words = sgxtex_usse2_clear_stores(clear_shader, sizeof(clear_shader) / 4, dst, CLEAR_COLOUR,
+						 clear_w, clear_w, 64, !no_end_word);
+	if (!clear_words)
+		die("the clear of stores doesn't fit", EINVAL);
+	clear_bo = bo(DRM_POWERVR_SGX_HEAP_USSE_PIXEL, clear_bo_off + clear_words * 4);
+	clear_use = clear_bo.va + clear_bo_off;
+	put(&clear_bo, clear_use, clear_shader, clear_words);
+	upload(&clear_bo, clear_use, clear_words * 4);
+	if (verbose)
+		printf("USSE2 clear: %u words of stores at 0x%08x, %ux%u at 0x%08x\n", clear_words, clear_use,
+		       clear_w, clear_w, dst);
+}
+
+/*
  * The core's words for sgxtex: an SGX530 (core id 0x0112) has 8-word PDS data,
  * 16-pixel-wide tiles, and the DOUTU form and code window DEV_QUERY reports.
  */
@@ -740,15 +787,25 @@ static void set_core(const struct drm_powervr_sgx_heap *use)
 		c.tile_w_log2 = 4;
 		c.sgx530 = 1;
 	}
+	/* SGX544: 8-word PDS data (K); the tile width is open: 16 unless -l says */
+	if (gi.core_id >> 16 == 0x0119) {
+		c.pds_8word = 1;
+		c.tile_w_log2 = 4;
+		c.usse2 = 1;
+	}
+	if (tile_log2_set)
+		c.tile_w_log2 = tile_log2;
 	c.pe_tile535 = pe_tile535;
 	memcpy(c.pe_tile, pe_tile, sizeof(pe_tile));
 	c.pe_ptoff_mask = ptoff_mask;
 	c.pe_ptoff_eot = ptoff_eot;
 	c.pe_eot_w0_or = eot_w0_or;
 	if (verbose)
-		printf("core id 0x%08x: PDS %s, code window 2^%u, DOUTU offset in %s, tiles %u wide\n",
+		printf("core id 0x%08x: PDS %s, code window 2^%u, DOUTU offset in %s, tiles %u wide%s\n",
 		       gi.core_id, c.pds_8word ? "8-word" : "2-dword", c.use_window_log2,
-		       c.doutu_offset_bytes ? "bytes" : "instructions", 1u << c.tile_w_log2);
+		       c.doutu_offset_bytes ? "bytes" : "instructions", 1u << c.tile_w_log2,
+		       c.usse2 ? (no_end_word ? ", USSE2, nop [end] alone" : ", USSE2, fa440700 before nop [end]") :
+				 "");
 	core_cfg = c;
 	sgxtex_set_core(&c);
 }
@@ -802,7 +859,7 @@ int main(int argc, char **argv)
 	uint32_t pad = 0;
 
 	static const char *opts =
-		"vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:";
+		"vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:N";
 
 	while ((opt = getopt(argc, argv, opts)) != -1) {
 		switch (opt) {
@@ -817,6 +874,7 @@ int main(int argc, char **argv)
 		case 'S': /* (bring-up) the clear shader as hex words, low word first, or @file of them (whitespace-separated) */
 			clear_words = 0;
 			clear_user = 1;
+			clear_s = 1;
 			if (*optarg == '@') {
 				FILE *f = fopen(optarg + 1, "r");
 				unsigned int v;
@@ -881,6 +939,8 @@ int main(int argc, char **argv)
 				obj_shader[obj_words++] = strtoul(t, NULL, 16);
 			break;
 		case 'D': dump_nonzero = 1; break;
+		case 'l': tile_log2 = strtoul(optarg, NULL, 0) & 7; tile_log2_set = 1; break;
+		case 'N': no_end_word = 1; break;
 		case 'j': ptoff_eot = 1; break;
 		case 'Y': per_tile_jobs = 1; break;
 		case 'U': eot_w0_or = strtoul(optarg, NULL, 0); break;
@@ -984,6 +1044,24 @@ int main(int argc, char **argv)
 		clear_shader[1] = clear_shader[3] | 0x00800000;
 		clear_words = 2;
 	}
+	if (core_cfg.usse2) {
+		if (!clear_only) {
+			fprintf(stderr, "powervr_sgx_blit: the SGX544 runs only -c: the copies need the PBE, "
+					"and sgx2.xml has no USSE2 emit to it\n");
+			return 2;
+		}
+		eot_nop = eot_nop ? eot_nop : 1;	/* the end-of-tile task ends at once */
+		if (!event_simple) {			/* one DOUTU: no PDS form but DOUTU and HALT has run */
+			event_simple = 1;
+			event_w1 = 0;
+		}
+		if (!clear_s)				/* -K: the colour only */
+			clear_user = 0;
+		if (!temps_set) {			/* r0-r3 for the clear of stores */
+			temps_set = 1;
+			temps_field = 1;
+		}
+	}
 	programs();
 	if (pbe_ptr)
 		pbeblk = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x1000);
@@ -994,6 +1072,8 @@ int main(int argc, char **argv)
 	sb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 64 * 64 * 4);
 	if (verbose)
 		printf("clear/copy destination at 0x%08x\n", sb.va);
+	if (core_cfg.usse2 && !clear_user)
+		usse2_clear(sb.va);
 	tw = bo(DRM_POWERVR_SGX_HEAP_TEXTURE, 64 * 64 * 4);
 	lin = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 64 * 64 * 4);
 	mip = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 32 * 32 * 4);

@@ -262,6 +262,7 @@ struct sgxtex_core {
 	uint32_t pe_dma[2];		/* bring-up: end of tile DMAs these (address, control) into pa, not DOUTA */
 	int pe_ptoff_eot;		/* bring-up: the ptoff event runs the end-of-tile program too */
 	uint32_t pe_eot_w0_or;		/* bring-up: bits ORed into the end-of-tile task's DOUTU word 0 */
+	int usse2;			/* USSE2 (SGX544): the programs below are USSE1, use sgxtex_usse2_* */
 };
 void sgxtex_set_core(const struct sgxtex_core *c);
 
@@ -276,5 +277,30 @@ uint32_t sgxtex_pds_layout(uint32_t *dst, const uint32_t *src, uint32_t rows, ui
 
 /* a background pixel program (3 data rows, as the blit's) that runs use_addr's shader, no iterations */
 void sgxtex_clear_pixel_program(uint32_t *pds, uint32_t use_addr);
+
+/* ---- USSE2 (SGX544): only words mesa/src/sgx/isa/sgx2.xml encodes ---- */
+
+/*
+ * The end of a USSE2 program: `nop [end]` (h18), with end_word the word
+ * 00000000 fa440700 before it, which an SGX544 EDM task needs before its end
+ * (docs/porting/cores/sgx544-a31.md); whether a pixel task does is open.
+ * Returns the words written (2 or 4).
+ */
+uint32_t sgxtex_usse2_nop(uint32_t *out, int end_word);
+/* limm rN, #imm (2 words) */
+void sgxtex_usse2_limm(uint32_t *out, uint32_t reg, uint32_t imm);
+/*
+ * A clear made of stores (docs/porting/first-output.md, step 3): colour into
+ * the w x h block of 32-bit pixels at addr, pitch pixels a row, with
+ * st.a.d [moe] (base + 4·i), then wdf and the end. Every instance writes the
+ * whole block. r0-r3 only. A full-width block is one loop (w·h up to 65535),
+ * anything else one loop a row (w up to 65535); then 16 nops, so the program
+ * is longer than the blit's inline slot and gets a code object of its own.
+ * tools/first-output/clear_stores.py --usse2 writes the same as sgx2-asm
+ * source. Returns the words written, 0 if it doesn't fit in max_words or
+ * a counter would overflow.
+ */
+uint32_t sgxtex_usse2_clear_stores(uint32_t *out, uint32_t max_words, uint32_t addr, uint32_t colour,
+				   uint32_t w, uint32_t h, uint32_t pitch, int end_word);
 
 #endif

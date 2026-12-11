@@ -615,3 +615,60 @@ static void pixel_event(uint32_t *p, uint32_t eot_use, uint32_t emit_use, uint32
 
 const uint32_t sgxtex_nop_shader[4] = { 0x00000000, 0xfa440700, 0x00000000, 0xf8040140 };
 const uint32_t sgxtex_emit_shader[6] = { 0x00000000, 0xfa440700, 0x00000000, 0xfca00000, 0x80200000, 0xfb260040 };
+
+/* ---- USSE2: words from sgx2-asm (mesa/src/sgx/isa/sgx2.xml), low word first ---- */
+
+static const uint32_t u2_st[2] = { 0x80000001, 0xf0220000 };	/* st.a.d r0, #0, r1 [moe] */
+static const uint32_t u2_imae[2] = { 0x8000c080, 0xa8020080 };	/* imae r0, r3, #1, r0 [t2=u32] */
+static const uint32_t u2_test[2] = { 0x20568101, 0x48010280 };	/* test.isubu16.ne p0, r2, r2, #1 */
+static const uint32_t u2_br_back3[2] = { 0x000ffffd, 0xf9000040 };	/* (p0) br #-3 */
+static const uint32_t u2_wdf[2] = { 0x00000000, 0xf9200000 };	/* wdf */
+static const uint32_t u2_endword[2] = { 0x00000000, 0xfa440700 };	/* fa440700 */
+static const uint32_t u2_nop_end[2] = { 0x00000000, 0xf8040140 };	/* nop [end] */
+static const uint32_t u2_nop[2] = { 0x00000000, 0xf8000140 };	/* nop */
+
+void sgxtex_usse2_limm(uint32_t *out, uint32_t reg, uint32_t imm)
+{
+	/* bits 0-20 in l0-20, the register in l21-27; bits 21-25 in h4-8, 26-31 in h12-17 */
+	out[0] = (imm & 0x1fffff) | (reg & 0x7f) << 21;
+	out[1] = 0xfc200000 | ((imm >> 21) & 0x1f) << 4 | (imm >> 26) << 12;
+}
+
+uint32_t sgxtex_usse2_nop(uint32_t *out, int end_word)
+{
+	uint32_t n = 0;
+
+	if (end_word) {
+		memcpy(out, u2_endword, 8);
+		n = 2;
+	}
+	memcpy(out + n, u2_nop_end, 8);
+	return n + 2;
+}
+
+uint32_t sgxtex_usse2_clear_stores(uint32_t *out, uint32_t max_words, uint32_t addr, uint32_t colour,
+				   uint32_t w, uint32_t h, uint32_t pitch, int end_word)
+{
+	const int one = pitch == w;
+	const uint32_t rows = one ? 1 : h, count = one ? w * h : w;
+	const uint32_t need = 2 * (2 + rows * 6 + 1 + 2 + 16);
+	uint32_t n = 0;
+
+	if (!w || !h || count > 0xffff || (one && h > 0xffff / w) || need > max_words)
+		return 0;
+	sgxtex_usse2_limm(out + n, 1, colour), n += 2;
+	sgxtex_usse2_limm(out + n, 3, 4), n += 2;
+	for (uint32_t y = 0; y < rows; y++) {
+		sgxtex_usse2_limm(out + n, 0, addr + y * pitch * 4), n += 2;
+		sgxtex_usse2_limm(out + n, 2, count), n += 2;
+		memcpy(out + n, u2_st, 8), n += 2;
+		memcpy(out + n, u2_imae, 8), n += 2;
+		memcpy(out + n, u2_test, 8), n += 2;
+		memcpy(out + n, u2_br_back3, 8), n += 2;
+	}
+	memcpy(out + n, u2_wdf, 8), n += 2;
+	n += sgxtex_usse2_nop(out + n, end_word);
+	for (int i = 0; i < 16; i++)
+		memcpy(out + n, u2_nop, 8), n += 2;
+	return n;
+}

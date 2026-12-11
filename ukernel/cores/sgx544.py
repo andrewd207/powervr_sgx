@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright © 2026 Joseph Telaak
+"""Per-core microkernel configuration for the SGX544MP2 of the Allwinner A31
+(docs/UKERNEL-TOOLING.md §3; the bring-up plan's stage 5,
+docs/porting/cores/sgx544-a31-plan.md).
+
+Sources: the fact sheet docs/porting/cores/sgx544-a31.md and the plan, whose
+tags each value carries: K (the A31 DDK's GPL/MIT kernel headers), C
+(confirmed on the A31 board, with its date), D (derived), G (a guess), U
+(unknown). Where the plan has nothing for this core, the SGX545's value stands
+in and is marked U: those registers (TA, 3D, DPM, ISP, PBE) belong to stages 6
+and 7, and no TA, 3D or transfer command may reach this image until they are
+known.
+
+The core is USSE2 (ISA = "usse2"): build.py assembles the handlers through
+sgx2-asm with the per-ISA layer in usse2.py, which refuses every form with no
+known USSE2 encoding unless a build names it in UK_USSE2_GUESS.
+
+The microkernel runs on core 0, the core the event PDS starts (the fact sheet,
+"The first task ran"). Which of the four register banks its ldr/str reach is
+U: the offsets below are a core bank's, which is a guess.
+"""
+# The host interface is not the core's: the control block, the host control
+# block, the kernel CCB command and the client commands are the layout the
+# driver writes (drm/powervr_sgx/pvrsgx_fwif.h) and the microkernel reads, the
+# same on every core. Take it from the SGX545's file; everything after this
+# import that names a register or an event bit is this core's.
+from cores.sgx545 import *  # noqa: F401,F403
+from cores import sgx545 as _sgx545
+
+CORE_NAME = "sgx544"
+ISA = "usse2"
+MISC_CORE = 544              # get-misc-info's core number
+
+# ---- identification (K; C 2026-12-10: 0x01191201, 0x00010105 in every bank)
+CR_CORE_ID = 0x20
+CR_CORE_REVISION = 0x24
+
+# ---- events -----------------------------------------------------------------
+# The status/enable/clear pairs keep the SGX545's offsets (plan §1.2,
+# "Unchanged", K). EVENT_STATUS read and EVENT_HOST_CLEAR written on the board
+# (C 2026-12-10).
+CR_EVENT_STATUS = 0x12C
+CR_EVENT_HOST_CLEAR = 0x134
+CR_EVENT_STATUS2 = 0x118
+CR_EVENT_HOST_CLEAR2 = 0x114
+# EVENT_TIMER: b24 enables, b0-23 the period (K); the timer raises
+# EVENT_STATUS b29 (C 2026-12-10).
+CR_EVENT_TIMER = 0xACC
+EVENT_TIMER_ENABLE = 0x01000000
+EVENT_TIMER = 0x20000000
+# SW_EVENT, EVENT_STATUS b14: what the stock interrupt handler services and the
+# only host enable the stock init sets (K, and the stock script part 2). Whether
+# the EDM's write of it in core 0 reaches the host interrupt, which is enabled,
+# read and cleared through bank 0 (C 2026-12-10), is U.
+SW_EVENT = 0x4000
+# EVENT_STATUS2 DCU_INVAL is b7 here (b10 on the SGX545; plan §1.2, K).
+DCU_INVALID = 0x80
+# The other EVENT_STATUS bits the event entry acknowledges and dispatches on
+# (0x1, 0x6, 0x1000, 0x2000, 0x40000, 0x800000) are written as literals in
+# ukernel.py. The plan gives EVENT_STATUS "as the SGX545 except
+# TCU_INVALCOMPLETE b26 and OTPM_LOADED b21" (K), so they stand; their units
+# are stage 6 and 7 work.
+
+# ---- caches -----------------------------------------------------------------
+# BIF: no INVALDC or FLUSH in BIF_CTRL; BIF_CTRL_INVAL (0x0c34) has ALL b3 and
+# PTE b2, and the DDK invalidates the directory cache there when the register
+# exists (plan §1.2 and §1.4, K). Whether it clears itself, and so whether the
+# 0 written after the pulse matters, is U.
+CR_BIF_INVAL = 0xC34
+BIF_INVAL_PD = 0x8
+BIF_INVAL_PT = 0x4
+# No MADD: the SGX544's clock gating names no MADD unit and its EVENT_STATUS b26
+# is TCU_INVALCOMPLETE (plan §1.2, K). How this core invalidates its data cache
+# (the DCUs) from the microkernel is U, so a command's INVAL_DATA does nothing
+# here and the TA/3D invalidates skip the MADD.
+HAS_MADD = False
+CR_MADD_INVAL = None
+MADD_INVAL_BIT = None
+EV_MADD_DONE = None
+# PDS_INV0/1 (TA and 3D side) and PDS_INV_CSC keep their offsets (K).
+CR_PDS_INV0 = 0xAD0
+CR_PDS_INV1 = 0xAD4
+CR_PDS_INV_CSC = 0xAE0
+# USE cache invalidate: not in the plan's lists. U, the SGX545's.
+CR_USE_INVAL = _sgx545.CR_USE_INVAL
+# The invalidate-done status and its acknowledge, and the done masks the waits
+# spin on (the bounded waits): U, the SGX545's. Stage 6 finds the 3D side's
+# (plan stage 6: "the 3D-side invalidate-done mask").
+CR_INV_DONE = _sgx545.CR_INV_DONE
+CR_EVENT_HOST_CLEAR_0x140 = _sgx545.CR_EVENT_HOST_CLEAR_0x140
+INV_DONE_TA = _sgx545.INV_DONE_TA
+INV_DONE_3D = _sgx545.INV_DONE_3D
+
+# ---- init -------------------------------------------------------------------
+# init writes nothing to the DPM here: the SGX545's load-select and slot-select
+# registers are U on this core. The event timer init arms is above.
+INIT_ZERO_REGS = []
+
+# ---- TA, 3D, DPM and transfers: U, the SGX545's (stages 6 and 7) ------------
+CR_TA_KICK = _sgx545.CR_TA_KICK
+CR_3D_KICK = _sgx545.CR_3D_KICK
+CR_DPM_STATE = _sgx545.CR_DPM_STATE
+CR_DPM_CONTROL = _sgx545.CR_DPM_CONTROL
+CR_DPM_FL_MODE = _sgx545.CR_DPM_FL_MODE
+CR_DPM_TA_FL = _sgx545.CR_DPM_TA_FL
+CR_DPM_3D_FL = _sgx545.CR_DPM_3D_FL
+CR_DPM_OOM = _sgx545.CR_DPM_OOM
+CR_DPM_LOADSEL = _sgx545.CR_DPM_LOADSEL
+CR_OTPM = _sgx545.CR_OTPM
+CR_TPC = _sgx545.CR_TPC
+TA_PB = _sgx545.TA_PB
+TA_TE = _sgx545.TA_TE
+TA_RT = _sgx545.TA_RT
+TA_RD = _sgx545.TA_RD
+D3_RD = _sgx545.D3_RD
+D3_CONST = _sgx545.D3_CONST
+T3_CMD = _sgx545.T3_CMD
+T3_CONST = _sgx545.T3_CONST

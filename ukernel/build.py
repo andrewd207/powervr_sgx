@@ -11,7 +11,11 @@ and a manifest of its entry offsets.
 `SGX_CORE` does the same and, if set, wins.
 
 Lines are assembled by the `sgx-asm` host tool built from mesa/src/sgx/isa's
-`sgx.xml`: point `SGX_ASM` at it (`ukernel/sgx-asm.sh` builds one). Labels
+`sgx.xml`: point `SGX_ASM` at it (`ukernel/sgx-asm.sh` builds one). A USSE2
+core (its config's `ISA = "usse2"`, the SGX544) goes through `usse2.py` and
+`sgx2-asm` instead (`SGX2_ASM`, or the sgx2-asm beside `SGX_ASM`); the forms
+with no known USSE2 encoding stop the build unless `UK_USSE2_GUESS` names them
+(usse2.py), and those are encoded by `sgx-asm`. Labels
 resolve to byte offsets of branch/entry targets, and the result is written little-endian, 8 bytes per
 instruction. The manifest gives srvinit the entry offsets it must point its
 PDS programs and host-kick table at — the open equivalent of the DDK build's
@@ -44,6 +48,9 @@ _select_core()
 
 import ukernel  # noqa: E402
 
+ISA = getattr(ukernel, "ISA", "usse1")    # the core config's instruction set
+GUESSES = {}      # a USSE2 build's UK_USSE2_GUESS forms used: form -> (count, "sgx545"/"drop")
+
 
 def resolve():
     """Resolve the program to an ordered list of encodable items plus the
@@ -51,12 +58,21 @@ def resolve():
     every immediate numeric (branch targets and per-core symbols resolved here), or
     ("raw", (lo, hi)) for a pre-encoded word. The assembler never sees a symbol."""
     a = ukernel.program()
+    lines = a.lines
+    if ISA == "usse2":                      # the per-ISA layer (usse2.py)
+        import usse2
+        try:
+            lines, used = usse2.translate(lines, usse2.parse_guesses(
+                os.environ.get("UK_USSE2_GUESS")))
+        except (usse2.Gap, ValueError) as e:
+            sys.exit(f"build.py: {ukernel.CORE_NAME}: {e}")
+        GUESSES.update(used)
     # first pass: assign each real instruction an index; labels mark the next one
     idx = 0
     pending = []
     offset = {}
     patches = {}                  # name -> instruction index (patch sites)
-    for kind, val in a.lines:
+    for kind, val in lines:
         if kind == "label":
             pending.append(val)
         else:
@@ -73,11 +89,15 @@ def resolve():
     import re
     items = []
     idx = 0
-    for kind, val in a.lines:
+    for kind, val in lines:
         if kind == "label":
             continue
         if kind == "raw":                      # a pre-encoded (hi, lo) word
             items.append(("raw", (val[1], val[0])))
+            idx += 1
+            continue
+        if kind == "i45":                      # a USSE2 gap built as the SGX545's word
+            items.append(("text45", val))
             idx += 1
             continue
         if kind == "patch":
@@ -99,35 +119,57 @@ def resolve():
     return items, offset, patches
 
 
-def _encode_sgxasm(items, tool):
-    """Assemble the text items through the `sgx-asm` host tool (built from
-    mesa/src/sgx/isa's sgx.xml). sgx-asm takes fully-resolved text, one
-    instruction per line, and `-b` emits raw little-endian lo,hi per instruction;
-    raw items are spliced back at their positions (docs/UKERNEL-TOOLING.md §2)."""
+def _run_asm(tool, core, text_lines):
+    """One run of an assembler over the lines; the (lo, hi) of each."""
     import subprocess
-    text_lines = [t for kind, t in items if kind == "text"]
-    proc = subprocess.run([tool, "-b", "-c", ukernel.CORE_NAME],
+    if not text_lines:
+        return []
+    proc = subprocess.run([tool, "-b", "-c", core],
                           input=("\n".join(text_lines) + "\n").encode(),
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if proc.returncode != 0:
-        sys.exit(f"sgx-asm ({tool}) failed:\n{proc.stderr.decode(errors='replace')}")
+        sys.exit(f"{os.path.basename(tool)} ({tool}) failed:\n"
+                 f"{proc.stderr.decode(errors='replace')}")
     blob = proc.stdout
     if len(blob) != 8 * len(text_lines):
-        sys.exit(f"sgx-asm emitted {len(blob)} bytes for {len(text_lines)} instructions")
-    enc = [struct.unpack_from("<II", blob, 8 * i) for i in range(len(text_lines))]  # (lo, hi)
-    words, ti = [], 0
+        sys.exit(f"{tool} emitted {len(blob)} bytes for {len(text_lines)} instructions")
+    return [struct.unpack_from("<II", blob, 8 * i) for i in range(len(text_lines))]
+
+
+def _encode_sgxasm(items, tool, tool45=None):
+    """Assemble the text items through the `sgx-asm` host tool (built from
+    mesa/src/sgx/isa's sgx.xml), or for a USSE2 core `sgx2-asm` (sgx2.xml).
+    The tool takes fully-resolved text, one instruction per line, and `-b`
+    emits raw little-endian lo,hi per instruction; raw items, and a USSE2
+    core's guessed forms (text45, through tool45 = sgx-asm as the SGX545), are
+    spliced back at their positions (docs/UKERNEL-TOOLING.md §2)."""
+    enc = iter(_run_asm(tool, ukernel.CORE_NAME,
+                        [t for kind, t in items if kind == "text"]))
+    t45 = [t for kind, t in items if kind == "text45"]
+    enc45 = iter(_run_asm(tool45, "sgx545", t45) if t45 else [])
+    words = []
     for kind, v in items:
         if kind == "raw":
             words.append(v)
+        elif kind == "text45":
+            words.append(next(enc45))
         else:
-            words.append(enc[ti])
-            ti += 1
+            words.append(next(enc))
     return words
 
 
 def assemble():
     items, offset, patches = resolve()
     tool = os.environ.get("SGX_ASM")
+    if ISA == "usse2":
+        tool2 = os.environ.get("SGX2_ASM") or (
+            tool and os.path.join(os.path.dirname(tool), "sgx2-asm"))
+        if not tool2 or not os.path.exists(tool2):
+            sys.exit("build.py: set SGX2_ASM to an sgx2-asm, or SGX_ASM to an sgx-asm with "
+                     "sgx2-asm beside it (sh ukernel/sgx-asm.sh DIR builds both)")
+        if any(kind == "text45" for kind, _ in items) and not tool:
+            sys.exit("build.py: UK_USSE2_GUESS forms are encoded by sgx-asm: set SGX_ASM")
+        return _encode_sgxasm(items, tool2, tool), offset, patches, "sgx2-asm"
     if not tool:
         sys.exit("build.py: set SGX_ASM to an sgx-asm (sh ukernel/sgx-asm.sh DIR builds DIR/sgx-asm)")
     return _encode_sgxasm(items, tool), offset, patches, "sgx-asm"
@@ -159,10 +201,15 @@ def main():
         "instructions": len(words),
         "features": features,
         "build_id": build_id,
-        "assembler": used,                  # "sgx-asm" (from sgx.xml)
+        "assembler": used,                  # "sgx-asm" (sgx.xml) or "sgx2-asm" (sgx2.xml)
         "entries": {k: v * 8 for k, v in offset.items()},    # byte offsets
         "patches": {k: v * 8 for k, v in patches.items()},   # limm sites the loader fills
     }
+    if ISA != "usse1":
+        manifest["isa"] = ISA
+        # the forms built from a guess (usse2.py), each with its use count: an image
+        # with any is for testing those guesses on the hardware
+        manifest["guesses"] = {k: {"uses": n, "as": how} for k, (n, how) in sorted(GUESSES.items())}
     with open(man, "w") as f:
         json.dump(manifest, f, indent=2)
     # a flat sidecar srvinit -o reads (plain text, fscanf-friendly): the entry
@@ -172,6 +219,9 @@ def main():
         for name, i in patches.items():
             f.write(f"patch {name} {i * 8}\n")
     print(f"{out}: {len(data)} bytes, {len(words)} instructions, assembled with {used}")
+    if GUESSES:
+        print(f"{out}: built with guesses for " + ", ".join(
+            f"{k} ({n}, {how})" for k, (n, how) in sorted(GUESSES.items())))
     print(f"{man}: entries " + ", ".join(f"{k}=0x{v * 8:x}" for k, v in offset.items()))
     print(f"{man}: patches " + ", ".join(f"{k}=0x{v * 8:x}" for k, v in patches.items()))
 

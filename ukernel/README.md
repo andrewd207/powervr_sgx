@@ -11,6 +11,9 @@ bytes.
 | `build.py` | assembles it with `sgx-asm` (built from `sgx.xml` by `sgx-asm.sh`; `SGX_ASM` points at it) into the firmware image, plus a JSON manifest of entry byte-offsets |
 | `test_emu.py` | drives each entry through the offline emulator (`tools/ukernel/`) and asserts docs/UKERNEL.md's behaviour; no GPU, no trace |
 | `run_ours.py` | runs ours through a whole frame and lists the core registers it programs, per phase |
+| `usse2.py` | the USSE2 layer: the handlers' text for `sgx2-asm` (SGX544), and the forms it refuses |
+| `test_usse2.py` | offline checks of the SGX544 image (gaps refused, moe, end flag, branch targets, patch site) |
+| `stores.py` | memory stores per handler in one task (the SGX544's ten-store limit) |
 | `build.sh` | build + test |
 
     ukernel/build.sh                                    # build + the no-dependency tests
@@ -100,6 +103,31 @@ image and the two never collide. Porting to another SGX5xx core means a
 core-specific source and its own `CORE_NAME`; the loader selects the image by
 core.
 
+## USSE2: the SGX544 image
+
+`cores/sgx544.py` is the SGX544MP2 of the Allwinner A31, from
+`docs/porting/cores/sgx544-a31.md` and `sgx544-a31-plan.md` (stage 5); its
+values carry their tags (K, C, D, G, U), and the TA, 3D and DPM registers,
+unknown on this core, are the SGX545's until stages 6 and 7. Its `ISA` is
+`usse2`, so `build.py sgx544` passes the handlers' text through `usse2.py` and
+assembles it with `sgx2-asm` (built beside `sgx-asm` by `sgx-asm.sh`). The
+handler logic is the same source as the SGX545's.
+
+`usse2.py` keeps what `sgx2.xml` encodes (`docs/porting/cores/usse2-isa.md`),
+rewrites `ba LABEL` to the relative `br` and `mov d, s` to `or d, s, #0`, drops
+`phas.i`, and refuses the forms no USSE2 word is known for: `ldr`, `str`,
+`idf`, `setl`, `savl`. A build that should have them anyway names them:
+
+    SGX_ASM=DIR/sgx-asm UK_USSE2_GUESS=all python3 ukernel/build.py sgx544 out.bin out.json
+    UK_USSE2_GUESS=ldr,str,setl,savl,idf=drop ...     # idf left out, wdf alone
+
+A guessed form is encoded as the SGX545 encodes it (`sgx-asm`), and the
+manifest lists each with its use count (`guesses`): such an image is for
+testing those guesses on the board, nothing more. `test_usse2.py` checks the
+image offline; `stores.py sgx544` prints the stores each handler makes in one
+task, against the ten an EDM task can land today (the fact sheet, "Ten stores
+per EDM task").
+
 ## Feature bits
 
 The manifest's `features` word (and the image header a packaging tool writes
@@ -129,6 +157,7 @@ default build is the upstream-loadable one.
 | `bytes`, `instructions` | image size and instruction count |
 | `entries` | byte offset of each entry/label the loader points its PDS programs and host-kick table at |
 | `patches` | byte offset of each `limm` site the loader fills at load (e.g. `ctlblk`, the control-block base) |
+| `isa`, `guesses` | a USSE2 image only: `usse2`, and each form built from a guess with its use count and how (`sgx545` or `drop`) |
 
 ## License
 

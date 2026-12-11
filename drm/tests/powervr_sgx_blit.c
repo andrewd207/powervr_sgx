@@ -120,6 +120,8 @@
  *                count=0       no counting (one store per task)
  *                temps=n       the tasks' temporaries (default 8)
  *                r4a, r4b, r4c each task's r4; emit=mask  which tasks emit (b0 A; default 7)
+ *   --ds1=0|1  (SGX544, to test) DS1 data words of --pe3's and -7's programs: 1 (default) a pair
+ *              high word first (ds1[0] at data word 3, ds1[1] at 2), 0 PDS.md's order
  *   --pix[=n]  (SGX544, to test) the clear's pixel task writes its colour to o0 (limm o0) for the
  *              PBE instead of storing it; n b0: [skipinv] on the limm; b1: the limm ends the
  *              task (h18); b2: the stores follow; b3: fa440700 before the limm
@@ -642,9 +644,10 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
 
 /*
  * --pe3's pixel-event program (to test): 3 data rows in the two-dword interleave of PDS.md
- * (ds0[n] at word (n >> 1) * 4 + (n & 1), ds1[n] 2 words further), then its code at +0x30:
+ * (ds0[n] at word (n >> 1) * 4 + (n & 1), DS1 as --ds1 says), then its code at +0x30:
  *   ds0: A.w0 A.w1 B.w0 B.w1 0 c       ds1: A.w2 m C.w0 C.w2 0x100 B.w2
- *   words 0-11: A.w0 A.w1 A.w2 m | B.w0 B.w1 C.w0 C.w2 | 0 c 0x100 B.w2
+ *   words 0-11 (--ds1=0; =1 swaps each DS1 pair): A.w0 A.w1 A.w2 m | B.w0 B.w1 C.w0 C.w2 |
+ *   0 c 0x100 B.w2
  *   [douta: and ds1[0x31], ds0[4], ds1[0]           zero
  *           douta in0 (2: in1), ds1[0x31]           pa0
  *           (3: or ds1[0x32], ds0[4], ds1[4]; douta in0, ds1[0x31]; douta in1, ds1[0x32]: pa1)]
@@ -664,9 +667,16 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
  *   (c2=1: and; or ds0[0x30], ds0[5], ds1[0x30]; doutu ds1[2], ds0[0x30], ds1[3]; halt)
  * Branch targets count from the first code word (PDS.md), plus tb.
  */
+/*
+ * --ds1 (to test): where DS1 word n of the pixel-event program sits in its data. 1 (default):
+ * a DS1 pair high word first, ds1[2k] at word 4k + 3, ds1[2k + 1] at 4k + 2, the reading that
+ * fits every --pe3 result so far (sgx544-a31.md); 0: PDS.md's order, ds1[2k] at 4k + 2.
+ */
+static int ds1_swap = 1;
+
 static uint32_t pe3_ds(int ds1, uint32_t n)
 {
-	return (n >> 1) * 4 + ds1 * 2 + (n & 1);
+	return (n >> 1) * 4 + ds1 * 2 + ((n & 1) ^ (ds1 && ds1_swap));
 }
 
 static void pe3_program(void)
@@ -746,11 +756,14 @@ static void eot_place(void)
 		sgxtex_xctx_pixel_event(ev, X.eot_use, emit);
 	if (pe_in0) {
 		/*
-		 * 3 rows in the two-dword interleave (ds0[0] word 0, ds1[0] word 2, ds1[1] word 3,
-		 * ds0[2] word 4), code at +0x30. (Until --pe3 showed it, c was at word 2 and m at
-		 * word 9: c went to DOUTU words 0 and 2, and word 1 was 0.)
+		 * 3 rows in the two-dword interleave, DS1 as --ds1 says (ds0[0] word 0, ds1[0] and
+		 * ds1[1] words 2-3, ds0[2] word 4), code at +0x30. (Until --pe3 showed it, c was at
+		 * word 2 and m at word 9.)
 		 */
-		uint32_t m[17] = { sgxtex_doutu(X.eot_use, 4), 0, 0, pe_in0_m, pe_in0_c };
+		uint32_t m[17] = { sgxtex_doutu(X.eot_use, 4) };
+
+		m[pe3_ds(1, 1)] = pe_in0_m;
+		m[pe3_ds(0, 2)] = pe_in0_c;
 
 		if (ev_temps_set)	/* -i: the task's temporaries */
 			m[0] = (m[0] & 0x00ffffff) | ev_temps << 24;
@@ -1557,6 +1570,7 @@ int main(int argc, char **argv)
 		{ "pe3", optional_argument, NULL, 0x100 },
 		{ "eot", required_argument, NULL, 0x101 },
 		{ "pix", optional_argument, NULL, 0x102 },
+		{ "ds1", required_argument, NULL, 0x103 },
 		{ 0 },
 	};
 
@@ -1577,6 +1591,7 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			break;
+		case 0x103: ds1_swap = !!strtoul(optarg, NULL, 0); break;
 		case 0x102: pix_mode = optarg ? (int)strtoul(optarg, NULL, 0) & 15 : 0; break;
 		case 'v': verbose = 1; break;
 		case 'T': src_heap = DRM_POWERVR_SGX_HEAP_TEXTURE; break;

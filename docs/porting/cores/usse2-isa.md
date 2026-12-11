@@ -333,10 +333,13 @@ probe page and read back (**hardware**, 2026-12-11):
 | what | program | result |
 |---|---|---|
 | end of program | the store, then `nop` with h18 set / clear | **h18 ends the task.** Without it the USSE fetched on past the program and faulted at the first address after it (BIF requestor b12) |
-| `st.a.d` address rule | `st.a.d base, #1, v` and `#2` | **base + 4·i**: #1 at +0x004, #2 at +0x008. Not the SGX545's 4·(i + 1) |
+| ld/st address rule | `st.a.d` and `ld.a.d` at #0-#3, each with and without `[moe]` (h21) | **h21 decides, for loads and stores alike.** Without moe: base + 4·(i + 1), the SGX545 rule (st #0 at +0x4, st #1 at +0x8, ld #0 from +0x4, ld #2 from +0xc). With moe: base + 4·i (st #1 at +0x4, #2 at +0x8, ld #2 from +0x8) |
+| `ld.a.q` | `ld.a.q r4, base, #0`, no moe | r4 = the word at +0x8, r5 = the word at +0xc: **size 3 loads 64 bits into two consecutive registers**, and the offset unit is the access size (base + 8·(0 + 1)) |
+| branch targets | `br #5` forward, then `br #-5` back to a store | both landed: **relative to the branch, sign-extended from bit 19** |
 | `limm` bits 27-29, 31 | `limm #0xf8000001`, `#0xb8000005`, stored | both stored exactly: all 32 bits load |
 | bitwise immediates | `and d, s, #0xff00` (`205f8080 50010030`), `or d, s, #5` | 0x12345678 gave 0x00005600 and 0x1234567d: the immediate form works, the compressed one (h4-10) included, as the assembler encodes it |
 | `imae d, a, #1, b` | a = 7, b = 100 | 107: an add |
 
-The ld side of the address rule (`ld.a.d #i`) is still to check; the store rule makes base +
-4·i the likely one.
+Why the extra unit without moe (a default pre-increment, as the SGX545 docs describe the
+increment modes) is a **guess**; the microkernel can write every access with `[moe]` and
+base + 4·i.

@@ -104,7 +104,7 @@
  *              --pe3: r0..r5 (--pe3 keeps its own r4), lo and hi (the emit's two words)
  *   --pe3[=k=v,...]   (SGX544, to test) the pixel-event program of sgx544-a31.md "End of
  *              tile": two branches on hardware conditions (default cc 3 and cc 4, each with
- *              b23) choose path A (neither: DOUTU A.w0 w1a w2a), B (the first: B.w0 w1b w2b)
+ *              b23; data in the two-dword interleave) choose path A (neither: DOUTU A.w0 w1a w2a), B (the first: B.w0 w1b w2b)
  *              or C (the second: C.w0, (in0 & m) | c, w2c). A, B and C are three end-of-tile
  *              tasks as -5's (8 temporaries; r4 0, 1, 0), each first storing its marker
  *              (a0a0a0a0, b0b0b0b0, c0c0c0c0) to its page of a report buffer and counting its
@@ -639,19 +639,19 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
 #define PDS_HALT_WORD 0xaf000000u
 
 /*
- * --pe3's pixel-event program (to test), 3 data rows (12 words, an 8-word core: ds0[0..7] are
- * words 0-7, ds1[0..3] words 8-11) and its code at +0x30:
- *   ds0: A.w0 A.w1 B.w0 B.w1 0 c 0x100 B.w2      ds1: A.w2 m C.w0 C.w2
+ * --pe3's pixel-event program (to test): 3 data rows in the two-dword interleave of PDS.md
+ * (ds0[n] at word (n >> 1) * 4 + (n & 1), ds1[n] 2 words further), then its code at +0x30:
+ *   ds0: A.w0 A.w1 B.w0 B.w1 0 c       ds1: A.w2 m C.w0 C.w2 0x100 B.w2
+ *   words 0-11: A.w0 A.w1 A.w2 m | B.w0 B.w1 C.w0 C.w2 | 0 c 0x100 B.w2
  *   [douta: and ds1[0x31], ds0[4], ds1[0]           zero
- *           or ds1[0x32], ds0[6], ds1[0x31]         0x100
+ *           or ds1[0x32], ds0[4], ds1[4]            0x100
  *           douta in0, ds1[0x31]                    pa0 = in0
  *           douta in1, ds1[0x32]]                   pa1 = in1
- *   k:      bra.cc<cc0> [b23 inv0] LB
+ *           bra.cc<cc0> [b23 inv0] LB
  *           bra.cc<cc1> [b23 inv1] LC
  *           doutu ds0[0], ds0[1], ds1[0]            A
  *           halt
- *   LB:     and ds1[0x31], ds0[4], ds1[0]
- *           or ds1[0x33], ds0[7], ds1[0x31]
+ *   LB:     or ds1[0x33], ds0[4], ds1[5]
  *           doutu ds0[2], ds0[3], ds1[0x33]         B
  *           halt
  *   LC:     and ds1[0x30], in0, ds1[1]              (hi: ds1[1].hi, the word m << 16 | 0xffff)
@@ -660,40 +660,45 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
  *           halt
  * Branch targets count from the first code word (PDS.md), plus tb.
  */
+static uint32_t pe3_ds(int ds1, uint32_t n)
+{
+	return (n >> 1) * 4 + ds1 * 2 + (n & 1);
+}
+
 static void pe3_program(void)
 {
 	uint32_t m[40] = {}, n = 12, k, lb, lc, use[3];
 
 	for (k = 0; k < 3; k++)
 		use[k] = sgxtex_doutu(X.eot_use + 0x100 * k, pe3c.temps);
-	m[0] = use[0];
-	m[1] = pe3c.w1[0];
-	m[2] = use[1];
-	m[3] = pe3c.w1[1];
-	m[5] = pe3c.c_task ? use[2] : pe3c.c;
-	m[6] = 0x100;
-	m[7] = pe3c.w2[1];
-	m[8] = pe3c.w2[0];
-	m[9] = pe3c.hi ? pe3c.m << 16 | 0xffff : pe3c.m;
-	m[10] = use[2];
-	m[11] = pe3c.w2c;
+	m[pe3_ds(0, 0)] = use[0];
+	m[pe3_ds(0, 1)] = pe3c.w1[0];
+	m[pe3_ds(0, 2)] = use[1];
+	m[pe3_ds(0, 3)] = pe3c.w1[1];
+	m[pe3_ds(0, 4)] = 0;
+	m[pe3_ds(0, 5)] = pe3c.c_task ? use[2] : pe3c.c;
+	m[pe3_ds(1, 0)] = pe3c.w2[0];
+	m[pe3_ds(1, 1)] = pe3c.hi ? pe3c.m << 16 | 0xffff : pe3c.m;
+	m[pe3_ds(1, 2)] = use[2];
+	m[pe3_ds(1, 3)] = pe3c.w2c;
+	m[pe3_ds(1, 4)] = 0x100;
+	m[pe3_ds(1, 5)] = pe3c.w2[1];
 	if (pe3c.douta) {
 		m[n++] = PE_ALU(0xc, 1, 2 * 4, 2 * 0, 0x71);
-		m[n++] = PE_ALU(0xc, 0, 2 * 6, 2 * 0x31, 0x72);
+		m[n++] = PE_ALU(0xc, 0, 2 * 4, 2 * 4, 0x72);
 		m[n++] = PE_MOVS(0x20, 0x18, 0, 3, 0, 0, PE_DOUTA);
 		m[n++] = PE_MOVS(0x20, 0x19, 1, 2, 0, 0, PE_DOUTA);
 	}
 	k = n - 12;
 	lb = k + 4 + pe3c.tb;
-	lc = k + 8 + pe3c.tb;
+	lc = k + 7 + pe3c.tb;
 	m[n++] = pe3c.force == 'b' ? PE_ALWAYS(lb) : pe3c.force ? PE_NEVER(lb) :
 		 PE_BRA(pe3c.cc[0], pe3c.inv[0], lb);
 	m[n++] = pe3c.force == 'c' ? PE_ALWAYS(lc) : pe3c.force ? PE_NEVER(lc) :
 		 PE_BRA(pe3c.cc[1], pe3c.inv[1], lc);
 	m[n++] = PE_MOVS(0, 0, 0, 1, 2, 0, PE_DOUTU);
 	m[n++] = PDS_HALT_WORD;
-	m[n++] = PE_ALU(0xc, 1, 2 * 4, 2 * 0, 0x71);
-	m[n++] = PE_ALU(0xc, 0, 2 * 7, 2 * 0x31, 0x73);
+	m[n++] = PE_ALU(0xc, 0, 2 * 4, 2 * 5, 0x73);
 	m[n++] = PE_MOVS(1, 0x19, 0, 1, 3, 0, PE_DOUTU);
 	m[n++] = PDS_HALT_WORD;
 	m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 2 * 1 + !!pe3c.hi, 0x70);
@@ -724,13 +729,15 @@ static void eot_place(void)
 	else
 		sgxtex_xctx_pixel_event(ev, X.eot_use, emit);
 	if (pe_in0) {
-		/* 3 rows, an 8-word core: ds0[0..7] words 0-7, ds1[0..3] words 8-11, code at +0x30 */
-		uint32_t m[17] = { sgxtex_doutu(X.eot_use, 4), 0, pe_in0_c };
+		/*
+		 * 3 rows in the two-dword interleave (ds0[0] word 0, ds1[0] word 2, ds1[1] word 3,
+		 * ds0[2] word 4), code at +0x30. (Until --pe3 showed it, c was at word 2 and m at
+		 * word 9: c went to DOUTU words 0 and 2, and word 1 was 0.)
+		 */
+		uint32_t m[17] = { sgxtex_doutu(X.eot_use, 4), 0, 0, pe_in0_m, pe_in0_c };
 
 		if (ev_temps_set)	/* -i: the task's temporaries */
 			m[0] = (m[0] & 0x00ffffff) | ev_temps << 24;
-
-		m[9] = pe_in0_m;					/* ds1[1] */
 		/* ALU: op c, s (1 and, 0 or), src1 S1 (16-bit units), src2 S2, dst U (PDS.md) */
 		m[12] = 0xc7000000u | 0 << 16 | 0 << 9 | 0x30;		/* or  ds0[0x30], ds0[0], ds1[0] */
 		m[13] = 0xcf000000u | 0x80 << 16 | 2 << 9 | 0x70;	/* and ds1[0x30], in0, ds1[1] */

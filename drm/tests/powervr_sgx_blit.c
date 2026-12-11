@@ -57,6 +57,8 @@
  *   -y word[:or[:first]]   with -o, its primary PDS program also issues a DOUTI with this
  *              iterator word; or: ORed into its DOUTU word 0; first: the DOUTI before the DOUTU
  *   -F val     tile (0,0) of the clear's destination starts as val, not 0
+ *   --fill=v   (to test) the clear's whole destination starts as v, not 0, so a PBE write of
+ *              zeros shows; -D then lists the words that aren't v
  *   -M w0,w1,w2,w3[,ctl]   the end of tile DMAs these into pa0-pa3 (ctl default 0x80000003)
  *   -l n       tiles 2^n pixels wide (the SGX544's default 4; its width is open)
  *   -N         (USSE2) programs end with `nop [end]` alone, not `fa440700; nop [end]`
@@ -132,7 +134,8 @@
  *                lo=v, hi=v    the emit's two words, as --eot lo, hi
  *   --each=keys/keys/...   (SGX544, to test) round r of the clear (-n raised to their number)
  *              takes --pe3 keys r (mod their number) over the --pe3 and --eot settings; implies
- *              --pe3; each round prints its keys before its report
+ *              --pe3; each round prints its keys before its report. Only round 0 is valid while
+ *              every transfer ends in a timeout: the reset after it spoils the rounds after
  *   --pe-raw=w,...   (SGX544, to test) --pe3 with this pixel-event program instead (hex words,
  *              data then code, the transfer's 3 rows; A, B or C for that task's DOUTU word 0)
  *   --pix[=n]  (SGX544, to test) the clear's pixel task writes its colour to o0 (limm o0) for the
@@ -364,6 +367,8 @@ static struct buf hpb;
 static struct sgxtex_core core_cfg;
 /* -D (bring-up): list the destination's nonzero words after the check */
 static int dump_nonzero;
+/* --fill v (to test): the clear's whole destination starts as v; -D lists the words not v */
+static uint32_t dst_fill;
 /* -B (bring-up): bytes of general heap before the background block, which moves 3D_REQ_BASE */
 static uint32_t bg_pad;
 /* -w (bring-up): the clear's destination is w x w (at most 64) */
@@ -1278,7 +1283,7 @@ static int check(const char *name, int e, const struct buf *b, uint32_t w, uint3
 		uint32_t n = 0, x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0;
 
 		for (uint32_t i = 0; i < h * pitch; i++) {
-			if (!p[i])
+			if (p[i] == dst_fill)
 				continue;
 			if (n++ < 4096)	/* a whole 64x64 target */
 				printf("  nz %5u (%u,%u) %08x\n", i, i % pitch, i / pitch, p[i]);
@@ -1287,7 +1292,7 @@ static int check(const char *name, int e, const struct buf *b, uint32_t w, uint3
 			y0 = i / pitch < y0 ? i / pitch : y0;
 			y1 = i / pitch > y1 ? i / pitch : y1;
 		}
-		printf("  %u nonzero words, box (%u,%u)-(%u,%u), last word %08x\n", n, x0, y0, x1, y1,
+		printf("  %u words not %08x, box (%u,%u)-(%u,%u), last word %08x\n", n, dst_fill, x0, y0, x1, y1,
 		       p[h * pitch - 1]);
 	}
 	return e || bad;
@@ -1645,6 +1650,7 @@ int main(int argc, char **argv)
 		{ "pix", optional_argument, NULL, 0x102 },
 		{ "pe-raw", required_argument, NULL, 0x103 },
 		{ "each", required_argument, NULL, 0x104 },
+		{ "fill", required_argument, NULL, 0x105 },
 		{ 0 },
 	};
 
@@ -1681,6 +1687,7 @@ int main(int argc, char **argv)
 				each_spec[each_n++] = strdup(t);
 			}
 			break;
+		case 0x105: dst_fill = (uint32_t)strtoul(optarg, NULL, 0); break;
 		case 0x102: pix_mode = optarg ? (int)strtoul(optarg, NULL, 0) & 15 : 0; break;
 		case 'v': verbose = 1; break;
 		case 'T': src_heap = DRM_POWERVR_SGX_HEAP_TEXTURE; break;
@@ -2046,7 +2053,8 @@ int main(int argc, char **argv)
 			each_apply(r);
 			printf("--each round %u: %s\n", r, each_spec[r % each_n]);
 		}
-		memset(sb.cpu, 0, 64 * 64 * 4);
+		for (uint32_t i = 0; i < 64 * 64; i++)
+			((uint32_t *)sb.cpu)[i] = dst_fill;
 		if (prefill_set)
 			for (uint32_t y = 0; y < 16; y++)
 				for (uint32_t x = 0; x < 16; x++)

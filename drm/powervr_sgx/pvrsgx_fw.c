@@ -193,6 +193,48 @@ static bool probe_0814;
 module_param(probe_0814, bool, 0444);
 MODULE_PARM_DESC(probe_0814, "Bring-up (SGX544): write 0x0814 = 0xffff at every start, as probe_stock_init bit 9 (default off)");
 
+/*
+ * The SGX544's cache units (docs/porting/cores/sgx544-a31.md, "Cache units";
+ * the register uses are to test): 0x0814 = 0xffff turns the data cache (DCU) on, with 0x0800, 0x0804 and
+ * 0x0818 at their init values. Then the DCU is invalidated once (0x0810 = 1,
+ * EVENT_STATUS2 b7 when done, cleared through EVENT_HOST_CLEAR2), so no line
+ * from before is taken for host-written memory. The microkernel invalidates
+ * it again at each event and before each transfer (ukernel/cores/sgx544.py,
+ * EVENT_DCU_INVAL), which an image built with UK_DCU_INVAL=0 doesn't do:
+ * with it the DCU stays off.
+ */
+static const struct pvrsgx_core_init_reg sgx544_cache_init[] = {
+	{ 0x0800, 0x00000010 },
+	{ 0x0804, 0x00000c00 },
+	{ 0x0818, 0 },
+	{ 0x0814, 0x0000ffff },
+};
+#define SGX544_CR_DCU_INVAL		0x0810
+#define SGX544_EVENT_STATUS2_DCU_INVAL	BIT(7)
+
+static bool sgx544_dcu;
+module_param(sgx544_dcu, bool, 0444);
+MODULE_PARM_DESC(sgx544_dcu, "SGX544: turn the data cache on at every start, with an invalidate before the microkernel's first task (default off)");
+
+static int sgx544_cache_on(struct pvrsgx_device *sdev)
+{
+	u32 st;
+	int err;
+
+	if (!sgx544_dcu || sdev->family->core != 544)
+		return 0;
+	for (u32 i = 0; i < ARRAY_SIZE(sgx544_cache_init); i++)
+		sgx_wr(sdev, sgx544_cache_init[i].reg, sgx544_cache_init[i].val);
+	sgx_wr(sdev, SGX544_CR_DCU_INVAL, 1);
+	err = read_poll_timeout_atomic(sgx_rd, st, st & SGX544_EVENT_STATUS2_DCU_INVAL, 1,
+				       10000, false, sdev, SGX_CR_EVENT_STATUS2);
+	sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR2, SGX544_EVENT_STATUS2_DCU_INVAL);
+	if (err)
+		drm_err(&sdev->base, "data cache invalidate did not complete (EVENT_STATUS2 0x%08x)\n",
+			st);
+	return err;
+}
+
 static bool probe_init_late;
 module_param(probe_init_late, bool, 0644);
 MODULE_PARM_DESC(probe_init_late, "Bring-up: write probe_stock_init, probe_0814 and probe_init when the first job after a microkernel start is sent, not in the init script before the init kick (default off)");
@@ -831,6 +873,9 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 		}
 		sgx_wr(sdev, fam->init_regs[i].reg, val);
 	}
+	err = sgx544_cache_on(sdev);
+	if (err)
+		return err;
 	pvrsgx_probe_init_regs(sdev);
 	/*
 	 * Code bases 0-9 the pixel shader heap, 10-13 the vertex shader heap, 15

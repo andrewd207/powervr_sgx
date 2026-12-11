@@ -411,8 +411,15 @@ What is in place for the first runs (2026-12-11), and what each run settles:
   (`probe_stock_init`, `probe_0814`, `probe_init`) until the first job after each start, just
   before it is sent, to separate the two. The debugfs file `fwmap` lists the firmware
   directory: buffers, kernel objects and the mapped runs. On a fresh load with one transfer
-  context the kernel-data objects end at 0x32021fff, so 0x32062000 is no buffer of ours (**U**
-  what forms it).
+  context the kernel-data objects end at 0x32021fff, so 0x32062000 is no buffer of ours.
+- **The data cache** (2026-12-11; [sgx544-a31.md](sgx544-a31.md), "Cache units"): 0x0814 turns
+  the DCU on, and 0x32062000 is the kernel CCB command address made from the control block's
+  words read in place of the CCB control's, a stale DCU line (G). `sgx544_dcu=1` turns the DCU
+  on at every start (0x0800, 0x0804, 0x0818, 0x0814 at their init values) and invalidates it
+  once before the init kick. The SGX544 image invalidates the DCU at the start of each event
+  task and the DCU, the TCU and 0x0a08 before each transfer's 3D kick (`UK_DCU_INVAL=0`
+  builds it without). Whether the DCU holds the microkernel's stores back from memory, so
+  that the host would not see them, is **U**.
 
 ### Stage 7 (T): geometry, by the TA or by host tiling
 

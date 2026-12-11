@@ -245,14 +245,22 @@ void sgxtex_blit_command(uint32_t *c, const struct sgxtex_blit_ctx *x, uint32_t 
 	c[15] = PDS_BASE;
 }
 
+/* A background block's PDS word: rows << 26 | offset from the PDS heap >> 4, or the SGX544's form */
+static uint32_t bg_pds_word(uint32_t addr, uint32_t rows)
+{
+	if (core.bg_pds_full)
+		return addr >> 4 | (core.bg_rows_shift ? sgxtex_pds_rows(rows) << core.bg_rows_shift : 0);
+	return sgxtex_pds_rows(rows) << 26 | (addr - PDS_BASE) >> 4;
+}
+
 void sgxtex_blit_bg(uint32_t *b, const struct sgxtex_blit_ctx *x, uint32_t w, uint32_t h)
 {
 	memset(b, 0, SGXTEX_BLIT_BG_WORDS * 4);
-	b[0] = sgxtex_pds_rows(1) << 26 | (x->pds_secondary - PDS_BASE) >> 4;
+	b[0] = bg_pds_word(x->pds_secondary, 1);
 	/* the pixel control word; the SGX530 needs a PDS task size (b25-29, 8 blocks) or its
 	 * 3D stalls (docs/log 2026-11-29) */
 	b[1] = core.sgx530 ? 0x10030001 : 0x00030001;
-	b[2] = sgxtex_pds_rows(3) << 26 | (x->pds_primary - PDS_BASE) >> 4;
+	b[2] = bg_pds_word(x->pds_primary, 3);
 	b[5] = b[8] = 0x3f800000;
 	b[10] = 0x202;
 	b[15] = 0x100000;
@@ -632,6 +640,14 @@ void sgxtex_usse2_limm(uint32_t *out, uint32_t reg, uint32_t imm)
 	/* bits 0-20 in l0-20, the register in l21-27; bits 21-25 in h4-8, 26-31 in h12-17 */
 	out[0] = (imm & 0x1fffff) | (reg & 0x7f) << 21;
 	out[1] = 0xfc200000 | ((imm >> 21) & 0x1f) << 4 | (imm >> 26) << 12;
+}
+
+void sgxtex_usse2_probe_store(uint32_t *out, uint32_t addr, uint32_t val)
+{
+	sgxtex_usse2_limm(out, 0, addr);
+	sgxtex_usse2_limm(out + 2, 1, val);
+	memcpy(out + 4, u2_st, 8);
+	memcpy(out + 6, u2_wdf, 8);
 }
 
 uint32_t sgxtex_usse2_nop(uint32_t *out, int end_word)

@@ -263,6 +263,13 @@ struct sgxtex_core {
 	int pe_ptoff_eot;		/* bring-up: the ptoff event runs the end-of-tile program too */
 	uint32_t pe_eot_w0_or;		/* bring-up: bits ORed into the end-of-tile task's DOUTU word 0 */
 	int usse2;			/* USSE2 (SGX544): the programs below are USSE1, use sgxtex_usse2_* */
+	/*
+	 * The background block's PDS words (0 and 2) as the program's full device
+	 * address >> 4, no row count (SGX544, C); bg_rows_shift (bring-up), if not
+	 * 0, puts the rows back at that bit.
+	 */
+	int bg_pds_full;
+	uint32_t bg_rows_shift;
 };
 void sgxtex_set_core(const struct sgxtex_core *c);
 
@@ -302,5 +309,8 @@ void sgxtex_usse2_limm(uint32_t *out, uint32_t reg, uint32_t imm);
  */
 uint32_t sgxtex_usse2_clear_stores(uint32_t *out, uint32_t max_words, uint32_t addr, uint32_t colour,
 				   uint32_t w, uint32_t h, uint32_t pitch, int end_word);
+/* limm r0, #addr; limm r1, #val; st.a.d r0, #0, r1 [moe]; wdf: one word stored (8 words) */
+#define SGXTEX_USSE2_PROBE_WORDS 8
+void sgxtex_usse2_probe_store(uint32_t *out, uint32_t addr, uint32_t val);
 
 #endif

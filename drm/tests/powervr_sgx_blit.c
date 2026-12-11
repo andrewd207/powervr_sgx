@@ -60,6 +60,10 @@
  *   -M w0,w1,w2,w3[,ctl]   the end of tile DMAs these into pa0-pa3 (ctl default 0x80000003)
  *   -l n       tiles 2^n pixels wide (the SGX544's default 4; its width is open)
  *   -N         (USSE2) programs end with `nop [end]` alone, not `fa440700; nop [end]`
+ *   -r n       (SGX544) the background block's PDS words carry their data rows at bit n
+ *              (default none: only the program's device address >> 4)
+ *   -s addr    (USSE2) the clear task first stores 0x600dc0de at addr, before its loop; 0: a
+ *              page of the test's own, read back and printed after every clear
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -318,6 +322,12 @@ static uint32_t temps_field;
 static int tile_log2_set, no_end_word;
 /* -S given (USSE2: -K alone only changes the colour of the clear of stores) */
 static int clear_s;
+/* -r (SGX544): the background PDS words' row field; -s: the clear's probe store */
+static uint32_t bg_rows_shift;
+static int probe_set;
+static uint32_t probe_addr;
+static struct buf probeb;
+#define PROBE_WORD 0x600dc0deu
 static uint32_t tile_log2;
 static int pbe_set[5];
 static uint32_t pbe_val[5];
@@ -743,10 +753,17 @@ static uint32_t clear_colour(uint32_t x, uint32_t y)
  */
 static void usse2_clear(uint32_t dst)
 {
-	clear_words = sgxtex_usse2_clear_stores(clear_shader, sizeof(clear_shader) / 4, dst, CLEAR_COLOUR,
-						 clear_w, clear_w, 64, !no_end_word);
+	uint32_t pre = 0;
+
+	if (probe_set) {	/* -s: one store first, apart from the loop */
+		sgxtex_usse2_probe_store(clear_shader, probe_addr, PROBE_WORD);
+		pre = SGXTEX_USSE2_PROBE_WORDS;
+	}
+	clear_words = sgxtex_usse2_clear_stores(clear_shader + pre, sizeof(clear_shader) / 4 - pre, dst,
+						 CLEAR_COLOUR, clear_w, clear_w, 64, !no_end_word);
 	if (!clear_words)
 		die("the clear of stores doesn't fit", EINVAL);
+	clear_words += pre;
 	clear_bo = bo(DRM_POWERVR_SGX_HEAP_USSE_PIXEL, clear_bo_off + clear_words * 4);
 	clear_use = clear_bo.va + clear_bo_off;
 	put(&clear_bo, clear_use, clear_shader, clear_words);
@@ -792,6 +809,9 @@ static void set_core(const struct drm_powervr_sgx_heap *use)
 		c.pds_8word = 1;
 		c.tile_w_log2 = 4;
 		c.usse2 = 1;
+		/* full addresses, no rows (C, docs/porting/cores/sgx544-a31.md "First transfers") */
+		c.bg_pds_full = 1;
+		c.bg_rows_shift = bg_rows_shift;
 	}
 	if (tile_log2_set)
 		c.tile_w_log2 = tile_log2;
@@ -859,7 +879,7 @@ int main(int argc, char **argv)
 	uint32_t pad = 0;
 
 	static const char *opts =
-		"vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:N";
+		"vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:";
 
 	while ((opt = getopt(argc, argv, opts)) != -1) {
 		switch (opt) {
@@ -941,6 +961,8 @@ int main(int argc, char **argv)
 		case 'D': dump_nonzero = 1; break;
 		case 'l': tile_log2 = strtoul(optarg, NULL, 0) & 7; tile_log2_set = 1; break;
 		case 'N': no_end_word = 1; break;
+		case 'r': bg_rows_shift = strtoul(optarg, NULL, 0) & 31; break;
+		case 's': probe_set = 1; probe_addr = strtoul(optarg, NULL, 0); break;
 		case 'j': ptoff_eot = 1; break;
 		case 'Y': per_tile_jobs = 1; break;
 		case 'U': eot_w0_or = strtoul(optarg, NULL, 0); break;
@@ -1072,8 +1094,16 @@ int main(int argc, char **argv)
 	sb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 64 * 64 * 4);
 	if (verbose)
 		printf("clear/copy destination at 0x%08x\n", sb.va);
+	if (core_cfg.usse2 && probe_set && !probe_addr) {
+		probeb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x1000);
+		probe_addr = probeb.va;
+	}
+	if (probe_set && verbose)
+		printf("probe store: 0x%08x to 0x%08x first\n", PROBE_WORD, probe_addr);
 	if (core_cfg.usse2 && !clear_user)
 		usse2_clear(sb.va);
+	else if (probe_set)
+		die("-s is for the SGX544's own clear", EINVAL);
 	tw = bo(DRM_POWERVR_SGX_HEAP_TEXTURE, 64 * 64 * 4);
 	lin = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 64 * 64 * 4);
 	mip = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 32 * 32 * 4);
@@ -1110,7 +1140,13 @@ int main(int argc, char **argv)
 		s_clr = s_copy;
 		s_clr.w = s_clr.h = clear_w;
 		if (!copy_only) {
+			if (probeb.cpu)
+				*(volatile uint32_t *)probeb.cpu = 0;
 			e = clear(&s_clr);
+			if (probeb.cpu)
+				printf("probe 0x%08x: 0x%08x (%s)\n", probe_addr, *(volatile uint32_t *)probeb.cpu,
+				       *(volatile uint32_t *)probeb.cpu == PROBE_WORD ? "the pixel task ran" :
+				       "no store from the pixel task");
 			bad |= check("clear", e, &sb, clear_w, clear_w, 64, clear_colour);
 		}
 		if (clear_only)

@@ -313,7 +313,7 @@ In the order the plan's stage 4 and 5 need them:
 | what | why it's open | how to settle it |
 |---|---|---|
 | what bits 8-12 of the `emit` control word mean, and r4 | 0x100-0x1000 all start a task, 0 doesn't (sgx544-a31.md, "Ten memory operations per event task") | the instrument: vary them with a worker that reports its own state |
-| what `fa440700` is | an event task needs it after `emit` for the emitted task to start, and with it edm_busy reads busy after the run | the instrument |
+| what `fa440700` is | needed after `emit` and before every task end for the next event task to start; it counts in 0x0b10 | the instrument |
 | `setl`, `savl`; `ba`.s base | not emitted; `ba` works from offset 0 | the instrument: `ba` with the program at a nonzero `code_off` |
 | test h12-15 for float and vector tests | no effect on scalar integer tests (hardware) | the instrument, once a task can store more than ten words |
 | `mov` (class 0x05) | not usable from the corpus | not needed: `or d, s, #0` |
@@ -350,6 +350,9 @@ probe page and read back (**hardware**, 2026-12-11):
 | DOUTU entry | the emitted PDS's DOUTU0 = 0x40f, the worker at byte 0x200 of `USE_CODE_BASE_15`'s window | ran: **the entry field (DOUTU0 >> 4) counts 8-byte instructions** |
 | `emit` then `fa440700` | the same event task with `00000000 fa440700` between the `emit` and `nop [end]` | **needed**: without it the worker never ran (with the worker at byte 0x28, 0x30, 0x80 or 0x200; with a `nop` after the first `limm`; with control word 0x900), nor with four `nop`s or a `wdf` in its place; with it the worker ran at entries 5, 6 and 16. Runs repeat without a GPU reset (sgx544-a31.md, "Ten memory operations per event task") |
 | loads and the limit | 8 stores, `ld.a.d`, `wdf`, 12 stores, in a limited task | 9 stores land: a load takes one of the ten |
+| `ldr` (immediate) | `2040000x fe210000`-shaped words: high word `fe210000`, low word b29 set, the register's word index (byte offset / 4) in l0-6 and l14-20 (bits 7-13 of the index), the destination in l22-28; then `wdf`, then the register stored to memory | **reads core registers**: `CORE_ID` gave 0x01191201, `CORE_REVISION` 0x00010105. **The destination field counts register pairs**: field n wrote r(2n) (fields 1, 2, 4, 5, 6, 7 wrote r2, r4, r8, r10, r12, r14; with field 4 the load overwrote a store's base in r8). How to load an odd register is unknown. b29's meaning is unknown (set in every form tried) |
+| `str` (immediate) | high word `fe290000`, low word b29 set, the index as for `ldr`, the **source register in l7-13** (plain numbering: field 3 stored r3); then `wdf` | **writes core registers**: `USE_CODE_BASE_14` (index 0x291) took 0x0cc12340 and read it back in bank 0 and both cores' banks; `ldr` of it in the same task returned the value |
+| `fa440700` at a task's end | event tasks with and without `00000000 fa440700` before `nop [end]`, kicked repeatedly by `EVENT_KICK2` with no reset in between | **without it the core starts no further event task until a reset**; with it every `EVENT_KICK2` starts the task again. Each task ending with it adds 1 to the low half of 0x0b10 (sgx544-a31.md, "One event task per reset without fa440700") |
 
 Why the extra unit without moe (a default pre-increment, as the SGX545 docs describe the
 increment modes) is a **guess**; the microkernel can write every access with `[moe]` and

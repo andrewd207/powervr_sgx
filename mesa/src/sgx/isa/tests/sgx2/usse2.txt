@@ -81,6 +81,14 @@ wdf [drc=1]                                    ; 00000000 f9200001 ; page: wdf [
 # --- usse2-isa.md: emit (r0 control word, r2 PDS address >> 4, r4 = 0) ------------
 emit                                           ; 00c00082 fb20b108
 emit [h7]                                      ; 00c00082 fb20b188
+# --- usse2-isa.md: ldr and str (immediate index); ldr's field counts pairs ------
+ldr r2, #8                                     ; 20400008 fe210000
+ldr r10, #8                                    ; 21400008 fe210000
+ldr r14, #9                                    ; 21c00009 fe210000
+str #657, r3                                   ; 20014191 fe290000
+ldr r126, #16383
+str #16383, r127
+
 # what it does is unknown; an event task runs it between emit and nop [end]
 fa440700                                       ; 00000000 fa440700
 
@@ -170,6 +178,13 @@ reject nop [h7]
 reject (p0) fa440700
 reject fa440700 [nosched]
 reject fa440700 r0
+reject ldr r3, #8
+reject ldr pa2, #8
+reject ldr r2, #16384
+reject (p0) ldr r2, #8
+reject str #16384, r3
+reject str #8, pa3
+reject str #8, #3
 reject test.fsub.lt p0, r0, r1 [rpt=2]
 reject test.fsub.lt p0, r0, r1 [h12_15=16]
 reject ima16 r0, r1, r2, r3 [rpt=9]
@@ -187,7 +202,7 @@ reject eld.d r0, r1, r2, #0, r3
 reject mov r0, r1
 reject setfc #0, #1
 reject idf
-reject ldr r0, #1
+reject ldr r0, r1
 reject unknown 0x00000000, 0xf8000000
 reject unknown 0x00000000, 0x48000000
 reject unknown 0x0, 0x1 [skipinv]

@@ -29,8 +29,8 @@ page lists:
 Every other class (the float, vector and conversion classes 0x00-0x08,
 0x0e, 0x10-0x13, 0x16-0x19, 0x1b, 0x1c) decodes as "unknown <lo>, <hi>",
 the raw words. Within a described class only the forms the page describes
-decode: the special class has nop, br, ba, lapc, limm, wdf, emit, smlsi and
-the one word fa440700;
+decode: the special class has nop, br, ba, lapc, limm, wdf, emit, smlsi,
+ldr and str (the immediate-index forms) and the one word fa440700;
 class 0x1d has ld only, class 0x1a ima32 only.
 
 ISA_GPU_ID() is core * 100 (54400 for SGX544): the root's <gen> range is
@@ -1293,6 +1293,70 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 	<pattern low="56" high="58">011</pattern>
 	<encode>
 		<map name="H7">src->h7</map>
+	</encode>
+</bitset>
+
+<bitset name="ldr" extends="#other">
+	<doc>
+		Core register read (hardware, usse2-isa.md "Settled on the
+		hardware", ldr (immediate)): the register's word index (byte offset
+		/ 4) in l0-6 and l14-20 (index bits 7-13). The destination field
+		l22-28 counts register pairs: field n writes r(2n), so only even
+		temporaries are written here; how to load an odd one is unknown.
+		l29 is set in every word that ran (meaning unknown). Follow it with
+		wdf before the value is used.
+	</doc>
+	<display>
+		{NAME} r{DREG}, #{IDX}
+	</display>
+	<field name="IDX0" low="0" high="6" type="uint"/>
+	<pattern low="7" high="13">0000000</pattern>
+	<field name="IDX1" low="14" high="20" type="uint"/>
+	<pattern pos="21">0</pattern>
+	<field name="DP" low="22" high="28" type="uint"/>
+	<pattern pos="29">1</pattern>
+	<pattern low="30" high="31">00</pattern>
+	<pattern low="32" high="51">00010000000000000000</pattern>
+	<pattern low="54" high="55">00</pattern>
+	<pattern low="56" high="58">110</pattern>
+	<derived name="IDX" type="uint" width="14">
+		<expr>{IDX0} | ({IDX1} &lt;&lt; 7)</expr>
+	</derived>
+	<derived name="DREG" type="uint" width="8">
+		<expr>{DP} &lt;&lt; 1</expr>
+	</derived>
+	<encode>
+		<map name="IDX0">src->imm &amp; 0x7f</map>
+		<map name="IDX1">(src->imm &gt;&gt; 7) &amp; 0x7f</map>
+		<map name="DP">src->dst.num &gt;&gt; 1</map>
+	</encode>
+</bitset>
+
+<bitset name="str" extends="#other">
+	<doc>
+		Core register write (hardware, usse2-isa.md "Settled on the
+		hardware", str (immediate)): the index as ldr's, the source
+		temporary in l7-13, plain numbering. l29 set as in ldr.
+	</doc>
+	<display>
+		{NAME} #{IDX}, r{SN}
+	</display>
+	<field name="IDX0" low="0" high="6" type="uint"/>
+	<field name="SN" low="7" high="13" type="uint"/>
+	<field name="IDX1" low="14" high="20" type="uint"/>
+	<pattern low="21" high="28">00000000</pattern>
+	<pattern pos="29">1</pattern>
+	<pattern low="30" high="31">00</pattern>
+	<pattern low="32" high="51">10010000000000000000</pattern>
+	<pattern low="54" high="55">00</pattern>
+	<pattern low="56" high="58">110</pattern>
+	<derived name="IDX" type="uint" width="14">
+		<expr>{IDX0} | ({IDX1} &lt;&lt; 7)</expr>
+	</derived>
+	<encode>
+		<map name="IDX0">src->imm &amp; 0x7f</map>
+		<map name="IDX1">(src->imm &gt;&gt; 7) &amp; 0x7f</map>
+		<map name="SN">src->src[1].num</map>
 	</encode>
 </bitset>
 

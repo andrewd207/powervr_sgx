@@ -500,6 +500,7 @@ static const struct {
    {"wdf", SGX2_ISA_OPC_WDF, ""},        {"limm", SGX2_ISA_OPC_LIMM, "DM"},
    {"emit", SGX2_ISA_OPC_EMIT, ""},      {"smlsi", SGX2_ISA_OPC_SMLSI, "LLLL"},
    {"fa440700", SGX2_ISA_OPC_FA440700, ""},
+   {"ldr", SGX2_ISA_OPC_LDR, "DM"},      {"str", SGX2_ISA_OPC_STR, "M1"},
 };
 
 /* Forms with no predicate field reject a prefix. */
@@ -511,6 +512,8 @@ has_pred(enum sgx2_isa_opc opc)
    case SGX2_ISA_OPC_WDF:
    case SGX2_ISA_OPC_EMIT:
    case SGX2_ISA_OPC_FA440700:
+   case SGX2_ISA_OPC_LDR:
+   case SGX2_ISA_OPC_STR:
    case SGX2_ISA_OPC_SMLSI:
       return false;
    default:
@@ -699,6 +702,18 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
          return fail(&c, "immediate %s doesn't fit its field", num);
       }
    }
+   /* ldr's destination field counts register pairs (usse2-isa.md) */
+   if (I->opc == SGX2_ISA_OPC_LDR &&
+       (I->dst.file != SGX2_ISA_FILE_R || I->dst.fmt || I->dst.num % 2)) {
+      char num[16];
+      snprintf(num, sizeof(num), "%s%u", I->dst.file == SGX2_ISA_FILE_R ? "r" : "",
+               I->dst.num);
+      return fail(&c, "ldr writes only even temporaries (its field counts pairs), not %s",
+                  num);
+   }
+   if (I->opc == SGX2_ISA_OPC_STR &&
+       (I->src[1].file != SGX2_ISA_FILE_R || I->src[1].fmt))
+      return fail(&c, "str's source is a temporary%s", "");
    const char *what = too_wide(I);
    return !what || fail(&c, "%s doesn't fit its field", what);
 }
@@ -749,6 +764,8 @@ too_wide(const struct sgx2_isa_instr *I)
    if (I->opc == SGX2_ISA_OPC_BR ? I->target < -(1 << 19) || I->target >= 1 << 19
                                  : I->target < 0 || I->target >= 1 << 20)
       return "the target";
+   if ((I->opc == SGX2_ISA_OPC_LDR || I->opc == SGX2_ISA_OPC_STR) && I->imm > 0x3fff)
+      return "the index";
    if (I->drc > 1 || I->chan > 7 || I->h12_15 > 15 || I->rot > 31 ||
        I->nodst > 0x3ff || I->hi > 7 || I->ci > 1 ||
        I->f2_15 > (I->opc == SGX2_ISA_OPC_IMA16 ? 3 : 7))

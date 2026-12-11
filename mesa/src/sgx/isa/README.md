@@ -178,6 +178,9 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
   (0); which bits name those registers is not known, so the text has no
   operands, no predicate and no other items, and no other op-3 word of the
   other group decodes;
+- `ldr rD, #idx` and `str #idx, rS` are the core register accesses with an
+  immediate word index (0-16383); `ldr`'s destination field counts register
+  pairs, so the assembler refuses an odd `rD`;
 - `fa440700` is the word `00000000 fa440700`, spelled as its high word
   because what it does is unknown (an event task needs it between `emit`
   and `nop [end]` for the emitted task to start); it has no fields;

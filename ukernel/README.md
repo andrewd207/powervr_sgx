@@ -144,6 +144,19 @@ image offline; `stores.py sgx544` prints the loads and stores each handler
 makes in one task (the fact sheet, "Ten memory operations per event task"):
 with `EVENT_EMIT` the event task makes none and the worker is not limited.
 
+For the first transfers (the plan's stage 6) the SGX544 image's cache waits are
+bounded (`WAIT_BOUND`): a wait that gives up leaves its number (the `_waitN`
+label in the manifest) at control block +0xa0, a count at +0xa4 and the last
+value it polled at +0xa8, and goes on. `k_transfer` leaves `PDS_EXEC_BASE`
+out (`XFER_PDS_EXEC_BASE`) and every `BIF_BANK0` value has the core's EDM
+index (`BANK0_EDM`, 7). Build variants of the SGX544 image:
+
+| variable | effect |
+|---|---|
+| `UK_INV_DONE_3D`, `UK_INV_DONE_TA` | the invalidate-done masks the waits spin on (default the SGX545's 0x4b and its TA mask) |
+| `UK_WAIT_BOUND` | polls before a wait gives up (default 0xffff; 0: unbounded, as the SGX545's) |
+| `UK_XFER_PDS_EXEC_BASE=1` | `k_transfer` writes 0x0ab8 from command word 15 (for the driver's `probe_pds_event_offset=1`) |
+
 ## Feature bits
 
 The manifest's `features` word (and the image header a packaging tool writes

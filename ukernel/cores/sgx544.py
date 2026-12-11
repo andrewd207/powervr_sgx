@@ -25,6 +25,8 @@ U: the offsets below are a core bank's, which is a guess.
 # driver writes (drm/powervr_sgx/pvrsgx_fwif.h) and the microkernel reads, the
 # same on every core. Take it from the SGX545's file; everything after this
 # import that names a register or an event bit is this core's.
+import os
+
 from cores.sgx545 import *  # noqa: F401,F403
 from cores import sgx545 as _sgx545
 
@@ -89,8 +91,17 @@ CR_USE_INVAL = _sgx545.CR_USE_INVAL
 # (plan stage 6: "the 3D-side invalidate-done mask").
 CR_INV_DONE = _sgx545.CR_INV_DONE
 CR_EVENT_HOST_CLEAR_0x140 = _sgx545.CR_EVENT_HOST_CLEAR_0x140
-INV_DONE_TA = _sgx545.INV_DONE_TA
-INV_DONE_3D = _sgx545.INV_DONE_3D
+# UK_INV_DONE_TA / UK_INV_DONE_3D build an image with other masks.
+INV_DONE_TA = int(os.environ.get("UK_INV_DONE_TA", "0"), 0) or _sgx545.INV_DONE_TA
+INV_DONE_3D = int(os.environ.get("UK_INV_DONE_3D", "0"), 0) or _sgx545.INV_DONE_3D
+# So the waits are bounded here: after WAIT_BOUND polls a wait goes on, and
+# leaves its number at control block +0xa0 (the `_waitN` label in the
+# manifest), a count at +0xa4 and the last value it polled at +0xa8, which
+# shows the bits this core sets (first-output.md, "What a core needs to get
+# right"). Words 0x28-0x2a are no other use's. UK_WAIT_BOUND=0 builds the
+# unbounded waits.
+WAIT_BOUND = int(os.environ.get("UK_WAIT_BOUND", "0xffff"), 0)
+WAIT_TIMEOUT_WORD = 0x28
 
 # ---- init -------------------------------------------------------------------
 # init writes nothing to the DPM here: the SGX545's load-select and slot-select
@@ -150,3 +161,14 @@ D3_RD = _sgx545.D3_RD
 D3_CONST = _sgx545.D3_CONST
 T3_CMD = _sgx545.T3_CMD
 T3_CONST = _sgx545.T3_CONST
+# k_transfer programs the SGX545's T3_CMD registers here (G: the same offsets,
+# stage 6 checks them), but not PDS_EXEC_BASE (0x0ab8), which the SGX544
+# header doesn't have (plan §1.2): the driver hands the pixel-event program
+# (0xa5c) a device address, as EVENT_PDS_BASE takes one here
+# (EDM_VERTEX_PDSADDR_FULL_RANGE). UK_XFER_PDS_EXEC_BASE=1 builds it back in,
+# for the driver's probe_pds_event_offset=1.
+XFER_PDS_EXEC_BASE = os.environ.get("UK_XFER_PDS_EXEC_BASE") == "1"
+# BIF_BANK0's EDM index: the last directory list, 7 of 8 (the driver's reset
+# writes the same, pvrsgx_dirlist_edm()); TA b4-7 and 3D b12-15 as the SGX545's
+# (plan §1.2, K).
+BANK0_EDM = 0x7

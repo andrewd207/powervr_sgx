@@ -335,4 +335,11 @@ T3_CMD = [(0x4c4, 0), (0x4bc, 1), (0x4b8, 2), (0x404, 3), (0x408, 4), (0x414, 5)
 # capture). Word 4 (depth/stencil block) is 0 in every capture.
 # fixed transfer-start constants (the render's 0x63c=3 is 0 for a transfer; no PB)
 T3_CONST = [(0x480, 0), (0x63c, 0), (0x43c, 1)]
+# k_transfer writes word 15 to PDS_EXEC_BASE (0xab8).
+XFER_PDS_EXEC_BASE = True
+# BIF_BANK0's EDM index: the last directory list (15 of 16).
+BANK0_EDM = 0xF
+# The cache waits spin until the done bits come (0: unbounded).
+WAIT_BOUND = 0
+WAIT_TIMEOUT_WORD = 0x28
 TRANSFERCMD_SHARED = 0xac     # ui32SharedCmdCCBOffset points here; command base is 0xac before

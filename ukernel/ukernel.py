@@ -262,12 +262,36 @@ class Asm:
             self.i(f"limm r5, #{Asm._wl}")
             self.st_sa(SA_SELF, 0x35, 5)
         self.i(f"limm r6, #{mask}")
-        self.label(lbl)
-        self.i(f"ldr r5, #{poll // 4}")
-        self.i("wdf")
-        self.i("and r5, r5, r6")
-        self.i(f"test.xor.ne p0, r5, r6")
-        self.i(f"(p0) ba {lbl}")
+        if WAIT_BOUND:
+            # WAIT_BOUND polls, then go on: the wait's number to control block
+            # +0xa0, a count of timeouts to +0xa4, the last value polled to
+            # +0xa8 (r18/r19 are no handler's)
+            self.i(f"limm r18, #{WAIT_BOUND}")
+            self.label(lbl)
+            self.i(f"ldr r19, #{poll // 4}")
+            self.i("wdf")
+            self.i("and r5, r19, r6")
+            self.i("test.xor.eq p0, r5, r6")
+            self.i(f"(p0) ba {lbl}_ok")
+            self.i("test.isubu16.ne p0, r18, r18, #1")
+            self.i(f"(p0) ba {lbl}")
+            self.i(f"limm r5, #{Asm._wl}")
+            self.i(f"st.a.d r17, #{WAIT_TIMEOUT_WORD}, r5 [moe]")
+            self.i(f"ld.a.d r5, r17, #{WAIT_TIMEOUT_WORD + 1} [moe]")
+            self.i("wdf")
+            self.i("imae r5, r5, #1, #1 [t2=u32]")
+            self.i(f"st.a.d r17, #{WAIT_TIMEOUT_WORD + 1}, r5 [moe]")
+            self.i(f"st.a.d r17, #{WAIT_TIMEOUT_WORD + 2}, r19 [moe]")
+            self.i("idf")
+            self.i("wdf")
+            self.label(f"{lbl}_ok")
+        else:
+            self.label(lbl)
+            self.i(f"ldr r5, #{poll // 4}")
+            self.i("wdf")
+            self.i("and r5, r5, r6")
+            self.i(f"test.xor.ne p0, r5, r6")
+            self.i(f"(p0) ba {lbl}")
         self.i(f"str #{ack // 4}, r6")
         if WAIT_LOG:                                   # wait returned -> clear the id
             self.i("limm r5, #0")
@@ -1163,7 +1187,8 @@ def build(a):
     a.i("and r6, r6, r7")
     a.i("or r5, r5, r6")
     a.i(f"str #{0xa74 // 4}, r5")
-    a.program(9, T3_CMD)
+    # 0xab8 (PDS_EXEC_BASE, word 15): not on every core (XFER_PDS_EXEC_BASE)
+    a.program(9, T3_CMD if XFER_PDS_EXEC_BASE else [t for t in T3_CMD if t[0] != 0xab8])
     a.consts(T3_CONST)
     a.st_sa(SA_SELF, SC_XFER, 16)                   # remember the transfer in flight
     # route the transfer's 3D requestor to list 1 (the ctx PD set in 0xc38 above), as
@@ -1174,7 +1199,7 @@ def build(a):
     # address (BANK0=0x0f, DIR_LIST_BASE0=idle, FAULT on 0x3e001000). We do
     # NOT write the ctx PD into list 0 -- that clobbers the kernel PD the 3D/ISP/PBE read
     # through and wedged srvinit (do_ta note); routing via BANK0 avoids that.
-    a.i(f"limm r5, #{0x1111f if XFER_BANK_ALL else 0x101f}")
+    a.i(f"limm r5, #{(0x11110 if XFER_BANK_ALL else 0x1010) | BANK0_EDM:#x}")
     a.i(f"str #{0xc78 // 4}, r5")                    # BIF_BANK0: TA/3D (or all DMs if XFER_BANK_ALL) -> list 1 (ctx PD)
     a.i(f"ldr r5, #{0xc78 // 4}")                    # read-back + fence
     a.i("wdf")
@@ -1456,10 +1481,10 @@ def build(a):
         a.i("wdf")
         a.i("limm r6, #0xf000")
         a.i("and r5, r5, r6")
-        a.i("limm r6, #0x1f")
+        a.i(f"limm r6, #{0x10 | BANK0_EDM:#x}")
         a.i("or r5, r5, r6")
     else:
-        a.i("limm r5, #0x1f")                       # BIF_BANK0: EDM=list 15, TA=list 1
+        a.i(f"limm r5, #{0x10 | BANK0_EDM:#x}")                       # BIF_BANK0: EDM=list 15, TA=list 1
     a.i(f"str #{0xc78 // 4}, r5")
     # directory-cache invalidate (INVALDC): first kick only, and under OVERLAP only on a real PD
     # change (r7 set above) -- never under a live 3D on a PD hit (the queued-kick fix).
@@ -1879,7 +1904,7 @@ def build(a):
             a.wait(CR_EVENT_STATUS, EV_MADD_DONE, CR_EVENT_HOST_CLEAR)   # MADD done (b26), ack 0x134
         a.i("limm r5, #1")
         a.i(f"str #{CR_USE_INVAL // 4}, r5")           # 0xa08 USE invalidate
-        a.i("limm r5, #0x101f")
+        a.i(f"limm r5, #{0x1010 | BANK0_EDM:#x}")
         a.i(f"str #{0xc78 // 4}, r5")                  # BANK0 = 0x101f (3D requestor -> list 1)
         a.i(f"ldr r5, #{0xc78 // 4}")                  # read-back fence
         a.i("wdf")
@@ -2097,7 +2122,7 @@ def build(a):
     # 0x101f, bg pulse 0x1011->0x101f, c84 never touched.
     # BANK0: route the 3D requestor to list 1 (the client PD) -- the render needs this
     # whether or not the EDM writes the bgblock below.
-    a.i("limm r5, #0x101f")                           # BANK0: EDM=15, TA=1, 3D -> list 1
+    a.i(f"limm r5, #{0x1010 | BANK0_EDM:#x}")                           # BANK0: EDM=15, TA=1, 3D -> list 1
     a.i(f"str #{0xc78 // 4}, r5")
     a.i(f"ldr r5, #{0xc78 // 4}")                     # read-back + fence
     a.i("wdf")
@@ -2137,7 +2162,7 @@ def build(a):
     a.i("st.a.d r2, #2, r6 [moe]")                    # bgblock[2] = list word
     a.i("idf")
     a.i("wdf")
-    a.i("limm r5, #0x101f")                           # BANK0: EDM -> list 15, 3D stays list 1
+    a.i(f"limm r5, #{0x1010 | BANK0_EDM:#x}")                           # BANK0: EDM -> list 15, 3D stays list 1
     a.i(f"str #{0xc78 // 4}, r5")
     a.i(f"ldr r5, #{0xc78 // 4}")
     a.i("wdf")

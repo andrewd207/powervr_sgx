@@ -340,6 +340,33 @@ first pass is [usse2-isa.md](usse2-isa.md): the stock compiler run on the PC
 - **Milestone:** `powervr_sgx_blit -v -c` reads back every pixel right, first by stores from
   the pixel task, then through the PBE; then copies (`powervr_sgx_blit -n 10`).
 
+What is in place for the first runs (2026-12-11), and what each run settles:
+
+- **Driver.** With `sgx544_bringup=2` the SGX544 has a command table of its own
+  (`pvrsgx_cmd_core_sgx544`): the transfer, as the SGX545's, and no render or TA kick. USSE2
+  code goes in only with `allow_unisolated=1`, unchecked (no USSE2 form table exists), and
+  only then does `DEV_QUERY` offer the transfer. 0xa64 is the SGX545's 1 (**U**).
+  Bring-up parameters: `probe_xfer=idx,val,...` replaces transfer command words 0-16 (the
+  3D registers `k_transfer` programs: 9 is 0xa5c, 11 is 0xa64, 12 and 13 the tile range) or
+  word 101 (+0x194, the partition bits ORed into 0xa74); `probe_pds_event_offset=1` hands
+  0xa5c an offset from the PDS pixel heap instead of a device address.
+- **Microkernel.** `k_transfer` programs the SGX545's `T3_CMD` registers (**G**: the same
+  offsets) without `PDS_EXEC_BASE` (0x0ab8, not in the SGX544 header): 0xa5c takes a device
+  address, as `EVENT_PDS_BASE` does here (**G**). `BIF_BANK0`'s EDM index is 7 (the last of
+  8 lists, as the driver's reset sets it), not the SGX545's 15. The cache waits are bounded:
+  after 65535 polls a wait goes on and leaves its number at control block +0xa0 (the
+  `_waitN` label in `build/sgx544_ukernel.json`; `k_transfer`'s 3D invalidate is `_wait5`),
+  a count at +0xa4 and the last value polled at +0xa8. Build variants: `UK_INV_DONE_3D=0x..`
+  (the done mask, the SGX545's 0x4b by default), `UK_XFER_PDS_EXEC_BASE=1`, `UK_WAIT_BOUND`.
+- **powervr_sgx_blit.** On core id 0x0119: 8-word PDS data (**K**), tiles 16 wide unless
+  `-l 5` (**U**), DOUTU offsets in instructions (the EDM's form, a lead here). Only `-c`
+  runs: the clear as stores from the pixel task (`sgxtex_usse2_clear_stores`: `st.a.d
+  [moe]` over the whole block from every instance, then `wdf`, `fa440700`, `nop [end]`;
+  `-N` leaves `fa440700` out). The end-of-tile task, the emit slot and the secondary program
+  are `fa440700; nop [end]`, the pixel-event program one `DOUTU` and `HALT` (word 1 from
+  `-V`, default 0), the clear task 4 temporaries (`-t`, `-O`, `-1`, `-W` vary its `DOUTU`).
+  The PBE path is **U**: sgx2.xml has no USSE2 emit to the PBE, so the copies are refused.
+
 ### Stage 7 (T): geometry, by the TA or by host tiling
 
 - TA first, on one core ([microkernel.md](../microkernel.md) stages 4-6). If the TA stalls

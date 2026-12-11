@@ -40,6 +40,9 @@ The corpus (`tools/usse2/corpus.sh`; words kept outside the repository):
   and constants). Strong for a field's position; its meaning is the SGX545's until a
   hardware test says otherwise.
 - **unconfirmed**, **guess**: as in ISA.md.
+- Notation: instruction texts here leave out `skipinv` (h23, set in nearly every compiler
+  word) and, in listings, the test words' `fmt`, `chan` and h12-15; the assembler prints
+  them.
 - No fact on this page is **hardware** yet. Stage 4 of the plan (one EDM program that
   stores one word) is the first test that can make any of them so.
 
@@ -144,7 +147,7 @@ words decode with the SGX545's bitwise classes (**usse1-fit**):
   and rlp (0x0e) weren't asked for; UniFlex has no rotate.
 - Operands: dst l21-27 + bank h0-1 (o = 1, pa = 2, r = 0: `e0000600 50810008` is
   `or r0, sa12, #0`), src1 l7-13 + bank l30-31, src2 l0-6 + bank l28-29, sa = bank 3
-  (`rb_k`: `e0000500 50803001`, `and o0, sa10, pa0`, k in sa10). For the shifts src1 is
+  (`rb_k`: `e0000500 50803001`, `and o0, sa10, pa0 [rpt=4]`, k in sa10). For the shifts src1 is
   the value and src2 the count (`p << q` is `shl o0, pa0, pa4`, p in pa0, q in pa4)
   (**rewrite**).
 - **Difference: h12-15 is a repeat count, without h21.** The SGX545 reads h12-15 as a
@@ -158,7 +161,7 @@ words decode with the SGX545's bitwise classes (**usse1-fit**):
   in h4-10) don't appear: the compiler's only immediate here is `#0` in moves and `not`.
   Whether USSE2 keeps the SGX545's immediate compression is **unconfirmed**. An immediate
   UniFlex source (type 5) on a rewritten AND doesn't reach the instruction either: values
-  1 and 2 compile to `and o0, sa10, pa0` with the value placed in a secondary attribute
+  1 and 2 compile to `and pa0, sa10, pa0` with the value placed in a secondary attribute
   (`e0000500 50800002`), and larger values (0xff and up) fail to compile (**rewrite**,
   2026-12-10). So the compiler can't show the immediate form; the instrument has to.
 - The compiler's scalar and vector register copies are `or d, s, #0` (0x0a, h3 = 1, src2 =

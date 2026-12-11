@@ -275,6 +275,10 @@ first pass is [usse2-isa.md](usse2-isa.md): the stock compiler run on the PC
   blind encoder (`tools/isa/blind.py`'s shape) scores every such word exact. The float and
   vector classes (0x00-0x08, 0x10-0x12, 0x18, 0x19, 0x1c) are re-encoded and belong to
   stage 9; the end flag and the forms the compiler never emits wait for stage 4.
+- **Status 2026-12-10: met** for those classes: `mesa/src/sgx/isa/sgx2.xml` with `sgx2-asm` and
+  `sgx2-disasm`; `tools/isa/blind2.py` round-trips all 455 distinct compiler words of those
+  classes exact. Guesses the encoder carries until stage 4: end at h18 (`end_guess`, on the
+  integer classes too), `ba`, test h12-15, the bitwise immediate.
 
 ### Stage 4 (T): the first USSE2 task, and an instrument
 

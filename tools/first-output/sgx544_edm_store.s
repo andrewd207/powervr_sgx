@@ -24,7 +24,8 @@
 #
 # The end flag is a guess (usse2-isa.md: h18, end_guess). To test it, run
 # this once as it is and once with the last line's [end_guess] removed: only
-# the first should end the task (edm_busy[0] in edm_task's report).
+# the first should end the task (edm_task's "edm_busy xor" line: 0 once the
+# task has ended).
 #
 # On the SGX545 st.a.d with offset #i stores to base + 4 * (i + 1); on the
 # SGX544 the rule is unknown (usse2-isa.md), so the word may land at +0x000 or

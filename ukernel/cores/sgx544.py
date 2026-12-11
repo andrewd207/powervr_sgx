@@ -96,6 +96,11 @@ INV_DONE_3D = _sgx545.INV_DONE_3D
 # init writes nothing to the DPM here: the SGX545's load-select and slot-select
 # registers are U on this core. The event timer init arms is above.
 INIT_ZERO_REGS = []
+# init_set's control-block zero stores are left out: the driver zeroes the
+# whole block before every start (pvrsgx_fw.c, ta3dctl_fill()), and an EDM task
+# lands only ten stores (the fact sheet, "Ten stores per EDM task"), which
+# init's ui32InitStatus store, the last, would not be among.
+INIT_SKIP_CB_ZERO = True
 
 # ---- TA, 3D, DPM and transfers: U, the SGX545's (stages 6 and 7) ------------
 CR_TA_KICK = _sgx545.CR_TA_KICK

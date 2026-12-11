@@ -277,6 +277,9 @@ EV_MADD_DONE = 0x04000000
 # Registers init writes 0: the DPM load-select and the slot select, so a reset
 # leaves no OOM-shuffle state for the first 3D after it.
 INIT_ZERO_REGS = [CR_DPM_LOADSEL, 0x630]
+# init_set clears its control-block words itself (a recovery re-init finds the
+# previous run's values there).
+INIT_SKIP_CB_ZERO = False
 
 # ---- register-programming tables (reg byte-offset, base word index) --------
 # base = pb (PB descriptor); docs/UKERNEL.md §6 "parameter-buffer setup"

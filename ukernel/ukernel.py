@@ -551,29 +551,35 @@ def build(a):
     a.i("wdf")
     a.label("init_set")
     a.i("limm r0, #0")
-    a.i(f"st.a.d r17, #{SC_TAFLIGHT}, r0 [moe]")  # TA-in-flight flag must start clear
-    a.i(f"st.a.d r17, #{CLEANUP_DEFER_CT}, r0 [moe]")      # cleanup defer counter clear
-    a.i(f"st.a.d r17, #{WAIT_3D}, r0 [moe]")              # rendezvous flags clear (no render yet)
-    a.i(f"st.a.d r17, #{WAIT_FREE}, r0 [moe]")
-    a.i(f"st.a.d r17, #{SC_OOM}, r0 [moe]")               # no OOM partial render pending
-    a.i(f"st.a.d r17, #{SC_COMPLETED}, r0 [moe]")          # completion seqno starts at 0 (host resyncs on restart)
+
+    def cb_zero(word):
+        """clear a control-block word, unless the core's host zeroes the whole
+        block before every start (INIT_SKIP_CB_ZERO: powervr_sgx's ta3dctl_fill)"""
+        if not INIT_SKIP_CB_ZERO:
+            a.i(f"st.a.d r17, #{word}, r0 [moe]")
+    cb_zero(SC_TAFLIGHT)  # TA-in-flight flag must start clear
+    cb_zero(CLEANUP_DEFER_CT)      # cleanup defer counter clear
+    cb_zero(WAIT_3D)              # rendezvous flags clear (no render yet)
+    cb_zero(WAIT_FREE)
+    cb_zero(SC_OOM)               # no OOM partial render pending
+    cb_zero(SC_COMPLETED)          # completion seqno starts at 0 (host resyncs on restart)
     if OVERLAP:
-        a.i(f"st.a.d r17, #{TD_ENTRY}, r0 [moe]")          # no 3D in flight (overlap state clean at start)
-        a.i(f"st.a.d r17, #{PENDING_3D}, r0 [moe]")        # no 3D queued
-    a.i(f"st.a.d r17, #{SC_OOM_PENDING}, r0 [moe]")       # no deferred OOM queued
-    a.i(f"st.a.d r17, #{OOM_SAVED_628}, r0 [moe]")        # no threshold grant outstanding
-    a.i(f"st.a.d r17, #{OOM_FLAGS}, r0 [moe]")            # OOM grant flags clear (G/G2/GRANTED)
-    a.i(f"st.a.d r17, #{OOM_MARK_TA}, r0 [moe]")          # no grant marks yet
-    a.i(f"st.a.d r17, #{OOM_MARK_GL}, r0 [moe]")
-    a.i(f"st.a.d r17, #{OOM_SAVED_624}, r0 [moe]")
-    a.i(f"st.a.d r17, #{STAGE1_FLAG}, r0 [moe]")          # no stage-1 raise outstanding
-    a.i(f"st.a.d r17, #{STAGE1_SAVED_628}, r0 [moe]")
-    a.i(f"st.a.d r17, #{SLOT1_INIT}, r0 [moe]")           # slot 1's DPM control is whatever reset left: unset
+        cb_zero(TD_ENTRY)          # no 3D in flight (overlap state clean at start)
+        cb_zero(PENDING_3D)        # no 3D queued
+    cb_zero(SC_OOM_PENDING)       # no deferred OOM queued
+    cb_zero(OOM_SAVED_628)        # no threshold grant outstanding
+    cb_zero(OOM_FLAGS)            # OOM grant flags clear (G/G2/GRANTED)
+    cb_zero(OOM_MARK_TA)          # no grant marks yet
+    cb_zero(OOM_MARK_GL)
+    cb_zero(OOM_SAVED_624)
+    cb_zero(STAGE1_FLAG)          # no stage-1 raise outstanding
+    cb_zero(STAGE1_SAVED_628)
+    cb_zero(SLOT1_INIT)           # slot 1's DPM control is whatever reset left: unset
     for reg in INIT_ZERO_REGS:                            # SGX545: 0x65c = 0, a clean DPM load-select,
         a.i(f"str #{reg // 4}, r0")                       # and 0x630 = 0, the slot select: no stale
                                                           # OOM-shuffle state for the first post-reset 3D
-    a.i(f"st.a.d r17, #{PB_TA_LOADED}, r0 [moe]")         # no PB free list loaded yet: an HWR
-    a.i(f"st.a.d r17, #{PB_3D_LOADED}, r0 [moe]")         # wiped the HW DPM, so force a reload
+    cb_zero(PB_TA_LOADED)         # no PB free list loaded yet: an HWR
+    cb_zero(PB_3D_LOADED)         # wiped the HW DPM, so force a reload
     # Enable EUR_CR_EVENT_TIMER (0xacc) = host timer period | ENABLE, as the DDK does
     # at init/RESUME. A periodic timer task keeps the EDM running
     # (EDMTaskReg0 0xb14 moves), so the host watchdog (SGXOSTimer: 30 ms of no

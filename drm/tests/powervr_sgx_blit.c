@@ -92,10 +92,9 @@
  *              probe page + 0x100 (limm r0, limm r1, st, wdf; read back after the clear);
  *              n b0: after fa440700 instead of first; b1: st and wdf with h23 set too (to test)
  *   -7[m[,c]]  (SGX544, to test) the pixel-event program builds the end-of-tile task's DOUTU
- *              word 1 from in0 on every event: 12 data words (3 rows; ds0[0] the task's word 0,
- *              ds0[2] c, ds1[1] m), then ds0[0x30] = ds0[0], ds1[0x30] = in0 & m,
- *              ds0[0x31] = c | ds1[0x30], DOUTU ds0[0x30..0x31] ds1[0], HALT; m defaults to
- *              0xffffffff, c to 0
+ *              word 1 from in0 on every event: 12 data words (word 0 the task's word 0, word 6
+ *              m, word 7 c), then ds0[0x30] = word 0, ds0[0x31] = (in0 & m) | c, DOUTU
+ *              ds0[0x30], ds0[0x31], word 3 (0), HALT; m defaults to 0xffffffff, c to 0
  *   -3         (SGX544, to test) the pixel PDS programs' buffers (secondary and pixel event,
  *              primary) also mapped at their addresses | 0x80000000, in the general heap: a
  *              background whose pixel control has b13 or b14 fetches its program there
@@ -114,10 +113,10 @@
  *                cc0, cc1, inv0, inv1   the branches' conditions and b23
  *                tb            added to the branch targets (they count from the first code word)
  *                w1a, w2a, w1b, w2b, m, c (c=task: C's task word), w2c (default 0x100)
- *                hi=1          C's AND reads the high half of a data word (m << 16 | 0xffff)
+ *                hi=1          (no effect: an S2 operand counts whole DS1 words)
  *                douta=n       DOUTA first: 1 in0 to pa0, 2 in1 to pa0, 3 in0 to pa0 and in1
  *                              to pa1; each task logs pa0 and pa1
- *                c2=1          C's DOUTU takes words 0 and 2 from DS1 data row 1 directly
+ *                c2=1          C's DOUTU straight from the data: words 8, 9 (w2c as its word 1), 3
  *                w1a=task etc. the path's own task word as that DOUTU word
  *                s1=f, s2=f    A's word 0 built by an OR from S1 operand f (with ds1[0]) or S2
  *                              operand f (with ds0[1]), into ds0[0x30]: which data word an
@@ -651,28 +650,30 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
 #define PDS_HALT_WORD 0xaf000000u
 
 /*
- * --pe3's pixel-event program (to test): 12 data words, then its code at +0x30. The reading
- * every --pe3 run so far fits (sgx544-a31.md, "Fifth round"): a MOVS reads its src1 row r
- * as data words 4r (lo) and 4r + 1 (hi), and src2 row 0 as words 3 (lo) and 2 (hi); an ALU
- * reads S1 operand 2k as data word k (ds0[k], k < 8) and S2 operand 2k as data word 8 + k
- * (ds1[k]). No ALU result is used for a word 0. Data words:
+ * --pe3's pixel-event program (to test): 12 data words, then its code at +0x30, by the reading
+ * every run so far fits (sgx544-a31.md, "Sixth round"): the data is PDS.md's two-dword
+ * interleave (ds0[n] at word (n >> 1) * 4 + (n & 1), ds1[n] two words further); an S1 operand
+ * counts 16-bit halves as PDS.md says (8 is ds0[4], word 8); an S2 operand counts DS1 words
+ * (4 is ds1[4], word 10); a DOUTU's src1 row r is words 4r and 4r + 1, and src2 row 0's
+ * select 2 reads word 3 (select 3, word 2, G). Data words:
  *    0 A.w0  1 A.w1  2 B.w2  3 A.w2 | 4 B.w0  5 B.w1  6 c  7 0 | 8 C.w0  9 C.w2  10 m  11 0x100
- *   [douta: and ds1[0x31], ds0[7], ds1[0]           zero (word 7 & word 8)
- *           douta in0 (2: in1), ds1[0x31]           pa0
- *           (3: or ds1[0x32], ds0[7], ds1[3]; douta in0, ds1[0x31]; douta in1, ds1[0x32])]
+ *   [douta: and ds1[0x30], ds0[1], ds1[0]; and ds1[0x31], ds0[1], ds1[0]      zeros
+ *           douta in0 (2: in1), src2 row 0x18 hi                           pa0
+ *           (3: or ds1[0x32] and ds1[0x33], ds0[1], ds1[5]; douta in0; douta in1, row 0x19)]
  *           bra.cc<cc0> [b23 inv0] LB
  *           bra.cc<cc1> [b23 inv1] LC
- *           doutu row 0 lo, row 0 hi, src2 row 0 lo  A: words 0, 1, 3
+ *           doutu row 0 lo, row 0 hi, src2 row 0 sel 2  A: words 0, 1, 3
  *           halt
- *   LB:     doutu row 1 lo, row 1 hi, src2 row 0 hi  B: words 4, 5, 2
+ *   LB:     doutu row 1 lo, row 1 hi, src2 row 0 sel 3  B: words 4, 5, 2
  *           halt
- *   LC:     and ds1[0x30], in0, ds1[2]              in0 & word 10 (hi: ds1[2].hi, m << 16 | 0xffff)
- *           or ds1[0x31], ds0[6], ds1[0x30]         | word 6
- *           doutu row 2 lo, src2 row 0x18 hi, row 2 hi   C: words 8, the result, 9
+ *   LC:     or ds0[0x30], ds0[4], ds1[3]            word 8 (C.w0) | word 7 (0)
+ *           and ds0[0x31], in0, ds1[4]              in0 & word 10 (m)
+ *           or ds0[0x31], ds0[0x31], ds1[2]         | word 6 (c)
+ *           doutu ds0[0x30], ds0[0x31], src2 row 0 sel 2    C: word 2 is A.w2 (word 3)
  *           halt
- *   (c2=1: C's word 1 is src2 row 0x18 lo; s1=f / s2=f: A's word 0 from one OR into ds0[0x30],
- *   doutu row 0x18 lo, hi, src2 row 0 lo, as before)
- * Branch targets count from the first code word (C).
+ *   (c2=1: C is doutu row 2 lo, row 2 hi, src2 row 0 sel 2: words 8, 9 (w2c as word 1), 3;
+ *   s1=f / s2=f: A's word 0 from one OR into ds0[0x30], with ds1[0] or ds0[1])
+ * Branch targets count from the first code word (C). hi= has no effect any more.
  */
 static void pe3_program(void)
 {
@@ -701,9 +702,11 @@ static void pe3_program(void)
 		goto out;
 	}
 	if (pe3c.douta) {	/* 1: in0 to pa0; 2: in1 to pa0; 3: in0 to pa0 and in1 to pa1 */
-		m[n++] = PE_ALU(0xc, 1, 2 * 7, 2 * 0, 0x71);
+		m[n++] = PE_ALU(0xc, 1, 2 * 1, 0, 0x70);	/* and ds1[0x30], ds0[1], ds1[0]: 0 */
+		m[n++] = PE_ALU(0xc, 1, 2 * 1, 0, 0x71);	/* and ds1[0x31], ds0[1], ds1[0]: 0 */
 		if (pe3c.douta == 3) {
-			m[n++] = PE_ALU(0xc, 0, 2 * 7, 2 * 3, 0x72);
+			m[n++] = PE_ALU(0xc, 0, 2 * 1, 5, 0x72);	/* or ds1[0x32], ds0[1], ds1[5]: 0x100 */
+			m[n++] = PE_ALU(0xc, 0, 2 * 1, 5, 0x73);
 			m[n++] = PE_MOVS(0x20, 0x18, 0, 3, 0, 0, PE_DOUTA);
 			m[n++] = PE_MOVS(0x20, 0x19, 1, 2, 0, 0, PE_DOUTA);
 		} else {
@@ -729,9 +732,14 @@ static void pe3_program(void)
 	m[n++] = PDS_HALT_WORD;
 	m[n++] = PE_MOVS(1, 0, 0, 1, 3, 0, PE_DOUTU);
 	m[n++] = PDS_HALT_WORD;
-	m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 2 * 2 + !!pe3c.hi, 0x70);
-	m[n++] = PE_ALU(0xc, 0, 2 * 6, 2 * 0x30, 0x71);
-	m[n++] = PE_MOVS(2, 0x18, 0, pe3c.c2 ? 2 : 3, 1, 0, PE_DOUTU);
+	if (pe3c.c2) {		/* C straight from the data: words 8, 9, 3 */
+		m[n++] = PE_MOVS(2, 0, 0, 1, 2, 0, PE_DOUTU);
+	} else {
+		m[n++] = PE_ALU(0xc, 0, 2 * 4, 3, 0x30);	/* or ds0[0x30], ds0[4], ds1[3]: word 8 | word 7 */
+		m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 4, 0x31);	/* and ds0[0x31], in0, ds1[4]: in0 & word 10 */
+		m[n++] = PE_ALU(0xc, 0, 2 * 0x31, 2, 0x31);	/* or ds0[0x31], ds0[0x31], ds1[2]: | word 6 */
+		m[n++] = PE_MOVS(0x18, 0, 0, 1, 2, 0, PE_DOUTU);	/* ds0[0x30], ds0[0x31], word 3 */
+	}
 	m[n++] = PDS_HALT_WORD;
 out:
 	put(event_at_0 ? &evb : &pdsc, X.pds_event, m, n);
@@ -759,19 +767,20 @@ static void eot_place(void)
 		sgxtex_xctx_pixel_event(ev, X.eot_use, emit);
 	if (pe_in0) {
 		/*
-		 * 12 data words, code at +0x30. The ALU reads ds0[k] as data word k and ds1[k] as
-		 * word 8 + k; the DOUTU's src2 row 0 lo (word 2) is data word 3 (sgx544-a31.md).
+		 * 12 data words, code at +0x30, as --pe3's (sgx544-a31.md, "Sixth round"): word 0
+		 * the task's, word 6 (ds1[2]) m, word 7 (ds1[3]) c, the rest 0.
 		 */
-		uint32_t m[17] = { sgxtex_doutu(X.eot_use, 4), 0, pe_in0_c };
+		uint32_t m[17] = { sgxtex_doutu(X.eot_use, 4) };
 
-		m[9] = pe_in0_m;	/* ds1[1] */
+		m[6] = pe_in0_m;
+		m[7] = pe_in0_c;
 		if (ev_temps_set)	/* -i: the task's temporaries */
 			m[0] = (m[0] & 0x00ffffff) | ev_temps << 24;
 		/* ALU: op c, s (1 and, 0 or), src1 S1 (16-bit units), src2 S2, dst U (PDS.md) */
-		m[12] = 0xc7000000u | 0 << 16 | 0 << 9 | 0x30;		/* or  ds0[0x30], ds0[0], ds1[0] */
-		m[13] = 0xcf000000u | 0x80 << 16 | 2 << 9 | 0x70;	/* and ds1[0x30], in0, ds1[1] */
-		m[14] = 0xc7000000u | 4 << 16 | 0x60 << 9 | 0x31;	/* or  ds0[0x31], ds0[2], ds1[0x30] */
-		m[15] = 0x07600305;	/* DOUTU ds0[0x30], ds0[0x31], ds1[0] */
+		m[12] = PE_ALU(0xc, 0, 0, 0, 0x30);		/* or  ds0[0x30], ds0[0], ds1[0] (word 2) */
+		m[13] = PE_ALU(0xc, 1, 2 * 0x40, 2, 0x31);	/* and ds0[0x31], in0, ds1[2] (word 6) */
+		m[14] = PE_ALU(0xc, 0, 2 * 0x31, 3, 0x31);	/* or  ds0[0x31], ds0[0x31], ds1[3] (word 7) */
+		m[15] = PE_MOVS(0x18, 0, 0, 1, 2, 0, PE_DOUTU);	/* ds0[0x30], ds0[0x31], word 3 */
 		m[16] = 0xaf000000;	/* HALT */
 		put(event_at_0 ? &evb : &pdsc, X.pds_event, m, 17);
 		if (verbose) {

@@ -29,7 +29,7 @@ page lists:
 Every other class (the float, vector and conversion classes 0x00-0x08,
 0x0e, 0x10-0x13, 0x16-0x19, 0x1b, 0x1c) decodes as "unknown <lo>, <hi>",
 the raw words. Within a described class only the forms the page describes
-decode: the special class has nop, br, ba, lapc, limm, wdf and smlsi;
+decode: the special class has nop, br, ba, lapc, limm, wdf, emit and smlsi;
 class 0x1d has ld only, class 0x1a ima32 only.
 
 ISA_GPU_ID() is core * 100 (54400 for SGX544): the root's <gen> range is
@@ -1269,6 +1269,30 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 	<pattern low="44" high="51">00000000</pattern>
 	<pattern low="54" high="55">00</pattern>
 	<pattern low="56" high="58">001</pattern>
+</bitset>
+
+<bitset name="emit" extends="#other">
+	<doc>
+		Starts a PDS program from the running task (hardware, usse2-isa.md
+		"Settled on the hardware", and sgx544-a31.md "Ten memory operations
+		per event task"): r0 holds the control word, r2 the PDS program's
+		address &gt;&gt; 4, r4 is 0. Only the two words the page gives decode:
+		00c00082 fb20b108, and fb20b188 with h7 set (no difference seen,
+		printed as h7). Which bits name r0, r2 and r4 is not known, so the
+		text has no operands and every other bit is fixed.
+	</doc>
+	<display>
+		{NAME} [{H7}]
+	</display>
+	<pattern low="0" high="31">00000000110000000000000010000010</pattern>
+	<pattern low="32" high="38">0001000</pattern>
+	<field name="H7" pos="39" type="bool" display=" h7"/>
+	<pattern low="40" high="51">000010110001</pattern>
+	<pattern low="54" high="55">00</pattern>
+	<pattern low="56" high="58">011</pattern>
+	<encode>
+		<map name="H7">src->h7</map>
+	</encode>
 </bitset>
 
 <bitset name="limm" extends="#other">

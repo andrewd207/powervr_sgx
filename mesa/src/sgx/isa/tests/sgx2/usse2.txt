@@ -78,6 +78,10 @@ ld.a.q r0, sa0, c0 [skipinv rpt=2]             ; 60000000 e8871034 ; page: ld.a.
 wdf                                            ; 00000000 f9200000 ; page: wdf
 wdf [drc=1]                                    ; 00000000 f9200001 ; page: wdf [drc=1]
 
+# --- usse2-isa.md: emit (r0 control word, r2 PDS address >> 4, r4 = 0) ------------
+emit                                           ; 00c00082 fb20b108
+emit [h7]                                      ; 00c00082 fb20b188
+
 # --- usse2-isa.md: smlsi --------------------------------------------------------
 smlsi #1, #1, #1, #1                           ; 01010101 fa100000 ; page: smlsi #1, #1, #1, #1
 smlsi #1, #1, #0.xyxy, #1                      ; 01014401 fa100002
@@ -156,6 +160,11 @@ reject limm r0, #0 [end]
 reject and r0, r1, r2 [end]
 reject nop [link]
 reject wdf [drc=2]
+reject (p0) emit
+reject emit r0, r2, r4
+reject emit [nosched]
+reject emit [end]
+reject nop [h7]
 reject test.fsub.lt p0, r0, r1 [rpt=2]
 reject test.fsub.lt p0, r0, r1 [h12_15=16]
 reject ima16 r0, r1, r2, r3 [rpt=9]

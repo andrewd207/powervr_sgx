@@ -334,6 +334,7 @@ parse_item(struct asm_ctx *c, struct sgx2_isa_instr *I, char *item)
    FLAG("f2_3", f2_3) FLAG("f2_9", f2_9) FLAG("f3_13", f3_13)
    FLAG("syncend", syncend) FLAG("xsyncend", xsyncend) FLAG("link", link)
    FLAG("f1_22", f1_22) FLAG("f2_26", f2_26) FLAG("f3_5", f3_5)
+   FLAG("h7", h7)
    VAL("drc", drc) VAL("chan", chan) VAL("rot", rot) VAL("h12_15", h12_15)
    VAL("lim0", lim[0]) VAL("lim1", lim[1]) VAL("lim2", lim[2])
 #undef FLAG
@@ -497,7 +498,7 @@ static const struct {
    {"ba", SGX2_ISA_OPC_BA, "T"},         {"br", SGX2_ISA_OPC_BR, "T"},
    {"lapc", SGX2_ISA_OPC_LAPC, ""},      {"nop", SGX2_ISA_OPC_NOP, ""},
    {"wdf", SGX2_ISA_OPC_WDF, ""},        {"limm", SGX2_ISA_OPC_LIMM, "DM"},
-   {"smlsi", SGX2_ISA_OPC_SMLSI, "LLLL"},
+   {"emit", SGX2_ISA_OPC_EMIT, ""},      {"smlsi", SGX2_ISA_OPC_SMLSI, "LLLL"},
 };
 
 /* Forms with no predicate field reject a prefix. */
@@ -507,6 +508,7 @@ has_pred(enum sgx2_isa_opc opc)
    switch (opc) {
    case SGX2_ISA_OPC_NOP:
    case SGX2_ISA_OPC_WDF:
+   case SGX2_ISA_OPC_EMIT:
    case SGX2_ISA_OPC_SMLSI:
       return false;
    default:

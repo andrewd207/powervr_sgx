@@ -151,7 +151,7 @@ below.
 [usse2-isa.md](../../../../docs/porting/cores/usse2-isa.md): test and
 testmask (0x09, 0x0f), the bitwise classes (0x0a-0x0d), ima16, imae and
 ima32 (0x14, 0x15, 0x1a), ld and st (0x1d, 0x1e), and the special class's
-nop, br, ba, lapc, wdf, smlsi and limm (0x1f). It goes through the same
+nop, br, ba, lapc, wdf, emit, smlsi and limm (0x1f). It goes through the same
 generators as `sgx.xml` (`sgx_isa_enums.py` with `--prefix sgx2_isa`) and
 shares no bitsets with it. Its glue is `sgx2_isa.h` (`struct
 sgx2_isa_instr`, `sgx2_isa_encode()`, `sgx2_disasm_one()`,
@@ -171,6 +171,12 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
   and `end_guess` in the classes where it is still the candidate (limm, the
   bitwise and integer classes); nop takes `end_guess` too, as a second
   spelling;
+- `emit` is the one word usse2-isa.md gives for it, `00c00082 fb20b108`,
+  and `emit [h7]` its h7 variant `fb20b188` (no difference seen on the
+  hardware). It reads r0 (control word), r2 (PDS address >> 4) and r4
+  (0); which bits name those registers is not known, so the text has no
+  operands, no predicate and no other items, and no other op-3 word of the
+  other group decodes;
 - a word of a class `sgx2.xml` doesn't describe is `unknown <lo>, <hi>`, the
   raw words in hex; `unknown` assembles such a word back, and is refused for a
   class that has forms.

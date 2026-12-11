@@ -93,6 +93,7 @@ struct sgx2_isa_instr {
    bool swzf[4];   /* smlsi: the value is a swizzle */
    uint8_t lim[3]; /* smlsi */
    uint32_t imm;   /* limm */
+   bool h7;        /* emit: h7, no difference seen on the hardware */
 
    /* ima16 / imae / ima32 */
    bool sat, sgn, dflag1, s0hi, s1hi, s2hi, cout, cin, negp;

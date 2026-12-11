@@ -127,18 +127,32 @@ int pvrsgx_transfer_job_init(struct drm_file *file, struct pvrsgx_job *job,
 }
 
 /*
- * Bring-up (SGX530, default off): idx,value pairs that replace words 0-16 of
- * every transfer command, the ones the microkernel programs into the 3D.
+ * Bring-up (SGX530 and SGX544, default off): idx,value pairs that replace words
+ * 0-16 of every transfer command, the ones the microkernel programs into the
+ * 3D, or word 101 (+0x194), the partition bits it ORs into 0xa74.
  */
 static unsigned int probe_xfer[16];
 static int probe_xfer_n;
 module_param_array(probe_xfer, uint, &probe_xfer_n, 0444);
-MODULE_PARM_DESC(probe_xfer, "Bring-up (SGX530): idx,value pairs for transfer command words 0-16 (default none)");
+MODULE_PARM_DESC(probe_xfer, "Bring-up (SGX530, SGX544): idx,value pairs for transfer command words 0-16 and 101 (default none)");
+
+/*
+ * Bring-up (SGX544, default off): the pixel-event PDS address (0xa5c) as an
+ * offset from the PDS pixel heap, as on the SGX530, not a device address. A
+ * microkernel built with UK_XFER_PDS_EXEC_BASE=1 programs that base (0xab8).
+ */
+static bool probe_pds_event_offset;
+module_param(probe_pds_event_offset, bool, 0444);
+MODULE_PARM_DESC(probe_pds_event_offset, "Bring-up (SGX544): the transfer's pixel-event PDS address as an offset from the PDS pixel heap (default 0: a device address)");
+
+#define PROBE_XFER_DMS	(offsetof(struct pvrsgx_fw_transfer_cmd, unk_194) / 4)
 
 static void probe_xfer_words(struct pvrsgx_device *sdev, struct pvrsgx_fw_transfer_cmd *cmd)
 {
-	for (int i = 0; sdev->family->core == 530 && i + 1 < probe_xfer_n; i += 2)
-		if (probe_xfer[i] < 17)
+	u32 core = sdev->family->core;
+
+	for (int i = 0; (core == 530 || core == 544) && i + 1 < probe_xfer_n; i += 2)
+		if (probe_xfer[i] < 17 || probe_xfer[i] == PROBE_XFER_DMS)
 			((u32 *)cmd)[probe_xfer[i]] = probe_xfer[i + 1];
 }
 
@@ -210,6 +224,9 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	cmd->rt_ctl = BIT(31);
 	cmd->rt_flags = 0x88;
 	cmd->pixel_event_pds = pvrsgx_pds_event_addr(job->ctx->sdev, in->pixel_event_pds_addr);
+	if (probe_pds_event_offset && job->ctx->sdev->family->core == 544)
+		cmd->pixel_event_pds = (u32)(in->pixel_event_pds_addr -
+					     pvrsgx_heaps(job->ctx->sdev)->pds_pixel.base);
 	cmd->pixel_event_rows = in->pixel_event_pds_rows;
 	cmd->unk_2c = job->ctx->sdev->family->pixel_event_cfg;
 	cmd->first_tile = in->first_tile_x << 16 | in->first_tile_y;

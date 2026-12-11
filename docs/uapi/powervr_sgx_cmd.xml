@@ -53,11 +53,16 @@ Rules (rev3-commands.md section 3):
 
   <core name="sgx545" va_bits="32" pds_row_bytes="16" max_samples="4"/>
   <core name="sgx530" va_bits="28" pds_row_bytes="16" max_samples="1"/>
+  <!-- In bring-up (sgx544_bringup=2): transfers only, for the first-output steps
+       (docs/porting/cores/sgx544-a31-plan.md, stage 6); its TA and VDM are stage 7. -->
+  <core name="sgx544" va_bits="32" pds_row_bytes="16" max_samples="unknown"/>
 
   <!-- The 3D part of a render job (drm_powervr_sgx_job.cmd). -->
   <command name="render" job_type="RENDER">
     <field name="depth_addr" type="u64" check="addr" optional="true" extent="rt_depth"
-           doc="Depth buffer the ZLS loads and stores, or 0"/>
+           doc="Depth buffer the ZLS loads and stores, or 0">
+      <core name="sgx544" extent="unknown"/>
+    </field>
     <field name="stencil_addr" type="u64" check="addr" optional="true" extent="rt_stencil"
            doc="Stencil buffer the ZLS loads and stores, or 0"/>
     <field name="pixel_event_pds_addr" type="u64" check="addr" heap="pds_pixel" align="16"
@@ -86,7 +91,9 @@ Rules (rev3-commands.md section 3):
   <!-- One TA kick of a render job (an element of drm_powervr_sgx_job.ta_kicks). -->
   <command name="ta_kick">
     <field name="vdm_base" type="u64" check="addr" align="4" extent="4"
-           doc="Start of the kick's VDM control stream"/>
+           doc="Start of the kick's VDM control stream">
+      <core name="sgx544" align="unknown"/>
+    </field>
   </command>
 
   <!-- A transfer job (drm_powervr_sgx_job.cmd). -->

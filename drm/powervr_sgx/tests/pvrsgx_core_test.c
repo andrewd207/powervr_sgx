@@ -158,6 +158,11 @@ static void core_test_sgx544(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cr->core_revision, 0x0024);
 	KUNIT_EXPECT_EQ(test, cr->event_kick2, 0x0ac0);
 	KUNIT_EXPECT_TRUE(test, cr->host_kick2);
+	/* Transfers only (stage 6): no render or TA kick until its TA is known. */
+	KUNIT_EXPECT_PTR_EQ(test, f->cmds, &pvrsgx_cmd_core_sgx544);
+	KUNIT_EXPECT_TRUE(test, f->cmds->cmds[PVRSGX_CMD_TRANSFER]->supported);
+	KUNIT_EXPECT_FALSE(test, f->cmds->cmds[PVRSGX_CMD_RENDER]->supported);
+	KUNIT_EXPECT_FALSE(test, f->cmds->cmds[PVRSGX_CMD_TA_KICK]->supported);
 	KUNIT_EXPECT_EQ(test, cr->pds_inv3, 0x0adc);
 	KUNIT_EXPECT_EQ(test, cr->pds_exec_base, 0);
 	KUNIT_EXPECT_EQ(test, cr->use_code_base_dm_shift, 26);

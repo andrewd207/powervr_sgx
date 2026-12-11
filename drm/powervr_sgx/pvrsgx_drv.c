@@ -156,6 +156,10 @@ static int pvrsgx_ioctl_dev_query(struct drm_device *drm, void *data, struct drm
 			c.job_types |= BIT(DRM_POWERVR_SGX_JOB_TYPE_RENDER);
 		if (xfer && xfer->supported)
 			c.job_types |= BIT(DRM_POWERVR_SGX_JOB_TYPE_TRANSFER);
+		/* No USSE2 code is taken without allow_unisolated, so no job could run. */
+		if (sdev->family->isa == PVRSGX_ISA_USSE2 && !pvrsgx_allow_unisolated)
+			c.job_types &= ~(BIT(DRM_POWERVR_SGX_JOB_TYPE_RENDER) |
+					 BIT(DRM_POWERVR_SGX_JOB_TYPE_TRANSFER));
 		c.render_exts = render ? pvrsgx_cmd_ext_mask(render) : 0;
 		/* Occlusion-query results need a microkernel that collects them. */
 		if (!(sdev->fw.features & PVRSGX_UKFW_VIS_RESULTS))

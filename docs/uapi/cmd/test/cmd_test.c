@@ -382,6 +382,33 @@ static void test_sgx530(void)
 		  "the SGX530 transfer extensions");
 }
 
+/* The SGX544 in bring-up: a transfer as the SGX545's, no render or TA kick. */
+static void test_sgx544(void)
+{
+	const struct pvrsgx_cmd_core *c = &pvrsgx_cmd_core_sgx544;
+	const struct pvrsgx_cmd_def *def = c->cmds[PVRSGX_CMD_TRANSFER];
+	struct drm_powervr_sgx_cmd_transfer t = {
+		.head.size = sizeof(t),
+		.bg_block_addr = 0x3e000200,
+		.pixel_event_pds_addr = 0x2e000100,
+		.pixel_event_pds_rows = 4,
+		.last_tile_x = 3,
+		.last_tile_y = 3,
+	};
+	struct pvrsgx_cmd_transfer_all all;
+	struct pvrsgx_cmd_ctx x = ctx();
+	u64 present;
+
+	EXPECT_EQ(c->va_bits, 32, "the SGX544's address bits");
+	EXPECT_EQ(c->max_samples, 1, "the SGX544's samples are unknown: 1");
+	EXPECT_EQ(c->cmds[PVRSGX_CMD_RENDER]->supported, 0, "no SGX544 render");
+	EXPECT_EQ(c->cmds[PVRSGX_CMD_TA_KICK]->supported, 0, "no SGX544 TA kick");
+	EXPECT_EQ(def->supported, 1, "the SGX544 transfer");
+	EXPECT_EQ(pvrsgx_cmd_ext_mask(def), 0, "no SGX544 transfer extension");
+	EXPECT_EQ(pvrsgx_cmd_copy(def, UPTR(&t), &all, &present), 0, "an SGX544 transfer copies");
+	EXPECT_EQ(pvrsgx_cmd_check(c, def, &x, &all, present), 0, "its checks");
+}
+
 /* copy, checks and cross-field checks of a transfer on @core */
 static int submit_transfer(const struct pvrsgx_cmd_core *core,
 			   const struct drm_powervr_sgx_cmd_transfer *t)
@@ -530,6 +557,7 @@ int main(void)
 	test_sgx530();
 	test_sgx530_transfer();
 	test_sgx530_zls();
+	test_sgx544();
 	if (failures) {
 		fprintf(stderr, "cmd_test: %d failures\n", failures);
 		return 1;

@@ -524,6 +524,7 @@ void pvrsgx_share_fw_heaps(struct pvrsgx_device *sdev, struct pvrsgx_mmu *mmu);
 
 int pvrsgx_device_init(struct pvrsgx_device *sdev);
 void pvrsgx_device_unplug(struct pvrsgx_device *sdev);
+void pvrsgx_hw_reset(struct pvrsgx_device *sdev);
 void pvrsgx_hw_start(struct pvrsgx_device *sdev);
 void pvrsgx_hw_stop(struct pvrsgx_device *sdev);
 void pvrsgx_hw_unplug(struct pvrsgx_device *sdev);

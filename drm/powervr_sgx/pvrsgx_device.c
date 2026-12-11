@@ -725,13 +725,13 @@ static void irq_teardown(struct pvrsgx_device *sdev)
 }
 
 /*
- * Bring-up of a core with no microkernel (@hw_only): after every power-up, the
- * reset (an MP part's whole power-up order: its clocks, the master pulse, the
- * units' clock gating, the BIF), then the event timer stopped, every event
- * cleared and the init script, which enables the host's events (on the
- * SGX544 nothing else yet). Under the reset lock, or in probe.
+ * A @hw_only core's reset (an MP part's whole power-up order: its clocks, the
+ * master pulse, the units' clock gating, the BIF), then the event timer
+ * stopped, every event cleared and the init script, which enables the host's
+ * events (on the SGX544 nothing else yet). At every power-up, and from
+ * debugfs edm_task between its runs. Under the reset lock, or in probe.
  */
-void pvrsgx_hw_start(struct pvrsgx_device *sdev)
+void pvrsgx_hw_reset(struct pvrsgx_device *sdev)
 {
 	const struct pvrsgx_core_family *fam = sdev->family;
 
@@ -741,6 +741,12 @@ void pvrsgx_hw_start(struct pvrsgx_device *sdev)
 	sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR, ~0u);
 	for (u32 i = 0; i < fam->num_init_regs; i++)
 		sgx_wr(sdev, fam->init_regs[i].reg, fam->init_regs[i].val);
+}
+
+/* Bring-up of a core with no microkernel (@hw_only), after every power-up. */
+void pvrsgx_hw_start(struct pvrsgx_device *sdev)
+{
+	pvrsgx_hw_reset(sdev);
 	sdev->power_ups++;
 	WRITE_ONCE(sdev->powered, true);
 }

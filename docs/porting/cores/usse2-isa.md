@@ -313,7 +313,7 @@ In the order the plan's stage 4 and 5 need them:
 | what | why it's open | how to settle it |
 |---|---|---|
 | what bits 8-12 of the `emit` control word mean, and r4 | 0x100-0x1000 all start a task, 0 doesn't (sgx544-a31.md, "Ten memory operations per event task") | the instrument: vary them with a worker that reports its own state |
-| `fa440700` | an event task that ends with it leaves edm_busy reading busy | the instrument |
+| what `fa440700` is | an event task needs it after `emit` for the emitted task to start, and with it edm_busy reads busy after the run | the instrument |
 | `setl`, `savl`; `ba`.s base | not emitted; `ba` works from offset 0 | the instrument: `ba` with the program at a nonzero `code_off` |
 | test h12-15 for float and vector tests | no effect on scalar integer tests (hardware) | the instrument, once a task can store more than ten words |
 | `mov` (class 0x05) | not usable from the corpus | not needed: `or d, s, #0` |
@@ -348,6 +348,7 @@ probe page and read back (**hardware**, 2026-12-11):
 | stores during a task | three stores, then a loop that never ends; probe read 20 ms and 5 s later | **all three already in memory at 20 ms** while the task still runs: stores aren't held until the task ends |
 | `emit` | `00c00082 fb20b108` (and `fb20b188`, h7 set) in an event task, r0 = control word, r2 = a PDS program's address >> 4, r4 = 0; the PDS program a bare DOUTU to a worker | **starts the worker** (without the emit it doesn't run). Control word bit 24 set: the worker may make ten memory operations, like the event task; clear: no limit seen (60 stores). Bits 8-12 must be nonzero (0x900 works). h7 made no difference seen (sgx544-a31.md, "Ten memory operations per event task") |
 | DOUTU entry | the emitted PDS's DOUTU0 = 0x40f, the worker at byte 0x200 of `USE_CODE_BASE_15`'s window | ran: **the entry field (DOUTU0 >> 4) counts 8-byte instructions** |
+| `emit` then `fa440700` | the same event task with `00000000 fa440700` between the `emit` and `nop [end]` | **needed**: without it the worker never ran (with the worker at byte 0x28, 0x30, 0x80 or 0x200; with a `nop` after the first `limm`; with control word 0x900), nor with four `nop`s or a `wdf` in its place; with it the worker ran at entries 5, 6 and 16. Runs repeat without a GPU reset (sgx544-a31.md, "Ten memory operations per event task") |
 | loads and the limit | 8 stores, `ld.a.d`, `wdf`, 12 stores, in a limited task | 9 stores land: a load takes one of the ten |
 
 Why the extra unit without moe (a default pre-increment, as the SGX545 docs describe the

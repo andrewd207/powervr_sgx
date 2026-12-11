@@ -114,7 +114,9 @@
  *                tb            added to the branch targets (they count from the first code word)
  *                w1a, w2a, w1b, w2b, m, c (c=task: C's task word), w2c (default 0x100)
  *                hi=1          C's AND reads the high half of a data word (m << 16 | 0xffff)
- *                douta=1       DOUTA in0 to pa0 and in1 to pa1 first; each task logs them
+ *                douta=n       DOUTA first: 1 in0 to pa0, 2 in1 to pa0, 3 in0 to pa0 and in1
+ *                              to pa1; each task logs pa0 and pa1
+ *                c2=1          C's DOUTU takes words 0 and 2 from DS1 data row 1 directly
  *                count=0       no counting (one store per task)
  *                temps=n       the tasks' temporaries (default 8)
  *                r4a, r4b, r4c each task's r4; emit=mask  which tasks emit (b0 A; default 7)
@@ -409,7 +411,7 @@ static struct {
 	uint32_t cc[2], inv[2], tb;	/* the two branches: condition, b23, target base */
 	uint32_t w1[2], w2[2];		/* paths A and B: DOUTU words 1 and 2 */
 	uint32_t m, c, w2c;		/* path C: word 1 = (in0 & m) | c, word 2 */
-	int c_task, hi, douta, count;
+	int c_task, hi, douta, count, c2;
 	uint32_t temps, r4[3], emit;	/* the tasks' temporaries, r4, which of them emit (b0 A) */
 } pe3c = {
 	.cc = { 3, 4 }, .inv = { 1, 1 }, .m = 0xffffffffu, .w2c = 0x100, .count = 1, .temps = 8,
@@ -644,9 +646,8 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
  *   ds0: A.w0 A.w1 B.w0 B.w1 0 c       ds1: A.w2 m C.w0 C.w2 0x100 B.w2
  *   words 0-11: A.w0 A.w1 A.w2 m | B.w0 B.w1 C.w0 C.w2 | 0 c 0x100 B.w2
  *   [douta: and ds1[0x31], ds0[4], ds1[0]           zero
- *           or ds1[0x32], ds0[4], ds1[4]            0x100
- *           douta in0, ds1[0x31]                    pa0 = in0
- *           douta in1, ds1[0x32]]                   pa1 = in1
+ *           douta in0 (2: in1), ds1[0x31]           pa0
+ *           (3: or ds1[0x32], ds0[4], ds1[4]; douta in0, ds1[0x31]; douta in1, ds1[0x32]: pa1)]
  *           bra.cc<cc0> [b23 inv0] LB
  *           bra.cc<cc1> [b23 inv1] LC
  *           doutu ds0[0], ds0[1], ds1[0]            A
@@ -654,10 +655,13 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
  *   LB:     or ds1[0x33], ds0[4], ds1[5]
  *           doutu ds0[2], ds0[3], ds1[0x33]         B
  *           halt
- *   LC:     and ds1[0x30], in0, ds1[1]              (hi: ds1[1].hi, the word m << 16 | 0xffff)
- *           or ds0[0x30], ds0[5], ds1[0x30]
- *           doutu ds1[2], ds0[0x30], ds1[3]         C: word 1 (in0 & m) | c
+ *   LC:     or ds0[0x30], ds0[4], ds1[2]            C.w0
+ *           and ds1[0x30], in0, ds1[1]              (hi: ds1[1].hi, the word m << 16 | 0xffff)
+ *           or ds0[0x31], ds0[5], ds1[0x30]         (in0 & m) | c
+ *           or ds1[0x32], ds0[4], ds1[3]            C.w2
+ *           doutu ds0[0x30], ds0[0x31], ds1[0x32]   C
  *           halt
+ *   (c2=1: and; or ds0[0x30], ds0[5], ds1[0x30]; doutu ds1[2], ds0[0x30], ds1[3]; halt)
  * Branch targets count from the first code word (PDS.md), plus tb.
  */
 static uint32_t pe3_ds(int ds1, uint32_t n)
@@ -683,11 +687,15 @@ static void pe3_program(void)
 	m[pe3_ds(1, 3)] = pe3c.w2c;
 	m[pe3_ds(1, 4)] = 0x100;
 	m[pe3_ds(1, 5)] = pe3c.w2[1];
-	if (pe3c.douta) {
+	if (pe3c.douta) {	/* 1: in0 to pa0; 2: in1 to pa0; 3: in0 to pa0 and in1 to pa1 */
 		m[n++] = PE_ALU(0xc, 1, 2 * 4, 2 * 0, 0x71);
-		m[n++] = PE_ALU(0xc, 0, 2 * 4, 2 * 4, 0x72);
-		m[n++] = PE_MOVS(0x20, 0x18, 0, 3, 0, 0, PE_DOUTA);
-		m[n++] = PE_MOVS(0x20, 0x19, 1, 2, 0, 0, PE_DOUTA);
+		if (pe3c.douta == 3) {
+			m[n++] = PE_ALU(0xc, 0, 2 * 4, 2 * 4, 0x72);
+			m[n++] = PE_MOVS(0x20, 0x18, 0, 3, 0, 0, PE_DOUTA);
+			m[n++] = PE_MOVS(0x20, 0x19, 1, 2, 0, 0, PE_DOUTA);
+		} else {
+			m[n++] = PE_MOVS(0x20, 0x18, pe3c.douta == 2, 3, 0, 0, PE_DOUTA);
+		}
 	}
 	k = n - 12;
 	lb = k + 4 + pe3c.tb;
@@ -701,9 +709,17 @@ static void pe3_program(void)
 	m[n++] = PE_ALU(0xc, 0, 2 * 4, 2 * 5, 0x73);
 	m[n++] = PE_MOVS(1, 0x19, 0, 1, 3, 0, PE_DOUTU);
 	m[n++] = PDS_HALT_WORD;
-	m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 2 * 1 + !!pe3c.hi, 0x70);
-	m[n++] = PE_ALU(0xc, 0, 2 * 5, 2 * 0x30, 0x30);
-	m[n++] = PE_MOVS(0x18, 1, 2, 0, 3, 0, PE_DOUTU);
+	if (pe3c.c2) {		/* C's word 0 and word 2 straight from data row 1 of DS1 */
+		m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 2 * 1 + !!pe3c.hi, 0x70);
+		m[n++] = PE_ALU(0xc, 0, 2 * 5, 2 * 0x30, 0x30);
+		m[n++] = PE_MOVS(0x18, 1, 2, 0, 3, 0, PE_DOUTU);
+	} else {		/* every word through the temporaries, as B's word 2 */
+		m[n++] = PE_ALU(0xc, 0, 2 * 4, 2 * 2, 0x30);
+		m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 2 * 1 + !!pe3c.hi, 0x70);
+		m[n++] = PE_ALU(0xc, 0, 2 * 5, 2 * 0x30, 0x31);
+		m[n++] = PE_ALU(0xc, 0, 2 * 4, 2 * 3, 0x72);
+		m[n++] = PE_MOVS(0x18, 0x19, 0, 1, 2, 0, PE_DOUTU);
+	}
 	m[n++] = PDS_HALT_WORD;
 	put(event_at_0 ? &evb : &pdsc, X.pds_event, m, n);
 	printf("--pe3: pixel-event program at 0x%08x, tasks A B C at 0x%08x 0x%08x 0x%08x (words 0 %08x %08x %08x):",
@@ -1428,7 +1444,9 @@ static int parse_pe3(char *arg)
 		else if (!strcmp(t, "hi"))
 			pe3c.hi = !!x;
 		else if (!strcmp(t, "douta"))
-			pe3c.douta = !!x;
+			pe3c.douta = x & 3;
+		else if (!strcmp(t, "c2"))
+			pe3c.c2 = !!x;
 		else if (!strcmp(t, "count"))
 			pe3c.count = !!x;
 		else if (!strcmp(t, "temps"))
@@ -1548,7 +1566,7 @@ int main(int argc, char **argv)
 			pe3 = 1;
 			if (optarg && parse_pe3(optarg)) {
 				fprintf(stderr, "powervr_sgx_blit: --pe3 takes force=a|b|c, cc0, cc1, inv0, inv1, tb, "
-						"w1a, w2a, w1b, w2b, m, c (or c=task), w2c, hi, douta, count, temps, "
+						"w1a, w2a, w1b, w2b, m, c (or c=task), w2c, hi, douta, c2, count, temps, "
 						"r4a, r4b, r4c, emit\n");
 				return 2;
 			}

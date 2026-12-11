@@ -77,7 +77,12 @@ stage 4 runs it**.
 
 ## The microkernel's subset
 
-### End of program: unknown
+### End of program: h18 (hardware)
+
+**Settled on the hardware:** `nop` with h18 (`00000000 f8040140`) ends an EDM task; without it
+the USSE fetches on past the program (see "Settled on the hardware" below). Whether h18 ends
+the task in the other classes that have it on the SGX545 is not tested yet. The rest of
+this section is how it was found.
 
 The compiler never sets an end flag: no bit is set in every last instruction and clear in
 the others, over all 1612 programs (**corpus**), and the sweep of libusc's parameter flags
@@ -307,14 +312,9 @@ In the order the plan's stage 4 and 5 need them:
 
 | what | why it's open | how to settle it |
 |---|---|---|
-| end of program | the compiler never emits it | stage 4: `nop` with h18 set and clear after a store |
-| `ld.a`/`st.a` address rule (offset unit, the SGX545's +1) | the compiler's offsets fit more than one rule | stage 4: stores at #0, #1, #2 to a probe page |
-| `st.a.d`, `idf` | not emitted | stage 4, then the instrument |
+| `idf` | not emitted | the instrument |
 | `ba`, `setl`, `savl` | not emitted (the SGX545's `setl`/`savl` came from the hardware, not an oracle) | the instrument (stage 4) |
-| bitwise immediates (compression and rotate in h4-10) | the compiler only uses #0 | the instrument; or a UniFlex operand type that is an immediate (usse2c `-s`; not found yet) |
-| `imae d, a, #1, b` as an add | only #16 and register multipliers in the corpus | the instrument |
 | test h12-15 | values 0, 4, 8, 12 without a clear meaning | the instrument: a test per value, read through a predicated store |
-| bits 27-29 and 31 of `limm` | no word sets them | the instrument (load and store a value with those bits) |
 | `mov` (class 0x05) | not usable from the corpus | not needed: `or d, s, #0` |
 | the event PDS, `EDM_TASK_REG` and `USE_CODE_BASE` unit | not ISA (plan §5 items 4-5) | stage 4 |
 
@@ -324,3 +324,19 @@ Implementation-side sessions write `sgx2.xml` and the USSE2 microkernel from thi
 (CLEANROOM.md), not from the corpus. To check an encoder blind, compare its words with
 the ones quoted here; a mismatch goes back to this page as a fix. Corpus words are
 quoted only as encoding examples; the corpus itself is not in the repository.
+
+## Settled on the hardware (stage 4 and the instrument)
+
+Run as EDM tasks on the A31's SGX544MP2 through debugfs `edm_task`, each result stored to a
+probe page and read back (**hardware**, 2026-12-11):
+
+| what | program | result |
+|---|---|---|
+| end of program | the store, then `nop` with h18 set / clear | **h18 ends the task.** Without it the USSE fetched on past the program and faulted at the first address after it (BIF requestor b12) |
+| `st.a.d` address rule | `st.a.d base, #1, v` and `#2` | **base + 4·i**: #1 at +0x004, #2 at +0x008. Not the SGX545's 4·(i + 1) |
+| `limm` bits 27-29, 31 | `limm #0xf8000001`, `#0xb8000005`, stored | both stored exactly: all 32 bits load |
+| bitwise immediates | `and d, s, #0xff00` (`205f8080 50010030`), `or d, s, #5` | 0x12345678 gave 0x00005600 and 0x1234567d: the immediate form works, the compressed one (h4-10) included, as the assembler encodes it |
+| `imae d, a, #1, b` | a = 7, b = 100 | 107: an add |
+
+The ld side of the address rule (`ld.a.d #i`) is still to check; the store rule makes base +
+4·i the likely one.

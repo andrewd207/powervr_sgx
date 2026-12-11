@@ -163,6 +163,84 @@ static const struct pvrsgx_heap_layout sgx530_heaps = {
 	.usse_window_log2 = 15,
 };
 
+/*
+ * SGX544 (the Allwinner A31's SGX544MP2), docs/porting/cores/sgx544-a31-plan.md
+ * §1.2. The offsets are each core's, within its 16 KiB bank.
+ */
+static const struct pvrsgx_core_regs sgx544_regs = {
+	.core_id = 0x0020,
+	.core_revision = 0x0024,
+	/*
+	 * ISP, ISP2, TSP, TE, MTE, DPM, VDM, PDS, IDXFIFO, TA, BIF core, 2 bits
+	 * each: every field automatic is 0x002aaaaa.
+	 */
+	.clkgatectl_units = GENMASK(21, 0),
+	.clkgatectl_dpm = GENMASK(11, 10),
+	.clkgatectl2 = SGX_CR_CLKGATECTL2,
+	/*
+	 * PBE, TCU L2, UCACHE L2, USE0, ITR0, TEX0 in b0-11; USE1, ITR1, TEX1 in
+	 * b14-19; DCU L2, DCU1 and DCU0 L0/L1 in b22-27: automatic is 0x0a8a8aaa.
+	 */
+	.clkgatectl2_units = GENMASK(11, 0) | GENMASK(19, 14) | GENMASK(27, 22),
+	.clkgatestatus = SGX_CR_CLKGATESTATUS,
+	.clkgatestatus_dpm = BIT(5),
+	.clkgatectlovr = 0x000c,
+	.pds_inv3 = 0x0adc,
+	.soft_reset_bif = BIT(0),
+	/* VDM b1 to UCACHEL2 b11, ITR b13 to DCU_L0L1 b19; b12 has no name */
+	.soft_reset_cores = GENMASK(11, 1) | GENMASK(19, 13),
+	.event_kick2 = 0x0ac0,
+	.event_kick2_now = SGX_CR_EVENT_KICK2_NOW,
+	.use_code_base0 = SGX_CR_USE_CODE_BASE_0,
+	/* Not in the SGX544's register set. */
+	.pds_exec_base = 0,
+	.bif_int_stat_fault_req = GENMASK(13, 0),
+	/* Not known on this core: the SGX545's field. */
+	.bif_int_stat_fault_type = SGX_CR_BIF_INT_STAT_FAULT_TYPE,
+	.bif_fault_addr = SGX_MMU_ADDR_MASK,
+	.bif_bank_set = SGX_CR_BIF_BANK_SET,
+	/* EDM b0-3, TA b4-7, 3D b12-15, PTLA b16-19 */
+	.bif_bank0 = SGX_CR_BIF_BANK0,
+	/* Address b0-25, data master b26-27; the address unit is a guess. */
+	.use_code_base_dm_shift = 26,
+	.use_code_base_addr_shift = 6,
+	.cr_b30 = 0x0b30,
+	/* The SGX545's event PDS registers: a guess, read back before a kick. */
+	.event_pds_enable = SGX545_CR_EVENT_PDS_ENABLE,
+	.event_pds_enable_all = SGX545_CR_EVENT_PDS_ENABLE_ALL,
+	.event_pds_base = SGX545_CR_EVENT_PDS_BASE,
+	.event_pds_data0 = SGX545_CR_EVENT_PDS_DATA0,
+	.event_pds_data1 = SGX545_CR_EVENT_PDS_DATA1,
+};
+
+/* The SGX545's layout; each USE code base reaches 8 MiB on USSE2 cores (a guess). */
+static const struct pvrsgx_heap_layout sgx544_heaps = {
+	.params_3d = { PVRSGX_HEAP_3D_PARAMS, PVRSGX_HEAP_TA_DATA },
+	.ta_data = { PVRSGX_HEAP_TA_DATA, PVRSGX_HEAP_SYNC },
+	.sync = { PVRSGX_HEAP_SYNC, PVRSGX_HEAP_PDS_PIXEL },
+	.pds_pixel = { PVRSGX_HEAP_PDS_PIXEL, PVRSGX_HEAP_KERNEL_CODE },
+	.kernel_code = { PVRSGX_HEAP_KERNEL_CODE, PVRSGX_HEAP_PDS_VERTEX },
+	.pds_vertex = { PVRSGX_HEAP_PDS_VERTEX, PVRSGX_HEAP_KERNEL_DATA },
+	.kernel_data = { PVRSGX_HEAP_KERNEL_DATA, PVRSGX_HEAP_USSE_PIXEL },
+	.usse_pixel = { PVRSGX_HEAP_USSE_PIXEL,
+			PVRSGX_HEAP_USSE_PIXEL + PVRSGX_HEAP_USSE_PIXEL_SIZE },
+	.usse_vertex = { PVRSGX_HEAP_USSE_VERTEX,
+			 PVRSGX_HEAP_USSE_VERTEX + PVRSGX_HEAP_USSE_VERTEX_SIZE },
+	.general = { PVRSGX_HEAP_GENERAL, PVRSGX_HEAP_TEXTURE },
+	.texture = { PVRSGX_HEAP_TEXTURE, SZ_4G },
+	.pb_max_pages = 0x8000,
+	.usse_window_log2 = 23,
+};
+
+/*
+ * Init script part 2 for the SGX544: so far only the host's interrupt. The
+ * rest of the stock script belongs to starting the microkernel.
+ */
+static const struct pvrsgx_core_init_reg sgx544_init_regs[] = {
+	{ SGX_CR_EVENT_HOST_ENABLE, SGX_CR_EVENT_STATUS_SW_EVENT },
+	{ SGX_CR_EVENT_HOST_ENABLE2, 0 },
+};
+
 static const struct pvrsgx_core_family families[] = {
 	{
 		.name = "SGX545",
@@ -223,6 +301,31 @@ static const struct pvrsgx_core_family families[] = {
 		.init_regs = sgx530_init_regs,
 		.num_init_regs = ARRAY_SIZE(sgx530_init_regs),
 	},
+	{
+		/*
+		 * In bring-up: USSE2, for which neither a microkernel nor the
+		 * validator's table exists yet. Only the sun6i glue names it,
+		 * and only with sgx544_bringup (pvrsgx_of.c).
+		 */
+		.name = "SGX544",
+		.core = 544,
+		/* Read on the A31 board: id 0x0119, SLC 1, 2 cores, config multi. */
+		.core_id = 0x01191201,
+		.regs = &sgx544_regs,
+		.features = PVRSGX_FEATURE_MULTIPLE_MEM_CONTEXTS |
+			    PVRSGX_FEATURE_MULTI_EVENT_KICK |
+			    PVRSGX_FEATURE_EDM_VERTEX_PDSADDR_FULL_RANGE |
+			    PVRSGX_FEATURE_IMPORT_DMA_SYNC,
+		.isa = PVRSGX_ISA_USSE2,
+		.num_dir_lists = 8,
+		.va_bits = 32,
+		.heaps = &sgx544_heaps,
+		.event_pds_guessed = true,
+		/* No client command reaches it yet: the SGX545's tables stand in. */
+		.cmds = &pvrsgx_cmd_core_sgx545,
+		.init_regs = sgx544_init_regs,
+		.num_init_regs = ARRAY_SIZE(sgx544_init_regs),
+	},
 };
 
 static const struct pvrsgx_core_info cores[] = {
@@ -266,6 +369,18 @@ static const struct pvrsgx_core_info cores[] = {
 		.core_rev = 0x00010205,
 		.clock_hz = 200000000,
 		.fw_name = "powervr_sgx/sgx530_ukernel.bin",
+	},
+	{
+		/*
+		 * Revision read on the A31 board. 300 MHz from pll9, as the
+		 * A31's DDK sets it. No microkernel file exists for it yet, so
+		 * no MODULE_FIRMWARE() either.
+		 */
+		.family = &families[2],
+		.name = "Allwinner A31 (SGX544MP2 1.1.5)",
+		.core_rev = 0x00010105,
+		.clock_hz = 300000000,
+		.fw_name = "powervr_sgx/sgx544_ukernel.bin",
 	},
 };
 

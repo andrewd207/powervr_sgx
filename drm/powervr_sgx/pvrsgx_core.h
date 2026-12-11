@@ -54,6 +54,8 @@ struct pvrsgx_cmd_core;
 /* The USSE instruction set, for the shader validator's tables. */
 enum pvrsgx_isa {
 	PVRSGX_ISA_SGX545,
+	/* SGX543, 544, 554: no table yet, so the validator refuses every word. */
+	PVRSGX_ISA_USSE2,
 };
 
 /* A device-virtual range, [base, end). */

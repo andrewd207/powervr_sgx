@@ -71,6 +71,8 @@ static const struct {
 	u32 n;
 } isas[] = {
 	[PVRSGX_ISA_SGX545] = { pvrsgx_usse_forms, ARRAY_SIZE(pvrsgx_usse_forms) },
+	/* No forms: every instruction is refused until docs/ describes USSE2. */
+	[PVRSGX_ISA_USSE2] = { NULL, 0 },
 };
 
 /* The register files an operand's bank and extension bits select. */

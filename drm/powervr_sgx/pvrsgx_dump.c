@@ -201,7 +201,8 @@ static void dump_bif(struct seq_buf *sb, struct pvrsgx_device *sdev, struct pvrs
 	for (unsigned int i = 0; i < 16; i++)
 		seq_buf_printf(sb, "  use code base %2u: 0x%08x\n", i,
 			       sgx_rd(sdev, cr->use_code_base0 + 4 * i));
-	seq_buf_printf(sb, "  pds exec base: 0x%08x\n", sgx_rd(sdev, cr->pds_exec_base));
+	if (cr->pds_exec_base)
+		seq_buf_printf(sb, "  pds exec base: 0x%08x\n", sgx_rd(sdev, cr->pds_exec_base));
 	if (!(stat & cr->bif_int_stat_fault_req))
 		return;
 	seq_buf_printf(sb, "fault at 0x%08x: requestor 0x%04x type %u\n", addr,

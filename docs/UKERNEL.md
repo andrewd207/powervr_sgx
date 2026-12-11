@@ -86,6 +86,31 @@ the EDM run the event program. `SGXInitialise` writes `EUR_CR_EVENT_KICK2`
 (0xae8; SGX545 has `SGX_FEATURE_MULTI_EVENT_KICK`), and every
 `SGXScheduleCCBCommand` writes `EUR_CR_EVENT_KICK` (0xac8), section 3.
 
+### The SGX544: the event task emits a worker
+
+On the SGX544 a task the event PDS program starts may make only ten memory
+operations, loads and stores alike; the eleventh stalls it. A task started by
+`emit` with bit 24 of its control word clear has no such limit
+([sgx544-a31.md](porting/cores/sgx544-a31.md), "Ten memory operations per event
+task"). So the open microkernel's SGX544 image (`EVENT_EMIT` in
+`ukernel/cores/sgx544.py`) splits the event entry in two:
+
+| task | started by | does |
+|---|---|---|
+| event | the event PDS program (a bare `DOUTU` to image offset 0) | `limm r0, #0x00800900`; `limm r2` with the emitted program's address >> 4 (patch value 7); `limm r4, #0`; `emit`; `nop [end]`. No memory operation and no core register access |
+| worker | the emitted PDS program | the event entry of the other cores, unchanged: the control-block base, the init check, the dispatch and every handler |
+
+The emitted program is four data words `DOUTU0 DOUTU1 0 0`, then `DOUTU`
+(0x07000185) and halt (0xaf000000), 16-byte aligned. DOUTU0 is the worker's
+offset in 8-byte instructions from code base 15's window << 4 | 0xf, DOUTU1 is 1.
+The driver writes it beside the event program and patches its address
+(section 4a, entry program 5 and patch value 7).
+
+Open: whether an event that fires, or stays pending, while a worker runs starts
+another event task and so a second worker (the event bits are acknowledged by
+the worker, after the event task has ended; the handlers' concurrency notes
+apply); what bits 8-12 of the control word and r4 mean.
+
 ### The five entry PDS programs
 
 `srvinit` builds five PDS programs and patches the microkernel's own
@@ -580,8 +605,11 @@ All words are little-endian u32. Offsets are from the start of the file.
 The entry table holds `{ u32 program, u32 offset }` pairs. `program` names the
 PDS program the driver builds to enter the microkernel. 0 is the event
 program, a bare `DOUTU` with bit 27 to `offset`. 1 to 4 are reserved for
-programs with the DDK's roles (§1, "The five entry PDS programs"). The open
-microkernel uses only 0. `offset` is in bytes from the start of the image.
+programs with the DDK's roles (§1, "The five entry PDS programs"). 5 is the
+worker the event task emits (§1, "The SGX544: the event task emits a
+worker"): the driver writes the emitted PDS program for it, and only on the
+SGX544, where it builds no programs 1 to 4. The open microkernel uses 0, and
+on the SGX544 5. `offset` is in bytes from the start of the image.
 
 The patch table holds `{ u32 offset, u32 value }` pairs. Each one names an
 `limm` placeholder at `offset` in the image (the two-word form with
@@ -595,6 +623,8 @@ The patch table holds `{ u32 offset, u32 value }` pairs. Each one names an
 | 3 | device address of the kernel CCB control (write and read offsets) |
 | 4 | device address of the kernel CCB |
 | 5 | device address of the misc-info buffer |
+| 6 | device address of the PD table (single-context cores) |
+| 7 | device address of the PDS program the event task emits, >> 4 (an image with program 5) |
 
 Host-kick table: identity. The `ServiceAddress` of a command is its type.
 

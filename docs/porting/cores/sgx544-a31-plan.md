@@ -303,6 +303,23 @@ first pass is [usse2-isa.md](usse2-isa.md): the stock compiler run on the PC
   (`MASTER_CORE` = 0 if the hardware takes it, G).
 - **Milestone:** `microkernel started`; `powervr_sgx_test submit-null-job` completes; a
   host kick advances the CCB read offset twice.
+- The event entry is two tasks on this core: a task the event PDS starts may make only ten
+  memory operations, one started by `emit` with control-word bit 24 clear has no limit
+  (fact sheet, "Ten memory operations per event task"). The event task makes none (`limm`
+  r0, r2, r4, `emit`, `nop [end]`) and emits the worker, which is the SGX545's event entry
+  unchanged ([UKERNEL.md](../../UKERNEL.md) §1, "The SGX544: the event task emits a
+  worker"; `EVENT_EMIT` in `ukernel/cores/sgx544.py`). `INIT_SKIP_CB_ZERO` stays: the
+  driver zeroes the control block before every start.
+- Status 2026-12-11: the image and the driver path exist, not yet run. `sgx544_bringup=2`
+  loads `powervr_sgx/sgx544_ukernel.bin` and starts it as on the other cores, with the
+  SGX544's event PDS values, the event program, the emitted program and the kicks in core
+  0's bank, code base 15 in bank 0 and core 0, and the GPU kept awake. The image is built
+  with every USSE2 gap guessed (`UK_USSE2_GUESS=all`: `ldr`, `str`, `idf`, `setl`, `savl`
+  as the SGX545 encodes them), so it tests those guesses too. Open for the run: whether
+  the host doorbell (`EVENT_KICK`) works through core 0's bank (G), whether the worker's
+  stores reach the EDM-protected firmware data pages (stage 4 stored to an unprotected
+  page), whether the SGX545's `ldr`/`str` words reach the core registers, and whether an
+  event pending while a worker runs starts a second one.
 
 ### Stage 6 (T): first output, 3D only
 

@@ -193,8 +193,12 @@ static bool probe_0814;
 module_param(probe_0814, bool, 0444);
 MODULE_PARM_DESC(probe_0814, "Bring-up (SGX544): write 0x0814 = 0xffff at every start, as probe_stock_init bit 9 (default off)");
 
+static bool probe_init_late;
+module_param(probe_init_late, bool, 0644);
+MODULE_PARM_DESC(probe_init_late, "Bring-up: write probe_stock_init, probe_0814 and probe_init when the first job after a microkernel start is sent, not in the init script before the init kick (default off)");
+
 /* The bring-up init writes: probe_stock_init (SGX544), then probe_init (SGX530, SGX544). */
-void pvrsgx_probe_init_regs(struct pvrsgx_device *sdev)
+static void probe_init_write(struct pvrsgx_device *sdev, const char *when)
 {
 	u32 core = sdev->family->core;
 	u32 stock = probe_stock_init | (probe_0814 ? STOCK_INIT_0814 : 0);
@@ -203,17 +207,39 @@ void pvrsgx_probe_init_regs(struct pvrsgx_device *sdev)
 	for (u32 i = 0; core == 544 && i < ARRAY_SIZE(sgx544_stock_init); i++) {
 		if (!(stock & BIT(i)))
 			continue;
-		drm_warn(&sdev->base, "probe: stock init 0x%04x = 0x%08x\n",
-			 sgx544_stock_init[i].reg, sgx544_stock_init[i].val);
+		drm_warn(&sdev->base, "probe: stock init 0x%04x = 0x%08x%s\n",
+			 sgx544_stock_init[i].reg, sgx544_stock_init[i].val, when);
 		sgx_wr(sdev, sgx544_stock_init[i].reg, sgx544_stock_init[i].val);
 	}
 	for (int i = 0; (core == 530 || core == 544) && i + 1 < probe_init_n; i += 2) {
 		if (probe_init[i] >= limit || probe_init[i] & 3)
 			continue;
-		drm_warn(&sdev->base, "probe: init 0x%04x = 0x%08x\n",
-			 probe_init[i], probe_init[i + 1]);
+		drm_warn(&sdev->base, "probe: init 0x%04x = 0x%08x%s\n",
+			 probe_init[i], probe_init[i + 1], when);
 		sgx_wr(sdev, probe_init[i], probe_init[i + 1]);
 	}
+}
+
+/*
+ * In the init script, or with probe_init_late (and a microkernel to send jobs
+ * to) at the first job after the start instead: pvrsgx_probe_init_late().
+ */
+void pvrsgx_probe_init_regs(struct pvrsgx_device *sdev)
+{
+	if (READ_ONCE(probe_init_late) && !sdev->hw_only) {
+		sdev->probe_init_pending = true;
+		return;
+	}
+	probe_init_write(sdev, "");
+}
+
+/* run_job, before the command is sent: the deferred writes, once per start. */
+void pvrsgx_probe_init_late(struct pvrsgx_device *sdev)
+{
+	if (!sdev->probe_init_pending)
+		return;
+	sdev->probe_init_pending = false;
+	probe_init_write(sdev, " (at the first job)");
 }
 
 static bool probe_530(struct pvrsgx_device *sdev, unsigned int v)

@@ -78,6 +78,7 @@ void pvrsgx_fw_pd_slot_put(struct pvrsgx_device *sdev, int slot);
 void pvrsgx_fw_fini(struct pvrsgx_device *sdev);
 int pvrsgx_fw_start(struct pvrsgx_device *sdev);
 void pvrsgx_probe_init_regs(struct pvrsgx_device *sdev);
+void pvrsgx_probe_init_late(struct pvrsgx_device *sdev);
 struct seq_file;
 void pvrsgx_fw_show_map(struct seq_file *m, struct pvrsgx_device *sdev);
 void pvrsgx_fw_stop(struct pvrsgx_device *sdev);

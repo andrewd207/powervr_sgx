@@ -404,6 +404,15 @@ What is in place for the first runs (2026-12-11), and what each run settles:
   `probe_list_page_pages` pages at `probe_list_page_addr`, filled with `probe_list_page_fill`,
   and logs at unload which words changed; `probe_va0` (the client VMs) now maps on the SGX544
   too (it was SGX530-only before).
+- **0x0814 and when it is written** (2026-12-11): 0x0814 = 0xffff written at init (before the
+  init kick) left every job unconsumed (consumed 0, no events), while the same write by hand
+  after the start let the transfer run into a page fault: requestor b10, through the
+  firmware's list (CID 7), at 0x32062000 (C). `probe_init_late=1` holds the init writes
+  (`probe_stock_init`, `probe_0814`, `probe_init`) until the first job after each start, just
+  before it is sent, to separate the two. The debugfs file `fwmap` lists the firmware
+  directory: buffers, kernel objects and the mapped runs. On a fresh load with one transfer
+  context the kernel-data objects end at 0x32021fff, so 0x32062000 is no buffer of ours (**U**
+  what forms it).
 
 ### Stage 7 (T): geometry, by the TA or by host tiling
 

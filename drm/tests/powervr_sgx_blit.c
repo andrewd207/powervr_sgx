@@ -86,7 +86,11 @@
  *              emit to the pixel back end that ends the task: r0 0x00110000, r1 the
  *              destination's address, r2 0x1f, r3 (default 0; "s" the destination's address),
  *              r4 (default 0), r5 (default (w - 1) | (h - 1) << 12; "0" for 0); the emit is
- *              the event task's with l21-25 = 25, h18 set and h0-15 clear
+ *              the event task's with l21-25 = 25, h18 set and h0-15 clear; the limms carry
+ *              [skipinv] (h23)
+ *   -6[n]      with -5 (implied) and -s 0: the end-of-tile task first stores 0xe0e0e0e0 at the
+ *              probe page + 0x100 (limm r0, limm r1, st, wdf; read back after the clear);
+ *              n b0: after fa440700 instead of first; b1: st and wdf with h23 set too (to test)
  *   -3         (SGX544, to test) the pixel PDS programs' buffers (secondary and pixel event,
  *              primary) also mapped at their addresses | 0x80000000, in the general heap: a
  *              background whose pixel control has b13 or b14 fetches its program there
@@ -355,6 +359,11 @@ static int pds_alias;
 /* -5: the SGX544 end-of-tile emit; r3 the destination's address, r5 0 */
 static int eot_emit, eot_emit_r3_dst, eot_emit_r5_zero;
 static uint32_t eot_emit_r3, eot_emit_r4;
+/* -6: a marker store in the end-of-tile task (b0 after fa440700, b1 skipinv on st/wdf) */
+static int eot_mark, eot_mark_mode;
+static uint32_t eot_mark_addr;
+#define EOT_MARK_WORD 0xe0e0e0e0u
+#define SKIPINV (1u << 23)	/* high word: the instruction runs for invalid instances too */
 
 static void print_words(const uint32_t *w, uint32_t n)
 {
@@ -371,14 +380,31 @@ static void eot_emit_words(const struct sgxtex_surface *dst)
 		eot_emit_r5_zero ? 0 : (dst->w - 1) | (dst->h - 1) << 12,
 	};
 
-	eot_words[0] = 0;
-	eot_words[1] = 0xfa440700;
-	for (int i = 0; i < 6; i++)
-		sgxtex_usse2_limm(eot_words + 2 + 2 * i, i, r[i]);
+	uint32_t n = 0, mark[8];
+
+	if (eot_mark) {
+		sgxtex_usse2_probe_store(mark, eot_mark_addr, EOT_MARK_WORD);	/* limm, limm, st, wdf */
+		mark[1] |= SKIPINV;
+		mark[3] |= SKIPINV;
+		if (eot_mark_mode & 2) {
+			mark[5] |= SKIPINV;
+			mark[7] |= SKIPINV;
+		}
+	}
+	if (eot_mark && !(eot_mark_mode & 1))
+		memcpy(eot_words + n, mark, sizeof(mark)), n += 8;
+	eot_words[n++] = 0;
+	eot_words[n++] = 0xfa440700;
+	if (eot_mark && (eot_mark_mode & 1))
+		memcpy(eot_words + n, mark, sizeof(mark)), n += 8;
+	for (int i = 0; i < 6; i++, n += 2) {
+		sgxtex_usse2_limm(eot_words + n, i, r[i]);
+		eot_words[n + 1] |= SKIPINV;
+	}
 	/* the event task's emit (00c00082 fb20b108) with l21-25 = 25, h18 set, h0-15 clear */
-	eot_words[14] = (0x00c00082 & ~(0x1fu << 21)) | 25u << 21;
-	eot_words[15] = (0xfb20b108 & 0xffff0000u) | 1u << 18;
-	eot_n = 16;
+	eot_words[n++] = (0x00c00082 & ~(0x1fu << 21)) | 25u << 21;
+	eot_words[n++] = (0xfb20b108 & 0xffff0000u) | 1u << 18;
+	eot_n = n;
 	if (verbose) {
 		printf("end-of-tile emit task:");
 		print_words(eot_words, eot_n);
@@ -1130,7 +1156,7 @@ int main(int argc, char **argv)
 	int r_given = 0;
 
 	static const char *opts =
-		"35::vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:b:f:d:m:";
+		"35::6::vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:b:f:d:m:";
 
 	while ((opt = getopt(argc, argv, opts)) != -1) {
 		switch (opt) {
@@ -1162,6 +1188,10 @@ int main(int argc, char **argv)
 			break;
 		case 'a': clear_bo_off = (uint32_t)strtoul(optarg, NULL, 0) & 0xff8; break;
 		case '3': pds_alias = 1; break;
+		case '6':
+			eot_mark = eot_emit = 1;
+			eot_mark_mode = optarg ? (int)strtoul(optarg, NULL, 0) : 0;
+			break;
 		case '5':
 			eot_emit = 1;
 			if (optarg) {
@@ -1424,6 +1454,9 @@ int main(int argc, char **argv)
 		probeb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x1000);
 		probe_addr = probeb.va;
 	}
+	if (eot_mark && !probeb.cpu)
+		die("-6 needs -s 0", EINVAL);
+	eot_mark_addr = probe_addr + 0x100;
 	if (probe_set && verbose)
 		printf("probe store: 0x%08x to 0x%08x first\n", PROBE_WORD, probe_addr);
 	if (core_cfg.usse2 && !clear_user)
@@ -1468,7 +1501,14 @@ int main(int argc, char **argv)
 		if (!copy_only) {
 			if (probeb.cpu)
 				*(volatile uint32_t *)probeb.cpu = 0;
+			if (eot_mark)
+				((volatile uint32_t *)probeb.cpu)[0x40] = 0;
 			e = clear(&s_clr);
+			if (eot_mark)
+				printf("end-of-tile marker 0x%08x: 0x%08x (%s)\n", eot_mark_addr,
+				       ((volatile uint32_t *)probeb.cpu)[0x40],
+				       ((volatile uint32_t *)probeb.cpu)[0x40] == EOT_MARK_WORD ?
+				       "the end-of-tile task ran" : "no store from the end-of-tile task");
 			if (probeb.cpu)
 				printf("probe 0x%08x: 0x%08x (%s)\n", probe_addr, *(volatile uint32_t *)probeb.cpu,
 				       *(volatile uint32_t *)probeb.cpu == PROBE_WORD ? "the pixel task ran" :

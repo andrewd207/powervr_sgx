@@ -157,6 +157,7 @@ struct pvrsgx_core_regs {
 	u32 soft_reset_cores;		/* every unit's reset but the BIF's */
 	u32 event_kick2;
 	u32 event_kick2_now;
+	bool host_kick2;		/* the CCB doorbell is event_kick2, not EVENT_KICK */
 	u32 use_code_base0;
 	u32 pds_exec_base;
 	u32 pds_pc_base;		/* the PDS program counter, a debug read (0 if unnamed) */

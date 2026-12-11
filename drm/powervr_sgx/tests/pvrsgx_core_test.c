@@ -157,6 +157,7 @@ static void core_test_sgx544(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cr->core_id, 0x0020);
 	KUNIT_EXPECT_EQ(test, cr->core_revision, 0x0024);
 	KUNIT_EXPECT_EQ(test, cr->event_kick2, 0x0ac0);
+	KUNIT_EXPECT_TRUE(test, cr->host_kick2);
 	KUNIT_EXPECT_EQ(test, cr->pds_inv3, 0x0adc);
 	KUNIT_EXPECT_EQ(test, cr->pds_exec_base, 0);
 	KUNIT_EXPECT_EQ(test, cr->use_code_base_dm_shift, 26);

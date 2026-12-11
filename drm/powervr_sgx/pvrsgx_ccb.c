@@ -4,7 +4,7 @@
 /*
  * The kernel CCB: a ring of 256 commands the host writes and the microkernel
  * reads. The host advances the write offset and rings
- * EUR_CR_EVENT_KICK; the microkernel advances the read offset as it takes each
+ * EUR_CR_EVENT_KICK (EVENT_KICK2 on the SGX544); the microkernel advances the read offset as it takes each
  * command. Neither raises an interrupt by itself, so a command is complete, as
  * far as the ring is concerned, once the read offset has passed it.
  */
@@ -100,8 +100,16 @@ static int ccb_write(struct pvrsgx_device *sdev, enum pvrsgx_kcmd type, u32 cach
 	*(u32 *)sdev->fw.cpu[PVRSGX_FW_KICKER] = kick;
 	/* The command and the kicker count reach memory before the kick. */
 	wmb();
-	/* Core 0's bank on an MP part, where its event program is set up (a guess). */
-	sgx_wr(sdev, pvrsgx_event_bank(sdev) + SGX_CR_EVENT_KICK, SGX_CR_EVENT_KICK_NOW);
+	/*
+	 * Core 0's bank on an MP part, where its event program is set up. The
+	 * doorbell sets no EVENT_STATUS bit; the microkernel sees the write
+	 * offset differ from the read offset (docs/UKERNEL.md).
+	 */
+	if (sdev->cr->host_kick2)
+		sgx_wr(sdev, pvrsgx_event_bank(sdev) + sdev->cr->event_kick2,
+		       sdev->cr->event_kick2_now);
+	else
+		sgx_wr(sdev, pvrsgx_event_bank(sdev) + SGX_CR_EVENT_KICK, SGX_CR_EVENT_KICK_NOW);
 	return 0;
 }
 

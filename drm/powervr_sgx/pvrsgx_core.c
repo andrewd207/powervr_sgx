@@ -191,6 +191,12 @@ static const struct pvrsgx_core_regs sgx544_regs = {
 	.soft_reset_cores = GENMASK(11, 1) | GENMASK(19, 13),
 	.event_kick2 = 0x0ac0,
 	.event_kick2_now = SGX_CR_EVENT_KICK2_NOW,
+	/*
+	 * EVENT_KICK starts no event task on this core; EVENT_KICK2 in core 0's
+	 * bank does every time (sgx544-a31.md, "One event task per reset
+	 * without fa440700"), so it is the CCB doorbell too.
+	 */
+	.host_kick2 = true,
 	.use_code_base0 = SGX_CR_USE_CODE_BASE_0,
 	/* Not in the SGX544's register set. */
 	.pds_exec_base = 0,

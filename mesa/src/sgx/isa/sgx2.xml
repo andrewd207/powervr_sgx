@@ -22,8 +22,9 @@ page lists:
     and h21 (the SGX545's rcnt) is never set;
   - ld and st take size 3 (.q);
   - test's h12-15 has no known meaning: it prints as h12_15=n;
-  - the end flag is unknown: h18 is the page's first candidate, so the
-    classes where the SGX545 has end at h18 print it as end_guess.
+  - h18 ends the program in nop (hardware, usse2-isa.md "Settled on the
+    hardware"), which prints it as end; the other classes where the SGX545
+    has end at h18 print it as end_guess until a test settles them.
 
 Every other class (the float, vector and conversion classes 0x00-0x08,
 0x0e, 0x10-0x13, 0x16-0x19, 0x1b, 0x1c) decodes as "unknown <lo>, <hi>",
@@ -1179,7 +1180,7 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 </bitset>
 
 <bitset name="nop" extends="#flow">
-	<doc>h23 sync-start, h18 the end candidate (end_guess), l0 = f2_26, l1 = f3_5.</doc>
+	<doc>h23 sync-start, h18 end (hardware), l0 = f2_26, l1 = f3_5.</doc>
 	<display>
 		{NAME} [{NOSCHED} {SYNCS} {END} {F2_26} {F3_5}]
 	</display>
@@ -1190,7 +1191,7 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 	<pattern low="38" high="40">101</pattern>
 	<pattern low="41" high="42">00</pattern>
 	<pattern low="44" high="49">000000</pattern>
-	<field name="END" pos="50" type="bool" display=" end_guess"/>
+	<field name="END" pos="50" type="bool" display=" end"/>
 	<pattern pos="51">0</pattern>
 	<field name="SYNCS" pos="55" type="bool" display=" syncs"/>
 	<pattern low="56" high="58">000</pattern>

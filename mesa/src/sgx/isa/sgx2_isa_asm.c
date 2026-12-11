@@ -340,6 +340,10 @@ parse_item(struct asm_ctx *c, struct sgx2_isa_instr *I, char *item)
 #undef VAL
    /* clang-format on */
 
+   /* h18 is confirmed as the end flag in nop only (usse2-isa.md). */
+   if (!strcmp(item, "end") && !eq && I->opc == SGX2_ISA_OPC_NOP)
+      return I->end_guess = true;
+
    if (!strcmp(item, "nodst") && eq && v >= 0) {
       I->has_nodst = true;
       return STORE(I->nodst, v) || fail(c, "%s doesn't fit its field", val);

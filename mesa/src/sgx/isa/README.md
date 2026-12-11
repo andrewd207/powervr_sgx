@@ -167,8 +167,10 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
 - br's target is 20 bits, -524288 to 524287; ba's 0 to 1048575;
 - `ld` and `st` take `.q`;
 - test's h12-15, whose meaning is unknown, is `h12_15=n`;
-- h18, the end-of-program candidate the page hasn't confirmed, is
-  `end_guess` (nop, limm, the bitwise and integer classes);
+- h18 is `end` in nop, where the hardware confirmed it ends the program,
+  and `end_guess` in the classes where it is still the candidate (limm, the
+  bitwise and integer classes); nop takes `end_guess` too, as a second
+  spelling;
 - a word of a class `sgx2.xml` doesn't describe is `unknown <lo>, <hi>`, the
   raw words in hex; `unknown` assembles such a word back, and is refused for a
   class that has forms.

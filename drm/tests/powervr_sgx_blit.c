@@ -99,6 +99,28 @@
  *   -3         (SGX544, to test) the pixel PDS programs' buffers (secondary and pixel event,
  *              primary) also mapped at their addresses | 0x80000000, in the general heap: a
  *              background whose pixel control has b13 or b14 fetches its program there
+ *   -i n       also sets the task's DOUTU word 0 b24-31 in -V's and -7's programs
+ *   --eot k=v,...   (SGX544, to test) the end-of-tile emit's registers and words, for -5 and
+ *              --pe3: r0..r5 (--pe3 keeps its own r4), lo and hi (the emit's two words)
+ *   --pe3[=k=v,...]   (SGX544, to test) the pixel-event program of sgx544-a31.md "End of
+ *              tile": two branches on hardware conditions (default cc 3 and cc 4, each with
+ *              b23) choose path A (neither: DOUTU A.w0 w1a w2a), B (the first: B.w0 w1b w2b)
+ *              or C (the second: C.w0, (in0 & m) | c, w2c). A, B and C are three end-of-tile
+ *              tasks as -5's (8 temporaries; r4 0, 1, 0), each first storing its marker
+ *              (a0a0a0a0, b0b0b0b0, c0c0c0c0) to its page of a report buffer and counting its
+ *              runs there; the counts are printed after the clear. Keys:
+ *                force=a|b|c   that path on every event (the others' branches never taken)
+ *                cc0, cc1, inv0, inv1   the branches' conditions and b23
+ *                tb            added to the branch targets (they count from the first code word)
+ *                w1a, w2a, w1b, w2b, m, c (c=task: C's task word), w2c (default 0x100)
+ *                hi=1          C's AND reads the high half of a data word (m << 16 | 0xffff)
+ *                douta=1       DOUTA in0 to pa0 and in1 to pa1 first; each task logs them
+ *                count=0       no counting (one store per task)
+ *                temps=n       the tasks' temporaries (default 8)
+ *                r4a, r4b, r4c each task's r4; emit=mask  which tasks emit (b0 A; default 7)
+ *   --pix[=n]  (SGX544, to test) the clear's pixel task writes its colour to o0 (limm o0) for the
+ *              PBE instead of storing it; n b0: [skipinv] on the limm; b1: the limm ends the
+ *              task (h18); b2: the stores follow; b3: fa440700 before the limm
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -124,6 +146,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <getopt.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -372,6 +395,34 @@ static int eot_mark, eot_mark_mode;
 static uint32_t eot_mark_addr;
 #define EOT_MARK_WORD 0xe0e0e0e0u
 #define SKIPINV (1u << 23)	/* high word: the instruction runs for invalid instances too */
+/* --eot (SGX544, to test): the end-of-tile emit's r0-r5, and its two words, as given */
+static int eot_r_set[6], eot_hw_set[2];
+static uint32_t eot_r_val[6], eot_hw[2];
+/*
+ * --pe3 (SGX544, to test): the pixel-event program of docs/porting/cores/sgx544-a31.md
+ * ("End of tile"), three paths on two hardware conditions, each starting a task of its own
+ * (A, B, C at X.eot_use + 0x100 * k) that reports to pe3b + 0x1000 * k.
+ */
+static int pe3;
+static struct {
+	char force;			/* 0: the hardware's conditions; 'a', 'b', 'c': that path */
+	uint32_t cc[2], inv[2], tb;	/* the two branches: condition, b23, target base */
+	uint32_t w1[2], w2[2];		/* paths A and B: DOUTU words 1 and 2 */
+	uint32_t m, c, w2c;		/* path C: word 1 = (in0 & m) | c, word 2 */
+	int c_task, hi, douta, count;
+	uint32_t temps, r4[3], emit;	/* the tasks' temporaries, r4, which of them emit (b0 A) */
+} pe3c = {
+	.cc = { 3, 4 }, .inv = { 1, 1 }, .m = 0xffffffffu, .w2c = 0x100, .count = 1, .temps = 8,
+	.r4 = { 0, 1, 0 }, .emit = 7,
+};
+static struct buf pe3b;
+#define PE3_MARK(k) (0xa0a0a0a0u + (k) * 0x10101010u)	/* a0a0a0a0, b0b0b0b0, c0c0c0c0 */
+/*
+ * --pix (SGX544, to test): the clear's pixel task writes its colour to o0 for the PBE
+ * instead of storing it. b0: the limm with [skipinv]; b1: the limm ends the task (h18);
+ * b2: the stores follow too; b3: fa440700 before the limm.
+ */
+static int pix_mode = -1;
 
 static void print_words(const uint32_t *w, uint32_t n)
 {
@@ -380,15 +431,30 @@ static void print_words(const uint32_t *w, uint32_t n)
 	printf("\n");
 }
 
+/*
+ * The end-of-tile emit: the event task's emit (00c00082 fb20b108) with l21-25 = 25, h18 set
+ * and h0-15 clear, or --eot lo=, hi= as given. 2 words.
+ */
+static uint32_t eot_emit_word(uint32_t *w)
+{
+	w[0] = eot_hw_set[0] ? eot_hw[0] : (0x00c00082 & ~(0x1fu << 21)) | 25u << 21;
+	w[1] = eot_hw_set[1] ? eot_hw[1] : (0xfb20b108 & 0xffff0000u) | 1u << 18;
+	return 2;
+}
+
 /* -5's end-of-tile task into eot_words: fa440700, limm r0-r5, emit [end] (to test). */
 static void eot_emit_words(const struct sgxtex_surface *dst)
 {
-	const uint32_t r[6] = {
+	uint32_t r[6] = {
 		0x00110000, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, eot_emit_r4,
 		eot_emit_r5_zero ? 0 : (dst->w - 1) | (dst->h - 1) << 12,
 	};
 
 	uint32_t n = 0, mark[8];
+
+	for (int i = 0; i < 6; i++)
+		if (eot_r_set[i])
+			r[i] = eot_r_val[i];
 
 	if (eot_mark) {
 		sgxtex_usse2_probe_store(mark, eot_mark_addr, EOT_MARK_WORD);	/* limm, limm, st, wdf */
@@ -409,14 +475,84 @@ static void eot_emit_words(const struct sgxtex_surface *dst)
 		sgxtex_usse2_limm(eot_words + n, i, r[i]);
 		eot_words[n + 1] |= SKIPINV;
 	}
-	/* the event task's emit (00c00082 fb20b108) with l21-25 = 25, h18 set, h0-15 clear */
-	eot_words[n++] = (0x00c00082 & ~(0x1fu << 21)) | 25u << 21;
-	eot_words[n++] = (0xfb20b108 & 0xffff0000u) | 1u << 18;
+	n += eot_emit_word(eot_words + n);
 	eot_n = n;
 	if (verbose) {
 		printf("end-of-tile emit task:");
 		print_words(eot_words, eot_n);
 	}
+}
+
+/* USSE2 words for the --pe3 tasks, from sgx2-asm (mesa/src/sgx/isa/sgx2.xml), low word first */
+static const uint32_t u2_st_r0_0_r1[2] = { 0x80000001, 0xf0220000 };	/* st.a.d r0, #0, r1 [moe] */
+static const uint32_t u2_st_r0_1_pa0[2] = { 0xa0000080, 0xf0220000 };	/* st.a.d r0, #1, pa0 [moe] */
+static const uint32_t u2_st_r0_2_pa1[2] = { 0xa0000101, 0xf0220000 };	/* st.a.d r0, #2, pa1 [moe] */
+static const uint32_t u2_ld_r1_r0_3[2] = { 0xa0200180, 0xe8230000 };	/* ld.a.d r1, r0, #3 [moe] */
+static const uint32_t u2_st_r0_3_r1[2] = { 0x80000181, 0xf0220000 };	/* st.a.d r0, #3, r1 [moe] */
+static const uint32_t u2_imae_inc[2] = { 0x80204082, 0xa8020000 };	/* imae r1, r1, #1, r2 */
+static const uint32_t u2_imae_log[2] = { 0x80604400, 0xa8020080 };	/* imae r3, r1, #8, r0 [t2=u32] */
+static const uint32_t u2_st_r3_4_pa0[2] = { 0xa000c200, 0xf0220000 };	/* st.a.d r3, #4, pa0 [moe] */
+static const uint32_t u2_st_r3_5_pa1[2] = { 0xa000c281, 0xf0220000 };	/* st.a.d r3, #5, pa1 [moe] */
+static const uint32_t u2_wdf_w[2] = { 0x00000000, 0xf9200000 };		/* wdf */
+
+/* one instruction with [skipinv] */
+static uint32_t put_si(uint32_t *w, const uint32_t *insn)
+{
+	w[0] = insn[0];
+	w[1] = insn[1] | SKIPINV;
+	return 2;
+}
+
+/*
+ * --pe3's task k (0 A, 1 B, 2 C), every instruction with [skipinv]: store PE3_MARK(k) at
+ * its report area (pe3b + 0x1000 * k, word 0); with count, add 1 to word 3 (and with douta,
+ * log pa0, pa1 at +0x10 + 8 * the old count); with douta, pa0 and pa1 to words 1 and 2;
+ * wdf; fa440700; the -5 limms (r4 its own); the emit, or with emit's bit k clear nop [end].
+ */
+static uint32_t pe3_task(uint32_t *w, int k, const struct sgxtex_surface *dst)
+{
+	uint32_t n = 0, base = pe3b.va + 0x1000 * k;
+	uint32_t r[6] = {
+		0x00110000, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, pe3c.r4[k],
+		eot_emit_r5_zero ? 0 : (dst->w - 1) | (dst->h - 1) << 12,
+	};
+
+	for (int i = 0; i < 6; i++)
+		if (eot_r_set[i] && i != 4)
+			r[i] = eot_r_val[i];
+	sgxtex_usse2_limm(w + n, 0, base), w[n + 1] |= SKIPINV, n += 2;
+	sgxtex_usse2_limm(w + n, 1, PE3_MARK(k)), w[n + 1] |= SKIPINV, n += 2;
+	n += put_si(w + n, u2_st_r0_0_r1);
+	if (pe3c.count) {
+		n += put_si(w + n, u2_ld_r1_r0_3);
+		n += put_si(w + n, u2_wdf_w);
+		if (pe3c.douta) {
+			n += put_si(w + n, u2_imae_log);
+			n += put_si(w + n, u2_st_r3_4_pa0);
+			n += put_si(w + n, u2_st_r3_5_pa1);
+		}
+		sgxtex_usse2_limm(w + n, 2, 1), w[n + 1] |= SKIPINV, n += 2;
+		n += put_si(w + n, u2_imae_inc);
+		n += put_si(w + n, u2_st_r0_3_r1);
+	}
+	if (pe3c.douta) {
+		n += put_si(w + n, u2_st_r0_1_pa0);
+		n += put_si(w + n, u2_st_r0_2_pa1);
+	}
+	n += put_si(w + n, u2_wdf_w);
+	w[n++] = 0;
+	w[n++] = 0xfa440700;
+	for (int i = 0; i < 6; i++, n += 2) {
+		sgxtex_usse2_limm(w + n, i, r[i]);
+		w[n + 1] |= SKIPINV;
+	}
+	if (pe3c.emit >> k & 1) {
+		n += eot_emit_word(w + n);
+	} else {
+		w[n++] = 0;
+		w[n++] = 0xf8040140;	/* nop [end] */
+	}
+	return n;
 }
 static uint32_t pbe_va;
 /* -W w2, -O bits (bring-up): the clear's DOUTU word 2, and bits ORed into its word 0 */
@@ -491,15 +627,98 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
  * Each blit's end-of-tile program goes to the next 128 bytes of the code
  * object: once mapped, a code object only takes uploads past its end.
  */
+/* PDS words (docs/PDS.md): MOVS with its four selects, the ALU, and BRA with b23 */
+#define PE_MOVS(r1, r2, s0, s1, s2, s3, d) \
+	(0x07000000u | (r1) << 18 | (r2) << 13 | (s0) << 11 | (s1) << 9 | (s2) << 7 | (s3) << 5 | (d))
+#define PE_ALU(op, s, s1, s2, dst) (0x07000000u | (uint32_t)(op) << 28 | (s) << 27 | (s1) << 16 | (s2) << 9 | (dst))
+#define PE_BRA(cc, inv, t) (0x90000000u | (uint32_t)(cc) << 24 | (uint32_t)(inv) << 23 | (t))
+#define PE_NEVER(t) PE_BRA(7, 1, t)	/* b23 inverts: never taken (sgx544-a31.md) */
+#define PE_ALWAYS(t) PE_BRA(7, 0, t)
+#define PE_DOUTU 5
+#define PE_DOUTA 6
+#define PDS_HALT_WORD 0xaf000000u
+
+/*
+ * --pe3's pixel-event program (to test), 3 data rows (12 words, an 8-word core: ds0[0..7] are
+ * words 0-7, ds1[0..3] words 8-11) and its code at +0x30:
+ *   ds0: A.w0 A.w1 B.w0 B.w1 0 c 0x100 B.w2      ds1: A.w2 m C.w0 C.w2
+ *   [douta: and ds1[0x31], ds0[4], ds1[0]           zero
+ *           or ds1[0x32], ds0[6], ds1[0x31]         0x100
+ *           douta in0, ds1[0x31]                    pa0 = in0
+ *           douta in1, ds1[0x32]]                   pa1 = in1
+ *   k:      bra.cc<cc0> [b23 inv0] LB
+ *           bra.cc<cc1> [b23 inv1] LC
+ *           doutu ds0[0], ds0[1], ds1[0]            A
+ *           halt
+ *   LB:     and ds1[0x31], ds0[4], ds1[0]
+ *           or ds1[0x33], ds0[7], ds1[0x31]
+ *           doutu ds0[2], ds0[3], ds1[0x33]         B
+ *           halt
+ *   LC:     and ds1[0x30], in0, ds1[1]              (hi: ds1[1].hi, the word m << 16 | 0xffff)
+ *           or ds0[0x30], ds0[5], ds1[0x30]
+ *           doutu ds1[2], ds0[0x30], ds1[3]         C: word 1 (in0 & m) | c
+ *           halt
+ * Branch targets count from the first code word (PDS.md), plus tb.
+ */
+static void pe3_program(void)
+{
+	uint32_t m[40] = {}, n = 12, k, lb, lc, use[3];
+
+	for (k = 0; k < 3; k++)
+		use[k] = sgxtex_doutu(X.eot_use + 0x100 * k, pe3c.temps);
+	m[0] = use[0];
+	m[1] = pe3c.w1[0];
+	m[2] = use[1];
+	m[3] = pe3c.w1[1];
+	m[5] = pe3c.c_task ? use[2] : pe3c.c;
+	m[6] = 0x100;
+	m[7] = pe3c.w2[1];
+	m[8] = pe3c.w2[0];
+	m[9] = pe3c.hi ? pe3c.m << 16 | 0xffff : pe3c.m;
+	m[10] = use[2];
+	m[11] = pe3c.w2c;
+	if (pe3c.douta) {
+		m[n++] = PE_ALU(0xc, 1, 2 * 4, 2 * 0, 0x71);
+		m[n++] = PE_ALU(0xc, 0, 2 * 6, 2 * 0x31, 0x72);
+		m[n++] = PE_MOVS(0x20, 0x18, 0, 3, 0, 0, PE_DOUTA);
+		m[n++] = PE_MOVS(0x20, 0x19, 1, 2, 0, 0, PE_DOUTA);
+	}
+	k = n - 12;
+	lb = k + 4 + pe3c.tb;
+	lc = k + 8 + pe3c.tb;
+	m[n++] = pe3c.force == 'b' ? PE_ALWAYS(lb) : pe3c.force ? PE_NEVER(lb) :
+		 PE_BRA(pe3c.cc[0], pe3c.inv[0], lb);
+	m[n++] = pe3c.force == 'c' ? PE_ALWAYS(lc) : pe3c.force ? PE_NEVER(lc) :
+		 PE_BRA(pe3c.cc[1], pe3c.inv[1], lc);
+	m[n++] = PE_MOVS(0, 0, 0, 1, 2, 0, PE_DOUTU);
+	m[n++] = PDS_HALT_WORD;
+	m[n++] = PE_ALU(0xc, 1, 2 * 4, 2 * 0, 0x71);
+	m[n++] = PE_ALU(0xc, 0, 2 * 7, 2 * 0x31, 0x73);
+	m[n++] = PE_MOVS(1, 0x19, 0, 1, 3, 0, PE_DOUTU);
+	m[n++] = PDS_HALT_WORD;
+	m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 2 * 1 + !!pe3c.hi, 0x70);
+	m[n++] = PE_ALU(0xc, 0, 2 * 5, 2 * 0x30, 0x30);
+	m[n++] = PE_MOVS(0x18, 1, 2, 0, 3, 0, PE_DOUTU);
+	m[n++] = PDS_HALT_WORD;
+	put(event_at_0 ? &evb : &pdsc, X.pds_event, m, n);
+	printf("--pe3: pixel-event program at 0x%08x, tasks A B C at 0x%08x 0x%08x 0x%08x (words 0 %08x %08x %08x):",
+	       X.pds_event, X.eot_use, X.eot_use + 0x100, X.eot_use + 0x200, use[0], use[1], use[2]);
+	print_words(m, n);
+}
+
 static void eot_place(void)
 {
-	uint32_t ev[SGXTEX_EVENT_WORDS];
+	uint32_t ev[SGXTEX_EVENT_WORDS], slot = pe3 ? 0x300 : 0x80;
 
-	if (eot_next + 0x80 > usse.size)
+	if (eot_next + slot > usse.size)
 		die("out of code space", ENOSPC);
 	X.eot_use = usse.va + eot_next;
 	pbe_va = pbeb.va + eot_next / 0x80 * 32;
-	eot_next += 0x80;
+	eot_next += slot;
+	if (pe3) {
+		pe3_program();
+		return;
+	}
 	if (eot_dma)
 		sgxtex_xctx_pixel_event_dma(ev, X.eot_use, emit, pbe_va);
 	else
@@ -507,6 +726,9 @@ static void eot_place(void)
 	if (pe_in0) {
 		/* 3 rows, an 8-word core: ds0[0..7] words 0-7, ds1[0..3] words 8-11, code at +0x30 */
 		uint32_t m[17] = { sgxtex_doutu(X.eot_use, 4), 0, pe_in0_c };
+
+		if (ev_temps_set)	/* -i: the task's temporaries */
+			m[0] = (m[0] & 0x00ffffff) | ev_temps << 24;
 
 		m[9] = pe_in0_m;					/* ds1[1] */
 		/* ALU: op c, s (1 and, 0 or), src1 S1 (16-bit units), src2 S2, dst U (PDS.md) */
@@ -526,6 +748,8 @@ static void eot_place(void)
 		/* DOUTU ds0[0..1] (ds1[0] word 2), HALT, after the 4 data rows the command names */
 		memset(ev, 0, sizeof(ev));
 		ev[0] = sgxtex_doutu(X.eot_use, 4);
+		if (ev_temps_set)	/* -i: the task's temporaries */
+			ev[0] = (ev[0] & 0x00ffffff) | ev_temps << 24;
 		ev[1] = event_w1;
 		ev[4 * SGXTEX_EVENT_ROWS] = 0x07000305;
 		ev[4 * SGXTEX_EVENT_ROWS + 1] = 0xaf000000;
@@ -872,7 +1096,18 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	}
 	if (eot_emit)
 		eot_emit_words(dst);
-	if (eot_n) {
+	if (pe3) {
+		for (int k = 0; k < 3; k++) {
+			uint32_t w[64], n = pe3_task(w, k, dst);
+
+			put(&usse, X.eot_use + 0x100 * k, w, n);
+			upload(&usse, X.eot_use + 0x100 * k, n * 4);
+			if (verbose) {
+				printf("--pe3 task %c:", 'A' + k);
+				print_words(w, n);
+			}
+		}
+	} else if (eot_n) {
 		put(&usse, X.eot_use, eot_words, eot_n);
 		upload(&usse, X.eot_use, eot_n * 4);
 	} else {
@@ -889,7 +1124,7 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	t.first_tile_y = b.cmd[12] & 0xffff;
 	t.last_tile_x = b.cmd[13] >> 16;
 	t.last_tile_y = b.cmd[13] & 0xffff;
-	if ((cand & CAND_ROWS3) || pe_in0)	/* -b rows3 or -7, to test */
+	if ((cand & CAND_ROWS3) || pe_in0 || pe3)	/* -b rows3, -7 or --pe3, to test */
 		t.pixel_event_pds_rows = 3;
 	if (cand & CAND_TILE32) {	/* -b tile32, to test: 32x32 tiles */
 		t.last_tile_x = (dst->w + 31) / 32 - 1;
@@ -1012,11 +1247,31 @@ static void usse2_clear(uint32_t dst)
 		sgxtex_usse2_probe_store(clear_shader, probe_addr, PROBE_WORD);
 		pre = SGXTEX_USSE2_PROBE_WORDS;
 	}
+	if (pix_mode >= 0) {	/* --pix: limm o0, #colour (o is bank 1 in h0-1, usse2-isa.md) */
+		if (pix_mode & 8) {
+			clear_shader[pre++] = 0;
+			clear_shader[pre++] = 0xfa440700;
+		}
+		sgxtex_usse2_limm(clear_shader + pre, 0, CLEAR_COLOUR);
+		clear_shader[pre + 1] |= 1 | (pix_mode & 1 ? SKIPINV : 0) | (pix_mode & 2 ? 1u << 18 : 0);
+		pre += 2;
+		if (!(pix_mode & 4)) {
+			if (!(pix_mode & 2))
+				pre += sgxtex_usse2_nop(clear_shader + pre, !no_end_word);
+			for (int i = 0; i < 16; i++, pre += 2) {	/* nops after the end, as the clear of stores */
+				clear_shader[pre] = 0;
+				clear_shader[pre + 1] = 0xf8000140;
+			}
+			clear_words = pre;
+			goto upload;
+		}
+	}
 	clear_words = sgxtex_usse2_clear_stores(clear_shader + pre, sizeof(clear_shader) / 4 - pre, dst,
 						 CLEAR_COLOUR, clear_w, clear_w, 64, !no_end_word);
 	if (!clear_words)
 		die("the clear of stores doesn't fit", EINVAL);
 	clear_words += pre;
+upload:
 	clear_bo = bo(DRM_POWERVR_SGX_HEAP_USSE_PIXEL, clear_bo_off + clear_words * 4);
 	clear_use = clear_bo.va + clear_bo_off;
 	put(&clear_bo, clear_use, clear_shader, clear_words);
@@ -1132,6 +1387,95 @@ static int parse_cand(char *arg)
 	return 0;
 }
 
+/* --pe3 key=value,...: 0, or -1 for a key not known */
+static int parse_pe3(char *arg)
+{
+	for (char *t = strtok(arg, ","); t; t = strtok(NULL, ",")) {
+		char *v = strchr(t, '=');
+		uint32_t x;
+
+		if (!v)
+			return -1;
+		*v++ = 0;
+		x = strtoul(v, NULL, 0);
+		if (!strcmp(t, "force"))
+			pe3c.force = *v == 'a' || *v == 'b' || *v == 'c' ? *v : 0;
+		else if (!strcmp(t, "cc0") || !strcmp(t, "cc1"))
+			pe3c.cc[t[2] - '0'] = x & 7;
+		else if (!strcmp(t, "inv0") || !strcmp(t, "inv1"))
+			pe3c.inv[t[3] - '0'] = !!x;
+		else if (!strcmp(t, "tb"))
+			pe3c.tb = x;
+		else if (!strcmp(t, "w1a") || !strcmp(t, "w1b"))
+			pe3c.w1[t[2] - 'a'] = x;
+		else if (!strcmp(t, "w2a") || !strcmp(t, "w2b"))
+			pe3c.w2[t[2] - 'a'] = x;
+		else if (!strcmp(t, "m"))
+			pe3c.m = x;
+		else if (!strcmp(t, "c") && !strcmp(v, "task"))
+			pe3c.c_task = 1;
+		else if (!strcmp(t, "c"))
+			pe3c.c = x, pe3c.c_task = 0;
+		else if (!strcmp(t, "w2c"))
+			pe3c.w2c = x;
+		else if (!strcmp(t, "hi"))
+			pe3c.hi = !!x;
+		else if (!strcmp(t, "douta"))
+			pe3c.douta = !!x;
+		else if (!strcmp(t, "count"))
+			pe3c.count = !!x;
+		else if (!strcmp(t, "temps"))
+			pe3c.temps = x;
+		else if (!strcmp(t, "r4a") || !strcmp(t, "r4b") || !strcmp(t, "r4c"))
+			pe3c.r4[t[2] - 'a'] = x;
+		else if (!strcmp(t, "emit"))
+			pe3c.emit = x & 7;
+		else
+			return -1;
+	}
+	return 0;
+}
+
+/* --eot r0=..,..,r5=..,lo=..,hi=..: 0, or -1 for a key not known */
+static int parse_eot(char *arg)
+{
+	for (char *t = strtok(arg, ","); t; t = strtok(NULL, ",")) {
+		char *v = strchr(t, '=');
+
+		if (!v)
+			return -1;
+		*v++ = 0;
+		if (t[0] == 'r' && t[1] >= '0' && t[1] <= '5' && !t[2]) {
+			eot_r_set[t[1] - '0'] = 1;
+			eot_r_val[t[1] - '0'] = strtoul(v, NULL, 0);
+		} else if (!strcmp(t, "lo") || !strcmp(t, "hi")) {
+			eot_hw_set[t[0] == 'h'] = 1;
+			eot_hw[t[0] == 'h'] = strtoul(v, NULL, 0);
+		} else {
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* --pe3's reports, from each task's area of pe3b */
+static void pe3_report(void)
+{
+	for (int k = 0; k < 3; k++) {
+		const volatile uint32_t *p = (const volatile uint32_t *)(pe3b.cpu + 0x1000 * k);
+		uint32_t cnt = p[3];
+
+		printf("--pe3 task %c: %s (0x%08x), count %u", 'A' + k,
+		       p[0] == PE3_MARK(k) ? "ran" : "no marker", p[0], cnt);
+		if (pe3c.douta) {
+			printf(", last pa0 %08x pa1 %08x; log (pa0 pa1):", p[1], p[2]);
+			for (uint32_t i = 0; i < cnt && i < 64; i++)
+				printf(" %08x/%08x", p[4 + 2 * i], p[5 + 2 * i]);
+		}
+		printf("\n");
+	}
+}
+
 /* The powervr_sgx render node, found by driver name: a rebind can give it a new minor. */
 static int open_render_node(void)
 {
@@ -1184,8 +1528,31 @@ int main(int argc, char **argv)
 	static const char *opts =
 		"35::6::7::vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:b:f:d:m:";
 
-	while ((opt = getopt(argc, argv, opts)) != -1) {
+	static const struct option lopts[] = {
+		{ "pe3", optional_argument, NULL, 0x100 },
+		{ "eot", required_argument, NULL, 0x101 },
+		{ "pix", optional_argument, NULL, 0x102 },
+		{ 0 },
+	};
+
+	while ((opt = getopt_long(argc, argv, opts, lopts, NULL)) != -1) {
 		switch (opt) {
+		case 0x100:
+			pe3 = 1;
+			if (optarg && parse_pe3(optarg)) {
+				fprintf(stderr, "powervr_sgx_blit: --pe3 takes force=a|b|c, cc0, cc1, inv0, inv1, tb, "
+						"w1a, w2a, w1b, w2b, m, c (or c=task), w2c, hi, douta, count, temps, "
+						"r4a, r4b, r4c, emit\n");
+				return 2;
+			}
+			break;
+		case 0x101:
+			if (parse_eot(optarg)) {
+				fprintf(stderr, "powervr_sgx_blit: --eot takes r0..r5, lo, hi\n");
+				return 2;
+			}
+			break;
+		case 0x102: pix_mode = optarg ? (int)strtoul(optarg, NULL, 0) & 15 : 0; break;
 		case 'v': verbose = 1; break;
 		case 'T': src_heap = DRM_POWERVR_SGX_HEAP_TEXTURE; break;
 		case 'n': rounds = (unsigned)strtoul(optarg, NULL, 0); break;
@@ -1493,6 +1860,12 @@ int main(int argc, char **argv)
 	}
 	if (eot_mark && !probeb.cpu)
 		die("-6 needs -s 0", EINVAL);
+	if (pe3 && !core_cfg.usse2)
+		die("--pe3 is for the SGX544", EINVAL);
+	if (pix_mode >= 0 && (!core_cfg.usse2 || clear_user))
+		die("--pix is for the SGX544's own clear", EINVAL);
+	if (pe3)		/* the tasks' report areas: A, B, C a page each */
+		pe3b = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x3000);
 	eot_mark_addr = probe_addr + 0x100;
 	if (probe_set && verbose)
 		printf("probe store: 0x%08x to 0x%08x first\n", PROBE_WORD, probe_addr);
@@ -1540,7 +1913,12 @@ int main(int argc, char **argv)
 				*(volatile uint32_t *)probeb.cpu = 0;
 			if (eot_mark)
 				((volatile uint32_t *)probeb.cpu)[0x40] = 0;
+			if (pe3)
+				memset(pe3b.cpu, 0, 0x3000);
+			__sync_synchronize();
 			e = clear(&s_clr);
+			if (pe3)
+				pe3_report();
 			if (eot_mark)
 				printf("end-of-tile marker 0x%08x: 0x%08x (%s)\n", eot_mark_addr,
 				       ((volatile uint32_t *)probeb.cpu)[0x40],

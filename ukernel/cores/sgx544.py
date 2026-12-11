@@ -187,12 +187,11 @@ for _b in XFER_3D_KICK_BANKS:
 # k_transfer also writes command words 43 and 44 (+0xac, +0xb0; the driver's
 # probe_xfer sets them) to registers, values to test. On the SGX545 those words
 # are the shared part (syncs), no register's, and no doc names a register for
-# them here (U), so the destinations are a guess: 0x041c and 0x0420, the ISP
-# words a render's 3D start writes (UKERNEL.md §7, rd+0x14, +0x18) and
-# T3_CMD leaves alone. UK_XFER_EXTRA="reg:word,..." replaces the pairs ("" for
-# none, as before).
+# them here (U). UK_XFER_EXTRA="reg:word,..." adds the pairs (default none).
+# 0x41c:43,0x420:44 (ISP words a render's 3D start writes, UKERNEL.md §7) made
+# no difference to the stopped transfer (C 2026-12-11), so it is off.
 XFER_EXTRA = []
-for _p in os.environ.get("UK_XFER_EXTRA", "0x41c:43,0x420:44").split(","):
+for _p in os.environ.get("UK_XFER_EXTRA", "").split(","):
     if not _p:
         continue
     _r, _w = (int(x, 0) for x in _p.split(":"))

@@ -352,9 +352,10 @@ static const struct pvrsgx_core_family families[] = {
 	},
 	{
 		/*
-		 * In bring-up: USSE2, for which neither a microkernel nor the
-		 * validator's table exists yet. Only the sun6i glue names it,
-		 * and only with sgx544_bringup (pvrsgx_of.c).
+		 * In bring-up: USSE2, for which the validator's table doesn't
+		 * exist yet. Only the sun6i glue names it, and only with
+		 * sgx544_bringup (pvrsgx_of.c): 1 runs no microkernel, 2 starts
+		 * the open one (the plan's stage 5).
 		 */
 		.name = "SGX544",
 		.core = 544,
@@ -424,8 +425,9 @@ static const struct pvrsgx_core_info cores[] = {
 	{
 		/*
 		 * Revision read on the A31 board. 300 MHz from pll9, as the
-		 * A31's DDK sets it. No microkernel file exists for it yet, so
-		 * no MODULE_FIRMWARE() either.
+		 * A31's DDK sets it. Its microkernel file is a bring-up build
+		 * (ukernel/build.py sgx544, with guessed words), loaded only
+		 * with sgx544_bringup=2, so no MODULE_FIRMWARE().
 		 */
 		.family = &families[2],
 		.name = "Allwinner A31 (SGX544MP2 1.1.5)",

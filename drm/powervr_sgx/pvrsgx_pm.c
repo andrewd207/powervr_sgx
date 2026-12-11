@@ -72,9 +72,11 @@ void pvrsgx_power_init(struct pvrsgx_device *sdev)
 		pm_runtime_enable(dev);
 		/*
 		 * A single-context core is still in bring-up: its power-off and
-		 * the state loss of a suspend are untested, so it stays awake.
+		 * the state loss of a suspend are untested, so it stays awake. So
+		 * does an MP core running a microkernel (the SGX544, stage 5).
 		 */
-		if (pvrsgx_core_single_context(sdev->family)) {
+		if (pvrsgx_core_single_context(sdev->family) ||
+		    (sdev->family->mp && !sdev->hw_only)) {
 			pm_runtime_get_noresume(dev);
 			sdev->pm_pinned = true;
 		}

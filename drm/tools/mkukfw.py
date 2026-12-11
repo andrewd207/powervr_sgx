@@ -6,10 +6,12 @@
     mkukfw.py IMAGE -o OUT [--entry PROG:OFF]... [--patch OFF:VALUE]...
               [--features N] [--interface MAJOR.MINOR] [--core-rev N] [--build-id TEXT]
     mkukfw.py IMAGE -o OUT --manifest JSON    the same, from ukernel/build.py's manifest:
-              entries.event, patches.ctlblk and, if present, "features" and "build_id"
+              entries.event (program 0), entries.worker if present (program 5,
+              the SGX544's emitted worker), every patch (ctlblk, pdtable,
+              emitpds) and, if present, "features" and "build_id"
     mkukfw.py --check FILE      print and check a file as the driver does
 
-VALUE is a number or one of ta3dctl, hostctl, ccbctl, ccb, misc, pdtable.
+VALUE is a number or one of ta3dctl, hostctl, ccbctl, ccb, misc, pdtable, emitpds.
 """
 import argparse
 import struct
@@ -18,7 +20,9 @@ import zlib
 
 MAGIC = (0x35584753, 0x4E524B55)
 HEADER = struct.Struct("<2I10I4I32s")
-VALUES = {"ta3dctl": 1, "hostctl": 2, "ccbctl": 3, "ccb": 4, "misc": 5, "pdtable": 6}
+VALUES = {"ta3dctl": 1, "hostctl": 2, "ccbctl": 3, "ccb": 4, "misc": 5, "pdtable": 6,
+          "emitpds": 7}
+WORKER = 5  # entry program 5: the worker the SGX544's event task emits
 FEATURES = 0x3f  # CLEANUP_V2 | SECURE | DONE_SEQ | SINGLE_CONTEXT | VIS_RESULTS | SGX530_ZLS,
                  # the driver's UKFW_FEATURES
 SINGLE_CONTEXT = 0x8  # feature bit 3; such an image must carry a pdtable patch
@@ -82,7 +86,7 @@ def check(data):
         return errs
     for p, o in ents:
         print(f"  entry: program {p} at {o:#x}")
-        if p > 4 or o >= isize or o % 8:
+        if p > WORKER or o >= isize or o % 8:
             errs.append(f"bad entry {p}:{o:#x}")
     if not any(p == 0 for p, _ in ents):
         errs.append("no program 0 (event) entry")
@@ -148,10 +152,12 @@ def main():
     if a.manifest:
         import json
         m = json.load(open(a.manifest))
-        a.entry = a.entry or [f"0:{m['entries']['event']}"]
+        a.entry = a.entry or [f"0:{m['entries']['event']}"] + (
+            [f"{WORKER}:{m['entries']['worker']}"] if "worker" in m["entries"] else [])
         # Every manifest patch, not just ctlblk: a single-context core also
-        # patches its PD table (pdtable). Map each manifest name to its value.
-        bufs = {"ctlblk": "ta3dctl", "pdtable": "pdtable"}
+        # patches its PD table (pdtable), the SGX544 its emitted PDS program's
+        # address (emitpds). Map each manifest name to its value.
+        bufs = {"ctlblk": "ta3dctl", "pdtable": "pdtable", "emitpds": "emitpds"}
         a.patch = a.patch or [f"{o}:{bufs[n]}" for n, o in m["patches"].items()]
         a.features = m.get("features", a.features)
         a.build_id = a.build_id or m.get("build_id", "")

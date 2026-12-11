@@ -229,8 +229,9 @@ struct pvrsgx_core_mp {
  *
  * The defaults of a bring-up core's debugfs "edm_task" (pvrsgx_edm_task.c):
  * an event PDS program that is one DOUTU, started with EVENT_KICK2 in core
- * 0's bank, and the registers that show whether the task ran. A core that
- * runs a microkernel doesn't use it.
+ * 0's bank, and the registers that show whether the task ran. Its event PDS
+ * values and DOUTU words are also what the microkernel's start uses on that
+ * core (pvrsgx_fw.c, with sgx544_bringup=2).
  */
 struct pvrsgx_core_edm_task {
 	/** @event_pds_data0: EVENT_PDS_DATA0. */

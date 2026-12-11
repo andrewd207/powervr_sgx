@@ -100,7 +100,8 @@ static int ccb_write(struct pvrsgx_device *sdev, enum pvrsgx_kcmd type, u32 cach
 	*(u32 *)sdev->fw.cpu[PVRSGX_FW_KICKER] = kick;
 	/* The command and the kicker count reach memory before the kick. */
 	wmb();
-	sgx_wr(sdev, SGX_CR_EVENT_KICK, SGX_CR_EVENT_KICK_NOW);
+	/* Core 0's bank on an MP part, where its event program is set up (a guess). */
+	sgx_wr(sdev, pvrsgx_event_bank(sdev) + SGX_CR_EVENT_KICK, SGX_CR_EVENT_KICK_NOW);
 	return 0;
 }
 

@@ -35,6 +35,7 @@
 #include "pvrsgx_kobj.h"
 #include "pvrsgx_mmu.h"
 #include "pvrsgx_pds.h"
+#include "pvrsgx_pds_interleave.h"
 
 /* The microkernel file's header. */
 #define UKFW_MAGIC0		0x35584753	/* "SGX5" */
@@ -75,7 +76,11 @@ enum ukfw_patch_value {
 	UKFW_CCB,
 	UKFW_MISC,
 	UKFW_PDTABLE,	/* single-context cores only */
+	UKFW_EMITPDS,	/* the emitted PDS program's address >> 4; SGX544 only */
 };
+
+/* The entry table's programs: 0-4 the entry PDS programs, 5 the emitted worker. */
+#define UKFW_PROG_WORKER	5
 
 /* The POWER command: data word 1. */
 #define POWER_OFF			1
@@ -223,6 +228,53 @@ static void ta3dctl_fill(struct pvrsgx_device *sdev)
 }
 
 /*
+ * An MP core's PDS programs (the SGX544MP2; docs/porting/cores/sgx544-a31.md,
+ * "The first task ran" and "Ten memory operations per event task"). The event
+ * program is the bare DOUTU the stage-4 task ran: 8-word data blocks, the
+ * core entry's three DOUTU words with the entry, in 8-byte instructions
+ * (usse2-isa.md, "DOUTU entry"), at b4 of word 0. For an image with a worker
+ * entry, the program its event task emits follows, 16-byte aligned: data
+ * DOUTU0 DOUTU1 0 0, then DOUTU (0x07000185) and halt, DOUTU0 the worker in
+ * 8-byte instructions << 4 | 0xf, DOUTU1 1, the words that ran. Programs 1-4
+ * have no use here and are not built; the event program's data runs into
+ * their room. The image sits at code base 15's window base, so an offset in
+ * the image is one in the window.
+ */
+#define MP_EMIT_PDS_OFF		0x40
+#define MP_EMIT_PDS_WORDS	6
+
+static_assert(MP_EMIT_PDS_OFF + 4 * MP_EMIT_PDS_WORDS <= PDS_BYTES);
+
+static void fw_build_mp(struct pvrsgx_device *sdev, u32 event, s64 worker)
+{
+	const struct pvrsgx_core_edm_task *et = sdev->family->edm_task;
+	unsigned int ndata = ALIGN(max(pvrsgx_pds_ds_word(PDS_D0(1), false),
+				       pvrsgx_pds_ds_word(PDS_D1(0), false)) + 1, 4);
+	struct pvrsgx_pds p = pvrsgx_pds_prog(sdev, PVRSGX_FW_PDS0, ndata);
+	struct pvrsgx_fw *f = &sdev->fw;
+	u32 *emit;
+
+	/* The data, the MOVS and the halt, before the emitted program. */
+	WARN_ON(4 * (ndata + 2) > MP_EMIT_PDS_OFF);
+	p.w[pvrsgx_pds_ds_word(PDS_D0(0), false)] = et->doutu[0] | (event / 8) << 4;
+	p.w[pvrsgx_pds_ds_word(PDS_D0(1), false)] = et->doutu[1];
+	p.w[pvrsgx_pds_ds_word(PDS_D1(0), false)] = et->doutu[2];
+	pvrsgx_pds_movs(&p, PDS_DOUTU, PDS_D0(0), PDS_D0(1), PDS_D1(0), PDS_D0(0));
+	pvrsgx_pds_halt(&p);
+
+	if (worker < 0)
+		return;
+	emit = (u32 *)((u8 *)f->cpu[PVRSGX_FW_PDS0] + MP_EMIT_PDS_OFF);
+	emit[0] = (u32)worker / 8 << 4 | 0xf;
+	emit[1] = 1;
+	emit[2] = 0;
+	emit[3] = 0;
+	emit[4] = 0x07000185;
+	emit[5] = 0xaf000000;
+	f->emit_pds = f->addr[PVRSGX_FW_PDS0] + MP_EMIT_PDS_OFF;
+}
+
+/*
  * The open microkernel's entry programs and patches, from its file header.
  * A PDS program it doesn't list enters where program 0 does: its event entry
  * dispatches every event itself.
@@ -238,16 +290,29 @@ static int fw_build_open(struct pvrsgx_device *sdev)
 	};
 	struct pvrsgx_fw *f = &sdev->fw;
 	u32 entry[5];
+	s64 worker = -1;
 	int err = 0;
 
 	/* The header check guarantees program 0 is listed. */
 	for (u32 i = 0; i < f->n_entries; i++)
 		if (!f->entries[i][0])
 			memset32(entry, f->entries[i][1], ARRAY_SIZE(entry));
-	for (u32 i = 0; i < f->n_entries; i++)
-		entry[f->entries[i][0]] = f->entries[i][1];
-	for (u32 p = 0; p < ARRAY_SIZE(entry); p++)
-		pvrsgx_pds_entry(sdev, PVRSGX_FW_PDS0 + p, entry[p]);
+	for (u32 i = 0; i < f->n_entries; i++) {
+		if (f->entries[i][0] == UKFW_PROG_WORKER)
+			worker = f->entries[i][1];
+		else
+			entry[f->entries[i][0]] = f->entries[i][1];
+	}
+	f->emit_pds = 0;
+	if (sdev->family->mp) {
+		fw_build_mp(sdev, entry[0], worker);
+	} else if (worker >= 0) {
+		drm_err(&sdev->base, "%s: a worker entry on a core that doesn't emit\n", f->name);
+		return -EINVAL;
+	} else {
+		for (u32 p = 0; p < ARRAY_SIZE(entry); p++)
+			pvrsgx_pds_entry(sdev, PVRSGX_FW_PDS0 + p, entry[p]);
+	}
 
 	for (u32 i = 0; i < f->n_patches && !err; i++) {
 		u32 v = f->patches[i][1];
@@ -257,8 +322,14 @@ static int fw_build_open(struct pvrsgx_device *sdev)
 				f->name);
 			return -EINVAL;
 		}
+		if (v == UKFW_EMITPDS && !f->emit_pds) {
+			drm_err(&sdev->base, "%s: an emitted-program patch with no worker entry\n",
+				f->name);
+			return -EINVAL;
+		}
 		err = fw_limm(sdev, f->patches[i][0],
-			      v == UKFW_PDTABLE ? f->pdtable.dev_addr : f->addr[value_buf[v]]);
+			      v == UKFW_PDTABLE ? f->pdtable.dev_addr :
+			      v == UKFW_EMITPDS ? f->emit_pds >> 4 : f->addr[value_buf[v]]);
 	}
 	if (err)
 		return err;
@@ -332,14 +403,14 @@ static int ukfw_parse(const u8 *data, size_t size, struct pvrsgx_fw *f, const ch
 	if (!f->entries || (f->n_patches && !f->patches))
 		return -EINVAL;
 	for (u32 i = 0; i < f->n_entries; i++) {
-		if (f->entries[i][0] > 4 || f->entries[i][1] >= isize ||
+		if (f->entries[i][0] > UKFW_PROG_WORKER || f->entries[i][1] >= isize ||
 		    !IS_ALIGNED(f->entries[i][1], 8))
 			return -EINVAL;
 		entry0 |= !f->entries[i][0];
 	}
 	for (u32 i = 0; i < f->n_patches; i++) {
 		if (f->patches[i][0] > isize - 8 || !IS_ALIGNED(f->patches[i][0], 8) ||
-		    f->patches[i][1] < UKFW_TA3DCTL || f->patches[i][1] > UKFW_PDTABLE)
+		    f->patches[i][1] < UKFW_TA3DCTL || f->patches[i][1] > UKFW_EMITPDS)
 			return -EINVAL;
 	}
 	if (!entry0)
@@ -598,7 +669,7 @@ static int check_event_pds(struct pvrsgx_device *sdev)
 
 	if (!sdev->family->event_pds_guessed)
 		return 0;
-	got = sgx_rd(sdev, sdev->cr->event_pds_base);
+	got = sgx_rd(sdev, pvrsgx_event_bank(sdev) + sdev->cr->event_pds_base);
 	if (got != want) {
 		drm_err(&sdev->base,
 			"event PDS base 0x%04x reads 0x%08x, not 0x%08x; not starting the microkernel\n",
@@ -614,7 +685,9 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 	const struct pvrsgx_core_family *fam = sdev->family;
 	const struct pvrsgx_heap_layout *h = pvrsgx_heaps(sdev);
 	const struct pvrsgx_core_regs *cr = sdev->cr;
+	const struct pvrsgx_core_edm_task *et = fam->edm_task;
 	struct pvrsgx_fw *f = &sdev->fw;
+	u32 ev = pvrsgx_event_bank(sdev);
 	int err;
 
 	for (u32 i = 0; i < fam->num_init_regs; i++) {
@@ -650,16 +723,24 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 					 0));
 	sgx_wr(sdev, use_code_base(sdev, PVRSGX_USSE_UKERNEL_BASE_INDEX),
 	       use_code_base_val(sdev, h->kernel_code.base, USE_CODE_BASE_DM_UKERNEL));
+	/* An MP part: core 0's own copy too, as the stage-4 task had it. */
+	if (ev)
+		sgx_wr(sdev, ev + use_code_base(sdev, PVRSGX_USSE_UKERNEL_BASE_INDEX),
+		       use_code_base_val(sdev, h->kernel_code.base, USE_CODE_BASE_DM_UKERNEL));
 	sgx_wr_opt(sdev, cr->pds_exec_base, h->pds_pixel.base);
 	sgx_wr_opt(sdev, cr->cr_b30, 0x100);	/* unnamed; its start value */
 	sgx_wr(sdev, SGX_CR_EVENT_KICKER, f->addr[PVRSGX_FW_KICKER]);
-	sgx_wr(sdev, cr->event_pds_base, event_pds_addr(sdev));
+	sgx_wr(sdev, ev + cr->event_pds_base, event_pds_addr(sdev));
 	if (pvrsgx_edm_init && pvrsgx_core_single_context(sdev->family)) {
 		/* §9 event-control words for the EDM launch (edm-path.md §2). */
 		sgx_wr(sdev, cr->event_pds_data0,
 		       probe_530(sdev, probe_edm_data) ? probe_edm_data : 3);
 		sgx_wr(sdev, cr->event_pds_data1,
 		       probe_530(sdev, probe_edm_info) ? probe_edm_info : 0x00013d01);
+	} else if (et) {
+		/* The SGX544's, in core 0's bank: the values the stage-4 task ran with. */
+		sgx_wr(sdev, ev + cr->event_pds_data0, et->event_pds_data0);
+		sgx_wr(sdev, ev + cr->event_pds_data1, et->event_pds_data1);
 	} else {
 		sgx_wr(sdev, cr->event_pds_data0, 1);
 		sgx_wr(sdev, cr->event_pds_data1, 6);
@@ -668,7 +749,8 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 	err = check_event_pds(sdev);
 	if (err)
 		return err;
-	sgx_wr(sdev, cr->event_pds_enable,
+	sgx_wr(sdev, ev + cr->event_pds_enable,
+	       et ? et->event_pds_enable :
 	       probe_530(sdev, probe_a58) ? probe_a58 : cr->event_pds_enable_all);
 	return 0;
 }
@@ -676,7 +758,16 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 static void deinit_script(struct pvrsgx_device *sdev)
 {
 	const struct pvrsgx_core_regs *cr = sdev->cr;
+	u32 ev = pvrsgx_event_bank(sdev);
 
+	/* An MP part: core 0's event program and code base 15 copy first. */
+	if (ev) {
+		sgx_wr(sdev, ev + cr->event_pds_enable, 0);
+		sgx_wr(sdev, ev + cr->event_pds_base, 0);
+		sgx_wr(sdev, ev + cr->event_pds_data0, 0);
+		sgx_wr(sdev, ev + cr->event_pds_data1, 0);
+		sgx_wr(sdev, ev + use_code_base(sdev, PVRSGX_USSE_UKERNEL_BASE_INDEX), 0);
+	}
 	sgx_wr(sdev, cr->event_pds_enable, 0);
 	sgx_wr(sdev, cr->event_pds_base, 0);
 	sgx_wr(sdev, cr->event_pds_data0, 0);
@@ -754,7 +845,7 @@ int pvrsgx_fw_start(struct pvrsgx_device *sdev)
 	       (SGX_CLKG_ALL(cr->clkgatectl_units, SGX_CLKG_AUTO) & ~cr->clkgatectl_dpm) |
 	       field_prep(cr->clkgatectl_dpm, SGX_CLKG_ON));
 	sgx_wr_opt(sdev, cr->clkgatectl2, SGX_CLKG_ALL(cr->clkgatectl2_units, SGX_CLKG_AUTO));
-	sgx_wr(sdev, cr->event_pds_enable, 0);
+	sgx_wr(sdev, pvrsgx_event_bank(sdev) + cr->event_pds_enable, 0);
 	sgx_wr(sdev, SGX_CR_EVENT_TIMER, 0);
 
 	pvrsgx_reset(sdev, true);
@@ -769,7 +860,7 @@ int pvrsgx_fw_start(struct pvrsgx_device *sdev)
 	wmb();
 	/* The init kick; a core with one kick register (BRN_22934) takes it there. */
 	if (cr->event_kick2)
-		sgx_wr(sdev, cr->event_kick2, cr->event_kick2_now);
+		sgx_wr(sdev, pvrsgx_event_bank(sdev) + cr->event_kick2, cr->event_kick2_now);
 	else
 		sgx_wr(sdev, SGX_CR_EVENT_KICK, SGX_CR_EVENT_KICK_NOW);
 

@@ -124,6 +124,11 @@ struct pvrsgx_fw {
 	u32 (*patches)[2];
 	/** @n_patches: Entries in @patches. */
 	u32 n_patches;
+	/**
+	 * @emit_pds: Device address of the PDS program the event task emits
+	 * (an image with a worker entry, SGX544 only), or 0.
+	 */
+	u32 emit_pds;
 };
 
 /* Display engine interrupt registers (gma500 psb_drv.h) and the SGX's bit. */
@@ -461,6 +466,16 @@ static inline u32 pvrsgx_core_bank(const struct pvrsgx_device *sdev, unsigned in
 	const struct pvrsgx_core_mp *mp = sdev->family->mp;
 
 	return mp ? mp->core0 + core * mp->bank_size : 0;
+}
+
+/*
+ * Where the event PDS registers, the kicks and the microkernel's run: core 0's
+ * bank on an MP part (docs/porting/cores/sgx544-a31.md, "The event PDS
+ * registers": the stock driver kicks there), bank 0 on a single core.
+ */
+static inline u32 pvrsgx_event_bank(const struct pvrsgx_device *sdev)
+{
+	return pvrsgx_core_bank(sdev, 0);
 }
 
 static inline u32 sgx_rd_core(struct pvrsgx_device *sdev, unsigned int core, u32 reg)

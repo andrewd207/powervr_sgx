@@ -75,7 +75,8 @@ config DRM_POWERVR_SGX_KUNIT_TEST
 	  Unit tests of the driver's firmware file checks (a well-formed
 	  image is accepted, and every malformed header, table and checksum
 	  is refused), of kernel-object teardown at unbind, of the core
-	  table, of a job's cache ranges, of a render target's tiling
+	  table, of the page tables' bus addresses (with and without a DMA
+	  offset), of a job's cache ranges, of a render target's tiling
 	  numbers and of the bring-up EDM task's runs, and a record of the
 	  SGX545's register writes and firmware structures that a change
 	  must leave as it is. The tests

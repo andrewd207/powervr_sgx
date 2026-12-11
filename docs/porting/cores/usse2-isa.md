@@ -312,7 +312,8 @@ In the order the plan's stage 4 and 5 need them:
 
 | what | why it's open | how to settle it |
 |---|---|---|
-| `idf`, writes that never complete | see sgx544-a31.md "Ten stores per EDM task" | stage 5 blocker: the store-completion path |
+| what bits 8-12 of the `emit` control word mean, and r4 | 0x100-0x1000 all start a task, 0 doesn't (sgx544-a31.md, "Ten memory operations per event task") | the instrument: vary them with a worker that reports its own state |
+| `fa440700` | an event task that ends with it leaves edm_busy reading busy | the instrument |
 | `setl`, `savl`; `ba`.s base | not emitted; `ba` works from offset 0 | the instrument: `ba` with the program at a nonzero `code_off` |
 | test h12-15 for float and vector tests | no effect on scalar integer tests (hardware) | the instrument, once a task can store more than ten words |
 | `mov` (class 0x05) | not usable from the corpus | not needed: `or d, s, #0` |
@@ -337,7 +338,7 @@ probe page and read back (**hardware**, 2026-12-11):
 | `ld.a.q` | `ld.a.q r4, base, #0`, no moe | r4 = the word at +0x8, r5 = the word at +0xc: **size 3 loads 64 bits into two consecutive registers**, and the offset unit is the access size (base + 8·(0 + 1)) |
 | branch targets | `br #5` forward, then `br #-5` back to a store | both landed: **relative to the branch, sign-extended from bit 19** |
 | `test` h12-15 | `test.and.ne p0, r1, r2 [h12_15=n]` with n = 0, 4, 8, 12, r2 = 0xffffffff, r1 = one byte set (each of the four), p0 read through `(p0) br`; controls with the AND zero | **no effect on a scalar integer test**: every case with a byte set gave p0 = 1, the zero AND gave 0 (n = 0 and 8). What it does for float or vector tests is still open. The predicate write and `(p0) br` work both ways |
-| `idf` | `00000000 f8200000` (op 0 of the other group) and with h14 (`f8204000`) after stores | executes; path 0 changes nothing seen, path 1 counts as a write against the ten-store limit and a `wdf` after it never returns (sgx544-a31.md, "Ten stores per EDM task") |
+| `idf` | `00000000 f8200000` (op 0 of the other group) and with h14 (`f8204000`) after stores | executes; path 0 changes nothing seen, path 1 counts as a write against the ten-store limit and a `wdf` after it never returns (sgx544-a31.md, "Ten memory operations per event task") |
 | `ba`, call and return | `ba #5` (`00000005 f8000000`) over an instruction; `br #5 [link]` to a function that sets r6 and ends in `lapc` | `ba #n` lands on instruction n (the program was at code-window offset 0, so whether n counts from the `USE_CODE_BASE` window or the program start is still open); **call and return work**: `lapc` came back to the instruction after the call |
 | `limm` bits 27-29, 31 | `limm #0xf8000001`, `#0xb8000005`, stored | both stored exactly: all 32 bits load |
 | bitwise immediates | `and d, s, #0xff00` (`205f8080 50010030`), `or d, s, #5` | 0x12345678 gave 0x00005600 and 0x1234567d: the immediate form works, the compressed one (h4-10) included, as the assembler encodes it |
@@ -345,6 +346,9 @@ probe page and read back (**hardware**, 2026-12-11):
 | `imae d, a, #1, b` with b = 0xffffffff | a = 0x10 | **0x0001000f**: with this encoding (`t2=u32` not set) the addend is b's low 16 bits, zero-extended, so adding -1 this way doesn't subtract. A count-down loop needs another form (`t2=u32`, or `isub`, both untested) |
 | backward branch | `(p0) br #-3` (`000ffffd`) after a forward `br` | lands three instructions back: negative offsets work |
 | stores during a task | three stores, then a loop that never ends; probe read 20 ms and 5 s later | **all three already in memory at 20 ms** while the task still runs: stores aren't held until the task ends |
+| `emit` | `00c00082 fb20b108` (and `fb20b188`, h7 set) in an event task, r0 = control word, r2 = a PDS program's address >> 4, r4 = 0; the PDS program a bare DOUTU to a worker | **starts the worker** (without the emit it doesn't run). Control word bit 24 set: the worker may make ten memory operations, like the event task; clear: no limit seen (60 stores). Bits 8-12 must be nonzero (0x900 works). h7 made no difference seen (sgx544-a31.md, "Ten memory operations per event task") |
+| DOUTU entry | the emitted PDS's DOUTU0 = 0x40f, the worker at byte 0x200 of `USE_CODE_BASE_15`'s window | ran: **the entry field (DOUTU0 >> 4) counts 8-byte instructions** |
+| loads and the limit | 8 stores, `ld.a.d`, `wdf`, 12 stores, in a limited task | 9 stores land: a load takes one of the ten |
 
 Why the extra unit without moe (a default pre-increment, as the SGX545 docs describe the
 increment modes) is a **guess**; the microkernel can write every access with `[moe]` and

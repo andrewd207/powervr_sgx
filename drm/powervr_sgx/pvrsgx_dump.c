@@ -72,6 +72,64 @@ static void dump_ukregs(struct seq_buf *sb, struct pvrsgx_device *sdev)
 	}
 }
 
+/*
+ * Bring-up, read only (off unless probe_mp_regs=1, MP parts): after a hang,
+ * before the reset, the same registers in bank 0, the master's bank and each
+ * core's, so a transfer's state shows where it reached the hardware: the
+ * events, the BIF's fault, the clocks, the task counters 0x0b10/0x0b1c, the
+ * 3D registers k_transfer programs (the SGX545's T3_CMD and T3_CONST) and
+ * 0x0a74, BIF_BANK0 and DIR_LIST_BASE1. probe_dump adds offsets read as given
+ * (absolute in the window, e.g. 0x4428 is the master's 0x0428).
+ */
+static bool pvrsgx_probe_mp_regs;
+module_param_named(probe_mp_regs, pvrsgx_probe_mp_regs, bool, 0444);
+MODULE_PARM_DESC(probe_mp_regs, "Bring-up (MP parts): dump the event, BIF, clock and transfer registers in bank 0, the master's and each core's bank at a hang (read only; default off)");
+
+static unsigned int pvrsgx_probe_dump[32];
+static int pvrsgx_probe_dump_n;
+module_param_array_named(probe_dump, pvrsgx_probe_dump, uint, &pvrsgx_probe_dump_n, 0444);
+MODULE_PARM_DESC(probe_dump, "Bring-up (MP parts): register offsets in the whole window to add to the hang dump, read only (default none)");
+
+static void dump_mp_regs(struct seq_buf *sb, struct pvrsgx_device *sdev)
+{
+	static const u16 regs[] = {
+		0x0008, 0x0118, 0x012c, 0x0138, 0x0b10, 0x0b1c, 0x0a74,
+		SGX_CR_BIF_INT_STAT, SGX_CR_BIF_FAULT, 0x0c78, 0x0c38,
+		/* T3_CMD (ukernel/cores/sgx545.py) and T3_CONST */
+		0x04c4, 0x04bc, 0x04b8, 0x0404, 0x0408, 0x0414, 0x0cac, 0x042c, 0x04c8,
+		0x0a5c, 0x0a60, 0x0a64, 0x040c, 0x0410, 0x0400, 0x0ab8, 0x0148,
+		0x0480, 0x063c, 0x043c,
+		0x0428,	/* the 3D kick */
+	};
+	const struct pvrsgx_core_mp *mp = sdev->family->mp;
+
+	if (!mp || !READ_ONCE(sdev->powered))
+		return;
+	if (pvrsgx_probe_mp_regs) {
+		u32 banks[2 + 8], nb = 0;
+
+		banks[nb++] = 0;
+		banks[nb++] = mp->bank_size;	/* the master */
+		for (u32 c = 0; c < sdev->num_cores && nb < ARRAY_SIZE(banks); c++)
+			banks[nb++] = pvrsgx_core_bank(sdev, c);
+		seq_buf_printf(sb, "MP_REGS  reg ");
+		for (u32 b = 0; b < nb; b++)
+			seq_buf_printf(sb, " %10s", b == 0 ? "bank0" : b == 1 ? "master" : b == 2 ? "core0" :
+				       b == 3 ? "core1" : "core");
+		seq_buf_printf(sb, "\n");
+		for (int i = 0; i < ARRAY_SIZE(regs); i++) {
+			seq_buf_printf(sb, "MP_REGS  0x%04x", regs[i]);
+			for (u32 b = 0; b < nb; b++)
+				seq_buf_printf(sb, " 0x%08x", sgx_rd(sdev, banks[b] + regs[i]));
+			seq_buf_printf(sb, "\n");
+		}
+	}
+	for (int i = 0; i < pvrsgx_probe_dump_n; i++)
+		if (pvrsgx_probe_dump[i] < mp->window && !(pvrsgx_probe_dump[i] & 3))
+			seq_buf_printf(sb, "PROBE_DUMP           0x%05x 0x%08x\n", pvrsgx_probe_dump[i],
+				       sgx_rd(sdev, pvrsgx_probe_dump[i]));
+}
+
 /* Registers safe to read while the clocks are on. */
 static void dump_regs(struct seq_buf *sb, struct pvrsgx_device *sdev)
 {
@@ -126,6 +184,7 @@ static void dump_regs(struct seq_buf *sb, struct pvrsgx_device *sdev)
 			       sgx_rd(sdev, regs[i].reg));
 	}
 	dump_ukregs(sb, sdev);
+	dump_mp_regs(sb, sdev);
 }
 
 void pvrsgx_dump_status(struct seq_buf *sb, struct pvrsgx_device *sdev, bool regs)

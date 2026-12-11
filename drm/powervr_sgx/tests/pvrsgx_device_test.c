@@ -37,9 +37,10 @@ static int mp_test_find(u32 from, u32 reg, u32 val)
 /*
  * The SGX544MP2's reset, on a window of plain memory: the master's clock
  * writes, the soft-reset pulse, the units' clock gating through bank 0, then
- * the same directory lists and BIF_BANK0 through bank 0 and both cores' banks,
- * and the invalidate through BIF_CTRL_INVAL. Nothing goes through the
- * single-core SOFT_RESET or BIF_CTRL.
+ * BIF_CTRL cleared (its reset value bypasses the MMU), the same directory
+ * lists and BIF_BANK0 through bank 0 and both cores' banks, and the
+ * invalidate through BIF_CTRL_INVAL. Nothing goes through the single-core
+ * SOFT_RESET, and BIF_CTRL is written only with 0.
  */
 static void mp_test_reset(struct kunit *test)
 {
@@ -49,6 +50,7 @@ static void mp_test_reset(struct kunit *test)
 		{ 0x4000, 0x00000001 }, { 0x4020, 0x000002aa }, { 0x4004, 0x0000000a },
 		{ 0x4080, 0x0000057f }, { 0x4c00, 0 }, { 0x4080, 0 },
 		{ 0x0000, 0x002aaaaa }, { 0x0004, 0x0a8a8aaa },
+		{ 0x0c00, 0 }, { 0x8c00, 0 }, { 0xcc00, 0 },
 	};
 	static const u32 banks[] = { 0x0000, 0x8000, 0xc000 };
 	struct pvrsgx_device *sdev;
@@ -97,13 +99,18 @@ static void mp_test_reset(struct kunit *test)
 		if ((mp_test_wr_log.reg[i] & ~(SGX544MP_BANK_SIZE - 1)) == SGX544MP_BANK_SIZE)
 			continue;
 		KUNIT_EXPECT_NE(test, r, SGX_CR_SOFT_RESET);
-		KUNIT_EXPECT_NE(test, r, SGX_CR_BIF_CTRL);
+		if (r == SGX_CR_BIF_CTRL)
+			KUNIT_EXPECT_EQ(test, mp_test_wr_log.val[i], 0);
 	}
 	for (int b = 0; b < ARRAY_SIZE(banks); b++) {
 		for (u32 i = 0; i < 8; i++)
 			KUNIT_EXPECT_EQ(test, regs[(banks[b] + sgx_cr_bif_dir_list_base(i)) / 4],
 					pvrsgx_reset_bif_value(sdev, i));
 		KUNIT_EXPECT_EQ(test, regs[(banks[b] + SGX_CR_BIF_BANK0) / 4], 7);
+		/* Before the bank's directory lists. */
+		KUNIT_EXPECT_LT(test, mp_test_find(0, banks[b] + SGX_CR_BIF_CTRL, 0),
+				mp_test_find(0, banks[b] + sgx_cr_bif_dir_list_base(0),
+					     pvrsgx_reset_bif_value(sdev, 0)));
 		/* Pulsed: set, then back to 0. */
 		KUNIT_EXPECT_GE(test, mp_test_find(at, banks[b] + 0x0c34, 0x8), at);
 		KUNIT_EXPECT_EQ(test, regs[(banks[b] + 0x0c34) / 4], 0);

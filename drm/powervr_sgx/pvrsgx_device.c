@@ -308,9 +308,11 @@ static void mp_reset_sleep(struct pvrsgx_device *sdev)
  * The reset sequence of an MP part, in the order the board needs
  * (docs/porting/cores/sgx544-a31.md, "Reset, unit clocks and the interrupt"):
  * the cores' clocks, the master soft-reset pulse, then the units' clock gating
- * through bank 0, which reaches every core; without it nothing runs. Then the
- * directory lists and BIF_BANK0, as pvrsgx_reset() leaves them, through bank 0
- * and through each core's own bank, and a directory cache invalidate.
+ * through bank 0, which reaches every core; without it nothing runs. Then, in
+ * bank 0 and in each core's own bank: BIF_CTRL to 0, since the reset leaves
+ * the units' MMU bypass bits set there (0x000ef600) and nothing kicked would
+ * go through the MMU ("The first task ran"); the directory lists and
+ * BIF_BANK0, as pvrsgx_reset() leaves them. Then a directory cache invalidate.
  *
  * Fault draining after a hang is the single-core path's, which runs with a
  * microkernel; this one only resets.
@@ -334,6 +336,7 @@ static void mp_reset(struct pvrsgx_device *sdev)
 	for (u32 n = 0; n < bif_banks(sdev); n++) {
 		u32 b = bif_bank(sdev, n);
 
+		sgx_wr(sdev, b + SGX_CR_BIF_CTRL, 0);
 		sgx_wr(sdev, b + cr->bif_bank_set, 0);
 		for (u32 i = 0; i < sdev->family->num_dir_lists; i++)
 			sgx_wr(sdev, b + sgx_cr_bif_dir_list_base(i), 0);

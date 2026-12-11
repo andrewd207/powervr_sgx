@@ -82,6 +82,11 @@
  *   -f i=v,... (SGX544) word i of the primary PDS program in memory (after its layout) is v
  *   -d i=v,... (SGX544) the same for the secondary program (i < 16)
  *   -m i=v,... word i (< 24) of the background block is v
+ *   -5 [r3[,r4[,r5]]]   (SGX544, to test) the end-of-tile task as `fa440700`, six limms and an
+ *              emit to the pixel back end that ends the task: r0 0x00110000, r1 the
+ *              destination's address, r2 0x1f, r3 (default 0; "s" the destination's address),
+ *              r4 (default 0), r5 (default (w - 1) | (h - 1) << 12; "0" for 0); the emit is
+ *              the event task's with l21-25 = 25, h18 set and h0-15 clear
  *   -3         (SGX544, to test) the pixel PDS programs' buffers (secondary and pixel event,
  *              primary) also mapped at their addresses | 0x80000000, in the general heap: a
  *              background whose pixel control has b13 or b14 fetches its program there
@@ -347,6 +352,38 @@ static struct buf pbeb;
 static int eot_dma;
 /* -3: the PDS buffers also at | 0x80000000 */
 static int pds_alias;
+/* -5: the SGX544 end-of-tile emit; r3 the destination's address, r5 0 */
+static int eot_emit, eot_emit_r3_dst, eot_emit_r5_zero;
+static uint32_t eot_emit_r3, eot_emit_r4;
+
+static void print_words(const uint32_t *w, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++)
+		printf(" %08x", w[i]);
+	printf("\n");
+}
+
+/* -5's end-of-tile task into eot_words: fa440700, limm r0-r5, emit [end] (to test). */
+static void eot_emit_words(const struct sgxtex_surface *dst)
+{
+	const uint32_t r[6] = {
+		0x00110000, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, eot_emit_r4,
+		eot_emit_r5_zero ? 0 : (dst->w - 1) | (dst->h - 1) << 12,
+	};
+
+	eot_words[0] = 0;
+	eot_words[1] = 0xfa440700;
+	for (int i = 0; i < 6; i++)
+		sgxtex_usse2_limm(eot_words + 2 + 2 * i, i, r[i]);
+	/* the event task's emit (00c00082 fb20b108) with l21-25 = 25, h18 set, h0-15 clear */
+	eot_words[14] = (0x00c00082 & ~(0x1fu << 21)) | 25u << 21;
+	eot_words[15] = (0xfb20b108 & 0xffff0000u) | 1u << 18;
+	eot_n = 16;
+	if (verbose) {
+		printf("end-of-tile emit task:");
+		print_words(eot_words, eot_n);
+	}
+}
 static uint32_t pbe_va;
 /* -W w2, -O bits (bring-up): the clear's DOUTU word 2, and bits ORed into its word 0 */
 static uint32_t clear_w2, clear_w0_or, clear_w1 = 4;
@@ -460,13 +497,6 @@ static void eot_place(void)
 	}
 	put_pds(event_at_0 ? &evb : &pdsc, X.pds_event, ev, SGXTEX_EVENT_ROWS,
 		SGXTEX_EVENT_WORDS - 4 * SGXTEX_EVENT_ROWS);
-}
-
-static void print_words(const uint32_t *w, uint32_t n)
-{
-	for (uint32_t i = 0; i < n; i++)
-		printf(" %08x", w[i]);
-	printf("\n");
 }
 
 /*
@@ -788,6 +818,8 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		else
 			memcpy(b.eot, sgxtex_nop_shader, sizeof(sgxtex_nop_shader));
 	}
+	if (eot_emit)
+		eot_emit_words(dst);
 	if (eot_n) {
 		put(&usse, X.eot_use, eot_words, eot_n);
 		upload(&usse, X.eot_use, eot_n * 4);
@@ -1098,7 +1130,7 @@ int main(int argc, char **argv)
 	int r_given = 0;
 
 	static const char *opts =
-		"3vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:b:f:d:m:";
+		"35::vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:b:f:d:m:";
 
 	while ((opt = getopt(argc, argv, opts)) != -1) {
 		switch (opt) {
@@ -1130,6 +1162,23 @@ int main(int argc, char **argv)
 			break;
 		case 'a': clear_bo_off = (uint32_t)strtoul(optarg, NULL, 0) & 0xff8; break;
 		case '3': pds_alias = 1; break;
+		case '5':
+			eot_emit = 1;
+			if (optarg) {
+				char *t = strtok(optarg, ",");
+
+				if (t && *t == 's')
+					eot_emit_r3_dst = 1;
+				else if (t)
+					eot_emit_r3 = strtoul(t, NULL, 0);
+				t = strtok(NULL, ",");
+				if (t)
+					eot_emit_r4 = strtoul(t, NULL, 0);
+				t = strtok(NULL, ",");
+				if (t)
+					eot_emit_r5_zero = !strtoul(t, NULL, 0);
+			}
+			break;
 		case 'A': clear_off = (uint32_t)strtoul(optarg, NULL, 0) & 0x1f8; break;
 		case '1': clear_w1 = (uint32_t)strtoul(optarg, NULL, 0); clear_w1_set = 1; break;
 		case 'W': clear_w2 = (uint32_t)strtoul(optarg, NULL, 0); break;

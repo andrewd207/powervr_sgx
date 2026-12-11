@@ -113,7 +113,6 @@
  *                cc0, cc1, inv0, inv1   the branches' conditions and b23
  *                tb            added to the branch targets (they count from the first code word)
  *                w1a, w2a, w1b, w2b, m, c (c=task: C's task word), w2c (default 0x100)
- *                hi=1          (no effect: an S2 operand counts whole DS1 words)
  *                douta=n       DOUTA first: 1 in0 to pa0, 2 in1 to pa0, 3 in0 to pa0 and in1
  *                              to pa1; each task logs pa0 and pa1
  *                c2=1          C's DOUTU straight from the data: words 8, 9 (w2c as its word 1), 3
@@ -129,6 +128,11 @@
  *                count=0       no counting (one store per task)
  *                temps=n       the tasks' temporaries (default 8)
  *                r4a, r4b, r4c each task's r4; emit=mask  which tasks emit (b0 A; default 7)
+ *                shl=n, shr=n  C's word 1 from in0 shifted first: ((in0 << n) & m) | c
+ *                lo=v, hi=v    the emit's two words, as --eot lo, hi
+ *   --each=keys/keys/...   (SGX544, to test) round r of the clear (-n raised to their number)
+ *              takes --pe3 keys r (mod their number) over the --pe3 and --eot settings; implies
+ *              --pe3; each round prints its keys before its report
  *   --pe-raw=w,...   (SGX544, to test) --pe3 with this pixel-event program instead (hex words,
  *              data then code, the transfer's 3 rows; A, B or C for that task's DOUTU word 0)
  *   --pix[=n]  (SGX544, to test) the clear's pixel task writes its colour to o0 (limm o0) for the
@@ -422,15 +426,22 @@ static struct {
 	uint32_t cc[2], inv[2], tb;	/* the two branches: condition, b23, target base */
 	uint32_t w1[2], w2[2];		/* paths A and B: DOUTU words 1 and 2 */
 	uint32_t m, c, w2c;		/* path C: word 1 = (in0 & m) | c, word 2 */
-	int c_task, hi, douta, count, c2, dump, rk[3][6], w1_task[2], w2_task[2], probe_s1, probe_s2;
+	int c_task, douta, count, c2, dump, rk[3][6], w1_task[2], w2_task[2], probe_s1, probe_s2;
 	uint32_t fill, raw[40], raw_n, rkv[3][6];
 	uint8_t raw_tok[40];		/* --pe-raw: 1, 2, 3 for the tokens A, B, C */
 	uint32_t temps, r4[3], emit;	/* the tasks' temporaries, r4, which of them emit (b0 A) */
+	int sh;				/* path C: in0 shifted first (> 0 left, < 0 right) */
 } pe3c = {
 	.cc = { 3, 4 }, .inv = { 1, 1 }, .m = 0xffffffffu, .w2c = 0x100, .count = 1, .temps = 8,
 	.r4 = { 0, 1, 0 }, .emit = 7, .probe_s1 = -1, .probe_s2 = -1,
 };
 static struct buf pe3b;
+/* --each (to test): round r applies --pe3 keys each_spec[r % each_n] over the base settings */
+static char *each_spec[64];
+static unsigned each_n;
+static __typeof__(pe3c) pe3_base;
+static int eot_hw_set_base[2];
+static uint32_t eot_hw_base[2];
 #define PE3_MARK(k) (0xa0a0a0a0u + (k) * 0x10101010u)	/* a0a0a0a0, b0b0b0b0, c0c0c0c0 */
 /*
  * --pix (SGX544, to test): the clear's pixel task writes its colour to o0 for the PBE
@@ -707,7 +718,7 @@ static void pe3_program(void)
 	m[6] = pe3c.c_task ? use[2] : pe3c.c;
 	m[8] = use[2];
 	m[9] = pe3c.w2c;
-	m[10] = pe3c.hi ? pe3c.m << 16 | 0xffff : pe3c.m;
+	m[10] = pe3c.m;
 	m[11] = 0x100;
 	for (k = 0; k < 12; k++)	/* fill=mask: A's task word in these data words */
 		if (pe3c.fill >> k & 1)
@@ -753,7 +764,13 @@ static void pe3_program(void)
 		m[n++] = PE_MOVS(2, 0, 0, 1, 2, 0, PE_DOUTU);
 	} else {
 		m[n++] = PE_ALU(0xc, 0, 2 * 4, 3, 0x30);	/* or ds0[0x30], ds0[4], ds1[3]: word 8 | word 7 */
-		m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 4, 0x31);	/* and ds0[0x31], in0, ds1[4]: in0 & word 10 */
+		if (pe3c.sh) {	/* shl|shr ds0[0x31], in0, #n (PDS.md, opcode f); and ds0[0x31], ds0[0x31], ds1[4] */
+			m[n++] = 0xf7000000u | (pe3c.sh < 0) << 27 | 0x80 << 16 |
+				 (uint32_t)(pe3c.sh < 0 ? -pe3c.sh : pe3c.sh) << 8 | 0x31;
+			m[n++] = PE_ALU(0xc, 1, 2 * 0x31, 4, 0x31);
+		} else {
+			m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 4, 0x31);	/* and ds0[0x31], in0, ds1[4]: in0 & word 10 */
+		}
 		m[n++] = PE_ALU(0xc, 0, 2 * 0x31, 2, 0x31);	/* or ds0[0x31], ds0[0x31], ds1[2]: | word 6 */
 		m[n++] = PE_MOVS(0x18, 0, 0, 1, 2, 0, PE_DOUTU);	/* ds0[0x30], ds0[0x31], word 3 */
 	}
@@ -1486,8 +1503,6 @@ static int parse_pe3(char *arg)
 			pe3c.c = x, pe3c.c_task = 0;
 		else if (!strcmp(t, "w2c"))
 			pe3c.w2c = x;
-		else if (!strcmp(t, "hi"))
-			pe3c.hi = !!x;
 		else if (!strcmp(t, "douta"))
 			pe3c.douta = x & 3;
 		else if (!strcmp(t, "dump"))
@@ -1507,10 +1522,26 @@ static int parse_pe3(char *arg)
 			pe3c.r4[t[2] - 'a'] = x;
 		else if (!strcmp(t, "emit"))
 			pe3c.emit = x & 7;
+		else if (!strcmp(t, "shl") || !strcmp(t, "shr"))
+			pe3c.sh = t[2] == 'l' ? (int)(x & 31) : -(int)(x & 31);
+		else if (!strcmp(t, "lo") || !strcmp(t, "hi"))	/* the emit's two words (--eot lo, hi) */
+			eot_hw_set[t[0] == 'h'] = 1, eot_hw[t[0] == 'h'] = x;
 		else
 			return -1;
 	}
 	return 0;
+}
+
+/* --each: back to the base settings, then round r's keys (0, or -1 for a key not known) */
+static int each_apply(unsigned r)
+{
+	char buf[512];
+
+	pe3c = pe3_base;
+	memcpy(eot_hw_set, eot_hw_set_base, sizeof(eot_hw_set));
+	memcpy(eot_hw, eot_hw_base, sizeof(eot_hw));
+	snprintf(buf, sizeof(buf), "%s", each_spec[r % each_n]);
+	return *buf ? parse_pe3(buf) : 0;
 }
 
 /* --eot r0=..,..,r5=..,lo=..,hi=..: 0, or -1 for a key not known */
@@ -1613,6 +1644,7 @@ int main(int argc, char **argv)
 		{ "eot", required_argument, NULL, 0x101 },
 		{ "pix", optional_argument, NULL, 0x102 },
 		{ "pe-raw", required_argument, NULL, 0x103 },
+		{ "each", required_argument, NULL, 0x104 },
 		{ 0 },
 	};
 
@@ -1622,8 +1654,8 @@ int main(int argc, char **argv)
 			pe3 = 1;
 			if (optarg && parse_pe3(optarg)) {
 				fprintf(stderr, "powervr_sgx_blit: --pe3 takes force=a|b|c, cc0, cc1, inv0, inv1, tb, "
-						"w1a, w2a, w1b, w2b (each =task too), m, c (or c=task), w2c, hi, douta, c2, s1, s2, fill, count, temps, "
-						"r4a, r4b, r4c, emit\n");
+						"w1a, w2a, w1b, w2b (each =task too), m, c (or c=task), w2c, douta, c2, s1, s2, fill, count, temps, "
+						"r4a, r4b, r4c, r<i><t>, emit, dump, shl, shr, lo, hi\n");
 				return 2;
 			}
 			break;
@@ -1638,6 +1670,15 @@ int main(int argc, char **argv)
 			for (char *t = strtok(optarg, ","); t && pe3c.raw_n < 40; t = strtok(NULL, ",")) {
 				pe3c.raw_tok[pe3c.raw_n] = *t == 'A' ? 1 : *t == 'B' ? 2 : *t == 'C' ? 3 : 0;
 				pe3c.raw[pe3c.raw_n++] = strtoul(t, NULL, 16);
+			}
+			break;
+		case 0x104:	/* --each=keys/keys/...: round r takes keys r (mod their number) */
+			pe3 = 1;
+			for (char *t = optarg, *e2; t && each_n < 64; t = e2 ? e2 + 1 : NULL) {
+				e2 = strchr(t, '/');
+				if (e2)
+					*e2 = 0;
+				each_spec[each_n++] = strdup(t);
 			}
 			break;
 		case 0x102: pix_mode = optarg ? (int)strtoul(optarg, NULL, 0) & 15 : 0; break;
@@ -1988,7 +2029,23 @@ int main(int argc, char **argv)
 	s_mip.addr = mip.va;
 	s_mip.w = s_mip.h = s_mip.pitch = 32;
 
+	if (each_n) {		/* the base settings are what --pe3 and --eot gave */
+		pe3_base = pe3c;
+		memcpy(eot_hw_set_base, eot_hw_set, sizeof(eot_hw_set));
+		memcpy(eot_hw_base, eot_hw, sizeof(eot_hw));
+		for (unsigned i = 0; i < each_n; i++)
+			if (each_apply(i)) {
+				fprintf(stderr, "powervr_sgx_blit: --each: a key not known in \"%s\"\n", each_spec[i]);
+				return 2;
+			}
+		if (rounds < each_n)
+			rounds = each_n;
+	}
 	for (unsigned r = 0; r < rounds; r++) {
+		if (each_n) {
+			each_apply(r);
+			printf("--each round %u: %s\n", r, each_spec[r % each_n]);
+		}
 		memset(sb.cpu, 0, 64 * 64 * 4);
 		if (prefill_set)
 			for (uint32_t y = 0; y < 16; y++)

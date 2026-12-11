@@ -129,12 +129,14 @@ int pvrsgx_transfer_job_init(struct drm_file *file, struct pvrsgx_job *job,
 /*
  * Bring-up (SGX530 and SGX544, default off): idx,value pairs that replace words
  * 0-16 of every transfer command, the ones the microkernel programs into the
- * 3D, or word 101 (+0x194), the partition bits it ORs into 0xa74.
+ * 3D, word 101 (+0x194), the partition bits it ORs into 0xa74, or words 43 and
+ * 44 (+0xac, +0xb0), values to test on the SGX544 that no microkernel reads yet.
+ * Writable, so a test can change it between transfers; "16,0" is no change.
  */
-static unsigned int probe_xfer[16];
+static unsigned int probe_xfer[32];
 static int probe_xfer_n;
-module_param_array(probe_xfer, uint, &probe_xfer_n, 0444);
-MODULE_PARM_DESC(probe_xfer, "Bring-up (SGX530, SGX544): idx,value pairs for transfer command words 0-16 and 101 (default none)");
+module_param_array(probe_xfer, uint, &probe_xfer_n, 0644);
+MODULE_PARM_DESC(probe_xfer, "Bring-up (SGX530, SGX544): idx,value pairs for transfer command words 0-16, 43, 44 and 101 (default none)");
 
 /*
  * Bring-up (SGX544, default off): the pixel-event PDS address (0xa5c) as an
@@ -146,14 +148,20 @@ module_param(probe_pds_event_offset, bool, 0444);
 MODULE_PARM_DESC(probe_pds_event_offset, "Bring-up (SGX544): the transfer's pixel-event PDS address as an offset from the PDS pixel heap (default 0: a device address)");
 
 #define PROBE_XFER_DMS	(offsetof(struct pvrsgx_fw_transfer_cmd, unk_194) / 4)
+#define PROBE_XFER_AC	(offsetof(struct pvrsgx_fw_transfer_cmd, pad_ac) / 4)
+static_assert(PROBE_XFER_AC == 0xac / 4);
 
 static void probe_xfer_words(struct pvrsgx_device *sdev, struct pvrsgx_fw_transfer_cmd *cmd)
 {
 	u32 core = sdev->family->core;
+	int n = READ_ONCE(probe_xfer_n);
 
-	for (int i = 0; (core == 530 || core == 544) && i + 1 < probe_xfer_n; i += 2)
-		if (probe_xfer[i] < 17 || probe_xfer[i] == PROBE_XFER_DMS)
-			((u32 *)cmd)[probe_xfer[i]] = probe_xfer[i + 1];
+	for (int i = 0; (core == 530 || core == 544) && i + 1 < n; i += 2) {
+		u32 w = probe_xfer[i];
+
+		if (w < 17 || w == PROBE_XFER_DMS || w == PROBE_XFER_AC || w == PROBE_XFER_AC + 1)
+			((u32 *)cmd)[w] = probe_xfer[i + 1];
+	}
 }
 
 /* ISP_ZLSCTL on the SGX530, as the stock driver's renders set it (O, 2026-12-08). */

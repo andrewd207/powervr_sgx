@@ -286,6 +286,9 @@ first pass is [usse2-isa.md](usse2-isa.md): the stock compiler run on the PC
   event-PDS path (the first-output recipe's step 3, run from the EDM instead of a pixel
   task).
 - **Milestone:** the word lands (`probe_kpage`), with no BIF fault, three boots running.
+- Status 2026-12-11: the store milestone is met. The driver alone (`a31-stage4b`) stored the
+  word on three boots, no fault and nothing in flight each time; h18 is the end flag (fact
+  sheet, "The first task ran"). The instrument is next.
 - Then the instrument: an EDM program that runs one instruction and stores its result. It
   needs no TA, 3D or PBE, so it confirms integer and float forms before any frame works
   (the SGX545's `hwt` read results through pixels; here the store is the readout).

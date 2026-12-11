@@ -267,6 +267,24 @@ static const struct pvrsgx_core_init_reg sgx544_init_regs[] = {
 	{ SGX_CR_EVENT_HOST_ENABLE2, 0 },
 };
 
+/*
+ * Bring-up's one EDM task on the SGX544 (docs/porting/cores/sgx544-a31.md,
+ * "Starting a task"): the event PDS values the stock init writes in core 0's
+ * bank; the SGX530's bare-DOUTU EDM launch (pvrsgx_pds.c: code base 15 | b21,
+ * then 0x04000000 and 1) with its code offset form, bytes at b4, both
+ * unknown on this core; code base 15 for the EDM's data master 3; and the
+ * pair the stock lockup check reads for EDM tasks in flight.
+ */
+static const struct pvrsgx_core_edm_task sgx544_edm_task = {
+	.event_pds_data0 = 1,
+	.event_pds_data1 = 0x00012001,
+	.event_pds_enable = 0x2200c000,
+	.doutu = { 0x0020000f, 0x04000000, 0x00000001 },
+	.doutu_offset_bytes = true,
+	.use_code_base_dm = 3,
+	.edm_busy = { 0x0b10, 0x0b1c },
+};
+
 static const struct pvrsgx_core_family families[] = {
 	{
 		.name = "SGX545",
@@ -352,6 +370,7 @@ static const struct pvrsgx_core_family families[] = {
 		.cmds = &pvrsgx_cmd_core_sgx545,
 		.init_regs = sgx544_init_regs,
 		.num_init_regs = ARRAY_SIZE(sgx544_init_regs),
+		.edm_task = &sgx544_edm_task,
 	},
 };
 

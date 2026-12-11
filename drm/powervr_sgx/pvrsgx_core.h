@@ -225,6 +225,37 @@ struct pvrsgx_core_mp {
 };
 
 /**
+ * struct pvrsgx_core_edm_task - Bring-up: one EDM task started by the host
+ *
+ * The defaults of a bring-up core's debugfs "edm_task" (pvrsgx_edm_task.c):
+ * an event PDS program that is one DOUTU, started with EVENT_KICK2 in core
+ * 0's bank, and the registers that show whether the task ran. A core that
+ * runs a microkernel doesn't use it.
+ */
+struct pvrsgx_core_edm_task {
+	/** @event_pds_data0: EVENT_PDS_DATA0. */
+	u32 event_pds_data0;
+	/** @event_pds_data1: EVENT_PDS_DATA1. */
+	u32 event_pds_data1;
+	/** @event_pds_enable: EVENT_PDS_ENABLE while the task is kicked. */
+	u32 event_pds_enable;
+	/** @doutu: The DOUTU's three words; word 0 without the code offset. */
+	u32 doutu[3];
+	/**
+	 * @doutu_offset_bytes: Word 0 takes the code offset in bytes at b4,
+	 * not in 8-byte instructions at b4.
+	 */
+	bool doutu_offset_bytes;
+	/** @use_code_base_dm: The data master code base 15 names. */
+	u32 use_code_base_dm;
+	/**
+	 * @edm_busy: Two registers whose XOR counts the EDM tasks in flight;
+	 * the first nonzero after a run says the task didn't finish.
+	 */
+	u32 edm_busy[2];
+};
+
+/**
  * struct pvrsgx_core_family - What one SGX5xx core design has in common
  *
  * Every revision and part of the core shares these. The bus says which core
@@ -297,6 +328,8 @@ struct pvrsgx_core_family {
 	const struct pvrsgx_core_init_reg *init_regs;
 	/** @num_init_regs: Entries in @init_regs. */
 	unsigned int num_init_regs;
+	/** @edm_task: Bring-up: debugfs edm_task's defaults, or NULL for none. */
+	const struct pvrsgx_core_edm_task *edm_task;
 };
 
 /**

@@ -19,6 +19,7 @@
 #include "pvrsgx_debugfs.h"
 #include "pvrsgx_device.h"
 #include "pvrsgx_dump.h"
+#include "pvrsgx_edm_task.h"
 #include "pvrsgx_fw.h"
 #include "pvrsgx_render.h"
 #include "pvrsgx_regs.h"
@@ -168,7 +169,7 @@ static int inval_probe_show(struct seq_file *m, void *unused)
  * Bring-up (a hw_only core): wake the GPU and hold it awake, serialized with
  * resets and the other bring-up files, or say why not.
  */
-static int hw_only_get(struct pvrsgx_device *sdev, int *idx)
+int pvrsgx_debugfs_hw_get(struct pvrsgx_device *sdev, int *idx)
 {
 	int err;
 
@@ -189,7 +190,7 @@ static int hw_only_get(struct pvrsgx_device *sdev, int *idx)
 	return 0;
 }
 
-static void hw_only_put(struct pvrsgx_device *sdev, int idx)
+void pvrsgx_debugfs_hw_put(struct pvrsgx_device *sdev, int idx)
 {
 	mutex_unlock(&sdev->reset_lock);
 	pm_runtime_mark_last_busy(sdev->base.dev);
@@ -243,7 +244,7 @@ static int banks_show(struct seq_file *m, void *unused)
 
 	if (!sdev->family->mp)
 		return -ENODEV;
-	err = hw_only_get(sdev, &idx);
+	err = pvrsgx_debugfs_hw_get(sdev, &idx);
 	if (err)
 		return err;
 	cr = sdev->cr;
@@ -286,7 +287,7 @@ static int banks_show(struct seq_file *m, void *unused)
 	}
 	for (unsigned int c = 0; c < cores; c++)
 		seq_printf(m, "core %u BIF: %s\n", c, bad[c] ? "differs from the reset" : "ok");
-	hw_only_put(sdev, idx);
+	pvrsgx_debugfs_hw_put(sdev, idx);
 	return 0;
 }
 
@@ -334,11 +335,11 @@ static ssize_t event_timer_write(struct file *file, const char __user *ubuf, siz
 	if (got < 1 || period <= 0 || period > (int)SGX_CR_EVENT_TIMER_PERIOD || n <= 0 ||
 	    n > EVENT_TIMER_MAX_COUNT)
 		return -EINVAL;
-	err = hw_only_get(sdev, &idx);
+	err = pvrsgx_debugfs_hw_get(sdev, &idx);
 	if (err)
 		return err;
 	pvrsgx_event_timer_run(sdev, period, n);
-	hw_only_put(sdev, idx);
+	pvrsgx_debugfs_hw_put(sdev, idx);
 	return len;
 }
 
@@ -376,4 +377,6 @@ void pvrsgx_debugfs_init(struct drm_minor *minor)
 	drm_debugfs_add_files(minor->dev, pvrsgx_debugfs_hw_only,
 			      ARRAY_SIZE(pvrsgx_debugfs_hw_only));
 	debugfs_create_file("event_timer", 0600, minor->debugfs_root, sdev, &event_timer_fops);
+	if (sdev->family->edm_task)
+		pvrsgx_edm_task_debugfs_init(sdev, minor->debugfs_root);
 }

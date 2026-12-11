@@ -12,7 +12,7 @@
  * The program sits in a two-page area at the kernel code heap's base, the
  * window of USE_CODE_BASE_15: the USSE code at code_off, the event PDS program
  * (a bare DOUTU, as the SGX530's EDM launch) at pds_off, anywhere in the area
- * apart. A probe page at the kernel data heap's base is filled with a pattern
+ * apart. A probe area of eight pages at the kernel data heap's base is filled with a pattern
  * before each run, for the task to store into. Both are mapped in the
  * firmware's directory, the EDM's.
  *
@@ -99,6 +99,8 @@
 #define EDM_PAGE		SGX_MMU_PAGE_SIZE
 /* The program's area: room for the code and the PDS program on pages of their own. */
 #define EDM_AREA		(2 * EDM_PAGE)
+/* The probe area: the page the report lists, and room after it for a unit that needs more. */
+#define EDM_PROBE		(8 * EDM_PAGE)
 #define EDM_MAX_WORDS		512
 #define EDM_MAX_WAIT_MS		5000
 #define EDM_MAX_PDS_DATA	64
@@ -485,7 +487,7 @@ static int edm_mem(struct pvrsgx_edm_task *t)
 	if (t->probe_mem.pages && t->probe_pte != t->p.pte)
 		pvrsgx_kmem_free(sdev, &t->probe_mem);
 	if (!t->probe_mem.pages) {
-		err = pvrsgx_kmem_alloc(sdev, &t->probe_mem, (u32)h->kernel_data.base, EDM_PAGE,
+		err = pvrsgx_kmem_alloc(sdev, &t->probe_mem, (u32)h->kernel_data.base, EDM_PROBE,
 					t->p.pte, 0);
 		if (err)
 			return err;
@@ -625,7 +627,7 @@ static int edm_run(struct pvrsgx_edm_task *t)
 	edm_clear_fault(t);
 
 	memcpy(t->code_mem.cpu, t->img, EDM_AREA);
-	memset32(t->probe_mem.cpu, p->fill, EDM_PAGE / 4);
+	memset32(t->probe_mem.cpu, p->fill, EDM_PROBE / 4);
 	/* In memory, out of the write-combining buffers, before the GPU is told. */
 	wmb();
 
@@ -651,7 +653,7 @@ static int edm_run(struct pvrsgx_edm_task *t)
 	/* What the GPU stored, as memory holds it now. */
 	rmb();
 	edm_read_regs(sdev, off, r->nbanks, r->after);
-	memcpy(t->snap, t->probe_mem.cpu, EDM_PAGE);
+	memcpy(t->snap, t->probe_mem.cpu, EDM_PROBE);
 
 	sgx_wr(sdev, ev + cr->event_pds_enable, 0);
 	for (unsigned int b = 0; b < min(r->nbanks, 2u); b++) {
@@ -782,11 +784,11 @@ static void edm_show_result(struct seq_file *m, struct pvrsgx_edm_task *t)
 	for (unsigned int i = 0; i < EDM_HEAD_WORDS; i++)
 		seq_printf(m, "%s0x%08x%s", i % 8 ? " " : "  ", t->snap[i],
 			   i % 8 == 7 ? "\n" : "");
-	for (unsigned int i = 0; i < EDM_PAGE / 4; i++) {
+	for (unsigned int i = 0; i < EDM_PROBE / 4; i++) {
 		if (t->snap[i] == fill)
 			continue;
 		if (changed++ < EDM_MAX_CHANGED)
-			seq_printf(m, "  +0x%03x 0x%08x\n", i * 4, t->snap[i]);
+			seq_printf(m, "  +0x%04x 0x%08x\n", i * 4, t->snap[i]);
 	}
 	seq_printf(m, "%u words differ from 0x%08x%s\n", changed, fill,
 		   changed > EDM_MAX_CHANGED ? " (the first 64 listed)" : "");
@@ -988,7 +990,7 @@ static struct pvrsgx_edm_task *edm_create(struct pvrsgx_device *sdev)
 	if (!t)
 		return NULL;
 	t->img = kzalloc(EDM_AREA, GFP_KERNEL);
-	t->snap = kzalloc(EDM_PAGE, GFP_KERNEL);
+	t->snap = kzalloc(EDM_PROBE, GFP_KERNEL);
 	if (!t->img || !t->snap) {
 		kfree(t->img);
 		kfree(t->snap);

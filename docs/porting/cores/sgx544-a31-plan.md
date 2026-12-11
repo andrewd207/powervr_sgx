@@ -252,6 +252,11 @@ Kernel only; no USSE code runs.
   raises bank 0's `EVENT_STATUS` b29 and the interrupt reaches the handler (both already
   seen with register pokes, C 2026-12-10) (debugfs `status` IRQ count); runtime PM cycles 20 times with the IDs
   still right after each resume. KUnit `powervr_sgx_core` passes with the new entry.
+- **Status 2026-12-10: met** with the driver, `sgx544_bringup=1` (C): both cores reset, bank 0
+  and both cores read the directory lists and `BIF_BANK0` the reset wrote; 10 of 10 timer
+  interrupts (period 0x100000) in 31.7 ms, `EVENT_STATUS` 0xa0000000 at the first, GIC
+  129 counting; 20 runtime suspend/resume cycles with the IDs and the BIF right after each,
+  and the GPU's clocks, reset and power domain off when suspended.
 
 ### Stage 3: the USSE2 ISA, enough for the microkernel (PC; corpus from T)
 

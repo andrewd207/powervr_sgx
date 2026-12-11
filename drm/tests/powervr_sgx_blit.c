@@ -104,7 +104,8 @@
  *              --pe3: r0..r5 (--pe3 keeps its own r4), lo and hi (the emit's two words)
  *   --pe3[=k=v,...]   (SGX544, to test) the pixel-event program of sgx544-a31.md "End of
  *              tile": two branches on hardware conditions (default cc 3 and cc 4, each with
- *              b23; data in the two-dword interleave) choose path A (neither: DOUTU A.w0 w1a w2a), B (the first: B.w0 w1b w2b)
+ *              b23; data laid out as the pe3_program comment says) choose path A (neither:
+ *              DOUTU A.w0 w1a w2a), B (the first: B.w0 w1b w2b)
  *              or C (the second: C.w0, (in0 & m) | c, w2c). A, B and C are three end-of-tile
  *              tasks as -5's (8 temporaries; r4 0, 1, 0), each first storing its marker
  *              (a0a0a0a0, b0b0b0b0, c0c0c0c0) to its page of a report buffer and counting its
@@ -125,8 +126,8 @@
  *                count=0       no counting (one store per task)
  *                temps=n       the tasks' temporaries (default 8)
  *                r4a, r4b, r4c each task's r4; emit=mask  which tasks emit (b0 A; default 7)
- *   --ds1=0|1  (SGX544, to test) DS1 data words of --pe3's and -7's programs: 1 (default) a pair
- *              high word first (ds1[0] at data word 3, ds1[1] at 2), 0 PDS.md's order
+ *   --pe-raw=w,...   (SGX544, to test) --pe3 with this pixel-event program instead (hex words,
+ *              data then code, the transfer's 3 rows; A, B or C for that task's DOUTU word 0)
  *   --pix[=n]  (SGX544, to test) the clear's pixel task writes its colour to o0 (limm o0) for the
  *              PBE instead of storing it; n b0: [skipinv] on the limm; b1: the limm ends the
  *              task (h18); b2: the stores follow; b3: fa440700 before the limm
@@ -419,7 +420,8 @@ static struct {
 	uint32_t w1[2], w2[2];		/* paths A and B: DOUTU words 1 and 2 */
 	uint32_t m, c, w2c;		/* path C: word 1 = (in0 & m) | c, word 2 */
 	int c_task, hi, douta, count, c2, w1_task[2], w2_task[2], probe_s1, probe_s2;
-	uint32_t fill;
+	uint32_t fill, raw[40], raw_n;
+	uint8_t raw_tok[40];		/* --pe-raw: 1, 2, 3 for the tokens A, B, C */
 	uint32_t temps, r4[3], emit;	/* the tasks' temporaries, r4, which of them emit (b0 A) */
 } pe3c = {
 	.cc = { 3, 4 }, .inv = { 1, 1 }, .m = 0xffffffffu, .w2c = 0x100, .count = 1, .temps = 8,
@@ -649,73 +651,59 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
 #define PDS_HALT_WORD 0xaf000000u
 
 /*
- * --pe3's pixel-event program (to test): 3 data rows in the two-dword interleave of PDS.md
- * (ds0[n] at word (n >> 1) * 4 + (n & 1), DS1 as --ds1 says), then its code at +0x30:
- *   ds0: A.w0 A.w1 B.w0 B.w1 0 c       ds1: A.w2 m C.w0 C.w2 0x100 B.w2
- *   words 0-11 (--ds1=0; =1 swaps each DS1 pair): A.w0 A.w1 A.w2 m | B.w0 B.w1 C.w0 C.w2 |
- *   0 c 0x100 B.w2
- *   [douta: and ds1[0x31], ds0[4], ds1[0]           zero
+ * --pe3's pixel-event program (to test): 12 data words, then its code at +0x30. The reading
+ * every --pe3 run so far fits (sgx544-a31.md, "Fifth round"): a MOVS reads its src1 row r
+ * as data words 4r (lo) and 4r + 1 (hi), and src2 row 0 as words 3 (lo) and 2 (hi); an ALU
+ * reads S1 operand 2k as data word k (ds0[k], k < 8) and S2 operand 2k as data word 8 + k
+ * (ds1[k]). No ALU result is used for a word 0. Data words:
+ *    0 A.w0  1 A.w1  2 B.w2  3 A.w2 | 4 B.w0  5 B.w1  6 c  7 0 | 8 C.w0  9 C.w2  10 m  11 0x100
+ *   [douta: and ds1[0x31], ds0[7], ds1[0]           zero (word 7 & word 8)
  *           douta in0 (2: in1), ds1[0x31]           pa0
- *           (3: or ds1[0x32], ds0[4], ds1[4]; douta in0, ds1[0x31]; douta in1, ds1[0x32]: pa1)]
+ *           (3: or ds1[0x32], ds0[7], ds1[3]; douta in0, ds1[0x31]; douta in1, ds1[0x32])]
  *           bra.cc<cc0> [b23 inv0] LB
  *           bra.cc<cc1> [b23 inv1] LC
- *           doutu ds0[0], ds0[1], ds1[0]            A
+ *           doutu row 0 lo, row 0 hi, src2 row 0 lo  A: words 0, 1, 3
  *           halt
- *   LB:     or ds1[0x33], ds0[4], ds1[5]
- *           doutu ds0[2], ds0[3], ds1[0x33]         B
+ *   LB:     doutu row 1 lo, row 1 hi, src2 row 0 hi  B: words 4, 5, 2
  *           halt
- *   LC:     or ds0[0x30], ds0[4], ds1[2]            C.w0
- *           and ds1[0x30], in0, ds1[1]              (hi: ds1[1].hi, the word m << 16 | 0xffff)
- *           or ds0[0x31], ds0[5], ds1[0x30]         (in0 & m) | c
- *           or ds1[0x32], ds0[4], ds1[3]            C.w2
- *           doutu ds0[0x30], ds0[0x31], ds1[0x32]   C
+ *   LC:     and ds1[0x30], in0, ds1[2]              in0 & word 10 (hi: ds1[2].hi, m << 16 | 0xffff)
+ *           or ds1[0x31], ds0[6], ds1[0x30]         | word 6
+ *           doutu row 2 lo, src2 row 0x18 hi, row 2 hi   C: words 8, the result, 9
  *           halt
- *   (c2=1: and; or ds0[0x30], ds0[5], ds1[0x30]; doutu ds1[2], ds0[0x30], ds1[3]; halt)
- * Branch targets count from the first code word (PDS.md), plus tb.
+ *   (c2=1: C's word 1 is src2 row 0x18 lo; s1=f / s2=f: A's word 0 from one OR into ds0[0x30],
+ *   doutu row 0x18 lo, hi, src2 row 0 lo, as before)
+ * Branch targets count from the first code word (C).
  */
-/*
- * --ds1 (to test): where DS1 word n of the pixel-event program sits in its data. 1 (default):
- * a DS1 pair high word first, ds1[2k] at word 4k + 3, ds1[2k + 1] at 4k + 2, the reading that
- * fits every --pe3 result so far (sgx544-a31.md); 0: PDS.md's order, ds1[2k] at 4k + 2.
- */
-static int ds1_swap = 1;
-
-static uint32_t pe3_ds(int ds1, uint32_t n)
-{
-	return (n >> 1) * 4 + ds1 * 2 + ((n & 1) ^ (ds1 && ds1_swap));
-}
-
 static void pe3_program(void)
 {
 	uint32_t m[40] = {}, n = 12, k, lb, lc, use[3], alen;
 
 	for (k = 0; k < 3; k++)
 		use[k] = sgxtex_doutu(X.eot_use + 0x100 * k, pe3c.temps);
-	m[pe3_ds(0, 0)] = use[0];
-	m[pe3_ds(0, 1)] = pe3c.w1[0];
-	m[pe3_ds(0, 2)] = use[1];
-	m[pe3_ds(0, 3)] = pe3c.w1[1];
-	m[pe3_ds(0, 4)] = 0;
-	m[pe3_ds(0, 5)] = pe3c.c_task ? use[2] : pe3c.c;
-	m[pe3_ds(1, 0)] = pe3c.w2[0];
-	m[pe3_ds(1, 1)] = pe3c.hi ? pe3c.m << 16 | 0xffff : pe3c.m;
-	m[pe3_ds(1, 2)] = use[2];
-	m[pe3_ds(1, 3)] = pe3c.w2c;
-	m[pe3_ds(1, 4)] = 0x100;
-	m[pe3_ds(1, 5)] = pe3c.w2[1];
-	for (k = 0; k < 2; k++) {	/* w1a=task etc.: the path's own task word */
-		if (pe3c.w1_task[k])
-			m[pe3_ds(0, 2 * k + 1)] = use[k];
-		if (pe3c.w2_task[k])
-			m[k ? pe3_ds(1, 5) : pe3_ds(1, 0)] = use[k];
-	}
+	m[0] = use[0];
+	m[1] = pe3c.w1_task[0] ? use[0] : pe3c.w1[0];
+	m[2] = pe3c.w2_task[1] ? use[1] : pe3c.w2[1];
+	m[3] = pe3c.w2_task[0] ? use[0] : pe3c.w2[0];
+	m[4] = use[1];
+	m[5] = pe3c.w1_task[1] ? use[1] : pe3c.w1[1];
+	m[6] = pe3c.c_task ? use[2] : pe3c.c;
+	m[8] = use[2];
+	m[9] = pe3c.w2c;
+	m[10] = pe3c.hi ? pe3c.m << 16 | 0xffff : pe3c.m;
+	m[11] = 0x100;
 	for (k = 0; k < 12; k++)	/* fill=mask: A's task word in these data words */
 		if (pe3c.fill >> k & 1)
 			m[k] = use[0];
+	if (pe3c.raw_n) {		/* --pe-raw: the program as given */
+		for (k = 0; k < pe3c.raw_n && k < 40; k++)
+			m[k] = pe3c.raw_tok[k] ? use[pe3c.raw_tok[k] - 1] : pe3c.raw[k];
+		n = k;
+		goto out;
+	}
 	if (pe3c.douta) {	/* 1: in0 to pa0; 2: in1 to pa0; 3: in0 to pa0 and in1 to pa1 */
-		m[n++] = PE_ALU(0xc, 1, 2 * 4, 2 * 0, 0x71);
+		m[n++] = PE_ALU(0xc, 1, 2 * 7, 2 * 0, 0x71);
 		if (pe3c.douta == 3) {
-			m[n++] = PE_ALU(0xc, 0, 2 * 4, 2 * 4, 0x72);
+			m[n++] = PE_ALU(0xc, 0, 2 * 7, 2 * 3, 0x72);
 			m[n++] = PE_MOVS(0x20, 0x18, 0, 3, 0, 0, PE_DOUTA);
 			m[n++] = PE_MOVS(0x20, 0x19, 1, 2, 0, 0, PE_DOUTA);
 		} else {
@@ -725,7 +713,7 @@ static void pe3_program(void)
 	k = n - 12;
 	alen = pe3c.probe_s1 >= 0 || pe3c.probe_s2 >= 0 ? 4 : 2;
 	lb = k + 2 + alen + pe3c.tb;
-	lc = lb + 3;
+	lc = lb + 2;
 	m[n++] = pe3c.force == 'b' ? PE_ALWAYS(lb) : pe3c.force ? PE_NEVER(lb) :
 		 PE_BRA(pe3c.cc[0], pe3c.inv[0], lb);
 	m[n++] = pe3c.force == 'c' ? PE_ALWAYS(lc) : pe3c.force ? PE_NEVER(lc) :
@@ -739,21 +727,13 @@ static void pe3_program(void)
 		m[n++] = PE_MOVS(0, 0, 0, 1, 2, 0, PE_DOUTU);
 	}
 	m[n++] = PDS_HALT_WORD;
-	m[n++] = PE_ALU(0xc, 0, 2 * 4, 2 * 5, 0x73);
-	m[n++] = PE_MOVS(1, 0x19, 0, 1, 3, 0, PE_DOUTU);
+	m[n++] = PE_MOVS(1, 0, 0, 1, 3, 0, PE_DOUTU);
 	m[n++] = PDS_HALT_WORD;
-	if (pe3c.c2) {		/* C's word 0 and word 2 straight from data row 1 of DS1 */
-		m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 2 * 1 + !!pe3c.hi, 0x70);
-		m[n++] = PE_ALU(0xc, 0, 2 * 5, 2 * 0x30, 0x30);
-		m[n++] = PE_MOVS(0x18, 1, 2, 0, 3, 0, PE_DOUTU);
-	} else {		/* every word through the temporaries, as B's word 2 */
-		m[n++] = PE_ALU(0xc, 0, 2 * 4, 2 * 2, 0x30);
-		m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 2 * 1 + !!pe3c.hi, 0x70);
-		m[n++] = PE_ALU(0xc, 0, 2 * 5, 2 * 0x30, 0x31);
-		m[n++] = PE_ALU(0xc, 0, 2 * 4, 2 * 3, 0x72);
-		m[n++] = PE_MOVS(0x18, 0x19, 0, 1, 2, 0, PE_DOUTU);
-	}
+	m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 2 * 2 + !!pe3c.hi, 0x70);
+	m[n++] = PE_ALU(0xc, 0, 2 * 6, 2 * 0x30, 0x71);
+	m[n++] = PE_MOVS(2, 0x18, 0, pe3c.c2 ? 2 : 3, 1, 0, PE_DOUTU);
 	m[n++] = PDS_HALT_WORD;
+out:
 	put(event_at_0 ? &evb : &pdsc, X.pds_event, m, n);
 	printf("--pe3: pixel-event program at 0x%08x, tasks A B C at 0x%08x 0x%08x 0x%08x (words 0 %08x %08x %08x):",
 	       X.pds_event, X.eot_use, X.eot_use + 0x100, X.eot_use + 0x200, use[0], use[1], use[2]);
@@ -779,15 +759,12 @@ static void eot_place(void)
 		sgxtex_xctx_pixel_event(ev, X.eot_use, emit);
 	if (pe_in0) {
 		/*
-		 * 3 rows in the two-dword interleave, DS1 as --ds1 says (ds0[0] word 0, ds1[0] and
-		 * ds1[1] words 2-3, ds0[2] word 4), code at +0x30. (Until --pe3 showed it, c was at
-		 * word 2 and m at word 9.)
+		 * 12 data words, code at +0x30. The ALU reads ds0[k] as data word k and ds1[k] as
+		 * word 8 + k; the DOUTU's src2 row 0 lo (word 2) is data word 3 (sgx544-a31.md).
 		 */
-		uint32_t m[17] = { sgxtex_doutu(X.eot_use, 4) };
+		uint32_t m[17] = { sgxtex_doutu(X.eot_use, 4), 0, pe_in0_c };
 
-		m[pe3_ds(1, 1)] = pe_in0_m;
-		m[pe3_ds(0, 2)] = pe_in0_c;
-
+		m[9] = pe_in0_m;	/* ds1[1] */
 		if (ev_temps_set)	/* -i: the task's temporaries */
 			m[0] = (m[0] & 0x00ffffff) | ev_temps << 24;
 		/* ALU: op c, s (1 and, 0 or), src1 S1 (16-bit units), src2 S2, dst U (PDS.md) */
@@ -1599,7 +1576,7 @@ int main(int argc, char **argv)
 		{ "pe3", optional_argument, NULL, 0x100 },
 		{ "eot", required_argument, NULL, 0x101 },
 		{ "pix", optional_argument, NULL, 0x102 },
-		{ "ds1", required_argument, NULL, 0x103 },
+		{ "pe-raw", required_argument, NULL, 0x103 },
 		{ 0 },
 	};
 
@@ -1620,7 +1597,13 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			break;
-		case 0x103: ds1_swap = !!strtoul(optarg, NULL, 0); break;
+		case 0x103:	/* --pe-raw: hex words, or A, B, C for the tasks' words 0; implies --pe3 */
+			pe3 = 1;
+			for (char *t = strtok(optarg, ","); t && pe3c.raw_n < 40; t = strtok(NULL, ",")) {
+				pe3c.raw_tok[pe3c.raw_n] = *t == 'A' ? 1 : *t == 'B' ? 2 : *t == 'C' ? 3 : 0;
+				pe3c.raw[pe3c.raw_n++] = strtoul(t, NULL, 16);
+			}
+			break;
 		case 0x102: pix_mode = optarg ? (int)strtoul(optarg, NULL, 0) & 15 : 0; break;
 		case 'v': verbose = 1; break;
 		case 'T': src_heap = DRM_POWERVR_SGX_HEAP_TEXTURE; break;

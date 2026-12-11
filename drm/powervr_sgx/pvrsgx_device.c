@@ -758,9 +758,10 @@ void pvrsgx_hw_reset(struct pvrsgx_device *sdev)
 static unsigned int probe_list_page;
 module_param(probe_list_page, uint, 0444);
 MODULE_PARM_DESC(probe_list_page, "Bring-up: map scratch pages at probe_list_page_addr in these directories: b0 the idle one (list 0), b1 the firmware's (default 0: off)");
-static unsigned int probe_list_page_addr;
-module_param(probe_list_page_addr, uint, 0444);
-MODULE_PARM_DESC(probe_list_page_addr, "Bring-up: the device address probe_list_page maps (default 0)");
+static unsigned int probe_list_page_addr[PVRSGX_PROBE_LIST_ADDRS];
+static int probe_list_page_addr_n;
+module_param_array(probe_list_page_addr, uint, &probe_list_page_addr_n, 0444);
+MODULE_PARM_DESC(probe_list_page_addr, "Bring-up: the device addresses probe_list_page maps, up to 4, comma-separated (default 0)");
 static unsigned int probe_list_page_pages = 1;
 module_param(probe_list_page_pages, uint, 0444);
 MODULE_PARM_DESC(probe_list_page_pages, "Bring-up: how many pages probe_list_page maps, at most 1024 (default 1)");
@@ -773,16 +774,18 @@ static const char *const probe_list_name[] = { "idle", "firmware" };
 static void probe_list_map(struct pvrsgx_device *sdev)
 {
 	u32 bytes = clamp(probe_list_page_pages, 1U, 1024U) * PAGE_SIZE;
-	u32 addr = probe_list_page_addr & PAGE_MASK;
+	int naddr = max(probe_list_page_addr_n, 1);
 
-	for (int i = 0; i < ARRAY_SIZE(sdev->probe_list); i++) {
+	for (int k = 0; k < ARRAY_SIZE(sdev->probe_list); k++) {
+		int i = k / PVRSGX_PROBE_LIST_ADDRS, j = k % PVRSGX_PROBE_LIST_ADDRS;
 		struct pvrsgx_mmu *mmu = i ? sdev->kernel_mmu : pvrsgx_idle_mmu(sdev);
+		u32 addr = probe_list_page_addr[j] & PAGE_MASK;
 		struct pvrsgx_kmem *km;
 		u32 *p;
 
-		if (!(probe_list_page & BIT(i)))
+		if (!(probe_list_page & BIT(i)) || j >= naddr)
 			continue;
-		if (i && mmu == pvrsgx_idle_mmu(sdev) && sdev->probe_list[0]) {
+		if (i && mmu == pvrsgx_idle_mmu(sdev) && probe_list_page & BIT(0)) {
 			drm_warn(&sdev->base, "probe_list_page: the idle directory is the firmware's\n");
 			continue;
 		}
@@ -805,7 +808,7 @@ static void probe_list_map(struct pvrsgx_device *sdev)
 			p[w] = probe_list_page_fill;
 		/* The pattern is in memory before the GPU can read it. */
 		wmb();
-		sdev->probe_list[i] = km;
+		sdev->probe_list[k] = km;
 		drm_warn(&sdev->base, "probe_list_page: 0x%08x +0x%x mapped in the %s directory, filled with 0x%08x\n",
 			 addr, bytes, probe_list_name[i], probe_list_page_fill);
 	}
@@ -814,8 +817,9 @@ static void probe_list_map(struct pvrsgx_device *sdev)
 /* Before the directories go: what the GPU changed in the scratch pages, then the pages. */
 static void probe_list_unmap(struct pvrsgx_device *sdev)
 {
-	for (int i = 0; i < ARRAY_SIZE(sdev->probe_list); i++) {
-		struct pvrsgx_kmem *km = sdev->probe_list[i];
+	for (int k = 0; k < ARRAY_SIZE(sdev->probe_list); k++) {
+		struct pvrsgx_kmem *km = sdev->probe_list[k];
+		int i = k / PVRSGX_PROBE_LIST_ADDRS;
 		u32 changed = 0, first = 0;
 		u32 *p;
 
@@ -828,14 +832,17 @@ static void probe_list_unmap(struct pvrsgx_device *sdev)
 			if (!changed++)
 				first = w;
 		}
+		/* The page tables have no accessed bit: a read leaves no trace here. */
 		if (changed)
-			drm_info(&sdev->base, "probe_list_page (%s): %u words changed, the first at 0x%08x: 0x%08x\n",
-				 probe_list_name[i], changed, km->dev_addr + first * 4, p[first]);
+			drm_info(&sdev->base, "probe_list_page (%s, 0x%08x): %u words changed, the first at 0x%08x: 0x%08x\n",
+				 probe_list_name[i], km->dev_addr, changed, km->dev_addr + first * 4,
+				 p[first]);
 		else
-			drm_info(&sdev->base, "probe_list_page (%s): no word changed\n", probe_list_name[i]);
+			drm_info(&sdev->base, "probe_list_page (%s, 0x%08x): no word changed\n",
+				 probe_list_name[i], km->dev_addr);
 		pvrsgx_kmem_free(sdev, km);
 		kfree(km);
-		sdev->probe_list[i] = NULL;
+		sdev->probe_list[k] = NULL;
 	}
 }
 

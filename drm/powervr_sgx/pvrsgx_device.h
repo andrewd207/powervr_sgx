@@ -65,6 +65,9 @@ struct pvrsgx_kmem {
 	void *cpu;
 };
 
+/* probe_list_page: at most this many addresses. */
+#define PVRSGX_PROBE_LIST_ADDRS	4
+
 /* Firmware-visible buffers, in allocation order. */
 enum pvrsgx_fw_buf {
 	PVRSGX_FW_CCB,		/* kernel CCB: 256 commands */
@@ -209,8 +212,11 @@ struct pvrsgx_device {
 	struct pvrsgx_mmu *reset_mmu;
 	/** @reset_page: The page every address of @reset_mmu maps. */
 	struct page *reset_page;
-	/** @probe_list: Bring-up scratch pages in the idle and firmware directories (probe_list_page). */
-	struct pvrsgx_kmem *probe_list[2];
+	/**
+	 * @probe_list: Bring-up scratch pages (probe_list_page): the idle directory's,
+	 * then the firmware's, PVRSGX_PROBE_LIST_ADDRS addresses each.
+	 */
+	struct pvrsgx_kmem *probe_list[2 * PVRSGX_PROBE_LIST_ADDRS];
 
 	/** @fw: The microkernel and its buffers. */
 	struct pvrsgx_fw fw;

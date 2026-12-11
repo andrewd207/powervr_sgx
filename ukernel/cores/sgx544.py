@@ -122,6 +122,14 @@ EVENT_EMIT = True
 # (0x900 is what ran; their meaning is U); bit 23 changed nothing seen (C).
 EMIT_CTRL = 0x00800900
 
+# No USSE2 word is known for savl/setl; k_ta's call to do_ta doesn't need them
+# (k_ta is never inside a call), so they are left out here.
+SAVE_LINK = False
+
+# Every task end gets 00000000 fa440700 before nop [end] (usse2.py; the fact
+# sheet, "One event task per reset without fa440700"), and every ldr loads the
+# pair r14/r15, then wdf, then a copy (usse2.py; usse2-isa.md, ldr (immediate)).
+
 # ---- TA, 3D, DPM and transfers: U, the SGX545's (stages 6 and 7) ------------
 CR_TA_KICK = _sgx545.CR_TA_KICK
 CR_3D_KICK = _sgx545.CR_3D_KICK

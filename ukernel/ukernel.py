@@ -732,9 +732,14 @@ def build(a):
     a.i("test.and.ne p0, r2, r2")               # TA already in flight -> defer
     a.i("(p0) ba k_ta_defer")
     a.i("mov r16, r8 [mask=1]")                 # context
-    a.i("savl r23")
+    # k_ta is reached by branches only, never inside a call, so the link holds
+    # nothing to keep across this one; a core without the save and restore
+    # forms (SAVE_LINK False, the SGX544) leaves them out.
+    if SAVE_LINK:
+        a.i("savl r23")
     a.i("ba do_ta [link]")
-    a.i("setl r23")
+    if SAVE_LINK:
+        a.i("setl r23")
     a.i("ba kick_adv")
     a.label("k_ta_defer")
     if DEBUG_SENTINEL:

@@ -283,6 +283,8 @@ INIT_SKIP_CB_ZERO = False
 # The event program starts the event entry itself, which does all the work in
 # that one task (no emit; the SGX544 splits it, cores/sgx544.py).
 EVENT_EMIT = False
+# k_ta saves and restores the link register around its call to do_ta.
+SAVE_LINK = True
 
 # ---- register-programming tables (reg byte-offset, base word index) --------
 # base = pb (PB descriptor); docs/UKERNEL.md §6 "parameter-buffer setup"

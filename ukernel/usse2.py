@@ -13,17 +13,30 @@ What the layer does with each form:
 
   kept       the text assembles through sgx2-asm as it is: limm, the bitwise
              classes, imae and ima16, test, ld/st (every one carries [moe],
-             so the address is base + 4*i), wdf, lapc, br, emit (the one
-             word the docs give), fa440700 (one word, meaning unknown). Of these the hardware has run nop [end],
+             so the address is base + 4*i), wdf, lapc, br, str (immediate
+             index), emit (the one word the docs give), fa440700 (one word,
+             meaning unknown). Of these the hardware has run nop [end],
              br, limm, and/or with immediates, imae as an add, ld/st with
-             [moe] and emit; the rest are corpus forms.
+             [moe], ldr/str, emit and fa440700; the rest are corpus forms.
   rewritten  ba LABEL      -> br LABEL: br is relative and sign-extended from
                               bit 19 (hardware); ba has no USSE2 word.
+             ldr rD, #i    -> ldr r14, #i; wdf; or rD, r14, #0: ldr's
+                              destination field counts register pairs, and
+                              whether it writes the odd half too is unknown,
+                              so every load goes to the pair r14/r15, which
+                              the handlers never use (checked), and is
+                              waited for before the copy (usse2-isa.md,
+                              "Settled on the hardware", ldr (immediate)).
+             nop [end]     -> fa440700; nop [end]: without that word before a
+                              task's end the core starts no further event
+                              task until a reset (sgx544-a31.md, "One event
+                              task per reset without fa440700"). Not doubled
+                              where the program has it already.
              mov d, s [mask=1] -> or d, s, #0: class 0x05 is re-encoded on
                               USSE2, and or #0 is the compiler's own move.
   dropped    phas.i        no USSE2 form. The EDM programs that ran on the
                               SGX544 had no phase instruction.
-  gaps       ldr, str, idf, setl, savl: no USSE2 form is known. translate()
+  gaps       idf, setl, savl: no USSE2 form is known. translate()
              refuses them (Gap) unless the build names them in UK_USSE2_GUESS;
              then each is encoded as the SGX545 encodes it (sgx-asm), on the
              guess that the special class kept those words as it kept nop,
@@ -37,10 +50,6 @@ import re
 # The forms no USSE2 encoding is known for: what the SGX545 word would be and
 # why that is only a guess. The keys are what UK_USSE2_GUESS takes.
 GAPS = {
-    "ldr": "core register read (SGX545: other group op 6, h19 clear). Not in "
-           "usse2-isa.md; untested on the SGX544",
-    "str": "core register write (SGX545: other group op 6, h19 set). Not in "
-           "usse2-isa.md; untested on the SGX544",
     "idf": "data fence (SGX545: other group op 0). The fact sheet ran the path-0 "
            "word after stores (all ten landed; path 1 takes a store's place); "
            "what it waits for is unknown",
@@ -54,6 +63,9 @@ GAPS = {
 DROPPABLE = {"idf"}
 
 _PRED = re.compile(r"^(\(!?p\d\)\s*)?")
+
+# The pair every ldr loads into (ldr's field counts pairs); the handlers must not use it.
+LDR_PAIR = 14
 
 
 class Gap(Exception):
@@ -100,6 +112,9 @@ def translate(lines, guesses):
     out, missing, used = [], {}, {}
     where = "(start)"
     for kind, val in lines:
+        if kind == "i" and re.search(rf"\br({LDR_PAIR}|{LDR_PAIR + 1})\b", val):
+            raise ValueError(f"usse2: r{LDR_PAIR}/r{LDR_PAIR + 1} are the ldr pair: {val!r}")
+    for kind, val in lines:
         if kind == "label":
             if not val.startswith("_"):
                 where = val
@@ -113,6 +128,20 @@ def translate(lines, guesses):
         body = text[len(pred):]
         m = mnemonic(text)
         if m == "phas":
+            continue
+        if m == "ldr":
+            mm = re.match(r"ldr\s+r(\d+),\s*#(\d+)$", body)
+            if pred or not mm:
+                raise ValueError(f"usse2: no USSE2 form for this ldr: {text!r}")
+            out.append(("i", f"ldr r{LDR_PAIR}, #{mm.group(2)}"))
+            out.append(("i", "wdf"))
+            if int(mm.group(1)) != LDR_PAIR:
+                out.append(("i", f"or r{mm.group(1)}, r{LDR_PAIR}, #0"))
+            continue
+        if m == "nop" and re.search(r"\bend\b", body):
+            if not (out and out[-1] == ("i", "fa440700")):
+                out.append(("i", "fa440700"))
+            out.append(("i", text))
             continue
         if m == "ba":
             if not re.match(r"ba\s+[A-Za-z_]\w*\s*(\[.*\])?$", body):

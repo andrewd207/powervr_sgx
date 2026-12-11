@@ -98,13 +98,30 @@ task"). So the open microkernel's SGX544 image (`EVENT_EMIT` in
 | task | started by | does |
 |---|---|---|
 | event | the event PDS program (a bare `DOUTU` to image offset 0) | `limm r0, #0x00800900`; `limm r2` with the emitted program's address >> 4 (patch value 7); `limm r4, #0`; `emit`; `00000000 fa440700`; `nop [end]`. No memory operation and no core register access. Without `fa440700` the emitted task never starts; what it does is unknown |
-| worker | the emitted PDS program | the event entry of the other cores, unchanged: the control-block base, the init check, the dispatch and every handler |
+| worker | the emitted PDS program | the event entry of the other cores: the control-block base, the init check, the dispatch and every handler, with the changes below |
 
 The emitted program is four data words `DOUTU0 DOUTU1 0 0`, then `DOUTU`
 (0x07000185) and halt (0xaf000000), 16-byte aligned. DOUTU0 is the worker's
 offset in 8-byte instructions from code base 15's window << 4 | 0xf, DOUTU1 is 1.
 The driver writes it beside the event program and patches its address
 (section 4a, entry program 5 and patch value 7).
+
+What else differs on the SGX544 (sgx544-a31.md, "One event task per reset
+without fa440700"; usse2-isa.md, "Settled on the hardware"):
+
+- Every task end is `00000000 fa440700`, `nop [end]`: a task that ends without
+  that word leaves the core starting no further event task until a reset.
+- The host doorbell is `EVENT_KICK2` (0x0ac0) in core 0's bank: `EVENT_KICK`
+  starts nothing on this core. Like `EVENT_KICK` it sets no `EVENT_STATUS`
+  bit, so the worker finds the command as the other cores do, by the kernel
+  CCB's write offset differing from its read offset; with no status bit and
+  an empty CCB it ends at `kick_end` (with `fa440700`).
+- `ldr`'s destination field counts register pairs, so every `ldr rD, #i`
+  becomes `ldr r14, #i`, `wdf`, `or rD, r14, #0`; the handlers leave r14 and
+  r15 alone.
+- k_ta's call to do_ta has no `savl`/`setl` around it: k_ta is reached by
+  branches only, so the link holds nothing to keep, and no USSE2 word is
+  known for either.
 
 Open: whether an event that fires, or stays pending, while a worker runs starts
 another event task and so a second worker (the event bits are acknowledged by
@@ -273,7 +290,8 @@ The host rings the doorbell for each command:
 `EUR_CR_EVENT_KICK2` (0xae8) takes its place for CCB commands only on core
 revision 100 (`FIX_HW_BRN_26620`) with a system cache. The init kick in
 `SGXInitialise` uses KICK2, because SGX545 has
-`SGX_FEATURE_MULTI_EVENT_KICK`.
+`SGX_FEATURE_MULTI_EVENT_KICK`. On the SGX544 `EVENT_KICK2` (0x0ac0, core 0's
+bank) is the CCB doorbell as well (section 1, "The SGX544").
 
 `ui32CacheControl` bits (`SGXMKIF_CC_*`): INVAL_BIF_PT 0x1, INVAL_BIF_PD 0x2,
 INVAL_BIF_SL 0x4, INVAL_DATA 0x8. The host ORs in what it owes since its

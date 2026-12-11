@@ -120,18 +120,22 @@ its control word clear has no such limit (`docs/porting/cores/sgx544-a31.md`,
 "Ten memory operations per event task"). So `event` makes none: `limm r0,
 #0x00800900`, `limm r2` with the emitted PDS program's address >> 4 (the
 `emitpds` patch site), `limm r4, #0`, `emit`, `00000000 fa440700` (without it the emitted task never
-starts; what it does is unknown), `nop [end]`. The loader writes
+starts; what it does is unknown), `nop [end]`. Every other task end gets
+`fa440700` before its `nop [end]` too (without it the core starts no further
+event task until a reset). The loader writes
 that PDS program (data `DOUTU0 DOUTU1 0 0`, code `07000185 af000000`, 16-byte
 aligned; DOUTU0 = the `worker` entry in 8-byte instructions << 4 | 0xf,
 DOUTU1 = 1), and `worker` is the SGX545's event entry, unchanged.
 
 `usse2.py` keeps what `sgx2.xml` encodes (`docs/porting/cores/usse2-isa.md`;
-`emit` and `fa440700` included), rewrites `ba LABEL` to the relative `br` and `mov d, s` to `or d, s, #0`, drops
-`phas.i`, and refuses the forms no USSE2 word is known for: `ldr`, `str`,
-`idf`, `setl`, `savl`. A build that should have them anyway names them:
+`emit`, `fa440700`, `ldr` and `str` included), rewrites `ba LABEL` to the relative
+`br`, `mov d, s` to `or d, s, #0` and `ldr rD, #i` to `ldr r14, #i; wdf; or rD, r14, #0`
+(`ldr`'s field counts register pairs), drops `phas.i`, and refuses the forms
+no USSE2 word is known for: `idf`, `setl`, `savl`. The SGX544 build leaves
+`setl`/`savl` out (`SAVE_LINK`), so only `idf` remains, and a build names it:
 
-    SGX_ASM=DIR/sgx-asm UK_USSE2_GUESS=all python3 ukernel/build.py sgx544 out.bin out.json
-    UK_USSE2_GUESS=ldr,str,setl,savl,idf=drop ...     # idf left out, wdf alone
+    SGX_ASM=DIR/sgx-asm UK_USSE2_GUESS=idf python3 ukernel/build.py sgx544 out.bin out.json
+    UK_USSE2_GUESS=idf=drop ...     # idf left out, wdf alone
 
 A guessed form is encoded as the SGX545 encodes it (`sgx-asm`), and the
 manifest lists each with its use count (`guesses`): such an image is for

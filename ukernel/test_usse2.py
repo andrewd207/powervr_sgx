@@ -25,6 +25,7 @@ sgx2-asm. Checks:
   - idf=drop builds and leaves no idf word.
 """
 import json
+import re
 import os
 import struct
 import subprocess
@@ -69,8 +70,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         p, _, _ = build(tmp, None)
         named = {f for f in usse2.GAPS if f"\n  {f}:" in p.stderr}
-        check(p.returncode != 0 and named == set(usse2.GAPS),
-              f"no guesses: the build stops on {', '.join(sorted(named)) or 'nothing'}")
+        check(p.returncode != 0 and named == {"idf"},
+              f"no guesses: the build stops on {', '.join(sorted(named)) or 'nothing'} (idf only)")
 
         p, b, j = build(tmp, "all")
         check(p.returncode == 0, "every gap guessed: the image builds")
@@ -113,6 +114,19 @@ def main():
         check(text[off].startswith("limm r17") and (lo & 0x1fffff) == 0xdbeef
               and not (hi & 0x0003f1f0), "ctlblk patch site: limm r17, #0xdbeef")
 
+        # every ldr loads the pair r14/r15 and is waited for; every task end
+        # has fa440700 before it
+        lds = [i for i, t in enumerate(text) if t.startswith("ldr ")]
+        check(lds and all(text[i].startswith("ldr r14, #") and text[i + 1] == "wdf" for i in lds),
+              f"{len(lds)} ldr, each into r14 and followed by wdf")
+        strs = [i for i, t in enumerate(text) if t.startswith("str ")]
+        check(len(strs) > 0 and all((w[i][1] >> 16) == 0xfe29 for i in strs), f"{len(strs)} str")
+        check(all(text[i - 1] == "fa440700" for i in nop_end),
+              f"every task end ({len(nop_end)}) has fa440700 before it")
+        check(not any(re.search(r"\br1[45]\b", t) for t in text if not t.startswith(("ldr r14", "or "))
+                      ) and all(not re.search(r"\br15\b", t) for t in text),
+              "r14/r15 only in the ldr rewrites")
+
         # EVENT_EMIT: the event task is six words with no memory operation and
         # no core register access, fa440700 before nop [end]; emitpds is r2's limm
         ev, wk = man["entries"]["event"] // 8, man["entries"]["worker"] // 8
@@ -127,7 +141,7 @@ def main():
               "fa440700, nop [end]")
         check(man["patches"]["ctlblk"] // 8 == wk, "the worker starts with the ctlblk limm")
 
-        p, b, j = build(tmp, "ldr,str,setl,savl,idf=drop")
+        p, b, j = build(tmp, "idf=drop")
         w2 = words(b) if p.returncode == 0 else []
         idf = [x for x in w2 if x == (0, 0xf8200000)]
         check(p.returncode == 0 and not idf and len(w2) == len(w) - man["guesses"]["idf"]["uses"],

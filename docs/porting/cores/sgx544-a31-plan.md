@@ -322,6 +322,15 @@ first pass is [usse2-isa.md](usse2-isa.md): the stock compiler run on the PC
   stores reach the EDM-protected firmware data pages (stage 4 stored to an unprotected
   page), whether the SGX545's `ldr`/`str` words reach the core registers, and whether an
   event pending while a worker runs starts a second one.
+- Status 2026-12-11, second run: the microkernel started (init status 1) but took no host
+  command: no task ended with `fa440700` apart from the event task, so after the first
+  worker the core started no further event task, and `EVENT_KICK` starts nothing on this
+  core ([sgx544-a31.md](sgx544-a31.md), "One event task per reset without fa440700"). Now
+  every task end has `fa440700`, the CCB doorbell is `EVENT_KICK2` in core 0's bank
+  (`host_kick2`), and `ldr`/`str` are the settled words ([usse2-isa.md](usse2-isa.md)), with
+  every `ldr` going through the pair r14/r15. `savl`/`setl` are left out (k_ta's call needs
+  no link save); the image still guesses `idf` (`UK_USSE2_GUESS=idf`, the SGX545's word,
+  53 uses; `idf=drop` builds too).
 
 ### Stage 6 (T): first output, 3D only
 

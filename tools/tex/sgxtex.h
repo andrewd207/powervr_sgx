@@ -270,6 +270,17 @@ struct sgxtex_core {
 	 */
 	int bg_pds_full;
 	uint32_t bg_rows_shift;
+	/*
+	 * Bring-up (SGX544), values to test, each off at 0: bg_rows_set puts
+	 * bg_rows[0] (word 0, the secondary) and bg_rows[1] (word 2, the
+	 * primary) at bg_rows_shift instead of the programs' data rows; bg_pctl
+	 * replaces the block's word 1 (pixel control); bg_object makes the
+	 * background an object, in the SGX530's form.
+	 */
+	int bg_rows_set;
+	uint32_t bg_rows[2];
+	uint32_t bg_pctl;
+	int bg_object;
 };
 void sgxtex_set_core(const struct sgxtex_core *c);
 

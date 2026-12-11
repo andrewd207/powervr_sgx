@@ -60,10 +60,28 @@
  *   -M w0,w1,w2,w3[,ctl]   the end of tile DMAs these into pa0-pa3 (ctl default 0x80000003)
  *   -l n       tiles 2^n pixels wide (the SGX544's default 4; its width is open)
  *   -N         (USSE2) programs end with `nop [end]` alone, not `fa440700; nop [end]`
- *   -r n       (SGX544) the background block's PDS words carry their data rows at bit n
- *              (default none: only the program's device address >> 4)
+ *   -r n[,sec,pri]   (SGX544) the background block's PDS words carry their data rows at bit n
+ *              (default none: only the program's device address >> 4); with sec and pri,
+ *              those values at bit n in word 0 (the secondary) and word 2 (the primary)
  *   -s addr    (USSE2) the clear task first stores 0x600dc0de at addr, before its loop; 0: a
  *              page of the test's own, read back and printed after every clear
+ *   -b name[=v],...   (SGX544) transfer forms to test, each off by default; "all" is every one
+ *              below; v replaces a candidate's value where it has one:
+ *     pctl[=v]   the background block's word 1 (pixel control) is v (0x0801e000)
+ *     rows28     as -r 28,0,1: rows field at bit 28, 0 in the secondary's word, 1 in the primary's
+ *     obj        the background as an object, the SGX530's form (sgxtex bg_object)
+ *     doutu      DOUTU word 1: 0xa in the primary program (unless -1), 0x2 in the secondary
+ *     pri[=v]    the primary program as 12 data words, then its code at +0x30: word 0 DOUTU
+ *                word 0, 1 DOUTU word 1 (0xa unless -1), 4 v (0x0000f800), 6 the destination's
+ *                address, 7 the 3D request base, 8 0x000e0e00, 9 0xcc03f03f
+ *     sec        the secondary program as DOUTU word 0, 0x2, 0, 0, then its code at +0x10
+ *     rows3      the pixel-event program's data as 3 rows (transfer word 10), code at +0x30
+ *     tile32     tiles counted as 32x32 (last tile 0x00010001 for 64x64) unless -R
+ *              The transfer words the client doesn't send (11, 43, 44) are the driver's
+ *              probe_xfer (tools/first-output/sgx544_xfer_candidates.sh); -b prints them.
+ *   -f i=v,... (SGX544) word i of the primary PDS program in memory (after its layout) is v
+ *   -d i=v,... (SGX544) the same for the secondary program (i < 16)
+ *   -m i=v,... word i (< 24) of the background block is v
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -324,6 +342,37 @@ static int tile_log2_set, no_end_word;
 static int clear_s;
 /* -r (SGX544): the background PDS words' row field; -s: the clear's probe store */
 static uint32_t bg_rows_shift;
+static int bg_rows_set;
+static uint32_t bg_rows[2];
+/*
+ * -b (SGX544, bring-up): transfer forms to test, none settled. CAND_* bits, and the values
+ * that pctl and pri take.
+ */
+enum {
+	CAND_PCTL = 1 << 0,
+	CAND_ROWS28 = 1 << 1,
+	CAND_OBJ = 1 << 2,
+	CAND_DOUTU = 1 << 3,
+	CAND_PRI = 1 << 4,
+	CAND_SEC = 1 << 5,
+	CAND_ROWS3 = 1 << 6,
+	CAND_TILE32 = 1 << 7,
+};
+static const char *const cand_names[] = { "pctl", "rows28", "obj", "doutu", "pri", "sec", "rows3", "tile32" };
+static uint32_t cand;
+static uint32_t cand_pctl = 0x0801e000, cand_pri_w4 = 0x0000f800;
+/* -1 given: the clear's DOUTU word 1 as given, whatever -b says */
+static int clear_w1_set;
+/* the secondary program's DOUTU word 1 (sgxtex: 4) */
+static int sec_w1_set;
+static uint32_t sec_w1;
+/* -f, -d, -m: words poked into the primary and secondary PDS programs and the background block */
+#define MAX_POKES 32
+struct poke {
+	uint32_t i, v;
+};
+static struct poke pri_poke[MAX_POKES], sec_poke[MAX_POKES], bg_poke[MAX_POKES];
+static int n_pri_poke, n_sec_poke, n_bg_poke;
 static int probe_set;
 static uint32_t probe_addr;
 static struct buf probeb;
@@ -368,6 +417,14 @@ static void eot_place(void)
 		ev[1] = event_w1;
 		ev[4 * SGXTEX_EVENT_ROWS] = 0x07000305;
 		ev[4 * SGXTEX_EVENT_ROWS + 1] = 0xaf000000;
+		if (cand & CAND_ROWS3) {	/* -b rows3, to test: 12 data words (word 8, ds1[0], 0), code at +0x30 */
+			uint32_t m[14] = { ev[0], ev[1] };
+
+			m[12] = 0x07000305;
+			m[13] = 0xaf000000;
+			put(event_at_0 ? &evb : &pdsc, X.pds_event, m, 14);
+			return;
+		}
 		put_pds(event_at_0 ? &evb : &pdsc, X.pds_event, ev, SGXTEX_EVENT_ROWS, 2);
 		return;
 	}
@@ -380,6 +437,75 @@ static void eot_place(void)
 	}
 	put_pds(event_at_0 ? &evb : &pdsc, X.pds_event, ev, SGXTEX_EVENT_ROWS,
 		SGXTEX_EVENT_WORDS - 4 * SGXTEX_EVENT_ROWS);
+}
+
+static void print_words(const uint32_t *w, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++)
+		printf(" %08x", w[i]);
+	printf("\n");
+}
+
+/*
+ * The secondary program into client memory: as sgxtex lays it out, or with -b sec
+ * (to test) DOUTU word 0, word 1, 0, 0 and the code at +0x10; then -d's words.
+ * It has 0x40 bytes before the pixel-event program.
+ */
+static void secondary(const uint32_t *sec)
+{
+	uint32_t m[16] = {}, n;
+
+	if (cand & CAND_SEC) {
+		m[0] = sec[0];
+		m[1] = sec[1];
+		m[4] = sec[4];	/* DOUTU; HALT */
+		m[5] = sec[5];
+		n = 6;
+	} else {
+		n = sgxtex_pds_layout(m, sec, 1, 2) * 4 + 2;
+	}
+	for (int i = 0; i < n_sec_poke; i++) {
+		m[sec_poke[i].i] = sec_poke[i].v;
+		n = sec_poke[i].i + 1 > n ? sec_poke[i].i + 1 : n;
+	}
+	put(&pdsc, X.pds_secondary, m, n);
+	if (cand || n_sec_poke) {
+		printf("secondary PDS at 0x%08x:", X.pds_secondary);
+		print_words(m, n);
+	}
+}
+
+/*
+ * The background pixel program into client memory: as sgxtex lays it out, or with
+ * -b pri (to test) as 12 data words with the code at +0x30; then -f's words.
+ */
+static void primary(const struct sgxtex_blit *b, const struct sgxtex_surface *dst)
+{
+	uint32_t m[32] = {}, n;
+
+	if (cand & CAND_PRI) {
+		m[0] = b->pds[0];			/* DOUTU word 0 */
+		m[1] = clear_w1_set ? clear_w1 : 0xa;	/* DOUTU word 1 */
+		m[4] = cand_pri_w4;
+		m[6] = dst->addr;			/* a buffer's address */
+		m[7] = X.bg & 0xfff00000u;		/* the 3D request base (transfer word 6) */
+		m[8] = 0x000e0e00;
+		m[9] = 0xcc03f03f;
+		m[12] = 0x07000305;			/* DOUTU; HALT */
+		m[13] = 0xaf000000;
+		n = 14;
+	} else {
+		n = sgxtex_pds_layout(m, b->pds, 3, 4) * 4 + 4;
+	}
+	for (int i = 0; i < n_pri_poke; i++) {
+		m[pri_poke[i].i] = pri_poke[i].v;
+		n = pri_poke[i].i + 1 > n ? pri_poke[i].i + 1 : n;
+	}
+	put(&pdsp, X.pds_primary, m, n);
+	if (cand || n_pri_poke) {
+		printf("primary PDS at 0x%08x:", X.pds_primary);
+		print_words(m, n);
+	}
 }
 
 static void programs(void)
@@ -450,7 +576,9 @@ static void programs(void)
 	upload(&usse, usse.va, 0x200);
 	eot_next = 0x200;
 	sgxtex_xctx_secondary(sec, nop);
-	put_pds(&pdsc, X.pds_secondary, sec, 1, 2);
+	if (sec_w1_set)
+		sec[1] = sec_w1;	/* ds0[1], DOUTU word 1 */
+	secondary(sec);
 }
 
 /*
@@ -496,7 +624,9 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	}
 	if (tex_douti_set && !clr)
 		b.pds[3] = tex_douti;
-	put_pds(&pdsp, X.pds_primary, b.pds, 3, 4);
+	primary(&b, dst);
+	for (int i = 0; i < n_bg_poke; i++)
+		b.bg[bg_poke[i].i] = bg_poke[i].v;
 	if (obj_words) {
 		uint32_t op[SGXTEX_BLIT_PDS_WORDS];
 
@@ -572,6 +702,10 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	}
 	if (verbose)
 		printf("background block at 0x%08x\n", X.bg);
+	if (cand || n_bg_poke) {
+		printf("background block:");
+		print_words(b.bg, SGXTEX_BLIT_BG_WORDS);
+	}
 	if (pbe_set[0] | pbe_set[1] | pbe_set[2] | pbe_set[3] | pbe_set[4]) {
 		struct sgxpbe p;
 		int tw = dst->layout == SGXTEX_LAYOUT_TWIDDLED;
@@ -642,6 +776,12 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	t.first_tile_y = b.cmd[12] & 0xffff;
 	t.last_tile_x = b.cmd[13] >> 16;
 	t.last_tile_y = b.cmd[13] & 0xffff;
+	if (cand & CAND_ROWS3)		/* -b rows3, to test */
+		t.pixel_event_pds_rows = 3;
+	if (cand & CAND_TILE32) {	/* -b tile32, to test: 32x32 tiles */
+		t.last_tile_x = (dst->w + 31) / 32 - 1;
+		t.last_tile_y = (dst->h + 31) / 32 - 1;
+	}
 	if (tile_range[0] >= 0) {
 		t.first_tile_x = tile_range[0];
 		t.first_tile_y = tile_range[1];
@@ -812,6 +952,11 @@ static void set_core(const struct drm_powervr_sgx_heap *use)
 		/* full addresses, no rows (C, docs/porting/cores/sgx544-a31.md "First transfers") */
 		c.bg_pds_full = 1;
 		c.bg_rows_shift = bg_rows_shift;
+		/* -r n,sec,pri and -b: forms to test */
+		c.bg_rows_set = bg_rows_set;
+		memcpy(c.bg_rows, bg_rows, sizeof(bg_rows));
+		c.bg_pctl = cand & CAND_PCTL ? cand_pctl : 0;
+		c.bg_object = !!(cand & CAND_OBJ);
 	}
 	if (tile_log2_set)
 		c.tile_w_log2 = tile_log2;
@@ -828,6 +973,50 @@ static void set_core(const struct drm_powervr_sgx_heap *use)
 				 "");
 	core_cfg = c;
 	sgxtex_set_core(&c);
+}
+
+/* i=v,... into p (i below limit); 0, or -1 for a malformed list */
+static int parse_pokes(char *arg, struct poke *p, int *n, uint32_t limit)
+{
+	for (char *t = strtok(arg, ","); t; t = strtok(NULL, ",")) {
+		char *eq;
+		uint32_t i = strtoul(t, &eq, 0);
+
+		if (*eq != '=' || i >= limit || *n >= MAX_POKES)
+			return -1;
+		p[*n].i = i;
+		p[(*n)++].v = strtoul(eq + 1, NULL, 0);
+	}
+	return 0;
+}
+
+/* -b name[=v],...: the CAND_* bits; 0, or -1 for a name not known */
+static int parse_cand(char *arg)
+{
+	for (char *t = strtok(arg, ","); t; t = strtok(NULL, ",")) {
+		char *eq = strchr(t, '=');
+		unsigned int k;
+
+		if (eq)
+			*eq++ = 0;
+		if (!strcmp(t, "all")) {
+			cand |= (1u << (sizeof(cand_names) / sizeof(cand_names[0]))) - 1;
+			continue;
+		}
+		for (k = 0; k < sizeof(cand_names) / sizeof(cand_names[0]); k++)
+			if (!strcmp(t, cand_names[k]))
+				break;
+		if (k == sizeof(cand_names) / sizeof(cand_names[0]))
+			return -1;
+		cand |= 1u << k;
+		if (eq && (1u << k) == CAND_PCTL)
+			cand_pctl = strtoul(eq, NULL, 0);
+		else if (eq && (1u << k) == CAND_PRI)
+			cand_pri_w4 = strtoul(eq, NULL, 0);
+		else if (eq)
+			return -1;
+	}
+	return 0;
 }
 
 /* The powervr_sgx render node, found by driver name: a rebind can give it a new minor. */
@@ -877,9 +1066,10 @@ int main(int argc, char **argv)
 	unsigned rounds = 1;
 	int opt, e, bad = 0, two = 0, clear_only = 0, copy_only = 0;
 	uint32_t pad = 0;
+	int r_given = 0;
 
 	static const char *opts =
-		"vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:";
+		"vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:b:f:d:m:";
 
 	while ((opt = getopt(argc, argv, opts)) != -1) {
 		switch (opt) {
@@ -911,7 +1101,7 @@ int main(int argc, char **argv)
 			break;
 		case 'a': clear_bo_off = (uint32_t)strtoul(optarg, NULL, 0) & 0xff8; break;
 		case 'A': clear_off = (uint32_t)strtoul(optarg, NULL, 0) & 0x1f8; break;
-		case '1': clear_w1 = (uint32_t)strtoul(optarg, NULL, 0); break;
+		case '1': clear_w1 = (uint32_t)strtoul(optarg, NULL, 0); clear_w1_set = 1; break;
 		case 'W': clear_w2 = (uint32_t)strtoul(optarg, NULL, 0); break;
 		case 'O': clear_w0_or = (uint32_t)strtoul(optarg, NULL, 0); break;
 		case 'V':
@@ -961,7 +1151,37 @@ int main(int argc, char **argv)
 		case 'D': dump_nonzero = 1; break;
 		case 'l': tile_log2 = strtoul(optarg, NULL, 0) & 7; tile_log2_set = 1; break;
 		case 'N': no_end_word = 1; break;
-		case 'r': bg_rows_shift = strtoul(optarg, NULL, 0) & 31; break;
+		case 'r': {
+			char *e;
+
+			bg_rows_shift = strtoul(optarg, &e, 0) & 31;
+			r_given = 1;
+			if (*e == ',') {
+				bg_rows[0] = strtoul(e + 1, &e, 0);
+				bg_rows[1] = *e == ',' ? strtoul(e + 1, NULL, 0) : 0;
+				bg_rows_set = 1;
+			}
+			break;
+		}
+		case 'b':
+			if (parse_cand(optarg)) {
+				fprintf(stderr, "powervr_sgx_blit: -b takes %s, %s, %s, %s, %s, %s, %s, %s or all\n",
+					cand_names[0], cand_names[1], cand_names[2], cand_names[3], cand_names[4],
+					cand_names[5], cand_names[6], cand_names[7]);
+				return 2;
+			}
+			break;
+		case 'f':
+		case 'd':
+		case 'm':
+			if (opt == 'f' ? parse_pokes(optarg, pri_poke, &n_pri_poke, 32) :
+			    opt == 'd' ? parse_pokes(optarg, sec_poke, &n_sec_poke, 16) :
+					 parse_pokes(optarg, bg_poke, &n_bg_poke, SGXTEX_BLIT_BG_WORDS)) {
+				fprintf(stderr, "powervr_sgx_blit: -%c takes i=v,... (i below %u)\n", opt,
+					opt == 'f' ? 32 : opt == 'd' ? 16 : SGXTEX_BLIT_BG_WORDS);
+				return 2;
+			}
+			break;
 		case 's': probe_set = 1; probe_addr = strtoul(optarg, NULL, 0); break;
 		case 'j': ptoff_eot = 1; break;
 		case 'Y': per_tile_jobs = 1; break;
@@ -1027,6 +1247,19 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
+	/* -b: the forms to test (sgxtex takes pctl and obj from set_core) */
+	if ((cand & CAND_ROWS28) && !r_given) {
+		bg_rows_shift = 28;
+		bg_rows_set = 1;
+		bg_rows[0] = 0;
+		bg_rows[1] = 1;
+	}
+	if ((cand & CAND_DOUTU) && !clear_w1_set)
+		clear_w1 = 0xa;
+	if (cand & (CAND_DOUTU | CAND_SEC)) {
+		sec_w1_set = 1;
+		sec_w1 = 2;
+	}
 	if (two) {
 		char *args[] = { argv[0], "-n", "1",
 				 src_heap == DRM_POWERVR_SGX_HEAP_TEXTURE ? "-T" : NULL, NULL };
@@ -1084,7 +1317,21 @@ int main(int argc, char **argv)
 			temps_field = 1;
 		}
 	}
+	if ((cand & CAND_ROWS3) && !event_simple)
+		die("-b rows3 is for the one-DOUTU pixel-event program (-V)", EINVAL);
 	programs();
+	if (cand) {
+		uint32_t off = (X.bg & 0xfffffu) >> 4;
+
+		printf("-b:");
+		for (unsigned int k = 0; k < sizeof(cand_names) / sizeof(cand_names[0]); k++)
+			if (cand & 1u << k)
+				printf(" %s", cand_names[k]);
+		/* the transfer words the client doesn't send, for the driver's probe_xfer (to test) */
+		printf("\ndriver's words to test: probe_xfer=11,0x4000,43,0x200,44,0xc; word 5 (0x414) "
+		       "would be the background block's offset >> 4 = 0x%x%s\n", off,
+		       off == 0x100 ? ", the 0x100 the driver writes" : "");
+	}
 	if (pbe_ptr)
 		pbeblk = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x1000);
 

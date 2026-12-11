@@ -377,6 +377,16 @@ What is in place for the first runs (2026-12-11), and what each run settles:
   are `fa440700; nop [end]`, the pixel-event program one `DOUTU` and `HALT` (word 1 from
   `-V`, default 0), the clear task 4 temporaries (`-t`, `-O`, `-1`, `-W` vary its `DOUTU`).
   The PBE path is **U**: sgx2.xml has no USSE2 emit to the PBE, so the copies are refused.
+- **For the stop before the pixel task** (2026-12-11), forms to test, none settled, each
+  behind its own switch: `powervr_sgx_blit -b name,...` (`pctl`: block word 1 0x0801e000;
+  `rows28`: the PDS words' rows at bit 28, 0 and 1, also `-r 28,0,1`; `obj`: the background
+  as an object, the SGX530's form; `doutu`: DOUTU word 1 0xa and 0x2; `pri` and `sec`: the
+  primary as 12 data words with its code at +0x30, the secondary as 4 with its code at
+  +0x10; `rows3`: 3 pixel-event data rows; `tile32`: 32x32 tiles; `all`), `-f`, `-d`, `-m`
+  for any word of the primary, the secondary and the block, and for the words the client
+  doesn't send `probe_xfer` (now writable, 16 pairs, also words 43 and 44, which no
+  microkernel reads yet). `tools/first-output/sgx544_xfer_candidates.sh all|each|name...`
+  runs the clear with its probe store for each.
 
 ### Stage 7 (T): geometry, by the TA or by host tiling
 

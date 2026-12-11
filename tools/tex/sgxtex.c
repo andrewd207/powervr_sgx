@@ -245,22 +245,28 @@ void sgxtex_blit_command(uint32_t *c, const struct sgxtex_blit_ctx *x, uint32_t 
 	c[15] = PDS_BASE;
 }
 
-/* A background block's PDS word: rows << 26 | offset from the PDS heap >> 4, or the SGX544's form */
-static uint32_t bg_pds_word(uint32_t addr, uint32_t rows)
+/*
+ * A background block's PDS word: rows << 26 | offset from the PDS heap >> 4, or the SGX544's
+ * form; prog 0 is the secondary (word 0), 1 the primary (word 2)
+ */
+static uint32_t bg_pds_word(uint32_t addr, uint32_t rows, int prog)
 {
-	if (core.bg_pds_full)
-		return addr >> 4 | (core.bg_rows_shift ? sgxtex_pds_rows(rows) << core.bg_rows_shift : 0);
+	if (core.bg_pds_full) {
+		uint32_t r = core.bg_rows_set ? core.bg_rows[prog] : sgxtex_pds_rows(rows);
+
+		return addr >> 4 | (core.bg_rows_shift ? r << core.bg_rows_shift : 0);
+	}
 	return sgxtex_pds_rows(rows) << 26 | (addr - PDS_BASE) >> 4;
 }
 
 void sgxtex_blit_bg(uint32_t *b, const struct sgxtex_blit_ctx *x, uint32_t w, uint32_t h)
 {
 	memset(b, 0, SGXTEX_BLIT_BG_WORDS * 4);
-	b[0] = bg_pds_word(x->pds_secondary, 1);
+	b[0] = bg_pds_word(x->pds_secondary, 1, 0);
 	/* the pixel control word; the SGX530 needs a PDS task size (b25-29, 8 blocks) or its
-	 * 3D stalls (docs/log 2026-11-29) */
-	b[1] = core.sgx530 ? 0x10030001 : 0x00030001;
-	b[2] = bg_pds_word(x->pds_primary, 3);
+	 * 3D stalls (docs/log 2026-11-29); bg_pctl a value to test */
+	b[1] = core.bg_pctl ? core.bg_pctl : core.sgx530 ? 0x10030001 : 0x00030001;
+	b[2] = bg_pds_word(x->pds_primary, 3, 1);
 	b[5] = b[8] = 0x3f800000;
 	b[10] = 0x202;
 	b[15] = 0x100000;
@@ -268,11 +274,11 @@ void sgxtex_blit_bg(uint32_t *b, const struct sgxtex_blit_ctx *x, uint32_t w, ui
 	b[18] = ((w + 0x1000) * 0x100) << 8 | 0x10;
 	b[20] = (h + 0x1000) * 0x100;
 	b[21] = 0x1000;
-	if (core.sgx530) {
+	if (core.sgx530 || core.bg_object) {
 		/* The background as an object, as the stock render has it (O): the (u, v)
 		 * of words 3-8 stay; then 2, 0 and three vertices of x << 16 | y in 16ths of
 		 * a pixel from 0x4000, each with depth 1.0 (C: the copy is transposed with x
-		 * low) */
+		 * low). bg_object: the same on another core, to test */
 		memset(b + 9, 0, (SGXTEX_BLIT_BG_WORDS - 9) * 4);
 		b[9] = 2;
 		b[11] = 0x40004000;

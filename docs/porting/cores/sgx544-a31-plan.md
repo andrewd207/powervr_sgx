@@ -269,8 +269,12 @@ first pass is [usse2-isa.md](usse2-isa.md): the stock compiler run on the PC
 - Write it as a USSE2 section of the ISA docs, then `sgx2.xml` (isaspec, sharing the
   generators but no bitsets with `sgx.xml`, as UKERNEL-TOOLING.md §1 left room for), and
   `sgx-asm`/`sgx-disasm` built from it.
-- **Milestone:** text → words → text round-trips for every corpus word with no unexplained
-  bit; a blind encoder (`tools/isa/blind.py`'s shape) scores every corpus word exact.
+- **Milestone:** text → words → text round-trips for every corpus word of the classes the
+  microkernel uses (0x09-0x0f, 0x14, 0x15, 0x1a, 0x1d, 0x1e, 0x1f: test, the bitwise
+  classes, integer add and multiply, load and store, special) with no unexplained bit; a
+  blind encoder (`tools/isa/blind.py`'s shape) scores every such word exact. The float and
+  vector classes (0x00-0x08, 0x10-0x12, 0x18, 0x19, 0x1c) are re-encoded and belong to
+  stage 9; the end flag and the forms the compiler never emits wait for stage 4.
 
 ### Stage 4 (T): the first USSE2 task, and an instrument
 

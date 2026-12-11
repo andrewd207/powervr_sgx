@@ -156,7 +156,11 @@ words decode with the SGX545's bitwise classes (**usse1-fit**):
   text above writes it `rpt=n`; the SGX545 disassembler prints `mask=n-1`.
 - Immediate sources (#n in src2 with the SGX545's 16-bit compressed immediate and rotate
   in h4-10) don't appear: the compiler's only immediate here is `#0` in moves and `not`.
-  Whether USSE2 keeps the SGX545's immediate compression is **unconfirmed**.
+  Whether USSE2 keeps the SGX545's immediate compression is **unconfirmed**. An immediate
+  UniFlex source (type 5) on a rewritten AND doesn't reach the instruction either: values
+  1 and 2 compile to `and o0, sa10, pa0` with the value placed in a secondary attribute
+  (`e0000500 50800002`), and larger values (0xff and up) fail to compile (**rewrite**,
+  2026-12-10). So the compiler can't show the immediate form; the instrument has to.
 - The compiler's scalar and vector register copies are `or d, s, #0` (0x0a, h3 = 1, src2 =
   #0, i.e. bank 2 + extension h16): 60 of the 71 class-0x0a words (**corpus**). The
   SGX545's `mov` (class 0x05) isn't used; class 0x05 here holds 19 words the SGX545

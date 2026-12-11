@@ -21,6 +21,8 @@
 #include "pvrsgx_dump.h"
 #include "pvrsgx_edm_task.h"
 #include "pvrsgx_fw.h"
+#include "pvrsgx_mmu.h"
+#include "pvrsgx_kobj.h"
 #include "pvrsgx_render.h"
 #include "pvrsgx_regs.h"
 
@@ -70,6 +72,25 @@ static int ctlblk_show(struct seq_file *m, void *unused)
 	pvrsgx_fw_dump(&sb, sdev, PVRSGX_FW_HOSTCTL, "hostctl");
 	seq_puts(m, seq_buf_str(&sb));
 	kfree(buf);
+	return 0;
+}
+
+/*
+ * The firmware directory (list 7 on the SGX544): what the driver put where,
+ * then what is mapped, so a fault address there can be named.
+ */
+static int fwmap_show(struct seq_file *m, void *unused)
+{
+	struct drm_debugfs_entry *entry = m->private;
+	struct pvrsgx_device *sdev = to_pvrsgx_device(entry->dev);
+
+	seq_printf(m, "firmware directory 0x%08x, gen %u\nfirmware buffers:\n",
+		   pvrsgx_mmu_pd_addr(sdev->kernel_mmu), READ_ONCE(sdev->fw_gen));
+	pvrsgx_fw_show_map(m, sdev);
+	seq_puts(m, "kernel objects (and who made them):\n");
+	pvrsgx_kobj_show(sdev, m);
+	seq_puts(m, "mapped:\n");
+	pvrsgx_mmu_show_runs(sdev->kernel_mmu, m);
 	return 0;
 }
 
@@ -357,6 +378,7 @@ static const struct drm_debugfs_info pvrsgx_debugfs_list[] = {
 	{ "ctlblk", ctlblk_show, 0 },
 	{ "render", render_show, 0 },
 	{ "inval_probe", inval_probe_show, 0 },
+	{ "fwmap", fwmap_show, 0 },
 };
 
 /* A core in bring-up has no microkernel, so no control blocks or renders. */

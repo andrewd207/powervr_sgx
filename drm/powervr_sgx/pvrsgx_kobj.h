@@ -31,6 +31,8 @@ struct pvrsgx_kobj {
 	struct drm_mm *mm;
 	/** @range: The range it was allocated in. */
 	enum pvrsgx_krange range;
+	/** @caller: Where pvrsgx_kobj_new() was called from, for debugfs fwmap. */
+	unsigned long caller;
 	/** @vm: Also mapped in this VM's directory, or NULL. */
 	struct pvrsgx_vm *vm;
 	/** @until_restart: Once released, kept until the next microkernel start. */
@@ -91,6 +93,8 @@ int pvrsgx_kobj_new(struct pvrsgx_device *sdev, struct pvrsgx_kobj **dst,
 		    enum pvrsgx_krange range, u32 size, u32 min, struct pvrsgx_vm *vm);
 void pvrsgx_kobj_drop(struct pvrsgx_device *sdev, struct pvrsgx_kobj **o);
 void pvrsgx_kobj_drop_sent(struct pvrsgx_device *sdev, struct pvrsgx_kobj **o, bool sent);
+struct seq_file;
+void pvrsgx_kobj_show(struct pvrsgx_device *sdev, struct seq_file *m);
 void pvrsgx_kobj_dump(struct seq_buf *sb, const char *name, struct pvrsgx_kobj *o, u32 off,
 		      u32 bytes);
 

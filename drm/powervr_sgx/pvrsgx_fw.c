@@ -21,6 +21,7 @@
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/seq_buf.h>
+#include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -223,6 +224,48 @@ static bool probe_530(struct pvrsgx_device *sdev, unsigned int v)
 static u32 *fw_words(struct pvrsgx_device *sdev, enum pvrsgx_fw_buf b)
 {
 	return sdev->fw.cpu[b];
+}
+
+static void show_km(struct seq_file *m, const struct pvrsgx_kmem *km, const char *name)
+{
+	if (km && km->size && !km->mmu)
+		seq_printf(m, "  0x%08x-0x%08x %s\n", km->dev_addr, km->dev_addr + km->size - 1,
+			   name);
+}
+
+/* For debugfs fwmap: the firmware's own arenas and buffers, and the probe pages. */
+void pvrsgx_fw_show_map(struct seq_file *m, struct pvrsgx_device *sdev)
+{
+	static const char *const names[PVRSGX_FW_NBUF] = {
+		[PVRSGX_FW_CCB] = "kernel CCB", [PVRSGX_FW_CCBCTL] = "kernel CCB control",
+		[PVRSGX_FW_KICKER] = "kicker word", [PVRSGX_FW_TA3DCTL] = "control block",
+		[PVRSGX_FW_HOSTCTL] = "host control", [PVRSGX_FW_MISC] = "misc info",
+		[PVRSGX_FW_UKERNEL] = "microkernel image", [PVRSGX_FW_PDS0] = "PDS program 0",
+		[PVRSGX_FW_PDS1] = "PDS program 1", [PVRSGX_FW_PDS2] = "PDS program 2",
+		[PVRSGX_FW_PDS3] = "PDS program 3", [PVRSGX_FW_PDS4] = "PDS program 4",
+	};
+	const struct pvrsgx_fw *f = &sdev->fw;
+
+	show_km(m, &f->data, "data arena");
+	show_km(m, &f->code, "code arena");
+	for (int b = 0; b < PVRSGX_FW_NBUF; b++) {
+		u32 size = b == PVRSGX_FW_UKERNEL ? f->image_size : layout[b].size;
+
+		if (f->cpu[b] && size)
+			seq_printf(m, "    0x%08x-0x%08x %s\n", f->addr[b], f->addr[b] + size - 1,
+				   names[b]);
+	}
+	if (f->emit_pds)
+		seq_printf(m, "    0x%08x-0x%08x emitted PDS program\n", f->emit_pds,
+			   f->emit_pds + PDS_BYTES - 1);
+	show_km(m, &f->pdtable, "directory table");
+	show_km(m, &f->probe_kpage, "probe_kpage");
+	for (int i = 0; i < ARRAY_SIZE(sdev->probe_list); i++)
+		if (sdev->probe_list[i])
+			seq_printf(m, "  0x%08x-0x%08x probe_list_page (%s directory)\n",
+				   sdev->probe_list[i]->dev_addr,
+				   sdev->probe_list[i]->dev_addr + sdev->probe_list[i]->size - 1,
+				   i ? "firmware" : "idle");
 }
 
 /* The TA3D control block as the microkernel left it (in-flight slot, PB state). */

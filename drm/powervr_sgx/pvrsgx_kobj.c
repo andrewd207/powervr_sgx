@@ -26,6 +26,7 @@
 
 #include <linux/mm.h>
 #include <linux/seq_buf.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 
 #include "pvrsgx_ccb.h"
@@ -300,8 +301,36 @@ int pvrsgx_kobj_new(struct pvrsgx_device *sdev, struct pvrsgx_kobj **dst,
 
 	if (IS_ERR(o))
 		return PTR_ERR(o);
+	o->caller = _RET_IP_;
 	*dst = o;
 	return 0;
+}
+
+/*
+ * For debugfs fwmap: every kernel object at a device-wide address (the 3D
+ * parameters range's per-VM objects are in their VMs), with the function that
+ * made it.
+ */
+void pvrsgx_kobj_show(struct pvrsgx_device *sdev, struct seq_file *m)
+{
+	static const char *const names[PVRSGX_KRANGE_COUNT] = {
+		[PVRSGX_KRANGE_KDATA] = "kernel data", [PVRSGX_KRANGE_KCODE] = "kernel code",
+		[PVRSGX_KRANGE_SYNC] = "sync", [PVRSGX_KRANGE_3DPARAMS] = "3D parameters",
+		[PVRSGX_KRANGE_TADATA] = "TA data",
+	};
+
+	mutex_lock(&sdev->kobj_lock);
+	for (int r = 0; r < PVRSGX_KRANGE_COUNT; r++) {
+		struct drm_mm_node *n;
+
+		drm_mm_for_each_node(n, &sdev->krange[r]) {
+			struct pvrsgx_kobj *o = container_of(n, struct pvrsgx_kobj, node);
+
+			seq_printf(m, "  0x%08llx-0x%08llx %-13s %ps%s\n", n->start, n->start + n->size - 1,
+				   names[r], (void *)o->caller, o->grave_seq || o->flush_seq ? " (released)" : "");
+		}
+	}
+	mutex_unlock(&sdev->kobj_lock);
 }
 
 void pvrsgx_kobj_dump(struct seq_buf *sb, const char *name, struct pvrsgx_kobj *o, u32 off,

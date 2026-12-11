@@ -20,6 +20,7 @@
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/scatterlist.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 
 #include "pvrsgx_device.h"
@@ -332,3 +333,56 @@ void pvrsgx_mmu_share(struct pvrsgx_mmu *dst, struct pvrsgx_mmu *src, u32 start,
 #if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_KUNIT_TEST)
 #include "tests/pvrsgx_mmu_test.c"
 #endif
+
+static void show_run(struct seq_file *m, u64 start, u64 end, const char *what)
+{
+	seq_printf(m, "  0x%08llx-0x%08llx %6llu pages%s\n", start, end - 1,
+		   (end - start) >> SGX_MMU_PAGE_SHIFT, what);
+}
+
+/*
+ * For debugfs: each run of mapped pages in the directory, and each directory
+ * entry that names another directory's table (shared), as runs of 4 MiB.
+ */
+void pvrsgx_mmu_show_runs(struct pvrsgx_mmu *mmu, struct seq_file *m)
+{
+	const u64 span = (u64)SGX_MMU_PAGE_SIZE << SGX_MMU_PT_SHIFT;
+	u64 start = 0, shared = 0;
+	bool open = false, sh = false;
+
+	mutex_lock(&mmu->lock);
+	for (u32 pdi = 0; pdi < SGX_MMU_PD_ENTRIES; pdi++) {
+		struct pvrsgx_mmu_pt *pt = mmu->pt[pdi];
+		u64 base = pdi * span;
+
+		if (sh && (pt || !mmu->pd[pdi])) {
+			show_run(m, shared, base, " (another directory's tables)");
+			sh = false;
+		}
+		if (!pt) {
+			if (open)
+				show_run(m, start, base, "");
+			open = false;
+			if (mmu->pd[pdi] && !sh) {
+				shared = base;
+				sh = true;
+			}
+			continue;
+		}
+		for (u32 pti = 0; pti < SGX_MMU_PT_ENTRIES; pti++) {
+			bool valid = pt->cpu[pti] & SGX_MMU_PTE_VALID;
+			u64 a = base + ((u64)pti << SGX_MMU_PAGE_SHIFT);
+
+			if (valid && !open)
+				start = a;
+			else if (!valid && open)
+				show_run(m, start, a, "");
+			open = valid;
+		}
+	}
+	if (open)
+		show_run(m, start, (u64)SGX_MMU_PD_ENTRIES * span, "");
+	if (sh)
+		show_run(m, shared, (u64)SGX_MMU_PD_ENTRIES * span, " (another directory's tables)");
+	mutex_unlock(&mmu->lock);
+}

@@ -94,8 +94,8 @@ it on this core (G).
 | Fact | Value | Source |
 |---|---|---|
 | Banks | 16 KiB each: bank 1 is the master ("hydra") at 0x4000, core *i* at (i + 2) × 0x4000, so core 0 at **0x8000** and core 1 at **0xc000**. Four banks fill the A31's 64 KiB window exactly | K `services4/include/sgx_mkif_km.h:52-59`; L the DT's `reg` 0x10000 |
-| Bank 0 (0x0000-0x3fff) | the DDK writes the reset-time BIF setup and the clock gating there (`BIF_CTRL`, `BIF_BANK0`, the directory lists, `CLKGATECTL`) and reads `EVENT_STATUS` and `EVENT_HOST_ENABLE` there in its interrupt handler | K `sgxreset.c:100-138`, `:66-80`; `sgxinit.c:1786-1787` |
-| What bank 0 is | **G:** writes broadcast to the cores, reads come from the master's view of core 0. Not stated anywhere in K | |
+| Bank 0 (0x0000-0x3fff) | the DDK writes the clock gating there (`CLKGATECTL`, `CLKGATECTL2`) and reads `EVENT_STATUS` and `EVENT_HOST_ENABLE` there in its interrupt handler. The BIF setup at `sgxreset.c:100-138` is the single-core path only | K `sgxreset.c:66-80`; `sgxinit.c:1786-1787` |
+| What bank 0 is | **C (partly):** the master's copy of the core layout where the master has the register; BIF and clock-gating writes also reach every core, event enables don't; `BIF_BANK0` reads follow core 0. The fact sheet's "What bank 0 is" has the table | C 2026-12-10 |
 | Per-core reads | debug dumps read `CORE_ID`, `EVENT_STATUS`, the BIF and clock registers through core *i*'s bank | K `sgxinit.c:1200`, `:1246-1260` |
 | Kicks | the µK is started and kicked through **core 0's** bank: `EVENT_KICK2` at 0x8ac0 | K `sgxinit.c:587-597` |
 | Cores enabled | `MASTER_CORE` (0x4000) b0-1 holds the number of enabled cores minus 1 | K `sgxpower.c:384-387`; `sgxmpdefs.h:299-300` |
@@ -237,12 +237,20 @@ Kernel only; no USSE code runs.
 - New per-family hooks: an MP reset (`MASTER_SOFT_RESET` sequence of §1.3), register access
   through a chosen bank, the `BIF_CTRL_INVAL` invalidate, and a 64 KiB map
   (`PVRSGX_REGS_MIN` is 16 KiB today, R `pvrsgx_drv.h:20`).
+- The order after power-up, all confirmed by register pokes on the board (fact sheet,
+  "Core clocks before the first core access" and "Reset, unit clocks and the interrupt"):
+  the three master clock writes; the MP reset pulse; `CLKGATECTL`/`CLKGATECTL2` through
+  bank 0 (without them nothing runs, the event timer included); then the BIF and event
+  setup. Host interrupt enable, status and clear go through bank 0; per-core values
+  (directory lists, `BIF_BANK0`) through each core's own bank, or through bank 0 where a
+  broadcast is wanted.
 - `pvrsgx_of.c`: hand the A31 to `pvrsgx_probe_common()` with its clocks, reset and power
   domain in runtime PM, behind a module parameter until stage 5 (a part that doesn't start
   its microkernel stays out of the table).
 - **Milestone:** reset completes; written directory lists and `BIF_BANK0` read back in each
-  core's bank; `EVENT_TIMER` set from the host raises `EVENT_STATUS` b29 and the interrupt
-  reaches the handler (debugfs `status` IRQ count); runtime PM cycles 20 times with the IDs
+  core's bank; `EVENT_TIMER` set from the host (with `EVENT_HOST_ENABLE` b29 in bank 0)
+  raises bank 0's `EVENT_STATUS` b29 and the interrupt reaches the handler (both already
+  seen with register pokes, C 2026-12-10) (debugfs `status` IRQ count); runtime PM cycles 20 times with the IDs
   still right after each resume. KUnit `powervr_sgx_core` passes with the new entry.
 
 ### Stage 3: the USSE2 ISA, enough for the microkernel (PC; corpus from T)
@@ -358,7 +366,8 @@ Only what would matter, none of it planned:
 ## 5. Open questions, in the order they block
 
 1. Which USSE2 source stage 0 approves (blocks stage 3 onward).
-2. What bank 0 is on an MP core (stage 1 answers it).
+2. What bank 0 is on an MP core: mostly answered (fact sheet, "What bank 0 is"); why core
+   1's event timer doesn't run is open.
 3. Whether `MASTER_CORE` can hold the GPU at one core (stage 5).
 4. The event PDS and `EDM_TASK_REG` offsets on the SGX544 (stage 4).
 5. The `USE_CODE_BASE` unit (stage 4).

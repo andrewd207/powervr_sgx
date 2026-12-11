@@ -235,6 +235,14 @@ static int sgx544_cache_on(struct pvrsgx_device *sdev)
 	return err;
 }
 
+/* 0x0a74, pixel/PDS-side configuration: its init value (sgx544-a31.md, to test). */
+#define SGX544_CR_0A74		0x0a74
+#define SGX544_CR_0A74_INIT	0x00208200
+
+static bool sgx544_init_a74;
+module_param(sgx544_init_a74, bool, 0444);
+MODULE_PARM_DESC(sgx544_init_a74, "SGX544: write 0x0a74 = 0x00208200 at every start; each transfer then replaces only its b22-25 (default off)");
+
 static bool probe_init_late;
 module_param(probe_init_late, bool, 0644);
 MODULE_PARM_DESC(probe_init_late, "Bring-up: write probe_stock_init, probe_0814 and probe_init when the first job after a microkernel start is sent, not in the init script before the init kick (default off)");
@@ -876,6 +884,8 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 	err = sgx544_cache_on(sdev);
 	if (err)
 		return err;
+	if (sgx544_init_a74 && fam->core == 544)
+		sgx_wr(sdev, SGX544_CR_0A74, SGX544_CR_0A74_INIT);
 	pvrsgx_probe_init_regs(sdev);
 	/*
 	 * Code bases 0-9 the pixel shader heap, 10-13 the vertex shader heap, 15

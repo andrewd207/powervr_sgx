@@ -82,6 +82,9 @@
  *   -f i=v,... (SGX544) word i of the primary PDS program in memory (after its layout) is v
  *   -d i=v,... (SGX544) the same for the secondary program (i < 16)
  *   -m i=v,... word i (< 24) of the background block is v
+ *   -3         (SGX544, to test) the pixel PDS programs' buffers (secondary and pixel event,
+ *              primary) also mapped at their addresses | 0x80000000, in the general heap: a
+ *              background whose pixel control has b13 or b14 fetches its program there
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -201,6 +204,24 @@ static struct buf bo(int heap, uint32_t size)
 	b.va = (uint32_t)heap_next[heap];
 	heap_next[heap] += cb.size;
 	return b;
+}
+
+/* @b's pages a second time, at @va in the job's VM (-3). */
+static void alias(const struct buf *b, uint32_t va)
+{
+	struct drm_powervr_sgx_vm_bind_op op = {
+		.op = DRM_POWERVR_SGX_VM_BIND_OP_MAP, .handle = b->handle, .device_addr = va,
+		.size = b->size,
+	};
+	struct drm_powervr_sgx_ioctl_vm_bind_args m = {
+		.vm_context_handle = vm, .flags = DRM_POWERVR_SGX_VM_BIND_FLAG_SYNC,
+		.ops = { .stride = sizeof(op), .count = 1, .array = (uintptr_t)&op },
+	};
+	int e = xioctl(DRM_IOCTL_POWERVR_SGX_VM_BIND, &m);
+
+	if (e)
+		die("VM_BIND (alias)", e);
+	printf("PDS buffer 0x%08x also at 0x%08x\n", b->va, va);
 }
 
 static void put(struct buf *b, uint32_t va, const uint32_t *w, uint32_t n)
@@ -324,6 +345,8 @@ static struct buf pbeblk;
 /* SGX530: each blit's PBE words, DMA'd into its end-of-tile task (one 32-byte slot per program) */
 static struct buf pbeb;
 static int eot_dma;
+/* -3: the PDS buffers also at | 0x80000000 */
+static int pds_alias;
 static uint32_t pbe_va;
 /* -W w2, -O bits (bring-up): the clear's DOUTU word 2, and bits ORed into its word 0 */
 static uint32_t clear_w2, clear_w0_or, clear_w1 = 4;
@@ -532,6 +555,12 @@ static void programs(void)
 		X.pds_event = evb.va;
 	}
 	X.pds_primary = pdsp.va;
+	if (pds_alias) {
+		alias(&pdsc, pdsc.va | 0x80000000u);
+		alias(&pdsp, pdsp.va | 0x80000000u);
+		if (event_at_0)
+			alias(&evb, evb.va | 0x80000000u);
+	}
 	emit = usse.va + 0x80;
 	nop = usse.va + 0xc0;
 	X.copy_use = usse.va + 0x100;
@@ -1069,7 +1098,7 @@ int main(int argc, char **argv)
 	int r_given = 0;
 
 	static const char *opts =
-		"vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:b:f:d:m:";
+		"3vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:b:f:d:m:";
 
 	while ((opt = getopt(argc, argv, opts)) != -1) {
 		switch (opt) {
@@ -1100,6 +1129,7 @@ int main(int argc, char **argv)
 				clear_shader[clear_words++] = (uint32_t)strtoul(t, NULL, 16);
 			break;
 		case 'a': clear_bo_off = (uint32_t)strtoul(optarg, NULL, 0) & 0xff8; break;
+		case '3': pds_alias = 1; break;
 		case 'A': clear_off = (uint32_t)strtoul(optarg, NULL, 0) & 0x1f8; break;
 		case '1': clear_w1 = (uint32_t)strtoul(optarg, NULL, 0); clear_w1_set = 1; break;
 		case 'W': clear_w2 = (uint32_t)strtoul(optarg, NULL, 0); break;

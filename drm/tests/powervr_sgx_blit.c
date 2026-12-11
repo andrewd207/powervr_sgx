@@ -117,6 +117,11 @@
  *                douta=n       DOUTA first: 1 in0 to pa0, 2 in1 to pa0, 3 in0 to pa0 and in1
  *                              to pa1; each task logs pa0 and pa1
  *                c2=1          C's DOUTU takes words 0 and 2 from DS1 data row 1 directly
+ *                w1a=task etc. the path's own task word as that DOUTU word
+ *                s1=f, s2=f    A's word 0 built by an OR from S1 operand f (with ds1[0]) or S2
+ *                              operand f (with ds0[1]), into ds0[0x30]: which data word an
+ *                              operand reads (A runs only if it holds A's task word)
+ *                fill=mask     A's task word in the data words of mask (b0 word 0 .. b11)
  *                count=0       no counting (one store per task)
  *                temps=n       the tasks' temporaries (default 8)
  *                r4a, r4b, r4c each task's r4; emit=mask  which tasks emit (b0 A; default 7)
@@ -413,11 +418,12 @@ static struct {
 	uint32_t cc[2], inv[2], tb;	/* the two branches: condition, b23, target base */
 	uint32_t w1[2], w2[2];		/* paths A and B: DOUTU words 1 and 2 */
 	uint32_t m, c, w2c;		/* path C: word 1 = (in0 & m) | c, word 2 */
-	int c_task, hi, douta, count, c2;
+	int c_task, hi, douta, count, c2, w1_task[2], w2_task[2], probe_s1, probe_s2;
+	uint32_t fill;
 	uint32_t temps, r4[3], emit;	/* the tasks' temporaries, r4, which of them emit (b0 A) */
 } pe3c = {
 	.cc = { 3, 4 }, .inv = { 1, 1 }, .m = 0xffffffffu, .w2c = 0x100, .count = 1, .temps = 8,
-	.r4 = { 0, 1, 0 }, .emit = 7,
+	.r4 = { 0, 1, 0 }, .emit = 7, .probe_s1 = -1, .probe_s2 = -1,
 };
 static struct buf pe3b;
 #define PE3_MARK(k) (0xa0a0a0a0u + (k) * 0x10101010u)	/* a0a0a0a0, b0b0b0b0, c0c0c0c0 */
@@ -681,7 +687,7 @@ static uint32_t pe3_ds(int ds1, uint32_t n)
 
 static void pe3_program(void)
 {
-	uint32_t m[40] = {}, n = 12, k, lb, lc, use[3];
+	uint32_t m[40] = {}, n = 12, k, lb, lc, use[3], alen;
 
 	for (k = 0; k < 3; k++)
 		use[k] = sgxtex_doutu(X.eot_use + 0x100 * k, pe3c.temps);
@@ -697,6 +703,15 @@ static void pe3_program(void)
 	m[pe3_ds(1, 3)] = pe3c.w2c;
 	m[pe3_ds(1, 4)] = 0x100;
 	m[pe3_ds(1, 5)] = pe3c.w2[1];
+	for (k = 0; k < 2; k++) {	/* w1a=task etc.: the path's own task word */
+		if (pe3c.w1_task[k])
+			m[pe3_ds(0, 2 * k + 1)] = use[k];
+		if (pe3c.w2_task[k])
+			m[k ? pe3_ds(1, 5) : pe3_ds(1, 0)] = use[k];
+	}
+	for (k = 0; k < 12; k++)	/* fill=mask: A's task word in these data words */
+		if (pe3c.fill >> k & 1)
+			m[k] = use[0];
 	if (pe3c.douta) {	/* 1: in0 to pa0; 2: in1 to pa0; 3: in0 to pa0 and in1 to pa1 */
 		m[n++] = PE_ALU(0xc, 1, 2 * 4, 2 * 0, 0x71);
 		if (pe3c.douta == 3) {
@@ -708,13 +723,21 @@ static void pe3_program(void)
 		}
 	}
 	k = n - 12;
-	lb = k + 4 + pe3c.tb;
-	lc = k + 7 + pe3c.tb;
+	alen = pe3c.probe_s1 >= 0 || pe3c.probe_s2 >= 0 ? 4 : 2;
+	lb = k + 2 + alen + pe3c.tb;
+	lc = lb + 3;
 	m[n++] = pe3c.force == 'b' ? PE_ALWAYS(lb) : pe3c.force ? PE_NEVER(lb) :
 		 PE_BRA(pe3c.cc[0], pe3c.inv[0], lb);
 	m[n++] = pe3c.force == 'c' ? PE_ALWAYS(lc) : pe3c.force ? PE_NEVER(lc) :
 		 PE_BRA(pe3c.cc[1], pe3c.inv[1], lc);
-	m[n++] = PE_MOVS(0, 0, 0, 1, 2, 0, PE_DOUTU);
+	if (alen == 4) {	/* s1=/s2=: A's word 0 is that operand ORed with ds1[0] or ds0[1] */
+		m[n++] = pe3c.probe_s1 >= 0 ? PE_ALU(0xc, 0, pe3c.probe_s1 & 0xff, 0, 0x30) :
+			 PE_ALU(0xc, 0, 2 * 1, pe3c.probe_s2 & 0x7f, 0x30);
+		m[n++] = PE_ALU(0xc, 0, 2 * 1, 2 * 0, 0x31);	/* or ds0[0x31], ds0[1], ds1[0] */
+		m[n++] = PE_MOVS(0x18, 0, 0, 1, 2, 0, PE_DOUTU);
+	} else {
+		m[n++] = PE_MOVS(0, 0, 0, 1, 2, 0, PE_DOUTU);
+	}
 	m[n++] = PDS_HALT_WORD;
 	m[n++] = PE_ALU(0xc, 0, 2 * 4, 2 * 5, 0x73);
 	m[n++] = PE_MOVS(1, 0x19, 0, 1, 3, 0, PE_DOUTU);
@@ -1443,9 +1466,15 @@ static int parse_pe3(char *arg)
 		else if (!strcmp(t, "tb"))
 			pe3c.tb = x;
 		else if (!strcmp(t, "w1a") || !strcmp(t, "w1b"))
-			pe3c.w1[t[2] - 'a'] = x;
+			pe3c.w1[t[2] - 'a'] = x, pe3c.w1_task[t[2] - 'a'] = !strcmp(v, "task");
 		else if (!strcmp(t, "w2a") || !strcmp(t, "w2b"))
-			pe3c.w2[t[2] - 'a'] = x;
+			pe3c.w2[t[2] - 'a'] = x, pe3c.w2_task[t[2] - 'a'] = !strcmp(v, "task");
+		else if (!strcmp(t, "s1"))
+			pe3c.probe_s1 = (int)x, pe3c.probe_s2 = -1;
+		else if (!strcmp(t, "s2"))
+			pe3c.probe_s2 = (int)x, pe3c.probe_s1 = -1;
+		else if (!strcmp(t, "fill"))
+			pe3c.fill = x & 0xfff;
 		else if (!strcmp(t, "m"))
 			pe3c.m = x;
 		else if (!strcmp(t, "c") && !strcmp(v, "task"))
@@ -1580,7 +1609,7 @@ int main(int argc, char **argv)
 			pe3 = 1;
 			if (optarg && parse_pe3(optarg)) {
 				fprintf(stderr, "powervr_sgx_blit: --pe3 takes force=a|b|c, cc0, cc1, inv0, inv1, tb, "
-						"w1a, w2a, w1b, w2b, m, c (or c=task), w2c, hi, douta, c2, count, temps, "
+						"w1a, w2a, w1b, w2b (each =task too), m, c (or c=task), w2c, hi, douta, c2, s1, s2, fill, count, temps, "
 						"r4a, r4b, r4c, emit\n");
 				return 2;
 			}

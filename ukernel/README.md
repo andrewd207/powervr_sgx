@@ -157,6 +157,7 @@ index (`BANK0_EDM`, 7). Build variants of the SGX544 image:
 | `UK_3D_KICK_BANKS` | `k_transfer` writes the 3D kick at 0x0428 plus each of these offsets (default `0`; e.g. `0,0x4000,0xc000`), as `str` indexes into the 64 KiB window: whether an index past 0xfff reaches another bank is unknown |
 | `UK_WAIT_BOUND` | polls before a wait gives up (default 0xffff; 0: unbounded, as the SGX545's) |
 | `UK_XFER_PDS_EXEC_BASE=1` | `k_transfer` writes 0x0ab8 from command word 15 (for the driver's `probe_pds_event_offset=1`) |
+| `UK_XFER_EXTRA` | more `reg:word` pairs `k_transfer` programs after words 0-16 (default `0x41c:43,0x420:44`: command words 43 and 44, which the driver's `probe_xfer` sets, to two ISP registers a render writes and a transfer doesn't; values to test, the registers a guess; `""` for none). The SGX545 has none |
 
 ## Feature bits
 

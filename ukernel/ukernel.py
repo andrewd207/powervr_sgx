@@ -1188,7 +1188,8 @@ def build(a):
     a.i("or r5, r5, r6")
     a.i(f"str #{0xa74 // 4}, r5")
     # 0xab8 (PDS_EXEC_BASE, word 15): not on every core (XFER_PDS_EXEC_BASE)
-    a.program(9, T3_CMD if XFER_PDS_EXEC_BASE else [t for t in T3_CMD if t[0] != 0xab8])
+    # XFER_EXTRA: more (register, word) pairs, the SGX544's words to test (none on the SGX545)
+    a.program(9, (T3_CMD if XFER_PDS_EXEC_BASE else [t for t in T3_CMD if t[0] != 0xab8]) + XFER_EXTRA)
     a.consts(T3_CONST)
     a.st_sa(SA_SELF, SC_XFER, 16)                   # remember the transfer in flight
     # route the transfer's 3D requestor to list 1 (the ctx PD set in 0xc38 above), as

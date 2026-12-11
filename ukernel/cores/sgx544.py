@@ -184,3 +184,18 @@ XFER_3D_KICK_BANKS = [int(b, 0) for b in os.environ.get("UK_3D_KICK_BANKS", "0")
 for _b in XFER_3D_KICK_BANKS:
     if _b % 0x4000 or not 0 <= _b < 0x10000:
         raise ValueError(f"UK_3D_KICK_BANKS: {_b:#x} is not a bank (0, 0x4000, 0x8000, 0xc000)")
+# k_transfer also writes command words 43 and 44 (+0xac, +0xb0; the driver's
+# probe_xfer sets them) to registers, values to test. On the SGX545 those words
+# are the shared part (syncs), no register's, and no doc names a register for
+# them here (U), so the destinations are a guess: 0x041c and 0x0420, the ISP
+# words a render's 3D start writes (UKERNEL.md §7, rd+0x14, +0x18) and
+# T3_CMD leaves alone. UK_XFER_EXTRA="reg:word,..." replaces the pairs ("" for
+# none, as before).
+XFER_EXTRA = []
+for _p in os.environ.get("UK_XFER_EXTRA", "0x41c:43,0x420:44").split(","):
+    if not _p:
+        continue
+    _r, _w = (int(x, 0) for x in _p.split(":"))
+    if _r % 4 or not 0 <= _r < 0x4000 or not 17 <= _w < 112:
+        raise ValueError(f"UK_XFER_EXTRA: {_p} is not reg:word (reg < 0x4000, 4-aligned; word 17-111)")
+    XFER_EXTRA.append((_r, _w))

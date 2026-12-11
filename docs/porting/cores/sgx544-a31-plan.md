@@ -387,6 +387,13 @@ What is in place for the first runs (2026-12-11), and what each run settles:
   doesn't send `probe_xfer` (now writable, 16 pairs, also words 43 and 44, which no
   microkernel reads yet). `tools/first-output/sgx544_xfer_candidates.sh all|each|name...`
   runs the clear with its probe store for each.
+  The SGX544 image's `k_transfer` writes command words 43 and 44 to 0x041c and 0x0420
+  (`UK_XFER_EXTRA`, default `0x41c:43,0x420:44`). No doc names a register for those words
+  (on the SGX545 they are the shared part, syncs), so the destinations are a guess (**U**):
+  ISP words a render's 3D start writes and a transfer leaves alone. All-on with them, no
+  change seen yet (C 2026-12-11, before this image): `-b all` with
+  `probe_xfer=11,0x4000,43,0x200,44,0xc`, also `07000185` as the DOUTU instruction in both
+  PDS programs and DOUTU word 0 with low nibble 0xf.
 
 ### Stage 7 (T): geometry, by the TA or by host tiling
 

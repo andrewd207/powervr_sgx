@@ -253,6 +253,7 @@ CR_DPM_LOADSEL = 0x65c       # DPM load-select gate around the slot store/load i
 CR_OTPM = 0x24C
 CR_TPC = 0x224
 CR_EVENT_HOST_CLEAR_0x140 = 0x140    # the invalidate-done acknowledge register
+CR_INV_DONE = 0x138          # the invalidate-done status the waits spin on
 INV_DONE_TA = 0x27           # 0x138 bits for the TA-side invalidate
 INV_DONE_3D = 0x4B           # 0x138 bits for the 3D-side invalidate
 SW_EVENT = 0x4000
@@ -260,6 +261,22 @@ DCU_INVALID = 0x400          # EUR_CR_EVENT_STATUS2: a data-cache-unit invalidat
                              # completion. Pending after the kernel's SysFinalise;
                              # the event program must acknowledge it
                              # or it re-triggers forever (docs/UKERNEL.md §2).
+
+# The instruction set the image is written in: USSE (sgx.xml, sgx-asm).
+ISA = "usse1"
+# BIF cache invalidates: EUR_CR_BIF_CTRL, INVALDC b3 (directory and page
+# tables) and FLUSH b2 (page tables), pulsed and put back to 0.
+CR_BIF_INVAL = 0xC00
+BIF_INVAL_PD = 0x8
+BIF_INVAL_PT = 0x4
+# The MADD (data) cache invalidate: 0x804 b28, done in EUR_CR_EVENT_STATUS b26.
+HAS_MADD = True
+CR_MADD_INVAL = 0x804
+MADD_INVAL_BIT = 0x10000000
+EV_MADD_DONE = 0x04000000
+# Registers init writes 0: the DPM load-select and the slot select, so a reset
+# leaves no OOM-shuffle state for the first 3D after it.
+INIT_ZERO_REGS = [CR_DPM_LOADSEL, 0x630]
 
 # ---- register-programming tables (reg byte-offset, base word index) --------
 # base = pb (PB descriptor); docs/UKERNEL.md §6 "parameter-buffer setup"

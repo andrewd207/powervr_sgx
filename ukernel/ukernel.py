@@ -273,6 +273,24 @@ class Asm:
             self.i("limm r5, #0")
             self.st_sa(SA_SELF, 0x35, 5)
 
+    def bif_inval(self, bits, r=5):
+        """pulse the BIF directory/page-table cache invalidate (CR_BIF_INVAL =
+        `bits`, then 0). The register and its bits are per core: the SGX545's
+        BIF_CTRL INVALDC/FLUSH, the SGX544's BIF_CTRL_INVAL."""
+        self.i(f"limm r{r}, #{bits}")
+        self.i(f"str #{CR_BIF_INVAL // 4}, r{r}")
+        self.i(f"limm r{r}, #0")
+        self.i(f"str #{CR_BIF_INVAL // 4}, r{r}")
+
+    def madd_request(self):
+        """request the MADD (data) cache invalidate: CR_MADD_INVAL |= MADD_INVAL_BIT.
+        Only on a core with the MADD (HAS_MADD); its done bit is EV_MADD_DONE."""
+        self.i(f"limm r5, #{MADD_INVAL_BIT}")
+        self.i(f"ldr r4, #{CR_MADD_INVAL // 4}")
+        self.i("wdf")
+        self.i("or r4, r4, r5")
+        self.i(f"str #{CR_MADD_INVAL // 4}, r4")
+
     def invalidate(self, inv_reg, done_mask):
         """request a BIF/USE cache invalidate and wait for it (docs/UKERNEL.md
         §6). inv_reg is the PDS invalidate for this side (TA 0xad0, 3D 0xad4);
@@ -280,15 +298,13 @@ class Asm:
         self.i(f"limm r5, #1")
         self.i(f"str #{inv_reg // 4}, r5")             # PDS cache invalidate
         self.i(f"str #{CR_PDS_INV_CSC // 4}, r5")      # coefficient-store invalidate
-        self.i("limm r5, #268435456")                  # 0x10000000: MADD cache
-        self.i(f"ldr r4, #{0x804 // 4}")
-        self.i("wdf")
-        self.i("or r4, r4, r5")
-        self.i(f"str #{0x804 // 4}, r4")
+        if HAS_MADD:
+            self.madd_request()                        # MADD cache
         self.i("limm r5, #1")
         self.i(f"str #{CR_USE_INVAL // 4}, r5")        # USE cache invalidate
-        self.wait(0x138, done_mask, CR_EVENT_HOST_CLEAR_0x140)
-        self.wait(CR_EVENT_STATUS, 0x04000000, CR_EVENT_HOST_CLEAR)   # MADD done
+        self.wait(CR_INV_DONE, done_mask, CR_EVENT_HOST_CLEAR_0x140)
+        if HAS_MADD:
+            self.wait(CR_EVENT_STATUS, EV_MADD_DONE, CR_EVENT_HOST_CLEAR)   # MADD done
         # NOTE: the DDK also runs op0xff #side (USE/EDM cache op) here after the MADD
         # ack. Tried op0xff #0 on the TA side: no improvement (10/30
         # frames, still intermittent lockup_TA) — the TA-cache invalidate is not the
@@ -306,12 +322,9 @@ class Asm:
         invalidate()'s order (PDS first, 0x4b spin BEFORE the MADD wait) wins in the
         serial case because the units are still warm from the just-finished TA, but
         on the queued route it spins on 0x4b before the units are up and deadlocks."""
-        self.i("limm r5, #268435456")                  # 0x10000000: MADD cache
-        self.i(f"ldr r4, #{0x804 // 4}")
-        self.i("wdf")
-        self.i("or r4, r4, r5")
-        self.i(f"str #{0x804 // 4}, r4")
-        self.wait(CR_EVENT_STATUS, 0x04000000, CR_EVENT_HOST_CLEAR)   # MADD done (b26), ack 0x134
+        if HAS_MADD:
+            self.madd_request()                        # MADD cache
+            self.wait(CR_EVENT_STATUS, EV_MADD_DONE, CR_EVENT_HOST_CLEAR)   # MADD done (b26), ack 0x134
         self.i("limm r5, #1")
         # No 0xa08 here. The early BIF block (do_3d, right after 0x630->7) already made the
         # USE/PDS-code request ONCE this run (DDK r22 |= 0x40); the DDK's late 3D handshake sees
@@ -320,7 +333,7 @@ class Asm:
         # in one run isn't what the DDK does. 3D path only; serial invalidate() stands.
         self.i(f"str #{CR_PDS_INV1 // 4}, r5")         # 0xad4 PDS 3D
         self.i(f"str #{CR_PDS_INV_CSC // 4}, r5")      # 0xae0 coefficient store
-        self.wait(0x138, INV_DONE_3D, CR_EVENT_HOST_CLEAR_0x140)      # spin 0x4b (incl. 0x03 from the early 0xa08), ack 0x140
+        self.wait(CR_INV_DONE, INV_DONE_3D, CR_EVENT_HOST_CLEAR_0x140)      # spin 0x4b (incl. 0x03 from the early 0xa08), ack 0x140
 
     def ta_settle(self, tag):
         """TA must already be paused (0xa74 b0). Spin-read 0x700 until two reads 400
@@ -556,8 +569,8 @@ def build(a):
     a.i(f"st.a.d r17, #{STAGE1_FLAG}, r0 [moe]")          # no stage-1 raise outstanding
     a.i(f"st.a.d r17, #{STAGE1_SAVED_628}, r0 [moe]")
     a.i(f"st.a.d r17, #{SLOT1_INIT}, r0 [moe]")           # slot 1's DPM control is whatever reset left: unset
-    a.i(f"str #{CR_DPM_LOADSEL // 4}, r0")                # 0x65c = 0: clean DPM load-select, so a reset
-    a.i(f"str #{0x630 // 4}, r0")                         # 0x630 = 0: and slot select, leave no stale
+    for reg in INIT_ZERO_REGS:                            # SGX545: 0x65c = 0, a clean DPM load-select,
+        a.i(f"str #{reg // 4}, r0")                       # and 0x630 = 0, the slot select: no stale
                                                           # OOM-shuffle state for the first post-reset 3D
     a.i(f"st.a.d r17, #{PB_TA_LOADED}, r0 [moe]")         # no PB free list loaded yet: an HWR
     a.i(f"st.a.d r17, #{PB_3D_LOADED}, r0 [moe]")         # wiped the HW DPM, so force a reload
@@ -643,30 +656,21 @@ def build(a):
     a.i("wdf")
     a.i("test.and.eq p0, r4, #2")                        # PD clear? -> try PT
     a.i("(p0) ba cc_pt")
-    a.i("limm r2, #8")                                   # BIF_CTRL = INVALDC (dir + PT)
-    a.i(f"str #{0xc00 // 4}, r2")
-    a.i("limm r2, #0")
-    a.i(f"str #{0xc00 // 4}, r2")
+    a.bif_inval(BIF_INVAL_PD, r=2)                       # BIF_CTRL = INVALDC (dir + PT)
     a.i("ba cc_data")
     a.label("cc_pt")
     a.i("test.and.eq p0, r4, #1")                        # PT clear? -> data
     a.i("(p0) ba cc_data")
-    a.i("limm r2, #4")                                   # BIF_CTRL = FLUSH (page-table)
-    a.i(f"str #{0xc00 // 4}, r2")
-    a.i("limm r2, #0")
-    a.i(f"str #{0xc00 // 4}, r2")
+    a.bif_inval(BIF_INVAL_PT, r=2)                       # BIF_CTRL = FLUSH (page-table)
     a.label("cc_data")
-    a.i("test.and.eq p0, r4, #8")                        # DATA clear? -> dispatch
-    a.i("(p0) ba cc_done")
-    a.i("limm r5, #268435456")                           # 0x10000000: MADD cache invalidate
-    a.i(f"ldr r4, #{0x804 // 4}")
-    a.i("wdf")
-    a.i("or r4, r4, r5")
-    a.i(f"str #{0x804 // 4}, r4")
-    a.wait(CR_EVENT_STATUS, 0x04000000, CR_EVENT_HOST_CLEAR)   # MADD done (clobbers r5, r6)
-    a.i(f"ld.a.d r6, r17, #{SA_KCCB} [moe]")             # recompute &command (wait clobbered r6)
-    a.i("wdf")
-    a.i(f"imae r6, r3, #{CMD_WORDS * 4}, r6 [t2=u32]")
+    if HAS_MADD:                                         # (no data-cache invalidate known otherwise)
+        a.i("test.and.eq p0, r4, #8")                    # DATA clear? -> dispatch
+        a.i("(p0) ba cc_done")
+        a.madd_request()                                 # MADD cache invalidate
+        a.wait(CR_EVENT_STATUS, EV_MADD_DONE, CR_EVENT_HOST_CLEAR)   # MADD done (clobbers r5, r6)
+        a.i(f"ld.a.d r6, r17, #{SA_KCCB} [moe]")         # recompute &command (wait clobbered r6)
+        a.i("wdf")
+        a.i(f"imae r6, r3, #{CMD_WORDS * 4}, r6 [t2=u32]")
     a.label("cc_done")
     a.i(f"ld.a.d r7, r6, #{CMD_SERVICE} [moe]")          # type
     a.i(f"ld.a.d r8, r6, #{CMD_DATA1} [moe]")            # data[1] = context
@@ -1120,10 +1124,7 @@ def build(a):
     # and BIF-faulted reading stale background/PDS program offsets (exec base +0/+0x4000
     # instead of +0x1020); only a microkernel restart cleared it. The DDK pulses this on a
     # PD change; we pulse every transfer, which is cheap.
-    a.i("limm r5, #8")                              # BIF_CTRL: INVALDC (flush dir cache)
-    a.i(f"str #{0xc00 // 4}, r5")
-    a.i("limm r5, #0")
-    a.i(f"str #{0xc00 // 4}, r5")                   # restore BIF_CTRL = 0
+    a.bif_inval(BIF_INVAL_PD)                       # BIF_CTRL: INVALDC, then 0
     a.invalidate(CR_PDS_INV1, INV_DONE_3D)
     # transfer's 3D field (b22-26) into 0xa74: xfer cmd word 101
     # (+0x194), masked replace like the render 3D field. r9 = transfer cmd base.
@@ -1439,10 +1440,7 @@ def build(a):
     else:
         a.i("test.and.eq p0, r13, r13")             # render kick? skip INVALDC
     a.i("(p0) ba skip_bif_invaldc")
-    a.i("limm r5, #8")                              # BIF_CTRL: INVALDC (flush dir cache)
-    a.i(f"str #{0xc00 // 4}, r5")
-    a.i("limm r5, #0")
-    a.i(f"str #{0xc00 // 4}, r5")
+    a.bif_inval(BIF_INVAL_PD)                       # BIF_CTRL: INVALDC (flush dir cache)
     a.label("skip_bif_invaldc")
     a.invalidate(CR_PDS_INV0, INV_DONE_TA)
     # 0xa74's TA-flags field (b27-31) is written below, read-modify-write so
@@ -1848,12 +1846,9 @@ def build(a):
         # through A's STALE directory cache and the 0x428 kick is REFUSED. The register VALUES
         # already match the DDK (oracle-clean); this early invalidate -- a HW effect the sim
         # can't model -- is the one structural difference left on the queued route.
-        a.i("limm r5, #268435456")                     # 0x10000000: MADD cache
-        a.i(f"ldr r4, #{0x804 // 4}")
-        a.i("wdf")
-        a.i("or r4, r4, r5")
-        a.i(f"str #{0x804 // 4}, r4")
-        a.wait(CR_EVENT_STATUS, 0x04000000, CR_EVENT_HOST_CLEAR)   # MADD done (b26), ack 0x134
+        if HAS_MADD:
+            a.madd_request()                           # MADD cache
+            a.wait(CR_EVENT_STATUS, EV_MADD_DONE, CR_EVENT_HOST_CLEAR)   # MADD done (b26), ack 0x134
         a.i("limm r5, #1")
         a.i(f"str #{CR_USE_INVAL // 4}, r5")           # 0xa08 USE invalidate
         a.i("limm r5, #0x101f")

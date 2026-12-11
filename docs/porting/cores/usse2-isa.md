@@ -342,6 +342,9 @@ probe page and read back (**hardware**, 2026-12-11):
 | `limm` bits 27-29, 31 | `limm #0xf8000001`, `#0xb8000005`, stored | both stored exactly: all 32 bits load |
 | bitwise immediates | `and d, s, #0xff00` (`205f8080 50010030`), `or d, s, #5` | 0x12345678 gave 0x00005600 and 0x1234567d: the immediate form works, the compressed one (h4-10) included, as the assembler encodes it |
 | `imae d, a, #1, b` | a = 7, b = 100 | 107: an add |
+| `imae d, a, #1, b` with b = 0xffffffff | a = 0x10 | **0x0001000f**: with this encoding (`t2=u32` not set) the addend is b's low 16 bits, zero-extended, so adding -1 this way doesn't subtract. A count-down loop needs another form (`t2=u32`, or `isub`, both untested) |
+| backward branch | `(p0) br #-3` (`000ffffd`) after a forward `br` | lands three instructions back: negative offsets work |
+| stores during a task | three stores, then a loop that never ends; probe read 20 ms and 5 s later | **all three already in memory at 20 ms** while the task still runs: stores aren't held until the task ends |
 
 Why the extra unit without moe (a default pre-increment, as the SGX545 docs describe the
 increment modes) is a **guess**; the microkernel can write every access with `[moe]` and

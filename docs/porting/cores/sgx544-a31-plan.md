@@ -393,6 +393,17 @@ What is in place for the first runs (2026-12-11), and what each run settles:
   43 and 44 to 0x041c and 0x0420; no doc names a register for those words, **U**) made no
   difference either, with `-b all` or with words 43 and 44 alone (C 2026-12-11), so it is off
   by default (`UK_XFER_EXTRA` empty).
+- **Init writes and fault probes** (2026-12-11), bring-up, all off by default:
+  `probe_stock_init=mask` adds writes of the stock init script's part 2 ([sgx544-a31.md](sgx544-a31.md))
+  at every start, after the core's script, one bit each in the table's order (b9 0x0814 =
+  0xffff, also `probe_0814=1`; b3 0x0a74); `probe_init=reg,val,...` now works here too
+  (offsets up to 0xfffc). A job page fault also logs `BIF_INT_STAT`, `BIF_FAULT` whole (CID,
+  SB), `BIF_BANK0`, `BIF_BANK_SET` and each directory list base, naming the idle, firmware,
+  reset and job directories. `probe_list_page=1` (the idle directory, list 0's when no
+  `BIF_BANK0` index sends a requestor elsewhere), `=2` (the firmware's) or `=3` maps
+  `probe_list_page_pages` pages at `probe_list_page_addr`, filled with `probe_list_page_fill`,
+  and logs at unload which words changed; `probe_va0` (the client VMs) now maps on the SGX544
+  too (it was SGX530-only before).
 
 ### Stage 7 (T): geometry, by the TA or by host tiling
 

@@ -584,11 +584,12 @@ static enum drm_gpu_sched_stat pvrsgx_timedout_job(struct drm_sched_job *sched_j
 	lost = sdev->lost || !drm_dev_enter(&sdev->base, &idx);
 	if (lost)
 		goto fail;
-	if (fault)
+	if (fault) {
 		drm_err(&sdev->base, "job page fault at 0x%08x (BIF status 0x%08x); resetting\n",
 			sgx_rd(sdev, SGX_CR_BIF_FAULT) & sdev->cr->bif_fault_addr,
 			sgx_rd(sdev, SGX_CR_BIF_INT_STAT));
-	else	/* the done word: did the firmware ever finish it? */
+		pvrsgx_bif_fault_log(sdev, pvrsgx_mmu_pd_addr(bad->ctx->vm->mmu));
+	} else	/* the done word: did the firmware ever finish it? */
 		drm_err(&sdev->base,
 			"job timed out (ccb %llu, consumed %llu, done word 0x%x for 0x%x, events 0x%08x/0x%08x); resetting\n",
 			bad->ccb_seq, pvrsgx_ccb_consumed(sdev),

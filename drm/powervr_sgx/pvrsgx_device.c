@@ -744,6 +744,135 @@ void pvrsgx_hw_reset(struct pvrsgx_device *sdev)
 	sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR, ~0u);
 	for (u32 i = 0; i < fam->num_init_regs; i++)
 		sgx_wr(sdev, fam->init_regs[i].reg, fam->init_regs[i].val);
+	pvrsgx_probe_init_regs(sdev);
+}
+
+/*
+ * Bring-up (default off): scratch pages at probe_list_page_addr in directories
+ * other than a client VM's, every word probe_list_page_fill, so that an access
+ * through those lists doesn't fault: bit 0 of probe_list_page the idle
+ * directory (list 0 while no job, or a requestor with no BIF_BANK0 index,
+ * runs), bit 1 the firmware's (the EDM's list). The words the GPU changed are
+ * logged when the device goes.
+ */
+static unsigned int probe_list_page;
+module_param(probe_list_page, uint, 0444);
+MODULE_PARM_DESC(probe_list_page, "Bring-up: map scratch pages at probe_list_page_addr in these directories: b0 the idle one (list 0), b1 the firmware's (default 0: off)");
+static unsigned int probe_list_page_addr;
+module_param(probe_list_page_addr, uint, 0444);
+MODULE_PARM_DESC(probe_list_page_addr, "Bring-up: the device address probe_list_page maps (default 0)");
+static unsigned int probe_list_page_pages = 1;
+module_param(probe_list_page_pages, uint, 0444);
+MODULE_PARM_DESC(probe_list_page_pages, "Bring-up: how many pages probe_list_page maps, at most 1024 (default 1)");
+static unsigned int probe_list_page_fill = 0x5a5a5a5a;
+module_param(probe_list_page_fill, uint, 0444);
+MODULE_PARM_DESC(probe_list_page_fill, "Bring-up: the word probe_list_page's pages are filled with (default 0x5a5a5a5a)");
+
+static const char *const probe_list_name[] = { "idle", "firmware" };
+
+static void probe_list_map(struct pvrsgx_device *sdev)
+{
+	u32 bytes = clamp(probe_list_page_pages, 1U, 1024U) * PAGE_SIZE;
+	u32 addr = probe_list_page_addr & PAGE_MASK;
+
+	for (int i = 0; i < ARRAY_SIZE(sdev->probe_list); i++) {
+		struct pvrsgx_mmu *mmu = i ? sdev->kernel_mmu : pvrsgx_idle_mmu(sdev);
+		struct pvrsgx_kmem *km;
+		u32 *p;
+
+		if (!(probe_list_page & BIT(i)))
+			continue;
+		if (i && mmu == pvrsgx_idle_mmu(sdev) && sdev->probe_list[0]) {
+			drm_warn(&sdev->base, "probe_list_page: the idle directory is the firmware's\n");
+			continue;
+		}
+		if ((u64)addr + bytes > SZ_4G || !pvrsgx_mmu_range_empty(mmu, addr, bytes)) {
+			drm_warn(&sdev->base, "probe_list_page: 0x%08x +0x%x is taken in the %s directory\n",
+				 addr, bytes, probe_list_name[i]);
+			continue;
+		}
+		km = kzalloc_obj(*km);
+		if (!km)
+			continue;
+		km->mmu = mmu;
+		if (pvrsgx_kmem_alloc(sdev, km, addr, bytes, 0, 0)) {
+			drm_warn(&sdev->base, "probe_list_page: no pages\n");
+			kfree(km);
+			continue;
+		}
+		p = km->cpu;
+		for (u32 w = 0; w < bytes / 4; w++)
+			p[w] = probe_list_page_fill;
+		/* The pattern is in memory before the GPU can read it. */
+		wmb();
+		sdev->probe_list[i] = km;
+		drm_warn(&sdev->base, "probe_list_page: 0x%08x +0x%x mapped in the %s directory, filled with 0x%08x\n",
+			 addr, bytes, probe_list_name[i], probe_list_page_fill);
+	}
+}
+
+/* Before the directories go: what the GPU changed in the scratch pages, then the pages. */
+static void probe_list_unmap(struct pvrsgx_device *sdev)
+{
+	for (int i = 0; i < ARRAY_SIZE(sdev->probe_list); i++) {
+		struct pvrsgx_kmem *km = sdev->probe_list[i];
+		u32 changed = 0, first = 0;
+		u32 *p;
+
+		if (!km)
+			continue;
+		p = km->cpu;
+		for (u32 w = 0; w < km->size / 4; w++) {
+			if (p[w] == probe_list_page_fill)
+				continue;
+			if (!changed++)
+				first = w;
+		}
+		if (changed)
+			drm_info(&sdev->base, "probe_list_page (%s): %u words changed, the first at 0x%08x: 0x%08x\n",
+				 probe_list_name[i], changed, km->dev_addr + first * 4, p[first]);
+		else
+			drm_info(&sdev->base, "probe_list_page (%s): no word changed\n", probe_list_name[i]);
+		pvrsgx_kmem_free(sdev, km);
+		kfree(km);
+		sdev->probe_list[i] = NULL;
+	}
+}
+
+/*
+ * A page fault's BIF state: BIF_INT_STAT, BIF_FAULT whole (CID b0-3, SB b4-8,
+ * the page b12-31; docs/UKERNEL.md, the register table), BIF_BANK0, BIF_BANK_SET
+ * and every directory list base that is set, named when it is one of the
+ * driver's directories or @client_pd (the faulting job's VM, 0 for none).
+ */
+void pvrsgx_bif_fault_log(struct pvrsgx_device *sdev, u32 client_pd)
+{
+	const struct pvrsgx_core_regs *cr = sdev->cr;
+	u32 stat = sgx_rd(sdev, SGX_CR_BIF_INT_STAT), fault = sgx_rd(sdev, SGX_CR_BIF_FAULT);
+
+	drm_err(&sdev->base,
+		"BIF: int stat 0x%08x (requestors 0x%x, type %u), fault 0x%08x (page 0x%08x, CID %u, SB %u), bank0 0x%08x, bank set 0x%08x\n",
+		stat, stat & cr->bif_int_stat_fault_req,
+		(stat & cr->bif_int_stat_fault_type) >> __ffs(cr->bif_int_stat_fault_type),
+		fault, fault & cr->bif_fault_addr, fault & 0xf, (fault >> 4) & 0x1f,
+		cr->bif_bank0 ? sgx_rd(sdev, cr->bif_bank0) : 0,
+		cr->bif_bank_set ? sgx_rd(sdev, cr->bif_bank_set) : 0);
+	for (u32 i = 0; i < sdev->family->num_dir_lists; i++) {
+		u32 v = sgx_rd(sdev, sgx_cr_bif_dir_list_base(i));
+		const char *what = "";
+
+		if (!v)
+			continue;
+		if (v == pvrsgx_mmu_pd_addr(sdev->kernel_mmu))
+			what = " (the firmware's)";
+		else if (sdev->idle_mmu && v == pvrsgx_mmu_pd_addr(sdev->idle_mmu))
+			what = " (idle)";
+		else if (v == pvrsgx_mmu_pd_addr(sdev->reset_mmu))
+			what = " (reset scratch)";
+		else if (client_pd && v == client_pd)
+			what = " (the job's VM)";
+		drm_err(&sdev->base, "BIF: directory list %u = 0x%08x%s\n", i, v, what);
+	}
 }
 
 /* Bring-up of a core with no microkernel (@hw_only), after every power-up. */
@@ -833,6 +962,7 @@ static void pvrsgx_device_release(struct drm_device *drm, void *arg)
 	mutex_destroy(&sdev->pb_lock);
 	pvrsgx_kobj_fini(sdev);
 	pvrsgx_fw_fini(sdev);
+	probe_list_unmap(sdev);
 	__free_page(sdev->reset_page);
 	/* The reset directory still names the scratch page's tables, never the page. */
 	pvrsgx_mmu_destroy(sdev->reset_mmu);
@@ -847,6 +977,7 @@ static void hw_only_release(struct drm_device *drm, void *arg)
 {
 	struct pvrsgx_device *sdev = arg;
 
+	probe_list_unmap(sdev);
 	__free_page(sdev->reset_page);
 	pvrsgx_mmu_destroy(sdev->reset_mmu);
 	pvrsgx_mmu_destroy(sdev->idle_mmu);
@@ -869,6 +1000,7 @@ static int hw_only_init(struct pvrsgx_device *sdev)
 	err = drmm_add_action_or_reset(&sdev->base, hw_only_release, sdev);
 	if (err)
 		return err;
+	probe_list_map(sdev);
 	err = irq_setup(sdev);
 	if (err)
 		return err;
@@ -932,6 +1064,7 @@ int pvrsgx_device_init(struct pvrsgx_device *sdev)
 	err = drmm_add_action_or_reset(&sdev->base, pvrsgx_device_release, sdev);
 	if (err)
 		return err;
+	probe_list_map(sdev);
 
 	err = irq_setup(sdev);
 	if (err)

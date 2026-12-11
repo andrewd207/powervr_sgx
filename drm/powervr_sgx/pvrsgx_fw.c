@@ -150,11 +150,70 @@ MODULE_PARM_DESC(probe_edm_data, "Bring-up (SGX530, edm_init): event PDS data wo
 module_param(probe_edm_info, uint, 0444);
 MODULE_PARM_DESC(probe_edm_info, "Bring-up (SGX530, edm_init): event PDS info word instead of 0x13d01 (default 0, off)");
 
-/* Bring-up probe (SGX530): extra init writes, reg,value pairs, after the core's script. */
+/* Bring-up probe (SGX530, SGX544): extra init writes, reg,value pairs, after the core's script. */
 static unsigned int probe_init[32];
 static int probe_init_n;
 module_param_array(probe_init, uint, &probe_init_n, 0444);
-MODULE_PARM_DESC(probe_init, "Bring-up (SGX530): reg,value pairs written after the init script (default none)");
+MODULE_PARM_DESC(probe_init, "Bring-up (SGX530, SGX544): reg,value pairs written after the init script, at every start (default none)");
+
+/*
+ * Bring-up (SGX544, default off): registers of the stock init script's part 2
+ * (docs/porting/cores/sgx544-a31.md, "Part 2 of the stock init script") that
+ * the core's own script doesn't write, to test which of them a transfer needs.
+ * probe_stock_init selects them by bit, in the table's order; probe_0814 is
+ * bit 9 alone. Written after the core's script at every start (after every
+ * reset), before probe_init's pairs.
+ */
+static const struct pvrsgx_core_init_reg sgx544_stock_init[] = {
+	{ 0x013c, 0 },			/* bit 0 */
+	{ 0x0a7c, 0 },			/* 1 */
+	{ 0x0a80, 0 },			/* 2 */
+	{ 0x0a74, 0x00208200 },		/* 3 */
+	{ 0x0abc, 0x00000040 },		/* 4 */
+	{ 0x0ab8, 0x00000001 },		/* 5 */
+	{ 0x0800, 0x00000010 },		/* 6 */
+	{ 0x0818, 0 },			/* 7 */
+	{ 0x0804, 0x00000c00 },		/* 8 */
+	{ 0x0814, 0x0000ffff },		/* 9 */
+	{ 0x0a00, 0x0007c000 },		/* 10 */
+	{ 0x0b30, 0x00000100 },		/* 11 */
+	{ 0x4808, 0x00000004 },		/* 12, the master's */
+	{ 0x4144, 0x000003e8 },		/* 13, the master's */
+	{ 0x414c, 0 },			/* 14, the master's */
+	{ 0xcba0, 0x00002e0e },		/* 15, core 1's */
+	{ 0x8ba0, 0x0000066c },		/* 16, core 0's */
+	{ 0x0bb4, 0 },			/* 17 */
+};
+#define STOCK_INIT_0814	BIT(9)
+static unsigned int probe_stock_init;
+module_param(probe_stock_init, uint, 0444);
+MODULE_PARM_DESC(probe_stock_init, "Bring-up (SGX544): bit mask of the stock init script's part-2 writes to add at every start, in sgx544-a31.md's table order: b0 0x013c, b1 0x0a7c, b2 0x0a80, b3 0x0a74, b4 0x0abc, b5 0x0ab8, b6 0x0800, b7 0x0818, b8 0x0804, b9 0x0814, b10 0x0a00, b11 0x0b30, b12 0x4808, b13 0x4144, b14 0x414c, b15 0xcba0, b16 0x8ba0, b17 0x0bb4 (default 0)");
+static bool probe_0814;
+module_param(probe_0814, bool, 0444);
+MODULE_PARM_DESC(probe_0814, "Bring-up (SGX544): write 0x0814 = 0xffff at every start, as probe_stock_init bit 9 (default off)");
+
+/* The bring-up init writes: probe_stock_init (SGX544), then probe_init (SGX530, SGX544). */
+void pvrsgx_probe_init_regs(struct pvrsgx_device *sdev)
+{
+	u32 core = sdev->family->core;
+	u32 stock = probe_stock_init | (probe_0814 ? STOCK_INIT_0814 : 0);
+	u32 limit = core == 544 ? 0x10000 : 0x4000;
+
+	for (u32 i = 0; core == 544 && i < ARRAY_SIZE(sgx544_stock_init); i++) {
+		if (!(stock & BIT(i)))
+			continue;
+		drm_warn(&sdev->base, "probe: stock init 0x%04x = 0x%08x\n",
+			 sgx544_stock_init[i].reg, sgx544_stock_init[i].val);
+		sgx_wr(sdev, sgx544_stock_init[i].reg, sgx544_stock_init[i].val);
+	}
+	for (int i = 0; (core == 530 || core == 544) && i + 1 < probe_init_n; i += 2) {
+		if (probe_init[i] >= limit || probe_init[i] & 3)
+			continue;
+		drm_warn(&sdev->base, "probe: init 0x%04x = 0x%08x\n",
+			 probe_init[i], probe_init[i + 1]);
+		sgx_wr(sdev, probe_init[i], probe_init[i + 1]);
+	}
+}
 
 static bool probe_530(struct pvrsgx_device *sdev, unsigned int v)
 {
@@ -699,13 +758,7 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 		}
 		sgx_wr(sdev, fam->init_regs[i].reg, val);
 	}
-	for (int i = 0; fam->core == 530 && i + 1 < probe_init_n; i += 2) {
-		if (probe_init[i] >= 0x4000 || probe_init[i] & 3)
-			continue;
-		drm_warn(&sdev->base, "probe: init 0x%04x = 0x%08x\n",
-			 probe_init[i], probe_init[i + 1]);
-		sgx_wr(sdev, probe_init[i], probe_init[i + 1]);
-	}
+	pvrsgx_probe_init_regs(sdev);
 	/*
 	 * Code bases 0-9 the pixel shader heap, 10-13 the vertex shader heap, 15
 	 * ours. A client's PDS program can name any of them, so 14 is a second

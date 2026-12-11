@@ -209,6 +209,8 @@ struct pvrsgx_device {
 	struct pvrsgx_mmu *reset_mmu;
 	/** @reset_page: The page every address of @reset_mmu maps. */
 	struct page *reset_page;
+	/** @probe_list: Bring-up scratch pages in the idle and firmware directories (probe_list_page). */
+	struct pvrsgx_kmem *probe_list[2];
 
 	/** @fw: The microkernel and its buffers. */
 	struct pvrsgx_fw fw;
@@ -540,6 +542,7 @@ void pvrsgx_share_fw_heaps(struct pvrsgx_device *sdev, struct pvrsgx_mmu *mmu);
 int pvrsgx_device_init(struct pvrsgx_device *sdev);
 void pvrsgx_device_unplug(struct pvrsgx_device *sdev);
 void pvrsgx_hw_reset(struct pvrsgx_device *sdev);
+void pvrsgx_bif_fault_log(struct pvrsgx_device *sdev, u32 client_pd);
 void pvrsgx_hw_start(struct pvrsgx_device *sdev);
 void pvrsgx_hw_stop(struct pvrsgx_device *sdev);
 void pvrsgx_hw_unplug(struct pvrsgx_device *sdev);

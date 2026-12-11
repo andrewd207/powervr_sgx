@@ -351,6 +351,10 @@ XFER_EXTRA = []
 # third invalidate register (CACHE_INVAL_LAST). With DCU_INVAL, each event
 # task invalidates the DCU before its first load; with XFER_CACHE_INVAL,
 # k_transfer invalidates DCU, TCU and the last register before its 3D kick.
+# k_transfer replaces 0x0a74's 3D field with command word 101's
+# (XFER_A74_FIELD; XFER_A74_MASK_CMD: masked to the field first).
+XFER_A74_FIELD = 0x07c00000
+XFER_A74_MASK_CMD = False
 DCU_INVAL = None
 TCU_INVAL = None
 CACHE_INVAL_LAST = None

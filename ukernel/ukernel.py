@@ -1194,8 +1194,11 @@ def build(a):
     # (+0x194), masked replace like the render 3D field. r9 = transfer cmd base.
     a.i("ld.a.d r5, r9, #%d [moe]" % (0x194 // 4))   # xfer cmd+0x194 = 3D flags
     a.i(f"ldr r6, #{0xa74 // 4}")
-    a.i("limm r7, #0xf83fffff")                      # ~0x07c00000: keep all but the 3D field
+    a.i(f"limm r7, #{~XFER_A74_FIELD & 0xffffffff:#x}")  # keep all but the 3D field
     a.i("wdf")
+    if XFER_A74_MASK_CMD:                            # only the field from the command word
+        a.i(f"limm r4, #{XFER_A74_FIELD:#x}")
+        a.i("and r5, r5, r4")
     a.i("and r6, r6, r7")
     a.i("or r5, r5, r6")
     a.i(f"str #{0xa74 // 4}, r5")

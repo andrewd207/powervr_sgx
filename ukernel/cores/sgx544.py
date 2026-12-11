@@ -120,6 +120,12 @@ CACHE_INVAL_LAST = 0xa08
 # with the DCU off and no done bit the task still goes on. UK_DCU_INVAL=0
 # builds the image without either.
 EVENT_DCU_INVAL = XFER_CACHE_INVAL = os.environ.get("UK_DCU_INVAL", "1") != "0"
+# 0x0a74, a pixel/PDS-side configuration register (init 0x00208200, the
+# driver's sgx544_init_a74=1): each transfer replaces its bits 22-25 with
+# those of command word 101 (+0x194), the rest kept (G, to test; the fact
+# sheet, "Cache units"). The SGX545's field is b22-26.
+XFER_A74_FIELD = 0x03c00000
+XFER_A74_MASK_CMD = True
 
 # ---- init -------------------------------------------------------------------
 # init writes nothing to the DPM here: the SGX545's load-select and slot-select

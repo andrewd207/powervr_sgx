@@ -37,6 +37,10 @@
 #define SGX545_CR_DPM_TA_PAGES			0x0724
 #define SGX545_CR_DPM_GBL_PAGES			0x072c
 
+/* EVENT_TIMER (SGX544): b24 runs it, b0-23 are its period in core clocks. */
+#define   SGX_CR_EVENT_TIMER_ENABLE		BIT(24)
+#define   SGX_CR_EVENT_TIMER_PERIOD		GENMASK(23, 0)
+
 /*
  * SGX544MP (docs/porting/cores/sgx544-a31.md): a 64 KiB window of 16 KiB
  * banks. Bank 0 holds the single-core layout, the master's registers start at

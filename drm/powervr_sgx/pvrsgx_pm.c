@@ -116,8 +116,13 @@ static int pvrsgx_runtime_suspend(struct device *dev)
 		return -EBUSY;
 	/* Lost too: after a failed start the clocks are still on (fw_stop's second branch). */
 	mutex_lock(&sdev->reset_lock);
-	pvrsgx_fw_stop(sdev);
+	if (sdev->hw_only)
+		pvrsgx_hw_stop(sdev);
+	else
+		pvrsgx_fw_stop(sdev);
 	mutex_unlock(&sdev->reset_lock);
+	/* A device tree SoC's own GPU clocks and reset, if it has them; the domain follows. */
+	pvrsgx_of_power_off(sdev);
 	/*
 	 * Power-off resets the BIF: no cached walk can reach retired mappings.
 	 * Drain waiters here rather than waiting for unrelated future GPU work.
@@ -131,12 +136,20 @@ static int pvrsgx_runtime_suspend(struct device *dev)
 static int pvrsgx_runtime_resume(struct device *dev)
 {
 	struct pvrsgx_device *sdev = dev_get_drvdata(dev);
+	int err;
 
 	if (!sdev)
 		return 0;
+	err = pvrsgx_of_power_on(sdev);
+	if (err)
+		return err;
 	/* A failed start loses the device: run_job then fails every job with -EIO. */
 	mutex_lock(&sdev->reset_lock);
-	if (!sdev->lost && pvrsgx_fw_start(sdev)) {
+	if (sdev->hw_only) {
+		/* The whole power-up order again: nothing survives a power-off. */
+		if (!sdev->lost)
+			pvrsgx_hw_start(sdev);
+	} else if (!sdev->lost && pvrsgx_fw_start(sdev)) {
 		drm_err(&sdev->base, "microkernel did not start on resume: device lost\n");
 		pvrsgx_fw_stop(sdev);
 		sdev->lost = true;
@@ -169,12 +182,14 @@ static int pvrsgx_suspend(struct device *dev)
 		return -EBUSY;
 	}
 
-	err = pvrsgx_job_quiesce(sdev);
-
-	if (err)
-		return err;
+	/* A bring-up core runs no jobs. */
+	if (!sdev->hw_only) {
+		err = pvrsgx_job_quiesce(sdev);
+		if (err)
+			return err;
+	}
 	err = pm_runtime_force_suspend(dev);
-	if (err)
+	if (err && !sdev->hw_only)
 		pvrsgx_job_unquiesce(sdev);
 	return err;
 }
@@ -184,7 +199,8 @@ static int pvrsgx_resume(struct device *dev)
 	struct pvrsgx_device *sdev = dev_get_drvdata(dev);
 	int err = pm_runtime_force_resume(dev);
 
-	pvrsgx_job_unquiesce(sdev);
+	if (!sdev->hw_only)
+		pvrsgx_job_unquiesce(sdev);
 	return err;
 }
 

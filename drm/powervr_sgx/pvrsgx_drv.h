@@ -39,6 +39,7 @@ struct drm_powervr_sgx_obj_array;
 struct pvrsgx_device;
 
 struct pvrsgx_device *pvrsgx_alloc(struct device *dev);
+struct pvrsgx_device *pvrsgx_alloc_hw_only(struct device *dev);
 int pvrsgx_probe_common(struct pvrsgx_device *sdev);
 void pvrsgx_remove_common(struct pvrsgx_device *sdev);
 void pvrsgx_shutdown_common(struct pvrsgx_device *sdev);
@@ -61,9 +62,13 @@ static inline void pvrsgx_aux_unregister(void) { }
 #if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_OF)
 int pvrsgx_of_register(void);
 void pvrsgx_of_unregister(void);
+int pvrsgx_of_power_on(struct pvrsgx_device *sdev);
+void pvrsgx_of_power_off(struct pvrsgx_device *sdev);
 #else
 static inline int pvrsgx_of_register(void) { return 0; }
 static inline void pvrsgx_of_unregister(void) { }
+static inline int pvrsgx_of_power_on(struct pvrsgx_device *sdev) { return 0; }
+static inline void pvrsgx_of_power_off(struct pvrsgx_device *sdev) { }
 #endif
 
 void *pvrsgx_obj_array_get(const struct drm_powervr_sgx_obj_array *in, u32 obj_size,

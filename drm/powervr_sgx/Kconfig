@@ -57,7 +57,10 @@ config DRM_POWERVR_SGX_OF
 
 	  On the Allwinner A31 it only powers the SGX544MP2 up, logs its core
 	  ID and revision, powers it down and refuses it: the driver can't
-	  run that core yet.
+	  run that core yet. For bring-up, powervr_sgx.sgx544_bringup=1
+	  binds it instead with no microkernel and no render node: every
+	  runtime resume resets it and sets up its BIF and interrupt, and
+	  debugfs reads its registers and runs its event timer.
 
 	  Say N unless this kernel is for such an SoC.
 

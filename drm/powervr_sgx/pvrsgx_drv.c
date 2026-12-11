@@ -274,6 +274,30 @@ struct pvrsgx_device *pvrsgx_alloc(struct device *dev)
 }
 
 /*
+ * A core in bring-up with no microkernel (struct pvrsgx_device.hw_only): no
+ * render node and no file operations, so nothing reaches it but debugfs.
+ */
+static const struct drm_driver pvrsgx_drm_driver_hw_only = {
+#if defined(CONFIG_DEBUG_FS)
+	.debugfs_init = pvrsgx_debugfs_init,
+#endif
+	.name = PVRSGX_DRIVER_NAME,
+	.desc = PVRSGX_DRIVER_DESC,
+	.major = PVRSGX_DRIVER_MAJOR,
+	.minor = PVRSGX_DRIVER_MINOR,
+};
+
+struct pvrsgx_device *pvrsgx_alloc_hw_only(struct device *dev)
+{
+	struct pvrsgx_device *sdev = devm_drm_dev_alloc(dev, &pvrsgx_drm_driver_hw_only,
+							struct pvrsgx_device, base);
+
+	if (!IS_ERR(sdev))
+		sdev->hw_only = true;
+	return sdev;
+}
+
+/*
  * Stop the GPU as it is powered, then undo runtime PM: a suspended GPU is
  * stopped already, and undoing runtime PM first could let a parent (ti-sysc)
  * gate its clocks while the stop still writes registers.
@@ -325,7 +349,10 @@ void pvrsgx_shutdown_common(struct pvrsgx_device *sdev)
 	if (!sdev)
 		return;
 	active = pm_runtime_get_if_active(sdev->base.dev);
-	pvrsgx_job_unplug(sdev);
+	if (sdev->hw_only)
+		pvrsgx_hw_unplug(sdev);
+	else
+		pvrsgx_job_unplug(sdev);
 	if (active > 0)
 		pm_runtime_put_noidle(sdev->base.dev);
 }

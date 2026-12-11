@@ -10,7 +10,10 @@
  *
  * On the Allwinner A31 the GPU node has its own clocks, reset and power
  * domain. Its SGX544MP2 is not a core this driver can run: it is powered,
- * identified and refused (docs/porting/cores/sgx544-a31.md).
+ * identified and refused (docs/porting/cores/sgx544-a31.md). With
+ * sgx544_bringup it is instead brought up without a microkernel, its clocks
+ * and reset switched with runtime PM, for the tests of the bring-up plan's
+ * stage 2 through debugfs (docs/porting/cores/sgx544-a31-plan.md).
  */
 
 #include <linux/bitfield.h>
@@ -63,12 +66,103 @@ struct pvrsgx_of_soc {
 	int (*probe)(struct platform_device *pdev, const struct pvrsgx_of_soc *soc);
 };
 
+/*
+ * Bring-up (Allwinner A31, default off): bring the SGX544MP2 up with no
+ * microkernel instead of refusing it after identifying it.
+ */
+static bool sgx544_bringup;
+module_param(sgx544_bringup, bool, 0444);
+MODULE_PARM_DESC(sgx544_bringup, "Bring-up (Allwinner A31): reset the SGX544MP2 and set up its BIF and interrupt at every power-up, no microkernel, debugfs only (default off: identify and refuse it)");
+
+/*
+ * A GPU node's own clocks and reset (struct pvrsgx_device.soc), after its
+ * power domain is up: the settle time, the reset deasserted, the clocks on in
+ * their order. Nothing to do without them.
+ */
+int pvrsgx_of_power_on(struct pvrsgx_device *sdev)
+{
+	struct pvrsgx_soc_power *p = &sdev->soc;
+	int err;
+
+	if (!p->rst || p->on)
+		return 0;
+	fsleep(p->settle_us);
+	err = reset_control_deassert(p->rst);
+	if (err)
+		return err;
+	err = clk_bulk_prepare_enable(p->num_clks, p->clks);
+	if (err) {
+		reset_control_assert(p->rst);
+		return err;
+	}
+	p->on = true;
+	return 0;
+}
+
+/* The clocks off, then the reset asserted; the domain goes after. */
+void pvrsgx_of_power_off(struct pvrsgx_device *sdev)
+{
+	struct pvrsgx_soc_power *p = &sdev->soc;
+
+	if (!p->on)
+		return;
+	clk_bulk_disable_unprepare(p->num_clks, p->clks);
+	reset_control_assert(p->rst);
+	p->on = false;
+}
+
 /* The DDK's wait between clearing the R_PRCM GPU gate and the reset. */
 #define SUN6I_GPU_POWER_UP_US			2000
 
 /* In the order the A31's DDK enables them; disabled in reverse. */
 static const char * const sun6i_gpu_clks[] = { "hyd", "core", "sys", "mem" };
 #define SUN6I_GPU_CLK_CORE			1
+
+/*
+ * sgx544_bringup: the common probe, which identifies the core, resets it and
+ * sets up its BIF and interrupt (struct pvrsgx_device.hw_only). The platform
+ * bus has the power domain on while the device probes; runtime PM then
+ * switches it, the clocks and the reset, and every resume redoes the whole
+ * power-up order.
+ */
+static int pvrsgx_of_bringup_sun6i(struct platform_device *pdev,
+				   const struct pvrsgx_of_soc *soc, void __iomem *regs,
+				   struct clk_bulk_data *clks, struct reset_control *rst)
+{
+	struct device *dev = &pdev->dev;
+	struct pvrsgx_device *sdev;
+	int err, irq;
+
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0)
+		return irq;
+	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (err)
+		return err;
+	dma_set_max_seg_size(dev, UINT_MAX);
+
+	sdev = pvrsgx_alloc_hw_only(dev);
+	if (IS_ERR(sdev))
+		return PTR_ERR(sdev);
+	sdev->family = pvrsgx_core_family_get(soc->core);
+	sdev->irq = irq;
+	sdev->regs = regs;
+	sdev->soc.clks = clks;
+	sdev->soc.num_clks = ARRAY_SIZE(sun6i_gpu_clks);
+	sdev->soc.rst = rst;
+	sdev->soc.settle_us = SUN6I_GPU_POWER_UP_US;
+	platform_set_drvdata(pdev, sdev);
+
+	err = pvrsgx_of_power_on(sdev);
+	if (err)
+		return dev_err_probe(dev, err, "switching the GPU clocks on\n");
+	dev_info(dev, "SGX%u bring-up, %lu MHz\n", soc->core,
+		 clk_get_rate(clks[SUN6I_GPU_CLK_CORE].clk) / 1000000);
+	err = pvrsgx_probe_common(sdev);
+	if (err)
+		pvrsgx_of_power_off(sdev);
+	return err;
+}
 
 static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
 				 const struct pvrsgx_of_soc *soc)
@@ -104,6 +198,9 @@ static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
 	rst = devm_reset_control_get_exclusive(dev, NULL);
 	if (IS_ERR(rst))
 		return dev_err_probe(dev, PTR_ERR(rst), "getting the reset\n");
+
+	if (sgx544_bringup)
+		return pvrsgx_of_bringup_sun6i(pdev, soc, regs, clks, rst);
 
 	/* The power domain: runtime resume clears the R_PRCM GPU gate. */
 	err = devm_pm_runtime_enable(dev);
@@ -220,14 +317,22 @@ static int pvrsgx_of_probe(struct platform_device *pdev)
 	return soc->probe(pdev, soc);
 }
 
+/* Then the GPU node's own clocks and reset off, if it has them and they are on. */
 static void pvrsgx_of_remove(struct platform_device *pdev)
 {
-	pvrsgx_remove_common(platform_get_drvdata(pdev));
+	struct pvrsgx_device *sdev = platform_get_drvdata(pdev);
+
+	pvrsgx_remove_common(sdev);
+	pvrsgx_of_power_off(sdev);
 }
 
 static void pvrsgx_of_shutdown(struct platform_device *pdev)
 {
-	pvrsgx_shutdown_common(platform_get_drvdata(pdev));
+	struct pvrsgx_device *sdev = platform_get_drvdata(pdev);
+
+	pvrsgx_shutdown_common(sdev);
+	if (sdev)
+		pvrsgx_of_power_off(sdev);
 }
 
 /* The GPU node sits in a ti-sysc module, which clocks and powers it. */

@@ -312,9 +312,9 @@ In the order the plan's stage 4 and 5 need them:
 
 | what | why it's open | how to settle it |
 |---|---|---|
-| `idf` | not emitted | the instrument |
+| `idf`, writes that never complete | see sgx544-a31.md "Ten stores per EDM task" | stage 5 blocker: the store-completion path |
 | `ba`, `setl`, `savl` | not emitted (the SGX545's `setl`/`savl` came from the hardware, not an oracle) | the instrument (stage 4) |
-| test h12-15 | values 0, 4, 8, 12 without a clear meaning | the instrument: a test per value, read through a predicated store |
+| test h12-15 for float and vector tests | no effect on scalar integer tests (hardware) | the instrument, once a task can store more than ten words |
 | `mov` (class 0x05) | not usable from the corpus | not needed: `or d, s, #0` |
 | the event PDS, `EDM_TASK_REG` and `USE_CODE_BASE` unit | not ISA (plan §5 items 4-5) | stage 4 |
 
@@ -336,6 +336,8 @@ probe page and read back (**hardware**, 2026-12-11):
 | ld/st address rule | `st.a.d` and `ld.a.d` at #0-#3, each with and without `[moe]` (h21) | **h21 decides, for loads and stores alike.** Without moe: base + 4·(i + 1), the SGX545 rule (st #0 at +0x4, st #1 at +0x8, ld #0 from +0x4, ld #2 from +0xc). With moe: base + 4·i (st #1 at +0x4, #2 at +0x8, ld #2 from +0x8) |
 | `ld.a.q` | `ld.a.q r4, base, #0`, no moe | r4 = the word at +0x8, r5 = the word at +0xc: **size 3 loads 64 bits into two consecutive registers**, and the offset unit is the access size (base + 8·(0 + 1)) |
 | branch targets | `br #5` forward, then `br #-5` back to a store | both landed: **relative to the branch, sign-extended from bit 19** |
+| `test` h12-15 | `test.and.ne p0, r1, r2 [h12_15=n]` with n = 0, 4, 8, 12, r2 = 0xffffffff, r1 = one byte set (each of the four), p0 read through `(p0) br`; controls with the AND zero | **no effect on a scalar integer test**: every case with a byte set gave p0 = 1, the zero AND gave 0 (n = 0 and 8). What it does for float or vector tests is still open. The predicate write and `(p0) br` work both ways |
+| `idf` | `00000000 f8200000` (op 0 of the other group) and with h14 (`f8204000`) after stores | executes; path 0 changes nothing seen, path 1 counts as a write against the ten-store limit and a `wdf` after it never returns (sgx544-a31.md, "Ten stores per EDM task") |
 | `limm` bits 27-29, 31 | `limm #0xf8000001`, `#0xb8000005`, stored | both stored exactly: all 32 bits load |
 | bitwise immediates | `and d, s, #0xff00` (`205f8080 50010030`), `or d, s, #5` | 0x12345678 gave 0x00005600 and 0x1234567d: the immediate form works, the compressed one (h4-10) included, as the assembler encodes it |
 | `imae d, a, #1, b` | a = 7, b = 100 | 107: an add |

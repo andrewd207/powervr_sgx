@@ -1,0 +1,182 @@
+# Copyright © 2026 Joseph Telaak
+# SPDX-License-Identifier: MIT
+#
+# USSE2 (SGX544, sgx2.xml) in the text notation: "<text> ; <lo> <hi>".
+# The first part is every word docs/porting/cores/usse2-isa.md quotes in
+# full for the classes sgx2.xml describes; "page: <text>" is the page's own
+# text for it, which sgx2_tools_test.py compares with ours after dropping
+# the items the page leaves out ("page-differs:" lines are reported, not
+# failed: the page's text doesn't fit the word). This list lives apart from
+# ../*.txt, which are SGX545 lists.
+
+# --- usse2-isa.md: nop and the end candidate ---------------------------------
+nop [nosched]                                  ; 00000000 f8000940 ; page: nop [nosched]
+nop                                            ; 00000000 f8000140 ; page: nop
+nop [end_guess]                                ; 00000000 f8040140
+
+# --- usse2-isa.md: limm (the immediate's bit positions) ----------------------
+limm r124, #3072 [skipinv]                     ; 0f800c00 fca00000 ; page: limm r124, #3072
+limm r124, #1048576 [skipinv]                  ; 0f900000 fca00000 ; page: limm r124, #1048576
+limm r124, #2097152 [skipinv]                  ; 0f800000 fca00010 ; page: limm r124, #2097152
+limm r124, #4194304 [skipinv]                  ; 0f800000 fca00020 ; page: limm r124, #4194304
+limm r124, #33554432 [skipinv]                 ; 0f800000 fca00100 ; page: limm r124, #33554432
+limm r124, #67108864 [skipinv]                 ; 0f800000 fca01000 ; page: limm r124, #67108864
+limm r124, #1073741824 [skipinv]               ; 0f800000 fca10000 ; page: limm r124, #1073741824
+limm pa26, #4 [skipinv]                        ; 03400004 fca00002 ; page: limm pa26, #4
+
+# --- usse2-isa.md: bitwise -----------------------------------------------------
+and o0, pa4, pa0 [skipinv rpt=4]               ; a0000200 50803001 ; page: and o0, pa4, pa0 [rpt=4]
+or o0, pa4, pa0 [skipinv rpt=4]                ; a0000200 50803009 ; page: or o0, pa4, pa0 [rpt=4]
+xor o0, pa4, pa0 [skipinv rpt=4]               ; a0000200 58803001 ; page: xor o0, pa4, pa0 [rpt=4]
+xor.inv o0, pa0, #0 [skipinv rpt=4]            ; a0000000 58813801 ; page: xor.inv o0, pa0, #0 [rpt=4]
+shl o0, pa0, pa4 [skipinv rpt=4]               ; a0000004 60803001 ; page: shl o0, pa0, pa4 [rpt=4]
+shr o0, pa0, pa4 [skipinv rpt=4]               ; a0000004 68803001 ; page: shr o0, pa0, pa4 [rpt=4]
+asr o0, pa0, pa4 [skipinv rpt=4]               ; a0000004 68803009 ; page: asr o0, pa0, pa4 [rpt=4]
+or r0, sa12, #0 [skipinv]                      ; e0000600 50810008 ; page: or r0, sa12, #0
+and o0, sa10, pa0 [skipinv rpt=4]              ; e0000500 50803001 ; page-differs: and o0, sa10, pa0
+and pa0, sa10, pa0 [skipinv]                   ; e0000500 50800002 ; page-differs: and o0, sa10, pa0
+
+# --- usse2-isa.md: imae, ima16, ima32 -----------------------------------------
+imae.sgn pa0, pa1, #16, sa10 [skipinv t2=u32]  ; b000480a a8820886 ; page: imae.sgn pa0, pa1, #16, sa10 [t2=u32]
+imae pa26, pa26, g45, g17 [skipinv nosched t2=u32] ; 5346b6d1 a8c30086 ; page: imae pa26, pa26, g45, g17 [nosched t2=u32]
+imae pa0, r124, pa26, pa0 [skipinv t2=u32]     ; a01f0d00 a8800082 ; page: imae pa0, r124, pa26, pa0 [t2=u32]
+ima32 pa0, r124, pa10, pa0                     ; a01f0500 d0000002 ; page: ima32 pa0, r124, pa10, pa0
+ima16.sgn idx1, r124, #2, sa10 [skipinv f1=u8] ; b03f010a a08a0842 ; page: ima16.sgn idx1, r124, #2, sa10 [f1=u8]
+
+# --- usse2-isa.md: test and testmask (the page gives the condition) ------------
+testmask.fsub.gt.dword pa0, pa0, pa2 [skipinv nosched h12_15=8] ; a0138002 78c08aa2
+test.fsub.gt p0, pa0, pa6 [skipinv h12_15=12 chan=1]            ; a0038006 4888ca91
+testmask.fsub.ge.dword pa0, pa0, pa2 [skipinv nosched h12_15=8] ; a0138002 78c08922
+test.fsub.ge p0, pa0, pa6 [skipinv h12_15=12 chan=1]            ; a0038006 4888c911
+testmask.fsub.lt.dword pa0, pa0, pa2 [skipinv nosched h12_15=8] ; a0138002 78c086a2
+test.fsub.lt p0, pa0, pa6 [skipinv h12_15=12 chan=1]            ; a0038006 4888c691
+testmask.fsub.le.dword pa0, pa0, pa2 [skipinv nosched h12_15=8] ; a0138002 78c08522
+test.fsub.le p0, pa0, pa6 [skipinv h12_15=12 chan=1]            ; a0038006 4888c511
+testmask.fsub.eq.dword pa0, pa0, pa2 [skipinv nosched h12_15=8] ; a0138002 78c081a2
+test.fsub.eq p0, pa0, pa6 [skipinv h12_15=12 chan=1]            ; a0038006 4888c191
+testmask.fsub.ne.dword pa0, pa0, pa2 [skipinv nosched h12_15=8] ; a0138002 78c082a2
+test.fsub.ne p0, pa0, pa6 [skipinv h12_15=12 chan=1]            ; a0038006 4888c291
+test.and.ne p1, #0, #0 [skipinv]               ; a00c0000 488b0285 ; page: test.and.ne p1, #0, #0
+test.alu02.ge p0, sa5, r0 [skipinv h12_15=8 fmt] ; c0008280 488c8901 ; page: test.alu02.ge p0, sa5, r0
+test.alu02.lt p0, c6, r0 [skipinv h12_15=12 chan=1 fmt] ; 40008300 488ec691 ; page: test.alu02.lt p0, c6, r0
+
+# --- usse2-isa.md: branches ------------------------------------------------------
+(p0) br #6                                     ; 00000006 f9000040 ; page: (p0) br #6
+(p0) br #-6                                    ; 000ffffa f9000040 ; page: (p0) br #-6
+br #-9 [link]                                  ; 000ffff7 f8000240 ; page: br #-9 [link]
+lapc                                           ; 00000000 f8000080 ; page: lapc
+(!p0) br #6 [syncend]                          ; 00000006 fd800040 ; page: (!p0) br #6 [syncend]
+
+# --- usse2-isa.md: loads, stores, fences ----------------------------------------
+st.l.d sa0, sa10, pa0 [skipinv moe rpt=16]     ; e0000500 f0a4f404 ; page: st.l.d sa0, sa10, pa0 [moe rpt=16]
+st.l.d sa0, pa0, pa2 [skipinv moe]             ; a0000002 f0a40404 ; page: st.l.d sa0, pa0, pa2 [moe]
+st.l.d sa1, #32, pa0 [skipinv moe]             ; a0005000 f0a60404 ; page: st.l.d sa1, #32, pa0 [moe]
+ld.l.d pa2, sa0, sa10 [skipinv moe rpt=2]      ; e0400500 e8a51484 ; page: ld.l.d pa2, sa0, sa10 [moe rpt=2]
+ld.l.d pa4, sa0, sa16 [skipinv drc=1 moe rpt=2] ; e0800800 e8a51485 ; page: ld.l.d pa4, sa0, sa16 [drc=1 moe rpt=2]
+ld.a.d r0, sa0, #0 [skipinv]                   ; a0000000 e8870004 ; page: ld.a.d r0, sa0, #0
+ld.a.q r0, sa0, c0 [skipinv rpt=2]             ; 60000000 e8871034 ; page: ld.a.q r0, sa0, c0 [rpt=2]
+wdf                                            ; 00000000 f9200000 ; page: wdf
+wdf [drc=1]                                    ; 00000000 f9200001 ; page: wdf [drc=1]
+
+# --- usse2-isa.md: smlsi --------------------------------------------------------
+smlsi #1, #1, #1, #1                           ; 01010101 fa100000 ; page: smlsi #1, #1, #1, #1
+smlsi #1, #1, #0.xyxy, #1                      ; 01014401 fa100002
+smlsi #2, #1, #-1, #-1 [nosched]               ; 0201ffff fa140000 ; page: smlsi #2, #1, #-1, #-1 [nosched]
+
+# --- usse2-isa.md: a class sgx2.xml doesn't describe (0x07) ------------------------
+unknown 0x83000000, 0x38801521                 ; 83000000 38801521
+
+# --- the rest of each form's fields ------------------------------------------------
+# bitwise: every op, the repeat count's range, an immediate's 16 bits and rot
+rol r1, r2, r3 [rpt=2]
+and r0, r1, r2 [rpt=16]
+(p1) or.inv i0, i1, i2 [nosched syncs partial]
+and r0, r1, #65535 [rot=31]
+xor r3, pa4, #4660 [end_guess]
+shl o5, sa6, c7
+shr r0, g17, r1
+and r0, r[idx1+2], pa2
+# test: a destination, nodst, the other spellings of a condition
+test.isub16.ne p2, r0, r1, r2 [syncs f2_0]
+(!p1) test.iadd32.s3z1o p3, r0, #5 [h12_15=4 nodst=1]
+testmask.and.eq.byte r0, r1, r2
+testmask.xor.s0z0a.word r1, r2 [h12_15=15 nodst=0]
+test.fsub.lt p0, r1.f16.hi, r2.f16.lo [fmt]
+# integer forms
+ima16 r0, r1, r2, r3
+ima16 r0, pa1, r2, -r3 [rpt=2 f1=s8 f2=o8 s1hi s2hi sat f2_15=3 dflag1]
+(p0) imae r0, r1, #1, r2
+imae r0, r1, r2, r3 [rpt=8 t2=s16 s0hi s1hi s2hi cout cin ci=i1 sat f2_15=7]
+(!p0) ima32.sgn r0, sa1, r2, -r3 [end_guess hi=i1 cin=i2 negp]
+ima32 r0, o1, r2, r3 [hi=3]
+# memory
+ld.a.b pa127, sa127, #127, #0 [preinc postinc range]
+ld.t.w r0, r1, r2 [syncs f2_2 f2_3 f2_9]
+(p0) st.a.q pa0, r1, r2 [nosched f3_13]
+st.am3.d sa0, #0, r9 [rpt=8]
+# special
+ba #0
+ba #1048575 [nosched xsyncend link f1_22]
+br #524287
+br #-524288
+(pn) lapc [nosched syncend xsyncend]
+nop [nosched syncs end_guess f2_26 f3_5]
+wdf [nosched]
+smlsi #-128, #0.wzyx, #127, #0.xxxx [nosched lim0=15 lim1=1 lim2=8]
+limm r0, #4294967295 [nosched end_guess]
+(p1) limm sa3, #3758096384
+limm o9, #671088640
+limm i1, #0
+limm g10, #7
+# every class sgx2.xml doesn't describe
+unknown 0x00000000, 0x00000000
+unknown 0xffffffff, 0x0fffffff
+unknown 0x12345678, 0x17654321
+unknown 0x01234567, 0x7089abcd
+unknown 0xdeadbeef, 0xe0000001
+
+# other spellings
+and r0, r1, r2 [rpt=1] == and r0, r1, r2
+or r0, r1, #0x10 == or r0, r1, #16
+unknown 83000000, 38801521 == unknown 0x83000000, 0x38801521
+test.fsub.s2z2a p0, r0, r1 == test.fsub.gt p0, r0, r1
+
+# not assemblable
+reject and r0, r1, r2 [rcnt]
+reject and r0, r1, r2 [rpt=17]
+reject and r0, r1, #65536
+reject and.sgn r0, r1, r2
+reject br #524288
+reject br #-524289
+reject ba #-1
+reject ba #1048576
+reject (p0) nop
+reject (p0) wdf
+reject nop [end]
+reject nop [link]
+reject wdf [drc=2]
+reject test.fsub.lt p0, r0, r1 [rpt=2]
+reject test.fsub.lt p0, r0, r1 [h12_15=16]
+reject ima16 r0, r1, r2, r3 [rpt=9]
+reject imae r0, r1, #128, r2
+reject (pn) imae r0, r1, r2, r3
+reject ima16 r0, r1, r2, r3 [t2=u32]
+reject imae r0, r1, r2, r3 [f1=u8]
+reject ima32 r0, r1, r2, r3 [ci=i1]
+reject imae r0, i4, r2, r3
+reject ld.a.d i4, sa0, #0
+reject and r0, g64, r1
+reject ld.a.d r0, sa0, #0 [nosched]
+reject st.a.d r0, r1, r2, r3
+reject eld.d r0, r1, r2, #0, r3
+reject mov r0, r1
+reject setfc #0, #1
+reject idf
+reject ldr r0, #1
+reject unknown 0x00000000, 0xf8000000
+reject unknown 0x00000000, 0x48000000
+reject unknown 0x0, 0x1 [skipinv]
+reject (p0) unknown 0x0, 0x1
+reject unknown 0x100000000, 0x1
+reject smlsi #256, #0, #0, #0
+reject limm r0, #4294967296

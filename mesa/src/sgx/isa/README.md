@@ -17,6 +17,7 @@ glue and a small text assembler for the notation below.
 | `sgx_isa_enums.py` | generates `sgx-isa-enums.h`: the opcode and operand-kind enums the encoder switches on, and the field-value enums |
 | `tests/sgx_isa_test.c` | text -> struct -> words -> text round trip; checks expected words where a line gives them |
 | `tests/tools_test.py` | the lists again through `sgx-asm` and `sgx-disasm` |
+| `sgx2.xml`, `sgx2_*` | USSE2 (SGX544): see "USSE2 (SGX544): sgx2.xml" |
 | `tests/*.txt` | the test lists (`gles2.txt`: the forms a GLES2 compiler emits; `int.txt`: the integer, fixed-point and dual-issue classes; `coissue.txt`: the efo control words and the other spellings of efo and fdual, as `a == b` lines, and the co-issue hazards; `reject` lines must not assemble) |
 
 Generated: `sgx-isa.c` / `sgx-isa.h` (decoder), `sgx-isa-encode.h`
@@ -143,6 +144,44 @@ below.
   only when non-default, hex for large immediates. isaspec strips leading
   spaces from field displays, so bracket items are space-separated in the
   XML and `sgx_disasm()` collapses the runs.
+
+## USSE2 (SGX544): sgx2.xml
+
+`sgx2.xml` describes the USSE2 classes the microkernel uses, from
+[usse2-isa.md](../../../../docs/porting/cores/usse2-isa.md): test and
+testmask (0x09, 0x0f), the bitwise classes (0x0a-0x0d), ima16, imae and
+ima32 (0x14, 0x15, 0x1a), ld and st (0x1d, 0x1e), and the special class's
+nop, br, ba, lapc, wdf, smlsi and limm (0x1f). It goes through the same
+generators as `sgx.xml` (`sgx_isa_enums.py` with `--prefix sgx2_isa`) and
+shares no bitsets with it. Its glue is `sgx2_isa.h` (`struct
+sgx2_isa_instr`, `sgx2_isa_encode()`, `sgx2_disasm_one()`,
+`sgx2_isa_asm_line()`), `sgx2_isa_encode.c`, `sgx2_isa_disasm.c` and
+`sgx2_isa_asm.c`; the tools are `sgx2-asm` and `sgx2-disasm`
+(`sgx2_assembler.c`, `sgx2_disassembler.c`), with sgx-asm's and
+sgx-disasm's options except `-F` (`-c` takes 544).
+
+The text notation is the one above. Where USSE2 differs from the SGX545:
+
+- the bitwise classes write `rpt=n` (h12-15 = n - 1, up to 16) and have no
+  `rcnt` or `mask`;
+- br's target is 20 bits, -524288 to 524287; ba's 0 to 1048575;
+- `ld` and `st` take `.q`;
+- test's h12-15, whose meaning is unknown, is `h12_15=n`;
+- h18, the end-of-program candidate the page hasn't confirmed, is
+  `end_guess` (nop, limm, the bitwise and integer classes);
+- a word of a class `sgx2.xml` doesn't describe is `unknown <lo>, <hi>`, the
+  raw words in hex; `unknown` assembles such a word back, and is refused for a
+  class that has forms.
+
+The assembler refuses a number too wide for its field before encoding (the
+generated encoder asserts on one).
+
+Tests: `tests/sgx2_isa_test.c` and `tests/sgx2_tools_test.py` over
+`tests/sgx2/usse2.txt` (kept apart from the SGX545 lists): every word
+usse2-isa.md quotes for these classes, with the page's own text where it
+gives one, and the other fields of each form. `tools/isa/blind2.py` runs the
+same round trip over a file of `<lo> <hi>` words and lists every word that
+doesn't come back.
 
 ## Users
 

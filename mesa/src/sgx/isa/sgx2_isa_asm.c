@@ -499,6 +499,7 @@ static const struct {
    {"lapc", SGX2_ISA_OPC_LAPC, ""},      {"nop", SGX2_ISA_OPC_NOP, ""},
    {"wdf", SGX2_ISA_OPC_WDF, ""},        {"limm", SGX2_ISA_OPC_LIMM, "DM"},
    {"emit", SGX2_ISA_OPC_EMIT, ""},      {"smlsi", SGX2_ISA_OPC_SMLSI, "LLLL"},
+   {"fa440700", SGX2_ISA_OPC_FA440700, ""},
 };
 
 /* Forms with no predicate field reject a prefix. */
@@ -509,6 +510,7 @@ has_pred(enum sgx2_isa_opc opc)
    case SGX2_ISA_OPC_NOP:
    case SGX2_ISA_OPC_WDF:
    case SGX2_ISA_OPC_EMIT:
+   case SGX2_ISA_OPC_FA440700:
    case SGX2_ISA_OPC_SMLSI:
       return false;
    default:

@@ -29,7 +29,8 @@ page lists:
 Every other class (the float, vector and conversion classes 0x00-0x08,
 0x0e, 0x10-0x13, 0x16-0x19, 0x1b, 0x1c) decodes as "unknown <lo>, <hi>",
 the raw words. Within a described class only the forms the page describes
-decode: the special class has nop, br, ba, lapc, limm, wdf, emit and smlsi;
+decode: the special class has nop, br, ba, lapc, limm, wdf, emit, smlsi and
+the one word fa440700;
 class 0x1d has ld only, class 0x1a ima32 only.
 
 ISA_GPU_ID() is core * 100 (54400 for SGX544): the root's <gen> range is
@@ -1328,6 +1329,23 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 	<encode>
 		<map name="LPRED">src->pred</map>
 	</encode>
+</bitset>
+
+<!-- h20-22 = 4: one word, its meaning unknown -->
+
+<bitset name="fa440700" extends="#instruction">
+	<doc>
+		00000000 fa440700, named by its high word because what it does is
+		unknown. An event task must run it after emit and before nop [end],
+		or the emitted task never starts (hardware, usse2-isa.md "Settled on
+		the hardware" and sgx544-a31.md "Ten memory operations per event
+		task"). Only this word decodes: every bit is fixed.
+	</doc>
+	<display>
+		{NAME}
+	</display>
+	<pattern low="0" high="31">00000000000000000000000000000000</pattern>
+	<pattern low="32" high="63">11111010010001000000011100000000</pattern>
 </bitset>
 
 <!-- ===================================================================== -->

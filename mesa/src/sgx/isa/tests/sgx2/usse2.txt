@@ -81,6 +81,8 @@ wdf [drc=1]                                    ; 00000000 f9200001 ; page: wdf [
 # --- usse2-isa.md: emit (r0 control word, r2 PDS address >> 4, r4 = 0) ------------
 emit                                           ; 00c00082 fb20b108
 emit [h7]                                      ; 00c00082 fb20b188
+# what it does is unknown; an event task runs it between emit and nop [end]
+fa440700                                       ; 00000000 fa440700
 
 # --- usse2-isa.md: smlsi --------------------------------------------------------
 smlsi #1, #1, #1, #1                           ; 01010101 fa100000 ; page: smlsi #1, #1, #1, #1
@@ -165,6 +167,9 @@ reject emit r0, r2, r4
 reject emit [nosched]
 reject emit [end]
 reject nop [h7]
+reject (p0) fa440700
+reject fa440700 [nosched]
+reject fa440700 r0
 reject test.fsub.lt p0, r0, r1 [rpt=2]
 reject test.fsub.lt p0, r0, r1 [h12_15=16]
 reject ima16 r0, r1, r2, r3 [rpt=9]

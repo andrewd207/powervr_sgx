@@ -91,6 +91,11 @@
  *   -6[n]      with -5 (implied) and -s 0: the end-of-tile task first stores 0xe0e0e0e0 at the
  *              probe page + 0x100 (limm r0, limm r1, st, wdf; read back after the clear);
  *              n b0: after fa440700 instead of first; b1: st and wdf with h23 set too (to test)
+ *   -7[m[,c]]  (SGX544, to test) the pixel-event program builds the end-of-tile task's DOUTU
+ *              word 1 from in0 on every event: 12 data words (3 rows; ds0[0] the task's word 0,
+ *              ds0[2] c, ds1[1] m), then ds0[0x30] = ds0[0], ds1[0x30] = in0 & m,
+ *              ds0[0x31] = c | ds1[0x30], DOUTU ds0[0x30..0x31] ds1[0], HALT; m defaults to
+ *              0xffffffff, c to 0
  *   -3         (SGX544, to test) the pixel PDS programs' buffers (secondary and pixel event,
  *              primary) also mapped at their addresses | 0x80000000, in the general heap: a
  *              background whose pixel control has b13 or b14 fetches its program there
@@ -359,6 +364,9 @@ static int pds_alias;
 /* -5: the SGX544 end-of-tile emit; r3 the destination's address, r5 0 */
 static int eot_emit, eot_emit_r3_dst, eot_emit_r5_zero;
 static uint32_t eot_emit_r3, eot_emit_r4;
+/* -7: the pixel-event program builds DOUTU word 1 as (in0 & m) | c */
+static int pe_in0;
+static uint32_t pe_in0_m = 0xffffffffu, pe_in0_c;
 /* -6: a marker store in the end-of-tile task (b0 after fa440700, b1 skipinv on st/wdf) */
 static int eot_mark, eot_mark_mode;
 static uint32_t eot_mark_addr;
@@ -496,6 +504,24 @@ static void eot_place(void)
 		sgxtex_xctx_pixel_event_dma(ev, X.eot_use, emit, pbe_va);
 	else
 		sgxtex_xctx_pixel_event(ev, X.eot_use, emit);
+	if (pe_in0) {
+		/* 3 rows, an 8-word core: ds0[0..7] words 0-7, ds1[0..3] words 8-11, code at +0x30 */
+		uint32_t m[17] = { sgxtex_doutu(X.eot_use, 4), 0, pe_in0_c };
+
+		m[9] = pe_in0_m;					/* ds1[1] */
+		/* ALU: op c, s (1 and, 0 or), src1 S1 (16-bit units), src2 S2, dst U (PDS.md) */
+		m[12] = 0xc7000000u | 0 << 16 | 0 << 9 | 0x30;		/* or  ds0[0x30], ds0[0], ds1[0] */
+		m[13] = 0xcf000000u | 0x80 << 16 | 2 << 9 | 0x70;	/* and ds1[0x30], in0, ds1[1] */
+		m[14] = 0xc7000000u | 4 << 16 | 0x60 << 9 | 0x31;	/* or  ds0[0x31], ds0[2], ds1[0x30] */
+		m[15] = 0x07600305;	/* DOUTU ds0[0x30], ds0[0x31], ds1[0] */
+		m[16] = 0xaf000000;	/* HALT */
+		put(event_at_0 ? &evb : &pdsc, X.pds_event, m, 17);
+		if (verbose) {
+			printf("pixel-event program at 0x%08x:", X.pds_event);
+			print_words(m, 17);
+		}
+		return;
+	}
 	if (event_simple) {
 		/* DOUTU ds0[0..1] (ds1[0] word 2), HALT, after the 4 data rows the command names */
 		memset(ev, 0, sizeof(ev));
@@ -863,7 +889,7 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	t.first_tile_y = b.cmd[12] & 0xffff;
 	t.last_tile_x = b.cmd[13] >> 16;
 	t.last_tile_y = b.cmd[13] & 0xffff;
-	if (cand & CAND_ROWS3)		/* -b rows3, to test */
+	if ((cand & CAND_ROWS3) || pe_in0)	/* -b rows3 or -7, to test */
 		t.pixel_event_pds_rows = 3;
 	if (cand & CAND_TILE32) {	/* -b tile32, to test: 32x32 tiles */
 		t.last_tile_x = (dst->w + 31) / 32 - 1;
@@ -1156,7 +1182,7 @@ int main(int argc, char **argv)
 	int r_given = 0;
 
 	static const char *opts =
-		"35::6::vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:b:f:d:m:";
+		"35::6::7::vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:b:f:d:m:";
 
 	while ((opt = getopt(argc, argv, opts)) != -1) {
 		switch (opt) {
@@ -1188,6 +1214,17 @@ int main(int argc, char **argv)
 			break;
 		case 'a': clear_bo_off = (uint32_t)strtoul(optarg, NULL, 0) & 0xff8; break;
 		case '3': pds_alias = 1; break;
+		case '7':
+			pe_in0 = 1;
+			if (optarg) {
+				char *t = strtok(optarg, ",");
+
+				pe_in0_m = strtoul(t, NULL, 0);
+				t = strtok(NULL, ",");
+				if (t)
+					pe_in0_c = strtoul(t, NULL, 0);
+			}
+			break;
 		case '6':
 			eot_mark = eot_emit = 1;
 			eot_mark_mode = optarg ? (int)strtoul(optarg, NULL, 0) : 0;

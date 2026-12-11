@@ -280,6 +280,9 @@ INIT_ZERO_REGS = [CR_DPM_LOADSEL, 0x630]
 # init_set clears its control-block words itself (a recovery re-init finds the
 # previous run's values there).
 INIT_SKIP_CB_ZERO = False
+# The event program starts the event entry itself, which does all the work in
+# that one task (no emit; the SGX544 splits it, cores/sgx544.py).
+EVENT_EMIT = False
 
 # ---- register-programming tables (reg byte-offset, base word index) --------
 # base = pb (PB descriptor); docs/UKERNEL.md §6 "parameter-buffer setup"

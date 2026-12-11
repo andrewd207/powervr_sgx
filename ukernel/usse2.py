@@ -13,9 +13,10 @@ What the layer does with each form:
 
   kept       the text assembles through sgx2-asm as it is: limm, the bitwise
              classes, imae and ima16, test, ld/st (every one carries [moe],
-             so the address is base + 4*i), wdf, lapc, br. Of these the
-             hardware has run nop [end], br, limm, and/or with immediates,
-             imae as an add and ld/st with [moe]; the rest are corpus forms.
+             so the address is base + 4*i), wdf, lapc, br, emit (the one
+             word the docs give). Of these the hardware has run nop [end],
+             br, limm, and/or with immediates, imae as an add, ld/st with
+             [moe] and emit; the rest are corpus forms.
   rewritten  ba LABEL      -> br LABEL: br is relative and sign-extended from
                               bit 19 (hardware); ba has no USSE2 word.
              mov d, s [mask=1] -> or d, s, #0: class 0x05 is re-encoded on

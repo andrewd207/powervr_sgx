@@ -18,6 +18,9 @@ sgx2-asm. Checks:
     relative, 20 bits, signed);
   - the control-block patch site is a limm with the 0xdbeef placeholder the
     driver's loader checks for (pvrsgx_fw.c, fw_limm());
+  - the event task (EVENT_EMIT) is limm r0, the emitpds patch site, limm r4,
+    emit and nop [end], with no memory operation, and the worker after it
+    starts with the ctlblk patch site;
   - idf=drop builds and leaves no idf word.
 """
 import json
@@ -107,6 +110,18 @@ def main():
         lo, hi = w[off]
         check(text[off].startswith("limm r17") and (lo & 0x1fffff) == 0xdbeef
               and not (hi & 0x0003f1f0), "ctlblk patch site: limm r17, #0xdbeef")
+
+        # EVENT_EMIT: the event task is five words with no memory operation and
+        # no core register access, ending in nop [end]; emitpds is r2's limm
+        ev, wk = man["entries"]["event"] // 8, man["entries"]["worker"] // 8
+        epds = man["patches"]["emitpds"] // 8
+        lo, hi = w[epds]
+        check(text[ev:wk] == ["limm r0, #8390912", text[epds], "limm r4, #0", "emit",
+                              "nop [end]"] and epds == ev + 1 and w[ev + 3] == (0x00c00082, 0xfb20b108)
+              and text[epds].startswith("limm r2") and (lo & 0x1fffff) == 0xdbeef
+              and not (hi & 0x0003f1f0),
+              "event task: limm r0 #0x00800900, limm r2 #emitpds, limm r4 #0, emit, nop [end]")
+        check(man["patches"]["ctlblk"] // 8 == wk, "the worker starts with the ctlblk limm")
 
         p, b, j = build(tmp, "ldr,str,setl,savl,idf=drop")
         w2 = words(b) if p.returncode == 0 else []

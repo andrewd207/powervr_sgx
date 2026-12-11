@@ -397,6 +397,22 @@ def build(a):
     # handler is reached from here by a branch (one task), so only this entry
     # has the phase/end wrapper.
     a.label("event")
+    if EVENT_EMIT:
+        # The SGX544's event task (cores/sgx544.py, EVENT_EMIT): no memory
+        # operation, so the ten a task the event starts may make don't bind;
+        # it emits the worker below as a task of its own, with no such limit.
+        # r0 = control word, r2 = the emitted PDS program's address >> 4 (the
+        # loader patches it and writes the program), r4 = 0 (docs/porting/
+        # cores/sgx544-a31.md, "Ten memory operations per event task"). It
+        # ends with a plain nop [end]: an event task that ends with fa440700
+        # leaves edm_busy reading busy.
+        a.i(f"limm r0, #{EMIT_CTRL:#x}")
+        a.patch(2, "emitpds")
+        a.i("limm r4, #0")
+        a.i("emit")
+        a.end()
+        # The worker: the event entry of a core that runs it in the event task.
+        a.label("worker")
     a.phas()
     # (A `lock #1`/`release #1` task mutex was tried here + in a.end() to serialise
     # concurrent event tasks. It is offline-perfect (race_interleave 358/358) but

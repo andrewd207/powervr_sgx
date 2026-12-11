@@ -216,6 +216,8 @@ def main():
     # the event program starts, and the limm patch sites the loader fills
     with open(out + ".pat", "w") as f:
         f.write(f"entry event {offset['event'] * 8}\n")   # the event program starts this
+        if "worker" in offset:                             # EVENT_EMIT: the emitted PDS starts this
+            f.write(f"entry worker {offset['worker'] * 8}\n")
         for name, i in patches.items():
             f.write(f"patch {name} {i * 8}\n")
     print(f"{out}: {len(data)} bytes, {len(words)} instructions, assembled with {used}")

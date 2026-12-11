@@ -97,10 +97,29 @@ INV_DONE_3D = _sgx545.INV_DONE_3D
 # registers are U on this core. The event timer init arms is above.
 INIT_ZERO_REGS = []
 # init_set's control-block zero stores are left out: the driver zeroes the
-# whole block before every start (pvrsgx_fw.c, ta3dctl_fill()), and an EDM task
-# lands only ten stores (the fact sheet, "Ten stores per EDM task"), which
-# init's ui32InitStatus store, the last, would not be among.
+# whole block before every start (pvrsgx_fw.c, ta3dctl_fill()), so they are
+# redundant. They were left out first because a task the event starts makes
+# only ten memory operations; with EVENT_EMIT the handlers no longer run in
+# that task, and the stores stay out because they do nothing.
 INIT_SKIP_CB_ZERO = True
+
+# ---- the event entry: two tasks ---------------------------------------------
+# A task the event PDS starts may make only ten memory operations, loads and
+# stores alike; the eleventh stalls it. A task started by `emit` with bit 24
+# of the control word clear has no such limit (C 2026-12-11: 60 stores landed
+# in order). The fact sheet, "Ten memory operations per event task", and
+# usse2-isa.md (emit, the DOUTU entry unit, loads and the limit).
+#
+# So the event task makes no memory operation: r0 = EMIT_CTRL, r2 = the
+# emitted PDS program's address >> 4 (loader-patched, `emitpds`), r4 = 0,
+# `emit`, `nop [end]`. The PDS program (four data words DOUTU0 DOUTU1 0 0,
+# then DOUTU and halt, 16-byte aligned; the loader writes it) starts the
+# `worker` label, which is the SGX545's event entry unchanged: the control-
+# block load, the init check, the dispatch and the handlers.
+EVENT_EMIT = True
+# Bit 24 clear (no limit); bits 8-12 nonzero, needed for a task to start at all
+# (0x900 is what ran; their meaning is U); bit 23 changed nothing seen (C).
+EMIT_CTRL = 0x00800900
 
 # ---- TA, 3D, DPM and transfers: U, the SGX545's (stages 6 and 7) ------------
 CR_TA_KICK = _sgx545.CR_TA_KICK

@@ -113,8 +113,19 @@ unknown on this core, are the SGX545's until stages 6 and 7. Its `ISA` is
 assembles it with `sgx2-asm` (built beside `sgx-asm` by `sgx-asm.sh`). The
 handler logic is the same source as the SGX545's.
 
-`usse2.py` keeps what `sgx2.xml` encodes (`docs/porting/cores/usse2-isa.md`),
-rewrites `ba LABEL` to the relative `br` and `mov d, s` to `or d, s, #0`, drops
+The event entry is two tasks on the SGX544 (`EVENT_EMIT` in `cores/sgx544.py`;
+the SGX545 keeps one). A task the event PDS starts may make only ten memory
+operations, loads and stores alike, and a task started by `emit` with bit 24 of
+its control word clear has no such limit (`docs/porting/cores/sgx544-a31.md`,
+"Ten memory operations per event task"). So `event` makes none: `limm r0,
+#0x00800900`, `limm r2` with the emitted PDS program's address >> 4 (the
+`emitpds` patch site), `limm r4, #0`, `emit`, `nop [end]`. The loader writes
+that PDS program (data `DOUTU0 DOUTU1 0 0`, code `07000185 af000000`, 16-byte
+aligned; DOUTU0 = the `worker` entry in 8-byte instructions << 4 | 0xf,
+DOUTU1 = 1), and `worker` is the SGX545's event entry, unchanged.
+
+`usse2.py` keeps what `sgx2.xml` encodes (`docs/porting/cores/usse2-isa.md`;
+`emit` included), rewrites `ba LABEL` to the relative `br` and `mov d, s` to `or d, s, #0`, drops
 `phas.i`, and refuses the forms no USSE2 word is known for: `ldr`, `str`,
 `idf`, `setl`, `savl`. A build that should have them anyway names them:
 
@@ -124,9 +135,9 @@ rewrites `ba LABEL` to the relative `br` and `mov d, s` to `or d, s, #0`, drops
 A guessed form is encoded as the SGX545 encodes it (`sgx-asm`), and the
 manifest lists each with its use count (`guesses`): such an image is for
 testing those guesses on the board, nothing more. `test_usse2.py` checks the
-image offline; `stores.py sgx544` prints the stores each handler makes in one
-task, against the ten an EDM task can land today (the fact sheet, "Ten stores
-per EDM task").
+image offline; `stores.py sgx544` prints the loads and stores each handler
+makes in one task (the fact sheet, "Ten memory operations per event task"):
+with `EVENT_EMIT` the event task makes none and the worker is not limited.
 
 ## Feature bits
 
@@ -156,7 +167,7 @@ default build is the upstream-loadable one.
 | `build_id` | a free-form build identifier (`UK_BUILD_ID`, default `dev`) |
 | `bytes`, `instructions` | image size and instruction count |
 | `entries` | byte offset of each entry/label the loader points its PDS programs and host-kick table at |
-| `patches` | byte offset of each `limm` site the loader fills at load (e.g. `ctlblk`, the control-block base) |
+| `patches` | byte offset of each `limm` site the loader fills at load (e.g. `ctlblk`, the control-block base; on the SGX544 `emitpds`, the emitted PDS program's address >> 4) |
 | `isa`, `guesses` | a USSE2 image only: `usse2`, and each form built from a guess with its use count and how (`sgx545` or `drop`) |
 
 ## License

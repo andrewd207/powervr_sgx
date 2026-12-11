@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Copyright © 2026 Joseph Telaak
-"""Count the memory stores each microkernel handler makes in one task.
+"""Count the memory operations each microkernel handler makes in one task.
 
     python3 ukernel/stores.py [core]          # default sgx545; SGX_CORE also works
 
-On the SGX544 an EDM task's stores land only up to the tenth
-(docs/porting/cores/sgx544-a31.md, "Ten stores per EDM task"). This walks the
-resolved program as a control-flow graph (branches, the call to do_ta and its
-lapc, the end flag) and gives, per handler, from its label to the end of the
-task: the most and the fewest `st` on any path, the most `str` (core register
-writes, which may or may not count against the ten) and the most `idf`.
+On the SGX544 a task the event PDS starts may make only ten memory
+operations, loads and stores alike; the eleventh stalls it. A task started by
+`emit` with bit 24 of the control word clear has no limit, and with EVENT_EMIT
+(cores/sgx544.py) the handlers run in such a task, `worker`; the event task
+itself makes none (docs/porting/cores/sgx544-a31.md, "Ten memory operations per
+event task"). This walks the resolved program as a control-flow graph
+(branches, the call to do_ta and its lapc, the end flag) and gives, per
+handler, from its label to the end of the task: the most and the fewest `st`
+on any path, the most `ld`, the most `ld` and `st` together, the most `str`
+(core register writes; whether `ldr`/`str` count against the ten is not known)
+and the most `idf`.
 
 A loop that stores (a list walk) makes the count unbounded: it is shown as
 "n+loop", n being the stores outside the loop's body plus one pass of it. A
@@ -32,7 +37,7 @@ if not os.environ.get("UK_USSE2_GUESS"):
 import build  # noqa: E402
 
 # The handlers, in the order the event entry and the kick dispatch reach them.
-ROOTS = ["event", "init", "kick", "k_getmiscinfo", "k_power", "k_ctxsuspend",
+ROOTS = ["event", "worker", "init", "kick", "k_getmiscinfo", "k_power", "k_ctxsuspend",
          "k_cleanup", "k_ta", "do_ta", "k_transfer", "k_oom", "k_oom_terminate",
          "ta_finished", "pixel_done", "free_done", "render_complete",
          "kick_adv", "kick_end", "complete_irq", "raise_host_irq"]
@@ -79,6 +84,8 @@ def graph(items):
 def weights(kinds):
     return {
         "st": [1 if k.startswith("st.") else 0 for k in kinds],
+        "ld": [1 if k.startswith("ld.") else 0 for k in kinds],
+        "mem": [1 if k.startswith(("st.", "ld.")) else 0 for k in kinds],
         "str": [1 if k == "str" else 0 for k in kinds],
         "idf": [1 if k == "idf" else 0 for k in kinds],
     }
@@ -151,7 +158,7 @@ def main():
             if comp[s] != comp[v]:
                 csucc[comp[v]].add(comp[s])
     res = {}
-    for metric in ("st", "str", "idf"):
+    for metric in ("st", "ld", "mem", "str", "idf"):
         cw = [sum(w[metric][v] for v in c) for c in comps]
         hi, lo, loop, re_ = [0] * len(comps), [0] * len(comps), [False] * len(comps), [False] * len(comps)
         for ci in range(len(comps)):                    # reverse topological order
@@ -167,9 +174,10 @@ def main():
         v = hi[ci] if which == "hi" else lo[ci]
         return f"{v}+loop" if loop[ci] and which == "hi" else str(v)
 
-    print(f"{build.ukernel.CORE_NAME}: memory stores per task, from each handler's label "
+    print(f"{build.ukernel.CORE_NAME}: memory operations per task, from each handler's label "
           f"to the task's end")
-    print(f"{'handler':18} {'st max':>8} {'st min':>7} {'str max':>8} {'idf max':>8}  notes")
+    print(f"{'handler':18} {'st max':>8} {'st min':>7} {'ld max':>8} {'ld+st':>8} "
+          f"{'str max':>8} {'idf max':>8}  notes")
     for r in ROOTS:
         if r not in offset or offset[r] >= n:
             continue
@@ -178,6 +186,7 @@ def main():
         if res["st"][3][ci]:
             note.append("may take the next command (re-enters kick)")
         print(f"{r:18} {fmt('st', ci, 'hi'):>8} {fmt('st', ci, 'lo'):>7} "
+              f"{fmt('ld', ci, 'hi'):>8} {fmt('mem', ci, 'hi'):>8} "
               f"{fmt('str', ci, 'hi'):>8} {fmt('idf', ci, 'hi'):>8}  {'; '.join(note)}")
 
 

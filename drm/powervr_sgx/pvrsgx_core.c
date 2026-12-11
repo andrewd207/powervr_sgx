@@ -269,20 +269,25 @@ static const struct pvrsgx_core_init_reg sgx544_init_regs[] = {
 
 /*
  * Bring-up's one EDM task on the SGX544 (docs/porting/cores/sgx544-a31.md,
- * "Starting a task"): the event PDS values the stock init writes in core 0's
- * bank; the SGX530's bare-DOUTU EDM launch (pvrsgx_pds.c: code base 15 | b21,
- * then 0x04000000 and 1) with its code offset form, bytes at b4, both
- * unknown on this core; code base 15 for the EDM's data master 3; and the
- * pair the stock lockup check reads for EDM tasks in flight.
+ * "Starting a task" and "The first task ran"): the event PDS values the stock
+ * init writes in core 0's bank; the DOUTU words that ran the first task, code
+ * base 15 and code offset 0 (the SGX530's word 0 has b21 too, which moved the
+ * fetch to window offset 0x102000 here); code base 15 for the EDM's data
+ * master 3; the pair the stock lockup check reads for EDM tasks in flight
+ * (their XOR; each reads 0x00010000 at idle); and the BIF fault requestors
+ * seen so far. Where word 0 takes a nonzero code offset, and in what unit, is
+ * still unknown: offset 0 works, and bytes at b4 is a guess.
  */
 static const struct pvrsgx_core_edm_task sgx544_edm_task = {
 	.event_pds_data0 = 1,
 	.event_pds_data1 = 0x00012001,
 	.event_pds_enable = 0x2200c000,
-	.doutu = { 0x0020000f, 0x04000000, 0x00000001 },
+	.doutu = { 0x0000000f, 0x04000000, 0x00000001 },
 	.doutu_offset_bytes = true,
 	.use_code_base_dm = 3,
 	.edm_busy = { 0x0b10, 0x0b1c },
+	/* From which fetch moved the fault ("The first task ran"). */
+	.bif_req_names = { [12] = "usse code", [13] = "pds" },
 };
 
 static const struct pvrsgx_core_family families[] = {

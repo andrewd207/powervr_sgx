@@ -243,16 +243,22 @@ struct pvrsgx_core_edm_task {
 	u32 doutu[3];
 	/**
 	 * @doutu_offset_bytes: Word 0 takes the code offset in bytes at b4,
-	 * not in 8-byte instructions at b4.
+	 * not in 8-byte instructions at b4. A guess where a core's field
+	 * isn't known (the SGX544's: only offset 0 is confirmed).
 	 */
 	bool doutu_offset_bytes;
 	/** @use_code_base_dm: The data master code base 15 names. */
 	u32 use_code_base_dm;
 	/**
 	 * @edm_busy: Two registers whose XOR counts the EDM tasks in flight;
-	 * the first nonzero after a run says the task didn't finish.
+	 * either alone may be nonzero at idle.
 	 */
 	u32 edm_busy[2];
+	/**
+	 * @bif_req_names: Names of BIF_INT_STAT's fault requestor bits, where
+	 * known, for the run's report.
+	 */
+	const char *bif_req_names[16];
 };
 
 /**

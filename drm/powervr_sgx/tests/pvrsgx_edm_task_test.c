@@ -127,7 +127,8 @@ static void edm_test_parse_line(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, l.event_pds_base, 0x30000800);
 	/* 64-byte units, data master 3 at b26. */
 	KUNIT_EXPECT_EQ(test, l.cb15, 0x0cc00000);
-	KUNIT_EXPECT_EQ(test, l.doutu[0], 0x0020000f);
+	/* The words that ran the first task: code base 15, offset 0, no b21. */
+	KUNIT_EXPECT_EQ(test, l.doutu[0], 0x0000000f);
 	KUNIT_EXPECT_EQ(test, l.doutu[1], 0x04000000);
 	KUNIT_EXPECT_EQ(test, l.doutu[2], 1);
 
@@ -140,10 +141,10 @@ static void edm_test_parse_line(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->p.data1, 5);
 	KUNIT_EXPECT_TRUE(test, t->p.bank0);
 	edm_layout(c->sdev, &t->p, &l);
-	KUNIT_EXPECT_EQ(test, l.doutu[0], 0x0020100f);
+	KUNIT_EXPECT_EQ(test, l.doutu[0], 0x0000100f);
 	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "unit=instr", &act), 0);
 	edm_layout(c->sdev, &t->p, &l);
-	KUNIT_EXPECT_EQ(test, l.doutu[0], 0x0020020f);
+	KUNIT_EXPECT_EQ(test, l.doutu[0], 0x0000020f);
 	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "doutu0=0x1234 cb15=7 reset", &act), 0);
 	KUNIT_EXPECT_EQ(test, act, EDM_ACT_RESET);
 	edm_layout(c->sdev, &t->p, &l);
@@ -151,7 +152,7 @@ static void edm_test_parse_line(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, l.cb15, 7);
 	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "doutu0=auto cb15=auto", &act), 0);
 	edm_layout(c->sdev, &t->p, &l);
-	KUNIT_EXPECT_EQ(test, l.doutu[0], 0x0020020f);
+	KUNIT_EXPECT_EQ(test, l.doutu[0], 0x0000020f);
 	KUNIT_EXPECT_EQ(test, l.cb15, 0x0cc00000);
 
 	/* Refused, and nothing of the line taken. */
@@ -159,6 +160,8 @@ static void edm_test_parse_line(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "data0=9 pds_off=8", &act), -EINVAL);
 	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "data0=9 pds_data=8", &act), -EINVAL);
 	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "data0=9 code_off=0x800", &act), -EINVAL);
+	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "data0=9 code_off=0x1ffc", &act), -EINVAL);
+	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "data0=9 pds_off=0x1fd0", &act), -EINVAL);
 	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "data0=9 wait_ms=0", &act), -EINVAL);
 	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "data0=9 bank=core1", &act), -EINVAL);
 	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "data0=9 pte=0x20", &act), -EINVAL);
@@ -166,17 +169,25 @@ static void edm_test_parse_line(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->p.data0, 1);
 	KUNIT_EXPECT_EQ(test, t->ncode, 2);
 
+	/* The area is two pages: the code and the PDS program on pages of their own. */
+	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "code_off=0x1ff8 pds_off=0", &act), 0);
+	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "code_off=0 pds_off=0x1000", &act), 0);
+	edm_layout(c->sdev, &t->p, &l);
+	KUNIT_EXPECT_EQ(test, l.event_pds_base, 0x30001000);
+
 	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "defaults", &act), 0);
+	KUNIT_EXPECT_EQ(test, t->p.pds_off, 0x800);
 	KUNIT_EXPECT_FALSE(test, t->p.bank0);
 	KUNIT_EXPECT_EQ(test, t->p.data1, 0x00012001);
 	KUNIT_EXPECT_EQ(test, t->ncode, 2);
 }
 
 /*
- * A run on plain memory: the program's page as the fact sheet's event PDS
- * wants it, the registers in order through core 0's bank, the enable cleared
- * after, and nothing written to core 1's bank. A BIF fault left in core 0
- * makes the next run reset first.
+ * A run on plain memory: a latched fault cleared first, the program's area as
+ * the fact sheet's event PDS wants it, the registers in order through core 0's
+ * bank, the enable cleared after, and nothing written to core 1's bank. The
+ * idle values (edm_busy pair equal and nonzero, FLUSH_COMPLETE) aren't a
+ * wedge; a BIF fault left in core 0 is, and makes the next run reset first.
  */
 static void edm_test_run(struct kunit *test)
 {
@@ -190,11 +201,30 @@ static void edm_test_run(struct kunit *test)
 	err = edm_test_parse(test, t, "code=0f800000,fc200000,00000000,f8040140 wait_ms=1 prereset=never",
 			     &act);
 	KUNIT_ASSERT_EQ(test, err, 0);
+	/* At idle (the fact sheet). */
+	for (int i = 0; i < 3; i++) {
+		u32 b = edm_bank(c->sdev, i);
+
+		c->regs[(b + 0x0b10) / 4] = 0x00010000;
+		c->regs[(b + 0x0b1c) / 4] = 0x00010000;
+		c->regs[(b + SGX_CR_BIF_INT_STAT) / 4] = SGX_CR_BIF_INT_STAT_FLUSH_COMPLETE;
+	}
 	memset(&edm_test_log, 0, sizeof(edm_test_log));
 	c->sdev->test_wr = edm_test_wr;
 	KUNIT_ASSERT_EQ(test, edm_run(t), 0);
 	c->sdev->test_wr = NULL;
 	KUNIT_EXPECT_LE(test, edm_test_log.n, EDM_TEST_MAX_WR);
+
+	/* CLEAR_FAULT pulsed in bank 0 and core 0 before the kick, BIF_CTRL left 0. */
+	at = edm_test_find(0, 0x0c00, 0x10);
+	KUNIT_EXPECT_GE(test, at, 0);
+	KUNIT_EXPECT_GE(test, edm_test_find(at, 0x0c00, 0), 0);
+	at = edm_test_find(0, core0 + 0x0c00, 0x10);
+	KUNIT_EXPECT_GE(test, at, 0);
+	KUNIT_EXPECT_GE(test, edm_test_find(at, core0 + 0x0c00, 0), 0);
+	KUNIT_EXPECT_GT(test, edm_test_find(0, core0 + 0x0ac0, 1), at);
+	KUNIT_EXPECT_EQ(test, c->regs[0x0c00 / 4], 0);
+	KUNIT_EXPECT_EQ(test, c->regs[(core0 + 0x0c00) / 4], 0);
 
 	page = t->code_mem.cpu;
 	KUNIT_EXPECT_EQ(test, t->code_mem.dev_addr, 0x30000000);
@@ -202,7 +232,7 @@ static void edm_test_run(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, page[0], 0x0f800000);
 	KUNIT_EXPECT_EQ(test, page[3], 0xf8040140);
 	/* 8-word blocks: DS0[0], DS0[1], then DS1[0] at word 8; code from word 12. */
-	KUNIT_EXPECT_EQ(test, page[0x200], 0x0020000f);
+	KUNIT_EXPECT_EQ(test, page[0x200], 0x0000000f);
 	KUNIT_EXPECT_EQ(test, page[0x201], 0x04000000);
 	KUNIT_EXPECT_EQ(test, page[0x208], 1);
 	KUNIT_EXPECT_EQ(test, page[0x20c], 0x07000305);
@@ -233,12 +263,20 @@ static void edm_test_run(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t->res.wedged);
 	KUNIT_EXPECT_EQ(test, t->res.nbanks, 3);
 
-	/* A fault left in core 0: wedged, and the next run (auto) resets first. */
-	c->regs[(core0 + SGX_CR_BIF_INT_STAT) / 4] = 0x4;
+	/* The edm_busy pair apart: a task in flight. */
+	c->regs[(core0 + 0x0b1c) / 4] = 0x00010001;
+	KUNIT_ASSERT_EQ(test, edm_run(t), 0);
+	KUNIT_EXPECT_TRUE(test, t->res.wedged);
+	KUNIT_EXPECT_STREQ(test, t->res.wedged_why, "edm_busy pair differs in core 0");
+	c->regs[(core0 + 0x0b1c) / 4] = 0x00010000;
+
+	/* A fault left in core 0 (requestor b13): wedged, and the next run (auto) resets first. */
+	c->regs[(core0 + SGX_CR_BIF_INT_STAT) / 4] = 0x00092000;
 	KUNIT_ASSERT_EQ(test, edm_test_parse(test, t, "prereset=auto bank=bank0", &act), 0);
 	KUNIT_ASSERT_EQ(test, edm_run(t), 0);
 	KUNIT_EXPECT_TRUE(test, t->res.wedged);
 	KUNIT_EXPECT_TRUE(test, t->wedged);
+	KUNIT_EXPECT_STREQ(test, t->res.wedged_why, "BIF fault in core 0");
 	c->regs[(core0 + SGX_CR_BIF_INT_STAT) / 4] = 0;
 	memset(&edm_test_log, 0, sizeof(edm_test_log));
 	c->sdev->test_wr = edm_test_wr;
@@ -252,7 +290,7 @@ static void edm_test_run(struct kunit *test)
 	KUNIT_EXPECT_GE(test, edm_test_find(at, 0x0ac0, 1), 0);
 	KUNIT_EXPECT_LT(test, edm_test_find(at, core0 + 0x0ac0, 1), 0);
 	KUNIT_EXPECT_FALSE(test, t->res.wedged);
-	KUNIT_EXPECT_EQ(test, t->res.run, 3);
+	KUNIT_EXPECT_EQ(test, t->res.run, 4);
 
 	/* No code, no run. */
 	t->ncode = 0;

@@ -9,11 +9,12 @@
  * pvrsgx_core_edm_task: the SGX544) has the two files, in its DRM debugfs
  * directory.
  *
- * The program sits in one page at the kernel code heap's base, the window of
- * USE_CODE_BASE_15: the USSE code at code_off, the event PDS program (a bare
- * DOUTU, as the SGX530's EDM launch) at pds_off. A probe page at the kernel
- * data heap's base is filled with a pattern before each run, for the task to
- * store into. Both are mapped in the firmware's directory, the EDM's.
+ * The program sits in a two-page area at the kernel code heap's base, the
+ * window of USE_CODE_BASE_15: the USSE code at code_off, the event PDS program
+ * (a bare DOUTU, as the SGX530's EDM launch) at pds_off, anywhere in the area
+ * apart. A probe page at the kernel data heap's base is filled with a pattern
+ * before each run, for the task to store into. Both are mapped in the
+ * firmware's directory, the EDM's.
  *
  * edm_task: reading shows the parameters, the addresses the program needs and
  * the last run's report. Writing takes one line of space-separated keys: the
@@ -22,11 +23,12 @@
  *
  *   code=W0,W1,...   the USSE words, hex, low word first: an even number, at
  *                    most 512 (edm_code takes them as sgx2-asm prints them)
- *   code_off=N       the code's byte offset in the page, a multiple of 8
+ *   code_off=N       the code's byte offset in the area, a multiple of 8
  *                    (default 0: the window's base, where the DOUTU's code
- *                    offset is 0 whatever its unit)
- *   pds_off=N        the event PDS program's byte offset, a multiple of 16
- *                    (default 0x800)
+ *                    offset is 0 whatever its unit, the one offset known to
+ *                    work)
+ *   pds_off=N        the event PDS program's byte offset in the area, a
+ *                    multiple of 16 (default 0x800)
  *   pds_data=N       its data segment in words, a multiple of 4 (default the
  *                    smallest that holds the DOUTU's words: 12 with 8-word
  *                    blocks)
@@ -35,7 +37,8 @@
  *   doutu0=V doutu1=V doutu2=V  the DOUTU's words, or "auto": the core
  *                    entry's, word 0 ORed with the code offset
  *   unit=bytes|instr the offset in word 0: code_off << 4, or code_off / 8 << 4
- *                    (default from the core entry)
+ *                    (default from the core entry; on the SGX544 where word
+ *                    0 takes a nonzero offset, and in what unit, is unknown)
  *   cb15=V|auto      USE_CODE_BASE_15 (auto: the page's address in the core's
  *                    unit | the EDM's data master)
  *   bank=core0|bank0 where the event PDS registers and EVENT_KICK2 are written
@@ -46,7 +49,7 @@
  *   pte=V            the probe page's PTE flags, b1-4 (default 0)
  *   prereset=auto|always|never  the reset before a run; auto (the default)
  *                    resets after a run that looked wedged, after a page was
- *                    mapped, and when the program's page changed
+ *                    mapped, and when the program's area changed
  *   defaults         every parameter back to its default (not the code)
  *   reset            the reset now (the power-up order: pvrsgx_hw_reset())
  *   run              one run
@@ -57,18 +60,24 @@
  * by spaces, commas or newlines (sgx2-asm's output as it is); the words are
  * taken when the file is closed. Reading shows the code the same way.
  *
- * A run: the GPU awake, the reset if one is due, the page and the probe
- * pattern written and fenced, USE_CODE_BASE_15, EVENT_PDS_BASE, _DATA0 and
- * _DATA1 written; then, only if EVENT_PDS_BASE reads back, _ENABLE and
- * EVENT_KICK2 = NOW. After wait_ms: the registers and the probe page are read,
- * _ENABLE is cleared and so are the events of bank 0 and core 0. Core 1's
- * bank is only read. A run looks wedged when bank 0 or core 0 shows a BIF
- * fault or the first edm_busy register is nonzero.
+ * A run: the GPU awake, the reset if one is due, a BIF fault left latched
+ * cleared (BIF_CTRL's CLEAR_FAULT pulsed in bank 0 and core 0, BIF_CTRL left
+ * 0), the area and the probe pattern written and fenced, USE_CODE_BASE_15,
+ * EVENT_PDS_BASE, _DATA0 and _DATA1 written; then, only if EVENT_PDS_BASE
+ * reads back, _ENABLE and EVENT_KICK2 = NOW. After wait_ms: the registers and
+ * the probe page are read, _ENABLE is cleared and so are the events of bank 0
+ * and core 0. Core 1's bank is only read. A run looks wedged when bank 0 or
+ * core 0 shows a BIF fault (BIF_INT_STAT's requestor field; FLUSH_COMPLETE is
+ * set at idle) or the edm_busy pair differs (either alone reads 0x00010000 at
+ * idle). The report decodes each bank's fault: requestor bits (named where
+ * the fact sheet knows them), type and address.
  */
 
 #include <drm/drm_managed.h>
 #include <drm/drm_print.h>
 
+#include <linux/bitfield.h>
+#include <linux/bitops.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
@@ -88,6 +97,8 @@
 #include "pvrsgx_pds_interleave.h"
 
 #define EDM_PAGE		SGX_MMU_PAGE_SIZE
+/* The program's area: room for the code and the PDS program on pages of their own. */
+#define EDM_AREA		(2 * EDM_PAGE)
 #define EDM_MAX_WORDS		512
 #define EDM_MAX_WAIT_MS		5000
 #define EDM_MAX_PDS_DATA	64
@@ -151,6 +162,7 @@ enum {
 	EDM_R_EVENT_STATUS2,
 	EDM_R_BIF_INT_STAT,
 	EDM_R_BIF_FAULT,
+	EDM_R_BIF_CTRL,
 	EDM_R_BUSY0,
 	EDM_R_BUSY1,
 	EDM_R_CLKGATESTATUS,
@@ -168,6 +180,7 @@ static const char *const edm_reg_names[EDM_R_N] = {
 	[EDM_R_EVENT_STATUS2] = "EVENT_STATUS2",
 	[EDM_R_BIF_INT_STAT] = "BIF_INT_STAT",
 	[EDM_R_BIF_FAULT] = "BIF_FAULT",
+	[EDM_R_BIF_CTRL] = "BIF_CTRL",
 	[EDM_R_BUSY0] = "edm_busy[0]",
 	[EDM_R_BUSY1] = "edm_busy[1]",
 	[EDM_R_CLKGATESTATUS] = "CLKGATESTATUS",
@@ -198,7 +211,7 @@ struct edm_result {
 	u32 after[EDM_BANKS][EDM_R_N];
 	u32 cleared[EDM_BANKS];
 	bool wedged;
-	char wedged_why[96];
+	char wedged_why[128];
 };
 
 struct pvrsgx_edm_task {
@@ -210,7 +223,7 @@ struct pvrsgx_edm_task {
 	unsigned int ncode;
 	/* The last edm_code write that wasn't taken, or 0. */
 	int code_err;
-	/* The program's page (GPU read-only) and the probe page. */
+	/* The program's area (GPU read-only) and the probe page. */
 	struct pvrsgx_kmem code_mem;
 	struct pvrsgx_kmem probe_mem;
 	u32 probe_pte;
@@ -219,7 +232,7 @@ struct pvrsgx_edm_task {
 	/* The last run looked wedged. */
 	bool wedged;
 	unsigned int runs;
-	/* The program's page as the next run writes it. */
+	/* The program's area as the next run writes it. */
 	u32 *img;
 	/* The probe page after the last run. */
 	u32 *snap;
@@ -300,7 +313,7 @@ static void edm_layout(const struct pvrsgx_device *sdev, const struct edm_params
 						 p->doutu[i];
 }
 
-/* Whether the program fits the page: the code and the PDS program apart, aligned. */
+/* Whether the program fits the area: the code and the PDS program apart, aligned. */
 static int edm_check(const struct pvrsgx_device *sdev, const struct edm_params *p,
 		     unsigned int ncode)
 {
@@ -312,7 +325,7 @@ static int edm_check(const struct pvrsgx_device *sdev, const struct edm_params *
 	if (p->code_off % 8 || p->pds_off % 16 || p->pds_data % 4 ||
 	    p->pds_data < edm_pds_min_data(sdev) || p->pds_data > EDM_MAX_PDS_DATA)
 		return -EINVAL;
-	if (code_end > EDM_PAGE || pds_end > EDM_PAGE)
+	if (code_end > EDM_AREA || pds_end > EDM_AREA)
 		return -EINVAL;
 	if (p->code_off < pds_end && p->pds_off < code_end)
 		return -EINVAL;
@@ -463,7 +476,7 @@ static int edm_mem(struct pvrsgx_edm_task *t)
 	int err;
 
 	if (!t->code_mem.pages) {
-		err = pvrsgx_kmem_alloc(sdev, &t->code_mem, (u32)h->kernel_code.base, EDM_PAGE,
+		err = pvrsgx_kmem_alloc(sdev, &t->code_mem, (u32)h->kernel_code.base, EDM_AREA,
 					SGX_MMU_PTE_READONLY, 0);
 		if (err)
 			return err;
@@ -482,14 +495,14 @@ static int edm_mem(struct pvrsgx_edm_task *t)
 	return 0;
 }
 
-/* The program's page: the code, and the event PDS program, one DOUTU and HALT. */
+/* The program's area: the code, and the event PDS program, one DOUTU and HALT. */
 static void edm_image(struct pvrsgx_edm_task *t, const struct edm_layout *l)
 {
 	const struct edm_params *p = &t->p;
 	bool il = edm_interleave(t->sdev);
 	struct pvrsgx_pds pds = { t->img + p->pds_off / 4, p->pds_data, 0 };
 
-	memset(t->img, 0, EDM_PAGE);
+	memset(t->img, 0, EDM_AREA);
 	memcpy(t->img + p->code_off / 4, t->code, t->ncode * sizeof(u32));
 	pds.w[pvrsgx_pds_ds_word(PDS_D0(0), il)] = l->doutu[0];
 	pds.w[pvrsgx_pds_ds_word(PDS_D0(1), il)] = l->doutu[1];
@@ -507,6 +520,7 @@ static void edm_reg_offsets(const struct pvrsgx_device *sdev, u32 off[EDM_R_N])
 	off[EDM_R_EVENT_STATUS2] = SGX_CR_EVENT_STATUS2;
 	off[EDM_R_BIF_INT_STAT] = SGX_CR_BIF_INT_STAT;
 	off[EDM_R_BIF_FAULT] = SGX_CR_BIF_FAULT;
+	off[EDM_R_BIF_CTRL] = SGX_CR_BIF_CTRL;
 	off[EDM_R_BUSY0] = d->edm_busy[0];
 	off[EDM_R_BUSY1] = d->edm_busy[1];
 	off[EDM_R_CLKGATESTATUS] = cr->clkgatestatus;
@@ -534,7 +548,10 @@ static void edm_reset(struct pvrsgx_edm_task *t)
 	t->remapped = false;
 }
 
-/* A BIF fault, or a task still counted in flight, in bank 0 or core 0. */
+/*
+ * A BIF fault, or a task still counted in flight (the edm_busy pair differs),
+ * in bank 0 or core 0.
+ */
 static bool edm_wedged(struct pvrsgx_edm_task *t, struct edm_result *r)
 {
 	u32 req = t->sdev->cr->bif_int_stat_fault_req;
@@ -545,12 +562,26 @@ static bool edm_wedged(struct pvrsgx_edm_task *t, struct edm_result *r)
 		if (r->after[b][EDM_R_BIF_INT_STAT] & req)
 			n += scnprintf(r->wedged_why + n, sizeof(r->wedged_why) - n,
 				       "%sBIF fault in %s", n ? ", " : "", edm_bank_name(b));
-		if (r->after[b][EDM_R_BUSY0])
+		if (r->after[b][EDM_R_BUSY0] ^ r->after[b][EDM_R_BUSY1])
 			n += scnprintf(r->wedged_why + n, sizeof(r->wedged_why) - n,
-				       "%sedm_busy[0] nonzero in %s", n ? ", " : "",
+				       "%sedm_busy pair differs in %s", n ? ", " : "",
 				       edm_bank_name(b));
 	}
 	return n;
+}
+
+/*
+ * A fault the last run or the reset left latched: CLEAR_FAULT pulsed in bank 0
+ * and core 0, BIF_CTRL left 0 (its reset value bypasses the MMU).
+ */
+static void edm_clear_fault(struct pvrsgx_edm_task *t)
+{
+	for (unsigned int b = 0; b < min(edm_nbanks(t->sdev), 2u); b++) {
+		u32 reg = edm_bank(t->sdev, b) + SGX_CR_BIF_CTRL;
+
+		sgx_wr(t->sdev, reg, SGX_CR_BIF_CTRL_CLEAR_FAULT);
+		sgx_wr(t->sdev, reg, 0);
+	}
 }
 
 /* One run, with the GPU awake and the reset lock held. */
@@ -578,7 +609,7 @@ static int edm_run(struct pvrsgx_edm_task *t)
 	r->nbanks = edm_nbanks(sdev);
 	edm_layout(sdev, p, &r->l);
 	edm_image(t, &r->l);
-	changed = memcmp(t->img, t->code_mem.cpu, EDM_PAGE);
+	changed = memcmp(t->img, t->code_mem.cpu, EDM_AREA);
 
 	if (p->prereset == EDM_PRERESET_ALWAYS)
 		r->reset_why = "prereset=always";
@@ -587,12 +618,13 @@ static int edm_run(struct pvrsgx_edm_task *t)
 	else if (p->prereset == EDM_PRERESET_AUTO && t->remapped)
 		r->reset_why = "a page was mapped";
 	else if (p->prereset == EDM_PRERESET_AUTO && changed)
-		r->reset_why = "the program's page changed";
+		r->reset_why = "the program's area changed";
 	if (r->reset_why)
 		edm_reset(t);
 	r->stale_map = t->remapped;
+	edm_clear_fault(t);
 
-	memcpy(t->code_mem.cpu, t->img, EDM_PAGE);
+	memcpy(t->code_mem.cpu, t->img, EDM_AREA);
 	memset32(t->probe_mem.cpu, p->fill, EDM_PAGE / 4);
 	/* In memory, out of the write-combining buffers, before the GPU is told. */
 	wmb();
@@ -650,7 +682,8 @@ static void edm_show_params(struct seq_file *m, const struct pvrsgx_device *sdev
 
 	seq_printf(m, "probe page      0x%08x  fill 0x%08x  pte 0x%x (limm the probe address)\n",
 		   l->probe, p->fill, p->pte);
-	seq_printf(m, "program page    0x%08x  the kernel code heap's base\n", l->page);
+	seq_printf(m, "program area    0x%08x  %u bytes at the kernel code heap's base\n",
+		   l->page, (u32)EDM_AREA);
 	seq_printf(m, "usse code       0x%08x  code_off 0x%x from USE_CODE_BASE_15's window base 0x%08x, %u words\n",
 		   l->usse, p->code_off, l->page, ncode);
 	seq_printf(m, "event pds       0x%08x  pds_off 0x%x, %u data words (%s), EVENT_PDS_BASE 0x%08x\n",
@@ -661,7 +694,7 @@ static void edm_show_params(struct seq_file *m, const struct pvrsgx_device *sdev
 		   l->doutu[0], l->doutu[1], l->doutu[2], edm_src(p->doutu_auto[0]),
 		   edm_src(p->doutu_auto[1]), edm_src(p->doutu_auto[2]),
 		   d->doutu[0], d->doutu[1], d->doutu[2]);
-	seq_printf(m, "                code offset field 0x%x: unit=%s (code_off %s << 4)\n",
+	seq_printf(m, "                code offset field 0x%x: unit=%s (code_off %s << 4; only offset 0 is known to work)\n",
 		   l->off_field, p->unit_bytes ? "bytes" : "instr",
 		   p->unit_bytes ? "in bytes" : "/ 8");
 	seq_printf(m, "cb15            0x%08x  (%s; auto: address >> %u | data master %u << %u)\n",
@@ -672,6 +705,39 @@ static void edm_show_params(struct seq_file *m, const struct pvrsgx_device *sdev
 	seq_printf(m, "bank            %s: event PDS and EVENT_KICK2; USE_CODE_BASE_15 to %s\n",
 		   p->bank0 ? "bank0" : "core0", p->bank0 ? "bank 0" : "bank 0 and core 0");
 	seq_printf(m, "wait_ms %u, prereset %s\n", p->wait_ms, edm_prereset_names[p->prereset]);
+}
+
+/* Each bank's fault: the requestor bits, named where known, the type and the address. */
+static void edm_show_faults(struct seq_file *m, const struct pvrsgx_device *sdev,
+			    const struct edm_result *r)
+{
+	const struct pvrsgx_core_edm_task *d = sdev->family->edm_task;
+	const struct pvrsgx_core_regs *cr = sdev->cr;
+
+	for (unsigned int b = 0; b < r->nbanks; b++) {
+		u32 stat = r->after[b][EDM_R_BIF_INT_STAT], fault = r->after[b][EDM_R_BIF_FAULT];
+		u32 req = field_get(cr->bif_int_stat_fault_req, stat);
+		unsigned long bits = req;
+		unsigned int bit;
+		bool first = true;
+
+		if (!req)
+			continue;
+		seq_printf(m, "BIF fault in %s: requestor 0x%04x (", edm_bank_name(b), req);
+		for_each_set_bit(bit, &bits, BITS_PER_TYPE(req)) {
+			const char *name = bit < ARRAY_SIZE(d->bif_req_names) ?
+					   d->bif_req_names[bit] : NULL;
+
+			if (name)
+				seq_printf(m, "%s%s", first ? "" : " ", name);
+			else
+				seq_printf(m, "%sb%u", first ? "" : " ", bit);
+			first = false;
+		}
+		seq_printf(m, ") type %u, address 0x%08x (BIF_FAULT 0x%08x)\n",
+			   field_get(cr->bif_int_stat_fault_type, stat),
+			   fault & cr->bif_fault_addr, fault);
+	}
 }
 
 static void edm_show_result(struct seq_file *m, struct pvrsgx_edm_task *t)
@@ -724,6 +790,7 @@ static void edm_show_result(struct seq_file *m, struct pvrsgx_edm_task *t)
 	}
 	seq_printf(m, "%u words differ from 0x%08x%s\n", changed, fill,
 		   changed > EDM_MAX_CHANGED ? " (the first 64 listed)" : "");
+	edm_show_faults(m, t->sdev, r);
 	if (r->wedged)
 		seq_printf(m, "looks wedged: %s\n", r->wedged_why);
 	else
@@ -920,7 +987,7 @@ static struct pvrsgx_edm_task *edm_create(struct pvrsgx_device *sdev)
 
 	if (!t)
 		return NULL;
-	t->img = kzalloc(EDM_PAGE, GFP_KERNEL);
+	t->img = kzalloc(EDM_AREA, GFP_KERNEL);
 	t->snap = kzalloc(EDM_PAGE, GFP_KERNEL);
 	if (!t->img || !t->snap) {
 		kfree(t->img);

@@ -247,12 +247,117 @@ static void soft_reset(struct pvrsgx_device *sdev, bool bif)
 	       sdev->cr->soft_reset_cores | (bif ? sdev->cr->soft_reset_bif : 0));
 }
 
-/* BIF_CTRL is 0 whenever the microkernel runs: its invalidates pulse a bit, then write 0. */
+/*
+ * The banks per-core BIF state is written through: bank 0, then on an MP part
+ * each core's own. Bank 0's writes also set the master's copy.
+ */
+static u32 bif_banks(const struct pvrsgx_device *sdev)
+{
+	return sdev->family->mp ? 1 + sdev->num_cores : 1;
+}
+
+static u32 bif_bank(const struct pvrsgx_device *sdev, u32 n)
+{
+	return n ? pvrsgx_core_bank(sdev, n - 1) : 0;
+}
+
+/*
+ * BIF_CTRL is 0 whenever the microkernel runs: its invalidates pulse a bit, then
+ * write 0. A core with a register of its own for it (SGX544) pulses that.
+ */
 static void inval_dc(struct pvrsgx_device *sdev)
 {
-	sgx_wr(sdev, SGX_CR_BIF_CTRL, SGX_CR_BIF_CTRL_INVALDC);
-	sgx_wr(sdev, SGX_CR_BIF_CTRL, 0);
+	const struct pvrsgx_core_regs *cr = sdev->cr;
+
+	if (!cr->bif_ctrl_inval) {
+		sgx_wr(sdev, SGX_CR_BIF_CTRL, SGX_CR_BIF_CTRL_INVALDC);
+		sgx_wr(sdev, SGX_CR_BIF_CTRL, 0);
+	} else {
+		for (u32 n = 0; n < bif_banks(sdev); n++) {
+			u32 reg = bif_bank(sdev, n) + cr->bif_ctrl_inval;
+
+			sgx_wr(sdev, reg, cr->bif_ctrl_inval_all);
+			sgx_wr(sdev, reg, 0);
+		}
+	}
 	reset_sleep(sdev);
+}
+
+/*
+ * An MP part's cores answer only once the master has switched their clocks
+ * on; before that a read of bank 0 or a core bank hangs the bus. Needed after
+ * every power-up, before anything else.
+ */
+static void mp_clocks_on(struct pvrsgx_device *sdev)
+{
+	const struct pvrsgx_core_mp *mp = sdev->family->mp;
+
+	for (unsigned int i = 0; i < mp->num_clocks_on; i++)
+		sgx_wr(sdev, mp->clocks_on[i].reg, mp->clocks_on[i].val);
+}
+
+/* A few core clocks for a master reset write to take effect. */
+static void mp_reset_sleep(struct pvrsgx_device *sdev)
+{
+	sgx_rd(sdev, sdev->family->mp->master_soft_reset);
+	udelay(1);
+}
+
+/*
+ * The reset sequence of an MP part, in the order the board needs
+ * (docs/porting/cores/sgx544-a31.md, "Reset, unit clocks and the interrupt"):
+ * the cores' clocks, the master soft-reset pulse, then the units' clock gating
+ * through bank 0, which reaches every core; without it nothing runs. Then the
+ * directory lists and BIF_BANK0, as pvrsgx_reset() leaves them, through bank 0
+ * and through each core's own bank, and a directory cache invalidate.
+ *
+ * Fault draining after a hang is the single-core path's, which runs with a
+ * microkernel; this one only resets.
+ */
+static void mp_reset(struct pvrsgx_device *sdev)
+{
+	const struct pvrsgx_core_mp *mp = sdev->family->mp;
+	const struct pvrsgx_core_regs *cr = sdev->cr;
+	u32 edm = pvrsgx_dirlist_edm(sdev);
+
+	mp_clocks_on(sdev);
+	sgx_wr(sdev, mp->master_soft_reset, mp->master_soft_reset_all);
+	mp_reset_sleep(sdev);
+	sgx_wr(sdev, mp->master_bif_ctrl, 0);
+	sgx_wr(sdev, mp->master_soft_reset, 0);
+	mp_reset_sleep(sdev);
+
+	sgx_wr(sdev, SGX_CR_CLKGATECTL, SGX_CLKG_ALL(cr->clkgatectl_units, SGX_CLKG_AUTO));
+	sgx_wr(sdev, cr->clkgatectl2, SGX_CLKG_ALL(cr->clkgatectl2_units, SGX_CLKG_AUTO));
+
+	for (u32 n = 0; n < bif_banks(sdev); n++) {
+		u32 b = bif_bank(sdev, n);
+
+		sgx_wr(sdev, b + cr->bif_bank_set, 0);
+		for (u32 i = 0; i < sdev->family->num_dir_lists; i++)
+			sgx_wr(sdev, b + sgx_cr_bif_dir_list_base(i), 0);
+		sgx_wr(sdev, b + sgx_cr_bif_dir_list_base(edm),
+		       pvrsgx_mmu_pd_addr(sdev->kernel_mmu));
+		sgx_wr(sdev, b + sgx_cr_bif_dir_list_base(0),
+		       pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
+		sgx_wr(sdev, b + cr->bif_bank0, FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_EDM, edm));
+	}
+	inval_dc(sdev);
+}
+
+/*
+ * What the BIF of each bank holds after the reset: directory list i, or
+ * BIF_BANK0 for i = num_dir_lists. For the bring-up check in debugfs.
+ */
+u32 pvrsgx_reset_bif_value(struct pvrsgx_device *sdev, u32 i)
+{
+	if (i == sdev->family->num_dir_lists)
+		return FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_EDM, pvrsgx_dirlist_edm(sdev));
+	if (i == pvrsgx_dirlist_edm(sdev))
+		return pvrsgx_mmu_pd_addr(sdev->kernel_mmu);
+	if (!i)
+		return pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev));
+	return 0;
 }
 
 /*
@@ -263,6 +368,10 @@ static void inval_dc(struct pvrsgx_device *sdev)
  */
 void pvrsgx_reset(struct pvrsgx_device *sdev, bool recovery)
 {
+	if (sdev->family->mp) {
+		mp_reset(sdev);
+		return;
+	}
 	soft_reset(sdev, true);
 	reset_sleep(sdev);
 
@@ -435,7 +544,18 @@ static int identify(struct pvrsgx_device *sdev)
 	}
 	sdev->cr = sdev->family->regs;
 
-	/* Safe on a core in any state. */
+	/* An MP part: the cores' clocks first, and how many cores the master has. */
+	sdev->num_cores = 1;
+	if (sdev->family->mp) {
+		const struct pvrsgx_core_mp *mp = sdev->family->mp;
+
+		mp_clocks_on(sdev);
+		sdev->num_cores = clamp(field_get(mp->master_core_id_cores,
+						  sgx_rd(sdev, mp->master_core_id)),
+					1u, mp->max_cores);
+	}
+
+	/* Safe on a core in any state (an MP part's once its clocks are on). */
 	sdev->core_id = sgx_rd(sdev, sdev->cr->core_id);
 	sdev->core_rev = sgx_rd(sdev, sdev->cr->core_revision);
 
@@ -681,3 +801,7 @@ void pvrsgx_device_unplug(struct pvrsgx_device *sdev)
 	pvrsgx_job_unplug(sdev);
 	irq_teardown(sdev);
 }
+
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_KUNIT_TEST)
+#include "tests/pvrsgx_device_test.c"
+#endif

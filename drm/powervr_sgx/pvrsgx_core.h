@@ -165,6 +165,8 @@ struct pvrsgx_core_regs {
 	u32 bif_fault_addr;		/* BIF_FAULT's address field */
 	u32 bif_bank_set;
 	u32 bif_bank0;
+	u32 bif_ctrl_inval;		/* the directory cache invalidate, if not BIF_CTRL's */
+	u32 bif_ctrl_inval_all;
 	u32 use_code_base_dm_shift;	/* USE_CODE_BASE's data-master field */
 	u32 use_code_base_addr_shift;	/* USE_CODE_BASE's address unit, log2 bytes */
 	u32 cr_b30;			/* unnamed, 0x100 at start on the SGX545 */
@@ -184,6 +186,42 @@ struct pvrsgx_core_regs {
 struct pvrsgx_core_init_reg {
 	u16 reg;
 	u32 val;
+};
+
+/**
+ * struct pvrsgx_core_mp - A multi-core part's register window
+ *
+ * The window is made of banks: bank 0 at offset 0, where the single-core
+ * layout is and where some writes reach every core; the master's registers;
+ * and one bank per core. Registers a core holds for itself (its directory
+ * lists, BIF_BANK0) are written and read through the core's own bank.
+ */
+struct pvrsgx_core_mp {
+	/** @window: Bytes of register window the bus glue maps. */
+	u32 window;
+	/** @bank_size: Bytes per bank. */
+	u32 bank_size;
+	/** @core0: Core 0's bank; core i's follows at i * @bank_size. */
+	u32 core0;
+	/** @max_cores: Core banks the window has room for. */
+	u32 max_cores;
+	/** @master_core_id: The master's core ID register. */
+	u32 master_core_id;
+	/** @master_core_id_cores: Its number-of-cores field. */
+	u32 master_core_id_cores;
+	/**
+	 * @clocks_on: Master writes, in order, that switch the cores' clocks
+	 * on; until they are done, reading bank 0 or a core bank hangs the bus.
+	 */
+	const struct pvrsgx_core_init_reg *clocks_on;
+	/** @num_clocks_on: Entries in @clocks_on. */
+	unsigned int num_clocks_on;
+	/** @master_soft_reset: The master's soft reset, pulsed to reset every unit and core. */
+	u32 master_soft_reset;
+	/** @master_soft_reset_all: What the pulse sets in it. */
+	u32 master_soft_reset_all;
+	/** @master_bif_ctrl: The master's BIF control, cleared during the pulse. */
+	u32 master_bif_ctrl;
 };
 
 /**
@@ -211,6 +249,8 @@ struct pvrsgx_core_family {
 	u32 va_bits;
 	/** @heaps: The device-virtual layout, within @va_bits. */
 	const struct pvrsgx_heap_layout *heaps;
+	/** @mp: The banks and master of a multi-core part, or NULL for one core. */
+	const struct pvrsgx_core_mp *mp;
 	/** @quirks: PVRSGX_QUIRK_*. */
 	u32 quirks;
 	/**

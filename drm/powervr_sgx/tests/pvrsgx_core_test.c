@@ -171,9 +171,47 @@ static void core_test_sgx544(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, pvrsgx_core_lookup(f, 0x01191201, 0x0001000e));
 	KUNIT_EXPECT_NULL(test, pvrsgx_core_lookup(pvrsgx_core_family_get(545), 0x01191201,
 						   0x00010105));
-	for (unsigned int i = 0; i < ARRAY_SIZE(families); i++)
-		if (families[i].core != 544)
-			KUNIT_EXPECT_EQ(test, families[i].isa, PVRSGX_ISA_SGX545);
+	for (unsigned int i = 0; i < ARRAY_SIZE(families); i++) {
+		if (families[i].core == 544)
+			continue;
+		KUNIT_EXPECT_EQ(test, families[i].isa, PVRSGX_ISA_SGX545);
+		KUNIT_EXPECT_NULL(test, families[i].mp);
+		KUNIT_EXPECT_EQ(test, families[i].regs->bif_ctrl_inval, 0);
+	}
+}
+
+/*
+ * The SGX544MP2's window: four 16 KiB banks, core i at (i + 2) * 16 KiB; the
+ * three master writes that switch the cores' clocks on, in their order; the
+ * master soft-reset pulse; BIF_CTRL_INVAL for the directory cache.
+ */
+static void core_test_sgx544_mp(struct kunit *test)
+{
+	const struct pvrsgx_core_family *f = pvrsgx_core_family_get(544);
+	const struct pvrsgx_core_mp *mp;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	mp = f->mp;
+	KUNIT_ASSERT_NOT_NULL(test, mp);
+	KUNIT_EXPECT_EQ(test, mp->window, 0x10000);
+	KUNIT_EXPECT_EQ(test, mp->bank_size, 0x4000);
+	KUNIT_EXPECT_EQ(test, mp->core0, 0x8000);
+	KUNIT_EXPECT_EQ(test, mp->core0 + (mp->max_cores - 1) * mp->bank_size + mp->bank_size,
+			mp->window);
+	KUNIT_EXPECT_EQ(test, mp->master_core_id, 0x4010);
+	KUNIT_EXPECT_EQ(test, mp->master_core_id_cores, GENMASK(11, 8));
+	KUNIT_ASSERT_EQ(test, mp->num_clocks_on, 3);
+	KUNIT_EXPECT_EQ(test, mp->clocks_on[0].reg, 0x4000);
+	KUNIT_EXPECT_EQ(test, mp->clocks_on[0].val, 0x1);
+	KUNIT_EXPECT_EQ(test, mp->clocks_on[1].reg, 0x4020);
+	KUNIT_EXPECT_EQ(test, mp->clocks_on[1].val, 0x2aa);
+	KUNIT_EXPECT_EQ(test, mp->clocks_on[2].reg, 0x4004);
+	KUNIT_EXPECT_EQ(test, mp->clocks_on[2].val, 0xa);
+	KUNIT_EXPECT_EQ(test, mp->master_soft_reset, 0x4080);
+	KUNIT_EXPECT_EQ(test, mp->master_soft_reset_all, 0x57f);
+	KUNIT_EXPECT_EQ(test, mp->master_bif_ctrl, 0x4c00);
+	KUNIT_EXPECT_EQ(test, f->regs->bif_ctrl_inval, 0x0c34);
+	KUNIT_EXPECT_EQ(test, f->regs->bif_ctrl_inval_all, BIT(3));
 }
 
 /*
@@ -202,6 +240,7 @@ static struct kunit_case pvrsgx_core_test_cases[] = {
 	KUNIT_CASE(core_test_sgx545_values),
 	KUNIT_CASE(core_test_sgx530),
 	KUNIT_CASE(core_test_sgx544),
+	KUNIT_CASE(core_test_sgx544_mp),
 	KUNIT_CASE(core_test_cpu_latency),
 	{}
 };

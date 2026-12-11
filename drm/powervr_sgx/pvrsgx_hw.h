@@ -37,6 +37,46 @@
 #define SGX545_CR_DPM_TA_PAGES			0x0724
 #define SGX545_CR_DPM_GBL_PAGES			0x072c
 
+/*
+ * SGX544MP (docs/porting/cores/sgx544-a31.md): a 64 KiB window of 16 KiB
+ * banks. Bank 0 holds the single-core layout, the master's registers start at
+ * 0x4000 and core i's bank at (i + 2) * 0x4000.
+ */
+#define SGX544MP_WINDOW_SIZE			0x10000
+#define SGX544MP_BANK_SIZE			0x4000
+#define SGX544MP_CORE_BANK(i)			(((i) + 2) * SGX544MP_BANK_SIZE)
+#define SGX544MP_MAX_CORES			2
+#define SGX544_CR_CORE_ID			0x0020
+#define SGX544_CR_CORE_REVISION			0x0024
+/* Directory cache invalidate; SGX544's BIF_CTRL has no INVALDC. */
+#define SGX544_CR_BIF_CTRL_INVAL		0x0c34
+#define   SGX544_CR_BIF_CTRL_INVAL_ALL		BIT(3)
+/* Bits 0-1: enabled cores - 1. Reads 0x3 after power-up. */
+#define SGX544_CR_MASTER_CORE			0x4000
+#define SGX544_CR_MASTER_CORE_ID		0x4010
+#define   SGX544_CR_MASTER_CORE_ID_CORES	GENMASK(11, 8)
+#define SGX544_CR_MASTER_CORE_REVISION		0x4014
+/*
+ * Master clock-gating controls, 2-bit fields with 2 automatic; which units
+ * they gate isn't known. Their status registers follow each.
+ */
+#define SGX544_CR_MASTER_CLKGATECTL_4004	0x4004
+#define SGX544_CR_MASTER_CLKGATESTATUS_4008	0x4008
+#define SGX544_CR_MASTER_CLKGATECTL_4020	0x4020
+#define SGX544_CR_MASTER_CLKGATESTATUS_4024	0x4024
+/*
+ * "Core clocks before the first core access": these three writes, in this
+ * order, switch the cores' clocks on. Until then any read of bank 0 or a
+ * core bank hangs the bus.
+ */
+#define   SGX544_MASTER_CORE_CLOCKS_ON		0x00000001
+#define   SGX544_MASTER_CLKGATECTL_4020_ON	0x000002aa
+#define   SGX544_MASTER_CLKGATECTL_4004_ON	0x0000000a
+/* BIF, IPF, DPM, VDM, PTLA and the hard reset of cores 0-3. */
+#define SGX544_CR_MASTER_SOFT_RESET		0x4080
+#define   SGX544_MASTER_SOFT_RESET_ALL		0x0000057f
+#define SGX544_CR_MASTER_BIF_CTRL		0x4c00
+
 /* Directory lists 1 and up are consecutive; 0 sits apart. */
 #define SGX_BIF_MAX_DIRLISTS			16
 

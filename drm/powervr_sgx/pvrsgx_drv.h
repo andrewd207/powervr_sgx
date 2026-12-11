@@ -16,7 +16,10 @@
 #define PVRSGX_SYNC_OP_FLAGS_MASK	(DRM_POWERVR_SGX_SYNC_OP_FLAG_HANDLE_TYPE_MASK | \
 					 DRM_POWERVR_SGX_SYNC_OP_FLAG_SIGNAL)
 
-/* The registers this driver touches all lie below this offset. */
+/*
+ * On a single-core part the registers this driver touches all lie below this
+ * offset. An MP part's window is its family's (struct pvrsgx_core_mp).
+ */
 #define PVRSGX_REGS_MIN			0x4000
 
 /*

@@ -168,8 +168,8 @@ static const struct pvrsgx_heap_layout sgx530_heaps = {
  * §1.2. The offsets are each core's, within its 16 KiB bank.
  */
 static const struct pvrsgx_core_regs sgx544_regs = {
-	.core_id = 0x0020,
-	.core_revision = 0x0024,
+	.core_id = SGX544_CR_CORE_ID,
+	.core_revision = SGX544_CR_CORE_REVISION,
 	/*
 	 * ISP, ISP2, TSP, TE, MTE, DPM, VDM, PDS, IDXFIFO, TA, BIF core, 2 bits
 	 * each: every field automatic is 0x002aaaaa.
@@ -201,6 +201,8 @@ static const struct pvrsgx_core_regs sgx544_regs = {
 	.bif_bank_set = SGX_CR_BIF_BANK_SET,
 	/* EDM b0-3, TA b4-7, 3D b12-15, PTLA b16-19 */
 	.bif_bank0 = SGX_CR_BIF_BANK0,
+	.bif_ctrl_inval = SGX544_CR_BIF_CTRL_INVAL,
+	.bif_ctrl_inval_all = SGX544_CR_BIF_CTRL_INVAL_ALL,
 	/* Address b0-25, data master b26-27; the address unit is a guess. */
 	.use_code_base_dm_shift = 26,
 	.use_code_base_addr_shift = 6,
@@ -211,6 +213,30 @@ static const struct pvrsgx_core_regs sgx544_regs = {
 	.event_pds_base = SGX545_CR_EVENT_PDS_BASE,
 	.event_pds_data0 = SGX545_CR_EVENT_PDS_DATA0,
 	.event_pds_data1 = SGX545_CR_EVENT_PDS_DATA1,
+};
+
+/*
+ * The SGX544MP2's window: the three master writes that switch the cores'
+ * clocks on, then the master soft-reset pulse.
+ */
+static const struct pvrsgx_core_init_reg sgx544mp_clocks_on[] = {
+	{ SGX544_CR_MASTER_CORE, SGX544_MASTER_CORE_CLOCKS_ON },
+	{ SGX544_CR_MASTER_CLKGATECTL_4020, SGX544_MASTER_CLKGATECTL_4020_ON },
+	{ SGX544_CR_MASTER_CLKGATECTL_4004, SGX544_MASTER_CLKGATECTL_4004_ON },
+};
+
+static const struct pvrsgx_core_mp sgx544mp = {
+	.window = SGX544MP_WINDOW_SIZE,
+	.bank_size = SGX544MP_BANK_SIZE,
+	.core0 = SGX544MP_CORE_BANK(0),
+	.max_cores = SGX544MP_MAX_CORES,
+	.master_core_id = SGX544_CR_MASTER_CORE_ID,
+	.master_core_id_cores = SGX544_CR_MASTER_CORE_ID_CORES,
+	.clocks_on = sgx544mp_clocks_on,
+	.num_clocks_on = ARRAY_SIZE(sgx544mp_clocks_on),
+	.master_soft_reset = SGX544_CR_MASTER_SOFT_RESET,
+	.master_soft_reset_all = SGX544_MASTER_SOFT_RESET_ALL,
+	.master_bif_ctrl = SGX544_CR_MASTER_BIF_CTRL,
 };
 
 /* The SGX545's layout; each USE code base reaches 8 MiB on USSE2 cores (a guess). */
@@ -320,6 +346,7 @@ static const struct pvrsgx_core_family families[] = {
 		.num_dir_lists = 8,
 		.va_bits = 32,
 		.heaps = &sgx544_heaps,
+		.mp = &sgx544mp,
 		.event_pds_guessed = true,
 		/* No client command reaches it yet: the SGX545's tables stand in. */
 		.cmds = &pvrsgx_cmd_core_sgx545,

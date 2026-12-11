@@ -166,6 +166,8 @@ struct pvrsgx_device {
 	u32 core_id;
 	/** @core_rev: SGX_CR_CORE_REVISION. */
 	u32 core_rev;
+	/** @num_cores: Cores behind the window: 1, or the master's count on an MP part. */
+	u32 num_cores;
 
 	/** @kernel_mmu: Page directory the microkernel translates through. */
 	struct pvrsgx_mmu *kernel_mmu;
@@ -402,6 +404,27 @@ static inline void sgx_wr(struct pvrsgx_device *sdev, u32 reg, u32 val)
 }
 
 /*
+ * Core i's own bank on an MP part, to add to a register's offset; 0 (bank 0)
+ * on a single core.
+ */
+static inline u32 pvrsgx_core_bank(const struct pvrsgx_device *sdev, unsigned int core)
+{
+	const struct pvrsgx_core_mp *mp = sdev->family->mp;
+
+	return mp ? mp->core0 + core * mp->bank_size : 0;
+}
+
+static inline u32 sgx_rd_core(struct pvrsgx_device *sdev, unsigned int core, u32 reg)
+{
+	return sgx_rd(sdev, pvrsgx_core_bank(sdev, core) + reg);
+}
+
+static inline void sgx_wr_core(struct pvrsgx_device *sdev, unsigned int core, u32 reg, u32 val)
+{
+	sgx_wr(sdev, pvrsgx_core_bank(sdev, core) + reg, val);
+}
+
+/*
  * What list 0 holds while no job runs: an empty directory, or on a
  * single-context core the firmware's, since the microkernel translates
  * through list 0 too.
@@ -454,6 +477,7 @@ int pvrsgx_device_init(struct pvrsgx_device *sdev);
 void pvrsgx_device_unplug(struct pvrsgx_device *sdev);
 void pvrsgx_irq_sync(struct pvrsgx_device *sdev);
 void pvrsgx_reset(struct pvrsgx_device *sdev, bool recovery);
+u32 pvrsgx_reset_bif_value(struct pvrsgx_device *sdev, u32 i);
 int pvrsgx_poll(struct pvrsgx_device *sdev, const u32 *addr, u32 mask, u32 val,
 		unsigned int timeout_us);
 

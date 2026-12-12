@@ -131,6 +131,7 @@
  *                temps=n       the tasks' temporaries (default 8)
  *                r4a, r4b, r4c each task's r4; emit=mask  which tasks emit (b0 A; default 7)
  *                shl=n, shr=n  C's word 1 from in0 shifted first: ((in0 << n) & m) | c
+ *                cin=n         C masks input n (0-3) instead of in0
  *                lo=v, hi=v    the emit's two words, as --eot lo, hi
  *   --each=keys/keys/...   (SGX544, to test) round r of the clear (-n raised to their number)
  *              takes --pe3 keys r (mod their number) over the --pe3 and --eot settings; implies
@@ -142,7 +143,8 @@
  *              PBE instead of storing it; n b0: [skipinv] on the limm; b1: the limm ends the
  *              task (h18); b2: the stores follow; b3: fa440700 before the limm; b4 (with -s 0):
  *              o0 read back (`or r2, o0, #0`) and stored at the probe page + 8, printed after
- *              the clear (b1 then ends the task at the nop instead)
+ *              the clear (b1 then ends the task at the nop instead); b5: o1-o7 the colour too
+ *              (b1 then ends the task at o0's limm, before them: use it without b1)
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -438,6 +440,7 @@ static struct {
 	uint8_t raw_tok[40];		/* --pe-raw: 1, 2, 3 for the tokens A, B, C */
 	uint32_t temps, r4[3], emit;	/* the tasks' temporaries, r4, which of them emit (b0 A) */
 	int sh;				/* path C: in0 shifted first (> 0 left, < 0 right) */
+	uint32_t cin;			/* path C: the input it masks (0: in0) */
 } pe3c = {
 	.cc = { 3, 4 }, .inv = { 1, 1 }, .m = 0xffffffffu, .w2c = 0x100, .count = 1, .temps = 8,
 	.r4 = { 0, 1, 0 }, .emit = 7, .probe_s1 = -1, .probe_s2 = -1,
@@ -772,11 +775,11 @@ static void pe3_program(void)
 	} else {
 		m[n++] = PE_ALU(0xc, 0, 2 * 4, 3, 0x30);	/* or ds0[0x30], ds0[4], ds1[3]: word 8 | word 7 */
 		if (pe3c.sh) {	/* shl|shr ds0[0x31], in0, #n (PDS.md, opcode f); and ds0[0x31], ds0[0x31], ds1[4] */
-			m[n++] = 0xf7000000u | (pe3c.sh < 0) << 27 | 0x80 << 16 |
+			m[n++] = 0xf7000000u | (pe3c.sh < 0) << 27 | (0x80 + pe3c.cin) << 16 |
 				 (uint32_t)(pe3c.sh < 0 ? -pe3c.sh : pe3c.sh) << 8 | 0x31;
 			m[n++] = PE_ALU(0xc, 1, 2 * 0x31, 4, 0x31);
 		} else {
-			m[n++] = PE_ALU(0xc, 1, 2 * 0x40, 4, 0x31);	/* and ds0[0x31], in0, ds1[4]: in0 & word 10 */
+			m[n++] = PE_ALU(0xc, 1, 2 * (0x40 + pe3c.cin), 4, 0x31);	/* and ds0[0x31], in<cin>, ds1[4] */
 		}
 		m[n++] = PE_ALU(0xc, 0, 2 * 0x31, 2, 0x31);	/* or ds0[0x31], ds0[0x31], ds1[2]: | word 6 */
 		m[n++] = PE_MOVS(0x18, 0, 0, 1, 2, 0, PE_DOUTU);	/* ds0[0x30], ds0[0x31], word 3 */
@@ -1341,6 +1344,10 @@ static void usse2_clear(uint32_t dst)
 		sgxtex_usse2_limm(clear_shader + pre, 0, CLEAR_COLOUR);
 		clear_shader[pre + 1] |= 1 | (pix_mode & 1 ? SKIPINV : 0) | (pix_mode & 2 && !(pix_mode & 16) ? 1u << 18 : 0);
 		pre += 2;
+		for (uint32_t o = 1; pix_mode & 32 && o < 8; o++, pre += 2) {	/* b5: o1-o7 the colour too */
+			sgxtex_usse2_limm(clear_shader + pre, o, CLEAR_COLOUR);
+			clear_shader[pre + 1] |= 1 | (pix_mode & 1 ? SKIPINV : 0);
+		}
 		if (pix_mode & 16) {	/* o0 read back and stored at the probe page + 8 (sgx2-asm words) */
 			sgxtex_usse2_limm(clear_shader + pre, 0, probe_addr + 8);
 			clear_shader[pre + 1] |= SKIPINV;
@@ -1540,6 +1547,8 @@ static int parse_pe3(char *arg)
 			pe3c.r4[t[2] - 'a'] = x;
 		else if (!strcmp(t, "emit"))
 			pe3c.emit = x & 7;
+		else if (!strcmp(t, "cin"))
+			pe3c.cin = x & 3;
 		else if (!strcmp(t, "shl") || !strcmp(t, "shr"))
 			pe3c.sh = t[2] == 'l' ? (int)(x & 31) : -(int)(x & 31);
 		else if (!strcmp(t, "lo") || !strcmp(t, "hi"))	/* the emit's two words (--eot lo, hi) */
@@ -1701,7 +1710,7 @@ int main(int argc, char **argv)
 			}
 			break;
 		case 0x105: dst_fill = (uint32_t)strtoul(optarg, NULL, 0); break;
-		case 0x102: pix_mode = optarg ? (int)strtoul(optarg, NULL, 0) & 31 : 0; break;
+		case 0x102: pix_mode = optarg ? (int)strtoul(optarg, NULL, 0) & 63 : 0; break;
 		case 'v': verbose = 1; break;
 		case 'T': src_heap = DRM_POWERVR_SGX_HEAP_TEXTURE; break;
 		case 'n': rounds = (unsigned)strtoul(optarg, NULL, 0); break;

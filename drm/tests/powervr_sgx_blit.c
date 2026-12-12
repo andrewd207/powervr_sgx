@@ -204,6 +204,9 @@
  *              (actl0=0 and actl=0x100 the two DOUTAs' control words); tinfo=v the
  *              terminate's info word below its rows (0x2022401; a working one is 0x2022201);
  *              st3=1 three type-4 entries naming the same program first, b13-15 = 2, 3, 4
+ *              wk=1 the working TA frame's shape (ta_wk_pds()): the empty update, three
+ *              state updates (0x800, 0), the terminate (pa0, pa1), with the task phas.i, one
+ *              move, emit.t1 o0 [end]; wk=2 the terminate alone, wk=3 the empty update and it
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -440,6 +443,7 @@ static uint32_t ta_wait = 0x2000, ta_3d, ta_fill, ta_vdmlo, ta_reset, ta_otpm, t
 static uint32_t ta_type = 6, ta_a510, ta_temps, ta_dpm = 3, ta_slot = 8;
 static uint32_t ta_mark, ta_mark_addr, ta_pdsva, ta_lim, ta_tgt = 1, ta_tail, ta_mark2, ta_pre, ta_dsym;
 static uint32_t ta_tinfo = 0x2022401, ta_st3, ta_actl0, ta_actl = 0x100;
+static uint32_t ta_wk;
 #define TA_MARK_WORD 0xe1e1e1e1u
 static struct buf ta_blk, ta_st, ta_pds, ta_use, ta_pb, ta_fl;
 #define TA_FILL_WORD 0x5a5a5a5au
@@ -512,6 +516,8 @@ static int parse_ta(char *arg)
 			ta_actl0 = x;
 		else if (!strcmp(k, "actl"))
 			ta_actl = x;
+		else if (!strcmp(k, "wk") && x <= 3)
+			ta_wk = x;
 		else
 			return -1;
 	}
@@ -1770,19 +1776,23 @@ static uint32_t ta_task(uint32_t *w)
 		w[n + 1] |= 1;
 		w[n + 3] |= 1;
 		n += 4;
+	} else if (ta_wk) {	/* the working task's one move: or o0, pa0, #0 with h17, h21, h23 */
+		w[n] = 0xa0000000;
+		w[n + 1] = 0x50a30009;
+		n += 2;
 	} else {
 		memcpy(w + n, head + 2, 16), n += 4;
 	}
-	if (ta_emit == 0) {
+	if (ta_emit == 0 && !ta_wk) {
 		memcpy(w + n, end0, sizeof(end0));
 		return n + 4;
 	}
-	if (ta_emit == 3) {
+	if (ta_emit == 3 && !ta_wk) {
 		memcpy(w + n, end3, sizeof(end3)), n += 4;
 		if (ta_mark2)
 			ta_store2(w, &n, 0x200, 0xe2e2e2e2u);
 	}
-	memcpy(w + n, ta_emit == 1 ? last1 : last2, 8);
+	memcpy(w + n, ta_emit == 1 && !ta_wk ? last1 : last2, 8);
 	w[n + 1] = (w[n + 1] & ~0xc000u) | (ta_tgt & 3) << 14;
 	if (ta_tail)
 		w[n + 1] &= ~(1u << 18);
@@ -1803,6 +1813,32 @@ static int ta_ap(char *s, int k, const char *fmt, ...)
 	k += vsnprintf(s + k, k < 4096 ? 4096 - k : 0, fmt, ap);
 	va_end(ap);
 	return k;
+}
+
+/*
+ * wk: a PDS program in the working TA's form, written as it lies in memory: data words 0/1, 4/5
+ * and 8/9 for src1 rows 0, 1 and 2 (a row is four words), code from word 12; every MOVS with
+ * src2 row 12 and selects (0, 0, 3, 1), condition 7. DOUTA (v0, c0), DOUTA (v1, c1), DOUTU
+ * (task, 0), HALT; with v0 = v1 = c0 = c1 = 0 the empty update: data words 0/1 the DOUTU,
+ * code from word 4, DOUTU, HALT.
+ */
+static void ta_wk_pds(uint32_t va, uint32_t v0, uint32_t c0, uint32_t v1, uint32_t c1, uint32_t task)
+{
+	uint32_t w[16] = { 0 };
+
+	if (!v0 && !c0 && !v1 && !c1) {
+		w[0] = task;
+		w[4] = PE_MOVS(0, 12, 0, 0, 3, 1, PE_DOUTU);
+		w[5] = PDS_HALT_WORD;
+		put(&ta_pds, va, w, 6);
+		return;
+	}
+	w[0] = v0, w[1] = c0, w[4] = v1, w[5] = c1, w[8] = task;
+	w[12] = PE_MOVS(0, 12, 0, 0, 3, 1, PE_DOUTA);
+	w[13] = PE_MOVS(1, 12, 0, 0, 3, 1, PE_DOUTA);
+	w[14] = PE_MOVS(2, 12, 0, 0, 3, 1, PE_DOUTU);
+	w[15] = PDS_HALT_WORD;
+	put(&ta_pds, va, w, 16);
 }
 
 /*
@@ -1847,10 +1883,11 @@ static void ta_build(void)
 	ta_use = bo(DRM_POWERVR_SGX_HEAP_USSE_VERTEX, 0x1000);
 	n = ta_task(t);
 	put(&ta_use, ta_use.va, t, n);
-	if (ta_pre) {	/* the empty update's task at +0x200: phas.i, nop [end] */
+	if (ta_pre || ta_wk) {	/* the empty update's task at +0x200: phas.i, nop [end]; wk: phas.i [end] */
 		static const uint32_t pre_task[] = { 0x00000000, 0xfa440700, 0x00000000, 0xf8040140 };
+		static const uint32_t wk_task[] = { 0x00000000, 0xfa4c0700, 0x00000000, 0xf8040140 };
 
-		put(&ta_use, ta_use.va + 0x200, pre_task, 4);
+		put(&ta_use, ta_use.va + 0x200, ta_wk ? wk_task : pre_task, 4);
 		upload(&ta_use, ta_use.va, 0x200 + 16);
 	} else {
 		upload(&ta_use, ta_use.va, n * 4);
@@ -1904,6 +1941,32 @@ static void ta_build(void)
 			b[n++] = rows << 26 | (ta_tinfo & ~0xe000u) | i << 13;
 	if (ta_vdm)
 		b[n++] = ta_type << 28 | (ta_pdsva ? ta_pdsva : ta_pds.va) >> 4, b[n++] = rows << 26 | ta_tinfo;
+	if (ta_wk) {	/* the working frame's shape (see ta_wk_pds()) */
+		uint32_t p = ta_pds.va + 0x200, off = use_off + 0x200;
+		uint32_t task = ((ta_temps + 3) >> 2) << 24 | (10 + (use_off >> 23)) | ((use_off & 0x7fffff) >> 3) << 4;
+
+		ta_wk_pds(p, ta_pa0, 0, ta_pa1, 0x100, task);		/* the terminate */
+		ta_wk_pds(p + 0x40, 0x800, 0, 0, 0x100, task);		/* the state update */
+		ta_wk_pds(p + 0x80, 0, 0, 0, 0, (10 + (off >> 23)) | ((off & 0x7fffff) >> 3) << 4);	/* the empty one */
+		n = 0;
+		if (ta_wk != 2) {	/* the empty update */
+			b[n++] = 4u << 28 | (p + 0x80) >> 4;
+			b[n++] = 0x0800e100;
+		}
+		if (ta_wk == 1)	/* three state updates, index 2-4 */
+			for (uint32_t i = 2; i <= 4; i++)
+				b[n++] = 4u << 28 | (p + 0x40) >> 4, b[n++] = 0x1a020201 | i << 13;
+		b[n++] = 6u << 28 | p >> 4;
+		b[n++] = 0x1a022201;
+		b[n++] = 0xc0000000;
+		printf("--ta wk: terminate 0x%08x", p);
+		print_words((uint32_t *)(ta_pds.cpu + 0x200), 16);
+		printf("--ta wk: state update 0x%08x", p + 0x40);
+		print_words((uint32_t *)(ta_pds.cpu + 0x240), 16);
+		printf("--ta wk: empty update 0x%08x", p + 0x80);
+		print_words((uint32_t *)(ta_pds.cpu + 0x280), 6);
+	}
+
 	b[n++] = 0xc0000000;
 
 	printf("--ta: region headers 0x%08x (0x021c), tail pointers 0x%08x (0x0220), VDM 0x%08x "
@@ -2372,7 +2435,7 @@ int main(int argc, char **argv)
 		case 0x108:
 			ta_mode = 1;
 			if (optarg && parse_ta(optarg)) {
-				fprintf(stderr, "powervr_sgx_blit: --ta takes vdm, pa0, pa1, reps, kick, wait, r3d, fill, vdmlo, reset, otpm, emit, type, a510, temps, dpm, slot, mark, pdsva, lim, tgt, tail, mark2, pre, dsym, tinfo, st3, actl0, actl\n");
+				fprintf(stderr, "powervr_sgx_blit: --ta takes vdm, pa0, pa1, reps, kick, wait, r3d, fill, vdmlo, reset, otpm, emit, type, a510, temps, dpm, slot, mark, pdsva, lim, tgt, tail, mark2, pre, dsym, tinfo, st3, actl0, actl, wk\n");
 				return 2;
 			}
 			break;

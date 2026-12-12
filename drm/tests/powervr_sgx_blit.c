@@ -1818,7 +1818,7 @@ static int ta_ap(char *s, int k, const char *fmt, ...)
 /*
  * wk: a PDS program in the working TA's form, written as it lies in memory: data words 0/1, 4/5
  * and 8/9 for src1 rows 0, 1 and 2 (a row is four words), code from word 12; every MOVS with
- * src2 row 12 (0x18000: bits 13-17, as the working words hold) and selects (0, 0, 3, 1), condition 7. DOUTA (v0, c0), DOUTA (v1, c1), DOUTU
+ * selects (0, 0, 3, 1), condition 7; the DOUTAs src2 row 12 (0x18000, bits 13-17), the DOUTUs src2 row 0. DOUTA (v0, c0), DOUTA (v1, c1), DOUTU
  * (task, 0), HALT; with v0 = v1 = c0 = c1 = 0 the empty update: data words 0/1 the DOUTU,
  * code from word 4, DOUTU, HALT.
  */
@@ -1828,7 +1828,7 @@ static void ta_wk_pds(uint32_t va, uint32_t v0, uint32_t c0, uint32_t v1, uint32
 
 	if (!v0 && !c0 && !v1 && !c1) {
 		w[0] = task;
-		w[4] = PE_MOVS(0, 24, 0, 0, 3, 1, PE_DOUTU);
+		w[4] = PE_MOVS(0, 0, 0, 0, 3, 1, PE_DOUTU);
 		w[5] = PDS_HALT_WORD;
 		put(&ta_pds, va, w, 6);
 		return;
@@ -1836,7 +1836,7 @@ static void ta_wk_pds(uint32_t va, uint32_t v0, uint32_t c0, uint32_t v1, uint32
 	w[0] = v0, w[1] = c0, w[4] = v1, w[5] = c1, w[8] = task;
 	w[12] = PE_MOVS(0, 24, 0, 0, 3, 1, PE_DOUTA);
 	w[13] = PE_MOVS(1, 24, 0, 0, 3, 1, PE_DOUTA);
-	w[14] = PE_MOVS(2, 24, 0, 0, 3, 1, PE_DOUTU);
+	w[14] = PE_MOVS(2, 0, 0, 0, 3, 1, PE_DOUTU);
 	w[15] = PDS_HALT_WORD;
 	put(&ta_pds, va, w, 16);
 }

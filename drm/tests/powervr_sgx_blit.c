@@ -153,8 +153,9 @@
  *              word 0, 1 0xa, 4 0xf800, 6 the source, 7 the 3D request base, 8 0x000e0e00,
  *              9 0xcc03f03f; code at +0x30), and the pixel task `fa440700; or o0, pa0, #0
  *              [skipinv end]`. Keys: col=v (0xff4080bf), w<i>=v a data word, c<i>=v a code
- *              word (c1 the DOUTI 0x07040202, c2 the DOUTT 0x070823c4: src1 row 2, src2 row 1,
- *              selects 0, 1, 3, 2), rb=1 (with -s 0) pa0 stored at the probe page + 8 first
+ *              word (c0 the DOUTU 0x07000185, c1 the DOUTI 0x07040002, c2 the DOUTT 0x07081004:
+ *              src2 row 1 in bits 12-17, then src1 row 2), rb=1 (with -s 0) pa0 stored at the
+ *              probe page + 8 first
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -734,9 +735,14 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
  * Each blit's end-of-tile program goes to the next 128 bytes of the code
  * object: once mapped, a code object only takes uploads past its end.
  */
-/* PDS words (docs/PDS.md): MOVS with its four selects, the ALU, and BRA with b23 */
+/*
+ * PDS words (docs/PDS.md): MOVS, the ALU, and BRA with b23. On the SGX544 a MOVS's src2 row
+ * is bits 12-17 (sgx544-a31.md, "--tex": the stock DOUTT's source at src2 row 1 = words 6, 7
+ * reaches the texture unit), so out0's select is bit 11 alone (0 or 1); s1-s3 keep their
+ * bits, though only s2 (bits 7-8, a DOUTU's third word) has been seen to matter.
+ */
 #define PE_MOVS(r1, r2, s0, s1, s2, s3, d) \
-	(0x07000000u | (r1) << 18 | (r2) << 13 | (s0) << 11 | (s1) << 9 | (s2) << 7 | (s3) << 5 | (d))
+	(0x07000000u | (r1) << 18 | (r2) << 12 | ((s0) & 1) << 11 | (s1) << 9 | (s2) << 7 | (s3) << 5 | (d))
 #define PE_ALU(op, s, s1, s2, dst) (0x07000000u | (uint32_t)(op) << 28 | (s) << 27 | (s1) << 16 | (s2) << 9 | (dst))
 #define PE_BRA(cc, inv, t) (0x90000000u | (uint32_t)(cc) << 24 | (uint32_t)(inv) << 23 | (t))
 #define PE_NEVER(t) PE_BRA(7, 1, t)	/* b23 inverts: never taken (sgx544-a31.md) */
@@ -960,7 +966,8 @@ static void primary(const struct sgxtex_blit *b, const struct sgxtex_surface *ds
 	uint32_t m[32] = {}, n;
 
 	if (tex_mode) {		/* --tex: DOUTU, DOUTI, DOUTT, HALT */
-		static const uint32_t code[4] = { 0x07000305, 0x07040202, 0x070823c4, 0xaf000000 };
+		/* the stock's three DOUTs (sgx544-a31.md): row 0; row 1; src2 row 1 then src1 row 2 */
+		static const uint32_t code[4] = { 0x07000185, 0x07040002, 0x07081004, 0xaf000000 };
 
 		m[0] = b->pds[0];
 		m[1] = 0xa;

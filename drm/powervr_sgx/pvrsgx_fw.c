@@ -238,6 +238,8 @@ static int sgx544_cache_on(struct pvrsgx_device *sdev)
 /* 0x0a74, pixel/PDS-side configuration: its init value (sgx544-a31.md, to test). */
 #define SGX544_CR_0A74		0x0a74
 #define SGX544_CR_0A74_INIT	0x00208200
+/* EUR_CR_POWER (K sgx544defs.h): b0 PIPE_DISABLE reads 1 after the reset */
+#define SGX544_CR_POWER		0x001c
 
 static bool sgx544_init_a74;
 module_param(sgx544_init_a74, bool, 0444);
@@ -886,6 +888,16 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 		return err;
 	if (sgx544_init_a74 && fam->core == 544)
 		sgx_wr(sdev, SGX544_CR_0A74, SGX544_CR_0A74_INIT);
+	/*
+	 * The pipes on: EUR_CR_POWER = 0 in bank 0 and every core's bank, as in a
+	 * stock transfer (docs/porting/cores/sgx544-a31.md, "Ours stuck against
+	 * the stock, bank by bank").
+	 */
+	if (fam->core == 544) {
+		sgx_wr(sdev, SGX544_CR_POWER, 0);
+		for (u32 c = 0; c < sdev->num_cores; c++)
+			sgx_wr_core(sdev, c, SGX544_CR_POWER, 0);
+	}
 	pvrsgx_probe_init_regs(sdev);
 	/*
 	 * Code bases 0-9 the pixel shader heap, 10-13 the vertex shader heap, 15

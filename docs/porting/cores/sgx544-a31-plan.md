@@ -421,6 +421,50 @@ What is in place for the first runs (2026-12-11), and what each run settles:
   builds it without). Whether the DCU holds the microkernel's stores back from memory, so
   that the host would not see them, is **U**.
 
+### Stage 6b (T): a render before the transfer (plan, 2026-12-12)
+
+Why: in every stock run a 3D render kick for the same surface comes just before the transfer
+(O, CM 10.2, CM11, TWRP), and the stock's transfer runs on a 3D side that has just rendered.
+Ours has never rendered on this core, and every readable register the stock's render leaves
+behind, replayed before our transfer, changes nothing ([sgx544-a31.md](sgx544-a31.md), S1-S2).
+What's left is internal state a real 3D sets. Two ways to get a real 3D, smallest first.
+
+**A. A host-tiled 3D: region headers, no TA (small).** The SGX530's path
+([sgx530-host-tiling.md](sgx530-host-tiling.md)): the transfer command with render type 0
+(0x0404 = 0), `ISP_RGN_BASE` (0x0408) at host-written region headers, 0x04bc 0x300, 0x0414
+0x000f0100; each tile's control stream holds only its terminator (0xc0000000), so the
+background object alone covers the tile, as a clear does. What is in place:
+- the microkernel: `k_transfer` already copies words 3, 4, 1 and 5 to 0x0404, 0x0408, 0x04bc
+  and 0x0414 (T3_CMD, the stock's map, O); no change;
+- the driver: the SGX530 transfer extension sets those words (pvrsgx_transfer.c); the
+  SGX544's command table has no extensions yet (pvrsgx_cmd_defs.c, `sgx544_transfer`);
+- the blit: `-H -L` writes a region header and a stream for every tile of 64x64, with one
+  object (SGX530 PDS forms).
+What's missing:
+- the extension in the SGX544's table (bring-up, `allow_unisolated` only, as on the SGX530);
+- a blit mode with empty streams (no object, so no object PDS forms for USSE2 needed), and
+  the SGX544's region-header layout: 12 bytes per tile as the SGX530's, tile positions in
+  which unit (the SGX544's tiles are 32 or 16 wide here, **U**);
+- a run that renders the clear this way, then the copy transfer, in one context.
+Size: about a day of code (driver ext table entry, blit mode, docs), one or two tablet rounds.
+Facts that would settle the layout first (O): the stock render's 0x0404, 0x0408, 0x04bc and
+0x0414 mid-render, and three region headers from the start of its region-header buffer.
+
+**B. A TA render (large).** The SGX545's path: a TA kick over a parameter buffer, the DPM
+allocating pages, then the 3D over the TA's region headers. In place: the SGX545's microkernel
+render path (`do_ta`, `ta_finished`, `do_3d`, the DPM loads; ukernel.py), its render and TA
+command defs, Mesa's frame building. Missing on the SGX544: every TA, DPM and VDM register
+is the SGX545's guess (`ukernel/cores/sgx544.py`: "TA, 3D, DPM and transfers: U"); the
+TA-side invalidate-done mask; the MP master's DPM and VDM (0x4xxx) set-up and how the master
+splits TA work across cores; the parameter-buffer form for MP; the render and TA command defs
+(both `supported = false`). Each needs stock facts (O) and tablet rounds. Size: weeks; the
+SGX530's TA never finished, which is why A exists.
+
+Order: A first. If the transfer after A's clear completes, the render-first hypothesis holds
+and B can wait for Mesa; if it doesn't, A has cost a day and B wouldn't be expected to help
+either, beyond what A tells about the 3D side (whether a render type 0 completes at all:
+b18 on our core for the first time would be news on its own).
+
 ### Stage 7 (T): geometry, by the TA or by host tiling
 
 - TA first, on one core ([microkernel.md](../microkernel.md) stages 4-6). If the TA stalls

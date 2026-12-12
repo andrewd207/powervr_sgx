@@ -180,6 +180,20 @@
  *              allocated after the headers; the printed probe_xfer_regs loads the TA and
  *              3D free lists (1), then also points 0x062c at the state page with 0x0630 8
  *              (2), then also clears the DPM state and control (3)
+ *   --ta[=k=v,...]   (SGX544, to test) a TA pass the host runs before the job through the
+ *              driver's probe_xfer_regs, printed (sgx544-a31.md, "A TA pass"): region headers
+ *              (0x021c), tail pointers (0x0220), a VDM stream, a DPM state page, a 0x222-page
+ *              PB with its free list, the TA terminate's PDS program and state task (code
+ *              base 10); after the job, what the TA wrote there. -n 0 prints without a job.
+ *              Keys: vdm=0 the stream is only 0xc0000000, 1 (default) the terminate first;
+ *              type=6|4 its state-program word; pa0=0x2000, pa1=0x00010001 and reps=3 its
+ *              DOUTAs; emit=3|2|1|0 the task's end (ta_task()); temps=n; dpm=1-3 as --rgn
+ *              (3); slot=8 (0x0630); otpm=reg 9 written there and EVENT_STATUS b20 waited
+ *              for; reset=1 SOFT_RESET's TA bit pulsed first; kick=0x0200 the TA start;
+ *              wait=0x2000 the EVENT_STATUS bits waited for after it; vdmlo=n ORed into
+ *              0x0238; fill=1 the areas start as 0x5a5a5a5a; r3d=1 then the 3D hand-over and
+ *              the render's registers over the headers (a510=0 the headers, 1 the tail
+ *              pointers, else that address for 0x0510) and the render's probe_xfer
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -206,6 +220,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -405,6 +420,67 @@ static int parse_rgn(char *arg)
 	}
 	return 0;
 }
+/*
+ * --ta (SGX544, to test): a TA pass driven by the host's register writes before the job
+ * (sgx544-a31.md, "A TA pass"). Keys as parse_ta() below.
+ */
+static int ta_mode;
+static uint32_t ta_vdm = 1, ta_pa0 = 0x2000, ta_pa1 = 0x00010001, ta_reps = 3, ta_kick = 0x0200;
+static uint32_t ta_wait = 0x2000, ta_3d, ta_fill, ta_vdmlo, ta_reset, ta_otpm, ta_emit = 3;
+static uint32_t ta_type = 6, ta_a510, ta_temps, ta_dpm = 3, ta_slot = 8;
+static struct buf ta_blk, ta_st, ta_pds, ta_use, ta_pb, ta_fl;
+#define TA_FILL_WORD 0x5a5a5a5au
+
+static int parse_ta(char *arg)
+{
+	for (char *k = strtok(arg, ","); k; k = strtok(NULL, ",")) {
+		char *v = strchr(k, '=');
+		uint32_t x;
+
+		if (!v)
+			return -1;
+		*v++ = 0;
+		x = strtoul(v, NULL, 0);
+		if (!strcmp(k, "vdm") && x <= 1)
+			ta_vdm = x;
+		else if (!strcmp(k, "pa0"))
+			ta_pa0 = x;
+		else if (!strcmp(k, "pa1"))
+			ta_pa1 = x;
+		else if (!strcmp(k, "reps") && x <= 4)
+			ta_reps = x;
+		else if (!strcmp(k, "kick") && !(x & 3) && x < 0x10000)
+			ta_kick = x;
+		else if (!strcmp(k, "wait"))
+			ta_wait = x;
+		else if (!strcmp(k, "r3d") && x <= 1)
+			ta_3d = x;
+		else if (!strcmp(k, "fill") && x <= 1)
+			ta_fill = x;
+		else if (!strcmp(k, "vdmlo") && x < 0x10)
+			ta_vdmlo = x;
+		else if (!strcmp(k, "reset") && x <= 1)
+			ta_reset = x;
+		else if (!strcmp(k, "otpm") && !(x & 3) && x < 0x10000)
+			ta_otpm = x;
+		else if (!strcmp(k, "emit") && x <= 3)
+			ta_emit = x;
+		else if (!strcmp(k, "type") && (x == 4 || x == 6))
+			ta_type = x;
+		else if (!strcmp(k, "a510"))
+			ta_a510 = x;
+		else if (!strcmp(k, "temps") && x <= 64)
+			ta_temps = x;
+		else if (!strcmp(k, "dpm") && x <= 3)
+			ta_dpm = x;
+		else if (!strcmp(k, "slot") && x < 16)
+			ta_slot = x;
+		else
+			return -1;
+	}
+	return 0;
+}
+
 /* -H (bring-up): a host-written parameter buffer for tile (0,0): region array, region header,
  * control stream and one object (a triangle), stock-observed form; its addresses are printed */
 static int host_pb;
@@ -1592,6 +1668,202 @@ upload:
 }
 
 /*
+ * --ta's state task (USSE2 words, low word first): phas.i wait=7 (the SGX545's state-emit
+ * start, and the word every SGX544 task so far needs), pa0 and pa1 to o0 and o1 by `or #0`,
+ * then the ending emit=k picks: 3 the SGX545's three-emit end (emit.t3 r0; op0xd6; emit.t1
+ * o0 [end f3_20]), 2 its last emit alone, 1 the SGX535's single emit.t1 r0, #2, #0 [end
+ * f3_20], 0 no emit (phas.i, nop [end]). The emit and op0xd6 words are the SGX545's
+ * encoding: the special class keeps it on USSE2 (usse2-isa.md), and the SGX544's own
+ * end-of-tile emits decode with it.
+ */
+static uint32_t ta_task(uint32_t *w)
+{
+	static const uint32_t head[] = { 0x00000000, 0xfa440700,	/* phas.i #0, #0 [wait=7] */
+					 0xa0000000, 0x50010009,	/* or o0, pa0, #0 */
+					 0xa0200080, 0x50010009 };	/* or o1, pa1, #0 */
+	static const uint32_t end3[] = { 0xa0000000, 0xfb23c000,	/* emit.t3 r0, #0, #0 */
+					 0x00000000, 0xff200000,	/* op0xd6 #0 */
+					 0xa0200000, 0xfb2f4000 };	/* emit.t1 o0, #0, #0 [end f3_20] */
+	static const uint32_t end1[] = { 0xa0200100, 0xfb274000 };	/* emit.t1 r0, #2, #0 [end f3_20] */
+	static const uint32_t end0[] = { 0x00000000, 0xfa440700, 0x00000000, 0xf8040140 };
+	uint32_t n = 6;
+
+	memcpy(w, head, sizeof(head));
+	switch (ta_emit) {
+	case 3: memcpy(w + n, end3, sizeof(end3)); n += 6; break;
+	case 2: memcpy(w + n, end3 + 4, 8); n += 2; break;
+	case 1: memcpy(w + n, end1, sizeof(end1)); n += 2; break;
+	default: memcpy(w + n, end0, sizeof(end0)); n += 4; break;
+	}
+	return n;
+}
+
+static int ta_ap(char *s, int k, const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	k += vsnprintf(s + k, k < 4096 ? 4096 - k : 0, fmt, ap);
+	va_end(ap);
+	return k;
+}
+
+/*
+ * --ta: the TA's memory and programs, and the probe_xfer_regs that runs the pass before the
+ * job (sgx544-a31.md, "A TA pass"). Layout: a block of four pages (region headers for 0x021c,
+ * tail pointers for 0x0220, the VDM stream, spare), a DPM state page (0x062c), a 0x222-page
+ * parameter buffer and its free list as --rgn dpm, the terminate's PDS program in the PDS
+ * vertex heap and its task in the USSE vertex heap (code base 10).
+ */
+static void ta_build(void)
+{
+	uint32_t base = X.bg & 0xfff00000u, pages = 0x222, first, last, *fl, *b, t[64], d[64] = { 0 };
+	uint32_t use_off, doutu0, rows, n, vdm, c = 12, a510, pdsn;
+	char *s = malloc(4096);
+	int k = 0;
+
+	if (!s)
+		die("malloc", ENOMEM);
+	ta_blk = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x4000);
+	ta_st = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x1000);
+	ta_pb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, pages * 0x1000);
+	first = (ta_pb.va - base) >> 12;
+	last = first + pages - 1;
+	ta_fl = bo(DRM_POWERVR_SGX_HEAP_GENERAL, (last + 1) * 4);
+	if (ta_pb.va < base || last > 0xfffe)
+		die("--ta: the PB is out of the DPM's reach", ERANGE);
+	fl = (uint32_t *)ta_fl.cpu;
+	for (uint32_t i = first; i <= last; i++)
+		fl[i] = (i == first ? 0xffffu : i - 1) << 16 | (i == last ? 0xffffu : i + 1);
+	if (ta_fill) {
+		for (uint32_t i = 0; i < 0x2000 / 4; i++)
+			((uint32_t *)ta_blk.cpu)[i] = TA_FILL_WORD;
+		for (uint32_t i = 0; i < 0x1000 / 4; i++)
+			((uint32_t *)ta_st.cpu)[i] = TA_FILL_WORD;
+		for (uint32_t i = 0; i < 16 * 0x400; i++)
+			((uint32_t *)ta_pb.cpu)[i] = TA_FILL_WORD;
+	}
+
+	/* the state task, at the start of the USSE vertex heap's first code window */
+	ta_use = bo(DRM_POWERVR_SGX_HEAP_USSE_VERTEX, 0x1000);
+	n = ta_task(t);
+	put(&ta_use, ta_use.va, t, n);
+	upload(&ta_use, ta_use.va, n * 4);
+	use_off = ta_use.va - (uint32_t)heap_base[DRM_POWERVR_SGX_HEAP_USSE_VERTEX];
+	doutu0 = ((ta_temps + 3) >> 2) << 24 | (10 + (use_off >> 23)) | ((use_off & 0x7fffff) >> 3) << 4;
+	if (10 + (use_off >> 23) > 13)
+		die("--ta: the task is past code base 13", ERANGE);
+
+	/*
+	 * The terminate's PDS program, as the SGX545's VDM type-6 program: DOUTA (pa0, register
+	 * 0), reps x DOUTA (pa1, register 1), DOUTU the task. Data in rows of DS0 DS0 DS1 DS1:
+	 * row 0 the DOUTU's words (w0, 0 | 0, 0), row 1 (pa0, 0), row 2 (pa1, 0x100).
+	 */
+	d[0] = doutu0;
+	d[4] = ta_pa0;
+	d[8] = ta_pa1;
+	d[9] = 0x100;
+	n = 0;
+	d[c + n++] = PE_MOVS(1, 0, 0, 1, 0, 0, PE_DOUTA);
+	for (uint32_t i = 0; i < ta_reps; i++)
+		d[c + n++] = PE_MOVS(2, 0, 0, 1, 0, 0, PE_DOUTA);
+	d[c + n++] = PE_MOVS(0, 0, 0, 1, 2, 0, PE_DOUTU);
+	d[c + n++] = PDS_HALT_WORD;
+	ta_pds = bo(DRM_POWERVR_SGX_HEAP_PDS_VERTEX, 0x1000);
+	rows = put_pds(&ta_pds, ta_pds.va, d, 3, n);
+	pdsn = n;
+
+	/* the VDM stream: the terminate's state program (vdm=1), then the stream's end */
+	b = (uint32_t *)(ta_blk.cpu + 0x2000);
+	vdm = ta_blk.va + 0x2000;
+	n = 0;
+	if (ta_vdm)
+		b[n++] = ta_type << 28 | ta_pds.va >> 4, b[n++] = rows << 26 | 0x2022401;
+	b[n++] = 0xc0000000;
+
+	printf("--ta: region headers 0x%08x (0x021c), tail pointers 0x%08x (0x0220), VDM 0x%08x "
+	       "(%u words), state page 0x%08x (0x062c), PB 0x%08x pages 0x%x-0x%x, free list 0x%08x, "
+	       "PDS 0x%08x (%u data rows), task 0x%08x (DOUTU 0x%08x), request base 0x%08x\n",
+	       ta_blk.va, ta_blk.va + 0x1000, vdm, n, ta_st.va, ta_pb.va, first, last, ta_fl.va,
+	       ta_pds.va, rows, ta_use.va, doutu0, base);
+	printf("--ta: stream");
+	print_words(b, n);
+	printf("--ta: PDS program");
+	print_words((uint32_t *)ta_pds.cpu, rows * 4 + pdsn);
+	printf("--ta: task");
+	print_words((uint32_t *)ta_use.cpu, ta_task(t));
+
+	if (ta_reset)	/* SOFT_RESET TA b17 (K), pulsed as the SGX545's first kick does b2 */
+		k = ta_ap(s, k, "0x0080,0x20000,0x0080,0,");
+	k = ta_ap(s, k, "0x0618,0x%x,0x061c,0x%x,0x0648,0x%x,0x0638,0,0x0620,0x%x,0x0624,0x%x,"
+		  "0x0628,0x%x,0x0614,0x100,0x0664,3,0x0684,1,0x10118,1,", ta_fl.va,
+		  last << 16 | first, (last - 1) << 16, pages + 0x10, pages - 0x22,
+		  (pages - 0x22) | 0x10000);
+	if (ta_dpm >= 2)
+		k = ta_ap(s, k, "0x0630,%u,0x062c,0x%x,", ta_slot, ta_st.va);
+	if (ta_dpm >= 3)
+		k = ta_ap(s, k, "0x0694,2,0x0698,2,0x1012c,0x240,");
+	if (ta_otpm)
+		k = ta_ap(s, k, "0x%04x,9,0x1012c,0x100000,", ta_otpm);
+	k = ta_ap(s, k, "0x0c90,0x%x,0x0204,0,0x0208,0x1004004,0x020c,0x1004004,0x0210,0x1001,"
+		  "0x0214,0x10,0x0218,0x1400000,0x021c,0x%x,0x0220,0x%x,0x0238,0x%x,0x023c,0xa2,"
+		  "0x0240,0x358637bd,0x0244,0x358637bd,0x0248,0x3f03f,0x0250,0x88,0x0254,0xc0000000,"
+		  "0x0258,0x100000,0x0274,0x10000,0x029c,1,", base, ta_blk.va, ta_blk.va + 0x1000,
+		  vdm | ta_vdmlo);
+	k = ta_ap(s, k, "0x%04x,1,0x1012c,0x%x,0x20008,1,0x24008,1,0x20118,1,0x2012c,1,"
+		  "0x20200,32,0x20600,28,0x20700,16,", ta_kick, ta_wait);
+	if (ta_3d) {
+		a510 = ta_a510 == 0 ? ta_blk.va : ta_a510 == 1 ? ta_blk.va + 0x1000 : ta_a510;
+		k = ta_ap(s, k, "0x10200,0,0x0408,0x%x,0x050c,0x%x,0x0510,0x%x,0x051c,4,0x063c,3,"
+			  "0x048c,1,0x0490,1,0x04cc,0x188,0x04dc,0x400,0x0520,0x1004004,"
+			  "0x0524,0x1004004,0x0528,0x10,", ta_blk.va, ta_blk.va, a510);
+		printf("--ta r3d: probe_xfer=11,0x4000,7,0,1,0x300,3,0,4,0x%x,5,0xf0000,12,0,13,0 "
+		       "(render type 0 over the TA's headers; 0x063c needs the dropconst image)\n",
+		       ta_blk.va);
+	}
+	if (k > 0)
+		s[k - 1] = 0;
+	printf("--ta: probe_xfer_regs=%s\n", s);
+	free(s);
+}
+
+/* What the TA wrote: each area's words that differ from what was put there (0, or fill=1's). */
+static void ta_area(const char *name, const struct buf *b, uint32_t off, uint32_t bytes)
+{
+	const volatile uint32_t *p = (const volatile uint32_t *)(b->cpu + off);
+	uint32_t want = ta_fill ? TA_FILL_WORD : 0, cnt = 0;
+
+	for (uint32_t i = 0; i < bytes / 4; i++)
+		cnt += p[i] != want;
+	printf("--ta %s 0x%08x: %u words written%s", name, b->va + off, cnt, cnt ? ":" : "\n");
+	for (uint32_t i = 0, shown = 0; i < bytes / 4 && shown < 24; i++)
+		if (p[i] != want) {
+			printf(" +0x%x 0x%08x", 4 * i, p[i]);
+			shown++;
+		}
+	if (cnt)
+		printf("%s\n", cnt > 24 ? " ..." : "");
+}
+
+static void ta_report(void)
+{
+	const volatile uint32_t *fl = (const volatile uint32_t *)ta_fl.cpu;
+	uint32_t first = (ta_pb.va - (X.bg & 0xfff00000u)) >> 12, moved = 0;
+
+	ta_area("region headers", &ta_blk, 0, 0x1000);
+	ta_area("tail pointers", &ta_blk, 0x1000, 0x1000);
+	ta_area("state page", &ta_st, 0, 0x1000);
+	ta_area("PB first 16 pages", &ta_pb, 0, 0x10000);
+	for (uint32_t i = first; i < first + 0x222; i++) {
+		uint32_t want = (i == first ? 0xffffu : i - 1) << 16 | (i == first + 0x221 ? 0xffffu : i + 1);
+
+		if (fl[i] != want && moved++ < 8)
+			printf("--ta free list page 0x%x: 0x%08x\n", i, fl[i]);
+	}
+	printf("--ta free list: %u entries changed\n", moved);
+}
+
+/*
  * The core's words for sgxtex: an SGX530 (core id 0x0112) has 8-word PDS data,
  * 16-pixel-wide tiles, and the DOUTU form and code window DEV_QUERY reports.
  */
@@ -1905,6 +2177,7 @@ int main(int argc, char **argv)
 		{ "fill", required_argument, NULL, 0x105 },
 		{ "tex", optional_argument, NULL, 0x106 },
 		{ "rgn", optional_argument, NULL, 0x107 },
+		{ "ta", optional_argument, NULL, 0x108 },
 		{ 0 },
 	};
 
@@ -1953,6 +2226,13 @@ int main(int argc, char **argv)
 			rgn_mode = 1;
 			if (optarg && parse_rgn(optarg)) {
 				fprintf(stderr, "powervr_sgx_blit: --rgn takes n, w1, last\n");
+				return 2;
+			}
+			break;
+		case 0x108:
+			ta_mode = 1;
+			if (optarg && parse_ta(optarg)) {
+				fprintf(stderr, "powervr_sgx_blit: --ta takes vdm, pa0, pa1, reps, kick, wait, r3d, fill, vdmlo, reset, otpm, emit, type, a510, temps, dpm, slot\n");
 				return 2;
 			}
 			break;
@@ -2386,6 +2666,11 @@ int main(int argc, char **argv)
 			printf("--rgn: %u region headers at 0x%08x; the render: probe_xfer=11,0x4000,7,0,"
 			       "1,0x300,3,0,4,0x%x,5,0xf0000,12,0,13,0\n", rgn_n, rgnb.va, rgnb.va);
 	}
+	if (ta_mode) {		/* after the others, so their addresses don't move */
+		if (!core_cfg.usse2 || rgn_mode)
+			die("--ta is for the SGX544, without --rgn", EINVAL);
+		ta_build();
+	}
 	for (uint32_t y = 0; y < 64; y++)
 		for (uint32_t x = 0; x < 64; x++)
 			((uint32_t *)src.cpu)[y * 64 + x] = tex_mode ? tex_col : pattern(x, y);
@@ -2432,6 +2717,8 @@ int main(int argc, char **argv)
 				memset(pe3b.cpu, 0, 0x3000);
 			__sync_synchronize();
 			e = clear(&s_clr);
+			if (ta_mode)
+				ta_report();
 			if (pe3)
 				pe3_report();
 			if (eot_mark)

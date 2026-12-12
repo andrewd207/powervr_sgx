@@ -169,13 +169,55 @@ static unsigned int probe_list_3d_live;
  * every bit of m in EVENT_STATUS2 and then clears them through
  * EVENT_HOST_CLEAR2; 0x1012c,m the same with EVENT_STATUS and
  * EVENT_HOST_CLEAR. Each logs what it read.
+ *
+ * For a host-driven TA pass before the 3D (sgx544-a31.md, "A TA pass"):
+ * 0x10200,base hands the TA's live free-list state to the 3D as the SGX545's
+ * 3D start does (0x0600 = base, or 0x0618 when 0; 0x0604 = 0x0700, 0x064c =
+ * 0x0710 << 16, 0x0660 = 0x0724 >> 16 | (0x072c >> 16) << 16; 0x0664 = 5,
+ * 0x0680 = 1, then EVENT_STATUS2 b1 waited for and cleared), logging each
+ * value; 0x2RRRR,n logs n (at most 64) registers from RRRR, a word apart.
  */
 static unsigned int probe_xfer_regs[256];
 static int probe_xfer_regs_n;
 module_param_array(probe_xfer_regs, uint, &probe_xfer_regs_n, 0644);
-MODULE_PARM_DESC(probe_xfer_regs, "Bring-up (SGX544): reg,value pairs written before each transfer is sent; 0x10118,m / 0x1012c,m wait for bits m in EVENT_STATUS2 / EVENT_STATUS and clear them (default none)");
+MODULE_PARM_DESC(probe_xfer_regs, "Bring-up (SGX544): reg,value pairs written before each transfer is sent; 0x10118,m / 0x1012c,m wait for bits m in EVENT_STATUS2 / EVENT_STATUS and clear them; 0x10200,b the 3D free list from the TA's; 0x2RRRR,n log n registers (default none)");
 
 #define PROBE_WAIT		0x10000
+#define PROBE_HANDOVER		0x10200
+#define PROBE_LOG		0x20000
+
+static void probe_xfer_regs_log(struct pvrsgx_device *sdev, u32 reg, u32 n)
+{
+	u32 v[8];
+
+	n = min(n, 64u);
+	for (u32 i = 0; i < n; i += 8) {
+		u32 k = min(n - i, 8u);
+
+		for (u32 j = 0; j < k; j++)
+			v[j] = sgx_rd(sdev, reg + 4 * (i + j));
+		drm_warn(&sdev->base, "probe: 0x%04x: %*ph\n", reg + 4 * i, (int)(4 * k), v);
+	}
+}
+
+static void probe_xfer_regs_handover(struct pvrsgx_device *sdev, u32 base)
+{
+	u32 head = sgx_rd(sdev, 0x0700), prev = sgx_rd(sdev, 0x0710);
+	u32 c724 = sgx_rd(sdev, 0x0724), c72c = sgx_rd(sdev, 0x072c);
+	u32 start = c724 >> 16 | (c72c >> 16) << 16;
+
+	if (!base)
+		base = sgx_rd(sdev, 0x0618);
+	drm_warn(&sdev->base,
+		 "probe: hand-over 0x0700 0x%08x 0x0710 0x%08x 0x0724 0x%08x 0x072c 0x%08x: 0x0600 0x%08x 0x0604 0x%08x 0x064c 0x%08x 0x0660 0x%08x\n",
+		 head, prev, c724, c72c, base, head, prev << 16, start);
+	sgx_wr(sdev, 0x0600, base);
+	sgx_wr(sdev, 0x0604, head);
+	sgx_wr(sdev, 0x064c, prev << 16);
+	sgx_wr(sdev, 0x0660, start);
+	sgx_wr(sdev, 0x0664, 5);
+	sgx_wr(sdev, 0x0680, 1);
+}
 
 static void probe_xfer_regs_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask)
 {
@@ -200,6 +242,11 @@ static void probe_xfer_regs_write(struct pvrsgx_device *sdev)
 		if (reg == (PROBE_WAIT | SGX_CR_EVENT_STATUS2) ||
 		    reg == (PROBE_WAIT | SGX_CR_EVENT_STATUS))
 			probe_xfer_regs_wait(sdev, reg & ~PROBE_WAIT, v);
+		else if (reg == PROBE_HANDOVER) {
+			probe_xfer_regs_handover(sdev, v);
+			probe_xfer_regs_wait(sdev, SGX_CR_EVENT_STATUS2, 2);
+		} else if ((reg & ~0xffffu) == PROBE_LOG && !(reg & 3))
+			probe_xfer_regs_log(sdev, reg & 0xffff, v);
 		else if (reg < 0x10000 && !(reg & 3))
 			sgx_wr(sdev, reg, v);
 	}

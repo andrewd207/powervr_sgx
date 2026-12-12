@@ -198,6 +198,12 @@ if _x43c == "none":
     T3_CONST = [t for t in T3_CONST if t[0] != 0x43c]
 elif int(_x43c, 0) != 1:
     T3_CONST = [(r, int(_x43c, 0) if r == 0x43c else v) for r, v in T3_CONST]
+# A stock render kick writes 0x063c = 2 and computes 0x0480; the SGX545's
+# transfer writes both 0 (T3_CONST). UK_XFER_CONST_DROP="0x63c,0x480" builds an
+# image that leaves the listed registers alone, so that the driver's
+# probe_xfer_regs sets them (default none dropped, the image unchanged).
+_xdrop = {int(r, 0) for r in os.environ.get("UK_XFER_CONST_DROP", "").split(",") if r}
+T3_CONST = [t for t in T3_CONST if t[0] not in _xdrop]
 # k_transfer programs the SGX545's T3_CMD registers here (G: the same offsets;
 # 0x4c4 is an offset from BIF_3D_REQ_BASE as there, C), but not
 # PDS_EXEC_BASE (0x0ab8), which the SGX544 header doesn't have (plan §1.2) and

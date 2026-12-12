@@ -145,6 +145,19 @@ MODULE_PARM_DESC(probe_list0_client, "Bring-up (SGX544): directory list 0 = the 
 static bool probe_list0_live;
 
 /*
+ * Bring-up, SGX544 (default 0, off): while a transfer runs, directory list n
+ * (bits 0-3, 1 up to the EDM's list less one) = the transfer's VM in every bank
+ * and BIF_BANK0's 3D index = n in the cores' banks, bit 4 in bank 0's too, the
+ * EDM's index kept: a stock transfer's cores read BIF_BANK0 0x4007 with list 4
+ * (end) or 2 (busy) the context's directory (sgx544-a31.md, "End of tile").
+ * Undone when no job is left; a reset undoes it too. Writable between jobs.
+ */
+static unsigned int probe_list_3d;
+module_param(probe_list_3d, uint, 0644);
+MODULE_PARM_DESC(probe_list_3d, "Bring-up (SGX544): b0-3 list n = the transfer's VM, the cores' BIF_BANK0 3D index n; b4 bank 0's too (default 0, off)");
+static unsigned int probe_list_3d_live;
+
+/*
  * Bring-up, SGX544 (default none): reg,value pairs (up to 128) written just
  * before each transfer is sent, after probe_list0_client, to replay a stock
  * transfer's registers. Writable between jobs. The microkernel's own writes
@@ -381,6 +394,10 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 		pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
 		WRITE_ONCE(probe_list0_live, false);
 	}
+	if (!more && READ_ONCE(probe_list_3d_live) && READ_ONCE(sdev->powered)) {
+		pvrsgx_probe_list3d(sdev, READ_ONCE(probe_list_3d_live), 0, true);
+		WRITE_ONCE(probe_list_3d_live, 0);
+	}
 
 	list_for_each_entry(job, &finished, node) {
 		pvrsgx_prime_flush(job, true);
@@ -537,6 +554,13 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 			pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
 			WRITE_ONCE(probe_list0_live, true);
 		}
+		if ((READ_ONCE(probe_list_3d) & 0xf) && sdev->family->core == 544) {
+			u32 l3 = READ_ONCE(probe_list_3d);
+
+			pvrsgx_probe_list3d(sdev, l3 & 0xf, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu),
+					    l3 & 0x10);
+			WRITE_ONCE(probe_list_3d_live, l3 & 0xf);
+		}
 		if (sdev->family->core == 544)
 			probe_xfer_regs_write(sdev);
 		pvrsgx_transfer_job_build(job, data);
@@ -689,6 +713,7 @@ fail:
 		pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
 		WRITE_ONCE(probe_list0_live, false);
 	}
+	WRITE_ONCE(probe_list_3d_live, 0);
 	dma_fence_end_signalling(cookie);
 	drm_dev_exit(idx);
 out:

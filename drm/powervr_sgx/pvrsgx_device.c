@@ -296,6 +296,30 @@ void pvrsgx_probe_list0(struct pvrsgx_device *sdev, u32 pd)
 }
 
 /*
+ * Bring-up (pvrsgx_job.c's probe_list_3d): directory list @list = @pd in every
+ * bank, and BIF_BANK0's 3D index = @list in the cores' banks (and bank 0's with
+ * @bank0), the EDM's index kept. @pd 0 puts back what the reset leaves: the list
+ * empty, BIF_BANK0 the EDM's index alone. Then the directory cache invalidated.
+ */
+void pvrsgx_probe_list3d(struct pvrsgx_device *sdev, u32 list, u32 pd, bool bank0)
+{
+	const struct pvrsgx_core_regs *cr = sdev->cr;
+	u32 edm = pvrsgx_dirlist_edm(sdev);
+	u32 bank = FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_EDM, edm);
+
+	if (!list || list >= edm)
+		return;
+	if (pd)
+		bank |= FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_3D, list);
+	for (u32 n = 0; n < bif_banks(sdev); n++) {
+		sgx_wr(sdev, bif_bank(sdev, n) + sgx_cr_bif_dir_list_base(list), pd);
+		if (n || bank0 || !pd)
+			sgx_wr(sdev, bif_bank(sdev, n) + cr->bif_bank0, bank);
+	}
+	inval_dc(sdev);
+}
+
+/*
  * An MP part's cores answer only once the master has switched their clocks
  * on; before that a read of bank 0 or a core bank hangs the bus. Needed after
  * every power-up, before anything else.

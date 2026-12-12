@@ -124,7 +124,7 @@
  *                              operand reads (A runs only if it holds A's task word)
  *                fill=mask     A's task word in the data words of mask (b0 word 0 .. b11)
  *                r<i><t>=v     task t's (a, b, c) emit register r<i> (0-5): a value, s the
- *                              destination's address, e its extents (r4a etc. as before)
+ *                              destination's address, e its extents, x --tex's source (r4a etc. as before)
  *                dump=1        each task first stores r0-r3 and pa0-pa3 as it starts (at its
  *                              page + 0x800; printed), and doesn't count
  *                count=0       no counting (one store per task)
@@ -601,9 +601,9 @@ static uint32_t pe3_task(uint32_t *w, int k, const struct sgxtex_surface *dst)
 	for (int i = 0; i < 6; i++) {
 		if (eot_r_set[i] && i != 4)
 			r[i] = eot_r_val[i];
-		/* r<i><task>=: 1 a value, 2 the destination's address, 3 its extents */
+		/* r<i><task>=: 1 a value, 2 the destination's address, 3 its extents, 4 --tex's source */
 		if (pe3c.rk[k][i])
-			r[i] = pe3c.rk[k][i] == 2 ? dst->addr :
+			r[i] = pe3c.rk[k][i] == 4 ? tex_src_va : pe3c.rk[k][i] == 2 ? dst->addr :
 			       pe3c.rk[k][i] == 3 ? (dst->w - 1) | (dst->h - 1) << 12 : pe3c.rkv[k][i];
 	}
 	if (pe3c.dump) {	/* r0-r3 and pa0-pa3 as the task starts, to base + 0x800 */
@@ -1649,7 +1649,7 @@ static int parse_pe3(char *arg)
 		else if (t[0] == 'r' && t[1] >= '0' && t[1] <= '5' && t[2] >= 'a' && t[2] <= 'c' && !t[3]) {
 			int i = t[1] - '0', j = t[2] - 'a';
 
-			pe3c.rk[j][i] = *v == 's' ? 2 : *v == 'e' ? 3 : 1;
+			pe3c.rk[j][i] = *v == 's' ? 2 : *v == 'e' ? 3 : *v == 'x' ? 4 : 1;
 			pe3c.rkv[j][i] = x;
 		} else if (!strcmp(t, "c2"))
 			pe3c.c2 = !!x;

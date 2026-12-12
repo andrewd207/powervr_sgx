@@ -964,7 +964,7 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
 /*
  * A DOUTU of src1 row r with the third word's select s2 (bits 7-8). Word 1 comes from the
  * select in bits 5-6: 1 (src1's high word) in the working programs' DOUTUs, where our older
- * form had 0 there and 1 in bits 9-10 (sgx544-a31.md, P2). --dsel-old builds the older form.
+ * form had 0 there and 1 in bits 9-10 (G; sgx544-a31.md, "A TA pass"). --dsel-old builds the older form.
  */
 static int dsel_old;
 #define PE_DOUTU_W(r, s2) (dsel_old ? PE_MOVS(r, 0, 0, 1, s2, 0, PE_DOUTU) : PE_MOVS(r, 0, 0, 0, s2, 1, PE_DOUTU))

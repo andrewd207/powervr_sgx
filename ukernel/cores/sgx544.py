@@ -241,6 +241,13 @@ if os.environ.get("UK_3D_START"):
         raise ValueError("UK_3D_START: reg:word, reg < 0x4000 4-aligned, word 43 or 44")
     XFER_3D_START = (_r, _w)
 XFER_3D_START_KEEP = os.environ.get("UK_3D_START_KEEP") == "1"
+# ta_finished follows the open scene's render details and TA command (SC_RD,
+# SC_CMD); with no TA of the microkernel's in flight those are 0 and it writes
+# and reads page 0. A TA the host runs itself before a job leaves TA_FINISHED
+# set where the microkernel's dispatch reads it. UK_TA_FINISH_GUARD=1 builds an
+# image whose ta_finished ignores a finish with SC_TAFLIGHT clear (default
+# off, the image unchanged).
+TA_FINISH_GUARD = os.environ.get("UK_TA_FINISH_GUARD") == "1"
 # k_transfer also writes command words 43 and 44 (+0xac, +0xb0; the driver's
 # probe_xfer sets them) to registers, values to test. On the SGX545 those words
 # are the shared part (syncs), no register's, and no doc names a register for

@@ -208,7 +208,13 @@
  *              st3=1 three type-4 entries naming the same program first, b13-15 = 2, 3, 4
  *              wk=1 the working TA frame's shape (ta_wk_pds()): the empty update, three
  *              state updates (0x800, 0), the terminate (pa0, pa1), with the task phas.i, one
- *              move, emit.t1 o0 [end]; wk=2 the terminate alone, wk=3 the empty update and it
+ *              move, emit.t1 o0 [end]; wk=2 the terminate alone, wk=3 the empty update and it;
+ *              arr=1 the region headers (0x021c) start as the working render's array (64
+ *              entries of 12 bytes, x fastest in halves of 4: word 0 2x << 16 | 2y, b12 y 4-7,
+ *              b13 x 4-7, b9 outside nx x ny tiles (2, 2); inside, word 1 the offset from the
+ *              request base of a stream of only 0xc0000000 at the block + 0x3800), arr=2 the
+ *              same with the first (b26) and last (b31|b28) marks set as well; the report
+ *              lists every word of the block's first 0x2000 bytes the TA changed
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -447,7 +453,9 @@ static uint32_t ta_wait = 0x2000, ta_3d, ta_fill, ta_vdmlo, ta_reset, ta_otpm, t
 static uint32_t ta_type = 6, ta_a510, ta_temps, ta_dpm = 3, ta_slot = 8;
 static uint32_t ta_mark, ta_mark_addr, ta_pdsva, ta_lim, ta_tgt = 1, ta_tail, ta_mark2, ta_pre, ta_dsym;
 static uint32_t ta_tinfo = 0x2022401, ta_st3, ta_actl0, ta_actl = 0x100;
-static uint32_t ta_wk;
+static uint32_t ta_wk, ta_arr, ta_nx = 2, ta_ny = 2;
+/* --ta: the block's first 0x4000 bytes as written before the job, to report what the TA changed */
+static uint32_t ta_blk0[0x4000 / 4];
 #define TA_MARK_WORD 0xe1e1e1e1u
 static struct buf ta_blk, ta_st, ta_pds, ta_use, ta_pb, ta_fl;
 #define TA_FILL_WORD 0x5a5a5a5au
@@ -522,6 +530,12 @@ static int parse_ta(char *arg)
 			ta_actl = x;
 		else if (!strcmp(k, "wk") && x <= 3)
 			ta_wk = x;
+		else if (!strcmp(k, "arr") && x <= 2)
+			ta_arr = x;
+		else if (!strcmp(k, "nx") && x >= 1 && x <= 8)
+			ta_nx = x;
+		else if (!strcmp(k, "ny") && x >= 1 && x <= 8)
+			ta_ny = x;
 		else
 			return -1;
 	}
@@ -1882,6 +1896,27 @@ static void ta_build(void)
 			((uint32_t *)ta_pb.cpu)[i] = TA_FILL_WORD;
 	}
 
+	if (ta_arr) {	/* the working render's region array (sgx544-a31.md, "A render before the transfer") */
+		uint32_t *h = (uint32_t *)ta_blk.cpu, last = 0;
+		uint32_t soff = ta_blk.va + 0x3800 - base;
+
+		memset(h, 0, 64 * 12);
+		for (uint32_t i = 0; i < 64; i++) {
+			uint32_t xh = i >> 5, j = i & 31, x = (j & 3) + 4 * xh, y = j >> 2, *e = h + 3 * i;
+
+			e[0] = 2 * x << 16 | 2 * y | (y >= 4) << 12 | xh << 13;
+			if (x >= ta_nx || y >= ta_ny) {
+				e[0] |= 0x200;
+			} else {
+				e[1] = soff;
+				last = i;
+			}
+		}
+		if (ta_arr == 2)
+			h[0] |= 0x04000000, h[3 * last] |= 0x90000000;
+		((uint32_t *)ta_blk.cpu)[0x3800 / 4] = 0xc0000000;
+	}
+
 	/* the state task, at the start of the USSE vertex heap's first code window */
 	ta_mark_addr = ta_blk.va + 0x3000;
 	ta_use = bo(DRM_POWERVR_SGX_HEAP_USSE_VERTEX, 0x1000);
@@ -2020,6 +2055,10 @@ static void ta_build(void)
 	if (k > 0)
 		s[k - 1] = 0;
 	printf("--ta: probe_xfer_regs=%s\n", s);
+	if (ta_arr)
+		printf("--ta arr: %u x %u tiles inside, the stream at 0x%08x (offset 0x%x)\n", ta_nx, ta_ny,
+		       ta_blk.va + 0x3800, ta_blk.va + 0x3800 - base);
+	memcpy(ta_blk0, ta_blk.cpu, sizeof(ta_blk0));
 	free(s);
 }
 
@@ -2027,18 +2066,22 @@ static void ta_build(void)
 static void ta_area(const char *name, const struct buf *b, uint32_t off, uint32_t bytes)
 {
 	const volatile uint32_t *p = (const volatile uint32_t *)(b->cpu + off);
-	uint32_t want = ta_fill ? TA_FILL_WORD : 0, cnt = 0;
+	const uint32_t *w0 = b == &ta_blk ? ta_blk0 + off / 4 : NULL;
+	uint32_t want = ta_fill ? TA_FILL_WORD : 0, cnt = 0, lim = w0 ? 96 : 24;
 
 	for (uint32_t i = 0; i < bytes / 4; i++)
-		cnt += p[i] != want;
+		cnt += p[i] != (w0 ? w0[i] : want);
 	printf("--ta %s 0x%08x: %u words written%s", name, b->va + off, cnt, cnt ? ":" : "\n");
-	for (uint32_t i = 0, shown = 0; i < bytes / 4 && shown < 24; i++)
-		if (p[i] != want) {
-			printf(" +0x%x 0x%08x", 4 * i, p[i]);
+	for (uint32_t i = 0, shown = 0; i < bytes / 4 && shown < lim; i++)
+		if (p[i] != (w0 ? w0[i] : want)) {
+			if (w0 && w0[i] != want)
+				printf(" +0x%x 0x%08x (was 0x%08x)", 4 * i, p[i], w0[i]);
+			else
+				printf(" +0x%x 0x%08x", 4 * i, p[i]);
 			shown++;
 		}
 	if (cnt)
-		printf("%s\n", cnt > 24 ? " ..." : "");
+		printf("%s\n", cnt > lim ? " ..." : "");
 }
 
 static void ta_report(void)

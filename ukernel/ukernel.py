@@ -1704,6 +1704,14 @@ def build(a):
     # ta_finished: write the TA status values, then program and start the 3D
     # ======================================================================
     a.label("ta_finished")
+    if globals().get("TA_FINISH_GUARD"):
+        # A TA_FINISHED with no TA of ours in flight (a TA the host ran itself): the
+        # dispatcher has acked it; nothing here is ours to finish, and the scene words
+        # below (SC_RD, SC_CMD) are 0. Ignore it.
+        a.i(f"ld.a.d r4, r17, #{SC_TAFLIGHT} [moe]")
+        a.i("wdf")
+        a.i("test.and.eq p0, r4, r4")
+        a.i("(p0) ba kick_end")
     if FRAMEPROF:
         a.i(f"ld.a.d r4, r17, #{FP_TICK} [moe]"); a.i("wdf"); a.st_sa(SA_SELF, FP_TA_FIN, 4)  # frameprof: TA finished
         a.i(f"ld.a.d r5, r17, #{FP_TA_KICK} [moe]"); a.i("wdf")

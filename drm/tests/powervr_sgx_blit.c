@@ -224,8 +224,9 @@
  *              same with the first (b26) and last (b31|b28) marks set as well, though the TA
  *              rewrites that byte of every entry from pa1 either way; st=1 each inside tile's
  *              stream 0x80000002, 0xc0000000 (the working streams' first word), st=2 the working
- *              clear's stream and object as --rgn obj=1 (the object at +0x3c00, shared); the
- *              streams run from the block + 0x3800, one per inside tile, so no two tiles share one;
+ *              clear's stream and object as --rgn obj=1 (the object at +0x4800, shared); the
+ *              streams run from the block + 0x3800, one 64-byte slot per inside tile, so no two
+ *              tiles share one and every stream offset is on a 64-byte boundary;
  *              the report lists every word of the block's first 0x2000 bytes the TA changed
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
@@ -467,8 +468,8 @@ static uint32_t ta_mark, ta_mark_addr, ta_pdsva, ta_lim, ta_tgt = 1, ta_tail, ta
 static uint32_t ta_tinfo = 0x2022401, ta_st3, ta_actl0, ta_actl = 0x100;
 static uint32_t ta_wk, ta_arr, ta_nx = 2, ta_ny = 2, ta_st_form;
 static int ta_pa1_set;	/* pa1= given: the bound derived from nx/ny is not used */
-/* --ta: the block's first 0x4000 bytes as written before the job, to report what the TA changed */
-static uint32_t ta_blk0[0x4000 / 4];
+/* --ta: the block's first 0x5000 bytes as written before the job, to report what the TA changed */
+static uint32_t ta_blk0[0x5000 / 4];
 #define TA_MARK_WORD 0xe1e1e1e1u
 static struct buf ta_blk, ta_st, ta_pds, ta_use, ta_pb, ta_fl;
 #define TA_FILL_WORD 0x5a5a5a5au
@@ -1395,28 +1396,29 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	put(&bgb, X.bg, b.bg, SGXTEX_BLIT_BG_WORDS);
 	if (ta_mode && ta_arr && ta_st_form) {
 		/*
-		 * --ta st=1|2: one stream per inside tile, from block + 0x3800, the stride ta_build()'s
-		 * array uses: the working streams' first word 0x80000002, then with st=2 the working
-		 * clear's object entry (0x4488ffff, then 0x04000000 | its word 9's dword offset from
-		 * the request base) and the object itself at +0x3c00 as --rgn obj=1, then 0xc0000000.
-		 * Every tile names its own stream (sgx530-host-tiling.md: one stream per tile), so the
-		 * walk does not read one tile's stream for the next.
+		 * --ta st=1|2: one stream per inside tile, from block + 0x3800, one 64-byte slot each
+		 * (the stride ta_build()'s array uses, as a working render's are): the working streams'
+		 * first word 0x80000002, then with st=2 the working clear's object entry (0x4488ffff,
+		 * then 0x04000000 | its word 9's dword offset from the request base) and the object
+		 * itself at +0x4800 as --rgn obj=1, then 0xc0000000. Every tile names its own stream
+		 * (sgx530-host-tiling.md: one stream per tile), so the walk does not read one tile's
+		 * stream for the next.
 		 */
 		uint32_t o[20] = { b.bg[0], b.bg[1], b.bg[2], 0x3f800000, 0xff4080bf, 0x3f800000,
 				   0xff4080bf, 0x3f800000, 0xff4080bf, 0x01d00200, 0x0000f000,
 				   0x4a304a30, 0x00000042, 0x40000000, 0x40004000, 0x3f800000,
 				   0x48004000, 0x3f800000, 0x40004800, 0x3f800000 };
-		uint32_t base = X.bg & 0xfff00000u, off = (ta_blk.va + 0x3c00 + 9 * 4 - base) / 4;
+		uint32_t base = X.bg & 0xfff00000u, off = (ta_blk.va + 0x4800 + 9 * 4 - base) / 4;
 		uint32_t st[4] = { 0x80000002, 0xc0000000 }, n = 2, nt = ta_nx * ta_ny, t;
 
 		if (ta_st_form == 2) {
-			put(&ta_blk, ta_blk.va + 0x3c00, o, 20);
+			put(&ta_blk, ta_blk.va + 0x4800, o, 20);
 			st[1] = 0x4488ffff, st[2] = 0x04000000 | off, st[3] = 0xc0000000, n = 4;
 		}
 		for (t = 0; t < nt && t < 64; t++)
-			put(&ta_blk, ta_blk.va + 0x3800 + t * n * 4, st, n);
-		printf("--ta st=%u: %u streams from 0x%08x, %u words apart:", ta_st_form, nt,
-		       ta_blk.va + 0x3800, n);
+			put(&ta_blk, ta_blk.va + 0x3800 + t * 64, st, n);
+		printf("--ta st=%u: %u streams from 0x%08x, 64 bytes apart:", ta_st_form, nt,
+		       ta_blk.va + 0x3800);
 		print_words(st, n);
 	}
 	if (rgn_mode && rgn_obj) {
@@ -1928,7 +1930,7 @@ static void ta_build(void)
 				 * lands on the last entry that has a stream (sgx544-a31.md, "The region
 				 * bound (pa1)"): (32-pixel columns - 1) << 16 | (32-pixel rows - 1) */
 		ta_pa1 = (ta_nx - 1) << 16 | (ta_ny - 1);
-	ta_blk = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x4000);
+	ta_blk = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x5000);
 	ta_st = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x1000);
 	ta_pb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, pages * 0x1000);
 	first = (ta_pb.va - base) >> 12;
@@ -1951,7 +1953,9 @@ static void ta_build(void)
 	if (ta_arr) {	/* the working render's region array (sgx544-a31.md, "A render before the transfer") */
 		uint32_t *h = (uint32_t *)ta_blk.cpu, last = 0;
 		uint32_t soff = ta_blk.va + 0x3800 - base;
-		uint32_t stride = ta_st_form ? (ta_st_form == 2 ? 4 : 2) * 4 : 0;
+		uint32_t stride = ta_st_form ? 64 : 0;	/* a working render's per-tile stream slots are 64
+							 * bytes apart, every stream offset on a 64-byte
+							 * boundary (sgx544-a31.md, "RT9-RT12") */
 
 		memset(h, 0, 64 * 12);
 		for (uint32_t i = 0; i < 64; i++) {

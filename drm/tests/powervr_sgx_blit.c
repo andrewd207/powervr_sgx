@@ -1177,7 +1177,7 @@ static void secondary(const uint32_t *sec)
 		n = sec_poke[i].i + 1 > n ? sec_poke[i].i + 1 : n;
 	}
 	put(&pdsc, X.pds_secondary, m, n);
-	if (cand || n_sec_poke) {
+	if (cand || n_sec_poke || verbose) {
 		printf("secondary PDS at 0x%08x:", X.pds_secondary);
 		print_words(m, n);
 	}
@@ -1227,7 +1227,7 @@ static void primary(const struct sgxtex_blit *b, const struct sgxtex_surface *ds
 		n = pri_poke[i].i + 1 > n ? pri_poke[i].i + 1 : n;
 	}
 	put(&pdsp, X.pds_primary, m, n);
-	if (cand || n_pri_poke) {
+	if (cand || n_pri_poke || verbose) {
 		printf("primary PDS at 0x%08x:", X.pds_primary);
 		print_words(m, n);
 	}

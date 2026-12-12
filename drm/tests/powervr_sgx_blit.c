@@ -125,6 +125,8 @@
  *                fill=mask     A's task word in the data words of mask (b0 word 0 .. b11)
  *                r<i><t>=v     task t's (a, b, c) emit register r<i> (0-5): a value, s the
  *                              destination's address, e its extents, x --tex's source (r4a etc. as before)
+ *                bare=1        the tasks are fa440700, their limms and the emit (or nop [end])
+ *                              alone: no marks, counts, logs or wdf, so no task report
  *                lo<t>=v, hi<t>=v   task t's emit words (default the common ones); nr<t>=n
  *                              only r0..r<n-1> loaded before its emit (default 6)
  *                dump=1        each task first stores r0-r3 and pa0-pa3 as it starts (at its
@@ -457,6 +459,7 @@ static struct {
 	int seq, emit2;			/* the order the tasks ran in; an emit without end first */
 	int ain0;			/* path A builds word 1 from in<cin> as C does */
 	uint32_t tlo[3], thi[3], nr[3];	/* per task: the emit's words (0: the common ones), limms */
+	int bare;			/* the tasks without their marks, counts, logs and wdf */
 } pe3c = {
 	.cc = { 3, 4 }, .inv = { 1, 1 }, .m = 0xffffffffu, .w2c = 0x100, .count = 1, .temps = 8,
 	.r4 = { 0, 1, 0 }, .emit = 7, .probe_s1 = -1, .probe_s2 = -1,
@@ -609,6 +612,8 @@ static uint32_t pe3_task(uint32_t *w, int k, const struct sgxtex_surface *dst)
 			r[i] = pe3c.rk[k][i] == 4 ? tex_src_va : pe3c.rk[k][i] == 2 ? dst->addr :
 			       pe3c.rk[k][i] == 3 ? (dst->w - 1) | (dst->h - 1) << 12 : pe3c.rkv[k][i];
 	}
+	if (pe3c.bare)		/* bare=1: fa440700, the limms and the emit alone */
+		goto task;
 	if (pe3c.dump) {	/* r0-r3 and pa0-pa3 as the task starts, to base + 0x800 */
 		sgxtex_usse2_limm(w + n, 7, base + 0x800), w[n + 1] |= SKIPINV, n += 2;
 		for (uint32_t i = 0; i < 8; i++) {
@@ -648,6 +653,7 @@ static uint32_t pe3_task(uint32_t *w, int k, const struct sgxtex_surface *dst)
 		n += put_si(w + n, u2_st_r0_3_r1);
 	}
 	n += put_si(w + n, u2_wdf_w);
+task:
 	w[n++] = 0;
 	w[n++] = 0xfa440700;
 	for (uint32_t i = 0; i < (pe3c.nr[k] ? pe3c.nr[k] : 6) && i < 6; i++, n += 2) {
@@ -1673,6 +1679,8 @@ static int parse_pe3(char *arg)
 			pe3c.seq = !!x;
 		else if (!strcmp(t, "ain0"))
 			pe3c.ain0 = !!x;
+		else if (!strcmp(t, "bare"))
+			pe3c.bare = !!x;
 		else if (!strcmp(t, "emit2"))
 			pe3c.emit2 = !!x;
 		else if (!strcmp(t, "cin"))
@@ -1727,6 +1735,10 @@ static int parse_eot(char *arg)
 /* --pe3's reports, from each task's area of pe3b */
 static void pe3_report(void)
 {
+	if (pe3c.bare) {
+		printf("--pe3 bare: no task report (the destination, b18 and done tell)\n");
+		return;
+	}
 	if (pe3c.seq) {
 		const volatile uint32_t *g = (const volatile uint32_t *)(pe3b.cpu + 0xc00);
 
@@ -1824,7 +1836,7 @@ int main(int argc, char **argv)
 			if (optarg && parse_pe3(optarg)) {
 				fprintf(stderr, "powervr_sgx_blit: --pe3 takes force=a|b|c, cc0, cc1, inv0, inv1, tb, "
 						"w1a, w2a, w1b, w2b (each =task too), m, c (or c=task), w2c, douta, c2, s1, s2, fill, count, temps, "
-						"r4a, r4b, r4c, r<i><t>, lo<t>, hi<t>, nr<t>, emit, emit2, seq, ain0, dump, shl, shr, lo, hi\n");
+						"r4a, r4b, r4c, r<i><t>, lo<t>, hi<t>, nr<t>, emit, emit2, seq, ain0, bare, dump, shl, shr, lo, hi\n");
 				return 2;
 			}
 			break;

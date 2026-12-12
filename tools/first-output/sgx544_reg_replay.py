@@ -9,7 +9,8 @@ so each block can be replayed in a run of its own
 A dump is text: every line holding an offset and a value as hex numbers
 (`0x0a74 0x0e208200`, `0a74: 0e208200`, `0a74 = 0x0e208200`) counts; other
 lines are skipped. Offsets are bank 0's (0x0000-0x0fff); with --bank, only
-that bank's offsets (0x4000, 0x8000, 0xc000) are read, made bank 0's.
+that bank's offsets (0x4000, 0x8000, 0xc000) are read and compared, and the
+echo lines write them back through that bank.
 
 Left out of every list: the BIF (0x0c00-0x0cff, 0x0bb4: probe_list0_client
 and probe_stock_init set them), the event and status registers, the code
@@ -112,7 +113,7 @@ def main():
             for off, s, o in chunk:
                 print("#   0x%04x 0x%08x (ours %s)" % (off, s, "0x%08x" % o if o is not None else "-"))
             print("echo %s > /sys/module/powervr_sgx/parameters/probe_xfer_regs" %
-                  ",".join("0x%x,0x%x" % (off, s) for off, s, _ in chunk))
+                  ",".join("0x%x,0x%x" % ((a.bank or 0) | off, s) for off, s, _ in chunk))
 
 
 if __name__ == "__main__":

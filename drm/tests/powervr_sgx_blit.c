@@ -140,7 +140,9 @@
  *              data then code, the transfer's 3 rows; A, B or C for that task's DOUTU word 0)
  *   --pix[=n]  (SGX544, to test) the clear's pixel task writes its colour to o0 (limm o0) for the
  *              PBE instead of storing it; n b0: [skipinv] on the limm; b1: the limm ends the
- *              task (h18); b2: the stores follow; b3: fa440700 before the limm
+ *              task (h18); b2: the stores follow; b3: fa440700 before the limm; b4 (with -s 0):
+ *              o0 read back (`or r2, o0, #0`) and stored at the probe page + 8, printed after
+ *              the clear (b1 then ends the task at the nop instead)
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -1337,10 +1339,21 @@ static void usse2_clear(uint32_t dst)
 			clear_shader[pre++] = 0xfa440700;
 		}
 		sgxtex_usse2_limm(clear_shader + pre, 0, CLEAR_COLOUR);
-		clear_shader[pre + 1] |= 1 | (pix_mode & 1 ? SKIPINV : 0) | (pix_mode & 2 ? 1u << 18 : 0);
+		clear_shader[pre + 1] |= 1 | (pix_mode & 1 ? SKIPINV : 0) | (pix_mode & 2 && !(pix_mode & 16) ? 1u << 18 : 0);
 		pre += 2;
+		if (pix_mode & 16) {	/* o0 read back and stored at the probe page + 8 (sgx2-asm words) */
+			sgxtex_usse2_limm(clear_shader + pre, 0, probe_addr + 8);
+			clear_shader[pre + 1] |= SKIPINV;
+			pre += 2;
+			clear_shader[pre++] = 0x60400000;	/* or r2, o0, #0 [skipinv] */
+			clear_shader[pre++] = 0x50810008;
+			clear_shader[pre++] = 0x80000002;	/* st.a.d r0, #0, r2 [moe skipinv] */
+			clear_shader[pre++] = 0xf0220000 | SKIPINV;
+			clear_shader[pre++] = 0;		/* wdf [skipinv] */
+			clear_shader[pre++] = 0xf9200000 | SKIPINV;
+		}
 		if (!(pix_mode & 4)) {
-			if (!(pix_mode & 2))
+			if (!(pix_mode & 2) || pix_mode & 16)
 				pre += sgxtex_usse2_nop(clear_shader + pre, !no_end_word);
 			for (int i = 0; i < 16; i++, pre += 2) {	/* nops after the end, as the clear of stores */
 				clear_shader[pre] = 0;
@@ -1688,7 +1701,7 @@ int main(int argc, char **argv)
 			}
 			break;
 		case 0x105: dst_fill = (uint32_t)strtoul(optarg, NULL, 0); break;
-		case 0x102: pix_mode = optarg ? (int)strtoul(optarg, NULL, 0) & 15 : 0; break;
+		case 0x102: pix_mode = optarg ? (int)strtoul(optarg, NULL, 0) & 31 : 0; break;
 		case 'v': verbose = 1; break;
 		case 'T': src_heap = DRM_POWERVR_SGX_HEAP_TEXTURE; break;
 		case 'n': rounds = (unsigned)strtoul(optarg, NULL, 0); break;
@@ -2000,6 +2013,8 @@ int main(int argc, char **argv)
 		die("--pe3 is for the SGX544", EINVAL);
 	if (pix_mode >= 0 && (!core_cfg.usse2 || clear_user))
 		die("--pix is for the SGX544's own clear", EINVAL);
+	if (pix_mode >= 0 && pix_mode & 16 && !probe_set)
+		die("--pix b4 needs -s 0", EINVAL);
 	if (pe3)		/* the tasks' report areas: A, B, C a page each */
 		pe3b = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x3000);
 	eot_mark_addr = probe_addr + 0x100;
@@ -2063,7 +2078,7 @@ int main(int argc, char **argv)
 		s_clr.w = s_clr.h = clear_w;
 		if (!copy_only) {
 			if (probeb.cpu)
-				*(volatile uint32_t *)probeb.cpu = 0;
+				*(volatile uint32_t *)probeb.cpu = 0, ((volatile uint32_t *)probeb.cpu)[2] = 0;
 			if (eot_mark)
 				((volatile uint32_t *)probeb.cpu)[0x40] = 0;
 			if (pe3)
@@ -2077,6 +2092,10 @@ int main(int argc, char **argv)
 				       ((volatile uint32_t *)probeb.cpu)[0x40],
 				       ((volatile uint32_t *)probeb.cpu)[0x40] == EOT_MARK_WORD ?
 				       "the end-of-tile task ran" : "no store from the end-of-tile task");
+			if (probeb.cpu && pix_mode >= 0 && pix_mode & 16)
+				printf("--pix o0 read back: 0x%08x (%s)\n", ((volatile uint32_t *)probeb.cpu)[2],
+				       ((volatile uint32_t *)probeb.cpu)[2] == CLEAR_COLOUR ? "o0 holds the colour" :
+				       "not the colour");
 			if (probeb.cpu)
 				printf("probe 0x%08x: 0x%08x (%s)\n", probe_addr, *(volatile uint32_t *)probeb.cpu,
 				       *(volatile uint32_t *)probeb.cpu == PROBE_WORD ? "the pixel task ran" :

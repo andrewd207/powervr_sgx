@@ -144,7 +144,7 @@
  *              --pe3; each round prints its keys before its report. Only round 0 is valid while
  *              every transfer ends in a timeout: the reset after it spoils the rounds after
  *   --copy     (SGX544; its default when no other mode is given) the copy that completes:
- *              --tex's sampled source, the copy_program pixel-event program and its two
+ *              --tex's sampled source, the copy_words pixel-event program and its two
  *              tasks (copy_tasks); --pe3 and --pe-raw keys after it override. The clear's
  *              check wants the source texel, and the channel order found is printed
  *   --pe-raw=w,...   (SGX544, to test) --pe3 with this pixel-event program instead (hex words,
@@ -2339,16 +2339,42 @@ static int parse_pe3(char *arg)
 
 /*
  * --copy (SGX544; the default there when no other mode is given): the copy that completes.
- * --tex's sampled source, and this pixel-event program: data words 0-11 (A, the end-of-tile
- * task, in words 0 and 4; B, the end-of-render task, in word 2), then code words 12-24.
- * A: r0 0x08010000 (layout), r1 the destination, r2 0x1f, r3 0, r4 0x22000000 (a 16-row
- * strip), r5 the extents, emit 0x01200082 0xfb240000. B: r0 = r1 = 0, emit 0x81200000
- * 0xfb260000. --pe3 and --pe-raw keys given after --copy override these.
+ * --tex's sampled source, and the pixel-event program copy_program() builds. Data (2-dword
+ * rows): words 0 and 4 the end-of-tile task (A), word 2 the end-of-render task (B), words
+ * 6-11 the in0 path's constants. Code, from its first word:
+ *   0  not cc3: to 3
+ *   1  DOUTU A: src1 row 0, src2 field 32 (the input registers), selects (0, 0, 3, 0)
+ *   2  halt
+ *   3  cc4: to 6
+ *   4  DOUTU B: src1 row 1, selects (0, 0, 3, 0)
+ *   5  halt
+ *   6  the in0 path: the in1 b8 test into p0; word 1 = (in0 & word 7) | word 10; if p0 the
+ *      task word (data word 0) to the temporaries; DOUTU from the temporaries (row 24); halt
+ * The end-of-tile DOUTU must take src2 from the input registers, or the PBE holds after its
+ * first strip; the first branch and the in0 path's conditional move give core 0 its end of
+ * render. A: r0 0x08010000 (layout), r1 the destination, r2 0x1f, r3 0, r4 0x22000000 (a
+ * 16-row strip), r5 the extents, emit 0x01200082 0xfb240000. B: r0 = r1 = 0, emit
+ * 0x81200000 0xfb260000. --pe3 and --pe-raw keys given after --copy override these.
  */
-static const char copy_program[] =
-	"A,0,B,0,A,0,00020000,fffeffff,00000100,00030000,00020000,0,"
-	"93800003,07020185,af000000,9480000b,cf088230,87600000,cf800630,c7600830,"
-	"10000a60,07600b05,af000000,07041185,af000000";
+#define PE_CMOV(s1, s2, dst) (0x10000000u | (s1) << 16 | (s2) << 9 | (dst))	/* if p0: dst = s1 */
+#define COPY_A 0xa0a0a0a0u	/* stand-ins for the tasks' DOUTU words 0 */
+#define COPY_B 0xb0b0b0b0u
+static const uint32_t copy_words[] = {
+	COPY_A, 0, COPY_B, 0, COPY_A, 0, 0x00020000, 0xfffeffff, 0x00000100, 0x00030000, 0x00020000, 0,
+	PE_BRA(3, 1, 3),
+	PE_MOVS(0, 32, 0, 0, 3, 0, PE_DOUTU),
+	PDS_HALT_WORD,
+	PE_BRA(4, 0, 6),
+	PE_MOVS(1, 0, 0, 0, 3, 0, PE_DOUTU),
+	PDS_HALT_WORD,
+	PE_ALU(0xc, 1, 0x08, 0x41, 0x30),	/* word 8 with in1 */
+	PE_ALU(0x8, 0, 0x60, 0, 0),		/* the test: p0 */
+	PE_ALU(0xc, 1, 0x80, 3, 0x30),		/* in0 & word 7 */
+	PE_ALU(0xc, 0, 0x60, 4, 0x30),		/* | word 10 */
+	PE_CMOV(0, 5, 0x60),			/* if p0: the task word */
+	PE_MOVS(24, 0, 1, 1, 2, 0, PE_DOUTU),
+	PDS_HALT_WORD,
+};
 static const char copy_tasks[] =
 	"bare=1,r0a=0x08010000,r1a=s,r2a=0x1f,r3a=0,r4a=0x22000000,r5a=e,nra=6,"
 	"loa=0x01200082,hia=0xfb240000,r0b=0,r1b=0,nrb=2,lob=0x81200000,hib=0xfb260000";
@@ -2366,11 +2392,17 @@ static void parse_pe_raw(char *arg)
 
 static void copy_defaults(void)
 {
-	char buf[sizeof(copy_program) > sizeof(copy_tasks) ? sizeof(copy_program) : sizeof(copy_tasks)];
+	char buf[sizeof(copy_tasks)];
 
-	copy_mode = tex_mode = 1;
-	memcpy(buf, copy_program, sizeof(copy_program));
-	parse_pe_raw(buf);
+	copy_mode = tex_mode = pe3 = 1;
+	pe3c.raw_n = 0;
+	for (unsigned i = 0; i < sizeof(copy_words) / sizeof(copy_words[0]); i++) {
+		uint32_t w = copy_words[i];
+
+		pe3c.raw_tok[i] = i < 12 && w == COPY_A ? 1 : i < 12 && w == COPY_B ? 2 : 0;
+		pe3c.raw[i] = pe3c.raw_tok[i] ? 0 : w;
+		pe3c.raw_n++;
+	}
 	memcpy(buf, copy_tasks, sizeof(copy_tasks));
 	parse_pe3(buf);
 }

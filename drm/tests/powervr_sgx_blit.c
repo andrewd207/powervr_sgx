@@ -215,7 +215,9 @@
  *              entries of 12 bytes, x fastest in halves of 4: word 0 2x << 16 | 2y, b12 y 4-7,
  *              b13 x 4-7, b9 outside nx x ny tiles (2, 2); inside, word 1 the offset from the
  *              request base of a stream of only 0xc0000000 at the block + 0x3800), arr=2 the
- *              same with the first (b26) and last (b31|b28) marks set as well; the report
+ *              same with the first (b26) and last (b31|b28) marks set as well; st=1 that
+ *              stream 0x80000002, 0xc0000000 (the working streams' first word), st=2 the
+ *              working clear's stream and object as --rgn obj=1 (the object at +0x3c00); the report
  *              lists every word of the block's first 0x2000 bytes the TA changed
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
@@ -455,7 +457,7 @@ static uint32_t ta_wait = 0x2000, ta_3d, ta_fill, ta_vdmlo, ta_reset, ta_otpm, t
 static uint32_t ta_type = 6, ta_a510, ta_temps, ta_dpm = 3, ta_slot = 8;
 static uint32_t ta_mark, ta_mark_addr, ta_pdsva, ta_lim, ta_tgt = 1, ta_tail, ta_mark2, ta_pre, ta_dsym;
 static uint32_t ta_tinfo = 0x2022401, ta_st3, ta_actl0, ta_actl = 0x100;
-static uint32_t ta_wk, ta_arr, ta_nx = 2, ta_ny = 2;
+static uint32_t ta_wk, ta_arr, ta_nx = 2, ta_ny = 2, ta_st_form;
 /* --ta: the block's first 0x4000 bytes as written before the job, to report what the TA changed */
 static uint32_t ta_blk0[0x4000 / 4];
 #define TA_MARK_WORD 0xe1e1e1e1u
@@ -534,6 +536,8 @@ static int parse_ta(char *arg)
 			ta_wk = x;
 		else if (!strcmp(k, "arr") && x <= 2)
 			ta_arr = x;
+		else if (!strcmp(k, "st") && x <= 2)
+			ta_st_form = x;
 		else if (!strcmp(k, "nx") && x >= 1 && x <= 8)
 			ta_nx = x;
 		else if (!strcmp(k, "ny") && x >= 1 && x <= 8)
@@ -1380,6 +1384,28 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 			if (hpb_poke[i][0] >= 0x3000 && hpb_poke[i][0] < 0x3000 + 4 * SGXTEX_BLIT_BG_WORDS)
 				b.bg[(hpb_poke[i][0] - 0x3000) / 4] = hpb_poke[i][1];
 	put(&bgb, X.bg, b.bg, SGXTEX_BLIT_BG_WORDS);
+	if (ta_mode && ta_arr && ta_st_form) {
+		/*
+		 * --ta st=1|2: the stream the array names (block + 0x3800): the working streams' first
+		 * word 0x80000002, then with st=2 the working clear's object entry (0x4488ffff, then
+		 * 0x04000000 | its word 9's dword offset from the request base) and the object
+		 * itself at +0x3c00 as --rgn obj=1, then 0xc0000000.
+		 */
+		uint32_t o[20] = { b.bg[0], b.bg[1], b.bg[2], 0x3f800000, 0xff4080bf, 0x3f800000,
+				   0xff4080bf, 0x3f800000, 0xff4080bf, 0x01d00200, 0x0000f000,
+				   0x4a304a30, 0x00000042, 0x40000000, 0x40004000, 0x3f800000,
+				   0x48004000, 0x3f800000, 0x40004800, 0x3f800000 };
+		uint32_t base = X.bg & 0xfff00000u, off = (ta_blk.va + 0x3c00 + 9 * 4 - base) / 4;
+		uint32_t st[4] = { 0x80000002, 0xc0000000 }, n = 2;
+
+		if (ta_st_form == 2) {
+			put(&ta_blk, ta_blk.va + 0x3c00, o, 20);
+			st[1] = 0x4488ffff, st[2] = 0x04000000 | off, st[3] = 0xc0000000, n = 4;
+		}
+		put(&ta_blk, ta_blk.va + 0x3800, st, n);
+		printf("--ta st=%u: stream at 0x%08x:", ta_st_form, ta_blk.va + 0x3800);
+		print_words(st, n);
+	}
 	if (rgn_mode && rgn_obj) {
 		/*
 		 * --rgn obj=1: the stock clear render's object (O, sgx544-a31.md): the background

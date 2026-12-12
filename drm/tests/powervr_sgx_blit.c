@@ -171,7 +171,9 @@
  *              render's array instead (0x050c): 64 entries, x (bits 16-19, 2x) 0-3 then 4-7
  *              in halves of 32, y (bits 1-3, 2y) 0-7, b12 for y 4-7, b13 for the second half,
  *              b9 outside nx x ny tiles (2 x 2: 32-pixel tiles), w1 the stream (or w1=) for
- *              those inside, b26 on the first entry and last= (0x90000000) on the last inside
+ *              those inside, b26 on the first entry and last= (0x90000000) on the last inside;
+ *              obj=1 the stream holds the stock clear's object (one triangle over the target,
+ *              the background block's PDS words) instead of only the terminator
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -360,7 +362,7 @@ static uint32_t eot_w0_or;
 static struct buf peblk;
 /* --rgn (bring-up, SGX544): the stock clear render's region headers */
 static int rgn_mode;
-static uint32_t rgn_n = 32, rgn_w1, rgn_last, rgn_term, rgn_arr, rgn_nx = 2, rgn_ny = 2;
+static uint32_t rgn_n = 32, rgn_w1, rgn_last, rgn_term, rgn_arr, rgn_nx = 2, rgn_ny = 2, rgn_obj;
 static struct buf rgnb;
 
 static int parse_rgn(char *arg)
@@ -383,6 +385,8 @@ static int parse_rgn(char *arg)
 			rgn_term = x;
 		else if (!strcmp(k, "arr"))
 			rgn_arr = x;
+		else if (!strcmp(k, "obj"))
+			rgn_obj = x;
 		else if (!strcmp(k, "nx") && x && x <= 8)
 			rgn_nx = x;
 		else if (!strcmp(k, "ny") && x && x <= 8)
@@ -1221,6 +1225,25 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 			if (hpb_poke[i][0] >= 0x3000 && hpb_poke[i][0] < 0x3000 + 4 * SGXTEX_BLIT_BG_WORDS)
 				b.bg[(hpb_poke[i][0] - 0x3000) / 4] = hpb_poke[i][1];
 	put(&bgb, X.bg, b.bg, SGXTEX_BLIT_BG_WORDS);
+	if (rgn_mode && rgn_obj) {
+		/*
+		 * --rgn obj=1: the stock clear render's object (O, sgx544-a31.md): the background
+		 * block's PDS words, 1.0 and the colour per vertex, 01d00200 0000f000 4a304a30,
+		 * format 0x42, 0x40000000, then one triangle (0,0) (128,0) (0,128) at z 1.0, in the
+		 * page after the headers; the stream at +0x800 points at its word 9.
+		 */
+		uint32_t o[20] = { b.bg[0], b.bg[1], b.bg[2], 0x3f800000, 0xff4080bf, 0x3f800000,
+				   0xff4080bf, 0x3f800000, 0xff4080bf, 0x01d00200, 0x0000f000,
+				   0x4a304a30, 0x00000042, 0x40000000, 0x40004000, 0x3f800000,
+				   0x48004000, 0x3f800000, 0x40004800, 0x3f800000 };
+		uint32_t base = X.bg & 0xfff00000u, off = (rgnb.va + 0x1000 + 9 * 4 - base) / 4;
+		uint32_t st[4] = { 0x80000002, 0x4488ffff, 0x04000000 | off, 0xc0000000 };
+
+		put(&rgnb, rgnb.va + 0x1000, o, 20);
+		put(&rgnb, rgnb.va + 0x800, st, 4);
+		printf("--rgn obj: object at 0x%08x, stream %08x %08x %08x %08x\n",
+		       rgnb.va + 0x1000, st[0], st[1], st[2], st[3]);
+	}
 	if (host_pb) {
 		/* at 3D_REQ_BASE, as the stock frame's PB: object page 0, control streams page 1,
 		 * region array 0x2000 and region headers 0x2640 */
@@ -2272,7 +2295,7 @@ int main(int argc, char **argv)
 
 		if (!core_cfg.usse2)
 			die("--rgn is for the SGX544", EINVAL);
-		rgnb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x1000);
+		rgnb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x2000);
 		for (uint32_t i = 0; i < rgn_n; i++) {
 			uint32_t half = i >> 4 & 1, x = i & 3, y = (i >> 2 & 3) + 4 * half;
 

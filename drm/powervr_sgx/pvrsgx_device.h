@@ -557,6 +557,7 @@ void pvrsgx_hw_unplug(struct pvrsgx_device *sdev);
 void pvrsgx_event_timer_run(struct pvrsgx_device *sdev, u32 period, u32 n);
 void pvrsgx_irq_sync(struct pvrsgx_device *sdev);
 void pvrsgx_reset(struct pvrsgx_device *sdev, bool recovery);
+void pvrsgx_probe_list0(struct pvrsgx_device *sdev, u32 pd);
 u32 pvrsgx_reset_bif_value(struct pvrsgx_device *sdev, u32 i);
 int pvrsgx_poll(struct pvrsgx_device *sdev, const u32 *addr, u32 mask, u32 val,
 		unsigned int timeout_us);

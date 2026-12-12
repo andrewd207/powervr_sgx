@@ -132,6 +132,18 @@ MODULE_PARM_DESC(probe_unmap_va, "Bring-up (SGX530): GPU address to unmap before
 module_param(probe_unmap_size, uint, 0444);
 MODULE_PARM_DESC(probe_unmap_size, "Bring-up (SGX530): bytes to unmap at probe_unmap_va (default 0, off)");
 
+/*
+ * Bring-up, SGX544 (default off): directory list 0 = the transfer's VM while
+ * it runs, for 0x0bb4 = 0, under which the 3D side's requests go through
+ * list 0 and not BIF_BANK0's index (sgx544-a31.md, "End of tile",
+ * thirteenth and fourteenth rounds). Back to the idle directory when no job
+ * is left; a reset writes that too. Writable between jobs.
+ */
+static bool probe_list0_client;
+module_param(probe_list0_client, bool, 0644);
+MODULE_PARM_DESC(probe_list0_client, "Bring-up (SGX544): directory list 0 = the transfer's VM while it runs (default off)");
+static bool probe_list0_live;
+
 static void probe_unmap(struct pvrsgx_job *job)
 {
 	struct pvrsgx_vm *vm = job->ctx->vm;
@@ -345,6 +357,10 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 	}
 	more = !list_empty(&sdev->active);
 	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+	if (!more && READ_ONCE(probe_list0_live) && READ_ONCE(sdev->powered)) {
+		pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
+		WRITE_ONCE(probe_list0_live, false);
+	}
 
 	list_for_each_entry(job, &finished, node) {
 		pvrsgx_prime_flush(job, true);
@@ -497,6 +513,10 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 		sdev->transfers_submitted++;
 		mutex_unlock(&sdev->kobj_lock);
 		sgx530_use_reset(sdev);
+		if (READ_ONCE(probe_list0_client) && sdev->family->core == 544) {
+			pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+			WRITE_ONCE(probe_list0_live, true);
+		}
 		pvrsgx_transfer_job_build(job, data);
 		err = pvrsgx_ccb_send(sdev, PVRSGX_KCMD_TRANSFER, data, &job->ccb_seq);
 		if (err) {

@@ -285,6 +285,17 @@ static void inval_dc(struct pvrsgx_device *sdev)
 }
 
 /*
+ * Bring-up (pvrsgx_job.c's probe_list0_client): directory list 0 in every bank
+ * = @pd, then the directory cache invalidated.
+ */
+void pvrsgx_probe_list0(struct pvrsgx_device *sdev, u32 pd)
+{
+	for (u32 n = 0; n < bif_banks(sdev); n++)
+		sgx_wr(sdev, bif_bank(sdev, n) + sgx_cr_bif_dir_list_base(0), pd);
+	inval_dc(sdev);
+}
+
+/*
  * An MP part's cores answer only once the master has switched their clocks
  * on; before that a read of bank 0 or a core bank hangs the bus. Needed after
  * every power-up, before anything else.

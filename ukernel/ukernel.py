@@ -1228,6 +1228,8 @@ def build(a):
     a.i("limm r5, #1")
     for bank in XFER_3D_KICK_BANKS:                 # start the 3D (bank 0: the plain index)
         a.i(f"str #{(bank + CR_3D_KICK) // 4}, r5")
+    if globals().get("XFER_ACK_TRIG3D"):            # wait for EVENT_STATUS2 b3 and clear it
+        a.wait(CR_EVENT_STATUS2, 0x8, CR_EVENT_HOST_CLEAR2)
     a.i("ba kick_adv")
     a.label("kick_adv")
     # read offset := (read offset + 1) & 0xff

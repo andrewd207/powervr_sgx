@@ -215,6 +215,11 @@ XFER_3D_KICK_BANKS = [int(b, 0) for b in os.environ.get("UK_3D_KICK_BANKS", "0")
 for _b in XFER_3D_KICK_BANKS:
     if _b % 0x4000 or not 0 <= _b < 0x10000:
         raise ValueError(f"UK_3D_KICK_BANKS: {_b:#x} is not a bank (0, 0x4000, 0x8000, 0xc000)")
+# EVENT_STATUS2 b3 (TRIG_3D) stays set through our transfer; a stock transfer
+# never shows it at 27 us sampling (O, sgx544-a31.md). UK_XFER_ACK_TRIG3D=1
+# builds an image whose k_transfer waits for it after the 3D kick and clears it
+# through EVENT_HOST_CLEAR2 (default off).
+XFER_ACK_TRIG3D = os.environ.get("UK_XFER_ACK_TRIG3D") == "1"
 # k_transfer also writes command words 43 and 44 (+0xac, +0xb0; the driver's
 # probe_xfer sets them) to registers, values to test. On the SGX545 those words
 # are the shared part (syncs), no register's, and no doc names a register for

@@ -465,6 +465,11 @@ and B can wait for Mesa; if it doesn't, A has cost a day and B wouldn't be expec
 either, beyond what A tells about the 3D side (whether a render type 0 completes at all:
 b18 on our core for the first time would be news on its own).
 
+A, 2026-12-12: the render type 0 is held before the ISP reads anything, and the DPM range
+(0x0600-0x06a4) is all 0 in ours. Next: the DPM set-up a working render has (free lists,
+state table, slot; [sgx544-a31.md](sgx544-a31.md), "DPM set-up"), host-written, before the
+render, through `probe_xfer_regs`; no microkernel change.
+
 ### Stage 7 (T): geometry, by the TA or by host tiling
 
 - TA first, on one core ([microkernel.md](../microkernel.md) stages 4-6). If the TA stalls

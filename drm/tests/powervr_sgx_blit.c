@@ -132,6 +132,8 @@
  *                r4a, r4b, r4c each task's r4; emit=mask  which tasks emit (b0 A; default 7)
  *                shl=n, shr=n  C's word 1 from in0 shifted first: ((in0 << n) & m) | c
  *                cin=n         C masks input n (0-3) instead of in0
+ *                seq=1         the tasks log the order they ran in (A's page + 0xc00; printed)
+ *                emit2=1       each emitting task emits twice, the first without end
  *                lo=v, hi=v    the emit's two words, as --eot lo, hi
  *   --each=keys/keys/...   (SGX544, to test) round r of the clear (-n raised to their number)
  *              takes --pe3 keys r (mod their number) over the --pe3 and --eot settings; implies
@@ -441,6 +443,7 @@ static struct {
 	uint32_t temps, r4[3], emit;	/* the tasks' temporaries, r4, which of them emit (b0 A) */
 	int sh;				/* path C: in0 shifted first (> 0 left, < 0 right) */
 	uint32_t cin;			/* path C: the input it masks (0: in0) */
+	int seq, emit2;			/* the order the tasks ran in; an emit without end first */
 } pe3c = {
 	.cc = { 3, 4 }, .inv = { 1, 1 }, .m = 0xffffffffu, .w2c = 0x100, .count = 1, .temps = 8,
 	.r4 = { 0, 1, 0 }, .emit = 7, .probe_s1 = -1, .probe_s2 = -1,
@@ -530,6 +533,7 @@ static const uint32_t u2_imae_log[2] = { 0x80604400, 0xa8020080 };	/* imae r3, r
 static const uint32_t u2_st_r3_4_pa0[2] = { 0xa000c200, 0xf0220000 };	/* st.a.d r3, #4, pa0 [moe] */
 static const uint32_t u2_st_r3_5_pa1[2] = { 0xa000c281, 0xf0220000 };	/* st.a.d r3, #5, pa1 [moe] */
 static const uint32_t u2_wdf_w[2] = { 0x00000000, 0xf9200000 };		/* wdf */
+static const uint32_t u2_st_r3_4_r4[2] = { 0x8000c204, 0xf0220000 };	/* st.a.d r3, #4, r4 [moe] */
 
 /* one instruction with [skipinv] */
 static uint32_t put_si(uint32_t *w, const uint32_t *insn)
@@ -588,6 +592,17 @@ static uint32_t pe3_task(uint32_t *w, int k, const struct sgxtex_surface *dst)
 		n += put_si(w + n, u2_st_r0_1_pa0);
 		n += put_si(w + n, u2_st_r0_2_pa1);
 	}
+	if (pe3c.seq) {		/* the run order: log[counter] = this task's mark, at A's page + 0xc00 */
+		sgxtex_usse2_limm(w + n, 0, pe3b.va + 0xc00), w[n + 1] |= SKIPINV, n += 2;
+		n += put_si(w + n, u2_ld_r1_r0_3);
+		n += put_si(w + n, u2_wdf_w);
+		n += put_si(w + n, u2_imae_log);	/* r3 = r1 * 8 + r0 */
+		sgxtex_usse2_limm(w + n, 4, PE3_MARK(k)), w[n + 1] |= SKIPINV, n += 2;
+		n += put_si(w + n, u2_st_r3_4_r4);
+		sgxtex_usse2_limm(w + n, 2, 1), w[n + 1] |= SKIPINV, n += 2;
+		n += put_si(w + n, u2_imae_inc);
+		n += put_si(w + n, u2_st_r0_3_r1);
+	}
 	n += put_si(w + n, u2_wdf_w);
 	w[n++] = 0;
 	w[n++] = 0xfa440700;
@@ -596,6 +611,10 @@ static uint32_t pe3_task(uint32_t *w, int k, const struct sgxtex_surface *dst)
 		w[n + 1] |= SKIPINV;
 	}
 	if (pe3c.emit >> k & 1) {
+		if (pe3c.emit2) {	/* the same emit without end (h18) first */
+			n += eot_emit_word(w + n);
+			w[n - 1] &= ~(1u << 18);
+		}
 		n += eot_emit_word(w + n);
 	} else {
 		w[n++] = 0;
@@ -1187,7 +1206,10 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		eot_emit_words(dst);
 	if (pe3) {
 		for (int k = 0; k < 3; k++) {
-			uint32_t w[64], n = pe3_task(w, k, dst);
+			uint32_t w[128], n = pe3_task(w, k, dst);
+
+			if (n > 64)	/* each task has 0x100 bytes */
+				die("--pe3: a task is longer than 0x100 bytes (fewer of dump, douta, seq)", EINVAL);
 
 			put(&usse, X.eot_use + 0x100 * k, w, n);
 			upload(&usse, X.eot_use + 0x100 * k, n * 4);
@@ -1547,6 +1569,10 @@ static int parse_pe3(char *arg)
 			pe3c.r4[t[2] - 'a'] = x;
 		else if (!strcmp(t, "emit"))
 			pe3c.emit = x & 7;
+		else if (!strcmp(t, "seq"))
+			pe3c.seq = !!x;
+		else if (!strcmp(t, "emit2"))
+			pe3c.emit2 = !!x;
 		else if (!strcmp(t, "cin"))
 			pe3c.cin = x & 3;
 		else if (!strcmp(t, "shl") || !strcmp(t, "shr"))
@@ -1596,6 +1622,15 @@ static int parse_eot(char *arg)
 /* --pe3's reports, from each task's area of pe3b */
 static void pe3_report(void)
 {
+	if (pe3c.seq) {
+		const volatile uint32_t *g = (const volatile uint32_t *)(pe3b.cpu + 0xc00);
+
+		printf("--pe3 run order (%u):", g[3]);
+		for (uint32_t i = 0; i < g[3] && i < 100; i++)
+			printf(" %c", g[4 + 2 * i] == PE3_MARK(0) ? 'A' : g[4 + 2 * i] == PE3_MARK(1) ? 'B' :
+			       g[4 + 2 * i] == PE3_MARK(2) ? 'C' : '?');
+		printf("\n");
+	}
 	for (int k = 0; k < 3; k++) {
 		const volatile uint32_t *p = (const volatile uint32_t *)(pe3b.cpu + 0x1000 * k);
 		uint32_t cnt = p[3];

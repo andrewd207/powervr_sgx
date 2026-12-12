@@ -185,6 +185,15 @@ D3_RD = _sgx545.D3_RD
 D3_CONST = _sgx545.D3_CONST
 T3_CMD = _sgx545.T3_CMD
 T3_CONST = _sgx545.T3_CONST
+# The SGX545's transfer writes 0x043c = 1 (T3_CONST); during a stock SGX544
+# transfer 0x043c reads 0 throughout (O, sgx544-a31.md). UK_XFER_43C=v builds
+# an image that writes v there instead, UK_XFER_43C=none one that leaves it
+# alone (default 1, as the SGX545).
+_x43c = os.environ.get("UK_XFER_43C", "1")
+if _x43c == "none":
+    T3_CONST = [t for t in T3_CONST if t[0] != 0x43c]
+elif int(_x43c, 0) != 1:
+    T3_CONST = [(r, int(_x43c, 0) if r == 0x43c else v) for r, v in T3_CONST]
 # k_transfer programs the SGX545's T3_CMD registers here (G: the same offsets;
 # 0x4c4 is an offset from BIF_3D_REQ_BASE as there, C), but not
 # PDS_EXEC_BASE (0x0ab8), which the SGX544 header doesn't have (plan §1.2) and

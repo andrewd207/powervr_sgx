@@ -173,7 +173,13 @@
  *              b9 outside nx x ny tiles (2 x 2: 32-pixel tiles), w1 the stream (or w1=) for
  *              those inside, b26 on the first entry and last= (0x90000000) on the last inside;
  *              obj=1 the stream holds the stock clear's object (one triangle over the target,
- *              the background block's PDS words) instead of only the terminator
+ *              the background block's PDS words) instead of only the terminator;
+ *              dpm=1-3 (with arr=1) a DPM set-up before the render (sgx544-a31.md, "DPM
+ *              set-up"): a 0x222-page parameter buffer, its free list (prev << 16 | next
+ *              per page, indexed from the 3D request base) and a zeroed state page, each
+ *              allocated after the headers; the printed probe_xfer_regs loads the TA and
+ *              3D free lists (1), then also points 0x062c at the state page with 0x0630 8
+ *              (2), then also clears the DPM state and control (3)
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -363,7 +369,8 @@ static struct buf peblk;
 /* --rgn (bring-up, SGX544): the stock clear render's region headers */
 static int rgn_mode;
 static uint32_t rgn_n = 32, rgn_w1, rgn_last, rgn_term, rgn_arr, rgn_nx = 2, rgn_ny = 2, rgn_obj;
-static struct buf rgnb;
+static uint32_t rgn_dpm;
+static struct buf rgnb, dpm_pb, dpm_fl, dpm_st;
 
 static int parse_rgn(char *arg)
 {
@@ -387,6 +394,8 @@ static int parse_rgn(char *arg)
 			rgn_arr = x;
 		else if (!strcmp(k, "obj"))
 			rgn_obj = x;
+		else if (!strcmp(k, "dpm") && x <= 3)
+			rgn_dpm = x;
 		else if (!strcmp(k, "nx") && x && x <= 8)
 			rgn_nx = x;
 		else if (!strcmp(k, "ny") && x && x <= 8)
@@ -2327,6 +2336,45 @@ int main(int argc, char **argv)
 			for (uint32_t i = 0; i < rgn_n; i++)
 				h[3 * i + 1] = rgnb.va + 0x800 - (X.bg & 0xfff00000);
 		put(&rgnb, rgnb.va, h, 0x1000 / 4);
+		if (rgn_arr && rgn_dpm) {
+			/*
+			 * The DPM's parameter buffer as the stock render's: 0x222 pages, the
+			 * thresholds pages + 0x10 (TA), pages - 0x22 (ZLS, and the global list
+			 * with b16), min - 0x100 (PDS); the free list a word per page from the
+			 * 3D request base, prev << 16 | next, 0xffff at both ends.
+			 */
+			uint32_t base = X.bg & 0xfff00000u, pages = 0x222, first, last, *fl;
+			char dpm[1024];
+			int k;
+
+			dpm_pb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, pages * 0x1000);
+			first = (dpm_pb.va - base) >> 12;
+			last = first + pages - 1;
+			dpm_fl = bo(DRM_POWERVR_SGX_HEAP_GENERAL, (last + 1) * 4);
+			dpm_st = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x1000);
+			if (dpm_pb.va < base || last > 0xfffe)
+				die("--rgn dpm: the PB is out of the DPM's reach", ERANGE);
+			fl = (uint32_t *)dpm_fl.cpu;
+			for (uint32_t i = first; i <= last; i++)
+				fl[i] = (i == first ? 0xffffu : i - 1) << 16 | (i == last ? 0xffffu : i + 1);
+			k = snprintf(dpm, sizeof(dpm),
+				     "0x0618,0x%x,0x061c,0x%x,0x0648,0x%x,0x0638,0,0x0620,0x%x,"
+				     "0x0624,0x%x,0x0628,0x%x,0x0614,0x100,0x0664,3,0x0684,1,0x10118,1,"
+				     "0x0600,0x%x,0x0604,0x%x,0x064c,0x%x,0x0660,0,0x0664,5,0x0680,1,"
+				     "0x10118,2,", dpm_fl.va, last << 16 | first, (last - 1) << 16,
+				     pages + 0x10, pages - 0x22, (pages - 0x22) | 0x10000, dpm_fl.va,
+				     last << 16 | first, (last - 1) << 16);
+			if (rgn_dpm >= 2)
+				k += snprintf(dpm + k, sizeof(dpm) - k, "0x0630,8,0x062c,0x%x,", dpm_st.va);
+			if (rgn_dpm >= 3)
+				snprintf(dpm + k, sizeof(dpm) - k, "0x0694,2,0x0698,2,0x1012c,0x240,");
+			printf("--rgn dpm: PB 0x%08x pages 0x%x-0x%x, free list 0x%08x, state 0x%08x\n"
+			       "the render: probe_xfer=11,0x4000,7,0,1,0x300,3,0,4,0x%x,5,0xf0000,12,0,"
+			       "13,0 probe_xfer_regs=%s0x050c,0x%x,0x063c,3,0x048c,1,0x0490,1,0x04cc,"
+			       "0x188,0x04dc,0x400,0x0520,0x1004004,0x0524,0x1004004,0x0528,0x10 (the "
+			       "dropconst image)\n", dpm_pb.va, first, last, dpm_fl.va, dpm_st.va,
+			       rgnb.va + 32 * 12, dpm, rgnb.va);
+		}
 		if (rgn_arr)
 			printf("--rgn arr: 64 entries at 0x%08x (0x050c), the second half at 0x%08x "
 			       "(0x0408), stream +0x800; the render: probe_xfer=11,0x4000,7,0,1,0x300,3,0,"

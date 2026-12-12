@@ -147,6 +147,14 @@
  *              o0 read back (`or r2, o0, #0`) and stored at the probe page + 8, printed after
  *              the clear (b1 then ends the task at the nop instead); b5: o1-o7 the colour too
  *              (b1 then ends the task at o0's limm, before them: use it without b1)
+ *   --tex[=k=v,...]   (SGX544, to test) the clear as the stock transfer's textured form
+ *              (sgx544-a31.md): the source (64x64, every word col) sampled through the
+ *              primary PDS program's DOUTU, DOUTI, DOUTT, HALT (12 data words: 0 DOUTU
+ *              word 0, 1 0xa, 4 0xf800, 6 the source, 7 the 3D request base, 8 0x000e0e00,
+ *              9 0xcc03f03f; code at +0x30), and the pixel task `fa440700; or o0, pa0, #0
+ *              [skipinv end]`. Keys: col=v (0xff4080bf), w<i>=v a data word, c<i>=v a code
+ *              word (c1 the DOUTI 0x07040202, c2 the DOUTT 0x070823c4: src1 row 2, src2 row 1,
+ *              selects 0, 1, 3, 2), rb=1 (with -s 0) pa0 stored at the probe page + 8 first
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -462,6 +470,37 @@ static uint32_t eot_hw_base[2];
  * b2: the stores follow too; b3: fa440700 before the limm.
  */
 static int pix_mode = -1;
+
+/* --tex (SGX544, to test): the stock transfer's textured form; see the usage */
+static int tex_mode, tex_rb;
+static uint32_t tex_col = 0xff4080bf, tex_src_va;
+static uint32_t tex_w[12], tex_c[4];
+static uint32_t tex_w_set, tex_c_set;
+
+static int parse_tex(char *arg)
+{
+	for (char *t = strtok(arg, ","); t; t = strtok(NULL, ",")) {
+		char *e = strchr(t, '=');
+		uint32_t v;
+		unsigned i;
+
+		if (!e)
+			return -1;
+		*e = 0;
+		v = (uint32_t)strtoul(e + 1, NULL, 0);
+		if (!strcmp(t, "col"))
+			tex_col = v;
+		else if (!strcmp(t, "rb"))
+			tex_rb = !!v;
+		else if (t[0] == 'w' && sscanf(t + 1, "%u", &i) == 1 && i < 12)
+			tex_w[i] = v, tex_w_set |= 1u << i;
+		else if (t[0] == 'c' && sscanf(t + 1, "%u", &i) == 1 && i < 4)
+			tex_c[i] = v, tex_c_set |= 1u << i;
+		else
+			return -1;
+	}
+	return 0;
+}
 
 static void print_words(const uint32_t *w, uint32_t n)
 {
@@ -920,7 +959,23 @@ static void primary(const struct sgxtex_blit *b, const struct sgxtex_surface *ds
 {
 	uint32_t m[32] = {}, n;
 
-	if (cand & CAND_PRI) {
+	if (tex_mode) {		/* --tex: DOUTU, DOUTI, DOUTT, HALT */
+		static const uint32_t code[4] = { 0x07000305, 0x07040202, 0x070823c4, 0xaf000000 };
+
+		m[0] = b->pds[0];
+		m[1] = 0xa;
+		m[4] = 0x0000f800;
+		m[6] = tex_src_va;
+		m[7] = X.bg & 0xfff00000u;
+		m[8] = 0x000e0e00;
+		m[9] = 0xcc03f03f;
+		for (int i = 0; i < 12; i++)
+			if (tex_w_set & 1u << i)
+				m[i] = tex_w[i];
+		for (int i = 0; i < 4; i++)
+			m[12 + i] = tex_c_set & 1u << i ? tex_c[i] : code[i];
+		n = 16;
+	} else if (cand & CAND_PRI) {
 		m[0] = b->pds[0];			/* DOUTU word 0 */
 		m[1] = clear_w1_set ? clear_w1 : 0xa;	/* DOUTU word 1 */
 		m[4] = cand_pri_w4;
@@ -1358,6 +1413,29 @@ static void usse2_clear(uint32_t dst)
 		sgxtex_usse2_probe_store(clear_shader, probe_addr, PROBE_WORD);
 		pre = SGXTEX_USSE2_PROBE_WORDS;
 	}
+	if (tex_mode) {		/* --tex: fa440700; [rb: pa0 to the probe page + 8;] or o0, pa0, #0 [skipinv end] */
+		clear_shader[pre++] = 0;
+		clear_shader[pre++] = 0xfa440700;
+		if (tex_rb) {	/* sgx2-asm words */
+			sgxtex_usse2_limm(clear_shader + pre, 0, probe_addr + 8);
+			clear_shader[pre + 1] |= SKIPINV;
+			pre += 2;
+			clear_shader[pre++] = 0xa0400000;	/* or r2, pa0, #0 [skipinv] */
+			clear_shader[pre++] = 0x50810008;
+			clear_shader[pre++] = 0x80000002;	/* st.a.d r0, #0, r2 [moe skipinv] */
+			clear_shader[pre++] = 0xf0220000 | SKIPINV;
+			clear_shader[pre++] = 0;		/* wdf [skipinv] */
+			clear_shader[pre++] = 0xf9200000 | SKIPINV;
+		}
+		clear_shader[pre++] = 0xa0000000;	/* or o0, pa0, #0 [skipinv], h18 the end */
+		clear_shader[pre++] = 0x50810009 | 1u << 18;
+		for (int i = 0; i < 16; i++, pre += 2) {	/* nops after the end, as the clear of stores */
+			clear_shader[pre] = 0;
+			clear_shader[pre + 1] = 0xf8000140;
+		}
+		clear_words = pre;
+		goto upload;
+	}
 	if (pix_mode >= 0) {	/* --pix: limm o0, #colour (o is bank 1 in h0-1, usse2-isa.md) */
 		if (pix_mode & 8) {
 			clear_shader[pre++] = 0;
@@ -1708,6 +1786,7 @@ int main(int argc, char **argv)
 		{ "pe-raw", required_argument, NULL, 0x103 },
 		{ "each", required_argument, NULL, 0x104 },
 		{ "fill", required_argument, NULL, 0x105 },
+		{ "tex", optional_argument, NULL, 0x106 },
 		{ 0 },
 	};
 
@@ -1745,6 +1824,13 @@ int main(int argc, char **argv)
 			}
 			break;
 		case 0x105: dst_fill = (uint32_t)strtoul(optarg, NULL, 0); break;
+		case 0x106:
+			tex_mode = 1;
+			if (optarg && parse_tex(optarg)) {
+				fprintf(stderr, "powervr_sgx_blit: --tex takes col, rb, w0..w11, c0..c3\n");
+				return 2;
+			}
+			break;
 		case 0x102: pix_mode = optarg ? (int)strtoul(optarg, NULL, 0) & 63 : 0; break;
 		case 'v': verbose = 1; break;
 		case 'T': src_heap = DRM_POWERVR_SGX_HEAP_TEXTURE; break;
@@ -2042,6 +2128,7 @@ int main(int argc, char **argv)
 		pbeblk = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x1000);
 
 	src = bo(src_heap, 64 * 64 * 4);
+	tex_src_va = src.va;
 	if (pad)
 		bo(DRM_POWERVR_SGX_HEAP_GENERAL, pad);
 	sb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 64 * 64 * 4);
@@ -2059,6 +2146,10 @@ int main(int argc, char **argv)
 		die("--pix is for the SGX544's own clear", EINVAL);
 	if (pix_mode >= 0 && pix_mode & 16 && !probe_set)
 		die("--pix b4 needs -s 0", EINVAL);
+	if (tex_mode && (!core_cfg.usse2 || clear_user || pix_mode >= 0))
+		die("--tex is for the SGX544's own clear, without --pix", EINVAL);
+	if (tex_rb && !probe_set)
+		die("--tex rb=1 needs -s 0", EINVAL);
 	if (pe3)		/* the tasks' report areas: A, B, C a page each */
 		pe3b = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x3000);
 	eot_mark_addr = probe_addr + 0x100;
@@ -2085,7 +2176,7 @@ int main(int argc, char **argv)
 	}
 	for (uint32_t y = 0; y < 64; y++)
 		for (uint32_t x = 0; x < 64; x++)
-			((uint32_t *)src.cpu)[y * 64 + x] = pattern(x, y);
+			((uint32_t *)src.cpu)[y * 64 + x] = tex_mode ? tex_col : pattern(x, y);
 	s_src.addr = src.va;
 	s_copy.addr = sb.va;
 	s_tw.addr = tw.va;
@@ -2136,6 +2227,10 @@ int main(int argc, char **argv)
 				       ((volatile uint32_t *)probeb.cpu)[0x40],
 				       ((volatile uint32_t *)probeb.cpu)[0x40] == EOT_MARK_WORD ?
 				       "the end-of-tile task ran" : "no store from the end-of-tile task");
+			if (probeb.cpu && tex_rb)
+				printf("--tex pa0 read back: 0x%08x (%s)\n", ((volatile uint32_t *)probeb.cpu)[2],
+				       ((volatile uint32_t *)probeb.cpu)[2] == tex_col ? "the source's colour" :
+				       "not the source's colour");
 			if (probeb.cpu && pix_mode >= 0 && pix_mode & 16)
 				printf("--pix o0 read back: 0x%08x (%s)\n", ((volatile uint32_t *)probeb.cpu)[2],
 				       ((volatile uint32_t *)probeb.cpu)[2] == CLEAR_COLOUR ? "o0 holds the colour" :

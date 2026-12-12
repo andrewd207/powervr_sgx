@@ -1227,9 +1227,15 @@ def build(a):
     a.i(f"str #{0xc78 // 4}, r5")                    # BIF_BANK0: TA/3D (or all DMs if XFER_BANK_ALL) -> list 1 (ctx PD)
     a.i(f"ldr r5, #{0xc78 // 4}")                    # read-back + fence
     a.i("wdf")
-    a.i("limm r5, #1")
-    for bank in XFER_3D_KICK_BANKS:                 # start the 3D (bank 0: the plain index)
-        a.i(f"str #{(bank + CR_3D_KICK) // 4}, r5")
+    _start = globals().get("XFER_3D_START")
+    if not _start or globals().get("XFER_3D_START_KEEP"):
+        a.i("limm r5, #1")
+        for bank in XFER_3D_KICK_BANKS:             # start the 3D (bank 0: the plain index)
+            a.i(f"str #{(bank + CR_3D_KICK) // 4}, r5")
+    if _start:                                      # the SGX544 start to test: reg = command word
+        a.i(f"ld.a.d r5, r9, #{_start[1]} [moe]")
+        a.i("wdf")
+        a.i(f"str #{_start[0] // 4}, r5")
     if globals().get("XFER_ACK_TRIG3D"):            # wait for EVENT_STATUS2 b3 and clear it
         a.wait(CR_EVENT_STATUS2, 0x8, CR_EVENT_HOST_CLEAR2)
     a.i("ba kick_adv")

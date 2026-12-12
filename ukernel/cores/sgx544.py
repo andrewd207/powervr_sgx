@@ -230,6 +230,17 @@ for _b in XFER_3D_KICK_BANKS:
 # builds an image whose k_transfer waits for it after the 3D kick and clears it
 # through EVENT_HOST_CLEAR2 (default off).
 XFER_ACK_TRIG3D = os.environ.get("UK_XFER_ACK_TRIG3D") == "1"
+# k_transfer's 3D start is the SGX545's 0x0428 = 1 (U here). UK_3D_START=reg:word builds an
+# image that, after the BIF routing, writes reg = transfer command word `word` (43 or 44,
+# set by the driver's probe_xfer) as the last write, instead of the 0x0428 kick;
+# UK_3D_START_KEEP=1 keeps the 0x0428 kick before it (default off, the image unchanged).
+XFER_3D_START = None
+if os.environ.get("UK_3D_START"):
+    _r, _w = (int(x, 0) for x in os.environ["UK_3D_START"].split(":"))
+    if _r % 4 or not 0 <= _r < 0x4000 or _w not in (43, 44):
+        raise ValueError("UK_3D_START: reg:word, reg < 0x4000 4-aligned, word 43 or 44")
+    XFER_3D_START = (_r, _w)
+XFER_3D_START_KEEP = os.environ.get("UK_3D_START_KEEP") == "1"
 # k_transfer also writes command words 43 and 44 (+0xac, +0xb0; the driver's
 # probe_xfer sets them) to registers, values to test. On the SGX545 those words
 # are the shared part (syncs), no register's, and no doc names a register for

@@ -194,8 +194,10 @@
  *              PB with its free list, the TA terminate's PDS program and state task (code
  *              base 10); after the job, what the TA wrote there. -n 0 prints without a job.
  *              Keys: vdm=0 the stream is only 0xc0000000, 1 (default) the terminate first;
- *              type=6|4 its state-program word; pa0=0x2000, pa1=0x00010001 and reps=3 its
- *              DOUTAs; emit=3|2|1|0 the task's end (ta_task()); temps=n; dpm=1-3 as --rgn
+ *              type=6|4 its state-program word; pa0=0x2000 and reps=3 its DOUTAs; pa1 the
+ *              region bound, derived from nx and ny as (nx - 1) << 16 | (ny - 1) unless pa1=
+ *              gives it, so the TA's last-region mark lands on the last entry with a stream;
+ *              emit=3|2|1|0 the task's end (ta_task()); temps=n; dpm=1-3 as --rgn
  *              (3); slot=8 (0x0630); otpm=reg 9 written there and EVENT_STATUS b20 waited
  *              for; reset=1 SOFT_RESET's TA bit pulsed first; kick=0x0200 the TA start;
  *              wait=0x2000 the EVENT_STATUS bits waited for after it; vdmlo=n ORed into
@@ -219,7 +221,8 @@
  *              entries of 12 bytes, x fastest in halves of 4: word 0 2x << 16 | 2y, b12 y 4-7,
  *              b13 x 4-7, b9 outside nx x ny tiles (2, 2); inside, word 1 the offset from the
  *              request base of a stream of only 0xc0000000 at the block + 0x3800), arr=2 the
- *              same with the first (b26) and last (b31|b28) marks set as well; st=1 that
+ *              same with the first (b26) and last (b31|b28) marks set as well, though the TA
+ *              rewrites that byte of every entry from pa1 either way; st=1 that
  *              stream 0x80000002, 0xc0000000 (the working streams' first word), st=2 the
  *              working clear's stream and object as --rgn obj=1 (the object at +0x3c00); the report
  *              lists every word of the block's first 0x2000 bytes the TA changed
@@ -462,6 +465,7 @@ static uint32_t ta_type = 6, ta_a510, ta_temps, ta_dpm = 3, ta_slot = 8;
 static uint32_t ta_mark, ta_mark_addr, ta_pdsva, ta_lim, ta_tgt = 1, ta_tail, ta_mark2, ta_pre, ta_dsym;
 static uint32_t ta_tinfo = 0x2022401, ta_st3, ta_actl0, ta_actl = 0x100;
 static uint32_t ta_wk, ta_arr, ta_nx = 2, ta_ny = 2, ta_st_form;
+static int ta_pa1_set;	/* pa1= given: the bound derived from nx/ny is not used */
 /* --ta: the block's first 0x4000 bytes as written before the job, to report what the TA changed */
 static uint32_t ta_blk0[0x4000 / 4];
 #define TA_MARK_WORD 0xe1e1e1e1u
@@ -483,7 +487,7 @@ static int parse_ta(char *arg)
 		else if (!strcmp(k, "pa0"))
 			ta_pa0 = x;
 		else if (!strcmp(k, "pa1"))
-			ta_pa1 = x;
+			ta_pa1 = x, ta_pa1_set = 1;
 		else if (!strcmp(k, "reps") && x <= 4)
 			ta_reps = x;
 		else if (!strcmp(k, "kick") && !(x & 3) && x < 0x10000)
@@ -1915,6 +1919,10 @@ static void ta_build(void)
 
 	if (!s)
 		die("malloc", ENOMEM);
+	if (!ta_pa1_set)	/* the region bound follows the tile count, so the TA's last-region mark
+				 * lands on the last entry that has a stream (sgx544-a31.md, "The region
+				 * bound (pa1)"): (32-pixel columns - 1) << 16 | (32-pixel rows - 1) */
+		ta_pa1 = (ta_nx - 1) << 16 | (ta_ny - 1);
 	ta_blk = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x4000);
 	ta_st = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x1000);
 	ta_pb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, pages * 0x1000);
@@ -2095,8 +2103,9 @@ static void ta_build(void)
 		s[k - 1] = 0;
 	printf("--ta: probe_xfer_regs=%s\n", s);
 	if (ta_arr)
-		printf("--ta arr: %u x %u tiles inside, the stream at 0x%08x (offset 0x%x)\n", ta_nx, ta_ny,
-		       ta_blk.va + 0x3800, ta_blk.va + 0x3800 - base);
+		printf("--ta arr: %u x %u tiles inside, region bound (pa1) 0x%08x, the stream at 0x%08x "
+		       "(offset 0x%x)\n", ta_nx, ta_ny, ta_pa1, ta_blk.va + 0x3800,
+		       ta_blk.va + 0x3800 - base);
 	memcpy(ta_blk0, ta_blk.cpu, sizeof(ta_blk0));
 	free(s);
 }

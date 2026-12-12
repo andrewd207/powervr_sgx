@@ -226,7 +226,10 @@
  *              stream 0x80000002, 0xc0000000 (the working streams' first word), st=2 the working
  *              clear's stream and object as --rgn obj=1 (the object at +0x4800, shared); the
  *              streams run from the block + 0x3800, one 64-byte slot per inside tile, so no two
- *              tiles share one and every stream offset is on a 64-byte boundary;
+ *              tiles share one and every stream offset is on a 64-byte boundary; notA=1 the 3D
+ *              walks the host-built array with no TA pass before it (no kick, no wait; the tiling
+ *              set, the free list and the r3d hand-over still go); tp=1 fills the tail-pointer page
+ *              (0x0220) with 0x8040xxxx words as a working TA leaves it;
  *              the report lists every word of the block's first 0x2000 bytes the TA changed
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
@@ -466,7 +469,7 @@ static uint32_t ta_wait = 0x2000, ta_3d, ta_fill, ta_vdmlo, ta_reset, ta_otpm, t
 static uint32_t ta_type = 6, ta_a510, ta_temps, ta_dpm = 3, ta_slot = 8;
 static uint32_t ta_mark, ta_mark_addr, ta_pdsva, ta_lim, ta_tgt = 1, ta_tail, ta_mark2, ta_pre, ta_dsym;
 static uint32_t ta_tinfo = 0x2022401, ta_st3, ta_actl0, ta_actl = 0x100;
-static uint32_t ta_wk, ta_arr, ta_nx = 2, ta_ny = 2, ta_st_form;
+static uint32_t ta_wk, ta_arr, ta_nx = 2, ta_ny = 2, ta_st_form, ta_notA, ta_tp;
 static int ta_pa1_set;	/* pa1= given: the bound derived from nx/ny is not used */
 /* --ta: the block's first 0x5000 bytes as written before the job, to report what the TA changed */
 static uint32_t ta_blk0[0x5000 / 4];
@@ -552,6 +555,10 @@ static int parse_ta(char *arg)
 			ta_nx = x;
 		else if (!strcmp(k, "ny") && x >= 1 && x <= 8)
 			ta_ny = x;
+		else if (!strcmp(k, "notA") && x <= 1)
+			ta_notA = x;
+		else if (!strcmp(k, "tp") && x <= 1)
+			ta_tp = x;
 		else
 			return -1;
 	}
@@ -1949,6 +1956,13 @@ static void ta_build(void)
 		for (uint32_t i = 0; i < 16 * 0x400; i++)
 			((uint32_t *)ta_pb.cpu)[i] = TA_FILL_WORD;
 	}
+	if (ta_tp) {	/* tp: the tail-pointer page (0x0220) as a working TA leaves it, 0x8040xxxx
+			 * (STATE.md "Region headers and tail pointers"); overrides fill=1 there */
+		uint32_t *tp = (uint32_t *)(ta_blk.cpu + 0x1000);
+
+		for (uint32_t i = 0; i < 0x1000 / 4; i++)
+			tp[i] = 0x80400000u | i;
+	}
 
 	if (ta_arr) {	/* the working render's region array (sgx544-a31.md, "A render before the transfer") */
 		uint32_t *h = (uint32_t *)ta_blk.cpu, last = 0;
@@ -2100,8 +2114,12 @@ static void ta_build(void)
 		  "0x0240,0x358637bd,0x0244,0x358637bd,0x0248,0x3f03f,0x0250,0x88,0x0254,0xc0000000,"
 		  "0x0258,0x100000,0x0274,0x10000,0x029c,1,", base, ta_blk.va, ta_blk.va + 0x1000,
 		  vdm | ta_vdmlo);
-	k = ta_ap(s, k, "0x%04x,1,0x1012c,0x%x,0x20008,1,0x24008,1,0x20118,1,0x2012c,1,"
-		  "0x20200,32,0x20600,28,0x20700,16,", ta_kick, ta_wait);
+	if (!ta_notA)	/* notA: no TA pass before the 3D, so no kick and no wait for the TA; the
+			 * tiling set, the free list and the r3d hand-over below still go, as the 3D
+			 * needs them */
+		k = ta_ap(s, k, "0x%04x,1,0x1012c,0x%x,", ta_kick, ta_wait);
+	k = ta_ap(s, k, "0x20008,1,0x24008,1,0x20118,1,0x2012c,1,"
+		  "0x20200,32,0x20600,28,0x20700,16,");
 	if (ta_3d) {
 		a510 = ta_a510 == 0 ? ta_blk.va : ta_a510 == 1 ? ta_blk.va + 0x1000 : ta_a510;
 		k = ta_ap(s, k, "0x10200,0,0x0408,0x%x,0x050c,0x%x,0x0510,0x%x,0x051c,4,0x063c,3,"
@@ -2633,7 +2651,7 @@ int main(int argc, char **argv)
 		case 0x108:
 			ta_mode = 1;
 			if (optarg && parse_ta(optarg)) {
-				fprintf(stderr, "powervr_sgx_blit: --ta takes vdm, pa0, pa1, reps, kick, wait, r3d, fill, vdmlo, reset, otpm, emit, type, a510, temps, dpm, slot, mark, pdsva, lim, tgt, tail, mark2, pre, dsym, tinfo, st3, actl0, actl, wk\n");
+				fprintf(stderr, "powervr_sgx_blit: --ta takes vdm, pa0, pa1, reps, kick, wait, r3d, fill, vdmlo, reset, otpm, emit, type, a510, temps, dpm, slot, mark, pdsva, lim, tgt, tail, mark2, pre, dsym, tinfo, st3, actl0, actl, wk, notA, tp\n");
 				return 2;
 			}
 			break;

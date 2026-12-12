@@ -662,6 +662,11 @@ fail:
 		WRITE_ONCE(sdev->lost, true);
 		wedged = true;
 	}
+	/* The restart's reset writes the idle directory to list 0 on its own; make sure. */
+	if (!wedged && READ_ONCE(probe_list0_live)) {
+		pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
+		WRITE_ONCE(probe_list0_live, false);
+	}
 	dma_fence_end_signalling(cookie);
 	drm_dev_exit(idx);
 out:

@@ -152,10 +152,10 @@ module_param(probe_edm_info, uint, 0444);
 MODULE_PARM_DESC(probe_edm_info, "Bring-up (SGX530, edm_init): event PDS info word instead of 0x13d01 (default 0, off)");
 
 /* Bring-up probe (SGX530, SGX544): extra init writes, reg,value pairs, after the core's script. */
-static unsigned int probe_init[32];
+static unsigned int probe_init[256];
 static int probe_init_n;
 module_param_array(probe_init, uint, &probe_init_n, 0444);
-MODULE_PARM_DESC(probe_init, "Bring-up (SGX530, SGX544): reg,value pairs written after the init script, at every start (default none)");
+MODULE_PARM_DESC(probe_init, "Bring-up (SGX530, SGX544): reg,value pairs (up to 128) written after the init script, at every start (default none)");
 
 /*
  * Bring-up (SGX544, default off): registers of the stock init script's part 2

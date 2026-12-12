@@ -144,6 +144,26 @@ module_param(probe_list0_client, bool, 0644);
 MODULE_PARM_DESC(probe_list0_client, "Bring-up (SGX544): directory list 0 = the transfer's VM while it runs (default off)");
 static bool probe_list0_live;
 
+/*
+ * Bring-up, SGX544 (default none): reg,value pairs (up to 128) written just
+ * before each transfer is sent, after probe_list0_client, to replay a stock
+ * transfer's registers. Writable between jobs. The microkernel's own writes
+ * to a register (the transfer command's) come after and win.
+ */
+static unsigned int probe_xfer_regs[256];
+static int probe_xfer_regs_n;
+module_param_array(probe_xfer_regs, uint, &probe_xfer_regs_n, 0644);
+MODULE_PARM_DESC(probe_xfer_regs, "Bring-up (SGX544): reg,value pairs written before each transfer is sent (default none)");
+
+static void probe_xfer_regs_write(struct pvrsgx_device *sdev)
+{
+	int n = READ_ONCE(probe_xfer_regs_n);
+
+	for (int i = 0; i + 1 < n && i + 1 < ARRAY_SIZE(probe_xfer_regs); i += 2)
+		if (probe_xfer_regs[i] < 0x10000 && !(probe_xfer_regs[i] & 3))
+			sgx_wr(sdev, probe_xfer_regs[i], probe_xfer_regs[i + 1]);
+}
+
 static void probe_unmap(struct pvrsgx_job *job)
 {
 	struct pvrsgx_vm *vm = job->ctx->vm;
@@ -517,6 +537,8 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 			pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
 			WRITE_ONCE(probe_list0_live, true);
 		}
+		if (sdev->family->core == 544)
+			probe_xfer_regs_write(sdev);
 		pvrsgx_transfer_job_build(job, data);
 		err = pvrsgx_ccb_send(sdev, PVRSGX_KCMD_TRANSFER, data, &job->ccb_seq);
 		if (err) {

@@ -222,10 +222,11 @@
  *              b13 x 4-7, b9 outside nx x ny tiles (2, 2); inside, word 1 the offset from the
  *              request base of a stream of only 0xc0000000 at the block + 0x3800), arr=2 the
  *              same with the first (b26) and last (b31|b28) marks set as well, though the TA
- *              rewrites that byte of every entry from pa1 either way; st=1 that
- *              stream 0x80000002, 0xc0000000 (the working streams' first word), st=2 the
- *              working clear's stream and object as --rgn obj=1 (the object at +0x3c00); the report
- *              lists every word of the block's first 0x2000 bytes the TA changed
+ *              rewrites that byte of every entry from pa1 either way; st=1 each inside tile's
+ *              stream 0x80000002, 0xc0000000 (the working streams' first word), st=2 the working
+ *              clear's stream and object as --rgn obj=1 (the object at +0x3c00, shared); the
+ *              streams run from the block + 0x3800, one per inside tile, so no two tiles share one;
+ *              the report lists every word of the block's first 0x2000 bytes the TA changed
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -1394,24 +1395,28 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	put(&bgb, X.bg, b.bg, SGXTEX_BLIT_BG_WORDS);
 	if (ta_mode && ta_arr && ta_st_form) {
 		/*
-		 * --ta st=1|2: the stream the array names (block + 0x3800): the working streams' first
-		 * word 0x80000002, then with st=2 the working clear's object entry (0x4488ffff, then
-		 * 0x04000000 | its word 9's dword offset from the request base) and the object
-		 * itself at +0x3c00 as --rgn obj=1, then 0xc0000000.
+		 * --ta st=1|2: one stream per inside tile, from block + 0x3800, the stride ta_build()'s
+		 * array uses: the working streams' first word 0x80000002, then with st=2 the working
+		 * clear's object entry (0x4488ffff, then 0x04000000 | its word 9's dword offset from
+		 * the request base) and the object itself at +0x3c00 as --rgn obj=1, then 0xc0000000.
+		 * Every tile names its own stream (sgx530-host-tiling.md: one stream per tile), so the
+		 * walk does not read one tile's stream for the next.
 		 */
 		uint32_t o[20] = { b.bg[0], b.bg[1], b.bg[2], 0x3f800000, 0xff4080bf, 0x3f800000,
 				   0xff4080bf, 0x3f800000, 0xff4080bf, 0x01d00200, 0x0000f000,
 				   0x4a304a30, 0x00000042, 0x40000000, 0x40004000, 0x3f800000,
 				   0x48004000, 0x3f800000, 0x40004800, 0x3f800000 };
 		uint32_t base = X.bg & 0xfff00000u, off = (ta_blk.va + 0x3c00 + 9 * 4 - base) / 4;
-		uint32_t st[4] = { 0x80000002, 0xc0000000 }, n = 2;
+		uint32_t st[4] = { 0x80000002, 0xc0000000 }, n = 2, nt = ta_nx * ta_ny, t;
 
 		if (ta_st_form == 2) {
 			put(&ta_blk, ta_blk.va + 0x3c00, o, 20);
 			st[1] = 0x4488ffff, st[2] = 0x04000000 | off, st[3] = 0xc0000000, n = 4;
 		}
-		put(&ta_blk, ta_blk.va + 0x3800, st, n);
-		printf("--ta st=%u: stream at 0x%08x:", ta_st_form, ta_blk.va + 0x3800);
+		for (t = 0; t < nt && t < 64; t++)
+			put(&ta_blk, ta_blk.va + 0x3800 + t * n * 4, st, n);
+		printf("--ta st=%u: %u streams from 0x%08x, %u words apart:", ta_st_form, nt,
+		       ta_blk.va + 0x3800, n);
 		print_words(st, n);
 	}
 	if (rgn_mode && rgn_obj) {
@@ -1946,6 +1951,7 @@ static void ta_build(void)
 	if (ta_arr) {	/* the working render's region array (sgx544-a31.md, "A render before the transfer") */
 		uint32_t *h = (uint32_t *)ta_blk.cpu, last = 0;
 		uint32_t soff = ta_blk.va + 0x3800 - base;
+		uint32_t stride = ta_st_form ? (ta_st_form == 2 ? 4 : 2) * 4 : 0;
 
 		memset(h, 0, 64 * 12);
 		for (uint32_t i = 0; i < 64; i++) {
@@ -1955,7 +1961,9 @@ static void ta_build(void)
 			if (x >= ta_nx || y >= ta_ny) {
 				e[0] |= 0x200;
 			} else {
-				e[1] = soff;
+				e[1] = soff;	/* every inside tile its own stream, as the SGX530's and
+						 * the stock render's are (sgx530-host-tiling.md) */
+				soff += stride;
 				last = i;
 			}
 		}
@@ -2103,9 +2111,9 @@ static void ta_build(void)
 		s[k - 1] = 0;
 	printf("--ta: probe_xfer_regs=%s\n", s);
 	if (ta_arr)
-		printf("--ta arr: %u x %u tiles inside, region bound (pa1) 0x%08x, the stream at 0x%08x "
-		       "(offset 0x%x)\n", ta_nx, ta_ny, ta_pa1, ta_blk.va + 0x3800,
-		       ta_blk.va + 0x3800 - base);
+		printf("--ta arr: %u x %u tiles inside, region bound (pa1) 0x%08x, the first of %u "
+		       "streams at 0x%08x (offset 0x%x)\n", ta_nx, ta_ny, ta_pa1, ta_nx * ta_ny,
+		       ta_blk.va + 0x3800, ta_blk.va + 0x3800 - base);
 	memcpy(ta_blk0, ta_blk.cpu, sizeof(ta_blk0));
 	free(s);
 }

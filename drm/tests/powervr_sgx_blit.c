@@ -453,6 +453,7 @@ static struct {
 	int sh;				/* path C: in0 shifted first (> 0 left, < 0 right) */
 	uint32_t cin;			/* path C: the input it masks (0: in0) */
 	int seq, emit2;			/* the order the tasks ran in; an emit without end first */
+	int ain0;			/* path A builds word 1 from in<cin> as C does */
 } pe3c = {
 	.cc = { 3, 4 }, .inv = { 1, 1 }, .m = 0xffffffffu, .w2c = 0x100, .count = 1, .temps = 8,
 	.r4 = { 0, 1, 0 }, .emit = 7, .probe_s1 = -1, .probe_s2 = -1,
@@ -773,7 +774,8 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
  *           or ds0[0x31], ds0[0x31], ds1[2]         | word 6 (c)
  *           doutu ds0[0x30], ds0[0x31], src2 row 0 sel 2    C: word 2 is A.w2 (word 3)
  *           halt
- *   (c2=1: C is doutu row 2 lo, row 2 hi, src2 row 0 sel 2: words 8, 9 (w2c as word 1), 3;
+ *   (ain0=1: A builds its word 1 as C does, from its own word 0, m and c, before its doutu;
+ *   c2=1: C is doutu row 2 lo, row 2 hi, src2 row 0 sel 2: words 8, 9 (w2c as word 1), 3;
  *   s1=f / s2=f: A's word 0 from one OR into ds0[0x30], with ds1[0] or ds0[1])
  * Branch targets count from the first code word (C). hi= has no effect any more.
  */
@@ -816,14 +818,19 @@ static void pe3_program(void)
 		}
 	}
 	k = n - 12;
-	alen = pe3c.probe_s1 >= 0 || pe3c.probe_s2 >= 0 ? 4 : 2;
+	alen = pe3c.ain0 ? 5 : pe3c.probe_s1 >= 0 || pe3c.probe_s2 >= 0 ? 4 : 2;
 	lb = k + 2 + alen + pe3c.tb;
 	lc = lb + 2;
 	m[n++] = pe3c.force == 'b' ? PE_ALWAYS(lb) : pe3c.force ? PE_NEVER(lb) :
 		 PE_BRA(pe3c.cc[0], pe3c.inv[0], lb);
 	m[n++] = pe3c.force == 'c' ? PE_ALWAYS(lc) : pe3c.force ? PE_NEVER(lc) :
 		 PE_BRA(pe3c.cc[1], pe3c.inv[1], lc);
-	if (alen == 4) {	/* s1=/s2=: A's word 0 is that operand ORed with ds1[0] or ds0[1] */
+	if (pe3c.ain0) {	/* ain0: A as the stock's fall-through, word 1 (in<cin> & m) | c */
+		m[n++] = PE_ALU(0xc, 0, 2 * 0, 3, 0x30);	/* or ds0[0x30], ds0[0], ds1[3]: word 0 | word 7 */
+		m[n++] = PE_ALU(0xc, 1, 2 * (0x40 + pe3c.cin), 4, 0x31);	/* and ds0[0x31], in<cin>, ds1[4] */
+		m[n++] = PE_ALU(0xc, 0, 2 * 0x31, 2, 0x31);	/* or ds0[0x31], ds0[0x31], ds1[2] */
+		m[n++] = PE_MOVS(0x18, 0, 0, 1, 2, 0, PE_DOUTU);	/* ds0[0x30], ds0[0x31], word 3 */
+	} else if (alen == 4) {	/* s1=/s2=: A's word 0 is that operand ORed with ds1[0] or ds0[1] */
 		m[n++] = pe3c.probe_s1 >= 0 ? PE_ALU(0xc, 0, pe3c.probe_s1 & 0xff, 0, 0x30) :
 			 PE_ALU(0xc, 0, 2 * 1, pe3c.probe_s2 & 0x7f, 0x30);
 		m[n++] = PE_ALU(0xc, 0, 2 * 1, 2 * 0, 0x31);	/* or ds0[0x31], ds0[1], ds1[0] */
@@ -1656,6 +1663,8 @@ static int parse_pe3(char *arg)
 			pe3c.emit = x & 7;
 		else if (!strcmp(t, "seq"))
 			pe3c.seq = !!x;
+		else if (!strcmp(t, "ain0"))
+			pe3c.ain0 = !!x;
 		else if (!strcmp(t, "emit2"))
 			pe3c.emit2 = !!x;
 		else if (!strcmp(t, "cin"))
@@ -1804,7 +1813,7 @@ int main(int argc, char **argv)
 			if (optarg && parse_pe3(optarg)) {
 				fprintf(stderr, "powervr_sgx_blit: --pe3 takes force=a|b|c, cc0, cc1, inv0, inv1, tb, "
 						"w1a, w2a, w1b, w2b (each =task too), m, c (or c=task), w2c, douta, c2, s1, s2, fill, count, temps, "
-						"r4a, r4b, r4c, r<i><t>, emit, dump, shl, shr, lo, hi\n");
+						"r4a, r4b, r4c, r<i><t>, emit, emit2, seq, ain0, dump, shl, shr, lo, hi\n");
 				return 2;
 			}
 			break;

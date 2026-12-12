@@ -904,6 +904,8 @@ void pvrsgx_bif_fault_log(struct pvrsgx_device *sdev, u32 client_pd)
 		fault, fault & cr->bif_fault_addr, fault & 0xf, (fault >> 4) & 0x1f,
 		cr->bif_bank0 ? sgx_rd(sdev, cr->bif_bank0) : 0,
 		cr->bif_bank_set ? sgx_rd(sdev, cr->bif_bank_set) : 0);
+	if (client_pd)
+		drm_err(&sdev->base, "BIF: the job's directory is 0x%08x\n", client_pd);
 	for (u32 i = 0; i < sdev->family->num_dir_lists; i++) {
 		u32 v = sgx_rd(sdev, sgx_cr_bif_dir_list_base(i));
 		const char *what = "";

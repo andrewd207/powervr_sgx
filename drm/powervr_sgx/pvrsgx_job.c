@@ -144,6 +144,12 @@ static bool probe_list0_client;
 module_param(probe_list0_client, bool, 0644);
 MODULE_PARM_DESC(probe_list0_client, "Bring-up (SGX544): directory list 0 = the transfer's VM while it runs (default off)");
 static bool probe_list0_live;
+/*
+ * Set while run_job has written list 0 for a transfer that isn't on the active list
+ * yet (probe_xfer_regs may run a whole TA pass there): the done path then leaves list 0
+ * alone, so a job retiring meanwhile can't put the idle directory back under it.
+ */
+static bool probe_list0_hold;
 
 /*
  * Bring-up, SGX544 (default 0, off): while a transfer runs, directory list n
@@ -180,10 +186,11 @@ static unsigned int probe_list_3d_live;
 static unsigned int probe_xfer_regs[256];
 static int probe_xfer_regs_n;
 module_param_array(probe_xfer_regs, uint, &probe_xfer_regs_n, 0644);
-MODULE_PARM_DESC(probe_xfer_regs, "Bring-up (SGX544): reg,value pairs written before each transfer is sent; 0x10118,m / 0x1012c,m wait for bits m in EVENT_STATUS2 / EVENT_STATUS and clear them; 0x10200,b the 3D free list from the TA's; 0x2RRRR,n log n registers (default none)");
+MODULE_PARM_DESC(probe_xfer_regs, "Bring-up (SGX544): reg,value pairs written before each transfer is sent; 0x10118,m / 0x1012c,m wait for bits m in EVENT_STATUS2 / EVENT_STATUS and clear them; 0x10200,b the 3D free list from the TA's; 0x10300,0 list 0 = the job's directory again, invalidated; 0x2RRRR,n log n registers (default none)");
 
 #define PROBE_WAIT		0x10000
 #define PROBE_HANDOVER		0x10200
+#define PROBE_LIST0		0x10300
 #define PROBE_LOG		0x20000
 
 static void probe_xfer_regs_log(struct pvrsgx_device *sdev, u32 reg, u32 n)
@@ -232,7 +239,7 @@ static void probe_xfer_regs_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask)
 	sgx_wr(sdev, clr, st & mask);
 }
 
-static void probe_xfer_regs_write(struct pvrsgx_device *sdev)
+static void probe_xfer_regs_write(struct pvrsgx_device *sdev, u32 job_pd)
 {
 	int n = READ_ONCE(probe_xfer_regs_n);
 
@@ -245,6 +252,10 @@ static void probe_xfer_regs_write(struct pvrsgx_device *sdev)
 		else if (reg == PROBE_HANDOVER) {
 			probe_xfer_regs_handover(sdev, v);
 			probe_xfer_regs_wait(sdev, SGX_CR_EVENT_STATUS2, 2);
+		} else if (reg == PROBE_LIST0) {
+			pvrsgx_probe_list0(sdev, job_pd);
+			drm_warn(&sdev->base, "probe: directory list 0 = 0x%08x (the job's VM), invalidated\n",
+				 job_pd);
 		} else if ((reg & ~0xffffu) == PROBE_LOG && !(reg & 3))
 			probe_xfer_regs_log(sdev, reg & 0xffff, v);
 		else if (reg < 0x10000 && !(reg & 3))
@@ -465,7 +476,8 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 	}
 	more = !list_empty(&sdev->active);
 	spin_unlock_irqrestore(&sdev->fence_lock, flags);
-	if (!more && READ_ONCE(probe_list0_live) && READ_ONCE(sdev->powered)) {
+	if (!more && READ_ONCE(probe_list0_live) && !READ_ONCE(probe_list0_hold) &&
+	    READ_ONCE(sdev->powered)) {
 		pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
 		WRITE_ONCE(probe_list0_live, false);
 	}
@@ -626,6 +638,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 		mutex_unlock(&sdev->kobj_lock);
 		sgx530_use_reset(sdev);
 		if (READ_ONCE(probe_list0_client) && sdev->family->core == 544) {
+			WRITE_ONCE(probe_list0_hold, true);
 			pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
 			WRITE_ONCE(probe_list0_live, true);
 		}
@@ -637,7 +650,12 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 			WRITE_ONCE(probe_list_3d_live, l3 & 0xf);
 		}
 		if (sdev->family->core == 544)
-			probe_xfer_regs_write(sdev);
+			probe_xfer_regs_write(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+		/* Again after the register writes: a retiring job may have put idle back. */
+		if (READ_ONCE(probe_list0_hold)) {
+			pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+			WRITE_ONCE(probe_list0_live, true);
+		}
 		pvrsgx_transfer_job_build(job, data);
 		err = pvrsgx_ccb_send(sdev, PVRSGX_KCMD_TRANSFER, data, &job->ccb_seq);
 		if (err) {
@@ -663,6 +681,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	list_add_tail(&job->node, &sdev->active);
 	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+	WRITE_ONCE(probe_list0_hold, false);
 	if (err) {
 		/*
 		 * Part of the render is on the GPU and the rest never will be: it
@@ -680,6 +699,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	return fence;
 
 fail_exit:
+	WRITE_ONCE(probe_list0_hold, false);
 	drm_dev_exit(idx);
 fail:
 	cookie = dma_fence_begin_signalling();

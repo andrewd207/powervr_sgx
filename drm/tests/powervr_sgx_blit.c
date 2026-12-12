@@ -167,7 +167,11 @@
  *              of their own allocated last; prints the driver's probe_xfer for the render.
  *              Keys: n=v headers (32), w1=v word 1 of each, last=v ORed into the last
  *              header's word 0, term=1 word 1 of each = a stream of only 0xc0000000 (at
- *              +0x800 of the page, as an offset from the 3D request base)
+ *              +0x800 of the page, as an offset from the 3D request base); arr=1 the stock
+ *              render's array instead (0x050c): 64 entries, x (bits 16-19, 2x) 0-3 then 4-7
+ *              in halves of 32, y (bits 1-3, 2y) 0-7, b12 for y 4-7, b13 for the second half,
+ *              b9 outside nx x ny tiles (2 x 2: 32-pixel tiles), w1 the stream (or w1=) for
+ *              those inside, b26 on the first entry and last= (0x90000000) on the last inside
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -356,7 +360,7 @@ static uint32_t eot_w0_or;
 static struct buf peblk;
 /* --rgn (bring-up, SGX544): the stock clear render's region headers */
 static int rgn_mode;
-static uint32_t rgn_n = 32, rgn_w1, rgn_last, rgn_term;
+static uint32_t rgn_n = 32, rgn_w1, rgn_last, rgn_term, rgn_arr, rgn_nx = 2, rgn_ny = 2;
 static struct buf rgnb;
 
 static int parse_rgn(char *arg)
@@ -377,6 +381,12 @@ static int parse_rgn(char *arg)
 			rgn_last = x;
 		else if (!strcmp(k, "term"))
 			rgn_term = x;
+		else if (!strcmp(k, "arr"))
+			rgn_arr = x;
+		else if (!strcmp(k, "nx") && x && x <= 8)
+			rgn_nx = x;
+		else if (!strcmp(k, "ny") && x && x <= 8)
+			rgn_ny = x;
 		else
 			return -1;
 	}
@@ -2271,12 +2281,39 @@ int main(int argc, char **argv)
 		}
 		h[3 * (rgn_n - 1)] |= rgn_last;
 		h[0x800 / 4] = 0xc0000000;	/* a stream of only its terminator */
+		if (rgn_arr) {	/* the stock render's array at 0x050c: 8x8 entries, x fastest in halves */
+			uint32_t last = 0;
+
+			memset(h, 0, 0x800);
+			for (uint32_t i = 0; i < 64; i++) {
+				uint32_t xh = i >> 5, j = i & 31, x = (j & 3) + 4 * xh, y = j >> 2;
+				uint32_t *e = h + 3 * i;
+
+				e[0] = 2 * x << 16 | 2 * y | (y >= 4) << 12 | xh << 13;
+				if (x >= rgn_nx || y >= rgn_ny)
+					e[0] |= 0x200;
+				else {
+					e[1] = rgn_w1 ? rgn_w1 : rgnb.va + 0x800 - (X.bg & 0xfff00000);
+					last = i;
+				}
+			}
+			h[0] |= 0x04000000;		/* the first entry (O) */
+			h[3 * last] |= rgn_last ? rgn_last : 0x90000000;	/* the last with content (O) */
+		}
 		if (rgn_term)		/* word 1: that stream, from the 3D request base */
 			for (uint32_t i = 0; i < rgn_n; i++)
 				h[3 * i + 1] = rgnb.va + 0x800 - (X.bg & 0xfff00000);
 		put(&rgnb, rgnb.va, h, 0x1000 / 4);
-		printf("--rgn: %u region headers at 0x%08x; the render: probe_xfer=11,0x4000,7,0,"
-		       "1,0x300,3,0,4,0x%x,5,0xf0000,12,0,13,0\n", rgn_n, rgnb.va, rgnb.va);
+		if (rgn_arr)
+			printf("--rgn arr: 64 entries at 0x%08x (0x050c), the second half at 0x%08x "
+			       "(0x0408), stream +0x800; the render: probe_xfer=11,0x4000,7,0,1,0x300,3,0,"
+			       "4,0x%x,5,0xf0000,12,0,13,0 probe_xfer_regs=0x050c,0x%x,0x063c,3,0x048c,1,"
+			       "0x0490,1,0x04cc,0x188,0x04dc,0x400,0x0520,0x1004004,0x0524,0x1004004,"
+			       "0x0528,0x10 (0x063c with the dropconst image)\n", rgnb.va, rgnb.va + 32 * 12,
+			       rgnb.va + 32 * 12, rgnb.va);
+		else
+			printf("--rgn: %u region headers at 0x%08x; the render: probe_xfer=11,0x4000,7,0,"
+			       "1,0x300,3,0,4,0x%x,5,0xf0000,12,0,13,0\n", rgn_n, rgnb.va, rgnb.va);
 	}
 	for (uint32_t y = 0; y < 64; y++)
 		for (uint32_t x = 0; x < 64; x++)

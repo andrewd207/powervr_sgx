@@ -180,7 +180,9 @@
  *              allocated after the headers; the printed probe_xfer_regs loads the TA and
  *              3D free lists (1), then also points 0x062c at the state page with 0x0630 8
  *              (2), then also clears the DPM state and control (3)
- *   --pds2     (SGX544, to test) PDS data in 2-dword rows (row r: DS0 words 4r, 4r+1, DS1
+ *   --pds8     (SGX544) the old 8-word PDS data blocks; --dsel-old the old DOUTU selects
+ *              in --pe3's and --ta's programs (word 1 from bits 9-10, not 5-6)
+ *   --pds2     (SGX544, the default) PDS data in 2-dword rows (row r: DS0 words 4r, 4r+1, DS1
  *              4r+2, 4r+3), the working TA programs' layout, for every program built
  *   --ta[=k=v,...]   (SGX544, to test) a TA pass the host runs before the job through the
  *              driver's probe_xfer_regs, printed (sgx544-a31.md, "A TA pass"): region headers
@@ -446,8 +448,8 @@ static int parse_rgn(char *arg)
  * (sgx544-a31.md, "A TA pass"). Keys as parse_ta() below.
  */
 static int ta_mode;
-/* --pds2 (SGX544, to test): PDS data in 2-dword rows (the working TA programs' layout), not 8-word blocks */
-static int pds2_mode;
+/* SGX544: PDS data in 2-dword rows (the working programs' layout); --pds8 the old 8-word blocks */
+static int pds2_mode = 1;
 static uint32_t ta_vdm = 1, ta_pa0 = 0x2000, ta_pa1 = 0x00010001, ta_reps = 3, ta_kick = 0x0200;
 static uint32_t ta_wait = 0x2000, ta_3d, ta_fill, ta_vdmlo, ta_reset, ta_otpm, ta_emit = 3;
 static uint32_t ta_type = 6, ta_a510, ta_temps, ta_dpm = 3, ta_slot = 8;
@@ -959,6 +961,13 @@ static uint32_t put_pds(struct buf *b, uint32_t va, const uint32_t *w, uint32_t 
 #define PE_NEVER(t) PE_BRA(7, 1, t)	/* b23 inverts: never taken (sgx544-a31.md) */
 #define PE_ALWAYS(t) PE_BRA(7, 0, t)
 #define PE_DOUTU 5
+/*
+ * A DOUTU of src1 row r with the third word's select s2 (bits 7-8). Word 1 comes from the
+ * select in bits 5-6: 1 (src1's high word) in the working programs' DOUTUs, where our older
+ * form had 0 there and 1 in bits 9-10 (sgx544-a31.md, P2). --dsel-old builds the older form.
+ */
+static int dsel_old;
+#define PE_DOUTU_W(r, s2) (dsel_old ? PE_MOVS(r, 0, 0, 1, s2, 0, PE_DOUTU) : PE_MOVS(r, 0, 0, 0, s2, 1, PE_DOUTU))
 #define PE_DOUTA 6
 #define PDS_HALT_WORD 0xaf000000u
 
@@ -1039,20 +1048,20 @@ static void pe3_program(void)
 		m[n++] = PE_ALU(0xc, 0, 2 * 0, 3, 0x30);	/* or ds0[0x30], ds0[0], ds1[3]: word 0 | word 7 */
 		m[n++] = PE_ALU(0xc, 1, 2 * (0x40 + pe3c.cin), 4, 0x31);	/* and ds0[0x31], in<cin>, ds1[4] */
 		m[n++] = PE_ALU(0xc, 0, 2 * 0x31, 2, 0x31);	/* or ds0[0x31], ds0[0x31], ds1[2] */
-		m[n++] = PE_MOVS(0x18, 0, 0, 1, 2, 0, PE_DOUTU);	/* ds0[0x30], ds0[0x31], word 3 */
+		m[n++] = PE_DOUTU_W(0x18, 2);	/* ds0[0x30], ds0[0x31], word 3 */
 	} else if (alen == 4) {	/* s1=/s2=: A's word 0 is that operand ORed with ds1[0] or ds0[1] */
 		m[n++] = pe3c.probe_s1 >= 0 ? PE_ALU(0xc, 0, pe3c.probe_s1 & 0xff, 0, 0x30) :
 			 PE_ALU(0xc, 0, 2 * 1, pe3c.probe_s2 & 0x7f, 0x30);
 		m[n++] = PE_ALU(0xc, 0, 2 * 1, 2 * 0, 0x31);	/* or ds0[0x31], ds0[1], ds1[0] */
-		m[n++] = PE_MOVS(0x18, 0, 0, 1, 2, 0, PE_DOUTU);
+		m[n++] = PE_DOUTU_W(0x18, 2);
 	} else {
-		m[n++] = PE_MOVS(0, 0, 0, 1, 2, 0, PE_DOUTU);
+		m[n++] = PE_DOUTU_W(0, 2);
 	}
 	m[n++] = PDS_HALT_WORD;
-	m[n++] = PE_MOVS(1, 0, 0, 1, 3, 0, PE_DOUTU);
+	m[n++] = PE_DOUTU_W(1, 3);
 	m[n++] = PDS_HALT_WORD;
 	if (pe3c.c2) {		/* C straight from the data: words 8, 9, 3 */
-		m[n++] = PE_MOVS(2, 0, 0, 1, 2, 0, PE_DOUTU);
+		m[n++] = PE_DOUTU_W(2, 2);
 	} else {
 		m[n++] = PE_ALU(0xc, 0, 2 * 4, 3, 0x30);	/* or ds0[0x30], ds0[4], ds1[3]: word 8 | word 7 */
 		if (pe3c.sh) {	/* shl|shr ds0[0x31], in0, #n (PDS.md, opcode f); and ds0[0x31], ds0[0x31], ds1[4] */
@@ -1063,7 +1072,7 @@ static void pe3_program(void)
 			m[n++] = PE_ALU(0xc, 1, 2 * (0x40 + pe3c.cin), 4, 0x31);	/* and ds0[0x31], in<cin>, ds1[4] */
 		}
 		m[n++] = PE_ALU(0xc, 0, 2 * 0x31, 2, 0x31);	/* or ds0[0x31], ds0[0x31], ds1[2]: | word 6 */
-		m[n++] = PE_MOVS(0x18, 0, 0, 1, 2, 0, PE_DOUTU);	/* ds0[0x30], ds0[0x31], word 3 */
+		m[n++] = PE_DOUTU_W(0x18, 2);	/* ds0[0x30], ds0[0x31], word 3 */
 	}
 	m[n++] = PDS_HALT_WORD;
 out:
@@ -1105,7 +1114,7 @@ static void eot_place(void)
 		m[12] = PE_ALU(0xc, 0, 0, 0, 0x30);		/* or  ds0[0x30], ds0[0], ds1[0] (word 2) */
 		m[13] = PE_ALU(0xc, 1, 2 * 0x40, 2, 0x31);	/* and ds0[0x31], in0, ds1[2] (word 6) */
 		m[14] = PE_ALU(0xc, 0, 2 * 0x31, 3, 0x31);	/* or  ds0[0x31], ds0[0x31], ds1[3] (word 7) */
-		m[15] = PE_MOVS(0x18, 0, 0, 1, 2, 0, PE_DOUTU);	/* ds0[0x30], ds0[0x31], word 3 */
+		m[15] = PE_DOUTU_W(0x18, 2);	/* ds0[0x30], ds0[0x31], word 3 */
 		m[16] = 0xaf000000;	/* HALT */
 		put(event_at_0 ? &evb : &pdsc, X.pds_event, m, 17);
 		if (verbose) {
@@ -1121,12 +1130,12 @@ static void eot_place(void)
 		if (ev_temps_set)	/* -i: the task's temporaries */
 			ev[0] = (ev[0] & 0x00ffffff) | ev_temps << 24;
 		ev[1] = event_w1;
-		ev[4 * SGXTEX_EVENT_ROWS] = 0x07000305;
+		ev[4 * SGXTEX_EVENT_ROWS] = sgxtex_doutu_movs(0);
 		ev[4 * SGXTEX_EVENT_ROWS + 1] = 0xaf000000;
 		if (cand & CAND_ROWS3) {	/* -b rows3, to test: 12 data words (word 8, ds1[0], 0), code at +0x30 */
 			uint32_t m[14] = { ev[0], ev[1] };
 
-			m[12] = 0x07000305;
+			m[12] = sgxtex_doutu_movs(0);
 			m[13] = 0xaf000000;
 			put(event_at_0 ? &evb : &pdsc, X.pds_event, m, 14);
 			return;
@@ -1207,7 +1216,7 @@ static void primary(const struct sgxtex_blit *b, const struct sgxtex_surface *ds
 		m[7] = X.bg & 0xfff00000u;		/* the 3D request base (transfer word 6) */
 		m[8] = 0x000e0e00;
 		m[9] = 0xcc03f03f;
-		m[12] = 0x07000305;			/* DOUTU; HALT */
+		m[12] = sgxtex_doutu_movs(0);		/* DOUTU; HALT */
 		m[13] = 0xaf000000;
 		n = 14;
 	} else {
@@ -1361,7 +1370,7 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 			op[0] |= obj_w0_or;
 			op[3] = obj_iter;
 			op[12 + !obj_iter_first] = 0x070418a2;
-			op[12 + obj_iter_first] = 0x07000305;
+			op[12 + obj_iter_first] = sgxtex_doutu_movs(0);
 			op[14] = 0xaf000000;
 		}
 		put_pds(&pdsp, X.pds_primary + 0x200, op, 3, 4);
@@ -1954,7 +1963,7 @@ static void ta_build(void)
 	d[c + n++] = PE_MOVS(1, ta_dsym ? 1 : 0, 0, 1, 0, 0, PE_DOUTA);
 	for (uint32_t i = 0; i < ta_reps; i++)
 		d[c + n++] = PE_MOVS(2, ta_dsym ? 2 : 0, 0, 1, 0, 0, PE_DOUTA);
-	d[c + n++] = PE_MOVS(0, 0, 0, 1, 2, 0, PE_DOUTU);
+	d[c + n++] = PE_DOUTU_W(0, 2);
 	d[c + n++] = PDS_HALT_WORD;
 	ta_pds = bo(DRM_POWERVR_SGX_HEAP_PDS_VERTEX, 0x1000);
 	rows = put_pds(&ta_pds, ta_pds.va, d, 3, n);
@@ -1963,7 +1972,7 @@ static void ta_build(void)
 		uint32_t e[16] = { 0 }, off = use_off + 0x200;
 
 		e[0] = (10 + (off >> 23)) | ((off & 0x7fffff) >> 3) << 4;
-		e[4] = PE_MOVS(0, 0, 0, 1, 2, 0, PE_DOUTU);
+		e[4] = PE_DOUTU_W(0, 2);
 		e[5] = PDS_HALT_WORD;
 		pre_rows = put_pds(&ta_pds, ta_pds.va + 0x100, e, 1, 2);
 	}
@@ -2429,6 +2438,8 @@ int main(int argc, char **argv)
 		{ "rgn", optional_argument, NULL, 0x107 },
 		{ "ta", optional_argument, NULL, 0x108 },
 		{ "pds2", no_argument, NULL, 0x109 },
+		{ "pds8", no_argument, NULL, 0x10a },
+		{ "dsel-old", no_argument, NULL, 0x10b },
 		{ 0 },
 	};
 
@@ -2489,6 +2500,8 @@ int main(int argc, char **argv)
 			break;
 		case 0x102: pix_mode = optarg ? (int)strtoul(optarg, NULL, 0) & 63 : 0; break;
 		case 0x109: pds2_mode = 1; break;
+		case 0x10a: pds2_mode = 0; break;
+		case 0x10b: dsel_old = 1; break;
 		case 'v': verbose = 1; break;
 		case 'T': src_heap = DRM_POWERVR_SGX_HEAP_TEXTURE; break;
 		case 'n': rounds = (unsigned)strtoul(optarg, NULL, 0); break;

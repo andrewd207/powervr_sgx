@@ -30,6 +30,16 @@ static uint32_t ds_word(uint32_t reg)
 	return (k >> 3) * 16 + ds1 * 8 + (k & 7);
 }
 
+/*
+ * A DOUTU of data row r (words 0 and 1 of the row, word 2 from src2 row 0). The USSE2 core
+ * (SGX544) takes the working programs' form, src2 row 0 and selects (0, 0, 3, 1); with the
+ * older (0, 1, 2, 0) its PBE never answers a tile (docs/porting/cores/sgx544-a31.md, P2).
+ */
+uint32_t sgxtex_doutu_movs(uint32_t row)
+{
+	return (core.usse2 ? 0x070001a5u : 0x07000305u) | row << 18;
+}
+
 uint32_t sgxtex_pds_rows(uint32_t rows)
 {
 	return rows ? ds_word(0x40 + rows * 2 - 1) / 4 + 1 : 0;
@@ -303,6 +313,7 @@ void sgxtex_blit_pixel_program(uint32_t *p, const struct sgxtex_blit_ctx *x, uin
 	p[8] = sgxtex_t0_stride(src_pitch);
 	p[9] = sgxtex_t1(SGXTEX_FMT_BGRA8888, SGXTEX_LAYOUT_STRIDED, w, h);
 	memcpy(p + 12, code, sizeof code);
+	p[12] = sgxtex_doutu_movs(0);
 }
 
 /* ---- general blits ---- */
@@ -351,6 +362,7 @@ void sgxtex_clear_pixel_program(uint32_t *p, uint32_t use_addr)
 	p[0] = sgxtex_doutu(use_addr, 0);
 	p[1] = 0x00000004;	/* an untextured pixel task */
 	memcpy(p + 12, code, sizeof code);	/* after 3 rows, as the textured program's */
+	p[12] = sgxtex_doutu_movs(0);
 }
 
 static void pixel_program_tex(uint32_t *p, const struct sgxtex_blit_ctx *x, const uint32_t tex[4])
@@ -366,6 +378,7 @@ static void pixel_program_tex(uint32_t *p, const struct sgxtex_blit_ctx *x, cons
 	p[8] = tex[0];
 	p[9] = tex[1];
 	memcpy(p + 12, code, sizeof code);
+	p[12] = sgxtex_doutu_movs(0);
 	if (core.sgx530) {
 		/*
 		 * The SGX535's primary program (img-sgx, L): DOUTU ds0[0], ds0[1], ds1[0];
@@ -497,7 +510,7 @@ void sgxtex_xctx_secondary(uint32_t *p, uint32_t nop_use)
 	memset(p, 0, SGXTEX_SECONDARY_WORDS * 4);
 	p[0] = sgxtex_doutu(nop_use, 0);
 	p[1] = 0x00000004;
-	p[4] = 0x07000305;	/* DOUTU ds0[0..1] */
+	p[4] = sgxtex_doutu_movs(0);	/* DOUTU ds0[0..1] */
 	p[5] = 0xaf000000;	/* HALT */
 }
 

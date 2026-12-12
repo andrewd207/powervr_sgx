@@ -240,6 +240,7 @@ extern const uint32_t sgxtex_nop_shader[4];	/* phas.i #0, #0; nop [end] */
 extern const uint32_t sgxtex_emit_shader[6];	/* phas.i #0, #0; limm r0, #0; emit.t0 r0, #0, r0 [end] */
 
 /* DOUTU word 0 for a pixel-shader-heap program (PDS.md): temporaries in fours at b24 */
+uint32_t sgxtex_doutu_movs(uint32_t row);
 uint32_t sgxtex_doutu(uint32_t use_addr, uint32_t temps);
 
 /* ---- another core ---- */

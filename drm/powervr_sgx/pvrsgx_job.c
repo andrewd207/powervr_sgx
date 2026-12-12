@@ -21,6 +21,7 @@
 
 #include <linux/capability.h>
 #include <linux/delay.h>
+#include <linux/iopoll.h>
 #include <linux/dma-fence-chain.h>
 #include <linux/dma-resv.h>
 #include <linux/ktime.h>
@@ -162,19 +163,46 @@ static unsigned int probe_list_3d_live;
  * before each transfer is sent, after probe_list0_client, to replay a stock
  * transfer's registers. Writable between jobs. The microkernel's own writes
  * to a register (the transfer command's) come after and win.
+ *
+ * Two pseudo-registers wait, for a load sequence (the DPM's free-list and
+ * state loads, sgx544-a31.md "DPM set-up"): 0x10118,m waits up to 10 ms for
+ * every bit of m in EVENT_STATUS2 and then clears them through
+ * EVENT_HOST_CLEAR2; 0x1012c,m the same with EVENT_STATUS and
+ * EVENT_HOST_CLEAR. Each logs what it read.
  */
 static unsigned int probe_xfer_regs[256];
 static int probe_xfer_regs_n;
 module_param_array(probe_xfer_regs, uint, &probe_xfer_regs_n, 0644);
-MODULE_PARM_DESC(probe_xfer_regs, "Bring-up (SGX544): reg,value pairs written before each transfer is sent (default none)");
+MODULE_PARM_DESC(probe_xfer_regs, "Bring-up (SGX544): reg,value pairs written before each transfer is sent; 0x10118,m / 0x1012c,m wait for bits m in EVENT_STATUS2 / EVENT_STATUS and clear them (default none)");
+
+#define PROBE_WAIT		0x10000
+
+static void probe_xfer_regs_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask)
+{
+	u32 clr = reg == SGX_CR_EVENT_STATUS2 ? SGX_CR_EVENT_HOST_CLEAR2 : SGX_CR_EVENT_HOST_CLEAR;
+	u32 st;
+	int err;
+
+	err = read_poll_timeout_atomic(sgx_rd, st, (st & mask) == mask, 1, 10000, false,
+				       sdev, reg);
+	drm_warn(&sdev->base, "probe: wait 0x%04x & 0x%08x: 0x%08x%s\n", reg, mask, st,
+		 err ? " (timed out)" : "");
+	sgx_wr(sdev, clr, st & mask);
+}
 
 static void probe_xfer_regs_write(struct pvrsgx_device *sdev)
 {
 	int n = READ_ONCE(probe_xfer_regs_n);
 
-	for (int i = 0; i + 1 < n && i + 1 < ARRAY_SIZE(probe_xfer_regs); i += 2)
-		if (probe_xfer_regs[i] < 0x10000 && !(probe_xfer_regs[i] & 3))
-			sgx_wr(sdev, probe_xfer_regs[i], probe_xfer_regs[i + 1]);
+	for (int i = 0; i + 1 < n && i + 1 < ARRAY_SIZE(probe_xfer_regs); i += 2) {
+		u32 reg = probe_xfer_regs[i], v = probe_xfer_regs[i + 1];
+
+		if (reg == (PROBE_WAIT | SGX_CR_EVENT_STATUS2) ||
+		    reg == (PROBE_WAIT | SGX_CR_EVENT_STATUS))
+			probe_xfer_regs_wait(sdev, reg & ~PROBE_WAIT, v);
+		else if (reg < 0x10000 && !(reg & 3))
+			sgx_wr(sdev, reg, v);
+	}
 }
 
 static void probe_unmap(struct pvrsgx_job *job)

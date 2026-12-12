@@ -143,6 +143,10 @@
  *              takes --pe3 keys r (mod their number) over the --pe3 and --eot settings; implies
  *              --pe3; each round prints its keys before its report. Only round 0 is valid while
  *              every transfer ends in a timeout: the reset after it spoils the rounds after
+ *   --copy     (SGX544; its default when no other mode is given) the copy that completes:
+ *              --tex's sampled source, the copy_program pixel-event program and its two
+ *              tasks (copy_tasks); --pe3 and --pe-raw keys after it override. The clear's
+ *              check wants the source texel, and the channel order found is printed
  *   --pe-raw=w,...   (SGX544, to test) --pe3 with this pixel-event program instead (hex words,
  *              data then code, the transfer's 3 rows; A, B or C for that task's DOUTU word 0)
  *   --pix[=n]  (SGX544, to test) the clear's pixel task writes its colour to o0 (limm o0) for the
@@ -2333,6 +2337,64 @@ static int parse_pe3(char *arg)
 	return 0;
 }
 
+/*
+ * --copy (SGX544; the default there when no other mode is given): the copy that completes.
+ * --tex's sampled source, and this pixel-event program: data words 0-11 (A, the end-of-tile
+ * task, in words 0 and 4; B, the end-of-render task, in word 2), then code words 12-24.
+ * A: r0 0x08010000 (layout), r1 the destination, r2 0x1f, r3 0, r4 0x22000000 (a 16-row
+ * strip), r5 the extents, emit 0x01200082 0xfb240000. B: r0 = r1 = 0, emit 0x81200000
+ * 0xfb260000. --pe3 and --pe-raw keys given after --copy override these.
+ */
+static const char copy_program[] =
+	"A,0,B,0,A,0,00020000,fffeffff,00000100,00030000,00020000,0,"
+	"93800003,07020185,af000000,9480000b,cf088230,87600000,cf800630,c7600830,"
+	"10000a60,07600b05,af000000,07041185,af000000";
+static const char copy_tasks[] =
+	"bare=1,r0a=0x08010000,r1a=s,r2a=0x1f,r3a=0,r4a=0x22000000,r5a=e,nra=6,"
+	"loa=0x01200082,hia=0xfb240000,r0b=0,r1b=0,nrb=2,lob=0x81200000,hib=0xfb260000";
+static int copy_mode;
+
+static void parse_pe_raw(char *arg)
+{
+	pe3 = 1;
+	pe3c.raw_n = 0;
+	for (char *t = strtok(arg, ","); t && pe3c.raw_n < 40; t = strtok(NULL, ",")) {
+		pe3c.raw_tok[pe3c.raw_n] = *t == 'A' ? 1 : *t == 'B' ? 2 : *t == 'C' ? 3 : 0;
+		pe3c.raw[pe3c.raw_n++] = strtoul(t, NULL, 16);
+	}
+}
+
+static void copy_defaults(void)
+{
+	char buf[sizeof(copy_program) > sizeof(copy_tasks) ? sizeof(copy_program) : sizeof(copy_tasks)];
+
+	copy_mode = tex_mode = 1;
+	memcpy(buf, copy_program, sizeof(copy_program));
+	parse_pe_raw(buf);
+	memcpy(buf, copy_tasks, sizeof(copy_tasks));
+	parse_pe3(buf);
+}
+
+/* --tex, --copy: the copy's want is the source texel */
+static uint32_t tex_texel(uint32_t x, uint32_t y)
+{
+	(void)x, (void)y;
+	return tex_col;
+}
+
+/* --tex, --copy: which channel order the destination holds, against the source texel */
+static void tex_order(const struct buf *b, uint32_t n)
+{
+	const uint32_t *p = (const uint32_t *)b->cpu;
+	uint32_t s = tex_col, rb = (s & 0xff00ff00) | (s & 0xff) << 16 | (s >> 16 & 0xff);
+	uint32_t rot = s >> 8 | s << 24, k[4] = {};
+
+	for (uint32_t i = 0; i < n; i++)
+		k[p[i] == s ? 0 : p[i] == rb ? 1 : p[i] == rot ? 2 : 3]++;
+	printf("--tex order: %u as the source %08x, %u R/B swapped %08x, %u rotated %08x, %u other\n",
+	       k[0], s, k[1], rb, k[2], rot, k[3]);
+}
+
 /* --each: back to the base settings, then round r's keys (0, or -1 for a key not known) */
 static int each_apply(unsigned r)
 {
@@ -2466,6 +2528,7 @@ int main(int argc, char **argv)
 		{ "pds2", no_argument, NULL, 0x109 },
 		{ "pds8", no_argument, NULL, 0x10a },
 		{ "dsel-old", no_argument, NULL, 0x10b },
+		{ "copy", no_argument, NULL, 0x10c },
 		{ 0 },
 	};
 
@@ -2487,12 +2550,9 @@ int main(int argc, char **argv)
 			}
 			break;
 		case 0x103:	/* --pe-raw: hex words, or A, B, C for the tasks' words 0; implies --pe3 */
-			pe3 = 1;
-			for (char *t = strtok(optarg, ","); t && pe3c.raw_n < 40; t = strtok(NULL, ",")) {
-				pe3c.raw_tok[pe3c.raw_n] = *t == 'A' ? 1 : *t == 'B' ? 2 : *t == 'C' ? 3 : 0;
-				pe3c.raw[pe3c.raw_n++] = strtoul(t, NULL, 16);
-			}
+			parse_pe_raw(optarg);
 			break;
+		case 0x10c: copy_defaults(); break;
 		case 0x104:	/* --each=keys/keys/...: round r takes keys r (mod their number) */
 			pe3 = 1;
 			for (char *t = optarg, *e2; t && each_n < 64; t = e2 ? e2 + 1 : NULL) {
@@ -2836,6 +2896,9 @@ int main(int argc, char **argv)
 	}
 	if (eot_mark && !probeb.cpu)
 		die("-6 needs -s 0", EINVAL);
+	if (core_cfg.usse2 && !copy_mode && !tex_mode && !pe3 && !rgn_mode && !ta_mode &&
+	    pix_mode < 0 && !clear_user && !eot_emit)
+		copy_defaults();	/* the SGX544's default: the copy that completes */
 	if (pe3 && !core_cfg.usse2)
 		die("--pe3 is for the SGX544", EINVAL);
 	if (pix_mode >= 0 && (!core_cfg.usse2 || clear_user))
@@ -3029,7 +3092,10 @@ int main(int argc, char **argv)
 				printf("probe 0x%08x: 0x%08x (%s)\n", probe_addr, *(volatile uint32_t *)probeb.cpu,
 				       *(volatile uint32_t *)probeb.cpu == PROBE_WORD ? "the pixel task ran" :
 				       "no store from the pixel task");
-			bad |= check("clear", e, &sb, clear_w, clear_w, 64, clear_colour);
+			if (tex_mode)
+				tex_order(&sb, 64 * 64);
+			bad |= check("clear", e, &sb, clear_w, clear_w, 64,
+				     tex_mode ? tex_texel : clear_colour);
 		}
 		if (clear_only)
 			continue;

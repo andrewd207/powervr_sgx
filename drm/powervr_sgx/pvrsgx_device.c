@@ -266,6 +266,10 @@ static u32 bif_bank(const struct pvrsgx_device *sdev, u32 n)
  * BIF_CTRL is 0 whenever the microkernel runs: its invalidates pulse a bit, then
  * write 0. A core with a register of its own for it (SGX544) pulses that.
  */
+static bool probe_bif_inval_hold;
+module_param(probe_bif_inval_hold, bool, 0644);
+MODULE_PARM_DESC(probe_bif_inval_hold, "Bring-up (SGX544): leave BIF_CTRL_INVAL at ALL after a directory cache invalidate, as the DDK's reset does, not 0 (default off)");
+
 static void inval_dc(struct pvrsgx_device *sdev)
 {
 	const struct pvrsgx_core_regs *cr = sdev->cr;
@@ -278,7 +282,8 @@ static void inval_dc(struct pvrsgx_device *sdev)
 			u32 reg = bif_bank(sdev, n) + cr->bif_ctrl_inval;
 
 			sgx_wr(sdev, reg, cr->bif_ctrl_inval_all);
-			sgx_wr(sdev, reg, 0);
+			if (!READ_ONCE(probe_bif_inval_hold))
+				sgx_wr(sdev, reg, 0);
 		}
 	}
 	reset_sleep(sdev);

@@ -303,6 +303,8 @@ class Asm:
         BIF_CTRL INVALDC/FLUSH, the SGX544's BIF_CTRL_INVAL."""
         self.i(f"limm r{r}, #{bits}")
         self.i(f"str #{CR_BIF_INVAL // 4}, r{r}")
+        if globals().get("BIF_INVAL_HOLD"):           # the DDK's: the request left set
+            return
         self.i(f"limm r{r}, #0")
         self.i(f"str #{CR_BIF_INVAL // 4}, r{r}")
 

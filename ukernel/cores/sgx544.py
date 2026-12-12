@@ -72,6 +72,10 @@ DCU_INVALID = 0x80
 CR_BIF_INVAL = 0xC34
 BIF_INVAL_PD = 0x8
 BIF_INVAL_PT = 0x4
+# The DDK's reset writes BIF_CTRL_INVAL = ALL and never 0 after it (kernel/src
+# sgxreset.c); a stock transfer's cores read 8 there. UK_BIF_INVAL_HOLD=1 builds
+# the pulses without the 0 (default: 0 after, the image unchanged).
+BIF_INVAL_HOLD = os.environ.get("UK_BIF_INVAL_HOLD", "0") != "0"
 # No MADD: the SGX544's clock gating names no MADD unit and its EVENT_STATUS b26
 # is TCU_INVALCOMPLETE (plan §1.2, K). How this core invalidates its data cache
 # (the DCUs) from the microkernel is U, so a command's INVAL_DATA does nothing

@@ -160,6 +160,14 @@
  *              word (c0 the DOUTU 0x07000185, c1 the DOUTI 0x07040002, c2 the DOUTT 0x07081004:
  *              src2 row 1 in bits 12-17, then src1 row 2), rb=1 (with -s 0) pa0 stored at the
  *              probe page + 8 first
+ *   --rgn[=k=v,...]   (SGX544, to test) region headers for a render type 0 over the
+ *              background object, in the stock clear render's form (sgx544-a31.md, "A render
+ *              before the transfer"): 32 headers of 12 bytes, word 0 (0x8 + 2x) << 16 |
+ *              0x2200 | h << 12 | 2y for x 0-3, y 0-7, h = y >= 4, words 1 and 2 0, in a page
+ *              of their own allocated last; prints the driver's probe_xfer for the render.
+ *              Keys: n=v headers (32), w1=v word 1 of each, last=v ORed into the last
+ *              header's word 0, term=1 word 1 of each = a stream of only 0xc0000000 (at
+ *              +0x800 of the page, as an offset from the 3D request base)
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
  * only -c: the clear as stores from the pixel task (sgxtex_usse2_clear_stores, every
@@ -346,6 +354,34 @@ static int ptoff_eot;
 /* -U bits (bring-up): ORed into the end-of-tile task's DOUTU word 0 */
 static uint32_t eot_w0_or;
 static struct buf peblk;
+/* --rgn (bring-up, SGX544): the stock clear render's region headers */
+static int rgn_mode;
+static uint32_t rgn_n = 32, rgn_w1, rgn_last, rgn_term;
+static struct buf rgnb;
+
+static int parse_rgn(char *arg)
+{
+	for (char *k = strtok(arg, ","); k; k = strtok(NULL, ",")) {
+		char *v = strchr(k, '=');
+		uint32_t x;
+
+		if (!v)
+			return -1;
+		*v++ = 0;
+		x = strtoul(v, NULL, 0);
+		if (!strcmp(k, "n") && x && x <= 0x1000 / 12)
+			rgn_n = x;
+		else if (!strcmp(k, "w1"))
+			rgn_w1 = x;
+		else if (!strcmp(k, "last"))
+			rgn_last = x;
+		else if (!strcmp(k, "term"))
+			rgn_term = x;
+		else
+			return -1;
+	}
+	return 0;
+}
 /* -H (bring-up): a host-written parameter buffer for tile (0,0): region array, region header,
  * control stream and one object (a triangle), stock-observed form; its addresses are printed */
 static int host_pb;
@@ -1826,6 +1862,7 @@ int main(int argc, char **argv)
 		{ "each", required_argument, NULL, 0x104 },
 		{ "fill", required_argument, NULL, 0x105 },
 		{ "tex", optional_argument, NULL, 0x106 },
+		{ "rgn", optional_argument, NULL, 0x107 },
 		{ 0 },
 	};
 
@@ -1867,6 +1904,13 @@ int main(int argc, char **argv)
 			tex_mode = 1;
 			if (optarg && parse_tex(optarg)) {
 				fprintf(stderr, "powervr_sgx_blit: --tex takes col, rb, w0..w11, c0..c3\n");
+				return 2;
+			}
+			break;
+		case 0x107:
+			rgn_mode = 1;
+			if (optarg && parse_rgn(optarg)) {
+				fprintf(stderr, "powervr_sgx_blit: --rgn takes n, w1, last\n");
 				return 2;
 			}
 			break;
@@ -2212,6 +2256,27 @@ int main(int argc, char **argv)
 		core_cfg.pe_dma[0] = peblk.va;
 		core_cfg.pe_dma[1] = pe_words[4];
 		sgxtex_set_core(&core_cfg);
+	}
+	if (rgn_mode) {		/* last, so the others' addresses don't move */
+		uint32_t h[0x1000 / 4] = { 0 };
+
+		if (!core_cfg.usse2)
+			die("--rgn is for the SGX544", EINVAL);
+		rgnb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x1000);
+		for (uint32_t i = 0; i < rgn_n; i++) {
+			uint32_t half = i >> 4 & 1, x = i & 3, y = (i >> 2 & 3) + 4 * half;
+
+			h[3 * i] = (0x8 + 2 * x) << 16 | 0x2200 | half << 12 | 2 * y;
+			h[3 * i + 1] = rgn_w1;
+		}
+		h[3 * (rgn_n - 1)] |= rgn_last;
+		h[0x800 / 4] = 0xc0000000;	/* a stream of only its terminator */
+		if (rgn_term)		/* word 1: that stream, from the 3D request base */
+			for (uint32_t i = 0; i < rgn_n; i++)
+				h[3 * i + 1] = rgnb.va + 0x800 - (X.bg & 0xfff00000);
+		put(&rgnb, rgnb.va, h, 0x1000 / 4);
+		printf("--rgn: %u region headers at 0x%08x; the render: probe_xfer=11,0x4000,7,0,"
+		       "1,0x300,3,0,4,0x%x,5,0xf0000,12,0,13,0\n", rgn_n, rgnb.va, rgnb.va);
 	}
 	for (uint32_t y = 0; y < 64; y++)
 		for (uint32_t x = 0; x < 64; x++)

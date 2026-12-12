@@ -43,11 +43,12 @@ SKIP = {
     0x0ac0, 0x0ac4, 0x0acc,           # event kick, kicker, event timer
     0x0bb4,                           # 3D-side directory choice (probe_stock_init)
     0x0a74,                           # probe_init and the transfer's field
-    # the transfer command's registers (UKERNEL.md, "Transfer"), and its constants
-    0x04c4, 0x04bc, 0x04b8, 0x0404, 0x0408, 0x0414, 0x042c, 0x04c8,
-    0x0a5c, 0x0a60, 0x0a64, 0x040c, 0x0410, 0x0400, 0x0ab8, 0x0148,
-    0x0480, 0x063c, 0x043c, 0x0428,
+    0x0428,                           # the 3D kick
 }
+# the transfer command's registers by the SGX545's map (UKERNEL.md, "Transfer"), and its
+# constants: our microkernel writes them after probe_xfer_regs; --cmd lists them too
+CMD_REGS = {0x04c4, 0x04bc, 0x04b8, 0x0404, 0x0408, 0x0414, 0x042c, 0x04c8, 0x0a5c, 0x0a60,
+            0x0a64, 0x040c, 0x0410, 0x0400, 0x0ab8, 0x0148, 0x0480, 0x063c, 0x043c}
 PAIR = re.compile(r"(?:0x)?([0-9a-fA-F]{3,5})\s*[:=]?\s*(?:0x)?([0-9a-fA-F]{1,8})\b")
 
 
@@ -70,8 +71,8 @@ def read_dump(path, bank):
     return regs
 
 
-def skipped(off):
-    return off in SKIP or any(lo <= off <= hi for lo, hi in SKIP_RANGES)
+def skipped(off, cmd=False):
+    return off in SKIP or (off in CMD_REGS and not cmd) or any(lo <= off <= hi for lo, hi in SKIP_RANGES)
 
 
 def address_like(v):
@@ -92,6 +93,8 @@ def main():
     ap.add_argument("--bank", type=lambda s: int(s, 0), default=None,
                     help="read this bank's offsets (0x4000, 0x8000, 0xc000)")
     ap.add_argument("--addresses", action="store_true", help="replay address-like values too")
+    ap.add_argument("--cmd", action="store_true",
+                    help="list the transfer command's registers too (the microkernel rewrites them)")
     a = ap.parse_args()
 
     stock, ours = read_dump(a.stock, a.bank), read_dump(a.ours, a.bank)
@@ -100,7 +103,7 @@ def main():
     for lo, hi in a.block or BLOCKS:
         pairs, addrs = [], []
         for off in range(lo, hi + 1, 4):
-            if off not in stock or stock[off] == ours.get(off) or skipped(off):
+            if off not in stock or stock[off] == ours.get(off) or skipped(off, a.cmd):
                 continue
             (addrs if address_like(stock[off]) and not a.addresses else pairs).append(
                 (off, stock[off], ours.get(off)))

@@ -180,6 +180,8 @@
  *              allocated after the headers; the printed probe_xfer_regs loads the TA and
  *              3D free lists (1), then also points 0x062c at the state page with 0x0630 8
  *              (2), then also clears the DPM state and control (3)
+ *   --pds2     (SGX544, to test) PDS data in 2-dword rows (row r: DS0 words 4r, 4r+1, DS1
+ *              4r+2, 4r+3), the working TA programs' layout, for every program built
  *   --ta[=k=v,...]   (SGX544, to test) a TA pass the host runs before the job through the
  *              driver's probe_xfer_regs, printed (sgx544-a31.md, "A TA pass"): region headers
  *              (0x021c), tail pointers (0x0220), a VDM stream, a DPM state page, a 0x222-page
@@ -438,6 +440,8 @@ static int parse_rgn(char *arg)
  * (sgx544-a31.md, "A TA pass"). Keys as parse_ta() below.
  */
 static int ta_mode;
+/* --pds2 (SGX544, to test): PDS data in 2-dword rows (the working TA programs' layout), not 8-word blocks */
+static int pds2_mode;
 static uint32_t ta_vdm = 1, ta_pa0 = 0x2000, ta_pa1 = 0x00010001, ta_reps = 3, ta_kick = 0x0200;
 static uint32_t ta_wait = 0x2000, ta_3d, ta_fill, ta_vdmlo, ta_reset, ta_otpm, ta_emit = 3;
 static uint32_t ta_type = 6, ta_a510, ta_temps, ta_dpm = 3, ta_slot = 8;
@@ -2099,7 +2103,7 @@ static void set_core(const struct drm_powervr_sgx_heap *use)
 	}
 	/* SGX544: 8-word PDS data (K); the tile width is open: 16 unless -l says */
 	if (gi.core_id >> 16 == 0x0119) {
-		c.pds_8word = 1;
+		c.pds_8word = !pds2_mode;
 		c.tile_w_log2 = 4;
 		c.usse2 = 1;
 		/* full addresses, no rows (C, docs/porting/cores/sgx544-a31.md "First transfers") */
@@ -2381,6 +2385,7 @@ int main(int argc, char **argv)
 		{ "tex", optional_argument, NULL, 0x106 },
 		{ "rgn", optional_argument, NULL, 0x107 },
 		{ "ta", optional_argument, NULL, 0x108 },
+		{ "pds2", no_argument, NULL, 0x109 },
 		{ 0 },
 	};
 
@@ -2440,6 +2445,7 @@ int main(int argc, char **argv)
 			}
 			break;
 		case 0x102: pix_mode = optarg ? (int)strtoul(optarg, NULL, 0) & 63 : 0; break;
+		case 0x109: pds2_mode = 1; break;
 		case 'v': verbose = 1; break;
 		case 'T': src_heap = DRM_POWERVR_SGX_HEAP_TEXTURE; break;
 		case 'n': rounds = (unsigned)strtoul(optarg, NULL, 0); break;

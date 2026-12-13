@@ -128,6 +128,15 @@ void pvrsgx_of_power_off(struct pvrsgx_device *sdev)
 	p->on = false;
 }
 
+/*
+ * The A31's GPU power gate, in R_PRCM (physical 0x01f01518): bit 0 set cuts
+ * the GPU's power, clear powers it. Nothing claims it yet, so this driver
+ * never sets it and the GPU stays powered across unload.
+ */
+#define SUN6I_R_PRCM_BASE			0x01f01400
+#define SUN6I_R_PRCM_GPU_PWROFF			0x118
+#define SUN6I_R_PRCM_GPU_PWROFF_GATE		BIT(0)
+
 /* The DDK's wait between clearing the R_PRCM GPU gate and the reset. */
 #define SUN6I_GPU_POWER_UP_US			2000
 

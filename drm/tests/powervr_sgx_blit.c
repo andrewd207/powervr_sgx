@@ -1347,6 +1347,9 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		.base.name = DRM_POWERVR_SGX_EXT_SGX530_TRANSFER,
 		.flags = DRM_POWERVR_SGX_EXT_SGX530_TRANSFER_HOST_TILED,
 	};
+	struct drm_powervr_sgx_ext_sgx544_transfer_regions rg = {
+		.base.name = DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS,
+	};
 	struct drm_powervr_sgx_sync_op op = {
 		.handle = syncobj,
 		.flags = DRM_POWERVR_SGX_SYNC_OP_FLAG_SIGNAL |
@@ -1605,7 +1608,10 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		t.last_tile_y = tile_range[3];
 	}
 	t.bg_depth_f32 = b.cmd[2];
-	if (host_pb) {		/* render type 0 over the host PB's region headers */
+	if (ta_3d) {		/* --ta r3d: the 3D-only render over the TA's region headers */
+		rg.region_headers_addr = ta_blk.va;
+		t.head.extensions = (uintptr_t)&rg;
+	} else if (host_pb) {	/* render type 0 over the host PB's region headers */
 		ht.region_headers_addr = hpb.va + 0x2640;
 		t.head.extensions = (uintptr_t)&ht;
 	}

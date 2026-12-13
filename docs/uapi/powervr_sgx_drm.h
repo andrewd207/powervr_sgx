@@ -843,6 +843,9 @@ struct drm_powervr_sgx_ext {
 /* &struct drm_powervr_sgx_ext_sgx530_zls, for sgx530 */
 #define DRM_POWERVR_SGX_EXT_SGX530_ZLS 5
 
+/* &struct drm_powervr_sgx_ext_sgx544_transfer_regions, for sgx544 */
+#define DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS 6
+
 /**
  * struct drm_powervr_sgx_cmd_render - A render command
  *
@@ -909,7 +912,8 @@ struct drm_powervr_sgx_cmd_ta_kick {
  * struct drm_powervr_sgx_cmd_transfer - A transfer command
  *
  * Extensions: &struct drm_powervr_sgx_ext_sgx530_transfer,
- * &struct drm_powervr_sgx_ext_sgx530_zls.
+ * &struct drm_powervr_sgx_ext_sgx530_zls,
+ * &struct drm_powervr_sgx_ext_sgx544_transfer_regions.
  */
 struct drm_powervr_sgx_cmd_transfer {
 	/** @head: The common head. */
@@ -1044,6 +1048,29 @@ struct drm_powervr_sgx_ext_sgx530_zls {
 	 * stored; 0 for none.
 	 */
 	__u64 stencil_addr;
+};
+
+/**
+ * struct drm_powervr_sgx_ext_sgx544_transfer_regions - Extension %DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS
+ *
+ * For &struct drm_powervr_sgx_cmd_transfer, on sgx544.
+ * Absent, its fields read as zero.
+ */
+struct drm_powervr_sgx_ext_sgx544_transfer_regions {
+	/** @base: The common head. */
+	struct drm_powervr_sgx_ext base;
+
+	/** @flags: Reserved; this field must be zero. */
+	__u32 flags;
+
+	/** @_padding_14: Reserved. This field must be zero. */
+	__u32 _padding_14;
+
+	/**
+	 * @region_headers_addr: Region headers the 3D walks, 12 bytes per tile
+	 * of the tile range.
+	 */
+	__u64 region_headers_addr;
 };
 
 /* END commands */

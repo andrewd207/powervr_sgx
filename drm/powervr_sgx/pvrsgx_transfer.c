@@ -234,10 +234,24 @@ static void transfer_zls(struct pvrsgx_fw_transfer_cmd *cmd,
 }
 
 /*
+ * A transfer is a 3D-only render over region headers when the client named
+ * DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS. pvrsgx_cmd_check() refuses that
+ * extension without a nonzero region_headers_addr, so the address alone says
+ * whether it came; without it the transfer is a copy and keeps its own words.
+ */
+static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
+{
+	return job->ctx->sdev->family->core == 544 &&
+	       job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
+}
+
+/*
  * The SGX544's transfer set-up (sgx544-a31.md, "Driver integration plan", step
  * 3): the 3D's registers a render on this core needs, which the blit's r3d line
- * wrote through probe_xfer_regs. The kernel writes them before every transfer,
- * at the values the A31's render was found to need.
+ * wrote through probe_xfer_regs. The kernel writes them before a 3D-only
+ * render, at the values the A31's render was found to need, and not before a
+ * copy: 0x051c's walk enable makes the 3D walk region headers a copy has none
+ * of, which faulted it at GPU address 0.
  *
  * Bank 0 holds the single-core layout, so these go at their offsets with no
  * core bank. What each one does is not known beyond the walk enable and the
@@ -266,9 +280,13 @@ static void transfer_zls(struct pvrsgx_fw_transfer_cmd *cmd,
 #define SGX544_XFER_STOCK_0520			0x01004004	/* 0x0520 and 0x0524 */
 #define SGX544_XFER_STOCK_0528			0x10
 
-/* In the order the blit's r3d line wrote them. */
-void pvrsgx_transfer_sgx544_setup(struct pvrsgx_device *sdev)
+/* In the order the blit's r3d line wrote them, for a 3D-only render only. */
+void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 {
+	struct pvrsgx_device *sdev = job->ctx->sdev;
+
+	if (!pvrsgx_transfer_sgx544_render(job))
+		return;
 	sgx_wr(sdev, SGX544_XFER_WALK_CTL, SGX544_XFER_WALK_ON);
 	sgx_wr(sdev, SGX544_XFER_DEALLOC_3D, SGX544_XFER_DEALLOC_DONE);
 	sgx_wr(sdev, SGX544_XFER_REG_048C, SGX544_XFER_STOCK_ONE);
@@ -314,14 +332,15 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	cmd->pds_exec_base = pvrsgx_heaps(job->ctx->sdev)->pds_pixel.base;
 	/*
 	 * SGX544 3D-only render: the words the probe_xfer used to set (sgx544-a31.md,
-	 * "Driver integration plan" step 2). The 3D-only render has no host-tiled extension,
-	 * so these are set here instead of by probe_xfer.
+	 * "Driver integration plan" step 2), and only for a transfer that names
+	 * DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS, so a copy keeps the words above.
+	 * Word 4 is the extension's region headers, which probe_xfer=4 still overrides.
 	 */
-	if (job->ctx->sdev->family->core == 544 &&
-	    !(ht->flags & DRM_POWERVR_SGX_EXT_SGX530_TRANSFER_HOST_TILED)) {
+	if (pvrsgx_transfer_sgx544_render(job)) {
 		cmd->bgobj_ctl = XFER_BG_OBJECT_ON;
 		cmd->render_type = XFER_RENDER_TYPE_REGIONS;
 		cmd->ipfmisc = XFER_IPFMISC_PASS15;	/* word 5: pass start 15, no process-empty */
+		cmd->rgn_base = job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
 		cmd->rt_ctl = 0;		/* word 7: no bit 31 */
 		cmd->first_tile = 0;		/* word 12: tile range (0,0) */
 		cmd->last_tile = 0;		/* word 13: tile range (0,0) */

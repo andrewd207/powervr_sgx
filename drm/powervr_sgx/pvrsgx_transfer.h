@@ -34,8 +34,8 @@ int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *
 void pvrsgx_transfer_ctx_fini(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx);
 int pvrsgx_transfer_job_init(struct drm_file *file, struct pvrsgx_job *job,
 			     const struct drm_powervr_sgx_job *in);
-/* The SGX544's own 3D registers, before every transfer on that core. */
-void pvrsgx_transfer_sgx544_setup(struct pvrsgx_device *sdev);
+/* The SGX544's own 3D registers, before a 3D-only render on that core. */
+void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job);
 void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6]);
 void pvrsgx_transfer_dump(struct seq_buf *sb, struct pvrsgx_job *job);
 

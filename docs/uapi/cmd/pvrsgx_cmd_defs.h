@@ -35,6 +35,7 @@ struct pvrsgx_cmd_transfer_all {
 	struct drm_powervr_sgx_cmd_transfer base;
 	struct drm_powervr_sgx_ext_sgx530_transfer sgx530_transfer;
 	struct drm_powervr_sgx_ext_sgx530_zls sgx530_zls;
+	struct drm_powervr_sgx_ext_sgx544_transfer_regions sgx544_transfer_regions;
 };
 
 /* Extension name -> 1 + the command it belongs to, 0 for none. */

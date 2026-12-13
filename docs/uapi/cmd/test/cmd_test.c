@@ -404,7 +404,8 @@ static void test_sgx544(void)
 	EXPECT_EQ(c->cmds[PVRSGX_CMD_RENDER]->supported, 0, "no SGX544 render");
 	EXPECT_EQ(c->cmds[PVRSGX_CMD_TA_KICK]->supported, 0, "no SGX544 TA kick");
 	EXPECT_EQ(def->supported, 1, "the SGX544 transfer");
-	EXPECT_EQ(pvrsgx_cmd_ext_mask(def), 0, "no SGX544 transfer extension");
+	EXPECT_EQ(pvrsgx_cmd_ext_mask(def), BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS),
+		  "the SGX544 transfer extension");
 	EXPECT_EQ(pvrsgx_cmd_copy(def, UPTR(&t), &all, &present), 0, "an SGX544 transfer copies");
 	EXPECT_EQ(pvrsgx_cmd_check(c, def, &x, &all, present), 0, "its checks");
 }
@@ -546,6 +547,48 @@ static void test_sgx530_zls(void)
 	EXPECT_EQ(submit_transfer(c530, &t), -EINVAL, "ZLS alone");
 }
 
+/* The SGX544's 3D-only render: the region headers come from the transfer extension. */
+static void test_sgx544_transfer_regions(void)
+{
+	const struct pvrsgx_cmd_core *c = &pvrsgx_cmd_core_sgx544;
+	struct drm_powervr_sgx_ext_sgx544_transfer_regions e = {
+		.base.name = DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS,
+		.region_headers_addr = 0x3e100000,
+	};
+	struct drm_powervr_sgx_cmd_transfer t = {
+		.head.size = sizeof(t),
+		.head.extensions = UPTR(&e),
+		.bg_block_addr = 0x3e000200,
+		.pixel_event_pds_addr = 0x2e000100,
+		.pixel_event_pds_rows = 4,
+		.last_tile_x = 3,
+		.last_tile_y = 3,
+	};
+
+	EXPECT_EQ(submit_transfer(c, &t), 0, "a 3D-only render on the SGX544");
+	EXPECT_EQ(submit_transfer(core545, &t), -EOPNOTSUPP, "the SGX545 refuses it");
+	EXPECT_EQ(submit_transfer(&pvrsgx_cmd_core_sgx530, &t), -EOPNOTSUPP, "the SGX530 refuses it");
+	e.region_headers_addr = 0;
+	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "region headers with no address");
+	e.region_headers_addr = 0x3e100008;
+	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "region headers not 16-aligned");
+	e.region_headers_addr = 0x3e100000;
+	e.flags = 1;
+	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "a flag the SGX544 has none of");
+	e.flags = 0;
+	e._padding_14 = 1;
+	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "nonzero padding");
+	e._padding_14 = 0;
+
+	/* 4 x 4 tiles: 192 bytes of headers, the last ones ending at the heap's end */
+	e.region_headers_addr = 0x3e400000 - 192;
+	EXPECT_EQ(submit_transfer(c, &t), 0, "a header array ending at its heap's end");
+	e.region_headers_addr += 16;
+	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "a header array that runs past its heap");
+	t.last_tile_x = 2;	/* 3 x 4 tiles: 144 bytes, so it fits again */
+	EXPECT_EQ(submit_transfer(c, &t), 0, "a narrower tile range");
+}
+
 int main(void)
 {
 	test_render_copy();
@@ -558,6 +601,7 @@ int main(void)
 	test_sgx530_transfer();
 	test_sgx530_zls();
 	test_sgx544();
+	test_sgx544_transfer_regions();
 	if (failures) {
 		fprintf(stderr, "cmd_test: %d failures\n", failures);
 		return 1;

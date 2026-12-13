@@ -417,6 +417,9 @@ from the start of the struct. One column per core: an address must be below
 | | 0x10 | `flags` | u32 | - | mask `0x00000001` | - |
 | | 0x18 | `depth_addr` | u64 | - | address, align 16, 0 = none, 4096 per 2x2 tiles from tile 0 to the last mapped | - |
 | | 0x20 | `stencil_addr` | u64 | - | address, align 16, 0 = none, 1024 per 2x2 tiles from tile 0 to the last mapped | - |
+| `ext_sgx544_transfer_regions` (32 B, id 6, sgx544) | 0x00 | head | |  |  |  |
+| | 0x10 | `flags` | u32 | - | - | mask `0x00000000` |
+| | 0x18 | `region_headers_addr` | u64 | - | - | address, align 16, 12 per tile of the tile range mapped |
 
 | core | va_bits | pds_row_bytes | max_samples | commands offered |
 |---|---|---|---|---|

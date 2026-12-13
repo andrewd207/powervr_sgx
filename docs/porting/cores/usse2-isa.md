@@ -295,6 +295,43 @@ swizzle on src1 (h1), `0201ffff fa140000` `smlsi #2, #1, #-1, #-1 [nosched]` (h1
 the increments set the way they run; the open microkernel already does this on the
 SGX545.
 
+## The float classes
+
+### 0x00-0x01: the float multiply-add family (oracle, 2026-12-13)
+
+The compiler's float multiply-add family — `a*b+c` (fma), `a+b` (add), `a*b` (mul) — is
+re-encoded in USSE2 and does not decode with the SGX545 tables. Each of the three
+compiles to **two 64-bit words**, while a plain move (`gl_Position = p`) stays one word
+(class 0x07), so the float ALU instructions are wider than the SGX545's single word. An
+fma's two words share one high word; add's and mul's two high words differ. The modifier
+bits sit in the high word and the operand fields in the low words. All **corpus**: vertex
+shaders writing `gl_Position`, attributes and uniforms in, one thing changed at a time.
+
+**The opcode.** The class field (h27-31) is the primary opcode: **0x00 = fma (`a*b+c`),
+0x01 = add (`a+b`) and mul (`a*b`)**. Within class 0x01, **low word bit 12 (l12) selects
+add (1) from mul (0)**. **confirmed** — add, mul, fma with attribute sources and the same
+three with an immediate all agree, and `p*q - r` compiles to the same words as
+`p*q + (-r)`.
+
+**Negate.** In the fma's high word, **h3 negates the addend** and **h5 negates the
+product**: `p*q + (-r)` and `p*q - r` set h3, and `(-p)*q` and `p*(-q)` both set h5 (the
+two are the same negated product). **confirmed** — three variants set h3 (the addend
+negated with it an attribute, with it a uniform, and as a subtraction), two set h5.
+
+**Abs.** `abs` sets a high-word bit too — `abs(p)` sets **h6**, `abs(r)` sets **h4**,
+`abs(q)` sets **h18** — but each rests on a single variant, the three bits are not an
+obvious per-source pair, and the low words change with them, so the abs encoding is
+**probable**, not settled.
+
+**Not settled.** The destination is `gl_Position` in every vertex case; varying it (a
+fragment's `gl_FragColor`) also changes the stage and adds a pack word, so the destination
+field could not be isolated — class 0x07 keeps its destination bank at h0-1 and the fma
+high word's bits 0-1 do differ between the two outputs, but that is **unconfirmed**. A
+source's bank change moves low-word bits (making the addend a uniform set bit 28), but the
+bank and register-number fields are interleaved and the compiler reassigns numbers when a
+source's type changes, so they were not separated; a temporary source could not be
+isolated cleanly either.
+
 ## The vector classes
 
 ### 0x07: vector moves and selects (oracle, 2026-12-13, revised 2026-12-13)

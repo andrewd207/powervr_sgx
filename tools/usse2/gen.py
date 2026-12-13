@@ -91,6 +91,18 @@ def alu():
     return out
 
 
+def fmad():
+    """class 0x00 fma: per-source negate/abs and a uniform addend (docs, float classes)."""
+    out = []
+    out.append(vert("vfmad_neg_r", "gl_Position = p * q - r;"))
+    out.append(vert("vfmad_neg_p", "gl_Position = (-p) * q + r;"))
+    out.append(vert("vfmad_abs_p", "gl_Position = abs(p) * q + r;"))
+    out.append(vert("vfmad_abs_q", "gl_Position = p * abs(q) + r;"))
+    out.append(vert("vfmad_abs_r", "gl_Position = p * q + abs(r);"))
+    out.append(vert("vfmad_k", "gl_Position = p * q + k;"))
+    return out
+
+
 def integer():
     out = []
     # GLSL ES 1.00 int: does the compiler use integer instructions at all?
@@ -219,7 +231,7 @@ def vmovs():
 
 def main():
     import sys
-    fams = (moves, consts, alu, integer, flow, memory, texture, vmovs)
+    fams = (moves, consts, alu, fmad, integer, flow, memory, texture, vmovs)
     if sys.argv[1:] == ["--rewrite-bases"]:
         fams = (rewrite_bases,)
     elif sys.argv[1:] == ["--consts"]:

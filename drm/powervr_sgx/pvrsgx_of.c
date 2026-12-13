@@ -77,6 +77,16 @@ module_param(sgx544_bringup, uint, 0444);
 MODULE_PARM_DESC(sgx544_bringup, "Bring-up (Allwinner A31): 1 resets the SGX544MP2 and sets up its BIF and interrupt at every power-up, no microkernel, debugfs only; 2 also loads and starts the open microkernel (powervr_sgx/sgx544_ukernel.bin) and registers the render node (default 0: identify and refuse it)");
 
 /*
+ * Unload (default 1): switch the GPU's clocks off and its reset on at rmmod,
+ * after the microkernel has stopped, so the next insmod powers a cold GPU up
+ * from the start instead of inheriting the last job's state. A core whose
+ * power must stay on is loaded with power_off_on_unload=0.
+ */
+static unsigned int power_off_on_unload = 1;
+module_param(power_off_on_unload, uint, 0444);
+MODULE_PARM_DESC(power_off_on_unload, "Switch the GPU's clocks off and its reset on when the module unloads, so the next load starts from a cold GPU (default 1)");
+
+/*
  * A GPU node's own clocks and reset (struct pvrsgx_device.soc), after its
  * power domain is up: the settle time, the reset deasserted, the clocks on in
  * their order. Nothing to do without them.
@@ -101,7 +111,12 @@ int pvrsgx_of_power_on(struct pvrsgx_device *sdev)
 	return 0;
 }
 
-/* The clocks off, then the reset asserted; the domain goes after. */
+/*
+ * The clocks off, then the reset asserted; the domain goes after. No node this
+ * driver binds has a power domain of its own yet (docs/porting/cores/
+ * sgx544-a31.md, "What mainline lacks"), so the GPU's supply stays up and what
+ * this clears is the clocks and the reset.
+ */
 void pvrsgx_of_power_off(struct pvrsgx_device *sdev)
 {
 	struct pvrsgx_soc_power *p = &sdev->soc;
@@ -321,13 +336,24 @@ static int pvrsgx_of_probe(struct platform_device *pdev)
 	return soc->probe(pdev, soc);
 }
 
-/* Then the GPU node's own clocks and reset off, if it has them and they are on. */
+/*
+ * Unload. pvrsgx_remove_common() has stopped the microkernel by now, so the
+ * GPU's own clocks go off and its reset on (power_off_on_unload), and the next
+ * load powers it up from the start instead of inheriting the last job's state
+ * (docs/porting/cores/sgx544-a31.md, "Stale state across jobs").
+ */
 static void pvrsgx_of_remove(struct platform_device *pdev)
 {
 	struct pvrsgx_device *sdev = platform_get_drvdata(pdev);
 
+	if (!sdev)
+		return;
 	pvrsgx_remove_common(sdev);
-	pvrsgx_of_power_off(sdev);
+	if (power_off_on_unload)
+		pvrsgx_of_power_off(sdev);
+	else
+		dev_warn(&pdev->dev,
+			 "GPU left clocked at unload (power_off_on_unload=0); the next load inherits its state\n");
 }
 
 static void pvrsgx_of_shutdown(struct platform_device *pdev)

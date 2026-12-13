@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright © 2026 Joseph Telaak */
 
+#include <drm/drm_device.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_prime.h>
 #include <drm/drm_vma_manager.h>
@@ -13,11 +14,15 @@
 
 #include <uapi/drm/powervr_sgx_drm.h>
 
+#include "pvrsgx_cache.h"
 #include "pvrsgx_drv.h"
 #include "pvrsgx_gem.h"
 
 /* The GPU has 32-bit physical addresses and a 4 GiB address space. */
 #define PVRSGX_BO_MAX_SIZE	SZ_1G
+
+/* The scatterlist hands out one page at a time, so one page is cleaned at a time. */
+#define PVRSGX_BO_ZERO_BATCH	1
 
 /*
  * Clear an object's pages before a client gets it.
@@ -29,13 +34,30 @@
  * reaches past what the client wrote then reads that (sgx544-a31.md, "Stale
  * state across jobs"). shmem zeroes its pages too; this is the clear the driver
  * owns, next to the allocation that made them.
+ *
+ * The clear goes through the pages' linear map, which stays cacheable on ARM
+ * (pvrsgx_cache.h), so every page's lines are dirty when the clear ends and the
+ * GPU, which does not snoop the CPU caches, would read the page's old contents.
+ * Each page is written back and invalidated once after the clear, as
+ * pvrsgx_kmem_alloc() does for the pages it allocates. Without that the zeros
+ * never reach memory, and the lines' write-back lands whenever the page is
+ * reclaimed — after the client has written its own code and data through the
+ * write-combined mapping, which it then puts the zeros over.
  */
-static void pvrsgx_bo_zero(struct sg_table *sgt)
+static int pvrsgx_bo_zero(struct device *dev, struct sg_table *sgt)
 {
 	struct sg_page_iter piter;
+	struct page *page;
+	int err;
 
-	for_each_sg_page(sgt->sgl, &piter, sgt->orig_nents, 0)
-		memset(page_address(sg_page_iter_page(&piter)), 0, PAGE_SIZE);
+	for_each_sg_page(sgt->sgl, &piter, sgt->orig_nents, 0) {
+		page = sg_page_iter_page(&piter);
+		memset(page_address(page), 0, PAGE_SIZE);
+		err = pvrsgx_pages_wc(dev, &page, PVRSGX_BO_ZERO_BATCH);
+		if (err)
+			return err;
+	}
+	return 0;
 }
 
 /* A code object's contents are validated: no other way to reach them. */
@@ -140,7 +162,11 @@ int pvrsgx_ioctl_create_bo(struct drm_device *drm, void *data, struct drm_file *
 			return PTR_ERR(sgt);
 		}
 		/* The pages exist now: clear them before any job can read them. */
-		pvrsgx_bo_zero(sgt);
+		err = pvrsgx_bo_zero(drm->dev, sgt);
+		if (err) {
+			drm_gem_object_put(&shmem->base);
+			return err;
+		}
 	}
 
 	err = drm_gem_handle_create(file, &shmem->base, &args->handle);

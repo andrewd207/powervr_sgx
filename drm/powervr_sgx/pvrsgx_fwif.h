@@ -431,7 +431,7 @@ static_assert(sizeof(struct pvrsgx_fw_hw_render_ctx) == 0x44);
  * struct pvrsgx_fw_hw_transfer_ctx - A transfer context, as the microkernel sees it
  */
 struct pvrsgx_fw_hw_transfer_ctx {
-	/** @flags: 1. */
+	/** @flags: PVRSGX_HW_TRANSFER_CTX_VAL, 1. */
 	u32 flags;
 	/* private: */
 	u32 pad_04;
@@ -454,8 +454,33 @@ struct pvrsgx_fw_hw_transfer_ctx {
 static_assert(offsetof(struct pvrsgx_fw_hw_transfer_ctx, pid) == 0xa8);
 static_assert(sizeof(struct pvrsgx_fw_hw_transfer_ctx) == 0xb4);
 
+/* struct pvrsgx_fw_hw_transfer_ctx.flags: a transfer context's. */
+#define PVRSGX_HW_TRANSFER_CTX_VAL	1
+
 /* struct pvrsgx_fw_transfer_cmd.flags */
 #define PVRSGX_TRANSFER_DST_TWIDDLED	BIT(3)
+
+/*
+ * The 3D's command words 7 and 8 (rt_ctl, rt_flags), shared by the render
+ * details and the transfer command. A transfer's rt_flags is the first of
+ * these exactly; the others are a 4x render's.
+ */
+#define PVRSGX_RT_CTL_ON_SHIFT		31
+#define PVRSGX_RT_CTL_ON_FLAG		BIT(PVRSGX_RT_CTL_ON_SHIFT)
+#define PVRSGX_RT_CTL_4X_SHIFT		1	/* a 4x (multisampled) render */
+#define PVRSGX_RT_CTL_4X_FLAG		BIT(PVRSGX_RT_CTL_4X_SHIFT)
+#define PVRSGX_RT_FLAGS_VAL		0x88
+#define PVRSGX_RT_FLAGS_4X_VAL		0xeaa26e26	/* the RT flags of a 4x render */
+
+/*
+ * The transfer command's words whose bits are known (pvrsgx_transfer.c);
+ * a word with none known is _RAW_ there.
+ */
+#define XTR_BG_OBJECT_BLOCK_SHIFT	4	/* its block offset, in 16-byte units */
+#define XTR_BG_OBJECT_MARK_MASK		GENMASK(25, 25)	/* set on every block offset */
+#define XTR_TILE_X_MASK			GENMASK(15, 0)	/* first_tile and last_tile */
+#define XTR_TILE_Y_SHIFT		16
+#define XTR_DST_SYNC_COUNT_VAL		1	/* num_dst: one destination */
 
 /**
  * struct pvrsgx_fw_transfer_cmd - One transfer: a 3D render of a background object
@@ -492,14 +517,14 @@ struct pvrsgx_fw_transfer_cmd {
 	u32 pixel_event_pds;
 	/** @pixel_event_rows: Its data rows. */
 	u32 pixel_event_rows;
-	/** @unk_2c: The core's pixel_event_cfg (1 on the SGX545). */
-	u32 unk_2c;
+	/** @unk_2c_RAW: The core's pixel_event_cfg (1 on the SGX545). */
+	u32 unk_2c_RAW;
 	/** @first_tile: First tile, x << 16 | y. */
 	u32 first_tile;
 	/** @last_tile: Last tile, x << 16 | y. */
 	u32 last_tile;
-	/** @unk_38: 0x80. */
-	u32 unk_38;
+	/** @unk_38_RAW: 0x80. */
+	u32 unk_38_RAW;
 	/** @pds_exec_base: PDS execution base: the pixel PDS heap. */
 	u32 pds_exec_base;
 	/* private: */
@@ -544,8 +569,11 @@ struct pvrsgx_fw_transfer_cmd {
 	/* private: */
 	u32 pad_144[20];
 	/* public: */
-	/** @unk_194: 0x7c00000. */
-	u32 unk_194;
+	/**
+	 * @unk_194_RAW: The microkernel ORs it into DMS_CTRL's partition
+	 * fields (pvrsgx_transfer.c, XFER_UNK194_*): 0x7c00000 by default.
+	 */
+	u32 unk_194_RAW;
 	/* private: */
 	u32 pad_198[10];
 };
@@ -554,7 +582,7 @@ static_assert(offsetof(struct pvrsgx_fw_transfer_cmd, zls_ctl) == 0x44);
 static_assert(offsetof(struct pvrsgx_fw_transfer_cmd, zls_req_base) == 0x58);
 static_assert(offsetof(struct pvrsgx_fw_transfer_cmd, size) == 0xa4);
 static_assert(offsetof(struct pvrsgx_fw_transfer_cmd, num_dst) == 0x130);
-static_assert(offsetof(struct pvrsgx_fw_transfer_cmd, unk_194) == 0x194);
+static_assert(offsetof(struct pvrsgx_fw_transfer_cmd, unk_194_RAW) == 0x194);
 static_assert(sizeof(struct pvrsgx_fw_transfer_cmd) == 0x1c0);
 
 #endif /* PVRSGX_FWIF_H */

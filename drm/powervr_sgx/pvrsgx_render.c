@@ -48,9 +48,7 @@
 #define TA_CTL			0x50000000
 /* 2x in X and in Y, ORed with the core's te_aa */
 #define TE_AA_4X		(BIT(31) | BIT(30))
-#define F32_1E_6		0x358637bd
-#define RT_FLAGS		0x88
-#define RT_FLAGS_4X		0xeaa26e26	/* the RT flags of a 4x render */
+#define F32_1E_6		0x358637bd	/* 1e-6 as a float; the TA's tile color clear too */
 #define RT_MAX_DIM		2048
 
 static u32 f32_one(void)
@@ -402,7 +400,7 @@ static void rt_numbers(struct pvrsgx_rt_numbers *r, u32 w, u32 h, u32 samples, u
 		big <<= 1;
 	r->tailptr_bytes = big * big * 4;
 	r->te_aa = aa == 2 ? TE_AA_4X : 0;	/* | the core's te_aa, at the kick */
-	r->rt_flags = aa == 2 ? RT_FLAGS_4X : RT_FLAGS;
+	r->rt_flags = aa == 2 ? PVRSGX_RT_FLAGS_4X_VAL : PVRSGX_RT_FLAGS_VAL;
 }
 
 static void rtds_release(struct kref *ref)
@@ -447,7 +445,8 @@ static void rtds_init_entry(struct pvrsgx_rt_dataset *s, int i)
 	rd->req_base_3d = r->pb->base;
 	rd->unk_08 = 0x80;
 	rd->unk_0c = 0x000f0000;
-	rd->rt_ctl = BIT(31) | (s->samples == 4 ? BIT(1) : 0);
+	rd->rt_ctl = PVRSGX_RT_CTL_ON_FLAG |
+		     (s->samples == 4 ? PVRSGX_RT_CTL_4X_FLAG : 0);
 	rd->stencil[0] = BIT(31);
 	rd->stencil[1] = BIT(31);
 	rd->bg_depth = f32_one();

@@ -30,32 +30,41 @@
  * kernel owns the HW transfer context, its command ring and the completion
  * sync, and writes the command from the client's CMD_TRANSFER stream.
  */
-#define XFER_CCB_BYTES		0x104c8	/* 0x10000 ring + slack for a command that wraps */
+#define XFER_CCB_BYTES		0x104c8	/* CCB_RING + slack for a command that wraps */
 #define XFER_TILES_X_MAX	127	/* 4096 pixels; the real limit is not known */
 #define XFER_TILES_Y_MAX	255
+/* The write and read offsets of a ring, two words. */
+#define XFER_CCBCTL_BYTES	8
+/* The kick's argument words (pvrsgx_transfer_job_build's data). */
+#define PVRSGX_TRANSFER_KICK_WORDS	6
+/* The transfer command's 0x38, whose meaning is unknown. */
+#define XFER_CMD_38_UNK_VAL	0x80
 
 /*
  * Word 1, the 3D's 0x04bc: 0x300 turns the background object on (ISP_BGOBJ,
  * sgx530-host-tiling.md), which is what makes the TSP run an object's pixel
  * program; 0x200 is a plain transfer's.
  */
-#define XFER_BG_OBJECT_ON	0x300
-#define XFER_BG_OBJECT_OFF	0x200
+#define XFER_BG_OBJECT_ON_VAL	0x300
+#define XFER_BG_OBJECT_OFF_VAL	0x200
 /*
  * Word 5, ISP_IPFMISC (the 3D's 0x0414): b8 processes empty tiles, and b16-19
  * the pass an object starts in. Pass 15 is the last, as the stock's renders use
  * (sgx544-a31-plan.md); at 0, partly hidden objects stall.
  */
-#define XFER_IPFMISC_PROCESS_EMPTY	BIT(8)
+#define XFER_IPFMISC_PROCESS_EMPTY_SHIFT	8
+#define XFER_IPFMISC_PROCESS_EMPTY_FLAG	BIT(XFER_IPFMISC_PROCESS_EMPTY_SHIFT)
+#define XFER_IPFMISC_PASS_MASK		GENMASK(19, 16)
 #define XFER_IPFMISC_PASS_SHIFT		16
-#define XFER_IPFMISC_PASS_LAST		0xf
-#define XFER_IPFMISC_PASS15		(XFER_IPFMISC_PASS_LAST << XFER_IPFMISC_PASS_SHIFT)
+#define XFER_IPFMISC_PASS_VAL_LAST	0xf
+#define XFER_IPFMISC_PASS15_VAL		\
+		FIELD_PREP(XFER_IPFMISC_PASS_MASK, XFER_IPFMISC_PASS_VAL_LAST)
 /*
  * Word 3, the 3D's 0x0404: the render type. 3 walks the background object alone
  * (a transfer); 0 reads region headers instead (sgx544-a31.md, "render type").
  */
-#define XFER_RENDER_TYPE_TRANSFER	3
-#define XFER_RENDER_TYPE_REGIONS	0
+#define XFER_RENDER_TYPE_VAL_TRANSFER	3
+#define XFER_RENDER_TYPE_VAL_REGIONS	0
 
 /*
  * Word 101 (+0x194), which the microkernel ORs into DMS_CTRL's partition fields
@@ -82,7 +91,7 @@ int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *
 	ctx->transfer = x;
 
 	err = pvrsgx_kobj_new(sdev, &x->ccb, PVRSGX_KRANGE_KDATA, XFER_CCB_BYTES, 0, NULL);
-	err = err ?: pvrsgx_kobj_new(sdev, &x->ccbctl, PVRSGX_KRANGE_KDATA, 8, 0, NULL);
+	err = err ?: pvrsgx_kobj_new(sdev, &x->ccbctl, PVRSGX_KRANGE_KDATA, XFER_CCBCTL_BYTES, 0, NULL);
 	err = err ?: pvrsgx_kobj_new(sdev, &x->done, PVRSGX_KRANGE_SYNC, SYNC_DATA_BYTES, 0, NULL);
 	err = err ?: pvrsgx_kobj_new(sdev, &x->hwctx, PVRSGX_KRANGE_KCODE,
 				     sizeof(struct pvrsgx_fw_hw_transfer_ctx), 0, NULL);
@@ -96,7 +105,7 @@ int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *
 
 	/* The words a transfer context needs; the rest stays zero. */
 	hw = (void *)kobj_cpu(x->hwctx);
-	hw->flags = 1;
+	hw->flags = PVRSGX_HW_TRANSFER_CTX_VAL;
 	hw->page_dir = pvrsgx_vm_pd_word(ctx->vm);
 	hw->ccb = kobj_va(x->ccb);
 	hw->ccb_ctl = kobj_va(x->ccbctl);
@@ -188,9 +197,9 @@ static int probe_xfer_n;
 module_param_array(probe_xfer, uint, &probe_xfer_n, 0644);
 MODULE_PARM_DESC(probe_xfer, "Bring-up (SGX530, SGX544): idx,value pairs for transfer command words 0-16, 43, 44 and 101 (default none)");
 
-#define PROBE_XFER_DMS	(offsetof(struct pvrsgx_fw_transfer_cmd, unk_194) / 4)
-#define PROBE_XFER_AC	(offsetof(struct pvrsgx_fw_transfer_cmd, pad_ac) / 4)
-static_assert(PROBE_XFER_AC == 0xac / 4);
+#define PROBE_XFER_DMS	(offsetof(struct pvrsgx_fw_transfer_cmd, unk_194_RAW) / sizeof(u32))
+#define PROBE_XFER_AC	(offsetof(struct pvrsgx_fw_transfer_cmd, pad_ac) / sizeof(u32))
+static_assert(PROBE_XFER_AC == 43);	/* the header's +0xac word */
 
 static void probe_xfer_words(struct pvrsgx_device *sdev, struct pvrsgx_fw_transfer_cmd *cmd)
 {
@@ -219,17 +228,27 @@ module_param(probe_pds_event_offset, bool, 0444);
 MODULE_PARM_DESC(probe_pds_event_offset, "Bring-up (SGX544): the transfer's pixel-event PDS address as an offset from the PDS pixel heap (default 0: a device address)");
 
 /* ISP_ZLSCTL on the SGX530, as the stock driver's renders set it (O, 2026-12-08). */
-#define ZLSCTL_LOADTILED	BIT(0)
-#define ZLSCTL_SLOADEN		BIT(1)
-#define ZLSCTL_ZLOADEN		BIT(2)
-#define ZLSCTL_STORETILED	BIT(3)
-#define ZLSCTL_ZSTOREEN		BIT(4)
-#define ZLSCTL_FORCEZLOAD	BIT(5)
-#define ZLSCTL_FORCEZSTORE	BIT(6)
-#define ZLSCTL_SSTOREEN		BIT(7)
-#define ZLSCTL_EXTENT_SHIFT	8	/* the last tile column, 16-pixel tiles */
-#define ZLS_STENCIL_ON		BIT(31)
-#define ZLS_ADDR_MASK		0x03fffff0
+#define ZLSCTL_LOADTILED_SHIFT		0
+#define ZLSCTL_LOADTILED_FLAG		BIT(ZLSCTL_LOADTILED_SHIFT)
+#define ZLSCTL_SLOADEN_SHIFT		1
+#define ZLSCTL_SLOADEN_FLAG		BIT(ZLSCTL_SLOADEN_SHIFT)
+#define ZLSCTL_ZLOADEN_SHIFT		2
+#define ZLSCTL_ZLOADEN_FLAG		BIT(ZLSCTL_ZLOADEN_SHIFT)
+#define ZLSCTL_STORETILED_SHIFT		3
+#define ZLSCTL_STORETILED_FLAG		BIT(ZLSCTL_STORETILED_SHIFT)
+#define ZLSCTL_ZSTOREEN_SHIFT		4
+#define ZLSCTL_ZSTOREEN_FLAG		BIT(ZLSCTL_ZSTOREEN_SHIFT)
+#define ZLSCTL_FORCEZLOAD_SHIFT		5
+#define ZLSCTL_FORCEZLOAD_FLAG		BIT(ZLSCTL_FORCEZLOAD_SHIFT)
+#define ZLSCTL_FORCEZSTORE_SHIFT	6
+#define ZLSCTL_FORCEZSTORE_FLAG		BIT(ZLSCTL_FORCEZSTORE_SHIFT)
+#define ZLSCTL_SSTOREEN_SHIFT		7
+#define ZLSCTL_SSTOREEN_FLAG		BIT(ZLSCTL_SSTOREEN_SHIFT)
+#define ZLSCTL_EXTENT_SHIFT		8	/* the last tile column, 16-pixel tiles */
+#define ZLS_STENCIL_FLAG_SHIFT		31
+#define ZLS_STENCIL_FLAG		BIT(ZLS_STENCIL_FLAG_SHIFT)
+/* A ZLS base's address, below the stencil flag. */
+#define ZLS_ADDR_MASK			GENMASK(25, 4)
 
 /*
  * SGX530 host tiling: depth and stencil loaded and stored, from the checked
@@ -245,19 +264,19 @@ static void transfer_zls(struct pvrsgx_fw_transfer_cmd *cmd,
 	if (!z->depth_addr && !z->stencil_addr)
 		return;
 	base = pvrsgx_zls530_base(z);
-	ctl = ZLSCTL_LOADTILED | ZLSCTL_STORETILED | t->base.last_tile_x << ZLSCTL_EXTENT_SHIFT;
+	ctl = ZLSCTL_LOADTILED_FLAG | ZLSCTL_STORETILED_FLAG | t->base.last_tile_x << ZLSCTL_EXTENT_SHIFT;
 	if (z->depth_addr) {
-		ctl |= ZLSCTL_ZSTOREEN | ZLSCTL_FORCEZSTORE;
+		ctl |= ZLSCTL_ZSTOREEN_FLAG | ZLSCTL_FORCEZSTORE_FLAG;
 		if (load)
-			ctl |= ZLSCTL_ZLOADEN | ZLSCTL_FORCEZLOAD;
+			ctl |= ZLSCTL_ZLOADEN_FLAG | ZLSCTL_FORCEZLOAD_FLAG;
 		cmd->zload_base = (z->depth_addr - base) & ZLS_ADDR_MASK;
 		cmd->zstore_base = cmd->zload_base;
 	}
 	if (z->stencil_addr) {
-		ctl |= ZLSCTL_SSTOREEN;
+		ctl |= ZLSCTL_SSTOREEN_FLAG;
 		if (load)
-			ctl |= ZLSCTL_SLOADEN;
-		cmd->sload_base = ZLS_STENCIL_ON | ((z->stencil_addr - base) & ZLS_ADDR_MASK);
+			ctl |= ZLSCTL_SLOADEN_FLAG;
+		cmd->sload_base = ZLS_STENCIL_FLAG | ((z->stencil_addr - base) & ZLS_ADDR_MASK);
 		cmd->sstore_base = cmd->sload_base;
 	}
 	cmd->zls_ctl = ctl;
@@ -297,9 +316,9 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
  * registers come with a real TA pass, step 4b.
  */
 #define SGX544_XFER_WALK_CTL			0x051c	/* the 3D's walk enable */
-#define   SGX544_XFER_WALK_ON			0xcc
+#define   SGX544_XFER_WALK_ON_VAL		0xcc
 #define SGX544_XFER_DEALLOC_3D			0x063c	/* the 3D's deallocate */
-#define   SGX544_XFER_DEALLOC_DONE		3
+#define   SGX544_XFER_DEALLOC_DONE_VAL		3
 #define SGX544_CR_ISP_RGN_BASE			0x0408	/* the region headers */
 #define SGX544_CR_RGN_ARRAY			0x050c	/* the region array */
 #define SGX544_CR_RGN_WALK			0x0510	/* the region array the core walks */
@@ -310,11 +329,11 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 #define SGX544_XFER_REG_0520			0x0520
 #define SGX544_XFER_REG_0524			0x0524
 #define SGX544_XFER_REG_0528			0x0528
-#define SGX544_XFER_STOCK_ONE			1	/* 0x048c and 0x0490 */
-#define SGX544_XFER_STOCK_04CC			0x188
-#define SGX544_XFER_STOCK_04DC			0x400
-#define SGX544_XFER_STOCK_0520			0x01004004	/* 0x0520 and 0x0524 */
-#define SGX544_XFER_STOCK_0528			0x10
+#define SGX544_XFER_STOCK_ONE_VAL		1	/* 0x048c and 0x0490 */
+#define SGX544_XFER_STOCK_04CC_VAL		0x188
+#define SGX544_XFER_STOCK_04DC_VAL		0x400
+#define SGX544_XFER_STOCK_0520_VAL		0x01004004	/* 0x0520 and 0x0524 */
+#define SGX544_XFER_STOCK_0528_VAL		0x10
 
 /* In the order the blit's r3d line wrote them, for a 3D-only render only. */
 void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
@@ -330,15 +349,15 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 	sgx_wr(sdev, SGX544_CR_ISP_RGN_BASE, rgn);
 	sgx_wr(sdev, SGX544_CR_RGN_ARRAY, rgn);
 	sgx_wr(sdev, SGX544_CR_RGN_WALK, rgn);
-	sgx_wr(sdev, SGX544_XFER_WALK_CTL, SGX544_XFER_WALK_ON);
-	sgx_wr(sdev, SGX544_XFER_DEALLOC_3D, SGX544_XFER_DEALLOC_DONE);
-	sgx_wr(sdev, SGX544_XFER_REG_048C, SGX544_XFER_STOCK_ONE);
-	sgx_wr(sdev, SGX544_XFER_REG_0490, SGX544_XFER_STOCK_ONE);
-	sgx_wr(sdev, SGX544_XFER_REG_04CC, SGX544_XFER_STOCK_04CC);
-	sgx_wr(sdev, SGX544_XFER_REG_04DC, SGX544_XFER_STOCK_04DC);
-	sgx_wr(sdev, SGX544_XFER_REG_0520, SGX544_XFER_STOCK_0520);
-	sgx_wr(sdev, SGX544_XFER_REG_0524, SGX544_XFER_STOCK_0520);
-	sgx_wr(sdev, SGX544_XFER_REG_0528, SGX544_XFER_STOCK_0528);
+	sgx_wr(sdev, SGX544_XFER_WALK_CTL, SGX544_XFER_WALK_ON_VAL);
+	sgx_wr(sdev, SGX544_XFER_DEALLOC_3D, SGX544_XFER_DEALLOC_DONE_VAL);
+	sgx_wr(sdev, SGX544_XFER_REG_048C, SGX544_XFER_STOCK_ONE_VAL);
+	sgx_wr(sdev, SGX544_XFER_REG_0490, SGX544_XFER_STOCK_ONE_VAL);
+	sgx_wr(sdev, SGX544_XFER_REG_04CC, SGX544_XFER_STOCK_04CC_VAL);
+	sgx_wr(sdev, SGX544_XFER_REG_04DC, SGX544_XFER_STOCK_04DC_VAL);
+	sgx_wr(sdev, SGX544_XFER_REG_0520, SGX544_XFER_STOCK_0520_VAL);
+	sgx_wr(sdev, SGX544_XFER_REG_0524, SGX544_XFER_STOCK_0520_VAL);
+	sgx_wr(sdev, SGX544_XFER_REG_0528, SGX544_XFER_STOCK_0528_VAL);
 }
 
 /* Write the 0x1c0-byte transfer command into the context's ring. */
@@ -354,23 +373,26 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	WRITE_ONCE(x->sent, true);
 	job->transfer.cmd_off = woff;
 	memset(cmd, 0, sizeof(*cmd));
-	cmd->bg_object = 0x2000000 | ((u32)in->bg_block_addr - base) >> 4;
-	cmd->bgobj_ctl = XFER_BG_OBJECT_OFF;
+	cmd->bg_object = XTR_BG_OBJECT_MARK_MASK |
+			 (((u32)in->bg_block_addr - base) >> XTR_BG_OBJECT_BLOCK_SHIFT);
+	cmd->bgobj_ctl = XFER_BG_OBJECT_OFF_VAL;
 	cmd->bg_depth = in->bg_depth_f32;
-	cmd->render_type = XFER_RENDER_TYPE_TRANSFER;
-	cmd->ipfmisc = XFER_IPFMISC_PROCESS_EMPTY;
+	cmd->render_type = XFER_RENDER_TYPE_VAL_TRANSFER;
+	cmd->ipfmisc = XFER_IPFMISC_PROCESS_EMPTY_FLAG;
 	cmd->req_base_3d = base;
-	cmd->rt_ctl = BIT(31);
-	cmd->rt_flags = 0x88;
+	cmd->rt_ctl = PVRSGX_RT_CTL_ON_FLAG;
+	cmd->rt_flags = PVRSGX_RT_FLAGS_VAL;
 	cmd->pixel_event_pds = pvrsgx_pds_event_addr(job->ctx->sdev, in->pixel_event_pds_addr);
 	if (probe_pds_event_offset && job->ctx->sdev->family->core == PVRSGX_CORE_SGX544)
 		cmd->pixel_event_pds = (u32)(in->pixel_event_pds_addr -
 					     pvrsgx_heaps(job->ctx->sdev)->pds_pixel.base);
 	cmd->pixel_event_rows = in->pixel_event_pds_rows;
-	cmd->unk_2c = job->ctx->sdev->family->pixel_event_cfg;
-	cmd->first_tile = in->first_tile_x << 16 | in->first_tile_y;
-	cmd->last_tile = in->last_tile_x << 16 | in->last_tile_y;
-	cmd->unk_38 = 0x80;
+	cmd->unk_2c_RAW = job->ctx->sdev->family->pixel_event_cfg;
+	cmd->first_tile = FIELD_PREP(XTR_TILE_X_MASK, in->first_tile_x) |
+			  ((u32)in->first_tile_y << XTR_TILE_Y_SHIFT);
+	cmd->last_tile = FIELD_PREP(XTR_TILE_X_MASK, in->last_tile_x) |
+			 ((u32)in->last_tile_y << XTR_TILE_Y_SHIFT);
+	cmd->unk_38_RAW = XFER_CMD_38_UNK_VAL;
 	/* Never the client's. */
 	cmd->pds_exec_base = pvrsgx_heaps(job->ctx->sdev)->pds_pixel.base;
 	/*
@@ -380,9 +402,9 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	 * Word 4 is the extension's region headers, which probe_xfer=4 still overrides.
 	 */
 	if (pvrsgx_transfer_sgx544_render(job)) {
-		cmd->bgobj_ctl = XFER_BG_OBJECT_ON;
-		cmd->render_type = XFER_RENDER_TYPE_REGIONS;
-		cmd->ipfmisc = XFER_IPFMISC_PASS15;	/* word 5: pass start 15, no process-empty */
+		cmd->bgobj_ctl = XFER_BG_OBJECT_ON_VAL;
+		cmd->render_type = XFER_RENDER_TYPE_VAL_REGIONS;
+		cmd->ipfmisc = XFER_IPFMISC_PASS15_VAL;	/* word 5: pass start 15, no process-empty */
 		cmd->rgn_base = job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
 		cmd->rt_ctl = 0;		/* word 7: no bit 31 */
 		cmd->first_tile = 0;		/* word 12: tile range (0,0) */
@@ -390,31 +412,31 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	}
 	/* SGX530 host tiling: the CPU's region headers and streams, not the tile range. */
 	if (ht->flags & DRM_POWERVR_SGX_EXT_SGX530_TRANSFER_HOST_TILED) {
-		cmd->bgobj_ctl = XFER_BG_OBJECT_ON;
-		cmd->render_type = XFER_RENDER_TYPE_REGIONS;
+		cmd->bgobj_ctl = XFER_BG_OBJECT_ON_VAL;
+		cmd->render_type = XFER_RENDER_TYPE_VAL_REGIONS;
 		cmd->rgn_base = ht->region_headers_addr;
 		/* Pass start 15, as stock renders; at 0, partly hidden objects stall. */
-		cmd->ipfmisc = XFER_IPFMISC_PASS15 | XFER_IPFMISC_PROCESS_EMPTY;
+		cmd->ipfmisc = XFER_IPFMISC_PASS15_VAL | XFER_IPFMISC_PROCESS_EMPTY_FLAG;
 		transfer_zls(cmd, &job->transfer.xfer);
 	}
 	cmd->size = sizeof(*cmd);
 	cmd->flags = job->transfer.dst_twiddled ? PVRSGX_TRANSFER_DST_TWIDDLED : 0;
 	/* The microkernel ORs this into DMS_CTRL's partition fields (b22-26). */
-	cmd->unk_194 = job->ctx->sdev->family->core == PVRSGX_CORE_SGX530 ?
+	cmd->unk_194_RAW = job->ctx->sdev->family->core == PVRSGX_CORE_SGX530 ?
 			      XFER_UNK194_RAW_SGX530 : XFER_UNK194_RAW_DEFAULT;
 	/* The SGX544's field is b22-25, and a plain transfer's is b25 alone. */
 	if (job->ctx->sdev->family->core == PVRSGX_CORE_SGX544)
-		cmd->unk_194 = XFER_UNK194_RAW_SGX544;
+		cmd->unk_194_RAW = XFER_UNK194_RAW_SGX544;
 #if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
 	probe_xfer_words(job->ctx->sdev, cmd);
 #endif
 
 	/* No source syncs; one destination, the kernel's completion sync. */
-	cmd->num_dst = 1;
+	cmd->num_dst = XTR_DST_SYNC_COUNT_VAL;
 	cmd->dst_read_pending = done[SYNC_READ_PENDING];
-	cmd->dst_read_complete = kobj_va(x->done) + SYNC_READ_COMPLETE * 4;
+	cmd->dst_read_complete = kobj_va(x->done) + SYNC_READ_COMPLETE * sizeof(u32);
 	cmd->dst_write_pending = done[SYNC_WRITE_PENDING]++;
-	cmd->dst_write_complete = kobj_va(x->done) + SYNC_WRITE_COMPLETE * 4;
+	cmd->dst_write_complete = kobj_va(x->done) + SYNC_WRITE_COMPLETE * sizeof(u32);
 	/* The microkernel sets write-complete to the pending value plus one. */
 	job->done_cpu = &done[SYNC_WRITE_COMPLETE];
 	job->done_val = cmd->dst_write_pending + 1;
@@ -424,7 +446,7 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	wmb();
 	kobj_cpu(x->ccbctl)[0] = x->ccb_woff;
 
-	memset(data, 0, 6 * sizeof(u32));
+	memset(data, 0, PVRSGX_TRANSFER_KICK_WORDS * sizeof(u32));
 	data[1] = kobj_va(x->hwctx);
 }
 
@@ -436,7 +458,7 @@ void pvrsgx_transfer_dump(struct seq_buf *sb, struct pvrsgx_job *job)
 	if (!x)
 		return;
 	pvrsgx_kobj_dump(sb, "xfer_hwctx", x->hwctx, 0, sizeof(struct pvrsgx_fw_hw_transfer_ctx));
-	pvrsgx_kobj_dump(sb, "xfer_ccbctl", x->ccbctl, 0, 8);
+	pvrsgx_kobj_dump(sb, "xfer_ccbctl", x->ccbctl, 0, XFER_CCBCTL_BYTES);
 	pvrsgx_kobj_dump(sb, "xfer_cmd", x->ccb, job->transfer.cmd_off,
 			 sizeof(struct pvrsgx_fw_transfer_cmd));
 	pvrsgx_kobj_dump(sb, "xfer_done", x->done, 0, SYNC_DATA_BYTES);

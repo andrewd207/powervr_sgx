@@ -41,9 +41,9 @@ void pvrsgx_ta_job_fini(struct pvrsgx_job *job);
  */
 #define SGX544_TA_DPM_FREE_LIST		0x0618	/* the free list's address */
 #define SGX544_TA_DPM_HEAD		0x0700	/* the free list's head page */
-#define SGX544_TA_DPM_PREV		0x0710	/* the page before it */
+#define SGX544_TA_DPM_PREV		0x0710	/* the page before it, low half */
 #define SGX544_TA_DPM_TAKEN		0x0724	/* pages taken, high half */
-#define SGX544_TA_DPM_TAKEN2		0x072c
+#define SGX544_TA_DPM_TAKEN2		0x072c	/* pages taken, low half */
 #define SGX544_TA_PAGE_SHIFT		16	/* a page number's shift in those */
 
 /* The TA's registers, its kick and waits, then the hand-over to the 3D. */

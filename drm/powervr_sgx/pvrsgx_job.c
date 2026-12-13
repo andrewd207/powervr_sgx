@@ -52,6 +52,18 @@
 #define PVRSGX_MAX_JOBS		64
 #define PVRSGX_MAX_SYNC_OPS	64
 #define PVRSGX_JOB_TIMEOUT_MS	2000
+
+/* SLC (System Level Cache) registers and invalidation bits (sgx544-a31.md, "Cache units").
+ * The SLC caches the USSE's requests; without invalidation, stale data from a previous
+ * job persists across rmmod/insmod. SLC_CTRL_FLUSH_INV flushes and invalidates in one write. */
+#define SGX_CR_MASTER_SLC_CTRL_FLUSH_INV	0x4d34	/* flush + invalidate register */
+#define SLC_FLUSH_INV_ALL			0xf0	/* b4 all, b5 vertex, b6 pixel, b7 event */
+
+/* Invalidate the SLC before a job, so no stale data from a previous job is read. */
+static void pvrsgx_slc_invalidate(struct pvrsgx_device *sdev)
+{
+	sgx_wr(sdev, SGX_CR_MASTER_SLC_CTRL_FLUSH_INV, SLC_FLUSH_INV_ALL);
+}
 static int job_timeout_ms = -1;
 module_param(job_timeout_ms, int, 0444);
 MODULE_PARM_DESC(job_timeout_ms,
@@ -616,6 +628,8 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	pvrsgx_probe_init_late(sdev);
 	pvrsgx_prime_flush(job, false);
 	WRITE_ONCE(job->ctx->vm->ran_gen, sdev->fw_gen + 1);
+	/* Invalidate the SLC before any job, so no stale data from a previous job is read. */
+	pvrsgx_slc_invalidate(sdev);
 	if (job->type == DRM_POWERVR_SGX_JOB_TYPE_RENDER) {
 		mutex_lock(&sdev->kobj_lock);
 		sdev->renders_submitted++;

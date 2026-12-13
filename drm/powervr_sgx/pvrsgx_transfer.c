@@ -242,6 +242,20 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	cmd->unk_38 = 0x80;
 	/* Never the client's. */
 	cmd->pds_exec_base = pvrsgx_heaps(job->ctx->sdev)->pds_pixel.base;
+	/*
+	 * SGX544 3D-only render: the words the probe_xfer used to set (sgx544-a31.md,
+	 * "Driver integration plan" step 2). The 3D-only render has no host-tiled extension,
+	 * so these are set here instead of by probe_xfer.
+	 */
+	if (job->ctx->sdev->family->core == 544 &&
+	    !(ht->flags & DRM_POWERVR_SGX_EXT_SGX530_TRANSFER_HOST_TILED)) {
+		cmd->unk_04 = 0x300;		/* word 1: background object on */
+		cmd->unk_0c = 0;		/* word 3: render type 0 (not 3) */
+		cmd->ipfmisc = 0xf0000;		/* word 5: pass start 15, no process-empty */
+		cmd->rt_ctl = 0;		/* word 7: no bit 31 */
+		cmd->first_tile = 0;		/* word 12: tile range (0,0) */
+		cmd->last_tile = 0;		/* word 13: tile range (0,0) */
+	}
 	/* SGX530 host tiling: the CPU's region headers and streams, not the tile range. */
 	if (ht->flags & DRM_POWERVR_SGX_EXT_SGX530_TRANSFER_HOST_TILED) {
 		cmd->unk_04 = 0x300;

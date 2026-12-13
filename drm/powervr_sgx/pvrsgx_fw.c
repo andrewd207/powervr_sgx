@@ -442,9 +442,9 @@ void pvrsgx_fw_hostctl_set(struct pvrsgx_device *sdev, unsigned int word, u32 v)
 #define UKFW_LIMM_W0_PLACEHOLDER	0x0dbeef
 /* Word 1's value bits: 21-25 of the value (b4-8), 26-31 (b12-17). */
 #define UKFW_LIMM_W1_LO_MASK		GENMASK(8, 4)
-#define UKFW_LIMM_W1_LO_FROM_VAL	17	/* v >> this fills the low part */
+#define UKFW_LIMM_W1_LO_FROM_VAL	21	/* the value's bits 21-25 fill the low part */
 #define UKFW_LIMM_W1_HI_MASK		GENMASK(17, 12)
-#define UKFW_LIMM_W1_HI_FROM_VAL	26	/* v >> this fills the high part */
+#define UKFW_LIMM_W1_HI_FROM_VAL	26	/* the value's bits 26-31 fill the high part */
 
 /*
  * Fill one of the microkernel's limm placeholders (word 0 0x?dbeef, the value

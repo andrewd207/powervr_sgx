@@ -104,8 +104,7 @@
 #define SGX544_TA_TILE_RANGE_Y_SHIFT	16
 #define SGX544_TA_TILE_NONE_VAL		0
 #define SGX544_TA_TILE_RANGE_START_VAL	FIELD_PREP(SGX544_TA_TILE_RANGE_X_MASK, 0)	/* (0, 0) */
-#define SGX544_TA_TILE_XY_RENDER_VAL	((1u << SGX544_TA_TILE_RANGE_Y_SHIFT) | \
-					 (1u << SGX544_TA_TILE_RANGE_X_SHIFT))	/* (1, 1) */
+#define SGX544_TA_TILE_XY_RAW_RENDER	0x01004004	/* 0x0208, 0x020c: the working render's word; its fields are not yet known */
 #define SGX544_TA_TILE_WH_RENDER_VAL	0x1001
 #define SGX544_TA_TILE_FLAGS_RENDER_VAL	0x10
 #define SGX544_TA_TILE_TA_FLAGS_RENDER_VAL	0x01400000
@@ -410,9 +409,9 @@ static int ta_pass(struct pvrsgx_job *job)
 
 	/* The TA's request base and the tiling set, at the kernel's addresses. */
 	ta_wr(sdev, SGX_CR_BIF_TA_REQ_BASE, ta->pb->base);
-	ta_wr(sdev, SGX544_TA_TILE_X, SGX544_TA_TILE_RANGE_START_VAL);
-	ta_wr(sdev, SGX544_TA_TILE_Y, SGX544_TA_TILE_RANGE_START_VAL);
-	ta_wr(sdev, SGX544_TA_TILE_Z, SGX544_TA_TILE_RANGE_START_VAL);
+	ta_wr(sdev, SGX544_TA_TILE_X, SGX544_TA_TILE_NONE_VAL);
+	ta_wr(sdev, SGX544_TA_TILE_Y, SGX544_TA_TILE_XY_RAW_RENDER);
+	ta_wr(sdev, SGX544_TA_TILE_Z, SGX544_TA_TILE_XY_RAW_RENDER);
 	ta_wr(sdev, SGX544_TA_TILE_WH, SGX544_TA_TILE_WH_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_FLAGS, SGX544_TA_TILE_FLAGS_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_TA_FLAGS, SGX544_TA_TILE_TA_FLAGS_RENDER_VAL);

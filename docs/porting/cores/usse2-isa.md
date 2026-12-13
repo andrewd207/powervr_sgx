@@ -341,17 +341,14 @@ this lab's first re-run printed only l23-24 as following the number, with l25-26
 confounders. A fixed-shape attempt with the result in v0 to v7 likewise could not hold
 all programs at one form. **Not settled**; no field is pinned.
 
-**Negate.** In the fma's high word, **h3 negates the addend** and **h5 negates the
-product**: `p*q - r` turns h3 on, and `(-p)*q` and `p*(-q)` both turn h5 on (the two are
-the same negated product). **probable** — each bit over a 0/1 pair of fixed-shape
-shaders (`-a0*a1+a2` and `-a1*a0+a2` set h5, `a0*a1-a2` sets h3), fieldmap with no
-`warn:`; two values each.
-
 **Abs.** Holds as before: both `abs`-of-a-product-operand shaders (`abs(a0)*a1` and
 `abs(a1)*a0`) turn on the **same** bits — **h6** (the product's abs) together with
 **word 0, l13** — while `abs` of the addend turns on **h4** alone; h18 is not set by
-these. **probable** for h6 and h4 (0/1 pairs, two values each; the pairs move other bits
-too, so l13 is not pinned); l13's meaning is not known.
+these. **probable** for h4 (0/1 pairs, two values each; the pairs move other bits too,
+so l13 is not pinned); l13's meaning is not known. h6 is also the only bit an
+`abs(a0) * a1 + a2` and a plain `a0 * a1 + a2` differ in over a 6-value re-check with
+no `warn:` (`fmaW-abs`), so h6 is **confirmed**; so is h18, the second operand's abs
+(paragraph below).
 
 **The destination temporary: not isolated.** An fma word has room for one nine-bit field
 (bits 0-18 with 30-31, or the high word), and a temporary in it moves with its source and
@@ -377,10 +374,6 @@ through a source field; every run warns), `fmad4-dst-a` (chains of 3 to 8 fmas: 
 is not the fma, it warns), `fmad4-dst-b` (two variants, the multiply's word and class
 change, it warns). The shaders are `vfmad_tdst_*` and `vfmad_chain*` in `gen.py`.
 
-**Not settled.** The destination is a temporary's number; where it sits, whether a bank
-bit marks a temporary, and how a varying or a temporary as a *source* is encoded remain
-open (the shaders grew or kept too few words to isolate them).
-
 Manifests: `fmad3-dst` (the destination experiment), `fmad3-neg0/1/2`,
 `fmad3-abs0/1/2` (fixed-shape 0/1 pairs), `fmad3-src00/01/02`, `fmad3-src2u` (the
 sources, run with `OUTDIR` `usse2/lab/fmad2/o2`).
@@ -403,13 +396,66 @@ the load's class and the program's length differed. Re-run here as separate 0/1 
 (`fmad3-src00/01/02`, `fmad3-src2u`) they print no `warn:` and pin no bit, so that
 stays **not settled**.
 
-**Not settled.** The destination is a temporary's number; where it sits, whether a bank
-bit marks a temporary, and how a varying or a temporary as a *source* is encoded remain
-open (the shaders grew or kept too few words to isolate them).
-
 Manifests: `fmad3-dst` (the destination experiment), `fmad3-neg0/1/2`,
 `fmad3-abs0/1/2` (fixed-shape 0/1 pairs), `fmad3-src00/01/02`, `fmad3-src2u` (the
 sources, run with `OUTDIR` `usse2/lab/fmad2/o2`).
+
+**The modifier bits (oracle).** One-bit fields at the top of the high word carry the
+product's and addend's modifiers, in both the one-word and the two-word forms (below).
+**h2 = multiply**: 0 in a plain multiply-add, 1 where the product is formed in the same
+form as a multiply-add rather than loaded — `k * k + k`, `k * p + p` and `k * p * p`
+(`fmaW-fill`: h2 moves against its inverse). **h3 = addend negated** (`a0 * a1 - a2`).
+**h5 = product negated** (`-a0 * a1 + a2`). **h6 = the first product operand's abs**
+(`abs(p) * q`), **h18 = the second's** (`p * abs(q)`; `fmaW-abs`, `fmaW-absq`). h4 sits
+between h3 and h5 and is not pinned (it was probable for the addend's abs). **confirmed**
+for h3, h5, h6, h18 (4-6 distinct values, the set alternating the two values, no
+`warn:`); **probable** for h2 (its pair changes the program's length too). Where the
+two-word form keeps the product's operand's abs/negate is unknown.
+
+**How wide the fma's encoding is (oracle + corpus).** Every fma this corner compiled
+writes one or two words. The shaders: the ones above; a 20-shader set varying the
+addend's register (`a0*a1+a2`, `a0*a1+a1`, `a1*a2+a3`, `a2*a3+a0`, `a3*a3+a3` and
+`k0*k1+k1`); products of uniforms or a uniform with an attribute, and products of
+constant immediates; `-`/`abs` on either operand; a one-lane result, `a0.x*a1.y+a2.x`;
+a long program with four values live before the result is stored. **One-word form:** a
+single class 0x00 word, at the end of the program, whose product is of attribute
+operands (`a0000084` for `a0*a1+a2`). **Two-word form:** a class 0x00 word
+(`e0840140`-`f0401186` shaped, the product) followed by a class 0x08 word with h27 set
+(`f100…`, `a084…` shaped, the add and the next-instruction control). Which form appears
+depends on what precedes the fma, not on the operation.
+
+So the encoding is not a low word of 18 bits plus unused l19-31: in either form l0-l31
+all change across samples (`a0000084`, `f0000145`, `e0004142`, `a1c41141`). Bits that
+hold still over the whole census (394 distinct two-word-form pairs, 88 one-word-form
+words, about 170 class-0x08 words, from this corner's outputs and the earlier
+`fmad2`/`fmad3`/`fmad4` runs):
+- class 0x00 word (either form): **l21 is 0** in every sampled word; nothing else of
+  l0-31 is constant. **corpus**, not fieldmap.
+- class 0x08 word: **h23 = 1** and **h27 = 1** in every sampled word; **l27-l30 = 0**.
+  **corpus**. Its h2-h4 move only with the class-0x07 copy beside it, in the first word
+  of a program, and are not read.
+
+**One field does follow: the source** (oracle). Raising a source's index by one between
+otherwise identical programs moves **l28 and l30**: the addend `r` to `q` (`fmaW-aa851`:
+`a0000084`, then `a0000082`), a product operand's change (`fmaW-src1`), and the
+four-value `fmaW-load` pair alike. Each of those also moves the class-0x07 copy in the
+first word's slot (l0-l8, l13: `fmaW-lane` shows the same bits for an unrelated change).
+The uniform-product form `e00411c0` has l30 = 1, so bit 1 of a source's number is l30.
+Any field spanning *l30-l31* absorbs source changes and so can never follow a label,
+which rules out the earlier "word 1 l30-31". **probable**: l31 is 0 in every sampled
+word, and no fieldmap goes past a 0 label bit, so whether a 4-bit source number's other
+bits are l28, l29 and l31 is unknown.
+
+Bits that move only inside a family and were not chased: l23, l22, l14, l12, h0, h1.
+
+Manifests (compiler workspace `usse2/lab/fmaW/man`: the `gen.py` `vfma_*` shaders compiled
+there, the manifest copies and older `o1`/`o3` outputs beside them): `fmaW-aa851` (l28,
+l30), `fmaW-src1` (l28, l30), `fmaW-load` (l28, l30), `fmaW-shot` (h3, over 5 values),
+`fmaW-abs` (h6), `fmaW-absq` (h18, with l13), `fmaW-sub3` (h3), `fmaW-neg5` (h5),
+`fmaW-fill` (h2), `fmaW-lane` (l13, h15), `fmaW-h12` (l2 and l13), `fmaW-addend` (l7-l9,
+other encodings of the addend); every one with no `warn:`. (`fmaW-mult2` warns and was
+dropped.) `fmad3-neg0` and `fmad3-abs0` as 4-value repeats print stray bits from runs
+that start before the "main" line; only their 0/1 reading is used.
 
 ### 0x07: vector moves (oracle, 2026-12-13, re-measured 2026-12-13)
 

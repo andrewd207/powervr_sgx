@@ -128,6 +128,37 @@ def fmad():
     return out
 
 
+def fma_width():
+    """class 0x00 fma width (docs, float classes): the addend's and product's sources,
+    the operands written swapped, the modifier bits, and a long program."""
+    VH = "".join(f"varying vec4 w{i};" for i in range(4)) + "\n"
+    out = []
+    out.append(vert("vfma_aa", "gl_Position = p * q + r;"))
+    out.append(vert("vfma_aa_r1", "gl_Position = p * q + q;"))
+    out.append(vert("vfma_aa_p1", "gl_Position = q * r + p;"))
+    out.append(vert("vfma_aa_r3", "gl_Position = r * r + r;"))
+    out.append(vert("vfma_aa_sp", "gl_Position = p * q + r.x;"))
+    out.append(vert("vfma_aa_sw", "gl_Position = q * p + r;"))
+    out.append(vert("vfma_aa_p", "gl_Position = q * r + q;"))
+    out.append(vert("vfma_sub", "gl_Position = p * q - r;"))
+    out.append(vert("vfma_negp", "gl_Position = (-p) * q + r;"))
+    out.append(vert("vfma_absp", "gl_Position = abs(p) * q + r;"))
+    out.append(vert("vfma_absq", "gl_Position = p * abs(q) + r;"))
+    out.append(vert("vfma_kk", "gl_Position = k * k + r;"))
+    # a product of uniforms, then mixed products: the source numbers, a k0 * a0 style
+    out.append(vert("vfma_uu", "gl_Position = k * k + k;"))
+    out.append(vert("vfma_ku", "gl_Position = k * p + k;"))
+    out.append(vert("vfma_kk2", "gl_Position = k * p * p;"))
+    # long: many live values first, then the fma
+    out.append(vert("vfma_long",
+                    "mediump float m; w0 = p; w1 = q; w2 = r; w3 = p;"
+                    " gl_Position = r * q;", VH))
+    out.append(vert("vfma_long2",
+                    "mediump float m; w0 = p; w1 = q; w2 = r; w3 = p;"
+                    " gl_Position = q * q;", VH))
+    return out
+
+
 def integer():
     out = []
     # GLSL ES 1.00 int: does the compiler use integer instructions at all?
@@ -340,7 +371,7 @@ def fb():
 
 def main():
     import sys
-    fams = (moves, consts, alu, fmad, integer, flow, memory, texture, vmovs, ext)
+    fams = (moves, consts, alu, fmad, fma_width, integer, flow, memory, texture, vmovs, ext)
     if sys.argv[1:] == ["--rewrite-bases"]:
         fams = (rewrite_bases,)
     elif sys.argv[1:] == ["--consts"]:

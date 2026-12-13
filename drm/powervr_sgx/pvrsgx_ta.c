@@ -125,6 +125,17 @@
 #define SGX544_TA_DPM_TAKEN2		0x072c
 #define SGX544_TA_PAGE_SHIFT		16
 
+/*
+ * The TA's pass runs on core 0 alone. MASTER_CORE's b0-1 hold the number of
+ * enabled cores minus one, and the power-up leaves both cores on; with both on
+ * the master shares the TA out, the second core has no TA state, and the pass
+ * ends in a page fault at 0x20 by the TA requestor instead of TA_FINISHED
+ * (sgx544-a31.md, RT1 against RT2). The 3D after the hand-over runs on both, as
+ * the copy does, so the value the pass found is put back at its end.
+ */
+#define SGX544_TA_MASTER_CORE	SGX544_CR_MASTER_CORE
+#define SGX544_TA_MASTER_ONE_CORE	0u	/* one core enabled: core 0 */
+
 /* The tail pointers, sized from the tile range. */
 #define SGX544_TA_TAIL_BYTES		4	/* one word per tail-pointer entry */
 
@@ -335,7 +346,7 @@ static void ta_dir_log(struct pvrsgx_device *sdev)
  * the TA's half-made counters, and the 3D writing through that free list hangs
  * the SoC. The caller fails the job and resets the core.
  */
-int pvrsgx_ta_setup(struct pvrsgx_job *job)
+static int ta_pass(struct pvrsgx_job *job)
 {
 	struct pvrsgx_device *sdev = job->ctx->sdev;
 	struct pvrsgx_ta_ctx *ta = job->transfer.ta;
@@ -343,8 +354,6 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job)
 	u32 pd = pvrsgx_mmu_pd_addr(job->ctx->vm->mmu);
 	u32 err;
 
-	if (!ta)
-		return 0;
 	ta->sent = true;
 
 	/*
@@ -422,4 +431,27 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job)
 	pvrsgx_ta_handover(sdev, 0);
 	return ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVT_HANDOVER_DONE,
 		      SGX544_TA_WAIT_HANDOVER, pd);
+}
+
+/*
+ * The TA's pass on core 0 alone, whatever MASTER_CORE held before it: the
+ * second core's copy of the tiling set stays at its reset value, and a TA the
+ * master shares out does not finish (SGX544_TA_MASTER_ONE_CORE above). The
+ * value is put back whether the pass finished or not, so the 3D and the next
+ * job find the cores they were given.
+ */
+int pvrsgx_ta_setup(struct pvrsgx_job *job)
+{
+	struct pvrsgx_device *sdev = job->ctx->sdev;
+	u32 cores;
+	int err;
+
+	if (!job->transfer.ta)
+		return 0;
+
+	cores = sgx_rd(sdev, SGX544_TA_MASTER_CORE);
+	ta_wr(sdev, SGX544_TA_MASTER_CORE, SGX544_TA_MASTER_ONE_CORE);
+	err = ta_pass(job);
+	ta_wr(sdev, SGX544_TA_MASTER_CORE, cores);
+	return err;
 }

@@ -29,6 +29,10 @@
 #include "pvrsgx_mmu.h"
 #include "pvrsgx_render.h"
 
+/* How long a poll that sleeps between reads waits: at least 20 us, at most 50. */
+#define PVRSGX_POLL_SLEEP_MIN_US	20
+#define PVRSGX_POLL_SLEEP_MAX_US	50
+
 int pvrsgx_poll(struct pvrsgx_device *sdev, const u32 *addr, u32 mask, u32 val,
 		unsigned int timeout_us)
 {
@@ -39,7 +43,7 @@ int pvrsgx_poll(struct pvrsgx_device *sdev, const u32 *addr, u32 mask, u32 val,
 			return 0;
 		if (ktime_after(ktime_get(), end))
 			return (READ_ONCE(*addr) & mask) == val ? 0 : -ETIMEDOUT;
-		usleep_range(20, 50);
+		usleep_range(PVRSGX_POLL_SLEEP_MIN_US, PVRSGX_POLL_SLEEP_MAX_US);
 	}
 }
 
@@ -50,7 +54,7 @@ int pvrsgx_poll(struct pvrsgx_device *sdev, const u32 *addr, u32 mask, u32 val,
  * (X's pixmaps, #36). A pooled page stays charged to the cgroup that first
  * allocated it.
  */
-#define PVRSGX_POOL_MAX 2048 /* pages: 8 MiB */
+#define PVRSGX_POOL_MAX_PAGES		2048 /* pages: 8 MiB */
 
 /* Up to n pages from the pool into pages; how many. */
 static unsigned int pool_take(struct pvrsgx_device *sdev, struct page **pages, unsigned int n)
@@ -73,7 +77,7 @@ static void pool_give(struct pvrsgx_device *sdev, struct page **pages, unsigned 
 	unsigned int i;
 
 	spin_lock(&sdev->pool.lock);
-	for (i = 0; i < n && sdev->pool.count < PVRSGX_POOL_MAX; i++) {
+	for (i = 0; i < n && sdev->pool.count < PVRSGX_POOL_MAX_PAGES; i++) {
 		list_add(&pages[i]->lru, &sdev->pool.pages);
 		sdev->pool.count++;
 	}
@@ -236,10 +240,12 @@ void pvrsgx_kmem_release(struct pvrsgx_device *sdev, struct pvrsgx_kmem *km)
 }
 
 /* A few core clocks for a register write to take effect. */
+#define PVRSGX_RESET_SETTLE_US		1
+
 static void reset_sleep(struct pvrsgx_device *sdev)
 {
 	sgx_rd(sdev, SGX_CR_SOFT_RESET);
-	udelay(1);
+	udelay(PVRSGX_RESET_SETTLE_US);
 }
 
 static void soft_reset(struct pvrsgx_device *sdev, bool bif)
@@ -275,7 +281,7 @@ static void inval_dc(struct pvrsgx_device *sdev)
 	const struct pvrsgx_core_regs *cr = sdev->cr;
 
 	if (!cr->bif_ctrl_inval) {
-		sgx_wr(sdev, SGX_CR_BIF_CTRL, SGX_CR_BIF_CTRL_INVALDC);
+		sgx_wr(sdev, SGX_CR_BIF_CTRL, SGX_CR_BIF_CTRL_INVALDC_FLAG);
 		sgx_wr(sdev, SGX_CR_BIF_CTRL, 0);
 	} else {
 		for (u32 n = 0; n < bif_banks(sdev); n++) {
@@ -316,12 +322,12 @@ void pvrsgx_probe_list3d(struct pvrsgx_device *sdev, u32 list, u32 pd, bool bank
 {
 	const struct pvrsgx_core_regs *cr = sdev->cr;
 	u32 edm = pvrsgx_dirlist_edm(sdev);
-	u32 bank = FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_EDM, edm);
+	u32 bank = FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_EDM_MASK, edm);
 
 	if (!list || list >= edm)
 		return;
 	if (pd)
-		bank |= FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_3D, list);
+		bank |= FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_3D_MASK, list);
 	for (u32 n = 0; n < bif_banks(sdev); n++) {
 		sgx_wr(sdev, bif_bank(sdev, n) + sgx_cr_bif_dir_list_base(list), pd);
 		if (n || bank0 || !pd)
@@ -347,7 +353,7 @@ static void mp_clocks_on(struct pvrsgx_device *sdev)
 static void mp_reset_sleep(struct pvrsgx_device *sdev)
 {
 	sgx_rd(sdev, sdev->family->mp->master_soft_reset);
-	udelay(1);
+	udelay(PVRSGX_RESET_SETTLE_US);
 }
 
 /*
@@ -387,8 +393,8 @@ static void mp_reset(struct pvrsgx_device *sdev)
 	if (mp->slc_ctrl_bypass)
 		sgx_wr(sdev, mp->slc_ctrl_bypass, mp->slc_ctrl_bypass_init);
 
-	sgx_wr(sdev, SGX_CR_CLKGATECTL, SGX_CLKG_ALL(cr->clkgatectl_units, SGX_CLKG_AUTO));
-	sgx_wr(sdev, cr->clkgatectl2, SGX_CLKG_ALL(cr->clkgatectl2_units, SGX_CLKG_AUTO));
+	sgx_wr(sdev, SGX_CR_CLKGATECTL, SGX_CLKG_ALL(cr->clkgatectl_units, SGX_CLKG_VAL_AUTO));
+	sgx_wr(sdev, cr->clkgatectl2, SGX_CLKG_ALL(cr->clkgatectl2_units, SGX_CLKG_VAL_AUTO));
 
 	for (u32 n = 0; n < bif_banks(sdev); n++) {
 		u32 b = bif_bank(sdev, n);
@@ -401,7 +407,7 @@ static void mp_reset(struct pvrsgx_device *sdev)
 		       pvrsgx_mmu_pd_addr(sdev->kernel_mmu));
 		sgx_wr(sdev, b + sgx_cr_bif_dir_list_base(0),
 		       pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
-		sgx_wr(sdev, b + cr->bif_bank0, FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_EDM, edm));
+		sgx_wr(sdev, b + cr->bif_bank0, FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_EDM_MASK, edm));
 	}
 	inval_dc(sdev);
 }
@@ -413,7 +419,7 @@ static void mp_reset(struct pvrsgx_device *sdev)
 u32 pvrsgx_reset_bif_value(struct pvrsgx_device *sdev, u32 i)
 {
 	if (i == sdev->family->num_dir_lists)
-		return FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_EDM, pvrsgx_dirlist_edm(sdev));
+		return FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_EDM_MASK, pvrsgx_dirlist_edm(sdev));
 	if (i == pvrsgx_dirlist_edm(sdev))
 		return pvrsgx_mmu_pd_addr(sdev->kernel_mmu);
 	if (!i)
@@ -471,7 +477,7 @@ void pvrsgx_reset(struct pvrsgx_device *sdev, bool recovery)
 	}
 
 	sgx_wr_opt(sdev, sdev->cr->bif_bank0,
-		   FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_EDM, pvrsgx_dirlist_edm(sdev)));
+		   FIELD_PREP(SGX_CR_BIF_BANK0_INDEX_EDM_MASK, pvrsgx_dirlist_edm(sdev)));
 	/* With one directory list the EDM's is list 0, set below. */
 	if (pvrsgx_dirlist_edm(sdev))
 		sgx_wr(sdev, sgx_cr_bif_dir_list_base(pvrsgx_dirlist_edm(sdev)),
@@ -518,7 +524,7 @@ static void event_timer_off(struct pvrsgx_device *sdev)
 {
 	sgx_wr(sdev, SGX_CR_EVENT_TIMER, 0);
 	sgx_wr(sdev, SGX_CR_EVENT_HOST_ENABLE,
-	       sgx_rd(sdev, SGX_CR_EVENT_HOST_ENABLE) & ~SGX_CR_EVENT_STATUS_TIMER);
+	       sgx_rd(sdev, SGX_CR_EVENT_HOST_ENABLE) & ~SGX_CR_EVENT_STATUS_TIMER_FLAG);
 }
 
 /*
@@ -534,14 +540,14 @@ static bool irq_timer(struct pvrsgx_device *sdev)
 	if (atomic_read(&t->left) <= 0)
 		return false;
 	status = sgx_rd(sdev, SGX_CR_EVENT_STATUS);
-	if (!(status & SGX_CR_EVENT_STATUS_TIMER))
+	if (!(status & SGX_CR_EVENT_STATUS_TIMER_FLAG))
 		return false;
 	cmpxchg(&t->status, 0, status);
 	atomic_inc(&t->count);
 	if (!atomic_dec_if_positive(&t->left))
 		event_timer_off(sdev);
 	sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR,
-	       SGX_CR_EVENT_STATUS_TIMER | SGX_CR_EVENT_HOST_CLEAR_MASTER_INTERRUPT);
+	       SGX_CR_EVENT_STATUS_TIMER_FLAG | SGX_CR_EVENT_HOST_CLEAR_MASTER_INTERRUPT_FLAG);
 	return true;
 }
 
@@ -561,13 +567,13 @@ static irqreturn_t pvrsgx_irq(int irq, void *arg)
 	for (;;) {
 		status = sgx_rd(sdev, SGX_CR_EVENT_STATUS) &
 			 sgx_rd(sdev, SGX_CR_EVENT_HOST_ENABLE);
-		if (!(status & SGX_CR_EVENT_STATUS_SW_EVENT)) {
+		if (!(status & SGX_CR_EVENT_STATUS_SW_EVENT_FLAG)) {
 			vdc_ack(sdev);
 			break;
 		}
 		trace_pvrsgx_irq(status);
 		sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR,
-		       SGX_CR_EVENT_HOST_CLEAR_SW_EVENT | SGX_CR_EVENT_HOST_CLEAR_MASTER_INTERRUPT);
+		       SGX_CR_EVENT_HOST_CLEAR_SW_EVENT_FLAG | SGX_CR_EVENT_HOST_CLEAR_MASTER_INTERRUPT_FLAG);
 		/* The display latches the SGX's line: clear it after the source. */
 		vdc_ack(sdev);
 		atomic_inc(&sdev->irq_count);
@@ -917,7 +923,9 @@ void pvrsgx_bif_fault_log(struct pvrsgx_device *sdev, u32 client_pd)
 		"BIF: int stat 0x%08x (requestors 0x%x, type %u), fault 0x%08x (page 0x%08x, CID %u, SB %u), bank0 0x%08x, bank set 0x%08x\n",
 		stat, stat & cr->bif_int_stat_fault_req,
 		(stat & cr->bif_int_stat_fault_type) >> __ffs(cr->bif_int_stat_fault_type),
-		fault, fault & cr->bif_fault_addr, fault & 0xf, (fault >> 4) & 0x1f,
+		fault, fault & cr->bif_fault_addr,
+		(u32)FIELD_GET(PVRSGX_BIF_FAULT_CID_MASK, fault),
+		(u32)FIELD_GET(PVRSGX_BIF_FAULT_SB_MASK, fault),
 		cr->bif_bank0 ? sgx_rd(sdev, cr->bif_bank0) : 0,
 		cr->bif_bank_set ? sgx_rd(sdev, cr->bif_bank_set) : 0);
 	if (client_pd)
@@ -992,19 +1000,19 @@ void pvrsgx_event_timer_run(struct pvrsgx_device *sdev, u32 period, u32 n)
 	t->wanted = n;
 	t->status = 0;
 	sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR,
-	       SGX_CR_EVENT_STATUS_TIMER | SGX_CR_EVENT_HOST_CLEAR_MASTER_INTERRUPT);
+	       SGX_CR_EVENT_STATUS_TIMER_FLAG | SGX_CR_EVENT_HOST_CLEAR_MASTER_INTERRUPT_FLAG);
 	atomic_set(&t->left, n);
 	sgx_wr(sdev, SGX_CR_EVENT_HOST_ENABLE,
-	       sgx_rd(sdev, SGX_CR_EVENT_HOST_ENABLE) | SGX_CR_EVENT_STATUS_TIMER);
+	       sgx_rd(sdev, SGX_CR_EVENT_HOST_ENABLE) | SGX_CR_EVENT_STATUS_TIMER_FLAG);
 	t0 = ktime_get();
-	sgx_wr(sdev, SGX_CR_EVENT_TIMER, SGX_CR_EVENT_TIMER_ENABLE |
-	       FIELD_PREP(SGX_CR_EVENT_TIMER_PERIOD, period));
+	sgx_wr(sdev, SGX_CR_EVENT_TIMER, SGX_CR_EVENT_TIMER_RUN_FLAG |
+	       FIELD_PREP(SGX_CR_EVENT_TIMER_PERIOD_MASK, period));
 	read_poll_timeout(atomic_read, left, left <= 0, 1000, USEC_PER_SEC, false, &t->left);
 
 	event_timer_off(sdev);
 	atomic_set(&t->left, 0);
 	sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR,
-	       SGX_CR_EVENT_STATUS_TIMER | SGX_CR_EVENT_HOST_CLEAR_MASTER_INTERRUPT);
+	       SGX_CR_EVENT_STATUS_TIMER_FLAG | SGX_CR_EVENT_HOST_CLEAR_MASTER_INTERRUPT_FLAG);
 	pvrsgx_irq_sync(sdev);
 	t->us = ktime_us_delta(ktime_get(), t0);
 	t->got = atomic_read(&t->count) - start;

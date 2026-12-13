@@ -280,6 +280,10 @@ struct pvrsgx_core_edm_task {
 	const char *bif_req_names[16];
 };
 
+/* BIF_FAULT's fields: the requestor's CID at b0-3, its SB at b4-8, the page above. */
+#define PVRSGX_BIF_FAULT_CID_MASK		GENMASK(3, 0)
+#define PVRSGX_BIF_FAULT_SB_MASK		GENMASK(8, 4)
+
 /**
  * struct pvrsgx_core_family - What one SGX5xx core design has in common
  *

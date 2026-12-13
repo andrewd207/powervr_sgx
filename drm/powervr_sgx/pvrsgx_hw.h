@@ -10,8 +10,8 @@
 #include "pvrsgx_regs.h"
 
 /* Gating modes of the 2-bit CLKGATECTL/CLKGATECTL2 fields. */
-#define SGX_CLKG_ON				1
-#define SGX_CLKG_AUTO				2
+#define SGX_CLKG_VAL_ON				1
+#define SGX_CLKG_VAL_AUTO			2
 /* The same mode in every 2-bit field of mask. */
 #define SGX_CLKG_ALL(mask, mode)		((mask) / 3 * (mode))
 
@@ -21,7 +21,7 @@
  * through the core table.
  */
 #define SGX545_CR_EVENT_PDS_ENABLE		0x0a58	/* host events start the event program */
-#define   SGX545_CR_EVENT_PDS_ENABLE_ALL	0x2204b00f
+#define   SGX545_CR_EVENT_PDS_ENABLE_ALL_RAW	0x2204b00f
 #define SGX545_CR_EVENT_PDS_BASE		0x0a68	/* the event PDS program, 16-byte aligned */
 #define SGX545_CR_EVENT_PDS_DATA0		0x0a6c
 #define SGX545_CR_EVENT_PDS_DATA1		0x0a70
@@ -36,10 +36,32 @@
 #define SGX545_CR_DPM_3D_HEAD			0x070c
 #define SGX545_CR_DPM_TA_PAGES			0x0724
 #define SGX545_CR_DPM_GBL_PAGES			0x072c
+/* Init script part 2's other writes (pvrsgx_core.c); their meaning is unknown. */
+#define SGX545_CR_EVENT_HOST_ENABLE_013C	0x013c
+#define SGX545_CR_04E8_RAW			0x04e8
+#define   SGX545_CR_04E8_INIT			0x00000100
+#define SGX545_CR_0A00_RAW			0x0a00
+#define   SGX545_CR_0A00_INIT			0x0007c000
+#define SGX545_CR_0A74				0x0a74	/* DMS_CTRL, see SGX544_CR_0A74 */
+#define   SGX545_CR_0A74_INIT			0x00208200
+#define SGX545_CR_0A78_RAW			0x0a78
+#define   SGX545_CR_0A78_INIT			0x0000002c
+#define SGX545_CR_0A7C				0x0a7c
+#define SGX545_CR_0A80				0x0a80
+#define SGX545_CR_0AAC_RAW			0x0aac
+#define   SGX545_CR_0AAC_INIT			0x00000045
+#define SGX545_CR_0ABC_RAW			0x0abc
+#define   SGX545_CR_0ABC_INIT			0x0000000e
+#define   SGX545_CR_0800_INIT			0x00000030
+#define   SGX545_CR_0804_INIT			0x0000ffff
+#define   SGX545_CR_0818_INIT			0x000007ff
+/* The SGX530's DMS_CTRL: an unknown init value (pvrsgx_core.c, sgx530_init_regs). */
+#define   SGX530_CR_0A74_INIT			0x002083f0
 
 /* EVENT_TIMER (SGX544): b24 runs it, b0-23 are its period in core clocks. */
-#define   SGX_CR_EVENT_TIMER_ENABLE		BIT(24)
-#define   SGX_CR_EVENT_TIMER_PERIOD		GENMASK(23, 0)
+#define   SGX_CR_EVENT_TIMER_RUN_SHIFT		24
+#define   SGX_CR_EVENT_TIMER_RUN_FLAG		BIT(SGX_CR_EVENT_TIMER_RUN_SHIFT)
+#define   SGX_CR_EVENT_TIMER_PERIOD_MASK	GENMASK(23, 0)
 
 /*
  * SGX544MP (docs/porting/cores/sgx544-a31.md): a 64 KiB window of 16 KiB
@@ -70,6 +92,23 @@
 #define SGX544_CR_0A74				0x0a74
 #define   SGX544_CR_0A74_INIT			0x0c208200
 /*
+ * The SGX544's data cache (DCU), the SGX530's core-side register bank that
+ * holds the same kinds of register. The DCU's init script, e.g. 0x0814 =
+ * 0xffff, turns the cache whose lines are at 0x0818 and DCU_INVAL's DCU
+ * invalidate (0x0810, 1) starts; EVENT_STATUS2's 1 is done.
+ */
+#define SGX544_CR_0800				0x0800
+#define   SGX544_CR_0800_INIT			0x00000010
+#define SGX544_CR_0804				0x0804
+#define   SGX544_CR_0804_INIT			0x00000c00
+#define SGX544_CR_DCU_INVAL			0x0810
+#define SGX544_CR_DCU_INVAL_START		1
+#define SGX544_CR_0814				0x0814
+#define   SGX544_CR_0814_INIT			0x0000ffff
+#define SGX544_CR_0818				0x0818
+#define SGX544_CR_EVENT_STATUS2_DCU_INVAL_SHIFT	7
+#define SGX544_CR_EVENT_STATUS2_DCU_INVAL_FLAG	BIT(SGX544_CR_EVENT_STATUS2_DCU_INVAL_SHIFT)
+/*
  * Which directory list the 3D's requests go through (sgx544-a31.md, "End of
  * tile", thirteenth and fourteenth rounds): 0 sends them through list 0, which
  * holds the running job's VM, 1 through BIF_BANK0's 3D index. The reset leaves
@@ -83,7 +122,7 @@
 /* Bits 0-1: enabled cores - 1. Reads 0x3 after power-up. */
 #define SGX544_CR_MASTER_CORE			0x4000
 #define SGX544_CR_MASTER_CORE_ID		0x4010
-#define   SGX544_CR_MASTER_CORE_ID_CORES	GENMASK(11, 8)
+#define   SGX544_CR_MASTER_CORE_ID_CORES_MASK	GENMASK(11, 8)
 #define SGX544_CR_MASTER_CORE_REVISION		0x4014
 /*
  * Master clock-gating controls, 2-bit fields with 2 automatic; which units
@@ -98,12 +137,12 @@
  * order, switch the cores' clocks on. Until then any read of bank 0 or a
  * core bank hangs the bus.
  */
-#define   SGX544_MASTER_CORE_CLOCKS_ON		0x00000001
-#define   SGX544_MASTER_CLKGATECTL_4020_ON	0x000002aa
-#define   SGX544_MASTER_CLKGATECTL_4004_ON	0x0000000a
+#define   SGX544_CR_MASTER_CORE_CLOCKS_ON_VAL	0x00000001
+#define   SGX544_CR_MASTER_CLKGATECTL_4020_ON_VAL	0x000002aa
+#define   SGX544_CR_MASTER_CLKGATECTL_4004_ON_VAL	0x0000000a
 /* BIF, IPF, DPM, VDM, PTLA and the hard reset of cores 0-3. */
 #define SGX544_CR_MASTER_SOFT_RESET		0x4080
-#define   SGX544_MASTER_SOFT_RESET_ALL		0x0000057f
+#define   SGX544_CR_MASTER_SOFT_RESET_ALL_VAL	GENMASK(10, 0)	/* b0-6 and b8-10 */
 #define SGX544_CR_MASTER_BIF_CTRL		0x4c00
 /*
  * The master's system-level cache (sgx544-a31.md, "The master's bank"). Ours
@@ -112,10 +151,12 @@
  * it at reset, alongside the other SLC_CTRL fields.
  */
 #define SGX544_CR_MASTER_SLC_CTRL		0x4d00
-#define   SGX544_MASTER_SLC_CTRL_RESET		0x0000c000	/* the reset value */
-#define   SGX544_MASTER_SLC_CTRL_USSE_INVAL_REQ0	BIT(18)
-#define SGX544_MASTER_SLC_CTRL_INIT		(SGX544_MASTER_SLC_CTRL_RESET | \
-						 SGX544_MASTER_SLC_CTRL_USSE_INVAL_REQ0)
+#define   SGX544_CR_MASTER_SLC_CTRL_RESET_VAL	0x0000c000	/* the reset value */
+#define   SGX544_CR_MASTER_SLC_CTRL_USSE_INVAL_REQ0_SHIFT	18
+#define   SGX544_CR_MASTER_SLC_CTRL_USSE_INVAL_REQ0_FLAG \
+						BIT(SGX544_CR_MASTER_SLC_CTRL_USSE_INVAL_REQ0_SHIFT)
+#define SGX544_CR_MASTER_SLC_CTRL_INIT		(SGX544_CR_MASTER_SLC_CTRL_RESET_VAL | \
+						 SGX544_CR_MASTER_SLC_CTRL_USSE_INVAL_REQ0_FLAG)
 /*
  * The system-level cache's bypass, next to SLC_CTRL: the reset value 1 leaves
  * every requestor bypassing the cache, so nothing is cached. The stock runs
@@ -123,8 +164,10 @@
  * with SLC_CTRL between the soft reset and its release.
  */
 #define SGX544_CR_MASTER_SLC_CTRL_BYPASS	0x4d04
-#define   SGX544_MASTER_SLC_CTRL_BYPASS_BYP_CC	BIT(26)
-#define SGX544_MASTER_SLC_CTRL_BYPASS_INIT	SGX544_MASTER_SLC_CTRL_BYPASS_BYP_CC
+#define   SGX544_CR_MASTER_SLC_CTRL_BYPASS_BYP_CC_SHIFT	26
+#define   SGX544_CR_MASTER_SLC_CTRL_BYPASS_BYP_CC_FLAG \
+						BIT(SGX544_CR_MASTER_SLC_CTRL_BYPASS_BYP_CC_SHIFT)
+#define SGX544_CR_MASTER_SLC_CTRL_BYPASS_INIT	SGX544_CR_MASTER_SLC_CTRL_BYPASS_BYP_CC_FLAG
 
 /* Directory lists 1 and up are consecutive; 0 sits apart. */
 #define SGX_BIF_MAX_DIRLISTS			16
@@ -134,7 +177,10 @@ static inline u32 sgx_cr_bif_dir_list_base(unsigned int n)
 	return n ? SGX_CR_BIF_DIR_LIST_BASE1 + 4 * (n - 1) : SGX_CR_BIF_DIR_LIST_BASE0;
 }
 
-/* MMU: two levels, 4 KiB pages, 32-bit device addresses and entries. */
+/*
+ * MMU: two levels, 4 KiB pages, 32-bit device addresses and entries. The same
+ * on every core; its bits keep the SGX stem, as the register names do.
+ */
 #define SGX_MMU_PAGE_SHIFT			12
 #define SGX_MMU_PAGE_SIZE			BIT(SGX_MMU_PAGE_SHIFT)
 #define SGX_MMU_PT_SHIFT			10
@@ -142,12 +188,19 @@ static inline u32 sgx_cr_bif_dir_list_base(unsigned int n)
 #define SGX_MMU_PT_ENTRIES			1024
 #define SGX_MMU_PDE_SPAN			BIT(SGX_MMU_PAGE_SHIFT + SGX_MMU_PT_SHIFT)
 #define SGX_MMU_ADDR_MASK			GENMASK(31, 12)
-#define SGX_MMU_PDE_VALID			BIT(0)
-#define SGX_MMU_PDE_PAGE_SIZE_4K		0
-#define SGX_MMU_PTE_VALID			BIT(0)
-#define SGX_MMU_PTE_WRITEONLY			BIT(1)
-#define SGX_MMU_PTE_READONLY			BIT(2)
-#define SGX_MMU_PTE_CACHECONSISTENT		BIT(3)
-#define SGX_MMU_PTE_EDMPROTECT			BIT(4)
+#define SGX_MMU_PDE_VALID_SHIFT			0
+#define SGX_MMU_PDE_VALID_FLAG			BIT(SGX_MMU_PDE_VALID_SHIFT)
+#define SGX_MMU_PDE_PAGE_SIZE_MASK		GENMASK(1, 0)
+#define SGX_MMU_PDE_PAGE_SIZE_VAL_4K		0
+#define SGX_MMU_PTE_VALID_SHIFT			0
+#define SGX_MMU_PTE_VALID_FLAG			BIT(SGX_MMU_PTE_VALID_SHIFT)
+#define SGX_MMU_PTE_WRITEONLY_SHIFT		1
+#define SGX_MMU_PTE_WRITEONLY_FLAG		BIT(SGX_MMU_PTE_WRITEONLY_SHIFT)
+#define SGX_MMU_PTE_READONLY_SHIFT		2
+#define SGX_MMU_PTE_READONLY_FLAG		BIT(SGX_MMU_PTE_READONLY_SHIFT)
+#define SGX_MMU_PTE_CACHECONSISTENT_SHIFT	3
+#define SGX_MMU_PTE_CACHECONSISTENT_FLAG	BIT(SGX_MMU_PTE_CACHECONSISTENT_SHIFT)
+#define SGX_MMU_PTE_EDMPROTECT_SHIFT		4
+#define SGX_MMU_PTE_EDMPROTECT_FLAG		BIT(SGX_MMU_PTE_EDMPROTECT_SHIFT)
 
 #endif /* PVRSGX_HW_H */

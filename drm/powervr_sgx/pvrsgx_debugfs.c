@@ -353,7 +353,7 @@ static ssize_t event_timer_write(struct file *file, const char __user *ubuf, siz
 		return PTR_ERR(buf);
 	got = sscanf(buf, "%i %i", &period, &n);
 	kfree(buf);
-	if (got < 1 || period <= 0 || period > (int)SGX_CR_EVENT_TIMER_PERIOD || n <= 0 ||
+	if (got < 1 || period <= 0 || period > (int)SGX_CR_EVENT_TIMER_PERIOD_MASK || n <= 0 ||
 	    n > EVENT_TIMER_MAX_COUNT)
 		return -EINVAL;
 	err = pvrsgx_debugfs_hw_get(sdev, &idx);

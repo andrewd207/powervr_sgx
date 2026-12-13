@@ -109,7 +109,7 @@ static int ccb_write(struct pvrsgx_device *sdev, enum pvrsgx_kcmd type, u32 cach
 		sgx_wr(sdev, pvrsgx_event_bank(sdev) + sdev->cr->event_kick2,
 		       sdev->cr->event_kick2_now);
 	else
-		sgx_wr(sdev, pvrsgx_event_bank(sdev) + SGX_CR_EVENT_KICK, SGX_CR_EVENT_KICK_NOW);
+		sgx_wr(sdev, pvrsgx_event_bank(sdev) + SGX_CR_EVENT_KICK, SGX_CR_EVENT_KICK_NOW_FLAG);
 	return 0;
 }
 

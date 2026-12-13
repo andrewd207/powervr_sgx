@@ -19,23 +19,23 @@
 static const struct pvrsgx_core_regs sgx545_regs = {
 	.core_id = SGX_CR_CORE_ID,
 	.core_revision = SGX_CR_CORE_REVISION,
-	.clkgatectl_units = SGX_CR_CLKGATECTL_UNITS,
-	.clkgatectl_dpm = SGX_CR_CLKGATECTL_DPM_CLKG,
+	.clkgatectl_units = SGX_CR_CLKGATECTL_UNITS_MASK,
+	.clkgatectl_dpm = SGX_CR_CLKGATECTL_DPM_CLKG_MASK,
 	.clkgatectl2 = SGX_CR_CLKGATECTL2,
-	.clkgatectl2_units = SGX_CR_CLKGATECTL2_UNITS,
+	.clkgatectl2_units = SGX_CR_CLKGATECTL2_UNITS_MASK,
 	.clkgatestatus = SGX_CR_CLKGATESTATUS,
-	.clkgatestatus_dpm = SGX_CR_CLKGATESTATUS_DPM_CLKS,
+	.clkgatestatus_dpm = SGX_CR_CLKGATESTATUS_DPM_CLKS_FLAG,
 	.clkgatectlovr = 0x000c,
-	.soft_reset_bif = SGX_CR_SOFT_RESET_BIF_RESET,
-	.soft_reset_cores = SGX_CR_SOFT_RESET_DPM_RESET | SGX_CR_SOFT_RESET_TA_RESET |
-			    SGX_CR_SOFT_RESET_USE_RESET | SGX_CR_SOFT_RESET_ISP_RESET |
-			    SGX_CR_SOFT_RESET_TSP_RESET,
+	.soft_reset_bif = SGX_CR_SOFT_RESET_BIF_RESET_FLAG,
+	.soft_reset_cores = SGX_CR_SOFT_RESET_DPM_RESET_FLAG | SGX_CR_SOFT_RESET_TA_RESET_FLAG |
+			    SGX_CR_SOFT_RESET_USE_RESET_FLAG | SGX_CR_SOFT_RESET_ISP_RESET_FLAG |
+			    SGX_CR_SOFT_RESET_TSP_RESET_FLAG,
 	.event_kick2 = SGX_CR_EVENT_KICK2,
-	.event_kick2_now = SGX_CR_EVENT_KICK2_NOW,
+	.event_kick2_now = SGX_CR_EVENT_KICK2_NOW_FLAG,
 	.use_code_base0 = SGX_CR_USE_CODE_BASE_0,
 	.pds_exec_base = SGX_CR_PDS_EXEC_BASE,
-	.bif_int_stat_fault_req = SGX_CR_BIF_INT_STAT_FAULT_REQ,
-	.bif_int_stat_fault_type = SGX_CR_BIF_INT_STAT_FAULT_TYPE,
+	.bif_int_stat_fault_req = SGX_CR_BIF_INT_STAT_FAULT_REQ_MASK,
+	.bif_int_stat_fault_type = SGX_CR_BIF_INT_STAT_FAULT_TYPE_MASK,
 	.bif_fault_addr = SGX_MMU_ADDR_MASK,
 	.bif_bank_set = SGX_CR_BIF_BANK_SET,
 	.bif_bank0 = SGX_CR_BIF_BANK0,
@@ -43,7 +43,7 @@ static const struct pvrsgx_core_regs sgx545_regs = {
 	.use_code_base_addr_shift = 7,
 	.cr_b30 = 0x0b30,
 	.event_pds_enable = SGX545_CR_EVENT_PDS_ENABLE,
-	.event_pds_enable_all = SGX545_CR_EVENT_PDS_ENABLE_ALL,
+	.event_pds_enable_all = SGX545_CR_EVENT_PDS_ENABLE_ALL_RAW,
 	.event_pds_base = SGX545_CR_EVENT_PDS_BASE,
 	.event_pds_data0 = SGX545_CR_EVENT_PDS_DATA0,
 	.event_pds_data1 = SGX545_CR_EVENT_PDS_DATA1,
@@ -74,15 +74,26 @@ static const struct pvrsgx_heap_layout sgx545_heaps = {
 
 /*
  * Init script part 2, written in this order. Most of these registers have no
- * name in the GPL header.
+ * name in the GPL header: they are the SGX544's register block (pvrsgx_hw.h,
+ * SGX544_CR_*), the SGX530's core-side one, and the following.
  */
 static const struct pvrsgx_core_init_reg sgx545_init_regs[] = {
-	{ 0x818, 0x7ff }, { 0x810, 1 }, { 0x814, 0xffff },
-	{ SGX_CR_EVENT_HOST_ENABLE, SGX_CR_EVENT_STATUS_SW_EVENT },
+	{ SGX544_CR_0818, SGX545_CR_0818_INIT },
+	{ SGX544_CR_DCU_INVAL, SGX544_CR_DCU_INVAL_START },
+	{ SGX544_CR_0814, SGX544_CR_0814_INIT },
+	{ SGX_CR_EVENT_HOST_ENABLE, SGX_CR_EVENT_STATUS_SW_EVENT_FLAG },
 	{ SGX_CR_EVENT_HOST_ENABLE2, 0 },
-	{ 0x13c, 0 }, { 0xa7c, 0 }, { 0xa80, 0 }, { 0xa74, 0x208200 }, { 0x4e8, 0x100 },
-	{ 0xa78, 0x2c }, { 0xaac, 0x45 }, { 0xabc, 0xe }, { 0x800, 0x30 }, { 0x804, 0xffff },
-	{ 0xa00, 0x7c000 },
+	{ SGX545_CR_EVENT_HOST_ENABLE_013C, 0 },
+	{ SGX545_CR_0A7C, 0 },
+	{ SGX545_CR_0A80, 0 },
+	{ SGX544_CR_0A74, SGX545_CR_0A74_INIT },
+	{ SGX545_CR_04E8_RAW, SGX545_CR_04E8_INIT },
+	{ SGX545_CR_0A78_RAW, SGX545_CR_0A78_INIT },
+	{ SGX545_CR_0AAC_RAW, SGX545_CR_0AAC_INIT },
+	{ SGX545_CR_0ABC_RAW, SGX545_CR_0ABC_INIT },
+	{ SGX544_CR_0800, SGX545_CR_0800_INIT },
+	{ SGX544_CR_0804, SGX545_CR_0804_INIT },
+	{ SGX545_CR_0A00_RAW, SGX545_CR_0A00_INIT },
 };
 
 /*
@@ -116,7 +127,7 @@ static const struct pvrsgx_core_regs sgx530_regs = {
 	/* 256-byte units: the EDM fetches at field << 8. */
 	.use_code_base_addr_shift = 8,
 	.event_pds_enable = SGX545_CR_EVENT_PDS_ENABLE,
-	.event_pds_enable_all = SGX545_CR_EVENT_PDS_ENABLE_ALL,
+	.event_pds_enable_all = SGX545_CR_EVENT_PDS_ENABLE_ALL_RAW,
 	.event_pds_base = SGX545_CR_EVENT_PDS_BASE,
 	.event_pds_data0 = SGX545_CR_EVENT_PDS_DATA0,
 	.event_pds_data1 = SGX545_CR_EVENT_PDS_DATA1,
@@ -124,15 +135,19 @@ static const struct pvrsgx_core_regs sgx530_regs = {
 
 /* Init script part 2 for the SGX530: the host's interrupt, and one SGX545 write. */
 static const struct pvrsgx_core_init_reg sgx530_init_regs[] = {
-	{ SGX_CR_EVENT_HOST_ENABLE, SGX_CR_EVENT_STATUS_SW_EVENT },
+	{ SGX_CR_EVENT_HOST_ENABLE, SGX_CR_EVENT_STATUS_SW_EVENT_FLAG },
 	{ SGX_CR_EVENT_HOST_ENABLE2, 0 },
 	/*
 	 * DMS_CTRL: 32 vertex and EDM tasks, 63 pixel tasks. Without it the PDS
 	 * fetches nothing; at 32 pixel tasks, frames whose objects hide part of
 	 * each other stall (docs/log 2026-12-03-0600).
 	 */
-	{ 0xa74, 0x2083f0 },
+	{ SGX544_CR_0A74, SGX530_CR_0A74_INIT },
 };
+
+/* The SGX530's heap layout: a 256 MiB address space (SET_FEATURE_ADDRESS_SPACE_SIZE,
+ * the GPL sgxconfig.h), given in MiB. */
+#define SGX530_MB(mb)			((mb) * SZ_1M)
 
 /*
  * 256 MiB, every heap on a 4 MiB directory entry. From PDS pixel up, the
@@ -141,17 +156,17 @@ static const struct pvrsgx_core_init_reg sgx530_init_regs[] = {
  * heap, which that layout lacks, is the top of its general heap.
  */
 static const struct pvrsgx_heap_layout sgx530_heaps = {
-	.general = { 0x01800000, 0x05000000 },
-	.texture = { 0x05000000, 0x08400000 },
-	.params_3d = { 0x08400000, 0x0c400000 },
-	.ta_data = { 0x0c400000, 0x0d400000 },
-	.sync = { 0x0d400000, 0x0d800000 },
-	.pds_pixel = { 0x0d800000, 0x0e000000 },
-	.pds_vertex = { 0x0e000000, 0x0e800000 },
-	.kernel_code = { 0x0ec00000, 0x0f000000 },
-	.kernel_data = { 0x0f000000, 0x0f400000 },
-	.usse_pixel = { 0x0f400000, 0x0f900000 },
-	.usse_vertex = { 0x0fc00000, 0x0fe00000 },
+	.general = { SGX530_MB(24), SGX530_MB(80) },
+	.texture = { SGX530_MB(80), SGX530_MB(132) },
+	.params_3d = { SGX530_MB(132), SGX530_MB(196) },
+	.ta_data = { SGX530_MB(196), SGX530_MB(212) },
+	.sync = { SGX530_MB(212), SGX530_MB(216) },
+	.pds_pixel = { SGX530_MB(216), SGX530_MB(224) },
+	.pds_vertex = { SGX530_MB(224), SGX530_MB(232) },
+	.kernel_code = { SGX530_MB(236), SGX530_MB(240) },
+	.kernel_data = { SGX530_MB(240), SGX530_MB(244) },
+	.usse_pixel = { SGX530_MB(244), SGX530_MB(249) },
+	.usse_vertex = { SGX530_MB(252), SGX530_MB(254) },
 	/* Half the 64 MiB heap, as the SGX545's: the rest holds the free list and VM objects. */
 	.pb_max_pages = 0x2000,
 	/* 32 KiB: a DOUTU reaches no further on this core (docs/PDS.md, SGX530). */
@@ -185,7 +200,7 @@ static const struct pvrsgx_core_regs sgx544_regs = {
 	/* VDM b1 to UCACHEL2 b11, ITR b13 to DCU_L0L1 b19; b12 has no name */
 	.soft_reset_cores = GENMASK(11, 1) | GENMASK(19, 13),
 	.event_kick2 = 0x0ac0,
-	.event_kick2_now = SGX_CR_EVENT_KICK2_NOW,
+	.event_kick2_now = SGX_CR_EVENT_KICK2_NOW_FLAG,
 	/*
 	 * EVENT_KICK starts no event task on this core; EVENT_KICK2 in core 0's
 	 * bank does every time (sgx544-a31.md, "One event task per reset
@@ -197,7 +212,7 @@ static const struct pvrsgx_core_regs sgx544_regs = {
 	.pds_exec_base = 0,
 	.bif_int_stat_fault_req = GENMASK(13, 0),
 	/* Not known on this core: the SGX545's field. */
-	.bif_int_stat_fault_type = SGX_CR_BIF_INT_STAT_FAULT_TYPE,
+	.bif_int_stat_fault_type = SGX_CR_BIF_INT_STAT_FAULT_TYPE_MASK,
 	.bif_fault_addr = SGX_MMU_ADDR_MASK,
 	.bif_bank_set = SGX_CR_BIF_BANK_SET,
 	/* EDM b0-3, TA b4-7, 3D b12-15, PTLA b16-19 */
@@ -210,7 +225,7 @@ static const struct pvrsgx_core_regs sgx544_regs = {
 	.cr_b30 = 0x0b30,
 	/* The SGX545's event PDS registers: a guess, read back before a kick. */
 	.event_pds_enable = SGX545_CR_EVENT_PDS_ENABLE,
-	.event_pds_enable_all = SGX545_CR_EVENT_PDS_ENABLE_ALL,
+	.event_pds_enable_all = SGX545_CR_EVENT_PDS_ENABLE_ALL_RAW,
 	.event_pds_base = SGX545_CR_EVENT_PDS_BASE,
 	.event_pds_data0 = SGX545_CR_EVENT_PDS_DATA0,
 	.event_pds_data1 = SGX545_CR_EVENT_PDS_DATA1,
@@ -221,9 +236,9 @@ static const struct pvrsgx_core_regs sgx544_regs = {
  * clocks on, then the master soft-reset pulse.
  */
 static const struct pvrsgx_core_init_reg sgx544mp_clocks_on[] = {
-	{ SGX544_CR_MASTER_CORE, SGX544_MASTER_CORE_CLOCKS_ON },
-	{ SGX544_CR_MASTER_CLKGATECTL_4020, SGX544_MASTER_CLKGATECTL_4020_ON },
-	{ SGX544_CR_MASTER_CLKGATECTL_4004, SGX544_MASTER_CLKGATECTL_4004_ON },
+	{ SGX544_CR_MASTER_CORE, SGX544_CR_MASTER_CORE_CLOCKS_ON_VAL },
+	{ SGX544_CR_MASTER_CLKGATECTL_4020, SGX544_CR_MASTER_CLKGATECTL_4020_ON_VAL },
+	{ SGX544_CR_MASTER_CLKGATECTL_4004, SGX544_CR_MASTER_CLKGATECTL_4004_ON_VAL },
 };
 
 static const struct pvrsgx_core_mp sgx544mp = {
@@ -232,18 +247,18 @@ static const struct pvrsgx_core_mp sgx544mp = {
 	.core0 = SGX544MP_CORE_BANK(0),
 	.max_cores = SGX544MP_MAX_CORES,
 	.master_core_id = SGX544_CR_MASTER_CORE_ID,
-	.master_core_id_cores = SGX544_CR_MASTER_CORE_ID_CORES,
+	.master_core_id_cores = SGX544_CR_MASTER_CORE_ID_CORES_MASK,
 	.clocks_on = sgx544mp_clocks_on,
 	.num_clocks_on = ARRAY_SIZE(sgx544mp_clocks_on),
 	.master_soft_reset = SGX544_CR_MASTER_SOFT_RESET,
-	.master_soft_reset_all = SGX544_MASTER_SOFT_RESET_ALL,
+	.master_soft_reset_all = SGX544_CR_MASTER_SOFT_RESET_ALL_VAL,
 	.master_bif_ctrl = SGX544_CR_MASTER_BIF_CTRL,
 	/* The USSE invalidate request enable, set at the reset (sgx544-a31.md, "The master's bank"). */
 	.slc_ctrl = SGX544_CR_MASTER_SLC_CTRL,
-	.slc_ctrl_init = SGX544_MASTER_SLC_CTRL_INIT,
+	.slc_ctrl_init = SGX544_CR_MASTER_SLC_CTRL_INIT,
 	/* The bypass beside it: BYP_CC alone, so the CC's requests are cached. */
 	.slc_ctrl_bypass = SGX544_CR_MASTER_SLC_CTRL_BYPASS,
-	.slc_ctrl_bypass_init = SGX544_MASTER_SLC_CTRL_BYPASS_INIT,
+	.slc_ctrl_bypass_init = SGX544_CR_MASTER_SLC_CTRL_BYPASS_INIT,
 };
 
 /* The SGX545's layout; each USE code base reaches 8 MiB on USSE2 cores (a guess). */
@@ -275,7 +290,7 @@ static const struct pvrsgx_heap_layout sgx544_heaps = {
  * script belongs to starting the microkernel.
  */
 static const struct pvrsgx_core_init_reg sgx544_init_regs[] = {
-	{ SGX_CR_EVENT_HOST_ENABLE, SGX_CR_EVENT_STATUS_SW_EVENT },
+	{ SGX_CR_EVENT_HOST_ENABLE, SGX_CR_EVENT_STATUS_SW_EVENT_FLAG },
 	{ SGX_CR_EVENT_HOST_ENABLE2, 0 },
 	{ SGX544_CR_0A74, SGX544_CR_0A74_INIT },
 	{ SGX544_CR_0BB4, SGX544_CR_0BB4_LIST0 },

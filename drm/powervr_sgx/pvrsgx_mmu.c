@@ -50,7 +50,7 @@ static dma_addr_t page_bus(const struct pvrsgx_mmu *mmu, struct page *page)
 static u32 pde_of(const struct pvrsgx_mmu *mmu, const struct pvrsgx_mmu_pt *pt)
 {
 	return (lower_32_bits(page_bus(mmu, pt->page)) & SGX_MMU_ADDR_MASK) |
-	       SGX_MMU_PDE_PAGE_SIZE_4K | SGX_MMU_PDE_VALID;
+	       SGX_MMU_PDE_PAGE_SIZE_VAL_4K | SGX_MMU_PDE_VALID_FLAG;
 }
 
 static struct page *table_page_alloc(struct pvrsgx_device *sdev, u32 **cpu)
@@ -136,7 +136,7 @@ int pvrsgx_mmu_fill(struct pvrsgx_mmu *mmu, struct page *page, u32 flags)
 		return -ENOMEM;
 	}
 	for (unsigned int i = 0; i < SGX_MMU_PT_ENTRIES; i++)
-		pt->cpu[i] = (lower_32_bits(pa) & SGX_MMU_ADDR_MASK) | flags | SGX_MMU_PTE_VALID;
+		pt->cpu[i] = (lower_32_bits(pa) & SGX_MMU_ADDR_MASK) | flags | SGX_MMU_PTE_VALID_FLAG;
 	pde = pde_of(mmu, pt);
 
 	mutex_lock(&mmu->lock);
@@ -186,9 +186,9 @@ static int pte_set(struct pvrsgx_mmu *mmu, u32 dev_addr, dma_addr_t pa, u32 flag
 	pte = pte_get(mmu, dev_addr, true);
 	if (!pte)
 		return -ENOMEM;
-	if (WARN_ON(*pte & SGX_MMU_PTE_VALID))
+	if (WARN_ON(*pte & SGX_MMU_PTE_VALID_FLAG))
 		return -EEXIST;
-	*pte = (lower_32_bits(pa) & SGX_MMU_ADDR_MASK) | flags | SGX_MMU_PTE_VALID;
+	*pte = (lower_32_bits(pa) & SGX_MMU_ADDR_MASK) | flags | SGX_MMU_PTE_VALID_FLAG;
 	mmu->pt[dev_addr >> (SGX_MMU_PAGE_SHIFT + SGX_MMU_PT_SHIFT)]->used++;
 	return 0;
 }
@@ -199,7 +199,7 @@ static void unmap_locked(struct pvrsgx_mmu *mmu, u32 dev_addr, u64 size)
 		u32 a = dev_addr + off;
 		u32 *pte = pte_get(mmu, a, false);
 
-		if (!pte || !(*pte & SGX_MMU_PTE_VALID))
+		if (!pte || !(*pte & SGX_MMU_PTE_VALID_FLAG))
 			continue;
 		*pte = 0;
 		mmu->pt[a >> (SGX_MMU_PAGE_SHIFT + SGX_MMU_PT_SHIFT)]->used--;
@@ -281,7 +281,7 @@ bool pvrsgx_mmu_range_empty(struct pvrsgx_mmu *mmu, u32 dev_addr, u64 size)
 	for (u64 off = 0; off < size && empty; off += SGX_MMU_PAGE_SIZE) {
 		u32 *pte = pte_get(mmu, dev_addr + off, false);
 
-		empty = !pte || !(*pte & SGX_MMU_PTE_VALID);
+		empty = !pte || !(*pte & SGX_MMU_PTE_VALID_FLAG);
 	}
 	mutex_unlock(&mmu->lock);
 	return empty;
@@ -370,7 +370,7 @@ void pvrsgx_mmu_show_runs(struct pvrsgx_mmu *mmu, struct seq_file *m)
 			continue;
 		}
 		for (u32 pti = 0; pti < SGX_MMU_PT_ENTRIES; pti++) {
-			bool valid = pt->cpu[pti] & SGX_MMU_PTE_VALID;
+			bool valid = pt->cpu[pti] & SGX_MMU_PTE_VALID_FLAG;
 			u64 a = base + ((u64)pti << SGX_MMU_PAGE_SHIFT);
 
 			if (valid && !open)

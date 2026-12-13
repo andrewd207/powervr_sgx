@@ -86,6 +86,8 @@ MODULE_PARM_DESC(sgx544_bringup, "Bring-up (Allwinner A31): the SGX544MP2's star
 
 /* The DDK's wait between the power domain coming up and the reset. */
 #define SUN6I_GPU_POWER_UP_US			2000
+/* The core clock in MHz, for the log. */
+#define PVRSGX_HZ_PER_MHZ			1000000
 
 /*
  * Unload (default 1): switch the GPU's clocks off and its reset on at rmmod,
@@ -184,7 +186,7 @@ static int pvrsgx_of_bringup_sun6i(struct platform_device *pdev,
 		return dev_err_probe(dev, err, "switching the GPU clocks on\n");
 	dev_info(dev, "SGX%u bring-up%s, %lu MHz\n", soc->core,
 		 sgx544_bringup == SGX544_BRINGUP_HW_ONLY ? "" : " with the microkernel",
-		 clk_get_rate(clks[SUN6I_GPU_CLK_CORE].clk) / 1000000);
+		 clk_get_rate(clks[SUN6I_GPU_CLK_CORE].clk) / PVRSGX_HZ_PER_MHZ);
 	err = pvrsgx_probe_common(sdev);
 	if (err)
 		pvrsgx_of_power_off(sdev);
@@ -248,18 +250,18 @@ static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
 	/* Only the master bank answers until the cores' clocks are on. */
 	id = readl(regs + SGX544_CR_MASTER_CORE_ID);
 	rev = readl(regs + SGX544_CR_MASTER_CORE_REVISION);
-	cores = FIELD_GET(SGX544_CR_MASTER_CORE_ID_CORES, id);
+	cores = FIELD_GET(SGX544_CR_MASTER_CORE_ID_CORES_MASK, id);
 	dev_info(dev, "SGX master core id 0x%08x revision 0x%08x (%u cores, %lu MHz)\n",
-		 id, rev, cores, clk_get_rate(clks[SUN6I_GPU_CLK_CORE].clk) / 1000000);
+		 id, rev, cores, clk_get_rate(clks[SUN6I_GPU_CLK_CORE].clk) / PVRSGX_HZ_PER_MHZ);
 	if (cores > SGX544MP_MAX_CORES) {
 		dev_warn(dev, "%u cores reported; reading the first %u\n",
 			 cores, SGX544MP_MAX_CORES);
 		cores = SGX544MP_MAX_CORES;
 	}
 
-	writel(SGX544_MASTER_CORE_CLOCKS_ON, regs + SGX544_CR_MASTER_CORE);
-	writel(SGX544_MASTER_CLKGATECTL_4020_ON, regs + SGX544_CR_MASTER_CLKGATECTL_4020);
-	writel(SGX544_MASTER_CLKGATECTL_4004_ON, regs + SGX544_CR_MASTER_CLKGATECTL_4004);
+	writel(SGX544_CR_MASTER_CORE_CLOCKS_ON_VAL, regs + SGX544_CR_MASTER_CORE);
+	writel(SGX544_CR_MASTER_CLKGATECTL_4020_ON_VAL, regs + SGX544_CR_MASTER_CLKGATECTL_4020);
+	writel(SGX544_CR_MASTER_CLKGATECTL_4004_ON_VAL, regs + SGX544_CR_MASTER_CLKGATECTL_4004);
 
 	id = readl(regs + SGX544_CR_CORE_ID);
 	rev = readl(regs + SGX544_CR_CORE_REVISION);

@@ -79,10 +79,10 @@ static void pvrsgx_cache_invalidate(struct pvrsgx_device *sdev)
 	for (u32 c = 0; c < sdev->num_cores; c++) {
 		u32 bank = pvrsgx_core_bank(sdev, c);
 
-		sgx_wr(sdev, bank + SGX_CR_PDS_INV0, SGX_CR_PDS_INV_REQ);
-		sgx_wr(sdev, bank + SGX_CR_PDS_INV1, SGX_CR_PDS_INV_REQ);
-		sgx_wr(sdev, bank + SGX_CR_PDS_INV3, SGX_CR_PDS_INV_REQ);
-		sgx_wr(sdev, bank + SGX_CR_PDS_INV_CSC, SGX_CR_PDS_INV_REQ);
+		sgx_wr(sdev, bank + SGX_CR_PDS_INV0, SGX_CR_PDS_INV_REQ_FLAG);
+		sgx_wr(sdev, bank + SGX_CR_PDS_INV1, SGX_CR_PDS_INV_REQ_FLAG);
+		sgx_wr(sdev, bank + SGX_CR_PDS_INV3, SGX_CR_PDS_INV_REQ_FLAG);
+		sgx_wr(sdev, bank + SGX_CR_PDS_INV_CSC, SGX_CR_PDS_INV_REQ_FLAG);
 	}
 }
 static int job_timeout_ms = -1;

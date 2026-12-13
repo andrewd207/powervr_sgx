@@ -684,7 +684,7 @@ static int pdtable_init(struct pvrsgx_device *sdev)
 		return 0;
 	err = pvrsgx_kmem_alloc(sdev, &f->pdtable,
 				pvrsgx_heaps(sdev)->kernel_code.base + PDTABLE_OFFSET,
-				SGX_MMU_PAGE_SIZE, SGX_MMU_PTE_READONLY, 0);
+				SGX_MMU_PAGE_SIZE, SGX_MMU_PTE_READONLY_FLAG, 0);
 	if (err)
 		return err;
 	memset32(f->pdtable.cpu, pvrsgx_mmu_pd_addr(sdev->kernel_mmu), PDTABLE_SLOTS);
@@ -766,13 +766,13 @@ static int fw_arenas(struct pvrsgx_device *sdev)
 	 * it, code read-only.
 	 */
 	err = pvrsgx_kmem_alloc(sdev, &f->data, h->kernel_data.base, DATA_ARENA_SIZE,
-				SGX_MMU_PTE_CACHECONSISTENT |
+				SGX_MMU_PTE_CACHECONSISTENT_FLAG |
 				(pvrsgx_data_edmprotect(sdev->family) ?
-				 SGX_MMU_PTE_EDMPROTECT : 0), 0);
+				 SGX_MMU_PTE_EDMPROTECT_FLAG : 0), 0);
 	if (err)
 		return err;
 	err = pvrsgx_kmem_alloc(sdev, &f->code, h->kernel_code.base, CODE_ARENA_SIZE,
-				SGX_MMU_PTE_READONLY, 0);
+				SGX_MMU_PTE_READONLY_FLAG, 0);
 	if (err)
 		return err;
 	err = pdtable_init(sdev);
@@ -1054,9 +1054,9 @@ int pvrsgx_fw_start(struct pvrsgx_device *sdev)
 
 	/* Every unit's clock gated automatically, but the DPM's: it stays on. */
 	sgx_wr(sdev, SGX_CR_CLKGATECTL, probe_530(sdev, probe_clkgate) ? probe_clkgate :
-	       (SGX_CLKG_ALL(cr->clkgatectl_units, SGX_CLKG_AUTO) & ~cr->clkgatectl_dpm) |
-	       field_prep(cr->clkgatectl_dpm, SGX_CLKG_ON));
-	sgx_wr_opt(sdev, cr->clkgatectl2, SGX_CLKG_ALL(cr->clkgatectl2_units, SGX_CLKG_AUTO));
+	       (SGX_CLKG_ALL(cr->clkgatectl_units, SGX_CLKG_VAL_AUTO) & ~cr->clkgatectl_dpm) |
+	       field_prep(cr->clkgatectl_dpm, SGX_CLKG_VAL_ON));
+	sgx_wr_opt(sdev, cr->clkgatectl2, SGX_CLKG_ALL(cr->clkgatectl2_units, SGX_CLKG_VAL_AUTO));
 	sgx_wr(sdev, pvrsgx_event_bank(sdev) + cr->event_pds_enable, 0);
 	sgx_wr(sdev, SGX_CR_EVENT_TIMER, 0);
 
@@ -1074,7 +1074,7 @@ int pvrsgx_fw_start(struct pvrsgx_device *sdev)
 	if (cr->event_kick2)
 		sgx_wr(sdev, pvrsgx_event_bank(sdev) + cr->event_kick2, cr->event_kick2_now);
 	else
-		sgx_wr(sdev, SGX_CR_EVENT_KICK, SGX_CR_EVENT_KICK_NOW);
+		sgx_wr(sdev, SGX_CR_EVENT_KICK, SGX_CR_EVENT_KICK_NOW_FLAG);
 
 	if (pvrsgx_edm_init && pvrsgx_core_single_context(sdev->family)) {
 		/*

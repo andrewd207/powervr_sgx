@@ -112,8 +112,8 @@
 #define EDM_MAX_CHANGED		64
 /* Bank 0, core 0, core 1. */
 #define EDM_BANKS		3
-#define EDM_PTE_FLAGS		(SGX_MMU_PTE_WRITEONLY | SGX_MMU_PTE_READONLY | \
-				 SGX_MMU_PTE_CACHECONSISTENT | SGX_MMU_PTE_EDMPROTECT)
+#define EDM_PTE_FLAGS		(SGX_MMU_PTE_WRITEONLY_FLAG | SGX_MMU_PTE_READONLY_FLAG | \
+				 SGX_MMU_PTE_CACHECONSISTENT_FLAG | SGX_MMU_PTE_EDMPROTECT_FLAG)
 
 #define EDM_ACT_RESET		BIT(0)
 #define EDM_ACT_RUN		BIT(1)
@@ -479,7 +479,7 @@ static int edm_mem(struct pvrsgx_edm_task *t)
 
 	if (!t->code_mem.pages) {
 		err = pvrsgx_kmem_alloc(sdev, &t->code_mem, (u32)h->kernel_code.base, EDM_AREA,
-					SGX_MMU_PTE_READONLY, 0);
+					SGX_MMU_PTE_READONLY_FLAG, 0);
 		if (err)
 			return err;
 		t->remapped = true;
@@ -581,7 +581,7 @@ static void edm_clear_fault(struct pvrsgx_edm_task *t)
 	for (unsigned int b = 0; b < min(edm_nbanks(t->sdev), 2u); b++) {
 		u32 reg = edm_bank(t->sdev, b) + SGX_CR_BIF_CTRL;
 
-		sgx_wr(t->sdev, reg, SGX_CR_BIF_CTRL_CLEAR_FAULT);
+		sgx_wr(t->sdev, reg, SGX_CR_BIF_CTRL_CLEAR_FAULT_FLAG);
 		sgx_wr(t->sdev, reg, 0);
 	}
 }

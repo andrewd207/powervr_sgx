@@ -85,9 +85,10 @@
  *   -d i=v,... (SGX544) the same for the secondary program (i < 16)
  *   -m i=v,... word i (< 24) of the background block is v
  *   -5 [r3[,r4[,r5]]]   (SGX544, to test) the end-of-tile task as `fa440700`, six limms and an
- *              emit to the pixel back end that ends the task: r0 0x00110000, r1 the
- *              destination's address, r2 0x1f, r3 (default 0; "s" the destination's address),
- *              r4 (default 0), r5 (default (w - 1) | (h - 1) << 12; "0" for 0); the emit is
+ *              emit to the pixel back end that ends the task: r0 EOT_R0_RENDER (0x00310000),
+ *              r1 the destination's address, r2 0x1f, r3 (default 0; "s" the destination's
+ *              address), r4 (default 0), r5 (default (w - 1) | (h - 1) << 12; "0" for 0); the
+ *              emit is
  *              the event task's with l21-25 = 25, h18 set and h0-15 clear; the limms carry
  *              [skipinv] (h23)
  *   -6[n]      with -5 (implied) and -s 0: the end-of-tile task first stores 0xe0e0e0e0 at the
@@ -145,7 +146,7 @@
  *              every transfer ends in a timeout: the reset after it spoils the rounds after
  *   --copy     (SGX544; its default when no other mode is given) the copy that completes:
  *              --tex's sampled source, the copy_words pixel-event program and its two
- *              tasks (copy_tasks); --pe3 and --pe-raw keys after it override. The clear's
+ *              tasks (COPY_TASKS_KEYS); --pe3 and --pe-raw keys after it override. The clear's
  *              check wants the source texel, and the channel order found is printed
  *   --pe-raw=w,...   (SGX544, to test) --pe3 with this pixel-event program instead (hex words,
  *              data then code, the transfer's 3 rows; A, B or C for that task's DOUTU word 0)
@@ -655,6 +656,19 @@ static int eot_mark, eot_mark_mode;
 static uint32_t eot_mark_addr;
 #define EOT_MARK_WORD 0xe0e0e0e0u
 #define SKIPINV (1u << 23)	/* high word: the instruction runs for invalid instances too */
+/*
+ * The end-of-tile task's r0: bits 21-23 are the channel order its emit writes (RT21-23,
+ * docs/porting/cores/sgx544-a31.md). EOT_CHAN_RGBA is the order that writes the source texel
+ * as it is (0xff4080bf); 0 in that field writes it rotated by a byte. The render's and the
+ * copy's tasks both take the order from here, over their own layout bits, so the two cannot
+ * drift apart again.
+ */
+#define EOT_R0_CHAN_SHIFT  21
+#define EOT_CHAN_RGBA      (1u << EOT_R0_CHAN_SHIFT)
+#define EOT_R0_RENDER_LAYOUT 0x00110000u	/* the render form's r0 outside the channel order */
+#define EOT_R0_COPY_LAYOUT   0x08000000u	/* the copy form's r0 outside it (a 64 x 16 tile) */
+#define EOT_R0_RENDER      (EOT_R0_RENDER_LAYOUT | EOT_CHAN_RGBA)	/* 0x00310000 */
+#define EOT_R0_COPY        (EOT_R0_COPY_LAYOUT | EOT_CHAN_RGBA)	/* 0x08210000 */
 /* --eot (SGX544, to test): the end-of-tile emit's r0-r5, and its two words, as given */
 static int eot_r_set[6], eot_hw_set[2];
 static uint32_t eot_r_val[6], eot_hw[2];
@@ -751,8 +765,7 @@ static uint32_t eot_emit_word(uint32_t *w)
 static void eot_emit_words(const struct sgxtex_surface *dst)
 {
 	uint32_t r[6] = {
-		/* r0's bits 21-23 are the channel order: 0x00310000 writes 0xff4080bf. */
-		0x00310000, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, eot_emit_r4,
+		EOT_R0_RENDER, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, eot_emit_r4,
 		eot_emit_r5_zero ? 0 : (dst->w - 1) | (dst->h - 1) << 12,
 	};
 
@@ -820,8 +833,7 @@ static uint32_t pe3_task(uint32_t *w, int k, const struct sgxtex_surface *dst)
 {
 	uint32_t n = 0, base = pe3b.va + 0x1000 * k;
 	uint32_t r[6] = {
-		/* r0's bits 21-23 are the channel order: 0x00310000 writes 0xff4080bf. */
-		0x00310000, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, pe3c.r4[k],
+		EOT_R0_RENDER, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, pe3c.r4[k],
 		eot_emit_r5_zero ? 0 : (dst->w - 1) | (dst->h - 1) << 12,
 	};
 
@@ -2400,9 +2412,10 @@ static int parse_pe3(char *arg)
  *      task word (data word 0) to the temporaries; DOUTU from the temporaries (row 24); halt
  * The end-of-tile DOUTU must take src2 from the input registers, or the PBE holds after its
  * first strip; the first branch and the in0 path's conditional move give core 0 its end of
- * render. A: r0 0x08010000 (layout), r1 the destination, r2 0x1f, r3 0, r4 0x22000000 (a
- * 16-row strip), r5 the extents, emit 0x01200082 0xfb240000. B: r0 = r1 = 0, emit
- * 0x81200000 0xfb260000. --pe3 and --pe-raw keys given after --copy override these.
+ * render. A: r0 EOT_R0_COPY (the copy's layout bits with the channel order the render uses),
+ * r1 the destination, r2 0x1f, r3 0, r4 0x22000000 (a 16-row strip), r5 the extents, emit
+ * 0x01200082 0xfb240000. B: r0 = r1 = 0, emit 0x81200000 0xfb260000. --pe3 and --pe-raw keys
+ * given after --copy override these.
  */
 #define PE_CMOV(s1, s2, dst) (0x10000000u | (s1) << 16 | (s2) << 9 | (dst))	/* if p0: dst = s1 */
 #define COPY_A 0xa0a0a0a0u	/* stand-ins for the tasks' DOUTU words 0 */
@@ -2423,9 +2436,11 @@ static const uint32_t copy_words[] = {
 	PE_MOVS(24, 0, 1, 1, 2, 0, PE_DOUTU),
 	PDS_HALT_WORD,
 };
-static const char copy_tasks[] =
-	"bare=1,r0a=0x08010000,r1a=s,r2a=0x1f,r3a=0,r4a=0x22000000,r5a=e,nra=6,"
-	"loa=0x01200082,hia=0xfb240000,r0b=0,r1b=0,nrb=2,lob=0x81200000,hib=0xfb260000";
+/* The copy's two tasks' keys; %08x is task A's r0, EOT_R0_COPY from copy_defaults(). */
+#define COPY_TASKS_MAX 192
+#define COPY_TASKS_KEYS \
+	"bare=1,r0a=0x%08x,r1a=s,r2a=0x1f,r3a=0,r4a=0x22000000,r5a=e,nra=6," \
+	"loa=0x01200082,hia=0xfb240000,r0b=0,r1b=0,nrb=2,lob=0x81200000,hib=0xfb260000"
 static int copy_mode;
 
 static void parse_pe_raw(char *arg)
@@ -2440,7 +2455,7 @@ static void parse_pe_raw(char *arg)
 
 static void copy_defaults(void)
 {
-	char buf[sizeof(copy_tasks)];
+	char buf[COPY_TASKS_MAX];
 
 	copy_mode = tex_mode = pe3 = 1;
 	pe3c.raw_n = 0;
@@ -2451,7 +2466,8 @@ static void copy_defaults(void)
 		pe3c.raw[i] = pe3c.raw_tok[i] ? 0 : w;
 		pe3c.raw_n++;
 	}
-	memcpy(buf, copy_tasks, sizeof(copy_tasks));
+	/* Task A's r0 carries the channel order the render uses, so the copy writes it as it is. */
+	snprintf(buf, sizeof(buf), COPY_TASKS_KEYS, EOT_R0_COPY);
 	parse_pe3(buf);
 }
 

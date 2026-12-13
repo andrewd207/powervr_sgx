@@ -57,6 +57,20 @@
 #define XFER_RENDER_TYPE_TRANSFER	3
 #define XFER_RENDER_TYPE_REGIONS	0
 
+/*
+ * Word 101 (+0x194), which the microkernel ORs into DMS_CTRL's partition fields
+ * (b22-26). Its bits are not understood beyond the counts below: on the SGX530,
+ * 7 pixel partitions stall a transfer after a few tiles, and 3 vertex and
+ * 3 pixel do not.
+ */
+#define XFER_UNK194_RAW_SGX530		0x06c00000
+#define XFER_UNK194_RAW_DEFAULT		0x07c00000
+/*
+ * The SGX544's field is b22-25, and a plain transfer's is b25 alone, which
+ * starts the pixel side's PDS fetch (sgx544-a31.md, "Cache units").
+ */
+#define XFER_UNK194_RAW_SGX544		0x02000000
+
 int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx)
 {
 	struct pvrsgx_transfer_ctx *x = kzalloc_obj(*x);
@@ -160,20 +174,19 @@ int pvrsgx_transfer_job_init(struct drm_file *file, struct pvrsgx_job *job,
  * 3D, word 101 (+0x194), the partition bits it ORs into 0xa74, or words 43 and
  * 44 (+0xac, +0xb0), values to test on the SGX544 that no microkernel reads yet.
  * Writable, so a test can change it between transfers; "16,0" is no change.
+ * Behind DRM_POWERVR_SGX_BRINGUP_PROBES: a normal build has none.
  */
-static unsigned int probe_xfer[32];
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
+/* A reg,value pair is two words; the parameter takes 32 of them, 16 pairs. */
+#define PROBE_XFER_PAIR_WORDS		2
+#define PROBE_XFER_WORDS			32
+/* Words 0-16 are the 3D's own; 17 is the first the probe may not touch. */
+#define PROBE_XFER_WORDS_3D			17
+
+static unsigned int probe_xfer[PROBE_XFER_WORDS];
 static int probe_xfer_n;
 module_param_array(probe_xfer, uint, &probe_xfer_n, 0644);
 MODULE_PARM_DESC(probe_xfer, "Bring-up (SGX530, SGX544): idx,value pairs for transfer command words 0-16, 43, 44 and 101 (default none)");
-
-/*
- * Bring-up (SGX544, default off): the pixel-event PDS address (0xa5c) as an
- * offset from the PDS pixel heap, as on the SGX530, not a device address. A
- * microkernel built with UK_XFER_PDS_EXEC_BASE=1 programs that base (0xab8).
- */
-static bool probe_pds_event_offset;
-module_param(probe_pds_event_offset, bool, 0444);
-MODULE_PARM_DESC(probe_pds_event_offset, "Bring-up (SGX544): the transfer's pixel-event PDS address as an offset from the PDS pixel heap (default 0: a device address)");
 
 #define PROBE_XFER_DMS	(offsetof(struct pvrsgx_fw_transfer_cmd, unk_194) / 4)
 #define PROBE_XFER_AC	(offsetof(struct pvrsgx_fw_transfer_cmd, pad_ac) / 4)
@@ -184,13 +197,26 @@ static void probe_xfer_words(struct pvrsgx_device *sdev, struct pvrsgx_fw_transf
 	u32 core = sdev->family->core;
 	int n = READ_ONCE(probe_xfer_n);
 
-	for (int i = 0; (core == 530 || core == 544) && i + 1 < n; i += 2) {
+	for (int i = 0;
+	     (core == PVRSGX_CORE_SGX530 || core == PVRSGX_CORE_SGX544) &&
+	     i + PROBE_XFER_PAIR_WORDS <= n; i += PROBE_XFER_PAIR_WORDS) {
 		u32 w = probe_xfer[i];
 
-		if (w < 17 || w == PROBE_XFER_DMS || w == PROBE_XFER_AC || w == PROBE_XFER_AC + 1)
+		if (w < PROBE_XFER_WORDS_3D || w == PROBE_XFER_DMS || w == PROBE_XFER_AC ||
+		    w == PROBE_XFER_AC + 1)
 			((u32 *)cmd)[w] = probe_xfer[i + 1];
 	}
 }
+#endif /* DRM_POWERVR_SGX_BRINGUP_PROBES */
+
+/*
+ * Bring-up (SGX544, default off): the pixel-event PDS address (0xa5c) as an
+ * offset from the PDS pixel heap, as on the SGX530, not a device address. A
+ * microkernel built with UK_XFER_PDS_EXEC_BASE=1 programs that base (0xab8).
+ */
+static bool probe_pds_event_offset;
+module_param(probe_pds_event_offset, bool, 0444);
+MODULE_PARM_DESC(probe_pds_event_offset, "Bring-up (SGX544): the transfer's pixel-event PDS address as an offset from the PDS pixel heap (default 0: a device address)");
 
 /* ISP_ZLSCTL on the SGX530, as the stock driver's renders set it (O, 2026-12-08). */
 #define ZLSCTL_LOADTILED	BIT(0)
@@ -246,7 +272,7 @@ static void transfer_zls(struct pvrsgx_fw_transfer_cmd *cmd,
  */
 static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 {
-	return job->ctx->sdev->family->core == 544 &&
+	return job->ctx->sdev->family->core == PVRSGX_CORE_SGX544 &&
 	       job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
 }
 
@@ -337,7 +363,7 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	cmd->rt_ctl = BIT(31);
 	cmd->rt_flags = 0x88;
 	cmd->pixel_event_pds = pvrsgx_pds_event_addr(job->ctx->sdev, in->pixel_event_pds_addr);
-	if (probe_pds_event_offset && job->ctx->sdev->family->core == 544)
+	if (probe_pds_event_offset && job->ctx->sdev->family->core == PVRSGX_CORE_SGX544)
 		cmd->pixel_event_pds = (u32)(in->pixel_event_pds_addr -
 					     pvrsgx_heaps(job->ctx->sdev)->pds_pixel.base);
 	cmd->pixel_event_rows = in->pixel_event_pds_rows;
@@ -373,18 +399,15 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	}
 	cmd->size = sizeof(*cmd);
 	cmd->flags = job->transfer.dst_twiddled ? PVRSGX_TRANSFER_DST_TWIDDLED : 0;
-	/*
-	 * The microkernel ORs this into DMS_CTRL's partition fields (b22-26). On the SGX530,
-	 * 7 pixel partitions stall a transfer after a few tiles; 3 vertex and 3 pixel don't.
-	 */
-	cmd->unk_194 = job->ctx->sdev->family->core == 530 ? 0x06c00000 : 0x07c00000;
-	/*
-	 * The SGX544's field is b22-25, and a plain transfer's is b25 alone, which starts the
-	 * pixel side's PDS fetch (sgx544-a31.md, "Cache units").
-	 */
-	if (job->ctx->sdev->family->core == 544)
-		cmd->unk_194 = 0x02000000;
+	/* The microkernel ORs this into DMS_CTRL's partition fields (b22-26). */
+	cmd->unk_194 = job->ctx->sdev->family->core == PVRSGX_CORE_SGX530 ?
+			      XFER_UNK194_RAW_SGX530 : XFER_UNK194_RAW_DEFAULT;
+	/* The SGX544's field is b22-25, and a plain transfer's is b25 alone. */
+	if (job->ctx->sdev->family->core == PVRSGX_CORE_SGX544)
+		cmd->unk_194 = XFER_UNK194_RAW_SGX544;
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
 	probe_xfer_words(job->ctx->sdev, cmd);
+#endif
 
 	/* No source syncs; one destination, the kernel's completion sync. */
 	cmd->num_dst = 1;

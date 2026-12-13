@@ -35,6 +35,17 @@ struct pvrsgx_ta_ctx {
 int pvrsgx_ta_job_init(struct pvrsgx_job *job);
 /* At the job's release: the TA's objects, after the job has finished. */
 void pvrsgx_ta_job_fini(struct pvrsgx_job *job);
+/*
+ * The DPM's free-list counters, which the TA's pass and the bring-up probe's
+ * hand-over (probe_xfer_regs 0x10200) both read.
+ */
+#define SGX544_TA_DPM_FREE_LIST		0x0618	/* the free list's address */
+#define SGX544_TA_DPM_HEAD		0x0700	/* the free list's head page */
+#define SGX544_TA_DPM_PREV		0x0710	/* the page before it */
+#define SGX544_TA_DPM_TAKEN		0x0724	/* pages taken, high half */
+#define SGX544_TA_DPM_TAKEN2		0x072c
+#define SGX544_TA_PAGE_SHIFT		16	/* a page number's shift in those */
+
 /* The TA's registers, its kick and waits, then the hand-over to the 3D. */
 /*
  * -ETIMEDOUT when a wait never arrived: nothing after it runs, so the 3D never

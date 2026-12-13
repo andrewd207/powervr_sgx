@@ -232,8 +232,10 @@ struct pvrsgx_device {
 	bool powered;
 	/** @fw_started: The microkernel has run since load; later starts are restarts. */
 	bool fw_started;
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
 	/** @probe_init_pending: probe_init_late: the bring-up init writes wait for a job. */
 	bool probe_init_pending;
+#endif
 	/** @fw_gen: Restarts (resets and runtime resumes) since load. */
 	u32 fw_gen;
 	/** @lost: Firmware failed to restart; every job fails with -EIO. */

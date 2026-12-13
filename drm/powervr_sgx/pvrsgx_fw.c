@@ -152,8 +152,20 @@ MODULE_PARM_DESC(probe_edm_data, "Bring-up (SGX530, edm_init): event PDS data wo
 module_param(probe_edm_info, uint, 0444);
 MODULE_PARM_DESC(probe_edm_info, "Bring-up (SGX530, edm_init): event PDS info word instead of 0x13d01 (default 0, off)");
 
-/* Bring-up probe (SGX530, SGX544): extra init writes, reg,value pairs, after the core's script. */
-static unsigned int probe_init[256];
+/*
+ * Bring-up probe (SGX530, SGX544): extra init writes, reg,value pairs, after the
+ * core's script. Behind DRM_POWERVR_SGX_BRINGUP_PROBES: a normal build has none.
+ */
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
+/* A reg,value pair is two words; the parameter takes 256 of them, 128 pairs. */
+#define PROBE_INIT_PAIR_WORDS		2
+#define PROBE_INIT_REGS_WORDS		256
+/* A register is a word-aligned offset inside the core's register window. */
+#define PROBE_INIT_REG_ALIGN_MASK	GENMASK(1, 0)
+#define PROBE_INIT_REG_MAX_SGX544	0x10000	/* the SGX544's register window */
+#define PROBE_INIT_REG_MAX_SGX530	0x4000	/* the SGX530's, half of it */
+
+static unsigned int probe_init[PROBE_INIT_REGS_WORDS];
 static int probe_init_n;
 module_param_array(probe_init, uint, &probe_init_n, 0444);
 MODULE_PARM_DESC(probe_init, "Bring-up (SGX530, SGX544): reg,value pairs (up to 128) written after the init script, at every start (default none)");
@@ -195,6 +207,7 @@ MODULE_PARM_DESC(probe_stock_init, "Bring-up (SGX544): bit mask of the stock ini
 static bool probe_0814;
 module_param(probe_0814, bool, 0444);
 MODULE_PARM_DESC(probe_0814, "Bring-up (SGX544): write 0x0814 = 0xffff at every start, as probe_stock_init bit 9 (default off)");
+#endif /* DRM_POWERVR_SGX_BRINGUP_PROBES */
 
 /*
  * The SGX544's cache units (docs/porting/cores/sgx544-a31.md, "Cache units";
@@ -220,7 +233,7 @@ static int sgx544_cache_on(struct pvrsgx_device *sdev)
 	u32 st;
 	int err;
 
-	if (sdev->family->core != 544)
+	if (sdev->family->core != PVRSGX_CORE_SGX544)
 		return 0;
 	for (u32 i = 0; i < ARRAY_SIZE(sgx544_cache_init); i++)
 		sgx_wr(sdev, sgx544_cache_init[i].reg, sgx544_cache_init[i].val);
@@ -241,6 +254,7 @@ static int sgx544_cache_on(struct pvrsgx_device *sdev)
 	return err;
 }
 
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
 static bool probe_init_late;
 module_param(probe_init_late, bool, 0644);
 MODULE_PARM_DESC(probe_init_late, "Bring-up: write probe_stock_init, probe_0814 and probe_init when the first job after a microkernel start is sent, not in the init script before the init kick (default off)");
@@ -250,17 +264,22 @@ static void probe_init_write(struct pvrsgx_device *sdev, const char *when)
 {
 	u32 core = sdev->family->core;
 	u32 stock = probe_stock_init | (probe_0814 ? STOCK_INIT_0814 : 0);
-	u32 limit = core == 544 ? 0x10000 : 0x4000;
+	u32 limit = PROBE_INIT_REG_MAX_SGX530;
 
-	for (u32 i = 0; core == 544 && i < ARRAY_SIZE(sgx544_stock_init); i++) {
+	if (core == PVRSGX_CORE_SGX544)
+		limit = PROBE_INIT_REG_MAX_SGX544;
+
+	for (u32 i = 0; core == PVRSGX_CORE_SGX544 && i < ARRAY_SIZE(sgx544_stock_init); i++) {
 		if (!(stock & BIT(i)))
 			continue;
 		drm_warn(&sdev->base, "probe: stock init 0x%04x = 0x%08x%s\n",
 			 sgx544_stock_init[i].reg, sgx544_stock_init[i].val, when);
 		sgx_wr(sdev, sgx544_stock_init[i].reg, sgx544_stock_init[i].val);
 	}
-	for (int i = 0; (core == 530 || core == 544) && i + 1 < probe_init_n; i += 2) {
-		if (probe_init[i] >= limit || probe_init[i] & 3)
+	for (int i = 0;
+	     (core == PVRSGX_CORE_SGX530 || core == PVRSGX_CORE_SGX544) &&
+	     i + PROBE_INIT_PAIR_WORDS <= probe_init_n; i += PROBE_INIT_PAIR_WORDS) {
+		if (probe_init[i] >= limit || probe_init[i] & PROBE_INIT_REG_ALIGN_MASK)
 			continue;
 		drm_warn(&sdev->base, "probe: init 0x%04x = 0x%08x%s\n",
 			 probe_init[i], probe_init[i + 1], when);
@@ -289,10 +308,11 @@ void pvrsgx_probe_init_late(struct pvrsgx_device *sdev)
 	sdev->probe_init_pending = false;
 	probe_init_write(sdev, " (at the first job)");
 }
+#endif /* DRM_POWERVR_SGX_BRINGUP_PROBES */
 
 static bool probe_530(struct pvrsgx_device *sdev, unsigned int v)
 {
-	return v && sdev->family->core == 530;
+	return v && sdev->family->core == PVRSGX_CORE_SGX530;
 }
 
 static u32 *fw_words(struct pvrsgx_device *sdev, enum pvrsgx_fw_buf b)
@@ -873,7 +893,7 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 	for (u32 i = 0; i < fam->num_init_regs; i++) {
 		u32 val = fam->init_regs[i].val;
 
-		if (probe_a74 && fam->core == 530 && fam->init_regs[i].reg == 0xa74) {
+		if (probe_a74 && fam->core == PVRSGX_CORE_SGX530 && fam->init_regs[i].reg == 0xa74) {
 			drm_warn(&sdev->base, "probe: 0xa74 = 0x%08x\n", probe_a74);
 			val = probe_a74;
 		}
@@ -889,7 +909,7 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 	 * stock holds there and ours 0 ("The working copy's registers against
 	 * ours").
 	 */
-	if (fam->core == 544) {
+	if (fam->core == PVRSGX_CORE_SGX544) {
 		sgx_wr(sdev, SGX544_CR_POWER, 0);
 		sgx_wr(sdev, SGX544_CR_0040, SGX544_CR_0040_INIT);
 		for (u32 c = 0; c < sdev->num_cores; c++) {

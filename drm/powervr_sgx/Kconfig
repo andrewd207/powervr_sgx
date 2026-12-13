@@ -66,6 +66,21 @@ config DRM_POWERVR_SGX_OF
 
 	  Say N unless this kernel is for such an SoC.
 
+config DRM_POWERVR_SGX_BRINGUP_PROBES
+	bool "Bring-up register probes for the PowerVR SGX5xx driver"
+	depends on DRM_POWERVR_SGX
+	help
+	  The module's bring-up register overrides: probe_stock_init,
+	  probe_0814, probe_init and probe_init_late (init writes),
+	  probe_xfer (transfer command words) and probe_xfer_regs
+	  (registers written before each transfer, with its wait,
+	  hand-over and log pseudo-registers). A normal build carries
+	  none of them; say Y for a build that experiments with the
+	  registers a new core needs. They are debug overrides, off and
+	  empty by default, so nothing else changes with this option.
+
+	  For developers; if unsure, say N.
+
 config DRM_POWERVR_SGX_KUNIT_TEST
 	tristate "KUnit tests for the PowerVR SGX5xx driver" if !KUNIT_ALL_TESTS
 	depends on DRM_POWERVR_SGX && KUNIT

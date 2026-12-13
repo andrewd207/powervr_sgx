@@ -19,6 +19,7 @@
 #include <drm/drm_print.h>
 #include <drm/drm_syncobj.h>
 
+#include <linux/bitfield.h>
 #include <linux/capability.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
@@ -212,8 +213,23 @@ static unsigned int probe_list_3d_live;
  * 0x0710 << 16, 0x0660 = 0x0724 >> 16 | (0x072c >> 16) << 16; 0x0664 = 5,
  * 0x0680 = 1, then EVENT_STATUS2 b1 waited for and cleared), logging each
  * value; 0x2RRRR,n logs n (at most 64) registers from RRRR, a word apart.
+ *
+ * Behind DRM_POWERVR_SGX_BRINGUP_PROBES: a normal build has none.
  */
-static unsigned int probe_xfer_regs[256];
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
+/* A reg,value pair is two words; the parameter takes 256 of them, 128 pairs. */
+#define PROBE_PAIR_WORDS		2
+#define PROBE_XFER_REGS_WORDS		256
+/* A register is a 16-bit, word-aligned offset; the pseudo-registers sit above it. */
+#define PROBE_REG_MASK			GENMASK(15, 0)
+#define PROBE_REG_ALIGN_MASK		GENMASK(1, 0)
+#define PROBE_REG_OFFSET_MAX		(PROBE_REG_MASK + 1)
+/* The log reads at most 64 registers, eight words at a time. */
+#define PROBE_LOG_REGS_MAX		64u
+#define PROBE_LOG_REGS_BATCH		8u
+#define PROBE_WORD_BYTES		4
+
+static unsigned int probe_xfer_regs[PROBE_XFER_REGS_WORDS];
 static int probe_xfer_regs_n;
 module_param_array(probe_xfer_regs, uint, &probe_xfer_regs_n, 0644);
 MODULE_PARM_DESC(probe_xfer_regs, "Bring-up (SGX544): reg,value pairs written before each transfer is sent; 0x10118,m / 0x1012c,m wait for bits m in EVENT_STATUS2 / EVENT_STATUS and clear them; 0x10200,b the 3D free list from the TA's; 0x10300,0 list 0 = the job's directory again, invalidated; 0x2RRRR,n log n registers (default none)");
@@ -224,31 +240,38 @@ MODULE_PARM_DESC(probe_xfer_regs, "Bring-up (SGX544): reg,value pairs written be
 #define PROBE_LIST0		0x10300
 #define PROBE_LOG		0x20000
 
+/* The log's own limits: at most 64 registers, read eight words at a time. */
+#define PROBE_LOG_REGS_MAX		64u
+#define PROBE_LOG_REGS_BATCH		8u
+#define PROBE_WORD_BYTES		4
+
 static void probe_xfer_regs_log(struct pvrsgx_device *sdev, u32 reg, u32 n)
 {
-	u32 v[8];
+	u32 v[PROBE_LOG_REGS_BATCH];
 
-	n = min(n, 64u);
-	for (u32 i = 0; i < n; i += 8) {
-		u32 k = min(n - i, 8u);
+	n = min(n, PROBE_LOG_REGS_MAX);
+	for (u32 i = 0; i < n; i += PROBE_LOG_REGS_BATCH) {
+		u32 k = min(n - i, PROBE_LOG_REGS_BATCH);
 
 		for (u32 j = 0; j < k; j++)
-			v[j] = sgx_rd(sdev, reg + 4 * (i + j));
-		drm_warn(&sdev->base, "probe: 0x%04x: %*ph\n", reg + 4 * i, (int)(4 * k), v);
+			v[j] = sgx_rd(sdev, reg + PROBE_WORD_BYTES * (i + j));
+		drm_warn(&sdev->base, "probe: 0x%04x: %*ph\n", reg + PROBE_WORD_BYTES * i,
+			 (int)(PROBE_WORD_BYTES * k), v);
 	}
 }
 
 static void probe_xfer_regs_handover(struct pvrsgx_device *sdev, u32 base)
 {
-	u32 head = sgx_rd(sdev, 0x0700), prev = sgx_rd(sdev, 0x0710);
-	u32 c724 = sgx_rd(sdev, 0x0724), c72c = sgx_rd(sdev, 0x072c);
-	u32 start = c724 >> 16 | (c72c >> 16) << 16;
+	u32 head = sgx_rd(sdev, SGX544_TA_DPM_HEAD), prev = sgx_rd(sdev, SGX544_TA_DPM_PREV);
+	u32 taken = sgx_rd(sdev, SGX544_TA_DPM_TAKEN), taken2 = sgx_rd(sdev, SGX544_TA_DPM_TAKEN2);
+	u32 start = taken >> SGX544_TA_PAGE_SHIFT |
+		    (taken2 >> SGX544_TA_PAGE_SHIFT) << SGX544_TA_PAGE_SHIFT;
 
 	if (!base)
-		base = sgx_rd(sdev, 0x0618);
+		base = sgx_rd(sdev, SGX544_TA_DPM_FREE_LIST);
 	drm_warn(&sdev->base,
 		 "probe: hand-over 0x0700 0x%08x 0x0710 0x%08x 0x0724 0x%08x 0x072c 0x%08x: 0x0600 0x%08x 0x0604 0x%08x 0x064c 0x%08x 0x0660 0x%08x\n",
-		 head, prev, c724, c72c, base, head, prev << 16, start);
+		 head, prev, taken, taken2, base, head, prev << SGX544_TA_PAGE_SHIFT, start);
 	pvrsgx_ta_handover(sdev, base);
 }
 
@@ -267,7 +290,8 @@ static void probe_xfer_regs_write(struct pvrsgx_device *sdev, u32 job_pd)
 {
 	int n = READ_ONCE(probe_xfer_regs_n);
 
-	for (int i = 0; i + 1 < n && i + 1 < ARRAY_SIZE(probe_xfer_regs); i += 2) {
+	for (int i = 0; i + PROBE_PAIR_WORDS <= n && i + PROBE_PAIR_WORDS <= PROBE_XFER_REGS_WORDS;
+	     i += PROBE_PAIR_WORDS) {
 		u32 reg = probe_xfer_regs[i], v = probe_xfer_regs[i + 1];
 
 		/*
@@ -287,18 +311,19 @@ static void probe_xfer_regs_write(struct pvrsgx_device *sdev, u32 job_pd)
 			pvrsgx_bif_dir_list0(sdev, job_pd);
 			drm_warn(&sdev->base, "probe: directory list 0 = 0x%08x (the job's VM), invalidated\n",
 				 job_pd);
-		} else if ((reg & ~0xffffu) == PROBE_LOG && !(reg & 3))
-			probe_xfer_regs_log(sdev, reg & 0xffff, v);
-		else if (reg < 0x10000 && !(reg & 3))
+		} else if ((reg & ~PROBE_REG_MASK) == PROBE_LOG && !(reg & PROBE_REG_ALIGN_MASK))
+			probe_xfer_regs_log(sdev, reg & PROBE_REG_MASK, v);
+		else if (reg < PROBE_REG_OFFSET_MAX && !(reg & PROBE_REG_ALIGN_MASK))
 			sgx_wr(sdev, reg, v);
 	}
 }
+#endif /* DRM_POWERVR_SGX_BRINGUP_PROBES */
 
 static void probe_unmap(struct pvrsgx_job *job)
 {
 	struct pvrsgx_vm *vm = job->ctx->vm;
 
-	if (!probe_unmap_size || vm->sdev->family->core != 530 || !vm->sdev->family->unisolated)
+	if (!probe_unmap_size || vm->sdev->family->core != PVRSGX_CORE_SGX530 || !vm->sdev->family->unisolated)
 		return;
 	drm_warn(&vm->sdev->base, "probe: unmapping 0x%08x +0x%x for job type %u\n",
 		 probe_unmap_va, probe_unmap_size, job->type);
@@ -587,7 +612,7 @@ static void sgx530_use_reset(struct pvrsgx_device *sdev)
 	unsigned long flags;
 	bool idle;
 
-	if (sdev->family->core != 530)
+	if (sdev->family->core != PVRSGX_CORE_SGX530)
 		return;
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	idle = list_empty(&sdev->active);
@@ -659,7 +684,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	 * the job has run. Every job on this core needs it -- a copy's 3D side and a
 	 * render's TA pass read and write through list 0 (sgx544-a31.md, "End of tile").
 	 */
-	if (sdev->family->core == 544) {
+	if (sdev->family->core == PVRSGX_CORE_SGX544) {
 		WRITE_ONCE(dir_list0_hold, true);
 		pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
 		WRITE_ONCE(dir_list0_live, true);
@@ -685,14 +710,14 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 		sdev->transfers_submitted++;
 		mutex_unlock(&sdev->kobj_lock);
 		sgx530_use_reset(sdev);
-		if ((READ_ONCE(probe_list_3d) & 0xf) && sdev->family->core == 544) {
+		if ((READ_ONCE(probe_list_3d) & 0xf) && sdev->family->core == PVRSGX_CORE_SGX544) {
 			u32 l3 = READ_ONCE(probe_list_3d);
 
 			pvrsgx_probe_list3d(sdev, l3 & 0xf, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu),
 					    l3 & 0x10);
 			WRITE_ONCE(probe_list_3d_live, l3 & 0xf);
 		}
-		if (sdev->family->core == 544) {
+		if (sdev->family->core == PVRSGX_CORE_SGX544) {
 			/*
 			 * The TA's pass first, then the kernel's own 3D set-up;
 			 * probe_xfer_regs still overrides both.
@@ -723,7 +748,9 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 				return fence;
 			}
 			pvrsgx_transfer_sgx544_setup(job);
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
 			probe_xfer_regs_write(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+#endif
 		}
 		/* Again after the register writes: a retiring job may have put idle back. */
 		if (READ_ONCE(dir_list0_hold)) {

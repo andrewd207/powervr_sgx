@@ -31,7 +31,6 @@
 #include "pvrsgx_vm.h"
 
 /* The DPM's free-list load: the list, its page range, and the thresholds. */
-#define SGX544_TA_DPM_FREE_LIST		0x0618	/* the free list's address */
 #define SGX544_TA_DPM_FREE_RANGE	0x061c	/* last << 16 | first */
 #define SGX544_TA_DPM_FREE_TAIL		0x0648	/* the last page's predecessor */
 #define SGX544_TA_DPM_FREE_NEXT		0x0638	/* unused: the TA takes no page yet */
@@ -124,12 +123,7 @@ static u32 pvrsgx_ta_screen(const struct drm_powervr_sgx_ext_sgx544_ta *e)
 #define SGX544_TA_3D_FREE_CTL_3D	5
 #define SGX544_TA_3D_FREE_ON		0x0680	/* the free list's own control, for the 3D */
 #define SGX544_TA_3D_FREE_ON_RUN	1
-#define SGX544_TA_DPM_HEAD	0x0700	/* the free list's head page */
 #define SGX544_TA_DPM_3D_HEAD	0x070c	/* the 3D's free-list head page */
-#define SGX544_TA_DPM_PREV		0x0710	/* the page before it */
-#define SGX544_TA_DPM_TAKEN		0x0724	/* pages taken, high half */
-#define SGX544_TA_DPM_TAKEN2		0x072c
-#define SGX544_TA_PAGE_SHIFT		16
 
 /*
  * The TA's pass runs on core 0 alone. MASTER_CORE's b0-1 hold the number of
@@ -186,7 +180,7 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 	struct pvrsgx_ta_ctx *ta;
 	u32 tiles_x, tiles_y, big, m, err;
 
-	if (sdev->family->core != 544 || !e->vdm_addr)
+	if (sdev->family->core != PVRSGX_CORE_SGX544 || !e->vdm_addr)
 		return 0;	/* no TA: the transfer is a 3D-only render, as before */
 
 	ta = kzalloc(sizeof(*ta), GFP_KERNEL);

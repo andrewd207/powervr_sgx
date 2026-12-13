@@ -356,7 +356,7 @@ too, so l13 is not pinned); l13's meaning is not known.
 **The destination temporary: not isolated.** An fma word has room for one nine-bit field
 (bits 0-18 with 30-31, or the high word), and a temporary in it moves with its source and
 the allocator, not only with itself. In a one-block shader (`u = a0*a1 + a2;
-gl_Position = u * k;`) the multiply's l19-27 follow the temporary, but the fma's operand
+gl_Position = u * k;`) the multiply's l19-27 seemed to follow the temporary (by eye only: its fieldmap check `fmad4-src-read` prints nine warnings and no field, so this is unproven), but the fma's operand
 fields change too (the multiply's attribute load comes first or second), and the
 allocator moves. No program shape tried gave three or more temporaries in runs without
 `warn:`:

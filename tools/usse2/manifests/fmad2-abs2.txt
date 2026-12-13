@@ -1,0 +1,2 @@
+abs2=0 m_0.txt 1
+abs2=1 m_as2.txt 1

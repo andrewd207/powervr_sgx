@@ -297,15 +297,14 @@ SGX545.
 
 ## The float classes
 
-### 0x00-0x01: the float multiply-add family (oracle, 2026-12-13)
+### 0x00-0x01: the float multiply-add family (oracle, 2026-12-13, revised 2026-12-13)
 
 The compiler's float multiply-add family — `a*b+c` (fma), `a+b` (add), `a*b` (mul) — is
 re-encoded in USSE2 and does not decode with the SGX545 tables. Each of the three
 compiles to **two 64-bit words**, while a plain move (`gl_Position = p`) stays one word
 (class 0x07), so the float ALU instructions are wider than the SGX545's single word. An
 fma's two words share one high word; add's and mul's two high words differ. The modifier
-bits sit in the high word and the operand fields in the low words. All **corpus**: vertex
-shaders writing `gl_Position`, attributes and uniforms in, one thing changed at a time.
+bits sit in the high word and the operand fields in the low words. All **corpus**.
 
 **The opcode.** The class field (h27-31) is the primary opcode: **0x00 = fma (`a*b+c`),
 0x01 = add (`a+b`) and mul (`a*b`)**. Within class 0x01, **low word bit 12 (l12) selects
@@ -313,26 +312,57 @@ add (1) from mul (0)**. **confirmed** — add, mul, fma with attribute sources a
 three with an immediate all agree, and `p*q - r` compiles to the same words as
 `p*q + (-r)`.
 
+**The two words.** Word 0's low word carries the first product operand (bits 0-18 in the
+attribute cases, all 0 with word 1 carrying it) and word 1's low word carries the addend
+or the second product operand, again in sequence: word 0's low word also holds a small
+opcode-like value in bits 16-18 that changes with what the source is (attribute 1,
+temporary 19, uniform 8 — one variant each, **probable**). Word 1's low word: **l11-12 =
+1** for the operands confirmed below (l12 is the add/mul bit), **l19-27 = 1**, **l30-31 =
+2**; word 0's: **l21 = 1** (attribute first operand), **l22 = 0** (l22 = 1 in add/mul's
+word 0 — unconfirmed, one variant). These come from the words below; nothing else in
+either word was varied.
+
+**The destination** is in **word 1, l23-26**: the four bits hold the destination register
+number inverted (register n sets them to 15 - n). **confirmed** — eight fma shaders with
+the same attributes write a different one of eight varyings (`v0` to `v7`), each once,
+because storing `gl_Position` clamps the temporary count.
+
+**The product's two operands are multiplied into one word, whichever side is written
+first.** Swapping them gives identical words: `a0*a1` and `a1*a0` compile to the same
+exchange. So there is no separate field for "first source" and "second source":
+one low-word field holds whichever operand the compiler put first, and the other is the
+addend. It followed a k-th operand where it could be kept separate, but the compiler's
+allocation did not stay fixed: a k-th product operand changes the length in the uniform
+cases and moves more bits in the attribute cases. So both source words remain **not
+settled**, and with them which word 0/1 bit is a bank.
+
+**The uniform source is a 4-word load.** When a source is a uniform the compiler emits
+first a four-word load of the uniform (`limm` control word with class 0x03, words
+0xaf998002/0x40c00dbc — not this class's) and the fma then takes the loaded
+temporary as a source. No uniform register field was found to sit in the fma's own words:
+varying the uniform's index and the uniforms declared before it moved no fma word, but
+the load's class and the program's length differed, so that is **unconfirmed**.
+
 **Negate.** In the fma's high word, **h3 negates the addend** and **h5 negates the
-product**: `p*q + (-r)` and `p*q - r` set h3, and `(-p)*q` and `p*(-q)` both set h5 (the
-two are the same negated product). **confirmed** — three variants set h3 (the addend
-negated with it an attribute, with it a uniform, and as a subtraction), two set h5.
+product**: `p*q - r` turns h3 on, and `(-p)*q` and `p*(-q)` both turn h5 on (the two are
+the same negated product, and swapping `-a1*a0` for `-a0*a1` gives the same words).
+**confirmed** (fieldmap) — each bit over a 0/1 pair of fixed-shape shaders (`-a0*a1+a2`
+and `-a1*a0+a2` set h5, `a0*a1-a2` sets h3); two values each.
 
-**Abs.** `abs` sets a high-word bit too — `abs(p)` sets **h6**, `abs(r)` sets **h4**,
-`abs(q)` sets **h18** — but each rests on a single variant, the three bits are not an
-obvious per-source pair, and the low words change with them, so the abs encoding is
-**probable**, not settled.
+**Abs.** The abs is a combined modifier and source bits, not a pair per source: both
+`abs`-of-a-product-operand shaders (`abs(a0)*a1` and `abs(a1)*a0`) turn on the **same**
+bits — **h6** (the product's abs) together with **word 0, l13** — while `abs` of the
+addend turns on **h4** alone. So the earlier per-source reading of h6/h4/h18 was wrong;
+h18 is not set by these. **confirmed** for h6 with l13, and **probable** for h4 (0/1
+pairs, two values each); the l13 bit's meaning is not known.
 
-**Not settled.** The destination is `gl_Position` in every vertex case; varying it (a
-fragment's `gl_FragColor`) also changes the stage and adds a pack word, so the destination
-field could not be isolated — class 0x07 keeps its destination bank at h0-1 and the fma
-high word's bits 0-1 do differ between the two outputs, but that is **unconfirmed**. A
-source's bank change moves low-word bits (making the addend a uniform set bit 28), but the
-bank and register-number fields are interleaved and the compiler reassigns numbers when a
-source's type changes, so they were not separated; a temporary source could not be
-isolated cleanly either.
+**Not settled.** The destination is the varying register's number only; whether any
+bank bit says "temporary" was not found (the eight varyings all sit in one bank). A
+temporary as a source could not be isolated (the shaders got longer). The source bank
+and which word holds a uniform/temporary's last-seen value remain open.
 
-## The vector classes
+Manifests: `fmad2-neg0/1/2`, `fmad2-abs0/1/2` (fixed shape, 0/1), `fmad2-dst`
+(varyings), `fmad2-src00/01/02`, `fmad2-src2u`.
 
 ### 0x07: vector moves and selects (oracle, 2026-12-13, revised 2026-12-13)
 

@@ -13,7 +13,8 @@ operator, a predicate) so a diff of two outputs names the bits it moves.
   gen.py --rewrite-bases    the bases for UniFlex opcode rewrites (corpus.sh)
   gen.py --consts           the constant family alone (corpus.sh compiles it
                             with almost no constant SAs, so constants load
-                            from memory)"""
+                            from memory)
+  gen.py --fb               the framebuffer-fetch pair (1.17 compiler only)"""
 
 FHEAD = ("precision highp float;\n"
          "varying vec4 a; varying vec4 b; varying vec4 c; varying vec4 d;\n"
@@ -310,6 +311,19 @@ def ext():
     return out
 
 
+def fb():
+    """Framebuffer fetch (lab, 1.17 compiler): the base and the fetch it is
+    compared with, then the fetch with one source. Index 0 is the only one:
+    index 1 is out of bounds with the same "array size is 1" as gl_FragData."""
+    F = "#extension GL_EXT_shader_framebuffer_fetch : require\n"
+    out = []
+    out.append(frag("fb_base", "gl_FragColor = a;"))
+    out.append(xfrag("fb_fetch", F, "gl_FragColor = gl_LastFragData[0];"))
+    out.append(xfrag("fb_fetch_add", F, "gl_FragColor = gl_LastFragData[0] + a;"))
+    out.append(xfrag("fb_fetch_mul", F, "gl_FragColor = gl_LastFragData[0] * a;"))
+    return out
+
+
 def main():
     import sys
     fams = (moves, consts, alu, fmad, integer, flow, memory, texture, vmovs, ext)
@@ -317,6 +331,8 @@ def main():
         fams = (rewrite_bases,)
     elif sys.argv[1:] == ["--consts"]:
         fams = (consts,)
+    elif sys.argv[1:] == ["--fb"]:
+        fams = (fb,)
     out = []
     for fam in fams:
         out += fam()

@@ -447,6 +447,69 @@ l30-31 change with the shape of the write and were not varied alone. **unconfirm
 - The fragment color write is not this class.
 - The repeated copy form (`38800d00`): no variant here produced one; **unconfirmed**.
 
+## Newer compilers (1.17)
+
+The tablet's compiler for this core is rev 115 of the 1.9 driver. TI ships a newer
+one for the AM57x, which has the same SGX544: driver 1.17, a glibc armhf build
+(`libglslcompiler.so.1`, `libusc.so.1`, `libsrv_um.so.1`). It runs on the PC under
+`qemu-arm` with a Debian armhf sysroot, through `usse2c`: `tools/usse2/build.sh
+--glibc SYSROOT` links it against the sysroot's own libc with a small Thumb
+`_start` of ours, because the rootfs carries no startup objects. Its entry points
+are the same four the harness uses, and `libglslcompiler` still imports
+`PVRUniFlexCompileToUspBin` from libusc, so the hook that reaches the finished
+words is unchanged. Everything below is `oracle`.
+
+- **Words against 1.9: the same for simple shaders.** The whole vector corpus
+  (134 shaders: moves, swizzles, write masks, constants, float ALU) and `mad` give
+  **byte-identical** main and secondary programs, word for word and class for
+  class; so do the nine fragment-corpus shaders (`mv_a`-`mv_d` among them). 113
+  of the 134 match. The 21 that differ are all control flow, loops, integer
+  arithmetic and temporary stores: `vif`, `vif_else`, `fif`, `vloop_n`, `vloop_f`,
+  `vloop_k`, `floop_n`, `f_addx_l`, the seven `vi_i*` shaders, `vld_tmp`,
+  `vld_tmp1`, `vldst_tmp`, `vld_ka1`, `vst_tmp`, `fst_tmp`, `vst_f`. There the
+  program is often one or two words shorter or longer, and the secondary-update
+  program differs in length too (four words against five for the temporary-store
+  cases): the newer compiler schedules differently rather than encoding differently.
+  **confirmed** — the same shader sources compiled by both and compared section by
+  section.
+- **No core or revision selector in the options.** The harness passes the same
+  Uniflex/usc option blocks to both compilers (the 0x328-byte block for the listing
+  compiler, the 0xac-byte initialisation block), and the field that could pick a
+  core is not exercised by either. The single-word shaders agreeing exactly, which
+  include the multiply-add and vector-move encodings, says the 1.17 compiler emits
+  for the same core as 1.9 when the shader is simple enough for the schedule not to
+  matter. **probable** — no option was found either way; this rests on the outputs.
+- **Extensions: the same list is still rejected.** The extension-test shaders give
+  the same answer under 1.17 as under 1.9: `GL_OES_standard_derivatives`,
+  `GL_EXT_shader_texture_lod`, `GL_OES_EGL_image_external`,
+  `GL_EXT_draw_buffers` (with a plain body), `GL_EXT_shader_framebuffer_fetch`
+  (with a plain body), `GL_IMG_texture_stream2` and `GL_EXT_frag_depth` are
+  accepted by name; `GL_IMG_draw_buffers`, `GL_EXT_uniform_buffer_object`,
+  `GL_EXT_shader_framebuffer_fetch` on a vertex shader, `#version 300`/`310` and
+  the rest of the rejected list are still rejected with the same first error.
+  **confirmed** — every name in the test compiled or failed the same way.
+- **One colour output.** `gl_FragData` is still an array of size one:
+  `gl_FragData[1] = a`, `[0]+[1]` and `[0..3]` all fail with "Array index '1' out
+  of bounds. Array size is 1", and `gl_FragData[0] = a` gives the same one class
+  0x08 word as `gl_FragColor = a` — one colour output, no extra pack or emit word,
+  no second program. **confirmed** — the same three shapes as under 1.9.
+- **Framebuffer fetch does not reach the words.** `GL_EXT_shader_framebuffer_fetch`
+  is accepted and `gl_LastFragData` is declared as one array of vec4, but only on
+  the right side: `gl_FragColor = gl_LastFragData[0]` and
+  `gl_FragColor = gl_LastFragData[0] + a` compile, `gl_LastFragData[0] = ...`
+  fails with "'assign' : l-value required", and index 1 is out of bounds. The
+  result is not a fetch instruction: `a` alone is one class 0x08 word (move), the
+  same shader with `gl_LastFragData[0]` has two words, and with
+  `gl_LastFragData[0] + a` four — classes 0x1f, 0x08, 0x01, 0x08 against 0x08
+  alone (0x1f is the special class; 0x08 the conversion/pack class the colour
+  output always is). So the value
+  reads as an ordinary varying-like input and the compiler does not mark the
+  shader as wanting the previous fragment, or this build has no framebuffer for it.
+  **probable** — the words are clear; what the 0x1f word means is not decoded.
+- **Running it.** After each compiled shader the process dies with SIGSEGV (a
+  write to address 3) in the harness's own code, after the output files are
+  complete, so the harness is run with one shader per process.
+
 ## Shader extensions
 
 **All oracle, 2026-12-13.** Forty extension names and three `#version` directives were

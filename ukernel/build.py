@@ -51,6 +51,11 @@ import ukernel  # noqa: E402
 ISA = getattr(ukernel, "ISA", "usse1")    # the core config's instruction set
 GUESSES = {}      # a USSE2 build's UK_USSE2_GUESS forms used: form -> (count, "sgx545"/"drop")
 
+# The image's declared capability bits, named as the driver names them
+# (drm/powervr_sgx/pvrsgx_fw.h, PVRSGX_UKFW_*).
+FEATURE_DCU_INVAL = 1 << 6       # the image invalidates the data cache itself
+FEATURE_XFER_BANK_ALL = 1 << 16  # all-data-master transfer bank routing (Cedarview 1.0.13 B)
+
 
 def resolve():
     """Resolve the program to an ordered list of encodable items plus the
@@ -190,8 +195,12 @@ def main():
     features = int(os.environ.get("UK_FEATURES", "2"), 0)
     # Feature bits 0-15 are host-visible and must be known to the driver; bits 16-31 are the
     # microkernel's own build variants, which the driver accepts and ignores (m2-drm 25f9d54).
+    # A core that invalidates the data cache itself declares DCU_INVAL, so the driver leaves
+    # its one-shot invalidate at init out (pvrsgx_fw.c, sgx544_cache_on()).
+    if getattr(ukernel, "EVENT_DCU_INVAL", False) and getattr(ukernel, "XFER_CACHE_INVAL", False):
+        features |= FEATURE_DCU_INVAL
     if ukernel.XFER_BANK_ALL:
-        features |= 1 << 16   # bit 16 = all-data-master transfer bank routing (Cedarview 1.0.13 B)
+        features |= FEATURE_XFER_BANK_ALL
     build_id = os.environ.get("UK_BUILD_ID", "dev")
     version = "%d.%d" % (ukernel.UK_VERSION >> 16, ukernel.UK_VERSION & 0xffff)
     manifest = {

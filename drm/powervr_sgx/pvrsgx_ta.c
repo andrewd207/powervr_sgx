@@ -87,7 +87,7 @@
 #define SGX544_TA_TILE_EVENT		0x0274
 #define SGX544_TA_TILE_TAIL_CTL		0x029c
 #define SGX544_TA_TILE_NONE		0
-#define SGX544_TA_TILE_XY		0x1004004	/* 0x0208 and 0x020c */
+#define SGX544_TA_TILE_XY_RENDER	0x1004004	/* 0x0208 and 0x020c */
 #define SGX544_TA_TILE_WH_RENDER	0x1001
 #define SGX544_TA_TILE_FLAGS_RENDER	0x10
 #define SGX544_TA_TILE_TA_FLAGS_RENDER	0x01400000
@@ -301,8 +301,8 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job)
 	/* The TA's request base and the tiling set, at the kernel's addresses. */
 	ta_wr(sdev, SGX_CR_BIF_TA_REQ_BASE, ta->pb->base);
 	ta_wr(sdev, SGX544_TA_TILE_X, SGX544_TA_TILE_NONE);
-	ta_wr(sdev, SGX544_TA_TILE_XY, SGX544_TA_TILE_XY);
-	ta_wr(sdev, SGX544_TA_TILE_Z, SGX544_TA_TILE_XY);
+	ta_wr(sdev, SGX544_TA_TILE_Y, SGX544_TA_TILE_XY_RENDER);
+	ta_wr(sdev, SGX544_TA_TILE_Z, SGX544_TA_TILE_XY_RENDER);
 	ta_wr(sdev, SGX544_TA_TILE_WH, SGX544_TA_TILE_WH_RENDER);
 	ta_wr(sdev, SGX544_TA_TILE_FLAGS, SGX544_TA_TILE_FLAGS_RENDER);
 	ta_wr(sdev, SGX544_TA_TILE_TA_FLAGS, SGX544_TA_TILE_TA_FLAGS_RENDER);

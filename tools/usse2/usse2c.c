@@ -33,7 +33,10 @@
 //   -s K:S:TYPE:NUM[:W2]  set source S of UniFlex instruction K (see uniflex_pass)
 //   -x OFF:MASK    XOR the libusc parameter word at byte OFF, HW compile only
 
+#ifndef USSE2C_GLIBC
 #include <dlfcn.h>
+#endif
+
 #include <elf.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -45,9 +48,30 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#ifdef USSE2C_GLIBC
+/* A glibc (Debian armhf) sysroot: the libraries live beside libc, and a
+ * newer compiler's SONAMEs can be given with -DGLSL_LIB= -DUSC_LIB=. */
+#ifndef LIBDIR
+#define LIBDIR "/usr/lib/arm-linux-gnueabihf/"
+#endif
+#ifndef GLSL_LIB
+#define GLSL_LIB "libglslcompiler.so.1"
+#endif
+#ifndef USC_LIB
+#define USC_LIB "libusc.so.1"
+#endif
+/* There are no libc headers in a glibc sysroot either; glibc has dlopen and
+ * dlsym in libc itself. */
+extern void *dlopen(const char *, int);
+extern void *dlsym(void *, const char *);
+#ifndef RTLD_NOW
+#define RTLD_NOW 2
+#endif
+#else
 #define LIBDIR "/system/lib/"
 #define GLSL_LIB "libglslcompiler.so"
 #define USC_LIB "libusc.so"
+#endif
 
 /*
  * Argument shapes, observed from the stock GLES2 driver's calls:
@@ -171,6 +195,11 @@ static int hook_usp(void *ctx, void *flag, void *insts, void *consts,
 	return r;
 }
 
+#ifdef USSE2C_GLIBC
+/* glibc keeps no bionic thread block to fix, and has no dlerror that is
+ * safe to call here. */
+static void fix_tid(void) { }
+#else
 /*
  * Old bionic (Android 4.1) records a mutex owner in 16 bits but compares it
  * with the full thread id, so on a host whose pids exceed 65535 a recursive
@@ -191,6 +220,7 @@ static void fix_tid(void)
 	}
 	fprintf(stderr, "usse2c: thread id not found in the thread block\n");
 }
+#endif
 
 /* Find the GOT slot of an imported function in a loaded library, from the
  * library file's own dynamic symbols and PLT relocations. */
@@ -461,7 +491,11 @@ int main(int argc, char **argv)
 	glsl = dlopen(GLSL_LIB, RTLD_NOW);
 	usc = dlopen(USC_LIB, RTLD_NOW);
 	if (!glsl || !usc) {
+#ifdef USSE2C_GLIBC
+		fprintf(stderr, "dlopen %s failed\n", !glsl ? GLSL_LIB : USC_LIB);
+#else
 		fprintf(stderr, "dlopen: %s\n", dlerror());
+#endif
 		return 1;
 	}
 	glsl_init = (init_fn)dlsym(glsl, "GLSLInitCompiler");

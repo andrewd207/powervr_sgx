@@ -58,7 +58,7 @@ they do). Per class (`classes.py`; "decodes" = the SGX545 tables explain every b
 |---|---|---|---|---|
 | 0x00-0x05 | fmad, scalar functions, dot products, min/max, derivatives, moves | float math (ALU tests of `p + q`, `1.0 / p`, `dot()` ...) | 0x01: 300, 0; 0x02: 105, 8; the others partly | **differs** (most words don't decode; those that do make no sense for their shader, e.g. `|pa0|` on an unsigned input) |
 | 0x06 | fmad16 | 192 words | 192, 192 | unknown (decodes, meaning not checked) |
-| 0x07 | efo | vector moves and selects: `gl_Position = p` is one word, `83000000 38801521`, for four components | 123, 123 | **differs** (decodes only by accident) |
+| 0x07 | efo | vector moves and selects: `gl_Position = p` is one word, `83000000 38801521`, for four components | 123, 123 | **differs** (decodes only by accident); the move's fields are decoded below |
 | 0x08 | pck | conversions, swizzled moves, the fragment color pack | 174, 174 | unknown |
 | 0x09, 0x0f | test, testmask | compares | 90, 90; 52, 52 | usse1-fit (below) |
 | 0x0a-0x0d | and/or, xor, shl/rol, shr/asr | bitwise; `or d, s, #0` as the compiler's scalar move | 117, 117 | usse1-fit, one difference (below) |
@@ -294,6 +294,65 @@ swizzle on src1 (h1), `0201ffff fa140000` `smlsi #2, #1, #-1, #-1 [nosched]` (h1
 (**usse1-fit**, **corpus**: 10 words). The microkernel's repeated loads and stores need
 the increments set the way they run; the open microkernel already does this on the
 SGX545.
+
+## The vector classes
+
+### 0x07: vector moves and selects (oracle, 2026-12-13)
+
+The compiler's plain vector moves and its `?:` on a float condition are class 0x07,
+and so (in fragments) is writing a varying to the color output. An operand field sits
+where the SGX545's efo puts it (src0 l14-20 and h2, src1 l7-13 and l30-31, dst l21-27
+and h0-1, the h3-5 negates, h11 `nosched`), but the bits between them (`a`, `i`, `d`,
+`m` on the SGX545) mean other things here. Variants: vertex shaders that copy one
+attribute (`p q r t`), a uniform, or a temporary to `gl_Position` or a varying, with
+one swizzle or a source register changed at a time; scalar negates to make a swizzle
+word on its own; a fragment that copies one or two varyings to the color output.
+All **corpus**.
+
+- **Destination: l21-27, bank h0-1** (0 r, 1 `o`, 2 `pa`). h2 is **0 for a bank-1
+  destination**, where the SGX545's efo reads it as an extension bit.
+  `gl_Position = p` is `<pa0><bank 1, o0>` = `83000000 38801521`. Which varying number
+  a varying gets depends on the program's header, so two shaders with the same varying
+  names can put the write into `o1` (`83100080 ...`). A **temporary** destination did not
+  appear in any move (copies of a temporary compile to efo arithmetic or to `smlsi` +
+  0x0a `or`), so bank 0 in a 0x07 destination is **unconfirmed**.
+- **Source: l14-20, bank h2** (0 r, 1 `o`, 2 `pa`; `p` is `pa0` = `83000000 ...`).
+  A uniform reaches a 0x07 source only through a temporary: `gl_Position = k` is
+  `<-k>` = `c3000140 38801521`, a `r`/`pa` destination with a uniform source
+  (`c`: bank 3 `sa`). `k` is the first of the program's uniform SAs (a fragment's
+  `gl_FragColor = a` reads `sa...` too), so the number counts uniform registers, not
+  constants; which SA number (`k` or `ka[0]`, `ka[1]` or `ka[3]`) is **unconfirmed**.
+  h9-10 (part of efo's `wi0`) are always 0, h16-22 and the low h3 of l7 fall outside
+  the operand fields. **probable**: this is why, in the same class, src1's number is
+  only 7 bits wide (l7-13) where the SGX545 has 6 in l7-12 (also the case in the
+  fragment word `a01d8002 ...`).
+- **Source swizzle: l8-10 and l27-29 of the low word**, per output component:
+  l27-29 select the x, l8-10 the y, l19-21 the z and l0-2 the w source component
+  (0-3 = x y z w). `p` (xyzw) is `83000000`, `-p.zxyw` is `90210001`, `-p.xxxx` is
+  `90000001`, `-p.xyzw` is `90040001` (all into a `pa` destination). In the fragment
+  color word `a00d0000 ...` (`.yyyy`) and `a00d4001` (`.xyxy`) the bits match the
+  selects (the y select sits one bit higher there). A swizzle that is a pure rename
+  (`.wzyx`, `.yzwx`) may instead be encoded as two words with the destination
+  written in two reversed parts plus the `nosched` form of `smlsi` before them, so
+  read such pairs by their range. Not seen: a source swizzle on a word whose swizzle
+  is all x (0) or a source that is a temporary.
+- **h6, h7, h12-15 are not a write mask.** They set the sign of the swizzled odd and
+  even slots (x and z take h7/h6) and come set together for a 4-component destination
+  (`x`, `y` or `z` clear one or two of them); if they were a mask, the select of
+  `.yyyy` (`a00d4001`) would carry bits the selects already use. The SSA compiler writes
+  a masked move as an unmasked 0x07 + a 0x0a `and`, so a mask in this class is
+  **unconfirmed**.
+- **The repeated copy form.** With `p` in the 3rd (`z`) lane's place for every output
+  component (`38800d00`, l7-10 = d, i.e. the odd slots' selects all 1), the 0x07
+  word copies between 1 and 4 consecutive registers with its **numbers counting
+  aligned pairs**: register field n is the even register 2·n (a `pa24` source is
+  field 12, `o0` is field 0 and `sa` gives the even uniform SA). The width is a
+  one-hot flag: y 1 (two registers), z 2 (four) and w 4 (one, from the color write);
+  a 3-register copy is a two-register copy plus an odd lane, and the select of slot 1
+  is also 1 there. This is how the compiler moves a vector whose destination is
+  `o0`/`o1` after a `smlsi` that renumbers the lanes, and maybe how constants from
+  memory land in their registers (a vec4 constant loads as `ld.a.q` + repeat, and
+  the move after it is this form).
 
 ## What USSE2 changes, so far
 

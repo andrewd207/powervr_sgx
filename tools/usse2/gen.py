@@ -185,9 +185,25 @@ def rewrite_bases():
     return out
 
 
+def vmovs():
+    """class 0x07 moves: one swizzle or register at a time (docs, vector classes)."""
+    out = []
+    # one swizzle per shader, on a word no other efo follows (y and w share the
+    # repeated copy's number, so each gets a shader of its own)
+    for sw in ["xyzw", "wzyx", "yyyy", "xxxx"]:
+        out.append(vert(f"vswn_{sw}", f"gl_Position = -p.{sw}; o0 = abs(q);"))
+    out.append(vert("vswn_zxyw", "gl_Position = -p.zxyw; o0 = abs(q);"))
+    # source bank: uniform into a temporary, attribute, the second varying
+    for nm, u in [("k", "k"), ("kxyzw", "k.xyzw"), ("kw", "k.wzyx")]:
+        out.append(vert(f"vsb_{nm}", f"gl_Position = p; o0 = {u};"))
+    out.append(frag("fswn_wzyx", "gl_FragColor = a.wzyx;"))
+    out.append(frag("fswn_x", "gl_FragColor = a.xxxx;"))
+    return out
+
+
 def main():
     import sys
-    fams = (moves, consts, alu, integer, flow, memory, texture)
+    fams = (moves, consts, alu, integer, flow, memory, texture, vmovs)
     if sys.argv[1:] == ["--rewrite-bases"]:
         fams = (rewrite_bases,)
     elif sys.argv[1:] == ["--consts"]:

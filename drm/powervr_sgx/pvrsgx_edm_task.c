@@ -312,8 +312,7 @@ static void edm_layout(const struct pvrsgx_device *sdev, const struct edm_params
 	if (!(sdev->family->features & PVRSGX_FEATURE_EDM_VERTEX_PDSADDR_FULL_RANGE))
 		l->event_pds_base -= (u32)h->pds_pixel.base;
 	l->cb15 = p->cb15_auto ? (l->page >> cr->use_code_base_addr_shift) |
-				 FIELD_PREP(EDM_CB15_DM_MASK, d->use_code_base_dm) <<
-				 cr->use_code_base_dm_shift : p->cb15;
+				 d->use_code_base_dm << cr->use_code_base_dm_shift : p->cb15;
 	l->off_field = (p->unit_bytes ? p->code_off : p->code_off / PDS_BYTES_PER_INSN) <<
 		       PDS_DOUTU_CODE_OFF_BIT;
 	for (int i = 0; i < 3; i++)

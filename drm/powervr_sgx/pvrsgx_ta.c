@@ -66,7 +66,10 @@
 #define SGX544_TA_EVENT_STATUS_TA_FINISHED_SHIFT	13
 #define SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG BIT(SGX544_TA_EVENT_STATUS_TA_FINISHED_SHIFT)
 /* EVENT_STATUS: b6 and b9, the state and control cleared (b8 is not part of it) */
-#define SGX544_TA_EVENT_STATUS_CLEARED_MASK	(GENMASK(6, 6) | GENMASK(9, 9))
+#define SGX544_TA_EVENT_STATUS_CLEARED_SHIFT	6
+#define SGX544_TA_EVENT_STATUS_CTL_CLEARED_SHIFT	9	/* the clear's second bit */
+#define SGX544_TA_EVENT_STATUS_CLEARED_VAL \
+	(BIT(SGX544_TA_EVENT_STATUS_CLEARED_SHIFT) | BIT(SGX544_TA_EVENT_STATUS_CTL_CLEARED_SHIFT))
 #define SGX544_TA_WAIT_US		10000	/* 10 ms, as the probe's waits are */
 #define SGX544_TA_ERR_TIMEOUT		-ETIMEDOUT	/* a wait that never arrived */
 
@@ -126,12 +129,11 @@
  */
 #define SGX544_TA_SCREEN_WIDTH_SHIFT	0	/* pixels minus one */
 #define SGX544_TA_SCREEN_HEIGHT_SHIFT	12
-#define SGX544_TA_SCREEN_HEIGHT_MASK	GENMASK(23, 12)
 
 /* 0x0248: the target's size the client named, in pixels. */
 static u32 pvrsgx_ta_screen(const struct drm_powervr_sgx_ext_sgx544_ta *e)
 {
-	return FIELD_PREP(SGX544_TA_SCREEN_HEIGHT_MASK, e->height - 1) |
+	return ((e->height - 1) << SGX544_TA_SCREEN_HEIGHT_SHIFT) |
 	       ((e->width - 1) << SGX544_TA_SCREEN_WIDTH_SHIFT);
 }
 
@@ -332,11 +334,9 @@ void pvrsgx_ta_handover(struct pvrsgx_device *sdev, u32 base)
 		base = sgx_rd(sdev, SGX544_TA_DPM_FREE_LIST);
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_LIST, base);
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_HEAD, head);
-	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_PREV,
-	      FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, prev));
+	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_PREV, prev << SGX544_TA_PAGE_SHIFT);
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_START,
-	      FIELD_PREP(SGX544_TA_PAGE_LOW_MASK, taken >> SGX544_TA_TAKEN_LOW_SHIFT) |
-	      FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, taken2 >> SGX544_TA_TAKEN_LOW_SHIFT));
+	      taken >> SGX544_TA_PAGE_SHIFT | (taken2 >> SGX544_TA_PAGE_SHIFT) << SGX544_TA_PAGE_SHIFT);
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_CTL, SGX544_TA_DPM_3D_FREE_CTL_3D_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_RUN, SGX544_TA_DPM_3D_FREE_RUN_VAL);
 }
@@ -383,11 +383,8 @@ static int ta_pass(struct pvrsgx_job *job)
 
 	/* The DPM's free list, as new: the PB's own range and thresholds. */
 	ta_wr(sdev, SGX544_TA_DPM_FREE_LIST, kobj_va(ta->pb->freelist));
-	ta_wr(sdev, SGX544_TA_DPM_FREE_RANGE,
-	      FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, ta->last) |
-	      FIELD_PREP(SGX544_TA_PAGE_LOW_MASK, ta->first));
-	ta_wr(sdev, SGX544_TA_DPM_FREE_TAIL,
-	      FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, (ta->last - 1) & SGX544_TA_PAGE_LOW_MASK));
+	ta_wr(sdev, SGX544_TA_DPM_FREE_RANGE, ta->last << SGX544_TA_PAGE_SHIFT | ta->first);
+	ta_wr(sdev, SGX544_TA_DPM_FREE_TAIL, (ta->last - 1) << SGX544_TA_PAGE_SHIFT);
 	ta_wr(sdev, SGX544_TA_DPM_FREE_NEXT, SGX544_TA_DPM_FREE_NEXT_NONE_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_TA_THRESH, ta->pb->ta_pages);
 	ta_wr(sdev, SGX544_TA_DPM_ZLS_THRESH, ta->pb->zls_pages);
@@ -407,7 +404,7 @@ static int ta_pass(struct pvrsgx_job *job)
 	/* The state and control clear. */
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_RUN_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_DPM_CLEAR_RUN_VAL);
-	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_CLEARED_MASK, SGX544_TA_WAIT_CLEARED, pd);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_CLEARED_VAL, SGX544_TA_WAIT_CLEARED, pd);
 	if (err)
 		return err;
 

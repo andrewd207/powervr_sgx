@@ -44,18 +44,6 @@ enum pvrsgx_usse_slot_kind {
 #define USSE_MAX_SLOTS	4
 #define USSE_MAX_PIECES	3
 #define USSE_ALWAYS	0xff
-/* USSE_SEL()'s flag above the bit, and the bit's number. */
-#define USSE_FMT_FLAG_MASK	GENMASK(7, 7)
-#define USSE_FMT_BIT_MASK	GENMASK(5, 0)
-/* An operand's number, bit 6 apart, before the register file is read. */
-#define USSE_NUM_MASK		GENMASK(5, 0)
-/* An operand's number before the register file is chosen: 7 bits, then the file. */
-#define USSE_OPERAND_NUMBER_MASK	GENMASK(6, 0)
-#define USSE_FILE_BIT			7	/* the register file's field starts here */
-#define USSE_FILE_MASK			GENMASK(9, 7)
-#define USSE_FILE_ONE_MASK		GENMASK(7, 7)
-#define USSE_SRC0_FILE_MASK		GENMASK(8, 7)
-
 /* An operand slot: its value is the pieces' bits, each shifted into place. */
 struct pvrsgx_usse_slot {
 	u8 kind;
@@ -110,13 +98,26 @@ static const u8 src_files[8] = {
 
 static const u8 src0_files[4] = { USSE_R, USSE_PA, USSE_O, USSE_SA };
 
+/* USSE_SEL()'s flag above the bit, and the bit's number. */
+#define USSE_FMT_SELECT_SHIFT	7
+#define USSE_FMT_SELECT_FLAG	BIT(USSE_FMT_SELECT_SHIFT)
+#define USSE_FMT_BIT_MASK	GENMASK(5, 0)
+/* An operand's number, bit 6 apart, before the register file is read. */
+#define USSE_NUM_MASK		GENMASK(5, 0)
+#define USSE_FILE_BIT		7	/* the register file's field starts here */
+#define USSE_FILE_NUMBER_MASK	GENMASK(2, 0)	/* its number, above the operand's */
+#define USSE_SRC0_FILE_MASK	GENMASK(1, 0)	/* src0 has four files */
+#define USSE_FILE_ONE_MASK	GENMASK(0, 0)	/* one bit picks dst1's */
+/* An operand's number before the register file is chosen: 7 bits, then the file. */
+#define USSE_OPERAND_NUMBER_MASK	GENMASK(6, 0)
+
 /* g46 on (number 110) is undocumented; i0-i3 and idx1-idx2 are what exists. */
 #define USSE_CG_END		110
 #define USSE_I_LAST		3
 
 static bool usse_slot_ok(const struct pvrsgx_usse_slot *s, u64 w)
 {
-	bool sel = (s->fmt & USSE_FMT_FLAG_MASK) && (w & BIT_ULL(s->fmt & USSE_FMT_BIT_MASK));
+	bool sel = (s->fmt & USSE_FMT_SELECT_FLAG) && (w & BIT_ULL(s->fmt & USSE_FMT_BIT_MASK));
 	u32 v = 0, n, file;
 
 	if (s->when != USSE_ALWAYS && !(w & BIT_ULL(s->when)))
@@ -126,16 +127,16 @@ static bool usse_slot_ok(const struct pvrsgx_usse_slot *s, u64 w)
 	n = v & USSE_OPERAND_NUMBER_MASK;
 	switch (s->kind) {
 	case USSE_SLOT_DST:
-		file = dst_files[FIELD_GET(USSE_FILE_MASK, v)];
+		file = dst_files[(v >> USSE_FILE_BIT) & USSE_FILE_NUMBER_MASK];
 		break;
 	case USSE_SLOT_SRC:
-		file = src_files[FIELD_GET(USSE_FILE_MASK, v)];
+		file = src_files[(v >> USSE_FILE_BIT) & USSE_FILE_NUMBER_MASK];
 		break;
 	case USSE_SLOT_SRC0:
-		file = src0_files[FIELD_GET(USSE_SRC0_FILE_MASK, v)];
+		file = src0_files[(v >> USSE_FILE_BIT) & USSE_SRC0_FILE_MASK];
 		break;
 	case USSE_SLOT_DST1:
-		file = FIELD_GET(USSE_FILE_ONE_MASK, v) ? USSE_PA : USSE_R;
+		file = (v >> USSE_FILE_BIT) & USSE_FILE_ONE_MASK ? USSE_PA : USSE_R;
 		break;
 	default:
 		return false;

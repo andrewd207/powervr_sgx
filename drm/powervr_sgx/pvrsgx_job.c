@@ -59,17 +59,15 @@
  * The SLC caches the USSE's requests; without invalidation, stale data from a previous
  * job persists across rmmod/insmod. SLC_CTRL_FLUSH_INV flushes and invalidates in one write. */
 #define SGX_CR_MASTER_SLC_CTRL_FLUSH_INV	0x4d34	/* flush + invalidate register */
-/*
- * SLC_CTRL_FLUSH_INV's b4-7, flush and invalidate at once: the whole cache,
- * the vertex and pixel sides, the event PDS.
- */
+/* SLC_CTRL_FLUSH_INV's b4 whole, b5 vertex, b6 pixel, b7 event: all at once. */
 #define SLC_FLUSH_INV_ALL_SHIFT			4
 #define SLC_FLUSH_INV_ALL_FLAG			BIT(SLC_FLUSH_INV_ALL_SHIFT)
+/* The vertex and pixel sides' shaders, and the event PDS: the bits above it. */
 #define SLC_FLUSH_INV_VERTEX_SHIFT		5
-#define SLC_FLUSH_INV_VERTEX_FLAG		BIT(SLC_FLUSH_INV_VERTEX_SHIFT)
 #define SLC_FLUSH_INV_PIXEL_SHIFT		6
-#define SLC_FLUSH_INV_PIXEL_FLAG		BIT(SLC_FLUSH_INV_PIXEL_SHIFT)
 #define SLC_FLUSH_INV_EVENT_SHIFT		7
+#define SLC_FLUSH_INV_VERTEX_FLAG		BIT(SLC_FLUSH_INV_VERTEX_SHIFT)
+#define SLC_FLUSH_INV_PIXEL_FLAG		BIT(SLC_FLUSH_INV_PIXEL_SHIFT)
 #define SLC_FLUSH_INV_EVENT_FLAG		BIT(SLC_FLUSH_INV_EVENT_SHIFT)
 
 /*
@@ -119,11 +117,9 @@ static unsigned int pvrsgx_job_timeout_ms(const struct pvrsgx_device *sdev)
  * compares with zero and a render's first timeout gets a second.
  */
 #define PVRSGX_JOB_MAX_TIMEOUTS	5
-/* The progress words after the DPM's registers: the CCB's kick count. */
-#define PVRSGX_JOB_PROGRESS_KICKS	1
 
 static_assert(sizeof_field(struct pvrsgx_job, progress) ==
-	      (PVRSGX_DPM_PROGRESS_REGS + PVRSGX_JOB_PROGRESS_KICKS) * sizeof(u32));
+	      (PVRSGX_DPM_PROGRESS_REGS + 1) * sizeof(u32));
 
 /*
  * What moves while the GPU works on a render: the DPM's page state, as the TA
@@ -282,15 +278,14 @@ static void probe_xfer_regs_handover(struct pvrsgx_device *sdev, u32 base)
 {
 	u32 head = sgx_rd(sdev, SGX544_TA_DPM_HEAD), prev = sgx_rd(sdev, SGX544_TA_DPM_PREV);
 	u32 taken = sgx_rd(sdev, SGX544_TA_DPM_TAKEN), taken2 = sgx_rd(sdev, SGX544_TA_DPM_TAKEN2);
-	u32 start = FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, taken >> SGX544_TA_TAKEN_LOW_SHIFT) |
-		    FIELD_PREP(SGX544_TA_PAGE_LOW_MASK, taken2 >> SGX544_TA_TAKEN_LOW_SHIFT);
+	u32 start = taken >> SGX544_TA_PAGE_SHIFT |
+		    (taken2 >> SGX544_TA_PAGE_SHIFT) << SGX544_TA_PAGE_SHIFT;
 
 	if (!base)
 		base = sgx_rd(sdev, SGX544_TA_DPM_FREE_LIST);
 	drm_warn(&sdev->base,
 		 "probe: hand-over 0x0700 0x%08x 0x0710 0x%08x 0x0724 0x%08x 0x072c 0x%08x: 0x0600 0x%08x 0x0604 0x%08x 0x064c 0x%08x 0x0660 0x%08x\n",
-		 head, prev, taken, taken2, base, head,
-		 (u32)FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, prev), start);
+		 head, prev, taken, taken2, base, head, prev << SGX544_TA_PAGE_SHIFT, start);
 	pvrsgx_ta_handover(sdev, base);
 }
 

@@ -38,10 +38,16 @@
 #define PDS_MOVS_SEL_SHIFT(i)	(PDS_MOVS_SWIZZLE_TOP_BIT - 2 * (i))
 /* A PDS and USSE instruction is 8 bytes. */
 #define PDS_BYTES_PER_INSN		8
-/* DOUTU word 0: the code base at b0-3, the code offset (in instructions) at b4-21. */
+/*
+ * DOUTU word 0: the code base at b0-3, the code offset (in instructions) at
+ * b4-21. Where the offset's field ends on a byte-offset core is not known, so
+ * there it is ORed in, not filled.
+ */
 #define PDS_DOUTU_CODE_BASE_MASK	GENMASK(3, 0)
 #define PDS_DOUTU_CODE_OFF_BIT		4	/* its field rises from here */
 #define PDS_DOUTU_CODE_OFF_MASK		GENMASK(21, 4)
+/* On a byte-offset core its field's end is the window's: log2 bytes, then 3 bits. */
+#define PDS_DOUTU_BYTES_OFF_TOP(log2)	((log2) + 3)
 /* HALT: opcode a with s = 0 (docs/ISA.md, "HALT"). */
 #define PDS_INSN_HALT		0xaf000000u
 

@@ -484,8 +484,9 @@ static_assert(sizeof(struct pvrsgx_fw_hw_transfer_ctx) == 0xb4);
  * a word with none known is _RAW_ there.
  */
 #define XTR_BG_OBJECT_BLOCK_SHIFT	4	/* its block offset, in 16-byte units */
+#define XTR_BG_OBJECT_BLOCK_MASK	GENMASK(23, 0)	/* the block offset's bits */
 #define XTR_BG_OBJECT_MARK_MASK		GENMASK(25, 25)	/* set on every block offset */
-#define XTR_TILE_X_MASK			GENMASK(15, 0)	/* first_tile and last_tile */
+#define XTR_TILE_X_SHIFT		0	/* first_tile and last_tile */
 #define XTR_TILE_Y_SHIFT		16
 #define XTR_DST_SYNC_COUNT_VAL		1	/* num_dst: one destination */
 

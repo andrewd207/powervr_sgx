@@ -388,10 +388,8 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 					     pvrsgx_heaps(job->ctx->sdev)->pds_pixel.base);
 	cmd->pixel_event_rows = in->pixel_event_pds_rows;
 	cmd->unk_2c_RAW = job->ctx->sdev->family->pixel_event_cfg;
-	cmd->first_tile = FIELD_PREP(XTR_TILE_X_MASK, in->first_tile_x) |
-			  ((u32)in->first_tile_y << XTR_TILE_Y_SHIFT);
-	cmd->last_tile = FIELD_PREP(XTR_TILE_X_MASK, in->last_tile_x) |
-			 ((u32)in->last_tile_y << XTR_TILE_Y_SHIFT);
+	cmd->first_tile = in->first_tile_x << XTR_TILE_X_SHIFT | in->first_tile_y << XTR_TILE_Y_SHIFT;
+	cmd->last_tile = in->last_tile_x << XTR_TILE_X_SHIFT | in->last_tile_y << XTR_TILE_Y_SHIFT;
 	cmd->unk_38_RAW = XFER_CMD_38_UNK_VAL;
 	/* Never the client's. */
 	cmd->pds_exec_base = pvrsgx_heaps(job->ctx->sdev)->pds_pixel.base;

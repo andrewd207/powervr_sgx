@@ -24,11 +24,11 @@ u32 pvrsgx_doutu(const struct pvrsgx_device *sdev, u32 kcode, u32 a)
 {
 	u32 log2 = pvrsgx_heaps(sdev)->usse_window_log2;
 	u32 off = a - kcode, seg = off >> log2, in = off - (seg << log2);
-	u32 w0 = FIELD_PREP(PDS_DOUTU_CODE_BASE_MASK, (seg + 15) & 15) |
-		 PDS_DOUTU_MICROKERNEL_ENTRY_MASK;
+	u32 w0 = ((seg + 15) & 15) | PDS_DOUTU_MICROKERNEL_ENTRY_MASK;
 
 	if (sdev->family->features & PVRSGX_FEATURE_DOUTU_OFFSET_BYTES)
-		return w0 | FIELD_PREP(PDS_DOUTU_CODE_OFF_MASK, in);
+		return w0 | ((in << PDS_DOUTU_CODE_OFF_BIT) &
+			     GENMASK(PDS_DOUTU_BYTES_OFF_TOP(log2), PDS_DOUTU_CODE_OFF_BIT));
 	return w0 | ((in * 2) & PDS_DOUTU_CODE_OFF_MASK);
 }
 

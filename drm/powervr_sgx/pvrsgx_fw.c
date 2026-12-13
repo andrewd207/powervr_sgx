@@ -46,14 +46,13 @@
 /* The interface word: the major version at b16-31, the minor at b0-15. */
 #define UKFW_IFACE_MAJOR_MASK	GENMASK(31, 16)
 #define UKFW_IFACE_MINOR_MASK	GENMASK(15, 0)
-#define UKFW_FEATURES		(PVRSGX_UKFW_FEATURES_CLEANUP_V2_FLAG | PVRSGX_UKFW_FEATURES_SECURE_FLAG | \
+#define UKFW_FEATURES_VAL	(PVRSGX_UKFW_FEATURES_CLEANUP_V2_FLAG | PVRSGX_UKFW_FEATURES_SECURE_FLAG | \
 				 PVRSGX_UKFW_FEATURES_DONE_SEQ_FLAG | PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_FLAG | \
 				 PVRSGX_UKFW_FEATURES_VIS_RESULTS_FLAG | PVRSGX_UKFW_FEATURES_SGX530_ZLS_FLAG | \
 				 PVRSGX_UKFW_FEATURES_DCU_INVAL_FLAG)
 /* Bits 16-31: the microkernel's own build variants, nothing the host must know. */
 #define UKFW_FEATURES_PRIVATE	GENMASK(31, 16)
-/* A 16-byte instruction alignment's worth left after the PDS. */
-#define UKFW_ALIGN_BYTES	0x10
+#define UKFW_ALIGN_BYTES	0x10	/* a 16-byte instruction alignment, left after the PDS */
 #define UKFW_MAX_IMAGE_BYTES	(CODE_ARENA_SIZE_BYTES - PDS_BYTES - UKFW_ALIGN_BYTES)
 
 struct ukfw_header {
@@ -531,7 +530,7 @@ static void fw_build_mp(struct pvrsgx_device *sdev, u32 event, s64 worker)
 	/* The data, the MOVS and the halt, before the emitted program. */
 	WARN_ON(4 * (ndata + 2) > MP_EMIT_PDS_OFF);
 	p.w[pvrsgx_pds_ds_word(PDS_D0(0), false)] =
-		et->doutu[0] | FIELD_PREP(PDS_DOUTU_CODE_OFF_MASK, event / PDS_BYTES_PER_INSN);
+		et->doutu[0] | (event / PDS_BYTES_PER_INSN << PDS_DOUTU_CODE_OFF_BIT);
 	p.w[pvrsgx_pds_ds_word(PDS_D0(1), false)] = et->doutu[1];
 	p.w[pvrsgx_pds_ds_word(PDS_D1(0), false)] = et->doutu[2];
 	pvrsgx_pds_movs(&p, PDS_DOUT_DEST_DOUTU, PDS_D0(0), PDS_D0(1), PDS_D1(0), PDS_D0(0));
@@ -712,7 +711,7 @@ static int ukfw_parse(const u8 *data, size_t size, struct pvrsgx_fw *f, const ch
 		return -EINVAL;
 	*why = "interface or features not supported";
 	if (FIELD_GET(UKFW_IFACE_MAJOR_MASK, iface) != UKFW_IF_MAJOR ||
-	    (f->features & ~(UKFW_FEATURES | UKFW_FEATURES_PRIVATE)))
+	    (f->features & ~(UKFW_FEATURES_VAL | UKFW_FEATURES_PRIVATE)))
 		return -EINVAL;
 	*why = "image CRC mismatch";
 	if (crc32_le(~0, data + hsize, isize) != ~le32_to_cpu(h->image_crc32))

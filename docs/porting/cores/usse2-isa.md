@@ -347,7 +347,7 @@ all programs at one form. **Not settled**; no field is pinned.
 these. **probable** for h4 (0/1 pairs, two values each; the pairs move other bits too,
 so l13 is not pinned); l13's meaning is not known. h6 is also the only bit an
 `abs(a0) * a1 + a2` and a plain `a0 * a1 + a2` differ in over a 6-value re-check with
-no `warn:` (`fmaW-abs`), so h6 is **confirmed**; so is h18, the second operand's abs
+no `warn:` (`fmaW-abs`), so h6 is **confirmed**. h18 as the second operand's abs is only **probable**: `fmaW-absq` fits l7, l13 and h18 alike, so it does not single h18 out
 (paragraph below).
 
 **The destination temporary: not isolated.** An fma word has room for one nine-bit field
@@ -406,9 +406,9 @@ product's and addend's modifiers, in both the one-word and the two-word forms (b
 form as a multiply-add rather than loaded — `k * k + k`, `k * p + p` and `k * p * p`
 (`fmaW-fill`: h2 moves against its inverse). **h3 = addend negated** (`a0 * a1 - a2`).
 **h5 = product negated** (`-a0 * a1 + a2`). **h6 = the first product operand's abs**
-(`abs(p) * q`), **h18 = the second's** (`p * abs(q)`; `fmaW-abs`, `fmaW-absq`). h4 sits
+(`abs(p) * q`), h18 is probably the second's (`p * abs(q)`; not unique in `fmaW-abs`, `fmaW-absq`). h4 sits
 between h3 and h5 and is not pinned (it was probable for the addend's abs). **confirmed**
-for h3, h5, h6, h18 (4-6 distinct values, the set alternating the two values, no
+for h3, h5, h6 (h18 not unique; 4-6 distinct values, the set alternating the two values, no
 `warn:`); **probable** for h2 (its pair changes the program's length too). Where the
 two-word form keeps the product's operand's abs/negate is unknown.
 

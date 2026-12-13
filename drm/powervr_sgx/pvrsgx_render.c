@@ -431,7 +431,7 @@ static void rt_numbers(struct pvrsgx_rt_numbers *r, u32 w, u32 h, u32 samples, u
 	r->zls_xt = xt;
 	r->padx = mx * n;
 	r->pady = my * n;
-	r->te_screen = ((r->yt - 0x1) << SGX544_TA_SCREEN_HEIGHT_SHIFT) |
+	r->te_screen = ((r->yt - 0x1) << SGX544_TA_TE_SCREEN_Y_SHIFT) |
 		       ((r->xt - 0x1) << SGX544_TA_SCREEN_WIDTH_SHIFT);
 	r->mt_tiles = r->mx * r->my;
 	r->rt_mt_tiles = mx * my;

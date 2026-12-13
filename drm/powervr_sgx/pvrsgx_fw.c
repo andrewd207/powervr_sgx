@@ -275,7 +275,7 @@ static const struct pvrsgx_core_init_reg sgx544_stock_init[] = {
 	{ STOCK_INIT_012C_RAW, 0 },		/* bit 0 */
 	{ STOCK_INIT_0A7C_RAW, 0 },		/* 1 */
 	{ STOCK_INIT_0A80_RAW, 0 },		/* 2 */
-	{ SGX544_CR_0A74, STOCK_INIT_0A74_VAL },	/* 3 */
+	{ SGX544_CR_0A74, SGX545_CR_0A74_INIT },	/* 3 */
 	{ STOCK_INIT_0ABC_RAW, STOCK_INIT_0ABC_VAL },	/* 4 */
 	{ STOCK_INIT_0AB8_RAW, STOCK_INIT_0AB8_VAL },	/* 5 */
 	{ SGX544_CR_0800, STOCK_INIT_0800_VAL },	/* 6 */

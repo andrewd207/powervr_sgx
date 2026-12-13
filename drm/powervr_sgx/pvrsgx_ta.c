@@ -122,12 +122,11 @@
  * 0x3f03f is ((64 - 1) << 12) | (64 - 1) (sgx544-a31.md, "The tiling set").
  */
 /*
- * Width at b0 up, the height above it. Where the width's field ends is not
- * known (the render's 64 is not wide enough to show it), so it is ORed in,
- * as before.
+ * Width at b0, the height at b8: the working render's 64x64 target reads
+ * 0x0248 0x3f03f. The width's field's end is not known, so it is ORed in.
  */
 #define SGX544_TA_SCREEN_WIDTH_SHIFT	0	/* pixels minus one */
-#define SGX544_TA_SCREEN_HEIGHT_SHIFT	12
+#define SGX544_TA_SCREEN_HEIGHT_SHIFT	8
 
 /* 0x0248: the target's size the client named, in pixels. */
 static u32 pvrsgx_ta_screen(const struct drm_powervr_sgx_ext_sgx544_ta *e)
@@ -333,9 +332,11 @@ void pvrsgx_ta_handover(struct pvrsgx_device *sdev, u32 base)
 		base = sgx_rd(sdev, SGX544_TA_DPM_FREE_LIST);
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_LIST, base);
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_HEAD, head);
-	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_PREV, prev << SGX544_TA_PAGE_SHIFT);
+	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_PREV, prev << SGX544_TA_PAGE_HIGH_BIT);
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_START,
-	      taken >> SGX544_TA_PAGE_SHIFT | (taken2 >> SGX544_TA_PAGE_SHIFT) << SGX544_TA_PAGE_SHIFT);
+	      (taken >> SGX544_TA_TAKEN_LOW_SHIFT) |
+	      ((taken2 >> SGX544_TA_TAKEN_LOW_SHIFT) & GENMASK(SGX544_TA_TAKEN_FIELD_BITS - 1, 0)) <<
+	      SGX544_TA_PAGE_HIGH_BIT);
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_CTL, SGX544_TA_DPM_3D_FREE_CTL_3D_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_RUN, SGX544_TA_DPM_3D_FREE_RUN_VAL);
 }

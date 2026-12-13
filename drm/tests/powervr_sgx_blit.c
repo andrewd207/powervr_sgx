@@ -279,6 +279,14 @@
 
 int ioctl(int fd, unsigned long req, ...);
 
+/* Bits and fields, as the kernel's <linux/bits.h> and <linux/bitfield.h> have them. */
+#define BITS_PER_LONG		32
+#define BIT(nr)			(1UL << (nr))
+#define GENMASK(h, l)		(((~0UL) << (l)) & (~0UL >> (BITS_PER_LONG - 1 - (h))))
+#define __bf_shf(x)		(__builtin_ffsll(x) - 1)
+#define FIELD_PREP(mask, val)	(((uint32_t)(val) << __bf_shf(mask)) & (uint32_t)(mask))
+#define FIELD_GET(mask, w)	((((uint32_t)(w)) & (uint32_t)(mask)) >> __bf_shf(mask))
+
 #define DRM_POWERVR_SGX_OBJ_ARRAY(cnt, ptr) \
 	{ .stride = sizeof((ptr)[0]), .count = (cnt), .array = (__u64)(uintptr_t)(ptr) }
 
@@ -661,7 +669,37 @@ static uint32_t pe_in0_m = 0xffffffffu, pe_in0_c;
 static int eot_mark, eot_mark_mode;
 static uint32_t eot_mark_addr;
 #define EOT_MARK_WORD 0xe0e0e0e0u
-#define SKIPINV (1u << 23)	/* high word: the instruction runs for invalid instances too */
+#define SKIPINV_SHIFT 23	/* high word: the instruction runs for invalid instances too */
+#define SKIPINV BIT(SKIPINV_SHIFT)
+/*
+ * The USSE instruction fields the blit's own words use (docs/ISA.md): an
+ * instruction's condition at b24-26 (7 runs always) and its repeat or mask
+ * field at b21 (the emit's l21-25 is 25, so b21-25). The MOVS select is a
+ * 2-bit value in its word's slot (docs/PDS.md, "MOVS").
+ */
+#define SR_CC_MASK		GENMASK(26, 24)
+#define SR_CC_VAL_ALWAYS	7
+#define EOT_HW0_L_MASK		GENMASK(25, 21)
+#define EOT_HW0_L_EMIT		25
+#define EOT_HW0_RPT_MASK	GENMASK(20, 16)	/* h16-20, the emit's clear */
+/* The emit's second word's low half: the task's src1 high, 1 at b1 of h17. */
+#define EOT_HW1_LOW		0x00000002u
+#define SR_SEL_SRC1_LO		0
+#define SR_SEL_SRC1_HI		1
+#define SR_SEL_SRC2_LO		2
+#define SR_SEL_SRC2_HI		3
+/* The end-of-tile task's r5, the target's extents: width minus one, height minus one above. */
+#define EOT_R5_WIDTH_MASK	GENMASK(11, 0)
+#define EOT_R5_HEIGHT_SHIFT	12
+/* A pixel's 8-bit channels. */
+#define PX_CHANNEL_MASK		GENMASK(7, 0)
+/* The blit's own shapes: a pixel in a 4 x 4 group, 256 pixels a row, 32 a do-4 group. */
+#define GROUP4_WORDS_PER_ROW	256
+#define GROUP4_IN_ROW		32
+#define PX_GROUP4_SHIFT		4
+/* A sync wait's units, and its two seconds. */
+#define NSEC_PER_SEC		1000000000ll
+#define SYNC_WAIT_NS		2000000000ll
 /*
  * The end-of-tile task's r0: bits 20-23 are the channel order its emit writes
  * (docs/porting/cores/sgx544-a31.md). EOT_CHAN_RGBA, 3 in that field, writes the source
@@ -670,7 +708,9 @@ static uint32_t eot_mark_addr;
  * take the order from here, over their own layout bits, so the two cannot drift apart again.
  */
 #define EOT_R0_CHAN_SHIFT  20
-#define EOT_CHAN_RGBA      (3u << EOT_R0_CHAN_SHIFT)
+#define EOT_R0_CHAN_MASK   GENMASK(23, 20)
+#define EOT_R0_CHAN_VAL_RGBA 3u
+#define EOT_CHAN_RGBA      FIELD_PREP(EOT_R0_CHAN_MASK, EOT_R0_CHAN_VAL_RGBA)
 #define EOT_R0_RENDER_LAYOUT 0x00010000u	/* the render form's r0 outside the channel order */
 #define EOT_R0_COPY_LAYOUT   0x08010000u	/* the copy form's r0 outside it (a 64 x 16 tile) */
 #define EOT_R0_RENDER      (EOT_R0_RENDER_LAYOUT | EOT_CHAN_RGBA)	/* 0x00310000 */
@@ -762,8 +802,10 @@ static void print_words(const uint32_t *w, uint32_t n)
  */
 static uint32_t eot_emit_word(uint32_t *w)
 {
-	w[0] = eot_hw_set[0] ? eot_hw[0] : (0x00c00082 & ~(0x1fu << 21)) | 25u << 21;
-	w[1] = eot_hw_set[1] ? eot_hw[1] : (0xfb20b108 & 0xffff0000u) | 1u << 18;
+	w[0] = eot_hw_set[0] ? eot_hw[0] :
+	       FIELD_PREP(EOT_HW0_L_MASK, EOT_HW0_L_EMIT) |
+	       (0x00c00082u & ~(EOT_HW0_L_MASK | EOT_HW0_RPT_MASK));
+	w[1] = eot_hw_set[1] ? eot_hw[1] : (0xfb20b108u & 0xffff0000u) | EOT_HW1_LOW;
 	return 2;
 }
 
@@ -772,7 +814,9 @@ static void eot_emit_words(const struct sgxtex_surface *dst)
 {
 	uint32_t r[6] = {
 		EOT_R0_RENDER, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, eot_emit_r4,
-		eot_emit_r5_zero ? 0 : (dst->w - 1) | (dst->h - 1) << 12,
+		eot_emit_r5_zero ? 0 :
+		FIELD_PREP(EOT_R5_WIDTH_MASK, dst->w - 1) |
+		((uint32_t)(dst->h - 1) << EOT_R5_HEIGHT_SHIFT),
 	};
 
 	uint32_t n = 0, mark[8];
@@ -840,7 +884,9 @@ static uint32_t pe3_task(uint32_t *w, int k, const struct sgxtex_surface *dst)
 	uint32_t n = 0, base = pe3b.va + 0x1000 * k;
 	uint32_t r[6] = {
 		EOT_R0_RENDER, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, pe3c.r4[k],
-		eot_emit_r5_zero ? 0 : (dst->w - 1) | (dst->h - 1) << 12,
+		eot_emit_r5_zero ? 0 :
+		FIELD_PREP(EOT_R5_WIDTH_MASK, dst->w - 1) |
+		((uint32_t)(dst->h - 1) << EOT_R5_HEIGHT_SHIFT),
 	};
 
 	for (int i = 0; i < 6; i++) {
@@ -849,7 +895,9 @@ static uint32_t pe3_task(uint32_t *w, int k, const struct sgxtex_surface *dst)
 		/* r<i><task>=: 1 a value, 2 the destination's address, 3 its extents, 4 --tex's source */
 		if (pe3c.rk[k][i])
 			r[i] = pe3c.rk[k][i] == 4 ? tex_src_va : pe3c.rk[k][i] == 2 ? dst->addr :
-			       pe3c.rk[k][i] == 3 ? (dst->w - 1) | (dst->h - 1) << 12 : pe3c.rkv[k][i];
+			       pe3c.rk[k][i] == 3 ?
+			       FIELD_PREP(EOT_R5_WIDTH_MASK, dst->w - 1) |
+			       ((uint32_t)(dst->h - 1) << EOT_R5_HEIGHT_SHIFT) : pe3c.rkv[k][i];
 	}
 	if (pe3c.bare)		/* bare=1: fa440700, the limms and the emit alone */
 		goto task;
@@ -941,14 +989,14 @@ static uint32_t bg_rows[2];
  * that pctl and pri take.
  */
 enum {
-	CAND_PCTL = 1 << 0,
-	CAND_ROWS28 = 1 << 1,
-	CAND_OBJ = 1 << 2,
-	CAND_DOUTU = 1 << 3,
-	CAND_PRI = 1 << 4,
-	CAND_SEC = 1 << 5,
-	CAND_ROWS3 = 1 << 6,
-	CAND_TILE32 = 1 << 7,
+	CAND_pctl_flag = BIT(0),
+	CAND_rows28_flag = BIT(1),
+	CAND_obj_flag = BIT(2),
+	CAND_doutu_flag = BIT(3),
+	CAND_pri_flag = BIT(4),
+	CAND_sec_flag = BIT(5),
+	CAND_rows3_flag = BIT(6),
+	CAND_tile32_flag = BIT(7),
 };
 static const char *const cand_names[] = { "pctl", "rows28", "obj", "doutu", "pri", "sec", "rows3", "tile32" };
 static uint32_t cand;
@@ -1011,6 +1059,13 @@ static int dsel_old;
 #define PE_DOUTU_W(r, s2) (dsel_old ? PE_MOVS(r, 0, 0, 1, s2, 0, PE_DOUTU) : PE_MOVS(r, 0, 0, 0, s2, 1, PE_DOUTU))
 #define PE_DOUTA 6
 #define PDS_HALT_WORD 0xaf000000u
+/* The transfer command's tile range: x at b16-31, y at b0-15 (docs/TEX.md, word 12). */
+#define XFER_TILE_X_MASK GENMASK(31, 16)
+#define XFER_TILE_Y_MASK GENMASK(15, 0)
+/* CORE_ID: the core at b16-31, the rest its configuration (the kernel's SGX_sgxinfo). */
+#define CORE_ID_CORE_MASK GENMASK(31, 16)
+#define CORE_ID_SGX530_TEXT 0x0112
+#define CORE_ID_SGX544_TEXT 0x0119
 
 /*
  * --pe3's pixel-event program (to test): 12 data words, then its code at +0x30, by the reading
@@ -1173,7 +1228,7 @@ static void eot_place(void)
 		ev[1] = event_w1;
 		ev[4 * SGXTEX_EVENT_ROWS] = sgxtex_doutu_movs(0);
 		ev[4 * SGXTEX_EVENT_ROWS + 1] = 0xaf000000;
-		if (cand & CAND_ROWS3) {	/* -b rows3, to test: 12 data words (word 8, ds1[0], 0), code at +0x30 */
+		if (cand & CAND_rows3_flag) {	/* -b rows3, to test: 12 data words (word 8, ds1[0], 0), code at +0x30 */
 			uint32_t m[14] = { ev[0], ev[1] };
 
 			m[12] = sgxtex_doutu_movs(0);
@@ -1204,7 +1259,7 @@ static void secondary(const uint32_t *sec)
 {
 	uint32_t m[16] = {}, n;
 
-	if (cand & CAND_SEC) {
+	if (cand & CAND_sec_flag) {
 		m[0] = sec[0];
 		m[1] = sec[1];
 		m[4] = sec[4];	/* DOUTU; HALT */
@@ -1249,7 +1304,7 @@ static void primary(const struct sgxtex_blit *b, const struct sgxtex_surface *ds
 		for (int i = 0; i < 4; i++)
 			m[12 + i] = tex_c_set & 1u << i ? tex_c[i] : code[i];
 		n = 16;
-	} else if (cand & CAND_PRI) {
+	} else if (cand & CAND_pri_flag) {
 		m[0] = b->pds[0];			/* DOUTU word 0 */
 		m[1] = clear_w1_set ? clear_w1 : 0xa;	/* DOUTU word 1 */
 		m[4] = cand_pri_w4;
@@ -1612,13 +1667,13 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	t.bg_block_addr = X.bg;
 	t.pixel_event_pds_addr = b.cmd[9];
 	t.pixel_event_pds_rows = b.cmd[10];
-	t.first_tile_x = b.cmd[12] >> 16;
-	t.first_tile_y = b.cmd[12] & 0xffff;
-	t.last_tile_x = b.cmd[13] >> 16;
-	t.last_tile_y = b.cmd[13] & 0xffff;
-	if ((cand & CAND_ROWS3) || pe_in0 || pe3)	/* -b rows3, -7 or --pe3, to test */
+	t.first_tile_x = FIELD_GET(XFER_TILE_X_MASK, b.cmd[12]);
+	t.first_tile_y = FIELD_GET(XFER_TILE_Y_MASK, b.cmd[12]);
+	t.last_tile_x = FIELD_GET(XFER_TILE_X_MASK, b.cmd[13]);
+	t.last_tile_y = FIELD_GET(XFER_TILE_Y_MASK, b.cmd[13]);
+	if ((cand & CAND_rows3_flag) || pe_in0 || pe3)	/* -b rows3, -7 or --pe3, to test */
 		t.pixel_event_pds_rows = 3;
-	if (cand & CAND_TILE32) {	/* -b tile32, to test: 32x32 tiles */
+	if (cand & CAND_tile32_flag) {	/* -b tile32, to test: 32x32 tiles */
 		t.last_tile_x = (dst->w + 31) / 32 - 1;
 		t.last_tile_y = (dst->h + 31) / 32 - 1;
 	}
@@ -1649,7 +1704,7 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	if ((e = xioctl(DRM_IOCTL_POWERVR_SGX_SUBMIT_JOBS, &a)))
 		die("SUBMIT_JOBS", e);
 	clock_gettime(CLOCK_MONOTONIC, &now);
-	w.timeout_nsec = now.tv_sec * 1000000000ll + now.tv_nsec + 2000000000ll;
+	w.timeout_nsec = now.tv_sec * NSEC_PER_SEC + now.tv_nsec + SYNC_WAIT_NS;
 	return xioctl(DRM_IOCTL_SYNCOBJ_WAIT, &w);
 }
 
@@ -2266,13 +2321,13 @@ static void set_core(const struct drm_powervr_sgx_heap *use)
 	if ((e = xioctl(DRM_IOCTL_POWERVR_SGX_DEV_QUERY, &q)))
 		die("DEV_QUERY limits", e);
 	c.doutu_offset_bytes = !!(lim.caps & DRM_POWERVR_SGX_CAP_DOUTU_OFFSET_BYTES);
-	if (gi.core_id >> 16 == 0x0112) {
+	if (FIELD_GET(CORE_ID_CORE_MASK, gi.core_id) == CORE_ID_SGX530_TEXT) {
 		c.pds_8word = 1;
 		c.tile_w_log2 = 4;
 		c.sgx530 = 1;
 	}
 	/* SGX544: 8-word PDS data (K); the tile width is open: 16 unless -l says */
-	if (gi.core_id >> 16 == 0x0119) {
+	if (FIELD_GET(CORE_ID_CORE_MASK, gi.core_id) == CORE_ID_SGX544_TEXT) {
 		c.pds_8word = !pds2_mode;
 		c.tile_w_log2 = 4;
 		c.usse2 = 1;
@@ -2282,8 +2337,8 @@ static void set_core(const struct drm_powervr_sgx_heap *use)
 		/* -r n,sec,pri and -b: forms to test */
 		c.bg_rows_set = bg_rows_set;
 		memcpy(c.bg_rows, bg_rows, sizeof(bg_rows));
-		c.bg_pctl = cand & CAND_PCTL ? cand_pctl : 0;
-		c.bg_object = !!(cand & CAND_OBJ);
+		c.bg_pctl = cand & CAND_pctl_flag ? cand_pctl : 0;
+		c.bg_object = !!(cand & CAND_obj_flag);
 	}
 	if (tile_log2_set)
 		c.tile_w_log2 = tile_log2;
@@ -2336,9 +2391,9 @@ static int parse_cand(char *arg)
 		if (k == sizeof(cand_names) / sizeof(cand_names[0]))
 			return -1;
 		cand |= 1u << k;
-		if (eq && (1u << k) == CAND_PCTL)
+		if (eq && (1u << k) == CAND_pctl_flag)
 			cand_pctl = strtoul(eq, NULL, 0);
-		else if (eq && (1u << k) == CAND_PRI)
+		else if (eq && (1u << k) == CAND_pri_flag)
 			cand_pri_w4 = strtoul(eq, NULL, 0);
 		else if (eq)
 			return -1;
@@ -2920,15 +2975,15 @@ int main(int argc, char **argv)
 		}
 	}
 	/* -b: the forms to test (sgxtex takes pctl and obj from set_core) */
-	if ((cand & CAND_ROWS28) && !r_given) {
+	if ((cand & CAND_rows28_flag) && !r_given) {
 		bg_rows_shift = 28;
 		bg_rows_set = 1;
 		bg_rows[0] = 0;
 		bg_rows[1] = 1;
 	}
-	if ((cand & CAND_DOUTU) && !clear_w1_set)
+	if ((cand & CAND_doutu_flag) && !clear_w1_set)
 		clear_w1 = 0xa;
-	if (cand & (CAND_DOUTU | CAND_SEC)) {
+	if (cand & (CAND_doutu_flag | CAND_sec_flag)) {
 		sec_w1_set = 1;
 		sec_w1 = 2;
 	}
@@ -2989,7 +3044,7 @@ int main(int argc, char **argv)
 			temps_field = 1;
 		}
 	}
-	if ((cand & CAND_ROWS3) && !event_simple)
+	if ((cand & CAND_rows3_flag) && !event_simple)
 		die("-b rows3 is for the one-DOUTU pixel-event program (-V)", EINVAL);
 	programs();
 	if (cand) {

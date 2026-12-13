@@ -38,7 +38,7 @@
 #define SGX544_TA_DPM_TA_THRESH		0x0620	/* pages the TA may take */
 #define SGX544_TA_DPM_ZLS_THRESH	0x0624	/* pages the ZLS may take */
 #define SGX544_TA_DPM_PDS_THRESH	0x0628	/* pages the PDS may take */
-#define SGX544_TA_DPM_THRESH_HIGH	BIT(16)	/* set on the ZLS and PDS thresholds */
+#define SGX544_TA_DPM_THRESH_HIGH	BIT(16)	/* set on the PDS threshold only */
 #define SGX544_TA_DPM_CTL		0x0614	/* the DPM's control */
 #define SGX544_TA_DPM_CTL_LOAD		0x100	/* load the free list */
 #define SGX544_TA_DPM_STATE_CTL		0x0664	/* the state machine's control */
@@ -98,7 +98,13 @@
 #define SGX544_TA_TILE_SAMPLE_CTL_RENDER	0x100000
 #define SGX544_TA_TILE_EVENT_RENDER	0x10000
 #define SGX544_TA_TILE_TAIL_CTL_ON	1
-#define SGX544_TA_SCREEN_Y_SHIFT	12
+/*
+ * The screen size, the working render's: the 64x64 target the TA pass is being
+ * brought up on. It does not count tiles: that render's 2 x 2 tiles of 32 read
+ * 0x0210 0x1001 and 0x0248 0x3f03f together (sgx544-a31.md, "The tiling set"),
+ * and the kernel has the tile range but not the target's size.
+ */
+#define SGX544_TA_TILE_SCREEN_WORKING	0x3f03f
 
 /* The TA's kick, and the 3D's free list from the TA's live counters. */
 #define SGX544_TA_KICK		0x0200	/* starting the TA */
@@ -109,7 +115,8 @@
 #define SGX544_TA_3D_FREE_START	0x0660
 #define SGX544_TA_3D_FREE_CTL	0x0664	/* 5 for the 3D, 3 for the TA's load */
 #define SGX544_TA_3D_FREE_CTL_3D	5
-#define SGX544_TA_3D_FREE_CTL_ON	1
+#define SGX544_TA_3D_FREE_ON		0x0680	/* the free list's own control, for the 3D */
+#define SGX544_TA_3D_FREE_ON_RUN	1
 #define SGX544_TA_DPM_HEAD	0x0700	/* the free list's head page */
 #define SGX544_TA_DPM_PREV		0x0710	/* the page before it */
 #define SGX544_TA_DPM_TAKEN		0x0724	/* pages taken, high half */
@@ -200,6 +207,16 @@ u32 pvrsgx_ta_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask)
 }
 
 /*
+ * One register of the TA's pass, logged as it is written: the next run's log
+ * can be diffed against the list the TA was found to work with.
+ */
+static void ta_wr(struct pvrsgx_device *sdev, u32 reg, u32 val)
+{
+	drm_dbg(&sdev->base, "ta: 0x%04x = 0x%08x\n", reg, val);
+	sgx_wr(sdev, reg, val);
+}
+
+/*
  * Wait for @mask in @reg through pvrsgx_ta_wait(). -ETIMEDOUT when the event
  * never arrives, logged once with the wait's name and the status that was read.
  */
@@ -207,6 +224,7 @@ static int ta_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask, const char *wh
 {
 	u32 st = pvrsgx_ta_wait(sdev, reg, mask);
 
+	drm_dbg(&sdev->base, "ta: %s 0x%08x\n", what, st);
 	if ((st & mask) == mask)
 		return 0;
 	drm_err(&sdev->base, "ta: %s timed out (0x%04x & 0x%08x, read 0x%08x)\n", what, reg, mask, st);
@@ -220,13 +238,13 @@ void pvrsgx_ta_handover(struct pvrsgx_device *sdev, u32 base)
 
 	if (!base)
 		base = sgx_rd(sdev, SGX544_TA_DPM_FREE_LIST);
-	sgx_wr(sdev, SGX544_TA_3D_FREE_LIST, base);
-	sgx_wr(sdev, SGX544_TA_3D_FREE_HEAD, head);
-	sgx_wr(sdev, SGX544_TA_3D_FREE_PREV, prev << SGX544_TA_PAGE_SHIFT);
-	sgx_wr(sdev, SGX544_TA_3D_FREE_START,
-	       taken >> SGX544_TA_PAGE_SHIFT | (taken2 >> SGX544_TA_PAGE_SHIFT) << SGX544_TA_PAGE_SHIFT);
-	sgx_wr(sdev, SGX544_TA_3D_FREE_CTL, SGX544_TA_3D_FREE_CTL_3D);
-	sgx_wr(sdev, SGX544_TA_3D_FREE_CTL_ON, SGX544_TA_3D_FREE_CTL_ON);
+	ta_wr(sdev, SGX544_TA_3D_FREE_LIST, base);
+	ta_wr(sdev, SGX544_TA_3D_FREE_HEAD, head);
+	ta_wr(sdev, SGX544_TA_3D_FREE_PREV, prev << SGX544_TA_PAGE_SHIFT);
+	ta_wr(sdev, SGX544_TA_3D_FREE_START,
+	      taken >> SGX544_TA_PAGE_SHIFT | (taken2 >> SGX544_TA_PAGE_SHIFT) << SGX544_TA_PAGE_SHIFT);
+	ta_wr(sdev, SGX544_TA_3D_FREE_CTL, SGX544_TA_3D_FREE_CTL_3D);
+	ta_wr(sdev, SGX544_TA_3D_FREE_ON, SGX544_TA_3D_FREE_ON_RUN);
 }
 
 /*
@@ -247,70 +265,67 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job)
 	struct pvrsgx_device *sdev = job->ctx->sdev;
 	struct pvrsgx_ta_ctx *ta = job->transfer.ta;
 	const struct drm_powervr_sgx_ext_sgx544_ta *e = &job->transfer.xfer.sgx544_ta;
-	u32 tiles_x, tiles_y, err;
+	u32 err;
 
 	if (!ta)
 		return 0;
 	ta->sent = true;
-	tiles_x = job->transfer.xfer.base.last_tile_x - job->transfer.xfer.base.first_tile_x + 1;
-	tiles_y = job->transfer.xfer.base.last_tile_y - job->transfer.xfer.base.first_tile_y + 1;
 
 	/* The DPM's free list, as new: the PB's own range and thresholds. */
-	sgx_wr(sdev, SGX544_TA_DPM_FREE_LIST, kobj_va(ta->pb->freelist));
-	sgx_wr(sdev, SGX544_TA_DPM_FREE_RANGE, ta->last << SGX544_TA_PAGE_SHIFT | ta->first);
-	sgx_wr(sdev, SGX544_TA_DPM_FREE_TAIL, (ta->last - 1) << SGX544_TA_PAGE_SHIFT);
-	sgx_wr(sdev, SGX544_TA_DPM_FREE_NEXT, SGX544_TA_DPM_FREE_NEXT_NONE);
-	sgx_wr(sdev, SGX544_TA_DPM_TA_THRESH, ta->pb->ta_pages);
-	sgx_wr(sdev, SGX544_TA_DPM_ZLS_THRESH, ta->pb->zls_pages | SGX544_TA_DPM_THRESH_HIGH);
-	sgx_wr(sdev, SGX544_TA_DPM_PDS_THRESH, ta->pb->zls_pages | SGX544_TA_DPM_THRESH_HIGH);
-	sgx_wr(sdev, SGX544_TA_DPM_CTL, SGX544_TA_DPM_CTL_LOAD);
-	sgx_wr(sdev, SGX544_TA_DPM_STATE_CTL, SGX544_TA_DPM_STATE_LOAD);
-	sgx_wr(sdev, SGX544_TA_DPM_FREE_CTL, SGX544_TA_DPM_FREE_LOAD);
+	ta_wr(sdev, SGX544_TA_DPM_FREE_LIST, kobj_va(ta->pb->freelist));
+	ta_wr(sdev, SGX544_TA_DPM_FREE_RANGE, ta->last << SGX544_TA_PAGE_SHIFT | ta->first);
+	ta_wr(sdev, SGX544_TA_DPM_FREE_TAIL, (ta->last - 1) << SGX544_TA_PAGE_SHIFT);
+	ta_wr(sdev, SGX544_TA_DPM_FREE_NEXT, SGX544_TA_DPM_FREE_NEXT_NONE);
+	ta_wr(sdev, SGX544_TA_DPM_TA_THRESH, ta->pb->ta_pages);
+	ta_wr(sdev, SGX544_TA_DPM_ZLS_THRESH, ta->pb->zls_pages);
+	ta_wr(sdev, SGX544_TA_DPM_PDS_THRESH, ta->pb->zls_pages | SGX544_TA_DPM_THRESH_HIGH);
+	ta_wr(sdev, SGX544_TA_DPM_CTL, SGX544_TA_DPM_CTL_LOAD);
+	ta_wr(sdev, SGX544_TA_DPM_STATE_CTL, SGX544_TA_DPM_STATE_LOAD);
+	ta_wr(sdev, SGX544_TA_DPM_FREE_CTL, SGX544_TA_DPM_FREE_LOAD);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVT_FREE_LOADED,
 		      SGX544_TA_WAIT_FREE_LIST);
 	if (err)
 		return err;
 
 	/* The state table's slot and the state page. */
-	sgx_wr(sdev, SGX544_TA_DPM_SLOT, SGX544_TA_DPM_SLOT_RENDER);
-	sgx_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
+	ta_wr(sdev, SGX544_TA_DPM_SLOT, SGX544_TA_DPM_SLOT_RENDER);
+	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
 
 	/* The state and control clear. */
-	sgx_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_RUN);
-	sgx_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_DPM_CLEAR_RUN);
+	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_RUN);
+	ta_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_DPM_CLEAR_RUN);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVT_CLEARED, SGX544_TA_WAIT_CLEARED);
 	if (err)
 		return err;
 
 	/* The TA's request base and the tiling set, at the kernel's addresses. */
-	sgx_wr(sdev, SGX_CR_BIF_TA_REQ_BASE, ta->pb->base);
-	sgx_wr(sdev, SGX544_TA_TILE_X, SGX544_TA_TILE_NONE);
-	sgx_wr(sdev, SGX544_TA_TILE_XY, SGX544_TA_TILE_XY);
-	sgx_wr(sdev, SGX544_TA_TILE_Z, SGX544_TA_TILE_XY);
-	sgx_wr(sdev, SGX544_TA_TILE_WH, SGX544_TA_TILE_WH_RENDER);
-	sgx_wr(sdev, SGX544_TA_TILE_FLAGS, SGX544_TA_TILE_FLAGS_RENDER);
-	sgx_wr(sdev, SGX544_TA_TILE_TA_FLAGS, SGX544_TA_TILE_TA_FLAGS_RENDER);
+	ta_wr(sdev, SGX_CR_BIF_TA_REQ_BASE, ta->pb->base);
+	ta_wr(sdev, SGX544_TA_TILE_X, SGX544_TA_TILE_NONE);
+	ta_wr(sdev, SGX544_TA_TILE_XY, SGX544_TA_TILE_XY);
+	ta_wr(sdev, SGX544_TA_TILE_Z, SGX544_TA_TILE_XY);
+	ta_wr(sdev, SGX544_TA_TILE_WH, SGX544_TA_TILE_WH_RENDER);
+	ta_wr(sdev, SGX544_TA_TILE_FLAGS, SGX544_TA_TILE_FLAGS_RENDER);
+	ta_wr(sdev, SGX544_TA_TILE_TA_FLAGS, SGX544_TA_TILE_TA_FLAGS_RENDER);
 	/*
 	 * The region array: the TA marks it and the 3D walks it, so both take the
 	 * one address the client gave (sgx544-a31.md, step 4b's design).
 	 */
-	sgx_wr(sdev, SGX544_TA_TILE_RGN, (u32)job->transfer.xfer.sgx544_transfer_regions
-							.region_headers_addr);
-	sgx_wr(sdev, SGX544_TA_TILE_TAIL, kobj_va(ta->tail));
-	sgx_wr(sdev, SGX544_TA_TILE_VDM, (u32)e->vdm_addr);
-	sgx_wr(sdev, SGX544_TA_TILE_MISC, SGX544_TA_TILE_MISC_RENDER);
-	sgx_wr(sdev, SGX544_TA_TILE_COLOR, SGX544_TA_TILE_COLOR_CLEAR);
-	sgx_wr(sdev, SGX544_TA_TILE_COLOR2, SGX544_TA_TILE_COLOR_CLEAR);
-	sgx_wr(sdev, SGX544_TA_TILE_SCREEN,
-	       (tiles_y - 1) << SGX544_TA_SCREEN_Y_SHIFT | (tiles_x - 1));
-	sgx_wr(sdev, SGX544_TA_TILE_SAMPLES, SGX544_TA_TILE_SAMPLES_1);
-	sgx_wr(sdev, SGX544_TA_TILE_SAMPLE_POS, SGX544_TA_TILE_SAMPLE_POS_CENTER);
-	sgx_wr(sdev, SGX544_TA_TILE_SAMPLE_CTL, SGX544_TA_TILE_SAMPLE_CTL_RENDER);
-	sgx_wr(sdev, SGX544_TA_TILE_EVENT, SGX544_TA_TILE_EVENT_RENDER);
-	sgx_wr(sdev, SGX544_TA_TILE_TAIL_CTL, SGX544_TA_TILE_TAIL_CTL_ON);
+	ta_wr(sdev, SGX544_TA_TILE_RGN, (u32)job->transfer.xfer.sgx544_transfer_regions
+								.region_headers_addr);
+	ta_wr(sdev, SGX544_TA_TILE_TAIL, kobj_va(ta->tail));
+	ta_wr(sdev, SGX544_TA_TILE_VDM, (u32)e->vdm_addr);
+	ta_wr(sdev, SGX544_TA_TILE_MISC, SGX544_TA_TILE_MISC_RENDER);
+	ta_wr(sdev, SGX544_TA_TILE_COLOR, SGX544_TA_TILE_COLOR_CLEAR);
+	ta_wr(sdev, SGX544_TA_TILE_COLOR2, SGX544_TA_TILE_COLOR_CLEAR);
+	ta_wr(sdev, SGX544_TA_TILE_SCREEN, SGX544_TA_TILE_SCREEN_WORKING);
+	ta_wr(sdev, SGX544_TA_TILE_SAMPLES, SGX544_TA_TILE_SAMPLES_1);
+	ta_wr(sdev, SGX544_TA_TILE_SAMPLE_POS, SGX544_TA_TILE_SAMPLE_POS_CENTER);
+	ta_wr(sdev, SGX544_TA_TILE_SAMPLE_CTL, SGX544_TA_TILE_SAMPLE_CTL_RENDER);
+	ta_wr(sdev, SGX544_TA_TILE_EVENT, SGX544_TA_TILE_EVENT_RENDER);
+	ta_wr(sdev, SGX544_TA_TILE_TAIL_CTL, SGX544_TA_TILE_TAIL_CTL_ON);
 
 	/* The kick, and the wait for the TA to finish. */
-	sgx_wr(sdev, SGX544_TA_KICK, SGX544_TA_KICK_RUN);
+	ta_wr(sdev, SGX544_TA_KICK, SGX544_TA_KICK_RUN);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVT_TA_FINISHED,
 		      SGX544_TA_WAIT_FINISHED);
 	if (err)
@@ -319,5 +334,5 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job)
 	/* The 3D's free list from the TA's live counters. */
 	pvrsgx_ta_handover(sdev, 0);
 	return ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVT_HANDOVER_DONE,
-		       SGX544_TA_WAIT_HANDOVER);
+		      SGX544_TA_WAIT_HANDOVER);
 }

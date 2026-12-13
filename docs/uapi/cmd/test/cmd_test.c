@@ -602,6 +602,8 @@ static void test_sgx544_ta(void)
 	struct drm_powervr_sgx_ext_sgx544_ta e = {
 		.base.name = DRM_POWERVR_SGX_EXT_SGX544_TA,
 		.vdm_addr = 0x3e100000,
+		.width = 64,
+		.height = 64,
 	};
 	struct drm_powervr_sgx_ext_sgx544_transfer_regions r = {
 		.base.name = DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS,
@@ -637,6 +639,22 @@ static void test_sgx544_ta(void)
 	e.flags = 0;
 	e._padding_14 = 1;
 	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "nonzero padding");
+	e._padding_14 = 0;
+	/* The target's size: 4 x 4 tiles of 32 pixels, so 128 x 128 is the most. */
+	e.width = 128;
+	e.height = 128;
+	EXPECT_EQ(submit_transfer(c, &t), 0, "a target the size of the tile range");
+	e.width = 129;
+	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "a width past the tile range");
+	e.width = 64;
+	e.height = 129;
+	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "a height past the tile range");
+	e.height = 0;
+	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "a TA with no height");
+	e.height = 64;
+	e.width = 0;
+	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "a TA with no width");
+	e.width = 64;
 }
 
 int main(void)

@@ -100,12 +100,18 @@
 #define SGX544_TA_TILE_EVENT_RENDER	0x10000
 #define SGX544_TA_TILE_TAIL_CTL_ON	1
 /*
- * The screen size, the working render's: the 64x64 target the TA pass is being
- * brought up on. It does not count tiles: that render's 2 x 2 tiles of 32 read
- * 0x0210 0x1001 and 0x0248 0x3f03f together (sgx544-a31.md, "The tiling set"),
- * and the kernel has the tile range but not the target's size.
+ * The screen size register: each side's pixels minus one, the height above the
+ * width. It does not count tiles: the working render's 64x64 target reads
+ * 0x0210 0x1001 (its 2 x 2 tiles of 32) and 0x0248 0x3f03f together, and
+ * 0x3f03f is ((64 - 1) << 12) | (64 - 1) (sgx544-a31.md, "The tiling set").
  */
-#define SGX544_TA_TILE_SCREEN_WORKING	0x3f03f
+#define SGX544_TA_SCREEN_SHIFT		12	/* the height's field starts here */
+
+/* 0x0248: the target's size the client named, in pixels. */
+static u32 pvrsgx_ta_screen(const struct drm_powervr_sgx_ext_sgx544_ta *e)
+{
+	return (e->height - 1) << SGX544_TA_SCREEN_SHIFT | (e->width - 1);
+}
 
 /* The TA's kick, and the 3D's free list from the TA's live counters. */
 #define SGX544_TA_KICK		0x0200	/* starting the TA */
@@ -416,7 +422,7 @@ static int ta_pass(struct pvrsgx_job *job)
 	ta_wr(sdev, SGX544_TA_TILE_MISC, SGX544_TA_TILE_MISC_RENDER);
 	ta_wr(sdev, SGX544_TA_TILE_COLOR, SGX544_TA_TILE_COLOR_CLEAR);
 	ta_wr(sdev, SGX544_TA_TILE_COLOR2, SGX544_TA_TILE_COLOR_CLEAR);
-	ta_wr(sdev, SGX544_TA_TILE_SCREEN, SGX544_TA_TILE_SCREEN_WORKING);
+	ta_wr(sdev, SGX544_TA_TILE_SCREEN, pvrsgx_ta_screen(e));
 	ta_wr(sdev, SGX544_TA_TILE_SAMPLES, SGX544_TA_TILE_SAMPLES_1);
 	ta_wr(sdev, SGX544_TA_TILE_SAMPLE_POS, SGX544_TA_TILE_SAMPLE_POS_CENTER);
 	ta_wr(sdev, SGX544_TA_TILE_SAMPLE_CTL, SGX544_TA_TILE_SAMPLE_CTL_RENDER);

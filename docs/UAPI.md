@@ -420,9 +420,11 @@ from the start of the struct. One column per core: an address must be below
 | `ext_sgx544_transfer_regions` (32 B, id 6, sgx544) | 0x00 | head | |  |  |  |
 | | 0x10 | `flags` | u32 | - | - | mask `0x00000000` |
 | | 0x18 | `region_headers_addr` | u64 | - | - | address, align 16, 12 per tile of the tile range mapped |
-| `ext_sgx544_ta` (32 B, id 7, sgx544) | 0x00 | head | |  |  |  |
+| `ext_sgx544_ta` (40 B, id 7, sgx544) | 0x00 | head | |  |  |  |
 | | 0x10 | `flags` | u32 | - | - | mask `0x00000000` |
 | | 0x18 | `vdm_addr` | u64 | - | - | address, align 16, 4096 mapped |
+| | 0x20 | `width` | u32 | - | - | none |
+| | 0x24 | `height` | u32 | - | - | none |
 
 | core | va_bits | pds_row_bytes | max_samples | commands offered |
 |---|---|---|---|---|
@@ -446,6 +448,13 @@ render walks, built by the client, so the SGX544's 3D fetches client memory thro
 client's page directory. A TA render takes its array from the kernel instead
 (`ext_sgx544_ta`), which owns every structure the TA writes and the 3D reads after
 it, so the two extensions are refused together with -EINVAL: one owner of the array.
+
+**`ext_sgx544_ta` carries the target's size.** `width` and `height` are the render target's
+size in pixels, which the kernel writes into the TA's screen register 0x0248 as
+`((height - 1) << 12) | (width - 1)`; the register counts pixels, not tiles. Both must be
+nonzero with a TA and no larger than the command's tile range at 32 pixels a tile -- a
+64x64 target is 2x2 tiles and reads 0x3f03f -- so `pvrsgx_check_transfer()` refuses a size
+with no tiles to render.
 
 Where a field says "mapped", that is a programming-error check made at submit time. A
 client can unmap afterwards, so this check is not a security boundary: section 7.1 says

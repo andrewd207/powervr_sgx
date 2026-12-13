@@ -1632,8 +1632,11 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	if (ta_3d) {		/* --ta r3d: the render over the region array */
 		if (!ta_notA && ta_vdm_va) {	/* the kernel runs the TA pass: the array it marks
 						 * and the 3D walks is the kernel's own, so only
-						 * the VDM stream rides the chain */
+						 * the VDM stream and the target's size ride the
+						 * chain (the screen register 0x0248) */
 			ta.vdm_addr = ta_vdm_va;
+			ta.width = dst->w;
+			ta.height = dst->h;
 			t.head.extensions = (uintptr_t)&ta;
 		} else {	/* notA=1: the 3D alone walks the array the client built */
 			rg.region_headers_addr = ta_blk.va;

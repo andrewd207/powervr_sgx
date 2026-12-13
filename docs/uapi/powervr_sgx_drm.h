@@ -1103,6 +1103,18 @@ struct drm_powervr_sgx_ext_sgx544_ta {
 	 * in 0xc0000000.
 	 */
 	__u64 vdm_addr;
+
+	/**
+	 * @width: Target width in pixels; nonzero with a TA, at most the tile
+	 * range's 32-pixel tiles.
+	 */
+	__u32 width;
+
+	/**
+	 * @height: Target height in pixels; nonzero with a TA, at most the tile
+	 * range's 32-pixel tiles.
+	 */
+	__u32 height;
 };
 
 /* END commands */

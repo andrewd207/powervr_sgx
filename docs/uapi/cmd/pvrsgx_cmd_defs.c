@@ -65,10 +65,12 @@ static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_transfer_regions) == 32);
 static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_transfer_regions) % 8 == 0);
 static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_transfer_regions, flags) == 16);
 static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_transfer_regions, region_headers_addr) == 24);
-static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_ta) == 32);
+static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_ta) == 40);
 static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_ta) % 8 == 0);
 static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_ta, flags) == 16);
 static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_ta, vdm_addr) == 24);
+static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_ta, width) == 32);
+static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_ta, height) == 36);
 
 const u8 pvrsgx_cmd_ext_owner[64] = {
 	[DRM_POWERVR_SGX_EXT_SGX545_RENDER] = 1 + PVRSGX_CMD_RENDER,
@@ -859,6 +861,16 @@ static const struct pvrsgx_cmd_field sgx544_sgx544_ta_fields[] = {
 		.align = 16,
 		.extent = PVRSGX_CMD_EXTENT_BYTES,
 		.extent_bytes = 4096,
+	},
+	{
+		.name = "width",
+		.offset = offsetof(struct pvrsgx_cmd_transfer_all, sgx544_ta.width),
+		.size = 4,
+	},
+	{
+		.name = "height",
+		.offset = offsetof(struct pvrsgx_cmd_transfer_all, sgx544_ta.height),
+		.size = 4,
 	},
 	{
 		.name = "_padding_14",

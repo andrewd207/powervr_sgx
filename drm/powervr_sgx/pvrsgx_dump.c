@@ -50,7 +50,7 @@ static void dump_ukregs(struct seq_buf *sb, struct pvrsgx_device *sdev)
 		0xb10, 0xb1c,
 	};
 
-	if (!pvrsgx_read_ukregs || sdev->family->core != 530)
+	if (!pvrsgx_read_ukregs || sdev->family->core != PVRSGX_CORE_SGX530)
 		return;
 	for (int i = 0; i < ARRAY_SIZE(regs); i++)
 		seq_buf_printf(sb, "UK_READ              0x%04x 0x%08x\n", regs[i],

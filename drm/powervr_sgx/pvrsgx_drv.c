@@ -373,12 +373,12 @@ enum pvrsgx_part_id {
 static const struct pvrsgx_part pvrsgx_parts[] = {
 	[PVRSGX_PART_CE5300] = {
 		.name = "Intel CE5300",
-		.core = 545,
+		.core = PVRSGX_CORE_SGX545,
 		.regs_off = 0,		/* the SGX is the whole PCI function */
 	},
 	[PVRSGX_PART_CLOVER_TRAIL] = {
 		.name = "Intel Clover Trail",
-		.core = 545,
+		.core = PVRSGX_CORE_SGX545,
 		/*
 		 * The Z2760's published GPU clock (notebookcheck, "Intel Atom
 		 * Z2760"); the CE5300's 400 MHz would run the microkernel's

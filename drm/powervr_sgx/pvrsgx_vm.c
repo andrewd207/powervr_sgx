@@ -346,7 +346,8 @@ static void probe_va0_map(struct pvrsgx_vm *vm, struct pvrsgx_device *sdev)
 	struct pvrsgx_kmem *km;
 	u32 *p;
 
-	if (!pvrsgx_probe_va0 || (sdev->family->core != 530 && sdev->family->core != 544))
+	if (!pvrsgx_probe_va0 || (sdev->family->core != PVRSGX_CORE_SGX530 &&
+				  sdev->family->core != PVRSGX_CORE_SGX544))
 		return;
 	km = kzalloc_obj(*km);
 	if (!km)

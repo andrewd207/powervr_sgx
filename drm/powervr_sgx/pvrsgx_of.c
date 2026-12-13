@@ -50,7 +50,7 @@ static void probe_heaps(struct pvrsgx_device *sdev)
 {
 	const struct pvrsgx_va_range *kd = &sdev->family->heaps->kernel_data;
 
-	if (!probe_kdata_base || sdev->family->core != 530)
+	if (!probe_kdata_base || sdev->family->core != PVRSGX_CORE_SGX530)
 		return;
 	if (probe_kdata_base & (SZ_64K - 1) || probe_kdata_base < kd->base ||
 	    probe_kdata_base + SZ_1M > kd->end) {
@@ -375,12 +375,12 @@ static void pvrsgx_of_shutdown(struct platform_device *pdev)
 
 /* The GPU node sits in a ti-sysc module, which clocks and powers it. */
 static const struct pvrsgx_of_soc pvrsgx_of_ti_sgx530 = {
-	.core = 530,
+	.core = PVRSGX_CORE_SGX530,
 	.probe = pvrsgx_of_probe_ti,
 };
 
 static const struct pvrsgx_of_soc pvrsgx_of_sun6i_a31 = {
-	.core = 544,
+	.core = PVRSGX_CORE_SGX544,
 	.probe = pvrsgx_of_probe_sun6i,
 };
 

@@ -107,7 +107,7 @@ void pvrsgx_pds_entry(struct pvrsgx_device *sdev, enum pvrsgx_fw_buf b, u32 e)
 		p.w[pvrsgx_pds_ds_word(PDS_D0(0), 0)] = 0x0020000f;
 		p.w[pvrsgx_pds_ds_word(PDS_D0(1), 0)] = 0x04000000;
 		p.w[pvrsgx_pds_ds_word(PDS_D1(0), 0)] = 0x00000001;
-		for (int i = 0; sdev->family->core == 530 && i < probe_edm_doutu_n; i++) {
+		for (int i = 0; sdev->family->core == PVRSGX_CORE_SGX530 && i < probe_edm_doutu_n; i++) {
 			static const unsigned int r[3] = { PDS_D0(0), PDS_D0(1), PDS_D1(0) };
 
 			if (probe_edm_doutu[i])

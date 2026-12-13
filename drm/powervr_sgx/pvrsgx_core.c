@@ -307,7 +307,7 @@ static const struct pvrsgx_core_edm_task sgx544_edm_task = {
 static const struct pvrsgx_core_family families[] = {
 	{
 		.name = "SGX545",
-		.core = 545,
+		.core = PVRSGX_CORE_SGX545,
 		.core_id = 0x01150000,
 		.regs = &sgx545_regs,
 		.features = PVRSGX_FEATURE_MULTIPLE_MEM_CONTEXTS |
@@ -331,7 +331,7 @@ static const struct pvrsgx_core_family families[] = {
 	{
 		/* One memory context, one kick (BRN_22934), 28-bit addresses. */
 		.name = "SGX530",
-		.core = 530,
+		.core = PVRSGX_CORE_SGX530,
 		/* Read on an OMAP3630 board. */
 		.core_id = 0x01120000,
 		.regs = &sgx530_regs,
@@ -381,7 +381,7 @@ static const struct pvrsgx_core_family families[] = {
 		 * @unisolated open rather than behind a module parameter.
 		 */
 		.name = "SGX544",
-		.core = 544,
+		.core = PVRSGX_CORE_SGX544,
 		/* Read on the A31 board: id 0x0119, SLC 1, 2 cores, config multi. */
 		.core_id = 0x01191201,
 		.regs = &sgx544_regs,

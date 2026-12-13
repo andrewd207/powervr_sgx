@@ -78,7 +78,7 @@ static void pb_init(struct pvrsgx_pb *pb)
 	/* Free list: prev<<16 | next per page, indexed from the range's base. */
 	first = (kobj_va(pb->buf) - pvrsgx_heaps(pb->sdev)->params_3d.base) >> PAGE_SHIFT;
 	last = first + pages - 1;
-	if (pb->sdev->family->core == 530 && pvrsgx_probe_pb_skip < pages / 2)
+	if (pb->sdev->family->core == PVRSGX_CORE_SGX530 && pvrsgx_probe_pb_skip < pages / 2)
 		first += pvrsgx_probe_pb_skip;
 	pb->first = first;
 	pb->last = last;

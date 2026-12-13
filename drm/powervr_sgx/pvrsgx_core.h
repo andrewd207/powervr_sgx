@@ -10,6 +10,15 @@
 struct pvrsgx_cmd_core;
 
 /*
+ * The core ids the driver tells apart, as the SGX numbers them (struct
+ * pvrsgx_family::core, read from the core's ID register and from the device
+ * tree's binding). The SGX545's revs (1014, 10131) are a different field.
+ */
+#define PVRSGX_CORE_SGX530	530	/* TI OMAP3630, single context */
+#define PVRSGX_CORE_SGX544	544	/* Allwinner A31's SGX544MP2, two cores */
+#define PVRSGX_CORE_SGX545	545	/* Intel CE5300, Cedarview, Clover Trail */
+
+/*
  * Core features, as the SGX_FEATURE_* names of the GPL sgxfeaturedefs.h.
  * Only those the driver's design depends on are listed.
  */

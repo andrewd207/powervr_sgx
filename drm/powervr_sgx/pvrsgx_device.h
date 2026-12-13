@@ -179,6 +179,12 @@ struct pvrsgx_device {
 		int num_clks;
 		/** @soc.rst: The GPU's reset, or NULL when there is nothing to switch. */
 		struct reset_control *rst;
+		/**
+		 * @soc.gate: The SoC's GPU power gate register (pvrsgx_of.c's
+		 * SUN6I_R_PRCM_GPU_PWROFF), or NULL when the SoC has no gate this
+		 * driver can reach. Set cuts the GPU's power, clear powers it.
+		 */
+		void __iomem *gate;
 		/** @soc.settle_us: Wait after the power domain is up, before the reset. */
 		u32 settle_us;
 		/** @soc.on: Clocks enabled and the reset deasserted. */

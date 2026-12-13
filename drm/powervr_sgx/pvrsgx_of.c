@@ -11,11 +11,12 @@
  * On the Allwinner A31 the GPU node has its own clocks, reset and power
  * domain. Its SGX544MP2 is not a core this driver can run: it is powered,
  * identified and refused (docs/porting/cores/sgx544-a31.md). With
- * sgx544_bringup=1 it is instead brought up without a microkernel, its clocks
- * and reset switched with runtime PM, for the tests of the bring-up plan's
- * stages 2 to 4 through debugfs (docs/porting/cores/sgx544-a31-plan.md). With
- * sgx544_bringup=2 the open microkernel is loaded and started as on the other
- * cores, and the render node registered, for stage 5.
+ * sgx544_bringup=1 it is instead brought up without a microkernel, its clocks,
+ * reset and R_PRCM power gate switched with runtime PM, for the tests of the
+ * bring-up plan's stages 2 to 4 through debugfs
+ * (docs/porting/cores/sgx544-a31-plan.md). With sgx544_bringup=2 the open
+ * microkernel is loaded and started as on the other cores, and the render node
+ * registered, for stage 5.
  */
 
 #include <linux/bitfield.h>
@@ -77,14 +78,44 @@ module_param(sgx544_bringup, uint, 0444);
 MODULE_PARM_DESC(sgx544_bringup, "Bring-up (Allwinner A31): 1 resets the SGX544MP2 and sets up its BIF and interrupt at every power-up, no microkernel, debugfs only; 2 also loads and starts the open microkernel (powervr_sgx/sgx544_ukernel.bin) and registers the render node (default 0: identify and refuse it)");
 
 /*
- * Unload (default 1): switch the GPU's clocks off and its reset on at rmmod,
- * after the microkernel has stopped, so the next insmod powers a cold GPU up
- * from the start instead of inheriting the last job's state. A core whose
- * power must stay on is loaded with power_off_on_unload=0.
+ * The A31's GPU power gate, in R_PRCM (physical 0x01f01518): bit 0 set cuts
+ * the GPU's power, clear powers it. No power-domain driver claims it
+ * (docs/porting/cores/sgx544-a31.md, "What mainline lacks"), so this driver
+ * switches it itself at power-up and power-down: with it set at unload, what
+ * sits outside the core's reset -- the SLC above all -- goes with the GPU.
+ */
+#define SUN6I_R_PRCM_BASE			0x01f01400
+#define SUN6I_R_PRCM_GPU_PWROFF			0x118
+#define SUN6I_R_PRCM_GPU_PWROFF_GATE		BIT(0)
+
+/* The DDK's wait between clearing the R_PRCM GPU gate and the reset. */
+#define SUN6I_GPU_POWER_UP_US			2000
+
+/*
+ * The gate's bit alone, read-modify-write: the register's other bits belong to
+ * other blocks. NULL when the SoC has no gate this driver maps.
+ */
+static void pvrsgx_soc_gate_set(void __iomem *gate)
+{
+	if (gate)
+		writel(readl(gate) | SUN6I_R_PRCM_GPU_PWROFF_GATE, gate);
+}
+
+static void pvrsgx_soc_gate_clear(void __iomem *gate)
+{
+	if (gate)
+		writel(readl(gate) & ~SUN6I_R_PRCM_GPU_PWROFF_GATE, gate);
+}
+
+/*
+ * Unload (default 1): switch the GPU's clocks off, its reset on and its power
+ * gate set at rmmod, after the microkernel has stopped, so the next insmod
+ * powers a cold GPU up from the start instead of inheriting the last job's
+ * state. A core whose power must stay on is loaded with power_off_on_unload=0.
  */
 static unsigned int power_off_on_unload = 1;
 module_param(power_off_on_unload, uint, 0444);
-MODULE_PARM_DESC(power_off_on_unload, "Switch the GPU's clocks off and its reset on when the module unloads, so the next load starts from a cold GPU (default 1)");
+MODULE_PARM_DESC(power_off_on_unload, "Switch the GPU's clocks off, its reset on and its power gate set when the module unloads, so the next load starts from a cold GPU (default 1)");
 
 /*
  * A GPU node's own clocks and reset (struct pvrsgx_device.soc), after its
@@ -98,6 +129,8 @@ int pvrsgx_of_power_on(struct pvrsgx_device *sdev)
 
 	if (!p->rst || p->on)
 		return 0;
+	/* The gate first: the GPU is unpowered until it is clear. */
+	pvrsgx_soc_gate_clear(p->gate);
 	fsleep(p->settle_us);
 	err = reset_control_deassert(p->rst);
 	if (err)
@@ -112,10 +145,11 @@ int pvrsgx_of_power_on(struct pvrsgx_device *sdev)
 }
 
 /*
- * The clocks off, then the reset asserted; the domain goes after. No node this
- * driver binds has a power domain of its own yet (docs/porting/cores/
- * sgx544-a31.md, "What mainline lacks"), so the GPU's supply stays up and what
- * this clears is the clocks and the reset.
+ * The clocks off, then the reset asserted, then the gate set: the GPU is
+ * unpowered and nothing outside its reset survives. No node this driver binds
+ * has a power domain of its own yet (docs/porting/cores/sgx544-a31.md, "What
+ * mainline lacks"), so the GPU's supply stays up and what this clears is the
+ * clocks, the reset and, where the SoC has one, the gate.
  */
 void pvrsgx_of_power_off(struct pvrsgx_device *sdev)
 {
@@ -125,20 +159,9 @@ void pvrsgx_of_power_off(struct pvrsgx_device *sdev)
 		return;
 	clk_bulk_disable_unprepare(p->num_clks, p->clks);
 	reset_control_assert(p->rst);
+	pvrsgx_soc_gate_set(p->gate);
 	p->on = false;
 }
-
-/*
- * The A31's GPU power gate, in R_PRCM (physical 0x01f01518): bit 0 set cuts
- * the GPU's power, clear powers it. Nothing claims it yet, so this driver
- * never sets it and the GPU stays powered across unload.
- */
-#define SUN6I_R_PRCM_BASE			0x01f01400
-#define SUN6I_R_PRCM_GPU_PWROFF			0x118
-#define SUN6I_R_PRCM_GPU_PWROFF_GATE		BIT(0)
-
-/* The DDK's wait between clearing the R_PRCM GPU gate and the reset. */
-#define SUN6I_GPU_POWER_UP_US			2000
 
 /* In the order the A31's DDK enables them; disabled in reverse. */
 static const char * const sun6i_gpu_clks[] = { "hyd", "core", "sys", "mem" };
@@ -154,7 +177,8 @@ static const char * const sun6i_gpu_clks[] = { "hyd", "core", "sys", "mem" };
  */
 static int pvrsgx_of_bringup_sun6i(struct platform_device *pdev,
 				   const struct pvrsgx_of_soc *soc, void __iomem *regs,
-				   struct clk_bulk_data *clks, struct reset_control *rst)
+				   void __iomem *gate, struct clk_bulk_data *clks,
+				   struct reset_control *rst)
 {
 	struct device *dev = &pdev->dev;
 	struct pvrsgx_device *sdev;
@@ -177,6 +201,7 @@ static int pvrsgx_of_bringup_sun6i(struct platform_device *pdev,
 	sdev->soc.clks = clks;
 	sdev->soc.num_clks = ARRAY_SIZE(sun6i_gpu_clks);
 	sdev->soc.rst = rst;
+	sdev->soc.gate = gate;
 	sdev->soc.settle_us = SUN6I_GPU_POWER_UP_US;
 	platform_set_drvdata(pdev, sdev);
 
@@ -199,7 +224,7 @@ static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
 	struct device *dev = &pdev->dev;
 	struct reset_control *rst;
 	struct resource *res;
-	void __iomem *regs;
+	void __iomem *regs, *gate;
 	unsigned int i, cores;
 	u32 id, rev, cid, crev;
 	int err;
@@ -227,16 +252,26 @@ static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
 	if (IS_ERR(rst))
 		return dev_err_probe(dev, PTR_ERR(rst), "getting the reset\n");
 
-	if (sgx544_bringup)
-		return pvrsgx_of_bringup_sun6i(pdev, soc, regs, clks, rst);
+	/*
+	 * The GPU power gate: one register of R_PRCM, mapped by hand because no
+	 * power-domain driver claims it. Without it the GPU stays powered across
+	 * an unload and the next load inherits the last job's state.
+	 */
+	gate = devm_ioremap(dev, SUN6I_R_PRCM_BASE + SUN6I_R_PRCM_GPU_PWROFF, sizeof(u32));
+	if (!gate)
+		return dev_err_probe(dev, -ENOMEM, "mapping the GPU power gate\n");
 
-	/* The power domain: runtime resume clears the R_PRCM GPU gate. */
+	if (sgx544_bringup)
+		return pvrsgx_of_bringup_sun6i(pdev, soc, regs, gate, clks, rst);
+
+	/* The power domain: the gate below, then runtime PM. */
 	err = devm_pm_runtime_enable(dev);
 	if (err)
 		return err;
 	err = pm_runtime_resume_and_get(dev);
 	if (err)
 		return dev_err_probe(dev, err, "powering the GPU domain\n");
+	pvrsgx_soc_gate_clear(gate);
 	fsleep(SUN6I_GPU_POWER_UP_US);
 
 	err = reset_control_deassert(rst);
@@ -347,9 +382,10 @@ static int pvrsgx_of_probe(struct platform_device *pdev)
 
 /*
  * Unload. pvrsgx_remove_common() has stopped the microkernel by now, so the
- * GPU's own clocks go off and its reset on (power_off_on_unload), and the next
- * load powers it up from the start instead of inheriting the last job's state
- * (docs/porting/cores/sgx544-a31.md, "Stale state across jobs").
+ * GPU's own clocks go off, its reset on and its power gate set
+ * (power_off_on_unload), and the next load powers it up from the start instead
+ * of inheriting the last job's state (docs/porting/cores/sgx544-a31.md,
+ * "Stale state across jobs").
  */
 static void pvrsgx_of_remove(struct platform_device *pdev)
 {

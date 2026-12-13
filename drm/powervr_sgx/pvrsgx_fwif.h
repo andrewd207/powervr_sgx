@@ -466,12 +466,15 @@ static_assert(sizeof(struct pvrsgx_fw_hw_transfer_ctx) == 0xb4);
 struct pvrsgx_fw_transfer_cmd {
 	/** @bg_object: 0x2000000 | (background block - @req_base_3d) >> 4. */
 	u32 bg_object;
-	/** @unk_04: 0x200; 0x300 host-tiled (the background object on). */
-	u32 unk_04;
+	/**
+	 * @bgobj_ctl: The 3D's 0x04bc: 0x200 a transfer, 0x300 the background
+	 * object on (ISP_BGOBJ, sgx530-host-tiling.md).
+	 */
+	u32 bgobj_ctl;
 	/** @bg_depth: Depth every tile starts from, a float. */
 	u32 bg_depth;
-	/** @unk_0c: The render type: 3, or 0 host-tiled. */
-	u32 unk_0c;
+	/** @render_type: The 3D's 0x0404: 3 a transfer, 0 over region headers. */
+	u32 render_type;
 	/** @rgn_base: Host-tiled: the region headers; else 0. */
 	u32 rgn_base;
 	/**

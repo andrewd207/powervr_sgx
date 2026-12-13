@@ -33,6 +33,29 @@
 #define XFER_TILES_X_MAX	127	/* 4096 pixels; the real limit is not known */
 #define XFER_TILES_Y_MAX	255
 
+/*
+ * Word 1, the 3D's 0x04bc: 0x300 turns the background object on (ISP_BGOBJ,
+ * sgx530-host-tiling.md), which is what makes the TSP run an object's pixel
+ * program; 0x200 is a plain transfer's.
+ */
+#define XFER_BG_OBJECT_ON	0x300
+#define XFER_BG_OBJECT_OFF	0x200
+/*
+ * Word 5, ISP_IPFMISC (the 3D's 0x0414): b8 processes empty tiles, and b16-19
+ * the pass an object starts in. Pass 15 is the last, as the stock's renders use
+ * (sgx544-a31-plan.md); at 0, partly hidden objects stall.
+ */
+#define XFER_IPFMISC_PROCESS_EMPTY	BIT(8)
+#define XFER_IPFMISC_PASS_SHIFT		16
+#define XFER_IPFMISC_PASS_LAST		0xf
+#define XFER_IPFMISC_PASS15		(XFER_IPFMISC_PASS_LAST << XFER_IPFMISC_PASS_SHIFT)
+/*
+ * Word 3, the 3D's 0x0404: the render type. 3 walks the background object alone
+ * (a transfer); 0 reads region headers instead (sgx544-a31.md, "render type").
+ */
+#define XFER_RENDER_TYPE_TRANSFER	3
+#define XFER_RENDER_TYPE_REGIONS	0
+
 int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx)
 {
 	struct pvrsgx_transfer_ctx *x = kzalloc_obj(*x);
@@ -224,10 +247,10 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	job->transfer.cmd_off = woff;
 	memset(cmd, 0, sizeof(*cmd));
 	cmd->bg_object = 0x2000000 | ((u32)in->bg_block_addr - base) >> 4;
-	cmd->unk_04 = 0x200;
+	cmd->bgobj_ctl = XFER_BG_OBJECT_OFF;
 	cmd->bg_depth = in->bg_depth_f32;
-	cmd->unk_0c = 3;
-	cmd->ipfmisc = 0x100;
+	cmd->render_type = XFER_RENDER_TYPE_TRANSFER;
+	cmd->ipfmisc = XFER_IPFMISC_PROCESS_EMPTY;
 	cmd->req_base_3d = base;
 	cmd->rt_ctl = BIT(31);
 	cmd->rt_flags = 0x88;
@@ -249,20 +272,20 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	 */
 	if (job->ctx->sdev->family->core == 544 &&
 	    !(ht->flags & DRM_POWERVR_SGX_EXT_SGX530_TRANSFER_HOST_TILED)) {
-		cmd->unk_04 = 0x300;		/* word 1: background object on */
-		cmd->unk_0c = 0;		/* word 3: render type 0 (not 3) */
-		cmd->ipfmisc = 0xf0000;		/* word 5: pass start 15, no process-empty */
+		cmd->bgobj_ctl = XFER_BG_OBJECT_ON;
+		cmd->render_type = XFER_RENDER_TYPE_REGIONS;
+		cmd->ipfmisc = XFER_IPFMISC_PASS15;	/* word 5: pass start 15, no process-empty */
 		cmd->rt_ctl = 0;		/* word 7: no bit 31 */
 		cmd->first_tile = 0;		/* word 12: tile range (0,0) */
 		cmd->last_tile = 0;		/* word 13: tile range (0,0) */
 	}
 	/* SGX530 host tiling: the CPU's region headers and streams, not the tile range. */
 	if (ht->flags & DRM_POWERVR_SGX_EXT_SGX530_TRANSFER_HOST_TILED) {
-		cmd->unk_04 = 0x300;
-		cmd->unk_0c = 0;
+		cmd->bgobj_ctl = XFER_BG_OBJECT_ON;
+		cmd->render_type = XFER_RENDER_TYPE_REGIONS;
 		cmd->rgn_base = ht->region_headers_addr;
 		/* Pass start 15, as stock renders; at 0, partly hidden objects stall. */
-		cmd->ipfmisc = 0x000f0100;
+		cmd->ipfmisc = XFER_IPFMISC_PASS15 | XFER_IPFMISC_PROCESS_EMPTY;
 		transfer_zls(cmd, &job->transfer.xfer);
 	}
 	cmd->size = sizeof(*cmd);

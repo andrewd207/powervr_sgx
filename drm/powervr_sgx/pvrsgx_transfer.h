@@ -14,6 +14,7 @@ struct pvrsgx_context;
 struct pvrsgx_device;
 struct pvrsgx_job;
 struct pvrsgx_kobj;
+struct pvrsgx_ta_ctx;
 struct seq_buf;
 
 /* A transfer context's firmware half: HW transfer context, command ring, completion sync. */
@@ -28,6 +29,8 @@ struct pvrsgx_transfer_job {
 	struct pvrsgx_cmd_transfer_all xfer;
 	bool dst_twiddled;
 	u32 cmd_off;
+	/* The job's TA pass, or NULL when it named no TA extension (pvrsgx_ta.c). */
+	struct pvrsgx_ta_ctx *ta;
 };
 
 int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx);

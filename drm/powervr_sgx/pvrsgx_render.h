@@ -31,6 +31,16 @@ struct pvrsgx_pb {
 	u32 pages;
 	/** @base: The 3D request base, PB & 0xfff00000. */
 	u32 base;
+	/**
+	 * @first, @last: The free list's page indices, counted from the 3D-params
+	 * heap's base, which is where the DPM counts them from too.
+	 */
+	u32 first, last;
+	/**
+	 * @ta_pages, @zls_pages: The DPM's TA and ZLS/PDS thresholds, in pages:
+	 * what the TA and the ZLS may take before they ask for more.
+	 */
+	u32 ta_pages, zls_pages;
 	/** @fw_gen: The microkernel run (pvrsgx_device.fw_gen) it was last set up for. */
 	u32 fw_gen;
 };
@@ -52,6 +62,10 @@ struct pvrsgx_render_ctx {
 
 void pvrsgx_pb_put(struct pvrsgx_pb *pb);
 void pvrsgx_pb_unmap(struct pvrsgx_vm *vm);
+/* The device's PB, created by the first context that asks; the device keeps one reference. */
+struct pvrsgx_pb *pvrsgx_pb_get(struct pvrsgx_device *sdev, u32 req_pages);
+/* The PB and its free list into the VM, at their device addresses; once per VM. */
+int pvrsgx_pb_map(struct pvrsgx_vm *vm, struct pvrsgx_pb *pb);
 
 /* A render target's tiling numbers. */
 struct pvrsgx_rt_numbers {

@@ -1,0 +1,52 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright © 2026 Joseph Telaak */
+
+#ifndef PVRSGX_TA_H
+#define PVRSGX_TA_H
+
+#include <linux/types.h>
+
+struct pvrsgx_device;
+struct pvrsgx_job;
+struct pvrsgx_kobj;
+struct pvrsgx_pb;
+
+/*
+ * A transfer job's TA pass (sgx544-a31.md, "Driver integration plan", step 4b):
+ * every structure the TA writes and the 3D reads after it that the kernel owns,
+ * sized from the command's tile range. The client supplies its VDM control
+ * stream and the region array the TA marks and the 3D walks. NULL on a job that
+ * named no TA extension.
+ */
+struct pvrsgx_ta_ctx {
+	/** @pb: The device's parameter buffer, the TA's PB and free list. */
+	struct pvrsgx_pb *pb;
+	/** @first, @last: The PB's free-list page indices, for the DPM's load. */
+	u32 first, last;
+	/** @state: The DPM state page, 0x062c. */
+	struct pvrsgx_kobj *state;
+	/** @tail: The tail pointers, 0x0220. */
+	struct pvrsgx_kobj *tail;
+	/** @sent: The job reached the GPU: its objects wait for it, not for now. */
+	bool sent;
+};
+
+/* At submit: the TA's context, or -EOPNOTSUPP when the core has no TA pass. */
+int pvrsgx_ta_job_init(struct pvrsgx_job *job);
+/* At the job's release: the TA's objects, after the job has finished. */
+void pvrsgx_ta_job_fini(struct pvrsgx_job *job);
+/* The TA's registers, its kick and waits, then the hand-over to the 3D. */
+void pvrsgx_ta_setup(struct pvrsgx_job *job);
+/*
+ * The 3D's free list from the TA's live counters, as the SGX545's 3D start does:
+ * @base is the free list's head, or 0 to read 0x0618. The probe's hand-over and
+ * the TA pass share it.
+ */
+void pvrsgx_ta_handover(struct pvrsgx_device *sdev, u32 base);
+/*
+ * Wait up to 10 ms for every bit of @mask in @reg, then clear them through the
+ * register's own host clear. Returns what was read; the caller logs it.
+ */
+u32 pvrsgx_ta_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask);
+
+#endif /* PVRSGX_TA_H */

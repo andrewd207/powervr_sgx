@@ -19,6 +19,7 @@
 #include "pvrsgx_kobj.h"
 #include "pvrsgx_mmu.h"
 #include "pvrsgx_render.h"
+#include "pvrsgx_ta.h"
 #include "pvrsgx_transfer.h"
 #include "pvrsgx_vm.h"
 
@@ -146,7 +147,11 @@ int pvrsgx_transfer_job_init(struct drm_file *file, struct pvrsgx_job *job,
 	    !(sdev->fw.features & PVRSGX_UKFW_SGX530_ZLS))
 		err = -EOPNOTSUPP;
 	err = err ?: pvrsgx_cmd_take(sdev, def, &cctx, vm, &tj->xfer, present);
-	return err ?: pvrsgx_check_transfer(&tj->xfer);
+	if (err)
+		return err;
+	err = pvrsgx_check_transfer(&tj->xfer);
+	/* The TA's context, sized from the tile range; NULL when the job named none. */
+	return err ?: pvrsgx_ta_job_init(job);
 }
 
 /*

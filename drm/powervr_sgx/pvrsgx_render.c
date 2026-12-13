@@ -81,6 +81,8 @@ static void pb_init(struct pvrsgx_pb *pb)
 	last = first + pages - 1;
 	if (pb->sdev->family->core == 530 && pvrsgx_probe_pb_skip < pages / 2)
 		first += pvrsgx_probe_pb_skip;
+	pb->first = first;
+	pb->last = last;
 	fl = kobj_cpu(pb->freelist);
 	for (u32 i = first; i <= last; i++)
 		fl[i] = (i == first ? 0xffffu : i - 1) << 16 | (i == last ? 0xffffu : i + 1);
@@ -92,6 +94,8 @@ static void pb_init(struct pvrsgx_pb *pb)
 	zls = pages - PB_EXTRA_PAGES;
 	ta = pages + 0x10;
 	pds = min(zls, ta);
+	pb->ta_pages = ta;
+	pb->zls_pages = zls;
 	pd = (struct pvrsgx_fw_pb_desc *)kobj_cpu(pb->desc);
 	memset(pd, 0, sizeof(*pd));
 	pd->pages = pages;
@@ -181,7 +185,7 @@ void pvrsgx_pb_put(struct pvrsgx_pb *pb)
 }
 
 /* The device's PB, created by the first render context; the device keeps one reference. */
-static struct pvrsgx_pb *dev_pb_get(struct pvrsgx_device *sdev, u32 req_pages)
+struct pvrsgx_pb *pvrsgx_pb_get(struct pvrsgx_device *sdev, u32 req_pages)
 {
 	struct pvrsgx_pb *pb;
 
@@ -211,7 +215,7 @@ static struct pvrsgx_kobj *pb_mapped(struct pvrsgx_pb *pb, int i)
 }
 
 /* The PB and its free list into the VM, at their device addresses; once per VM. */
-static int pvrsgx_pb_map(struct pvrsgx_vm *vm, struct pvrsgx_pb *pb)
+int pvrsgx_pb_map(struct pvrsgx_vm *vm, struct pvrsgx_pb *pb)
 {
 	struct pvrsgx_device *sdev = vm->sdev;
 	int err = 0, i;
@@ -281,7 +285,7 @@ int pvrsgx_render_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *ct
 		return -ENOMEM;
 	ctx->render = r;
 
-	r->pb = dev_pb_get(sdev, req_pages);
+	r->pb = pvrsgx_pb_get(sdev, req_pages);
 	if (IS_ERR(r->pb)) {
 		err = PTR_ERR(r->pb);
 		r->pb = NULL;

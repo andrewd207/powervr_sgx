@@ -46,6 +46,7 @@
 #include "pvrsgx_kobj.h"
 #include "pvrsgx_mmu.h"
 #include "pvrsgx_trace.h"
+#include "pvrsgx_ta.h"
 #include "pvrsgx_validate.h"
 #include "pvrsgx_vm.h"
 
@@ -249,25 +250,15 @@ static void probe_xfer_regs_handover(struct pvrsgx_device *sdev, u32 base)
 	drm_warn(&sdev->base,
 		 "probe: hand-over 0x0700 0x%08x 0x0710 0x%08x 0x0724 0x%08x 0x072c 0x%08x: 0x0600 0x%08x 0x0604 0x%08x 0x064c 0x%08x 0x0660 0x%08x\n",
 		 head, prev, c724, c72c, base, head, prev << 16, start);
-	sgx_wr(sdev, 0x0600, base);
-	sgx_wr(sdev, 0x0604, head);
-	sgx_wr(sdev, 0x064c, prev << 16);
-	sgx_wr(sdev, 0x0660, start);
-	sgx_wr(sdev, 0x0664, 5);
-	sgx_wr(sdev, 0x0680, 1);
+	pvrsgx_ta_handover(sdev, base);
 }
 
 static void probe_xfer_regs_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask)
 {
-	u32 clr = reg == SGX_CR_EVENT_STATUS2 ? SGX_CR_EVENT_HOST_CLEAR2 : SGX_CR_EVENT_HOST_CLEAR;
-	u32 st;
-	int err;
+	u32 st = pvrsgx_ta_wait(sdev, reg, mask);
 
-	err = read_poll_timeout_atomic(sgx_rd, st, (st & mask) == mask, 1, 10000, false,
-				       sdev, reg);
 	drm_warn(&sdev->base, "probe: wait 0x%04x & 0x%08x: 0x%08x%s\n", reg, mask, st,
-		 err ? " (timed out)" : "");
-	sgx_wr(sdev, clr, st & mask);
+		 (st & mask) == mask ? "" : " (timed out)");
 }
 
 static void probe_xfer_regs_write(struct pvrsgx_device *sdev, u32 job_pd)
@@ -684,9 +675,10 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 		}
 		if (sdev->family->core == 544) {
 			/*
-			 * The kernel's own set-up first, for a 3D-only render only;
-			 * probe_xfer_regs still overrides it.
+			 * The TA's pass first, then the kernel's own 3D set-up;
+			 * probe_xfer_regs still overrides both.
 			 */
+			pvrsgx_ta_setup(job);
 			pvrsgx_transfer_sgx544_setup(job);
 			probe_xfer_regs_write(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
 		}
@@ -938,6 +930,7 @@ static void free_job_work(struct work_struct *work)
 
 	pvrsgx_prime_put(job);
 	pvrsgx_render_job_fini(job);
+	pvrsgx_ta_job_fini(job);
 	context_put(job->ctx);
 	kfree(job);
 }

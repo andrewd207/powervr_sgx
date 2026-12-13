@@ -599,6 +599,10 @@ static void test_sgx544_ta(void)
 		.base.name = DRM_POWERVR_SGX_EXT_SGX544_TA,
 		.vdm_addr = 0x3e100000,
 	};
+	struct drm_powervr_sgx_ext_sgx544_transfer_regions r = {
+		.base.name = DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS,
+		.region_headers_addr = 0x3e200000,
+	};
 	struct drm_powervr_sgx_cmd_transfer t = {
 		.head.size = sizeof(t),
 		.head.extensions = UPTR(&e),
@@ -609,7 +613,11 @@ static void test_sgx544_ta(void)
 		.last_tile_y = 3,
 	};
 
+	e.base.next = UPTR(&r);
 	EXPECT_EQ(submit_transfer(c, &t), 0, "a transfer with a TA on the SGX544");
+	e.base.next = 0;
+	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "a TA with no region array to mark");
+	e.base.next = UPTR(&r);
 	EXPECT_EQ(submit_transfer(core545, &t), -EOPNOTSUPP, "the SGX545 refuses it");
 	EXPECT_EQ(submit_transfer(&pvrsgx_cmd_core_sgx530, &t), -EOPNOTSUPP, "the SGX530 refuses it");
 	e.vdm_addr = 0;

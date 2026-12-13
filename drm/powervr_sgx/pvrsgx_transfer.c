@@ -254,19 +254,24 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
  * of, which faulted it at GPU address 0.
  *
  * Bank 0 holds the single-core layout, so these go at their offsets with no
- * core bank. What each one does is not known beyond the walk enable and the
- * deallocate; the rest are the stock render's, carried over as they were.
+ * core bank. What each one does is not known beyond the walk enable, the
+ * deallocate and the region array; the rest are the stock render's, carried
+ * over as they were.
  *
- * Not here: MASTER_CORE, which the power-up leaves at both cores and the
- * porting notes ask it to stay at ("the single-core mode (0) isn't a
- * configuration the PBE finishes in"); the region headers and array (0x0408,
- * 0x050c, 0x0510), which the transfer command carries no address for yet; and
- * the TA's registers and the free-list hand-over. Those are step 4.
+ * Not here: MASTER_CORE (0x4000) and the TA's free-list hand-over (0x10200),
+ * neither of which a 3D-only render needs (sgx544-a31.md, "Driver integration
+ * plan" step 4a). The copy needs MASTER_CORE at its reset value of both cores
+ * to split its tiles ("the single-core mode (0) isn't a configuration the PBE
+ * finishes in"), so writing it here would break the copy. The TA's own
+ * registers come with a real TA pass, step 4b.
  */
 #define SGX544_XFER_WALK_CTL			0x051c	/* the 3D's walk enable */
 #define   SGX544_XFER_WALK_ON			0xcc
 #define SGX544_XFER_DEALLOC_3D			0x063c	/* the 3D's deallocate */
 #define   SGX544_XFER_DEALLOC_DONE		3
+#define SGX544_CR_ISP_RGN_BASE			0x0408	/* the region headers */
+#define SGX544_CR_RGN_ARRAY			0x050c	/* the region array */
+#define SGX544_CR_RGN_WALK			0x0510	/* the region array the core walks */
 #define SGX544_XFER_REG_048C			0x048c
 #define SGX544_XFER_REG_0490			0x0490
 #define SGX544_XFER_REG_04CC			0x04cc
@@ -284,9 +289,16 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 {
 	struct pvrsgx_device *sdev = job->ctx->sdev;
+	u32 rgn;
 
 	if (!pvrsgx_transfer_sgx544_render(job))
 		return;
+	/* The region headers and the array the core walks, all at the headers. */
+	rgn = (u32)job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
+
+	sgx_wr(sdev, SGX544_CR_ISP_RGN_BASE, rgn);
+	sgx_wr(sdev, SGX544_CR_RGN_ARRAY, rgn);
+	sgx_wr(sdev, SGX544_CR_RGN_WALK, rgn);
 	sgx_wr(sdev, SGX544_XFER_WALK_CTL, SGX544_XFER_WALK_ON);
 	sgx_wr(sdev, SGX544_XFER_DEALLOC_3D, SGX544_XFER_DEALLOC_DONE);
 	sgx_wr(sdev, SGX544_XFER_REG_048C, SGX544_XFER_STOCK_ONE);

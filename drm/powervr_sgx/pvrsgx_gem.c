@@ -7,6 +7,7 @@
 
 #include <linux/dma-buf.h>
 #include <linux/pagemap.h>
+#include <linux/scatterlist.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 
@@ -17,6 +18,25 @@
 
 /* The GPU has 32-bit physical addresses and a 4 GiB address space. */
 #define PVRSGX_BO_MAX_SIZE	SZ_1G
+
+/*
+ * Clear an object's pages before a client gets it.
+ *
+ * A code object's contents arrive only through UPLOAD_CODE, one range at a
+ * time (pvrsgx_validate.c), and it cannot be mmap'd, so a client has no way to
+ * write the rest of it: every byte past the ranges it uploaded is whatever the
+ * pages held from the object that had them before. A job whose program or task
+ * reaches past what the client wrote then reads that (sgx544-a31.md, "Stale
+ * state across jobs"). shmem zeroes its pages too; this is the clear the driver
+ * owns, next to the allocation that made them.
+ */
+static void pvrsgx_bo_zero(struct sg_table *sgt)
+{
+	struct sg_page_iter piter;
+
+	for_each_sg_page(sgt->sgl, &piter, sgt->orig_nents, 0)
+		memset(page_address(sg_page_iter_page(&piter)), 0, PAGE_SIZE);
+}
 
 /* A code object's contents are validated: no other way to reach them. */
 static struct dma_buf *pvrsgx_gem_export(struct drm_gem_object *obj, int flags)
@@ -119,6 +139,8 @@ int pvrsgx_ioctl_create_bo(struct drm_device *drm, void *data, struct drm_file *
 			drm_gem_object_put(&shmem->base);
 			return PTR_ERR(sgt);
 		}
+		/* The pages exist now: clear them before any job can read them. */
+		pvrsgx_bo_zero(sgt);
 	}
 
 	err = drm_gem_handle_create(file, &shmem->base, &args->handle);

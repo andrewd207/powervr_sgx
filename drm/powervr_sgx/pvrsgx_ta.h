@@ -53,19 +53,14 @@ void pvrsgx_ta_job_fini(struct pvrsgx_job *job);
 #define SGX544_TA_PAGE_HIGH_MASK	GENMASK(31, 16)
 #define SGX544_TA_PAGE_HIGH_BIT		16
 #define SGX544_TA_PAGE_SHIFT		16	/* a page number's shift in those */
-/* The second page number of "pages taken" keeps the 11 bits its high half had. */
 #define SGX544_TA_TAKEN_LOW_SHIFT	16	/* the high half of the pages taken, unshifted */
-#define SGX544_TA_TAKEN_FIELD_BITS	11
 
 /*
- * 0x0248's two sides: pixels minus one, the width at b0, the height at b8 (the
- * working render's 64x64 target reads 0x3f03f). The width's field's end is not
- * known, so it is ORed in, not filled.
+ * 0x0248's two sides: pixels minus one, the width at b0 up and the height above.
+ * Where the width's field ends is not known, so it is ORed in, not filled.
  */
 #define SGX544_TA_SCREEN_WIDTH_SHIFT	0	/* pixels minus one */
-#define SGX544_TA_SCREEN_HEIGHT_SHIFT	8
-/* The 3D command's te_screen (pvrsgx_render.c): the last tile's x at b0-11, y above it. */
-#define SGX544_TA_TE_SCREEN_Y_SHIFT	12
+#define SGX544_TA_SCREEN_HEIGHT_SHIFT	12
 
 /* The TA's registers, its kick and waits, then the hand-over to the 3D. */
 /*

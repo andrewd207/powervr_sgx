@@ -356,16 +356,6 @@ static int ta_pass(struct pvrsgx_job *job)
 
 	ta->sent = true;
 
-	/*
-	 * The BIF on the job's directory before the TA's first write: the TA's
-	 * memory requests go through directory list 0, which the reset leaves on
-	 * the idle directory, while its PB, free list, state page and tail
-	 * pointers are mapped in the job's VM. The job's own BIF invalidate rides
-	 * its CCB command, which the microkernel takes only after this pass, so
-	 * the directory and the cache invalidation have to happen here.
-	 */
-	pvrsgx_bif_dir_list0(sdev, pd);
-
 	/* The DPM's free list, as new: the PB's own range and thresholds. */
 	ta_wr(sdev, SGX544_TA_DPM_FREE_LIST, kobj_va(ta->pb->freelist));
 	ta_wr(sdev, SGX544_TA_DPM_FREE_RANGE, ta->last << SGX544_TA_PAGE_SHIFT | ta->first);

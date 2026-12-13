@@ -166,22 +166,20 @@ module_param(probe_unmap_size, uint, 0444);
 MODULE_PARM_DESC(probe_unmap_size, "Bring-up (SGX530): bytes to unmap at probe_unmap_va (default 0, off)");
 
 /*
- * Bring-up, SGX544 (default off): directory list 0 = the transfer's VM while
- * it runs, for 0x0bb4 = 0, under which the 3D side's requests go through
- * list 0 and not BIF_BANK0's index (sgx544-a31.md, "End of tile",
- * thirteenth and fourteenth rounds). Back to the idle directory when no job
- * is left; a reset writes that too. Writable between jobs.
+ * SGX544: directory list 0 -- the list TA, 3D and host requests go through, under
+ * 0x0bb4 = 0, which routes them here and not through BIF_BANK0's index
+ * (sgx544-a31.md, "End of tile", thirteenth and fourteenth rounds) -- holds the
+ * running job's VM. pvrsgx_run_job() puts it there before every job's first
+ * register write or kick, copies and renders alike; the idle directory goes back
+ * when no job is left, and a reset writes that too.
  */
-static bool probe_list0_client;
-module_param(probe_list0_client, bool, 0644);
-MODULE_PARM_DESC(probe_list0_client, "Bring-up (SGX544): directory list 0 = the transfer's VM while it runs (default off)");
-static bool probe_list0_live;
+static bool dir_list0_live;
 /*
- * Set while run_job has written list 0 for a transfer that isn't on the active list
- * yet (probe_xfer_regs may run a whole TA pass there): the done path then leaves list 0
- * alone, so a job retiring meanwhile can't put the idle directory back under it.
+ * Set while run_job has list 0 on a job that isn't on the active list yet (its TA
+ * pass and register writes run there): the done path then leaves list 0 alone, so
+ * a job retiring meanwhile can't put the idle directory back under it.
  */
-static bool probe_list0_hold;
+static bool dir_list0_hold;
 
 /*
  * Bring-up, SGX544 (default 0, off): while a transfer runs, directory list n
@@ -198,8 +196,8 @@ static unsigned int probe_list_3d_live;
 
 /*
  * Bring-up, SGX544 (default none): reg,value pairs (up to 128) written just
- * before each transfer is sent, after probe_list0_client, to replay a stock
- * transfer's registers. Writable between jobs. The microkernel's own writes
+ * before each transfer is sent, after the directory list 0 set-up, to replay a
+ * stock transfer's registers. Writable between jobs. The microkernel's own writes
  * to a register (the transfer command's) come after and win.
  *
  * Two pseudo-registers wait, for a load sequence (the DPM's free-list and
@@ -286,7 +284,7 @@ static void probe_xfer_regs_write(struct pvrsgx_device *sdev, u32 job_pd)
 			if (!probe_xfer_regs_wait(sdev, SGX_CR_EVENT_STATUS2, PROBE_HANDOVER_DONE))
 				break;
 		} else if (reg == PROBE_LIST0) {
-			pvrsgx_probe_list0(sdev, job_pd);
+			pvrsgx_bif_dir_list0(sdev, job_pd);
 			drm_warn(&sdev->base, "probe: directory list 0 = 0x%08x (the job's VM), invalidated\n",
 				 job_pd);
 		} else if ((reg & ~0xffffu) == PROBE_LOG && !(reg & 3))
@@ -512,10 +510,10 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 	}
 	more = !list_empty(&sdev->active);
 	spin_unlock_irqrestore(&sdev->fence_lock, flags);
-	if (!more && READ_ONCE(probe_list0_live) && !READ_ONCE(probe_list0_hold) &&
+	if (!more && READ_ONCE(dir_list0_live) && !READ_ONCE(dir_list0_hold) &&
 	    READ_ONCE(sdev->powered)) {
-		pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
-		WRITE_ONCE(probe_list0_live, false);
+		pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
+		WRITE_ONCE(dir_list0_live, false);
 	}
 	if (!more && READ_ONCE(probe_list_3d_live) && READ_ONCE(sdev->powered)) {
 		pvrsgx_probe_list3d(sdev, READ_ONCE(probe_list_3d_live), 0, true);
@@ -654,6 +652,18 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	WRITE_ONCE(job->ctx->vm->ran_gen, sdev->fw_gen + 1);
 	/* Invalidate the caches before any job, so no stale state from a previous job is read. */
 	pvrsgx_cache_invalidate(sdev);
+	/*
+	 * Directory list 0 on the job's VM before any register write or kick, and with
+	 * the directory cache invalidated as pvrsgx_bif_dir_list0() does: the job's own
+	 * BIF invalidate rides its CCB command, which the microkernel takes only once
+	 * the job has run. Every job on this core needs it -- a copy's 3D side and a
+	 * render's TA pass read and write through list 0 (sgx544-a31.md, "End of tile").
+	 */
+	if (sdev->family->core == 544) {
+		WRITE_ONCE(dir_list0_hold, true);
+		pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+		WRITE_ONCE(dir_list0_live, true);
+	}
 	if (job->type == DRM_POWERVR_SGX_JOB_TYPE_RENDER) {
 		mutex_lock(&sdev->kobj_lock);
 		sdev->renders_submitted++;
@@ -675,11 +685,6 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 		sdev->transfers_submitted++;
 		mutex_unlock(&sdev->kobj_lock);
 		sgx530_use_reset(sdev);
-		if (READ_ONCE(probe_list0_client) && sdev->family->core == 544) {
-			WRITE_ONCE(probe_list0_hold, true);
-			pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
-			WRITE_ONCE(probe_list0_live, true);
-		}
 		if ((READ_ONCE(probe_list_3d) & 0xf) && sdev->family->core == 544) {
 			u32 l3 = READ_ONCE(probe_list_3d);
 
@@ -713,7 +718,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 				list_add_tail(&job->node, &sdev->active);
 				spin_unlock_irqrestore(&sdev->fence_lock, flags);
 				drm_sched_fault(&sdev->sched);
-				WRITE_ONCE(probe_list0_hold, false);
+				WRITE_ONCE(dir_list0_hold, false);
 				drm_dev_exit(idx);
 				return fence;
 			}
@@ -721,9 +726,9 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 			probe_xfer_regs_write(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
 		}
 		/* Again after the register writes: a retiring job may have put idle back. */
-		if (READ_ONCE(probe_list0_hold)) {
-			pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
-			WRITE_ONCE(probe_list0_live, true);
+		if (READ_ONCE(dir_list0_hold)) {
+			pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+			WRITE_ONCE(dir_list0_live, true);
 		}
 		pvrsgx_transfer_job_build(job, data);
 		err = pvrsgx_ccb_send(sdev, PVRSGX_KCMD_TRANSFER, data, &job->ccb_seq);
@@ -750,7 +755,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	list_add_tail(&job->node, &sdev->active);
 	spin_unlock_irqrestore(&sdev->fence_lock, flags);
-	WRITE_ONCE(probe_list0_hold, false);
+	WRITE_ONCE(dir_list0_hold, false);
 	if (err) {
 		/*
 		 * Part of the render is on the GPU and the rest never will be: it
@@ -768,7 +773,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	return fence;
 
 fail_exit:
-	WRITE_ONCE(probe_list0_hold, false);
+	WRITE_ONCE(dir_list0_hold, false);
 	drm_dev_exit(idx);
 fail:
 	cookie = dma_fence_begin_signalling();
@@ -873,9 +878,9 @@ fail:
 		wedged = true;
 	}
 	/* The restart's reset writes the idle directory to list 0 on its own; make sure. */
-	if (!wedged && READ_ONCE(probe_list0_live)) {
-		pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
-		WRITE_ONCE(probe_list0_live, false);
+	if (!wedged && READ_ONCE(dir_list0_live)) {
+		pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
+		WRITE_ONCE(dir_list0_live, false);
 	}
 	WRITE_ONCE(probe_list_3d_live, 0);
 	dma_fence_end_signalling(cookie);

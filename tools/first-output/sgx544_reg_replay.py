@@ -12,8 +12,8 @@ lines are skipped. Offsets are bank 0's (0x0000-0x0fff); with --bank, only
 that bank's offsets (0x4000, 0x8000, 0xc000) are read and compared, and the
 echo lines write them back through that bank.
 
-Left out of every list: the BIF (0x0c00-0x0cff, 0x0bb4: probe_list0_client
-and probe_stock_init set them), the event and status registers, the code
+Left out of every list: the BIF (0x0c00-0x0cff, 0x0bb4: the driver's directory
+list 0 and probe_stock_init set them), the event and status registers, the code
 bases, the counters, and the registers the transfer command programs (the
 microkernel's writes come after probe_xfer_regs and win). Values that look
 like device addresses (at least 0x02000000 and page-aligned, or at least

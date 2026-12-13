@@ -158,7 +158,8 @@
  *              value and how many of the 4096 equal it; --probe-dump lists every value
  *              (examples in drm/tests/usse-probe/). --tex may go with it: the clear stays
  *              the sampled copy whose pixel task probes splice into; --pe3 and --pe-raw are its
- *              end-of-tile tasks and may go with it too
+ *              end-of-tile tasks and may go with it too. --copy's transfer runs its pixel
+ *              program on every pixel; the probe replaces it, its DOUTU taking the probe's task
  *   --pe-raw=w,...   (SGX544, to test) --pe3 with this pixel-event program instead (hex words,
  *              data then code, the transfer's 3 rows; A, B or C for that task's DOUTU word 0)
  *   --pix[=n]  (SGX544, to test) the clear's pixel task writes its colour to o0 (limm o0) for the
@@ -2809,9 +2810,10 @@ static uint32_t tex_texel(uint32_t x, uint32_t y)
 }
 
 /*
- * Next to the probe's code: the task its DS0 program was put at, 0x180 (the pixel program's
- * own slot, the copy shader's at 0x100), and the 3D's state update's task, read at its DOUTU
- * word: --probe's geometry-less render runs that task, whatever X.copy_use holds.
+ * Next to the probe's code: the task the pixel PDS's DS0 program was put at, 0x180 (the pixel
+ * program's own slot, the copy shader's at 0x100), the 3D's state update's task (the
+ * geometry-less render's), and with --copy the transfer's PDS program, whose DOUTU word 0
+ * names the task the copy's every pixel runs: each says whether it is the probe's.
  */
 static void probe_check(void)
 {
@@ -2823,6 +2825,10 @@ static void probe_check(void)
 	       "state update at 0x%08x (DOUTU %08x, %s)\n", probec.va, use, ds0,
 	       ds0 == sgxtex_doutu(probec.va, 0) ? "the probe's" : "NOT the probe's",
 	       ta_state_use, ta_state_use ? *(uint32_t *)ta_use.cpu : 0, task);
+	if (copy_mode)	/* --copy: the transfer's PDS program, whose DOUTU takes the task */
+		printf("--probe: the copy's program at 0x%08x (DOUTU %08x, %s)\n", X.pds_primary,
+		       *(uint32_t *)pdsp.cpu, *(uint32_t *)pdsp.cpu == sgxtex_doutu(probec.va, 0) ?
+		       "the probe's" : "NOT the probe's");
 }
 
 /* --tex, --copy: which channel order the destination holds, against the source texel */
@@ -3325,8 +3331,6 @@ int main(int argc, char **argv)
 	if ((cand & CAND_rows3_flag) && !event_simple)
 		die("-b rows3 is for the one-DOUTU pixel-event program (-V)", EINVAL);
 	programs();
-	if (probe_file)
-		probe_check();
 	if (cand) {
 		uint32_t off = (X.bg & 0xfffffu) >> 4;
 
@@ -3376,8 +3380,8 @@ int main(int argc, char **argv)
 		ta_3d = 1;	/* the render --probe's report is about, r3d=1 or not; --tex keeps it, the
 				   * clear whose pixel task probes splice into */
 	/* --pe3 and --pe-raw are the pixel-event (end-of-tile) tasks, apart from the pixel task */
-	if (probe_file && (copy_mode || rgn_mode || pix_mode >= 0 || clear_user))
-		die("--probe takes the render's own pixel task: not with --copy, --rgn, --pix or -S", EINVAL);
+	if (probe_file && (rgn_mode || pix_mode >= 0 || clear_user))
+		die("--probe takes the render's own pixel task: not with --rgn, --pix or -S", EINVAL);
 	if (probe_file && tex_mode && !ta_3d)
 		die("--probe with --tex takes the 3D-only render: --ta r3d=1", EINVAL);
 	if (pe3)		/* the tasks' report areas: A, B, C a page each */
@@ -3395,6 +3399,8 @@ int main(int argc, char **argv)
 			return 2;
 		probe_upload(probe_build());
 	}
+	if (probe_file)
+		probe_check();
 	tw = bo(DRM_POWERVR_SGX_HEAP_TEXTURE, 64 * 64 * 4);
 	lin = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 64 * 64 * 4);
 	mip = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 32 * 32 * 4);

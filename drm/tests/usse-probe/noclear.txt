@@ -1,0 +1,19 @@
+# The probe runs on the copy's every pixel: one store of a constant into pa0, the colour the
+# output step `or o0, pa0, #0` gives the PBE. Every word is one run on the tablet before:
+# a limm (sgxtex_usse2_limm's words), a st.a.d [moe] and a wdf (the clear of stores').
+#
+#   r0 = 0x02020000   code base 10's window (the kernel's USSE pixel heap), the
+#                     PA0 candidates' page (§3.3 of sgx544-a31.md) at its device address
+#   r1 = 0x00a5e5bf   the constant
+#   st.a.d r0, #0, r1 [moe]
+#   wdf
+#
+# No clear: the copy has to fill every pixel from the probe's store, so the source is not
+# read. 0x00a5e5bf in all 4096 if the probe runs.
+#
+#   powervr_sgx_blit --copy --probe drm/tests/usse-probe/noclear.txt
+#   probe: 0x00a5e5bf (4096/4096)
+00020000 fc200000
+0025e5bf fc2000c0
+80000001 f0220000
+00000000 f9200000

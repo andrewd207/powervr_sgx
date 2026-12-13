@@ -4,7 +4,7 @@
 # st.a.d r0, #0, r1 [moe] (u2_st in sgxtex: the clear of stores), wdf (u2_wdf; its fence
 # returns), and a nop [end] (u2_endword) that ends the task if it is ever reached.
 #
-#   r0 = 0x1003f03f   the source texture's first texel (--tex w2=...), address << 6 | 3 << 26
+#   r0 = 0x1003f03f   the --tex source's texel 0 (--tex w2=...), address << 6 | 3 << 26
 #   r1 = 0xcafef00d   the store's data
 #   st.a.d r0, #0, r1 [moe]
 #   wdf

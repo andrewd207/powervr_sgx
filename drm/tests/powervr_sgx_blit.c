@@ -157,7 +157,8 @@
  *              first. The probe leaves its result in pa0. After the render, pixel (0,0)'s
  *              value and how many of the 4096 equal it; --probe-dump lists every value
  *              (examples in drm/tests/usse-probe/). --tex may go with it: the clear stays
- *              the sampled copy whose pixel task probes splice into
+ *              the sampled copy whose pixel task probes splice into; --pe3 and --pe-raw are its
+ *              end-of-tile tasks and may go with it too
  *   --pe-raw=w,...   (SGX544, to test) --pe3 with this pixel-event program instead (hex words,
  *              data then code, the transfer's 3 rows; A, B or C for that task's DOUTU word 0)
  *   --pix[=n]  (SGX544, to test) the clear's pixel task writes its colour to o0 (limm o0) for the
@@ -3327,8 +3328,9 @@ int main(int argc, char **argv)
 	if (probe_file && ta_mode)
 		ta_3d = 1;	/* the render --probe's report is about, r3d=1 or not; --tex keeps it, the
 				   * clear whose pixel task probes splice into */
-	if (probe_file && (copy_mode || pe3 || rgn_mode || pix_mode >= 0 || clear_user))
-		die("--probe takes the render's own pixel task: not with --copy, --pe3, --rgn, --pix or -S", EINVAL);
+	/* --pe3 and --pe-raw are the pixel-event (end-of-tile) tasks, apart from the pixel task */
+	if (probe_file && (copy_mode || rgn_mode || pix_mode >= 0 || clear_user))
+		die("--probe takes the render's own pixel task: not with --copy, --rgn, --pix or -S", EINVAL);
 	if (probe_file && tex_mode && !ta_3d)
 		die("--probe with --tex takes the 3D-only render: --ta r3d=1", EINVAL);
 	if (pe3)		/* the tasks' report areas: A, B, C a page each */

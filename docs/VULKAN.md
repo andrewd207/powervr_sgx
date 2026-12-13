@@ -57,7 +57,7 @@ plus the features a working Vulkan application needs in practice.
 | Depth/stencil formats | `D16_UNORM`, `X8_D24_UNORM_PACK32`, `D32_SFLOAT`, `S8_UINT`, `D24_UNORM_S8_UINT`, `D32_SFLOAT_S8_UINT` | **unknown** | one combined Z24_UNORM_S8_UINT resource; the ZLS buffer's layout is unknown, and 16-bit depth, stencil and mixed attachment sizes are not covered (H9) | `sgx_screen.c:274-277`; `GL3.md:328-338` |
 | Vertex-buffer formats | every format supports `VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT` | **emulate** | the CPU gather swizzles and converts every vertex format before the draw | `GL3.md:258` |
 | Compressed textures | one of BC, ETC2 or ASTC LDR | **emulate** | this core's compressed formats are PVRTC and ETC, not ETC2, ASTC or BC. Decode on the CPU to RGBA8 before upload, as st already does for RGTC | `TEX.md:1285`; `GL3.md:391` |
-| `maxColorAttachments` | ≥ 8 (the brief's 4 is the GL floor) | **unknown** | one output per pixel is all that is known. MRT is a 3D pass per target at best, and on the SGX545 a second PBE emit hangs the GPU | `GL3.md:372-381`; `sgx544-a31.md:2233` |
+| `maxColorAttachments` | ≥ 4 | **unknown** | one output per pixel is all that is known. MRT is a 3D pass per target at best, and on the SGX545 a second PBE emit hangs the GPU | `GL3.md:372-381`; `sgx544-a31.md:2233` |
 | `maxImageDimension2D` | ≥ 4096 | **unknown** | the SGX545's is 2048 and the kernel's render-target query caps it further; this core's is not measured | `sgx_core.c:20`; `sgx544-a31-plan.md:535` |
 | `maxPerStageDescriptorSamplers` | ≥ 16 | **unknown** | 16 texture units on the SGX545, 8 on the SGX530; this core's SA space is not measured | `sgx_core.c:24`; `sgx530.md:246` |
 | `maxPerStageDescriptorSampledImages` | ≥ 16 | **unknown** | the same register space serves both; one measurement settles both | `sgx_core.c:24` |
@@ -143,11 +143,11 @@ What it needs, and whether the kernel uAPI has it today:
 | Shader and task code into the GPU | yes: `UPLOAD_CODE` (`sgx544-a31.md:3580-3584`) |
 | Submit a job and get a fence | yes: `SUBMIT_JOBS` with syncobjs, binary and timeline, one out-fence per job (`UAPI.md:290-330`) |
 | A transfer (upload, blit, resolve) | yes: `JOB_TYPE_TRANSFER`, and on this core the SGX544 transfer extension with its region array (`sgx544-a31.md:3601-3612`) |
-| A TA pass with real geometry | **not yet.** Step 4b of the integration plan: a kernel-owned TA context, the free-list hand-over, and a client-supplied VDM stream address. Needed once real geometry is drawn (`sgx544-a31.md:3614-3655`) |
+| A TA pass with real geometry | **partly.** Step 4b is done: the kernel runs the TA pass (kernel-owned PB, free list, state page and tail pointers, the free-list hand-over to the 3D, a client-supplied VDM stream through `DRM_POWERVR_SGX_EXT_SGX544_TA`), and a TA → 3D render passes on the tablet. That render still uses client-built per-tile streams; the TA writing its own streams into the PB, and the kernel owning the region array, come with real geometry (`sgx544-a31.md`, step 4b) |
 | Coherence around a job | yes: `cache_ranges`, and the SLC/PDS/DCU/TCU invalidate before every kick (`UAPI.md:304`; `sgx544-a31.md:3746-3760`) |
 | A compute queue | no, and not addable without a hardware fact |
 
-So `vkcube` is reachable **after** the TA pass lands, and not before. Before that the
+So `vkcube` needs the TA to write its own streams from real geometry, and a shader compiler. Today the
 only thing this core draws is a transfer over a background object, which is a clear and a
 blit. The honest first milestone on this core today is therefore the one the bring-up
 plan already sets: a clear in memory, then one flat triangle

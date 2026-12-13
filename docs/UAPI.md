@@ -420,6 +420,9 @@ from the start of the struct. One column per core: an address must be below
 | `ext_sgx544_transfer_regions` (32 B, id 6, sgx544) | 0x00 | head | |  |  |  |
 | | 0x10 | `flags` | u32 | - | - | mask `0x00000000` |
 | | 0x18 | `region_headers_addr` | u64 | - | - | address, align 16, 12 per tile of the tile range mapped |
+| `ext_sgx544_ta` (32 B, id 7, sgx544) | 0x00 | head | |  |  |  |
+| | 0x10 | `flags` | u32 | - | - | mask `0x00000000` |
+| | 0x18 | `vdm_addr` | u64 | - | - | address, align 16, 4096 mapped |
 
 | core | va_bits | pds_row_bytes | max_samples | commands offered |
 |---|---|---|---|---|

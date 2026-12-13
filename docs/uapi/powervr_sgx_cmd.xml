@@ -181,4 +181,17 @@ Rules (rev3-commands.md section 3):
            doc="Region headers the 3D walks, 12 bytes per tile of the tile range"/>
   </extension>
 
+  <!-- SGX544 TA pass: the transfer runs a TA before its 3D. The kernel owns
+       the TA's parameter buffer, free list, DPM state page, region headers and
+       tail pointers, sized from the tile range; the client supplies only the
+       VDM control stream the TA fetches. Its presence is the signal, as
+       SGX544_TRANSFER_REGIONS's is: without it the transfer is a 3D-only render
+       with no TA, exactly as before. -->
+  <extension name="SGX544_TA" id="7" command="transfer" cores="sgx544">
+    <field name="flags" type="u32" check="mask" mask="0x00000000"
+           doc="Reserved; this field must be zero"/>
+    <field name="vdm_addr" type="u64" check="addr" align="16" extent="4096"
+           doc="VDM control stream the TA fetches, 8-word entries ending in 0xc0000000"/>
+  </extension>
+
 </powervr_sgx_cmd>

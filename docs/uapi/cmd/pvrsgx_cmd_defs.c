@@ -65,6 +65,10 @@ static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_transfer_regions) == 32);
 static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_transfer_regions) % 8 == 0);
 static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_transfer_regions, flags) == 16);
 static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_transfer_regions, region_headers_addr) == 24);
+static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_ta) == 32);
+static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_ta) % 8 == 0);
+static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_ta, flags) == 16);
+static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_ta, vdm_addr) == 24);
 
 const u8 pvrsgx_cmd_ext_owner[64] = {
 	[DRM_POWERVR_SGX_EXT_SGX545_RENDER] = 1 + PVRSGX_CMD_RENDER,
@@ -73,6 +77,7 @@ const u8 pvrsgx_cmd_ext_owner[64] = {
 	[DRM_POWERVR_SGX_EXT_VIS_RESULTS] = 1 + PVRSGX_CMD_RENDER,
 	[DRM_POWERVR_SGX_EXT_SGX530_ZLS] = 1 + PVRSGX_CMD_TRANSFER,
 	[DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS] = 1 + PVRSGX_CMD_TRANSFER,
+	[DRM_POWERVR_SGX_EXT_SGX544_TA] = 1 + PVRSGX_CMD_TRANSFER,
 };
 
 static const struct pvrsgx_cmd_field sgx545_render_fields[] = {
@@ -837,6 +842,32 @@ static const struct pvrsgx_cmd_field sgx544_sgx544_transfer_regions_fields[] = {
 	},
 };
 
+static const struct pvrsgx_cmd_field sgx544_sgx544_ta_fields[] = {
+	{
+		.name = "flags",
+		.offset = offsetof(struct pvrsgx_cmd_transfer_all, sgx544_ta.flags),
+		.size = 4,
+		.check = PVRSGX_CMD_CHECK_MASK,
+		.mask = 0x00000000,
+	},
+	{
+		.name = "vdm_addr",
+		.offset = offsetof(struct pvrsgx_cmd_transfer_all, sgx544_ta.vdm_addr),
+		.size = 8,
+		.check = PVRSGX_CMD_CHECK_ADDR,
+		.heap = PVRSGX_CMD_HEAP_CLIENT,
+		.align = 16,
+		.extent = PVRSGX_CMD_EXTENT_BYTES,
+		.extent_bytes = 4096,
+	},
+	{
+		.name = "_padding_14",
+		.offset = offsetof(struct pvrsgx_cmd_transfer_all, sgx544_ta._padding_14),
+		.size = 4,
+		.check = PVRSGX_CMD_CHECK_ZERO,
+	},
+};
+
 static const struct pvrsgx_cmd_ext_def sgx544_transfer_exts[] = {
 	{
 		.id = DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS,
@@ -844,6 +875,13 @@ static const struct pvrsgx_cmd_ext_def sgx544_transfer_exts[] = {
 		.offset = offsetof(struct pvrsgx_cmd_transfer_all, sgx544_transfer_regions),
 		.fields = sgx544_sgx544_transfer_regions_fields,
 		.nr_fields = ARRAY_SIZE(sgx544_sgx544_transfer_regions_fields),
+	},
+	{
+		.id = DRM_POWERVR_SGX_EXT_SGX544_TA,
+		.size = sizeof(struct drm_powervr_sgx_ext_sgx544_ta),
+		.offset = offsetof(struct pvrsgx_cmd_transfer_all, sgx544_ta),
+		.fields = sgx544_sgx544_ta_fields,
+		.nr_fields = ARRAY_SIZE(sgx544_sgx544_ta_fields),
 	},
 };
 

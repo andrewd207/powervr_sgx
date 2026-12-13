@@ -846,6 +846,9 @@ struct drm_powervr_sgx_ext {
 /* &struct drm_powervr_sgx_ext_sgx544_transfer_regions, for sgx544 */
 #define DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS 6
 
+/* &struct drm_powervr_sgx_ext_sgx544_ta, for sgx544 */
+#define DRM_POWERVR_SGX_EXT_SGX544_TA 7
+
 /**
  * struct drm_powervr_sgx_cmd_render - A render command
  *
@@ -913,7 +916,8 @@ struct drm_powervr_sgx_cmd_ta_kick {
  *
  * Extensions: &struct drm_powervr_sgx_ext_sgx530_transfer,
  * &struct drm_powervr_sgx_ext_sgx530_zls,
- * &struct drm_powervr_sgx_ext_sgx544_transfer_regions.
+ * &struct drm_powervr_sgx_ext_sgx544_transfer_regions,
+ * &struct drm_powervr_sgx_ext_sgx544_ta.
  */
 struct drm_powervr_sgx_cmd_transfer {
 	/** @head: The common head. */
@@ -1071,6 +1075,29 @@ struct drm_powervr_sgx_ext_sgx544_transfer_regions {
 	 * of the tile range.
 	 */
 	__u64 region_headers_addr;
+};
+
+/**
+ * struct drm_powervr_sgx_ext_sgx544_ta - Extension %DRM_POWERVR_SGX_EXT_SGX544_TA
+ *
+ * For &struct drm_powervr_sgx_cmd_transfer, on sgx544.
+ * Absent, its fields read as zero.
+ */
+struct drm_powervr_sgx_ext_sgx544_ta {
+	/** @base: The common head. */
+	struct drm_powervr_sgx_ext base;
+
+	/** @flags: Reserved; this field must be zero. */
+	__u32 flags;
+
+	/** @_padding_14: Reserved. This field must be zero. */
+	__u32 _padding_14;
+
+	/**
+	 * @vdm_addr: VDM control stream the TA fetches, 8-word entries ending
+	 * in 0xc0000000.
+	 */
+	__u64 vdm_addr;
 };
 
 /* END commands */

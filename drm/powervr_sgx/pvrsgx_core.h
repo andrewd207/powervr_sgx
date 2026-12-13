@@ -325,9 +325,9 @@ struct pvrsgx_core_family {
 	u32 vdm_ctl;
 	/**
 	 * @pixel_event_cfg: The 3D's 0xa64, next to the pixel-event program's
-	 * address and rows: 1 on the SGX545. On the SGX530 its attribute size
-	 * (b13-21) is 128, room for the end-of-tile task's DMA'd PBE words
-	 * (docs/porting/cores/sgx530.md).
+	 * address and rows: 1 on the SGX545, 0x4000 on the SGX544. On the SGX530
+	 * its attribute size (b13-21) is 128, room for the end-of-tile task's
+	 * DMA'd PBE words (docs/porting/cores/sgx530.md).
 	 */
 	u32 pixel_event_cfg;
 	/** @cmds: What its client commands are checked against (pvrsgx_cmd_defs.c). */

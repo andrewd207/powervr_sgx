@@ -379,8 +379,11 @@ static const struct pvrsgx_core_family families[] = {
 		.heaps = &sgx544_heaps,
 		.mp = &sgx544mp,
 		.event_pds_guessed = true,
-		/* The SGX545's 0xa64, a lead (U: stage 6 finds it; probe_xfer=11,v varies it). */
-		.pixel_event_cfg = 1,
+		/*
+		 * The 3D's 0xa64: 0x4000, what a transfer of a 64x64 target
+		 * completes with on this core (docs/porting/cores/sgx544-a31.md).
+		 */
+		.pixel_event_cfg = 0x4000,
 		/* Transfers only: its TA and VDM are stage 7. */
 		.cmds = &pvrsgx_cmd_core_sgx544,
 		.init_regs = sgx544_init_regs,

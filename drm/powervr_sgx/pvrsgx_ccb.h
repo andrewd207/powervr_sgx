@@ -31,14 +31,24 @@ enum pvrsgx_kcmd {
 };
 
 /* Cache control: invalidates the microkernel runs before the command. */
-#define PVRSGX_CC_INVAL_BIF_PT	0x1
-#define PVRSGX_CC_INVAL_BIF_PD	0x2
-#define PVRSGX_CC_INVAL_BIF_SL	0x4
-#define PVRSGX_CC_INVAL_DATA	0x8
+#define PVRSGX_CC_INVAL_BIF_PT_SHIFT	0
+#define PVRSGX_CC_INVAL_BIF_PT_FLAG	BIT(PVRSGX_CC_INVAL_BIF_PT_SHIFT)
+#define PVRSGX_CC_INVAL_BIF_PD_SHIFT	1
+#define PVRSGX_CC_INVAL_BIF_PD_FLAG	BIT(PVRSGX_CC_INVAL_BIF_PD_SHIFT)
+#define PVRSGX_CC_INVAL_BIF_SL_SHIFT	2
+#define PVRSGX_CC_INVAL_BIF_SL_FLAG	BIT(PVRSGX_CC_INVAL_BIF_SL_SHIFT)
+#define PVRSGX_CC_INVAL_DATA_SHIFT	3
+#define PVRSGX_CC_INVAL_DATA_FLAG	BIT(PVRSGX_CC_INVAL_DATA_SHIFT)
 
 /* A kernel CCB command: entry, cache control, six data words. */
 #define PVRSGX_CCB_SLOTS	256
 #define PVRSGX_CCB_CMD_WORDS	8
+/*
+ * The kicker word: the host adds 1 to its low byte, and the microkernel sees
+ * a new kick when that count changes without passing 0.
+ */
+#define PVRSGX_CCB_KICKER_COUNT_SHIFT	0	/* the count's byte */
+#define PVRSGX_CCB_KICKER_COUNT_MASK	GENMASK(7, 0)
 
 int pvrsgx_ccb_send(struct pvrsgx_device *sdev, enum pvrsgx_kcmd type,
 		    const u32 data[6], u64 *seq);

@@ -158,8 +158,8 @@ struct pvrsgx_vm_free {
 static void vm_invalidate(struct pvrsgx_device *sdev, bool data)
 {
 	mutex_lock(&sdev->ccb_lock);
-	sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PT | PVRSGX_CC_INVAL_BIF_PD |
-				  (data ? PVRSGX_CC_INVAL_DATA : 0);
+	sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PT_FLAG | PVRSGX_CC_INVAL_BIF_PD_FLAG |
+				  (data ? PVRSGX_CC_INVAL_DATA_FLAG : 0);
 	mutex_unlock(&sdev->ccb_lock);
 }
 
@@ -245,8 +245,8 @@ static void vm_free_work(struct work_struct *work)
 		vm_free_done(&f->inval);
 		return;
 	}
-	pvrsgx_ccb_after_invalidate(sdev, &f->inval, PVRSGX_CC_INVAL_BIF_PT |
-				    PVRSGX_CC_INVAL_BIF_PD | PVRSGX_CC_INVAL_DATA);
+	pvrsgx_ccb_after_invalidate(sdev, &f->inval, PVRSGX_CC_INVAL_BIF_PT_FLAG |
+				    PVRSGX_CC_INVAL_BIF_PD_FLAG | PVRSGX_CC_INVAL_DATA_FLAG);
 	mutex_unlock(&sdev->reset_lock);
 }
 
@@ -416,8 +416,8 @@ static void vm_release(struct kref *ref)
 	pvrsgx_mmu_destroy(vm->mmu);
 	/* The directory and its pages may come back as another VM's. */
 	mutex_lock(&vm->sdev->ccb_lock);
-	vm->sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PT | PVRSGX_CC_INVAL_BIF_PD |
-				      PVRSGX_CC_INVAL_DATA;
+	vm->sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PT_FLAG | PVRSGX_CC_INVAL_BIF_PD_FLAG |
+				      PVRSGX_CC_INVAL_DATA_FLAG;
 	mutex_unlock(&vm->sdev->ccb_lock);
 	mutex_destroy(&vm->lock);
 	/*

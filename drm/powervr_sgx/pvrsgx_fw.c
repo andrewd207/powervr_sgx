@@ -41,15 +41,20 @@
 /* The microkernel file's header. */
 #define UKFW_MAGIC0		0x35584753	/* "SGX5" */
 #define UKFW_MAGIC1		0x4e524b55	/* "UKRN" */
-#define UKFW_HEADER_MIN		0x60
+#define UKFW_HEADER_MIN_BYTES	0x60
 #define UKFW_IF_MAJOR		1
-#define UKFW_FEATURES		(PVRSGX_UKFW_CLEANUP_V2 | PVRSGX_UKFW_SECURE | \
-				 PVRSGX_UKFW_DONE_SEQ | PVRSGX_UKFW_SINGLE_CONTEXT | \
-				 PVRSGX_UKFW_VIS_RESULTS | PVRSGX_UKFW_SGX530_ZLS | \
-				 PVRSGX_UKFW_DCU_INVAL)
+/* The interface word: the major version at b16-31, the minor at b0-15. */
+#define UKFW_IFACE_MAJOR_MASK	GENMASK(31, 16)
+#define UKFW_IFACE_MINOR_MASK	GENMASK(15, 0)
+#define UKFW_FEATURES		(PVRSGX_UKFW_FEATURES_CLEANUP_V2_FLAG | PVRSGX_UKFW_FEATURES_SECURE_FLAG | \
+				 PVRSGX_UKFW_FEATURES_DONE_SEQ_FLAG | PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_FLAG | \
+				 PVRSGX_UKFW_FEATURES_VIS_RESULTS_FLAG | PVRSGX_UKFW_FEATURES_SGX530_ZLS_FLAG | \
+				 PVRSGX_UKFW_FEATURES_DCU_INVAL_FLAG)
 /* Bits 16-31: the microkernel's own build variants, nothing the host must know. */
 #define UKFW_FEATURES_PRIVATE	GENMASK(31, 16)
-#define UKFW_MAX_IMAGE		(CODE_ARENA_SIZE - PDS_BYTES - 0x10)
+/* A 16-byte instruction alignment's worth left after the PDS. */
+#define UKFW_ALIGN_BYTES	0x10
+#define UKFW_MAX_IMAGE_BYTES	(CODE_ARENA_SIZE_BYTES - PDS_BYTES - UKFW_ALIGN_BYTES)
 
 struct ukfw_header {
 	__le32 magic[2];
@@ -83,12 +88,58 @@ enum ukfw_patch_value {
 
 /* The entry table's programs: 0-4 the entry PDS programs, 5 the emitted worker. */
 #define UKFW_PROG_WORKER	5
+/* UKFW_EMITPDS's value: the emitted program's address in 16-byte units. */
+#define UKFW_EMITPDS_UNIT_SHIFT	4
 
 /* The POWER command: data word 1. */
 #define POWER_OFF			1
+/* The POWER command's argument words (its data). */
+#define PVRSGX_KCMD_POWER_WORDS		6
 
 /* The microkernel's timer runs at 1 kHz. */
 #define UKERNEL_TIMER_HZ	1000
+
+/*
+ * The waits of a start and a stop: the init task's, as the host hands the
+ * init status to the microkernel (EDM launch); INIT_COMPLETE and
+ * POWEROFF_COMPLETE, half a second; the clocks' gate after a power-off, 100
+ * to 200 us a look, 500 looks; and the bus master's release before a
+ * restart, 10 ms.
+ */
+#define PVRSGX_EDM_INIT_RUN_MS		20
+#define PVRSGX_INIT_TIMEOUT_US		500000
+#define PVRSGX_POWEROFF_CLOCKS_WAIT_US	100
+#define PVRSGX_POWEROFF_CLOCKS_POLLS	500
+#define PVRSGX_FW_RESTART_BUS_MASTER_US	10000
+
+/* The kernel data arena's buffers, in the order the microkernel's patch values name them. */
+#define CCB_BUF_BYTES		0x2000	/* PVRSGX_CCB_SLOTS commands */
+#define CCBCTL_BUF_BYTES	0x8
+#define KICKER_BUF_BYTES	0x4
+#define MISC_BUF_BYTES		0x54
+
+/* The PDS programs' source sizes, as the image build lays them out. */
+#define PDS0_BYTES		0x18
+#define PDS1_BYTES		0x38
+#define PDS2_BYTES		0x18
+#define PDS3_BYTES		0x100
+#define PDS4_BYTES		0x68
+
+#define KDATA_CCB_OFF		0x0000
+#define KDATA_CCBCTL_OFF	0x2000
+#define KDATA_KICKER_OFF	0x2010
+#define KDATA_TA3DCTL_OFF	0x3000
+/* Right after the control block, which fills 0x3000-0x30ff. */
+#define KDATA_HOSTCTL_OFF	0x3100
+#define KDATA_HOSTCTL_BYTES	0x44
+#define KDATA_MISC_OFF		0x3160
+
+/* The code arena: the PDS source programs, then the image. */
+#define KCODE_PDS0_OFF		0x000
+#define KCODE_PDS1_OFF		0x020
+#define KCODE_PDS2_OFF		0x060
+#define KCODE_PDS3_OFF		0x090
+#define KCODE_PDS4_OFF		0x190
 
 /*
  * Where each buffer lives: its offset in the kernel data or code arena, and
@@ -98,28 +149,27 @@ static const struct {
 	bool code;
 	u32 offset, size;
 } layout[PVRSGX_FW_NBUF] = {
-	[PVRSGX_FW_CCB] = { false, 0x0000, 0x2000 },
-	[PVRSGX_FW_CCBCTL] = { false, 0x2000, 0x8 },
-	[PVRSGX_FW_KICKER] = { false, 0x2010, 0x4 },
-	[PVRSGX_FW_TA3DCTL] = { false, 0x3000, sizeof(struct pvrsgx_fw_ta3d_ctl) },
-	/* Right after the control block, which fills 0x3000-0x30ff. */
-	[PVRSGX_FW_HOSTCTL] = { false, 0x3100, 0x44 },
-	[PVRSGX_FW_MISC] = { false, 0x3160, 0x54 },
+	[PVRSGX_FW_CCB] = { false, KDATA_CCB_OFF, CCB_BUF_BYTES },
+	[PVRSGX_FW_CCBCTL] = { false, KDATA_CCBCTL_OFF, CCBCTL_BUF_BYTES },
+	[PVRSGX_FW_KICKER] = { false, KDATA_KICKER_OFF, KICKER_BUF_BYTES },
+	[PVRSGX_FW_TA3DCTL] = { false, KDATA_TA3DCTL_OFF, sizeof(struct pvrsgx_fw_ta3d_ctl) },
+	[PVRSGX_FW_HOSTCTL] = { false, KDATA_HOSTCTL_OFF, KDATA_HOSTCTL_BYTES },
+	[PVRSGX_FW_MISC] = { false, KDATA_MISC_OFF, MISC_BUF_BYTES },
 	/* The image at 0, then the PDS programs from its end. */
 	[PVRSGX_FW_UKERNEL] = { true, 0x0000, 0 },
-	[PVRSGX_FW_PDS0] = { true, 0x000, 0x18 },
-	[PVRSGX_FW_PDS1] = { true, 0x020, 0x38 },
-	[PVRSGX_FW_PDS2] = { true, 0x060, 0x18 },
-	[PVRSGX_FW_PDS3] = { true, 0x090, 0x100 },
-	[PVRSGX_FW_PDS4] = { true, 0x190, 0x68 },
+	[PVRSGX_FW_PDS0] = { true, KCODE_PDS0_OFF, PDS0_BYTES },
+	[PVRSGX_FW_PDS1] = { true, KCODE_PDS1_OFF, PDS1_BYTES },
+	[PVRSGX_FW_PDS2] = { true, KCODE_PDS2_OFF, PDS2_BYTES },
+	[PVRSGX_FW_PDS3] = { true, KCODE_PDS3_OFF, PDS3_BYTES },
+	[PVRSGX_FW_PDS4] = { true, KCODE_PDS4_OFF, PDS4_BYTES },
 };
 
-static_assert(0x3000 + sizeof(struct pvrsgx_fw_ta3d_ctl) <= 0x3100);
+static_assert(KDATA_TA3DCTL_OFF + sizeof(struct pvrsgx_fw_ta3d_ctl) <= KDATA_HOSTCTL_OFF);
 
 #define PDS_BYTES	0x200
 
-#define DATA_ARENA_SIZE	0xe000
-#define CODE_ARENA_SIZE	0xe000
+#define DATA_ARENA_SIZE_BYTES	0xe000
+#define CODE_ARENA_SIZE_BYTES	0xe000
 
 /*
  * Real EDM init (docs/porting/cores/sgx530-edm-path.md): start the open
@@ -164,6 +214,25 @@ MODULE_PARM_DESC(probe_edm_info, "Bring-up (SGX530, edm_init): event PDS info wo
 #define PROBE_INIT_REG_ALIGN_MASK	GENMASK(1, 0)
 #define PROBE_INIT_REG_MAX_SGX544	0x10000	/* the SGX544's register window */
 #define PROBE_INIT_REG_MAX_SGX530	0x4000	/* the SGX530's, half of it */
+/* probe_stock_init's bits for the table's entries, in order. */
+#define STOCK_INIT_BIT_REQUESTOR	0
+#define STOCK_INIT_BIT_0A7C	1
+#define STOCK_INIT_BIT_0A80	2
+#define STOCK_INIT_BIT_0A74	3
+#define STOCK_INIT_BIT_0ABC	4
+#define STOCK_INIT_BIT_0AB8	5
+#define STOCK_INIT_BIT_0800	6
+#define STOCK_INIT_BIT_0818	7
+#define STOCK_INIT_BIT_0804	8
+#define STOCK_INIT_BIT_0814	9
+#define STOCK_INIT_BIT_0A00	10
+#define STOCK_INIT_BIT_0B30	11
+#define STOCK_INIT_BIT_4808	12
+#define STOCK_INIT_BIT_4144	13
+#define STOCK_INIT_BIT_414C	14
+#define STOCK_INIT_BIT_CBA0	15
+#define STOCK_INIT_BIT_8BA0	16
+#define STOCK_INIT_BIT_0BB4	17
 
 static unsigned int probe_init[PROBE_INIT_REGS_WORDS];
 static int probe_init_n;
@@ -180,27 +249,51 @@ MODULE_PARM_DESC(probe_init, "Bring-up (SGX530, SGX544): reg,value pairs (up to 
  * init_regs and written at every start anyway; the bit is left so a run can
  * see the register twice and the rest of the table still tests one at a time.
  */
+/* The stock script's registers this tree doesn't otherwise name, and their values. */
+#define STOCK_INIT_012C_RAW		0x013c
+#define STOCK_INIT_0A7C_RAW		0x0a7c
+#define STOCK_INIT_0A80_RAW		0x0a80
+#define   STOCK_INIT_0A74_VAL		0x00208200
+#define STOCK_INIT_0ABC_RAW		0x0abc
+#define   STOCK_INIT_0ABC_VAL		0x00000040
+#define STOCK_INIT_0AB8_RAW		0x0ab8
+#define   STOCK_INIT_0AB8_VAL		0x00000001
+#define   STOCK_INIT_0800_VAL		0x00000010
+#define   STOCK_INIT_0804_VAL		0x00000c00
+#define   STOCK_INIT_0A00_VAL		0x0007c000
+#define   STOCK_INIT_0B30_VAL		0x00000100
+#define STOCK_INIT_4808_RAW		0x4808	/* the master's */
+#define   STOCK_INIT_4808_VAL		0x00000004
+#define STOCK_INIT_4144_RAW		0x4144	/* the master's */
+#define   STOCK_INIT_4144_VAL		0x000003e8
+#define STOCK_INIT_414C_RAW		0x414c	/* the master's */
+#define STOCK_INIT_CBA0_RAW		0xcba0	/* core 1's */
+#define   STOCK_INIT_CBA0_VAL		0x00002e0e
+#define STOCK_INIT_8BA0_RAW		0x8ba0	/* core 0's */
+#define   STOCK_INIT_8BA0_VAL		0x0000066c
+
 static const struct pvrsgx_core_init_reg sgx544_stock_init[] = {
-	{ 0x013c, 0 },			/* bit 0 */
-	{ 0x0a7c, 0 },			/* 1 */
-	{ 0x0a80, 0 },			/* 2 */
-	{ 0x0a74, 0x00208200 },		/* 3 */
-	{ 0x0abc, 0x00000040 },		/* 4 */
-	{ 0x0ab8, 0x00000001 },		/* 5 */
-	{ 0x0800, 0x00000010 },		/* 6 */
-	{ 0x0818, 0 },			/* 7 */
-	{ 0x0804, 0x00000c00 },		/* 8 */
-	{ 0x0814, 0x0000ffff },		/* 9 */
-	{ 0x0a00, 0x0007c000 },		/* 10 */
-	{ 0x0b30, 0x00000100 },		/* 11 */
-	{ 0x4808, 0x00000004 },		/* 12, the master's */
-	{ 0x4144, 0x000003e8 },		/* 13, the master's */
-	{ 0x414c, 0 },			/* 14, the master's */
-	{ 0xcba0, 0x00002e0e },		/* 15, core 1's */
-	{ 0x8ba0, 0x0000066c },		/* 16, core 0's */
-	{ 0x0bb4, 0 },			/* 17 */
+	{ STOCK_INIT_012C_RAW, 0 },		/* bit 0 */
+	{ STOCK_INIT_0A7C_RAW, 0 },		/* 1 */
+	{ STOCK_INIT_0A80_RAW, 0 },		/* 2 */
+	{ SGX544_CR_0A74, STOCK_INIT_0A74_VAL },	/* 3 */
+	{ STOCK_INIT_0ABC_RAW, STOCK_INIT_0ABC_VAL },	/* 4 */
+	{ STOCK_INIT_0AB8_RAW, STOCK_INIT_0AB8_VAL },	/* 5 */
+	{ SGX544_CR_0800, STOCK_INIT_0800_VAL },	/* 6 */
+	{ SGX544_CR_0818, 0 },			/* 7 */
+	{ SGX544_CR_0804, STOCK_INIT_0804_VAL },	/* 8 */
+	{ SGX544_CR_0814, SGX544_CR_0814_INIT },	/* 9 */
+	{ SGX545_CR_0A00_RAW, STOCK_INIT_0A00_VAL },	/* 10 */
+	{ SGX544_CR_0B30, STOCK_INIT_0B30_VAL },	/* 11 */
+	{ STOCK_INIT_4808_RAW, STOCK_INIT_4808_VAL },	/* 12, the master's */
+	{ STOCK_INIT_4144_RAW, STOCK_INIT_4144_VAL },	/* 13, the master's */
+	{ STOCK_INIT_414C_RAW, 0 },		/* 14, the master's */
+	{ STOCK_INIT_CBA0_RAW, STOCK_INIT_CBA0_VAL },	/* 15, core 1's */
+	{ STOCK_INIT_8BA0_RAW, STOCK_INIT_8BA0_VAL },	/* 16, core 0's */
+	{ SGX544_CR_0BB4, SGX544_CR_0BB4_LIST0 },	/* 17 */
 };
-#define STOCK_INIT_0814	BIT(9)
+/* probe_stock_init's bit for the 0x0814 write, the table's 9th entry. */
+#define STOCK_INIT_0814_FLAG	BIT(STOCK_INIT_BIT_0814)
 static unsigned int probe_stock_init;
 module_param(probe_stock_init, uint, 0444);
 MODULE_PARM_DESC(probe_stock_init, "Bring-up (SGX544): bit mask of the stock init script's part-2 writes to add at every start, in sgx544-a31.md's table order: b0 0x013c, b1 0x0a7c, b2 0x0a80, b3 0x0a74, b4 0x0abc, b5 0x0ab8, b6 0x0800, b7 0x0818, b8 0x0804, b9 0x0814, b10 0x0a00, b11 0x0b30, b12 0x4808, b13 0x4144, b14 0x414c, b15 0xcba0, b16 0x8ba0, b17 0x0bb4 (default 0)");
@@ -217,16 +310,14 @@ MODULE_PARM_DESC(probe_0814, "Bring-up (SGX544): write 0x0814 = 0xffff at every 
  * from before is taken for host-written memory. The microkernel invalidates
  * it again at each event and before each transfer (ukernel/cores/sgx544.py,
  * EVENT_DCU_INVAL); an image built with UK_DCU_INVAL=0 doesn't, and declares no
- * PVRSGX_UKFW_DCU_INVAL, so the host's invalidate is the only one it gets.
+ * PVRSGX_UKFW_FEATURES_DCU_INVAL_FLAG, so the host's invalidate is the only one it gets.
  */
 static const struct pvrsgx_core_init_reg sgx544_cache_init[] = {
-	{ 0x0800, 0x00000010 },
-	{ 0x0804, 0x00000c00 },
-	{ 0x0818, 0 },
-	{ 0x0814, 0x0000ffff },
+	{ SGX544_CR_0800, SGX544_CR_0800_INIT },
+	{ SGX544_CR_0804, SGX544_CR_0804_INIT },
+	{ SGX544_CR_0818, 0 },
+	{ SGX544_CR_0814, SGX544_CR_0814_INIT },
 };
-#define SGX544_CR_DCU_INVAL		0x0810
-#define SGX544_EVENT_STATUS2_DCU_INVAL	BIT(7)
 
 static int sgx544_cache_on(struct pvrsgx_device *sdev)
 {
@@ -239,15 +330,15 @@ static int sgx544_cache_on(struct pvrsgx_device *sdev)
 		sgx_wr(sdev, sgx544_cache_init[i].reg, sgx544_cache_init[i].val);
 	/*
 	 * The invalidate is the host's only when the microkernel doesn't do it
-	 * itself (PVRSGX_UKFW_DCU_INVAL); one that does invalidates at the start of
+	 * itself (PVRSGX_UKFW_FEATURES_DCU_INVAL_FLAG); one that does invalidates at the start of
 	 * every event task and before each transfer's 3D kick.
 	 */
-	if (sdev->fw.features & PVRSGX_UKFW_DCU_INVAL)
+	if (sdev->fw.features & PVRSGX_UKFW_FEATURES_DCU_INVAL_FLAG)
 		return 0;
-	sgx_wr(sdev, SGX544_CR_DCU_INVAL, 1);
-	err = read_poll_timeout_atomic(sgx_rd, st, st & SGX544_EVENT_STATUS2_DCU_INVAL, 1,
+	sgx_wr(sdev, SGX544_CR_DCU_INVAL, SGX544_CR_DCU_INVAL_START);
+	err = read_poll_timeout_atomic(sgx_rd, st, st & SGX544_CR_EVENT_STATUS2_DCU_INVAL_FLAG, 1,
 				       10000, false, sdev, SGX_CR_EVENT_STATUS2);
-	sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR2, SGX544_EVENT_STATUS2_DCU_INVAL);
+	sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR2, SGX544_CR_EVENT_STATUS2_DCU_INVAL_FLAG);
 	if (err)
 		drm_err(&sdev->base, "data cache invalidate did not complete (EVENT_STATUS2 0x%08x)\n",
 			st);
@@ -263,7 +354,7 @@ MODULE_PARM_DESC(probe_init_late, "Bring-up: write probe_stock_init, probe_0814 
 static void probe_init_write(struct pvrsgx_device *sdev, const char *when)
 {
 	u32 core = sdev->family->core;
-	u32 stock = probe_stock_init | (probe_0814 ? STOCK_INIT_0814 : 0);
+	u32 stock = probe_stock_init | (probe_0814 ? STOCK_INIT_0814_FLAG : 0);
 	u32 limit = PROBE_INIT_REG_MAX_SGX530;
 
 	if (core == PVRSGX_CORE_SGX544)
@@ -343,6 +434,23 @@ void pvrsgx_fw_hostctl_set(struct pvrsgx_device *sdev, unsigned int word, u32 v)
 }
 
 /*
+ * The microkernel's limm placeholder: word 0 is 0x?dbeef in its bits 0-20,
+ * word 1's bits 4-8 and 12-17 clear, and a patch's value goes into them.
+ */
+#define UKFW_LIMM_WORDS			2	/* a limm instruction */
+#define UKFW_LIMM_W0_VALUE_MASK		GENMASK(20, 0)
+/* What stays of word 0: its opcode above the value. */
+#define UKFW_LIMM_W0_KEEP_MASK		~UKFW_LIMM_W0_VALUE_MASK
+#define UKFW_LIMM_W0_PLACEHOLDER	0x0dbeef
+/* Word 1's value bits: 21-25 of the value (b4-8), 26-31 (b12-17). */
+#define UKFW_LIMM_W1_LO_MASK		GENMASK(8, 4)
+#define UKFW_LIMM_W1_LO_FROM_VAL	17	/* v >> this fills the low part */
+#define UKFW_LIMM_W1_HI_MASK		GENMASK(17, 12)
+#define UKFW_LIMM_W1_HI_FROM_VAL	26	/* v >> this fills the high part */
+/* Word 1's value bits clear: every other bit of it is kept. */
+#define UKFW_LIMM_W1_CLEAR_MASK		(UKFW_LIMM_W1_LO_MASK | UKFW_LIMM_W1_HI_MASK)
+
+/*
  * Fill one of the microkernel's limm placeholders (word 0 0x?dbeef, the value
  * bits of word 1 clear): bits 0-20 to word 0, 21-25 to word 1 bits 4-8, 26-31
  * to word 1 bits 12-17.
@@ -350,14 +458,17 @@ void pvrsgx_fw_hostctl_set(struct pvrsgx_device *sdev, unsigned int word, u32 v)
 static int fw_limm(struct pvrsgx_device *sdev, u32 off, u32 v)
 {
 	u32 *i = (u32 *)((u8 *)sdev->fw.cpu[PVRSGX_FW_UKERNEL] + off);
-	bool ok = (i[0] & 0x1fffff) == 0xdbeef && !(i[1] & 0x0003f1f0);
+	bool ok = (i[0] & UKFW_LIMM_W0_VALUE_MASK) == UKFW_LIMM_W0_PLACEHOLDER &&
+		  !(i[1] & UKFW_LIMM_W1_CLEAR_MASK);
 
-	if (off > sdev->fw.image_size - 8 || !ok) {
+	if (off > sdev->fw.image_size - sizeof(u32) * UKFW_LIMM_WORDS || !ok) {
 		drm_err(&sdev->base, "%s: no patch placeholder at +0x%x\n", sdev->fw.name, off);
 		return -EINVAL;
 	}
-	i[0] = (i[0] & 0xffe00000) | (v & 0x1fffff);
-	i[1] = (i[1] & 0xfffc0e0f) | ((v >> 17) & 0x1f0) | ((v >> 26) << 12);
+	i[0] = (i[0] & UKFW_LIMM_W0_KEEP_MASK) | (v & UKFW_LIMM_W0_VALUE_MASK);
+	i[1] = (i[1] & ~UKFW_LIMM_W1_CLEAR_MASK) |
+	       FIELD_PREP(UKFW_LIMM_W1_LO_MASK, v >> UKFW_LIMM_W1_LO_FROM_VAL) |
+	       FIELD_PREP(UKFW_LIMM_W1_HI_MASK, v >> UKFW_LIMM_W1_HI_FROM_VAL);
 	return 0;
 }
 
@@ -396,6 +507,17 @@ static void ta3dctl_fill(struct pvrsgx_device *sdev)
  */
 #define MP_EMIT_PDS_OFF		0x40
 #define MP_EMIT_PDS_WORDS	6
+/* The emitted program's words: data DOUTU0 DOUTU1 0 0, then DOUTU and HALT. */
+#define MP_EMIT_WORD_DOUTU0	0
+#define MP_EMIT_WORD_DOUTU1	1
+#define MP_EMIT_WORD_ZERO0	2
+#define MP_EMIT_WORD_ZERO1	3
+#define MP_EMIT_WORD_DOUTU	4
+#define MP_EMIT_WORD_HALT	5
+/* DOUTU0's code base: the worker sits in code base 15's window. */
+#define MP_EMIT_WORKER_CODE_BASE	15
+/* The DOUTU that starts the worker (0x07000185). */
+#define MP_EMIT_DOUTU_INSN_VAL	0x07000185
 
 static_assert(MP_EMIT_PDS_OFF + 4 * MP_EMIT_PDS_WORDS <= PDS_BYTES);
 
@@ -410,21 +532,24 @@ static void fw_build_mp(struct pvrsgx_device *sdev, u32 event, s64 worker)
 
 	/* The data, the MOVS and the halt, before the emitted program. */
 	WARN_ON(4 * (ndata + 2) > MP_EMIT_PDS_OFF);
-	p.w[pvrsgx_pds_ds_word(PDS_D0(0), false)] = et->doutu[0] | (event / 8) << 4;
+	p.w[pvrsgx_pds_ds_word(PDS_D0(0), false)] =
+		et->doutu[0] | FIELD_PREP(PDS_DOUTU_CODE_OFF_MASK, event / PDS_BYTES_PER_INSN);
 	p.w[pvrsgx_pds_ds_word(PDS_D0(1), false)] = et->doutu[1];
 	p.w[pvrsgx_pds_ds_word(PDS_D1(0), false)] = et->doutu[2];
-	pvrsgx_pds_movs(&p, PDS_DOUTU, PDS_D0(0), PDS_D0(1), PDS_D1(0), PDS_D0(0));
+	pvrsgx_pds_movs(&p, PDS_DOUT_DEST_DOUTU, PDS_D0(0), PDS_D0(1), PDS_D1(0), PDS_D0(0));
 	pvrsgx_pds_halt(&p);
 
 	if (worker < 0)
 		return;
 	emit = (u32 *)((u8 *)f->cpu[PVRSGX_FW_PDS0] + MP_EMIT_PDS_OFF);
-	emit[0] = (u32)worker / 8 << 4 | 0xf;
-	emit[1] = 1;
-	emit[2] = 0;
-	emit[3] = 0;
-	emit[4] = 0x07000185;
-	emit[5] = 0xaf000000;
+	/* DOUTU0: the worker in 8-byte instructions at b4, its code base at b0-3. */
+	emit[MP_EMIT_WORD_DOUTU0] = (u32)worker / PDS_BYTES_PER_INSN << PDS_DOUTU_CODE_OFF_SHIFT |
+				    MP_EMIT_WORKER_CODE_BASE;
+	emit[MP_EMIT_WORD_DOUTU1] = 1;
+	emit[MP_EMIT_WORD_ZERO0] = 0;
+	emit[MP_EMIT_WORD_ZERO1] = 0;
+	emit[MP_EMIT_WORD_DOUTU] = MP_EMIT_DOUTU_INSN_VAL;
+	emit[MP_EMIT_WORD_HALT] = PDS_INSN_HALT;
 	f->emit_pds = f->addr[PVRSGX_FW_PDS0] + MP_EMIT_PDS_OFF;
 }
 
@@ -529,7 +654,8 @@ static int fw_build_open(struct pvrsgx_device *sdev)
 		}
 		err = fw_limm(sdev, f->patches[i][0],
 			      v == UKFW_PDTABLE ? f->pdtable.dev_addr :
-			      v == UKFW_EMITPDS ? f->emit_pds >> 4 : f->addr[value_buf[v]]);
+			      v == UKFW_EMITPDS ?
+			      (f->emit_pds >> UKFW_EMITPDS_UNIT_SHIFT) : f->addr[value_buf[v]]);
 	}
 	if (err)
 		return err;
@@ -575,7 +701,7 @@ static int ukfw_parse(const u8 *data, size_t size, struct pvrsgx_fw *f, const ch
 	u32 hsize, isize, iface;
 	bool entry0 = false;
 
-	if (size < UKFW_HEADER_MIN || le32_to_cpu(h->magic[0]) != UKFW_MAGIC0 ||
+	if (size < UKFW_HEADER_MIN_BYTES || le32_to_cpu(h->magic[0]) != UKFW_MAGIC0 ||
 	    le32_to_cpu(h->magic[1]) != UKFW_MAGIC1)
 		return -ENOENT;
 	hsize = le32_to_cpu(h->header_size);
@@ -583,11 +709,11 @@ static int ukfw_parse(const u8 *data, size_t size, struct pvrsgx_fw *f, const ch
 	iface = le32_to_cpu(h->interface);
 	f->features = le32_to_cpu(h->features);
 	*why = "bad sizes";
-	if (hsize < UKFW_HEADER_MIN || !IS_ALIGNED(hsize, 8) || hsize > size ||
-	    !isize || !IS_ALIGNED(isize, 8) || isize > size - hsize || isize > UKFW_MAX_IMAGE)
+	if (hsize < UKFW_HEADER_MIN_BYTES || !IS_ALIGNED(hsize, 8) || hsize > size ||
+	    !isize || !IS_ALIGNED(isize, 8) || isize > size - hsize || isize > UKFW_MAX_IMAGE_BYTES)
 		return -EINVAL;
 	*why = "interface or features not supported";
-	if (iface >> 16 != UKFW_IF_MAJOR ||
+	if (FIELD_GET(UKFW_IFACE_MAJOR_MASK, iface) != UKFW_IF_MAJOR ||
 	    (f->features & ~(UKFW_FEATURES | UKFW_FEATURES_PRIVATE)))
 		return -EINVAL;
 	*why = "image CRC mismatch";
@@ -639,16 +765,16 @@ static int ukfw_load(struct pvrsgx_device *sdev, const struct firmware *fw)
 	 * single-context core can't do: there the image must not claim it.
 	 */
 	if (pvrsgx_core_single_context(sdev->family)) {
-		if ((f->features & (PVRSGX_UKFW_SECURE | PVRSGX_UKFW_SINGLE_CONTEXT)) !=
-		    PVRSGX_UKFW_SINGLE_CONTEXT) {
+		if ((f->features & (PVRSGX_UKFW_FEATURES_SECURE_FLAG | PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_FLAG)) !=
+		    PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_FLAG) {
 			drm_err(&sdev->base, "%s: not an image for a single-context core\n",
 				f->name);
 			return -EINVAL;
 		}
-	} else if (f->features & PVRSGX_UKFW_SINGLE_CONTEXT) {
+	} else if (f->features & PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_FLAG) {
 		drm_err(&sdev->base, "%s: an image for a single-context core\n", f->name);
 		return -EINVAL;
-	} else if (!(f->features & PVRSGX_UKFW_SECURE)) {
+	} else if (!(f->features & PVRSGX_UKFW_FEATURES_SECURE_FLAG)) {
 		drm_err(&sdev->base, "%s: not a secure-mode image; clients would reach the firmware\n",
 			f->name);
 		return -EINVAL;
@@ -658,7 +784,8 @@ static int ukfw_load(struct pvrsgx_device *sdev, const struct firmware *fw)
 		drm_warn(&sdev->base, "%s: validated on core revision 0x%x, this is 0x%x\n",
 			 f->name, le32_to_cpu(h->core_rev), sdev->core_rev);
 	drm_info(&sdev->base, "%s: open microkernel %.32s, interface %u.%u, features 0x%x\n",
-		 f->name, h->build_id, iface >> 16, iface & 0xffff, f->features);
+		 f->name, h->build_id, (u32)FIELD_GET(UKFW_IFACE_MAJOR_MASK, iface),
+		 (u32)FIELD_GET(UKFW_IFACE_MINOR_MASK, iface), f->features);
 	return 0;
 }
 
@@ -672,7 +799,7 @@ static int ukfw_load(struct pvrsgx_device *sdev, const struct firmware *fw)
 #define PDTABLE_SLOTS	(SGX_MMU_PAGE_SIZE / sizeof(u32))
 
 /* The PD table sits past the code arena, inside the kernel code heap's first 64 KiB. */
-static_assert(PDTABLE_OFFSET >= CODE_ARENA_SIZE);
+static_assert(PDTABLE_OFFSET >= CODE_ARENA_SIZE_BYTES);
 static_assert(SZ_64K - SGX_MMU_PAGE_SIZE >= PDTABLE_OFFSET);
 
 static int pdtable_init(struct pvrsgx_device *sdev)
@@ -703,7 +830,7 @@ int pvrsgx_fw_pd_slot_get(struct pvrsgx_device *sdev, u32 pd)
 	wmb();
 	/* And not a stale line in the GPU's data cache, should the table be read through it. */
 	mutex_lock(&sdev->ccb_lock);
-	sdev->fw.cache_control |= PVRSGX_CC_INVAL_DATA;
+	sdev->fw.cache_control |= PVRSGX_CC_INVAL_DATA_FLAG;
 	mutex_unlock(&sdev->ccb_lock);
 	return slot;
 }
@@ -765,13 +892,13 @@ static int fw_arenas(struct pvrsgx_device *sdev)
 	 * The PTE flags: data read-write and EDM-protected where the core allows
 	 * it, code read-only.
 	 */
-	err = pvrsgx_kmem_alloc(sdev, &f->data, h->kernel_data.base, DATA_ARENA_SIZE,
+	err = pvrsgx_kmem_alloc(sdev, &f->data, h->kernel_data.base, DATA_ARENA_SIZE_BYTES,
 				SGX_MMU_PTE_CACHECONSISTENT_FLAG |
 				(pvrsgx_data_edmprotect(sdev->family) ?
 				 SGX_MMU_PTE_EDMPROTECT_FLAG : 0), 0);
 	if (err)
 		return err;
-	err = pvrsgx_kmem_alloc(sdev, &f->code, h->kernel_code.base, CODE_ARENA_SIZE,
+	err = pvrsgx_kmem_alloc(sdev, &f->code, h->kernel_code.base, CODE_ARENA_SIZE_BYTES,
 				SGX_MMU_PTE_READONLY_FLAG, 0);
 	if (err)
 		return err;
@@ -780,7 +907,7 @@ static int fw_arenas(struct pvrsgx_device *sdev)
 	if (err)
 		return err;
 
-	pds_base = ALIGN(f->image_size, 0x10);
+	pds_base = ALIGN(f->image_size, UKFW_ALIGN_BYTES);
 	for (int b = 0; b < PVRSGX_FW_NBUF; b++) {
 		struct pvrsgx_kmem *km = layout[b].code ? &f->code : &f->data;
 		u32 off = layout[b].offset;
@@ -839,12 +966,17 @@ static u32 use_code_base(struct pvrsgx_device *sdev, u32 n)
 	return sdev->cr->use_code_base0 + 4 * n;
 }
 
+/* A code base's data master at b0-1 of its field; the register puts it higher. */
+#define USE_CODE_BASE_DM_MASK		GENMASK(1, 0)
+
 /* A code base's value: the address in the core's unit, and the data master. */
 static u32 use_code_base_val(struct pvrsgx_device *sdev, u64 addr, u32 dm)
 {
 	const struct pvrsgx_core_regs *cr = sdev->cr;
 
-	return (u32)(addr >> cr->use_code_base_addr_shift) | dm << cr->use_code_base_dm_shift;
+	/* The address at b0, below the data master's field. */
+	return (u32)(addr >> cr->use_code_base_addr_shift) |
+	       (FIELD_PREP(USE_CODE_BASE_DM_MASK, dm) << cr->use_code_base_dm_shift);
 }
 
 /*
@@ -855,7 +987,7 @@ static u32 use_code_base_val(struct pvrsgx_device *sdev, u64 addr, u32 dm)
  */
 static u32 event_pds_addr(struct pvrsgx_device *sdev)
 {
-	u32 a = sdev->fw.addr[PVRSGX_FW_PDS0] & ~0xfu;
+	u32 a = ALIGN_DOWN(sdev->fw.addr[PVRSGX_FW_PDS0], UKFW_ALIGN_BYTES);
 
 	if (!(sdev->family->features & PVRSGX_FEATURE_EDM_VERTEX_PDSADDR_FULL_RANGE))
 		a -= pvrsgx_heaps(sdev)->pds_pixel.base;
@@ -923,13 +1055,13 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 	 * ours. A client's PDS program can name any of them, so 14 is a second
 	 * name for 0 rather than whatever it held.
 	 */
-	for (u32 i = 0; i < 10; i++)
+	for (u32 i = 0; i < PVRSGX_USSE_PIXEL_BASES; i++)
 		sgx_wr(sdev, use_code_base(sdev, PVRSGX_USSE_PIXEL_BASE_INDEX + i),
 		       use_code_base_val(sdev, h->usse_pixel.base + (i << h->usse_window_log2),
 					 USE_CODE_BASE_DM_PIXEL));
 	sgx_wr(sdev, use_code_base(sdev, PVRSGX_USSE_SPARE_BASE_INDEX),
 	       use_code_base_val(sdev, h->usse_pixel.base, USE_CODE_BASE_DM_PIXEL));
-	for (u32 i = 0; i < 4; i++)
+	for (u32 i = 0; i < PVRSGX_USSE_VERTEX_BASES; i++)
 		sgx_wr(sdev, use_code_base(sdev, PVRSGX_USSE_VERTEX_BASE_INDEX + i),
 		       use_code_base_val(sdev, h->usse_vertex.base + (i << h->usse_window_log2),
 					 0));
@@ -940,15 +1072,15 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 		sgx_wr(sdev, ev + use_code_base(sdev, PVRSGX_USSE_UKERNEL_BASE_INDEX),
 		       use_code_base_val(sdev, h->kernel_code.base, USE_CODE_BASE_DM_UKERNEL));
 	sgx_wr_opt(sdev, cr->pds_exec_base, h->pds_pixel.base);
-	sgx_wr_opt(sdev, cr->cr_b30, 0x100);	/* unnamed; its start value */
+	sgx_wr_opt(sdev, cr->cr_b30, SGX544_CR_0B30_INIT);	/* unnamed; its start value */
 	sgx_wr(sdev, SGX_CR_EVENT_KICKER, f->addr[PVRSGX_FW_KICKER]);
 	sgx_wr(sdev, ev + cr->event_pds_base, event_pds_addr(sdev));
 	if (pvrsgx_edm_init && pvrsgx_core_single_context(sdev->family)) {
 		/* §9 event-control words for the EDM launch (edm-path.md §2). */
 		sgx_wr(sdev, cr->event_pds_data0,
-		       probe_530(sdev, probe_edm_data) ? probe_edm_data : 3);
+		       probe_530(sdev, probe_edm_data) ? probe_edm_data : SGX530_CR_EVENT_PDS_DATA0_INIT);
 		sgx_wr(sdev, cr->event_pds_data1,
-		       probe_530(sdev, probe_edm_info) ? probe_edm_info : 0x00013d01);
+		       probe_530(sdev, probe_edm_info) ? probe_edm_info : SGX530_CR_EVENT_PDS_DATA1_INIT);
 	} else if (et) {
 		/* The SGX544's, in core 0's bank: the values the stage-4 task ran with. */
 		sgx_wr(sdev, ev + cr->event_pds_data0, et->event_pds_data0);
@@ -1024,7 +1156,7 @@ int pvrsgx_fw_start(struct pvrsgx_device *sdev)
 			/* Behind gma500 bus mastering is the display's too: leave it. */
 			if (sdev->pdev)
 				pci_clear_master(sdev->pdev);
-			fsleep(10000);
+			fsleep(PVRSGX_FW_RESTART_BUS_MASTER_US);
 			if (sdev->pdev)
 				pci_set_master(sdev->pdev);
 		}
@@ -1042,14 +1174,14 @@ int pvrsgx_fw_start(struct pvrsgx_device *sdev)
 	}
 	memset(hc, 0, layout[PVRSGX_FW_HOSTCTL].size);
 	hc[HOSTCTL_UK_TIMER_CLOCK] = pvrsgx_clock_hz(sdev) / UKERNEL_TIMER_HZ;
-	hc[HOSTCTL_FLAGS] = HOSTCTL_HOST_BGBLOCK;
+	hc[HOSTCTL_FLAGS] = HOSTCTL_FLAGS_HOST_BGBLOCK_FLAG;
 	/* The power status starts clear at every start. */
 	hc[HOSTCTL_POWER_STATUS] = 0;
 	pvrsgx_ccb_reset(sdev);
 	ta3dctl_fill(sdev);
 	/* The first command invalidates the directory cache, keeping what a reap queued. */
 	mutex_lock(&sdev->ccb_lock);
-	sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PD;
+	sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PD_FLAG;
 	mutex_unlock(&sdev->ccb_lock);
 
 	/* Every unit's clock gated automatically, but the DPM's: it stays on. */
@@ -1085,7 +1217,7 @@ int pvrsgx_fw_start(struct pvrsgx_device *sdev)
 		 * time to run, then the host writes INIT_COMPLETE and does NOT wait
 		 * (the wait could never complete under the open model).
 		 */
-		msleep(20);
+		msleep(PVRSGX_EDM_INIT_RUN_MS);
 		if (sgx_rd(sdev, SGX_CR_BIF_INT_STAT) & cr->bif_int_stat_fault_req) {
 			drm_err(&sdev->base,
 				"microkernel did not start (EDM launch faulted: BIF int 0x%x fault 0x%x, event status 0x%x)\n",
@@ -1093,7 +1225,7 @@ int pvrsgx_fw_start(struct pvrsgx_device *sdev)
 				sgx_rd(sdev, SGX_CR_EVENT_STATUS));
 			return -EIO;
 		}
-		WRITE_ONCE(hc[HOSTCTL_INIT_STATUS], HOSTCTL_INIT_COMPLETE);
+		WRITE_ONCE(hc[HOSTCTL_INIT_STATUS], HOSTCTL_INIT_STATUS_COMPLETE_FLAG);
 		/* The flag is in memory before the next event dispatches on it. */
 		wmb();
 		drm_info(&sdev->base,
@@ -1101,8 +1233,8 @@ int pvrsgx_fw_start(struct pvrsgx_device *sdev)
 			 sgx_rd(sdev, SGX_CR_EVENT_STATUS), sgx_rd(sdev, SGX_CR_BIF_INT_STAT),
 			 sgx_rd(sdev, SGX_CR_EVENT_TIMER));
 	} else {
-		err = pvrsgx_poll(sdev, &hc[HOSTCTL_INIT_STATUS], HOSTCTL_INIT_COMPLETE,
-				  HOSTCTL_INIT_COMPLETE, 500000);
+		err = pvrsgx_poll(sdev, &hc[HOSTCTL_INIT_STATUS], HOSTCTL_INIT_STATUS_COMPLETE_FLAG,
+				  HOSTCTL_INIT_STATUS_COMPLETE_FLAG, PVRSGX_INIT_TIMEOUT_US);
 		if (err) {
 			drm_err(&sdev->base,
 				"microkernel did not start (init status 0x%x, event status 0x%x; BIF int 0x%x fault 0x%x req 0x%x)\n",
@@ -1142,7 +1274,7 @@ void pvrsgx_fw_stop(struct pvrsgx_device *sdev)
 {
 	const struct pvrsgx_core_regs *cr = sdev->cr;
 	u32 *hc = fw_words(sdev, PVRSGX_FW_HOSTCTL);
-	u32 data[6] = { 0, POWER_OFF };
+	u32 data[PVRSGX_KCMD_POWER_WORDS] = { 0, POWER_OFF };
 
 	if (sdev->fw_running) {
 		if (pvrsgx_edm_init && pvrsgx_core_single_context(sdev->family)) {
@@ -1166,14 +1298,14 @@ void pvrsgx_fw_stop(struct pvrsgx_device *sdev)
 			return;
 		}
 		if (pvrsgx_ccb_send(sdev, PVRSGX_KCMD_POWER, data, NULL) ||
-		    pvrsgx_poll(sdev, &hc[HOSTCTL_POWER_STATUS], HOSTCTL_POWMAN_POWEROFF_COMPLETE,
-				HOSTCTL_POWMAN_POWEROFF_COMPLETE, 500000))
+		    pvrsgx_poll(sdev, &hc[HOSTCTL_POWER_STATUS], HOSTCTL_POWER_STATUS_POWEROFF_COMPLETE_FLAG,
+				HOSTCTL_POWER_STATUS_POWEROFF_COMPLETE_FLAG, PVRSGX_INIT_TIMEOUT_US))
 			drm_warn(&sdev->base, "microkernel did not power off\n");
 		/* Wait for the clocks to gate; the DPM's stays on. */
-		for (int i = 0; i < 500; i++) {
+		for (int i = 0; i < PVRSGX_POWEROFF_CLOCKS_POLLS; i++) {
 			if (!(sgx_rd(sdev, cr->clkgatestatus) & ~cr->clkgatestatus_dpm))
 				break;
-			usleep_range(100, 200);
+			usleep_range(PVRSGX_POWEROFF_CLOCKS_WAIT_US, 2 * PVRSGX_POWEROFF_CLOCKS_WAIT_US);
 		}
 		WRITE_ONCE(sdev->powered, false);
 		pvrsgx_irq_sync(sdev);

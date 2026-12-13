@@ -44,6 +44,11 @@ enum pvrsgx_usse_slot_kind {
 #define USSE_MAX_SLOTS	4
 #define USSE_MAX_PIECES	3
 #define USSE_ALWAYS	0xff
+/* USSE_SEL()'s flag above the bit, and the bit's number. */
+#define USSE_FMT_FLAG_MASK	BIT(7)
+#define USSE_FMT_BIT_MASK	(BIT(6) - 1)
+/* An operand's number, bit 6 apart, before the register file is read. */
+#define USSE_NUM_MASK		(BIT(6) - 1)
 
 /* An operand slot: its value is the pieces' bits, each shifted into place. */
 struct pvrsgx_usse_slot {
@@ -105,7 +110,7 @@ static const u8 src0_files[4] = { USSE_R, USSE_PA, USSE_O, USSE_SA };
 
 static bool usse_slot_ok(const struct pvrsgx_usse_slot *s, u64 w)
 {
-	bool sel = (s->fmt & 0x80) && (w & BIT_ULL(s->fmt & 0x3f));
+	bool sel = (s->fmt & USSE_FMT_FLAG_MASK) && (w & BIT_ULL(s->fmt & USSE_FMT_BIT_MASK));
 	u32 v = 0, n, file;
 
 	if (s->when != USSE_ALWAYS && !(w & BIT_ULL(s->when)))
@@ -131,7 +136,7 @@ static bool usse_slot_ok(const struct pvrsgx_usse_slot *s, u64 w)
 	}
 	/* Bit 6 is a flag only where the format says so; elsewhere it counts. */
 	if (sel || (s->fmt == USSE_C10 && file == USSE_I))
-		n &= 0x3f;
+		n &= USSE_NUM_MASK;
 	switch (file) {
 	case USSE_CG:
 		/* Read only: what writing c or g does isn't known. */

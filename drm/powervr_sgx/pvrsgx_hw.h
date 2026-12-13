@@ -57,6 +57,12 @@
 #define   SGX545_CR_0818_INIT			0x000007ff
 /* The SGX530's DMS_CTRL: an unknown init value (pvrsgx_core.c, sgx530_init_regs). */
 #define   SGX530_CR_0A74_INIT			0x002083f0
+/* PDS_EXEC_BASE, reached through the SGX544's cr_b30 control register. */
+#define SGX544_CR_0B30				0x0b30	/* unnamed; 0x100 at start */
+#define   SGX544_CR_0B30_INIT			0x00000100
+/* The SGX530's event PDS data words, at the §9 launch (pvrsgx_fw.c, edm_init). */
+#define SGX530_CR_EVENT_PDS_DATA0_INIT		0x00000003
+#define SGX530_CR_EVENT_PDS_DATA1_INIT		0x00013d01
 
 /* EVENT_TIMER (SGX544): b24 runs it, b0-23 are its period in core clocks. */
 #define   SGX_CR_EVENT_TIMER_RUN_SHIFT		24
@@ -97,6 +103,7 @@
  * 0xffff, turns the cache whose lines are at 0x0818 and DCU_INVAL's DCU
  * invalidate (0x0810, 1) starts; EVENT_STATUS2's 1 is done.
  */
+#define SGX544_CR_0138_RAW			0x0138
 #define SGX544_CR_0800				0x0800
 #define   SGX544_CR_0800_INIT			0x00000010
 #define SGX544_CR_0804				0x0804
@@ -106,6 +113,19 @@
 #define SGX544_CR_0814				0x0814
 #define   SGX544_CR_0814_INIT			0x0000ffff
 #define SGX544_CR_0818				0x0818
+/*
+ * The 3D's registers a transfer's command programs (the SGX545's T3_CMD and
+ * T3_CONST), at their offsets in bank 0: ... 0x0400-0x0414 ...
+ */
+#define SGX544_CR_3D_0400_RAW			0x0400
+#define SGX544_CR_3D_0404_RAW			0x0404	/* the render type */
+#define SGX544_CR_3D_0408_RAW			0x0408	/* ISP_RGN_BASE */
+#define SGX544_CR_3D_040C_RAW			0x040c
+#define SGX544_CR_3D_0410_RAW			0x0410
+#define SGX544_CR_3D_0414_RAW			0x0414	/* ISP_IPFMISC */
+#define SGX544_CR_0428_RAW			0x0428	/* the 3D kick */
+#define SGX544_CR_042C_RAW			0x042c
+#define SGX544_CR_043C_RAW			0x043c
 #define SGX544_CR_EVENT_STATUS2_DCU_INVAL_SHIFT	7
 #define SGX544_CR_EVENT_STATUS2_DCU_INVAL_FLAG	BIT(SGX544_CR_EVENT_STATUS2_DCU_INVAL_SHIFT)
 /*

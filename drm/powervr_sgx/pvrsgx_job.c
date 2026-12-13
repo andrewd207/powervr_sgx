@@ -5,7 +5,7 @@
  * Contexts, jobs and the scheduler. One drm_sched scheduler with a credit limit
  * of one: a single job on the GPU at a time. Each job becomes one kernel CCB
  * command and is complete when the microkernel has finished it. A microkernel
- * that counts finished jobs (PVRSGX_UKFW_DONE_SEQ) interrupts for each one, and
+ * that counts finished jobs (PVRSGX_UKFW_FEATURES_DONE_SEQ_FLAG) interrupts for each one, and
  * a slow poll is only a backstop; with an older one, completion is also polled
  * every jiffy while jobs are out.
  */
@@ -59,7 +59,18 @@
  * The SLC caches the USSE's requests; without invalidation, stale data from a previous
  * job persists across rmmod/insmod. SLC_CTRL_FLUSH_INV flushes and invalidates in one write. */
 #define SGX_CR_MASTER_SLC_CTRL_FLUSH_INV	0x4d34	/* flush + invalidate register */
-#define SLC_FLUSH_INV_ALL			0xf0	/* b4 all, b5 vertex, b6 pixel, b7 event */
+/*
+ * SLC_CTRL_FLUSH_INV's b4-7, flush and invalidate at once: the whole cache,
+ * the vertex and pixel sides, the event PDS.
+ */
+#define SLC_FLUSH_INV_ALL_SHIFT			4
+#define SLC_FLUSH_INV_ALL_FLAG			BIT(SLC_FLUSH_INV_ALL_SHIFT)
+#define SLC_FLUSH_INV_VERTEX_SHIFT		5
+#define SLC_FLUSH_INV_VERTEX_FLAG		BIT(SLC_FLUSH_INV_VERTEX_SHIFT)
+#define SLC_FLUSH_INV_PIXEL_SHIFT		6
+#define SLC_FLUSH_INV_PIXEL_FLAG		BIT(SLC_FLUSH_INV_PIXEL_SHIFT)
+#define SLC_FLUSH_INV_EVENT_SHIFT		7
+#define SLC_FLUSH_INV_EVENT_FLAG		BIT(SLC_FLUSH_INV_EVENT_SHIFT)
 
 /*
  * Invalidate every cache a job's USSE code and data are fetched through, before
@@ -75,7 +86,8 @@
  */
 static void pvrsgx_cache_invalidate(struct pvrsgx_device *sdev)
 {
-	sgx_wr(sdev, SGX_CR_MASTER_SLC_CTRL_FLUSH_INV, SLC_FLUSH_INV_ALL);
+	sgx_wr(sdev, SGX_CR_MASTER_SLC_CTRL_FLUSH_INV, SLC_FLUSH_INV_ALL_FLAG |
+	       SLC_FLUSH_INV_VERTEX_FLAG | SLC_FLUSH_INV_PIXEL_FLAG | SLC_FLUSH_INV_EVENT_FLAG);
 	for (u32 c = 0; c < sdev->num_cores; c++) {
 		u32 bank = pvrsgx_core_bank(sdev, c);
 
@@ -107,9 +119,11 @@ static unsigned int pvrsgx_job_timeout_ms(const struct pvrsgx_device *sdev)
  * compares with zero and a render's first timeout gets a second.
  */
 #define PVRSGX_JOB_MAX_TIMEOUTS	5
+/* The progress words after the DPM's registers: the CCB's kick count. */
+#define PVRSGX_JOB_PROGRESS_KICKS	1
 
 static_assert(sizeof_field(struct pvrsgx_job, progress) ==
-	      (PVRSGX_DPM_PROGRESS_REGS + 1) * sizeof(u32));
+	      (PVRSGX_DPM_PROGRESS_REGS + PVRSGX_JOB_PROGRESS_KICKS) * sizeof(u32));
 
 /*
  * What moves while the GPU works on a render: the DPM's page state, as the TA
@@ -194,6 +208,10 @@ static unsigned int probe_list_3d;
 module_param(probe_list_3d, uint, 0644);
 MODULE_PARM_DESC(probe_list_3d, "Bring-up (SGX544): b0-3 list n = the transfer's VM, the cores' BIF_BANK0 3D index n; b4 bank 0's too (default 0, off)");
 static unsigned int probe_list_3d_live;
+/* probe_list_3d: b0-3 the list, b4 also bank 0. */
+#define PROBE_LIST_3D_LIST_MASK		GENMASK(3, 0)
+#define PROBE_LIST_3D_BANK0_SHIFT	4
+#define PROBE_LIST_3D_BANK0_FLAG	BIT(PROBE_LIST_3D_BANK0_SHIFT)
 
 /*
  * Bring-up, SGX544 (default none): reg,value pairs (up to 128) written just
@@ -394,7 +412,7 @@ static void context_release(struct kref *ref)
 	 * the same addresses reads this one's.
 	 */
 	mutex_lock(&sdev->ccb_lock);
-	sdev->fw.cache_control |= PVRSGX_CC_INVAL_DATA;
+	sdev->fw.cache_control |= PVRSGX_CC_INVAL_DATA_FLAG;
 	mutex_unlock(&sdev->ccb_lock);
 	pvrsgx_vm_put(ctx->vm);
 	pvrsgx_usage_put(ctx->usage);
@@ -413,7 +431,7 @@ static void context_put(struct pvrsgx_context *ctx)
 
 /*
  * How many completions the microkernel reports beyond those accounted, when it
- * counts them (PVRSGX_UKFW_DONE_SEQ); otherwise -1. It counts jobs, in order,
+ * counts them (PVRSGX_UKFW_FEATURES_DONE_SEQ_FLAG); otherwise -1. It counts jobs, in order,
  * and the no-ops the kernel sends that are not jobs (job_completions()); not
  * POWER.
  */
@@ -421,7 +439,7 @@ static s64 jobs_finished(struct pvrsgx_device *sdev)
 {
 	const struct pvrsgx_fw_ta3d_ctl *t = sdev->fw.cpu[PVRSGX_FW_TA3DCTL];
 
-	if (!(sdev->fw.features & PVRSGX_UKFW_DONE_SEQ))
+	if (!(sdev->fw.features & PVRSGX_UKFW_FEATURES_DONE_SEQ_FLAG))
 		return -1;
 	return (u32)(READ_ONCE(t->done_seq) - sdev->done_seq);
 }
@@ -459,7 +477,7 @@ bool pvrsgx_job_oldest_done(struct pvrsgx_device *sdev)
 
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	job = list_first_entry_or_null(&sdev->active, struct pvrsgx_job, node);
-	done = job && (sdev->fw.features & PVRSGX_UKFW_DONE_SEQ ?
+	done = job && (sdev->fw.features & PVRSGX_UKFW_FEATURES_DONE_SEQ_FLAG ?
 		       jobs_finished(sdev) >= job_completions(sdev, job) :
 		       job_done(job, pvrsgx_ccb_consumed(sdev)));
 	spin_unlock_irqrestore(&sdev->fence_lock, flags);
@@ -569,7 +587,7 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 	/* With a count the interrupt does it, and the poll is only a backstop. */
 	if (more)
 		mod_delayed_work(sdev->wq, &sdev->poll_work,
-				 sdev->fw.features & PVRSGX_UKFW_DONE_SEQ ? HZ / 10 : 1);
+				 sdev->fw.features & PVRSGX_UKFW_FEATURES_DONE_SEQ_FLAG ? HZ / 10 : 1);
 }
 
 static void reap_work_fn(struct work_struct *work)
@@ -600,6 +618,15 @@ static void poll_work_fn(struct work_struct *work)
 }
 
 /*
+ * SGX530: how long the USE reset above waits: for the ISP's and the 2D's
+ * clocks to go off, 20 to 40 us a look, 50 looks at most; and each half of
+ * the reset pulse, 10 to 20 us.
+ */
+#define SGX530_USE_RESET_CLOCKS_WAIT_US	20
+#define SGX530_USE_RESET_CLOCKS_POLLS	50
+#define SGX530_USE_RESET_PULSE_US	10
+
+/*
  * SGX530: a transfer leaves the USE holding a resource; reset until the
  * missing free is found. Only when idle: no job, and the ISP's (b4) and
  * 2D's (b0) clocks off. The USE's, TSP's and TA's stay on with no job
@@ -608,7 +635,7 @@ static void poll_work_fn(struct work_struct *work)
 static void sgx530_use_reset(struct pvrsgx_device *sdev)
 {
 	const struct pvrsgx_core_regs *cr = sdev->cr;
-	const u32 busy = BIT(4) | BIT(0);
+	const u32 busy = SGX_CR_CLKGATESTATUS_ISP_FLAG | SGX_CR_CLKGATESTATUS_2D_FLAG;
 	unsigned long flags;
 	bool idle;
 
@@ -620,19 +647,19 @@ static void sgx530_use_reset(struct pvrsgx_device *sdev)
 	if (!idle)
 		return;
 	for (int i = 0; sgx_rd(sdev, cr->clkgatestatus) & busy; i++) {
-		if (i == 50) {
+		if (i == SGX530_USE_RESET_CLOCKS_POLLS) {
 			drm_dbg_ratelimited(&sdev->base, "SGX530 USE reset skipped: clocks 0x%08x\n",
 					    sgx_rd(sdev, cr->clkgatestatus));
 			return;
 		}
-		usleep_range(20, 40);
+		usleep_range(SGX530_USE_RESET_CLOCKS_WAIT_US, 2 * SGX530_USE_RESET_CLOCKS_WAIT_US);
 	}
-	sgx_wr(sdev, SGX_CR_SOFT_RESET, BIT(4));
+	sgx_wr(sdev, SGX_CR_SOFT_RESET, SGX_CR_SOFT_RESET_USE_RESET_FLAG);
 	sgx_rd(sdev, SGX_CR_SOFT_RESET);
-	usleep_range(10, 20);
+	usleep_range(SGX530_USE_RESET_PULSE_US, 2 * SGX530_USE_RESET_PULSE_US);
 	sgx_wr(sdev, SGX_CR_SOFT_RESET, 0);
 	sgx_rd(sdev, SGX_CR_SOFT_RESET);
-	usleep_range(10, 20);
+	usleep_range(SGX530_USE_RESET_PULSE_US, 2 * SGX530_USE_RESET_PULSE_US);
 }
 
 static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
@@ -710,12 +737,14 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 		sdev->transfers_submitted++;
 		mutex_unlock(&sdev->kobj_lock);
 		sgx530_use_reset(sdev);
-		if ((READ_ONCE(probe_list_3d) & 0xf) && sdev->family->core == PVRSGX_CORE_SGX544) {
+		if ((READ_ONCE(probe_list_3d) & PROBE_LIST_3D_LIST_MASK) &&
+		    sdev->family->core == PVRSGX_CORE_SGX544) {
 			u32 l3 = READ_ONCE(probe_list_3d);
 
-			pvrsgx_probe_list3d(sdev, l3 & 0xf, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu),
-					    l3 & 0x10);
-			WRITE_ONCE(probe_list_3d_live, l3 & 0xf);
+			pvrsgx_probe_list3d(sdev, l3 & PROBE_LIST_3D_LIST_MASK,
+					    pvrsgx_mmu_pd_addr(job->ctx->vm->mmu),
+					    l3 & PROBE_LIST_3D_BANK0_FLAG);
+			WRITE_ONCE(probe_list_3d_live, l3 & PROBE_LIST_3D_LIST_MASK);
 		}
 		if (sdev->family->core == PVRSGX_CORE_SGX544) {
 			/*
@@ -1223,7 +1252,7 @@ int pvrsgx_ioctl_create_context(struct drm_device *drm, void *data, struct drm_f
 	if (args->type == DRM_POWERVR_SGX_CTX_TYPE_TRANSFER && args->param_buffer_pages)
 		return -EINVAL;
 	if (args->param_buffer_pages &&
-	    (args->param_buffer_pages < 0x100 ||
+	    (args->param_buffer_pages < PVRSGX_PB_MIN_PAGES ||
 	     args->param_buffer_pages > pvrsgx_heaps(to_pvrsgx_device(drm))->pb_max_pages))
 		return -EINVAL;
 

@@ -40,6 +40,9 @@ struct krange {
 };
 
 /* Each range in the core's layout (pvrsgx_core.c). */
+/* The firmware's own arenas in the kernel data and code heaps take this much. */
+#define PVRSGX_KRANGE_ARENA_SKIP_BYTES	0x10000
+
 static struct krange krange(const struct pvrsgx_device *sdev, enum pvrsgx_krange r)
 {
 	const struct pvrsgx_heap_layout *h = pvrsgx_heaps(sdev);
@@ -47,12 +50,14 @@ static struct krange krange(const struct pvrsgx_device *sdev, enum pvrsgx_krange
 	switch (r) {
 	case PVRSGX_KRANGE_KDATA:	/* past the firmware's own arenas (pvrsgx_fw.c) */
 		/* The same EDM-protection rule as the firmware's data arena. */
-		return (struct krange){ h->kernel_data.base + 0x10000, h->kernel_data.end,
+		return (struct krange){ h->kernel_data.base + PVRSGX_KRANGE_ARENA_SKIP_BYTES,
+					h->kernel_data.end,
 					SGX_MMU_PTE_CACHECONSISTENT_FLAG |
 					(pvrsgx_data_edmprotect(sdev->family) ?
 					 SGX_MMU_PTE_EDMPROTECT_FLAG : 0) };
 	case PVRSGX_KRANGE_KCODE:
-		return (struct krange){ h->kernel_code.base + 0x10000, h->kernel_code.end,
+		return (struct krange){ h->kernel_code.base + PVRSGX_KRANGE_ARENA_SKIP_BYTES,
+					h->kernel_code.end,
 					SGX_MMU_PTE_CACHECONSISTENT_FLAG };
 	case PVRSGX_KRANGE_SYNC:
 		return (struct krange){ h->sync.base, h->sync.end, SGX_MMU_PTE_CACHECONSISTENT_FLAG };
@@ -116,7 +121,7 @@ struct pvrsgx_kobj *pvrsgx_kobj_create(struct pvrsgx_device *sdev, enum pvrsgx_k
 		o->vm = pvrsgx_vm_get(vm);
 	}
 	mutex_lock(&sdev->ccb_lock);
-	sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PT | PVRSGX_CC_INVAL_BIF_PD;
+	sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PT_FLAG | PVRSGX_CC_INVAL_BIF_PD_FLAG;
 	mutex_unlock(&sdev->ccb_lock);
 	return o;
 
@@ -213,7 +218,7 @@ void pvrsgx_kobj_reap(struct pvrsgx_device *sdev, u64 renders_done, u64 transfer
 			kobj_unmap(o);
 		/* The next command carries the invalidate. */
 		mutex_lock(&sdev->ccb_lock);
-		sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PT | PVRSGX_CC_INVAL_BIF_PD;
+		sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PT_FLAG | PVRSGX_CC_INVAL_BIF_PD_FLAG;
 		seq = sdev->ccb_issued + 1;
 		mutex_unlock(&sdev->ccb_lock);
 	}

@@ -498,7 +498,7 @@ void pvrsgx_reset(struct pvrsgx_device *sdev, bool recovery)
 static void vdc_ack(struct pvrsgx_device *sdev)
 {
 	if (sdev->vdc)
-		writel(PVRSGX_VDC_IRQ_SGX, sdev->vdc + PVRSGX_VDC_INT_IDENTITY);
+		writel(PVRSGX_VDC_IRQ_SGX_FLAG, sdev->vdc + PVRSGX_VDC_INT_IDENTITY);
 }
 
 /* Lets the SGX's bit through the display's mask and enable, or stops it. */
@@ -510,11 +510,11 @@ static void vdc_irq_enable(struct pvrsgx_device *sdev, bool on)
 
 	if (on) {
 		vdc_ack(sdev);
-		writel(mask & ~PVRSGX_VDC_IRQ_SGX, vdc + PVRSGX_VDC_INT_MASK);
-		writel(enable | PVRSGX_VDC_IRQ_SGX, vdc + PVRSGX_VDC_INT_ENABLE);
+		writel(mask & ~PVRSGX_VDC_IRQ_SGX_FLAG, vdc + PVRSGX_VDC_INT_MASK);
+		writel(enable | PVRSGX_VDC_IRQ_SGX_FLAG, vdc + PVRSGX_VDC_INT_ENABLE);
 	} else {
-		writel(enable & ~PVRSGX_VDC_IRQ_SGX, vdc + PVRSGX_VDC_INT_ENABLE);
-		writel(mask | PVRSGX_VDC_IRQ_SGX, vdc + PVRSGX_VDC_INT_MASK);
+		writel(enable & ~PVRSGX_VDC_IRQ_SGX_FLAG, vdc + PVRSGX_VDC_INT_ENABLE);
+		writel(mask | PVRSGX_VDC_IRQ_SGX_FLAG, vdc + PVRSGX_VDC_INT_MASK);
 		vdc_ack(sdev);
 	}
 }
@@ -599,7 +599,7 @@ static irqreturn_t pvrsgx_irq(int irq, void *arg)
 	 */
 	if (pvrsgx_job_oldest_done(sdev) ||
 	    (pvrsgx_fw_hostctl(sdev, HOSTCTL_INTERRUPT_FLAGS) &
-	     ~pvrsgx_fw_hostctl(sdev, HOSTCTL_INTERRUPT_CLEAR) & HOSTCTL_INTERRUPT_ACTIVE_POWER) ||
+	     ~pvrsgx_fw_hostctl(sdev, HOSTCTL_INTERRUPT_CLEAR) & HOSTCTL_INTERRUPT_ACTIVE_POWER_FLAG) ||
 	    pvrsgx_fw_hostctl(sdev, HOSTCTL_UK_LOCKUPS) != READ_ONCE(sdev->uk_lockups))
 		return IRQ_WAKE_THREAD;
 	return IRQ_HANDLED;
@@ -625,9 +625,9 @@ static irqreturn_t pvrsgx_irq_thread(int irq, void *arg)
 	 * The microkernel's idle notice: acknowledge it in the interrupt clear word.
 	 * Powering down is runtime PM's business, so nothing else happens here.
 	 */
-	if ((flags & ~clear) & HOSTCTL_INTERRUPT_ACTIVE_POWER)
+	if ((flags & ~clear) & HOSTCTL_INTERRUPT_ACTIVE_POWER_FLAG)
 		pvrsgx_fw_hostctl_set(sdev, HOSTCTL_INTERRUPT_CLEAR,
-				      clear | HOSTCTL_INTERRUPT_ACTIVE_POWER);
+				      clear | HOSTCTL_INTERRUPT_ACTIVE_POWER_FLAG);
 
 	pvrsgx_job_process_done(sdev);
 	return IRQ_HANDLED;

@@ -28,10 +28,16 @@ struct seq_buf;
 /* Each USE code base register covers a 512 KiB window. */
 #define PVRSGX_USSE_WINDOW_LOG2		19
 #define PVRSGX_USSE_PIXEL_BASE_INDEX	0
+#define PVRSGX_USSE_PIXEL_BASES		10	/* code bases 0-9 reach it */
 #define PVRSGX_USSE_VERTEX_BASE_INDEX	10
+#define PVRSGX_USSE_VERTEX_BASES	4	/* code bases 10-13 reach it */
 #define PVRSGX_USSE_SPARE_BASE_INDEX	14
 #define PVRSGX_USSE_UKERNEL_BASE_INDEX	15
 
+/*
+ * Feature bits of the microkernel file's header. The header holds them in a
+ * word, so this is a word stem: the number each bit's meaning was given.
+ */
 /* Host control block words. */
 #define HOSTCTL_INIT_STATUS		0
 #define HOSTCTL_POWER_STATUS		1
@@ -44,39 +50,61 @@ struct seq_buf;
 #define HOSTCTL_FLAGS			15
 
 /* HOSTCTL_FLAGS: the host writes the background object's PDS words. */
-#define HOSTCTL_HOST_BGBLOCK		BIT(0)
+#define HOSTCTL_FLAGS_HOST_BGBLOCK_SHIFT	0
+#define HOSTCTL_FLAGS_HOST_BGBLOCK_FLAG	BIT(HOSTCTL_FLAGS_HOST_BGBLOCK_SHIFT)
 
-/* Feature bits of the microkernel file's header. */
-#define PVRSGX_UKFW_CLEANUP_V2		BIT(0)	/* accepted, unused */
-#define PVRSGX_UKFW_SECURE		BIT(1)
+/*
+ * init_status and power_status (docs/UKERNEL.md, the host control block):
+ * single bits written by the microkernel or the host.
+ */
+#define HOSTCTL_INIT_STATUS_COMPLETE_SHIFT	0
+#define HOSTCTL_INIT_STATUS_COMPLETE_FLAG \
+				BIT(HOSTCTL_INIT_STATUS_COMPLETE_SHIFT)
+#define HOSTCTL_POWER_STATUS_POWEROFF_COMPLETE_SHIFT	3
+#define HOSTCTL_POWER_STATUS_POWEROFF_COMPLETE_FLAG \
+				BIT(HOSTCTL_POWER_STATUS_POWEROFF_COMPLETE_SHIFT)
+
+/* interrupt_flags and interrupt_clear: the same two bits in both words. */
+/* Hardware recovery: a lockup the microkernel detected. */
+#define HOSTCTL_INTERRUPT_HWR_SHIFT	0
+#define HOSTCTL_INTERRUPT_HWR_FLAG	BIT(HOSTCTL_INTERRUPT_HWR_SHIFT)
+/* Active power: idle, the host may power off. */
+#define HOSTCTL_INTERRUPT_ACTIVE_POWER_SHIFT	1
+#define HOSTCTL_INTERRUPT_ACTIVE_POWER_FLAG	BIT(HOSTCTL_INTERRUPT_ACTIVE_POWER_SHIFT)
+
+#define PVRSGX_UKFW_FEATURES_CLEANUP_V2_SHIFT	0	/* accepted, unused */
+#define PVRSGX_UKFW_FEATURES_CLEANUP_V2_FLAG	BIT(PVRSGX_UKFW_FEATURES_CLEANUP_V2_SHIFT)
+#define PVRSGX_UKFW_FEATURES_SECURE_SHIFT	1
+#define PVRSGX_UKFW_FEATURES_SECURE_FLAG	BIT(PVRSGX_UKFW_FEATURES_SECURE_SHIFT)
 /* It counts finished jobs in pvrsgx_fw_ta3d_ctl.done_seq, then interrupts. */
-#define PVRSGX_UKFW_DONE_SEQ		BIT(2)
+#define PVRSGX_UKFW_FEATURES_DONE_SEQ_SHIFT	2
+#define PVRSGX_UKFW_FEATURES_DONE_SEQ_FLAG	BIT(PVRSGX_UKFW_FEATURES_DONE_SEQ_SHIFT)
 /*
  * Runs on list 0 with the jobs, directories from the PD table, the firmware
  * directory back on list 0 before any completion (single-context cores).
  */
-#define PVRSGX_UKFW_SINGLE_CONTEXT	BIT(3)
+#define PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_SHIFT	3
+#define PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_FLAG \
+				BIT(PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_SHIFT)
 /*
  * At a render's completion (partial ones too), adds the ISP's eight
  * visibility counters into the 8 words render_details.vis_results names.
  */
-#define PVRSGX_UKFW_VIS_RESULTS		BIT(4)
+#define PVRSGX_UKFW_FEATURES_VIS_RESULTS_SHIFT	4
+#define PVRSGX_UKFW_FEATURES_VIS_RESULTS_FLAG	BIT(PVRSGX_UKFW_FEATURES_VIS_RESULTS_SHIFT)
 /*
  * SGX530: transfer command words 17-22 are ISP_ZLSCTL, the depth and stencil
  * load and store bases and BIF_ZLS_REQ_BASE (struct pvrsgx_fw_transfer_cmd).
  */
-#define PVRSGX_UKFW_SGX530_ZLS		BIT(5)
+#define PVRSGX_UKFW_FEATURES_SGX530_ZLS_SHIFT	5
+#define PVRSGX_UKFW_FEATURES_SGX530_ZLS_FLAG	BIT(PVRSGX_UKFW_FEATURES_SGX530_ZLS_SHIFT)
 /*
  * It invalidates the data cache itself: at the start of every event task and
  * before each transfer's 3D kick. An image without it (built UK_DCU_INVAL=0)
  * leaves the host to invalidate the cache once at init, before the init kick.
  */
-#define PVRSGX_UKFW_DCU_INVAL		BIT(6)
-
-#define HOSTCTL_INIT_COMPLETE		BIT(0)
-#define HOSTCTL_POWMAN_POWEROFF_COMPLETE BIT(3)
-#define HOSTCTL_INTERRUPT_HWR		BIT(0)
-#define HOSTCTL_INTERRUPT_ACTIVE_POWER	BIT(1)
+#define PVRSGX_UKFW_FEATURES_DCU_INVAL_SHIFT	6
+#define PVRSGX_UKFW_FEATURES_DCU_INVAL_FLAG	BIT(PVRSGX_UKFW_FEATURES_DCU_INVAL_SHIFT)
 
 int pvrsgx_fw_init(struct pvrsgx_device *sdev);
 int pvrsgx_fw_pd_slot_get(struct pvrsgx_device *sdev, u32 pd);

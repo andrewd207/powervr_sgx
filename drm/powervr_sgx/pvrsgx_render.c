@@ -49,7 +49,6 @@
 /* 2x in X and in Y, ORed with the core's te_aa */
 #define TE_AA_4X		(BIT(31) | BIT(30))
 #define F32_1E_6		0x358637bd	/* 1e-6 as a float; the TA's tile color clear too */
-#define RT_MAX_DIM		2048
 
 static u32 f32_one(void)
 {
@@ -239,7 +238,7 @@ int pvrsgx_pb_map(struct pvrsgx_vm *vm, struct pvrsgx_pb *pb)
 	kref_get(&pb->ref);
 	vm->pb = pb;
 	mutex_lock(&sdev->ccb_lock);
-	sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PT | PVRSGX_CC_INVAL_BIF_PD;
+	sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PT_FLAG | PVRSGX_CC_INVAL_BIF_PD_FLAG;
 	mutex_unlock(&sdev->ccb_lock);
 out:
 	mutex_unlock(&vm->lock);
@@ -618,7 +617,7 @@ struct pvrsgx_rt_dataset *pvrsgx_rtds_create(struct pvrsgx_context *ctx, u32 w, 
 	err = err ?: pvrsgx_kobj_new(sdev, &s->ta40, PVRSGX_KRANGE_TADATA, 0x40, 0, vm);
 	err = err ?: pvrsgx_kobj_new(sdev, &s->ta50, PVRSGX_KRANGE_TADATA, 0x50, 0, vm);
 	/* Occlusion-query result blocks, which the microkernel writes. */
-	if (sdev->fw.features & PVRSGX_UKFW_VIS_RESULTS)
+	if (sdev->fw.features & PVRSGX_UKFW_FEATURES_VIS_RESULTS_FLAG)
 		err = err ?: pvrsgx_kobj_new(sdev, &s->vis, PVRSGX_KRANGE_KDATA,
 					     PVRSGX_VIS_SLOTS * 32, 0, NULL);
 	for (int i = 0; i < 2; i++) {
@@ -672,7 +671,7 @@ int pvrsgx_ioctl_create_rt_dataset(struct drm_device *drm, void *data, struct dr
 
 	if (args->flags || (args->samples > 1 && args->samples != 4) || !args->width ||
 	    !args->height ||
-	    args->width > RT_MAX_DIM || args->height > RT_MAX_DIM)
+	    args->width > PVRSGX_RT_MAX_DIM || args->height > PVRSGX_RT_MAX_DIM)
 		return -EINVAL;
 	if (args->samples > to_pvrsgx_device(drm)->family->cmds->max_samples)
 		return -EOPNOTSUPP;

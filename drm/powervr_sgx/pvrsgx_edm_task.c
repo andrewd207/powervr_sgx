@@ -115,8 +115,12 @@
 #define EDM_PTE_FLAGS		(SGX_MMU_PTE_WRITEONLY_FLAG | SGX_MMU_PTE_READONLY_FLAG | \
 				 SGX_MMU_PTE_CACHECONSISTENT_FLAG | SGX_MMU_PTE_EDMPROTECT_FLAG)
 
-#define EDM_ACT_RESET		BIT(0)
-#define EDM_ACT_RUN		BIT(1)
+/* The data master at b0-1 of code base 15's value (the register puts it higher). */
+#define EDM_CB15_DM_MASK	GENMASK(1, 0)
+#define EDM_ACT_RESET_SHIFT	0
+#define EDM_ACT_RESET_FLAG	BIT(EDM_ACT_RESET_SHIFT)
+#define EDM_ACT_RUN_SHIFT	1
+#define EDM_ACT_RUN_FLAG	BIT(EDM_ACT_RUN_SHIFT)
 
 enum edm_prereset {
 	EDM_PRERESET_AUTO,
@@ -308,8 +312,10 @@ static void edm_layout(const struct pvrsgx_device *sdev, const struct edm_params
 	if (!(sdev->family->features & PVRSGX_FEATURE_EDM_VERTEX_PDSADDR_FULL_RANGE))
 		l->event_pds_base -= (u32)h->pds_pixel.base;
 	l->cb15 = p->cb15_auto ? (l->page >> cr->use_code_base_addr_shift) |
-				 d->use_code_base_dm << cr->use_code_base_dm_shift : p->cb15;
-	l->off_field = (p->unit_bytes ? p->code_off : p->code_off / 8) << 4;
+				 FIELD_PREP(EDM_CB15_DM_MASK, d->use_code_base_dm) <<
+				 cr->use_code_base_dm_shift : p->cb15;
+	l->off_field = (p->unit_bytes ? p->code_off : p->code_off / PDS_BYTES_PER_INSN) <<
+		       PDS_DOUTU_CODE_OFF_SHIFT;
 	for (int i = 0; i < 3; i++)
 		l->doutu[i] = p->doutu_auto[i] ? d->doutu[i] | (i ? 0 : l->off_field) :
 						 p->doutu[i];
@@ -403,9 +409,9 @@ static int edm_parse(struct pvrsgx_edm_task *t, char *line, unsigned int *act)
 			continue;
 		if (!val) {
 			if (!strcmp(tok, "run"))
-				*act |= EDM_ACT_RUN;
+				*act |= EDM_ACT_RUN_FLAG;
 			else if (!strcmp(tok, "reset"))
-				*act |= EDM_ACT_RESET;
+				*act |= EDM_ACT_RESET_FLAG;
 			else if (!strcmp(tok, "defaults"))
 				edm_defaults(t->sdev, &p);
 			else
@@ -509,7 +515,7 @@ static void edm_image(struct pvrsgx_edm_task *t, const struct edm_layout *l)
 	pds.w[pvrsgx_pds_ds_word(PDS_D0(0), il)] = l->doutu[0];
 	pds.w[pvrsgx_pds_ds_word(PDS_D0(1), il)] = l->doutu[1];
 	pds.w[pvrsgx_pds_ds_word(PDS_D1(0), il)] = l->doutu[2];
-	pvrsgx_pds_movs(&pds, PDS_DOUTU, PDS_D0(0), PDS_D0(1), PDS_D1(0), PDS_D0(0));
+	pvrsgx_pds_movs(&pds, PDS_DOUT_DEST_DOUTU, PDS_D0(0), PDS_D0(1), PDS_D1(0), PDS_D0(0));
 	pvrsgx_pds_halt(&pds);
 }
 
@@ -843,9 +849,9 @@ static ssize_t edm_task_write(struct file *file, const char __user *ubuf, size_t
 	if (!err && act) {
 		err = pvrsgx_debugfs_hw_get(sdev, &idx);
 		if (!err) {
-			if (act & EDM_ACT_RESET)
+			if (act & EDM_ACT_RESET_FLAG)
 				edm_reset(t);
-			if (act & EDM_ACT_RUN)
+			if (act & EDM_ACT_RUN_FLAG)
 				err = edm_run(t);
 			pvrsgx_debugfs_hw_put(sdev, idx);
 		}

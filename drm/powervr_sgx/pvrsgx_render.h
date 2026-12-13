@@ -53,8 +53,13 @@ struct pvrsgx_render_ctx {
 	bool sent;
 };
 
+/* The largest render target, in pixels: LIMITS_GET's rt_max_width and height. */
+#define PVRSGX_RT_MAX_DIM	2048
+
 /* 16 MiB: the device's one PB holds every client's scenes (pvrsgx_render.c). */
 #define PVRSGX_PB_DEFAULT_PAGES	0x1000
+/* The smallest PB a context may ask for; also LIMITS_GET's pb_min_pages. */
+#define PVRSGX_PB_MIN_PAGES	0x100
 
 /*
  * Pages the PB holds beyond what a context asks for: the DPM's thresholds count

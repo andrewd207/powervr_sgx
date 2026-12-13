@@ -84,7 +84,7 @@ static int ccb_write(struct pvrsgx_device *sdev, enum pvrsgx_kcmd type, u32 cach
 	cmd = (u32 *)sdev->fw.cpu[PVRSGX_FW_CCB] + wo * PVRSGX_CCB_CMD_WORDS;
 	cmd[0] = type;
 	cmd[1] = cache_control;
-	memcpy(&cmd[2], data, 6 * sizeof(u32));
+	memcpy(&cmd[2], data, (PVRSGX_CCB_CMD_WORDS - 2) * sizeof(u32));
 
 	/* Command, then offset, then doorbell. */
 	wmb();
@@ -94,7 +94,7 @@ static int ccb_write(struct pvrsgx_device *sdev, enum pvrsgx_kcmd type, u32 cach
 	if (seq)
 		*seq = sdev->ccb_issued;
 	spin_unlock_irq(&sdev->ccb_spin);
-	kick = (*(u32 *)sdev->fw.cpu[PVRSGX_FW_KICKER] + 1) & 0xff;
+	kick = (*(u32 *)sdev->fw.cpu[PVRSGX_FW_KICKER] + 1) & PVRSGX_CCB_KICKER_COUNT_MASK;
 	if (!kick && (sdev->family->quirks & PVRSGX_QUIRK_KICKER_SKIP_ZERO))
 		kick = 1;
 	*(u32 *)sdev->fw.cpu[PVRSGX_FW_KICKER] = kick;
@@ -127,10 +127,10 @@ static int ccb_split_inval(struct pvrsgx_device *sdev, u32 *cache_control)
 	int err;
 
 	if (!(sdev->family->quirks & PVRSGX_QUIRK_BRN_28889) ||
-	    !(*cache_control & PVRSGX_CC_INVAL_DATA) ||
-	    !(*cache_control & ~PVRSGX_CC_INVAL_DATA))
+	    !(*cache_control & PVRSGX_CC_INVAL_DATA_FLAG) ||
+	    !(*cache_control & ~PVRSGX_CC_INVAL_DATA_FLAG))
 		return 0;
-	err = ccb_write(sdev, PVRSGX_KCMD_PROCESS_QUEUES, *cache_control & ~PVRSGX_CC_INVAL_DATA,
+	err = ccb_write(sdev, PVRSGX_KCMD_PROCESS_QUEUES, *cache_control & ~PVRSGX_CC_INVAL_DATA_FLAG,
 			none, &seq);
 	if (err)
 		return err;
@@ -143,7 +143,7 @@ static int ccb_split_inval(struct pvrsgx_device *sdev, u32 *cache_control)
 		drm_err(&sdev->base, "BIF invalidate not taken (BRN_28889)\n");
 		return err;
 	}
-	*cache_control = PVRSGX_CC_INVAL_DATA;
+	*cache_control = PVRSGX_CC_INVAL_DATA_FLAG;
 	return 0;
 }
 

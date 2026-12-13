@@ -24,7 +24,14 @@
 #include "pvrsgx_job.h"
 #include "pvrsgx_mmu.h"
 #include "pvrsgx_render.h"
+#include "pvrsgx_ta.h"
 #include "pvrsgx_vm.h"
+
+/* The largest register offset probe_read and probe_dump take, and its alignment. */
+#define PVRSGX_DUMP_REG_MAX		0x4000
+#define PVRSGX_DUMP_REG_ALIGN_MASK	GENMASK(1, 0)
+/* Changed probe_kpage words one dump lists. */
+#define PVRSGX_DUMP_KPAGE_MAX_CHANGED	64
 
 /*
  * Bring-up, read only (off unless read_ukregs=1, SGX530 only): the registers the
@@ -44,8 +51,9 @@ MODULE_PARM_DESC(probe_read, "Bring-up (SGX530, with read_ukregs): register offs
 static void dump_ukregs(struct seq_buf *sb, struct pvrsgx_device *sdev)
 {
 	static const u16 regs[] = {
-		0x138, 0x218, 0x274, 0x408, 0x624, 0x628, 0x630, 0x700,
-		0x710, 0x724, 0x72c, 0x734, 0x804, 0xa74,
+		SGX544_CR_0138_RAW, 0x218, 0x274, SGX544_CR_3D_0408_RAW, 0x624, 0x628, 0x630,
+		SGX544_TA_DPM_HEAD, SGX544_TA_DPM_PREV, SGX544_TA_DPM_TAKEN,
+		SGX544_TA_DPM_TAKEN2, 0x734, SGX544_CR_0804, SGX544_CR_0A74,
 		/* the EDM-task progress pair the vendor's host XORs (sgx530-vendor-setup.md §7) */
 		0xb10, 0xb1c,
 	};
@@ -56,7 +64,8 @@ static void dump_ukregs(struct seq_buf *sb, struct pvrsgx_device *sdev)
 		seq_buf_printf(sb, "UK_READ              0x%04x 0x%08x\n", regs[i],
 			       sgx_rd(sdev, regs[i]));
 	for (int i = 0; i < pvrsgx_probe_read_n; i++)
-		if (pvrsgx_probe_read[i] < 0x4000 && !(pvrsgx_probe_read[i] & 3))
+		if (pvrsgx_probe_read[i] < PVRSGX_DUMP_REG_MAX &&
+		    !(pvrsgx_probe_read[i] & PVRSGX_DUMP_REG_ALIGN_MASK))
 			seq_buf_printf(sb, "PROBE_READ           0x%04x 0x%08x\n",
 				       pvrsgx_probe_read[i], sgx_rd(sdev, pvrsgx_probe_read[i]));
 	if (sdev->fw.probe_kpage.pages) {
@@ -65,7 +74,7 @@ static void dump_ukregs(struct seq_buf *sb, struct pvrsgx_device *sdev)
 
 		for (u32 i = 0; i < SGX_MMU_PAGE_SIZE / 4; i++)
 			if (w[i] != (sdev->fw.probe_kpage_fill ? sdev->fw.probe_kpage_val :
-				     PROBE_KPAGE_WORD(i)) && n++ < 64)
+				     PROBE_KPAGE_WORD(i)) && n++ < PVRSGX_DUMP_KPAGE_MAX_CHANGED)
 				seq_buf_printf(sb, "PROBE_KPAGE          0x%08x 0x%08x\n",
 					       sdev->fw.probe_kpage.dev_addr + i * 4, w[i]);
 		seq_buf_printf(sb, "PROBE_KPAGE          %d words changed\n", n);
@@ -93,13 +102,16 @@ MODULE_PARM_DESC(probe_dump, "Bring-up (MP parts): register offsets in the whole
 static void dump_mp_regs(struct seq_buf *sb, struct pvrsgx_device *sdev)
 {
 	static const u16 regs[] = {
-		0x0008, 0x0118, 0x012c, 0x0138, 0x0b10, 0x0b1c, 0x0a74,
+		0x0008, 0x0118, SGX_CR_EVENT_STATUS, SGX544_CR_0138_RAW, 0x0b10, 0x0b1c,
+		SGX544_CR_0A74,
 		SGX_CR_BIF_INT_STAT, SGX_CR_BIF_FAULT, 0x0c78, 0x0c38,
 		/* T3_CMD (ukernel/cores/sgx545.py) and T3_CONST */
-		0x04c4, 0x04bc, 0x04b8, 0x0404, 0x0408, 0x0414, 0x0cac, 0x042c, 0x04c8,
-		0x0a5c, 0x0a60, 0x0a64, 0x040c, 0x0410, 0x0400, 0x0ab8, 0x0148,
-		0x0480, 0x063c, 0x043c,
-		0x0428,	/* the 3D kick */
+		0x04c4, 0x04bc, 0x04b8, SGX544_CR_3D_0404_RAW, SGX544_CR_3D_0408_RAW,
+		SGX544_CR_3D_0414_RAW, 0x0cac, SGX544_CR_042C_RAW, 0x04c8,
+		0x0a5c, 0x0a60, 0x0a64, SGX544_CR_3D_040C_RAW, SGX544_CR_3D_0410_RAW,
+		SGX544_CR_3D_0400_RAW, 0x0ab8, 0x0148,
+		0x0480, 0x063c, SGX544_CR_043C_RAW,
+		SGX544_CR_0428_RAW,	/* the 3D kick */
 	};
 	const struct pvrsgx_core_mp *mp = sdev->family->mp;
 

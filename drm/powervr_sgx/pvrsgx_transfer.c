@@ -167,7 +167,7 @@ int pvrsgx_transfer_job_init(struct drm_file *file, struct pvrsgx_job *job,
 		err = -EOPNOTSUPP;
 	/* ZLS needs a microkernel that programs it. */
 	if (!err && (present & BIT_ULL(DRM_POWERVR_SGX_EXT_SGX530_ZLS)) &&
-	    !(sdev->fw.features & PVRSGX_UKFW_SGX530_ZLS))
+	    !(sdev->fw.features & PVRSGX_UKFW_FEATURES_SGX530_ZLS_FLAG))
 		err = -EOPNOTSUPP;
 	err = err ?: pvrsgx_cmd_take(sdev, def, &cctx, vm, &tj->xfer, present);
 	if (err)

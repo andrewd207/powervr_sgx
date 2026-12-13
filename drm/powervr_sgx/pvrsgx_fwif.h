@@ -37,7 +37,7 @@ struct pvrsgx_fw_ta3d_ctl {
 	u32 kernel_pd;
 	/* private: the microkernel's own state, to the block's end (word 0x3f) */
 	u32 uk_60[15];
-	/* @done_seq: Jobs finished since the start, with PVRSGX_UKFW_DONE_SEQ. */
+	/* @done_seq: Jobs finished since the start, with PVRSGX_UKFW_FEATURES_DONE_SEQ_FLAG. */
 	u32 done_seq;
 	u32 uk_a0[24];
 };
@@ -378,7 +378,7 @@ struct pvrsgx_fw_render_details {
 	/**
 	 * @vis_results: 0, or the device address of the 8 words the microkernel
 	 * adds the ISP visibility counters into at the render's completion
-	 * (PVRSGX_UKFW_VIS_RESULTS).
+	 * (PVRSGX_UKFW_FEATURES_VIS_RESULTS_FLAG).
 	 */
 	u32 vis_results;
 	/* private: */
@@ -531,7 +531,7 @@ struct pvrsgx_fw_transfer_cmd {
 	u32 pad_40;
 	/* public: */
 	/*
-	 * SGX530 ZLS (PVRSGX_UKFW_SGX530_ZLS): words 17-22. Bases count from
+	 * SGX530 ZLS (PVRSGX_UKFW_FEATURES_SGX530_ZLS_FLAG): words 17-22. Bases count from
 	 * @zls_req_base; all 0 is no ZLS.
 	 */
 	/** @zls_ctl: ISP_ZLSCTL. */

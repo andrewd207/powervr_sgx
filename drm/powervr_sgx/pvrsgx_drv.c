@@ -109,10 +109,10 @@ static int pvrsgx_ioctl_dev_query(struct drm_device *drm, void *data, struct drm
 		 * known to work, to be raised when larger targets are tested.
 		 */
 		struct drm_powervr_sgx_dev_query_limits lim = {
-			.rt_max_width = 2048,
-			.rt_max_height = 2048,
+			.rt_max_width = PVRSGX_RT_MAX_DIM,
+			.rt_max_height = PVRSGX_RT_MAX_DIM,
 			.rt_max_samples = sdev->family->cmds->max_samples,
-			.pb_min_pages = 0x100,
+			.pb_min_pages = PVRSGX_PB_MIN_PAGES,
 			.pb_default_pages = pvrsgx_pb_default_pages(sdev),
 			.pb_max_pages = pvrsgx_heaps(sdev)->pb_max_pages,
 			.max_ta_kicks = PVRSGX_MAX_TA_KICKS,
@@ -162,7 +162,7 @@ static int pvrsgx_ioctl_dev_query(struct drm_device *drm, void *data, struct drm
 					 BIT(DRM_POWERVR_SGX_JOB_TYPE_TRANSFER));
 		c.render_exts = render ? pvrsgx_cmd_ext_mask(render) : 0;
 		/* Occlusion-query results need a microkernel that collects them. */
-		if (!(sdev->fw.features & PVRSGX_UKFW_VIS_RESULTS))
+		if (!(sdev->fw.features & PVRSGX_UKFW_FEATURES_VIS_RESULTS_FLAG))
 			c.render_exts &= ~BIT_ULL(DRM_POWERVR_SGX_EXT_VIS_RESULTS);
 		c.ta_kick_exts = kick ? pvrsgx_cmd_ext_mask(kick) : 0;
 		c.transfer_exts = xfer ? pvrsgx_cmd_ext_mask(xfer) : 0;
@@ -170,7 +170,7 @@ static int pvrsgx_ioctl_dev_query(struct drm_device *drm, void *data, struct drm
 			c.transfer_exts &= ~(BIT_ULL(DRM_POWERVR_SGX_EXT_SGX530_TRANSFER) |
 					     BIT_ULL(DRM_POWERVR_SGX_EXT_SGX530_ZLS));
 		/* ZLS needs a microkernel that programs it. */
-		if (!(sdev->fw.features & PVRSGX_UKFW_SGX530_ZLS))
+		if (!(sdev->fw.features & PVRSGX_UKFW_FEATURES_SGX530_ZLS_FLAG))
 			c.transfer_exts &= ~BIT_ULL(DRM_POWERVR_SGX_EXT_SGX530_ZLS);
 		return query_put(ptr, &args->size, &c, sizeof(c));
 	}
@@ -467,9 +467,13 @@ static void pvrsgx_shutdown(struct pci_dev *pdev)
 	pvrsgx_shutdown_common(pci_get_drvdata(pdev));
 }
 
+/* The SGX's own PCI functions: the CE5300's, and Clover Trail's. */
+#define PVRSGX_PCI_ID_CE5300		0x089b
+#define PVRSGX_PCI_ID_CLOVER_TRAIL	0x08cf
+
 static const struct pci_device_id pvrsgx_pci_ids[] = {
-	{ PCI_VDEVICE(INTEL, 0x089b), PVRSGX_PART_CE5300 },	/* SGX545 on its own function */
-	{ PCI_VDEVICE(INTEL, 0x08cf), PVRSGX_PART_CLOVER_TRAIL },	/* Atom Z2760 */
+	{ PCI_VDEVICE(INTEL, PVRSGX_PCI_ID_CE5300), PVRSGX_PART_CE5300 },	/* SGX545 on its own function */
+	{ PCI_VDEVICE(INTEL, PVRSGX_PCI_ID_CLOVER_TRAIL), PVRSGX_PART_CLOVER_TRAIL },	/* Atom Z2760 */
 	{ }
 };
 MODULE_DEVICE_TABLE(pci, pvrsgx_pci_ids);

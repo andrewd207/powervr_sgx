@@ -682,8 +682,11 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 					    l3 & 0x10);
 			WRITE_ONCE(probe_list_3d_live, l3 & 0xf);
 		}
-		if (sdev->family->core == 544)
+		if (sdev->family->core == 544) {
+			/* The kernel's own set-up first; probe_xfer_regs still overrides it. */
+			pvrsgx_transfer_sgx544_setup(sdev);
 			probe_xfer_regs_write(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+		}
 		/* Again after the register writes: a retiring job may have put idle back. */
 		if (READ_ONCE(probe_list0_hold)) {
 			pvrsgx_probe_list0(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));

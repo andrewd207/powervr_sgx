@@ -233,6 +233,53 @@ static void transfer_zls(struct pvrsgx_fw_transfer_cmd *cmd,
 	cmd->zls_req_base = base;
 }
 
+/*
+ * The SGX544's transfer set-up (sgx544-a31.md, "Driver integration plan", step
+ * 3): the 3D's registers a render on this core needs, which the blit's r3d line
+ * wrote through probe_xfer_regs. The kernel writes them before every transfer,
+ * at the values the A31's render was found to need.
+ *
+ * Bank 0 holds the single-core layout, so these go at their offsets with no
+ * core bank. What each one does is not known beyond the walk enable and the
+ * deallocate; the rest are the stock render's, carried over as they were.
+ *
+ * Not here: MASTER_CORE, which the power-up leaves at both cores and the
+ * porting notes ask it to stay at ("the single-core mode (0) isn't a
+ * configuration the PBE finishes in"); the region headers and array (0x0408,
+ * 0x050c, 0x0510), which the transfer command carries no address for yet; and
+ * the TA's registers and the free-list hand-over. Those are step 4.
+ */
+#define SGX544_XFER_WALK_CTL			0x051c	/* the 3D's walk enable */
+#define   SGX544_XFER_WALK_ON			0xcc
+#define SGX544_XFER_DEALLOC_3D			0x063c	/* the 3D's deallocate */
+#define   SGX544_XFER_DEALLOC_DONE		3
+#define SGX544_XFER_REG_048C			0x048c
+#define SGX544_XFER_REG_0490			0x0490
+#define SGX544_XFER_REG_04CC			0x04cc
+#define SGX544_XFER_REG_04DC			0x04dc
+#define SGX544_XFER_REG_0520			0x0520
+#define SGX544_XFER_REG_0524			0x0524
+#define SGX544_XFER_REG_0528			0x0528
+#define SGX544_XFER_STOCK_ONE			1	/* 0x048c and 0x0490 */
+#define SGX544_XFER_STOCK_04CC			0x188
+#define SGX544_XFER_STOCK_04DC			0x400
+#define SGX544_XFER_STOCK_0520			0x01004004	/* 0x0520 and 0x0524 */
+#define SGX544_XFER_STOCK_0528			0x10
+
+/* In the order the blit's r3d line wrote them. */
+void pvrsgx_transfer_sgx544_setup(struct pvrsgx_device *sdev)
+{
+	sgx_wr(sdev, SGX544_XFER_WALK_CTL, SGX544_XFER_WALK_ON);
+	sgx_wr(sdev, SGX544_XFER_DEALLOC_3D, SGX544_XFER_DEALLOC_DONE);
+	sgx_wr(sdev, SGX544_XFER_REG_048C, SGX544_XFER_STOCK_ONE);
+	sgx_wr(sdev, SGX544_XFER_REG_0490, SGX544_XFER_STOCK_ONE);
+	sgx_wr(sdev, SGX544_XFER_REG_04CC, SGX544_XFER_STOCK_04CC);
+	sgx_wr(sdev, SGX544_XFER_REG_04DC, SGX544_XFER_STOCK_04DC);
+	sgx_wr(sdev, SGX544_XFER_REG_0520, SGX544_XFER_STOCK_0520);
+	sgx_wr(sdev, SGX544_XFER_REG_0524, SGX544_XFER_STOCK_0520);
+	sgx_wr(sdev, SGX544_XFER_REG_0528, SGX544_XFER_STOCK_0528);
+}
+
 /* Write the 0x1c0-byte transfer command into the context's ring. */
 void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 {

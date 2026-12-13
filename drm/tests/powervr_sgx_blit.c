@@ -79,8 +79,9 @@
  *     sec        the secondary program as DOUTU word 0, 0x2, 0, 0, then its code at +0x10
  *     rows3      the pixel-event program's data as 3 rows (transfer word 10), code at +0x30
  *     tile32     tiles counted as 32x32 (last tile 0x00010001 for 64x64) unless -R
- *              The transfer words the client doesn't send (11, 43, 44) are the driver's
+ *              The transfer words the client doesn't send (43, 44) are the driver's
  *              probe_xfer (tools/first-output/sgx544_xfer_candidates.sh); -b prints them.
+ *              Word 11, the 3D's 0xa64, is the core table's now and needs no probe.
  *   -f i=v,... (SGX544) word i of the primary PDS program in memory (after its layout) is v
  *   -d i=v,... (SGX544) the same for the secondary program (i < 16)
  *   -m i=v,... word i (< 24) of the background block is v
@@ -202,9 +203,10 @@
  *              (3); slot=8 (0x0630); otpm=reg 9 written there and EVENT_STATUS b20 waited
  *              for; reset=1 SOFT_RESET's TA bit pulsed first; kick=0x0200 the TA start;
  *              wait=0x2000 the EVENT_STATUS bits waited for after it; vdmlo=n ORed into
- *              0x0238; fill=1 the areas start as 0x5a5a5a5a; r3d=1 then the 3D hand-over and
- *              the render's registers over the headers (a510=0 the headers, 1 the tail
- *              pointers, else that address for 0x0510) and the render's probe_xfer;
+ *              0x0238; fill=1 the areas start as 0x5a5a5a5a; r3d=1 then the render over the
+ *              headers, whose registers the kernel writes; a510=0 the headers, 1 the tail
+ *              pointers, else that address for 0x0510, the one register printed, which
+ *              overrides the array the kernel walks;
  *              mark=1|2 the task first stores 0xe1e1e1e1 at the block's spare page
  *              (+0x3000) and pa0-pa3 at +0x40, +0x80, +0xc0, +0x100, before (1) or after (2) its phas.i, then
  *              puts r0 back to 0; pdsva=addr the stream's state word names addr in place
@@ -1961,7 +1963,7 @@ static void ta_wk_pds(uint32_t va, uint32_t v0, uint32_t c0, uint32_t v1, uint32
 static void ta_build(void)
 {
 	uint32_t base = X.bg & 0xfff00000u, pages = 0x222, first, last, *fl, *b, t[96], d[64] = { 0 };
-	uint32_t use_off, doutu0, rows, n, vdm, c = 12, a510, pdsn;
+	uint32_t use_off, doutu0, rows, n, vdm, c = 12, pdsn;
 	uint32_t pre_rows = 0;
 	char *s = malloc(4096);
 	int k = 0;
@@ -2171,14 +2173,15 @@ static void ta_build(void)
 	k = ta_ap(s, k, "0x20008,1,0x24008,1,0x20118,1,0x2012c,1,"
 		  "0x20200,32,0x20600,28,0x20700,16,");
 	if (ta_3d) {
-		a510 = ta_a510 == 0 ? ta_blk.va : ta_a510 == 1 ? ta_blk.va + 0x1000 : ta_a510;
-		/* 0x051c 0xcc is the 3D's walk enable: with 4 the 3D finishes the first tile only */
-		k = ta_ap(s, k, "0x10200,0,0x0408,0x%x,0x050c,0x%x,0x0510,0x%x,0x051c,0xcc,0x063c,3,"
-			  "0x048c,1,0x0490,1,0x04cc,0x188,0x04dc,0x400,0x0520,0x1004004,"
-			  "0x0524,0x1004004,0x0528,0x10,", ta_blk.va, ta_blk.va, a510);
-		printf("--ta r3d: probe_xfer=11,0x4000,7,0,1,0x300,3,0,4,0x%x,5,0xf0000,12,0,13,0 "
-		       "(render type 0 over the TA's headers; 0x063c needs the dropconst image)\n",
-		       ta_blk.va);
+		/*
+		 * The kernel writes the 3D's own registers for a render that names the region
+		 * extension (pvrsgx_transfer_sgx544_setup()), so nothing else of the render's
+		 * set-up is printed. a510= is the one override left: the array the core walks
+		 * at 0x0510, which probe_xfer_regs writes after the kernel's.
+		 */
+		if (ta_a510)
+			k = ta_ap(s, k, "0x0510,0x%x,", ta_a510 == 0 ? ta_blk.va :
+				  ta_a510 == 1 ? ta_blk.va + 0x1000 : ta_a510);
 	}
 	if (k > 0)
 		s[k - 1] = 0;
@@ -2997,7 +3000,7 @@ int main(int argc, char **argv)
 			if (cand & 1u << k)
 				printf(" %s", cand_names[k]);
 		/* the transfer words the client doesn't send, for the driver's probe_xfer (to test) */
-		printf("\ndriver's words to test: probe_xfer=11,0x4000,43,0x200,44,0xc; word 5 (0x414) "
+		printf("\ndriver's words to test: probe_xfer=43,0x200,44,0xc; word 5 (0x414) "
 		       "would be the background block's offset >> 4 = 0x%x%s\n", off,
 		       off == 0x100 ? ", the 0x100 the driver writes" : "");
 	}
@@ -3124,7 +3127,7 @@ int main(int argc, char **argv)
 			if (rgn_dpm >= 3)
 				snprintf(dpm + k, sizeof(dpm) - k, "0x0694,2,0x0698,2,0x1012c,0x240,");
 			printf("--rgn dpm: PB 0x%08x pages 0x%x-0x%x, free list 0x%08x, state 0x%08x\n"
-			       "the render: probe_xfer=11,0x4000,7,0,1,0x300,3,0,4,0x%x,5,0xf0000,12,0,"
+			       "the render: probe_xfer=7,0,1,0x300,3,0,4,0x%x,5,0xf0000,12,0,"
 			       "13,0 probe_xfer_regs=%s0x050c,0x%x,0x063c,3,0x048c,1,0x0490,1,0x04cc,"
 			       "0x188,0x04dc,0x400,0x0520,0x1004004,0x0524,0x1004004,0x0528,0x10 (the "
 			       "dropconst image)\n", dpm_pb.va, first, last, dpm_fl.va, dpm_st.va,
@@ -3132,13 +3135,13 @@ int main(int argc, char **argv)
 		}
 		if (rgn_arr)
 			printf("--rgn arr: 64 entries at 0x%08x (0x050c), the second half at 0x%08x "
-			       "(0x0408), stream +0x800; the render: probe_xfer=11,0x4000,7,0,1,0x300,3,0,"
+			       "(0x0408), stream +0x800; the render: probe_xfer=7,0,1,0x300,3,0,"
 			       "4,0x%x,5,0xf0000,12,0,13,0 probe_xfer_regs=0x050c,0x%x,0x063c,3,0x048c,1,"
 			       "0x0490,1,0x04cc,0x188,0x04dc,0x400,0x0520,0x1004004,0x0524,0x1004004,"
 			       "0x0528,0x10 (0x063c with the dropconst image)\n", rgnb.va, rgnb.va + 32 * 12,
 			       rgnb.va + 32 * 12, rgnb.va);
 		else
-			printf("--rgn: %u region headers at 0x%08x; the render: probe_xfer=11,0x4000,7,0,"
+			printf("--rgn: %u region headers at 0x%08x; the render: probe_xfer=7,0,"
 			       "1,0x300,3,0,4,0x%x,5,0xf0000,12,0,13,0\n", rgn_n, rgnb.va, rgnb.va);
 	}
 	if (ta_mode) {		/* after the others, so their addresses don't move */

@@ -149,6 +149,14 @@
  *              --tex's sampled source, the copy_words pixel-event program and its two
  *              tasks (COPY_TASKS_KEYS); --pe3 and --pe-raw keys after it override. The clear's
  *              check wants the source texel, and the channel order found is printed
+ *   --probe=FILE[,init=FILE2], --probe-dump   (SGX544) hand-written USSE2 instructions in the
+ *              render's pixel task (--ta r3d=1, implied), docs/porting/cores/sgx544-a31.md
+ *              "Instruction probes": FILE's lines are LOW HIGH hex (one instruction a line;
+ *              # starts a comment), spliced after phas.i and before `or o0, pa0, #0 [end]`,
+ *              which the probe's last word ends; init=FILE2's `REG VALUE` lines are `limm`s
+ *              first. The probe leaves its result in pa0. After the render, pixel (0,0)'s
+ *              value and how many of the 4096 equal it; --probe-dump lists every value
+ *              (examples in drm/tests/usse-probe/)
  *   --pe-raw=w,...   (SGX544, to test) --pe3 with this pixel-event program instead (hex words,
  *              data then code, the transfer's 3 rows; A, B or C for that task's DOUTU word 0)
  *   --pix[=n]  (SGX544, to test) the clear's pixel task writes its colour to o0 (limm o0) for the
@@ -794,6 +802,215 @@ static void print_words(const uint32_t *w, uint32_t n)
 	for (uint32_t i = 0; i < n; i++)
 		printf(" %08x", w[i]);
 	printf("\n");
+}
+
+/* ---- instruction probes (--probe): hand-written USSE2 instructions in the render's pixel task ---- */
+
+/*
+ * --probe=FILE[,init=FILE2] (the 3D-only render, --ta r3d=1). FILE holds 64-bit USSE2
+ * instructions, one a line: the low word, then the high word, in hex, `#` starting a comment.
+ * init=FILE2 holds `REG VALUE` lines, each a temporary r4 up and a value, that the `limm`s
+ * load before the probe. The mode, its splice point and the register contract are
+ * docs/porting/cores/sgx544-a31.md, "Instruction probes".
+ *
+ * The render's pixel task is the copy shader at X.copy_use (sgxtex_copy_shader): `phas.i
+ * #0, #0; or o0, pa0, #0 [skipinv end]`. The probe goes after the first instruction, which
+ * set-up depends on, and before the second, where o0 takes pa0 as the output: the probe
+ * leaves a p0 pixel's result in pa0, and the `or` moves it to o0.
+ *
+ * The task's registers are its DOUTU word 0's b24-31, which sgxtex leaves 0 and the kernel
+ * takes as it is: the stock clear's PDS word reads as eight (PDS.md), and how this task's
+ * count works is unmeasured. So the probe's own are r4 and r5: pa0's and pa1's bank at the
+ * task's start, where the probe's values are. Only r0-r3 and o0-o3 keep every word's result
+ * (above them, per pixel, every register's slot is 0), so pa0's bank is the probe's store.
+ */
+#define PROBE_WORDS_PER_INST	2u
+#define PROBE_WORDS_MAX		1024u		/* the pixel task's window, the pixel heap's */
+#define PROBE_INIT_MAX		64u
+#define PROBE_TEMP_REGS		128u		/* r0-r127, a temporary's name */
+#define PROBE_PRELOAD_FIRST	4u		/* the first temporary a preload may load: r4 */
+#define PROBE_WORD_DIGITS	8
+#define PROBE_HEX_DIGITS	"0123456789abcdefABCDEF"
+#define PROBE_LINE_BYTES	8192
+#define PROBE_HISTOGRAM_WORDS	256u		/* the distinct values the histogram keeps */
+#define PROBE_LOW_WORD		0
+#define PROBE_HIGH_WORD		1
+#define PROBE_PIXELS		(64u * 64u)	/* the render's target, 64 x 64 pixels */
+#define PROBE_PIXEL_0		0u
+#define PROBE_SKIPINV_SHIFT	23
+#define PROBE_END_SHIFT		18		/* h18: the instruction ends the task */
+#define PROBE_LIMM_WORDS	2u
+#define PROBE_SHADER_SLOT	128u		/* the shader's slot, to the PBE's task at +0x80 */
+
+/* The render's pixel shader is sgxtex_copy_shader, what programs() puts at X.copy_use. */
+#define PROBE_SHADER_OR		(2u)		/* its output step, `a0000000 28851001` */
+static const uint32_t probe_nop_end[] = { 0x00000000, 0xf8040140 };	/* nop [end] */
+
+static const char *probe_file, *probe_init_file;
+static int probe_dump;
+static uint32_t probe_inst[PROBE_WORDS_MAX], probe_inst_n, probe_init_reg[PROBE_INIT_MAX],
+		probe_init_val[PROBE_INIT_MAX], probe_init_n;
+static uint32_t probe_prog[PROBE_WORDS_MAX], probe_prog_n;	/* the task's whole program */
+
+/* A line's two words: 1, 0 if empty or a comment, -1 once it says what is wrong. */
+static int probe_split(char *s, uint32_t v[2], const char *what)
+{
+	char *a = strtok(s, " \t\r\n"), *b = a ? strtok(NULL, " \t\r\n") : NULL;
+	char *c = b ? strtok(NULL, " \t\r\n") : NULL;
+
+	if (!a)
+		return 0;
+	if (!b || c || strlen(a) > PROBE_WORD_DIGITS || strlen(b) > PROBE_WORD_DIGITS ||
+	    strspn(a, PROBE_HEX_DIGITS) != strlen(a) || strspn(b, PROBE_HEX_DIGITS) != strlen(b)) {
+		fprintf(stderr, "powervr_sgx_blit: --probe: a line is %s: \"%s\"\n", what, a);
+		return -1;
+	}
+	v[0] = (uint32_t)strtoul(a, NULL, 16);
+	v[1] = (uint32_t)strtoul(b, NULL, 16);
+	return 1;
+}
+
+/* An instruction's line, or with init a `REG VALUE` one: there the first is a temporary. */
+static int probe_line(char *s, int init)
+{
+	uint32_t v[2];
+	int r = probe_split(s, v, init ? "REG VALUE in hex, REG a temporary r4 up" : "LOW HIGH in hex");
+
+	if (r <= 0)
+		return r;
+	if (init) {
+		if (v[0] < PROBE_PRELOAD_FIRST || v[0] >= PROBE_TEMP_REGS)
+			return fprintf(stderr, "powervr_sgx_blit: --probe init: a temporary is r%u up, "
+				       "r%u down: r%x\n", PROBE_PRELOAD_FIRST, PROBE_TEMP_REGS - 1, v[0]), -1;
+		if (probe_init_n == PROBE_INIT_MAX)
+			return fprintf(stderr, "powervr_sgx_blit: --probe init: over %u values\n",
+				       PROBE_INIT_MAX), -1;
+		probe_init_reg[probe_init_n] = v[0];
+		probe_init_val[probe_init_n++] = v[1];
+	} else {
+		if (probe_inst_n + PROBE_WORDS_PER_INST > PROBE_WORDS_MAX)
+			return fprintf(stderr, "powervr_sgx_blit: --probe: over %u words\n",
+				       PROBE_WORDS_MAX), -1;
+		probe_inst[probe_inst_n++] = v[0];
+		probe_inst[probe_inst_n++] = v[1];
+	}
+	return 0;
+}
+
+/* A probe file's lines, each to probe_line: 0, or -1 once a line said so. */
+static int probe_read(const char *path, int init)
+{
+	char buf[PROBE_LINE_BYTES];
+	FILE *f = fopen(path, "r");
+	int e = 0;
+
+	if (!f) {
+		fprintf(stderr, "powervr_sgx_blit: --probe: %s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	while (!e && fgets(buf, sizeof(buf), f)) {
+		char *c = strchr(buf, '#');
+
+		if (c)
+			*c = 0;
+		e = probe_line(buf, init);
+	}
+	if (!e && ferror(f)) {
+		fprintf(stderr, "powervr_sgx_blit: --probe: %s: %s\n", path, strerror(errno));
+		e = -1;
+	}
+	fclose(f);
+	return e;
+}
+
+/* The probe's file (the program) and the init's, when it has one: 0, or -1. */
+static int probe_load(void)
+{
+	return probe_read(probe_file, 0) || (probe_init_file && probe_read(probe_init_file, 1)) ? -1 : 0;
+}
+
+/* One more instruction in the program. */
+static void probe_add(uint32_t lo, uint32_t hi)
+{
+	if (probe_prog_n + PROBE_WORDS_PER_INST > PROBE_WORDS_MAX)
+		die("--probe: the program is over the pixel window", E2BIG);
+	probe_prog[probe_prog_n++] = lo;
+	probe_prog[probe_prog_n++] = hi;
+}
+
+/*
+ * The task: phas.i, the init's `limm`s (sgxtex's words, with [skipinv]), the probe, the
+ * output step, nop [end]. The probe's last word gets [end], as the output step's `or o0,
+ * pa0, #0` has its own: nothing after the probe runs, and a probe of no words ends the task
+ * at the output step, nop [end] being unreached.
+ */
+static uint32_t probe_build(void)
+{
+	probe_prog_n = 0;
+	probe_add(sgxtex_copy_shader[0], sgxtex_copy_shader[1]);
+	for (uint32_t i = 0; i < probe_init_n; i++) {
+		uint32_t w[PROBE_LIMM_WORDS];
+
+		sgxtex_usse2_limm(w, probe_init_reg[i], probe_init_val[i]);
+		probe_add(w[PROBE_LOW_WORD], w[PROBE_HIGH_WORD] | SKIPINV);
+	}
+	for (uint32_t i = 0; i < probe_inst_n; i++)	/* a round again: the end is this build's */
+		probe_inst[i] &= ~BIT(PROBE_END_SHIFT);
+	if (probe_inst_n)
+		probe_inst[probe_inst_n - PROBE_HIGH_WORD] |= BIT(PROBE_END_SHIFT);
+	for (uint32_t i = 0; i < probe_inst_n; i += PROBE_WORDS_PER_INST)
+		probe_add(probe_inst[i], probe_inst[i + PROBE_HIGH_WORD]);
+	probe_add(sgxtex_copy_shader[PROBE_SHADER_OR], sgxtex_copy_shader[PROBE_SHADER_OR + PROBE_HIGH_WORD]);
+	probe_add(probe_nop_end[0], probe_nop_end[1]);
+	return probe_prog_n;
+}
+
+/* The pixel task's program, where the shader is: the PBE's task after it, then. */
+static void probe_upload(uint32_t n)
+{
+	if (n * 4 > PROBE_SHADER_SLOT)
+		die("--probe: the task is over the copy's slot", E2BIG);
+	put(&usse, X.copy_use, probe_prog, n);
+	upload(&usse, X.copy_use, n * 4);
+	if (verbose) {
+		printf("--probe: the pixel task at 0x%08x:", X.copy_use);
+		print_words(probe_prog, n);
+	}
+}
+
+/*
+ * After the render: pixel (0,0)'s value, and how many of the 64 x 64 equal it; with
+ * --probe-dump, every distinct value and its count (the first 256 values: the colours a
+ * probe writes are few).
+ */
+static void probe_report(const struct buf *dst)
+{
+	const uint32_t *p = (const uint32_t *)dst->cpu;
+	uint32_t val[PROBE_HISTOGRAM_WORDS], cnt[PROBE_HISTOGRAM_WORDS], n = 0, v = p[PROBE_PIXEL_0];
+	uint32_t same = 0, rest = 0;
+
+	for (uint32_t i = 0; i < PROBE_PIXELS; i++) {
+		uint32_t k;
+
+		same += p[i] == v;
+		for (k = 0; k < n && val[k] != p[i]; k++)
+			;
+		if (k == n) {
+			if (n == PROBE_HISTOGRAM_WORDS) {
+				rest++;
+				continue;
+			}
+			val[n] = p[i], cnt[n++] = 0;
+		}
+		cnt[k]++;
+	}
+	printf("probe: 0x%08x (%u/%u)\n", v, same, PROBE_PIXELS);
+	if (!probe_dump)
+		return;
+	for (uint32_t k = 0; k < n; k++)
+		printf("probe: 0x%08x x%u\n", val[k], cnt[k]);
+	if (rest)
+		printf("probe: %u more values than the histogram's %u\n", rest, PROBE_HISTOGRAM_WORDS);
 }
 
 /*
@@ -2708,6 +2925,8 @@ int main(int argc, char **argv)
 		{ "pds8", no_argument, NULL, 0x10a },
 		{ "dsel-old", no_argument, NULL, 0x10b },
 		{ "copy", no_argument, NULL, 0x10c },
+		{ "probe", required_argument, NULL, 0x10d },
+		{ "probe-dump", no_argument, NULL, 0x10e },
 		{ 0 },
 	};
 
@@ -2732,6 +2951,18 @@ int main(int argc, char **argv)
 			parse_pe_raw(optarg);
 			break;
 		case 0x10c: copy_defaults(); break;
+		case 0x10d: {	/* --probe=FILE[,init=FILE2] */
+			char *in = strstr(optarg, ",init=");
+
+			probe_file = optarg;
+			if (in)
+				*in = 0, probe_init_file = in + strlen(",init=");
+			if (!*probe_file || strchr(probe_file, ',') || (in && (!*probe_init_file ||
+									       strchr(probe_init_file, ','))))
+				return fprintf(stderr, "powervr_sgx_blit: --probe takes FILE or FILE,init=FILE2\n"), 2;
+			break;
+		}
+		case 0x10e: probe_dump = 1; break;
 		case 0x104:	/* --each=keys/keys/...: round r takes keys r (mod their number) */
 			pe3 = 1;
 			for (char *t = optarg, *e2; t && each_n < 64; t = e2 ? e2 + 1 : NULL) {
@@ -3075,9 +3306,11 @@ int main(int argc, char **argv)
 	}
 	if (eot_mark && !probeb.cpu)
 		die("-6 needs -s 0", EINVAL);
-	if (core_cfg.usse2 && !copy_mode && !tex_mode && !pe3 && !rgn_mode && !ta_mode &&
-	    pix_mode < 0 && !clear_user && !eot_emit)
-		copy_defaults();	/* the SGX544's default: the copy that completes */
+	if (core_cfg.usse2 && ((probe_file && !ta_mode) ||
+			       (!ta_mode && !copy_mode && !tex_mode && !pe3 && !rgn_mode &&
+				pix_mode < 0 && !clear_user && !eot_emit)))
+		ta_mode = 1, ta_3d = 1;	/* --probe: the 3D-only render, its region array as --ta builds it;
+				   * otherwise the SGX544's default, the copy that completes */
 	if (pe3 && !core_cfg.usse2)
 		die("--pe3 is for the SGX544", EINVAL);
 	if (pix_mode >= 0 && (!core_cfg.usse2 || clear_user))
@@ -3088,6 +3321,12 @@ int main(int argc, char **argv)
 		die("--tex is for the SGX544's own clear, without --pix", EINVAL);
 	if (tex_rb && !probe_set)
 		die("--tex rb=1 needs -s 0", EINVAL);
+	if (probe_file && !core_cfg.usse2)
+		die("--probe is for the SGX544's 3D-only render (--ta r3d=1)", EINVAL);
+	if (probe_file && ta_mode)
+		ta_3d = 1;	/* the render --probe's report is about, r3d=1 or not */
+	if (probe_file && (copy_mode || tex_mode || pe3 || rgn_mode || pix_mode >= 0 || clear_user))
+		die("--probe takes the render's own pixel task: not with --copy, --tex, --pe3, --rgn, --pix or -S", EINVAL);
 	if (pe3)		/* the tasks' report areas: A, B, C a page each */
 		pe3b = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x3000);
 	eot_mark_addr = probe_addr + 0x100;
@@ -3097,6 +3336,11 @@ int main(int argc, char **argv)
 		usse2_clear(sb.va);
 	else if (probe_set)
 		die("-s is for the SGX544's own clear", EINVAL);
+	if (probe_file) {	/* the render's pixel task, after the clear's programs are in place */
+		if (probe_load())
+			return 2;
+		probe_upload(probe_build());
+	}
 	tw = bo(DRM_POWERVR_SGX_HEAP_TEXTURE, 64 * 64 * 4);
 	lin = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 64 * 64 * 4);
 	mip = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 32 * 32 * 4);
@@ -3249,6 +3493,8 @@ int main(int argc, char **argv)
 			if (pe3)
 				memset(pe3b.cpu, 0, 0x3000);
 			__sync_synchronize();
+			if (probe_file)	/* the render's own task, before every round's render */
+				probe_upload(probe_build());
 			e = clear(&s_clr);
 			if (ta_mode)
 				ta_report();
@@ -3275,6 +3521,8 @@ int main(int argc, char **argv)
 				tex_order(&sb, 64 * 64);
 			bad |= check("clear", e, &sb, clear_w, clear_w, 64,
 				     tex_mode ? tex_texel : clear_colour);
+		if (probe_file && ta_3d)
+			probe_report(&sb);
 		}
 		if (clear_only)
 			continue;

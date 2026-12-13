@@ -1,0 +1,17 @@
+# r4 = 0xa5a5a5a5, with the kept classes only (docs/porting/cores/usse2-isa.md, "Bitwise":
+# `or d, s, #0` is the compiler's move, and #n is a 16-bit immediate whose layout is
+# unconfirmed). Each `or r4, r4, #n` ORs n, shifted by one byte, into r4's o0 only: a word
+# keeps its result where its src1's first half b1 is 0, which is r4's o0. The five blocks
+# of 0xa5 over all four bytes with n = 0xa5 (the second to fifth), and the first with
+# 0xa5a5's bytes; a false count of the whole shows.
+#
+#   o0 = o0 | (o0 << 16 | 0xa5a5)
+20804225 50810008
+#   o0 = o0 | 0xa5a5a5a5
+20804225 50811008
+20804225 50811008
+20804225 50811008
+20804225 50810008
+# The colour: pa0 or'd with r4 (or pa0, pa0, r4), and o0 takes it from pa0, as the
+# render's task does. The blit puts [end] on this, the probe's last word.
+80000004 50800008

@@ -1,0 +1,5 @@
+# A probe of no words: the render's pixel task as it is, phas.i, `or o0, pa0, #0 [end]` and
+# nop [end]. It must write the render's colour, 0xff4080bf, 4096 pixels of 4096.
+#
+#   powervr_sgx_blit --ta=wk=1,r3d=1,arr=1,st=2 --probe drm/tests/usse-probe/nop.txt
+#   probe: 0xff4080bf (4096/4096)

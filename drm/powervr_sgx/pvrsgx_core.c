@@ -341,6 +341,14 @@ static const struct pvrsgx_core_family families[] = {
 		.num_dir_lists = 1,
 		.va_bits = 28,
 		.heaps = &sgx530_heaps,
+		/*
+		 * Bring-up: its one memory context leaves every client able to
+		 * reach the firmware and the others' commands, so it runs only
+		 * with @unisolated open, as the old allow_unisolated parameter
+		 * had it. Its host-tiled transfer extension and its unmap probe
+		 * are bring-up paths behind the same property.
+		 */
+		.unisolated = true,
 		.quirks = PVRSGX_QUIRK_BRN_28889 | PVRSGX_QUIRK_KICKER_SKIP_ZERO,
 		/*
 		 * Its jobs are transfers of at most 16 tiles, done in milliseconds;

@@ -421,7 +421,7 @@ static void upload(struct buf *b, uint32_t va, uint32_t bytes)
 
 /* The context's static programs, as blitest's context() (TEX.md 10). */
 static struct sgxtex_blit_ctx X;
-static struct buf usse, bgb, pdsc, pdsp;
+static struct buf usse, bgb, pdsc, pdsp, probec;
 static uint32_t emit, eot_next, clear_use;
 /*
  * -E (bring-up): the end-of-tile program is `nop [end]`, so nothing reaches the PBE;
@@ -978,7 +978,9 @@ static uint32_t probe_build(void)
 #define PROBE_SLOT_BYTES	0x100u		/* a task's slot, the PBE's task after it */
 #define PROBE_SLOT_LIMIT	32u		/* the PDS slot field's 5 bits */
 #define PROBE_OBJECT_BYTES	(PROBE_SLOT_LIMIT * PROBE_SLOT_BYTES)
-static struct buf probec;
+
+#define PROBE_USE_OFF		0x180u		/* the pixel program at USE_BASE + 0x180 (TEX.md 10) */
+#define PROBE_PDS_DS0		4u		/* its DOUTU word 0 in the PDS layout */
 
 /* Each build's task into a new slot: the PBE's task after it, then. */
 static void probe_upload(uint32_t n)
@@ -2211,6 +2213,9 @@ static uint32_t ta_task(uint32_t *w)
 	return n;
 }
 
+/* The 3D's state update's pixel task, the one --probe's geometry-less render runs. */
+static uint32_t ta_state_use;
+
 static int ta_ap(char *s, int k, const char *fmt, ...)
 {
 	va_list ap;
@@ -2232,6 +2237,8 @@ static void ta_wk_pds(uint32_t va, uint32_t v0, uint32_t c0, uint32_t v1, uint32
 {
 	uint32_t w[16] = { 0 };
 
+	if (v0 == 0x800 && c0 == 0 && v1 == 0 && c1 == 0x100)
+		ta_state_use = va;
 	if (!v0 && !c0 && !v1 && !c1) {
 		w[0] = task;
 		w[4] = PE_MOVS(0, 0, 0, 0, 3, 1, PE_DOUTU);
@@ -2336,6 +2343,7 @@ static void ta_build(void)
 		upload(&ta_use, ta_use.va, n * 4);
 	}
 	use_off = ta_use.va - (uint32_t)heap_base[DRM_POWERVR_SGX_HEAP_USSE_VERTEX];
+	ta_state_use = ta_use.va + 0x200;	/* the working frame's state update (wk) */
 	if ((ta_mark || ta_mark2) && ta_temps < 4)	/* the markers write r0-r3 */
 		ta_temps = 4;
 	doutu0 = ((ta_temps + 3) >> 2) << 24 | (10 + (use_off >> 23)) | ((use_off & 0x7fffff) >> 3) << 4;
@@ -2798,6 +2806,23 @@ static uint32_t tex_texel(uint32_t x, uint32_t y)
 {
 	(void)x, (void)y;
 	return tex_col;
+}
+
+/*
+ * Next to the probe's code: the task its DS0 program was put at, 0x180 (the pixel program's
+ * own slot, the copy shader's at 0x100), and the 3D's state update's task, read at its DOUTU
+ * word: --probe's geometry-less render runs that task, whatever X.copy_use holds.
+ */
+static void probe_check(void)
+{
+	uint32_t use = (uint32_t)heap_base[DRM_POWERVR_SGX_HEAP_USSE_PIXEL] + PROBE_USE_OFF;
+	uint32_t ds0 = *(uint32_t *)(pdsp.cpu + PROBE_PDS_DS0);
+	const char *task = ta_state_use ? "the 3D's state update" : "not built (no --ta)";
+
+	printf("--probe: its code at 0x%08x; the pixel program at 0x%08x (DOUTU %08x, %s), the 3D's "
+	       "state update at 0x%08x (DOUTU %08x, %s)\n", probec.va, use, ds0,
+	       ds0 == sgxtex_doutu(probec.va, 0) ? "the probe's" : "NOT the probe's",
+	       ta_state_use, ta_state_use ? *(uint32_t *)ta_use.cpu : 0, task);
 }
 
 /* --tex, --copy: which channel order the destination holds, against the source texel */
@@ -3300,6 +3325,8 @@ int main(int argc, char **argv)
 	if ((cand & CAND_rows3_flag) && !event_simple)
 		die("-b rows3 is for the one-DOUTU pixel-event program (-V)", EINVAL);
 	programs();
+	if (probe_file)
+		probe_check();
 	if (cand) {
 		uint32_t off = (X.bg & 0xfffffu) >> 4;
 

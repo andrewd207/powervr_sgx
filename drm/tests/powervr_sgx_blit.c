@@ -963,19 +963,31 @@ static uint32_t probe_build(void)
 	for (uint32_t i = 0; i < probe_inst_n; i += PROBE_WORDS_PER_INST)
 		probe_add(probe_inst[i], probe_inst[i + PROBE_HIGH_WORD]);
 	probe_add(sgxtex_copy_shader[PROBE_SHADER_OR], sgxtex_copy_shader[PROBE_SHADER_OR + PROBE_HIGH_WORD]);
+	if (probe_prog_n > PROBE_SHADER_SLOT / 4)	/* the PBE's task follows the slot */
+		die("--probe: the program is over the copy's slot", E2BIG);
 	probe_add(probe_nop_end[0], probe_nop_end[1]);
 	return probe_prog_n;
 }
+
+/*
+ * The probe's own USSE2 code object (UPLOAD_CODE, docs/UAPI.md): while a VM maps a code
+ * object, an upload may only write past every earlier upload, so the static programs'
+ * 0x200 bytes are the last of that object's writes, and the probe is a place of its own.
+ * CPU access so the kernel copies its words; the USSE heaps are not for a general object.
+ */
+static struct buf probec;
 
 /* The pixel task's program, where the shader is: the PBE's task after it, then. */
 static void probe_upload(uint32_t n)
 {
 	if (n * 4 > PROBE_SHADER_SLOT)
 		die("--probe: the task is over the copy's slot", E2BIG);
-	put(&usse, X.copy_use, probe_prog, n);
-	upload(&usse, X.copy_use, n * 4);
+	if (!probec.cpu)
+		die("--probe: its code object is after the clear's programs", EINVAL);
+	put(&probec, probec.va, probe_prog, n);
+	upload(&probec, probec.va, n * 4);
 	if (verbose) {
-		printf("--probe: the pixel task at 0x%08x:", X.copy_use);
+		printf("--probe: the pixel task at 0x%08x:", probec.va);
 		print_words(probe_prog, n);
 	}
 }
@@ -3345,6 +3357,9 @@ int main(int argc, char **argv)
 	if (probe_file) {	/* the render's pixel task, after the clear's programs are in place */
 		if (probe_load())
 			return 2;
+		probec = bo(DRM_POWERVR_SGX_HEAP_GENERAL, PROBE_SHADER_SLOT);
+		X.copy_use = probec.va;	/* every PDS that names it, main's first programs() and
+					   * each render's, takes the probe's task */
 		probe_upload(probe_build());
 	}
 	tw = bo(DRM_POWERVR_SGX_HEAP_TEXTURE, 64 * 64 * 4);

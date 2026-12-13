@@ -1058,6 +1058,11 @@ struct drm_powervr_sgx_ext_sgx530_zls {
  * struct drm_powervr_sgx_ext_sgx544_transfer_regions - Extension %DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS
  *
  * For &struct drm_powervr_sgx_cmd_transfer, on sgx544.
+ *
+ * A test mode: the client pre-builds the region array and its streams, and the
+ * 3D walks them. A TA render takes the array from the kernel instead, and the
+ * two extensions are refused together.
+ *
  * Absent, its fields read as zero.
  */
 struct drm_powervr_sgx_ext_sgx544_transfer_regions {

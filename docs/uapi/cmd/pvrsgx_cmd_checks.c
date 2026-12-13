@@ -87,10 +87,12 @@ int pvrsgx_check_transfer(const struct pvrsgx_cmd_transfer_all *t)
 	    !t->sgx530_transfer.region_headers_addr)
 		return -EINVAL;
 	/*
-	 * SGX544 TA pass: the TA marks the region array and the 3D walks it, one
-	 * buffer, so a TA needs the array its marks land in.
+	 * SGX544: one owner of the region array. A TA render takes the array the
+	 * kernel allocates in the job's VM, so the client's own array is refused
+	 * alongside the TA extension; the client-built array is the 3D-only test
+	 * mode, which has no TA.
 	 */
-	if (t->sgx544_ta.vdm_addr && !t->sgx544_transfer_regions.region_headers_addr)
+	if (t->sgx544_ta.vdm_addr && t->sgx544_transfer_regions.region_headers_addr)
 		return -EINVAL;
 	return check_transfer_zls(t);
 }

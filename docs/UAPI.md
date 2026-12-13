@@ -441,6 +441,12 @@ does not. Without it, a submit that names the extension is -EOPNOTSUPP and
 command's tile range mapped. The microkernel walks headers until the one flagged last, so a
 client that flags none past that range reads its own VM beyond what was checked.
 
+**`ext_sgx544_transfer_regions` is a test mode.** It carries the region array a 3D-only
+render walks, built by the client, so the SGX544's 3D fetches client memory through the
+client's page directory. A TA render takes its array from the kernel instead
+(`ext_sgx544_ta`), which owns every structure the TA writes and the 3D reads after
+it, so the two extensions are refused together with -EINVAL: one owner of the array.
+
 Where a field says "mapped", that is a programming-error check made at submit time. A
 client can unmap afterwards, so this check is not a security boundary: section 7.1 says
 what is.

@@ -591,7 +591,11 @@ static void test_sgx544_transfer_regions(void)
 	EXPECT_EQ(submit_transfer(c, &t), 0, "a narrower tile range");
 }
 
-/* The SGX544's TA pass: the VDM control stream comes from the transfer extension. */
+/*
+ * The SGX544's TA pass: the VDM control stream comes from the transfer
+ * extension, and the region array the TA marks and the 3D walks is the
+ * kernel's, so the client's own array is refused with it.
+ */
 static void test_sgx544_ta(void)
 {
 	const struct pvrsgx_cmd_core *c = &pvrsgx_cmd_core_sgx544;
@@ -614,10 +618,9 @@ static void test_sgx544_ta(void)
 	};
 
 	e.base.next = UPTR(&r);
-	EXPECT_EQ(submit_transfer(c, &t), 0, "a transfer with a TA on the SGX544");
+	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "a TA with the client's own region array");
 	e.base.next = 0;
-	EXPECT_EQ(submit_transfer(c, &t), -EINVAL, "a TA with no region array to mark");
-	e.base.next = UPTR(&r);
+	EXPECT_EQ(submit_transfer(c, &t), 0, "a transfer with a TA on the SGX544");
 	EXPECT_EQ(submit_transfer(core545, &t), -EOPNOTSUPP, "the SGX545 refuses it");
 	EXPECT_EQ(submit_transfer(&pvrsgx_cmd_core_sgx530, &t), -EOPNOTSUPP, "the SGX530 refuses it");
 	e.vdm_addr = 0;

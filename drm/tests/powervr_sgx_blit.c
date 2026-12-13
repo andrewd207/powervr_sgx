@@ -229,9 +229,11 @@
  *              streams run from the block + 0x3800, one 64-byte slot per inside tile, so no two
  *              tiles share one and every stream offset is on a 64-byte boundary; notA=1 the 3D
  *              walks the host-built array with no TA pass before it (no kick, no wait; the tiling
- *              set, the free list and the r3d hand-over still go); with no notA the kernel runs
- *              the TA pass itself, from DRM_POWERVR_SGX_EXT_SGX544_TA and the region array, and
- *              no probe_xfer_regs line is printed; tp=1 fills the tail-pointer page
+ *              set, the free list and the r3d hand-over still go), the array going to the driver
+ *              through DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS; with no notA the kernel runs
+ *              the TA pass itself from DRM_POWERVR_SGX_EXT_SGX544_TA alone -- it owns the region
+ *              array, the tail pointers and the state page, so the regions extension is not
+ *              chained -- and no probe_xfer_regs line is printed; tp=1 fills the tail-pointer page
  *              (0x0220) with 0x8040xxxx words as a working TA leaves it;
  *              the report lists every word of the block's first 0x2000 bytes the TA changed
  *
@@ -1627,13 +1629,15 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		t.last_tile_y = tile_range[3];
 	}
 	t.bg_depth_f32 = b.cmd[2];
-	if (ta_3d) {		/* --ta r3d: the 3D-only render over the TA's region headers */
-		rg.region_headers_addr = ta_blk.va;
-		t.head.extensions = (uintptr_t)&rg;
-		if (!ta_notA && ta_vdm_va) {	/* the kernel runs the TA pass: its VDM stream
-						 * rides the chain after the region array */
+	if (ta_3d) {		/* --ta r3d: the render over the region array */
+		if (!ta_notA && ta_vdm_va) {	/* the kernel runs the TA pass: the array it marks
+						 * and the 3D walks is the kernel's own, so only
+						 * the VDM stream rides the chain */
 			ta.vdm_addr = ta_vdm_va;
-			rg.base.next = (uintptr_t)&ta;
+			t.head.extensions = (uintptr_t)&ta;
+		} else {	/* notA=1: the 3D alone walks the array the client built */
+			rg.region_headers_addr = ta_blk.va;
+			t.head.extensions = (uintptr_t)&rg;
 		}
 	} else if (host_pb) {	/* render type 0 over the host PB's region headers */
 		ht.region_headers_addr = hpb.va + 0x2640;
@@ -2135,11 +2139,12 @@ static void ta_build(void)
 		       "streams at 0x%08x (offset 0x%x)\n", ta_nx, ta_ny, ta_pa1, ta_nx * ta_ny,
 		       ta_blk.va + 0x3800, ta_blk.va + 0x3800 - base);
 	memcpy(ta_blk0, ta_blk.cpu, sizeof(ta_blk0));
-	if (!ta_notA) {	/* the kernel runs the TA pass: the transfer's extensions carry its
-				 * addresses, and the kernel owns the PB, the free list, the state
-				 * page and the tail pointers (sgx544-a31.md, step 4b) */
-		printf("--ta: the kernel runs it; VDM stream 0x%08x (%u words), region headers "
-		       "0x%08x, tail pointers 0x%08x\n", vdm, n, ta_blk.va, ta_blk.va + 0x1000);
+	if (!ta_notA) {	/* the kernel runs the TA pass: the transfer's extension carries only
+				 * the VDM stream, and the kernel owns the PB, the free list, the
+				 * state page, the region array and the tail pointers (sgx544-a31.md,
+				 * step 4b) */
+		printf("--ta: the kernel runs it; VDM stream 0x%08x (%u words); the region array, "
+		       "the tail pointers and the state page are the kernel's\n", vdm, n);
 		free(s);
 		return;
 	}

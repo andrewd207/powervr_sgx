@@ -160,6 +160,8 @@
  *              the sampled copy whose pixel task probes splice into; --pe3 and --pe-raw are its
  *              end-of-tile tasks and may go with it too. --copy's transfer runs its pixel
  *              program on every pixel; the probe replaces it, its DOUTU taking the probe's task
+ *              (in X.copy_use's 0x80-byte slot): only the copy's round runs, and its check
+ *              reads the probe
  *   --pe-raw=w,...   (SGX544, to test) --pe3 with this pixel-event program instead (hex words,
  *              data then code, the transfer's 3 rows; A, B or C for that task's DOUTU word 0)
  *   --pix[=n]  (SGX544, to test) the clear's pixel task writes its colour to o0 (limm o0) for the
@@ -846,6 +848,7 @@ static void print_words(const uint32_t *w, uint32_t n)
 #define PROBE_SKIPINV_SHIFT	23
 #define PROBE_LIMM_WORDS	2u
 #define PROBE_SHADER_SLOT	128u		/* the shader's slot, to the PBE's task at +0x80 */
+#define PROBE_TASK_TEMPS	8u		/* the task's count (DOUTU b24-31): r0-r7, all the probe may use */
 
 /* The render's pixel shader is sgxtex_copy_shader, what programs() puts at X.copy_use. */
 #define PROBE_SHADER_OR		(2u)		/* its output step, `a0000000 28851001` */
@@ -980,8 +983,10 @@ static uint32_t probe_build(void)
 #define PROBE_SLOT_LIMIT	32u		/* the PDS slot field's 5 bits */
 #define PROBE_OBJECT_BYTES	(PROBE_SLOT_LIMIT * PROBE_SLOT_BYTES)
 
-#define PROBE_USE_OFF		0x180u		/* the pixel program at USE_BASE + 0x180 (TEX.md 10) */
-#define PROBE_PDS_DS0		4u		/* its DOUTU word 0 in the PDS layout */
+#define PROBE_USE_OFF		0x180u		/* after the copy shader's 0x80 slot (X.copy_use's 4 words);
+						 * the PBE's own task, not a pixel task's. A probe goes at
+						 * X.copy_use, its program's words the copy's with the splice */
+#define PROBE_PDS_DS0		4u		/* a primary PDS program's DOUTU word 0 in the PDS layout */
 
 /* Each build's task into a new slot: the PBE's task after it, then. */
 static void probe_upload(uint32_t n)
@@ -1604,6 +1609,8 @@ static void programs(void)
 	emit = usse.va + 0x80;
 	nop = usse.va + 0xc0;
 	X.copy_use = usse.va + 0x100;
+	if (probe_file)	/* the probe's task at X.copy_use; else programs()'s copy shader there */
+		put(&usse, X.copy_use, probe_prog, probe_prog_n);
 	clear_use = usse.va + clear_off;
 	put(&usse, emit, sgxtex_emit_shader, 6);
 	if (eot_nop > 1)
@@ -1689,13 +1696,19 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 
 	eot_place();
 	sgxtex_blit_build(&b, &X, src, dst, filter);
-	if (clr) {
+	if (clr && !probe_file) {
 		sgxtex_clear_pixel_program(b.pds, clear_use);
 		b.pds[0] |= clear_w0_or;
 		b.pds[1] = clear_w1;	/* ds0[1], DOUTU word 1 */
 		b.pds[2] = clear_w2;	/* ds1[0], DOUTU word 2 */
 		if (temps_set)
 			b.pds[0] = (b.pds[0] & 0x00ffffff) | temps_field << 24;
+	} else if (clr) {	/* --probe: the clear round's task is the probe's too (as the render's),
+				 * the clear shader at clear_use's 0x80 slot, the probe's words at X.copy_use */
+		sgxtex_clear_pixel_program_temps(b.pds, clear_use, PROBE_TASK_TEMPS);
+		b.pds[0] |= clear_w0_or;
+		b.pds[1] = clear_w1;
+		b.pds[2] = clear_w2;
 	}
 	if (tex_douti_set && !clr)
 		b.pds[3] = tex_douti;
@@ -2810,14 +2823,14 @@ static uint32_t tex_texel(uint32_t x, uint32_t y)
 }
 
 /*
- * Next to the probe's code: the task the pixel PDS's DS0 program was put at, 0x180 (the pixel
- * program's own slot, the copy shader's at 0x100), the 3D's state update's task (the
- * geometry-less render's), and with --copy the transfer's PDS program, whose DOUTU word 0
- * names the task the copy's every pixel runs: each says whether it is the probe's.
+ * After programs(), the pixel program the job runs (X.pds_primary, whose DOUTU word 0) names
+ * the copy shader's X.copy_use, the 3D's state update's task (the geometry-less render's), and
+ * with --copy the transfer's PDS program in the copy round too: each says whether it is the
+ * probe's.
  */
 static void probe_check(void)
 {
-	uint32_t use = (uint32_t)heap_base[DRM_POWERVR_SGX_HEAP_USSE_PIXEL] + PROBE_USE_OFF;
+	uint32_t use = X.copy_use;
 	uint32_t ds0 = *(uint32_t *)(pdsp.cpu + PROBE_PDS_DS0);
 	const char *task = ta_state_use ? "the 3D's state update" : "not built (no --ta)";
 
@@ -3359,10 +3372,11 @@ int main(int argc, char **argv)
 	}
 	if (eot_mark && !probeb.cpu)
 		die("-6 needs -s 0", EINVAL);
-	if (core_cfg.usse2 && ((probe_file && !ta_mode) ||
-			       (!ta_mode && !copy_mode && !tex_mode && !pe3 && !rgn_mode &&
-				pix_mode < 0 && !clear_user && !eot_emit)))
-		ta_mode = 1, ta_3d = 1;	/* --probe: the 3D-only render, its region array as --ta builds it;
+	if (core_cfg.usse2 && (probe_file ? !ta_mode && !copy_mode :
+			       !ta_mode && !copy_mode && !tex_mode && !pe3 && !rgn_mode &&
+			       pix_mode < 0 && !clear_user && !eot_emit))
+		ta_mode = 1, ta_3d = 1;	/* --probe alone: the 3D-only render, its region array as --ta
+				   * builds it (with --copy the copy's rounds run the probe instead);
 				   * otherwise the SGX544's default, the copy that completes */
 	if (pe3 && !core_cfg.usse2)
 		die("--pe3 is for the SGX544", EINVAL);
@@ -3379,6 +3393,9 @@ int main(int argc, char **argv)
 	if (probe_file && ta_mode)
 		ta_3d = 1;	/* the render --probe's report is about, r3d=1 or not; --tex keeps it, the
 				   * clear whose pixel task probes splice into */
+	else if (probe_file && copy_mode)
+		copy_only = 1;	/* --copy --probe: the copy's round, which runs the probe; its clear's
+				   * task is the probe's too, so only the copy's result is asked for */
 	/* --pe3 and --pe-raw are the pixel-event (end-of-tile) tasks, apart from the pixel task */
 	if (probe_file && (rgn_mode || pix_mode >= 0 || clear_user))
 		die("--probe takes the render's own pixel task: not with --rgn, --pix or -S", EINVAL);

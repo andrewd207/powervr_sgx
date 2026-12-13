@@ -357,10 +357,15 @@ void sgxtex_blit_source(uint32_t tex[4], const struct sgxtex_surface *src, int f
 
 void sgxtex_clear_pixel_program(uint32_t *p, uint32_t use_addr)
 {
+	sgxtex_clear_pixel_program_temps(p, use_addr, 0);
+}
+
+void sgxtex_clear_pixel_program_temps(uint32_t *p, uint32_t use_addr, uint32_t temps)
+{
 	static const uint32_t code[4] = { 0x07000305, 0xaf000000 };	/* DOUTU; HALT */
 
 	memset(p, 0, SGXTEX_BLIT_PDS_WORDS * 4);
-	p[0] = sgxtex_doutu(use_addr, 0);
+	p[0] = sgxtex_doutu(use_addr, temps);
 	p[1] = 0x00000004;	/* an untextured pixel task */
 	memcpy(p + 12, code, sizeof code);	/* after 3 rows, as the textured program's */
 	p[12] = sgxtex_doutu_movs(0);

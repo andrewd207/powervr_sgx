@@ -296,6 +296,8 @@ uint32_t sgxtex_pds_layout(uint32_t *dst, const uint32_t *src, uint32_t rows, ui
 
 /* a background pixel program (3 data rows, as the blit's) that runs use_addr's shader, no iterations */
 void sgxtex_clear_pixel_program(uint32_t *pds, uint32_t use_addr);
+/* as that one, with the task's count (DOUTU word 0's b24-31) set to temps (rounded up to 4) */
+void sgxtex_clear_pixel_program_temps(uint32_t *pds, uint32_t use_addr, uint32_t temps);
 
 /* ---- USSE2 (SGX544): only words mesa/src/sgx/isa/sgx2.xml encodes ---- */
 

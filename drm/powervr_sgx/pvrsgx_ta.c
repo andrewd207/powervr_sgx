@@ -32,7 +32,7 @@
 
 /* The DPM's free-list load: the list, its page range, and the thresholds. */
 #define SGX544_TA_DPM_FREE_RANGE	0x061c	/* last << 16 | first */
-#define SGX544_TA_DPM_FREE_RANGE_LAST_SHIFT	16	/* the last page's field */
+#define SGX544_TA_DPM_FREE_RANGE_LAST_BIT	16	/* the last page's field */
 #define SGX544_TA_DPM_FREE_TAIL		0x0648	/* the last page's predecessor */
 #define SGX544_TA_DPM_FREE_NEXT		0x0638	/* unused: the TA takes no page yet */
 #define SGX544_TA_DPM_FREE_NEXT_NONE_VAL	0
@@ -58,16 +58,13 @@
 /* The events a load or a pass ends on, and the waits for them. */
 /* EVENT_STATUS2: the free list loaded */
 #define SGX544_TA_EVENT_STATUS2_FREE_LOADED_SHIFT	0
-#define SGX544_TA_EVENT_STATUS2_FREE_LOADED_FLAG \
-					BIT(SGX544_TA_EVENT_STATUS2_FREE_LOADED_SHIFT)
+#define SGX544_TA_EVENT_STATUS2_FREE_LOADED_FLAG BIT(SGX544_TA_EVENT_STATUS2_FREE_LOADED_SHIFT)
 /* EVENT_STATUS2: the 3D took the free list */
 #define SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_SHIFT	1
-#define SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG \
-					BIT(SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_SHIFT)
+#define SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG BIT(SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_SHIFT)
 /* EVENT_STATUS: the TA finished */
 #define SGX544_TA_EVENT_STATUS_TA_FINISHED_SHIFT	13
-#define SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG \
-					BIT(SGX544_TA_EVENT_STATUS_TA_FINISHED_SHIFT)
+#define SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG BIT(SGX544_TA_EVENT_STATUS_TA_FINISHED_SHIFT)
 /* EVENT_STATUS: b6 and b9, the state and control cleared (b8 is not part of it) */
 #define SGX544_TA_EVENT_STATUS_CLEARED_MASK	(GENMASK(6, 6) | GENMASK(9, 9))
 #define SGX544_TA_WAIT_US		10000	/* 10 ms, as the probe's waits are */
@@ -147,8 +144,8 @@ static u32 pvrsgx_ta_screen(const struct drm_powervr_sgx_ext_sgx544_ta *e)
 #define SGX544_TA_DPM_3D_FREE_START	0x0660
 #define SGX544_TA_DPM_3D_FREE_CTL	0x0664	/* 5 for the 3D, 3 for the TA's load */
 #define SGX544_TA_DPM_3D_FREE_CTL_3D_VAL	5
-#define SGX544_TA_DPM_3D_FREE_ON	0x0680	/* the free list's own control, for the 3D */
-#define SGX544_TA_DPM_3D_FREE_ON_RUN_VAL	1
+#define SGX544_TA_DPM_3D_FREE_RUN	0x0680	/* the free list's own control, for the 3D */
+#define SGX544_TA_DPM_3D_FREE_RUN_VAL	1
 #define SGX544_TA_DPM_3D_HEAD	0x070c	/* the 3D's free-list head page */
 
 /*
@@ -335,11 +332,13 @@ void pvrsgx_ta_handover(struct pvrsgx_device *sdev, u32 base)
 		base = sgx_rd(sdev, SGX544_TA_DPM_FREE_LIST);
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_LIST, base);
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_HEAD, head);
-	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_PREV, prev << SGX544_TA_PAGE_SHIFT);
+	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_PREV,
+	      FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, prev));
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_START,
-	      taken >> SGX544_TA_PAGE_SHIFT | (taken2 >> SGX544_TA_PAGE_SHIFT) << SGX544_TA_PAGE_SHIFT);
+	      FIELD_PREP(SGX544_TA_PAGE_LOW_MASK, taken >> SGX544_TA_TAKEN_LOW_SHIFT) |
+	      FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, taken2 >> SGX544_TA_TAKEN_LOW_SHIFT));
 	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_CTL, SGX544_TA_DPM_3D_FREE_CTL_3D_VAL);
-	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_ON, SGX544_TA_DPM_3D_FREE_ON_RUN_VAL);
+	ta_wr(sdev, SGX544_TA_DPM_3D_FREE_RUN, SGX544_TA_DPM_3D_FREE_RUN_VAL);
 }
 
 /* The directory the TA's requests go through, as the kick will find it. */
@@ -385,8 +384,10 @@ static int ta_pass(struct pvrsgx_job *job)
 	/* The DPM's free list, as new: the PB's own range and thresholds. */
 	ta_wr(sdev, SGX544_TA_DPM_FREE_LIST, kobj_va(ta->pb->freelist));
 	ta_wr(sdev, SGX544_TA_DPM_FREE_RANGE,
-	      (ta->last << SGX544_TA_DPM_FREE_RANGE_LAST_SHIFT) | ta->first);
-	ta_wr(sdev, SGX544_TA_DPM_FREE_TAIL, (ta->last - 1) << SGX544_TA_PAGE_SHIFT);
+	      FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, ta->last) |
+	      FIELD_PREP(SGX544_TA_PAGE_LOW_MASK, ta->first));
+	ta_wr(sdev, SGX544_TA_DPM_FREE_TAIL,
+	      FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, (ta->last - 1) & SGX544_TA_PAGE_LOW_MASK));
 	ta_wr(sdev, SGX544_TA_DPM_FREE_NEXT, SGX544_TA_DPM_FREE_NEXT_NONE_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_TA_THRESH, ta->pb->ta_pages);
 	ta_wr(sdev, SGX544_TA_DPM_ZLS_THRESH, ta->pb->zls_pages);

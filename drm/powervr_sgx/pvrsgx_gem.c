@@ -136,7 +136,7 @@ int pvrsgx_ioctl_create_bo(struct drm_device *drm, void *data, struct drm_file *
 	struct address_space *m;
 	int err;
 
-	if (args->_padding_c || (args->flags & ~PVRSGX_BO_FLAGS_MASK) ||
+	if (args->_padding_c || (args->flags & ~PVRSGX_BO_FLAGS_KNOWN) ||
 	    !args->size || !PAGE_ALIGNED(args->size) || args->size > PVRSGX_BO_MAX_SIZE)
 		return -EINVAL;
 	if ((args->flags & DRM_POWERVR_SGX_BO_CODE) &&

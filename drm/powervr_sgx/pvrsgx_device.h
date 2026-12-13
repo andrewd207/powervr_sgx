@@ -135,9 +135,9 @@ struct pvrsgx_fw {
 };
 
 /* Display engine interrupt registers (gma500 psb_drv.h) and the SGX's bit. */
-#define PVRSGX_VDC_INT_ENABLE		0x20A0
-#define PVRSGX_VDC_INT_IDENTITY		0x20A4
-#define PVRSGX_VDC_INT_MASK		0x20A8
+#define PVRSGX_VDC_INTERRUPT_ENABLE_REG	0x20A0
+#define PVRSGX_VDC_INTERRUPT_IDENTITY_REG	0x20A4
+#define PVRSGX_VDC_INTERRUPT_MASK_REG	0x20A8
 #define PVRSGX_VDC_IRQ_SGX_SHIFT	18
 #define PVRSGX_VDC_IRQ_SGX_FLAG		BIT(PVRSGX_VDC_IRQ_SGX_SHIFT)
 

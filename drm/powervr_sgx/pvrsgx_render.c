@@ -36,6 +36,7 @@
 #include "pvrsgx_mmu.h"
 #include "pvrsgx_pm.h"
 #include "pvrsgx_render.h"
+#include "pvrsgx_ta.h"
 #include "pvrsgx_trace.h"
 #include "pvrsgx_transfer.h"
 #include "pvrsgx_vm.h"
@@ -48,6 +49,35 @@
 #define TA_CTL			0x50000000
 /* 2x in X and in Y, ORed with the core's te_aa */
 #define TE_AA_4X		(BIT(31) | BIT(30))
+/* Tiles are 16 pixels high; a macrotile is 2 x 2 tiles a page, or 4 x 4. */
+#define SGX544_TA_TILE_H_LOG2	4
+#define PVRSGX_MT_TILES_SHIFT_2	1
+#define PVRSGX_MT_TILES_SHIFT_4	2
+#define PVRSGX_MT_LINE_SHIFT	4	/* macrotiles a line of 4 pages */
+/* A macrotile's rows at b22-31, its columns at b12-21, the first at b0-11. */
+#define PVRSGX_MT_ROWS_MASK	GENMASK(31, 22)
+#define PVRSGX_MT_COLS_MASK	GENMASK(21, 12)
+#define PVRSGX_MTILE_4X_SHIFT	31
+#define PVRSGX_MTILE_4X_FLAG	BIT(PVRSGX_MTILE_4X_SHIFT)
+/* A PDS triple's word: rows at b26-31, the address in 16-byte units at b4-25. */
+#define PDS_STREAM_ROWS_MASK	GENMASK(31, 26)
+#define PDS_STREAM_ADDR_MASK	GENMASK(25, 4)
+#define PDS_STREAM_UNIT_SHIFT	4
+/* ZLSCTL's extent, the last tile column, from b3. */
+#define PVRSGX_ZLSCTL_EXTENT_MASK GENMASK(18, 3)
+/* The background block's word 18: the screen x at b8-31, its fixed part at b4. */
+#define PVRSGX_BG_SCREEN_X_MASK	GENMASK(31, 8)
+#define PVRSGX_BG_WORD18_FIXED	0x10
+/* pvrsgx_ta_revert's bits: the tile width 32, the screen size's shift, TE AA, VDM control. */
+#define PVRSGX_TA_REVERT_TILE32_SHIFT	0
+#define PVRSGX_TA_REVERT_TILE32_FLAG	BIT(PVRSGX_TA_REVERT_TILE32_SHIFT)
+#define PVRSGX_TA_REVERT_SCREEN_SHIFT_SHIFT	1
+#define PVRSGX_TA_REVERT_SCREEN_SHIFT_FLAG	BIT(PVRSGX_TA_REVERT_SCREEN_SHIFT_SHIFT)
+#define PVRSGX_TA_REVERT_TE_AA_SHIFT	2
+#define PVRSGX_TA_REVERT_TE_AA_FLAG	BIT(PVRSGX_TA_REVERT_TE_AA_SHIFT)
+#define PVRSGX_TA_REVERT_VDM_CTL_SHIFT	3
+#define PVRSGX_TA_REVERT_VDM_CTL_FLAG	BIT(PVRSGX_TA_REVERT_VDM_CTL_SHIFT)
+
 #define F32_1E_6		0x358637bd	/* 1e-6 as a float; the TA's tile color clear too */
 
 static u32 f32_one(void)
@@ -72,7 +102,7 @@ static void pb_init(struct pvrsgx_pb *pb)
 	u32 pages = pb->pages, first, last, zls, ta, pds, *fl;
 	struct pvrsgx_fw_pb_desc *pd;
 
-	/* Free list: prev<<16 | next per page, indexed from the range's base. */
+	/* Free list: the previous page at b16, the next at b0, per page of the range. */
 	first = (kobj_va(pb->buf) - pvrsgx_heaps(pb->sdev)->params_3d.base) >> PAGE_SHIFT;
 	last = first + pages - 1;
 	if (pb->sdev->family->core == PVRSGX_CORE_SGX530 && pvrsgx_probe_pb_skip < pages / 2)
@@ -81,29 +111,33 @@ static void pb_init(struct pvrsgx_pb *pb)
 	pb->last = last;
 	fl = kobj_cpu(pb->freelist);
 	for (u32 i = first; i <= last; i++)
-		fl[i] = (i == first ? 0xffffu : i - 1) << 16 | (i == last ? 0xffffu : i + 1);
+		fl[i] = FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, i == first ? 0xffffu : i - 1) |
+			FIELD_PREP(SGX544_TA_PAGE_LOW_MASK, i == last ? 0xffffu : i + 1);
 
 	kobj_cpu(pb->blocks)[0] = pages;
-	kobj_cpu(pb->blocks)[1] = first | last << 16;
+	kobj_cpu(pb->blocks)[1] = FIELD_PREP(SGX544_TA_PAGE_LOW_MASK, first) |
+				   FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, last);
 	kobj_cpu(pb->blocks)[2] = kobj_va(pb->desc);
 
 	zls = pages - PB_EXTRA_PAGES;
-	ta = pages + 0x10;
+	ta = pages + PVRSGX_PB_TA_EXTRA_PAGES;
 	pds = min(zls, ta);
 	pb->ta_pages = ta;
 	pb->zls_pages = zls;
 	pd = (struct pvrsgx_fw_pb_desc *)kobj_cpu(pb->desc);
 	memset(pd, 0, sizeof(*pd));
 	pd->pages = pages;
-	pd->free_head = last << 16 | first;
-	pd->free_tail = (last - 1) << 16;
+	pd->free_head = FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, last) |
+			FIELD_PREP(SGX544_TA_PAGE_LOW_MASK, first);
+	pd->free_tail = FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, (last - 1) & SGX544_TA_PAGE_LOW_MASK);
 	pd->free_list = kobj_va(pb->freelist);
 	pd->free_head_copy = pd->free_head;
 	pd->free_tail_copy = pd->free_tail;
 	pd->ta_threshold = ta;
 	pd->zls_threshold = zls;
 	pd->global_threshold = zls;
-	pd->pds_threshold = pds > 0x100 ? pds - 0x100 : 0;
+	pd->pds_threshold = pds > PVRSGX_PB_PDS_HEADROOM_PAGES ?
+			    pds - PVRSGX_PB_PDS_HEADROOM_PAGES : 0;
 	pd->blocks = kobj_va(pb->blocks);
 }
 
@@ -358,7 +392,7 @@ MODULE_PARM_DESC(probe_vdm_ctl, "Bring-up: VDM control word for every TA kick in
 
 static u32 core_tile_w_log2(const struct pvrsgx_core_family *f)
 {
-	return pvrsgx_ta_revert & BIT(0) ? 5 : f->tile_w_log2;
+	return pvrsgx_ta_revert & PVRSGX_TA_REVERT_TILE32_FLAG ? 5 : f->tile_w_log2;
 }
 
 static void rt_numbers(struct pvrsgx_rt_numbers *r, u32 w, u32 h, u32 samples, u32 tile_w_log2)
@@ -366,31 +400,38 @@ static void rt_numbers(struct pvrsgx_rt_numbers *r, u32 w, u32 h, u32 samples, u
 	u32 aa = samples == 4 ? 2 : 1, xt, yt, mx, my, n, big, m;
 
 	r->xt = (w + BIT(tile_w_log2) - 1) >> tile_w_log2;
-	r->yt = (h + 15) >> 4;
+	r->yt = (h + (BIT(SGX544_TA_TILE_H_LOG2) - 1)) >> SGX544_TA_TILE_H_LOG2;
 	xt = r->xt * aa;
 	yt = r->yt * aa;
 	if (w * h * samples < 0x4b000) {
-		mx = (((xt + 1) >> 1) + 3) & ~3u;
-		my = (((yt + 1) >> 1) + 3) & ~3u;
+		/* Macrotiles of 2 x 2 tiles, one page each, to a 4-page line. */
+		mx = (((xt + 1) >> PVRSGX_MT_TILES_SHIFT_2) + 3) & ~3u;
+		my = (((yt + 1) >> PVRSGX_MT_TILES_SHIFT_2) + 3) & ~3u;
 		n = 2;
 	} else {
-		mx = (((xt + 3) >> 2) + 3) & ~3u;
-		my = (((yt + 3) >> 2) + 3) & ~3u;
+		/* 4 x 4 tiles a macrotile. */
+		mx = (((xt + 3) >> PVRSGX_MT_TILES_SHIFT_4) + 3) & ~3u;
+		my = (((yt + 3) >> PVRSGX_MT_TILES_SHIFT_4) + 3) & ~3u;
 		n = 4;
 	}
 	r->mx = mx / aa;
 	r->my = my / aa;
 	if (n == 2) {
-		r->mtile1 = r->mx << 22 | r->mx << 12 | r->mx;
-		r->mtile2 = r->my << 22 | r->my << 12 | r->my;
+		r->mtile1 = FIELD_PREP(PVRSGX_MT_ROWS_MASK, r->mx) |
+			    FIELD_PREP(PVRSGX_MT_COLS_MASK, r->mx) | r->mx;
+		r->mtile2 = FIELD_PREP(PVRSGX_MT_ROWS_MASK, r->my) |
+			    FIELD_PREP(PVRSGX_MT_COLS_MASK, r->my) | r->my;
 	} else {
-		r->mtile1 = BIT(31) | r->mx << 22 | 2 * r->mx << 12 | 3 * r->mx;
-		r->mtile2 = r->my << 22 | 2 * r->my << 12 | 3 * r->my;
+		r->mtile1 = PVRSGX_MTILE_4X_FLAG | FIELD_PREP(PVRSGX_MT_ROWS_MASK, r->mx) |
+			    FIELD_PREP(PVRSGX_MT_COLS_MASK, 2 * r->mx) | 3 * r->mx;
+		r->mtile2 = FIELD_PREP(PVRSGX_MT_ROWS_MASK, r->my) |
+			    FIELD_PREP(PVRSGX_MT_COLS_MASK, 2 * r->my) | 3 * r->my;
 	}
 	r->zls_xt = xt;
 	r->padx = mx * n;
 	r->pady = my * n;
-	r->te_screen = (r->yt - 1) << 12 | (r->xt - 1);
+	r->te_screen = FIELD_PREP(SGX544_TA_SCREEN_HEIGHT_MASK, r->yt - 1) |
+		       FIELD_PREP(SGX544_TA_SCREEN_WIDTH_MASK, r->xt - 1);
 	r->mt_tiles = r->mx * r->my;
 	r->rt_mt_tiles = mx * my;
 	r->region_bytes = r->padx * r->pady * 12;
@@ -446,11 +487,13 @@ static void rtds_init_entry(struct pvrsgx_rt_dataset *s, int i)
 	rd->unk_0c = 0x000f0000;
 	rd->rt_ctl = PVRSGX_RT_CTL_ON_FLAG |
 		     (s->samples == 4 ? PVRSGX_RT_CTL_4X_FLAG : 0);
-	rd->stencil[0] = BIT(31);
-	rd->stencil[1] = BIT(31);
+	rd->stencil[0] = PVRSGX_STENCIL_ON_FLAG;
+	rd->stencil[1] = PVRSGX_STENCIL_ON_FLAG;
 	rd->bg_depth = f32_one();
 	rd->unk_44 = 0x300;
-	rd->bg_object = 0x2000000 | (kobj_va(s->bgblock[i]) - r->pb->base) >> 4;
+	rd->bg_object = XTR_BG_OBJECT_MARK_MASK |
+			FIELD_PREP(PVRSGX_STENCIL_ADDR_MASK,
+				   (kobj_va(s->bgblock[i]) - r->pb->base) >> XTR_BG_OBJECT_BLOCK_SHIFT);
 	rd->rt_flags = s->n.rt_flags;
 	rd->unk_58 = 0x30;
 	rd->unk_64 = s->ctx->sdev->family->pixel_event_cfg;
@@ -488,7 +531,7 @@ static void rtds_init(struct pvrsgx_rt_dataset *s)
 		struct pvrsgx_fw_rt_entry *e = &rt->entry[i];
 
 		e->hw_render_ctx = kobj_va(r->hwctx);
-		e->mt_units = s->n.rt_mt_tiles >> 4;
+		e->mt_units = s->n.rt_mt_tiles >> PVRSGX_MT_LINE_SHIFT;
 		e->mt_bytes = s->n.rt_mt_tiles * 0xc;
 		e->bg_block = kobj_va(s->bgblock[i]);
 		e->ta_data[0] = kobj_va(s->ta88[i]);
@@ -510,7 +553,7 @@ static void rtds_init(struct pvrsgx_rt_dataset *s)
 		b[15] = 0x100000;
 		b[16] = 0x1000;
 		b[17] = 0x3f80;
-		b[18] = ((w + 0x1000) * 0x100) << 8 | 0x10;
+		b[18] = FIELD_PREP(PVRSGX_BG_SCREEN_X_MASK, (w + 0x1000) * 0x100) | PVRSGX_BG_WORD18_FIXED;
 		b[19] = f32_one();
 		b[20] = (h + 0x1000) * 0x100;
 		b[21] = 0x1000;
@@ -921,7 +964,8 @@ void pvrsgx_render_job_done(struct pvrsgx_job *job)
 
 static u32 pds_word(u64 pds, u64 addr, u32 rows)
 {
-	return rows << 26 | (u32)(addr - pds) >> 4;
+	return FIELD_PREP(PDS_STREAM_ROWS_MASK, rows) |
+	       FIELD_PREP(PDS_STREAM_ADDR_MASK, (u32)(addr - pds) >> PDS_STREAM_UNIT_SHIFT);
 }
 
 /*
@@ -993,11 +1037,13 @@ int pvrsgx_render_job_build(struct pvrsgx_job *job, u32 k, u32 data[6])
 		rd->depth_bias_factor = in->depth_bias_factor_f32;
 		rd->region_headers = rgn_this;
 		rd->region_headers_next = rgn_next;
-		rd->zls_ctl = x545->zls_control ? x545->zls_control | (s->n.zls_xt - 1) << 3 : 0;
+		rd->zls_ctl = x545->zls_control ?
+			      x545->zls_control | FIELD_PREP(PVRSGX_ZLSCTL_EXTENT_MASK, s->n.zls_xt - 1) : 0;
 		rd->depth[0] = in->depth_addr ? (u32)in->depth_addr - zls_base : 0;
 		rd->depth[1] = rd->depth[0];
-		rd->stencil[0] = BIT(31) |
-				 (in->stencil_addr ? (u32)in->stencil_addr - zls_base : 0);
+		rd->stencil[0] = PVRSGX_STENCIL_ON_FLAG |
+				 FIELD_PREP(PVRSGX_STENCIL_ADDR_MASK,
+					    in->stencil_addr ? (u32)in->stencil_addr - zls_base : 0);
 		rd->stencil[1] = rd->stencil[0];
 		rd->bg_depth = in->bg_depth_f32;
 		rd->pixel_event_pds = pvrsgx_pds_event_addr(job->ctx->sdev,
@@ -1078,19 +1124,22 @@ int pvrsgx_render_job_build(struct pvrsgx_job *job, u32 k, u32 data[6])
 		job->done_val = deps->write_pending + 1;
 	}
 
-	cmd->te_aa = s->n.te_aa | (pvrsgx_ta_revert & BIT(2) ? 0x20000000 : fam->te_aa);
+	cmd->te_aa = s->n.te_aa |
+		     (pvrsgx_ta_revert & PVRSGX_TA_REVERT_TE_AA_FLAG ? 0x20000000 : fam->te_aa);
 	cmd->te_mtile[0] = s->n.mtile1;
 	cmd->te_mtile[1] = s->n.mtile2;
 	cmd->te_screen = s->n.te_screen;
 	cmd->mt_tiles = s->n.mt_tiles;
 	cmd->ta_flags2 = rj->kick[k].sgx545_ta_kick.ta_flags2 | (last ? PVRSGX_TA2_RENDER : 0);
 	cmd->vdm_base = (u32)rj->kick[k].base.vdm_base;
-	cmd->vdm_ctl = pvrsgx_probe_vdm_ctl ?: pvrsgx_ta_revert & BIT(3) ? 0xa2 : fam->vdm_ctl;
+	cmd->vdm_ctl = pvrsgx_probe_vdm_ctl ?:
+		       pvrsgx_ta_revert & PVRSGX_TA_REVERT_VDM_CTL_FLAG ? 0xa2 : fam->vdm_ctl;
 	cmd->region_headers = rgn_this;
 	cmd->tail_pointers = kobj_va(s->tailptr);
 	cmd->eps[0] = F32_1E_6;
 	cmd->eps[1] = F32_1E_6;
-	cmd->screen_size = (s->h - 1) << (pvrsgx_ta_revert & BIT(1) ? 16 : fam->screen_y_shift) |
+	cmd->screen_size = (s->h - 1) << (pvrsgx_ta_revert & PVRSGX_TA_REVERT_SCREEN_SHIFT_FLAG ?
+					 16 : fam->screen_y_shift) |
 			   (s->w - 1);
 	cmd->params_base = r->pb->base;
 	cmd->rt_flags = s->n.rt_flags;

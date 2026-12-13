@@ -20,11 +20,12 @@
  * what the microkernel and the init script do with them. Code reaches them
  * through the core table.
  */
-#define SGX545_CR_EVENT_PDS_ENABLE		0x0a58	/* host events start the event program */
+#define SGX545_CR_EVENT_PDS_ENABLE		0x0a58	/* host events start the event program; a register */
 #define   SGX545_CR_EVENT_PDS_ENABLE_ALL_RAW	0x2204b00f
 #define SGX545_CR_EVENT_PDS_BASE		0x0a68	/* the event PDS program, 16-byte aligned */
 #define SGX545_CR_EVENT_PDS_DATA0		0x0a6c
 #define SGX545_CR_EVENT_PDS_DATA1		0x0a70
+#define SGX545_CR_PDS_PC_BASE			0x0b2c	/* the PDS program counter, a read */
 #define SGX545_CR_EDM_TASK_REG0			0x0b14	/* where the microkernel is */
 #define SGX545_CR_EDM_TASK_REG1			0x0b20
 /*
@@ -173,8 +174,7 @@
 #define SGX544_CR_MASTER_SLC_CTRL		0x4d00
 #define   SGX544_CR_MASTER_SLC_CTRL_RESET_VAL	0x0000c000	/* the reset value */
 #define   SGX544_CR_MASTER_SLC_CTRL_USSE_INVAL_REQ0_SHIFT	18
-#define   SGX544_CR_MASTER_SLC_CTRL_USSE_INVAL_REQ0_FLAG \
-						BIT(SGX544_CR_MASTER_SLC_CTRL_USSE_INVAL_REQ0_SHIFT)
+#define   SGX544_CR_MASTER_SLC_CTRL_USSE_INVAL_REQ0_FLAG BIT(SGX544_CR_MASTER_SLC_CTRL_USSE_INVAL_REQ0_SHIFT)
 #define SGX544_CR_MASTER_SLC_CTRL_INIT		(SGX544_CR_MASTER_SLC_CTRL_RESET_VAL | \
 						 SGX544_CR_MASTER_SLC_CTRL_USSE_INVAL_REQ0_FLAG)
 /*
@@ -185,8 +185,7 @@
  */
 #define SGX544_CR_MASTER_SLC_CTRL_BYPASS	0x4d04
 #define   SGX544_CR_MASTER_SLC_CTRL_BYPASS_BYP_CC_SHIFT	26
-#define   SGX544_CR_MASTER_SLC_CTRL_BYPASS_BYP_CC_FLAG \
-						BIT(SGX544_CR_MASTER_SLC_CTRL_BYPASS_BYP_CC_SHIFT)
+#define   SGX544_CR_MASTER_SLC_CTRL_BYPASS_BYP_CC_FLAG BIT(SGX544_CR_MASTER_SLC_CTRL_BYPASS_BYP_CC_SHIFT)
 #define SGX544_CR_MASTER_SLC_CTRL_BYPASS_INIT	SGX544_CR_MASTER_SLC_CTRL_BYPASS_BYP_CC_FLAG
 
 /* Directory lists 1 and up are consecutive; 0 sits apart. */

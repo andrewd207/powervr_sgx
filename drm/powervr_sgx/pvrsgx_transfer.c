@@ -245,8 +245,8 @@ MODULE_PARM_DESC(probe_pds_event_offset, "Bring-up (SGX544): the transfer's pixe
 #define ZLSCTL_SSTOREEN_SHIFT		7
 #define ZLSCTL_SSTOREEN_FLAG		BIT(ZLSCTL_SSTOREEN_SHIFT)
 #define ZLSCTL_EXTENT_SHIFT		8	/* the last tile column, 16-pixel tiles */
-#define ZLS_STENCIL_FLAG_SHIFT		31
-#define ZLS_STENCIL_FLAG		BIT(ZLS_STENCIL_FLAG_SHIFT)
+#define ZLS_STENCIL_SHIFT		31
+#define ZLS_STENCIL_FLAG		BIT(ZLS_STENCIL_SHIFT)
 /* A ZLS base's address, below the stencil flag. */
 #define ZLS_ADDR_MASK			GENMASK(25, 4)
 

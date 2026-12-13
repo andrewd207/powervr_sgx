@@ -44,7 +44,20 @@ void pvrsgx_ta_job_fini(struct pvrsgx_job *job);
 #define SGX544_TA_DPM_PREV		0x0710	/* the page before it, low half */
 #define SGX544_TA_DPM_TAKEN		0x0724	/* pages taken, high half */
 #define SGX544_TA_DPM_TAKEN2		0x072c	/* pages taken, low half */
-#define SGX544_TA_PAGE_SHIFT		16	/* a page number's shift in those */
+/*
+ * A page number's field in those words: the low page at b0-15, the one above
+ * it at b16-31 (the free list's first and last, the free list's last and its
+ * predecessor, the pages taken).
+ */
+#define SGX544_TA_PAGE_LOW_MASK		GENMASK(15, 0)
+#define SGX544_TA_PAGE_HIGH_MASK	GENMASK(31, 16)
+#define SGX544_TA_PAGE_HIGH_BIT		16
+#define SGX544_TA_TAKEN_LOW_SHIFT	16	/* the high half of the pages taken, unshifted */
+
+/* 0x0248's two sides: pixels minus one, the width at b0 up and the height above. */
+#define SGX544_TA_SCREEN_WIDTH_MASK	GENMASK(11, 0)
+#define SGX544_TA_SCREEN_HEIGHT_SHIFT	12
+#define SGX544_TA_SCREEN_HEIGHT_MASK	GENMASK(23, 12)
 
 /* The TA's registers, its kick and waits, then the hand-over to the 3D. */
 /*

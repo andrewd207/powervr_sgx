@@ -103,29 +103,29 @@ static const struct pvrsgx_core_init_reg sgx545_init_regs[] = {
  * checked by reading back before the first kick.
  */
 static const struct pvrsgx_core_regs sgx530_regs = {
-	.core_id = 0x0010,
-	.core_revision = 0x0014,
+	.core_id = SGX530_CR_CORE_ID,
+	.core_revision = SGX530_CR_CORE_REVISION,
 	/* 2D b0-1, ISP b4-5, TSP b8-9, TA b12-13, DPM b16-17, USE b20-21 */
 	.clkgatectl_units = 0x00333333,
 	.clkgatectl_dpm = GENMASK(17, 16),
 	.clkgatestatus = 0x0004,
-	.clkgatestatus_dpm = BIT(16),
+	.clkgatestatus_dpm = SGX_CR_CLKGATESTATUS_DPM_FLAG,
 	.clkgatectlovr = 0x0008,
-	.pds_inv2 = 0x0ad8,
-	.pds_inv3 = 0x0adc,
-	.soft_reset_bif = BIT(0),
+	.pds_inv2 = SGX_CR_PDS_INV0 + 2 * sizeof(u32),	/* 0x0ad8 */
+	.pds_inv3 = SGX_CR_PDS_INV3,
+	.soft_reset_bif = SGX_CR_SOFT_RESET_BIF_RESET_FLAG,
 	/* 2D b1, DPM b2, TA b3, USE b4, ISP b5, TSP b6 */
-	.soft_reset_cores = GENMASK(6, 1),
+	.soft_reset_cores = SGX530_CR_SOFT_RESET_CORES_MASK,
 	.use_code_base0 = SGX_CR_USE_CODE_BASE_0,
 	.pds_exec_base = SGX_CR_PDS_EXEC_BASE,
 	/* Named in the GPL header; its debug dump reads it. */
-	.pds_pc_base = 0x0b2c,
-	.bif_int_stat_fault_req = GENMASK(13, 0),
-	.bif_int_stat_fault_type = BIT(14),	/* read or write */
-	.bif_fault_addr = GENMASK(27, 12),
-	.use_code_base_dm_shift = 24,
+	.pds_pc_base = SGX545_CR_PDS_PC_BASE,
+	.bif_int_stat_fault_req = SGX530_CR_BIF_INT_STAT_FAULT_REQ_MASK,
+	.bif_int_stat_fault_type = SGX530_CR_BIF_INT_STAT_FAULT_TYPE_FLAG,	/* read or write */
+	.bif_fault_addr = SGX530_CR_BIF_FAULT_ADDR_MASK,
+	.use_code_base_dm_shift = SGX530_CR_USE_CODE_BASE_DM_SHIFT,
 	/* 256-byte units: the EDM fetches at field << 8. */
-	.use_code_base_addr_shift = 8,
+	.use_code_base_addr_shift = SGX530_CR_USE_CODE_BASE_ADDR_SHIFT,
 	.event_pds_enable = SGX545_CR_EVENT_PDS_ENABLE,
 	.event_pds_enable_all = SGX545_CR_EVENT_PDS_ENABLE_ALL_RAW,
 	.event_pds_base = SGX545_CR_EVENT_PDS_BASE,
@@ -193,10 +193,10 @@ static const struct pvrsgx_core_regs sgx544_regs = {
 	 */
 	.clkgatectl2_units = GENMASK(11, 0) | GENMASK(19, 14) | GENMASK(27, 22),
 	.clkgatestatus = SGX_CR_CLKGATESTATUS,
-	.clkgatestatus_dpm = BIT(5),
+	.clkgatestatus_dpm = SGX_CR_CLKGATESTATUS_DPM_CLKS_FLAG,
 	.clkgatectlovr = 0x000c,
 	.pds_inv3 = 0x0adc,
-	.soft_reset_bif = BIT(0),
+	.soft_reset_bif = SGX_CR_SOFT_RESET_BIF_RESET_FLAG,
 	/* VDM b1 to UCACHEL2 b11, ITR b13 to DCU_L0L1 b19; b12 has no name */
 	.soft_reset_cores = GENMASK(11, 1) | GENMASK(19, 13),
 	.event_kick2 = 0x0ac0,
@@ -364,7 +364,7 @@ static const struct pvrsgx_core_family families[] = {
 		 * are bring-up paths behind the same property.
 		 */
 		.unisolated = true,
-		.quirks = PVRSGX_QUIRK_BRN_28889 | PVRSGX_QUIRK_KICKER_SKIP_ZERO,
+		.quirks = PVRSGX_QUIRK_BRN_28889_FLAG | PVRSGX_QUIRK_KICKER_SKIP_ZERO_FLAG,
 		/*
 		 * Its jobs are transfers of at most 16 tiles, done in milliseconds;
 		 * a stalled one waits the whole timeout before its frame is redone.

@@ -391,7 +391,7 @@ static const struct pvrsgx_part pvrsgx_parts[] = {
 		 * ACPI can't power the island: GFX0's _PS0 only writes GDDS,
 		 * and the APM block that owns the island has no driver here yet.
 		 */
-		.flags = PVRSGX_PART_ISLAND_ALWAYS_ON | PVRSGX_PART_VDC_IRQ,
+		.flags = PVRSGX_PART_ISLAND_ALWAYS_ON_FLAG | PVRSGX_PART_VDC_IRQ_FLAG,
 	},
 };
 
@@ -419,7 +419,7 @@ static int pvrsgx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	sdev->part = part;
 	sdev->family = pvrsgx_core_family_get(part->core);
 	sdev->irq = pdev->irq;
-	if (part->flags & PVRSGX_PART_VDC_IRQ) {
+	if (part->flags & PVRSGX_PART_VDC_IRQ_FLAG) {
 		err = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
 		if (err < 0)
 			return err;
@@ -451,7 +451,7 @@ static int pvrsgx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * Only the SGX's bit there is ever touched (pvrsgx_device.c, irq_setup());
 	 * the display's own interrupts stay as they are.
 	 */
-	if (part->flags & PVRSGX_PART_VDC_IRQ)
+	if (part->flags & PVRSGX_PART_VDC_IRQ_FLAG)
 		sdev->vdc = bar;
 
 	return pvrsgx_probe_common(sdev);

@@ -24,19 +24,23 @@
 #define PDS_DOUT_CC_MASK	GENMASK(26, 24)
 #define PDS_DOUT_CC_VAL_ALWAYS	7
 /* MOVS's source rows (bits 18-23, 13-17) and its four 2-bit swizzle selects. */
-#define PDS_MOVS_SRC1_ROW_SHIFT	18
-#define PDS_MOVS_SRC2_ROW_SHIFT	13
+#define PDS_MOVS_SRC1_ROW_BIT	18
+#define PDS_MOVS_SRC2_ROW_BIT	13
 #define PDS_MOVS_SWIZZLE_SRC1_LO	0
 #define PDS_MOVS_SWIZZLE_SRC1_HI	1
 #define PDS_MOVS_SWIZZLE_SRC2_LO	2
 #define PDS_MOVS_SWIZZLE_SRC2_HI	3
 /* The 2-bit selects: out0 at bits 11-12, out1 9-10, out2 7-8, out3 5-6. */
-#define PDS_MOVS_SEL_SHIFT(i)	(11 - 2 * (i))
+/* The swizzle's top bit is 11; out0's selects sit there, out3's at b5. */
+/* A DS1 operand's row is its word's pair: word / 2. */
+#define PDS_DS1_PAIR_LOG2		1
+#define PDS_MOVS_SWIZZLE_TOP_BIT	11
+#define PDS_MOVS_SEL_SHIFT(i)	(PDS_MOVS_SWIZZLE_TOP_BIT - 2 * (i))
 /* A PDS and USSE instruction is 8 bytes. */
 #define PDS_BYTES_PER_INSN		8
 /* DOUTU word 0: the code base at b0-3, the code offset (in instructions) at b4-21. */
 #define PDS_DOUTU_CODE_BASE_MASK	GENMASK(3, 0)
-#define PDS_DOUTU_CODE_OFF_SHIFT	4	/* its field rises from here */
+#define PDS_DOUTU_CODE_OFF_BIT		4	/* its field rises from here */
 #define PDS_DOUTU_CODE_OFF_MASK		GENMASK(21, 4)
 /* HALT: opcode a with s = 0 (docs/ISA.md, "HALT"). */
 #define PDS_INSN_HALT		0xaf000000u

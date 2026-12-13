@@ -58,11 +58,9 @@ struct seq_buf;
  * single bits written by the microkernel or the host.
  */
 #define HOSTCTL_INIT_STATUS_COMPLETE_SHIFT	0
-#define HOSTCTL_INIT_STATUS_COMPLETE_FLAG \
-				BIT(HOSTCTL_INIT_STATUS_COMPLETE_SHIFT)
+#define HOSTCTL_INIT_STATUS_COMPLETE_FLAG BIT(HOSTCTL_INIT_STATUS_COMPLETE_SHIFT)
 #define HOSTCTL_POWER_STATUS_POWEROFF_COMPLETE_SHIFT	3
-#define HOSTCTL_POWER_STATUS_POWEROFF_COMPLETE_FLAG \
-				BIT(HOSTCTL_POWER_STATUS_POWEROFF_COMPLETE_SHIFT)
+#define HOSTCTL_POWER_STATUS_POWEROFF_COMPLETE_FLAG BIT(HOSTCTL_POWER_STATUS_POWEROFF_COMPLETE_SHIFT)
 
 /* interrupt_flags and interrupt_clear: the same two bits in both words. */
 /* Hardware recovery: a lockup the microkernel detected. */
@@ -84,8 +82,7 @@ struct seq_buf;
  * directory back on list 0 before any completion (single-context cores).
  */
 #define PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_SHIFT	3
-#define PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_FLAG \
-				BIT(PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_SHIFT)
+#define PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_FLAG BIT(PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_SHIFT)
 /*
  * At a render's completion (partial ones too), adds the ISP's eight
  * visibility counters into the 8 words render_details.vis_results names.

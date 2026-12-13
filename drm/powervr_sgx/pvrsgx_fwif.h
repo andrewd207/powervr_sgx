@@ -471,6 +471,13 @@ static_assert(sizeof(struct pvrsgx_fw_hw_transfer_ctx) == 0xb4);
 #define PVRSGX_RT_CTL_4X_FLAG		BIT(PVRSGX_RT_CTL_4X_SHIFT)
 #define PVRSGX_RT_FLAGS_VAL		0x88
 #define PVRSGX_RT_FLAGS_4X_VAL		0xeaa26e26	/* the RT flags of a 4x render */
+/*
+ * The stencil words (render_details.stencil, the transfer command's sload and
+ * sstore bases): bit 31 set, the address below it.
+ */
+#define PVRSGX_STENCIL_ON_SHIFT		31
+#define PVRSGX_STENCIL_ON_FLAG		BIT(PVRSGX_STENCIL_ON_SHIFT)
+#define PVRSGX_STENCIL_ADDR_MASK	GENMASK(30, 0)
 
 /*
  * The transfer command's words whose bits are known (pvrsgx_transfer.c);

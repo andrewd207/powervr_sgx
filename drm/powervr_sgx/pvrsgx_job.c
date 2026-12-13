@@ -282,14 +282,15 @@ static void probe_xfer_regs_handover(struct pvrsgx_device *sdev, u32 base)
 {
 	u32 head = sgx_rd(sdev, SGX544_TA_DPM_HEAD), prev = sgx_rd(sdev, SGX544_TA_DPM_PREV);
 	u32 taken = sgx_rd(sdev, SGX544_TA_DPM_TAKEN), taken2 = sgx_rd(sdev, SGX544_TA_DPM_TAKEN2);
-	u32 start = taken >> SGX544_TA_PAGE_SHIFT |
-		    (taken2 >> SGX544_TA_PAGE_SHIFT) << SGX544_TA_PAGE_SHIFT;
+	u32 start = FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, taken >> SGX544_TA_TAKEN_LOW_SHIFT) |
+		    FIELD_PREP(SGX544_TA_PAGE_LOW_MASK, taken2 >> SGX544_TA_TAKEN_LOW_SHIFT);
 
 	if (!base)
 		base = sgx_rd(sdev, SGX544_TA_DPM_FREE_LIST);
 	drm_warn(&sdev->base,
 		 "probe: hand-over 0x0700 0x%08x 0x0710 0x%08x 0x0724 0x%08x 0x072c 0x%08x: 0x0600 0x%08x 0x0604 0x%08x 0x064c 0x%08x 0x0660 0x%08x\n",
-		 head, prev, taken, taken2, base, head, prev << SGX544_TA_PAGE_SHIFT, start);
+		 head, prev, taken, taken2, base, head,
+		 (u32)FIELD_PREP(SGX544_TA_PAGE_HIGH_MASK, prev), start);
 	pvrsgx_ta_handover(sdev, base);
 }
 
@@ -1446,7 +1447,7 @@ static int job_sync_ops(struct drm_file *file, struct job_args *ja,
 		bool timeline = type == DRM_POWERVR_SGX_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ;
 		struct dma_fence *fence;
 
-		if ((ops[i].flags & ~PVRSGX_SYNC_OP_FLAGS_MASK) ||
+		if ((ops[i].flags & ~PVRSGX_SYNC_OP_FLAGS_KNOWN) ||
 		    (type != DRM_POWERVR_SGX_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ && !timeline) ||
 		    (!timeline && ops[i].value)) {
 			err = -EINVAL;

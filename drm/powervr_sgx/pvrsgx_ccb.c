@@ -95,7 +95,7 @@ static int ccb_write(struct pvrsgx_device *sdev, enum pvrsgx_kcmd type, u32 cach
 		*seq = sdev->ccb_issued;
 	spin_unlock_irq(&sdev->ccb_spin);
 	kick = (*(u32 *)sdev->fw.cpu[PVRSGX_FW_KICKER] + 1) & PVRSGX_CCB_KICKER_COUNT_MASK;
-	if (!kick && (sdev->family->quirks & PVRSGX_QUIRK_KICKER_SKIP_ZERO))
+	if (!kick && (sdev->family->quirks & PVRSGX_QUIRK_KICKER_SKIP_ZERO_FLAG))
 		kick = 1;
 	*(u32 *)sdev->fw.cpu[PVRSGX_FW_KICKER] = kick;
 	/* The command and the kicker count reach memory before the kick. */
@@ -126,7 +126,7 @@ static int ccb_split_inval(struct pvrsgx_device *sdev, u32 *cache_control)
 	u64 seq, c;
 	int err;
 
-	if (!(sdev->family->quirks & PVRSGX_QUIRK_BRN_28889) ||
+	if (!(sdev->family->quirks & PVRSGX_QUIRK_BRN_28889_FLAG) ||
 	    !(*cache_control & PVRSGX_CC_INVAL_DATA_FLAG) ||
 	    !(*cache_control & ~PVRSGX_CC_INVAL_DATA_FLAG))
 		return 0;

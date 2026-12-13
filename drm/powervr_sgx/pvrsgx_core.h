@@ -53,12 +53,14 @@ struct pvrsgx_cmd_core;
 
 /* Errata the kernel works around (the GPL headers' FIX_HW_BRN_*). */
 /* A BIF directory or table invalidate and a data invalidate never in one command. */
-#define PVRSGX_QUIRK_BRN_28889			BIT(0)
+#define PVRSGX_QUIRK_BRN_28889_SHIFT			0
+#define PVRSGX_QUIRK_BRN_28889_FLAG			BIT(PVRSGX_QUIRK_BRN_28889_SHIFT)
 /*
  * A kick whose kicker count is 0 (the count after a ring of 256, from the
  * count's start at reset) is never taken: the count skips 0.
  */
-#define PVRSGX_QUIRK_KICKER_SKIP_ZERO		BIT(1)
+#define PVRSGX_QUIRK_KICKER_SKIP_ZERO_SHIFT		1
+#define PVRSGX_QUIRK_KICKER_SKIP_ZERO_FLAG		BIT(PVRSGX_QUIRK_KICKER_SKIP_ZERO_SHIFT)
 
 /* The USSE instruction set, for the shader validator's tables. */
 enum pvrsgx_isa {
@@ -107,14 +109,16 @@ struct pvrsgx_heap_layout {
  * block and the driver has no APM hand-over yet. It then keeps the device
  * awake for as long as it is bound.
  */
-#define PVRSGX_PART_ISLAND_ALWAYS_ON	BIT(0)
+#define PVRSGX_PART_ISLAND_ALWAYS_ON_SHIFT	0
+#define PVRSGX_PART_ISLAND_ALWAYS_ON_FLAG	BIT(PVRSGX_PART_ISLAND_ALWAYS_ON_SHIFT)
 /*
  * The SGX has no interrupt line of its own: it is bit 18 of the display
  * engine's interrupt registers in the same BAR 0, and that block signals the
  * CPU by MSI (Interrupt Pin reads 0). gma500 does this on Cedarview; on Clover
  * Trail no display driver exists, so powervr_sgx owns that one bit.
  */
-#define PVRSGX_PART_VDC_IRQ		BIT(1)
+#define PVRSGX_PART_VDC_IRQ_SHIFT	1
+#define PVRSGX_PART_VDC_IRQ_FLAG	BIT(PVRSGX_PART_VDC_IRQ_SHIFT)
 
 /**
  * struct pvrsgx_part - What a board adds to the core it has

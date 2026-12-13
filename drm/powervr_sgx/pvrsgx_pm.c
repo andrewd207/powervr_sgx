@@ -27,7 +27,7 @@
  */
 static bool island_always_on(const struct pvrsgx_device *sdev)
 {
-	return sdev->part && (sdev->part->flags & PVRSGX_PART_ISLAND_ALWAYS_ON);
+	return sdev->part && (sdev->part->flags & PVRSGX_PART_ISLAND_ALWAYS_ON_FLAG);
 }
 
 int pvrsgx_power_get(struct pvrsgx_device *sdev)

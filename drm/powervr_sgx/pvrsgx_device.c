@@ -498,23 +498,23 @@ void pvrsgx_reset(struct pvrsgx_device *sdev, bool recovery)
 static void vdc_ack(struct pvrsgx_device *sdev)
 {
 	if (sdev->vdc)
-		writel(PVRSGX_VDC_IRQ_SGX_FLAG, sdev->vdc + PVRSGX_VDC_INT_IDENTITY);
+		writel(PVRSGX_VDC_IRQ_SGX_FLAG, sdev->vdc + PVRSGX_VDC_INTERRUPT_IDENTITY_REG);
 }
 
 /* Lets the SGX's bit through the display's mask and enable, or stops it. */
 static void vdc_irq_enable(struct pvrsgx_device *sdev, bool on)
 {
 	void __iomem *vdc = sdev->vdc;
-	u32 mask = readl(vdc + PVRSGX_VDC_INT_MASK);
-	u32 enable = readl(vdc + PVRSGX_VDC_INT_ENABLE);
+	u32 mask = readl(vdc + PVRSGX_VDC_INTERRUPT_MASK_REG);
+	u32 enable = readl(vdc + PVRSGX_VDC_INTERRUPT_ENABLE_REG);
 
 	if (on) {
 		vdc_ack(sdev);
-		writel(mask & ~PVRSGX_VDC_IRQ_SGX_FLAG, vdc + PVRSGX_VDC_INT_MASK);
-		writel(enable | PVRSGX_VDC_IRQ_SGX_FLAG, vdc + PVRSGX_VDC_INT_ENABLE);
+		writel(mask & ~PVRSGX_VDC_IRQ_SGX_FLAG, vdc + PVRSGX_VDC_INTERRUPT_MASK_REG);
+		writel(enable | PVRSGX_VDC_IRQ_SGX_FLAG, vdc + PVRSGX_VDC_INTERRUPT_ENABLE_REG);
 	} else {
-		writel(enable & ~PVRSGX_VDC_IRQ_SGX_FLAG, vdc + PVRSGX_VDC_INT_ENABLE);
-		writel(mask | PVRSGX_VDC_IRQ_SGX_FLAG, vdc + PVRSGX_VDC_INT_MASK);
+		writel(enable & ~PVRSGX_VDC_IRQ_SGX_FLAG, vdc + PVRSGX_VDC_INTERRUPT_ENABLE_REG);
+		writel(mask | PVRSGX_VDC_IRQ_SGX_FLAG, vdc + PVRSGX_VDC_INTERRUPT_MASK_REG);
 		vdc_ack(sdev);
 	}
 }
@@ -819,6 +819,9 @@ void pvrsgx_hw_reset(struct pvrsgx_device *sdev)
  */
 static unsigned int probe_list_page;
 module_param(probe_list_page, uint, 0444);
+/* probe_list_page's bit 0: every word of the page filled, not only those a job could name. */
+#define PROBE_LIST_PAGE_EVERY_WORD_SHIFT	0
+#define PROBE_LIST_PAGE_EVERY_WORD_FLAG		BIT(PROBE_LIST_PAGE_EVERY_WORD_SHIFT)
 MODULE_PARM_DESC(probe_list_page, "Bring-up: map scratch pages at probe_list_page_addr in these directories: b0 the idle one (list 0), b1 the firmware's (default 0: off)");
 static unsigned int probe_list_page_addr[PVRSGX_PROBE_LIST_ADDRS];
 static int probe_list_page_addr_n;
@@ -847,7 +850,7 @@ static void probe_list_map(struct pvrsgx_device *sdev)
 
 		if (!(probe_list_page & BIT(i)) || j >= naddr)
 			continue;
-		if (i && mmu == pvrsgx_idle_mmu(sdev) && probe_list_page & BIT(0)) {
+		if (i && mmu == pvrsgx_idle_mmu(sdev) && probe_list_page & PROBE_LIST_PAGE_EVERY_WORD_FLAG) {
 			drm_warn(&sdev->base, "probe_list_page: the idle directory is the firmware's\n");
 			continue;
 		}

@@ -53,6 +53,14 @@ struct pvrsgx_render_ctx {
 	bool sent;
 };
 
+/*
+ * The parameter buffer's own tables, in pages: the TA's thresholds the pages
+ * beyond the request, the PB descriptor's page list a 0x10 ahead, and the PDS
+ * threshold a 0x100 below the ZLS's.
+ */
+#define PVRSGX_PB_TA_EXTRA_PAGES	0x10
+#define PVRSGX_PB_PDS_HEADROOM_PAGES	0x100
+
 /* The largest render target, in pixels: LIMITS_GET's rt_max_width and height. */
 #define PVRSGX_RT_MAX_DIM	2048
 

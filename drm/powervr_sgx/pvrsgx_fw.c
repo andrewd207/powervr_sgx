@@ -293,7 +293,8 @@ static const struct pvrsgx_core_init_reg sgx544_stock_init[] = {
 	{ SGX544_CR_0BB4, SGX544_CR_0BB4_LIST0 },	/* 17 */
 };
 /* probe_stock_init's bit for the 0x0814 write, the table's 9th entry. */
-#define STOCK_INIT_0814_FLAG	BIT(STOCK_INIT_BIT_0814)
+#define STOCK_INIT_0814_SHIFT	9	/* the table's 0x0814 entry */
+#define STOCK_INIT_0814_FLAG	BIT(STOCK_INIT_0814_SHIFT)
 static unsigned int probe_stock_init;
 module_param(probe_stock_init, uint, 0444);
 MODULE_PARM_DESC(probe_stock_init, "Bring-up (SGX544): bit mask of the stock init script's part-2 writes to add at every start, in sgx544-a31.md's table order: b0 0x013c, b1 0x0a7c, b2 0x0a80, b3 0x0a74, b4 0x0abc, b5 0x0ab8, b6 0x0800, b7 0x0818, b8 0x0804, b9 0x0814, b10 0x0a00, b11 0x0b30, b12 0x4808, b13 0x4144, b14 0x414c, b15 0xcba0, b16 0x8ba0, b17 0x0bb4 (default 0)");
@@ -439,16 +440,12 @@ void pvrsgx_fw_hostctl_set(struct pvrsgx_device *sdev, unsigned int word, u32 v)
  */
 #define UKFW_LIMM_WORDS			2	/* a limm instruction */
 #define UKFW_LIMM_W0_VALUE_MASK		GENMASK(20, 0)
-/* What stays of word 0: its opcode above the value. */
-#define UKFW_LIMM_W0_KEEP_MASK		~UKFW_LIMM_W0_VALUE_MASK
 #define UKFW_LIMM_W0_PLACEHOLDER	0x0dbeef
 /* Word 1's value bits: 21-25 of the value (b4-8), 26-31 (b12-17). */
 #define UKFW_LIMM_W1_LO_MASK		GENMASK(8, 4)
 #define UKFW_LIMM_W1_LO_FROM_VAL	17	/* v >> this fills the low part */
 #define UKFW_LIMM_W1_HI_MASK		GENMASK(17, 12)
 #define UKFW_LIMM_W1_HI_FROM_VAL	26	/* v >> this fills the high part */
-/* Word 1's value bits clear: every other bit of it is kept. */
-#define UKFW_LIMM_W1_CLEAR_MASK		(UKFW_LIMM_W1_LO_MASK | UKFW_LIMM_W1_HI_MASK)
 
 /*
  * Fill one of the microkernel's limm placeholders (word 0 0x?dbeef, the value
@@ -459,14 +456,15 @@ static int fw_limm(struct pvrsgx_device *sdev, u32 off, u32 v)
 {
 	u32 *i = (u32 *)((u8 *)sdev->fw.cpu[PVRSGX_FW_UKERNEL] + off);
 	bool ok = (i[0] & UKFW_LIMM_W0_VALUE_MASK) == UKFW_LIMM_W0_PLACEHOLDER &&
-		  !(i[1] & UKFW_LIMM_W1_CLEAR_MASK);
+		  !(i[1] & (UKFW_LIMM_W1_LO_MASK | UKFW_LIMM_W1_HI_MASK));
 
 	if (off > sdev->fw.image_size - sizeof(u32) * UKFW_LIMM_WORDS || !ok) {
 		drm_err(&sdev->base, "%s: no patch placeholder at +0x%x\n", sdev->fw.name, off);
 		return -EINVAL;
 	}
-	i[0] = (i[0] & UKFW_LIMM_W0_KEEP_MASK) | (v & UKFW_LIMM_W0_VALUE_MASK);
-	i[1] = (i[1] & ~UKFW_LIMM_W1_CLEAR_MASK) |
+	/* Word 0 keeps everything above its value (the opcode). */
+	i[0] = (i[0] & ~UKFW_LIMM_W0_VALUE_MASK) | (v & UKFW_LIMM_W0_VALUE_MASK);
+	i[1] = (i[1] & ~(UKFW_LIMM_W1_LO_MASK | UKFW_LIMM_W1_HI_MASK)) |
 	       FIELD_PREP(UKFW_LIMM_W1_LO_MASK, v >> UKFW_LIMM_W1_LO_FROM_VAL) |
 	       FIELD_PREP(UKFW_LIMM_W1_HI_MASK, v >> UKFW_LIMM_W1_HI_FROM_VAL);
 	return 0;
@@ -543,7 +541,7 @@ static void fw_build_mp(struct pvrsgx_device *sdev, u32 event, s64 worker)
 		return;
 	emit = (u32 *)((u8 *)f->cpu[PVRSGX_FW_PDS0] + MP_EMIT_PDS_OFF);
 	/* DOUTU0: the worker in 8-byte instructions at b4, its code base at b0-3. */
-	emit[MP_EMIT_WORD_DOUTU0] = (u32)worker / PDS_BYTES_PER_INSN << PDS_DOUTU_CODE_OFF_SHIFT |
+	emit[MP_EMIT_WORD_DOUTU0] = (u32)worker / PDS_BYTES_PER_INSN << PDS_DOUTU_CODE_OFF_BIT |
 				    MP_EMIT_WORKER_CODE_BASE;
 	emit[MP_EMIT_WORD_DOUTU1] = 1;
 	emit[MP_EMIT_WORD_ZERO0] = 0;

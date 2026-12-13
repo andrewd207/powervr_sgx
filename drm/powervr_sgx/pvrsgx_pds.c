@@ -13,8 +13,7 @@
 
 /* DOUTU word 0's bit 27, set on every microkernel entry (docs/PDS.md). */
 #define PDS_DOUTU_MICROKERNEL_ENTRY_SHIFT	27
-#define PDS_DOUTU_MICROKERNEL_ENTRY_MASK	\
-				GENMASK(PDS_DOUTU_MICROKERNEL_ENTRY_SHIFT, PDS_DOUTU_MICROKERNEL_ENTRY_SHIFT)
+#define PDS_DOUTU_MICROKERNEL_ENTRY_MASK GENMASK(PDS_DOUTU_MICROKERNEL_ENTRY_SHIFT, PDS_DOUTU_MICROKERNEL_ENTRY_SHIFT)
 
 /*
  * DOUTU word 0 for microkernel code at device address a: code base 15 plus the
@@ -61,17 +60,17 @@ void pvrsgx_pds_movs(struct pvrsgx_pds *p, unsigned int dest, unsigned int a,
 		unsigned int s;
 
 		if (src[i] >= PDS_DS1_BASE && src[i] < PDS_INPUT_BASE) {
-			r2 = (src[i] - PDS_DS1_BASE) >> 1;
+			r2 = (src[i] - PDS_DS1_BASE) >> PDS_DS1_PAIR_LOG2;
 			s = PDS_MOVS_SWIZZLE_SRC2_LO + (src[i] & 1);
 		} else {
-			r1 = ds0w(src[i]) >> 1;
+			r1 = ds0w(src[i]) >> PDS_DS1_PAIR_LOG2;
 			s = ds0w(src[i]) & 1;
 		}
 		sel |= s << PDS_MOVS_SEL_SHIFT(i);
 	}
 	/* dest is a DOUT destination below 8, so it ORs straight in. */
 	w = FIELD_PREP(PDS_DOUT_CC_MASK, PDS_DOUT_CC_VAL_ALWAYS) |
-	    r1 << PDS_MOVS_SRC1_ROW_SHIFT | r2 << PDS_MOVS_SRC2_ROW_SHIFT |
+	    r1 << PDS_MOVS_SRC1_ROW_BIT | r2 << PDS_MOVS_SRC2_ROW_BIT |
 	    sel | dest;
 	pds_emit(p, w);
 }

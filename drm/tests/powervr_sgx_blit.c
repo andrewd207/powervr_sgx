@@ -751,7 +751,8 @@ static uint32_t eot_emit_word(uint32_t *w)
 static void eot_emit_words(const struct sgxtex_surface *dst)
 {
 	uint32_t r[6] = {
-		0x00110000, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, eot_emit_r4,
+		/* r0's bits 21-23 are the channel order: 0x00310000 writes 0xff4080bf. */
+		0x00310000, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, eot_emit_r4,
 		eot_emit_r5_zero ? 0 : (dst->w - 1) | (dst->h - 1) << 12,
 	};
 
@@ -819,7 +820,8 @@ static uint32_t pe3_task(uint32_t *w, int k, const struct sgxtex_surface *dst)
 {
 	uint32_t n = 0, base = pe3b.va + 0x1000 * k;
 	uint32_t r[6] = {
-		0x00110000, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, pe3c.r4[k],
+		/* r0's bits 21-23 are the channel order: 0x00310000 writes 0xff4080bf. */
+		0x00310000, dst->addr, 0x1f, eot_emit_r3_dst ? dst->addr : eot_emit_r3, pe3c.r4[k],
 		eot_emit_r5_zero ? 0 : (dst->w - 1) | (dst->h - 1) << 12,
 	};
 

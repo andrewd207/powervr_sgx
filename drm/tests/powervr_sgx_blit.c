@@ -843,7 +843,6 @@ static void print_words(const uint32_t *w, uint32_t n)
 #define PROBE_PIXELS		(64u * 64u)	/* the render's target, 64 x 64 pixels */
 #define PROBE_PIXEL_0		0u
 #define PROBE_SKIPINV_SHIFT	23
-#define PROBE_END_SHIFT		18		/* h18: the instruction ends the task */
 #define PROBE_LIMM_WORDS	2u
 #define PROBE_SHADER_SLOT	128u		/* the shader's slot, to the PBE's task at +0x80 */
 
@@ -946,9 +945,11 @@ static void probe_add(uint32_t lo, uint32_t hi)
 
 /*
  * The task: phas.i, the init's `limm`s (sgxtex's words, with [skipinv]), the probe, the
- * output step, nop [end]. The probe's last word gets [end], as the output step's `or o0,
- * pa0, #0` has its own: nothing after the probe runs, and a probe of no words ends the task
- * at the output step, nop [end] being unreached.
+ * output step, nop [end]. The output step's `or o0, pa0, #0 [skipinv end]` ends the task
+ * once its register is at p0, and p0's words (phas.i, the `or`) ran for every pixel before
+ * any of the probe: so the probe's words run, and a probe of no words ends at the output step.
+ * The probe's words are added as they are written (nop ends after it, unreached); an [end]
+ * on the probe's last word would end it at once.
  */
 static uint32_t probe_build(void)
 {
@@ -960,10 +961,6 @@ static uint32_t probe_build(void)
 		sgxtex_usse2_limm(w, probe_init_reg[i], probe_init_val[i]);
 		probe_add(w[PROBE_LOW_WORD], w[PROBE_HIGH_WORD] | SKIPINV);
 	}
-	for (uint32_t i = 0; i < probe_inst_n; i++)	/* a round again: the end is this build's */
-		probe_inst[i] &= ~BIT(PROBE_END_SHIFT);
-	if (probe_inst_n)
-		probe_inst[probe_inst_n - PROBE_HIGH_WORD] |= BIT(PROBE_END_SHIFT);
 	for (uint32_t i = 0; i < probe_inst_n; i += PROBE_WORDS_PER_INST)
 		probe_add(probe_inst[i], probe_inst[i + PROBE_HIGH_WORD]);
 	probe_add(sgxtex_copy_shader[PROBE_SHADER_OR], sgxtex_copy_shader[PROBE_SHADER_OR + PROBE_HIGH_WORD]);

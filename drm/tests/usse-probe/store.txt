@@ -1,0 +1,24 @@
+# The probe runs: a store into the source's first texel, so the sampled colour changes.
+# Every word is one run on the tablet before (docs/porting/cores/sgx544-a31.md, "The first
+# task ran"), in this order: two limm (sgxtex_usse2_limm's words, run as a clear's), a
+# st.a.d r0, #0, r1 [moe] (u2_st in sgxtex: the clear of stores), wdf (u2_wdf; its fence
+# returns), and a nop [end] (u2_endword) that ends the task if it is ever reached.
+#
+#   r0 = 0x1003f03f   the source texture's first texel (--tex w2=...), address << 6 | 3 << 26
+#   r1 = 0xcafef00d   the store's data
+#   st.a.d r0, #0, r1 [moe]
+#   wdf
+#   nop [end]
+#
+# The stock's clear of stores runs this, and the --tex clear puts 0xcc03f03f on the
+# tablet, so the address form reads there as texel 0. The render then samples 0xcafef00d,
+# 4096 pixels of 4096, if the probe runs; 0x004080bf shows it did not.
+#
+#   powervr_sgx_blit --tex ... (with w2=0x1003f03f, and its source's texel 0) --pe-raw=... \
+#                    --ta=wk=1,r3d=1,arr=2,st=2,notA=1 --probe drm/tests/usse-probe/store.txt
+#   probe: 0xcafef00d (4096/4096)
+0003f03f fc204000
+003ef00d fc232170
+80000001 f0220000
+00000000 f9200000
+00000000 f8040140

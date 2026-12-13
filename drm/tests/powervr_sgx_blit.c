@@ -3399,7 +3399,7 @@ int main(int argc, char **argv)
 	/* --pe3 and --pe-raw are the pixel-event (end-of-tile) tasks, apart from the pixel task */
 	if (probe_file && (rgn_mode || pix_mode >= 0 || clear_user))
 		die("--probe takes the render's own pixel task: not with --rgn, --pix or -S", EINVAL);
-	if (probe_file && tex_mode && !ta_3d)
+	if (probe_file && tex_mode && !ta_3d && !copy_mode)
 		die("--probe with --tex takes the 3D-only render: --ta r3d=1", EINVAL);
 	if (pe3)		/* the tasks' report areas: A, B, C a page each */
 		pe3b = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x3000);

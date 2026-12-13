@@ -198,6 +198,22 @@ def vmovs():
         out.append(vert(f"vsb_{nm}", f"gl_Position = p; o0 = {u};"))
     out.append(frag("fswn_wzyx", "gl_FragColor = a.wzyx;"))
     out.append(frag("fswn_x", "gl_FragColor = a.xxxx;"))
+    # the plain layout's destination is a 3-bit pair index (h0-1) plus l21-24, so a
+    # plain move can reach o1 (16), a2 (8) or pa1 (18) and a swizzle can't: the
+    # swizzled layout reads per-component selects where the plain one reads the
+    # register. Each of these forces the swizzled layout with the first line.
+    out.append(vert("vspl_o1", "o0 = vec4(0.0); o0.w = q.y; gl_Position = p;"))
+    out.append(vert("vspl_o2", "o0 = vec4(0.0); o0.w = q.w; gl_Position = p;"))
+    out.append(vert("vspl_o3", "o0 = vec4(0.0); o0.w = q.y; gl_Position = p;"
+                              "o1.w = q.y;"))
+    out.append(vert("vspl_pa1", "o0 = q; gl_Position.xyz = p.xyz;"
+                                "gl_Position.w = q.w;"))
+    out.append(vert("vspl_ow", "gl_Position = vec4(q.z);"
+                               "gl_Position.w = p.x;"))
+    out.append(vert("vspl_z", "gl_Position = vec4(1.0, q.x, q.y, 1.0);"
+                              "gl_Position = vec4(1.0, q.xy.yx, 1.0);"))
+    out.append(vert("vspl_zy", "gl_Position = vec4(1.0, q.x, q.y, 1.0);"
+                               "gl_Position = vec4(1.0, q.w, q.y, 1.0);"))
     return out
 
 

@@ -100,6 +100,16 @@ def fmad():
     out.append(vert("vfmad_abs_q", "gl_Position = p * abs(q) + r;"))
     out.append(vert("vfmad_abs_r", "gl_Position = p * q + abs(r);"))
     out.append(vert("vfmad_k", "gl_Position = p * q + k;"))
+    # the fma's destination: k plain copies of q into k varyings, then the fma's
+    # result into one of them (k = 1: into v0, gl_Position then copied from it)
+    for k in range(1, 9):
+        d = 0 if k == 1 else 3
+        sets = " ".join(f"v{i} = " + ("p * p + q;" if i == d else "q;")
+                        for i in range(k))
+        decl = " ".join(f"varying vec4 v{i};" for i in range(k)) + "\n"
+        out.append(vert(f"vfmad_dst{k}",
+                        f"{sets} " + ("gl_Position = v0;" if k == 1 else "gl_Position = q;"),
+                        decl))
     return out
 
 
@@ -210,10 +220,9 @@ def vmovs():
         out.append(vert(f"vsb_{nm}", f"gl_Position = p; o0 = {u};"))
     out.append(frag("fswn_wzyx", "gl_FragColor = a.wzyx;"))
     out.append(frag("fswn_x", "gl_FragColor = a.xxxx;"))
-    # the plain layout's destination is a 3-bit pair index (h0-1) plus l21-24, so a
-    # plain move can reach o1 (16), a2 (8) or pa1 (18) and a swizzle can't: the
-    # swizzled layout reads per-component selects where the plain one reads the
-    # register. Each of these forces the swizzled layout with the first line.
+    # the destination: which lanes of gl_Position are written, and a varying
+    # written after it. The compiler numbers an output by the order its writes
+    # appear, so these reach the move's destination slot in sequence.
     out.append(vert("vspl_o1", "o0 = vec4(0.0); o0.w = q.y; gl_Position = p;"))
     out.append(vert("vspl_o2", "o0 = vec4(0.0); o0.w = q.w; gl_Position = p;"))
     out.append(vert("vspl_o3", "o0 = vec4(0.0); o0.w = q.y; gl_Position = p;"
@@ -226,6 +235,33 @@ def vmovs():
                               "gl_Position = vec4(1.0, q.xy.yx, 1.0);"))
     out.append(vert("vspl_zy", "gl_Position = vec4(1.0, q.x, q.y, 1.0);"
                                "gl_Position = vec4(1.0, q.w, q.y, 1.0);"))
+    # the source component select: one attribute component broadcast to all four
+    # lanes, so only the select changes between these
+    for sw in ["xxxx", "yyyy", "zzzz", "wwww"]:
+        out.append(vert(f"vsx_{sw}", f"gl_Position = p.{sw};"))
+    # the source register slot: the attribute that feeds a varying write is the
+    # first, second, third or fourth one used, so the slot counts with it
+    out.append(vert("vsl_0", "gl_Position = p; o0 = p.yyyy;"))
+    out.append(vert("vsl_1", "gl_Position = p; o0 = t.yyyy;"))
+    out.append(vert("vsl_2", "gl_Position = p; o0 = q.yyyy; o1 = t.yyyy;"))
+    out.append(vert("vsl_3", "gl_Position = p; o0 = q.yyyy; o1 = r.yyyy;"
+                             "o2 = t.yyyy;",
+                    decl="varying vec4 o2;\n"))
+    out.append(vert("vsl_4", "gl_Position = p; o0 = q.yyyy; o1 = r.yyyy;"
+                             "o2 = p.yyyy; o3 = t.yyyy;",
+                    decl="varying vec4 o2; varying vec4 o3;\n"))
+    # the source bank: a uniform where an attribute is
+    out.append(vert("vsu_k", "gl_Position = k;"))
+    out.append(vert("vsu_ka", "gl_Position = ka[5];"))
+    # the destination: which lanes of gl_Position the move writes
+    out.append(vert("vdst_all", "gl_Position = p;"))
+    out.append(vert("vdst_xy", "gl_Position.xy = p.xy;"))
+    out.append(vert("vdst_zw", "gl_Position.zw = p.zw;"))
+    out.append(vert("vdst_xz", "gl_Position.x = p.x; gl_Position.z = p.z;"))
+    out.append(vert("vdst_yw", "gl_Position.y = p.y; gl_Position.w = p.w;"))
+    # a swizzle whose components are all different is not a 0x07 word
+    out.append(vert("vrn_wzyx", "gl_Position = p.wzyx;"))
+    out.append(vert("vrn_zxyw", "gl_Position = p.zxyw;"))
     return out
 
 

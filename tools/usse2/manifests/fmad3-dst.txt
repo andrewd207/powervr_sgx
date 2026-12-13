@@ -1,0 +1,8 @@
+# The fma's first word in vfmad_dst<k> (gen.py); the limm load of q heads it
+# in k = 1 and 4-8, sits at word 3 in k = 2 and at word 2 in k = 3.
+dst=1 /home/andrew/Programming/Projects/nextway-f9x/firmware/work/usse2/lab/fmad3/gen/vfmad_dst1.txt 0
+dst=4 /home/andrew/Programming/Projects/nextway-f9x/firmware/work/usse2/lab/fmad3/gen/vfmad_dst4.txt 0
+dst=5 /home/andrew/Programming/Projects/nextway-f9x/firmware/work/usse2/lab/fmad3/gen/vfmad_dst5.txt 0
+dst=6 /home/andrew/Programming/Projects/nextway-f9x/firmware/work/usse2/lab/fmad3/gen/vfmad_dst6.txt 0
+dst=7 /home/andrew/Programming/Projects/nextway-f9x/firmware/work/usse2/lab/fmad3/gen/vfmad_dst7.txt 0
+dst=8 /home/andrew/Programming/Projects/nextway-f9x/firmware/work/usse2/lab/fmad3/gen/vfmad_dst8.txt 0

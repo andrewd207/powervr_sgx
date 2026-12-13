@@ -317,15 +317,49 @@ attribute cases, all 0 with word 1 carrying it) and word 1's low word carries th
 or the second product operand, again in sequence: word 0's low word also holds a small
 opcode-like value in bits 16-18 that changes with what the source is (attribute 1,
 temporary 19, uniform 8 — one variant each, **probable**). Word 1's low word: **l11-12 =
-1** for the operands confirmed below (l12 is the add/mul bit), **l19-27 = 1**, **l30-31 =
+1** for the operands in these words (l12 is the add/mul bit), **l19-27 = 1**, **l30-31 =
 2**; word 0's: **l21 = 1** (attribute first operand), **l22 = 0** (l22 = 1 in add/mul's
 word 0 — unconfirmed, one variant). These come from the words below; nothing else in
 either word was varied.
 
-**The destination** is in **word 1, l23-26**: the four bits hold the destination register
-number inverted (register n sets them to 15 - n). **confirmed** — eight fma shaders with
-the same attributes write a different one of eight varyings (`v0` to `v7`), each once,
-because storing `gl_Position` clamps the temporary count.
+**The destination is a temporary, and its number was never read.** The compiler always
+writes the fma's result to a temporary and leaves it there: when the last statement is
+`gl_Position = a*b+c` (or `x = a*b+c` with `x` the only value read), the fma is the
+program's last word and no move follows it, so the destination is the temporary alone
+(**corpus**, 10 such programs; run apart from a constant-loading front end it no longer
+packs). Making the result a varying does not change the fma word: with one varying
+(`v0 = a0+a1`), two (`v0=a0; v1=a0+a1`), or six, the fma word is the same
+the compiler emitted for `gl_Position` (**corpus**); what differs is a separate class
+0x07 move, whose h13 holds the varying's number inverted (fieldmap over k = 8, 9, 10
+varyings). So a single temporary's number must be in the fma's own words and constant
+across these shaders, while nothing was found that varies it.
+
+The earlier reading, "word 1 l23-26, destination inverted (15 - n)", came from eight
+shaders putting the result in `v0` to `v7`. Their moves shortened, reordered or packed
+the programs, so the word fieldmap was pointed at was not the fma in every variant:
+this lab's first re-run printed only l23-24 as following the number, with l25-26 as
+confounders. A fixed-shape attempt with the result in v0 to v7 likewise could not hold
+all programs at one form. **Not settled**; no field is pinned.
+
+**Negate.** In the fma's high word, **h3 negates the addend** and **h5 negates the
+product**: `p*q - r` turns h3 on, and `(-p)*q` and `p*(-q)` both turn h5 on (the two are
+the same negated product). **probable** — each bit over a 0/1 pair of fixed-shape
+shaders (`-a0*a1+a2` and `-a1*a0+a2` set h5, `a0*a1-a2` sets h3), fieldmap with no
+`warn:`; two values each.
+
+**Abs.** Holds as before: both `abs`-of-a-product-operand shaders (`abs(a0)*a1` and
+`abs(a1)*a0`) turn on the **same** bits — **h6** (the product's abs) together with
+**word 0, l13** — while `abs` of the addend turns on **h4** alone; h18 is not set by
+these. **probable** for h6 and h4 (0/1 pairs, two values each; the pairs move other bits
+too, so l13 is not pinned); l13's meaning is not known.
+
+**Not settled.** The destination is a temporary's number; where it sits, whether a bank
+bit marks a temporary, and how a varying or a temporary as a *source* is encoded remain
+open (the shaders grew or kept too few words to isolate them).
+
+Manifests: `fmad3-dst` (the destination experiment), `fmad3-neg0/1/2`,
+`fmad3-abs0/1/2` (fixed-shape 0/1 pairs), `fmad3-src00/01/02`, `fmad3-src2u` (the
+sources, run with `OUTDIR` `usse2/lab/fmad2/o2`).
 
 **The product's two operands are multiplied into one word, whichever side is written
 first.** Swapping them gives identical words: `a0*a1` and `a1*a0` compile to the same
@@ -341,28 +375,17 @@ first a four-word load of the uniform (`limm` control word with class 0x03, word
 0xaf998002/0x40c00dbc — not this class's) and the fma then takes the loaded
 temporary as a source. No uniform register field was found to sit in the fma's own words:
 varying the uniform's index and the uniforms declared before it moved no fma word, but
-the load's class and the program's length differed, so that is **unconfirmed**.
+the load's class and the program's length differed. Re-run here as separate 0/1 pairs
+(`fmad3-src00/01/02`, `fmad3-src2u`) they print no `warn:` and pin no bit, so that
+stays **not settled**.
 
-**Negate.** In the fma's high word, **h3 negates the addend** and **h5 negates the
-product**: `p*q - r` turns h3 on, and `(-p)*q` and `p*(-q)` both turn h5 on (the two are
-the same negated product, and swapping `-a1*a0` for `-a0*a1` gives the same words).
-**confirmed** (fieldmap) — each bit over a 0/1 pair of fixed-shape shaders (`-a0*a1+a2`
-and `-a1*a0+a2` set h5, `a0*a1-a2` sets h3); two values each.
+**Not settled.** The destination is a temporary's number; where it sits, whether a bank
+bit marks a temporary, and how a varying or a temporary as a *source* is encoded remain
+open (the shaders grew or kept too few words to isolate them).
 
-**Abs.** The abs is a combined modifier and source bits, not a pair per source: both
-`abs`-of-a-product-operand shaders (`abs(a0)*a1` and `abs(a1)*a0`) turn on the **same**
-bits — **h6** (the product's abs) together with **word 0, l13** — while `abs` of the
-addend turns on **h4** alone. So the earlier per-source reading of h6/h4/h18 was wrong;
-h18 is not set by these. **confirmed** for h6 with l13, and **probable** for h4 (0/1
-pairs, two values each); the l13 bit's meaning is not known.
-
-**Not settled.** The destination is the varying register's number only; whether any
-bank bit says "temporary" was not found (the eight varyings all sit in one bank). A
-temporary as a source could not be isolated (the shaders got longer). The source bank
-and which word holds a uniform/temporary's last-seen value remain open.
-
-Manifests: `fmad2-neg0/1/2`, `fmad2-abs0/1/2` (fixed shape, 0/1), `fmad2-dst`
-(varyings), `fmad2-src00/01/02`, `fmad2-src2u`.
+Manifests: `fmad3-dst` (the destination experiment), `fmad3-neg0/1/2`,
+`fmad3-abs0/1/2` (fixed-shape 0/1 pairs), `fmad3-src00/01/02`, `fmad3-src2u` (the
+sources, run with `OUTDIR` `usse2/lab/fmad2/o2`).
 
 ### 0x07: vector moves and selects (oracle, 2026-12-13, revised 2026-12-13)
 

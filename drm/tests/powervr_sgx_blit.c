@@ -657,18 +657,18 @@ static uint32_t eot_mark_addr;
 #define EOT_MARK_WORD 0xe0e0e0e0u
 #define SKIPINV (1u << 23)	/* high word: the instruction runs for invalid instances too */
 /*
- * The end-of-tile task's r0: bits 21-23 are the channel order its emit writes (RT21-23,
- * docs/porting/cores/sgx544-a31.md). EOT_CHAN_RGBA is the order that writes the source texel
- * as it is (0xff4080bf); 0 in that field writes it rotated by a byte. The render's and the
- * copy's tasks both take the order from here, over their own layout bits, so the two cannot
- * drift apart again.
+ * The end-of-tile task's r0: bits 20-23 are the channel order its emit writes
+ * (docs/porting/cores/sgx544-a31.md). EOT_CHAN_RGBA, 3 in that field, writes the source
+ * texel as it is (0xff4080bf). Measured on the copy: 0 rotates it right by a byte, 1 writes
+ * bf8040ff, 2 swaps red and blue, 0xa rotates it left. The render's and the copy's tasks both
+ * take the order from here, over their own layout bits, so the two cannot drift apart again.
  */
-#define EOT_R0_CHAN_SHIFT  21
-#define EOT_CHAN_RGBA      (1u << EOT_R0_CHAN_SHIFT)
-#define EOT_R0_RENDER_LAYOUT 0x00110000u	/* the render form's r0 outside the channel order */
-#define EOT_R0_COPY_LAYOUT   0x08000000u	/* the copy form's r0 outside it (a 64 x 16 tile) */
+#define EOT_R0_CHAN_SHIFT  20
+#define EOT_CHAN_RGBA      (3u << EOT_R0_CHAN_SHIFT)
+#define EOT_R0_RENDER_LAYOUT 0x00010000u	/* the render form's r0 outside the channel order */
+#define EOT_R0_COPY_LAYOUT   0x08010000u	/* the copy form's r0 outside it (a 64 x 16 tile) */
 #define EOT_R0_RENDER      (EOT_R0_RENDER_LAYOUT | EOT_CHAN_RGBA)	/* 0x00310000 */
-#define EOT_R0_COPY        (EOT_R0_COPY_LAYOUT | EOT_CHAN_RGBA)	/* 0x08210000 */
+#define EOT_R0_COPY        (EOT_R0_COPY_LAYOUT | EOT_CHAN_RGBA)	/* 0x08310000 */
 /* --eot (SGX544, to test): the end-of-tile emit's r0-r5, and its two words, as given */
 static int eot_r_set[6], eot_hw_set[2];
 static uint32_t eot_r_val[6], eot_hw[2];

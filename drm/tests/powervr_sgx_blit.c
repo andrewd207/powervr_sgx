@@ -229,7 +229,9 @@
  *              streams run from the block + 0x3800, one 64-byte slot per inside tile, so no two
  *              tiles share one and every stream offset is on a 64-byte boundary; notA=1 the 3D
  *              walks the host-built array with no TA pass before it (no kick, no wait; the tiling
- *              set, the free list and the r3d hand-over still go); tp=1 fills the tail-pointer page
+ *              set, the free list and the r3d hand-over still go); with no notA the kernel runs
+ *              the TA pass itself, from DRM_POWERVR_SGX_EXT_SGX544_TA and the region array, and
+ *              no probe_xfer_regs line is printed; tp=1 fills the tail-pointer page
  *              (0x0220) with 0x8040xxxx words as a working TA leaves it;
  *              the report lists every word of the block's first 0x2000 bytes the TA changed
  *
@@ -471,6 +473,8 @@ static uint32_t ta_type = 6, ta_a510, ta_temps, ta_dpm = 3, ta_slot = 8;
 static uint32_t ta_mark, ta_mark_addr, ta_pdsva, ta_lim, ta_tgt = 1, ta_tail, ta_mark2, ta_pre, ta_dsym;
 static uint32_t ta_tinfo = 0x2022401, ta_st3, ta_actl0, ta_actl = 0x100;
 static uint32_t ta_wk, ta_arr, ta_nx = 2, ta_ny = 2, ta_st_form, ta_notA, ta_tp;
+/* --ta: the VDM stream's address, for the kernel's TA pass (0 in the notA=1 mode) */
+static uint32_t ta_vdm_va;
 static int ta_pa1_set;	/* pa1= given: the bound derived from nx/ny is not used */
 /* --ta: the block's first 0x5000 bytes as written before the job, to report what the TA changed */
 static uint32_t ta_blk0[0x5000 / 4];
@@ -1362,6 +1366,9 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	struct drm_powervr_sgx_ext_sgx544_transfer_regions rg = {
 		.base.name = DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS,
 	};
+	struct drm_powervr_sgx_ext_sgx544_ta ta = {
+		.base.name = DRM_POWERVR_SGX_EXT_SGX544_TA,
+	};
 	struct drm_powervr_sgx_sync_op op = {
 		.handle = syncobj,
 		.flags = DRM_POWERVR_SGX_SYNC_OP_FLAG_SIGNAL |
@@ -1623,6 +1630,11 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	if (ta_3d) {		/* --ta r3d: the 3D-only render over the TA's region headers */
 		rg.region_headers_addr = ta_blk.va;
 		t.head.extensions = (uintptr_t)&rg;
+		if (!ta_notA && ta_vdm_va) {	/* the kernel runs the TA pass: its VDM stream
+						 * rides the chain after the region array */
+			ta.vdm_addr = ta_vdm_va;
+			rg.base.next = (uintptr_t)&ta;
+		}
 	} else if (host_pb) {	/* render type 0 over the host PB's region headers */
 		ht.region_headers_addr = hpb.va + 0x2640;
 		t.head.extensions = (uintptr_t)&ht;
@@ -2064,6 +2076,7 @@ static void ta_build(void)
 	/* the VDM stream: the terminate's state program (vdm=1), then the stream's end */
 	b = (uint32_t *)(ta_blk.cpu + 0x2000);
 	vdm = ta_blk.va + 0x2000;
+	ta_vdm_va = vdm;	/* the address the kernel's TA pass gives 0x0238 */
 	n = 0;
 	if (ta_vdm && ta_pre)
 		b[n++] = 4u << 28 | (ta_pds.va + 0x100) >> 4, b[n++] = pre_rows << 26 | 0xe100;
@@ -2117,6 +2130,20 @@ static void ta_build(void)
 	printf("--ta: task");
 	print_words((uint32_t *)ta_use.cpu, ta_task(t));
 
+	if (ta_arr)
+		printf("--ta arr: %u x %u tiles inside, region bound (pa1) 0x%08x, the first of %u "
+		       "streams at 0x%08x (offset 0x%x)\n", ta_nx, ta_ny, ta_pa1, ta_nx * ta_ny,
+		       ta_blk.va + 0x3800, ta_blk.va + 0x3800 - base);
+	memcpy(ta_blk0, ta_blk.cpu, sizeof(ta_blk0));
+	if (!ta_notA) {	/* the kernel runs the TA pass: the transfer's extensions carry its
+				 * addresses, and the kernel owns the PB, the free list, the state
+				 * page and the tail pointers (sgx544-a31.md, step 4b) */
+		printf("--ta: the kernel runs it; VDM stream 0x%08x (%u words), region headers "
+		       "0x%08x, tail pointers 0x%08x\n", vdm, n, ta_blk.va, ta_blk.va + 0x1000);
+		free(s);
+		return;
+	}
+
 	if (ta_reset)	/* SOFT_RESET TA b17 (K), pulsed as the SGX545's first kick does b2 */
 		k = ta_ap(s, k, "0x0080,0x20000,0x0080,0,");
 	k = ta_ap(s, k, "0x0618,0x%x,0x061c,0x%x,0x0648,0x%x,0x0638,0,0x0620,0x%x,0x0624,0x%x,"
@@ -2153,11 +2180,6 @@ static void ta_build(void)
 	if (k > 0)
 		s[k - 1] = 0;
 	printf("--ta: probe_xfer_regs=%s\n", s);
-	if (ta_arr)
-		printf("--ta arr: %u x %u tiles inside, region bound (pa1) 0x%08x, the first of %u "
-		       "streams at 0x%08x (offset 0x%x)\n", ta_nx, ta_ny, ta_pa1, ta_nx * ta_ny,
-		       ta_blk.va + 0x3800, ta_blk.va + 0x3800 - base);
-	memcpy(ta_blk0, ta_blk.cpu, sizeof(ta_blk0));
 	free(s);
 }
 

@@ -56,6 +56,12 @@ struct pvrsgx_render_ctx {
 /* 16 MiB: the device's one PB holds every client's scenes (pvrsgx_render.c). */
 #define PVRSGX_PB_DEFAULT_PAGES	0x1000
 
+/*
+ * Pages the PB holds beyond what a context asks for: the DPM's thresholds count
+ * them, so a caller that knows the size it wants subtracts this (pvrsgx_ta.c).
+ */
+#define PB_EXTRA_PAGES		0x22
+
 /* The PB a context gets without asking: the default, or the core's largest. */
 #define pvrsgx_pb_default_pages(sdev) \
 	min_t(u32, PVRSGX_PB_DEFAULT_PAGES, pvrsgx_heaps(sdev)->pb_max_pages)

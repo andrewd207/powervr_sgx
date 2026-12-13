@@ -290,14 +290,29 @@ static void inval_dc(struct pvrsgx_device *sdev)
 }
 
 /*
- * Bring-up (pvrsgx_job.c's probe_list0_client): directory list 0 in every bank
- * = @pd, then the directory cache invalidated.
+ * Directory list 0 -- the list TA, 3D and host requests go through
+ * (pvrsgx_device.h, pvrsgx_dirlist_edm) -- = @pd in every bank, then the
+ * directory cache invalidated, so the new mappings are fetched rather than the
+ * old ones served. The TA's pass runs on this before its first register write:
+ * its PB, free list, state page and tail pointers live in the job's VM, and the
+ * job's own invalidate rides its CCB command, which the microkernel takes only
+ * once the pass has run.
  */
-void pvrsgx_probe_list0(struct pvrsgx_device *sdev, u32 pd)
+void pvrsgx_bif_dir_list0(struct pvrsgx_device *sdev, u32 pd)
 {
 	for (u32 n = 0; n < bif_banks(sdev); n++)
 		sgx_wr(sdev, bif_bank(sdev, n) + sgx_cr_bif_dir_list_base(0), pd);
 	inval_dc(sdev);
+}
+
+/*
+ * Bring-up (pvrsgx_job.c's probe_list0_client): pvrsgx_bif_dir_list0() on the
+ * job's directory, for the 0x0bb4 = 0 case where the 3D side's requests go
+ * through list 0 and not BIF_BANK0's index.
+ */
+void pvrsgx_probe_list0(struct pvrsgx_device *sdev, u32 pd)
+{
+	pvrsgx_bif_dir_list0(sdev, pd);
 }
 
 /*

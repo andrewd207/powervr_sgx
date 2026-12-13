@@ -40,7 +40,6 @@
 #include "pvrsgx_transfer.h"
 #include "pvrsgx_vm.h"
 
-#define PB_EXTRA_PAGES		0x22
 #define FREELIST_BYTES		0x40000	/* one word per page of the 256 MiB range */
 #define CCB_BYTES		0x10420
 /* The background object's middle PDS word, a constant. */

@@ -23,6 +23,7 @@
 #include "pvrsgx_device.h"
 #include "pvrsgx_job.h"
 #include "pvrsgx_kobj.h"
+#include "pvrsgx_mmu.h"
 #include "pvrsgx_regs.h"
 #include "pvrsgx_render.h"
 #include "pvrsgx_ta.h"
@@ -118,6 +119,7 @@
 #define SGX544_TA_3D_FREE_ON		0x0680	/* the free list's own control, for the 3D */
 #define SGX544_TA_3D_FREE_ON_RUN	1
 #define SGX544_TA_DPM_HEAD	0x0700	/* the free list's head page */
+#define SGX544_TA_DPM_3D_HEAD	0x070c	/* the 3D's free-list head page */
 #define SGX544_TA_DPM_PREV		0x0710	/* the page before it */
 #define SGX544_TA_DPM_TAKEN		0x0724	/* pages taken, high half */
 #define SGX544_TA_DPM_TAKEN2		0x072c
@@ -125,6 +127,38 @@
 
 /* The tail pointers, sized from the tile range. */
 #define SGX544_TA_TAIL_BYTES		4	/* one word per tail-pointer entry */
+
+/*
+ * Bring-up (SGX544, default 0 = the device's own size): cap the TA's parameter
+ * buffer at this many pages, the DPM's thresholds and the free list following
+ * it. A working TA run's size can then be tried without rebuilding
+ * (sgx544-a31.md, "The TA stall against the working TA"). The first context to
+ * ask sets the PB's size, so a context asking for another size is refused.
+ */
+static unsigned int pvrsgx_sgx544_ta_pb_pages;
+module_param_named(sgx544_ta_pb_pages, pvrsgx_sgx544_ta_pb_pages, uint, 0444);
+MODULE_PARM_DESC(sgx544_ta_pb_pages, "Bring-up (SGX544): cap the TA's parameter buffer at this many pages, its thresholds and free list following (default 0: the device's own size)");
+
+/* sgx544_ta_pb_pages: no cap, the device's own size. */
+#define SGX544_TA_PB_PAGES_NONE		0u
+/* The smallest request pvrsgx_pb_get() takes: it reads 0 as "the default". */
+#define SGX544_TA_PB_REQ_MIN		1u
+
+/*
+ * What the TA asks the parameter buffer for. The cap counts the PB's extra
+ * pages, which the request does not, and never grows past the device's own
+ * size; 0 leaves the request to pvrsgx_pb_get()'s default.
+ */
+static u32 pvrsgx_ta_pb_req_pages(const struct pvrsgx_device *sdev)
+{
+	u32 cap = READ_ONCE(pvrsgx_sgx544_ta_pb_pages);
+	u32 req;
+
+	if (cap == SGX544_TA_PB_PAGES_NONE)
+		return SGX544_TA_PB_PAGES_NONE;
+	req = cap > PB_EXTRA_PAGES ? cap - PB_EXTRA_PAGES : SGX544_TA_PB_REQ_MIN;
+	return min_t(u32, req, pvrsgx_pb_default_pages(sdev));
+}
 
 int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 {
@@ -151,7 +185,7 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 	for (big = 1; m; m >>= 1)
 		big <<= 1;
 
-	ta->pb = pvrsgx_pb_get(sdev, 0);
+	ta->pb = pvrsgx_pb_get(sdev, pvrsgx_ta_pb_req_pages(sdev));
 	if (IS_ERR(ta->pb)) {
 		err = PTR_ERR(ta->pb);
 		ta->pb = NULL;
@@ -217,10 +251,33 @@ static void ta_wr(struct pvrsgx_device *sdev, u32 reg, u32 val)
 }
 
 /*
- * Wait for @mask in @reg through pvrsgx_ta_wait(). -ETIMEDOUT when the event
- * never arrives, logged once with the wait's name and the status that was read.
+ * What the TA and the DPM say about a pass that stopped, on a wait that never
+ * arrived: the second event register, the core's clock gates (which units are
+ * still clocked), the BIF's outstanding-memory-read count, and the DPM's live
+ * page state -- the words the hand-over reads (sgx544-a31.md, "The TA stall
+ * against the working TA"). The BIF's fault state follows, from the driver's
+ * own fault report, against @pd, the job's directory.
  */
-static int ta_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask, const char *what)
+static void ta_status_log(struct pvrsgx_device *sdev, u32 pd)
+{
+	drm_err(&sdev->base,
+		"ta: EVENT_STATUS2 0x%08x, CLKGATESTATUS 0x%08x, BIF_MEM_REQ_STAT 0x%08x\n",
+		sgx_rd(sdev, SGX_CR_EVENT_STATUS2), sgx_rd(sdev, sdev->cr->clkgatestatus),
+		sgx_rd(sdev, SGX_CR_BIF_MEM_REQ_STAT));
+	drm_err(&sdev->base,
+		"ta: DPM 0x0700 0x%08x 0x070c 0x%08x 0x0710 0x%08x 0x0724 0x%08x 0x072c 0x%08x\n",
+		sgx_rd(sdev, SGX544_TA_DPM_HEAD), sgx_rd(sdev, SGX544_TA_DPM_3D_HEAD),
+		sgx_rd(sdev, SGX544_TA_DPM_PREV), sgx_rd(sdev, SGX544_TA_DPM_TAKEN),
+		sgx_rd(sdev, SGX544_TA_DPM_TAKEN2));
+	pvrsgx_bif_fault_log(sdev, pd);
+}
+
+/*
+ * Wait for @mask in @reg through pvrsgx_ta_wait(). -ETIMEDOUT when the event
+ * never arrives, logged once with the wait's name, the status that was read and
+ * what the TA and the DPM say; @pd is the job's directory, for the fault report.
+ */
+static int ta_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask, const char *what, u32 pd)
 {
 	u32 st = pvrsgx_ta_wait(sdev, reg, mask);
 
@@ -228,6 +285,7 @@ static int ta_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask, const char *wh
 	if ((st & mask) == mask)
 		return 0;
 	drm_err(&sdev->base, "ta: %s timed out (0x%04x & 0x%08x, read 0x%08x)\n", what, reg, mask, st);
+	ta_status_log(sdev, pd);
 	return SGX544_TA_ERR_TIMEOUT;
 }
 
@@ -247,11 +305,28 @@ void pvrsgx_ta_handover(struct pvrsgx_device *sdev, u32 base)
 	ta_wr(sdev, SGX544_TA_3D_FREE_ON, SGX544_TA_3D_FREE_ON_RUN);
 }
 
+/* The directory the TA's requests go through, as the kick will find it. */
+static void ta_dir_log(struct pvrsgx_device *sdev)
+{
+	u32 bank0 = sdev->cr->bif_bank0;
+
+	drm_dbg(&sdev->base, "ta: dir list 0 0x%08x, BIF_BANK0 0x%08x (bank 0)\n",
+		sgx_rd(sdev, SGX_CR_BIF_DIR_LIST_BASE0), bank0 ? sgx_rd(sdev, bank0) : 0);
+	for (u32 c = 0; c < sdev->num_cores; c++) {
+		u32 b = pvrsgx_core_bank(sdev, c);
+
+		drm_dbg(&sdev->base, "ta: dir list 0 0x%08x, BIF_BANK0 0x%08x (core %u)\n",
+			sgx_rd(sdev, b + SGX_CR_BIF_DIR_LIST_BASE0),
+			bank0 ? sgx_rd(sdev, b + bank0) : 0, c);
+	}
+}
+
 /*
  * The TA's registers, in the order the tablet ran them (sgx544-a31.md, "A TA
- * pass"): the DPM's free-list load, the state page and the clear, the tiling set
- * at the kernel's addresses, the kick, then the hand-over to the 3D. The 3D's
- * own registers come after, from pvrsgx_transfer_sgx544_setup().
+ * pass"): the BIF put on the job's directory, the DPM's free-list load, the
+ * state page and the clear, the tiling set at the kernel's addresses, the kick,
+ * then the hand-over to the 3D. The 3D's own registers come after, from
+ * pvrsgx_transfer_sgx544_setup().
  *
  * What each register does beyond its name is not known; the values are the
  * working render's, carried over as they were.
@@ -265,11 +340,22 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job)
 	struct pvrsgx_device *sdev = job->ctx->sdev;
 	struct pvrsgx_ta_ctx *ta = job->transfer.ta;
 	const struct drm_powervr_sgx_ext_sgx544_ta *e = &job->transfer.xfer.sgx544_ta;
+	u32 pd = pvrsgx_mmu_pd_addr(job->ctx->vm->mmu);
 	u32 err;
 
 	if (!ta)
 		return 0;
 	ta->sent = true;
+
+	/*
+	 * The BIF on the job's directory before the TA's first write: the TA's
+	 * memory requests go through directory list 0, which the reset leaves on
+	 * the idle directory, while its PB, free list, state page and tail
+	 * pointers are mapped in the job's VM. The job's own BIF invalidate rides
+	 * its CCB command, which the microkernel takes only after this pass, so
+	 * the directory and the cache invalidation have to happen here.
+	 */
+	pvrsgx_bif_dir_list0(sdev, pd);
 
 	/* The DPM's free list, as new: the PB's own range and thresholds. */
 	ta_wr(sdev, SGX544_TA_DPM_FREE_LIST, kobj_va(ta->pb->freelist));
@@ -283,7 +369,7 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job)
 	ta_wr(sdev, SGX544_TA_DPM_STATE_CTL, SGX544_TA_DPM_STATE_LOAD);
 	ta_wr(sdev, SGX544_TA_DPM_FREE_CTL, SGX544_TA_DPM_FREE_LOAD);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVT_FREE_LOADED,
-		      SGX544_TA_WAIT_FREE_LIST);
+		      SGX544_TA_WAIT_FREE_LIST, pd);
 	if (err)
 		return err;
 
@@ -294,7 +380,7 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job)
 	/* The state and control clear. */
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_RUN);
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_DPM_CLEAR_RUN);
-	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVT_CLEARED, SGX544_TA_WAIT_CLEARED);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVT_CLEARED, SGX544_TA_WAIT_CLEARED, pd);
 	if (err)
 		return err;
 
@@ -325,14 +411,15 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job)
 	ta_wr(sdev, SGX544_TA_TILE_TAIL_CTL, SGX544_TA_TILE_TAIL_CTL_ON);
 
 	/* The kick, and the wait for the TA to finish. */
+	ta_dir_log(sdev);
 	ta_wr(sdev, SGX544_TA_KICK, SGX544_TA_KICK_RUN);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVT_TA_FINISHED,
-		      SGX544_TA_WAIT_FINISHED);
+		      SGX544_TA_WAIT_FINISHED, pd);
 	if (err)
 		return err;
 
 	/* The 3D's free list from the TA's live counters. */
 	pvrsgx_ta_handover(sdev, 0);
 	return ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVT_HANDOVER_DONE,
-		      SGX544_TA_WAIT_HANDOVER);
+		      SGX544_TA_WAIT_HANDOVER, pd);
 }

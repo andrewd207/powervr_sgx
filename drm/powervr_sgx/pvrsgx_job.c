@@ -222,6 +222,7 @@ MODULE_PARM_DESC(probe_xfer_regs, "Bring-up (SGX544): reg,value pairs written be
 
 #define PROBE_WAIT		0x10000
 #define PROBE_HANDOVER		0x10200
+#define PROBE_HANDOVER_DONE	BIT(1)	/* EVENT_STATUS2: the 3D took the free list */
 #define PROBE_LIST0		0x10300
 #define PROBE_LOG		0x20000
 
@@ -253,12 +254,15 @@ static void probe_xfer_regs_handover(struct pvrsgx_device *sdev, u32 base)
 	pvrsgx_ta_handover(sdev, base);
 }
 
-static void probe_xfer_regs_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask)
+/* True when every bit arrived; false when the wait timed out. */
+static bool probe_xfer_regs_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask)
 {
 	u32 st = pvrsgx_ta_wait(sdev, reg, mask);
+	bool ok = (st & mask) == mask;
 
 	drm_warn(&sdev->base, "probe: wait 0x%04x & 0x%08x: 0x%08x%s\n", reg, mask, st,
-		 (st & mask) == mask ? "" : " (timed out)");
+		 ok ? "" : " (timed out)");
+	return ok;
 }
 
 static void probe_xfer_regs_write(struct pvrsgx_device *sdev, u32 job_pd)
@@ -268,12 +272,19 @@ static void probe_xfer_regs_write(struct pvrsgx_device *sdev, u32 job_pd)
 	for (int i = 0; i + 1 < n && i + 1 < ARRAY_SIZE(probe_xfer_regs); i += 2) {
 		u32 reg = probe_xfer_regs[i], v = probe_xfer_regs[i + 1];
 
+		/*
+		 * A timed-out wait ends the list here: what follows it, the
+		 * hand-over above all, would run on a free list the load never
+		 * finished, and the 3D writing through that hangs the SoC.
+		 */
 		if (reg == (PROBE_WAIT | SGX_CR_EVENT_STATUS2) ||
-		    reg == (PROBE_WAIT | SGX_CR_EVENT_STATUS))
-			probe_xfer_regs_wait(sdev, reg & ~PROBE_WAIT, v);
-		else if (reg == PROBE_HANDOVER) {
+		    reg == (PROBE_WAIT | SGX_CR_EVENT_STATUS)) {
+			if (!probe_xfer_regs_wait(sdev, reg & ~PROBE_WAIT, v))
+				break;
+		} else if (reg == PROBE_HANDOVER) {
 			probe_xfer_regs_handover(sdev, v);
-			probe_xfer_regs_wait(sdev, SGX_CR_EVENT_STATUS2, 2);
+			if (!probe_xfer_regs_wait(sdev, SGX_CR_EVENT_STATUS2, PROBE_HANDOVER_DONE))
+				break;
 		} else if (reg == PROBE_LIST0) {
 			pvrsgx_probe_list0(sdev, job_pd);
 			drm_warn(&sdev->base, "probe: directory list 0 = 0x%08x (the job's VM), invalidated\n",
@@ -476,6 +487,9 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	n = jobs_finished(sdev);
 	list_for_each_entry_safe(job, tmp, &sdev->active, node) {
+		/* A TA pass that never finished: the reset that follows fails it. */
+		if (job->ta_failed)
+			continue;
 		if (n >= 0) {
 			u32 need = job_completions(sdev, job);
 
@@ -678,7 +692,31 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 			 * The TA's pass first, then the kernel's own 3D set-up;
 			 * probe_xfer_regs still overrides both.
 			 */
-			pvrsgx_ta_setup(job);
+			err = pvrsgx_ta_setup(job);
+			if (err) {
+				/*
+				 * The TA never finished: its free list is half-made and the
+				 * 3D would write through it. Nothing of this job reaches the
+				 * microkernel, so it goes on the active list for the reset to
+				 * fail, and the core is reset through the path a page fault
+				 * takes, so the next job starts from a clean one.
+				 */
+				drm_err_ratelimited(&sdev->base, "TA pass failed (%d); resetting\n",
+						    err);
+				mutex_lock(&sdev->kobj_lock);
+				sdev->transfers_submitted--;
+				mutex_unlock(&sdev->kobj_lock);
+				job->ta_failed = true;
+				/* Never sent: the reset's accounting starts here, not at zero. */
+				job->start_ns = ktime_get_ns();
+				spin_lock_irqsave(&sdev->fence_lock, flags);
+				list_add_tail(&job->node, &sdev->active);
+				spin_unlock_irqrestore(&sdev->fence_lock, flags);
+				drm_sched_fault(&sdev->sched);
+				WRITE_ONCE(probe_list0_hold, false);
+				drm_dev_exit(idx);
+				return fence;
+			}
 			pvrsgx_transfer_sgx544_setup(job);
 			probe_xfer_regs_write(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
 		}

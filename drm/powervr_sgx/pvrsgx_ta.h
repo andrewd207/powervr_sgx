@@ -36,7 +36,11 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job);
 /* At the job's release: the TA's objects, after the job has finished. */
 void pvrsgx_ta_job_fini(struct pvrsgx_job *job);
 /* The TA's registers, its kick and waits, then the hand-over to the 3D. */
-void pvrsgx_ta_setup(struct pvrsgx_job *job);
+/*
+ * -ETIMEDOUT when a wait never arrived: nothing after it runs, so the 3D never
+ * starts on a half-made free list. The caller fails the job and resets.
+ */
+int pvrsgx_ta_setup(struct pvrsgx_job *job);
 /*
  * The 3D's free list from the TA's live counters, as the SGX545's 3D start does:
  * @base is the free list's head, or 0 to read 0x0618. The probe's hand-over and

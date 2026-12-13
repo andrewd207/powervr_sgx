@@ -59,6 +59,13 @@
 #define SGX544_TA_EVT_TA_FINISHED	BIT(13)	/* EVENT_STATUS: the TA finished */
 #define SGX544_TA_EVT_CLEARED		0x240	/* EVENT_STATUS: the state and control cleared */
 #define SGX544_TA_WAIT_US		10000	/* 10 ms, as the probe's waits are */
+#define SGX544_TA_ERR_TIMEOUT		-ETIMEDOUT	/* a wait that never arrived */
+
+/* The waits' names, for the log when one never arrives. */
+#define SGX544_TA_WAIT_FREE_LIST	"free list load"
+#define SGX544_TA_WAIT_CLEARED		"state clear"
+#define SGX544_TA_WAIT_FINISHED		"TA finish"
+#define SGX544_TA_WAIT_HANDOVER		"hand-over"
 
 /* The tiling set, at the values a working render on this core was found to need. */
 #define SGX544_TA_TILE_X		0x0204
@@ -192,6 +199,20 @@ u32 pvrsgx_ta_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask)
 	return st;
 }
 
+/*
+ * Wait for @mask in @reg through pvrsgx_ta_wait(). -ETIMEDOUT when the event
+ * never arrives, logged once with the wait's name and the status that was read.
+ */
+static int ta_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask, const char *what)
+{
+	u32 st = pvrsgx_ta_wait(sdev, reg, mask);
+
+	if ((st & mask) == mask)
+		return 0;
+	drm_err(&sdev->base, "ta: %s timed out (0x%04x & 0x%08x, read 0x%08x)\n", what, reg, mask, st);
+	return SGX544_TA_ERR_TIMEOUT;
+}
+
 void pvrsgx_ta_handover(struct pvrsgx_device *sdev, u32 base)
 {
 	u32 head = sgx_rd(sdev, SGX544_TA_DPM_HEAD), prev = sgx_rd(sdev, SGX544_TA_DPM_PREV);
@@ -216,16 +237,20 @@ void pvrsgx_ta_handover(struct pvrsgx_device *sdev, u32 base)
  *
  * What each register does beyond its name is not known; the values are the
  * working render's, carried over as they were.
+ *
+ * A wait that never arrives ends the pass here: the hand-over would give the 3D
+ * the TA's half-made counters, and the 3D writing through that free list hangs
+ * the SoC. The caller fails the job and resets the core.
  */
-void pvrsgx_ta_setup(struct pvrsgx_job *job)
+int pvrsgx_ta_setup(struct pvrsgx_job *job)
 {
 	struct pvrsgx_device *sdev = job->ctx->sdev;
 	struct pvrsgx_ta_ctx *ta = job->transfer.ta;
 	const struct drm_powervr_sgx_ext_sgx544_ta *e = &job->transfer.xfer.sgx544_ta;
-	u32 tiles_x, tiles_y, st;
+	u32 tiles_x, tiles_y, err;
 
 	if (!ta)
-		return;
+		return 0;
 	ta->sent = true;
 	tiles_x = job->transfer.xfer.base.last_tile_x - job->transfer.xfer.base.first_tile_x + 1;
 	tiles_y = job->transfer.xfer.base.last_tile_y - job->transfer.xfer.base.first_tile_y + 1;
@@ -241,8 +266,10 @@ void pvrsgx_ta_setup(struct pvrsgx_job *job)
 	sgx_wr(sdev, SGX544_TA_DPM_CTL, SGX544_TA_DPM_CTL_LOAD);
 	sgx_wr(sdev, SGX544_TA_DPM_STATE_CTL, SGX544_TA_DPM_STATE_LOAD);
 	sgx_wr(sdev, SGX544_TA_DPM_FREE_CTL, SGX544_TA_DPM_FREE_LOAD);
-	st = pvrsgx_ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVT_FREE_LOADED);
-	drm_dbg(&sdev->base, "ta: free list loaded 0x%08x\n", st);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVT_FREE_LOADED,
+		      SGX544_TA_WAIT_FREE_LIST);
+	if (err)
+		return err;
 
 	/* The state table's slot and the state page. */
 	sgx_wr(sdev, SGX544_TA_DPM_SLOT, SGX544_TA_DPM_SLOT_RENDER);
@@ -251,8 +278,9 @@ void pvrsgx_ta_setup(struct pvrsgx_job *job)
 	/* The state and control clear. */
 	sgx_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_RUN);
 	sgx_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_DPM_CLEAR_RUN);
-	st = pvrsgx_ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVT_CLEARED);
-	drm_dbg(&sdev->base, "ta: state cleared 0x%08x\n", st);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVT_CLEARED, SGX544_TA_WAIT_CLEARED);
+	if (err)
+		return err;
 
 	/* The TA's request base and the tiling set, at the kernel's addresses. */
 	sgx_wr(sdev, SGX_CR_BIF_TA_REQ_BASE, ta->pb->base);
@@ -283,11 +311,13 @@ void pvrsgx_ta_setup(struct pvrsgx_job *job)
 
 	/* The kick, and the wait for the TA to finish. */
 	sgx_wr(sdev, SGX544_TA_KICK, SGX544_TA_KICK_RUN);
-	st = pvrsgx_ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVT_TA_FINISHED);
-	drm_dbg(&sdev->base, "ta: finished 0x%08x\n", st);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVT_TA_FINISHED,
+		      SGX544_TA_WAIT_FINISHED);
+	if (err)
+		return err;
 
 	/* The 3D's free list from the TA's live counters. */
 	pvrsgx_ta_handover(sdev, 0);
-	st = pvrsgx_ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVT_HANDOVER_DONE);
-	drm_dbg(&sdev->base, "ta: hand-over 0x%08x\n", st);
+	return ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVT_HANDOVER_DONE,
+		       SGX544_TA_WAIT_HANDOVER);
 }

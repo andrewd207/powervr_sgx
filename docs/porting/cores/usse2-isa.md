@@ -411,8 +411,7 @@ the register:
 - **The source component select: l6 and h3**, two bits, x = 0, y = 1, z = 2, w = 3.
   **confirmed** (four broadcasts of one attribute to all four lanes, and the same two
   bits at two word positions of a shader that writes two varyings).
-- **The source register slot: l7-l8**, two bits, counting from the attribute the program
-  uses first. **confirmed** (slots 0 to 3, four shaders).
+- **The source register slot: l7-l8 is unproven.** The source-slot variants change the program's length (fieldmap warns on every one), and in the destination run l7-l8 move with the destination (inverted), so source and destination weren't separated. Rerun with a shape-stable source set before relying on it.
 - **The destination output slot: l19-21**, three bits. A write to `gl_Position` carries
   0; the varying writes that follow count 1, 2, 3 and 4 in the order they appear.
   **confirmed** (four slots in one shader, and the `gl_Position` word at 0).

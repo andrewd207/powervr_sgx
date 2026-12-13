@@ -229,9 +229,54 @@ def vmovs():
     return out
 
 
+XHEAD = ("varying vec4 a; varying vec4 b; varying vec4 c; varying vec4 d;\n"
+         "uniform vec4 u; uniform sampler2D s;\n")
+
+
+def xfrag(name, head, body, decl="", prec="highp"):
+    """A fragment shader whose #extension line comes first, before precision."""
+    return (f"@frag {name}\n{head}precision {prec} float;\n{XHEAD}{decl}"
+            f"void main() {{ {body} }}\n")
+
+
+def ext():
+    """The GLSL ES extensions the stock compiler accepts (docs, Shader
+    extensions). Each is a base plus the feature, so the class histogram of the
+    pair names what the extension reaches. Only shaders that compile are here:
+    the rejected names are recorded in the doc, not in the corpus."""
+    D = "#extension GL_OES_standard_derivatives : require\n"
+    L = "#extension GL_EXT_shader_texture_lod : require\n"
+    E = "#extension GL_OES_EGL_image_external : require\n"
+    out = []
+    # derivatives: one component, a whole vector, four at once, and lowp
+    out.append(xfrag("xd_dx", D, "gl_FragColor.x = dFdx(a.x);"))
+    out.append(xfrag("xd_dy", D, "gl_FragColor.x = dFdy(a.x);"))
+    out.append(xfrag("xd_fw", D, "gl_FragColor.x = fwidth(a.x);"))
+    out.append(xfrag("xd_vec", D, "gl_FragColor = dFdx(a) + dFdy(a);"))
+    out.append(xfrag("xd_pack", D, "gl_FragColor = vec4(dFdx(a.x), dFdy(a.x),"
+                                   " dFdx(a.y), dFdy(a.y));"))
+    out.append(xfrag("xd_lowp", D, "gl_FragColor = vec4(dFdx(a.x), 0.0, 0.0, 1.0);",
+                     prec="lowp"))
+    # texture lod: the EXT-suffixed names, with and without other work
+    out.append(xfrag("xl_lod", L, "gl_FragColor = texture2DLodEXT(s, a.xy, 1.0);"))
+    out.append(xfrag("xl_lod_mix", L,
+                     "gl_FragColor = texture2DLodEXT(s, a.xy, 1.0) + a;"))
+    out.append(xfrag("xl_proj", L,
+                     "gl_FragColor = texture2DProjLodEXT(s, a.xyzw, 1.0);"))
+    out.append(xfrag("xl_grad", L,
+                     "gl_FragColor = texture2DGradEXT(s, a.xy, a.zw, a.zw);"))
+    # an external-image sampler reads exactly as a sampler2D does
+    out.append(xfrag("xe_img", E, "gl_FragColor = texture2D(se, a.xy) + a;",
+                     decl="uniform samplerExternalOES se;\n"))
+    # gl_FragData exists without GL_EXT_draw_buffers, as an array of one
+    out.append(xfrag("xf_data0", "", "gl_FragData[0] = a;"))
+    out.append(xfrag("xf_v100", "#version 100\n", "gl_FragColor = a;"))
+    return out
+
+
 def main():
     import sys
-    fams = (moves, consts, alu, fmad, integer, flow, memory, texture, vmovs)
+    fams = (moves, consts, alu, fmad, integer, flow, memory, texture, vmovs, ext)
     if sys.argv[1:] == ["--rewrite-bases"]:
         fams = (rewrite_bases,)
     elif sys.argv[1:] == ["--consts"]:

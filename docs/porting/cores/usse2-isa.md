@@ -422,6 +422,98 @@ destination (a lane, not a vector). The destination is one lane:
 - The repeated copy form (`38800d00`: fixed layout, lane z, h0-1 = 0, l7-10 = d) is
   **unconfirmed**; no variant here produced one.
 
+## Shader extensions
+
+**All oracle, 2026-12-13.** Forty extension names and three `#version` directives were
+tried, each in the smallest shader of the right stage that uses the feature (or, for the
+name check alone, `gl_FragColor = a`). Everything here is the compiler's answer to our
+source; nothing has run on the GPU.
+
+### How the name check works
+
+The compiler checks an `#extension` name against its own table **before** it parses the
+body. An unknown name fails with "Extension NAME not supported" however simple the shader
+is, and a known name passes even when the feature it names is missing. So "accepted" and
+"reaches hardware" are two different questions, and a name in the table proves nothing by
+itself. **confirmed** — the same name was tried with a trivial body and with the feature.
+
+The directive's mode matters: `require` and `enable` both turn the extension on, `warn`
+does not — with `warn`, `dFdx` still fails with "extension OES_standard_derivatives
+required". **confirmed** — the same derivative shader in all three modes.
+
+`#version 100` is accepted. `#version 300 es` and `#version 310 es` are refused with
+"Syntax error, GLSL Version 300/310 not supported", before any extension is looked at.
+**confirmed** — one shader per version, fragment and vertex.
+
+### Accepted, and what each reaches
+
+Four names are in the table. Class means h27-31 of the main program.
+
+**GL_OES_standard_derivatives** reaches the float classes. A base fragment shader
+(`gl_FragColor = a`) is one class 0x08 word; `dFdx` or `dFdy` of one component adds class
+**0x01** at highp and class **0x02** at lowp, so the derivative is a float-ALU word in the
+precision the shader asked for. `fwidth` adds class **0x03** as well. Four derivatives at
+once pull in 0x07 and 0x0a beside 0x01. **confirmed** — six variants (one component of
+`dFdx`, one of `dFdy`, `fwidth`, a whole `dFdx(a) + dFdy(a)`, four packed into
+`gl_FragColor`, and the same at lowp) agree on which class carries the derivative.
+
+**GL_EXT_shader_texture_lod** reaches class **0x1c** (the dependent-texture class) and
+**0x1f**. The functions it provides carry the `_EXT` suffix: `texture2DLodEXT`,
+`texture2DProjLodEXT` and `texture2DGradEXT` all compile; `texture2DLod` without the
+suffix and `textureCubeLodEXT` are "no matching overloaded function". **confirmed** —
+four lod/grad variants agree, and the two missing names fail on the function, not on the
+extension.
+
+**GL_OES_EGL_image_external** reaches nothing new. `samplerExternalOES` is declared and
+`texture2D` on it compiles, but the words are the same as the same shader with a
+`sampler2D`: an external image is an ordinary 2D texture as far as the program is
+concerned. **confirmed** — the external-sampler shader and the `sampler2D` shader give
+identical words, and a second external read gives the same classes again.
+
+**GL_IMG_texture_stream2** is in the table and reaches nothing. The name is accepted, but
+neither `sampler2DStreamEXT` nor `texture2DStreamEXT` exists — the first is an undeclared
+identifier, the second no matching function, with a plain `sampler2D` as well. **confirmed**
+— two variants, each with the type and with the function.
+
+### Rejected
+
+Every other name tried fails on the name: `GL_EXT_draw_buffers`,
+`GL_EXT_shader_framebuffer_fetch`, `GL_EXT_frag_depth`, `GL_EXT_shadow_samplers`,
+`GL_OES_texture_3D`, `GL_OES_fragment_precision_high`, `GL_EXT_gpu_shader4`,
+`GL_EXT_texture_array`, `GL_OES_sample_variables`,
+`GL_EXT_shader_non_constant_global_initializers`, `GL_EXT_separate_shader_objects`,
+`GL_OES_texture_float`, `GL_OES_texture_half_float`, `GL_OES_texture_float_linear`,
+`GL_OES_depth_texture`, `GL_EXT_occlusion_query_boolean`, `GL_EXT_texture_lo`,
+`GL_EXT_texture_lod`, `GL_EXT_texture_lod_bias`, `GL_OES_texture_env_crossbar`,
+`GL_OES_texture_npot`, `GL_OES_texture_mipmap_lod`, `GL_EXT_uniform_buffer_object`,
+`GL_EXT_draw_instanced`, `GL_EXT_instanced_arrays`, and every `GL_IMG_*` except
+`GL_IMG_texture_stream2` (`texture_stream3`, `texture_compression_pvrtc`,
+`texture_compression_pvrtc2`, `shader_binary`, `program_binary`, `read_format`,
+`multisampled_render_to_texture`, `user_clip_plane`, `power_preference`,
+`point_parameters`, `texture_filter_minmax`,
+`texture_env_enhanced_fixed_function`, `convolution`, and a made-up
+`GL_IMG_draw_buffers` as a control). A name that is not an extension at all
+(`GL_OES_nonsense_not_real`) fails the same way, so the check is a plain table lookup.
+
+### One colour output
+
+`GL_EXT_draw_buffers` is rejected by name, but `gl_FragData` is declared anyway, as an
+array of **one** element. `gl_FragData[0] = a` compiles to the **same words** as
+`gl_FragColor = a` — one class 0x08 word — and the two program images come out
+byte-identical. `gl_FragData[1]`, alone and with `[0]` and `[2]`-`[3]` beside it, fails with
+"Array index '1' out of bounds. Array size is 1". So from the compiler's side the core has
+**one colour output**: no second pack or emit word, no second program, and no way to ask
+for more. The program header was not compared across output counts, because there is no
+second count to compare; the one comparison available (index 0 against `gl_FragColor`)
+shows no difference in it either. **confirmed** — `gl_FragData[0]` and `gl_FragColor`
+agree word for word and byte for byte, and four shaders reach `[1]` all get the same
+bounds error.
+
+`gl_LastFragData` is an undeclared identifier without
+`GL_EXT_shader_framebuffer_fetch`, and that name is rejected too, so there is no route to
+a framebuffer fetch from this compiler at all. **confirmed** — index 0 and index 1 both
+fail as undeclared, and the extension name fails on its own.
+
 ## What USSE2 changes, so far
 
 1. Classes 0x00-0x08 (float, vector, conversion) are re-encoded (most words don't decode

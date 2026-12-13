@@ -228,12 +228,12 @@ int pvrsgx_ioctl_upload_code(struct drm_device *drm, void *data, struct drm_file
 		goto out_unlock;
 	}
 	place = code_place_mapped(obj);
-	if (sdev->family->isa == PVRSGX_ISA_USSE2 && pvrsgx_allow_unisolated) {
+	if (sdev->family->isa == PVRSGX_ISA_USSE2 && sdev->family->unisolated) {
 		/*
 		 * Bring-up: no USSE2 form table exists, so the code goes in
 		 * unchecked and the client can reach anything the GPU can.
 		 */
-		drm_warn_once(drm, "USSE2 code is not validated (allow_unisolated)\n");
+		drm_warn_once(drm, "USSE2 code is not validated\n");
 		bad = -1;
 	} else {
 		bad = pvrsgx_usse_scan(sdev->family->isa, buf, args->size / 8, args->offset / 8,

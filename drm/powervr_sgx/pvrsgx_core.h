@@ -227,6 +227,10 @@ struct pvrsgx_core_mp {
 	u32 slc_ctrl;
 	/** @slc_ctrl_init: What @slc_ctrl takes after the reset, with its invalidate requests enabled. */
 	u32 slc_ctrl_init;
+	/** @slc_ctrl_bypass: The master's system-level cache bypass, 0 with no system cache. */
+	u32 slc_ctrl_bypass;
+	/** @slc_ctrl_bypass_init: What @slc_ctrl_bypass takes after the reset, caching what it can. */
+	u32 slc_ctrl_bypass_init;
 };
 
 /**
@@ -236,7 +240,7 @@ struct pvrsgx_core_mp {
  * an event PDS program that is one DOUTU, started with EVENT_KICK2 in core
  * 0's bank, and the registers that show whether the task ran. Its event PDS
  * values and DOUTU words are also what the microkernel's start uses on that
- * core (pvrsgx_fw.c, with sgx544_bringup=2).
+ * core (pvrsgx_fw.c, on the SGX544's start).
  */
 struct pvrsgx_core_edm_task {
 	/** @event_pds_data0: EVENT_PDS_DATA0. */
@@ -315,10 +319,18 @@ struct pvrsgx_core_family {
 	/**
 	 * @data_no_edmprotect: Map the kernel data arena without EDMPROTECT. A
 	 * bring-up stopgap for the SGX530, whose microkernel task's stores to an
-	 * EDMPROTECT page fault. It runs only with allow_unisolated, which
-	 * already gives up client isolation on such a core.
+	 * EDMPROTECT page fault. It runs only with @unisolated, which already
+	 * gives up client isolation on such a core.
 	 */
 	bool data_no_edmprotect;
+	/**
+	 * @unisolated: Client isolation is open on this core: client code is taken
+	 * unvalidated, and a client can reach the firmware and the other clients'
+	 * commands. A property of the core, not a module parameter, so a core that
+	 * cannot isolate its clients runs only where the core table says so
+	 * (docs/porting/cores/sgx544-a31.md, "Driver integration plan" step 6).
+	 */
+	bool unisolated;
 	/** @tile_w_log2: log2 of a tile's width in pixels (tiles are 16 high). */
 	u32 tile_w_log2;
 	/** @screen_y_shift: Where the TA command's screen size word puts h - 1. */
@@ -393,8 +405,6 @@ static inline bool pvrsgx_data_edmprotect(const struct pvrsgx_core_family *f)
 {
 	return !f->data_no_edmprotect || pvrsgx_edm_init;
 }
-
-extern bool pvrsgx_allow_unisolated;
 
 const struct pvrsgx_core_family *pvrsgx_core_family_get(unsigned int core);
 bool pvrsgx_core_family_usable(const struct pvrsgx_core_family *f);

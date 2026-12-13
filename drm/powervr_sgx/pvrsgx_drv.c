@@ -156,8 +156,8 @@ static int pvrsgx_ioctl_dev_query(struct drm_device *drm, void *data, struct drm
 			c.job_types |= BIT(DRM_POWERVR_SGX_JOB_TYPE_RENDER);
 		if (xfer && xfer->supported)
 			c.job_types |= BIT(DRM_POWERVR_SGX_JOB_TYPE_TRANSFER);
-		/* No USSE2 code is taken without allow_unisolated, so no job could run. */
-		if (sdev->family->isa == PVRSGX_ISA_USSE2 && !pvrsgx_allow_unisolated)
+		/* No USSE2 code is taken on a core that runs unisolated, so no job could run. */
+		if (sdev->family->isa == PVRSGX_ISA_USSE2 && !sdev->family->unisolated)
 			c.job_types &= ~(BIT(DRM_POWERVR_SGX_JOB_TYPE_RENDER) |
 					 BIT(DRM_POWERVR_SGX_JOB_TYPE_TRANSFER));
 		c.render_exts = render ? pvrsgx_cmd_ext_mask(render) : 0;
@@ -166,7 +166,7 @@ static int pvrsgx_ioctl_dev_query(struct drm_device *drm, void *data, struct drm
 			c.render_exts &= ~BIT_ULL(DRM_POWERVR_SGX_EXT_VIS_RESULTS);
 		c.ta_kick_exts = kick ? pvrsgx_cmd_ext_mask(kick) : 0;
 		c.transfer_exts = xfer ? pvrsgx_cmd_ext_mask(xfer) : 0;
-		if (!pvrsgx_allow_unisolated)	/* bring-up only, as the submit refuses it */
+		if (!sdev->family->unisolated)	/* bring-up only, as the submit refuses it */
 			c.transfer_exts &= ~(BIT_ULL(DRM_POWERVR_SGX_EXT_SGX530_TRANSFER) |
 					     BIT_ULL(DRM_POWERVR_SGX_EXT_SGX530_ZLS));
 		/* ZLS needs a microkernel that programs it. */

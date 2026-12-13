@@ -52,6 +52,31 @@
 #define SGX544MP_MAX_CORES			2
 #define SGX544_CR_CORE_ID			0x0020
 #define SGX544_CR_CORE_REVISION			0x0024
+/*
+ * Two unnamed registers of every bank, bank 0 and each core's (sgx544-a31.md,
+ * "Ours stuck against the stock, bank by bank"): EUR_CR_POWER, whose b0
+ * PIPE_DISABLE reads 1 after the reset, and 0x0040, which the stock holds 0xff
+ * and ours 0. Both are written in bank 0 and in every core's bank at init.
+ */
+#define SGX544_CR_POWER				0x001c
+#define SGX544_CR_0040				0x0040
+#define   SGX544_CR_0040_INIT			0x000000ff
+/*
+ * 0x0a74, the pixel/PDS-side configuration (DMS_CTRL): b4-9 the pixel tasks per
+ * pipe, b22-25 the 3D's field, which the microkernel replaces per transfer, and
+ * b26-27 the TA's. The stock reads 0x0e208200 mid-transfer; the init value with
+ * the TA's field set is what a job runs with (sgx544-a31.md).
+ */
+#define SGX544_CR_0A74				0x0a74
+#define   SGX544_CR_0A74_INIT			0x0c208200
+/*
+ * Which directory list the 3D's requests go through (sgx544-a31.md, "End of
+ * tile", thirteenth and fourteenth rounds): 0 sends them through list 0, which
+ * holds the running job's VM, 1 through BIF_BANK0's 3D index. The reset leaves
+ * 1; a stock draw runs with 0.
+ */
+#define SGX544_CR_0BB4				0x0bb4
+#define   SGX544_CR_0BB4_LIST0			0
 /* Directory cache invalidate; SGX544's BIF_CTRL has no INVALDC. */
 #define SGX544_CR_BIF_CTRL_INVAL		0x0c34
 #define   SGX544_CR_BIF_CTRL_INVAL_ALL		BIT(3)
@@ -91,6 +116,15 @@
 #define   SGX544_MASTER_SLC_CTRL_USSE_INVAL_REQ0	BIT(18)
 #define SGX544_MASTER_SLC_CTRL_INIT		(SGX544_MASTER_SLC_CTRL_RESET | \
 						 SGX544_MASTER_SLC_CTRL_USSE_INVAL_REQ0)
+/*
+ * The system-level cache's bypass, next to SLC_CTRL: the reset value 1 leaves
+ * every requestor bypassing the cache, so nothing is cached. The stock runs
+ * BYP_CC alone, which caches the CC's requests, and the DDK's reset writes it
+ * with SLC_CTRL between the soft reset and its release.
+ */
+#define SGX544_CR_MASTER_SLC_CTRL_BYPASS	0x4d04
+#define   SGX544_MASTER_SLC_CTRL_BYPASS_BYP_CC	BIT(26)
+#define SGX544_MASTER_SLC_CTRL_BYPASS_INIT	SGX544_MASTER_SLC_CTRL_BYPASS_BYP_CC
 
 /* Directory lists 1 and up are consecutive; 0 sits apart. */
 #define SGX_BIF_MAX_DIRLISTS			16

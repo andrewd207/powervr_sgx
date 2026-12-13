@@ -213,7 +213,8 @@ background object and an end-of-tile program, the job this path needs.
 
 **Bring-up only** until SGX530 client isolation is closed (the kernel's heaps and EDMPROTECT
 reachable from client page directories on this single-context core). The extension is accepted
-only under `allow_unisolated=1`, the parameter the SGX530 already needs to probe. The submit
+only on a core whose family says its client isolation is open (`unisolated`), which the
+SGX530's does not. The submit
 refuses it otherwise, and the query leaves it out. The header array is checked mapped for 12
 bytes a tile of the command's tile range.
 

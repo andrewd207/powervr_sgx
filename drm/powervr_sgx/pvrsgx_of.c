@@ -9,14 +9,14 @@
  * access happens with the parent held awake.
  *
  * On the Allwinner A31 the GPU node has its own clocks, reset and power
- * domain. Its SGX544MP2 is not a core this driver can run: it is powered,
- * identified and refused (docs/porting/cores/sgx544-a31.md). With
+ * domain. Its SGX544MP2 runs through the same path as every other core: the
+ * open microkernel is loaded and started and the render node registered
+ * (sgx544_bringup's default, docs/porting/cores/sgx544-a31.md). With
  * sgx544_bringup=1 it is instead brought up without a microkernel, its clocks,
  * reset and R_PRCM power gate switched with runtime PM, for the tests of the
  * bring-up plan's stages 2 to 4 through debugfs
- * (docs/porting/cores/sgx544-a31-plan.md). With sgx544_bringup=2 the open
- * microkernel is loaded and started as on the other cores, and the render node
- * registered, for stage 5.
+ * (docs/porting/cores/sgx544-a31-plan.md); with 0 it is powered, identified and
+ * refused, as a core this driver cannot run is.
  */
 
 #include <linux/bitfield.h>
@@ -70,12 +70,19 @@ struct pvrsgx_of_soc {
 };
 
 /*
- * Bring-up (Allwinner A31, default 0): bring the SGX544MP2 up instead of
- * refusing it after identifying it; 1 with no microkernel, 2 with it.
+ * The SGX544MP2's start mode (Allwinner A31). The default is the full path every
+ * other core takes: the core is reset, the open microkernel loaded and started
+ * and the render node registered. The other two are debug modes: 1 stops before
+ * the microkernel, for the no-kernel bring-up tests through debugfs (the plan's
+ * stages 2 to 4), and 0 identifies the core and refuses it, as the driver did
+ * before it could run one.
  */
-static unsigned int sgx544_bringup;
+#define SGX544_BRINGUP_REFUSE			0
+#define SGX544_BRINGUP_HW_ONLY			1
+#define SGX544_BRINGUP_FULL			2
+static unsigned int sgx544_bringup = SGX544_BRINGUP_FULL;
 module_param(sgx544_bringup, uint, 0444);
-MODULE_PARM_DESC(sgx544_bringup, "Bring-up (Allwinner A31): 1 resets the SGX544MP2 and sets up its BIF and interrupt at every power-up, no microkernel, debugfs only; 2 also loads and starts the open microkernel (powervr_sgx/sgx544_ukernel.bin) and registers the render node (default 0: identify and refuse it)");
+MODULE_PARM_DESC(sgx544_bringup, "Bring-up (Allwinner A31): the SGX544MP2's start mode, 2 by default -- reset, the open microkernel (powervr_sgx/sgx544_ukernel.bin) loaded and started, the render node registered; 1 resets it and sets up its BIF and interrupt at every power-up with no microkernel, debugfs only; 0 identifies it and refuses it");
 
 /*
  * The A31's GPU power gate, in R_PRCM (physical 0x01f01518): bit 0 set cuts
@@ -168,10 +175,10 @@ static const char * const sun6i_gpu_clks[] = { "hyd", "core", "sys", "mem" };
 #define SUN6I_GPU_CLK_CORE			1
 
 /*
- * sgx544_bringup: the common probe, which identifies the core, resets it and
- * sets up its BIF and interrupt (struct pvrsgx_device.hw_only), or with 2
- * also starts the microkernel and stays awake (pvrsgx_power_init()). The platform
- * bus has the power domain on while the device probes; runtime PM then
+ * The common probe, which identifies the core, resets it and sets up its BIF
+ * and interrupt (struct pvrsgx_device.hw_only), or with sgx544_bringup's full
+ * mode also starts the microkernel and stays awake (pvrsgx_power_init()). The
+ * platform bus has the power domain on while the device probes; runtime PM then
  * switches it, the clocks and the reset, and every resume redoes the whole
  * power-up order.
  */
@@ -192,7 +199,8 @@ static int pvrsgx_of_bringup_sun6i(struct platform_device *pdev,
 		return err;
 	dma_set_max_seg_size(dev, UINT_MAX);
 
-	sdev = sgx544_bringup >= 2 ? pvrsgx_alloc(dev) : pvrsgx_alloc_hw_only(dev);
+	sdev = sgx544_bringup == SGX544_BRINGUP_HW_ONLY ? pvrsgx_alloc_hw_only(dev) :
+							pvrsgx_alloc(dev);
 	if (IS_ERR(sdev))
 		return PTR_ERR(sdev);
 	sdev->family = pvrsgx_core_family_get(soc->core);
@@ -209,7 +217,7 @@ static int pvrsgx_of_bringup_sun6i(struct platform_device *pdev,
 	if (err)
 		return dev_err_probe(dev, err, "switching the GPU clocks on\n");
 	dev_info(dev, "SGX%u bring-up%s, %lu MHz\n", soc->core,
-		 sgx544_bringup >= 2 ? " with the microkernel" : "",
+		 sgx544_bringup == SGX544_BRINGUP_HW_ONLY ? "" : " with the microkernel",
 		 clk_get_rate(clks[SUN6I_GPU_CLK_CORE].clk) / 1000000);
 	err = pvrsgx_probe_common(sdev);
 	if (err)
@@ -261,7 +269,7 @@ static int pvrsgx_of_probe_sun6i(struct platform_device *pdev,
 	if (!gate)
 		return dev_err_probe(dev, -ENOMEM, "mapping the GPU power gate\n");
 
-	if (sgx544_bringup)
+	if (sgx544_bringup != SGX544_BRINGUP_REFUSE)
 		return pvrsgx_of_bringup_sun6i(pdev, soc, regs, gate, clks, rst);
 
 	/* The power domain: the gate below, then runtime PM. */

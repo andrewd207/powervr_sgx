@@ -153,7 +153,7 @@ MODULE_PARM_DESC(cpu_latency_us,
 		 "CPU latency limit while jobs are in flight, in us (-1, the default: the core's own, 50 on Cedarview, none elsewhere; 0: none)");
 
 /*
- * Bring-up, SGX530 with allow_unisolated only (off unless probe_unmap_size is
+ * Bring-up, on a core that runs unisolated only (off unless probe_unmap_size is
  * set): clear the job VM's page-table entries for [probe_unmap_va, +size) just
  * before each job is pushed, so that a GPU read there faults (BIF_FAULT gives
  * the address) instead of stalling unseen. The VM's own ranges only: the
@@ -298,7 +298,7 @@ static void probe_unmap(struct pvrsgx_job *job)
 {
 	struct pvrsgx_vm *vm = job->ctx->vm;
 
-	if (!probe_unmap_size || vm->sdev->family->core != 530 || !pvrsgx_allow_unisolated)
+	if (!probe_unmap_size || vm->sdev->family->core != 530 || !vm->sdev->family->unisolated)
 		return;
 	drm_warn(&vm->sdev->base, "probe: unmapping 0x%08x +0x%x for job type %u\n",
 		 probe_unmap_va, probe_unmap_size, job->type);

@@ -342,10 +342,10 @@ first pass is [usse2-isa.md](usse2-isa.md): the stock compiler run on the PC
 
 What is in place for the first runs (2026-12-11), and what each run settles:
 
-- **Driver.** With `sgx544_bringup=2` the SGX544 has a command table of its own
-  (`pvrsgx_cmd_core_sgx544`): the transfer, as the SGX545's, and no render or TA kick. USSE2
-  code goes in only with `allow_unisolated=1`, unchecked (no USSE2 form table exists), and
-  only then does `DEV_QUERY` offer the transfer. 0xa64 is the SGX545's 1 (**U**).
+- **Driver.** The SGX544 has a command table of its own (`pvrsgx_cmd_core_sgx544`): the
+  transfer, as the SGX545's, and no render or TA kick. USSE2 code goes in unchecked (no USSE2
+  form table exists), on a core whose family entry says `unisolated`, and only then does
+  `DEV_QUERY` offer the transfer. 0xa64 is the SGX545's 1 (**U**).
   Bring-up parameters: `probe_xfer=idx,val,...` replaces transfer command words 0-16 (the
   3D registers `k_transfer` programs: 9 is 0xa5c, 11 is 0xa64, 12 and 13 the tile range) or
   word 101 (+0x194, the partition bits ORed into 0xa74); `probe_pds_event_offset=1` hands
@@ -414,9 +414,10 @@ What is in place for the first runs (2026-12-11), and what each run settles:
   context the kernel-data objects end at 0x32021fff, so 0x32062000 is no buffer of ours.
 - **The data cache** (2026-12-11; [sgx544-a31.md](sgx544-a31.md), "Cache units"): 0x0814 turns
   the DCU on, and 0x32062000 is the kernel CCB command address made from the control block's
-  words read in place of the CCB control's, a stale DCU line (G). `sgx544_dcu=1` turns the DCU
+  words read in place of the CCB control's, a stale DCU line (G). The driver turns the DCU
   on at every start (0x0800, 0x0804, 0x0818, 0x0814 at their init values) and invalidates it
-  once before the init kick. The SGX544 image invalidates the DCU at the start of each event
+  once before the init kick, unless the image declares `PVRSGX_UKFW_DCU_INVAL`. The SGX544
+  image invalidates the DCU at the start of each event
   task and the DCU, the TCU and 0x0a08 before each transfer's 3D kick (`UK_DCU_INVAL=0`
   builds it without). Whether the DCU holds the microkernel's stores back from memory, so
   that the host would not see them, is **U**.
@@ -441,7 +442,8 @@ background object alone covers the tile, as a clear does. What is in place:
 - the blit: `-H -L` writes a region header and a stream for every tile of 64x64, with one
   object (SGX530 PDS forms).
 What's missing:
-- the extension in the SGX544's table (bring-up, `allow_unisolated` only, as on the SGX530);
+- the extension in the SGX544's table (bring-up, on a core whose family entry says
+  `unisolated`, as on the SGX530);
 - a blit mode with empty streams (no object, so no object PDS forms for USSE2 needed), and
   the SGX544's region-header layout: 12 bytes per tile as the SGX530's, tile positions in
   which unit (the SGX544's tiles are 32 or 16 wide here, **U**);

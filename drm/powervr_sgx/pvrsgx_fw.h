@@ -66,6 +66,12 @@ struct seq_buf;
  * load and store bases and BIF_ZLS_REQ_BASE (struct pvrsgx_fw_transfer_cmd).
  */
 #define PVRSGX_UKFW_SGX530_ZLS		BIT(5)
+/*
+ * It invalidates the data cache itself: at the start of every event task and
+ * before each transfer's 3D kick. An image without it (built UK_DCU_INVAL=0)
+ * leaves the host to invalidate the cache once at init, before the init kick.
+ */
+#define PVRSGX_UKFW_DCU_INVAL		BIT(6)
 
 #define HOSTCTL_INIT_COMPLETE		BIT(0)
 #define HOSTCTL_POWMAN_POWEROFF_COMPLETE BIT(3)

@@ -376,13 +376,16 @@ static void mp_reset(struct pvrsgx_device *sdev)
 	sgx_wr(sdev, mp->master_soft_reset, 0);
 	mp_reset_sleep(sdev);
 	/*
-	 * The system cache's USSE invalidate request enable, set with the reset
-	 * (pvrsgx_core.c, sgx544mp): without it the SLC takes no USSE invalidate
-	 * request, so a job's invalidate cannot reach the cache its code and data
-	 * are fetched through.
+	 * The system cache's USSE invalidate request enable and its bypass, set
+	 * with the reset (pvrsgx_core.c, sgx544mp): without the enable the SLC
+	 * takes no USSE invalidate request, so a job's invalidate cannot reach the
+	 * cache its code and data are fetched through, and without the bypass every
+	 * requestor stays out of it.
 	 */
 	if (mp->slc_ctrl)
 		sgx_wr(sdev, mp->slc_ctrl, mp->slc_ctrl_init);
+	if (mp->slc_ctrl_bypass)
+		sgx_wr(sdev, mp->slc_ctrl_bypass, mp->slc_ctrl_bypass_init);
 
 	sgx_wr(sdev, SGX_CR_CLKGATECTL, SGX_CLKG_ALL(cr->clkgatectl_units, SGX_CLKG_AUTO));
 	sgx_wr(sdev, cr->clkgatectl2, SGX_CLKG_ALL(cr->clkgatectl2_units, SGX_CLKG_AUTO));
@@ -657,17 +660,16 @@ static int identify(struct pvrsgx_device *sdev)
 			 sdev->family->name, sdev->core_id, sdev->core_rev, sdev->family->name);
 		return -ENODEV;
 	}
-	if (pvrsgx_core_single_context(sdev->family)) {
-		if (!pvrsgx_allow_unisolated) {
-			drm_err(&sdev->base,
-				"%s has one memory context: every client could reach the firmware and the other clients' commands. Not running it; powervr_sgx.allow_unisolated=1 runs it anyway.\n",
-				sdev->family->name);
-			return -ENODEV;
-		}
-		drm_warn(&sdev->base,
-			 "%s has one memory context: clients are not isolated from the firmware or from each other (allow_unisolated=1)\n",
-			 sdev->family->name);
+	if (pvrsgx_core_single_context(sdev->family) && !sdev->family->unisolated) {
+		drm_err(&sdev->base,
+			"%s has one memory context: every client could reach the firmware and the other clients' commands. Not running it.\n",
+			sdev->family->name);
+		return -ENODEV;
 	}
+	if (sdev->family->unisolated)
+		drm_warn(&sdev->base,
+			 "%s runs with client isolation open: clients can reach the firmware and each other, and its client code is not validated\n",
+			 sdev->family->name);
 
 	sdev->core = pvrsgx_core_lookup(sdev->family, sdev->core_id, sdev->core_rev);
 	if (!sdev->core) {

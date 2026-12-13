@@ -435,7 +435,8 @@ from the start of the struct. One column per core: an address must be below
 client-built control streams and objects through the client's page directory. SGX530 client
 isolation is still open: the kernel's heaps and EDMPROTECT can be reached from client page
 directories on this single-context core. Until that is closed, the extension is accepted only
-under `allow_unisolated=1`. Without it, a submit that names the extension is -EOPNOTSUPP and
+on a core whose family says its client isolation is open (`unisolated`), which the SGX530's
+does not. Without it, a submit that names the extension is -EOPNOTSUPP and
 `DEV_QUERY_COMMANDS_GET` leaves it out. `region_headers_addr` must have 12 bytes per tile of the
 command's tile range mapped. The microkernel walks headers until the one flagged last, so a
 client that flags none past that range reads its own VM beyond what was checked.

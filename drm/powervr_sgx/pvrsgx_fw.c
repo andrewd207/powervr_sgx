@@ -45,7 +45,8 @@
 #define UKFW_IF_MAJOR		1
 #define UKFW_FEATURES		(PVRSGX_UKFW_CLEANUP_V2 | PVRSGX_UKFW_SECURE | \
 				 PVRSGX_UKFW_DONE_SEQ | PVRSGX_UKFW_SINGLE_CONTEXT | \
-				 PVRSGX_UKFW_VIS_RESULTS | PVRSGX_UKFW_SGX530_ZLS)
+				 PVRSGX_UKFW_VIS_RESULTS | PVRSGX_UKFW_SGX530_ZLS | \
+				 PVRSGX_UKFW_DCU_INVAL)
 /* Bits 16-31: the microkernel's own build variants, nothing the host must know. */
 #define UKFW_FEATURES_PRIVATE	GENMASK(31, 16)
 #define UKFW_MAX_IMAGE		(CODE_ARENA_SIZE - PDS_BYTES - 0x10)
@@ -163,7 +164,9 @@ MODULE_PARM_DESC(probe_init, "Bring-up (SGX530, SGX544): reg,value pairs (up to 
  * the core's own script doesn't write, to test which of them a transfer needs.
  * probe_stock_init selects them by bit, in the table's order; probe_0814 is
  * bit 9 alone. Written after the core's script at every start (after every
- * reset), before probe_init's pairs.
+ * reset), before probe_init's pairs. Bit 17 (0x0bb4 = 0) is in the SGX544's
+ * init_regs and written at every start anyway; the bit is left so a run can
+ * see the register twice and the rest of the table still tests one at a time.
  */
 static const struct pvrsgx_core_init_reg sgx544_stock_init[] = {
 	{ 0x013c, 0 },			/* bit 0 */
@@ -200,8 +203,8 @@ MODULE_PARM_DESC(probe_0814, "Bring-up (SGX544): write 0x0814 = 0xffff at every 
  * EVENT_STATUS2 b7 when done, cleared through EVENT_HOST_CLEAR2), so no line
  * from before is taken for host-written memory. The microkernel invalidates
  * it again at each event and before each transfer (ukernel/cores/sgx544.py,
- * EVENT_DCU_INVAL), which an image built with UK_DCU_INVAL=0 doesn't do:
- * with it the DCU stays off.
+ * EVENT_DCU_INVAL); an image built with UK_DCU_INVAL=0 doesn't, and declares no
+ * PVRSGX_UKFW_DCU_INVAL, so the host's invalidate is the only one it gets.
  */
 static const struct pvrsgx_core_init_reg sgx544_cache_init[] = {
 	{ 0x0800, 0x00000010 },
@@ -212,19 +215,22 @@ static const struct pvrsgx_core_init_reg sgx544_cache_init[] = {
 #define SGX544_CR_DCU_INVAL		0x0810
 #define SGX544_EVENT_STATUS2_DCU_INVAL	BIT(7)
 
-static bool sgx544_dcu;
-module_param(sgx544_dcu, bool, 0444);
-MODULE_PARM_DESC(sgx544_dcu, "SGX544: turn the data cache on at every start, with an invalidate before the microkernel's first task (default off)");
-
 static int sgx544_cache_on(struct pvrsgx_device *sdev)
 {
 	u32 st;
 	int err;
 
-	if (!sgx544_dcu || sdev->family->core != 544)
+	if (sdev->family->core != 544)
 		return 0;
 	for (u32 i = 0; i < ARRAY_SIZE(sgx544_cache_init); i++)
 		sgx_wr(sdev, sgx544_cache_init[i].reg, sgx544_cache_init[i].val);
+	/*
+	 * The invalidate is the host's only when the microkernel doesn't do it
+	 * itself (PVRSGX_UKFW_DCU_INVAL); one that does invalidates at the start of
+	 * every event task and before each transfer's 3D kick.
+	 */
+	if (sdev->fw.features & PVRSGX_UKFW_DCU_INVAL)
+		return 0;
 	sgx_wr(sdev, SGX544_CR_DCU_INVAL, 1);
 	err = read_poll_timeout_atomic(sgx_rd, st, st & SGX544_EVENT_STATUS2_DCU_INVAL, 1,
 				       10000, false, sdev, SGX_CR_EVENT_STATUS2);
@@ -234,16 +240,6 @@ static int sgx544_cache_on(struct pvrsgx_device *sdev)
 			st);
 	return err;
 }
-
-/* 0x0a74, pixel/PDS-side configuration: its init value (sgx544-a31.md, to test). */
-#define SGX544_CR_0A74		0x0a74
-#define SGX544_CR_0A74_INIT	0x00208200
-/* EUR_CR_POWER (K sgx544defs.h): b0 PIPE_DISABLE reads 1 after the reset */
-#define SGX544_CR_POWER		0x001c
-
-static bool sgx544_init_a74;
-module_param(sgx544_init_a74, bool, 0444);
-MODULE_PARM_DESC(sgx544_init_a74, "SGX544: write 0x0a74 = 0x00208200 at every start; each transfer then replaces only its b22-25 (default off)");
 
 static bool probe_init_late;
 module_param(probe_init_late, bool, 0644);
@@ -886,17 +882,20 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 	err = sgx544_cache_on(sdev);
 	if (err)
 		return err;
-	if (sgx544_init_a74 && fam->core == 544)
-		sgx_wr(sdev, SGX544_CR_0A74, SGX544_CR_0A74_INIT);
 	/*
 	 * The pipes on: EUR_CR_POWER = 0 in bank 0 and every core's bank, as in a
 	 * stock transfer (docs/porting/cores/sgx544-a31.md, "Ours stuck against
-	 * the stock, bank by bank").
+	 * the stock, bank by bank"). And 0x0040 = 0xff in the same banks, which the
+	 * stock holds there and ours 0 ("The working copy's registers against
+	 * ours").
 	 */
 	if (fam->core == 544) {
 		sgx_wr(sdev, SGX544_CR_POWER, 0);
-		for (u32 c = 0; c < sdev->num_cores; c++)
+		sgx_wr(sdev, SGX544_CR_0040, SGX544_CR_0040_INIT);
+		for (u32 c = 0; c < sdev->num_cores; c++) {
 			sgx_wr_core(sdev, c, SGX544_CR_POWER, 0);
+			sgx_wr_core(sdev, c, SGX544_CR_0040, SGX544_CR_0040_INIT);
+		}
 	}
 	pvrsgx_probe_init_regs(sdev);
 	/*

@@ -16,11 +16,6 @@
 #include "pvrsgx_fw.h"
 #include "pvrsgx_hw.h"
 
-bool pvrsgx_allow_unisolated;
-module_param_named(allow_unisolated, pvrsgx_allow_unisolated, bool, 0444);
-MODULE_PARM_DESC(allow_unisolated,
-		 "Run a single-context core (SGX530), where clients can reach the firmware and each other's commands (default off)");
-
 static const struct pvrsgx_core_regs sgx545_regs = {
 	.core_id = SGX_CR_CORE_ID,
 	.core_revision = SGX_CR_CORE_REVISION,
@@ -246,6 +241,9 @@ static const struct pvrsgx_core_mp sgx544mp = {
 	/* The USSE invalidate request enable, set at the reset (sgx544-a31.md, "The master's bank"). */
 	.slc_ctrl = SGX544_CR_MASTER_SLC_CTRL,
 	.slc_ctrl_init = SGX544_MASTER_SLC_CTRL_INIT,
+	/* The bypass beside it: BYP_CC alone, so the CC's requests are cached. */
+	.slc_ctrl_bypass = SGX544_CR_MASTER_SLC_CTRL_BYPASS,
+	.slc_ctrl_bypass_init = SGX544_MASTER_SLC_CTRL_BYPASS_INIT,
 };
 
 /* The SGX545's layout; each USE code base reaches 8 MiB on USSE2 cores (a guess). */
@@ -268,12 +266,19 @@ static const struct pvrsgx_heap_layout sgx544_heaps = {
 };
 
 /*
- * Init script part 2 for the SGX544: so far only the host's interrupt. The
- * rest of the stock script belongs to starting the microkernel.
+ * Init script part 2 for the SGX544, written in this order at every start,
+ * after the reset (mp_reset()) and before the init kick: the host's interrupt,
+ * then the two registers a job runs with that the reset does not set --
+ * 0x0a74 at the value the microkernel keeps across a transfer's own field, and
+ * 0x0bb4 = 0, which sends the 3D's requests through directory list 0, the
+ * running job's VM, instead of BIF_BANK0's 3D index. The rest of the stock
+ * script belongs to starting the microkernel.
  */
 static const struct pvrsgx_core_init_reg sgx544_init_regs[] = {
 	{ SGX_CR_EVENT_HOST_ENABLE, SGX_CR_EVENT_STATUS_SW_EVENT },
 	{ SGX_CR_EVENT_HOST_ENABLE2, 0 },
+	{ SGX544_CR_0A74, SGX544_CR_0A74_INIT },
+	{ SGX544_CR_0BB4, SGX544_CR_0BB4_LIST0 },
 };
 
 /*
@@ -362,10 +367,10 @@ static const struct pvrsgx_core_family families[] = {
 	{
 		/*
 		 * In bring-up: USSE2, for which the validator's table doesn't
-		 * exist yet. Only the sun6i glue names it, and only with
-		 * sgx544_bringup (pvrsgx_of.c): 1 runs no microkernel, 2 starts
-		 * the open one (the plan's stage 5) and offers transfers (stage 6),
-		 * whose client code is taken unchecked only with allow_unisolated.
+		 * exist yet. Only the sun6i glue names it (pvrsgx_of.c). Its
+		 * client code is taken unvalidated and its clients are not kept
+		 * from the firmware or from each other, so the core runs with
+		 * @unisolated open rather than behind a module parameter.
 		 */
 		.name = "SGX544",
 		.core = 544,
@@ -377,6 +382,7 @@ static const struct pvrsgx_core_family families[] = {
 			    PVRSGX_FEATURE_EDM_VERTEX_PDSADDR_FULL_RANGE |
 			    PVRSGX_FEATURE_IMPORT_DMA_SYNC,
 		.isa = PVRSGX_ISA_USSE2,
+		.unisolated = true,
 		.num_dir_lists = 8,
 		.va_bits = 32,
 		.heaps = &sgx544_heaps,
@@ -441,8 +447,8 @@ static const struct pvrsgx_core_info cores[] = {
 		/*
 		 * Revision read on the A31 board. 300 MHz from pll9, as the
 		 * A31's DDK sets it. Its microkernel file is a bring-up build
-		 * (ukernel/build.py sgx544, with guessed words), loaded only
-		 * with sgx544_bringup=2, so no MODULE_FIRMWARE().
+		 * (ukernel/build.py sgx544, with guessed words), so no
+		 * MODULE_FIRMWARE().
 		 */
 		.family = &families[2],
 		.name = "Allwinner A31 (SGX544MP2 1.1.5)",

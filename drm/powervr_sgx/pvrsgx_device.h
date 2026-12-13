@@ -162,7 +162,7 @@ struct pvrsgx_device {
 
 	/**
 	 * @hw_only: Bring-up of a core with no microkernel (the SGX544, with
-	 * pvrsgx_of.c's sgx544_bringup): every power-up resets it and sets up
+	 * pvrsgx_of.c's sgx544_bringup=1): every power-up resets it and sets up
 	 * its BIF and the host's events, and only debugfs reaches it.
 	 */
 	bool hw_only;

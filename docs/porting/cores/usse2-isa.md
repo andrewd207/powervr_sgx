@@ -387,93 +387,66 @@ Manifests: `fmad3-dst` (the destination experiment), `fmad3-neg0/1/2`,
 `fmad3-abs0/1/2` (fixed-shape 0/1 pairs), `fmad3-src00/01/02`, `fmad3-src2u` (the
 sources, run with `OUTDIR` `usse2/lab/fmad2/o2`).
 
-### 0x07: vector moves and selects (oracle, 2026-12-13, revised 2026-12-13)
+### 0x07: vector moves (oracle, 2026-12-13, re-measured 2026-12-13)
 
-The compiler's vector moves, its `?:` on a float condition, and (in fragments) writing
-a varying to the color output are class 0x07. There are **two layouts**, told apart by
-h6-7 and h12-15 (the old doc called them "sign bits"; they are the form bit). Variants:
-vertex shaders copying one attribute (`p q r t`) or a uniform to `gl_Position` or a
-varying with one swizzle or source register changed at a time; fragments copying one or
-two varyings to the color output; and paired shaders that compile the same destination
-register from swizzles that are the same (x = y, x = z, y = z) and that differ, with
-the swizzled form forced by a first line that writes a lane. All **corpus**. A later
-check (2026-12-13) re-ran the claims below with fresh variants, including register
-numbers above 3 (a1, a2, o1, o2, o3, pa1) that the earlier corpus never reached.
+The compiler's vector moves are class 0x07: a write to `gl_Position`, and a write to a
+varying. A source swizzle that names four different components compiles to class 0x08
+words (a lane rename) instead, and only the identity swizzle is a plain 0x07 move, so a
+0x07 word's source is a register already placed. A fragment's color write is class 0x08
+too, not this class. Variants:
+vertex shaders that broadcast one attribute component to all four lanes of `gl_Position`
+(x, y, z and w), that feed a varying write from the first, second, third or fourth
+attribute the program uses, that write one, two or four lanes of `gl_Position`, and that
+take the source from a uniform (`k`, `ka[0]`, `ka[5]`). A temporary destination did not
+appear: a copy through one folds into the move. Every field below comes from
+`tools/usse2/fieldmap.sh` over a manifest that varies one thing. All **corpus**.
 
-**The form bit.** h16-19 carry l28 (bit 1), h7 (bit 2), l29 (bit 3) and l21 (bit 4);
-h20-23 carry h6, l10, l20 and l9 the same way (each group of four holds one of the
-low-word selects' bits 3-6). In every word seen h21 = h22 and h6 = h7 = h23, so the
-five form bits h7, h21, h22, h23, h6 read as four free bits (one of the five is
-always implied; which two are tied is **probable**) with **two values: 6 and 4**.
-- **6** (h7, h21 and h22 set, h23 and h6 clear): **free layout**. Destination number
-  l21-24, x-only, bank h0-1, source l14-20 and h2.
-- **4** (h21 set, h22, h23, h6, h7 clear): **fixed layout**. Destination lane l27-29,
-  number l0-2, l19-21, l8-10 and h8-10, bank h0-1; source l11-20 and h2.
-- Any other value: never seen; the sign/negate or a mask reading is **unconfirmed**.
+**The register numbers are not ours to vary.** `gl_Position = p`, `= q`, `= r` and `= t`
+compile to one word, and a varying write compiles to the same words whether it writes
+`o0`, `o1`, `o2` or `o3`: the compiler numbers a register by the order it first appears
+in an instruction, so the GLSL name never reaches the word. **confirmed** (four
+attributes, four varyings). What the word carries instead is the *slot* the compiler gave
+the register:
 
-**Free layout (form 6).** The compiler uses it for a source swizzle whose components
-are the same or all distinct (a per-component rename), and for a destination whose
-written components are all distinct. Fields:
-- **Destination number: l21-24** (4 bits; l25-27 are 0 in every free word), **bank h0-1**
-  (0 r, 1 `o`, 2 `pa`); the write is x-only. h2 belongs to the **source**, not the
-  destination: it is 0 for `o0`/`r0` and 1 for `pa`. **confirmed** (`vspl_o1` is an `o0`
-  write with `83...00`, `vspl_o2` an `o1` write with `83...00 83 14...`, both h2 = 0).
-  Examples: `o1` `83140000`, `a2` (o2) `820c0040`, `a0` (o8) `82040080`, `pa1` w-lane
-  `83000080`, `pa0` `83000000`, `r0` (a temporary) `810c0040` and `81080080`.
-- **Source: l14-20 and bank h2** (0 r, 1 `o`, 2 `pa`). A fragment's first varying is
-  `pa0`: `a01d8002 ...` reads l14-20 = 0 and h2 = 1. **confirmed** (different sources
-  in the same destination differ only in l14-20 and h2: `p` is a0, `q` is 0). A uniform
-  is bank 3 `sa` (`c3000140` for `k`, `ka[1]` and `k.xyzw`, all SA 0, so the SA
-  numbering is **unconfirmed**). `o` (temporary) sources **confirmed**: a plain
-  `o0 = q` compiles to `smlsi` + a free word into `o0` (`01014e01 fa100002` +
-  `83000000 38803521`). l4-6 and h22 are 0 here.
-- **The source swizzle is an `smlsi` before the word, not a field of it.** In every
-  free word l27-29, l19-21 and l0-10 are 0, and what an older reading took for a source
-  register in l14-20 is the destination's lane number. `gl_Position = q.wwww` is
-  `83000040` (free, o0) preceded by `43040000 38800521` (`pa0 = q.wwww`); `q.zxyw` and
-  `q.wzyx` become two free words after `40810d8d`-form `smlsi` words; `vec4(q.x, q.y,
-  q.y, q.w)` is either the plain way or `smlsi` + the plain way, depending on where the
-  compiler placed `q` (`a0800082 40800d8d` = write it high and rename). So the free
-  layout copies an already-swizzled source; what the `smlsi` does to it is the open
-  question (it renames the lanes and moves the source's number).
+- **The source component select: l6 and h3**, two bits, x = 0, y = 1, z = 2, w = 3.
+  **confirmed** (four broadcasts of one attribute to all four lanes, and the same two
+  bits at two word positions of a shader that writes two varyings).
+- **The source register slot: l7-l8**, two bits, counting from the attribute the program
+  uses first. **confirmed** (slots 0 to 3, four shaders).
+- **The destination output slot: l19-21**, three bits. A write to `gl_Position` carries
+  0; the varying writes that follow count 1, 2, 3 and 4 in the order they appear.
+  **confirmed** (four slots in one shader, and the `gl_Position` word at 0).
+- **The source bank: l30, with l6 and l8.** A uniform source (`k`, `ka[0]` and `ka[5]`,
+  all one word) sets l30, l6 and l8 where an attribute source leaves them clear.
+  **probable** (two values only), and l6 and l8 are the select's and the slot's bits on
+  the attribute side, so either the uniform path lays its fields out differently or they
+  mean something else in it. **open**.
 
-**Fixed layout (form 4).** Used whenever the swizzle is not a rename (repeated or
-impossible components set different lanes from one pair input) and for a varied
-destination (a lane, not a vector). The destination is one lane:
-- **Lane l27-29** (bits 5-7): 4, 2, 1 and 0 for x, y, z and w. `gl_Position` x is
-  `81000000`, z `81040000`; `o0` w `820c0040`; `a2` z `81080000`. **confirmed** (the
-  pair differing only in the lane gives l27 a value of 4 vs 0, `vspl_pa1` x = 4 against
-  w = 0).
-- **Destination number** in l0-2 (bits 0-2), l19-21 (bits 3-5), l8-10 (bits 6-8) and
-  h8-10 (bits 9-11, never seen), **bank h0-1**; h2 = 1. Numbers seen: `o0` l0-2 = 4,
-  `o1` l0-2 = 5, `o2` `81080000` = 0 and `82080000` = 1, `fa0` `810c0000` = 2.
-  **confirmed** (o0/o1 differ only in l0-2; o2 x/y differ only in l19-21).
-- **Source: l11-20 and bank h2** (0 r, 1 `o`, 2 `pa`): `pa0` reads 0, `pa8` reads 16,
-  `pa16` reads 32 in `vq_rzyxw`, so the number is the **absolute `pa` register**, not the
-  free layout's pair input. **confirmed** (two words, c3 against c30c).
-- **Source swizzle: l17-18, l15-16, l13-14 and l4-6** for the x, y, z and remaining
-  lanes, and l27 holds the lane as above. A1x = `pa8.w` gives `c3040140`, A1x = `pa0`
-  gives `c3000140` (l17-18 from 1 to 0); `.y = q.y` gives l13-14 = 2. **probable**:
-  the selects are small (0-2 in the variants), the rest may be the form's fixed
-  comparisons.
+Manifests (compiler workspace, `usse2/lab/vmov3/`): `mf_lane` (the broadcast family),
+`mf_slot` (the source slot), `mf_dst` (the destination slot), `mf_bank2` (the source
+bank), `mf_ord` and `mf_ord2` (the order two varying writes appear in, which confirms
+the select at two word positions), `mf_mask` (which lanes are written; nothing follows
+it). Shader sources are the `vsx_`, `vsl_`, `vsu_`, `vdst_` and `vrn_` shaders of
+`gen.py`.
 
-**Corrections to the first reading (2026-12-13), for anyone holding it:**
-- The destination is l21-24 (not l21-27) in the free layout; l25-27 are the lane in
-  the fixed layout. h2 is the source's bank, not an extension bit of the destination.
-- The source l14-20 is the free layout's; l11-20 the fixed layout's.
-- A source swizzle in the free layout is an `smlsi` before the word, not bits in it.
-- The bit groups l27-29 / l19-21 / l8-10 / l0-2 are a **destination** (lane and
-  number) in the fixed layout and the swizzle's tail bits in the form bits, not a
-  source swizzle in the free one. Bits seen as "selects" were register fields of
-  registers above 3 that the first corpus never reached.
-- "Signs at h6-7, h12-15": they are the form value (6 or 4, see above).
-- "The y select sits one bit higher in the fragment" (`a00d4001`): no; h12-15 carry
-  the form's top bits there and l27 carries the destination lane.
-- The old "sign" words (`-p.zxyw` as `90210001 ...`) decode as a fixed-layout word (a
-  16-register source, lane z, h0-1 = 1), so they are a lane write, not a swizzle; that
-  reading is withdrawn.
-- The repeated copy form (`38800d00`: fixed layout, lane z, h0-1 = 0, l7-10 = d) is
-  **unconfirmed**; no variant here produced one.
+**Bits no varied value explains.** In the high word h8, h10 and h23 are 1 in every word
+and h6, h7, h21 and h22 are 0 in every word. h0, h1, h5, h12 and h13 change between
+words, h13 never appears without h12, and h5 comes set on the word that follows another;
+none of them moved on its own when we varied one thing. In the low word l18, l24-25 and
+l30-31 change with the shape of the write and were not varied alone. **unconfirmed**.
+
+**Withdrawn from the first reading (2026-12-13), for anyone holding it:**
+- There are no two layouts told apart by "form bits" h6-7 and h12-15 carrying the values
+  6 and 4: h6 and h7 are 0 in every class-0x07 word these shaders produce, and h12-15
+  move only as h12 and h13 together.
+- The source swizzle is not per-component selects at l27-29, l19-21, l8-10 and l0-2 of
+  the low word. l19-21 is the destination slot, and the rest of those groups are the
+  write's shape.
+- "Signs at h6-7 and h12-15": withdrawn, as above.
+- The destination is not l21-27 with a bank at h0-1, and h2 is not the destination's
+  extension bit.
+- The fragment color write is not this class.
+- The repeated copy form (`38800d00`): no variant here produced one; **unconfirmed**.
 
 ## Shader extensions
 

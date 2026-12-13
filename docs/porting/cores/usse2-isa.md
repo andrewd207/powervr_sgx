@@ -353,6 +353,30 @@ shaders (`-a0*a1+a2` and `-a1*a0+a2` set h5, `a0*a1-a2` sets h3), fieldmap with 
 these. **probable** for h6 and h4 (0/1 pairs, two values each; the pairs move other bits
 too, so l13 is not pinned); l13's meaning is not known.
 
+**The destination temporary: not isolated.** An fma word has room for one nine-bit field
+(bits 0-18 with 30-31, or the high word), and a temporary in it moves with its source and
+the allocator, not only with itself. In a one-block shader (`u = a0*a1 + a2;
+gl_Position = u * k;`) the multiply's l19-27 follow the temporary, but the fma's operand
+fields change too (the multiply's attribute load comes first or second), and the
+allocator moves. No program shape tried gave three or more temporaries in runs without
+`warn:`:
+
+- An fma whose operand is another fma written just before, unused afterwards, is folded
+  into it and holds no temporary.
+- Two fmas that could share one addition block go there, mostly written over each other,
+  and lose their temporaries.
+- Only an attribute product (`p*q`, which becomes an attribute load) or a non-attribute
+  source makes an fma take a free temporary, and which one is the allocator's choice: two
+  folded fmas swapped in an otherwise identical program (`a0*a1+a2` and `a1*a2+a2`) moved
+  the temporary by one with no fma word changing.
+- Every shader where the fma's result is the last meaning was folded into an attribute
+  form or shrunk to one block, never kept.
+
+Manifests (compiler workspace, `usse2/lab/fmad4/`): `fmad4-src-read` (a label read back
+through a source field; every run warns), `fmad4-dst-a` (chains of 3 to 8 fmas: the word
+is not the fma, it warns), `fmad4-dst-b` (two variants, the multiply's word and class
+change, it warns). The shaders are `vfmad_tdst_*` and `vfmad_chain*` in `gen.py`.
+
 **Not settled.** The destination is a temporary's number; where it sits, whether a bank
 bit marks a temporary, and how a varying or a temporary as a *source* is encoded remain
 open (the shaders grew or kept too few words to isolate them).

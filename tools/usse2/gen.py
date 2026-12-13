@@ -111,6 +111,20 @@ def fmad():
         out.append(vert(f"vfmad_dst{k}",
                         f"{sets} " + ("gl_Position = v0;" if k == 1 else "gl_Position = q;"),
                         decl))
+    # the fma's destination temporary, read through the next instruction: the
+    # fma's result is the only temporary left, then t0 * k, * p or p * q. The
+    # product p * q (no addend) is an attribute load, which makes the fma it
+    # multiplies plain temporary-to-temporary code and so moves the temporary.
+    out.append(vert("vfmad_tdst_a", "vec4 t0 = p * q + r; gl_Position = t0 * k;"))
+    out.append(vert("vfmad_tdst_b", "vec4 t0 = p * q + p; gl_Position = t0 * k;"))
+    out.append(vert("vfmad_tdst_c", "vec4 t0 = p * q + q; gl_Position = t0 * k;"))
+    out.append(vert("vfmad_tdst_pq", "vec4 t0 = p * q; gl_Position = t0 * p * q;"))
+    # a chain of independent fmas summed: the observed one is the last of N,
+    # so N - 1 live results precede it
+    for n in range(3, 9):
+        fmas = " ".join(f"vec4 t{i} = p * q + r;" for i in range(n))
+        out.append(vert(f"vfmad_chain{n}",
+                        fmas + " gl_Position = " + " + ".join(f"t{i}" for i in range(n)) + ";"))
     return out
 
 

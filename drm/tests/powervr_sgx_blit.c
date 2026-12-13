@@ -410,8 +410,11 @@ static void upload(struct buf *b, uint32_t va, uint32_t bytes)
 	int e = xioctl(DRM_IOCTL_POWERVR_SGX_UPLOAD_CODE, &a);
 
 	if (e) {
-		fprintf(stderr, "powervr_sgx_blit: UPLOAD_CODE rejected offset %#llx\n",
-			(unsigned long long)a.bad_offset);
+		fprintf(stderr, "powervr_sgx_blit: UPLOAD_CODE rejected offset %#llx "
+			"(handle %u, flags %u, offset %#llx, size %llu, words at %p)\n",
+			(unsigned long long)a.bad_offset, a.handle, a.flags,
+			(unsigned long long)a.offset, (unsigned long long)a.size,
+			(void *)(uintptr_t)a.pointer);
 		die("UPLOAD_CODE", e);
 	}
 }
@@ -853,6 +856,7 @@ static int probe_dump;
 static uint32_t probe_inst[PROBE_WORDS_MAX], probe_inst_n, probe_init_reg[PROBE_INIT_MAX],
 		probe_init_val[PROBE_INIT_MAX], probe_init_n;
 static uint32_t probe_prog[PROBE_WORDS_MAX], probe_prog_n;	/* the task's whole program */
+static uint32_t probe_slot;	/* the code object's slot this build takes */
 
 /* A line's two words: 1, 0 if empty or a comment, -1 once it says what is wrong. */
 static int probe_split(char *s, uint32_t v[2], const char *what)
@@ -963,31 +967,38 @@ static uint32_t probe_build(void)
 	for (uint32_t i = 0; i < probe_inst_n; i += PROBE_WORDS_PER_INST)
 		probe_add(probe_inst[i], probe_inst[i + PROBE_HIGH_WORD]);
 	probe_add(sgxtex_copy_shader[PROBE_SHADER_OR], sgxtex_copy_shader[PROBE_SHADER_OR + PROBE_HIGH_WORD]);
-	if (probe_prog_n > PROBE_SHADER_SLOT / 4)	/* the PBE's task follows the slot */
-		die("--probe: the program is over the copy's slot", E2BIG);
 	probe_add(probe_nop_end[0], probe_nop_end[1]);
 	return probe_prog_n;
 }
 
 /*
- * The probe's own USSE2 code object (UPLOAD_CODE, docs/UAPI.md): while a VM maps a code
- * object, an upload may only write past every earlier upload, so the static programs'
- * 0x200 bytes are the last of that object's writes, and the probe is a place of its own.
- * CPU access so the kernel copies its words; the USSE heaps are not for a general object.
+ * The probe's USSE2 code object (UPLOAD_CODE, docs/UAPI.md): only a BO_CODE object takes
+ * UPLOAD_CODE, and each call must land past every earlier one (keep_size = 1: the pixels'
+ * program after phas.i, at one address, is no upload at all). So the object is opened to the
+ * whole pixel window, and each build writes after the last, as sgxtex pairs them. Every
+ * 0x100 slot is fresh code: the PDS's slot field holds 0-31 of a 0x2000-byte window.
  */
+#define PROBE_SLOT_BYTES	0x100u		/* a task's slot, the PBE's task after it */
+#define PROBE_SLOT_LIMIT	32u		/* the PDS slot field's 5 bits */
+#define PROBE_OBJECT_BYTES	(PROBE_SLOT_LIMIT * PROBE_SLOT_BYTES)
 static struct buf probec;
 
-/* The pixel task's program, where the shader is: the PBE's task after it, then. */
+/* Each build's task into a new slot: the PBE's task after it, then. */
 static void probe_upload(uint32_t n)
 {
+	uint32_t va;
+
 	if (n * 4 > PROBE_SHADER_SLOT)
 		die("--probe: the task is over the copy's slot", E2BIG);
-	if (!probec.cpu)
-		die("--probe: its code object is after the clear's programs", EINVAL);
-	put(&probec, probec.va, probe_prog, n);
-	upload(&probec, probec.va, n * 4);
+	if (probe_slot == PROBE_SLOT_LIMIT)
+		die("--probe: over the pixel window's 32 slots (fewer rounds)", E2BIG);
+	if (!probec.cpu)	/* before programs(), so the PDS keeps its slot, and the addresses */
+		probec = bo(DRM_POWERVR_SGX_HEAP_USSE_PIXEL, PROBE_OBJECT_BYTES);
+	va = probec.va + probe_slot++ * PROBE_SLOT_BYTES;
+	put(&probec, va, probe_prog, n);
+	upload(&probec, va, n * 4);
 	if (verbose) {
-		printf("--probe: the pixel task at 0x%08x:", probec.va);
+		printf("--probe: the pixel task at 0x%08x:", va);
 		print_words(probe_prog, n);
 	}
 }
@@ -3354,12 +3365,10 @@ int main(int argc, char **argv)
 		usse2_clear(sb.va);
 	else if (probe_set)
 		die("-s is for the SGX544's own clear", EINVAL);
-	if (probe_file) {	/* the render's pixel task, after the clear's programs are in place */
+	if (probe_file) {	/* the pixel task's code, before programs() names its slot and after
+				   * the image's kinds settle the clear it follows */
 		if (probe_load())
 			return 2;
-		probec = bo(DRM_POWERVR_SGX_HEAP_GENERAL, PROBE_SHADER_SLOT);
-		X.copy_use = probec.va;	/* every PDS that names it, main's first programs() and
-					   * each render's, takes the probe's task */
 		probe_upload(probe_build());
 	}
 	tw = bo(DRM_POWERVR_SGX_HEAP_TEXTURE, 64 * 64 * 4);

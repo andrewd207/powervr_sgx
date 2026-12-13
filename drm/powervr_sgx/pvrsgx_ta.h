@@ -15,7 +15,8 @@ struct pvrsgx_pb;
  * A transfer job's TA pass (sgx544-a31.md, "Driver integration plan", step 4b):
  * every structure the TA writes and the 3D reads after it that the kernel owns,
  * sized from the command's tile range. The client supplies its VDM control
- * stream only. NULL on a job that named no TA extension.
+ * stream and the region array the TA marks and the 3D walks. NULL on a job that
+ * named no TA extension.
  */
 struct pvrsgx_ta_ctx {
 	/** @pb: The device's parameter buffer, the TA's PB and free list. */
@@ -26,8 +27,6 @@ struct pvrsgx_ta_ctx {
 	struct pvrsgx_kobj *state;
 	/** @tail: The tail pointers, 0x0220. */
 	struct pvrsgx_kobj *tail;
-	/** @rgn: The region array, 0x021c for the TA and 0x0408/0x050c/0x0510 for the 3D. */
-	struct pvrsgx_kobj *rgn;
 	/** @sent: The job reached the GPU: its objects wait for it, not for now. */
 	bool sent;
 };

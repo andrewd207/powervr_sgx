@@ -167,16 +167,13 @@ Rules (rev3-commands.md section 3):
            doc="Stencil, a byte per pixel in 32x32 blocks, loaded and stored; 0 for none"/>
   </extension>
 
-  <!-- SGX544 3D-only render, a test mode: the client pre-builds the region
-       headers at region_headers_addr and their control streams, and the 3D
-       walks them instead of the transfer's tile range. Its presence is the
-       signal: the kernel writes the render's 3D words (render type 0, the
-       background object on, pass 15, no tile range) and its own register
-       set-up only for a transfer that names it, so a copy is left alone.
-       A TA render takes the array from the kernel instead
-       (SGX544_TA below), so the two are refused together. -->
-  <extension name="SGX544_TRANSFER_REGIONS" id="6" command="transfer" cores="sgx544"
-             doc="A test mode: the client pre-builds the region array and its streams, and the 3D walks them. A TA render takes the array from the kernel instead, and the two extensions are refused together.">
+  <!-- SGX544 3D-only render: the 3D walks the region headers at
+       region_headers_addr and their control streams instead of the transfer's
+       tile range. Its presence is the signal: the kernel writes the render's
+       3D words (render type 0, the background object on, pass 15, no tile
+       range) and its own register set-up only for a transfer that names it, so
+       a copy is left alone. -->
+  <extension name="SGX544_TRANSFER_REGIONS" id="6" command="transfer" cores="sgx544">
     <field name="flags" type="u32" check="mask" mask="0x00000000"
            doc="Reserved; this field must be zero"/>
     <field name="region_headers_addr" type="u64" check="addr" align="16" extent="tile_range"
@@ -185,12 +182,12 @@ Rules (rev3-commands.md section 3):
   </extension>
 
   <!-- SGX544 TA pass: the transfer runs a TA before its 3D. The kernel owns
-       every structure the TA writes and the 3D reads after it: the TA's
-       parameter buffer, free list, DPM state page, region array and tail
-       pointers, sized from the tile range. The client supplies only the
-       VDM control stream the TA fetches and the target's size, which the
-       TA's screen register takes. Its presence is the signal: without
-       it the transfer is a 3D-only render with no TA, exactly as before. -->
+       the TA's parameter buffer, free list, DPM state page and tail pointers,
+       sized from the tile range. The client supplies the VDM control stream the
+       TA fetches and the target's size, which the TA's screen register takes. The
+       region array still comes from SGX544_TRANSFER_REGIONS while the per-tile
+       streams are client-built. Its presence is the signal: without it the
+       transfer is a 3D-only render with no TA, exactly as before. -->
   <extension name="SGX544_TA" id="7" command="transfer" cores="sgx544">
     <field name="flags" type="u32" check="mask" mask="0x00000000"
            doc="Reserved; this field must be zero"/>

@@ -178,7 +178,6 @@ class Spec:
             s = Struct(e, "extension")
             s.id = num(e.get("id"))
             s.command = e.get("command")
-            s.doc = e.get("doc", "")
             s.ext_cores = e.get("cores", "").split()
             if not 1 <= s.id <= MAX_EXT_ID or s.id in seen:
                 raise GenError(f"extension {s.name}: id {s.id} (1..{MAX_EXT_ID}, unique)")
@@ -322,14 +321,11 @@ def header(spec):
                         [f"A {c.name.replace('_', ' ')} command",
                          *([""] + [f"Extensions: {exts}."] if exts else [])])
     for e in spec.exts:
-        note = [""] + textwrap.wrap(e.doc, 78) + [""] if e.doc else []
-        doc = [f"Extension %DRM_POWERVR_SGX_EXT_{u(e.name)}",
-               "",
-               f"For &struct drm_powervr_sgx_cmd_{e.command}, on {', '.join(e.ext_cores)}.",
-               *note,
-               "Absent, its fields read as zero."]
         out += struct_c(f"drm_powervr_sgx_ext_{e.name.lower()}", e, "drm_powervr_sgx_ext", "base",
-                        doc)
+                        [f"Extension %DRM_POWERVR_SGX_EXT_{u(e.name)}",
+                         "",
+                         f"For &struct drm_powervr_sgx_cmd_{e.command}, on {', '.join(e.ext_cores)}.",
+                         "Absent, its fields read as zero."])
     out.append(H_END)
     return "\n".join(out)
 

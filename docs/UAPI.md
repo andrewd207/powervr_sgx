@@ -443,18 +443,18 @@ does not. Without it, a submit that names the extension is -EOPNOTSUPP and
 command's tile range mapped. The microkernel walks headers until the one flagged last, so a
 client that flags none past that range reads its own VM beyond what was checked.
 
-**`ext_sgx544_transfer_regions` is a test mode.** It carries the region array a 3D-only
-render walks, built by the client, so the SGX544's 3D fetches client memory through the
-client's page directory. A TA render takes its array from the kernel instead
-(`ext_sgx544_ta`), which owns every structure the TA writes and the 3D reads after
-it, so the two extensions are refused together with -EINVAL: one owner of the array.
-
 **`ext_sgx544_ta` carries the target's size.** `width` and `height` are the render target's
 size in pixels, which the kernel writes into the TA's screen register 0x0248 as
 `((height - 1) << 12) | (width - 1)`; the register counts pixels, not tiles. Both must be
 nonzero with a TA and no larger than the command's tile range at 32 pixels a tile -- a
 64x64 target is 2x2 tiles and reads 0x3f03f -- so `pvrsgx_check_transfer()` refuses a size
 with no tiles to render.
+
+**The region array stays the client's for now.** A TA render still takes it from
+`ext_sgx544_transfer_regions`: each entry's stream word is an offset from the client's 3D
+request base, and while the per-tile streams are client-built the kernel has nothing of its
+own to point the entries at. The kernel takes the array over once the TA writes its own
+streams into the kernel's parameter buffer (real geometry).
 
 Where a field says "mapped", that is a programming-error check made at submit time. A
 client can unmap afterwards, so this check is not a security boundary: section 7.1 says

@@ -144,9 +144,6 @@ static u32 pvrsgx_ta_screen(const struct drm_powervr_sgx_ext_sgx544_ta *e)
 
 /* The tail pointers, sized from the tile range. */
 #define SGX544_TA_TAIL_BYTES		4	/* one word per tail-pointer entry */
-/* The region array, sized from the tile range: one 12-byte entry per tile, the
- * form the TA marks at 0x021c and the 3D walks at 0x0510 (TA21). */
-#define SGX544_TA_RGN_BYTES		12	/* one region entry: three words */
 
 /*
  * Bring-up (SGX544, default 0 = the device's own size): cap the TA's parameter
@@ -220,17 +217,6 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 	err = pvrsgx_kobj_new(sdev, &ta->state, PVRSGX_KRANGE_TADATA, SGX544_TA_STATE_BYTES, 0, vm);
 	err = err ?: pvrsgx_kobj_new(sdev, &ta->tail, PVRSGX_KRANGE_TADATA,
 				     big * big * SGX544_TA_TAIL_BYTES, 0, vm);
-	/*
-	 * The region array, one 12-byte entry per tile of the render's range, in
-	 * the order the array's entries go: the TA marks it at 0x021c and the 3D
-	 * walks it at 0x0408, 0x050c and 0x0510, so all four take this address.
-	 * Zero-filled by pvrsgx_kmem_alloc(), as the TA needs it: it writes only
-	 * the flags byte of every entry it marks (TA21), and the walk reads word
-	 * 1's low 28 bits as the stream's offset, which stays 0 until a draw
-	 * writes it.
-	 */
-	err = err ?: pvrsgx_kobj_new(sdev, &ta->rgn, PVRSGX_KRANGE_TADATA,
-				     tiles_x * tiles_y * SGX544_TA_RGN_BYTES, 0, vm);
 	if (err)
 		goto fail;
 
@@ -250,7 +236,6 @@ void pvrsgx_ta_job_fini(struct pvrsgx_job *job)
 		return;
 	/* Never sent to the GPU: freed now. Sent: after the job has finished. */
 	pvrsgx_kobj_drop_sent(sdev, &ta->tail, ta->sent);
-	pvrsgx_kobj_drop_sent(sdev, &ta->rgn, ta->sent);
 	pvrsgx_kobj_drop_sent(sdev, &ta->state, ta->sent);
 	if (ta->pb) {
 		pvrsgx_pb_put(ta->pb);
@@ -414,9 +399,10 @@ static int ta_pass(struct pvrsgx_job *job)
 	ta_wr(sdev, SGX544_TA_TILE_TA_FLAGS, SGX544_TA_TILE_TA_FLAGS_RENDER);
 	/*
 	 * The region array: the TA marks it and the 3D walks it, so both take the
-	 * kernel's one address (sgx544-a31.md, step 4b's design).
+	 * one address the client gave (sgx544-a31.md, step 4b's design).
 	 */
-	ta_wr(sdev, SGX544_TA_TILE_RGN, kobj_va(ta->rgn));
+	ta_wr(sdev, SGX544_TA_TILE_RGN, (u32)job->transfer.xfer.sgx544_transfer_regions
+								.region_headers_addr);
 	ta_wr(sdev, SGX544_TA_TILE_TAIL, kobj_va(ta->tail));
 	ta_wr(sdev, SGX544_TA_TILE_VDM, (u32)e->vdm_addr);
 	ta_wr(sdev, SGX544_TA_TILE_MISC, SGX544_TA_TILE_MISC_RENDER);

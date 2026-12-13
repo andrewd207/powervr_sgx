@@ -240,30 +240,14 @@ static void transfer_zls(struct pvrsgx_fw_transfer_cmd *cmd,
 
 /*
  * A transfer is a 3D-only render over region headers when the client named
- * DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS, the test mode in which the
- * client pre-builds the streams. pvrsgx_check_transfer() refuses that extension
- * alongside the TA extension, so the address alone says whether it came; without
- * it the transfer is a copy and keeps its own words.
- *
- * A TA render is a render too and takes the same 3D set-up, over the kernel's
- * own array (pvrsgx_ta_rgn_va below), so the TA context counts here as well as
- * the extension's address.
+ * DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS. pvrsgx_cmd_check() refuses that
+ * extension without a nonzero region_headers_addr, so the address alone says
+ * whether it came; without it the transfer is a copy and keeps its own words.
  */
 static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 {
 	return job->ctx->sdev->family->core == 544 &&
-	       (job->transfer.xfer.sgx544_transfer_regions.region_headers_addr || job->transfer.ta);
-}
-
-/*
- * The region array the 3D walks: the kernel's own on a TA render, the client's
- * on a 3D-only one. A TA render's array is the one the TA marked at 0x021c, so
- * the 3D has to walk that same buffer (sgx544-a31.md, step 4b).
- */
-static u32 pvrsgx_ta_rgn_va(const struct pvrsgx_job *job)
-{
-	return job->transfer.ta ? kobj_va(job->transfer.ta->rgn)
-				: (u32)job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
+	       job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
 }
 
 /*
@@ -306,7 +290,7 @@ static u32 pvrsgx_ta_rgn_va(const struct pvrsgx_job *job)
 #define SGX544_XFER_STOCK_0520			0x01004004	/* 0x0520 and 0x0524 */
 #define SGX544_XFER_STOCK_0528			0x10
 
-/* In the order the blit's r3d line wrote them, for a render only. */
+/* In the order the blit's r3d line wrote them, for a 3D-only render only. */
 void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 {
 	struct pvrsgx_device *sdev = job->ctx->sdev;
@@ -314,8 +298,8 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 
 	if (!pvrsgx_transfer_sgx544_render(job))
 		return;
-	/* The region headers and the array the core walks, all at the array. */
-	rgn = pvrsgx_ta_rgn_va(job);
+	/* The region headers and the array the core walks, all at the headers. */
+	rgn = (u32)job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
 
 	sgx_wr(sdev, SGX544_CR_ISP_RGN_BASE, rgn);
 	sgx_wr(sdev, SGX544_CR_RGN_ARRAY, rgn);
@@ -364,17 +348,16 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	/* Never the client's. */
 	cmd->pds_exec_base = pvrsgx_heaps(job->ctx->sdev)->pds_pixel.base;
 	/*
-	 * SGX544 render: the words the probe_xfer used to set (sgx544-a31.md,
-	 * "Driver integration plan" step 2), and only for a render -- a 3D-only one
-	 * over the client's region headers, or one with a TA over the kernel's --
-	 * so a copy keeps the words above. Word 4 is the region array's address,
-	 * which probe_xfer=4 still overrides.
+	 * SGX544 3D-only render: the words the probe_xfer used to set (sgx544-a31.md,
+	 * "Driver integration plan" step 2), and only for a transfer that names
+	 * DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS, so a copy keeps the words above.
+	 * Word 4 is the extension's region headers, which probe_xfer=4 still overrides.
 	 */
 	if (pvrsgx_transfer_sgx544_render(job)) {
 		cmd->bgobj_ctl = XFER_BG_OBJECT_ON;
 		cmd->render_type = XFER_RENDER_TYPE_REGIONS;
 		cmd->ipfmisc = XFER_IPFMISC_PASS15;	/* word 5: pass start 15, no process-empty */
-		cmd->rgn_base = pvrsgx_ta_rgn_va(job);
+		cmd->rgn_base = job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
 		cmd->rt_ctl = 0;		/* word 7: no bit 31 */
 		cmd->first_tile = 0;		/* word 12: tile range (0,0) */
 		cmd->last_tile = 0;		/* word 13: tile range (0,0) */

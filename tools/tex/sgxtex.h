@@ -101,6 +101,8 @@ struct sgxtex_blit_ctx {
 	uint32_t bg;		/* background-object block, general heap, 24 words */
 	uint32_t pds_secondary;	/* PDS pixel heap: the context's secondary program (1 data row) */
 	uint32_t pds_primary;	/* PDS pixel heap: the background pixel program (16 words) */
+	uint32_t pds_primary_copy;	/* --copy --probe: the copy round's program, submit()'s last write
+					 * of it (the free-standing copy, not the clear's) */
 	uint32_t pds_event;	/* PDS pixel heap: the pixel-event program (5 data rows, 1 code unit) */
 	uint32_t copy_use;	/* pixel-shader heap: `phas.i #0, #0; mov o0, pa0 [end]` */
 	uint32_t eot_use;	/* pixel-shader heap: the end-of-tile program (14 words) */

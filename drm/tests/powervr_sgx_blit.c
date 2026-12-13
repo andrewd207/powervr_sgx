@@ -425,6 +425,7 @@ static void upload(struct buf *b, uint32_t va, uint32_t bytes)
 /* The context's static programs, as blitest's context() (TEX.md 10). */
 static struct sgxtex_blit_ctx X;
 static struct buf usse, bgb, pdsc, pdsp, probec;
+static struct buf pdse;	/* --copy --probe: the copy round's program, as submit() wrote it, live */
 static uint32_t emit, eot_next, clear_use;
 /*
  * -E (bring-up): the end-of-tile program is `nop [end]`, so nothing reaches the PBE;
@@ -989,6 +990,8 @@ static uint32_t probe_build(void)
 #define PROBE_PDS_DS0		4u		/* a primary PDS program's DOUTU word 0 in the PDS layout */
 
 /* Each build's task into a new slot: the PBE's task after it, then. */
+static int copy_mode;	/* --copy: set by main(), before probe_upload() and programs() */
+
 static void probe_upload(uint32_t n)
 {
 	uint32_t va;
@@ -1588,6 +1591,10 @@ static void programs(void)
 	bgb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x4800);
 	pdsc = bo(DRM_POWERVR_SGX_HEAP_PDS_PIXEL, 0x1800);
 	pdsp = bo(DRM_POWERVR_SGX_HEAP_PDS_PIXEL, 0x400);
+	if (copy_mode && probe_file) {	/* the copy round's program, submit()'s to fill */
+		pdse = bo(DRM_POWERVR_SGX_HEAP_GENERAL, SGXTEX_BLIT_PDS_WORDS * 4);
+		X.pds_primary_copy = pdse.va;
+	}
 	X.bg = bgb.va;
 	X.pds_secondary = pdsc.va;
 	X.pds_event = pdsc.va + 0x40;	/* past an 8-word core's secondary */
@@ -1713,6 +1720,8 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 	if (tex_douti_set && !clr)
 		b.pds[3] = tex_douti;
 	primary(&b, dst);
+	if (!clr)	/* the copy round's program, as this submit leaves it, for --probe's check */
+		memcpy(pdse.cpu, b.pds, sizeof(b.pds));
 	for (int i = 0; i < n_bg_poke; i++)
 		b.bg[bg_poke[i].i] = bg_poke[i].v;
 	if (obj_words) {
@@ -2785,8 +2794,6 @@ static const uint32_t copy_words[] = {
 #define COPY_TASKS_KEYS \
 	"bare=1,r0a=0x%08x,r1a=s,r2a=0x1f,r3a=0,r4a=0x22000000,r5a=e,nra=6," \
 	"loa=0x01200082,hia=0xfb240000,r0b=0,r1b=0,nrb=2,lob=0x81200000,hib=0xfb260000"
-static int copy_mode;
-
 static void parse_pe_raw(char *arg)
 {
 	pe3 = 1;
@@ -2823,25 +2830,48 @@ static uint32_t tex_texel(uint32_t x, uint32_t y)
 }
 
 /*
- * After programs(), the pixel program the job runs (X.pds_primary, whose DOUTU word 0) names
- * the copy shader's X.copy_use, the 3D's state update's task (the geometry-less render's), and
- * with --copy the transfer's PDS program in the copy round too: each says whether it is the
- * probe's.
+ * A primary PDS program's DOUTU word 0, read back to the code address it launches: the slot
+ * field (b4-21, the code window's offset >> 3, or the offset in bytes), then the window (b0-3,
+ * 2^use_window_log2 bytes).
+ */
+static uint32_t pds_launch(uint32_t w0)
+{
+	uint32_t in = w0 >> 4 & (1u << core_cfg.use_window_log2) - 1, off = (w0 >> 16 & 0xff) << 3;
+
+	return core_cfg.doutu_offset_bytes ? off | (in & ~7u) : off | in;
+}
+
+/* Buffer b's words at va (a program, or the task a DOUTU launches): its CPU copy, or NULL. */
+static const uint32_t *words_at(const struct buf *b, uint32_t va)
+{
+	return b->cpu && va >= b->va && va < b->va + b->size ? (const uint32_t *)b->cpu + (va - b->va) / 4 : NULL;
+}
+
+/*
+ * The words the jobs run, read from the CPU copies of the buffers: the primary PDS program's
+ * DOUTU word 0 and the task at the address it launches, each a word the job names as it runs.
  */
 static void probe_check(void)
 {
-	uint32_t use = X.copy_use;
-	uint32_t ds0 = *(uint32_t *)(pdsp.cpu + PROBE_PDS_DS0);
-	const char *task = ta_state_use ? "the 3D's state update" : "not built (no --ta)";
+	const volatile uint32_t *w0 = (const volatile uint32_t *)pdsp.cpu, *w1 = (const volatile uint32_t *)pdse.cpu;
+	uint32_t use = (uint32_t)heap_base[DRM_POWERVR_SGX_HEAP_USSE_PIXEL] + pds_launch(*w0);
+	uint32_t copy_w0 = sgxtex_doutu(X.copy_use, 0);
+	uint32_t cuse = (uint32_t)heap_base[DRM_POWERVR_SGX_HEAP_USSE_PIXEL] + pds_launch(copy_w0);
+	const uint32_t *task = words_at(&usse, use), *ctask = words_at(&usse, cuse);
+	const char *task_state = use >= probec.va && use < probec.va + probec.size ? "the probe's code" :
+				 use >= usse.va && use < usse.va + usse.size ? "programs()'s code" : "no buffer's";
+	const char *copy_state = cuse >= probec.va && cuse < probec.va + probec.size ? "the probe's code" :
+				 cuse >= usse.va && cuse < usse.va + usse.size ? "programs()'s code" : "no buffer's";
 
-	printf("--probe: its code at 0x%08x; the pixel program at 0x%08x (DOUTU %08x, %s), the 3D's "
-	       "state update at 0x%08x (DOUTU %08x, %s)\n", probec.va, use, ds0,
-	       ds0 == sgxtex_doutu(probec.va, 0) ? "the probe's" : "NOT the probe's",
-	       ta_state_use, ta_state_use ? *(uint32_t *)ta_use.cpu : 0, task);
-	if (copy_mode)	/* --copy: the transfer's PDS program, whose DOUTU takes the task */
-		printf("--probe: the copy's program at 0x%08x (DOUTU %08x, %s)\n", X.pds_primary,
-		       *(uint32_t *)pdsp.cpu, *(uint32_t *)pdsp.cpu == sgxtex_doutu(probec.va, 0) ?
-		       "the probe's" : "NOT the probe's");
+	__sync_synchronize();
+	printf("--probe: its code at 0x%08x (its first word 0x%08x); the clear round's program at 0x%08x, DOUTU "
+	       "0x%08x, the task at 0x%08x (first word 0x%08x, %s: %s the probe's first)\n", probec.va,
+	       *(const volatile uint32_t *)probec.cpu, X.pds_primary, *w0, use, task ? task[0] : 0, task_state,
+	       task && task[0] == probe_prog[0] ? "is" : "is NOT");
+	if (copy_mode)	/* --copy: the copy round's program, as submit() wrote it */
+		printf("--probe: the copy's program at 0x%08x, DOUTU 0x%08x, the task at 0x%08x (first word 0x%08x, %s: %s "
+		       "the probe's first)\n", X.pds_primary_copy, *w1, cuse, ctask ? ctask[0] : 0, copy_state,
+		       ctask && ctask[0] == probe_prog[0] ? "is" : "is NOT");
 }
 
 /* --tex, --copy: which channel order the destination holds, against the source texel */
@@ -3609,6 +3639,13 @@ int main(int argc, char **argv)
 		memset(mip.cpu, 0, 32 * 32 * 4);
 		e = blit(&s_src, &s_copy, SGXTEX_FILTER_NEAREST);
 		bad |= check("copy", e, &sb, 64, 64, 64, pattern);
+		if (probe_file) {	/* --copy --probe: what the copy's pixels took, as the render's */
+			if (tex_mode)
+				tex_order(&sb, 64 * 64);
+			if (verbose || dump_nonzero || bad)
+				probe_check();
+			probe_report(&sb);
+		}
 		if (copy_only)
 			continue;
 		if (core_cfg.sgx530) {

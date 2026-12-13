@@ -223,6 +223,10 @@ struct pvrsgx_core_mp {
 	u32 master_soft_reset_all;
 	/** @master_bif_ctrl: The master's BIF control, cleared during the pulse. */
 	u32 master_bif_ctrl;
+	/** @slc_ctrl: The master's system-level cache control, 0 with no system cache. */
+	u32 slc_ctrl;
+	/** @slc_ctrl_init: What @slc_ctrl takes after the reset, with its invalidate requests enabled. */
+	u32 slc_ctrl_init;
 };
 
 /**

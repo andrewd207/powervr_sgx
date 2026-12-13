@@ -80,6 +80,17 @@
 #define SGX544_CR_MASTER_SOFT_RESET		0x4080
 #define   SGX544_MASTER_SOFT_RESET_ALL		0x0000057f
 #define SGX544_CR_MASTER_BIF_CTRL		0x4c00
+/*
+ * The master's system-level cache (sgx544-a31.md, "The master's bank"). Ours
+ * keeps SLC_CTRL's reset value, so bit 18 -- a USSE invalidate request enable --
+ * is clear and the SLC takes no USSE invalidate request; a working set-up sets
+ * it at reset, alongside the other SLC_CTRL fields.
+ */
+#define SGX544_CR_MASTER_SLC_CTRL		0x4d00
+#define   SGX544_MASTER_SLC_CTRL_RESET		0x0000c000	/* the reset value */
+#define   SGX544_MASTER_SLC_CTRL_USSE_INVAL_REQ0	BIT(18)
+#define SGX544_MASTER_SLC_CTRL_INIT		(SGX544_MASTER_SLC_CTRL_RESET | \
+						 SGX544_MASTER_SLC_CTRL_USSE_INVAL_REQ0)
 
 /* Directory lists 1 and up are consecutive; 0 sits apart. */
 #define SGX_BIF_MAX_DIRLISTS			16

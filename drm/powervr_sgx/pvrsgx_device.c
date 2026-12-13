@@ -369,6 +369,14 @@ static void mp_reset(struct pvrsgx_device *sdev)
 	sgx_wr(sdev, mp->master_bif_ctrl, 0);
 	sgx_wr(sdev, mp->master_soft_reset, 0);
 	mp_reset_sleep(sdev);
+	/*
+	 * The system cache's USSE invalidate request enable, set with the reset
+	 * (pvrsgx_core.c, sgx544mp): without it the SLC takes no USSE invalidate
+	 * request, so a job's invalidate cannot reach the cache its code and data
+	 * are fetched through.
+	 */
+	if (mp->slc_ctrl)
+		sgx_wr(sdev, mp->slc_ctrl, mp->slc_ctrl_init);
 
 	sgx_wr(sdev, SGX_CR_CLKGATECTL, SGX_CLKG_ALL(cr->clkgatectl_units, SGX_CLKG_AUTO));
 	sgx_wr(sdev, cr->clkgatectl2, SGX_CLKG_ALL(cr->clkgatectl2_units, SGX_CLKG_AUTO));

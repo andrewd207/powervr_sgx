@@ -59,10 +59,29 @@
 #define SGX_CR_MASTER_SLC_CTRL_FLUSH_INV	0x4d34	/* flush + invalidate register */
 #define SLC_FLUSH_INV_ALL			0xf0	/* b4 all, b5 vertex, b6 pixel, b7 event */
 
-/* Invalidate the SLC before a job, so no stale data from a previous job is read. */
-static void pvrsgx_slc_invalidate(struct pvrsgx_device *sdev)
+/*
+ * Invalidate every cache a job's USSE code and data are fetched through, before
+ * the job runs (sgx544-a31.md, "Cache units" and "The master's bank"): the
+ * system level cache's, and each core's PDS data-store and constant caches.
+ *
+ * A job uploads its end-of-tile tasks to the same GPU addresses as the job
+ * before it, and this core is never powered off between jobs, so a cache that
+ * is not invalidated serves the previous job's code. The microkernel invalidates
+ * its own core's PDS caches from inside a job (ukernel.py, invalidate()); these
+ * are the ones no job asks for, and they run before the kick, so they cover
+ * every transfer and every render.
+ */
+static void pvrsgx_cache_invalidate(struct pvrsgx_device *sdev)
 {
 	sgx_wr(sdev, SGX_CR_MASTER_SLC_CTRL_FLUSH_INV, SLC_FLUSH_INV_ALL);
+	for (u32 c = 0; c < sdev->num_cores; c++) {
+		u32 bank = pvrsgx_core_bank(sdev, c);
+
+		sgx_wr(sdev, bank + SGX_CR_PDS_INV0, SGX_CR_PDS_INV_REQ);
+		sgx_wr(sdev, bank + SGX_CR_PDS_INV1, SGX_CR_PDS_INV_REQ);
+		sgx_wr(sdev, bank + SGX_CR_PDS_INV3, SGX_CR_PDS_INV_REQ);
+		sgx_wr(sdev, bank + SGX_CR_PDS_INV_CSC, SGX_CR_PDS_INV_REQ);
+	}
 }
 static int job_timeout_ms = -1;
 module_param(job_timeout_ms, int, 0444);
@@ -628,8 +647,8 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	pvrsgx_probe_init_late(sdev);
 	pvrsgx_prime_flush(job, false);
 	WRITE_ONCE(job->ctx->vm->ran_gen, sdev->fw_gen + 1);
-	/* Invalidate the SLC before any job, so no stale data from a previous job is read. */
-	pvrsgx_slc_invalidate(sdev);
+	/* Invalidate the caches before any job, so no stale state from a previous job is read. */
+	pvrsgx_cache_invalidate(sdev);
 	if (job->type == DRM_POWERVR_SGX_JOB_TYPE_RENDER) {
 		mutex_lock(&sdev->kobj_lock);
 		sdev->renders_submitted++;

@@ -70,7 +70,11 @@
 #define SGX_CR_BIF_ZLS_REQ_BASE			0x0cb0
 #define SGX_CR_PDS_INV0				0x0ad0
 #define SGX_CR_PDS_INV1				0x0ad4
+/* One per data master, DSC field; 0x0ad8 between them is EVENT_KICK3, not this. */
+#define SGX_CR_PDS_INV3				0x0adc
 #define SGX_CR_PDS_INV_CSC			0x0ae0
+/* Bit 0: the DSC field of PDS_INV0/1/3, the KICK field of PDS_INV_CSC. */
+#define   SGX_CR_PDS_INV_REQ			BIT(0)
 #define SGX_CR_BIF_DIR_LIST_BASE1		0x0c38
 #define SGX_CR_BIF_BANK_SET			0x0c74
 #define SGX_CR_BIF_BANK0			0x0c78

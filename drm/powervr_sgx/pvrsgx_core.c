@@ -243,6 +243,9 @@ static const struct pvrsgx_core_mp sgx544mp = {
 	.master_soft_reset = SGX544_CR_MASTER_SOFT_RESET,
 	.master_soft_reset_all = SGX544_MASTER_SOFT_RESET_ALL,
 	.master_bif_ctrl = SGX544_CR_MASTER_BIF_CTRL,
+	/* The USSE invalidate request enable, set at the reset (sgx544-a31.md, "The master's bank"). */
+	.slc_ctrl = SGX544_CR_MASTER_SLC_CTRL,
+	.slc_ctrl_init = SGX544_MASTER_SLC_CTRL_INIT,
 };
 
 /* The SGX545's layout; each USE code base reaches 8 MiB on USSE2 cores (a guess). */

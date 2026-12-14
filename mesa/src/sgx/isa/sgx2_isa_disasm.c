@@ -18,9 +18,27 @@
 #include "sgx2-isa.h"
 #include "sgx2_isa.h"
 
+/* An unnamed field: "<bits>=n", only when n isn't the usual value. */
+static bool
+print_unnamed(struct isa_print_state *print, const char *name, uint64_t v)
+{
+   for (unsigned u = 0; u < SGX2_ISA_UNNAMED_COUNT; u++) {
+      const struct sgx2_isa_unnamed_field *f = &sgx2_isa_unnamed_fields[u];
+
+      if (strcmp(name, f->field))
+         continue;
+      if (v != f->usual)
+         isa_print(print, " %s=%" PRIu64, f->text, v);
+      return true;
+   }
+   return false;
+}
+
 static void
 print_custom(struct isa_print_state *print, const char *name, uint64_t v)
 {
+   if (print_unnamed(print, name, v))
+      return;
    if (!strcmp(name, "NODST")) {
       if (v != 0x280)
          isa_print(print, " nodst=%" PRIu64, v);

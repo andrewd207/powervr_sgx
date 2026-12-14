@@ -10,7 +10,8 @@
  * the expected words (anything after them is ignored). The line is
  * assembled, encoded, compared with the expected words, disassembled, and
  * the text compared with the line; the expected words are also
- * disassembled on their own and must give the line. "<a> == <b>" checks
+ * disassembled on their own and must give the line, and must not decode
+ * as "unknown" when their class has forms. "<a> == <b>" checks
  * another spelling: a and b must assemble to the same words. "reject
  * <text>" must not assemble. The core checks run first.
  *
@@ -149,6 +150,13 @@ run_file(const char *path, bool table, unsigned *count)
              !same_text(dis, text)) {
             fprintf(stderr, "%s:%u: %08x %08x disassembles as: %s\n", path,
                     lineno, want[0], want[1], dis);
+            ok = false;
+         }
+         /* a word of a class sgx2.xml describes is never unknown */
+         if (!sgx2_isa_unknown_opc(FIELD_GET(SGX2_ISA_CLASS_MASK, ww)) &&
+             !strncmp(dis, "unknown", strlen("unknown"))) {
+            fprintf(stderr, "%s:%u: %08x %08x: its class has forms, but it "
+                    "decodes as unknown\n", path, lineno, want[0], want[1]);
             ok = false;
          }
       }

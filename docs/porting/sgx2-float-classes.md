@@ -61,6 +61,22 @@ So the hardware probe word `00000000 00a09181` reads:
 
 That is o0 = r0 * r0 + r0, on the pair: lanes r0/r1 into o0/o1.
 
+**As built (phase 1).** Three spellings the plan above doesn't give, for
+words the page quotes or describes:
+- **`r10.vy`, a vector with its lane select set.** The quoted words
+  `00040040 00a09181` (F28) and `00a00040 00a09180` (G15) set sela or selb
+  with the vec flag set, so the select isn't only a broadcast's lane. `.x`
+  and `.y` stay the broadcasts; `.vy` is the fourth combination.
+- **The addend has no lane select:** none is known, so it is `r10` or
+  `r10.x`, and `r10.y` is refused.
+- **Bank code 3 is `b3_<n>`.** The page names codes 0-2 only, but the
+  compiler's fma low words carry 3 in the source banks (`e0004142`,
+  `f0000145`), so the code decodes, under a name that claims nothing.
+
+The write mask is `struct sgx2_isa_instr`'s `wmask`, which the assembler
+sets from the destination's suffix. fma has no predicate, skipinv or
+nosched in its text: no bit of its word is known to be one.
+
 ## Bits the page hasn't named
 
 Every class keeps a few bits with no known meaning: fma's h9-11, h14,
@@ -72,6 +88,11 @@ h16-17 and h19-20, for example. The rule follows test's `h12_15=n` today:
   it doesn't fall back to `unknown`.
 - **Constants seen in every word** (fma's h23 = 1, say) are such fields
   too, never pattern bits. We don't know that they are fixed.
+- **As built:** fma's are l19_20, h9_11, h14, h16_17, h19_20, h22, h23 and
+  h24_26 (h19-26 split where h23 sits). `struct sgx2_isa_instr`'s
+  `unnamed[]` holds each as its value XOR its usual value, so a zeroed
+  struct encodes the usual word; the field and its usual value are named
+  in `sgx2_isa.h` (`SGX2_ISA_C00_H23_VAL_USUAL`).
 
 ## Status in the text
 

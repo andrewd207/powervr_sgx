@@ -97,6 +97,46 @@ smlsi #1, #1, #1, #1                           ; 01010101 fa100000 ; page: smlsi
 smlsi #1, #1, #0.xyxy, #1                      ; 01014401 fa100002
 smlsi #2, #1, #-1, #-1 [nosched]               ; 0201ffff fa140000 ; page: smlsi #2, #1, #-1, #-1 [nosched]
 
+# --- usse2-isa.md: fma (class 0x00), "fma on hardware" ---------------------------
+# hw: the GPU's result, with set A = r0-r3 2, 3, 0.5, 5 and set B = 1.5, 7, 10, -1
+fma o0, r0, r0, r0                             ; 00000000 00a09181 ; hw: o0 = 6.0 for set A (F2)
+fma o0, r0, r0, r4                             ; 00000002 00a09181 ; hw: r4 unloaded, garbage (F3)
+fma o0, r0, r0, r2                             ; 00000001 00a09181 ; hw: o0 = 4.5, A; 12.25, B (F4, F5)
+fma o0, r0, r2, r0                             ; 00000040 00a09181 ; hw: o0 = 3.0, A (F6)
+fma o0, r2, r0, r0                             ; 00001000 00a09181 ; hw: o0 = 3.0, A (F7)
+fma o0, r2, r2, r2                             ; 00001041 00a09181 ; hw: o0 = 110.0, B (F8)
+fma r2, r0, r0, r0                             ; 00400000 00a09180 ; hw: r2 = 6.0, r3 = 12.0, A (F14, F15)
+fma o0, r0, r0, pa0                            ; 20000000 00a09181 ; hw: o0 = 104.0 for r0 = 2, pa0 = 100 (F19)
+fma o0, r0, pa0, r0                            ; 80000000 00a09181 ; hw: o0 = 202.0, the same (F20)
+fma o0, pa0, r0, r0                            ; 00000000 00a09185 ; hw: o0 = 202.0, the same (F21)
+fma o0, pa0, pa0, pa0                          ; a0000000 00a09185 ; hw: o0 = 20.0 for pa0 = 4 (F22)
+fma pa0, r0, r0, r0                            ; 00000000 00a09182 ; hw: pa0 = 6.0, A (F23)
+fma o0, r0.vy, r2, r0                          ; 00040040 00a09181 ; hw: o0 = 3.5 = r1 * r2 + r0, A (F28)
+fma o0, r0, r2.vy, r0                          ; 00200040 00a09181 ; hw: o0 = 12.0 = r0 * r3 + r0, A (F29)
+fma r2, r0.vy, r0, r0                          ; 00440000 00a09180 ; hw: r3 = r1, the product 0 (F39, F41)
+fma o0, r0, |r2|, r0                           ; 00000040 00a091c1 ; hw: o0 = -10.0 for r0 = -2, r2 = 4 (F42)
+fma o0, r0, r0, |r0|                           ; 00000000 00a09191 ; hw: o0 = 6.0 for r0 = -2 (F44)
+fma o0, |r0|, r2, r0                           ; 00000040 00a49181 ; hw: o0 = 6.0 for r0 = -2, r2 = 4 (F45)
+fma o0, -r0, r0, -r0                           ; 00000000 00a091a9 ; hw: o0 = -3.75, B (F49)
+fma r4, r0, r2.vy, r0                          ; 00a00040 00a09180 ; hw: r5 = 18.0 = r1 * r3 + r1, A (G15)
+# the compiler's words (gl_Position = a0 * a1 + a2: pa0, pa4, pa8)
+fma o0, pa0, pa4, pa8                          ; a0000084 00a09185
+fma pa4, pa0, pa4, pa8                         ; a0800084 00a09186
+fma pa0, pa2, pa6, pa10                        ; a00010c5 00a09186
+fma pa2, pa8, pa12, pa16                       ; a0404188 00a09186
+fma pa0, pa10, pa14, pa18                      ; a00051c9 00a09186
+# constructed from the page's field table ("The fma's high bits": one bit of
+# 00400000 00a09180 changed), not quoted
+fma r2.x, r0, r0, r0                           ; 00400000 00a09080 ; constructed: h8 clear, hw: r3 keeps 5.0
+fma r2.y, r0, r0, r0                           ; 00400000 00a09100 ; constructed: h7 clear, hw: r2 keeps 0.5
+fma r2, r0.x, r0, r0                           ; 00400000 00809180 ; constructed: h21 clear, hw: r3 = 9.0
+fma r2, r0, r0.x, r0                           ; 00400000 00a08180 ; constructed: h12 clear, hw: r3 = 9.0
+fma r2, r0, r0, r0.x                           ; 00400000 00a01180 ; constructed: h15 clear, hw: r3 = 11.0
+fma r2, r0, r0, r0 [h13]                       ; 00400000 00a0b180 ; constructed: h13 set, hw: r3 = 9.0
+fma r2, r0, r0, r0 [l19_20=3]                  ; 00580000 00a09180 ; constructed: l19-20 set, hw: r3 = 12.0
+fma o0, r0, r0, o0                             ; 10000000 00a09181 ; constructed: addend bank o (G11)
+fma o0, r0, o0, r0                             ; 40000000 00a09181 ; constructed: srcb bank o (G12)
+
 # --- usse2-isa.md: a class sgx2.xml doesn't describe (0x07) ------------------------
 unknown 0x83000000, 0x38801521                 ; 83000000 38801521
 
@@ -142,8 +182,15 @@ limm r0, #4294967295 [nosched end_guess]
 limm o9, #671088640
 limm i1, #0
 limm g10, #7
+# fma: every field
+fma r2._, r0, r0, r0
+fma r2, r0.y, r0.y, r0
+fma o126, -|pa126.vy|, |o126.vy|, -|pa126.x|
+fma b3_0, r0, b3_2, b3_4
+fma pa62.y, -r124, r126.x, |r2.x|
+fma r0, r0, r0, r0 [l19_20=1 h9_11=7 h13 h14=1 h16_17=3 h19_20=2 h22=1 h23=0 h24_26=5]
 # every class sgx2.xml doesn't describe
-unknown 0x00000000, 0x00000000
+unknown 0x00000000, 0x38000000
 unknown 0xffffffff, 0x0fffffff
 unknown 0x12345678, 0x17654321
 unknown 0x01234567, 0x7089abcd
@@ -155,7 +202,41 @@ or r0, r1, #0x10 == or r0, r1, #16
 unknown 83000000, 38801521 == unknown 0x83000000, 0x38801521
 test.fsub.s2z2a p0, r0, r1 == test.fsub.gt p0, r0, r1
 
+fma o0, r0, r0, r0 [h23=1] == fma o0, r0, r0, r0
+fma o0.x, -r0, r0, r0 [h9_11=0] == fma o0.x, -r0, r0, r0
+
 # not assemblable
+reject fma o1, r0, r0, r0
+reject fma o0, r0, r3, r0
+reject fma o0, r128, r0, r0
+reject fma o0, o0, r0, r0
+reject fma o0, b3_0, r0, r0
+reject fma o0, r0, -r0, r0
+reject fma o0, r0, r0, r0.y
+reject fma o0, r0, r0, r0.vy
+reject fma o0.vy, r0, r0, r0
+reject fma o0, r0._, r0, r0
+reject fma -o0, r0, r0, r0
+reject fma |o0|, r0, r0, r0
+reject fma o0, r0, r0, #1
+reject fma o0, i0, r0, r0
+reject fma o0, c0, r0, r0
+reject fma o0, r0.f16, r0, r0
+reject fma o0, r[idx1+0], r0, r0
+reject fma o0, r0, r0
+reject (p0) fma o0, r0, r0, r0
+reject fma o0, r0, r0, r0 [nosched]
+reject fma o0, r0, r0, r0 [h23=2]
+reject fma o0, r0, r0, r0 [h24_26=8]
+reject fma o0, r0, r0, r0 [h12_15=1]
+reject fma o0, r0, r0, r0 [h12]
+reject and r0.x, r1, r2
+reject and r0, |r1|, r2
+reject and r0, r1, r2.vy
+reject and b3_0, r1, r2
+reject or r0, r1, #0 [h13]
+reject or r0, r1, #0 [h23=1]
+reject unknown 0x00000000, 0x00000000
 reject and r0, r1, r2 [rcnt]
 reject and r0, r1, r2 [rpt=17]
 reject and r0, r1, #65536

@@ -137,7 +137,7 @@ static const struct {
    const char *prefix;
    uint8_t file;
 } files[] = {
-   {"idx", SGX2_ISA_FILE_IDX}, {"pa", SGX2_ISA_FILE_PA},
+   {"b3_", SGX2_ISA_FILE_B3},  {"idx", SGX2_ISA_FILE_IDX}, {"pa", SGX2_ISA_FILE_PA},
    {"sa", SGX2_ISA_FILE_SA},   {"r", SGX2_ISA_FILE_R},
    {"o", SGX2_ISA_FILE_O},     {"c", SGX2_ISA_FILE_C},
    {"g", SGX2_ISA_FILE_G},     {"i", SGX2_ISA_FILE_I},
@@ -152,8 +152,16 @@ parse_operand(struct asm_ctx *c, char *s, struct sgx2_isa_src *o)
       o->neg = true;
       s = trim(s + 1);
    }
+   if (*s == '|') {
+      size_t len = strlen(s);
+      if (len < 2 || s[len - 1] != '|')
+         return fail(c, "bad absolute value '%s'", s);
+      s[len - 1] = '\0';
+      s = trim(s + 1);
+      o->abs = true;
+   }
 
-   /* suffixes: .f16[.lo|.hi], .c10 */
+   /* suffixes: .f16[.lo|.hi], .c10; a pair operand's .x, .y, .vy, ._ */
    char *dot = strchr(s, '.');
    char *base = s;
    char *sfx = NULL;
@@ -173,6 +181,14 @@ parse_operand(struct asm_ctx *c, char *s, struct sgx2_isa_src *o)
          o->half = 0;
       else if (!strcmp(sfx, "hi"))
          o->half = 1;
+      else if (!strcmp(sfx, "x"))
+         o->lane = SGX2_ISA_LANE_X;
+      else if (!strcmp(sfx, "y"))
+         o->lane = SGX2_ISA_LANE_Y;
+      else if (!strcmp(sfx, "vy"))
+         o->lane = SGX2_ISA_LANE_VY;
+      else if (!strcmp(sfx, "_"))
+         o->lane = SGX2_ISA_LANE_NONE;
       else
          return fail(c, "unknown operand suffix '%s'", sfx);
       sfx = next;
@@ -285,6 +301,13 @@ is_bitwise(enum sgx2_isa_opc opc)
    }
 }
 
+/* The float forms, whose operands are register pairs. */
+static bool
+is_pair_form(enum sgx2_isa_opc opc)
+{
+   return opc == SGX2_ISA_OPC_FMA;
+}
+
 static const char *too_wide(const struct sgx2_isa_instr *I);
 
 static bool
@@ -334,7 +357,7 @@ parse_item(struct asm_ctx *c, struct sgx2_isa_instr *I, char *item)
    FLAG("f2_3", f2_3) FLAG("f2_9", f2_9) FLAG("f3_13", f3_13)
    FLAG("syncend", syncend) FLAG("xsyncend", xsyncend) FLAG("link", link)
    FLAG("f1_22", f1_22) FLAG("f2_26", f2_26) FLAG("f3_5", f3_5)
-   FLAG("h7", h7)
+   FLAG("h7", h7) FLAG("h13", h13)
    VAL("drc", drc) VAL("chan", chan) VAL("rot", rot) VAL("h12_15", h12_15)
    VAL("lim0", lim[0]) VAL("lim1", lim[1]) VAL("lim2", lim[2])
 #undef FLAG
@@ -344,6 +367,18 @@ parse_item(struct asm_ctx *c, struct sgx2_isa_instr *I, char *item)
    /* h18 is confirmed as the end flag in nop only (usse2-isa.md). */
    if (!strcmp(item, "end") && !eq && I->opc == SGX2_ISA_OPC_NOP)
       return I->end_guess = true;
+
+   /* the bits with no known meaning, by their names in this class */
+   for (unsigned u = 0; eq && u < SGX2_ISA_UNNAMED_COUNT; u++) {
+      const struct sgx2_isa_unnamed_field *f = &sgx2_isa_unnamed_fields[u];
+      if (strcmp(item, f->text) ||
+          sgx2_isa_unnamed_class(u) != sgx2_isa_opc_class(I->opc))
+         continue;
+      if (v < 0 || v > sgx2_isa_unnamed_max(u))
+         return fail(c, "%s doesn't fit its field", val);
+      I->unnamed[u] = v ^ f->usual;
+      return true;
+   }
 
    if (!strcmp(item, "nodst") && eq && v >= 0) {
       I->has_nodst = true;
@@ -501,6 +536,7 @@ static const struct {
    {"emit", SGX2_ISA_OPC_EMIT, ""},      {"smlsi", SGX2_ISA_OPC_SMLSI, "LLLL"},
    {"fa440700", SGX2_ISA_OPC_FA440700, ""},
    {"ldr", SGX2_ISA_OPC_LDR, "DM"},      {"str", SGX2_ISA_OPC_STR, "M1"},
+   {"fma", SGX2_ISA_OPC_FMA, "D012"},
 };
 
 /* Forms with no predicate field reject a prefix. */
@@ -515,6 +551,7 @@ has_pred(enum sgx2_isa_opc opc)
    case SGX2_ISA_OPC_LDR:
    case SGX2_ISA_OPC_STR:
    case SGX2_ISA_OPC_SMLSI:
+   case SGX2_ISA_OPC_FMA:
       return false;
    default:
       return true;
@@ -537,6 +574,58 @@ split_operands(char *s, char **ops, unsigned max)
       }
    }
    return n;
+}
+
+/*
+ * A pair operand names the pair's first register, so its number is even
+ * and below 128; the bank is r, o, pa or b3_ (srca: r or pa).
+ */
+static bool
+pair_operand(struct asm_ctx *c, const struct sgx2_isa_src *o, bool srca,
+             const char *what)
+{
+   bool bank = o->file == SGX2_ISA_FILE_R || o->file == SGX2_ISA_FILE_PA ||
+               (!srca && (o->file == SGX2_ISA_FILE_O ||
+                          o->file == SGX2_ISA_FILE_B3));
+
+   if (!bank || o->fmt != SGX2_ISA_FMT_NONE)
+      return fail(c, "%s isn't a register pair of a bank it can name", what);
+   if (o->num % SGX2_ISA_REGS_PER_PAIR ||
+       o->num / SGX2_ISA_REGS_PER_PAIR > SGX2_ISA_PSRC_NUM_MASK)
+      return fail(c, "%s: a pair is named by its first, even, register below 128",
+                  what);
+   return true;
+}
+
+/* fma: the destination's suffix is the write mask; what each source takes */
+static bool
+pair_operands(struct asm_ctx *c, struct sgx2_isa_instr *I)
+{
+   static const uint8_t wmask[] = {
+      [SGX2_ISA_LANE_XY] = SGX2_ISA_WMASK_VAL_XY,
+      [SGX2_ISA_LANE_X] = SGX2_ISA_WMASK_LANE0_FLAG,
+      [SGX2_ISA_LANE_Y] = SGX2_ISA_WMASK_LANE1_FLAG,
+      [SGX2_ISA_LANE_NONE] = SGX2_ISA_WMASK_VAL_NONE,
+   };
+
+   if (!pair_operand(c, &I->dst, false, "the destination") ||
+       !pair_operand(c, &I->src[0], true, "srca") ||
+       !pair_operand(c, &I->src[1], false, "srcb") ||
+       !pair_operand(c, &I->src[2], false, "the addend"))
+      return false;
+   if (I->dst.neg || I->dst.abs || I->dst.lane == SGX2_ISA_LANE_VY)
+      return fail(c, "the destination takes .x, .y or ._ only%s", "");
+   for (unsigned k = 0; k < 3; k++) {
+      if (I->src[k].lane == SGX2_ISA_LANE_NONE)
+         return fail(c, "._ is a destination's%s", "");
+   }
+   if (I->src[1].neg)
+      return fail(c, "srcb has no negate: the product's is written on srca%s",
+                  "");
+   if (I->src[2].lane != SGX2_ISA_LANE_XY && I->src[2].lane != SGX2_ISA_LANE_X)
+      return fail(c, "the addend has no lane select: it takes .x only%s", "");
+   I->wmask = wmask[I->dst.lane];
+   return true;
 }
 
 static bool
@@ -690,6 +779,18 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
       }
    }
 
+   if (is_pair_form(I->opc)) {
+      if (!pair_operands(&c, I))
+         return false;
+   } else {
+      for (unsigned k = 0; k < 4; k++) {
+         const struct sgx2_isa_src *o = k ? &I->src[k - 1] : &I->dst;
+         if (o->lane != SGX2_ISA_LANE_XY || o->abs ||
+             o->file == SGX2_ISA_FILE_B3)
+            return fail(&c, "'%s' has no register-pair operands", mnem);
+      }
+   }
+
    /* a source immediate is 7 bits, unsigned or (in the integer forms) two's
     * complement: -64..127; the bitwise classes' src2 takes 16 bits */
    for (unsigned k = 0; k < 3; k++) {
@@ -773,6 +874,11 @@ too_wide(const struct sgx2_isa_instr *I)
    for (unsigned k = 0; k < 3; k++) {
       if (I->lim[k] > 15)
          return "lim";
+   }
+   for (unsigned u = 0; u < SGX2_ISA_UNNAMED_COUNT; u++) {
+      if ((I->unnamed[u] ^ sgx2_isa_unnamed_fields[u].usual) >
+          sgx2_isa_unnamed_max(u))
+         return sgx2_isa_unnamed_fields[u].text;
    }
    return NULL;
 }
@@ -868,7 +974,8 @@ same_opnd(const struct sgx2_isa_src *a, const struct sgx2_isa_src *b)
       }
    }
    return num == b->num && a->half == b->half && a->ixbank == b->ixbank &&
-          a->ixreg == b->ixreg && a->neg == b->neg && a->fmt == b->fmt;
+          a->ixreg == b->ixreg && a->neg == b->neg && a->fmt == b->fmt &&
+          a->abs == b->abs && a->lane == b->lane;
 }
 
 /*
@@ -915,7 +1022,12 @@ misfit(const struct sgx2_isa_instr *I)
    FIT(f2);
    FIT(ci);
    FIT(raw);
+   FIT(wmask);
 #undef FIT
+   for (unsigned u = 0; u < SGX2_ISA_UNNAMED_COUNT; u++) {
+      if (I->unnamed[u] != J.unnamed[u])
+         return sgx2_isa_unnamed_fields[u].text;
+   }
    static const char *const vn[] = {"the first value", "the second value",
                                     "the third value", "the fourth value"};
    for (unsigned k = 0; k < 4; k++) {

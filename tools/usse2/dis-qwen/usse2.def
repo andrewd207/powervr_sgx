@@ -278,6 +278,13 @@ ld h27-31=0x1d mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c dst:reg
 #   selb   l21: srcb's lane 0 reads the pair's lane 1; its lane 1 unchanged.
 #   h3 negates the addend, h4 is its abs, h5 negates the product, h6 is srcb's
 #   abs and h18 srca's.
+#   mask h7-8 is the destination pair's write mask, one bit per lane: h7 writes
+#   lane 0, h8 lane 1, the same pair-local mask the dot products use.
+#   srca_vec h21, srcb_vec h12 and addend_vec h15 each say their source is a
+#   vec4 rather than a broadcast scalar -- a broadcast needs no second lane of
+#   the pair, so the flag is clear. h21 is srca's and sits in the h19-26 group.
+#   addend_lane h13 picks which register of the pair the addend's broadcast
+#   value comes from, the addend's half of sela (l18) and l20.
 # Bank code 1 in l28-29 and l30-31 reads o: o0 = 5 then 3 gave the expected
 # sums (G11-G14). l19 and l20 changed neither lane in the probes and stay raw.
 bank fpdst 0 rpair
@@ -288,7 +295,7 @@ bank fpsrc 1 opair
 bank fpsrc 2 papair
 bank fpsrc0 0 rpair
 bank fpsrc0 1 papair
-fma h27-31=0x00 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c srca:reg:bank=h2,num=l12-17,table=fpsrc0:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c sela:l18:c selb:l21:c negadd:h3:c absadd:h4:c negprod:h5:c absb:h6:c absa:h18:c
+fma h27-31=0x00 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c srca:reg:bank=h2,num=l12-17,table=fpsrc0:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c sela:l18:c selb:l21:c negadd:h3:c absadd:h4:c negprod:h5:c absb:h6:c absa:h18:c mask:h7-8:p srca_vec:h21:p srcb_vec:h12:p addend_vec:h15:p addend_lane:h13:p
 # Class 0x01's operands, on hardware (usse2-isa.md, "Ops on hardware
 # (C 2026-12-14)"): the fma layout without srca, whose slot l12-17 holds the
 # sub-op. addend l0-5 with bank l28-29, srcb l6-11 with bank l30-31, dst l22-27

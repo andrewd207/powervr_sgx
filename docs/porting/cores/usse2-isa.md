@@ -468,8 +468,26 @@ So the addend's number is **confirmed** at l1-5 of either word, and the two prod
 operands are **confirmed** at l7-11 and l13-17 -- but the pair trades those two slots
 between its words, so the two words do not read them the same way. Only the number was
 ever varied, never a bank, so these are plain fields and not registers; which bank they
-name is **open**. The sweep reached N = 18, so bit 4 of the number is covered and bit 5
-and above are not: whether the field is wider than five bits is **unknown**.
+name is **open**.
+
+**How wide the number is** (oracle, 2026-12-13). Re-swept over 64 declared attributes
+(`qfma/wide64.glsl`) with the addend's number run through 3, 4, 5 ... 31 with both
+parities present: fieldmap prints `N[0..4] at l1-l5`, no `warn:` and no confounder, so
+the number is **confirmed** as five bits. The compiler stops accepting attributes at 32,
+so N = 32 and above do not compile and bit 5 cannot be tested; whether the field is
+wider than five bits stays **unknown**, and l6 is 0 in every word sampled.
+
+**The sources' bank bits are not pinned either** (oracle, 2026-12-13). The hypothesis
+that l0, l6, l12 and l18 are per-source bank or extension bits was tested by holding the
+number fixed and varying only the source TYPE with `-s K:S:TYPE:NUM`. Of the types the
+rewrite accepts, only four compile at all -- 0 temporary, 3 constant, 5 immediate and
+0xf input; 0xa, 0xb and 0x10 fail and 9 produces an unrelated program. The sweep is
+confounded, because libusc re-resolves a source once its type changes and moves the
+number field with it: the addend's number stays 2 for input and constant but reads 0 for
+temporary and 6 for immediate, and the immediate type changes the word's class outright.
+Four of the six runs print a `warn:` and the other two carry confounders, so no bank bit
+is confirmed and none is even probable. The constant type does move l0 in word 0 and l1
+in word 1 against the input type, two values each, which is the only lead here. **open**.
 
 The trade is not the same in every shape. Where the fma's result is a temporary
 (`vec4 u = a0 * a1 + a2; gl_Position = u * k;`) both words read source 0 at l13-17 and
@@ -477,12 +495,19 @@ source 1 at l7-11, the way word 0 does above; the trade appears only in the shap
 destination is an output. **probable**, two shapes only.
 
 **The destination register number is still not pinned.** The destination temporary is
-readable -- it is the UniFlex instruction's own word 1 -- but no shader family moved it
-on its own. Every shape tried that puts the fma's result in a temporary also changes what
-the fma reads or how many words the program has, and fieldmap warns on a length change.
-Two fmas in one program (`u = a0*a1+a2; v = a3*a4+a5; gl_Position = u+v`) do land in
-different temporaries, 1 and 3, but their operands differ too, so nothing separates the
-two. **not settled**, as before.
+readable -- it is the UniFlex instruction's own word 1, which steps 0, 1, 2, 3 through a
+program's instructions -- but no shader family moved it on its own. Every shape tried
+that puts the fma's result in a temporary also changes what the fma reads or how many
+words the program has, and fieldmap warns on a length change. Two fmas in one program
+(`u = a0*a1+a2; v = a3*a4+a5; gl_Position = u+v`) do land in different temporaries, 1
+and 3, but their operands differ too, so nothing separates the two. **not settled**, as
+before.
+
+The harness cannot step it either. `-x OFF:MASK` XORs a word of the libusc **parameter**
+block, and usse2c applies it after `uniflex_pass(insts)` has already run, so it reaches
+the device-info and limits words and never the UniFlex program where the destination
+temp lives; `-s` writes sources only and `-u` rewrites opcodes only. There is no option
+that touches a UniFlex destination, so this stays **open** until the harness grows one.
 
 Bits that move only inside a family and were not chased: l23, l22, l14, l12, h0, h1.
 
@@ -498,8 +523,11 @@ that start before the "main" line; only their 0/1 reading is used.
 The register-number sweep's own manifests are in the compiler workspace
 `usse2/lab/qfma/`: `man5_add_w0/w1`, `man5_m0_w0/w1`, `man5_m1_w0/w1`, over the outputs
 `sw5/addN.txt`, `sw5/m0_N.txt`, `sw5/m1_N.txt` (N = 3..18), one shader per value with a
-single UniFlex source rewritten. The shader sources are `qfma/src32.glsl` (the swept
-shader), `qfma/dst.glsl`, `qfma/e.glsl` and `qfma/f2.glsl` (the destination attempts).
+single UniFlex source rewritten. The width re-run is `manw31.txt` over `w31/wN.txt`
+(N = 3..31, 64 attributes). The type sweep that found no bank bit is `manty_{add,m0,m1}_w0/w1`
+over `ty2/{add,m0,m1}_tTYPE.txt`. The shader sources are `qfma/src32.glsl` (the swept
+shader), `qfma/wide64.glsl` (64 attributes), `qfma/dst.glsl`, `qfma/e.glsl` and
+`qfma/f2.glsl` (the destination attempts).
 
 ### 0x07: vector moves (oracle, 2026-12-13, re-measured 2026-12-13)
 

@@ -13,7 +13,10 @@
 use std::fmt;
 
 /// Which 32-bit half of a USSE2 word a bit belongs to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// The derive order puts the low half first, so a list of ranges sorts with
+/// the low half's runs ahead of the high half's.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Half {
     /// The low half, stored first in the listing; its bits are `l0`..`l31`.
     Low,
@@ -56,7 +59,11 @@ impl Half {
 /// A single bit is written with one number (`h3`); a run of two or more with
 /// `lo-hi`. The value read from a range takes `lo` as its least significant
 /// bit.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// The derive order gives ranges a total order: half first, then the low bit,
+/// then the high bit, which is the order the stats reports sort their groups
+/// by when two carry the same number of words.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Range {
     /// Which half the run is in.
     pub half: Half,

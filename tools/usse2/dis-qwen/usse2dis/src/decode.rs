@@ -9,7 +9,9 @@
 //! of unknown words is reported once, when the next word that does decode
 //! turns up; that is the resync.
 
-use crate::bits::{runs_of, Range, Word};
+use std::collections::BTreeMap;
+
+use crate::bits::{self, runs_of, Range, Word};
 use crate::defs::{Def, Field, Status, Table};
 
 /// One word of the input: the index it was listed at, and the word itself.
@@ -301,6 +303,211 @@ pub fn disassemble(table: &Table, entries: &[Entry]) -> Vec<Line> {
     lines
 }
 
+/// How many words carry one raw bit group, and which values they hold.
+///
+/// One group is one raw run: a bit range of a word no definition covers, plus
+/// the value that range holds. The same range in different words is one
+/// group, counted once per word and sorted by the values it has held.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RawGroup {
+    /// The bit range the words carry.
+    pub range: Range,
+    /// How many words carried this range.
+    pub words: usize,
+    /// The values seen, each with how many words held it, most first.
+    pub values: Vec<RawValue>,
+    /// How many distinct values this range took across all its words.
+    pub distinct: usize,
+}
+
+/// One value of a raw group, with how many words held it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RawValue {
+    /// The value the range held.
+    pub value: u32,
+    /// How many words held this value.
+    pub words: usize,
+}
+
+/// How many top-level groups the raw report lists.
+pub const TOP_GROUPS: usize = 8;
+
+/// How many example values each top group shows.
+pub const EXAMPLE_VALUES: usize = 4;
+
+/// The most common raw bit groups of one slice of a disassembly.
+///
+/// A slice is every word sharing one key: one instruction class (h27-31) or
+/// one decoded mnemonic. `.word` words have no mnemonic, so they are counted
+/// by class instead, which is why the two reports differ only in their key.
+///
+/// Memory is bounded by the number of distinct keys times the number of
+/// distinct (range, value) pairs seen under one key: a word contributes one
+/// entry per raw run it carries, never the whole program at once.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct RawReport {
+    /// One entry per key, in rising key order.
+    pub slices: Vec<RawSlice>,
+}
+
+/// The raw groups of one class or mnemonic, the top ones first.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RawSlice {
+    /// What the words share: a class number or a mnemonic.
+    pub key: RawKey,
+    /// How many words fell in this slice.
+    pub words: usize,
+    /// How many distinct bit groups the words carried.
+    pub groups: usize,
+    /// The most common groups, at most [`TOP_GROUPS`] of them.
+    pub top: Vec<RawGroup>,
+}
+
+/// What a slice's words share: an instruction class, or a mnemonic.
+///
+/// The derive order puts a class before any mnemonic, so the report lists the
+/// classes the `.word` words fell in ahead of the decoded ones.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum RawKey {
+    /// An instruction class, h27-31.
+    Class(u8),
+    /// A decoded mnemonic.
+    Mnemonic(String),
+}
+
+impl RawKey {
+    /// How the key prints in the report's heading.
+    pub fn label(&self) -> String {
+        match self {
+            // The class prints as h27-31, the bits it is read from.
+            RawKey::Class(class) => format!("class 0x{class:02x} (h27-31)"),
+            RawKey::Mnemonic(name) => format!("mnemonic {name}"),
+        }
+    }
+}
+
+/// Which key a slice is cut by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GroupBy {
+    /// Cut by instruction class, h27-31.
+    Class,
+    /// Cut by decoded mnemonic; `.word` words fall back to their class.
+    Mnemonic,
+}
+
+impl GroupBy {
+    /// The key one word falls under.
+    ///
+    /// A word no definition matched has no mnemonic, so it keeps its class;
+    /// that is the only case where the two groupings agree.
+    fn key_of(&self, line: &Line) -> Option<RawKey> {
+        match line {
+            Line::Instruction(entry, decoded) => match self {
+                GroupBy::Class => Some(RawKey::Class(entry.word.class())),
+                GroupBy::Mnemonic => {
+                    Some(RawKey::Mnemonic(decoded.mnemonic.clone()))
+                }
+            },
+            // A .word has no form to take a mnemonic from.
+            Line::Unknown(entry) => Some(RawKey::Class(entry.word.class())),
+            // The resync lines summarise a run, not a word, and carry no
+            // bits of their own to count.
+            Line::Resync { .. } | Line::ResyncEnd { .. } => None,
+        }
+    }
+}
+
+/// Tally one word's raw runs into an accumulator.
+///
+/// The accumulator is a map from key to (range, value) to words; it is kept
+/// whole while the walk runs and turned into the report afterwards, so a big
+/// input costs one pass and no copy of the words.
+#[derive(Default)]
+struct RawTally {
+    /// Words per key, in rising key order.
+    words: BTreeMap<RawKey, usize>,
+    /// Words per key per group, in key then range order.
+    groups: BTreeMap<RawKey, BTreeMap<Range, BTreeMap<u32, usize>>>,
+}
+
+impl RawTally {
+    /// Add one word's raw runs.
+    fn add(&mut self, key: RawKey, raw: &[RawRun]) {
+        *self.words.entry(key.clone()).or_insert(0) += 1;
+        let per_key = self.groups.entry(key).or_default();
+        // One word carries each range at most once, so one word never counts
+        // twice into a group.
+        for run in raw {
+            *per_key
+                .entry(run.range)
+                .or_default()
+                .entry(run.value)
+                .or_insert(0) += 1;
+        }
+    }
+}
+
+/// Build the report from a finished tally.
+///
+/// Each slice keeps every group it saw for its `groups` count but prints only
+/// the [`TOP_GROUPS`] most common, ties broken by the range so the order does
+/// not depend on the map's walk order.
+fn report_from(tally: RawTally) -> RawReport {
+    let mut slices = Vec::new();
+    for (key, count) in tally.words {
+        let per_key = tally.groups.get(&key);
+        let mut groups: Vec<RawGroup> = Vec::new();
+        // Every group the words carried, however rare.
+        let distinct = per_key.map(|g| g.len()).unwrap_or(0);
+        if let Some(per_key) = per_key {
+            for (range, values) in per_key {
+                let mut value_counts: Vec<RawValue> = values
+                    .iter()
+                    .map(|(value, words)| RawValue {
+                        value: *value,
+                        words: *words,
+                    })
+                    .collect();
+                // Most-held first, then the value itself, so the order is
+                // the same for two runs that read the same input twice.
+                value_counts.sort_by(|a, b| {
+                    b.words.cmp(&a.words).then(a.value.cmp(&b.value))
+                });
+                let words: usize = value_counts.iter().map(|v| v.words).sum();
+                groups.push(RawGroup {
+                    range: *range,
+                    words,
+                    distinct: value_counts.len(),
+                    values: value_counts,
+                });
+            }
+        }
+        // The most common groups first; an equal count falls back to the
+        // range's own order, which is rising bit order.
+        groups.sort_by(|a, b| {
+            b.words.cmp(&a.words).then(a.range.cmp(&b.range))
+        });
+        let top: Vec<RawGroup> = groups
+            .into_iter()
+            .take(TOP_GROUPS)
+            .map(|group| RawGroup {
+                // Only the first few values are worth printing.
+                values: group.values.into_iter().take(EXAMPLE_VALUES).collect(),
+                distinct: group.distinct,
+                words: group.words,
+                range: group.range,
+            })
+            .collect();
+        slices.push(RawSlice {
+            key,
+            words: count,
+            groups: distinct,
+            top,
+        });
+    }
+    RawReport { slices }
+}
+
 /// Counts over a whole disassembly, for `--stats`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Stats {
@@ -356,6 +563,40 @@ pub fn stats(lines: &[Line]) -> Stats {
         stats.record(line);
     }
     stats
+}
+
+/// Count the raw bit groups of a whole disassembly.
+///
+/// One pass over the lines, one accumulator: the words are never held, only
+/// the running counts of each (key, range, value) they carried.
+pub fn raw_report(lines: &[Line], by: GroupBy) -> RawReport {
+    let mut tally = RawTally::default();
+    for line in lines {
+        // The resync lines carry no words, so they drop out here.
+        let Some(key) = by.key_of(line) else {
+            continue;
+        };
+        match line {
+            // A decoded word carries whatever the form left uncovered.
+            Line::Instruction(_, decoded) => tally.add(key, &decoded.raw),
+            // A .word is nothing but its own bits, so all of it is one group.
+            Line::Unknown(entry) => tally.add(
+                key,
+                &[
+                    RawRun {
+                        range: Range::new(bits::Half::Low, 0, 31),
+                        value: entry.word.low,
+                    },
+                    RawRun {
+                        range: Range::new(bits::Half::High, 0, 31),
+                        value: entry.word.high,
+                    },
+                ],
+            ),
+            Line::Resync { .. } | Line::ResyncEnd { .. } => {}
+        }
+    }
+    report_from(tally)
 }
 
 #[cfg(test)]
@@ -558,5 +799,163 @@ br h27-31=0x1f h20-22=0 h6-8=1 target:l0-19:addr:c pred:h24-26:pred:c
         assert_eq!(s.full, 0);
         assert_eq!(s.runs, 1);
         assert_eq!(s.longest_run, 2);
+    }
+
+    /// The slice whose words carry the key, for the report tests.
+    fn slice_of<'a>(report: &'a RawReport, key: RawKey) -> &'a RawSlice {
+        report
+            .slices
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap_or_else(|| panic!("no slice for {key:?} in {report:?}"))
+    }
+
+    /// The group of one range, for the tests that look at one group only.
+    fn group_of<'a>(slice: &'a RawSlice, range: &str) -> &'a RawGroup {
+        let want = Range::parse(range).unwrap();
+        slice
+            .top
+            .iter()
+            .find(|g| g.range == want)
+            .unwrap_or_else(|| panic!("no group {range} in {slice:?}"))
+    }
+
+    #[test]
+    fn raw_groups_count_words_and_values() {
+        // Two nops: they share every raw run, but l0-31 differs between them.
+        let table = table();
+        let entries = vec![
+            entry("0", "00000000", "f8000140"),
+            entry("1", "000000ff", "f8000140"),
+        ];
+        let report = raw_report(&disassemble(&table, &entries), GroupBy::Class);
+        let slice = slice_of(&report, RawKey::Class(0x1f));
+        assert_eq!(slice.words, 2);
+        // h0-5 is raw in both and reads 0 in both, so it is one group with
+        // one value over two words.
+        let shared = group_of(slice, "h0-5");
+        assert_eq!(shared.words, 2);
+        assert_eq!(shared.distinct, 1);
+        assert_eq!(shared.values.len(), 1);
+        assert_eq!(shared.values[0].value, 0);
+        assert_eq!(shared.values[0].words, 2);
+        // l0-31 is raw in both but holds two different values.
+        let varied = group_of(slice, "l0-31");
+        assert_eq!(varied.words, 2);
+        assert_eq!(varied.distinct, 2);
+        // The most-held value comes first.
+        assert_eq!(varied.values[0].words, 1);
+    }
+
+    #[test]
+    fn raw_groups_sort_by_how_many_words_carry_them() {
+        // Three words in class 0x1f: two nops and a br. h0-5 is raw in all
+        // three, h23-26 only in the two nops, so h0-5 must come first.
+        let table = table();
+        let entries = vec![
+            entry("0", "00000000", "f8000140"),
+            entry("1", "00000000", "f8000140"),
+            entry("2", "00000006", "f9000040"),
+        ];
+        let report = raw_report(&disassemble(&table, &entries), GroupBy::Class);
+        let slice = slice_of(&report, RawKey::Class(0x1f));
+        assert_eq!(slice.top[0].range, Range::parse("h0-5").unwrap());
+        assert_eq!(slice.top[0].words, 3);
+        // Ties keep the rising-bit order, so l0-31 comes before h9-10.
+        assert_eq!(slice.top[1].range, Range::parse("l0-31").unwrap());
+        assert_eq!(slice.top[1].words, 2);
+    }
+
+    #[test]
+    fn the_report_lists_at_most_the_top_groups() {
+        // The test table's plain nop leaves five raw runs; ask for fewer and
+        // the rarest must drop out.
+        let table = table();
+        let entries = vec![entry("0", "00000000", "f8000140")];
+        let report = raw_report(&disassemble(&table, &entries), GroupBy::Class);
+        let slice = slice_of(&report, RawKey::Class(0x1f));
+        // Every group is counted...
+        assert_eq!(slice.groups, 5);
+        // ...but only the top ones are kept, and their values are trimmed.
+        assert_eq!(slice.top.len(), TOP_GROUPS.min(slice.groups));
+        assert!(slice.top[0].values.len() <= EXAMPLE_VALUES);
+    }
+
+    #[test]
+    fn a_word_with_no_form_is_its_own_two_groups() {
+        // A .word has no mnemonic, so it keeps its class and every bit of it
+        // is raw: one group per half.
+        let table = table();
+        let entries = vec![entry("0", "12345678", "10803001")];
+        let report = raw_report(&disassemble(&table, &entries), GroupBy::Class);
+        let slice = slice_of(&report, RawKey::Class(0x02));
+        assert_eq!(slice.words, 1);
+        assert_eq!(slice.groups, 2);
+        assert_eq!(group_of(slice, "l0-31").values[0].value, 0x1234_5678);
+        assert_eq!(group_of(slice, "h0-31").values[0].value, 0x1080_3001);
+    }
+
+    #[test]
+    fn by_mnemonic_cuts_the_same_words_differently() {
+        // A nop and a br share a class; cut by mnemonic they are two slices,
+        // cut by class one.
+        let table = table();
+        let entries = vec![
+            entry("0", "00000000", "f8000140"),
+            entry("1", "00000006", "f9000040"),
+        ];
+        let lines = disassemble(&table, &entries);
+        let by_class = raw_report(&lines, GroupBy::Class);
+        assert_eq!(by_class.slices.len(), 1);
+        let by_mnemonic = raw_report(&lines, GroupBy::Mnemonic);
+        assert_eq!(by_mnemonic.slices.len(), 2);
+        let nop = slice_of(&by_mnemonic, RawKey::Mnemonic("nop".to_string()));
+        let br = slice_of(&by_mnemonic, RawKey::Mnemonic("br".to_string()));
+        assert_eq!(nop.words, 1);
+        assert_eq!(br.words, 1);
+        // The two forms cover different bits, so each keeps its own groups:
+        // the nop's whole low word is raw, the branch's is only l20-31.
+        assert!(nop.top.iter().any(|g| g.range == Range::parse("l0-31").unwrap()));
+        assert!(
+            br.top.iter().any(|g| g.range == Range::parse("l20-31").unwrap()),
+            "{:?}",
+            br.top
+        );
+    }
+
+    #[test]
+    fn a_by_mnemonic_word_with_no_form_keeps_its_class() {
+        // .word has no mnemonic to group by, so both cuts agree on it.
+        let table = table();
+        let entries = vec![
+            entry("0", "12345678", "10803001"),
+            entry("1", "00000000", "f8000140"),
+        ];
+        let lines = disassemble(&table, &entries);
+        let by_mnemonic = raw_report(&lines, GroupBy::Mnemonic);
+        let unknown = slice_of(&by_mnemonic, RawKey::Class(0x02));
+        assert_eq!(unknown.words, 1);
+        assert_eq!(
+            slice_of(&by_mnemonic, RawKey::Mnemonic("nop".to_string())).words,
+            1
+        );
+    }
+
+    #[test]
+    fn the_resync_lines_add_no_groups() {
+        // The summary lines describe a run, not a word, so they must not
+        // count as words of their own.
+        let table = table();
+        let entries = vec![
+            entry("0", "a0000200", "50803001"),
+            entry("1", "b000480a", "a8820886"),
+            entry("2", "00000000", "f8000140"),
+        ];
+        let lines = disassemble(&table, &entries);
+        // Two unknowns, a resync, then the nop: four lines, three words.
+        assert_eq!(lines.len(), 4);
+        let report = raw_report(&lines, GroupBy::Class);
+        let words: usize = report.slices.iter().map(|s| s.words).sum();
+        assert_eq!(words, 3);
     }
 }

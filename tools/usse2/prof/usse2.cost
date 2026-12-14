@@ -1,0 +1,32 @@
+# usse2.cost -- what one instruction word costs, in cycles.
+#
+# One line per entry:
+#
+#   MNEMONIC_OR_CLASS CYCLES # note
+#
+# A key is a mnemonic from usse2.def, or a whole class written 'class 0xNN'.
+# The first line naming a key wins, so a form may be priced differently from
+# the class it sits in. A word no line names costs the default, 1.
+#
+# EVERY NUMBER BELOW IS A GUESS. The hardware's timing is not in this
+# repository and none of these values was measured. They are the flat
+# 'one word, one cycle' estimate; raise the dearer forms (a texture read, a
+# transcendental) when you have a reason to.
+
+# The default, for a word no line names.
+default 1 # guess: one word, one cycle
+
+# The classes the corpus holds, each priced as a single word.
+class 0x01 1 # guess
+class 0x02 1 # guess
+class 0x03 1 # guess: a dot product
+class 0x06 1 # guess: a scalar function
+class 0x07 1 # guess
+class 0x08 1 # guess: the colour pack
+class 0x09 1 # guess: a test
+class 0x0a 1 # guess: an ALU word
+class 0x0f 1 # guess: a test mask
+class 0x1c 1 # guess: a texture read -- raise this
+class 0x1d 1 # guess: a load
+class 0x1e 1 # guess: a store
+class 0x1f 1 # guess: nop, branch, limm

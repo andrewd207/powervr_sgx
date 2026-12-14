@@ -815,6 +815,23 @@ afterwards by the rounding lab below: **no bit does**, because sub-op 2 is one o
 
 #### The rounding family: sub-op 2 is one op, and the compiler builds the rest (C 2026-12-14)
 
+**On hardware (C 2026-12-14): sub-op 2 computes fract, and floor is built from it.** Probes on
+the tablet ran the compiler's two sub-op-2 words over r0 = 2.75, with the destination set to
+o0 (bank h0-1 = 1, pair l22-27 = 0: the compiler's words have pair 60 there):
+
+- the word from the `fract` program, `00042000 08a44f81`: o0 = 0.75 (0x3f400000) on 4096/4096
+  pixels;
+- the word from the `floor` program, `00002000 08824f81`: also 0.75, on about 1000 of 4096
+  pixels, with r1 unset and then also with r1 = 2.75. The rest vary per pixel, so one of its
+  sources (the fields where it differs from the fract word: l18, h17, h18, h21) reads
+  per-pixel data. Which one is open.
+
+So the op is fract, in both programs, and the compiler builds `floor(x)` as `x - fract(x)`
+with the class-0x01 word after it (negprod set), and `ceil(x)` as `-floor(-x)`. The
+fieldmap results below (no selector bit) agree. The disassembler's `ffract` name stands.
+**confirmed** for the fract word (two runs with different sentinels, uniform), **probable** for
+the floor program's word.
+
 **Correction (C 2026-12-14): ceil is built from floor, not encoded the same.** The whole
 programs differ. In `lab/round/obo/` (`floor(a0) * a1 * a2` against `ceil(a0) * a1 * a2`),
 `ceil` adds a multiply before the shared rounding word that negates the input

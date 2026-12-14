@@ -84,17 +84,17 @@
 #  39  frsq   (vrsq: h9-10 = 1)
 #  40  flog2  (vlog2: h9-10 = 2)
 #  41  fexp2  (vexp2: h9-10 = 3)
-#  42  fdp2   (fdp2: l14 = 1, l15 = 0)
-#  43  fdp    (fdp3: l14 = 0, l15 = 0)
-#  44  fdp4   (fdp4: l15 = 1)
+#  42  fdp3   (the fragment dot(u.xy, v.xy): three lanes, sel2 = 4 reads zero, B order 15)
+#  43  fdp3   (the fragment dot(u.xyz, v.xyz))
+#  44  fdp4   (the fragment dot(u, v); h20-22 = 1 is the four-lane width)
 
 38 80000003 30800001 => 38  80000003 30800001  frcp opair0~, mask=3, papair0, srclane=0, raw[l2-6]=0x0, raw[l13-20]=0x0, raw[l27-29]=0x0, raw[h2]=0x0, raw[h4-8]=0x0, raw[h11-26]=0x1000
 39 80000003 30800201 => 39  80000003 30800201  frsq opair0~, mask=3, papair0, srclane=0, raw[l2-6]=0x0, raw[l13-20]=0x0, raw[l27-29]=0x0, raw[h2]=0x0, raw[h4-8]=0x0, raw[h11-26]=0x1000
 40 80000003 30800401 => 40  80000003 30800401  flog2 opair0~, mask=3, papair0, srclane=0, raw[l2-6]=0x0, raw[l13-20]=0x0, raw[l27-29]=0x0, raw[h2]=0x0, raw[h4-8]=0x0, raw[h11-26]=0x1000
 41 80000003 30800601 => 41  80000003 30800601  fexp2 opair0~, mask=3, papair0, srclane=0, raw[l2-6]=0x0, raw[l13-20]=0x0, raw[l27-29]=0x0, raw[h2]=0x0, raw[h4-8]=0x0, raw[h11-26]=0x1000
-42 813d4445 18818102 => 42  813d4445 18818102  fdp2 raw[l0-13]=0x445, raw[l16-31]=0x813d, raw[h0-26]=0x818102
-43 81112206 18818102 => 43  81112206 18818102  fdp raw[l0-31]=0x81112206, raw[h0-26]=0x818102
-44 8151a207 18918082 => 44  8151a207 18918082  fdp4 raw[l0-14]=0x2207, raw[l16-31]=0x8151, raw[h0-26]=0x918082
+42 813d4445 18818102 => 42  813d4445 18818102  fdp3 papair4, wm=2, papair5, sel0=1, sel1=2, sel2=4, sel3=2, ib=0, bsw=15, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
+43 81112206 18818102 => 43  81112206 18818102  fdp3 papair4, wm=2, papair6, sel0=0, sel1=1, sel2=2, sel3=2, ib=0, bsw=4, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
+44 8151a207 18918082 => 44  8151a207 18918082  fdp4 papair5, wm=1, papair7, sel0=0, sel1=1, sel2=2, sel3=3, ib=0, bsw=4, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
 
 # The class 0x01 sub-ops the 2026-12-14 census of the lab outputs settled, one
 # word per new form. Every word is a real compiled word from the opmap outputs
@@ -173,14 +173,14 @@
 #  96  gl_FragColor = p.xyzx            (lane 3 repeats lane 0's component)
 #  97  gl_FragColor.w = v.w, broadcast  (mask 8, h16 set)
 
-90 a01d8002 40800c3e => 90  a01d8002 40800c3e  pck sel0=0, sel1=1, sel2=2, sel3=3, mask=15, broadcast=0, raw[l1-6]=0x1, raw[l8-13]=0x0, raw[l18]=0x1, raw[l21-31]=0x500, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
-91 a01c8002 40800c3e => 91  a01c8002 40800c3e  pck sel0=0, sel1=0, sel2=2, sel3=3, mask=15, broadcast=0, raw[l1-6]=0x1, raw[l8-13]=0x0, raw[l18]=0x1, raw[l21-31]=0x500, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
-92 a01d8002 40800c06 => 92  a01d8002 40800c06  pck sel0=0, sel1=1, sel2=2, sel3=3, mask=1, broadcast=0, raw[l1-6]=0x1, raw[l8-13]=0x0, raw[l18]=0x1, raw[l21-31]=0x500, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
-93 a0040000 40810c06 => 93  a0040000 40810c06  pck sel0=0, sel1=0, sel2=0, sel3=0, mask=1, broadcast=1, raw[l1-6]=0x0, raw[l8-13]=0x0, raw[l18]=0x1, raw[l21-31]=0x500, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
-94 a01d8082 40800c3e => 94  a01d8082 40800c3e  pck sel0=2, sel1=1, sel2=2, sel3=3, mask=15, broadcast=0, raw[l1-6]=0x1, raw[l8-13]=0x0, raw[l18]=0x1, raw[l21-31]=0x500, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
-95 a0158002 40800c3e => 95  a0158002 40800c3e  pck sel0=0, sel1=1, sel2=2, sel3=2, mask=15, broadcast=0, raw[l1-6]=0x1, raw[l8-13]=0x0, raw[l18]=0x1, raw[l21-31]=0x500, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
-96 a0058002 40800c3e => 96  a0058002 40800c3e  pck sel0=0, sel1=1, sel2=2, sel3=0, mask=15, broadcast=0, raw[l1-6]=0x1, raw[l8-13]=0x0, raw[l18]=0x1, raw[l21-31]=0x500, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
-97 a00c0100 40810c22 => 97  a00c0100 40810c22  pck sel0=0, sel1=0, sel2=0, sel3=1, mask=8, broadcast=1, raw[l1-6]=0x0, raw[l8-13]=0x1, raw[l18]=0x1, raw[l21-31]=0x500, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
+90 a01d8002 40800c3e => 90  a01d8002 40800c3e  pck papair0~, papair1~, sel0=0, sel1=1, sel2=2, sel3=3, mask=15, broadcast=0, raw[l18]=0x1, raw[l21-27]=0x0, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
+91 a01c8002 40800c3e => 91  a01c8002 40800c3e  pck papair0~, papair1~, sel0=0, sel1=0, sel2=2, sel3=3, mask=15, broadcast=0, raw[l18]=0x1, raw[l21-27]=0x0, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
+92 a01d8002 40800c06 => 92  a01d8002 40800c06  pck papair0~, papair1~, sel0=0, sel1=1, sel2=2, sel3=3, mask=1, broadcast=0, raw[l18]=0x1, raw[l21-27]=0x0, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
+93 a0040000 40810c06 => 93  a0040000 40810c06  pck papair0~, papair0~, sel0=0, sel1=0, sel2=0, sel3=0, mask=1, broadcast=1, raw[l18]=0x1, raw[l21-27]=0x0, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
+94 a01d8082 40800c3e => 94  a01d8082 40800c3e  pck papair0~, papair1~, sel0=2, sel1=1, sel2=2, sel3=3, mask=15, broadcast=0, raw[l18]=0x1, raw[l21-27]=0x0, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
+95 a0158002 40800c3e => 95  a0158002 40800c3e  pck papair0~, papair1~, sel0=0, sel1=1, sel2=2, sel3=2, mask=15, broadcast=0, raw[l18]=0x1, raw[l21-27]=0x0, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
+96 a0058002 40800c3e => 96  a0058002 40800c3e  pck papair0~, papair1~, sel0=0, sel1=1, sel2=2, sel3=0, mask=15, broadcast=0, raw[l18]=0x1, raw[l21-27]=0x0, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
+97 a00c0100 40810c22 => 97  a00c0100 40810c22  pck papair1~, papair0~, sel0=0, sel1=0, sel2=0, sel3=1, mask=8, broadcast=1, raw[l18]=0x1, raw[l21-27]=0x0, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
 
 # Ops on hardware (usse2-isa.md, "Ops on hardware (C 2026-12-14)"): words the
 # tablet ran, with the value each gave.
@@ -235,3 +235,36 @@ d7 a0002000 91b1fe02 => d7  a0002000 91b1fe02  sopwm pa0~, pa0~, #0~, dstfmt=0~,
 d8 a0002042 c0800602 => d8  a0002042 c0800602  dot3 raw[l0-31]=0xa0002042, raw[h0-23]=0x800602, raw[h25-26]=0x0
 d9 a0002042 c1800602 => d9  a0002042 c1800602  dot4 raw[l0-31]=0xa0002042, raw[h0-23]=0x800602, raw[h25-26]=0x0
 da a0112042 c8800806 => da  a0112042 c8800806  fpma sat=1~, raw[l0-31]=0xa0112042, raw[h0-10]=0x6, raw[h12-26]=0x800
+
+# The dot products and the move that feeds them, on hardware (usse2-isa.md,
+# "The dot products on hardware (C 2026-12-14)"). e0, e1, e4-e8 are compiled
+# words (vertex dot(a0, a1) and its kin); e2, e3 and e9-ec are probe words that
+# ran on the tablet.
+#
+#  e0  movi  i0 = pa4..pa7 (x,y pair 2, z,w pair 3)
+#  e1  movi  i1 = pa12..pa15 (l21 = 1)
+#  e2  movi  i0 = r0..r3, banks r (probe)
+#  e3  fdp4  o0 = dot(r0..r3, i0), lane 0 only (probe, 113.25 for 3, 0.5, -2, 10)
+#  e4  fdp4  both lanes of o pair 0
+#  e5  fdp3  the three-lane width (h20-22 = 0)
+#  e6  fdp3  the vertex dot(a.xy, b.xy): sel2 = 4, B order 15, dst r pair 60
+#  e7  fdp4  B order 9 (xywz)
+#  e8  fdp4  B from i1 (l28), A from pa pair 4, lane 1 only, h11 set
+#  e9  fdp4  h5 + h6 (probe: -77)
+#  ea  fdp4  h14, B's abs (probe: 107 and 17)
+#  eb  fdp4  dst r pair 3, both lanes (probe)
+#  ec  fdp4  B from i1 (probe: 100 and 113.25)
+
+e0 af998206 40c00dbc => e0  af998206 40c00dbc  movi idst=0, papair2, papair3, sel0=0, sel1=1, sel2=2, sel3=3, mask=15~, raw[l18]=0x0, raw[h6-26]=0x30036
+e1 afb9860e 40c00dbc => e1  afb9860e 40c00dbc  movi idst=1, papair6, papair7, sel0=0, sel1=1, sel2=2, sel3=3, mask=15~, raw[l18]=0x0, raw[h6-26]=0x30036
+e2 0f998002 40c00dbc => e2  0f998002 40c00dbc  movi idst=0, rpair0, rpair1, sel0=0, sel1=1, sel2=2, sel3=3, mask=15~, raw[l18]=0x0, raw[h6-26]=0x30036
+e3 0011a200 18918081 => e3  0011a200 18918081  fdp4 opair0, wm=1, rpair0, sel0=0, sel1=1, sel2=2, sel3=3, ib=0, bsw=4, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
+e4 8011a200 18918181 => e4  8011a200 18918181  fdp4 opair0, wm=3, papair0, sel0=0, sel1=1, sel2=2, sel3=3, ib=0, bsw=4, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
+e5 80112200 18818181 => e5  80112200 18818181  fdp3 opair0, wm=3, papair0, sel0=0, sel1=1, sel2=2, sel3=2, ib=0, bsw=4, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
+e6 8f3cc200 18818080 => e6  8f3cc200 18818080  fdp3 rpair60, wm=1, papair0, sel0=0, sel1=1, sel2=4, sel3=1, ib=0, bsw=15, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
+e7 8025a200 18918181 => e7  8025a200 18918181  fdp4 opair0, wm=3, papair0, sel0=0, sel1=1, sel2=2, sel3=3, ib=0, bsw=9, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
+e8 9011a204 18918901 => e8  9011a204 18918901  fdp4 opair0, wm=2, papair4, sel0=0, sel1=1, sel2=2, sel3=3, ib=1, bsw=4, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x4, raw[h15-19]=0x3, raw[h23-26]=0x1
+e9 0011a200 189180e1 => e9  0011a200 189180e1  fdp4 opair0, wm=1, rpair0, sel0=0, sel1=1, sel2=2, sel3=3, ib=0, bsw=4, absa=1, absb=0, neg=1, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
+ea 0011a200 1891c081 => ea  0011a200 1891c081  fdp4 opair0, wm=1, rpair0, sel0=0, sel1=1, sel2=2, sel3=3, ib=0, bsw=4, absa=0, absb=1, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
+eb 00d1a200 18918180 => eb  00d1a200 18918180  fdp4 rpair3, wm=3, rpair0, sel0=0, sel1=1, sel2=2, sel3=3, ib=0, bsw=4, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
+ec 1011a200 18918081 => ec  1011a200 18918081  fdp4 opair0, wm=1, rpair0, sel0=0, sel1=1, sel2=2, sel3=3, ib=1, bsw=4, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1

@@ -1,0 +1,114 @@
+# sgx2.xml: the float, vector and lowp classes (design)
+
+This is the plan for describing the remaining USSE2 classes in
+`mesa/src/sgx/isa/sgx2.xml`, so that `sgx2-disasm` prints them and
+`sgx2-asm` and the compiler can emit them. Today every class it doesn't
+describe decodes as `unknown <lo>, <hi>`.
+
+The source is [usse2-isa.md](cores/usse2-isa.md), and only that page.
+- Test words are the words the page quotes, as in `tests/sgx2/usse2.txt`
+  today.
+- The decoding tool's corpus (`tools/usse2/dis-qwen/tests/known.txt`) and
+  the lab outputs are research material. They are not inputs here.
+- If a form needs a word the page doesn't quote, the page gets it first.
+
+## Classes and order of work
+
+Each phase is one commit: its bitsets, its glue, its test lines and its
+README section.
+
+| Phase | Class | Forms | Standing on the page |
+|---|---|---|---|
+| 1 | 0x00 | `fma` | hardware: operands, banks, modifiers, lanes, write mask, vec flags |
+| 2 | 0x01 | `fmul fadd fsub ffrc fdsx fdsy fmin fmax` (sub-op l12-14) | hardware, except dFdx and dFdy |
+| 2 | 0x06 | `frcp frsq flog2 fexp2` (h9-10) | hardware |
+| 3 | 0x03 | `fdp3 fdp4` | hardware (dp4 on i0); other width codes unknown |
+| 3 | 0x08 | `movi` (to i0-i3), `pck` (float to unorm8), `vmov` | pack and movi on hardware |
+| 4 | 0x10-0x12, 0x18, 0x19 | `sop2 sop3 lrp1 sop3x sopwm fdot3 fdot4 fpma` | usse1-fit: the SGX545 layout |
+| 5 | 0x1c | texture sample | after the 0x1c decoding job lands on the page |
+
+Phase 4 copies `sgx.xml`'s SGX545 bitsets for these classes rather than
+sharing them, as `sgx2.xml` shares nothing with `sgx.xml` today. It then
+changes them where the page differs.
+
+## Operands: register pairs
+
+The float classes 0x00-0x03 and 0x06 address registers in **pairs**. A
+6-bit number names pair n, which is registers 2n and 2n+1. An operand also
+has a 1- or 2-bit bank: 0 is r, 1 is o, 2 is pa. A new operand hierarchy
+handles them, `#pdst`, `#psrc` and `#psrc0` (srca's 1-bit bank),
+alongside the existing `#dst` and `#src`.
+
+The text names the **first register of the pair**:
+- **A vector source** (vec flag set) is `r10`: both lanes, r10 and r11.
+- **A broadcast source** (vec flag clear) is `r10.x` or `r10.y`, where the
+  suffix is the lane select: one register, used for both lanes.
+- **The destination** is `r10`, or `r10.x` / `r10.y` when the write mask
+  (h7-8) writes one lane only. Mask 0 is `r10._`.
+- **The assembler refuses an odd register,** as it does for `ldr` today.
+- **Modifiers** use the existing notation: `-x`, `|x|`, `-|x|`. fma's
+  product negate (h5) has no operand of its own; it is written `-` before
+  srca, and the encoder moves it to h5. A separate `-` on srcb is refused
+  (there's no bit for it).
+
+The window note goes in the README, not the text. "Bank r, pair 5" is r10
+in the text, even where the window makes r10 the pa0 slot. The text says
+what the word encodes.
+
+So the hardware probe word `00000000 00a09181` reads:
+
+    fma o0, r0, r0, r0
+
+That is o0 = r0 * r0 + r0, on the pair: lanes r0/r1 into o0/o1.
+
+## Bits the page hasn't named
+
+Every class keeps a few bits with no known meaning: fma's h9-11, h14,
+h16-17 and h19-20, for example. The rule follows test's `h12_15=n` today:
+- **Each unnamed range is a field printed as `hA_B=n`** (or `hN=n`),
+  shown only when it differs from its **usual value**: the value every
+  word on the page has. The encoder writes the usual value when the text
+  omits it. A word with an unusual value still decodes and round-trips;
+  it doesn't fall back to `unknown`.
+- **Constants seen in every word** (fma's h23 = 1, say) are such fields
+  too, never pattern bits. We don't know that they are fixed.
+
+## Status in the text
+
+The page marks each field hardware (C), compiler-only (probable) or a
+guess.
+- **Hardware and probable fields** print under their names. Their `<doc>`
+  says which they are, and the README lists the probable ones per class.
+- **Guessed fields** take a `_guess` suffix (`end_guess` today), so a
+  listing shows at a glance what rests on a guess. When the hardware
+  settles a field, the suffix goes, and the old spelling stays accepted
+  for one phase.
+- **fma's h13** (it moves a product source's lane 1; which source is not
+  known) prints `h13` until a probe settles it.
+
+## Glue
+
+`struct sgx2_isa_src` gains the pair operand's state: `lane`
+(none/x/y for a broadcast), `neg` and `abs`. Pair numbers are derived
+from `num` in the encoder's maps, as `ldr` does now. `struct
+sgx2_isa_instr` gains `wmask`. Named constants for the
+class and sub-op codes go in `sgx2_isa.h`, following docs/NAMING.md.
+
+## Tests
+
+- **`tests/sgx2/usse2.txt`** gets a section per class. Each quoted word
+  is listed with the page's text where it gives one, plus, for each form,
+  one line per field value that isn't the default. The page's hardware
+  words are marked `; hw` in a comment, with the value the GPU computed
+  (e.g. `; hw: o0 = 12.0 for r0-r3 = 2, 3, 0.5, 5`).
+- **The existing `sgx2_isa_test.c` and `sgx2_tools_test.py`** run the
+  round trip.
+- **New:** no word of a described class in the list may decode as
+  `unknown`.
+
+## Not in scope
+
+- **The SGX545 file `sgx.xml`:** unchanged.
+- **Scheduling, co-issue and timing:** the page has none of it yet.
+- **The compiler's use of these forms:** that is the draw-path work after
+  this.

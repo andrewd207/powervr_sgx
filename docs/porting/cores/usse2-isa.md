@@ -297,7 +297,7 @@ SGX545.
 
 ## The float classes
 
-### 0x00-0x01: the float multiply-add family (oracle, 2026-12-13, revised 2026-12-13)
+### 0x00-0x01: the float multiply-add family (oracle, 2026-12-13, revised 2026-12-13, sources swept 2026-12-13)
 
 The compiler's float multiply-add family — `a*b+c` (fma), `a+b` (add), `a*b` (mul) — is
 re-encoded in USSE2 and does not decode with the SGX545 tables. Each of the three
@@ -446,6 +446,44 @@ which rules out the earlier "word 1 l30-31". **probable**: l31 is 0 in every sam
 word, and no fieldmap goes past a 0 label bit, so whether a 4-bit source number's other
 bits are l28, l29 and l31 is unknown.
 
+*Superseded in part by the sweep below, 2026-12-13: those manifests compared two
+different shaders, so more than one thing moved at once. The l28/l30 reading is kept
+only for the shapes it was measured on.*
+
+**The register numbers, swept one source at a time** (oracle, 2026-12-13). The shader
+stayed fixed -- `gl_Position = a0 * a1 + a2` over 24 attributes -- and a single UniFlex
+source was rewritten before libusc saw it (`usse2c -s K:S:TYPE:NUM`), one run per value,
+so only that source's register number changed. The addend is the ADD's source 1; the two
+product operands are the MUL's sources 0 and 1. Each sweep ran N = 3..18, clear of the
+operands the shader keeps, and every run printed no `warn:` and no confounder. fieldmap's
+own lines, each the only field that run found:
+
+| what moved | word 0 | word 1 |
+|---|---|---|
+| the addend's number | `add[0..4] at l1-l5` | `add[0..4] at l1-l5` |
+| the MUL's source 0 | `m0[0..4] at l13-l17` | `m0[0..4] at l7-l11` |
+| the MUL's source 1 | `m1[0..4] at l7-l11` | `m1[0..4] at l13-l17` |
+
+So the addend's number is **confirmed** at l1-5 of either word, and the two product
+operands are **confirmed** at l7-11 and l13-17 -- but the pair trades those two slots
+between its words, so the two words do not read them the same way. Only the number was
+ever varied, never a bank, so these are plain fields and not registers; which bank they
+name is **open**. The sweep reached N = 18, so bit 4 of the number is covered and bit 5
+and above are not: whether the field is wider than five bits is **unknown**.
+
+The trade is not the same in every shape. Where the fma's result is a temporary
+(`vec4 u = a0 * a1 + a2; gl_Position = u * k;`) both words read source 0 at l13-17 and
+source 1 at l7-11, the way word 0 does above; the trade appears only in the shape whose
+destination is an output. **probable**, two shapes only.
+
+**The destination register number is still not pinned.** The destination temporary is
+readable -- it is the UniFlex instruction's own word 1 -- but no shader family moved it
+on its own. Every shape tried that puts the fma's result in a temporary also changes what
+the fma reads or how many words the program has, and fieldmap warns on a length change.
+Two fmas in one program (`u = a0*a1+a2; v = a3*a4+a5; gl_Position = u+v`) do land in
+different temporaries, 1 and 3, but their operands differ too, so nothing separates the
+two. **not settled**, as before.
+
 Bits that move only inside a family and were not chased: l23, l22, l14, l12, h0, h1.
 
 Manifests (compiler workspace `usse2/lab/fmaW/man`: the `gen.py` `vfma_*` shaders compiled
@@ -456,6 +494,12 @@ l30), `fmaW-src1` (l28, l30), `fmaW-load` (l28, l30), `fmaW-shot` (h3, over 5 va
 other encodings of the addend); every one with no `warn:`. (`fmaW-mult2` warns and was
 dropped.) `fmad3-neg0` and `fmad3-abs0` as 4-value repeats print stray bits from runs
 that start before the "main" line; only their 0/1 reading is used.
+
+The register-number sweep's own manifests are in the compiler workspace
+`usse2/lab/qfma/`: `man5_add_w0/w1`, `man5_m0_w0/w1`, `man5_m1_w0/w1`, over the outputs
+`sw5/addN.txt`, `sw5/m0_N.txt`, `sw5/m1_N.txt` (N = 3..18), one shader per value with a
+single UniFlex source rewritten. The shader sources are `qfma/src32.glsl` (the swept
+shader), `qfma/dst.glsl`, `qfma/e.glsl` and `qfma/f2.glsl` (the destination attempts).
 
 ### 0x07: vector moves (oracle, 2026-12-13, re-measured 2026-12-13)
 

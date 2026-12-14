@@ -42,7 +42,7 @@
 #  27  ld.l.d pa2, sa0, sa10 [moe rpt=2]   (u1 vst_tmp)
 #  28  ld.a.q r0, sa0, c0 [rpt=2]          (k_mem vk_odd; size 3)
 #  29  the class 0x07 move, gl_Position = p
-#  30  the class 0x00 fma word
+#  30  the class 0x00 fma word (addend 2, product operands 1 and 0)
 
 0 00000000 f8040140 => 0  00000000 f8040140  nop end=1, nosched=0~, raw[l0-31]=0x0, raw[h0-5]=0x0, raw[h9-10]=0x0, raw[h12-17]=0x0, raw[h19]=0x0, raw[h23-26]=0x0
 1 00000000 f8000940 => 1  00000000 f8000940  nop end=0, nosched=1~, raw[l0-31]=0x0, raw[h0-5]=0x0, raw[h9-10]=0x0, raw[h12-17]=0x0, raw[h19]=0x0, raw[h23-26]=0x0
@@ -74,4 +74,4 @@
 27 e0400500 e8a51484 => 27  e0400500 e8a51484  ld mode=1~, size=0, rpt=1~, drc=0~, moe=1, pa2~, sa0~, src1=10~, data=0~, raw[l28-31]=0xe, raw[h1]=0x0, raw[h3]=0x0, raw[h6]=0x0, raw[h8-9]=0x0, raw[h16-17]=0x1, raw[h19-20]=0x0, raw[h22-26]=0x2
 28 60000000 e8871034 => 28  60000000 e8871034  ld mode=0~, size=3, rpt=1~, drc=0~, moe=0, r0~, sa0~, src1=0~, data=0~, raw[l28-31]=0x6, raw[h1]=0x0, raw[h3]=0x0, raw[h6]=0x0, raw[h8-9]=0x0, raw[h16-17]=0x3, raw[h19-20]=0x0, raw[h22-26]=0x2
 29 83000000 38801521 => 29  83000000 38801521  vmov sel=0~, dstslot=0, srcbank=0~, raw[l0-5]=0x0, raw[l7-18]=0x0, raw[l22-29]=0xc, raw[l31]=0x1, raw[h0-2]=0x1, raw[h4-26]=0x80152
-30 a0000084 00a09185 => 30  a0000084 00a09185  fma mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-31]=0xa0000084, raw[h0-1]=0x1, raw[h4]=0x0, raw[h7-26]=0x14123
+30 a0000084 00a09185 => 30  a0000084 00a09185  fma mulmod=1~, negadd=0, negprod=0, absprod=0, addend=2, prod1=1~, prod0=0~, raw[l0]=0x0, raw[l6]=0x0, raw[l12]=0x0, raw[l18-31]=0x2800, raw[h0-1]=0x1, raw[h4]=0x0, raw[h7-26]=0x14123

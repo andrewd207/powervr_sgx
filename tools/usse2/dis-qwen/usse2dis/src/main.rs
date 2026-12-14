@@ -5,6 +5,7 @@
 //! binary reads it, decodes each word on its own, and prints what it knows.
 
 mod bits;
+mod defs;
 
 fn main() {
     println!("usse2dis");

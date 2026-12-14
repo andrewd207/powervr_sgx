@@ -188,6 +188,33 @@ const struct sgx2_isa_unnamed_field
       U(C00, H14, "h14"),       U(C00, H16_17, "h16_17"),
       U(C00, H19_20, "h19_20"), U(C00, H22, "h22"),
       U(C00, H23, "h23"),       U(C00, H24_26, "h24_26"),
+      U(C01, L15_17, "l15_17"),
+      U(C01, L19_21, "l19_21"),
+      U(C01, H2, "h2"),
+      U(C01, H3, "h3"),
+      U(C01, H4, "h4"),
+      U(C01, H6, "h6"),
+      U(C01, H7_8, "h7_8"),
+      U(C01, H9_11, "h9_11"),
+      U(C01, H12, "h12"),
+      U(C01, H13, "h13"),
+      U(C01, H14, "h14"),
+      U(C01, H15, "h15"),
+      U(C01, H16_17, "h16_17"),
+      U(C01, H18, "h18"),
+      U(C01, H19_20, "h19_20"),
+      U(C01, H21, "h21"),
+      U(C01, H22, "h22"),
+      U(C01, H23, "h23"),
+      U(C01, H24_26, "h24_26"),
+      U(C06, L2_6, "l2_6"),
+      U(C06, L13_20, "l13_20"),
+      U(C06, L27_29, "l27_29"),
+      U(C06, H2, "h2"),
+      U(C06, H4_8, "h4_8"),
+      U(C06, H11_22, "h11_22"),
+      U(C06, H23, "h23"),
+      U(C06, H24_26, "h24_26"),
 #undef U
 };
 
@@ -278,10 +305,9 @@ enum sgx2_isa_opc
 sgx2_isa_unknown_opc(unsigned cls)
 {
    static const enum sgx2_isa_opc opc[32] = {
-      [0x01] = SGX2_ISA_OPC_UNKNOWN_C01,
       [0x02] = SGX2_ISA_OPC_UNKNOWN_C02, [0x03] = SGX2_ISA_OPC_UNKNOWN_C03,
       [0x04] = SGX2_ISA_OPC_UNKNOWN_C04, [0x05] = SGX2_ISA_OPC_UNKNOWN_C05,
-      [0x06] = SGX2_ISA_OPC_UNKNOWN_C06, [0x07] = SGX2_ISA_OPC_UNKNOWN_C07,
+      [0x07] = SGX2_ISA_OPC_UNKNOWN_C07,
       [0x08] = SGX2_ISA_OPC_UNKNOWN_C08, [0x0e] = SGX2_ISA_OPC_UNKNOWN_C0E,
       [0x10] = SGX2_ISA_OPC_UNKNOWN_C10, [0x11] = SGX2_ISA_OPC_UNKNOWN_C11,
       [0x12] = SGX2_ISA_OPC_UNKNOWN_C12, [0x13] = SGX2_ISA_OPC_UNKNOWN_C13,
@@ -317,6 +343,21 @@ sgx2_isa_opc_class(enum sgx2_isa_opc opc)
    switch (opc) {
    case SGX2_ISA_OPC_FMA:
       return SGX2_ISA_CLASS_VAL_FMA;
+   case SGX2_ISA_OPC_FMUL:
+   case SGX2_ISA_OPC_FADD:
+   case SGX2_ISA_OPC_FSUB:
+   case SGX2_ISA_OPC_FFRC:
+   case SGX2_ISA_OPC_FDSX:
+   case SGX2_ISA_OPC_FDSY:
+   case SGX2_ISA_OPC_FMIN:
+   case SGX2_ISA_OPC_FMAX:
+   case SGX2_ISA_OPC_FOP7:
+      return SGX2_ISA_CLASS_VAL_FALU;
+   case SGX2_ISA_OPC_FRCP:
+   case SGX2_ISA_OPC_FRSQ:
+   case SGX2_ISA_OPC_FLOG2:
+   case SGX2_ISA_OPC_FEXP2:
+      return SGX2_ISA_CLASS_VAL_FSCALAR;
    default:
       return SGX2_ISA_CLASSES;
    }

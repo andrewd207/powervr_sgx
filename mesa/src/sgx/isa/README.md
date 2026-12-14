@@ -152,7 +152,8 @@ below.
 testmask (0x09, 0x0f), the bitwise classes (0x0a-0x0d), ima16, imae and
 ima32 (0x14, 0x15, 0x1a), ld and st (0x1d, 0x1e), and the special class's
 nop, br, ba, lapc, wdf, emit, smlsi and limm (0x1f), and the single word
-`00000000 fa440700`; and of the float classes, fma (0x00), as
+`00000000 fa440700`; and of the float classes, fma (0x00), the two-source
+ops (0x01) and the scalar functions (0x06), as
 [sgx2-float-classes.md](../../../../docs/porting/sgx2-float-classes.md)
 plans them. It goes through the same
 generators as `sgx.xml` (`sgx_isa_enums.py` with `--prefix sgx2_isa`) and
@@ -189,6 +190,9 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
 - `fma dst, srca, srcb, addend` (class 0x00) is dst = srca * srcb + addend
   over a **register pair**: lane 0 from each operand's first register, lane 1
   from its second (see "Register pairs" below);
+- `fmul fadd fsub ffrc fdsx fdsy fmin fmax dst, a, b` (class 0x01, the sub-op
+  l12-14; `fop7` is sub-op 7, never seen) and `frcp frsq flog2 fexp2 dst,
+  src` (class 0x06, the op h9-10), over register pairs too;
 - a word of a class `sgx2.xml` doesn't describe is `unknown <lo>, <hi>`, the
   raw words in hex; `unknown` assembles such a word back, and is refused for a
   class that has forms.
@@ -244,7 +248,38 @@ fma's fields, and where they stand on usse2-isa.md ("fma on hardware",
 | unnamed | l19-20, h9-11, h14, h16-17, h19-20, h22, h23, h24-26 | `l19_20=n` ... | usual 0, h23 1 |
 
 fma has no predicate, skipinv or nosched in the text: no bit of its word is
-known to be one.
+known to be one. Nor do the other float forms.
+
+Class 0x01 (`fadd dst, a, b`: a op b) keeps fma's slots without srca, the
+sub-op in srca's place:
+
+| field | bits | text | status |
+|---|---|---|---|
+| a | l0-5, bank l28-29 | reads per lane: no suffix | hardware |
+| b | l6-11, bank l30-31 | | hardware |
+| sub-op | l12-14 | 0 `fmul`, 1 `fadd`/`fsub`, 2 `ffrc`, 3 `fdsx`, 4 `fdsy`, 5 `fmin`, 6 `fmax`, 7 `fop7` | hardware for mul, add, min, max, and frc on one word; probable for the derivatives |
+| b's lane 1 | l18 | set: `b` (a vector); clear: `b.x` (lane 1 reads lane 0) | hardware |
+| destination | l22-27, bank h0-1 | no suffix (no write mask is known) | hardware |
+| negate b | h5 | `-b`; with the add sub-op it is `fsub` | hardware |
+| unnamed | l15-17, l19-21, h2, h3, h4, h6, h7-8, h9-11, h12 ... h24-26 | `h9_11=n` ... | see below |
+
+The quoted class-0x01 words differ in h2, h9-11, h12, h16-17, h18 and h21,
+so for those there is no value every word has: the usual value is the
+hardware probes' base word, `08a44185` (h2, h14, h18, h21, h23 = 1, h7-8 =
+3, the rest 0). h3 changed nothing on the hardware; the compiler reads h6
+as an abs, on a source the page doesn't name, so both stay unnamed.
+
+Class 0x06 (`frcp dst, src.x`) reads one register of a pair and writes the
+lanes its mask enables (all hardware):
+
+| field | bits | text |
+|---|---|---|
+| write mask | l0-1 | the destination's suffix |
+| src | l7-12, bank l30-31 | always `.x` or `.y` |
+| src lane | h3 | `.y` when set |
+| destination | l21-26, bank h0-1 | |
+| op | h9-10 | 0 `frcp`, 1 `frsq`, 2 `flog2`, 3 `fexp2` |
+| unnamed | l2-6, l13-20, l27-29, h2, h4-8, h11-22, h23, h24-26 | usual 0, h23 1 |
 
 Tests: `tests/sgx2_isa_test.c` and `tests/sgx2_tools_test.py` over
 `tests/sgx2/usse2.txt` (kept apart from the SGX545 lists): every word

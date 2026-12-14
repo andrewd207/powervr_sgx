@@ -239,6 +239,12 @@ ld h27-31=0x1d mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c dst:reg
 # the product, h6 the first product operand's abs -- but where the two-word
 # form keeps them is unknown.
 #
+# The page's op map of 2026-12-14 and the census of the lab outputs below read
+# this class by the whole three-bit sub-op l12-14, not by l12 alone: 0x0 mul,
+# 0x1 add, 0x2 the fract/floor family, 0x3 dFdx, 0x4 dFdy, 0x5 min, 0x6 max.
+# fadd and fmul therefore fix l12-14, and the six forms below sit after them
+# but before nothing, since each fixes a value of l12-14 no earlier form takes.
+#
 # The source register numbers are pinned by fieldmap over a sweep that moved
 # one UniFlex source at a time (usse2/lab/qfma): the addend's number is l1-5 of
 # either word, and the two product operands sit at l7-11 and l13-17. A second
@@ -255,10 +261,36 @@ ld h27-31=0x1d mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c dst:reg
 
 # fma: class 0x00. 'a0000084' is the one-word form's product word.
 fma h27-31=0x00 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c addend:l1-5:c prod1:l7-11:p prod0:l13-17:p
-# add: class 0x01 with l12 set.
-fadd h27-31=0x01 l12=1 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
-# mul: class 0x01 with l12 clear.
-fmul h27-31=0x01 l12=0 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+# add: class 0x01 with the sub-op l12-14 = 1. The page's op map gives add and
+# fsub both this value, with h5 picking fsub; h5 is named, not fixed, so the
+# two print as one form with the bit shown.
+fadd h27-31=0x01 l12-14=0x1 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+# mul: class 0x01 with the sub-op l12-14 = 0.
+fmul h27-31=0x01 l12-14=0x0 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+# min: sub-op 5. Confirmed by the page: a fragment and a vertex shader of
+# 'min(u, v)' agree bit for bit, and the census holds 23 such words.
+fmin h27-31=0x01 l12-14=0x5 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+# max: sub-op 6, the same evidence as min.
+fmax h27-31=0x01 l12-14=0x6 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+# The fract/floor family: sub-op 2. The page calls it probable -- 'fract(u)'
+# and 'floor(u)' differ in nothing of l12-14, and the census's 95 words carry
+# it from the fragment and vertex fract, floor, trunc and ceil shaders. h5 is
+# set in only 2 of those 95, in two 'floor(u) + v' shaders where it is the
+# addend's negate the page already names for h5, so it is named and not fixed
+# here: nothing in the census makes h5 pick floor from ceil, which the page's
+# op map guesses.
+ffract h27-31=0x01 l12-14=0x2 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+# dFdx: sub-op 3, and dFdy: sub-op 4. The page's op map put the derivatives at
+# l13 and l14 one bit each; the census does not: every one of the 31 words the
+# dFdx shaders produced reads l12-14 = 3 and every one of the 29 the dFdy
+# shaders produced reads 4, with l13 set in all 31 and l14 in all 29 as the
+# page has it. So the three bits are one sub-op, and the page's l13/l14 reading
+# is its low two bits. Both are probable -- fragment shaders only.
+fdsx h27-31=0x01 l12-14=0x3 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+fdsy h27-31=0x01 l12-14=0x4 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+# Sub-op 7 never appears: the census holds no class-0x01 word with l12-14 = 7,
+# so nothing names it. Abs and neg are not in l12-14 at all -- in a fixed shape
+# they are source modifiers at h6 and h5, named above, so they need no form.
 
 # --------------------------------------------------------------------------
 # 0x07, the vector moves.
@@ -305,28 +337,34 @@ fdp2 h27-31=0x03 l14=1 l15=0
 fdp h27-31=0x03
 
 # --------------------------------------------------------------------------
-# min, max, fract and the derivatives: class 0x01, l12-14. NOT ADDED, on
-# purpose, and this comment is the record of what was found.
+# min, max, fract and the derivatives: class 0x01, l12-14. ADDED, above, with
+# the rest of the class; this comment keeps the record of what was found and
+# of the one reading the census corrected.
 #
 # The page's op map of 2026-12-14 puts min at l12-14 = 5, max at 6, fract and
 # the floor family at 2, dFdx at l13 and dFdy at l14, all in class 0x01 -- the
-# class the fma section above says carries add and mul. min and max are
-# confirmed (a fragment and a vertex shader of each agree bit for bit); fract,
-# floor, ceil and the two derivatives are probable, one stage only.
+# class the fma section says carries add and mul. min and max are confirmed (a
+# fragment and a vertex shader of each agree bit for bit); fract, floor, ceil
+# and the two derivatives are probable, one stage only.
 #
-# They are left out of the file because the fma section's fadd and fmul forms
-# sit earlier in this file and fix only l12, which every one of these values
-# also satisfies. The decoder takes the first form that matches, so a min word
-# decodes as fadd and a max word as fmul however these rows are ordered --
-# moving them earlier would win the match but would overrule that section,
-# which another agent is editing. Whoever settles the l0/l6/l12 bits there
-# should widen fadd and fmul to l12-14 (1 and 0) and then add:
+# They were left out at first because the fma section's fadd and fmul forms sat
+# earlier in this file and fixed only l12, which every one of these values also
+# satisfies, so the decoder took the first match and printed a min as fadd and
+# a max as fmul. fadd and fmul now fix l12-14 (1 and 0) and the six forms above
+# follow; each fixes a value of l12-14 no earlier form takes, so the order does
+# not decide between them.
 #
-#   fmin  h27-31=0x01 l12-14=0x5
-#   fmax  h27-31=0x01 l12-14=0x6
-#   ffract h27-31=0x01 l12-14=0x2
-#   fdsx  h27-31=0x01 l13=1 l14=0
-#   fdsy  h27-31=0x01 l14=1 l13=0
+# The census of the lab outputs (2026-12-14, class 0x01 words by l12-14) read
+# 706 words at 0, 284 at 1, 95 at 2, 31 at 3, 29 at 4, 23 at 5, 17 at 6 and
+# none at 7. That corrects one line of the page: the derivatives are not l13
+# and l14 one bit each, they are sub-op 3 and sub-op 4 of the same three-bit
+# field -- all 31 dFdx words read 3 and all 29 dFdy words read 4, l13 and l14
+# both set inside them as the page has it.
+#
+# What stayed out: no form names sub-op 7, which the census never shows, and
+# nothing splits floor from ceil inside sub-op 2. h5 is set in 2 of the 95
+# words there, both 'floor(u) + v', where it is the addend's negate the page
+# already names; it is printed, not fixed.
 #
 # abs and neg are not in l12-14 at all: in a fixed shape they are source
 # modifiers at h6 and h5, so they need no form of their own.

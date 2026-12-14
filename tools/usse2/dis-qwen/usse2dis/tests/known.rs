@@ -56,13 +56,17 @@ fn defs_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../usse2.def")
 }
 
+/// The known words, which live in the tool folder's own tests directory.
+fn known_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/known.txt")
+}
+
 /// Every known word must print the line the page settles it to.
 #[test]
 fn known_words_print_their_page_lines() {
-    let text = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/known.txt"),
-    )
-    .expect("cannot read tests/known.txt");
+    let text = std::fs::read_to_string(known_path())
+        .expect("cannot read tests/known.txt");
 
     // Each line is 'IDX LOW HIGH => the expected output line'.
     let mut cases = Vec::new();

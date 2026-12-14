@@ -74,7 +74,7 @@
 27 e0400500 e8a51484 => 27  e0400500 e8a51484  ld mode=1~, size=0, rpt=1~, drc=0~, moe=1, pa2~, sa0~, src1=10~, data=0~, raw[l28-31]=0xe, raw[h1]=0x0, raw[h3]=0x0, raw[h6]=0x0, raw[h8-9]=0x0, raw[h16-17]=0x1, raw[h19-20]=0x0, raw[h22-26]=0x2
 28 60000000 e8871034 => 28  60000000 e8871034  ld mode=0~, size=3, rpt=1~, drc=0~, moe=0, r0~, sa0~, src1=0~, data=0~, raw[l28-31]=0x6, raw[h1]=0x0, raw[h3]=0x0, raw[h6]=0x0, raw[h8-9]=0x0, raw[h16-17]=0x3, raw[h19-20]=0x0, raw[h22-26]=0x2
 29 83000000 38801521 => 29  83000000 38801521  vmov sel=0~, dstslot=0, raw[l0-5]=0x0, raw[l7-18]=0x0, raw[l22-31]=0x20c, raw[h0-2]=0x1, raw[h4-26]=0x80152
-30 a0000084 00a09185 => 30  a0000084 00a09185  fma opair0~, papair0, papair2, papair4, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+30 a0000084 00a09185 => 30  a0000084 00a09185  fma opair0, papair0, papair2, papair4, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
 
 # The float op map of 2026-12-14 (usse2-isa.md, "USSE1 to USSE2 float op map").
 # The scalar functions are class 0x06 and the dot products class 0x03; the
@@ -88,10 +88,10 @@
 #  43  fdp    (fdp3: l14 = 0, l15 = 0)
 #  44  fdp4   (fdp4: l15 = 1)
 
-38 80000003 30800001 => 38  80000003 30800001  frcp raw[l0-31]=0x80000003, raw[h0-8]=0x1, raw[h11-26]=0x1000
-39 80000003 30800201 => 39  80000003 30800201  frsq raw[l0-31]=0x80000003, raw[h0-8]=0x1, raw[h11-26]=0x1000
-40 80000003 30800401 => 40  80000003 30800401  flog2 raw[l0-31]=0x80000003, raw[h0-8]=0x1, raw[h11-26]=0x1000
-41 80000003 30800601 => 41  80000003 30800601  fexp2 raw[l0-31]=0x80000003, raw[h0-8]=0x1, raw[h11-26]=0x1000
+38 80000003 30800001 => 38  80000003 30800001  frcp opair0~, mask=3, papair0, srclane=0, raw[l2-6]=0x0, raw[l13-20]=0x0, raw[l27-29]=0x0, raw[h2]=0x0, raw[h4-8]=0x0, raw[h11-26]=0x1000
+39 80000003 30800201 => 39  80000003 30800201  frsq opair0~, mask=3, papair0, srclane=0, raw[l2-6]=0x0, raw[l13-20]=0x0, raw[l27-29]=0x0, raw[h2]=0x0, raw[h4-8]=0x0, raw[h11-26]=0x1000
+40 80000003 30800401 => 40  80000003 30800401  flog2 opair0~, mask=3, papair0, srclane=0, raw[l2-6]=0x0, raw[l13-20]=0x0, raw[l27-29]=0x0, raw[h2]=0x0, raw[h4-8]=0x0, raw[h11-26]=0x1000
+41 80000003 30800601 => 41  80000003 30800601  fexp2 opair0~, mask=3, papair0, srclane=0, raw[l2-6]=0x0, raw[l13-20]=0x0, raw[l27-29]=0x0, raw[h2]=0x0, raw[h4-8]=0x0, raw[h11-26]=0x1000
 42 813d4445 18818102 => 42  813d4445 18818102  fdp2 raw[l0-13]=0x445, raw[l16-31]=0x813d, raw[h0-26]=0x818102
 43 81112206 18818102 => 43  81112206 18818102  fdp raw[l0-31]=0x81112206, raw[h0-26]=0x818102
 44 8151a207 18918082 => 44  8151a207 18918082  fdp4 raw[l0-14]=0x2207, raw[l16-31]=0x8151, raw[h0-26]=0x918082
@@ -109,13 +109,13 @@
 #  50  fadd   (cadd, l12-14 = 1) -- the form widened from l12 alone
 #  51  fmul   (cmul, l12-14 = 0) -- the form widened from l12 alone
 
-45 a0045002 08a44185 => 45  a0045002 08a44185  fmin mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x2, raw[l15-31]=0x14008, raw[h0-1]=0x1, raw[h4]=0x0, raw[h7-26]=0x14883
-46 a0046002 08a44185 => 46  a0046002 08a44185  fmax mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x2, raw[l15-31]=0x14008, raw[h0-1]=0x1, raw[h4]=0x0, raw[h7-26]=0x14883
-47 a0042000 08a44185 => 47  a0042000 08a44185  ffract mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x0, raw[l15-31]=0x14008, raw[h0-1]=0x1, raw[h4]=0x0, raw[h7-26]=0x14883
-48 00443000 08a44184 => 48  00443000 08a44184  fdsx mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x0, raw[l15-31]=0x88, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x14883
-49 00444000 08a44184 => 49  00444000 08a44184  fdsy mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x0, raw[l15-31]=0x88, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x14883
-50 8f0411fc 08a44784 => 50  8f0411fc 08a44784  fadd mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x1fc, raw[l15-31]=0x11e08, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1488f
-51 8f0401fc 08a44784 => 51  8f0401fc 08a44784  fmul mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x1fc, raw[l15-31]=0x11e08, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1488f
+45 a0045002 08a44185 => 45  a0045002 08a44185  fmin opair0, papair0, papair2, lane1b=1, mulmod=1~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x14883
+46 a0046002 08a44185 => 46  a0046002 08a44185  fmax opair0, papair0, papair2, lane1b=1, mulmod=1~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x14883
+47 a0042000 08a44185 => 47  a0042000 08a44185  ffract opair0, papair0, papair0, lane1b=1, mulmod=1~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x14883
+48 00443000 08a44184 => 48  00443000 08a44184  fdsx rpair1, rpair0, rpair0, lane1b=1, mulmod=1~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x14883
+49 00444000 08a44184 => 49  00444000 08a44184  fdsy rpair1, rpair0, rpair0, lane1b=1, mulmod=1~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x14883
+50 8f0411fc 08a44784 => 50  8f0411fc 08a44784  fadd rpair60, papair7, rpair60, lane1b=1, mulmod=1~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x1488f
+51 8f0401fc 08a44784 => 51  8f0401fc 08a44784  fmul rpair60, papair7, rpair60, lane1b=1, mulmod=1~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x1488f
 
 # The rounding lab of 2026-12-14 (usse2/lab/round): sub-op 2 is ONE operation,
 # so these are three ffract words, not three forms. Words 52 and 53 are the
@@ -131,10 +131,10 @@
 #  54  ffract (fract, the multiply frame)
 #  55  ffract (floor, the add frame; h5 is the addend's negate)
 
-52 4f00203c 08824f80 => 52  4f00203c 08824f80  ffract mulmod=0~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x3c, raw[l15-31]=0x9e00, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1049f
-53 4f00203c 08824f80 => 53  4f00203c 08824f80  ffract mulmod=0~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x3c, raw[l15-31]=0x9e00, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1049f
-54 0f042f3c 08a44f84 => 54  0f042f3c 08a44f84  ffract mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0xf3c, raw[l15-31]=0x1e08, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1489f
-55 8f0420bc 08a44fa4 => 55  8f0420bc 08a44fa4  ffract mulmod=1~, negadd=0, negprod=1, absprod=0, raw[l0-11]=0xbc, raw[l15-31]=0x11e08, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1489f
+52 4f00203c 08824f80 => 52  4f00203c 08824f80  ffract rpair60, opair0, rpair60, lane1b=0, mulmod=0~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x1049f
+53 4f00203c 08824f80 => 53  4f00203c 08824f80  ffract rpair60, opair0, rpair60, lane1b=0, mulmod=0~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x1049f
+54 0f042f3c 08a44f84 => 54  0f042f3c 08a44f84  ffract rpair60, rpair60, rpair60, lane1b=1, mulmod=1~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x1489f
+55 8f0420bc 08a44fa4 => 55  8f0420bc 08a44fa4  ffract rpair60, papair2, rpair60, lane1b=1, mulmod=1~, negb=1, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x1489f
 
 # The fma on hardware (usse2-isa.md, "fma on hardware (C 2026-12-14)"): words the
 # tablet ran as the copy's pixel task, each giving a uniform, predicted o0 or
@@ -149,14 +149,14 @@
 #  87  h18, srca's abs                    (F45, F47)
 #  88  h3 + h5, both negates              (F49: -3.75)
 
-80 00000000 00a09181 => 80  00000000 00a09181  fma opair0~, rpair0, rpair0, rpair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
-82 00400000 00a09180 => 82  00400000 00a09180  fma rpair1~, rpair0, rpair0, rpair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
-83 00000000 00a09182 => 83  00000000 00a09182  fma papair0~, rpair0, rpair0, rpair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
-84 a0000000 00a09185 => 84  a0000000 00a09185  fma opair0~, papair0, papair0, papair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
-85 00040040 00a09181 => 85  00040040 00a09181  fma opair0~, rpair0, rpair1, rpair0, sela=1, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
-86 00200040 00a09181 => 86  00200040 00a09181  fma opair0~, rpair0, rpair1, rpair0, sela=0, selb=1, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
-87 00000040 00a49181 => 87  00000040 00a49181  fma opair0~, rpair0, rpair1, rpair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=1, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
-88 00000000 00a091a9 => 88  00000000 00a091a9  fma opair0~, rpair0, rpair0, rpair0, sela=0, selb=0, negadd=1, absadd=0, negprod=1, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+80 00000000 00a09181 => 80  00000000 00a09181  fma opair0, rpair0, rpair0, rpair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+82 00400000 00a09180 => 82  00400000 00a09180  fma rpair1, rpair0, rpair0, rpair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+83 00000000 00a09182 => 83  00000000 00a09182  fma papair0, rpair0, rpair0, rpair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+84 a0000000 00a09185 => 84  a0000000 00a09185  fma opair0, papair0, papair0, papair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+85 00040040 00a09181 => 85  00040040 00a09181  fma opair0, rpair0, rpair1, rpair0, sela=1, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+86 00200040 00a09181 => 86  00200040 00a09181  fma opair0, rpair0, rpair1, rpair0, sela=0, selb=1, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+87 00000040 00a49181 => 87  00000040 00a49181  fma opair0, rpair0, rpair1, rpair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=1, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+88 00000000 00a091a9 => 88  00000000 00a091a9  fma opair0, rpair0, rpair0, rpair0, sela=0, selb=0, negadd=1, absadd=0, negprod=1, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
 
 # The class 0x08 colour pack of 2026-12-14 (usse2-isa.md, "0x08: conversions and
 # the colour pack"): real compiled words from the vmov lab (usse2/lab/vmov/),
@@ -181,3 +181,29 @@
 95 a0158002 40800c3e => 95  a0158002 40800c3e  pck sel0=0, sel1=1, sel2=2, sel3=2, mask=15, broadcast=0, raw[l1-6]=0x1, raw[l8-13]=0x0, raw[l18]=0x1, raw[l21-31]=0x500, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
 96 a0058002 40800c3e => 96  a0058002 40800c3e  pck sel0=0, sel1=1, sel2=2, sel3=0, mask=15, broadcast=0, raw[l1-6]=0x1, raw[l8-13]=0x0, raw[l18]=0x1, raw[l21-31]=0x500, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
 97 a00c0100 40810c22 => 97  a00c0100 40810c22  pck sel0=0, sel1=0, sel2=0, sel3=1, mask=8, broadcast=1, raw[l1-6]=0x0, raw[l8-13]=0x1, raw[l18]=0x1, raw[l21-31]=0x500, raw[h0-1]=0x2, raw[h6-15]=0x30, raw[h17-26]=0x40
+
+# Ops on hardware (usse2-isa.md, "Ops on hardware (C 2026-12-14)"): words the
+# tablet ran, with the value each gave.
+#
+#   c0  frcp o0 <- 1/r3 (pair 1, h3 lane 1): r3 = 16 gave 0.0625      (S13)
+#   c1  frcp r3 <- 1/r0 (dst pair 1 at l21, mask lane 1 only): 0.25  (S10)
+#   c2  frcp o0 <- 1/pa0 (bank l30-31 = 2): pa0 = 0.125 gave 8        (S20)
+#   c3  frsq o0 <- rsq(r3): r3 = 16 gave 0.25                         (S15)
+#   c4  min(r4, r2) = min(8, 2) = 2                                   (M3)
+#   c5  add with h5: r4 - r0 = 8 - 4 = 4                              (M11)
+#   c6  add to r pair 1 with l18: r3 = r1 + r5 = 0.75                 (H13)
+#   c7  fma, all sources pair 3: r6*r6 + r6 = 30                      (G3)
+#   c8  fma to r pair 4 (l24): r8 read back 3.75                      (G8)
+#   c9  fma, addend from o0 (l28-29 = 1): 2*2 + 5 = 9                 (G11)
+#   ca  fma, srcb from o0 (l30-31 = 1): 2*5 + 2 = 12                  (G12)
+c0 00000081 30800009 => c0  00000081 30800009  frcp opair0~, mask=1, rpair1, srclane=1, raw[l2-6]=0x0, raw[l13-20]=0x0, raw[l27-29]=0x0, raw[h2]=0x0, raw[h4-8]=0x0, raw[h11-26]=0x1000
+c1 00200002 30800000 => c1  00200002 30800000  frcp rpair1~, mask=2, rpair0, srclane=0, raw[l2-6]=0x0, raw[l13-20]=0x0, raw[l27-29]=0x0, raw[h2]=0x0, raw[h4-8]=0x0, raw[h11-26]=0x1000
+c2 80000001 30800001 => c2  80000001 30800001  frcp opair0~, mask=1, papair0, srclane=0, raw[l2-6]=0x0, raw[l13-20]=0x0, raw[l27-29]=0x0, raw[h2]=0x0, raw[h4-8]=0x0, raw[h11-26]=0x1000
+c3 00000081 30800209 => c3  00000081 30800209  frsq opair0~, mask=1, rpair1, srclane=1, raw[l2-6]=0x0, raw[l13-20]=0x0, raw[l27-29]=0x0, raw[h2]=0x0, raw[h4-8]=0x0, raw[h11-26]=0x1000
+c4 00045081 08a44185 => c4  00045081 08a44185  fmin opair0, rpair2, rpair1, lane1b=1, mulmod=1~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x14883
+c5 00041002 08a441a5 => c5  00041002 08a441a5  fadd opair0, rpair0, rpair2, lane1b=1, mulmod=1~, negb=1, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x14883
+c6 00441002 08a44184 => c6  00441002 08a44184  fadd rpair1, rpair0, rpair2, lane1b=1, mulmod=1~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x14883
+c7 000030c3 00a09181 => c7  000030c3 00a09181  fma opair0, rpair3, rpair3, rpair3, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+c8 01000000 00a09180 => c8  01000000 00a09180  fma rpair4, rpair0, rpair0, rpair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+c9 10000000 00a09181 => c9  10000000 00a09181  fma opair0, rpair0, rpair0, opair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+ca 40000000 00a09181 => ca  40000000 00a09181  fma opair0, rpair0, opair0, rpair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14

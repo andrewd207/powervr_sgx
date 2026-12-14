@@ -265,38 +265,50 @@ ld h27-31=0x1d mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c dst:reg
 # pair's two 32-bit registers, so every number below counts pairs (rpair1 is
 # r2 and r3). The compiler's vec4 fma is two such words, one per pair.
 #
-#   dst    bank h0-1 (0 r, 1 o, 2 pa), pair number l22-27. Bit 0 (l22) is
-#          hardware; bits 1-5 come from two compiler words (pairs 5 and 6).
-#   addend bank l28-29 (0 r, 2 pa), pair number l0-5.
-#   srcb   product operand, bank l30-31 (0 r, 2 pa), pair number l6-11.
+#   dst    bank h0-1 (0 r, 1 o, 2 pa), pair number l22-27. l22-24 are
+#          hardware (pairs 1 to 4, "Ops on hardware"); l25-27 come from two
+#          compiler words (pairs 5 and 6).
+#   addend bank l28-29 (0 r, 1 o, 2 pa), pair number l0-5.
+#   srcb   product operand, bank l30-31 (0 r, 1 o, 2 pa), pair number l6-11.
+#          Bits 0-2 of all three source numbers are hardware; the r pairs
+#          number the task's whole register window, so pair 5 is pa0.
 #   srca   product operand, bank h2 (0 r, 1 pa), pair number l12-17. h2 is this
 #          bank, not the "multiply form" the corpus read.
 #   sela   l18: srca's lane 0 reads the pair's lane 1, and its lane 1 reads 0.
 #   selb   l21: srcb's lane 0 reads the pair's lane 1; its lane 1 unchanged.
 #   h3 negates the addend, h4 is its abs, h5 negates the product, h6 is srcb's
 #   abs and h18 srca's.
-# Bank code 1 in l28-31 (o in the generic table) was not tried here, so it
-# stays out of the pair table and prints as bank1:N. l19 and l20 changed
-# neither lane in the probes and stay raw.
+# Bank code 1 in l28-29 and l30-31 reads o: o0 = 5 then 3 gave the expected
+# sums (G11-G14). l19 and l20 changed neither lane in the probes and stay raw.
 bank fpdst 0 rpair
 bank fpdst 1 opair
 bank fpdst 2 papair
 bank fpsrc 0 rpair
+bank fpsrc 1 opair
 bank fpsrc 2 papair
 bank fpsrc0 0 rpair
 bank fpsrc0 1 papair
-fma h27-31=0x00 dst:reg:bank=h0-1,num=l22-27,table=fpdst:p srca:reg:bank=h2,num=l12-17,table=fpsrc0:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c sela:l18:c selb:l21:c negadd:h3:c absadd:h4:c negprod:h5:c absb:h6:c absa:h18:c
+fma h27-31=0x00 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c srca:reg:bank=h2,num=l12-17,table=fpsrc0:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c sela:l18:c selb:l21:c negadd:h3:c absadd:h4:c negprod:h5:c absb:h6:c absa:h18:c
+# Class 0x01's operands, on hardware (usse2-isa.md, "Ops on hardware
+# (C 2026-12-14)"): the fma layout without srca, whose slot l12-17 holds the
+# sub-op. addend l0-5 with bank l28-29, srcb l6-11 with bank l30-31, dst l22-27
+# with bank h0-1, all pair numbers. l18 (lane1b) set: srcb's lane 1 reads the
+# pair's lane 1; clear: it reads lane 0, so the pair's first register goes to
+# both lanes. The addend reads per lane either way. h5 negates srcb (an add
+# with h5 is a - b, a min with h5 is min(addend, -srcb)). h3, which negates the
+# fma's addend, changed nothing in lane 0 of an add or a min here, so it is not
+# named. h6 (srcb's abs, by the fma) was not run in this class.
 # add: class 0x01 with the sub-op l12-14 = 1. The page's op map gives add and
 # fsub both this value, with h5 picking fsub; h5 is named, not fixed, so the
 # two print as one form with the bit shown.
-fadd h27-31=0x01 l12-14=0x1 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+fadd h27-31=0x01 l12-14=0x1 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c lane1b:l18:c mulmod:h2:p negb:h5:c absb:h6:p
 # mul: class 0x01 with the sub-op l12-14 = 0.
-fmul h27-31=0x01 l12-14=0x0 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+fmul h27-31=0x01 l12-14=0x0 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c lane1b:l18:c mulmod:h2:p negb:h5:c absb:h6:p
 # min: sub-op 5. Confirmed by the page: a fragment and a vertex shader of
 # 'min(u, v)' agree bit for bit, and the census holds 23 such words.
-fmin h27-31=0x01 l12-14=0x5 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+fmin h27-31=0x01 l12-14=0x5 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c lane1b:l18:c mulmod:h2:p negb:h5:c absb:h6:p
 # max: sub-op 6, the same evidence as min.
-fmax h27-31=0x01 l12-14=0x6 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+fmax h27-31=0x01 l12-14=0x6 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c lane1b:l18:c mulmod:h2:p negb:h5:c absb:h6:p
 # The fract/floor family: sub-op 2. The page calls it probable -- 'fract(u)'
 # and 'floor(u)' differ in nothing of l12-14, and the census's 95 words carry
 # it from the fragment and vertex fract, floor, trunc and ceil shaders. h5 is
@@ -329,15 +341,15 @@ fmax h27-31=0x01 l12-14=0x6 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
 # form stays one because there is still no bit to split on: h17 and h21 have no
 # name yet, and the hardware probe for them
 # (usse2/lab/round/probe/round.txt) has not been run.
-ffract h27-31=0x01 l12-14=0x2 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+ffract h27-31=0x01 l12-14=0x2 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c lane1b:l18:c mulmod:h2:p negb:h5:c absb:h6:p
 # dFdx: sub-op 3, and dFdy: sub-op 4. The page's op map put the derivatives at
 # l13 and l14 one bit each; the census does not: every one of the 31 words the
 # dFdx shaders produced reads l12-14 = 3 and every one of the 29 the dFdy
 # shaders produced reads 4, with l13 set in all 31 and l14 in all 29 as the
 # page has it. So the three bits are one sub-op, and the page's l13/l14 reading
 # is its low two bits. Both are probable -- fragment shaders only.
-fdsx h27-31=0x01 l12-14=0x3 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
-fdsy h27-31=0x01 l12-14=0x4 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+fdsx h27-31=0x01 l12-14=0x3 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c lane1b:l18:c mulmod:h2:p negb:h5:c absb:h6:p
+fdsy h27-31=0x01 l12-14=0x4 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c lane1b:l18:c mulmod:h2:p negb:h5:c absb:h6:p
 # Sub-op 7 never appears: the census holds no class-0x01 word with l12-14 = 7,
 # so nothing names it. Abs and neg are not in l12-14 at all -- in a fixed shape
 # they are source modifiers at h6 and h5, named above, so they need no form.
@@ -393,13 +405,21 @@ pck h27-31=0x08 sel0:l0,l7:c sel1:l16-17:c sel2:l14-15:c sel3:l19-20:c mask:h2-5
 # vertex and four fragment shaders agree bit for bit -- 1.0/x, inversesqrt,
 # log2 and exp2 differ in h9 and h10 and in nothing else -- so the field is
 # confirmed. sqrt has no word of its own; the compiler emits rsq then rcp.
-# The page names no other field of this class, so the rest stays raw.
+#
+# The operands, on hardware (usse2-isa.md, "Ops on hardware (C 2026-12-14)"):
+# one scalar in, written to the masked lanes of a pair.
+#   src   bank l30-31 (0 r, 2 pa), pair number l7-12 (l7 and l8 hardware);
+#         h3 picks the pair's lane 1, clear its lane 0. l6 changed nothing.
+#   dst   bank h0-1, pair number from l21 (l21 hardware: pair 1; the compiler
+#         writes pa pairs 7 and 8 there, so the field runs on, width probable).
+#   mask  l0 writes lane 0, l1 lane 1; both get the same value. 0 writes
+#         nothing.
 # --------------------------------------------------------------------------
 
-frcp h27-31=0x06 h9-10=0
-frsq h27-31=0x06 h9-10=1
-flog2 h27-31=0x06 h9-10=2
-fexp2 h27-31=0x06 h9-10=3
+frcp h27-31=0x06 h9-10=0 dst:reg:bank=h0-1,num=l21-26,table=fpdst:p mask:l0-1:c src:reg:bank=l30-31,num=l7-12,table=fpsrc:c srclane:h3:c
+frsq h27-31=0x06 h9-10=1 dst:reg:bank=h0-1,num=l21-26,table=fpdst:p mask:l0-1:c src:reg:bank=l30-31,num=l7-12,table=fpsrc:c srclane:h3:c
+flog2 h27-31=0x06 h9-10=2 dst:reg:bank=h0-1,num=l21-26,table=fpdst:p mask:l0-1:c src:reg:bank=l30-31,num=l7-12,table=fpsrc:c srclane:h3:c
+fexp2 h27-31=0x06 h9-10=3 dst:reg:bank=h0-1,num=l21-26,table=fpdst:p mask:l0-1:c src:reg:bank=l30-31,num=l7-12,table=fpsrc:c srclane:h3:c
 # The SGX545's sub-ops 4 to 6 (sqrt, sin, cos) have no USSE2 word: sqrt is
 # rsq then rcp, and sin and cos expand to a polynomial with no class 0x06 word
 # at all. Nothing here to decode.

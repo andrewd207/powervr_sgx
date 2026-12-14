@@ -156,7 +156,7 @@
  *              which the probe's last word ends; init=FILE2's `REG VALUE` lines are `limm`s
  *              first. The probe leaves its result in pa0. After the render, pixel (0,0)'s
  *              value and how many of the 4096 equal it; --probe-dump lists every value
- *              (examples in drm/tests/usse-probe/). --tex may go with it: the clear stays
+ *              (examples in drm/tests/usse-probe/), and row 0 and column 0 every 8 pixels. --tex may go with it: the clear stays
  *              the sampled copy whose pixel task probes splice into; --pe3 and --pe-raw are its
  *              end-of-tile tasks and may go with it too. --copy's transfer runs its pixel
  *              program on every pixel; the probe replaces it, its DOUTU taking the probe's task
@@ -176,7 +176,7 @@
  *              word 0, 1 0xa, 4 0xf800, 6 the source, 7 the 3D request base, 8 0x000e0e00,
  *              9 0xcc03f03f; code at +0x30), and the pixel task `fa440700; or o0, pa0, #0
  *              [skipinv end]`. Keys: col=v (0xff4080bf), w<i>=v a data word, c<i>=v a code
- *              word (c0 the DOUTU 0x07000185, c1 the DOUTI 0x07040002, c2 the DOUTT 0x07081004:
+ *              word, c0-c7 (c0 the DOUTU 0x07000185, c1 the DOUTI 0x07040002, c2 the DOUTT 0x07081004:
  *              src2 row 1 in bits 12-17, then src1 row 2), rb=1 (with -s 0) pa0 stored at the
  *              probe page + 8 first
  *   --rgn[=k=v,...]   (SGX544, to test) region headers for a render type 0 over the
@@ -250,6 +250,10 @@
  *              (0x0220) with 0x8040xxxx words as a working TA leaves it;
  *              ow1=v the drawn object's word 1 (its pixel control word) is v, apart from the
  *              background block's (by default the object takes the block's);
+ *              on=n the object's TSP words per vertex (2: 1.0, the colour), tK=a:b:c word K of
+ *              vertices 0, 1, 2, ofmt=v and osets=v its vertex format (0x40 | n) and sets' word
+ *              (0x40000000); opri=1 the object runs its own primary program, at the
+ *              background's + 0x200, which --tex's w and c keys change instead of the background's;
  *              the report lists every word of the block's first 0x2000 bytes the TA changed
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
@@ -508,6 +512,34 @@ static int ta_pa1_set;	/* pa1= given: the bound derived from nx/ny is not used *
 /* --ta ow1=: the drawn object's word 1 (pixel control), apart from the background block's */
 static uint32_t ta_ow1;
 static int ta_ow1_set;
+/*
+ * --ta st=2: the drawn object's TSP data, OBJ_TSP_WORDS_DEFAULT words per vertex unless on=
+ * gives the count (word 0 1/w, 1.0; word 1 the packed colour; the rest 0); tK=a:b:c sets word
+ * K of vertices 0, 1, 2; ofmt= and osets= the vertex format and the sets' word, which follow
+ * the ISP words (sgx530-host-tiling.md, "Object blocks": format b6 1/w first, the low bits
+ * the TSP words; sets b30 a packed colour after 1/w, set k's size at b2k-2k+1).
+ */
+#define OBJ_VERTICES			3u
+#define OBJ_TSP_WORDS_DEFAULT		2u
+#define OBJ_TSP_WORDS_MAX		12u
+#define OBJ_TSP_RHW_RAW_ONE		0x3f800000u	/* 1.0f */
+#define OBJ_TSP_COLOUR_RAW_DEFAULT	0xff4080bfu	/* the working clear's colour, packed */
+#define OBJ_FMT_RHW_FLAG		BIT(6)
+#define OBJ_FMT_WORDS_MASK		GENMASK(5, 0)
+#define OBJ_SETS_COLOUR_FLAG		BIT(30)
+static uint32_t ta_otsp = OBJ_TSP_WORDS_DEFAULT, ta_ofmt, ta_osets = OBJ_SETS_COLOUR_FLAG;
+static uint32_t ta_ov[OBJ_TSP_WORDS_MAX][OBJ_VERTICES];
+static uint32_t ta_ov_set;	/* bit K: tK= given */
+static int ta_ofmt_set;
+/*
+ * --ta opri=1: the drawn object runs a primary program of its own, at the background's + 0x200,
+ * and --tex's w and c keys change that one only, so the background keeps the stock program.
+ * Its PDS word 2 holds the program's address in 16-byte units, as the block's does.
+ */
+#define OBJ_PRI_OFF_BYTES		0x200u
+#define OBJ_PDS_PRI_WORD		2u
+#define PDS_STATE_ADDR_UNIT_BYTES	16u
+static uint32_t ta_opri;
 /* --ta: the block's first 0x5000 bytes as written before the job, to report what the TA changed */
 static uint32_t ta_blk0[0x5000 / 4];
 #define TA_MARK_WORD 0xe1e1e1e1u
@@ -518,7 +550,7 @@ static int parse_ta(char *arg)
 {
 	for (char *k = strtok(arg, ","); k; k = strtok(NULL, ",")) {
 		char *v = strchr(k, '=');
-		uint32_t x;
+		uint32_t x, i;
 
 		if (!v)
 			return -1;
@@ -598,6 +630,25 @@ static int parse_ta(char *arg)
 			ta_tp = x;
 		else if (!strcmp(k, "ow1"))
 			ta_ow1 = x, ta_ow1_set = 1;
+		else if (!strcmp(k, "opri") && x <= 1)
+			ta_opri = x;
+		else if (!strcmp(k, "on") && x >= 1 && x <= OBJ_TSP_WORDS_MAX)
+			ta_otsp = x;
+		else if (!strcmp(k, "ofmt"))
+			ta_ofmt = x, ta_ofmt_set = 1;
+		else if (!strcmp(k, "osets"))
+			ta_osets = x;
+		else if (k[0] == 't' && sscanf(k + 1, "%u", &i) == 1 && i < OBJ_TSP_WORDS_MAX) {
+			char *s = v;
+
+			for (uint32_t j = 0; j < OBJ_VERTICES; j++) {
+				ta_ov[i][j] = strtoul(s, &s, 0);
+				if (*s != (j + 1 < OBJ_VERTICES ? ':' : 0))
+					return -1;
+				s++;
+			}
+			ta_ov_set |= 1u << i;
+		}
 		else
 			return -1;
 	}
@@ -785,7 +836,14 @@ static int pix_mode = -1;
 /* --tex (SGX544, to test): the stock transfer's textured form; see the usage */
 static int tex_mode, tex_rb;
 static uint32_t tex_col = 0xff4080bf, tex_src_va;
-static uint32_t tex_w[12], tex_c[4];
+/*
+ * --tex's primary program: 12 data words (3 rows), then its code. The stock form has four code
+ * words (DOUTU, DOUTI, DOUTT, HALT); c4-c7 make room for a second DOUTI and the like.
+ */
+#define TEX_DATA_WORDS		12u
+#define TEX_CODE_WORDS_STOCK	4u
+#define TEX_CODE_WORDS_MAX	8u
+static uint32_t tex_w[TEX_DATA_WORDS], tex_c[TEX_CODE_WORDS_MAX];
 static uint32_t tex_w_set, tex_c_set;
 
 static int parse_tex(char *arg)
@@ -803,9 +861,9 @@ static int parse_tex(char *arg)
 			tex_col = v;
 		else if (!strcmp(t, "rb"))
 			tex_rb = !!v;
-		else if (t[0] == 'w' && sscanf(t + 1, "%u", &i) == 1 && i < 12)
+		else if (t[0] == 'w' && sscanf(t + 1, "%u", &i) == 1 && i < TEX_DATA_WORDS)
 			tex_w[i] = v, tex_w_set |= 1u << i;
-		else if (t[0] == 'c' && sscanf(t + 1, "%u", &i) == 1 && i < 4)
+		else if (t[0] == 'c' && sscanf(t + 1, "%u", &i) == 1 && i < TEX_CODE_WORDS_MAX)
 			tex_c[i] = v, tex_c_set |= 1u << i;
 		else
 			return -1;
@@ -855,7 +913,9 @@ static void print_words(const uint32_t *w, uint32_t n)
 #define USSE2_ST_R1_AT_R0_HIGH	0xf0220000u
 #define USSE2_WDF_LOW		0x00000000u	/* wdf */
 #define USSE2_WDF_HIGH		0xf9200000u
-#define PROBE_PIXELS		(64u * 64u)	/* the render's target, 64 x 64 pixels */
+#define PROBE_TARGET_PX		64u		/* the render's target, 64 x 64 pixels */
+#define PROBE_PIXELS		(PROBE_TARGET_PX * PROBE_TARGET_PX)
+#define PROBE_DUMP_STEP_PX	8u		/* --probe-dump's row and column, every 8 pixels */
 #define PROBE_PIXEL_0		0u
 #define PROBE_SKIPINV_SHIFT	23
 #define PROBE_LIMM_WORDS	2u
@@ -1084,6 +1144,15 @@ static void probe_report(const struct buf *dst)
 	printf("probe: 0x%08x (%u/%u)\n", v, same, PROBE_PIXELS);
 	if (!probe_dump)
 		return;
+	/* the target is 64 x 64 words, row by row: a row and a column, for a value that varies */
+	printf("probe: row 0 at x = 0, 8, ... 56, 63:");
+	for (uint32_t x = 0; x < PROBE_TARGET_PX; x += PROBE_DUMP_STEP_PX)
+		printf(" %08x", p[x]);
+	printf(" %08x\n", p[PROBE_TARGET_PX - 1]);
+	printf("probe: column 0 at y = 0, 8, ... 56, 63:");
+	for (uint32_t y = 0; y < PROBE_TARGET_PX; y += PROBE_DUMP_STEP_PX)
+		printf(" %08x", p[y * PROBE_TARGET_PX]);
+	printf(" %08x\n", p[(PROBE_TARGET_PX - 1) * PROBE_TARGET_PX]);
 	for (uint32_t k = 0; k < n; k++)
 		printf("probe: 0x%08x x%u\n", val[k], cnt[k]);
 	if (rest)
@@ -1592,12 +1661,29 @@ static void primary(const struct sgxtex_blit *b, const struct sgxtex_surface *ds
 		m[7] = X.bg & 0xfff00000u;
 		m[8] = 0x000e0e00;
 		m[9] = 0xcc03f03f;
-		for (int i = 0; i < 12; i++)
+		uint32_t nc = TEX_CODE_WORDS_STOCK, o[32], *k = ta_opri ? o : m;
+
+		for (uint32_t i = 0; i < TEX_CODE_WORDS_STOCK; i++)
+			m[TEX_DATA_WORDS + i] = code[i];
+		n = TEX_DATA_WORDS + TEX_CODE_WORDS_STOCK;
+		/* the keys change the drawn object's own program with --ta opri=1, else this one */
+		memcpy(o, m, sizeof(o));
+		for (uint32_t i = 0; i < TEX_DATA_WORDS; i++)
 			if (tex_w_set & 1u << i)
-				m[i] = tex_w[i];
-		for (int i = 0; i < 4; i++)
-			m[12 + i] = tex_c_set & 1u << i ? tex_c[i] : code[i];
-		n = 16;
+				k[i] = tex_w[i];
+		for (uint32_t i = TEX_CODE_WORDS_STOCK; i < TEX_CODE_WORDS_MAX; i++)
+			if (tex_c_set & 1u << i)
+				nc = i + 1;
+		for (uint32_t i = 0; i < nc; i++)
+			if (tex_c_set & 1u << i)
+				k[TEX_DATA_WORDS + i] = tex_c[i];
+		if (ta_opri) {
+			put(&pdsp, X.pds_primary + OBJ_PRI_OFF_BYTES, o, TEX_DATA_WORDS + nc);
+			printf("the object's primary PDS at 0x%08x:", X.pds_primary + OBJ_PRI_OFF_BYTES);
+			print_words(o, TEX_DATA_WORDS + nc);
+		} else {
+			n = TEX_DATA_WORDS + nc;
+		}
 	} else if (cand & CAND_pri_flag) {
 		m[0] = b->pds[0];			/* DOUTU word 0 */
 		m[1] = clear_w1_set ? clear_w1 : 0xa;	/* DOUTU word 1 */
@@ -1806,12 +1892,28 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		 * (sgx530-host-tiling.md: one stream per tile), so the walk does not read one tile's
 		 * stream for the next.
 		 */
-		uint32_t o[20] = { b.bg[0], b.bg[1], b.bg[2], 0x3f800000, 0xff4080bf, 0x3f800000,
-				   0xff4080bf, 0x3f800000, 0xff4080bf, 0x01d00200, 0x0000f000,
-				   0x4a304a30, 0x00000042, 0x40000000, 0x40004000, 0x3f800000,
-				   0x48004000, 0x3f800000, 0x40004800, 0x3f800000 };
-		uint32_t base = X.bg & 0xfff00000u, off = (ta_blk.va + 0x4800 + 9 * 4 - base) / 4;
+		/* the PDS words, the TSP words per vertex (ta_otsp), then the ISP words, the format
+		 * and sets' words and the vertices, as the working clear's object */
+		static const uint32_t isp[] = { 0x01d00200, 0x0000f000, 0x4a304a30 };
+		static const uint32_t vtx[] = { 0x40004000, 0x3f800000, 0x48004000, 0x3f800000,
+						0x40004800, 0x3f800000 };
+		uint32_t o[3 + OBJ_TSP_WORDS_MAX * OBJ_VERTICES + 5 + 6] = { b.bg[0], b.bg[1], b.bg[2] };
+		uint32_t isp_at = 3 + ta_otsp * OBJ_VERTICES, ow = 0;
+		uint32_t base = X.bg & 0xfff00000u, off = (ta_blk.va + 0x4800 + isp_at * 4 - base) / 4;
 		uint32_t st[4] = { 0x80000002, 0xc0000000 }, n = 2, nt = ta_nx * ta_ny, t;
+
+		for (uint32_t v = 0; v < OBJ_VERTICES; v++)
+			for (uint32_t k = 0; k < ta_otsp; k++)
+				o[3 + v * ta_otsp + k] = ta_ov_set & 1u << k ? ta_ov[k][v] :
+							 k == 0 ? OBJ_TSP_RHW_RAW_ONE :
+							 k == 1 ? OBJ_TSP_COLOUR_RAW_DEFAULT : 0;
+		ow = isp_at;
+		memcpy(o + ow, isp, sizeof(isp));
+		ow += (sizeof(isp) / sizeof(isp[0]));
+		o[ow++] = ta_ofmt_set ? ta_ofmt : OBJ_FMT_RHW_FLAG | FIELD_PREP(OBJ_FMT_WORDS_MASK, ta_otsp);
+		o[ow++] = ta_osets;
+		memcpy(o + ow, vtx, sizeof(vtx));
+		ow += (sizeof(vtx) / sizeof(vtx[0]));
 
 		/*
 		 * The object's PDS words are the block's: it runs the background's pixel program,
@@ -1821,9 +1923,13 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		 */
 		if (ta_ow1_set)
 			o[OBJ_PCTL_WORD] = ta_ow1;
+		if (ta_opri)
+			o[OBJ_PDS_PRI_WORD] += OBJ_PRI_OFF_BYTES / PDS_STATE_ADDR_UNIT_BYTES;
 		if (ta_st_form == 2) {
 			printf("--ta st=2: the object's PDS words %08x %08x %08x\n", o[0], o[OBJ_PCTL_WORD], o[2]);
-			put(&ta_blk, ta_blk.va + 0x4800, o, 20);
+			put(&ta_blk, ta_blk.va + 0x4800, o, ow);
+			printf("--ta st=2: the object:");
+			print_words(o, ow);
 			st[1] = 0x4488ffff, st[2] = 0x04000000 | off, st[3] = 0xc0000000, n = 4;
 		}
 		for (t = 0; t < nt && t < 64; t++)
@@ -3649,6 +3755,8 @@ int main(int argc, char **argv)
 	if (ta_mode) {		/* after the others, so their addresses don't move */
 		if (!core_cfg.usse2 || rgn_mode)
 			die("--ta is for the SGX544, without --rgn", EINVAL);
+		if (ta_opri && (obj_words || !tex_mode))
+			die("--ta opri=1 is for --tex, without -o (its program's place)", EINVAL);
 		ta_build();
 	}
 	for (uint32_t y = 0; y < 64; y++)

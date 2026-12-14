@@ -679,13 +679,13 @@ The word, low then high, as the hardware ran it:
 
 | field | bits | meaning | status |
 |---|---|---|---|
-| addend | l0-5 | pair number | **confirmed** (bit 0 on hardware, F4/F5; bits 1-5 by the corpus sweep) |
+| addend | l0-5 | pair number | **confirmed** (bit 0 on hardware, F4/F5; bits 1-2 on hardware, G1-G5; bits 3-5 by the corpus sweep) |
 | srcb | l6-11 | product operand, pair number | **confirmed** (bit 0, F6/F8) |
 | srca | l12-17 | product operand, pair number | **confirmed** (bit 0, F7/F8) |
 | sela | l18 | srca: lane 0 reads the pair's lane 1, and lane 1 reads 0 | **confirmed** (F24/F28; F35/F39/F41) |
 | — | l19, l20 | no change in either lane | **open** (F25/F26, F33/F34) |
-| selb | l21 | srcb: lane 0 reads the pair's lane 1; lane 1 unchanged | **confirmed** lane 0 (F27/F29); lane 1 **probable** (F36/F40) |
-| dst | l22-27 | destination pair number | **confirmed** for l22 (F14/F16); l23-27 **probable** (two compiler words read pairs 5 and 6) |
+| selb | l21 | srcb: lane 0 reads the pair's lane 1; lane 1 unchanged | **confirmed** lane 0 (F27/F29); lane 1 **confirmed** (F36/F40, G15) |
+| dst | l22-27 | destination pair number | **confirmed** for l22-24 (F14/F16, G6-G8); l25-27 **probable** (two compiler words read pairs 5 and 6) |
 | addend bank | l28-29 | 0 r, 2 pa | **confirmed** (F19, F22) |
 | srcb bank | l30-31 | 0 r, 2 pa | **confirmed** (F20, F22) |
 | dst bank | h0-1 | 0 r, 1 o, 2 pa | **confirmed** (r F14/F16, o F2-F8, pa F23/F48) |
@@ -742,6 +742,12 @@ r3 = 12.0, and r0 = 2.0, which the fma never wrote (F14, F15, F17). So the hardw
 hold off a dependent read here. Code must space them out itself. **confirmed** that two nops
 are enough; **open** whether one is, and whether the write or the read side is what lags.
 
+**Correction (C 2026-12-14): there is no hazard; F9-F13 all read r3.** Their `or` word is
+`20000180 50810009` in all five files, which is src1 = 3, so each read r3 whatever its
+comment says, and r3 held the fma's lane 1. Re-run with the right numbers, a read straight
+after the fma returns the right register: r2 = 3.75, r0 = 1.5 and r3 = 56.0 (H6-H8, set B).
+See "Ops on hardware" below for the rule. **confirmed**
+
 **sela's lane 1 reads zero.** With l18 set and the destination at pair 1, lane 1 came out as
 the addend alone: 3.0 with r1 = 3 (F35, F39, the second with r2 = 5 loaded so a lane-2 read
 would show) and 7.0 with r1 = 7 (F41). selb's lane 1 gave the plain r1*r1 + r1 (F36, F40).
@@ -762,19 +768,19 @@ when the two agree.
 | USSE1 op | USSE1 class | USSE2 class + opcode bits | status |
 |---|---|---|---|
 | fmad | 0x00 h9-10 | 0x00 (see the section above) | confirmed (elsewhere) |
-| fadd / fmul | 0x00 h9-10 | 0x01, l12 = 1 add, 0 mul | confirmed (elsewhere) |
-| fsub | 0x00 (fmad, negated) | 0x01, l12 = 1 with h5 set | confirmed |
-| frcp | 0x01 h9-10 = 0 | 0x06, h9-10 = 0 | confirmed |
-| frsq | 0x01 h9-10 = 1 | 0x06, h9-10 = 1 | confirmed |
-| flog2 | 0x01 h9-10 = 2 | 0x06, h9-10 = 2 | confirmed |
-| fexp2 | 0x01 h9-10 = 3 | 0x06, h9-10 = 3 | confirmed |
+| fadd / fmul | 0x00 h9-10 | 0x01, l12 = 1 add, 0 mul | confirmed (elsewhere); add **on hardware** (M10, H9, H11) |
+| fsub | 0x00 (fmad, negated) | 0x01, l12 = 1 with h5 set | confirmed; **on hardware**: h5 negates srcb (M11) |
+| frcp | 0x01 h9-10 = 0 | 0x06, h9-10 = 0 | confirmed; **on hardware** (two value sets) |
+| frsq | 0x01 h9-10 = 1 | 0x06, h9-10 = 1 | confirmed; **on hardware** (two value sets) |
+| flog2 | 0x01 h9-10 = 2 | 0x06, h9-10 = 2 | confirmed; **on hardware** (two value sets) |
+| fexp2 | 0x01 h9-10 = 3 | 0x06, h9-10 = 3 | confirmed; **on hardware** (two value sets) |
 | fsqrt | 0x01 h9-10 = 4 | **no word**: rsq (1) then rcp (0) | confirmed |
-| fmin | 0x03 h9 = 1 | 0x01, l12-14 = 5 | confirmed |
-| fmax | 0x03 h9 = 0 | 0x01, l12-14 = 6 | confirmed |
-| fdp2 | 0x02 | 0x03, l14 = 1, l15 = 0 | confirmed |
-| fdp3 | 0x02 | 0x03, l14 = 0, l15 = 0 | confirmed |
-| fdp4 | 0x02 | 0x03, l14 = 0, l15 = 1 | confirmed |
-| fdsx / fdsy | 0x04 h9 | 0x01, l12-14 = 3 / 4 | probable |
+| fmin | 0x03 h9 = 1 | 0x01, l12-14 = 5 | confirmed; **on hardware** (two value sets) |
+| fmax | 0x03 h9 = 0 | 0x01, l12-14 = 6 | confirmed; **on hardware** (two value sets) |
+| fdp2 | 0x02 | 0x03, l14 = 1, l15 = 0 | confirmed (compiler); **hardware open**: operand fields not found |
+| fdp3 | 0x02 | 0x03, l14 = 0, l15 = 0 | confirmed (compiler); **hardware open**: operand fields not found |
+| fdp4 | 0x02 | 0x03, l14 = 0, l15 = 1 | confirmed (compiler); **hardware open**: operand fields not found |
+| fdsx / fdsy | 0x04 h9 | 0x01, l12-14 = 3 / 4 | probable; hardware ran them, 0 on uniform input only |
 | fsubflr (fract) | 0x00 h9-10 = 3 | 0x01, l12-14 = 2 | probable |
 | floor, ceil | no USSE1 op | 0x01, l12-14 = 2; same word as fract, see below | probable |
 | abs, neg | modifiers, not ops | h6 (abs) and h5 (neg) on the source | confirmed |
@@ -1074,6 +1080,115 @@ differ between two words. `opcodes.txt` is the compiler's own opcode list
 The census above ran over every lab output instead -- `usse2/lab/*/o*/*.txt` and
 `.../*/*/o*/*.txt`, 2242 files, the 1185 class-0x01 words among them -- so its counts
 include the fma corner's own shaders and the u1 corpus, not only this corner's.
+
+### Ops on hardware (C 2026-12-14)
+
+The op map's words, run as the `--copy` round's pixel task on blitta40 (window 12: r0-r7
+are temporaries, pa0 = r10). Each probe loads floats with `limm`, runs one word with its
+banks and numbers rewritten to r, and writes o0 directly (dst bank 1, pair 0) or writes a
+register pair that an `or o0, rN, #0` reads back. Every result was uniform on 4096/4096
+pixels with no fault. 82 runs; probe files and the log are in
+`firmware/work/usse2/lab/ophw/` (`log.txt` holds each o0). The default value set is
+r0-r5 = 4, 0.5, 2, 16, 8, 0.25.
+
+**Class 0x06, the scalar functions, reads one scalar and writes it to the masked lanes of
+a pair.** Its fields differ from the fma's:
+
+| field | bits | meaning | status |
+|---|---|---|---|
+| mask | l0-1 | l0 writes lane 0, l1 lane 1; both lanes get the same value; 0 writes nothing (S2, S5, S8-S11) | **confirmed** |
+| src | l7-12 | pair number (l7: S3, l8: S7; the rest by the compiler's pa pairs 4-6) | **confirmed** l7-8 |
+| src bank | l30-31 | 0 r, 2 pa (S20) | **confirmed** |
+| srclane | h3 | 1 reads the pair's lane 1, 0 lane 0 (S12, S13) | **confirmed** |
+| dst | l21-26 | pair number (l21: S8; the compiler writes pa pairs 7 and 8) | **confirmed** l21, width **probable** |
+| dst bank | h0-1 | 0 r, 1 o (S8, S1) | **confirmed** |
+| op | h9-10 | 0 rcp, 1 rsq, 2 log2, 3 exp2 | **confirmed** |
+
+l6 changed nothing (S6). The compiler's vertex word `80000003 30800001` is
+`1/pa0` to both lanes of o pair 0.
+
+| # | word | input | expected | got |
+|---|---|---|---|---|
+| S1 | `00000003 30800001` | r0 = 4 | rcp 0.25 | 0.25 |
+| S3 | `00000083 30800001` | r2 = 2 | rcp 0.5 | 0.5 |
+| S7 | `00000103 30800001` | r4 = 8 | rcp 0.125 | 0.125 |
+| S12 | `00000001 30800009` | r1 = 0.5 | rcp 2.0 | 2.0 |
+| S13 | `00000081 30800009` | r3 = 16 | rcp 0.0625 | 0.0625 |
+| S20 | `80000001 30800001` | pa0 = 0.125 | rcp 8.0 | 8.0 |
+| S14 / S15 | `00000001 30800201` / `00000081 30800209` | r0 = 4 / r3 = 16 | rsq 0.5 / 0.25 | 0.5 / 0.25 |
+| S16 / S17 | `00000101 30800401` / `00000101 30800409` | r4 = 8 / r5 = 0.25 | log2 3 / -2 | 3.00000024 (0x40400001) / -1.99999964 (0xbffffffd) |
+| S18 / S19 | `00000081 30800601` / `00000001 30800609` | r2 = 2 / r1 = 0.5 | exp2 4 / 1.41421356 | 4.0 / 1.41421366 (0x3fb504f4) |
+
+rcp, rsq and exp2 of exact cases are exact; log2 is off by 1 to 3 units in the last
+place, and exp2(0.5) by one. **confirmed** for all four ops.
+
+**Class 0x01 keeps the fma's operand fields, without srca.** The sub-op sits in srca's slot
+(l12-14), and the two sources are the fma's addend (l0-5, bank l28-29) and srcb (l6-11,
+bank l30-31); the destination is l22-27 with bank h0-1.
+
+| field | bits | meaning | status |
+|---|---|---|---|
+| addend | l0-5 | pair number; reads per lane | **confirmed** (M1, M3, H12) |
+| srcb | l6-11 | pair number | **confirmed** (M3, M10) |
+| lane1b | l18 | set: srcb's lane 1 reads the pair's lane 1; clear: it reads lane 0 | **confirmed** (H12 4.25 = r0 + r5, H13 0.75 = r1 + r5) |
+| dst | l22-27 | pair number | **confirmed** l22-23 (M7, H9-H13) |
+| negb | h5 | srcb negated: add gives addend - srcb, min gives min(addend, -srcb) | **confirmed** (M9, M11) |
+| h3 | h3 | no change in lane 0 of an add or a min (M6, M12, M13): **not** the fma's negadd here | **confirmed** (no effect); meaning **open** |
+
+| # | word | values | expected | got |
+|---|---|---|---|---|
+| M1 / M2 | `00045002` / `00046002`, `08a44185` | r0 = 4, r4 = 8 | min 4 / max 8 | 4 / 8 |
+| M3 / M4 | `00045081` / `00046081`, `08a44185` | r4 = 8, r2 = 2 | min 2 / max 8 | 2 / 8 |
+| M5 | `00005002 08a44185` (l18 clear) | M1 | min 4 | 4 |
+| M9 | `00045002 08a441a5` | M1 | min(8, -4) = -4 | -4 |
+| M10 / M11 | `00041002 08a44185` / `...a5` | r0 = 4, r4 = 8 | add 12 / sub 4 | 12 / 4 |
+| H11 | `00401002 08a44184`, read r2 | r0 = 1, r4 = 10 | 11 | 11 |
+| H13 | `00441002 08a44184`, read r3 | r1 = 0.5, r5 = 0.25 | 0.75 | 0.75 |
+
+min and max are **confirmed** on hardware (two value sets each). The compiler's min/max
+words set l18, so a vector min reads both lanes of srcb.
+
+**The derivatives run but could not be checked.** `00003000 08a44185` (fdsx) and
+`00004000 08a44185` (fdsy) of r0 = 5 both gave 0.0, and fdsx of pa0 (the texture sample,
+`a0003000`) gave 0.0 too (X1-X3). A derivative of a uniform value is 0, so this shows only
+that the op does not pass its input through. This task has no per-pixel input: pa0 is the
+same sample on every pixel, and no coordinate register is known. **probable** stays.
+
+**The dot products are not decoded.** The compiler's dp3 and dp4 words with their banks
+cleared (`00112200 18818181`, `0011a080 18918181`), and the bare `00002000 18818181` and
+`00008000 18000001`, all wrote o0 with a value that differs per pixel (32-34 of 4096 alike),
+with r0-r7 all loaded and also with all eight set to 1.0, and with two nops before the end
+(D1-D10). So some operand reads outside the temporaries even when every number field
+visible here is 0. Class 0x03 carries many ops (h20-22 takes the values 0, 1, 2, 3 and 6
+across the lab outputs) and its operand layout is **open**.
+
+**The hazard rule: none.** A dependent read may follow an ALU write directly:
+
+- fma to r pair 1 (`00400000 00a09180`), then `or o0, rN` straight after: r2 = 3.75,
+  r3 = 56.0, r0 = 1.5 (H6-H8, set B; set A by F9/F10, which read r3 = 12.0);
+- with one nop between them: r2 = 6.0, r3 = 56.0 (H1, H4);
+- with an independent `limm r5` between them: r2 = 6.0 and 3.75 (H2, H5);
+- add (class 0x01) to r pair 1, read straight after: r2 = 12.0 and 11.0, r3 = 0.75
+  (H9, H11, H13).
+
+The "hazard" the fma section recorded was a mis-encoded read (see its correction).
+**confirmed** for class 0x00 and 0x01 (0 instructions; two value sets each).
+
+**fma fields, finished where the window reaches:**
+
+- **Destination l23 and l24 are pair-number bits.** l23 alone wrote r4 (6.0, G6); l22+l23
+  wrote r7 (56.0, G7); l24 wrote r8 (3.75, G8). **confirmed** l22-24.
+- **Source numbers bits 1 and 2.** srca pair 1, srcb pair 2, addend pair 3: 2*3 + 5 = 11
+  (G1); srca 3, srcb 1, addend 2: 5*2 + 3 = 13 (G2); all three pair 3: 30 (G3); srcb pair 4
+  (r8 = 7): 2*7 + 2 = 16 (G10); srca and srcb pair 4: 51 (G9); addend pair 4: 11 (G4).
+  **confirmed** bits 0-2 of all three.
+- **The r pairs number the whole register window.** Addend pair 5 read pa0 (= r10): 2*2 + 9
+  = 13 (G5). **confirmed**
+- **o is a source bank (code 1).** Addend bank 1 with o0 = 5 and then 3: 9 and 19 (G11,
+  G13); srcb bank 1: 12 and 16 (G12, G14). **confirmed**
+- **selb's lane 1 reads its own lane.** `00a00040 00a09180` (srcb pair 1, l21, dst pair 2),
+  read r5: r1*r3 + r1 = 3*5 + 3 = 18 (G15). With F36/F40, **confirmed**.
+- l19, l20 and the high bits h7-17, h19-26 are still **open**.
 
 ### 0x07: vector moves (oracle, 2026-12-13, re-measured 2026-12-13)
 

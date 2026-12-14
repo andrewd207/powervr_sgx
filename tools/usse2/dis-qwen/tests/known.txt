@@ -224,17 +224,17 @@ ca 40000000 00a09181 => ca  40000000 00a09181  fma opair0, rpair0, opair0, rpair
 #  d9  dot4   dot(a, b) (c2/dp4_l)
 #  da  fpma   mad, a * b + c (c2/mad_l)
 
-d0 90000038 81810006 => d0  90000038 81810006  sop2 cop=0~, aop=0~, raw[l0-15]=0x38, raw[l20-31]=0x900, raw[h0-26]=0x1810006
-d1 a0112140 89803526 => d1  a0112140 89803526  sop3l raw[l0-31]=0xa0112140, raw[h0-9]=0x126, raw[h11-20]=0x6, raw[h22-26]=0x6
-d2 b010214a 898071a6 => d2  b010214a 898071a6  sop3 raw[l0-31]=0xb010214a, raw[h0-9]=0x1a6, raw[h11-20]=0xe, raw[h22-26]=0x6
-d3 40101c40 89a21006 => d3  40101c40 89a21006  lrp1 raw[l0-31]=0x40101c40, raw[h0-9]=0x6, raw[h11-20]=0x42, raw[h22-26]=0x6
-d4 a0002042 9180f802 => d4  a0002042 9180f802  sopwm pa0~, pa0~, pa2~, dstfmt=0~, src1fmt=1~, src2fmt=1~, cop=0, aop=0, raw[l14-20]=0x0, raw[h2-8]=0x0, raw[h11-15]=0x1f, raw[h18]=0x0, raw[h22-26]=0x6
-d5 a0002042 9190fa02 => d5  a0002042 9190fa02  sopwm pa0~, pa0~, pa2~, dstfmt=0~, src1fmt=1~, src2fmt=1~, cop=1, aop=1, raw[l14-20]=0x0, raw[h2-8]=0x0, raw[h11-15]=0x1f, raw[h18]=0x0, raw[h22-26]=0x6
-d6 a0002042 90807982 => d6  a0002042 90807982  sopwm pa0~, pa0~, pa2~, dstfmt=0~, src1fmt=1~, src2fmt=1~, cop=0, aop=0, raw[l14-20]=0x0, raw[h2-8]=0x60, raw[h11-15]=0xf, raw[h18]=0x0, raw[h22-26]=0x2
-d7 a0002000 91b1fe02 => d7  a0002000 91b1fe02  sopwm pa0~, pa0~, #0~, dstfmt=0~, src1fmt=1~, src2fmt=0~, cop=3, aop=3, raw[l14-20]=0x0, raw[h2-8]=0x0, raw[h11-15]=0x1f, raw[h18]=0x0, raw[h22-26]=0x6
-d8 a0002042 c0800602 => d8  a0002042 c0800602  dot3 raw[l0-31]=0xa0002042, raw[h0-23]=0x800602, raw[h25-26]=0x0
-d9 a0002042 c1800602 => d9  a0002042 c1800602  dot4 raw[l0-31]=0xa0002042, raw[h0-23]=0x800602, raw[h25-26]=0x0
-da a0112042 c8800806 => da  a0112042 c8800806  fpma sat=1~, raw[l0-31]=0xa0112042, raw[h0-10]=0x6, raw[h12-26]=0x800
+d0 90000038 81810006 => d0  90000038 81810006  sop2 pa0~, dstfmt=0~, pa0~, src1fmt=0~, cg56~, src2fmt=0~, c1=8~, c2=0~, cop=0~, cs1c=0~, a1=0~, a2=4~, aop=0~, as1c=0~, aneg=0~, rpt=0~, end=0~, nosched=0~, skipinv=1~
+d1 a0112140 89803526 => d1  a0112140 89803526  sop3l pa0~, dstfmt=0~, pa4~, src0fmt=1~, pa2~, src1fmt=1~, pa0~, src2fmt=1~, c1=12~, c2=4~, cop=0~, a1=1~, a2=1~, cneg=0~, end=0~, nosched=0~, skipinv=1~
+d2 b010214a 898071a6 => d2  b010214a 898071a6  sop3 pa0~, dstfmt=0~, pa0~, src0fmt=1~, pa2~, src1fmt=1~, sa10~, src2fmt=1~, c1=14~, c2=4~, cop=0~, aop=0~, arev=0?, a=7~, end=0~, nosched=0~, skipinv=1~
+d3 40101c40 89a21006 => d3  40101c40 89a21006  lrp1 pa0~, dstfmt=0~, pa0~, src0fmt=1~, cg56~, src1fmt=0~, r0~, src2fmt=1~, c1=8~, c2=0~, aop=0~, cs=0~, l2=1~, l1=0~, end=0~, nosched=0~, skipinv=1~
+d4 a0002042 9180f802 => d4  a0002042 9180f802  sopwm pa0~, dstfmt=0~, pa0~, src1fmt=1~, pa2~, src2fmt=1~, c1=8~, c2=8~, mask=15~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
+d5 a0002042 9190fa02 => d5  a0002042 9190fa02  sopwm pa0~, dstfmt=0~, pa0~, src1fmt=1~, pa2~, src2fmt=1~, c1=8~, c2=8~, mask=15~, cop=1, aop=1, end=0~, nosched=0~, skipinv=1~
+d6 a0002042 90807982 => d6  a0002042 90807982  sopwm pa0~, dstfmt=0~, pa0~, src1fmt=1~, pa2~, src2fmt=1~, c1=6~, c2=0~, mask=15~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
+d7 a0002000 91b1fe02 => d7  a0002000 91b1fe02  sopwm pa0~, dstfmt=0~, pa0~, src1fmt=1~, #0~, src2fmt=0~, c1=8~, c2=8~, mask=15~, cop=3, aop=3, end=0~, nosched=0~, skipinv=1~
+d8 a0002042 c0800602 => d8  a0002042 c0800602  dot3 pa0~, dstfmt=0~, pa0~, src1fmt=1~, pa2~, src2fmt=1~, a1=0~, a2=3~, cs=0~, s1c=0~, s2c=0~, f4=0?, f6=0?, rpt=0~, s1ac=0~, as=0~, end=0~, nosched=0~, skipinv=1~, raw[l14]=0x0, raw[l18-20]=0x0
+d9 a0002042 c1800602 => d9  a0002042 c1800602  dot4 pa0~, dstfmt=0~, pa0~, src1fmt=1~, pa2~, src2fmt=1~, a1=0~, a2=3~, cs=0~, s1c=0~, s2c=0~, f4=0?, f6=0?, rpt=0~, s1ac=0~, as=0~, end=0~, nosched=0~, skipinv=1~, raw[l14]=0x0, raw[l18-20]=0x0
+da a0112042 c8800806 => da  a0112042 c8800806  fpma pa0~, dstfmt=0~, pa4~, src0fmt=1~, pa0~, src1fmt=1~, pa2~, src2fmt=1~, c0=0~, c1=0~, c2=0~, a0=0~, a1c=0~, a2c=0~, s0neg=0~, sat=1?, rpt=0~, end=0~, nosched=0~, skipinv=1~
 
 # The dot products and the move that feeds them, on hardware (usse2-isa.md,
 # "The dot products on hardware (C 2026-12-14)"). e0, e1, e4-e8 are compiled
@@ -268,3 +268,37 @@ e9 0011a200 189180e1 => e9  0011a200 189180e1  fdp4 opair0, wm=1, rpair0, sel0=0
 ea 0011a200 1891c081 => ea  0011a200 1891c081  fdp4 opair0, wm=1, rpair0, sel0=0, sel1=1, sel2=2, sel3=3, ib=0, bsw=4, absa=0, absb=1, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
 eb 00d1a200 18918180 => eb  00d1a200 18918180  fdp4 rpair3, wm=3, rpair0, sel0=0, sel1=1, sel2=2, sel3=3, ib=0, bsw=4, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
 ec 1011a200 18918081 => ec  1011a200 18918081  fdp4 opair0, wm=1, rpair0, sel0=0, sel1=1, sel2=2, sel3=3, ib=1, bsw=4, absa=0, absb=0, neg=0, raw[l29]=0x0, raw[h2-4]=0x0, raw[h9-13]=0x0, raw[h15-19]=0x3, raw[h23-26]=0x1
+
+# The rest of the 23-word lowp corpus (usse2/lab): the 14 words the census
+# block above does not already carry. Indices f0-fd keep clear of the ranges
+# above. Each comment names the lab file the word came from.
+#
+#  f0  sopwm  m_w's word (lowp/outp): c1=one c2=zero, mask=7
+#  f1  sopwm  g_ext_img_two's add (ext/oute4): c1=one c2=one, mask=15
+#  f2  sopwm  the census's vertex clamp move: c1=one c2=zero, src2 #0
+#  f3  dot3   d_3u's three-component dot (lowp/outp): a1=zero a2=x3
+#  f4  sopwm  s_mul_uu's multiply (lowp/outp): c1=s2 c2=zero
+#  f5  sopwm  f_mulu_l's multiply (fieldmap/o_u1): c1=s2 c2=zero
+#  f6  sopwm  s_mul_vi's multiply (lowp/outp): c1=s2a, the constant in sa10
+#  f7  fpma   p_mad_vu's mad (lowp/outp): src1 sa10, sat
+#  f8  fpma   the census blend's second half (b010a04c c8800806)
+#  f9  sop3   the census's vertex mix (b811204a 898071a6): c1=1-s2 c2=s0
+#  fa  sopwm  the census blend's first mul (b840214a 90807982): c1=s2 c2=zero
+#  fb  sopwm  fcos's word (opmap/out2): mask=3, c1=one c2=zero
+#  fc  sopwm  fsin's word (opmap/out2): mask=7, c1=one c2=zero
+#  fd  fpma   p_mad_uu's mad (lowp/outp): src1 sa12, sat
+
+f0 a0000000 91837002 => f0  a0000000 91837002  sopwm pa0~, dstfmt=0~, #0~, src1fmt=0~, #0~, src2fmt=0~, c1=8~, c2=0~, mask=7~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
+f1 a0000200 9180f802 => f1  a0000200 9180f802  sopwm pa0~, dstfmt=0~, pa4~, src1fmt=0~, pa0~, src2fmt=0~, c1=8~, c2=8~, mask=15~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
+f2 a0002000 91817802 => f2  a0002000 91817802  sopwm pa0~, dstfmt=0~, pa0~, src1fmt=1~, #0~, src2fmt=0~, c1=8~, c2=0~, mask=15~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
+f3 a120264a c0800602 => f3  a120264a c0800602  dot3 pa9~, dstfmt=0~, pa12~, src1fmt=1~, pa10~, src2fmt=1~, a1=0~, a2=3~, cs=0~, s1c=0~, s2c=0~, f4=0?, f6=0?, rpt=0~, s1ac=0~, as=0~, end=0~, nosched=0~, skipinv=1~, raw[l14]=0x0, raw[l18-20]=0x0
+f4 a140264a 90807982 => f4  a140264a 90807982  sopwm pa10~, dstfmt=0~, pa12~, src1fmt=1~, pa10~, src2fmt=1~, c1=6~, c2=0~, mask=15~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
+f5 b000204a 90807982 => f5  b000204a 90807982  sopwm pa0~, dstfmt=0~, pa0~, src1fmt=1~, sa10~, src2fmt=1~, c1=6~, c2=0~, mask=15~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
+f6 b000204a 908079c2 => f6  b000204a 908079c2  sopwm pa0~, dstfmt=0~, pa0~, src1fmt=1~, sa10~, src2fmt=1~, c1=7~, c2=0~, mask=15~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
+f7 b010a04a c8800806 => f7  b010a04a c8800806  fpma pa0~, dstfmt=0~, pa2~, src0fmt=1~, pa0~, src1fmt=1~, sa10~, src2fmt=1~, c0=0~, c1=0~, c2=0~, a0=0~, a1c=0~, a2c=0~, s0neg=0~, sat=1?, rpt=0~, end=0~, nosched=0~, skipinv=1~
+f8 b010a04c c8800806 => f8  b010a04c c8800806  fpma pa0~, dstfmt=0~, pa2~, src0fmt=1~, pa0~, src1fmt=1~, sa12~, src2fmt=1~, c0=0~, c1=0~, c2=0~, a0=0~, a1c=0~, a2c=0~, s0neg=0~, sat=1?, rpt=0~, end=0~, nosched=0~, skipinv=1~
+f9 b811204a 898071a6 => f9  b811204a 898071a6  sop3 pa0~, dstfmt=1~, pa4~, src0fmt=1~, pa0~, src1fmt=1~, sa10~, src2fmt=1~, c1=14~, c2=4~, cop=0~, aop=0~, arev=0?, a=7~, end=0~, nosched=0~, skipinv=1~
+fa b840214a 90807982 => fa  b840214a 90807982  sopwm pa2~, dstfmt=1~, pa2~, src1fmt=1~, sa10~, src2fmt=1~, c1=6~, c2=0~, mask=15~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
+fb e0000480 91813002 => fb  e0000480 91813002  sopwm pa0~, dstfmt=0~, sa9~, src1fmt=0~, #0~, src2fmt=0~, c1=8~, c2=0~, mask=3~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
+fc e0000480 91817002 => fc  e0000480 91817002  sopwm pa0~, dstfmt=0~, sa9~, src1fmt=0~, #0~, src2fmt=0~, c1=8~, c2=0~, mask=7~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
+fd f010264a c8800806 => fd  f010264a c8800806  fpma pa0~, dstfmt=0~, pa0~, src0fmt=1~, sa12~, src1fmt=1~, sa10~, src2fmt=1~, c0=0~, c1=0~, c2=0~, a0=0~, a1c=0~, a2c=0~, s0neg=0~, sat=1?, rpt=0~, end=0~, nosched=0~, skipinv=1~

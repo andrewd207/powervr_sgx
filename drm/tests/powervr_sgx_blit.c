@@ -248,6 +248,8 @@
  *              the TA pass itself, from DRM_POWERVR_SGX_EXT_SGX544_TA and the region array, and
  *              no probe_xfer_regs line is printed; tp=1 fills the tail-pointer page
  *              (0x0220) with 0x8040xxxx words as a working TA leaves it;
+ *              ow1=v the drawn object's word 1 (its pixel control word) is v, apart from the
+ *              background block's (by default the object takes the block's);
  *              the report lists every word of the block's first 0x2000 bytes the TA changed
  *
  * The SGX544 (USSE2, core id 0x0119; docs/porting/cores/sgx544-a31-plan.md stage 6) runs
@@ -503,6 +505,9 @@ static uint32_t ta_wk, ta_arr, ta_nx = 2, ta_ny = 2, ta_st_form, ta_notA, ta_tp;
 /* --ta: the VDM stream's address, for the kernel's TA pass (0 in the notA=1 mode) */
 static uint32_t ta_vdm_va;
 static int ta_pa1_set;	/* pa1= given: the bound derived from nx/ny is not used */
+/* --ta ow1=: the drawn object's word 1 (pixel control), apart from the background block's */
+static uint32_t ta_ow1;
+static int ta_ow1_set;
 /* --ta: the block's first 0x5000 bytes as written before the job, to report what the TA changed */
 static uint32_t ta_blk0[0x5000 / 4];
 #define TA_MARK_WORD 0xe1e1e1e1u
@@ -591,6 +596,8 @@ static int parse_ta(char *arg)
 			ta_notA = x;
 		else if (!strcmp(k, "tp") && x <= 1)
 			ta_tp = x;
+		else if (!strcmp(k, "ow1"))
+			ta_ow1 = x, ta_ow1_set = 1;
 		else
 			return -1;
 	}
@@ -861,13 +868,31 @@ static void print_words(const uint32_t *w, uint32_t n)
  * temporaries count up from r0 and the primary attributes take its top, pa0 at the window
  * less two. A temporary past the window reads another task's register and does not keep a
  * write. DOUTU word 0 b24-31 does not change it (C 2026-12-14).
+ *
+ * A drawn object's PDS state (its words 0-2 in the parameter buffer, as the TA writes them)
+ * carries the same word at word 1, and the object's pixel task takes its window from there,
+ * not from the background block's (sgx544-a31.md, "The drawn object's register window").
  */
 #define BG_PCTL_WORD			1u	/* the background block's word 1 */
+#define OBJ_PCTL_WORD			1u	/* a drawn object's word 1, the same word in its PDS state */
 #define BG_PCTL_WINDOW_MASK		GENMASK(29, 27)	/* registers / 4 */
 #define BG_PCTL_WINDOW_REGS_PER_UNIT	4u
+#define BG_PCTL_WINDOW_UNITS_MAX	4u	/* 16 registers, the most tested (20-28 untried) */
 #define PIXEL_TASK_PA_REGS		2u	/* pa0-pa1 at the window's top (the copy's sample in pa0) */
-#define PROBE_TASK_WINDOW_UNITS		((PROBE_TASK_TEMPS + PIXEL_TASK_PA_REGS + \
-					  BG_PCTL_WINDOW_REGS_PER_UNIT - 1) / BG_PCTL_WINDOW_REGS_PER_UNIT)
+#define TEX_TASK_TEMPS			0u	/* the --tex task: phas.i; or o0, pa0, #0 */
+#define TEX_RB_TASK_TEMPS		3u	/* --tex rb=1 adds r0 (the address) and r2 (pa0's copy) */
+#define TEX_STORE_TASK_TEMPS		2u	/* -s adds the store's r0 (the address) and r1 (the word) */
+
+/* A pixel control word with its window sized for temps temporaries and the attributes. */
+static uint32_t pctl_window_sized(uint32_t pctl, uint32_t temps)
+{
+	uint32_t units = (temps + PIXEL_TASK_PA_REGS + BG_PCTL_WINDOW_REGS_PER_UNIT - 1) /
+			 BG_PCTL_WINDOW_REGS_PER_UNIT;
+
+	if (units > BG_PCTL_WINDOW_UNITS_MAX)
+		die("the pixel task's registers are over the window's 16", E2BIG);
+	return (pctl & ~BG_PCTL_WINDOW_MASK) | FIELD_PREP(BG_PCTL_WINDOW_MASK, units);
+}
 
 /* The render's pixel shader is sgxtex_copy_shader, what programs() puts at X.copy_use. */
 #define PROBE_SHADER_OR		(2u)		/* its output step, `a0000000 28851001` */
@@ -1009,6 +1034,7 @@ static uint32_t probe_build(void)
 
 /* Each build's task into a new slot: the PBE's task after it, then. */
 static int copy_mode;	/* --copy: set by main(), before probe_upload() and programs() */
+static int probe_early;	/* the probe read and built before programs() (main()) */
 
 static void probe_upload(uint32_t n)
 {
@@ -1728,6 +1754,10 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		b.pds[2] = clear_w2;	/* ds1[0], DOUTU word 2 */
 		if (temps_set)
 			b.pds[0] = (b.pds[0] & 0x00ffffff) | temps_field << 24;
+		if (core_cfg.usse2 && tex_mode)	/* the window: the --tex task's temporaries and pa0-pa1 */
+			b.bg[BG_PCTL_WORD] = pctl_window_sized(b.bg[BG_PCTL_WORD],
+							       tex_rb ? TEX_RB_TASK_TEMPS :
+							       probe_set ? TEX_STORE_TASK_TEMPS : TEX_TASK_TEMPS);
 	} else if (clr) {	/* --probe: the clear round's task is the probe's too (as the render's),
 				 * the clear shader at clear_use's 0x80 slot, the probe's words at X.copy_use */
 		sgxtex_clear_pixel_program_temps(b.pds, clear_use, PROBE_TASK_TEMPS);
@@ -1735,8 +1765,7 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		b.pds[1] = clear_w1;
 		b.pds[2] = clear_w2;
 		if (core_cfg.usse2)	/* the window that holds the temporaries and pa0-pa1 */
-			b.bg[BG_PCTL_WORD] = (b.bg[BG_PCTL_WORD] & ~BG_PCTL_WINDOW_MASK) |
-					     FIELD_PREP(BG_PCTL_WINDOW_MASK, PROBE_TASK_WINDOW_UNITS);
+			b.bg[BG_PCTL_WORD] = pctl_window_sized(b.bg[BG_PCTL_WORD], PROBE_TASK_TEMPS);
 	}
 	if (tex_douti_set && !clr)
 		b.pds[3] = tex_douti;
@@ -1784,7 +1813,16 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		uint32_t base = X.bg & 0xfff00000u, off = (ta_blk.va + 0x4800 + 9 * 4 - base) / 4;
 		uint32_t st[4] = { 0x80000002, 0xc0000000 }, n = 2, nt = ta_nx * ta_ny, t;
 
+		/*
+		 * The object's PDS words are the block's: it runs the background's pixel program,
+		 * so its word 1 carries the window submit() sized for that program's temporaries
+		 * (pctl_window_sized()). The object's task takes its window from this word, not
+		 * the block's (C 2026-12-14). ow1=: the object's word apart from the block's.
+		 */
+		if (ta_ow1_set)
+			o[OBJ_PCTL_WORD] = ta_ow1;
 		if (ta_st_form == 2) {
+			printf("--ta st=2: the object's PDS words %08x %08x %08x\n", o[0], o[OBJ_PCTL_WORD], o[2]);
 			put(&ta_blk, ta_blk.va + 0x4800, o, 20);
 			st[1] = 0x4488ffff, st[2] = 0x04000000 | off, st[3] = 0xc0000000, n = 4;
 		}
@@ -2090,11 +2128,13 @@ static void usse2_clear(uint32_t dst)
 		sgxtex_usse2_probe_store(clear_shader, probe_addr, PROBE_WORD);
 		pre = SGXTEX_USSE2_PROBE_WORDS;
 	}
-	if (tex_mode && copy_mode && probe_file) {
+	if (tex_mode && (copy_mode || ta_3d) && probe_file) {
 		/*
 		 * --copy --probe: on the SGX544 the copy is this clear's round (the --tex task,
 		 * then the end-of-tile copy tasks), so the probe replaces this task: the same
-		 * fa440700 ... or o0, pa0, #0 frame with the probe's words between.
+		 * fa440700 ... or o0, pa0, #0 frame with the probe's words between. --ta r3d=1
+		 * --tex --probe: the render's background and its drawn object (st=2) run this
+		 * task too, so the probe is the drawn object's pixel task.
 		 */
 		uint32_t tail = PROBE_TAIL_WORDS, cut = probe_prog_n - tail;
 
@@ -3426,7 +3466,8 @@ int main(int argc, char **argv)
 	 * probe_prog and uploads with the static programs (0x000-0x200, once: a later upload
 	 * below that end is refused). So the probe is read and built before programs().
 	 */
-	if (probe_file && copy_mode) {
+	probe_early = probe_file && (copy_mode || (ta_mode && tex_mode));
+	if (probe_early) {	/* --ta --tex --probe too: usse2_clear() splices it into the --tex task */
 		if (probe_load())
 			return 2;
 		probe_build();
@@ -3497,7 +3538,7 @@ int main(int argc, char **argv)
 		die("-s is for the SGX544's own clear", EINVAL);
 	if (probe_file) {	/* the pixel task's code, before programs() names its slot and after
 				   * the image's kinds settle the clear it follows */
-		if (!copy_mode && probe_load())	/* --copy read it before programs() */
+		if (!probe_early && probe_load())	/* --copy and --ta --tex read it before programs() */
 			return 2;
 		probe_upload(probe_build());
 	}

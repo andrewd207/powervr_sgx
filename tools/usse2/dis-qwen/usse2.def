@@ -259,8 +259,33 @@ ld h27-31=0x1d mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c dst:reg
 # harness has no option that reaches a UniFlex destination.
 # --------------------------------------------------------------------------
 
-# fma: class 0x00. 'a0000084' is the one-word form's product word.
-fma h27-31=0x00 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c addend:l1-5:c prod1:l7-11:p prod0:l13-17:p
+# fma: class 0x00, as the hardware runs it (usse2-isa.md, "fma on hardware
+# (C 2026-12-14)"). This replaces the corpus reading above for class 0x00 only.
+# One 64-bit word is one fma over a register PAIR: lane 0 and lane 1 are the
+# pair's two 32-bit registers, so every number below counts pairs (rpair1 is
+# r2 and r3). The compiler's vec4 fma is two such words, one per pair.
+#
+#   dst    bank h0-1 (0 r, 1 o, 2 pa), pair number l22-27. Bit 0 (l22) is
+#          hardware; bits 1-5 come from two compiler words (pairs 5 and 6).
+#   addend bank l28-29 (0 r, 2 pa), pair number l0-5.
+#   srcb   product operand, bank l30-31 (0 r, 2 pa), pair number l6-11.
+#   srca   product operand, bank h2 (0 r, 1 pa), pair number l12-17. h2 is this
+#          bank, not the "multiply form" the corpus read.
+#   sela   l18: srca's lane 0 reads the pair's lane 1, and its lane 1 reads 0.
+#   selb   l21: srcb's lane 0 reads the pair's lane 1; its lane 1 unchanged.
+#   h3 negates the addend, h4 is its abs, h5 negates the product, h6 is srcb's
+#   abs and h18 srca's.
+# Bank code 1 in l28-31 (o in the generic table) was not tried here, so it
+# stays out of the pair table and prints as bank1:N. l19 and l20 changed
+# neither lane in the probes and stay raw.
+bank fpdst 0 rpair
+bank fpdst 1 opair
+bank fpdst 2 papair
+bank fpsrc 0 rpair
+bank fpsrc 2 papair
+bank fpsrc0 0 rpair
+bank fpsrc0 1 papair
+fma h27-31=0x00 dst:reg:bank=h0-1,num=l22-27,table=fpdst:p srca:reg:bank=h2,num=l12-17,table=fpsrc0:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c sela:l18:c selb:l21:c negadd:h3:c absadd:h4:c negprod:h5:c absb:h6:c absa:h18:c
 # add: class 0x01 with the sub-op l12-14 = 1. The page's op map gives add and
 # fsub both this value, with h5 picking fsub; h5 is named, not fixed, so the
 # two print as one form with the bit shown.

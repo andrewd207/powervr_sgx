@@ -685,7 +685,7 @@ when the two agree.
 | fdp4 | 0x02 | 0x03, l14 = 0, l15 = 1 | confirmed |
 | fdsx / fdsy | 0x04 h9 | 0x01, l12-14 = 3 / 4 | probable |
 | fsubflr (fract) | 0x00 h9-10 = 3 | 0x01, l12-14 = 2 | probable |
-| floor, ceil | no USSE1 op | 0x01, l12-14 = 2; h5 does not choose (census 2026-12-14) | probable |
+| floor, ceil | no USSE1 op | 0x01, l12-14 = 2; same word as fract, see below | probable |
 | abs, neg | modifiers, not ops | h6 (abs) and h5 (neg) on the source | confirmed |
 | mov / movc | 0x05 | 0x07 (the move) and 0x09/0x0f (the compare) | probable |
 | efo | 0x07 | not asked for | — |
@@ -719,8 +719,89 @@ reading of them, but as the low two bits of this field and not two separate bits
 
 The census also weighs the floor family's h5: 93 of the 95 `010` words leave it clear and
 the two that set it are `floor(u) + v`, where it is the addend's negate rather than a
-floor/ceil choice. So **h5 does not pick floor from ceil**; nothing in the corpus does,
-and which bit does is **open**.
+floor/ceil choice. So **h5 does not pick floor from ceil**. Which bit does was settled
+afterwards by the rounding lab below: **no bit does**, because sub-op 2 is one operation.
+
+#### The rounding family: sub-op 2 is one op, and the compiler builds the rest (C 2026-12-14)
+
+The question was which bits of l12-14 = 2 pick fract from floor from ceil from trunc.
+The answer is that there are no such bits: **`floor` and `ceil` compile to the same word,
+and so does `fract`'s own word in some frames.** Three frames were run, each a family of
+shaders identical except for the one function, with the same operand and the same
+component, vertex and fragment, over 19 shader files and 96 class-0x01 sub-op-2 words:
+
+- **The multiply frame.** `vec4 w = vec4(op(a0)); gl_Position = vec4(w.xyzw) * a1` --
+  `op(a0)` and `a1` in every shader, one function changed. The op's word is byte-identical
+  for `floor` and `ceil` (`4f00203c 08824f80` in five independent shader sets that used
+  this frame), and differs from `fract`'s (`0f042f3c 08a44f84`) only in the operand and
+  immediate fields, not in any selector: the differing bits are l8-l11, l18, l30, h2, h17,
+  h18 and h21, none of them a sub-op or a mode bit. The sets are `fe.glsl`, `fg.glsl`,
+  `fl.glsl`, `fk.glsl` and `fm.glsl` under `usse2/lab/round/`, each its own file with its
+  own compile. **probable**, not confirmed, because the same shader shape was not held
+  across two stages: only vertex shaders gave a fixed shape whose word could be read, the
+  fragment stage's float work landing in the secondary program (read there, and the same
+  conclusion, but by census rather than by a held shape).
+- **The add frame** (`op(a0) + a1`) gives `floor` `8f0420bc 08a44fa4`, `ceil`
+  `800420bc 08a44185` and `fract` `0f042f3c 08a44f84`. Here the three do differ, but only
+  because libusc scheduled the add differently around each: `floor`'s word carries h5 and
+  the addend's negate, `ceil`'s carries a `limm` of 1.0 in the same slot the other two use
+  for a uniform load. All three still read l12-14 = 2.
+- **The subtract frame** behaves the same way as the add frame.
+
+The compiler's own op list carries `FRC` (13), `FLR` (14), `RND` (17) and `CEIL` (18), so
+the four functions are four distinct UniFlex ops, but `run.sh`'s `-u FROM:TO` rewrite
+settles what reaches the word: rewriting `FRC` to `RND` in the multiply frame turns
+`fract`'s word into `floor`'s and `ceil`'s (`4f00203c 08824f80`), while rewriting `FLR`
+or `CEIL` to `RND` leaves all three words unchanged -- so `RND` is not a fourth rounding
+mode the word can name, and `FLR`/`CEIL` already share one word. The four rewrites and
+the baseline, one table: `usse2/lab/round/rndtable.sh` over `orn/`.
+
+**trunc is not an op at all.** GLSL ES 1.00 has no `trunc`, and the compiler's expansion
+of one written as `sign(x) * floor(abs(x))` is `ABS`, `FLR`, `SGN`, `MUL`, `SUB` -- five
+UniFlex ops over several words, with `SGN` in class 0x07, not class 0x01. The earlier
+`ktrunc` shader (`u - floor(u)`) produced a single sub-op-2 word
+(`08a44784`), the same word `fract` produces: it measured `fract`, not `trunc`.
+`sign` never yields a sub-op-2 word (`SGN` compiles to three class-0x07 words). `mod`
+does reach sub-op 2, but as part of its own expansion: `DIV`, `FLR`, `MUL`, `SUB`, so
+`mod` is a sequence with a floor inside it, not a fourth rounding mode.
+
+So the l12-14 census reading stands, and the "floor family" is **one** operation, not a
+family that a bit picks within.
+
+The field itself was pinned twice with no `warn:` and four distinct values, once per
+frame, and both print the same three lines. Over `usse2/lab/round/ofe` word 2
+(`m61.txt`: `sub=0 cmul.txt 2`, `sub=1 cadd.txt 2`, `sub=5 cmin.txt 2`, `sub=6 cmax.txt 2`,
+the four two-source ops at one program length):
+
+    sub: 4 variants, 4 distinct values, class 0x01
+      l12  sub[0]
+      l13  sub[1]
+      l14  sub[2]
+    fields:
+      sub[0..2] at l12-l14
+
+and over `ofg` word 0 (`m70.txt`, the same four at the other frame's word 0):
+
+    sub: 4 variants, 4 distinct values, class 0x01
+      l12  sub[0]
+      l13  sub[1]
+      l14  sub[2]
+    fields:
+      sub[0..2] at l12-l14
+
+What could not be pinned is a bit *inside* sub-op 2, and that is the finding: every
+manifest of the three functions alone prints `1 distinct values`, with no `warn:` and no
+confounder, because the word really is the same. `m62.txt`, `m71.txt` to `m74.txt` are
+those runs. A field is **confirmed** only when it is the sole fit with no warn, and a
+three-variant run under four distinct values would be **probable** at best in any case,
+so nothing here is added to the confirmed set.
+
+Manifests (compiler workspace `usse2/lab/round/`): the shaders are `fe.glsl` to `fp.glsl`
+(one function per shader, fixed frames); `m61.txt` and `m70.txt` are the fieldmap runs
+that pin the field itself, `m62.txt`, `m71.txt` to `m74.txt` the ones that look for a
+bit inside sub-op 2 and find none. `tab.sh`/`tab.awk` print a shader's main-program
+words by class and sub-op; `sectab.sh`/`sec.awk` do the same for a fragment shader's
+secondary program, where the fragment stage's float work lands.
 
 **Is the order kept?** No. USSE1's order runs fmad (0x00), scalar (0x01), dot (0x02),
 min/max (0x03), derivative (0x04), move (0x05), efo (0x07), pack (0x08) -- one class per

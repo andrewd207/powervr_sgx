@@ -116,3 +116,22 @@
 49 00444000 08a44184 => 49  00444000 08a44184  fdsy mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x0, raw[l15-31]=0x88, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x14883
 50 8f0411fc 08a44784 => 50  8f0411fc 08a44784  fadd mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x1fc, raw[l15-31]=0x11e08, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1488f
 51 8f0401fc 08a44784 => 51  8f0401fc 08a44784  fmul mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x1fc, raw[l15-31]=0x11e08, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1488f
+
+# The rounding lab of 2026-12-14 (usse2/lab/round): sub-op 2 is ONE operation,
+# so these are three ffract words, not three forms. Words 52 and 53 are the
+# byte-identical 'floor' and 'ceil' words of a frame whose only change is the
+# function ('vec4 w = vec4(op(a0)); gl_Position = vec4(w.xyzw) * a1', vertex),
+# from five separate shader sets; 54 is 'fract' in the same frame, which differs
+# from them only in its operand and immediate fields, never in l12-14. 55 is
+# 'floor' in the add frame ('floor(a0) + a1'), where libusc scheduled the add
+# differently and the word carries h5 as the addend's negate.
+#
+#  52  ffract (floor, the multiply frame -- 4f00203c 08824f80)
+#  53  ffract (ceil, the multiply frame -- the SAME word)
+#  54  ffract (fract, the multiply frame)
+#  55  ffract (floor, the add frame; h5 is the addend's negate)
+
+52 4f00203c 08824f80 => 52  4f00203c 08824f80  ffract mulmod=0~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x3c, raw[l15-31]=0x9e00, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1049f
+53 4f00203c 08824f80 => 53  4f00203c 08824f80  ffract mulmod=0~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x3c, raw[l15-31]=0x9e00, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1049f
+54 0f042f3c 08a44f84 => 54  0f042f3c 08a44f84  ffract mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0xf3c, raw[l15-31]=0x1e08, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1489f
+55 8f0420bc 08a44fa4 => 55  8f0420bc 08a44fa4  ffract mulmod=1~, negadd=0, negprod=1, absprod=0, raw[l0-11]=0xbc, raw[l15-31]=0x11e08, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1489f

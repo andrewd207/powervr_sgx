@@ -389,7 +389,7 @@ settled**, and with them which word 0/1 bit is a bank.
 
 **The uniform source is a 4-word load.** When a source is a uniform the compiler emits
 first a four-word load of the uniform (`limm` control word with class 0x03, words
-0xaf998002/0x40c00dbc — not this class's) and the fma then takes the loaded
+0xaf998002/0x40c00dbc — not this class's; note: that pair's h27-31 reads 0x08, not 0x03, so "class 0x03" names some other word of the load or is a slip, unchecked) and the fma then takes the loaded
 temporary as a source. No uniform register field was found to sit in the fma's own words:
 varying the uniform's index and the uniforms declared before it moved no fma word, but
 the load's class and the program's length differed. Re-run here as separate 0/1 pairs

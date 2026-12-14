@@ -31,6 +31,7 @@
 //   -d             add the UniFlex program ("uf" lines) to NAME.txt
 //   -u FROM:TO     rewrite UniFlex opcode FROM to TO before compiling
 //   -s K:S:TYPE:NUM[:W2]  set source S of UniFlex instruction K (see uniflex_pass)
+//   -D K:NUM       set UniFlex instruction K's destination register number
 //   -x OFF:MASK    XOR the libusc parameter word at byte OFF, HW compile only
 
 #ifndef USSE2C_GLIBC
@@ -135,6 +136,18 @@ static int rewrites;
 static uint32_t set_inst[MAX_SETS], set_src[MAX_SETS], set_type[MAX_SETS], set_num[MAX_SETS];
 static int set_w2[MAX_SETS];
 static int sets;
+/* -D K:NUM sets the K-th UniFlex instruction's destination register number,
+ * which is word 1 of the instruction (byte 4): word 0 is the opcode and the
+ * words after it are flags, so this is the only number an instruction has.
+ * Its type is left alone -- -s cannot reach a destination and -x only touches
+ * the parameter block, so without this there was no way to vary one. Observed:
+ * a program's instructions take destination temporaries 0, 1, 2 ... in the
+ * order they appear, and an instruction that writes an output carries 0 there
+ * with word 2 set to 0x10. */
+#define UF_DST 4
+#define MAX_DSTS 16
+static uint32_t dst_inst[MAX_DSTS], dst_num[MAX_DSTS];
+static int dsts;
 static int dump_uf;
 static FILE *uf_out, *uf_tmp;
 
@@ -151,6 +164,11 @@ static void uniflex_pass(uint32_t *q)
 				if (set_w2[i] >= 0)
 					src[2] = set_w2[i];
 			}
+		}
+		/* Same place and same time as the sources: before both compiles. */
+		for (i = 0; i < dsts; i++) {
+			if (dst_inst[i] == (uint32_t)k)
+				q[UF_DST / 4] = dst_num[i];
 		}
 		for (i = 0; i < rewrites; i++) {
 			if (q[0] == rewrite_from[i]) {
@@ -478,12 +496,17 @@ int main(int argc, char **argv)
 				sets++;
 			argv += 2;
 			argc -= 2;
+		} else if (argc > 2 && !strcmp(argv[1], "-D") && dsts < MAX_DSTS) {
+			if (sscanf(argv[2], "%u:%u", &dst_inst[dsts], &dst_num[dsts]) >= 2)
+				dsts++;
+			argv += 2;
+			argc -= 2;
 		} else {
 			break;
 		}
 	}
 	if (argc != 3 && !list_ops) {
-		fprintf(stderr, "usage: usse2c [-l] [-d] [-x BYTEOFF:MASK] [-u FROM:TO]... [-s K:S:TYPE:NUM]... "
+		fprintf(stderr, "usage: usse2c [-l] [-d] [-x BYTEOFF:MASK] [-u FROM:TO]... [-s K:S:TYPE:NUM]... [-D K:NUM]... "
 			"CORPUS.glsl OUTDIR\n");
 		return 2;
 	}

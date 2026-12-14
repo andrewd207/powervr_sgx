@@ -349,9 +349,41 @@ fdsy h27-31=0x01 l12-14=0x4 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
 # x=0 y=1 z=2 w=3), the destination output slot (l19-21) and the source bank
 # bit l30. The source register slot l7-l8 is unproven and the rest of the word
 # is unconfirmed, so those stay raw.
+#
+# The 2026-12-14 re-run adds two negatives and one withdrawal, all on the page:
+#   - eight attributes feeding one gl_Position give one word each and no field
+#     at all, so no source register number reaches a move and l7-l8 is not a
+#     slot;
+#   - seven write masks give no field, so a move carries no lane enables
+#     (unlike the 0x08 pack below);
+#   - the source bank's l30/l6/l8 became confounders over five source kinds,
+#     so srcbank is no longer claimed and stays raw.
 # --------------------------------------------------------------------------
 
-vmov h27-31=0x07 sel:l6,h3:p dstslot:l19-21:c srcbank:l30:p
+vmov h27-31=0x07 sel:l6,h3:p dstslot:l19-21:c
+
+# --------------------------------------------------------------------------
+# 0x08, the conversions and the fragment colour pack.
+#
+# Every fragment shader ends in one of these words. Four output lanes each
+# select their own input component (x=0 y=1 z=2 w=3), in four places of the low
+# word: lane 0's two bits are NOT adjacent, l0 the low bit and l7 the high one,
+# and lanes 1 to 3 are adjacent pairs at l16-17, l14-15 and l19-20. Each is
+# confirmed on its own (one lane varied, the other three fixed, four variants,
+# the only fit, no warn), and the eight swizzles that repeat no lane agree when
+# all four are read together. The broadcast swizzles (one component in all four
+# lanes) set h16 and clear l1 instead, so they do not fill these selects.
+#
+# The write mask is one-hot per lane at h2-h5: bit 2+k set when lane k is
+# written. Seven masks, the field's only fit, every word checked by hand.
+#
+# The float-to-unorm conversion is not an operand of this word: the same pack
+# comes out for a bare varying, a product and a sum, so nothing here names it.
+# Precision has two outcomes (highp, and mediump/lowp together), so h9, h10 and
+# h16 are not decoded. The source register number never reaches the word.
+# --------------------------------------------------------------------------
+
+pck h27-31=0x08 sel0:l0,l7:c sel1:l16-17:c sel2:l14-15:c sel3:l19-20:c mask:h2-5:c broadcast:h16:c
 
 # --------------------------------------------------------------------------
 # 0x06, the scalar functions.

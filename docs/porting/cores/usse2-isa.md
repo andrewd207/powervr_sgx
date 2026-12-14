@@ -756,6 +756,23 @@ undecoded high bits) is **open**.
 
 #### The fma's high bits (C 2026-12-14)
 
+**On hardware (C 2026-12-14).** Eight probes (`lab/fmahi/probe/`). Inputs r0-r3 = 2, 3, 0.5, 5;
+the fma `00400000 00a09180` writes pair 1 (r2, r3) from pair 0 and gives r3 = 12.0 (3*3 + 3). Each probe
+changes one bit:
+
+- h7 cleared: r2 keeps 0.5. h8 cleared: r3 keeps 5.0. So **h7 and h8 are the write mask** for lanes
+  0 and 1. **confirmed**.
+- h21 cleared: r3 = 9.0. h12 cleared: 9.0. h15 cleared: 11.0. With a bit clear, that source's lane 1
+  reads its lane 0, i.e. a broadcast. So **h21 = srca, h12 = srcb, h15 = addend: vec (1) or
+  broadcast scalar (0)**. **confirmed** for h15. Both product sources here are pair 0, so the
+  srca/srcb split rests on the compiler families (**probable**).
+- h13 set: r3 = 9.0, not the 11.0 an addend lane select would give. So **h13 is not the
+  addend's lane**: it moves a product source's lane 1, and which one is open (both read pair 0).
+  The compiler reading below is **withdrawn** for h13.
+- l19-20 set: 12.0, unchanged. **Inert** in this probe.
+
+All 4096/4096, no faults.
+
 The compiler settles three of the four groups left open above, on the PC only; the hardware
 has not run any of them. Each family below varies one property and holds the rest fixed, and
 the tables come from `fieldmap.sh` over the runs in `firmware/work/usse2/lab/fmahi/`

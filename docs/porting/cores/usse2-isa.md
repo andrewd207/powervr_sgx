@@ -683,9 +683,9 @@ when the two agree.
 | fdp2 | 0x02 | 0x03, l14 = 1, l15 = 0 | confirmed |
 | fdp3 | 0x02 | 0x03, l14 = 0, l15 = 0 | confirmed |
 | fdp4 | 0x02 | 0x03, l14 = 0, l15 = 1 | confirmed |
-| fdsx / fdsy | 0x04 h9 | 0x01, l13 / l14 | probable |
+| fdsx / fdsy | 0x04 h9 | 0x01, l12-14 = 3 / 4 | probable |
 | fsubflr (fract) | 0x00 h9-10 = 3 | 0x01, l12-14 = 2 | probable |
-| floor, ceil | no USSE1 op | 0x01, l12-14 = 2, h5 chooses | probable |
+| floor, ceil | no USSE1 op | 0x01, l12-14 = 2; h5 does not choose (census 2026-12-14) | probable |
 | abs, neg | modifiers, not ops | h6 (abs) and h5 (neg) on the source | confirmed |
 | mov / movc | 0x05 | 0x07 (the move) and 0x09/0x0f (the compare) | probable |
 | efo | 0x07 | not asked for | — |
@@ -705,9 +705,22 @@ add and mul. Within it, **l12-14** is the sub-op: `101` min, `110` max, `010` fr
 the floor family, `001` add, `000` mul. abs and neg are *not* in that field -- in a fixed
 shape they are a source modifier in the high word (h6 and h5), which is why an `abs(a) + b`
 and an `a + b` differ in one bit and nothing in the low word. The dot width is **l15**,
-with l14 set for the two-component case only. The derivatives sit in the same class at
-l13 (dFdx) and l14 (dFdy), one bit each; they were seen in a fragment shader only, so
-they stay **probable**.
+with l14 set for the two-component case only.
+
+**The derivatives are in the same three-bit field, not at l13 and l14 one bit each**
+(census, 2026-12-14). Every class-0x01 word of the lab outputs was counted by its
+l12-14 value: 706 words at `000`, 284 at `001`, 95 at `010`, 31 at `011`, 29 at `100`,
+23 at `101`, 17 at `110`, and none at `111`. The 31 words the dFdx shaders produced all
+read `011` and the 29 the dFdy shaders produced all read `100`, so dFdx is sub-op 3 and
+dFdy sub-op 4; l13 is set in all 31 and l14 in all 29, which is the page's earlier
+reading of them, but as the low two bits of this field and not two separate bits. Sub-op
+`111` never appears. Both derivatives were seen in a fragment shader only, so they stay
+**probable**.
+
+The census also weighs the floor family's h5: 93 of the 95 `010` words leave it clear and
+the two that set it are `floor(u) + v`, where it is the addend's negate rather than a
+floor/ceil choice. So **h5 does not pick floor from ceil**; nothing in the corpus does,
+and which bit does is **open**.
 
 **Is the order kept?** No. USSE1's order runs fmad (0x00), scalar (0x01), dot (0x02),
 min/max (0x03), derivative (0x04), move (0x05), efo (0x07), pack (0x08) -- one class per
@@ -748,6 +761,10 @@ are `out2` to `out17`, one directory per shader set, each `NAME.txt` from
 dump names for it; `pairsall.sh` does the same over every set; `bd.sh` prints which bits
 differ between two words. `opcodes.txt` is the compiler's own opcode list
 (`usse2c -l`), and the `-d` dump's word 1 is its decimal opcode number.
+
+The census above ran over every lab output instead -- `usse2/lab/*/o*/*.txt` and
+`.../*/*/o*/*.txt`, 2242 files, the 1185 class-0x01 words among them -- so its counts
+include the fma corner's own shaders and the u1 corpus, not only this corner's.
 
 ### 0x07: vector moves (oracle, 2026-12-13, re-measured 2026-12-13)
 

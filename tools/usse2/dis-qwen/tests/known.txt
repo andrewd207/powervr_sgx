@@ -95,3 +95,24 @@
 42 813d4445 18818102 => 42  813d4445 18818102  fdp2 raw[l0-13]=0x445, raw[l16-31]=0x813d, raw[h0-26]=0x818102
 43 81112206 18818102 => 43  81112206 18818102  fdp raw[l0-31]=0x81112206, raw[h0-26]=0x818102
 44 8151a207 18918082 => 44  8151a207 18918082  fdp4 raw[l0-14]=0x2207, raw[l16-31]=0x8151, raw[h0-26]=0x918082
+
+# The class 0x01 sub-ops the 2026-12-14 census of the lab outputs settled, one
+# word per new form. Every word is a real compiled word from the opmap outputs
+# (usse2/lab/opmap/), the vertex set's vmin/vmax/vfract and the fragment set's
+# ddx/ddy, each the operation's own word with nothing else moved.
+#
+#  45  fmin   (vmin, l12-14 = 5)
+#  46  fmax   (vmax, l12-14 = 6)
+#  47  ffract (vfract, l12-14 = 2; the floor family shares it)
+#  48  fdsx   (ddx, l12-14 = 3)
+#  49  fdsy   (ddy, l12-14 = 4)
+#  50  fadd   (cadd, l12-14 = 1) -- the form widened from l12 alone
+#  51  fmul   (cmul, l12-14 = 0) -- the form widened from l12 alone
+
+45 a0045002 08a44185 => 45  a0045002 08a44185  fmin mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x2, raw[l15-31]=0x14008, raw[h0-1]=0x1, raw[h4]=0x0, raw[h7-26]=0x14883
+46 a0046002 08a44185 => 46  a0046002 08a44185  fmax mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x2, raw[l15-31]=0x14008, raw[h0-1]=0x1, raw[h4]=0x0, raw[h7-26]=0x14883
+47 a0042000 08a44185 => 47  a0042000 08a44185  ffract mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x0, raw[l15-31]=0x14008, raw[h0-1]=0x1, raw[h4]=0x0, raw[h7-26]=0x14883
+48 00443000 08a44184 => 48  00443000 08a44184  fdsx mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x0, raw[l15-31]=0x88, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x14883
+49 00444000 08a44184 => 49  00444000 08a44184  fdsy mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x0, raw[l15-31]=0x88, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x14883
+50 8f0411fc 08a44784 => 50  8f0411fc 08a44784  fadd mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x1fc, raw[l15-31]=0x11e08, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1488f
+51 8f0401fc 08a44784 => 51  8f0401fc 08a44784  fmul mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-11]=0x1fc, raw[l15-31]=0x11e08, raw[h0-1]=0x0, raw[h4]=0x0, raw[h7-26]=0x1488f

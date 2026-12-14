@@ -827,11 +827,9 @@ static void print_words(const uint32_t *w, uint32_t n)
  * set-up depends on, and before the second, where o0 takes pa0 as the output: the probe
  * leaves a p0 pixel's result in pa0, and the `or` moves it to o0.
  *
- * The task's registers are its DOUTU word 0's b24-31, which sgxtex leaves 0 and the kernel
- * takes as it is: the stock clear's PDS word reads as eight (PDS.md), and how this task's
- * count works is unmeasured. So the probe's own are r4 and r5: pa0's and pa1's bank at the
- * task's start, where the probe's values are. Only r0-r3 and o0-o3 keep every word's result
- * (above them, per pixel, every register's slot is 0), so pa0's bank is the probe's store.
+ * The task's registers on the SGX544 are the background block's pixel control word's window
+ * (BG_PCTL_WINDOW_MASK), not DOUTU word 0's b24-31: the --copy round sets it from
+ * PROBE_TASK_TEMPS, so r0-r7 are the probe's and pa0-pa1 sit above them.
  */
 #define PROBE_WORDS_PER_INST	2u
 #define PROBE_WORDS_MAX		1024u		/* the pixel task's window, the pixel heap's */
@@ -855,7 +853,21 @@ static void print_words(const uint32_t *w, uint32_t n)
 #define PROBE_SKIPINV_SHIFT	23
 #define PROBE_LIMM_WORDS	2u
 #define PROBE_SHADER_SLOT	128u		/* the shader's slot, to the PBE's task at +0x80 */
-#define PROBE_TASK_TEMPS	8u		/* the task's count (DOUTU b24-31): r0-r7, all the probe may use */
+#define PROBE_TASK_TEMPS	8u		/* r0-r7, all the probe may use: the window below sizes them */
+
+/*
+ * Background block word 1, the pixel control word, on the SGX544 (sgx544-a31.md, "The pixel
+ * task's register window"). b27-29 is the pixel task's register window in fours: the
+ * temporaries count up from r0 and the primary attributes take its top, pa0 at the window
+ * less two. A temporary past the window reads another task's register and does not keep a
+ * write. DOUTU word 0 b24-31 does not change it (C 2026-12-14).
+ */
+#define BG_PCTL_WORD			1u	/* the background block's word 1 */
+#define BG_PCTL_WINDOW_MASK		GENMASK(29, 27)	/* registers / 4 */
+#define BG_PCTL_WINDOW_REGS_PER_UNIT	4u
+#define PIXEL_TASK_PA_REGS		2u	/* pa0-pa1 at the window's top (the copy's sample in pa0) */
+#define PROBE_TASK_WINDOW_UNITS		((PROBE_TASK_TEMPS + PIXEL_TASK_PA_REGS + \
+					  BG_PCTL_WINDOW_REGS_PER_UNIT - 1) / BG_PCTL_WINDOW_REGS_PER_UNIT)
 
 /* The render's pixel shader is sgxtex_copy_shader, what programs() puts at X.copy_use. */
 #define PROBE_SHADER_OR		(2u)		/* its output step, `a0000000 28851001` */
@@ -1722,6 +1734,9 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		b.pds[0] |= clear_w0_or;
 		b.pds[1] = clear_w1;
 		b.pds[2] = clear_w2;
+		if (core_cfg.usse2)	/* the window that holds the temporaries and pa0-pa1 */
+			b.bg[BG_PCTL_WORD] = (b.bg[BG_PCTL_WORD] & ~BG_PCTL_WINDOW_MASK) |
+					     FIELD_PREP(BG_PCTL_WINDOW_MASK, PROBE_TASK_WINDOW_UNITS);
 	}
 	if (tex_douti_set && !clr)
 		b.pds[3] = tex_douti;

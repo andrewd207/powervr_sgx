@@ -724,6 +724,17 @@ afterwards by the rounding lab below: **no bit does**, because sub-op 2 is one o
 
 #### The rounding family: sub-op 2 is one op, and the compiler builds the rest (C 2026-12-14)
 
+**Correction (C 2026-12-14): ceil is built from floor, not encoded the same.** The whole
+programs differ. In `lab/round/obo/` (`floor(a0) * a1 * a2` against `ceil(a0) * a1 * a2`),
+`ceil` adds a multiply before the shared rounding word that negates the input
+(`9f040001 08a51fa4`, negprod = 1), and the multiply after it has the opposite negate to
+`floor`'s (`8f0400bc 08a44f84` negprod = 0, against floor's `0f040f3d 08a44fa4` negprod = 1).
+So `ceil(x)` is compiled as `-floor(-x)`, with the negates folded into the neighbouring
+words. The rounding word itself (`4f00203c 08824f80`) is a floor. That `fract`'s word
+differs from it only in operand bits fits fract = x - floor(x) folded into one word, or a
+separate fract variant. Which one is still open. The text below compares only the one
+word, and its "same word" means that.
+
 The question was which bits of l12-14 = 2 pick fract from floor from ceil from trunc.
 The answer is that there are no such bits: **`floor` and `ceil` compile to the same word,
 and so does `fract`'s own word in some frames.** Three frames were run, each a family of

@@ -521,8 +521,8 @@ prints eight variants, eight distinct label values, no `warn:` and **no field at
 every bit of both words is constant. So libusc re-allocates its own temporaries and
 ignores the UniFlex destination number; it never reaches the finished word. Setting the
 destination alone, without following it, collapses the program to two class 0x01 words
-and the fma disappears. The destination register number is therefore **not in the fma's
-words** on this evidence, and what the hardware writes to stays **open**.
+and the fma disappears. Since the real destination never changed, this sweep says **nothing** about where the
+destination field is; it stays **open**. The next attempt must make the allocator pick a different temporary (e.g. more live values in GLSL), not rename it in UniFlex.
 
 Bits that move only inside a family and were not chased: l23, l22, l14, l12, h0, h1.
 

@@ -51,45 +51,6 @@ impl Half {
     }
 }
 
-/// One named bit of a word, `l12` or `h3`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Bit {
-    /// Which half the bit is in.
-    pub half: Half,
-    /// The bit's number inside that half, 0..=31.
-    pub index: u8,
-}
-
-impl Bit {
-    /// Parse `l12` or `h3`.
-    pub fn parse(text: &str) -> Result<Bit, String> {
-        let mut chars = text.chars();
-        let half = match chars.next().and_then(Half::from_letter) {
-            Some(h) => h,
-            None => return Err(format!("bit '{text}' must start with l or h")),
-        };
-        let rest: String = chars.collect();
-        let index: u8 = rest
-            .parse()
-            .map_err(|_| format!("bit '{text}' has no bit number"))?;
-        if index > 31 {
-            return Err(format!("bit '{text}' is out of range"));
-        }
-        Ok(Bit { half, index })
-    }
-
-    /// This bit as a range one bit wide.
-    pub fn range(self) -> Range {
-        Range::new(self.half, self.index, self.index)
-    }
-}
-
-impl fmt::Display for Bit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}{}", self.half.letter(), self.index)
-    }
-}
-
 /// A run of consecutive bits inside one half, `l0-6` or `h27-31`.
 ///
 /// A single bit is written with one number (`h3`); a run of two or more with
@@ -182,11 +143,6 @@ impl Range {
         span << base
     }
 
-    /// Whether this range holds the given bit.
-    pub fn contains(self, half: Half, index: u8) -> bool {
-        self.half == half && index >= self.lo && index <= self.hi
-    }
-
     /// Whether two ranges share a bit.
     pub fn overlaps(self, other: Range) -> bool {
         self.half == other.half && self.lo <= other.hi && other.lo <= self.hi
@@ -220,15 +176,6 @@ impl Word {
             low: parse_hex(low, 8)?,
             high: parse_hex(high, 8)?,
         })
-    }
-
-    /// Read one bit of the word.
-    pub fn bit(self, half: Half, index: u8) -> u32 {
-        let raw = match half {
-            Half::Low => self.low,
-            Half::High => self.high,
-        };
-        (raw >> index) & 1
     }
 
     /// The instruction class: h27-31, the primary opcode.
@@ -294,13 +241,6 @@ mod tests {
     };
 
     #[test]
-    fn parses_single_bits() {
-        assert_eq!(Bit::parse("l0").unwrap(), Bit { half: Half::Low, index: 0 });
-        assert_eq!(Bit::parse("h31").unwrap(), Bit { half: Half::High, index: 31 });
-        assert_eq!(Bit::parse("h18").unwrap().range(), Range::new(Half::High, 18, 18));
-    }
-
-    #[test]
     fn parses_ranges() {
         assert_eq!(
             Range::parse("l0-6").unwrap(),
@@ -355,12 +295,13 @@ mod tests {
 
     #[test]
     fn reads_single_bits() {
-        // 0xf804_0140: h18 is the end flag and h8/h6 pick the nop op.
-        assert_eq!(END_NOP.bit(Half::High, 18), 1);
-        assert_eq!(END_NOP.bit(Half::High, 8), 1);
-        assert_eq!(END_NOP.bit(Half::High, 6), 1);
-        assert_eq!(END_NOP.bit(Half::High, 11), 0);
-        assert_eq!(END_NOP.bit(Half::Low, 0), 0);
+        // 0xf804_0140: h18 is the end flag and h8/h6 pick the nop op. A
+        // one-bit range is written with one number.
+        assert_eq!(Range::parse("h18").unwrap().extract(&END_NOP), 1);
+        assert_eq!(Range::parse("h8").unwrap().extract(&END_NOP), 1);
+        assert_eq!(Range::parse("h6").unwrap().extract(&END_NOP), 1);
+        assert_eq!(Range::parse("h11").unwrap().extract(&END_NOP), 0);
+        assert_eq!(Range::parse("l0").unwrap().extract(&END_NOP), 0);
     }
 
     #[test]

@@ -48,15 +48,6 @@ impl Status {
         }
     }
 
-    /// The letter the definitions file writes for this status.
-    pub fn letter(self) -> char {
-        match self {
-            Status::Confirmed => 'c',
-            Status::Probable => 'p',
-            Status::Guessed => 'g',
-        }
-    }
-
     /// The mark printed after a value of this status: none, `~` or `?`.
     pub fn marker(self) -> &'static str {
         match self {
@@ -188,16 +179,6 @@ impl Table {
         let text = fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         Table::parse(&text)
-    }
-
-    /// How many forms the table holds.
-    pub fn len(&self) -> usize {
-        self.defs.len()
-    }
-
-    /// Whether the table holds no forms.
-    pub fn is_empty(&self) -> bool {
-        self.defs.is_empty()
     }
 }
 
@@ -342,7 +323,7 @@ mod tests {
         // The end-of-program nop: class 0x1f, flow-control group, op 5, h18.
         let text = "nop h27-31=0x1f h20-22=0 h6-8=5 end:h18:c nosched:h11:c";
         let table = Table::parse(text).unwrap();
-        assert_eq!(table.len(), 1);
+        assert_eq!(table.defs.len(), 1);
         let def = &table.defs[0];
         assert_eq!(def.mnemonic, "nop");
         assert_eq!(def.fixed.len(), 3);
@@ -359,7 +340,7 @@ mod tests {
     fn skips_comments_and_blanks() {
         let text = "# a comment\n\nnop h27-31=0x1f\n# another\n";
         let table = Table::parse(text).unwrap();
-        assert_eq!(table.len(), 1);
+        assert_eq!(table.defs.len(), 1);
     }
 
     #[test]

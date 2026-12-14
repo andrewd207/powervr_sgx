@@ -82,16 +82,6 @@ pub fn render(line: &Line) -> String {
     }
 }
 
-/// Render the whole disassembly, one line per entry.
-pub fn program(lines: &[Line]) -> String {
-    let mut out = String::new();
-    for line in lines {
-        out.push_str(&render(line));
-        out.push('\n');
-    }
-    out
-}
-
 /// Render the `--stats` summary.
 ///
 /// Counts per class first, then how the words split between fully covered,

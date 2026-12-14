@@ -11,7 +11,7 @@
 //! matched prints as `.word LOW HIGH ; class 0xNN`, and a run of those is
 //! closed by one summary line naming the instruction the stream resynced on.
 
-use crate::decode::{Decoded, Entry, Line, Stats};
+use crate::decode::{Arg, ArgKind, Bank, Decoded, Entry, Line, Stats};
 
 /// Render one decoded instruction.
 ///
@@ -26,12 +26,15 @@ pub fn instruction(entry: &Entry, decoded: &Decoded) -> String {
     // Arguments and raw runs share one comma-separated list.
     let mut first = true;
     for arg in &decoded.args {
-        // The status mark goes after the value, before the next item.
+        // A predicate the table calls "always" prints nothing at all.
+        let Some(text) = argument(arg) else {
+            continue;
+        };
         out.push_str(&if first {
             first = false;
-            format!(" {}={}{}", arg.name, arg.value, arg.status.marker())
+            format!(" {text}")
         } else {
-            format!(", {}={}{}", arg.name, arg.value, arg.status.marker())
+            format!(", {text}")
         });
     }
     for run in &decoded.raw {
@@ -43,6 +46,30 @@ pub fn instruction(entry: &Entry, decoded: &Decoded) -> String {
         });
     }
     out
+}
+
+/// Render one argument, or `None` when it prints nothing.
+///
+/// The status mark goes after the value. A register whose bank the table has
+/// no name for prints its bank number, `bank5:12`.
+fn argument(arg: &Arg) -> Option<String> {
+    let mark = arg.status.marker();
+    let text = match &arg.kind {
+        ArgKind::Plain(value) => format!("{}={value}{mark}", arg.name),
+        ArgKind::Reg { bank, num } => match bank {
+            Bank::Named(name) => format!("{name}{num}{mark}"),
+            Bank::Unknown(value) => format!("bank{value}:{num}{mark}"),
+        },
+        ArgKind::Imm { value, .. } => format!("#{value}{mark}"),
+        ArgKind::Addr { offset, target } => match target {
+            Some(t) => format!("{offset} (-> {t}){mark}"),
+            None => format!("{offset}{mark}"),
+        },
+        ArgKind::Pred { text: Some(name) } => format!("{name}{mark}"),
+        // A branch's "always" predicate prints nothing.
+        ArgKind::Pred { text: None } => return None,
+    };
+    Some(text)
 }
 
 /// Render one word no definition matched.
@@ -124,12 +151,12 @@ mod tests {
             args: vec![
                 crate::decode::Arg {
                     name: "end".to_string(),
-                    value: 1,
+                    kind: ArgKind::Plain(1),
                     status: Status::Confirmed,
                 },
                 crate::decode::Arg {
                     name: "nosched".to_string(),
-                    value: 0,
+                    kind: ArgKind::Plain(0),
                     status: Status::Probable,
                 },
             ],
@@ -145,7 +172,7 @@ mod tests {
             mnemonic: "limm".to_string(),
             args: vec![crate::decode::Arg {
                 name: "dst".to_string(),
-                value: 124,
+                kind: ArgKind::Plain(124),
                 status: Status::Guessed,
             }],
             raw: vec![],

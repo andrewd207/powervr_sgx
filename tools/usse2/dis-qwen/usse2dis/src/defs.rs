@@ -175,6 +175,20 @@ impl Kind {
             _ => None,
         }
     }
+
+    /// The width of the argument's main value, in bits.
+    ///
+    /// A branch target is signed from this width, so the decoder needs it.
+    pub fn width(&self) -> u32 {
+        let ranges = match self {
+            Kind::Plain { ranges }
+            | Kind::Imm { ranges, .. }
+            | Kind::Addr { ranges }
+            | Kind::Pred { ranges, .. } => ranges,
+            Kind::Reg { num, .. } => num,
+        };
+        ranges.iter().map(|r| r.width()).sum()
+    }
 }
 
 /// Read a list of ranges out of a word, laid end to end with the first as the
@@ -208,11 +222,6 @@ pub struct Field {
 }
 
 impl Field {
-    /// The argument's main value.
-    pub fn extract(&self, word: &Word) -> u32 {
-        self.kind.value(word)
-    }
-
     /// Every bit this argument covers, as a 64-bit mask.
     pub fn mask64(&self) -> u64 {
         self.kind.mask64()
@@ -780,7 +789,7 @@ mod tests {
         // The hardware's end-of-program nop.
         let word = Word::parse("00000000", "f8040140").unwrap();
         assert!(def.matches(&word));
-        assert_eq!(def.fields[0].extract(&word), 1);
+        assert_eq!(def.fields[0].kind.value(&word), 1);
         // A nop without h18 does not match.
         let plain = Word::parse("00000000", "f8000140").unwrap();
         assert!(!def.matches(&plain));
@@ -804,9 +813,9 @@ mod tests {
         // The ranges pack end to end: l28 is bit 0 of the value, l30 bit 1.
         let table = Table::parse("fma - src:l28,l30:p").unwrap();
         let word = Word::parse("40000000", "00000000").unwrap(); // l30 set
-        assert_eq!(table.defs[0].fields[0].extract(&word), 2);
+        assert_eq!(table.defs[0].fields[0].kind.value(&word), 2);
         let word2 = Word::parse("10000000", "00000000").unwrap(); // l28 set
-        assert_eq!(table.defs[0].fields[0].extract(&word2), 1);
+        assert_eq!(table.defs[0].fields[0].kind.value(&word2), 1);
     }
 
     /// A file with the two bank tables and the two predicate tables the ISA

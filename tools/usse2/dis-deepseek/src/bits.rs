@@ -153,6 +153,15 @@ fn parse_side(s: &str) -> Option<(Side, &str)> {
     Some((side, chars.as_str()))
 }
 
+/// Parse a whole number: decimal, or hex with a `0x` prefix.
+pub fn parse_pos_full(s: &str) -> Option<u64> {
+    match s.strip_prefix("0x") {
+        Some(hex) if !hex.is_empty() => u64::from_str_radix(hex, 16).ok(),
+        Some(_) => None,
+        None => s.parse().ok(),
+    }
+}
+
 fn parse_pos(s: &str) -> Option<u8> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;

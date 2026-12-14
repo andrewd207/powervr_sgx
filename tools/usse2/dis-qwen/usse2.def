@@ -395,7 +395,28 @@ vmov h27-31=0x07 sel:l6,h3:p dstslot:l19-21:c
 # h16 are not decoded. The source register number never reaches the word.
 # --------------------------------------------------------------------------
 
-pck h27-31=0x08 sel0:l0,l7:c sel1:l16-17:c sel2:l14-15:c sel3:l19-20:c mask:h2-5:c broadcast:h16:c
+# The move into an internal register (usse2-isa.md, "The dot products on
+# hardware (C 2026-12-14)"). A class 0x08 word whose destination is bank 0
+# (h0-1) with number 124 + k in l21-27 writes the 128-bit internal register
+# ik, which a dot product reads as its second operand. So l23-27 are all set
+# and l21-22 name the register: 124 i0, 125 i1 (both on hardware), 126 i2
+# (corpus only). Its four lanes come from two register pairs: lanes x and y
+# from the pair numbered in l8-13, lanes z and w from the pair numbered in
+# l1-6 (pairs 0 to 3 on hardware, two value sets each). The four selects are
+# the pack's own fields and pick from those four lanes; they are the only fit
+# of an eleven-swizzle compiler run, and the hardware ran the identity only.
+# Each pair has its own bank, as the fma's sources do: l30-31 for the x,y pair
+# and l28-29 for the z,w pair, 0 r and 2 pa (pa0 = 100, 1000 and 3, 5 read into
+# the lanes each bank named). The mask (h2-5: xy, xyz and xyzw in the
+# compiler's words) was not run on hardware.
+#
+# The pack below reads its lanes the same way as far as one hardware run shows
+# (l1-6 = 1 read r2 and r3 into bytes 2 and 3, l8-13 = 0 read r0 and r1), so
+# its two sources are named too, as probable. The broadcast pack clears l1
+# because it needs no z,w pair, not as a flag.
+movi h27-31=0x08 h0-1=0 l23-27=0x1f idst:l21-22:c srcxy:reg:bank=l30-31,num=l8-13,table=fpsrc:c srczw:reg:bank=l28-29,num=l1-6,table=fpsrc:c sel0:l0,l7:c sel1:l16-17:c sel2:l14-15:c sel3:l19-20:c mask:h2-5:p
+
+pck h27-31=0x08 srcxy:reg:bank=l30-31,num=l8-13,table=fpsrc:p srczw:reg:bank=l28-29,num=l1-6,table=fpsrc:p sel0:l0,l7:c sel1:l16-17:c sel2:l14-15:c sel3:l19-20:c mask:h2-5:c broadcast:h16:c
 
 # --------------------------------------------------------------------------
 # 0x06, the scalar functions.
@@ -427,16 +448,35 @@ fexp2 h27-31=0x06 h9-10=3 dst:reg:bank=h0-1,num=l21-26,table=fpdst:p mask:l0-1:c
 # --------------------------------------------------------------------------
 # The rest of the SGX545's float classes, as USSE2 encodes them.
 #
-# USSE2 has no class of its own for dot products: they join class 0x03, and
-# l15 picks the four-component case with l14 set for the two-component case
-# only. A fragment and a vertex shader of the same width agree, so this is
-# confirmed. The page names no operand field for the class, so the words stay
-# raw beyond the selector.
+# USSE2 has no class of its own for dot products: they join class 0x03.
+# On hardware (usse2-isa.md, "The dot products on hardware (C 2026-12-14)"):
+#
+#   A        four lanes from two register pairs: the pair numbered in l0-5
+#            (bank l30-31, 0 r) and the next one. Pair bits 0-1 on hardware,
+#            bits 2-3 the only fit of a compiler run.
+#   sel0-3   l6-8, l9-11, l12-14, l15-17: which lane of A each product takes,
+#            x=0 y=1 z=2 w=3, and 4 reads zero (lanes 0 and 2 on hardware).
+#            The two-component dot is the three-lane one with sel2 = 4.
+#   ib       l28: the internal register B is read from, i0 or i1. B is filled
+#            by the class 0x08 move above (movi).
+#   bsw      l18-21: which lane of B each product takes, from a table (all
+#            sixteen on hardware): 0 xxxx, 1 yyyy, 2 zzzz, 3 wwww, 4 xyzw,
+#            5 yzww, 6 xyzz, 7 xxyz, 8 xyxy, 9 xywz, 10 zxyw, 11 zwzw,
+#            12 yzxz, 13 xxyy, 14 xzww, 15 xyzx.
+#   dst      the fma's: bank h0-1, pair number l22-27.
+#   wm       h7 writes lane 0 of the destination pair, h8 lane 1; both
+#            lanes get the same sum.
+#   width    h20-22 = 1 sums four products, 0 three (both on hardware). The
+#            class's other ops set h21 or h22.
+#   absa h5, absb h14 (B's), neg h6 (the sum's sign).
+#
+# The old reading here -- l15 the four-lane case, l14 the two-lane one -- took
+# swizzle bits for the width: l15 is sel3's low bit and l14 sel2's high bit.
 # --------------------------------------------------------------------------
 
-fdp4 h27-31=0x03 l15=1
-fdp2 h27-31=0x03 l14=1 l15=0
-fdp h27-31=0x03
+fdp4 h27-31=0x03 h20-22=1 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c wm:h7-8:c srca:reg:bank=l30-31,num=l0-5,table=fpsrc:c sel0:l6-8:c sel1:l9-11:c sel2:l12-14:c sel3:l15-17:c ib:l28:c bsw:l18-21:c absa:h5:c absb:h14:c neg:h6:c
+fdp3 h27-31=0x03 h20-22=0 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c wm:h7-8:c srca:reg:bank=l30-31,num=l0-5,table=fpsrc:c sel0:l6-8:c sel1:l9-11:c sel2:l12-14:c sel3:l15-17:c ib:l28:c bsw:l18-21:c absa:h5:c absb:h14:c neg:h6:c
+fop03 h27-31=0x03
 
 # --------------------------------------------------------------------------
 # min, max, fract and the derivatives: class 0x01, l12-14. ADDED, above, with

@@ -777,9 +777,9 @@ when the two agree.
 | fsqrt | 0x01 h9-10 = 4 | **no word**: rsq (1) then rcp (0) | confirmed |
 | fmin | 0x03 h9 = 1 | 0x01, l12-14 = 5 | confirmed; **on hardware** (two value sets) |
 | fmax | 0x03 h9 = 0 | 0x01, l12-14 = 6 | confirmed; **on hardware** (two value sets) |
-| fdp2 | 0x02 | 0x03, l14 = 1, l15 = 0 | confirmed (compiler); **hardware open**: operand fields not found |
-| fdp3 | 0x02 | 0x03, l14 = 0, l15 = 0 | confirmed (compiler); **hardware open**: operand fields not found |
-| fdp4 | 0x02 | 0x03, l14 = 0, l15 = 1 | confirmed (compiler); **hardware open**: operand fields not found |
+| fdp2 | 0x02 | 0x03, h20-22 = 0 with sel2 = 4 (lane 2 reads zero) | **on hardware** (two value sets); see "The dot products on hardware" |
+| fdp3 | 0x02 | 0x03, h20-22 = 0 | **on hardware** (two value sets) |
+| fdp4 | 0x02 | 0x03, h20-22 = 1 | **on hardware** (two value sets) |
 | fdsx / fdsy | 0x04 h9 | 0x01, l12-14 = 3 / 4 | probable; hardware ran them, 0 on uniform input only |
 | fsubflr (fract) | 0x00 h9-10 = 3 | 0x01, l12-14 = 2 | probable |
 | floor, ceil | no USSE1 op | 0x01, l12-14 = 2; same word as fract, see below | probable |
@@ -797,12 +797,14 @@ the *same* place on USSE2, h9-10 of the high word, and `1.0/x`, `inversesqrt`, `
 fsqrt has no word of its own: it is rsq followed by rcp, eight class-0x06 words in the
 fragment case and three in the vertex case, so it stays a sequence rather than one class.
 
-The dot products, min/max and the derivatives are class **0x01**, the class that carries
-add and mul. Within it, **l12-14** is the sub-op: `101` min, `110` max, `010` fract and
-the floor family, `001` add, `000` mul. abs and neg are *not* in that field -- in a fixed
-shape they are a source modifier in the high word (h6 and h5), which is why an `abs(a) + b`
-and an `a + b` differ in one bit and nothing in the low word. The dot width is **l15**,
-with l14 set for the two-component case only.
+min/max and the derivatives are class **0x01**, the class that carries add and mul
+(the dot products are class 0x03, as the table says). Within it, **l12-14** is the
+sub-op: `101` min, `110` max, `010` fract and the floor family, `001` add, `000` mul.
+abs and neg are *not* in that field -- in a fixed shape they are a source modifier in
+the high word (h6 and h5), which is why an `abs(a) + b` and an `a + b` differ
+in one bit and nothing in the low word. The dot width was first read as l15, with l14
+for the two-component case; those are lane-select bits, and the width is h20
+(**corrected on hardware**, "The dot products on hardware" below).
 
 **The derivatives are in the same three-bit field, not at l13 and l14 one bit each**
 (census, 2026-12-14). Every class-0x01 word of the lab outputs was counted by its
@@ -1320,6 +1322,9 @@ with r0-r7 all loaded and also with all eight set to 1.0, and with two nops befo
 (D1-D10). So some operand reads outside the temporaries even when every number field
 visible here is 0. Class 0x03 carries many ops (h20-22 takes the values 0, 1, 2, 3 and 6
 across the lab outputs) and its operand layout is **open**.
+**Settled since (C 2026-12-14):** the dot reads its second operand from an internal register
+that a class 0x08 move fills, so these probes read leftovers. See "The dot products on
+hardware" below.
 
 **The hazard rule: none.** A dependent read may follow an ALU write directly:
 
@@ -1348,6 +1353,127 @@ The "hazard" the fma section recorded was a mis-encoded read (see its correction
 - **selb's lane 1 reads its own lane.** `00a00040 00a09180` (srcb pair 1, l21, dst pair 2),
   read r5: r1*r3 + r1 = 3*5 + 3 = 18 (G15). With F36/F40, **confirmed**.
 - l19, l20 and the high bits h7-17, h19-26 are still **open**.
+
+### The dot products on hardware (C 2026-12-14)
+
+The dot words run as the `--copy` round's pixel task on blitta40 (window 12: r0-r7 are
+temporaries, pa0 = r10), as in "Ops on hardware" above. Each probe loads floats with
+`limm`, fills an internal register with a class 0x08 move, runs one dot word and writes o0
+(or a register pair read back with `or o0, rN`). Probe files and the log are in
+`firmware/work/usse2/lab/dot/` (`log.txt`; the compiler runs are its `o1`-`o9`). Every
+result below was uniform on 4096/4096 pixels with no fault, unless noted. 75 runs (76 counted: run 47 ran nothing, E14 had 11 instructions and is void); battery 3.76 V throughout, no fault.
+
+**A dot reads one operand from the registers and the other from an internal register.**
+The compiler's dot is two words: a class 0x08 move that copies one vec4 into an
+internal register, then the dot. (The vertex `dot(a.xy, b.xy)` uses a class 0x07 word in
+place of the move; that word is not decoded here.) The dot word names only the first operand (A) by
+register number; the second (B) is an internal register, which the move fills. Nothing
+else is set up: a dot after the move alone gives the right sum.
+
+- The move is a class 0x08 word whose destination is bank 0 (h0-1) with number 124 + k in
+  l21-27, so l23-27 are all set: 124 writes i0, 125 i1. (124 is the number the `limm`
+  section saw as i0's alias.) The corpus also writes 126.
+- Its four lanes come from two register pairs: x and y from the pair numbered in **l8-13**,
+  z and w from the pair numbered in **l1-6**. The pack's four lane selects (l0 + l7,
+  l16-17, l14-15, l19-20, see the 0x08 section) pick from those four lanes.
+- The compiler's vertex word `af998206 40c00dbc` (`dot(a0, a1)`) is "i0 = pa4..pa7": l8-13
+  = 2 (pa4, pa5) and l1-6 = 3 (pa6, pa7). In a shader with four dots (`o2/b4`), a second move
+  `afb9860e 40c00dbc` writes i1 (l21 = 1) from pairs 6 and 7, the attribute at pa12.
+- Each pair has its own bank, as the fma's sources do: **l30-31** for the x,y pair and
+  **l28-29** for the z,w pair, 0 r and 2 pa. With r0-r3 = 1, 2, 4, 8 and pa0, pa1 = 100,
+  1000, a move with only l31 set read (pa0, pa1, r0, r1) and the dot gave 2120; only l29
+  set read (r0, r1, pa0, pa1), 8405 (M1, M2). With pa0, pa1 = 3, 5: 33 and 57 (M3, M4).
+  **confirmed**
+
+The dot word, low then high:
+
+| field | bits | meaning | status |
+|---|---|---|---|
+| A | l0-5 | pair number; lanes x, y read that pair, z, w the next one | **confirmed** bits 0-1 (pairs 0, 1, 2: E7, F3); bits 2-3 by the compiler (the only fit) |
+| A bank | l30-31 | 0 r; the compiler's words have 2 (pa) | **confirmed** r; pa **corpus** |
+| sel0-sel3 | l6-8, l9-11, l12-14, l15-17 | which lane of A each product takes: 0 x, 1 y, 2 z, 3 w, 4 zero | **confirmed** (E10-E12, F4; 4 at lane 0, E28, and lane 2, E23) |
+| B order | l18-21 | the order B's lanes are read in, from a table (below) | **confirmed** for the values listed |
+| B | l28 | 0 reads i0, 1 reads i1 | **confirmed** (E8/E9, E26/E27) |
+| dst | l22-27 | pair number, as in the fma | **confirmed** l22-23 (pair 3: E16, E17) |
+| dst bank | h0-1 | 0 r, 1 o, 2 pa | **confirmed** r and o |
+| mask | h7, h8 | h7 writes lane 0 of the pair, h8 lane 1; both get the same sum | **confirmed** (E16, E17, E19; E15, E20, E21 leave the other lane alone) |
+| absa | h5 | A's absolute value | **confirmed** (E25, E30) |
+| neg | h6 | the sum negated | **confirmed** (E24, E29) |
+| absb | h14 | B's absolute value | **confirmed** (F1, F2) |
+| width | h20-22 | 1 sums four products, 0 three | **confirmed** (E13, E22); the class's other ops set h21 or h22 |
+| — | h11 | the compiler sets it on some dots; no change in the sum (M5) | **open** |
+
+h15 and h23 are set in every dot word and were left as they were; l29 never appears in a
+dot. The two-lane dot is the three-lane one with sel2 = 4: the compiler's `dot(a.xy,
+b.xy)` reads lane 2 as zero.
+
+**B's order, l18-21.** With A = B = (1, 8, 64, 512), the sum read in base 8 names the
+lane of B that each product took (and a second run with A reversed settles the order):
+
+| l18-21 | B lanes read | l18-21 | B lanes read |
+|---|---|---|---|
+| 0 | x x x x | 8 | x y x y |
+| 1 | y y y y | 9 | x y w z |
+| 2 | z z z z | 10 | z x y w |
+| 3 | w w w w | 11 | z w z w |
+| 4 | x y z w | 12 | y z x z |
+| 5 | y z w w | 13 | x x y y |
+| 6 | x y z z | 14 | x z w w |
+| 7 | x x y z | 15 | x y z x |
+
+Product k takes B's lane in column k. Each value was run twice, with A in order and
+reversed (T1-T14, K5-K8), and each pair of sums allows one order only; 9 and 10 were
+also run with a second value set (K1-K4: 69 / -30.75 and 78 / 94.5). **confirmed**
+
+The compiler picks 4 for almost every dot. It uses 9 and 10 when the moved operand's
+swizzle is one of those two orders, so the move stays an identity, and 15 for the
+three-lane dots it builds from two-lane data.
+
+**What the probes read before (D1-D10, in `ophw/`).** Those probes ran the dot with no move, so B was
+whatever i0 held: the previous task's leftovers, different on almost every pixel. i0
+keeps its value across runs: a dot with no move (E4) read the i0 the run before had
+written (12, 18, 0, 2) on 4032 of 4096 pixels. That is why D6 and D10 gave the same value
+with different words: both are three-lane dots with B order 0 (x x x) and A lanes that
+all read 1.0, so both gave 3 times i0.x. D8, whose A lanes read 1, 1 and 4, gave exactly
+twice that (0xecc08759 against 0xec408759). No source reads iterated data or pa by
+default, the bank codes are the fma's and A counts in pairs as the fma does. What the
+dot was missing is the 0x08 word before it, which fills B.
+
+**The probe for a dot** (W1, W2): `limm o0` as the sentinel, r0-r3 = 3, 0.5, -2, 10, then
+
+```
+0f998002 40c00dbc    i0 = (r0, r1, r2, r3): move, x,y from pair 0, z,w from pair 1, banks r
+0011a200 18918081    o0 = dot4(r0..r3, i0): A pair 0, sel x y z w, B order 4, mask lane 0
+```
+
+gave 113.25 = 9 + 0.25 + 4 + 100, and with r0-r3 = 1, 2, 4, 8 it gave 85 (W2). E16 and E17
+read the sum back from both lanes of r pair 3, and E22, with h20 clear, gave 13.25, the three-lane
+sum. The log names the runs in lower case.
+
+| # | move | dot | values | expected | got |
+|---|---|---|---|---|---|
+| E5 | `0f998202` (x,y pair 2, z,w pair 1) | `0011a200 18918081` | r0-3 = 1, 8, 64, 512, r4 = 3, r5 = 5 | 3 + 40 + 4096 + 262144 | 266283 |
+| E6 | `0f998200` (pair 2, pair 0) | same | r0-5 = 2, 3, 0.5, 4, 10, -1 | 20 - 3 + 1 + 12 | 30 |
+| E7 | `0f998202` | `0011a201` (A pair 1) | E6 | 5 - 4 + 5 - 4 | 2 |
+| F3 | `0f998206` (pair 2, pair 3) | `0011a202` (A pair 2) | r4-7 = 2, 3, 5, 7 | 4 + 9 + 25 + 49 | 87 |
+| E8 / E9 | i0 = pairs 0,0; i1 (l21) = pairs 1,1 | l28 = 1 / 0 | r0-3 = 1, 2, 4, 8 | 100 / 25 | 100 / 25 |
+| E26 / E27 | i0 = pairs 1,1; i1 = identity | l28 = 1 / 0 | r0-3 = 3, 0.5, -2, 10 | 113.25 / 103 | 113.25 / 103 |
+| E10 / E11 / E12 | `0f998200` | sel wzyx / yzwx / zyxw | r0-5 = 1, 2, 4, 8, 16, 256 | 1156 / 1066 / 593 | 1156 / 1066 / 593 |
+| F4 | identity | sel wzyx | 3, 0.5, -2, 10 | 30 - 1 - 1 + 30 | 58 |
+| E28 | identity | sel0 = 4 | 1, 2, 4, 8 | 4 + 16 + 64 | 84 |
+| E23 | identity | three lanes, sel2 = 4 | 3, 0.5, -2, 10 | 9 + 0.25 | 9.25 |
+| E13 / E22 | | h20 clear | E10's / E23's | 532 / 13.25 | 532 / 13.25 |
+| E24 / E29 | | h6 | B = (-2, 10, -2, 10) / 1, -2, 4, 8 | -103 / -85 | -103 / -85 |
+| E25 / E30 | | h5 | B = (-2, 10, -2, 10) / 1, -2, 4, 8 | 95 (A abs; B abs 107) / 77 | 95 / 77 |
+| F1 / F2 | | h14 | as E25 / B = (1, -2, 1, -2) | 107 / 17 | 107 / 17 |
+| E31 | | h5 + h6 | 1, -2, 4, 8 | -77 | -77 |
+
+**What is open.** The move's mask (h2-5) and a move with a lane swizzle were not run on
+hardware; h11, h15 and h23; the third select bit of sel1 and sel3 (l11, l17), by pattern
+only; whether a dot can read i2 or i3 (l29 is never set in a dot, though the corpus
+moves into 126); the class 0x07 word the vertex `dot(a.xy, b.xy)` uses in place of the
+move; and the other class 0x03 ops (h20-22 = 2, 3 and 6 in the corpus), which also read
+l28-29.
 
 ### 0x07: vector moves (oracle, 2026-12-13, re-measured 2026-12-13)
 
@@ -1442,6 +1568,14 @@ read pa0 = 1.0 and pa1 = 0.5 into bytes 0 and 1. Bytes 2 and 3 read 0xff, becaus
 outside the probe's register window. That fits l29/l31 being source bank bits (**probable**). The
 compiler's word has h0-1 = 2. In a real fragment program the pack's destination is not o0, and
 where the colour goes on its way to the PBE is open.
+
+**The pack's sources (C 2026-12-14, probable).** The class 0x08 move that feeds the dot
+products reads its x,y lanes from the pair numbered in l8-13 (bank l30-31) and its z,w
+lanes from the pair in l1-6 (bank l28-29), both on hardware ("The dot products on
+hardware"). The pack above fits the same reading: l1-6 = 1 read r2 and r3 into bytes 2
+and 3, l8-13 = 0 read r0 and r1, and the two source bank bits are l29 and l31. If so, the
+broadcast packs clear l1 because they need no z,w pair, not as a flag. One hardware run
+only, so **probable**.
 
 Class 0x08 is where a fragment shader ends: `gl_FragColor = <anything>` is one word of
 this class, and the page's earlier note that a colour write is "class 0x08 too" holds. A

@@ -506,8 +506,23 @@ before.
 The harness cannot step it either. `-x OFF:MASK` XORs a word of the libusc **parameter**
 block, and usse2c applies it after `uniflex_pass(insts)` has already run, so it reaches
 the device-info and limits words and never the UniFlex program where the destination
-temp lives; `-s` writes sources only and `-u` rewrites opcodes only. There is no option
-that touches a UniFlex destination, so this stays **open** until the harness grows one.
+temp lives; `-s` writes sources only and `-u` rewrites opcodes only.
+
+**A new option, and a negative result** (oracle, 2026-12-13). usse2c grew `-D K:NUM`,
+which sets the K-th UniFlex instruction's destination register number -- word 1, applied
+in the same place and at the same time as `-s`, before both compiles. Setting it to the
+value the compiler already chose gives byte-identical output, `NAME.txt` and `NAME.usp`
+alike, so the option is a no-op when it changes nothing.
+
+Sweeping it over 1..8 on `vec4 u = a0*a1+a2; gl_Position = u*k;` -- moving the
+destination and the instruction that reads it together, so the data flow stays valid --
+gives **byte-identical output for every value**. fieldmap over the pair's two words
+prints eight variants, eight distinct label values, no `warn:` and **no field at all**:
+every bit of both words is constant. So libusc re-allocates its own temporaries and
+ignores the UniFlex destination number; it never reaches the finished word. Setting the
+destination alone, without following it, collapses the program to two class 0x01 words
+and the fma disappears. The destination register number is therefore **not in the fma's
+words** on this evidence, and what the hardware writes to stays **open**.
 
 Bits that move only inside a family and were not chased: l23, l22, l14, l12, h0, h1.
 
@@ -525,7 +540,9 @@ The register-number sweep's own manifests are in the compiler workspace
 `sw5/addN.txt`, `sw5/m0_N.txt`, `sw5/m1_N.txt` (N = 3..18), one shader per value with a
 single UniFlex source rewritten. The width re-run is `manw31.txt` over `w31/wN.txt`
 (N = 3..31, 64 attributes). The type sweep that found no bank bit is `manty_{add,m0,m1}_w0/w1`
-over `ty2/{add,m0,m1}_tTYPE.txt`. The shader sources are `qfma/src32.glsl` (the swept
+over `ty2/{add,m0,m1}_tTYPE.txt`. The destination sweep is `mandst_w0/w1` over
+`dsw2/pN.txt` (`qfma/ds.glsl`, `-D 2:N -s 3:0:0:N`). The shader sources are
+`qfma/src32.glsl` (the swept
 shader), `qfma/wide64.glsl` (64 attributes), `qfma/dst.glsl`, `qfma/e.glsl` and
 `qfma/f2.glsl` (the destination attempts).
 

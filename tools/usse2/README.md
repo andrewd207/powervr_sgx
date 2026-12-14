@@ -58,6 +58,14 @@ usse2c's options reach inputs GLSL ES 1.00 can't express. Pass them through
   libusc compiles it. corpus.sh turns the rewrite bases' ADD (0) into AND (48),
   SHL (49), ASR (50), NOT (51), OR (52), SHR (53) and XOR (54).
 - `-s K:S:TYPE:NUM[:W2]` sets source S of the K-th UniFlex instruction.
+- `-D K:NUM` sets the K-th UniFlex instruction's destination register number, word 1
+  of the instruction. Applied in the same place and at the same time as `-s`, before
+  both compiles; `-x` runs later and only touches the parameter block, so it cannot
+  reach a destination. The destination's type is left alone. Setting it to the value
+  the compiler already chose gives byte-identical output. Note what
+  [usse2-isa.md](../../docs/porting/cores/usse2-isa.md) found with it: libusc
+  re-allocates its own temporaries and ignores this number, so it does not reach the
+  finished word.
 - `-d` adds the UniFlex program to `NAME.txt` (`uf` lines: index, then the
   instruction's words in hex).
 - `-x OFF:MASK` XORs the libusc parameter word at byte OFF for the HW compile

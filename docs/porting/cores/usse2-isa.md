@@ -62,7 +62,7 @@ they do). Per class (`classes.py`; "decodes" = the SGX545 tables explain every b
 | 0x08 | pck | conversions, swizzled moves, the fragment color pack | 174, 174 | **differs** (decodes only by accident); the pack's lane selects and write mask are decoded below |
 | 0x09, 0x0f | test, testmask | compares | 90, 90; 52, 52 | usse1-fit (below) |
 | 0x0a-0x0d | and/or, xor, shl/rol, shr/asr | bitwise; `or d, s, #0` as the compiler's scalar move | 117, 117 | usse1-fit, one difference (below) |
-| 0x10-0x12, 0x18, 0x19 | sop2, sop3, sopwm, dot3/4, fpma | lowp (C10) math | 38, 38 | unknown |
+| 0x10-0x12, 0x18, 0x19 | sop2, sop3, sopwm, dot3/4, fpma | lowp (C10) math | 38, 38 | usse1-fit (below) |
 | 0x14, 0x15, 0x1a | ima16, imae, ima32 | index and address arithmetic | 5, 5; 98, 98; 4, 4 | usse1-fit (below) |
 | 0x1c | smp | dependent texture reads | 20, 20 | unknown (not needed by the microkernel) |
 | 0x1d, 0x1e | ld, st | uniform arrays, temporary arrays, constants in memory | 24, 24; 82, 82 | usse1-fit, one difference (below) |
@@ -1080,6 +1080,165 @@ differ between two words. `opcodes.txt` is the compiler's own opcode list
 The census above ran over every lab output instead -- `usse2/lab/*/o*/*.txt` and
 `.../*/*/o*/*.txt`, 2242 files, the 1185 class-0x01 words among them -- so its counts
 include the fma corner's own shaders and the u1 corpus, not only this corner's.
+
+### The lowp classes (C 2026-12-14)
+
+The class table above carried 0x10-0x12, 0x18 and 0x19 as "unknown": on the SGX545
+these five classes are the lowp (C10 fixed-point) math -- sop2, the sop3 family,
+sopwm, dot3/dot4 and fpma. Three questions per class: which GLSL operations reach
+them, whether the layout is the SGX545's (**usse1-fit**), and which fields do not
+fit. The method is the census of this page: one operation per shader in a fixed
+frame, the same frame in three precisions and both stages, the words decoded with
+the SGX545 tables, and one fieldmap run per class. **corpus** and **usse1-fit**
+here are the page's own kinds; nothing is hardware.
+
+**The verdict is usse1-fit for all five.** Every one of the 38 distinct words of
+these classes in the corpus decodes with the SGX545 tables and no unexplained bit
+(0x10: 1 of 1, 0x11: 4 of 4, 0x12: 25 of 25, 0x18: 6 of 6, 0x19: 2 of 2), and the
+operands match the shader: `add_l` a sopwm add of two varyings, `mad_l` an fpma of
+the same three, `dp4_l` a dot4, `mix_l` a sop3l with `c1=1-s0 c2=s0`. The census
+words decode the same way. So no bit of these classes is unexplained by the SGX545
+layout, and the layout column of the table changes from "unknown" to usse1-fit.
+Two things stay open below; neither is a bit the SGX545 tables fail to explain.
+
+**The census** (`usse2/lab/lowp/lowp.glsl`, 42 shaders: add, mul, mad, mix, clamp,
+dot and the blend `a * u + b * v`, each in lowp/mediump/highp, fragment and vertex;
+`pairs.glsl`, 21 more varying one property). The `-d` dump names the operation by
+its UniFlex opcode number (`opcodes.txt`): ADD 0, MUL 2, DOT4 6, LRP 19, MIN 21,
+MAX 22. Fragment, lowp -- one or two words per op, where the same op in
+mediump/highp takes three to six float-class words (0x00/0x01/0x03 plus a 0x08
+pack):
+
+| shader | UniFlex | words | decode (SGX545 tables) |
+|---|---|---|---|
+| `a + b` | ADD | `a0002042 9180f802` | sopwm, c1=one c2=one, add |
+| `a * b` | MUL | `a0002042 90807982` | sopwm, c1=s2 c2=zero |
+| `a * b + c` | MUL, ADD fused | `a0112042 c8800806` | fpma, c0=s0 c1=s1 c2=s2 a0=s0a sat |
+| `mix(a, b, u)` | LRP | `b010214a 898071a6` | sop3, c1=1-s2 c2=s0 |
+| `clamp(a, 0.0, 1.0)` | MAX, MIN | `a0002000 91b1fe02` | sopwm, cop=max aop=max, against #0 |
+| `dot(a, b)` | DOT4 | `a0002042 c1800602` + pack | dot4, a1=zero a2=x3 |
+| `a * u + b * v` | MUL, MUL, ADD | `b840214a 90807982`, `b010a04c c8800806` | sopwm mul, then fpma |
+
+The corpus adds the rest of each class: sub/div/min/max/sat/neg/pow/mod are sopwm;
+mod is also a sop3 (`a153254e 89904226`, `cop=sub`); normalize is an lrp1
+(`40101c40 89a21006`); dot3 comes from a three-component dot and dot4 from a
+four-component one. Class 0x10 (sop2) is reached by the masked fragment output
+write -- `vec4(a.x, 0.0, 0.0, 1.0)` compiles to `90000038 81810006`,
+`sop2 pa0, pa0, c56 [c1=one c2=zero a1=zero a2=one]` -- in lowp **and** highp alike
+(the census's `m_x` and `h_x` give the byte-identical word), and by lowp dFdx. It
+is not a lowp-only class on USSE2, unlike the SGX545's use of sop2 for `mov_l`.
+
+**Vertex, and a sweep that proves nothing.** In the vertex stage lowp add, mul,
+mad, dot and blend compile to programs byte-identical to their mediump versions --
+the precision request changes nothing, so these five prove nothing about the
+vertex stage and no field is read from them. Only clamp and mix differ: vertex
+clamp reaches sopwm and vertex mix the sop3 family (`b811204a 898071a6`, sop3,
+from LRP). The vertex clamp is the stranger one: the dump asks MAX and MIN, and
+the one 0x12 word is a sopwm *move* (`a0002000 91817802`, c1=one c2=zero), with
+no max or min field anywhere in the recorded words.
+
+**The fields.** One fieldmap property per class, each variant pair differing in
+that one thing and nothing else; a `warn:` invalidates a run, and **confirmed**
+means the sole fit, no warn and four distinct values.
+
+sopwm's operation, over the corpus's add/sub/min/max (all one-word programs, the
+same low word): **confirmed**, and where ISA.md puts it -- cop at h20-21, aop at
+h9-10, both 0 add, 1 sub, 2 min, 3 max:
+
+    op: 4 variants, 4 distinct values, class 0x12
+      h9   op[0]
+      h10  op[1]
+      h20  op[0]
+      h21  op[1]
+    fields:
+      op[0..1] at h9-h10
+      op[0..1] at h20-h21
+
+dot's width, over dot3 and dot4 from the census and the corpus (same low word,
+the high words differing in one bit): **probable** -- two distinct values cannot
+be confirmed -- and h24 is the SGX545's 4-vector bit:
+
+    w: 4 variants, 2 distinct values, class 0x18
+      h24  ~w[0]
+    fields:
+      w[0..0] at h24-h24 (inverted)
+    note: fewer than 4 distinct values; call the fields probable
+
+The sop3 family's source kind -- a mix with a varying factor against one with a
+uniform factor: **probable**. h10, the SGX545's form bit (sop3l takes h10=1), is
+one of seven bits that move, the rest being the operand slots the factor's bank
+and number change with it:
+
+    src: 2 variants, 2 distinct values, class 0x11
+      l1   src[0]
+      l3   src[0]
+      l16  ~src[0]
+      l28  src[0]
+      h7   src[0]
+      h10  ~src[0]
+      h14  src[0]
+    fields:
+      src[0..0] at l1-l1
+      src[0..0] at l3-l3
+      src[0..0] at l16-l16 (inverted)
+      src[0..0] at l28-l28
+      src[0..0] at h7-h7
+      src[0..0] at h10-h10 (inverted)
+      src[0..0] at h14-h14
+    note: fewer than 4 distinct values; call the fields probable
+
+fpma's source kind, over `a*b+c`, `a*u+c` and `u*v+c`: **probable**, and the
+finding is the constant -- every bit of the high word is the same in all three
+(`c8800806`: c0=s0 c1=s1 c2=s2 a0=s0a sat), so the control never varies in these
+shapes and only the operand bits (low word) move:
+
+    src: 3 variants, 3 distinct values, class 0x19
+      l3   varies
+      l9   src[1]
+      l10  src[1]
+      l15  src[0]
+      l16  varies
+      l28  varies
+      l30  src[1]
+    fields:
+      src[1..1] at l9-l9
+      src[1..1] at l10-l10
+      src[0..0] at l15-l15
+      src[1..1] at l30-l30
+    confounders: l3 l16 l28
+    note: fewer than 4 distinct values; call the fields probable
+
+sopwm's source kind was run the same way and is **invalid**: `u * v`, both
+uniform, compiles its sopwm into the secondary program and leaves only an `or`
+move in main, so the run warns and pins nothing:
+
+    warn: /home/andrew/Programming/Projects/nextway-f9x/firmware/work/usse2/lab/lowp/outp/s_mul_uu.txt word is class 0x0a, the first variant 0x12
+
+The pairs that did stay in main say the source kind moves only the operand
+slots: `a*b` and `a*u` share the high word `90807982` and differ in the low;
+`a * 2.0` keeps the same high word's shape with h6 set (c1 becomes s2a, the
+constant loaded to sa10). The mix pairs add the form rule above -- a varying
+factor gives sop3l (`a0112140 89803526`), a uniform factor sop3
+(`b010214a 898071a6`, the same word for u, v and w).
+
+**What stays open.** (1) The fragment lowp ALU words are recorded with no output
+pack after them -- `f_add_l` is one word, while its highp counterpart ends in a
+class-0x08 pack -- and their destinations decode as pa (bank 2), the SGX545's
+meaning. How gl_FragColor receives the result is not explained by the recorded
+words; the highp path shows the pack is normally there. (2) lowp
+`clamp(a, 0.0, 1.0)` compiles to the single sopwm max(a, 0) above, in the census
+and in the corpus's `sat_l` alike: the upper bound `min(., 1.0)` is not in the
+words, and the vertex clamp loses its max and min altogether (above). Whether
+the C10 output conversion saturates, or the compiler drops the bound, is not
+settled by the words. (3) sop3x has never been seen; its encoding is the
+SGX545's and nothing more.
+
+Manifests and outputs (`usse2/lab/lowp/`): `lowp.glsl` and `pairs.glsl` the
+shaders, `out/` and `outp/` their words, `m_op.mf`/`m_w.mf`/`m_src.mf`/`m_fp.mf`/
+`m_sm.mf` the fieldmap manifests and `f_op.txt`/`f_w.txt`/`f_src.txt`/`f_fp.txt`/
+`f_sm.txt` their runs. The forms are in `tools/usse2/dis-qwen/usse2.def`
+(sop2, the four sop3 forms, sopwm with its operands, dot3/dot4, fpma) with the
+eleven test words in `tests/known.txt`.
 
 ### Ops on hardware (C 2026-12-14)
 

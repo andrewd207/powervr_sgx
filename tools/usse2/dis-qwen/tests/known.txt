@@ -207,3 +207,31 @@ c7 000030c3 00a09181 => c7  000030c3 00a09181  fma opair0, rpair3, rpair3, rpair
 c8 01000000 00a09180 => c8  01000000 00a09180  fma rpair4, rpair0, rpair0, rpair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
 c9 10000000 00a09181 => c9  10000000 00a09181  fma opair0, rpair0, rpair0, opair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
 ca 40000000 00a09181 => ca  40000000 00a09181  fma opair0, rpair0, opair0, rpair0, sela=0, selb=0, negadd=0, absadd=0, negprod=0, absb=0, absa=0, raw[l19-20]=0x0, raw[h7-17]=0x123, raw[h19-26]=0x14
+
+# The lowp (C10) math classes of 2026-12-14 (usse2-isa.md, "The lowp
+# classes"): real compiled words from the census (usse2/lab/lowp) and the
+# c1/c2 corpus, one per form. Indices d0-da keep clear of the ranges above.
+#
+#  d0  sop2   the masked output write vec4(a.x, 0.0, 0.0, 1.0) (m_x, lowp)
+#  d1  sop3l  mix(a, b, c), a varying factor (c2/mix_l)
+#  d2  sop3   mix(a, b, u), a uniform factor (x_mix_u)
+#  d3  lrp1   normalize(a.xyz) (c2/norm3_l)
+#  d4  sopwm  add, a + b (c2/add_l)            cop=0 aop=0
+#  d5  sopwm  sub, a - b (c2/sub_l)            cop=1 aop=1
+#  d6  sopwm  mul, a * b (c2/mul_l)            cop=0 (the mul is in c1/c2)
+#  d7  sopwm  clamp/saturate (c2/sat_l)        cop=3 aop=3
+#  d8  dot3   dot(a.xyz, b.xyz) (c2/dp3_l)
+#  d9  dot4   dot(a, b) (c2/dp4_l)
+#  da  fpma   mad, a * b + c (c2/mad_l)
+
+d0 90000038 81810006 => d0  90000038 81810006  sop2 cop=0~, aop=0~, raw[l0-15]=0x38, raw[l20-31]=0x900, raw[h0-26]=0x1810006
+d1 a0112140 89803526 => d1  a0112140 89803526  sop3l raw[l0-31]=0xa0112140, raw[h0-9]=0x126, raw[h11-20]=0x6, raw[h22-26]=0x6
+d2 b010214a 898071a6 => d2  b010214a 898071a6  sop3 raw[l0-31]=0xb010214a, raw[h0-9]=0x1a6, raw[h11-20]=0xe, raw[h22-26]=0x6
+d3 40101c40 89a21006 => d3  40101c40 89a21006  lrp1 raw[l0-31]=0x40101c40, raw[h0-9]=0x6, raw[h11-20]=0x42, raw[h22-26]=0x6
+d4 a0002042 9180f802 => d4  a0002042 9180f802  sopwm pa0~, pa0~, pa2~, dstfmt=0~, src1fmt=1~, src2fmt=1~, cop=0, aop=0, raw[l14-20]=0x0, raw[h2-8]=0x0, raw[h11-15]=0x1f, raw[h18]=0x0, raw[h22-26]=0x6
+d5 a0002042 9190fa02 => d5  a0002042 9190fa02  sopwm pa0~, pa0~, pa2~, dstfmt=0~, src1fmt=1~, src2fmt=1~, cop=1, aop=1, raw[l14-20]=0x0, raw[h2-8]=0x0, raw[h11-15]=0x1f, raw[h18]=0x0, raw[h22-26]=0x6
+d6 a0002042 90807982 => d6  a0002042 90807982  sopwm pa0~, pa0~, pa2~, dstfmt=0~, src1fmt=1~, src2fmt=1~, cop=0, aop=0, raw[l14-20]=0x0, raw[h2-8]=0x60, raw[h11-15]=0xf, raw[h18]=0x0, raw[h22-26]=0x2
+d7 a0002000 91b1fe02 => d7  a0002000 91b1fe02  sopwm pa0~, pa0~, #0~, dstfmt=0~, src1fmt=1~, src2fmt=0~, cop=3, aop=3, raw[l14-20]=0x0, raw[h2-8]=0x0, raw[h11-15]=0x1f, raw[h18]=0x0, raw[h22-26]=0x6
+d8 a0002042 c0800602 => d8  a0002042 c0800602  dot3 raw[l0-31]=0xa0002042, raw[h0-23]=0x800602, raw[h25-26]=0x0
+d9 a0002042 c1800602 => d9  a0002042 c1800602  dot4 raw[l0-31]=0xa0002042, raw[h0-23]=0x800602, raw[h25-26]=0x0
+da a0112042 c8800806 => da  a0112042 c8800806  fpma sat=1~, raw[l0-31]=0xa0112042, raw[h0-10]=0x6, raw[h12-26]=0x800

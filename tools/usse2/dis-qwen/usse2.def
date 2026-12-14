@@ -474,3 +474,57 @@ fdp h27-31=0x03
 # abs and neg are not in l12-14 at all: in a fixed shape they are source
 # modifiers at h6 and h5, so they need no form of their own.
 # --------------------------------------------------------------------------
+
+# --------------------------------------------------------------------------
+# 0x10-0x12, 0x18, 0x19, the lowp (C10) math classes.
+#
+# usse1-fit: every word of these five classes in the corpus decodes with the
+# SGX545 tables (classes.py: 38 of 38 distinct words) and the operands match
+# the shader -- add_l a sopwm add, mad_l an fpma, dp4_l a dot4, mix_l a
+# sop3l. The layouts are therefore the SGX545's. The 2026-12-14 census
+# (usse2/lab/lowp) adds which fragment ops reach them: lowp add, mul, clamp
+# and a blend's first mul are sopwm; mix is the sop3 family; dot is dot3 or
+# dot4; mad and a blend are fpma. The vertex stage keeps lowp only for clamp
+# and mix. Class 0x10 (sop2) is the masked fragment output write
+# (vec4(a.x, 0.0, 0.0, 1.0)) in both lowp and highp, and lowp dFdx.
+#
+# The operand slots are the SGX545's generic ones, but with the C10 enable on
+# (setfc's second argument, on at program start) every number is 6 bits and
+# bit 6 of the slot is the per-operand format flag (C10 vs U8). Only sopwm
+# below splits that out; the other classes leave the operands raw, because
+# their select fields (c1, c2, a1, a2) and the dot coissue are not yet split
+# into register slots, and a wrong number prints worse than a raw run.
+# --------------------------------------------------------------------------
+
+# sop2 (0x10): the lowp select/move and the masked output write. cop (l18-19)
+# and aop (l16-17) are the SGX545's (0 add, 1 sub, 2 min, 3 max); the c1/c2
+# and a1/a2 selects and the operands are left raw.
+sop2 h27-31=0x10 cop:l18-19:p aop:l16-17:p
+
+# sop3 family (0x11): h21 picks the color op, h10 the coissued alpha op.
+# sop3 (h21=0, h10=0), sop3l (h21=0, h10=1), lrp1 (h21=1, h10=0), sop3x
+# (h21=1, h10=1). The corpus carries sop3, sop3l and lrp1; no word is sop3x.
+# The operands (dst, src0, src1, src2) and the selects are left raw.
+sop3 h27-31=0x11 h21=0 h10=0
+sop3l h27-31=0x11 h21=0 h10=1
+lrp1 h27-31=0x11 h21=1 h10=0
+sop3x h27-31=0x11 h21=1 h10=1
+
+# sopwm (0x12): lowp add/sub/mul/div/min/max/sat/neg. cop (h20-21) and aop
+# (h9-10) are confirmed by a four-variant fieldmap (add/sub/min/max, no warn,
+# sole fit); the write mask (h11-14, rotated) and the c1/c2 selects are left
+# raw. The operands are the SGX545's with the C10 split: dst l21-26 + format
+# l27 + bank h0-1/h19, src1 l7-12 + format l13 + bank l30-31/h17, src2 l0-5 +
+# format l6 + bank l28-29/h16.
+sopwm h27-31=0x12 dst:reg:bank=h0-1+h19,num=l21-26,table=dst:p src1:reg:bank=l30-31+h17,num=l7-12,table=src:p src2:reg:bank=l28-29+h16,num=l0-5,table=src:p dstfmt:l27:p src1fmt:l13:p src2fmt:l6:p cop:h20-21:c aop:h9-10:c
+
+# dot3 / dot4 (0x18): the lowp dot product. h24 picks the 4-vector case
+# (dot4); probable from the dp3_l/dp4_l pair. The operands and the coissue
+# (h5, src0) are left raw. This is the C10 dot, not the float fdp of 0x03.
+dot3 h27-31=0x18 h24=0
+dot4 h27-31=0x18 h24=1
+
+# fpma (0x19): the lowp multiply-add (mad, and a blend's second half). The
+# control fields (c0/c1/c2/a0/a1/a2) are constant across the corpus; sat (h11)
+# is printed. The operands (dst, src0 with its negate h3, src1, src2) are raw.
+fpma h27-31=0x19 sat:h11:p

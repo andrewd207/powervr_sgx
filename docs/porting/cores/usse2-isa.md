@@ -524,6 +524,28 @@ destination alone, without following it, collapses the program to two class 0x01
 and the fma disappears. Since the real destination never changed, this sweep says **nothing** about where the
 destination field is; it stays **open**. The next attempt must make the allocator pick a different temporary (e.g. more live values in GLSL), not rename it in UniFlex.
 
+**Letting the allocator choose** (oracle, 2026-12-13). The next attempt makes the
+register allocator pick the temporary instead of renaming it in UniFlex. Fourteen
+shader shapes were compiled and their UniFlex dumps read, so every variant's destination
+is a confirmed number rather than a guess.
+
+Two things came out. First, **the fma's words are stable**: seven shapes with the
+expression `vec4 u = a0*a1+a2;` in different surroundings -- `gl_Position = u*k;`,
+`u*k+a3;`, `u*k+ka[0];`, `v+a3;`, `o0 = u+a3;`, `o0 = a3*a4;`, a varying write -- all
+produce the same pair `a0800084 00a09186` / `a00010c5 00a09186`, and in all seven the
+UniFlex dump agrees that the MUL takes temp 0 and the ADD takes temp 1. So the words do
+not depend on what the program does afterwards.
+
+Second, and this is the honest result: **I could not move the destination while holding
+the sources.** Every shape that forces a higher temporary -- one more live value, a
+varying write, an extra sum -- makes the compiler choose a *different* fma instead, out
+of `a2*a3+a4`, with destination 2 and words `a0404188 00a09186` / `a00051c9 00a09186`.
+That group agrees with itself across three shapes, but it differs from the first group
+in the destination *and* in the sources at once. With both moving together nothing can
+be attributed to the destination, so **the destination field stays open and no field is
+claimed**. What would settle it is a shape where the same expression lands in two
+different temporaries; GLSL ES 1.00 does not give me one.
+
 Bits that move only inside a family and were not chased: l23, l22, l14, l12, h0, h1.
 
 Manifests (compiler workspace `usse2/lab/fmaW/man`: the `gen.py` `vfma_*` shaders compiled

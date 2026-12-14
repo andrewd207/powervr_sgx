@@ -657,6 +657,97 @@ over `ty2/{add,m0,m1}_tTYPE.txt`. The destination sweep is `mandst_w0/w1` over
 shader), `qfma/wide64.glsl` (64 attributes), `qfma/dst.glsl`, `qfma/e.glsl` and
 `qfma/f2.glsl` (the destination attempts).
 
+### fma on hardware (C 2026-12-14)
+
+Class 0x00 words run as the `--copy` round's pixel task (sgx544-a31.md, "Instruction probes
+on the copy"). Each probe loads floats into r0-r3 (and pa0 or pa1) with `limm`, runs one
+fma, and reads the result either directly from o0 (dst o, pair 0) or through
+`or o0, rN, #0` after two nops. Every result below was uniform over 4096/4096 pixels with no
+fault. Probe files: `firmware/work/usse2/lab/fmahw/f*.txt`. The starting word was the
+compiler's `a0000084 00a09185` (`gl_Position = a0*a1 + a2`), with the bank bits cleared.
+
+**One word is one fma over a register pair.** A class 0x00 word computes two lanes. Lane 0
+uses the first 32-bit register of each operand's pair and lane 1 the second, and the two
+lanes write the destination pair's two registers. So every register number in the word
+counts **pairs**: pair n is the 32-bit registers 2n and 2n+1. The compiler's two-word
+vec4 fma is two of these words, one per pair (xy, then zw). That explains the corpus
+puzzles above: the "l1-5 = attribute N" sweep was pair 2N, l0 and l12 are pair-number
+bits and not flags, and l12 "marking the second word" is that word's operand being one
+pair further on. **confirmed**
+
+The word, low then high, as the hardware ran it:
+
+| field | bits | meaning | status |
+|---|---|---|---|
+| addend | l0-5 | pair number | **confirmed** (bit 0 on hardware, F4/F5; bits 1-5 by the corpus sweep) |
+| srcb | l6-11 | product operand, pair number | **confirmed** (bit 0, F6/F8) |
+| srca | l12-17 | product operand, pair number | **confirmed** (bit 0, F7/F8) |
+| sela | l18 | srca: lane 0 reads the pair's lane 1, and lane 1 reads 0 | **confirmed** (F24/F28; F35/F39/F41) |
+| — | l19, l20 | no change in either lane | **open** (F25/F26, F33/F34) |
+| selb | l21 | srcb: lane 0 reads the pair's lane 1; lane 1 unchanged | **confirmed** lane 0 (F27/F29); lane 1 **probable** (F36/F40) |
+| dst | l22-27 | destination pair number | **confirmed** for l22 (F14/F16); l23-27 **probable** (two compiler words read pairs 5 and 6) |
+| addend bank | l28-29 | 0 r, 2 pa | **confirmed** (F19, F22) |
+| srcb bank | l30-31 | 0 r, 2 pa | **confirmed** (F20, F22) |
+| dst bank | h0-1 | 0 r, 1 o, 2 pa | **confirmed** (r F14/F16, o F2-F8, pa F23/F48) |
+| srca bank | h2 | 0 r, 1 pa | **confirmed** (F21, F22) |
+| negadd | h3 | addend negated | **confirmed** (F37, F49) |
+| absadd | h4 | addend's absolute value | **confirmed** (F44, F46) |
+| negprod | h5 | product negated | **confirmed** (F38, F49) |
+| absb | h6 | srcb's absolute value | **confirmed** (F42/F43) |
+| absa | h18 | srca's absolute value | **confirmed** (F45, F47) |
+| class | h27-31 | 0x00 | — |
+
+h7-17 and h19-26 were held at the compiler's values (0x123 and 0x14) throughout and are not
+decoded. Bank code 1 in l28-29/l30-31 (o, in the generic table) was not tried.
+
+**What this corrects.** h2 is srca's bank, not the "multiply form" bit the corpus read
+(a product formed from attributes has its operand in pa). The abs bits are tied to the
+operand slots, not to "first" and "second" operand: h6 is the l6-11 operand's and h18 the
+l12-17 operand's. h4 is the addend's abs, which the corpus had as probable.
+
+**The runs that pin it** (set A: r0 = 2, r1 = 3, r2 = 0.5, r3 = 5; set B: r0 = 1.5, r1 = 7,
+r2 = 10, r3 = -1). Values are o0 or the register read back, as floats:
+
+| # | word | values | result | reading |
+|---|---|---|---|---|
+| F2 | `00000000 00a09181` | A | 6.0 | o0 = r0*r0 + r0: banks 0 are r, dst o pair 0 |
+| F3 | `00000002 00a09181` | A | garbage (2/4096) | l1 = pair 2 = r4, unreadable |
+| F4 | `00000001 00a09181` | A | 4.5 | addend = r2 (pair 1) |
+| F5 | `00000001 00a09181` | B | 12.25 | the same, second set |
+| F6 / F7 | `00000040` / `00001000`, `00a09181` | A | 3.0 / 3.0 | srcb / srca = r2 |
+| F8 | `00001041 00a09181` | B | 110.0 | all three at pair 1: 10*10 + 10 |
+| F14 | `00400000 00a09180`, 2 nops, read r2 | A | 6.0 | dst r pair 1, lane 0 |
+| F15 | the same, read r3 | r3 = 0.25 | 12.0 | lane 1 = r1*r1 + r1 |
+| F16 / F18 | the same, read r2 / r3 | B | 3.75 / 56.0 | both lanes, second set |
+| F17 | the same, read r0 | A | 2.0 | r0 untouched |
+| F19 | `20000000 00a09181` | r0 = 2, pa0 = 100 | 104.0 | addend from pa |
+| F20 | `80000000 00a09181` | same | 202.0 | srcb from pa |
+| F21 | `00000000 00a09185` | same | 202.0 | srca from pa (h2) |
+| F22 | `a0000000 00a09185` | pa0 = 4 | 20.0 | all three from pa |
+| F23 / F48 | `00000000 00a09182`, read pa0 | A / B | 6.0 / 3.75 | dst pa |
+| F24 / F27 | l18 / l21 alone | A | 8.0 / 8.0 | a product operand reads r1 in lane 0 |
+| F28 | `00040040 00a09181` | A | 3.5 | l18 acts on srca: r1*r2 + r0 |
+| F29 | `00200040 00a09181` | A | 12.0 | l21 acts on srcb: r0*r3 + r0 |
+| F39 / F41 | `00440000 00a09180`, read r3 | r1 = 3 / 7 | 3.0 / 7.0 | l18, lane 1: the product is 0 |
+| F37 / F38 | h3 / h5 | A | 2.0 / -2.0 | addend / product negated |
+| F42 / F43 | `00000040 00a091c1` | r0 = -2, r2 = 4 / r0 = 2, r2 = -4 | -10.0 / 10.0 | h6 is srcb's abs |
+| F44 / F46 | `00000000 00a09191` | r0 = -2 / -0.5 | 6.0 / 0.75 | h4 is the addend's abs |
+| F45 / F47 | `00000040 00a49181` | r0 = -2, r2 = 4 / r0 = -3, r2 = 2 | 6.0 / 3.0 | h18 is srca's abs |
+| F49 | `00000000 00a091a9` | B | -3.75 | h3 + h5 |
+
+**A read straight after an fma sees the fma's last result.** An `or o0, rN, #0` placed
+directly after the fma returned the fma's lane-1 value, 12.0, for every N tried: r0, r1,
+r2 and r3 (F9-F13). With two nops between them each register reads its own value: r2 = 6.0,
+r3 = 12.0, and r0 = 2.0, which the fma never wrote (F14, F15, F17). So the hardware does not
+hold off a dependent read here. Code must space them out itself. **confirmed** that two nops
+are enough; **open** whether one is, and whether the write or the read side is what lags.
+
+**sela's lane 1 reads zero.** With l18 set and the destination at pair 1, lane 1 came out as
+the addend alone: 3.0 with r1 = 3 (F35, F39, the second with r2 = 5 loaded so a lane-2 read
+would show) and 7.0 with r1 = 7 (F41). selb's lane 1 gave the plain r1*r1 + r1 (F36, F40).
+So these two bits are not one shared swizzle; their full encoding (with l19-20 and the
+undecoded high bits) is **open**.
+
 ### USSE1 to USSE2 float op map (C 2026-12-14)
 
 The question this answers: USSE1 (the SGX545) gives the float operations five classes --

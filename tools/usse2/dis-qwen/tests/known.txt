@@ -75,3 +75,23 @@
 28 60000000 e8871034 => 28  60000000 e8871034  ld mode=0~, size=3, rpt=1~, drc=0~, moe=0, r0~, sa0~, src1=0~, data=0~, raw[l28-31]=0x6, raw[h1]=0x0, raw[h3]=0x0, raw[h6]=0x0, raw[h8-9]=0x0, raw[h16-17]=0x3, raw[h19-20]=0x0, raw[h22-26]=0x2
 29 83000000 38801521 => 29  83000000 38801521  vmov sel=0~, dstslot=0, srcbank=0~, raw[l0-5]=0x0, raw[l7-18]=0x0, raw[l22-29]=0xc, raw[l31]=0x1, raw[h0-2]=0x1, raw[h4-26]=0x80152
 30 a0000084 00a09185 => 30  a0000084 00a09185  fma mulmod=1~, negadd=0, negprod=0, absprod=0, addend=2, prod1=1~, prod0=0~, raw[l0]=0x0, raw[l6]=0x0, raw[l12]=0x0, raw[l18-31]=0x2800, raw[h0-1]=0x1, raw[h4]=0x0, raw[h7-26]=0x14123
+
+# The float op map of 2026-12-14 (usse2-isa.md, "USSE1 to USSE2 float op map").
+# The scalar functions are class 0x06 and the dot products class 0x03; the
+# words are the vertex and fragment shaders the page's table was read from.
+#
+#  38  frcp   (vrcp: h9-10 = 0)
+#  39  frsq   (vrsq: h9-10 = 1)
+#  40  flog2  (vlog2: h9-10 = 2)
+#  41  fexp2  (vexp2: h9-10 = 3)
+#  42  fdp2   (fdp2: l14 = 1, l15 = 0)
+#  43  fdp    (fdp3: l14 = 0, l15 = 0)
+#  44  fdp4   (fdp4: l15 = 1)
+
+38 80000003 30800001 => 38  80000003 30800001  frcp raw[l0-31]=0x80000003, raw[h0-8]=0x1, raw[h11-26]=0x1000
+39 80000003 30800201 => 39  80000003 30800201  frsq raw[l0-31]=0x80000003, raw[h0-8]=0x1, raw[h11-26]=0x1000
+40 80000003 30800401 => 40  80000003 30800401  flog2 raw[l0-31]=0x80000003, raw[h0-8]=0x1, raw[h11-26]=0x1000
+41 80000003 30800601 => 41  80000003 30800601  fexp2 raw[l0-31]=0x80000003, raw[h0-8]=0x1, raw[h11-26]=0x1000
+42 813d4445 18818102 => 42  813d4445 18818102  fdp2 raw[l0-13]=0x445, raw[l16-31]=0x813d, raw[h0-26]=0x818102
+43 81112206 18818102 => 43  81112206 18818102  fdp raw[l0-31]=0x81112206, raw[h0-26]=0x818102
+44 8151a207 18918082 => 44  8151a207 18918082  fdp4 raw[l0-14]=0x2207, raw[l16-31]=0x8151, raw[h0-26]=0x918082

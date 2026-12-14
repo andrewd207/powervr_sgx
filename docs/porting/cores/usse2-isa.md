@@ -754,6 +754,72 @@ would show) and 7.0 with r1 = 7 (F41). selb's lane 1 gave the plain r1*r1 + r1 (
 So these two bits are not one shared swizzle; their full encoding (with l19-20 and the
 undecoded high bits) is **open**.
 
+#### The fma's high bits (C 2026-12-14)
+
+The compiler settles three of the four groups left open above, on the PC only; the hardware
+has not run any of them. Each family below varies one property and holds the rest fixed, and
+the tables come from `fieldmap.sh` over the runs in `firmware/work/usse2/lab/fmahi/`
+(`w.glsl`, `g.glsl`, `s.glsl`, `bc.glsl`, `zz.glsl`, with the `oW`, `oG`, `oS`, `oBC`, `oZZ`
+outputs and the `man_*.mf` manifests).
+
+**h7-8 is the write mask, one bit per lane.** Varying only the destination swizzle of
+`gl_Position`, with the sources held at `a0*a1 + a2`, moves exactly these two bits:
+
+| destination written | h7 | h8 |
+|---|---|---|
+| `.x` (pair 0 lane 0) | 1 | 0 |
+| `.y` (pair 0 lane 1) | 0 | 1 |
+| `.xy`, `.yx` | 1 | 1 |
+| `.z` (pair 1 lane 0) | 1 | 0 |
+| `.w` (pair 1 lane 1) | 0 | 1 |
+| `.zw` | 1 | 1 |
+
+`fieldmap.sh man_wm2.mf wm` over the seven one-word variants prints 6 distinct values with no
+warning, and the only fit is:
+
+```
+  wm[0..1] at h7-h8
+```
+
+So h7 enables the destination pair's lane 0 and h8 its lane 1 -- the same pair-local mask the
+dot products use at h7-8 ("The dot products on hardware"). The pair bit is not in the mask:
+it stays in l22 with the destination number. **corpus only**; the probes
+`lab/fmahi/probe/h7_mask.txt` and `h8_mask.txt` are the hardware test.
+
+**h12, h15 and h21 say whether a source is a vector or a broadcast scalar.** Broadcasting one
+operand of `gl_Position = a0*a1 + a2` to `vec4(a.x,a.x,a.x,a.x)` and leaving the other two as
+they were clears one bit each, and the three operands take three different bits:
+
+| broadcast | h12 | h15 | h21 |
+|---|---|---|---|
+| none (`a0*a1 + a2`) | 1 | 1 | 1 |
+| a2, the addend | 1 | 0 | 1 |
+| a1, srcb | 0 | 1 | 1 |
+| a0, srca | 1 | 1 | 0 |
+| all three | 0 | 0 | 0 |
+
+`fieldmap.sh man_bc.mf abc` over the eight variants prints 8 distinct values with no warning,
+and the only fit is `abc[1..1] at h12-h12 (inverted)`, `abc[0..0] at h15-h15 (inverted)`,
+`abc[2..2] at h21-h21 (inverted)`. h21 is the srca bit and sits in the h19-26 group, not in
+h9-17; that is why h19-26 reads 0x14 for a vector srca and 0x10 for a broadcast one, which is
+the whole of the census's 0x14/0x10 split. A broadcast source needs no second lane of its
+pair, so these look like lane enables -- but they are **not** the three 3-bit lane-select
+fields the census first suggested: h9-11 never left 0 in any family, and h12-14 and h15-17
+carry only their low bit. The same broadcast to a single lane instead moves a *pair number*
+bit -- `fieldmap.sh man_ln0.mf lane` puts `lane[0..0] at l18-l18` for srca, `man_ln1.mf` puts
+`lane[0..0] at l20-l20` for srcb, `man_ln2.mf` puts `lane[0..0] at h13-h13` for the addend,
+each 4 distinct values with no warning -- so a broadcast selects which register of the pair
+the value comes from, and h13 is the addend's half of that. **corpus only**; the probes
+`h12_srcb.txt`, `h15_addend.txt`, `h21_srca.txt` and `h13_addend_lane.txt` are the hardware
+test.
+
+**h7-17 and l19-20 are otherwise not decoded.** The rest of h7-17 (h9, h10, h11, h14, h16,
+h17) and l19-20 vary across the corpus, but no family here moved them on their own: h16 and
+h17 come with a constant addend, where the compiler materialises the constant in a register
+and the number fields move with it, and l19-20 was never varied. h23 is set in every fma word
+and never cleared, so it stays unnamed. The probes `ctl_base.txt` and `l1920.txt` bound the
+last two. **open**, hardware pending.
+
 ### USSE1 to USSE2 float op map (C 2026-12-14)
 
 The question this answers: USSE1 (the SGX545) gives the float operations five classes --

@@ -279,6 +279,18 @@ fmax h27-31=0x01 l12-14=0x6 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
 # addend's negate the page already names for h5, so it is named and not fixed
 # here: nothing in the census makes h5 pick floor from ceil, which the page's
 # op map guesses.
+#
+# The rounding lab of 2026-12-14 (usse2/lab/round) settles that there is no bit
+# to split on, so this stays ONE form and is not divided into ffloor, fceil and
+# ftrunc. In a frame whose only change is the function, 'floor(a0)' and
+# 'ceil(a0)' compile to byte-identical words (4f00203c 08824f80) in five
+# separate shader sets, and 'fract(a0)' differs from them only in operand and
+# immediate fields -- never in l12-14 and never in a mode bit. The compiler's
+# op list does carry four distinct ops (FRC 13, FLR 14, RND 17, CEIL 18), but
+# rewriting FRC to RND makes fract's word floor's, while rewriting FLR or CEIL
+# to RND changes nothing, so no fourth rounding mode reaches the word. trunc is
+# not an op: it expands to ABS, FLR, SGN, MUL and SUB, with SGN in class 0x07,
+# and mod reaches sub-op 2 only as the FLR inside its own expansion.
 ffract h27-31=0x01 l12-14=0x2 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
 # dFdx: sub-op 3, and dFdy: sub-op 4. The page's op map put the derivatives at
 # l13 and l14 one bit each; the census does not: every one of the 31 words the
@@ -364,7 +376,10 @@ fdp h27-31=0x03
 # What stayed out: no form names sub-op 7, which the census never shows, and
 # nothing splits floor from ceil inside sub-op 2. h5 is set in 2 of the 95
 # words there, both 'floor(u) + v', where it is the addend's negate the page
-# already names; it is printed, not fixed.
+# already names; it is printed, not fixed. The rounding lab of 2026-12-14 went
+# further than the census and closed it: floor and ceil compile to the SAME
+# word, so there is no split to make and ffract stays one form. See the comment
+# above it.
 #
 # abs and neg are not in l12-14 at all: in a fixed shape they are source
 # modifiers at h6 and h5, so they need no form of their own.

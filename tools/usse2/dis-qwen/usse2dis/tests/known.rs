@@ -21,12 +21,17 @@ struct Run {
 
 /// Run the binary over `input`, with or without `--stats`.
 fn run(input: &str, stats: bool) -> Run {
+    run_with(input, stats, &defs_path())
+}
+
+/// Run the binary over `input` against one definitions file.
+fn run_with(input: &str, stats: bool, defs: &Path) -> Run {
     let mut command = Command::new(binary());
     if stats {
         command.arg("--stats");
     }
     command
-        .args(["--defs", defs_path().to_str().unwrap()])
+        .args(["--defs", defs.to_str().unwrap()])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -169,4 +174,36 @@ fn stats_count_the_runs() {
     assert!(text.contains(";   .word 2"), "{text}");
     assert!(text.contains(";   class 0x02 1"), "{text}");
     assert!(text.contains(";   class 0x06 1"), "{text}");
+}
+
+/// A signed immediate prints with its minus, and a bank the table has no name
+/// for prints its number.
+///
+/// The page gives USSE2 no signed immediate and no bank outside the three it
+/// encodes, so these two are checked against a definitions file of their own
+/// rather than forced into usse2.def, where they would claim an encoding the
+/// page does not settle.
+#[test]
+fn a_signed_immediate_and_an_unknown_bank() {
+    let defs = "\
+bank demo 0 r
+bank demo 1 o
+bank demo 2 pa
+bank demo 3 sa
+demo h27-31=0x0a dst:reg:bank=h0-1,num=l21-27,table=demo:c \
+step:l7-15:imm-s:c src:reg:bank=h2-4,num=l0-6,table=demo:c
+";
+    let path = std::env::temp_dir().join("usse2dis-kinds.def");
+    std::fs::write(&path, defs).expect("cannot write the test definitions");
+
+    // dst bank 1 is o with number 4; step is -3 over 9 bits; src's bank field
+    // is 3 bits wide but the table names only 0-3, so 5 has no name.
+    let run = run_with("0 0080fe84 50000015\n", false, &path);
+    let _ = std::fs::remove_file(&path);
+    assert!(run.ok, "the binary failed: {}", run.stderr);
+    let line = run.stdout.lines().next().expect("no output");
+    assert!(
+        line.contains(" o4, #-3, bank5:4"),
+        "the kinds did not render: {line}"
+    );
 }

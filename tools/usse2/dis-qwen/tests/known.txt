@@ -4,6 +4,14 @@
 # words are the page's own examples; the expected lines were read off the page
 # field by field, not copied from a run. Comments and blank lines are skipped.
 #
+# The IDX column is read as hex, as the input format says, so a branch's
+# absolute target counts in that same radix: index 13 holding 'br #-6' lands on
+# 0x13 - 6 = 0x0d, which prints as 13.
+#
+# The five argument kinds are all here: a register (o0, pa4, sa12, #0), an
+# immediate (#3072), a branch target (-6 (-> 13)), a predicate (p0, !p0) and a
+# plain field (end=1, rpt=3~).
+#
 #   0  nop with h18, the word the hardware settled as ending an EDM task
 #   1  nop [nosched], the first word of every secondary update program
 #   2  limm r124, #3072          (varrf_3: the temporary array's stride)
@@ -38,32 +46,32 @@
 
 0 00000000 f8040140 => 0  00000000 f8040140  nop end=1, nosched=0~, raw[l0-31]=0x0, raw[h0-5]=0x0, raw[h9-10]=0x0, raw[h12-17]=0x0, raw[h19]=0x0, raw[h23-26]=0x0
 1 00000000 f8000940 => 1  00000000 f8000940  nop end=0, nosched=1~, raw[l0-31]=0x0, raw[h0-5]=0x0, raw[h9-10]=0x0, raw[h12-17]=0x0, raw[h19]=0x0, raw[h23-26]=0x0
-2 0f800c00 fca00000 => 2  0f800c00 fca00000  limm dst=124~, dstbank=0~, dstext=0~, imm=3072~, skipinv=1~, raw[l28-31]=0x0, raw[h2-3]=0x0, raw[h9-11]=0x0, raw[h18]=0x0
-3 0f900000 fca00000 => 3  0f900000 fca00000  limm dst=124~, dstbank=0~, dstext=0~, imm=1048576~, skipinv=1~, raw[l28-31]=0x0, raw[h2-3]=0x0, raw[h9-11]=0x0, raw[h18]=0x0
-4 0f800000 fca00010 => 4  0f800000 fca00010  limm dst=124~, dstbank=0~, dstext=0~, imm=2097152~, skipinv=1~, raw[l28-31]=0x0, raw[h2-3]=0x0, raw[h9-11]=0x0, raw[h18]=0x0
-5 0f800000 fca10000 => 5  0f800000 fca10000  limm dst=124~, dstbank=0~, dstext=0~, imm=1073741824~, skipinv=1~, raw[l28-31]=0x0, raw[h2-3]=0x0, raw[h9-11]=0x0, raw[h18]=0x0
-6 03400004 fca00002 => 6  03400004 fca00002  limm dst=26~, dstbank=2~, dstext=0~, imm=4~, skipinv=1~, raw[l28-31]=0x0, raw[h2-3]=0x0, raw[h9-11]=0x0, raw[h18]=0x0
-7 a0000200 50803001 => 7  a0000200 50803001  and dst=0~, dstbank=1~, src1=4~, src1bank=2~, src2=0~, src2bank=2~, src2ext=0~, inv=0~, rpt=3~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h4-10]=0x0, raw[h17-26]=0x40
-8 a0000200 50803009 => 8  a0000200 50803009  or dst=0~, dstbank=1~, src1=4~, src1bank=2~, src2=0~, src2bank=2~, src2ext=0~, inv=0~, rpt=3~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h4-10]=0x0, raw[h17-26]=0x40
-9 a0000000 58813801 => 9  a0000000 58813801  xor dst=0~, dstbank=1~, src1=0~, src1bank=2~, src2=0~, src2bank=2~, src2ext=1~, inv=1~, rpt=3~, raw[l14-20]=0x0, raw[h2-10]=0x0, raw[h17-26]=0x40
-10 a0000004 60803001 => 10  a0000004 60803001  shl dst=0~, dstbank=1~, src1=0~, src1bank=2~, src2=4~, src2bank=2~, src2ext=0~, inv=0~, rpt=3~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h4-10]=0x0, raw[h17-26]=0x40
-11 a0000004 68803009 => 11  a0000004 68803009  asr dst=0~, dstbank=1~, src1=0~, src1bank=2~, src2=4~, src2bank=2~, src2ext=0~, src2imm=0?, rpt=3~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h11]=0x0, raw[h17-26]=0x40
-12 e0000600 50810008 => 12  e0000600 50810008  or dst=0~, dstbank=0~, src1=12~, src1bank=3~, src2=0~, src2bank=2~, src2ext=1~, inv=0~, rpt=0~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h4-10]=0x0, raw[h17-26]=0x40
-13 000ffffa f9000040 => 13  000ffffa f9000040  br target=1048570, pred=1~, link=0~, syncend=0~, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
-14 00000006 fd800040 => 14  00000006 fd800040  br target=6, pred=5~, link=0~, syncend=1~, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
+2 0f800c00 fca00000 => 2  0f800c00 fca00000  limm r124~, #3072~, skipinv=1~, raw[l28-31]=0x0, raw[h2-3]=0x0, raw[h9-11]=0x0, raw[h18]=0x0
+3 0f900000 fca00000 => 3  0f900000 fca00000  limm r124~, #1048576~, skipinv=1~, raw[l28-31]=0x0, raw[h2-3]=0x0, raw[h9-11]=0x0, raw[h18]=0x0
+4 0f800000 fca00010 => 4  0f800000 fca00010  limm r124~, #2097152~, skipinv=1~, raw[l28-31]=0x0, raw[h2-3]=0x0, raw[h9-11]=0x0, raw[h18]=0x0
+5 0f800000 fca10000 => 5  0f800000 fca10000  limm r124~, #1073741824~, skipinv=1~, raw[l28-31]=0x0, raw[h2-3]=0x0, raw[h9-11]=0x0, raw[h18]=0x0
+6 03400004 fca00002 => 6  03400004 fca00002  limm pa26~, #4~, skipinv=1~, raw[l28-31]=0x0, raw[h2-3]=0x0, raw[h9-11]=0x0, raw[h18]=0x0
+7 a0000200 50803001 => 7  a0000200 50803001  and o0~, pa4~, pa0~, inv=0~, rpt=3~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h4-10]=0x0, raw[h18]=0x0, raw[h20-26]=0x8
+8 a0000200 50803009 => 8  a0000200 50803009  or o0~, pa4~, pa0~, inv=0~, rpt=3~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h4-10]=0x0, raw[h18]=0x0, raw[h20-26]=0x8
+9 a0000000 58813801 => 9  a0000000 58813801  xor o0~, pa0~, #0~, inv=1~, rpt=3~, raw[l14-20]=0x0, raw[h2-10]=0x0, raw[h18]=0x0, raw[h20-26]=0x8
+10 a0000004 60803001 => 10  a0000004 60803001  shl o0~, pa0~, pa4~, inv=0~, rpt=3~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h4-10]=0x0, raw[h18]=0x0, raw[h20-26]=0x8
+11 a0000004 68803009 => 11  a0000004 68803009  asr o0~, pa0~, pa4~, src2imm=0?, rpt=3~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h11]=0x0, raw[h18]=0x0, raw[h20-26]=0x8
+12 e0000600 50810008 => 12  e0000600 50810008  or r0~, sa12~, #0~, inv=0~, rpt=0~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h4-10]=0x0, raw[h18]=0x0, raw[h20-26]=0x8
+13 000ffffa f9000040 => 13  000ffffa f9000040  br -6 (-> 13), p0~, link=0~, syncend=0~, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
+14 00000006 fd800040 => 14  00000006 fd800040  br 6 (-> 26), !p0~, link=0~, syncend=1~, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
 15 00000000 f8000080 => 15  00000000 f8000080  lapc raw[l0-31]=0x0, raw[h0-5]=0x0, raw[h9-19]=0x0, raw[h23-26]=0x0
-16 00000005 f8000000 => 16  00000005 f8000000  ba target=5, pred=0?, link=0?, syncend=0?, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
+16 00000005 f8000000 => 16  00000005 f8000000  ba 5 (-> 27), link=0?, syncend=0?, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
 17 00000000 f9200000 => 17  00000000 f9200000  wdf drc=0~, raw[l0-31]=0x0, raw[h1-19]=0x0, raw[h23]=0x0
 18 00000000 f9200001 => 18  00000000 f9200001  wdf drc=1~, raw[l0-31]=0x0, raw[h1-19]=0x0, raw[h23]=0x0
 19 01010101 fa100000 => 19  01010101 fa100000  smlsi swiz=0~, nosched=0~, raw[l0-31]=0x1010101, raw[h0]=0x0, raw[h2-17]=0x0, raw[h19]=0x0, raw[h23]=0x0
-20 a0138002 78c08aa2 => 20  a0138002 78c08aa2  testmask combine=1~, zero=2~, sign=2~, aluop=14~, pred=0~, chan=2?, h12_15=8?, raw[l0-13]=0x2, raw[l20-31]=0xa01, raw[h0-1]=0x2, raw[h16-26]=0xc0
-21 a0038006 4888ca91 => 21  a0038006 4888ca91  test combine=1~, zero=2~, sign=2~, aluop=14~, pred=0~, chan=1?, h12_15=12?, raw[l0-13]=0x6, raw[l20-31]=0xa00, raw[h0-1]=0x1, raw[h16-26]=0x88
-22 a00c0000 488b0285 => 22  a00c0000 488b0285  test combine=1~, zero=2~, sign=0~, aluop=48~, pred=1~, chan=0?, h12_15=0?, raw[l0-13]=0x0, raw[l20-31]=0xa00, raw[h0-1]=0x1, raw[h16-26]=0x8b
-23 b000480a a8820886 => 23  b000480a a8820886  imae dst=0~, dstbank=2~, src0=1~, src1=16~, src2=10~, raw[l28-31]=0xb, raw[h2-26]=0x208221
-24 a01f0500 d0000002 => 24  a01f0500 d0000002  ima32 dst=0~, dstbank=2~, src0=124~, src1=10~, src2=0~, raw[l28-31]=0xa, raw[h2-26]=0x0
-25 b03f010a a08a0842 => 25  b03f010a a08a0842  ima16 dst=1~, dstbank=2~, src0=124~, src1=2~, src2=10~, raw[l28-31]=0xb, raw[h2-26]=0x228210
-26 e0000500 f0a4f404 => 26  e0000500 f0a4f404  st mode=1~, size=0, rpt=15~, drc=0~, moe=1, nosched=0~, dst=0~, dstbank=0~, src0=0~, src0bank=3~, src1=10~, data=0~, raw[l28-31]=0xe, raw[h1]=0x0, raw[h3]=0x0, raw[h6]=0x0, raw[h8-9]=0x0, raw[h16-17]=0x0, raw[h19-20]=0x0, raw[h23-26]=0x1
-27 e0400500 e8a51484 => 27  e0400500 e8a51484  ld mode=1~, size=0, rpt=1~, drc=0~, moe=1, dst=2~, dstbank=1~, src0=0~, src0bank=3~, src1=10~, data=0~, raw[l28-31]=0xe, raw[h1]=0x0, raw[h3]=0x0, raw[h6]=0x0, raw[h8-9]=0x0, raw[h16-17]=0x1, raw[h19-20]=0x0, raw[h22-26]=0x2
-28 60000000 e8871034 => 28  60000000 e8871034  ld mode=0~, size=3, rpt=1~, drc=0~, moe=0, dst=0~, dstbank=0~, src0=0~, src0bank=3~, src1=0~, data=0~, raw[l28-31]=0x6, raw[h1]=0x0, raw[h3]=0x0, raw[h6]=0x0, raw[h8-9]=0x0, raw[h16-17]=0x3, raw[h19-20]=0x0, raw[h22-26]=0x2
+20 a0138002 78c08aa2 => 20  a0138002 78c08aa2  testmask combine=1~, zero=2~, sign=2~, aluop=14~, p0~, chan=2?, h12_15=8?, raw[l0-13]=0x2, raw[l20-31]=0xa01, raw[h0-1]=0x2, raw[h16-26]=0xc0
+21 a0038006 4888ca91 => 21  a0038006 4888ca91  test combine=1~, zero=2~, sign=2~, aluop=14~, p0~, chan=1?, h12_15=12?, raw[l0-13]=0x6, raw[l20-31]=0xa00, raw[h0-1]=0x1, raw[h16-26]=0x88
+22 a00c0000 488b0285 => 22  a00c0000 488b0285  test combine=1~, zero=2~, sign=0~, aluop=48~, p1~, chan=0?, h12_15=0?, raw[l0-13]=0x0, raw[l20-31]=0xa00, raw[h0-1]=0x1, raw[h16-26]=0x8b
+23 b000480a a8820886 => 23  b000480a a8820886  imae dst=0~, src0=1~, src1=16~, src2=10~, raw[l28-31]=0xb, raw[h0-26]=0x820886
+24 a01f0500 d0000002 => 24  a01f0500 d0000002  ima32 dst=0~, src0=124~, src1=10~, src2=0~, raw[l28-31]=0xa, raw[h0-26]=0x2
+25 b03f010a a08a0842 => 25  b03f010a a08a0842  ima16 dst=1~, src0=124~, src1=2~, src2=10~, raw[l28-31]=0xb, raw[h0-26]=0x8a0842
+26 e0000500 f0a4f404 => 26  e0000500 f0a4f404  st mode=1~, size=0, rpt=15~, drc=0~, moe=1, nosched=0~, r0~, sa0~, src1=10~, data=0~, raw[l28-31]=0xe, raw[h1]=0x0, raw[h3]=0x0, raw[h6]=0x0, raw[h8-9]=0x0, raw[h16-17]=0x0, raw[h19-20]=0x0, raw[h23-26]=0x1
+27 e0400500 e8a51484 => 27  e0400500 e8a51484  ld mode=1~, size=0, rpt=1~, drc=0~, moe=1, pa2~, sa0~, src1=10~, data=0~, raw[l28-31]=0xe, raw[h1]=0x0, raw[h3]=0x0, raw[h6]=0x0, raw[h8-9]=0x0, raw[h16-17]=0x1, raw[h19-20]=0x0, raw[h22-26]=0x2
+28 60000000 e8871034 => 28  60000000 e8871034  ld mode=0~, size=3, rpt=1~, drc=0~, moe=0, r0~, sa0~, src1=0~, data=0~, raw[l28-31]=0x6, raw[h1]=0x0, raw[h3]=0x0, raw[h6]=0x0, raw[h8-9]=0x0, raw[h16-17]=0x3, raw[h19-20]=0x0, raw[h22-26]=0x2
 29 83000000 38801521 => 29  83000000 38801521  vmov sel=0~, dstslot=0, srcbank=0~, raw[l0-5]=0x0, raw[l7-18]=0x0, raw[l22-29]=0xc, raw[l31]=0x1, raw[h0-2]=0x1, raw[h4-26]=0x80152
 30 a0000084 00a09185 => 30  a0000084 00a09185  fma mulmod=1~, negadd=0, negprod=0, absprod=0, raw[l0-31]=0xa0000084, raw[h0-1]=0x1, raw[h4]=0x0, raw[h7-26]=0x14123

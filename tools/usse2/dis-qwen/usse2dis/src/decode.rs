@@ -57,12 +57,11 @@ pub enum ArgKind {
         /// The register's number.
         num: u32,
     },
-    /// An immediate.
+    /// An immediate, already sign-extended when the definitions file calls it
+    /// signed, so the renderer prints its minus sign.
     Imm {
         /// Its value.
         value: i64,
-        /// Whether the definitions file calls it signed.
-        signed: bool,
     },
     /// A signed relative branch target.
     Addr {
@@ -180,10 +179,16 @@ impl<'a> Decoder<'a> {
                     num: field.kind.value(word),
                 }
             }
-            crate::defs::Kind::Imm { signed, .. } => ArgKind::Imm {
-                value: field.kind.value(word) as i64,
-                signed: *signed,
-            },
+            crate::defs::Kind::Imm { signed, .. } => {
+                let value = field.kind.value(word);
+                // A signed immediate counts from the field's own top bit.
+                let value = if *signed {
+                    sign_extend(value, field.kind.width())
+                } else {
+                    i64::from(value)
+                };
+                ArgKind::Imm { value }
+            }
             crate::defs::Kind::Addr { .. } => {
                 // The offset is signed from the field's own width, and the
                 // target counts from the branch's own index.

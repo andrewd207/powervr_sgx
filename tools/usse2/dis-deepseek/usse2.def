@@ -51,8 +51,8 @@ wdf            h27-31=0x1f h20-21=2 h24-26=1 drc:h0:p nosched:h11:p
 op0xd7         h27-31=0x1f h20-21=2 h24-26=2 n:l0-3:p nosched:h11:p
 # limm: dst destination slot, imm l0-20 / h4-8 / h12-17 (all 32 bits settle on hardware).
 limm           h27-31=0x1f h20-21=2 h24-26=4 dst:l21-27,h0-1,h19:p imm:l0-20,h4-8,h12-17:c pred:h9-11:p skipinv:h23:p nosched:h22:p end:h18:c
-lock           h27-31=0x1f h20-21=2 h24-26=5 eol:l0!p n:l4-6:p nosched:h11:p
-release        h27-31=0x1f h20-21=2 h24-26=5 eol:l0:p n:l4-6:p nosched:h11:p
+lock           h27-31=0x1f h20-21=2 h24-26=5 eol:l0:p n:l4-6:p nosched:h11:p
+release        h27-31=0x1f h20-21=2 h24-26=5 n:l4-6:p nosched:h11:p
 op0xd6         h27-31=0x1f h20-21=2 h24-26=7 n:l0-2:p f3_6:l3:p nosched:h11:p
 ldr            h27-31=0x1f h20-21=2 h24-26=6 h19=0 dst:l22-28:p idx0:l0-6:p idx1:l14-20:p b29:l29:p b16:h16:p drc:h0:p nosched:h11:p
 str            h27-31=0x1f h20-21=2 h24-26=6 h19=1 src:l7-13:p idx0:l0-6:p idx1:l14-20:p b29:l29:p b16:h16:p nosched:h11:p
@@ -91,8 +91,8 @@ rlp            h27-31=0x0e h3=0 dst:l21-27,h0-1,h19:c src1:l7-13,l30-31,h17:p pd
 # ---------------------------------------------------------------- test (0x09) and testmask (0x0f)
 # ALU op l14-19 (group l18-19: 0 float, 1 int16/32, 2 8-bit/fixed, 3 bitwise),
 # cond h10-11 sign, h8-9 zero, h7 combine, and the predicate or mask destination.
-test           h27-31=0x09 nodst:l20!c dst:l21-27,h0-1,h19:p src1:l7-13,l30-31,h17:p src2:l0-6,l28-29,h16:p alu:l14-19:p sign:h10-11:p zero:h8-9:p combine:h7:p chan:h4-6:p pdst:h2-3:p fmt:h18:p uncond:h21:p pred:h24-26:p skipinv:h23:p nosched:h22:p syncs:h20:p mask:h12-15:p
-testmask       h27-31=0x0f nodst:l20!c dst:l21-27,h0-1,h19:p src1:l7-13,l30-31,h17:p src2:l0-6,l28-29,h16:p alu:l14-19:p sign:h10-11:p zero:h8-9:p combine:h7:p type:h4-5:p fmt:h18:p uncond:h21:p pred:h24-26:p skipinv:h23:p nosched:h22:p syncs:h20:p mask:h12-15:p
+test           h27-31=0x09 nodst!:l20:c dst:l21-27,h0-1,h19:p src1:l7-13,l30-31,h17:p src2:l0-6,l28-29,h16:p alu:l14-19:p sign:h10-11:p zero:h8-9:p combine:h7:p chan:h4-6:p pdst:h2-3:p fmt:h18:p uncond:h21:p pred:h24-26:p skipinv:h23:p nosched:h22:p syncs:h20:p mask:h12-15:p
+testmask       h27-31=0x0f nodst!:l20:c dst:l21-27,h0-1,h19:p src1:l7-13,l30-31,h17:p src2:l0-6,l28-29,h16:p alu:l14-19:p sign:h10-11:p zero:h8-9:p combine:h7:p type:h4-5:p fmt:h18:p uncond:h21:p pred:h24-26:p skipinv:h23:p nosched:h22:p syncs:h20:p mask:h12-15:p
 
 
 # ---------------------------------------------------------------- memory: ld (0x1d), st (0x1e)
@@ -129,5 +129,12 @@ fmadd2         h27-31=0x00 l21=0 fmaOp100:l0-15:p fmaOp:l16-18:p src:l28,l30:p l
 
 # 0x07: vector move to gl_Position (slot 0) or a varying (slot 1, 2, ...).
 # Source component select h3 + l6 (x=0..w=3, confirmed) and destination slot
-# l19-21 (confirmed); source bank l30 (probable). The rest is unconfirmed.
+# l19-21 (confirmed); source bank l30 (probable). The rest is unconfirmed; the
+# low word's l0-2, l9-17, l22-23 and l26-29 are left raw on purpose (the page
+# says the write's shape moves them and nothing says what they mean).
 vmov           h27-31=0x07 slot:l19-21:c src_comp:h3,l6:c src_bank:l30:p upper:l31:p shape:l18,l24-25:p flags:h0,h1,h5,h12,h13:p always0:h6,h7,h21,h22:p
+
+# 0x08: the vector/pack words that follow the float ALU (the add and next-instruction
+# control). Only h23 = 1, h27 = 1 (it is 0x08) and l27-30 = 0 hold in every sampled
+# word; the rest is left raw. The colour output is this class too.
+vec08          h27-31=0x08 h23=1 l27-30=0

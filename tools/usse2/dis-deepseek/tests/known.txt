@@ -1,0 +1,62 @@
+# Hand-built words from docs/porting/cores/usse2-isa.md, one per line:
+#   IDX LOW HIGH <bar> expected output line   (leading spaces of the expected
+#   line are the separator's, trailing spaces are ignored)
+# The words use the page's encodings verbatim wherever the page quotes them.
+# Bits a form neither fixes nor names print as raw[..]=, so every expected
+# line below is exact. A case and the comments above it form one block,
+# separated from the next by a blank line, so this file is also a plain
+# IDX LOW HIGH list for the disassembler itself.
+#
+# End of program: nop with h18, settled on the hardware (the page's single
+# hardware fact for these classes). Without h18 the USSE fetches past the end.
+0     00000000 f8040140 | 0      00000000 f8040140  nop end=1, pred=0~, skipinv=0~, nosched=0~, syncs=0~ raw[l0-31]=0x0 raw[h0-5]=0x0 raw[h9-10]=0x0 raw[h12-17]=0x0 raw[h19]=0x0
+
+1     00000000 f8000940 | 1      00000000 f8000940  nop end=0, pred=0~, skipinv=0~, nosched=1~, syncs=0~ raw[l0-31]=0x0 raw[h0-5]=0x0 raw[h9-10]=0x0 raw[h12-17]=0x0 raw[h19]=0x0
+# limm pa26, #4 (bank 2 on dst); l28-29 and h2-3 are raw because the dst bank is
+# the page's generic h0-1 + h19, and limm's own bank bits were not decoded.
+2     03400004 fca00002 | 2      03400004 fca00002  limm dst=282~, imm=4, pred=0~, skipinv=1~, nosched=0~, end=0 raw[l28-31]=0x0 raw[h2-3]=0x0
+# The rewrite set: and / or / xor / not / shl / shr / asr, vec4 into gl_Position.
+3     a0000200 50803001 | 3      a0000200 50803001  and dst=128, src1=260~, src2=256~, showinv=0~, partial=0?, rot=0~, pred=0~, skipinv=1~, nosched=0~, syncs=0~, end=0, rpt=3 raw[l14-20]=0x0 raw[h4-5]=0x0 raw[h21]=0x0
+
+4     a0000200 50803009 | 4      a0000200 50803009  or dst=128, src1=260~, src2=256~, showinv=0~, partial=0?, rot=0~, pred=0~, skipinv=1~, nosched=0~, syncs=0~, end=0, rpt=3 raw[l14-20]=0x0 raw[h4-5]=0x0 raw[h21]=0x0
+
+5     a0000200 58803001 | 5      a0000200 58803001  xor dst=128, src1=260~, src2=256~, showinv=0~, partial=0?, rot=0~, pred=0~, skipinv=1~, nosched=0~, syncs=0~, end=0, rpt=3 raw[l14-20]=0x0 raw[h4-5]=0x0 raw[h21]=0x0
+
+6     a0000000 58813801 | 6      a0000000 58813801  xor dst=128, src1=256~, src2=768~, showinv=1~, partial=0?, rot=0~, pred=0~, skipinv=1~, nosched=0~, syncs=0~, end=0, rpt=3 raw[l14-20]=0x0 raw[h4-5]=0x0 raw[h21]=0x0
+
+7     a0000004 60803001 | 7      a0000004 60803001  shl dst=128, src1=256~, src2=260~, showinv=0~, partial=0?, rot=0~, pred=0~, skipinv=1~, nosched=0~, syncs=0~, end=0, rpt=3 raw[l14-20]=0x0 raw[h4-5]=0x0 raw[h21]=0x0
+
+8     a0000004 68803001 | 8      a0000004 68803001  shr dst=128, src1=256~, src2=260~, showinv=0~, partial=0?, rot=0~, pred=0~, skipinv=1~, nosched=0~, syncs=0~, end=0, rpt=3 raw[l14-20]=0x0 raw[h4-5]=0x0 raw[h21]=0x0
+
+9     a0000004 68803009 | 9      a0000004 68803009  asr dst=128, src1=256~, src2=260~, showinv=0~, partial=0?, rot=0~, pred=0~, skipinv=1~, nosched=0~, syncs=0~, end=0, rpt=3 raw[l14-20]=0x0 raw[h4-5]=0x0 raw[h21]=0x0
+# (p0) br #-6 and (p0) br #6: the 20-bit target (l18-19 set on the backward one)
+# and the predicate in h24-26 (1 = p0, as ISA.md's PRED3).
+10    000ffffa f9000040 | 10     000ffffa f9000040  br target=1048570, pred=1~, syncend=0~, xsyncend=0~, nosched=0~, link=0~, f1_22=0? raw[l20-31]=0x0 raw[h0-5]=0x0 raw[h13-18]=0x0
+
+11    00000006 f9000040 | 11     00000006 f9000040  br target=6, pred=1~, syncend=0~, xsyncend=0~, nosched=0~, link=0~, f1_22=0? raw[l20-31]=0x0 raw[h0-5]=0x0 raw[h13-18]=0x0
+# br #-9 [link]: h9 is link, so this one is a call.
+12    000ffff7 f8000240 | 12     000ffff7 f8000240  br target=1048567, pred=0~, syncend=0~, xsyncend=0~, nosched=0~, link=1~, f1_22=0? raw[l20-31]=0x0 raw[h0-5]=0x0 raw[h13-18]=0x0
+# lapc: returns past the call.
+13    00000000 f8000080 | 13     00000000 f8000080  lapc pred=0~, syncend=0~, xsyncend=0~, nosched=0~, link=0~, f1_22=0? raw[l0-31]=0x0 raw[h0-5]=0x0 raw[h13-18]=0x0
+# st.l.d sa0, sa10, pa0 [moe rpt=16]: h12-15 = 15 for 16 dwords (the page's
+# "rpt = repeat count - 1"). h6 (range) is 0: src2 is raw-free already.
+14    e0000500 f0a4f404 | 14     e0000500 f0a4f404  st base=384~, off=394~, data=256~, mode=1~, size=0~, preinc=0~, postinc=0~, f2_2=0~, f2_9=0~, f3_13=0~, pred=0~, skipinv=1~, syncs=0~, nosched=0, moe=1~, rpt=15~ raw[l21-27]=0x0 raw[h6-7]=0x0 raw[h19]=0x0
+# ld.a.d r0, sa0, #0: mode 0 = a, rpt 0 = 1, moe clear.
+15    a0000000 e8870004 | 15     a0000000 e8870004  ld dst=0~, base=384~, off=768~, rng=768~, mode=0~, size=0~, preinc=0~, postinc=0~, f2_2=0~, f2_9=0~, f2_3=0?, drc=0~, pred=0~, skipinv=1~, syncs=0~, moe=0~, rpt=0~ raw[h6]=0x0
+# ld.a.q r0, sa0, c0 [rpt=2]: size 3 (q), which USSE2 uses and hardware shows
+# loads 64 bits into two registers.
+16    60000000 e8871034 | 16     60000000 e8871034  ld dst=0~, base=384~, off=640~, rng=768~, mode=0~, size=3~, preinc=0~, postinc=0~, f2_2=0~, f2_9=0~, f2_3=0?, drc=0~, pred=0~, skipinv=1~, syncs=0~, moe=0~, rpt=1~ raw[h6]=0x0
+# wdf and wdf [drc=1]: the fence after each load.
+17    00000000 f9200000 | 17     00000000 f9200000  wdf drc=0~, nosched=0~ raw[l0-31]=0x0 raw[h1-10]=0x0 raw[h12-19]=0x0 raw[h22-23]=0x0
+
+18    00000000 f9200001 | 18     00000000 f9200001  wdf drc=1~, nosched=0~ raw[l0-31]=0x0 raw[h1-10]=0x0 raw[h12-19]=0x0 raw[h22-23]=0x0
+# smlsi #1, #1, #1, #1 and smlsi #1, #1, #0.zyxw, #1 (h1: src1 is a swizzle,
+# 0xc6 = x + y<<2 | z<<4 | w<<6 with zyxw).
+19    01010101 fa100000 | 19     01010101 fa100000  smlsi v0=1~, v1=1~, v2=1~, v3=1~, swz0=0~, swz1=0~, swz2=0~, swz3=0~, lim0=0~, lim1=0~, lim2=0~, nosched=0~ raw[h16-17]=0x0 raw[h23]=0x0
+
+20    01014401 fa100002 | 20     01014401 fa100002  smlsi v0=1~, v1=1~, v2=68~, v3=1~, swz0=0~, swz1=0~, swz2=1~, swz3=0~, lim0=0~, lim1=0~, lim2=0~, nosched=0~ raw[h16-17]=0x0 raw[h23]=0x0
+
+21    0201ffff fa140000 | 21     0201ffff fa140000  smlsi v0=2~, v1=1~, v2=255~, v3=255~, swz0=0~, swz1=0~, swz2=0~, swz3=0~, lim0=0~, lim1=0~, lim2=0~, nosched=1~ raw[h16-17]=0x0 raw[h23]=0x0
+
+# The page's SMALL move, used for the unknown-word check only (pc_lane.txt).
+22    00000000 38801521 | 22     00000000 38801521  vmov slot=0, src_comp=0, src_bank=0~, upper=0~, shape=0~, flags=13~, always0=0~ raw[l0-5]=0x0 raw[l7-17]=0x0 raw[l22-23]=0x0 raw[l26-29]=0x0 raw[h2]=0x0 raw[h4]=0x0 raw[h8-11]=0x5 raw[h14-20]=0x0 raw[h23-26]=0x1

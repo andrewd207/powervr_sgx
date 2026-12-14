@@ -395,3 +395,16 @@ nop   h27-31=0x1f h6-8=5
         assert_eq!(parse_range("h27-31").is_some(), true);
     }
 }
+
+impl Stats {
+    /// Add another file's counts to this one.
+    pub fn add(&mut self, other: &Stats) {
+        for (a, b) in self.classes.iter_mut().zip(other.classes) {
+            *a += b;
+        }
+        self.fully_covered += other.fully_covered;
+        self.with_raw += other.with_raw;
+        self.unknown += other.unknown;
+        self.unknown_runs.extend(other.unknown_runs.iter().cloned());
+    }
+}

@@ -59,7 +59,7 @@ they do). Per class (`classes.py`; "decodes" = the SGX545 tables explain every b
 | 0x00-0x05 | fmad, scalar functions, dot products, min/max, derivatives, moves | float math (ALU tests of `p + q`, `1.0 / p`, `dot()` ...) | 0x01: 300, 0; 0x02: 105, 8; the others partly | **differs** (most words don't decode; those that do make no sense for their shader, e.g. `|pa0|` on an unsigned input) |
 | 0x06 | fmad16 | 192 words | 192, 192 | unknown (decodes, meaning not checked) |
 | 0x07 | efo | vector moves and selects: `gl_Position = p` is one word, `83000000 38801521`, for four components | 123, 123 | **differs** (decodes only by accident); the move's fields are decoded below |
-| 0x08 | pck | conversions, swizzled moves, the fragment color pack | 174, 174 | unknown |
+| 0x08 | pck | conversions, swizzled moves, the fragment color pack | 174, 174 | **differs** (decodes only by accident); the pack's lane selects and write mask are decoded below |
 | 0x09, 0x0f | test, testmask | compares | 90, 90; 52, 52 | usse1-fit (below) |
 | 0x0a-0x0d | and/or, xor, shl/rol, shr/asr | bitwise; `or d, s, #0` as the compiler's scalar move | 117, 117 | usse1-fit, one difference (below) |
 | 0x10-0x12, 0x18, 0x19 | sop2, sop3, sopwm, dot3/4, fpma | lowp (C10) math | 38, 38 | unknown |
@@ -1100,6 +1100,13 @@ the register:
   **confirmed** (four broadcasts of one attribute to all four lanes, and the same two
   bits at two word positions of a shader that writes two varyings).
 - **The source register slot: l7-l8 is unproven.** The source-slot variants change the program's length (fieldmap warns on every one), and in the destination run l7-l8 move with the destination (inverted), so source and destination weren't separated. Rerun with a shape-stable source set before relying on it.
+  **Re-run 2026-12-14, and it is not a slot.** `gl_Position = a<k>.xyzw` over eight
+  attributes (`vmov/m9/src0..src7`, manifest `mf_src`, label k = 0..7) gives eight programs
+  of one word each and **no `warn:`**, and fieldmap prints no field and no confounder:
+  `src: 8 variants, 8 distinct values, class 0x07` with every bit const. The attribute's
+  register number never reaches a class 0x07 move, so there is no source-slot field for it
+  to sit in. **confirmed** that the number is absent; l7-l8 stay unexplained, and the
+  earlier "inverted destination" reading was the destination's own bits, not a source's.
 - **The destination output slot: l19-21**, three bits. A write to `gl_Position` carries
   0; the varying writes that follow count 1, 2, 3 and 4 in the order they appear.
   **confirmed** (four slots in one shader, and the `gl_Position` word at 0).
@@ -1108,6 +1115,20 @@ the register:
   **probable** (two values only), and l6 and l8 are the select's and the slot's bits on
   the attribute side, so either the uniform path lays its fields out differently or they
   mean something else in it. **open**.
+  **Re-run 2026-12-14 with five values, and the three bits are confounders.** Attribute
+  (`at`), uniform (`un`, `u2`, `u3` at two uniform indices) and a folded temporary (`tm`)
+  give four distinct words; `mf_bank` over all five prints `bk: 5 variants, 5 distinct
+  values, class 0x07` and then `fields:` empty with `confounders: l6 l8 l30`. The two-
+  value run that made them probable was comparing an attribute against one uniform. The
+  uniform path does differ, but not by a bank field these three bits name. **open**.
+
+**The write mask does not appear in a 0x07 move (2026-12-14).** Seven `gl_Position.<m> =
+p.<m>` shaders (single lanes x, y, z, w and the prefixes xy, xz, xyzw) give seven distinct
+words in the class, and `mf_v07` over the six that stay one word each prints `m: 6
+variants, 6 distinct values, class 0x07`, no field and `confounders: l6 l18 l24 l25 h3 h5
+h12`. `xyz` had to be dropped: it compiles to two words, so the run warns and its line is
+not evidence. So a 0x07 word carries no lane-enable field, which is the same negative
+result `vmov3`'s `mf_mask` found, and unlike class 0x08's pack (below), which does.
 
 Manifests (compiler workspace, `usse2/lab/vmov3/`): `mf_lane` (the broadcast family),
 `mf_slot` (the source slot), `mf_dst` (the destination slot), `mf_bank2` (the source
@@ -1134,6 +1155,99 @@ l30-31 change with the shape of the write and were not varied alone. **unconfirm
   extension bit.
 - The fragment color write is not this class.
 - The repeated copy form (`38800d00`): no variant here produced one; **unconfirmed**.
+
+### 0x08: conversions and the colour pack (C 2026-12-14)
+
+Class 0x08 is where a fragment shader ends: `gl_FragColor = <anything>` is one word of
+this class, and the page's earlier note that a colour write is "class 0x08 too" holds. A
+vertex shader never produces one of these words in the shaders tried here. The pack is the
+last word of a fragment program; when the value takes an operation first, the operation's
+words come before it and the pack word keeps its shape (`201dbc00 40810c3e` for
+`gl_FragColor = v * vec4(2.0)` after two words). All **corpus**, `usse2/lab/vmov/`.
+
+**The lane swizzle, four 2-bit selects.** Each output lane names its own input component,
+x = 0, y = 1, z = 2, w = 3, and the four codes sit in the low word at four places. Varying
+one lane's component with the other three fixed gives four variants and a clean field each
+time (`mf_l0`, `mf_l1`, `mf_l2`, `mf_l3`, shaders `swl<k>_<c>`); all four runs print no
+`warn:` and no confounder:
+
+| output lane | bits | fieldmap line | status |
+|---|---|---|---|
+| lane 0 (r) | l0 is the low bit, l7 the high bit | `l0[0..0] at l0-l0`, `l0[1..1] at l7-l7` | **confirmed** |
+| lane 1 (g) | l16-l17 | `l1[0..1] at l16-l17` | **confirmed** |
+| lane 2 (b) | l14-l15 | `l2[0..1] at l14-l15` | **confirmed** |
+| lane 3 (a) | l19-l20 | `l3[0..1] at l19-l20` | **confirmed** |
+
+Lane 0's two bits are **not adjacent**: l0 and l7, seven apart. The other three are
+adjacent pairs. Each run is four variants with four distinct values, so by the rule these
+fields are confirmed, and each is the only fit its run printed.
+
+Reading a whole swizzle at once agrees for the eight shaders whose swizzle repeats no
+lane. `mf_sw8` (shaders `sw_wxyz`, `sw_wzyx`, `sw_xxyz`, `sw_xyzw`, `sw_xyzx`, `sw_yxzw`,
+`sw_zxyw`, `sw_zywx`, label = the four codes packed lane 3 first) prints `sw: 8 variants,
+8 distinct values, class 0x08` and `fields:` with five lines and `confounders:` empty:
+
+```
+  sw[0..0] at l0-l0
+  sw[1..1] at l7-l7
+  sw[4..5] at l14-l15
+  sw[2..3] at l16-l17
+  sw[6..7] at l19-l20
+```
+
+**The all-same-lane swizzles take another path.** The four shaders whose swizzle names one
+component for all four lanes (`xxxx`, `yyyy`, `zzzz`, `wwww`) do not follow that reading:
+they set **h16** and clear **l1**, where every swizzle that repeats no lane sets l1 and
+clears h16. The split is exact over all twelve (`h16 = 1` for exactly the four broadcasts),
+so the compiler recognises a broadcast and encodes it differently rather than filling the
+same four selects with one value. Whether h16 is a broadcast flag or the pack's conversion
+indicator is **open**; what is **confirmed** is that l1 and h16 move together and only on
+that set.
+
+**The write mask, h2-h5.** `gl_FragColor.<m> = v.<m>` for seven masks (x, y, z, w, xy,
+xyz, xyzw) puts a one-hot-per-lane field at **h2-h5**: bit 2+k set when lane k is written.
+`mf_wm4` (label = the four enables packed, 1, 2, 4, 8, 3, 7, 15) prints `wm: 7 variants,
+7 distinct values, class 0x08`, `wm[0..3] at h2-h5` and confounders `l1 l8 l15 l20 h16`.
+Every one of the seven words was checked by hand against its mask and all seven match.
+**confirmed** — four or more distinct values, the only field its run found in that range,
+no warn. A single-lane mask alone (`mf_wm3`, label = the lane index + 1) fits only
+`wm[2..2] at l19-l19` and `h5-h5`, because a 4-value label cannot drive a 4-bit field;
+the enable-packed label is the one that shows h2-h5.
+
+The mask field is the pack's, and a 0x07 move has none (above). So the write mask is one
+of the two things that tell these classes apart in the compiler's output.
+
+**Precision: two outcomes, so probable.** `precision highp float` gives
+`a01d8002 40800c3e`; `precision mediump float` and `precision lowp float` both give
+`a01d8000 40810a3e`, and a `mediump` varying under a `highp` statement gives the mediump
+word too. So three labels have two outcomes and the runs that map them are confounded:
+`mf_pq` prints `q: 4 variants, 4 distinct values` with `confounders: l1 h9 h10 h16` and
+no field. Mapping the label to the observed outcome instead (`mf_p2`) does print fields,
+`p[0..0] at h9-h9`, `p[0..0] at h10-h10 (inverted)` and `p[0..0] at h16-h16`, with the
+swizzle's own bits as confounders — but that only says the two outcomes differ at h9, h10
+and h16, which two values can always do. **probable** at best; the pack's precision field
+is not settled, and mediump and lowp are not told apart at all.
+
+**The source register number never reaches the word.** Eight fragment shaders that read
+`v<k>` with everything else fixed all compile to `a01d8002 40800c3e` (`m2/src0..src7`).
+The same holds for the attribute-fed vertex move (above). So a pack word and a 0x07 move
+carry a *slot*, not a register number, as the 0x07 section says, and no field here follows
+one. **confirmed** for the absence.
+
+**What is not decoded.** The float-to-8-bit-unorm conversion the SGX545's `pck` does is
+not visible as a separate field: the same pack word comes out whether the source is a bare
+varying, a product or a sum, so the conversion is not an operand of this word. The high
+word's h23, h27-31 and h30 are constant over every pack word here (h31-24 `01000000`,
+h23-16 `10000000` or `10000001`, h15-8 `00001100` or `00001010`); h7-0 carries the write
+mask and h16 the broadcast flag. **unconfirmed** for anything else in the class.
+
+Manifests (`usse2/lab/vmov/`): `mf_sw8` (the eight non-broadcast swizzles), `mf_l0` to
+`mf_l3` (one lane at a time), `mf_wm4` (the write mask, enable-packed), `mf_wm3` (the
+write mask, lane index), `mf_pq` and `mf_p2` (precision), `mf_bank` (source kind, five
+values). Shaders are `m/sw_*.glsl`, `m/swl*.glsl`, `m4/wm_*.glsl`, `m/pq_*.glsl` and
+`ma/*.glsl`; `build.sh` compiles one shader into `o/NAME/`, `c.sh` and `aw.sh` annotate a
+program with the UniFlex instruction behind each word (`-d`), and `ufops.txt` is
+`usse2c -l`.
 
 ## Newer compilers (1.17)
 

@@ -7,6 +7,7 @@
 mod bits;
 mod decode;
 mod defs;
+mod format;
 
 fn main() {
     println!("usse2dis");

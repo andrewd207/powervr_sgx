@@ -34,6 +34,9 @@ extern "C" {
 #ifndef GENMASK
 #define GENMASK(h, l) ((~0u >> (31 - (h))) & (~0u << (l)))
 #endif
+#ifndef BIT_ULL
+#define BIT_ULL(n) (1ull << (n))
+#endif
 #ifndef GENMASK_ULL
 #define GENMASK_ULL(h, l) ((~0ull >> (63 - (h))) & (~0ull << (l)))
 #endif
@@ -47,6 +50,28 @@ extern "C" {
 /* The class, h27-31 of an instruction (bits 59-63, low word first). */
 #define SGX2_ISA_CLASS_MASK      GENMASK_ULL(63, 59)
 #define SGX2_ISA_CLASS_VAL_FMA   0x00
+#define SGX2_ISA_CLASS_VAL_FALU  0x01 /* fmul fadd fsub ffrc fdsx fdsy fmin fmax */
+#define SGX2_ISA_CLASS_VAL_FSCALAR 0x06 /* frcp frsq flog2 fexp2 */
+
+/* Class 0x01's sub-op (l12-14), and fsub's negate of b (h5). */
+#define SGX2_ISA_FALU_OP_MASK        GENMASK_ULL(14, 12)
+#define SGX2_ISA_FALU_OP_VAL_MUL     0
+#define SGX2_ISA_FALU_OP_VAL_ADD     1
+#define SGX2_ISA_FALU_OP_VAL_FRC     2
+#define SGX2_ISA_FALU_OP_VAL_DSX     3
+#define SGX2_ISA_FALU_OP_VAL_DSY     4
+#define SGX2_ISA_FALU_OP_VAL_MIN     5
+#define SGX2_ISA_FALU_OP_VAL_MAX     6
+#define SGX2_ISA_FALU_OP_VAL_OP7     7
+#define SGX2_ISA_FALU_NEGB_SHIFT     37
+#define SGX2_ISA_FALU_NEGB_FLAG      BIT_ULL(SGX2_ISA_FALU_NEGB_SHIFT)
+
+/* Class 0x06's op (h9-10). */
+#define SGX2_ISA_FSCALAR_OP_MASK     GENMASK_ULL(42, 41)
+#define SGX2_ISA_FSCALAR_OP_VAL_RCP  0
+#define SGX2_ISA_FSCALAR_OP_VAL_RSQ  1
+#define SGX2_ISA_FSCALAR_OP_VAL_LOG2 2
+#define SGX2_ISA_FSCALAR_OP_VAL_EXP2 3
 #define SGX2_ISA_CLASSES         32
 
 /*
@@ -115,6 +140,33 @@ enum sgx2_isa_unnamed {
    SGX2_ISA_UNNAMED_C00_H22,
    SGX2_ISA_UNNAMED_C00_H23,
    SGX2_ISA_UNNAMED_C00_H24_26,
+   SGX2_ISA_UNNAMED_C01_L15_17,
+   SGX2_ISA_UNNAMED_C01_L19_21,
+   SGX2_ISA_UNNAMED_C01_H2,
+   SGX2_ISA_UNNAMED_C01_H3,
+   SGX2_ISA_UNNAMED_C01_H4,
+   SGX2_ISA_UNNAMED_C01_H6,
+   SGX2_ISA_UNNAMED_C01_H7_8,
+   SGX2_ISA_UNNAMED_C01_H9_11,
+   SGX2_ISA_UNNAMED_C01_H12,
+   SGX2_ISA_UNNAMED_C01_H13,
+   SGX2_ISA_UNNAMED_C01_H14,
+   SGX2_ISA_UNNAMED_C01_H15,
+   SGX2_ISA_UNNAMED_C01_H16_17,
+   SGX2_ISA_UNNAMED_C01_H18,
+   SGX2_ISA_UNNAMED_C01_H19_20,
+   SGX2_ISA_UNNAMED_C01_H21,
+   SGX2_ISA_UNNAMED_C01_H22,
+   SGX2_ISA_UNNAMED_C01_H23,
+   SGX2_ISA_UNNAMED_C01_H24_26,
+   SGX2_ISA_UNNAMED_C06_L2_6,
+   SGX2_ISA_UNNAMED_C06_L13_20,
+   SGX2_ISA_UNNAMED_C06_L27_29,
+   SGX2_ISA_UNNAMED_C06_H2,
+   SGX2_ISA_UNNAMED_C06_H4_8,
+   SGX2_ISA_UNNAMED_C06_H11_22,
+   SGX2_ISA_UNNAMED_C06_H23,
+   SGX2_ISA_UNNAMED_C06_H24_26,
    SGX2_ISA_UNNAMED_COUNT,
 };
 
@@ -127,10 +179,40 @@ enum sgx2_isa_unnamed {
 #define SGX2_ISA_C00_H23_VAL_USUAL     1
 #define SGX2_ISA_C00_H24_26_VAL_USUAL  0
 
+/* class 0x01: where the quoted words differ, the probes' base 08a44185 */
+#define SGX2_ISA_C01_L15_17_VAL_USUAL    0
+#define SGX2_ISA_C01_L19_21_VAL_USUAL    0
+#define SGX2_ISA_C01_H2_VAL_USUAL        1
+#define SGX2_ISA_C01_H3_VAL_USUAL        0
+#define SGX2_ISA_C01_H4_VAL_USUAL        0
+#define SGX2_ISA_C01_H6_VAL_USUAL        0
+#define SGX2_ISA_C01_H7_8_VAL_USUAL      3
+#define SGX2_ISA_C01_H9_11_VAL_USUAL     0
+#define SGX2_ISA_C01_H12_VAL_USUAL       0
+#define SGX2_ISA_C01_H13_VAL_USUAL       0
+#define SGX2_ISA_C01_H14_VAL_USUAL       1
+#define SGX2_ISA_C01_H15_VAL_USUAL       0
+#define SGX2_ISA_C01_H16_17_VAL_USUAL    0
+#define SGX2_ISA_C01_H18_VAL_USUAL       1
+#define SGX2_ISA_C01_H19_20_VAL_USUAL    0
+#define SGX2_ISA_C01_H21_VAL_USUAL       1
+#define SGX2_ISA_C01_H22_VAL_USUAL       0
+#define SGX2_ISA_C01_H23_VAL_USUAL       1
+#define SGX2_ISA_C01_H24_26_VAL_USUAL    0
+
+#define SGX2_ISA_C06_L2_6_VAL_USUAL      0
+#define SGX2_ISA_C06_L13_20_VAL_USUAL    0
+#define SGX2_ISA_C06_L27_29_VAL_USUAL    0
+#define SGX2_ISA_C06_H2_VAL_USUAL        0
+#define SGX2_ISA_C06_H4_8_VAL_USUAL      0
+#define SGX2_ISA_C06_H11_22_VAL_USUAL    0
+#define SGX2_ISA_C06_H23_VAL_USUAL       1
+#define SGX2_ISA_C06_H24_26_VAL_USUAL    0
+
 struct sgx2_isa_unnamed_field {
    const char *field; /* sgx2.xml's field: C<class>_<bits> */
    const char *text;  /* the text's name: the bits, h9_11 */
-   uint8_t usual;
+   uint16_t usual;
 };
 
 extern const struct sgx2_isa_unnamed_field
@@ -208,7 +290,7 @@ struct sgx2_isa_instr {
    bool h13;      /* fma: moves a product source's lane 1 */
    /* the unnamed fields, each as its value XOR its usual value, so a
     * zeroed struct holds the usual word */
-   uint8_t unnamed[SGX2_ISA_UNNAMED_COUNT];
+   uint16_t unnamed[SGX2_ISA_UNNAMED_COUNT];
 
    /* unknown: the raw words, low word in bits 0-31 */
    uint64_t raw;

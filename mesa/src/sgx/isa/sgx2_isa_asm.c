@@ -305,7 +305,7 @@ is_bitwise(enum sgx2_isa_opc opc)
 static bool
 is_pair_form(enum sgx2_isa_opc opc)
 {
-   return opc == SGX2_ISA_OPC_FMA;
+   return sgx2_isa_opc_class(opc) != SGX2_ISA_CLASSES;
 }
 
 static const char *too_wide(const struct sgx2_isa_instr *I);
@@ -537,6 +537,13 @@ static const struct {
    {"fa440700", SGX2_ISA_OPC_FA440700, ""},
    {"ldr", SGX2_ISA_OPC_LDR, "DM"},      {"str", SGX2_ISA_OPC_STR, "M1"},
    {"fma", SGX2_ISA_OPC_FMA, "D012"},
+   {"fmul", SGX2_ISA_OPC_FMUL, "D21"},   {"fadd", SGX2_ISA_OPC_FADD, "D21"},
+   {"fsub", SGX2_ISA_OPC_FSUB, "D21"},   {"ffrc", SGX2_ISA_OPC_FFRC, "D21"},
+   {"fdsx", SGX2_ISA_OPC_FDSX, "D21"},   {"fdsy", SGX2_ISA_OPC_FDSY, "D21"},
+   {"fmin", SGX2_ISA_OPC_FMIN, "D21"},   {"fmax", SGX2_ISA_OPC_FMAX, "D21"},
+   {"fop7", SGX2_ISA_OPC_FOP7, "D21"},   {"frcp", SGX2_ISA_OPC_FRCP, "D1"},
+   {"frsq", SGX2_ISA_OPC_FRSQ, "D1"},    {"flog2", SGX2_ISA_OPC_FLOG2, "D1"},
+   {"fexp2", SGX2_ISA_OPC_FEXP2, "D1"},
 };
 
 /* Forms with no predicate field reject a prefix. */
@@ -551,10 +558,10 @@ has_pred(enum sgx2_isa_opc opc)
    case SGX2_ISA_OPC_LDR:
    case SGX2_ISA_OPC_STR:
    case SGX2_ISA_OPC_SMLSI:
-   case SGX2_ISA_OPC_FMA:
       return false;
    default:
-      return true;
+      /* the float forms: no bit is known to be a predicate */
+      return !is_pair_form(opc);
    }
 }
 
@@ -597,7 +604,25 @@ pair_operand(struct asm_ctx *c, const struct sgx2_isa_src *o, bool srca,
    return true;
 }
 
-/* fma: the destination's suffix is the write mask; what each source takes */
+/* A pair source's lane suffix and modifiers, against what its slot has. */
+static bool
+pair_source(struct asm_ctx *c, const struct sgx2_isa_src *o, unsigned lanes,
+            bool neg, bool abs, const char *what)
+{
+   if (o->lane == SGX2_ISA_LANE_NONE || !(lanes & BIT(o->lane)))
+      return fail(c, "%s doesn't take that lane suffix", what);
+   if (o->neg && !neg)
+      return fail(c, "%s has no negate", what);
+   if (o->abs && !abs)
+      return fail(c, "%s has no absolute value", what);
+   return true;
+}
+
+/*
+ * What each float form's slots take; the destination's suffix is the write
+ * mask (fma, the scalar functions) or absent (class 0x01, whose mask isn't
+ * known).
+ */
 static bool
 pair_operands(struct asm_ctx *c, struct sgx2_isa_instr *I)
 {
@@ -607,24 +632,50 @@ pair_operands(struct asm_ctx *c, struct sgx2_isa_instr *I)
       [SGX2_ISA_LANE_Y] = SGX2_ISA_WMASK_LANE1_FLAG,
       [SGX2_ISA_LANE_NONE] = SGX2_ISA_WMASK_VAL_NONE,
    };
+   const unsigned any = BIT(SGX2_ISA_LANE_XY) | BIT(SGX2_ISA_LANE_X) |
+                        BIT(SGX2_ISA_LANE_Y) | BIT(SGX2_ISA_LANE_VY);
+   const unsigned vec_or_x = BIT(SGX2_ISA_LANE_XY) | BIT(SGX2_ISA_LANE_X);
+   const unsigned x_or_y = BIT(SGX2_ISA_LANE_X) | BIT(SGX2_ISA_LANE_Y);
+   const unsigned vec = BIT(SGX2_ISA_LANE_XY);
+   const struct sgx2_isa_src *d = &I->dst;
 
-   if (!pair_operand(c, &I->dst, false, "the destination") ||
-       !pair_operand(c, &I->src[0], true, "srca") ||
-       !pair_operand(c, &I->src[1], false, "srcb") ||
-       !pair_operand(c, &I->src[2], false, "the addend"))
+   if (!pair_operand(c, d, false, "the destination"))
       return false;
-   if (I->dst.neg || I->dst.abs || I->dst.lane == SGX2_ISA_LANE_VY)
+   if (d->neg || d->abs || d->lane == SGX2_ISA_LANE_VY)
       return fail(c, "the destination takes .x, .y or ._ only%s", "");
-   for (unsigned k = 0; k < 3; k++) {
-      if (I->src[k].lane == SGX2_ISA_LANE_NONE)
-         return fail(c, "._ is a destination's%s", "");
+
+   switch (sgx2_isa_opc_class(I->opc)) {
+   case SGX2_ISA_CLASS_VAL_FMA:
+      if (!pair_operand(c, &I->src[0], true, "srca") ||
+          !pair_operand(c, &I->src[1], false, "srcb") ||
+          !pair_operand(c, &I->src[2], false, "the addend") ||
+          !pair_source(c, &I->src[0], any, true, true, "srca") ||
+          !pair_source(c, &I->src[1], any, false, true,
+                       "srcb (the product's negate is written on srca)") ||
+          !pair_source(c, &I->src[2], vec_or_x, true, true,
+                       "the addend (no lane select: r or r.x)"))
+         return false;
+      break;
+   case SGX2_ISA_CLASS_VAL_FALU: {
+      bool add = I->opc == SGX2_ISA_OPC_FADD || I->opc == SGX2_ISA_OPC_FSUB;
+      if (d->lane != SGX2_ISA_LANE_XY)
+         return fail(c, "this form's write mask isn't known: no suffix%s", "");
+      if (!pair_operand(c, &I->src[2], false, "a") ||
+          !pair_operand(c, &I->src[1], false, "b") ||
+          !pair_source(c, &I->src[2], vec, false, false, "a") ||
+          !pair_source(c, &I->src[1], vec_or_x, !add, false,
+                       add ? "b (fsub is a - b)" : "b"))
+         return false;
+      break;
    }
-   if (I->src[1].neg)
-      return fail(c, "srcb has no negate: the product's is written on srca%s",
-                  "");
-   if (I->src[2].lane != SGX2_ISA_LANE_XY && I->src[2].lane != SGX2_ISA_LANE_X)
-      return fail(c, "the addend has no lane select: it takes .x only%s", "");
-   I->wmask = wmask[I->dst.lane];
+   default:
+      if (!pair_operand(c, &I->src[1], false, "the source") ||
+          !pair_source(c, &I->src[1], x_or_y, false, false,
+                       "the source (one register: .x or .y)"))
+         return false;
+      break;
+   }
+   I->wmask = wmask[d->lane];
    return true;
 }
 

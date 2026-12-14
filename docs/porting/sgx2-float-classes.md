@@ -77,6 +77,21 @@ The write mask is `struct sgx2_isa_instr`'s `wmask`, which the assembler
 sets from the destination's suffix. fma has no predicate, skipinv or
 nosched in its text: no bit of its word is known to be one.
 
+**As built (phase 2).**
+- **Class 0x01 is `op dst, a, b`,** a in fma's addend slot and b in its
+  srcb slot, with b's l18 as its vec flag (`b` or `b.x`). Its destination
+  has no suffix: no write mask is known for the class. `fsub` is its own
+  form (the add sub-op with h5 set), so `-` on fadd's or fsub's b is
+  refused; the other sub-ops write h5 as `-b`. Sub-op 7, never seen,
+  is `fop7`.
+- **Class 0x06 is `op dst, src.x`:** the source is always one register,
+  so it always has a lane suffix.
+- **Usual values where the quoted words differ.** Class 0x01's quoted
+  words disagree in h2, h9-11, h12, h16-17, h18 and h21, so there is no
+  value every word has. Those take the hardware probes' base word,
+  `08a44185`, as their usual value; the compiler's words then print a
+  few items (`[h9_11=7]`).
+
 ## Bits the page hasn't named
 
 Every class keeps a few bits with no known meaning: fma's h9-11, h14,

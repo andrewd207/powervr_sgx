@@ -6,7 +6,8 @@ SPDX-License-Identifier: MIT
 
 <!--
 USSE2 instruction set (SGX544): the classes the microkernel uses, and
-the float classes as the page settles them (fma, class 0x00), from
+the float classes as the page settles them (fma, class 0x00; the
+two-source ops, 0x01; the scalar functions, 0x06), from
 docs/porting/cores/usse2-isa.md. The page tags each field; a bitset's doc
 says which of its fields ran on the hardware.
 
@@ -32,9 +33,9 @@ pairs (#pdst, #psrc, #psrc0 below), and their bits with no known meaning
 are fields named by their bits, printed only when they differ from the
 value every word on the page has.
 
-Every other class (the float, vector and conversion classes 0x01-0x08,
-0x0e, 0x10-0x13, 0x16-0x19, 0x1b, 0x1c) decodes as "unknown <lo>, <hi>",
-the raw words. Within a described class only the forms the page describes
+Every other class (the float, vector and conversion classes 0x02-0x05,
+0x07 and 0x08, and 0x0e, 0x10-0x13, 0x16-0x19, 0x1b, 0x1c) decodes as
+"unknown <lo>, <hi>", the raw words. Within a described class only the forms the page describes
 decode: the special class has nop, br, ba, lapc, limm, wdf, emit, smlsi,
 ldr and str (the immediate-index forms) and the one word fa440700;
 class 0x1d has ld only, class 0x1a ima32 only.
@@ -913,6 +914,225 @@ lane 1 only, ._ nothing.
 </bitset>
 
 <!-- ===================================================================== -->
+<!-- 01 fmul fadd fsub ffrc fdsx fdsy fmin fmax (usse2-isa.md "Ops on       -->
+<!-- hardware", "USSE1 to USSE2 float op map")                              -->
+<!-- ===================================================================== -->
+
+<template name="FALU_UNNAMED">{C01_L15_17} {C01_L19_21} {C01_H2} {C01_H3} {C01_H4} {C01_H6} {C01_H7_8} {C01_H9_11} {C01_H12} {C01_H13} {C01_H14} {C01_H15} {C01_H16_17} {C01_H18} {C01_H19_20} {C01_H21} {C01_H22} {C01_H23} {C01_H24_26}</template>
+
+<bitset name="#falu" extends="#instruction">
+	<doc>
+		dst = a op b over a register pair, op the sub-op l12-14 in fma's
+		srca slot. a is in fma's addend slot (l0-5, bank l28-29) and reads
+		per lane; b in its srcb slot (l6-11, bank l30-31), a vector with
+		l18 set and a broadcast of its first register (b.x) with l18 clear.
+		h5 negates b: fsub is the add sub-op with h5 set.
+
+		Hardware: the operands, the destination's l22-23 (l24-27 by
+		fma's), l18, h5, fmul, fadd, fsub, fmin, fmax; ffrc on one word.
+		Probable: fdsx and fdsy (they ran, on a uniform input only). The
+		compiler reads h6 as an abs; on which source is not known.
+
+		The other bits are fields named by their bits, printed when they
+		differ from their usual value: the value every quoted word has,
+		or, where the quoted words differ (h2, h9-11, h12, h16-17, h18,
+		h21), the value of the hardware probes' base word 08a44185.
+	</doc>
+	<field name="AN" low="0" high="5" type="uint"/>
+	<field name="SBN" low="6" high="11" type="uint"/>
+	<field name="C01_L15_17" low="15" high="17" type="custom"/>
+	<field name="LANE1B" pos="18" type="uint"/>
+	<field name="C01_L19_21" low="19" high="21" type="custom"/>
+	<field name="DN" low="22" high="27" type="uint"/>
+	<field name="AB" low="28" high="29" type="uint"/>
+	<field name="SBB" low="30" high="31" type="uint"/>
+	<field name="DB" low="32" high="33" type="uint"/>
+	<field name="C01_H2" pos="34" type="custom"/>
+	<field name="C01_H3" pos="35" type="custom"/>
+	<field name="C01_H4" pos="36" type="custom"/>
+	<field name="C01_H6" pos="38" type="custom"/>
+	<field name="C01_H7_8" low="39" high="40" type="custom"/>
+	<field name="C01_H9_11" low="41" high="43" type="custom"/>
+	<field name="C01_H12" pos="44" type="custom"/>
+	<field name="C01_H13" pos="45" type="custom"/>
+	<field name="C01_H14" pos="46" type="custom"/>
+	<field name="C01_H15" pos="47" type="custom"/>
+	<field name="C01_H16_17" low="48" high="49" type="custom"/>
+	<field name="C01_H18" pos="50" type="custom"/>
+	<field name="C01_H19_20" low="51" high="52" type="custom"/>
+	<field name="C01_H21" pos="53" type="custom"/>
+	<field name="C01_H22" pos="54" type="custom"/>
+	<field name="C01_H23" pos="55" type="custom"/>
+	<field name="C01_H24_26" low="56" high="58" type="custom"/>
+	<pattern low="59" high="63">00001</pattern>
+	<derived name="DST" type="#pdst" width="8">
+		<expr>{DN} | ({DB} &lt;&lt; 6)</expr>
+	</derived>
+	<derived name="SRCA" type="#psrc" width="8">
+		<expr>{AN} | ({AB} &lt;&lt; 6)</expr>
+	</derived>
+	<derived name="SRCB" type="#psrc" width="8">
+		<expr>{SBN} | ({SBB} &lt;&lt; 6)</expr>
+	</derived>
+	<derived name="LANEB" type="#plane">
+		<expr>{LANE1B} &lt;&lt; 1</expr>
+	</derived>
+	<encode>
+		<map name="DN">FIELD_GET(SGX2_ISA_PDST_NUM_MASK, SGX2_PDST())</map>
+		<map name="DB">FIELD_GET(SGX2_ISA_PDST_BANK_MASK, SGX2_PDST())</map>
+		<map name="AN">FIELD_GET(SGX2_ISA_PSRC_NUM_MASK, SGX2_PSRC(2))</map>
+		<map name="AB">FIELD_GET(SGX2_ISA_PSRC_BANK_MASK, SGX2_PSRC(2))</map>
+		<map name="SBN">FIELD_GET(SGX2_ISA_PSRC_NUM_MASK, SGX2_PSRC(1))</map>
+		<map name="SBB">FIELD_GET(SGX2_ISA_PSRC_BANK_MASK, SGX2_PSRC(1))</map>
+		<map name="LANE1B">sgx2_isa_lane_vec(&amp;src->src[1])</map>
+		<map name="NEGB">src->src[1].neg</map>
+		<map name="C01_L15_17">SGX2_UNNAMED(C01_L15_17)</map>
+		<map name="C01_L19_21">SGX2_UNNAMED(C01_L19_21)</map>
+		<map name="C01_H2">SGX2_UNNAMED(C01_H2)</map>
+		<map name="C01_H3">SGX2_UNNAMED(C01_H3)</map>
+		<map name="C01_H4">SGX2_UNNAMED(C01_H4)</map>
+		<map name="C01_H6">SGX2_UNNAMED(C01_H6)</map>
+		<map name="C01_H7_8">SGX2_UNNAMED(C01_H7_8)</map>
+		<map name="C01_H9_11">SGX2_UNNAMED(C01_H9_11)</map>
+		<map name="C01_H12">SGX2_UNNAMED(C01_H12)</map>
+		<map name="C01_H13">SGX2_UNNAMED(C01_H13)</map>
+		<map name="C01_H14">SGX2_UNNAMED(C01_H14)</map>
+		<map name="C01_H15">SGX2_UNNAMED(C01_H15)</map>
+		<map name="C01_H16_17">SGX2_UNNAMED(C01_H16_17)</map>
+		<map name="C01_H18">SGX2_UNNAMED(C01_H18)</map>
+		<map name="C01_H19_20">SGX2_UNNAMED(C01_H19_20)</map>
+		<map name="C01_H21">SGX2_UNNAMED(C01_H21)</map>
+		<map name="C01_H22">SGX2_UNNAMED(C01_H22)</map>
+		<map name="C01_H23">SGX2_UNNAMED(C01_H23)</map>
+		<map name="C01_H24_26">SGX2_UNNAMED(C01_H24_26)</map>
+	</encode>
+</bitset>
+
+<!-- the sub-ops whose b takes a negate (h5) -->
+<bitset name="#falu-neg" extends="#falu">
+	<display>
+		{NAME} {DST}, {SRCA}, {NEGB}{SRCB}{LANEB} [{FALU_UNNAMED}]
+	</display>
+	<field name="NEGB" pos="37" type="#pneg"/>
+</bitset>
+
+<bitset name="fmul" extends="#falu-neg">
+	<pattern low="12" high="14">000</pattern>
+</bitset>
+<bitset name="fadd" extends="#falu">
+	<display>
+		{NAME} {DST}, {SRCA}, {SRCB}{LANEB} [{FALU_UNNAMED}]
+	</display>
+	<pattern low="12" high="14">001</pattern>
+	<pattern pos="37">0</pattern>
+</bitset>
+<bitset name="fsub" extends="#falu">
+	<doc>The add sub-op with h5 set: dst = a - b (hardware).</doc>
+	<display>
+		{NAME} {DST}, {SRCA}, {SRCB}{LANEB} [{FALU_UNNAMED}]
+	</display>
+	<pattern low="12" high="14">001</pattern>
+	<pattern pos="37">1</pattern>
+</bitset>
+<bitset name="ffrc" extends="#falu-neg">
+	<doc>
+		The fractional part (hardware, one word; which of a and b it
+		reads is not known: both were r0). The compiler builds floor and
+		ceil from it.
+	</doc>
+	<pattern low="12" high="14">010</pattern>
+</bitset>
+<bitset name="fdsx" extends="#falu-neg">
+	<pattern low="12" high="14">011</pattern>
+</bitset>
+<bitset name="fdsy" extends="#falu-neg">
+	<pattern low="12" high="14">100</pattern>
+</bitset>
+<bitset name="fmin" extends="#falu-neg">
+	<pattern low="12" high="14">101</pattern>
+</bitset>
+<bitset name="fmax" extends="#falu-neg">
+	<pattern low="12" high="14">110</pattern>
+</bitset>
+<bitset name="fop7" extends="#falu-neg">
+	<doc>Sub-op 7: never seen, its meaning unknown.</doc>
+	<pattern low="12" high="14">111</pattern>
+</bitset>
+
+<!-- ===================================================================== -->
+<!-- 06 frcp frsq flog2 fexp2 (usse2-isa.md "Ops on hardware")              -->
+<!-- ===================================================================== -->
+
+<template name="FSCALAR_UNNAMED">{C06_L2_6} {C06_L13_20} {C06_L27_29} {C06_H2} {C06_H4_8} {C06_H11_22} {C06_H23} {C06_H24_26}</template>
+
+<bitset name="#fscalar" extends="#instruction">
+	<doc>
+		dst = op(src): one register of a pair (src.x, or src.y with h3
+		set) into the lanes of the destination pair its write mask (l0-1)
+		enables (hardware: every field here, and all four ops on two value
+		sets). The other bits are fields named by their bits, printed when
+		they differ from the value every quoted word has: 1 for h23, 0 for
+		the rest (l6 changed nothing on the hardware).
+	</doc>
+	<display>
+		{NAME} {DST}{WMASK}, {SRC}{LANE} [{FSCALAR_UNNAMED}]
+	</display>
+	<field name="WMASK" low="0" high="1" type="#pmask"/>
+	<field name="C06_L2_6" low="2" high="6" type="custom"/>
+	<field name="SN" low="7" high="12" type="uint"/>
+	<field name="C06_L13_20" low="13" high="20" type="custom"/>
+	<field name="DN" low="21" high="26" type="uint"/>
+	<field name="C06_L27_29" low="27" high="29" type="custom"/>
+	<field name="SB" low="30" high="31" type="uint"/>
+	<field name="DB" low="32" high="33" type="uint"/>
+	<field name="C06_H2" pos="34" type="custom"/>
+	<field name="SRCLANE" pos="35" type="uint"/>
+	<field name="C06_H4_8" low="36" high="40" type="custom"/>
+	<field name="C06_H11_22" low="43" high="54" type="custom"/>
+	<field name="C06_H23" pos="55" type="custom"/>
+	<field name="C06_H24_26" low="56" high="58" type="custom"/>
+	<pattern low="59" high="63">00110</pattern>
+	<derived name="DST" type="#pdst" width="8">
+		<expr>{DN} | ({DB} &lt;&lt; 6)</expr>
+	</derived>
+	<derived name="SRC" type="#psrc" width="8">
+		<expr>{SN} | ({SB} &lt;&lt; 6)</expr>
+	</derived>
+	<derived name="LANE" type="#plane">
+		<expr>{SRCLANE}</expr>
+	</derived>
+	<encode>
+		<map name="DN">FIELD_GET(SGX2_ISA_PDST_NUM_MASK, SGX2_PDST())</map>
+		<map name="DB">FIELD_GET(SGX2_ISA_PDST_BANK_MASK, SGX2_PDST())</map>
+		<map name="SN">FIELD_GET(SGX2_ISA_PSRC_NUM_MASK, SGX2_PSRC(1))</map>
+		<map name="SB">FIELD_GET(SGX2_ISA_PSRC_BANK_MASK, SGX2_PSRC(1))</map>
+		<map name="SRCLANE">sgx2_isa_lane_sel(&amp;src->src[1])</map>
+		<map name="WMASK">src->wmask</map>
+		<map name="C06_L2_6">SGX2_UNNAMED(C06_L2_6)</map>
+		<map name="C06_L13_20">SGX2_UNNAMED(C06_L13_20)</map>
+		<map name="C06_L27_29">SGX2_UNNAMED(C06_L27_29)</map>
+		<map name="C06_H2">SGX2_UNNAMED(C06_H2)</map>
+		<map name="C06_H4_8">SGX2_UNNAMED(C06_H4_8)</map>
+		<map name="C06_H11_22">SGX2_UNNAMED(C06_H11_22)</map>
+		<map name="C06_H23">SGX2_UNNAMED(C06_H23)</map>
+		<map name="C06_H24_26">SGX2_UNNAMED(C06_H24_26)</map>
+	</encode>
+</bitset>
+
+<bitset name="frcp" extends="#fscalar">
+	<pattern low="41" high="42">00</pattern>
+</bitset>
+<bitset name="frsq" extends="#fscalar">
+	<pattern low="41" high="42">01</pattern>
+</bitset>
+<bitset name="flog2" extends="#fscalar">
+	<pattern low="41" high="42">10</pattern>
+</bitset>
+<bitset name="fexp2" extends="#fscalar">
+	<pattern low="41" high="42">11</pattern>
+</bitset>
+
+<!-- ===================================================================== -->
 <!-- 09 test, 0f testmask (usse2-isa.md "test and testmask")                -->
 <!-- ===================================================================== -->
 
@@ -1671,10 +1891,6 @@ lane 1 only, ._ nothing.
 	</encode>
 </bitset>
 
-<bitset name="unknown.c01" extends="#unknown" displayname="unknown">
-	<pattern low="59" high="63">00001</pattern>
-	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 134217728</expr></derived>
-</bitset>
 <bitset name="unknown.c02" extends="#unknown" displayname="unknown">
 	<pattern low="59" high="63">00010</pattern>
 	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 268435456</expr></derived>
@@ -1690,10 +1906,6 @@ lane 1 only, ._ nothing.
 <bitset name="unknown.c05" extends="#unknown" displayname="unknown">
 	<pattern low="59" high="63">00101</pattern>
 	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 671088640</expr></derived>
-</bitset>
-<bitset name="unknown.c06" extends="#unknown" displayname="unknown">
-	<pattern low="59" high="63">00110</pattern>
-	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 805306368</expr></derived>
 </bitset>
 <bitset name="unknown.c07" extends="#unknown" displayname="unknown">
 	<pattern low="59" high="63">00111</pattern>

@@ -1273,6 +1273,17 @@ l30-31 change with the shape of the write and were not varied alone. **unconfirm
 
 ### 0x08: conversions and the colour pack (C 2026-12-14)
 
+**On hardware (C 2026-12-14).** The compiler's pack word for `gl_FragColor = a.xyzw`
+(`a01d8002 40800c3e`), with the destination bank h0-1 set to 1 (o) and the source banks l29
+and l31 cleared (r): `001d8002 40800c3d`. With r0-r3 = 1.0, 0.5, 0.25, 0.0, o0 = 0x004080ff on
+4096/4096 pixels, which is lane 0 in the low byte: 0xff, 0x80, 0x40, 0x00. So the pack converts float
+to 8-bit unorm, rounding 0.5 to 0x80 and 0.25 to 0x40, and h0-1 is its destination bank as in the
+float classes. **confirmed** for the conversion and the lane order. Left as emitted (pa), the same word
+read pa0 = 1.0 and pa1 = 0.5 into bytes 0 and 1. Bytes 2 and 3 read 0xff, because pa2 and pa3 lie
+outside the probe's register window. That fits l29/l31 being source bank bits (**probable**). The
+compiler's word has h0-1 = 2. In a real fragment program the pack's destination is not o0, and
+where the colour goes on its way to the PBE is open.
+
 Class 0x08 is where a fragment shader ends: `gl_FragColor = <anything>` is one word of
 this class, and the page's earlier note that a colour write is "class 0x08 too" holds. A
 vertex shader never produces one of these words in the shaders tried here. The pack is the

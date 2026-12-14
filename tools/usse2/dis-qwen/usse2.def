@@ -270,3 +270,64 @@ fmul h27-31=0x01 l12=0 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
 # --------------------------------------------------------------------------
 
 vmov h27-31=0x07 sel:l6,h3:p dstslot:l19-21:c srcbank:l30:p
+
+# --------------------------------------------------------------------------
+# 0x06, the scalar functions.
+#
+# The page's op map of 2026-12-14 puts the SGX545's hw1 scalar functions here,
+# with the same sub-op field the SGX545 has: h9-10 picks the function. Four
+# vertex and four fragment shaders agree bit for bit -- 1.0/x, inversesqrt,
+# log2 and exp2 differ in h9 and h10 and in nothing else -- so the field is
+# confirmed. sqrt has no word of its own; the compiler emits rsq then rcp.
+# The page names no other field of this class, so the rest stays raw.
+# --------------------------------------------------------------------------
+
+frcp h27-31=0x06 h9-10=0
+frsq h27-31=0x06 h9-10=1
+flog2 h27-31=0x06 h9-10=2
+fexp2 h27-31=0x06 h9-10=3
+# The SGX545's sub-ops 4 to 6 (sqrt, sin, cos) have no USSE2 word: sqrt is
+# rsq then rcp, and sin and cos expand to a polynomial with no class 0x06 word
+# at all. Nothing here to decode.
+
+# --------------------------------------------------------------------------
+# The rest of the SGX545's float classes, as USSE2 encodes them.
+#
+# USSE2 has no class of its own for dot products: they join class 0x03, and
+# l15 picks the four-component case with l14 set for the two-component case
+# only. A fragment and a vertex shader of the same width agree, so this is
+# confirmed. The page names no operand field for the class, so the words stay
+# raw beyond the selector.
+# --------------------------------------------------------------------------
+
+fdp4 h27-31=0x03 l15=1
+fdp2 h27-31=0x03 l14=1 l15=0
+fdp h27-31=0x03
+
+# --------------------------------------------------------------------------
+# min, max, fract and the derivatives: class 0x01, l12-14. NOT ADDED, on
+# purpose, and this comment is the record of what was found.
+#
+# The page's op map of 2026-12-14 puts min at l12-14 = 5, max at 6, fract and
+# the floor family at 2, dFdx at l13 and dFdy at l14, all in class 0x01 -- the
+# class the fma section above says carries add and mul. min and max are
+# confirmed (a fragment and a vertex shader of each agree bit for bit); fract,
+# floor, ceil and the two derivatives are probable, one stage only.
+#
+# They are left out of the file because the fma section's fadd and fmul forms
+# sit earlier in this file and fix only l12, which every one of these values
+# also satisfies. The decoder takes the first form that matches, so a min word
+# decodes as fadd and a max word as fmul however these rows are ordered --
+# moving them earlier would win the match but would overrule that section,
+# which another agent is editing. Whoever settles the l0/l6/l12 bits there
+# should widen fadd and fmul to l12-14 (1 and 0) and then add:
+#
+#   fmin  h27-31=0x01 l12-14=0x5
+#   fmax  h27-31=0x01 l12-14=0x6
+#   ffract h27-31=0x01 l12-14=0x2
+#   fdsx  h27-31=0x01 l13=1 l14=0
+#   fdsy  h27-31=0x01 l14=1 l13=0
+#
+# abs and neg are not in l12-14 at all: in a fixed shape they are source
+# modifiers at h6 and h5, so they need no form of their own.
+# --------------------------------------------------------------------------

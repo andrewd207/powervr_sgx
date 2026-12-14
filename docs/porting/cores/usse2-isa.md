@@ -657,6 +657,98 @@ over `ty2/{add,m0,m1}_tTYPE.txt`. The destination sweep is `mandst_w0/w1` over
 shader), `qfma/wide64.glsl` (64 attributes), `qfma/dst.glsl`, `qfma/e.glsl` and
 `qfma/f2.glsl` (the destination attempts).
 
+### USSE1 to USSE2 float op map (C 2026-12-14)
+
+The question this answers: USSE1 (the SGX545) gives the float operations five classes --
+0x00 the 3-source multiply-add family, 0x01 the scalar functions, 0x02 the dot products,
+0x03 min/max, 0x04 the derivatives, 0x05 the moves, 0x07 efo, 0x08 pack. Where did they
+go on USSE2, where the fma family above is re-encoded? The compiler is asked for one
+operation per shader inside a fixed frame, with a control shader that has none, and the
+words that differ from the control are the operation's. Every shader is compiled twice,
+once as a fragment shader and once as a vertex shader, and a field is **confirmed** only
+when the two agree.
+
+| USSE1 op | USSE1 class | USSE2 class + opcode bits | status |
+|---|---|---|---|
+| fmad | 0x00 h9-10 | 0x00 (see the section above) | confirmed (elsewhere) |
+| fadd / fmul | 0x00 h9-10 | 0x01, l12 = 1 add, 0 mul | confirmed (elsewhere) |
+| fsub | 0x00 (fmad, negated) | 0x01, l12 = 1 with h5 set | confirmed |
+| frcp | 0x01 h9-10 = 0 | 0x06, h9-10 = 0 | confirmed |
+| frsq | 0x01 h9-10 = 1 | 0x06, h9-10 = 1 | confirmed |
+| flog2 | 0x01 h9-10 = 2 | 0x06, h9-10 = 2 | confirmed |
+| fexp2 | 0x01 h9-10 = 3 | 0x06, h9-10 = 3 | confirmed |
+| fsqrt | 0x01 h9-10 = 4 | **no word**: rsq (1) then rcp (0) | confirmed |
+| fmin | 0x03 h9 = 1 | 0x01, l12-14 = 5 | confirmed |
+| fmax | 0x03 h9 = 0 | 0x01, l12-14 = 6 | confirmed |
+| fdp2 | 0x02 | 0x03, l14 = 1, l15 = 0 | confirmed |
+| fdp3 | 0x02 | 0x03, l14 = 0, l15 = 0 | confirmed |
+| fdp4 | 0x02 | 0x03, l14 = 0, l15 = 1 | confirmed |
+| fdsx / fdsy | 0x04 h9 | 0x01, l13 / l14 | probable |
+| fsubflr (fract) | 0x00 h9-10 = 3 | 0x01, l12-14 = 2 | probable |
+| floor, ceil | no USSE1 op | 0x01, l12-14 = 2, h5 chooses | probable |
+| abs, neg | modifiers, not ops | h6 (abs) and h5 (neg) on the source | confirmed |
+| mov / movc | 0x05 | 0x07 (the move) and 0x09/0x0f (the compare) | probable |
+| efo | 0x07 | not asked for | — |
+| pck | 0x08 | not asked for | — |
+
+**Where the rest went.** Three of USSE1's float classes were emptied into the two that
+the fma family already claimed, and one op got a class of its own. The scalar functions
+(frcp, frsq, flog2, fexp2) are class **0x06**, which the class table above had recorded as
+fmad16 and as "decodes, meaning not checked" -- so the SGX545's hw1 sub-op field lands in
+the *same* place on USSE2, h9-10 of the high word, and `1.0/x`, `inversesqrt`, `log2` and
+`exp2` differ in nothing else (four vertex shaders, four fragment shaders, all agree).
+fsqrt has no word of its own: it is rsq followed by rcp, eight class-0x06 words in the
+fragment case and three in the vertex case, so it stays a sequence rather than one class.
+
+The dot products, min/max and the derivatives are class **0x01**, the class that carries
+add and mul. Within it, **l12-14** is the sub-op: `101` min, `110` max, `010` fract and
+the floor family, `001` add, `000` mul. abs and neg are *not* in that field -- in a fixed
+shape they are a source modifier in the high word (h6 and h5), which is why an `abs(a) + b`
+and an `a + b` differ in one bit and nothing in the low word. The dot width is **l15**,
+with l14 set for the two-component case only. The derivatives sit in the same class at
+l13 (dFdx) and l14 (dFdy), one bit each; they were seen in a fragment shader only, so
+they stay **probable**.
+
+**Is the order kept?** No. USSE1's order runs fmad (0x00), scalar (0x01), dot (0x02),
+min/max (0x03), derivative (0x04), move (0x05), efo (0x07), pack (0x08) -- one class per
+kind of work. USSE2 keeps only the endpoints: fma and add/mul still sit at 0x00 and 0x01,
+moves at 0x07 and pack at 0x08, but everything in between collapses. The dot products,
+min/max and derivatives leave their own classes and join the add/mul class 0x01, where a
+three-bit field picks between them, and the scalar functions move *down* into 0x06, the
+fmad16 slot. So the grouping is by word width and destination rather than by operation:
+one class for the multiply-add family and its two-source relatives, another for the
+one-source scalar functions. The USSE1 sub-op *values* survive where the class survived
+(h9-10 for the scalar functions, unchanged), which is the one thread worth holding on to.
+
+A few example words, one pair each. The scalar functions, from vertex shaders, differing
+only in the operation asked for:
+
+    vrcp   80000003 30800001      vrsq   80000003 30800201
+    vlog2  80000003 30800401      vexp2  80000003 30800601
+
+min against max, fragment shaders, differing in l12-13 only:
+
+    fmin   8f0451fc 08a44784      fmax   8f0461fc 08a44784
+
+dot3 against dot4, differing in l15 (and, in the fragment case, h20 which moves with the
+program's shape):
+
+    fdp3   81112206 18818102      fdp4   8151a207 18918082
+
+`sin` and `cos` are not one op: each expands to about thirty words across classes 0x00,
+0x01, 0x03, 0x07, 0x08 and two class-0x12 words, with no class-0x06 word anywhere, so
+there is no hardware sin/cos to map. `pow` likewise expands, to rsq, rcp, exp2 and log2
+words plus a class-0x01 multiply.
+
+Manifests (compiler workspace `usse2/lab/opmap/`): the shaders are `opmap.glsl` (the
+fragment set), `vops.glsl` (the vertex set and the derivatives), `ctrl.glsl` (add, mul,
+fma, sub controls) and `ops2.glsl` to `ops14.glsl` (the fixed-shape pairs); the outputs
+are `out2` to `out17`, one directory per shader set, each `NAME.txt` from
+`tools/usse2/run.sh`. `pairs.sh` prints a shader's words beside the UniFlex op the `-d`
+dump names for it; `pairsall.sh` does the same over every set; `bd.sh` prints which bits
+differ between two words. `opcodes.txt` is the compiler's own opcode list
+(`usse2c -l`), and the `-d` dump's word 1 is its decimal opcode number.
+
 ### 0x07: vector moves (oracle, 2026-12-13, re-measured 2026-12-13)
 
 The compiler's vector moves are class 0x07: a write to `gl_Position`, and a write to a

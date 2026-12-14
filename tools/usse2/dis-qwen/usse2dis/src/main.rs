@@ -5,13 +5,15 @@
 //! binary reads it, decodes each word on its own, and prints what it knows.
 //!
 //! ```text
-//! usse2dis [--stats] [--defs FILE] [FILE...]
+//! usse2dis [--stats] [--by-mnemonic] [--defs FILE] [FILE...]
 //! ```
 //!
 //! The input is lines of `IDX LOW HIGH` in hex; anything else on a line is
 //! skipped, so a usse2c output file works as it stands. With no FILE the words
 //! come from standard input. `--stats` adds a summary of classes, coverage and
-//! the runs of words nothing matched.
+//! the runs of words nothing matched, plus the most common raw bit groups
+//! under each class; `--by-mnemonic` cuts those groups by decoded mnemonic
+//! instead, which is the list of decoding questions a corpus leaves open.
 
 mod bits;
 mod decode;
@@ -25,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bits::Word;
-use decode::{disassemble, stats, Entry};
+use decode::{disassemble, raw_report, stats, Entry, GroupBy};
 use defs::Table;
 
 /// What the command line asked for.
@@ -34,6 +36,8 @@ struct Args {
     defs: Option<PathBuf>,
     /// Whether to print the summary after the disassembly.
     want_stats: bool,
+    /// Whether `--stats` cuts its raw groups by mnemonic instead of class.
+    by_mnemonic: bool,
     /// The input files; empty means standard input.
     files: Vec<PathBuf>,
 }
@@ -43,12 +47,15 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut args = Args {
         defs: None,
         want_stats: false,
+        by_mnemonic: false,
         files: Vec::new(),
     };
     let mut i = 1;
     while i < argv.len() {
         match argv[i].as_str() {
             "--stats" => args.want_stats = true,
+            // The cut only means something inside --stats.
+            "--by-mnemonic" => args.by_mnemonic = true,
             "--defs" => {
                 i += 1;
                 let path = argv
@@ -72,9 +79,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
 
 /// Print how to run the tool.
 fn print_usage() {
-    println!("usage: usse2dis [--stats] [--defs FILE] [FILE...]");
+    println!("usage: usse2dis [--stats] [--by-mnemonic] [--defs FILE] [FILE...]");
     println!();
-    println!("  --stats       print a summary of classes, coverage and unknown runs");
+    println!("  --stats       print a summary of classes, coverage and unknown runs,");
+    println!("                and the most common raw bit groups under each class");
+    println!("  --by-mnemonic cut those raw groups by decoded mnemonic; .word keeps its class");
     println!("  --defs FILE   read the instruction forms from FILE");
     println!();
     println!("The input is lines of 'IDX LOW HIGH' in hex; other lines are skipped.");
@@ -147,6 +156,11 @@ fn read_entries(text: &str) -> Vec<Entry> {
 }
 
 /// Read every input file, or standard input when none was named.
+///
+/// An unreadable file is a warning on stderr, not a stop: a corpus of a few
+/// hundred files usually holds one that is empty, a directory, or not ours,
+/// and the words that did read are still worth disassembling. Standard input
+/// is different -- there is nothing to fall back on, so it stays an error.
 fn read_input(files: &[PathBuf]) -> Result<String, String> {
     if files.is_empty() {
         let mut text = String::new();
@@ -156,10 +170,22 @@ fn read_input(files: &[PathBuf]) -> Result<String, String> {
         return Ok(text);
     }
     let mut text = String::new();
+    let mut skipped = 0;
     for path in files {
-        let body = fs::read_to_string(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        text.push_str(&body);
+        match fs::read_to_string(path) {
+            Ok(body) => text.push_str(&body),
+            Err(e) => {
+                eprintln!("usse2dis: skipping {}: {e}", path.display());
+                skipped += 1;
+            }
+        }
+    }
+    // Every file unreadable leaves nothing to work on; say so plainly.
+    if skipped == files.len() {
+        return Err(format!(
+            "none of the {} input files could be read",
+            files.len()
+        ));
     }
     Ok(text)
 }
@@ -178,8 +204,22 @@ fn run(args: Args) -> Result<(), String> {
             .map_err(|e| format!("cannot write: {e}"))?;
     }
     if args.want_stats {
-        write!(out.lock(), "{}", format::stats_text(&stats(&lines)))
+        let stats = stats(&lines);
+        write!(out.lock(), "{}", format::stats_text(&stats))
             .map_err(|e| format!("cannot write: {e}"))?;
+        // The raw groups come from the same lines, cut by class or by
+        // mnemonic as the caller asked.
+        let by = if args.by_mnemonic {
+            GroupBy::Mnemonic
+        } else {
+            GroupBy::Class
+        };
+        write!(
+            out.lock(),
+            "{}",
+            format::report_text(&stats, &raw_report(&lines, by))
+        )
+        .map_err(|e| format!("cannot write: {e}"))?;
     }
     Ok(())
 }

@@ -489,6 +489,95 @@ Four of the six runs print a `warn:` and the other two carry confounders, so no 
 is confirmed and none is even probable. The constant type does move l0 in word 0 and l1
 in word 1 against the input type, two values each, which is the only lead here. **open**.
 
+**The bits below the number fields, swept by source kind** (oracle, 2026-12-14). The
+question this answers is what l0, l6 and l12 mean, the single bits just below the three
+confirmed number fields (addend l1-5, product operands l7-11 and l13-17), and whether l18
+moves with them. The method is natural compiles only, one source kind at a time, with the
+program's shape held: the same expression in the same surroundings, only one source's kind
+changing. The label is the source's own UniFlex type and number read from the `-d` dump,
+not what the shader intended. Three families, all with no `warn:`.
+
+**The addend's kind moves l0, and l0 is not a number bit.** Holding the product at
+`a0 * a1` and the shape at `vec4 m = a0*a1; vec4 s = m + X; gl_Position = s;`, the addend
+X ran over an attribute, a uniform-array element and a constant (12 shaders, four distinct
+word 0 values, no `warn:`). fieldmap over the addend's UniFlex type prints
+
+```
+src: 12 variants, 4 distinct values, class 0x00
+fields:
+  src[0..0] at l2-l2 (inverted)
+confounders: l0 l3 l28 l29 h13 h15 h16
+```
+
+so the only field it finds is l2, and l0 is a **confounder** there: it moves, but follows no
+bit of the label. A second family held the addend a constant and ran its value over 38
+literals, which is the sweep where the addend's number does move:
+
+```
+v: 38 variants, 38 distinct values, class 0x00
+fields:
+confounders: l0 l1 l2 l3 l4 l29 h13 h16
+```
+
+No field at all: l1-l4 follow the value, and l0 moves beside them without following it.
+l6, l12 and l18 are constant in both families. So **l0 moves with the addend's kind but is
+not the sixth bit of its number** -- the confirmed number sweep over 64 attributes keeps l0
+at 0 for every N from 3 to 31, while here l0 is 1 for uniform addends and for some constant
+addends whose l1-5 reads 2. It is also the same in both words of the pair, so it belongs to
+the source, not to the word. Its meaning is **open**: two values, about half and half over
+the census (131 of 270 class-0x00 words), and no family separates it from the constant's own
+value or from the allocator's slot choice.
+
+**The product's kind moves l6, with the product's number moving beside it.** Same shape, the
+addend fixed at the constant `0.25`, the product's first source run over three attributes,
+four uniform-array elements and four constants (12 shaders, five distinct values, no
+`warn:`). fieldmap over that source prints
+
+```
+p: 12 variants, 5 distinct values, class 0x00
+fields:
+confounders: l6 l7 l8 l9 l30 l31 h12 h17
+```
+
+l6 moves and so do l7-l9, the product's number field, so l6 is a **confounder** and no field
+is confirmed. Read by eye over the dump, l6 is 0 for every attribute product and 1 for most
+uniform products, but two constants split it (0.5 leaves it clear, 0.125 and 3.0 set it) at
+the same l7-11 value, so it is not the product's bank alone either. Widening the family to
+twelve sources over attributes, uniforms and constants makes it worse, not better: the same
+manifest over that wider set prints eight confounders and no field, and one variant lands in
+class 0x01, which fieldmap warns on. **l6 is open**, though the evidence points at the
+product's side of the instruction rather than the addend's: l6 is 0 in all 12 variants of
+the addend family and 0 in every constant-addend word.
+
+A uniform's index cannot test any of this. Sweeping `ka[0]` through `ka[15]` as the product
+source, with the addend fixed, gives **byte-identical words for all 16**: the uniform's
+index reaches neither l6 nor l7-11 nor the class. That sweep moves nothing and proves
+nothing, as the page says of the earlier uniform runs.
+
+**l12 is which word of the pair, in this class.** No family moved l12 on its own: it is 0 in
+all 12 variants of the addend family's word 0 and in all 12 of the product family's word 0,
+and 1 in both families' word 1. Over the whole census of this corner (1198 rows, 270 of them
+class 0x00) it splits that way too: all 113 class-0x00 words at index 0 have l12 clear, 111
+of the 113 at index 1 have it set, and the 44 words further in split 22 and 22 because they
+are pairs starting later in the program. Grouped per shader over the 133 shaders that have
+a class-0x00 word, 130 hold an equal number of clear and set l12; 127 read the pair as `0`
+then `1` exactly, and the six that do not are two single-word shapes, three shaders with two
+pairs each, and one shape whose two words both read `0` and whose high word carries h23. So in class 0x00 **l12 marks the second word of the pair**, and
+it is not a source bit at all. That is a different meaning from class 0x01's, where the page
+settles l12 as add (1) against mul (0); the two classes read the same bit differently.
+
+**l18 does not move.** It is set in 2 of the 270 class-0x00 words in the whole census, and
+those two are the same word (`af4c720a`) from one shader's fourth instruction, so it is one
+variant, not a family. No family here set it, and it never moved together with l0, l6 or l12
+in any of them. **open**, and effectively 0 in this class.
+
+Manifests (compiler workspace `usse2/lab/l0612/`): `manF3/man.txt` and `manF3/man_ty.txt`
+(the addend's kind, over `oF3/g*.txt`), `manK/man.txt` (the addend's constant value, over
+`oK/kk*.txt`), `manPE/man.txt` (the product's kind, over `oPE/e*.txt`), `manPC/man.txt`
+(the wider product set, over `oPC/n*.txt`), `manPN/man.txt` (the uniform-index sweep, over
+`oPN/v*.txt`). Shader sources are `f3.glsl`, `k.glsl`, `pe.glsl`, `pc.glsl`, `pn.glsl` in
+the same folder. The earlier type sweep that found no bank bit is `qfma/manty_*`.
+
 The trade is not the same in every shape. Where the fma's result is a temporary
 (`vec4 u = a0 * a1 + a2; gl_Position = u * k;`) both words read source 0 at l13-17 and
 source 1 at l7-11, the way word 0 does above; the trade appears only in the shape whose

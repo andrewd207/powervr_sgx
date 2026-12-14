@@ -8,6 +8,8 @@
 mod bits;
 #[allow(dead_code)] // built up in steps; every item is used by the end
 mod defs;
+#[allow(dead_code)] // built up in steps; every item is used by the end
+mod decode;
 
 fn main() {
     println!("usse2dis: under construction");

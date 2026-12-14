@@ -239,6 +239,44 @@ pub fn variant_source(base: &Source, keep: usize, replace: Option<(usize, String
     out
 }
 
+/// The neutralised source: one line substituted, plus the uniform it needs.
+///
+/// The line at `line` (1-based) takes `neutral.text`; the uniform
+/// `neutral.decl` is inserted at global scope, after the shader's `precision`
+/// statement (or after the header when there is none). It must be at global
+/// scope and after precision is defined, so the types it names are legal;
+/// the header must stay the first line, because the harness reads
+/// `@frag NAME` / `@vert NAME` there to name the shader and stage. A
+/// `neutral` with no declaration (an untouched plain declaration) only swaps
+/// the line.
+pub fn neutralised_source(base: &Source, line: usize, neutral: &crate::neutral::Neutral) -> String {
+    let mut out = String::new();
+    // Where the declaration goes: after the precision statement, or after the
+    // header when there is none. `usize::MAX` means nowhere (no declaration).
+    let decl_after = if neutral.decl.is_empty() {
+        usize::MAX
+    } else {
+        base.lines
+            .iter()
+            .position(|l| l.text.trim_start().starts_with("precision"))
+            .unwrap_or(0)
+    };
+    for (i, l) in base.lines.iter().enumerate() {
+        let text = if i + 1 == line {
+            &neutral.text
+        } else {
+            &l.text
+        };
+        out.push_str(text);
+        out.push('\n');
+        if i == decl_after {
+            out.push_str(&neutral.decl);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

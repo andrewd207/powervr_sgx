@@ -46,62 +46,86 @@ usse2prof [--compiler 1.9|1.17|1.14] [--stage frag|vert] [--words]
 ## The report
 
 The report is plain text: the source with a cycles column down its side, then
-the per-program counts, then the words nothing explained.
+the per-program counts, then the shared words and a totals check.
 
 ```
-demo  frag  compiler 1.9  3 words (3 main, 0 secondary)
+p  frag  compiler 1.9  7 words (7 main, 0 secondary)
 
-     -  @frag demo
+     -  @frag p
      -  precision highp float;
-     -  varying vec4 v;
+     -  varying vec4 a; uniform vec4 u;
      -  void main() {
-     3      gl_FragColor = v * 2.0;   ; deleted; output
+     1    vec4 t = a * u;   ; neutralised; declaration
+     1    float d = dot(t, a);   ; neutralised; declaration
+     4    vec4 r = fract(t) + vec4(d);   ; neutralised; declaration
+     1    gl_FragColor = r;   ; output
      -  }
 
-main program: 3 words
+main program: 7 words
   by class
-    class 0x01  1
-    class 0x08  1
+    class 0x01  3
+    class 0x03  1
+    class 0x08  2
     class 0x1f  1
   by mnemonic
+    pck  2
+    fadd  1
+    fdp4  1
+    ffract  1
     fmul  1
-    pck  1
     nop  1
 secondary program: 0 words
   by class
   by mnemonic
 
-nothing left unattributed
+nothing shared
+
+check: attributed 7 + shared 0 = 7; total 7 [ok]
 ```
 
 The cycles column is the cost model applied to the words the line owns. A
-line whose variant did not compile shows `?`. A word that more than one line
-took out is **shared**: it is reported as shared and left out of the column,
-so it is not counted twice -- a shader whose lines fold into each other can
-leave much of its program shared, and that is the method's honest answer, not
-a gap to fill.
+line whose variant did not compile shows `?`. A word no single line owns --
+an ambiguous operation, or an intrinsic word with no output line to claim it
+-- is listed under "shared words" and left out of the column, so it is not
+counted twice. The check line at the foot states that the attributed cycles
+plus the shared ones equal the total.
 
-## The method: attribution by line deletion
+## The method: attribution by neutralisation and operation diff
 
 The compiler is a black box: one input (the source), one output (the words).
 The only way to say which word came from which line is to change one line and
-watch the words. So the tool compiles the shader once, then compiles it again
-once per statement line with that line taken out. The words that disappear
-were that line's; the words that stayed belong to the rest of the shader.
+watch the operations change. So the tool compiles the shader once, then for
+each statement line compiles a variant with that line **neutralised**.
 
-Deleting a line is too blunt on its own. `vec4 a = v * 2.0;` feeds the pack
-at the end, so deleting it stops the lines that read `a` from compiling and
-the variant says nothing. Each line is therefore tried two ways: deleted
-first, and if the compile then fails, **neutralised** -- the declaration is
-kept but its value is taken out, or an assignment's value becomes a constant
-the following lines still accept. The report names which way worked.
+A line is neutralised by **substitution**, not deletion: its right-hand side
+becomes a fresh uniform of the same type -- `vec4 t = a * u;` becomes
+`vec4 t = _p0;`, with `uniform vec4 _p0;` declared at global scope. The
+variable still exists, so the lines that read it still compile and still use
+it, but the work that produced its value is gone. (An uninitialised local
+would also compile, but it has no defined value and the compiler may reshape
+whatever reads it; a uniform is a well-defined input the compiler must read.)
 
-The word lists are compared by content, not by index, because deleting a line
-renumbers everything after it. A word that appears twice is counted twice.
+The operations are then compared by **decoded mnemonic**, not by exact word.
+Neutralising a line makes the compiler renumber the registers of every word
+that depends on it, so the exact words change even when the operations do not;
+a diff of exact words would call the whole program shared. The mnemonic is
+stable under that renumbering, so the multiset of mnemonics is what is
+diffed: the operations that disappear when one line is neutralised are that
+line's. The line that owns an operation is the one whose neutralisation
+removes it while removing the fewest *other* operations -- the most specific
+remover; when two lines tie, the operation is ambiguous and reported as
+shared.
 
-A word that survives every deletion belongs to the shader as a whole -- the
-prologue, the output pack, or a line the tool could not change -- and is
-listed under "unattributed words" rather than dropped.
+The output line is treated specially. A bare reference on it (`gl_FragColor
+= r;`) means the line's only work is the pack; neutralising it would make `r`
+dead and cascade the whole shader, so it is left alone and the pack is
+attributed to it as leftover. A computation on it (`gl_FragColor = v * 2.0;`)
+is the line's own work, so it is neutralised like any other line.
+
+A word that no neutralisation removes -- the output pack, or a prologue word --
+is intrinsic: a pack goes to the output line, anything else is shared. The
+report's check line states that the attributed cycles plus the shared ones
+equal the total, so no word is counted twice or lost.
 
 The method attributes whole physical lines. A `main` whose whole body is on
 one line (`void main() { ... }`) opens and closes on that line, so its
@@ -135,9 +159,11 @@ tool is tested against.
 cargo test --offline
 ```
 
-The unit tests cover each module. The integration test compiles one small
-shader (`gl_FragColor = v * 2.0;`, which the 1.9 compiler turns into a
-multiply, a scheduling nop and a colour pack) through the real pipeline and
-checks the words, the attribution and the cost by hand. It needs the sysroot,
-`qemu-arm` and the built disassembler; where the toolchain is not there it
-says so and passes rather than failing.
+The unit tests cover each module, including the multiset diff the attribution
+relies on. The integration test compiles a chained shader -- `t = a * u;`,
+`d = dot(t, a);`, `r = fract(t) + vec4(d);`, `gl_FragColor = r;` -- through
+the real pipeline and checks that each operation lands on its line: the
+`fmul` on the first, the `fdp4` on the second, the `ffract` and `fadd` on the
+third, and the output pack on the `gl_FragColor` line, with the totals check
+balancing. It needs the sysroot, `qemu-arm` and the built disassembler; where
+the toolchain is not there it says so and passes rather than failing.

@@ -1,11 +1,29 @@
-//! An end-to-end test of the profiler on one small shader.
+//! An end-to-end test of the profiler on the chained shader the coordinator
+//! supplied as `p.glsl`.
 //!
-//! The shader is `gl_FragColor = v * 2.0;`, which the 1.9 compiler turns into
-//! three main-program words -- a multiply (`fmul`), a scheduling `nop`, and
-//! the colour pack (`pck`) -- and no secondary program. Deleting the one
-//! statement removes all three, so the line owns them and nothing is left
-//! unattributed. These are the facts checked below, read off a run of the
-//! tool by hand.
+//! ```glsl
+//! vec4 t = a * u;
+//! float d = dot(t, a);
+//! vec4 r = fract(t) + vec4(d);
+//! gl_FragColor = r;
+//! ```
+//!
+//! The 1.9 compiler turns this into seven main-program words -- an `fmul`, an
+//! `fdp4`, an `ffract`, an `fadd`, a scheduling `nop`, and two `pck`s (one for
+//! the `vec4(d)` conversion, one for the output) -- and no secondary program.
+//! Each line's right-hand side is neutralised by substitution with a fresh
+//! uniform, and the operations that disappear are attributed by the most
+//! specific remover, so:
+//!
+//! - line 1 (`t = a * u`) owns the `fmul`;
+//! - line 2 (`d = dot(t, a)`) owns the `fdp4`;
+//! - line 3 (`r = fract(t) + vec4(d)`) owns the `ffract`, the `fadd`, the
+//!   `nop` and the conversion `pck`;
+//! - the output line (`gl_FragColor = r`) owns the output `pck`.
+//!
+//! The output pack is attributed to the gl_FragColor line, not left shared:
+//! it is the shader's defining write, and nothing neutralises the output
+//! line, so the pack survives every variant and falls to it as leftover.
 //!
 //! The test runs the real compiler under qemu-arm and the real disassembler,
 //! so it needs the sysroot, qemu and the built `usse2dis`. Where the
@@ -15,20 +33,23 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use usse2prof::compile::{self, Compiler};
+use usse2prof::compile::Compiler;
 use usse2prof::cost::Model;
 use usse2prof::dis::Dis;
-use usse2prof::profile::{self, Plan};
+use usse2prof::profile::{self, Plan, Report};
+use usse2prof::report::{self, Options};
 use usse2prof::source::{Source, Stage};
-use usse2prof::words;
 
-/// The shader under test: one statement, `v * 2.0` written to the colour.
+/// The shader under test, with the header the tool would add.
 const SHADER: &str = "\
-@frag s_c
+@frag p
 precision highp float;
-varying vec4 v;
+varying vec4 a; uniform vec4 u;
 void main() {
-    gl_FragColor = v * 2.0;
+  vec4 t = a * u;
+  float d = dot(t, a);
+  vec4 r = fract(t) + vec4(d);
+  gl_FragColor = r;
 }
 ";
 
@@ -46,7 +67,8 @@ fn find_root() -> Option<PathBuf> {
     None
 }
 
-/// Whether the 1.9 toolchain is installed: the sysroot and the disassembler.
+/// Whether the 1.9 toolchain is installed: the sysroot, qemu and the
+/// disassembler.
 fn toolchain_ready(root: &Path) -> Option<Dis> {
     let sysroot = root.join("firmware/work/usse2/sysroot/usse2c");
     if !sysroot.is_file() {
@@ -67,8 +89,30 @@ fn toolchain_ready(root: &Path) -> Option<Dis> {
     Some(Dis { bin, defs })
 }
 
+/// The mnemonics of one line's own words, in order.
+fn line_mnemonics(report: &Report, line: usize) -> Vec<String> {
+    let mnemonics = report.word_mnemonics();
+    report
+        .lines
+        .iter()
+        .find(|l| l.line == line)
+        .map(|l| {
+            l.own
+                .iter()
+                .map(|w| {
+                    mnemonics
+                        .get(&(w.low, w.high))
+                        .cloned()
+                        .flatten()
+                        .unwrap_or_else(|| ".word".to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[test]
-fn a_small_shader_profiles_to_the_words_it_should() {
+fn the_chained_shader_attributes_each_operation_to_its_line() {
     let Some(root) = find_root() else {
         eprintln!("integration: skip, no repository root found");
         return;
@@ -82,7 +126,7 @@ fn a_small_shader_profiles_to_the_words_it_should() {
     let _ = std::fs::create_dir_all(&dir);
 
     let compiler = Compiler::find("1.9").expect("1.9 is a known compiler");
-    let source = Source::parse(SHADER, Stage::Frag, "s_c");
+    let source = Source::parse(SHADER, Stage::Frag, "p");
     let plan = Plan {
         compiler: &compiler,
         dis: &dis,
@@ -93,42 +137,39 @@ fn a_small_shader_profiles_to_the_words_it_should() {
     let report = profile::profile(&plan, &source, SHADER)
         .expect("the shader compiles and the report builds");
 
-    // The shader folds to three main-program words and no secondary.
-    assert_eq!(report.base.main.words.len(), 3, "main program holds 3 words");
+    // Seven main-program words, no secondary.
+    assert_eq!(report.base.main.words.len(), 7, "main program holds 7 words");
     assert_eq!(report.base.sec.words.len(), 0, "no secondary program");
 
-    // The words are a multiply, a scheduling nop and the colour pack.
-    let mut mnemonics: Vec<String> = report
-        .main_mnemonics
-        .iter()
-        .filter_map(|m| m.clone())
-        .collect();
-    mnemonics.sort();
-    assert_eq!(mnemonics, vec!["fmul", "nop", "pck"], "the words decode");
+    // The line that multiplies owns the fmul; the dot owns the fdp4; the
+    // fract-plus-add owns the ffract and the fadd.
+    let line1 = line_mnemonics(&report, 5);
+    assert!(line1.contains(&"fmul".to_string()), "line 1 owns fmul: {line1:?}");
+    let line2 = line_mnemonics(&report, 6);
+    assert!(line2.contains(&"fdp4".to_string()), "line 2 owns fdp4: {line2:?}");
+    let line3 = line_mnemonics(&report, 7);
+    assert!(
+        line3.contains(&"ffract".to_string()),
+        "line 3 owns ffract: {line3:?}"
+    );
+    assert!(
+        line3.contains(&"fadd".to_string()),
+        "line 3 owns fadd: {line3:?}"
+    );
 
-    // One statement, and it owns all three: nothing shared, nothing lost.
-    assert_eq!(report.lines.len(), 1, "one candidate line");
-    let line = &report.lines[0];
-    assert!(line.compiled, "the variant compiled");
-    assert_eq!(line.own.len(), 3, "the line owns all three words");
-    assert!(line.shared.is_empty(), "nothing is shared");
-    assert!(report.unattributed.is_empty(), "nothing left unattributed");
+    // The output line owns a pack.
+    let output_line = line_mnemonics(&report, 8);
+    assert!(
+        output_line.contains(&"pck".to_string()),
+        "the output line owns a pack: {output_line:?}"
+    );
 
-    // The default cost model prices each word at one, so the line costs 3.
+    // The totals check: attributed plus shared equals the total, so nothing
+    // is counted twice or lost. The report prints it; check it reads ok.
     let model = Model::parse(Model::DEFAULT).expect("the default model parses");
-    let total: u32 = report
-        .lines
-        .iter()
-        .map(|l| {
-            let mnemonics = report.word_mnemonics();
-            usse2prof::report::line_cycles(l, &model, &mnemonics)
-        })
-        .sum();
-    assert_eq!(total, 3, "three words at one cycle each");
-
-    // The output file the compiler left parses to the same words the report
-    // holds, so the reader and the profiler agree.
-    let out = compile::output_path(&dir.join("base/out"), "s_c");
-    let from_file = words::Output::load(&out).expect("the output file reads");
-    assert_eq!(from_file.main.words.len(), 3);
+    let rendered = report::render(&report, &source, &model, &Options::default());
+    assert!(
+        rendered.contains("check: attributed 7 + shared 0 = 7; total 7 [ok]"),
+        "the totals check must balance: {rendered}"
+    );
 }

@@ -1,26 +1,28 @@
-//! The profiling run: compile the shader, then one variant per line.
+//! The profiling run: compile the shader, then one neutralised variant per
+//! line, and attribute the operations by what each neutralisation removes.
 //!
 //! The order of work is fixed and small. Compile the shader once; then for
-//! every candidate line, build a source with that line taken out or
-//! neutralised, compile it, and compare the words. Each compile is one
-//! process, run one at a time -- the compilers are not parallel-safe and a
-//! corpus of a few hundred shaders would otherwise fan out.
+//! every candidate line, substitute that line's right-hand side with a fresh
+//! uniform, compile it, and compare the decoded operations. Each compile is
+//! one process, run one at a time -- the compilers are not parallel-safe and
+//! a corpus of a few hundred shaders would otherwise fan out.
 //!
-//! A line is tried twice when the first way fails: deleted first, and if the
-//! compile then fails, neutralised. A line that compiles neither way is
-//! reported with the compiler's own complaint.
+//! The output line is not neutralised: it is the shader's defining write, so
+//! neutralising it would change the shader rather than remove one line's
+//! work. Its pack is attributed to it as leftover instead.
 //!
-//! The base program is decoded once, so the report can price each word by
-//! mnemonic and count per program; the decode is the cheap local part, the
-//! compiles are the expensive remote ones.
+//! The base program is decoded once, and every variant is decoded too, so the
+//! attribution can diff operations rather than exact words; the decode is the
+//! cheap local part, the compiles are the expensive remote ones.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::attrib::{self, Attribution, Edit, Profile, Variant};
+use crate::attrib::{self, Edit, MnemonicMultiset};
 use crate::compile::{self, Compiler};
 use crate::dis::{Dis, Mnemonics};
 use crate::neutral;
-use crate::source::{Source, Stage};
+use crate::source::{Source, Stage, is_output_line};
 use crate::words::{Output, Word};
 
 /// How the run is asked to work.
@@ -28,7 +30,7 @@ use crate::words::{Output, Word};
 pub struct Plan<'a> {
     /// The compiler to use.
     pub compiler: &'a Compiler,
-    /// The disassembler, to decode the base program.
+    /// The disassembler, to decode the base program and each variant.
     pub dis: &'a Dis,
     /// Where the repository's work directory is.
     pub root: &'a Path,
@@ -45,12 +47,10 @@ pub struct LineCost {
     pub text: String,
     /// How the line was taken out.
     pub edit: Edit,
-    /// Whether the variant compiled.
+    /// Whether the neutralised variant compiled.
     pub compiled: bool,
     /// The words the line owns.
     pub own: Vec<Word>,
-    /// The words the line shares with another line.
-    pub shared: Vec<Word>,
     /// The compiler's complaint when the variant did not compile.
     pub log: Option<String>,
     /// The shader's stage, for the report's output note.
@@ -73,8 +73,9 @@ pub struct Report {
     pub sec_mnemonics: Mnemonics,
     /// One entry per candidate line, in source order.
     pub lines: Vec<LineCost>,
-    /// The base's words no line explains.
-    pub unattributed: Vec<Word>,
+    /// The base's words no single line owns: ambiguous operations, or
+    /// intrinsic words with no output line to claim them.
+    pub shared: Vec<Word>,
 }
 
 impl Report {
@@ -82,8 +83,8 @@ impl Report {
     ///
     /// A word that occurs twice maps to the same mnemonic, since the same
     /// bits decode the same way.
-    pub fn word_mnemonics(&self) -> std::collections::BTreeMap<(u32, u32), Option<String>> {
-        let mut map = std::collections::BTreeMap::new();
+    pub fn word_mnemonics(&self) -> BTreeMap<(u32, u32), Option<String>> {
+        let mut map = BTreeMap::new();
         for (word, mnemonic) in self.base.main.words.iter().zip(self.main_mnemonics.iter()) {
             map.entry((word.low, word.high))
                 .or_insert_with(|| mnemonic.clone());
@@ -110,115 +111,119 @@ pub fn profile(plan: &Plan, source: &Source, text: &str) -> Result<Report, Strin
     let main_mnemonics = plan.dis.decode(&base_out.main.words)?;
     let sec_mnemonics = plan.dis.decode(&base_out.sec.words)?;
 
-    let base_words = attrib::all_words(&base_out);
-    let base_set = attrib::multiset(&base_words);
+    // The base words with their mnemonics aligned, both programs together.
+    let mut base_words: Vec<Word> = Vec::new();
+    let mut base_mnemonics: Vec<Option<String>> = Vec::new();
+    for (w, m) in base_out.main.words.iter().zip(main_mnemonics.iter()) {
+        base_words.push(*w);
+        base_mnemonics.push(m.clone());
+    }
+    for (w, m) in base_out.sec.words.iter().zip(sec_mnemonics.iter()) {
+        base_words.push(*w);
+        base_mnemonics.push(m.clone());
+    }
+    let base_ms = attrib::mnemonic_multiset(&base_mnemonics);
 
-    let mut lines = Vec::new();
-    let mut attributions = Vec::new();
+    // The output line, which is not neutralised and owns the leftover pack.
+    let output_line = source
+        .lines
+        .iter()
+        .find(|l| is_output_line(l, source.stage))
+        .map(|l| l.number);
+
+    // The declared types, so an assignment to a local can be substituted.
+    let line_texts: Vec<String> = source.lines.iter().map(|l| l.text.clone()).collect();
+    let types = neutral::NameTypes::from_source(&line_texts);
+
+    // Neutralise each candidate line but the output, compile, decode, and
+    // record the operations its neutralisation removed.
+    let mut removed: BTreeMap<usize, MnemonicMultiset> = BTreeMap::new();
+    let mut status: BTreeMap<usize, (bool, Option<String>)> = BTreeMap::new();
+    let mut index = 0;
     for line in source.candidates() {
-        let variant = run_variant(plan, source, line.number, &name)?;
-        let att = attrib::attribute(&base_set, &variant);
+        // The output line is special. A bare reference on it (`gl_FragColor
+        // = r;`) means the line's only work is the pack; neutralising it
+        // would make `r` dead and cascade the whole shader, so it is left
+        // alone and the pack is attributed to it as leftover. A computation
+        // on it (`gl_FragColor = v * 2.0;`) is the line's own work, so it is
+        // neutralised like any other line.
+        if Some(line.number) == output_line {
+            let rhs = line
+                .text
+                .split_once('=')
+                .map(|(_, r)| r.trim().trim_end_matches(';').trim())
+                .unwrap_or("");
+            if output_rhs_is_bare(rhs) {
+                status.insert(line.number, (true, None));
+                continue;
+            }
+        }
+        index += 1;
+        let original = line.text.clone();
+        let neutral = if Some(line.number) == output_line {
+            neutral::neutralise_output(&original, index)
+        } else {
+            neutral::neutralise(&original, index)
+                .or_else(|| neutral::neutralise_assignment(&original, index, &types))
+        };
+        match neutral {
+            Some(n) => {
+                let vsrc = compile::neutralised_source(source, line.number, &n);
+                let out = compile_one(plan, &format!("neu{}", line.number), &vsrc, &name)?;
+                if attrib::compiled(&out) {
+                    let vwords = attrib::all_words(&out);
+                    let vm = plan.dis.decode(&vwords)?;
+                    let vms = attrib::mnemonic_multiset(&vm);
+                    let rm = attrib::ms_removed(&base_ms, &vms);
+                    removed.insert(line.number, rm);
+                    status.insert(line.number, (true, None));
+                } else {
+                    status.insert(line.number, (false, out.header.log.clone()));
+                }
+            }
+            None => {
+                // A line this module cannot read: report it, own nothing.
+                status.insert(
+                    line.number,
+                    (false, Some("the line could not be neutralised".to_string())),
+                );
+            }
+        }
+    }
+
+    // Attribute the base words to the lines by operation.
+    let (attributions, shared) =
+        attrib::attribute_lines(&base_words, &base_mnemonics, &removed, output_line);
+
+    // Build a cost entry for every candidate line, so the listing has a row
+    // per source line.
+    let mut lines = Vec::new();
+    for line in source.candidates() {
+        let att = attributions.iter().find(|a| a.line == line.number);
+        let (compiled, log) = status
+            .get(&line.number)
+            .cloned()
+            .unwrap_or((false, Some("not neutralised".to_string())));
         lines.push(LineCost {
             line: line.number,
             text: line.text.clone(),
-            edit: variant.edit,
-            compiled: att.compiled,
-            own: att.own.clone(),
-            shared: att.shared.clone(),
-            log: att.log.clone(),
+            edit: Edit::Neutralise,
+            compiled,
+            own: att.map(|a| a.own.clone()).unwrap_or_default(),
+            log,
             stage: source.stage,
         });
-        attributions.push(Attribution {
-            line: att.line,
-            edit: att.edit,
-            own: att.own.clone(),
-            shared: att.shared.clone(),
-            compiled: att.compiled,
-            log: att.log.clone(),
-        });
-    }
-
-    let mut prof = Profile {
-        base: base_out.clone(),
-        lines: attributions,
-    };
-    attrib::resolve_shared(&mut prof);
-    let unattributed = attrib::unattributed(&prof);
-
-    // Put the resolved ownership back into the report's lines.
-    for (i, att) in prof.lines.iter().enumerate() {
-        if let Some(lc) = lines.get_mut(i) {
-            lc.own = att.own.clone();
-            lc.shared = att.shared.clone();
-        }
     }
 
     Ok(Report {
         compiler: plan.compiler.version.to_string(),
         name,
         stage: source.stage,
-        base: prof.base.clone(),
+        base: base_out,
         main_mnemonics,
         sec_mnemonics,
         lines,
-        unattributed,
-    })
-}
-
-/// Compile one variant of the source and read what it left.
-fn run_variant(plan: &Plan, source: &Source, line: usize, name: &str) -> Result<Variant, String> {
-    // The line's own text, for the neutralising rewrite.
-    let original = source
-        .lines
-        .iter()
-        .find(|l| l.number == line)
-        .map(|l| l.text.clone())
-        .unwrap_or_default();
-
-    // First way: the line is gone.
-    let deleted = compile::variant_source(source, line, None);
-    let out = compile_one(plan, &format!("del{line}"), &deleted, name)?;
-    if attrib::compiled(&out) {
-        return Ok(Variant {
-            line,
-            edit: Edit::Delete,
-            compiled: true,
-            log: None,
-            words: attrib::all_words(&out),
-        });
-    }
-    let failed = out.header.log.clone();
-
-    // Second way: the line stays but its work is taken out. `keep` is 0 so
-    // no line is dropped; the replacement swaps this line's text.
-    if let Some(n) = neutral::neutralise(&original) {
-        let neutralised = compile::variant_source(source, 0, Some((line, n.text.clone())));
-        let out = compile_one(plan, &format!("neu{line}"), &neutralised, name)?;
-        if attrib::compiled(&out) {
-            return Ok(Variant {
-                line,
-                edit: Edit::Neutralise,
-                compiled: true,
-                log: None,
-                words: attrib::all_words(&out),
-            });
-        }
-        // Both ways failed: keep the deletion's complaint, which is the
-        // closer one.
-        return Ok(Variant {
-            line,
-            edit: Edit::Delete,
-            compiled: false,
-            log: failed.or(out.header.log),
-            words: vec![],
-        });
-    }
-    Ok(Variant {
-        line,
-        edit: Edit::Delete,
-        compiled: false,
-        log: failed,
-        words: vec![],
+        shared,
     })
 }
 
@@ -241,6 +246,27 @@ fn compile_one(plan: &Plan, tag: &str, text: &str, name: &str) -> Result<Output,
     compile::read_output(&outdir, name)
 }
 
+/// Whether the output line's right-hand side is a bare reference to a value
+/// computed elsewhere, rather than a computation of its own.
+///
+/// A bare reference -- a single name, with an optional swizzle, and nothing
+/// else, as in `gl_FragColor = r;` or `gl_FragColor = r.xy;` -- means the
+/// line's only work is the output pack; the value it reads was produced by
+/// another line, so neutralising here would make that value dead and cascade.
+/// Anything else -- an operator, a function call, a constructor -- is the
+/// line's own computation, safe to neutralise.
+fn output_rhs_is_bare(rhs: &str) -> bool {
+    let t = rhs.trim();
+    let mut chars = t.chars();
+    match chars.next() {
+        Some(c) if c.is_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    // The rest may only be name characters or a swizzle dot; an operator,
+    // a space or a parenthesis makes it a computation.
+    chars.all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,7 +286,7 @@ mod tests {
             main_mnemonics: vec![Some("fma".to_string()), None],
             sec_mnemonics: vec![Some("pck".to_string())],
             lines: vec![],
-            unattributed: vec![],
+            shared: vec![],
         }
     }
 
@@ -279,14 +305,27 @@ mod tests {
         let lc = LineCost {
             line: 4,
             text: "  gl_FragColor = a;".to_string(),
-            edit: Edit::Delete,
+            edit: Edit::Neutralise,
             compiled: true,
             own: vec![word(1, 2)],
-            shared: vec![],
             log: None,
             stage: Stage::Frag,
         };
         assert_eq!(lc.own, vec![word(1, 2)]);
         assert!(lc.compiled);
+    }
+
+    #[test]
+    fn a_bare_reference_is_not_a_computation() {
+        assert!(output_rhs_is_bare(" r"));
+        assert!(output_rhs_is_bare("r.xy"));
+        assert!(output_rhs_is_bare(" r "));
+    }
+
+    #[test]
+    fn a_computation_is_not_a_bare_reference() {
+        assert!(!output_rhs_is_bare("v * 2.0"));
+        assert!(!output_rhs_is_bare("vec4(d)"));
+        assert!(!output_rhs_is_bare("fract(t) + vec4(d)"));
     }
 }

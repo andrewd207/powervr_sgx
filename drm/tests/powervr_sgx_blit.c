@@ -844,6 +844,12 @@ static void print_words(const uint32_t *w, uint32_t n)
 #define PROBE_HISTOGRAM_WORDS	256u		/* the distinct values the histogram keeps */
 #define PROBE_LOW_WORD		0
 #define PROBE_HIGH_WORD		1
+#define PROBE_TAIL_WORDS	4u		/* probe_build()'s last two: or o0, pa0, #0; nop [end] */
+#define PROBE_R1_OFF_BYTES	8u		/* --copy --probe -s: r1 stored at the probe page + 8 */
+#define USSE2_ST_R1_AT_R0_LOW	0x80000001u	/* st.a.d r0, #0, r1 [moe], as -s's store */
+#define USSE2_ST_R1_AT_R0_HIGH	0xf0220000u
+#define USSE2_WDF_LOW		0x00000000u	/* wdf */
+#define USSE2_WDF_HIGH		0xf9200000u
 #define PROBE_PIXELS		(64u * 64u)	/* the render's target, 64 x 64 pixels */
 #define PROBE_PIXEL_0		0u
 #define PROBE_SKIPINV_SHIFT	23
@@ -2068,6 +2074,33 @@ static void usse2_clear(uint32_t dst)
 	if (probe_set) {	/* -s: one store first, apart from the loop */
 		sgxtex_usse2_probe_store(clear_shader, probe_addr, PROBE_WORD);
 		pre = SGXTEX_USSE2_PROBE_WORDS;
+	}
+	if (tex_mode && copy_mode && probe_file) {
+		/*
+		 * --copy --probe: on the SGX544 the copy is this clear's round (the --tex task,
+		 * then the end-of-tile copy tasks), so the probe replaces this task: the same
+		 * fa440700 ... or o0, pa0, #0 frame with the probe's words between.
+		 */
+		uint32_t tail = PROBE_TAIL_WORDS, cut = probe_prog_n - tail;
+
+		memcpy(clear_shader + pre, probe_prog, cut * 4);
+		pre += cut;
+		if (probe_set) {
+			/*
+			 * The result through memory, as -s's store (o0 never reaches the pixels
+			 * here: the end-of-tile tasks copy): limm r0, probe page + 8;
+			 * st.a.d r0, #0, r1; wdf. The probe leaves its result in r1.
+			 */
+			sgxtex_usse2_limm(clear_shader + pre, 0, probe_addr + PROBE_R1_OFF_BYTES);
+			pre += PROBE_WORDS_PER_INST;
+			clear_shader[pre++] = USSE2_ST_R1_AT_R0_LOW;
+			clear_shader[pre++] = USSE2_ST_R1_AT_R0_HIGH;
+			clear_shader[pre++] = USSE2_WDF_LOW;
+			clear_shader[pre++] = USSE2_WDF_HIGH;
+		}
+		memcpy(clear_shader + pre, probe_prog + cut, tail * 4);
+		clear_words = pre + tail;
+		goto upload;
 	}
 	if (tex_mode) {		/* --tex: fa440700; [rb: pa0 to the probe page + 8;] or o0, pa0, #0 [skipinv end] */
 		clear_shader[pre++] = 0;
@@ -3373,6 +3406,16 @@ int main(int argc, char **argv)
 	}
 	if ((cand & CAND_rows3_flag) && !event_simple)
 		die("-b rows3 is for the one-DOUTU pixel-event program (-V)", EINVAL);
+	/*
+	 * --copy --probe: the copy's pixel PDS names X.copy_use, which programs() fills from
+	 * probe_prog and uploads with the static programs (0x000-0x200, once: a later upload
+	 * below that end is refused). So the probe is read and built before programs().
+	 */
+	if (probe_file && copy_mode) {
+		if (probe_load())
+			return 2;
+		probe_build();
+	}
 	programs();
 	if (cand) {
 		uint32_t off = (X.bg & 0xfffffu) >> 4;
@@ -3423,9 +3466,6 @@ int main(int argc, char **argv)
 	if (probe_file && ta_mode)
 		ta_3d = 1;	/* the render --probe's report is about, r3d=1 or not; --tex keeps it, the
 				   * clear whose pixel task probes splice into */
-	else if (probe_file && copy_mode)
-		copy_only = 1;	/* --copy --probe: the copy's round, which runs the probe; its clear's
-				   * task is the probe's too, so only the copy's result is asked for */
 	/* --pe3 and --pe-raw are the pixel-event (end-of-tile) tasks, apart from the pixel task */
 	if (probe_file && (rgn_mode || pix_mode >= 0 || clear_user))
 		die("--probe takes the render's own pixel task: not with --rgn, --pix or -S", EINVAL);
@@ -3442,7 +3482,7 @@ int main(int argc, char **argv)
 		die("-s is for the SGX544's own clear", EINVAL);
 	if (probe_file) {	/* the pixel task's code, before programs() names its slot and after
 				   * the image's kinds settle the clear it follows */
-		if (probe_load())
+		if (!copy_mode && probe_load())	/* --copy read it before programs() */
 			return 2;
 		probe_upload(probe_build());
 	}
@@ -3624,11 +3664,14 @@ int main(int argc, char **argv)
 				printf("probe 0x%08x: 0x%08x (%s)\n", probe_addr, *(volatile uint32_t *)probeb.cpu,
 				       *(volatile uint32_t *)probeb.cpu == PROBE_WORD ? "the pixel task ran" :
 				       "no store from the pixel task");
+			if (probeb.cpu && probe_file && copy_mode)
+				printf("probe r1: 0x%08x (stored at the probe page + %u)\n",
+				       ((volatile uint32_t *)probeb.cpu)[PROBE_R1_OFF_BYTES / 4], PROBE_R1_OFF_BYTES);
 			if (tex_mode)
 				tex_order(&sb, 64 * 64);
 			bad |= check("clear", e, &sb, clear_w, clear_w, 64,
 				     tex_mode ? tex_texel : clear_colour);
-		if (probe_file && ta_3d)
+		if (probe_file && (ta_3d || copy_mode))
 			probe_report(&sb);
 		}
 		if (clear_only)

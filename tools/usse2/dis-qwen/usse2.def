@@ -237,13 +237,20 @@ ld h27-31=0x1d mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c dst:reg
 # class 0x00 is fma, class 0x01 is add (l12 set) or mul (l12 clear), both
 # confirmed. The modifier bits are confirmed too -- h3 negates the addend, h5
 # the product, h6 the first product operand's abs -- but where the two-word
-# form keeps them is unknown, and no operand or destination field is pinned.
-# So each form fixes the class and the op bit and names the modifiers, and
-# leaves the operand fields raw.
+# form keeps them is unknown.
+#
+# The source register numbers are pinned by fieldmap over a sweep that moved
+# one UniFlex source at a time (usse2/lab/qfma): the addend's number is l1-5 of
+# either word, and the two product operands sit at l7-11 and l13-17. The bank
+# is not known -- only the number was varied -- so these are plain fields, not
+# registers. The two product slots trade places between the pair's two words in
+# the form whose destination is an output, so prod0/prod1 name word 0's slots;
+# word 1 reads them the other way round there. The destination register number
+# is still not pinned: no shader family changed it alone.
 # --------------------------------------------------------------------------
 
 # fma: class 0x00. 'a0000084' is the one-word form's product word.
-fma h27-31=0x00 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
+fma h27-31=0x00 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c addend:l1-5:c prod1:l7-11:p prod0:l13-17:p
 # add: class 0x01 with l12 set.
 fadd h27-31=0x01 l12=1 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
 # mul: class 0x01 with l12 clear.

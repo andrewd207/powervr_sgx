@@ -1,11 +1,13 @@
-//! usse2prof: a static cost estimate for a SGX544 shader, by line deletion.
+//! usse2prof: a static cost estimate for a SGX544 shader, by line
+//! neutralisation.
 //!
 //! GLSL in, an estimate of cycles per source line out. The tool compiles the
 //! shader with the stock compiler, decodes its words with `usse2dis`, then
-//! compiles it once per statement line with that line taken out or
-//! neutralised, and the words that disappear belong to the line that went.
-//! The cost model (`usse2.cost`) prices each word; the report is the source
-//! with a cycles column beside it, plus per-program counts.
+//! compiles it once per statement line with that line neutralised -- its
+//! right-hand side substituted by a fresh uniform -- and the operations that
+//! disappear belong to the line that went. The cost model (`usse2.cost`)
+//! prices each word; the report is the source with a cycles column beside
+//! it, plus per-program counts and a totals check.
 //!
 //! Everything here is on the PC: the compilers run under qemu-arm and the
 //! disassembler is the `usse2dis` binary under `dis-qwen/`.
@@ -146,8 +148,9 @@ pub fn print_usage() {
     println!("  --compare A B  profile with two compilers and print the totals side by side");
     println!();
     println!("A GLSL file holds one shader, with or without a '@frag NAME' header.");
-    println!("Each statement line of main() is compiled once with that line taken out");
-    println!("or neutralised; the words that disappear are that line's.");
+    println!("Each statement line of main() is compiled once with that line neutralised");
+    println!("(its right-hand side replaced by a fresh uniform); the operations that");
+    println!("disappear are that line's.");
 }
 
 /// The tool's own directory, found from the running binary.

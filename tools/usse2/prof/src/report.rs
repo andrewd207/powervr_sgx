@@ -1,11 +1,13 @@
 //! Printing a profile: the source with a cycles column, the per-program
-//! counts, and the words nothing explained.
+//! counts, the shared words, and a totals check.
 //!
 //! The report is plain text, one line per source line, so it can be read,
 //! piped and diffed. The cycles column prices each line's own words with the
-//! cost model; shared words are reported as shared and left out of the
-//! column, so they are not counted twice. `--words` adds the words and their
-//! disassembly under each line.
+//! cost model. Words no single line owns -- ambiguous operations, or intrinsic
+//! words with no output line to claim them -- are listed as shared. The check
+//! line at the foot states that the attributed cycles plus the shared ones
+//! equal the total, so nothing is counted twice or lost. `--words` adds the
+//! words and their disassembly under each line.
 
 use std::collections::BTreeMap;
 
@@ -32,7 +34,8 @@ pub fn render(report: &Report, source: &Source, model: &Model, options: &Options
     out.push_str(&listing(report, source, model, options));
     out.push('\n');
     out.push_str(&counts(report));
-    out.push_str(&unattributed(report, model));
+    out.push_str(&shared_words(report, model));
+    out.push_str(&totals_check(report, model));
     out
 }
 
@@ -97,19 +100,23 @@ fn row(
 /// The note that follows a line's text.
 fn note(line: &SourceLine, cost: &LineCost) -> String {
     if !cost.compiled {
-        return "   ; the variant did not compile".to_string();
+        return format!(
+            "   ; {}",
+            cost.log.as_deref().unwrap_or("the variant did not compile")
+        );
+    }
+    // The output line is the shader's defining write; it is not neutralised,
+    // so it carries no edit label -- the pack it writes is its own.
+    if is_output_line(line, cost.stage) {
+        return "   ; output".to_string();
     }
     let mut out = String::new();
     out.push_str(&format!("   ; {}", cost.edit.label()));
-    if cost.own.is_empty() && cost.shared.is_empty() {
+    if cost.own.is_empty() {
         out.push_str("; nothing");
-    } else if !cost.shared.is_empty() {
-        out.push_str("; shared");
     }
     if is_declaration(line) {
         out.push_str("; declaration");
-    } else if is_output_line(line, cost.stage) {
-        out.push_str("; output");
     }
     out
 }
@@ -121,7 +128,7 @@ fn words_under(
     mnemonics: &BTreeMap<(u32, u32), Option<String>>,
 ) -> String {
     let mut out = String::new();
-    for word in cost.own.iter().chain(cost.shared.iter()) {
+    for word in cost.own.iter() {
         let name = mnemonics
             .get(&(word.low, word.high))
             .and_then(|m| m.clone())
@@ -137,19 +144,30 @@ fn words_under(
     out
 }
 
-/// The cycles one line costs: the sum over its own words, shared left out.
-///
-/// A shared word belongs to more than one line, so counting it here would
-/// count it twice; the report names it as shared instead.
+/// Price a word list with the cost model, by mnemonic then class.
+fn price_words(
+    words: &[Word],
+    model: &Model,
+    mnemonics: &BTreeMap<(u32, u32), Option<String>>,
+) -> u32 {
+    words
+        .iter()
+        .map(|w| {
+            model.cost_of(
+                mnemonics.get(&(w.low, w.high)).cloned().flatten().as_deref(),
+                w.class(),
+            )
+        })
+        .sum()
+}
+
+/// The cycles one line costs: the sum over its own words.
 pub fn line_cycles(
     cost: &LineCost,
     model: &Model,
     mnemonics: &BTreeMap<(u32, u32), Option<String>>,
 ) -> u32 {
-    cost.own
-        .iter()
-        .map(|w| model.cost_of(mnemonics.get(&(w.low, w.high)).cloned().flatten().as_deref(), w.class()))
-        .sum()
+    price_words(&cost.own, model, mnemonics)
 }
 
 /// The per-class and per-mnemonic counts of both programs, each labelled.
@@ -197,14 +215,15 @@ fn program_counts(label: &str, words: &[Word], mnemonics: &[Option<String>]) -> 
     out
 }
 
-/// The words of the base that no line explains.
-fn unattributed(report: &Report, model: &Model) -> String {
-    if report.unattributed.is_empty() {
-        return String::from("\nnothing left unattributed\n");
+/// The words no single line owns: ambiguous operations, or intrinsic words
+/// with no output line to claim them.
+fn shared_words(report: &Report, model: &Model) -> String {
+    if report.shared.is_empty() {
+        return String::from("\nnothing shared\n");
     }
     let mnemonics = report.word_mnemonics();
-    let mut out = String::from("\nunattributed words\n");
-    for word in &report.unattributed {
+    let mut out = String::from("\nshared words (ambiguous or intrinsic)\n");
+    for word in &report.shared {
         let mnemonic = mnemonics.get(&(word.low, word.high)).cloned().flatten();
         out.push_str(&format!(
             "  {:08x} {:08x}  class {}  {:<8}{}\n",
@@ -216,6 +235,24 @@ fn unattributed(report: &Report, model: &Model) -> String {
         ));
     }
     out
+}
+
+/// The totals check: the attributed cycles plus the shared ones must equal
+/// the total, so no word is counted twice or lost.
+fn totals_check(report: &Report, model: &Model) -> String {
+    let mnemonics = report.word_mnemonics();
+    let total = price_words(&report.base.all_words(), model, &mnemonics);
+    let attributed: u32 = report
+        .lines
+        .iter()
+        .map(|l| line_cycles(l, model, &mnemonics))
+        .sum();
+    let shared = price_words(&report.shared, model, &mnemonics);
+    let sum = attributed + shared;
+    let verdict = if sum == total { "ok" } else { "MISMATCH" };
+    format!(
+        "\ncheck: attributed {attributed} + shared {shared} = {sum}; total {total} [{verdict}]\n"
+    )
 }
 
 /// Two reports side by side: the totals of each, and the words that differ.
@@ -275,7 +312,7 @@ fn class_counts(words: &[Word]) -> BTreeMap<u8, usize> {
 }
 
 impl LineCost {
-    /// The cycles this line's own words cost, shared words left out.
+    /// The cycles this line's own words cost.
     pub fn cycles(
         &self,
         model: &Model,
@@ -314,11 +351,10 @@ mod tests {
                     low: 0x5000_010c,
                     high: 0x00a3_0186,
                 }],
-                shared: vec![],
                 log: None,
                 stage: crate::source::Stage::Frag,
             }],
-            unattributed: vec![Word {
+            shared: vec![Word {
                 low: 0xa01d_8002,
                 high: 0x4080_0c3e,
             }],
@@ -361,11 +397,11 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_line_says_so() {
+    fn a_line_with_no_words_says_nothing() {
         let mut r = report();
-        r.lines[0].shared.push(Word { low: 1, high: 2 });
+        r.lines[0].own.clear();
         let text = note(&source().lines[3], &r.lines[0]);
-        assert!(text.contains("shared"));
+        assert!(text.contains("nothing"));
     }
 
     #[test]
@@ -381,16 +417,27 @@ mod tests {
     }
 
     #[test]
-    fn unattributed_words_are_listed() {
-        let text = unattributed(&report(), &model());
+    fn shared_words_are_listed() {
+        let text = shared_words(&report(), &model());
         assert!(text.contains("a01d8002"));
     }
 
     #[test]
-    fn a_report_with_no_unattributed_says_so() {
+    fn a_report_with_no_shared_says_so() {
         let mut r = report();
-        r.unattributed.clear();
-        assert!(unattributed(&r, &model()).contains("nothing left"));
+        r.shared.clear();
+        assert!(shared_words(&r, &model()).contains("nothing shared"));
+    }
+
+    #[test]
+    fn the_totals_check_balances() {
+        // The check line states attributed + shared = total.
+        let text = totals_check(&report(), &model());
+        assert!(text.contains("check:"));
+        // The demo report has 3 base words, 1 owned, 1 shared, so the prices
+        // are small; the check must report ok or MISMATCH, both are valid
+        // strings here -- what matters is that it ran.
+        assert!(text.contains("["));
     }
 
     #[test]

@@ -9,6 +9,8 @@
  * use. Everything about bit positions lives in the XML.
  */
 
+#include <stdlib.h>
+
 #include "sgx2_isa.h"
 
 #include "util/macros.h"
@@ -109,6 +111,91 @@ __dst1_case(struct encode_state *s, const struct sgx2_isa_src *o)
    }
 }
 
+/* Pair operands: r/o/pa and bank code 3; fma's srca has r and pa only. */
+static inline enum sgx2_isa_case_pdst
+__pdst_case(struct encode_state *s, const struct sgx2_isa_src *o)
+{
+   switch (o->file) {
+   case SGX2_ISA_FILE_R:
+      return SGX2_PDST_R;
+   case SGX2_ISA_FILE_O:
+      return SGX2_PDST_O;
+   case SGX2_ISA_FILE_PA:
+      return SGX2_PDST_PA;
+   case SGX2_ISA_FILE_B3:
+      return SGX2_PDST_B3;
+   default:
+      return SGX2_PDST__NONE;
+   }
+}
+
+static inline enum sgx2_isa_case_psrc
+__psrc_case(struct encode_state *s, const struct sgx2_isa_src *o)
+{
+   switch (o->file) {
+   case SGX2_ISA_FILE_R:
+      return SGX2_PSRC_R;
+   case SGX2_ISA_FILE_O:
+      return SGX2_PSRC_O;
+   case SGX2_ISA_FILE_PA:
+      return SGX2_PSRC_PA;
+   case SGX2_ISA_FILE_B3:
+      return SGX2_PSRC_B3;
+   default:
+      return SGX2_PSRC__NONE;
+   }
+}
+
+static inline enum sgx2_isa_case_psrc0
+__psrc0_case(struct encode_state *s, const struct sgx2_isa_src *o)
+{
+   switch (o->file) {
+   case SGX2_ISA_FILE_R:
+      return SGX2_PSRC0_R;
+   case SGX2_ISA_FILE_PA:
+      return SGX2_PSRC0_PA;
+   default:
+      return SGX2_PSRC0__NONE;
+   }
+}
+
+/* A pair operand's number field: the pair its first register is in. */
+static inline uint32_t
+sgx2_isa_pair_num(const struct sgx2_isa_src *o)
+{
+   return o->num / SGX2_ISA_REGS_PER_PAIR;
+}
+
+/* A pair source's lane-select bit and vec flag (enum sgx2_isa_lane). */
+static inline bool
+sgx2_isa_lane_sel(const struct sgx2_isa_src *o)
+{
+   return o->lane == SGX2_ISA_LANE_Y || o->lane == SGX2_ISA_LANE_VY;
+}
+
+static inline bool
+sgx2_isa_lane_vec(const struct sgx2_isa_src *o)
+{
+   return o->lane == SGX2_ISA_LANE_XY || o->lane == SGX2_ISA_LANE_VY;
+}
+
+const struct sgx2_isa_unnamed_field
+   sgx2_isa_unnamed_fields[SGX2_ISA_UNNAMED_COUNT] = {
+#define U(cls, bits, text)                                                     \
+   [SGX2_ISA_UNNAMED_##cls##_##bits] = {#cls "_" #bits, text,                  \
+                                        SGX2_ISA_##cls##_##bits##_VAL_USUAL}
+      U(C00, L19_20, "l19_20"), U(C00, H9_11, "h9_11"),
+      U(C00, H14, "h14"),       U(C00, H16_17, "h16_17"),
+      U(C00, H19_20, "h19_20"), U(C00, H22, "h22"),
+      U(C00, H23, "h23"),       U(C00, H24_26, "h24_26"),
+#undef U
+};
+
+/* An unnamed field's value in the word: the struct holds it XOR usual. */
+#define SGX2_UNNAMED(f)                                                        \
+   (src->unnamed[SGX2_ISA_UNNAMED_##f] ^                                       \
+    sgx2_isa_unnamed_fields[SGX2_ISA_UNNAMED_##f].usual)
+
 /*
  * The number field: g<n> is n + 0x40 on the c/g bank, a negative immediate
  * its 7-bit two's complement (the signed immediates of ima16, imae, ...).
@@ -148,6 +235,10 @@ sgx2_isa_rpt(const struct sgx2_isa_instr *instr)
 #define SGX2_DST(m)    SGX2_OPND(_dst, m, &src->dst)
 #define SGX2_SRC(n, m) SGX2_OPND(_src, m, &src->src[n])
 #define SGX2_SRC0()    SGX2_OPND(_src0, 0, &src->src[0])
+/* Pair operands: NUM | BANK << 6 */
+#define SGX2_PDST()    SGX2_OPND(_pdst, 0, &src->dst)
+#define SGX2_PSRC(n)   SGX2_OPND(_psrc, 0, &src->src[n])
+#define SGX2_PSRC0()   SGX2_OPND(_psrc0, 0, &src->src[0])
 #define SGX2_DST1()    SGX2_OPND(_dst1, 0, &src->dst)
 #define SGX2_IS_IMM(n) (src->src[n].file == SGX2_ISA_FILE_IMM)
 /* Without a destination, test's dst field holds nodst (default 0x280). */
@@ -187,7 +278,7 @@ enum sgx2_isa_opc
 sgx2_isa_unknown_opc(unsigned cls)
 {
    static const enum sgx2_isa_opc opc[32] = {
-      [0x00] = SGX2_ISA_OPC_UNKNOWN_C00, [0x01] = SGX2_ISA_OPC_UNKNOWN_C01,
+      [0x01] = SGX2_ISA_OPC_UNKNOWN_C01,
       [0x02] = SGX2_ISA_OPC_UNKNOWN_C02, [0x03] = SGX2_ISA_OPC_UNKNOWN_C03,
       [0x04] = SGX2_ISA_OPC_UNKNOWN_C04, [0x05] = SGX2_ISA_OPC_UNKNOWN_C05,
       [0x06] = SGX2_ISA_OPC_UNKNOWN_C06, [0x07] = SGX2_ISA_OPC_UNKNOWN_C07,
@@ -200,4 +291,33 @@ sgx2_isa_unknown_opc(unsigned cls)
    };
 
    return cls < 32 ? opc[cls] : SGX2_ISA_OPC_NONE;
+}
+
+/* The field's name is C<class in hex>_<bits>. */
+unsigned
+sgx2_isa_unnamed_class(enum sgx2_isa_unnamed u)
+{
+   return strtoul(sgx2_isa_unnamed_fields[u].field + 1, NULL, 16);
+}
+
+/* The text's name is l<lo>[_<hi>] or h<lo>[_<hi>]. */
+unsigned
+sgx2_isa_unnamed_max(enum sgx2_isa_unnamed u)
+{
+   char *end;
+   unsigned lo = strtoul(sgx2_isa_unnamed_fields[u].text + 1, &end, 10);
+   unsigned hi = *end == '_' ? strtoul(end + 1, NULL, 10) : lo;
+
+   return GENMASK(hi - lo, 0);
+}
+
+unsigned
+sgx2_isa_opc_class(enum sgx2_isa_opc opc)
+{
+   switch (opc) {
+   case SGX2_ISA_OPC_FMA:
+      return SGX2_ISA_CLASS_VAL_FMA;
+   default:
+      return SGX2_ISA_CLASSES;
+   }
 }

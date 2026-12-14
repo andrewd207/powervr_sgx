@@ -5,9 +5,10 @@ SPDX-License-Identifier: MIT
 -->
 
 <!--
-USSE2 instruction set (SGX544), the classes the microkernel uses, from
-docs/porting/cores/usse2-isa.md. Nothing here has been confirmed on the
-GPU yet; the page tags each field.
+USSE2 instruction set (SGX544): the classes the microkernel uses, and
+the float classes as the page settles them (fma, class 0x00), from
+docs/porting/cores/usse2-isa.md. The page tags each field; a bitset's doc
+says which of its fields ran on the hardware.
 
 Bit numbering and text notation as sgx.xml (README.md): bit n < 32 is l<n>,
 bit 32 + n is h<n>; an instruction is stored low word first; h27-31 is the
@@ -26,7 +27,12 @@ page lists:
     hardware"), which prints it as end; the other classes where the SGX545
     has end at h18 print it as end_guess until a test settles them.
 
-Every other class (the float, vector and conversion classes 0x00-0x08,
+The float classes don't keep that layout: their operands are register
+pairs (#pdst, #psrc, #psrc0 below), and their bits with no known meaning
+are fields named by their bits, printed only when they differ from the
+value every word on the page has.
+
+Every other class (the float, vector and conversion classes 0x01-0x08,
 0x0e, 0x10-0x13, 0x16-0x19, 0x1b, 0x1c) decodes as "unknown <lo>, <hi>",
 the raw words. Within a described class only the forms the page describes
 decode: the special class has nop, br, ba, lapc, limm, wdf, emit, smlsi,
@@ -619,6 +625,121 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 	<pattern pos="7">1</pattern>
 </bitset>
 
+<!--
+Register-pair operands (the float classes; usse2-isa.md "fma on
+hardware"). A 6-bit number names pair n, the registers 2n and 2n+1, and
+the text names the pair's first register: pair 5 of bank r is r10. A slot
+is rebuilt as NUM | BANK << 6; the leaves are the bank codes. Bank 3 has
+no known meaning: it prints as b3_<n>.
+-->
+<bitset name="#pdst" size="8">
+	<encode type="struct sgx2_isa_src *" case-prefix="SGX2_">
+		<map name="NUM">sgx2_isa_pair_num(src)</map>
+	</encode>
+</bitset>
+
+<bitset name="#pdst-reg" extends="#pdst">
+	<display>{NAME}{REG}</display>
+	<field name="NUM" low="0" high="5" type="uint"/>
+	<derived name="REG" type="uint">
+		<expr>{NUM} &lt;&lt; 1</expr>
+	</derived>
+</bitset>
+
+<bitset name="#pdst.r" extends="#pdst-reg" displayname="r">
+	<pattern low="6" high="7">00</pattern>
+</bitset>
+<bitset name="#pdst.o" extends="#pdst-reg" displayname="o">
+	<pattern low="6" high="7">01</pattern>
+</bitset>
+<bitset name="#pdst.pa" extends="#pdst-reg" displayname="pa">
+	<pattern low="6" high="7">10</pattern>
+</bitset>
+<bitset name="#pdst.b3" extends="#pdst-reg" displayname="b3_">
+	<pattern low="6" high="7">11</pattern>
+</bitset>
+
+<bitset name="#psrc" size="8">
+	<encode type="struct sgx2_isa_src *" case-prefix="SGX2_">
+		<map name="NUM">sgx2_isa_pair_num(src)</map>
+	</encode>
+</bitset>
+
+<bitset name="#psrc-reg" extends="#psrc">
+	<display>{NAME}{REG}</display>
+	<field name="NUM" low="0" high="5" type="uint"/>
+	<derived name="REG" type="uint">
+		<expr>{NUM} &lt;&lt; 1</expr>
+	</derived>
+</bitset>
+
+<bitset name="#psrc.r" extends="#psrc-reg" displayname="r">
+	<pattern low="6" high="7">00</pattern>
+</bitset>
+<bitset name="#psrc.o" extends="#psrc-reg" displayname="o">
+	<pattern low="6" high="7">01</pattern>
+</bitset>
+<bitset name="#psrc.pa" extends="#psrc-reg" displayname="pa">
+	<pattern low="6" high="7">10</pattern>
+</bitset>
+<bitset name="#psrc.b3" extends="#psrc-reg" displayname="b3_">
+	<pattern low="6" high="7">11</pattern>
+</bitset>
+
+<!-- fma's srca: a 1-bit bank, 0 r, 1 pa -->
+<bitset name="#psrc0" size="7">
+	<encode type="struct sgx2_isa_src *" case-prefix="SGX2_">
+		<map name="NUM">sgx2_isa_pair_num(src)</map>
+	</encode>
+</bitset>
+
+<bitset name="#psrc0-reg" extends="#psrc0">
+	<display>{NAME}{REG}</display>
+	<field name="NUM" low="0" high="5" type="uint"/>
+	<derived name="REG" type="uint">
+		<expr>{NUM} &lt;&lt; 1</expr>
+	</derived>
+</bitset>
+
+<bitset name="#psrc0.r" extends="#psrc0-reg" displayname="r">
+	<pattern pos="6">0</pattern>
+</bitset>
+<bitset name="#psrc0.pa" extends="#psrc0-reg" displayname="pa">
+	<pattern pos="6">1</pattern>
+</bitset>
+
+<!--
+What a pair operand's lanes do, displayed after it. A source's lane code
+is its lane-select bit | its vec flag << 1: vec set is a vector (both
+lanes, no suffix), vec clear a broadcast of one register of the pair
+(.x, or .y with the lane select set). A vector with its lane select set
+is .vy. The destination's suffix is the write mask: .x lane 0 only, .y
+lane 1 only, ._ nothing.
+-->
+<enum name="#plane">
+	<value val="0" display=".x"/>
+	<value val="1" display=".y"/>
+	<value val="2" display=""/>
+	<value val="3" display=".vy"/>
+</enum>
+
+<enum name="#pmask">
+	<value val="0" display="._"/>
+	<value val="1" display=".x"/>
+	<value val="2" display=".y"/>
+	<value val="3" display=""/>
+</enum>
+
+<enum name="#pneg">
+	<value val="0" display=""/>
+	<value val="1" display="-"/>
+</enum>
+
+<enum name="#pbar">
+	<value val="0" display=""/>
+	<value val="1" display="|"/>
+</enum>
+
 <!-- ===================================================================== -->
 <!-- Instructions                                                           -->
 <!-- ===================================================================== -->
@@ -670,6 +791,124 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 		<map name="CI">src->ci</map>
 		<map name="HI">src->hi</map>
 		<map name="NEGP">src->negp</map>
+	</encode>
+</bitset>
+
+<!-- ===================================================================== -->
+<!-- 00 fma (usse2-isa.md "fma on hardware", "The fma's high bits")         -->
+<!-- ===================================================================== -->
+
+<bitset name="fma" extends="#instruction">
+	<doc>
+		dst = srca * srcb + addend over a register pair: lane 0 from each
+		operand's first register, lane 1 from its second, into the
+		destination pair's two registers (hardware). The text is
+		fma dst, srca, srcb, addend; the product's negate (h5) is written
+		before srca.
+
+		Hardware: the pair numbers and banks, the modifiers h3-h6 and h18,
+		the write mask h7-8, sela l18 and selb l21, and the addend's vec
+		flag h15. Probable (the compiler only): srca's vec flag h21 and
+		srcb's h12 (both product sources were pair 0 on the hardware),
+		and the destination number's bits l25-27. h13 moves one product
+		source's lane 1; which source is not known, so it prints as h13.
+
+		The bits the page has no meaning for are fields named by their
+		bits (l19_20, h9_11, h14, h16_17, h19_20, h22, h23, h24_26),
+		printed only when they differ from the value every word on the
+		page has: 1 for h23, 0 for the rest.
+	</doc>
+	<display>
+		{NAME} {DST}{WMASK}, {NEGPROD}{BARA}{SRCA}{LANEA}{BARA}, {BARB}{SRCB}{LANEB}{BARB}, {NEGADD}{BARADD}{ADDEND}{LANEADD}{BARADD} [{C00_L19_20} {C00_H9_11} {H13} {C00_H14} {C00_H16_17} {C00_H19_20} {C00_H22} {C00_H23} {C00_H24_26}]
+	</display>
+	<field name="AN" low="0" high="5" type="uint"/>
+	<field name="SBN" low="6" high="11" type="uint"/>
+	<field name="SAN" low="12" high="17" type="uint"/>
+	<field name="SELA" pos="18" type="uint"/>
+	<field name="C00_L19_20" low="19" high="20" type="custom"/>
+	<field name="SELB" pos="21" type="uint"/>
+	<field name="DN" low="22" high="27" type="uint"/>
+	<field name="AB" low="28" high="29" type="uint"/>
+	<field name="SBB" low="30" high="31" type="uint"/>
+	<field name="DB" low="32" high="33" type="uint"/>
+	<field name="SAB" pos="34" type="uint"/>
+	<field name="NEGADD" pos="35" type="#pneg"/>
+	<field name="ABSADD" pos="36" type="uint"/>
+	<field name="NEGPROD" pos="37" type="#pneg"/>
+	<field name="ABSB" pos="38" type="uint"/>
+	<field name="WMASK" low="39" high="40" type="#pmask"/>
+	<field name="C00_H9_11" low="41" high="43" type="custom"/>
+	<field name="VECB" pos="44" type="uint"/>
+	<field name="H13" pos="45" type="bool" display=" h13"/>
+	<field name="C00_H14" pos="46" type="custom"/>
+	<field name="VECADD" pos="47" type="uint"/>
+	<field name="C00_H16_17" low="48" high="49" type="custom"/>
+	<field name="ABSA" pos="50" type="uint"/>
+	<field name="C00_H19_20" low="51" high="52" type="custom"/>
+	<field name="VECA" pos="53" type="uint"/>
+	<field name="C00_H22" pos="54" type="custom"/>
+	<field name="C00_H23" pos="55" type="custom"/>
+	<field name="C00_H24_26" low="56" high="58" type="custom"/>
+	<pattern low="59" high="63">00000</pattern>
+	<derived name="DST" type="#pdst" width="8">
+		<expr>{DN} | ({DB} &lt;&lt; 6)</expr>
+	</derived>
+	<derived name="SRCA" type="#psrc0" width="7">
+		<expr>{SAN} | ({SAB} &lt;&lt; 6)</expr>
+	</derived>
+	<derived name="SRCB" type="#psrc" width="8">
+		<expr>{SBN} | ({SBB} &lt;&lt; 6)</expr>
+	</derived>
+	<derived name="ADDEND" type="#psrc" width="8">
+		<expr>{AN} | ({AB} &lt;&lt; 6)</expr>
+	</derived>
+	<derived name="LANEA" type="#plane">
+		<expr>{SELA} | ({VECA} &lt;&lt; 1)</expr>
+	</derived>
+	<derived name="LANEB" type="#plane">
+		<expr>{SELB} | ({VECB} &lt;&lt; 1)</expr>
+	</derived>
+	<derived name="LANEADD" type="#plane">
+		<expr>{VECADD} &lt;&lt; 1</expr>
+	</derived>
+	<derived name="BARA" type="#pbar">
+		<expr>{ABSA}</expr>
+	</derived>
+	<derived name="BARB" type="#pbar">
+		<expr>{ABSB}</expr>
+	</derived>
+	<derived name="BARADD" type="#pbar">
+		<expr>{ABSADD}</expr>
+	</derived>
+	<encode>
+		<map name="DN">FIELD_GET(SGX2_ISA_PDST_NUM_MASK, SGX2_PDST())</map>
+		<map name="DB">FIELD_GET(SGX2_ISA_PDST_BANK_MASK, SGX2_PDST())</map>
+		<map name="SAN">FIELD_GET(SGX2_ISA_PSRC0_NUM_MASK, SGX2_PSRC0())</map>
+		<map name="SAB">FIELD_GET(SGX2_ISA_PSRC0_BANK_MASK, SGX2_PSRC0())</map>
+		<map name="SBN">FIELD_GET(SGX2_ISA_PSRC_NUM_MASK, SGX2_PSRC(1))</map>
+		<map name="SBB">FIELD_GET(SGX2_ISA_PSRC_BANK_MASK, SGX2_PSRC(1))</map>
+		<map name="AN">FIELD_GET(SGX2_ISA_PSRC_NUM_MASK, SGX2_PSRC(2))</map>
+		<map name="AB">FIELD_GET(SGX2_ISA_PSRC_BANK_MASK, SGX2_PSRC(2))</map>
+		<map name="SELA">sgx2_isa_lane_sel(&amp;src->src[0])</map>
+		<map name="VECA">sgx2_isa_lane_vec(&amp;src->src[0])</map>
+		<map name="SELB">sgx2_isa_lane_sel(&amp;src->src[1])</map>
+		<map name="VECB">sgx2_isa_lane_vec(&amp;src->src[1])</map>
+		<map name="VECADD">sgx2_isa_lane_vec(&amp;src->src[2])</map>
+		<map name="NEGPROD">src->src[0].neg</map>
+		<map name="ABSA">src->src[0].abs</map>
+		<map name="ABSB">src->src[1].abs</map>
+		<map name="NEGADD">src->src[2].neg</map>
+		<map name="ABSADD">src->src[2].abs</map>
+		<map name="WMASK">src->wmask</map>
+		<map name="H13">src->h13</map>
+		<map name="C00_L19_20">SGX2_UNNAMED(C00_L19_20)</map>
+		<map name="C00_H9_11">SGX2_UNNAMED(C00_H9_11)</map>
+		<map name="C00_H14">SGX2_UNNAMED(C00_H14)</map>
+		<map name="C00_H16_17">SGX2_UNNAMED(C00_H16_17)</map>
+		<map name="C00_H19_20">SGX2_UNNAMED(C00_H19_20)</map>
+		<map name="C00_H22">SGX2_UNNAMED(C00_H22)</map>
+		<map name="C00_H23">SGX2_UNNAMED(C00_H23)</map>
+		<map name="C00_H24_26">SGX2_UNNAMED(C00_H24_26)</map>
 	</encode>
 </bitset>
 
@@ -1432,10 +1671,6 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 	</encode>
 </bitset>
 
-<bitset name="unknown.c00" extends="#unknown" displayname="unknown">
-	<pattern low="59" high="63">00000</pattern>
-	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 0</expr></derived>
-</bitset>
 <bitset name="unknown.c01" extends="#unknown" displayname="unknown">
 	<pattern low="59" high="63">00001</pattern>
 	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 134217728</expr></derived>

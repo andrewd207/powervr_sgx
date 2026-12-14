@@ -152,7 +152,9 @@ below.
 testmask (0x09, 0x0f), the bitwise classes (0x0a-0x0d), ima16, imae and
 ima32 (0x14, 0x15, 0x1a), ld and st (0x1d, 0x1e), and the special class's
 nop, br, ba, lapc, wdf, emit, smlsi and limm (0x1f), and the single word
-`00000000 fa440700`. It goes through the same
+`00000000 fa440700`; and of the float classes, fma (0x00), as
+[sgx2-float-classes.md](../../../../docs/porting/sgx2-float-classes.md)
+plans them. It goes through the same
 generators as `sgx.xml` (`sgx_isa_enums.py` with `--prefix sgx2_isa`) and
 shares no bitsets with it. Its glue is `sgx2_isa.h` (`struct
 sgx2_isa_instr`, `sgx2_isa_encode()`, `sgx2_disasm_one()`,
@@ -184,6 +186,9 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
 - `fa440700` is the word `00000000 fa440700`, spelled as its high word
   because what it does is unknown (an event task needs it between `emit`
   and `nop [end]` for the emitted task to start); it has no fields;
+- `fma dst, srca, srcb, addend` (class 0x00) is dst = srca * srcb + addend
+  over a **register pair**: lane 0 from each operand's first register, lane 1
+  from its second (see "Register pairs" below);
 - a word of a class `sgx2.xml` doesn't describe is `unknown <lo>, <hi>`, the
   raw words in hex; `unknown` assembles such a word back, and is refused for a
   class that has forms.
@@ -191,10 +196,63 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
 The assembler refuses a number too wide for its field before encoding (the
 generated encoder asserts on one).
 
+### Register pairs (the float classes)
+
+The float classes' operand fields are 6-bit pair numbers: pair n is the
+registers 2n and 2n+1. The operand hierarchies `#pdst`, `#psrc` and
+`#psrc0` (fma's srca, whose bank is one bit) take `NUM | BANK << 6`; the
+bank codes are 0 r, 1 o, 2 pa (srca: 0 r, 1 pa), and code 3, whose meaning
+is unknown, prints as `b3_<n>`. The text names the pair's first register,
+so `r10` is pair 5, and the assembler refuses an odd register as it does
+for `ldr`. It names what the word encodes: under a register window "bank r,
+pair 5" may be where pa0 is (usse2-isa.md, "Ops on hardware"), and the text
+still says `r10`.
+
+- **A source** is a vector, `r10` (both lanes), or a broadcast of one of its
+  registers, `r10.x` or `r10.y`: the vec flag clear, and the suffix the
+  lane-select bit. `r10.vy` is a vector with its lane-select bit set: on
+  the hardware, fma's srca then reads the pair's lane 1 in lane 0 and zero
+  in lane 1, and srcb lane 1 in both. fma's addend has no lane-select bit,
+  so it is `r10` or `r10.x`.
+- **The destination** is `r10`, or `r10.x` / `r10.y` when the write mask
+  (fma's h7-8) writes one lane only, and `r10._` when it writes nothing.
+  The mask is `struct sgx2_isa_instr`'s `wmask`; the assembler sets it from
+  the suffix.
+- **Modifiers** are `-x`, `|x|` and `-|x|`. fma's product negate (h5) is
+  written on srca; srcb has none, and `-` on it is refused.
+- **Bits with no known meaning** are fields named by their bits, `h9_11=n`
+  or `h14=n`, printed only when they differ from their **usual value**, the
+  value every word usse2-isa.md quotes has. The encoder writes the usual
+  value when the text leaves the field out (`struct sgx2_isa_instr`'s
+  `unnamed[]` holds each as its value XOR the usual one, so a zeroed struct
+  encodes the usual word). They are never pattern bits: a word with an
+  unusual value decodes and assembles back.
+
+fma's fields, and where they stand on usse2-isa.md ("fma on hardware",
+"The fma's high bits", "Ops on hardware"):
+
+| field | bits | text | status |
+|---|---|---|---|
+| addend, srcb, srca pair numbers | l0-5, l6-11, l12-17 | the operands | hardware |
+| sela, selb | l18, l21 | srca's / srcb's lane select | hardware |
+| destination pair | l22-27 | | hardware l22-24; l25-27 probable |
+| banks | l28-29 addend, l30-31 srcb, h0-1 dst, h2 srca | `r`, `o`, `pa` | hardware |
+| negadd, absadd, negprod, absb, absa | h3, h4, h5, h6, h18 | `-` and `\|x\|` | hardware |
+| write mask | h7-8 | the destination's suffix | hardware |
+| vec flags | h21 srca, h12 srcb, h15 addend | no suffix (vector) or `.x` / `.y` | hardware for h15; **probable** for h21 and h12 (both product sources were pair 0 on the hardware) |
+| h13 | h13 | `h13` | moves one product source's lane 1; which is not known |
+| unnamed | l19-20, h9-11, h14, h16-17, h19-20, h22, h23, h24-26 | `l19_20=n` ... | usual 0, h23 1 |
+
+fma has no predicate, skipinv or nosched in the text: no bit of its word is
+known to be one.
+
 Tests: `tests/sgx2_isa_test.c` and `tests/sgx2_tools_test.py` over
 `tests/sgx2/usse2.txt` (kept apart from the SGX545 lists): every word
 usse2-isa.md quotes for these classes, with the page's own text where it
-gives one, and the other fields of each form. `tools/isa/blind2.py` runs the
+gives one, and the other fields of each form. A word the page ran on the
+GPU carries `; hw:` and the result; a word built from the page's field
+descriptions rather than quoted carries `; constructed:`. A quoted word of
+a class with forms must not decode as `unknown`. `tools/isa/blind2.py` runs the
 same round trip over a file of `<lo> <hi>` words and lists every word that
 doesn't come back.
 

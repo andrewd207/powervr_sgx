@@ -316,6 +316,19 @@ fmax h27-31=0x01 l12-14=0x6 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
 # to RND changes nothing, so no fourth rounding mode reaches the word. trunc is
 # not an op: it expands to ABS, FLR, SGN, MUL and SUB, with SGN in class 0x07,
 # and mod reaches sub-op 2 only as the FLR inside its own expansion.
+#
+# Follow-up the same day (usse2/lab/round/frc): what fract's different word is.
+# It is operands, not a mode. The ten bits that differ (l8-11, l18, l30, h2,
+# h17, h18, h21) all land in fields the hardware settled for the class 0x00 fma
+# -- srcb's number, sela, srcb's bank, srca's bank, absa, and the two the fma
+# runs never varied (h17, h21). Sub-op l12-14, dst l22-27, dst bank h0-1,
+# addend bank l28-29 and every modifier are equal in the two words, and negadd
+# h3 and negprod h5 are clear in both, so no x - floor(x) is folded inside one
+# word. Feeding the op from a temporary instead of an attribute, and swapping
+# the input and the multiply's operand across eight shaders, moved no bit. The
+# form stays one because there is still no bit to split on: h17 and h21 have no
+# name yet, and the hardware probe for them
+# (usse2/lab/round/probe/round.txt) has not been run.
 ffract h27-31=0x01 l12-14=0x2 mulmod:h2:p negadd:h3:c negprod:h5:c absprod:h6:c
 # dFdx: sub-op 3, and dFdy: sub-op 4. The page's op map put the derivatives at
 # l13 and l14 one bit each; the census does not: every one of the 31 words the

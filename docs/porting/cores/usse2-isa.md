@@ -905,6 +905,115 @@ bit inside sub-op 2 and find none. `tab.sh`/`tab.awk` print a shader's main-prog
 words by class and sub-op; `sectab.sh`/`sec.awk` do the same for a fragment shader's
 secondary program, where the fragment stage's float work lands.
 
+#### The rounding op's operands: fract is not a mode of it (C 2026-12-14)
+
+The question left above open was whether `fract`'s different word means a separate
+mode bit inside sub-op 2, or the floor op fed different operands. **It is operands.**
+Three readings agree, and none of them leaves a bit unexplained that could be a mode.
+
+**The rewrite is the decisive one, and it was read again here.** `-u 13:17`
+(`FRC` to `RND`) in the multiply frame turns `fract`'s word into `floor`'s and
+`ceil`'s byte for byte (`4f00203c 08824f80`), with the program's length unchanged at
+five words and the neighbouring words' positions unaltered. A mode bit cannot do
+that: rewriting the opcode the compiler *asked for* cannot reach a bit the hardware
+word uses to pick a mode, unless the compiler's choice is what fills those bits.
+`-u 14:13` (`FLR` to `FRC`) goes the other way and gives `floor` the `fract` word
+(`0f042f3c 08a44f84`), and `-u 18:13` (`CEIL` to `FRC`) does the same to `ceil`. So
+the word follows the UniFlex op's *identity* through the operands libusc picks for
+it, not through a selector the op carries. Two more rewrites land on the same word
+without going via `RND`: `-u 13:18` and `-u 13:16` both give `fract`'s shader
+`floor`'s word, so it is not `RND` alone that collapses them.
+
+**The differing bits are operand and bank bits under the hardware's class-0x00
+table.** Read against the field table the hardware settled for fma
+("fma on hardware", above), the two words differ in ten bits and every one has a
+name there:
+
+| bit | floor | fract | the fma field it lands in |
+|---|---|---|---|
+| l8-l11 | 0 | 1 | srcb's number, l6-11 |
+| l18 | 0 | 1 | sela, srca's lane select |
+| l30 | 1 | 0 | srcb's bank, l30-31 |
+| h2 | 0 | 1 | srca's bank |
+| h17 | 1 | 0 | not decoded (h7-17 was held at the compiler's value throughout the fma runs) |
+| h18 | 0 | 1 | absa, srca's absolute value |
+| h21 | 0 | 1 | not decoded |
+
+Sub-op l12-14 = 2, dst pair l22-27 = 60, dst bank h0-1 = 0, addend bank l28-29 = 0,
+and every modifier (h3, h4, h5, h6) are **equal** in the two words. `addend` l0-5 =
+60 is equal too, so nothing about the input's own slot changes.
+
+**The input is named once, and named the same.** Two experiments were run to test
+the "x - floor(x) folded into one word" reading, which would need the input named
+twice with a negate. Neither happened:
+
+- Feeding the op from a temporary computed just before rather than an attribute
+  (`vec4 w = vec4(aK * 2.0); gl_Position = vec4(floor(w) * a1);`, K = 0..3, and the
+  same with `fract`) moved no bit of the rounding word. The word is
+  `4f00203c 08824f80` for `floor` and `0f042f3c 08a44f84` for `fract` in all four,
+  identical to the attribute form.
+- `fract(a0)` against `fract(a1)`, `fract(a2)`, `fract(a3)`, and the multiply's
+  operand against `a1`, `a2`, `a3`: **all eight shaders give byte-identical
+  rounding words**, `floor` always `4f00203c 08824f80` and `fract` always
+  `0f042f3c 08a44f84`. No second field tracks the input.
+
+And the negate reading fails on the modifiers directly: `negadd` h3 and `negprod` h5
+are **clear in both words**, so no addend is being subtracted inside the word.
+
+So the folded reading is out, and with it the separate-mode reading: sub-op 2 is one
+operation whose word the compiler fills from the operands it chose, and `fract` is
+that same operation with a different operand set. **probable**, not confirmed -- the
+table above is the class-0x00 field table applied to class 0x01, and the hardware
+probe written for it (`usse2/lab/round/probe/round.txt`) has not been run.
+
+What is still open is the pair of bits h17 and h21, which the fma runs never varied
+and so have no name. They move with everything else, so they are as likely to be
+part of the operand block as a mode; nothing here separates them. The probe is the
+check, and it is written to be run, not run.
+
+**Probe** (`usse2/lab/round/probe/round.txt`, nine instructions, not run). Both
+words with the operand and bank fields rewritten so the input is read from r0
+(pair 0) and the result written to o0 (dst bank 1), the sub-op left alone, two nops
+between each ALU word and the next because a read straight after one returns its
+lane-1 value. x = 2.75 = `0x40300000`. Expected floor `0x40000000` (2.0) and fract
+`0x3f400000` (0.75). Which field rewrites are certain and which are guesses is
+written into the file's own comments: the destination bank and the two operand
+pair numbers follow the hardware's confirmed fields; `l12-17` is **not** rewritten
+because l12-14 is the sub-op and clearing the whole field would zero it.
+
+Manifests and shaders (compiler workspace `usse2/lab/round/frc/`): `hwfields.sh`
+prints the field-by-field reading above; `probe.sh`/`probe2.sh` build the probe's
+words; `g1.glsl`/`h1.glsl`/`h2.glsl` are the operand-tracking shaders;
+`srcsweep.sh`/`srcsweep2.sh`/`ssweep.sh` sweep the op's source number and bank with
+`-s`; `m1.txt` to `m6.txt` are the fieldmap runs.
+
+The fieldmap over the two functions, `m2.txt` (word 2 of `g0`/`g1`/`g2`/`g3`: the
+op fed from a temporary computed just before, the multiply's operand `a1` in one
+pair and `a2` in the other, so the only thing that varies is the function), prints
+every differing bit as following the label and no field:
+
+    op: 4 variants, 2 distinct values, class 0x01
+      l8   op[0]
+      l9   op[0]
+      l10  op[0]
+      l11  op[0]
+      l18  op[0]
+      l30  ~op[0]
+      h2   op[0]
+      h17  ~op[0]
+      h18  op[0]
+      h21  op[0]
+    fields:
+    note: fewer than 4 distinct values; call the fields probable
+
+No `warn:`. It is the same ten bits as the table, and it names no field: a
+two-variant run cannot, and the tool says so. Over the opcode rewrite instead,
+`m6.txt` (the `fract` shader compiled six times, the opcode rewritten to 13, 14,
+15, 16, 17 and 18) prints all ten as confounders and no field either, because six
+distinct values over ten bits is more bits moving than the label has. Neither run
+adds a confirmed field; the reading above comes from the field table and the
+rewrites, not from a fieldmap fit.
+
 **Is the order kept?** No. USSE1's order runs fmad (0x00), scalar (0x01), dot (0x02),
 min/max (0x03), derivative (0x04), move (0x05), efo (0x07), pack (0x08) -- one class per
 kind of work. USSE2 keeps only the endpoints: fma and add/mul still sit at 0x00 and 0x01,

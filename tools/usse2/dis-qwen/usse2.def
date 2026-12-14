@@ -105,6 +105,14 @@ pred pdst 1 p1
 pred pdst 2 p2
 pred pdst 3 p3
 
+# h25-26 is the lowp classes' predicate: the short form of docs/ISA.md,
+# "Fields shared by hw 10-19 and 1a" -- none, p0, p1 and !p0; the other
+# codes are rejected by the assembler.
+pred short 0 -
+pred short 1 p0
+pred short 2 p1
+pred short 3 !p0
+
 # --------------------------------------------------------------------------
 # 0x1f, the special class: nop, limm, the branches, wdf, smlsi.
 #
@@ -537,41 +545,67 @@ fop03 h27-31=0x03
 #
 # The operand slots are the SGX545's generic ones, but with the C10 enable on
 # (setfc's second argument, on at program start) every number is 6 bits and
-# bit 6 of the slot is the per-operand format flag (C10 vs U8). Only sopwm
-# below splits that out; the other classes leave the operands raw, because
-# their select fields (c1, c2, a1, a2) and the dot coissue are not yet split
-# into register slots, and a wrong number prints worse than a raw run.
+# bit 6 of the slot is the per-operand format flag (C10 vs U8). Every form
+# below splits the slot that way: dst l21-26 + format l27, src0 l14-19 +
+# format l20, src1 l7-12 + format l13, src2 l0-5 + format l6. The split
+# assumes the enable is on and reads a 7-bit c/g or immediate number as a
+# 6-bit number plus a format flag.
+#
+# The select fields print the SGX545's derived value: a field written over
+# two ranges takes its low bits from the first, so c1:h6-8,h24 is
+# C1SEL | C1C<<3, one of the select enums, and one prints 8 (zero with the
+# complement bit set). Status: the SGX545 tables place every field and the
+# page's usse1-fit verdict backs them, so the table fields are probable;
+# arev, sat, f4, f6 and the sop3x pair print guessed, because the page
+# itself says unconfirmed or guess; sopwm's cop and aop stay confirmed,
+# settled by a four-variant fieldmap.
+#
+# l14 and l18-20 of the no-coissue dot print raw: the SGX545 bitsets fix
+# them to zero, but ISA.md's dot table names neither, and no corpus word
+# sets them. ISA.md does declare sopwm's h2 and l14-20 unused, so sopwm
+# fixes them in its pattern.
 # --------------------------------------------------------------------------
 
-# sop2 (0x10): the lowp select/move and the masked output write. cop (l18-19)
-# and aop (l16-17) are the SGX545's (0 add, 1 sub, 2 min, 3 max); the c1/c2
-# and a1/a2 selects and the operands are left raw.
-sop2 h27-31=0x10 cop:l18-19:p aop:l16-17:p
+# sop2 (0x10): the lowp select/move and the masked output write. Operands
+# are dst, src1 and src2 -- there is no src0, l14-20 hold the alpha
+# controls. cop (l18-19) and aop (l16-17) are 0 add, 1 sub, 2 min, 3 max;
+# rpt is h12-14 as rpt - 1, for sop2 does repeat.
+sop2 h27-31=0x10 dst:reg:bank=h0-1+h19,num=l21-26,table=dst:p dstfmt:l27:p src1:reg:bank=l30-31+h17,num=l7-12,table=src:p src1fmt:l13:p src2:reg:bank=l28-29+h16,num=l0-5,table=src:p src2fmt:l6:p c1:h6-8,h24:p c2:h3-5,h15:p cop:l18-19:p cs1c:l20:p a1:h20-21,h11:p a2:h9-10,h2:p aop:l16-17:p as1c:l15:p aneg:l14:p rpt:h12-14:p end:h18:p nosched:h22:p skipinv:h23:p pred:h25-26:pred:short:p
 
 # sop3 family (0x11): h21 picks the color op, h10 the coissued alpha op.
 # sop3 (h21=0, h10=0), sop3l (h21=0, h10=1), lrp1 (h21=1, h10=0), sop3x
 # (h21=1, h10=1). The corpus carries sop3, sop3l and lrp1; no word is sop3x.
-# The operands (dst, src0, src1, src2) and the selects are left raw.
-sop3 h27-31=0x11 h21=0 h10=0
-sop3l h27-31=0x11 h21=0 h10=1
-lrp1 h27-31=0x11 h21=1 h10=0
-sop3x h27-31=0x11 h21=1 h10=1
+# All four take dst, src0 (r/pa), src1 and src2, the c1/c2 selects and the
+# shared flags; none repeats, so h12-14 are alpha fields here. arev prints
+# guessed: the page says its meaning is unconfirmed. sop3x's pair prints
+# guessed too -- the page says its name and meaning are guess.
+sop3 h27-31=0x11 h21=0 h10=0 dst:reg:bank=h0-1+h19,num=l21-26,table=dst:p dstfmt:l27:p src0:reg:bank=h2,num=l14-19,table=src0:p src0fmt:l20:p src1:reg:bank=l30-31+h17,num=l7-12,table=src:p src1fmt:l13:p src2:reg:bank=l28-29+h16,num=l0-5,table=src:p src2fmt:l6:p c1:h6-8,h24:p c2:h3-5,h15:p cop:h20:p aop:h9:p arev:h11:g a:h12-13,h14:p end:h18:p nosched:h22:p skipinv:h23:p pred:h25-26:pred:short:p
+sop3l h27-31=0x11 h21=0 h10=1 dst:reg:bank=h0-1+h19,num=l21-26,table=dst:p dstfmt:l27:p src0:reg:bank=h2,num=l14-19,table=src0:p src0fmt:l20:p src1:reg:bank=l30-31+h17,num=l7-12,table=src:p src1fmt:l13:p src2:reg:bank=l28-29+h16,num=l0-5,table=src:p src2fmt:l6:p c1:h6-8,h24:p c2:h3-5,h15:p cop:h20:p a1:h13,h9:p a2:h12,h14:p cneg:h11:p end:h18:p nosched:h22:p skipinv:h23:p pred:h25-26:pred:short:p
+lrp1 h27-31=0x11 h21=1 h10=0 dst:reg:bank=h0-1+h19,num=l21-26,table=dst:p dstfmt:l27:p src0:reg:bank=h2,num=l14-19,table=src0:p src0fmt:l20:p src1:reg:bank=l30-31+h17,num=l7-12,table=src:p src1fmt:l13:p src2:reg:bank=l28-29+h16,num=l0-5,table=src:p src2fmt:l6:p c1:h6-8,h24:p c2:h3-5,h15:p aop:h9:p cs:h11:p l2:h12,h14:p l1:h13,h20:p end:h18:p nosched:h22:p skipinv:h23:p pred:h25-26:pred:short:p
+sop3x h27-31=0x11 h21=1 h10=1 dst:reg:bank=h0-1+h19,num=l21-26,table=dst:p dstfmt:l27:p src0:reg:bank=h2,num=l14-19,table=src0:p src0fmt:l20:p src1:reg:bank=l30-31+h17,num=l7-12,table=src:p src1fmt:l13:p src2:reg:bank=l28-29+h16,num=l0-5,table=src:p src2fmt:l6:p c1:h6-8,h24:p c2:h3-5,h15:p a1:h13,h9:p a2:h12,h14:p p:h11,h20:g end:h18:p nosched:h22:p skipinv:h23:p pred:h25-26:pred:short:p
 
 # sopwm (0x12): lowp add/sub/mul/div/min/max/sat/neg. cop (h20-21) and aop
 # (h9-10) are confirmed by a four-variant fieldmap (add/sub/min/max, no warn,
-# sole fit); the write mask (h11-14, rotated) and the c1/c2 selects are left
-# raw. The operands are the SGX545's with the C10 split: dst l21-26 + format
-# l27 + bank h0-1/h19, src1 l7-12 + format l13 + bank l30-31/h17, src2 l0-5 +
-# format l6 + bank l28-29/h16.
-sopwm h27-31=0x12 dst:reg:bank=h0-1+h19,num=l21-26,table=dst:p src1:reg:bank=l30-31+h17,num=l7-12,table=src:p src2:reg:bank=l28-29+h16,num=l0-5,table=src:p dstfmt:l27:p src1fmt:l13:p src2fmt:l6:p cop:h20-21:c aop:h9-10:c
+# sole fit). The mask stores x y z w rotated -- bits 0-3 of the SGX545 mask
+# value live in h12, h13, h14, h11, so mask:h12-14,h11 prints that value and
+# 15 is the default. ISA.md says h2 and l14-20 are unused, so the form fixes
+# them to zero. There is no repeat.
+sopwm h27-31=0x12 h2=0 l14-20=0 dst:reg:bank=h0-1+h19,num=l21-26,table=dst:p dstfmt:l27:p src1:reg:bank=l30-31+h17,num=l7-12,table=src:p src1fmt:l13:p src2:reg:bank=l28-29+h16,num=l0-5,table=src:p src2fmt:l6:p c1:h6-8,h24:p c2:h3-5,h15:p mask:h12-14,h11:p cop:h20-21:c aop:h9-10:c end:h18:p nosched:h22:p skipinv:h23:p pred:h25-26:pred:short:p
 
 # dot3 / dot4 (0x18): the lowp dot product. h24 picks the 4-vector case
-# (dot4); probable from the dp3_l/dp4_l pair. The operands and the coissue
-# (h5, src0) are left raw. This is the C10 dot, not the float fdp of 0x03.
-dot3 h27-31=0x18 h24=0
-dot4 h27-31=0x18 h24=1
+# (dot4); probable from the dp3_l/dp4_l pair. h5=0 is the no-coissue form:
+# l15 is s1ac, l16-17 the alpha scale, and there is no src0 -- l14 and
+# l18-20 print raw (see the section header). An h5=1 word is a dot3s/dot4s
+# in the SGX545 tables, with src0 in l14-20 and no coissue complement on a1;
+# no corpus word uses it, so no form is defined for it here. f4 and f6 print
+# guessed: the page says their meanings are unknown. This is the C10 dot,
+# not the float fdp of 0x03.
+dot3 h27-31=0x18 h24=0 h5=0 dst:reg:bank=h0-1+h19,num=l21-26,table=dst:p dstfmt:l27:p src1:reg:bank=l30-31+h17,num=l7-12,table=src:p src1fmt:l13:p src2:reg:bank=l28-29+h16,num=l0-5,table=src:p src2fmt:l6:p a1:h20-21,h2:p a2:h9-10,h3:p cs:h7-8:p s1c:h11:p s2c:h15:p f4:h4:g f6:h6:g rpt:h12-14:p s1ac:l15:p as:l16-17:p end:h18:p nosched:h22:p skipinv:h23:p pred:h25-26:pred:short:p
+dot4 h27-31=0x18 h24=1 h5=0 dst:reg:bank=h0-1+h19,num=l21-26,table=dst:p dstfmt:l27:p src1:reg:bank=l30-31+h17,num=l7-12,table=src:p src1fmt:l13:p src2:reg:bank=l28-29+h16,num=l0-5,table=src:p src2fmt:l6:p a1:h20-21,h2:p a2:h9-10,h3:p cs:h7-8:p s1c:h11:p s2c:h15:p f4:h4:g f6:h6:g rpt:h12-14:p s1ac:l15:p as:l16-17:p end:h18:p nosched:h22:p skipinv:h23:p pred:h25-26:pred:short:p
 
-# fpma (0x19): the lowp multiply-add (mad, and a blend's second half). The
-# control fields (c0/c1/c2/a0/a1/a2) are constant across the corpus; sat (h11)
-# is printed. The operands (dst, src0 with its negate h3, src1, src2) are raw.
-fpma h27-31=0x19 sat:h11:p
+# fpma (0x19): the lowp multiply-add (mad, and a blend's second half), the
+# SGX545's ima8 layout. dst = c0 * c1 + c2 per channel and alpha = a0 * s1a
+# + s2a; src0 is r/pa and h3 negates it. The control fields are constant
+# across the corpus but printed, not fixed. sat prints guessed: the page
+# says the name is a guess.
+fpma h27-31=0x19 dst:reg:bank=h0-1+h19,num=l21-26,table=dst:p dstfmt:l27:p src0:reg:bank=h2,num=l14-19,table=src0:p src0fmt:l20:p src1:reg:bank=l30-31+h17,num=l7-12,table=src:p src1fmt:l13:p src2:reg:bank=l28-29+h16,num=l0-5,table=src:p src2fmt:l6:p c0:h20-21,h10:p c1:h5,h24:p c2:h4,h15:p a0:h9,h6:p a1c:h7:p a2c:h8:p s0neg:h3:p sat:h11:g rpt:h12-14:p end:h18:p nosched:h22:p skipinv:h23:p pred:h25-26:pred:short:p

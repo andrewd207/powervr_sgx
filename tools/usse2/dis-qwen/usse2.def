@@ -1,15 +1,30 @@
-# USSE2 instruction forms, filled from docs/porting/cores/usse2-isa.md only.
+# USSE2 instruction forms, filled from docs/porting/cores/usse2-isa.md and
+# docs/ISA.md only.
 #
 # One line per form:
 #
-#   MNEMONIC  fixed-bit pattern  argname:bits[:status] ...
+#   MNEMONIC  fixed-bit pattern  argname:kind[:status] ...
 #
 # The fixed pattern picks the form out of the class: 'name=value' on bit
 # ranges ('h27-31=0x1f h18=1'), or '-' when the form fixes nothing beyond its
-# place in this file. Each argument is 'name:bits[:status]', the bits 'l0-6'
-# or 'h3', several ranges concatenating into one value ('l28,l30'). Lines are
-# tried in this order and the first whose fixed bits all match wins, so a
-# narrow form goes before a broad one.
+# place in this file. Lines are tried in this order and the first whose fixed
+# bits all match wins, so a narrow form goes before a broad one.
+#
+# An argument says how it prints. Its bits are 'l0-6' or 'h3', several ranges
+# concatenating into one value:
+#
+#   name:bits[:status]                       plain, prints name=value
+#   name:bits:imm[:status]                   an immediate, prints #value
+#   name:bits:imm-s[:status]                 a signed immediate
+#   name:bits:addr[:status]                  a relative branch target, prints
+#                                            its offset and the instruction it
+#                                            lands on
+#   name:bits:pred[:status][:TABLE]          a predicate, named from a table
+#   name:reg:bank=BANKS,num=NUMS[,table=T][:status]
+#                                            a register: its bank and number
+#
+# Inside a register's bank= or num= the ranges are '+'-joined ('h2+h18'),
+# because the keys around them are comma-separated.
 #
 # The status is the ISA page's own standing for the field:
 #
@@ -21,6 +36,74 @@
 #
 # Nothing here is hardware except the forms marked c, which the page's stage 4
 # and instrument runs settled.
+
+# --------------------------------------------------------------------------
+# Bank tables.
+#
+# A register's bank is a two-bit code and, in most slots, an extension bit.
+# docs/ISA.md's "Operand slots and bank codes" gives the three encodings; the
+# value here is the code with the extension above it, so dst reads code + 4*ext
+# and src0 reads code + 2*ext.
+#
+# A slot whose class gives it a one-bit bank -- the destination of ld and st --
+# is r = 0, pa = 1.
+# --------------------------------------------------------------------------
+
+# dst: code h0-1, extension h19.
+bank dst 0 r
+bank dst 1 o
+bank dst 2 pa
+bank dst 3 idx
+bank dst 4 sa
+bank dst 5 g
+bank dst 6 idx
+bank dst 7 i
+
+# src1 and src2: code l30-31 and l28-29, extensions h17 and h16. Code 1 with
+# the extension is the c/g bank; code 2 with it is an immediate, and the page
+# writes that bank as '#', so its number prints as #0, #16 and so on.
+bank src 0 r
+bank src 1 o
+bank src 2 pa
+bank src 3 sa
+bank src 4 idx
+bank src 5 cg
+bank src 6 #
+bank src 7 i
+
+# src0: code h2, extension h18. o and sa need that extension, which only some
+# classes have.
+bank src0 0 r
+bank src0 1 pa
+bank src0 2 o
+bank src0 3 sa
+
+# The one-bit bank of ld's and st's destination.
+bank onebit 0 r
+bank onebit 1 pa
+
+# --------------------------------------------------------------------------
+# Predicate tables.
+#
+# h24-26 is the predicate of the ALU classes; docs/ISA.md settles 0-6 on the
+# hardware and calls the pn name a guess. A '-' entry prints nothing, which is
+# what an unconditional branch wants.
+# --------------------------------------------------------------------------
+
+pred default 0 -
+pred default 1 p0
+pred default 2 p1
+pred default 3 p2
+pred default 4 p3
+pred default 5 !p0
+pred default 6 !p1
+pred default 7 pn
+
+# h2-3 is the test classes' predicate destination: p0 to p3.
+pred pdst 0 p0
+pred pdst 1 p1
+pred pdst 2 p2
+pred pdst 3 p3
 
 # --------------------------------------------------------------------------
 # 0x1f, the special class: nop, limm, the branches, wdf, smlsi.
@@ -40,14 +123,14 @@ nop h27-31=0x1f h20-22=0 h6-8=5 end:h18:c nosched:h11:p
 # relative to the branch itself -- settled on the hardware, which also settled
 # that it sign-extends from bit 19. h24-26 is the predicate (0 always, 1 p0,
 # 5 !p0 in the corpus), h9 links, h23 is syncend.
-br h27-31=0x1f h20-22=0 h6-8=1 target:l0-19:c pred:h24-26:p link:h9:p syncend:h23:p
+br h27-31=0x1f h20-22=0 h6-8=1 target:l0-19:addr:c pred:h24-26:pred:p link:h9:p syncend:h23:p
 
 # ba: flow-control group, op 0. The hardware run landed 'ba #5' on instruction
 # 5, so the target field is l0-19 as for br; whether n counts from the
 # USE_CODE_BASE window or from the program start is still open. The page's
 # branch section leaves ba's own predicate, link and syncend undescribed, so
 # those are guessed from the group's layout.
-ba h27-31=0x1f h20-22=0 h6-8=0 target:l0-19:c pred:h24-26:g link:h9:g syncend:h23:g
+ba h27-31=0x1f h20-22=0 h6-8=0 target:l0-19:addr:c pred:h24-26:pred:g link:h9:g syncend:h23:g
 
 # lapc: flow-control group, op 2. The page gives no lapc fields beyond the op,
 # so everything else stays raw.
@@ -65,37 +148,37 @@ smlsi h27-31=0x1f h20-22=1 h24-26=2 swiz:h1:p nosched:h18:p
 # three ranges, each bit position backed by a corpus word (the temporary
 # array's stride); bits 27-29 and 31 were settled by the hardware run that
 # stored 0xf8000001 and 0xb8000005.
-limm h27-31=0x1f h20-22=2 h24-26=4 dst:l21-27:p dstbank:h0-1:p dstext:h19:p imm:l0-20,h4-8,h12-17:p skipinv:h23:p
+limm h27-31=0x1f h20-22=2 h24-26=4 dst:reg:bank=h0-1+h19,num=l21-27,table=dst:p imm:l0-20,h4-8,h12-17:imm:p skipinv:h23:p
 
 # --------------------------------------------------------------------------
 # 0x0a-0x0d, the bitwise classes: and/or, xor, shl/rol, shr/asr.
 #
-# The slots are the SGX545's: dst l21-27 with bank h0-1 (r=0, o=1, pa=2),
-# src1 l7-13 with bank l30-31 (sa=3), src2 l0-6 with bank l28-29. src2 bank 2
-# with h16 set is the compiler's '#0' immediate. h12-15 is a repeat count,
-# components - 1, without h21 -- one of the four places USSE2 departs from
-# USSE1.
+# The slots are the SGX545's: dst l21-27 with bank h0-1 and extension h19,
+# src1 l7-13 with bank l30-31 and extension h17, src2 l0-6 with bank l28-29
+# and extension h16. src2 bank 2 with the extension set is the compiler's
+# '#0' immediate. h12-15 is a repeat count, components - 1, without h21 -- one
+# of the four places USSE2 departs from USSE1.
 # --------------------------------------------------------------------------
 
 # and / or: class 0x0a, h3 picks and (0) from or (1).
-and h27-31=0x0a h3=0 dst:l21-27:p dstbank:h0-1:p src1:l7-13:p src1bank:l30-31:p src2:l0-6:p src2bank:l28-29:p src2ext:h16:p inv:h11:p rpt:h12-15:p
-or h27-31=0x0a h3=1 dst:l21-27:p dstbank:h0-1:p src1:l7-13:p src1bank:l30-31:p src2:l0-6:p src2bank:l28-29:p src2ext:h16:p inv:h11:p rpt:h12-15:p
+and h27-31=0x0a h3=0 dst:reg:bank=h0-1+h19,num=l21-27,table=dst:p src1:reg:bank=l30-31+h17,num=l7-13,table=src:p src2:reg:bank=l28-29+h16,num=l0-6,table=src:p inv:h11:p rpt:h12-15:p
+or h27-31=0x0a h3=1 dst:reg:bank=h0-1+h19,num=l21-27,table=dst:p src1:reg:bank=l30-31+h17,num=l7-13,table=src:p src2:reg:bank=l28-29+h16,num=l0-6,table=src:p inv:h11:p rpt:h12-15:p
 
 # xor: class 0x0b. 'not' is this with h11 and src2 #0.
-xor h27-31=0x0b dst:l21-27:p dstbank:h0-1:p src1:l7-13:p src1bank:l30-31:p src2:l0-6:p src2bank:l28-29:p src2ext:h16:p inv:h11:p rpt:h12-15:p
+xor h27-31=0x0b dst:reg:bank=h0-1+h19,num=l21-27,table=dst:p src1:reg:bank=l30-31+h17,num=l7-13,table=src:p src2:reg:bank=l28-29+h16,num=l0-6,table=src:p inv:h11:p rpt:h12-15:p
 
 # shl / rol: class 0x0c, h3 picks shl (0) from rol (1). For the shifts src1 is
 # the value and src2 the count. rol was never asked for, so it is the SGX545's.
-shl h27-31=0x0c h3=0 dst:l21-27:p dstbank:h0-1:p src1:l7-13:p src1bank:l30-31:p src2:l0-6:p src2bank:l28-29:p src2ext:h16:p inv:h11:p rpt:h12-15:p
-rol h27-31=0x0c h3=1 dst:l21-27:p dstbank:h0-1:p src1:l7-13:p src1bank:l30-31:p src2:l0-6:p src2bank:l28-29:p src2ext:h16:p inv:h11:p rpt:h12-15:p
+shl h27-31=0x0c h3=0 dst:reg:bank=h0-1+h19,num=l21-27,table=dst:p src1:reg:bank=l30-31+h17,num=l7-13,table=src:p src2:reg:bank=l28-29+h16,num=l0-6,table=src:p inv:h11:p rpt:h12-15:p
+rol h27-31=0x0c h3=1 dst:reg:bank=h0-1+h19,num=l21-27,table=dst:p src1:reg:bank=l30-31+h17,num=l7-13,table=src:p src2:reg:bank=l28-29+h16,num=l0-6,table=src:p inv:h11:p rpt:h12-15:p
 
 # shr / asr: class 0x0d, h3 picks shr (0) from asr (1).
-shr h27-31=0x0d h3=0 dst:l21-27:p dstbank:h0-1:p src1:l7-13:p src1bank:l30-31:p src2:l0-6:p src2bank:l28-29:p src2ext:h16:p src2imm:h4-10:g rpt:h12-15:p
-asr h27-31=0x0d h3=1 dst:l21-27:p dstbank:h0-1:p src1:l7-13:p src1bank:l30-31:p src2:l0-6:p src2bank:l28-29:p src2ext:h16:p src2imm:h4-10:g rpt:h12-15:p
+shr h27-31=0x0d h3=0 dst:reg:bank=h0-1+h19,num=l21-27,table=dst:p src1:reg:bank=l30-31+h17,num=l7-13,table=src:p src2:reg:bank=l28-29+h16,num=l0-6,table=src:p src2imm:h4-10:g rpt:h12-15:p
+asr h27-31=0x0d h3=1 dst:reg:bank=h0-1+h19,num=l21-27,table=dst:p src1:reg:bank=l30-31+h17,num=l7-13,table=src:p src2:reg:bank=l28-29+h16,num=l0-6,table=src:p src2imm:h4-10:g rpt:h12-15:p
 
 # rlp: class 0x0e. The page names the class and nothing else; the fields are
 # the SGX545's and unasked for.
-rlp h27-31=0x0e dst:l21-27:g dstbank:h0-1:g src1:l7-13:g src1bank:l30-31:g src2:l0-6:g src2bank:l28-29:g inv:h11:g rpt:h12-15:g
+rlp h27-31=0x0e dst:reg:bank=h0-1+h19,num=l21-27,table=dst:g src1:reg:bank=l30-31+h17,num=l7-13,table=src:g src2:reg:bank=l28-29+h16,num=l0-6,table=src:g inv:h11:g rpt:h12-15:g
 
 # --------------------------------------------------------------------------
 # 0x09 and 0x0f, test and testmask.
@@ -105,8 +188,8 @@ rlp h27-31=0x0e dst:l21-27:g dstbank:h0-1:g src1:l7-13:g src1bank:l30-31:g src2:
 # 8 or 12 in the compiler's test words and the page leaves its meaning open.
 # --------------------------------------------------------------------------
 
-test h27-31=0x09 combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:p chan:h4-6:g h12_15:h12-15:g
-testmask h27-31=0x0f combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:p chan:h4-6:g h12_15:h12-15:g
+test h27-31=0x09 combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:pred:pdst:p chan:h4-6:g h12_15:h12-15:g
+testmask h27-31=0x0f combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:pred:pdst:p chan:h4-6:g h12_15:h12-15:g
 
 # --------------------------------------------------------------------------
 # 0x14, 0x15, 0x1a, the integer classes: ima16, imae, ima32.
@@ -122,11 +205,11 @@ testmask h27-31=0x0f combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:
 # imae: 'imae.sgn pa0, pa1, #16, sa10', 'imae pa26, pa26, g45, g17',
 # 'imae pa0, r124, pa26, pa0'. The hardware run settled that 'imae d, a, #1, b'
 # adds, and that without t2=u32 the addend is b's low 16 bits zero-extended.
-imae h27-31=0x15 dst:l21-27:p dstbank:h0-1:p src0:l14-20:p src1:l7-13:p src2:l0-6:p
+imae h27-31=0x15 dst:l21-27:p src0:l14-20:p src1:l7-13:p src2:l0-6:p
 # ima16: 'ima16.sgn idx1, r124, #2, sa10 [f1=u8]'.
-ima16 h27-31=0x14 dst:l21-27:p dstbank:h0-1:p src0:l14-20:p src1:l7-13:p src2:l0-6:p
+ima16 h27-31=0x14 dst:l21-27:p src0:l14-20:p src1:l7-13:p src2:l0-6:p
 # ima32: 'ima32 pa0, r124, pa10, pa0', the same when the stride passes 16 bits.
-ima32 h27-31=0x1a dst:l21-27:p dstbank:h0-1:p src0:l14-20:p src1:l7-13:p src2:l0-6:p
+ima32 h27-31=0x1a dst:l21-27:p src0:l14-20:p src1:l7-13:p src2:l0-6:p
 
 # --------------------------------------------------------------------------
 # 0x1d, 0x1e, the memory classes: ld and st.
@@ -135,17 +218,17 @@ ima32 h27-31=0x1a dst:l21-27:p dstbank:h0-1:p src0:l14-20:p src1:l7-13:p src2:l0
 # (moe) decides, without it base + 4*(i+1), with it base + 4*i. Size 3 loads
 # 64 bits into two consecutive registers, also settled. h22 is nosched on
 # stores. The slots are the SGX545's (usse1-fit, all 106 words): dst l21-27
-# with bank h7, base l14-20 with bank h2 and h18, the offset in the src1 slot
-# and the data (st) in the src2 slot. The page names no bank for those two, so
-# l28-31 stays raw.
+# with the one-bit bank h7, base l14-20 with bank h2 and h18, the offset in
+# the src1 slot and the data (st) in the src2 slot. The page names no bank for
+# those two, so l28-31 stays raw.
 # --------------------------------------------------------------------------
 
 # st: 'st.l.d sa0, sa10, pa0 [moe rpt=16]', 'st.l.d sa1, #32, pa0 [moe]',
 # 'st.a.d' to a probe page with offsets #0 and #1.
-st h27-31=0x1e mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c nosched:h22:p dst:l21-27:p dstbank:h7:p src0:l14-20:p src0bank:h2,h18:p src1:l7-13:p data:l0-6:p
+st h27-31=0x1e mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c nosched:h22:p dst:reg:bank=h7,num=l21-27,table=onebit:p src0:reg:bank=h2+h18,num=l14-20,table=src0:p src1:l7-13:p data:l0-6:p
 # ld: 'ld.l.d pa2, sa0, sa10 [moe rpt=2]', 'ld.a.q r0, sa0, c0 [rpt=2]',
 # 'ld.a.d r0, sa0, #0'.
-ld h27-31=0x1d mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c dst:l21-27:p dstbank:h7:p src0:l14-20:p src0bank:h2,h18:p src1:l7-13:p data:l0-6:p
+ld h27-31=0x1d mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c dst:reg:bank=h7,num=l21-27,table=onebit:p src0:reg:bank=h2+h18,num=l14-20,table=src0:p src1:l7-13:p data:l0-6:p
 
 # --------------------------------------------------------------------------
 # 0x00-0x01, the float multiply-add family.

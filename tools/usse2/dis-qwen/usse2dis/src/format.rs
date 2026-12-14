@@ -60,7 +60,7 @@ fn argument(arg: &Arg) -> Option<String> {
             Bank::Named(name) => format!("{name}{num}{mark}"),
             Bank::Unknown(value) => format!("bank{value}:{num}{mark}"),
         },
-        ArgKind::Imm { value, .. } => format!("#{value}{mark}"),
+        ArgKind::Imm { value } => format!("#{value}{mark}"),
         ArgKind::Addr { offset, target } => match target {
             Some(t) => format!("{offset} (-> {t}){mark}"),
             None => format!("{offset}{mark}"),

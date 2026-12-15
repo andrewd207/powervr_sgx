@@ -541,6 +541,23 @@ clear.
 - sgx_tri544 takes `size=64|128|256` (the blit's triangles: 1326, 6216 and 29161 pixels)
   and `full`, a triangle over the whole target.
 
+**Targets to the panel's size (C 2026-12-15, tablet; sgx544-a31.md round 32).** Done, with
+two things open (below).
+- The region array covers the macrotile grid: 2 x 2 macrotiles below 300 tiles, 4 x 4 from
+  there, each side a multiple of 4 tiles. Mesa lays it out in the TA's own order
+  (`sgx544_tiling()`, `sgx544_region_array()`); the kernel writes the TA's and the 3D's
+  macrotile registers from the same rule and checks every core's array for the whole grid.
+- The kernel's tail pointers are 16 bytes a tile; one word let a large target's run into
+  the other core's and, at 2048 x 1536, off the end of the buffer; two words hung 2048 x 2048.
+- Proven on the tablet, pixel-exact: 512 x 512, 512 x 256, 256 x 512, 640 x 480, 2048 x 2048,
+  triangle and `full`, and 2048 x 1536 `full`. The limits (`sgx_core.c`) are 2048 a side.
+- Open: about half the 2048 x 1536 triangle runs lose 1-3 hypotenuse pixels (one covered
+  pixel of a quad); the cause is not found.
+- Open: the TA clamps window coordinates at about 3072, so geometry far past the target
+  needs clipping first; sgx_tri544's `full` uses two triangles there.
+- sgx_tri544 takes `size=N` or `size=WxH` up to 2048, and `far=N` for the triangle's far
+  vertex.
+
 **The viewport transform (C 2026-12-15, PC only; not run on the tablet).**
 - **Where:** the vertex program. The TA state block of this core has no viewport group (12
   words, as the hardware's own draw), and that draw's vertices are window coordinates, so the

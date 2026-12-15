@@ -3372,7 +3372,7 @@ sgx_lower(struct sgx_ctx *c)
       NIR_PASS(_, s, uniform_formats, c);
    }
    NIR_PASS(_, s, nir_opt_dce);
-   NIR_PASS(_, s, lower_sincos, c->opts->sgx530);
+   NIR_PASS(_, s, lower_sincos, c->opts->sgx530 || c->opts->usse2);
    optimize(s);
    if (c->opts->native_integers) {
       /* no integer divide: a reciprocal and a fix-up */
@@ -3440,7 +3440,8 @@ sgx_lower(struct sgx_ctx *c)
    NIR_PASS(_, s, nir_opt_cse);
    NIR_PASS(_, s, nir_opt_dce);
 
-   if (c->opts->sgx530)
+   /* the USSE2 backend has no clamp or sqrt form yet either */
+   if (c->opts->sgx530 || c->opts->usse2)
       NIR_PASS(_, s, nir_shader_alu_pass, sgx530_instr,
                nir_metadata_control_flow, NULL);
 

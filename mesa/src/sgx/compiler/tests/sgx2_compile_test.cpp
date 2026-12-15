@@ -1,0 +1,334 @@
+/*
+ * Copyright © 2026 Joseph Telaak
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * The USSE2 backend (sgx2_compile.c): small shaders built with nir_builder,
+ * compiled for the SGX544, and each word checked three ways:
+ *  - it disassembles (sgx2_disasm_one);
+ *  - its text assembles back to the same word (sgx2_isa_asm_line, then
+ *    sgx2_isa_encode);
+ *  - the program's text is the one expected.
+ * A word is compared with a number only where usse2-isa.md quotes it from a
+ * run on the hardware, with the quote beside it.
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include <string>
+#include <vector>
+#include <gtest/gtest.h>
+
+#include "compiler/glsl_types.h"
+#include "nir.h"
+#include "nir_builder.h"
+#include "sgx2_isa.h"
+#include "sgx_compiler.h"
+
+namespace {
+
+/* sizes for a disassembled word's text and an assembler error */
+constexpr size_t TEXT_SIZE = 192;
+constexpr size_t ERR_SIZE = 128;
+
+class sgx2_compile_test : public ::testing::Test {
+ protected:
+   sgx2_compile_test()
+   {
+      glsl_type_singleton_init_or_ref();
+      b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, sgx_nir_options(), "test");
+   }
+
+   ~sgx2_compile_test()
+   {
+      if (compiled)
+         sgx_shader_free(&out);
+      ralloc_free(b.shader);
+      glsl_type_singleton_decref();
+   }
+
+   nir_variable *var(nir_variable_mode mode, const glsl_type *type, const char *name,
+                     int location)
+   {
+      nir_variable *v = nir_variable_create(b.shader, mode, type, name);
+      v->data.location = location;
+      return v;
+   }
+
+   nir_variable *varying(const char *name, unsigned comps, int location)
+   {
+      return var(nir_var_shader_in, glsl_vec_type(comps), name, location);
+   }
+
+   void colour(nir_def *v)
+   {
+      nir_variable *col =
+         var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor", FRAG_RESULT_COLOR);
+      nir_store_var(&b, col, v, 0xf);
+   }
+
+   bool compile()
+   {
+      struct sgx_compile_options opts = {};
+      struct sgx_varyings vary = {};
+
+      opts.usse2 = true;
+      opts.driver_consts = true;
+      opts.verbose = getenv("SGX2_TEST_VERBOSE") != NULL;
+      sgx_assign_varyings(b.shader, b.shader->info.stage == MESA_SHADER_VERTEX, &vary);
+      compiled = true;
+      return sgx_compile(b.shader, &opts, &vary, &out) == 0;
+   }
+
+   /* the program, one instruction a line; every word must disassemble and
+    * assemble back to itself */
+   std::string text()
+   {
+      std::string s;
+      for (unsigned i = 0; i < out.n_code; i++) {
+         char t[TEXT_SIZE], err[ERR_SIZE] = "";
+         EXPECT_TRUE(sgx2_disasm_one(out.code[i], SGX2_ISA_CORE_SGX544, t, sizeof(t)))
+            << "word " << i;
+         struct sgx2_isa_instr in = {};
+         EXPECT_TRUE(sgx2_isa_asm_line(t, &in, err, sizeof(err))) << t << ": " << err;
+         EXPECT_EQ(sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544), out.code[i]) << t;
+         s += t;
+         s += '\n';
+      }
+      return s;
+   }
+
+   uint64_t word(uint32_t lo, uint32_t hi)
+   {
+      return (uint64_t)hi << 32 | lo;
+   }
+
+   nir_builder b = {};
+   struct sgx_shader out = {};
+   bool compiled = false;
+};
+
+/* the program's first and last words, the same in every test */
+const char *const START = "fa440700\n";
+const char *const END = "nop [end]\n";
+
+std::string
+program(const std::string &body)
+{
+   return START + body + END;
+}
+
+TEST_F(sgx2_compile_test, constant_colour)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "limm r0, #1065353216 [skipinv]\n"
+      "limm r1, #1056964608 [skipinv]\n"
+      "limm r2, #1048576000 [skipinv]\n"
+      "limm r3, #1065353216 [skipinv]\n"
+      "pck o0, r0.xyzw, r2\n"
+   ));
+   /* usse2-isa.md "0x08: conversions and the colour pack": pck o0,
+    * r0.xyzw, r2 = 001d8002 40800c3d ran, o0 = 0x004080ff */
+   EXPECT_EQ(out.code[out.n_code - 2], word(0x001d8002, 0x40800c3d));
+   EXPECT_EQ(out.n_temps, 4u);
+}
+
+TEST_F(sgx2_compile_test, varying_passthrough)
+{
+   nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
+   colour(nir_load_var(&b, v));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "pck o0, pa0.xyzw, pa2\n"
+   ));
+   EXPECT_EQ(out.n_temps, 0u);
+   EXPECT_EQ(out.n_pa, 4u);
+   EXPECT_EQ(out.n_iters, 1u);
+}
+
+TEST_F(sgx2_compile_test, mad)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_variable *z = varying("z", 4, VARYING_SLOT_VAR2);
+   colour(nir_fadd(&b, nir_fmul(&b, nir_load_var(&b, x), nir_load_var(&b, y)),
+                   nir_load_var(&b, z)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "fma r0, pa0, pa4, pa8\n"
+      "fma r2, pa2, pa6, pa10\n"
+      "pck o0, r0.xyzw, r2\n"
+   ));
+   /* usse2-isa.md "0x08: conversions and the colour pack": pck o0,
+    * r0.xyzw, r2 = 001d8002 40800c3d ran, o0 = 0x004080ff */
+   EXPECT_EQ(out.code[out.n_code - 2], word(0x001d8002, 0x40800c3d));
+}
+
+TEST_F(sgx2_compile_test, dot)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_def *d = nir_fdot4(&b, nir_load_var(&b, x), nir_load_var(&b, y));
+   colour(nir_vec4(&b, d, d, d, d));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "movi i0, pa4.xyzw, pa6\n"
+      "fdp4 r0.x, pa0.xyzw, i0.xyzw\n"
+      "or r2, r0, #0 [skipinv]\n"
+      "or r3, r0, #0 [skipinv]\n"
+      "or r4, r0, #0 [skipinv]\n"
+      "or r5, r0, #0 [skipinv]\n"
+      "pck o0, r2.xyzw, r4\n"
+   ));
+}
+
+TEST_F(sgx2_compile_test, rcp)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   colour(nir_frcp(&b, nir_load_var(&b, x)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "frcp r0.x, pa0.x\n"
+      "frcp r0.y, pa0.y\n"
+      "frcp r2.x, pa2.x\n"
+      "frcp r2.y, pa2.y\n"
+      "pck o0, r0.xyzw, r2\n"
+   ));
+   /* usse2-isa.md "0x08: conversions and the colour pack": pck o0,
+    * r0.xyzw, r2 = 001d8002 40800c3d ran, o0 = 0x004080ff */
+   EXPECT_EQ(out.code[out.n_code - 2], word(0x001d8002, 0x40800c3d));
+}
+
+TEST_F(sgx2_compile_test, floor_fract)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_def *v = nir_load_var(&b, x);
+   colour(nir_fadd(&b, nir_ffloor(&b, v), nir_ffract(&b, v)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "ffrc r0, pa0, pa0 [h2=0 h9_11=7]\n"
+      "fsub r2, pa0, r0\n"
+      "ffrc r0, pa2, pa2 [h2=0 h9_11=7]\n"
+      "fsub r4, pa2, r0\n"
+      "ffrc r6, pa0, pa0 [h2=0 h9_11=7]\n"
+      "ffrc r8, pa2, pa2 [h2=0 h9_11=7]\n"
+      "fadd r10, r2, r6\n"
+      "fadd r12, r4, r8\n"
+      "pck o0, r10.xyzw, r12\n"
+   ));
+   EXPECT_EQ(out.n_temps, 14u);
+}
+
+TEST_F(sgx2_compile_test, compare_value)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_def *c = nir_b2f32(&b, nir_flt(&b, nir_load_var(&b, x), nir_load_var(&b, y)));
+   colour(c);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "or r0, pa0, #0 [skipinv]\n"
+      "or r2, pa4, #0 [skipinv]\n"
+      "testmask.fsub.lt.dword r4, r0, r2 [skipinv nosched h12_15=8]\n"
+      "or r0, r4, #0 [skipinv]\n"
+      "or r4, pa1, #0 [skipinv]\n"
+      "or r6, pa5, #0 [skipinv]\n"
+      "testmask.fsub.lt.dword r8, r4, r6 [skipinv nosched h12_15=8]\n"
+      "or r1, r8, #0 [skipinv]\n"
+      "or r4, pa2, #0 [skipinv]\n"
+      "or r6, pa6, #0 [skipinv]\n"
+      "testmask.fsub.lt.dword r8, r4, r6 [skipinv nosched h12_15=8]\n"
+      "or r2, r8, #0 [skipinv]\n"
+      "or r4, pa3, #0 [skipinv]\n"
+      "or r6, pa7, #0 [skipinv]\n"
+      "testmask.fsub.lt.dword r8, r4, r6 [skipinv nosched h12_15=8]\n"
+      "or r3, r8, #0 [skipinv]\n"
+      "pck o0, r0.xyzw, r2\n"
+   ));
+   /* usse2-isa.md "0x08: conversions and the colour pack": pck o0,
+    * r0.xyzw, r2 = 001d8002 40800c3d ran, o0 = 0x004080ff */
+   EXPECT_EQ(out.code[out.n_code - 2], word(0x001d8002, 0x40800c3d));
+}
+
+/* a short if becomes a select (nir_opt_peephole_select), and the select's
+ * value operands are not known: the compile fails, saying so */
+TEST_F(sgx2_compile_test, select_is_a_loud_stub)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_variable *col =
+      var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor", FRAG_RESULT_COLOR);
+   nir_def *vx = nir_load_var(&b, x), *vy = nir_load_var(&b, y);
+   nir_push_if(&b, nir_flt(&b, nir_channel(&b, vx, 0), nir_channel(&b, vy, 0)));
+   nir_store_var(&b, col, vx, 0xf);
+   nir_push_else(&b, NULL);
+   nir_store_var(&b, col, vy, 0xf);
+   nir_pop_if(&b, NULL);
+   EXPECT_FALSE(compile());
+   ASSERT_NE(out.log, nullptr);
+   EXPECT_NE(strstr(out.log, "class 0x05"), nullptr) << out.log;
+}
+
+/* a then-side too long to flatten (more than peephole_select's limit of 200
+ * instructions) stays a branch: test into p0, (!p0) br over it */
+constexpr unsigned LONG_BRANCH_MULS = 210;
+
+TEST_F(sgx2_compile_test, if_else_branches)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_variable *col =
+      var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor", FRAG_RESULT_COLOR);
+   nir_def *vx = nir_load_var(&b, x), *vy = nir_load_var(&b, y);
+   nir_push_if(&b, nir_flt(&b, nir_channel(&b, vx, 0), nir_channel(&b, vy, 0)));
+   nir_def *v = nir_channel(&b, vx, 1);
+   for (unsigned i = 0; i < LONG_BRANCH_MULS; i++)
+      v = nir_fmul(&b, v, nir_channel(&b, vy, 1));
+   nir_store_var(&b, col, nir_vec4(&b, v, v, v, v), 0xf);
+   nir_push_else(&b, NULL);
+   nir_store_var(&b, col, vy, 0xf);
+   nir_pop_if(&b, NULL);
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_EQ(t.substr(0, t.find("or r4, pa1")),
+             START + std::string("or r0, pa4, #0 [skipinv]\n"
+                                 "or r1, pa5, #0 [skipinv]\n"
+                                 "or r2, pa6, #0 [skipinv]\n"
+                                 "or r3, pa7, #0 [skipinv]\n"
+                                 "or r4, pa0, #0 [skipinv]\n"
+                                 "test.fsub.lt p0, r4, r0 [skipinv h12_15=12 chan=1]\n"
+                                 "(!p0) br #426\n"));
+   /* the branch lands on the pack, past the then-side's last write */
+   const unsigned br_at = 7, br_target = 426;
+   EXPECT_EQ(out.n_code, br_at + br_target + 2);
+   EXPECT_EQ(out.code[br_at + br_target], word(0x001d8002, 0x40800c3d));
+   EXPECT_EQ(out.n_flow, 1u);
+}
+
+TEST_F(sgx2_compile_test, uniform_is_a_loud_stub)
+{
+   nir_variable *u = var(nir_var_uniform, glsl_vec4_type(), "u", -1);
+   colour(nir_load_var(&b, u));
+   EXPECT_FALSE(compile());
+   ASSERT_NE(out.log, nullptr);
+   EXPECT_NE(strstr(out.log, "SA load"), nullptr) << out.log;
+}
+
+TEST_F(sgx2_compile_test, vertex_is_a_loud_stub)
+{
+   ralloc_free(b.shader);
+   b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, sgx_nir_options(), "test");
+   nir_variable *in =
+      var(nir_var_shader_in, glsl_vec4_type(), "a_position", VERT_ATTRIB_GENERIC0);
+   nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                           VARYING_SLOT_POS);
+   nir_store_var(&b, pos, nir_load_var(&b, in), 0xf);
+   EXPECT_FALSE(compile());
+   ASSERT_NE(out.log, nullptr);
+   EXPECT_NE(strstr(out.log, "vertex"), nullptr) << out.log;
+}
+
+} /* namespace */

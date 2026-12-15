@@ -178,10 +178,12 @@ struct draw_context;
 struct draw_vertex_shader;
 struct ht_stage;
 
-/* What a USSE2 program is compiled for (sgx_compile_options viewport): set
- * around compile_shader() by sgx_usse2_specialize() */
+/* What a USSE2 program is compiled for (sgx_compile_options viewport,
+ * uniform_values): set around compile_shader() by sgx_usse2_specialize() */
 struct sgx_usse2_spec {
    struct sgx_usse2_viewport viewport;
+   const uint32_t *values; /* constant buffer 0 */
+   unsigned n_values;
 };
 
 struct sgx_pipe_shader {
@@ -270,11 +272,12 @@ struct sgx_pipe_shader {
     * varyings differ from its own (sgx_vs_for) */
    struct sgx_pipe_shader *variants_vs[16];
    unsigned next_variant_vs;
-   /* USSE2 (sgx_usse2_specialize): the values the program was made for; key is
-    * the viewport (vertex) as it was */
+   /* USSE2 (sgx_usse2_specialize): the values the program was made for. key is
+    * the viewport (vertex), then the constant buffer dwords the program read, as
+    * they were; uniform_dwords is how many it reads */
    struct {
       uint32_t *key;
-      unsigned n_key;
+      unsigned n_key, uniform_dwords;
    } spec;
    /* vertex: the input formats it unpacks (sgx_compile_options.vtx_fmt; all
     * 0, f32 x 4, unless SGX_DEBUG=zerocopy picked a variant) */

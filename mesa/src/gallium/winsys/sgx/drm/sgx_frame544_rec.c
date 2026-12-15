@@ -14,7 +14,7 @@
  * What it doesn't do yet (each logged when met): a frame's background is
  * the clear (a frame without one starts from colour 0, not the target's
  * pixels); a fourth draw is dropped; twiddled, 4x and non-BGRA8888
- * targets, programs with constants or varyings, and anything but triangle
+ * targets, programs with varyings, and anything but triangle
  * lists are not drawn. A vertex program maps its position to window
  * pixels itself (sgx_compile_options viewport): the TA takes it so.
  */

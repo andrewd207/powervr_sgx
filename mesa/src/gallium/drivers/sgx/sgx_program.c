@@ -4472,7 +4472,7 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
 {
    if (out->n_consts || out->sa_slots || out->mem_dwords || out->n_samples ||
        out->n_dep_states || out->uses_front_face)
-      return "it reads constants or textures (no SA load yet)";
+      return "it reads textures, or constants through SA or memory (uniforms are immediates)";
    if (out->code1 || out->n_code1)
       return "it runs in two phases";
    if (vertex) {
@@ -4503,6 +4503,7 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
               vertex ? "vertex" : "fragment", why);
       return false;
    }
+   so->spec.uniform_dwords = out->uniform_dwords_read;
    memset(&so->prog, 0, sizeof(so->prog));
    simple_mtx_lock(&screen->lock);
    sgxws_code_free(ctx->hw, old_code);
@@ -4903,7 +4904,10 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * forms and one phase */
    if (screen->core->usse == SGX_USSE2) {
       opts.usse2 = true;
-      /* the draw's viewport (usse2_spec) */
+      /* the draw's viewport and uniform values as immediates (usse2_spec) */
+      opts.uniform_immediates = true;
+      opts.uniform_values = ctx->usse2_spec.values;
+      opts.uniform_dwords = ctx->usse2_spec.n_values;
       if (vertex)
          opts.viewport = ctx->usse2_spec.viewport;
       opts.f16 = opts.fs_mediump = false;
@@ -5352,40 +5356,50 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    return so->kind == SGX_SHADER_COMPILED;
 }
 
-/* the dwords of a USSE2 program's key: the viewport (vertex) */
+/* the dwords of a USSE2 program's key: the viewport (vertex), then the constant
+ * buffer dwords it reads */
 #define SPEC_VIEWPORT_DWORDS 6u
 
 bool
 sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
 {
+   const bool vertex = so->nir->info.stage == MESA_SHADER_VERTEX;
+   const mesa_shader_stage stage = so->nir->info.stage;
    const struct pipe_viewport_state *vp = &ctx->viewport;
-   uint32_t key[SPEC_VIEWPORT_DWORDS];
+   const uint32_t *cb = (const uint32_t *)sgx_draw_constants(ctx, stage);
+   const struct pipe_constant_buffer *cbuf = &ctx->constants[stage];
+   unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
+   uint32_t key[SPEC_VIEWPORT_DWORDS + SGX_MAX_CONST_K];
    unsigned n_key = 0;
-   struct sgx_usse2_spec spec = {0};
+   struct sgx_usse2_spec spec = {.values = cb, .n_values = avail};
 
-   /* only a vertex program is made for the viewport */
-   if (so->nir->info.stage != MESA_SHADER_VERTEX)
-      return so->kind == SGX_SHADER_COMPILED;
-   spec.viewport.enable = true;
-   for (unsigned k = 0; k < 3; k++) {
-      spec.viewport.scale[k] = vp->scale[k];
-      spec.viewport.translate[k] = vp->translate[k];
-      memcpy(&key[n_key++], &vp->scale[k], sizeof(uint32_t));
-      memcpy(&key[n_key++], &vp->translate[k], sizeof(uint32_t));
+   if (vertex) {
+      spec.viewport.enable = true;
+      for (unsigned k = 0; k < 3; k++) {
+         spec.viewport.scale[k] = vp->scale[k];
+         spec.viewport.translate[k] = vp->translate[k];
+         memcpy(&key[n_key++], &vp->scale[k], sizeof(uint32_t));
+         memcpy(&key[n_key++], &vp->translate[k], sizeof(uint32_t));
+      }
    }
-   if (so->spec.key && so->spec.n_key == n_key &&
-       !memcmp(so->spec.key, key, n_key * sizeof(*key)))
+   for (unsigned k = 0; k < so->spec.uniform_dwords; k++)
+      key[n_key++] = k < avail ? cb[k] : 0;
+   if (so->spec.key && so->spec.n_key == n_key && !memcmp(so->spec.key, key, n_key * sizeof(*key)))
       return so->kind == SGX_SHADER_COMPILED;
 
-   /* made again, for this viewport */
+   /* made again, for these values */
    ctx->usse2_spec = spec;
    bool ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0,
                             false, false);
    memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
    if (!ok)
       return false;
+   /* (the dwords it reads are known now: the key is of those) */
+   n_key = vertex ? SPEC_VIEWPORT_DWORDS : 0;
+   for (unsigned k = 0; k < so->spec.uniform_dwords; k++)
+      key[n_key++] = k < avail ? cb[k] : 0;
    free(so->spec.key);
-   so->spec.key = malloc(n_key * sizeof(*key));
+   so->spec.key = malloc(MAX2(n_key, 1) * sizeof(*key));
    if (!so->spec.key)
       return false;
    memcpy(so->spec.key, key, n_key * sizeof(*key));

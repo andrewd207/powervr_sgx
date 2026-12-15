@@ -197,6 +197,8 @@ struct s2_ctx {
    /* the SA register of each uniform component read, plus 1 (0 none) */
    uint16_t *sa_of_k;
    unsigned n_uniforms;
+   /* uniform_immediates: 1 + the highest component read */
+   unsigned uniform_dwords_read;
    /* the pa registers read (vertex: the input mask) */
    uint32_t pa_read[S2_PA_MASK_WORDS];
 };
@@ -465,6 +467,13 @@ s2_uniform(struct s2_ctx *s, unsigned k)
       sgx_fail(s->c, "USSE2: uniform component %u (the table holds %u)", k,
                SGX_MAX_CONST_K);
       return s2_ref(S2_K, 0);
+   }
+   if (s->c->opts->uniform_immediates) {
+      const struct sgx_compile_options *o = s->c->opts;
+
+      s->uniform_dwords_read = MAX2(s->uniform_dwords_read, k + 1);
+      return s2_ref(S2_K, o->uniform_values && k < o->uniform_dwords ? o->uniform_values[k]
+                                                                     : S2_F32_ZERO_BITS);
    }
    if (!s->sa_of_k[k]) {
       unsigned reg = S2_SA_FIRST_UNIFORM_REG + s->n_uniforms++;
@@ -1718,6 +1727,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    util_dynarray_fini(&blocks);
 
    out->n_temps = s->n_temps;
+   out->uniform_dwords_read = s->uniform_dwords_read;
 
    /* the constant table: one f32 record per uniform component read, its
     * slot counted from the SA base (sgx544-a31.md "The constant/uniform

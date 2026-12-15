@@ -23,12 +23,14 @@
  * pixels in sgx544-a31.md round 21), which comes in as 2 * z - 1 under the
  * default depth range. w=<f> (default 1) scales every clip coordinate and w
  * by f: the triangle must not move (the program divides by w). w1 takes w
- * from the program, a literal 1.0, instead of the attribute. By default the
+ * from the program, a literal 1.0, instead of the attribute. "uniform" takes the
+ * colour (red) from a fragment uniform and adds a vertex uniform (zero) to the
+ * position: the programs are made for those values. By default the
  * draw is glDrawElements with the indices 1, 0, 2, the order the
  * hardware's own run drew this triangle in (sgx544-a31.md, round 14);
  * "arrays" draws 0, 1, 2 with glDrawArrays instead (the other winding).
  *
- *   sgx_tri544 [size=64|128|256] [full] [arrays] [z=<f>] [w=<f>] [w1]
+ *   sgx_tri544 [size=64|128|256] [full] [arrays] [z=<f>] [w=<f>] [w1] [uniform]
  *
  * Prints the pixels that differ from the clear colour, the ones of the
  * triangle's colour, and their box, then each row whose run differs from
@@ -71,6 +73,16 @@ static const char vs_src[] =
 static const char vs_w1_src[] =
    "attribute vec4 a_pos;\n"
    "void main() { gl_Position = vec4(a_pos.xyz, 1.0); }\n";
+/* "uniform": the colour from a fragment uniform and a position offset from a vertex
+ * one (zero), loaded as the draw's values (sgx544-mesa-plan.md 2.2) */
+static const char vs_uni_src[] =
+   "attribute vec4 a_pos;\n"
+   "uniform vec4 u_off;\n"
+   "void main() { gl_Position = a_pos + u_off; }\n";
+static const char fs_uni_src[] =
+   "precision highp float;\n"
+   "uniform vec4 u_colour;\n"
+   "void main() { gl_FragColor = u_colour; }\n";
 static const char fs_src[] =
    "precision mediump float;\n"
    "void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
@@ -104,7 +116,7 @@ shader(GLenum type, const char *src)
 int
 main(int argc, char **argv)
 {
-   int arrays = 0, w1 = 0, full = 0, shown = 0;
+   int arrays = 0, w1 = 0, full = 0, shown = 0, uniform = 0;
    unsigned size = SIZE_PX_DEFAULT, far = 0, lo, hi, want;
    float z = DEFAULT_Z;
    float w = DEFAULT_W;
@@ -128,6 +140,8 @@ main(int argc, char **argv)
          arrays = 1;
       else if (!strcmp(argv[i], "w1"))
          w1 = 1;
+      else if (!strcmp(argv[i], "uniform"))
+         uniform = 1;
       else if (!strcmp(argv[i], "full"))
          full = 1;
       else if (!strncmp(argv[i], "z=", 2))
@@ -146,7 +160,7 @@ main(int argc, char **argv)
       if (sizes[k].px == size)
          far = sizes[k].far;
    if (!far) {
-      fprintf(stderr, "usage: sgx_tri544 [size=64|128|256] [full] [arrays] [z=<f>] [w=<f>] [w1]\n");
+      fprintf(stderr, "usage: sgx_tri544 [size=64|128|256] [full] [arrays] [z=<f>] [w=<f>] [w1] [uniform]\n");
       return 2;
    }
    /* the triangle and what it should cover: the fill rule's L (L - 1) / 2
@@ -195,11 +209,16 @@ main(int argc, char **argv)
    }
 
    prog = glCreateProgram();
-   glAttachShader(prog, shader(GL_VERTEX_SHADER, w1 ? vs_w1_src : vs_src));
-   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, fs_src));
+   glAttachShader(prog, shader(GL_VERTEX_SHADER,
+                               uniform ? vs_uni_src : w1 ? vs_w1_src : vs_src));
+   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, uniform ? fs_uni_src : fs_src));
    glBindAttribLocation(prog, 0, "a_pos");
    glLinkProgram(prog);
    glUseProgram(prog);
+   if (uniform) {
+      glUniform4f(glGetUniformLocation(prog, "u_off"), 0.0f, 0.0f, 0.0f, 0.0f);
+      glUniform4f(glGetUniformLocation(prog, "u_colour"), 1.0f, 0.0f, 0.0f, 1.0f);
+   }
 
    glViewport(0, 0, size, size);
    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);

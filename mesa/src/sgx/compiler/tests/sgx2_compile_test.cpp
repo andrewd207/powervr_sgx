@@ -609,4 +609,122 @@ TEST_F(sgx2_compile_test, vertex_viewport_w)
    ));
 }
 
+/* Uniform values as immediates (uniform_immediates), the stand-in for the SA
+ * load the SGX544's draws do not have: no constant table, no SA register, the
+ * program made for the values. */
+TEST_F(sgx2_compile_test, uniform_colour_immediates)
+{
+   static const float values[4] = {1.0f, 0.5f, 0.25f, 0.0f};
+   uint32_t bits[4];
+
+   memcpy(bits, values, sizeof(bits));
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = bits;
+   extra_opts.uniform_dwords = 4;
+   nir_variable *u = var(nir_var_uniform, glsl_vec4_type(), "u", -1);
+   colour(nir_load_var(&b, u));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "limm r0, #1065353216 [skipinv]\n"
+      "limm r1, #1056964608 [skipinv]\n"
+      "limm r2, #1048576000 [skipinv]\n"
+      "limm r3, #0 [skipinv]\n"
+      "pck o0, r0.zyxw, r2\n"
+   ));
+   EXPECT_EQ(out.n_consts, 0u);
+   EXPECT_EQ(out.sa_slots, 0u);
+   EXPECT_EQ(out.uniform_dwords_read, 4u);
+}
+
+/* a component past the values reads 0, and only the highest one read counts */
+TEST_F(sgx2_compile_test, uniform_immediates_past_the_values)
+{
+   uint32_t bits[1] = {0x3f800000u};
+
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = bits;
+   extra_opts.uniform_dwords = 1;
+   nir_variable *u = var(nir_var_uniform, glsl_vec4_type(), "u", -1);
+   nir_def *v = nir_load_var(&b, u);
+   colour(nir_vec4(&b, nir_channel(&b, v, 3), nir_channel(&b, v, 0), nir_channel(&b, v, 1),
+                   nir_channel(&b, v, 0)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "limm r0, #0 [skipinv]\n"
+      "limm r1, #1065353216 [skipinv]\n"
+      "limm r2, #0 [skipinv]\n"
+      "limm r3, #1065353216 [skipinv]\n"
+      "pck o0, r0.zyxw, r2\n"
+   ));
+   EXPECT_EQ(out.n_consts, 0u);
+   EXPECT_EQ(out.uniform_dwords_read, 4u);
+}
+
+/* the vertex matrix times a position with the values of the identity: the
+ * multiplies are by immediates */
+TEST_F(sgx2_compile_test, vertex_mvp_immediates)
+{
+   static const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+   uint32_t bits[16];
+
+   memcpy(bits, ident, sizeof(bits));
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = bits;
+   extra_opts.uniform_dwords = 16;
+   start_vertex();
+   nir_variable *a = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+   nir_variable *m = var(nir_var_uniform, glsl_matrix_type(GLSL_TYPE_FLOAT, 4, 4), "u_mvp", -1);
+   nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                           VARYING_SLOT_POS);
+   nir_def *va = nir_load_var(&b, a);
+   nir_deref_instr *md = nir_build_deref_var(&b, m);
+   nir_def *r = nir_fmul(&b, nir_load_deref(&b, nir_build_deref_array_imm(&b, md, 0)),
+                         nir_channel(&b, va, 0));
+   for (unsigned c = 1; c < 4; c++)
+      r = nir_ffma(&b, nir_load_deref(&b, nir_build_deref_array_imm(&b, md, c)),
+                   nir_channel(&b, va, c), r);
+   nir_store_var(&b, pos, r, 0xf);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), std::string(
+      "limm r0, #1065353216 [skipinv]\n"
+      "limm r1, #0 [skipinv]\n"
+      "fmul r2, r0, pa0.x\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r1, #0 [skipinv]\n"
+      "fmul r4, r0, pa0.x\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r1, #1065353216 [skipinv]\n"
+      "or r6, pa1, #0 [skipinv]\n"
+      "or r7, pa1, #0 [skipinv]\n"
+      "fma r8, r0, r6, r2\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r1, #0 [skipinv]\n"
+      "or r6, pa1, #0 [skipinv]\n"
+      "or r7, pa1, #0 [skipinv]\n"
+      "fma r10, r0, r6, r4\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r1, #0 [skipinv]\n"
+      "fma r2, r0, pa2.x, r8\n"
+      "limm r0, #1065353216 [skipinv]\n"
+      "limm r1, #0 [skipinv]\n"
+      "fma r4, r0, pa2.x, r10\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r1, #0 [skipinv]\n"
+      "or r6, pa3, #0 [skipinv]\n"
+      "or r7, pa3, #0 [skipinv]\n"
+      "fma r8, r0, r6, r2\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r1, #1065353216 [skipinv]\n"
+      "or r6, pa3, #0 [skipinv]\n"
+      "or r7, pa3, #0 [skipinv]\n"
+      "fma r10, r0, r6, r4\n"
+      "or o0, r8, #0 [skipinv]\n"
+      "or o1, r9, #0 [skipinv]\n"
+      "or o2, r10, #0 [skipinv]\n"
+      "or o3, r11, #0 [skipinv]\n"
+   ));
+   EXPECT_EQ(out.n_consts, 0u);
+   EXPECT_EQ(out.uniform_dwords_read, 16u);
+}
+
 } /* namespace */

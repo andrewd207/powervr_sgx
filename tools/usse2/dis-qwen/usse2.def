@@ -246,6 +246,33 @@ st h27-31=0x1e mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c nosched
 ld h27-31=0x1d mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c dst:reg:bank=h7,num=l21-27,table=onebit:p src0:reg:bank=h2+h18,num=l14-20,table=src0:p src1:l7-13:p data:l0-6:p
 
 # --------------------------------------------------------------------------
+# 0x1c, the texture-sample class: smp.
+#
+# usse2-isa.md, "0x1c: texture reads (C 2026-12-14)". Every field sits where
+# ISA.md's hw 1c table puts it and the operands check against the shader: the
+# coordinate is the register pair the shader computed, the lod source is the
+# bias/lod/gradient register or the #0 unused pattern, the state is sa0.
+#
+# The register numbers count pairs of 32-bit registers, as the fma's do
+# (a.zw of a varying at pa0-pa3 reads pair 1), not ISA.md's "first register".
+# h12-15 is 0 in the fragment words and 0xc in the vertex, loop and
+# lod-with-add words; the SGX545's mask-1 default does not hold and the
+# field's meaning on USSE2 is open, so it stays raw. h4 (c10) is never set:
+# a lowp coordinate reads as F16 (h3), like mediump. drc is 0 in every word,
+# including two reads in one program.
+#
+# dim is probable (2D=1, cube=2, two values, the run warns on length); lod
+# is confirmed -- four distinct values, no warn, the only fit:
+#   lod[0..1] at h8-h9
+# --------------------------------------------------------------------------
+
+# smp: 'e0000000 e0010484' is the dependent 2D read smp.2d pa0, pa0, sa0, #0
+# (the coordinate pair the preceding multiply wrote); 'f0000005 e0000584'
+# adds a bias from sa5 (pair 5 = the uniform at sa10); 'e01f0000 e0010880'
+# is the cube read with its coordinate normalised into i0 (r124).
+smp h27-31=0x1c pred:h24-26:pred:p skipinv:h23:p dim:h10-11:p lod:h8-9:c dstbank:h7:p f16:h3:p coord:reg:bank=h2+h18,num=l14-20,table=src0:p state:reg:bank=l30-31+h17,num=l7-13,table=src:p lodsrc:reg:bank=l28-29+h16,num=l0-6,table=src:p dst:reg:bank=h7,num=l21-27,table=onebit:p drc:h0:p
+
+# --------------------------------------------------------------------------
 # 0x00-0x01, the float multiply-add family.
 #
 # The page re-measured this corner on 2026-12-13 and settles only the opcode:
@@ -298,9 +325,9 @@ ld h27-31=0x1d mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c dst:reg
 #   srca_vec h21, srcb_vec h12 and addend_vec h15 each say their source is a
 #   vec4 rather than a broadcast scalar -- a broadcast needs no second lane of
 #   the pair, so the flag is clear. h21 is srca's and sits in the h19-26 group.
-#   prodlane h13 (hardware, edeeaecc): set, it moves lane 1 of a product source
-#   (both read pair 0 in the probe, so which one is open); not the addend's
-#   lane, as the compiler families had it. mask and addend_vec are confirmed.
+#   addzero1 h13 (hardware, two probes): set, lane 1's addend reads 0.0;
+#   the products are untouched. Not the addend's lane select the compiler
+#   families suggested. mask and addend_vec are confirmed.
 # Bank code 1 in l28-29 and l30-31 reads o: o0 = 5 then 3 gave the expected
 # sums (G11-G14). l19 and l20 changed neither lane in the probes and stay raw.
 bank fpdst 0 rpair
@@ -311,7 +338,7 @@ bank fpsrc 1 opair
 bank fpsrc 2 papair
 bank fpsrc0 0 rpair
 bank fpsrc0 1 papair
-fma h27-31=0x00 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c srca:reg:bank=h2,num=l12-17,table=fpsrc0:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c sela:l18:c selb:l21:c negadd:h3:c absadd:h4:c negprod:h5:c absb:h6:c absa:h18:c mask:h7-8:c srca_vec:h21:p srcb_vec:h12:p addend_vec:h15:c prodlane:h13:g
+fma h27-31=0x00 dst:reg:bank=h0-1,num=l22-27,table=fpdst:c srca:reg:bank=h2,num=l12-17,table=fpsrc0:c srcb:reg:bank=l30-31,num=l6-11,table=fpsrc:c addend:reg:bank=l28-29,num=l0-5,table=fpsrc:c sela:l18:c selb:l21:c negadd:h3:c absadd:h4:c negprod:h5:c absb:h6:c absa:h18:c mask:h7-8:c srca_vec:h21:p srcb_vec:h12:p addend_vec:h15:c addzero1:h13:p
 # Class 0x01's operands, on hardware (usse2-isa.md, "Ops on hardware
 # (C 2026-12-14)"): the fma layout without srca, whose slot l12-17 holds the
 # sub-op. addend l0-5 with bank l28-29, srcb l6-11 with bank l30-31, dst l22-27

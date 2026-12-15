@@ -480,6 +480,14 @@ s2_uniform(struct s2_ctx *s, unsigned k)
       const struct sgx_compile_options *o = s->c->opts;
 
       s->uniform_dwords_read = MAX2(s->uniform_dwords_read, k + 1);
+      /* a value past the constant buffer is a bound the driver got wrong, not
+       * a zero: the program would run with it silently (the first compile,
+       * with no values yet, is the only one that may read none) */
+      if (o->uniform_values && k >= o->uniform_dwords) {
+         sgx_fail(s->c, "USSE2: uniform component %u is past the %u the constant buffer holds", k,
+                  o->uniform_dwords);
+         return s2_ref(S2_K, S2_F32_ZERO_BITS);
+      }
       return s2_ref(S2_K, o->uniform_values && k < o->uniform_dwords ? o->uniform_values[k]
                                                                      : S2_F32_ZERO_BITS);
    }

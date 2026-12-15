@@ -608,7 +608,7 @@ form 2.2 marks HW is used: **per-value `limm` specialization**.
   component past the values; `sgx_tri544 uniform` draws the red triangle with its colour
   from a fragment uniform and a zero position offset from a vertex one.
 
-**Varyings (C 2026-12-15, PC only; not run on the tablet).** Built as far as the docs ground
+**Varyings (C 2026-12-15, PC only; superseded: they work on the tablet, M4 status).** Built as far as the docs ground
 it; the rest is a loud stub on blocker 1 (section 4).
 - **Built and tested on the PC (`sgx_frame544_test`):**
   - `sgx544_douti_word(set, comps)`: the DOUTI word that iterates `comps` (1-4) components of
@@ -634,17 +634,16 @@ it; the rest is a loud stub on blocker 1 (section 4).
      object format (the 4-component form is the one that ran).
   3. That a vertex output of w other than 1 interpolates correctly (o3, above).
 
-**More than 3 draws, and a background load (C 2026-12-15, PC only).** Both are loud stubs.
-- A draw is one TA kick and the kernel allows 4 kicks with the closing one, so a frame holds
-  3 draws. The 4th draw and later are not drawn, and the winsys logs a STUB line once.
-- Open facts for several draws in a kick: whether one VDM stream may hold more than one draw
-  entry (the six-word entry then the end word; only a single entry was seen), and a state
-  block per draw inside one kick's state task.
-- Open facts for a background load: the form of a background object that loads the target's
-  tiles (the frame's background is the clear's colour, no load), which a mid-frame flush
-  needs to keep a split frame's earlier draws.
-- Not tried: splitting a frame at 3 draws into two renders, which would lose the first
-  render's pixels without that load.
+**Many draws, depth and cull (C 2026-12-15, HW; sgx544-a31.md round 35).**
+- **Draws:** a frame's draws run in one TA kick from one VDM stream (a state entry and the
+  draw each, then one terminate frame), up to 128 a frame; a later draw with the same state
+  sends the 4-word block. `sgx_tri544 draw4` and `draw8` are exact on the tablet.
+- **Depth:** the ISPA's compare and write bits per draw; a depth clear is the render's
+  background depth. LESS, LEQUAL, the mask off, clear depths 1.0 and 0.5: exact. No depth
+  buffer is stored or loaded (one render needs none).
+- **Loud stubs:** past 128 draws a draw is dropped (a split frame needs a background load:
+  its form is unknown). Face culling: the MTE word's b0-1 cull nothing on this core and the
+  field is not found yet, so both faces are drawn (logged once).
 
 ### M3. The first clear and flat triangle through Mesa
 
@@ -668,16 +667,13 @@ it; the rest is a loud stub on blocker 1 (section 4).
   program's outputs as the TA takes them (HW, round 33).
 - **Test:** `sgx_tricheck` (blended scenes within `SGX_TRICHECK_TOL`); the compiler gtests on
   the encoded words.
-- **Status (round 33, sgx544-a31.md): one varying set works on the tablet.**
-  - `sgx_tri544 colour` (a per-vertex vec4 colour) draws 1326 of 1326 pixels within 1 of
-    the barycentric reference; a vec2 and a mediump vec4 draw right too (HW).
-  - The pixel task needs a sample after the iteration: the primary samples a 64 x 64
-    texture it reserves per frame, into the register after the varying, which the
-    program never reads (`f->va.iter_tex`).
-  - The vertex side carries up to 8 sets of 2-4 components to the TA (output select
-    dwords, the set sizes word, the VDM output field; HW for one and two).
-  - Open: a second set in the pixel task (blocker 1). Until then a fragment program
-    with more than one iterated set is not drawn (LOUD STUB in `usse2_unsupported`).
+- **Status (round 35, sgx544-a31.md): done on the tablet.**
+  - `sgx_tri544 colour`, `mediump`, `vec2`, `two` (vec4 x vec2) and `two4` (two vec4s) draw
+    1326 of 1326 pixels within 1 of the barycentric reference; `two` at 256 too (HW).
+  - The pixel task iterates with no sample and no DOUTT (DOUTU word 1 = 6, one DOUTI per
+    set, b25 on the last); the per-frame dummy texture is gone.
+  - Up to two iterated sets a fragment program (`SGXWS_544_PIXEL_ITERS_MAX`); more is a
+    LOUD STUB in `usse2_unsupported`.
 
 ### M5. A textured quad
 
@@ -698,25 +694,17 @@ it; the rest is a loud stub on blocker 1 (section 4).
   included.
 - **Known first:**
   - **Uniforms:** an SA load, or per-value `limm` specialization (2.2).
-  - **Depth:** depth test and depth buffer across triangles (U; the clear's ISP words are
-    the only ones known).
+  - **Depth:** done within a render (round 35): the ISPA per draw, the clear depth as the
+    background depth. Culling is open (blocker 1).
 - **Test:** `mesa/tests/sgx_es2gears.c -p 256 256 -o frame.rgba -f 10`, compared with a CPU
   reference frame (`sgx_cpugears`, same geometry).
 
 ## 4. Blockers known today
 
-1. **A second varying set needs a second iteration that lands.**
-   - One DOUTI that iterates a set and samples, then a DOUTT, works (HW): that is how one
-     varying is drawn, with a throw-away sample (M4 status).
-   - No form iterates without a sample: b11 clear, b0-3 = 15, b26-27 = 3 with DOUTU word
-     1 0x2 run but write nothing (pa keeps the last job's values); with word 1 0x6, or
-     0xa and no sample, or a DOUTI with no sample followed by a DOUTT, the task times out
-     (HW, round 33).
-   - Two DOUTIs (iterate-only, then iterate or sample-only + DOUTT) timed out three times
-     in the Mesa layout (24 data words); in the blit layout (sgx544-a31.md "DOUTI on
-     hardware", z1-z6) the second's iteration was never seen.
-   - Blocks two varyings, so kmscube's textured modes and anything with a colour and a
-     texture coordinate.
+1. **Face culling (round 35).** The MTE word's b0-1 cull nothing on this core; b16 is
+   needed to draw. MTE b9-15 and b29-31 and the ISPA's unknown bits are untried. Until
+   the field is found a culling draw draws both faces (LOUD STUB). Varyings (the old
+   blocker 1) are solved: round 34/35.
 2. **The register numbering of the move/pack (0x07, 0x08) and the integer classes.**
    - Probes are queued. Until then the backend cannot place a move's source or a pack's
      destination except as the one HW word (dst o0).
@@ -743,8 +731,10 @@ it; the rest is a loud stub on blocker 1 (section 4).
    - **Window above 16 registers** is untried (20-28), and b30 hung. This caps a program's
      temporaries plus pa at 16.
    - **Texture state words:** only one size/format is known.
-   - **Depth/stencil state** in the host-written object (the ISP words) is known only for
-     the clear.
+   - **Depth/stencil:** the depth test works within a render (round 35); stencil and a
+     stored or loaded depth buffer are untried.
+   - **Face culling:** the cull field is not found on this core (round 35); both faces
+     are drawn.
    - **o0 persists across runs** (HW): every hardware test must change its expected colour
      between runs, or it can pass on a stale value.
 

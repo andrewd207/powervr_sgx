@@ -262,3 +262,40 @@ for _p in os.environ.get("UK_XFER_EXTRA", "").split(","):
     if _r % 4 or not 0 <= _r < 0x4000 or not 17 <= _w < 112:
         raise ValueError(f"UK_XFER_EXTRA: {_p} is not reg:word (reg < 0x4000, 4-aligned; word 17-111)")
     XFER_EXTRA.append((_r, _w))
+
+# ---- the render form of the 3D kick (C 2026-12-15, round 20) -----------------
+# A render job's 3D (a TA scene's, not a copy's) comes as its own kernel CCB
+# command, CMD_RENDER_3D, with the same transfer command and context as
+# CMD_TRANSFER; k_render3d runs it. It differs from k_transfer's in the order a
+# working render's 3D kick has (O, sgx544-a31.md, rounds 18-20): the 3D's
+# registers first (T3_CMD; never 0x063c, 0x0480 or 0x043c, which the host's
+# DPM steps own), then the cache invalidates 0x0a08, 0x0ad4, 0x0ae0, then
+# 0x043c = 1, a wait for 0x0138 & 5, acknowledged in 0x0140, then 0x050c from
+# 0x0408, the BIF routing and the start. The render completes only when both
+# EVENT_STATUS b18 (end of render) and b0 (the DPM's 3D memory freed) have come,
+# in either order; then, if 0x063c is set, it is committed once more (0x06a4 = 1,
+# EVENT_STATUS b0) and cleared, and 0x0658 is put back to 0 (ours: a copy runs
+# with it 0). The host's DPM steps (move, 0x063c = 2 and its commit, 0x0658 = 1)
+# stay in the driver, at the TA pass's hand-over. The image declares it with
+# feature bit 7 (FEATURE_RENDER_3D), so a driver sends CMD_RENDER_3D only to
+# an image that has it.
+RENDER_3D_FORM = True
+CMD_RENDER_3D = 8
+# The control block's +0xac: the halves the render form still waits for
+# (0: none in flight). A free word: no other use's.
+SC_XFER_RENDER = 0x2b
+XR_WAIT_END = 0x1            # EVENT_STATUS b18 still to come
+XR_WAIT_FREE = 0x2           # EVENT_STATUS b0 still to come
+XR_WAIT_BOTH = XR_WAIT_END | XR_WAIT_FREE
+EV_RENDER_END = 0x40000      # EVENT_STATUS b18, the end of a render
+EV_DPM_3D_FREE = 0x1         # EVENT_STATUS b0, the DPM's 3D memory freed
+CR_DPM_063C = 0x63c          # the render's DPM mode, committed through 0x06a4
+CR_DPM_COMMIT = 0x6a4        # 1: commit 0x063c; EVENT_STATUS b0 when done
+DPM_COMMIT_RUN = 1
+CR_DPM_0658 = 0x658          # 1 for a render, 0 for a copy
+DPM_0658_COPY = 0
+CR_3D_HANDSHAKE = 0x43c      # 1 after the render's invalidates
+HANDSHAKE_3D_RUN = 1
+HANDSHAKE_DONE_3D = 0x5      # 0x0138's bits for it, acknowledged in 0x0140
+CR_REGION_ARRAY = 0x50c      # set from 0x0408 before the start
+CR_REGION_HEADERS = 0x408

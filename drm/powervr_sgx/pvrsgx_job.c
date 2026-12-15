@@ -784,7 +784,8 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 			WRITE_ONCE(dir_list0_live, true);
 		}
 		pvrsgx_transfer_job_build(job, data);
-		err = pvrsgx_ccb_send(sdev, PVRSGX_KCMD_TRANSFER, data, &job->ccb_seq);
+		err = pvrsgx_ccb_send(sdev, job->transfer.render_3d ? PVRSGX_KCMD_RENDER_3D :
+				      PVRSGX_KCMD_TRANSFER, data, &job->ccb_seq);
 		if (err) {
 			mutex_lock(&sdev->kobj_lock);
 			sdev->transfers_submitted--;

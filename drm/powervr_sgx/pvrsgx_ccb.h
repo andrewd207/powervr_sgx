@@ -27,6 +27,12 @@ enum pvrsgx_kcmd {
 	PVRSGX_KCMD_TRANSFER = 1,
 	PVRSGX_KCMD_POWER = 3,
 	PVRSGX_KCMD_PROCESS_QUEUES = 7,
+	/*
+	 * A render job's 3D on an SGX544, in the render form: a transfer's command
+	 * and context, the 3D kicked in a render's order and completed on both the
+	 * end of render and the DPM's memory free (PVRSGX_UKFW_FEATURES_RENDER_3D).
+	 */
+	PVRSGX_KCMD_RENDER_3D = 8,
 	PVRSGX_KCMD_MAX = 11
 };
 

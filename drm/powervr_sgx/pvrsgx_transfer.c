@@ -334,6 +334,15 @@ static int sgx544_render_rtds_size(struct drm_file *file, struct pvrsgx_job *job
 	return err;
 }
 
+/*
+ * Bring-up (SGX544, default 1): a render job with a TA scene goes to the
+ * microkernel as PVRSGX_KCMD_RENDER_3D when its image has the render form; 0
+ * sends it as a plain transfer, as before the render form.
+ */
+static bool pvrsgx_sgx544_render_3d = true;
+module_param_named(sgx544_render_3d, pvrsgx_sgx544_render_3d, bool, 0644);
+MODULE_PARM_DESC(sgx544_render_3d, "Bring-up (SGX544): a render job's 3D in the microkernel's render form, when the image has it (default 1)");
+
 int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job *job,
 				       const struct drm_powervr_sgx_job *in)
 {
@@ -420,6 +429,8 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 	 * ring, its completion, reset and dump. The trace and fdinfo count it so.
 	 */
 	job->type = DRM_POWERVR_SGX_JOB_TYPE_TRANSFER;
+	tj->render_3d = rj->nkicks && pvrsgx_sgx544_render_3d &&
+			(sdev->fw.features & PVRSGX_UKFW_FEATURES_RENDER_3D_FLAG);
 	return 0;
 }
 
@@ -596,7 +607,8 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 	sgx_wr(sdev, SGX544_CR_RGN_ARRAY, rgn);
 	sgx_wr(sdev, SGX544_CR_RGN_WALK, rgn);
 	sgx_wr(sdev, SGX544_XFER_WALK_CTL, SGX544_XFER_WALK_ON_VAL);
-	sgx_wr(sdev, SGX544_XFER_DEALLOC_3D, SGX544_XFER_DEALLOC_DONE_VAL);
+	if (!job->transfer.dpm_committed)
+		sgx_wr(sdev, SGX544_XFER_DEALLOC_3D, SGX544_XFER_DEALLOC_DONE_VAL);
 	sgx_wr(sdev, SGX544_XFER_REG_048C, SGX544_XFER_STOCK_ONE_VAL);
 	sgx_wr(sdev, SGX544_XFER_REG_0490, SGX544_XFER_STOCK_ONE_VAL);
 	sgx_wr(sdev, SGX544_XFER_REG_04CC, SGX544_XFER_STOCK_04CC_VAL);

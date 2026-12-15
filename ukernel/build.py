@@ -54,6 +54,7 @@ GUESSES = {}      # a USSE2 build's UK_USSE2_GUESS forms used: form -> (count, "
 # The image's declared capability bits, named as the driver names them
 # (drm/powervr_sgx/pvrsgx_fw.h, PVRSGX_UKFW_*).
 FEATURE_DCU_INVAL = 1 << 6       # the image invalidates the data cache itself
+FEATURE_RENDER_3D = 1 << 7       # it runs CMD_RENDER_3D, a render job's 3D in the render form
 FEATURE_XFER_BANK_ALL = 1 << 16  # all-data-master transfer bank routing (Cedarview 1.0.13 B)
 
 
@@ -199,6 +200,8 @@ def main():
     # its one-shot invalidate at init out (pvrsgx_fw.c, sgx544_cache_on()).
     if getattr(ukernel, "EVENT_DCU_INVAL", False) and getattr(ukernel, "XFER_CACHE_INVAL", False):
         features |= FEATURE_DCU_INVAL
+    if getattr(ukernel, "RENDER_3D_FORM", False):
+        features |= FEATURE_RENDER_3D
     if ukernel.XFER_BANK_ALL:
         features |= FEATURE_XFER_BANK_ALL
     build_id = os.environ.get("UK_BUILD_ID", "dev")

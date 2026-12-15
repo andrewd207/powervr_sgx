@@ -1309,13 +1309,17 @@ static int scene_load(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
  *  b1: after it: 0x063c = 2, committed (master 0x4a58 b0 clear, 0x06a4 = 1, a wait
  *      for EVENT_STATUS b0, acked, 0x4a58 back), and 0x0658 = 1.
  *  b2: before the hand-over: master 0x4800's b31 set.
+ *  b3: without b1: 0x0658 = 1 alone, after the hand-over.
+ *  b4: without b1: b1's commit alone, 0x0658 left as it is.
  */
 static unsigned int pvrsgx_sgx544_ta_render_dpm;
 module_param_named(sgx544_ta_render_dpm, pvrsgx_sgx544_ta_render_dpm, uint, 0644);
-MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): the render's DPM steps around the hand-over: b0 the state moved to the 3D, b1 0x063c = 2 committed and 0x0658 = 1, b2 master 0x4800 b31 (default 0)");
+MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): the render's DPM steps around the hand-over: b0 the state moved to the 3D, b1 0x063c = 2 committed and 0x0658 = 1, b2 master 0x4800 b31, b3 0x0658 = 1 alone, b4 the commit alone (default 0)");
 #define SGX544_TA_RENDER_DPM_MOVE_FLAG		BIT(0)
 #define SGX544_TA_RENDER_DPM_COMMIT_FLAG	BIT(1)
 #define SGX544_TA_RENDER_DPM_MASTER_FLAG	BIT(2)
+#define SGX544_TA_RENDER_DPM_0658_FLAG		BIT(3)	/* 0x0658 = 1 alone, without b1's commit */
+#define SGX544_TA_RENDER_DPM_COMMIT_ONLY_FLAG	BIT(4)	/* b1's commit without its 0x0658 = 1 */
 #define SGX544_TA_DPM_SLOT_B3_FLAG		BIT(3)	/* cleared for the move */
 #define SGX544_TA_DPM_065C			0x065c	/* 1 while the state is moved */
 #define SGX544_TA_DPM_065C_MOVE_VAL		1
@@ -1380,8 +1384,8 @@ static int scene_dpm_move(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta, 
 	return 0;
 }
 
-/* b1's steps: 0x063c = 2, committed, and 0x0658 = 1. */
-static int scene_dpm_commit(struct pvrsgx_device *sdev, u32 pd)
+/* b1's steps: 0x063c = 2, committed, and 0x0658 = 1 (with @render_0658). */
+static int scene_dpm_commit(struct pvrsgx_device *sdev, u32 pd, bool render_0658)
 {
 	u32 m = sgx_rd(sdev, SGX544_MASTER_4A58);
 	int err;
@@ -1398,8 +1402,9 @@ static int scene_dpm_commit(struct pvrsgx_device *sdev, u32 pd)
 	ta_wr(sdev, SGX544_MASTER_4A58, m);
 	if (err)
 		return err;
-	ta_wr(sdev, SGX544_TA_DPM_0658, SGX544_TA_DPM_0658_RENDER_VAL);
-	drm_info(&sdev->base, "ta: 0x063c committed, 0x0658 = 1\n");
+	if (render_0658)
+		ta_wr(sdev, SGX544_TA_DPM_0658, SGX544_TA_DPM_0658_RENDER_VAL);
+	drm_info(&sdev->base, "ta: 0x063c committed%s\n", render_0658 ? ", 0x0658 = 1" : "");
 	return 0;
 }
 
@@ -1422,8 +1427,12 @@ static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	pvrsgx_ta_handover(sdev, 0);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
 		      SGX544_TA_WAIT_HANDOVER, pd);
-	if (!err && (rd & SGX544_TA_RENDER_DPM_COMMIT_FLAG))
-		err = scene_dpm_commit(sdev, pd);
+	if (!err && (rd & (SGX544_TA_RENDER_DPM_COMMIT_FLAG | SGX544_TA_RENDER_DPM_COMMIT_ONLY_FLAG))) {
+		err = scene_dpm_commit(sdev, pd, rd & SGX544_TA_RENDER_DPM_COMMIT_FLAG);
+		job->transfer.dpm_committed = !err;
+	}
+	else if (!err && (rd & SGX544_TA_RENDER_DPM_0658_FLAG))
+		ta_wr(sdev, SGX544_TA_DPM_0658, SGX544_TA_DPM_0658_RENDER_VAL);
 	if (!err)
 		ta_dump(job);
 	return err;

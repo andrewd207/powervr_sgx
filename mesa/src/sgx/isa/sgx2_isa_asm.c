@@ -55,6 +55,9 @@ static const char *const tm_type[] = {"byte", "word", "dword", "tm3"};
 static const char *const fmt8[] = {"u8", "s8", "o8"};
 static const char *const imae_t2[] = {"u16", "s16", "u32", "x3"};
 static const char *const emit_tgt[] = {"t0", "t1", "t2", "t3"};
+static const char *const smp_dim[] = {"1d", "2d", "3d", "dim3"};
+static const char *const smp_lod[] = {NULL, "bias", "lod", "grad"};
+static const char *const smp_cfmt[] = {NULL, "f16", "c10", "cfmt3"};
 
 static const char *const test_alu[64] = {
    [0x00] = "fadd",    [0x03] = "fsubflr", [0x04] = "frcp",
@@ -147,6 +150,31 @@ pairs_r(const struct sgx2_isa_instr *I, unsigned k)
    if (I->opc == SGX2_ISA_OPC_TESTMASK)
       return k != 1;
    return I->opc == SGX2_ISA_OPC_TEST && k >= 2;
+}
+
+/*
+ * Whether an operand's field counts register pairs (field n is
+ * bank(2n)). smp counts pairs in every bank and every slot (usse2-isa.md
+ * "0x1c: texture reads"); the other pair classes only count bank r (and
+ * only in the slots pairs_r() names), so their other banks keep the
+ * field's number and are not checked.
+ */
+static bool
+counts_pairs(const struct sgx2_isa_instr *I, unsigned k,
+	     const struct sgx2_isa_src *o)
+{
+   switch (o->file) {
+   case SGX2_ISA_FILE_R:
+   case SGX2_ISA_FILE_O:
+   case SGX2_ISA_FILE_PA:
+   case SGX2_ISA_FILE_SA:
+      break;
+   default:
+      return false;
+   }
+   if (I->opc == SGX2_ISA_OPC_SMP)
+      return true;
+   return pairs_r(I, k) && o->file == SGX2_ISA_FILE_R;
 }
 
 /*
@@ -329,11 +357,22 @@ is_bitwise(enum sgx2_isa_opc opc)
    }
 }
 
-/* The float forms, whose operands are register pairs. */
+/* The float forms, whose operands are register pairs (smp's are pairs
+ * too but it is not a float form: its operands go through the generic
+ * check). */
 static bool
 is_pair_form(enum sgx2_isa_opc opc)
 {
-   return sgx2_isa_opc_class(opc) != SGX2_ISA_CLASSES;
+   switch (sgx2_isa_opc_class(opc)) {
+   case SGX2_ISA_CLASS_VAL_FMA:
+   case SGX2_ISA_CLASS_VAL_FALU:
+   case SGX2_ISA_CLASS_VAL_FDP:
+   case SGX2_ISA_CLASS_VAL_FSCALAR:
+   case SGX2_ISA_CLASS_VAL_MOVE:
+      return true;
+   default:
+      return false;
+   }
 }
 
 static const char *too_wide(const struct sgx2_isa_instr *I);
@@ -957,6 +996,23 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
       } else {
          pat = nops == 4 ? "PD12" : "P12";
       }
+   } else if (!strcmp(base, "smp")) {
+      if (nparts < 2 || (v = LOOKUP(smp_dim, parts[1])) < 0)
+         return fail(&c, "bad smp dim '%s'", parts[1]);
+      I->dim = v;
+      for (unsigned i = 2; i < nparts; i++) {
+         if ((v = LOOKUP(smp_lod, parts[i])) > 0)
+            I->lod = v;
+         else if ((v = LOOKUP(smp_cfmt, parts[i])) > 0)
+            I->cfmt = v;
+         else
+            return fail(&c, "bad smp suffix '%s'", parts[i]);
+      }
+      I->opc = SGX2_ISA_OPC_SMP;
+      pat = I->lod ? "D012" : "D01";
+      if (!I->lod) {
+         I->src[2].file = SGX2_ISA_FILE_IMM; /* the unused-source pattern */
+      }
    } else if (!strcmp(base, "ld") || !strcmp(base, "st")) {
       int am = nparts == 3 ? LOOKUP(ld_am, parts[1]) : -1;
       int sz = nparts == 3 ? LOOKUP(ld_size, parts[2]) : -1;
@@ -1066,11 +1122,10 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
    if (I->opc == SGX2_ISA_OPC_STR &&
        (I->src[1].file != SGX2_ISA_FILE_R || I->src[1].fmt))
       return fail(&c, "str's source is a temporary%s", "");
-   /* test's sources and testmask's operands count bank r in pairs */
+   /* a slot whose field counts register pairs takes an even number */
    for (unsigned k = 0; k < 4; k++) {
       const struct sgx2_isa_src *o = k ? &I->src[k - 1] : &I->dst;
-      if (pairs_r(I, k) && o->file == SGX2_ISA_FILE_R &&
-          o->num % SGX2_ISA_REGS_PER_PAIR) {
+      if (counts_pairs(I, k, o) && o->num % SGX2_ISA_REGS_PER_PAIR) {
          char num[16];
          snprintf(num, sizeof(num), "r%u", o->num);
          return fail(&c, "this field counts register pairs: %s is odd", num);
@@ -1092,7 +1147,8 @@ opnd_fits(const struct sgx2_isa_src *o, bool wide_imm, bool i_bank, bool pairs)
    /* under format select a number keeps 6 bits, a register half 5 */
    unsigned max = o->fmt != SGX2_ISA_FMT_NONE ? 63 : 127;
 
-   if (pairs && o->file == SGX2_ISA_FILE_R)
+   /* counts_pairs() only names register banks, so pairs alone decides */
+   if (pairs)
       return o->num <= max * SGX2_ISA_REGS_PER_PAIR;
 
    switch (o->file) {
@@ -1118,11 +1174,12 @@ opnd_fits(const struct sgx2_isa_src *o, bool wide_imm, bool i_bank, bool pairs)
 static const char *
 too_wide(const struct sgx2_isa_instr *I)
 {
-   if (!opnd_fits(&I->dst, false, I->opc != SGX2_ISA_OPC_LD, pairs_r(I, 0)))
+   if (!opnd_fits(&I->dst, false, I->opc != SGX2_ISA_OPC_LD,
+                  counts_pairs(I, 0, &I->dst)))
       return "the destination";
    for (unsigned k = 0; k < 3; k++) {
       if (!opnd_fits(&I->src[k], k == 2 && is_bitwise(I->opc), k != 0,
-                     pairs_r(I, k + 1)))
+                     counts_pairs(I, k + 1, &I->src[k])))
          return k == 0 ? "src0" : k == 1 ? "src1" : "src2";
    }
    if (I->rpt > (is_int(I->opc) ? 8 : 16))

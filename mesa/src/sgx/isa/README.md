@@ -150,7 +150,8 @@ below.
 `sgx2.xml` describes the USSE2 classes the microkernel uses, from
 [usse2-isa.md](../../../../docs/porting/cores/usse2-isa.md): test and
 testmask (0x09, 0x0f), the bitwise classes (0x0a-0x0d), ima16, imae and
-ima32 (0x14, 0x15, 0x1a), ld and st (0x1d, 0x1e), and the special class's
+ima32 (0x14, 0x15, 0x1a), the texture read smp (0x1c), ld and st
+(0x1d, 0x1e), and the special class's
 nop, br, ba, lapc, wdf, emit, smlsi and limm (0x1f), and the single word
 `00000000 fa440700`; and of the float classes, fma (0x00), the two-source
 ops (0x01), the dot products (0x03), the scalar functions (0x06) and the
@@ -194,6 +195,15 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
 - `ldr rD, #idx` and `str #idx, rS` are the core register accesses with an
   immediate word index (0-16383); `ldr`'s destination field counts register
   pairs, so the assembler refuses an odd `rD`;
+- `smp.<dim>[.f16|.c10][.bias|.lod|.grad] dst, coord, state[, lod]` (class
+  0x1c) is the dependent texture read: the coordinate, the texture state and
+  the lod source count register pairs in every bank, and the destination
+  too; with no lod mode the lod source is the unused pattern (the SGX545's,
+  printed as part of the three-operand form); the state's numbering is not
+  settled by any word seen (all are `sa0`). h1, h5-6 and h19-22 are never
+  set in the words the page quotes, and h12-15 is open: they print as
+  `h1=n`, `h5_6=n`, `h19_22=n` and `h12_15=n`, only when they differ from
+  their usual value (0);
 - `fa440700` is the word `00000000 fa440700`, spelled as its high word
   because what it does is unknown (an event task needs it between `emit`
   and `nop [end]` for the emitted task to start); it has no fields;
@@ -234,6 +244,7 @@ there.
 | test (0x09), destination | the field (not known) | the field |
 | testmask (0x0f), sources and destination | pairs | the field (not known) |
 | ldr's destination | pairs | (r only) |
+| smp (0x1c), every slot | pairs | pairs (the state slot is not settled: every word seen has field 0) |
 | ima16, imae, ima32, the bitwise classes, limm, ld, st, str | single | single |
 
 Under format select (test's `fmt`) the test classes keep the F16 / C10

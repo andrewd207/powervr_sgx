@@ -250,6 +250,9 @@ const struct sgx2_isa_unnamed_field
       U(C08, H17_21, "h17_21"),
       U(C08, H23, "h23"),
       U(C08, H24_26, "h24_26"),
+      U(C1C, H1, "h1"),
+      U(C1C, H5_6, "h5_6"),
+      U(C1C, H19_22, "h19_22"),
 #define UF(cls, bits, text, form)                                              \
    [SGX2_ISA_UNNAMED_##cls##_##bits] = {#cls "_" #bits, text,                  \
                                         SGX2_ISA_##cls##_##bits##_VAL_USUAL,   \
@@ -306,6 +309,9 @@ sgx2_isa_rpt(const struct sgx2_isa_instr *instr)
 #define SGX2_DST(m)    SGX2_OPND(_dst, m, &src->dst)
 #define SGX2_SRC(n, m) SGX2_OPND(_src, m, &src->src[n])
 #define SGX2_SRC0()    SGX2_OPND(_src0, 0, &src->src[0])
+/* smp: the coord and the lod source count pairs in every bank (MODE 4) */
+#define SGX2_SRC0P()   SGX2_OPND(_src0, 4, &src->src[0])
+#define SGX2_DST1P()   SGX2_OPND(_dst1, 4, &src->dst)
 /* Pair operands: NUM | BANK << 6 */
 #define SGX2_PDST()    SGX2_OPND(_pdst, 0, &src->dst)
 #define SGX2_PSRC(n)   SGX2_OPND(_psrc, 0, &src->src[n])
@@ -365,7 +371,7 @@ sgx2_isa_unknown_opc(unsigned cls)
       [0x12] = SGX2_ISA_OPC_UNKNOWN_C12, [0x13] = SGX2_ISA_OPC_UNKNOWN_C13,
       [0x16] = SGX2_ISA_OPC_UNKNOWN_C16, [0x17] = SGX2_ISA_OPC_UNKNOWN_C17,
       [0x18] = SGX2_ISA_OPC_UNKNOWN_C18, [0x19] = SGX2_ISA_OPC_UNKNOWN_C19,
-      [0x1b] = SGX2_ISA_OPC_UNKNOWN_C1B, [0x1c] = SGX2_ISA_OPC_UNKNOWN_C1C,
+      [0x1b] = SGX2_ISA_OPC_UNKNOWN_C1B,
    };
 
    return cls < 32 ? opc[cls] : SGX2_ISA_OPC_NONE;
@@ -415,6 +421,8 @@ sgx2_isa_opc_class(enum sgx2_isa_opc opc)
    case SGX2_ISA_OPC_PCK:
    case SGX2_ISA_OPC_VMOV:
       return SGX2_ISA_CLASS_VAL_MOVE;
+   case SGX2_ISA_OPC_SMP:
+      return SGX2_ISA_CLASS_VAL_SMP;
    default:
       return SGX2_ISA_CLASSES;
    }

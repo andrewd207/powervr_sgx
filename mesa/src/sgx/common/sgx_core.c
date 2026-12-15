@@ -114,7 +114,8 @@ static const struct sgx_core sgx_cores[] = {
       .usse = SGX_USSE2,           /* [HW] */
       .verified_on = NULL,         /* nothing GL has run yet */
 
-      .max_texture_size = 64,      /* [HW] the one texture size run */
+      .max_texture_size = 256,     /* [HW] the 256x256 target run (a texture
+                                    * is a target: the FBO tests) */
       .max_cube_levels = 1,        /* [G] */
       .samplers = 1,               /* [HW] one sample, in the PDS */
       .vs_inputs = 16,             /* [G] */
@@ -128,8 +129,9 @@ static const struct sgx_core sgx_cores[] = {
       .max_iters = 1,              /* [HW] */
       .max_samples = 1,            /* [HW] */
       .fragcoord_iter = 14,        /* [D] */
-      .rt_max_width = 64,          /* [HW] the 64x64 target run */
-      .rt_max_height = 64,
+      .rt_max_width = 256,         /* [HW] the 256x256 target run, two
+                                    * cores (sgx544-a31.md round 27) */
+      .rt_max_height = 256,
       .rt_max_samples = 1,
       .line_width_max = 1,         /* [G] */
       .point_size_max = 1,         /* [G] */

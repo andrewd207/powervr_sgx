@@ -5,9 +5,14 @@
 
 /*
  * sgx_tri544: the SGX544's first Mesa triangle (docs/porting/cores/
- * sgx544-mesa-plan.md, M2). Clears a 64x64 RGBA texture (stored BGRA8888)
- * to blue through an FBO, draws one red triangle (8,8) (60,8) (8,60) with
- * a constant-colour program, reads the pixels back and counts them.
+ * sgx544-mesa-plan.md, M2). Clears an N x N RGBA texture (stored BGRA8888;
+ * size=N, 64 by default, 128 or 256) to blue through an FBO, draws one red
+ * triangle (8,8) (F,8) (8,F) with a constant-colour program, reads the
+ * pixels back and counts them. F is the far vertex of the blit's working
+ * draw at that size: 60 at 64, 120 at 128, 250 at 256 (sgx544-a31.md
+ * rounds 14, 15 and 25-27). 256 crosses all four macrotiles, which takes
+ * the per-core region arrays. "full" draws (0,0) (2N,0) (0,2N) instead,
+ * which covers every pixel and so every macrotile.
  *
  * The SGX544's draws have no viewport transform yet, so the vertex shader
  * passes window pixels through as gl_Position (w 1). z is 0.5, the depth of
@@ -19,14 +24,16 @@
  * hardware's own run drew this triangle in (sgx544-a31.md, round 14);
  * "arrays" draws 0, 1, 2 with glDrawArrays instead (the other winding).
  *
- *   sgx_tri544 [arrays] [z=<f>] [w1]
+ *   sgx_tri544 [size=64|128|256] [full] [arrays] [z=<f>] [w1]
  *
  * Prints the pixels that differ from the clear colour, the ones of the
  * triangle's colour, and their box, then each row whose run differs from
- * the expected one. Exit 0 when 1326 pixels (51 * 52 / 2 under the fill
- * rule) differ and all of them are red; the box should be (8,8)-(58,58) (rows counted from the top
- * of the target's memory: (8,5)-(58,55) would be the same triangle read
- * upside down).
+ * the expected one. With legs of L = F - 8 pixels the fill rule takes
+ * L (L - 1) / 2 pixels, box (8,8)-(F-2,F-2): 1326 and (8,8)-(58,58) at 64,
+ * 6216 at 128, 29161 at 256; "full" takes N * N, box (0,0)-(N-1,N-1). Exit
+ * 0 when that many differ and all of them are red. Rows are counted from
+ * the top of the target's memory: (8,5)-(58,55) at 64 would be the
+ * triangle read upside down.
  */
 
 #include <stdio.h>
@@ -35,12 +42,17 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 
-#define SIZE_PX        64
-#define WANT_PIXELS    1326
-#define WANT_BOX_LO    8
-#define WANT_BOX_HI    58
-/* row y's expected run: x from WANT_BOX_LO to WANT_ROW_SUM - y */
-#define WANT_ROW_SUM   (WANT_BOX_LO + WANT_BOX_HI)
+#define SIZE_PX_DEFAULT 64
+#define SIZE_PX_MAX    256
+#define TRI_NEAR_PX    8   /* the triangle's corner, x and y */
+/* the last pixel inside a hypotenuse whose far vertex is at F: F - 2 */
+#define TRI_HI_INSET   2
+#define FULL_SCALE     2   /* "full": legs of twice the target */
+/* each size and its far vertex, the blit's */
+static const struct {
+   unsigned px, far;
+} sizes[] = {{64, 60}, {128, 120}, {256, 250}};
+#define PROBE_PX       16  /* the pixel printed besides (0,0) */
 #define ROWS_SHOWN_MAX 16
 #define DEFAULT_Z      0.5f
 
@@ -54,11 +66,11 @@ static const char fs_src[] =
    "precision mediump float;\n"
    "void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
 
-/* x, y (pixels), z (set from z=), w */
+/* x, y (pixels), z (set from z=), w; x and y set from the size */
 static GLfloat verts[3][4] = {
-   {8.0f, 8.0f, DEFAULT_Z, 1.0f},
-   {60.0f, 8.0f, DEFAULT_Z, 1.0f},
-   {8.0f, 60.0f, DEFAULT_Z, 1.0f},
+   {0, 0, DEFAULT_Z, 1.0f},
+   {0, 0, DEFAULT_Z, 1.0f},
+   {0, 0, DEFAULT_Z, 1.0f},
 };
 static const GLushort indices[3] = {1, 0, 2};
 
@@ -83,16 +95,18 @@ shader(GLenum type, const char *src)
 int
 main(int argc, char **argv)
 {
-   int arrays = 0, w1 = 0, shown = 0;
+   int arrays = 0, w1 = 0, full = 0, shown = 0;
+   unsigned size = SIZE_PX_DEFAULT, far = 0, lo, hi, want;
    float z = DEFAULT_Z;
    EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
    static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
                                   EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
                                   EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
-   static const EGLint sattr[] = {EGL_WIDTH, SIZE_PX, EGL_HEIGHT, SIZE_PX, EGL_NONE};
+   static const EGLint sattr[] = {EGL_WIDTH, SIZE_PX_DEFAULT, EGL_HEIGHT, SIZE_PX_DEFAULT,
+                                  EGL_NONE};
    static const EGLint xattr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-   static unsigned char px[SIZE_PX * SIZE_PX * 4];
-   unsigned differ = 0, red = 0, x0 = SIZE_PX, y0 = SIZE_PX, x1 = 0, y1 = 0;
+   static unsigned char px[SIZE_PX_MAX * SIZE_PX_MAX * 4];
+   unsigned differ = 0, red = 0, x0, y0, x1 = 0, y1 = 0;
    EGLConfig cfg;
    EGLSurface surf;
    EGLContext ctx;
@@ -104,13 +118,35 @@ main(int argc, char **argv)
          arrays = 1;
       else if (!strcmp(argv[i], "w1"))
          w1 = 1;
+      else if (!strcmp(argv[i], "full"))
+         full = 1;
       else if (!strncmp(argv[i], "z=", 2))
          z = strtof(argv[i] + 2, NULL);
-      else {
-         fprintf(stderr, "usage: sgx_tri544 [arrays] [z=<f>] [w1]\n");
-         return 2;
-      }
+      else if (!strncmp(argv[i], "size=", 5))
+         size = strtoul(argv[i] + 5, NULL, 10);
+      else
+         size = 0;
    }
+   for (unsigned k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++)
+      if (sizes[k].px == size)
+         far = sizes[k].far;
+   if (!far) {
+      fprintf(stderr, "usage: sgx_tri544 [size=64|128|256] [full] [arrays] [z=<f>] [w1]\n");
+      return 2;
+   }
+   /* the triangle and what it should cover: the fill rule's L (L - 1) / 2
+    * for legs of L, or the whole target */
+   if (full) {
+      lo = 0, hi = size - 1, want = size * size;
+      verts[1][0] = verts[2][1] = (GLfloat)(FULL_SCALE * size);
+   } else {
+      unsigned legs = far - TRI_NEAR_PX;
+
+      lo = TRI_NEAR_PX, hi = far - TRI_HI_INSET, want = legs * (legs - 1) / 2;
+      verts[0][0] = verts[0][1] = verts[1][1] = verts[2][0] = TRI_NEAR_PX;
+      verts[1][0] = verts[2][1] = (GLfloat)far;
+   }
+   x0 = y0 = size;
    for (unsigned v = 0; v < 3; v++)
       verts[v][2] = z;
 
@@ -129,7 +165,7 @@ main(int argc, char **argv)
    glGenTextures(1, &tex);
    glBindTexture(GL_TEXTURE_2D, tex);
    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SIZE_PX, SIZE_PX, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
    glGenFramebuffers(1, &fbo);
    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
@@ -145,7 +181,7 @@ main(int argc, char **argv)
    glLinkProgram(prog);
    glUseProgram(prog);
 
-   glViewport(0, 0, SIZE_PX, SIZE_PX);
+   glViewport(0, 0, size, size);
    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
    glClear(GL_COLOR_BUFFER_BIT);
    glEnableVertexAttribArray(0);
@@ -154,11 +190,11 @@ main(int argc, char **argv)
       glDrawArrays(GL_TRIANGLES, 0, 3);
    else
       glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
-   glReadPixels(0, 0, SIZE_PX, SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   glReadPixels(0, 0, size, size, GL_RGBA, GL_UNSIGNED_BYTE, px);
 
-   for (unsigned y = 0; y < SIZE_PX; y++) {
-      for (unsigned x = 0; x < SIZE_PX; x++) {
-         const unsigned char *p = px + 4 * (y * SIZE_PX + x);
+   for (unsigned y = 0; y < size; y++) {
+      for (unsigned x = 0; x < size; x++) {
+         const unsigned char *p = px + 4 * (y * size + x);
 
          if (p[0] == 0 && p[1] == 0 && p[2] == 255 && p[3] == 255)
             continue; /* the clear */
@@ -168,37 +204,38 @@ main(int argc, char **argv)
          x1 = x > x1 ? x : x1, y1 = y > y1 ? y : y1;
       }
    }
-   printf("sgx_tri544 (%s, z %g%s): %u pixels differ from the clear, %u red, box (%u,%u)-(%u,%u); "
-          "pixel (0,0) %02x%02x%02x%02x, (16,16) %02x%02x%02x%02x; glGetError %#x\n",
-          arrays ? "glDrawArrays 0 1 2" : "glDrawElements 1 0 2", z,
-          w1 ? ", w 1.0 in the program" : "", differ, red, x0, y0, x1, y1,
-          px[0], px[1], px[2], px[3], px[4 * (16 * SIZE_PX + 16)],
-          px[4 * (16 * SIZE_PX + 16) + 1], px[4 * (16 * SIZE_PX + 16) + 2],
-          px[4 * (16 * SIZE_PX + 16) + 3], glGetError());
-   /* the rows whose run of differing pixels isn't the expected one */
-   for (unsigned y = 0; y < SIZE_PX && shown < ROWS_SHOWN_MAX; y++) {
-      int lo = -1, hi = -1, n_row = 0;
-      int want_lo = y >= WANT_BOX_LO && y <= WANT_BOX_HI ? WANT_BOX_LO : -1;
-      int want_hi = want_lo < 0 ? -1 : WANT_ROW_SUM - (int)y;
+   printf("sgx_tri544 (%ux%u%s, %s, z %g%s): %u pixels differ from the clear, %u red, "
+          "box (%u,%u)-(%u,%u); expected %u, box (%u,%u)-(%u,%u); pixel (0,0) %02x%02x%02x%02x, "
+          "(%u,%u) %02x%02x%02x%02x; glGetError %#x\n",
+          size, size, full ? ", full" : "", arrays ? "glDrawArrays 0 1 2" : "glDrawElements 1 0 2",
+          z, w1 ? ", w 1.0 in the program" : "", differ, red, x0, y0, x1, y1, want, lo, lo, hi,
+          hi, px[0], px[1], px[2], px[3], PROBE_PX, PROBE_PX,
+          px[4 * (PROBE_PX * size + PROBE_PX)], px[4 * (PROBE_PX * size + PROBE_PX) + 1],
+          px[4 * (PROBE_PX * size + PROBE_PX) + 2], px[4 * (PROBE_PX * size + PROBE_PX) + 3],
+          glGetError());
+   /* the rows whose run of differing pixels isn't the expected one: row y
+    * runs from lo to hi - (y - lo) for the triangle, lo to hi for full */
+   for (unsigned y = 0; y < size && shown < ROWS_SHOWN_MAX; y++) {
+      int r_lo = -1, r_hi = -1, n_row = 0;
+      int want_lo = y >= lo && y <= hi ? (int)lo : -1;
+      int want_hi = want_lo < 0 ? -1 : full ? (int)hi : (int)(lo + hi) - (int)y;
 
-      for (unsigned x = 0; x < SIZE_PX; x++) {
-         const unsigned char *p = px + 4 * (y * SIZE_PX + x);
+      for (unsigned x = 0; x < size; x++) {
+         const unsigned char *p = px + 4 * (y * size + x);
 
          if (p[0] == 0 && p[1] == 0 && p[2] == 255 && p[3] == 255)
             continue;
-         lo = lo < 0 ? (int)x : lo;
-         hi = (int)x;
+         r_lo = r_lo < 0 ? (int)x : r_lo;
+         r_hi = (int)x;
          n_row++;
       }
-      if (lo == want_lo && hi == want_hi && n_row == hi - lo + 1)
+      if (r_lo == want_lo && r_hi == want_hi && n_row == r_hi - r_lo + 1)
          continue;
-      printf("  row %u: %d differ, x %d-%d (expected %d-%d)\n", y, n_row, lo, hi, want_lo,
+      printf("  row %u: %d differ, x %d-%d (expected %d-%d)\n", y, n_row, r_lo, r_hi, want_lo,
              want_hi);
       shown++;
    }
-   if (differ == WANT_PIXELS && (x0 != WANT_BOX_LO || x1 != WANT_BOX_HI ||
-                                 y0 != WANT_BOX_LO || y1 != WANT_BOX_HI))
-      printf("sgx_tri544: the count is right, the box (%u,%u)-(%u,%u) not\n", WANT_BOX_LO,
-             WANT_BOX_LO, WANT_BOX_HI, WANT_BOX_HI);
-   return differ == WANT_PIXELS && red == WANT_PIXELS ? 0 : 1;
+   if (differ == want && (x0 != lo || x1 != hi || y0 != lo || y1 != hi))
+      printf("sgx_tri544: the count is right, the box (%u,%u)-(%u,%u) not\n", lo, lo, hi, hi);
+   return differ == want && red == want ? 0 : 1;
 }

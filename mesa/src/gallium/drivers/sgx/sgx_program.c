@@ -4841,6 +4841,15 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.pds_samples_alone = false;
       opts.split_phases = false;
    }
+   /* a USSE2 core (the SGX544): the compiler's USSE2 backend, with no F16
+    * forms and one phase */
+   if (screen->core->usse == SGX_USSE2) {
+      opts.usse2 = true;
+      opts.f16 = opts.fs_mediump = false;
+      opts.f16_samples = opts.dep_f16_samples = false;
+      opts.pds_samples_alone = false;
+      opts.split_phases = false;
+   }
    if (sgx_compile(nir, &opts, &vary, &out)) {
       fprintf(stderr, "sgx: %s shader did not compile:\n%s\n",
               vertex ? "vertex" : "fragment", out.log ? out.log : "");
@@ -4872,6 +4881,17 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          fclose(fp);
       }
       seq++;
+   }
+   /* A USSE2 program compiles (and dumps, above), but nothing places it
+    * yet: its PDS programs and the TA draw state are not written, and
+    * read_program() reads USSE1 words. */
+   if (opts.usse2) {
+      fprintf(stderr, "sgx: %s shader: compiled for USSE2 (%u instructions), "
+              "but the USSE2 draw path is not built yet\n",
+              vertex ? "vertex" : "fragment", out.n_code);
+      sgx_shader_free(&out);
+      ralloc_free(nir);
+      return false;
    }
    /* phase 1 is straight-line (the compiler splits only such programs): no
     * branch offsets to move there */

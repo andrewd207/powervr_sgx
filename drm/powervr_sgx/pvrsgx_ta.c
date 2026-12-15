@@ -1136,6 +1136,22 @@ MODULE_PARM_DESC(sgx544_ta_scene_regs, "Bring-up (SGX544): reg,value pairs writt
 #define SGX544_TA_SCENE_REG_PAIR_WORDS	2
 #define SGX544_TA_SCENE_REG_MAX		0x10000
 
+/*
+ * Bring-up (SGX544 render scene, round 24):
+ * sgx544_ta_load_sel: 0x0664 at the scene's free-list load, in place of
+ *   SGX544_TA_DPM_STATE_LOAD_HW_VAL (0: that value). The hardware's microkernel
+ *   writes 3 or 7 there, never 1 (O 2026-12-15).
+ * sgx544_ta_scene_pre b0: the 3D's side of the DPM loaded (the hand-over form)
+ *   once before the first TA kick, as the hardware's is always loaded then.
+ */
+static unsigned int pvrsgx_sgx544_ta_load_sel;
+module_param_named(sgx544_ta_load_sel, pvrsgx_sgx544_ta_load_sel, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_load_sel, "Bring-up (SGX544): 0x0664 at a render scene's free-list load (default 0: 1)");
+static unsigned int pvrsgx_sgx544_ta_scene_pre;
+module_param_named(sgx544_ta_scene_pre, pvrsgx_sgx544_ta_scene_pre, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_scene_pre, "Bring-up (SGX544): b0 the 3D's DPM side loaded before a render scene's first TA kick (default 0)");
+#define SGX544_TA_SCENE_PRE_3D_LOAD_FLAG	BIT(0)
+
 /* The free list's load, the state page, the TA's base and the tiling set, the zeros. */
 static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 {
@@ -1157,12 +1173,22 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	ta_wr(sdev, SGX544_TA_DPM_CTL,
 	      ((struct pvrsgx_fw_pb_desc *)kobj_cpu(ta->pb->desc))->pds_threshold);
 	ta_wr(sdev, SGX544_MASTER_480C, SGX544_MASTER_480C_RAW);
-	ta_wr(sdev, SGX544_TA_DPM_STATE_CTL, SGX544_TA_DPM_STATE_LOAD_HW_VAL);
+	ta_wr(sdev, SGX544_TA_DPM_STATE_CTL,
+	      READ_ONCE(pvrsgx_sgx544_ta_load_sel) ?: SGX544_TA_DPM_STATE_LOAD_HW_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_FREE_CTL, SGX544_TA_DPM_FREE_LOAD_VAL);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_FREE_LOADED_FLAG,
 		      SGX544_TA_WAIT_FREE_LIST, pd);
 	if (err)
 		return err;
+	if (READ_ONCE(pvrsgx_sgx544_ta_scene_pre) & SGX544_TA_SCENE_PRE_3D_LOAD_FLAG) {
+		pvrsgx_ta_handover(sdev, 0);
+		err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
+			      SGX544_TA_WAIT_HANDOVER, pd);
+		if (err)
+			return err;
+		drm_info(&sdev->base, "ta: 3D side loaded before the TA: 0x0604 0x%08x 0x0660 0x%08x\n",
+			 sgx_rd(sdev, SGX544_TA_DPM_3D_FREE_HEAD), sgx_rd(sdev, SGX544_TA_DPM_3D_FREE_START));
+	}
 
 	ta_wr(sdev, SGX544_TA_DPM_SLOT, SGX544_TA_DPM_SLOT_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));

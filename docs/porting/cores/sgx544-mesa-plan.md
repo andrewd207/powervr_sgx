@@ -664,10 +664,20 @@ it; the rest is a loud stub on blocker 1 (section 4).
 
 - **Files:** the USSE2 backend for vertex and fragment programs (2.2-2.7); the pixel
   program's iteration (DOUTI) on the SGX544.
-- **Known first:** a DOUTI that iterates without a sample (U, section 4); the vertex
-  program's outputs as the TA takes them (U).
+- **Known first:** a DOUTI that iterates (HW with a sample, round 33); the vertex
+  program's outputs as the TA takes them (HW, round 33).
 - **Test:** `sgx_tricheck` (blended scenes within `SGX_TRICHECK_TOL`); the compiler gtests on
   the encoded words.
+- **Status (round 33, sgx544-a31.md): one varying set works on the tablet.**
+  - `sgx_tri544 colour` (a per-vertex vec4 colour) draws 1326 of 1326 pixels within 1 of
+    the barycentric reference; a vec2 and a mediump vec4 draw right too (HW).
+  - The pixel task needs a sample after the iteration: the primary samples a 64 x 64
+    texture it reserves per frame, into the register after the varying, which the
+    program never reads (`f->va.iter_tex`).
+  - The vertex side carries up to 8 sets of 2-4 components to the TA (output select
+    dwords, the set sizes word, the VDM output field; HW for one and two).
+  - Open: a second set in the pixel task (blocker 1). Until then a fragment program
+    with more than one iterated set is not drawn (LOUD STUB in `usse2_unsupported`).
 
 ### M5. A textured quad
 
@@ -695,12 +705,18 @@ it; the rest is a loud stub on blocker 1 (section 4).
 
 ## 4. Blockers known today
 
-1. **A second varying needs a DOUTI without a sample.**
-   - Every working DOUTI has b11 set and is followed by a DOUTT. b11 clear, or b0-3 = 15
-     with no DOUTT, times out (HW).
-   - The sample also overwrites pa1 (v). So today only one iterated set reaches a pixel
-     task, and only next to a texture.
-   - Blocks M4 route (b), M5 with a colour, and M6.
+1. **A second varying set needs a second iteration that lands.**
+   - One DOUTI that iterates a set and samples, then a DOUTT, works (HW): that is how one
+     varying is drawn, with a throw-away sample (M4 status).
+   - No form iterates without a sample: b11 clear, b0-3 = 15, b26-27 = 3 with DOUTU word
+     1 0x2 run but write nothing (pa keeps the last job's values); with word 1 0x6, or
+     0xa and no sample, or a DOUTI with no sample followed by a DOUTT, the task times out
+     (HW, round 33).
+   - Two DOUTIs (iterate-only, then iterate or sample-only + DOUTT) timed out three times
+     in the Mesa layout (24 data words); in the blit layout (sgx544-a31.md "DOUTI on
+     hardware", z1-z6) the second's iteration was never seen.
+   - Blocks two varyings, so kmscube's textured modes and anything with a colour and a
+     texture coordinate.
 2. **The register numbering of the move/pack (0x07, 0x08) and the integer classes.**
    - Probes are queued. Until then the backend cannot place a move's source or a pack's
      destination except as the one HW word (dst o0).
@@ -736,8 +752,8 @@ it; the rest is a loud stub on blocker 1 (section 4).
 
 1. **The 0x08 pack/movi forms in `sgx2.xml` with their register numbering.** The pack to
    o0 is HW for one word; the numbering is U. This is needed for any computed colour.
-2. **A no-sample DOUTI** (PDS side, but it decides where the backend's inputs come from).
-   It blocks varyings.
+2. **A second iterated set** (PDS side, but it decides where the backend's inputs come from).
+   One set works (round 33); a second blocks two varyings.
 3. **SA loading.** It blocks real uniforms and dependent `smp`; the stopgap is `limm`
    literals.
 4. **The 0x05 select.** It blocks if-conversion as the reference compiler does it; the

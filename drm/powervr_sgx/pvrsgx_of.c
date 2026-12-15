@@ -142,6 +142,101 @@ void pvrsgx_of_power_off(struct pvrsgx_device *sdev)
 
 /* In the order the A31's DDK enables them; disabled in reverse. */
 static const char * const sun6i_gpu_clks[] = { "hyd", "core", "sys", "mem" };
+
+/*
+ * The DRAM controller's per-master words on the A31 (its COM block, past the
+ * controller proper): the arbitration settings of the masters that share the
+ * DRAM, as the boot loader leaves them. Mainline u-boot writes one set; the
+ * stock boot leaves another in 8 of the words (sgx544-a31.md rounds 41 and
+ * 42). With the u-boot set, the display engine's fetch breaks up while the
+ * GPU renders full-screen, and the panel shows a distorted copy of the frame
+ * once per render; with the stock set it does not. The fields are not
+ * documented: the words are written whole, as the stock boot leaves them, and
+ * put back when the driver unbinds.
+ */
+#define SUN6I_DRAMCOM_BASE			0x01c62000
+#define SUN6I_DRAMCOM_SIZE_BYTES		0x90
+/*
+ * The words, by u-boot's names (rmcr, mmcr, mbagcr: per-master arbitration;
+ * which master each one is, is not known). Each word reads as three parts,
+ * b16-31, b8-15 and b0-7, the same in every one of them, but what the parts
+ * set is not known: the values stay whole (_RAW_) until it is. The stock
+ * boot's values, against mainline u-boot's:
+ */
+#define SUN6I_DRAMCOM_RMCR0			0x10
+#define SUN6I_DRAMCOM_RMCR0_RAW_STOCK		0x00800302	/* u-boot 0x00400302: b16-31 doubled */
+#define SUN6I_DRAMCOM_RMCR1			0x14
+#define SUN6I_DRAMCOM_RMCR1_RAW_STOCK		0x00400307	/* u-boot 0x01000307: b16-31 a quarter */
+#define SUN6I_DRAMCOM_RMCR2			0x18
+#define SUN6I_DRAMCOM_RMCR2_RAW_STOCK		0x00800302	/* as rmcr[0] */
+#define SUN6I_DRAMCOM_RMCR3			0x1c
+#define SUN6I_DRAMCOM_RMCR3_RAW_STOCK		0x00400307	/* as rmcr[1] */
+#define SUN6I_DRAMCOM_MMCR15			0x6c
+#define SUN6I_DRAMCOM_MMCR15_RAW_STOCK		0x00000003	/* u-boot 0x00000002: b0 set */
+#define SUN6I_DRAMCOM_MBAGCR1			0x74
+#define SUN6I_DRAMCOM_MBAGCR1_RAW_STOCK		0x00010310	/* u-boot 0x00400310: b16-31 0x40 -> 1 */
+#define SUN6I_DRAMCOM_MBAGCR2			0x78
+#define SUN6I_DRAMCOM_MBAGCR2_RAW_STOCK		0x00010310	/* as mbagcr[1] */
+#define SUN6I_DRAMCOM_MBAGCR4			0x80
+#define SUN6I_DRAMCOM_MBAGCR4_RAW_STOCK		0x00000310	/* u-boot 0x00000317: b0-2 7 -> 0 */
+#define SUN6I_DRAMCOM_WORDS			8
+
+static const struct {
+	u32 off;
+	u32 raw;
+} sun6i_dramcom_stock[SUN6I_DRAMCOM_WORDS] = {
+	{ SUN6I_DRAMCOM_RMCR0, SUN6I_DRAMCOM_RMCR0_RAW_STOCK },
+	{ SUN6I_DRAMCOM_RMCR1, SUN6I_DRAMCOM_RMCR1_RAW_STOCK },
+	{ SUN6I_DRAMCOM_RMCR2, SUN6I_DRAMCOM_RMCR2_RAW_STOCK },
+	{ SUN6I_DRAMCOM_RMCR3, SUN6I_DRAMCOM_RMCR3_RAW_STOCK },
+	{ SUN6I_DRAMCOM_MMCR15, SUN6I_DRAMCOM_MMCR15_RAW_STOCK },
+	{ SUN6I_DRAMCOM_MBAGCR1, SUN6I_DRAMCOM_MBAGCR1_RAW_STOCK },
+	{ SUN6I_DRAMCOM_MBAGCR2, SUN6I_DRAMCOM_MBAGCR2_RAW_STOCK },
+	{ SUN6I_DRAMCOM_MBAGCR4, SUN6I_DRAMCOM_MBAGCR4_RAW_STOCK },
+};
+
+static unsigned int sun6i_dram_masters = 1;
+module_param(sun6i_dram_masters, uint, 0444);
+MODULE_PARM_DESC(sun6i_dram_masters, "A31: set the DRAM masters' words the stock boot uses, while bound (default 1; 0: leave the boot loader's)");
+
+struct sun6i_dramcom {
+	void __iomem *base;
+	u32 old[SUN6I_DRAMCOM_WORDS];
+};
+
+static void sun6i_dramcom_restore(void *data)
+{
+	struct sun6i_dramcom *d = data;
+
+	for (unsigned int i = 0; i < SUN6I_DRAMCOM_WORDS; i++)
+		writel(d->old[i], d->base + sun6i_dramcom_stock[i].off);
+	iounmap(d->base);
+}
+
+static int sun6i_dramcom_set(struct device *dev)
+{
+	struct sun6i_dramcom *d;
+	unsigned int changed = 0;
+
+	if (!sun6i_dram_masters)
+		return 0;
+	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
+	if (!d)
+		return -ENOMEM;
+	/* (no driver claims the block: mapped, not requested) */
+	d->base = ioremap(SUN6I_DRAMCOM_BASE, SUN6I_DRAMCOM_SIZE_BYTES);
+	if (!d->base)
+		return -ENOMEM;
+	for (unsigned int i = 0; i < SUN6I_DRAMCOM_WORDS; i++) {
+		d->old[i] = readl(d->base + sun6i_dramcom_stock[i].off);
+		changed += d->old[i] != sun6i_dramcom_stock[i].raw;
+		writel(sun6i_dramcom_stock[i].raw, d->base + sun6i_dramcom_stock[i].off);
+	}
+	dev_info(dev, "DRAM masters: the stock boot's words set (%u of %u changed)\n", changed,
+		 SUN6I_DRAMCOM_WORDS);
+	return devm_add_action_or_reset(dev, sun6i_dramcom_restore, d);
+}
+
 #define SUN6I_GPU_CLK_CORE			1
 
 /*
@@ -180,6 +275,10 @@ static int pvrsgx_of_bringup_sun6i(struct platform_device *pdev,
 	sdev->soc.rst = rst;
 	sdev->soc.settle_us = SUN6I_GPU_POWER_UP_US;
 	platform_set_drvdata(pdev, sdev);
+
+	err = sun6i_dramcom_set(dev);
+	if (err)
+		return dev_err_probe(dev, err, "setting the DRAM masters' words\n");
 
 	err = pvrsgx_of_power_on(sdev);
 	if (err)

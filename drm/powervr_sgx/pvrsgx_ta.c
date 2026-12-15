@@ -22,6 +22,7 @@
 #include <uapi/drm/powervr_sgx_drm.h>
 
 #include "pvrsgx_device.h"
+#include "pvrsgx_fwif.h"
 #include "pvrsgx_job.h"
 #include "pvrsgx_kobj.h"
 #include "pvrsgx_mmu.h"
@@ -290,6 +291,10 @@ MODULE_PARM_DESC(sgx544_ta_3d_base, "Bring-up (SGX544): set the 3D request base 
  * b5 with sgx544_ta_kick2_off, the load before the closing kick: 0x062c, 0x0694 = 4
  *    (EVENT_STATUS b5), 0x0634, 0x0698 = 4, 0x0234 the same 0x100-byte area,
  *    0x024c = 2, the master's command 2, then 0x0750 = master 0x4820.
+ * b6 the free list's load in the hardware's form: 0x0614 = the PB descriptor's PDS
+ *    threshold (not 0x100), 0x0664 = 1 (not 3), master 0x480c = 0xffffffff first;
+ * b7 the SLC step with the invalidates (b3): 0x4d34 = 0x22, a poll of 0x4d10 b2,
+ *    0x4d14 = 4.
  * The areas sit in the kernel tail page (use with sgx544_ta_kick_set b5, which
  * moves the tail pointers out of it), the master's buffer at its + 0xc00.
  */
@@ -353,6 +358,15 @@ MODULE_PARM_DESC(sgx544_ta_3d_base, "Bring-up (SGX544): set the 3D request base 
 #define SGX544_TA_WAIT_LOAD			"load"
 #define SGX544_MASTER_CMD_LOAD_VAL		2
 #define SGX544_MASTER_CMD_STORE_VAL		4
+#define SGX544_TA_FIRST_SEQ_PB_LOAD_FLAG	BIT(6)
+#define SGX544_TA_FIRST_SEQ_SLC_FLAG		BIT(7)
+#define SGX544_TA_DPM_STATE_LOAD_HW_VAL		1
+#define SGX544_CR_SLC_CMD			0x4d34
+#define SGX544_CR_SLC_CMD_RAW			0x22
+#define SGX544_CR_SLC_STATUS			0x4d10
+#define SGX544_CR_SLC_STATUS_DONE_FLAG		BIT(2)
+#define SGX544_CR_SLC_ACK			0x4d14
+#define SGX544_CR_SLC_ACK_RAW			4
 #define SGX544_TA_AREA_DPM_OFF			0x200	/* 0x0634's 0x80 bytes */
 #define SGX544_TA_AREA_CTL_OFF			0x400	/* 0x0230/0x0234's 0x100 bytes */
 static unsigned int pvrsgx_sgx544_ta_first_seq;
@@ -641,8 +655,15 @@ static int ta_pass(struct pvrsgx_job *job)
 	ta_wr(sdev, SGX544_TA_DPM_TA_THRESH, ta->pb->ta_pages);
 	ta_wr(sdev, SGX544_TA_DPM_ZLS_THRESH, ta->pb->zls_pages);
 	ta_wr(sdev, SGX544_TA_DPM_PDS_THRESH, ta->pb->zls_pages | SGX544_TA_DPM_THRESH_HIGH_FLAG);
-	ta_wr(sdev, SGX544_TA_DPM_CTL, SGX544_TA_DPM_CTL_LOAD_VAL);
-	ta_wr(sdev, SGX544_TA_DPM_STATE_CTL, SGX544_TA_DPM_STATE_LOAD_VAL);
+	if (seq & SGX544_TA_FIRST_SEQ_PB_LOAD_FLAG) {
+		ta_wr(sdev, SGX544_TA_DPM_CTL,
+		      ((struct pvrsgx_fw_pb_desc *)kobj_cpu(ta->pb->desc))->pds_threshold);
+		ta_wr(sdev, SGX544_MASTER_480C, SGX544_MASTER_480C_RAW);
+		ta_wr(sdev, SGX544_TA_DPM_STATE_CTL, SGX544_TA_DPM_STATE_LOAD_HW_VAL);
+	} else {
+		ta_wr(sdev, SGX544_TA_DPM_CTL, SGX544_TA_DPM_CTL_LOAD_VAL);
+		ta_wr(sdev, SGX544_TA_DPM_STATE_CTL, SGX544_TA_DPM_STATE_LOAD_VAL);
+	}
 	ta_wr(sdev, SGX544_TA_DPM_FREE_CTL, SGX544_TA_DPM_FREE_LOAD_VAL);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_FREE_LOADED_FLAG,
 		      SGX544_TA_WAIT_FREE_LIST, pd);
@@ -780,6 +801,11 @@ static int ta_pass(struct pvrsgx_job *job)
 			}
 			ta_wr(sdev, SGX544_CR_INV_DONE_CLEAR, SGX544_CR_INV_DONE_TA_MASK);
 			ta_wr(sdev, SGX544_CR_USE_INVAL, SGX544_INVAL_RUN_VAL);
+			if (seq & SGX544_TA_FIRST_SEQ_SLC_FLAG) {
+				ta_wr(sdev, SGX544_CR_SLC_CMD, SGX544_CR_SLC_CMD_RAW);
+				ta_poll_log(sdev, SGX544_CR_SLC_STATUS, SGX544_CR_SLC_STATUS_DONE_FLAG);
+				ta_wr(sdev, SGX544_CR_SLC_ACK, SGX544_CR_SLC_ACK_RAW);
+			}
 			drm_info(&sdev->base, "ta: first-kick invalidates, 0x0138 0x%08x\n", done);
 		}
 		if (seq & SGX544_TA_FIRST_SEQ_MASTER_FLAG) {

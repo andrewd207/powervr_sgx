@@ -620,6 +620,9 @@ static uint32_t ta_vdoutu, ta_vx2;
 #define TA_DRAW_VFMT1_INFO_RAW		0x05800202u
 #define TA_DRAW_VFMT1_COLOUR_RAW	0xff4080bfu
 static uint32_t ta_vfmt;
+/* hw1z=1: the region array's inside tiles start with word 1 (the stream pointer) 0, for the TA
+ * to fill; the host streams are still written */
+static uint32_t ta_hw1z;
 static uint32_t ta_sb[TA_SB_WORDS_MAX], ta_sb_set, ta_vp, ta_sb_n = TA_SB_WORDS;	/* sb<i>=: the block's word i */
 /* tri=x0:y0:x1:y1:x2:y2 in pixels; the default covers the 64x64 target, as the clear's */
 static float ta_tri[6] = { 0, 0, 128, 0, 0, 128 };
@@ -738,6 +741,8 @@ static int parse_ta(char *arg)
 			ta_vp = x, ta_sb_n = x ? TA_SB_WORDS_MAX : TA_SB_WORDS;
 		else if (!strcmp(k, "vdoutu") && x <= 1)
 			ta_vdoutu = x;
+		else if (!strcmp(k, "hw1z") && x <= 1)
+			ta_hw1z = x;
 		else if (!strcmp(k, "vfmt") && x <= 1)
 			ta_vfmt = x;
 		else if (!strcmp(k, "vx2") && x <= 1)
@@ -2938,7 +2943,7 @@ static void ta_build(void)
 			if (x >= ta_nx || y >= ta_ny) {
 				e[0] |= 0x200;
 			} else {
-				e[1] = soff;	/* every inside tile its own stream, as the SGX530's and
+				e[1] = ta_hw1z ? 0 : soff;	/* every inside tile its own stream, as the SGX530's and
 						 * the stock render's are (sgx530-host-tiling.md) */
 				soff += stride;
 				last = i;

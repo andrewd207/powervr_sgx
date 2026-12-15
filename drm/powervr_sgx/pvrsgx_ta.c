@@ -1520,6 +1520,15 @@ static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	pvrsgx_ta_handover(sdev, 0);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
 		      SGX544_TA_WAIT_HANDOVER, pd);
+	/* Between the TA and the 3D: what may start the event program, or the host's IRQ, on b0. */
+	drm_info(&sdev->base,
+		 "ta: event enables: master 0x4a58 0x%08x, cores 0x%08x 0x%08x; 0x0130 0x%08x 0x%08x 0x%08x\n",
+		 sgx_rd(sdev, SGX544_MASTER_4A58),
+		 sgx_rd_core(sdev, 0, sdev->cr->event_pds_enable),
+		 sgx_rd_core(sdev, 1, sdev->cr->event_pds_enable),
+		 sgx_rd(sdev, SGX_CR_EVENT_HOST_ENABLE),
+		 sgx_rd_core(sdev, 0, SGX_CR_EVENT_HOST_ENABLE),
+		 sgx_rd_core(sdev, 1, SGX_CR_EVENT_HOST_ENABLE));
 	if (!err && (rd & (SGX544_TA_RENDER_DPM_COMMIT_FLAG | SGX544_TA_RENDER_DPM_COMMIT_ONLY_FLAG))) {
 		err = scene_dpm_commit(sdev, pd, rd & SGX544_TA_RENDER_DPM_COMMIT_FLAG);
 		job->transfer.dpm_committed = !err;

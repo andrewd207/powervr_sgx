@@ -885,6 +885,12 @@ static enum drm_gpu_sched_stat pvrsgx_timedout_job(struct drm_sched_job *sched_j
 			bad->ccb_seq, pvrsgx_ccb_consumed(sdev),
 			bad->done_cpu ? READ_ONCE(*bad->done_cpu) : 0, bad->done_val,
 			sgx_rd(sdev, SGX_CR_EVENT_STATUS), sgx_rd(sdev, SGX_CR_EVENT_STATUS2));
+	/* An MP part: each core's own copies, which the line above may not show. */
+	if (!lost && !fault && sdev->family->mp)
+		for (u32 c = 0; c < sdev->num_cores; c++)
+			drm_err(&sdev->base, "job timed out: core %u events 0x%08x/0x%08x\n", c,
+				sgx_rd_core(sdev, c, SGX_CR_EVENT_STATUS),
+				sgx_rd_core(sdev, c, SGX_CR_EVENT_STATUS2));
 	WRITE_ONCE(bad->ctx->state, DRM_POWERVR_SGX_CONTEXT_STATE_GUILTY);
 	/* Counted before any fence says so: a client woken by one sees the reset. */
 	WRITE_ONCE(sdev->reset_count, sdev->reset_count + 1);

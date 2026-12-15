@@ -287,6 +287,16 @@ SC_XFER_RENDER = 0x2b
 XR_WAIT_END = 0x1            # EVENT_STATUS b18 still to come
 XR_WAIT_FREE = 0x2           # EVENT_STATUS b0 still to come
 XR_WAIT_BOTH = XR_WAIT_END | XR_WAIT_FREE
+XR_KEEP_ALL = 0xffffffff      # a keep mask that clears no half
+# The control block's +0xb0 and +0xb4, free words: the render form's count of
+# EVENT_STATUS b0 acknowledged since the kick, and of those that came after b18.
+# A render that frees each macrotile's pages as it finishes it would show one b0
+# per macrotile (round 26).
+SC_XR_FREE_ACKS = 0x2c
+SC_XR_FREE_AFTER_END = 0x2d
+# UK_XR_FREE_AFTER_END=1: the render form completes only on a b0 that comes
+# after b18 (b18 re-arms the wait for b0), not on both halves in either order.
+XR_FREE_AFTER_END = os.environ.get("UK_XR_FREE_AFTER_END") == "1"
 EV_RENDER_END = 0x40000      # EVENT_STATUS b18, the end of a render
 EV_DPM_3D_FREE = 0x1         # EVENT_STATUS b0, the DPM's 3D memory freed
 CR_DPM_063C = 0x63c          # the render's DPM mode, committed through 0x06a4

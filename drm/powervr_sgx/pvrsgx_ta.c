@@ -270,6 +270,71 @@ MODULE_PARM_DESC(sgx544_ta_3d_base, "Bring-up (SGX544): set the 3D request base 
 #define SGX544_CR_INV_DONE_CLEAR	0x0140
 #define SGX544_INVAL_RUN_VAL		1
 #define SGX544_INVAL_SETTLE_US		50
+/*
+ * Bring-up (SGX544, default 0): the hardware's own order for a first (draw) kick,
+ * a bit each (sgx544-a31.md, "Eighth round"):
+ * b0 the tiling set before the DPM clear, and the first-kick clear: 0x0380 = 1
+ *    (the region-array requester), the slot, 0x0694 = 0x0698 = 2, 0x024c = 1, a
+ *    wait for EVENT_STATUS b6, b9 and b20, a wait for EVENT_STATUS2 b5; each core's
+ *    0x0274 = 0x10000; then 0x0218 with b24 added;
+ * b1 the master's clear handshake: master 0x435c = 1 and 0x4368 = 1 before the
+ *    clear, then polls of master 0x4360 b0 and 0x436c b0, master 0x4370 = 1, and
+ *    0x0750 = master 0x4820;
+ * b2 0x0a04 = 0x0aa0 = 0x0388 = 0, 0x0a74 b26-29 = 3 (as 0x0c000000), 0x0c74 b9 clear.
+ */
+#define SGX544_TA_FIRST_SEQ_CLEAR_FLAG		BIT(0)
+#define SGX544_TA_FIRST_SEQ_MASTER_FLAG		BIT(1)
+#define SGX544_TA_FIRST_SEQ_ZEROS_FLAG		BIT(2)
+#define SGX544_TA_RGN_REQUESTER			0x0380
+#define SGX544_TA_RGN_REQUESTER_RUN_VAL		1
+#define SGX544_TA_CLEAR_KICK			0x024c
+#define SGX544_TA_CLEAR_KICK_CLEAR_VAL		1
+#define SGX544_TA_EVENT_STATUS_FIRST_CLEARED_SHIFT	20
+#define SGX544_TA_EVENT_STATUS_FIRST_CLEARED_VAL \
+	(SGX544_TA_EVENT_STATUS_CLEARED_VAL | BIT(SGX544_TA_EVENT_STATUS_FIRST_CLEARED_SHIFT))
+#define SGX544_TA_EVENT_STATUS2_CLEAR_DONE_SHIFT	5
+#define SGX544_TA_EVENT_STATUS2_CLEAR_DONE_FLAG	BIT(SGX544_TA_EVENT_STATUS2_CLEAR_DONE_SHIFT)
+#define SGX544_TA_WAIT_FIRST_CLEARED		"first-kick clear"
+#define SGX544_TA_WAIT_CLEAR_DONE		"first-kick clear, second event"
+#define SGX544_TA_DPM_SLOT_RUN_FLAG		BIT(0)
+#define SGX544_TA_TA_FLAGS_KICK_FLAG		BIT(24)
+#define SGX544_MASTER_435C			0x435c
+#define SGX544_MASTER_CMD_STATUS		0x4360
+#define SGX544_MASTER_CMD			0x4368
+#define SGX544_MASTER_CMD_DONE			0x436c
+#define SGX544_MASTER_CMD_ACK			0x4370
+#define SGX544_MASTER_CMD_CLEAR_VAL		1
+#define SGX544_MASTER_CMD_BIT0_FLAG		BIT(0)
+#define SGX544_MASTER_4820			0x4820
+#define SGX544_TA_DPM_0750			0x0750
+#define SGX544_MASTER_POLL_US			10
+#define SGX544_MASTER_POLL_TRIES		1000
+#define SGX544_CR_0A04				0x0a04
+#define SGX544_CR_0AA0				0x0aa0
+#define SGX544_CR_0388				0x0388
+#define SGX544_CR_0A74_FIELD_MASK		GENMASK(29, 26)
+#define SGX544_CR_0A74_FIELD_RAW		0x0c000000
+#define SGX544_CR_0C74				0x0c74
+#define SGX544_CR_0C74_B9_FLAG			BIT(9)
+#define SGX544_CR_ZERO_VAL			0
+static unsigned int pvrsgx_sgx544_ta_first_seq;
+module_param_named(sgx544_ta_first_seq, pvrsgx_sgx544_ta_first_seq, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_first_seq, "Bring-up (SGX544): b0 tiling set then first-kick clear, b1 master clear handshake, b2 zeros and 0x0c74 b9 (default 0)");
+
+/* Poll a register for a bit, logging (not failing) a timeout: bring-up. */
+static void ta_poll_log(struct pvrsgx_device *sdev, u32 reg, u32 flag)
+{
+	u32 v = 0;
+
+	for (int i = 0; i < SGX544_MASTER_POLL_TRIES; i++) {
+		v = sgx_rd(sdev, reg);
+		if (v & flag)
+			return;
+		udelay(SGX544_MASTER_POLL_US);
+	}
+	drm_info(&sdev->base, "ta: 0x%04x never showed 0x%x (0x%08x)\n", reg, flag, v);
+}
+
 static unsigned int pvrsgx_sgx544_ta_kick2_off;
 module_param_named(sgx544_ta_kick2_off, pvrsgx_sgx544_ta_kick2_off, uint, 0644);
 MODULE_PARM_DESC(sgx544_ta_kick2_off, "Bring-up (SGX544): a second, closing TA kick of the stream from this byte offset (default 0: none)");
@@ -514,6 +579,7 @@ static int ta_pass(struct pvrsgx_job *job)
 	struct pvrsgx_ta_ctx *ta = job->transfer.ta;
 	const struct drm_powervr_sgx_ext_sgx544_ta *e = &job->transfer.xfer.sgx544_ta;
 	u32 pd = pvrsgx_mmu_pd_addr(job->ctx->vm->mmu);
+	u32 seq = READ_ONCE(pvrsgx_sgx544_ta_first_seq);
 	u32 err;
 
 	ta->sent = true;
@@ -545,12 +611,15 @@ static int ta_pass(struct pvrsgx_job *job)
 		ta_wr(sdev, SGX_CR_SOFT_RESET, sr & ~SGX_CR_SOFT_RESET_TA_RESET_FLAG);
 	}
 
-	/* The state and control clear. */
-	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_RUN_VAL);
-	ta_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_DPM_CLEAR_RUN_VAL);
-	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_CLEARED_VAL, SGX544_TA_WAIT_CLEARED, pd);
-	if (err)
-		return err;
+	/* The state and control clear (b0 of sgx544_ta_first_seq: after the tiling set). */
+	if (!(seq & SGX544_TA_FIRST_SEQ_CLEAR_FLAG)) {
+		ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_RUN_VAL);
+		ta_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_DPM_CLEAR_RUN_VAL);
+		err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_CLEARED_VAL,
+			      SGX544_TA_WAIT_CLEARED, pd);
+		if (err)
+			return err;
+	}
 
 	/* The TA's request base and the tiling set, at the kernel's addresses. */
 	ta_wr(sdev, SGX_CR_BIF_TA_REQ_BASE, ta->pb->base);
@@ -626,6 +695,49 @@ static int ta_pass(struct pvrsgx_job *job)
 	if (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_DPM_LAST_FLAG) {
 		ta_wr(sdev, SGX544_TA_DPM_063C, SGX544_TA_DPM_063C_RAW);
 		ta_wr(sdev, SGX544_TA_DPM_0644, ta->last);
+	}
+
+	if (seq & SGX544_TA_FIRST_SEQ_ZEROS_FLAG) {
+		ta_wr(sdev, SGX544_CR_0A04, SGX544_CR_ZERO_VAL);
+		ta_wr(sdev, SGX544_CR_0AA0, SGX544_CR_ZERO_VAL);
+		ta_wr(sdev, SGX544_CR_0388, SGX544_CR_ZERO_VAL);
+		ta_wr(sdev, SGX544_CR_0A74, (sgx_rd(sdev, SGX544_CR_0A74) & ~SGX544_CR_0A74_FIELD_MASK) |
+		      SGX544_CR_0A74_FIELD_RAW);
+		ta_wr(sdev, SGX544_CR_0C74, sgx_rd(sdev, SGX544_CR_0C74) & ~SGX544_CR_0C74_B9_FLAG);
+	}
+	if (seq & SGX544_TA_FIRST_SEQ_CLEAR_FLAG) {
+		u32 ta_flags = sgx_rd(sdev, SGX544_TA_TILE_TA_FLAGS);
+
+		if (seq & SGX544_TA_FIRST_SEQ_MASTER_FLAG) {
+			ta_wr(sdev, SGX544_MASTER_435C, SGX544_MASTER_CMD_CLEAR_VAL);
+			ta_wr(sdev, SGX544_MASTER_CMD, SGX544_MASTER_CMD_CLEAR_VAL);
+		}
+		ta_wr(sdev, SGX544_TA_RGN_REQUESTER, SGX544_TA_RGN_REQUESTER_RUN_VAL);
+		ta_wr(sdev, SGX544_TA_DPM_SLOT, (sgx_rd(sdev, SGX544_TA_DPM_SLOT) & ~SGX544_TA_DPM_SLOT_RUN_FLAG) |
+		      SGX544_TA_DPM_SLOT_RENDER_VAL);
+		ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_RUN_VAL);
+		ta_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_DPM_CLEAR_RUN_VAL);
+		ta_wr(sdev, SGX544_TA_CLEAR_KICK, SGX544_TA_CLEAR_KICK_CLEAR_VAL);
+		err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_FIRST_CLEARED_VAL,
+			      SGX544_TA_WAIT_FIRST_CLEARED, pd);
+		if (err)
+			return err;
+		err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_CLEAR_DONE_FLAG,
+			      SGX544_TA_WAIT_CLEAR_DONE, pd);
+		if (err)
+			return err;
+		if (seq & SGX544_TA_FIRST_SEQ_MASTER_FLAG) {
+			ta_poll_log(sdev, SGX544_MASTER_CMD_STATUS, SGX544_MASTER_CMD_BIT0_FLAG);
+			ta_poll_log(sdev, SGX544_MASTER_CMD_DONE, SGX544_MASTER_CMD_BIT0_FLAG);
+			ta_wr(sdev, SGX544_MASTER_CMD_ACK, SGX544_MASTER_CMD_CLEAR_VAL);
+			ta_wr(sdev, SGX544_TA_DPM_0750, sgx_rd(sdev, SGX544_MASTER_4820));
+		}
+		ta_wr(sdev, SGX544_TA_TILE_EVENT, SGX544_TA_TILE_EVENT_RENDER_VAL);
+		for (u32 c = 0; c < sdev->num_cores; c++)
+			sgx_wr_core(sdev, c, SGX544_TA_TILE_EVENT, SGX544_TA_TILE_EVENT_RENDER_VAL);
+		ta_wr(sdev, SGX544_TA_TILE_TA_FLAGS, ta_flags | SGX544_TA_TA_FLAGS_KICK_FLAG);
+		drm_info(&sdev->base, "ta: first-kick clear done; 0x0218 0x%08x 0x0750 0x%08x\n",
+			 sgx_rd(sdev, SGX544_TA_TILE_TA_FLAGS), sgx_rd(sdev, SGX544_TA_DPM_0750));
 	}
 
 	/* The kick, and the wait for the TA to finish. */

@@ -45,7 +45,7 @@
  * with that face culled; "depth=less|lequal" (with "dmask=0", "cdepth=<f>")
  * draws three overlapping triangles at different depths (see DEPTH_*).
  *
- *   sgx_tri544 [size=N|WxH] [full|full=K|slope=K] [arrays] [strip] [fan] [far=N] [z=<f>] [w=<f>]
+ *   sgx_tri544 [size=N|WxH] [full|full=K|slope=K] [frames=N] [arrays] [strip] [fan] [far=N] [z=<f>] [w=<f>]
  *              [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|lit] [draw4|draw8]
  *              [cull=back|front|none [cw]] [depth=less|lequal [dmask=0] [cdepth=<f>]]
  *
@@ -457,6 +457,7 @@ main(int argc, char **argv)
    int arrays = 0, w1 = 0, full = 0, shown = 0, uniform = 0;
    unsigned full_scale = 0; /* "full=K": legs of K times the viewport */
    unsigned slope = 0;      /* "slope=K" */
+   unsigned frames = 1;     /* "frames=N" */
    int strip = 0, fan = 0, clear_only = 0;
    int draw4 = 0; /* "draw4": the triangle three times, then a fourth draw covering the target */
    int draw8 = 0, whole = 0; /* whole: the expected pixels are the whole target */
@@ -552,6 +553,8 @@ main(int argc, char **argv)
          draw4 = 1;
       else if (!strcmp(argv[i], "full"))
          full = 1;
+      else if (!strncmp(argv[i], "frames=", 7))
+         frames = strtoul(argv[i] + 7, NULL, 10);
       else if (!strncmp(argv[i], "slope=", 6))
          full = 1, slope = strtoul(argv[i] + 6, NULL, 10);
       else if (!strncmp(argv[i], "full=", 5))
@@ -581,7 +584,7 @@ main(int argc, char **argv)
    if (!far && size > TRI_NEAR_PX + FAR_INSET_PX && height > TRI_NEAR_PX + FAR_INSET_PX)
       far = (size < height ? size : height) - FAR_INSET_PX;
    if (!far || size > SIZE_PX_MAX || height > SIZE_PX_MAX) {
-      fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full|full=K|slope=K] [arrays] [strip] [fan] [far=N] "
+      fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full|full=K|slope=K] [frames=N] [arrays] [strip] [fan] [far=N] "
                       "[z=<f>] [w=<f>] [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|lit] "
                       "[draw4|draw8] [cull=back|front|none [cw]]\n"
                       "  [depth=less|lequal [dmask=0] [cdepth=<f>]]\n");
@@ -769,6 +772,13 @@ main(int argc, char **argv)
    for (unsigned k = 0; k < n_vary; k++) {
       glEnableVertexAttribArray(1 + k);
       glVertexAttribPointer(1 + k, 4, GL_FLOAT, GL_FALSE, 0, vary[k]);
+   }
+   /* "frames=N": N - 1 frames of the triangle first, each read back (one
+    * render each, through the context's next slot), then the mode's own */
+   for (unsigned k = 1; k < frames; k++) {
+      glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
+      glReadPixels(0, 0, size, height, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      glClear(GL_COLOR_BUFFER_BIT | (dfunc ? GL_DEPTH_BUFFER_BIT : 0));
    }
    if (dfunc) {
       unsigned bad = 0, got[DEPTH_DRAWS] = {0};

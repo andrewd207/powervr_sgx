@@ -1267,6 +1267,10 @@ int pvrsgx_ioctl_create_context(struct drm_device *drm, void *data, struct drm_f
 	err = ctx->type == DRM_POWERVR_SGX_CTX_TYPE_RENDER ?
 	      pvrsgx_render_ctx_init(sdev, ctx, args->param_buffer_pages) :
 	      pvrsgx_transfer_ctx_init(sdev, ctx);
+	/* An SGX544 render runs its 3D as the microkernel's transfer (pvrsgx_transfer.c). */
+	if (!err && ctx->type == DRM_POWERVR_SGX_CTX_TYPE_RENDER &&
+	    sdev->family->core == PVRSGX_CORE_SGX544)
+		err = pvrsgx_transfer_ctx_init(sdev, ctx);
 	if (err)
 		goto err_put;
 	err = drm_sched_entity_init(&ctx->entity, sched_priority(args->priority), &sched, 1, NULL);
@@ -1541,7 +1545,9 @@ static int job_create(struct drm_file *file, const struct drm_powervr_sgx_job *i
 	if (job->type == DRM_POWERVR_SGX_JOB_TYPE_RENDER) {
 		if (ctx->type != DRM_POWERVR_SGX_CTX_TYPE_RENDER)
 			return -EINVAL;
-		err = pvrsgx_render_job_init(file, job, in);
+		err = sdev->family->core == PVRSGX_CORE_SGX544 ?
+		      pvrsgx_transfer_sgx544_render_init(file, job, in) :
+		      pvrsgx_render_job_init(file, job, in);
 		if (err)
 			return err;
 	} else if (job->type == DRM_POWERVR_SGX_JOB_TYPE_TRANSFER) {

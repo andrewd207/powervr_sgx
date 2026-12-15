@@ -849,10 +849,15 @@ struct drm_powervr_sgx_ext {
 /* &struct drm_powervr_sgx_ext_sgx544_ta, for sgx544 */
 #define DRM_POWERVR_SGX_EXT_SGX544_TA 7
 
+/* &struct drm_powervr_sgx_ext_sgx544_render, for sgx544 */
+#define DRM_POWERVR_SGX_EXT_SGX544_RENDER 8
+
 /**
  * struct drm_powervr_sgx_cmd_render - A render command
  *
- * Extensions: &struct drm_powervr_sgx_ext_sgx545_render, &struct drm_powervr_sgx_ext_vis_results.
+ * Extensions: &struct drm_powervr_sgx_ext_sgx545_render,
+ * &struct drm_powervr_sgx_ext_vis_results,
+ * &struct drm_powervr_sgx_ext_sgx544_render.
  */
 struct drm_powervr_sgx_cmd_render {
 	/** @head: The common head. */
@@ -1112,6 +1117,35 @@ struct drm_powervr_sgx_ext_sgx544_ta {
 	__u32 height;
 };
 
+/**
+ * struct drm_powervr_sgx_ext_sgx544_render - Extension %DRM_POWERVR_SGX_EXT_SGX544_RENDER
+ *
+ * For &struct drm_powervr_sgx_cmd_render, on sgx544.
+ * Absent, its fields read as zero.
+ */
+struct drm_powervr_sgx_ext_sgx544_render {
+	/** @base: The common head. */
+	struct drm_powervr_sgx_ext base;
+
+	/** @flags: Reserved; this field must be zero. */
+	__u32 flags;
+
+	/** @_padding_14: Reserved. This field must be zero. */
+	__u32 _padding_14;
+
+	/**
+	 * @bg_block_addr: Background block: the background object's PDS
+	 * program triple.
+	 */
+	__u64 bg_block_addr;
+
+	/**
+	 * @region_headers_addr: Region headers the TA marks and the 3D walks,
+	 * 12 bytes per 32-pixel tile.
+	 */
+	__u64 region_headers_addr;
+};
+
 /* END commands */
 
 /*
@@ -1313,7 +1347,9 @@ struct drm_powervr_sgx_job {
 	 * @ta_kicks: Array of &struct drm_powervr_sgx_cmd_ta_kick, each with
 	 * &drm_powervr_sgx_cmd_head.size equal to the stride. At least one
 	 * element and at most &drm_powervr_sgx_dev_query_limits.max_ta_kicks for a
-	 * render job, empty for a transfer job.
+	 * render job, empty for a transfer job. On the SGX544 a render job takes
+	 * at most one, and none runs its 3D alone over the region headers of
+	 * &struct drm_powervr_sgx_ext_sgx544_render.
 	 */
 	struct drm_powervr_sgx_obj_array ta_kicks;
 

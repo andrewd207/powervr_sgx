@@ -382,7 +382,7 @@ static void test_sgx530(void)
 		  "the SGX530 transfer extensions");
 }
 
-/* The SGX544 in bring-up: a transfer as the SGX545's, no render or TA kick. */
+/* The SGX544 in bring-up: a transfer as the SGX545's, a render with its own extension. */
 static void test_sgx544(void)
 {
 	const struct pvrsgx_cmd_core *c = &pvrsgx_cmd_core_sgx544;
@@ -401,8 +401,11 @@ static void test_sgx544(void)
 
 	EXPECT_EQ(c->va_bits, 32, "the SGX544's address bits");
 	EXPECT_EQ(c->max_samples, 1, "the SGX544's samples are unknown: 1");
-	EXPECT_EQ(c->cmds[PVRSGX_CMD_RENDER]->supported, 0, "no SGX544 render");
-	EXPECT_EQ(c->cmds[PVRSGX_CMD_TA_KICK]->supported, 0, "no SGX544 TA kick");
+	EXPECT_EQ(c->cmds[PVRSGX_CMD_RENDER]->supported, 1, "the SGX544 render");
+	EXPECT_EQ(c->cmds[PVRSGX_CMD_TA_KICK]->supported, 1, "the SGX544 TA kick");
+	EXPECT_EQ(pvrsgx_cmd_ext_mask(c->cmds[PVRSGX_CMD_RENDER]),
+		  BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_RENDER), "the SGX544 render extension");
+	EXPECT_EQ(pvrsgx_cmd_ext_mask(c->cmds[PVRSGX_CMD_TA_KICK]), 0, "no SGX544 kick extension");
 	EXPECT_EQ(def->supported, 1, "the SGX544 transfer");
 	EXPECT_EQ(pvrsgx_cmd_ext_mask(def),
 		  BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS) |
@@ -410,6 +413,48 @@ static void test_sgx544(void)
 		  "the SGX544 transfer extension");
 	EXPECT_EQ(pvrsgx_cmd_copy(def, UPTR(&t), &all, &present), 0, "an SGX544 transfer copies");
 	EXPECT_EQ(pvrsgx_cmd_check(c, def, &x, &all, present), 0, "its checks");
+}
+
+/* The SGX544 render: its extension's fields, and the kick's stream at 16 bytes. */
+static void test_sgx544_render(void)
+{
+	const struct pvrsgx_cmd_core *c = &pvrsgx_cmd_core_sgx544;
+	const struct pvrsgx_cmd_def *def = c->cmds[PVRSGX_CMD_RENDER];
+	const struct pvrsgx_cmd_def *kdef = c->cmds[PVRSGX_CMD_TA_KICK];
+	struct drm_powervr_sgx_cmd_render r = good_render();
+	struct drm_powervr_sgx_ext_sgx544_render e = {
+		.base.name = DRM_POWERVR_SGX_EXT_SGX544_RENDER,
+		.bg_block_addr = 0x3e000200,
+		.region_headers_addr = 0x3e001000,
+	};
+	struct drm_powervr_sgx_cmd_ta_kick k = { .head.size = sizeof(k), .vdm_base = 0x3e002000 };
+	struct pvrsgx_cmd_render_all all;
+	struct pvrsgx_cmd_ta_kick_all kall;
+	struct pvrsgx_cmd_ctx x = ctx();
+	u64 present;
+
+	r.depth_addr = 0;
+	r.head.extensions = UPTR(&e);
+	EXPECT_EQ(submit_render(c, def, &r, &all), 0, "an SGX544 render");
+	EXPECT_EQ(all.sgx544_render.bg_block_addr, 0x3e000200, "its background block");
+	EXPECT_EQ(all.sgx544_render.region_headers_addr, 0x3e001000, "its region headers");
+	e.flags = 1;
+	EXPECT_EQ(submit_render(c, def, &r, &all), -EINVAL, "a reserved flag");
+	e.flags = 0;
+	e.bg_block_addr = 0x3e000208;
+	EXPECT_EQ(submit_render(c, def, &r, &all), -EINVAL, "a misaligned background block");
+	e.bg_block_addr = 0x3e3fff00;
+	EXPECT_EQ(submit_render(c, def, &r, &all), -EINVAL, "a background block past the mapping");
+	e.bg_block_addr = 0x3e000200;
+	e.region_headers_addr = 0;
+	EXPECT_EQ(submit_render(c, def, &r, &all), -EINVAL, "no region headers");
+
+	EXPECT_EQ(pvrsgx_cmd_copy(kdef, UPTR(&k), &kall, &present), 0, "an SGX544 TA kick copies");
+	EXPECT_EQ(pvrsgx_cmd_check(c, kdef, &x, &kall, present), 0, "its checks");
+	EXPECT_EQ(pvrsgx_cmd_check_mapped(c, kdef, &x, &kall, present), 0, "its 4 KiB mapped");
+	k.vdm_base = 0x3e002004;
+	EXPECT_EQ(pvrsgx_cmd_copy(kdef, UPTR(&k), &kall, &present), 0, "copies");
+	EXPECT_EQ(pvrsgx_cmd_check(c, kdef, &x, &kall, present), -EINVAL, "a stream not at 16 bytes");
 }
 
 /* copy, checks and cross-field checks of a transfer on @core */
@@ -666,6 +711,7 @@ int main(void)
 	test_sgx530_transfer();
 	test_sgx530_zls();
 	test_sgx544();
+	test_sgx544_render();
 	test_sgx544_transfer_regions();
 	test_sgx544_ta();
 	if (failures) {

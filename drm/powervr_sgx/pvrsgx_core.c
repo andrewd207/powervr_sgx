@@ -416,7 +416,9 @@ static const struct pvrsgx_core_family families[] = {
 		 * completes with on this core (docs/porting/cores/sgx544-a31.md).
 		 */
 		.pixel_event_cfg = 0x4000,
-		/* Transfers only: its TA and VDM are stage 7. */
+		/* 32-pixel-wide tiles, as the TA's: what sizes its RT datasets. */
+		.tile_w_log2 = 5,
+		/* Transfers, and renders run as a transfer with a TA pass (stage 7). */
 		.cmds = &pvrsgx_cmd_core_sgx544,
 		.init_regs = sgx544_init_regs,
 		.num_init_regs = ARRAY_SIZE(sgx544_init_regs),

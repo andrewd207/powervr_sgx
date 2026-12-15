@@ -53,16 +53,17 @@ Rules (rev3-commands.md section 3):
 
   <core name="sgx545" va_bits="32" pds_row_bytes="16" max_samples="4"/>
   <core name="sgx530" va_bits="28" pds_row_bytes="16" max_samples="1"/>
-  <!-- In bring-up (sgx544_bringup=2): transfers only, for the first-output steps
-       (docs/porting/cores/sgx544-a31-plan.md, stage 6); its TA and VDM are stage 7. -->
+  <!-- In bring-up: transfers, and renders through the SGX544_RENDER extension,
+       which the kernel runs as the transfer with SGX544_TRANSFER_REGIONS and
+       SGX544_TA (docs/porting/cores/sgx544-a31-plan.md, stage 7). -->
   <core name="sgx544" va_bits="32" pds_row_bytes="16" max_samples="unknown"/>
 
   <!-- The 3D part of a render job (drm_powervr_sgx_job.cmd). -->
   <command name="render" job_type="RENDER">
     <field name="depth_addr" type="u64" check="addr" optional="true" extent="rt_depth"
-           doc="Depth buffer the ZLS loads and stores, or 0">
-      <core name="sgx544" extent="unknown"/>
-    </field>
+           doc="Depth buffer the ZLS loads and stores, or 0"/>
+    <!-- The SGX544 programs no ZLS yet: its render refuses a nonzero depth or
+         stencil address, and a nonzero depth bias (pvrsgx_transfer.c). -->
     <field name="stencil_addr" type="u64" check="addr" optional="true" extent="rt_stencil"
            doc="Stencil buffer the ZLS loads and stores, or 0"/>
     <field name="pixel_event_pds_addr" type="u64" check="addr" heap="pds_pixel" align="16"
@@ -92,7 +93,8 @@ Rules (rev3-commands.md section 3):
   <command name="ta_kick">
     <field name="vdm_base" type="u64" check="addr" align="4" extent="4"
            doc="Start of the kick's VDM control stream">
-      <core name="sgx544" align="unknown"/>
+      <!-- The SGX544's TA fetches the stream as ext SGX544_TA's vdm_addr. -->
+      <core name="sgx544" align="16" extent="4096"/>
     </field>
   </command>
 
@@ -199,6 +201,22 @@ Rules (rev3-commands.md section 3):
            doc="Target width in pixels; nonzero with a TA, at most the tile range's 32-pixel tiles"/>
     <field name="height" type="u32" check="none"
            doc="Target height in pixels; nonzero with a TA, at most the tile range's 32-pixel tiles"/>
+  </extension>
+
+  <!-- SGX544 render: what a transfer carries in SGX544_TRANSFER_REGIONS, and the
+       background block a transfer names in bg_block_addr. Required on a render on
+       that core. The kernel runs the render as that transfer: its TA kick, if
+       any, as SGX544_TA's pass over the RT dataset's size, then the 3D over the
+       region headers; with no TA kick, the 3D alone over host-written headers.
+       The headers' whole extent, 12 bytes per 32-pixel tile of the RT dataset,
+       is checked against the transfer's table, so the field checks one. -->
+  <extension name="SGX544_RENDER" id="8" command="render" cores="sgx544">
+    <field name="flags" type="u32" check="mask" mask="0x00000000"
+           doc="Reserved; this field must be zero"/>
+    <field name="bg_block_addr" type="u64" check="addr" align="16" extent="0x200"
+           doc="Background block: the background object's PDS program triple"/>
+    <field name="region_headers_addr" type="u64" check="addr" align="16" extent="12"
+           doc="Region headers the TA marks and the 3D walks, 12 bytes per 32-pixel tile"/>
   </extension>
 
 </powervr_sgx_cmd>

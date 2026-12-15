@@ -92,7 +92,7 @@ Rules (rev3-commands.md section 3):
   <!-- One TA kick of a render job (an element of drm_powervr_sgx_job.ta_kicks). -->
   <command name="ta_kick">
     <field name="vdm_base" type="u64" check="addr" align="4" extent="4"
-           doc="Start of the kick's VDM control stream">
+           doc="Start of the kick's VDM control stream: aligned to 4 with 4 bytes mapped; on the SGX544, aligned to 16 with 4 KiB mapped from it, else -EINVAL">
       <!-- The SGX544's TA fetches the stream as ext SGX544_TA's vdm_addr. -->
       <core name="sgx544" align="16" extent="4096"/>
     </field>

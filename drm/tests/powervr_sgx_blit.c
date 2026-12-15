@@ -654,12 +654,14 @@ static uint32_t ta_rj, ta_rj_set, ta_rj_close = RJ_CLOSE_OFF_DEFAULT;
  * rcs=N (with rj=): per-core region arrays N bytes apart (region_headers_core_stride): the
  * TA runs on both cores, each marking its own copy of the array, which starts as core 0's
  * (sgx544-a31.md, "Twenty-seventh round"). Both copies sit below the block's +0x1000.
+ * Default RJ_CORE_STRIDE_DEFAULT; rcs=0 is one array, the TA on core 0 alone.
  */
 #define RJ_CORES			2u
 #define RJ_REGION_BYTES			(64u * 12u)	/* the array's fixed 8 x 8 tiles */
 #define RJ_REGION_AREA			0x1000u
 #define RJ_CORE_STRIDE_ALIGN		16u
-static uint32_t ta_rj_core_stride;
+#define RJ_CORE_STRIDE_DEFAULT		0x400u	/* the hardware's own arrays' stride */
+static uint32_t ta_rj_core_stride = RJ_CORE_STRIDE_DEFAULT;
 static uint32_t rtds;	/* the render job's RT dataset */
 /*
  * px=N (64, 128 or 256): the --ta render's target, N x N pixels, and its tiles (N / TA_TILE_PX
@@ -804,8 +806,8 @@ static int parse_ta(char *arg)
 			ta_rj_set = x;
 		else if (!strcmp(k, "rjclose"))
 			ta_rj_close = x;
-		else if (!strcmp(k, "rcs") && x >= RJ_REGION_BYTES && !(x % RJ_CORE_STRIDE_ALIGN) &&
-			 x * (RJ_CORES - 1) + RJ_REGION_BYTES <= RJ_REGION_AREA)
+		else if (!strcmp(k, "rcs") && (!x || (x >= RJ_REGION_BYTES && !(x % RJ_CORE_STRIDE_ALIGN) &&
+			 x * (RJ_CORES - 1) + RJ_REGION_BYTES <= RJ_REGION_AREA)))
 			ta_rj_core_stride = x;
 		else if (!strcmp(k, "px") && x >= TA_TILE_PX && x <= TGT_PX_MAX && !(x % TA_TILE_PX))
 			tgt_px = x, ta_nx = ta_ny = x / TA_TILE_PX;

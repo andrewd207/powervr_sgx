@@ -28,14 +28,17 @@
  * position: the programs are made for those values. By default the
  * draw is glDrawElements with the indices 1, 0, 2, the order the
  * hardware's own run drew this triangle in (sgx544-a31.md, round 14);
- * "arrays" draws 0, 1, 2 with glDrawArrays instead (the other winding).
+ * "arrays" draws 0, 1, 2 with glDrawArrays instead (the other winding);
+ * "strip" and "fan" draw the same three vertices as a 3-vertex triangle
+ * strip or fan (the triangle "arrays" draws, one draw each, the expected
+ * pixels unchanged).
  * The varying modes check every pixel against the interpolated values
  * (SGX_TRI544_TOL, default 2): "colour" a highp vec4 colour, "mediump" the
  * same at mediump, "vec2" a vec2 as red and green, "two" a vec4 colour times
  * a vec2 (two sets), "two4" two vec4s summed.
  *
- *   sgx_tri544 [size=N|WxH] [full] [arrays] [far=N] [z=<f>] [w=<f>] [w1] [uniform]
- *              [colour|mediump|vec2|two|two4]
+ *   sgx_tri544 [size=N|WxH] [full] [arrays] [strip] [fan] [far=N] [z=<f>] [w=<f>]
+ *              [w1] [uniform] [colour|mediump|vec2|two|two4]
  *
  * Prints the pixels that differ from the clear colour, the ones of the
  * triangle's colour, and their box, then each row whose run differs from
@@ -283,6 +286,7 @@ int
 main(int argc, char **argv)
 {
    int arrays = 0, w1 = 0, full = 0, shown = 0, uniform = 0;
+   int strip = 0, fan = 0;
    int draw4 = 0; /* "draw4": the triangle three times, then a fourth draw covering the target */
    /* "colour", "mediump", "vec2", "two", "two4": per-vertex values through n_vary
     * varyings, combined as mode says */
@@ -315,6 +319,10 @@ main(int argc, char **argv)
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "arrays"))
          arrays = 1;
+      else if (!strcmp(argv[i], "strip"))
+         strip = 1;
+      else if (!strcmp(argv[i], "fan"))
+         fan = 1;
       else if (!strcmp(argv[i], "w1"))
          w1 = 1;
       else if (!strcmp(argv[i], "uniform"))
@@ -363,8 +371,8 @@ main(int argc, char **argv)
    if (!far && size > TRI_NEAR_PX + FAR_INSET_PX && height > TRI_NEAR_PX + FAR_INSET_PX)
       far = (size < height ? size : height) - FAR_INSET_PX;
    if (!far || size > SIZE_PX_MAX || height > SIZE_PX_MAX) {
-      fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full] [arrays] [far=N] [z=<f>] [w=<f>] "
-                      "[w1] [uniform] [colour|mediump|vec2|two|two4]\n");
+      fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full] [arrays] [strip] [fan] [far=N] "
+                      "[z=<f>] [w=<f>] [w1] [uniform] [colour|mediump|vec2|two|two4]\n");
       return 2;
    }
    /* the viewport: a square of a power of two from (0,0), over the target, so that the
@@ -460,6 +468,10 @@ main(int argc, char **argv)
    }
    if (quad)
       glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, quad_indices);
+   else if (strip)
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 3);
+   else if (fan)
+      glDrawArrays(GL_TRIANGLE_FAN, 0, 3);
    else if (arrays)
       glDrawArrays(GL_TRIANGLES, 0, 3);
    else
@@ -505,7 +517,10 @@ main(int argc, char **argv)
    printf("sgx_tri544 (%ux%u%s, %s, z %g, w %g%s): %u pixels differ from the clear, %u red, "
           "box (%u,%u)-(%u,%u); expected %u, box (%u,%u)-(%u,%u); pixel (0,0) %02x%02x%02x%02x, "
           "(%u,%u) %02x%02x%02x%02x; glGetError %#x\n",
-          size, height, full ? ", full" : "", arrays ? "glDrawArrays 0 1 2" : "glDrawElements 1 0 2",
+          size, height, full ? ", full" : "",
+          strip ? "glDrawArrays strip 0 1 2"
+                : fan   ? "glDrawArrays fan 0 1 2"
+                        : arrays ? "glDrawArrays 0 1 2" : "glDrawElements 1 0 2",
           z, w, w1 ? ", w 1.0 in the program" : "", differ, red, x0, y0, x1, y1, want, lo, lo, hi,
           full ? height - 1 : hi, px[0], px[1], px[2], px[3], PROBE_PX, PROBE_PX,
           px[4 * (PROBE_PX * size + PROBE_PX)], px[4 * (PROBE_PX * size + PROBE_PX) + 1],

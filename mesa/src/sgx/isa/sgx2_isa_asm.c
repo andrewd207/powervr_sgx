@@ -58,6 +58,7 @@ static const char *const emit_tgt[] = {"t0", "t1", "t2", "t3"};
 static const char *const smp_dim[] = {"1d", "2d", "3d", "dim3"};
 static const char *const smp_lod[] = {NULL, "bias", "lod", "grad"};
 static const char *const smp_cfmt[] = {NULL, "f16", "c10", "cfmt3"};
+static const char *const move_sel[] = {"x", "y", "z", "w"};
 
 static const char *const test_alu[64] = {
    [0x00] = "fadd",    [0x03] = "fsubflr", [0x04] = "frcp",
@@ -460,6 +461,15 @@ parse_item(struct asm_ctx *c, struct sgx2_isa_instr *I, char *item)
 #undef VAL
    }
 
+   /* the vector move's slot only, for the same reason */
+   if (I->opc == SGX2_ISA_OPC_MOVE) {
+#define VAL(name, field)                                                      \
+   if (!strcmp(item, name) && eq && v >= 0)                                    \
+      return STORE(I->field, v) || fail(c, "%s doesn't fit its field", val);
+      VAL("slot", slot)
+#undef VAL
+   }
+
    /* h18 is confirmed as the end flag in nop and emit (usse2-isa.md;
     * sgx544-a31.md "TA bring-up" for the emit that ends a task) */
    if (!strcmp(item, "end") && !eq &&
@@ -647,6 +657,7 @@ has_pred(enum sgx2_isa_opc opc)
    case SGX2_ISA_OPC_LDR:
    case SGX2_ISA_OPC_STR:
    case SGX2_ISA_OPC_SMLSI:
+   case SGX2_ISA_OPC_MOVE:
       return false;
    default:
       /* the float forms: no bit is known to be a predicate */
@@ -1013,6 +1024,15 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
       if (!I->lod) {
          I->src[2].file = SGX2_ISA_FILE_IMM; /* the unused-source pattern */
       }
+   } else if (!strcmp(base, "move")) {
+      if (nparts == 2) {
+         if ((v = LOOKUP(move_sel, parts[1])) < 0)
+            return fail(&c, "bad move select '%s'", parts[1]);
+         I->osel = v;
+      } else if (nparts > 2)
+         return fail(&c, "bad move '%s'", mnem);
+      I->opc = SGX2_ISA_OPC_MOVE;
+      pat = "";
    } else if (!strcmp(base, "ld") || !strcmp(base, "st")) {
       int am = nparts == 3 ? LOOKUP(ld_am, parts[1]) : -1;
       int sz = nparts == 3 ? LOOKUP(ld_size, parts[2]) : -1;
@@ -1195,6 +1215,8 @@ too_wide(const struct sgx2_isa_instr *I)
        I->nodst > 0x3ff || I->hi > 7 || I->ci > 1 ||
        I->f2_15 > (I->opc == SGX2_ISA_OPC_IMA16 ? 3 : 7))
       return "a field";
+   if (I->opc == SGX2_ISA_OPC_MOVE && (I->slot > 7 || I->osel > 3))
+      return "a field";
    for (unsigned k = 0; k < 3; k++) {
       if (I->lim[k] > 15)
          return "lim";
@@ -1349,6 +1371,8 @@ misfit(const struct sgx2_isa_instr *I)
    FIT(wmask);
    FIT(width);
    FIT(border);
+   FIT(slot);
+   FIT(osel);
    for (unsigned k = 0; k < SGX2_ISA_FDP_LANES; k++)
       FIT(sel[k]);
 #undef FIT

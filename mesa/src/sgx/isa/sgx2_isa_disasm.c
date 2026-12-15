@@ -46,7 +46,8 @@ print_custom(struct isa_print_state *print, const char *name, uint64_t v)
       isa_print(print, "#%" PRIu64, v);
    } else if (!strcmp(name, "RAWLO") || !strcmp(name, "RAWHI")) {
       isa_print(print, "0x%08" PRIx64, v);
-   } else if (!strncmp(name, "SL", 2)) {
+   } else if (!strcmp(name, "SL0") || !strcmp(name, "SL1") ||
+              !strcmp(name, "SL2") || !strcmp(name, "SL3")) {
       /* smlsi operand: bit 8 = swizzle, else a signed 8-bit increment */
       if (v & 0x100) {
          isa_print(print, "#0.");

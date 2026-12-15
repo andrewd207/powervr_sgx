@@ -55,6 +55,7 @@ extern "C" {
 #define SGX2_ISA_CLASS_VAL_FALU  0x01 /* fmul fadd fsub ffrc fdsx fdsy fmin fmax */
 #define SGX2_ISA_CLASS_VAL_FDP   0x03 /* fdp3 fdp4, and c03 */
 #define SGX2_ISA_CLASS_VAL_FSCALAR 0x06 /* frcp frsq flog2 fexp2 */
+#define SGX2_ISA_CLASS_VAL_MOVE07 0x07 /* the vector move */
 #define SGX2_ISA_CLASS_VAL_MOVE  0x08 /* pck vmov movi */
 #define SGX2_ISA_CLASS_VAL_SMP   0x1c /* smp */
 
@@ -238,6 +239,28 @@ enum sgx2_isa_unnamed {
    SGX2_ISA_UNNAMED_C1C_H1,
    SGX2_ISA_UNNAMED_C1C_H5_6,
    SGX2_ISA_UNNAMED_C1C_H19_22,
+   /* the vector move (0x07): the bits no varied value explains */
+   SGX2_ISA_UNNAMED_C07_L0_5,
+   SGX2_ISA_UNNAMED_C07_L7_8,
+   SGX2_ISA_UNNAMED_C07_L9_11,
+   SGX2_ISA_UNNAMED_C07_L12_17,
+   SGX2_ISA_UNNAMED_C07_L18,
+   SGX2_ISA_UNNAMED_C07_L22_23,
+   SGX2_ISA_UNNAMED_C07_L24_25,
+   SGX2_ISA_UNNAMED_C07_L26_29,
+   SGX2_ISA_UNNAMED_C07_L30_31,
+   SGX2_ISA_UNNAMED_C07_H0_2,
+   SGX2_ISA_UNNAMED_C07_H4,
+   SGX2_ISA_UNNAMED_C07_H5,
+   SGX2_ISA_UNNAMED_C07_H6_7,
+   SGX2_ISA_UNNAMED_C07_H8,
+   SGX2_ISA_UNNAMED_C07_H9,
+   SGX2_ISA_UNNAMED_C07_H10,
+   SGX2_ISA_UNNAMED_C07_H11,
+   SGX2_ISA_UNNAMED_C07_H12_13,
+   SGX2_ISA_UNNAMED_C07_H14_22,
+   SGX2_ISA_UNNAMED_C07_H23,
+   SGX2_ISA_UNNAMED_C07_H24_26,
    SGX2_ISA_UNNAMED_COUNT,
 };
 
@@ -310,6 +333,34 @@ enum sgx2_isa_unnamed {
 #define SGX2_ISA_C1C_H5_6_VAL_USUAL      0
 #define SGX2_ISA_C1C_H19_22_VAL_USUAL    0
 
+/*
+ * The vector move: the smallest vertex program's word, 83000000
+ * 38801521 (gl_Position = a), where the quoted words differ; the page
+ * states h8, h10 and h23 are 1 and h6, h7, h21 and h22 are 0 in every
+ * word.
+ */
+#define SGX2_ISA_C07_L0_5_VAL_USUAL      0
+#define SGX2_ISA_C07_L7_8_VAL_USUAL      0
+#define SGX2_ISA_C07_L9_11_VAL_USUAL     0
+#define SGX2_ISA_C07_L12_17_VAL_USUAL    0
+#define SGX2_ISA_C07_L18_VAL_USUAL       0
+#define SGX2_ISA_C07_L22_23_VAL_USUAL    0
+#define SGX2_ISA_C07_L24_25_VAL_USUAL    3
+#define SGX2_ISA_C07_L26_29_VAL_USUAL    0
+#define SGX2_ISA_C07_L30_31_VAL_USUAL    2
+#define SGX2_ISA_C07_H0_2_VAL_USUAL      1
+#define SGX2_ISA_C07_H4_VAL_USUAL        0
+#define SGX2_ISA_C07_H5_VAL_USUAL        1
+#define SGX2_ISA_C07_H6_7_VAL_USUAL      0
+#define SGX2_ISA_C07_H8_VAL_USUAL        1
+#define SGX2_ISA_C07_H9_VAL_USUAL        0
+#define SGX2_ISA_C07_H10_VAL_USUAL       1
+#define SGX2_ISA_C07_H11_VAL_USUAL       0
+#define SGX2_ISA_C07_H12_13_VAL_USUAL    1
+#define SGX2_ISA_C07_H14_22_VAL_USUAL    0
+#define SGX2_ISA_C07_H23_VAL_USUAL       1
+#define SGX2_ISA_C07_H24_26_VAL_USUAL    0
+
 struct sgx2_isa_unnamed_field {
    const char *field; /* sgx2.xml's field: C<class>[<form>]_<bits> */
    const char *text;  /* the text's name: the bits, h9_11 */
@@ -373,6 +424,11 @@ struct sgx2_isa_instr {
    /* smp */
    uint8_t dim, lod, cfmt; /* the dimension, the lod mode, the
                               coordinate format */
+
+   /* the vector move (0x07) */
+   uint8_t slot; /* the destination output slot: gl_Position 0, the
+                    varying writes that follow 1-4 */
+   uint8_t osel; /* the source component select: x 0, y 1, z 2, w 3 */
 
    /* bitwise */
    bool inv, partial;

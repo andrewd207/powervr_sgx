@@ -586,6 +586,14 @@ static uint32_t ta_opri;
 /* The TA state block, SGX545 clear layout: the header, ISPA, ISPB, three PDS words, the region
  * clip (2), the output select, the MTE control, two TSP words */
 #define TA_SB_WORDS			12u
+/* vp=1: the block with the viewport group (header bit 0x100, 6 floats after the region clip,
+ * STATE.md "Viewport") and the SGX545 draws' MTE control: 18 words, the triangle's size */
+#define TA_SB_WORDS_MAX			18u
+#define TA_SB_HDR_VIEWPORT_FLAG		0x100u
+#define TA_SB_VIEWPORT_WORDS		6u
+#define TA_SB_VIEWPORT_AT		8u	/* after the header, ISP (2), PDS (3), clip (2) */
+#define TA_SB_MTE_DRAW_RAW		0x01555620u	/* no cull */
+#define TA_SB_SIZE_ROUND		3u	/* the info word's size: (dwords + 3) >> 2 */
 #define TA_SB_HDR_CLEAR_RAW		0xd4c3u
 #define TA_SB_ISPA_ALWAYS_RAW		0x01d00200u	/* the working clear object's ISP word 0 */
 #define TA_SB_ISPB_RAW			0x0000f000u	/* its word 1 */
@@ -600,7 +608,7 @@ static uint32_t ta_vpt = VDM_DRAW_VPT_DEFAULT;
 /* vbva=, ibva=: the vertex fetch's and the index list's address instead (an unmapped one: a
  * fault, and its requestor, say the fetch was made) */
 static uint32_t ta_vbva, ta_ibva;
-static uint32_t ta_sb[TA_SB_WORDS], ta_sb_set;	/* sb<i>=: the block's word i */
+static uint32_t ta_sb[TA_SB_WORDS_MAX], ta_sb_set, ta_vp, ta_sb_n = TA_SB_WORDS;	/* sb<i>=: the block's word i */
 /* tri=x0:y0:x1:y1:x2:y2 in pixels; the default covers the 64x64 target, as the clear's */
 static float ta_tri[6] = { 0, 0, 128, 0, 0, 128 };
 static float ta_vz = 0.5f;
@@ -707,12 +715,14 @@ static int parse_ta(char *arg)
 			ta_osets = x;
 		else if (!strcmp(k, "draw") && x <= 2)
 			ta_draw = x;
-		else if (!strcmp(k, "vtask") && x <= 3)
+		else if (!strcmp(k, "vtask") && x <= 5)
 			ta_vtask = x;
 		else if (!strcmp(k, "dinfo"))
 			ta_dinfo = x, ta_dinfo_set = 1;
 		else if (!strcmp(k, "dw0"))
 			ta_dw0 = x, ta_dw0_set = 1;
+		else if (!strcmp(k, "vp") && x <= 1)
+			ta_vp = x, ta_sb_n = x ? TA_SB_WORDS_MAX : TA_SB_WORDS;
 		else if (!strcmp(k, "vbva"))
 			ta_vbva = x;
 		else if (!strcmp(k, "ibva"))
@@ -730,7 +740,7 @@ static int parse_ta(char *arg)
 					return -1;
 				s++;
 			}
-		} else if (!strncmp(k, "sb", 2) && sscanf(k + 2, "%u", &i) == 1 && i < TA_SB_WORDS)
+		} else if (!strncmp(k, "sb", 2) && sscanf(k + 2, "%u", &i) == 1 && i < TA_SB_WORDS_MAX)
 			ta_sb[i] = x, ta_sb_set |= 1u << i;
 		else if (k[0] == 't' && sscanf(k + 1, "%u", &i) == 1 && i < OBJ_TSP_WORDS_MAX) {
 			char *s = v;
@@ -2590,13 +2600,20 @@ static void ta_wk_pds(uint32_t va, uint32_t v0, uint32_t c0, uint32_t v1, uint32
 #define U2_EMIT_T1_O0_END_F320_HI	0xfb2f4000u
 #define U2_EMIT_T1_R0_END_F320_HI	0xfb274000u	/* emit.t1 r0, #0, #0 [end f3_20] */
 #define U2_EMIT_F12_FLAG		BIT(12)		/* the SGX535 vertex emit's f12 */
+#define U2_EMIT_F10_FLAG		BIT(10)
+/* emit.t3 r0, #0, #0 [end f12 f10]: the SGX545 vertex task's first phase (target 3, no f3_20) */
+#define U2_EMIT_T3_R0_END_LO		0xa0000000u
+#define U2_EMIT_T3_R0_END_HI		0xfb27c000u
 
 /*
  * The draw's vertex task: phas.i, pa0-pa7 to o0-o7, then the ending vtask= picks:
  * 0 the SGX535 driver's one-phase vertex emit (emit.t1 r0, #0, #0 [end f12 f3_20]);
  * 1 nop [end] (no emit: the stock compiler's program as it hands it over);
  * 2 the TA state task's emit.t1 o0, #0, #0 [end f3_20];
- * 3 emit.t1 r0, #0, #0 [end f3_20] (no f12).
+ * 3 emit.t1 r0, #0, #0 [end f3_20] (no f12);
+ * 4 the SGX545's two phases: emit.t3 r0, #0, #0 [end f12 f10], phas.i, then
+ *   emit.t1 r0, #0, #0 [end f12 f10 f3_20];
+ * 5 emit.t1 r0, #0, #0 [end f12 f10 f3_20] alone.
  */
 static uint32_t ta_draw_vtask(uint32_t *w)
 {
@@ -2616,6 +2633,15 @@ static uint32_t ta_draw_vtask(uint32_t *w)
 		break;
 	case 2:
 		w[n++] = U2_EMIT_T1_O0_END_F320_LO, w[n++] = U2_EMIT_T1_O0_END_F320_HI;
+		break;
+	case 4:
+		w[n++] = U2_EMIT_T3_R0_END_LO;
+		w[n++] = U2_EMIT_T3_R0_END_HI | U2_EMIT_F12_FLAG | U2_EMIT_F10_FLAG;
+		w[n++] = U2_PHAS_WAIT7_LO, w[n++] = U2_PHAS_WAIT7_HI;
+		/* fall through */
+	case 5:
+		w[n++] = U2_EMIT_T1_O0_END_F320_LO;
+		w[n++] = U2_EMIT_T1_R0_END_F320_HI | U2_EMIT_F12_FLAG | U2_EMIT_F10_FLAG;
 		break;
 	default:
 		w[n++] = U2_EMIT_T1_O0_END_F320_LO, w[n++] = U2_EMIT_T1_R0_END_F320_HI;
@@ -2681,7 +2707,7 @@ static uint32_t f32w(float f)
  */
 static void ta_draw_stask(const uint32_t *bg)
 {
-	uint32_t blk[TA_SB_WORDS] = {
+	uint32_t blk[TA_SB_WORDS_MAX] = {
 		TA_SB_HDR_CLEAR_RAW, TA_SB_ISPA_ALWAYS_RAW, TA_SB_ISPB_RAW, bg[0], bg[1], bg[2],
 		TA_SB_RGNCLIP_ON_FLAG | (ta_nx - 1), ta_ny - 1,
 		TA_DRAW_VTX_DWORDS << TA_SB_OUTSEL_DWORDS_SHIFT | TA_SB_OUTSEL_CLEAR_RAW,
@@ -2692,11 +2718,23 @@ static void ta_draw_stask(const uint32_t *bg)
 	if (!ta_draw || ta_stask_done)
 		return;
 	ta_stask_done = 1;
-	for (uint32_t i = 0; i < TA_SB_WORDS; i++)
+	if (ta_vp) {	/* the viewport group: the target's pixels from clip space, y up as a pbuffer */
+		const float half_w = 32.0f * ta_nx / 2, half_h = 32.0f * ta_ny / 2;
+		const uint32_t vp[TA_SB_VIEWPORT_WORDS] = {
+			f32w(half_w), f32w(half_w), f32w(half_h), f32w(half_h), f32w(0.5f), f32w(0.5f),
+		};
+
+		memmove(blk + TA_SB_VIEWPORT_AT + TA_SB_VIEWPORT_WORDS, blk + TA_SB_VIEWPORT_AT,
+			(TA_SB_WORDS - TA_SB_VIEWPORT_AT) * 4);
+		memcpy(blk + TA_SB_VIEWPORT_AT, vp, sizeof(vp));
+		blk[0] |= TA_SB_HDR_VIEWPORT_FLAG;
+		blk[TA_SB_VIEWPORT_AT + TA_SB_VIEWPORT_WORDS + 1] = TA_SB_MTE_DRAW_RAW;
+	}
+	for (uint32_t i = 0; i < ta_sb_n; i++)
 		if (ta_sb_set & 1u << i)
 			blk[i] = ta_sb[i];
 	w[n++] = U2_PHAS_WAIT7_LO, w[n++] = U2_PHAS_WAIT7_HI;
-	for (uint32_t i = 0; i < TA_SB_WORDS; i++, n += 2) {
+	for (uint32_t i = 0; i < ta_sb_n; i++, n += 2) {
 		sgxtex_usse2_limm(w + n, i, blk[i]);
 		w[n + 1] |= U2_LIMM_OBANK_FLAG;
 	}
@@ -2704,7 +2742,7 @@ static void ta_draw_stask(const uint32_t *bg)
 	put(&ta_use, ta_use.va + TA_DRAW_STASK_OFF, w, n);
 	upload(&ta_use, ta_use.va + TA_DRAW_STASK_OFF, n * 4);
 	printf("--ta draw: state block");
-	print_words(blk, TA_SB_WORDS);
+	print_words(blk, ta_sb_n);
 	printf("--ta draw: state task 0x%08x", ta_use.va + TA_DRAW_STASK_OFF);
 	print_words(w, n);
 }
@@ -2728,7 +2766,7 @@ static uint32_t ta_draw_stream(uint32_t *b, uint32_t use_off)
 	put(&ta_pds, sp, w, 6);
 	b[n++] = VDM_TYPE_STATE_VAL << VDM_TYPE_SHIFT | sp >> VDM_PDS_ADDR_SHIFT;
 	b[n++] = 2u << VDM_STATE_ROWS_SHIFT | VDM_STATE_TA_BLOCK_RAW | 1u << VDM_STATE_INDEX_SHIFT |
-		 TA_SB_WORDS / 4;
+		 (ta_sb_n + TA_SB_SIZE_ROUND) >> 2;
 	printf("--ta draw: state program 0x%08x", sp);
 	print_words(w, 6);
 	if (ta_draw != 1)

@@ -1121,6 +1121,21 @@ static void scene_master_cmd(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *t
 	ta_wr(sdev, SGX544_MASTER_CMD_ACK, cmd);
 }
 
+/*
+ * Bring-up (SGX544 render scene, default none): reg,value pairs written at the
+ * end of scene_begin(), before the first kick, over the kernel's own values: to
+ * try the TA registers that decide where the DPM files a scene's pages
+ * (sgx544-a31.md, "Twenty-third round").
+ */
+#define SGX544_TA_SCENE_REGS_WORDS	32
+static unsigned int pvrsgx_sgx544_ta_scene_regs[SGX544_TA_SCENE_REGS_WORDS];
+static int pvrsgx_sgx544_ta_scene_regs_n;
+module_param_array_named(sgx544_ta_scene_regs, pvrsgx_sgx544_ta_scene_regs, uint,
+			 &pvrsgx_sgx544_ta_scene_regs_n, 0644);
+MODULE_PARM_DESC(sgx544_ta_scene_regs, "Bring-up (SGX544): reg,value pairs written before a render scene's first TA kick (default none)");
+#define SGX544_TA_SCENE_REG_PAIR_WORDS	2
+#define SGX544_TA_SCENE_REG_MAX		0x10000
+
 /* The free list's load, the state page, the TA's base and the tiling set, the zeros. */
 static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 {
@@ -1172,6 +1187,11 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	ta_wr(sdev, SGX544_TA_TILE_SAMPLE_CTL, SGX544_TA_TILE_SAMPLE_CTL_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_EVENT, SGX544_TA_TILE_EVENT_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_TAIL_CTL, SGX544_TA_TILE_TAIL_CTL_ON_VAL);
+	/* Bring-up (sgx544_ta_kick_set b0): the hardware's render has 0x0228/0x022c = 0x1ff. */
+	if (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_EXTENT_FLAG) {
+		ta_wr(sdev, SGX544_TA_TILE_EXTENT_X, SGX544_TA_TILE_EXTENT_RAW);
+		ta_wr(sdev, SGX544_TA_TILE_EXTENT_Y, SGX544_TA_TILE_EXTENT_RAW);
+	}
 
 	ta_wr(sdev, SGX544_CR_0A04, SGX544_CR_ZERO_VAL);
 	ta_wr(sdev, SGX544_CR_0AA0, SGX544_CR_ZERO_VAL);
@@ -1179,6 +1199,16 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	ta_wr(sdev, SGX544_CR_0A74, (sgx_rd(sdev, SGX544_CR_0A74) & ~SGX544_CR_0A74_FIELD_MASK) |
 	      SGX544_CR_0A74_FIELD_RAW);
 	ta_wr(sdev, SGX544_CR_0C74, sgx_rd(sdev, SGX544_CR_0C74) & ~SGX544_CR_0C74_B9_FLAG);
+	for (int i = 0; i + SGX544_TA_SCENE_REG_PAIR_WORDS <= READ_ONCE(pvrsgx_sgx544_ta_scene_regs_n);
+	     i += SGX544_TA_SCENE_REG_PAIR_WORDS) {
+		u32 reg = pvrsgx_sgx544_ta_scene_regs[i], v = pvrsgx_sgx544_ta_scene_regs[i + 1];
+
+		if (reg < SGX544_TA_SCENE_REG_MAX && !(reg & 3)) {
+			ta_wr(sdev, reg, v);
+			drm_info(&sdev->base, "ta: scene reg 0x%04x = 0x%08x (reads 0x%08x)\n", reg, v,
+				 sgx_rd(sdev, reg));
+		}
+	}
 	return 0;
 }
 

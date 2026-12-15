@@ -14,6 +14,7 @@
 #include <drm/drm_print.h>
 
 #include <linux/delay.h>
+#include <linux/iosys-map.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
@@ -457,6 +458,50 @@ static void ta_dump(struct pvrsgx_job *job)
 	}
 }
 
+/*
+ * Bring-up (SGX544, default 0): give the 3D the PB's request base, as the
+ * hardware's render has it, so that the stream offsets the TA writes into the
+ * region headers (from the PB's base) are read against the same base. The
+ * background block, addressed from that base too (in 16-byte units, 24 bits),
+ * is copied into the 3D-params heap, inside its reach (sgx544-a31.md, "Twelfth
+ * round").
+ */
+static unsigned int pvrsgx_sgx544_ta_bg_in_pb;
+module_param_named(sgx544_ta_bg_in_pb, pvrsgx_sgx544_ta_bg_in_pb, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_bg_in_pb, "Bring-up (SGX544): the 3D's request base the PB's, the background block copied into its reach (default 0: off)");
+#define SGX544_TA_BG_BYTES		0x100	/* the background block, rounded up */
+
+/* The client's background block into ta->bg, read through its BO's mapping. */
+static int ta_bg_copy(struct pvrsgx_device *sdev, struct pvrsgx_vm *vm, struct pvrsgx_ta_ctx *ta,
+		      u64 addr)
+{
+	struct drm_gem_object *obj = NULL;
+	struct iosys_map map;
+	struct drm_gpuva *va;
+	u64 off = 0;
+	int err;
+
+	mutex_lock(&vm->lock);
+	va = drm_gpuva_find_first(&vm->gpuvm, addr, SGX544_TA_BG_BYTES);
+	if (va && va->va.addr <= addr && addr + SGX544_TA_BG_BYTES <= va->va.addr + va->va.range) {
+		obj = va->gem.obj;
+		off = va->gem.offset + (addr - va->va.addr);
+		drm_gem_object_get(obj);
+	}
+	mutex_unlock(&vm->lock);
+	if (!obj)
+		return -EINVAL;
+	err = pvrsgx_kobj_new(sdev, &ta->bg, PVRSGX_KRANGE_3DPARAMS, SGX544_TA_BG_BYTES, 0, vm);
+	if (!err)
+		err = drm_gem_vmap(obj, &map);
+	if (!err) {
+		iosys_map_memcpy_from(kobj_cpu(ta->bg), &map, off, SGX544_TA_BG_BYTES);
+		drm_gem_vunmap(obj, &map);
+	}
+	drm_gem_object_put(obj);
+	return err;
+}
+
 int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 {
 	struct pvrsgx_device *sdev = job->ctx->sdev;
@@ -509,6 +554,12 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 	 */
 	ta->state->transfer = true;
 	ta->tail->transfer = true;
+	if (READ_ONCE(pvrsgx_sgx544_ta_bg_in_pb)) {
+		err = ta_bg_copy(sdev, vm, ta, tj->xfer.base.bg_block_addr);
+		if (err)
+			goto fail;
+		ta->bg->transfer = true;
+	}
 
 	return 0;
 
@@ -526,6 +577,8 @@ void pvrsgx_ta_job_fini(struct pvrsgx_job *job)
 		return;
 	/* Never sent to the GPU: freed now. Sent: after the job has finished. */
 	pvrsgx_kobj_drop_sent(sdev, &ta->tail, ta->sent);
+	if (ta->bg)
+		pvrsgx_kobj_drop_sent(sdev, &ta->bg, ta->sent);
 	pvrsgx_kobj_drop_sent(sdev, &ta->state, ta->sent);
 	if (ta->pb) {
 		pvrsgx_pb_put(ta->pb);

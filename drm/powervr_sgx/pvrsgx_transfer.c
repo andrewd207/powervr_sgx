@@ -520,12 +520,17 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	u32 woff = x->ccb_woff, base = (u32)in->bg_block_addr & 0xfff00000;
 	struct pvrsgx_fw_transfer_cmd *cmd = (void *)((u8 *)kobj_cpu(x->ccb) + woff);
 	u32 *done = kobj_cpu(x->done);
+	u32 bg = (u32)in->bg_block_addr;
 
 	WRITE_ONCE(x->sent, true);
 	job->transfer.cmd_off = woff;
 	memset(cmd, 0, sizeof(*cmd));
-	cmd->bg_object = XTR_BG_OBJECT_MARK_MASK |
-			 (((u32)in->bg_block_addr - base) >> XTR_BG_OBJECT_BLOCK_SHIFT);
+	/* A TA pass with sgx544_ta_bg_in_pb: the PB's base, and the block's copy in its reach. */
+	if (job->transfer.ta && job->transfer.ta->bg) {
+		base = job->transfer.ta->pb->base;
+		bg = kobj_va(job->transfer.ta->bg);
+	}
+	cmd->bg_object = XTR_BG_OBJECT_MARK_MASK | ((bg - base) >> XTR_BG_OBJECT_BLOCK_SHIFT);
 	cmd->bgobj_ctl = XFER_BG_OBJECT_OFF_VAL;
 	cmd->bg_depth = in->bg_depth_f32;
 	cmd->render_type = XFER_RENDER_TYPE_VAL_TRANSFER;

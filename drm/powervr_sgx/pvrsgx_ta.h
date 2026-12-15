@@ -27,6 +27,11 @@ struct pvrsgx_ta_ctx {
 	struct pvrsgx_kobj *state;
 	/** @tail: The tail pointers, 0x0220. */
 	struct pvrsgx_kobj *tail;
+	/**
+	 * @bg: A copy of the client's background block in the 3D-params heap, so
+	 * that the 3D's request base can be the PB's (sgx544_ta_bg_in_pb), or NULL.
+	 */
+	struct pvrsgx_kobj *bg;
 	/** @sent: The job reached the GPU: its objects wait for it, not for now. */
 	bool sent;
 };

@@ -294,10 +294,24 @@
  */
 #define SGX544_EOT_REGS                    6u
 #define SGX544_EOT_TEMPS                   SGX544_EOT_REGS
-/* r0: b20-23 the channel order the emit writes; 3 writes the colour as it
- * is (sgx544-a31.md). The render form's other bits are 0x00010000. */
+/*
+ * r0: b20-23 the channel order the emit writes o0 in. The render form's other
+ * bits are 0x00010000.
+ *  - 0 stores o0 as it is: a pack of B, G, R, A into bytes 0-3 landed as
+ *    0xAARRGGBB (sgx544-a31.md, "Sixteenth round", run c9, r0 0x00010000).
+ *  - 3 stores o0 rotated left by 8 bits: the same pack landed a byte
+ *    rotated (run c8), and limm o0, #0x12345678 stored 0x34567812
+ *    ("Twenty-first round", g29). It suits the sampled copy, whose texel
+ *    arrives a byte rotated.
+ * A frame's programs write the target's BGRA8888 word (the clear's limm, the
+ * compiler's pack), so its end-of-tile order is 0 (SGX544_EOT_R0_CHAN_VAL_
+ * TARGET); sgx544_o0_word() is the word o0 needs for a stored word.
+ */
 #define SGX544_EOT_R0_CHAN_MASK            GENMASK(23, 20)
-#define SGX544_EOT_R0_CHAN_VAL_RGBA        3u
+#define SGX544_EOT_R0_CHAN_VAL_DIRECT      0u
+#define SGX544_EOT_R0_CHAN_VAL_ROTL8       3u
+#define SGX544_EOT_R0_CHAN_VAL_TARGET      SGX544_EOT_R0_CHAN_VAL_DIRECT
+#define SGX544_EOT_CHAN_ROTL8_BITS         8u
 #define SGX544_EOT_R0_RAW_RENDER_LAYOUT    0x00010000u /* not understood */
 /* r2: the destination's pitch, pixels / 2 - 1 (0x1f for 64, 0x3f for 128:
  * sgx544-a31.md, "Fifteenth round"; the field's width inferred) */

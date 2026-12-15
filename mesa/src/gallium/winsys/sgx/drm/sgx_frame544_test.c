@@ -97,6 +97,12 @@ check(const char *what, uint32_t got, uint32_t want)
 #define T_USE_EOR       0x37000300u
 #define T_TARGET        0x10200000u
 #define T_COLOUR        0xff00ff00u /* the blit's CLEAR_COLOUR */
+/* blue as the BGRA8888 word (0xAARRGGBB), and that word rotated right 8 */
+#define T_BLUE_BGRA     0xff0000ffu
+#define T_BLUE_ROTR8    0xffff0000u
+/* sgx544-a31.md round 21, g29: the limm o0 value and the word stored */
+#define T_G29_LIMM      0x12345678u
+#define T_G29_STORED    0x34567812u
 #define T_SIZE_PX       64u
 #define T_WINDOW_LOG2   19u
 
@@ -159,9 +165,11 @@ static const uint32_t gold_clear[SGX544_CLEAR_PROGRAM_WORDS] = {
 /* eot_emit_words() (-5) with its defaults for a 64x64 target, the same
  * words as pe3_task() for --pe3's task A with bare=1 and the keys above:
  * r0 EOT_R0_RENDER, r1 the destination (an address: words 4-5), r2 0x1f,
- * r3 0, r4 0, r5 63 | 63 << 12, then eot_emit_word(). */
+ * r3 0, r4 0, r5 63 | 63 << 12, then eot_emit_word(); except r0, which is
+ * 0x00010000 (channel order 0, sgx544-a31.md round 16's c9 run) where the
+ * blit's is 0x00310000. */
 static const uint32_t gold_eot[SGX544_EOT_TASK_WORDS] = {
-   0x00000000, 0xfa440700, 0x00110000, 0xfca00010,
+   0x00000000, 0xfa440700, 0x00010000, 0xfca00000,
    0x00000000, 0x00000000, 0x0040001f, 0xfca00000,
    0x00600000, 0xfca00000, 0x00800000, 0xfca00000,
    0x00a3f03f, 0xfca00000, 0x03200082, 0xfb240000,
@@ -416,6 +424,28 @@ test_words(void)
    compare("nop task", w, n, gold_nop, ARRAY_LEN(gold_nop), NULL);
    n = sgx544_clear_program(T_COLOUR, w);
    compare("clear program", w, n, gold_clear, ARRAY_LEN(gold_clear), NULL);
+
+   /* o0's word for a stored BGRA8888 word: order 0 as it is; order 3 the
+    * word that limm o0 stored rotated left 8 bits (round 21, g29: limm o0,
+    * #0x12345678 stored 0x34567812) */
+   check("o0 word, order 0, blue", sgx544_o0_word(T_BLUE_BGRA, SGX544_EOT_R0_CHAN_VAL_DIRECT),
+         T_BLUE_BGRA);
+   check("o0 word, order 3, g29", sgx544_o0_word(T_G29_STORED, SGX544_EOT_R0_CHAN_VAL_ROTL8),
+         T_G29_LIMM);
+   check("o0 word, order 3, blue", sgx544_o0_word(T_BLUE_BGRA, SGX544_EOT_R0_CHAN_VAL_ROTL8),
+         T_BLUE_ROTR8);
+   check("end-of-tile order: the target's word as it is",
+         sgx544_o0_word(T_G29_LIMM, SGX544_EOT_R0_CHAN_VAL_TARGET), T_G29_LIMM);
+   /* sgx_tri544's blue clear: the limm carries the BGRA8888 word (bytes ff
+    * 00 00 ff), not round 21's 0xff0000ff stored as 0x0000ffff */
+   {
+      uint32_t limm[2];
+
+      blit_limm_o(0, T_BLUE_BGRA, limm);
+      sgx544_clear_program(T_BLUE_BGRA, w);
+      check("clear program limm o0 blue, low", w[2], limm[0]);
+      check("clear program limm o0 blue, high", w[3], limm[1]);
+   }
 
    n = sgx544_eot_task(T_TARGET, T_SIZE_PX, T_SIZE_PX, w);
    compare("end-of-tile task", w, n, gold_eot, ARRAY_LEN(gold_eot), skip_eot);

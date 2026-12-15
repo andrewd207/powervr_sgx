@@ -817,6 +817,14 @@ vtx_coord(float px)
    return SGX544_OBJ_VTX_BIAS + (uint32_t)(px * SGX544_OBJ_VTX_SUBPIXELS);
 }
 
+uint32_t
+sgx544_ispa(unsigned dcmp, bool depth_write)
+{
+   return (SGX544_OBJ_ISP_RAW_A_CLEAR & ~(SGX544_ISPA_DCMP_MASK | SGX544_ISPA_DWRITE_OFF_FLAG)) |
+          FIELD_PREP(SGX544_ISPA_DCMP_MASK, dcmp) |
+          (depth_write ? 0 : SGX544_ISPA_DWRITE_OFF_FLAG);
+}
+
 bool
 sgx544_object(const uint32_t pds_words[SGX544_OBJ_PDS_WORDS], unsigned temps, uint32_t colour,
               const struct sgx544_vertex v[SGX544_OBJ_VERTICES], uint32_t out[SGX544_OBJ_WORDS])
@@ -973,7 +981,8 @@ sgx544_frame_3d(struct sgx544_frame *f)
       .region_core_stride = sgx544_region_core_stride(t, f->region_cores),
       .last_tile_x = t->tiles_x - 1,
       .last_tile_y = t->tiles_y - 1,
-      .bg_depth = 1.0f,
+      /* a depth clear is the render's background depth (round 35) */
+      .bg_depth = f->clear_depth_write ? f->clear_depth : SGX544_BG_DEPTH,
       .n_kicks = f->n_kicks,
       .width = f->width,
       .height = f->height,
@@ -986,9 +995,9 @@ int
 sgx544_frame_clear_objects(struct sgx544_frame *f)
 {
    const struct sgx544_vertex tri[SGX544_OBJ_VERTICES] = {
-      {0, 0, 1.0f},
-      {SGX544_OBJ_CLEAR_TRI_PX, 0, 1.0f},
-      {0, SGX544_OBJ_CLEAR_TRI_PX, 1.0f},
+      {0, 0, SGX544_BG_DEPTH},
+      {SGX544_OBJ_CLEAR_TRI_PX, 0, SGX544_BG_DEPTH},
+      {0, SGX544_OBJ_CLEAR_TRI_PX, SGX544_BG_DEPTH},
    };
    uint32_t base = sgx544_req_base(f->va.bg_block);
    uint32_t isp = f->va.object + SGX544_OBJ_ISP_FIRST_WORD * sizeof(uint32_t);

@@ -15,8 +15,11 @@
  * the clear (a frame without one starts from colour 0, not the target's
  * pixels); a draw past SGX544_TA_DRAWS_MAX is dropped; twiddled, 4x and non-BGRA8888
  * targets, fragment programs of more than two varying sets, and anything
- * but triangle lists are not drawn. A vertex program maps its position to
- * window pixels itself (sgx_compile_options viewport): the TA takes it so.
+ * but triangle lists are not drawn; face culling is not applied (both faces
+ * are drawn). Depth is tested within the render only: the tile's depth starts
+ * at the frame's depth clear (else 1.0) and is never stored or loaded. A
+ * vertex program maps its position to window pixels itself
+ * (sgx_compile_options viewport): the TA takes it so.
  */
 #include <errno.h>
 #include <stdlib.h>
@@ -62,6 +65,8 @@ struct s544_draw {
    unsigned n_sets;
    uint32_t idx_va;
    unsigned n_idx;
+   /* the draw's ISP A word: its depth test */
+   uint32_t ispa;
 };
 
 struct sgxws_544 {
@@ -71,9 +76,11 @@ struct sgxws_544 {
    unsigned age;
    /* the frame being recorded */
    uint32_t argb;
+   float depth;      /* the clear's depth, when depth_write */
+   bool depth_write;
    unsigned n_draws;
    struct s544_draw draws[SGX544_TA_DRAWS_MAX];
-   bool told_dropped, told_target;
+   bool told_dropped, told_target, told_cull;
    struct sgx544_frame f; /* the flush's */
 };
 
@@ -146,11 +153,13 @@ void
 sgxws_544_begin(struct sgxws_ctx *c)
 {
    c->s544->argb = 0;
+   c->s544->depth_write = false;
    c->s544->n_draws = 0;
 }
 
 int
-sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask)
+sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask, bool write_depth,
+                float depth)
 {
    struct sgxws_544 *s = c->s544;
 
@@ -163,10 +172,15 @@ sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask)
       if ((e = sgxws_flush(c, 0)) || (e = sgxws_begin(c, rt, &t)))
          return e;
    }
-   if (wmask != 0xf)
+   if (wmask && wmask != 0xf)
       mesa_logw("sgx: SGX544: a masked clear clears every channel (no background "
                 "load yet)");
-   s->argb = argb;
+   /* a depth-only clear keeps the colour clear the frame has (no background
+    * load: a frame without a colour clear starts from colour 0) */
+   if (wmask)
+      s->argb = argb;
+   if (write_depth)
+      s->depth = depth, s->depth_write = true;
    return 0;
 }
 
@@ -245,6 +259,21 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       .stride = vs->attr_dwords * 4, .attrs = attrs, .n_idx = n_idx,
       .vs_out = vs->out_dwords, .n_iters = fs->n_iter544,
    };
+   /* the depth test; a draw with no state, none */
+   r->ispa = sgx544_ispa(SGX544_ISPA_DCMP_VAL_ALWAYS, false);
+   if (d->state) {
+      const struct sgxws_state *st = d->state;
+
+      /* LOUD STUB: the MTE word's b0-1, the cull field elsewhere, cull nothing
+       * on this core (sgx544-a31.md round 35) */
+      if (st->cull && !s->told_cull) {
+         mesa_loge("sgx: SGX544: STUB: face culling is not applied (no cull field "
+                   "known on this core): both faces are drawn");
+         s->told_cull = true;
+      }
+      if (st->depth_func)
+         r->ispa = sgx544_ispa(st->depth_func - SGXWS_NEVER, st->depth_write);
+   }
    if (fs->n_iter544 > SGXWS_544_ITERS_MAX) {
       mesa_loge("sgx: SGX544: a fragment program of %u iterations: not drawn", fs->n_iter544);
       return 0;
@@ -332,6 +361,8 @@ sgxws_544_build(struct sgxws_ctx *c)
    f->width = c->rt->w;
    f->height = c->rt->h;
    f->clear_argb = s->argb;
+   f->clear_depth = s->depth;
+   f->clear_depth_write = s->depth_write;
    f->code = (struct sgx544_code_heap){
       .base = dev->heap_base[SGX_HEAP_PIXSHADER],
       .window_log2 = dev->usse_window_log2,
@@ -435,6 +466,7 @@ sgxws_544_build(struct sgxws_ctx *c)
       }
       pds[SGX544_OBJ_PRIMARY_WORD] = sgx544_pds_primary_word(pri_va);
       sgx544_ta_block(pds, tl.tiles_x, tl.tiles_y, block);
+      block[SGX544_TA_BLOCK_ISPA_WORD] = r->ispa;
       if (r->n_iters) {
          /* the vertex program's sets go through as they are, sized by
           * the set sizes word */

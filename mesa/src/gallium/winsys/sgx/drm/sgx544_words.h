@@ -196,6 +196,9 @@
 #define SGX544_OBJ_TSP_WORDS               2u  /* 1/w, then the packed colour */
 #define SGX544_OBJ_ISP_WORDS               3u
 #define SGX544_OBJ_VTX_WORDS               2u  /* x/y, z */
+/* the render's ISP background depth when no clear writes depth: the far
+ * plane */
+#define SGX544_BG_DEPTH                    1.0f
 #define SGX544_OBJ_WORDS                   (SGX544_OBJ_PDS_WORDS + \
                                             SGX544_OBJ_TSP_WORDS * SGX544_OBJ_VERTICES + \
                                             SGX544_OBJ_ISP_WORDS + 2u + \
@@ -206,6 +209,18 @@
 #define SGX544_OBJ_ISP_RAW_A_CLEAR         0x01d00200u
 #define SGX544_OBJ_ISP_RAW_B_CLEAR         0x0000f000u
 #define SGX544_OBJ_ISP_RAW_C_CLEAR         0x4a304a30u
+/*
+ * The ISP A word's depth fields (STATE.md "ISPA"; sgx544-a31.md round 34):
+ * b22-24 the depth compare in GL's order (NEVER 0 to ALWAYS 7), b20 set
+ * when depth writes are off. The clear's word is ALWAYS with no write (a
+ * depth clear sets the render's background depth instead: round 35).
+ */
+#define SGX544_ISPA_DCMP_MASK              GENMASK(24, 22)
+#define SGX544_ISPA_DCMP_VAL_LESS          1u
+#define SGX544_ISPA_DCMP_VAL_LEQUAL        3u
+#define SGX544_ISPA_DCMP_VAL_ALWAYS        7u
+#define SGX544_ISPA_DWRITE_OFF_SHIFT       20
+#define SGX544_ISPA_DWRITE_OFF_FLAG        BIT(SGX544_ISPA_DWRITE_OFF_SHIFT)
 /* The vertex format: b6 a 1/w first, the TSP word count below. */
 #define SGX544_OBJ_FMT_RHW_SHIFT           6
 #define SGX544_OBJ_FMT_RHW_FLAG            BIT(SGX544_OBJ_FMT_RHW_SHIFT)

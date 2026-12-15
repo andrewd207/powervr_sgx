@@ -164,6 +164,8 @@ uint32_t sgx544_region_core_stride(const struct sgx544_tiling *t, unsigned cores
 /* a tile's stream naming one object whose ISP words are at isp_va */
 void sgx544_stream(uint32_t isp_va, uint32_t request_base,
                    uint32_t out[SGX544_STREAM_WORDS]);
+/* the ISP A word for a depth compare (SGX544_ISPA_DCMP_VAL_*) and write */
+uint32_t sgx544_ispa(unsigned dcmp, bool depth_write);
 /* one triangle, its window sized for temps; false if too many */
 bool sgx544_object(const uint32_t pds_words[SGX544_OBJ_PDS_WORDS], unsigned temps,
                    uint32_t colour, const struct sgx544_vertex v[SGX544_OBJ_VERTICES],
@@ -303,6 +305,10 @@ struct sgx544_frame {
     * k * the stride; set by sgx544_frame_3d() */
    unsigned region_cores;
    uint32_t clear_argb;
+   /* the clear's depth, when clear_depth_write: the render's background
+    * depth (else 1.0, the far plane) */
+   float clear_depth;
+   bool clear_depth_write;
    struct sgx544_code_heap code;
    struct sgx544_frame_layout va;
    /* the TA stage's: the vertex code heap, and the draws */

@@ -38,10 +38,14 @@
  * a vec2 (two sets), "two4" two vec4s summed. "draw4" draws the triangle
  * three times and then a fourth triangle over the whole target (every pixel
  * red); "draw8" draws eight triangles in one frame, each its own colour and
- * place (see DRAW8_*), and checks every pixel.
+ * place (see DRAW8_*), and checks every pixel; "cull=back|front|none" (with
+ * "cw" for glFrontFace(GL_CW)) draws a CCW and a CW triangle the same way
+ * with that face culled; "depth=less|lequal" (with "dmask=0", "cdepth=<f>")
+ * draws three overlapping triangles at different depths (see DEPTH_*).
  *
  *   sgx_tri544 [size=N|WxH] [full] [arrays] [strip] [fan] [far=N] [z=<f>] [w=<f>]
  *              [w1] [uniform] [colour|mediump|vec2|two|two4] [draw4|draw8]
+ *              [cull=back|front|none [cw]] [depth=less|lequal [dmask=0] [cdepth=<f>]]
  *
  * Prints the pixels that differ from the clear colour, the ones of the
  * triangle's colour, and their box, then each row whose run differs from
@@ -227,6 +231,48 @@ static const GLfloat draw8_colour[DRAW8_DRAWS][4] = {
    {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f, 0.0f},
 };
 
+/* "depth=less|lequal" ("dmask=0" depth writes off, "cdepth=<f>" the clear
+ * depth, default 1.0): a depth buffer, a colour and depth clear, then three
+ * overlapping triangles of the uniform program, each its own colour, place
+ * (DEPTH_OFF_*, in sixteenths of the target) and depth. Legs are
+ * DEPTH_LEGS_NUM / DEPTH_LEGS_DEN of the target, DEPTH_INSET pixels inside
+ * the place. Every pixel is checked against the test run on the CPU: the
+ * clear, then each draw in order where it covers the pixel and passes. */
+#define DEPTH_DRAWS     3
+#define DEPTH_INSET     2
+#define DEPTH_LEGS_NUM  5
+#define DEPTH_LEGS_DEN  8
+#define DEPTH_OFF_DEN   16
+static const unsigned depth_off[DEPTH_DRAWS][2] = {{0, 0}, {3, 3}, {5, 0}};
+/* near first, then a farther one under it, then one at the middle */
+static const float depth_z[DEPTH_DRAWS] = {0.25f, 0.75f, 0.5f};
+static const GLfloat depth_colour[DEPTH_DRAWS][4] = {
+   {1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 0.0f, 1.0f},
+};
+
+/* whether a fragment of depth z passes the test against the stored d */
+static int
+depth_pass(GLenum func, float z, float d)
+{
+   return func == GL_LESS ? z < d : z <= d;
+}
+
+/* "cull=": two draws in draw8's first two cells, the first wound CCW (in GL's
+ * window coordinates, y up), the second CW; the culled one draws nothing */
+#define CULL_DRAWS 2
+static const GLushort cull_ccw_indices[3] = {0, 1, 2};
+static const GLushort cull_cw_indices[3] = {0, 2, 1};
+
+/* whether draw d of the cull test is culled: a draw is front facing when its
+ * winding is the front face's */
+static int
+d8_culled(unsigned d, GLenum cull, int front_cw)
+{
+   int cw = d % 2, front = cw == front_cw;
+
+   return (cull == GL_BACK && !front) || (cull == GL_FRONT && front);
+}
+
 /* the RGBA bytes the varyings give at pixel (x, y): each set interpolated
  * at the pixel's centre from the corners pv (w is the same at every vertex,
  * so perspective-correct is linear), combined as the mode's program does,
@@ -309,7 +355,15 @@ main(int argc, char **argv)
    int strip = 0, fan = 0;
    int draw4 = 0; /* "draw4": the triangle three times, then a fourth draw covering the target */
    int draw8 = 0, whole = 0; /* whole: the expected pixels are the whole target */
-   unsigned d8_cw = 0, d8_ch = 0, d8_legs = 0;
+   unsigned d8_cw = 0, d8_ch = 0, d8_legs = 0, d8_n = DRAW8_DRAWS;
+   /* "cull=back|front|none" (and "cw": glFrontFace(GL_CW)): draw8's layout with two
+    * draws, the first wound CCW, the second CW */
+   GLenum cull = 0;
+   int cull_test = 0, front_cw = 0;
+   GLenum dfunc = 0; /* "depth=": GL_LESS or GL_LEQUAL */
+   int dmask = 1;
+   float cdepth = 1.0f;
+   unsigned dlegs = 0;
    /* "colour", "mediump", "vec2", "two", "two4": per-vertex values through n_vary
     * varyings, combined as mode says */
    const GLfloat(*vary)[3][4] = NULL;
@@ -364,6 +418,20 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "two4"))
          vary = vary_two4, n_vary = 2, mode = VARY_TWO4, vs_vary = vs_two4_src,
          fs_vary = fs_two4_src;
+      else if (!strncmp(argv[i], "cull=", 5)) {
+         cull_test = draw8 = uniform = 1, d8_n = CULL_DRAWS;
+         cull = !strcmp(argv[i] + 5, "back")    ? GL_BACK
+                : !strcmp(argv[i] + 5, "front") ? GL_FRONT
+                                                : 0;
+      } else if (!strncmp(argv[i], "depth=", 6)) {
+         dfunc = !strcmp(argv[i] + 6, "lequal") ? GL_LEQUAL : GL_LESS;
+         uniform = 1;
+      } else if (!strcmp(argv[i], "dmask=0"))
+         dmask = 0;
+      else if (!strncmp(argv[i], "cdepth=", 7))
+         cdepth = strtof(argv[i] + 7, NULL);
+      else if (!strcmp(argv[i], "cw"))
+         front_cw = 1;
       else if (!strcmp(argv[i], "draw8"))
          draw8 = uniform = 1;
       else if (!strcmp(argv[i], "draw4"))
@@ -397,7 +465,8 @@ main(int argc, char **argv)
    if (!far || size > SIZE_PX_MAX || height > SIZE_PX_MAX) {
       fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full] [arrays] [strip] [fan] [far=N] "
                       "[z=<f>] [w=<f>] [w1] [uniform] [colour|mediump|vec2|two|two4] "
-                      "[draw4|draw8]\n");
+                      "[draw4|draw8] [cull=back|front|none [cw]]\n"
+                      "  [depth=less|lequal [dmask=0] [cdepth=<f>]]\n");
       return 2;
    }
    /* the viewport: a square of a power of two from (0,0), over the target, so that the
@@ -431,9 +500,15 @@ main(int argc, char **argv)
          return 2;
       }
       lo = DRAW8_INSET, hi = DRAW8_INSET + d8_legs - TRI_HI_INSET;
-      want = DRAW8_DRAWS * d8_legs * (d8_legs - 1) / 2;
+      want = d8_n * d8_legs * (d8_legs - 1) / 2;
       verts[0][0] = verts[0][1] = verts[1][1] = verts[2][0] = DRAW8_INSET;
       verts[1][0] = verts[2][1] = (GLfloat)(DRAW8_INSET + d8_legs);
+   }
+   if (dfunc) {
+      /* the first draw's triangle; the others move it by their places */
+      dlegs = (size < height ? size : height) * DEPTH_LEGS_NUM / DEPTH_LEGS_DEN;
+      verts[0][0] = verts[0][1] = verts[1][1] = verts[2][0] = DEPTH_INSET;
+      verts[1][0] = verts[2][1] = (GLfloat)(DEPTH_INSET + dlegs);
    }
    /* draw4's fourth draw covers the target */
    whole = full || draw4;
@@ -460,6 +535,20 @@ main(int argc, char **argv)
       fprintf(stderr, "sgx_tri544: no EGL config\n");
       return 2;
    }
+   if (dfunc) {
+      /* a window-system depth buffer's config, as es2gears asks for one */
+      static const EGLint zattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+                                     EGL_OPENGL_ES2_BIT, EGL_DEPTH_SIZE, 1, EGL_NONE};
+      EGLConfig zcfg;
+      EGLint zn = 0, zbits = 0;
+
+      if (!eglChooseConfig(dpy, zattr, &zcfg, 1, &zn) || !zn) {
+         fprintf(stderr, "sgx_tri544: no EGL config with a depth buffer\n");
+         return 2;
+      }
+      eglGetConfigAttrib(dpy, zcfg, EGL_DEPTH_SIZE, &zbits);
+      printf("sgx_tri544: an EGL config with %d depth bits\n", zbits);
+   }
    eglBindAPI(EGL_OPENGL_ES_API);
    surf = eglCreatePbufferSurface(dpy, cfg, sattr);
    ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xattr);
@@ -475,6 +564,14 @@ main(int argc, char **argv)
    glGenFramebuffers(1, &fbo);
    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+   if (dfunc) {
+      GLuint rb;
+
+      glGenRenderbuffers(1, &rb);
+      glBindRenderbuffer(GL_RENDERBUFFER, rb);
+      glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, size, height);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb);
+   }
    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
       fprintf(stderr, "sgx_tri544: the FBO is incomplete\n");
       return 2;
@@ -504,12 +601,67 @@ main(int argc, char **argv)
 
    glViewport(0, 0, vp, vp);
    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
-   glClear(GL_COLOR_BUFFER_BIT);
+   glClearDepthf(cdepth);
+   glClear(GL_COLOR_BUFFER_BIT | (dfunc ? GL_DEPTH_BUFFER_BIT : 0));
    glEnableVertexAttribArray(0);
    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, verts);
    for (unsigned k = 0; k < n_vary; k++) {
       glEnableVertexAttribArray(1 + k);
       glVertexAttribPointer(1 + k, 4, GL_FLOAT, GL_FALSE, 0, vary[k]);
+   }
+   if (dfunc) {
+      unsigned bad = 0, got[DEPTH_DRAWS] = {0};
+
+      glEnable(GL_DEPTH_TEST);
+      glDepthFunc(dfunc);
+      glDepthMask(dmask ? GL_TRUE : GL_FALSE);
+      for (unsigned d = 0; d < DEPTH_DRAWS; d++) {
+         float ox = (float)(depth_off[d][0] * size / DEPTH_OFF_DEN),
+               oy = (float)(depth_off[d][1] * height / DEPTH_OFF_DEN);
+
+         /* the vertices sit at window depth z: move them to depth_z */
+         glUniform4f(glGetUniformLocation(prog, "u_off"), ox * CLIP_PER_PX_SCALE / vp * w,
+                     oy * CLIP_PER_PX_SCALE / vp * w, (depth_z[d] - z) * CLIP_PER_PX_SCALE * w,
+                     0.0f);
+         glUniform4fv(glGetUniformLocation(prog, "u_colour"), 1, depth_colour[d]);
+         glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
+      }
+      glReadPixels(0, 0, size, height, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      for (unsigned y = 0; y < height; y++) {
+         for (unsigned x = 0; x < size; x++) {
+            const unsigned char *p = px + 4 * (y * size + x);
+            unsigned char ref[4] = {0, 0, 255, 255};
+            float dz = cdepth;
+            int top = -1;
+
+            for (unsigned d = 0; d < DEPTH_DRAWS; d++) {
+               int dx = (int)x - (int)(depth_off[d][0] * size / DEPTH_OFF_DEN) - DEPTH_INSET;
+               int dy = (int)y - (int)(depth_off[d][1] * height / DEPTH_OFF_DEN) - DEPTH_INSET;
+
+               if (dx < 0 || dy < 0 || dx + dy > (int)dlegs - TRI_HI_INSET ||
+                   !depth_pass(dfunc, depth_z[d], dz))
+                  continue;
+               top = (int)d;
+               if (dmask)
+                  dz = depth_z[d];
+            }
+            if (top >= 0)
+               for (unsigned c = 0; c < 4; c++)
+                  ref[c] = (unsigned char)(depth_colour[top][c] * 255.0f + 0.5f);
+            if (memcmp(p, ref, 4)) {
+               if (bad++ < ROWS_SHOWN_MAX)
+                  printf("  (%u,%u) %02x%02x%02x%02x, expected %02x%02x%02x%02x\n", x, y, p[0],
+                         p[1], p[2], p[3], ref[0], ref[1], ref[2], ref[3]);
+            } else if (top >= 0) {
+               got[top]++;
+            }
+         }
+      }
+      printf("sgx_tri544 (%ux%u, depth %s, mask %d, clear depth %g, legs %u): %u pixels "
+             "wrong; pixels right per draw: %u %u %u; glGetError %#x\n",
+             size, height, dfunc == GL_LESS ? "less" : "lequal", dmask, cdepth, dlegs, bad,
+             got[0], got[1], got[2], glGetError());
+      return bad ? 1 : 0;
    }
    if (quad)
       glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, quad_indices);
@@ -519,18 +671,22 @@ main(int argc, char **argv)
       glDrawArrays(GL_TRIANGLE_FAN, 0, 3);
    else if (arrays)
       glDrawArrays(GL_TRIANGLES, 0, 3);
-   else
+   else if (!cull_test)
       glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
    if (draw8) {
       /* the other seven draws, each moved by whole cells (exact in clip
        * coordinates) with its own colour; the first is drawn above */
-      for (unsigned d = 1; d < DRAW8_DRAWS; d++) {
+      if (cull)
+         glEnable(GL_CULL_FACE), glCullFace(cull);
+      glFrontFace(front_cw ? GL_CW : GL_CCW);
+      for (unsigned d = cull_test ? 0 : 1; d < d8_n; d++) {
          float ox = (float)(d % DRAW8_COLS * d8_cw), oy = (float)(d / DRAW8_COLS * d8_ch);
 
          glUniform4f(glGetUniformLocation(prog, "u_off"), ox * CLIP_PER_PX_SCALE / vp * w,
                      oy * CLIP_PER_PX_SCALE / vp * w, 0.0f, 0.0f);
          glUniform4fv(glGetUniformLocation(prog, "u_colour"), 1, draw8_colour[d]);
-         glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
+         glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT,
+                        !cull_test ? indices : d % 2 ? cull_cw_indices : cull_ccw_indices);
       }
    }
    if (draw4) {
@@ -559,7 +715,9 @@ main(int argc, char **argv)
             const unsigned char *p = px + 4 * (y * size + x);
             unsigned cx = x / d8_cw, cy = y / d8_ch, d = cy * DRAW8_COLS + cx;
             int dx = (int)(x % d8_cw) - DRAW8_INSET, dy = (int)(y % d8_ch) - DRAW8_INSET;
-            int in = cx < DRAW8_COLS && cy < DRAW8_ROWS && dx >= 0 && dy >= 0 &&
+            int in = cx < DRAW8_COLS && cy < DRAW8_ROWS && d < d8_n &&
+                     !d8_culled(d, cull, front_cw) &&
+                     dx >= 0 && dy >= 0 &&
                      dx + dy <= (int)d8_legs - TRI_HI_INSET;
             unsigned char ref[4] = {0, 0, 255, 255};
 
@@ -575,11 +733,16 @@ main(int argc, char **argv)
             }
          }
       }
-      printf("sgx_tri544 (%ux%u, draw8, legs %u): %u pixels wrong; per draw right:", size,
-             height, d8_legs, bad);
-      for (unsigned d = 0; d < DRAW8_DRAWS; d++)
+      printf("sgx_tri544 (%ux%u, %s, legs %u): %u pixels wrong; per draw right:", size,
+             height,
+             !cull_test         ? "draw8"
+             : cull == GL_BACK  ? "cull back"
+             : cull == GL_FRONT ? "cull front"
+                                : "cull none",
+             d8_legs, bad);
+      for (unsigned d = 0; d < d8_n; d++)
          printf(" %u", got[d]);
-      printf(" (each %u); glGetError %#x\n", d8_legs * (d8_legs - 1) / 2, glGetError());
+      printf(" (each drawn %u); glGetError %#x\n", d8_legs * (d8_legs - 1) / 2, glGetError());
       return bad ? 1 : 0;
    }
 

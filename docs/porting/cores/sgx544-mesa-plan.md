@@ -477,7 +477,8 @@ through Mesa (M3's program), not through a separate hardware check.
   - a fourth draw in a frame is dropped;
   - twiddled or 4x targets, and targets whose pitch differs from the width, are not rendered;
   - the TA's output field (5) and output select are the proven run's for o0-o7;
-  - the vertex task leaves o4-o7, the packed colour the pixel program ignores, unwritten;
+  - the vertex task sets the outputs the program leaves (o4-o7 for a position-only
+    program) to 0 by limm;
   - streams past the first are the same words again, not yet tried on hardware.
 - **Tablet test** (`mesa/tests/sgx_tri544.c`):
   - What it does: clears a 64x64 RGBA texture (FBO) to blue, then draws one constant-red
@@ -502,6 +503,29 @@ through Mesa (M3's program), not through a separate hardware check.
        (s40 or later) loaded.
     4. `SGX_DEBUG=frame` prints the frame line.
   - A glibc build is `mesa/build.sh debian`, natively on the tablet.
+
+**After the first run (C 2026-12-15, sgx544-a31.md round 21; PC only, not yet rerun).**
+The render job completed in both index orders, but the whole target read as the clear,
+and the clear itself came out wrong. Changes since:
+- **The colour word.**
+  - The end-of-tile order was 3, which stores o0 rotated left 8 bits. It is now 0, which
+    stores o0 as it is (r0 0x00010000, round 16's c9).
+  - The clear's limm comes from `sgx544_o0_word()`.
+  - Targets on this core are BGRA8888 only (`is_format_supported`; the recorder refuses
+    other PBE formats), so sgx_tri544's texture is now BGRA8888, not RGBA8.
+- **The pack.**
+  - The compiled pack did write o0, but in R, G, B, A byte order. Red then packs to
+    0xff0000ff, which is exactly the clear's word for blue, so the triangle could not be
+    seen.
+  - It now reads lanes (z, y, x, w), which is round 16's working `a01d0082 40800c3d` for
+    pa sources.
+- **The triangle's shape.**
+  - 1404 pixels is not a whole right triangle at any offset, so the drawn edge was
+    uneven. That run was at z 1.0, the far plane.
+  - sgx_tri544 now draws at z 0.5, the blit's depth. `z=1.0` repeats the old run, and
+    `w1` takes w as a literal from the program.
+  - It lists the rows that differ from the expected triangle, and it passes only when all
+    1326 pixels are red.
 
 ### M3. The first clear and flat triangle through Mesa
 

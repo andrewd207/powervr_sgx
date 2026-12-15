@@ -248,8 +248,16 @@ smp.2d pa0, pa0, sa0                           ; e0000000 e0010484 ; page-differ
 # state in pa, the lod source the unused pattern for a replace lod)
 smp.2d.lod pa20, pa10, pa0, #0 [skipinv]       ; a1414000 e0810684
 
+# --- usse2-isa.md: the vector move (class 0x07), "0x07: vector moves" ----------
+# the smallest vertex program, gl_Position = a: every bit it holds is a usual
+# value, so the text carries no item
+move                                            ; 83000000 38801521
+# the fsel / fbranch_vice word: slot 6, select y, and the bits that differ
+# from the smallest program's word
+move.y [slot=6 l7_8=2 l9_11=7 l18=1 l22_23=3 l26_29=3 l30_31=0 h0_2=0 h5=0 h11=1 h12_13=0] ; 0ff40f40 38800d00
+
 # --- usse2-isa.md: a class sgx2.xml doesn't describe ------------------------
-unknown 0x83000000, 0x38801521                 ; 83000000 38801521
+unknown 0x12345678, 0x17654321
 
 # --- the rest of each form's fields ------------------------------------------------
 # bitwise: every op, the repeat count's range, an immediate's 16 bits and rot
@@ -331,15 +339,16 @@ vmov pa127, r0.xyzw, r0 [l18=1 h7_8=0]
 vmov r123.xyz, r0.xyzw, r0
 movi i3.w, r126.zzzz, b3_2
 # every class sgx2.xml doesn't describe
-unknown 0x00000000, 0x38000000
-unknown 0xffffffff, 0x3fffffff
+unknown 0x00000000, 0x10000000
+unknown 0xffffffff, 0x70000000
 unknown 0x12345678, 0x17654321
 unknown 0x01234567, 0x7089abcd
 
 # other spellings
 and r0, r1, r2 [rpt=1] == and r0, r1, r2
 or r0, r1, #0x10 == or r0, r1, #16
-unknown 83000000, 38801521 == unknown 0x83000000, 0x38801521
+move [slot=0] == move
+move.x == move
 test.fsub.s2z2a p0, r0, r2 == test.fsub.gt p0, r0, r2
 
 fma o0, r0, r0, r0 [h23=1] == fma o0, r0, r0, r0
@@ -525,5 +534,12 @@ reject smp.2d pa0, r0.f16, sa0
 reject unknown 0x0, 0x1 [skipinv]
 reject (p0) unknown 0x0, 0x1
 reject unknown 0x100000000, 0x1
+reject unknown 0x00000000, 0x38000000
+reject move.r
+reject move r0
+reject move [slot=8]
+reject move [sel=y]
+reject move [h5=2]
+reject (p0) move
 reject smlsi #256, #0, #0, #0
 reject limm r0, #4294967296

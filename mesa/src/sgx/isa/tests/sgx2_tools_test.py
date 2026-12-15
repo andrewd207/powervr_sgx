@@ -125,9 +125,13 @@ def check_errors(asm, dis):
     r = run([dis, '-x'], '00000000 f9200400\n')
     if r.returncode != 1:
         fails.append('sgx2-disasm on a special-class word with no form: status 0')
+    r = run([dis, '-x'], '00000000 70000000\n')
+    if r.returncode or r.stdout.strip() != 'unknown 0x00000000, 0x70000000':
+        fails.append(f'sgx2-disasm on class 0x0e: {r.stdout.strip()!r}')
+    # the vector move decodes as itself, not as unknown
     r = run([dis, '-x'], '83000000 38801521\n')
-    if r.returncode or r.stdout.strip() != 'unknown 0x83000000, 0x38801521':
-        fails.append(f'sgx2-disasm on class 0x07: {r.stdout.strip()!r}')
+    if r.returncode or r.stdout.strip() != 'move':
+        fails.append(f'sgx2-disasm on the vector move: {r.stdout.strip()!r}')
     return fails
 
 

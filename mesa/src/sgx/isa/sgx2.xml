@@ -37,8 +37,8 @@ registers, #sdst), and their bits with no known meaning are fields named
 by their bits, printed only when they differ from the value every word on
 the page has (or, where the words differ, a hardware word's).
 
-Every other class (the float and vector classes 0x02, 0x04, 0x05 and
-0x07, and 0x0e, 0x10-0x13, 0x16-0x19, 0x1b) decodes as
+Every other class (the float and vector classes 0x02, 0x04, 0x05
+and 0x0e, 0x10-0x13, 0x16-0x19, 0x1b) decodes as
 "unknown <lo>, <hi>", the raw words. Within a described class only the forms the page describes
 decode: the special class has nop, br, ba, lapc, limm, wdf, emit, smlsi,
 ldr and str (the immediate-index forms) and the one word fa440700;
@@ -1473,6 +1473,107 @@ The dot's A lane selects (one per product): x, y, z, w, 4 reads zero;
 </bitset>
 
 <!-- ===================================================================== -->
+<!-- 07 the vector move (usse2-isa.md "0x07: vector moves")                -->
+<!-- ===================================================================== -->
+
+<enum name="#m07-sel">
+	<value val="0" display=""/>
+	<value val="1" display=".y"/>
+	<value val="2" display=".z"/>
+	<value val="3" display=".w"/>
+</enum>
+
+<template name="MOVE07_UNNAMED">{C07_L0_5} {C07_L7_8} {C07_L9_11} {C07_L12_17} {C07_L18} {C07_L22_23} {C07_L24_25} {C07_L26_29} {C07_L30_31} {C07_H0_2} {C07_H4} {C07_H5} {C07_H6_7} {C07_H8} {C07_H9} {C07_H10} {C07_H11} {C07_H12_13} {C07_H14_22} {C07_H23} {C07_H24_26}</template>
+
+<bitset name="move" extends="#instruction">
+	<doc>
+		The vector move: a write to gl_Position (slot 0) or to a varying
+		(slots 1-4, the varying writes that follow counting 1, 2, 3 and 4
+		in the order they appear), reading one component of a value the
+		hardware already knows the place of - the word carries the
+		slot, not a register number (the source's register never reaches
+		a class 0x07 move; what it reads from is open), and its component
+		select (l6 and h3: x = 0, y = 1, z = 2, w = 3; what the select
+		means for a whole-vector move is not known). The text is
+		move [slot=n sel=c]: the destination first, as everywhere.
+
+		Confirmed: the slot and the select (four broadcasts of one
+		component, four slots in one shader). Everything else is a field
+		named by its bits, printed when it differs from its usual value -
+		the usual value of the smallest vertex program's word
+		83000000 38801521 (gl_Position = a, the page quotes it twice);
+		where the quoted words differ (the words of fsel and
+		fbranch_vice, 0ff40f40 38800d00, differ in h0, h5, h11, h12,
+		l8-11, l18, l20-27 and l30-31), the page states h8, h10 and h23
+		are 1 and h6, h7, h21 and h22 are 0 in every word, so those hold
+		in every word here too. h13 never appears without h12, and h5
+		comes set on the word that follows another; l18, l24-25 and
+		l30-31 change with the shape of the write. There is no write
+		mask in the word.
+
+		SGX545's efo (the class the page's table carries here) is not
+		asked for on USSE2 and is not described.
+	</doc>
+	<display>
+		{NAME}{SEL} [{SLOT} {MOVE07_UNNAMED}]
+	</display>
+	<field name="SELLO" pos="6" type="uint"/>
+	<field name="SLOT" low="19" high="21" type="custom"/>
+	<field name="C07_L0_5" low="0" high="5" type="custom"/>
+	<field name="C07_L7_8" low="7" high="8" type="custom"/>
+	<field name="C07_L9_11" low="9" high="11" type="custom"/>
+	<field name="C07_L12_17" low="12" high="17" type="custom"/>
+	<field name="C07_L18" pos="18" type="custom"/>
+	<field name="C07_L22_23" low="22" high="23" type="custom"/>
+	<field name="C07_L24_25" low="24" high="25" type="custom"/>
+	<field name="C07_L26_29" low="26" high="29" type="custom"/>
+	<field name="C07_L30_31" low="30" high="31" type="custom"/>
+	<field name="SELHI" pos="35" type="uint"/>
+	<field name="C07_H0_2" low="32" high="34" type="custom"/>
+	<field name="C07_H4" pos="36" type="custom"/>
+	<field name="C07_H5" pos="37" type="custom"/>
+	<field name="C07_H6_7" low="38" high="39" type="custom"/>
+	<field name="C07_H8" pos="40" type="custom"/>
+	<field name="C07_H9" pos="41" type="custom"/>
+	<field name="C07_H10" pos="42" type="custom"/>
+	<field name="C07_H11" pos="43" type="custom"/>
+	<field name="C07_H12_13" low="44" high="45" type="custom"/>
+	<field name="C07_H14_22" low="46" high="54" type="custom"/>
+	<field name="C07_H23" pos="55" type="custom"/>
+	<field name="C07_H24_26" low="56" high="58" type="custom"/>
+	<pattern low="59" high="63">00111</pattern>
+	<derived name="SEL" type="#m07-sel">
+		<expr>{SELLO} | ({SELHI} &lt;&lt; 1)</expr>
+	</derived>
+	<encode>
+		<map name="SLOT">src->slot</map>
+		<map name="SELLO">src->osel &amp; 1</map>
+		<map name="SELHI">src->osel &gt;&gt; 1</map>
+		<map name="C07_L0_5">SGX2_UNNAMED(C07_L0_5)</map>
+		<map name="C07_L7_8">SGX2_UNNAMED(C07_L7_8)</map>
+		<map name="C07_L9_11">SGX2_UNNAMED(C07_L9_11)</map>
+		<map name="C07_L12_17">SGX2_UNNAMED(C07_L12_17)</map>
+		<map name="C07_L18">SGX2_UNNAMED(C07_L18)</map>
+		<map name="C07_L22_23">SGX2_UNNAMED(C07_L22_23)</map>
+		<map name="C07_L24_25">SGX2_UNNAMED(C07_L24_25)</map>
+		<map name="C07_L26_29">SGX2_UNNAMED(C07_L26_29)</map>
+		<map name="C07_L30_31">SGX2_UNNAMED(C07_L30_31)</map>
+		<map name="C07_H0_2">SGX2_UNNAMED(C07_H0_2)</map>
+		<map name="C07_H4">SGX2_UNNAMED(C07_H4)</map>
+		<map name="C07_H5">SGX2_UNNAMED(C07_H5)</map>
+		<map name="C07_H6_7">SGX2_UNNAMED(C07_H6_7)</map>
+		<map name="C07_H8">SGX2_UNNAMED(C07_H8)</map>
+		<map name="C07_H9">SGX2_UNNAMED(C07_H9)</map>
+		<map name="C07_H10">SGX2_UNNAMED(C07_H10)</map>
+		<map name="C07_H11">SGX2_UNNAMED(C07_H11)</map>
+		<map name="C07_H12_13">SGX2_UNNAMED(C07_H12_13)</map>
+		<map name="C07_H14_22">SGX2_UNNAMED(C07_H14_22)</map>
+		<map name="C07_H23">SGX2_UNNAMED(C07_H23)</map>
+		<map name="C07_H24_26">SGX2_UNNAMED(C07_H24_26)</map>
+	</encode>
+</bitset>
+
+<!-- ===================================================================== -->
 <!-- 08 pck, vmov, movi (usse2-isa.md "0x08: conversions and the colour     -->
 <!-- pack", "The dot products on hardware")                                 -->
 <!-- ===================================================================== -->
@@ -2567,10 +2668,6 @@ destination keeps plain numbering (its numbering is not known).
 <bitset name="unknown.c05" extends="#unknown" displayname="unknown">
 	<pattern low="59" high="63">00101</pattern>
 	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 671088640</expr></derived>
-</bitset>
-<bitset name="unknown.c07" extends="#unknown" displayname="unknown">
-	<pattern low="59" high="63">00111</pattern>
-	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 939524096</expr></derived>
 </bitset>
 <bitset name="unknown.c0e" extends="#unknown" displayname="unknown">
 	<pattern low="59" high="63">01110</pattern>

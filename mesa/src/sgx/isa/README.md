@@ -149,7 +149,8 @@ below.
 
 `sgx2.xml` describes the USSE2 classes the microkernel uses, from
 [usse2-isa.md](../../../../docs/porting/cores/usse2-isa.md): test and
-testmask (0x09, 0x0f), the bitwise classes (0x0a-0x0d), ima16, imae and
+testmask (0x09, 0x0f), the bitwise classes (0x0a-0x0d), the vector move
+(0x07), ima16, imae and
 ima32 (0x14, 0x15, 0x1a), the texture read smp (0x1c), ld and st
 (0x1d, 0x1e), and the special class's
 nop, br, ba, lapc, wdf, emit, smlsi and limm (0x1f), and the single word
@@ -195,6 +196,14 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
 - `ldr rD, #idx` and `str #idx, rS` are the core register accesses with an
   immediate word index (0-16383); `ldr`'s destination field counts register
   pairs, so the assembler refuses an odd `rD`;
+- `move[.x|.y|.z|.w] [slot=n ...]` (class 0x07) is the vector move: the
+  destination output slot (l19-21; gl_Position 0, the varying writes that
+  follow 1-4) and the source component select (l6 and h3), printed as the
+  mnemonic suffix; the word carries no register number - the source's
+  register never reaches it - and no write mask. The bits no varied value
+  explains are raw fields named by their bits (`l7_8=n` ...), printed only
+  when they differ from their usual value, the value of the smallest
+  vertex program's word `83000000 38801521`;
 - `smp.<dim>[.f16|.c10][.bias|.lod|.grad] dst, coord, state[, lod]` (class
   0x1c) is the dependent texture read: the coordinate, the texture state and
   the lod source count register pairs in every bank, and the destination

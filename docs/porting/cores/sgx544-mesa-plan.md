@@ -31,12 +31,17 @@ with the reserved suffixes (`_SHIFT`, `_FLAG`, `_MASK`, `_VAL_`, `_RAW_`), set w
   - region array, control streams and the object are written on the CPU;
   - the ISP rasterizes them and runs a pixel task per pixel;
   - the end-of-tile task writes the tile out through the PBE.
-- **No vertex program has run through the TA yet.** So the first Mesa triangles use the
-  host-tiled model the SGX530 uses (`sgx_core.host_tiled`, `sgx_frame530.c`,
-  `sgx_draw530.c`), over the SGX544 3D-only render (**inferred**: it is the only proven
-  path).
-- Mesa's winsys refuses the device today. `sgx_powervr_sgx.c`'s device create (near line
-  1705) requires `JOB_TYPE_RENDER`, and `sgx_core.c` has no 0x0119 entry.
+- **No vertex program has run through the TA yet.** The target is still the full hardware
+  path: the TA running vertex programs on the GPU, then the 3D. Host tiling (the SGX530's
+  `sgx_frame530.c` and `sgx_draw530.c`) is **not** the plan for this core: it would be
+  rewritten once the TA works. So the first Mesa triangles wait for TA bring-up on the
+  tablet, which starts next.
+- What can be done before that, and is done (work package 1, section 5): the core entry
+  (`host_tiled = false`), the 3D stage's words, the winsys's device check and kick, all
+  checked on the PC word for word against the blit.
+- Mesa's winsys took the device only with `JOB_TYPE_RENDER`; it now also takes transfer
+  jobs with the region extension (section 1.2). A context on the SGX544 is refused, with
+  the reason logged, until the TA stage runs (`sgx544_frame_supported()`).
 
 ## 1. Layer by layer
 
@@ -58,7 +63,7 @@ with the reserved suffixes (`_SHIFT`, `_FLAG`, `_MASK`, `_VAL_`, `_RAW_`), set w
 - **New: an SGX544 entry.**
   - `id` 0x0119. The kernel reads CORE_ID 0x01191201 and CORE_REVISION 0x00010105.
   - `usse = SGX_USSE2`.
-  - `host_tiled = true` for stage 9 (**inferred**, see section 0).
+  - `host_tiled = false`: the TA path is the target (section 0). **(done)**
   - `pa_regs`: the window caps it. `pctl_window_sized()` in the blit allows 4 units of 4
     registers = 16, the most tested; 20-28 are untried, and b30 hung.
   - `coord_sets` and `max_iters`: the DOUTI iterated-set field is b12-15 (HW); the count
@@ -77,10 +82,11 @@ with the reserved suffixes (`_SHIFT`, `_FLAG`, `_MASK`, `_VAL_`, `_RAW_`), set w
   - `ht_submit` (the SGX530's one-transfer-per-frame submit);
   - reading `usse_base_index`, `usse_window_log2`, `doutu_offset_bytes` and `transfer_exts`
     from the device info.
-- **Variant 1: the device check.**
-  - Device create must accept a core with `host_tiled` and transfer jobs only.
-  - The check today refuses a device without `JOB_TYPE_RENDER` (near line 1705).
-- **Variant 2: the transfer kick.**
+- **Variant 1: the device check. (done)**
+  - Device create accepts a kernel with no render jobs when it offers transfer jobs with
+    `DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS`.
+  - A USSE2 core's contexts are transfer contexts with no RT dataset (`transfer_frames()`).
+- **Variant 2: the transfer kick. (done, compile-checked: `psgx_kick_sgx544()`)**
   - The kick builds `struct drm_powervr_sgx_cmd_transfer`: `bg_block_addr`,
     `pixel_event_pds_addr`/`rows`, the tile range and `bg_depth_f32`.
   - It chains `struct drm_powervr_sgx_ext_sgx544_transfer_regions` (id 6) instead of the
@@ -89,34 +95,46 @@ with the reserved suffixes (`_SHIFT`, `_FLAG`, `_MASK`, `_VAL_`, `_RAW_`), set w
     twiddled.
   - The blit's `submit()` is the reference: it builds exactly this job with one syncobj
     signal op.
-  - Pick the extension by core id (`PVRSGX_CORE_SGX544`), not by a number.
-- **Later:** ext id 7 (the TA pass), once a vertex program's draw words work there.
+  - The kick is chosen by `core->usse == SGX_USSE2`, from the core table: Mesa's code
+    never tests a core's id (`sgx_core.h`).
+  - The kernel zeroes the tile range on a render with the region extension; the kick
+    still passes the frame's last tile (32-pixel tiles), as the blit's job does.
+- **Ext id 7 (the TA pass)** is chained after ext 6 when the frame has a VDM stream (its
+  address, the target's width and height). The kick does it; nothing builds the stream yet.
 - **UAPI:** `drm/powervr_sgx/include/uapi/drm/powervr_sgx_drm.h`, which `mesa/build.sh`
   copies to `include/drm-uapi`. It already has both extension structs.
 
 ### 1.3 Frame builder: new `sgx_frame544.c`
 
-`sgx_frame.c` routes a host-tiled core to `sgxws_ht_init/begin/clear/build`
-(`sgx_frame530.c`). The SGX544 needs its own builder behind the same calls, because almost
-every word differs.
+`sgx_frame544.c` (done) has a **TA stage** and a **3D stage**, as the SGX545's render in
+`sgx_frame.c`; it does not use the host-tiled hooks (`sgxws_ht_*`). Almost every word
+differs from the other cores'.
+
+- **The 3D stage** (`sgx544_frame_3d()`): the background block, the region array, the
+  pixel event with its end-of-tile and end-of-render tasks, and the job (section 1.2).
+- **The TA stage** (`sgx544_frame_ta()`): the draws' VDM stream, run by the kernel's TA pass
+  (ext 7). Not brought up: it fails loudly, and there is no CPU fallback.
+- **The clear's host-written objects** (`sgx544_frame_clear_objects()`): one triangle and a
+  stream per tile, the 3D-only render the tablet runs today. With a TA pass, the TA writes
+  these.
+- Every builder is pure and is checked word for word by `sgx_frame544_test` (section 5).
+
+What the blit's frame has, as built (the table below is the plan's reading of it):
 
 | What | SGX530 (`sgx_frame530.c`) | SGX544 (the blit) |
 |---|---|---|
-| region headers | the SGX530 layout | 64 entries of 12 bytes, x fastest in halves of 4: word 0 `2x<<16 \| 2y \| (y>=4)<<12 \| xh<<13`, b9 = outside; word 1 the stream's offset from the request base (HW) |
+| region headers | the SGX530 layout | 64 entries of 12 bytes, x fastest in halves of 4: word 0 `2x<<16 \| 2y \| (y>=4)<<12 \| xh<<13`, b9 = outside; word 1 the stream's offset from the request base; with no TA pass, b26 on the first entry and b31\|b28 on the last with a stream (`arr=2`; whether a TA pass sets them is U) (HW) |
 | tile size | the SGX530's | 32x32 on the render (HW) |
 | control streams | the SGX530 form | one per tile, 64 bytes apart, from block + 0x3800: `0x80000002`, then `0x4488ffff`, `0x04000000 \| dword offset of the object's ISP words from the request base`, then `0xc0000000` (HW) |
 | request base | (n/a) | the background block's 1 MiB-aligned base (`X.bg & 0xfff00000`) |
 | object | `object()`, `object_sets()` | at block + 0x4800: PDS state words 0-2 (word 1 the pixel control, word 2 the primary's address >> 4), the TSP words per vertex (1/w, colour), the ISP words (`0x01d00200 0x0000f000 0x4a304a30` for the clear), the format word (`OBJ_FMT_RHW_FLAG \| words`), the sets word (`0x40000000`), then x/y/z per vertex (HW) |
 | pixel control | (no window) | word 1 b27-29 = the window in units of 4 registers (`pctl_window_sized()`); the object's own word 1 is the one used, not the block's (HW, 2026-12-14) |
-| pixel event | `pds_put` SGX530 forms | `copy_words[]` (the end-of-tile DOUTU's src2 from the input registers, field 32), or `pe3_program()` (HW) |
+| pixel event | `pds_put` SGX530 forms | `copy_words[]` (the end-of-tile DOUTU's src2 from the input registers, field 32), or `pe3_program()` (HW). `copy_words[]` names two tasks: the end-of-tile task (data words 0 and 4) and the end-of-render task (word 2: `limm r0, r1` = 0, emit `0x81200000 0xfb260000`) |
 | end of tile | `eot_program()` (USSE1) | `fa440700`; `limm r0-r5`; `emit [end]`. Render form: r0 `EOT_R0_RENDER` 0x00310000 (channel order b20-23 = 3), r1 the destination, r2 0x1f, r3 0, r4 0, r5 `(w-1) \| (h-1) << 12`, emit low word 0x03200082 (HW) |
 
-- **Reuse from `sgx_frame530.c`:**
-  - the frame shape: `sgxws_ht_begin` clears the triangle list, and `sgxws_ht_build` bins
-    the triangles to tiles;
-  - CPU binning of transformed triangles from `sgx_draw530.c`.
-- **New code:** the word builders. Each one is checked word for word against what the blit
-  prints for the same frame (`-v`).
+- **Nothing from `sgx_frame530.c` or `sgx_draw530.c`:** no CPU binning on this core.
+- **New code:** the word builders. Each one is checked word for word against the blit's
+  code paths for the same frame (section 5).
 - **Pixel control:** a draw's PDS word 1 must carry the window, as the blit's
   `pctl_window_sized()` does (sgx544-a31.md). `pds_sizeinfo()` in `sgx_frame.c` is the
   SGX545 form and must not be used.
@@ -169,19 +187,18 @@ every word differs.
 ### 1.6 Gallium driver: `mesa/src/gallium/drivers/sgx/`
 
 - **Carries over, with no change expected:**
-  - `sgx_screen.c` (core lookup at line 721, `sgx_get_nir_options(host_tiled)`);
-  - `sgx_context.c`, `sgx_state.c`, `sgx_resource.c`, `sgx_texture.c`;
-  - the host-tiled draw path in `sgx_draw530.c` (the draw module runs the vertex shader on
-    the CPU).
-- **Variant 1: split `host_tiled` from the ISA.** `compile_shader()` in `sgx_program.c`
-  sets `opts.sgx530 = true` whenever the core is host-tiled (around line 4837). Two
-  separate options are needed:
-  - "host-tiled" (no vertex program on the GPU);
-  - the ISA (`core->usse`: USSE1 for the SGX530, USSE2 for the SGX544).
-- **Variant 2: `ht_finish_fs`.** It builds a fragment program's DOUTI list in the SGX530
-  form; it needs an SGX544 form (1.4).
-- **Variant 3: `sgx_screen.c` limits.** The screen already forces
-  `SGX_DEBUG_NO_GLSL130 | SGX_DEBUG_NO_CBF` on a host-tiled core. That fits ES 2.0.
+  - `sgx_screen.c` (core lookup at line 721);
+  - `sgx_context.c`, `sgx_state.c`, `sgx_resource.c`, `sgx_texture.c`.
+- **Not used on this core:** the host-tiled draw path in `sgx_draw530.c`. Vertex programs
+  run on the GPU through the TA.
+- **Variant 1: the ISA is its own option.** `compile_shader()` in `sgx_program.c` sets
+  `opts.sgx530 = true` whenever the core is host-tiled (around line 4837). The SGX544 is
+  not host-tiled, so it needs the ISA choice from `core->usse` (USSE2), apart from
+  host tiling, for both its vertex and its fragment programs.
+- **Variant 2: the draw's state words.** The SGX545's TA state, VDM entries and pixel PDS
+  programs (`sgx_frame.c`) are not the SGX544's. They come with the TA stage (M2-M3).
+- **Variant 3: `sgx_screen.c` limits.** ES 2.0 only: the screen should force
+  `SGX_DEBUG_NO_GLSL130 | SGX_DEBUG_NO_CBF` on this core as it does on a host-tiled one.
 
 ### 1.7 Compiler: `mesa/src/sgx/compiler/`
 
@@ -339,8 +356,9 @@ words are decoded.
 
 ## 3. Milestones
 
-Each milestone lists the files it touches, what must be known first, and the test that
-proves it. Everything up to the tablet run can be checked on the PC:
+The target is the TA path. Each milestone lists the files it touches, what must be known
+first, and the test that proves it. The PC-checkable ones come first; the first triangles
+wait for TA bring-up on the tablet, which starts next. The PC checks:
 
 - `meson test --suite sgx`;
 - the compiler gtests;
@@ -348,63 +366,61 @@ proves it. Everything up to the tablet run can be checked on the PC:
 
 `mesa/build.sh` copies `sgx_frame_test` and `sgx_hwt` next to the install.
 
-### M1. `sgx_frame_test` on the SGX544 (job and fence)
+### M0. The 3D stage's words on the PC (done: work package 1, section 5)
+
+- **Files:** `sgx_core.c`, `sgx544_words.h`, `sgx_frame544.c`, `sgx_frame544_test.c`,
+  `sgx_powervr_sgx.c`, `sgx_frame.c`.
+- **Test:** `sgx_frame544_test` (`meson test --suite sgx`): the 64x64 clear word for word
+  against the blit's code paths; the armhf build links.
+
+### M1. The 3D-only clear through the winsys, on the tablet
+
+- **Files:** a small hardware check beside `sgx_hwt.c` that allocates the frame's buffers,
+  writes `sgx544_frame_3d()` and `sgx544_frame_clear_objects()`'s words there, and kicks
+  `psgx_kick_sgx544()` with no VDM stream.
+- **Known first:** all of it is HW in the blit (1.3); the clear's pixel task (`limm o0`) is
+  HW on the copy's round (sgx544-a31.md, "Instruction probes on the copy").
+- **Test:** every pixel read back equals the clear colour (4096/4096 for 64x64), and the
+  fence signals. o0 persists across runs: change the colour between runs.
+
+### M2. The TA stage on the tablet
+
+- **Files:** `sgx_frame544.c` (`sgx544_frame_ta()`: a VDM stream, its state and terminate
+  PDS programs, a vertex task), the same hardware check with a VDM stream.
+- **Known first:** the TA pass's registers (the kernel's, ext 7) and the terminate stream
+  (`wk` form) are HW; a draw's VDM entry, the vertex program's emit to the TA, and the TA's
+  object and stream words are U (section 4).
+- **Test:** one triangle whose vertices come from a hand-written vertex task covers its
+  pixels and no others; the TA-written streams and object read back in the region array's
+  tiles.
+
+### M3. The first clear and flat triangle through Mesa
 
 - **Files:**
-  - `sgx_core.c` (the entry);
-  - `sgx_powervr_sgx.c` (the device check, the ext 6 kick);
-  - new `sgx_frame544.c` (the 3D-only render: background block, region array, streams,
-    pixel event, end of tile);
-  - `sgx_frame.c` (route `host_tiled` + USSE2 to it);
-  - `meson.build`.
-- **Known first:** all of it is HW in the blit (1.3).
-- **Test:** `sgx_frame_test` clears the target and the fence signals. Read back every pixel
-  and compare with the clear colour (4096/4096 for 64x64).
-  - The test's green triangle needs `sgxws_prog_builtin`, which returns nothing on a
-    host-tiled core. So M1 is the clear only.
-  - The clear uses `limm o0` with the colour, as `--pix` does (HW).
-
-### M2. The first clear through Mesa
-
-- **Files:**
-  - `sgx_screen.c` (accept the core);
-  - `sgx_program.c` (`compile_shader`: split host-tiled from the ISA);
-  - `sgx_frame544.c` (`sgxws_ht_clear` and `build`).
-- **Known first:** M1.
+  - `sgx_frame.c` (route a USSE2 core's frame to `sgx_frame544.c`'s stages; lift
+    `sgx544_frame_supported()`'s refusal);
+  - `sgx_screen.c` (ES 2.0 limits, 1.6);
+  - `sgx_program.c` (the ISA option, 1.6);
+  - fixed SGX544 programs: a vertex task that passes the position on, and the pixel task
+    `phas`, `limm o0, #colour`, `nop [end]`.
+- **Known first:** M1, M2.
 - **Test:** `mesa/tests/sgx_clearcheck.c` (several colours, every pixel read back);
-  `sgx_eglinfo` prints "PowerVR SGX544".
-
-### M3. A flat triangle (fixed shaders)
-
-- **Files:**
-  - `sgx_frame544.c` (objects per triangle, CPU binning to 32x32 tiles, the object's own
-    pixel control word);
-  - `sgx_draw530.c` (shared CPU vertex path; the tile size and object writer by core);
-  - a fixed SGX544 pixel program: `phas`, `limm o0, #colour`, `nop [end]`.
-- **Known first:**
-  - the object form (HW);
-  - more than one triangle per stream (**inferred** to work as on the SGX530; not yet run);
-  - the stream's object-entry word `0x4488ffff` for other triangle counts (U).
-- **Test:** `mesa/tests/sgx_tricheck.c` (the `full`, `blit` and `half` scenes);
-  `sgx_hwt530.c`'s flat quad.
+  `sgx_eglinfo` prints "PowerVR SGX544"; `mesa/tests/sgx_tricheck.c` (the `full`, `blit`
+  and `half` scenes).
 
 ### M4. A varying-coloured triangle
 
-- **Files:** new USSE2 backend (2.2-2.7: 0x00, 0x01, `limm`, pack to o0);
-  `ht_finish_fs` (SGX544 iteration list); `sgx_frame544.c` (the object's TSP colour words
-  and their format word).
-- **Known first, two routes:**
-  - **(a) The object's TSP colour, as the clear's object carries it** (HW: format 0x40|n,
-    sets 0x40000000), iterated into pa. Whether the pixel task sees it in pa without a
-    DOUTI is U.
-  - **(b) A DOUTI.** This needs the no-sample DOUTI (U, section 4).
+- **Files:** the USSE2 backend for vertex and fragment programs (2.2-2.7); the pixel
+  program's iteration (DOUTI) on the SGX544.
+- **Known first:** a DOUTI that iterates without a sample (U, section 4); the vertex
+  program's outputs as the TA takes them (U).
 - **Test:** `sgx_tricheck` (blended scenes within `SGX_TRICHECK_TOL`); the compiler gtests on
   the encoded words.
 
 ### M5. A textured quad
 
 - **Files:**
-  - `sgx_frame544.c` (the textured primary of 1.4);
+  - the textured primary of 1.4;
   - csbgen texture words (1.5);
   - `sgx_texture.c` (twiddled upload);
   - the backend (the texel in pa, then a pack to o0).
@@ -416,12 +432,12 @@ proves it. Everything up to the tablet run can be checked on the PC:
 
 ### M6. es2gears
 
-- **Files:** the backend's full float set (dp3/dp4, rsq, mul/add, max).
+- **Files:** the backend's full float set (dp3/dp4, rsq, mul/add, max), vertex side
+  included.
 - **Known first:**
-  - **Uniforms:** an SA load, or per-value `limm` specialization (2.2). es2gears' fragment
-    shader only passes the varying through; its vertex work runs on the CPU in this model.
-  - **Depth:** depth test and depth buffer across triangles in the host-written render (U;
-    the clear's ISP words are fixed today).
+  - **Uniforms:** an SA load, or per-value `limm` specialization (2.2).
+  - **Depth:** depth test and depth buffer across triangles (U; the clear's ISP words are
+    the only ones known).
 - **Test:** `mesa/tests/sgx_es2gears.c -p 256 256 -o frame.rgba -f 10`, compared with a CPU
   reference frame (`sgx_cpugears`, same geometry).
 
@@ -454,7 +470,7 @@ proves it. Everything up to the tablet run can be checked on the PC:
    - **The select class 0x05** is undecoded (being decoded). Without it if-conversion uses
      predicated `limm`/moves.
    - **No vertex program through the TA.** The only working draw words are observed ones;
-     the TA stream proven is the terminate. Hence the host-tiled model for stage 9.
+     the TA stream proven is the terminate. This is what M2 brings up.
    - **The kernel offers no SGX544 render job.** Everything rides on transfer + ext 6.
    - **Window above 16 registers** is untried (20-28), and b30 hung. This caps a program's
      temporaries plus pa at 16.
@@ -479,14 +495,19 @@ proves it. Everything up to the tablet run can be checked on the PC:
    - `smp` on hardware;
    - the 0x07 move's numbering;
    - the 0x03 dots in the XML (decoded, HW, but not described yet);
-   - a vertex-side TA emit for the later non-host-tiled path.
+   - the vertex program's emit to the TA (M2).
 
-A flat triangle (M3) needs none of these: `phas`, `limm o0`, `nop [end]` are all HW.
+A flat triangle's pixel task (M3) needs none of these: `phas`, `limm o0`, `nop [end]` are
+all HW. Its vertex side needs the TA stage (M2).
 
 ## 5. First work package (PC only, no tablet)
 
-**Goal:** a new SGX544 core entry and an SGX544 host-tiled frame builder that produces,
-word for word, the 3D-only clear render the blit runs on hardware. Proved by unit tests on
+**Status: done.** What changed from the steps below while it was being done is listed
+under "As done" at the end of this section.
+
+**Goal:** a new SGX544 core entry and the 3D stage of an SGX544 frame builder (TA and 3D
+stages, section 1.3) that produces, word for word, the 3D-only clear render the blit runs on
+hardware. Proved by unit tests on
 the PC. No submission is needed for the package to be done.
 
 **Read first:**
@@ -494,8 +515,8 @@ the PC. No submission is needed for the package to be done.
 - this file;
 - [sgx544-a31.md](sgx544-a31.md): the region array, the TA pass, the PBE fix and the
   channel-order sections;
-- [sgx530-host-tiling.md](sgx530-host-tiling.md);
-- `mesa/src/gallium/winsys/sgx/drm/sgx_frame530.c` (the shape to follow);
+- `mesa/src/gallium/winsys/sgx/drm/sgx_frame.c` (the SGX545's TA and 3D stages: the shape
+  to follow);
 - the blit, `drm/tests/powervr_sgx_blit.c`:
   - `submit()` (the job, the object at +0x4800, the streams at +0x3800);
   - `pctl_window_sized()`;
@@ -508,7 +529,7 @@ the PC. No submission is needed for the package to be done.
 **Steps:**
 
 1. **`mesa/src/sgx/common/sgx_core.c`:** add the SGX544 entry (1.1).
-   - `id` 0x0119, revision 0x00010105, `usse = SGX_USSE2`, `host_tiled = true`.
+   - `id` 0x0119, revision 0x00010105, `usse = SGX_USSE2`, `host_tiled = false`.
    - Conservative limits: `pa_regs` 16, one coordinate set, `sa_regs` 0.
    - Tag each field [HW]/[D]/[G].
 2. **New `mesa/src/gallium/winsys/sgx/drm/sgx544_words.h`** (or a csbgen XML if the
@@ -534,11 +555,12 @@ the PC. No submission is needed for the package to be done.
    - `sgx544_pixel_event(eot_code_addr, out)` (`copy_words`' form);
    - a clear pixel program: `phas.i`, `limm o0, #argb`, `nop [end]`, built through
      `sgx2_isa_encode()`.
-   Then `sgxws_ht544_init/begin/clear/build` behind the host-tiled hooks `sgx_frame.c`
-   already calls, chosen by `core->usse == SGX_USSE2`. Do not touch the SGX530 path.
+   Then a TA stage and a 3D stage, as `sgx_frame.c` has for the SGX545. The TA stage is a
+   stub that fails loudly. No host-tiled hooks, no CPU binning. Do not touch the SGX530 path.
 4. **`sgx_powervr_sgx.c`:**
-   - let a host-tiled core with transfer jobs only through the device check;
-   - add the ext 6 kick beside the SGX530 one, chosen by `PVRSGX_CORE_SGX544`.
+   - let a kernel with transfer jobs and the region extension through the device check;
+   - add the ext 6 kick beside the SGX530 one, with ext 7 chained when there is a VDM
+     stream, chosen by `core->usse == SGX_USSE2`.
    Compile-checked only; it is run on the tablet later.
 5. **Tests:** a new `mesa/src/gallium/winsys/sgx/drm/sgx_frame544_test.c` in
    `meson test --suite sgx`.
@@ -554,7 +576,23 @@ the PC. No submission is needed for the package to be done.
    - `mesa/build.sh armhf` builds.
 
 **Done when:** the unit tests pass, the cross-build links, and the diff touches only the
-files above. The first tablet run (M1: `sgx_frame_test`'s clear) is the next package, done
-by whoever has the tablet.
+files above. The next packages are on the tablet: M1 (the 3D-only clear through the
+winsys) and M2 (TA bring-up).
 
 **Out of scope:** the USSE2 compiler backend, DOUTI, textures, and the TA pass.
+
+**As done** (where the code differs from the steps above):
+
+- `sgx544_object()` takes the pixel task's temporaries, not a register window: the pixel
+  control word is made from them by the `pctl_window_sized()` rule.
+- `sgx544_pixel_event()` takes two DOUTU words, the end-of-tile task's and the
+  end-of-render task's: `copy_words[]` names both (1.3). `sgx544_eor_task()` builds the
+  second.
+- The clear program is the blit's `--pix=8` form: `fa440700`, `limm o0, #argb`,
+  `fa440700`, `nop [end]`, then 16 `nop`s. There is no `phas.i`.
+- `sgx_frame.c` adds no host-tiled route: `sgxws_ctx_create()` refuses a USSE2 core
+  through `sgx544_frame_supported()`, which logs that the TA stage is not brought up.
+- `sgx_powervr_sgx.c` makes a USSE2 core's contexts transfer contexts with no RT dataset.
+- The golden words come from the blit's code paths, computed on the PC: no `-v` log. The
+  combined blit line in `sgx_frame544_test.c`'s header has run on the tablet piece by
+  piece, not as one job.

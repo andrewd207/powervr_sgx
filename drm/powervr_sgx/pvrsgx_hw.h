@@ -163,7 +163,7 @@
 #define   SGX544_CR_MASTER_CLKGATECTL_4004_ON_VAL	0x0000000a
 /* BIF, IPF, DPM, VDM, PTLA and the hard reset of cores 0-3. */
 #define SGX544_CR_MASTER_SOFT_RESET		0x4080
-#define   SGX544_CR_MASTER_SOFT_RESET_ALL_VAL	GENMASK(10, 0)	/* b0-6 and b8-10 */
+#define   SGX544_CR_MASTER_SOFT_RESET_ALL_VAL	0x0000057f	/* b0-6, b8 and b10: not the SLC (b7) or MCI (b9) */
 #define SGX544_CR_MASTER_BIF_CTRL		0x4c00
 /*
  * The master's system-level cache (sgx544-a31.md, "The master's bank"). Ours

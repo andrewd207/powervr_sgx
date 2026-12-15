@@ -1130,18 +1130,23 @@ struct drm_powervr_sgx_ext_sgx544_render {
 	/** @flags: Reserved; this field must be zero. */
 	__u32 flags;
 
-	/** @_padding_14: Reserved. This field must be zero. */
-	__u32 _padding_14;
+	/**
+	 * @region_headers_core_stride: Bytes from one core's region headers to
+	 * the next core's, in the same buffer; 0 for one array, the only value
+	 * taken until the TA runs on two cores.
+	 */
+	__u32 region_headers_core_stride;
 
 	/**
-	 * @bg_block_addr: Background block: the background object's PDS
-	 * program triple.
+	 * @bg_block_addr: Background block: the background object's PDS program
+	 * triple; with a TA kick the kernel copies it into the parameter
+	 * buffer's reach.
 	 */
 	__u64 bg_block_addr;
 
 	/**
 	 * @region_headers_addr: Region headers the TA marks and the 3D walks,
-	 * 12 bytes per 32-pixel tile.
+	 * 12 bytes per 32-pixel tile (the first core's).
 	 */
 	__u64 region_headers_addr;
 };
@@ -1347,9 +1352,11 @@ struct drm_powervr_sgx_job {
 	 * @ta_kicks: Array of &struct drm_powervr_sgx_cmd_ta_kick, each with
 	 * &drm_powervr_sgx_cmd_head.size equal to the stride. At least one
 	 * element and at most &drm_powervr_sgx_dev_query_limits.max_ta_kicks for a
-	 * render job, empty for a transfer job. On the SGX544 a render job takes
-	 * at most one, and none runs its 3D alone over the region headers of
-	 * &struct drm_powervr_sgx_ext_sgx544_render.
+	 * render job, empty for a transfer job. On the SGX544 the kicks are
+	 * one scene, in order: draw kicks, then the closing kick, last, whose
+	 * stream is a terminate frame alone; one kick is a closing kick alone,
+	 * and none runs the 3D alone over the region headers of &struct
+	 * drm_powervr_sgx_ext_sgx544_render.
 	 */
 	struct drm_powervr_sgx_obj_array ta_kicks;
 

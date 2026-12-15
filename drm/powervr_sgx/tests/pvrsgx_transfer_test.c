@@ -107,10 +107,182 @@ static void transfer_test_render_refused(struct kunit *test)
 								 T_HEIGHT_PX, x, &xp), -EOPNOTSUPP);
 }
 
+/* The scene's plan: the TA's 0x0218 per kick, and the steps in the hardware's order. */
+#define T_VDM_STEP		0x100
+#define T_TILES_X		4
+#define T_TILES_Y		2
+#define T_REGION_BOUND		0x00030001	/* (4 - 1) << 16 | (2 - 1) */
+#define T_TA_FLAGS_DRAW		0x01000000	/* the working draw kick's, read back */
+#define T_TA_FLAGS_CLOSE	0x01400000	/* the working closing kick's */
+#define T_CORE_STRIDE		0x300
+
+static void t_vdms(u64 *vdm)
+{
+	for (u32 k = 0; k < PVRSGX_SGX544_MAX_TA_KICKS; k++)
+		vdm[k] = T_VDM + k * T_VDM_STEP;
+}
+
+/* The steps as letters: B begin, C clear, L load, K kick, S store, H hand-over. */
+static const char t_step_letter[] = {
+	[PVRSGX_SGX544_TA_STEP_BEGIN] = 'B',
+	[PVRSGX_SGX544_TA_STEP_FIRST_CLEAR] = 'C',
+	[PVRSGX_SGX544_TA_STEP_LOAD] = 'L',
+	[PVRSGX_SGX544_TA_STEP_KICK] = 'K',
+	[PVRSGX_SGX544_TA_STEP_STORE] = 'S',
+	[PVRSGX_SGX544_TA_STEP_HANDOVER] = 'H',
+};
+
+#define T_STEPS_MAX	(2 * PVRSGX_SGX544_TA_MAX_STEPS + 1)
+
+static void t_plan_steps(const struct pvrsgx_sgx544_ta_scene *s, char *out)
+{
+	u32 n = 0;
+
+	for (u32 i = 0; i < s->nsteps; i++) {
+		out[n++] = t_step_letter[s->step[i].op];
+		out[n++] = '0' + s->step[i].kick;
+	}
+	out[n] = 0;
+}
+
+static void transfer_test_scene_plan(struct kunit *test)
+{
+	struct pvrsgx_sgx544_ta_scene *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	u64 vdm[PVRSGX_SGX544_MAX_TA_KICKS];
+	char steps[T_STEPS_MAX];
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	t_vdms(vdm);
+
+	/* A closing kick alone: the clear, then the kick, no store or load. */
+	KUNIT_ASSERT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, 0, T_TILES_X,
+						    T_TILES_Y), 0);
+	t_plan_steps(s, steps);
+	KUNIT_EXPECT_STREQ(test, steps, "B0C0K0H0");
+	KUNIT_EXPECT_EQ(test, s->kick[0].ta_flags, T_TA_FLAGS_CLOSE);
+	KUNIT_EXPECT_EQ(test, s->kick[0].vdm, (u32)T_VDM);
+	KUNIT_EXPECT_EQ(test, s->region_bound, T_REGION_BOUND);
+	KUNIT_EXPECT_EQ(test, s->ncores, PVRSGX_SGX544_TA_CORES);
+	KUNIT_EXPECT_EQ(test, s->region_headers[0], (u32)T_REGIONS);
+
+	/* The working scene: a draw kick, its store, the load, the closing kick. */
+	KUNIT_ASSERT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 2, T_REGIONS, 0, T_TILES_X,
+						    T_TILES_Y), 0);
+	t_plan_steps(s, steps);
+	KUNIT_EXPECT_STREQ(test, steps, "B0C0K0S0L1K1H0");
+	KUNIT_EXPECT_EQ(test, s->kick[0].ta_flags, T_TA_FLAGS_DRAW);
+	KUNIT_EXPECT_EQ(test, s->kick[1].ta_flags, T_TA_FLAGS_CLOSE);
+	KUNIT_EXPECT_EQ(test, s->kick[1].vdm, (u32)(T_VDM + T_VDM_STEP));
+
+	/* The most: three draws, each stored and loaded back, then the close. */
+	KUNIT_ASSERT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, PVRSGX_SGX544_MAX_TA_KICKS, T_REGIONS,
+						    0, T_TILES_X, T_TILES_Y), 0);
+	t_plan_steps(s, steps);
+	KUNIT_EXPECT_STREQ(test, steps, "B0C0K0S0L1K1S1L2K2S2L3K3H0");
+	for (u32 k = 0; k + 1 < PVRSGX_SGX544_MAX_TA_KICKS; k++)
+		KUNIT_EXPECT_EQ(test, s->kick[k].ta_flags, T_TA_FLAGS_DRAW);
+	KUNIT_EXPECT_EQ(test, s->kick[PVRSGX_SGX544_MAX_TA_KICKS - 1].ta_flags, T_TA_FLAGS_CLOSE);
+
+	/* No kick, too many, an empty target, a second core's arrays. */
+	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 0, T_REGIONS, 0, T_TILES_X,
+						    T_TILES_Y), -EINVAL);
+	KUNIT_EXPECT_EQ(test, s->nsteps, 0);
+	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, PVRSGX_SGX544_MAX_TA_KICKS + 1,
+						    T_REGIONS, 0, T_TILES_X, T_TILES_Y), -EINVAL);
+	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, 0, 0, T_TILES_Y),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, T_CORE_STRIDE,
+						    T_TILES_X, T_TILES_Y), -EOPNOTSUPP);
+}
+
+/* A recording of the steps the runner calls, and the one made to fail. */
+struct t_run {
+	char log[T_STEPS_MAX];
+	u32 n;
+	char fail;	/* the step letter that returns -ETIMEDOUT, or 0 */
+};
+
+static int t_rec(void *priv, char c, u32 k)
+{
+	struct t_run *r = priv;
+
+	r->log[r->n++] = c;
+	r->log[r->n++] = '0' + k;
+	r->log[r->n] = 0;
+	return c == r->fail ? -ETIMEDOUT : 0;
+}
+
+static int t_begin(void *p, const struct pvrsgx_sgx544_ta_scene *s)
+{
+	return t_rec(p, 'B', 0);
+}
+
+static int t_clear(void *p, const struct pvrsgx_sgx544_ta_scene *s)
+{
+	return t_rec(p, 'C', 0);
+}
+
+static int t_load(void *p, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
+{
+	return t_rec(p, 'L', k);
+}
+
+static int t_kick(void *p, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
+{
+	return t_rec(p, 'K', k);
+}
+
+static int t_store(void *p, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
+{
+	return t_rec(p, 'S', k);
+}
+
+static int t_handover(void *p, const struct pvrsgx_sgx544_ta_scene *s)
+{
+	return t_rec(p, 'H', 0);
+}
+
+static const struct pvrsgx_sgx544_ta_ops t_ops = {
+	.begin = t_begin,
+	.first_clear = t_clear,
+	.load = t_load,
+	.kick = t_kick,
+	.store = t_store,
+	.handover = t_handover,
+};
+
+/* The runner calls each step in the plan's order, and stops at the first that fails. */
+static void transfer_test_scene_run(struct kunit *test)
+{
+	struct pvrsgx_sgx544_ta_scene *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	struct t_run *r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	u64 vdm[PVRSGX_SGX544_MAX_TA_KICKS];
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	t_vdms(vdm);
+	KUNIT_ASSERT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 3, T_REGIONS, 0, T_TILES_X,
+						    T_TILES_Y), 0);
+	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_run(s, &t_ops, r), 0);
+	KUNIT_EXPECT_STREQ(test, r->log, "B0C0K0S0L1K1S1L2K2H0");
+
+	/* A wait that never arrives: nothing after it, above all no hand-over. */
+	memset(r, 0, sizeof(*r));
+	r->fail = 'S';
+	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_run(s, &t_ops, r), -ETIMEDOUT);
+	KUNIT_EXPECT_STREQ(test, r->log, "B0C0K0S0");
+	memset(r, 0, sizeof(*r));
+	r->fail = 'C';
+	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_run(s, &t_ops, r), -ETIMEDOUT);
+	KUNIT_EXPECT_STREQ(test, r->log, "B0C0");
+}
+
 static struct kunit_case pvrsgx_transfer_test_cases[] = {
 	KUNIT_CASE(transfer_test_render_ta),
 	KUNIT_CASE(transfer_test_render_3d_only),
 	KUNIT_CASE(transfer_test_render_refused),
+	KUNIT_CASE(transfer_test_scene_plan),
+	KUNIT_CASE(transfer_test_scene_run),
 	{}
 };
 

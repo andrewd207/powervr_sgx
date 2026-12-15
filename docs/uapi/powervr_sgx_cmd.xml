@@ -205,18 +205,25 @@ Rules (rev3-commands.md section 3):
 
   <!-- SGX544 render: what a transfer carries in SGX544_TRANSFER_REGIONS, and the
        background block a transfer names in bg_block_addr. Required on a render on
-       that core. The kernel runs the render as that transfer: its TA kick, if
-       any, as SGX544_TA's pass over the RT dataset's size, then the 3D over the
-       region headers; with no TA kick, the 3D alone over host-written headers.
-       The headers' whole extent, 12 bytes per 32-pixel tile of the RT dataset,
-       is checked against the transfer's table, so the field checks one. -->
+       that core. The kernel runs the render as that transfer: its TA kicks, if
+       any, as one scene (the draw kicks, then the closing kick, the last of
+       ta_kicks) over the RT dataset's size, then the 3D over the region headers
+       with its request base at the PB's; with no TA kick, the 3D alone over
+       host-written headers, from the block's 1 MiB base as before
+       (docs/porting/cores/sgx544-a31-plan.md, stage 7). The headers' whole extent,
+       12 bytes per 32-pixel tile of the RT dataset, is checked against the
+       transfer's table, so the field checks one. -->
   <extension name="SGX544_RENDER" id="8" command="render" cores="sgx544">
     <field name="flags" type="u32" check="mask" mask="0x00000000"
            doc="Reserved; this field must be zero"/>
+    <!-- Per-core arrays for the second core (stage 8): raised from 0 when the
+         kernel runs the TA on both cores. Took the struct's padding. -->
+    <field name="region_headers_core_stride" type="u32" check="range" min="0" max="0"
+           doc="Bytes from one core's region headers to the next core's, in the same buffer; 0 for one array, the only value taken until the TA runs on two cores"/>
     <field name="bg_block_addr" type="u64" check="addr" align="16" extent="0x200"
-           doc="Background block: the background object's PDS program triple"/>
+           doc="Background block: the background object's PDS program triple; with a TA kick the kernel copies it into the parameter buffer's reach"/>
     <field name="region_headers_addr" type="u64" check="addr" align="16" extent="12"
-           doc="Region headers the TA marks and the 3D walks, 12 bytes per 32-pixel tile"/>
+           doc="Region headers the TA marks and the 3D walks, 12 bytes per 32-pixel tile (the first core's)"/>
   </extension>
 
 </powervr_sgx_cmd>

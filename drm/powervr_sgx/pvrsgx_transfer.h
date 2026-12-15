@@ -26,12 +26,113 @@ struct pvrsgx_transfer_ctx {
 	bool sent;
 };
 
+/*
+ * An SGX544 render's TA scene (sgx544-a31-plan.md, stage 7, "The SGX544 render
+ * job"): its draw kicks, then its closing kick, and the steps that run them.
+ * Up to three draw kicks and the closing kick: what DEV_QUERY's max_ta_kicks
+ * reports on this core.
+ */
+#define PVRSGX_SGX544_MAX_TA_KICKS	4
+/* The cores a scene's per-core arrays are laid out for; the TA runs on @ncores of them. */
+#define PVRSGX_SGX544_MAX_CORES		2
+/* One core runs the TA until stage 8. */
+#define PVRSGX_SGX544_TA_CORES		1
+/*
+ * 0x0218 as a kick writes it: b24 on every kick (the register reads it back
+ * so), b22 on the closing kick alone. A draw kick is 0x01000000, a closing one
+ * 0x01400000 (sgx544-a31.md, "Sixth round").
+ */
+#define SGX544_TA_KICK_FLAGS_CLOSE_SHIFT	22
+#define SGX544_TA_KICK_FLAGS_CLOSE_FLAG		BIT(SGX544_TA_KICK_FLAGS_CLOSE_SHIFT)
+#define SGX544_TA_KICK_FLAGS_KICK_SHIFT		24
+#define SGX544_TA_KICK_FLAGS_KICK_FLAG		BIT(SGX544_TA_KICK_FLAGS_KICK_SHIFT)
+/* The terminate's region bound: the last tile column at b16 up, the last row below. */
+#define SGX544_TA_REGION_BOUND_X_MASK		GENMASK(31, 16)
+#define SGX544_TA_REGION_BOUND_Y_MASK		GENMASK(15, 0)
+
+/* A scene's steps, in the order pvrsgx_sgx544_ta_run() takes them. */
+enum pvrsgx_sgx544_ta_step_op {
+	/* The free list's load, the state page, the TA's request base, the tiling set. */
+	PVRSGX_SGX544_TA_STEP_BEGIN,
+	/* The first kick's invalidates, SLC step, DPM clear and master handshake. */
+	PVRSGX_SGX544_TA_STEP_FIRST_CLEAR,
+	/* The DPM state and control loaded back, before every kick but the first. */
+	PVRSGX_SGX544_TA_STEP_LOAD,
+	/* 0x0238 and 0x0218, the kick, the wait for TA_FINISHED. */
+	PVRSGX_SGX544_TA_STEP_KICK,
+	/* The DPM state and control stored, after every kick but the closing one. */
+	PVRSGX_SGX544_TA_STEP_STORE,
+	/* The 3D's free list from the TA's counters. */
+	PVRSGX_SGX544_TA_STEP_HANDOVER,
+};
+
+/* Begin, clear and hand-over once, and a load, kick and store per kick at most. */
+#define PVRSGX_SGX544_TA_ONCE_STEPS	3
+#define PVRSGX_SGX544_TA_KICK_STEPS	3
+#define PVRSGX_SGX544_TA_MAX_STEPS	\
+	(PVRSGX_SGX544_TA_ONCE_STEPS + PVRSGX_SGX544_TA_KICK_STEPS * PVRSGX_SGX544_MAX_TA_KICKS)
+
+struct pvrsgx_sgx544_ta_kick {
+	/** @vdm: The kick's VDM control stream, 0x0238. */
+	u32 vdm;
+	/** @ta_flags: 0x0218 at the kick: SGX544_TA_KICK_FLAGS_*. */
+	u32 ta_flags;
+};
+
+struct pvrsgx_sgx544_ta_step {
+	/** @op: An &enum pvrsgx_sgx544_ta_step_op. */
+	u8 op;
+	/** @kick: The kick a load, kick or store is for. */
+	u8 kick;
+};
+
+struct pvrsgx_sgx544_ta_scene {
+	/** @nkicks: Its kicks; 0 for a render with no TA (the 3D alone). */
+	u32 nkicks;
+	struct pvrsgx_sgx544_ta_kick kick[PVRSGX_SGX544_MAX_TA_KICKS];
+	u32 nsteps;
+	struct pvrsgx_sgx544_ta_step step[PVRSGX_SGX544_TA_MAX_STEPS];
+	/** @ncores: The cores the TA runs on, each with its own arrays. */
+	u32 ncores;
+	/** @region_headers: Each core's region headers, 0x021c in its bank. */
+	u32 region_headers[PVRSGX_SGX544_MAX_CORES];
+	/** @region_bound: What the closing kick's terminate carries: last x << 16 | last y. */
+	u32 region_bound;
+};
+
+/*
+ * The step functions, the TA's register sequences (pvrsgx_ta.c). Each returns
+ * 0 or the error that ends the scene; @k is the kick a load, kick or store is for.
+ */
+struct pvrsgx_sgx544_ta_ops {
+	int (*begin)(void *priv, const struct pvrsgx_sgx544_ta_scene *s);
+	int (*first_clear)(void *priv, const struct pvrsgx_sgx544_ta_scene *s);
+	int (*load)(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k);
+	int (*kick)(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k);
+	int (*store)(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k);
+	int (*handover)(void *priv, const struct pvrsgx_sgx544_ta_scene *s);
+};
+
+/*
+ * The scene's plan from its kicks' streams (@vdm, @nkicks of them, the last
+ * the closing kick), the region headers' address and per-core stride, and
+ * the target's tiles. -EINVAL for no kick or too many, -EOPNOTSUPP for a
+ * second core's arrays.
+ */
+int pvrsgx_sgx544_ta_plan(struct pvrsgx_sgx544_ta_scene *s, const u64 *vdm, u32 nkicks,
+			  u64 region_headers, u32 core_stride, u32 tiles_x, u32 tiles_y);
+/* Run @s's steps through @ops in order, stopping at the first that fails. */
+int pvrsgx_sgx544_ta_run(const struct pvrsgx_sgx544_ta_scene *s,
+			 const struct pvrsgx_sgx544_ta_ops *ops, void *priv);
+
 struct pvrsgx_transfer_job {
 	struct pvrsgx_cmd_transfer_all xfer;
 	bool dst_twiddled;
 	u32 cmd_off;
 	/* The job's TA pass, or NULL when it named no TA extension (pvrsgx_ta.c). */
 	struct pvrsgx_ta_ctx *ta;
+	/* An SGX544 render's TA scene; nkicks 0 for a transfer or a 3D-only render. */
+	struct pvrsgx_sgx544_ta_scene scene;
 };
 
 int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx);

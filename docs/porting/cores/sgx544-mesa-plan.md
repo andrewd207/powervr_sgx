@@ -442,6 +442,67 @@ wait for TA bring-up on the tablet, which starts next. The PC checks:
   pixels and no others; the TA-written streams and object read back in the region array's
   tiles.
 
+**Status (C 2026-12-15): built and unit-tested on the PC, not run on the tablet yet.**
+Since this milestone was written, the TA's words became HW in the blit (sgx544-a31.md,
+"TA bring-up", rounds 12-15), so M2 builds the words of that run and goes to the tablet
+through Mesa (M3's program), not through a separate hardware check.
+
+- **The TA stage** (`sgx544_frame_ta()`, the builders in `sgx_frame544.c`, the fields in
+  `sgx544_words.h`), per draw:
+  - a VDM stream: the state update, the draw (16-bit indices), then the terminate frame
+    (the empty update, three state updates, the terminate) and its end;
+  - the state block (12 words, no viewport group) and its state task (phas.i,
+    `limm o0-o11`, the state emit), cached by its words;
+  - the vertex PDS program, one stream per attribute (a MUL16 and an `.x2` DOUTD each,
+    2-dword rows), and the vertex task (phas.i, the compiled body, the vertex emit);
+  - the frame's terminate, state-update and empty programs and tasks.
+
+  The emits assemble from sgx2.xml's emit form. The kicks are the draws' streams, then
+  the closing kick at the last stream's terminate frame (the blit's `rjclose` 0x20).
+  `sgx_frame544_test.c` holds every word to the blit's j1-draw run (1326 pixels), with
+  addresses masked and checked against the blit's formulas.
+- **Submission** (`psgx_kick_sgx544()`): with `DRM_POWERVR_SGX_EXT_SGX544_RENDER`, a render
+  context with RT datasets. A frame is a `JOB_TYPE_RENDER` with ext 8 and its kicks (none
+  for a 3D-only frame, j4's form). Without ext 8, the 3D-only transfer (ext 6) stays.
+- **Winsys** (`sgx_frame544_rec.c`): records the clear's colour and up to three triangle
+  draws (one scene's TA kicks). The flush lays the frame out in the frame rings and builds
+  the job. `sgxws_upload_usse2` loads compiled programs.
+- **Gallium:** `compile_shader` loads USSE2 programs; `sgx_draw544.c` draws triangle lists.
+  Render targets are linear on this core.
+- **Stubbed** (each logged):
+  - no viewport transform: `gl_Position` must be window pixels, w 1;
+  - no SA load: programs with constants are refused;
+  - no varyings or iteration;
+  - no background load: a frame starts from its clear, or from colour 0;
+  - a fourth draw in a frame is dropped;
+  - twiddled or 4x targets, and targets whose pitch differs from the width, are not rendered;
+  - the TA's output field (5) and output select are the proven run's for o0-o7;
+  - the vertex task leaves o4-o7, the packed colour the pixel program ignores, unwritten;
+  - streams past the first are the same words again, not yet tried on hardware.
+- **Tablet test** (`mesa/tests/sgx_tri544.c`):
+  - What it does: clears a 64x64 RGBA texture (FBO) to blue, then draws one constant-red
+    triangle (8,8) (60,8) (8,60) through `glDrawElements` with the indices 1, 0, 2 (the
+    hardware run's order; `arrays` uses `glDrawArrays` 0, 1, 2, the other winding), then
+    `glReadPixels`.
+  - Expected: **1326 pixels differ from the clear** (51·52/2), box (8,8)-(58,58).
+  - What the output shows: the red count and pixel (16,16) show whether the compiled `pck`
+    writes o0 (round 13 saw the stock pack word not write it). The channel order shows
+    whether the end-of-tile task's word order matches the texture's format.
+  - Build (PC):
+    1. `PATH=$PWD/build/m544/bin:$PATH SGX_MESA_BUILD=$PWD/build/m544 mesa/build.sh armhf`
+       (musl, the install in `build/m544/armhf/install/usr`);
+    2. `zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -O2
+       -Ibuild/m544/armhf/install/usr/include mesa/tests/sgx_tri544.c
+       -Lbuild/m544/armhf/install/usr/lib -lEGL -lGLESv2 -o sgx_tri544`.
+  - On the tablet's Debian (glibc):
+    1. Install the `musl` package, for `/lib/ld-musl-armhf.so.1`.
+    2. Copy `install/usr/lib` (libEGL, libGLESv2, libgallium, libdrm, libgbm) to, say,
+       `/opt/m544/lib`.
+    3. Run `LD_LIBRARY_PATH=/opt/m544/lib ./sgx_tri544`, with the module that offers ext 8
+       (s40 or later) loaded.
+    4. `SGX_DEBUG=frame` prints the frame line.
+  - A glibc build is `mesa/build.sh debian`, natively on the tablet.
+
 ### M3. The first clear and flat triangle through Mesa
 
 - **Files:**

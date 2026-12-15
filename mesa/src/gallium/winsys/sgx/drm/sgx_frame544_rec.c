@@ -13,9 +13,10 @@
  *
  * What it doesn't do yet (each logged when met): a frame's background is
  * the clear (a frame without one starts from colour 0, not the target's
- * pixels); a fourth draw is dropped; twiddled and 4x targets, programs
- * with constants or varyings, and anything but triangle lists are not
- * drawn; there is no viewport transform (positions are window pixels).
+ * pixels); a fourth draw is dropped; twiddled, 4x and non-BGRA8888
+ * targets, programs with constants or varyings, and anything but triangle
+ * lists are not drawn; there is no viewport transform (positions are
+ * window pixels).
  */
 #include <errno.h>
 #include <stdlib.h>
@@ -30,6 +31,11 @@
 #define ALIGN_PDS   64u /* as sgxws_pds_pix_alloc */
 #define ALIGN_BLOCK 64u /* the streams' 64-byte slots */
 #define ALIGN_DMA   32u /* a DMA source */
+
+/* sgxws_target.pbe_format of a BGRA8888 target (sgx_resource_target): the
+ * one the SGX544's frames store, the programs' word as it is
+ * (SGX544_EOT_R0_CHAN_VAL_TARGET) */
+#define S544_PBE_FORMAT_VAL_BGRA8888 0u
 
 /* Code made per frame contents (the clear's colour, the target, a state
  * block): kept by its key, the oldest freed when the cache is full. */
@@ -288,6 +294,11 @@ sgxws_544_build(struct sgxws_ctx *c)
          mesa_loge("sgx: SGX544: the end-of-tile task writes rows of one sample: a "
                    "twiddled or 4x target is not rendered");
       s->told_target = true;
+      return -ENOTSUP;
+   }
+   if (c->target.pbe_format != S544_PBE_FORMAT_VAL_BGRA8888) {
+      mesa_loge("sgx: SGX544: a target of PBE format %u is not rendered (the "
+                "programs write BGRA8888, stored as it is)", c->target.pbe_format);
       return -ENOTSUP;
    }
    if (c->target.stride != c->rt->w) {

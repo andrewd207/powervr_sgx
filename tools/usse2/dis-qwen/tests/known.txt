@@ -364,3 +364,23 @@ fd f010264a c8800806 => fd  f010264a c8800806  fpma pa0~, dstfmt=0~, pa0~, src0f
 10c a1414000 e0810684 => 10c  a1414000 e0810684  smp skipinv=1~, dim=1~, lod=2, f16=0~, pa5~, pa0~, #0~, pa10~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
 10d c000007c e0800784 => 10d  c000007c e0800784  smp skipinv=1~, dim=1~, lod=3, f16=0~, pa0~, sa0~, r124~, pa0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
 10e e0008000 e001c404 => 10e  e0008000 e001c404  smp skipinv=0~, dim=1~, lod=0, f16=0~, pa2~, sa0~, #0~, r0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0xc, raw[h19-22]=0x0
+
+# --------------------------------------------------------------------------
+# 0x05, the select: the word an if-converted if/else needs after its testmask.
+# usse2-isa.md, "0x05: select (C 2026-12-14)". l21-27 is the mask register
+# the preceding testmask wrote -- 126 and 125 are i2 and i1 -- and the numbers
+# count single registers, so these print r126 and r125, not a pair. The words
+# are the compiler's own: fif's select, fifelse's two, and fnest2/fnest3's
+# inner one, whose bank is o0 and pa0.
+#  10f  fif: testmask gt then the select; dst r126, the mask register
+#  110  fifelse's first select; dst r125
+#  111  fifelse's second select, the same dst r125
+#  112  fnest2's inner select; dst o0, the bank the high word's h0 sets
+#  113  fnest3's inner select; the same word with h1 set, so dst pa0
+# --------------------------------------------------------------------------
+
+10f dfd41b85 28c40010 => 10f  dfd41b85 28c40010  sel r126~, skipinv=1~, raw[l0-20]=0x141b85, raw[l28-31]=0xd, raw[h2-18]=0x10004, raw[h20-22]=0x4, raw[h24-26]=0x0
+110 efb74b85 28c40110 => 110  efb74b85 28c40110  sel r125~, skipinv=1~, raw[l0-20]=0x174b85, raw[l28-31]=0xe, raw[h2-18]=0x10044, raw[h20-22]=0x4, raw[h24-26]=0x0
+111 8fb48780 28c40010 => 111  8fb48780 28c40010  sel r125~, skipinv=1~, raw[l0-20]=0x148780, raw[l28-31]=0x8, raw[h2-18]=0x10004, raw[h20-22]=0x4, raw[h24-26]=0x0
+112 90144382 28c40111 => 112  90144382 28c40111  sel o0~, skipinv=1~, raw[l0-20]=0x144382, raw[l28-31]=0x9, raw[h2-18]=0x10044, raw[h20-22]=0x4, raw[h24-26]=0x0
+113 90144382 28c40112 => 113  90144382 28c40112  sel pa0~, skipinv=1~, raw[l0-20]=0x144382, raw[l28-31]=0x9, raw[h2-18]=0x10044, raw[h20-22]=0x4, raw[h24-26]=0x0

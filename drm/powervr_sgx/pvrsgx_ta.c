@@ -873,6 +873,7 @@ static int ta_pass(struct pvrsgx_job *job)
 	ta->sent = true;
 
 	/* The DPM's free list, as new: the PB's own range and thresholds. */
+	pvrsgx_pb_freelist_reset(ta->pb);
 	ta_wr(sdev, SGX544_TA_DPM_FREE_LIST, kobj_va(ta->pb->freelist));
 	ta_wr(sdev, SGX544_TA_DPM_FREE_RANGE, ta->last << SGX544_TA_PAGE_SHIFT | ta->first);
 	ta_wr(sdev, SGX544_TA_DPM_FREE_TAIL, (ta->last - 1) << SGX544_TA_PAGE_SHIFT);
@@ -1221,6 +1222,8 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	int err;
 
 	ta->sent = true;
+	/* the list's memory as its registers below say it is (round 39) */
+	pvrsgx_pb_freelist_reset(ta->pb);
 	/* The free list in the hardware's form (sgx544-a31.md, "Tenth round"). */
 	ta_wr(sdev, SGX544_TA_DPM_FREE_LIST, kobj_va(ta->pb->freelist));
 	ta_wr(sdev, SGX544_TA_DPM_FREE_RANGE, ta->last << SGX544_TA_PAGE_SHIFT | ta->first);

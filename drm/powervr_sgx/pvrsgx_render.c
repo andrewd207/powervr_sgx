@@ -98,10 +98,28 @@ static unsigned int pvrsgx_probe_pb_skip;
 module_param_named(probe_pb_skip, pvrsgx_probe_pb_skip, uint, 0444);
 MODULE_PARM_DESC(probe_pb_skip, "Bring-up (SGX530): free-list pages to skip at the PB's start (default 0)");
 
+/*
+ * The PB's free list in memory as new: every page linked to the next, first to
+ * last. The DPM rewrites these links as the 3D frees pages back, in the order
+ * it frees them, while a TA scene loads the list's registers as new (first,
+ * last, the tail); the two then disagree, and a scene that takes more pages
+ * than the last one follows a stale link off the list (sgx544-a31.md round
+ * 39). Each SGX544 scene sets the memory to match, with nothing in flight.
+ */
+void pvrsgx_pb_freelist_reset(struct pvrsgx_pb *pb)
+{
+	u32 *fl = kobj_cpu(pb->freelist);
+
+	for (u32 i = pb->first; i <= pb->last; i++)
+		fl[i] = (i == pb->first ? PB_FREELIST_END_VAL : i - 1) << SGX544_TA_PAGE_HIGH_BIT |
+			(i == pb->last ? PB_FREELIST_END_VAL : i + 1);
+	wmb();
+}
+
 /* The PB's free list and descriptor as new: at creation, and after a reset (pb_rearm). */
 static void pb_init(struct pvrsgx_pb *pb)
 {
-	u32 pages = pb->pages, first, last, zls, ta, pds, *fl;
+	u32 pages = pb->pages, first, last, zls, ta, pds;
 	struct pvrsgx_fw_pb_desc *pd;
 
 	/* Free list: prev<<16 | next per page, indexed from the range's base. */
@@ -111,10 +129,7 @@ static void pb_init(struct pvrsgx_pb *pb)
 		first += pvrsgx_probe_pb_skip;
 	pb->first = first;
 	pb->last = last;
-	fl = kobj_cpu(pb->freelist);
-	for (u32 i = first; i <= last; i++)
-		fl[i] = (i == first ? 0xffffu : i - 1) << SGX544_TA_PAGE_HIGH_BIT |
-			(i == last ? 0xffffu : i + 1);
+	pvrsgx_pb_freelist_reset(pb);
 
 	kobj_cpu(pb->blocks)[0] = pages;
 	kobj_cpu(pb->blocks)[1] = first | last << SGX544_TA_PAGE_HIGH_BIT;

@@ -270,7 +270,7 @@ ld h27-31=0x1d mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c dst:reg
 # (the coordinate pair the preceding multiply wrote); 'f0000005 e0000584'
 # adds a bias from sa5 (pair 5 = the uniform at sa10); 'e01f0000 e0010880'
 # is the cube read with its coordinate normalised into i0 (r124).
-smp h27-31=0x1c pred:h24-26:pred:p skipinv:h23:p dim:h10-11:p lod:h8-9:c dstbank:h7:p f16:h3:p coord:reg:bank=h2+h18,num=l14-20,table=src0:p state:reg:bank=l30-31+h17,num=l7-13,table=src:p lodsrc:reg:bank=l28-29+h16,num=l0-6,table=src:p dst:reg:bank=h7,num=l21-27,table=onebit:p drc:h0:p
+smp h27-31=0x1c pred:h24-26:pred:p skipinv:h23:p dim:h10-11:p lod:h8-9:c f16:h3:p coord:reg:bank=h2+h18,num=l14-20,table=src0:p state:reg:bank=l30-31+h17,num=l7-13,table=src:p lodsrc:reg:bank=l28-29+h16,num=l0-6,table=src:p dst:reg:bank=h7,num=l21-27,table=onebit:p drc:h0:p
 
 # --------------------------------------------------------------------------
 # 0x00-0x01, the float multiply-add family.

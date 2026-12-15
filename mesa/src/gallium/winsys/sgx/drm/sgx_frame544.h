@@ -79,6 +79,9 @@ struct sgx544_code_heap {
 /* The TA's background programs' rows in a render job, as the blit's
  * (RJ_PDS_ROWS); the kernel reads the programs from the block. */
 #define SGX544_RENDER_BG_PDS_ROWS   3u
+/* The background block's bytes the kernel reads (and copies into the
+ * parameter buffer's reach) */
+#define SGX544_BG_BLOCK_BYTES       0x200u
 
 /* The TA stage's programs. */
 #define SGX544_TA_STATE_TASK_WORDS  (2u * (1u + SGX544_TA_BLOCK_WORDS + 1u))
@@ -252,10 +255,6 @@ struct sgx544_frame {
    unsigned n_kicks;
    struct sgxws_sgx544_job job;
 };
-
-/* Whether the winsys can record frames on this core: false, with the
- * reason logged, until the recorder is wired (sgx_frame.c). */
-bool sgx544_frame_supported(const struct sgx_core *core);
 
 /* The TA stage: each draw's PDS programs and VDM stream, the fixed PDS
  * programs, and the kicks (none without draws). Before sgx544_frame_3d(),

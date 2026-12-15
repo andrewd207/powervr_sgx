@@ -297,6 +297,45 @@ sgxws_pds_pix_alloc(struct sgxws_ctx *c, uint32_t bytes, uint32_t **cpu)
    return p.va;
 }
 
+static struct sgxws_ring *
+frame_ring(struct sgxws_ctx *c, enum sgxws_frame_mem m)
+{
+   switch (m) {
+   case SGXWS_FRAME_PDS_PIX:
+      return &c->pds_pix;
+   case SGXWS_FRAME_PDS_VTX:
+      return &c->pds_vtx;
+   case SGXWS_FRAME_GEN:
+      return &c->gen;
+   default:
+      return &c->vdm;
+   }
+}
+
+uint32_t
+sgxws_frame_alloc(struct sgxws_ctx *c, enum sgxws_frame_mem m, uint32_t bytes,
+                  uint32_t align, uint32_t **cpu)
+{
+   struct sgxws_ring *r = frame_ring(c, m);
+   struct sgxws_ptr p;
+
+   if (ring_room(r) < bytes + align) {
+      mesa_loge("sgx: frame ring at %#x full (%#x bytes asked)", r->bo.va, bytes);
+      return 0;
+   }
+   p = ring_alloc(r, bytes, align);
+   *cpu = p.p;
+   return p.va;
+}
+
+uint32_t *
+sgxws_frame_ptr(struct sgxws_ctx *c, enum sgxws_frame_mem m, uint32_t va)
+{
+   struct sgxws_ring *r = frame_ring(c, m);
+
+   return r->bo.map + (va - r->bo.va) / 4;
+}
+
 /* ------------------------------------------------------------------ USSE */
 
 /* A USSE heap is cut into 512 KiB code base windows: a task runs from the
@@ -1003,12 +1042,6 @@ sgxws_ctx_create(struct sgxws_dev *d, int priority)
 
    if (!c)
       return NULL;
-   /* an SGX544 records nothing until its TA stage runs (sgx_frame544.c):
-    * the SGX545's words below are not its words */
-   if (d->core->usse == SGX_USSE2 && !sgx544_frame_supported(d->core)) {
-      free(c);
-      return NULL;
-   }
    c->dev = d;
    c->priority = priority;
    c->slots = d->slots;
@@ -1026,7 +1059,7 @@ sgxws_ctx_create(struct sgxws_dev *d, int priority)
     * vertices): a ring that fills submits the frame so far and waits for
     * it (heaps: PDS pixel 32 MB, PDS vertex 28 MB, general 2.8 GB).  A
     * host-tiled core's heaps are 8, 8 and 56 MB, and it records no VDM. */
-   unsigned ht = d->core->host_tiled ? 8 : 1;
+   unsigned ht = d->core->host_tiled || d->core->usse == SGX_USSE2 ? 8 : 1;
 
    if (ring_init(d, &c->pds_pix, H_PDSPIXEL, 0x40000 + d->slots * 0x200000 / ht) ||
        ring_init(d, &c->pds_vtx, H_PDSVERTEX, 0x40000 + d->slots * 0x200000 / ht) ||
@@ -1058,6 +1091,13 @@ sgxws_ctx_create(struct sgxws_dev *d, int priority)
     * (sgx_frame530.c); the kernel's code check refuses some of the TA's */
    if (d->core->host_tiled) {
       if (sgxws_ht_init(c))
+         goto fail;
+      goto mark;
+   }
+   /* an SGX544: its own programs (sgx_frame544_rec.c); the SGX545's below
+    * are not its words */
+   if (d->core->usse == SGX_USSE2) {
+      if (sgxws_544_init(c))
          goto fail;
       goto mark;
    }
@@ -1197,6 +1237,7 @@ sgxws_ctx_destroy(struct sgxws_ctx *c)
    sgxws_flush(c, 0);
    sgxws_wait_idle(c, 2000);
    sgxws_ht_fini(c);
+   sgxws_544_fini(c);
    ctx_free(c);
 }
 
@@ -1576,6 +1617,10 @@ sgxws_begin(struct sgxws_ctx *c, struct sgxws_rt *rt,
       sgxws_ht_begin(c);
       return 0;
    }
+   if (c->dev->core->usse == SGX_USSE2) {
+      sgxws_544_begin(c);
+      return 0;
+   }
    /* the render details are the target's: written at the kick, once its
     * previous render is done */
    c->pixev = pixel_event(c, eot_program(c), &c->pixev_rows);
@@ -1946,6 +1991,8 @@ sgxws_clear(struct sgxws_ctx *c, const float rgba[4], float depth,
       sgxws_ht_clear(c, argb, depth, wmask & 0xf, write_depth, stencil);
       return 0;
    }
+   if (c->dev->core->usse == SGX_USSE2)
+      return wmask & 0xf ? sgxws_544_clear(c, argb, wmask & 0xf) : 0;
    if ((e = make_room(c, 3 * 16)))
       return e;
    apply_clip(c, &all);
@@ -2124,6 +2171,8 @@ sgxws_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       c->draws++;
       return 0;
    }
+   if (c->dev->core->usse == SGX_USSE2)
+      return sgxws_544_draw(c, d);
    int e;
 
    if (d->n_ubos > SGXWS_MAX_UBOS)
@@ -2694,6 +2743,8 @@ sgxws_flush_(struct sgxws_ctx *c, unsigned timeout_ms)
 
    if (c->dev->core->host_tiled)
       built = sgxws_ht_build(c, &c->ht_job);
+   else if (c->dev->core->usse == SGX_USSE2)
+      built = sgxws_544_build(c);
    else
       sgxws_vdm_end(c);
    target_wait(c);
@@ -2767,7 +2818,9 @@ sgxws_prog_builtin(struct sgxws_ctx *c, enum sgxws_builtin which,
                    struct sgxws_prog *s)
 {
    memset(s, 0, sizeof(*s));
-   if (c->dev->core->host_tiled) /* the TA's programs: none on this core */
+   /* the TA's programs: none on a host-tiled core; the SGX545's aren't
+    * an SGX544's */
+   if (c->dev->core->host_tiled || c->dev->core->usse == SGX_USSE2)
       return;
    switch (which) {
    case SGXWS_VS_XY:
@@ -2813,7 +2866,8 @@ uint32_t
 sgxws_upload_vs(struct sgxws_ctx *c, const uint64_t *code, unsigned count,
                 unsigned temps)
 {
-   if (c->dev->core->host_tiled) /* vertices are shaded on the CPU */
+   /* vertices are shaded on the CPU; an SGX544's: sgxws_upload_usse2 */
+   if (c->dev->core->host_tiled || c->dev->core->usse == SGX_USSE2)
       return 0;
 
    /* fixed.vs_xy: [0] phas.i @p1, [1-4] the prologue, [7] phas.i @p2 [wait=2],

@@ -214,6 +214,42 @@ static unsigned int pvrsgx_sgx544_ta_3d_base;
 module_param_named(sgx544_ta_3d_base, pvrsgx_sgx544_ta_3d_base, uint, 0644);
 MODULE_PARM_DESC(sgx544_ta_3d_base, "Bring-up (SGX544): set the 3D request base to the PB's for the TA pass (default 0: off)");
 
+/*
+ * Bring-up (SGX544, default 0): register values the hardware's working TA pass has
+ * at its kick that this pass doesn't write, a bit each (sgx544-a31.md, "Fifth round"):
+ * b0 0x0228 and 0x022c = 0x1ff; b1 the tail pointers 0x200 bytes (2 words per tile);
+ * b2 the DPM set: 0x0600 = the free list, 0x0604 = 5, 0x064c = 0x10000,
+ * 0x0660 = 0x10003; b3 0x063c = 3 and 0x0644 = the PB's last page (the working
+ * pass's 0x138e is its own PB's: as given here it sent the DPM past ours, run i7);
+ * b4 the triggers 0x0684, 0x0694 and 0x0698 back to 0 after their waits, and
+ * 0x0cd0 = 0x13, as the working pass has them at its kick; b5 the tail pointers
+ * at the region headers + 0x1000 instead, where the blit keeps a page of its own
+ * and reports what the TA wrote.
+ */
+#define SGX544_TA_KICK_SET_EXTENT_FLAG	BIT(0)
+#define SGX544_TA_KICK_SET_TAIL_FLAG	BIT(1)
+#define SGX544_TA_KICK_SET_DPM_FLAG	BIT(2)
+#define SGX544_TA_KICK_SET_DPM_LAST_FLAG	BIT(3)
+#define SGX544_TA_KICK_SET_IDLE_FLAG	BIT(4)
+#define SGX544_TA_KICK_SET_CLIENT_TAIL_FLAG	BIT(5)
+#define SGX544_TA_CLIENT_TAIL_OFF	0x1000
+#define SGX544_TA_TRIGGER_IDLE_VAL	0
+#define SGX544_CR_0CD0			0x0cd0
+#define SGX544_CR_0CD0_RESET_RAW	0x13
+#define SGX544_TA_TILE_EXTENT_X		0x0228
+#define SGX544_TA_TILE_EXTENT_Y		0x022c
+#define SGX544_TA_TILE_EXTENT_RAW	0x1ff
+#define SGX544_TA_TAIL_HW_BYTES		0x200
+#define SGX544_TA_DPM_0604_RAW		5
+#define SGX544_TA_DPM_064C_RAW		0x10000
+#define SGX544_TA_DPM_0660_RAW		0x10003
+#define SGX544_TA_DPM_063C		0x063c
+#define SGX544_TA_DPM_063C_RAW		3
+#define SGX544_TA_DPM_0644		0x0644
+static unsigned int pvrsgx_sgx544_ta_kick_set;
+module_param_named(sgx544_ta_kick_set, pvrsgx_sgx544_ta_kick_set, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_kick_set, "Bring-up (SGX544): b0 0x0228/0x022c = 0x1ff, b1 0x200-byte tail pointers, b2 the DPM set, b3 0x063c/0x0644, b4 triggers idle and 0x0cd0, b5 client tail pointers, at the TA kick (default 0)");
+
 /* Nonzero words of one kernel object, up to *left of them; returns how many there were. */
 static u32 ta_dump_kobj(struct pvrsgx_device *sdev, const char *what, struct pvrsgx_kobj *o,
 			u32 bytes, u32 *left)
@@ -286,6 +322,8 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 
 	err = pvrsgx_kobj_new(sdev, &ta->state, PVRSGX_KRANGE_TADATA, SGX544_TA_STATE_BYTES, 0, vm);
 	err = err ?: pvrsgx_kobj_new(sdev, &ta->tail, PVRSGX_KRANGE_TADATA,
+				     (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_TAIL_FLAG) ?
+				     max_t(u32, big * big * SGX544_TA_TAIL_BYTES, SGX544_TA_TAIL_HW_BYTES) :
 				     big * big * SGX544_TA_TAIL_BYTES, 0, vm);
 	if (err)
 		goto fail;
@@ -494,6 +532,30 @@ static int ta_pass(struct pvrsgx_job *job)
 	ta_wr(sdev, SGX544_TA_TILE_SAMPLE_CTL, SGX544_TA_TILE_SAMPLE_CTL_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_EVENT, SGX544_TA_TILE_EVENT_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_TAIL_CTL, SGX544_TA_TILE_TAIL_CTL_ON_VAL);
+
+	if (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_CLIENT_TAIL_FLAG)
+		ta_wr(sdev, SGX544_TA_TILE_TAIL, (u32)job->transfer.xfer.sgx544_transfer_regions
+							.region_headers_addr + SGX544_TA_CLIENT_TAIL_OFF);
+	if (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_IDLE_FLAG) {
+		ta_wr(sdev, SGX544_TA_DPM_FREE_CTL, SGX544_TA_TRIGGER_IDLE_VAL);
+		ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_TRIGGER_IDLE_VAL);
+		ta_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_TRIGGER_IDLE_VAL);
+		ta_wr(sdev, SGX544_CR_0CD0, SGX544_CR_0CD0_RESET_RAW);
+	}
+	if (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_EXTENT_FLAG) {
+		ta_wr(sdev, SGX544_TA_TILE_EXTENT_X, SGX544_TA_TILE_EXTENT_RAW);
+		ta_wr(sdev, SGX544_TA_TILE_EXTENT_Y, SGX544_TA_TILE_EXTENT_RAW);
+	}
+	if (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_DPM_FLAG) {
+		ta_wr(sdev, SGX544_TA_DPM_3D_FREE_LIST, kobj_va(ta->pb->freelist));
+		ta_wr(sdev, SGX544_TA_DPM_3D_FREE_HEAD, SGX544_TA_DPM_0604_RAW);
+		ta_wr(sdev, SGX544_TA_DPM_3D_FREE_PREV, SGX544_TA_DPM_064C_RAW);
+		ta_wr(sdev, SGX544_TA_DPM_3D_FREE_START, SGX544_TA_DPM_0660_RAW);
+	}
+	if (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_DPM_LAST_FLAG) {
+		ta_wr(sdev, SGX544_TA_DPM_063C, SGX544_TA_DPM_063C_RAW);
+		ta_wr(sdev, SGX544_TA_DPM_0644, ta->last);
+	}
 
 	/* The kick, and the wait for the TA to finish. */
 	ta_dir_log(sdev);

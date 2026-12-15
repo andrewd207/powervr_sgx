@@ -617,6 +617,18 @@ it; the rest is a loud stub on blocker 1 (section 4).
      object format (the 4-component form is the one that ran).
   3. That a vertex output of w other than 1 interpolates correctly (o3, above).
 
+**More than 3 draws, and a background load (C 2026-12-15, PC only).** Both are loud stubs.
+- A draw is one TA kick and the kernel allows 4 kicks with the closing one, so a frame holds
+  3 draws. The 4th draw and later are not drawn, and the winsys logs a STUB line once.
+- Open facts for several draws in a kick: whether one VDM stream may hold more than one draw
+  entry (the six-word entry then the end word; only a single entry was seen), and a state
+  block per draw inside one kick's state task.
+- Open facts for a background load: the form of a background object that loads the target's
+  tiles (the frame's background is the clear's colour, no load), which a mid-frame flush
+  needs to keep a split frame's earlier draws.
+- Not tried: splitting a frame at 3 draws into two renders, which would lose the first
+  render's pixels without that load.
+
 ### M3. The first clear and flat triangle through Mesa
 
 - **Files:**

@@ -222,9 +222,15 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       return 0;
    }
    if (s->n_draws == SGX544_TA_DRAWS_MAX) {
+      /* LOUD STUB: a draw is one TA kick and the scene holds SGX544_TA_DRAWS_MAX of
+       * them. Open facts: whether one kick's VDM stream may hold several draw
+       * entries (none was seen), and a mid-frame flush that keeps the tile
+       * contents (the background load; nothing known loads the target back). */
       if (!s->told_dropped)
-         mesa_loge("sgx: SGX544: a frame holds %u draws (a scene's TA kicks); later ones "
-                   "are dropped", SGX544_TA_DRAWS_MAX);
+         mesa_loge("sgx: SGX544: STUB: a frame holds %u draws (one TA kick each); the "
+                   "next draw and the rest of the frame's are NOT DRAWN (needs: several "
+                   "draw entries in one VDM stream, or a background load for a split "
+                   "frame)", SGX544_TA_DRAWS_MAX);
       s->told_dropped = true;
       return 0;
    }

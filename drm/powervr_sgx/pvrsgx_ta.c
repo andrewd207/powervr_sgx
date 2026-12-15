@@ -195,6 +195,49 @@ static u32 pvrsgx_ta_pb_req_pages(const struct pvrsgx_device *sdev)
 	return min_t(u32, req, pvrsgx_pb_default_pages(sdev));
 }
 
+/*
+ * Bring-up (SGX544, default 0 = off): after a TA pass that finished, list the
+ * nonzero words of what the TA wrote into kernel-owned memory, which the client
+ * can't see: the tail pointers, the DPM state page and the parameter buffer
+ * (sgx544-a31.md, "TA bring-up"). At most this many words in all are listed.
+ */
+static unsigned int pvrsgx_sgx544_ta_dump_words;
+module_param_named(sgx544_ta_dump_words, pvrsgx_sgx544_ta_dump_words, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_dump_words, "Bring-up (SGX544): after a TA pass, log up to this many nonzero words of the PB, tail pointers and state page (default 0: off)");
+
+/* Nonzero words of one kernel object, up to *left of them; returns how many there were. */
+static u32 ta_dump_kobj(struct pvrsgx_device *sdev, const char *what, struct pvrsgx_kobj *o,
+			u32 bytes, u32 *left)
+{
+	const u32 *w = kobj_cpu(o);
+	u32 n = 0;
+
+	for (u32 i = 0; i < bytes / 4; i++) {
+		if (!w[i])
+			continue;
+		if (n++ < *left)
+			drm_info(&sdev->base, "ta dump: %s 0x%08x 0x%08x\n", what, kobj_va(o) + i * 4,
+				 w[i]);
+	}
+	drm_info(&sdev->base, "ta dump: %s 0x%08x, %u nonzero words of %u\n", what, kobj_va(o), n,
+		 bytes / 4);
+	*left -= min(n, *left);
+	return n;
+}
+
+static void ta_dump(struct pvrsgx_job *job)
+{
+	struct pvrsgx_device *sdev = job->ctx->sdev;
+	struct pvrsgx_ta_ctx *ta = job->transfer.ta;
+	u32 left = READ_ONCE(pvrsgx_sgx544_ta_dump_words);
+
+	if (!left)
+		return;
+	ta_dump_kobj(sdev, "tail", ta->tail, (u32)ta->tail->node.size, &left);
+	ta_dump_kobj(sdev, "state", ta->state, (u32)ta->state->node.size, &left);
+	ta_dump_kobj(sdev, "pb", ta->pb->buf, (u32)ta->pb->buf->node.size, &left);
+}
+
 int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 {
 	struct pvrsgx_device *sdev = job->ctx->sdev;
@@ -451,8 +494,11 @@ static int ta_pass(struct pvrsgx_job *job)
 
 	/* The 3D's free list from the TA's live counters. */
 	pvrsgx_ta_handover(sdev, 0);
-	return ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
 		      SGX544_TA_WAIT_HANDOVER, pd);
+	if (!err)
+		ta_dump(job);
+	return err;
 }
 
 /*

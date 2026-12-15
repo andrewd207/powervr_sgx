@@ -115,6 +115,8 @@ struct psgx_dev {
    simple_mtx_t lock; /* the address space, the timeline's points, the zombies */
    struct util_vma_heap vma[16]; /* by heap id */
    bool has_heap[16];
+   uint64_t pds_heap_size;  /* the PDS-pixel heap's span, for its alias window */
+   bool pds_alias_reserved; /* that window taken out of the general heap */
    uint64_t point; /* the last point a job was given */
    struct zombie *zombies;
    unsigned n_zombies, max_zombies;
@@ -302,6 +304,23 @@ gem_close(struct psgx_dev *dd, uint32_t handle, uint64_t size)
    p_atomic_add(&dd->base.gem_bytes, -(int64_t)size);
 }
 
+/*
+ * A USSE2 core's PDS fetches some pixel programs at their address | b31: a
+ * pixel control word with b13 or b14 (every working one has b13) makes the
+ * PDS read the secondary's or the primary's program there, from the general
+ * heap (sgx544-a31.md, "Background word 1"; the blit's -3). So each PDS-pixel
+ * buffer is mapped a second time at that alias, and the general heap keeps
+ * the PDS-pixel heap's alias window free for it.
+ */
+#define PDS_ALIAS_FLAG 0x80000000u
+
+static bool
+pds_aliased(const struct psgx_dev *dd, enum sgx_heap heap)
+{
+   return heap == SGX_HEAP_PDSPIXEL && dd->base.core &&
+          dd->base.core->usse == SGX_USSE2;
+}
+
 /* unmap and close the zombies the GPU is done with; with the lock held */
 static void
 reap(struct psgx_dev *dd, bool all)
@@ -325,7 +344,9 @@ reap(struct psgx_dev *dd, bool all)
          if (z->point > done && !all)
             continue;
          ops[nops++] = unmap_op(z->va, z->size);
-         if (nops == ARRAY_SIZE(ops)) {
+         if (pds_aliased(dd, z->heap))
+            ops[nops++] = unmap_op(z->va | PDS_ALIAS_FLAG, z->size);
+         if (nops >= ARRAY_SIZE(ops) - 1) {
             if (vm_bind(dd, ops, nops))
                mesa_loge("sgx: VM unmap of %u buffers failed", nops);
             nops = 0;
@@ -375,6 +396,8 @@ bo_release(struct psgx_dev *dd, struct psgx_bo *impl, uint64_t point)
       dd->base.zombie_bytes += impl->base.size;
    } else {
       vm_unmap(dd, impl->va, impl->base.size);
+      if (pds_aliased(dd, impl->heap))
+         vm_unmap(dd, impl->va | PDS_ALIAS_FLAG, impl->base.size);
       gem_close(dd, impl->handle, impl->base.size);
       util_vma_heap_free(&dd->vma[impl->heap], impl->va, impl->base.size);
    }
@@ -510,6 +533,21 @@ vm_map(struct psgx_dev *dd, uint32_t handle, uint64_t va, uint64_t size)
    return vm_bind(dd, &op, 1);
 }
 
+/* the alias window out of the general heap, once; with the lock held */
+static bool
+pds_alias_reserve(struct psgx_dev *dd)
+{
+   uint64_t lo = dd->base.heap_base[SGX_HEAP_PDSPIXEL];
+
+   if (dd->pds_alias_reserved)
+      return true;
+   if (!util_vma_heap_alloc_addr(&dd->vma[SGX_HEAP_GENERAL], lo | PDS_ALIAS_FLAG,
+                                 dd->pds_heap_size))
+      return false;
+   dd->pds_alias_reserved = true;
+   return true;
+}
+
 static int
 create_bo(struct psgx_dev *dd, uint64_t size, bool code, uint32_t *handle)
 {
@@ -629,6 +667,22 @@ psgx_bo_alloc(struct sgxws_dev *d, struct sgxws_bo *bo, enum sgx_heap heap,
       util_vma_heap_free(&dd->vma[heap], va, bytes);
       simple_mtx_unlock(&dd->lock);
       goto fail_map;
+   }
+   if (pds_aliased(dd, heap)) {
+      simple_mtx_lock(&dd->lock);
+      e = pds_alias_reserve(dd) ? 0 : -ENOSPC;
+      simple_mtx_unlock(&dd->lock);
+      if (!e)
+         e = vm_map(dd, impl->handle, va | PDS_ALIAS_FLAG, bytes);
+      if (e) {
+         mesa_loge("sgx: the PDS alias at %#llx failed: %d",
+                   (unsigned long long)(va | PDS_ALIAS_FLAG), e);
+         vm_unmap(dd, va, bytes);
+         simple_mtx_lock(&dd->lock);
+         util_vma_heap_free(&dd->vma[heap], va, bytes);
+         simple_mtx_unlock(&dd->lock);
+         goto fail_map;
+      }
    }
    impl->va = (uint32_t)va;
    bo->impl = &impl->base;
@@ -1901,6 +1955,8 @@ sgxws_powervr_sgx_dev_create(int fd, const struct sgxws_dev_options *opts,
       if (!heaps[i].size || hi_ > 1ull << 32)
          continue;
       d->heap_base[id] = (uint32_t)lo;
+      if (id == SGX_HEAP_PDSPIXEL)
+         dd->pds_heap_size = heaps[i].size;
       /* nothing at a heap's first page: a PDS state word or DOUTU word of 0
        * would name it */
       util_vma_heap_init(&dd->vma[id], lo + 0x1000, heaps[i].size - 0x1000);

@@ -403,7 +403,8 @@ test_words(void)
    sgx544_bg_block(T_PDS_SEC, 0x0801e000, T_PDS_PRI, T_SIZE_PX, T_SIZE_PX, w);
    compare("background block", w, SGX544_BG_WORDS, gold_bg, ARRAY_LEN(gold_bg), skip_bg);
    check("background word 0", w[0], T_PDS_SEC >> 4);
-   check("background word 2", w[2], T_PDS_PRI >> 4);
+   check("background word 2", w[2], sgx544_pds_primary_word(T_PDS_PRI));
+   check("primary word: rows field 1", sgx544_pds_primary_word(T_PDS_PRI) >> 28, 1);
 
    n = sgx544_secondary(blit_doutu(T_USE_NOP, 0), w);
    compare("secondary", w, n, gold_secondary, ARRAY_LEN(gold_secondary), skip_word0);
@@ -482,7 +483,7 @@ test_frame(void)
    check("frame: clear objects", sgx544_frame_clear_objects(&f), 0);
    compare("frame background", f.bg, SGX544_BG_WORDS, gold_bg, ARRAY_LEN(gold_bg), skip_bg);
    check("frame background word 0", f.bg[0], T_PDS_SEC >> 4);
-   check("frame background word 2", f.bg[2], T_PDS_PRI >> 4);
+   check("frame background word 2", f.bg[2], sgx544_pds_primary_word(T_PDS_PRI));
    compare("frame secondary", f.secondary, SGX544_SECONDARY_WORDS, gold_secondary,
            ARRAY_LEN(gold_secondary), skip_word0);
    check("frame secondary word 0", f.secondary[0], blit_doutu(T_USE_NOP, 0));

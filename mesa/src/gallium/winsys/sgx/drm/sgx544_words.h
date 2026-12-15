@@ -35,6 +35,13 @@
  * transfers"). */
 #define SGX544_PDS_STATE_ADDR_MASK         GENMASK(27, 0)
 #define SGX544_PDS_STATE_ADDR_UNIT_BYTES   16u
+/* b28-31 of a primary program's word: 1 for its 12 data words, the code at
+ * +0x30 (the blit's -b rows28, in every working run: background 0x12e00300,
+ * object 0x12e00320). A secondary's (4 data words, code at +0x10) is 0.
+ * Set to match them; on its own it did not make sgx_tri544's clear finish
+ * (C 2026-12-15). */
+#define SGX544_PDS_STATE_ROWS_MASK         GENMASK(31, 28)
+#define SGX544_PDS_STATE_ROWS_VAL_PRIMARY  1u
 
 /* ---- the pixel control word (background word 1, object word 1) ---------- */
 

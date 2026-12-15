@@ -56,7 +56,7 @@ they do). Per class (`classes.py`; "decodes" = the SGX545 tables explain every b
 
 | class | USSE1 (SGX545) | seen on USSE2 | distinct words, decodes | layout |
 |---|---|---|---|---|
-| 0x00-0x05 | fmad, scalar functions, dot products, min/max, derivatives, moves | float math (ALU tests of `p + q`, `1.0 / p`, `dot()` ...) | 0x01: 300, 0; 0x02: 105, 8; the others partly | **differs** (most words don't decode; those that do make no sense for their shader, e.g. `|pa0|` on an unsigned input) |
+| 0x00-0x05 | fmad, scalar functions, dot products, min/max, derivatives, moves | float math (ALU tests of `p + q`, `1.0 / p`, `dot()` ...); 0x05 is the if-converted select | 0x01: 300, 0; 0x02: 105, 8; 0x05: 73, 1; the others partly | **differs** (most words don't decode; those that do make no sense for their shader, e.g. `\|pa0\|` on an unsigned input); 0x05's mask register and its numbering are decoded below |
 | 0x06 | fmad16 | 192 words | 192, 192 | unknown (decodes, meaning not checked) |
 | 0x07 | efo | vector moves and selects: `gl_Position = p` is one word, `83000000 38801521`, for four components | 123, 123 | **differs** (decodes only by accident); the move's fields are decoded below |
 | 0x08 | pck | conversions, swizzled moves, the fragment color pack | 174, 174 | **differs** (decodes only by accident); the pack's lane selects and write mask are decoded below |
@@ -497,6 +497,68 @@ predicated limm honours its predicate (expected o0 = 0x111 honoured, 0x222 ignor
 `b_br.txt`, a forward `br #2` over one `limm o0`, to settle the target units on hardware
 (expected o0 = 0x515 for instruction units relative to the branch, 0x222 for 32-bit word
 units, a fault for next-instruction relative).
+
+### 0x05: select (C 2026-12-14)
+
+Class 0x05 is the SGX545's move class, and on USSE2 the word it carries is the **select**
+an if-converted `if`, `else` or `?:` needs after its testmask. This section is the field
+reading of that word; nothing here has run on the GPU.
+
+**What the word is.** Every shader the stock compiler if-converts emits, in order: a
+**testmask** (0x0f) computing a per-lane mask into a register, then a **class 0x05 word**
+that picks between two values by that mask. The control-flow lab's `fif` is the smallest
+example — `0007 bfd38008 78c08aa0` (testmask, gt) then `0008 dfd41b85 28c40010` (select) —
+and the same pair closes `fifelse`, `fnest2`, `fnest3`, `fcmp_*` and every one of the
+lab sweeps below. So the select is a mask-driven two-way pick, not a compare: the compare
+already happened, one word earlier.
+
+**The condition is the mask register, and it is a destination.** The select's l21-27
+holds the same register the testmask wrote its mask to. That was checked over every
+testmask whose next word is class 0x05 in the flow lab and the sweeps: 22 of 23 match,
+the exception being `fstep`, whose select is not the same construct. The pairs are
+`fif` 126/126, `fifelse` 125/125, `fcmp_*` 125/125, `o_c` 125/125. r124-r127 are the
+internal registers i0-i3, so the mask goes to i2 or i1 and the select reads it back out
+of that register and writes the chosen value into it. **probable** — one field, read off
+the compiler's own words, never varied on hardware.
+
+**The comparison is not in this word.** Flipping the operator changes only the testmask:
+`fif` (gt) and `fif_not` (le) share one select word, `dfd41b85 28c40010`, and the six
+`fcmp_*` shaders of the comparison family all compile to the same select
+`efb42785 28c40010`. `fifelse` against `fifelse_swap` and `fnest2` against `fnest2_flip`
+behave the same way. So the select carries no sign, zero or combine bit of its own — it
+cannot say which of the two values wins, and does not need to. That sweep **proves
+nothing about the select's own fields** and is recorded only as the negative that the
+condition lives entirely in the testmask.
+
+**Register numbers count single registers, not pairs.** This is the one field the corpus
+settles cleanly. l21-27 reads 126 and 125 in these words. Pair numbering would make
+field n mean r(2n), which needs r252 and r250 — past the end of a 128-register file — so
+the reading is impossible, and l21 is set in most words (125 is odd), which puts the
+field's low bit on the register itself rather than on a lane. A second, independent
+reading agrees: a `-s` sweep of one UniFlex source's register number over 2..11 prints,
+under fieldmap, `n[0..3] at l1-l4` — the number unhalved, 2..11 landing in the field as
+2..11. So class 0x05 numbers like `or` and `limm`, not like fma or the test class.
+**probable**, from two readings that do not depend on each other.
+
+**What is not named.** The two value operands. No sweep moved them: eight shaders whose
+only difference was which of twelve uniforms the initial value came from compile to
+byte-identical select words, because libusc allocates its own temporaries and the shader's
+register numbers never reach the word. `-D` is the documented way to vary a destination
+and the tools' own notes record that libusc ignores it. So the operands' positions stay
+**open**, and so does what h4, h8, h12-15 and h18 mean — h4 and h8 are set in most words
+and h18 tracks whether the destination is a temporary or an output, none of it varied.
+
+**usse1-fit: no.** ISA.md's hw 05 puts a form in h8-10 (0 mov, 1-5 `movc`, 6 and 7
+`op0xf3`) and a movc condition in h7 with h22. Here h8-10 reads 0 in 28 of the class's
+words, and a plain mov cannot select. The SGX545 does have the right *idea* — ISA.md
+records the idiom `movc.nz.i32 d, d, c52, c48` after every testmask, which is this word's
+shape — but the SGX545's fdual and movc encodings do not explain these bits. The class
+table's verdict for 0x00-0x05 stands: it differs.
+
+Two probes are written to be run, not run (`lab/sel/probe/`): `a_sel_a.txt` and
+`a_sel_b.txt`, the same select whose mask register holds 0xffffffff in one and 0x00000000
+in the other, so that the two expected outcomes of one word can be told apart on the
+pixel task.
 
 ## The float classes
 

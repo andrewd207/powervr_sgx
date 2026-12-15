@@ -168,12 +168,12 @@ fn known_words_print_their_page_lines() {
 #[test]
 fn a_run_of_unknown_words_resyncs() {
     // The first and last are the page's nop and br. The middle two are class
-    // 0x02 and 0x05 words, classes the definitions file covers with no form,
+    // 0x02 and 0x04 words, classes the definitions file covers with no form,
     // so nothing matches them.
     let input = "\
 0 00000000 f8000140
 1 12345678 10803001
-2 9abcdef0 28003001
+2 9abcdef0 20003001
 3 00000006 f9000040
 ";
     let run = run(input, false);
@@ -183,7 +183,7 @@ fn a_run_of_unknown_words_resyncs() {
 
     // The two unknown words print as .word, each with its class.
     assert_eq!(lines[1], ".word 12345678 10803001 ; class 0x02");
-    assert_eq!(lines[2], ".word 9abcdef0 28003001 ; class 0x05");
+    assert_eq!(lines[2], ".word 9abcdef0 20003001 ; class 0x04");
     // One summary line, before the instruction the stream landed on.
     assert_eq!(lines[3], "; 2 unknown words, resync at IDX 3 br");
     // And the walk went on: the br still decodes.
@@ -200,7 +200,7 @@ fn a_trailing_run_is_reported() {
     let input = "\
 0 00000000 f8000140
 1 12345678 10803001
-2 9abcdef0 28003001
+2 9abcdef0 20003001
 ";
     let run = run(input, false);
     assert!(run.ok, "the binary failed: {}", run.stderr);
@@ -215,7 +215,7 @@ fn stats_count_the_runs() {
     let input = "\
 0 00000000 f8000140
 1 12345678 10803001
-2 9abcdef0 28003001
+2 9abcdef0 20003001
 3 00000006 f9000040
 ";
     let run = run(input, true);
@@ -224,7 +224,7 @@ fn stats_count_the_runs() {
     assert!(text.contains(";   unknown runs 1, longest 2"), "{text}");
     assert!(text.contains(";   .word 2"), "{text}");
     assert!(text.contains(";   class 0x02 1"), "{text}");
-    assert!(text.contains(";   class 0x05 1"), "{text}");
+    assert!(text.contains(";   class 0x04 1"), "{text}");
 }
 
 /// --stats reports the most common raw bit groups, and the header's share.

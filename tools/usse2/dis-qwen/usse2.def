@@ -231,6 +231,46 @@ test h27-31=0x09 combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3
 testmask h27-31=0x0f combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:pred:pdst:p type:h4-5:p h12_15:h12-15:g
 
 # --------------------------------------------------------------------------
+# 0x05, the select.
+#
+# The page's "0x05: select (C 2026-12-14)" section is the record. In short:
+# this class carries the word an if-converted `if`/`else` needs after its
+# testmask, and it is NOT the SGX545's move class laid out the same way --
+# the SGX545's hw 05 puts a form in h8-10 (0 mov, 1-5 movc, 6,7 op0xf3) and
+# h8-10 reads 0 in 28 of these words, which no select can be.
+#
+# What the corpus does settle, and what the form below therefore names:
+#
+#   - The word follows a testmask (0x0f) in every if/if-else/nested-if the
+#     compiler if-converts.
+#   - Flipping the comparison changes only the testmask. The class-0x05 word
+#     is byte-identical across the six comparisons (fif/fif_not, the six
+#     fcmp_*, fifelse/fifelse_swap, fnest2/fnest2_flip), so the operator is
+#     not in this word: the condition reaches it as the mask the testmask
+#     wrote, not as a sign or zero test of its own.
+#   - The mask register is the word's l21-27 field. The testmask's dst
+#     (l21-27) equals the following select word's l21-27 in 22 of 23
+#     testmasks whose next word is class 0x05 (the exception is fstep), and
+#     126/125 are the internal registers r124-r127 = i0-i3. So the select
+#     reads the mask out of that register and writes the chosen value back
+#     into it, as ISA.md's movc idiom `movc.nz.i32 d, d, c52, c48` does.
+#   - Register numbers count SINGLE registers here, not pairs. The field
+#     holds 125 and 126, both above 63, and pair numbering would need r250
+#     and r252, past the end of the register file; l21 is also set in most
+#     words, so the field's low bit is a register bit. A fieldmap over a
+#     `-s` sweep of a UniFlex source prints n[0..3] at l1-l4 with the number
+#     unhalved (2..11 into the field as 2..11), the same reading.
+#
+# The two value operands are NOT named, and no field of this word moved in
+# any sweep: changing the initial value's uniform left eight shaders' words
+# byte-identical, because libusc allocates its own temporaries and the shader
+# register numbers do not reach the word. h4, h8, h12-15 and h18 vary and are
+# left raw rather than guessed.
+# --------------------------------------------------------------------------
+
+sel h27-31=0x05 dst:reg:bank=h0-1+h19,num=l21-27,table=dst:p skipinv:h23:p
+
+# --------------------------------------------------------------------------
 # 0x14, 0x15, 0x1a, the integer classes: ima16, imae, ima32.
 #
 # The page settles the operation, dst = src0 * src1 + src2, and gives five

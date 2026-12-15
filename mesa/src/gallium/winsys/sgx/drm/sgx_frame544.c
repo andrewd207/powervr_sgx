@@ -72,6 +72,19 @@ sgx544_pctl(unsigned temps, uint32_t *out)
    return sgx544_pctl_window(SGX544_PCTL_RAW_OTHER, temps, out);
 }
 
+bool
+sgx544_pctl_iterated(unsigned temps, unsigned pa_regs, unsigned n_iters, uint32_t *out)
+{
+   unsigned units = (temps + MAX2(pa_regs, SGX544_PIXEL_TASK_PA_REGS) +
+                     SGX544_PCTL_WINDOW_REGS_PER_UNIT - 1) / SGX544_PCTL_WINDOW_REGS_PER_UNIT;
+
+   if (units > SGX544_PCTL_WINDOW_UNITS_MAX)
+      return false;
+   *out = SGX544_PCTL_RAW_OTHER | (n_iters > 1 ? SGX544_PCTL_RAW_TWO_ITERS : 0) |
+          FIELD_PREP(SGX544_PCTL_WINDOW_MASK, units);
+   return true;
+}
+
 /* ------------------------------------------------------------------ PDS */
 
 static uint32_t
@@ -167,37 +180,43 @@ sgx544_primary_untextured(uint32_t task_w0, uint32_t out[SGX544_PRIMARY_WORDS])
 }
 
 uint32_t
-sgx544_douti_word(unsigned set, unsigned comps)
+sgx544_douti_word(unsigned set, unsigned comps, bool last)
 {
    if (set >= SGX544_DOUTI_SETS_MAX || comps < 1 || comps > SGX544_DOUTI_COMPS_MAX)
       return 0;
-   return SGX544_DOUTI_SAMPLE_FLAG | FIELD_PREP(SGX544_DOUTI_SET_MASK, set) |
-          FIELD_PREP(SGX544_DOUTI_COMPS_MASK, comps - 1) | SGX544_DOUTI_B25_FLAG;
+   return FIELD_PREP(SGX544_DOUTI_SAMPLE_MASK, SGX544_DOUTI_SAMPLE_VAL_NONE) |
+          FIELD_PREP(SGX544_DOUTI_SET_MASK, set) |
+          FIELD_PREP(SGX544_DOUTI_COMPS_MASK, comps - 1) | SGX544_DOUTI_B24_FLAG |
+          SGX544_DOUTI_B26_FLAG | SGX544_DOUTI_B27_FLAG | (last ? SGX544_DOUTI_LAST_FLAG : 0);
 }
 
 unsigned
-sgx544_primary_iterated(uint32_t task_w0, unsigned set, unsigned comps, uint32_t tex_va,
-                        uint32_t req_base, uint32_t out[SGX544_PRIMARY_WORDS])
+sgx544_primary_iterated(uint32_t task_w0, const struct sgx544_iter *it, unsigned n,
+                        uint32_t out[SGX544_PRIMARY_WORDS])
 {
-   uint32_t douti = sgx544_douti_word(set, comps);
+   static const uint32_t movs[SGX544_PRIMARY_DOUTIS_MAX] = {
+      SGX544_PDS_RAW_DOUTI_FIRST,
+      SGX544_PDS_RAW_DOUTI_SECOND,
+   };
+   unsigned c = SGX544_PRIMARY_CODE_WORD;
 
-   if (!douti)
+   if (!n || n > SGX544_PRIMARY_DOUTIS_MAX)
       return 0;
    memset(out, 0, SGX544_PRIMARY_WORDS * sizeof(*out));
    out[0] = task_w0;
-   out[SGX544_PRIMARY_DOUTU_W1_WORD] = SGX544_DOUTU_W1_RAW_TEXTURED;
-   out[SGX544_PRIMARY_DOUTI_WORD] = douti;
-   out[SGX544_PRIMARY_TEX_VA_WORD] = tex_va;
-   out[SGX544_PRIMARY_TEX_BASE_WORD] = req_base;
-   out[SGX544_PRIMARY_TEX_T2_WORD] = SGX544_TEX_RAW_T2;
-   out[SGX544_PRIMARY_TEX_T3_WORD] = SGX544_TEX_RAW_T3_64X64;
-   /* the sample lands right after the iteration's registers */
-   out[SGX544_PRIMARY_CODE_WORD] = SGX544_PDS_RAW_DOUTU_TEXTURED;
-   out[SGX544_PRIMARY_CODE_WORD + 1] =
-      SGX544_PDS_RAW_DOUTI | FIELD_PREP(SGX544_PDS_DOUTI_SAMPLE_PA_MASK, comps - 1);
-   out[SGX544_PRIMARY_CODE_WORD + 2] = SGX544_PDS_RAW_DOUTT;
-   out[SGX544_PRIMARY_CODE_WORD + 3] = SGX544_PDS_RAW_HALT;
-   return SGX544_PRIMARY_WORDS;
+   out[SGX544_PRIMARY_DOUTU_W1_WORD] = SGX544_DOUTU_W1_RAW_ITERATED;
+   out[c++] = SGX544_PDS_RAW_DOUTU_ITERATED;
+   for (unsigned k = 0; k < n; k++) {
+      uint32_t douti = sgx544_douti_word(it[k].set, it[k].comps, k == n - 1);
+
+      if (!douti)
+         return 0;
+      out[SGX544_PRIMARY_DOUTI_FIRST_WORD + k] = douti;
+      /* each iteration's registers follow the last's in pa */
+      out[c++] = movs[k] | FIELD_PREP(SGX544_PDS_DOUTI_REGS_MASK, it[k].comps - 1);
+   }
+   out[c++] = SGX544_PDS_RAW_HALT;
+   return c;
 }
 
 /*
@@ -598,20 +617,26 @@ void
 sgx544_vdm_draw(unsigned n_idx, uint32_t idx_va, uint32_t vpds_va, unsigned rows,
                 unsigned in_dwords, unsigned out_dwords, uint32_t out[SGX544_VDM_DRAW_WORDS])
 {
+   unsigned units = DIV_ROUND_UP(out_dwords, SGX544_VDM_DRAW_INFO_OUT_DWORDS_PER_UNIT);
+   unsigned vpt = SGX544_VDM_DRAW_VERTICES_PER_TASK, out_field;
+
+   if (out_dwords) {
+      out_field = SGX544_VDM_DRAW_INFO_OUT_UNITS_SCALE * units + SGX544_VDM_DRAW_INFO_OUT_UNITS_BIAS;
+      vpt = MIN2(SGX544_VDM_DRAW_VPT_MAX,
+                 SGX544_VDM_DRAW_VPT_DWORDS_BUDGET /
+                    (units * SGX544_VDM_DRAW_INFO_OUT_DWORDS_PER_UNIT));
+   } else {
+      out_field = SGX544_VDM_DRAW_INFO_OUT_VAL_POS_COLOUR;
+   }
    out[0] = SGX544_VDM_DRAW_W0_RAW_TRIANGLES | FIELD_PREP(SGX544_VDM_DRAW_W0_COUNT_MASK, n_idx);
    out[1] = idx_va;
    out[2] = FIELD_PREP(SGX544_VDM_DRAW_W2_BATCH_MASK, SGX544_VDM_DRAW_BATCH_VERTICES - 1);
    out[3] = SGX544_VDM_DRAW_W3_RAW_MAX_INDEX;
-   out[4] = FIELD_PREP(SGX544_VDM_DRAW_W4_VPT_MASK, SGX544_VDM_DRAW_VERTICES_PER_TASK - 1) |
-            vdm_pds_addr(vpds_va);
+   out[4] = FIELD_PREP(SGX544_VDM_DRAW_W4_VPT_MASK, vpt - 1) | vdm_pds_addr(vpds_va);
    out[5] = FIELD_PREP(SGX544_VDM_DRAW_INFO_ROWS_MASK, rows) |
             FIELD_PREP(SGX544_VDM_DRAW_INFO_IN_MASK, in_dwords) |
             FIELD_PREP(SGX544_VDM_DRAW_INFO_B22_MASK, SGX544_VDM_DRAW_INFO_B22_VAL) |
-            FIELD_PREP(SGX544_VDM_DRAW_INFO_OUT_MASK,
-                       out_dwords && out_dwords != SGX544_TA_VERTEX_OUT_REGS ?
-                          DIV_ROUND_UP(out_dwords, SGX544_VDM_DRAW_INFO_OUT_DWORDS_PER_UNIT) +
-                             SGX544_VDM_DRAW_INFO_OUT_UNITS_BIAS :
-                          SGX544_VDM_DRAW_INFO_OUT_VAL_POS_COLOUR);
+            FIELD_PREP(SGX544_VDM_DRAW_INFO_OUT_MASK, out_field);
 }
 
 void

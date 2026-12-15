@@ -124,6 +124,8 @@ sgxws_zls_pixels(uint32_t w, uint32_t h, bool ht)
  * set `set` (the vertex program's outputs from o4 on, set by set), comps
  * F32 components into the next comps pa registers */
 #define SGXWS_544_ITERS_MAX 8u
+/* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_DOUTIS_MAX) */
+#define SGXWS_544_PIXEL_ITERS_MAX 2u
 struct sgxws_iter544 {
    uint8_t set;
    uint8_t comps;

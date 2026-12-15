@@ -122,6 +122,9 @@ uint32_t sgx544_pds_primary_word(uint32_t pds_va);
 bool sgx544_pctl_window(uint32_t word1, unsigned temps, uint32_t *out);
 /* the pixel control word of a task with temps temporaries */
 bool sgx544_pctl(unsigned temps, uint32_t *out);
+/* the pixel control word of an iterating task: temps temporaries and pa_regs
+ * iterated registers in the window, n_iters DOUTIs; false past the window */
+bool sgx544_pctl_iterated(unsigned temps, unsigned pa_regs, unsigned n_iters, uint32_t *out);
 uint32_t sgx544_doutu_w0(const struct sgx544_code_heap *h, uint32_t use_va, unsigned temps);
 /* DOUTU src1 row r, the selects of a secondary or primary */
 uint32_t sgx544_pds_doutu(unsigned row);
@@ -180,18 +183,6 @@ unsigned sgx544_clear_program(uint32_t argb, uint32_t out[SGX544_CLEAR_PROGRAM_W
 unsigned sgx544_secondary(uint32_t nop_w0, uint32_t out[SGX544_SECONDARY_WORDS]);
 /* an untextured primary program: DOUTU of the task at task_w0, HALT */
 unsigned sgx544_primary_untextured(uint32_t task_w0, uint32_t out[SGX544_PRIMARY_WORDS]);
-/* The DOUTI word iterating comps (1-4) components of set (0-15) with a sample of
- * set 0 after it; 0 if out of range */
-uint32_t sgx544_douti_word(unsigned set, unsigned comps);
-/* The primary program of a task that iterates a set into pa0.. and samples a
- * 64 x 64 texture at tex_va into the register after them (the one form of an
- * iteration that ran; a varying with no texture has none, plan section 4
- * blocker 1): DOUTU of the task at task_w0, DOUTI, DOUTT, HALT. req_base is the
- * 3D request base (sgx544_req_base). 0 if set or comps is out of range */
-unsigned sgx544_primary_iterated(uint32_t task_w0, unsigned set, unsigned comps,
-                                 uint32_t tex_va, uint32_t req_base,
-                                 uint32_t out[SGX544_PRIMARY_WORDS]);
-
 /* One iteration of a pixel task: comps F32 components of coordinate set
  * set (the vertex program's outputs from o4 on, in order) into the next
  * pa registers. */
@@ -199,6 +190,15 @@ struct sgx544_iter {
    uint8_t set;
    uint8_t comps;
 };
+/* The DOUTI word iterating comps (1-4) components of set (0-15) with no
+ * sample, last for the program's last DOUTI; 0 if out of range */
+uint32_t sgx544_douti_word(unsigned set, unsigned comps, bool last);
+/* The primary program of a task that iterates n sets (1 to
+ * SGX544_PRIMARY_DOUTIS_MAX) into pa0.., each after the last: DOUTU of the
+ * task at task_w0, a DOUTI per set, HALT. Its words, 0 if out of range */
+unsigned sgx544_primary_iterated(uint32_t task_w0, const struct sgx544_iter *it, unsigned n,
+                                 uint32_t out[SGX544_PRIMARY_WORDS]);
+
 /* ---- the TA stage's builders ---- */
 
 /* a vertex-side DOUTU word 0 (h: the vertex USSE heap) */
@@ -236,7 +236,8 @@ void sgx544_vdm_state(unsigned type, uint32_t pds_va, unsigned data_dwords, uint
                       unsigned index, unsigned size, uint32_t out[SGX544_VDM_ENTRY_WORDS]);
 /* the draw entry: n_idx 16-bit indices at idx_va, the vertex program at
  * vpds_va with rows data rows, in_dwords a vertex, out_dwords the vertex
- * program's outputs (0: o0-o7) */
+ * program's outputs as sets (0: o0-o7 in the colour form); the output field
+ * and the vertices per task follow from them */
 void sgx544_vdm_draw(unsigned n_idx, uint32_t idx_va, uint32_t vpds_va, unsigned rows,
                      unsigned in_dwords, unsigned out_dwords,
                      uint32_t out[SGX544_VDM_DRAW_WORDS]);
@@ -255,8 +256,6 @@ struct sgx544_frame_layout {
    /* the TA stage's fixed programs: PDS (vertex heap) and code */
    uint32_t pds_ta_terminate, pds_ta_update, pds_ta_empty;
    uint32_t use_ta_terminate, use_ta_empty;
-   /* the texture an iterating draw's primary samples and discards */
-   uint32_t iter_tex;
 };
 
 /* One draw of the TA stage: what the caller places, then what
@@ -269,7 +268,7 @@ struct sgx544_ta_draw {
    unsigned n_idx;       /* a triangle list's */
    uint32_t use_vertex;  /* sgx544_vertex_task()'s code */
    unsigned vs_temps;
-   unsigned vs_out;      /* its output dwords, 0 for o0-o7 */
+   unsigned vs_out;      /* its output dwords as sets, 0 for the colour form */
    uint32_t use_state;   /* sgx544_ta_state_task()'s code */
    uint32_t pds_state, pds_vertex; /* where its PDS programs go */
    uint32_t stream;      /* and its VDM stream */

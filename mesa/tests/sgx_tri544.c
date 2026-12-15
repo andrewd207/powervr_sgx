@@ -29,8 +29,13 @@
  * draw is glDrawElements with the indices 1, 0, 2, the order the
  * hardware's own run drew this triangle in (sgx544-a31.md, round 14);
  * "arrays" draws 0, 1, 2 with glDrawArrays instead (the other winding).
+ * The varying modes check every pixel against the interpolated values
+ * (SGX_TRI544_TOL, default 2): "colour" a highp vec4 colour, "mediump" the
+ * same at mediump, "vec2" a vec2 as red and green, "two" a vec4 colour times
+ * a vec2 (two sets), "two4" two vec4s summed.
  *
  *   sgx_tri544 [size=N|WxH] [full] [arrays] [far=N] [z=<f>] [w=<f>] [w1] [uniform]
+ *              [colour|mediump|vec2|two|two4]
  *
  * Prints the pixels that differ from the clear colour, the ones of the
  * triangle's colour, and their box, then each row whose run differs from
@@ -100,32 +105,83 @@ static const char fs_col_src[] =
    "precision highp float;\n"
    "varying vec4 v0;\n"
    "void main() { gl_FragColor = v0; }\n";
-/* "two": two highp vec4 varyings, summed (two sets: not drawn on the SGX544
- * until a second iteration lands, sgx544-mesa-plan.md blocker 1) */
+/* "two": a vec4 colour and a vec2 that scales its red and green (two sets:
+ * two DOUTIs, sgx544-a31.md round 34) */
 static const char vs_two_src[] =
+   "attribute vec4 a_pos;\n"
+   "attribute vec4 a_v0;\n"
+   "attribute vec4 a_v1;\n"
+   "varying vec4 v0;\n"
+   "varying vec2 v1;\n"
+   "void main() { gl_Position = a_pos; v0 = a_v0; v1 = a_v1.xy; }\n";
+static const char fs_two_src[] =
+   "precision highp float;\n"
+   "varying vec4 v0;\n"
+   "varying vec2 v1;\n"
+   "void main() { gl_FragColor = v0 * vec4(v1, 1.0, 1.0); }\n";
+/* "two4": two highp vec4 varyings, summed */
+static const char vs_two4_src[] =
    "attribute vec4 a_pos;\n"
    "attribute vec4 a_v0;\n"
    "attribute vec4 a_v1;\n"
    "varying vec4 v0;\n"
    "varying vec4 v1;\n"
    "void main() { gl_Position = a_pos; v0 = a_v0; v1 = a_v1; }\n";
-static const char fs_two_src[] =
+static const char fs_two4_src[] =
    "precision highp float;\n"
    "varying vec4 v0;\n"
    "varying vec4 v1;\n"
    "void main() { gl_FragColor = v0 + v1; }\n";
+/* "vec2": one vec2 varying as red and green */
+static const char vs_vec2_src[] =
+   "attribute vec4 a_pos;\n"
+   "attribute vec4 a_v0;\n"
+   "varying vec2 v0;\n"
+   "void main() { gl_Position = a_pos; v0 = a_v0.xy; }\n";
+static const char fs_vec2_src[] =
+   "precision highp float;\n"
+   "varying vec2 v0;\n"
+   "void main() { gl_FragColor = vec4(v0, 0.25, 1.0); }\n";
+/* "mediump": "colour" at mediump in the fragment program */
+static const char fs_med_src[] =
+   "precision mediump float;\n"
+   "varying vec4 v0;\n"
+   "void main() { gl_FragColor = v0; }\n";
 
-/* the varyings' values at the three vertices (8,8), (F,8), (8,F): "colour"
- * takes set 0, "two" both and sums them. None of the pixels can come out
- * as the clear (alpha below 1 towards the third vertex). */
+/* How a mode makes the colour of its interpolated sets. */
+enum vary_mode {
+   VARY_NONE,
+   VARY_COLOUR,  /* "colour", "mediump": set 0 */
+   VARY_TWO,     /* set 0 times (set 1's x, y, 1, 1) */
+   VARY_TWO4,    /* set 0 + set 1 */
+   VARY_VEC2,    /* (set 0's x, y, 0.25, 1) */
+};
+#define VEC2_BLUE  0.25f
+
+/* the varyings' values at the three vertices (8,8), (F,8), (8,F), set by set:
+ * "colour", "mediump" and "vec2" take set 0, "two" and "two4" both. None of the
+ * pixels can come out as the clear (alpha below 1 towards the third vertex, or
+ * blue 0.25). */
 #define VARY_SETS_MAX 2
 static const GLfloat vary_colour[VARY_SETS_MAX][3][4] = {
    {{1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f, 0.5f}},
    {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}},
 };
+static const GLfloat vary_med[VARY_SETS_MAX][3][4] = {
+   {{0.0f, 0.75f, 0.25f, 1.0f}, {0.5f, 0.0f, 1.0f, 0.75f}, {1.0f, 0.5f, 0.0f, 1.0f}},
+   {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}},
+};
 static const GLfloat vary_two[VARY_SETS_MAX][3][4] = {
+   {{1.0f, 1.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 0.0f, 1.0f, 0.5f}},
+   {{0.25f, 1.0f, 0.0f, 0.0f}, {1.0f, 0.5f, 0.0f, 0.0f}, {0.5f, 0.0f, 0.0f, 0.0f}},
+};
+static const GLfloat vary_two4[VARY_SETS_MAX][3][4] = {
    {{0.5f, 0.0f, 0.0f, 0.5f}, {0.0f, 0.5f, 0.0f, 0.5f}, {0.0f, 0.0f, 0.5f, 0.25f}},
    {{0.0f, 0.0f, 0.5f, 0.5f}, {0.5f, 0.0f, 0.0f, 0.5f}, {0.0f, 0.5f, 0.0f, 0.25f}},
+};
+static const GLfloat vary_vec2[VARY_SETS_MAX][3][4] = {
+   {{0.75f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}, {0.25f, 0.5f, 0.0f, 0.0f}},
+   {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}},
 };
 /* a channel may be off by this much from the reference (the pack's rounding,
  * the interpolation's precision); SGX_TRI544_TOL overrides it */
@@ -150,9 +206,10 @@ static const GLushort quad_indices[6] = {1, 0, 2, 1, 2, 3};
 
 /* the RGBA bytes the varyings give at pixel (x, y): each set interpolated
  * at the pixel's centre from the corners pv (w is the same at every vertex,
- * so perspective-correct is linear), summed, clamped to [0, 1] */
+ * so perspective-correct is linear), combined as the mode's program does,
+ * clamped to [0, 1] */
 static void
-vary_ref(const GLfloat (*vary)[3][4], unsigned n_vary, const float pv[3][2], unsigned x,
+vary_ref(enum vary_mode mode, const GLfloat (*vary)[3][4], const float pv[3][2], unsigned x,
          unsigned y, unsigned char out[4])
 {
    float cx = x + 0.5f, cy = y + 0.5f;
@@ -160,13 +217,28 @@ vary_ref(const GLfloat (*vary)[3][4], unsigned n_vary, const float pv[3][2], uns
              (pv[2][0] - pv[0][0]) * (pv[1][1] - pv[0][1]);
    float l1 = ((cx - pv[0][0]) * (pv[2][1] - pv[0][1]) - (pv[2][0] - pv[0][0]) * (cy - pv[0][1])) / d;
    float l2 = ((pv[1][0] - pv[0][0]) * (cy - pv[0][1]) - (cx - pv[0][0]) * (pv[1][1] - pv[0][1])) / d;
-   float l0 = 1.0f - l1 - l2;
+   float l0 = 1.0f - l1 - l2, s[VARY_SETS_MAX][4];
 
+   for (unsigned k = 0; k < VARY_SETS_MAX; k++)
+      for (unsigned c = 0; c < 4; c++)
+         s[k][c] = l0 * vary[k][0][c] + l1 * vary[k][1][c] + l2 * vary[k][2][c];
    for (unsigned c = 0; c < 4; c++) {
-      float v = 0.0f;
+      float v;
 
-      for (unsigned k = 0; k < n_vary; k++)
-         v += l0 * vary[k][0][c] + l1 * vary[k][1][c] + l2 * vary[k][2][c];
+      switch (mode) {
+      case VARY_TWO:
+         v = s[0][c] * (c < 2 ? s[1][c] : 1.0f);
+         break;
+      case VARY_TWO4:
+         v = s[0][c] + s[1][c];
+         break;
+      case VARY_VEC2:
+         v = c < 2 ? s[0][c] : c == 2 ? VEC2_BLUE : 1.0f;
+         break;
+      default:
+         v = s[0][c];
+         break;
+      }
       v = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
       out[c] = (unsigned char)(v * 255.0f + 0.5f);
    }
@@ -174,13 +246,13 @@ vary_ref(const GLfloat (*vary)[3][4], unsigned n_vary, const float pv[3][2], uns
 
 /* the largest channel difference of pixel p from the reference */
 static unsigned
-vary_off(const GLfloat (*vary)[3][4], unsigned n_vary, const float pv[3][2], unsigned x,
+vary_off(enum vary_mode mode, const GLfloat (*vary)[3][4], const float pv[3][2], unsigned x,
          unsigned y, const unsigned char *p)
 {
    unsigned char ref[4];
    unsigned off = 0;
 
-   vary_ref(vary, n_vary, pv, x, y, ref);
+   vary_ref(mode, vary, pv, x, y, ref);
    for (unsigned c = 0; c < 4; c++) {
       unsigned d = p[c] > ref[c] ? p[c] - ref[c] : ref[c] - p[c];
 
@@ -212,8 +284,11 @@ main(int argc, char **argv)
 {
    int arrays = 0, w1 = 0, full = 0, shown = 0, uniform = 0;
    int draw4 = 0; /* "draw4": the triangle three times, then a fourth draw covering the target */
-   /* "colour" and "two": per-vertex values through n_vary varyings */
+   /* "colour", "mediump", "vec2", "two", "two4": per-vertex values through n_vary
+    * varyings, combined as mode says */
    const GLfloat(*vary)[3][4] = NULL;
+   enum vary_mode mode = VARY_NONE;
+   const char *vs_vary = NULL, *fs_vary = NULL;
    unsigned n_vary = 0, worst = 0, worst_x = 0, worst_y = 0;
    int tol = getenv("SGX_TRI544_TOL") ? atoi(getenv("SGX_TRI544_TOL")) : VARY_TOL_DEFAULT;
    unsigned size = SIZE_PX_DEFAULT, height = 0, far = 0, far_arg = 0, lo, hi, want, vp;
@@ -245,9 +320,20 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "uniform"))
          uniform = 1;
       else if (!strcmp(argv[i], "colour"))
-         vary = vary_colour, n_vary = 1;
+         vary = vary_colour, n_vary = 1, mode = VARY_COLOUR, vs_vary = vs_col_src,
+         fs_vary = fs_col_src;
+      else if (!strcmp(argv[i], "mediump"))
+         vary = vary_med, n_vary = 1, mode = VARY_COLOUR, vs_vary = vs_col_src,
+         fs_vary = fs_med_src;
+      else if (!strcmp(argv[i], "vec2"))
+         vary = vary_vec2, n_vary = 1, mode = VARY_VEC2, vs_vary = vs_vec2_src,
+         fs_vary = fs_vec2_src;
       else if (!strcmp(argv[i], "two"))
-         vary = vary_two, n_vary = 2;
+         vary = vary_two, n_vary = 2, mode = VARY_TWO, vs_vary = vs_two_src,
+         fs_vary = fs_two_src;
+      else if (!strcmp(argv[i], "two4"))
+         vary = vary_two4, n_vary = 2, mode = VARY_TWO4, vs_vary = vs_two4_src,
+         fs_vary = fs_two4_src;
       else if (!strcmp(argv[i], "draw4"))
          draw4 = 1;
       else if (!strcmp(argv[i], "full"))
@@ -278,7 +364,7 @@ main(int argc, char **argv)
       far = (size < height ? size : height) - FAR_INSET_PX;
    if (!far || size > SIZE_PX_MAX || height > SIZE_PX_MAX) {
       fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full] [arrays] [far=N] [z=<f>] [w=<f>] "
-                      "[w1] [uniform] [colour|two]\n");
+                      "[w1] [uniform] [colour|mediump|vec2|two|two4]\n");
       return 2;
    }
    /* the viewport: a square of a power of two from (0,0), over the target, so that the
@@ -346,12 +432,11 @@ main(int argc, char **argv)
 
    prog = glCreateProgram();
    glAttachShader(prog, shader(GL_VERTEX_SHADER,
-                               n_vary == 2 ? vs_two_src : n_vary ? vs_col_src
+                               vs_vary ? vs_vary
                                : uniform   ? vs_uni_src
                                : w1        ? vs_w1_src
                                            : vs_src));
-   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, n_vary == 2 ? fs_two_src
-                                                   : n_vary    ? fs_col_src
+   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, fs_vary ? fs_vary
                                                    : uniform   ? fs_uni_src
                                                                : fs_src));
    glBindAttribLocation(prog, 0, "a_pos");
@@ -405,7 +490,7 @@ main(int argc, char **argv)
             continue; /* the clear */
          differ++;
          if (vary) {
-            unsigned off = vary_off(vary, n_vary, pv, x, y, p);
+            unsigned off = vary_off(mode, vary, pv, x, y, p);
 
             red += off <= (unsigned)tol;
             if (off > worst)
@@ -437,7 +522,7 @@ main(int argc, char **argv)
          unsigned char ref[4];
          const unsigned char *p = px + 4 * (probe[k][1] * size + probe[k][0]);
 
-         vary_ref(vary, n_vary, pv, probe[k][0], probe[k][1], ref);
+         vary_ref(mode, vary, pv, probe[k][0], probe[k][1], ref);
          printf("  (%u,%u) %02x%02x%02x%02x, reference %02x%02x%02x%02x\n", probe[k][0],
                 probe[k][1], p[0], p[1], p[2], p[3], ref[0], ref[1], ref[2], ref[3]);
       }

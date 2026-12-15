@@ -189,6 +189,48 @@ frcp o0.y, r0.x                                ; 00000002 30800001 ; constructed
 frcp o0._, r0.x                                ; 00000000 30800001 ; constructed: mask 0 (S2, S5)
 frcp r2, r0.x                                  ; 00200003 30800000 ; constructed: dst r pair 1 (S8)
 
+# --- usse2-isa.md: class 0x03, "The dot products on hardware" ------------------
+# hw: the GPU's result; each dot ran after a movi filling i0 (below)
+fdp4 o0.x, r0.xyzw, i0.xyzw                    ; 0011a200 18918081 ; hw: o0 = 113.25 for r0-r3 = 3, 0.5, -2, 10 (W1)
+# the compiler's dp3 and dp4, and the same with the banks cleared (D1-D10,
+# which read i0's leftovers), and the two bare words
+fdp3 pa8.y, pa12.xyzz, i0.xyzw                 ; 81112206 18818102 ; dot3 (the op map)
+fdp4 pa10.x, pa14.xyzw, i0.xyzw                ; 8151a207 18918082 ; dot4 (the op map)
+fdp3 o0, r0.xyzz, i0.xyzw                      ; 00112200 18818181
+fdp4 o0, r0.zxzw, i0.xyzw                      ; 0011a080 18918181
+fdp3 o0, r0.xxzx, i0.xxxx                      ; 00002000 18818181
+fdp3 o0._, r0.xxxy, i0.xxxx [h15=0 h16=0 h23=0] ; 00008000 18000001
+# constructed: the page gives the low words only; W1's high word
+fdp4 o0.x, r2.xyzw, i0.xyzw                    ; 0011a201 18918081 ; constructed: A pair 1, hw: 2 (E7)
+fdp4 o0.x, r4.xyzw, i0.xyzw                    ; 0011a202 18918081 ; constructed: A pair 2, hw: 87 (F3)
+# constructed from the page's field table: one field of W1's word changed
+fdp4 o0.x, r0.wzyx, i0.xyzw                    ; 001014c0 18918081 ; constructed: sel wzyx, hw: 58 (F4)
+fdp4 o0.x, r0.0yzw, i0.xyzw                    ; 0011a300 18918081 ; constructed: sel0 = 4, hw: 84 for 1, 2, 4, 8 (E28)
+fdp3 o0.x, r0.xyz0, i0.xyzw                    ; 00122200 18818081 ; constructed: three lanes, sel2 = 4, hw: 9.25 (E23)
+fdp3 o0.x, r0.xyzw, i0.xyzw                    ; 0011a200 18818081 ; constructed: h20 clear, hw: 13.25 (E22)
+fdp4 o0.x, -r0.xyzw, i0.xyzw                   ; 0011a200 189180c1 ; constructed: h6, the sum negated (E24, E29)
+fdp4 o0.x, |r0.xyzw|, i0.xyzw                  ; 0011a200 189180a1 ; constructed: h5, A's abs (E25, E30)
+fdp4 o0.x, -|r0.xyzw|, i0.xyzw                 ; 0011a200 189180e1 ; constructed: h5 + h6, hw: -77 (E31)
+fdp4 o0.x, r0.xyzw, |i0.xyzw|                  ; 0011a200 1891c081 ; constructed: h14, B's abs (F1, F2)
+fdp4 o0.x, r0.xyzw, i1.xyzw                    ; 1011a200 18918081 ; constructed: l28 reads i1 (E8, E26)
+fdp4 r6, r0.xyzw, i0.xyzw                      ; 00d1a200 18918180 ; constructed: r pair 3, both lanes (E16, E17)
+fdp4 o0.x, r0.xyzw, i0.xywz                    ; 0025a200 18918081 ; constructed: B order 9 (K1, K2)
+fdp4 o0.x, r0.xyzw, i0.zxyw                    ; 0029a200 18918081 ; constructed: B order 10 (K3, K4)
+fdp4 o0.x, r0.xyzw, i0.xxxx                    ; 0001a200 18918081 ; constructed: B order 0 (T1)
+
+# --- usse2-isa.md: class 0x08, the pack and the dot's move ------------------------
+pck o0, r0.xyzw, r2                            ; 001d8002 40800c3d ; hw: o0 = 0x004080ff for r0-r3 = 1.0, 0.5, 0.25, 0.0
+pck pa0, pa0.xyzw, pa2                         ; a01d8002 40800c3e
+pck pa0, pa0.xyzw, pa0 [h9_11=5 h16=1]         ; a01d8000 40810a3e ; mediump
+pck pa0, r120.xyzw, pa0 [h16=1]                ; 201dbc00 40810c3e
+movi i0, r0.xyzw, r2                           ; 0f998002 40c00dbc ; hw: i0 = r0-r3, read by the dot (W1)
+movi i0, pa4.xyzw, pa6                         ; af998206 40c00dbc ; i0 = pa4..pa7, dot(a0, a1)
+movi i1, pa12.xyzw, pa14                       ; afb9860e 40c00dbc
+# constructed: the page gives the low words only; W1's move's high word
+movi i0, r4.xyzw, r2                           ; 0f998202 40c00dbc ; constructed: x,y pair 2, z,w pair 1 (E5)
+movi i0, r4.xyzw, r0                           ; 0f998200 40c00dbc ; constructed: pairs 2 and 0 (E6, E10-E12)
+movi i0, r4.xyzw, r6                           ; 0f998206 40c00dbc ; constructed: pairs 2 and 3 (F3)
+
 # --- usse2-isa.md: a class sgx2.xml doesn't describe (0x07) ------------------------
 unknown 0x83000000, 0x38801521                 ; 83000000 38801521
 
@@ -258,6 +300,19 @@ fadd r0, r0, r0 [l15_17=7 l19_21=7 h2=0 h3=1 h4=1 h6=1 h7_8=0 h9_11=7 h12=1 h13=
 fexp2 b3_126.y, b3_126.y
 flog2 pa0._, o2.x
 frsq r0, r0.x [l2_6=31 l13_20=255 l27_29=7 h2=1 h4_8=31 h11_22=4095 h23=0 h24_26=7]
+# class 0x03: the width codes, every field, the unnamed bits
+c03 r0, r0.xyzw, i0.xyzw [h20_22=2]
+c03 o2.y, pa4.wzyx, i1.zwzw [h20_22=7]
+fdp4 b3_0.y, -|o126.0567|, |i1.xyzx|
+fdp3 pa126._, b3_2.w0x5, i0.yzxz
+fdp3 r0, r0.xyzw, i0.xyzw [l29=1 h2_4=7 h9_10=3 h11=1 h12_13=3 h15=0 h16=0 h17_19=7 h23=0 h24_26=7]
+# class 0x08: masks, swizzles, banks, vmov, movi, the unnamed bits
+pck o0.xz, r0.wzyx, r2
+pck b3_127._, b3_126.xxxx, o4 [l18=0 h7_8=3 h6=1 h9_11=0 h12_15=15 h16=1 h17_21=31 h23=0 h24_26=7]
+vmov r0.yw, o2.yxwz, pa4
+vmov pa127, r0.xyzw, r0 [l18=1 h7_8=0]
+vmov r123.xyz, r0.xyzw, r0
+movi i3.w, r126.zzzz, b3_2
 # every class sgx2.xml doesn't describe
 unknown 0x00000000, 0x38000000
 unknown 0xffffffff, 0x3fffffff
@@ -275,6 +330,10 @@ fma o0, r0, r0, r0 [h23=1] == fma o0, r0, r0, r0
 fma o0.x, -r0, r0, r0 [h9_11=0] == fma o0.x, -r0, r0, r0
 fadd o0, r4, r0 [h23=1 h2=1] == fadd o0, r4, r0
 frcp o0, r0.x [h23=1] == frcp o0, r0.x
+fdp4 o0, r0.xyzw, i0.xyzw [h15=1 h16=1] == fdp4 o0, r0.xyzw, i0.xyzw
+pck o0.xyzw, r0.xyzw, r2 == pck o0, r0.xyzw, r2
+pck o0, r0.xyzw, r2 [l18=1 h7_8=0] == pck o0, r0.xyzw, r2
+movi i0, r0.xyzw, r2 [l18=0 h7_8=3] == movi i0, r0.xyzw, r2
 
 # not assemblable
 reject fma o1, r0, r0, r0
@@ -335,6 +394,54 @@ reject frcp o0, r0.x, r2.x
 reject frcp o0, r0.x [h3=1]
 reject frcp o0, r0.x [h11_22=4096]
 reject frcp o0, r0.x [h9_11=1]
+reject fdp4 o0, r1.xyzw, i0.xyzw
+reject fdp4 o0, r0, i0.xyzw
+reject fdp4 o0, r0.xyz, i0.xyzw
+reject fdp4 o0, r0.x, i0.xyzw
+reject fdp4 o0, r0.xyzw, i0
+reject fdp4 o0, r0.xyzw, i2.xyzw
+reject fdp4 o0, r0.xyzw, i0.wzyx
+reject fdp4 o0, r0.xyzw, i0.0yzw
+reject fdp4 o0, r0.xyzw, r0.xyzw
+reject fdp4 o0, r0.xyzw, -i0.xyzw
+reject fdp4 o0.xyzw, r0.xyzw, i0.xyzw
+reject fdp4 o1, r0.xyzw, i0.xyzw
+reject fdp4 o0, i0.xyzw, i0.xyzw
+reject fdp4 o0, r0.xyzw, i0.xyzw, r0
+reject fdp4 o0, r0.xyzw, i0.xyzw [h20_22=2]
+reject fdp4 o0, r0.xyzw, i0.xyzw [h17_19=8]
+reject (p0) fdp4 o0, r0.xyzw, i0.xyzw
+reject c03 o0, r0.xyzw, i0.xyzw
+reject c03 o0, r0.xyzw, i0.xyzw [h20_22=1]
+reject c03 o0, r0.xyzw, i0.xyzw [h20_22=8]
+reject pck o0, r0, r2
+reject pck o0, r0.xyzw, r3
+reject pck o0, r1.xyzw, r2
+reject pck o0, r0.xy0w, r2
+reject pck o0, r0.xyz, r2
+reject pck o0.zx, r0.xyzw, r2
+reject pck o0.xx, r0.xyzw, r2
+reject pck o0.vy, r0.xyzw, r2
+reject pck o0, r0.xyzw, r2.x
+reject pck o0, r0.xyzw, r2.xyzw
+reject pck o0, -r0.xyzw, r2
+reject pck |o0|, r0.xyzw, r2
+reject pck o128, r0.xyzw, r2
+reject pck i0, r0.xyzw, r2
+reject pck sa0, r0.xyzw, r2
+reject pck o0, r0.xyzw
+reject pck o0, r0.xyzw, r2 [h7_8=4]
+reject pck o0, r0.xyzw, r2 [h22=1]
+reject (p0) pck o0, r0.xyzw, r2
+reject vmov r124, r0.xyzw, r2
+reject movi i4, r0.xyzw, r2
+reject movi r0, r0.xyzw, r2
+reject fma o0, r0.xyzw, r0, r0
+reject fadd o0, r0, r0.xy
+reject frcp o0, r0.xyzw
+reject and r0, r1.xyzw, r2
+reject unknown 0x00000000, 0x18000000
+reject unknown 0x00000000, 0x40000000
 reject and r0, r1, r2 [rcnt]
 reject and r0, r1, r2 [rpt=17]
 reject and r0, r1, #65536

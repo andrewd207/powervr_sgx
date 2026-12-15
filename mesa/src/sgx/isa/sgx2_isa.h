@@ -10,7 +10,9 @@
  * header lists.
  *
  * Operands are given by slot: dst, src[0] (src0, or ld/st's base), src[1]
- * (src1), src[2] (src2). Fields a form doesn't have are ignored.
+ * (src1), src[2] (src2). Fields a form doesn't have are ignored. The dot
+ * products take A in src[0] and B (i0 or i1) in src[1]; the class 0x08
+ * moves their x,y pair in src[1] and their z,w pair in src[2].
  */
 
 #ifndef SGX2_ISA_H
@@ -51,7 +53,9 @@ extern "C" {
 #define SGX2_ISA_CLASS_MASK      GENMASK_ULL(63, 59)
 #define SGX2_ISA_CLASS_VAL_FMA   0x00
 #define SGX2_ISA_CLASS_VAL_FALU  0x01 /* fmul fadd fsub ffrc fdsx fdsy fmin fmax */
+#define SGX2_ISA_CLASS_VAL_FDP   0x03 /* fdp3 fdp4, and c03 */
 #define SGX2_ISA_CLASS_VAL_FSCALAR 0x06 /* frcp frsq flog2 fexp2 */
+#define SGX2_ISA_CLASS_VAL_MOVE  0x08 /* pck vmov movi */
 
 /* Class 0x01's sub-op (l12-14), and fsub's negate of b (h5). */
 #define SGX2_ISA_FALU_OP_MASK        GENMASK_ULL(14, 12)
@@ -72,6 +76,46 @@ extern "C" {
 #define SGX2_ISA_FSCALAR_OP_VAL_RSQ  1
 #define SGX2_ISA_FSCALAR_OP_VAL_LOG2 2
 #define SGX2_ISA_FSCALAR_OP_VAL_EXP2 3
+
+/*
+ * Class 0x03: the width h20-22 (struct sgx2_isa_instr's width; the other
+ * codes are the class's other ops, c03), A's lane selects (sel[]), B's
+ * order l18-21 (border) and B, i0 or i1 (l28).
+ */
+#define SGX2_ISA_FDP_WIDTH_MASK      GENMASK_ULL(54, 52)
+#define SGX2_ISA_FDP_WIDTH_VAL_DP3   0
+#define SGX2_ISA_FDP_WIDTH_VAL_DP4   1
+#define SGX2_ISA_FDP_WIDTH_VAL_MAX   7
+#define SGX2_ISA_FDP_SEL_VAL_X       0
+#define SGX2_ISA_FDP_SEL_VAL_W       3
+#define SGX2_ISA_FDP_SEL_VAL_ZERO    4 /* the product reads 0 */
+#define SGX2_ISA_FDP_SEL_VAL_MAX     7
+#define SGX2_ISA_FDP_BORDER_VAL_XYZW 4
+#define SGX2_ISA_FDP_BORDERS         16
+#define SGX2_ISA_FDP_B_VAL_MAX       1 /* i0, i1 */
+#define SGX2_ISA_FDP_LANES           4
+
+/*
+ * Class 0x08: h22 splits pck (clear) from vmov (set); vmov into r124-r127
+ * is movi i0-i3. Output lane 0's select is l0 (low bit) and l7 (high bit):
+ * sel[0]'s two bits. The write mask h2-5 has a bit per lane (wmask).
+ */
+#define SGX2_ISA_MOVE_FLOAT_SHIFT    54
+#define SGX2_ISA_MOVE_FLOAT_FLAG     BIT_ULL(SGX2_ISA_MOVE_FLOAT_SHIFT)
+#define SGX2_ISA_MOVE_SEL0_LO_MASK   GENMASK(0, 0)
+#define SGX2_ISA_MOVE_SEL0_HI_MASK   GENMASK(1, 1)
+#define SGX2_ISA_MOVE_SEL_VAL_W      3
+#define SGX2_ISA_MOVE_WMASK_VAL_XYZW 0xf
+#define SGX2_ISA_MOVE_LANES          4
+#define SGX2_ISA_MOVI_DST_VAL_I0     124 /* r124 is i0, r127 i3 */
+#define SGX2_ISA_I_REGS              4
+
+/*
+ * Single-register destination (class 0x08): NUM | BANK << 7, the bank
+ * codes as the pair operands' (#sdst).
+ */
+#define SGX2_ISA_SDST_NUM_MASK       GENMASK(6, 0)
+#define SGX2_ISA_SDST_BANK_MASK      GENMASK(8, 7)
 #define SGX2_ISA_CLASSES         32
 
 /*
@@ -167,6 +211,28 @@ enum sgx2_isa_unnamed {
    SGX2_ISA_UNNAMED_C06_H11_22,
    SGX2_ISA_UNNAMED_C06_H23,
    SGX2_ISA_UNNAMED_C06_H24_26,
+   SGX2_ISA_UNNAMED_C03_L29,
+   SGX2_ISA_UNNAMED_C03_H2_4,
+   SGX2_ISA_UNNAMED_C03_H9_10,
+   SGX2_ISA_UNNAMED_C03_H11,
+   SGX2_ISA_UNNAMED_C03_H12_13,
+   SGX2_ISA_UNNAMED_C03_H15,
+   SGX2_ISA_UNNAMED_C03_H16,
+   SGX2_ISA_UNNAMED_C03_H17_19,
+   SGX2_ISA_UNNAMED_C03_H23,
+   SGX2_ISA_UNNAMED_C03_H24_26,
+   /* class 0x08: C08P_ is pck's only, C08V_ vmov's (and movi's) only */
+   SGX2_ISA_UNNAMED_C08_H6,
+   SGX2_ISA_UNNAMED_C08_H9_11,
+   SGX2_ISA_UNNAMED_C08_H12_15,
+   SGX2_ISA_UNNAMED_C08_H16,
+   SGX2_ISA_UNNAMED_C08_H17_21,
+   SGX2_ISA_UNNAMED_C08_H23,
+   SGX2_ISA_UNNAMED_C08_H24_26,
+   SGX2_ISA_UNNAMED_C08P_L18,
+   SGX2_ISA_UNNAMED_C08P_H7_8,
+   SGX2_ISA_UNNAMED_C08V_L18,
+   SGX2_ISA_UNNAMED_C08V_H7_8,
    SGX2_ISA_UNNAMED_COUNT,
 };
 
@@ -209,10 +275,37 @@ enum sgx2_isa_unnamed {
 #define SGX2_ISA_C06_H23_VAL_USUAL       1
 #define SGX2_ISA_C06_H24_26_VAL_USUAL    0
 
+/* class 0x03: the hardware probe's dot word 0011a200 18918081 */
+#define SGX2_ISA_C03_L29_VAL_USUAL       0
+#define SGX2_ISA_C03_H2_4_VAL_USUAL      0
+#define SGX2_ISA_C03_H9_10_VAL_USUAL     0
+#define SGX2_ISA_C03_H11_VAL_USUAL       0
+#define SGX2_ISA_C03_H12_13_VAL_USUAL    0
+#define SGX2_ISA_C03_H15_VAL_USUAL       1
+#define SGX2_ISA_C03_H16_VAL_USUAL       1
+#define SGX2_ISA_C03_H17_19_VAL_USUAL    0
+#define SGX2_ISA_C03_H23_VAL_USUAL       1
+#define SGX2_ISA_C03_H24_26_VAL_USUAL    0
+
+/* class 0x08: the pack 001d8002 40800c3d and the move 0f998002 40c00dbc */
+#define SGX2_ISA_C08_H6_VAL_USUAL        0
+#define SGX2_ISA_C08_H9_11_VAL_USUAL     6
+#define SGX2_ISA_C08_H12_15_VAL_USUAL    0
+#define SGX2_ISA_C08_H16_VAL_USUAL       0
+#define SGX2_ISA_C08_H17_21_VAL_USUAL    0
+#define SGX2_ISA_C08_H23_VAL_USUAL       1
+#define SGX2_ISA_C08_H24_26_VAL_USUAL    0
+#define SGX2_ISA_C08P_L18_VAL_USUAL      1
+#define SGX2_ISA_C08P_H7_8_VAL_USUAL     0
+#define SGX2_ISA_C08V_L18_VAL_USUAL      0
+#define SGX2_ISA_C08V_H7_8_VAL_USUAL     3
+
 struct sgx2_isa_unnamed_field {
-   const char *field; /* sgx2.xml's field: C<class>_<bits> */
+   const char *field; /* sgx2.xml's field: C<class>[<form>]_<bits> */
    const char *text;  /* the text's name: the bits, h9_11 */
    uint16_t usual;
+   /* the one form that has it (SGX2_ISA_OPC_NONE: every form of the class) */
+   enum sgx2_isa_opc opc;
 };
 
 extern const struct sgx2_isa_unnamed_field
@@ -241,6 +334,9 @@ struct sgx2_isa_src {
    bool abs;       /* fma */
    uint8_t lane;   /* enum sgx2_isa_lane: pair operands */
    uint32_t num;   /* register, constant, immediate, or IX offset */
+   /* the text's suffix when it isn't a lane (.xyzw): the assembler's, for
+    * the forms that read it into sel[], border or wmask */
+   char sfx[SGX2_ISA_FDP_LANES + 1];
 };
 
 struct sgx2_isa_instr {
@@ -286,8 +382,15 @@ struct sgx2_isa_instr {
    uint8_t f2_15, f1, f2, t2, hi, cin3, ci;
 
    /* float classes */
-   uint8_t wmask; /* SGX2_ISA_WMASK_LANE0_FLAG | ..._LANE1_FLAG */
+   /* SGX2_ISA_WMASK_LANE0_FLAG | ..._LANE1_FLAG; class 0x08: bit k
+    * writes lane k */
+   uint8_t wmask;
    bool h13;      /* fma: moves a product source's lane 1 */
+   uint8_t width;  /* class 0x03's h20-22: SGX2_ISA_FDP_WIDTH_VAL_* */
+   /* class 0x03: A's lane select per product (SGX2_ISA_FDP_SEL_VAL_*);
+    * class 0x08: the input lane per output lane, x y z w = 0-3 */
+   uint8_t sel[SGX2_ISA_FDP_LANES];
+   uint8_t border; /* class 0x03: B's order, l18-21 */
    /* the unnamed fields, each as its value XOR its usual value, so a
     * zeroed struct holds the usual word */
    uint16_t unnamed[SGX2_ISA_UNNAMED_COUNT];

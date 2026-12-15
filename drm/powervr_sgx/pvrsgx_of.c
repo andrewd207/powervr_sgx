@@ -144,15 +144,34 @@ void pvrsgx_of_power_off(struct pvrsgx_device *sdev)
 static const char * const sun6i_gpu_clks[] = { "hyd", "core", "sys", "mem" };
 
 /*
- * The DRAM controller's per-master words on the A31 (its COM block, past the
- * controller proper): the arbitration settings of the masters that share the
- * DRAM, as the boot loader leaves them. Mainline u-boot writes one set; the
- * stock boot leaves another in 8 of the words (sgx544-a31.md rounds 41 and
- * 42). With the u-boot set, the display engine's fetch breaks up while the
- * GPU renders full-screen, and the panel shows a distorted copy of the frame
- * once per render; with the stock set it does not. The fields are not
- * documented: the words are written whole, as the stock boot leaves them, and
- * put back when the driver unbinds.
+ * The A31's DRAM masters' words, and why the GPU driver writes them.
+ *
+ * What: 8 words in the DRAM controller's COM block (0x01c62000, past the
+ * controller proper) that set how the controller arbitrates between the
+ * masters that share the DRAM: the CPU, the display engine, the GPU and the
+ * rest. Their fields aren't documented, nor which master each word is.
+ *
+ * Why: mainline u-boot fills them with fixed values copied long ago from a
+ * boot loader. With those, a full-screen GPU render starves the display
+ * engine's fetch, and the panel shows a distorted copy of the frame (a ghost
+ * frame) once per render, though scanout memory stays correct. The stock boot
+ * leaves other values in these 8 words, and with them the ghost does not
+ * appear.
+ *
+ * Evidence (docs/porting/cores/sgx544-a31.md rounds 41 and 42): round 41 read
+ * the stock boot's values while the stock stack ran the same still cube
+ * without a ghost. Round 42 filmed runs with each word, pair and group set on
+ * its own. None of them reliably stops the ghost; only the full set of 8
+ * does.
+ *
+ * Why here and not in the boot loader: only GPU traffic causes the
+ * starvation, so the words are needed only while the GPU driver is bound.
+ * They are written at probe and the boot loader's are put back at unbind
+ * (devm action). The boot command line names it,
+ * powervr_sgx.sun6i_dram_masters=1 (scripts/build-recovery-img.sh in the
+ * board repo), and =0 leaves the boot loader's values. The default is on, so
+ * a missing parameter is still safe. modprobe takes the parameter from the
+ * command line; a bare insmod doesn't, and keeps the default.
  */
 #define SUN6I_DRAMCOM_BASE			0x01c62000
 #define SUN6I_DRAMCOM_SIZE_BYTES		0x90
@@ -197,7 +216,7 @@ static const struct {
 
 static unsigned int sun6i_dram_masters = 1;
 module_param(sun6i_dram_masters, uint, 0444);
-MODULE_PARM_DESC(sun6i_dram_masters, "A31: set the DRAM masters' words the stock boot uses, while bound (default 1; 0: leave the boot loader's)");
+MODULE_PARM_DESC(sun6i_dram_masters, "A31: while bound, set the DRAM masters' words that keep GPU traffic from starving the display (default 1; 0: leave the boot loader's)");
 
 struct sun6i_dramcom {
 	void __iomem *base;
@@ -276,6 +295,7 @@ static int pvrsgx_of_bringup_sun6i(struct platform_device *pdev,
 	sdev->soc.settle_us = SUN6I_GPU_POWER_UP_US;
 	platform_set_drvdata(pdev, sdev);
 
+	/* the DRAM masters' words: see the comment above SUN6I_DRAMCOM_BASE */
 	err = sun6i_dramcom_set(dev);
 	if (err)
 		return dev_err_probe(dev, err, "setting the DRAM masters' words\n");

@@ -153,6 +153,13 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
       ctx->warned_prim = true;
       return;
    }
+   /* the vertex program, made for this draw's viewport (the TA takes window
+    * coordinates: sgx_usse2_specialize) */
+   if (!sgx_usse2_specialize(ctx, ctx->vs)) {
+      SGX_DBG(DRAW, "SGX544: the vertex program could not be made for the viewport: not "
+                    "drawn\n");
+      return;
+   }
    for (unsigned i = 0; i < num_draws; i++)
       draw_one(ctx, info, &draws[i]);
 }

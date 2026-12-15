@@ -161,6 +161,15 @@ struct sgx_compile_options {
    } xfb[SGX_MAX_XFB_COMPONENTS];
    uint16_t xfb_stride[SGX_MAX_XFB_BUFFERS]; /* dwords per vertex */
    unsigned xfb_slot_pa, xfb_k;
+   /* a USSE2 vertex program: the viewport transform (sgx_nir.c
+    * lower_viewport). The TA of this core takes the position as window
+    * coordinates, so the program maps gl_Position through the viewport
+    * itself, as gallium states it: window = clip / w * scale + translate.
+    * Off: the position goes out as the shader wrote it */
+   struct sgx_usse2_viewport {
+      bool enable;
+      float scale[3], translate[3];
+   } viewport;
 };
 
 /* nir_tex_instr.backend_flags: a texelFetch lowered to txl (the driver's

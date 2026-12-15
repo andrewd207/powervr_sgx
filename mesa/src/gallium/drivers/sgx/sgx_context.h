@@ -178,6 +178,12 @@ struct draw_context;
 struct draw_vertex_shader;
 struct ht_stage;
 
+/* What a USSE2 program is compiled for (sgx_compile_options viewport): set
+ * around compile_shader() by sgx_usse2_specialize() */
+struct sgx_usse2_spec {
+   struct sgx_usse2_viewport viewport;
+};
+
 struct sgx_pipe_shader {
    struct nir_shader *nir;
    /* a host-tiled core's vertex shader (sgx_draw530.c): st's NIR, kept for
@@ -264,6 +270,12 @@ struct sgx_pipe_shader {
     * varyings differ from its own (sgx_vs_for) */
    struct sgx_pipe_shader *variants_vs[16];
    unsigned next_variant_vs;
+   /* USSE2 (sgx_usse2_specialize): the values the program was made for; key is
+    * the viewport (vertex) as it was */
+   struct {
+      uint32_t *key;
+      unsigned n_key;
+   } spec;
    /* vertex: the input formats it unpacks (sgx_compile_options.vtx_fmt; all
     * 0, f32 x 4, unless SGX_DEBUG=zerocopy picked a variant) */
    uint8_t vtx_fmt[16];
@@ -434,6 +446,8 @@ struct sgx_context {
 
    struct sgxws_ctx *hw;
    struct sgxws_prog vs_xy, vs_xyz, fs_uniform;
+   /* USSE2: what compile_shader() makes the program for (sgx_usse2_specialize) */
+   struct sgx_usse2_spec usse2_spec;
    struct sgxws_rt *rts[SGX_MAX_RTS];
    uint32_t rt_va[SGX_MAX_RTS]; /* the target each was made for */
    uint32_t rt_w[SGX_MAX_RTS], rt_h[SGX_MAX_RTS]; /* and its size */

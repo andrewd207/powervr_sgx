@@ -4903,6 +4903,9 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * forms and one phase */
    if (screen->core->usse == SGX_USSE2) {
       opts.usse2 = true;
+      /* the draw's viewport (usse2_spec) */
+      if (vertex)
+         opts.viewport = ctx->usse2_spec.viewport;
       opts.f16 = opts.fs_mediump = false;
       opts.f16_samples = opts.dep_f16_samples = false;
       opts.pds_samples_alone = false;
@@ -5349,6 +5352,47 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    return so->kind == SGX_SHADER_COMPILED;
 }
 
+/* the dwords of a USSE2 program's key: the viewport (vertex) */
+#define SPEC_VIEWPORT_DWORDS 6u
+
+bool
+sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
+{
+   const struct pipe_viewport_state *vp = &ctx->viewport;
+   uint32_t key[SPEC_VIEWPORT_DWORDS];
+   unsigned n_key = 0;
+   struct sgx_usse2_spec spec = {0};
+
+   /* only a vertex program is made for the viewport */
+   if (so->nir->info.stage != MESA_SHADER_VERTEX)
+      return so->kind == SGX_SHADER_COMPILED;
+   spec.viewport.enable = true;
+   for (unsigned k = 0; k < 3; k++) {
+      spec.viewport.scale[k] = vp->scale[k];
+      spec.viewport.translate[k] = vp->translate[k];
+      memcpy(&key[n_key++], &vp->scale[k], sizeof(uint32_t));
+      memcpy(&key[n_key++], &vp->translate[k], sizeof(uint32_t));
+   }
+   if (so->spec.key && so->spec.n_key == n_key &&
+       !memcmp(so->spec.key, key, n_key * sizeof(*key)))
+      return so->kind == SGX_SHADER_COMPILED;
+
+   /* made again, for this viewport */
+   ctx->usse2_spec = spec;
+   bool ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0,
+                            false, false);
+   memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
+   if (!ok)
+      return false;
+   free(so->spec.key);
+   so->spec.key = malloc(n_key * sizeof(*key));
+   if (!so->spec.key)
+      return false;
+   memcpy(so->spec.key, key, n_key * sizeof(*key));
+   so->spec.n_key = n_key;
+   return true;
+}
+
 static void sgx_delete_shader_state(struct pipe_context *pctx, void *hwcso);
 
 static void *
@@ -5518,6 +5562,7 @@ destroy_variant(struct sgx_context *ctx, struct sgx_pipe_shader *v)
    ctx->vs_gen++;
    free_programs(ctx, v);
    free(v->code);
+   free(v->spec.key);
    free(v->code1);
    FREE(v->vary);
    FREE(v);

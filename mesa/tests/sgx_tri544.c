@@ -14,17 +14,21 @@
  * the per-core region arrays. "full" draws (0,0) (2N,0) (0,2N) instead,
  * which covers every pixel and so every macrotile.
  *
- * The SGX544's draws have no viewport transform yet, so the vertex shader
- * passes window pixels through as gl_Position (w 1). z is 0.5, the depth of
- * the hardware's own working draw of this triangle (the blit's j1, vz
- * 0.5); z=<f> sets another (1.0, the far plane, drew 1404 pixels in
- * sgx544-a31.md round 21). w1 takes w from the program, a literal 1.0, as
- * the blit's vertex task does, instead of the attribute. By default the
+ * The vertex shader passes gl_Position through, and the driver's vertex program
+ * maps it to the target with the viewport (glViewport, gallium's scale and
+ * translate), so the triangle's corners go in as clip coordinates: x and y
+ * from the pixel as 2 * px / N - 1 (exact in binary), times w. z=<f> is the
+ * window depth, 0.5 by default, the depth of the hardware's own working draw
+ * of this triangle (the blit's j1, vz 0.5; 1.0, the far plane, drew 1404
+ * pixels in sgx544-a31.md round 21), which comes in as 2 * z - 1 under the
+ * default depth range. w=<f> (default 1) scales every clip coordinate and w
+ * by f: the triangle must not move (the program divides by w). w1 takes w
+ * from the program, a literal 1.0, instead of the attribute. By default the
  * draw is glDrawElements with the indices 1, 0, 2, the order the
  * hardware's own run drew this triangle in (sgx544-a31.md, round 14);
  * "arrays" draws 0, 1, 2 with glDrawArrays instead (the other winding).
  *
- *   sgx_tri544 [size=64|128|256] [full] [arrays] [z=<f>] [w1]
+ *   sgx_tri544 [size=64|128|256] [full] [arrays] [z=<f>] [w=<f>] [w1]
  *
  * Prints the pixels that differ from the clear colour, the ones of the
  * triangle's colour, and their box, then each row whose run differs from
@@ -55,6 +59,11 @@ static const struct {
 #define PROBE_PX       16  /* the pixel printed besides (0,0) */
 #define ROWS_SHOWN_MAX 16
 #define DEFAULT_Z      0.5f
+/* the clip coordinate of window pixel p of a target n wide, the default
+ * viewport inverted (x = (clip + 1) * n / 2), times w; a dyadic number for the
+ * sizes here, so the viewport maps it back exactly */
+#define CLIP_PER_PX_SCALE 2.0f
+#define DEFAULT_W         1.0f
 
 static const char vs_src[] =
    "attribute vec4 a_pos;\n"
@@ -98,6 +107,7 @@ main(int argc, char **argv)
    int arrays = 0, w1 = 0, full = 0, shown = 0;
    unsigned size = SIZE_PX_DEFAULT, far = 0, lo, hi, want;
    float z = DEFAULT_Z;
+   float w = DEFAULT_W;
    EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
    static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
                                   EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
@@ -122,16 +132,21 @@ main(int argc, char **argv)
          full = 1;
       else if (!strncmp(argv[i], "z=", 2))
          z = strtof(argv[i] + 2, NULL);
+      else if (!strncmp(argv[i], "w=", 2))
+         w = strtof(argv[i] + 2, NULL);
       else if (!strncmp(argv[i], "size=", 5))
          size = strtoul(argv[i] + 5, NULL, 10);
       else
          size = 0;
    }
+   /* (a literal w of 1.0 in the program can't be scaled) */
+   if (w1)
+      w = DEFAULT_W;
    for (unsigned k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++)
       if (sizes[k].px == size)
          far = sizes[k].far;
    if (!far) {
-      fprintf(stderr, "usage: sgx_tri544 [size=64|128|256] [full] [arrays] [z=<f>] [w1]\n");
+      fprintf(stderr, "usage: sgx_tri544 [size=64|128|256] [full] [arrays] [z=<f>] [w=<f>] [w1]\n");
       return 2;
    }
    /* the triangle and what it should cover: the fill rule's L (L - 1) / 2
@@ -147,8 +162,13 @@ main(int argc, char **argv)
       verts[1][0] = verts[2][1] = (GLfloat)far;
    }
    x0 = y0 = size;
-   for (unsigned v = 0; v < 3; v++)
-      verts[v][2] = z;
+   /* window pixels and depth to clip coordinates (the viewport maps them back) */
+   for (unsigned v = 0; v < 3; v++) {
+      verts[v][0] = (verts[v][0] * CLIP_PER_PX_SCALE / (float)size - 1.0f) * w;
+      verts[v][1] = (verts[v][1] * CLIP_PER_PX_SCALE / (float)size - 1.0f) * w;
+      verts[v][2] = (z * CLIP_PER_PX_SCALE - 1.0f) * w;
+      verts[v][3] = w;
+   }
 
    if (!eglInitialize(dpy, NULL, NULL) || !eglChooseConfig(dpy, cattr, &cfg, 1, &n) || !n) {
       fprintf(stderr, "sgx_tri544: no EGL config\n");
@@ -204,11 +224,11 @@ main(int argc, char **argv)
          x1 = x > x1 ? x : x1, y1 = y > y1 ? y : y1;
       }
    }
-   printf("sgx_tri544 (%ux%u%s, %s, z %g%s): %u pixels differ from the clear, %u red, "
+   printf("sgx_tri544 (%ux%u%s, %s, z %g, w %g%s): %u pixels differ from the clear, %u red, "
           "box (%u,%u)-(%u,%u); expected %u, box (%u,%u)-(%u,%u); pixel (0,0) %02x%02x%02x%02x, "
           "(%u,%u) %02x%02x%02x%02x; glGetError %#x\n",
           size, size, full ? ", full" : "", arrays ? "glDrawArrays 0 1 2" : "glDrawElements 1 0 2",
-          z, w1 ? ", w 1.0 in the program" : "", differ, red, x0, y0, x1, y1, want, lo, lo, hi,
+          z, w, w1 ? ", w 1.0 in the program" : "", differ, red, x0, y0, x1, y1, want, lo, lo, hi,
           hi, px[0], px[1], px[2], px[3], PROBE_PX, PROBE_PX,
           px[4 * (PROBE_PX * size + PROBE_PX)], px[4 * (PROBE_PX * size + PROBE_PX) + 1],
           px[4 * (PROBE_PX * size + PROBE_PX) + 2], px[4 * (PROBE_PX * size + PROBE_PX) + 3],

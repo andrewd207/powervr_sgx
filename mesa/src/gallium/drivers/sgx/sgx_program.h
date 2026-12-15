@@ -44,4 +44,10 @@ struct sgx_pipe_shader *sgx_fs_for(struct sgx_context *ctx,
  * samples as their atlases (lower_npot_cube_ht); NULL if it can't */
 struct sgx_pipe_shader *sgx_fs_for_ht(struct sgx_context *ctx, struct sgx_pipe_shader *fs);
 
+/* A USSE2 program as the draw needs it: a vertex program is made again when the
+ * viewport it was made for has changed (the SGX544's TA takes window
+ * coordinates, so the program maps the position itself).  false if it cannot
+ * be made */
+bool sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so);
+
 #endif

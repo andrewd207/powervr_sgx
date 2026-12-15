@@ -470,7 +470,6 @@ through Mesa (M3's program), not through a separate hardware check.
 - **Gallium:** `compile_shader` loads USSE2 programs; `sgx_draw544.c` draws triangle lists.
   Render targets are linear on this core.
 - **Stubbed** (each logged):
-  - no viewport transform: `gl_Position` must be window pixels, w 1;
   - no SA load: programs with constants are refused;
   - no varyings or iteration;
   - no background load: a frame starts from its clear, or from colour 0;
@@ -541,6 +540,34 @@ clear.
 - Golden tests cover 64, 128 and 256.
 - sgx_tri544 takes `size=64|128|256` (the blit's triangles: 1326, 6216 and 29161 pixels)
   and `full`, a triangle over the whole target.
+
+**The viewport transform (C 2026-12-15, PC only; not run on the tablet).**
+- **Where:** the vertex program. The TA state block of this core has no viewport group (12
+  words, as the hardware's own draw), and that draw's vertices are window coordinates, so the
+  program maps `gl_Position` itself, after its own work and the polygon offset:
+  `rw = 1 / w`, then x, y and z become `v * (rw * scale) + translate`, with gallium's
+  `pipe_viewport_state` scale and translate. They are immediates (a `frcp`, three `fmul`
+  and three `fma` at most: a literal w of 1.0 folds the divide away).
+- **Pass:** `lower_viewport()` in `sgx_nir.c`, after `nir_lower_io`, switched on by
+  `sgx_compile_options.viewport` (USSE2 vertex programs only). A `gl_Position` stored in
+  parts (a partial write mask) fails the compile with the reason.
+- **Driver:** `sgx_usse2_specialize()` makes the vertex program again whenever the context's
+  viewport changes (a key of the six floats on the shader), from the shader's NIR; the first
+  draw makes it once, the compile at creation having had no viewport. The recorded draws keep
+  the code they were given (the winsys frees code after the frame).
+- **Test:** `sgx_tri544` now gives clip coordinates (`2 * px / N - 1`, z as `2 * z - 1`) and the
+  viewport puts the triangle where it was; `w=<f>` scales clip coordinates and w together and
+  must not move it.
+- **Open (the tablet decides):**
+  1. What o3 holds. Every working draw had w = 1.0 there (both w and 1 / w). The program
+     writes `rw` (`SGX_VP_O3_IS_RHW` in `sgx_nir.c`, the object's perspective word being a
+     reciprocal). It shows only in a perspectively interpolated varying, so a flat colour
+     cannot tell; the first varying draw with w other than 1 can.
+  2. Clipping. Whether the TA clips a triangle that crosses w <= 0 (or past the guard band)
+     is not known; with the divide done in the program such a vertex flips sign. Nothing is
+     clipped in software.
+  3. The hardware's `frcp` rounding: a 1/w that is not exactly 1.0 at w = 1 would move an edge
+     by an ulp. The `w1` variant folds the divide away; the default shader does not.
 
 ### M3. The first clear and flat triangle through Mesa
 

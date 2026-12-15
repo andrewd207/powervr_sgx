@@ -2705,8 +2705,9 @@ static uint32_t ta_draw_vtask(uint32_t *w)
 /*
  * vdoutu=1: the vertex DOUTU as the hardware's working draw has it: selects 0, 0, 3, 3 and
  * bit 4 of the destination field set (0x15). vx2=1: its DOUTD form instead of ADD and OR,
- * the x2 MOVS (b24-27 all set) that adds a third word, src2 row 0xc (DS1 0x32, the index x
- * stride), to the address: src1 row 0, selects 2, 0, 3, 1.
+ * the x2 MOVS (b24-27 all set) that adds a third word, src2 row 0x19 (DS1 0x32, the index x
+ * stride, in 2-dword rows), to the address: src1 row 0, selects 0, 0, 3, 1. It bins and
+ * renders (sgx544-a31.md, "Twelfth round"); the ADD/OR form (vx2=0) still bins nothing.
  */
 #define PDS_DOUTU_DEST_B4_FLAG		BIT(4)
 #define PDS_MOVS_X2_RAW			0x2f000000u
@@ -2716,19 +2717,25 @@ static uint32_t ta_draw_vtask(uint32_t *w)
 #define PDS_MOVS_SEL1_SHIFT		9
 #define PDS_MOVS_SEL2_SHIFT		7
 #define PDS_MOVS_SEL3_SHIFT		5
-#define PDS_ROW_DS1_TMP2_VAL		0xcu	/* the row holding DS1 0x32 */
-#define PDS_X2_SEL0_VAL			2u
+/*
+ * This core's PDS data rows are 2 dwords in each bank: src1 row r names DS0 words 2r and
+ * 2r+1, src2 row r DS1 words 2r and 2r+1 (sgx544-a31.md, "Twelfth round"). The MOVS src2
+ * field is b12-17 and select 0 the one bit b11.
+ */
+#define PDS_DATA_ROW_DWORDS		2u
+#define PDS_ROW_DS1_TMP2_VAL		(PDS_DS1_TMP2 / PDS_DATA_ROW_DWORDS)	/* 0x19 */
+#define PDS_X2_SEL0_VAL			0u	/* one bit: the old 2 spilled into the src2 row */
 #define PDS_X2_SEL2_VAL			3u
 #define PDS_X2_SEL3_VAL			1u
 #define PDS_DOUTU_SEL3_HW_VAL		3u
 
 /*
- * The vertex fetch, per vertex (PDS.md "What the DDK generates", with the SGX544's 4-word data
- * rows): DS0 row 0 = (vertex buffer, DMA control), DS1[0] = the stride; DS0 row 1 = the DOUTU.
+ * The vertex fetch, per vertex (PDS.md "What the DDK generates"; the SGX544's rows are 2
+ * dwords, PDS_DATA_ROW_DWORDS): DS0 row 0 = (vertex buffer, DMA control), DS1[0] = the
+ * stride; DS0 row 1 = the DOUTU.
  * ds1[0x32] = in0 * stride (MUL16), ds0[0x30] = buffer + that (ADD), ds0[0x31] = the control
  * (OR with ds1[1] = 0), DOUTD of row 0x18 in the working DOUTAs' two-word form, DOUTU cc3 of
- * row 1, HALT. The SGX545's one-MOVS form (DOUTD .x2, adding src2's word) is not used: the
- * SGX544's MOVS selects for a third word are unknown.
+ * row 1, HALT; or, with vx2=1, the one-MOVS form (DOUTD .x2, adding src2's word).
  */
 static uint32_t ta_draw_vpds(uint32_t *w, uint32_t vb, uint32_t doutu0)
 {
@@ -2744,7 +2751,8 @@ static uint32_t ta_draw_vpds(uint32_t *w, uint32_t vb, uint32_t doutu0)
 	if (ta_vx2) {
 		w[n++] = PDS_MOVS_X2_RAW | 0 << PDS_MOVS_SRC1_ROW_SHIFT |
 			 PDS_ROW_DS1_TMP2_VAL << PDS_MOVS_SRC2_ROW_SHIFT |
-			 PDS_X2_SEL0_VAL << PDS_MOVS_SEL0_SHIFT | 0 << PDS_MOVS_SEL1_SHIFT |
+			 PDS_X2_SEL0_VAL << PDS_MOVS_SEL0_SHIFT |
+			 0 << PDS_MOVS_SEL1_SHIFT |
 			 PDS_X2_SEL2_VAL << PDS_MOVS_SEL2_SHIFT | PDS_X2_SEL3_VAL << PDS_MOVS_SEL3_SHIFT |
 			 PE_DOUTD;
 	} else {

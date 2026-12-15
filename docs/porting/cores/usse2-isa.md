@@ -64,7 +64,7 @@ they do). Per class (`classes.py`; "decodes" = the SGX545 tables explain every b
 | 0x0a-0x0d | and/or, xor, shl/rol, shr/asr | bitwise; `or d, s, #0` as the compiler's scalar move | 117, 117 | usse1-fit, one difference (below) |
 | 0x10-0x12, 0x18, 0x19 | sop2, sop3, sopwm, dot3/4, fpma | lowp (C10) math | 38, 38 | usse1-fit (below) |
 | 0x14, 0x15, 0x1a | ima16, imae, ima32 | index and address arithmetic | 5, 5; 98, 98; 4, 4 | usse1-fit (below) |
-| 0x1c | smp | dependent texture reads | 20, 20 | unknown (not needed by the microkernel) |
+| 0x1c | smp | dependent texture reads | 20, 20 | usse1-fit (below); register numbers count pairs |
 | 0x1d, 0x1e | ld, st | uniform arrays, temporary arrays, constants in memory | 24, 24; 82, 82 | usse1-fit, one difference (below) |
 | 0x1f | special | nop, br, lapc, limm, wdf, smlsi | 62, 53 | usse1-fit, one difference (below) |
 
@@ -476,14 +476,17 @@ units, a fault for next-instruction relative).
 
 Probes in `lab/flow/probe/`, each run on the copy's pixel task (4096 pixels).
 - **Branch target: confirmed.** A forward `br #2` at index 1, over a `limm o0` at index 2, to the end at index 3. o0 kept its sentinel (0x515) on all 4096 pixels: the target counts 64-bit instructions from the branch itself. No fault.
-- **Predicates: not settled.** The probe is a test `fsub.lt p0` (the compiler's fwhile word, with its operands rewritten), then `limm o0, #0x111` guarded by p0 and `limm o0, #0x222` guarded by !p0.
-  - **Test true** (r0 = 2 < r1 = 3): 0x111 on 4080 of 4096 pixels.
-  - **Test false** (inputs swapped): 0x111 again, on 4024 of 4096 pixels.
-  - **What this suggests:** the limm's predicate field (h9-11) gates the write per pixel, since the two limms never both ran on the same pixel's majority. But p0 did not follow the test's inputs, and it differs from pixel to pixel with identical inputs.
-  - **Readings to tell apart:**
-    - this test word does not write p0 as built, which points to the operand rewrite, h12-15 or the channel field;
-    - or p0 holds whatever an earlier task left there.
-  - Next: dump the per-pixel values, and set p0 from a known state first.
+- **Predicates: confirmed.** These probes use `test.fsub.lt p0` (the compiler's fwhile word, its operands rewritten), then `limm o0, #0x111` guarded by p0 and `limm o0, #0x222` guarded by !p0. The blit's `--probe-dump` counted every value.
+  - **A test writes p0.** Comparing r0 with itself (2 < 2, false) gave 0x222 on all 4096 pixels.
+  - **limm's predicate field gates it per pixel:** h9-11 = 1 is p0, and 5 is !p0.
+  - **p0 isn't cleared between tasks.** With no test, the two limms read leftovers: 0x111 on 3967 pixels, 0x222 on 129. A program must write a predicate before reading it.
+  - **The test's source fields count register pairs: field n is r(2n), at least in bank r.** This is not the SGX545 reading.
+    - **Field 1 = r2:**
+      - r0 = 2, r2 = 3 gave all true;
+      - r0 = 3, r2 = 2 gave all false;
+      - fields 1 and 1 gave all false (3 < 3).
+    - **Field 1 is not r1:** with r1 loaded and the fields different, the result was mixed per pixel and didn't follow the values (`a_pred`, `a_pred_ctl`, `q_b`). It was reading r2, which held leftovers.
+    - **Open:** whether the test also looks at r(2n+1) (a two-lane test, as fma works on pairs), and how the other banks number.
 
 ### 0x00-0x01: the float multiply-add family (oracle, 2026-12-13, revised 2026-12-13, sources swept 2026-12-13)
 
@@ -1943,6 +1946,176 @@ values). Shaders are `m/sw_*.glsl`, `m/swl*.glsl`, `m4/wm_*.glsl`, `m/pq_*.glsl`
 `ma/*.glsl`; `build.sh` compiles one shader into `o/NAME/`, `c.sh` and `aw.sh` annotate a
 program with the UniFlex instruction behind each word (`-d`), and `ufops.txt` is
 `usse2c -l`.
+
+### 0x1c: texture reads (C 2026-12-14)
+
+**Status: spec side, 2026-12-14. Nothing here has run on the GPU.** The class table
+above carried 0x1c as "unknown (not needed by the microkernel)". This section reads it
+from the stock compiler on the PC: when the compiler emits a 0x1c word and when the PDS
+samples instead, which bits carry which field, and whether the SGX545's layout fits.
+The method is the page's own: families that change one property at a time, compiled
+into `usse2/lab/smp/` (shaders `src`, `sam`, `dim`, `lod`, `lmod`, `lframe`, `lframe2`,
+`prec`, `dst`, `loop`, `vlod`, `csz`, `cframe`; outputs `osrc`, `osam`, `odim`, `olod`,
+`olmod`, `oframe`, `oframe2`, `oprec`, `odst`, `oloop`, `ovlod`, `ocsz`, `ocframe`),
+`fieldmap.sh` over same-length frames, and the `-d` dump's UniFlex opcodes as labels:
+the sample op is 0x37 for the plain and dependent 2D read, 0x38 for bias, 0x39 for
+the explicit-lod read — which the vertex stage uses even for a plain texture2D — and
+0x3c for gradients; `usse2c -l`'s own list is decimal, so those are LD, LDB, LDL and
+LDD. All **corpus**; nothing here is hardware.
+
+**When a 0x1c word appears, and when the PDS samples.** A plain `texture2D(s, v.xy)`
+with a varying coordinate emits **no word at all** — the main program is empty and the
+sample appears in the iteration list as an entry with flags 0 (a projected plain read
+gets flags 1), which is the sample kind the varyings section already settled. The
+PDS iterates the varying and samples; the shader never sees it. A **dependent** read —
+the coordinate computed in the shader (a product, a swizzle, any arithmetic), any bias,
+explicit lod or gradients, a read inside a loop, and **every** vertex texture read —
+emits one 0x1c word followed by a `wdf`. A **uniform** coordinate is its own case: the
+main program keeps only the compiler's scalar move of the uniform (`or pa0, sa10, #0`),
+and the smp word sits in the **secondary update program** — the per-draw program, not
+the pixel program — and its fields do not fit the main program's window (below), so
+how the sample is executed there is open. Projective reads carry **no projective
+bit**: the compiler divides the coordinate first (an `rcp` word among the float
+classes) and then emits the same plain 2D smp word, exactly as docs/ISA.md records
+for the SGX545. The `samplerCube` read sets dim (h10-11) to 2 and its coordinate is
+normalised into the internal register i0 (r124) by the movi and dot words before it —
+the same home the SGX545's projective templates use.
+
+**The base word.** `e0000000 e0010484`, the dependent 2D read at highp, is the compiler's
+`smp.2d pa0, pa0, sa0, #0 [drc=0]`: the coordinate is the register pair the preceding
+multiply wrote (pa0, pa1), the result overwrites it in place, the texture state is
+sa0, and with lod 0 the lod source holds the unused pattern. Every bit sits where
+docs/ISA.md's hw 1c table puts it and every operand checks against the shader, so the
+layout column of the class table becomes **usse1-fit**, with the differences below.
+
+**The fields, one family each.** The lod mode is the one field a fieldmap run
+**confirms**: five same-length (5-word) shaders, one per GLSL mode, four distinct
+values, no `warn:`:
+
+    lod: 5 variants, 4 distinct values, class 0x1c
+      l0   varies
+      l2   varies
+      l3   varies
+      l4   varies
+      l5   varies
+      l6   varies
+      l28  varies
+      l29  varies
+      h8   lod[0]
+      h9   lod[1]
+      h16  varies
+      h23  lod[1]
+    fields:
+      lod[0..1] at h8-h9
+      lod[1..1] at h23-h23
+    confounders: l0 l2 l3 l4 l5 l6 l28 l29 h16
+
+`lod[0..1] at h8-h9` is the SGX545's field exactly: 0 none, 1 bias, 2 replace
+(the explicit-lod read), 3 gradients. The l0-l6/l28-l29/h16 confounders are the lod
+source field moving with the mode — bias and lod name their source register, gradients
+name i0 or i1 (r124/r125), and a plain read leaves the unused pattern. h23 follows
+lod[1] in this family: the compiler sets skipinv for the lod and gradient reads and
+clears it for the plain and bias ones, which is the same habit the SGX545 corpus
+shows (tx_dep_if and vtx_lod carry skipinv). **probable** for h23 — a two-value
+correlation, and the position is the SGX545's.
+
+The other fields are **probable**, each from several shaders that agree but none from
+a four-value run:
+
+- **dim, h10-11**: 1 for texture2D and texture2DProj, 2 for textureCube — the SGX545's
+  values (0 1D, 1 2D, 2 3D/cube). The cube word also moves its coordinate to r124.
+  The 2D-against-cube run warns on program length (the cube coordinate needs its
+  normalising words), so the reading comes from the words, not the run.
+- **the coordinate, l14-20 with bank h2 and h18**: the number counts **pairs** of
+  32-bit registers, the fma's convention, not ISA.md's "first register". Four shaders
+  agree: the swizzle `a.zw` of a varying at pa0-pa3 reads pair 1; the attribute q.xy
+  at pa4-pa5 reads pair 2; a computed coordinate reads the multiply's destination
+  pair; and a varying float bias at pa4 reads pair 2 in the lod-source slot. The
+  first reading is ruled out by the swizzle, the attribute and the bias — the
+  swizzle would read register 2, the attribute and the bias register 4 — while the
+  pair reading fits all four; the computed coordinate reads 0 either way and does
+  not discriminate. The bank bits are the SGX545's: pa in the fragment words (h2),
+  r in the loop word (the loop's coordinate and result live in the r bank), and
+  r124 for the internal-register coordinate.
+- **the destination, l21-27 with bank h7**: the base shader's word writes pair 0 in
+  place over the coordinate; two reads in one program write pairs 0 and 1; the loop
+  word writes r pair 2, and some add frames write r pair 0, with h7 clear. h7 is the
+  SGX545's one-bit dst bank (0 r, 1 pa).
+- **the texture state, l7-13 with bank l30-31 and h17**: sa0 in every main-program
+  word, all four samplers included. **The sampler number never reaches the word**:
+  four shaders reading s0, s1, s2 and s3 compile to byte-identical words. On the
+  SGX545 the state operand is a placeholder the patcher fills at finalize time; here
+  the compiler names sa0 and the driver has to put the bound texture's four state
+  words there. Where the unit number lives is not in these words.
+- **the lod source, l0-6 with bank l28-29 and h16**: the unused pattern for lod 0 is
+  the SGX545's exactly (l29 plus h16, decoded as #0). Bias from a uniform names the
+  uniform's pair (sa5 = sa10, which the uniform-coordinate shader's own move confirms
+  is where u lives); bias from a varying names the varying's pair (pa2 = pa4, the
+  third iteration entry); gradients name i0 or i1.
+- **the coordinate format, h3**: mediump sets it (F16, the SGX545's field) and **so
+  does lowp** — a lowp read is byte-identical to a mediump one, and h4 (C10) is never
+  set anywhere. A highp varying mixed with a mediump one keeps the highp word: the
+  expression's precision decides. The run prints `prec[0..0] at h3-h3` with two
+  distinct values, **probable**. A `precision mediump sampler2D` declaration does not
+  compile, so sampler precision cannot be tested.
+- **drc, h0**: 0 in every word, including two dependent reads in one program, where
+  a single `wdf` covers both — no alternation of the counter. ISA.md's alternating
+  drc note is about the SGX545's loads (ix_tmp*), not its smp words, so whether a
+  second in-flight read ever raises drc here is untested.
+- **the mask, h12-15**: open. It is 0 in the plain fragment words and 0xc in the
+  vertex, loop and some add frames — but not every add frame: `t + t` keeps 0 while
+  `texture2DLodEXT(...) + a` and `texture2D(...) + a` set it, and the vertex words
+  set it too. The SGX545's default mask 1 (h12 set) does not hold, and h14 and h15
+  together — which the SGX545 rejects — appear here, so the field's meaning on USSE2
+  is not the SGX545's; no family moved it on its own. It stays raw in the
+  disassembler form.
+- h1, h5, h6 (pcf), h19-22 and the repeat/rcnt bits are never set in any word; they
+  stay raw.
+
+**The destination's use does not reach the word.** Four shaders take the same read and
+use the result as all four components, three, one, or twice: the smp words are
+byte-identical and the difference is in the words after it (an unpack — a masked
+sop2 write, a pair of `or`s, or the add itself). Nothing in the smp word selects the
+result format — as on the SGX545, the texture state does — and the component use is
+a following instruction.
+
+**The uniform-coordinate anomaly.** The secondary-program word of the uniform-coordinate
+shader (`a1414000 e0810684`) decodes positionally — class 0x1c, 2D, and the fields sit
+where the table puts them — but its operands do not fit the main program's window:
+the coordinate reads pair 5 and the destination pair 10 of a program whose PA count
+is 1, the state reads from pa rather than sa, and lod reads 2 (replace) with the
+unused-source pattern for a plain texture2D. Its iteration-list entry is new too —
+flags 12, iterator 11, components 4, format 4, one register — values the varyings
+sweep has never seen. Whether the secondary program numbers its registers in another
+window, or the uniform sample is set up rather than performed, is **open**; one word
+cannot say.
+
+**Sweeps that change nothing, said so.** Three families moved nothing and therefore
+prove nothing about field positions: the sampler sweep (four samplers, identical
+words — the unit number is not in the word, above); the swizzle-varying sweep (a.zw,
+b.zw, c.zw, d.zw — all four give the same word, because the varying each one uses
+shows as iterator 1 in its iteration list and lands at pa0-pa3, so the coordinate
+field stays at pair 1 whichever varying is read); and the coordinate-source frame
+(four different varying pairs multiplied — the coordinate is always the multiply's
+destination, pair 0). Their value is negative: the varying's identity and the
+sampler's number do not reach the word.
+
+**The probe, prepared, not run** (`usse2/lab/smp/probe/smp_probe.txt`): the base word
+as the `--copy` round's pixel task, with the coordinate at the texture's centre and
+the texel read back through o0. It needs the harness to put the bound texture's four
+state words in sa0-sa3 first — the compiler's word only names sa0, and on the real
+path the driver's finalizer fills it — which the file's comments spell out. On the
+SGX545 hardware the same kind of read on an RGBA8888 texel returned one register in
+BGRA order, so a texel back from o0 would confirm the in-place write, the pair
+numbering and the state operand together.
+
+The disassembler carries one `smp` form in `tools/usse2/dis-qwen/usse2.def` (the
+confirmed lod field, the probable fields above, the mask raw) with the fifteen real
+words in `tests/known.txt` as indices 100-10e. Manifests (`usse2/lab/smp/`):
+`man_lod4.mf` (the confirmed run), `man_lod.mf`, `man_dim.mf`, `man_prec.mf`,
+`man_coord.mf` (the four-variant run that prints no field) and `man_dst.mf`; the
+dim, dst and coord runs warn on program length by design and are reading aids, not
+evidence.
 
 ## Newer compilers (1.17)
 

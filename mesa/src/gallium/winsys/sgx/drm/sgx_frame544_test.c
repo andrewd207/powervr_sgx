@@ -282,7 +282,7 @@ static const struct sgx544_code_heap t_vcode = {
  * three state updates (index 2-4), the terminate, the two ends. Words 0, 3,
  * 6, 8, 10, 12, 14 and 16 are addresses. */
 static const uint32_t gold_ta_stream[SGX544_TA_STREAM_WORDS(1)] = {
-   0x00000000, 0x0a022203, 0x81c00003, 0x00000000, 0x70000000, 0x003fffff,
+   0x00000000, 0x0a022205, 0x81c00003, 0x00000000, 0x70000000, 0x003fffff,
    0x00000000, 0x05800202, 0x00000000, 0x0800e100, 0x00000000, 0x1a024201,
    0x00000000, 0x1a026201, 0x00000000, 0x1a028201, 0x00000000, 0x1a022201,
    0xc0000000, 0xc0000000,
@@ -328,17 +328,29 @@ static const uint32_t gold_ta_term_task[SGX544_TA_TERM_TASK_WORDS] = {
 static const uint32_t gold_ta_empty_task[SGX544_TA_EMPTY_TASK_WORDS] = {
    0x00000000, 0xfa4c0700, 0x00000000, 0xf8040140,
 };
-/* ta_draw_stask(): the block (sb8-sb11 as above; words 3 and 5 the
- * object's PDS addresses, word 4 the background's 0x0801e000; the region
- * clip for 2 x 2 tiles) */
+/* ta_draw_stask(): the draws' block (round 36): words 3 and 5 the object's
+ * PDS addresses, word 4 the background's 0x0801e000; the 64 x 64
+ * viewport (32, 32, 32, 32, 0.5, 0.5), the zero word, the colour output
+ * select, the W clamp, the MTE word, the TSP words */
 static const uint32_t gold_ta_block[SGX544_TA_BLOCK_WORDS] = {
+   0x0000df43, 0x01d00200, 0x0000f000, 0x00000000, 0x0801e000, 0x00000000,
+   0x42000000, 0x42000000, 0x42000000, 0x42000000, 0x3f000000, 0x3f000000,
+   0x00000000, 0x08001800, 0x3727c5ac, 0x00088000, 0x00000000, 0x00000000,
+};
+static const uint64_t skip_ta_block[1] = {0x28};
+/* the 64 x 64 target's viewport group: x offset, x scale, y offset, y
+ * scale, z offset, z scale */
+static const float t_viewport[SGX544_TA_BLOCK_VIEWPORT_WORDS] = {32, 32, 32, 32, 0.5f, 0.5f};
+/* the state task of a 12-word block (the blit's, sb8-sb11; the region clip
+ * for 2 x 2 tiles) */
+#define T_BLOCK12_WORDS 12u
+static const uint32_t t_block12[T_BLOCK12_WORDS] = {
    0x0000d4c3, 0x01d00200, 0x0000f000, 0x00000000, 0x0801e000, 0x00000000,
    0x80000001, 0x00000001, 0x08001800, 0x00010000, 0x00000000, 0x00000000,
 };
-static const uint64_t skip_ta_block[1] = {0x28};
 /* and its task: phas.i, limm o0-o11 (sgxtex_usse2_limm | the o bank), the
  * state emit; words 8-9 and 12-13 the limms of the addresses */
-static const uint32_t gold_ta_state_task[SGX544_TA_STATE_TASK_WORDS] = {
+static const uint32_t gold_ta_state_task[2u * (1u + T_BLOCK12_WORDS + 1u)] = {
    0x00000000, 0xfa440700, 0x0000d4c3, 0xfc200001, 0x00300200, 0xfc2000e1,
    0x0040f000, 0xfc200001, 0x00000000, 0x00000000, 0x0081e000, 0xfc202001,
    0x00000000, 0x00000000, 0x00c00001, 0xfc220001, 0x00e00001, 0xfc200001,
@@ -359,6 +371,16 @@ static const uint32_t gold_ta_vtask[] = {
 #define T_VTASK_BODY_INSTRS 8u
 /* its moves and limm of the position, o0-o3 */
 #define T_VTASK_POS_INSTRS 4u
+
+/* a float's bits */
+static uint32_t
+f32_bits_t(float v)
+{
+   uint32_t u;
+
+   memcpy(&u, &v, sizeof(u));
+   return u;
+}
 
 /* ---- the blit's address formulas ---- */
 
@@ -449,7 +471,7 @@ test_iterated(void)
       check("pctl, past the window", sgx544_pctl_iterated(12, 8, 2, &pctl), 0);
    }
    /* the state block's output select, the colour form: b11 */
-   sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0}, 2, 2, base);
+   sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0}, t_viewport, 0, base);
    compare("output select, colour", &base[SGX544_TA_BLOCK_OUTSEL_WORD], 1,
            &(uint32_t){0x08001800}, 1, NULL);
    compare("output select, set 0", &(uint32_t){SGX544_TA_BLOCK_OUTSEL_RAW_POS_SET0}, 1,
@@ -733,7 +755,7 @@ test_ta(void)
    n = sgx544_ta_empty_task(w);
    compare("TA empty task", w, n, gold_ta_empty_task, ARRAY_LEN(gold_ta_empty_task), NULL);
 
-   sgx544_ta_block(obj_pds, 2, 2, w);
+   sgx544_ta_block(obj_pds, t_viewport, SGX544_TA_BLOCK_MTE_CULL_VAL_NONE, w);
    compare("TA state block", w, SGX544_TA_BLOCK_WORDS, gold_ta_block, ARRAY_LEN(gold_ta_block),
            skip_ta_block);
    check("TA state block word 3 (bg[0])", w[3], T_PDS_SEC >> 4);
@@ -741,8 +763,9 @@ test_ta(void)
    {
       uint32_t blk[SGX544_TA_BLOCK_WORDS];
 
-      memcpy(blk, w, sizeof(blk));
-      n = sgx544_ta_state_task(blk, SGX544_TA_BLOCK_WORDS, w);
+      memcpy(blk, t_block12, sizeof(t_block12));
+      blk[3] = w[3], blk[5] = w[5];
+      n = sgx544_ta_state_task(blk, T_BLOCK12_WORDS, w);
       compare("TA state task", w, n, gold_ta_state_task, ARRAY_LEN(gold_ta_state_task),
               skip_ta_state_task);
       blit_limm_o(3, blk[3], limm);
@@ -900,7 +923,7 @@ test_ta(void)
       check("3 draws: stream words", f.n_vdm, 3 * head + SGX544_TA_TERM_FRAME_WORDS + 1);
       for (unsigned i = 0; i < f.n_draws; i++) {
          check("3 draws: state entry", f.vdm[head * i], 4u << 28 | (T_TA_SP + 0x80 * i) >> 4);
-         check("3 draws: state entry info", f.vdm[head * i + 1], i == 1 ? 0x0a022201 : 0x0a022203);
+         check("3 draws: state entry info", f.vdm[head * i + 1], i == 1 ? 0x0a022201 : 0x0a022205);
          check("3 draws: draw", f.vdm[head * i + 2], 0x81c00003);
          check("3 draws: vertex program", f.vdm[head * i + 6] & 0x0fffffffu,
                (T_TA_VP + 0x100 * i) >> 4);
@@ -923,8 +946,8 @@ test_ta(void)
       uint32_t s[SGX544_TA_SHORT_BLOCK_WORDS];
       const uint32_t want[SGX544_TA_SHORT_BLOCK_WORDS] = {0x40, 0x11, 0x0801e000, 0x13};
 
-      sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0x11, 0x0801e000, 0x13}, 2, 2, a);
-      sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0x21, 0x1001e000, 0x23}, 2, 2, b);
+      sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0x11, 0x0801e000, 0x13}, t_viewport, 0, a);
+      sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0x21, 0x1001e000, 0x23}, t_viewport, 0, b);
       sgx544_ta_short_block(a, s);
       compare("short block", s, SGX544_TA_SHORT_BLOCK_WORDS, want, ARRAY_LEN(want), NULL);
       check("same state, other programs", sgx544_ta_block_same_state(a, b), 1);
@@ -1028,11 +1051,20 @@ test_sizes(void)
          streams += !(f.rgn[SGX544_RGN_ENTRY_WORDS * i] & SGX544_RGN_W0_OUTSIDE_FLAG);
       check(AT("3D-only: entries with a stream"), streams, t->tiles * t->tiles);
 
-      /* the TA block's clip: the last tile column and row */
-      sgx544_ta_block(obj_pds, t->tiles, t->tiles, w);
-      check(AT("TA block clip x"), w[SGX544_TA_BLOCK_CLIP_X_WORD],
-            SGX544_TA_BLOCK_CLIP_ON_FLAG | (t->tiles - 1));
-      check(AT("TA block clip y"), w[SGX544_TA_BLOCK_CLIP_Y_WORD], t->tiles - 1);
+      /* the TA block's viewport group and cull */
+      {
+         const float scale[3] = {t->px / 2.0f, t->px / 2.0f, 0.5f};
+         const float translate[3] = {t->px / 2.0f, t->px / 2.0f, 0.5f};
+         float vp[SGX544_TA_BLOCK_VIEWPORT_WORDS];
+
+         sgx544_ta_viewport(scale, translate, vp);
+         sgx544_ta_block(obj_pds, vp, SGX544_TA_BLOCK_MTE_CULL_VAL_CCW, w);
+         check(AT("TA block x offset"), w[SGX544_TA_BLOCK_VIEWPORT_WORD], f32_bits_t(t->px / 2.0f));
+         check(AT("TA block y scale"), w[SGX544_TA_BLOCK_VIEWPORT_WORD + 3],
+               f32_bits_t(t->px / 2.0f));
+         check(AT("TA block z offset"), w[SGX544_TA_BLOCK_VIEWPORT_WORD + 4], 0x3f000000);
+         check(AT("TA block MTE, cull CCW"), w[SGX544_TA_BLOCK_MTE_WORD], 0x00088002);
+      }
 #undef AT
    }
    /* past the largest target: refused */

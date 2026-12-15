@@ -62,7 +62,7 @@
  *
  * A vertex task's window holds its attribute dwords and its temporaries
  * (the VDM draw's IN field, sgx544-a31.md rounds 30 and 33), at most
- * S2_VERTEX_WINDOW_MAX_REGS (round 36). The winsys checks the exact sum
+ * S2_VERTEX_WINDOW_MAX_REGS (sgx544-a31.md round 37). The winsys checks the exact sum
  * per draw; here a program is refused only if its temporaries leave no
  * room for one vec4 attribute.
  */

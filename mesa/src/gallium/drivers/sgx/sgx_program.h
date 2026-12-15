@@ -45,10 +45,9 @@ struct sgx_pipe_shader *sgx_fs_for(struct sgx_context *ctx,
 struct sgx_pipe_shader *sgx_fs_for_ht(struct sgx_context *ctx, struct sgx_pipe_shader *fs);
 
 /* A USSE2 program as the draw needs it: made again when the values it was made
- * for have changed: the viewport, for a vertex program (the SGX544's TA takes
- * window coordinates, so the program maps the position itself), and the
- * constant buffer dwords it reads (per-value immediates stand in for the SA
- * load the draws do not have yet).  false if it cannot be made */
+ * for have changed: the constant buffer dwords it reads (per-value immediates
+ * stand in for the SA load the draws do not have yet).  false if it cannot be
+ * made */
 bool sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so);
 
 #endif

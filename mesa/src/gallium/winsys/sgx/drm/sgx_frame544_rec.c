@@ -65,8 +65,11 @@ struct s544_draw {
    unsigned n_sets;
    uint32_t idx_va;
    unsigned n_idx;
-   /* the draw's ISP A word: its depth test */
+   /* the draw's TA state: the ISP A word (its depth test), the cull, the
+    * viewport group */
    uint32_t ispa;
+   unsigned cull; /* SGX544_TA_BLOCK_MTE_CULL_VAL_* */
+   float viewport[SGX544_TA_BLOCK_VIEWPORT_WORDS];
 };
 
 struct sgxws_544 {
@@ -80,7 +83,7 @@ struct sgxws_544 {
    bool depth_write;
    unsigned n_draws;
    struct s544_draw draws[SGX544_TA_DRAWS_MAX];
-   bool told_dropped, told_target, told_cull;
+   bool told_dropped, told_target;
    struct sgx544_frame f; /* the flush's */
 };
 
@@ -219,6 +222,27 @@ sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code, unsig
    return va;
 }
 
+/* half the default depth range [0, 1]: z's scale and offset */
+#define DEPTH_RANGE_HALF 0.5f
+
+/*
+ * The MTE cull field of a draw (sgx544-a31.md rounds 36 and 38): the
+ * winding to drop as the target's memory has it, y down the rows.
+ * Gallium's front_ccw counts the winding the same way, after the viewport
+ * and with y down, so the state tracker has already folded the target's y
+ * direction in (a GL CCW front is front_ccw false on a texture, y scale
+ * positive, and true on a window, y scale negative).
+ */
+static unsigned
+mte_cull(const struct sgxws_state *st)
+{
+   if (st->cull == SGXWS_BACK)
+      return st->front_ccw ? SGX544_TA_BLOCK_MTE_CULL_VAL_CW : SGX544_TA_BLOCK_MTE_CULL_VAL_CCW;
+   if (st->cull == SGXWS_FRONT)
+      return st->front_ccw ? SGX544_TA_BLOCK_MTE_CULL_VAL_CCW : SGX544_TA_BLOCK_MTE_CULL_VAL_CW;
+   return SGX544_TA_BLOCK_MTE_CULL_VAL_NONE;
+}
+
 int
 sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
 {
@@ -259,20 +283,21 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       .stride = vs->attr_dwords * 4, .attrs = attrs, .n_idx = n_idx,
       .vs_out = vs->out_dwords, .n_iters = fs->n_iter544,
    };
-   /* the depth test; a draw with no state, none */
+   /* the depth test, the cull and the viewport; a draw with no state has
+    * none and the target's whole viewport */
    r->ispa = sgx544_ispa(SGX544_ISPA_DCMP_VAL_ALWAYS, false);
    if (d->state) {
       const struct sgxws_state *st = d->state;
 
-      /* LOUD STUB: the MTE word's b0-1, the cull field elsewhere, cull nothing
-       * on this core (sgx544-a31.md round 35) */
-      if (st->cull && !s->told_cull) {
-         mesa_loge("sgx: SGX544: STUB: face culling is not applied (no cull field "
-                   "known on this core): both faces are drawn");
-         s->told_cull = true;
-      }
       if (st->depth_func)
          r->ispa = sgx544_ispa(st->depth_func - SGXWS_NEVER, st->depth_write);
+      r->cull = mte_cull(st);
+      sgx544_ta_viewport(st->vp_scale, st->vp_translate, r->viewport);
+   } else {
+      const float scale[3] = {c->rt->w / 2.0f, c->rt->h / 2.0f, DEPTH_RANGE_HALF};
+      const float translate[3] = {c->rt->w / 2.0f, c->rt->h / 2.0f, DEPTH_RANGE_HALF};
+
+      sgx544_ta_viewport(scale, translate, r->viewport);
    }
    if (fs->n_iter544 > SGXWS_544_ITERS_MAX) {
       mesa_loge("sgx: SGX544: a fragment program of %u iterations: not drawn", fs->n_iter544);
@@ -471,7 +496,7 @@ sgxws_544_build(struct sgxws_ctx *c)
          return -E2BIG;
       }
       pds[SGX544_OBJ_PRIMARY_WORD] = sgx544_pds_primary_word(pri_va);
-      sgx544_ta_block(pds, tl.tiles_x, tl.tiles_y, block);
+      sgx544_ta_block(pds, r->viewport, r->cull, block);
       block[SGX544_TA_BLOCK_ISPA_WORD] = r->ispa;
       if (r->n_iters) {
          /* the vertex program's sets go through as they are, sized by

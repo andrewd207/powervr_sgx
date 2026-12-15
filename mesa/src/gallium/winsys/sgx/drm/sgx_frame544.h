@@ -211,9 +211,14 @@ unsigned sgx544_primary_iterated(uint32_t task_w0, const struct sgx544_iter *it,
 /* a vertex-side DOUTU word 0 (h: the vertex USSE heap) */
 uint32_t sgx544_vtx_doutu_w0(const struct sgx544_code_heap *h, uint32_t use_va, unsigned temps);
 /* the TA state block of a draw whose object runs the pixel PDS words pds,
- * for tiles_x x tiles_y tiles */
-void sgx544_ta_block(const uint32_t pds[SGX544_OBJ_PDS_WORDS], unsigned tiles_x,
-                     unsigned tiles_y, uint32_t out[SGX544_TA_BLOCK_WORDS]);
+ * through viewport (sgx544_ta_viewport), dropping the cull winding
+ * (SGX544_TA_BLOCK_MTE_CULL_VAL_*) */
+void sgx544_ta_block(const uint32_t pds[SGX544_OBJ_PDS_WORDS],
+                     const float viewport[SGX544_TA_BLOCK_VIEWPORT_WORDS], unsigned cull,
+                     uint32_t out[SGX544_TA_BLOCK_WORDS]);
+/* the viewport group from gallium's scale and translate (x, y, z) */
+void sgx544_ta_viewport(const float scale[3], const float translate[3],
+                        float out[SGX544_TA_BLOCK_VIEWPORT_WORDS]);
 /* The state block's set sizes word (SGX544_TA_BLOCK_TSP_WORD) for n sets of
  * comps[k] components; false for a size with no code */
 bool sgx544_ta_sets(const uint8_t *comps, unsigned n, uint32_t *tsp);

@@ -451,12 +451,13 @@
 /*
  * A state or terminate entry's second word: the program's data in 2-dword
  * rows (b26-31), the TA state buffer's index (b13-15), and the state
- * block's size in 4-dword units (b0-1).
+ * block's size in 4-dword units (b0 on: 1 for 4 words, 3 for 12 and 5 for 18,
+ * sgx544-a31.md round 34; its width is inferred).
  */
 #define SGX544_VDM_STATE_ROWS_MASK         GENMASK(31, 26)
 #define SGX544_VDM_STATE_ROW_DWORDS        2u
 #define SGX544_VDM_STATE_INDEX_MASK        GENMASK(15, 13)
-#define SGX544_VDM_STATE_SIZE_MASK         GENMASK(1, 0)
+#define SGX544_VDM_STATE_SIZE_MASK         GENMASK(3, 0)
 #define SGX544_VDM_STATE_SIZE_UNIT_DWORDS  4u
 /* b9, b17 and b25 of every working entry that updates the TA's state. Not
  * understood. */
@@ -488,7 +489,7 @@
  * output field.
  */
 /* The window above this is refused. 32 ran (kmscube's lit vertex
- * program: 12 attribute dwords + 20 temporaries, sgx544-a31.md round 36); the
+ * program: 12 attribute dwords + 20 temporaries, sgx544-a31.md round 37); the
  * pixel task's window of 32 is known to time out. */
 #define SGX544_VDM_DRAW_WINDOW_REGS_MAX    32u
 
@@ -525,15 +526,17 @@
 /* ---- the TA stage: the state block a draw's state task emits ---------- */
 
 /*
- * Twelve words in the SGX545 clear's layout (STATE.md section 3): the
- * header, ISP words A and B, the object's three PDS words (secondary, pixel
- * control, primary), the region clip (the last tile column with the clip's
- * on flag, then the last row), the output select, the MTE control and two
- * TSP words.
+ * Eighteen words, the groups in the header's bit order (STATE.md section
+ * 3; sgx544-a31.md round 36, the draws' block, header 0xdf43): the header,
+ * ISP words A and B, the object's three PDS words (secondary, pixel control,
+ * primary), the viewport (six f32: x offset, x scale, y offset, y scale,
+ * z offset, z scale), one zero word, the output select, the W clamp, the
+ * MTE control and two TSP words. The vertex program hands the TA clip
+ * coordinates; the TA divides by w and applies the viewport.
  */
-#define SGX544_TA_BLOCK_WORDS              12u
+#define SGX544_TA_BLOCK_WORDS              18u
 #define SGX544_TA_BLOCK_HDR_WORD           0u
-#define SGX544_TA_BLOCK_RAW_HDR            0x0000d4c3u /* the SGX545 clear's */
+#define SGX544_TA_BLOCK_RAW_HDR            0x0000df43u
 /*
  * The header names the groups that follow (STATE.md section 3): b6 the PDS
  * group alone is the short block a later draw of a frame sends when only its
@@ -546,12 +549,10 @@
 #define SGX544_TA_BLOCK_ISPA_WORD          1u
 #define SGX544_TA_BLOCK_ISPB_WORD          2u
 #define SGX544_TA_BLOCK_PDS_WORD           3u  /* the object's PDS words, 3 */
-#define SGX544_TA_BLOCK_CLIP_X_WORD        6u
-#define SGX544_TA_BLOCK_CLIP_Y_WORD        7u
-#define SGX544_TA_BLOCK_CLIP_ON_SHIFT      31
-#define SGX544_TA_BLOCK_CLIP_ON_FLAG       BIT(SGX544_TA_BLOCK_CLIP_ON_SHIFT)
-#define SGX544_TA_BLOCK_CLIP_LAST_MASK     GENMASK(15, 0) /* width inferred */
-#define SGX544_TA_BLOCK_OUTSEL_WORD        8u
+#define SGX544_TA_BLOCK_VIEWPORT_WORD      6u  /* six words */
+#define SGX544_TA_BLOCK_VIEWPORT_WORDS     6u
+#define SGX544_TA_BLOCK_ZERO_WORD          12u /* 0 in every draw seen */
+#define SGX544_TA_BLOCK_OUTSEL_WORD        13u
 /* The working output select: o0-o3 the position, b11 o4-o7 packed into one
  * colour dword (the object's format 0x42). Copied, not understood. */
 #define SGX544_TA_BLOCK_OUTSEL_RAW_POS_COLOUR 0x08001800u
@@ -569,7 +570,7 @@
  * task writes every one */
 #define SGX544_TA_VERTEX_OUT_REGS          8u
 /*
- * Word 10: each coordinate set's size, 3 bits a set from set 0 at b0. The
+ * Word 16: each coordinate set's size, 3 bits a set from set 0 at b0. The
  * TA writes the object's sets word from it (2 bits a set), and a DOUTI
  * iterating more components than the set has reads 0 for z and 1 for w.
  * Run on set 0 (sgx544-a31.md round 33): 3 three components (sets word 1),
@@ -577,15 +578,30 @@
  * components are 1 (round 34: vec2 1, vec4 + vec2 0xf; round 33's 4 and 6
  * also gave two, sets word 0).
  */
-#define SGX544_TA_BLOCK_TSP_WORD           10u
+#define SGX544_TA_BLOCK_TSP_WORD           16u
 #define SGX544_TA_BLOCK_TSP_SET_BITS       3u
 #define SGX544_TA_BLOCK_TSP_SET_MASK       GENMASK(2, 0)
 #define SGX544_TA_BLOCK_TSP_VAL_2          1u
 #define SGX544_TA_BLOCK_TSP_VAL_3          3u
 #define SGX544_TA_BLOCK_TSP_VAL_4          7u
-#define SGX544_TA_BLOCK_MTE_WORD           9u
-#define SGX544_TA_BLOCK_MTE_RAW            0x00010000u /* the working draw's */
-/* No viewport group: the position reaches the TA in pixels, w 1. */
+/* the W clamp: w below it is taken as it (about 1e-5, every draw's) */
+#define SGX544_TA_BLOCK_WCLAMP_WORD        14u
+#define SGX544_TA_BLOCK_WCLAMP_RAW         0x3727c5acu
+/*
+ * The MTE control. 0x00088000 is every draw's (round 36). b0-1 the cull:
+ * the winding the TA drops as the target's memory has it (y down the
+ * rows, after the viewport), 1 the clockwise triangles, 2 the
+ * counter-clockwise ones (rounds 36 and 38).
+ * b16, the clear object's mode, passes positions through as window
+ * coordinates and culls nothing; with b16 the viewport group is not used
+ * (rounds 35-36).
+ */
+#define SGX544_TA_BLOCK_MTE_WORD           15u
+#define SGX544_TA_BLOCK_MTE_RAW            0x00088000u
+#define SGX544_TA_BLOCK_MTE_CULL_MASK      GENMASK(1, 0)
+#define SGX544_TA_BLOCK_MTE_CULL_VAL_NONE  0u
+#define SGX544_TA_BLOCK_MTE_CULL_VAL_CW    1u
+#define SGX544_TA_BLOCK_MTE_CULL_VAL_CCW   2u
 
 /* ---- the TA stage: its PDS programs ------------------------------------ */
 

@@ -159,6 +159,24 @@ __psrc0_case(struct encode_state *s, const struct sgx2_isa_src *o)
    }
 }
 
+/* class 0x08's single-register destination: r/o/pa and bank code 3 */
+static inline enum sgx2_isa_case_sdst
+__sdst_case(struct encode_state *s, const struct sgx2_isa_src *o)
+{
+   switch (o->file) {
+   case SGX2_ISA_FILE_R:
+      return SGX2_SDST_R;
+   case SGX2_ISA_FILE_O:
+      return SGX2_SDST_O;
+   case SGX2_ISA_FILE_PA:
+      return SGX2_SDST_PA;
+   case SGX2_ISA_FILE_B3:
+      return SGX2_SDST_B3;
+   default:
+      return SGX2_SDST__NONE;
+   }
+}
+
 /* A pair operand's number field: the pair its first register is in. */
 static inline uint32_t
 sgx2_isa_pair_num(const struct sgx2_isa_src *o)
@@ -215,6 +233,32 @@ const struct sgx2_isa_unnamed_field
       U(C06, H11_22, "h11_22"),
       U(C06, H23, "h23"),
       U(C06, H24_26, "h24_26"),
+      U(C03, L29, "l29"),
+      U(C03, H2_4, "h2_4"),
+      U(C03, H9_10, "h9_10"),
+      U(C03, H11, "h11"),
+      U(C03, H12_13, "h12_13"),
+      U(C03, H15, "h15"),
+      U(C03, H16, "h16"),
+      U(C03, H17_19, "h17_19"),
+      U(C03, H23, "h23"),
+      U(C03, H24_26, "h24_26"),
+      U(C08, H6, "h6"),
+      U(C08, H9_11, "h9_11"),
+      U(C08, H12_15, "h12_15"),
+      U(C08, H16, "h16"),
+      U(C08, H17_21, "h17_21"),
+      U(C08, H23, "h23"),
+      U(C08, H24_26, "h24_26"),
+#define UF(cls, bits, text, form)                                              \
+   [SGX2_ISA_UNNAMED_##cls##_##bits] = {#cls "_" #bits, text,                  \
+                                        SGX2_ISA_##cls##_##bits##_VAL_USUAL,   \
+                                        SGX2_ISA_OPC_##form}
+      UF(C08P, L18, "l18", PCK),
+      UF(C08P, H7_8, "h7_8", PCK),
+      UF(C08V, L18, "l18", VMOV),
+      UF(C08V, H7_8, "h7_8", VMOV),
+#undef UF
 #undef U
 };
 
@@ -266,6 +310,8 @@ sgx2_isa_rpt(const struct sgx2_isa_instr *instr)
 #define SGX2_PDST()    SGX2_OPND(_pdst, 0, &src->dst)
 #define SGX2_PSRC(n)   SGX2_OPND(_psrc, 0, &src->src[n])
 #define SGX2_PSRC0()   SGX2_OPND(_psrc0, 0, &src->src[0])
+/* Single-register destination: NUM | BANK << 7 */
+#define SGX2_SDST()    SGX2_OPND(_sdst, 0, &src->dst)
 #define SGX2_DST1()    SGX2_OPND(_dst1, 0, &src->dst)
 #define SGX2_IS_IMM(n) (src->src[n].file == SGX2_ISA_FILE_IMM)
 /* Without a destination, test's dst field holds nodst (default 0x280). */
@@ -312,10 +358,9 @@ enum sgx2_isa_opc
 sgx2_isa_unknown_opc(unsigned cls)
 {
    static const enum sgx2_isa_opc opc[32] = {
-      [0x02] = SGX2_ISA_OPC_UNKNOWN_C02, [0x03] = SGX2_ISA_OPC_UNKNOWN_C03,
+      [0x02] = SGX2_ISA_OPC_UNKNOWN_C02,
       [0x04] = SGX2_ISA_OPC_UNKNOWN_C04, [0x05] = SGX2_ISA_OPC_UNKNOWN_C05,
-      [0x07] = SGX2_ISA_OPC_UNKNOWN_C07,
-      [0x08] = SGX2_ISA_OPC_UNKNOWN_C08, [0x0e] = SGX2_ISA_OPC_UNKNOWN_C0E,
+      [0x07] = SGX2_ISA_OPC_UNKNOWN_C07, [0x0e] = SGX2_ISA_OPC_UNKNOWN_C0E,
       [0x10] = SGX2_ISA_OPC_UNKNOWN_C10, [0x11] = SGX2_ISA_OPC_UNKNOWN_C11,
       [0x12] = SGX2_ISA_OPC_UNKNOWN_C12, [0x13] = SGX2_ISA_OPC_UNKNOWN_C13,
       [0x16] = SGX2_ISA_OPC_UNKNOWN_C16, [0x17] = SGX2_ISA_OPC_UNKNOWN_C17,
@@ -365,6 +410,11 @@ sgx2_isa_opc_class(enum sgx2_isa_opc opc)
    case SGX2_ISA_OPC_FLOG2:
    case SGX2_ISA_OPC_FEXP2:
       return SGX2_ISA_CLASS_VAL_FSCALAR;
+   case SGX2_ISA_OPC_FDP:
+      return SGX2_ISA_CLASS_VAL_FDP;
+   case SGX2_ISA_OPC_PCK:
+   case SGX2_ISA_OPC_VMOV:
+      return SGX2_ISA_CLASS_VAL_MOVE;
    default:
       return SGX2_ISA_CLASSES;
    }

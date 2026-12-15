@@ -153,7 +153,8 @@ testmask (0x09, 0x0f), the bitwise classes (0x0a-0x0d), ima16, imae and
 ima32 (0x14, 0x15, 0x1a), ld and st (0x1d, 0x1e), and the special class's
 nop, br, ba, lapc, wdf, emit, smlsi and limm (0x1f), and the single word
 `00000000 fa440700`; and of the float classes, fma (0x00), the two-source
-ops (0x01) and the scalar functions (0x06), as
+ops (0x01), the dot products (0x03), the scalar functions (0x06) and the
+moves and colour pack (0x08), as
 [sgx2-float-classes.md](../../../../docs/porting/sgx2-float-classes.md)
 plans them. It goes through the same
 generators as `sgx.xml` (`sgx_isa_enums.py` with `--prefix sgx2_isa`) and
@@ -195,6 +196,12 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
 - `fmul fadd fsub ffrc fdsx fdsy fmin fmax dst, a, b` (class 0x01, the sub-op
   l12-14; `fop7` is sub-op 7, never seen) and `frcp frsq flog2 fexp2 dst,
   src` (class 0x06, the op h9-10), over register pairs too;
+- `fdp3 fdp4 dst, A.sel, i<n>.order` (class 0x03) is the dot product of A,
+  a register operand, with i0 or i1; `c03` is the class's other width
+  codes (see "The dot products" below);
+- `pck dst, xy.swizzle, zw` (class 0x08) packs a vec4 to 8-bit unorm, and
+  `vmov` / `movi i<n>` move one, `movi` into the internal registers (see
+  "The moves" below);
 - a word of a class `sgx2.xml` doesn't describe is `unknown <lo>, <hi>`, the
   raw words in hex; `unknown` assembles such a word back, and is refused for a
   class that has forms.
@@ -213,7 +220,9 @@ there.
 
 | class | bank r | other banks |
 |---|---|---|
-| fma, the two-source ops, the scalar functions (0x00, 0x01, 0x06) | pairs | pairs (o, pa, `b3_`; see below) |
+| fma, the two-source ops, the dot products, the scalar functions (0x00, 0x01, 0x03, 0x06) | pairs | pairs (o, pa, `b3_`; see below) |
+| pck, vmov, movi (0x08), sources | pairs | pairs |
+| pck, vmov, movi (0x08), destination | single (field 1 is r1; i0 is r124) | single |
 | test (0x09), sources | pairs; it compares lane 0, r(2n), only | o single (field 1 is o1); pa, sa and the rest print the field |
 | test (0x09), destination | the field (not known) | the field |
 | testmask (0x0f), sources and destination | pairs | the field (not known) |
@@ -305,6 +314,47 @@ lanes its mask enables (all hardware):
 | destination | l21-26, bank h0-1 | |
 | op | h9-10 | 0 `frcp`, 1 `frsq`, 2 `flog2`, 3 `fexp2` |
 | unnamed | l2-6, l13-20, l27-29, h2, h4-8, h11-22, h23, h24-26 | usual 0, h23 1 |
+
+### The dot products (class 0x03)
+
+`fdp4 dst, A.sel, i<n>.order` (usse2-isa.md, "The dot products on
+hardware") sums the products A[sel k] * B[order k], four for fdp4 and three
+for fdp3, into the lanes of the destination pair its mask enables. A is a
+register pair and the next one (x, y from pair n, z, w from n + 1); B is an
+internal register that a `movi` fills first. So the hardware probe is:
+
+    movi i0, r0.xyzw, r2              ; 0f998002 40c00dbc
+    fdp4 o0.x, r0.xyzw, i0.xyzw       ; 0011a200 18918081
+
+| field | bits | text | status |
+|---|---|---|---|
+| A | l0-5, bank l30-31 | a pair source, `r0` | hardware for bits 0-1 and r; bits 2-5 and pa by the compiler |
+| sel0-sel3 | l6-8, l9-11, l12-14, l15-17 | A's suffix, one letter per product: `x y z w`, `0` for zero (4); `5 6 7` print the codes never seen | hardware |
+| B order | l18-21 | B's suffix, the table's lanes: `xxxx yyyy zzzz wwww xyzw yzww xyzz xxyz xyxy xywz zxyw zwzw yzxz xxyy xzww xyzx` for 0-15 | hardware |
+| destination | l22-27, bank h0-1 | a pair | hardware l22-23, r and o |
+| B | l28 | `i0` or `i1` | hardware |
+| absa, the sum's negate | h5, h6 | `\|A\|`, `-A` (the negated sum is written on A) | hardware |
+| mask | h7-8 | the destination's suffix, as fma's | hardware |
+| absb | h14 | `\|i0.xyzw\|` | hardware |
+| width | h20-22 | 0 `fdp3`, 1 `fdp4`; 2-7 are the class's other ops, `c03 ... [h20_22=n]`, with the dot's fields | hardware for 0 and 1 |
+| unnamed | l29, h2-4, h9-10, h11, h12-13, h15, h16, h17-19, h23, h24-26 | `l29=n` ... | usual: h15, h16, h23 1, the rest 0 (the probe's word) |
+
+### The moves (class 0x08)
+
+`pck dst.mask, xy.swizzle, zw` reads a vec4 from two register pairs, x, y
+from the first (l8-13, bank l30-31) and z, w from the second (l1-6, bank
+l28-29), and writes each output lane k the input lane its select names
+(l0 + l7, l16-17, l14-15, l19-20, written as the first source's suffix),
+where the mask (h2-5, the destination's suffix: none for all four, `.xz`,
+`._`) enables it. The destination (l21-27, bank h0-1) counts single
+registers. `pck` converts to 8-bit unorm, lane 0 in the low byte
+(hardware). `vmov` is the same word with h22 set; into r124-r127 it is
+`movi i0`-`i3`, the move that fills a dot product's B (hardware for i0 and
+i1). That h22 is the difference is a guess: the words also differ in l18
+and h7-8, which are therefore per-form unnamed fields (l18 usual 1 in pck
+and 0 in vmov, h7-8 0 and 3). The other unnamed fields are h6, h9-11
+(usual 6), h12-15, h16 (set by broadcast swizzles and mediump packs), h17-21,
+h23 (usual 1) and h24-26.
 
 Tests: `tests/sgx2_isa_test.c` and `tests/sgx2_tools_test.py` over
 `tests/sgx2/usse2.txt` (kept apart from the SGX545 lists): every word

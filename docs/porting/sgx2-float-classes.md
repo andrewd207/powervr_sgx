@@ -92,6 +92,40 @@ nosched in its text: no bit of its word is known to be one.
   `08a44185`, as their usual value; the compiler's words then print a
   few items (`[h9_11=7]`).
 
+**As built (phase 3).**
+- **Numbering first.** The hardware has since settled which fields count
+  pairs (usse2-isa.md, "Register numbering by class"). The text names the
+  register a field reaches: test's bank r sources and testmask's bank r
+  operands count pairs (`r2` is field 1, and odd registers are refused),
+  test's bank o counts single registers, and the pack's destination counts
+  single registers while its sources count pairs. Where the page leaves a
+  bank's numbering open (test's pa and sa, its destination), the text
+  prints the field's number. The README's table lists every class.
+- **Class 0x03 is `fdp3` / `fdp4 dst, A.sel, i<n>.order`.** The plan's
+  operands don't fit the dot: its second operand is an internal register
+  (i0 or i1, l28), not a pair, and it reads four lanes from two pairs. A
+  is written as its first pair with four lane selects (`r0.xyzw`, `0` for
+  the zero code 4); B as `i0` with one of the sixteen orders l18-21 picks
+  (`i0.xyzw`). The sum's negate (h6) is written on A, `-r0.xyzw`, as fma's
+  product negate is on srca. Width codes 2-7 are the class's other ops:
+  they decode as `c03 ... [h20_22=n]` with the dot's fields rather than as
+  `unknown`, as the class has forms.
+- **Class 0x08 is `pck`, `vmov` and `movi`.** One layout, split on h22
+  (clear in every pack, set in every move into i0/i1); a vmov into
+  r124-r127 prints as `movi i0`-`i3`. Which bit makes the difference is a
+  guess (the two kinds of word also differ in l18 and h7-8), and a vmov to
+  another register was never seen. The sources are two pairs, the swizzle
+  of the vec4 written on the first (`pck o0, r0.xyzw, r2`), and the
+  destination's suffix is the four-lane mask h2-5.
+- **Usual values per form.** l18 and h7-8 differ between the pack and the
+  move, so each has a field per form (`C08P_`, `C08V_` in the XML),
+  printed against that form's hardware word: the pack `001d8002 40800c3d`
+  and the move `0f998002 40c00dbc`. Class 0x03's usual values are the
+  probe's dot word `0011a200 18918081` (h15, h16 and h23 set).
+- **Quoted low words.** The page gives some dot and move words by their
+  low word only (E5-E7, F3); the tests pair them with the probe's high
+  word and mark them constructed.
+
 ## Bits the page hasn't named
 
 Every class keeps a few bits with no known meaning: fma's h9-11, h14,

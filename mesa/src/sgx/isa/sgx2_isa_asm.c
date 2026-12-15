@@ -148,6 +148,13 @@ pairs_r(const struct sgx2_isa_instr *I, unsigned k)
    return I->opc == SGX2_ISA_OPC_TEST && k >= 2;
 }
 
+/*
+ * The letters of a swizzle or mask suffix: class 0x03's A selects (x, y, z,
+ * w, 0 for zero, 5-7 for the codes never seen) and B order, class 0x08's
+ * lane selects and write mask.
+ */
+#define SWIZZLE_CHARS "xyzw0567"
+
 /* Register-like prefixes, longest first. */
 static const struct {
    const char *prefix;
@@ -205,6 +212,10 @@ parse_operand(struct asm_ctx *c, char *s, struct sgx2_isa_src *o)
          o->lane = SGX2_ISA_LANE_VY;
       else if (!strcmp(sfx, "_"))
          o->lane = SGX2_ISA_LANE_NONE;
+      else if (!o->sfx[0] && strlen(sfx) < sizeof(o->sfx) &&
+               strspn(sfx, SWIZZLE_CHARS) == strlen(sfx))
+         /* a swizzle or a mask: the forms that take one read it */
+         snprintf(o->sfx, sizeof(o->sfx), "%s", sfx);
       else
          return fail(c, "unknown operand suffix '%s'", sfx);
       sfx = next;
@@ -360,6 +371,20 @@ parse_item(struct asm_ctx *c, struct sgx2_isa_instr *I, char *item)
          v = -1;
    }
 
+   /* the bits with no known meaning, by their names in this class (first:
+    * class 0x08's h12_15 isn't test's) */
+   for (unsigned u = 0; eq && u < SGX2_ISA_UNNAMED_COUNT; u++) {
+      const struct sgx2_isa_unnamed_field *f = &sgx2_isa_unnamed_fields[u];
+      if (strcmp(item, f->text) ||
+          sgx2_isa_unnamed_class(u) != sgx2_isa_opc_class(I->opc) ||
+          (f->opc != SGX2_ISA_OPC_NONE && f->opc != I->opc))
+         continue;
+      if (v < 0 || v > sgx2_isa_unnamed_max(u))
+         return fail(c, "%s doesn't fit its field", val);
+      I->unnamed[u] = v ^ f->usual;
+      return true;
+   }
+
    /* clang-format off */
 #define FLAG(name, field)                                                     \
    if (!strcmp(item, name) && !eq) { I->field = true; return true; }
@@ -383,18 +408,6 @@ parse_item(struct asm_ctx *c, struct sgx2_isa_instr *I, char *item)
    /* h18 is confirmed as the end flag in nop only (usse2-isa.md). */
    if (!strcmp(item, "end") && !eq && I->opc == SGX2_ISA_OPC_NOP)
       return I->end_guess = true;
-
-   /* the bits with no known meaning, by their names in this class */
-   for (unsigned u = 0; eq && u < SGX2_ISA_UNNAMED_COUNT; u++) {
-      const struct sgx2_isa_unnamed_field *f = &sgx2_isa_unnamed_fields[u];
-      if (strcmp(item, f->text) ||
-          sgx2_isa_unnamed_class(u) != sgx2_isa_opc_class(I->opc))
-         continue;
-      if (v < 0 || v > sgx2_isa_unnamed_max(u))
-         return fail(c, "%s doesn't fit its field", val);
-      I->unnamed[u] = v ^ f->usual;
-      return true;
-   }
 
    if (!strcmp(item, "nodst") && eq && v >= 0) {
       I->has_nodst = true;
@@ -560,6 +573,9 @@ static const struct {
    {"fop7", SGX2_ISA_OPC_FOP7, "D21"},   {"frcp", SGX2_ISA_OPC_FRCP, "D1"},
    {"frsq", SGX2_ISA_OPC_FRSQ, "D1"},    {"flog2", SGX2_ISA_OPC_FLOG2, "D1"},
    {"fexp2", SGX2_ISA_OPC_FEXP2, "D1"},
+   {"fdp3", SGX2_ISA_OPC_FDP, "D01"},    {"fdp4", SGX2_ISA_OPC_FDP, "D01"},
+   {"c03", SGX2_ISA_OPC_FDP, "D01"},     {"pck", SGX2_ISA_OPC_PCK, "D12"},
+   {"vmov", SGX2_ISA_OPC_VMOV, "D12"},   {"movi", SGX2_ISA_OPC_VMOV, "D12"},
 };
 
 /* Forms with no predicate field reject a prefix. */
@@ -625,12 +641,132 @@ static bool
 pair_source(struct asm_ctx *c, const struct sgx2_isa_src *o, unsigned lanes,
             bool neg, bool abs, const char *what)
 {
-   if (o->lane == SGX2_ISA_LANE_NONE || !(lanes & BIT(o->lane)))
+   if (o->lane == SGX2_ISA_LANE_NONE || !(lanes & BIT(o->lane)) || o->sfx[0])
       return fail(c, "%s doesn't take that lane suffix", what);
    if (o->neg && !neg)
       return fail(c, "%s has no negate", what);
    if (o->abs && !abs)
       return fail(c, "%s has no absolute value", what);
+   return true;
+}
+
+/* The text's B orders of class 0x03 (l18-21), by code. */
+static const char *const fdp_border[SGX2_ISA_FDP_BORDERS] = {
+   "xxxx", "yyyy", "zzzz", "wwww", "xyzw", "yzww", "xyzz", "xxyz",
+   "xyxy", "xywz", "zxyw", "zwzw", "yzxz", "xxyy", "xzww", "xyzx",
+};
+
+/* Four lane letters into codes: the position of each in letters. */
+static bool
+parse_sels(const char *sfx, const char *letters, uint8_t *sel)
+{
+   if (strlen(sfx) != SGX2_ISA_FDP_LANES)
+      return false;
+   for (unsigned k = 0; k < SGX2_ISA_FDP_LANES; k++) {
+      const char *ch = strchr(letters, sfx[k]);
+      if (!ch)
+         return false;
+      sel[k] = ch - letters;
+   }
+   return true;
+}
+
+/*
+ * fdp3 / fdp4 / c03 dst, A.sel, i<n>.order: A a pair source with its four
+ * lane selects (x y z w, 0 for zero, 5-7 the codes never seen), and -, | |
+ * for the sum's negate and A's abs; B is i0 or i1 with an order from the
+ * table, and | | for its abs. The destination was checked as a pair.
+ */
+static bool
+fdp_operands(struct asm_ctx *c, struct sgx2_isa_instr *I)
+{
+   struct sgx2_isa_src *a = &I->src[0], *b = &I->src[1];
+   int order = -1;
+
+   if (!pair_operand(c, a, false, "A"))
+      return false;
+   if (a->lane != SGX2_ISA_LANE_XY || !parse_sels(a->sfx, SWIZZLE_CHARS, I->sel))
+      return fail(c, "A takes four lane selects (r0.xyzw), not '%s'", a->sfx);
+   if (b->file != SGX2_ISA_FILE_I || b->num > SGX2_ISA_FDP_B_VAL_MAX ||
+       b->fmt || b->neg || b->lane != SGX2_ISA_LANE_XY)
+      return fail(c, "B is i0 or i1 with an order (i0.xyzw)%s", "");
+   for (unsigned k = 0; k < SGX2_ISA_FDP_BORDERS; k++) {
+      if (!strcmp(b->sfx, fdp_border[k]))
+         order = k;
+   }
+   if (order < 0)
+      return fail(c, "B's order '%s' isn't one the field has", b->sfx);
+   I->border = order;
+   if (I->src[2].file != SGX2_ISA_FILE_NONE)
+      return fail(c, "a dot product has two sources%s", "");
+   a->sfx[0] = b->sfx[0] = '\0';
+   return true;
+}
+
+/*
+ * pck / vmov dst.mask, xy.swizzle, zw; movi i<n>.mask, ...: the destination
+ * is one register (r, o, pa or b3_; movi's i0-i3 is r124-r127), its suffix
+ * the write mask; the sources are pairs, the first carrying the swizzle of
+ * the vec4 (xy, zw).
+ */
+static bool
+move_operands(struct asm_ctx *c, struct sgx2_isa_instr *I, bool movi)
+{
+   struct sgx2_isa_src *d = &I->dst, *xy = &I->src[1], *zw = &I->src[2];
+   bool bank = d->file == SGX2_ISA_FILE_R || d->file == SGX2_ISA_FILE_O ||
+               d->file == SGX2_ISA_FILE_PA || d->file == SGX2_ISA_FILE_B3;
+
+   if (movi) {
+      if (d->file != SGX2_ISA_FILE_I || d->num >= SGX2_ISA_I_REGS)
+         return fail(c, "movi writes i0-i3%s", "");
+      d->file = SGX2_ISA_FILE_R;
+      d->num += SGX2_ISA_MOVI_DST_VAL_I0;
+   } else if (!bank || d->num > SGX2_ISA_SDST_NUM_MASK) {
+      return fail(c, "the destination is one register of r, o, pa or b3_ below 128%s",
+                  "");
+   } else if (I->opc == SGX2_ISA_OPC_VMOV && d->file == SGX2_ISA_FILE_R &&
+              d->num >= SGX2_ISA_MOVI_DST_VAL_I0) {
+      return fail(c, "a move into r124-r127 is movi i0-i3%s", "");
+   }
+   if (d->neg || d->abs || d->fmt || d->lane == SGX2_ISA_LANE_VY)
+      return fail(c, "the destination takes a write mask only%s", "");
+
+   if (d->sfx[0]) {
+      /* the lanes written, in order: .xz */
+      unsigned last = 0;
+      I->wmask = 0;
+      for (const char *p = d->sfx; *p; p++) {
+         const char *ch = strchr("xyzw", *p);
+         unsigned bit = ch ? BIT(ch - "xyzw") : 0;
+         if (!bit || bit <= last)
+            return fail(c, "bad write mask '%s'", d->sfx);
+         I->wmask |= bit;
+         last = bit;
+      }
+   } else {
+      static const uint8_t lane_mask[] = {
+         [SGX2_ISA_LANE_XY] = SGX2_ISA_MOVE_WMASK_VAL_XYZW,
+         [SGX2_ISA_LANE_X] = BIT(0),
+         [SGX2_ISA_LANE_Y] = BIT(1),
+         [SGX2_ISA_LANE_NONE] = 0,
+      };
+      I->wmask = lane_mask[d->lane];
+   }
+
+   if (!pair_operand(c, xy, false, "the x,y source") ||
+       !pair_operand(c, zw, false, "the z,w source"))
+      return false;
+   if (xy->neg || xy->abs || zw->neg || zw->abs)
+      return fail(c, "a move's sources have no modifiers%s", "");
+   if (xy->lane != SGX2_ISA_LANE_XY || !parse_sels(xy->sfx, "xyzw", I->sel))
+      return fail(c, "the x,y source takes the swizzle (r0.xyzw), not '%s'",
+                  xy->sfx);
+   if (zw->lane != SGX2_ISA_LANE_XY || zw->sfx[0])
+      return fail(c, "the z,w source takes no suffix%s", "");
+   if (I->src[0].file != SGX2_ISA_FILE_NONE)
+      return fail(c, "a move has two sources%s", "");
+   d->sfx[0] = xy->sfx[0] = '\0';
+   d->lane = SGX2_ISA_LANE_XY;
    return true;
 }
 
@@ -640,7 +776,7 @@ pair_source(struct asm_ctx *c, const struct sgx2_isa_src *o, unsigned lanes,
  * known).
  */
 static bool
-pair_operands(struct asm_ctx *c, struct sgx2_isa_instr *I)
+pair_operands(struct asm_ctx *c, struct sgx2_isa_instr *I, bool movi)
 {
    static const uint8_t wmask[] = {
       [SGX2_ISA_LANE_XY] = SGX2_ISA_WMASK_VAL_XY,
@@ -655,12 +791,18 @@ pair_operands(struct asm_ctx *c, struct sgx2_isa_instr *I)
    const unsigned vec = BIT(SGX2_ISA_LANE_XY);
    const struct sgx2_isa_src *d = &I->dst;
 
+   if (sgx2_isa_opc_class(I->opc) == SGX2_ISA_CLASS_VAL_MOVE)
+      return move_operands(c, I, movi);
    if (!pair_operand(c, d, false, "the destination"))
       return false;
-   if (d->neg || d->abs || d->lane == SGX2_ISA_LANE_VY)
+   if (d->neg || d->abs || d->lane == SGX2_ISA_LANE_VY || d->sfx[0])
       return fail(c, "the destination takes .x, .y or ._ only%s", "");
 
    switch (sgx2_isa_opc_class(I->opc)) {
+   case SGX2_ISA_CLASS_VAL_FDP:
+      if (!fdp_operands(c, I))
+         return false;
+      break;
    case SGX2_ISA_CLASS_VAL_FMA:
       if (!pair_operand(c, &I->src[0], true, "srca") ||
           !pair_operand(c, &I->src[1], false, "srcb") ||
@@ -757,6 +899,11 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
          break;
       }
    }
+   /* class 0x03's width is the mnemonic, or c03's h20_22=n; movi is vmov
+    * into i0-i3 */
+   bool c03 = !strcmp(base, "c03"), movi = !strcmp(base, "movi");
+   if (!strcmp(base, "fdp4"))
+      I->width = SGX2_ISA_FDP_WIDTH_VAL_DP4;
 
    if (I->opc) {
       /* suffixes: bitwise .inv, integer .sgn */
@@ -839,20 +986,33 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
       I->fmt |= I->src[k].fmt != SGX2_ISA_FMT_NONE;
    I->fmt |= I->dst.fmt != SGX2_ISA_FMT_NONE;
 
+   bool has_width = false;
    if (items) {
       for (char *t = strtok(items, " \t"); t; t = strtok(NULL, " \t")) {
+         int64_t w;
+         if (c03 && !strncmp(t, "h20_22=", strlen("h20_22="))) {
+            if (!parse_int(t + strlen("h20_22="), &w) ||
+                w <= SGX2_ISA_FDP_WIDTH_VAL_DP4 || w > SGX2_ISA_FDP_WIDTH_VAL_MAX)
+               return fail(&c, "c03 takes h20_22=2..7 (0 is fdp3, 1 fdp4), not %s",
+                           t);
+            I->width = w;
+            has_width = true;
+            continue;
+         }
          if (!parse_item(&c, I, t))
             return false;
       }
    }
+   if (c03 && !has_width)
+      return fail(&c, "c03 needs its h20_22=n%s", "");
 
    if (is_pair_form(I->opc)) {
-      if (!pair_operands(&c, I))
+      if (!pair_operands(&c, I, movi))
          return false;
    } else {
       for (unsigned k = 0; k < 4; k++) {
          const struct sgx2_isa_src *o = k ? &I->src[k - 1] : &I->dst;
-         if (o->lane != SGX2_ISA_LANE_XY || o->abs ||
+         if (o->lane != SGX2_ISA_LANE_XY || o->abs || o->sfx[0] ||
              o->file == SGX2_ISA_FILE_B3)
             return fail(&c, "'%s' has no register-pair operands", mnem);
       }
@@ -1104,6 +1264,10 @@ misfit(const struct sgx2_isa_instr *I)
    FIT(ci);
    FIT(raw);
    FIT(wmask);
+   FIT(width);
+   FIT(border);
+   for (unsigned k = 0; k < SGX2_ISA_FDP_LANES; k++)
+      FIT(sel[k]);
 #undef FIT
    for (unsigned u = 0; u < SGX2_ISA_UNNAMED_COUNT; u++) {
       if (I->unnamed[u] != J.unnamed[u])

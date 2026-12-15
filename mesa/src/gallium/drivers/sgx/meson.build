@@ -14,6 +14,7 @@ files_sgx = files(
   'sgx_public.h',
   'sgx_resource.c',
   'sgx_resource.h',
+  'sgx_scanout.h',
   'sgx_screen.c',
   'sgx_screen.h',
   'sgx_state.c',
@@ -48,6 +49,15 @@ if with_tests
       include_directories : [inc_src, inc_include, inc_gallium, inc_gallium_aux],
       dependencies : [idep_mesautil],
     ),
+    suite : ['sgx'],
+  )
+endif
+
+# the rows of a scanout buffer (sgx_scanout.h)
+if with_tests
+  test(
+    'sgx_scanout',
+    executable('sgx_scanout_test', files('sgx_scanout_test.c')),
     suite : ['sgx'],
   )
 endif

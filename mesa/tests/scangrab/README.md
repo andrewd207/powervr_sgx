@@ -39,14 +39,26 @@ run.
 - `OUTDIR/grab_NNNN_fbID.ppm` — one P6 PPM per grab (RGB, the unused
   XRGBA byte dropped), downscaled by `-s`.
 - `OUTDIR/grabs.txt` — one line per grab: index, monotonic time in ms,
-  fb_id, and the bounding box (minx, miny, maxx, maxy) of the pixels
-  that differ from the frame's corner pixel, taken as the background
-  colour. The box is in **full-resolution pixels** (2048x1536 space),
-  not scaled pixels. `-1 -1 -1 -1` means every pixel matched the corner
-  pixel.
+  fb_id, the grab's duration in µs, and the bounding box (minx, miny,
+  maxx, maxy) of the pixels that differ from the frame's corner pixel,
+  taken as the background colour. The box is in **full-resolution
+  pixels** (2048x1536 space): it is computed on the downscaled copy and
+  reported as scaled x `-s`, so its coordinates are multiples of the
+  scale. `-1 -1 -1 -1` means every pixel matched the corner pixel.
 
 These bounding boxes show whether the image jumps up and down between
 buffers.
+
+## Speed
+
+The scanout dumb buffer is write-combined/uncached: every CPU read of
+it is a slow bus transaction. A grab therefore reads **only the pixels
+the nearest downscale samples**, one whole 32-bit word each — at `-s 4`
+that is 512x384 = 196,608 word reads per grab, about 17x fewer pixel
+reads than a full-resolution pass (3,342,336 pixels, each read as up to
+three bytes), and never touches the full frame. The bbox comes off the
+downscaled copy in memory. The `dur_us` column of grabs.txt shows the
+rate; the target is under 20 ms per grab at `-s 4` on a Cortex-A7.
 
 Scangrab prints one line per distinct fb_id: how many grabs, and the
 mean and range (min-max) of the bbox's miny and maxy over the grabs of

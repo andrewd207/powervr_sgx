@@ -322,6 +322,16 @@ no faults.
   bank r. How pa, sa and the other banks number under each class is open, and so is whether
   fma's o destination counts pairs.
 - **Integer ops count single registers in all three classes**, as the SGX545 does.
+- **Fields 124-127 are the internal registers in a pair-numbered class too.** A testmask
+  with destination field 126 wrote 1.0 into the register that `limm r126` and `or o0, r126`
+  address (i2). That is not r252: the pair rule doesn't apply to this range. Confirmed
+  (`tm_dst_i2`: limm sentinel 0x33333333, read back 0x3f800000 on 4096/4096). Fields 124-127
+  of the other pair-numbered classes are probably the same (**inferred**).
+- **The 0x05 select, as rewritten** (`lab/sel/probe/`): the compiler's fif select
+  `dfd41b85 28c40010` with l21-27 moved from 126 to r10 left r10 unchanged. With mask
+  0xffffffff, o0 was 0xffffffff; with mask 0, o0 was 0. So the rewrite did not select into
+  r10. Its value operands were never set, and the word may need its condition in i2 (the
+  compiler's own choice), not in an ordinary register. **Open.**
 
 ### Control flow from the compiler (C 2026-12-14)
 

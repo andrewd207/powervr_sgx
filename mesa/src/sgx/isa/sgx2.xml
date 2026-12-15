@@ -37,7 +37,7 @@ registers, #sdst), and their bits with no known meaning are fields named
 by their bits, printed only when they differ from the value every word on
 the page has (or, where the words differ, a hardware word's).
 
-Every other class (the float and vector classes 0x02, 0x04, 0x05
+Every other class (the float and vector classes 0x02, 0x04
 and 0x0e, ima8 0x13, and 0x16, 0x17, 0x1b) decodes as
 "unknown <lo>, <hi>", the raw words. Within a described class only the forms the page describes
 decode: the special class has nop, br, ba, lapc, limm, wdf, emit, smlsi,
@@ -1811,6 +1811,65 @@ The dot's A lane selects (one per product): x, y, z, w, 4 reads zero;
 </bitset>
 
 <!-- ===================================================================== -->
+<!-- 05 sel (usse2-isa.md "0x05: select")                                   -->
+<!-- ===================================================================== -->
+
+<template name="SEL05_UNNAMED">{C05_L0_20} {C05_L28_31} {C05_H0_3} {C05_H4} {C05_H5_7} {C05_H8} {C05_H9_11} {C05_H12_15} {C05_H16_17} {C05_H18} {C05_H19_26}</template>
+
+<bitset name="sel" extends="#instruction">
+	<doc>
+		The select: an if-converted if, else or ?: picks between two
+		values by the per-lane mask the testmask (0x0f) wrote. The
+		condition is the mask register, and it is the destination:
+		l21-27 holds the register the testmask wrote its mask to, the
+		select reads it back out of that register and writes the chosen
+		value into it. The register numbers count single registers, not
+		pairs (usse2-isa.md, "0x05: select"): field n is rN, and
+		r124-r127 are the internal registers i0-i3. The comparison is
+		not in this word - flipping the operator changes only the
+		testmask - so the select carries no sign, zero or combine bit.
+		The two value operands are not decoded (no sweep moved them),
+		so their bits print as fields named by their bits, printed only
+		when they differ from their usual value - the value of the
+		compiler's fif select dfd41b85 28c40010, which fif and fif_not
+		share. h4 and h8 are set in most words and h18 tracks whether
+		the destination is a temporary or an output; none of it varied,
+		so none of it is decoded. usse1-fit: no - the SGX545's mov and
+		movc encodings do not explain these bits.
+	</doc>
+	<display>
+		{NAME}{SELREG} [{SEL05_UNNAMED}]
+	</display>
+	<field name="SELREG" low="21" high="27" type="custom"/>
+	<field name="C05_L0_20" low="0" high="20" type="custom"/>
+	<field name="C05_L28_31" low="28" high="31" type="custom"/>
+	<field name="C05_H0_3" low="32" high="35" type="custom"/>
+	<field name="C05_H4" pos="36" type="custom"/>
+	<field name="C05_H5_7" low="37" high="39" type="custom"/>
+	<field name="C05_H8" pos="40" type="custom"/>
+	<field name="C05_H9_11" low="41" high="43" type="custom"/>
+	<field name="C05_H12_15" low="44" high="47" type="custom"/>
+	<field name="C05_H16_17" low="48" high="49" type="custom"/>
+	<field name="C05_H18" pos="50" type="custom"/>
+	<field name="C05_H19_26" low="51" high="58" type="custom"/>
+	<pattern low="59" high="63">00101</pattern>
+	<encode>
+		<map name="SELREG">src->selreg</map>
+		<map name="C05_L0_20">SGX2_UNNAMED(C05_L0_20)</map>
+		<map name="C05_L28_31">SGX2_UNNAMED(C05_L28_31)</map>
+		<map name="C05_H0_3">SGX2_UNNAMED(C05_H0_3)</map>
+		<map name="C05_H4">SGX2_UNNAMED(C05_H4)</map>
+		<map name="C05_H5_7">SGX2_UNNAMED(C05_H5_7)</map>
+		<map name="C05_H8">SGX2_UNNAMED(C05_H8)</map>
+		<map name="C05_H9_11">SGX2_UNNAMED(C05_H9_11)</map>
+		<map name="C05_H12_15">SGX2_UNNAMED(C05_H12_15)</map>
+		<map name="C05_H16_17">SGX2_UNNAMED(C05_H16_17)</map>
+		<map name="C05_H18">SGX2_UNNAMED(C05_H18)</map>
+		<map name="C05_H19_26">SGX2_UNNAMED(C05_H19_26)</map>
+	</encode>
+</bitset>
+
+<!-- ===================================================================== -->
 <!-- 07 the vector move (usse2-isa.md "0x07: vector moves")                -->
 <!-- ===================================================================== -->
 
@@ -3261,10 +3320,6 @@ complement flag ("1-x"). The enum names keep the SGX545's #ima8-* /
 <bitset name="unknown.c04" extends="#unknown" displayname="unknown">
 	<pattern low="59" high="63">00100</pattern>
 	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 536870912</expr></derived>
-</bitset>
-<bitset name="unknown.c05" extends="#unknown" displayname="unknown">
-	<pattern low="59" high="63">00101</pattern>
-	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 671088640</expr></derived>
 </bitset>
 <bitset name="unknown.c0e" extends="#unknown" displayname="unknown">
 	<pattern low="59" high="63">01110</pattern>

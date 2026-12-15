@@ -274,6 +274,17 @@ const struct sgx2_isa_unnamed_field
       U(C07, H14_22, "h14_22"),
       U(C07, H23, "h23"),
       U(C07, H24_26, "h24_26"),
+      U(C05, L0_20, "l0_20"),
+      U(C05, L28_31, "l28_31"),
+      U(C05, H0_3, "h0_3"),
+      U(C05, H4, "h4"),
+      U(C05, H5_7, "h5_7"),
+      U(C05, H8, "h8"),
+      U(C05, H9_11, "h9_11"),
+      U(C05, H12_15, "h12_15"),
+      U(C05, H16_17, "h16_17"),
+      U(C05, H18, "h18"),
+      U(C05, H19_26, "h19_26"),
 #define UF(cls, bits, text, form)                                              \
    [SGX2_ISA_UNNAMED_##cls##_##bits] = {#cls "_" #bits, text,                  \
                                         SGX2_ISA_##cls##_##bits##_VAL_USUAL,   \
@@ -386,7 +397,7 @@ sgx2_isa_unknown_opc(unsigned cls)
 {
    static const enum sgx2_isa_opc opc[32] = {
       [0x02] = SGX2_ISA_OPC_UNKNOWN_C02,
-      [0x04] = SGX2_ISA_OPC_UNKNOWN_C04, [0x05] = SGX2_ISA_OPC_UNKNOWN_C05,
+      [0x04] = SGX2_ISA_OPC_UNKNOWN_C04,
       [0x0e] = SGX2_ISA_OPC_UNKNOWN_C0E,
       [0x13] = SGX2_ISA_OPC_UNKNOWN_C13, [0x16] = SGX2_ISA_OPC_UNKNOWN_C16,
       [0x17] = SGX2_ISA_OPC_UNKNOWN_C17, [0x1b] = SGX2_ISA_OPC_UNKNOWN_C1B,
@@ -441,6 +452,8 @@ sgx2_isa_opc_class(enum sgx2_isa_opc opc)
       return SGX2_ISA_CLASS_VAL_MOVE;
    case SGX2_ISA_OPC_MOVE:
       return SGX2_ISA_CLASS_VAL_MOVE07;
+   case SGX2_ISA_OPC_SEL:
+      return SGX2_ISA_CLASS_VAL_SEL;
    case SGX2_ISA_OPC_SMP:
       return SGX2_ISA_CLASS_VAL_SMP;
    default:

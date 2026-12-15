@@ -54,6 +54,7 @@ extern "C" {
 #define SGX2_ISA_CLASS_VAL_FMA   0x00
 #define SGX2_ISA_CLASS_VAL_FALU  0x01 /* fmul fadd fsub ffrc fdsx fdsy fmin fmax */
 #define SGX2_ISA_CLASS_VAL_FDP   0x03 /* fdp3 fdp4, and c03 */
+#define SGX2_ISA_CLASS_VAL_SEL   0x05 /* sel */
 #define SGX2_ISA_CLASS_VAL_FSCALAR 0x06 /* frcp frsq flog2 fexp2 */
 #define SGX2_ISA_CLASS_VAL_MOVE07 0x07 /* the vector move */
 #define SGX2_ISA_CLASS_VAL_MOVE  0x08 /* pck vmov movi */
@@ -261,6 +262,18 @@ enum sgx2_isa_unnamed {
    SGX2_ISA_UNNAMED_C07_H14_22,
    SGX2_ISA_UNNAMED_C07_H23,
    SGX2_ISA_UNNAMED_C07_H24_26,
+   /* the select (0x05): the bits no varied value explains */
+   SGX2_ISA_UNNAMED_C05_L0_20,
+   SGX2_ISA_UNNAMED_C05_L28_31,
+   SGX2_ISA_UNNAMED_C05_H0_3,
+   SGX2_ISA_UNNAMED_C05_H4,
+   SGX2_ISA_UNNAMED_C05_H5_7,
+   SGX2_ISA_UNNAMED_C05_H8,
+   SGX2_ISA_UNNAMED_C05_H9_11,
+   SGX2_ISA_UNNAMED_C05_H12_15,
+   SGX2_ISA_UNNAMED_C05_H16_17,
+   SGX2_ISA_UNNAMED_C05_H18,
+   SGX2_ISA_UNNAMED_C05_H19_26,
    SGX2_ISA_UNNAMED_COUNT,
 };
 
@@ -361,10 +374,29 @@ enum sgx2_isa_unnamed {
 #define SGX2_ISA_C07_H23_VAL_USUAL       1
 #define SGX2_ISA_C07_H24_26_VAL_USUAL    0
 
+/*
+ * The select: the compiler's fif select, dfd41b85 28c40010 (fif and
+ * fif_not share it; usse2-isa.md "0x05: select"). h4 and h8 are set in
+ * most words and h18 tracks whether the destination is a temporary or
+ * an output; none of it varied.
+ */
+#define SGX2_ISA_C05_L0_20_VAL_USUAL     0x141b85
+#define SGX2_ISA_C05_L28_31_VAL_USUAL    0xd
+#define SGX2_ISA_C05_H0_3_VAL_USUAL      0
+#define SGX2_ISA_C05_H4_VAL_USUAL        1
+#define SGX2_ISA_C05_H5_7_VAL_USUAL      0
+#define SGX2_ISA_C05_H8_VAL_USUAL        0
+#define SGX2_ISA_C05_H9_11_VAL_USUAL     0
+#define SGX2_ISA_C05_H12_15_VAL_USUAL    0
+#define SGX2_ISA_C05_H16_17_VAL_USUAL    0
+#define SGX2_ISA_C05_H18_VAL_USUAL       1
+#define SGX2_ISA_C05_H19_26_VAL_USUAL    0x18
+
 struct sgx2_isa_unnamed_field {
    const char *field; /* sgx2.xml's field: C<class>[<form>]_<bits> */
    const char *text;  /* the text's name: the bits, h9_11 */
-   uint16_t usual;
+   /* sel's l0_20 usual (0x141b85) needs more than 16 bits */
+   uint32_t usual;
    /* the one form that has it (SGX2_ISA_OPC_NONE: every form of the class) */
    enum sgx2_isa_opc opc;
 };
@@ -430,6 +462,10 @@ struct sgx2_isa_instr {
                     varying writes that follow 1-4 */
    uint8_t osel; /* the source component select: x 0, y 1, z 2, w 3 */
 
+   /* the select (0x05): the mask register, the condition and the
+    * destination, a plain register number (r124-r127 are i0-i3) */
+   uint8_t selreg;
+
    /*
     * The lowp classes (sop2, sopwm, the sop3 family, dot, fpma):
     * each select is a value and a complement flag ("1-x").
@@ -480,7 +516,7 @@ struct sgx2_isa_instr {
    uint8_t border; /* class 0x03: B's order, l18-21 */
    /* the unnamed fields, each as its value XOR its usual value, so a
     * zeroed struct holds the usual word */
-   uint16_t unnamed[SGX2_ISA_UNNAMED_COUNT];
+   uint32_t unnamed[SGX2_ISA_UNNAMED_COUNT];
 
    /* unknown: the raw words, low word in bits 0-31 */
    uint64_t raw;

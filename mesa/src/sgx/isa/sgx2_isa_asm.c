@@ -906,6 +906,7 @@ has_pred(enum sgx2_isa_opc opc)
    case SGX2_ISA_OPC_STR:
    case SGX2_ISA_OPC_SMLSI:
    case SGX2_ISA_OPC_MOVE:
+   case SGX2_ISA_OPC_SEL:
       return false;
    default:
       /* the float forms: no bit is known to be a predicate */
@@ -1284,6 +1285,18 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
          return fail(&c, "bad move '%s'", mnem);
       I->opc = SGX2_ISA_OPC_MOVE;
       pat = "";
+   } else if (!strcmp(base, "sel")) {
+      if (nparts != 1)
+         return fail(&c, "bad sel '%s'", mnem);
+      if (nops != 1 || ops[0][0] != 'r')
+         return fail(&c, "sel takes one r register%s", "");
+      int64_t n;
+      if (!parse_int(ops[0] + 1, &n) || n < 0 || n > 127)
+         return fail(&c, "bad sel register '%s'", ops[0]);
+      I->selreg = n;
+      I->opc = SGX2_ISA_OPC_SEL;
+      pat = "";
+      nops = 0;
    } else if (!strcmp(base, "ld") || !strcmp(base, "st")) {
       int am = nparts == 3 ? LOOKUP(ld_am, parts[1]) : -1;
       int sz = nparts == 3 ? LOOKUP(ld_size, parts[2]) : -1;
@@ -1469,6 +1482,8 @@ too_wide(const struct sgx2_isa_instr *I)
       return "a field";
    if (I->opc == SGX2_ISA_OPC_MOVE && (I->slot > 7 || I->osel > 3))
       return "a field";
+   if (I->opc == SGX2_ISA_OPC_SEL && I->selreg > 127)
+      return "a field";
    for (unsigned k = 0; k < 3; k++) {
       if (I->lim[k] > 15)
          return "lim";
@@ -1626,6 +1641,7 @@ misfit(const struct sgx2_isa_instr *I)
    FIT(border);
    FIT(slot);
    FIT(osel);
+   FIT(selreg);
    for (unsigned k = 0; k < SGX2_ISA_FDP_LANES; k++)
       FIT(sel[k]);
 #undef FIT

@@ -226,6 +226,38 @@ What the blit's frame has, as built (the table below is the plan's reading of it
   `tests/sgx_compile_test.cpp`.
 - `sgx_compile_options` gains the ISA choice (1.6).
 
+**Status (2026-12-14, PC only; nothing has run on the tablet):**
+
+- **Where it is:**
+  - `sgx2_compile.c` runs after `sgx_lower()` when `opts.usse2` is set.
+  - The gallium driver sets `opts.usse2` for a core with `usse == SGX_USSE2`, then refuses
+    the shader after the compile, because no USSE2 draw path exists yet.
+  - Tests: `tests/sgx2_compile_test.cpp` (`meson test --suite sgx`, `sgx2_compiler`).
+- **What compiles (pixel programs):**
+  - fadd, fsub, fmul, fmin, fmax, and ffma/fmad as fma;
+  - frcp, frsq, flog2, fexp2;
+  - fdot2/3/4 through `movi i0` plus `fdp3`/`fdp4`;
+  - ffract, and ffloor as x - fract(x) (ceil comes to it through NIR);
+  - fsat as min/max, sqrt as rcp(rsq), sin/cos by polynomial;
+  - mov and vec, with neg/abs where a slot has the bit, else xor/and/or with a mask;
+  - slt/sge/seq/sne as `testmask` values;
+  - `if`/`else` as `test` into p0 plus `(!p0) br`;
+  - f32 varyings read from pa;
+  - the colour as `pck o0` (the plan's 2.7 route; the pa route is not used).
+- **Register allocation:**
+  - every value takes whole, even-aligned pairs (linear scan over the linear order; the
+    control flow is acyclic);
+  - copies into a new pair where a slot's lane form doesn't fit;
+  - test and testmask operands are copied into bank r first;
+  - temps from r0, at most 14 (window 16 less the pa pair), else a loud failure.
+- **Loud stubs, with the reason in the log:**
+  - select (class 0x05: value operands undecoded), so a short `if` that NIR flattens to
+    fcsel fails;
+  - uniforms (no SA load known);
+  - textures, loops, discard, F16, integer and non-f32 varyings, outputs other than the
+    colour;
+  - vertex programs, until "Vertex programs from the compiler" lands in usse2-isa.md.
+
 ### 2.1 Forms the backend needs
 
 | Need | Form | Status |

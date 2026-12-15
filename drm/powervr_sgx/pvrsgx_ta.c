@@ -120,7 +120,13 @@ static_assert(SGX544_TA_SCENE_CTL_OFF + PVRSGX_SGX544_MAX_CORES * SGX544_TA_SCEN
 #define SGX544_TA_TILE_NONE_VAL		0
 #define SGX544_TA_TILE_RANGE_START_VAL	FIELD_PREP(SGX544_TA_TILE_RANGE_X_MASK, 0)	/* (0, 0) */
 #define SGX544_TA_TILE_XY_RAW_RENDER	0x01004004	/* 0x0208, 0x020c: the working render's word; its fields are not yet known */
-#define SGX544_TA_TILE_WH_RENDER_VAL	0x1001
+/*
+ * 0x0210: the last tile of the render, x at b0 up and y at b12 up, in 32-pixel tiles
+ * (the working 64x64 render's 0x1001 is tile (1, 1)); computed from the job's tile range
+ * (sgx544-a31.md, "Fifteenth round").
+ */
+#define SGX544_TA_TILE_LAST_X_SHIFT	0
+#define SGX544_TA_TILE_LAST_Y_SHIFT	12
 #define SGX544_TA_TILE_FLAGS_RENDER_VAL	0x10
 #define SGX544_TA_TILE_TA_FLAGS_RENDER_VAL	0x01400000
 #define SGX544_TA_TILE_MISC_RENDER_VAL	0xa2
@@ -143,6 +149,15 @@ static_assert(SGX544_TA_SCENE_CTL_OFF + PVRSGX_SGX544_MAX_CORES * SGX544_TA_SCEN
  */
 #define SGX544_TA_SCREEN_WIDTH_SHIFT	0	/* pixels minus one */
 #define SGX544_TA_SCREEN_HEIGHT_SHIFT	12
+
+/* 0x0210: the job's last tile, its tile range's extent. */
+static u32 ta_last_tile(const struct pvrsgx_job *job)
+{
+	const struct drm_powervr_sgx_cmd_transfer *t = &job->transfer.xfer.base;
+
+	return (t->last_tile_y - t->first_tile_y) << SGX544_TA_TILE_LAST_Y_SHIFT |
+	       (t->last_tile_x - t->first_tile_x) << SGX544_TA_TILE_LAST_X_SHIFT;
+}
 
 /* 0x0248: the target's size the client named, in pixels. */
 static u32 pvrsgx_ta_screen(const struct drm_powervr_sgx_ext_sgx544_ta *e)
@@ -837,7 +852,7 @@ static int ta_pass(struct pvrsgx_job *job)
 	ta_wr(sdev, SGX544_TA_TILE_X, SGX544_TA_TILE_NONE_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_Y, SGX544_TA_TILE_XY_RAW_RENDER);
 	ta_wr(sdev, SGX544_TA_TILE_Z, SGX544_TA_TILE_XY_RAW_RENDER);
-	ta_wr(sdev, SGX544_TA_TILE_WH, SGX544_TA_TILE_WH_RENDER_VAL);
+	ta_wr(sdev, SGX544_TA_TILE_WH, ta_last_tile(job));
 	ta_wr(sdev, SGX544_TA_TILE_FLAGS, SGX544_TA_TILE_FLAGS_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_TA_FLAGS, SGX544_TA_TILE_TA_FLAGS_RENDER_VAL);
 	/*
@@ -1114,7 +1129,7 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	ta_wr(sdev, SGX544_TA_TILE_X, SGX544_TA_TILE_NONE_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_Y, SGX544_TA_TILE_XY_RAW_RENDER);
 	ta_wr(sdev, SGX544_TA_TILE_Z, SGX544_TA_TILE_XY_RAW_RENDER);
-	ta_wr(sdev, SGX544_TA_TILE_WH, SGX544_TA_TILE_WH_RENDER_VAL);
+	ta_wr(sdev, SGX544_TA_TILE_WH, ta_last_tile(job));
 	ta_wr(sdev, SGX544_TA_TILE_FLAGS, SGX544_TA_TILE_FLAGS_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_TA_FLAGS, SGX544_TA_TILE_TA_FLAGS_DRAW_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_RGN, s->region_headers[SGX544_TA_SCENE_CORE]);

@@ -9,6 +9,7 @@
 #include <drm/drm_prime.h>
 #include <drm/drm_print.h>
 
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -339,11 +340,45 @@ int pvrsgx_probe_common(struct pvrsgx_device *sdev)
 	return err;
 }
 
+/* How long unbind waits for the deferred VM frees, and how often it looks. */
+#define PVRSGX_UNBIND_DRAIN_MS		2000
+#define PVRSGX_UNBIND_DRAIN_POLL_MS	10
+
+/*
+ * Unbind frees the device's DMA ranges (dev->dma_range_map; on the A31 it is
+ * the bus offset that turns a DMA address back into a physical one). Memory
+ * unmapped after that gets the wrong address, and its cache maintenance
+ * faults: a time-out's recovery that left a VM free waiting oopsed in
+ * v7_dma_inv_range from vm_free_work at rmmod. So everything the stopped GPU
+ * left waiting (invalidates, kernel objects, VM frees after the jobs that
+ * the unplug ended) is freed here, while still bound.
+ */
+static void unbind_drain(struct pvrsgx_device *sdev)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(PVRSGX_UNBIND_DRAIN_MS);
+
+	if (sdev->hw_only)
+		return;
+	for (;;) {
+		pvrsgx_ccb_inval_reap(sdev, true);
+		pvrsgx_kobj_reap(sdev, U64_MAX, U64_MAX);
+		flush_workqueue(pvrsgx_put_wq);
+		if (!atomic_read(&sdev->live.vm_frees))
+			return;
+		if (time_after(jiffies, end))
+			break;
+		msleep(PVRSGX_UNBIND_DRAIN_POLL_MS);
+	}
+	drm_warn(&sdev->base, "unbind: %d VM free(s) still waiting after %u ms; freed after unbind, their unmaps may fault\n",
+		 atomic_read(&sdev->live.vm_frees), PVRSGX_UNBIND_DRAIN_MS);
+}
+
 void pvrsgx_remove_common(struct pvrsgx_device *sdev)
 {
 	/* No new ioctl, and the running ones done, before the hardware goes. */
 	drm_dev_unplug(&sdev->base);
 	hw_stop(sdev);
+	unbind_drain(sdev);
 	pvrsgx_render_dbg_fini(sdev);
 }
 

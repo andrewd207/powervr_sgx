@@ -56,3 +56,17 @@ sgx_hwt = executable(
   install : false,
 )
 
+# The SGX544 frame's words against the reference client's, word for word
+# (sgx_frame544_test.c: a 64x64 clear).
+if with_tests
+  test(
+    'sgx_frame544',
+    executable(
+      'sgx_frame544_test',
+      files('sgx_frame544_test.c', 'sgx_frame544.c'),
+      include_directories : [sgx_ws_inc, inc_src, inc_include],
+      dependencies : [idep_mesautil, idep_sgx_core, idep_sgx2_isa],
+    ),
+    suite : ['sgx'],
+  )
+endif

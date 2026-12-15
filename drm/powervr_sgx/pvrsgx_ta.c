@@ -96,10 +96,10 @@ static_assert(SGX544_TA_SCENE_CTL_OFF + PVRSGX_SGX544_MAX_CORES * SGX544_TA_SCEN
 
 /* The tiling set, at the values a working render on this core was found to need. */
 #define SGX544_TA_TILE_X		0x0204	/* a tile range's start: x, then y, then z */
-#define SGX544_TA_TILE_Y		0x0208
-#define SGX544_TA_TILE_Z		0x020c
+#define SGX544_TA_MTILE_X		0x0208	/* the macrotile boundaries (pvrsgx_sgx544_tiling()) */
+#define SGX544_TA_MTILE_Y		0x020c
 #define SGX544_TA_TILE_WH		0x0210
-#define SGX544_TA_TILE_FLAGS		0x0214
+#define SGX544_TA_MT_TILES		0x0214	/* the tiles of a macrotile */
 #define SGX544_TA_TILE_TA_FLAGS		0x0218
 #define SGX544_TA_TILE_RGN		0x021c	/* the region headers */
 #define SGX544_TA_TILE_TAIL		0x0220	/* the tail pointers */
@@ -119,7 +119,6 @@ static_assert(SGX544_TA_SCENE_CTL_OFF + PVRSGX_SGX544_MAX_CORES * SGX544_TA_SCEN
 #define SGX544_TA_TILE_RANGE_Y_SHIFT	16
 #define SGX544_TA_TILE_NONE_VAL		0
 #define SGX544_TA_TILE_RANGE_START_VAL	FIELD_PREP(SGX544_TA_TILE_RANGE_X_MASK, 0)	/* (0, 0) */
-#define SGX544_TA_TILE_XY_RAW_RENDER	0x01004004	/* 0x0208, 0x020c: the working render's word; its fields are not yet known */
 /*
  * 0x0210: the last tile of the render, x at b0 up and y at b12 up, in 32-pixel tiles
  * (the working 64x64 render's 0x1001 is tile (1, 1)); computed from the job's tile range
@@ -127,7 +126,6 @@ static_assert(SGX544_TA_SCENE_CTL_OFF + PVRSGX_SGX544_MAX_CORES * SGX544_TA_SCEN
  */
 #define SGX544_TA_TILE_LAST_X_SHIFT	0
 #define SGX544_TA_TILE_LAST_Y_SHIFT	12
-#define SGX544_TA_TILE_FLAGS_RENDER_VAL	0x10
 #define SGX544_TA_TILE_TA_FLAGS_RENDER_VAL	0x01400000
 #define SGX544_TA_TILE_MISC_RENDER_VAL	0xa2
 #define SGX544_TA_TILE_COLOR_CLEAR_VAL	0x358637bd	/* 0x0240 and 0x0244: 1e-6 as a float */
@@ -190,8 +188,15 @@ static u32 pvrsgx_ta_screen(const struct drm_powervr_sgx_ext_sgx544_ta *e)
 #define SGX544_TA_MASTER_CORE	SGX544_CR_MASTER_CORE
 #define SGX544_TA_MASTER_ONE_CORE_VAL	0u	/* one core enabled: core 0 */
 
-/* The tail pointers, sized from the tile range. */
-#define SGX544_TA_TAIL_BYTES		4	/* one word per tail-pointer entry */
+/*
+ * The tail pointers, sized from the tile range. A tile has two words, the
+ * stream's length and place, then its end (sgx544-a31.md, rounds 12 and
+ * 13), but the TA writes a little past two words a tile: with one word a
+ * tile 2048 x 1536 faulted 0x20 past two words a tile of core 1's, and
+ * with two words 2048 x 2048 hung (round 32).
+ * Sixteen bytes a tile runs every size to 2048 x 2048.
+ */
+#define SGX544_TA_TAIL_BYTES		16
 /*
  * A scene with per-core arrays: the 3D's per-frame buffer, which each core's
  * 0x050c names, after the cores' tail pointers in the same page (O, the
@@ -592,6 +597,7 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 	struct pvrsgx_vm *vm = job->ctx->vm;
 	struct pvrsgx_ta_ctx *ta;
 	u32 tiles_x, tiles_y, big, m, err, ncores, tail_bytes;
+	struct pvrsgx_sgx544_tiling tiling;
 	bool scene = tj->scene.nkicks;
 
 	if (sdev->family->core != PVRSGX_CORE_SGX544 || !e->vdm_addr)
@@ -605,8 +611,12 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 	/* The tiles of the render's surface, from the command's tile range. */
 	tiles_x = tj->xfer.base.last_tile_x - tj->xfer.base.first_tile_x + 1;
 	tiles_y = tj->xfer.base.last_tile_y - tj->xfer.base.first_tile_y + 1;
-	/* The tail pointers are a square of the larger side, rounded up to a power of two. */
-	m = max(tiles_x, tiles_y) - 1;
+	/*
+	 * The tail pointers are a square of the larger side of the macrotile grid,
+	 * rounded up to a power of two.
+	 */
+	pvrsgx_sgx544_tiling(tiles_x, tiles_y, &tiling);
+	m = tiling.grid * max(tiling.mt_x, tiling.mt_y) - 1;
 	for (big = 1; m; m >>= 1)
 		big <<= 1;
 
@@ -747,6 +757,23 @@ static void ta_wr(struct pvrsgx_device *sdev, u32 reg, u32 val)
 {
 	drm_dbg(&sdev->base, "ta: 0x%04x = 0x%08x\n", reg, val);
 	sgx_wr(sdev, reg, val);
+}
+
+/*
+ * The last tile and the macrotile registers, from the job's tile range
+ * (pvrsgx_sgx544_tiling(); sgx544-a31.md, rounds 15, 17 and 32).
+ */
+static void ta_wr_tiling(struct pvrsgx_device *sdev, const struct pvrsgx_job *job)
+{
+	const struct drm_powervr_sgx_cmd_transfer *t = &job->transfer.xfer.base;
+	struct pvrsgx_sgx544_tiling tiling;
+
+	pvrsgx_sgx544_tiling(t->last_tile_x - t->first_tile_x + 1, t->last_tile_y - t->first_tile_y + 1,
+			     &tiling);
+	ta_wr(sdev, SGX544_TA_MTILE_X, tiling.mtile_x);
+	ta_wr(sdev, SGX544_TA_MTILE_Y, tiling.mtile_y);
+	ta_wr(sdev, SGX544_TA_TILE_WH, ta_last_tile(job));
+	ta_wr(sdev, SGX544_TA_MT_TILES, tiling.mt_tiles);
 }
 
 /*
@@ -894,10 +921,7 @@ static int ta_pass(struct pvrsgx_job *job)
 	if (READ_ONCE(pvrsgx_sgx544_ta_3d_base))
 		ta_wr(sdev, SGX_CR_BIF_3D_REQ_BASE, ta->pb->base);
 	ta_wr(sdev, SGX544_TA_TILE_X, SGX544_TA_TILE_NONE_VAL);
-	ta_wr(sdev, SGX544_TA_TILE_Y, SGX544_TA_TILE_XY_RAW_RENDER);
-	ta_wr(sdev, SGX544_TA_TILE_Z, SGX544_TA_TILE_XY_RAW_RENDER);
-	ta_wr(sdev, SGX544_TA_TILE_WH, ta_last_tile(job));
-	ta_wr(sdev, SGX544_TA_TILE_FLAGS, SGX544_TA_TILE_FLAGS_RENDER_VAL);
+	ta_wr_tiling(sdev, job);
 	ta_wr(sdev, SGX544_TA_TILE_TA_FLAGS, SGX544_TA_TILE_TA_FLAGS_RENDER_VAL);
 	/*
 	 * The region array: the TA marks it and the 3D walks it, so both take the
@@ -1231,10 +1255,7 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	/* The tiling set: core 0's region headers, the first kick's stream, a draw's 0x0218. */
 	ta_wr(sdev, SGX_CR_BIF_TA_REQ_BASE, ta->pb->base);
 	ta_wr(sdev, SGX544_TA_TILE_X, SGX544_TA_TILE_NONE_VAL);
-	ta_wr(sdev, SGX544_TA_TILE_Y, SGX544_TA_TILE_XY_RAW_RENDER);
-	ta_wr(sdev, SGX544_TA_TILE_Z, SGX544_TA_TILE_XY_RAW_RENDER);
-	ta_wr(sdev, SGX544_TA_TILE_WH, ta_last_tile(job));
-	ta_wr(sdev, SGX544_TA_TILE_FLAGS, SGX544_TA_TILE_FLAGS_RENDER_VAL);
+	ta_wr_tiling(sdev, job);
 	ta_wr(sdev, SGX544_TA_TILE_TA_FLAGS, SGX544_TA_TILE_TA_FLAGS_DRAW_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_RGN, s->region_headers[SGX544_TA_SCENE_CORE]);
 	ta_wr(sdev, SGX544_TA_TILE_TAIL, scene_tail(ta, SGX544_TA_SCENE_CORE));

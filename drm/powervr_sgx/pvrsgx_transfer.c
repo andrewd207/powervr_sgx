@@ -200,15 +200,49 @@ static void ta_step(struct pvrsgx_sgx544_ta_scene *s, enum pvrsgx_sgx544_ta_step
 	s->nsteps++;
 }
 
+/* A macrotile's side in tiles, for @tiles in a grid of @grid. */
+static u32 sgx544_mt_side(u32 tiles, u32 grid)
+{
+	return round_up(DIV_ROUND_UP(tiles, grid), PVRSGX_SGX544_MT_SIDE_ALIGN);
+}
+
+/* A boundary register: the 2 x 2 grid's one boundary three times, or the 4 x 4's three. */
+static u32 sgx544_mtile(u32 side, u32 grid)
+{
+	u32 second = grid == PVRSGX_SGX544_MT_GRID_LARGE ? 2 * side : side;
+	u32 third = grid == PVRSGX_SGX544_MT_GRID_LARGE ? 3 * side : side;
+
+	return FIELD_PREP(PVRSGX_SGX544_MTILE_FIRST_MASK, side) |
+	       FIELD_PREP(PVRSGX_SGX544_MTILE_SECOND_MASK, second) |
+	       FIELD_PREP(PVRSGX_SGX544_MTILE_THIRD_MASK, third);
+}
+
+void pvrsgx_sgx544_tiling(u32 tiles_x, u32 tiles_y, struct pvrsgx_sgx544_tiling *t)
+{
+	t->grid = tiles_x * tiles_y >= PVRSGX_SGX544_MT_GRID_LARGE_MIN_TILES ?
+		  PVRSGX_SGX544_MT_GRID_LARGE : PVRSGX_SGX544_MT_GRID_SMALL;
+	t->mt_x = sgx544_mt_side(tiles_x, t->grid);
+	t->mt_y = sgx544_mt_side(tiles_y, t->grid);
+	t->entries = t->grid * t->mt_x * t->grid * t->mt_y;
+	t->mtile_x = sgx544_mtile(t->mt_x, t->grid) |
+		     (t->grid == PVRSGX_SGX544_MT_GRID_LARGE ? PVRSGX_SGX544_MTILE_GRID_LARGE_FLAG : 0);
+	t->mtile_y = sgx544_mtile(t->mt_y, t->grid);
+	t->mt_tiles = t->mt_x * t->mt_y;
+}
+
 int pvrsgx_sgx544_ta_plan(struct pvrsgx_sgx544_ta_scene *s, const u64 *vdm, u32 nkicks,
 			  u64 region_headers, u32 core_stride, u32 tiles_x, u32 tiles_y)
 {
 	memset(s, 0, sizeof(*s));
 	if (!nkicks || nkicks > PVRSGX_SGX544_MAX_TA_KICKS || !tiles_x || !tiles_y)
 		return -EINVAL;
-	/* Each core's array apart from the last's (sgx544-a31.md, "Twenty-seventh round"). */
+	pvrsgx_sgx544_tiling(tiles_x, tiles_y, &s->tiling);
+	/*
+	 * Each core's array apart from the last's, every tile of the macrotile
+	 * grid in each (sgx544-a31.md, "Twenty-seventh round", round 32).
+	 */
 	if (core_stride && (core_stride % PVRSGX_SGX544_REGION_CORE_ALIGN ||
-			    core_stride < tiles_x * tiles_y * PVRSGX_SGX544_REGION_ENTRY_BYTES))
+			    core_stride < s->tiling.entries * PVRSGX_SGX544_REGION_ENTRY_BYTES))
 		return -EINVAL;
 
 	s->ncores = core_stride ? PVRSGX_SGX544_MAX_CORES : PVRSGX_SGX544_TA_CORES;
@@ -414,20 +448,29 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 		if (err)
 			return err;
 		/*
-		 * Every core's array past core 0's (whose extent the transfer's table
-		 * checks) mapped in the client's VM, on a part with that many cores.
+		 * Every core's array mapped in the client's VM, on a part with that
+		 * many cores: an entry for every tile of the macrotile grid, which
+		 * reaches past the target's own tiles that the transfer's table checks.
 		 */
 		if (tj->scene.ncores > sdev->num_cores)
 			return -EOPNOTSUPP;
-		for (u32 c = 1; c < tj->scene.ncores; c++)
+		for (u32 c = 0; c < tj->scene.ncores; c++)
 			if (!pvrsgx_cmd_mapped(vm, tj->scene.region_headers[c],
 					       (u64)PVRSGX_SGX544_REGION_ENTRY_BYTES *
-					       DIV_ROUND_UP(width, BIT(SGX544_RENDER_TILE_LOG2)) *
-					       DIV_ROUND_UP(height, BIT(SGX544_RENDER_TILE_LOG2))))
+					       tj->scene.tiling.entries))
 				return -EINVAL;
 		/* The first kick's stream is the one ext 7's pass names (pvrsgx_ta.c). */
 		rj->kick[0].base.vdm_base = vdm[0];
 		rj->nkicks = 1;
+	} else {
+		/* The 3D alone walks one array, every tile of the grid. */
+		struct pvrsgx_sgx544_tiling t;
+
+		pvrsgx_sgx544_tiling(DIV_ROUND_UP(width, BIT(SGX544_RENDER_TILE_LOG2)),
+				     DIV_ROUND_UP(height, BIT(SGX544_RENDER_TILE_LOG2)), &t);
+		if (!pvrsgx_cmd_mapped(vm, rj->render.sgx544_render.region_headers_addr,
+				       (u64)PVRSGX_SGX544_REGION_ENTRY_BYTES * t.entries))
+			return -EINVAL;
 	}
 
 	/* The transfer the blit sends, checked by the transfer's own tables. */
@@ -606,14 +649,13 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 #define SGX544_XFER_REG_0490			0x0490
 #define SGX544_XFER_REG_04CC			0x04cc
 #define SGX544_XFER_REG_04DC			0x04dc
-#define SGX544_XFER_REG_0520			0x0520
-#define SGX544_XFER_REG_0524			0x0524
-#define SGX544_XFER_REG_0528			0x0528
+/* The 3D's copies of the TA's macrotile registers (pvrsgx_sgx544_tiling()). */
+#define SGX544_XFER_MTILE_X			0x0520
+#define SGX544_XFER_MTILE_Y			0x0524
+#define SGX544_XFER_MT_TILES			0x0528
 #define SGX544_XFER_STOCK_ONE_VAL		1	/* 0x048c and 0x0490 */
 #define SGX544_XFER_STOCK_04CC_VAL		0x188
 #define SGX544_XFER_STOCK_04DC_VAL		0x400
-#define SGX544_XFER_STOCK_0520_VAL		0x01004004	/* 0x0520 and 0x0524 */
-#define SGX544_XFER_STOCK_0528_VAL		0x10
 
 /* A render with per-core arrays: its per-frame buffer for each core's 0x050c, else 0. */
 static u32 sgx544_frame_3d(const struct pvrsgx_job *job)
@@ -627,10 +669,14 @@ static u32 sgx544_frame_3d(const struct pvrsgx_job *job)
 void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 {
 	struct pvrsgx_device *sdev = job->ctx->sdev;
+	const struct drm_powervr_sgx_cmd_transfer *t = &job->transfer.xfer.base;
+	struct pvrsgx_sgx544_tiling tiling;
 	u32 rgn;
 
 	if (!pvrsgx_transfer_sgx544_render(job))
 		return;
+	pvrsgx_sgx544_tiling(t->last_tile_x - t->first_tile_x + 1, t->last_tile_y - t->first_tile_y + 1,
+			     &tiling);
 	/* The region headers and the array the core walks, all at the headers. */
 	rgn = (u32)job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
 
@@ -661,9 +707,9 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 	sgx_wr(sdev, SGX544_XFER_REG_0490, SGX544_XFER_STOCK_ONE_VAL);
 	sgx_wr(sdev, SGX544_XFER_REG_04CC, SGX544_XFER_STOCK_04CC_VAL);
 	sgx_wr(sdev, SGX544_XFER_REG_04DC, SGX544_XFER_STOCK_04DC_VAL);
-	sgx_wr(sdev, SGX544_XFER_REG_0520, SGX544_XFER_STOCK_0520_VAL);
-	sgx_wr(sdev, SGX544_XFER_REG_0524, SGX544_XFER_STOCK_0520_VAL);
-	sgx_wr(sdev, SGX544_XFER_REG_0528, SGX544_XFER_STOCK_0528_VAL);
+	sgx_wr(sdev, SGX544_XFER_MTILE_X, tiling.mtile_x);
+	sgx_wr(sdev, SGX544_XFER_MTILE_Y, tiling.mtile_y);
+	sgx_wr(sdev, SGX544_XFER_MT_TILES, tiling.mt_tiles);
 }
 
 /* Write the 0x1c0-byte transfer command into the context's ring. */

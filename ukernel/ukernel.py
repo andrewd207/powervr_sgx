@@ -2695,6 +2695,9 @@ def render_3d_kick(a):
     a.st_sa(SA_SELF, SC_XFER, 16)                   # the context in flight
     a.i(f"limm r5, #{XR_WAIT_BOTH}")
     a.st_sa(SA_SELF, SC_XFER_RENDER, 5)             # both halves to come
+    a.i("limm r5, #0")
+    a.st_sa(SA_SELF, SC_XR_FREE_ACKS, 5)            # no b0 yet
+    a.st_sa(SA_SELF, SC_XR_FREE_AFTER_END, 5)
     if XFER_CACHE_INVAL:
         a.cache_inval(DCU_INVAL)
         a.cache_inval(TCU_INVAL)
@@ -2729,9 +2732,26 @@ def render_3d_done(a):
     a.i("and r4, r2, r3")
     a.i("test.and.eq p0, r4, r4")                   # an end-of-tile alone: not the end
     a.i("(p0) ba xr_wait")
-    a.i(f"limm r3, #{~XR_WAIT_END & 0xffffffff:#x}")
+    if XR_FREE_AFTER_END:
+        a.i(f"limm r1, #{XR_WAIT_FREE}")            # b18 in: now a b0 after it
+        a.i(f"limm r3, #{XR_KEEP_ALL:#x}")
+    else:
+        a.i(f"limm r3, #{~XR_WAIT_END & 0xffffffff:#x}")
     a.i("ba xr_half")
-    a.label("xr_free")
+    a.label("xr_free")                              # free_done has acked this b0
+    a.i(f"ld.a.d r4, r17, #{SC_XR_FREE_ACKS} [moe]")
+    a.i("wdf")
+    a.inc32(4, 5)
+    a.st_sa(SA_SELF, SC_XR_FREE_ACKS, 4)
+    a.i(f"limm r5, #{XR_WAIT_END}")
+    a.i("and r5, r1, r5")
+    a.i("test.and.ne p0, r5, r5")                   # b18 still to come
+    a.i("(p0) ba xr_free_counted")
+    a.i(f"ld.a.d r4, r17, #{SC_XR_FREE_AFTER_END} [moe]")
+    a.i("wdf")
+    a.inc32(4, 5)
+    a.st_sa(SA_SELF, SC_XR_FREE_AFTER_END, 4)
+    a.label("xr_free_counted")
     a.i(f"limm r3, #{~XR_WAIT_FREE & 0xffffffff:#x}")
     a.label("xr_half")                              # r1 = SC_XFER_RENDER, r3 = keep mask
     a.i("and r1, r1, r3")

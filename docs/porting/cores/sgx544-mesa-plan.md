@@ -553,12 +553,15 @@ two things open (below).
   triangle and `full`, and 2048 x 1536 `full`. The limits (`sgx_core.c`) are 2048 a side.
 - Open: about half the 2048 x 1536 triangle runs lose 1-3 hypotenuse pixels (one covered
   pixel of a quad); the cause is not found.
-- Open: the TA clamps window coordinates at about 3072, so geometry far past the target
-  needs clipping first; sgx_tri544's `full` uses two triangles there.
+- Clipping: with the TA's viewport (round 38) a vertex far past the target is clipped,
+  not clamped (`slope=K`, `full=K`); round 32's clamp was of window coordinates.
 - sgx_tri544 takes `size=N` or `size=WxH` up to 2048, and `far=N` for the triangle's far
   vertex.
 
-**The viewport transform (C 2026-12-15, PC only; not run on the tablet).**
+**The viewport transform (C 2026-12-15; replaced by the TA's own viewport, round 38).**
+- **Now:** the vertex program hands the TA clip coordinates and the 18-word state block's
+  viewport group maps them (sgx544-a31.md round 38); `lower_viewport()` is gone. What
+  follows is the earlier design, kept for the record.
 - **Where:** the vertex program. The TA state block of this core has no viewport group (12
   words, as the hardware's own draw), and that draw's vertices are window coordinates, so the
   program maps `gl_Position` itself, after its own work and the polygon offset:
@@ -634,7 +637,7 @@ it; the rest is a loud stub on blocker 1 (section 4).
      object format (the 4-component form is the one that ran).
   3. That a vertex output of w other than 1 interpolates correctly (o3, above).
 
-**Many draws, depth and cull (C 2026-12-15, HW; sgx544-a31.md round 35).**
+**Many draws, depth and cull (C 2026-12-15, HW; sgx544-a31.md rounds 35 and 38).**
 - **Draws:** a frame's draws run in one TA kick from one VDM stream (a state entry and the
   draw each, then one terminate frame), up to 128 a frame; a later draw with the same state
   sends the 4-word block. `sgx_tri544 draw4` and `draw8` are exact on the tablet.
@@ -642,8 +645,10 @@ it; the rest is a loud stub on blocker 1 (section 4).
   background depth. LESS, LEQUAL, the mask off, clear depths 1.0 and 0.5: exact. No depth
   buffer is stored or loaded (one render needs none).
 - **Loud stubs:** past 128 draws a draw is dropped (a split frame needs a background load:
-  its form is unknown). Face culling: the MTE word's b0-1 cull nothing on this core and the
-  field is not found yet, so both faces are drawn (logged once).
+  its form is unknown).
+- **Cull (round 38):** the 18-word state block (the TA's viewport, MTE 0x00088000 | cull)
+  culls in its b0-1; back, front, and both with a CW front are exact. FRONT_AND_BACK draws
+  are not sent.
 
 ### M3. The first clear and flat triangle through Mesa
 
@@ -701,10 +706,10 @@ it; the rest is a loud stub on blocker 1 (section 4).
 
 ## 4. Blockers known today
 
-1. **Face culling (round 35).** The MTE word's b0-1 cull nothing on this core; b16 is
-   needed to draw. MTE b9-15 and b29-31 and the ISPA's unknown bits are untried. Until
-   the field is found a culling draw draws both faces (LOUD STUB). Varyings (the old
-   blocker 1) are solved: round 34/35.
+1. **Edge quads lost on large targets (round 38).** From 512 x 512 up a long edge loses a
+   few 2 x 2 quads that straddle it, different ones each run (also the 2048 x 1536
+   hypotenuse pixels in the multi-tile notes). Face culling (the old blocker 1) works:
+   round 38.
 2. **The register numbering of the move/pack (0x07, 0x08) and the integer classes.**
    - Probes are queued. Until then the backend cannot place a move's source or a pack's
      destination except as the one HW word (dst o0).
@@ -733,8 +738,8 @@ it; the rest is a loud stub on blocker 1 (section 4).
    - **Texture state words:** only one size/format is known.
    - **Depth/stencil:** the depth test works within a render (round 35); stencil and a
      stored or loaded depth buffer are untried.
-   - **Face culling:** the cull field is not found on this core (round 35); both faces
-     are drawn.
+   - **Face culling:** works with the TA's viewport (round 38); a window target (negative
+     y scale) is untested.
    - **o0 persists across runs** (HW): every hardware test must change its expected colour
      between runs, or it can pass on a stale value.
 
@@ -967,11 +972,12 @@ Success, in order:
    page flips each swap) and kmscube runs the count and exits with no `drmModePageFlip` or
    `drmModeAddFB2` error. An `AddFB2` failure points at the pitch (6.3).
 3. The picture: kmscube's smooth mode draws a cube of 6 faces (one `glDrawArrays` strip each),
-   face culling on, a colour gradient (varying colours), spinning on a black background. Today the GPU side draws 3
-   per frame and has no face culling, so look for: black with some of the cube's faces
-   (up to three; which ones changes with the draw order), the faces that are drawn
-   are the right colours, and back faces may overdraw front ones (no culling). That is the
-   draw limit and the missing culling, not a scanout fault. The scanout is right if
+   face culling on, a colour gradient (varying colours), spinning on a black background. The
+   GPU side draws all 6 per frame in one TA kick and culls in the TA (round 38), so the
+   front faces alone should show. Inside-out faces (the far side drawn, the near side
+   missing) would mean the cull is inverted on a window, whose y scale is negative: the
+   one cull direction not yet run. A build without culling (before round 38) draws back
+   faces too, which may overdraw front ones: not a scanout fault. The scanout is right if
    the frames are not torn, shifted (a wrong pitch skews diagonally) or colour-swapped
    (red and blue exchanged would point at the format), and the image is full-frame 2048 x 1536.
 4. A black screen throughout with no error: the GPU wrote nothing, or the page flip scanned a

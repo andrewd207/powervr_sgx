@@ -319,3 +319,48 @@ fa b840214a 90807982 => fa  b840214a 90807982  sopwm pa2~, dstfmt=1~, pa2~, src1
 fb e0000480 91813002 => fb  e0000480 91813002  sopwm pa0~, dstfmt=0~, sa9~, src1fmt=0~, #0~, src2fmt=0~, c1=8~, c2=0~, mask=3~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
 fc e0000480 91817002 => fc  e0000480 91817002  sopwm pa0~, dstfmt=0~, sa9~, src1fmt=0~, #0~, src2fmt=0~, c1=8~, c2=0~, mask=7~, cop=0, aop=0, end=0~, nosched=0~, skipinv=1~
 fd f010264a c8800806 => fd  f010264a c8800806  fpma pa0~, dstfmt=0~, pa0~, src0fmt=1~, sa12~, src1fmt=1~, sa10~, src2fmt=1~, c0=0~, c1=0~, c2=0~, a0=0~, a1c=0~, a2c=0~, s0neg=0~, sat=1?, rpt=0~, end=0~, nosched=0~, skipinv=1~
+
+# The texture-sample class 0x1c of 2026-12-14 (usse2-isa.md, "0x1c: texture
+# reads"): real compiled words from the smp lab (usse2/lab/smp/) and the ext
+# lab, each varying one property. The register numbers count pairs of 32-bit
+# registers (the fma's convention), so sa5 is the uniform at sa10 and pa2 the
+# varying at pa4. Indices 100-10e keep clear of the ranges above.
+#
+#  100  the dependent 2D read, highp: smp.2d pa0, pa0, sa0, #0 (s0_vv,
+#       texture2D(s, a.xy * b.xy); the coordinate is the multiply's pair 0)
+#  101  the swizzled coordinate a.zw (s3_swz): pair 1 = pa2-pa3
+#  102  bias from a uniform (e_biasu): lod=1, lodsrc sa5 = the uniform at sa10
+#  103  bias from a varying (e_biasv): lodsrc pa2 = pair 2 = pa4, the float
+#       varying f (the third iteration entry)
+#  104  explicit lod (e_lodext, texture2DLodEXT): lod=2, skipinv
+#  105  gradients (e_gradext): lod=3, lodsrc r125 = i1, the derivative's home
+#  106  mediump and lowp alike (p_med, p_low): f16 coordinate, h3 set; a lowp
+#       read is byte-identical to a mediump one
+#  107  cube (d_cube, textureCube): dim=2, the coordinate normalised into i0
+#       (r124) by the words before it
+#  108  vertex lod (v_lod0): coordinate pair 0 = the multiply's result
+#  109  vertex plain texture2D (v_texpl): lod=2 with the lod value staged by
+#       the secondary program; coordinate pair 2 = q.xy
+#  10a  the loop read (lp_one): coordinate and destination in the r bank
+#  10b  the second of two reads (lp_two): pair 1, both reads drc=0
+#  10c  the uniform coordinate (s2_u): the read sits in the secondary update
+#       program; its fields do not decode with the main-program layout
+#  10d  gradients from i0 (ext xl_grad): lodsrc r124
+#  10e  the sample-plus-add frame (lm0): the sample writes r0, the coordinate
+#       is the multiply's pair 2
+
+100 e0000000 e0010484 => 100  e0000000 e0010484  smp skipinv=0~, dim=1~, lod=0, f16=0~, pa0~, sa0~, #0~, pa0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
+101 e0004000 e0010484 => 101  e0004000 e0010484  smp skipinv=0~, dim=1~, lod=0, f16=0~, pa1~, sa0~, #0~, pa0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
+102 f0000005 e0000584 => 102  f0000005 e0000584  smp skipinv=0~, dim=1~, lod=1, f16=0~, pa0~, sa0~, sa5~, pa0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
+103 e0000002 e0000584 => 103  e0000002 e0000584  smp skipinv=0~, dim=1~, lod=1, f16=0~, pa0~, sa0~, pa2~, pa0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
+104 f0000005 e0800684 => 104  f0000005 e0800684  smp skipinv=1~, dim=1~, lod=2, f16=0~, pa0~, sa0~, sa5~, pa0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
+105 c000007d e0800784 => 105  c000007d e0800784  smp skipinv=1~, dim=1~, lod=3, f16=0~, pa0~, sa0~, r125~, pa0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
+106 e0000000 e001048c => 106  e0000000 e001048c  smp skipinv=0~, dim=1~, lod=0, f16=1~, pa0~, sa0~, #0~, pa0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
+107 e01f0000 e0010880 => 107  e01f0000 e0010880  smp skipinv=0~, dim=2~, lod=0, f16=0~, r124~, sa0~, #0~, pa0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
+108 f0000005 e080c684 => 108  f0000005 e080c684  smp skipinv=1~, dim=1~, lod=2, f16=0~, pa0~, sa0~, sa5~, pa0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0xc, raw[h19-22]=0x0
+109 f0008005 e080c684 => 109  f0008005 e080c684  smp skipinv=1~, dim=1~, lod=2, f16=0~, pa2~, sa0~, sa5~, pa0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0xc, raw[h19-22]=0x0
+10a e0404000 e001c400 => 10a  e0404000 e001c400  smp skipinv=0~, dim=1~, lod=0, f16=0~, r1~, sa0~, #0~, r2~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0xc, raw[h19-22]=0x0
+10b e0204000 e0010484 => 10b  e0204000 e0010484  smp skipinv=0~, dim=1~, lod=0, f16=0~, pa1~, sa0~, #0~, pa1~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
+10c a1414000 e0810684 => 10c  a1414000 e0810684  smp skipinv=1~, dim=1~, lod=2, f16=0~, pa5~, pa0~, #0~, pa10~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
+10d c000007c e0800784 => 10d  c000007c e0800784  smp skipinv=1~, dim=1~, lod=3, f16=0~, pa0~, sa0~, r124~, pa0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0x0, raw[h19-22]=0x0
+10e e0008000 e001c404 => 10e  e0008000 e001c404  smp skipinv=0~, dim=1~, lod=0, f16=0~, pa2~, sa0~, #0~, r0~, drc=0~, raw[h1]=0x0, raw[h4-6]=0x0, raw[h12-15]=0xc, raw[h19-22]=0x0

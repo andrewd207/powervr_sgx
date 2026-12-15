@@ -293,7 +293,7 @@ static void scangrab_fb_info_get(int fd, uint32_t fb_id, scangrab_fb_info *out)
 }
 
 /*
- * MAP_DUMB + mmap the framebuffer read-only, cached per (fb_id, handle),
+ * MAP_DUMB + mmap the framebuffer read-only, cached per fb_id,
  * so repeated grabs of the same buffer do no ioctls.
  */
 static const void *scangrab_map_fb(int fd, const scangrab_fb_info *info,
@@ -302,8 +302,13 @@ static const void *scangrab_map_fb(int fd, const scangrab_fb_info *info,
 	unsigned i;
 
 	for (i = 0; i < scangrab_map_count; i++)
-		if (scangrab_maps[i].fb_id == info->fb_id &&
-		    scangrab_maps[i].handle == info->handle) {
+		if (scangrab_maps[i].fb_id == info->fb_id) {
+			/* GETFB hands out a new GEM handle each call: drop the extra one */
+			if (info->handle != scangrab_maps[i].handle) {
+				struct drm_gem_close gc = { .handle = info->handle };
+
+				ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
+			}
 			*out_size = scangrab_maps[i].size_bytes;
 			return scangrab_maps[i].addr;
 		}

@@ -268,7 +268,7 @@ main(int argc, char **argv)
          r_hi = (int)x;
          n_row++;
       }
-      if (r_lo == want_lo && r_hi == want_hi && n_row == r_hi - r_lo + 1)
+      if (r_lo == want_lo && r_hi == want_hi && n_row == (r_lo < 0 ? 0 : r_hi - r_lo + 1))
          continue;
       printf("  row %u: %d differ, x %d-%d (expected %d-%d)\n", y, n_row, r_lo, r_hi, want_lo,
              want_hi);

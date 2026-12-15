@@ -26,6 +26,7 @@
 #include "sgx_context.h"
 #include "sgx_core.h"
 #include "sgx_csb.h"
+#include "sgx_prim.h"
 #include "sgx_program.h"
 #include "sgx_resource.h"
 #include "sgx_screen.h"
@@ -846,65 +847,6 @@ expanded_prim(enum mesa_prim mode)
    return mode == MESA_PRIM_TRIANGLE_FAN || mode == MESA_PRIM_LINE_STRIP ||
           mode == MESA_PRIM_LINE_LOOP || mode == MESA_PRIM_QUADS ||
           mode == MESA_PRIM_QUAD_STRIP || mode == MESA_PRIM_POLYGON;
-}
-
-/* how many vertices the list has (the count already trimmed to whole
- * primitives) */
-static unsigned
-expanded_count(enum mesa_prim mode, unsigned count)
-{
-   switch (mode) {
-   case MESA_PRIM_TRIANGLE_FAN:
-   case MESA_PRIM_POLYGON:
-      return (count - 2) * 3;
-   case MESA_PRIM_TRIANGLE_STRIP:
-      return (count - 2) * 3;
-   case MESA_PRIM_LINE_STRIP:
-      return 2 * (count - 1);
-   case MESA_PRIM_LINE_LOOP:
-      return 2 * count;
-   case MESA_PRIM_QUADS:
-      return count / 4 * 6;
-   case MESA_PRIM_QUAD_STRIP:
-      return (count / 2 - 1) * 6;
-   default:
-      return count;
-   }
-}
-
-/* the list's i-th vertex, as an offset into the draw */
-static unsigned
-expanded_vertex(enum mesa_prim mode, unsigned i, unsigned out_count)
-{
-   switch (mode) {
-   case MESA_PRIM_TRIANGLE_FAN:
-   case MESA_PRIM_POLYGON:
-      return i % 3 == 0 ? 0 : i / 3 + i % 3;
-   /* a quad's two triangles keep its winding and both end on its last
-    * vertex, GL's provoking vertex for quads: 0 1 3, 1 2 3 */
-   case MESA_PRIM_QUADS: {
-      static const uint8_t quad[6] = {0, 1, 3, 1, 2, 3};
-      return i / 6 * 4 + quad[i % 6];
-   }
-   /* a strip's quad is 2q, 2q+1, 2q+3, 2q+2 around, its last vertex 2q+3:
-    * 0 1 3, 2 0 3 */
-   case MESA_PRIM_QUAD_STRIP: {
-      static const uint8_t quad[6] = {0, 1, 3, 2, 0, 3};
-      return i / 6 * 2 + quad[i % 6];
-   }
-   /* a strip's triangle t is t, t+1, t+2, its odd ones t+1, t, t+2 (GL's
-    * order, so every triangle keeps the strip's winding) */
-   case MESA_PRIM_TRIANGLE_STRIP: {
-      static const uint8_t odd[3] = {1, 0, 2};
-      return i / 3 + (i / 3 & 1 ? odd[i % 3] : i % 3);
-   }
-   case MESA_PRIM_LINE_STRIP:
-      return (i + 1) / 2;
-   case MESA_PRIM_LINE_LOOP:
-      return i == out_count - 1 ? 0 : (i + 1) / 2;
-   default:
-      return i;
-   }
 }
 
 /* An indexed draw's n indices as 16-bit offsets from the lowest, and the
@@ -1881,7 +1823,7 @@ vcache_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
 
    if (!u_trim_pipe_prim(info->mode, &count))
       return false;
-   out_count = expand ? expanded_count(info->mode, count) : count;
+   out_count = expand ? sgx_expanded_count(info->mode, count) : count;
    if (!ctx->vcache || out_count < 3 || n_fetch > PIPE_MAX_ATTRIBS ||
        (info->mode != MESA_PRIM_TRIANGLES && !expand))
       return false;
@@ -1935,7 +1877,7 @@ vcache_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
       uint16_t *ix;
 
       for (unsigned i = 0; i < out_count; i++) {
-         unsigned k = expand ? expanded_vertex(info->mode, i, out_count) : i;
+         unsigned k = expand ? sgx_expanded_vertex(info->mode, i, out_count) : i;
          unsigned index =
             info->index_size
                ? get_index(info, indices, draw->start + k) + draw->index_bias
@@ -1966,7 +1908,7 @@ vcache_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
       fetch_vertices(f, n_fetch, lo, hi - lo + 1, verts, vertex_dwords);
       ix = (uint16_t *)((uint8_t *)verts + vbytes);
       for (unsigned i = 0; i < out_count; i++) {
-         unsigned k = expand ? expanded_vertex(info->mode, i, out_count) : i;
+         unsigned k = expand ? sgx_expanded_vertex(info->mode, i, out_count) : i;
          unsigned index =
             info->index_size
                ? get_index(info, indices, draw->start + k) + draw->index_bias
@@ -2173,7 +2115,7 @@ zc_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
       return false;
    if (info->mode == MESA_PRIM_TRIANGLE_STRIP && count > SGXWS_MAX_INDICES)
       return false;
-   out_count = list ? expanded_count(info->mode, count) : count;
+   out_count = list ? sgx_expanded_count(info->mode, count) : count;
    /* a vertex program that reads no attribute takes the gather (sgxws_draw
     * tells zero-copy from it by its fetches) */
    if (!out_count || !n_fetch || n_fetch > PIPE_MAX_ATTRIBS)
@@ -2202,7 +2144,7 @@ zc_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
       if (!ix32 || !(ix = index_staging(ctx, out_count)))
          return false;
       for (unsigned i = 0; i < out_count; i++) {
-         unsigned k = list ? expanded_vertex(info->mode, i, out_count) : i;
+         unsigned k = list ? sgx_expanded_vertex(info->mode, i, out_count) : i;
 
          ix32[i] =
             info->index_size
@@ -2332,7 +2274,7 @@ sgx_draw_fini(struct sgx_context *ctx)
    ctx->vcache = NULL;
 }
 
-/* The corner of an expanded primitive (expanded_vertex's order) that is
+/* The corner of an expanded primitive (sgx_expanded_vertex's order) that is
  * GL's provoking vertex: the last, as listed, for every primitive (a strip's
  * odd triangle t+1, t, t+2 ends on t+2, a line loop's closing line on 0);
  * a polygon's first; the first with flatshade_first (a fan's t+1, a
@@ -2373,7 +2315,7 @@ xfb_scratch(struct sgx_context *ctx)
 }
 
 /* Transform feedback (sgx_xfb, docs/GL3.md H4): the draw as a list of
- * its primitives' vertices in GL's order (expanded_vertex: a strip's odd
+ * its primitives' vertices in GL's order (sgx_expanded_vertex: a strip's odd
  * triangles t+1, t, t+2, a fan's 0, t+1, t+2), each gathered on its own with
  * its number in the capture in the slot input, so the vertex program runs
  * once for each and stores it at its buffers' address (SGX_K_XFB) + number *
@@ -2396,7 +2338,7 @@ xfb_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
 
    if (!u_trim_pipe_prim(mode, &count))
       return 0;
-   full = out = list ? count : expanded_count(mode, count);
+   full = out = list ? count : sgx_expanded_count(mode, count);
    switch (u_reduced_prim(mode)) {
    case MESA_PRIM_POINTS:
       d->prim = SGXWS_POINTS;
@@ -2459,7 +2401,7 @@ xfb_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
             unsigned prim = i / per, c = i % per,
                      pc = provoking_corner(mode, per, prim, first);
 
-            k = expanded_vertex(mode,
+            k = sgx_expanded_vertex(mode,
                                 prim * per +
                                    (c + pc + 1 + (first ? per - 1 : 0)) % per,
                                 full);
@@ -2520,7 +2462,7 @@ flat_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
 
    if (!u_trim_pipe_prim(mode, &count))
       return;
-   out = list ? count : expanded_count(mode, count);
+   out = list ? count : sgx_expanded_count(mode, count);
    if (u_reduced_prim(mode) == MESA_PRIM_LINES) {
       d->prim = SGXWS_LINES;
       per = 2;
@@ -2539,8 +2481,8 @@ flat_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
       for (unsigned i = p0; i < p0 + np; i++) {
          unsigned prim = i / per,
                   pv = prim * per + provoking_corner(mode, per, prim, first);
-         unsigned k = list ? i : expanded_vertex(mode, i, out),
-                  kp = list ? pv : expanded_vertex(mode, pv, out);
+         unsigned k = list ? i : sgx_expanded_vertex(mode, i, out),
+                  kp = list ? pv : sgx_expanded_vertex(mode, pv, out);
          uint32_t index = info->index_size
                              ? get_index(info, indices, draw->start + k) +
                                   draw->index_bias
@@ -2595,7 +2537,7 @@ merged_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
       unsigned count = draws[n].count;
 
       if (u_trim_pipe_prim(mode, &count))
-         total += expanded_count(mode, count);
+         total += sgx_expanded_count(mode, count);
       if (total > SGXWS_MAX_INDICES)
          return false;
    }
@@ -2608,9 +2550,9 @@ merged_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
 
       if (!u_trim_pipe_prim(mode, &count))
          continue;
-      out_count = expanded_count(mode, count);
+      out_count = sgx_expanded_count(mode, count);
       for (unsigned i = 0; i < out_count; i++) {
-         unsigned k = draws[n].start + expanded_vertex(mode, i, out_count);
+         unsigned k = draws[n].start + sgx_expanded_vertex(mode, i, out_count);
          uint32_t index = info->index_size
                              ? get_index(info, indices, k) + draws[n].index_bias
                              : k;
@@ -3250,7 +3192,7 @@ sgx_draw_vbo_impl(struct pipe_context *pctx, const struct pipe_draw_info *info,
          list = true;
          d.prim = SGXWS_TRIANGLES;
       }
-      out_count = list ? expanded_count(info->mode, count) : count;
+      out_count = list ? sgx_expanded_count(info->mode, count) : count;
       if (!out_count)
          continue;
       if (xfb && ctx->xfb_pass != SGX_XFB_DRAW) {
@@ -3363,7 +3305,7 @@ sgx_draw_vbo_impl(struct pipe_context *pctx, const struct pipe_draw_info *info,
                break;
             for (unsigned i = 0; i < np; i++) {
                unsigned k = list
-                               ? expanded_vertex(info->mode, p0 + i, out_count)
+                               ? sgx_expanded_vertex(info->mode, p0 + i, out_count)
                                : p0 + i;
 
                ix32[i] =
@@ -3416,7 +3358,7 @@ sgx_draw_vbo_impl(struct pipe_context *pctx, const struct pipe_draw_info *info,
       if (!(v = staging(ctx, (size_t)out_count * vertex_dwords)))
          continue;
       for (unsigned i = 0; i < out_count; i++) {
-         unsigned k = list ? expanded_vertex(info->mode, i, out_count) : i;
+         unsigned k = list ? sgx_expanded_vertex(info->mode, i, out_count) : i;
          uint32_t index, *dst = v + i * vertex_dwords;
 
          index = info->index_size

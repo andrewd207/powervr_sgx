@@ -32,7 +32,7 @@
 #  17  wdf
 #  18  wdf [drc=1]
 #  19  smlsi #1, #1, #1, #1
-#  20  testmask for a > b          (aluop 0x0e, fsub)
+#  20  testmask for a > b          (aluop 0x0e, fsub; type dword at h4-5)
 #  21  test for a > b              (h12-15 = 12 in the compiler's branch tests)
 #  22  test.and.ne p1, #0, #0      (c3 dc_always; aluop 0x30, the bitwise group)
 #  23  imae.sgn pa0, pa1, #16, sa10   (u1 vst_tmp)
@@ -64,7 +64,7 @@
 17 00000000 f9200000 => 17  00000000 f9200000  wdf drc=0~, raw[l0-31]=0x0, raw[h1-19]=0x0, raw[h23]=0x0
 18 00000000 f9200001 => 18  00000000 f9200001  wdf drc=1~, raw[l0-31]=0x0, raw[h1-19]=0x0, raw[h23]=0x0
 19 01010101 fa100000 => 19  01010101 fa100000  smlsi swiz=0~, nosched=0~, raw[l0-31]=0x1010101, raw[h0]=0x0, raw[h2-17]=0x0, raw[h19]=0x0, raw[h23]=0x0
-20 a0138002 78c08aa2 => 20  a0138002 78c08aa2  testmask combine=1~, zero=2~, sign=2~, aluop=14~, p0~, chan=2?, h12_15=8?, raw[l0-13]=0x2, raw[l20-31]=0xa01, raw[h0-1]=0x2, raw[h16-26]=0xc0
+20 a0138002 78c08aa2 => 20  a0138002 78c08aa2  testmask combine=1~, zero=2~, sign=2~, aluop=14~, p0~, type=2~, h12_15=8?, raw[l0-13]=0x2, raw[l20-31]=0xa01, raw[h0-1]=0x2, raw[h6]=0x0, raw[h16-26]=0xc0
 21 a0038006 4888ca91 => 21  a0038006 4888ca91  test combine=1~, zero=2~, sign=2~, aluop=14~, p0~, chan=1?, h12_15=12?, raw[l0-13]=0x6, raw[l20-31]=0xa00, raw[h0-1]=0x1, raw[h16-26]=0x88
 22 a00c0000 488b0285 => 22  a00c0000 488b0285  test combine=1~, zero=2~, sign=0~, aluop=48~, p1~, chan=0?, h12_15=0?, raw[l0-13]=0x0, raw[l20-31]=0xa00, raw[h0-1]=0x1, raw[h16-26]=0x8b
 23 b000480a a8820886 => 23  b000480a a8820886  imae dst=0~, src0=1~, src1=16~, src2=10~, raw[l28-31]=0xb, raw[h0-26]=0x820886
@@ -135,6 +135,22 @@
 53 4f00203c 08824f80 => 53  4f00203c 08824f80  ffract rpair60, opair0, rpair60, lane1b=0, mulmod=0~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x1049f
 54 0f042f3c 08a44f84 => 54  0f042f3c 08a44f84  ffract rpair60, rpair60, rpair60, lane1b=1, mulmod=1~, negb=0, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x1489f
 55 8f0420bc 08a44fa4 => 55  8f0420bc 08a44fa4  ffract rpair60, papair2, rpair60, lane1b=1, mulmod=1~, negb=1, absb=0~, raw[l15-17]=0x0, raw[l19-21]=0x0, raw[h3-4]=0x0, raw[h7-26]=0x1489f
+
+# The control-flow lab of 2026-12-14 (usse2-isa.md, "Control flow from the
+# compiler (C 2026-12-14)"): real compiled words for the forms the lab
+# settled -- aluop 2 (alu02) beside fsub 14, the unconditional branch whose
+# pred field prints nothing, and the discard test writing p1 with the
+# inverted keep condition.
+#
+#  56  test (fbrk head: i >= n, ge, aluop 2, p0)
+#  57  testmask (fstep: step(0.25, x) is ge, aluop 2, type dword)
+#  58  br (fwhile exit: unconditional, pred 0 prints nothing)
+#  59  test (fdisc_gt: keep = le, aluop 2, p1)
+
+56 c0008280 488c8901 => 56  c0008280 488c8901  test combine=0~, zero=1~, sign=2~, aluop=2~, p0~, chan=0?, h12_15=8?, raw[l0-13]=0x280, raw[l20-31]=0xc00, raw[h0-1]=0x1, raw[h16-26]=0x8c
+57 cf9082fc 78c48920 => 57  cf9082fc 78c48920  testmask combine=0~, zero=1~, sign=2~, aluop=2~, p0~, type=2~, h12_15=8?, raw[l0-13]=0x2fc, raw[l20-31]=0xcf9, raw[h0-1]=0x0, raw[h6]=0x0, raw[h16-26]=0xc4
+58 0000000b f8000040 => 58  0000000b f8000040  br 11 (-> 99), link=0~, syncend=0~, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
+59 a0008100 488cc515 => 59  a0008100 488cc515  test combine=0~, zero=1~, sign=1~, aluop=2~, p1~, chan=1?, h12_15=12?, raw[l0-13]=0x100, raw[l20-31]=0xa00, raw[h0-1]=0x1, raw[h16-26]=0x8c
 
 # The fma on hardware (usse2-isa.md, "fma on hardware (C 2026-12-14)"): words the
 # tablet ran as the copy's pixel task, each giving a uniform, predicted o0 or

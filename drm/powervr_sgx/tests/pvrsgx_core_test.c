@@ -112,13 +112,13 @@ static void core_test_sgx530(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->num_dir_lists, 1);
 	KUNIT_EXPECT_EQ(test, f->va_bits, 28);
 	KUNIT_EXPECT_EQ(test, f->quirks,
-			PVRSGX_QUIRK_BRN_28889 | PVRSGX_QUIRK_KICKER_SKIP_ZERO);
+			PVRSGX_QUIRK_BRN_28889_FLAG | PVRSGX_QUIRK_KICKER_SKIP_ZERO_FLAG);
 	KUNIT_EXPECT_TRUE(test, f->features & PVRSGX_FEATURE_IMPORT_DMA_SYNC);
 	KUNIT_EXPECT_EQ(test, f->job_timeout_ms, 100);
 	for (unsigned int i = 0; i < ARRAY_SIZE(families); i++) {
 		if (families[i].core == 530)
 			continue;
-		KUNIT_EXPECT_FALSE(test, families[i].quirks & PVRSGX_QUIRK_KICKER_SKIP_ZERO);
+		KUNIT_EXPECT_FALSE(test, families[i].quirks & PVRSGX_QUIRK_KICKER_SKIP_ZERO_FLAG);
 		KUNIT_EXPECT_EQ(test, families[i].job_timeout_ms, 0);
 	}
 	KUNIT_EXPECT_FALSE(test, pvrsgx_core_family_get(545)->features &
@@ -172,10 +172,10 @@ static void core_test_sgx544(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cr->use_code_base_dm_shift, 26);
 	KUNIT_EXPECT_EQ(test, cr->bif_int_stat_fault_req, GENMASK(13, 0));
 	KUNIT_EXPECT_EQ(test, cr->soft_reset_bif | cr->soft_reset_cores, 0x000fefff);
-	KUNIT_EXPECT_EQ(test, SGX_CLKG_ALL(cr->clkgatectl_units, SGX_CLKG_AUTO), 0x002aaaaa);
-	KUNIT_EXPECT_EQ(test, SGX_CLKG_ALL(cr->clkgatectl2_units, SGX_CLKG_AUTO), 0x0a8a8aaa);
-	KUNIT_EXPECT_EQ(test, SGX_CLKG_ALL(cr->clkgatectl_units, SGX_CLKG_ON), 0x00155555);
-	KUNIT_EXPECT_EQ(test, SGX_CLKG_ALL(cr->clkgatectl2_units, SGX_CLKG_ON), 0x05454555);
+	KUNIT_EXPECT_EQ(test, SGX_CLKG_ALL(cr->clkgatectl_units, SGX_CLKG_VAL_AUTO), 0x002aaaaa);
+	KUNIT_EXPECT_EQ(test, SGX_CLKG_ALL(cr->clkgatectl2_units, SGX_CLKG_VAL_AUTO), 0x0a8a8aaa);
+	KUNIT_EXPECT_EQ(test, SGX_CLKG_ALL(cr->clkgatectl_units, SGX_CLKG_VAL_ON), 0x00155555);
+	KUNIT_EXPECT_EQ(test, SGX_CLKG_ALL(cr->clkgatectl2_units, SGX_CLKG_VAL_ON), 0x05454555);
 	KUNIT_EXPECT_STREQ(test, pvrsgx_core_lookup(f, 0x01191201, 0x00010105)->name,
 			   "Allwinner A31 (SGX544MP2 1.1.5)");
 	KUNIT_EXPECT_NULL(test, pvrsgx_core_lookup(f, 0x01191201, 0x0001000e));

@@ -99,14 +99,14 @@ static void eq_wr(struct pvrsgx_device *sdev, u32 reg, u32 val)
 	eq_add(fx, "wr %04x %s", reg, eq_val(fx, val, b));
 
 	if (reg == sdev->cr->event_kick2 && val == sdev->cr->event_kick2_now)
-		hc[HOSTCTL_INIT_STATUS] |= HOSTCTL_INIT_COMPLETE;
-	if (reg == SGX_CR_EVENT_KICK && val == SGX_CR_EVENT_KICK_NOW) {
+		hc[HOSTCTL_INIT_STATUS] |= HOSTCTL_INIT_STATUS_COMPLETE_FLAG;
+	if (reg == SGX_CR_EVENT_KICK && val == SGX_CR_EVENT_KICK_NOW_FLAG) {
 		u32 *ctl = sdev->fw.cpu[PVRSGX_FW_CCBCTL];
 		u32 last = (ctl[0] - 1) & (PVRSGX_CCB_SLOTS - 1);
 		u32 *cmd = (u32 *)sdev->fw.cpu[PVRSGX_FW_CCB] + last * PVRSGX_CCB_CMD_WORDS;
 
 		if (cmd[0] == PVRSGX_KCMD_POWER)
-			hc[HOSTCTL_POWER_STATUS] |= HOSTCTL_POWMAN_POWEROFF_COMPLETE;
+			hc[HOSTCTL_POWER_STATUS] |= HOSTCTL_POWER_STATUS_POWEROFF_COMPLETE_FLAG;
 		ctl[1] = ctl[0];
 	}
 	/* The recovery loop clears the events once per fault it handles. */
@@ -139,7 +139,7 @@ static void eq_mmu(struct eq_fx *fx, const char *name, struct pvrsgx_mmu *mmu)
 		u32 base = d * SGX_MMU_PDE_SPAN, pde, pte, run = 0, flags = 0, start = 0;
 
 		KUNIT_ASSERT_TRUE(fx->test, pvrsgx_mmu_lookup(mmu, base, &pde, &pte));
-		if (!(pde & SGX_MMU_PDE_VALID))
+		if (!(pde & SGX_MMU_PDE_VALID_FLAG))
 			continue;
 		eq_add(fx, "%s pde %03x %x", name, d, (u32)(pde & ~SGX_MMU_ADDR_MASK));
 		for (u32 i = 0; i <= SGX_MMU_PT_ENTRIES; i++) {
@@ -234,8 +234,8 @@ static struct eq_file *eq_file(struct kunit *test)
 	t->h.magic[1] = cpu_to_le32(UKFW_MAGIC1);
 	t->h.header_size = cpu_to_le32(offsetof(struct eq_file, image));
 	t->h.interface = cpu_to_le32(1 << 16);
-	t->h.features = cpu_to_le32(PVRSGX_UKFW_CLEANUP_V2 | PVRSGX_UKFW_SECURE |
-				    PVRSGX_UKFW_DONE_SEQ);
+	t->h.features = cpu_to_le32(PVRSGX_UKFW_FEATURES_CLEANUP_V2_FLAG | PVRSGX_UKFW_FEATURES_SECURE_FLAG |
+				    PVRSGX_UKFW_FEATURES_DONE_SEQ_FLAG);
 	t->h.image_size = cpu_to_le32(EQ_IMAGE);
 	t->h.image_crc32 = cpu_to_le32(~crc32_le(~0, t->image, EQ_IMAGE));
 	t->h.n_entries = cpu_to_le32(ARRAY_SIZE(t->entries));
@@ -477,8 +477,8 @@ static void equiv_test_sgx545(struct kunit *test)
 	eq_check(fx, "start");
 
 	/* A command that asks for every invalidate. */
-	sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PT | PVRSGX_CC_INVAL_BIF_PD |
-				  PVRSGX_CC_INVAL_DATA;
+	sdev->fw.cache_control |= PVRSGX_CC_INVAL_BIF_PT_FLAG | PVRSGX_CC_INVAL_BIF_PD_FLAG |
+				  PVRSGX_CC_INVAL_DATA_FLAG;
 	KUNIT_ASSERT_EQ(test, pvrsgx_ccb_send(sdev, PVRSGX_KCMD_PROCESS_QUEUES, data, NULL), 0);
 	eq_words(fx, "data", sdev->fw.data.cpu, 0x3200, -1);
 	eq_check(fx, "send");

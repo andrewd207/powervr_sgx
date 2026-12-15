@@ -135,7 +135,7 @@ static void edm_test_parse_line(struct kunit *test)
 	err = edm_test_parse(test, t, "code=00000000,F8040140 code_off=0x100 data1=5 bank=bank0 run\n",
 			     &act);
 	KUNIT_EXPECT_EQ(test, err, 0);
-	KUNIT_EXPECT_EQ(test, act, EDM_ACT_RUN);
+	KUNIT_EXPECT_EQ(test, act, EDM_ACT_RUN_FLAG);
 	KUNIT_EXPECT_EQ(test, t->ncode, 2);
 	KUNIT_EXPECT_EQ(test, t->code[1], 0xf8040140);
 	KUNIT_EXPECT_EQ(test, t->p.data1, 5);
@@ -146,7 +146,7 @@ static void edm_test_parse_line(struct kunit *test)
 	edm_layout(c->sdev, &t->p, &l);
 	KUNIT_EXPECT_EQ(test, l.doutu[0], 0x0000020f);
 	KUNIT_EXPECT_EQ(test, edm_test_parse(test, t, "doutu0=0x1234 cb15=7 reset", &act), 0);
-	KUNIT_EXPECT_EQ(test, act, EDM_ACT_RESET);
+	KUNIT_EXPECT_EQ(test, act, EDM_ACT_RESET_FLAG);
 	edm_layout(c->sdev, &t->p, &l);
 	KUNIT_EXPECT_EQ(test, l.doutu[0], 0x1234);
 	KUNIT_EXPECT_EQ(test, l.cb15, 7);
@@ -207,7 +207,7 @@ static void edm_test_run(struct kunit *test)
 
 		c->regs[(b + 0x0b10) / 4] = 0x00010000;
 		c->regs[(b + 0x0b1c) / 4] = 0x00010000;
-		c->regs[(b + SGX_CR_BIF_INT_STAT) / 4] = SGX_CR_BIF_INT_STAT_FLUSH_COMPLETE;
+		c->regs[(b + SGX_CR_BIF_INT_STAT) / 4] = SGX_CR_BIF_INT_STAT_FLUSH_COMPLETE_FLAG;
 	}
 	memset(&edm_test_log, 0, sizeof(edm_test_log));
 	c->sdev->test_wr = edm_test_wr;

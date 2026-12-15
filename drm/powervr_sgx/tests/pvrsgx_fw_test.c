@@ -11,7 +11,7 @@
 #define T_IMAGE		256
 #define T_ENTRIES	2
 #define T_PATCHES	2
-#define T_SIZE		(UKFW_HEADER_MIN + 8 * (T_ENTRIES + T_PATCHES) + T_IMAGE)
+#define T_SIZE		(UKFW_HEADER_MIN_BYTES + 8 * (T_ENTRIES + T_PATCHES) + T_IMAGE)
 
 struct ukfw_test_file {
 	struct ukfw_header h;
@@ -20,7 +20,7 @@ struct ukfw_test_file {
 	u8 image[T_IMAGE];
 };
 
-static_assert(sizeof(struct ukfw_header) == UKFW_HEADER_MIN);
+static_assert(sizeof(struct ukfw_header) == UKFW_HEADER_MIN_BYTES);
 static_assert(sizeof(struct ukfw_test_file) == T_SIZE);
 
 /* A good file: event entry at 0, two patches, the image a counting pattern. */
@@ -35,7 +35,7 @@ static struct ukfw_test_file *ukfw_good(struct kunit *test)
 	t->h.magic[1] = cpu_to_le32(UKFW_MAGIC1);
 	t->h.header_size = cpu_to_le32(offsetof(struct ukfw_test_file, image));
 	t->h.interface = cpu_to_le32(1 << 16);
-	t->h.features = cpu_to_le32(PVRSGX_UKFW_CLEANUP_V2);
+	t->h.features = cpu_to_le32(PVRSGX_UKFW_FEATURES_CLEANUP_V2_FLAG);
 	t->h.image_size = cpu_to_le32(T_IMAGE);
 	t->h.n_entries = cpu_to_le32(T_ENTRIES);
 	t->h.entries_off = cpu_to_le32(offsetof(struct ukfw_test_file, entries));
@@ -62,7 +62,7 @@ static int ukfw_try(struct kunit *test, struct ukfw_test_file *t, size_t size)
 	kunit_info(test, "%d %s\n", err, err == -EINVAL ? why : "");
 	if (!err) {
 		KUNIT_EXPECT_EQ(test, f.image_size, T_IMAGE);
-		KUNIT_EXPECT_EQ(test, f.features, PVRSGX_UKFW_CLEANUP_V2);
+		KUNIT_EXPECT_EQ(test, f.features, PVRSGX_UKFW_FEATURES_CLEANUP_V2_FLAG);
 		KUNIT_EXPECT_EQ(test, f.n_entries, T_ENTRIES);
 		KUNIT_EXPECT_EQ(test, f.entries[1][0], 2);
 		KUNIT_EXPECT_EQ(test, f.entries[1][1], 0x40);
@@ -90,7 +90,7 @@ static void ukfw_test_not_ours(struct kunit *test)
 	ukfw_seal(t);
 	t->h.magic[1] = 0;
 	KUNIT_EXPECT_EQ(test, ukfw_try(test, t, T_SIZE), -ENOENT);
-	KUNIT_EXPECT_EQ(test, ukfw_try(test, t, UKFW_HEADER_MIN - 1), -ENOENT);
+	KUNIT_EXPECT_EQ(test, ukfw_try(test, t, UKFW_HEADER_MIN_BYTES - 1), -ENOENT);
 }
 
 static void ukfw_test_crc(struct kunit *test)

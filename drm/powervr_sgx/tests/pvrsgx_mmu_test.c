@@ -40,7 +40,7 @@ static struct pvrsgx_device *mmu_test_sdev(struct kunit *test, s64 offset)
 static void mmu_test_addrs(struct kunit *test, s64 offset)
 {
 	struct pvrsgx_device *sdev = mmu_test_sdev(test, offset);
-	const u32 va = 0x12345000, flags = SGX_MMU_PTE_READONLY;
+	const u32 va = 0x12345000, flags = SGX_MMU_PTE_READONLY_FLAG;
 	struct pvrsgx_mmu *mmu, *fill;
 	struct pvrsgx_mmu_pt *pt;
 	struct page *page;
@@ -58,8 +58,8 @@ static void mmu_test_addrs(struct kunit *test, s64 offset)
 	KUNIT_ASSERT_TRUE(test, pvrsgx_mmu_lookup(mmu, va, &pde, &pte));
 	pt = mmu->pt[va >> (SGX_MMU_PAGE_SHIFT + SGX_MMU_PT_SHIFT)];
 	KUNIT_ASSERT_NOT_NULL(test, pt);
-	KUNIT_EXPECT_EQ(test, pde, (u32)(page_to_phys(pt->page) + offset) | SGX_MMU_PDE_VALID);
-	KUNIT_EXPECT_EQ(test, pte, (u32)(page_to_phys(page) + offset) | flags | SGX_MMU_PTE_VALID);
+	KUNIT_EXPECT_EQ(test, pde, (u32)(page_to_phys(pt->page) + offset) | SGX_MMU_PDE_VALID_FLAG);
+	KUNIT_EXPECT_EQ(test, pte, (u32)(page_to_phys(page) + offset) | flags | SGX_MMU_PTE_VALID_FLAG);
 	pvrsgx_mmu_unmap(mmu, va, SGX_MMU_PAGE_SIZE);
 	pvrsgx_mmu_destroy(mmu);
 
@@ -69,9 +69,9 @@ static void mmu_test_addrs(struct kunit *test, s64 offset)
 	/* Every directory entry names the one table, held through entry 0. */
 	KUNIT_ASSERT_TRUE(test, pvrsgx_mmu_lookup(fill, va, &pde, &pte));
 	KUNIT_EXPECT_EQ(test, pde,
-			(u32)(page_to_phys(fill->pt[0]->page) + offset) | SGX_MMU_PDE_VALID);
+			(u32)(page_to_phys(fill->pt[0]->page) + offset) | SGX_MMU_PDE_VALID_FLAG);
 	pte = fill->pt[0]->cpu[(va >> SGX_MMU_PAGE_SHIFT) & (SGX_MMU_PT_ENTRIES - 1)];
-	KUNIT_EXPECT_EQ(test, pte, (u32)(page_to_phys(page) + offset) | flags | SGX_MMU_PTE_VALID);
+	KUNIT_EXPECT_EQ(test, pte, (u32)(page_to_phys(page) + offset) | flags | SGX_MMU_PTE_VALID_FLAG);
 	pvrsgx_mmu_destroy(fill);
 	__free_page(page);
 }

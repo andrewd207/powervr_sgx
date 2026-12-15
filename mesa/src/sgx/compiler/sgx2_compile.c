@@ -59,11 +59,19 @@
  * register window"): the temporaries count up from r0 and pa0 sits at the
  * window's top less a fixed pair. The window is tested up to 16 registers
  * (b30 hung, 20-28 untried), so a program has at most 16 - 2 temporaries.
- * A vertex task's window has not been measured: the same limit is used.
+ *
+ * A vertex task's window holds its attribute dwords and its temporaries
+ * (the VDM draw's IN field, sgx544-a31.md rounds 30 and 33), at most
+ * S2_VERTEX_WINDOW_MAX_REGS (round 36). The winsys checks the exact sum
+ * per draw; here a program is refused only if its temporaries leave no
+ * room for one vec4 attribute.
  */
 #define S2_WINDOW_MAX_REGS 16
 #define S2_WINDOW_PA_PAIR_REGS 2
 #define S2_MAX_TEMPS (S2_WINDOW_MAX_REGS - S2_WINDOW_PA_PAIR_REGS)
+#define S2_VERTEX_WINDOW_MAX_REGS 32
+#define S2_VERTEX_ATTR_DWORDS_MIN 4
+#define S2_VERTEX_MAX_TEMPS (S2_VERTEX_WINDOW_MAX_REGS - S2_VERTEX_ATTR_DWORDS_MIN)
 
 /* IEEE single precision bits, for constants and the bitwise modifiers */
 #define S2_F32_SIGN_SHIFT 31
@@ -1583,11 +1591,17 @@ s2_allocate(struct s2_ctx *s)
       top = MAX2(top, (p + np) * S2_LANES);
    }
    s->n_temps = top;
-   if (top > S2_MAX_TEMPS)
+   if (s->c->stage == MESA_SHADER_VERTEX) {
+      if (top > S2_VERTEX_MAX_TEMPS)
+         sgx_fail(s->c, "USSE2: the vertex program needs %u temporaries; a vertex task's "
+                        "window holds at most %u registers, its attributes included",
+                  top, S2_VERTEX_WINDOW_MAX_REGS);
+   } else if (top > S2_MAX_TEMPS) {
       sgx_fail(s->c, "USSE2: the program needs %u temporaries; a pixel task's "
                      "window is tested up to %u registers, %u of them the pa "
                      "pair (sgx544-a31.md \"The pixel task's register window\")",
                top, S2_WINDOW_MAX_REGS, S2_WINDOW_PA_PAIR_REGS);
+   }
 }
 
 /* ------------------------------------------------------------------------

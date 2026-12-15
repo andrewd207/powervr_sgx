@@ -42,7 +42,10 @@ struct sgxws_sgx544_job {
    uint32_t bg_block;
    uint32_t pds_secondary, pds_primary; /* the background's programs */
    uint32_t pixel_event, pixel_event_rows;
-   uint32_t region_headers;        /* the extension's region array */
+   uint32_t region_headers;        /* the extension's region array (core 0's) */
+   /* bytes from one core's array to the next's; 0 for one array, the TA on
+    * core 0 */
+   uint32_t region_core_stride;
    uint32_t last_tile_x, last_tile_y; /* 32-pixel tiles */
    float bg_depth;
    /* the TA kicks' VDM streams, in order: the draws', then the closing
@@ -76,6 +79,10 @@ struct sgx544_code_heap {
 #define SGX544_PRIMARY_WORDS        (SGX544_PDS_ROW_WORDS * SGX544_PRIMARY_DATA_ROWS + \
                                      SGX544_PRIMARY_CODE_WORDS)
 #define SGX544_RGN_WORDS            (SGX544_RGN_ENTRIES * SGX544_RGN_ENTRY_WORDS)
+/* one core's array, rounded to the stride's alignment */
+#define SGX544_RGN_CORE_STRIDE_BYTES \
+   ((SGX544_RGN_WORDS * 4u + SGX544_RGN_CORE_ALIGN - 1u) / SGX544_RGN_CORE_ALIGN * \
+    SGX544_RGN_CORE_ALIGN)
 /* The TA's background programs' rows in a render job, as the blit's
  * (RJ_PDS_ROWS); the kernel reads the programs from the block. */
 #define SGX544_RENDER_BG_PDS_ROWS   3u
@@ -129,6 +136,13 @@ void sgx544_bg_block(uint32_t secondary_va, uint32_t pctl, uint32_t primary_va,
  * stream at stream_base + k * 64 in entry order; false if out of range */
 bool sgx544_region_array(unsigned tiles_x, unsigned tiles_y, uint32_t stream_base,
                          uint32_t request_base, uint32_t out[SGX544_RGN_WORDS]);
+/* The region arrays a frame of tiles_x x tiles_y tiles takes: one for a
+ * target within one macrotile or a 3D-only frame (the form every such run
+ * took), SGX544_TA_CORES for a TA pass over more than one macrotile (the
+ * only form that draws past the first, round 27). */
+unsigned sgx544_region_cores(unsigned tiles_x, unsigned tiles_y, bool ta);
+/* region_headers_core_stride for that many arrays: 0 for one */
+uint32_t sgx544_region_core_stride(unsigned cores);
 /* a tile's stream naming one object whose ISP words are at isp_va */
 void sgx544_stream(uint32_t isp_va, uint32_t request_base,
                    uint32_t out[SGX544_STREAM_WORDS]);
@@ -234,6 +248,9 @@ struct sgx544_ta_draw {
 struct sgx544_frame {
    /* the caller's */
    unsigned width, height;
+   /* the region arrays (sgx544_region_cores), core k's at region_headers +
+    * k * the stride; set by sgx544_frame_3d() */
+   unsigned region_cores;
    uint32_t clear_argb;
    struct sgx544_code_heap code;
    struct sgx544_frame_layout va;

@@ -349,7 +349,9 @@ sgxws_544_build(struct sgxws_ctx *c)
    /* the places: the background block first, the region array, streams
     * and object above it in the same ring (offsets from its 1 MiB) */
    f->va.bg_block = reserve(c, SGXWS_FRAME_GEN, SGX544_BG_BLOCK_BYTES, ALIGN_BLOCK);
-   f->va.region_headers = reserve(c, SGXWS_FRAME_GEN, SGX544_RGN_WORDS * 4, ALIGN_BLOCK);
+   /* room for every core's array (sgx544_region_cores) */
+   f->va.region_headers = reserve(c, SGXWS_FRAME_GEN, SGX544_TA_CORES * SGX544_RGN_CORE_STRIDE_BYTES,
+                                  ALIGN_BLOCK);
    f->va.streams = reserve(c, SGXWS_FRAME_GEN,
                            tiles_x * tiles_y * SGX544_STREAM_STRIDE_BYTES, ALIGN_BLOCK);
    f->va.object = reserve(c, SGXWS_FRAME_GEN, SGX544_OBJ_WORDS * 4, ALIGN_BLOCK);
@@ -418,7 +420,9 @@ sgxws_544_build(struct sgxws_ctx *c)
 
    /* the words where they go */
    put(c, SGXWS_FRAME_GEN, f->va.bg_block, f->bg, SGX544_BG_WORDS);
-   put(c, SGXWS_FRAME_GEN, f->va.region_headers, f->rgn, SGX544_RGN_WORDS);
+   for (unsigned k = 0; k < f->region_cores; k++)
+      put(c, SGXWS_FRAME_GEN, f->va.region_headers + k * f->job.region_core_stride, f->rgn,
+          SGX544_RGN_WORDS);
    put(c, SGXWS_FRAME_GEN, f->va.streams, f->streams, f->n_streams * SGX544_STREAM_STRIDE_WORDS);
    put(c, SGXWS_FRAME_GEN, f->va.object, f->object, SGX544_OBJ_WORDS);
    put(c, SGXWS_FRAME_PDS_PIX, f->va.pds_secondary, f->secondary, SGX544_SECONDARY_WORDS);

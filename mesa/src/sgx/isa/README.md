@@ -171,6 +171,8 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
 - br's target is 20 bits, -524288 to 524287; ba's 0 to 1048575;
 - `ld` and `st` take `.q`;
 - test's h12-15, whose meaning is unknown, is `h12_15=n`;
+- test's sources and testmask's operands count bank r in register pairs
+  (`r2` is field 1; "Register numbering" below);
 - h18 is `end` in nop, where the hardware confirmed it ends the program,
   and `end_guess` in the classes where it is still the candidate (limm, the
   bitwise and integer classes); nop takes `end_guess` too, as a second
@@ -199,6 +201,29 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
 
 The assembler refuses a number too wide for its field before encoding (the
 generated encoder asserts on one).
+
+### Register numbering: pairs or single
+
+A register field counts either single registers (field n is rN) or
+register **pairs** (field n is r(2n)), by class and by bank
+(usse2-isa.md, "Register numbering by class", on the hardware). The text
+always names the register the word reads or writes, so `r2` is field 1
+where the field counts pairs, and the assembler refuses an odd register
+there.
+
+| class | bank r | other banks |
+|---|---|---|
+| fma, the two-source ops, the scalar functions (0x00, 0x01, 0x06) | pairs | pairs (o, pa, `b3_`; see below) |
+| test (0x09), sources | pairs; it compares lane 0, r(2n), only | o single (field 1 is o1); pa, sa and the rest print the field |
+| test (0x09), destination | the field (not known) | the field |
+| testmask (0x0f), sources and destination | pairs | the field (not known) |
+| ldr's destination | pairs | (r only) |
+| ima16, imae, ima32, the bitwise classes, limm, ld, st, str | single | single |
+
+Under format select (test's `fmt`) the test classes keep the F16 / C10
+numbering above; whether bank r counts pairs there is not known. Where
+the table says "the field", the text prints the field's number, `pa3` for
+field 3, because how that bank counts in that class is open.
 
 ### Register pairs (the float classes)
 

@@ -24,6 +24,8 @@ page lists:
     and h21 (the SGX545's rcnt) is never set;
   - ld and st take size 3 (.q);
   - test's h12-15 has no known meaning: it prints as h12_15=n;
+  - without fmt, test's sources and testmask's operands count bank r
+    in register pairs (MODE 3 below);
   - h18 ends the program in nop (hardware, usse2-isa.md "Settled on the
     hardware"), which prints it as end; the other classes where the SGX545
     has end at h18 print it as end_guess until a test settles them.
@@ -46,7 +48,11 @@ SGX544's.
 Operands as sgx.xml: a slot's number, bank and extension bits joined as
 NUM | BANK << 7 | EXT << 9 and decoded by an operand hierarchy whose
 leaves are the bank codes. MODE: 0 plain, 1 format select F16, 2 format
-select C10 (test's h18 fmt).
+select C10 (test's h18 fmt), 3 plain with bank r counting register pairs:
+field n is r(2n) (test's sources and testmask's operands, without fmt;
+usse2-isa.md "Register numbering by class"). The other banks keep the
+field's number under MODE 3: test's bank o counts single registers on the
+hardware, and how pa, sa and the rest number in these classes is open.
 -->
 
 <isa>
@@ -62,6 +68,8 @@ select C10 (test's h18 fmt).
 <expr name="#m-half">({MODE} == 1) &amp;&amp; {F}</expr>
 <expr name="#m-c10">({MODE} == 2) &amp;&amp; {F}</expr>
 <expr name="#m-g">{NUM} &gt;= 64</expr>
+<!-- MODE 3: plain numbering, but bank r's field counts register pairs -->
+<expr name="#m-pair">{MODE} == 3</expr>
 
 <!-- ===================================================================== -->
 <!-- Small enums                                                            -->
@@ -335,6 +343,7 @@ NUM | BANK << 7 | EXT << 9.
 		<map name="IB">src->ixbank</map>
 		<map name="K">src->ixreg - 1</map>
 		<map name="OFF">src->num</map>
+		<map name="PN">src->num / SGX2_ISA_REGS_PER_PAIR</map>
 	</encode>
 </bitset>
 
@@ -355,6 +364,13 @@ NUM | BANK << 7 | EXT << 9.
 </bitset>
 
 <bitset name="#dst.r" extends="#dst-reg" displayname="r">
+	<override expr="#m-pair">
+		<display>r{PREG}</display>
+		<field name="PN" low="0" high="6" type="uint"/>
+		<derived name="PREG" type="uint">
+			<expr>{PN} &lt;&lt; 1</expr>
+		</derived>
+	</override>
 	<pattern low="7" high="9">000</pattern>
 </bitset>
 <bitset name="#dst.o" extends="#dst-reg" displayname="o">
@@ -461,6 +477,7 @@ l28-29, extension h16), rebuilt as NUM | BANK << 7 | EXT << 9.
 		<map name="IB">src->ixbank</map>
 		<map name="K">src->ixreg - 1</map>
 		<map name="OFF">src->num</map>
+		<map name="PN">src->num / SGX2_ISA_REGS_PER_PAIR</map>
 	</encode>
 </bitset>
 
@@ -481,6 +498,13 @@ l28-29, extension h16), rebuilt as NUM | BANK << 7 | EXT << 9.
 </bitset>
 
 <bitset name="#src.r" extends="#src-reg" displayname="r">
+	<override expr="#m-pair">
+		<display>r{PREG}</display>
+		<field name="PN" low="0" high="6" type="uint"/>
+		<derived name="PREG" type="uint">
+			<expr>{PN} &lt;&lt; 1</expr>
+		</derived>
+	</override>
 	<pattern low="7" high="9">000</pattern>
 </bitset>
 <bitset name="#src.o" extends="#src-reg" displayname="o">
@@ -1136,8 +1160,14 @@ lane 1 only, ._ nothing.
 <!-- 09 test, 0f testmask (usse2-isa.md "test and testmask")                -->
 <!-- ===================================================================== -->
 
-<!-- fmt (h18) numbers operands as F16 halves, or as C10 for the group-2 ALU ops -->
-<expr name="#test-mode">{FMT} ? ((({ALU} &gt;&gt; 4) == 2) ? 2 : 1) : 0</expr>
+<!--
+fmt (h18) numbers operands as F16 halves, or as C10 for the group-2 ALU
+ops. Without it, bank r counts register pairs in test's sources and in
+testmask's sources and destination (MODE 3, hardware); test's own
+destination keeps plain numbering (its numbering is not known).
+-->
+<expr name="#test-mode">{FMT} ? ((({ALU} &gt;&gt; 4) == 2) ? 2 : 1) : 3</expr>
+<expr name="#test-dmode">{FMT} ? ((({ALU} &gt;&gt; 4) == 2) ? 2 : 1) : 0</expr>
 
 <bitset name="#test" extends="#instruction">
 	<doc>
@@ -1147,6 +1177,13 @@ lane 1 only, ._ nothing.
 		the raw value nodst (default 0x280). h12-15's meaning is
 		unknown on USSE2 (the SGX545's write mask): it prints as
 		h12_15=n.
+
+		Numbering (hardware, usse2-isa.md "Register numbering by class"):
+		without fmt, a bank r field counts register pairs, field n naming
+		r(2n), in test's two sources and in testmask's sources and
+		destination; test compares lane 0, r(2n), only. Bank o counts
+		single registers in test (field 1 is o1). The other banks print
+		the field's number: how they count here is not known.
 	</doc>
 	<field name="S2N" low="0" high="6" type="uint"/>
 	<field name="S1N" low="7" high="13" type="uint"/>
@@ -1173,10 +1210,6 @@ lane 1 only, ._ nothing.
 		<expr>{SIGN} | ({ZERO} &lt;&lt; 2) | ({COMB} &lt;&lt; 4)</expr>
 	</derived>
 	<derived name="TMODE" expr="#test-mode" type="uint"/>
-	<derived name="DST" type="#dst" width="10">
-		<expr>{DN} | ({DB} &lt;&lt; 7) | ({DE} &lt;&lt; 9)</expr>
-		<param name="TMODE" as="MODE"/>
-	</derived>
 	<derived name="NODST" type="custom" width="10">
 		<expr>{DN} | ({DB} &lt;&lt; 7) | ({DE} &lt;&lt; 9)</expr>
 	</derived>
@@ -1196,9 +1229,9 @@ lane 1 only, ._ nothing.
 		<map name="COMB">src->tcond &gt;&gt; 4</map>
 		<map name="H12_15">src->h12_15</map>
 		<map name="F2_0">src->f2_0</map>
-		<map name="DN">SGX2_TDST(SGX2_EXPR(__test_mode)) &amp; 0x7f</map>
-		<map name="DB">(SGX2_TDST(SGX2_EXPR(__test_mode)) &gt;&gt; 7) &amp; 3</map>
-		<map name="DE">SGX2_TDST(SGX2_EXPR(__test_mode)) &gt;&gt; 9</map>
+		<map name="DN">SGX2_TDST(SGX2_TEST_DMODE()) &amp; 0x7f</map>
+		<map name="DB">(SGX2_TDST(SGX2_TEST_DMODE()) &gt;&gt; 7) &amp; 3</map>
+		<map name="DE">SGX2_TDST(SGX2_TEST_DMODE()) &gt;&gt; 9</map>
 		<map name="S1N">SGX2_SRC(1, SGX2_EXPR(__test_mode)) &amp; 0x7f</map>
 		<map name="S1B">(SGX2_SRC(1, SGX2_EXPR(__test_mode)) &gt;&gt; 7) &amp; 3</map>
 		<map name="S1E">SGX2_SRC(1, SGX2_EXPR(__test_mode)) &gt;&gt; 9</map>
@@ -1224,6 +1257,11 @@ lane 1 only, ._ nothing.
 	<field name="PDST" low="34" high="35" type="#pn"/>
 	<field name="CHAN" low="36" high="38" type="#chan8"/>
 	<pattern low="59" high="63">01001</pattern>
+	<derived name="TDMODE" expr="#test-dmode" type="uint"/>
+	<derived name="DST" type="#dst" width="10">
+		<expr>{DN} | ({DB} &lt;&lt; 7) | ({DE} &lt;&lt; 9)</expr>
+		<param name="TDMODE" as="MODE"/>
+	</derived>
 </bitset>
 
 <bitset name="testmask" extends="#test">
@@ -1240,6 +1278,10 @@ lane 1 only, ._ nothing.
 	<field name="TTYPE" low="36" high="37" type="#testmask-type"/>
 	<pattern pos="38">0</pattern>
 	<pattern low="59" high="63">01111</pattern>
+	<derived name="DST" type="#dst" width="10">
+		<expr>{DN} | ({DB} &lt;&lt; 7) | ({DE} &lt;&lt; 9)</expr>
+		<param name="TMODE" as="MODE"/>
+	</derived>
 </bitset>
 
 <!-- ===================================================================== -->

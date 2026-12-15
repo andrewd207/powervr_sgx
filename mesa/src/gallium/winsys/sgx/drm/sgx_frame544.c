@@ -132,13 +132,14 @@ sgx544_doutu_w0(const struct sgx544_code_heap *h, uint32_t use_va, unsigned temp
 
 /* A DOUTU, then HALT, after rows data rows: words 0 and 1 the task. */
 static unsigned
-pds_doutu_program(uint32_t task_w0, unsigned rows, unsigned code_words, uint32_t *out)
+pds_doutu_program(uint32_t task_w0, uint32_t task_w1, unsigned rows, unsigned code_words,
+                  uint32_t *out)
 {
    unsigned data = rows * SGX544_PDS_ROW_WORDS;
 
    memset(out, 0, (data + code_words) * sizeof(*out));
    out[0] = task_w0;
-   out[1] = SGX544_DOUTU_W1_RAW_PIXEL;
+   out[1] = task_w1;
    out[data] = sgx544_pds_doutu(0);
    out[data + 1] = SGX544_PDS_RAW_HALT;
    return data + code_words;
@@ -147,13 +148,15 @@ pds_doutu_program(uint32_t task_w0, unsigned rows, unsigned code_words, uint32_t
 unsigned
 sgx544_secondary(uint32_t nop_w0, uint32_t out[SGX544_SECONDARY_WORDS])
 {
-   return pds_doutu_program(nop_w0, SGX544_SECONDARY_DATA_ROWS, 2, out);
+   return pds_doutu_program(nop_w0, SGX544_DOUTU_W1_RAW_PIXEL, SGX544_SECONDARY_DATA_ROWS, 2,
+                            out);
 }
 
 unsigned
 sgx544_primary_untextured(uint32_t task_w0, uint32_t out[SGX544_PRIMARY_WORDS])
 {
-   return pds_doutu_program(task_w0, SGX544_PRIMARY_DATA_ROWS, SGX544_PRIMARY_CODE_WORDS, out);
+   return pds_doutu_program(task_w0, SGX544_DOUTU_W1_RAW_PIXEL, SGX544_PRIMARY_DATA_ROWS,
+                            SGX544_PRIMARY_CODE_WORDS, out);
 }
 
 /*
@@ -325,6 +328,233 @@ sgx544_eor_task(uint32_t out[SGX544_EOR_TASK_WORDS])
    return emit_task(r, SGX544_EOR_REGS, SGX544_EOR_EMIT_LO_RAW, SGX544_EOR_EMIT_HI_RAW, out);
 }
 
+/* ------------------------------------------------------------ the TA stage */
+
+uint32_t
+sgx544_vtx_doutu_w0(const struct sgx544_code_heap *h, uint32_t use_va, unsigned temps)
+{
+   uint32_t off = use_va - h->base, window = 1u << h->window_log2;
+
+   return FIELD_PREP(SGX544_DOUTU_W0_TEMPS_MASK,
+                     (temps + SGX544_DOUTU_TEMPS_PER_UNIT - 1) / SGX544_DOUTU_TEMPS_PER_UNIT) |
+          FIELD_PREP(SGX544_VTX_DOUTU_W0_OFFSET_MASK,
+                     off % window / SGX544_VTX_DOUTU_OFFSET_UNIT_BYTES) |
+          FIELD_PREP(SGX544_DOUTU_W0_BASE_MASK, off / window + h->base_index);
+}
+
+void
+sgx544_ta_block(const uint32_t pds[SGX544_OBJ_PDS_WORDS], unsigned tiles_x, unsigned tiles_y,
+                uint32_t out[SGX544_TA_BLOCK_WORDS])
+{
+   memset(out, 0, SGX544_TA_BLOCK_WORDS * sizeof(*out));
+   out[SGX544_TA_BLOCK_HDR_WORD] = SGX544_TA_BLOCK_RAW_HDR;
+   out[SGX544_TA_BLOCK_ISPA_WORD] = SGX544_OBJ_ISP_RAW_A_CLEAR;
+   out[SGX544_TA_BLOCK_ISPB_WORD] = SGX544_OBJ_ISP_RAW_B_CLEAR;
+   memcpy(out + SGX544_TA_BLOCK_PDS_WORD, pds, SGX544_OBJ_PDS_WORDS * sizeof(*out));
+   out[SGX544_TA_BLOCK_CLIP_X_WORD] =
+      SGX544_TA_BLOCK_CLIP_ON_FLAG | FIELD_PREP(SGX544_TA_BLOCK_CLIP_LAST_MASK, tiles_x - 1);
+   out[SGX544_TA_BLOCK_CLIP_Y_WORD] = FIELD_PREP(SGX544_TA_BLOCK_CLIP_LAST_MASK, tiles_y - 1);
+   out[SGX544_TA_BLOCK_OUTSEL_WORD] = SGX544_TA_BLOCK_OUTSEL_RAW_POS_COLOUR;
+   out[SGX544_TA_BLOCK_MTE_WORD] = SGX544_TA_BLOCK_MTE_RAW;
+}
+
+/* The TA tasks' ending emits (sgx2.xml's emit form) */
+#define USSE2_STATE_EMIT  "emit.t1 o0, #0, #0 [end f3_20]"
+#define USSE2_VERTEX_EMIT "emit.t1 r0, #0, #0 [end f12 f3_20]"
+
+unsigned
+sgx544_ta_state_task(const uint32_t block[SGX544_TA_BLOCK_WORDS],
+                     uint32_t out[SGX544_TA_STATE_TASK_WORDS])
+{
+   unsigned n = 0;
+
+   if (!usse2(out, USSE2_TASK_START))
+      return 0;
+   n += 2;
+   for (unsigned i = 0; i < SGX544_TA_BLOCK_WORDS; i++, n += 2)
+      if (!usse2(out + n, "limm o%u, #%u", i, block[i]))
+         return 0;
+   if (!usse2(out + n, USSE2_STATE_EMIT))
+      return 0;
+   return n + 2;
+}
+
+unsigned
+sgx544_ta_terminate_task(uint32_t out[SGX544_TA_TERM_TASK_WORDS])
+{
+   if (!usse2(out, USSE2_TASK_START) || !usse2(out + 4, USSE2_STATE_EMIT))
+      return 0;
+   out[2] = SGX544_TA_TERM_MOVE_LO_RAW;
+   out[3] = SGX544_TA_TERM_MOVE_HI_RAW;
+   return SGX544_TA_TERM_TASK_WORDS;
+}
+
+unsigned
+sgx544_ta_empty_task(uint32_t out[SGX544_TA_EMPTY_TASK_WORDS])
+{
+   if (!usse2(out, USSE2_TASK_START) || !usse2(out + 2, "nop [end]"))
+      return 0;
+   out[1] |= SGX544_PHAS_HI_END_FLAG;
+   return SGX544_TA_EMPTY_TASK_WORDS;
+}
+
+unsigned
+sgx544_vertex_task(const uint64_t *body, unsigned n, uint32_t *out, unsigned max)
+{
+   unsigned words = 2 * (n + 2);
+
+   if (words > max || !usse2(out, USSE2_TASK_START))
+      return 0;
+   for (unsigned i = 0; i < n; i++) {
+      out[2 + 2 * i] = (uint32_t)body[i];
+      out[3 + 2 * i] = (uint32_t)(body[i] >> 32);
+   }
+   if (!usse2(out + words - 2, USSE2_VERTEX_EMIT))
+      return 0;
+   return words;
+}
+
+/* A MOVS of the TA programs: selects (0, 0, 3, 1) */
+static uint32_t
+ta_movs(unsigned src1_row, unsigned src2_row, unsigned dest)
+{
+   return pds_movs(src1_row, src2_row, false, 0, SGX544_PDS_DOUTU_SEL2_VAL,
+                   SGX544_PDS_DOUTU_SEL3_VAL_PRIMARY, dest);
+}
+
+unsigned
+sgx544_ta_wk_pds(uint32_t douta0, uint32_t douta1, uint32_t task_w0,
+                 uint32_t out[SGX544_TA_WK_PDS_WORDS])
+{
+   uint32_t *c = out + SGX544_PDS_ROW_WORDS * SGX544_TA_WK_PDS_DATA_ROWS;
+
+   memset(out, 0, SGX544_TA_WK_PDS_WORDS * sizeof(*out));
+   out[SGX544_PDS_ROW_WORDS * SGX544_TA_WK_DOUTA0_ROW] = douta0;
+   out[SGX544_PDS_ROW_WORDS * SGX544_TA_WK_DOUTA1_ROW] = douta1;
+   out[SGX544_PDS_ROW_WORDS * SGX544_TA_WK_DOUTA1_ROW + 1] = SGX544_TA_DOUTA_RAW_CTL;
+   out[SGX544_PDS_ROW_WORDS * SGX544_TA_WK_TASK_ROW] = task_w0;
+   c[0] = ta_movs(SGX544_TA_WK_DOUTA0_ROW, SGX544_PDS_MOVS_SRC2_VAL_DOUTA,
+                  SGX544_PDS_MOVS_DEST_VAL_DOUTA);
+   c[1] = ta_movs(SGX544_TA_WK_DOUTA1_ROW, SGX544_PDS_MOVS_SRC2_VAL_DOUTA,
+                  SGX544_PDS_MOVS_DEST_VAL_DOUTA);
+   c[2] = ta_movs(SGX544_TA_WK_TASK_ROW, 0, SGX544_PDS_MOVS_DEST_VAL_DOUTU);
+   c[3] = SGX544_PDS_RAW_HALT;
+   return SGX544_TA_WK_PDS_WORDS;
+}
+
+unsigned
+sgx544_ta_doutu_pds(uint32_t task_w0, uint32_t out[SGX544_TA_DOUTU_PDS_WORDS])
+{
+   return pds_doutu_program(task_w0, 0, SGX544_TA_DOUTU_PDS_DATA_ROWS, 2, out);
+}
+
+/* DS1 word k's place in memory: rows of DS0 DS0 DS1 DS1 */
+static unsigned
+ds1_word(unsigned k)
+{
+   return SGX544_PDS_ROW_WORDS * (k / SGX544_PDS_SRC_ROW_DWORDS) + SGX544_PDS_SRC_ROW_DWORDS +
+          k % SGX544_PDS_SRC_ROW_DWORDS;
+}
+
+unsigned
+sgx544_vertex_pds(const struct sgx544_vertex_stream *s, unsigned n, uint32_t task_w0,
+                  uint32_t out[SGX544_VERTEX_PDS_WORDS_MAX], unsigned *rows)
+{
+   unsigned data, c;
+
+   if (!n || n > SGX544_TA_STREAMS_MAX)
+      return 0;
+   /* DS0 rows 0 to n (the streams, then the DOUTU); DS1 words 0 to n - 1 */
+   *rows = n + 1;
+   data = *rows * SGX544_PDS_ROW_WORDS;
+   memset(out, 0, SGX544_VERTEX_PDS_WORDS_MAX * sizeof(*out));
+   for (unsigned k = 0; k < n; k++) {
+      if (!s[k].dwords || s[k].dwords > SGX544_PDS_DOUTD_DWORDS_MAX)
+         return 0;
+      out[SGX544_PDS_ROW_WORDS * k] = s[k].va;
+      out[SGX544_PDS_ROW_WORDS * k + 1] =
+         FIELD_PREP(SGX544_PDS_DOUTD_CTL_DWORDS_MASK, s[k].dwords - 1) |
+         FIELD_PREP(SGX544_PDS_DOUTD_CTL_REG_MASK, s[k].reg);
+      out[ds1_word(k)] = s[k].stride;
+   }
+   out[SGX544_PDS_ROW_WORDS * n] = task_w0;
+   c = data;
+   for (unsigned k = 0; k < n; k++) {
+      unsigned tmp = SGX544_PDS_VTX_DS1_TMP_FIRST + SGX544_PDS_VTX_DS1_TMP_STRIDE * k;
+
+      /* the index times the stride, into DS1 */
+      out[c++] = pds_alu(SGX544_PDS_OP_VAL_MUL16, false, SGX544_PDS_ALU_SRC1_VAL_IN0_LO, k,
+                         SGX544_PDS_ALU_DST_VAL_DS1 + tmp);
+      /* DOUTD .x2: the stream's row, plus that product */
+      out[c++] = (ta_movs(k, tmp / SGX544_PDS_SRC_ROW_DWORDS, SGX544_PDS_MOVS_DEST_VAL_DOUTD) &
+                  ~SGX544_PDS_MOVS_OPCC_MASK) |
+                 SGX544_PDS_MOVS_RAW_X2;
+   }
+   out[c++] = (pds_movs(n, 0, false, 0, SGX544_PDS_DOUTU_SEL2_VAL,
+                        SGX544_PDS_DOUTU_SEL3_VAL_VERTEX, SGX544_PDS_MOVS_DEST_VAL_DOUTU) &
+               ~SGX544_PDS_CC_MASK) |
+              FIELD_PREP(SGX544_PDS_CC_MASK, SGX544_PDS_DOUTU_CC_VAL_VERTEX) |
+              SGX544_PDS_MOVS_DEST_B4_FLAG;
+   out[c++] = SGX544_PDS_RAW_HALT;
+   return c;
+}
+
+static uint32_t
+vdm_pds_addr(uint32_t pds_va)
+{
+   return FIELD_PREP(SGX544_VDM_PDS_ADDR_MASK, pds_va / SGX544_VDM_PDS_ADDR_UNIT_BYTES);
+}
+
+void
+sgx544_vdm_state(unsigned type, uint32_t pds_va, unsigned data_dwords, uint32_t raw,
+                 unsigned index, unsigned size, uint32_t out[SGX544_VDM_ENTRY_WORDS])
+{
+   out[0] = FIELD_PREP(SGX544_VDM_TYPE_MASK, type) | vdm_pds_addr(pds_va);
+   out[1] = FIELD_PREP(SGX544_VDM_STATE_ROWS_MASK, data_dwords / SGX544_VDM_STATE_ROW_DWORDS) |
+            raw | FIELD_PREP(SGX544_VDM_STATE_INDEX_MASK, index) |
+            FIELD_PREP(SGX544_VDM_STATE_SIZE_MASK, size);
+}
+
+void
+sgx544_vdm_draw(unsigned n_idx, uint32_t idx_va, uint32_t vpds_va, unsigned rows,
+                unsigned in_dwords, uint32_t out[SGX544_VDM_DRAW_WORDS])
+{
+   out[0] = SGX544_VDM_DRAW_W0_RAW_TRIANGLES | FIELD_PREP(SGX544_VDM_DRAW_W0_COUNT_MASK, n_idx);
+   out[1] = idx_va;
+   out[2] = FIELD_PREP(SGX544_VDM_DRAW_W2_BATCH_MASK, SGX544_VDM_DRAW_BATCH_VERTICES - 1);
+   out[3] = SGX544_VDM_DRAW_W3_RAW_MAX_INDEX;
+   out[4] = FIELD_PREP(SGX544_VDM_DRAW_W4_VPT_MASK, SGX544_VDM_DRAW_VERTICES_PER_TASK - 1) |
+            vdm_pds_addr(vpds_va);
+   out[5] = FIELD_PREP(SGX544_VDM_DRAW_INFO_ROWS_MASK, rows) |
+            FIELD_PREP(SGX544_VDM_DRAW_INFO_IN_MASK, in_dwords) |
+            FIELD_PREP(SGX544_VDM_DRAW_INFO_B22_MASK, SGX544_VDM_DRAW_INFO_B22_VAL) |
+            FIELD_PREP(SGX544_VDM_DRAW_INFO_OUT_MASK, SGX544_VDM_DRAW_INFO_OUT_VAL_POS_COLOUR);
+}
+
+void
+sgx544_ta_terminate_frame(uint32_t empty_va, uint32_t update_va, uint32_t terminate_va,
+                          uint32_t out[SGX544_TA_TERM_FRAME_WORDS])
+{
+   const unsigned wk_dwords = SGX544_PDS_ROW_WORDS * SGX544_TA_WK_PDS_DATA_ROWS;
+   unsigned n = 0;
+
+   sgx544_vdm_state(SGX544_VDM_TYPE_VAL_STATE, empty_va,
+                    SGX544_PDS_ROW_WORDS * SGX544_TA_DOUTU_PDS_DATA_ROWS,
+                    SGX544_VDM_STATE_RAW_EMPTY, SGX544_VDM_STATE_INDEX_VAL_EMPTY, 0, out + n);
+   n += SGX544_VDM_ENTRY_WORDS;
+   for (unsigned i = SGX544_VDM_UPDATE_INDEX_FIRST; i <= SGX544_VDM_UPDATE_INDEX_LAST; i++) {
+      sgx544_vdm_state(SGX544_VDM_TYPE_VAL_STATE, update_va, wk_dwords,
+                       SGX544_VDM_STATE_RAW_TA_BLOCK, i, SGX544_VDM_WK_SIZE_VAL, out + n);
+      n += SGX544_VDM_ENTRY_WORDS;
+   }
+   sgx544_vdm_state(SGX544_VDM_TYPE_VAL_TERMINATE, terminate_va, wk_dwords,
+                    SGX544_VDM_STATE_RAW_TA_BLOCK, SGX544_VDM_STATE_INDEX_VAL_BLOCK,
+                    SGX544_VDM_WK_SIZE_VAL, out + n);
+   n += SGX544_VDM_ENTRY_WORDS;
+   out[n++] = SGX544_VDM_RAW_END;
+   assert(n == SGX544_TA_TERM_FRAME_WORDS);
+}
+
 /* ------------------------------------------------- background and tiles */
 
 void
@@ -447,10 +677,63 @@ sgx544_frame_supported(const struct sgx_core *core)
 int
 sgx544_frame_ta(struct sgx544_frame *f)
 {
-   (void)f;
-   mesa_loge("sgx: SGX544: the TA stage (a VDM stream of the draws' vertex programs and "
-             "state, DRM_POWERVR_SGX_EXT_SGX544_TA) is not brought up yet");
-   return -ENOTSUP;
+   unsigned tx = tiles(f->width), ty = tiles(f->height);
+   uint32_t term_w0, bound;
+
+   f->n_kicks = 0;
+   if (!f->n_draws)
+      return 0;
+   if (f->n_draws > SGX544_TA_DRAWS_MAX)
+      return -E2BIG;
+   if (!f->width || !f->height || tx > SGX544_RGN_COLS_MAX || ty > SGX544_RGN_ROWS_MAX)
+      return -E2BIG;
+
+   /* the terminate frame's programs: the terminate (pa1 the region bound),
+    * the state update, both running the terminate task, and the empty
+    * update */
+   term_w0 = sgx544_vtx_doutu_w0(&f->vcode, f->va.use_ta_terminate, 0);
+   bound = FIELD_PREP(SGX544_TA_BOUND_X_MASK, tx - 1) | FIELD_PREP(SGX544_TA_BOUND_Y_MASK, ty - 1);
+   sgx544_ta_wk_pds(SGX544_TA_TERM_RAW_PA0, bound, term_w0, f->ta_terminate);
+   sgx544_ta_wk_pds(SGX544_TA_UPDATE_RAW_PA0, 0, term_w0, f->ta_update);
+   sgx544_ta_doutu_pds(sgx544_vtx_doutu_w0(&f->vcode, f->va.use_ta_empty, 0), f->ta_empty);
+
+   for (unsigned i = 0; i < f->n_draws; i++) {
+      struct sgx544_ta_draw *d = &f->draws[i];
+      unsigned rows, in = 0, n = 0;
+
+      if (!d->n_idx || d->n_idx > SGX544_VDM_DRAW_W0_COUNT_MASK)
+         return -EINVAL;
+      sgx544_ta_doutu_pds(sgx544_vtx_doutu_w0(&f->vcode, d->use_state, 0), d->state_pds);
+      d->n_vertex_pds =
+         sgx544_vertex_pds(d->streams, d->n_streams,
+                           sgx544_vtx_doutu_w0(&f->vcode, d->use_vertex, d->vs_temps),
+                           d->vertex_pds, &rows);
+      if (!d->n_vertex_pds)
+         return -E2BIG;
+      for (unsigned k = 0; k < d->n_streams; k++)
+         in += d->streams[k].dwords;
+
+      /* the state update (the block's size in 4-dword units), the draw */
+      sgx544_vdm_state(SGX544_VDM_TYPE_VAL_STATE, d->pds_state,
+                       SGX544_PDS_ROW_WORDS * SGX544_TA_DOUTU_PDS_DATA_ROWS,
+                       SGX544_VDM_STATE_RAW_TA_BLOCK, SGX544_VDM_STATE_INDEX_VAL_BLOCK,
+                       (SGX544_TA_BLOCK_WORDS + SGX544_VDM_STATE_SIZE_UNIT_DWORDS - 1) /
+                          SGX544_VDM_STATE_SIZE_UNIT_DWORDS,
+                       d->vdm + n);
+      n += SGX544_VDM_ENTRY_WORDS;
+      sgx544_vdm_draw(d->n_idx, d->idx_va, d->pds_vertex, rows, in, d->vdm + n);
+      n += SGX544_VDM_DRAW_WORDS;
+      /* then the terminate frame, which the closing kick runs alone */
+      sgx544_ta_terminate_frame(f->va.pds_ta_empty, f->va.pds_ta_update,
+                                f->va.pds_ta_terminate, d->vdm + n);
+      n += SGX544_TA_TERM_FRAME_WORDS;
+      d->vdm[n++] = SGX544_VDM_RAW_END;
+      assert(n == SGX544_TA_STREAM_WORDS);
+      f->kicks[f->n_kicks++] = d->stream;
+   }
+   f->kicks[f->n_kicks++] =
+      f->draws[f->n_draws - 1].stream + SGX544_TA_DRAW_HEAD_WORDS * sizeof(uint32_t);
+   return 0;
 }
 
 int
@@ -477,18 +760,27 @@ sgx544_frame_3d(struct sgx544_frame *f)
                       f->pixel_event);
    if (!sgx544_region_array(tx, ty, f->va.streams, sgx544_req_base(f->va.bg_block), f->rgn))
       return -E2BIG;
+   /* with a TA stage the TA writes the first and last marks (the blit's
+    * arr=1 under a draw) */
+   if (f->n_kicks)
+      for (unsigned i = 0; i < SGX544_RGN_ENTRIES; i++)
+         f->rgn[SGX544_RGN_ENTRY_WORDS * i] &=
+            ~(SGX544_RGN_W0_FIRST_FLAG | SGX544_RGN_W0_B28_FLAG | SGX544_RGN_W0_B31_FLAG);
    f->job = (struct sgxws_sgx544_job){
       .bg_block = f->va.bg_block,
+      .pds_secondary = f->va.pds_secondary,
+      .pds_primary = f->va.pds_primary,
       .pixel_event = f->va.pds_event,
       .pixel_event_rows = SGX544_PE_ROWS,
       .region_headers = f->va.region_headers,
       .last_tile_x = tx - 1,
       .last_tile_y = ty - 1,
       .bg_depth = 1.0f,
-      .vdm = f->vdm,
+      .n_kicks = f->n_kicks,
       .width = f->width,
       .height = f->height,
    };
+   memcpy(f->job.kicks, f->kicks, f->n_kicks * sizeof(f->kicks[0]));
    return 0;
 }
 

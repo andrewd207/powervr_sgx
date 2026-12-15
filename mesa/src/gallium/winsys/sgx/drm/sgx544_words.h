@@ -309,4 +309,185 @@
 #define SGX544_EOR_EMIT_LO_RAW             0x81200000u
 #define SGX544_EOR_EMIT_HI_RAW             0xfb260000u
 
+/* ---- the TA stage: the VDM stream -------------------------------------- */
+
+/*
+ * Sources: the blit's --ta draw=1 render (ta_build(), ta_draw_stream(),
+ * ta_wk_pds(), ta_draw_vpds(), ta_draw_vtask(), ta_draw_stask(), ta_task())
+ * that bins and renders one triangle, 1326 pixels, as a render job of a
+ * draw kick and a closing kick (sgx544-a31.md, "TA bring-up", rounds 12
+ * and 14), and STATE.md section 2 for the SGX545's VDM words.
+ *
+ * An entry's first word: its type, and for an entry that names a PDS
+ * program the program's address in 16-byte units.
+ */
+#define SGX544_VDM_TYPE_MASK               GENMASK(31, 28)
+#define SGX544_VDM_TYPE_VAL_STATE          4u
+#define SGX544_VDM_TYPE_VAL_TERMINATE      6u
+#define SGX544_VDM_TYPE_VAL_END            0xcu
+#define SGX544_VDM_PDS_ADDR_MASK           GENMASK(27, 0)
+#define SGX544_VDM_PDS_ADDR_UNIT_BYTES     16u
+/*
+ * A state or terminate entry's second word: the program's data in 2-dword
+ * rows (b26-31), the TA state buffer's index (b13-15), and the state
+ * block's size in 4-dword units (b0-1).
+ */
+#define SGX544_VDM_STATE_ROWS_MASK         GENMASK(31, 26)
+#define SGX544_VDM_STATE_ROW_DWORDS        2u
+#define SGX544_VDM_STATE_INDEX_MASK        GENMASK(15, 13)
+#define SGX544_VDM_STATE_SIZE_MASK         GENMASK(1, 0)
+#define SGX544_VDM_STATE_SIZE_UNIT_DWORDS  4u
+/* b9, b17 and b25 of every working entry that updates the TA's state. Not
+ * understood. */
+#define SGX544_VDM_STATE_RAW_TA_BLOCK      0x02020200u
+/* b8 of the working frame's empty update. Not understood. */
+#define SGX544_VDM_STATE_RAW_EMPTY         0x00000100u
+#define SGX544_VDM_STATE_INDEX_VAL_BLOCK   1u  /* a draw's block, the terminate */
+#define SGX544_VDM_STATE_INDEX_VAL_EMPTY   7u
+/* The terminate frame's three updates name indices 2 to 4, size 1, as the
+ * working frame's do. */
+#define SGX544_VDM_UPDATE_INDEX_FIRST      2u
+#define SGX544_VDM_UPDATE_INDEX_LAST       4u
+#define SGX544_VDM_WK_SIZE_VAL             1u
+#define SGX544_VDM_ENTRY_WORDS             2u
+#define SGX544_VDM_RAW_END                 0xc0000000u
+
+/*
+ * The draw entry (six words). Word 0: the working draw's triangle list
+ * bits, then the index count (its width is the SGX545's INDEX_LIST0
+ * count, inferred). Word 1: the index list's address; b24 of word 2 clear
+ * reads 16-bit indices (the SGX545's index_32bit; inferred). Word 2: the
+ * batch, (vertices - 1) << 28. Word 3: the largest index. Word 4: vertices
+ * per vertex task - 1, then the vertex PDS program's address in 16-byte
+ * units. Word 5: the vertex program's data rows (16 bytes each), its input
+ * dwords per vertex, b22-23, and the output field.
+ */
+#define SGX544_VDM_DRAW_WORDS              6u
+#define SGX544_VDM_DRAW_W0_RAW_TRIANGLES   0x81c00000u
+#define SGX544_VDM_DRAW_W0_COUNT_MASK      GENMASK(21, 0)
+#define SGX544_VDM_DRAW_W2_BATCH_MASK      GENMASK(31, 28)
+#define SGX544_VDM_DRAW_BATCH_VERTICES     8u
+#define SGX544_VDM_DRAW_W3_RAW_MAX_INDEX   0x003fffffu
+#define SGX544_VDM_DRAW_W4_VPT_MASK        GENMASK(31, 28)
+#define SGX544_VDM_DRAW_VERTICES_PER_TASK  8u
+#define SGX544_VDM_DRAW_INFO_ROWS_MASK     GENMASK(6, 0)
+#define SGX544_VDM_DRAW_INFO_IN_MASK       GENMASK(21, 7)
+#define SGX544_VDM_DRAW_INFO_B22_MASK      GENMASK(23, 22)
+#define SGX544_VDM_DRAW_INFO_B22_VAL       2u  /* the working draw's; not understood */
+#define SGX544_VDM_DRAW_INFO_OUT_MASK      GENMASK(31, 24)
+/* The working draw's output field for o0-o7 under the output select
+ * SGX544_TA_BLOCK_OUTSEL_RAW_POS_COLOUR: 5 (8, the dword count, also
+ * works). Its meaning is not known. */
+#define SGX544_VDM_DRAW_INFO_OUT_VAL_POS_COLOUR 5u
+#define SGX544_INDEX_BYTES                 2u
+
+/* ---- the TA stage: the state block a draw's state task emits ---------- */
+
+/*
+ * Twelve words in the SGX545 clear's layout (STATE.md section 3): the
+ * header, ISP words A and B, the object's three PDS words (secondary, pixel
+ * control, primary), the region clip (the last tile column with the clip's
+ * on flag, then the last row), the output select, the MTE control and two
+ * TSP words.
+ */
+#define SGX544_TA_BLOCK_WORDS              12u
+#define SGX544_TA_BLOCK_HDR_WORD           0u
+#define SGX544_TA_BLOCK_RAW_HDR            0x0000d4c3u /* the SGX545 clear's */
+#define SGX544_TA_BLOCK_ISPA_WORD          1u
+#define SGX544_TA_BLOCK_ISPB_WORD          2u
+#define SGX544_TA_BLOCK_PDS_WORD           3u  /* the object's PDS words, 3 */
+#define SGX544_TA_BLOCK_CLIP_X_WORD        6u
+#define SGX544_TA_BLOCK_CLIP_Y_WORD        7u
+#define SGX544_TA_BLOCK_CLIP_ON_SHIFT      31
+#define SGX544_TA_BLOCK_CLIP_ON_FLAG       BIT(SGX544_TA_BLOCK_CLIP_ON_SHIFT)
+#define SGX544_TA_BLOCK_CLIP_LAST_MASK     GENMASK(15, 0) /* width inferred */
+#define SGX544_TA_BLOCK_OUTSEL_WORD        8u
+/* The working output select: o0-o3 the position, b11 o4-o7 packed into one
+ * colour dword (the object's format 0x42). Copied, not understood. */
+#define SGX544_TA_BLOCK_OUTSEL_RAW_POS_COLOUR 0x08001800u
+#define SGX544_TA_BLOCK_MTE_WORD           9u
+#define SGX544_TA_BLOCK_MTE_RAW            0x00010000u /* the working draw's */
+/* No viewport group: the position reaches the TA in pixels, w 1. */
+
+/* ---- the TA stage: its PDS programs ------------------------------------ */
+
+/*
+ * The working frame's terminate and state-update programs (16 words): two
+ * DOUTAs and a DOUTU, data rows 0 (DOUTA 0's value and control), 1 (DOUTA
+ * 1's) and 2 (the task's DOUTU word 0), code from word 12.
+ */
+#define SGX544_TA_WK_PDS_DATA_ROWS         3u
+#define SGX544_TA_WK_PDS_CODE_WORDS        4u
+#define SGX544_TA_WK_PDS_WORDS             (SGX544_PDS_ROW_WORDS * SGX544_TA_WK_PDS_DATA_ROWS + \
+                                            SGX544_TA_WK_PDS_CODE_WORDS)
+#define SGX544_TA_WK_DOUTA0_ROW            0u
+#define SGX544_TA_WK_DOUTA1_ROW            1u
+#define SGX544_TA_WK_TASK_ROW              2u
+/* The terminate's DOUTA values: pa0 0x2000 (not understood), pa1 the
+ * region bound, the last tile's column << 16 | its row. */
+#define SGX544_TA_TERM_RAW_PA0             0x00002000u
+#define SGX544_TA_BOUND_X_MASK             GENMASK(31, 16)
+#define SGX544_TA_BOUND_Y_MASK             GENMASK(15, 0)
+/* The state update's first DOUTA value. Not understood. */
+#define SGX544_TA_UPDATE_RAW_PA0           0x00000800u
+/* The second DOUTA's control word, both programs. Not understood. */
+#define SGX544_TA_DOUTA_RAW_CTL            0x00000100u
+/* The working DOUTAs' src2 field. */
+#define SGX544_PDS_MOVS_SRC2_VAL_DOUTA     24u
+/* A one-row program: DOUTU of row 0, HALT (the empty update, a draw's
+ * state update). */
+#define SGX544_TA_DOUTU_PDS_DATA_ROWS      1u
+#define SGX544_TA_DOUTU_PDS_WORDS          (SGX544_PDS_ROW_WORDS * SGX544_TA_DOUTU_PDS_DATA_ROWS + 2u)
+
+/*
+ * The vertex program: per attribute stream k, DS0 row k = (the stream's
+ * address, the DMA control), DS1 word k = its stride; then the vertex
+ * task's DOUTU word 0 in DS0 row n. Code, per stream: MUL16 of in0 (the
+ * index) by the stride into DS1 word 0x32 + 2k, then the .x2 DOUTD of row
+ * k, which adds src2's first word (that product) to the address; then the
+ * closing DOUTU, HALT. Source rows are 2 dwords of a bank on this core
+ * (sgx544-a31.md, "Twelfth round"). One stream is the hardware's run;
+ * streams past the first are the same words again (untried).
+ */
+#define SGX544_PDS_OP_VAL_MUL16            0x6u
+#define SGX544_PDS_ALU_SRC1_VAL_IN0_LO     0x80u  /* in0's low half */
+#define SGX544_PDS_ALU_DST_VAL_DS1         0x40u  /* + n: DS1 word n */
+#define SGX544_PDS_SRC_ROW_DWORDS          2u
+#define SGX544_PDS_VTX_DS1_TMP_FIRST       0x32u
+#define SGX544_PDS_VTX_DS1_TMP_STRIDE      2u
+#define SGX544_PDS_MOVS_DEST_VAL_DOUTD     3u
+/* The .x2 MOVS: b24-27 set and op 2. */
+#define SGX544_PDS_MOVS_OPCC_MASK          GENMASK(31, 24)
+#define SGX544_PDS_MOVS_RAW_X2             0x2f000000u
+#define SGX544_PDS_DOUTD_SEL3_VAL          1u
+/* The closing vertex DOUTU: condition 3, selects (0, 0, 3, 3), b4 of the
+ * destination set (the hardware's working draw's form). */
+#define SGX544_PDS_DOUTU_CC_VAL_VERTEX     3u
+#define SGX544_PDS_DOUTU_SEL3_VAL_VERTEX   3u
+#define SGX544_PDS_MOVS_DEST_B4_SHIFT      4
+#define SGX544_PDS_MOVS_DEST_B4_FLAG       BIT(SGX544_PDS_MOVS_DEST_B4_SHIFT)
+/* The DMA control: dwords - 1, the first PA register (widths inferred). */
+#define SGX544_PDS_DOUTD_CTL_DWORDS_MASK   GENMASK(7, 0)
+#define SGX544_PDS_DOUTD_CTL_REG_MASK      GENMASK(15, 8)
+#define SGX544_PDS_DOUTD_DWORDS_MAX        16u /* 4 run */
+
+/* A vertex-side DOUTU word 0: the code offset in 8-byte units, b4-23 (the
+ * pixel side's is in bytes). */
+#define SGX544_VTX_DOUTU_W0_OFFSET_MASK    GENMASK(23, 4)
+#define SGX544_VTX_DOUTU_OFFSET_UNIT_BYTES 8u
+
+/* ---- the TA stage: its USSE2 tasks ------------------------------------- */
+
+/* phas.i's [end] (high word b19): the empty update's task, alone. */
+#define SGX544_PHAS_HI_END_SHIFT           19
+#define SGX544_PHAS_HI_END_FLAG            BIT(SGX544_PHAS_HI_END_SHIFT)
+/* The TA emits assemble from sgx2.xml's emit form: the state task ends
+ * with emit.t1 o0, #0, #0 [end f3_20], the vertex task with
+ * emit.t1 r0, #0, #0 [end f12 f3_20] (sgx_frame544.c). */
+/* The terminate task's one move: or o0, pa0, #0 with a repeat and b21,
+ * b23 of the high word set (the working task's; sgx2.xml's or [rpt=2]
+ * leaves those two bits clear, so the word is copied). */
+#define SGX544_TA_TERM_MOVE_LO_RAW         0xa0000000u
+#define SGX544_TA_TERM_MOVE_HI_RAW         0x50a11009u
+
 #endif

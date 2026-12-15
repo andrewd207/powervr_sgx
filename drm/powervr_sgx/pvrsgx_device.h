@@ -182,6 +182,13 @@ struct pvrsgx_device {
 		struct reset_control *rst;
 		/** @soc.settle_us: Wait after the power domain is up, before the reset. */
 		u32 settle_us;
+		/**
+		 * @soc.dramcom: The A31's DRAM masters' words (pvrsgx_of.c), checked at
+		 * each power-up, or NULL.
+		 */
+		void __iomem *dramcom;
+		/** @soc.dramcom_bad: The words found wrong at the last check, one bit each. */
+		u32 dramcom_bad;
 		/** @soc.on: Clocks enabled and the reset deasserted. */
 		bool on;
 	} soc;

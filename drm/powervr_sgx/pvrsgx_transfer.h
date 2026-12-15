@@ -133,6 +133,10 @@ struct pvrsgx_transfer_job {
 	struct pvrsgx_ta_ctx *ta;
 	/* An SGX544 render's TA scene; nkicks 0 for a transfer or a 3D-only render. */
 	struct pvrsgx_sgx544_ta_scene scene;
+	/* Sent as PVRSGX_KCMD_RENDER_3D: a render job with a TA scene, on an image that has it. */
+	bool render_3d;
+	/* The TA pass committed 0x063c = 2 for the render: the 3D set-up leaves it alone. */
+	bool dpm_committed;
 };
 
 int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx);

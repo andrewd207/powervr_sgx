@@ -751,6 +751,9 @@ def build(a):
     a.i("(p0) ba k_cleanup")
     a.i(f"test.xor.eq p0, r7, #{CMD_TRANSFER}")
     a.i("(p0) ba k_transfer")
+    if globals().get("RENDER_3D_FORM"):
+        a.i(f"test.xor.eq p0, r7, #{CMD_RENDER_3D}")
+        a.i("(p0) ba k_render3d")
     # process-queues / unhandled: a no-op job, retired as soon as it is taken. Bump the
     # completion seqno so its fence can signal; the SW_EVENT comes from the next job's
     # completion or, if the CCB is now empty, the idle/active-power raise in kick_end.
@@ -1239,6 +1242,8 @@ def build(a):
     if globals().get("XFER_ACK_TRIG3D"):            # wait for EVENT_STATUS2 b3 and clear it
         a.wait(CR_EVENT_STATUS2, 0x8, CR_EVENT_HOST_CLEAR2)
     a.i("ba kick_adv")
+    if globals().get("RENDER_3D_FORM"):
+        render_3d_kick(a)
     a.label("kick_adv")
     # read offset := (read offset + 1) & 0xff
     a.i(f"ld.a.d r1, r17, #{SA_KCCBCTL} [moe]")
@@ -2230,6 +2235,11 @@ def build(a):
     # (the DPM free, 0x1) has already cleared -- else end and let free_done complete it.
     # A TRANSFER completes here directly (no rendezvous; its bookkeeping differs).
     a.label("pixel_done")
+    if globals().get("RENDER_3D_FORM"):
+        a.i(f"ld.a.d r1, r17, #{SC_XFER_RENDER} [moe]")
+        a.i("wdf")
+        a.i("test.and.ne p0, r1, r1")
+        a.i("(p0) ba xr_end")                         # the render form's half
     a.i(f"ld.a.d r1, r17, #{SC_XFER} [moe]")
     a.i("wdf")
     a.i("test.and.ne p0, r1, r1")
@@ -2293,6 +2303,11 @@ def build(a):
         a.i("limm r6, #0x4D04"); a.st_sa(SA_SELF, 0x3A, 6)
     a.i("limm r4, #1")
     a.i(f"str #{CR_EVENT_HOST_CLEAR // 4}, r4")        # ack EVENT_STATUS bit 0 (0x1)
+    if globals().get("RENDER_3D_FORM"):
+        a.i(f"ld.a.d r1, r17, #{SC_XFER_RENDER} [moe]")
+        a.i("wdf")
+        a.i("test.and.ne p0, r1, r1")
+        a.i("(p0) ba xr_free")                        # the render form's half
     a.i(f"ld.a.d r1, r17, #{SC_INFLIGHT} [moe]")      # a render in flight?
     a.i("wdf")
     a.i("test.and.eq p0, r1, r1")
@@ -2553,6 +2568,8 @@ def build(a):
     a.i("idf")
     a.i("wdf")
     a.end()
+    if globals().get("RENDER_3D_FORM"):
+        render_3d_done(a)
     # ======================================================================
     # xfer_done: a transfer's 3D finished. Advance its context's CCB past the
     # command (so the next transfer is found) and clear the in-flight marker,
@@ -2638,6 +2655,112 @@ def build(a):
     a.end()
 
     return a
+
+
+def render_3d_kick(a):
+    """k_render3d: a render job's 3D (CMD_RENDER_3D; the core config's
+    RENDER_3D_FORM). The command and context are a transfer's, and the set-up up
+    to the registers is k_transfer's; the kick is in a render's order: the
+    registers, the invalidates and 0x043c's handshake, 0x050c, the start."""
+    a.label("k_render3d")
+    a.i(f"ld.a.d r2, r17, #{SC_INFLIGHT} [moe]")
+    a.i("wdf")
+    a.i("test.and.ne p0, r2, r2")                   # a render in flight -> defer
+    a.i("(p0) ba kick_end")
+    a.i("mov r16, r8 [mask=1]")                     # the transfer context
+    a.i("ld.a.d r1, r16, #%d [moe]" % CTX_CCB)
+    a.i("ld.a.d r2, r16, #%d [moe]" % CTX_CCBCTL)
+    a.i("wdf")
+    a.i("ld.a.d r3, r2, #1 [moe]")
+    a.i("wdf")
+    a.i("imae r9, r3, #1, r1 [t2=u32]")             # r9 = the command
+    a.i("ld.a.d r4, r16, #%d [moe]" % CTX_PD)
+    a.i("wdf")
+    a.i(f"str #{0xc38 // 4}, r4")                   # DIR_LIST_BASE1 = the context's PD
+    a.bif_inval(BIF_INVAL_PD)
+    # 0xa74's 3D field from command word 101, as k_transfer
+    a.i("ld.a.d r5, r9, #%d [moe]" % (0x194 // 4))
+    a.i(f"ldr r6, #{0xa74 // 4}")
+    a.i(f"limm r7, #{~XFER_A74_FIELD & 0xffffffff:#x}")
+    a.i("wdf")
+    if XFER_A74_MASK_CMD:
+        a.i(f"limm r4, #{XFER_A74_FIELD:#x}")
+        a.i("and r5, r5, r4")
+    a.i("and r6, r6, r7")
+    a.i("or r5, r5, r6")
+    a.i(f"str #{0xa74 // 4}, r5")
+    a.program(9, (T3_CMD if XFER_PDS_EXEC_BASE else [t for t in T3_CMD if t[0] != 0xab8]) + XFER_EXTRA)
+    # never the DPM's 0x063c and 0x0480, nor 0x043c, which the handshake writes
+    a.consts([t for t in T3_CONST if t[0] not in (CR_DPM_063C, 0x480, CR_3D_HANDSHAKE)])
+    a.st_sa(SA_SELF, SC_XFER, 16)                   # the context in flight
+    a.i(f"limm r5, #{XR_WAIT_BOTH}")
+    a.st_sa(SA_SELF, SC_XFER_RENDER, 5)             # both halves to come
+    if XFER_CACHE_INVAL:
+        a.cache_inval(DCU_INVAL)
+        a.cache_inval(TCU_INVAL)
+    # a render's invalidates and handshake: 0x0a08, 0x0ad4, 0x0ae0, 0x043c = 1,
+    # 0x0138 & 5, acknowledged in 0x0140
+    a.i("limm r5, #1")
+    a.i(f"str #{CR_USE_INVAL // 4}, r5")
+    a.i(f"str #{CR_PDS_INV1 // 4}, r5")
+    a.i(f"str #{CR_PDS_INV_CSC // 4}, r5")
+    a.i(f"limm r5, #{HANDSHAKE_3D_RUN}")
+    a.i(f"str #{CR_3D_HANDSHAKE // 4}, r5")
+    a.wait(CR_INV_DONE, HANDSHAKE_DONE_3D, CR_EVENT_HOST_CLEAR_0x140)
+    a.i(f"ldr r5, #{CR_REGION_HEADERS // 4}")       # 0x050c = 0x0408
+    a.i("wdf")
+    a.i(f"str #{CR_REGION_ARRAY // 4}, r5")
+    a.i(f"limm r5, #{0x1010 | BANK0_EDM:#x}")
+    a.i(f"str #{0xc78 // 4}, r5")                    # BIF_BANK0: TA/3D -> list 1
+    a.i(f"ldr r5, #{0xc78 // 4}")
+    a.i("wdf")
+    a.i("limm r5, #1")
+    a.i(f"str #{CR_3D_KICK // 4}, r5")              # start the 3D
+    a.i("ba kick_adv")
+
+
+def render_3d_done(a):
+    """The render form's completion: xr_end (EVENT_STATUS b18) and xr_free (b0)
+    each clear their half of SC_XFER_RENDER; the second completes the render
+    through xfer_done, after the end-of-render commit. r2 holds the event
+    snapshot on entry to xr_end."""
+    a.label("xr_end")
+    a.i(f"limm r3, #{EV_RENDER_END}")
+    a.i("and r4, r2, r3")
+    a.i("test.and.eq p0, r4, r4")                   # an end-of-tile alone: not the end
+    a.i("(p0) ba xr_wait")
+    a.i(f"limm r3, #{~XR_WAIT_END & 0xffffffff:#x}")
+    a.i("ba xr_half")
+    a.label("xr_free")
+    a.i(f"limm r3, #{~XR_WAIT_FREE & 0xffffffff:#x}")
+    a.label("xr_half")                              # r1 = SC_XFER_RENDER, r3 = keep mask
+    a.i("and r1, r1, r3")
+    a.i(f"st.a.d r17, #{SC_XFER_RENDER}, r1 [moe]")
+    a.i("idf")
+    a.i("wdf")
+    a.i("test.and.eq p0, r1, r1")
+    a.i("(p0) ba xr_complete")
+    a.label("xr_wait")
+    a.i("idf")
+    a.i("wdf")
+    a.end()
+    a.label("xr_complete")
+    # the end-of-render commit: if 0x063c is set, commit it and clear it
+    a.i(f"ldr r5, #{CR_DPM_063C // 4}")
+    a.i("wdf")
+    a.i("test.and.eq p0, r5, r5")
+    a.i("(p0) ba xr_committed")
+    a.i(f"limm r5, #{DPM_COMMIT_RUN}")
+    a.i(f"str #{CR_DPM_COMMIT // 4}, r5")
+    a.wait(CR_EVENT_STATUS, EV_DPM_3D_FREE, CR_EVENT_HOST_CLEAR)
+    a.i("limm r5, #0")
+    a.i(f"str #{CR_DPM_063C // 4}, r5")
+    a.label("xr_committed")
+    a.i(f"limm r5, #{DPM_0658_COPY}")
+    a.i(f"str #{CR_DPM_0658 // 4}, r5")
+    a.i(f"ld.a.d r1, r17, #{SC_XFER} [moe]")        # xfer_done's context
+    a.i("wdf")
+    a.i("ba xfer_done")
 
 
 def program():

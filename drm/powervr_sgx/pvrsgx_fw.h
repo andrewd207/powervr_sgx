@@ -102,6 +102,13 @@ struct seq_buf;
  */
 #define PVRSGX_UKFW_FEATURES_DCU_INVAL_SHIFT	6
 #define PVRSGX_UKFW_FEATURES_DCU_INVAL_FLAG	BIT(PVRSGX_UKFW_FEATURES_DCU_INVAL_SHIFT)
+/*
+ * It runs PVRSGX_KCMD_RENDER_3D: a render job's 3D kicked in a render's order
+ * (0x043c's handshake after the invalidates), completed on both the end of
+ * render and the DPM's memory free, with the end-of-render 0x063c commit.
+ */
+#define PVRSGX_UKFW_FEATURES_RENDER_3D_SHIFT	7
+#define PVRSGX_UKFW_FEATURES_RENDER_3D_FLAG	BIT(PVRSGX_UKFW_FEATURES_RENDER_3D_SHIFT)
 
 int pvrsgx_fw_init(struct pvrsgx_device *sdev);
 int pvrsgx_fw_pd_slot_get(struct pvrsgx_device *sdev, u32 pd);

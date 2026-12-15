@@ -13,6 +13,7 @@
 
 #include <drm/drm_print.h>
 
+#include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
@@ -229,6 +230,13 @@ MODULE_PARM_DESC(sgx544_ta_3d_base, "Bring-up (SGX544): set the 3D request base 
  * 0x0224 = a zeroed 0x200 bytes (the kernel tail page + 0x800: use with b5), the
  * working TA command's slot after the tail base, register a guess.
  *
+ * b8 the master's per-scene buffer: 0x4804 = the kernel tail page + 0xc00
+ * (0x100 zeroed bytes: use with b5, the dump lists what lands there), 0x4800 =
+ * 0x1fff, 0x4808 = 4, 0x480c = 0xffffffff, as the working draw kick has them; b9 the
+ * TA-side PDS, coefficient-store and USSE code-cache invalidates before the kick
+ * (written, then 50 us, then their done bits logged and acknowledged); b10 a pulse
+ * of the soft reset's TA bit before the DPM clear, as an SGX545 first kick does.
+ *
  * sgx544_ta_kick2_off (bytes, default 0 = none): after the first kick finishes, a
  * second, closing kick of the same stream from this offset (its terminate frame),
  * with 0x0218 in the closing form, as the working scene runs: no DPM clear or load
@@ -246,6 +254,22 @@ MODULE_PARM_DESC(sgx544_ta_3d_base, "Bring-up (SGX544): set the 3D request base 
 #define SGX544_TA_KICK_SET_ZERO_BUF_FLAG	BIT(7)
 #define SGX544_TA_ZERO_BUF_REG		0x0224
 #define SGX544_TA_ZERO_BUF_OFF		0x800
+#define SGX544_TA_KICK_SET_MASTER_BUF_FLAG	BIT(8)
+#define SGX544_TA_KICK_SET_INVAL_FLAG	BIT(9)
+#define SGX544_TA_KICK_SET_TA_RESET_FLAG	BIT(10)
+#define SGX544_MASTER_4800		0x4800
+#define SGX544_MASTER_4800_RAW		0x1fff
+#define SGX544_MASTER_SCENE_BUF		0x4804
+#define SGX544_MASTER_SCENE_BUF_OFF	0xc00
+#define SGX544_MASTER_4808		0x4808
+#define SGX544_MASTER_4808_RAW		4
+#define SGX544_MASTER_480C		0x480c
+#define SGX544_MASTER_480C_RAW		0xffffffff
+#define SGX544_CR_USE_INVAL		0x0a08
+#define SGX544_CR_INV_DONE		0x0138
+#define SGX544_CR_INV_DONE_CLEAR	0x0140
+#define SGX544_INVAL_RUN_VAL		1
+#define SGX544_INVAL_SETTLE_US		50
 static unsigned int pvrsgx_sgx544_ta_kick2_off;
 module_param_named(sgx544_ta_kick2_off, pvrsgx_sgx544_ta_kick2_off, uint, 0644);
 MODULE_PARM_DESC(sgx544_ta_kick2_off, "Bring-up (SGX544): a second, closing TA kick of the stream from this byte offset (default 0: none)");
@@ -264,7 +288,7 @@ MODULE_PARM_DESC(sgx544_ta_kick2_off, "Bring-up (SGX544): a second, closing TA k
 #define SGX544_TA_DPM_0644		0x0644
 static unsigned int pvrsgx_sgx544_ta_kick_set;
 module_param_named(sgx544_ta_kick_set, pvrsgx_sgx544_ta_kick_set, uint, 0644);
-MODULE_PARM_DESC(sgx544_ta_kick_set, "Bring-up (SGX544): b0 0x0228/0x022c = 0x1ff, b1 0x200-byte tail pointers, b2 the DPM set, b3 0x063c/0x0644, b4 triggers idle and 0x0cd0, b5 client tail pointers, b6 0x0218 = 0, at the TA kick (default 0)");
+MODULE_PARM_DESC(sgx544_ta_kick_set, "Bring-up (SGX544): b0 0x0228/0x022c = 0x1ff, b1 0x200-byte tail pointers, b2 the DPM set, b3 0x063c/0x0644, b4 triggers idle and 0x0cd0, b5 client tail pointers, b6 0x0218 = 0, b7 0x0224 buffer, b8 master scene buffer, b9 invalidates, b10 TA reset pulse, at the TA kick (default 0)");
 
 /* Nonzero words of one kernel object, up to *left of them; returns how many there were. */
 static u32 ta_dump_kobj(struct pvrsgx_device *sdev, const char *what, struct pvrsgx_kobj *o,
@@ -514,6 +538,13 @@ static int ta_pass(struct pvrsgx_job *job)
 	ta_wr(sdev, SGX544_TA_DPM_SLOT, SGX544_TA_DPM_SLOT_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
 
+	if (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_TA_RESET_FLAG) {
+		u32 sr = sgx_rd(sdev, SGX_CR_SOFT_RESET);
+
+		ta_wr(sdev, SGX_CR_SOFT_RESET, sr | SGX_CR_SOFT_RESET_TA_RESET_FLAG);
+		ta_wr(sdev, SGX_CR_SOFT_RESET, sr & ~SGX_CR_SOFT_RESET_TA_RESET_FLAG);
+	}
+
 	/* The state and control clear. */
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_RUN_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_DPM_CLEAR_RUN_VAL);
@@ -549,6 +580,26 @@ static int ta_pass(struct pvrsgx_job *job)
 	ta_wr(sdev, SGX544_TA_TILE_EVENT, SGX544_TA_TILE_EVENT_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_TAIL_CTL, SGX544_TA_TILE_TAIL_CTL_ON_VAL);
 
+	if (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_MASTER_BUF_FLAG) {
+		ta_wr(sdev, SGX544_MASTER_4800, SGX544_MASTER_4800_RAW);
+		ta_wr(sdev, SGX544_MASTER_SCENE_BUF, kobj_va(ta->tail) + SGX544_MASTER_SCENE_BUF_OFF);
+		ta_wr(sdev, SGX544_MASTER_4808, SGX544_MASTER_4808_RAW);
+		ta_wr(sdev, SGX544_MASTER_480C, SGX544_MASTER_480C_RAW);
+		drm_info(&sdev->base, "ta: master 0x4800-0x480c read back 0x%08x 0x%08x 0x%08x 0x%08x\n",
+			 sgx_rd(sdev, SGX544_MASTER_4800), sgx_rd(sdev, SGX544_MASTER_SCENE_BUF),
+			 sgx_rd(sdev, SGX544_MASTER_4808), sgx_rd(sdev, SGX544_MASTER_480C));
+	}
+	if (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_INVAL_FLAG) {
+		u32 done;
+
+		ta_wr(sdev, SGX_CR_PDS_INV0, SGX544_INVAL_RUN_VAL);
+		ta_wr(sdev, SGX_CR_PDS_INV_CSC, SGX544_INVAL_RUN_VAL);
+		ta_wr(sdev, SGX544_CR_USE_INVAL, SGX544_INVAL_RUN_VAL);
+		udelay(SGX544_INVAL_SETTLE_US);
+		done = sgx_rd(sdev, SGX544_CR_INV_DONE);
+		drm_info(&sdev->base, "ta: invalidate done bits 0x%08x\n", done);
+		ta_wr(sdev, SGX544_CR_INV_DONE_CLEAR, done);
+	}
 	if (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_ZERO_BUF_FLAG)
 		ta_wr(sdev, SGX544_TA_ZERO_BUF_REG, kobj_va(ta->tail) + SGX544_TA_ZERO_BUF_OFF);
 	if (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_DRAW_FLAGS_FLAG)

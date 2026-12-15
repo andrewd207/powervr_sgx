@@ -220,6 +220,7 @@ struct sgxws_ctx {
    /* an SGX544 frame's job (sgx_frame544.c): one transfer job with the
     * region extension, and the TA extension once the TA stage runs */
    struct sgxws_sgx544_job sgx544_job;
+   struct sgxws_544 *s544; /* its recorder (sgx_frame544_rec.c) */
    /* kick_ta: the TA kicks of this frame's scene so far, and the objects
     * since the last one */
    unsigned ta_kicks, seg_draws;
@@ -364,6 +365,26 @@ void sgxws_ht_begin(struct sgxws_ctx *c);
 void sgxws_ht_clear(struct sgxws_ctx *c, uint32_t argb, float depth, bool colour,
                     bool write_depth, int stencil);
 int sgxws_ht_build(struct sgxws_ctx *c, struct sgxws_ht_job *j);
+
+/* The frame rings, for a core's own recorder: bytes of this frame's part
+ * (0 when it is full), and the CPU's pointer to an address in it. */
+enum sgxws_frame_mem {
+   SGXWS_FRAME_PDS_PIX,
+   SGXWS_FRAME_PDS_VTX,
+   SGXWS_FRAME_GEN,
+   SGXWS_FRAME_VDM,
+};
+uint32_t sgxws_frame_alloc(struct sgxws_ctx *c, enum sgxws_frame_mem m, uint32_t bytes,
+                           uint32_t align, uint32_t **cpu);
+uint32_t *sgxws_frame_ptr(struct sgxws_ctx *c, enum sgxws_frame_mem m, uint32_t va);
+
+/* SGX544 frames (sgx_frame544_rec.c); build fills c->sgx544_job */
+int sgxws_544_init(struct sgxws_ctx *c);
+void sgxws_544_fini(struct sgxws_ctx *c);
+void sgxws_544_begin(struct sgxws_ctx *c);
+int sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask);
+int sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d);
+int sgxws_544_build(struct sgxws_ctx *c);
 
 /* the words every VDM stream ends with */
 void sgxws_vdm_end(struct sgxws_ctx *c);

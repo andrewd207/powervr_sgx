@@ -1,0 +1,429 @@
+/*
+ * Copyright © 2026 Joseph Telaak
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * The SGX544's frames in the winsys (sgx_frame544.h): what sgx_frame.c's
+ * entry points record on this core, and the frame the flush builds from
+ * it. A frame is the clear's colour and up to SGX544_TA_DRAWS_MAX
+ * triangle-list draws of compiled USSE2 programs. The flush lays the
+ * frame's buffers out in the frame rings, runs the builders and puts their
+ * words there; the backend's kick sends the job (sgx_powervr_sgx.c).
+ *
+ * What it doesn't do yet (each logged when met): a frame's background is
+ * the clear (a frame without one starts from colour 0, not the target's
+ * pixels); a fourth draw is dropped; twiddled and 4x targets, programs
+ * with constants or varyings, and anything but triangle lists are not
+ * drawn; there is no viewport transform (positions are window pixels).
+ */
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "util/log.h"
+#include "util/macros.h"
+
+#include "sgx_frame.h"
+
+/* the frame rings, as sgx_frame.c names them for sgxws_frame_alloc */
+#define ALIGN_PDS   64u /* as sgxws_pds_pix_alloc */
+#define ALIGN_BLOCK 64u /* the streams' 64-byte slots */
+#define ALIGN_DMA   32u /* a DMA source */
+
+/* Code made per frame contents (the clear's colour, the target, a state
+ * block): kept by its key, the oldest freed when the cache is full. */
+#define CODE_CACHE        32u
+#define CODE_KEY_WORDS    SGX544_TA_BLOCK_WORDS
+
+struct code_entry {
+   uint32_t key[CODE_KEY_WORDS];
+   unsigned n_key;
+   bool vertex;
+   uint32_t va;
+   unsigned age;
+};
+
+struct s544_draw {
+   uint32_t use_vertex, use_fs;
+   unsigned vs_temps, fs_temps;
+   uint32_t verts_va, stride;
+   unsigned attrs; /* vec4 attributes a vertex, stream k = attribute k */
+   uint32_t idx_va;
+   unsigned n_idx;
+};
+
+struct sgxws_544 {
+   /* fixed code */
+   uint32_t use_nop, use_eor, use_ta_terminate, use_ta_empty;
+   struct code_entry cache[CODE_CACHE];
+   unsigned age;
+   /* the frame being recorded */
+   uint32_t argb;
+   unsigned n_draws;
+   struct s544_draw draws[SGX544_TA_DRAWS_MAX];
+   bool told_dropped, told_target;
+   struct sgx544_frame f; /* the flush's */
+};
+
+static uint32_t
+upload(struct sgxws_ctx *c, bool vertex, const uint32_t *w, unsigned words)
+{
+   return words ? sgxws_usse_upload(c, vertex, w, words / 2, NULL, 0) : 0;
+}
+
+/* the code for key, uploaded from w (words) when not cached */
+static uint32_t
+cached_code(struct sgxws_ctx *c, bool vertex, const uint32_t *key, unsigned n_key,
+            const uint32_t *w, unsigned words)
+{
+   struct sgxws_544 *s = c->s544;
+   struct code_entry *e, *old = &s->cache[0];
+
+   for (unsigned i = 0; i < CODE_CACHE; i++) {
+      e = &s->cache[i];
+      if (e->va && e->vertex == vertex && e->n_key == n_key &&
+          !memcmp(e->key, key, n_key * sizeof(*key))) {
+         e->age = ++s->age;
+         return e->va;
+      }
+      if (!e->va || (old->va && e->age < old->age))
+         old = e;
+   }
+   /* (a render in flight may still run the old code: freed after it) */
+   sgxws_code_free(c, old->va);
+   memset(old, 0, sizeof(*old));
+   old->va = upload(c, vertex, w, words);
+   if (!old->va)
+      return 0;
+   memcpy(old->key, key, n_key * sizeof(*key));
+   old->n_key = n_key;
+   old->vertex = vertex;
+   old->age = ++s->age;
+   return old->va;
+}
+
+int
+sgxws_544_init(struct sgxws_ctx *c)
+{
+   uint32_t w[SGX544_EOR_TASK_WORDS > SGX544_TA_TERM_TASK_WORDS ? SGX544_EOR_TASK_WORDS
+                                                                : SGX544_TA_TERM_TASK_WORDS];
+   struct sgxws_544 *s = calloc(1, sizeof(*s));
+
+   if (!s)
+      return -ENOMEM;
+   c->s544 = s;
+   s->use_nop = upload(c, false, w, sgx544_nop_task(w));
+   s->use_eor = upload(c, false, w, sgx544_eor_task(w));
+   s->use_ta_terminate = upload(c, true, w, sgx544_ta_terminate_task(w));
+   s->use_ta_empty = upload(c, true, w, sgx544_ta_empty_task(w));
+   if (!s->use_nop || !s->use_eor || !s->use_ta_terminate || !s->use_ta_empty) {
+      mesa_loge("sgx: SGX544: the frame's fixed tasks didn't assemble or load");
+      return -ENOMEM;
+   }
+   return 0;
+}
+
+void
+sgxws_544_fini(struct sgxws_ctx *c)
+{
+   free(c->s544);
+   c->s544 = NULL;
+}
+
+void
+sgxws_544_begin(struct sgxws_ctx *c)
+{
+   c->s544->argb = 0;
+   c->s544->n_draws = 0;
+}
+
+int
+sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask)
+{
+   struct sgxws_544 *s = c->s544;
+
+   /* the clear is the frame's background: after draws, it starts a frame */
+   if (s->n_draws) {
+      struct sgxws_rt *rt = c->rt;
+      struct sgxws_target t = c->target;
+      int e;
+
+      if ((e = sgxws_flush(c, 0)) || (e = sgxws_begin(c, rt, &t)))
+         return e;
+   }
+   if (wmask != 0xf)
+      mesa_logw("sgx: SGX544: a masked clear clears every channel (no background "
+                "load yet)");
+   s->argb = argb;
+   return 0;
+}
+
+uint32_t
+sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code, unsigned n)
+{
+   unsigned max = 2 * (n + 2 + SGX544_CLEAR_PROGRAM_TAIL_NOPS), words = 0;
+   uint32_t *w = malloc(max * sizeof(*w)), va = 0;
+
+   if (!w)
+      return 0;
+   if (vertex) {
+      /* phas.i, the body, the vertex emit */
+      words = sgx544_vertex_task(code, n, w, max);
+   } else {
+      /* the program as compiled (fa440700 first, nop [end] last), then
+       * nops after the end, as the clear's */
+      uint32_t clear[SGX544_CLEAR_PROGRAM_WORDS];
+      const unsigned tail = 2 * SGX544_CLEAR_PROGRAM_TAIL_NOPS;
+
+      for (unsigned i = 0; i < n; i++) {
+         w[2 * i] = (uint32_t)code[i];
+         w[2 * i + 1] = (uint32_t)(code[i] >> 32);
+      }
+      /* the clear program's tail of nops */
+      if (sgx544_clear_program(0, clear)) {
+         memcpy(w + 2 * n, clear + SGX544_CLEAR_PROGRAM_WORDS - tail, tail * sizeof(*w));
+         words = 2 * n + tail;
+      }
+   }
+   if (words)
+      va = upload(c, vertex, w, words);
+   free(w);
+   return va;
+}
+
+int
+sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
+{
+   struct sgxws_544 *s = c->s544;
+   const struct sgxws_prog *vs = d->vs, *fs = d->fs;
+   struct s544_draw *r;
+   unsigned attrs, n_idx;
+   uint32_t *p;
+
+   if (!vs || !fs || !vs->code || !fs->code || d->prim != SGXWS_TRIANGLES || !d->verts ||
+       !vs->attr_dwords || vs->attr_dwords % 4) {
+      mesa_loge("sgx: SGX544: only triangle lists of compiled programs from vertices "
+                "in memory are drawn yet");
+      return 0;
+   }
+   attrs = vs->attr_dwords / 4;
+   n_idx = d->indices ? d->n_indices : d->count;
+   if (attrs > SGX544_TA_STREAMS_MAX || n_idx < 3 || n_idx % 3) {
+      mesa_loge("sgx: SGX544: a draw of %u attributes, %u indices: not drawn", attrs, n_idx);
+      return 0;
+   }
+   if (s->n_draws == SGX544_TA_DRAWS_MAX) {
+      if (!s->told_dropped)
+         mesa_loge("sgx: SGX544: a frame holds %u draws (a scene's TA kicks); later ones "
+                   "are dropped", SGX544_TA_DRAWS_MAX);
+      s->told_dropped = true;
+      return 0;
+   }
+   r = &s->draws[s->n_draws];
+   *r = (struct s544_draw){
+      .use_vertex = vs->code, .use_fs = fs->code,
+      .vs_temps = vs->temps, .fs_temps = fs->temps,
+      .stride = vs->attr_dwords * 4, .attrs = attrs, .n_idx = n_idx,
+   };
+   /* the vertices and 16-bit indices, in this frame's general ring */
+   r->verts_va = sgxws_frame_alloc(c, SGXWS_FRAME_GEN, d->count * r->stride, ALIGN_DMA, &p);
+   if (!r->verts_va)
+      return -ENOMEM;
+   memcpy(p, d->verts, d->count * r->stride);
+   r->idx_va = sgxws_frame_alloc(c, SGXWS_FRAME_GEN, n_idx * SGX544_INDEX_BYTES, ALIGN_DMA, &p);
+   if (!r->idx_va)
+      return -ENOMEM;
+   for (unsigned i = 0; i < n_idx; i++)
+      ((uint16_t *)p)[i] = d->indices ? d->indices[i] : (uint16_t)i;
+   s->n_draws++;
+   c->draws++;
+   return 0;
+}
+
+/* words placed in a frame ring: the address, 0 if it's full */
+static uint32_t
+place(struct sgxws_ctx *c, enum sgxws_frame_mem m, const uint32_t *w, unsigned words,
+      unsigned min_bytes, uint32_t align)
+{
+   unsigned bytes = MAX2(words * 4, min_bytes);
+   uint32_t *p, va = sgxws_frame_alloc(c, m, bytes, align, &p);
+
+   if (va) {
+      memset(p, 0, bytes);
+      memcpy(p, w, words * 4);
+   }
+   return va;
+}
+
+/* room for words to be put there later */
+static uint32_t
+reserve(struct sgxws_ctx *c, enum sgxws_frame_mem m, unsigned bytes, uint32_t align)
+{
+   uint32_t *p;
+
+   return sgxws_frame_alloc(c, m, bytes, align, &p);
+}
+
+static void
+put(struct sgxws_ctx *c, enum sgxws_frame_mem m, uint32_t va, const uint32_t *w,
+    unsigned words)
+{
+   memcpy(sgxws_frame_ptr(c, m, va), w, words * 4);
+}
+
+int
+sgxws_544_build(struct sgxws_ctx *c)
+{
+   struct sgxws_544 *s = c->s544;
+   struct sgx544_frame *f = &s->f;
+   const struct sgxws_dev *dev = c->dev;
+   const unsigned bg_pds_bytes = SGX544_RENDER_BG_PDS_ROWS * SGX544_PDS_ROW_WORDS * 4;
+   uint32_t w[SGX544_CLEAR_PROGRAM_WORDS], key[3];
+   unsigned n, tiles_x, tiles_y;
+   int e;
+
+   if (sgxws_target_twiddled(&c->target) || c->target.samples > 1) {
+      if (!s->told_target)
+         mesa_loge("sgx: SGX544: the end-of-tile task writes rows of one sample: a "
+                   "twiddled or 4x target is not rendered");
+      s->told_target = true;
+      return -ENOTSUP;
+   }
+   if (c->target.stride != c->rt->w) {
+      mesa_loge("sgx: SGX544: a target of pitch %u for a render %u wide is not rendered "
+                "(the end-of-tile task's pitch is the width)", c->target.stride, c->rt->w);
+      return -ENOTSUP;
+   }
+   memset(f, 0, sizeof(*f));
+   f->width = c->rt->w;
+   f->height = c->rt->h;
+   f->clear_argb = s->argb;
+   f->code = (struct sgx544_code_heap){
+      .base = dev->heap_base[SGX_HEAP_PIXSHADER],
+      .window_log2 = dev->usse_window_log2,
+      .base_index = dev->usse_base_index[0],
+   };
+   f->vcode = (struct sgx544_code_heap){
+      .base = dev->heap_base[SGX_HEAP_VTXSHADER],
+      .window_log2 = dev->usse_window_log2,
+      .base_index = dev->usse_base_index[1],
+   };
+   tiles_x = (f->width + SGX544_TILE_PX - 1) / SGX544_TILE_PX;
+   tiles_y = (f->height + SGX544_TILE_PX - 1) / SGX544_TILE_PX;
+   if (tiles_x > SGX544_RGN_COLS_MAX || tiles_y > SGX544_RGN_ROWS_MAX) {
+      mesa_loge("sgx: SGX544: a %ux%u target is past the region array's %u x %u tiles",
+                f->width, f->height, SGX544_RGN_COLS_MAX, SGX544_RGN_ROWS_MAX);
+      return -E2BIG;
+   }
+
+   /* the code: the fixed tasks, the clear's by colour, the end-of-tile
+    * task's by target */
+   f->va.target = c->target.va;
+   f->va.use_nop = s->use_nop;
+   f->va.use_eor = s->use_eor;
+   f->va.use_ta_terminate = s->use_ta_terminate;
+   f->va.use_ta_empty = s->use_ta_empty;
+   key[0] = f->clear_argb;
+   n = sgx544_clear_program(f->clear_argb, w);
+   f->va.use_pixel = cached_code(c, false, key, 1, w, n);
+   key[0] = f->va.target, key[1] = f->width, key[2] = f->height;
+   n = sgx544_eot_task(f->va.target, f->width, f->height, w);
+   f->va.use_eot = cached_code(c, false, key, 3, w, n);
+   if (!f->va.use_pixel || !f->va.use_eot)
+      return -ENOMEM;
+
+   /* the places: the background block first, the region array, streams
+    * and object above it in the same ring (offsets from its 1 MiB) */
+   f->va.bg_block = reserve(c, SGXWS_FRAME_GEN, SGX544_BG_BLOCK_BYTES, ALIGN_BLOCK);
+   f->va.region_headers = reserve(c, SGXWS_FRAME_GEN, SGX544_RGN_WORDS * 4, ALIGN_BLOCK);
+   f->va.streams = reserve(c, SGXWS_FRAME_GEN,
+                           tiles_x * tiles_y * SGX544_STREAM_STRIDE_BYTES, ALIGN_BLOCK);
+   f->va.object = reserve(c, SGXWS_FRAME_GEN, SGX544_OBJ_WORDS * 4, ALIGN_BLOCK);
+   f->va.pds_secondary = reserve(c, SGXWS_FRAME_PDS_PIX,
+                                 MAX2(SGX544_SECONDARY_WORDS * 4, bg_pds_bytes), ALIGN_PDS);
+   f->va.pds_primary = reserve(c, SGXWS_FRAME_PDS_PIX,
+                               MAX2(SGX544_PRIMARY_WORDS * 4, bg_pds_bytes), ALIGN_PDS);
+   f->va.pds_event = reserve(c, SGXWS_FRAME_PDS_PIX, SGX544_PE_WORDS * 4, ALIGN_PDS);
+   if (!f->va.bg_block || !f->va.region_headers || !f->va.streams || !f->va.object ||
+       !f->va.pds_secondary || !f->va.pds_primary || !f->va.pds_event)
+      return -ENOMEM;
+
+   /* the TA stage: each draw's object runs its fragment program through a
+    * primary program of its own, under the background's secondary */
+   if (s->n_draws) {
+      f->va.pds_ta_terminate = reserve(c, SGXWS_FRAME_PDS_VTX, SGX544_TA_WK_PDS_WORDS * 4,
+                                       ALIGN_PDS);
+      f->va.pds_ta_update = reserve(c, SGXWS_FRAME_PDS_VTX, SGX544_TA_WK_PDS_WORDS * 4,
+                                    ALIGN_PDS);
+      f->va.pds_ta_empty = reserve(c, SGXWS_FRAME_PDS_VTX, SGX544_TA_DOUTU_PDS_WORDS * 4,
+                                   ALIGN_PDS);
+      if (!f->va.pds_ta_terminate || !f->va.pds_ta_update || !f->va.pds_ta_empty)
+         return -ENOMEM;
+   }
+   f->n_draws = s->n_draws;
+   for (unsigned i = 0; i < s->n_draws; i++) {
+      const struct s544_draw *r = &s->draws[i];
+      struct sgx544_ta_draw *d = &f->draws[i];
+      uint32_t pri[SGX544_PRIMARY_WORDS], pds[SGX544_OBJ_PDS_WORDS];
+      uint32_t block[SGX544_TA_BLOCK_WORDS], task[SGX544_TA_STATE_TASK_WORDS], pri_va;
+
+      sgx544_primary_untextured(sgx544_doutu_w0(&f->code, r->use_fs, r->fs_temps), pri);
+      pri_va = place(c, SGXWS_FRAME_PDS_PIX, pri, SGX544_PRIMARY_WORDS, 0, ALIGN_PDS);
+      if (!pri_va)
+         return -ENOMEM;
+      pds[SGX544_OBJ_SECONDARY_WORD] = sgx544_pds_state_word(f->va.pds_secondary);
+      if (!sgx544_pctl(r->fs_temps, &pds[SGX544_OBJ_PCTL_WORD])) {
+         mesa_loge("sgx: SGX544: a fragment program of %u temporaries is past the pixel "
+                   "task's window", r->fs_temps);
+         return -E2BIG;
+      }
+      pds[SGX544_OBJ_PRIMARY_WORD] = sgx544_pds_state_word(pri_va);
+      sgx544_ta_block(pds, tiles_x, tiles_y, block);
+      n = sgx544_ta_state_task(block, task);
+      d->use_state = cached_code(c, true, block, SGX544_TA_BLOCK_WORDS, task, n);
+      d->n_streams = r->attrs;
+      for (unsigned k = 0; k < r->attrs; k++)
+         d->streams[k] = (struct sgx544_vertex_stream){
+            .va = r->verts_va + 16 * k, .stride = r->stride, .dwords = 4, .reg = 4 * k,
+         };
+      d->idx_va = r->idx_va;
+      d->n_idx = r->n_idx;
+      d->use_vertex = r->use_vertex;
+      d->vs_temps = r->vs_temps;
+      d->pds_state = reserve(c, SGXWS_FRAME_PDS_VTX, SGX544_TA_DOUTU_PDS_WORDS * 4, ALIGN_PDS);
+      d->pds_vertex = reserve(c, SGXWS_FRAME_PDS_VTX, SGX544_VERTEX_PDS_WORDS_MAX * 4,
+                              ALIGN_PDS);
+      d->stream = reserve(c, SGXWS_FRAME_VDM, SGX544_TA_STREAM_WORDS * 4, ALIGN_BLOCK);
+      if (!d->use_state || !d->pds_state || !d->pds_vertex || !d->stream)
+         return -ENOMEM;
+   }
+
+   if ((e = sgx544_frame_ta(f)) || (e = sgx544_frame_3d(f)) ||
+       (e = sgx544_frame_clear_objects(f)))
+      return e;
+
+   /* the words where they go */
+   put(c, SGXWS_FRAME_GEN, f->va.bg_block, f->bg, SGX544_BG_WORDS);
+   put(c, SGXWS_FRAME_GEN, f->va.region_headers, f->rgn, SGX544_RGN_WORDS);
+   put(c, SGXWS_FRAME_GEN, f->va.streams, f->streams, f->n_streams * SGX544_STREAM_STRIDE_WORDS);
+   put(c, SGXWS_FRAME_GEN, f->va.object, f->object, SGX544_OBJ_WORDS);
+   put(c, SGXWS_FRAME_PDS_PIX, f->va.pds_secondary, f->secondary, SGX544_SECONDARY_WORDS);
+   put(c, SGXWS_FRAME_PDS_PIX, f->va.pds_primary, f->primary, SGX544_PRIMARY_WORDS);
+   put(c, SGXWS_FRAME_PDS_PIX, f->va.pds_event, f->pixel_event, SGX544_PE_WORDS);
+   if (f->n_draws) {
+      put(c, SGXWS_FRAME_PDS_VTX, f->va.pds_ta_terminate, f->ta_terminate,
+          SGX544_TA_WK_PDS_WORDS);
+      put(c, SGXWS_FRAME_PDS_VTX, f->va.pds_ta_update, f->ta_update, SGX544_TA_WK_PDS_WORDS);
+      put(c, SGXWS_FRAME_PDS_VTX, f->va.pds_ta_empty, f->ta_empty, SGX544_TA_DOUTU_PDS_WORDS);
+   }
+   for (unsigned i = 0; i < f->n_draws; i++) {
+      const struct sgx544_ta_draw *d = &f->draws[i];
+
+      put(c, SGXWS_FRAME_PDS_VTX, d->pds_state, d->state_pds, SGX544_TA_DOUTU_PDS_WORDS);
+      put(c, SGXWS_FRAME_PDS_VTX, d->pds_vertex, d->vertex_pds, d->n_vertex_pds);
+      put(c, SGXWS_FRAME_VDM, d->stream, d->vdm, SGX544_TA_STREAM_WORDS);
+   }
+   c->sgx544_job = f->job;
+   return 0;
+}

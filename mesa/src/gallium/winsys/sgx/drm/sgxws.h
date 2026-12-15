@@ -456,6 +456,12 @@ void sgxws_rt_destroy(struct sgxws_ctx *c, struct sgxws_rt *rt);
  *    mask epilogue (sgxws_blend; a blend draws with sgxws_state.translucent);
  *  - fragment secondary (uniform-only code): phas, the code, `nop [end]`.
  */
+/* A USSE2 core's compiled program (the SGX544, sgx_frame544_rec.c): a
+ * vertex program's body wrapped in phas.i and the vertex emit, a fragment
+ * program as compiled with nops after it. Its device address, 0 if it
+ * doesn't load. */
+uint32_t sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code,
+                            unsigned n);
 uint32_t sgxws_upload_vs(struct sgxws_ctx *c, const uint64_t *code, unsigned n,
                          unsigned temps);
 /* A fragment program's visibility feedback (docs/ISA.md "Phases, visibility

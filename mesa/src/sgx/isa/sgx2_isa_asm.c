@@ -54,6 +54,7 @@ static const char *const ld_size[] = {"d", "w", "b", "q"};
 static const char *const tm_type[] = {"byte", "word", "dword", "tm3"};
 static const char *const fmt8[] = {"u8", "s8", "o8"};
 static const char *const imae_t2[] = {"u16", "s16", "u32", "x3"};
+static const char *const emit_tgt[] = {"t0", "t1", "t2", "t3"};
 
 static const char *const test_alu[64] = {
    [0x00] = "fadd",    [0x03] = "fsubflr", [0x04] = "frcp",
@@ -398,15 +399,32 @@ parse_item(struct asm_ctx *c, struct sgx2_isa_instr *I, char *item)
    FLAG("f2_3", f2_3) FLAG("f2_9", f2_9) FLAG("f3_13", f3_13)
    FLAG("syncend", syncend) FLAG("xsyncend", xsyncend) FLAG("link", link)
    FLAG("f1_22", f1_22) FLAG("f2_26", f2_26) FLAG("f3_5", f3_5)
-   FLAG("h7", h7) FLAG("h13", h13)
+   FLAG("h13", h13)
    VAL("drc", drc) VAL("chan", chan) VAL("rot", rot) VAL("h12_15", h12_15)
    VAL("lim0", lim[0]) VAL("lim1", lim[1]) VAL("lim2", lim[2])
 #undef FLAG
 #undef VAL
    /* clang-format on */
 
-   /* h18 is confirmed as the end flag in nop only (usse2-isa.md). */
-   if (!strcmp(item, "end") && !eq && I->opc == SGX2_ISA_OPC_NOP)
+   /* emit's fields only, so no other form grows a spelling the encoder
+    * would drop */
+   if (I->opc == SGX2_ISA_OPC_EMIT) {
+#define FLAG(name, field)                                                     \
+   if (!strcmp(item, name) && !eq) { I->field = true; return true; }
+#define VAL(name, field)                                                      \
+   if (!strcmp(item, name) && eq && v >= 0)                                    \
+      return STORE(I->field, v) || fail(c, "%s doesn't fit its field", val);
+      FLAG("f10", f10) FLAG("f12", f12) FLAG("f13", f13)
+      FLAG("f3_20", f3_20)
+      VAL("n", n) VAL("imm", imm)
+#undef FLAG
+#undef VAL
+   }
+
+   /* h18 is confirmed as the end flag in nop and emit (usse2-isa.md;
+    * sgx544-a31.md "TA bring-up" for the emit that ends a task) */
+   if (!strcmp(item, "end") && !eq &&
+       (I->opc == SGX2_ISA_OPC_NOP || I->opc == SGX2_ISA_OPC_EMIT))
       return I->end_guess = true;
 
    if (!strcmp(item, "nodst") && eq && v >= 0) {
@@ -562,7 +580,7 @@ static const struct {
    {"ba", SGX2_ISA_OPC_BA, "T"},         {"br", SGX2_ISA_OPC_BR, "T"},
    {"lapc", SGX2_ISA_OPC_LAPC, ""},      {"nop", SGX2_ISA_OPC_NOP, ""},
    {"wdf", SGX2_ISA_OPC_WDF, ""},        {"limm", SGX2_ISA_OPC_LIMM, "DM"},
-   {"emit", SGX2_ISA_OPC_EMIT, ""},      {"smlsi", SGX2_ISA_OPC_SMLSI, "LLLL"},
+   {"smlsi", SGX2_ISA_OPC_SMLSI, "LLLL"},
    {"fa440700", SGX2_ISA_OPC_FA440700, ""},
    {"ldr", SGX2_ISA_OPC_LDR, "DM"},      {"str", SGX2_ISA_OPC_STR, "M1"},
    {"fma", SGX2_ISA_OPC_FMA, "D012"},
@@ -955,6 +973,12 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
          I->opc = SGX2_ISA_OPC_ST;
          pat = "012";
       }
+   } else if (!strcmp(base, "emit")) {
+      if (nparts != 2 || (v = LOOKUP(emit_tgt, parts[1])) < 0)
+         return fail(&c, "bad emit '%s'", mnem);
+      I->opc = SGX2_ISA_OPC_EMIT;
+      I->tgt = v;
+      pat = "012";
    } else {
       return fail(&c, "unknown mnemonic '%s'", mnem);
    }
@@ -1108,6 +1132,8 @@ too_wide(const struct sgx2_isa_instr *I)
       return "the target";
    if ((I->opc == SGX2_ISA_OPC_LDR || I->opc == SGX2_ISA_OPC_STR) && I->imm > 0x3fff)
       return "the index";
+   if (I->opc == SGX2_ISA_OPC_EMIT && (I->n > 7 || I->imm > 0x3fff))
+      return "a field";
    if (I->drc > 1 || I->chan > 7 || I->h12_15 > 15 || I->rot > 31 ||
        I->nodst > 0x3ff || I->hi > 7 || I->ci > 1 ||
        I->f2_15 > (I->opc == SGX2_ISA_OPC_IMA16 ? 3 : 7))

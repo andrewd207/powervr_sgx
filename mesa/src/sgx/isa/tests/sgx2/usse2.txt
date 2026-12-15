@@ -79,8 +79,16 @@ wdf                                            ; 00000000 f9200000 ; page: wdf
 wdf [drc=1]                                    ; 00000000 f9200001 ; page: wdf [drc=1]
 
 # --- usse2-isa.md: emit (r0 control word, r2 PDS address >> 4, r4 = 0) ------------
-emit                                           ; 00c00082 fb20b108
-emit [h7]                                      ; 00c00082 fb20b188
+# the page leaves the fields out; the layout sgx544-a31.md "Hand-off: the PBE
+# phase" names decodes them, and the immediate carries h7
+emit.t2 r0, r1, r2 [f12 f13 imm=2115]         ; 00c00082 fb20b108 ; page-differs: emit
+emit.t2 r0, r1, r2 [f12 f13 imm=3139]         ; 00c00082 fb20b188 ; page-differs: emit [h7]
+# --- sgx544-a31.md "TA bring-up": a task's ending emit, ending the task ------------
+emit.t1 r0, #0, #0 [end f12 f3_20]            ; a0200000 fb275000 ; hw: the vertex
+# task's ending; the pass finishes with this word and with f12 set
+emit.t1 o0, #0, #0 [end f3_20]                ; a0200000 fb2f4000 ; hw: the state
+# task's ending, from the blit's committed words (the docs quote its text,
+# not the words)
 # --- usse2-isa.md: ldr and str (immediate index); ldr's field counts pairs ------
 ldr r2, #8                                     ; 20400008 fe210000
 ldr r10, #8                                    ; 21400008 fe210000
@@ -458,8 +466,10 @@ reject nop [link]
 reject wdf [drc=2]
 reject (p0) emit
 reject emit r0, r2, r4
-reject emit [nosched]
-reject emit [end]
+reject emit.t4 r0, #0, #0
+reject emit.t1 r0, #0
+reject (p0) emit.t1 r0, #0, #0
+reject emit.t1 r0, #0, #0 [h12=1]
 reject nop [h7]
 reject (p0) fa440700
 reject fa440700 [nosched]

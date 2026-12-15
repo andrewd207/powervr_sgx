@@ -107,6 +107,13 @@ hardware, and how pa, sa and the rest number in these classes is open.
 	<value val="3" display="sa"/>
 </enum>
 
+<enum name="#emit-tgt">
+	<value val="0" display=".t0"/>
+	<value val="1" display=".t1"/>
+	<value val="2" display=".t2"/>
+	<value val="3" display=".t3"/>
+</enum>
+
 <enum name="#drc">
 	<value val="0" display=""/>
 	<value val="1" display=" drc=1"/>
@@ -2117,25 +2124,87 @@ destination keeps plain numbering (its numbering is not known).
 
 <bitset name="emit" extends="#other">
 	<doc>
-		Starts a PDS program from the running task (hardware, usse2-isa.md
-		"Settled on the hardware", and sgx544-a31.md "Ten memory operations
-		per event task"): r0 holds the control word, r2 the PDS program's
-		address &gt;&gt; 4, r4 is 0. Only the two words the page gives decode:
-		00c00082 fb20b108, and fb20b188 with h7 set (no difference seen,
-		printed as h7). Which bits name r0, r2 and r4 is not known, so the
-		text has no operands and every other bit is fixed.
+		Sends the running task's result on to another unit, ending the task
+		where [end] is set (hardware, usse2-isa.md "Settled on the hardware"
+		and sgx544-a31.md "TA bring-up"): a task's last word, ending it with
+		the target and flags the caller wants. The target is h14-15, [end] is
+		h18 and f3_20 is l21 (sgx544-a31.md, "Hand-off: the PBE phase").
+
+		Three source slots, as on the SGX545 (usse2-isa.md "What USSE2
+		changes, so far": "Everything else seen keeps the SGX545's
+		encoding: the special class"): src0 is l14-20 with the bank at h2 and
+		its extension at h19, src1 is l7-13 with the bank at l30-31 and the
+		extension at h17, src2 is l0-6 with the bank at l28-29 and the
+		extension at h16. n is h0-1 plus h9; the 14-bit immediate is l22-27,
+		h3-8 and h22-23. Every bit of the three words the docs quote has a
+		field here, so the form has no unnamed bits.
+
+		The vertex task ends with emit.t1 r0, #0, #0 [end f12 f3_20]
+		(a0200000 fb275000) and the state task's with emit.t1 o0, #0, #0
+		[end f3_20] (a0200000 fb2f4000): f12 marks a vertex emit, so the
+		r0 emit without f12 hangs the TA (sgx544-a31.md "TA bring-up").
+
+		An event task starts a worker with emit.t2 r0, r1, r2 [f12 f13
+		imm=2115] (00c00082 fb20b108), where r0 holds the control word and
+		r2 the PDS program's address &gt;&gt; 4 (usse2-isa.md "Settled on the
+		hardware"). 00c00082 fb20b188 is the same word with immediate bit 10
+		set (h7); the hardware showed no difference.
 	</doc>
 	<display>
-		{NAME} [{H7}]
+		{NAME}{TGT} {SRC0}, {SRC1}, {SRC2} [{NOSCHED} {END} {EN} {F10} {F12} {F13} {F3_20} {EIMM}]
 	</display>
-	<pattern low="0" high="31">00000000110000000000000010000010</pattern>
-	<pattern low="32" high="38">0001000</pattern>
-	<field name="H7" pos="39" type="bool" display=" h7"/>
-	<pattern low="40" high="51">000010110001</pattern>
-	<pattern low="54" high="55">00</pattern>
+	<field name="S2N" low="0" high="6" type="uint"/>
+	<field name="S1N" low="7" high="13" type="uint"/>
+	<field name="S0N" low="14" high="20" type="uint"/>
+	<field name="F3_20" pos="21" type="bool" display=" f3_20"/>
+	<field name="IMMA" low="22" high="27" type="uint"/>
+	<field name="S2B" low="28" high="29" type="uint"/>
+	<field name="S1B" low="30" high="31" type="uint"/>
+	<field name="NLO" low="32" high="33" type="uint"/>
+	<field name="S0B" pos="34" type="uint"/>
+	<field name="IMMB" low="35" high="40" type="uint"/>
+	<field name="NHI" pos="41" type="uint"/>
+	<field name="F10" pos="42" type="bool" display=" f10"/>
+	<field name="NOSCHED" pos="43" type="bool" display=" nosched"/>
+	<field name="F12" pos="44" type="bool" display=" f12"/>
+	<field name="F13" pos="45" type="bool" display=" f13"/>
+	<field name="TGT" low="46" high="47" type="#emit-tgt"/>
+	<field name="S2E" pos="48" type="uint"/>
+	<field name="S1E" pos="49" type="uint"/>
+	<field name="END" pos="50" type="bool" display=" end"/>
+	<field name="S0E" pos="51" type="uint"/>
+	<field name="IMMC" low="54" high="55" type="uint"/>
 	<pattern low="56" high="58">011</pattern>
+	<derived name="EN" type="custom" width="3">
+		<expr>{NLO} | ({NHI} &lt;&lt; 2)</expr>
+	</derived>
+	<derived name="MODE0" expr="#zero" type="uint"/>
+	<derived name="EIMM" type="custom" width="14">
+		<expr>{IMMA} | ({IMMB} &lt;&lt; 6) | ({IMMC} &lt;&lt; 12)</expr>
+	</derived>
+	<derived name="SRC0" type="#src0" width="9">
+		<expr>{S0N} | ({S0B} &lt;&lt; 7) | ({S0E} &lt;&lt; 8)</expr>
+		<param name="MODE0" as="MODE"/>
+	</derived>
+	<derived name="SRC1" type="#src" width="10">
+		<expr>{S1N} | ({S1B} &lt;&lt; 7) | ({S1E} &lt;&lt; 9)</expr>
+		<param name="MODE0" as="MODE"/>
+	</derived>
+	<derived name="SRC2" type="#src" width="10">
+		<expr>{S2N} | ({S2B} &lt;&lt; 7) | ({S2E} &lt;&lt; 9)</expr>
+		<param name="MODE0" as="MODE"/>
+	</derived>
 	<encode>
-		<map name="H7">src->h7</map>
+		<map name="TGT">src->tgt</map>
+		<map name="F10">src->f10</map>
+		<map name="F12">src->f12</map>
+		<map name="F13">src->f13</map>
+		<map name="F3_20">src->f3_20</map>
+		<map name="NLO">src->n &amp; 3</map>
+		<map name="NHI">src->n &gt;&gt; 2</map>
+		<map name="IMMA">src->imm &amp; 0x3f</map>
+		<map name="IMMB">(src->imm &gt;&gt; 6) &amp; 0x3f</map>
+		<map name="IMMC">src->imm &gt;&gt; 12</map>
 	</encode>
 </bitset>
 

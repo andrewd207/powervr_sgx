@@ -178,10 +178,9 @@ struct draw_context;
 struct draw_vertex_shader;
 struct ht_stage;
 
-/* What a USSE2 program is compiled for (sgx_compile_options viewport,
+/* What a USSE2 program is compiled for (sgx_compile_options
  * uniform_values): set around compile_shader() by sgx_usse2_specialize() */
 struct sgx_usse2_spec {
-   struct sgx_usse2_viewport viewport;
    const uint32_t *values; /* constant buffer 0 */
    unsigned n_values;
 };

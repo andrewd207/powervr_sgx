@@ -3251,60 +3251,6 @@ lower_poly_offset(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
-/*
- * The viewport transform of a USSE2 vertex program. The SGX544's TA takes a
- * vertex as window coordinates (x and y in pixels, z the window depth), as
- * the hardware's own working draw gives them (sgx544-a31.md rounds 3, 4 and
- * 14: x, y in pixels, o3 = 1.0), and its 12-word state block has no viewport
- * group. So the program maps gl_Position through the viewport as gallium
- * states it, window = clip / w * scale + translate, where it stores it:
- *
- *   rw = 1 / w;  x' = x * (rw * sx) + tx; y' = y * (rw * sy) + ty;
- *   z' = z * (rw * sz) + tz.
- *
- * The scale and translate are the draw's viewport, folded in as immediates
- * (the program is made for them, as for uniform values, sgx_compile_options
- * viewport). What o3 holds is not settled: the hardware's draws only ever
- * had w = 1.0 there, which is both w and 1 / w. SGX_VP_O3_IS_RHW picks 1 / w
- * (the object's perspective word is a reciprocal, OBJ_FMT_RHW_FLAG); the
- * first draw with w other than 1 and a varying settles it.
- */
-#define SGX_VP_O3_IS_RHW true
-
-struct lower_viewport_data {
-   struct sgx_ctx *c;
-   const struct sgx_usse2_viewport *vp;
-};
-
-static bool
-lower_viewport(nir_builder *b, nir_intrinsic_instr *in, void *data)
-{
-   const struct lower_viewport_data *d = data;
-   const struct sgx_usse2_viewport *vp = d->vp;
-
-   if (in->intrinsic != nir_intrinsic_store_output ||
-       nir_intrinsic_io_semantics(in).location != VARYING_SLOT_POS)
-      return false;
-   if (nir_intrinsic_write_mask(in) != 0xf || in->src[0].ssa->num_components != 4 ||
-       in->src[0].ssa->bit_size != 32) {
-      sgx_fail(d->c, "USSE2: gl_Position stored in parts (the viewport transform needs "
-                     "the whole vec4 in one store)");
-      return false;
-   }
-   nir_def *p = in->src[0].ssa;
-
-   b->cursor = nir_before_instr(&in->instr);
-   nir_def *rw = nir_frcp(b, nir_channel(b, p, 3));
-   nir_def *c[3];
-
-   for (unsigned k = 0; k < 3; k++)
-      c[k] = nir_ffma(b, nir_channel(b, p, k), nir_fmul_imm(b, rw, vp->scale[k]),
-                     nir_imm_float(b, vp->translate[k]));
-   nir_src_rewrite(&in->src[0], nir_vec4(b, c[0], c[1], c[2], SGX_VP_O3_IS_RHW
-                                                               ? rw
-                                                               : nir_channel(b, p, 3)));
-   return true;
-}
 /* A uniform block load at an offset in a register reads the array it
  * indexes, which NIR gives as range_base and range: the offset is clamped to
  * its last element (umin, so a negative index clamps too).  A read past the
@@ -3410,12 +3356,6 @@ sgx_lower(struct sgx_ctx *c)
    if (c->opts->poly_offset)
       NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_poly_offset,
                nir_metadata_control_flow, (void *)&c->opts->poly_offset);
-   if (c->opts->usse2 && c->opts->viewport.enable && s->info.stage == MESA_SHADER_VERTEX) {
-      struct lower_viewport_data vd = {c, &c->opts->viewport};
-
-      NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_viewport, nir_metadata_control_flow,
-               &vd);
-   }
    if (w && lower_noperspective(s, w))
       NIR_PASS(_, s, nir_lower_vars_to_ssa);
    NIR_PASS(_, s, lower_uniforms, c);

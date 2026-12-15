@@ -12,17 +12,18 @@
  * draw at that size: 60 at 64, 120 at 128, 250 at 256 (sgx544-a31.md
  * rounds 14, 15 and 25-27). 256 crosses all four macrotiles, which takes
  * the per-core region arrays. "full" draws (0,0) (2N,0) (0,2N) instead,
- * which covers every pixel and so every macrotile.
+ * which covers every pixel and so every macrotile ("full=K": (KN,0) and
+ * (0,KN), far past the target, which the TA clips; "slope=K" SLOPE_IN's).
  *
- * The vertex shader passes gl_Position through, and the driver's vertex program
- * maps it to the target with the viewport (glViewport, gallium's scale and
+ * The vertex shader passes gl_Position through, and the TA maps it
+ * to the target with the viewport (glViewport, gallium's scale and
  * translate), so the triangle's corners go in as clip coordinates: x and y
  * from the pixel as 2 * px / N - 1 (exact in binary), times w. z=<f> is the
  * window depth, 0.5 by default, the depth of the hardware's own working draw
  * of this triangle (the blit's j1, vz 0.5; 1.0, the far plane, drew 1404
  * pixels in sgx544-a31.md round 21), which comes in as 2 * z - 1 under the
  * default depth range. w=<f> (default 1) scales every clip coordinate and w
- * by f: the triangle must not move (the program divides by w). w1 takes w
+ * by f: the triangle must not move (the TA divides by w). w1 takes w
  * from the program, a literal 1.0, instead of the attribute. "uniform" takes the
  * colour (red) from a fragment uniform and adds a vertex uniform (zero) to the
  * position: the programs are made for those values. By default the
@@ -44,7 +45,7 @@
  * with that face culled; "depth=less|lequal" (with "dmask=0", "cdepth=<f>")
  * draws three overlapping triangles at different depths (see DEPTH_*).
  *
- *   sgx_tri544 [size=N|WxH] [full] [arrays] [strip] [fan] [far=N] [z=<f>] [w=<f>]
+ *   sgx_tri544 [size=N|WxH] [full|full=K|slope=K] [arrays] [strip] [fan] [far=N] [z=<f>] [w=<f>]
  *              [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|lit] [draw4|draw8]
  *              [cull=back|front|none [cw]] [depth=less|lequal [dmask=0] [cdepth=<f>]]
  *
@@ -303,8 +304,18 @@ static const GLushort quad_indices[6] = {1, 0, 2, 1, 2, 3};
 #define QUAD_VERTS 4
 /* the TA takes window coordinates below this; past it a vertex is clamped, not
  * clipped (sgx544-a31.md round 32), so "full"'s one triangle of legs
- * FULL_SCALE * vp serves viewports to 1024 */
+ * FULL_SCALE * vp serves viewports to 1024. "full=K" draws the one triangle
+ * with legs of K * vp whatever the size: the TA clips (round 38), so K = 64
+ * puts two vertices far past that range and must still cover every pixel */
 #define TA_COORD_PX_MAX 3072
+/* "slope=K": the triangle (0,0), (K vp, K vp / 2), (0, K vp), its first edge
+ * y = x / 2 from a vertex far past the target, so a vertex clamped to the TA's
+ * range instead of clipped moves the edge inside it (K = 2 stays in range).
+ * A pixel is in when its centre is above the edge: y + 1/2 > (x + 1/2) / 2,
+ * x <= 2y (never on it); the far edge is past the target for K >= 2 */
+#define SLOPE_IN(x, y) ((x) <= 2 * (y))
+static const unsigned char red_px[4] = {255, 0, 0, 255};
+static const unsigned char clear_px[4] = {0, 0, 255, 255};
 
 /* "draw8": eight draws of the uniform program in one frame, each its own
  * colour (u_colour) and offset (u_off), the triangle moved into one cell of
@@ -444,6 +455,8 @@ int
 main(int argc, char **argv)
 {
    int arrays = 0, w1 = 0, full = 0, shown = 0, uniform = 0;
+   unsigned full_scale = 0; /* "full=K": legs of K times the viewport */
+   unsigned slope = 0;      /* "slope=K" */
    int strip = 0, fan = 0, clear_only = 0;
    int draw4 = 0; /* "draw4": the triangle three times, then a fourth draw covering the target */
    int draw8 = 0, whole = 0; /* whole: the expected pixels are the whole target */
@@ -539,6 +552,10 @@ main(int argc, char **argv)
          draw4 = 1;
       else if (!strcmp(argv[i], "full"))
          full = 1;
+      else if (!strncmp(argv[i], "slope=", 6))
+         full = 1, slope = strtoul(argv[i] + 6, NULL, 10);
+      else if (!strncmp(argv[i], "full=", 5))
+         full = 1, full_scale = strtoul(argv[i] + 5, NULL, 10);
       else if (!strncmp(argv[i], "z=", 2))
          z = strtof(argv[i] + 2, NULL);
       else if (!strncmp(argv[i], "w=", 2))
@@ -564,7 +581,7 @@ main(int argc, char **argv)
    if (!far && size > TRI_NEAR_PX + FAR_INSET_PX && height > TRI_NEAR_PX + FAR_INSET_PX)
       far = (size < height ? size : height) - FAR_INSET_PX;
    if (!far || size > SIZE_PX_MAX || height > SIZE_PX_MAX) {
-      fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full] [arrays] [strip] [fan] [far=N] "
+      fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full|full=K|slope=K] [arrays] [strip] [fan] [far=N] "
                       "[z=<f>] [w=<f>] [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|lit] "
                       "[draw4|draw8] [cull=back|front|none [cw]]\n"
                       "  [depth=less|lequal [dmask=0] [cdepth=<f>]]\n");
@@ -578,7 +595,17 @@ main(int argc, char **argv)
     * for legs of L, or the whole target */
    if (full) {
       lo = 0, hi = size - 1, want = size * height;
-      if (FULL_SCALE * vp < TA_COORD_PX_MAX) {
+      if (slope) {
+         /* (0,0), (K vp, K vp / 2), (0, K vp): the first edge is y = x / 2 */
+         want = 0;
+         verts[1][0] = verts[2][1] = (GLfloat)(slope * vp);
+         verts[1][1] = (GLfloat)(slope * vp / 2);
+         for (unsigned y = 0; y < height; y++)
+            for (unsigned x = 0; x < size; x++)
+               want += SLOPE_IN(x, y);
+      } else if (full_scale) {
+         verts[1][0] = verts[2][1] = (GLfloat)(full_scale * vp);
+      } else if (FULL_SCALE * vp < TA_COORD_PX_MAX) {
          verts[1][0] = verts[2][1] = (GLfloat)(FULL_SCALE * vp);
       } else {
          quad = 1, nverts = QUAD_VERTS;
@@ -853,6 +880,31 @@ main(int argc, char **argv)
       glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
    }
    glReadPixels(0, 0, size, height, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   if (slope) {
+      /* every pixel: red where its centre is above the edge y = x / 2 */
+      unsigned bad = 0, n_red = 0;
+
+      for (unsigned y = 0; y < height; y++) {
+         for (unsigned x = 0; x < size; x++) {
+            const unsigned char *p = px + 4 * (y * size + x);
+            int in = SLOPE_IN(x, y);
+            const unsigned char *ref = in ? red_px : clear_px;
+
+            if (memcmp(p, ref, 4)) {
+               if (bad++ < ROWS_SHOWN_MAX)
+                  printf("  (%u,%u) %02x%02x%02x%02x, expected %02x%02x%02x%02x\n", x, y, p[0],
+                         p[1], p[2], p[3], ref[0], ref[1], ref[2], ref[3]);
+            } else {
+               n_red += in;
+            }
+         }
+      }
+      printf("sgx_tri544 (%ux%u, slope %u, far vertex at %u px): %u pixels wrong, %u red of "
+             "%u; glGetError %#x\n", size, height, slope, slope * vp, bad, n_red, want,
+             glGetError());
+      return bad ? 1 : 0;
+   }
+
    if (draw8) {
       /* every pixel against its cell's triangle */
       unsigned bad = 0, got[DRAW8_DRAWS] = {0};

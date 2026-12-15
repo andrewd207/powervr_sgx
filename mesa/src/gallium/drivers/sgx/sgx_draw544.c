@@ -214,9 +214,14 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
       ctx->warned_prim = true;
       return;
    }
-   /* the programs, made for this draw's viewport (the TA takes window
-    * coordinates) and uniform values (the draws have no SA load: per-value
-    * immediates): sgx_usse2_specialize */
+   /* both faces culled: no triangle is drawn, and the hardware is not asked
+    * (sgx544-a31.md round 36) */
+   if (ctx->rasterizer && ctx->rasterizer->base.cull_face == PIPE_FACE_FRONT_AND_BACK)
+      return;
+   /* the programs, made for this draw's uniform values (the draws have no
+    * SA load: per-value immediates): sgx_usse2_specialize. The vertex
+    * program hands the TA clip coordinates; the TA's viewport group maps
+    * them (sgx544-a31.md round 36) */
    if (!sgx_usse2_specialize(ctx, ctx->vs) || !sgx_usse2_specialize(ctx, ctx->fs)) {
       SGX_DBG(DRAW, "SGX544: a program could not be made for this draw's values: not "
                     "drawn\n");

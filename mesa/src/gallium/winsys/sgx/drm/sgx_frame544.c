@@ -414,7 +414,8 @@ sgx544_vtx_doutu_w0(const struct sgx544_code_heap *h, uint32_t use_va, unsigned 
 }
 
 void
-sgx544_ta_block(const uint32_t pds[SGX544_OBJ_PDS_WORDS], unsigned tiles_x, unsigned tiles_y,
+sgx544_ta_block(const uint32_t pds[SGX544_OBJ_PDS_WORDS],
+                const float viewport[SGX544_TA_BLOCK_VIEWPORT_WORDS], unsigned cull,
                 uint32_t out[SGX544_TA_BLOCK_WORDS])
 {
    memset(out, 0, SGX544_TA_BLOCK_WORDS * sizeof(*out));
@@ -422,13 +423,23 @@ sgx544_ta_block(const uint32_t pds[SGX544_OBJ_PDS_WORDS], unsigned tiles_x, unsi
    out[SGX544_TA_BLOCK_ISPA_WORD] = SGX544_OBJ_ISP_RAW_A_CLEAR;
    out[SGX544_TA_BLOCK_ISPB_WORD] = SGX544_OBJ_ISP_RAW_B_CLEAR;
    memcpy(out + SGX544_TA_BLOCK_PDS_WORD, pds, SGX544_OBJ_PDS_WORDS * sizeof(*out));
-   out[SGX544_TA_BLOCK_CLIP_X_WORD] =
-      SGX544_TA_BLOCK_CLIP_ON_FLAG | FIELD_PREP(SGX544_TA_BLOCK_CLIP_LAST_MASK, tiles_x - 1);
-   out[SGX544_TA_BLOCK_CLIP_Y_WORD] = FIELD_PREP(SGX544_TA_BLOCK_CLIP_LAST_MASK, tiles_y - 1);
+   for (unsigned k = 0; k < SGX544_TA_BLOCK_VIEWPORT_WORDS; k++)
+      out[SGX544_TA_BLOCK_VIEWPORT_WORD + k] = f32_bits(viewport[k]);
    out[SGX544_TA_BLOCK_OUTSEL_WORD] = SGX544_TA_BLOCK_OUTSEL_RAW_POS_COLOUR;
-   out[SGX544_TA_BLOCK_MTE_WORD] = SGX544_TA_BLOCK_MTE_RAW;
+   out[SGX544_TA_BLOCK_WCLAMP_WORD] = SGX544_TA_BLOCK_WCLAMP_RAW;
+   out[SGX544_TA_BLOCK_MTE_WORD] =
+      SGX544_TA_BLOCK_MTE_RAW | FIELD_PREP(SGX544_TA_BLOCK_MTE_CULL_MASK, cull);
 }
 
+void
+sgx544_ta_viewport(const float scale[3], const float translate[3],
+                   float out[SGX544_TA_BLOCK_VIEWPORT_WORDS])
+{
+   for (unsigned k = 0; k < 3; k++) {
+      out[2 * k] = translate[k];
+      out[2 * k + 1] = scale[k];
+   }
+}
 bool
 sgx544_ta_sets(const uint8_t *comps, unsigned n, uint32_t *tsp)
 {

@@ -904,6 +904,15 @@ create_context(struct psgx_dev *dd, int priority, bool transfer, uint32_t *handl
    return e;
 }
 
+/* Whether a core's frames are transfer jobs with no RT dataset: a
+ * host-tiled core's (sgx_frame530.c) and the SGX544's (sgx_frame544.c,
+ * whose TA pass rides the transfer) */
+static bool
+transfer_frames(const struct sgx_core *core)
+{
+   return core->host_tiled || core->usse == SGX_USSE2;
+}
+
 static int
 psgx_ctx_init(struct sgxws_ctx *c)
 {
@@ -912,7 +921,7 @@ psgx_ctx_init(struct sgxws_ctx *c)
 
    if (!k)
       return -ENOMEM;
-   if ((e = create_context(ddev(c->dev), c->priority, c->dev->core->host_tiled,
+   if ((e = create_context(ddev(c->dev), c->priority, transfer_frames(c->dev->core),
                            &k->handle))) {
       free(k);
       return e;
@@ -947,7 +956,7 @@ replace_context(struct sgxws_ctx *c)
       c->reset == SGXWS_RESET_GUILTY ? "this context's job"
                                      : "another context's job");
    xioctl(dd->fd, DRM_IOCTL_POWERVR_SGX_DESTROY_CONTEXT, &d);
-   if (create_context(dd, c->priority, c->dev->core->host_tiled, &handle)) {
+   if (create_context(dd, c->priority, transfer_frames(c->dev->core), &handle)) {
       dd->lost = true;
       c->reset = SGXWS_RESET_LOST;
       return;
@@ -982,7 +991,7 @@ psgx_rt_init(struct sgxws_ctx *c, struct sgxws_rt *rt)
 {
    struct psgx_ctx *k = c->k;
 
-   if (c->dev->core->host_tiled) { /* no TA, no RT dataset */
+   if (transfer_frames(c->dev->core)) { /* no RT dataset */
       rt->ctx_gen = k->gen;
       return 0;
    }
@@ -1007,7 +1016,7 @@ psgx_rt_init(struct sgxws_ctx *c, struct sgxws_rt *rt)
 static void
 psgx_rt_fini(struct sgxws_ctx *c, struct sgxws_rt *rt)
 {
-   if (c->dev->core->host_tiled)
+   if (transfer_frames(c->dev->core))
       return;
    struct drm_powervr_sgx_ioctl_destroy_rt_dataset_args a = {
       .handle = (uint32_t)(uintptr_t)rt->k};
@@ -1325,6 +1334,112 @@ psgx_kick_transfer(struct sgxws_ctx *c, uint32_t seq)
    return e == -ECANCELED || e == -EIO ? 0 : e;
 }
 
+/* An SGX544 frame (sgx_frame544.c): one transfer job rendering over the
+ * frame's region array (DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS), with
+ * the TA pass before it when the frame has a VDM stream
+ * (DRM_POWERVR_SGX_EXT_SGX544_TA). Built; not run on the tablet yet. */
+static int
+psgx_kick_sgx544(struct sgxws_ctx *c, uint32_t seq)
+{
+   struct psgx_dev *dd = ddev(c->dev);
+   struct psgx_ctx *k = c->k;
+   const struct sgxws_sgx544_job *j = &c->sgx544_job;
+   struct drm_powervr_sgx_ext_sgx544_ta ta = {
+      .base.name = DRM_POWERVR_SGX_EXT_SGX544_TA,
+      .vdm_addr = j->vdm,
+      .width = j->width,
+      .height = j->height,
+   };
+   struct drm_powervr_sgx_ext_sgx544_transfer_regions rgn = {
+      .base.name = DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS,
+      .base.next = j->vdm ? (uintptr_t)&ta : 0,
+      .region_headers_addr = j->region_headers,
+   };
+   struct drm_powervr_sgx_cmd_transfer xfer = {
+      .head.size = sizeof(xfer),
+      .head.extensions = (uintptr_t)&rgn,
+      .bg_block_addr = j->bg_block,
+      .pixel_event_pds_addr = j->pixel_event,
+      .pixel_event_pds_rows = j->pixel_event_rows,
+      .last_tile_x = j->last_tile_x,
+      .last_tile_y = j->last_tile_y,
+      .bg_depth_f32 = sgxws_f32(j->bg_depth),
+   };
+   struct shared_use sh[ARRAY_SIZE(c->use) + 1];
+   struct drm_powervr_sgx_cache_range ranges[ARRAY_SIZE(sh) + 1];
+   struct drm_powervr_sgx_sync_op ops[3];
+   struct drm_powervr_sgx_job job;
+   struct drm_powervr_sgx_ioctl_submit_jobs_args sj = {
+      .jobs = {.stride = sizeof(job), .count = 1, .array = (uintptr_t)&job},
+   };
+   unsigned n_sh = 0, n_ops = 0, n_ranges;
+   uint64_t point;
+   int e = 0;
+
+   if (!(dd->transfer_exts &
+         BITFIELD64_BIT(DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS)) ||
+       (j->vdm && !(dd->transfer_exts & BITFIELD64_BIT(DRM_POWERVR_SGX_EXT_SGX544_TA)))) {
+      mesa_loge("sgx: the kernel takes no SGX544 %s", j->vdm ? "TA pass" : "region render");
+      return -ENOTSUP;
+   }
+   if (c->target.bo)
+      add_shared(sh, &n_sh, c->target.bo, true);
+   n_ranges = cache_ranges(c, sh, n_sh, ranges);
+
+   simple_mtx_lock(&dd->lock);
+   point = ++dd->point;
+   ops[n_ops++] = (struct drm_powervr_sgx_sync_op){
+      .handle = dd->timeline,
+      .flags = DRM_POWERVR_SGX_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ |
+               DRM_POWERVR_SGX_SYNC_OP_FLAG_SIGNAL,
+      .value = point,
+   };
+   if (n_sh) {
+      if (shared_wait(dd, sh, n_sh))
+         ops[n_ops++] = (struct drm_powervr_sgx_sync_op){
+            .handle = dd->in_sync,
+            .flags = DRM_POWERVR_SGX_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ |
+                     DRM_POWERVR_SGX_SYNC_OP_FLAG_WAIT,
+         };
+      ops[n_ops++] = (struct drm_powervr_sgx_sync_op){
+         .handle = dd->out_sync,
+         .flags = DRM_POWERVR_SGX_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ |
+                  DRM_POWERVR_SGX_SYNC_OP_FLAG_SIGNAL,
+      };
+   }
+   job = (struct drm_powervr_sgx_job){
+      .type = DRM_POWERVR_SGX_JOB_TYPE_TRANSFER,
+      .context_handle = k->handle,
+      .flags = c->target.bo && sgxws_target_twiddled(&c->target) ?
+                  DRM_POWERVR_SGX_SUBMIT_JOB_TRANSFER_DST_TWIDDLED : 0,
+      .cmd = (uintptr_t)&xfer,
+      .sync_ops = {.stride = sizeof(ops[0]), .count = n_ops, .array = (uintptr_t)ops},
+      .cache_ranges = {.stride = sizeof(ranges[0]), .count = n_ranges,
+                       .array = (uintptr_t)ranges},
+   };
+   if (dd->lost)
+      e = -EIO;
+   else if ((e = xioctl(dd->fd, DRM_IOCTL_POWERVR_SGX_SUBMIT_JOBS, &sj))) {
+      if (e == -EIO) {
+         mesa_loge("sgx: the GPU is lost: nothing more is rendered");
+         dd->lost = true;
+         c->reset = SGXWS_RESET_LOST;
+      } else {
+         mesa_loge("sgx: SUBMIT_JOBS (SGX544 transfer) failed: %d", e);
+      }
+   }
+   if (e)
+      drmSyncobjTimelineSignal(dd->fd, &dd->timeline, &point, 1);
+   else
+      shared_signal(dd, sh, n_sh);
+   simple_mtx_unlock(&dd->lock);
+
+   k->point[seq % c->slots] = point;
+   if (c->target.bo && c->target.bo->impl)
+      dbo(c->target.bo)->write_point = point;
+   return e == -EIO ? 0 : e;
+}
+
 /* After a wait that outlasted the kernel's reset (frame_wait): if the job at
  * point belonged to a context the reset marked, that job and the context's
  * later ones were lost.  Submit them again, oldest first, on a new context.
@@ -1444,6 +1559,8 @@ psgx_kick(struct sgxws_ctx *c, uint32_t seq)
 
    if (c->dev->core->host_tiled)
       return psgx_kick_transfer(c, seq);
+   if (c->dev->core->usse == SGX_USSE2)
+      return psgx_kick_sgx544(c, seq);
 
    /* a 4x render keeps a depth and a stencil per sample: the kernel refuses
     * one without its ZLS buffer (sgxws_target.samples) */
@@ -1702,9 +1819,14 @@ sgxws_powervr_sgx_dev_create(int fd, const struct sgxws_dev_options *opts,
       mesa_loge("sgx: DEV_QUERY failed: %d", e);
       goto fail;
    }
-   if (!(cq.job_types & BITFIELD_BIT(DRM_POWERVR_SGX_JOB_TYPE_RENDER))) {
-      mesa_loge("sgx: powervr_sgx doesn't offer render jobs on core %#x yet",
-                gi.core_id);
+   /* render jobs, or (the SGX544) transfer jobs that render over a region
+    * array (sgx_frame544.c): the core's frames are transfer jobs */
+   if (!(cq.job_types & BITFIELD_BIT(DRM_POWERVR_SGX_JOB_TYPE_RENDER)) &&
+       !((cq.job_types & BITFIELD_BIT(DRM_POWERVR_SGX_JOB_TYPE_TRANSFER)) &&
+         (cq.transfer_exts &
+          BITFIELD64_BIT(DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS)))) {
+      mesa_loge("sgx: powervr_sgx offers neither render jobs nor region transfers "
+                "on core %#x", gi.core_id);
       e = -ENODEV;
       goto fail;
    }

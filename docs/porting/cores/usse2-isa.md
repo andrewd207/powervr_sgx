@@ -677,6 +677,57 @@ the o bank as a **source** under class 0x01 is the open question above. The inte
 classes count singles, as the page's "Register numbering by class" says, and nothing in
 the vertex programs touches them.
 
+### kmscube vertex position (observed, C 2026-12-15)
+
+**Status: spec side. Nothing here has run on the GPU.** kmscube's smooth cube vertex
+shader (our copy of the public demo), its source string compiled as written by the
+stock compiler (`lab/kmcube/kc.glsl`: 25 words), and small shaders of the same
+multiply (`gen.py`, the `kmscube` family). The multiply is read with the page's own
+hardware layouts (0x01: src l30-31 l6-11, addend l28-29 l0-5, dst h0-1 l22-27, mulmod
+h2, lane1 l18; 0x03: srcA l30-31 l0-5, four product selects l6-17, second operand in
+i0/i1 (l28) or the B swizzle l18-21, lane mask h7-8, dst l22-27). Two manifests cover
+what is varied (`kmc-src`, `kmc-bsw`); each prints no `warn:` line. All **corpus**.
+
+**The words of `mw * p` change with what surrounds them.** The same two lines
+(`gl_Position = mw * p + u2; o0 = p;`) compile to a class 0x01 product followed by
+four class 0x03 words when the other attribute is read, and to one class 0x01
+product, three class 0x03 words and one class 0x01 product when the varying is a
+value the shader builds; summing a uniform into the position before the multiply
+gives another shape again. So the compiler schedules and fuses the multiply by its
+context, and only the following survive every shape:
+
+- **The product words are class 0x03 with the matrix in sa as srcA** (bank 3, an even
+  pair), in every shape tried (six).
+- **The four words of one program's product read four source pairs in memory order:**
+  5, 6, 1, 0 (`kmc_mvp`, words 3-6; `kmc-src` over the same words read as one label).
+  **probable**.
+- **The position reaches a product through the identity B swizzle and a move of the
+  attribute into an internal register (class 0x08, sometimes class 0x07)**, never as a
+  source pair of its own. **probable**.
+- **A swizzled position moves the product selects, not the source pair:**
+  `p.zwxy * mw`, `p.wzyx * mw`, `p.yzwx * mw` all read the source pair `src = 3`,
+  `6`, `9` (two labels over the same three programs; three values each, l13's bit 1
+  alone moves, the pair bits l6, l9, l12, l15 vary as confounders). **probable**.
+- **The modelview and the normal matrix get their own rows:** in kmscube's program the
+  position products read matrix words 4 and 6 (source pairs 9, 11), the modelview
+  products read another slot's words 6 and 4 (pairs 11, 9 differ from the MVP's in the
+  same word), and the normal products the same slot's words 1, 3, 5; so each uniform
+  its own groups. The uniform's name never reaches any word: three names give the 25
+  words identical (**confirmed**).
+
+**gl_Position and w.** The program writes o0-o3 and no other output but gl_PointSize
+(o6, the fmin clamp, "Where the outputs go" above); the fragment program is one
+pack. w is taken from the position's own lane or from the matrix's w column,
+whichever the product select shows, and nothing divides it: no rcp or rsq is in
+any shape. **corpus**.
+
+**What the forensics do not settle.** Which select reads pos.x and which pos.w in a
+given word (the select semantics of l6-17 are the dot's, and the words' selects vary
+with the shape); where in a matrix slot its column 0 begins (a source pair alone
+cannot say, and a transposed matrix compiles to the same-shaped words); and how the
+normal products relate to the modelview's, which the same shader's 25 words show
+differently under one scheduling.
+
 ### 0x05: select (C 2026-12-14)
 
 Class 0x05 is the SGX545's move class, and on USSE2 the word it carries is the **select**

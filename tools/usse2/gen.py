@@ -427,10 +427,26 @@ def varyings():
     return out
 
 
+def kmscube():
+    """a 4x4 matrix times a position, as kmscube's smooth cube multiplies them
+    (gl_Position = mw * p), and with the operands written the other way round:
+    the position on the left is a class 0x07 move, not a multiply, to the stock
+    compiler (the position moved into r, the matrix times r pair by pair)."""
+    M = "uniform mat4 mw; uniform vec4 u2;\n"
+    out = []
+    out.append(vert("kmc_mvp", "gl_Position = mw * p; o0 = p;", M))
+    out.append(vert("kmc_mvp_u", "gl_Position = mw * p + u2; o0 = p;", M))
+    out.append(vert("kmc_sw", "gl_Position = p * mw + u2; o0 = p;", M))
+    out.append(vert("kmc_sw_zwxy", "gl_Position = p.zwxy * mw + u2; o0 = p;", M))
+    out.append(vert("kmc_sw_wzyx", "gl_Position = p.wzyx * mw + u2; o0 = p;", M))
+    out.append(vert("kmc_sw_yzwx", "gl_Position = p.yzwx * mw + u2; o0 = p;", M))
+    return out
+
+
 def main():
     import sys
     fams = (moves, consts, alu, fmad, fma_width, integer, flow, memory, texture, vmovs, ext,
-            varyings)
+            varyings, kmscube)
     if sys.argv[1:] == ["--rewrite-bases"]:
         fams = (rewrite_bases,)
     elif sys.argv[1:] == ["--consts"]:

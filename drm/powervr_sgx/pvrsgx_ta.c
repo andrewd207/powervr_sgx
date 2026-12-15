@@ -449,6 +449,12 @@ static void ta_dump(struct pvrsgx_job *job)
 	ta_dump_kobj(sdev, "tail", ta->tail, (u32)ta->tail->node.size, &left);
 	ta_dump_kobj(sdev, "state", ta->state, (u32)ta->state->node.size, &left);
 	ta_dump_kobj(sdev, "pb", ta->pb->buf, (u32)ta->pb->buf->node.size, &left);
+	{
+		const u32 *fl = kobj_cpu(ta->pb->freelist) + ta->first;
+
+		drm_info(&sdev->base, "ta dump: free list from page %u: 0x%08x 0x%08x 0x%08x 0x%08x\n",
+			 ta->first, fl[0], fl[1], fl[2], fl[3]);
+	}
 }
 
 int pvrsgx_ta_job_init(struct pvrsgx_job *job)

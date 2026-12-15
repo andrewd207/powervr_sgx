@@ -4,12 +4,13 @@
 # words are the page's own examples; the expected lines were read off the page
 # field by field, not copied from a run. Comments and blank lines are skipped.
 #
-# The IDX column is read as hex, as the input format says, so a branch's
-# absolute target counts in that same radix: index 13 holding 'br #-6' lands on
-# 0x13 - 6 = 0x0d, which prints as 13.
+# The IDX column is decimal when it is all digits, as in the compiler's
+# listings, and hex when it has a hex letter (c0, d0, ...). A branch's absolute
+# target is that index plus the offset, in instructions: index 13 holding
+# 'br #-6' lands on 7.
 #
 # The five argument kinds are all here: a register (o0, pa4, sa12, #0), an
-# immediate (#3072), a branch target (-6 (-> 13)), a predicate (p0, !p0) and a
+# immediate (#3072), a branch target (-6 (-> 7)), a predicate (p0, !p0) and a
 # plain field (end=1, rpt=3~).
 #
 #   0  nop with h18, the word the hardware settled as ending an EDM task
@@ -57,10 +58,10 @@
 10 a0000004 60803001 => 10  a0000004 60803001  shl o0~, pa0~, pa4~, inv=0~, rpt=3~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h4-10]=0x0, raw[h18]=0x0, raw[h20-26]=0x8
 11 a0000004 68803009 => 11  a0000004 68803009  asr o0~, pa0~, pa4~, src2imm=0?, rpt=3~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h11]=0x0, raw[h18]=0x0, raw[h20-26]=0x8
 12 e0000600 50810008 => 12  e0000600 50810008  or r0~, sa12~, #0~, inv=0~, rpt=0~, raw[l14-20]=0x0, raw[h2]=0x0, raw[h4-10]=0x0, raw[h18]=0x0, raw[h20-26]=0x8
-13 000ffffa f9000040 => 13  000ffffa f9000040  br -6 (-> 13), p0~, link=0~, syncend=0~, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
-14 00000006 fd800040 => 14  00000006 fd800040  br 6 (-> 26), !p0~, link=0~, syncend=1~, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
+13 000ffffa f9000040 => 13  000ffffa f9000040  br -6 (-> 7), p0~, link=0~, syncend=0~, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
+14 00000006 fd800040 => 14  00000006 fd800040  br 6 (-> 20), !p0~, link=0~, syncend=1~, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
 15 00000000 f8000080 => 15  00000000 f8000080  lapc raw[l0-31]=0x0, raw[h0-5]=0x0, raw[h9-19]=0x0, raw[h23-26]=0x0
-16 00000005 f8000000 => 16  00000005 f8000000  ba 5 (-> 27), link=0?, syncend=0?, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
+16 00000005 f8000000 => 16  00000005 f8000000  ba 5 (-> 21), link=0?, syncend=0?, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
 17 00000000 f9200000 => 17  00000000 f9200000  wdf drc=0~, raw[l0-31]=0x0, raw[h1-19]=0x0, raw[h23]=0x0
 18 00000000 f9200001 => 18  00000000 f9200001  wdf drc=1~, raw[l0-31]=0x0, raw[h1-19]=0x0, raw[h23]=0x0
 19 01010101 fa100000 => 19  01010101 fa100000  smlsi swiz=0~, nosched=0~, raw[l0-31]=0x1010101, raw[h0]=0x0, raw[h2-17]=0x0, raw[h19]=0x0, raw[h23]=0x0
@@ -149,7 +150,7 @@
 
 56 c0008280 488c8901 => 56  c0008280 488c8901  test combine=0~, zero=1~, sign=2~, aluop=2~, p0~, chan=0?, h12_15=8?, raw[l0-13]=0x280, raw[l20-31]=0xc00, raw[h0-1]=0x1, raw[h16-26]=0x8c
 57 cf9082fc 78c48920 => 57  cf9082fc 78c48920  testmask combine=0~, zero=1~, sign=2~, aluop=2~, p0~, type=2~, h12_15=8?, raw[l0-13]=0x2fc, raw[l20-31]=0xcf9, raw[h0-1]=0x0, raw[h6]=0x0, raw[h16-26]=0xc4
-58 0000000b f8000040 => 58  0000000b f8000040  br 11 (-> 99), link=0~, syncend=0~, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
+58 0000000b f8000040 => 58  0000000b f8000040  br 11 (-> 69), link=0~, syncend=0~, raw[l20-31]=0x0, raw[h0-5]=0x0, raw[h10-19]=0x0
 59 a0008100 488cc515 => 59  a0008100 488cc515  test combine=0~, zero=1~, sign=1~, aluop=2~, p1~, chan=1?, h12_15=12?, raw[l0-13]=0x100, raw[l20-31]=0xa00, raw[h0-1]=0x1, raw[h16-26]=0x8c
 
 # The fma on hardware (usse2-isa.md, "fma on hardware (C 2026-12-14)"): words the

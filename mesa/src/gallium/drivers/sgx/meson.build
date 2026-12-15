@@ -7,6 +7,8 @@ files_sgx = files(
   'sgx_draw.c',
   'sgx_draw530.c',
   'sgx_draw544.c',
+  'sgx_prim.c',
+  'sgx_prim.h',
   'sgx_program.c',
   'sgx_program.h',
   'sgx_public.h',
@@ -34,3 +36,18 @@ driver_sgx = declare_dependency(
   link_with : [libsgx, libsgxwinsys, libsgx_compiler, libsgx_core],
   dependencies : idep_nir,
 )
+
+# A triangle strip's or fan's draw as a triangle list's indices, on the CPU
+# alone (sgx_prim_test.c)
+if with_tests
+  test(
+    'sgx_prim',
+    executable(
+      'sgx_prim_test',
+      files('sgx_prim_test.c', 'sgx_prim.c'),
+      include_directories : [inc_src, inc_include, inc_gallium, inc_gallium_aux],
+      dependencies : [idep_mesautil],
+    ),
+    suite : ['sgx'],
+  )
+endif

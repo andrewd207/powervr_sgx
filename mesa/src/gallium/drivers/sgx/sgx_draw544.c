@@ -9,7 +9,8 @@
  * 3D on the GPU (sgx_frame544_rec.c). The draw gathers each vertex's
  * attributes, a vec4 each in the vertex shader's input order, from the
  * buffers in CPU memory and hands them, with 16-bit indices, to the
- * winsys. Triangle lists only, so far.
+ * winsys. Triangle lists; triangle strips and fans become one list's
+ * indices here, on the CPU (sgx_prim.c), so each is still one draw.
  */
 
 #include "util/format/u_format.h"
@@ -17,6 +18,7 @@
 #include "util/u_prim.h"
 
 #include "sgx_context.h"
+#include "sgx_prim.h"
 #include "sgx_program.h"
 #include "sgx_resource.h"
 #include "sgx_screen.h"
@@ -135,6 +137,59 @@ out:
    free(indices);
 }
 
+/* A triangle strip's or fan's draw as a triangle list's draw: one list of
+ * indices (sgx_prim_expand), each entry resolved to the draw's own vertex,
+ * so the whole strip or fan is one draw and the list path above draws it. */
+static void
+draw_prim(struct sgx_context *ctx, const struct pipe_draw_info *info,
+          const struct pipe_draw_start_count_bias *dr)
+{
+   struct pipe_draw_info list_info;
+   struct pipe_draw_start_count_bias list_dr;
+   unsigned n_list;
+   uint32_t *pos, *verts;
+
+   if (dr->count < 3)
+      return; /* a degenerate strip or fan: no triangles */
+   /* the list's indices, a whole strip or fan in one: (count - 2) * 3 */
+   pos = malloc((size_t)sgx_expanded_count(info->mode, dr->count) * sizeof(*pos));
+   if (!pos)
+      return;
+   n_list = sgx_prim_expand(info->mode, dr->count, pos);
+   verts = malloc((size_t)dr->count * sizeof(*verts));
+   if (!verts)
+      goto out;
+   if (info->index_size) {
+      const void *idx = info->has_user_indices ? info->index.user
+                                               : sgx_resource(info->index.resource)->data;
+
+      if (!idx)
+         goto out;
+      idx = (const uint8_t *)idx + (size_t)dr->start * info->index_size;
+      for (unsigned i = 0; i < dr->count; i++)
+         verts[i] = index_at(info, idx, i) + dr->index_bias;
+   } else {
+      for (unsigned i = 0; i < dr->count; i++)
+         verts[i] = dr->start + i;
+   }
+   for (unsigned i = 0; i < n_list; i++)
+      pos[i] = verts[pos[i]];
+
+   list_info = *info;
+   list_info.mode = MESA_PRIM_TRIANGLES;
+   list_info.index_size = sizeof(*pos);
+   list_info.has_user_indices = true;
+   list_info.index.user = pos;
+   list_dr = *dr;
+   list_dr.start = 0;
+   list_dr.count = n_list;
+   list_dr.index_bias = 0;
+   draw_one(ctx, &list_info, &list_dr);
+out:
+   free(pos);
+   free(verts);
+}
+
 void
 sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
                 unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
@@ -146,7 +201,9 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
       SGX_DBG(DRAW, "SGX544: a draw without both programs compiled for USSE2: not drawn\n");
       return;
    }
-   if (indirect || info->mode != MESA_PRIM_TRIANGLES || info->instance_count != 1) {
+   if (indirect || info->instance_count != 1 ||
+       (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
+        info->mode != MESA_PRIM_TRIANGLE_FAN)) {
       if (!ctx->warned_prim)
          fprintf(stderr, "sgx: SGX544: only single-instance triangle lists are drawn yet "
                          "(%s)\n", u_prim_name(info->mode));
@@ -161,6 +218,10 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
                     "drawn\n");
       return;
    }
-   for (unsigned i = 0; i < num_draws; i++)
-      draw_one(ctx, info, &draws[i]);
+   for (unsigned i = 0; i < num_draws; i++) {
+      if (info->mode == MESA_PRIM_TRIANGLE_STRIP || info->mode == MESA_PRIM_TRIANGLE_FAN)
+         draw_prim(ctx, info, &draws[i]);
+      else
+         draw_one(ctx, info, &draws[i]);
+   }
 }

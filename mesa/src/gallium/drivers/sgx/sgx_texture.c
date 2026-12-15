@@ -346,11 +346,13 @@ sgx_tex_twiddled(const struct pipe_resource *prsc, unsigned w, unsigned h)
        (!util_is_power_of_two_nonzero(prsc->width0) ||
         !util_is_power_of_two_nonzero(prsc->height0)))
       return false;
-   /* a host-tiled core's PBE writes rows only (sgx_frame530.c); a cube map
+   /* a host-tiled core's PBE writes rows only (sgx_frame530.c), and so
+    * does the SGX544's end-of-tile task (sgx_frame544.c); a cube map
     * has no linear form, so it stays twiddled and isn't rendered to, and so
     * does a mipmapped 2D texture, whose chain the sampler reads twiddled */
    if ((prsc->bind & PIPE_BIND_RENDER_TARGET) && prsc->target != PIPE_TEXTURE_CUBE &&
-       sgx_screen(prsc->screen)->core->host_tiled)
+       (sgx_screen(prsc->screen)->core->host_tiled ||
+        sgx_screen(prsc->screen)->core->usse == SGX_USSE2))
       return prsc->target == PIPE_TEXTURE_2D && prsc->last_level;
    /* (a 2D array's layers are rendered into as 2D textures) */
    return !((prsc->target == PIPE_TEXTURE_2D ||

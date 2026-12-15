@@ -6,6 +6,7 @@ files_sgx = files(
   'sgx_context.h',
   'sgx_draw.c',
   'sgx_draw530.c',
+  'sgx_draw544.c',
   'sgx_program.c',
   'sgx_program.h',
   'sgx_public.h',

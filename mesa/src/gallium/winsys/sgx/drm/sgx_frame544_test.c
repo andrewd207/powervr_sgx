@@ -390,64 +390,83 @@ blit_limm_o(unsigned reg, uint32_t imm, uint32_t w[2])
 
 /* ---- one test per builder ---- */
 
-/* The iterated varying's words (sgx544-a31.md "DOUTI on hardware": d1a, h3p2,
- * r1, v2, v3, z2 and the blit's --tex primary): the DOUTI words that ran, the
- * textured primary's data words 0, 1, 4 and 6-9 and its code, with the sample
- * placed after the iteration; and the output select of set 0 (round 13, c4). */
+/* The iterated varyings' words (sgx544-a31.md round 34): the DOUTI words of
+ * the working programs (a vec4, a vec2, vec4 + vec2, vec4 + vec4), the
+ * no-sample primary in our 12-data-word layout as the replays ran it (s3r1,
+ * s3t1), the set sizes and the output select. */
 static void
 test_iterated(void)
 {
    uint32_t w[SGX544_PRIMARY_WORDS];
-   static const uint32_t gold4[SGX544_PRIMARY_WORDS] = {
-      0x07001234, 0x0000000a, 0x00000000, 0x00000000,
-      0x02c00800, 0x00000000, 0x37005000, 0x3e000000,
-      0x000e0e00, 0xcc03f03f, 0x00000000, 0x00000000,
-      0x07000185, 0x07040032, 0x07081004, 0xaf000000,
+   static const uint32_t gold4[] = {
+      0x07001234, 0x00000006, 0x00000000, 0x0fc0000f,
+      0x00000000, 0x00000000, 0x00000000, 0x00000000,
+      0x00000000, 0x00000000, 0x00000000, 0x00000000,
+      0x07000185, 0x07040c32, 0xaf000000,
    };
-   static const uint32_t gold2[SGX544_PRIMARY_WORDS] = {
-      0x07001234, 0x0000000a, 0x00000000, 0x00000000,
-      0x02401800, 0x00000000, 0x37005000, 0x3e000000,
-      0x000e0e00, 0xcc03f03f, 0x00000000, 0x00000000,
-      0x07000185, 0x07040012, 0x07081004, 0xaf000000,
+   static const uint32_t gold44[] = {
+      0x07001234, 0x00000006, 0x00000000, 0x0dc0000f,
+      0x0fc0100f, 0x00000000, 0x00000000, 0x00000000,
+      0x00000000, 0x00000000, 0x00000000, 0x00000000,
+      0x07000185, 0x07040c32, 0x07041132, 0xaf000000,
+   };
+   static const uint32_t gold24[] = {
+      0x07001234, 0x00000006, 0x00000000, 0x0d40100f,
+      0x0fc0000f, 0x00000000, 0x00000000, 0x00000000,
+      0x00000000, 0x00000000, 0x00000000, 0x00000000,
+      0x07000185, 0x07040c12, 0x07041132, 0xaf000000,
    };
    uint32_t base[SGX544_TA_BLOCK_WORDS] = {0};
    unsigned n;
 
-   /* set 0, 2 components (d1a) and 4 (h3p2); set 1 (z2, d4p0) */
-   compare("douti 2 comps set 0", &(uint32_t){sgx544_douti_word(0, 2)}, 1,
-           &(uint32_t){0x02400800}, 1, NULL);
-   compare("douti 4 comps set 0", &(uint32_t){sgx544_douti_word(0, 4)}, 1,
-           &(uint32_t){0x02c00800}, 1, NULL);
-   compare("douti 2 comps set 1", &(uint32_t){sgx544_douti_word(1, 2)}, 1,
-           &(uint32_t){0x02401800}, 1, NULL);
-   compare("douti set 16 refused", &(uint32_t){sgx544_douti_word(16, 2)}, 1,
-           &(uint32_t){0}, 1, NULL);
-   compare("douti 5 comps refused", &(uint32_t){sgx544_douti_word(0, 5)}, 1,
-           &(uint32_t){0}, 1, NULL);
-   n = sgx544_primary_iterated(0x07001234, 0, 4, 0x37005000, 0x3e000000, w);
-   compare("primary iterated, 4 comps", w, n, gold4, SGX544_PRIMARY_WORDS, NULL);
-   n = sgx544_primary_iterated(0x07001234, 1, 2, 0x37005000, 0x3e000000, w);
-   compare("primary iterated, set 1, 2 comps", w, n, gold2, SGX544_PRIMARY_WORDS, NULL);
-   if (sgx544_primary_iterated(0x07001234, 0, 0, 0, 0, w)) {
-      printf("FAIL primary iterated: 0 components built\n");
-      failures++;
+   check("douti vec4, last", sgx544_douti_word(0, 4, true), 0x0fc0000f);
+   check("douti vec2, last", sgx544_douti_word(0, 2, true), 0x0f40000f);
+   check("douti vec4 set 0, not last", sgx544_douti_word(0, 4, false), 0x0dc0000f);
+   check("douti vec2 set 1, not last", sgx544_douti_word(1, 2, false), 0x0d40100f);
+   check("douti vec4 set 1, last", sgx544_douti_word(1, 4, true), 0x0fc0100f);
+   check("douti set 16 refused", sgx544_douti_word(16, 2, true), 0);
+   check("douti 5 comps refused", sgx544_douti_word(0, 5, true), 0);
+   n = sgx544_primary_iterated(0x07001234, (const struct sgx544_iter[]){{0, 4}}, 1, w);
+   compare("primary, a vec4", w, n, gold4, ARRAY_LEN(gold4), NULL);
+   n = sgx544_primary_iterated(0x07001234, (const struct sgx544_iter[]){{0, 4}, {1, 4}}, 2, w);
+   compare("primary, vec4 + vec4", w, n, gold44, ARRAY_LEN(gold44), NULL);
+   n = sgx544_primary_iterated(0x07001234, (const struct sgx544_iter[]){{1, 2}, {0, 4}}, 2, w);
+   compare("primary, vec2 then vec4", w, n, gold24, ARRAY_LEN(gold24), NULL);
+   check("primary, three sets refused",
+         sgx544_primary_iterated(0x07001234,
+                                 (const struct sgx544_iter[]){{0, 4}, {1, 4}, {2, 4}}, 3, w), 0);
+   check("primary, 0 components refused",
+         sgx544_primary_iterated(0x07001234, (const struct sgx544_iter[]){{0, 0}}, 1, w), 0);
+   /* the pixel control word: one varying 0x0801e000, two 0x1341e000 */
+   {
+      uint32_t pctl = 0;
+
+      check("pctl, a vec4", sgx544_pctl_iterated(0, 4, 1, &pctl) ? pctl : ~0u, 0x0801e000);
+      check("pctl, vec4 + vec4", sgx544_pctl_iterated(0, 8, 2, &pctl) ? pctl : ~0u, 0x1341e000);
+      check("pctl, vec4 + vec2", sgx544_pctl_iterated(0, 6, 2, &pctl) ? pctl : ~0u, 0x1341e000);
+      check("pctl, 4 temps and a vec4",
+            sgx544_pctl_iterated(4, 4, 1, &pctl) ? pctl : ~0u, 0x1001e000);
+      check("pctl, past the window", sgx544_pctl_iterated(12, 8, 2, &pctl), 0);
    }
-   /* the state block's output select, set 0 as four f32: b11 clear */
+   /* the state block's output select, the colour form: b11 */
    sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0}, 2, 2, base);
    compare("output select, colour", &base[SGX544_TA_BLOCK_OUTSEL_WORD], 1,
            &(uint32_t){0x08001800}, 1, NULL);
    compare("output select, set 0", &(uint32_t){SGX544_TA_BLOCK_OUTSEL_RAW_POS_SET0}, 1,
            &(uint32_t){0x08001000}, 1, NULL);
-   /* the set sizes word: 4 components 7, 3 3, 2 0, 3 bits a set (round 33:
-    * set 0 alone 7, two 4-component sets 0x3f) */
+   /* the set sizes word: 4 components 7, 3 3, 2 1, 3 bits a set (rounds 33
+    * and 34: a vec4 7, a vec2 1, vec4 + vec2 0xf, two vec4s 0x3f) */
    {
       uint32_t tsp = ~0u;
 
       check("set sizes, one of 4", sgx544_ta_sets((const uint8_t[]){4}, 1, &tsp) ? tsp : ~0u, 7);
+      check("set sizes, one of 2", sgx544_ta_sets((const uint8_t[]){2}, 1, &tsp) ? tsp : ~0u, 1);
+      check("set sizes, 4 then 2",
+            sgx544_ta_sets((const uint8_t[]){4, 2}, 2, &tsp) ? tsp : ~0u, 0xf);
       check("set sizes, two of 4",
             sgx544_ta_sets((const uint8_t[]){4, 4}, 2, &tsp) ? tsp : ~0u, 0x3f);
       check("set sizes, 2, 3, 4",
-            sgx544_ta_sets((const uint8_t[]){2, 3, 4}, 3, &tsp) ? tsp : ~0u, 0x1d8);
+            sgx544_ta_sets((const uint8_t[]){2, 3, 4}, 3, &tsp) ? tsp : ~0u, 0x1d9);
       check("set sizes, one component refused",
             sgx544_ta_sets((const uint8_t[]){1}, 1, &tsp), 0);
       check("set sizes, none", sgx544_ta_sets(NULL, 0, &tsp) ? tsp : ~0u, 0);
@@ -843,13 +862,23 @@ test_ta(void)
    check("TA stage, 10 vertex temps", sgx544_frame_ta(&f), 0);
    check("TA stream word 7, 4 attributes + 10 temps (IN = 16)", d->vdm[7], 0x05800802);
    d->vs_temps = 0;
-   /* the output field: o0-o7 5, o0-o11 6 (the dwords in fours + 3) */
+   /* the outputs as sets (round 34): the output field 2 x the dwords in fours
+    * + 1, vertices per task 128 / the dwords in fours, at most 16 */
    d->vs_out = SGX544_TA_VERTEX_OUT_REGS;
    check("TA stage, 8 output dwords", sgx544_frame_ta(&f), 0);
    check("TA stream word 7, 8 output dwords (OUT = 5)", d->vdm[7], 0x05800202);
+   check("TA stream word 6, 8 output dwords (16 a task)", d->vdm[6], 0xfu << 28 | T_TA_VP >> 4);
+   d->vs_out = 4;
+   check("TA stage, 4 output dwords", sgx544_frame_ta(&f), 0);
+   check("TA stream word 7, 4 output dwords (OUT = 3)", d->vdm[7], 0x03800202);
+   d->vs_out = 10;
+   check("TA stage, 10 output dwords", sgx544_frame_ta(&f), 0);
+   check("TA stream word 7, 10 output dwords (OUT = 7)", d->vdm[7], 0x07800202);
+   check("TA stream word 6, 10 output dwords (10 a task)", d->vdm[6], 9u << 28 | T_TA_VP >> 4);
    d->vs_out = 12;
    check("TA stage, 12 output dwords", sgx544_frame_ta(&f), 0);
-   check("TA stream word 7, 12 output dwords (OUT = 6)", d->vdm[7], 0x06800202);
+   check("TA stream word 7, 12 output dwords (OUT = 7)", d->vdm[7], 0x07800202);
+   check("TA stream word 6, 12 output dwords (10 a task)", d->vdm[6], 9u << 28 | T_TA_VP >> 4);
    d->vs_out = 0;
 
 

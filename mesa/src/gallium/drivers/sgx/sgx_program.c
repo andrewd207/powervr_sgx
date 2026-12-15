@@ -4490,11 +4490,11 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
    }
    if (out->discards || out->writes_depth)
       return "it discards or writes depth";
-   /* LOUD STUB: one set (a varying of up to 4 components, or several the
-    * compiler packed into one set): a second DOUTI's iteration never
-    * reached pa (sgx544-a31.md round 33; sgx544-mesa-plan.md blocker 1) */
-   if (out->n_iters > 1)
-      return "it reads more than one varying set: the SGX544 pixel task iterates one so far";
+   /* LOUD STUB: two sets at most (each a varying of up to 4 components, or
+    * several the compiler packed into one set): the primary's data and MOVS
+    * for a third DOUTI are not known (sgx544-a31.md round 34) */
+   if (out->n_iters > SGXWS_544_PIXEL_ITERS_MAX)
+      return "it reads more than two varying sets: the SGX544 pixel task iterates two so far";
    for (unsigned k = 0, pa = 0; k < out->n_iters; k++) {
       const struct sgx_iter_info *it = &out->iters[k];
 

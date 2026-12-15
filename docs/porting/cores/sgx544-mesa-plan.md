@@ -864,3 +864,139 @@ winsys) and M2 (TA bring-up).
 - The golden words come from the blit's code paths, computed on the PC: no `-v` log. The
   combined blit line in `sgx_frame544_test.c`'s header has run on the tablet piece by
   piece, not as one job.
+
+## 6. kmsro on the A31 (kmscube; PC side, 2026-12-15)
+
+Goal: `kmscube -D /dev/dri/card1` on the tablet, our SGX544 rendering and sun4i-drm's display
+controller scanning the frames out. Nothing new is needed in the Mesa patches: the kmsro work
+for the CE5300 (docs/WINSYS.md "scanout (kmsro)", patch 0004) already covers a platform
+display device. This section records why, and what was added around it.
+
+### 6.1 The pairing
+
+- **The path.** kmscube opens card1 and `gbm_create_device`s on it. libgbm's `dri` backend
+  (`gbm/dri_gbm.so`) asks the loader for the kernel driver of that fd: `sun4i-drm`.
+  `pipe_loader_drm_probe_fd` finds no driver of that name in the descriptor table and falls
+  back to the `kmsro` descriptor ("kmsro supports lots of drivers, try as a fallback"). So
+  `sun4i-drm` needs no entry in a driver list for the GBM path. (dril's stub list, used
+  only by an X server's GLX, has `sun4i-drm` upstream; the armhf build has no dril.)
+- **The render node.** `kmsro_drm_screen_create` calls
+  `pipe_loader_get_compatible_render_capable_device_fds`. sun4i-drm is a platform device, so
+  `loader_open_render_node_platform_devices` opens each platform or PCI render node
+  (libdrm's `drmGetDevices2` lists the A31's platform devices from the device tree) and keeps
+  the ones whose kernel driver name is in kmsro's list. Patch 0004 added `powervr_sgx` to
+  that list under `GALLIUM_SGX`. The A31's SGX544 is a platform device (renderD128 beside
+  card1), so it is found with no loader change; the child and sibling lookups patch 0004 added
+  are for non-platform displays (gma500, the CE5300) and aren't reached.
+- **The screen.** `kmsro_drm_screen_create` sees `powervr_sgx` and builds the screen with
+  `create_for_resource = renderonly_create_kms_dumb_buffer_for_resource` and
+  `sgx_drm_screen_create_renderonly`. `GALLIUM_SGX` and `with_gallium_kmsro` follow from
+  `-Dgallium-drivers=sgx` (patch 0004's `with_gallium_drm` hunk); the armhf build already
+  compiles kmsro.
+
+### 6.2 Who allocates the scanout buffers
+
+The display device's dumb buffers, imported by our driver (the same as simpledrm and gma500).
+`sgx_resource_create` makes a BGRA/BGRX8888 render target with `PIPE_BIND_SCANOUT` as the SGX's
+own buffer first (`dumb_later`). The first time a KMS handle is asked for (`gbm_bo_get_handle`,
+which kmscube's `drmModeAddFB2` needs), `make_scanout`:
+1. waits for the frame recording into it and for the GPU;
+2. makes a dumb buffer on sun4i-drm whose width is taken up to whole tiles
+   (`renderonly_scanout_for_resource`), and exports it as a dma-buf;
+3. checks the dumb buffer's pitch is the render target's own (`sgx_scanout_dumb_stride_ok`);
+4. imports it into the SGX (`sgxws_bo_import`), copies the contents so far and drops the
+   SGX-allocated buffer. From then on that buffer is rendered into in place.
+
+If the display's pitch differs, the target stays ours and is exported to the display by PRIME
+(`renderonly_create_gpu_import_for_resource`); sun4i would need that memory to be contiguous,
+which ours isn't, so that fallback is not expected to scan out. Hence the check is the
+important part, and the SGX is told nothing but pitch and size.
+
+Why the display allocates: the sun4i display backend scans out of CMA memory only, so the buffer
+has to come from sun4i-drm's allocator. The SGX has an MMU and takes any dma-buf.
+
+### 6.3 Pitch and format against the display
+
+- **Format.** kmscube asks for GBM `XRGB8888`, which Mesa maps to `PIPE_FORMAT_B8G8R8X8_UNORM`.
+  `sgx_is_format_supported` takes BGRA8888 and BGRX8888 for render, scanout, display and
+  shared targets, the only target formats on the SGX544 (BGRX is the BGRA path).
+  sun4i-drm's planes take XRGB8888 and ARGB8888, linear.
+- **Pitch.** Our target's row is `align(width, 32) * 4` bytes (`SGX_SCANOUT_PITCH_ALIGN_PX`),
+  a multiple of 128 bytes (`SGX_SCANOUT_STRIDE_ALIGN_BYTES`, the import rule). The tablet's
+  2048 x 1536 mode is 8192 bytes, as a dumb buffer's `width * 4`, whatever the kernel's pitch
+  alignment (the DMA helper aligns to at most 8 bytes). A width off a tile is rounded
+  up before the dumb buffer is asked for, so the two agree there too. Maximum is 2048 a side
+  on this core, which the mode just meets.
+- **Modifier.** `PIPE_RESOURCE_PARAM_MODIFIER` is LINEAR (0). kmscube then uses plain
+  `drmModeAddFB2` (it adds the modifier flags only for a non-zero one), which sun4i-drm takes.
+- **Code.** The row rules were scattered numbers; they are `sgx_scanout.h` now
+  (`sgx_scanout_pitch_px`, `sgx_scanout_stride_bytes`, `sgx_scanout_import_stride_ok`,
+  `sgx_scanout_dumb_stride_ok`), used by resource create, import, user-memory wrap and
+  `make_scanout`, with `sgx_scanout_test.c` (suite sgx). Behaviour is unchanged.
+
+### 6.4 GBM and the EGL platform in the armhf build
+
+- `mesa/build.sh armhf` already passes `-Dgbm=enabled`. Mesa 26.2 has no `drm` entry in
+  `-Dplatforms`: the EGL GBM platform (`platform_drm.c`, `HAVE_DRM_PLATFORM`,
+  `EGL_KHR_platform_gbm`) is built with GBM on any KMS system. `-Dplatforms=fbdev` stays,
+  so the fbdev build and the GBM/KMS one are the same install (checked in `libEGL`'s
+  client extensions and the compile flags). No new variant and no build.sh change.
+- Install outputs (`build/m544/armhf/install/usr/lib`): `libgbm.so.1`, `gbm/dri_gbm.so`
+  (the backend: it needs `libgallium-26.2.5.so`, which holds the sgx driver and kmsro),
+  `libEGL.so.1`, `libGLESv2.so.2`, `libGLESv1_CM.so.1`, `libdrm.so.2`.
+- libgbm looks for `dri_gbm.so` in `/usr/lib/gbm` (compiled in): on the tablet set
+  `GBM_BACKENDS_PATH`.
+- kmscube is cross-built with `mesa/tests/kmscube/build-armhf.sh` (the public clone, the
+  install's pkg-config files, zig, musl). Output `build/m544/kmscube-armhf/build/kmscube`
+  (and `texturator`), linked to libdrm, libgbm, libEGL, libGLESv2.
+
+### 6.5 The tablet run
+
+Copy (to the tablet's Debian, where `/opt/m544/lib` and the musl loader already are):
+- `build/m544/kmscube-armhf/build/kmscube` to `/root/m544/kmscube`;
+- from `build/m544/armhf/install/usr/lib`: `libgallium-26.2.5.so`, `libEGL.so.1`, `libGLESv2.so.2`,
+  `libgbm.so.1`, `libdrm.so.2` to `/opt/m544/lib/` (the first three already there from
+  `build/m544/deploy.sh`), and `gbm/dri_gbm.so` to `/opt/m544/lib/gbm/dri_gbm.so`.
+
+Run (nothing else holding card1: stop the display manager or any process that has it as DRM master):
+```
+LD_LIBRARY_PATH=/opt/m544/lib GBM_BACKENDS_PATH=/opt/m544/lib/gbm \
+  SGX_DEBUG=frame ./kmscube -D /dev/dri/card1 -N -c 120
+```
+(`-N` no keyboard polling; `-c` frames; `SGX_DEBUG=frame` for the winsys's frame lines; leave
+it off for a quiet run. If the display picks the wrong mode: `-n <connector id>` or
+`-v 2048x1536`.)
+
+Success, in order:
+1. kmscube prints `Using display ... EGL version 1.5`, `vendor` and the extension lists, then
+   `OpenGL ES 2.x ... renderer`: libgbm, the dri backend, kmsro's pairing and the SGX screen
+   all worked. If instead it says `failed to initialize` or `failed to choose config`, it is the
+   pairing or the config: check `ls -l /dev/dri`, `EGL_LOG_LEVEL=debug`, and that the SGX render node
+   exists (the `powervr_sgx` module loaded).
+2. The panel changes to the cube's frames (kmscube sets the CRTC with the first buffer, then
+   page flips each swap) and kmscube runs the count and exits with no `drmModePageFlip` or
+   `drmModeAddFB2` error. An `AddFB2` failure points at the pitch (6.3).
+3. The picture: kmscube's smooth mode draws a cube of 6 faces (one `glDrawArrays` strip each),
+   face culling on, a colour gradient (varying colours), spinning on a black background. Today the GPU side draws 3
+   per frame and has no face culling, so look for: black with some of the cube's faces
+   (up to three; which ones changes with the draw order), the faces that are drawn
+   are the right colours, and back faces may overdraw front ones (no culling). That is the
+   draw limit and the missing culling, not a scanout fault. The scanout is right if
+   the frames are not torn, shifted (a wrong pitch skews diagonally) or colour-swapped
+   (red and blue exchanged would point at the format), and the image is full-frame 2048 x 1536.
+4. A black screen throughout with no error: the GPU wrote nothing, or the page flip scanned a
+   buffer before the render finished. `SGX_DEBUG=serial` makes each render finish before the
+   next step; if that fixes it, the dma-buf fence handoff between the SGX and sun4i-drm is
+   the suspect (the winsys attaches the job's fence to the dma-buf, and sun4i-drm must wait
+   on it at the flip). `SGX_DEBUG=nolazyscanout` makes each target the display's buffer
+   from the start.
+
+### 6.6 Open
+
+- Nothing here has run on the tablet. The sun4i side is as read from the public kernel's
+  behaviour, not checked on this one.
+- Not covered by kmscube's default mode: `-M rgba` (a texture), `-A` (atomic with native
+  fence fds: needs `EGL_ANDROID_native_fence_sync`) and `-O`/`-x` (surfaceless/offscreen:
+  dma-buf import, already supported, `sgx_resource_from_handle`).
+- If the display's dumb pitch ever differs from ours, the fix is to render at the display's
+  pitch; the SGX544's draw path does not take a pitch other than the width yet (section 4).

@@ -132,6 +132,22 @@ parse_int(const char *s, int64_t *v)
 /* Store a parsed number; true if the member holds it unchanged. */
 #define STORE(lv, v) ((lv) = (v), (int64_t)(lv) == (v))
 
+/*
+ * Whether a slot's bank r field counts register pairs (field n is r(2n)):
+ * test's sources and testmask's sources and destination, without format
+ * select (usse2-isa.md "Register numbering by class"). k is 0 for the
+ * destination, else src[k - 1].
+ */
+static bool
+pairs_r(const struct sgx2_isa_instr *I, unsigned k)
+{
+   if (I->fmt)
+      return false;
+   if (I->opc == SGX2_ISA_OPC_TESTMASK)
+      return k != 1;
+   return I->opc == SGX2_ISA_OPC_TEST && k >= 2;
+}
+
 /* Register-like prefixes, longest first. */
 static const struct {
    const char *prefix;
@@ -866,6 +882,16 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
    if (I->opc == SGX2_ISA_OPC_STR &&
        (I->src[1].file != SGX2_ISA_FILE_R || I->src[1].fmt))
       return fail(&c, "str's source is a temporary%s", "");
+   /* test's sources and testmask's operands count bank r in pairs */
+   for (unsigned k = 0; k < 4; k++) {
+      const struct sgx2_isa_src *o = k ? &I->src[k - 1] : &I->dst;
+      if (pairs_r(I, k) && o->file == SGX2_ISA_FILE_R &&
+          o->num % SGX2_ISA_REGS_PER_PAIR) {
+         char num[16];
+         snprintf(num, sizeof(num), "r%u", o->num);
+         return fail(&c, "this field counts register pairs: %s is odd", num);
+      }
+   }
    const char *what = too_wide(I);
    return !what || fail(&c, "%s doesn't fit its field", what);
 }
@@ -877,10 +903,13 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
  */
 /* i<n> in a slot without the i bank (src0, ld's destination) is r(124 + n) */
 static bool
-opnd_fits(const struct sgx2_isa_src *o, bool wide_imm, bool i_bank)
+opnd_fits(const struct sgx2_isa_src *o, bool wide_imm, bool i_bank, bool pairs)
 {
    /* under format select a number keeps 6 bits, a register half 5 */
    unsigned max = o->fmt != SGX2_ISA_FMT_NONE ? 63 : 127;
+
+   if (pairs && o->file == SGX2_ISA_FILE_R)
+      return o->num <= max * SGX2_ISA_REGS_PER_PAIR;
 
    switch (o->file) {
    case SGX2_ISA_FILE_NONE:
@@ -905,10 +934,11 @@ opnd_fits(const struct sgx2_isa_src *o, bool wide_imm, bool i_bank)
 static const char *
 too_wide(const struct sgx2_isa_instr *I)
 {
-   if (!opnd_fits(&I->dst, false, I->opc != SGX2_ISA_OPC_LD))
+   if (!opnd_fits(&I->dst, false, I->opc != SGX2_ISA_OPC_LD, pairs_r(I, 0)))
       return "the destination";
    for (unsigned k = 0; k < 3; k++) {
-      if (!opnd_fits(&I->src[k], k == 2 && is_bitwise(I->opc), k != 0))
+      if (!opnd_fits(&I->src[k], k == 2 && is_bitwise(I->opc), k != 0,
+                     pairs_r(I, k + 1)))
          return k == 0 ? "src0" : k == 1 ? "src1" : "src2";
    }
    if (I->rpt > (is_int(I->opc) ? 8 : 16))

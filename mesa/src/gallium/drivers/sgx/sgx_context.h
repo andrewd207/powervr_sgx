@@ -665,6 +665,12 @@ void sgx_draw_fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
  * draw's depth, stencil and mask state, as the other cores' draws take them */
 bool sgx_draw_colour_epilogue(const struct sgx_context *ctx, struct sgxws_blend *epi);
 void sgx_draw_build_state(struct sgx_context *ctx, struct sgxws_state *st);
+/* a USSE2 core's draws (sgx_draw544.c) */
+void sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
+                     unsigned drawid_offset,
+                     const struct pipe_draw_indirect_info *indirect,
+                     const struct pipe_draw_start_count_bias *draws,
+                     unsigned num_draws);
 /* a host-tiled core's draws (sgx_draw530.c) */
 void sgx_draw530_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
                      unsigned drawid_offset,

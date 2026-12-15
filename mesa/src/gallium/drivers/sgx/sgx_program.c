@@ -4465,6 +4465,64 @@ lower_es2_mag(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/* What a USSE2 program needs that the SGX544's draws don't do yet: no SA
+ * load (constants read garbage), no iteration (varyings), no samples */
+static const char *
+usse2_unsupported(const struct sgx_shader *out, bool vertex)
+{
+   if (out->n_consts || out->sa_slots || out->mem_dwords || out->n_samples ||
+       out->n_dep_states || out->uses_front_face)
+      return "it reads constants or textures (no SA load yet)";
+   if (out->code1 || out->n_code1)
+      return "it runs in two phases";
+   if (vertex) {
+      for (unsigned s = 0; s < SGX_MAX_SETS; s++)
+         if (out->set_comps[s])
+            return "it writes varyings (no iteration yet)";
+      if (out->point_size || out->n_clip)
+         return "it writes a point size or clip distances";
+   } else if (out->n_iters) {
+      return "it reads varyings (no iteration yet)";
+   } else if (out->discards || out->writes_depth) {
+      return "it discards or writes depth";
+   }
+   return NULL;
+}
+
+/* a compiled USSE2 program loaded for the SGX544's draws (sgx_draw544.c) */
+static bool
+usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
+             const struct sgx_shader *out, bool vertex)
+{
+   struct sgx_screen *screen = sgx_screen(ctx->base.screen);
+   const char *why = usse2_unsupported(out, vertex);
+   uint32_t old_code = so->prog.code;
+
+   if (why) {
+      fprintf(stderr, "sgx: %s shader: not drawn on this core yet: %s\n",
+              vertex ? "vertex" : "fragment", why);
+      return false;
+   }
+   memset(&so->prog, 0, sizeof(so->prog));
+   simple_mtx_lock(&screen->lock);
+   sgxws_code_free(ctx->hw, old_code);
+   so->prog.code = sgxws_upload_usse2(ctx->hw, vertex, out->code, out->n_code);
+   simple_mtx_unlock(&screen->lock);
+   so->prog.vertex = vertex;
+   so->prog.temps = out->n_temps;
+   if (vertex) {
+      /* attribute k a vec4 in pa4k-pa4k+3; outputs o0-o7 (the position,
+       * then the set the TA packs as a colour) */
+      so->prog.in_dwords = so->prog.attr_dwords = 4 * MAX2(so->n_attribs, 1);
+      so->prog.out_dwords = 8;
+   }
+   if (sgx_drv_debug & SGX_DEBUG_NIR)
+      fprintf(stderr, "sgx: compiled %s shader for USSE2: %u instructions, %u temps\n",
+              vertex ? "vertex" : "fragment", out->n_code, out->n_temps);
+   so->kind = so->prog.code ? SGX_SHADER_COMPILED : SGX_SHADER_UNSUPPORTED;
+   return so->kind == SGX_SHADER_COMPILED;
+}
+
 static bool
 compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                nir_shader *orig, const struct sgx_varyings *fs_vary,
@@ -4882,16 +4940,15 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       }
       seq++;
    }
-   /* A USSE2 program compiles (and dumps, above), but nothing places it
-    * yet: its PDS programs and the TA draw state are not written, and
-    * read_program() reads USSE1 words. */
+   /* A USSE2 program (the SGX544): loaded as it is, its PDS programs and
+    * TA state the winsys's (sgx_frame544_rec.c); read_program() reads USSE1
+    * words, so not through it */
    if (opts.usse2) {
-      fprintf(stderr, "sgx: %s shader: compiled for USSE2 (%u instructions), "
-              "but the USSE2 draw path is not built yet\n",
-              vertex ? "vertex" : "fragment", out.n_code);
+      bool ok = usse2_finish(ctx, so, &out, vertex);
+
       sgx_shader_free(&out);
       ralloc_free(nir);
-      return false;
+      return ok;
    }
    /* phase 1 is straight-line (the compiler splits only such programs): no
     * branch offsets to move there */

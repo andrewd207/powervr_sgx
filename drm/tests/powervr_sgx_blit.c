@@ -540,6 +540,73 @@ static int ta_ofmt_set;
 #define OBJ_PDS_PRI_WORD		2u
 #define PDS_STATE_ADDR_UNIT_BYTES	16u
 static uint32_t ta_opri;
+/*
+ * --ta draw=1 (with wk=1): a real draw through the TA, ahead of the terminate frame
+ * (sgx544-a31.md, "TA bring-up"): a TA state update (a 12-word block in the SGX545 clear's
+ * layout, STATE.md section 3, limmed into o0-o11 by its task and emitted to the MTE), then a
+ * VDM draw of one triangle whose vertex PDS program fetches each vertex (8 dwords: x, y, z, w
+ * and an RGBA colour as floats) into pa0-pa7, and whose vertex task copies pa0-pa7 to o0-o7.
+ * draw=2: the state update alone, no draw.
+ */
+#define TA_DRAW_VTX_DWORDS		8u	/* x, y, z, w, r, g, b, a */
+#define TA_DRAW_VTX_STRIDE		(TA_DRAW_VTX_DWORDS * 4u)
+#define TA_DRAW_INDEX_COUNT		3u
+#define TA_DRAW_VB_BYTES		0x1000u
+#define TA_DRAW_IB_OFF			0x100u	/* the index list, in the vertex buffer's page */
+/* Halfwords 1, 0, 2, 0, 0, 0: as 16-bit indices (1, 0, 2), as 32-bit ones (1, 2, 0). Either
+ * reading draws the same triangle, so the index width needn't be known first. */
+#define TA_DRAW_IB_HALFWORDS		6u
+/* Code places, from the TA task object's start (the terminate's task at 0, the empty at 0x200) */
+#define TA_DRAW_VTASK_OFF		0x400u
+#define TA_DRAW_STASK_OFF		0x600u
+/* PDS places, from the TA PDS object's start */
+#define TA_DRAW_SPDS_OFF		0x300u
+#define TA_DRAW_VPDS_OFF		0x340u
+/* The VDM state update for a TA state block: rows (2-word units) b26-31, the working state
+ * update's low bits 0x2022200 (b9, b17, b25), buffer index b13-15, size in 4-dword units b0-1 */
+#define VDM_STATE_ROWS_SHIFT		26
+#define VDM_STATE_TA_BLOCK_RAW		0x02022200u
+#define VDM_STATE_INDEX_SHIFT		13
+#define VDM_TYPE_SHIFT			28
+#define VDM_TYPE_STATE_VAL		4u
+#define VDM_PDS_ADDR_SHIFT		4
+/* The draw (STATE.md section 2; the working clear's words, sgx544-a31.md "A working TA stream") */
+#define VDM_DRAW_W0_TRI_RAW		0x81c00000u	/* triangles, the working draw's b22-24 */
+#define VDM_DRAW_W2_BATCH8_RAW		0x70000000u	/* (batch - 1) << 28 */
+#define VDM_DRAW_W3_MAXINDEX_RAW	0x003fffffu
+#define VDM_DRAW_VPT_SHIFT		28		/* vertices per task - 1 */
+#define VDM_DRAW_VPT_DEFAULT		8u
+/* word 5: data rows (16 bytes) b0-6, input dwords b7-21, b22-23 (2 in the working draw),
+ * output dwords b24-31 (G: dwords, from the working clear's 4 in and 5 out) */
+#define VDM_DRAW_INFO_ROWS_SHIFT	0
+#define VDM_DRAW_INFO_IN_SHIFT		7
+#define VDM_DRAW_INFO_B22_SHIFT		22
+#define VDM_DRAW_INFO_B22_VAL		2u
+#define VDM_DRAW_INFO_OUT_SHIFT		24
+/* The TA state block, SGX545 clear layout: the header, ISPA, ISPB, three PDS words, the region
+ * clip (2), the output select, the MTE control, two TSP words */
+#define TA_SB_WORDS			12u
+#define TA_SB_HDR_CLEAR_RAW		0xd4c3u
+#define TA_SB_ISPA_ALWAYS_RAW		0x01d00200u	/* the working clear object's ISP word 0 */
+#define TA_SB_ISPB_RAW			0x0000f000u	/* its word 1 */
+#define TA_SB_RGNCLIP_ON_FLAG		BIT(31)
+#define TA_SB_OUTSEL_DWORDS_SHIFT	16
+#define TA_SB_OUTSEL_CLEAR_RAW		0x1800u	/* the SGX545 clear's: position and colour */
+#define TA_SB_MTE_CLEAR_RAW		0x40u
+#define TA_SB_TSP0_ONE_VEC4_VAL		5u
+#define TA_SB_PDS_WORD0			3u	/* where the PDS words sit in the block */
+static uint32_t ta_draw, ta_vtask, ta_dinfo, ta_dinfo_set, ta_dw0, ta_dw0_set;
+static uint32_t ta_vpt = VDM_DRAW_VPT_DEFAULT;
+/* vbva=, ibva=: the vertex fetch's and the index list's address instead (an unmapped one: a
+ * fault, and its requestor, say the fetch was made) */
+static uint32_t ta_vbva, ta_ibva;
+static uint32_t ta_sb[TA_SB_WORDS], ta_sb_set;	/* sb<i>=: the block's word i */
+/* tri=x0:y0:x1:y1:x2:y2 in pixels; the default covers the 64x64 target, as the clear's */
+static float ta_tri[6] = { 0, 0, 128, 0, 0, 128 };
+static float ta_vz = 0.5f;
+static struct buf ta_vb;
+static int ta_stask_done;
+static void ta_draw_stask(const uint32_t *bg);
 /* --ta: the block's first 0x5000 bytes as written before the job, to report what the TA changed */
 static uint32_t ta_blk0[0x5000 / 4];
 #define TA_MARK_WORD 0xe1e1e1e1u
@@ -638,6 +705,33 @@ static int parse_ta(char *arg)
 			ta_ofmt = x, ta_ofmt_set = 1;
 		else if (!strcmp(k, "osets"))
 			ta_osets = x;
+		else if (!strcmp(k, "draw") && x <= 2)
+			ta_draw = x;
+		else if (!strcmp(k, "vtask") && x <= 3)
+			ta_vtask = x;
+		else if (!strcmp(k, "dinfo"))
+			ta_dinfo = x, ta_dinfo_set = 1;
+		else if (!strcmp(k, "dw0"))
+			ta_dw0 = x, ta_dw0_set = 1;
+		else if (!strcmp(k, "vbva"))
+			ta_vbva = x;
+		else if (!strcmp(k, "ibva"))
+			ta_ibva = x;
+		else if (!strcmp(k, "vpt") && x >= 1 && x <= 16)
+			ta_vpt = x;
+		else if (!strcmp(k, "vz"))
+			ta_vz = strtof(v, NULL);
+		else if (!strcmp(k, "tri")) {
+			char *s = v;
+
+			for (uint32_t j = 0; j < 6; j++) {
+				ta_tri[j] = strtof(s, &s);
+				if (*s != (j < 5 ? ':' : 0))
+					return -1;
+				s++;
+			}
+		} else if (!strncmp(k, "sb", 2) && sscanf(k + 2, "%u", &i) == 1 && i < TA_SB_WORDS)
+			ta_sb[i] = x, ta_sb_set |= 1u << i;
 		else if (k[0] == 't' && sscanf(k + 1, "%u", &i) == 1 && i < OBJ_TSP_WORDS_MAX) {
 			char *s = v;
 
@@ -1888,6 +1982,8 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 			if (hpb_poke[i][0] >= 0x3000 && hpb_poke[i][0] < 0x3000 + 4 * SGXTEX_BLIT_BG_WORDS)
 				b.bg[(hpb_poke[i][0] - 0x3000) / 4] = hpb_poke[i][1];
 	put(&bgb, X.bg, b.bg, SGXTEX_BLIT_BG_WORDS);
+	if (ta_mode)	/* --ta draw: the state block carries the block's PDS words */
+		ta_draw_stask(b.bg);
 	if (ta_mode && ta_arr && ta_st_form) {
 		/*
 		 * --ta st=1|2: one stream per inside tile, from block + 0x3800, one 64-byte slot each
@@ -2477,6 +2573,210 @@ static void ta_wk_pds(uint32_t va, uint32_t v0, uint32_t c0, uint32_t v1, uint32
 	put(&ta_pds, va, w, 16);
 }
 
+/* USSE2 words for the draw's tasks (low word first). */
+#define U2_PHAS_WAIT7_LO		0x00000000u	/* phas.i #0, #0 [wait=7] */
+#define U2_PHAS_WAIT7_HI		0xfa440700u
+#define U2_NOP_END_LO			0x00000000u	/* nop [end] */
+#define U2_NOP_END_HI			0xf8040140u
+/* or o<k>, pa<k>, #0: the working TA task's form, o in l21-27, pa in l7-13 (single numbering) */
+#define U2_OR_OPA_LO_RAW		0xa0000000u
+#define U2_OR_OPA_HI_RAW		0x50010009u
+#define U2_OR_DST_SHIFT			21
+#define U2_OR_SRC_SHIFT			7
+/* limm's output bank: h0 (sgx2-asm) */
+#define U2_LIMM_OBANK_FLAG		BIT(0)
+/* emit (SGX545 fields, sgx.xml): target h14-15, end h18, f12 h12, f3_20 l21, src0 o-bank h19 */
+#define U2_EMIT_T1_O0_END_F320_LO	0xa0200000u	/* emit.t1 o0, #0, #0 [end f3_20] (working) */
+#define U2_EMIT_T1_O0_END_F320_HI	0xfb2f4000u
+#define U2_EMIT_T1_R0_END_F320_HI	0xfb274000u	/* emit.t1 r0, #0, #0 [end f3_20] */
+#define U2_EMIT_F12_FLAG		BIT(12)		/* the SGX535 vertex emit's f12 */
+
+/*
+ * The draw's vertex task: phas.i, pa0-pa7 to o0-o7, then the ending vtask= picks:
+ * 0 the SGX535 driver's one-phase vertex emit (emit.t1 r0, #0, #0 [end f12 f3_20]);
+ * 1 nop [end] (no emit: the stock compiler's program as it hands it over);
+ * 2 the TA state task's emit.t1 o0, #0, #0 [end f3_20];
+ * 3 emit.t1 r0, #0, #0 [end f3_20] (no f12).
+ */
+static uint32_t ta_draw_vtask(uint32_t *w)
+{
+	uint32_t n = 0;
+
+	w[n++] = U2_PHAS_WAIT7_LO, w[n++] = U2_PHAS_WAIT7_HI;
+	for (uint32_t k = 0; k < TA_DRAW_VTX_DWORDS; k++) {
+		w[n++] = U2_OR_OPA_LO_RAW | k << U2_OR_DST_SHIFT | k << U2_OR_SRC_SHIFT;
+		w[n++] = U2_OR_OPA_HI_RAW;
+	}
+	switch (ta_vtask) {
+	case 0:
+		w[n++] = U2_EMIT_T1_O0_END_F320_LO, w[n++] = U2_EMIT_T1_R0_END_F320_HI | U2_EMIT_F12_FLAG;
+		break;
+	case 1:
+		w[n++] = U2_NOP_END_LO, w[n++] = U2_NOP_END_HI;
+		break;
+	case 2:
+		w[n++] = U2_EMIT_T1_O0_END_F320_LO, w[n++] = U2_EMIT_T1_O0_END_F320_HI;
+		break;
+	default:
+		w[n++] = U2_EMIT_T1_O0_END_F320_LO, w[n++] = U2_EMIT_T1_R0_END_F320_HI;
+		break;
+	}
+	return n;
+}
+
+/* PDS words for the draw's programs (PE_MOVS's SGX544 form: src2 row b12-17). */
+#define PDS_OP_SHIFT			28
+#define PDS_ALU_CC_ALWAYS_RAW		0x07000000u
+#define PDS_OP_ADD_VAL			4u
+#define PDS_OP_MUL16_VAL		6u
+#define PDS_OP_OR_VAL			0xcu
+#define PDS_S1_IN0_LO_VAL		0x80u	/* S1 numbering: in0's low half */
+#define PDS_U_DS1_VAL			0x40u	/* U numbering: DS1 word 0 */
+#define PDS_DS0_TMP0			0x30u	/* DS0 0x30:0x31, src1 row 0x18 */
+#define PDS_ROW_DS0_TMP_VAL		0x18u
+#define PDS_DS1_TMP2			0x32u	/* DS1 0x32: the index x stride */
+#define PDS_SRC2_ROW_DOUTA_VAL		24u	/* the working DOUTAs' src2 field */
+#define PE_DOUTD			3
+#define PDS_DOUTU_CC3_RAW		0x03000000u	/* condition 3: the SGX545's closing vertex DOUTU */
+#define PDS_DOUTD_CTRL_DWORDS_SHIFT	0	/* dwords - 1 */
+#define PDS_DOUTD_CTRL_REG_SHIFT	8	/* the first attribute register */
+
+/*
+ * The vertex fetch, per vertex (PDS.md "What the DDK generates", with the SGX544's 4-word data
+ * rows): DS0 row 0 = (vertex buffer, DMA control), DS1[0] = the stride; DS0 row 1 = the DOUTU.
+ * ds1[0x32] = in0 * stride (MUL16), ds0[0x30] = buffer + that (ADD), ds0[0x31] = the control
+ * (OR with ds1[1] = 0), DOUTD of row 0x18 in the working DOUTAs' two-word form, DOUTU cc3 of
+ * row 1, HALT. The SGX545's one-MOVS form (DOUTD .x2, adding src2's word) is not used: the
+ * SGX544's MOVS selects for a third word are unknown.
+ */
+static uint32_t ta_draw_vpds(uint32_t *w, uint32_t vb, uint32_t doutu0)
+{
+	uint32_t n = 8;
+
+	memset(w, 0, 8 * 4);
+	w[0] = vb;
+	w[1] = (TA_DRAW_VTX_DWORDS - 1) << PDS_DOUTD_CTRL_DWORDS_SHIFT | 0 << PDS_DOUTD_CTRL_REG_SHIFT;
+	w[2] = TA_DRAW_VTX_STRIDE;
+	w[4] = doutu0;
+	w[n++] = PE_ALU(PDS_OP_MUL16_VAL, 0, PDS_S1_IN0_LO_VAL, 0, PDS_U_DS1_VAL + PDS_DS1_TMP2);
+	w[n++] = PE_ALU(PDS_OP_ADD_VAL, 0, 0, 2 * PDS_DS1_TMP2, PDS_DS0_TMP0);
+	w[n++] = PE_ALU(PDS_OP_OR_VAL, 0, 2 * 1, 2 * 1, PDS_DS0_TMP0 + 1);
+	w[n++] = PE_MOVS(PDS_ROW_DS0_TMP_VAL, PDS_SRC2_ROW_DOUTA_VAL, 0, 0, 3, 1, PE_DOUTD);
+	w[n++] = (PE_MOVS(1, 0, 0, 0, 3, 1, PE_DOUTU) & ~PDS_ALU_CC_ALWAYS_RAW) | PDS_DOUTU_CC3_RAW;
+	w[n++] = PDS_HALT_WORD;
+	return n;
+}
+
+static uint32_t f32w(float f)
+{
+	uint32_t u;
+
+	memcpy(&u, &f, 4);
+	return u;
+}
+
+/*
+ * The draw's state task, once the background block's PDS words are known (submit()): phas.i,
+ * limm o0-o11 with the block, emit.t1 o0, #0, #0 [end f3_20], at the task object + 0x600.
+ */
+static void ta_draw_stask(const uint32_t *bg)
+{
+	uint32_t blk[TA_SB_WORDS] = {
+		TA_SB_HDR_CLEAR_RAW, TA_SB_ISPA_ALWAYS_RAW, TA_SB_ISPB_RAW, bg[0], bg[1], bg[2],
+		TA_SB_RGNCLIP_ON_FLAG | (ta_nx - 1), ta_ny - 1,
+		TA_DRAW_VTX_DWORDS << TA_SB_OUTSEL_DWORDS_SHIFT | TA_SB_OUTSEL_CLEAR_RAW,
+		TA_SB_MTE_CLEAR_RAW, TA_SB_TSP0_ONE_VEC4_VAL, 0,
+	};
+	uint32_t w[64], n = 0;
+
+	if (!ta_draw || ta_stask_done)
+		return;
+	ta_stask_done = 1;
+	for (uint32_t i = 0; i < TA_SB_WORDS; i++)
+		if (ta_sb_set & 1u << i)
+			blk[i] = ta_sb[i];
+	w[n++] = U2_PHAS_WAIT7_LO, w[n++] = U2_PHAS_WAIT7_HI;
+	for (uint32_t i = 0; i < TA_SB_WORDS; i++, n += 2) {
+		sgxtex_usse2_limm(w + n, i, blk[i]);
+		w[n + 1] |= U2_LIMM_OBANK_FLAG;
+	}
+	w[n++] = U2_EMIT_T1_O0_END_F320_LO, w[n++] = U2_EMIT_T1_O0_END_F320_HI;
+	put(&ta_use, ta_use.va + TA_DRAW_STASK_OFF, w, n);
+	upload(&ta_use, ta_use.va + TA_DRAW_STASK_OFF, n * 4);
+	printf("--ta draw: state block");
+	print_words(blk, TA_SB_WORDS);
+	printf("--ta draw: state task 0x%08x", ta_use.va + TA_DRAW_STASK_OFF);
+	print_words(w, n);
+}
+
+/*
+ * The draw's part of the stream (draw=1 or 2), before the terminate frame: the state update,
+ * then (draw=1) the draw. Returns the words written at b.
+ */
+static uint32_t ta_draw_stream(uint32_t *b, uint32_t use_off)
+{
+	uint32_t sp = ta_pds.va + TA_DRAW_SPDS_OFF, vp = ta_pds.va + TA_DRAW_VPDS_OFF;
+	uint32_t so = use_off + TA_DRAW_STASK_OFF, vo = use_off + TA_DRAW_VTASK_OFF;
+	uint32_t w[64], n = 0, k, *vb, rows;
+	uint16_t *ib;
+
+	/* the state update's program: DOUTU (row 0) the state task, HALT (the empty update's form) */
+	memset(w, 0, sizeof(w));
+	w[0] = (10 + (so >> 23)) | ((so & 0x7fffff) >> 3) << 4;
+	w[4] = PE_MOVS(0, 0, 0, 0, 3, 1, PE_DOUTU);
+	w[5] = PDS_HALT_WORD;
+	put(&ta_pds, sp, w, 6);
+	b[n++] = VDM_TYPE_STATE_VAL << VDM_TYPE_SHIFT | sp >> VDM_PDS_ADDR_SHIFT;
+	b[n++] = 2u << VDM_STATE_ROWS_SHIFT | VDM_STATE_TA_BLOCK_RAW | 1u << VDM_STATE_INDEX_SHIFT |
+		 TA_SB_WORDS / 4;
+	printf("--ta draw: state program 0x%08x", sp);
+	print_words(w, 6);
+	if (ta_draw != 1)
+		return n;
+
+	/* the vertices and the index list */
+	ta_vb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, TA_DRAW_VB_BYTES);
+	vb = (uint32_t *)ta_vb.cpu;
+	for (uint32_t v = 0; v < 3; v++) {
+		uint32_t *p = vb + v * TA_DRAW_VTX_DWORDS;
+
+		p[0] = f32w(ta_tri[2 * v]), p[1] = f32w(ta_tri[2 * v + 1]), p[2] = f32w(ta_vz);
+		p[3] = f32w(1.0f);
+		p[4] = f32w(0.25f), p[5] = f32w(0.5f), p[6] = f32w(0.75f), p[7] = f32w(1.0f);
+	}
+	ib = (uint16_t *)(ta_vb.cpu + TA_DRAW_IB_OFF);
+	{
+		static const uint16_t idx[TA_DRAW_IB_HALFWORDS] = { 1, 0, 2, 0, 0, 0 };
+
+		memcpy(ib, idx, sizeof(idx));
+	}
+
+	/* the vertex task and its fetch program */
+	k = ta_draw_vtask(w);
+	put(&ta_use, ta_use.va + TA_DRAW_VTASK_OFF, w, k);
+	upload(&ta_use, ta_use.va + TA_DRAW_VTASK_OFF, k * 4);
+	printf("--ta draw: vertex task 0x%08x", ta_use.va + TA_DRAW_VTASK_OFF);
+	print_words(w, k);
+	k = ta_draw_vpds(w, ta_vbva ? ta_vbva : ta_vb.va, (10 + (vo >> 23)) | ((vo & 0x7fffff) >> 3) << 4);
+	put(&ta_pds, vp, w, k);
+	rows = 2;	/* two 16-byte data rows */
+	printf("--ta draw: vertex program 0x%08x", vp);
+	print_words(w, k);
+
+	b[n++] = ta_dw0_set ? ta_dw0 : VDM_DRAW_W0_TRI_RAW | TA_DRAW_INDEX_COUNT;
+	b[n++] = ta_ibva ? ta_ibva : ta_vb.va + TA_DRAW_IB_OFF;
+	b[n++] = VDM_DRAW_W2_BATCH8_RAW;
+	b[n++] = VDM_DRAW_W3_MAXINDEX_RAW;
+	b[n++] = (ta_vpt - 1) << VDM_DRAW_VPT_SHIFT | vp >> VDM_PDS_ADDR_SHIFT;
+	b[n++] = ta_dinfo_set ? ta_dinfo :
+		 TA_DRAW_VTX_DWORDS << VDM_DRAW_INFO_OUT_SHIFT | VDM_DRAW_INFO_B22_VAL << VDM_DRAW_INFO_B22_SHIFT |
+		 TA_DRAW_VTX_DWORDS << VDM_DRAW_INFO_IN_SHIFT | rows << VDM_DRAW_INFO_ROWS_SHIFT;
+	printf("--ta draw: vertices 0x%08x, indices 0x%08x, triangle (%g,%g) (%g,%g) (%g,%g) z %g\n",
+	       ta_vb.va, ta_vb.va + TA_DRAW_IB_OFF, ta_tri[0], ta_tri[1], ta_tri[2], ta_tri[3],
+	       ta_tri[4], ta_tri[5], ta_vz);
+	return n;
+}
+
 /*
  * --ta: the TA's memory and programs, and the probe_xfer_regs that runs the pass before the
  * job (sgx544-a31.md, "A TA pass"). Layout: a block of four pages (region headers for 0x021c,
@@ -2624,6 +2924,8 @@ static void ta_build(void)
 		ta_wk_pds(p + 0x40, 0x800, 0, 0, 0x100, task);		/* the state update */
 		ta_wk_pds(p + 0x80, 0, 0, 0, 0, (10 + (off >> 23)) | ((off & 0x7fffff) >> 3) << 4);	/* the empty one */
 		n = 0;
+		if (ta_draw)	/* the draw's state update and draw, ahead of the terminate frame */
+			n += ta_draw_stream(b + n, use_off);
 		if (ta_wk != 2) {	/* the empty update */
 			b[n++] = 4u << 28 | (p + 0x80) >> 4;
 			b[n++] = 0x0800e100;

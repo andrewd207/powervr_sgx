@@ -479,6 +479,11 @@ render, through `probe_xfer_regs`; no microkernel change.
   `sgx_core.host_tiled`) to keep Mesa moving, and come back to the TA.
 - **Milestone:** `powervr_sgx_frame -n 30 -k 1` all right with 0 recoveries (or the
   host-tiled frame tests, if that path is taken).
+- **Status (2026-12-15):** a TA pass over 2x2 tiles works, and a TA state update is
+  accepted. A VDM draw runs the vertex PDS, which fetches vertices through the index list,
+  and the vertex task with the SGX535 vertex emit (`[end f12 f3_20]`) lets the pass
+  finish. No triangle is seen binned yet. The render job (5a6edf35) is untested on
+  hardware. See [sgx544-a31.md](sgx544-a31.md), "TA bring-up (C 2026-12-15)".
 
 #### The SGX544 render job (design, 2026-12-14)
 

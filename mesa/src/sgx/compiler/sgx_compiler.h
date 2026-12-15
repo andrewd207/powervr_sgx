@@ -170,6 +170,14 @@ struct sgx_compile_options {
       bool enable;
       float scale[3], translate[3];
    } viewport;
+   /* a USSE2 program with its uniforms as constants (sgx2_compile.c
+    * s2_uniform): each component read becomes an immediate, from uniform_values
+    * (constant buffer 0's dwords, uniform_dwords of them; a component past them
+    * reads 0), so the program is made for those values. Off: the components
+    * are SA registers, which the SGX544's draws cannot load yet */
+   bool uniform_immediates;
+   const uint32_t *uniform_values;
+   unsigned uniform_dwords;
 };
 
 /* nir_tex_instr.backend_flags: a texelFetch lowered to txl (the driver's
@@ -358,6 +366,10 @@ struct sgx_shader {
    unsigned set_comps[SGX_MAX_SETS];
    bool point_size; /* vertex: writes the point size (f32), the last output */
    unsigned n_out_regs; /* vertex: o registers written */
+   /* with uniform_immediates: the constant buffer dwords the program read, 1 + the
+    * highest component (0: none), so a caller can tell which values the
+    * program was made for */
+   unsigned uniform_dwords_read;
    /* vertex: user clip distances 0..n_clip-1, plane p's in o<clip_o + p>
     * through fdpc into cp<p>, after the sets; the driver enables planes
     * 0..n_clip-1 in the TA's output select (b0-7) and counts n_clip more

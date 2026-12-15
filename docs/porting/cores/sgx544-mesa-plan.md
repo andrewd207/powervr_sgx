@@ -470,7 +470,7 @@ through Mesa (M3's program), not through a separate hardware check.
 - **Gallium:** `compile_shader` loads USSE2 programs; `sgx_draw544.c` draws triangle lists.
   Render targets are linear on this core.
 - **Stubbed** (each logged):
-  - no SA load: programs with constants are refused;
+  - no SA load: uniforms are per-value immediates (below);
   - no varyings or iteration;
   - no background load: a frame starts from its clear, or from colour 0;
   - a fourth draw in a frame is dropped;
@@ -568,6 +568,28 @@ clear.
      clipped in software.
   3. The hardware's `frcp` rounding: a 1/w that is not exactly 1.0 at w = 1 would move an edge
      by an ulp. The `w1` variant folds the divide away; the default shader does not.
+
+**Uniforms (C 2026-12-15, PC only; not run on the tablet).** The secondary program that
+loads constants into SA is not grounded in our docs for this core: the compiler's own table
+and secondary-program words are corpus readings (sgx544-a31.md "Constants and the secondary
+program"), the PDS word that loads SA is not known, and the hardware's `limm` into sa and a
+read back through bank 3 gave garbage (round "Register banks"). Nothing there is HW, so the
+form 2.2 marks HW is used: **per-value `limm` specialization**.
+- **Compiler:** `sgx_compile_options.uniform_immediates` makes `s2_uniform()` return the
+  value of constant buffer dword k (`uniform_values`, `uniform_dwords` of them; a component
+  past them reads 0) as an immediate, instead of an SA register and a constant-table record.
+  `sgx_shader.uniform_dwords_read` is 1 + the highest dword read. No SA register, no table
+  (`n_consts`, `sa_slots` are 0), no secondary program.
+- **Driver:** `sgx_usse2_specialize()` (both stages) keys each program by the dwords it
+  reads (and, for the vertex program, the viewport) and compiles it again from the shader's
+  NIR when the key changes. One slot a shader: a draw sequence alternating two values
+  compiles each time. A cache by value is the next step if the compile time matters.
+- **Not covered:** indexed uniform arrays, uniform blocks, driver constants above the
+  uniforms (texture sizes, the render target's size), F16 uniforms: each still fails the
+  compile with its reason.
+- **Test:** compiler tests with the values of a colour and of an identity matrix, and a
+  component past the values; `sgx_tri544 uniform` draws the red triangle with its colour
+  from a fragment uniform and a zero position offset from a vertex one.
 
 ### M3. The first clear and flat triangle through Mesa
 

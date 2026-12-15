@@ -176,7 +176,7 @@
  *              word 0, 1 0xa, 4 0xf800, 6 the source, 7 the 3D request base, 8 0x000e0e00,
  *              9 0xcc03f03f; code at +0x30), and the pixel task `fa440700; or o0, pa0, #0
  *              [skipinv end]`. Keys: col=v (0xff4080bf), w<i>=v a data word, c<i>=v a code
- *              word, c0-c7 (c0 the DOUTU 0x07000185, c1 the DOUTI 0x07040002, c2 the DOUTT 0x07081004:
+ *              word, c0-c7, dw=24 24 data words, code after (c0 the DOUTU 0x07000185, c1 the DOUTI 0x07040002, c2 the DOUTT 0x07081004:
  *              src2 row 1 in bits 12-17, then src1 row 2), rb=1 (with -s 0) pa0 stored at the
  *              probe page + 8 first
  *   --rgn[=k=v,...]   (SGX544, to test) region headers for a render type 0 over the
@@ -839,11 +839,15 @@ static uint32_t tex_col = 0xff4080bf, tex_src_va;
 /*
  * --tex's primary program: 12 data words (3 rows), then its code. The stock form has four code
  * words (DOUTU, DOUTI, DOUTT, HALT); c4-c7 make room for a second DOUTI and the like.
+ * dw=24 gives both primaries 24 data words (rows 0-5) and starts the code there, for a second
+ * DOUTI's own row; the PDS words' rows field (-r) has to say so (to test).
  */
 #define TEX_DATA_WORDS		12u
+#define TEX_DATA_WORDS_MAX	24u
 #define TEX_CODE_WORDS_STOCK	4u
 #define TEX_CODE_WORDS_MAX	8u
-static uint32_t tex_w[TEX_DATA_WORDS], tex_c[TEX_CODE_WORDS_MAX];
+static uint32_t tex_w[TEX_DATA_WORDS_MAX], tex_c[TEX_CODE_WORDS_MAX];
+static uint32_t tex_dw = TEX_DATA_WORDS;
 static uint32_t tex_w_set, tex_c_set;
 
 static int parse_tex(char *arg)
@@ -861,7 +865,9 @@ static int parse_tex(char *arg)
 			tex_col = v;
 		else if (!strcmp(t, "rb"))
 			tex_rb = !!v;
-		else if (t[0] == 'w' && sscanf(t + 1, "%u", &i) == 1 && i < TEX_DATA_WORDS)
+		else if (!strcmp(t, "dw") && (v == TEX_DATA_WORDS || v == TEX_DATA_WORDS_MAX))
+			tex_dw = v;
+		else if (t[0] == 'w' && sscanf(t + 1, "%u", &i) == 1 && i < TEX_DATA_WORDS_MAX)
 			tex_w[i] = v, tex_w_set |= 1u << i;
 		else if (t[0] == 'c' && sscanf(t + 1, "%u", &i) == 1 && i < TEX_CODE_WORDS_MAX)
 			tex_c[i] = v, tex_c_set |= 1u << i;
@@ -1664,11 +1670,11 @@ static void primary(const struct sgxtex_blit *b, const struct sgxtex_surface *ds
 		uint32_t nc = TEX_CODE_WORDS_STOCK, o[32], *k = ta_opri ? o : m;
 
 		for (uint32_t i = 0; i < TEX_CODE_WORDS_STOCK; i++)
-			m[TEX_DATA_WORDS + i] = code[i];
-		n = TEX_DATA_WORDS + TEX_CODE_WORDS_STOCK;
+			m[tex_dw + i] = code[i];
+		n = tex_dw + TEX_CODE_WORDS_STOCK;
 		/* the keys change the drawn object's own program with --ta opri=1, else this one */
 		memcpy(o, m, sizeof(o));
-		for (uint32_t i = 0; i < TEX_DATA_WORDS; i++)
+		for (uint32_t i = 0; i < TEX_DATA_WORDS_MAX; i++)
 			if (tex_w_set & 1u << i)
 				k[i] = tex_w[i];
 		for (uint32_t i = TEX_CODE_WORDS_STOCK; i < TEX_CODE_WORDS_MAX; i++)
@@ -1676,13 +1682,13 @@ static void primary(const struct sgxtex_blit *b, const struct sgxtex_surface *ds
 				nc = i + 1;
 		for (uint32_t i = 0; i < nc; i++)
 			if (tex_c_set & 1u << i)
-				k[TEX_DATA_WORDS + i] = tex_c[i];
+				k[tex_dw + i] = tex_c[i];
 		if (ta_opri) {
-			put(&pdsp, X.pds_primary + OBJ_PRI_OFF_BYTES, o, TEX_DATA_WORDS + nc);
+			put(&pdsp, X.pds_primary + OBJ_PRI_OFF_BYTES, o, tex_dw + nc);
 			printf("the object's primary PDS at 0x%08x:", X.pds_primary + OBJ_PRI_OFF_BYTES);
-			print_words(o, TEX_DATA_WORDS + nc);
+			print_words(o, tex_dw + nc);
 		} else {
-			n = TEX_DATA_WORDS + nc;
+			n = tex_dw + nc;
 		}
 	} else if (cand & CAND_pri_flag) {
 		m[0] = b->pds[0];			/* DOUTU word 0 */
@@ -3266,7 +3272,7 @@ int main(int argc, char **argv)
 		case 0x106:
 			tex_mode = 1;
 			if (optarg && parse_tex(optarg)) {
-				fprintf(stderr, "powervr_sgx_blit: --tex takes col, rb, w0..w11, c0..c3\n");
+				fprintf(stderr, "powervr_sgx_blit: --tex takes col, rb, dw, w0..w23, c0..c7\n");
 				return 2;
 			}
 			break;

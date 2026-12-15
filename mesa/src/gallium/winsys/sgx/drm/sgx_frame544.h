@@ -112,6 +112,8 @@ struct sgx544_vertex_stream {
 
 uint32_t sgx544_req_base(uint32_t bg_block_va);
 uint32_t sgx544_pds_state_word(uint32_t pds_va);
+/* a primary program's word: the address and its rows field */
+uint32_t sgx544_pds_primary_word(uint32_t pds_va);
 /* word 1 with its window sized for temps temporaries and pa0-pa1; false if
  * they need more than the 16 registers run so far */
 bool sgx544_pctl_window(uint32_t word1, unsigned temps, uint32_t *out);

@@ -36,6 +36,13 @@ sgx544_pds_state_word(uint32_t pds_va)
    return FIELD_PREP(SGX544_PDS_STATE_ADDR_MASK, pds_va / SGX544_PDS_STATE_ADDR_UNIT_BYTES);
 }
 
+uint32_t
+sgx544_pds_primary_word(uint32_t pds_va)
+{
+   return sgx544_pds_state_word(pds_va) |
+          FIELD_PREP(SGX544_PDS_STATE_ROWS_MASK, SGX544_PDS_STATE_ROWS_VAL_PRIMARY);
+}
+
 static uint32_t
 f32_bits(float f)
 {
@@ -564,7 +571,7 @@ sgx544_bg_block(uint32_t secondary_va, uint32_t pctl, uint32_t primary_va, unsig
    memset(out, 0, SGX544_BG_WORDS * sizeof(*out));
    out[SGX544_BG_SECONDARY_WORD] = sgx544_pds_state_word(secondary_va);
    out[SGX544_BG_PCTL_WORD] = pctl;
-   out[SGX544_BG_PRIMARY_WORD] = sgx544_pds_state_word(primary_va);
+   out[SGX544_BG_PRIMARY_WORD] = sgx544_pds_primary_word(primary_va);
    out[SGX544_BG_ONE_A_WORD] = SGX544_F32_RAW_ONE;
    out[SGX544_BG_ONE_B_WORD] = SGX544_F32_RAW_ONE;
    out[SGX544_BG_W10_WORD] = SGX544_BG_W10_RAW;

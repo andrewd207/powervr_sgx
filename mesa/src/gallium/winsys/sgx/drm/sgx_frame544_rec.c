@@ -378,7 +378,7 @@ sgxws_544_build(struct sgxws_ctx *c)
                    "task's window", r->fs_temps);
          return -E2BIG;
       }
-      pds[SGX544_OBJ_PRIMARY_WORD] = sgx544_pds_state_word(pri_va);
+      pds[SGX544_OBJ_PRIMARY_WORD] = sgx544_pds_primary_word(pri_va);
       sgx544_ta_block(pds, tiles_x, tiles_y, block);
       n = sgx544_ta_state_task(block, task);
       d->use_state = cached_code(c, true, block, SGX544_TA_BLOCK_WORDS, task, n);

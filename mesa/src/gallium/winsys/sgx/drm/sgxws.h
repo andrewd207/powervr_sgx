@@ -120,6 +120,15 @@ sgxws_zls_pixels(uint32_t w, uint32_t h, bool ht)
 #define SGXWS_ZLS_STORE 0x00060004u
 #define SGXWS_ZLS_LOAD  0x00006002u
 
+/* One iteration of an SGX544 fragment program (sgx_frame544.h): coordinate
+ * set `set` (the vertex program's outputs from o4 on, set by set), comps
+ * F32 components into the next comps pa registers */
+#define SGXWS_544_ITERS_MAX 8u
+struct sgxws_iter544 {
+   uint8_t set;
+   uint8_t comps;
+};
+
 /* A shader as the hardware runs it: USSE code plus what the PDS programs
  * need to know about it. */
 struct sgxws_prog {
@@ -148,6 +157,11 @@ struct sgxws_prog {
    uint32_t pds_middle; /* TA state PDS middle word (0: the default) */
    uint32_t
       pa_dwords; /* fragment: primary attribute registers the program uses */
+   /* SGX544 fragment: the sets the PDS iterates into pa, in pa order */
+   struct sgxws_iter544 iter544[SGXWS_544_ITERS_MAX];
+   uint32_t n_iter544;
+   /* SGX544 vertex: each set's components (o4 on, set by set), 0 past the last */
+   uint8_t set_comps544[SGXWS_544_ITERS_MAX];
    /* both: */
    uint32_t const_dwords; /* vertex: constants DMA'd after the driver block */
 };

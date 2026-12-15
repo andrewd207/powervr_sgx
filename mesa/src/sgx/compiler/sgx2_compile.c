@@ -1462,7 +1462,11 @@ s2_emit_colour(struct s2_ctx *s)
       if (!(s->colour_mask & BIT(k)))
          continue;
       struct s2_ref *r = &s->colour[k];
-      fits &= r->file != S2_K && s2_pair_file(r->file) && !r->neg && !r->abs;
+      /* a pack reading pa directly gave 0 in the lane that takes the
+       * first pair's x (sgx544-a31.md round 33), so an iterated input is
+       * copied first, as a pack from temporaries ran */
+      fits &= r->file != S2_K && r->file != S2_PA && s2_pair_file(r->file) && !r->neg &&
+              !r->abs;
       if (!fits)
          break;
       struct s2_ref p = s2_pair_base(*r);

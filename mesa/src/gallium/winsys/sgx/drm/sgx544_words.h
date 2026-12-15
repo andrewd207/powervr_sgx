@@ -290,9 +290,10 @@
  *
  * The only form of a pixel task with an iterated set that ran: a DOUTI that
  * iterates a set and samples with it, then a DOUTT. A DOUTI with no sample
- * (b11 clear, or b0-3 = 15, with no DOUTT after it) timed out, so a varying
- * with no texture bound has no form yet (sgx544-mesa-plan.md section 4,
- * blocker 1). */
+ * (b11 clear, b0-3 = 15 or b26-27 = 3) either writes nothing (DOUTU word 1
+ * 0x2) or times out (0x6; 0xa with no DOUTT, or a DOUTT after it), so a
+ * varying with no texture bound samples a texture it throws away
+ * (sgx544-a31.md round 33; sgx544-mesa-plan.md section 4, blocker 1). */
 /* DOUTU word 1 of a textured pixel task: 0xa, b3 more than the untextured's */
 #define SGX544_DOUTU_W1_RAW_TEXTURED       0x0000000au
 /* The DOUTI's data word (a row's DS0 word 0). The working words are 0x02400800
@@ -329,6 +330,8 @@
  * 64 x 64 (size 63 at b0-5 and b12-17 of the second) */
 #define SGX544_TEX_RAW_T2                  0x000e0e00u
 #define SGX544_TEX_RAW_T3_64X64            0xcc03f03fu
+#define SGX544_TEX_64X64_BYTES             (64u * 64u * 4u)
+#define SGX544_TEX_ALIGN_BYTES             4096u /* every source run was page aligned */
 
 /* ---- the pixel-event program -------------------------------------------- */
 
@@ -487,8 +490,13 @@
 #define SGX544_VDM_DRAW_INFO_OUT_MASK      GENMASK(31, 24)
 /* The working draw's output field for o0-o7 under the output select
  * SGX544_TA_BLOCK_OUTSEL_RAW_POS_COLOUR: 5 (8, the dword count, also
- * works). Its meaning is not known. */
+ * works). With the outputs as sets it is the output dwords in fours plus
+ * 3: 5 for o0-o7, 6 for o0-o11, where 12 (the dword count) gave the
+ * second vertex its neighbour's outputs and 16 worse (sgx544-a31.md
+ * round 33). */
 #define SGX544_VDM_DRAW_INFO_OUT_VAL_POS_COLOUR 5u
+#define SGX544_VDM_DRAW_INFO_OUT_DWORDS_PER_UNIT 4u
+#define SGX544_VDM_DRAW_INFO_OUT_UNITS_BIAS 3u
 #define SGX544_INDEX_BYTES                 2u
 
 /* ---- the TA stage: the state block a draw's state task emits ---------- */
@@ -520,9 +528,28 @@
  * round 13, c4-fset and c7-pa0: pa0 interpolated). Needs a sample with it, see
  * SGX544_DOUTI_SAMPLE_FLAG. */
 #define SGX544_TA_BLOCK_OUTSEL_RAW_POS_SET0 0x08001000u
+/* The select of a vertex program's outputs as sets: the output dwords at
+ * b24-31, b12 as every working select has it; o4 on are the sets in order,
+ * each as wide as the set sizes word says (round 33: 8 and 12 dwords) */
+#define SGX544_TA_BLOCK_OUTSEL_DWORDS_MASK GENMASK(31, 24)
+#define SGX544_TA_BLOCK_OUTSEL_RAW_SETS    0x00001000u
 /* the output registers that select reads, o0-o7; the blit's working vertex
  * task writes every one */
 #define SGX544_TA_VERTEX_OUT_REGS          8u
+/*
+ * Word 10: each coordinate set's size, 3 bits a set from set 0 at b0. The
+ * TA writes the object's sets word from it (2 bits a set), and a DOUTI
+ * iterating more components than the set has reads 0 for z and 1 for w.
+ * Run on set 0 (sgx544-a31.md round 33): 3 three components (sets word 1),
+ * 7 four (3); 4 and 6 two (0); 5 a z of 0 (2). Two sets of four, 0x3f
+ * (sets word 0xf).
+ */
+#define SGX544_TA_BLOCK_TSP_WORD           10u
+#define SGX544_TA_BLOCK_TSP_SET_BITS       3u
+#define SGX544_TA_BLOCK_TSP_SET_MASK       GENMASK(2, 0)
+#define SGX544_TA_BLOCK_TSP_VAL_2          0u
+#define SGX544_TA_BLOCK_TSP_VAL_3          3u
+#define SGX544_TA_BLOCK_TSP_VAL_4          7u
 #define SGX544_TA_BLOCK_MTE_WORD           9u
 #define SGX544_TA_BLOCK_MTE_RAW            0x00010000u /* the working draw's */
 /* No viewport group: the position reaches the TA in pixels, w 1. */

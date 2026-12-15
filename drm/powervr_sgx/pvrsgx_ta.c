@@ -205,6 +205,15 @@ static unsigned int pvrsgx_sgx544_ta_dump_words;
 module_param_named(sgx544_ta_dump_words, pvrsgx_sgx544_ta_dump_words, uint, 0644);
 MODULE_PARM_DESC(sgx544_ta_dump_words, "Bring-up (SGX544): after a TA pass, log up to this many nonzero words of the PB, tail pointers and state page (default 0: off)");
 
+/*
+ * Bring-up (SGX544, default 0 = off): also point the 3D's request base at the PB
+ * for the TA pass, as the hardware's working TA pass has it (0x0c90 and 0x0cac
+ * the same). The microkernel sets 0x0cac again at the 3D kick, from the command.
+ */
+static unsigned int pvrsgx_sgx544_ta_3d_base;
+module_param_named(sgx544_ta_3d_base, pvrsgx_sgx544_ta_3d_base, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_3d_base, "Bring-up (SGX544): set the 3D request base to the PB's for the TA pass (default 0: off)");
+
 /* Nonzero words of one kernel object, up to *left of them; returns how many there were. */
 static u32 ta_dump_kobj(struct pvrsgx_device *sdev, const char *what, struct pvrsgx_kobj *o,
 			u32 bytes, u32 *left)
@@ -460,6 +469,8 @@ static int ta_pass(struct pvrsgx_job *job)
 
 	/* The TA's request base and the tiling set, at the kernel's addresses. */
 	ta_wr(sdev, SGX_CR_BIF_TA_REQ_BASE, ta->pb->base);
+	if (READ_ONCE(pvrsgx_sgx544_ta_3d_base))
+		ta_wr(sdev, SGX_CR_BIF_3D_REQ_BASE, ta->pb->base);
 	ta_wr(sdev, SGX544_TA_TILE_X, SGX544_TA_TILE_NONE_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_Y, SGX544_TA_TILE_XY_RAW_RENDER);
 	ta_wr(sdev, SGX544_TA_TILE_Z, SGX544_TA_TILE_XY_RAW_RENDER);

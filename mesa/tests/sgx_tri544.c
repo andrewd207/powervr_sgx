@@ -35,7 +35,8 @@
  * The varying modes check every pixel against the interpolated values
  * (SGX_TRI544_TOL, default 2): "colour" a highp vec4 colour, "mediump" the
  * same at mediump, "vec2" a vec2 as red and green, "two" a vec4 colour times
- * a vec2 (two sets), "two4" two vec4s summed. "draw4" draws the triangle
+ * a vec2 (two sets), "two4" two vec4s summed, "lit" kmscube's lit vertex
+ * program over the whole target (see vs_lit_src). "draw4" draws the triangle
  * three times and then a fourth triangle over the whole target (every pixel
  * red); "draw8" draws eight triangles in one frame, each its own colour and
  * place (see DRAW8_*), and checks every pixel; "cull=back|front|none" (with
@@ -44,7 +45,7 @@
  * draws three overlapping triangles at different depths (see DEPTH_*).
  *
  *   sgx_tri544 [size=N|WxH] [full] [arrays] [strip] [fan] [far=N] [z=<f>] [w=<f>]
- *              [w1] [uniform] [colour|mediump|vec2|two|two4] [draw4|draw8]
+ *              [w1] [uniform] [colour|mediump|vec2|two|two4|lit] [draw4|draw8]
  *              [cull=back|front|none [cw]] [depth=less|lequal [dmask=0] [cdepth=<f>]]
  *
  * Prints the pixels that differ from the clear colour, the ones of the
@@ -59,6 +60,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -193,6 +195,96 @@ static const GLfloat vary_vec2[VARY_SETS_MAX][3][4] = {
    {{0.75f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}, {0.25f, 0.5f, 0.0f, 0.0f}},
    {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}},
 };
+/* "lit": kmscube's smooth-shaded vertex program (two mat4 uniforms, a
+ * position, a vec3 normal and a colour; a diffuse light), with "full"'s
+ * geometry so every pixel is covered. The matrices are dense (LIT_MVP_*,
+ * LIT_MV): the positions handed in are the clip corners times the
+ * projection's inverse, so it maps them back; the reference lights each
+ * vertex on the CPU the same way and interpolates the result. */
+static const char vs_lit_src[] =
+   "uniform mat4 u_mv;\n"
+   "uniform mat4 u_mvp;\n"
+   "attribute vec4 a_pos;\n"
+   "attribute vec3 a_v1;\n"
+   "attribute vec4 a_v0;\n"
+   "vec4 lightSource = vec4(2.0, 2.0, 20.0, 0.0);\n"
+   "varying vec4 v0;\n"
+   "void main() {\n"
+   "   gl_Position = u_mvp * a_pos;\n"
+   "   mat3 normalMatrix = mat3(u_mv);\n"
+   "   vec3 vEyeNormal = normalMatrix * a_v1;\n"
+   "   vec4 vPosition4 = u_mv * a_pos;\n"
+   "   vec3 vPosition3 = vPosition4.xyz / vPosition4.w;\n"
+   "   vec3 vLightDir = normalize(lightSource.xyz - vPosition3);\n"
+   "   float diff = max(0.0, dot(vEyeNormal, vLightDir));\n"
+   "   v0 = vec4(diff * a_v0.rgb, 1.0);\n"
+   "}\n";
+#define LIT_N 4
+/* the projection: the identity plus LIT_MVP_FILL in every element */
+#define LIT_MVP_FILL 0.0625
+static const float lit_light[3] = {2.0f, 2.0f, 20.0f};
+/* the model-view, column-major as glUniformMatrix4fv takes it */
+static const GLfloat lit_mv[LIT_N * LIT_N] = {
+   0.75f, 0.25f, -0.5f, 0.0f, -0.25f, 0.875f, 0.125f, 0.0f,
+   0.5f, -0.125f, 0.75f, 0.0f, 0.25f, -0.5f, -4.0f, 1.0f,
+};
+/* the attributes: set 0 the colours, set 1 the normals */
+static const GLfloat lit_attr[2][3][4] = {
+   {{1.0f, 0.5f, 0.25f, 1.0f}, {0.25f, 1.0f, 0.5f, 1.0f}, {0.5f, 0.25f, 1.0f, 1.0f}},
+   {{0.0f, 0.0f, 1.0f, 0.0f}, {0.6f, 0.0f, 0.8f, 0.0f}, {0.0f, 0.6f, 0.8f, 0.0f}},
+};
+
+/* the inverse of the n x n matrix m (row-major), by Gauss-Jordan */
+static void
+lit_invert(double m[LIT_N][LIT_N], double inv[LIT_N][LIT_N])
+{
+   for (unsigned r = 0; r < LIT_N; r++)
+      for (unsigned c = 0; c < LIT_N; c++)
+         inv[r][c] = r == c;
+   for (unsigned c = 0; c < LIT_N; c++) {
+      double piv = m[c][c];
+
+      for (unsigned k = 0; k < LIT_N; k++)
+         m[c][k] /= piv, inv[c][k] /= piv;
+      for (unsigned r = 0; r < LIT_N; r++) {
+         double f = m[r][c];
+
+         if (r == c)
+            continue;
+         for (unsigned k = 0; k < LIT_N; k++)
+            m[r][k] -= f * m[c][k], inv[r][k] -= f * inv[c][k];
+      }
+   }
+}
+
+/* the colour kmscube's program gives a vertex at position p, normal n,
+ * colour col */
+static void
+lit_vertex(const GLfloat p[4], const GLfloat n[4], const GLfloat col[4], GLfloat out[4])
+{
+   float e[3], q[4], l[3], len = 0.0f, diff = 0.0f;
+
+   for (unsigned r = 0; r < LIT_N; r++) {
+      q[r] = 0.0f;
+      for (unsigned k = 0; k < LIT_N; k++)
+         q[r] += lit_mv[k * LIT_N + r] * p[k];
+   }
+   for (unsigned r = 0; r < 3; r++) {
+      e[r] = 0.0f;
+      for (unsigned k = 0; k < 3; k++)
+         e[r] += lit_mv[k * LIT_N + r] * n[k];
+      l[r] = lit_light[r] - q[r] / q[3];
+      len += l[r] * l[r];
+   }
+   len = sqrtf(len);
+   for (unsigned r = 0; r < 3; r++)
+      diff += e[r] * l[r] / len;
+   diff = diff > 0.0f ? diff : 0.0f;
+   for (unsigned r = 0; r < 3; r++)
+      out[r] = diff * col[r];
+   out[3] = 1.0f;
+}
+
 /* a channel may be off by this much from the reference (the pack's rounding,
  * the interpolation's precision); SGX_TRI544_TOL overrides it */
 #define VARY_TOL_DEFAULT 2
@@ -367,6 +459,10 @@ main(int argc, char **argv)
    /* "colour", "mediump", "vec2", "two", "two4": per-vertex values through n_vary
     * varyings, combined as mode says */
    const GLfloat(*vary)[3][4] = NULL;
+   /* the values the reference interpolates: the varyings, or "lit"'s lit colours */
+   const GLfloat(*vref)[3][4] = NULL;
+   static GLfloat lit_ref[VARY_SETS_MAX][3][4];
+   int lit = 0;
    enum vary_mode mode = VARY_NONE;
    const char *vs_vary = NULL, *fs_vary = NULL;
    unsigned n_vary = 0, worst = 0, worst_x = 0, worst_y = 0;
@@ -415,6 +511,9 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "two"))
          vary = vary_two, n_vary = 2, mode = VARY_TWO, vs_vary = vs_two_src,
          fs_vary = fs_two_src;
+      else if (!strcmp(argv[i], "lit"))
+         vary = lit_attr, n_vary = 2, mode = VARY_COLOUR, vs_vary = vs_lit_src,
+         fs_vary = fs_med_src, lit = full = 1;
       else if (!strcmp(argv[i], "two4"))
          vary = vary_two4, n_vary = 2, mode = VARY_TWO4, vs_vary = vs_two4_src,
          fs_vary = fs_two4_src;
@@ -530,6 +629,31 @@ main(int argc, char **argv)
       verts[v][2] = (z * CLIP_PER_PX_SCALE - 1.0f) * w;
       verts[v][3] = w;
    }
+   vref = vary;
+   if (lit) {
+      /* hand in the clip corners times the projection's inverse, and light
+       * each on the CPU */
+      double m[LIT_N][LIT_N], inv[LIT_N][LIT_N];
+
+      for (unsigned r = 0; r < LIT_N; r++)
+         for (unsigned c = 0; c < LIT_N; c++)
+            m[r][c] = (r == c) + LIT_MVP_FILL;
+      lit_invert(m, inv);
+      for (unsigned v = 0; v < 3; v++) {
+         GLfloat c[LIT_N];
+
+         memcpy(c, verts[v], sizeof(c));
+         for (unsigned r = 0; r < LIT_N; r++) {
+            double s = 0.0;
+
+            for (unsigned k = 0; k < LIT_N; k++)
+               s += inv[r][k] * c[k];
+            verts[v][r] = (GLfloat)s;
+         }
+         lit_vertex(verts[v], lit_attr[1][v], lit_attr[0][v], lit_ref[0][v]);
+      }
+      vref = (const GLfloat(*)[3][4])lit_ref;
+   }
 
    if (!eglInitialize(dpy, NULL, NULL) || !eglChooseConfig(dpy, cattr, &cfg, 1, &n) || !n) {
       fprintf(stderr, "sgx_tri544: no EGL config\n");
@@ -591,6 +715,14 @@ main(int argc, char **argv)
    glBindAttribLocation(prog, 2, "a_v1");
    glLinkProgram(prog);
    glUseProgram(prog);
+   if (lit) {
+      GLfloat mvp[LIT_N * LIT_N];
+
+      for (unsigned k = 0; k < LIT_N * LIT_N; k++)
+         mvp[k] = (GLfloat)((k % (LIT_N + 1) == 0) + LIT_MVP_FILL);
+      glUniformMatrix4fv(glGetUniformLocation(prog, "u_mvp"), 1, GL_FALSE, mvp);
+      glUniformMatrix4fv(glGetUniformLocation(prog, "u_mv"), 1, GL_FALSE, lit_mv);
+   }
    if (uniform) {
       glUniform4f(glGetUniformLocation(prog, "u_off"), 0.0f, 0.0f, 0.0f, 0.0f);
       if (draw8)
@@ -754,7 +886,7 @@ main(int argc, char **argv)
             continue; /* the clear */
          differ++;
          if (vary) {
-            unsigned off = vary_off(mode, vary, pv, x, y, p);
+            unsigned off = vary_off(mode, vref, pv, x, y, p);
 
             red += off <= (unsigned)tol;
             if (off > worst)
@@ -789,7 +921,7 @@ main(int argc, char **argv)
          unsigned char ref[4];
          const unsigned char *p = px + 4 * (probe[k][1] * size + probe[k][0]);
 
-         vary_ref(mode, vary, pv, probe[k][0], probe[k][1], ref);
+         vary_ref(mode, vref, pv, probe[k][0], probe[k][1], ref);
          printf("  (%u,%u) %02x%02x%02x%02x, reference %02x%02x%02x%02x\n", probe[k][0],
                 probe[k][1], p[0], p[1], p[2], p[3], ref[0], ref[1], ref[2], ref[3]);
       }

@@ -487,9 +487,10 @@
  * lost or alias the attributes; sgx544-a31.md round 30), b22-23, and the
  * output field.
  */
-/* The window above this is untested: refused. The pixel task's window of 32
- * is known to time out. */
-#define SGX544_VDM_DRAW_WINDOW_REGS_MAX    28u
+/* The window above this is refused. 32 ran (kmscube's lit vertex
+ * program: 12 attribute dwords + 20 temporaries, sgx544-a31.md round 36); the
+ * pixel task's window of 32 is known to time out. */
+#define SGX544_VDM_DRAW_WINDOW_REGS_MAX    32u
 
 #define SGX544_VDM_DRAW_WORDS              6u
 #define SGX544_VDM_DRAW_W0_RAW_TRIANGLES   0x81c00000u

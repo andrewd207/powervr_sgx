@@ -1,0 +1,57 @@
+#!/bin/sh
+# Copy the armhf dEQP-GLES2 build to the tablet: deqp-gles2, its gles2 data
+# directory and the case list, into /root/deqp (tablet-run-gles2.sh reads them
+# from there).  Run on the PC, after build-gles2-armhf.sh:
+#
+#   mesa/tests/deqp/tablet-deploy-gles2.sh [HOST]     (HOST default root@10.42.0.2)
+#
+#   DRY_RUN=1  only print the commands, touch nothing
+#   RMT        the destination directory on the tablet (default /root/deqp)
+#
+# rsync when the PC has it, scp otherwise; both go through the same ssh
+# options.  No SSH key prompt: StrictHostKeyChecking is off (the tablet's host
+# key changes with every reflash).
+set -e
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../../.." && pwd)
+OUT=$REPO/build/deqp-armhf/out
+HOST=${1:-${HOST:-root@10.42.0.2}}
+RMT=${RMT:-/root/deqp}
+DRY_RUN=${DRY_RUN:-}
+SSHOPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=8"
+
+run() {
+	if [ -n "$DRY_RUN" ]; then
+		echo "+ $*"
+	else
+		eval "$*"
+	fi
+}
+
+[ -x "$OUT/deqp-gles2" ] || {
+	echo "tablet-deploy-gles2.sh: no $OUT/deqp-gles2 (run build-gles2-armhf.sh)" >&2
+	exit 1
+}
+[ -d "$OUT/gles2" ] || { echo "tablet-deploy-gles2.sh: no $OUT/gles2 data" >&2; exit 1; }
+[ -f "$OUT/mustpass/gles2-main.txt" ] || {
+	echo "tablet-deploy-gles2.sh: no $OUT/mustpass/gles2-main.txt" >&2
+	exit 1
+}
+
+run "ssh $SSHOPTS $HOST mkdir -p $RMT"
+
+if command -v rsync > /dev/null 2>&1; then
+	# -a for the data tree, -c to skip the checksum pass the link wants
+	run "rsync -aq -e 'ssh $SSHOPTS' $OUT/deqp-gles2 $HOST:$RMT/"
+	run "rsync -aq -e 'ssh $SSHOPTS' $OUT/gles2 $HOST:$RMT/"
+	run "rsync -aq -e 'ssh $SSHOPTS' $OUT/mustpass/gles2-main.txt $HOST:$RMT/"
+else
+	# no rsync on the PC: scp, the ssh options spelled out one -o each
+	# (eval in run() splits $SSHOPTS into its flags); -r recurses the data
+	# tree, -p keeps the modes
+	run "scp -rp $SSHOPTS $OUT/deqp-gles2 $HOST:$RMT/"
+	run "scp -rp $SSHOPTS $OUT/gles2 $HOST:$RMT/"
+	run "scp -p $SSHOPTS $OUT/mustpass/gles2-main.txt $HOST:$RMT/"
+fi
+
+echo "tablet-deploy-gles2.sh: $OUT -> $HOST:$RMT${DRY_RUN:+ (dry run)}"

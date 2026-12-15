@@ -35,6 +35,7 @@
  *   -a off     a clear shader with a code object of its own starts this far into it
  *   -G         the pixel-event program in the SGX535's form: its tile word, no emit task
  *   -D         list the destination's nonzero words
+ *   --dst-tex  the destination in the texture heap (Mesa's render targets are there)
  *   -g s0,m0,s1,m1,c   the end-of-tile tile word: in0 << s0 & m0 | in1 << s1 & m1 | c
  *   -R x0,y0,x1,y1   render only these tiles
  *   -k mask    the in1 bits that run the ptoff task (default 8)
@@ -315,6 +316,8 @@ static uint32_t vm, ctx, syncobj;
 static uint64_t heap_base[DRM_POWERVR_SGX_HEAP_COUNT], heap_next[DRM_POWERVR_SGX_HEAP_COUNT];
 /* -T: the sampled source in the texture heap, as the sample-cache erratum wants. */
 static int src_heap = DRM_POWERVR_SGX_HEAP_GENERAL;
+/* --dst-tex: the clear's and copy's destination in the texture heap, as Mesa's render targets */
+static int dst_heap = DRM_POWERVR_SGX_HEAP_GENERAL;
 
 static int xioctl(unsigned long req, void *arg)
 {
@@ -3760,6 +3763,7 @@ int main(int argc, char **argv)
 		{ "copy", no_argument, NULL, 0x10c },
 		{ "probe", required_argument, NULL, 0x10d },
 		{ "probe-dump", no_argument, NULL, 0x10e },
+		{ "dst-tex", no_argument, NULL, 0x10f },
 		{ 0 },
 	};
 
@@ -3796,6 +3800,7 @@ int main(int argc, char **argv)
 			break;
 		}
 		case 0x10e: probe_dump = 1; break;
+		case 0x10f: dst_heap = DRM_POWERVR_SGX_HEAP_TEXTURE; break;
 		case 0x104:	/* --each=keys/keys/...: round r takes keys r (mod their number) */
 			pe3 = 1;
 			for (char *t = optarg, *e2; t && each_n < 64; t = e2 ? e2 + 1 : NULL) {
@@ -4152,7 +4157,7 @@ int main(int argc, char **argv)
 	tex_src_va = src.va;
 	if (pad)
 		bo(DRM_POWERVR_SGX_HEAP_GENERAL, pad);
-	sb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, tgt_px * tgt_px * 4);
+	sb = bo(dst_heap, tgt_px * tgt_px * 4);
 	if (verbose)
 		printf("clear/copy destination at 0x%08x\n", sb.va);
 	if (core_cfg.usse2 && probe_set && !probe_addr) {

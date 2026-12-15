@@ -133,7 +133,7 @@ sgx544_doutu_w0(const struct sgx544_code_heap *h, uint32_t use_va, unsigned temp
 
    return FIELD_PREP(SGX544_DOUTU_W0_TEMPS_MASK,
                      (temps + SGX544_DOUTU_TEMPS_PER_UNIT - 1) / SGX544_DOUTU_TEMPS_PER_UNIT) |
-          FIELD_PREP(SGX544_DOUTU_W0_OFFSET_MASK, in - in % SGX544_DOUTU_OFFSET_ALIGN_BYTES) |
+          FIELD_PREP(SGX544_DOUTU_W0_OFFSET_MASK, in / SGX544_DOUTU_OFFSET_UNIT_BYTES) |
           FIELD_PREP(SGX544_DOUTU_W0_BASE_MASK, off / window + h->base_index);
 }
 
@@ -321,10 +321,7 @@ sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, uint32_t out[SGX544_EOT
    };
    uint32_t lo = (SGX544_EMIT_LO_RAW_EVENT & ~(SGX544_EMIT_LO_L_MASK | SGX544_EMIT_LO_RPT_MASK)) |
                  FIELD_PREP(SGX544_EMIT_LO_L_MASK, SGX544_EMIT_LO_L_VAL_PBE);
-   uint32_t hi = (SGX544_EMIT_HI_RAW_EVENT & SGX544_EMIT_HI_KEEP_MASK) |
-                 FIELD_PREP(SGX544_EMIT_HI_LOW_MASK, SGX544_EMIT_HI_LOW_VAL_PBE);
-
-   return emit_task(r, SGX544_EOT_REGS, lo, hi, out);
+   return emit_task(r, SGX544_EOT_REGS, lo, SGX544_EMIT_HI_RAW_PBE, out);
 }
 
 unsigned

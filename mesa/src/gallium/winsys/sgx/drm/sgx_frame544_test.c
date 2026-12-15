@@ -11,7 +11,7 @@
  * The blit line they come from, piece by piece:
  *
  *   powervr_sgx_blit -c -b pctl --ta=wk=1,r3d=1,arr=2,st=2,notA=1 \
- *       --copy --pe3=r0a=0x310000,r4a=0,loa=0x03200082,hia=0xfb200002
+ *       --copy --pe3=r0a=0x310000,r4a=0,loa=0x03200082,hia=0xfb240000
  *
  * (the 3D-only render; the pixel event and its end-of-render task are
  * --copy's, the end-of-tile task the render form), with the clear's pixel
@@ -122,7 +122,7 @@ static const uint64_t skip_bg[1] = {0x5};
 /* programs() and secondary(): sgxtex_xctx_secondary() laid out in one
  * 2-dword row; word 0 the nop task's DOUTU word 0. */
 static const uint32_t gold_secondary[SGX544_SECONDARY_WORDS] = {
-   0x00000000, 0x00000004, 0x00000000, 0x00000000,
+   0x00000000, 0x00000002, 0x00000000, 0x00000000,
    0x070001a5, 0xaf000000,
 };
 static const uint64_t skip_word0[1] = {0x1};
@@ -130,7 +130,7 @@ static const uint64_t skip_word0[1] = {0x1};
 /* submit() with clr and primary(): sgxtex_clear_pixel_program_temps(use, 0)
  * laid out in three rows, its four code words after. */
 static const uint32_t gold_primary[SGX544_PRIMARY_WORDS] = {
-   0x00000000, 0x00000004, 0x00000000, 0x00000000,
+   0x00000000, 0x00000002, 0x00000000, 0x00000000,
    0x00000000, 0x00000000, 0x00000000, 0x00000000,
    0x00000000, 0x00000000, 0x00000000, 0x00000000,
    0x070001a5, 0xaf000000, 0x00000000, 0x00000000,
@@ -164,7 +164,7 @@ static const uint32_t gold_eot[SGX544_EOT_TASK_WORDS] = {
    0x00000000, 0xfa440700, 0x00110000, 0xfca00010,
    0x00000000, 0x00000000, 0x0040001f, 0xfca00000,
    0x00600000, 0xfca00000, 0x00800000, 0xfca00000,
-   0x00a3f03f, 0xfca00000, 0x03200082, 0xfb200002,
+   0x00a3f03f, 0xfca00000, 0x03200082, 0xfb240000,
 };
 static const uint64_t skip_eot[1] = {0x30};
 
@@ -351,13 +351,13 @@ static const uint32_t gold_ta_vtask[] = {
 
 /* ---- the blit's address formulas ---- */
 
-/* sgxtex_doutu() with doutu_offset_bytes, the SGX544's */
+/* sgxtex_doutu() without doutu_offset_bytes, the SGX544's: in instructions */
 static uint32_t
 blit_doutu(uint32_t use, unsigned temps)
 {
    uint32_t off = use - T_USE_HEAP, in = off & ((1u << T_WINDOW_LOG2) - 1);
 
-   return ((temps + 3) >> 2) << 24 | off >> T_WINDOW_LOG2 | (in & ~7u) << 4;
+   return ((temps + 3) >> 2) << 24 | off >> T_WINDOW_LOG2 | (in >> 3) << 4;
 }
 
 /* ta_build()'s and ta_draw_stream()'s vertex-side DOUTU word 0 */

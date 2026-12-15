@@ -201,9 +201,33 @@ rlp h27-31=0x0e dst:reg:bank=h0-1+h19,num=l21-27,table=dst:g src1:reg:bank=l30-3
 # dword, the SGX545's only corpus type, so the form names the two bits it
 # has and h6, which no word ever set, prints raw. The rest of the class is
 # unchanged: the 42 test/testmask words of the lab decode with these fields.
+#
+# 2026-12-14, hardware: the test's source fields count register PAIRS --
+# field n is r(2n), at least in bank r (usse2-isa.md, "Control flow on
+# hardware": r0 = 2, r2 = 3 gave all true for src1 field 0, src2 field 1;
+# the fields read r2, not r1). The slots are the SGX545's (the class is
+# usse1-fit in all 142 words), so the form names src1 and src2 with a pair
+# table, as the fma's fpsrc does: rpair/opair/papair for codes 0-2. The
+# hardware settled the pair numbering in bank r (the status); the o and pa
+# pair names follow the fma's analogy, and whether the test reads lane 1
+# at all is still open (lab/pairs probes). sa, idx, cg, '#' and i keep the
+# SGX545 names -- a pair has no meaning for an immediate. testmask stays
+# unnamed until the lab/pairs probes decide its numbering.
 # --------------------------------------------------------------------------
 
-test h27-31=0x09 combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:pred:pdst:p chan:h4-6:g h12_15:h12-15:g
+# The test's source pair table: the bank codes and extensions of the src
+# table above, with the three register banks numbered in pairs (rpair1 is
+# r2 and r3, as the fma's).
+bank tpair 0 rpair
+bank tpair 1 opair
+bank tpair 2 papair
+bank tpair 3 sa
+bank tpair 4 idx
+bank tpair 5 cg
+bank tpair 6 #
+bank tpair 7 i
+
+test h27-31=0x09 combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:pred:pdst:p src1:reg:bank=l30-31+h17,num=l7-13,table=tpair:c src2:reg:bank=l28-29+h16,num=l0-6,table=tpair:c chan:h4-6:g h12_15:h12-15:g
 testmask h27-31=0x0f combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:pred:pdst:p type:h4-5:p h12_15:h12-15:g
 
 # --------------------------------------------------------------------------

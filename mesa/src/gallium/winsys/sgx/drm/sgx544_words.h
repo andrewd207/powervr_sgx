@@ -113,6 +113,19 @@
 #define SGX544_RGN_ROWS_MAX                8u
 #define SGX544_RGN_ROW_HALF                4u  /* rows 4-7 carry Y_HIGH */
 #define SGX544_TILE_PX                     32u /* the render's tiles */
+/* A macrotile: 4 x 4 tiles (128 x 128 pixels), one quarter of the array,
+ * entries 16m to 16m + 15 (sgx544-a31.md, rounds 22 and 25) */
+#define SGX544_MACROTILE_TILES             4u
+/*
+ * Per-core arrays (region_headers_core_stride, sgx544-a31.md, "Twenty-
+ * seventh round"): the TA runs on both cores of the SGX544MP2, each marking
+ * its own array, which starts as a copy of core 0's; the stride a multiple
+ * of 16, at most 0x40000. The device query reports no core count, so the
+ * count is this core's, the kernel's PVRSGX_SGX544_MAX_CORES.
+ */
+#define SGX544_TA_CORES                    2u
+#define SGX544_RGN_CORE_ALIGN              16u
+#define SGX544_RGN_CORE_STRIDE_MAX         0x40000u
 #define SGX544_RGN_COORD_PX                16u /* the coordinates' unit */
 
 /* Word 0. */

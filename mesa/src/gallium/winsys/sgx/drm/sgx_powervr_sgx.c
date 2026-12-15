@@ -1425,7 +1425,8 @@ psgx_kick_sgx544(struct sgxws_ctx *c, uint32_t seq)
    };
    struct drm_powervr_sgx_ext_sgx544_render ext = {
       .base.name = DRM_POWERVR_SGX_EXT_SGX544_RENDER,
-      .region_headers_core_stride = 0, /* one array: the TA runs on one core */
+      /* 0: one array, the TA on core 0; else each core's (sgx544_region_cores) */
+      .region_headers_core_stride = j->region_core_stride,
       .bg_block_addr = j->bg_block,
       .region_headers_addr = j->region_headers,
    };

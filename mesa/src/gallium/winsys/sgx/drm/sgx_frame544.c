@@ -636,6 +636,22 @@ sgx544_region_array(unsigned tiles_x, unsigned tiles_y, uint32_t stream_base,
    return true;
 }
 
+unsigned
+sgx544_region_cores(unsigned tiles_x, unsigned tiles_y, bool ta)
+{
+   return ta && (tiles_x > SGX544_MACROTILE_TILES || tiles_y > SGX544_MACROTILE_TILES)
+             ? SGX544_TA_CORES
+             : 1;
+}
+
+uint32_t
+sgx544_region_core_stride(unsigned cores)
+{
+   static_assert(SGX544_RGN_CORE_STRIDE_BYTES % SGX544_RGN_CORE_ALIGN == 0, "aligned");
+   static_assert(SGX544_RGN_CORE_STRIDE_BYTES <= SGX544_RGN_CORE_STRIDE_MAX, "in range");
+   return cores > 1 ? SGX544_RGN_CORE_STRIDE_BYTES : 0;
+}
+
 void
 sgx544_stream(uint32_t isp_va, uint32_t request_base, uint32_t out[SGX544_STREAM_WORDS])
 {
@@ -782,6 +798,8 @@ sgx544_frame_3d(struct sgx544_frame *f)
       for (unsigned i = 0; i < SGX544_RGN_ENTRIES; i++)
          f->rgn[SGX544_RGN_ENTRY_WORDS * i] &=
             ~(SGX544_RGN_W0_FIRST_FLAG | SGX544_RGN_W0_B28_FLAG | SGX544_RGN_W0_B31_FLAG);
+   /* every core's array starts as these words (the blit's rcs=) */
+   f->region_cores = sgx544_region_cores(tx, ty, f->n_kicks);
    f->job = (struct sgxws_sgx544_job){
       .bg_block = f->va.bg_block,
       .pds_secondary = f->va.pds_secondary,
@@ -789,6 +807,7 @@ sgx544_frame_3d(struct sgx544_frame *f)
       .pixel_event = f->va.pds_event,
       .pixel_event_rows = SGX544_PE_ROWS,
       .region_headers = f->va.region_headers,
+      .region_core_stride = sgx544_region_core_stride(f->region_cores),
       .last_tile_x = tx - 1,
       .last_tile_y = ty - 1,
       .bg_depth = 1.0f,

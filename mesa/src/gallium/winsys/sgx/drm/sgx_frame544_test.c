@@ -704,12 +704,104 @@ test_ta(void)
    check("TA stage: 4 draws refused", sgx544_frame_ta(&f) < 0, 1);
 }
 
+/* ---- target sizes: 64, 128 (one macrotile), 256 (four) ---- */
+
+/* What follows the target in each, by the blit's runs at px=64/128/256
+ * (sgx544-a31.md rounds 15, 25 and 27): the tiles a side; the region arrays
+ * (rcs= at 256, two cores); the last entry with a stream (entry order
+ * macrotile by macrotile); the end-of-tile r2 (pitch / 2 - 1). */
+struct t_size {
+   unsigned px, tiles, cores, last_entry;
+   uint32_t stride, r2;
+};
+static const struct t_size t_sizes[] = {
+   {64, 2, 1, 5, 0, 0x1f},
+   {128, 4, 1, 15, 0, 0x3f},
+   {256, 8, 2, 63, 0x300, 0x7f},
+};
+#define T_EOT_R2_WORD   6u  /* limm r2's low word in the end-of-tile task */
+#define T_EOT_R5_WORD   12u /* limm r5's */
+#define T_LIMM_REG_SHIFT 21 /* a limm's register in its low word */
+#define T_LIMM_IMM_MASK 0x1fffffu
+#define T_RGN_LAST_MARKS 0x90000000u /* b31 | b28 */
+
+static void
+test_sizes(void)
+{
+   for (unsigned z = 0; z < ARRAY_LEN(t_sizes); z++) {
+      const struct t_size *t = &t_sizes[z];
+      char what[96];
+      uint32_t w[SGX544_TA_BLOCK_WORDS], obj_pds[SGX544_OBJ_PDS_WORDS] = {0};
+      struct sgx544_frame f = {
+         .width = t->px, .height = t->px, .clear_argb = T_COLOUR, .code = t_code,
+         .vcode = t_vcode,
+         .va = {
+            .bg_block = T_BG_BLOCK, .region_headers = T_BLOCK, .streams = T_STREAMS,
+            .object = T_OBJECT, .pds_secondary = T_PDS_SEC, .pds_primary = T_PDS_PRI,
+            .pds_event = T_PDS_EVENT, .use_nop = T_USE_NOP, .use_pixel = T_USE_PIXEL,
+            .use_eot = T_USE_EOT, .use_eor = T_USE_EOR, .target = T_TARGET,
+            .pds_ta_terminate = T_TA_P, .pds_ta_update = T_TA_P + 0x40,
+            .pds_ta_empty = T_TA_P + 0x80, .use_ta_terminate = T_TA_USE,
+            .use_ta_empty = T_TA_USE + 0x200,
+         },
+         .n_draws = 1,
+      };
+      f.draws[0] = (struct sgx544_ta_draw){
+         .streams = {{.va = T_TA_VB, .stride = 16, .dwords = 4, .reg = 0}},
+         .n_streams = 1, .idx_va = T_TA_IB, .n_idx = 3,
+         .use_vertex = T_TA_USE + 0x400, .use_state = T_TA_USE + 0x600,
+         .pds_state = T_TA_SP, .pds_vertex = T_TA_VP, .stream = T_TA_STREAM,
+      };
+
+#define AT(fmt) (snprintf(what, sizeof(what), "%u: " fmt, t->px), what)
+      check(AT("TA stage"), sgx544_frame_ta(&f), 0);
+      check(AT("the terminate's region bound (pa1)"),
+            f.ta_terminate[SGX544_PDS_ROW_WORDS * SGX544_TA_WK_DOUTA1_ROW],
+            (t->tiles - 1) << 16 | (t->tiles - 1));
+      check(AT("the 3D stage"), sgx544_frame_3d(&f), 0);
+      check(AT("region arrays"), f.region_cores, t->cores);
+      check(AT("region_headers_core_stride"), f.job.region_core_stride, t->stride);
+      check(AT("job last tile x"), f.job.last_tile_x, t->tiles - 1);
+      check(AT("job last tile y"), f.job.last_tile_y, t->tiles - 1);
+      check(AT("job size"), f.job.width == t->px && f.job.height == t->px, 1);
+      check(AT("end-of-tile r2 (pitch / 2 - 1)"), f.eot[T_EOT_R2_WORD],
+            t->r2 | 2u << T_LIMM_REG_SHIFT);
+      check(AT("end-of-tile r5 (extents)"), f.eot[T_EOT_R5_WORD],
+            (((t->px - 1) | (t->px - 1) << 12) & T_LIMM_IMM_MASK) | 5u << T_LIMM_REG_SHIFT);
+
+      /* the 3D alone: one array, the marks set on the last tile's entry */
+      f.n_kicks = 0;
+      check(AT("3D-only: the 3D stage"), sgx544_frame_3d(&f), 0);
+      check(AT("3D-only: one array"), f.region_cores, 1);
+      check(AT("3D-only: stride 0"), f.job.region_core_stride, 0);
+      check(AT("3D-only: last mark"),
+            f.rgn[SGX544_RGN_ENTRY_WORDS * t->last_entry] & T_RGN_LAST_MARKS, T_RGN_LAST_MARKS);
+      unsigned streams = 0;
+      for (unsigned i = 0; i < SGX544_RGN_ENTRIES; i++)
+         streams += !(f.rgn[SGX544_RGN_ENTRY_WORDS * i] & SGX544_RGN_W0_OUTSIDE_FLAG);
+      check(AT("3D-only: entries with a stream"), streams, t->tiles * t->tiles);
+
+      /* the TA block's clip: the last tile column and row */
+      sgx544_ta_block(obj_pds, t->tiles, t->tiles, w);
+      check(AT("TA block clip x"), w[SGX544_TA_BLOCK_CLIP_X_WORD],
+            SGX544_TA_BLOCK_CLIP_ON_FLAG | (t->tiles - 1));
+      check(AT("TA block clip y"), w[SGX544_TA_BLOCK_CLIP_Y_WORD], t->tiles - 1);
+#undef AT
+   }
+   /* past the region array's 8 x 8 tiles: refused */
+   struct sgx544_frame big = {.width = 288, .height = 64};
+   check("288 wide: refused", sgx544_frame_3d(&big) < 0, 1);
+   check("two cores within the stride's limit",
+         SGX544_TA_CORES * SGX544_RGN_CORE_STRIDE_BYTES <= SGX544_RGN_CORE_STRIDE_MAX, 1);
+}
+
 int
 main(void)
 {
    test_words();
    test_frame();
    test_ta();
+   test_sizes();
    if (failures)
       printf("%d failed\n", failures);
    else

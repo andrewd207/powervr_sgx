@@ -449,9 +449,17 @@
  * reads 16-bit indices (the SGX545's index_32bit; inferred). Word 2: the
  * batch, (vertices - 1) << 28. Word 3: the largest index. Word 4: vertices
  * per vertex task - 1, then the vertex PDS program's address in 16-byte
- * units. Word 5: the vertex program's data rows (16 bytes each), its input
- * dwords per vertex, b22-23, and the output field.
+ * units. Word 5: the vertex program's data rows (16 bytes each), the
+ * vertex task's register window (the IN field: its size in registers,
+ * which is the attribute dwords per vertex plus the program's temporaries,
+ * not the input count alone; with too small a window the temporaries are
+ * lost or alias the attributes; sgx544-a31.md round 30), b22-23, and the
+ * output field.
  */
+/* The window above this is untested: refused. The pixel task's window of 32
+ * is known to time out. */
+#define SGX544_VDM_DRAW_WINDOW_REGS_MAX    28u
+
 #define SGX544_VDM_DRAW_WORDS              6u
 #define SGX544_VDM_DRAW_W0_RAW_TRIANGLES   0x81c00000u
 #define SGX544_VDM_DRAW_W0_COUNT_MASK      GENMASK(21, 0)

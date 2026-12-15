@@ -750,6 +750,18 @@ test_ta(void)
    check("region array: no first mark", f.rgn[0], gold_rgn[0] & ~0x04000000u);
    check("region array: no last mark", f.rgn[15], gold_rgn[15] & ~0x90000000u);
 
+   /* the vertex task's window: 4 attribute dwords alone (above, word 7 is
+    * 0x05800202), then with 8 temporaries (IN = 12) */
+   d->vs_temps = 8;
+   check("TA stage, 8 vertex temps", sgx544_frame_ta(&f), 0);
+   check("TA stream word 7, 4 attributes + 8 temps (IN = 12)", d->vdm[7], 0x05800602);
+   d->vs_temps = SGX544_VDM_DRAW_WINDOW_REGS_MAX - 4;
+   check("TA stage, window at the limit", sgx544_frame_ta(&f), 0);
+   d->vs_temps = SGX544_VDM_DRAW_WINDOW_REGS_MAX - 4 + 1;
+   check("TA stage, window over the limit refused", sgx544_frame_ta(&f) < 0, 1);
+   d->vs_temps = 0;
+
+
    f.n_draws = SGX544_TA_DRAWS_MAX + 1;
    check("TA stage: 4 draws refused", sgx544_frame_ta(&f) < 0, 1);
 }

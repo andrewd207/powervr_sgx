@@ -778,6 +778,14 @@ sgx544_frame_ta(struct sgx544_frame *f)
          return -E2BIG;
       for (unsigned k = 0; k < d->n_streams; k++)
          in += d->streams[k].dwords;
+      /* the window holds the attributes and the program's temporaries */
+      in += d->vs_temps;
+      if (in > SGX544_VDM_DRAW_WINDOW_REGS_MAX) {
+         mesa_loge("sgx: SGX544: the vertex task window is %u registers (%u attribute dwords + "
+                   "%u temporaries); more than %u is untested: draw refused",
+                   in, in - d->vs_temps, d->vs_temps, SGX544_VDM_DRAW_WINDOW_REGS_MAX);
+         return -E2BIG;
+      }
 
       /* the state update (the block's size in 4-dword units), the draw */
       sgx544_vdm_state(SGX544_VDM_TYPE_VAL_STATE, d->pds_state,

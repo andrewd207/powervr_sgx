@@ -45,7 +45,7 @@
  * draws three overlapping triangles at different depths (see DEPTH_*).
  *
  *   sgx_tri544 [size=N|WxH] [full] [arrays] [strip] [fan] [far=N] [z=<f>] [w=<f>]
- *              [w1] [uniform] [colour|mediump|vec2|two|two4|lit] [draw4|draw8]
+ *              [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|lit] [draw4|draw8]
  *              [cull=back|front|none [cw]] [depth=less|lequal [dmask=0] [cdepth=<f>]]
  *
  * Prints the pixels that differ from the clear colour, the ones of the
@@ -444,7 +444,7 @@ int
 main(int argc, char **argv)
 {
    int arrays = 0, w1 = 0, full = 0, shown = 0, uniform = 0;
-   int strip = 0, fan = 0;
+   int strip = 0, fan = 0, clear_only = 0;
    int draw4 = 0; /* "draw4": the triangle three times, then a fourth draw covering the target */
    int draw8 = 0, whole = 0; /* whole: the expected pixels are the whole target */
    unsigned d8_cw = 0, d8_ch = 0, d8_legs = 0, d8_n = DRAW8_DRAWS;
@@ -511,6 +511,8 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "two"))
          vary = vary_two, n_vary = 2, mode = VARY_TWO, vs_vary = vs_two_src,
          fs_vary = fs_two_src;
+      else if (!strcmp(argv[i], "clear"))
+         clear_only = 1;
       else if (!strcmp(argv[i], "lit"))
          vary = lit_attr, n_vary = 2, mode = VARY_COLOUR, vs_vary = vs_lit_src,
          fs_vary = fs_med_src, lit = full = 1;
@@ -563,7 +565,7 @@ main(int argc, char **argv)
       far = (size < height ? size : height) - FAR_INSET_PX;
    if (!far || size > SIZE_PX_MAX || height > SIZE_PX_MAX) {
       fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full] [arrays] [strip] [fan] [far=N] "
-                      "[z=<f>] [w=<f>] [w1] [uniform] [colour|mediump|vec2|two|two4] "
+                      "[z=<f>] [w=<f>] [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|lit] "
                       "[draw4|draw8] [cull=back|front|none [cw]]\n"
                       "  [depth=less|lequal [dmask=0] [cdepth=<f>]]\n");
       return 2;
@@ -793,6 +795,19 @@ main(int argc, char **argv)
              "wrong; pixels right per draw: %u %u %u; glGetError %#x\n",
              size, height, dfunc == GL_LESS ? "less" : "lequal", dmask, cdepth, dlegs, bad,
              got[0], got[1], got[2], glGetError());
+      return bad ? 1 : 0;
+   }
+   if (clear_only) {
+      /* "clear": the clear alone, a frame with no draw; every pixel the
+       * clear's blue */
+      unsigned bad = 0;
+
+      glReadPixels(0, 0, size, height, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      for (unsigned i = 0; i < size * height; i++)
+         bad += px[4 * i] != 0 || px[4 * i + 1] != 0 || px[4 * i + 2] != 255 ||
+                px[4 * i + 3] != 255;
+      printf("sgx_tri544 (%ux%u, clear only): %u of %u pixels not the clear; glGetError %#x\n",
+             size, height, bad, size * height, glGetError());
       return bad ? 1 : 0;
    }
    if (quad)

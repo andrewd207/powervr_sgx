@@ -934,6 +934,19 @@ test_ta(void)
       check("short block's state task: words", n, 2 * (1 + SGX544_TA_SHORT_BLOCK_WORDS + 1));
    }
 
+   /* no draw, the TA pass kept: the terminate frame alone, both kicks at it */
+   f.n_draws = 0;
+   f.ta_pass = true;
+   check("TA stage, no draw", sgx544_frame_ta(&f), 0);
+   check("no draw: stream words", f.n_vdm, SGX544_TA_TERM_FRAME_WORDS + 1);
+   compare("no draw: the terminate frame", f.vdm, f.n_vdm, gold_ta_stream + SGX544_TA_DRAW_HEAD_WORDS,
+           SGX544_TA_TERM_FRAME_WORDS + 1,
+           (const uint64_t[1]){skip_ta_stream[0] >> SGX544_TA_DRAW_HEAD_WORDS});
+   check("no draw: kicks", f.n_kicks, 2);
+   check("no draw: draw kick", f.kicks[0], T_TA_STREAM);
+   check("no draw: closing kick", f.kicks[1], T_TA_STREAM);
+   f.ta_pass = false;
+   f.n_draws = 1;
    f.n_draws = SGX544_TA_DRAWS_MAX + 1;
    check("TA stage: past the draws refused", sgx544_frame_ta(&f) < 0, 1);
 }

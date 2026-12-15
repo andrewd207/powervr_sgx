@@ -865,7 +865,7 @@ sgx544_frame_ta(struct sgx544_frame *f)
    uint32_t term_w0, bound;
 
    f->n_kicks = 0;
-   if (!f->n_draws)
+   if (!f->n_draws && !f->ta_pass)
       return 0;
    if (f->n_draws > SGX544_TA_DRAWS_MAX)
       return -E2BIG;

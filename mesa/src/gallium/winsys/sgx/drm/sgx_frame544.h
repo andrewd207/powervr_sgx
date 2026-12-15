@@ -315,6 +315,8 @@ struct sgx544_frame {
    struct sgx544_code_heap vcode;
    struct sgx544_ta_draw draws[SGX544_TA_DRAWS_MAX];
    unsigned n_draws;
+   /* run the TA pass (the terminate frame alone) with no draws too */
+   bool ta_pass;
 
    /* what the stages write, for the caller to put at va */
    uint32_t bg[SGX544_BG_WORDS];

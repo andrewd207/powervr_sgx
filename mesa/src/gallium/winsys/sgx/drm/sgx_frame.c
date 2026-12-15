@@ -1992,7 +1992,9 @@ sgxws_clear(struct sgxws_ctx *c, const float rgba[4], float depth,
       return 0;
    }
    if (c->dev->core->usse == SGX_USSE2)
-      return wmask & 0xf ? sgxws_544_clear(c, argb, wmask & 0xf) : 0;
+      return (wmask & 0xf) || write_depth
+                ? sgxws_544_clear(c, argb, wmask & 0xf, write_depth, depth)
+                : 0;
    if ((e = make_room(c, 3 * 16)))
       return e;
    apply_clip(c, &all);

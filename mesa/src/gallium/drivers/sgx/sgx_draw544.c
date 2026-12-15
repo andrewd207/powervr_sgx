@@ -118,6 +118,7 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
 
    simple_mtx_lock(&screen->lock);
    if (sgx_draw_begin_frame(ctx)) {
+      struct sgxws_state st;
       struct sgxws_draw d = {
          .prim = SGXWS_TRIANGLES,
          .count = n_verts,
@@ -126,8 +127,11 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
          .n_indices = indices ? dr->count : 0,
          .vs = &vs->prog,
          .fs = &fs->prog,
+         /* the depth state (sgx_frame544_rec.c) */
+         .state = &st,
       };
 
+      sgx_draw_build_state(ctx, &st);
       if (sgxws_draw(ctx->hw, &d))
          SGX_DBG(DRAW, "SGX544: the draw wasn't recorded\n");
    }

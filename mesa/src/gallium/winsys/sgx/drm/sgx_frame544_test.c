@@ -1027,11 +1027,39 @@ test_sizes(void)
    check("past the largest target: refused", sgx544_frame_3d(&big) < 0, 1);
 }
 
+/* the ISP A word's depth fields (round 34's words) and a depth clear: the
+ * render's background depth (round 35) */
+static void
+test_depth(void)
+{
+   struct sgx544_frame f = {
+      .width = T_SIZE_PX, .height = T_SIZE_PX, .clear_argb = T_COLOUR, .code = t_code,
+      .va = {
+         .bg_block = T_BG_BLOCK, .region_headers = T_BLOCK, .streams = T_STREAMS,
+         .object = T_OBJECT, .pds_secondary = T_PDS_SEC, .pds_primary = T_PDS_PRI,
+         .pds_event = T_PDS_EVENT, .use_nop = T_USE_NOP, .use_pixel = T_USE_PIXEL,
+         .use_eot = T_USE_EOT, .use_eor = T_USE_EOR, .target = T_TARGET,
+      },
+      .clear_depth = 0.5f,
+   };
+
+   check("ISPA: no depth test", sgx544_ispa(SGX544_ISPA_DCMP_VAL_ALWAYS, false), 0x01d00200);
+   check("ISPA: LESS, write", sgx544_ispa(SGX544_ISPA_DCMP_VAL_LESS, true), 0x00400200);
+   check("ISPA: LEQUAL, no write", sgx544_ispa(SGX544_ISPA_DCMP_VAL_LEQUAL, false), 0x00d00200);
+   check("ISPA: always, write", sgx544_ispa(SGX544_ISPA_DCMP_VAL_ALWAYS, true), 0x01c00200);
+   check("3D stage", sgx544_frame_3d(&f), 0);
+   check("no depth clear: background depth 1.0", f.job.bg_depth == 1.0f, 1);
+   f.clear_depth_write = true;
+   check("3D stage, depth clear", sgx544_frame_3d(&f), 0);
+   check("depth clear: background depth 0.5", f.job.bg_depth == 0.5f, 1);
+}
+
 int
 main(void)
 {
    test_words();
    test_iterated();
+   test_depth();
    test_frame();
    test_ta();
    test_sizes();

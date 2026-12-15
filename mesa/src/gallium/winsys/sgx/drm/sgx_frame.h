@@ -382,7 +382,8 @@ uint32_t *sgxws_frame_ptr(struct sgxws_ctx *c, enum sgxws_frame_mem m, uint32_t 
 int sgxws_544_init(struct sgxws_ctx *c);
 void sgxws_544_fini(struct sgxws_ctx *c);
 void sgxws_544_begin(struct sgxws_ctx *c);
-int sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask);
+int sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask, bool write_depth,
+                    float depth);
 int sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d);
 int sgxws_544_build(struct sgxws_ctx *c);
 

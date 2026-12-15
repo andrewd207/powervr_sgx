@@ -2710,8 +2710,14 @@ def render_3d_kick(a):
     a.i(f"limm r5, #{HANDSHAKE_3D_RUN}")
     a.i(f"str #{CR_3D_HANDSHAKE // 4}, r5")
     a.wait(CR_INV_DONE, HANDSHAKE_DONE_3D, CR_EVENT_HOST_CLEAR_0x140)
-    a.i(f"ldr r5, #{CR_REGION_HEADERS // 4}")       # 0x050c = 0x0408
+    # 0x050c = the command's per-frame buffer, or 0x0408 when it names none
+    a.i(f"ld.a.d r5, r9, #{XFER_FRAME_3D_WORD} [moe]")
     a.i("wdf")
+    a.i("test.and.ne p0, r5, r5")
+    a.i("(p0) ba k3d_frame")
+    a.i(f"ldr r5, #{CR_REGION_HEADERS // 4}")
+    a.i("wdf")
+    a.label("k3d_frame")
     a.i(f"str #{CR_REGION_ARRAY // 4}, r5")
     a.i(f"limm r5, #{0x1010 | BANK0_EDM:#x}")
     a.i(f"str #{0xc78 // 4}, r5")                    # BIF_BANK0: TA/3D -> list 1
@@ -2732,6 +2738,28 @@ def render_3d_done(a):
     a.i("and r4, r2, r3")
     a.i("test.and.eq p0, r4, r4")                   # an end-of-tile alone: not the end
     a.i("(p0) ba xr_wait")
+    # every core's ISP idle: their CLKGATESTATUS ORed, b0 clear (bounded)
+    a.i("limm r6, #0")
+    a.label("xr_isp_loop")
+    a.i(f"ldr r5, #{CR_CORE_CLKGATESTATUS[0] // 4}")
+    a.i(f"ldr r7, #{CR_CORE_CLKGATESTATUS[1] // 4}")
+    a.i("wdf")
+    a.i("or r5, r5, r7")
+    a.i(f"limm r7, #{CLKGATESTATUS_ISP}")
+    a.i("and r5, r5, r7")
+    a.i("test.and.eq p0, r5, r5")
+    a.i("(p0) ba xr_isp_idle")
+    a.i("imae r6, r6, #1, #1 [t2=u32]")
+    a.i(f"limm r7, #{ISP_IDLE_BOUND}")
+    a.i("test.xor.ne p0, r6, r7")
+    a.i("(p0) ba xr_isp_loop")
+    a.label("xr_isp_idle")
+    # for the log: the poll's count << 16 | 0x063c as b18 found it
+    a.i(f"ldr r5, #{CR_DPM_063C // 4}")
+    a.i("wdf")
+    a.i(f"shl r7, r6, #{XR_END_LOG_COUNT_SHIFT}")
+    a.i("or r7, r7, r5")
+    a.st_sa(SA_SELF, SC_XR_END_LOG, 7)
     if XR_FREE_AFTER_END:
         a.i(f"limm r1, #{XR_WAIT_FREE}")            # b18 in: now a b0 after it
         a.i(f"limm r3, #{XR_KEEP_ALL:#x}")
@@ -2770,9 +2798,15 @@ def render_3d_done(a):
     a.i("wdf")
     a.i("test.and.eq p0, r5, r5")
     a.i("(p0) ba xr_committed")
+    a.i(f"ldr r7, #{CR_MASTER_EVENT_PDS_ENABLE // 4}")   # b0 masked during the commit
+    a.i("wdf")
+    a.i(f"limm r5, #{~MASTER_EVENT_PDS_ENABLE_B0 & 0xffffffff:#x}")
+    a.i("and r5, r7, r5")
+    a.i(f"str #{CR_MASTER_EVENT_PDS_ENABLE // 4}, r5")
     a.i(f"limm r5, #{DPM_COMMIT_RUN}")
     a.i(f"str #{CR_DPM_COMMIT // 4}, r5")
     a.wait(CR_EVENT_STATUS, EV_DPM_3D_FREE, CR_EVENT_HOST_CLEAR)
+    a.i(f"str #{CR_MASTER_EVENT_PDS_ENABLE // 4}, r7")   # and back
     a.i("limm r5, #0")
     a.i(f"str #{CR_DPM_063C // 4}, r5")
     a.label("xr_committed")

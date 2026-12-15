@@ -599,8 +599,9 @@ where the proven runs had them in the blit's page (`kick_set` b5).
 master's scene buffer (0x4804, 0x100 bytes, one), and per core its DPM store area (0x0634,
 0x80) and its control store/load area (0x0230/0x0234, 0x100), apart from the tail pointers
 (the bring-up put them in the tail page and moved the tails out with `kick_set` b5). Region
-headers come per core from the client at `region_headers_core_stride`. One core is
-implemented: the plan carries `ncores` = 1 and core 0's array; stage 8 adds core 1's bank.
+headers come per core from the client at `region_headers_core_stride`. A stride of 0 is one
+array, with the TA on core 0 alone; a stride gives every core its own array and runs the TA
+on both (stage 8, round 27).
 
 **What does not change.** Transfers with ext 6 and ext 7 run as before (`ta_pass()` and its
 bring-up parameters): the blit uses them. The render job still runs as a transfer inside
@@ -622,9 +623,31 @@ binned stream is untested.
 
 ### Stage 8 (T): the second core
 
-- Enable both cores; find how the master splits TA and 3D work (per-core `CLKGATESTATUS`
-  shows which core ran), and what the microkernel must do in the master (SLC, master DPM and
-  VDM).
+**Status (C 2026-12-15, round 27): a render job with per-core region arrays runs on both
+cores and completes at 256 x 256** (the triangle across all four macrotiles, 29161 pixels, 43
+tiles). What the two-core path has, all in the default build:
+- **uAPI:** `region_headers_core_stride` taken (a multiple of 16, at least one array, at most
+  0x40000); every core's array must be mapped. 0 keeps one array and the TA on core 0.
+- **TA (`pvrsgx_ta.c`):** `MASTER_CORE` left at both cores. Each core's 0x021c (its array),
+  0x0220 (its own tail pointers, the tail object grown per core), 0x0230/0x0234 (its control
+  area) and 0x0634 (its DPM area) go in its bank, after the bank-0 write. A bank-0 write does
+  not reach core 1's 0x0634 (run p3: a TA fault at 0xb0 until it was written per core).
+- **3D (`pvrsgx_transfer.c`):** 0x0408 core 0's array, master 0x4510 core 1's, master 0x451c
+  the stride (unbanked 0x051c reads it back), each core's 0x050c a per-frame buffer after the
+  tails, which the command's `frame_3d` word (+0xb4) gives the microkernel's render form for
+  its 0x050c write.
+- **Init (`pvrsgx_fw.c`):** the event program through bank 0 first, so core 1 has it; master
+  0x4a58 = 0x0804300f.
+- **Microkernel:** the render form's b18 handler waits for every core's ISP to go idle
+  (0x8008 | 0xc008, b0); the end commit masks master 0x4a58 b0.
+
+Open:
+- The full DPM set (`RDPM` 3: 0x063c = 2 committed, 0x0658 = 1) draws every tile and raises
+  b18, but no b0 ever comes, so the render doesn't complete. A commit at b18 (0x06a4 = 1)
+  doesn't raise one either.
+- The blit's per-core arrays start as copies of core 0's. What the hardware's arrays hold
+  before the TA hasn't been compared.
+- Mesa still sends one array.
 - **Milestone:** stage 7's frames on two cores, both cores' clocks active, frame time
   measurably lower than on one. If MP stays blocked, ship MP1: it is a working GPU.
 

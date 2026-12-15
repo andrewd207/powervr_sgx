@@ -35,8 +35,15 @@ struct pvrsgx_transfer_ctx {
 #define PVRSGX_SGX544_MAX_TA_KICKS	4
 /* The cores a scene's per-core arrays are laid out for; the TA runs on @ncores of them. */
 #define PVRSGX_SGX544_MAX_CORES		2
-/* One core runs the TA until stage 8. */
+/*
+ * A scene with one region array (a core stride of 0): the TA runs on core 0
+ * alone. With a stride, every core runs it and marks its own array.
+ */
 #define PVRSGX_SGX544_TA_CORES		1
+/* A region-array entry: 12 bytes per 32-pixel tile. */
+#define PVRSGX_SGX544_REGION_ENTRY_BYTES	12
+/* Each core's array starts on this boundary, as the region headers' address does. */
+#define PVRSGX_SGX544_REGION_CORE_ALIGN		16
 /*
  * 0x0218 as a kick writes it: b24 on every kick (the register reads it back
  * so), b22 on the closing kick alone. A draw kick is 0x01000000, a closing one
@@ -116,8 +123,9 @@ struct pvrsgx_sgx544_ta_ops {
 /*
  * The scene's plan from its kicks' streams (@vdm, @nkicks of them, the last
  * the closing kick), the region headers' address and per-core stride, and
- * the target's tiles. -EINVAL for no kick or too many, -EOPNOTSUPP for a
- * second core's arrays.
+ * the target's tiles. A stride of 0 is one array, on core 0; otherwise each of
+ * PVRSGX_SGX544_MAX_CORES cores has its own, @core_stride bytes after the last.
+ * -EINVAL for no kick or too many, or a stride that is misaligned or overlaps.
  */
 int pvrsgx_sgx544_ta_plan(struct pvrsgx_sgx544_ta_scene *s, const u64 *vdm, u32 nkicks,
 			  u64 region_headers, u32 core_stride, u32 tiles_x, u32 tiles_y);

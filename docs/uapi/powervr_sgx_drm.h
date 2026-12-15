@@ -1132,8 +1132,8 @@ struct drm_powervr_sgx_ext_sgx544_render {
 
 	/**
 	 * @region_headers_core_stride: Bytes from one core's region headers to
-	 * the next core's, in the same buffer; 0 for one array, the only value
-	 * taken until the TA runs on two cores.
+	 * the next core's, in the same buffer, a multiple of 16 no smaller than
+	 * one array; 0 for one array, the TA on one core.
 	 */
 	__u32 region_headers_core_stride;
 

@@ -294,6 +294,10 @@ XR_KEEP_ALL = 0xffffffff      # a keep mask that clears no half
 # per macrotile (round 26).
 SC_XR_FREE_ACKS = 0x2c
 SC_XR_FREE_AFTER_END = 0x2d
+# The control block's +0xf0, free: 0x063c as the render form's b18 handler read
+# it, after the ISP poll's count in the high half (round 27).
+SC_XR_END_LOG = 0x3c
+XR_END_LOG_COUNT_SHIFT = 16
 # UK_XR_FREE_AFTER_END=1: the render form completes only on a b0 that comes
 # after b18 (b18 re-arms the wait for b0), not on both halves in either order.
 XR_FREE_AFTER_END = os.environ.get("UK_XR_FREE_AFTER_END") == "1"
@@ -302,10 +306,24 @@ EV_DPM_3D_FREE = 0x1         # EVENT_STATUS b0, the DPM's 3D memory freed
 CR_DPM_063C = 0x63c          # the render's DPM mode, committed through 0x06a4
 CR_DPM_COMMIT = 0x6a4        # 1: commit 0x063c; EVENT_STATUS b0 when done
 DPM_COMMIT_RUN = 1
+# The end of a render on two cores: each core's CLKGATESTATUS, ORed, until b0
+# (the ISP) is clear on every core (O, the hardware's end-of-render handler).
+CR_CORE_CLKGATESTATUS = (0x8008, 0xc008)
+CLKGATESTATUS_ISP = 0x1
+ISP_IDLE_BOUND = 4096        # polls before going on anyway, as pixel_done's
+# The master's event-program enable (the driver sets 0x0804300f at init). Its
+# b0 lets EVENT_STATUS b0 start the event program, so a commit that polls for
+# b0 itself clears it around the commit, as the hardware's microkernel does (O).
+CR_MASTER_EVENT_PDS_ENABLE = 0x4a58
+MASTER_EVENT_PDS_ENABLE_B0 = 0x1
 CR_DPM_0658 = 0x658          # 1 for a render, 0 for a copy
 DPM_0658_COPY = 0
 CR_3D_HANDSHAKE = 0x43c      # 1 after the render's invalidates
 HANDSHAKE_3D_RUN = 1
 HANDSHAKE_DONE_3D = 0x5      # 0x0138's bits for it, acknowledged in 0x0140
-CR_REGION_ARRAY = 0x50c      # set from 0x0408 before the start
+CR_REGION_ARRAY = 0x50c      # set before the start: the frame word's value, else 0x0408
+# The transfer command's +0xb4 (the driver's frame_3d): with per-core region
+# arrays, the per-frame buffer each core's 0x050c names (O, the hardware's
+# two-core render, round 27); 0 for one array, 0x050c = 0x0408 as before.
+XFER_FRAME_3D_WORD = 0xb4 // 4
 CR_REGION_HEADERS = 0x408

@@ -26,8 +26,16 @@ struct pvrsgx_ta_ctx {
 	u32 first, last;
 	/** @state: The DPM state page, 0x062c. */
 	struct pvrsgx_kobj *state;
-	/** @tail: The tail pointers, 0x0220. */
+	/**
+	 * @tail: The tail pointers, 0x0220: each TA core's @tail_core_bytes, in
+	 * core order, then on a scene with per-core arrays the 3D's per-frame
+	 * buffer at @frame_off.
+	 */
 	struct pvrsgx_kobj *tail;
+	/** @tail_core_bytes: One core's tail pointers. */
+	u32 tail_core_bytes;
+	/** @frame_off: The 3D's per-frame buffer (each core's 0x050c) in @tail, or 0 for none. */
+	u32 frame_off;
 	/**
 	 * @bg: A copy of the client's background block in the 3D-params heap, so
 	 * that the 3D's request base can be the PB's (sgx544_ta_bg_in_pb), or NULL.

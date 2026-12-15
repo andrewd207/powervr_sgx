@@ -850,7 +850,7 @@ static const struct pvrsgx_cmd_field sgx544_sgx544_render_fields[] = {
 		.size = 4,
 		.check = PVRSGX_CMD_CHECK_RANGE,
 		.min = 0,
-		.max = 0,
+		.max = 0x40000,
 	},
 	{
 		.name = "bg_block_addr",

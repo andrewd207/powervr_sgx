@@ -650,6 +650,16 @@ static uint32_t ta_vcol;
 #define RJ_CLOSE_OFF_DEFAULT		0x20u
 #define RJ_PDS_ROWS			3u	/* the background programs' rows, as the transfer's */
 static uint32_t ta_rj, ta_rj_set, ta_rj_close = RJ_CLOSE_OFF_DEFAULT;
+/*
+ * rcs=N (with rj=): per-core region arrays N bytes apart (region_headers_core_stride): the
+ * TA runs on both cores, each marking its own copy of the array, which starts as core 0's
+ * (sgx544-a31.md, "Twenty-seventh round"). Both copies sit below the block's +0x1000.
+ */
+#define RJ_CORES			2u
+#define RJ_REGION_BYTES			(64u * 12u)	/* the array's fixed 8 x 8 tiles */
+#define RJ_REGION_AREA			0x1000u
+#define RJ_CORE_STRIDE_ALIGN		16u
+static uint32_t ta_rj_core_stride;
 static uint32_t rtds;	/* the render job's RT dataset */
 /*
  * px=N (64, 128 or 256): the --ta render's target, N x N pixels, and its tiles (N / TA_TILE_PX
@@ -794,6 +804,9 @@ static int parse_ta(char *arg)
 			ta_rj_set = x;
 		else if (!strcmp(k, "rjclose"))
 			ta_rj_close = x;
+		else if (!strcmp(k, "rcs") && x >= RJ_REGION_BYTES && !(x % RJ_CORE_STRIDE_ALIGN) &&
+			 x * (RJ_CORES - 1) + RJ_REGION_BYTES <= RJ_REGION_AREA)
+			ta_rj_core_stride = x;
 		else if (!strcmp(k, "px") && x >= TA_TILE_PX && x <= TGT_PX_MAX && !(x % TA_TILE_PX))
 			tgt_px = x, ta_nx = ta_ny = x / TA_TILE_PX;
 		else if (!strcmp(k, "vx2") && x <= 1)
@@ -2339,8 +2352,15 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 			.base.name = DRM_POWERVR_SGX_EXT_SGX544_RENDER,
 			.bg_block_addr = t.bg_block_addr,
 			.region_headers_addr = ta_blk.va,
+			.region_headers_core_stride = ta_rj_core_stride,
 		};
 		struct drm_powervr_sgx_cmd_ta_kick k[RJ_KICKS_MAX];
+
+		/* rcs=: every other core's array a copy of core 0's, as written above */
+		for (uint32_t c = 1; ta_rj_core_stride && c < RJ_CORES; c++)
+			memcpy(ta_blk.cpu + c * ta_rj_core_stride, ta_blk.cpu, RJ_REGION_BYTES);
+		if (ta_rj_core_stride)
+			printf("--ta rj: per-core region arrays, 0x%x apart\n", ta_rj_core_stride);
 
 		rc.head.extensions = (uintptr_t)&re;
 		for (uint32_t i = 0; i < ta_rj; i++)

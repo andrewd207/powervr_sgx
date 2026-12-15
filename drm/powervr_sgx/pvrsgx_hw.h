@@ -164,6 +164,14 @@
 /* BIF, IPF, DPM, VDM, PTLA and the hard reset of cores 0-3. */
 #define SGX544_CR_MASTER_SOFT_RESET		0x4080
 #define   SGX544_CR_MASTER_SOFT_RESET_ALL_VAL	0x0000057f	/* b0-6, b8 and b10: not the SLC (b7) or MCI (b9) */
+/*
+ * The master's event-program enable: the master's events start the event
+ * program through the cores' 0x0a68 registers (sgx544-a31.md, the working
+ * banks; O, the hardware's init writes this value, and its microkernel only
+ * clears b0 around a DPM commit).
+ */
+#define SGX544_CR_MASTER_EVENT_PDS_ENABLE	0x4a58
+#define   SGX544_CR_MASTER_EVENT_PDS_ENABLE_RAW	0x0804300f
 #define SGX544_CR_MASTER_BIF_CTRL		0x4c00
 /*
  * The master's system-level cache (sgx544-a31.md, "The master's bank"). Ours

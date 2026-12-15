@@ -562,7 +562,16 @@ struct pvrsgx_fw_transfer_cmd {
 	/** @flags: PVRSGX_TRANSFER_*. */
 	u32 flags;
 	/* private: */
-	u32 pad_ac[33];
+	u32 pad_ac[2];
+	/* public: */
+	/**
+	 * @frame_3d: The SGX544 render form's per-frame buffer, which the
+	 * microkernel writes to 0x050c at the 3D's kick, or 0 for 0x050c = 0x0408
+	 * (one region array).
+	 */
+	u32 frame_3d;
+	/* private: */
+	u32 pad_b8[30];
 	/* public: */
 	/** @num_dst: Destination syncs, 1. */
 	u32 num_dst;
@@ -589,6 +598,7 @@ struct pvrsgx_fw_transfer_cmd {
 static_assert(offsetof(struct pvrsgx_fw_transfer_cmd, zls_ctl) == 0x44);
 static_assert(offsetof(struct pvrsgx_fw_transfer_cmd, zls_req_base) == 0x58);
 static_assert(offsetof(struct pvrsgx_fw_transfer_cmd, size) == 0xa4);
+static_assert(offsetof(struct pvrsgx_fw_transfer_cmd, frame_3d) == 0xb4);
 static_assert(offsetof(struct pvrsgx_fw_transfer_cmd, num_dst) == 0x130);
 static_assert(offsetof(struct pvrsgx_fw_transfer_cmd, unk_194_RAW) == 0x194);
 static_assert(sizeof(struct pvrsgx_fw_transfer_cmd) == 0x1c0);

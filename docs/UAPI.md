@@ -427,7 +427,7 @@ from the start of the struct. One column per core: an address must be below
 | | 0x24 | `height` | u32 | - | - | none |
 | `ext_sgx544_render` (40 B, id 8, sgx544) | 0x00 | head | |  |  |  |
 | | 0x10 | `flags` | u32 | - | - | mask `0x00000000` |
-| | 0x14 | `region_headers_core_stride` | u32 | - | - | 0..0 |
+| | 0x14 | `region_headers_core_stride` | u32 | - | - | 0..0x40000 |
 | | 0x18 | `bg_block_addr` | u64 | - | - | address, align 16, 0x200 mapped |
 | | 0x20 | `region_headers_addr` | u64 | - | - | address, align 16, 12 mapped |
 

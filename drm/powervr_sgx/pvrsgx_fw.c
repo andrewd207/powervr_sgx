@@ -1071,6 +1071,16 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 	sgx_wr_opt(sdev, cr->pds_exec_base, h->pds_pixel.base);
 	sgx_wr_opt(sdev, cr->cr_b30, SGX544_CR_0B30_INIT);	/* unnamed; its start value */
 	sgx_wr(sdev, SGX_CR_EVENT_KICKER, f->addr[PVRSGX_FW_KICKER]);
+	/*
+	 * An MP part: the event program for every core through bank 0, which
+	 * reaches each core's copy (the hardware's init does so; core 1's is
+	 * otherwise 0), then core 0's own below.
+	 */
+	if (ev && et) {
+		sgx_wr(sdev, cr->event_pds_base, event_pds_addr(sdev));
+		sgx_wr(sdev, cr->event_pds_data0, et->event_pds_data0);
+		sgx_wr(sdev, cr->event_pds_data1, et->event_pds_data1);
+	}
 	sgx_wr(sdev, ev + cr->event_pds_base, event_pds_addr(sdev));
 	if (pvrsgx_edm_init && pvrsgx_core_single_context(sdev->family)) {
 		/* §9 event-control words for the EDM launch (edm-path.md §2). */
@@ -1093,6 +1103,8 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 	sgx_wr(sdev, ev + cr->event_pds_enable,
 	       et ? et->event_pds_enable :
 	       probe_530(sdev, probe_a58) ? probe_a58 : cr->event_pds_enable_all);
+	if (fam->core == PVRSGX_CORE_SGX544)
+		sgx_wr(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE, SGX544_CR_MASTER_EVENT_PDS_ENABLE_RAW);
 	return 0;
 }
 
@@ -1101,7 +1113,9 @@ static void deinit_script(struct pvrsgx_device *sdev)
 	const struct pvrsgx_core_regs *cr = sdev->cr;
 	u32 ev = pvrsgx_event_bank(sdev);
 
-	/* An MP part: core 0's event program and code base 15 copy first. */
+	/* An MP part: the master's enable, core 0's event program and code base 15 copy first. */
+	if (sdev->family->core == PVRSGX_CORE_SGX544)
+		sgx_wr(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE, 0);
 	if (ev) {
 		sgx_wr(sdev, ev + cr->event_pds_enable, 0);
 		sgx_wr(sdev, ev + cr->event_pds_base, 0);

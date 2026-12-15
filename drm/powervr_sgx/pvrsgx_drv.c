@@ -80,6 +80,12 @@ int pvrsgx_obj_array_put(const struct drm_powervr_sgx_obj_array *out, const void
 	return 0;
 }
 
+/*
+ * The SGX544's render job takes one TA kick: its TA pass runs one stream
+ * (SGX544_RENDER_MAX_KICKS, pvrsgx_transfer.c).
+ */
+#define PVRSGX_SGX544_MAX_TA_KICKS	1
+
 /* Copy a fixed-size query result: min of both sizes out, the kernel's size back. */
 static int query_put(void __user *ptr, u32 *size, const void *val, u32 len)
 {
@@ -117,7 +123,8 @@ static int pvrsgx_ioctl_dev_query(struct drm_device *drm, void *data, struct drm
 			.pb_min_pages = PVRSGX_PB_MIN_PAGES,
 			.pb_default_pages = pvrsgx_pb_default_pages(sdev),
 			.pb_max_pages = pvrsgx_heaps(sdev)->pb_max_pages,
-			.max_ta_kicks = PVRSGX_MAX_TA_KICKS,
+			.max_ta_kicks = sdev->family->core == PVRSGX_CORE_SGX544 ?
+					PVRSGX_SGX544_MAX_TA_KICKS : PVRSGX_MAX_TA_KICKS,
 			.va_bits = sdev->family->va_bits,
 			.caps = DRM_POWERVR_SGX_CAP_BACKWARD_BLITS |
 				(sdev->family->features & PVRSGX_FEATURE_DOUTU_OFFSET_BYTES ?

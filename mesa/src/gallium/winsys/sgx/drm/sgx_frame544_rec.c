@@ -416,7 +416,13 @@ sgxws_544_build(struct sgxws_ctx *c)
 
    /* the TA stage: each draw's object runs its fragment program through a
     * primary program of its own, under the background's secondary */
-   if (s->n_draws) {
+   /* every frame runs the TA pass, the terminate frame alone when there
+    * is no draw: a render with no TA pass (our region array and streams)
+    * times out from 512 x 512 (16 x 16 tiles) on, 64 x 64 is right, and
+    * a frame with the pass is right at 2048 x 1536 (sgx544-a31.md round
+    * 37) */
+   f->ta_pass = true;
+   if (f->ta_pass) {
       f->va.pds_ta_terminate = reserve(c, SGXWS_FRAME_PDS_VTX, SGX544_TA_WK_PDS_WORDS * 4,
                                        ALIGN_PDS);
       f->va.pds_ta_update = reserve(c, SGXWS_FRAME_PDS_VTX, SGX544_TA_WK_PDS_WORDS * 4,
@@ -427,7 +433,7 @@ sgxws_544_build(struct sgxws_ctx *c)
          return -ENOMEM;
    }
    f->n_draws = s->n_draws;
-   if (s->n_draws) {
+   if (f->ta_pass) {
       f->va.stream = reserve(c, SGXWS_FRAME_VDM, SGX544_TA_STREAM_WORDS(s->n_draws) * 4,
                              ALIGN_BLOCK);
       if (!f->va.stream)
@@ -524,7 +530,7 @@ sgxws_544_build(struct sgxws_ctx *c)
    put(c, SGXWS_FRAME_PDS_PIX, f->va.pds_secondary, f->secondary, SGX544_SECONDARY_WORDS);
    put(c, SGXWS_FRAME_PDS_PIX, f->va.pds_primary, f->primary, SGX544_PRIMARY_WORDS);
    put(c, SGXWS_FRAME_PDS_PIX, f->va.pds_event, f->pixel_event, SGX544_PE_WORDS);
-   if (f->n_draws) {
+   if (f->ta_pass) {
       put(c, SGXWS_FRAME_PDS_VTX, f->va.pds_ta_terminate, f->ta_terminate,
           SGX544_TA_WK_PDS_WORDS);
       put(c, SGXWS_FRAME_PDS_VTX, f->va.pds_ta_update, f->ta_update, SGX544_TA_WK_PDS_WORDS);
@@ -536,7 +542,7 @@ sgxws_544_build(struct sgxws_ctx *c)
       put(c, SGXWS_FRAME_PDS_VTX, d->pds_state, d->state_pds, SGX544_TA_DOUTU_PDS_WORDS);
       put(c, SGXWS_FRAME_PDS_VTX, d->pds_vertex, d->vertex_pds, d->n_vertex_pds);
    }
-   if (f->n_draws)
+   if (f->ta_pass)
       put(c, SGXWS_FRAME_VDM, f->va.stream, f->vdm, f->n_vdm);
    c->sgx544_job = f->job;
    return 0;

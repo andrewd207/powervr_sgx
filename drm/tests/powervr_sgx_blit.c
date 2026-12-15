@@ -634,6 +634,19 @@ static uint32_t ta_vfmt;
 #define TA_DRAW_VCOL_O_BLUE		6u
 #define TA_DRAW_VCOL_O_ALPHA		7u
 static uint32_t ta_vcol;
+/*
+ * rj=N (1 to RJ_KICKS_MAX): the TA render as a render job (JOB_TYPE_RENDER on a render
+ * context, an RT dataset of the target's size, DRM_POWERVR_SGX_EXT_SGX544_RENDER) instead of
+ * the transfer with ext 6 and 7: N - 1 draw kicks of the stream, then the closing kick from
+ * rjclose= (bytes into the stream, default RJ_CLOSE_OFF_DEFAULT, the terminate frame). rj=0
+ * with rjset=1: no kick, the 3D alone over the region headers. The kernel runs the scene;
+ * the bring-up module parameters stay unset (sgx544-a31.md, "Fourteenth round").
+ */
+#define RJ_KICKS_MAX			4u
+#define RJ_CLOSE_OFF_DEFAULT		0x20u
+#define RJ_PDS_ROWS			3u	/* the background programs' rows, as the transfer's */
+static uint32_t ta_rj, ta_rj_set, ta_rj_close = RJ_CLOSE_OFF_DEFAULT;
+static uint32_t rtds;	/* the render job's RT dataset */
 static const float ta_vcol_rg[3][2] = { { 1.0f, 0.0f }, { 0.0f, 1.0f }, { 0.0f, 0.0f } };
 /* hw1z=1: the region array's inside tiles start with word 1 (the stream pointer) 0, for the TA
  * to fill; the host streams are still written */
@@ -762,6 +775,12 @@ static int parse_ta(char *arg)
 			ta_vfmt = x;
 		else if (!strcmp(k, "vcol") && x <= 1)
 			ta_vcol = x;
+		else if (!strcmp(k, "rj") && x <= RJ_KICKS_MAX)
+			ta_rj = x, ta_rj_set = 1;
+		else if (!strcmp(k, "rjset") && x <= 1)
+			ta_rj_set = x;
+		else if (!strcmp(k, "rjclose"))
+			ta_rj_close = x;
 		else if (!strcmp(k, "vx2") && x <= 1)
 			ta_vx2 = x;
 		else if (!strcmp(k, "vbva"))
@@ -2282,6 +2301,42 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		t.head.extensions = (uintptr_t)&ht;
 	}
 
+	if (ta_3d && ta_rj_set) {	/* rj=: the same render as a render job */
+		struct drm_powervr_sgx_cmd_render rc = {
+			.head.size = sizeof(rc),
+			.pixel_event_pds_addr = t.pixel_event_pds_addr,
+			.pixel_event_pds_rows = t.pixel_event_pds_rows,
+			.bg_pds_secondary_addr = X.pds_secondary, .bg_pds_secondary_rows = RJ_PDS_ROWS,
+			.bg_pds_primary_addr = X.pds_primary, .bg_pds_primary_rows = RJ_PDS_ROWS,
+			.bg_depth_f32 = t.bg_depth_f32,
+		};
+		struct drm_powervr_sgx_ext_sgx544_render re = {
+			.base.name = DRM_POWERVR_SGX_EXT_SGX544_RENDER,
+			.bg_block_addr = t.bg_block_addr,
+			.region_headers_addr = ta_blk.va,
+		};
+		struct drm_powervr_sgx_cmd_ta_kick k[RJ_KICKS_MAX];
+
+		rc.head.extensions = (uintptr_t)&re;
+		for (uint32_t i = 0; i < ta_rj; i++)
+			k[i] = (struct drm_powervr_sgx_cmd_ta_kick){
+				.head.size = sizeof(k[i]),
+				.vdm_base = ta_vdm_va + (i == ta_rj - 1 ? ta_rj_close : 0),
+			};
+		j.type = DRM_POWERVR_SGX_JOB_TYPE_RENDER;
+		j.flags = 0;
+		j.cmd = (uintptr_t)&rc;
+		j.ta_kicks = (struct drm_powervr_sgx_obj_array)DRM_POWERVR_SGX_OBJ_ARRAY(ta_rj, k);
+		j.rt_dataset_handle = rtds;
+		printf("--ta rj: a render job of %u kick%s (the closing from +0x%x)\n", ta_rj,
+		       ta_rj == 1 ? "" : "s", ta_rj_close);
+		xioctl(DRM_IOCTL_SYNCOBJ_RESET, &r);
+		if ((e = xioctl(DRM_IOCTL_POWERVR_SGX_SUBMIT_JOBS, &a)))
+			die("SUBMIT_JOBS (render job)", e);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		w.timeout_nsec = now.tv_sec * NSEC_PER_SEC + now.tv_nsec + SYNC_WAIT_NS;
+		return xioctl(DRM_IOCTL_SYNCOBJ_WAIT, &w);
+	}
 	xioctl(DRM_IOCTL_SYNCOBJ_RESET, &r);
 	if ((e = xioctl(DRM_IOCTL_POWERVR_SGX_SUBMIT_JOBS, &a)))
 		die("SUBMIT_JOBS", e);
@@ -4002,11 +4057,22 @@ int main(int argc, char **argv)
 	if ((e = xioctl(DRM_IOCTL_POWERVR_SGX_CREATE_VM_CONTEXT, &cv)))
 		die("CREATE_VM_CONTEXT", e);
 	vm = cc.vm_context_handle = cv.handle;
+	if (ta_rj_set)	/* rj=: a render context, which on the SGX544 has a transfer's ring too */
+		cc.type = DRM_POWERVR_SGX_CTX_TYPE_RENDER;
 	if ((e = xioctl(DRM_IOCTL_POWERVR_SGX_CREATE_CONTEXT, &cc)) ||
 	    (e = xioctl(DRM_IOCTL_SYNCOBJ_CREATE, &sc)))
 		die("CREATE_CONTEXT", e);
 	ctx = cc.handle;
 	syncobj = sc.handle;
+	if (ta_rj_set) {	/* rj=: the render job's dataset, the target's size */
+		struct drm_powervr_sgx_ioctl_create_rt_dataset_args rd = {
+			.context_handle = ctx, .width = PROBE_TARGET_PX, .height = PROBE_TARGET_PX,
+		};
+
+		if ((e = xioctl(DRM_IOCTL_POWERVR_SGX_CREATE_RT_DATASET, &rd)))
+			die("CREATE_RT_DATASET", e);
+		rtds = rd.handle;
+	}
 	/* The SGX530's clear: `limm o0, #c [skipinv end]`, no phas (docs/log 2026-11-30) */
 	if (core_cfg.sgx530 && !clear_user) {
 		clear_shader[0] = clear_shader[2];

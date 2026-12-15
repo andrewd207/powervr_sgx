@@ -74,6 +74,7 @@ static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_ta, height) == 36);
 static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_render) == 40);
 static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_render) % 8 == 0);
 static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_render, flags) == 16);
+static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_render, region_headers_core_stride) == 20);
 static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_render, bg_block_addr) == 24);
 static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_render, region_headers_addr) == 32);
 
@@ -843,6 +844,15 @@ static const struct pvrsgx_cmd_field sgx544_sgx544_render_fields[] = {
 		.mask = 0x00000000,
 	},
 	{
+		.name = "region_headers_core_stride",
+		.offset = offsetof(struct pvrsgx_cmd_render_all,
+				   sgx544_render.region_headers_core_stride),
+		.size = 4,
+		.check = PVRSGX_CMD_CHECK_RANGE,
+		.min = 0,
+		.max = 0,
+	},
+	{
 		.name = "bg_block_addr",
 		.offset = offsetof(struct pvrsgx_cmd_render_all, sgx544_render.bg_block_addr),
 		.size = 8,
@@ -861,12 +871,6 @@ static const struct pvrsgx_cmd_field sgx544_sgx544_render_fields[] = {
 		.align = 16,
 		.extent = PVRSGX_CMD_EXTENT_BYTES,
 		.extent_bytes = 12,
-	},
-	{
-		.name = "_padding_14",
-		.offset = offsetof(struct pvrsgx_cmd_render_all, sgx544_render._padding_14),
-		.size = 4,
-		.check = PVRSGX_CMD_CHECK_ZERO,
 	},
 };
 

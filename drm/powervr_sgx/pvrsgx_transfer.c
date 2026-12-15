@@ -184,13 +184,93 @@ int pvrsgx_transfer_job_init(struct drm_file *file, struct pvrsgx_job *job,
 /*
  * The SGX544's render job (sgx544-a31-plan.md, stage 7, "The SGX544 render
  * job"): a render context, an RT dataset, the render command with
- * DRM_POWERVR_SGX_EXT_SGX544_RENDER and one TA kick or none. The core's only
- * proven render is the transfer with DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS
- * and DRM_POWERVR_SGX_EXT_SGX544_TA, so the render becomes that transfer: the
- * kernel's TA pass, then the 3D over the region headers.
+ * DRM_POWERVR_SGX_EXT_SGX544_RENDER, and a scene of TA kicks (draw kicks, then
+ * the closing kick) or none. The core's proven render is the transfer with
+ * DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS and DRM_POWERVR_SGX_EXT_SGX544_TA,
+ * so the render becomes that transfer: the kernel's TA scene, then the 3D over
+ * the region headers.
  */
 #define SGX544_RENDER_TILE_LOG2		5	/* 32-pixel tiles, as the TA's */
-#define SGX544_RENDER_MAX_KICKS		1	/* the TA pass takes one stream */
+
+static void ta_step(struct pvrsgx_sgx544_ta_scene *s, enum pvrsgx_sgx544_ta_step_op op, u32 k)
+{
+	s->step[s->nsteps].op = op;
+	s->step[s->nsteps].kick = k;
+	s->nsteps++;
+}
+
+int pvrsgx_sgx544_ta_plan(struct pvrsgx_sgx544_ta_scene *s, const u64 *vdm, u32 nkicks,
+			  u64 region_headers, u32 core_stride, u32 tiles_x, u32 tiles_y)
+{
+	memset(s, 0, sizeof(*s));
+	if (!nkicks || nkicks > PVRSGX_SGX544_MAX_TA_KICKS || !tiles_x || !tiles_y)
+		return -EINVAL;
+	/* The second core's arrays wait for its TA (stage 8). */
+	if (core_stride)
+		return -EOPNOTSUPP;
+
+	s->ncores = PVRSGX_SGX544_TA_CORES;
+	s->region_headers[0] = (u32)region_headers;
+	s->region_bound = FIELD_PREP(SGX544_TA_REGION_BOUND_X_MASK, tiles_x - 1) |
+			  FIELD_PREP(SGX544_TA_REGION_BOUND_Y_MASK, tiles_y - 1);
+	s->nkicks = nkicks;
+	for (u32 k = 0; k < nkicks; k++) {
+		s->kick[k].vdm = (u32)vdm[k];
+		s->kick[k].ta_flags = SGX544_TA_KICK_FLAGS_KICK_FLAG |
+				      (k == nkicks - 1 ? SGX544_TA_KICK_FLAGS_CLOSE_FLAG : 0);
+	}
+
+	/*
+	 * The hardware's order (sgx544-a31.md, "Eighth round" to "Tenth round"):
+	 * the tiling set, the first kick's clear, then each kick, a store after
+	 * a draw kick and a load before the next, then the hand-over.
+	 */
+	ta_step(s, PVRSGX_SGX544_TA_STEP_BEGIN, 0);
+	ta_step(s, PVRSGX_SGX544_TA_STEP_FIRST_CLEAR, 0);
+	for (u32 k = 0; k < nkicks; k++) {
+		if (k)
+			ta_step(s, PVRSGX_SGX544_TA_STEP_LOAD, k);
+		ta_step(s, PVRSGX_SGX544_TA_STEP_KICK, k);
+		if (k != nkicks - 1)
+			ta_step(s, PVRSGX_SGX544_TA_STEP_STORE, k);
+	}
+	ta_step(s, PVRSGX_SGX544_TA_STEP_HANDOVER, 0);
+	return 0;
+}
+
+int pvrsgx_sgx544_ta_run(const struct pvrsgx_sgx544_ta_scene *s,
+			 const struct pvrsgx_sgx544_ta_ops *ops, void *priv)
+{
+	int err = 0;
+
+	for (u32 i = 0; i < s->nsteps && !err; i++) {
+		u32 k = s->step[i].kick;
+
+		switch (s->step[i].op) {
+		case PVRSGX_SGX544_TA_STEP_BEGIN:
+			err = ops->begin(priv, s);
+			break;
+		case PVRSGX_SGX544_TA_STEP_FIRST_CLEAR:
+			err = ops->first_clear(priv, s);
+			break;
+		case PVRSGX_SGX544_TA_STEP_LOAD:
+			err = ops->load(priv, s, k);
+			break;
+		case PVRSGX_SGX544_TA_STEP_KICK:
+			err = ops->kick(priv, s, k);
+			break;
+		case PVRSGX_SGX544_TA_STEP_STORE:
+			err = ops->store(priv, s, k);
+			break;
+		case PVRSGX_SGX544_TA_STEP_HANDOVER:
+			err = ops->handover(priv, s);
+			break;
+		default:
+			err = -EINVAL;
+		}
+	}
+	return err;
+}
 
 int pvrsgx_transfer_sgx544_from_render(const struct pvrsgx_cmd_render_all *r, u64 r_present,
 				       const struct drm_powervr_sgx_cmd_ta_kick *kick,
@@ -264,6 +344,8 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 	struct pvrsgx_render_job *rj = &job->render;
 	struct pvrsgx_transfer_job *tj = &job->transfer;
 	struct drm_powervr_sgx_cmd_ta_kick *kicks;
+	u64 vdm[PVRSGX_SGX544_MAX_TA_KICKS] = {};
+	struct pvrsgx_cmd_ta_kick_all kick;
 	struct pvrsgx_vm *vm = job->ctx->vm;
 	struct pvrsgx_cmd_ctx cctx = {};
 	u64 present, kick_present;
@@ -275,8 +357,8 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 	/* A render context on this core also has a transfer's ring (pvrsgx_job.c). */
 	if (!job->ctx->render || !job->ctx->transfer)
 		return -EINVAL;
-	if (in->ta_kicks.count > SGX544_RENDER_MAX_KICKS)
-		return -EOPNOTSUPP;
+	if (in->ta_kicks.count > PVRSGX_SGX544_MAX_TA_KICKS)
+		return -EINVAL;
 	if (!rdef || !kdef || !tdef)
 		return -EOPNOTSUPP;
 	err = sgx544_render_rtds_size(file, job, in->rt_dataset_handle, &width, &height);
@@ -298,17 +380,30 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 	if (err)
 		return err;
 
-	kicks = pvrsgx_obj_array_get(&in->ta_kicks, sizeof(*kicks), SGX544_RENDER_MAX_KICKS);
+	/* The scene's kicks, in order: the draw kicks, then the closing kick. */
+	kicks = pvrsgx_obj_array_get(&in->ta_kicks, sizeof(*kicks), PVRSGX_SGX544_MAX_TA_KICKS);
 	if (IS_ERR(kicks))
 		return PTR_ERR(kicks);
-	if (kicks) {
-		err = pvrsgx_cmd_take_elem(kdef, &kicks[0], in->ta_kicks.stride, &rj->kick[0],
+	for (u32 k = 0; kicks && k < in->ta_kicks.count && !err; k++) {
+		err = pvrsgx_cmd_take_elem(kdef, &kicks[k], in->ta_kicks.stride, &kick,
 					   &kick_present);
-		err = err ?: pvrsgx_cmd_take(sdev, kdef, &cctx, vm, &rj->kick[0], kick_present);
-		kvfree(kicks);
+		err = err ?: pvrsgx_cmd_take(sdev, kdef, &cctx, vm, &kick, kick_present);
+		vdm[k] = kick.base.vdm_base;
+	}
+	kvfree(kicks);
+	if (err)
+		return err;
+	if (in->ta_kicks.count) {
+		err = pvrsgx_sgx544_ta_plan(&tj->scene, vdm, in->ta_kicks.count,
+					    rj->render.sgx544_render.region_headers_addr,
+					    rj->render.sgx544_render.region_headers_core_stride,
+					    DIV_ROUND_UP(width, BIT(SGX544_RENDER_TILE_LOG2)),
+					    DIV_ROUND_UP(height, BIT(SGX544_RENDER_TILE_LOG2)));
 		if (err)
 			return err;
-		rj->nkicks = SGX544_RENDER_MAX_KICKS;
+		/* The first kick's stream is the one ext 7's pass names (pvrsgx_ta.c). */
+		rj->kick[0].base.vdm_base = vdm[0];
+		rj->nkicks = 1;
 	}
 
 	/* The transfer the blit sends, checked by the transfer's own tables. */

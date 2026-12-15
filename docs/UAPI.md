@@ -427,6 +427,7 @@ from the start of the struct. One column per core: an address must be below
 | | 0x24 | `height` | u32 | - | - | none |
 | `ext_sgx544_render` (40 B, id 8, sgx544) | 0x00 | head | |  |  |  |
 | | 0x10 | `flags` | u32 | - | - | mask `0x00000000` |
+| | 0x14 | `region_headers_core_stride` | u32 | - | - | 0..0 |
 | | 0x18 | `bg_block_addr` | u64 | - | - | address, align 16, 0x200 mapped |
 | | 0x20 | `region_headers_addr` | u64 | - | - | address, align 16, 12 mapped |
 
@@ -465,12 +466,17 @@ streams into the kernel's parameter buffer (real geometry).
 background block a transfer names in `bg_block_addr`, and the region headers
 `ext_sgx544_transfer_regions` names. The kernel runs the job as that transfer
 (docs/porting/cores/sgx544-a31-plan.md, stage 7): the tile range is the RT dataset's 32-pixel
-tiles from (0, 0); one TA kick is the TA pass `ext_sgx544_ta` asks for, its `vdm_base` the
-stream and the dataset's size the target's; no TA kick is a 3D-only render over host-written
-headers. Two kicks are -EOPNOTSUPP, and so are a nonzero `depth_addr`, `stencil_addr` or depth
-bias, which this core does not program yet. The headers' 12 bytes per tile, the block's
-0x200 bytes and the stream's 4 KiB must be mapped. The background programs' addresses are
-checked like any render's; the 3D finds them through the block.
+tiles from (0, 0), and the TA kicks are one scene, in order: draw kicks, then the closing
+kick (last, a terminate frame alone), at most `max_ta_kicks` (4). The kernel runs the first
+kick's DPM clear, a store after each draw kick and a load before the next, the hand-over,
+then the 3D with its request base at the parameter buffer's, with a copy of the background
+block that the kernel makes at submit inside that base's reach. One kick is a closing kick
+alone; no TA kick is a 3D-only render over host-written headers, from the client's block.
+A nonzero `depth_addr`, `stencil_addr` or depth bias is -EOPNOTSUPP: this core does not
+program them yet. A nonzero `region_headers_core_stride` is -EINVAL until the TA runs on
+the second core, whose region headers it will place. The headers' 12 bytes per tile, the block's 0x200 bytes and
+each stream's 4 KiB must be mapped. The background programs' addresses are checked like any
+render's; the 3D finds them through the block.
 
 Where a field says "mapped", that is a programming-error check made at submit time. A
 client can unmap afterwards, so this check is not a security boundary: section 7.1 says

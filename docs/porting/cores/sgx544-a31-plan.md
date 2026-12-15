@@ -484,54 +484,141 @@ render, through `probe_xfer_regs`; no microkernel change.
   and the vertex task with the SGX535 vertex emit (`[end f12 f3_20]`) lets the pass
   finish. The TA writes nothing into the PB for it (a kernel dump of the PB, run e2): no
   triangle is binned yet. The render job (5a6edf35) is untested on
-  hardware. See [sgx544-a31.md](sgx544-a31.md), "TA bring-up (C 2026-12-15)".
+  hardware; its final shape (a scene of draw kicks and a closing kick) is below.
+- **Status (2026-12-15, later):** A triangle is binned by the TA and rasterised in its exact
+  shape by the 3D over four tiles (round 12; 3D request base = the PB's, background block
+  copied into the 3D-params heap). See [sgx544-a31.md](sgx544-a31.md), "TA bring-up (C 2026-12-15)".
 
-#### The SGX544 render job (design, 2026-12-14)
+#### The SGX544 render job (design, 2026-12-15)
 
 Why: Mesa's winsys takes a device only if it offers `JOB_TYPE_RENDER`, and a render is what
-a frame is. Until now this core ran its renders as a transfer job with
-`DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS` (ext 6) and, for a TA pass,
-`DRM_POWERVR_SGX_EXT_SGX544_TA` (ext 7). The render job carries the same things in the
-SGX545 job's shape; underneath it runs the same hardware sequence, which is the only one
-proven here.
+a frame is. The first render job (5a6edf35) ran one TA kick in the closing form and the 3D
+against the background block's 1 MiB base. TA bring-up has since shown how the hardware
+runs a scene (sgx544-a31.md, "TA bring-up", rounds 6-10), and that shape replaces it.
 
-What the client sends, as on the SGX545:
-- a **render context** (`CTX_TYPE_RENDER`) and an **RT dataset** of the target's size (one
-  sample). The dataset gives the width and height: the tile range is its 32-pixel tiles
-  from (0, 0), and the TA's screen size is the dataset's size;
-- the **render command**, `drm_powervr_sgx_cmd_render`: the pixel-event program and its rows,
-  and the background depth, as the transfer's; the background's primary and secondary
-  programs, which the kernel checks are mapped (the background block names them). On this
-  core the depth and stencil addresses and the depth bias must be 0 (no ZLS or bias is
-  programmed yet): `-EOPNOTSUPP` otherwise;
-- a new extension on it, **`DRM_POWERVR_SGX_EXT_SGX544_RENDER`** (id 8), required on this
-  core: the background block's address (what the transfer's `bg_block_addr` was) and the
-  region headers' address (what ext 6 carried), with a reserved `flags`;
-- **`ta_kicks`**: one kick, whose `vdm_base` is the VDM control stream ext 7 carried (aligned
-  to 16, 4 KiB mapped), or **none**, for a 3D-only render over host-written region headers
-  and streams (Mesa's first frames). Two kicks are `-EOPNOTSUPP` here.
+**What the hardware does with a scene (O, rounds 6-10).** A scene is one or more **draw
+kicks**, then one **closing kick**:
+- a draw kick has 0x0218 = 0 in the command (b24 added at the kick: 0x01000000); a
+  closing kick runs a terminate-only stream with 0x0218 = 0x00400000 (0x01400000 at the
+  kick). Only after a closing kick are the last region's marks set and the 3D finishes;
+- the first kick of a scene does the DPM clear, after the tiling set: the invalidates and
+  the SLC step, the slot, 0x0380 = 1, 0x0694 = 0x0698 = 2, 0x024c = 1, its two events, the
+  master's handshake and 0x0750, each core's 0x0274;
+- a non-closing kick is followed by a DPM **store**, and the next kick is preceded by a
+  **load**;
+- then the hand-over, and the 3D with its request base the PB base (0x0cac = 0x0c90);
+- the 3D's request base must be the PB's base, since the region headers' stream words are
+  offsets from it, and the background block must then lie within that base's reach: a
+  copy in the 3D-parameters heap does (round 12, confirmed: a binned triangle rendered in
+  its exact shape over four tiles);
+- the tail-pointer page is written in some runs and not in others; nothing here depends on
+  its contents;
+- each core has its own region-header and tail arrays, and its own store areas (0x0634's
+  0x80 bytes, 0x0230/0x0234's 0x100), in its bank (0x8000, 0xc000); the master's scene
+  buffer (0x4804) is one.
 
-The two phases, as the ext 6 and ext 7 path runs them: the **TA phase** is the kernel's TA
-pass (`pvrsgx_ta.c`: the DPM load, the tiling set, the kick, the hand-over), run on core 0
-before the 3D; the **3D phase** is the microkernel's transfer command with render type 0
-over the region headers, after `pvrsgx_transfer_sgx544_setup()`'s registers. The kernel
-turns the render job into exactly the transfer that the blit sends with ext 6 and ext 7,
-checks that transfer with the transfer's own tables (12 bytes of region headers per tile,
-the block's 0x200 bytes, the tile range against 127 x 255), and from then on it is a
-transfer job inside the kernel. Its completion, its reset and its dump are a transfer's,
-and the trace and fdinfo count it as one. A render context on this core therefore also gets
-a transfer context's ring, sync and HW context. The SGX545's render path (the microkernel's
-TA and 3D commands, the kernel-owned region headers and background block of the RT
-dataset) stays unused on this core until its TA, DPM and VDM registers are known. The
-dataset's own objects are allocated (the family now has 32-pixel-wide tiles, which sizes
-them) but never reach the GPU.
+**The uAPI.** What the client sends:
+- a **render context** (`CTX_TYPE_RENDER`) and an **RT dataset** of one sample; the dataset's
+  size is the target's, and its 32-pixel tiles from (0, 0) are the tile range;
+- the **render command**, `drm_powervr_sgx_cmd_render`, as before: the pixel-event program,
+  the background programs (checked as any render's), the background depth; depth, stencil
+  and depth bias stay `-EOPNOTSUPP` on this core;
+- **`DRM_POWERVR_SGX_EXT_SGX544_RENDER`** (id 8), required: `flags` (reserved, 0); the new
+  **`region_headers_core_stride`** (bytes from one core's region-header array to the next
+  core's, in the same buffer; 0 = one array; nonzero is `-EINVAL` until the second core's
+  TA runs, stage 8), which took the struct's padding, so the size stays 40 bytes;
+  `bg_block_addr`; `region_headers_addr` (core 0's array);
+- **`ta_kicks`, the scene in order:** zero or more draw kicks, then the closing kick. Each
+  kick's `vdm_base` is a VDM stream (aligned to 16, 4 KiB mapped). A draw kick's stream runs
+  the state updates and draws and ends with its terminate frame; the closing kick's stream
+  is a terminate frame alone, whose PDS data carries the region bound
+  `(tiles_x - 1) << 16 | (tiles_y - 1)`. One kick is a closing kick alone (a scene with
+  nothing drawn). **No kick** is a 3D-only render over host-written region headers and
+  streams, exactly as before (run c1-3d). At most `max_ta_kicks` = **4** (3 draws and the
+  close), which `DEV_QUERY` now reports for this core.
 
-What it does not change: transfers with ext 6 and ext 7 still work as before (the blit uses
-them), and `JOB_TYPE_RENDER` is offered once the render and TA-kick commands are supported,
-which `DEV_QUERY` already derives from the command table.
+What the client's streams must follow is userspace's business, not the kernel's: on this
+core PDS data rows are 2 dwords per bank (round 12: a MOVS's src2 row for DS1 0x32 is
+0x19), which the vertex PDS programs a draw kick runs must respect.
 
-Open: the TA pass's tiling set is still the 64x64 render's (0x0210 = 0x1001, 2 x 2 tiles);
-a larger target needs those words from the tile range. `max_ta_kicks` still reads 2 here.
+The closing kick stays the client's. Its terminate is a PDS program and a USSE task in the
+client's vertex heaps; for the kernel to build it, it would need code of its own mapped
+into every VM's PDS and USSE vertex heaps. `flags` keeps room for a later "the kernel
+closes" bit, if that is ever worth it.
+
+**The background block in the PB's window.** The 3D addresses the background block from its
+request base (the transfer command's `bg_object`: 24 bits of 16-byte units, 256 MiB). With
+the request base at the PB base (the 3D-parameters heap, 0x10000000), the client's block in
+the general heap is out of reach (0x3e000000 is 0x2e000000 above it). So with a TA kick the
+kernel **copies the client's block at submit** into a kernel object of the job's in the
+3D-parameters heap, mapped into the job's VM, and the 3D gets `req_base_3d` = the PB base
+and `bg_object` = that copy's offset from it. The copy is the TA bring-up's
+(`sgx544_ta_bg_in_pb`, `ta_bg_copy()` in `pvrsgx_ta.c`, sgx544-a31.md "Twelfth round"): made
+under the VM's lock from the GEM object that maps `bg_block_addr`, the block's whole first
+0x100 bytes in one mapping or `-EINVAL`. A render job with a kick always takes it; a
+transfer only with the parameter. Without a TA kick the 3D keeps the client's block and
+its 1 MiB base: that is the proven 3D-only render.
+
+**The kernel sequence.** At submit, `pvrsgx_transfer.c` builds the scene's **plan**: its kicks
+(each with its 0x0238 stream and its 0x0218 word, b24 plus b22 on the closing kick), and its
+steps in order:
+
+1. **begin**: the free list's load in the hardware's form (0x0614 = the PDS threshold,
+   master 0x480c, 0x0664 = 1), the slot and the state page, the TA's request base (the PB
+   base), the tiling set at core 0's region headers, the kernel's tail pointers and the
+   first kick's stream, and the zeros (0x0a04, 0x0aa0, 0x0388, 0x0a74's field, 0x0c74 b9);
+2. **first clear**: the invalidates (0x0810, 0x0808, 0x0ad0/0x0ae0, 0x0a08) and the SLC
+   step, the master's 0x435c/0x4368, 0x0380, the slot, the clear (0x0694 = 0x0698 = 2,
+   0x024c = 1), its two events, the master's polls and 0x4370, 0x0750, each core's 0x0274;
+3. for each kick: a **load** before every kick but the first; the **kick** (0x0238 for every
+   kick but the first, which begin set; 0x0218; 0x0200; the wait for TA_FINISHED); a
+   **store** after every kick but the closing one;
+4. **hand-over**: the 3D's free list from the TA's counters, and its event;
+
+then the 3D's own registers (`pvrsgx_transfer_sgx544_setup()`) and the microkernel's
+transfer command with render type 0 over the region headers, `req_base_3d` = the PB base.
+
+`pvrsgx_transfer.c` also runs the plan: `pvrsgx_sgx544_ta_run()` calls one function per step,
+in order, and stops at the first that fails, so no hand-over ever follows a wait that never
+arrived. The step functions are the TA's register sequences, which stay in `pvrsgx_ta.c`
+(a patch, `build/renderjob/`, since the TA agent owns that file); KUnit checks the plan and
+the runner with a recording table of steps. MASTER_CORE is one core for the pass, as before.
+
+The step functions' register order is the proven one: `sgx544_ta_first_seq` = 255 with
+`sgx544_ta_kick_set` b6 and `sgx544_ta_kick2_off`, the runs m1-o255 (the clear's events,
+the store and load events and the master's answers all arrive, and the job completes). The
+render job does not read those parameters: its sequence is that one, as code. They stay
+for the transfer path, which the blit drives, until the blit stops needing them.
+`sgx544_ta_3d_base` and `sgx544_ta_bg_in_pb` are moot for a render (its 3D base is always
+the PB's, its block always copied). Two changes from the bring-up's runs: the master's
+scene buffer (0x4804) is named before the master's clear, not left as the last job had it;
+and the tail pointers are the kernel's own (at least 0x200 bytes, `kick_set` b1's size),
+where the proven runs had them in the blit's page (`kick_set` b5).
+
+**Per-core arrays.** The kernel owns one area of the job's, in the TA-data heap: the
+master's scene buffer (0x4804, 0x100 bytes, one), and per core its DPM store area (0x0634,
+0x80) and its control store/load area (0x0230/0x0234, 0x100), apart from the tail pointers
+(the bring-up put them in the tail page and moved the tails out with `kick_set` b5). Region
+headers come per core from the client at `region_headers_core_stride`. One core is
+implemented: the plan carries `ncores` = 1 and core 0's array; stage 8 adds core 1's bank.
+
+**What does not change.** Transfers with ext 6 and ext 7 run as before (`ta_pass()` and its
+bring-up parameters): the blit uses them. The render job still runs as a transfer inside
+the kernel (the transfer ring, its completion, reset and dump), as 5a6edf35 has it.
+
+**What the tablet must test** (module with the `pvrsgx_ta.c` patch applied):
+- a render job with one draw kick and a closing kick, over the 64x64 target: the clear's
+  events, the store, the load, both TA_FINISHED, the hand-over, the job completing, and the
+  log's register order against m1-o255's;
+- the 3D on the PB base with a host-written array (no TA's stream) still draws the
+  background (the kernel's copy of the block, read from the new base);
+- a closing kick alone (no draw), with the first-kick clear before it;
+- three kicks (two draws, the close): store and load between draws;
+- the 3D-only render (no kick) unchanged.
+
+Open: the tiling set's 0x0210 is still the 2 x 2 tiles' 0x1001, so a larger target needs
+it from the tile range; and nothing is binned yet (round 11), so the PB base's effect on a
+binned stream is untested.
 
 ### Stage 8 (T): the second core
 

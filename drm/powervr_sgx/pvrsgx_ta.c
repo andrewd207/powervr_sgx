@@ -1297,16 +1297,125 @@ static int scene_load(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
 	return 0;
 }
 
+/*
+ * Bring-up (SGX544 render job, default 0): the DPM work a working render does
+ * around the 3D's free-list load, before its 3D starts (sgx544-a31.md,
+ * "Eighteenth round"; read as moving the scene's DPM state, the per-macrotile
+ * page lists, over to the 3D's context, which a 3D crossing a macrotile
+ * boundary returns pages from).
+ *  b0: before the hand-over: 0x0630 the slot less b3 and 0x062c the scene's state
+ *      page; a clear with b0 toggled; 0x065c = 1; a store; a clear; a load with
+ *      b0 toggled; 0x065c = 0.
+ *  b1: after it: 0x063c = 2, committed (master 0x4a58 b0 clear, 0x06a4 = 1, a wait
+ *      for EVENT_STATUS b31, 0x4a58 back), and 0x0658 = 1.
+ *  b2: before the hand-over: master 0x4800's b31 set.
+ */
+static unsigned int pvrsgx_sgx544_ta_render_dpm;
+module_param_named(sgx544_ta_render_dpm, pvrsgx_sgx544_ta_render_dpm, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): the render's DPM steps around the hand-over: b0 the state moved to the 3D, b1 0x063c = 2 committed and 0x0658 = 1, b2 master 0x4800 b31 (default 0)");
+#define SGX544_TA_RENDER_DPM_MOVE_FLAG		BIT(0)
+#define SGX544_TA_RENDER_DPM_COMMIT_FLAG	BIT(1)
+#define SGX544_TA_RENDER_DPM_MASTER_FLAG	BIT(2)
+#define SGX544_TA_DPM_SLOT_B3_FLAG		BIT(3)	/* cleared for the move */
+#define SGX544_TA_DPM_065C			0x065c	/* 1 while the state is moved */
+#define SGX544_TA_DPM_065C_MOVE_VAL		1
+#define SGX544_TA_DPM_065C_OFF_VAL		0
+#define SGX544_TA_DPM_CLEAR_STATE_VAL		2	/* 0x0694: a clear */
+#define SGX544_TA_EVENT_CLEARED_FLAG		BIT(SGX544_TA_EVENT_STATUS_CLEARED_SHIFT)
+#define SGX544_TA_WAIT_MOVE			"the state's move to the 3D"
+#define SGX544_TA_DPM_063C_RENDER_VAL		2
+#define SGX544_TA_DPM_COMMIT			0x06a4	/* 1: commit 0x063c */
+#define SGX544_TA_DPM_COMMIT_RUN_VAL		1
+#define SGX544_MASTER_4A58			0x4a58	/* b0 cleared around the commit */
+#define SGX544_MASTER_4A58_B0_FLAG		BIT(0)
+#define SGX544_TA_EVENT_STATUS_COMMIT_FLAG	BIT(31)
+#define SGX544_TA_WAIT_COMMIT			"0x063c's commit"
+#define SGX544_TA_DPM_0658			0x0658	/* 1 for a render, 0 for a transfer */
+#define SGX544_TA_DPM_0658_RENDER_VAL		1
+#define SGX544_MASTER_4800_B31_FLAG		BIT(31)
+
+/* b0's steps: the scene's DPM state over to the 3D's context. */
+static int scene_dpm_move(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta, u32 pd)
+{
+	u32 slot = sgx_rd(sdev, SGX544_TA_DPM_SLOT) & ~SGX544_TA_DPM_SLOT_B3_FLAG;
+	int err;
+
+	ta_wr(sdev, SGX544_TA_DPM_SLOT, slot);
+	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
+	/* clear, b0 toggled */
+	ta_wr(sdev, SGX544_TA_DPM_SLOT, slot ^ SGX544_TA_DPM_SLOT_RUN_FLAG);
+	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_STATE_VAL);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_CLEARED_FLAG, SGX544_TA_WAIT_MOVE, pd);
+	ta_wr(sdev, SGX544_TA_DPM_SLOT, slot);
+	if (err)
+		return err;
+	ta_wr(sdev, SGX544_TA_DPM_065C, SGX544_TA_DPM_065C_MOVE_VAL);
+	/* store */
+	ta_wr(sdev, SGX544_CR_0C74, sgx_rd(sdev, SGX544_CR_0C74) & ~SGX544_CR_0C74_B9_FLAG);
+	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_STORE_VAL);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, BIT(SGX544_TA_EVENT_STATUS_STORED_SHIFT),
+		      SGX544_TA_WAIT_MOVE, pd);
+	if (err)
+		return err;
+	/* clear */
+	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_STATE_VAL);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_CLEARED_FLAG, SGX544_TA_WAIT_MOVE, pd);
+	if (err)
+		return err;
+	/* load, b0 toggled */
+	ta_wr(sdev, SGX544_TA_DPM_SLOT, slot ^ SGX544_TA_DPM_SLOT_RUN_FLAG);
+	ta_wr(sdev, SGX544_CR_0C74, sgx_rd(sdev, SGX544_CR_0C74) & ~SGX544_CR_0C74_B9_FLAG);
+	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_LOAD_VAL);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, BIT(SGX544_TA_EVENT_STATUS_LOADED_SHIFT),
+		      SGX544_TA_WAIT_MOVE, pd);
+	ta_wr(sdev, SGX544_TA_DPM_SLOT, slot);
+	if (err)
+		return err;
+	ta_wr(sdev, SGX544_TA_DPM_065C, SGX544_TA_DPM_065C_OFF_VAL);
+	drm_info(&sdev->base, "ta: DPM state moved to the 3D\n");
+	return 0;
+}
+
+/* b1's steps: 0x063c = 2, committed, and 0x0658 = 1. */
+static int scene_dpm_commit(struct pvrsgx_device *sdev, u32 pd)
+{
+	u32 m = sgx_rd(sdev, SGX544_MASTER_4A58);
+	int err;
+
+	ta_wr(sdev, SGX544_TA_DPM_063C, SGX544_TA_DPM_063C_RENDER_VAL);
+	ta_wr(sdev, SGX544_MASTER_4A58, m & ~SGX544_MASTER_4A58_B0_FLAG);
+	ta_wr(sdev, SGX544_TA_DPM_COMMIT, SGX544_TA_DPM_COMMIT_RUN_VAL);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_COMMIT_FLAG,
+		      SGX544_TA_WAIT_COMMIT, pd);
+	ta_wr(sdev, SGX544_MASTER_4A58, m);
+	if (err)
+		return err;
+	ta_wr(sdev, SGX544_TA_DPM_0658, SGX544_TA_DPM_0658_RENDER_VAL);
+	drm_info(&sdev->base, "ta: 0x063c committed, 0x0658 = 1\n");
+	return 0;
+}
+
 /* The 3D's free list from the TA's live counters. */
 static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 {
 	struct pvrsgx_job *job = priv;
 	struct pvrsgx_device *sdev = job->ctx->sdev;
+	u32 pd = pvrsgx_mmu_pd_addr(job->ctx->vm->mmu);
+	u32 rd = READ_ONCE(pvrsgx_sgx544_ta_render_dpm);
 	int err;
 
+	if (rd & SGX544_TA_RENDER_DPM_MOVE_FLAG) {
+		err = scene_dpm_move(sdev, job->transfer.ta, pd);
+		if (err)
+			return err;
+	}
+	if (rd & SGX544_TA_RENDER_DPM_MASTER_FLAG)
+		ta_wr(sdev, SGX544_MASTER_4800, sgx_rd(sdev, SGX544_MASTER_4800) | SGX544_MASTER_4800_B31_FLAG);
 	pvrsgx_ta_handover(sdev, 0);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
-		      SGX544_TA_WAIT_HANDOVER, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+		      SGX544_TA_WAIT_HANDOVER, pd);
+	if (!err && (rd & SGX544_TA_RENDER_DPM_COMMIT_FLAG))
+		err = scene_dpm_commit(sdev, pd);
 	if (!err)
 		ta_dump(job);
 	return err;

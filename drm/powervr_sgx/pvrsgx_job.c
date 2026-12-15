@@ -413,6 +413,7 @@ static void context_release(struct kref *ref)
 	pvrsgx_vm_put(ctx->vm);
 	pvrsgx_usage_put(ctx->usage);
 	kfree(ctx);
+	atomic_dec(&sdev->live.contexts);
 }
 
 void pvrsgx_context_put(struct pvrsgx_context *ctx)
@@ -1026,6 +1027,7 @@ static void free_job_work(struct work_struct *work)
 	pvrsgx_prime_put(job);
 	pvrsgx_render_job_fini(job);
 	pvrsgx_ta_job_fini(job);
+	atomic_dec(&job->ctx->sdev->live.jobs);
 	context_put(job->ctx);
 	kfree(job);
 }
@@ -1260,6 +1262,7 @@ int pvrsgx_ioctl_create_context(struct drm_device *drm, void *data, struct drm_f
 		kfree(ctx);
 		return -ENOENT;
 	}
+	atomic_inc(&sdev->live.contexts);
 	ctx->sdev = sdev;
 	ctx->type = args->type;
 	ctx->usage = pvrsgx_usage_get(sfile->usage);
@@ -1385,6 +1388,12 @@ static void job_args_fini(struct job_args *ja)
 			drm_sched_job_cleanup(&ja->job->base);
 		pvrsgx_prime_put(ja->job);
 		pvrsgx_render_job_fini(ja->job);
+		/*
+		 * Never sent: the TA pass's state and tail are freed now. Left
+		 * behind, they would hold the VM, and so the DRM device, for good.
+		 */
+		pvrsgx_ta_job_fini(ja->job);
+		atomic_dec(&ja->job->ctx->sdev->live.jobs);
 		context_put(ja->job->ctx);
 		kfree(ja->job->hw_fence_mem);
 		kfree(ja->job);
@@ -1533,6 +1542,7 @@ static int job_create(struct drm_file *file, const struct drm_powervr_sgx_job *i
 	job->type = in->type;
 	INIT_LIST_HEAD(&job->node);
 	ja->job = job;
+	atomic_inc(&sdev->live.jobs);
 	job->hw_fence_mem = kzalloc_obj(*job->hw_fence_mem);
 	if (!job->hw_fence_mem)
 		return -ENOMEM;

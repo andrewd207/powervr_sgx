@@ -241,6 +241,11 @@ void pvrsgx_dump_status(struct seq_buf *sb, struct pvrsgx_device *sdev, bool reg
 			       kc.graveyard, kc.graveyard_pages, kc.unmapped, kc.unmapped_pages);
 	seq_buf_printf(sb, "client unmaps waiting for the invalidate %u\n",
 		       pvrsgx_ccb_inval_pending(sdev));
+	/* What holds the DRM device (the unload waits for all of it). */
+	seq_buf_printf(sb, "live: files %d VMs %d VM frees %d contexts %d jobs %d\n",
+		       atomic_read(&sdev->live.files), atomic_read(&sdev->live.vms),
+		       atomic_read(&sdev->live.vm_frees), atomic_read(&sdev->live.contexts),
+		       atomic_read(&sdev->live.jobs));
 	/* After a failed start the clocks are still on; after a stop they are not. */
 	if (!regs || !READ_ONCE(sdev->powered))
 		return;

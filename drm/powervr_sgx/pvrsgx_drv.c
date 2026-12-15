@@ -19,6 +19,7 @@
 
 #include <uapi/drm/powervr_sgx_drm.h>
 
+#include "pvrsgx_ccb.h"
 #include "pvrsgx_debugfs.h"
 #include "pvrsgx_device.h"
 #include "pvrsgx_drv.h"
@@ -26,6 +27,7 @@
 #include "pvrsgx_fw.h"
 #include "pvrsgx_gem.h"
 #include "pvrsgx_job.h"
+#include "pvrsgx_kobj.h"
 #include "pvrsgx_prime.h"
 #include "pvrsgx_render.h"
 #include "pvrsgx_validate.h"
@@ -196,6 +198,7 @@ static int pvrsgx_open(struct drm_device *drm, struct drm_file *file)
 	xa_init_flags(&sfile->rtds, XA_FLAGS_ALLOC1);
 	init_rwsem(&sfile->submit_lock);
 	file->driver_priv = sfile;
+	atomic_inc(&sfile->sdev->live.files);
 	return 0;
 }
 
@@ -210,6 +213,7 @@ static void pvrsgx_postclose(struct drm_device *drm, struct drm_file *file)
 	xa_destroy(&sfile->contexts);
 	xa_destroy(&sfile->vms);
 	pvrsgx_usage_put(sfile->usage);
+	atomic_dec(&sfile->sdev->live.files);
 	kfree(sfile);
 	file->driver_priv = NULL;
 }
@@ -489,19 +493,102 @@ static struct pci_driver pvrsgx_pci_driver = {
 
 struct workqueue_struct *pvrsgx_put_wq;
 
-/* Devices whose release hasn't run: an unbound one lives on until its last job, VM and file go. */
+/*
+ * Devices whose release hasn't run: an unbound one lives on until its last
+ * job, VM and file go. Listed, so an unload that waits too long can say what
+ * still holds each one.
+ */
 static atomic_t pvrsgx_live = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(pvrsgx_live_wait);
+static DEFINE_SPINLOCK(pvrsgx_live_lock);
+static LIST_HEAD(pvrsgx_live_list);
 
-void pvrsgx_live_get(void)
+void pvrsgx_live_get(struct pvrsgx_device *sdev)
 {
+	spin_lock(&pvrsgx_live_lock);
+	list_add_tail(&sdev->live_node, &pvrsgx_live_list);
+	spin_unlock(&pvrsgx_live_lock);
 	atomic_inc(&pvrsgx_live);
 }
 
-void pvrsgx_live_put(void)
+void pvrsgx_live_put(struct pvrsgx_device *sdev)
 {
+	spin_lock(&pvrsgx_live_lock);
+	list_del(&sdev->live_node);
+	spin_unlock(&pvrsgx_live_lock);
 	if (atomic_dec_and_test(&pvrsgx_live))
 		wake_up_all(&pvrsgx_live_wait);
+}
+
+/* How long the unload waits for the devices' release before each report. */
+#define PVRSGX_EXIT_REPORT_MS		5000
+/* Reports in full this many times, then one line a round, the full one every ... */
+#define PVRSGX_EXIT_FULL_REPORTS	3
+/* ... this many rounds (a minute at PVRSGX_EXIT_REPORT_MS). */
+#define PVRSGX_EXIT_FULL_REPORT_EVERY	12
+/* Devices reported (and rescued) per round. */
+#define PVRSGX_EXIT_REPORT_MAX_DEVICES	4
+
+/*
+ * What holds an unbound device back: the counts, then each VM and each kernel
+ * object that keeps a VM, by the function that made it.
+ */
+static void live_report(struct pvrsgx_device *sdev)
+{
+	struct pvrsgx_live_counts *l = &sdev->live;
+
+	/* Less the reference the report itself holds. */
+	drm_warn(&sdev->base, "unload: DRM device refs %u: files %d, VMs %d, VM frees %d, contexts %d, jobs %d, invalidate waiters %u, lost %d\n",
+		 kref_read(&sdev->base.ref) - 1, atomic_read(&l->files), atomic_read(&l->vms),
+		 atomic_read(&l->vm_frees), atomic_read(&l->contexts), atomic_read(&l->jobs),
+		 sdev->hw_only ? 0 : pvrsgx_ccb_inval_pending(sdev), READ_ONCE(sdev->lost));
+	if (sdev->hw_only)
+		return;
+	pvrsgx_vm_report(sdev);
+	pvrsgx_kobj_report(sdev);
+}
+
+/*
+ * Unbound, the GPU is stopped for good: nothing that waits for a command, an
+ * invalidate or a later job will see one. Free all of it again, in case a
+ * reap or a put raced with the unbind's, then run the deferred puts.
+ */
+static void live_rescue(struct pvrsgx_device *sdev)
+{
+	if (sdev->hw_only || !READ_ONCE(sdev->lost))
+		return;
+	pvrsgx_ccb_inval_reap(sdev, true);
+	pvrsgx_kobj_reap(sdev, U64_MAX, U64_MAX);
+	flush_workqueue(pvrsgx_put_wq);
+}
+
+static void live_report_all(u32 round)
+{
+	struct pvrsgx_device *held[PVRSGX_EXIT_REPORT_MAX_DEVICES];
+	bool full = round <= PVRSGX_EXIT_FULL_REPORTS ||
+		    !(round % PVRSGX_EXIT_FULL_REPORT_EVERY);
+	struct pvrsgx_device *sdev;
+	u32 n = 0;
+
+	pr_warn("powervr_sgx: unload: %d device(s) not released after %u ms\n",
+		atomic_read(&pvrsgx_live), round * PVRSGX_EXIT_REPORT_MS);
+	if (!full)
+		return;
+	/* A reference each, so none is released under the report. */
+	spin_lock(&pvrsgx_live_lock);
+	list_for_each_entry(sdev, &pvrsgx_live_list, live_node) {
+		if (n == ARRAY_SIZE(held))
+			break;
+		if (kref_get_unless_zero(&sdev->base.ref))
+			held[n++] = sdev;
+	}
+	spin_unlock(&pvrsgx_live_lock);
+	for (u32 i = 0; i < n; i++) {
+		live_report(held[i]);
+		live_rescue(held[i]);
+		/* May be the last: the release then runs here. */
+		drm_dev_put(&held[i]->base);
+	}
 }
 
 static int __init pvrsgx_init(void)
@@ -537,7 +624,17 @@ static void __exit pvrsgx_exit(void)
 	pvrsgx_of_unregister();
 	pvrsgx_aux_unregister();
 	pci_unregister_driver(&pvrsgx_pci_driver);
-	wait_event(pvrsgx_live_wait, !atomic_read(&pvrsgx_live));
+	/*
+	 * The devices' code is the module's: it can't go before their release.
+	 * Never an unexplained wait: every PVRSGX_EXIT_REPORT_MS, say what holds
+	 * them and free what a stopped GPU left waiting. TASK_IDLE, not D state.
+	 */
+	for (u32 round = 1;; round++) {
+		if (wait_event_idle_timeout(pvrsgx_live_wait, !atomic_read(&pvrsgx_live),
+					    msecs_to_jiffies(PVRSGX_EXIT_REPORT_MS)))
+			break;
+		live_report_all(round);
+	}
 	/* Then: drains the puts that released them, still returning. */
 	destroy_workqueue(pvrsgx_put_wq);
 }

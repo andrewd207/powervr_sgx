@@ -369,6 +369,35 @@ struct pvrsgx_device {
 	u64 transfers_done;
 	/** @reap_work: Frees @graveyard entries a later render made safe. */
 	struct work_struct reap_work;
+	/**
+	 * @reap_lock: One reap at a time. A reap holds the objects it took off
+	 * @graveyard on a list of its own until it puts them on @kobj_unmapped,
+	 * so a full reap (unbind) running beside it would miss them.
+	 */
+	struct mutex reap_lock;
+
+	/** @live_node: In the module's list of devices whose release hasn't run (pvrsgx_drv.c). */
+	struct list_head live_node;
+	/**
+	 * @live: What can keep the DRM device from its release, counted for the
+	 * unload's report (pvrsgx_live_report()) and the status dump.
+	 */
+	struct pvrsgx_live_counts {
+		/** @live.files: Open DRM files. */
+		atomic_t files;
+		/** @live.vms: VMs not yet freed. Each holds the DRM device (drm_gpuvm). */
+		atomic_t vms;
+		/** @live.vm_frees: Deferred unmaps and teardowns, each holding the DRM device. */
+		atomic_t vm_frees;
+		/** @live.contexts: Contexts not yet freed. Each holds its VM. */
+		atomic_t contexts;
+		/** @live.jobs: Jobs created and not yet freed. Each holds its context. */
+		atomic_t jobs;
+	} live;
+	/** @vm_list_lock: Protects @vm_list. */
+	spinlock_t vm_list_lock;
+	/** @vm_list: Every VM not yet freed (&pvrsgx_vm.live_node), for the unload's report. */
+	struct list_head vm_list;
 
 	/** @irq_count: SW_EVENT interrupts taken (debugfs). */
 	atomic_t irq_count;

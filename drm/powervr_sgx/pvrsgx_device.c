@@ -1045,7 +1045,7 @@ static void pvrsgx_device_release(struct drm_device *drm, void *arg)
 	pvrsgx_mmu_destroy(sdev->idle_mmu);
 	pvrsgx_mmu_destroy(sdev->kernel_mmu);
 	pvrsgx_kmem_pool_fini(sdev);
-	pvrsgx_live_put();
+	pvrsgx_live_put(sdev);
 }
 
 /* A @hw_only device's release: it has no firmware, jobs or kernel objects. */
@@ -1060,7 +1060,7 @@ static void hw_only_release(struct drm_device *drm, void *arg)
 	pvrsgx_mmu_destroy(sdev->kernel_mmu);
 	pvrsgx_kmem_pool_fini(sdev);
 	mutex_destroy(&sdev->reset_lock);
-	pvrsgx_live_put();
+	pvrsgx_live_put(sdev);
 }
 
 /*
@@ -1072,7 +1072,7 @@ static int hw_only_init(struct pvrsgx_device *sdev)
 	int err;
 
 	mutex_init(&sdev->reset_lock);
-	pvrsgx_live_get();
+	pvrsgx_live_get(sdev);
 	err = drmm_add_action_or_reset(&sdev->base, hw_only_release, sdev);
 	if (err)
 		return err;
@@ -1136,7 +1136,7 @@ int pvrsgx_device_init(struct pvrsgx_device *sdev)
 		goto err_fw;
 
 	/* From here the release frees the software state, on success or failure. */
-	pvrsgx_live_get();
+	pvrsgx_live_get(sdev);
 	err = drmm_add_action_or_reset(&sdev->base, pvrsgx_device_release, sdev);
 	if (err)
 		return err;

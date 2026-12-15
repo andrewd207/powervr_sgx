@@ -48,9 +48,9 @@ void pvrsgx_shutdown_common(struct pvrsgx_device *sdev);
 /* For puts that may release a device, away from its own workqueues. */
 extern struct workqueue_struct *pvrsgx_put_wq;
 
-/* Module exit waits for every device's release. */
-void pvrsgx_live_get(void);
-void pvrsgx_live_put(void);
+/* Module exit waits for every device's release, and reports what holds one back. */
+void pvrsgx_live_get(struct pvrsgx_device *sdev);
+void pvrsgx_live_put(struct pvrsgx_device *sdev);
 
 #if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_GMA500)
 int pvrsgx_aux_register(void);

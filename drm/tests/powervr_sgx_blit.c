@@ -731,7 +731,7 @@ static int parse_ta(char *arg)
 			ta_osets = x;
 		else if (!strcmp(k, "draw") && x <= 2)
 			ta_draw = x;
-		else if (!strcmp(k, "vtask") && x <= 5)
+		else if (!strcmp(k, "vtask") && x <= 6)
 			ta_vtask = x;
 		else if (!strcmp(k, "dinfo"))
 			ta_dinfo = x, ta_dinfo_set = 1;
@@ -2637,14 +2637,17 @@ static void ta_wk_pds(uint32_t va, uint32_t v0, uint32_t c0, uint32_t v1, uint32
  * 3 emit.t1 r0, #0, #0 [end f3_20] (no f12);
  * 4 the SGX545's two phases: emit.t3 r0, #0, #0 [end f12 f10], phas.i, then
  *   emit.t1 r0, #0, #0 [end f12 f10 f3_20];
- * 5 emit.t1 r0, #0, #0 [end f12 f10 f3_20] alone.
+ * 5 emit.t1 r0, #0, #0 [end f12 f10 f3_20] alone;
+ * 6 as 0, but the outputs limmed, ignoring the fetch: o0-o3 the first vertex's x, y, z
+ *   and 1.0, o4-o7 the colour (every vertex the same: a degenerate triangle).
  */
 static uint32_t ta_draw_vtask(uint32_t *w)
 {
 	uint32_t n = 0;
 
 	static const float colour[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
-	uint32_t moves = ta_vfmt ? TA_DRAW_VFMT1_POS_DWORDS : TA_DRAW_VTX_DWORDS;
+	uint32_t moves = ta_vtask == 6 ? 0 : ta_vfmt ? TA_DRAW_VFMT1_POS_DWORDS : TA_DRAW_VTX_DWORDS;
+	const float pos[4] = { ta_tri[0], ta_tri[1], ta_vz, 1.0f };
 
 	w[n++] = U2_PHAS_WAIT7_LO, w[n++] = U2_PHAS_WAIT7_HI;
 	for (uint32_t k = 0; k < moves; k++) {
@@ -2652,11 +2655,13 @@ static uint32_t ta_draw_vtask(uint32_t *w)
 		w[n++] = U2_OR_OPA_HI_RAW;
 	}
 	for (uint32_t k = moves; k < TA_DRAW_VTX_DWORDS; k++, n += 2) {	/* vfmt=1: w, colour */
-		sgxtex_usse2_limm(w + n, k, f32w(k == moves ? 1.0f : colour[k - moves - 1]));
+		sgxtex_usse2_limm(w + n, k, f32w(ta_vtask == 6 ? (k < 4 ? pos[k] : colour[k - 4]) :
+						 k == moves ? 1.0f : colour[k - moves - 1]));
 		w[n + 1] |= U2_LIMM_OBANK_FLAG;
 	}
 	switch (ta_vtask) {
 	case 0:
+	case 6:
 		w[n++] = U2_EMIT_T1_O0_END_F320_LO, w[n++] = U2_EMIT_T1_R0_END_F320_HI | U2_EMIT_F12_FLAG;
 		break;
 	case 1:

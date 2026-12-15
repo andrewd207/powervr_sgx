@@ -508,6 +508,175 @@ predicated limm honours its predicate (expected o0 = 0x111 honoured, 0x222 ignor
 (expected o0 = 0x515 for instruction units relative to the branch, 0x222 for 32-bit word
 units, a fault for next-instruction relative).
 
+### Vertex programs from the compiler (C 2026-12-15)
+
+**Status: spec side. Nothing here has run on the GPU.** 48 vertex shaders written to
+`firmware/work/usse2/lab/vert/` (`v_attr.glsl`, `v_out.glsl`, `v_mix.glsl`,
+`v_const.glsl`, one compile per file, one property changed per shader; 44 compiled, the
+4 failures are our own invalid GLSL constructors), read with `usse2dis` and the USP
+headers read with `lab/vary/uspa.sh` and `od`. The fadd/fmul operand fields below are the
+page's hardware-confirmed ones ("fma on hardware", "Ops on hardware"); everything else is
+**corpus**, and the few places the words do not add up are marked **open**.
+
+**How the attributes arrive.** In pa (the fadd/fmul source banks read 2 = pa in every
+attribute word), one register per component as the mask shows — the words read them as
+floats, and F32 is inference (the vertex USP has no format field; list A is the fragment
+iteration list) — and in declaration order for equal sizes (the mixed-size case below is
+different). Each attribute takes a **four-register slot**: attribute *i* starts at pa(4·i)
+and uses as many of its slot's registers as it has components. The USP's vertex input
+mask says exactly which registers are live:
+
+| shader | attributes | input mask (USP 0x8c) | PA count (0x44) |
+|---|---|---|---|
+| va1s2 | vec2 | 0x3 = pa0,pa1 | 2 |
+| va1s3 | vec3 | 0x7 = pa0-pa2 | 3 |
+| va2s2 | vec2, vec2 | 0x33 = pa0,pa1, pa4,pa5 | 6 |
+| va3s2 | vec2 ×3 | 0x333 = pa0,pa1, pa4,pa5, pa8,pa9 | 10 |
+| va2s3 | vec3, vec3 | 0x77 = pa0-pa2, pa4-pa6 | 7 |
+| va3s3 | vec3 ×3 | 0x777 = pa0-pa2, pa4-pa6, pa8-pa10 | 11 |
+| va1..va4 | vec4 ×1-4 | 0xf, 0xff, 0xfff, 0xffff | 4, 8, 12, 16 |
+
+The PA count is the highest live pa register plus one, not the sum of the attributes'
+sizes: two vec2 attributes fill one 4-register slot each but the count is 6, because
+pa2,pa3 (the hole in the first slot) are never read. The words agree — va2s2's fadd reads
+papair0 (pa0,pa1) and its fmul reads papair2 (pa4,pa5), so the second vec2 sits at
+pa4,pa5. **corpus** (the mask rule and the count rule over 12 shaders; the word reads in
+three of them).
+
+Two mixed-size shaders do not follow declaration order. va1s4mix (`vec4 a; vec2 b;
+gl_Position = a + vec4(b, 0.0, 0.0);`) has mask 0xf3 = pa0,pa1, pa4-pa7 and va1s3mix
+(`vec4 a; vec3 b;`) has 0xf7 = pa0-pa2, pa4-pa7: in both the **smaller** attribute took
+slot 0 and the vec4 took slot 1, and the mask is exactly the attributes' registers with
+the slots' holes left out. va1s3mix's words fit that layout (its second fadd reads
+pa2,pa3 + pa6,pa7: the vec3's z lane over a.zw, the 0.0 lane being the hole at pa3, which
+must read 0 — unverified). va1s4mix's do not fit: under the same layout its second fadd
+reads pa6,pa7 + pa0,pa1, so it computes a.zw + b.xy where the shader's z,w lanes are
+a.z + 0.0 and a.w + 0.0 — the word adds b.xy instead of the zero the layout would put in
+the hole at pa2,pa3. **open**: what decides the slot order of mixed sizes, and where
+va1s4mix's 0.0 lanes come from.
+
+**What the USP says.** The header fields that matter for a vertex shader (offsets in this
+DDK's USP, header 0x8c bytes):
+
+| off | field | what it holds here |
+|---|---|---|
+| 0x3c | constant SA base | 10 (vertex); the uniform matrix's 16 dwords go to sa10-sa25 |
+| 0x44 | PA count | the highest live pa register + 1 (the table above) |
+| 0x4e | list A entries | 0 — list A is the fragment iteration list |
+| 0x50 | list C records | 16 for a mat4 uniform (one per component); 2 in the point-size shaders (kind-2 records, values not decoded here); 0 otherwise |
+| 0x80 | (unnamed) | 0 without constants and without gl_PointSize; 3 with point size; 16 with a mat4 uniform; 19 with both. "uniform components + 3 per point size" and "list C records + 1 per point size" both fit the 24 shaders tried; not told apart |
+| 0x82 | input mask bits | the PA count again (the mask's width, not its popcount: va1s4mix's mask 0xf3 has 6 bits set, the field reads 8) |
+| 0x84 | output mask bits | always 0x80 |
+| after the lists | input mask | ceil(bits/32) u32s: the live pa registers — what the vertex-fetch PDS must load. At 0x8c when the shader has no constants |
+| after it | output mask | 4 u32s, always `ffffffff ffffffff 0 0` |
+
+So the USP tells the driver's vertex fetch which pa registers to fill and how many, and
+records nothing about the outputs beyond the always-all-ones mask — the TA's words
+(output select, TSP) are the driver's to build, as on the SGX545 (ISA.md, "Vertex
+shaders"). A vertex shader with no constants puts its input mask at 0x8c, where a fragment
+USP puts list A. **corpus** (24 shaders).
+
+**Where the outputs go.** gl_Position is o0-o3 and the varyings follow it in o registers,
+as on the SGX545 (ISA.md: position o0-o3, then the sets in order, point size last).
+
+- A **computed** output is written by an ALU word whose destination bank (h0-1) is 1 = o,
+  the pair number in l22-27: vo_v4attr (`v = a + b`) writes o4-o7 with two fadds (pairs 2
+  and 3), vo_v2 (`w = a + vec4(1.0)`) writes o8-o11 (pairs 4 and 5), vo_v3sets writes
+  o8-o15 (pairs 4-7) for its two computed varyings while its pass-through `v` gets no
+  word. The varyings' output registers follow the order the varyings appear — position
+  o0-o3, then each varying in turn, as on the SGX545 (ISA.md: position o0-o3, then the
+  enabled sets in order) and as the page's 0x07 confirmation that the vmov
+  destination-slot field counts varyings 1,2,3,4 in order of appearance implies. Where a
+  pass-through varying's value comes from is **open** — no word writes its registers.
+  **corpus** (the dst fields; the layout match is the observation).
+- A **pass-through vec4** varying (`v = a`) produces **no word at all**: vo_v1
+  (`v = a; gl_Position = a;`) is one smlsi and one vmov (the vmov is gl_Position, slot 0),
+  and vo_v2's `v = a` has no word while its computed `w` does. A **swizzled** pass-through
+  sometimes does: vo_v2s3 (`v = a.xyz; w = a.xyz;`) adds two class 0x08 pck words reading
+  the attribute's pa pairs, while vo_v2s2 (`v = a.xy; w = a.zw;`) adds none — two varyings
+  each, pck words in one and none in the other, so what decides it is **open**. Whether the
+  smlsi (MOE state) or the driver writes a pass-through vec4's registers is **open**; the
+  pck words are the page's 0x08 pack class.
+- **gl_PointSize** is written by an `fmin` (the clamp the SGX545's corpus also shows,
+  ISA.md "gl_PointSize") against a limit in sa (bank 3, the SGX545's driver range): vo_ps
+  writes o6,o7 (dst pair 3), and vo_ps_v — which also has a pass-through vec4 varying —
+  writes o10,o11 (dst pair 5). o6 with no varyings and o10 with one vec4 varying match the
+  SGX545's "set 0 reserved, point size last" layout (ISA.md: vo_ps o6, vo_psv size at o10).
+  **corpus** (the words; the match to the SGX545's numbers is the observation).
+
+**The end of a vertex program.** There is no emit word and no end flag. The only class
+0x1f words in the 44 programs are `nop [nosched]` (a scheduling nop at the head of some
+programs) and `smlsi` (MOE state). The compiler never sets h18 — the same result the
+fragment corpus gave ("End of program: h18") — so the finalizer adds the end, and the
+program's last word is an ordinary one: a vmov (va1, vo_none, vo_ps), an fadd (va2s2) or
+an fop03 (vo_mvp). A fragment program ends with a class 0x08 pack; a vertex
+program has no fixed ending word. The SGX545's emit (`emit.<t0..t3>`, ISA.md hw 1f op 3,
+whose t1 is the geometry-shader vertex emit) does not appear in any compiled vertex
+program here; the core does have that word — the hardware section below confirms
+`fb20b108` starts a worker task — but it is a task-emission word for the microkernel, not
+part of a shader program. **corpus**.
+
+**The smallest vertex program.** `attribute vec4 a; void main() { gl_Position = a; }`
+compiles to **one word**, the class 0x07 move:
+
+    0000  83000000 38801521
+
+Field by field (the class 0x07 fields are the page's "0x07: vector moves"):
+
+- `h27-31 = 7` — the vector-move class.
+- `l19-21 = 0` — the destination output slot: 0 is gl_Position (**confirmed** field;
+  varying writes that follow count 1, 2, 3, 4).
+- `l6` and `h3` = 0, 0 — the field the page confirms as the source component select,
+  x = 0; the move here is a full vec4 identity, and the page does not say what the select
+  means for a whole-vector move. **corpus** for the field's position, as on the page.
+- **No source register number is in the word.** The page's re-run over eight attributes
+  (`gl_Position = a<k>` for k = 0-7) gave the same word for all eight: the attribute's
+  register never reaches a class 0x07 move. What the move reads from is therefore
+  implicit, and for a hand-built program the hardware must already know where the value
+  is. **open**.
+- `h8`, `h10`, `h23` = 1 and `h6`, `h7`, `h21`, `h22` = 0, as in every 0x07 word.
+- `h0`, `h5`, `h12` = 1 (`h13` = 0 here; vo_v1's move, in a shader with one varying, is
+  `38803521` — `h13` set, meaning unknown), `l24-25` = 3, `l31` = 1: the bits the page
+  lists as changing with the shape of the write and unexplained. **unconfirmed**, as on
+  the page.
+- No write mask, no end bit. The program is this one instruction; the finalizer's end
+  word is what ends the task, not anything in the compiled program.
+
+**A uniform matrix.** `gl_Position = u_mvp * a;` (vo_mvp) compiles to seven words:
+
+    0000  00000000 f8000940   nop [nosched]
+    0001  af998002 40c00dbc   movi: i0 = the attribute (pa0-pa3, lanes x,y from pair 0,
+                              z,w from pair 1, identity swizzle)
+    0002  cf44027c 08a40f84   fmul: r pair 61 = sa pair 9 * r pair 60
+    0003  cf451107 18b18f80   fop03 (class 0x03, h20-22 = 3)
+    0004  cf491105 18b18f80   fop03
+    0005  c00d110b 18b18181   fop03, dst o pair 0 (o0,o1)
+    0006  c04ed10c 18b18181   fop03, dst o pair 1 (o2,o3)
+
+The op itself is not decoded — the page's hardware dots are h20-22 = 0 or 1, and the
+class's other ops (h20-22 = 2, 3, 6) are **open**, and vo_mvp's four are h20-22 = 3 — the
+same fop03 the attribute shaders use (va3, va4, va2s2, va2s3, va3s3 all contain one,
+h20-22 = 2). Reading the words with the dot layout (A pair l0-5, A bank l30-31; dst pair
+l22-27, dst bank h0-1), the four carry bank 3 = sa in l30-31 — the matrix — and the last
+two carry dst bank 1 = o at pairs 0 and 1, gl_Position, which the movi has loaded the
+attribute into i0 for; that reading is inference, the op's own layout being open. What the
+fadd-family words read before anything writes them — r pair 60 in va3/va4/va2s3/vo_mvp,
+o pair 1 in va2s2, va3s2, vo_v2, vo_v3sets and the vc_* shaders — is the same **open**
+question the constant-materialization shaders raise: whether those banks mean o under
+class 0x01 at all — the page confirms bank code 1 = o for class 0x00 (fma) only, and
+class 0x01's bank codes were never probed — or a constant pair the compiler assumes. The
+words are recorded as emitted; the meaning stays open.
+
+**Register numbering.** The pa and o fields of the float classes count **pairs**: pair n
+is registers 2n and 2n+1 (the fma hardware section, confirmed, and class 0x01 keeps the
+fma's fields). The attribute words agree with the mask on the pa side: va2s2's second
+attribute sits at pa4,pa5 in the mask, and the fmul reads it as papair2 — pair 2, the
+slot's first pair. On the o side the dst pair numbers are hardware-confirmed for the fma's
+destination (pairs 1-4, "fma on hardware") and for class 0x01's dst (l22-23, M7/H9-H13);
+the o bank as a **source** under class 0x01 is the open question above. The integer
+classes count singles, as the page's "Register numbering by class" says, and nothing in
+the vertex programs touches them.
+
 ### 0x05: select (C 2026-12-14)
 
 Class 0x05 is the SGX545's move class, and on USSE2 the word it carries is the **select**

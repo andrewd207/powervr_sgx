@@ -68,7 +68,7 @@ static void kobj_test_vm_held_by_graveyard(struct kunit *test)
 
 	vm = pvrsgx_vm_create(sdev);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vm);
-	pb = dev_pb_get(sdev, 0x40);
+	pb = pvrsgx_pb_get(sdev, 0x40);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pb);
 	KUNIT_ASSERT_EQ(test, pvrsgx_pb_map(vm, pb), 0);
 	KUNIT_ASSERT_EQ(test, pvrsgx_kobj_new(sdev, &scratch, PVRSGX_KRANGE_3DPARAMS, 0x40,
@@ -121,7 +121,7 @@ static void kobj_test_vm_gone_first(struct kunit *test)
 
 	vm = pvrsgx_vm_create(sdev);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vm);
-	pb = dev_pb_get(sdev, 0x40);
+	pb = pvrsgx_pb_get(sdev, 0x40);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pb);
 	KUNIT_ASSERT_EQ(test, pvrsgx_pb_map(vm, pb), 0);
 	pvrsgx_pb_put(pb);
@@ -157,8 +157,8 @@ static void kobj_test_free_after_invalidate(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&sdev->graveyard));
 	KUNIT_EXPECT_FALSE(test, list_empty(&sdev->kobj_unmapped));
 	KUNIT_EXPECT_TRUE(test, pvrsgx_mmu_range_empty(sdev->kernel_mmu, addr, PAGE_SIZE));
-	KUNIT_EXPECT_EQ(test, sdev->fw.cache_control & PVRSGX_CC_INVAL_BIF_PT,
-			PVRSGX_CC_INVAL_BIF_PT);
+	KUNIT_EXPECT_EQ(test, sdev->fw.cache_control & PVRSGX_CC_INVAL_BIF_PT_FLAG,
+			PVRSGX_CC_INVAL_BIF_PT_FLAG);
 	KUNIT_EXPECT_FALSE(test, drm_mm_clean(&sdev->krange[PVRSGX_KRANGE_KDATA]));
 
 	/* No command since: still held. */
@@ -227,9 +227,9 @@ static void kobj_test_after_invalidate(struct kunit *test)
 	sdev->fw.cpu[PVRSGX_FW_CCBCTL] = ccbctl;
 	sdev->fw.cache_control = 0;
 
-	pvrsgx_ccb_after_invalidate(sdev, &t.w, PVRSGX_CC_INVAL_BIF_PT | PVRSGX_CC_INVAL_BIF_PD);
+	pvrsgx_ccb_after_invalidate(sdev, &t.w, PVRSGX_CC_INVAL_BIF_PT_FLAG | PVRSGX_CC_INVAL_BIF_PD_FLAG);
 	KUNIT_EXPECT_EQ(test, sdev->fw.cache_control,
-			PVRSGX_CC_INVAL_BIF_PT | PVRSGX_CC_INVAL_BIF_PD);
+			PVRSGX_CC_INVAL_BIF_PT_FLAG | PVRSGX_CC_INVAL_BIF_PD_FLAG);
 	pvrsgx_ccb_inval_reap(sdev, false);
 	KUNIT_EXPECT_FALSE(test, t.done);
 
@@ -242,7 +242,7 @@ static void kobj_test_after_invalidate(struct kunit *test)
 	/* Once the GPU is lost, nothing waits. */
 	t.done = false;
 	WRITE_ONCE(sdev->lost, true);
-	pvrsgx_ccb_after_invalidate(sdev, &t.w, PVRSGX_CC_INVAL_BIF_PT);
+	pvrsgx_ccb_after_invalidate(sdev, &t.w, PVRSGX_CC_INVAL_BIF_PT_FLAG);
 	KUNIT_EXPECT_TRUE(test, t.done);
 
 	sdev->fw.cpu[PVRSGX_FW_CCBCTL] = NULL;

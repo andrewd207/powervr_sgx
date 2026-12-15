@@ -51,12 +51,12 @@ static void ccb_test_inval_together(struct kunit *test)
 	static const u32 data[6] = { 1, 2, 3, 4, 5, 6 };
 	u64 seq;
 
-	sdev->fw.cache_control = PVRSGX_CC_INVAL_BIF_PD | PVRSGX_CC_INVAL_DATA;
+	sdev->fw.cache_control = PVRSGX_CC_INVAL_BIF_PD_FLAG | PVRSGX_CC_INVAL_DATA_FLAG;
 	KUNIT_ASSERT_EQ(test, pvrsgx_ccb_send(sdev, PVRSGX_KCMD_TA, data, &seq), 0);
 	KUNIT_EXPECT_EQ(test, seq, 1);
 	KUNIT_EXPECT_EQ(test, ccb_test_cmd(sdev, 0)[0], PVRSGX_KCMD_TA);
 	KUNIT_EXPECT_EQ(test, ccb_test_cmd(sdev, 0)[1],
-			PVRSGX_CC_INVAL_BIF_PD | PVRSGX_CC_INVAL_DATA);
+			PVRSGX_CC_INVAL_BIF_PD_FLAG | PVRSGX_CC_INVAL_DATA_FLAG);
 	KUNIT_EXPECT_EQ(test, ccb_test_cmd(sdev, 0)[2], 1);
 	KUNIT_EXPECT_EQ(test, sdev->fw.cache_control, 0);
 }
@@ -69,19 +69,19 @@ static void ccb_test_inval_together(struct kunit *test)
  */
 static void ccb_test_inval_split(struct kunit *test)
 {
-	struct pvrsgx_device *sdev = ccb_test_device(test, PVRSGX_QUIRK_BRN_28889);
+	struct pvrsgx_device *sdev = ccb_test_device(test, PVRSGX_QUIRK_BRN_28889_FLAG);
 	static const u32 data[6] = { 1, 2, 3, 4, 5, 6 };
 	u64 seq = 0;
 
-	sdev->fw.cache_control = PVRSGX_CC_INVAL_BIF_PD | PVRSGX_CC_INVAL_DATA;
+	sdev->fw.cache_control = PVRSGX_CC_INVAL_BIF_PD_FLAG | PVRSGX_CC_INVAL_DATA_FLAG;
 	KUNIT_EXPECT_EQ(test, pvrsgx_ccb_send(sdev, PVRSGX_KCMD_TA, data, &seq), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, ccb_test_cmd(sdev, 0)[0], PVRSGX_KCMD_PROCESS_QUEUES);
-	KUNIT_EXPECT_EQ(test, ccb_test_cmd(sdev, 0)[1], PVRSGX_CC_INVAL_BIF_PD);
+	KUNIT_EXPECT_EQ(test, ccb_test_cmd(sdev, 0)[1], PVRSGX_CC_INVAL_BIF_PD_FLAG);
 	KUNIT_EXPECT_EQ(test, ccb_test_cmd(sdev, 0)[2], 0);
 	KUNIT_EXPECT_EQ(test, ccb_test_cmd(sdev, 1)[0], 0);
 	KUNIT_EXPECT_EQ(test, seq, 0);
 	KUNIT_EXPECT_EQ(test, sdev->fw.cache_control,
-			PVRSGX_CC_INVAL_BIF_PD | PVRSGX_CC_INVAL_DATA);
+			PVRSGX_CC_INVAL_BIF_PD_FLAG | PVRSGX_CC_INVAL_DATA_FLAG);
 	/* A counting microkernel counts the no-op: the next job's completion waits for it. */
 	KUNIT_EXPECT_EQ(test, sdev->noops_sent, 1);
 }
@@ -89,13 +89,13 @@ static void ccb_test_inval_split(struct kunit *test)
 /* One kind of invalidate alone needs no split, with the quirk or without. */
 static void ccb_test_inval_alone(struct kunit *test)
 {
-	struct pvrsgx_device *sdev = ccb_test_device(test, PVRSGX_QUIRK_BRN_28889);
+	struct pvrsgx_device *sdev = ccb_test_device(test, PVRSGX_QUIRK_BRN_28889_FLAG);
 	static const u32 data[6];
 
-	sdev->fw.cache_control = PVRSGX_CC_INVAL_DATA;
+	sdev->fw.cache_control = PVRSGX_CC_INVAL_DATA_FLAG;
 	KUNIT_ASSERT_EQ(test, pvrsgx_ccb_send(sdev, PVRSGX_KCMD_TA, data, NULL), 0);
 	KUNIT_EXPECT_EQ(test, ccb_test_cmd(sdev, 0)[0], PVRSGX_KCMD_TA);
-	KUNIT_EXPECT_EQ(test, ccb_test_cmd(sdev, 0)[1], PVRSGX_CC_INVAL_DATA);
+	KUNIT_EXPECT_EQ(test, ccb_test_cmd(sdev, 0)[1], PVRSGX_CC_INVAL_DATA_FLAG);
 }
 
 /*
@@ -132,7 +132,7 @@ static void ccb_test_doorbell(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, pvrsgx_ccb_send(sdev, PVRSGX_KCMD_TA, data, NULL), 0);
 	regs = (u32 __force *)sdev->regs;
-	KUNIT_EXPECT_EQ(test, regs[SGX_CR_EVENT_KICK / 4], SGX_CR_EVENT_KICK_NOW);
+	KUNIT_EXPECT_EQ(test, regs[SGX_CR_EVENT_KICK / 4], SGX_CR_EVENT_KICK_NOW_FLAG);
 	KUNIT_EXPECT_EQ(test, regs[sdev->cr->event_kick2 / 4], 0);
 
 	KUNIT_ASSERT_NOT_NULL(test, f544);

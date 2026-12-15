@@ -5,6 +5,7 @@
  * The PDS programs that enter the microkernel, assembled at load.
  */
 
+#include <linux/bitfield.h>
 #include <linux/moduleparam.h>
 
 #include "pvrsgx_fw.h"

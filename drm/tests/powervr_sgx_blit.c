@@ -126,7 +126,8 @@
  *                              operand reads (A runs only if it holds A's task word)
  *                fill=mask     A's task word in the data words of mask (b0 word 0 .. b11)
  *                r<i><t>=v     task t's (a, b, c) emit register r<i> (0-5): a value, s the
- *                              destination's address, e its extents, x --tex's source (r4a etc. as before)
+ *                              destination's address, e its extents, x --tex's source, p its
+ *                              pitch as r2 takes it (r4a etc. as before)
  *                bare=1        the tasks are fa440700, their limms and the emit (or nop [end])
  *                              alone: no marks, counts, logs or wdf, so no task report
  *                lo<t>=v, hi<t>=v   task t's emit words (default the common ones); nr<t>=n
@@ -647,6 +648,15 @@ static uint32_t ta_vcol;
 #define RJ_PDS_ROWS			3u	/* the background programs' rows, as the transfer's */
 static uint32_t ta_rj, ta_rj_set, ta_rj_close = RJ_CLOSE_OFF_DEFAULT;
 static uint32_t rtds;	/* the render job's RT dataset */
+/*
+ * px=N (64, 128 or 256): the --ta render's target, N x N pixels, and its tiles (N / TA_TILE_PX
+ * a side, nx= and ny= after it still override). The region array's fixed layout holds up to
+ * 8 x 8 tiles (sgx544-a31.md, "Fifteenth round").
+ */
+#define TGT_PX_DEFAULT			64u
+#define TGT_PX_MAX			256u
+#define TA_TILE_PX			32u
+static uint32_t tgt_px = TGT_PX_DEFAULT;
 static const float ta_vcol_rg[3][2] = { { 1.0f, 0.0f }, { 0.0f, 1.0f }, { 0.0f, 0.0f } };
 /* hw1z=1: the region array's inside tiles start with word 1 (the stream pointer) 0, for the TA
  * to fill; the host streams are still written */
@@ -781,6 +791,8 @@ static int parse_ta(char *arg)
 			ta_rj_set = x;
 		else if (!strcmp(k, "rjclose"))
 			ta_rj_close = x;
+		else if (!strcmp(k, "px") && x >= TA_TILE_PX && x <= TGT_PX_MAX && !(x % TA_TILE_PX))
+			tgt_px = x, ta_nx = ta_ny = x / TA_TILE_PX;
 		else if (!strcmp(k, "vx2") && x <= 1)
 			ta_vx2 = x;
 		else if (!strcmp(k, "vbva"))
@@ -927,6 +939,12 @@ static uint32_t eot_mark_addr;
 #define SR_SEL_SRC1_HI		1
 #define SR_SEL_SRC2_LO		2
 #define SR_SEL_SRC2_HI		3
+/*
+ * The end-of-tile task's r2: the destination's pitch in 8-byte units, less one (0x1f for the
+ * 64-pixel, 0x3f for the 128-pixel target; sgx544-a31.md, "Fifteenth round"). r2<task>=p.
+ */
+#define EOT_PX_BYTES		4u
+#define EOT_R2_PITCH_UNIT_BYTES	8u
 /* The end-of-tile task's r5, the target's extents: width minus one, height minus one above. */
 #define EOT_R5_WIDTH_MASK	GENMASK(11, 0)
 #define EOT_R5_HEIGHT_SHIFT	12
@@ -1425,9 +1443,13 @@ static uint32_t pe3_task(uint32_t *w, int k, const struct sgxtex_surface *dst)
 	for (int i = 0; i < 6; i++) {
 		if (eot_r_set[i] && i != 4)
 			r[i] = eot_r_val[i];
-		/* r<i><task>=: 1 a value, 2 the destination's address, 3 its extents, 4 --tex's source */
+		/*
+		 * r<i><task>=: 1 a value, 2 the destination's address, 3 its extents, 4 --tex's
+		 * source, 5 its pitch as the emit's r2 takes it
+		 */
 		if (pe3c.rk[k][i])
-			r[i] = pe3c.rk[k][i] == 4 ? tex_src_va : pe3c.rk[k][i] == 2 ? dst->addr :
+			r[i] = pe3c.rk[k][i] == 5 ? dst->pitch * EOT_PX_BYTES / EOT_R2_PITCH_UNIT_BYTES - 1 :
+			       pe3c.rk[k][i] == 4 ? tex_src_va : pe3c.rk[k][i] == 2 ? dst->addr :
 			       pe3c.rk[k][i] == 3 ?
 			       FIELD_PREP(EOT_R5_WIDTH_MASK, dst->w - 1) |
 			       ((uint32_t)(dst->h - 1) << EOT_R5_HEIGHT_SHIFT) : pe3c.rkv[k][i];
@@ -3430,7 +3452,7 @@ static int parse_pe3(char *arg)
 		else if (t[0] == 'r' && t[1] >= '0' && t[1] <= '5' && t[2] >= 'a' && t[2] <= 'c' && !t[3]) {
 			int i = t[1] - '0', j = t[2] - 'a';
 
-			pe3c.rk[j][i] = *v == 's' ? 2 : *v == 'e' ? 3 : *v == 'x' ? 4 : 1;
+			pe3c.rk[j][i] = *v == 's' ? 2 : *v == 'e' ? 3 : *v == 'x' ? 4 : *v == 'p' ? 5 : 1;
 			pe3c.rkv[j][i] = x;
 		} else if (!strcmp(t, "c2"))
 			pe3c.c2 = !!x;
@@ -4066,7 +4088,7 @@ int main(int argc, char **argv)
 	syncobj = sc.handle;
 	if (ta_rj_set) {	/* rj=: the render job's dataset, the target's size */
 		struct drm_powervr_sgx_ioctl_create_rt_dataset_args rd = {
-			.context_handle = ctx, .width = PROBE_TARGET_PX, .height = PROBE_TARGET_PX,
+			.context_handle = ctx, .width = tgt_px, .height = tgt_px,
 		};
 
 		if ((e = xioctl(DRM_IOCTL_POWERVR_SGX_CREATE_RT_DATASET, &rd)))
@@ -4130,7 +4152,7 @@ int main(int argc, char **argv)
 	tex_src_va = src.va;
 	if (pad)
 		bo(DRM_POWERVR_SGX_HEAP_GENERAL, pad);
-	sb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 64 * 64 * 4);
+	sb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, tgt_px * tgt_px * 4);
 	if (verbose)
 		printf("clear/copy destination at 0x%08x\n", sb.va);
 	if (core_cfg.usse2 && probe_set && !probe_addr) {
@@ -4296,6 +4318,9 @@ int main(int argc, char **argv)
 			((uint32_t *)src.cpu)[y * 64 + x] = tex_mode ? tex_col : pattern(x, y);
 	s_src.addr = src.va;
 	s_copy.addr = sb.va;
+	s_copy.w = s_copy.h = s_copy.pitch = tgt_px;
+	if (tgt_px != TGT_PX_DEFAULT)	/* px=: the render's check covers the whole target */
+		clear_w = tgt_px;
 	s_tw.addr = tw.va;
 	s_tw.layout = SGXTEX_LAYOUT_TWIDDLED;
 	s_lin.addr = lin.va;
@@ -4320,7 +4345,7 @@ int main(int argc, char **argv)
 			each_apply(r);
 			printf("--each round %u: %s\n", r, each_spec[r % each_n]);
 		}
-		for (uint32_t i = 0; i < 64 * 64; i++)
+		for (uint32_t i = 0; i < tgt_px * tgt_px; i++)
 			((uint32_t *)sb.cpu)[i] = dst_fill;
 		if (prefill_set)
 			for (uint32_t y = 0; y < 16; y++)
@@ -4364,8 +4389,8 @@ int main(int argc, char **argv)
 				printf("probe r1: 0x%08x (stored at the probe page + %u)\n",
 				       ((volatile uint32_t *)probeb.cpu)[PROBE_R1_OFF_BYTES / 4], PROBE_R1_OFF_BYTES);
 			if (tex_mode)
-				tex_order(&sb, 64 * 64);
-			bad |= check("clear", e, &sb, clear_w, clear_w, 64,
+				tex_order(&sb, tgt_px * tgt_px);
+			bad |= check("clear", e, &sb, clear_w, clear_w, tgt_px,
 				     tex_mode ? tex_texel : clear_colour);
 		if (probe_file && (ta_3d || copy_mode))
 			probe_report(&sb);

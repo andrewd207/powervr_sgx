@@ -1462,15 +1462,17 @@ static int scene_load(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
 }
 
 /*
- * Bring-up (SGX544 render job, default 0): the DPM work a working render does
- * around the 3D's free-list load, before its 3D starts (sgx544-a31.md,
- * "Eighteenth round"; read as moving the scene's DPM state, the per-macrotile
- * page lists, over to the 3D's context, which a 3D crossing a macrotile
- * boundary returns pages from).
- *  b0: before the hand-over: 0x0630 the slot less b3 and 0x062c the scene's state
- *      page; a clear with b0 toggled; 0x065c = 1; a store; a clear; a load with
- *      b0 toggled; 0x065c = 0.
- *  b1: after it: 0x063c = 2, committed (master 0x4a58 b0 clear, 0x06a4 = 1, a wait
+ * A render scene's DPM state, the per-macrotile page lists, moved over to the
+ * 3D's context before the hand-over, which a 3D crossing a macrotile boundary
+ * returns pages from (sgx544-a31.md, "Eighteenth round"; every render job since
+ * round 28): 0x0630 the slot less b3 and 0x062c the scene's state page; a clear
+ * with b0 toggled; 0x065c = 1; a store; a clear; a load with b0 toggled;
+ * 0x065c = 0 (scene_dpm_move()).
+ *
+ * Bring-up (SGX544 render job, default 0): more of the DPM work a working
+ * render does around the 3D's free-list load, before its 3D starts.
+ *  b0: none (the move above, which every render job now runs).
+ *  b1: after the hand-over: 0x063c = 2, committed (master 0x4a58 b0 clear, 0x06a4 = 1, a wait
  *      for EVENT_STATUS b0, acked, 0x4a58 back), and 0x0658 = 1.
  *  b2: before the hand-over: master 0x4800's b31 set.
  *  b3: without b1: 0x0658 = 1 alone, after the hand-over.
@@ -1479,8 +1481,7 @@ static int scene_load(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
  *      above), written with the hand-over.
  */
 module_param_named(sgx544_ta_render_dpm, pvrsgx_sgx544_ta_render_dpm, uint, 0644);
-MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): the render's DPM steps around the hand-over: b0 the state moved to the 3D, b1 0x063c = 2 committed and 0x0658 = 1, b2 master 0x4800 b31, b3 0x0658 = 1 alone, b4 the commit alone, b5 each core's 0x04c0 a zeroed page (default 0)");
-#define SGX544_TA_RENDER_DPM_MOVE_FLAG		BIT(0)
+MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): more of the render's DPM steps around the hand-over: b0 none (the move is always done), b1 0x063c = 2 committed and 0x0658 = 1, b2 master 0x4800 b31, b3 0x0658 = 1 alone, b4 the commit alone, b5 each core's 0x04c0 a zeroed page (default 0)");
 #define SGX544_TA_RENDER_DPM_COMMIT_FLAG	BIT(1)
 #define SGX544_TA_RENDER_DPM_MASTER_FLAG	BIT(2)
 #define SGX544_TA_RENDER_DPM_0658_FLAG		BIT(3)	/* 0x0658 = 1 alone, without b1's commit */
@@ -1544,7 +1545,7 @@ static int scene_dpm_move(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta, 
 	if (err)
 		return err;
 	ta_wr(sdev, SGX544_TA_DPM_065C, SGX544_TA_DPM_065C_OFF_VAL);
-	drm_info(&sdev->base, "ta: DPM state moved to the 3D\n");
+	drm_dbg(&sdev->base, "ta: DPM state moved to the 3D\n");
 	return 0;
 }
 
@@ -1581,11 +1582,9 @@ static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	u32 rd = READ_ONCE(pvrsgx_sgx544_ta_render_dpm);
 	int err;
 
-	if (rd & SGX544_TA_RENDER_DPM_MOVE_FLAG) {
-		err = scene_dpm_move(sdev, job->transfer.ta, pd);
-		if (err)
-			return err;
-	}
+	err = scene_dpm_move(sdev, job->transfer.ta, pd);
+	if (err)
+		return err;
 	if (rd & SGX544_TA_RENDER_DPM_MASTER_FLAG)
 		ta_wr(sdev, SGX544_MASTER_4800, sgx_rd(sdev, SGX544_MASTER_4800) | SGX544_MASTER_4800_B31_FLAG);
 	if (job->transfer.ta->buf_04c0) {

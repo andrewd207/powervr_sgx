@@ -912,7 +912,11 @@ struct drm_powervr_sgx_cmd_ta_kick {
 	/** @head: The common head. */
 	struct drm_powervr_sgx_cmd_head head;
 
-	/** @vdm_base: Start of the kick's VDM control stream. */
+	/**
+	 * @vdm_base: Start of the kick's VDM control stream: aligned to 4 with
+	 * 4 bytes mapped; on the SGX544, aligned to 16 with 4 KiB mapped from
+	 * it, else -EINVAL.
+	 */
 	__u64 vdm_base;
 };
 

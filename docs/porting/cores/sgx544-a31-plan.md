@@ -642,9 +642,11 @@ tiles). What the two-core path has, all in the default build:
   (0x8008 | 0xc008, b0); the end commit masks master 0x4a58 b0.
 
 Open:
-- The full DPM set (`RDPM` 3: 0x063c = 2 committed, 0x0658 = 1) draws every tile and raises
-  b18, but no b0 ever comes, so the render doesn't complete. A commit at b18 (0x06a4 = 1)
-  doesn't raise one either.
+- Parked (round 28): the full DPM set (`RDPM` 3: 0x063c = 2 committed, 0x0658 = 1) draws
+  every tile and raises b18, but no b0 ever comes, so the render doesn't complete. A commit
+  at b18 (0x06a4 = 1) doesn't raise one either. The hardware's one-macrotile renders have
+  0x0658 = 0, and render jobs run the move-only set, which completes (the default since
+  round 28).
 - The blit's per-core arrays start as copies of core 0's. What the hardware's arrays hold
   before the TA hasn't been compared.
 - Mesa still sends one array.

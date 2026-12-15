@@ -527,6 +527,21 @@ and the clear itself came out wrong. Changes since:
   - It lists the rows that differ from the expected triangle, and it passes only when all
     1326 pixels are red.
 
+**Round 23 (tablet):** all four variants passed: 1326 red pixels, box (8,8)-(58,58), a blue
+clear.
+
+**Targets past one macrotile (C 2026-12-15, PC only).** The kernel takes
+`region_headers_core_stride` (sgx544-a31.md round 27).
+- A frame whose TA pass covers more than 4 x 4 tiles gets one region array per core: two,
+  0x300 apart, each starting as core 0's words. The job passes that stride.
+- One macrotile or less, or the 3D alone, keeps one array and stride 0, the form every such
+  run took.
+- The last tile, the region bound, the TA clip and the end-of-tile pitch and extents follow
+  the target. The region array's 8 x 8 tiles (256 x 256) stay the limit.
+- Golden tests cover 64, 128 and 256.
+- sgx_tri544 takes `size=64|128|256` (the blit's triangles: 1326, 6216 and 29161 pixels)
+  and `full`, a triangle over the whole target.
+
 ### M3. The first clear and flat triangle through Mesa
 
 - **Files:**

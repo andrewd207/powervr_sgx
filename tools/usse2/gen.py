@@ -369,9 +369,68 @@ def fb():
     return out
 
 
+def lfrag(name, decl, body, prec="highp"):
+    """A fragment shader declaring only the varyings given (the list A sweep)."""
+    return (f"@frag {name}\nprecision {prec} float;\n{decl}"
+            f"void main() {{ {body} }}\n")
+
+
+def lvert(name, decl, body):
+    return f"@vert {name}\n{decl}void main() {{ {body} }}\n"
+
+
+def varyings():
+    """The iteration list (docs, "Varyings: the iteration list"). One
+    property per shader: the number, the size, the precision, the order, the
+    use of a varying, and a texture sample after it. The vertex half records
+    which o registers the varyings follow gl_Position in."""
+    L = "#extension GL_EXT_shader_texture_lod : enable\n"
+    V4 = "varying vec4 v0;\n"
+    out = []
+    for n in range(1, 5):
+        d = "".join(f"varying vec4 v{i};\n" for i in range(n))
+        e = " + ".join(f"v{i}" for i in range(n))
+        out.append(lfrag(f"vy_{n}v4", d, f"gl_FragColor = {e};"))
+    out.append(lfrag("vy_1f", "varying float v0;\n", "gl_FragColor = vec4(v0);"))
+    out.append(lfrag("vy_1v2", "varying vec2 v0;\n", "gl_FragColor = vec4(v0, 0.0, 1.0);"))
+    out.append(lfrag("vy_1v3", "varying vec3 v0;\n", "gl_FragColor = vec4(v0, 1.0);"))
+    out.append(lfrag("vy_21", "varying vec2 v0; varying vec4 v1;\n",
+                     "gl_FragColor = vec4(v0, v1.zw);"))
+    out.append(lfrag("vy_41", "varying vec4 v0; varying float v1;\n",
+                     "gl_FragColor = v0 + vec4(v1);"))
+    # a varying uses the components it is read with in an expression
+    out.append(lfrag("vy_vone", V4, "gl_FragColor = vec4(v0.xy, 0.0, 1.0);"))
+    out.append(lfrag("vy_vtwo", V4, "gl_FragColor.yz = v0.yz;"))
+    # precision: the entry's format, and the highp move class
+    out.append(lfrag("vy_m", V4, "gl_FragColor = v0;", prec="mediump"))
+    out.append(lfrag("vy_m32", "varying vec2 v0; varying vec4 v1;\n",
+                     "gl_FragColor = vec4(v0, v1.zw);", prec="mediump"))
+    out.append(lfrag("vy_hm", "varying mediump vec4 v0;\n", "gl_FragColor = v0;"))
+    out.append(lfrag("vy_l", V4, "gl_FragColor = v0;", prec="lowp"))
+    # a plain sample after iterations, and nothing but the sample
+    out.append(lfrag("vy_s", V4 + "uniform sampler2D s;\n",
+                     "gl_FragColor = texture2D(s, v0.xy);"))
+    out.append(lfrag("vy_vs", "varying vec4 v0; varying vec2 v1; uniform sampler2D s;\n",
+                     "gl_FragColor = texture2D(s, v0.xy) + vec4(v1, 0.0, 1.0);"))
+    out.append(lfrag("vy_sv", "varying vec2 v0; varying vec4 v1; uniform sampler2D s;\n",
+                     "gl_FragColor = texture2D(s, v0) + vec4(v1.g);"))
+    out.append(lfrag("vy_dep", V4 + "uniform sampler2D s;\n",
+                     "gl_FragColor = texture2D(s, v0.xy * 2.0);"))
+    out.append(xfrag("vy_lod", L, "gl_FragColor = texture2DLodEXT(s, a.xy, 0.0) + a.zwzw;"))
+    # the vertex half: which o pairs each varying follows position in
+    P = "attribute vec4 p;\n"
+    out.append(lvert("vy_v1", P + V4, "gl_Position = p; v0 = p.yxzw;"))
+    out.append(lvert("vy_v2", P + V4 + "varying vec4 v1;\n",
+                     "gl_Position = p; v0 = p.yxzw; v1 = p.zwxy;"))
+    out.append(lvert("vy_v21", P + V4 + "varying vec2 v1;\n",
+                     "gl_Position = p; v0 = p; v1 = p.zw;"))
+    return out
+
+
 def main():
     import sys
-    fams = (moves, consts, alu, fmad, fma_width, integer, flow, memory, texture, vmovs, ext)
+    fams = (moves, consts, alu, fmad, fma_width, integer, flow, memory, texture, vmovs, ext,
+            varyings)
     if sys.argv[1:] == ["--rewrite-bases"]:
         fams = (rewrite_bases,)
     elif sys.argv[1:] == ["--consts"]:

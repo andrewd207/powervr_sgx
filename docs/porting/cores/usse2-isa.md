@@ -2603,3 +2603,107 @@ probe page and read back (**hardware**, 2026-12-11):
 Why the extra unit without moe (a default pre-increment, as the SGX545 docs describe the
 increment modes) is a **guess**; the microkernel can write every access with `[moe]` and
 base + 4·i.
+### Varyings: the iteration list (C 2026-12-15)
+
+**Status: spec side. Nothing here has run on the GPU.** How a fragment program tells
+the driver's pixel task, through its USP, which varying reaches which pa register, in
+what format, and which iteration samples a texture. 102 shaders (99 fragment, 3
+vertex), written into
+`firmware/work/usse2/lab/varypa/` (`vp*.glsl`, `ext*.glsl`, `src*.glsl`, one compile
+per group), each one varying declaration changed in one way from the next — the number
+of vec4s, a varying's size, its precision, its order, whether it is moved to the
+output or read in an expression, and a `texture2D` after it — with five vertex shaders
+for the o side. The USP was read as raw u16s (`lab/varypa/uspdump.sh`,
+`uspfield.sh`): its header is 0x8c bytes, list A starts there, and an entry is 12
+bytes, three 32-bit words. Bit values come from the files, not from a tool run,
+wherever a run would mix two answers into one bit; the two runs kept warn only on
+what their notes below say.
+
+**List A, the iteration list.** The entry count is at 0x4e; the entries follow from
+0x8c. A highp varying is one entry of one register per component; a mediump or lowp
+one is one entry per two components and the entries share a register (a vec4 is two
+entries of 2 components in 2 registers), the vertex side's input mask measured from the
+other end. Each word's halves are 16-bit fields. The entries of six shaders, as the
+three words:
+
+    00040004 00010004 00040004   a vec4, the first varying (iterator 1)
+    00040004 00020004 00040004   a second vec4: the iterator only
+    00040004 00010002 00020002   a vec2 at highp
+    00040004 00010001 00010002   a float at highp — 2 registers for one component
+    00040004 00020001 00020001   a vec4 read only in an expression (`v0.xy`, `v0.yz`)
+    00040002 00010004 00020002   a mediump vec4,
+    00040002 00020004 00020002     then its second entry
+    00040002 00020002 00020001   a mediump vec2 after a mediump vec2
+    00040002 00010002 00010002   a mediump vec2 after a highp vec4
+    00000000 00020001 00020002   a sample after a highp vec4
+    00000000 00010000 00010000   a sample and nothing else
+
+- word 0, bits 0-15: **flags and sampler**. A varying: sampler 0, flags 4; a sample:
+  sampler 0, flags 0. A highp float entry's first flag is set (5) and, in a shader
+  whose half float turns into a constant (a lone float written to all four components),
+  its second is too (6): flags that follow the shader's use of the varying, not the
+  varying — **open**. The smp sweep's iterator numbers 16 and 17 are this field at
+  its bits 4 and 5 (the sampler's 2-3 is 0 there too), and a varying's iterator value
+  of 1 sits at bits 16-31 (next bullet), so the iterator's place is the half above and
+  the sweep's 16s are this field's flags.
+- word 0, bits 16-31: **the iterator**, 1 up. A varying's iterator is its place in
+  the order the entries take registers, 1, 2, 3, 4 for four vec4s — also when only
+  one is read. With mixed sizes the smaller is 1: `vec4 a; vec2 b` reads a as 2 and
+  b as 1, `vec2 a; vec4 b` reads a as 1 and b as 2 in the declaration's order.
+  **probable**.
+- word 1, bits 0-15: **components**; word 1, bits 16-31: **format**, 1 = F32,
+  2 = F16 (mediump and lowp). A highp varying always has components = registers and
+  format 1; a sampled entry has 1 or 4 components and format 0.
+- word 2, bits 16-31: **registers**, the pa registers the entry takes: components
+  1-4 at highp, half at F16, 2 for a sample. **corpus** (components 1-4 and registers
+  1-4 from four declarations each, format and components 1, 2 and 0, the mediump
+  packing from 8 shaders).
+- The sample's entry comes after the varyings. A highp vec4 followed by a float (five
+  registers) is misread by the compiler's own program, so the packing rule at the
+  odd boundary is unverified.
+
+**The header.** The PA count at 0x44 is the entries' registers summed in the shaders
+whose list is varyings only, and the highest register the program reads plus one in
+the others (`vec2 a; vec4 b` reads its vec4 at pair 1). It is no iteration field: a
+sample-only program counts the entry's registers, the program does the sample alone.
+0x14 is 2 in a shader whose only list entry is a sample and 0 otherwise. **open**.
+
+**Where the value is moved from.** A bare highp vec4 varying moved to the output is
+one class 0x08 word, `a01d8002 40800c3e`, and **the same word for the first to the
+fifth varying of one, two, three, four and five declared**: the move names neither its
+entry nor its pa register (manifest `vary-src-paer`: the label by which varying is
+moved prints no field, five identical words; the same thing the vertex side's 0x07
+move does with its attribute). A mediump varying moved to the output is one word too
+(`a01d8000 40810a3e`, the mediump form of the same class). A varying read in an
+expression instead goes through class 0x01 and class 0x08 words that do name its
+pair; and `vec2 a; vec4 b` reads b's pair 1 *with one register of pa base*
+(`af998104 40c00dbc` against a bare vec4's `af998002 40c00dbc`), the same mismatch as
+above.
+
+**The vertex side.** The o registers follow gl_Position in declaration order, two
+components to a pair. Position is o0-o3 (the 0x07 move's slot 0), the first varying
+o4-o7 (slot 1), the second o8-o11 (slot 2): the vmovs' `l19-21` are 0, 1, 2 for the
+three. A two-component varying takes one pair (o8,o9) through the class 0x08
+stall-writing word `a0c00100 50810009`; a three-component one takes o8,o9 and a
+one-register write of o10. In `vec2 a; vec4 b` the order is the declaration's: a one
+pair at o4,o5, b at o6-o9. **corpus** (five shaders).
+
+**Sample or not.** In a shader whose only list entry is a sample, the fragment program
+is empty (`main 0`): the pixel task does the regeneration sample alone before the
+program runs. With varyings in the list the sample is one more entry after them,
+flags 0. A sample's components and registers are 1 and 1 in `texture2D(s, a.xy)`
+alone, and 2 and 2 with a varied vec2 coordinate, and 1 and 2 with a vec2 coordinate
+and `gl_FragCoord` read; with another varying read in the same expression
+(`texture2D(s, a.xy) + b`) it is 1 and 4, and the coordinate's own varying then reads
+four registers instead of four-or-one. Two renderings of the sample's coordinate are
+therefore in play, and which applies when is **open**. A read that is not a plain one
+— a computed coordinate (`a.xy * 2.0`) or an explicit lod — is an ordinary class 0x1c
+`smp` word in the main program, and list A keeps the varyings only. **probable**.
+
+Manifests: `vary-precision` (a bare varying's move by precision: the word is a class
+0x08 form of 8, 13 and 14 at highp, mediump and lowp, and 15 for a partial write;
+four values, no field printed, the forms' own fields being the float classes'),
+`vary-src-paer`. **Open:** why a sample takes 1 or 2 registers in one rendering and 4
+in the other; what flags 5 and 6 mean; what 0x14 counts; and which PDS DOUTI source
+each iterator maps to (the list gives the order, not the PDS's number).
+

@@ -472,6 +472,19 @@ units, a fault for next-instruction relative).
 
 ## The float classes
 
+#### Control flow on hardware (C 2026-12-14)
+
+Probes in `lab/flow/probe/`, each run on the copy's pixel task (4096 pixels).
+- **Branch target: confirmed.** A forward `br #2` at index 1, over a `limm o0` at index 2, to the end at index 3. o0 kept its sentinel (0x515) on all 4096 pixels: the target counts 64-bit instructions from the branch itself. No fault.
+- **Predicates: not settled.** The probe is a test `fsub.lt p0` (the compiler's fwhile word, with its operands rewritten), then `limm o0, #0x111` guarded by p0 and `limm o0, #0x222` guarded by !p0.
+  - **Test true** (r0 = 2 < r1 = 3): 0x111 on 4080 of 4096 pixels.
+  - **Test false** (inputs swapped): 0x111 again, on 4024 of 4096 pixels.
+  - **What this suggests:** the limm's predicate field (h9-11) gates the write per pixel, since the two limms never both ran on the same pixel's majority. But p0 did not follow the test's inputs, and it differs from pixel to pixel with identical inputs.
+  - **Readings to tell apart:**
+    - this test word does not write p0 as built, which points to the operand rewrite, h12-15 or the channel field;
+    - or p0 holds whatever an earlier task left there.
+  - Next: dump the per-pixel values, and set p0 from a known state first.
+
 ### 0x00-0x01: the float multiply-add family (oracle, 2026-12-13, revised 2026-12-13, sources swept 2026-12-13)
 
 The compiler's float multiply-add family — `a*b+c` (fma), `a+b` (add), `a*b` (mul) — is
@@ -944,6 +957,11 @@ changes one bit:
 - h13 set: r3 = 9.0, not the 11.0 an addend lane select would give. So **h13 is not the
   addend's lane**: it moves a product source's lane 1, and which one is open (both read pair 0).
   The compiler reading below is **withdrawn** for h13.
+- A second probe (`h13_split`) gives the two product sources different pairs: srca pair 0 (r0 = 2, r1 = 3), srcb pair 1 (r2 = 5, r3 = 7), addend pair 0, destination pair 2.
+  - The control word gives lane 1 = 24.0 (3 * 7 + 3).
+  - With h13 set it gives **21.0**: not 17.0 (srca moved) and not 18.0 (srcb moved), but 3 * 7 + 0.
+  - The first probe fits the same reading, 9.0 = 3 * 3 + 0.
+  - So with h13 set, **lane 1's addend reads 0.0** and the products are untouched. This is **probable** (two probes, one value each). The line above that has it moving a product source is wrong.
 - l19-20 set: 12.0, unchanged. **Inert** in this probe.
 
 All 4096/4096, no faults.

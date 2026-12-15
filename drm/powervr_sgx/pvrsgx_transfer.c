@@ -3,16 +3,20 @@
 
 #include <drm/drm_file.h>
 
+#include <linux/bitfield.h>
+#include <linux/math.h>
 #include <linux/module.h>
 #include <linux/seq_buf.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/xarray.h>
 
 #include <uapi/drm/powervr_sgx_drm.h>
 
 #include "pvrsgx_cmd.h"
 #include "pvrsgx_cmd_checks.h"
 #include "pvrsgx_device.h"
+#include "pvrsgx_drv.h"
 #include "pvrsgx_fw.h"
 #include "pvrsgx_fwif.h"
 #include "pvrsgx_job.h"
@@ -175,6 +179,153 @@ int pvrsgx_transfer_job_init(struct drm_file *file, struct pvrsgx_job *job,
 	err = pvrsgx_check_transfer(&tj->xfer);
 	/* The TA's context, sized from the tile range; NULL when the job named none. */
 	return err ?: pvrsgx_ta_job_init(job);
+}
+
+/*
+ * The SGX544's render job (sgx544-a31-plan.md, stage 7, "The SGX544 render
+ * job"): a render context, an RT dataset, the render command with
+ * DRM_POWERVR_SGX_EXT_SGX544_RENDER and one TA kick or none. The core's only
+ * proven render is the transfer with DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS
+ * and DRM_POWERVR_SGX_EXT_SGX544_TA, so the render becomes that transfer: the
+ * kernel's TA pass, then the 3D over the region headers.
+ */
+#define SGX544_RENDER_TILE_LOG2		5	/* 32-pixel tiles, as the TA's */
+#define SGX544_RENDER_MAX_KICKS		1	/* the TA pass takes one stream */
+
+int pvrsgx_transfer_sgx544_from_render(const struct pvrsgx_cmd_render_all *r, u64 r_present,
+				       const struct drm_powervr_sgx_cmd_ta_kick *kick,
+				       u32 width, u32 height,
+				       struct pvrsgx_cmd_transfer_all *x, u64 *x_present)
+{
+	const struct drm_powervr_sgx_ext_sgx544_render *e = &r->sgx544_render;
+
+	if (!(r_present & BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_RENDER)) || !width || !height)
+		return -EINVAL;
+	/* No ZLS and no depth bias are programmed on this core yet. */
+	if (r->base.depth_addr || r->base.stencil_addr || r->base.depth_bias_units ||
+	    r->base.depth_bias_factor_f32)
+		return -EOPNOTSUPP;
+
+	memset(x, 0, sizeof(*x));
+	x->base.head.size = sizeof(x->base);
+	x->base.bg_block_addr = e->bg_block_addr;
+	x->base.pixel_event_pds_addr = r->base.pixel_event_pds_addr;
+	x->base.pixel_event_pds_rows = r->base.pixel_event_pds_rows;
+	/* The whole target, from tile (0, 0). */
+	x->base.last_tile_x = DIV_ROUND_UP(width, BIT(SGX544_RENDER_TILE_LOG2)) - 1;
+	x->base.last_tile_y = DIV_ROUND_UP(height, BIT(SGX544_RENDER_TILE_LOG2)) - 1;
+	x->base.bg_depth_f32 = r->base.bg_depth_f32;
+
+	x->sgx544_transfer_regions.base.name = DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS;
+	x->sgx544_transfer_regions.region_headers_addr = e->region_headers_addr;
+	*x_present = BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS);
+	if (kick) {
+		x->sgx544_ta.base.name = DRM_POWERVR_SGX_EXT_SGX544_TA;
+		x->sgx544_ta.vdm_addr = kick->vdm_base;
+		x->sgx544_ta.width = width;
+		x->sgx544_ta.height = height;
+		*x_present |= BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_TA);
+	}
+	return 0;
+}
+
+/* The RT dataset's size: all an SGX544 render takes from it. */
+static int sgx544_render_rtds_size(struct drm_file *file, struct pvrsgx_job *job, u32 handle,
+				   u32 *width, u32 *height)
+{
+	struct xarray *xa = &to_pvrsgx_file(file)->rtds;
+	struct pvrsgx_rt_dataset *s;
+	int err = 0;
+
+	/* Destroying it erases it under this lock first, so it lives while held. */
+	xa_lock(xa);
+	s = xa_load(xa, handle);
+	if (!s)
+		err = -ENOENT;
+	else if (s->ctx != job->ctx)
+		err = -EINVAL;
+	else if (s->samples > 1)
+		err = -EOPNOTSUPP;
+	if (!err) {
+		*width = s->w;
+		*height = s->h;
+	}
+	xa_unlock(xa);
+	return err;
+}
+
+int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job *job,
+				       const struct drm_powervr_sgx_job *in)
+{
+	struct pvrsgx_device *sdev = job->ctx->sdev;
+	const struct pvrsgx_cmd_def *rdef = pvrsgx_cmd_def(sdev, PVRSGX_CMD_RENDER);
+	const struct pvrsgx_cmd_def *kdef = pvrsgx_cmd_def(sdev, PVRSGX_CMD_TA_KICK);
+	const struct pvrsgx_cmd_def *tdef = pvrsgx_cmd_def(sdev, PVRSGX_CMD_TRANSFER);
+	struct pvrsgx_render_job *rj = &job->render;
+	struct pvrsgx_transfer_job *tj = &job->transfer;
+	struct drm_powervr_sgx_cmd_ta_kick *kicks;
+	struct pvrsgx_vm *vm = job->ctx->vm;
+	struct pvrsgx_cmd_ctx cctx = {};
+	u64 present, kick_present;
+	u32 width, height;
+	int err;
+
+	if (in->flags & ~DRM_POWERVR_SGX_SUBMIT_JOB_RENDER_FLAGS_MASK)
+		return -EINVAL;
+	/* A render context on this core also has a transfer's ring (pvrsgx_job.c). */
+	if (!job->ctx->render || !job->ctx->transfer)
+		return -EINVAL;
+	if (in->ta_kicks.count > SGX544_RENDER_MAX_KICKS)
+		return -EOPNOTSUPP;
+	if (!rdef || !kdef || !tdef)
+		return -EOPNOTSUPP;
+	err = sgx544_render_rtds_size(file, job, in->rt_dataset_handle, &width, &height);
+	if (err)
+		return err;
+
+	cctx.heaps[PVRSGX_CMD_HEAP_PDS_PIXEL].base = pvrsgx_heaps(sdev)->pds_pixel.base;
+	cctx.heaps[PVRSGX_CMD_HEAP_PDS_PIXEL].size =
+		pvrsgx_heaps(sdev)->pds_pixel.end - pvrsgx_heaps(sdev)->pds_pixel.base;
+	cctx.limits[PVRSGX_CMD_LIMIT_TILES_X] = XFER_TILES_X_MAX;
+	cctx.limits[PVRSGX_CMD_LIMIT_TILES_Y] = XFER_TILES_Y_MAX;
+	cctx.rt_pad_width = round_up(width, BIT(SGX544_RENDER_TILE_LOG2));
+	cctx.rt_pad_height = round_up(height, BIT(SGX544_RENDER_TILE_LOG2));
+	cctx.mapped = pvrsgx_cmd_mapped;
+	cctx.priv = vm;
+
+	err = pvrsgx_cmd_copy(rdef, in->cmd, &rj->render, &present);
+	err = err ?: pvrsgx_cmd_take(sdev, rdef, &cctx, vm, &rj->render, present);
+	if (err)
+		return err;
+
+	kicks = pvrsgx_obj_array_get(&in->ta_kicks, sizeof(*kicks), SGX544_RENDER_MAX_KICKS);
+	if (IS_ERR(kicks))
+		return PTR_ERR(kicks);
+	if (kicks) {
+		err = pvrsgx_cmd_take_elem(kdef, &kicks[0], in->ta_kicks.stride, &rj->kick[0],
+					   &kick_present);
+		err = err ?: pvrsgx_cmd_take(sdev, kdef, &cctx, vm, &rj->kick[0], kick_present);
+		kvfree(kicks);
+		if (err)
+			return err;
+		rj->nkicks = SGX544_RENDER_MAX_KICKS;
+	}
+
+	/* The transfer the blit sends, checked by the transfer's own tables. */
+	err = pvrsgx_transfer_sgx544_from_render(&rj->render, present,
+						 rj->nkicks ? &rj->kick[0].base : NULL,
+						 width, height, &tj->xfer, &present);
+	err = err ?: pvrsgx_cmd_take(sdev, tdef, &cctx, vm, &tj->xfer, present);
+	err = err ?: pvrsgx_check_transfer(&tj->xfer);
+	err = err ?: pvrsgx_ta_job_init(job);
+	if (err)
+		return err;
+	/*
+	 * From here a transfer: run_job's TA pass and 3D set-up, the transfer
+	 * ring, its completion, reset and dump. The trace and fdinfo count it so.
+	 */
+	job->type = DRM_POWERVR_SGX_JOB_TYPE_TRANSFER;
+	return 0;
 }
 
 /*
@@ -461,3 +612,7 @@ void pvrsgx_transfer_dump(struct seq_buf *sb, struct pvrsgx_job *job)
 			 sizeof(struct pvrsgx_fw_transfer_cmd));
 	pvrsgx_kobj_dump(sb, "xfer_done", x->done, 0, SYNC_DATA_BYTES);
 }
+
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_KUNIT_TEST)
+#include "tests/pvrsgx_transfer_test.c"
+#endif

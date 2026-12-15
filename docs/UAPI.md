@@ -380,7 +380,7 @@ from the start of the struct. One column per core: an address must be below
 | struct | offset | field | type | sgx545 | sgx530 | sgx544 |
 |---|---|---|---|---|---|---|
 | `cmd_render` (80 B) | 0x00 | head | |  |  |  |
-| | 0x10 | `depth_addr` | u64 | address, 0 = none, rt_depth mapped | address, 0 = none, rt_depth mapped | unknown on this core |
+| | 0x10 | `depth_addr` | u64 | address, 0 = none, rt_depth mapped | address, 0 = none, rt_depth mapped | address, 0 = none, rt_depth mapped |
 | | 0x18 | `stencil_addr` | u64 | address, 0 = none, rt_stencil mapped | address, 0 = none, rt_stencil mapped | address, 0 = none, rt_stencil mapped |
 | | 0x20 | `pixel_event_pds_addr` | u64 | address, in pds_pixel, align 16, pixel_event_pds_rows rows mapped | address, in pds_pixel, align 16, pixel_event_pds_rows rows mapped | address, in pds_pixel, align 16, pixel_event_pds_rows rows mapped |
 | | 0x28 | `bg_pds_secondary_addr` | u64 | address, in pds_pixel, align 16, bg_pds_secondary_rows rows mapped | address, in pds_pixel, align 16, bg_pds_secondary_rows rows mapped | address, in pds_pixel, align 16, bg_pds_secondary_rows rows mapped |
@@ -392,7 +392,7 @@ from the start of the struct. One column per core: an address must be below
 | | 0x48 | `depth_bias_units` | s32 | none | none | none |
 | | 0x4c | `depth_bias_factor_f32` | f32 | none | none | none |
 | `cmd_ta_kick` (24 B) | 0x00 | head | |  |  |  |
-| | 0x10 | `vdm_base` | u64 | address, align 4, 4 mapped | address, align 4, 4 mapped | unknown on this core |
+| | 0x10 | `vdm_base` | u64 | address, align 4, 4 mapped | address, align 4, 4 mapped | address, align 16, 4096 mapped |
 | `cmd_transfer` (56 B) | 0x00 | head | |  |  |  |
 | | 0x10 | `bg_block_addr` | u64 | address, align 16, 0x200 mapped | address, align 16, 0x200 mapped | address, align 16, 0x200 mapped |
 | | 0x18 | `pixel_event_pds_addr` | u64 | address, in pds_pixel, align 16, pixel_event_pds_rows rows mapped | address, in pds_pixel, align 16, pixel_event_pds_rows rows mapped | address, in pds_pixel, align 16, pixel_event_pds_rows rows mapped |
@@ -425,12 +425,16 @@ from the start of the struct. One column per core: an address must be below
 | | 0x18 | `vdm_addr` | u64 | - | - | address, align 16, 4096 mapped |
 | | 0x20 | `width` | u32 | - | - | none |
 | | 0x24 | `height` | u32 | - | - | none |
+| `ext_sgx544_render` (40 B, id 8, sgx544) | 0x00 | head | |  |  |  |
+| | 0x10 | `flags` | u32 | - | - | mask `0x00000000` |
+| | 0x18 | `bg_block_addr` | u64 | - | - | address, align 16, 0x200 mapped |
+| | 0x20 | `region_headers_addr` | u64 | - | - | address, align 16, 12 mapped |
 
 | core | va_bits | pds_row_bytes | max_samples | commands offered |
 |---|---|---|---|---|
 | sgx545 | 32 | 16 | 4 | render, ta_kick, transfer |
 | sgx530 | 28 | 16 | 1 | render, ta_kick, transfer |
-| sgx544 | 32 | 16 | unknown | transfer |
+| sgx544 | 32 | 16 | unknown | render, ta_kick, transfer |
 <!-- cmd-table end -->
 
 **`ext_sgx530_transfer` is bring-up only.** With it, the SGX530's ISP and TSP fetch
@@ -455,6 +459,18 @@ with no tiles to render.
 request base, and while the per-tile streams are client-built the kernel has nothing of its
 own to point the entries at. The kernel takes the array over once the TA writes its own
 streams into the kernel's parameter buffer (real geometry).
+
+**`ext_sgx544_render` makes a render job of the same work.** On the SGX544 a render job
+(`JOB_TYPE_RENDER`, a render context, an RT dataset of one sample) must carry it: the
+background block a transfer names in `bg_block_addr`, and the region headers
+`ext_sgx544_transfer_regions` names. The kernel runs the job as that transfer
+(docs/porting/cores/sgx544-a31-plan.md, stage 7): the tile range is the RT dataset's 32-pixel
+tiles from (0, 0); one TA kick is the TA pass `ext_sgx544_ta` asks for, its `vdm_base` the
+stream and the dataset's size the target's; no TA kick is a 3D-only render over host-written
+headers. Two kicks are -EOPNOTSUPP, and so are a nonzero `depth_addr`, `stencil_addr` or depth
+bias, which this core does not program yet. The headers' 12 bytes per tile, the block's
+0x200 bytes and the stream's 4 KiB must be mapped. The background programs' addresses are
+checked like any render's; the 3D finds them through the block.
 
 Where a field says "mapped", that is a programming-error check made at submit time. A
 client can unmap afterwards, so this check is not a security boundary: section 7.1 says

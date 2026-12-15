@@ -99,6 +99,48 @@ static const struct sgx_core sgx_cores[] = {
       .host_tiled = true,
       .sample_texture_heap_only = true,
    },
+   {
+      /* Allwinner A31's SGX544MP2, revision 1.1.5 (the kernel reads CORE_ID
+       * 0x01191201). The target is the full hardware path: the TA running
+       * vertex programs on the GPU, then the 3D (sgx_frame544.c). The TA
+       * pass is being brought up; until it draws, the winsys refuses to
+       * record frames on this core (sgx544_frame_supported()). Limits are
+       * what has run, not what the core has
+       * (docs/porting/cores/sgx544-mesa-plan.md). */
+      .name = "SGX544",
+      .id = 0x0119,                /* [HW] */
+      .rev_min = 0x00010105,       /* [HW] */
+      .rev_max = 0x00010105,
+      .usse = SGX_USSE2,           /* [HW] */
+      .verified_on = NULL,         /* nothing GL has run yet */
+
+      .max_texture_size = 64,      /* [HW] the one texture size run */
+      .max_cube_levels = 1,        /* [G] */
+      .samplers = 1,               /* [HW] one sample, in the PDS */
+      .vs_inputs = 16,             /* [G] */
+      .vs_outputs = 2,             /* [G] position + one set */
+      .fs_inputs = 1,              /* [HW] one iterated set */
+      .gl_max_temps = 14,          /* [HW] the window's 16 less pa0-pa1 */
+      .temps = 14,                 /* [HW] */
+      .pa_regs = 16,               /* [HW] the window, 4 units of 4 */
+      .sa_regs = 0,                /* [HW] no secondary load known */
+      .coord_sets = 1,             /* [HW] */
+      .max_iters = 1,              /* [HW] */
+      .max_samples = 1,            /* [HW] */
+      .fragcoord_iter = 14,        /* [D] */
+      .rt_max_width = 64,          /* [HW] the 64x64 target run */
+      .rt_max_height = 64,
+      .rt_max_samples = 1,
+      .line_width_max = 1,         /* [G] */
+      .point_size_max = 1,         /* [G] */
+
+      .vertex_task_dwords = 128,   /* [G] the SGX545's */
+      .vertex_task_max = 16,       /* [G] */
+      .dma_chunk_dwords = 16,      /* [G] */
+
+      .pds_samples = true,         /* [HW] DOUTI + DOUTT put the texel in pa */
+      .host_tiled = false,         /* the TA path is the target */
+   },
 };
 
 const struct sgx_core *

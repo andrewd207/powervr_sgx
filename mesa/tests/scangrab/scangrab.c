@@ -12,19 +12,24 @@
  * the whole point: a tight grab loop shows which buffer each frame is
  * scanned from and where the drawn content sits inside each one.
  *
- * Every grab re-reads the CRTC's fb_id, copies the downscaled image into
- * memory, and records the bounding box of the pixels that differ from the
- * frame's corner pixel (taken as the background colour). The images and
- * boxes stay in memory until the end so the disk writes do not disturb
- * the timing; COUNT * scaled frame size must stay under 64 MiB.
+ * Every grab re-reads the CRTC's fb_id and copies the downscaled image
+ * into memory. The scanout dumb buffer is write-combined/uncached, so a
+ * full-resolution read is very slow: a grab reads only the pixels the
+ * nearest downscale samples, one whole 32-bit word each. The bounding
+ * box of the pixels that differ from the frame's corner pixel (taken as
+ * the background colour) is computed on the downscaled copy and reported
+ * in full-resolution coordinates as scaled x SCALE. The images and boxes
+ * stay in memory until the end so the disk writes do not disturb the
+ * timing; COUNT * scaled frame size must stay under 64 MiB.
  *
  *   scangrab [-D /dev/dri/card1] [-n COUNT] [-i INTERVAL_MS] [-s SCALE] -o OUTDIR
  *   scangrab --selftest
  *
  * Writes OUTDIR/grab_NNNN_fbID.ppm (P6, RGB) per grab and OUTDIR/grabs.txt
- * with one line per grab: index, monotonic time in ms, fb_id, and the
- * bounding box (minx, miny, maxx, maxy) in full-resolution pixels. -1 in
- * all four means the frame matched its corner pixel everywhere.
+ * with one line per grab: index, monotonic time in ms, fb_id, the grab's
+ * duration in us, and the bounding box (minx, miny, maxx, maxy) in
+ * full-resolution pixels. -1 in all four means the frame matched its
+ * corner pixel everywhere.
  *
  * GEM handles need root or DRM master; GETFB2 is tried first, the legacy
  * GETFB ioctl as a fallback. Option parsing is hand-rolled: the tablet's
@@ -65,6 +70,14 @@
 #define SCANGRAB_FORMAT_GREEN_BYTE	1U
 #define SCANGRAB_FORMAT_RED_BYTE	2U
 
+/* The same pixel as one 32-bit word, little-endian: blue at bits 0-7,
+ * green at 8-15, red at 16-23, bits 24-31 unused. Framebuffer reads go
+ * whole-word: the buffer is write-combined/uncached, so one 32-bit access
+ * per sampled pixel beats three byte accesses. */
+#define SCANGRAB_FORMAT_BLUE_SHIFT	0U
+#define SCANGRAB_FORMAT_GREEN_SHIFT	8U
+#define SCANGRAB_FORMAT_RED_SHIFT	16U
+
 /* the tablet's display, as seen on the F9X (only used to warn if a
  * framebuffer comes back with different geometry) */
 #define SCANGRAB_DISPLAY_WIDTH_PX	2048U
@@ -80,6 +93,7 @@
 #define SCANGRAB_MS_PER_S		 1000ULL
 #define SCANGRAB_US_PER_MS		 1000ULL
 #define SCANGRAB_NS_PER_US		 1000ULL
+#define SCANGRAB_US_PER_S		 1000000ULL
 
 /* mapping cache: one entry per distinct (fb_id, handle) */
 #define SCANGRAB_MAX_CACHED_FBS		 16U
@@ -100,15 +114,23 @@
 #define SCANGRAB_SELFTEST_SCALED_RECT_X1_PX	 174U
 #define SCANGRAB_SELFTEST_SCALED_RECT_Y0_PX	 75U
 #define SCANGRAB_SELFTEST_SCALED_RECT_Y1_PX	 99U
+/* the reported rectangle: the scaled one x SCALE, in full-resolution
+ * coordinates (125*4=500, 174*4=696, 75*4=300, 99*4=396) */
+#define SCANGRAB_SELFTEST_REPORTED_RECT_X0_PX	 500U
+#define SCANGRAB_SELFTEST_REPORTED_RECT_X1_PX	 696U
+#define SCANGRAB_SELFTEST_REPORTED_RECT_Y0_PX	 300U
+#define SCANGRAB_SELFTEST_REPORTED_RECT_Y1_PX	 396U
 
 /* an axis-aligned rectangle in pixels; min > max means empty */
 typedef struct {
 	int32_t minx, miny, maxx, maxy;
 } scangrab_bbox;
 
-/* one grab: when it ran, from which fb, the image and its bbox */
+/* one grab: when it ran, how long it took, from which fb, the image and
+ * its bbox */
 typedef struct {
 	uint64_t time_ms;	/* CLOCK_MONOTONIC, ms since boot */
+	uint64_t dur_us;	/* the grab's own work, us */
 	uint32_t fb_id;
 	scangrab_bbox bbox;	/* full-resolution pixels */
 	uint8_t *rgb;		/* dst_w * dst_h * SCANGRAB_PPM_BYTES_PER_PX */
@@ -145,6 +167,15 @@ static uint64_t scangrab_now_ms(void)
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * SCANGRAB_MS_PER_S +
 		(uint64_t)ts.tv_nsec / (SCANGRAB_US_PER_MS * SCANGRAB_NS_PER_US);
+}
+
+static uint64_t scangrab_now_us(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * SCANGRAB_US_PER_S +
+		(uint64_t)ts.tv_nsec / SCANGRAB_NS_PER_US;
 }
 
 /*
@@ -304,9 +335,22 @@ static const void *scangrab_map_fb(int fd, const scangrab_fb_info *info,
 }
 
 /*
+ * One 8-bit colour channel out of a whole-word XRGB8888 pixel. The
+ * uint8_t cast keeps the channel's 8-bit field in place; the shift is a
+ * named _SHIFT constant.
+ */
+static uint8_t scangrab_word_channel(uint32_t word, uint32_t shift)
+{
+	return (uint8_t)(word >> shift);
+}
+
+/*
  * Nearest-neighbour downscale of a source frame into packed RGB.
  * dst holds (src_w / scale) * (src_h / scale) * SCANGRAB_PPM_BYTES_PER_PX
  * bytes; dst pixel (x, y) samples src pixel (x * scale, y * scale).
+ * Each sampled source pixel is read as one whole 32-bit word: the scanout
+ * buffer is write-combined/uncached and every access to it is slow, so a
+ * grab touches only the sampled pixels, never the full frame.
  */
 static void scangrab_downscale_nearest(const uint8_t *src, uint32_t src_pitch,
 	uint32_t src_w, uint32_t src_h, uint32_t scale, uint8_t *dst_rgb)
@@ -322,13 +366,16 @@ static void scangrab_downscale_nearest(const uint8_t *src, uint32_t src_pitch,
 		for (x = 0; x < dst_w; x++) {
 			const uint8_t *p = row +
 				(size_t)x * scale * SCANGRAB_FORMAT_BYTES_PER_PX;
+			uint32_t word;
 
+			/* one aligned 32-bit read of the sampled pixel */
+			memcpy(&word, p, sizeof word);
 			drow[x * SCANGRAB_PPM_BYTES_PER_PX + SCANGRAB_FORMAT_RED_BYTE] =
-				p[SCANGRAB_FORMAT_RED_BYTE];
+				scangrab_word_channel(word, SCANGRAB_FORMAT_RED_SHIFT);
 			drow[x * SCANGRAB_PPM_BYTES_PER_PX + SCANGRAB_FORMAT_GREEN_BYTE] =
-				p[SCANGRAB_FORMAT_GREEN_BYTE];
+				scangrab_word_channel(word, SCANGRAB_FORMAT_GREEN_SHIFT);
 			drow[x * SCANGRAB_PPM_BYTES_PER_PX + SCANGRAB_FORMAT_BLUE_BYTE] =
-				p[SCANGRAB_FORMAT_BLUE_BYTE];
+				scangrab_word_channel(word, SCANGRAB_FORMAT_BLUE_SHIFT);
 		}
 	}
 }
@@ -367,6 +414,25 @@ static scangrab_bbox scangrab_diff_bbox(const uint8_t *src, uint32_t pitch,
 		box.minx = box.miny = box.maxx = box.maxy = -1;
 	}
 	return box;
+}
+
+/*
+ * The bbox is computed on the downscaled copy (a grab must not read the
+ * full-resolution framebuffer); report it in full-resolution coordinates
+ * as scaled x SCALE. An empty box stays empty.
+ */
+static scangrab_bbox scangrab_bbox_scale_back(const scangrab_bbox *b,
+	uint32_t scale)
+{
+	scangrab_bbox out = *b;
+
+	if (out.minx < 0)
+		return out;
+	out.minx *= (int32_t)scale;
+	out.miny *= (int32_t)scale;
+	out.maxx *= (int32_t)scale;
+	out.maxy *= (int32_t)scale;
+	return out;
 }
 
 /* ---------------- selftest ---------------- */
@@ -443,6 +509,20 @@ static int scangrab_selftest(void)
 	if (!scaled)
 		abort();
 
+	/* whole-word channel extraction: blue | green << 8 | red << 16 */
+	{
+		uint32_t word = (uint32_t)SCANGRAB_SELFTEST_BG_BLUE |
+			((uint32_t)SCANGRAB_SELFTEST_BG_GREEN << SCANGRAB_FORMAT_GREEN_SHIFT) |
+			((uint32_t)SCANGRAB_SELFTEST_RECT_RED << SCANGRAB_FORMAT_RED_SHIFT);
+
+		scangrab_check(scangrab_word_channel(word, SCANGRAB_FORMAT_BLUE_SHIFT) ==
+			SCANGRAB_SELFTEST_BG_BLUE, "word channel: blue");
+		scangrab_check(scangrab_word_channel(word, SCANGRAB_FORMAT_GREEN_SHIFT) ==
+			SCANGRAB_SELFTEST_BG_GREEN, "word channel: green");
+		scangrab_check(scangrab_word_channel(word, SCANGRAB_FORMAT_RED_SHIFT) ==
+			SCANGRAB_SELFTEST_RECT_RED, "word channel: red");
+	}
+
 	/* exact bbox of the rectangle, full resolution */
 	box = scangrab_diff_bbox(frame, SCANGRAB_DISPLAY_PITCH_BYTES,
 		SCANGRAB_DISPLAY_WIDTH_PX, SCANGRAB_DISPLAY_HEIGHT_PX,
@@ -497,12 +577,35 @@ static int scangrab_selftest(void)
 		(int32_t)SCANGRAB_SELFTEST_SCALED_RECT_Y1_PX),
 		"scaled bbox of the rectangle");
 
+	/* the reported bbox: the scaled box back in full-resolution
+	 * coordinates, scaled x SCALE */
+	{
+		scangrab_bbox reported = scangrab_bbox_scale_back(&box,
+			SCANGRAB_DEFAULT_SCALE);
+
+		scangrab_check(scangrab_box_is(&reported,
+			(int32_t)SCANGRAB_SELFTEST_REPORTED_RECT_X0_PX,
+			(int32_t)SCANGRAB_SELFTEST_REPORTED_RECT_Y0_PX,
+			(int32_t)SCANGRAB_SELFTEST_REPORTED_RECT_X1_PX,
+			(int32_t)SCANGRAB_SELFTEST_REPORTED_RECT_Y1_PX),
+			"reported bbox scaled back to full resolution");
+	}
+
 	/* a frame with no rectangle has an empty bbox */
 	box = scangrab_diff_bbox(plain, SCANGRAB_DISPLAY_PITCH_BYTES,
 		SCANGRAB_DISPLAY_WIDTH_PX, SCANGRAB_DISPLAY_HEIGHT_PX,
 		SCANGRAB_FORMAT_BYTES_PER_PX);
 	scangrab_check(scangrab_box_is(&box, -1, -1, -1, -1),
 		"bbox of an all-background frame is empty");
+
+	/* an empty box scales back to empty */
+	{
+		scangrab_bbox empty_back = scangrab_bbox_scale_back(&box,
+			SCANGRAB_DEFAULT_SCALE);
+
+		scangrab_check(scangrab_box_is(&empty_back, -1, -1, -1, -1),
+			"empty bbox scales back to empty");
+	}
 
 	free(frame);
 	free(plain);
@@ -645,6 +748,7 @@ int main(int argc, char **argv)
 
 	for (n = 0; n < (int)count; n++) {
 		struct timespec nap;
+		uint64_t t0_us;
 
 		if (n > 0 && interval_ms != 0) {
 			nap.tv_sec = interval_ms / SCANGRAB_MS_PER_S;
@@ -653,6 +757,7 @@ int main(int argc, char **argv)
 			while (nanosleep(&nap, &nap))
 				;	/* EINTR: finish the nap */
 		}
+		t0_us = scangrab_now_us();
 		grabs[n].time_ms = scangrab_now_ms();
 		/* the fb_id changes on every page flip: re-read it each grab */
 		fb_id = scangrab_crtc_fb(fd, crtc_id);
@@ -670,8 +775,17 @@ int main(int argc, char **argv)
 			abort();
 		scangrab_downscale_nearest(src, info.pitch_bytes,
 			info.width_px, info.height_px, scale, grabs[n].rgb);
-		grabs[n].bbox = scangrab_diff_bbox(src, info.pitch_bytes,
-			info.width_px, info.height_px, SCANGRAB_FORMAT_BYTES_PER_PX);
+		/* the bbox comes off the downscaled copy, which is in memory
+		 * and cached; the grab itself never reads the full-resolution
+		 * framebuffer. Reported in full-resolution coordinates. */
+		{
+			scangrab_bbox scaled_box = scangrab_diff_bbox(grabs[n].rgb,
+				dst_w * SCANGRAB_PPM_BYTES_PER_PX, dst_w, dst_h,
+				SCANGRAB_PPM_BYTES_PER_PX);
+
+			grabs[n].bbox = scangrab_bbox_scale_back(&scaled_box, scale);
+		}
+		grabs[n].dur_us = scangrab_now_us() - t0_us;
 	}
 
 	if (mkdir(outdir, 0755) && errno != EEXIST)
@@ -702,11 +816,11 @@ int main(int argc, char **argv)
 		if (!f)
 			scangrab_die("writing grabs.txt", errno);
 		for (n = 0; n < (int)count; n++)
-			fprintf(f, "%u %llu %u %d %d %d %d\n",
+			fprintf(f, "%u %llu %u %llu %d %d %d %d\n",
 				(unsigned)n, (unsigned long long)grabs[n].time_ms,
-				grabs[n].fb_id, grabs[n].bbox.minx,
-				grabs[n].bbox.miny, grabs[n].bbox.maxx,
-				grabs[n].bbox.maxy);
+				grabs[n].fb_id, (unsigned long long)grabs[n].dur_us,
+				grabs[n].bbox.minx, grabs[n].bbox.miny,
+				grabs[n].bbox.maxx, grabs[n].bbox.maxy);
 		if (fclose(f))
 			scangrab_die("writing grabs.txt", errno);
 	}

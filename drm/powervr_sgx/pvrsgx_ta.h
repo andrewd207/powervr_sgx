@@ -4,6 +4,7 @@
 #ifndef PVRSGX_TA_H
 #define PVRSGX_TA_H
 
+#include <linux/iosys-map.h>
 #include <linux/types.h>
 
 struct pvrsgx_device;
@@ -32,6 +33,13 @@ struct pvrsgx_ta_ctx {
 	 * that the 3D's request base can be the PB's (sgx544_ta_bg_in_pb), or NULL.
 	 */
 	struct pvrsgx_kobj *bg;
+	/**
+	 * @tail_obj, @tail_map, @tail_off: Bring-up (sgx544_ta_dump_words with
+	 * the client's tail pointers): their BO, mapped, to log them during the pass.
+	 */
+	struct drm_gem_object *tail_obj;
+	struct iosys_map tail_map;
+	u64 tail_off;
 	/** @sent: The job reached the GPU: its objects wait for it, not for now. */
 	bool sent;
 };

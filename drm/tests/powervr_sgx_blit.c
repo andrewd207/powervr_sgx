@@ -620,6 +620,21 @@ static uint32_t ta_vdoutu, ta_vx2;
 #define TA_DRAW_VFMT1_INFO_RAW		0x05800202u
 #define TA_DRAW_VFMT1_COLOUR_RAW	0xff4080bfu
 static uint32_t ta_vfmt;
+/*
+ * vcol=1 (with vfmt=1): each vertex its own colour, for the varyings path through the TA
+ * (sgx544-a31.md, "Thirteenth round"). The vertex's dwords are x, y, green, red: the task
+ * moves pa0-pa1 to o0-o1, limms z to o2 and w = 1.0 to o3, moves red (pa3) to o4 and green
+ * (pa2) to o5, and limms blue 0 and alpha 1.0 to o6-o7. Vertex 0 red, 1 green, 2 black.
+ */
+#define TA_DRAW_VCOL_POS_DWORDS		2u
+#define TA_DRAW_VCOL_GREEN_DWORD	2u	/* in the vertex, and its pa */
+#define TA_DRAW_VCOL_RED_DWORD		3u
+#define TA_DRAW_VCOL_O_RED		4u
+#define TA_DRAW_VCOL_O_GREEN		5u
+#define TA_DRAW_VCOL_O_BLUE		6u
+#define TA_DRAW_VCOL_O_ALPHA		7u
+static uint32_t ta_vcol;
+static const float ta_vcol_rg[3][2] = { { 1.0f, 0.0f }, { 0.0f, 1.0f }, { 0.0f, 0.0f } };
 /* hw1z=1: the region array's inside tiles start with word 1 (the stream pointer) 0, for the TA
  * to fill; the host streams are still written */
 static uint32_t ta_hw1z;
@@ -745,6 +760,8 @@ static int parse_ta(char *arg)
 			ta_hw1z = x;
 		else if (!strcmp(k, "vfmt") && x <= 1)
 			ta_vfmt = x;
+		else if (!strcmp(k, "vcol") && x <= 1)
+			ta_vcol = x;
 		else if (!strcmp(k, "vx2") && x <= 1)
 			ta_vx2 = x;
 		else if (!strcmp(k, "vbva"))
@@ -2650,7 +2667,28 @@ static uint32_t ta_draw_vtask(uint32_t *w)
 	const float pos[4] = { ta_tri[0], ta_tri[1], ta_vz, 1.0f };
 
 	w[n++] = U2_PHAS_WAIT7_LO, w[n++] = U2_PHAS_WAIT7_HI;
-	for (uint32_t k = 0; k < moves; k++) {
+	if (ta_vcol) {
+		static const uint32_t mv[][2] = {
+			{ 0, 0 }, { 1, 1 },
+			{ TA_DRAW_VCOL_O_RED, TA_DRAW_VCOL_RED_DWORD },
+			{ TA_DRAW_VCOL_O_GREEN, TA_DRAW_VCOL_GREEN_DWORD },
+		};
+		const uint32_t lm[][2] = {
+			{ 2, f32w(ta_vz) }, { 3, f32w(1.0f) },
+			{ TA_DRAW_VCOL_O_BLUE, f32w(0.0f) }, { TA_DRAW_VCOL_O_ALPHA, f32w(1.0f) },
+		};
+
+		for (uint32_t i = 0; i < sizeof(mv) / sizeof(mv[0]); i++) {
+			w[n++] = U2_OR_OPA_LO_RAW | mv[i][0] << U2_OR_DST_SHIFT | mv[i][1] << U2_OR_SRC_SHIFT;
+			w[n++] = U2_OR_OPA_HI_RAW;
+		}
+		for (uint32_t i = 0; i < sizeof(lm) / sizeof(lm[0]); i++, n += 2) {
+			sgxtex_usse2_limm(w + n, lm[i][0], lm[i][1]);
+			w[n + 1] |= U2_LIMM_OBANK_FLAG;
+		}
+		moves = TA_DRAW_VTX_DWORDS;	/* every output written */
+	}
+	for (uint32_t k = 0; k < moves && !ta_vcol; k++) {
 		w[n++] = U2_OR_OPA_LO_RAW | k << U2_OR_DST_SHIFT | k << U2_OR_SRC_SHIFT;
 		w[n++] = U2_OR_OPA_HI_RAW;
 	}
@@ -2855,6 +2893,10 @@ static uint32_t ta_draw_stream(uint32_t *b, uint32_t use_off)
 		p[0] = f32w(ta_tri[2 * v]), p[1] = f32w(ta_tri[2 * v + 1]), p[2] = f32w(ta_vz);
 		if (ta_vfmt) {
 			p[3] = TA_DRAW_VFMT1_COLOUR_RAW;
+			if (ta_vcol) {
+				p[TA_DRAW_VCOL_GREEN_DWORD] = f32w(ta_vcol_rg[v][1]);
+				p[TA_DRAW_VCOL_RED_DWORD] = f32w(ta_vcol_rg[v][0]);
+			}
 			continue;
 		}
 		p[3] = f32w(1.0f);

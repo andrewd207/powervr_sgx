@@ -204,6 +204,7 @@ static u32 pvrsgx_ta_pb_req_pages(const struct pvrsgx_device *sdev)
  * can't see: the tail pointers, the DPM state page and the parameter buffer
  * (sgx544-a31.md, "TA bring-up"). At most this many words in all are listed.
  */
+#define SGX544_TA_TAIL_LOG_BYTES	0x20	/* the tail words logged: 2 x 2 tiles, 2 words each */
 static unsigned int pvrsgx_sgx544_ta_dump_words;
 module_param_named(sgx544_ta_dump_words, pvrsgx_sgx544_ta_dump_words, uint, 0644);
 MODULE_PARM_DESC(sgx544_ta_dump_words, "Bring-up (SGX544): after a TA pass, log up to this many nonzero words of the PB, tail pointers and state page (default 0: off)");
@@ -259,6 +260,8 @@ MODULE_PARM_DESC(sgx544_ta_3d_base, "Bring-up (SGX544): set the 3D request base 
 #define SGX544_TA_KICK_SET_MASTER_BUF_FLAG	BIT(8)
 #define SGX544_TA_KICK_SET_INVAL_FLAG	BIT(9)
 #define SGX544_TA_KICK_SET_TA_RESET_FLAG	BIT(10)
+/* b11: the SLC step (0x4d34 = 0x22, poll, ack) after each TA kick, before the tail is read */
+#define SGX544_TA_KICK_SET_SLC_AFTER_FLAG	BIT(11)
 #define SGX544_MASTER_4800		0x4800
 #define SGX544_MASTER_4800_RAW		0x1fff
 #define SGX544_MASTER_SCENE_BUF		0x4804
@@ -417,7 +420,7 @@ MODULE_PARM_DESC(sgx544_ta_kick2_off, "Bring-up (SGX544): a second, closing TA k
 #define SGX544_TA_DPM_0644		0x0644
 static unsigned int pvrsgx_sgx544_ta_kick_set;
 module_param_named(sgx544_ta_kick_set, pvrsgx_sgx544_ta_kick_set, uint, 0644);
-MODULE_PARM_DESC(sgx544_ta_kick_set, "Bring-up (SGX544): b0 0x0228/0x022c = 0x1ff, b1 0x200-byte tail pointers, b2 the DPM set, b3 0x063c/0x0644, b4 triggers idle and 0x0cd0, b5 client tail pointers, b6 0x0218 = 0, b7 0x0224 buffer, b8 master scene buffer, b9 invalidates, b10 TA reset pulse, at the TA kick (default 0)");
+MODULE_PARM_DESC(sgx544_ta_kick_set, "Bring-up (SGX544): b0 0x0228/0x022c = 0x1ff, b1 0x200-byte tail pointers, b2 the DPM set, b3 0x063c/0x0644, b4 triggers idle and 0x0cd0, b5 client tail pointers, b6 0x0218 = 0, b7 0x0224 buffer, b8 master scene buffer, b9 invalidates, b10 TA reset pulse, b11 SLC step after each kick, at the TA kick (default 0)");
 
 /* Nonzero words of one kernel object, up to *left of them; returns how many there were. */
 static u32 ta_dump_kobj(struct pvrsgx_device *sdev, const char *what, struct pvrsgx_kobj *o,
@@ -437,6 +440,30 @@ static u32 ta_dump_kobj(struct pvrsgx_device *sdev, const char *what, struct pvr
 		 bytes / 4);
 	*left -= min(n, *left);
 	return n;
+}
+
+/* Bring-up (sgx544_ta_kick_set b11): the SLC step after a TA kick. */
+static void ta_slc_after(struct pvrsgx_device *sdev)
+{
+	if (!(READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_SLC_AFTER_FLAG))
+		return;
+	ta_wr(sdev, SGX544_CR_SLC_CMD, SGX544_CR_SLC_CMD_RAW);
+	ta_poll_log(sdev, SGX544_CR_SLC_STATUS, SGX544_CR_SLC_STATUS_DONE_FLAG);
+	ta_wr(sdev, SGX544_CR_SLC_ACK, SGX544_CR_SLC_ACK_RAW);
+}
+
+/* Bring-up: the client's tail-pointer words at one point of the pass (sgx544_ta_dump_words). */
+static void ta_tail_log(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta, const char *when)
+{
+	u32 w[SGX544_TA_TAIL_LOG_BYTES / 4], h[4];
+
+	if (!ta->tail_obj)
+		return;
+	iosys_map_memcpy_from(w, &ta->tail_map, ta->tail_off, sizeof(w));
+	/* the region headers' first words, the page below: is the mapping current? */
+	iosys_map_memcpy_from(h, &ta->tail_map, ta->tail_off - SGX544_TA_CLIENT_TAIL_OFF, sizeof(h));
+	drm_info(&sdev->base, "ta tail %s: %08x %08x %08x %08x %08x %08x %08x %08x; headers %08x %08x %08x %08x\n",
+		 when, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], h[0], h[1], h[2], h[3]);
 }
 
 static void ta_dump(struct pvrsgx_job *job)
@@ -471,24 +498,32 @@ module_param_named(sgx544_ta_bg_in_pb, pvrsgx_sgx544_ta_bg_in_pb, uint, 0644);
 MODULE_PARM_DESC(sgx544_ta_bg_in_pb, "Bring-up (SGX544): the 3D's request base the PB's, the background block copied into its reach (default 0: off)");
 #define SGX544_TA_BG_BYTES		0x100	/* the background block, rounded up */
 
+/* The BO (referenced) and offset that hold [addr, addr + bytes) in the job's VM, or NULL. */
+static struct drm_gem_object *ta_client_bo(struct pvrsgx_vm *vm, u64 addr, u64 bytes, u64 *off)
+{
+	struct drm_gem_object *obj = NULL;
+	struct drm_gpuva *va;
+
+	mutex_lock(&vm->lock);
+	va = drm_gpuva_find_first(&vm->gpuvm, addr, bytes);
+	if (va && va->va.addr <= addr && addr + bytes <= va->va.addr + va->va.range) {
+		obj = va->gem.obj;
+		*off = va->gem.offset + (addr - va->va.addr);
+		drm_gem_object_get(obj);
+	}
+	mutex_unlock(&vm->lock);
+	return obj;
+}
+
 /* The client's background block into ta->bg, read through its BO's mapping. */
 static int ta_bg_copy(struct pvrsgx_device *sdev, struct pvrsgx_vm *vm, struct pvrsgx_ta_ctx *ta,
 		      u64 addr)
 {
-	struct drm_gem_object *obj = NULL;
 	struct iosys_map map;
-	struct drm_gpuva *va;
 	u64 off = 0;
+	struct drm_gem_object *obj = ta_client_bo(vm, addr, SGX544_TA_BG_BYTES, &off);
 	int err;
 
-	mutex_lock(&vm->lock);
-	va = drm_gpuva_find_first(&vm->gpuvm, addr, SGX544_TA_BG_BYTES);
-	if (va && va->va.addr <= addr && addr + SGX544_TA_BG_BYTES <= va->va.addr + va->va.range) {
-		obj = va->gem.obj;
-		off = va->gem.offset + (addr - va->va.addr);
-		drm_gem_object_get(obj);
-	}
-	mutex_unlock(&vm->lock);
 	if (!obj)
 		return -EINVAL;
 	err = pvrsgx_kobj_new(sdev, &ta->bg, PVRSGX_KRANGE_3DPARAMS, SGX544_TA_BG_BYTES, 0, vm);
@@ -560,6 +595,20 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 			goto fail;
 		ta->bg->transfer = true;
 	}
+	/* Bring-up: the client's tail pointers, mapped to be logged during the pass. */
+	if (READ_ONCE(pvrsgx_sgx544_ta_dump_words) &&
+	    (READ_ONCE(pvrsgx_sgx544_ta_kick_set) & SGX544_TA_KICK_SET_CLIENT_TAIL_FLAG)) {
+		u64 a = tj->xfer.sgx544_transfer_regions.region_headers_addr;
+
+		/* the headers' page and the tail pointers' after it, one BO */
+		ta->tail_obj = ta_client_bo(vm, a, SGX544_TA_CLIENT_TAIL_OFF + SGX544_TA_TAIL_LOG_BYTES,
+					    &ta->tail_off);
+		ta->tail_off += SGX544_TA_CLIENT_TAIL_OFF;
+		if (ta->tail_obj && drm_gem_vmap(ta->tail_obj, &ta->tail_map)) {
+			drm_gem_object_put(ta->tail_obj);
+			ta->tail_obj = NULL;
+		}
+	}
 
 	return 0;
 
@@ -579,6 +628,10 @@ void pvrsgx_ta_job_fini(struct pvrsgx_job *job)
 	pvrsgx_kobj_drop_sent(sdev, &ta->tail, ta->sent);
 	if (ta->bg)
 		pvrsgx_kobj_drop_sent(sdev, &ta->bg, ta->sent);
+	if (ta->tail_obj) {
+		drm_gem_vunmap(ta->tail_obj, &ta->tail_map);
+		drm_gem_object_put(ta->tail_obj);
+	}
 	pvrsgx_kobj_drop_sent(sdev, &ta->state, ta->sent);
 	if (ta->pb) {
 		pvrsgx_pb_put(ta->pb);
@@ -901,11 +954,14 @@ static int ta_pass(struct pvrsgx_job *job)
 
 	/* The kick, and the wait for the TA to finish. */
 	ta_dir_log(sdev);
+	ta_tail_log(sdev, ta, "before the kick");
 	ta_wr(sdev, SGX544_TA_KICK, SGX544_TA_KICK_RUN_VAL);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG,
 		      SGX544_TA_WAIT_FINISHED, pd);
 	if (err)
 		return err;
+	ta_slc_after(sdev);
+	ta_tail_log(sdev, ta, "after the draw kick");
 
 	/* Bring-up: the closing kick of the working scene's two (sgx544_ta_kick2_off). */
 	if (READ_ONCE(pvrsgx_sgx544_ta_kick2_off) && (seq & SGX544_TA_FIRST_SEQ_STORE_FLAG)) {
@@ -929,6 +985,8 @@ static int ta_pass(struct pvrsgx_job *job)
 			return err;
 		ta_master_cmd(sdev, ta, SGX544_MASTER_CMD_STORE_VAL);
 		drm_info(&sdev->base, "ta: store done\n");
+		ta_slc_after(sdev);
+		ta_tail_log(sdev, ta, "after the store");
 	}
 	if (READ_ONCE(pvrsgx_sgx544_ta_kick2_off) && (seq & SGX544_TA_FIRST_SEQ_LOAD_FLAG)) {
 		ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
@@ -954,12 +1012,16 @@ static int ta_pass(struct pvrsgx_job *job)
 			      SGX544_TA_WAIT_FINISHED, pd);
 		if (err)
 			return err;
+		ta_slc_after(sdev);
+		ta_tail_log(sdev, ta, "after the closing kick");
 	}
 
 	/* The 3D's free list from the TA's live counters. */
 	pvrsgx_ta_handover(sdev, 0);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
 		      SGX544_TA_WAIT_HANDOVER, pd);
+	if (!err)
+		ta_tail_log(sdev, ta, "after the hand-over");
 	if (!err)
 		ta_dump(job);
 	return err;

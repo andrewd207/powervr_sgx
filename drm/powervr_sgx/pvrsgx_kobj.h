@@ -85,6 +85,7 @@ struct pvrsgx_kobj_counts {
 };
 
 bool pvrsgx_kobj_pending(struct pvrsgx_device *sdev, struct pvrsgx_kobj_counts *c);
+void pvrsgx_kobj_report(struct pvrsgx_device *sdev);
 
 struct seq_buf;
 struct pvrsgx_vm;

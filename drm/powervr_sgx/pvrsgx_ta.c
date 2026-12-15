@@ -237,6 +237,14 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 				     big * big * SGX544_TA_TAIL_BYTES, 0, vm);
 	if (err)
 		goto fail;
+	/*
+	 * A transfer's: freed after a later transfer, not a render, has
+	 * finished. Counted against renders, which a TA transfer never runs,
+	 * each job's pair would keep its pages and its VM until a restart or
+	 * unbind.
+	 */
+	ta->state->transfer = true;
+	ta->tail->transfer = true;
 
 	return 0;
 

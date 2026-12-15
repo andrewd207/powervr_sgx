@@ -219,6 +219,7 @@ static void vm_free_done(struct pvrsgx_inval_wait *w)
 	vas_free(&f->vas);
 	pvrsgx_vm_put(f->vm);
 	dma_fence_put(f->fence);
+	atomic_dec(&to_pvrsgx_device(f->drm)->live.vm_frees);
 	drm_dev_put(f->drm);
 	kfree(f);
 }
@@ -267,6 +268,7 @@ static void vm_free_after_jobs(struct pvrsgx_vm *vm, struct pvrsgx_vm_free *f, b
 
 	f->drm = &vm->sdev->base;
 	drm_dev_get(f->drm);
+	atomic_inc(&vm->sdev->live.vm_frees);
 	f->vm = pvrsgx_vm_get(vm);
 	INIT_WORK(&f->work, vm_free_work);
 	if (dma_resv_get_singleton(pvrsgx_vm_resv(vm), DMA_RESV_USAGE_BOOKKEEP, &fence)) {
@@ -515,7 +517,37 @@ struct pvrsgx_vm *pvrsgx_vm_create(struct pvrsgx_device *sdev)
 	mutex_init(&vm->lock);
 	kref_init(&vm->ref);
 	atomic_set(&vm->users, 1);
+	atomic_inc(&sdev->live.vms);
+	spin_lock(&sdev->vm_list_lock);
+	list_add_tail(&vm->live_node, &sdev->vm_list);
+	spin_unlock(&sdev->vm_list_lock);
 	return vm;
+}
+
+/* The unload's report names at most this many VMs. */
+#define PVRSGX_VM_REPORT_MAX		16
+
+/*
+ * For the unload's report: each VM not yet freed, and what holds it. @ref
+ * counts the file's handle, contexts, kernel objects (@kobjs) and deferred
+ * frees; the GPU VA manager's own count adds its mappings' links.
+ */
+void pvrsgx_vm_report(struct pvrsgx_device *sdev)
+{
+	struct pvrsgx_vm *vm;
+	u32 n = 0;
+
+	spin_lock(&sdev->vm_list_lock);
+	list_for_each_entry(vm, &sdev->vm_list, live_node) {
+		if (n++ >= PVRSGX_VM_REPORT_MAX)
+			continue;
+		drm_warn(&sdev->base, "vm %p: refs %u (kobjs %d), users %d, gpuvm refs %u\n",
+			 vm, kref_read(&vm->ref), atomic_read(&vm->kobjs),
+			 atomic_read(&vm->users), kref_read(&vm->gpuvm.kref));
+	}
+	spin_unlock(&sdev->vm_list_lock);
+	if (n > PVRSGX_VM_REPORT_MAX)
+		drm_warn(&sdev->base, "%u more VMs not listed\n", n - PVRSGX_VM_REPORT_MAX);
 }
 
 /*
@@ -672,7 +704,14 @@ static int bind_step_unmap(struct drm_gpuva_op *op, void *priv)
 
 static void pvrsgx_gpuvm_free(struct drm_gpuvm *gpuvm)
 {
-	kfree(container_of(gpuvm, struct pvrsgx_vm, gpuvm));
+	struct pvrsgx_vm *vm = container_of(gpuvm, struct pvrsgx_vm, gpuvm);
+	struct pvrsgx_device *sdev = vm->sdev;
+
+	spin_lock(&sdev->vm_list_lock);
+	list_del(&vm->live_node);
+	spin_unlock(&sdev->vm_list_lock);
+	atomic_dec(&sdev->live.vms);
+	kfree(vm);
 }
 
 static const struct drm_gpuvm_ops pvrsgx_gpuvm_ops = {

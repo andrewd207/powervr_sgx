@@ -243,15 +243,22 @@
 #define SGX544_PDS_ROW_WORDS               4u
 
 /* DOUTU word 0: temporaries in fours, the code base, the offset in its
- * window (in bytes, its low three bits clear, on this core). */
+ * window in instructions (8 bytes) on this core: the kernel does not report
+ * DRM_POWERVR_SGX_CAP_DOUTU_OFFSET_BYTES for the SGX544 (only the SGX530 takes
+ * bytes), and the blit's working tasks at 0x37001200 carry 0x2400 (C
+ * 2026-12-15: with this, the emit word and DOUTU word 1 below, sgx_tri544's
+ * render job finishes; each change alone is untested). */
 #define SGX544_DOUTU_W0_TEMPS_MASK         GENMASK(31, 24)
 #define SGX544_DOUTU_W0_OFFSET_MASK        GENMASK(22, 4)
 #define SGX544_DOUTU_W0_BASE_MASK          GENMASK(3, 0)
 #define SGX544_DOUTU_TEMPS_PER_UNIT        4u
-#define SGX544_DOUTU_OFFSET_ALIGN_BYTES    8u
+#define SGX544_DOUTU_OFFSET_UNIT_BYTES     8u
 /* DOUTU word 1 of an untextured pixel task (the secondary's and the
- * clear's). */
-#define SGX544_DOUTU_W1_RAW_PIXEL          0x00000004u
+ * clear's): 0x2, the blit's secondary value (its textured primary has 0xa,
+ * b3 more). With 0x4, the SGX545's, sgx_tri544's render job never
+ * finished; patching 0x2 into the job, on top of the DOUTU unit and the emit word,
+ * made it finish (C 2026-12-15). */
+#define SGX544_DOUTU_W1_RAW_PIXEL          0x00000002u
 
 /* ---- the pixel-event program -------------------------------------------- */
 
@@ -306,9 +313,11 @@
 #define SGX544_EMIT_LO_L_MASK              GENMASK(25, 21)
 #define SGX544_EMIT_LO_L_VAL_PBE           25u
 #define SGX544_EMIT_LO_RPT_MASK            GENMASK(20, 16)
-#define SGX544_EMIT_HI_KEEP_MASK           GENMASK(31, 16)
-#define SGX544_EMIT_HI_LOW_MASK            GENMASK(15, 0)
-#define SGX544_EMIT_HI_LOW_VAL_PBE         0x0002u
+/* The end-of-tile emit's high word: 0xfb240000, the stock copy's per-tile
+ * emit and every working TA render of the blit (hia=0xfb240000). The
+ * event's high half with low half 0x0002 (0xfb200002) is a --copy run's
+ * (C 2026-12-15; the change alone untested). */
+#define SGX544_EMIT_HI_RAW_PBE             0xfb240000u
 
 /*
  * The end-of-render task (the pixel event's second path): limm r0 and r1

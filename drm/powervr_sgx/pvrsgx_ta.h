@@ -40,6 +40,11 @@ struct pvrsgx_ta_ctx {
 	struct drm_gem_object *tail_obj;
 	struct iosys_map tail_map;
 	u64 tail_off;
+	/**
+	 * @areas: A render scene's store and load areas and the master's scene
+	 * buffer (pvrsgx_ta.c, SGX544_TA_SCENE_*), or NULL for a transfer's pass.
+	 */
+	struct pvrsgx_kobj *areas;
 	/** @sent: The job reached the GPU: its objects wait for it, not for now. */
 	bool sent;
 };

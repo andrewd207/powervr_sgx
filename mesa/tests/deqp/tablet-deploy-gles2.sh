@@ -40,7 +40,8 @@ run() {
 
 run "ssh $SSHOPTS $HOST mkdir -p $RMT"
 
-if command -v rsync > /dev/null 2>&1; then
+# rsync needs to be on both ends: the tablet has none by default
+if command -v rsync > /dev/null 2>&1 && ssh $SSHOPTS $HOST command -v rsync > /dev/null 2>&1; then
 	# -a for the data tree, -c to skip the checksum pass the link wants
 	run "rsync -aq -e 'ssh $SSHOPTS' $OUT/deqp-gles2 $HOST:$RMT/"
 	run "rsync -aq -e 'ssh $SSHOPTS' $OUT/gles2 $HOST:$RMT/"

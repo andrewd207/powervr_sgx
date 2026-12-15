@@ -437,6 +437,9 @@
 /* The working output select: o0-o3 the position, b11 o4-o7 packed into one
  * colour dword (the object's format 0x42). Copied, not understood. */
 #define SGX544_TA_BLOCK_OUTSEL_RAW_POS_COLOUR 0x08001800u
+/* the output registers that select reads, o0-o7; the blit's working vertex
+ * task writes every one */
+#define SGX544_TA_VERTEX_OUT_REGS          8u
 #define SGX544_TA_BLOCK_MTE_WORD           9u
 #define SGX544_TA_BLOCK_MTE_RAW            0x00010000u /* the working draw's */
 /* No viewport group: the position reaches the TA in pixels, w 1. */

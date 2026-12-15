@@ -172,9 +172,11 @@ unsigned sgx544_ta_state_task(const uint32_t block[SGX544_TA_BLOCK_WORDS],
 unsigned sgx544_ta_terminate_task(uint32_t out[SGX544_TA_TERM_TASK_WORDS]);
 /* phas.i [end]; nop [end] */
 unsigned sgx544_ta_empty_task(uint32_t out[SGX544_TA_EMPTY_TASK_WORDS]);
-/* phas.i; the compiled body (n instructions); the vertex emit; 0 if it
- * doesn't fit max words */
-unsigned sgx544_vertex_task(const uint64_t *body, unsigned n, uint32_t *out, unsigned max);
+/* phas.i; the compiled body (n instructions, writing o0 to o<n_out - 1>);
+ * limm 0 into the rest of the SGX544_TA_VERTEX_OUT_REGS outputs; the vertex
+ * emit; 0 if it doesn't fit max words */
+unsigned sgx544_vertex_task(const uint64_t *body, unsigned n, unsigned n_out, uint32_t *out,
+                            unsigned max);
 /* the working frame's two-DOUTA program */
 unsigned sgx544_ta_wk_pds(uint32_t douta0, uint32_t douta1, uint32_t task_w0,
                           uint32_t out[SGX544_TA_WK_PDS_WORDS]);

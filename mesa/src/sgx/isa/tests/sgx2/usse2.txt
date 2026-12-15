@@ -279,6 +279,21 @@ move                                            ; 83000000 38801521
 # from the smallest program's word
 move.y [slot=6 l7_8=2 l9_11=7 l18=1 l22_23=3 l26_29=3 l30_31=0 h0_2=0 h5=0 h11=1 h12_13=0] ; 0ff40f40 38800d00
 
+# --- usse2-isa.md: the select (class 0x05), "0x05: select" ----------------------
+# the if-converted if, else or ?: word after its testmask. l21-27 is the mask
+# register, the condition and the destination, counting single registers; the
+# two value operands are not decoded, so their bits print as raw fields when
+# they differ from the compiler's fif select, dfd41b85 28c40010, which fif
+# and fif_not share
+sel r126                                        ; dfd41b85 28c40010
+# fifelse: the mask register is r125, and the operand bits differ
+sel r125 [l0_20=1345408 l28_31=8]               ; 8fb48780 28c40010
+# fnest2 and the fcmp family
+sel r0 [l0_20=1328002 l28_31=9 h0_3=1 h8=1]     ; 90144382 28c40111
+sel r125 [l0_20=1320837 l28_31=14]              ; efb42785 28c40010
+# the stock output word (sgx544-a31.md: "the stock output word is not or")
+sel r0 [l0_20=0 l28_31=10 h0_3=1 h4=0 h12_15=1 h16_17=1 h19_26=16] ; a0000000 28851001
+
 # --- usse2-isa.md: a class sgx2.xml doesn't describe ------------------------
 unknown 0x12345678, 0x17654321
 
@@ -564,5 +579,10 @@ reject move [slot=8]
 reject move [sel=y]
 reject move [h5=2]
 reject (p0) move
+reject sel
+reject sel r128
+reject sel pa0
+reject sel r126, r127
+reject (p0) sel r126
 reject smlsi #256, #0, #0, #0
 reject limm r0, #4294967296

@@ -150,7 +150,8 @@ below.
 `sgx2.xml` describes the USSE2 classes the microkernel uses, from
 [usse2-isa.md](../../../../docs/porting/cores/usse2-isa.md): test and
 testmask (0x09, 0x0f), the bitwise classes (0x0a-0x0d), the vector move
-(0x07), the lowp classes sop2, the sop3 family, sopwm, dot3/dot4 and fpma
+(0x07), the select (0x05), the lowp classes sop2, the sop3 family, sopwm,
+dot3/dot4 and fpma
 (0x10-0x12, 0x18, 0x19), ima16, imae and
 ima32 (0x14, 0x15, 0x1a), the texture read smp (0x1c), ld and st
 (0x1d, 0x1e), and the special class's
@@ -225,6 +226,17 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
   The operand selects print as `c1=`, `c2=`, `a1=`, `a2=` etc. with the
   `1-x` complement spelling; sopwm's write mask prints `mask=n` only when
   not all 16 lanes;
+- `sel r<n> [items]` (class 0x05) is the select an if-converted `if`,
+  `else` or `?:` needs after its testmask: l21-27 is the mask register,
+  the condition and the destination, counting single registers (the field
+  would need r252 for 126, past the end of a 128-register file), and it
+  prints as `r<n>` (r124-r127 are the internal registers i0-i3). The
+  comparison is not in the word - flipping the operator changes only the
+  testmask - so the select carries no sign, zero or combine bit. The two
+  value operands are not decoded (no sweep moved them), so their bits and
+  the unknown halfword bits print as fields named by their bits
+  (`l0_20=n` ...), only when they differ from their usual value - the
+  value of the compiler's fif select `dfd41b85 28c40010`;
 - `fa440700` is the word `00000000 fa440700`, spelled as its high word
   because what it does is unknown (an event task needs it between `emit`
   and `nop [end]` for the emitted task to start); it has no fields;
@@ -267,6 +279,7 @@ there.
 | ldr's destination | pairs | (r only) |
 | smp (0x1c), every slot | pairs | pairs (the state slot is not settled: every word seen has field 0) |
 | the lowp classes (0x10-0x12, 0x18, 0x19) | single (the number field reads whole; not tested on the hardware, so no format select applies) | single |
+| sel (0x05), the mask register | single (the field is a plain r number; the page reads 126/125, which pair numbering cannot) | (no bank bits: the field is the whole register) |
 | ima16, imae, ima32, the bitwise classes, limm, ld, st, str | single | single |
 
 Under format select (test's `fmt`) the test classes keep the F16 / C10

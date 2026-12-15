@@ -44,6 +44,10 @@ print_custom(struct isa_print_state *print, const char *name, uint64_t v)
          isa_print(print, " nodst=%" PRIu64, v);
    } else if (!strcmp(name, "IMM16") || !strcmp(name, "LIMM")) {
       isa_print(print, "#%" PRIu64, v);
+   } else if (!strcmp(name, "SELREG")) {
+      /* sel's mask register: the condition and the destination, plain
+       * r (r0 is a value the words carry) */
+      isa_print(print, " r%" PRIu64, v);
    } else if (!strcmp(name, "RAWLO") || !strcmp(name, "RAWHI")) {
       isa_print(print, "0x%08" PRIx64, v);
    } else if (!strcmp(name, "SL0") || !strcmp(name, "SL1") ||

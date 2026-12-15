@@ -267,6 +267,8 @@ struct sgx_ctx {
 void sgx_lower(struct sgx_ctx *c);
 void sgx_logf(struct sgx_ctx *c, const char *fmt, ...);
 void sgx_fail(struct sgx_ctx *c, const char *fmt, ...);
+/* the USSE2 backend (sgx2_compile.c), over sgx_lower()'s NIR */
+int sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out);
 int sgx_finish_program(struct sgx_ctx *c, struct sgx_shader *out);
 int sgx_encode_ins(struct sgx_ctx *c, const struct sgx_ins *i, uint64_t *w);
 unsigned sgx_ins_lanes(const struct sgx_ctx *c, const struct sgx_ins *i);

@@ -8033,6 +8033,15 @@ sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
    if (opts->verbose)
       nir_print_shader(nir, stderr);
 
+   if (opts->usse2) {
+      ret = sgx2_compile_lowered(c, out);
+      out->stage = c->stage;
+      out->log = c->log;
+      c->log = NULL;
+      ralloc_free(c);
+      return ret;
+   }
+
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    c->vals = rzalloc_array(c, struct sgx_val, impl->ssa_alloc + 1);
    c->skip = _mesa_pointer_set_create(c);

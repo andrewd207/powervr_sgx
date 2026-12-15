@@ -66,6 +66,10 @@ struct sgx_compile_options {
     * steps, two-source min/max, sqrt and saturate lowered, and none of
     * F16, C10, efo or fdual (the caller leaves f16 off) */
    bool sgx530;
+   /* code for a USSE2 core (SGX543/544/554), through sgx2_compile.c and the
+    * sgx2 encoder: no F16 yet (the caller leaves f16 off), sqrt and
+    * saturate lowered as for the SGX530, sin/cos by polynomial */
+   bool usse2;
    bool verbose;
    /* mediump/lowp arithmetic in F16 (NIR from Mesa's precision lowering):
     * F16 iteration, fmad16, F16/C10 uniforms */

@@ -1307,7 +1307,7 @@ static int scene_load(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
  *      page; a clear with b0 toggled; 0x065c = 1; a store; a clear; a load with
  *      b0 toggled; 0x065c = 0.
  *  b1: after it: 0x063c = 2, committed (master 0x4a58 b0 clear, 0x06a4 = 1, a wait
- *      for EVENT_STATUS b31, 0x4a58 back), and 0x0658 = 1.
+ *      for EVENT_STATUS b0, acked, 0x4a58 back), and 0x0658 = 1.
  *  b2: before the hand-over: master 0x4800's b31 set.
  */
 static unsigned int pvrsgx_sgx544_ta_render_dpm;
@@ -1328,7 +1328,11 @@ MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): the render's DPM step
 #define SGX544_TA_DPM_COMMIT_RUN_VAL		1
 #define SGX544_MASTER_4A58			0x4a58	/* b0 cleared around the commit */
 #define SGX544_MASTER_4A58_B0_FLAG		BIT(0)
-#define SGX544_TA_EVENT_STATUS_COMMIT_FLAG	BIT(31)
+/* EVENT_STATUS b0, "DPM 3D memory free": the commit's event (0x4a58 b0 masks it meanwhile) */
+#define SGX544_TA_EVENT_STATUS_COMMIT_FLAG	BIT(0)
+#define SGX544_MASTER_EVENT_STATUS		0x412c	/* the master's and each core's copies */
+#define SGX544_CORE0_EVENT_STATUS		0x812c
+#define SGX544_CORE1_EVENT_STATUS		0xc12c
 #define SGX544_TA_WAIT_COMMIT			"0x063c's commit"
 #define SGX544_TA_DPM_0658			0x0658	/* 1 for a render, 0 for a transfer */
 #define SGX544_TA_DPM_0658_RENDER_VAL		1
@@ -1387,6 +1391,10 @@ static int scene_dpm_commit(struct pvrsgx_device *sdev, u32 pd)
 	ta_wr(sdev, SGX544_TA_DPM_COMMIT, SGX544_TA_DPM_COMMIT_RUN_VAL);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_COMMIT_FLAG,
 		      SGX544_TA_WAIT_COMMIT, pd);
+	if (err)
+		drm_err(&sdev->base, "ta: commit: 0x412c 0x%08x 0x812c 0x%08x 0xc12c 0x%08x\n",
+			sgx_rd(sdev, SGX544_MASTER_EVENT_STATUS), sgx_rd(sdev, SGX544_CORE0_EVENT_STATUS),
+			sgx_rd(sdev, SGX544_CORE1_EVENT_STATUS));
 	ta_wr(sdev, SGX544_MASTER_4A58, m);
 	if (err)
 		return err;

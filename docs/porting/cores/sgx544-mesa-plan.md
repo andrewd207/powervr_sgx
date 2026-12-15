@@ -226,7 +226,7 @@ What the blit's frame has, as built (the table below is the plan's reading of it
   `tests/sgx_compile_test.cpp`.
 - `sgx_compile_options` gains the ISA choice (1.6).
 
-**Status (2026-12-14, PC only; nothing has run on the tablet):**
+**Status (2026-12-15, PC only; nothing has run on the tablet):**
 
 - **Where it is:**
   - `sgx2_compile.c` runs after `sgx_lower()` when `opts.usse2` is set.
@@ -243,7 +243,24 @@ What the blit's frame has, as built (the table below is the plan's reading of it
   - slt/sge/seq/sne as `testmask` values;
   - `if`/`else` as `test` into p0 plus `(!p0) br`;
   - f32 varyings read from pa;
-  - the colour as `pck o0` (the plan's 2.7 route; the pa route is not used).
+  - the colour as `pck o0` (the plan's 2.7 route; the pa route is not used);
+  - uniforms: one SA register per component read, from sa10 in both stages (the
+    compiler's own table: slot 1 over base 9 for pixels, sa10-sa25 for a vertex matrix).
+    They are read through `or` (sa counts single registers there) and copied into r for
+    every pair-numbered class, since how those classes number sa is unproven. The constant
+    table goes out as `sgx_shader.consts` (k, slot, f32), with `sa_base` and `sa_slots`.
+    No secondary program yet: uniform-only math runs per vertex or pixel.
+- **Vertex programs:**
+  - attributes in pa slots of four, outputs through `or o<n>, x, #0`: position o0-o3,
+    then the sets, point size last (clamped with fmin to 511.0, the USSE1 path's limit);
+  - `in_mask` holds the pa registers read and `n_pa` the last one plus one, as the doc's rule
+    says; `set_comps`, `point_size` and `n_out_regs` are filled in;
+  - the program is the body alone. The driver adds `phas.i` before it and
+    `emit.t1 r0, #0, #0 [end f12 f3_20]` after it, and sgx2.xml has no form for that emit yet;
+  - the sets keep their component counts, as on the SGX545 (a vec2 varying takes o4-o5).
+    Whether the SGX544 gives every varying four registers is not settled: the corpus only
+    shows vec4s;
+  - `u_mvp * a` is built from fmul/fma (fop03, h20-22 = 3, stays undecoded).
 - **Register allocation:**
   - every value takes whole, even-aligned pairs (linear scan over the linear order; the
     control flow is acyclic);
@@ -253,10 +270,9 @@ What the blit's frame has, as built (the table below is the plan's reading of it
 - **Loud stubs, with the reason in the log:**
   - select (class 0x05: value operands undecoded), so a short `if` that NIR flattens to
     fcsel fails;
-  - uniforms (no SA load known);
-  - textures, loops, discard, F16, integer and non-f32 varyings, outputs other than the
-    colour;
-  - vertex programs, until "Vertex programs from the compiler" lands in usse2-isa.md.
+  - indexed uniform arrays and uniform blocks;
+  - textures, loops, discard, F16, ftrunc, integer and non-f32 varyings, clip distances,
+    pixel outputs other than the colour.
 
 ### 2.1 Forms the backend needs
 

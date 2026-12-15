@@ -114,8 +114,8 @@ static const struct sgx_core sgx_cores[] = {
       .usse = SGX_USSE2,           /* [HW] */
       .verified_on = NULL,         /* nothing GL has run yet */
 
-      .max_texture_size = 256,     /* [HW] the 256x256 target run (a texture
-                                    * is a target: the FBO tests) */
+      .max_texture_size = 2048,    /* [HW] the 2048x2048 target run (a texture
+                                    * is a target: the FBO tests; round 32) */
       .max_cube_levels = 1,        /* [G] */
       .samplers = 1,               /* [HW] one sample, in the PDS */
       .vs_inputs = 16,             /* [G] */
@@ -129,9 +129,10 @@ static const struct sgx_core sgx_cores[] = {
       .max_iters = 1,              /* [HW] */
       .max_samples = 1,            /* [HW] */
       .fragcoord_iter = 14,        /* [D] */
-      .rt_max_width = 256,         /* [HW] the 256x256 target run, two
-                                    * cores (sgx544-a31.md round 27) */
-      .rt_max_height = 256,
+      .rt_max_width = 2048,        /* [HW] the 2048x2048 and 2048x1536 target
+                                    * runs, two cores, the 4 x 4 macrotile
+                                    * grid (sgx544-a31.md round 32) */
+      .rt_max_height = 2048,
       .rt_max_samples = 1,
       .line_width_max = 1,         /* [G] */
       .point_size_max = 1,         /* [G] */

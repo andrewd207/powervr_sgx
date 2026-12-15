@@ -635,28 +635,70 @@ sgx544_bg_block(uint32_t secondary_va, uint32_t pctl, uint32_t primary_va, unsig
    out[SGX544_BG_W21_WORD] = SGX544_BG_W21_RAW;
 }
 
+/* a macrotile's side in tiles, for a side of tiles in a grid of that many */
+static unsigned
+mt_side(unsigned tiles, unsigned grid)
+{
+   unsigned m = (tiles + grid - 1) / grid;
+
+   return (m + SGX544_MT_SIDE_ALIGN - 1) / SGX544_MT_SIDE_ALIGN * SGX544_MT_SIDE_ALIGN;
+}
+
 bool
-sgx544_region_array(unsigned tiles_x, unsigned tiles_y, uint32_t stream_base,
-                    uint32_t request_base, uint32_t out[SGX544_RGN_WORDS])
+sgx544_tiling(unsigned w, unsigned h, struct sgx544_tiling *t)
+{
+   if (!w || !h || w > SGX544_TARGET_PX_MAX || h > SGX544_TARGET_PX_MAX)
+      return false;
+   t->tiles_x = (w + SGX544_TILE_PX - 1) / SGX544_TILE_PX;
+   t->tiles_y = (h + SGX544_TILE_PX - 1) / SGX544_TILE_PX;
+   t->grid = t->tiles_x * t->tiles_y >= SGX544_MT_GRID_LARGE_MIN_TILES ? SGX544_MT_GRID_LARGE
+                                                                      : SGX544_MT_GRID_SMALL;
+   t->mt_x = mt_side(t->tiles_x, t->grid);
+   t->mt_y = mt_side(t->tiles_y, t->grid);
+   t->pad_x = t->grid * t->mt_x;
+   t->pad_y = t->grid * t->mt_y;
+   t->entries = t->pad_x * t->pad_y;
+   assert(t->entries <= SGX544_RGN_ENTRIES_MAX);
+   return true;
+}
+
+unsigned
+sgx544_mt_number(unsigned grid, unsigned gx, unsigned gy)
+{
+   /* column by column, each column top to bottom (rounds 15, 25 and 32) */
+   return gx * grid + gy;
+}
+
+void
+sgx544_region_array(const struct sgx544_tiling *t, uint32_t stream_base, uint32_t request_base,
+                    uint32_t *out)
 {
    const unsigned coord = SGX544_TILE_PX / SGX544_RGN_COORD_PX;
+   const unsigned mt_entries = t->mt_x * t->mt_y;
+   const unsigned mt_blocks_x = t->mt_x / SGX544_MT_BLOCK_TILES;
+   const unsigned mt_block_entries = SGX544_MT_BLOCK_TILES * SGX544_MT_BLOCK_TILES;
    uint32_t soff = stream_base - request_base;
    int last = -1;
 
-   if (!tiles_x || !tiles_y || tiles_x > SGX544_RGN_COLS_MAX || tiles_y > SGX544_RGN_ROWS_MAX)
-      return false;
-   memset(out, 0, SGX544_RGN_WORDS * sizeof(*out));
-   for (unsigned i = 0; i < SGX544_RGN_ENTRIES; i++) {
-      unsigned half = i / SGX544_RGN_HALF_ENTRIES, j = i % SGX544_RGN_HALF_ENTRIES;
-      unsigned x = j % SGX544_RGN_HALF_COLS + SGX544_RGN_HALF_COLS * half;
-      unsigned y = j / SGX544_RGN_HALF_COLS;
+   memset(out, 0, t->entries * SGX544_RGN_ENTRY_WORDS * sizeof(*out));
+   for (unsigned i = 0; i < t->entries; i++) {
+      unsigned m = i / mt_entries, j = i % mt_entries, gx = 0, gy = 0;
       uint32_t *e = out + SGX544_RGN_ENTRY_WORDS * i;
 
+      /* the grid cell with that number */
+      for (unsigned c = 0; c < t->grid * t->grid; c++)
+         if (sgx544_mt_number(t->grid, c % t->grid, c / t->grid) == m)
+            gx = c % t->grid, gy = c / t->grid;
+      /* within it, blocks of SGX544_MT_BLOCK_TILES a side in rows, each block in rows */
+      unsigned block = j / mt_block_entries, k = j % mt_block_entries;
+      unsigned x = gx * t->mt_x + block % mt_blocks_x * SGX544_MT_BLOCK_TILES +
+                   k % SGX544_MT_BLOCK_TILES;
+      unsigned y = gy * t->mt_y + block / mt_blocks_x * SGX544_MT_BLOCK_TILES +
+                   k / SGX544_MT_BLOCK_TILES;
+
       e[0] = FIELD_PREP(SGX544_RGN_W0_X_MASK, x * coord) |
-             FIELD_PREP(SGX544_RGN_W0_Y_MASK, y * coord) |
-             (y >= SGX544_RGN_ROW_HALF ? SGX544_RGN_W0_Y_HIGH_FLAG : 0) |
-             (half ? SGX544_RGN_W0_X_HIGH_FLAG : 0);
-      if (x >= tiles_x || y >= tiles_y) {
+             FIELD_PREP(SGX544_RGN_W0_Y_MASK, y * coord) | FIELD_PREP(SGX544_RGN_W0_MT_MASK, m);
+      if (x >= t->tiles_x || y >= t->tiles_y) {
          e[0] |= SGX544_RGN_W0_OUTSIDE_FLAG;
       } else {
          e[SGX544_RGN_W1_WORD] = soff;
@@ -667,23 +709,28 @@ sgx544_region_array(unsigned tiles_x, unsigned tiles_y, uint32_t stream_base,
    /* a 3D-only render's marks; a TA pass rewrites them itself */
    out[0] |= SGX544_RGN_W0_FIRST_FLAG;
    out[SGX544_RGN_ENTRY_WORDS * last] |= SGX544_RGN_W0_B31_FLAG | SGX544_RGN_W0_B28_FLAG;
-   return true;
 }
 
 unsigned
-sgx544_region_cores(unsigned tiles_x, unsigned tiles_y, bool ta)
+sgx544_region_cores(const struct sgx544_tiling *t, bool ta)
 {
-   return ta && (tiles_x > SGX544_MACROTILE_TILES || tiles_y > SGX544_MACROTILE_TILES)
-             ? SGX544_TA_CORES
-             : 1;
+   return ta && (t->tiles_x > t->mt_x || t->tiles_y > t->mt_y) ? SGX544_TA_CORES : 1;
 }
 
 uint32_t
-sgx544_region_core_stride(unsigned cores)
+sgx544_region_core_bytes(const struct sgx544_tiling *t)
 {
-   static_assert(SGX544_RGN_CORE_STRIDE_BYTES % SGX544_RGN_CORE_ALIGN == 0, "aligned");
-   static_assert(SGX544_RGN_CORE_STRIDE_BYTES <= SGX544_RGN_CORE_STRIDE_MAX, "in range");
-   return cores > 1 ? SGX544_RGN_CORE_STRIDE_BYTES : 0;
+   uint32_t bytes = t->entries * SGX544_RGN_ENTRY_WORDS * sizeof(uint32_t);
+
+   return (bytes + SGX544_RGN_CORE_ALIGN - 1) / SGX544_RGN_CORE_ALIGN * SGX544_RGN_CORE_ALIGN;
+}
+
+uint32_t
+sgx544_region_core_stride(const struct sgx544_tiling *t, unsigned cores)
+{
+   static_assert(SGX544_RGN_ENTRIES_MAX * SGX544_RGN_ENTRY_WORDS * 4u <= SGX544_RGN_CORE_STRIDE_MAX,
+                 "the largest array within the stride's limit");
+   return cores > 1 ? sgx544_region_core_bytes(t) : 0;
 }
 
 void
@@ -734,16 +781,11 @@ sgx544_object(const uint32_t pds_words[SGX544_OBJ_PDS_WORDS], unsigned temps, ui
 
 /* -------------------------------------------------------------- a frame */
 
-static unsigned
-tiles(unsigned px)
-{
-   return (px + SGX544_TILE_PX - 1) / SGX544_TILE_PX;
-}
-
 int
 sgx544_frame_ta(struct sgx544_frame *f)
 {
-   unsigned tx = tiles(f->width), ty = tiles(f->height);
+   struct sgx544_tiling t;
+   unsigned tx, ty;
    uint32_t term_w0, bound;
 
    f->n_kicks = 0;
@@ -751,8 +793,9 @@ sgx544_frame_ta(struct sgx544_frame *f)
       return 0;
    if (f->n_draws > SGX544_TA_DRAWS_MAX)
       return -E2BIG;
-   if (!f->width || !f->height || tx > SGX544_RGN_COLS_MAX || ty > SGX544_RGN_ROWS_MAX)
+   if (!sgx544_tiling(f->width, f->height, &t))
       return -E2BIG;
+   tx = t.tiles_x, ty = t.tiles_y;
 
    /* the terminate frame's programs: the terminate (pa1 the region bound),
     * the state update, both running the terminate task, and the empty
@@ -813,10 +856,10 @@ sgx544_frame_ta(struct sgx544_frame *f)
 int
 sgx544_frame_3d(struct sgx544_frame *f)
 {
-   unsigned tx = tiles(f->width), ty = tiles(f->height);
+   struct sgx544_tiling *t = &f->tiling;
    uint32_t pctl;
 
-   if (!f->width || !f->height || tx > SGX544_RGN_COLS_MAX || ty > SGX544_RGN_ROWS_MAX)
+   if (!sgx544_tiling(f->width, f->height, t))
       return -E2BIG;
    /* the background: the secondary runs fa440700; nop [end], the primary
     * the clear's pixel task, which uses no temporaries */
@@ -832,16 +875,15 @@ sgx544_frame_3d(struct sgx544_frame *f)
    sgx544_pixel_event(sgx544_doutu_w0(&f->code, f->va.use_eot, SGX544_EOT_TEMPS),
                       sgx544_doutu_w0(&f->code, f->va.use_eor, SGX544_EOR_REGS),
                       f->pixel_event);
-   if (!sgx544_region_array(tx, ty, f->va.streams, sgx544_req_base(f->va.bg_block), f->rgn))
-      return -E2BIG;
+   sgx544_region_array(t, f->va.streams, sgx544_req_base(f->va.bg_block), f->rgn);
    /* with a TA stage the TA writes the first and last marks (the blit's
     * arr=1 under a draw) */
    if (f->n_kicks)
-      for (unsigned i = 0; i < SGX544_RGN_ENTRIES; i++)
+      for (unsigned i = 0; i < t->entries; i++)
          f->rgn[SGX544_RGN_ENTRY_WORDS * i] &=
             ~(SGX544_RGN_W0_FIRST_FLAG | SGX544_RGN_W0_B28_FLAG | SGX544_RGN_W0_B31_FLAG);
    /* every core's array starts as these words (the blit's rcs=) */
-   f->region_cores = sgx544_region_cores(tx, ty, f->n_kicks);
+   f->region_cores = sgx544_region_cores(t, f->n_kicks);
    f->job = (struct sgxws_sgx544_job){
       .bg_block = f->va.bg_block,
       .pds_secondary = f->va.pds_secondary,
@@ -849,9 +891,9 @@ sgx544_frame_3d(struct sgx544_frame *f)
       .pixel_event = f->va.pds_event,
       .pixel_event_rows = SGX544_PE_ROWS,
       .region_headers = f->va.region_headers,
-      .region_core_stride = sgx544_region_core_stride(f->region_cores),
-      .last_tile_x = tx - 1,
-      .last_tile_y = ty - 1,
+      .region_core_stride = sgx544_region_core_stride(t, f->region_cores),
+      .last_tile_x = t->tiles_x - 1,
+      .last_tile_y = t->tiles_y - 1,
       .bg_depth = 1.0f,
       .n_kicks = f->n_kicks,
       .width = f->width,
@@ -876,7 +918,9 @@ sgx544_frame_clear_objects(struct sgx544_frame *f)
     * block's, its window sized for the clear's task */
    if (!sgx544_object(f->bg, 0, f->clear_argb, tri, f->object))
       return -E2BIG;
-   f->n_streams = tiles(f->width) * tiles(f->height);
+   if (!sgx544_tiling(f->width, f->height, &f->tiling))
+      return -E2BIG;
+   f->n_streams = f->tiling.tiles_x * f->tiling.tiles_y;
    memset(f->streams, 0, sizeof(f->streams));
    for (unsigned k = 0; k < f->n_streams; k++)
       sgx544_stream(isp, base, f->streams + k * SGX544_STREAM_STRIDE_WORDS);

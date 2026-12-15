@@ -480,6 +480,53 @@ render, through `probe_xfer_regs`; no microkernel change.
 - **Milestone:** `powervr_sgx_frame -n 30 -k 1` all right with 0 recoveries (or the
   host-tiled frame tests, if that path is taken).
 
+#### The SGX544 render job (design, 2026-12-14)
+
+Why: Mesa's winsys takes a device only if it offers `JOB_TYPE_RENDER`, and a render is what
+a frame is. Until now this core ran its renders as a transfer job with
+`DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS` (ext 6) and, for a TA pass,
+`DRM_POWERVR_SGX_EXT_SGX544_TA` (ext 7). The render job carries the same things in the
+SGX545 job's shape; underneath it runs the same hardware sequence, which is the only one
+proven here.
+
+What the client sends, as on the SGX545:
+- a **render context** (`CTX_TYPE_RENDER`) and an **RT dataset** of the target's size (one
+  sample). The dataset gives the width and height: the tile range is its 32-pixel tiles
+  from (0, 0), and the TA's screen size is the dataset's size;
+- the **render command**, `drm_powervr_sgx_cmd_render`: the pixel-event program and its rows,
+  and the background depth, as the transfer's; the background's primary and secondary
+  programs, which the kernel checks are mapped (the background block names them). On this
+  core the depth and stencil addresses and the depth bias must be 0 (no ZLS or bias is
+  programmed yet): `-EOPNOTSUPP` otherwise;
+- a new extension on it, **`DRM_POWERVR_SGX_EXT_SGX544_RENDER`** (id 8), required on this
+  core: the background block's address (what the transfer's `bg_block_addr` was) and the
+  region headers' address (what ext 6 carried), with a reserved `flags`;
+- **`ta_kicks`**: one kick, whose `vdm_base` is the VDM control stream ext 7 carried (aligned
+  to 16, 4 KiB mapped), or **none**, for a 3D-only render over host-written region headers
+  and streams (Mesa's first frames). Two kicks are `-EOPNOTSUPP` here.
+
+The two phases, as the ext 6 and ext 7 path runs them: the **TA phase** is the kernel's TA
+pass (`pvrsgx_ta.c`: the DPM load, the tiling set, the kick, the hand-over), run on core 0
+before the 3D; the **3D phase** is the microkernel's transfer command with render type 0
+over the region headers, after `pvrsgx_transfer_sgx544_setup()`'s registers. The kernel
+turns the render job into exactly the transfer that the blit sends with ext 6 and ext 7,
+checks that transfer with the transfer's own tables (12 bytes of region headers per tile,
+the block's 0x200 bytes, the tile range against 127 x 255), and from then on it is a
+transfer job inside the kernel. Its completion, its reset and its dump are a transfer's,
+and the trace and fdinfo count it as one. A render context on this core therefore also gets
+a transfer context's ring, sync and HW context. The SGX545's render path (the microkernel's
+TA and 3D commands, the kernel-owned region headers and background block of the RT
+dataset) stays unused on this core until its TA, DPM and VDM registers are known. The
+dataset's own objects are allocated (the family now has 32-pixel-wide tiles, which sizes
+them) but never reach the GPU.
+
+What it does not change: transfers with ext 6 and ext 7 still work as before (the blit uses
+them), and `JOB_TYPE_RENDER` is offered once the render and TA-kick commands are supported,
+which `DEV_QUERY` already derives from the command table.
+
+Open: the TA pass's tiling set is still the 64x64 render's (0x0210 = 0x1001, 2 x 2 tiles);
+a larger target needs those words from the tile range. `max_ta_kicks` still reads 2 here.
+
 ### Stage 8 (T): the second core
 
 - Enable both cores; find how the master splits TA and 3D work (per-core `CLKGATESTATUS`

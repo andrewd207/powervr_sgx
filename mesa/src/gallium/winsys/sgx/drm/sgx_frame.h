@@ -41,6 +41,7 @@
 
 #include "sgx_core.h"
 #include "sgx_fixed.h"
+#include "sgx_frame544.h"
 #include "sgxws.h"
 
 /* where a buffer lives: the SGX heap ids (the low byte of a services heap
@@ -216,6 +217,9 @@ struct sgxws_ctx {
       float bg_depth;
       const struct sgxws_bo *pb;
    } ht_job;
+   /* an SGX544 frame's job (sgx_frame544.c): one transfer job with the
+    * region extension, and the TA extension once the TA stage runs */
+   struct sgxws_sgx544_job sgx544_job;
    /* kick_ta: the TA kicks of this frame's scene so far, and the objects
     * since the last one */
    unsigned ta_kicks, seg_draws;

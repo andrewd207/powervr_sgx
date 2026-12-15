@@ -1003,6 +1003,12 @@ sgxws_ctx_create(struct sgxws_dev *d, int priority)
 
    if (!c)
       return NULL;
+   /* an SGX544 records nothing until its TA stage runs (sgx_frame544.c):
+    * the SGX545's words below are not its words */
+   if (d->core->usse == SGX_USSE2 && !sgx544_frame_supported(d->core)) {
+      free(c);
+      return NULL;
+   }
    c->dev = d;
    c->priority = priority;
    c->slots = d->slots;

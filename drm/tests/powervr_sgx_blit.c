@@ -608,6 +608,18 @@ static uint32_t ta_vpt = VDM_DRAW_VPT_DEFAULT;
 /* vbva=, ibva=: the vertex fetch's and the index list's address instead (an unmapped one: a
  * fault, and its requestor, say the fetch was made) */
 static uint32_t ta_vbva, ta_ibva;
+/* vdoutu=, vx2=: the vertex PDS program's forms (ta_draw_vpds) */
+static uint32_t ta_vdoutu, ta_vx2;
+/*
+ * vfmt=1: the hardware's working draw's vertex layout: 4 dwords (x, y, z and a packed
+ * colour), 16 apart, one DMA of 4; the task moves pa0-pa2 to o0-o2 and limms w = 1.0 to o3
+ * and the colour as floats to o4-o7; word 5 that draw's 0x05800202 unless dinfo= is given.
+ */
+#define TA_DRAW_VFMT1_DWORDS		4u
+#define TA_DRAW_VFMT1_POS_DWORDS	3u
+#define TA_DRAW_VFMT1_INFO_RAW		0x05800202u
+#define TA_DRAW_VFMT1_COLOUR_RAW	0xff4080bfu
+static uint32_t ta_vfmt;
 static uint32_t ta_sb[TA_SB_WORDS_MAX], ta_sb_set, ta_vp, ta_sb_n = TA_SB_WORDS;	/* sb<i>=: the block's word i */
 /* tri=x0:y0:x1:y1:x2:y2 in pixels; the default covers the 64x64 target, as the clear's */
 static float ta_tri[6] = { 0, 0, 128, 0, 0, 128 };
@@ -615,6 +627,7 @@ static float ta_vz = 0.5f;
 static struct buf ta_vb;
 static int ta_stask_done;
 static void ta_draw_stask(const uint32_t *bg);
+static uint32_t f32w(float f);
 /* --ta: the block's first 0x5000 bytes as written before the job, to report what the TA changed */
 static uint32_t ta_blk0[0x5000 / 4];
 #define TA_MARK_WORD 0xe1e1e1e1u
@@ -723,6 +736,12 @@ static int parse_ta(char *arg)
 			ta_dw0 = x, ta_dw0_set = 1;
 		else if (!strcmp(k, "vp") && x <= 1)
 			ta_vp = x, ta_sb_n = x ? TA_SB_WORDS_MAX : TA_SB_WORDS;
+		else if (!strcmp(k, "vdoutu") && x <= 1)
+			ta_vdoutu = x;
+		else if (!strcmp(k, "vfmt") && x <= 1)
+			ta_vfmt = x;
+		else if (!strcmp(k, "vx2") && x <= 1)
+			ta_vx2 = x;
 		else if (!strcmp(k, "vbva"))
 			ta_vbva = x;
 		else if (!strcmp(k, "ibva"))
@@ -2619,10 +2638,17 @@ static uint32_t ta_draw_vtask(uint32_t *w)
 {
 	uint32_t n = 0;
 
+	static const float colour[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+	uint32_t moves = ta_vfmt ? TA_DRAW_VFMT1_POS_DWORDS : TA_DRAW_VTX_DWORDS;
+
 	w[n++] = U2_PHAS_WAIT7_LO, w[n++] = U2_PHAS_WAIT7_HI;
-	for (uint32_t k = 0; k < TA_DRAW_VTX_DWORDS; k++) {
+	for (uint32_t k = 0; k < moves; k++) {
 		w[n++] = U2_OR_OPA_LO_RAW | k << U2_OR_DST_SHIFT | k << U2_OR_SRC_SHIFT;
 		w[n++] = U2_OR_OPA_HI_RAW;
+	}
+	for (uint32_t k = moves; k < TA_DRAW_VTX_DWORDS; k++, n += 2) {	/* vfmt=1: w, colour */
+		sgxtex_usse2_limm(w + n, k, f32w(k == moves ? 1.0f : colour[k - moves - 1]));
+		w[n + 1] |= U2_LIMM_OBANK_FLAG;
 	}
 	switch (ta_vtask) {
 	case 0:
@@ -2666,6 +2692,25 @@ static uint32_t ta_draw_vtask(uint32_t *w)
 #define PDS_DOUTU_CC3_RAW		0x03000000u	/* condition 3: the SGX545's closing vertex DOUTU */
 #define PDS_DOUTD_CTRL_DWORDS_SHIFT	0	/* dwords - 1 */
 #define PDS_DOUTD_CTRL_REG_SHIFT	8	/* the first attribute register */
+/*
+ * vdoutu=1: the vertex DOUTU as the hardware's working draw has it: selects 0, 0, 3, 3 and
+ * bit 4 of the destination field set (0x15). vx2=1: its DOUTD form instead of ADD and OR,
+ * the x2 MOVS (b24-27 all set) that adds a third word, src2 row 0xc (DS1 0x32, the index x
+ * stride), to the address: src1 row 0, selects 2, 0, 3, 1.
+ */
+#define PDS_DOUTU_DEST_B4_FLAG		BIT(4)
+#define PDS_MOVS_X2_RAW			0x2f000000u
+#define PDS_MOVS_SRC1_ROW_SHIFT		18
+#define PDS_MOVS_SRC2_ROW_SHIFT		12
+#define PDS_MOVS_SEL0_SHIFT		11
+#define PDS_MOVS_SEL1_SHIFT		9
+#define PDS_MOVS_SEL2_SHIFT		7
+#define PDS_MOVS_SEL3_SHIFT		5
+#define PDS_ROW_DS1_TMP2_VAL		0xcu	/* the row holding DS1 0x32 */
+#define PDS_X2_SEL0_VAL			2u
+#define PDS_X2_SEL2_VAL			3u
+#define PDS_X2_SEL3_VAL			1u
+#define PDS_DOUTU_SEL3_HW_VAL		3u
 
 /*
  * The vertex fetch, per vertex (PDS.md "What the DDK generates", with the SGX544's 4-word data
@@ -2681,14 +2726,25 @@ static uint32_t ta_draw_vpds(uint32_t *w, uint32_t vb, uint32_t doutu0)
 
 	memset(w, 0, 8 * 4);
 	w[0] = vb;
-	w[1] = (TA_DRAW_VTX_DWORDS - 1) << PDS_DOUTD_CTRL_DWORDS_SHIFT | 0 << PDS_DOUTD_CTRL_REG_SHIFT;
-	w[2] = TA_DRAW_VTX_STRIDE;
+	w[1] = ((ta_vfmt ? TA_DRAW_VFMT1_DWORDS : TA_DRAW_VTX_DWORDS) - 1) << PDS_DOUTD_CTRL_DWORDS_SHIFT |
+	       0 << PDS_DOUTD_CTRL_REG_SHIFT;
+	w[2] = (ta_vfmt ? TA_DRAW_VFMT1_DWORDS : TA_DRAW_VTX_DWORDS) * 4;
 	w[4] = doutu0;
 	w[n++] = PE_ALU(PDS_OP_MUL16_VAL, 0, PDS_S1_IN0_LO_VAL, 0, PDS_U_DS1_VAL + PDS_DS1_TMP2);
-	w[n++] = PE_ALU(PDS_OP_ADD_VAL, 0, 0, 2 * PDS_DS1_TMP2, PDS_DS0_TMP0);
-	w[n++] = PE_ALU(PDS_OP_OR_VAL, 0, 2 * 1, 2 * 1, PDS_DS0_TMP0 + 1);
-	w[n++] = PE_MOVS(PDS_ROW_DS0_TMP_VAL, PDS_SRC2_ROW_DOUTA_VAL, 0, 0, 3, 1, PE_DOUTD);
-	w[n++] = (PE_MOVS(1, 0, 0, 0, 3, 1, PE_DOUTU) & ~PDS_ALU_CC_ALWAYS_RAW) | PDS_DOUTU_CC3_RAW;
+	if (ta_vx2) {
+		w[n++] = PDS_MOVS_X2_RAW | 0 << PDS_MOVS_SRC1_ROW_SHIFT |
+			 PDS_ROW_DS1_TMP2_VAL << PDS_MOVS_SRC2_ROW_SHIFT |
+			 PDS_X2_SEL0_VAL << PDS_MOVS_SEL0_SHIFT | 0 << PDS_MOVS_SEL1_SHIFT |
+			 PDS_X2_SEL2_VAL << PDS_MOVS_SEL2_SHIFT | PDS_X2_SEL3_VAL << PDS_MOVS_SEL3_SHIFT |
+			 PE_DOUTD;
+	} else {
+		w[n++] = PE_ALU(PDS_OP_ADD_VAL, 0, 0, 2 * PDS_DS1_TMP2, PDS_DS0_TMP0);
+		w[n++] = PE_ALU(PDS_OP_OR_VAL, 0, 2 * 1, 2 * 1, PDS_DS0_TMP0 + 1);
+		w[n++] = PE_MOVS(PDS_ROW_DS0_TMP_VAL, PDS_SRC2_ROW_DOUTA_VAL, 0, 0, 3, 1, PE_DOUTD);
+	}
+	w[n++] = (PE_MOVS(1, 0, 0, 0, 3, ta_vdoutu ? PDS_DOUTU_SEL3_HW_VAL : 1, PE_DOUTU) &
+		  ~PDS_ALU_CC_ALWAYS_RAW) | PDS_DOUTU_CC3_RAW |
+		 (ta_vdoutu ? PDS_DOUTU_DEST_B4_FLAG : 0);
 	w[n++] = PDS_HALT_WORD;
 	return n;
 }
@@ -2776,9 +2832,13 @@ static uint32_t ta_draw_stream(uint32_t *b, uint32_t use_off)
 	ta_vb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, TA_DRAW_VB_BYTES);
 	vb = (uint32_t *)ta_vb.cpu;
 	for (uint32_t v = 0; v < 3; v++) {
-		uint32_t *p = vb + v * TA_DRAW_VTX_DWORDS;
+		uint32_t *p = vb + v * (ta_vfmt ? TA_DRAW_VFMT1_DWORDS : TA_DRAW_VTX_DWORDS);
 
 		p[0] = f32w(ta_tri[2 * v]), p[1] = f32w(ta_tri[2 * v + 1]), p[2] = f32w(ta_vz);
+		if (ta_vfmt) {
+			p[3] = TA_DRAW_VFMT1_COLOUR_RAW;
+			continue;
+		}
 		p[3] = f32w(1.0f);
 		p[4] = f32w(0.25f), p[5] = f32w(0.5f), p[6] = f32w(0.75f), p[7] = f32w(1.0f);
 	}
@@ -2806,7 +2866,7 @@ static uint32_t ta_draw_stream(uint32_t *b, uint32_t use_off)
 	b[n++] = VDM_DRAW_W2_BATCH8_RAW;
 	b[n++] = VDM_DRAW_W3_MAXINDEX_RAW;
 	b[n++] = (ta_vpt - 1) << VDM_DRAW_VPT_SHIFT | vp >> VDM_PDS_ADDR_SHIFT;
-	b[n++] = ta_dinfo_set ? ta_dinfo :
+	b[n++] = ta_dinfo_set ? ta_dinfo : ta_vfmt ? TA_DRAW_VFMT1_INFO_RAW :
 		 TA_DRAW_VTX_DWORDS << VDM_DRAW_INFO_OUT_SHIFT | VDM_DRAW_INFO_B22_VAL << VDM_DRAW_INFO_B22_SHIFT |
 		 TA_DRAW_VTX_DWORDS << VDM_DRAW_INFO_IN_SHIFT | rows << VDM_DRAW_INFO_ROWS_SHIFT;
 	printf("--ta draw: vertices 0x%08x, indices 0x%08x, triangle (%g,%g) (%g,%g) (%g,%g) z %g\n",

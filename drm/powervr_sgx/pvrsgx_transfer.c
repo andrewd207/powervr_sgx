@@ -713,7 +713,13 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 	if (pvrsgx_transfer_sgx544_render(job)) {
 		cmd->bgobj_ctl = XFER_BG_OBJECT_ON_VAL;
 		cmd->render_type = XFER_RENDER_TYPE_VAL_REGIONS;
-		cmd->ipfmisc = XFER_IPFMISC_PASS15_VAL;	/* word 5: pass start 15, no process-empty */
+		/*
+		 * Word 5: pass start 15, and empty tiles processed: a tile the
+		 * TA put no object in still gets the background object (the
+		 * clear) and its end-of-tile store. Without it those tiles are
+		 * never written (sgx544-a31.md round 29).
+		 */
+		cmd->ipfmisc = XFER_IPFMISC_PASS15_VAL | XFER_IPFMISC_PROCESS_EMPTY_FLAG;
 		cmd->rgn_base = job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
 		cmd->rt_ctl = 0;		/* word 7: no bit 31 */
 		cmd->first_tile = 0;		/* word 12: tile range (0,0) */

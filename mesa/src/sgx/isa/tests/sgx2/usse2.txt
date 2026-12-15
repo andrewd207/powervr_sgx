@@ -239,7 +239,16 @@ movi i0, r4.xyzw, r2                           ; 0f998202 40c00dbc ; constructed
 movi i0, r4.xyzw, r0                           ; 0f998200 40c00dbc ; constructed: pairs 2 and 0 (E6, E10-E12)
 movi i0, r4.xyzw, r6                           ; 0f998206 40c00dbc ; constructed: pairs 2 and 3 (F3)
 
-# --- usse2-isa.md: a class sgx2.xml doesn't describe (0x07) ------------------------
+# --- usse2-isa.md: smp (class 0x1c), "0x1c: texture reads" --------------------
+# the base word: the dependent 2D read at highp; the page's text shows the
+# lod source (#0) and drc=0, which this form leaves out and does not print
+smp.2d pa0, pa0, sa0                           ; e0000000 e0010484 ; page-differs: smp.2d pa0, pa0, sa0, #0 [drc=0]
+# the uniform-coordinate anomaly: the fields sit where the table puts them,
+# the operands do not fit the main program's window (pair 5, pair 10, the
+# state in pa, the lod source the unused pattern for a replace lod)
+smp.2d.lod pa20, pa10, pa0, #0 [skipinv]       ; a1414000 e0810684
+
+# --- usse2-isa.md: a class sgx2.xml doesn't describe ------------------------
 unknown 0x83000000, 0x38801521                 ; 83000000 38801521
 
 # --- the rest of each form's fields ------------------------------------------------
@@ -326,7 +335,6 @@ unknown 0x00000000, 0x38000000
 unknown 0xffffffff, 0x3fffffff
 unknown 0x12345678, 0x17654321
 unknown 0x01234567, 0x7089abcd
-unknown 0xdeadbeef, 0xe0000001
 
 # other spellings
 and r0, r1, r2 [rpt=1] == and r0, r1, r2
@@ -506,6 +514,14 @@ reject idf
 reject ldr r0, r1
 reject unknown 0x00000000, 0xf8000000
 reject unknown 0x00000000, 0x48000000
+reject smp pa0, pa0, sa0
+reject smp.4d pa0, pa0, sa0
+reject smp.2d pa0, pa0
+reject smp.2d pa1, pa0, sa0
+reject smp.2d pa0, pa0, sa0, #0
+reject smp.2d.lod pa20, pa10, pa0
+reject smp.2d pa0, pa0, sa0 [h1]
+reject smp.2d pa0, r0.f16, sa0
 reject unknown 0x0, 0x1 [skipinv]
 reject (p0) unknown 0x0, 0x1
 reject unknown 0x100000000, 0x1

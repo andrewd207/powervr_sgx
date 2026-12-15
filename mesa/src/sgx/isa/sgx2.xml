@@ -38,7 +38,7 @@ by their bits, printed only when they differ from the value every word on
 the page has (or, where the words differ, a hardware word's).
 
 Every other class (the float and vector classes 0x02, 0x04, 0x05 and
-0x07, and 0x0e, 0x10-0x13, 0x16-0x19, 0x1b, 0x1c) decodes as
+0x07, and 0x0e, 0x10-0x13, 0x16-0x19, 0x1b) decodes as
 "unknown <lo>, <hi>", the raw words. Within a described class only the forms the page describes
 decode: the special class has nop, br, ba, lapc, limm, wdf, emit, smlsi,
 ldr and str (the immediate-index forms) and the one word fa440700;
@@ -52,9 +52,11 @@ NUM | BANK << 7 | EXT << 9 and decoded by an operand hierarchy whose
 leaves are the bank codes. MODE: 0 plain, 1 format select F16, 2 format
 select C10 (test's h18 fmt), 3 plain with bank r counting register pairs:
 field n is r(2n) (test's sources and testmask's operands, without fmt;
-usse2-isa.md "Register numbering by class"). The other banks keep the
-field's number under MODE 3: test's bank o counts single registers on the
-hardware, and how pa, sa and the rest number in these classes is open.
+usse2-isa.md "Register numbering by class"), 4 plain with every register
+bank counting register pairs (smp's slots; usse2-isa.md "0x1c: texture
+reads"). The other banks keep the field's number under MODE 3: test's
+bank o counts single registers on the hardware, and how pa, sa and the
+rest number in these classes is open.
 -->
 
 <isa>
@@ -72,6 +74,11 @@ hardware, and how pa, sa and the rest number in these classes is open.
 <expr name="#m-g">{NUM} &gt;= 64</expr>
 <!-- MODE 3: plain numbering, but bank r's field counts register pairs -->
 <expr name="#m-pair">{MODE} == 3</expr>
+<!-- MODE 4: plain numbering, every register bank counts register pairs
+     (smp: usse2-isa.md "0x1c: texture reads") -->
+<expr name="#m-pair-all">{MODE} == 4</expr>
+<!-- Four: the MODE of the slots whose register banks count pairs -->
+<expr name="#four">4</expr>
 
 <!-- ===================================================================== -->
 <!-- Small enums                                                            -->
@@ -156,6 +163,27 @@ hardware, and how pa, sa and the rest number in these classes is open.
 	<value val="1" display=".w"/>
 	<value val="2" display=".b"/>
 	<value val="3" display=".q"/>
+</enum>
+
+<enum name="#smp-dim">
+	<value val="0" display=".1d"/>
+	<value val="1" display=".2d"/>
+	<value val="2" display=".3d"/>
+	<value val="3" display=".dim3"/>
+</enum>
+
+<enum name="#smp-lod">
+	<value val="0" display=""/>
+	<value val="1" display=".bias"/>
+	<value val="2" display=".lod"/>
+	<value val="3" display=".grad"/>
+</enum>
+
+<enum name="#smp-cfmt">
+	<value val="0" display=""/>
+	<value val="1" display=".f16"/>
+	<value val="2" display=".c10"/>
+	<value val="3" display=".cfmt3"/>
 </enum>
 
 <enum name="#test-alu">
@@ -514,15 +542,43 @@ l28-29, extension h16), rebuilt as NUM | BANK << 7 | EXT << 9.
 			<expr>{PN} &lt;&lt; 1</expr>
 		</derived>
 	</override>
+	<override expr="#m-pair-all">
+		<display>r{PREG}</display>
+		<field name="PN" low="0" high="6" type="uint"/>
+		<derived name="PREG" type="uint">
+			<expr>{PN} &lt;&lt; 1</expr>
+		</derived>
+	</override>
 	<pattern low="7" high="9">000</pattern>
 </bitset>
 <bitset name="#src.o" extends="#src-reg" displayname="o">
+	<override expr="#m-pair-all">
+		<display>o{PREG}</display>
+		<field name="PN" low="0" high="6" type="uint"/>
+		<derived name="PREG" type="uint">
+			<expr>{PN} &lt;&lt; 1</expr>
+		</derived>
+	</override>
 	<pattern low="7" high="9">001</pattern>
 </bitset>
 <bitset name="#src.pa" extends="#src-reg" displayname="pa">
+	<override expr="#m-pair-all">
+		<display>pa{PREG}</display>
+		<field name="PN" low="0" high="6" type="uint"/>
+		<derived name="PREG" type="uint">
+			<expr>{PN} &lt;&lt; 1</expr>
+		</derived>
+	</override>
 	<pattern low="7" high="9">010</pattern>
 </bitset>
 <bitset name="#src.sa" extends="#src-reg" displayname="sa">
+	<override expr="#m-pair-all">
+		<display>sa{PREG}</display>
+		<field name="PN" low="0" high="6" type="uint"/>
+		<derived name="PREG" type="uint">
+			<expr>{PN} &lt;&lt; 1</expr>
+		</derived>
+	</override>
 	<pattern low="7" high="9">011</pattern>
 </bitset>
 
@@ -619,6 +675,7 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 <bitset name="#src0" size="9">
 	<encode type="struct sgx2_isa_src *" case-prefix="SGX2_">
 		<map name="NUM">sgx2_isa_reg_num(src)</map>
+		<map name="PN">sgx2_isa_reg_num(src) / SGX2_ISA_REGS_PER_PAIR</map>
 	</encode>
 </bitset>
 
@@ -628,15 +685,43 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 </bitset>
 
 <bitset name="#src0.r" extends="#src0-reg" displayname="r">
+	<override expr="#m-pair-all">
+		<display>r{PREG}</display>
+		<field name="PN" low="0" high="6" type="uint"/>
+		<derived name="PREG" type="uint">
+			<expr>{PN} &lt;&lt; 1</expr>
+		</derived>
+	</override>
 	<pattern low="7" high="8">00</pattern>
 </bitset>
 <bitset name="#src0.pa" extends="#src0-reg" displayname="pa">
+	<override expr="#m-pair-all">
+		<display>pa{PREG}</display>
+		<field name="PN" low="0" high="6" type="uint"/>
+		<derived name="PREG" type="uint">
+			<expr>{PN} &lt;&lt; 1</expr>
+		</derived>
+	</override>
 	<pattern low="7" high="8">01</pattern>
 </bitset>
 <bitset name="#src0.o" extends="#src0-reg" displayname="o">
+	<override expr="#m-pair-all">
+		<display>o{PREG}</display>
+		<field name="PN" low="0" high="6" type="uint"/>
+		<derived name="PREG" type="uint">
+			<expr>{PN} &lt;&lt; 1</expr>
+		</derived>
+	</override>
 	<pattern low="7" high="8">10</pattern>
 </bitset>
 <bitset name="#src0.sa" extends="#src0-reg" displayname="sa">
+	<override expr="#m-pair-all">
+		<display>sa{PREG}</display>
+		<field name="PN" low="0" high="6" type="uint"/>
+		<derived name="PREG" type="uint">
+			<expr>{PN} &lt;&lt; 1</expr>
+		</derived>
+	</override>
 	<pattern low="7" high="8">11</pattern>
 </bitset>
 
@@ -646,14 +731,29 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 <bitset name="#dst1" size="8">
 	<encode type="struct sgx2_isa_src *" case-prefix="SGX2_">
 		<map name="NUM">sgx2_isa_reg_num(src)</map>
+		<map name="PN">sgx2_isa_reg_num(src) / SGX2_ISA_REGS_PER_PAIR</map>
 	</encode>
 </bitset>
 <bitset name="#dst1.r" extends="#dst1">
+	<override expr="#m-pair-all">
+		<display>r{PREG}</display>
+		<field name="PN" low="0" high="6" type="uint"/>
+		<derived name="PREG" type="uint">
+			<expr>{PN} &lt;&lt; 1</expr>
+		</derived>
+	</override>
 	<display>r{NUM}</display>
 	<field name="NUM" low="0" high="6" type="uint"/>
 	<pattern pos="7">0</pattern>
 </bitset>
 <bitset name="#dst1.pa" extends="#dst1">
+	<override expr="#m-pair-all">
+		<display>pa{PREG}</display>
+		<field name="PN" low="0" high="6" type="uint"/>
+		<derived name="PREG" type="uint">
+			<expr>{PN} &lt;&lt; 1</expr>
+		</derived>
+	</override>
 	<display>pa{NUM}</display>
 	<field name="NUM" low="0" high="6" type="uint"/>
 	<pattern pos="7">1</pattern>
@@ -1795,6 +1895,7 @@ destination keeps plain numbering (its numbering is not known).
 	<pattern low="59" high="63">10100</pattern>
 	<derived name="SRC0" type="#src0" width="9">
 		<expr>{S0N} | ({S0B} &lt;&lt; 7)</expr>
+		<param name="IMODE" as="MODE"/>
 	</derived>
 </bitset>
 
@@ -1819,6 +1920,7 @@ destination keeps plain numbering (its numbering is not known).
 	<pattern low="59" high="63">10101</pattern>
 	<derived name="SRC0" type="#src0" width="9">
 		<expr>{S0N} | ({S0B} &lt;&lt; 7)</expr>
+		<param name="IMODE" as="MODE"/>
 	</derived>
 </bitset>
 
@@ -1846,9 +1948,117 @@ destination keeps plain numbering (its numbering is not known).
 	<pattern low="59" high="63">11010</pattern>
 	<derived name="SRC0" type="#src0" width="9">
 		<expr>{S0N} | ({S0B} &lt;&lt; 7) | ({S0E} &lt;&lt; 8)</expr>
+		<param name="IMODE" as="MODE"/>
 	</derived>
 	<encode>
 		<map name="CIN">src->cin3</map>
+	</encode>
+</bitset>
+
+<!-- ===================================================================== -->
+<!-- 1c smp (usse2-isa.md "0x1c: texture reads")                            -->
+<!-- ===================================================================== -->
+
+<bitset name="smp" extends="#instruction">
+	<doc>
+		The dependent texture read: dst = the sample, read at the
+		register pair the coord names, the texture state in sa0 (the
+		compiler names sa0 in every word seen; the sampler number never
+		reaches the word, and the driver fills the bound texture's state
+		there), and the lod source for the bias, replace and gradient
+		lods. The lod mode (h8-9, confirmed) is the SGX545's: none, bias,
+		replace (.lod), gradients; dim (h10-11) the SGX545's values (1 2D,
+		2 cube); h3 is the coordinate format, set by mediump and lowp
+		alike (F16).
+
+		Numbering: the coord, the state and the lod source count
+		register pairs, and so does the destination (usse2-isa.md
+		"Register numbering by class" and "0x1c: texture reads": the
+		swizzle reads pair 1, the attribute and the bias register the
+		pair number, two reads write pairs 0 and 1, the loop word writes
+		r pair 2). The state slot's pairing is not settled by any word
+		(sa0 in all of them); the rest of the banks is open like the
+		other classes'.
+
+		h1, h5-6 (the SGX545's pcf) and h19-22 are never set in any word
+		usse2-isa.md quotes and stay raw fields. h12-15 is open too
+		(the SGX545's write mask: its default 1 does not hold here, and
+		h14 and h15 together, which the SGX545 rejects, appear); it
+		prints as h12_15=n.
+
+		The lod source holds the unused pattern when the lod mode is
+		none (the SGX545's, l29 plus h16, decoded as #0).
+	</doc>
+	<override>
+		<expr>{LOD} == 0</expr>
+		<display>
+			{PRED}{NAME}{DIM}{CFMT}{LOD} {DST}, {COORD}, {SRC1} [{SKIPINV} {DRC} {C1C_H1} {C1C_H5_6} {H12_15} {C1C_H19_22}]
+		</display>
+		<assert low="0" high="6">0000000</assert>
+		<assert low="28" high="29">10</assert>
+		<assert pos="48">1</assert>
+	</override>
+	<display>
+		{PRED}{NAME}{DIM}{CFMT}{LOD} {DST}, {COORD}, {SRC1}, {SRC2} [{SKIPINV} {DRC} {C1C_H1} {C1C_H5_6} {H12_15} {C1C_H19_22}]
+	</display>
+	<field name="S2N" low="0" high="6" type="uint"/>
+	<field name="S1N" low="7" high="13" type="uint"/>
+	<field name="CN" low="14" high="20" type="uint"/>
+	<field name="DN" low="21" high="27" type="uint"/>
+	<field name="S2B" low="28" high="29" type="uint"/>
+	<field name="S1B" low="30" high="31" type="uint"/>
+	<field name="DRC" pos="32" type="#drc"/>
+	<field name="C1C_H1" pos="33" type="custom"/>
+	<field name="CB0" pos="34" type="uint"/>
+	<field name="CFMT" low="35" high="36" type="#smp-cfmt"/>
+	<field name="C1C_H5_6" low="37" high="38" type="custom"/>
+	<field name="DB" pos="39" type="uint"/>
+	<field name="LOD" low="40" high="41" type="#smp-lod"/>
+	<field name="DIM" low="42" high="43" type="#smp-dim"/>
+	<field name="H12_15" low="44" high="47" type="custom"/>
+	<field name="S2E" pos="48" type="uint"/>
+	<field name="S1E" pos="49" type="uint"/>
+	<field name="CB1" pos="50" type="uint"/>
+	<field name="C1C_H19_22" low="51" high="54" type="custom"/>
+	<field name="SKIPINV" pos="55" type="bool" display=" skipinv"/>
+	<field name="PRED" low="56" high="58" type="#pred3"/>
+	<pattern low="59" high="63">11100</pattern>
+	<derived name="MODE4" expr="#four" type="uint"/>
+	<derived name="DST" type="#dst1" width="8">
+		<expr>{DN} | ({DB} &lt;&lt; 7)</expr>
+		<param name="MODE4" as="MODE"/>
+	</derived>
+	<derived name="COORD" type="#src0" width="9">
+		<expr>{CN} | ({CB0} &lt;&lt; 7) | ({CB1} &lt;&lt; 8)</expr>
+		<param name="MODE4" as="MODE"/>
+	</derived>
+	<derived name="SRC1" type="#src" width="10">
+		<expr>{S1N} | ({S1B} &lt;&lt; 7) | ({S1E} &lt;&lt; 9)</expr>
+		<param name="MODE4" as="MODE"/>
+	</derived>
+	<derived name="SRC2" type="#src" width="10">
+		<expr>{S2N} | ({S2B} &lt;&lt; 7) | ({S2E} &lt;&lt; 9)</expr>
+		<param name="MODE4" as="MODE"/>
+	</derived>
+	<encode>
+		<map name="CN">SGX2_SRC0P() &amp; 0x7f</map>
+		<map name="CB0">(SGX2_SRC0P() &gt;&gt; 7) &amp; 1</map>
+		<map name="CB1">SGX2_SRC0P() &gt;&gt; 8</map>
+		<map name="DN">SGX2_DST1P() &amp; 0x7f</map>
+		<map name="DB">SGX2_DST1P() &gt;&gt; 7</map>
+		<map name="S1N">SGX2_SRC(1, 4) &amp; 0x7f</map>
+		<map name="S1B">(SGX2_SRC(1, 4) &gt;&gt; 7) &amp; 3</map>
+		<map name="S1E">SGX2_SRC(1, 4) &gt;&gt; 9</map>
+		<map name="S2N">SGX2_SRC(2, 4) &amp; 0x7f</map>
+		<map name="S2B">(SGX2_SRC(2, 4) &gt;&gt; 7) &amp; 3</map>
+		<map name="S2E">SGX2_SRC(2, 4) &gt;&gt; 9</map>
+		<map name="CFMT">src->cfmt</map>
+		<map name="LOD">src->lod</map>
+		<map name="DIM">src->dim</map>
+		<map name="H12_15">src->h12_15</map>
+		<map name="C1C_H1">SGX2_UNNAMED(C1C_H1)</map>
+		<map name="C1C_H5_6">SGX2_UNNAMED(C1C_H5_6)</map>
+		<map name="C1C_H19_22">SGX2_UNNAMED(C1C_H19_22)</map>
 	</encode>
 </bitset>
 
@@ -1884,6 +2094,7 @@ destination keeps plain numbering (its numbering is not known).
 	<derived name="MODE0" expr="#zero" type="uint"/>
 	<derived name="BASE" type="#src0" width="9">
 		<expr>{BN} | ({BB0} &lt;&lt; 7) | ({BB1} &lt;&lt; 8)</expr>
+		<param name="MODE0" as="MODE"/>
 	</derived>
 	<derived name="SRC1" type="#src" width="10">
 		<expr>{S1N} | ({S1B} &lt;&lt; 7) | ({S1E} &lt;&lt; 9)</expr>
@@ -1933,6 +2144,7 @@ destination keeps plain numbering (its numbering is not known).
 	<derived name="NOSCHED" expr="#zero" type="bool" display=""/>
 	<derived name="DST" type="#dst1" width="8">
 		<expr>{DN} | ({DB} &lt;&lt; 7)</expr>
+		<param name="MODE0" as="MODE"/>
 	</derived>
 	<derived name="SRC2" type="#src" width="10">
 		<expr>{S2N} | ({S2B} &lt;&lt; 7) | ({S2E} &lt;&lt; 9)</expr>
@@ -2399,9 +2611,5 @@ destination keeps plain numbering (its numbering is not known).
 <bitset name="unknown.c1b" extends="#unknown" displayname="unknown">
 	<pattern low="59" high="63">11011</pattern>
 	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 3623878656</expr></derived>
-</bitset>
-<bitset name="unknown.c1c" extends="#unknown" displayname="unknown">
-	<pattern low="59" high="63">11100</pattern>
-	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 3758096384</expr></derived>
 </bitset>
 </isa>

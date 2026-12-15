@@ -56,6 +56,7 @@ extern "C" {
 #define SGX2_ISA_CLASS_VAL_FDP   0x03 /* fdp3 fdp4, and c03 */
 #define SGX2_ISA_CLASS_VAL_FSCALAR 0x06 /* frcp frsq flog2 fexp2 */
 #define SGX2_ISA_CLASS_VAL_MOVE  0x08 /* pck vmov movi */
+#define SGX2_ISA_CLASS_VAL_SMP   0x1c /* smp */
 
 /* Class 0x01's sub-op (l12-14), and fsub's negate of b (h5). */
 #define SGX2_ISA_FALU_OP_MASK        GENMASK_ULL(14, 12)
@@ -233,6 +234,10 @@ enum sgx2_isa_unnamed {
    SGX2_ISA_UNNAMED_C08P_H7_8,
    SGX2_ISA_UNNAMED_C08V_L18,
    SGX2_ISA_UNNAMED_C08V_H7_8,
+   /* smp (0x1c): never set in any quoted word, so usual 0 */
+   SGX2_ISA_UNNAMED_C1C_H1,
+   SGX2_ISA_UNNAMED_C1C_H5_6,
+   SGX2_ISA_UNNAMED_C1C_H19_22,
    SGX2_ISA_UNNAMED_COUNT,
 };
 
@@ -300,6 +305,11 @@ enum sgx2_isa_unnamed {
 #define SGX2_ISA_C08V_L18_VAL_USUAL      0
 #define SGX2_ISA_C08V_H7_8_VAL_USUAL     3
 
+/* smp: every quoted word has these clear */
+#define SGX2_ISA_C1C_H1_VAL_USUAL        0
+#define SGX2_ISA_C1C_H5_6_VAL_USUAL      0
+#define SGX2_ISA_C1C_H19_22_VAL_USUAL    0
+
 struct sgx2_isa_unnamed_field {
    const char *field; /* sgx2.xml's field: C<class>[<form>]_<bits> */
    const char *text;  /* the text's name: the bits, h9_11 */
@@ -359,6 +369,10 @@ struct sgx2_isa_instr {
    bool has_nodst;   /* without a destination, the dst field holds nodst */
    uint16_t nodst;   /* (default 0x280 when has_nodst is false) */
    bool f2_0;
+
+   /* smp */
+   uint8_t dim, lod, cfmt; /* the dimension, the lod mode, the
+                              coordinate format */
 
    /* bitwise */
    bool inv, partial;

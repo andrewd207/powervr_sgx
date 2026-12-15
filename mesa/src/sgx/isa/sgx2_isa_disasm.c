@@ -56,7 +56,18 @@ print_custom(struct isa_print_state *print, const char *name, uint64_t v)
          isa_print(print, "#%d", (int)(int8_t)(v & 0xff));
       }
    } else if (v) {
-      /* ROT, LIM0-2, F2_15, H12_15: " name=value" */
+      /* ROT, LIM0-2, F2_15, H12_15, EN, EIMM: " name=value" */
+      static const struct {
+         const char *field, *text;
+      } names[] = {
+         {"EN", "n"}, {"EIMM", "imm"},
+      };
+      for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+         if (!strcmp(name, names[i].field)) {
+            isa_print(print, " %s=%" PRIu64, names[i].text, v);
+            return;
+         }
+      }
       isa_print(print, " ");
       for (const char *c = name; *c; c++)
          isa_print(print, "%c", tolower((unsigned char)*c));

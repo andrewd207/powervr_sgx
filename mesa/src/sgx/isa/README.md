@@ -174,16 +174,23 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
 - test's h12-15, whose meaning is unknown, is `h12_15=n`;
 - test's sources and testmask's operands count bank r in register pairs
   (`r2` is field 1; "Register numbering" below);
-- h18 is `end` in nop, where the hardware confirmed it ends the program,
-  and `end_guess` in the classes where it is still the candidate (limm, the
-  bitwise and integer classes); nop takes `end_guess` too, as a second
-  spelling;
-- `emit` is the one word usse2-isa.md gives for it, `00c00082 fb20b108`,
-  and `emit [h7]` its h7 variant `fb20b188` (no difference seen on the
-  hardware). It reads r0 (control word), r2 (PDS address >> 4) and r4
-  (0); which bits name those registers is not known, so the text has no
-  operands, no predicate and no other items, and no other op-3 word of the
-  other group decodes;
+- h18 is `end` in nop and emit, where the hardware confirmed it ends the
+  program, and `end_guess` in the classes where it is still the candidate
+  (limm, the bitwise and integer classes); nop takes `end_guess` too, as a
+  second spelling;
+- `emit.<t0..t3> src0, src1, src2 [nosched end n f10 f12 f13 f3_20 imm]`
+  sends the task's result on, ending it where `end` is set. The target is
+  h14-15, `end` h18 and `f3_20` l21 (sgx544-a31.md, "Hand-off: the PBE
+  phase"), so the fields follow the SGX545's emit; all three source slots
+  exist whatever the target, and `imm` is the 14-bit immediate l22-27, h3-8
+  and h22-23. A task's ending word names its target and flags: the vertex
+  task ends `emit.t1 r0, #0, #0 [end f12 f3_20]` (`a0200000 fb275000`), the
+  state task `emit.t1 o0, #0, #0 [end f3_20]` (`a0200000 fb2f4000`), and
+  `f12` marks a vertex emit (sgx544-a31.md, "TA bring-up"). An event task
+  starts a worker with `emit.t2 r0, r1, r2 [f12 f13 imm=2115]`
+  (`00c00082 fb20b108`, usse2-isa.md "Settled on the hardware");
+  `fb20b188` is the same word with immediate bit 10 set, where h7 made no
+  difference seen;
 - `ldr rD, #idx` and `str #idx, rS` are the core register accesses with an
   immediate word index (0-16383); `ldr`'s destination field counts register
   pairs, so the assembler refuses an odd `rD`;

@@ -374,8 +374,11 @@ struct sgx2_isa_instr {
    int16_t v[4];   /* smlsi values */
    bool swzf[4];   /* smlsi: the value is a swizzle */
    uint8_t lim[3]; /* smlsi */
-   uint32_t imm;   /* limm */
-   bool h7;        /* emit: h7, no difference seen on the hardware */
+   uint32_t imm;   /* limm, emit */
+   /* emit */
+   uint8_t tgt; /* the target, enum sgx2_emit_tgt (h14-15) */
+   bool f10, f12, f13, f3_20;
+   uint8_t n;   /* h0-1 plus h9 */
 
    /* ima16 / imae / ima32 */
    bool sat, sgn, dflag1, s0hi, s1hi, s2hi, cout, cin, negp;

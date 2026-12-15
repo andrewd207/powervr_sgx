@@ -8,7 +8,8 @@
 //! usse2dis [--stats] [--by-mnemonic] [--defs FILE] [FILE...]
 //! ```
 //!
-//! The input is lines of `IDX LOW HIGH` in hex; anything else on a line is
+//! The input is lines of `IDX LOW HIGH`: LOW and HIGH in hex, IDX in decimal
+//! (hex with 0x or a hex letter); anything else on a line is
 //! skipped, so a usse2c output file works as it stands. With no FILE the words
 //! come from standard input. `--stats` adds a summary of classes, coverage and
 //! the runs of words nothing matched, plus the most common raw bit groups
@@ -86,7 +87,7 @@ fn print_usage() {
     println!("  --by-mnemonic cut those raw groups by decoded mnemonic; .word keeps its class");
     println!("  --defs FILE   read the instruction forms from FILE");
     println!();
-    println!("The input is lines of 'IDX LOW HIGH' in hex; other lines are skipped.");
+    println!("The input is lines of 'IDX LOW HIGH': words in hex, IDX in decimal (hex with 0x or a hex letter); other lines are skipped.");
     println!("With no FILE the words come from standard input.");
 }
 

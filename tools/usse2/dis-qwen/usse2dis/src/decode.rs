@@ -219,13 +219,19 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// Read an input index as hex, which is what the input format lists it in.
+/// Read an input index: decimal when it is all digits (the compiler's listings
+/// number instructions in decimal), hex with a 0x prefix or a hex letter.
 fn parse_idx(idx: &str) -> Option<u32> {
-    let body = idx
-        .strip_prefix("0x")
-        .or_else(|| idx.strip_prefix("0X"))
-        .unwrap_or(idx);
-    u32::from_str_radix(body, 16).ok()
+    if let Some(body) = idx.strip_prefix("0x").or_else(|| idx.strip_prefix("0X")) {
+        return u32::from_str_radix(body, 16).ok();
+    }
+    // The compiler's listings number instructions in decimal; a label with a
+    // hex letter (the test list's c0, d0, ...) is read as hex.
+    if idx.bytes().all(|b| b.is_ascii_digit()) {
+        idx.parse().ok()
+    } else {
+        u32::from_str_radix(idx, 16).ok()
+    }
 }
 
 /// Sign-extend a field value from its width, so a branch's top bit reads as
@@ -602,6 +608,15 @@ pub fn raw_report(lines: &[Line], by: GroupBy) -> RawReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_is_decimal_unless_it_looks_hex() {
+        assert_eq!(parse_idx("0011"), Some(11));
+        assert_eq!(parse_idx("13"), Some(13));
+        assert_eq!(parse_idx("c0"), Some(0xc0));
+        assert_eq!(parse_idx("0x13"), Some(0x13));
+        assert_eq!(parse_idx("zz"), None);
+    }
 
     /// A small table: the end nop, a plain nop, and a branch.
     fn table() -> Table {

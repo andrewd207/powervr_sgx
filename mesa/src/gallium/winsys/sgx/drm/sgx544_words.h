@@ -518,6 +518,15 @@
 #define SGX544_TA_BLOCK_WORDS              12u
 #define SGX544_TA_BLOCK_HDR_WORD           0u
 #define SGX544_TA_BLOCK_RAW_HDR            0x0000d4c3u /* the SGX545 clear's */
+/*
+ * The header names the groups that follow (STATE.md section 3): b6 the PDS
+ * group alone is the short block a later draw of a frame sends when only its
+ * programs differ from the last draw's; the TA keeps the other groups from
+ * the earlier block (sgx544-a31.md round 34: header 0x0040, 4 words).
+ */
+#define SGX544_TA_BLOCK_HDR_PDS_SHIFT      6
+#define SGX544_TA_BLOCK_HDR_PDS_FLAG       BIT(SGX544_TA_BLOCK_HDR_PDS_SHIFT)
+#define SGX544_TA_SHORT_BLOCK_WORDS        4u  /* the header, the 3 PDS words */
 #define SGX544_TA_BLOCK_ISPA_WORD          1u
 #define SGX544_TA_BLOCK_ISPB_WORD          2u
 #define SGX544_TA_BLOCK_PDS_WORD           3u  /* the object's PDS words, 3 */

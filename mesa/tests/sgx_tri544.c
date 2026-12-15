@@ -35,10 +35,13 @@
  * The varying modes check every pixel against the interpolated values
  * (SGX_TRI544_TOL, default 2): "colour" a highp vec4 colour, "mediump" the
  * same at mediump, "vec2" a vec2 as red and green, "two" a vec4 colour times
- * a vec2 (two sets), "two4" two vec4s summed.
+ * a vec2 (two sets), "two4" two vec4s summed. "draw4" draws the triangle
+ * three times and then a fourth triangle over the whole target (every pixel
+ * red); "draw8" draws eight triangles in one frame, each its own colour and
+ * place (see DRAW8_*), and checks every pixel.
  *
  *   sgx_tri544 [size=N|WxH] [full] [arrays] [strip] [fan] [far=N] [z=<f>] [w=<f>]
- *              [w1] [uniform] [colour|mediump|vec2|two|two4]
+ *              [w1] [uniform] [colour|mediump|vec2|two|two4] [draw4|draw8]
  *
  * Prints the pixels that differ from the clear colour, the ones of the
  * triangle's colour, and their box, then each row whose run differs from
@@ -207,6 +210,23 @@ static const GLushort quad_indices[6] = {1, 0, 2, 1, 2, 3};
  * FULL_SCALE * vp serves viewports to 1024 */
 #define TA_COORD_PX_MAX 3072
 
+/* "draw8": eight draws of the uniform program in one frame, each its own
+ * colour (u_colour) and offset (u_off), the triangle moved into one cell of
+ * a 4 x 2 grid over the target, DRAW8_INSET pixels inside the cell, legs as
+ * long as the smaller side less twice that. Every pixel is checked: inside a
+ * cell's triangle (the fill rule's dx + dy <= L - 2) its draw's colour,
+ * elsewhere the clear. */
+#define DRAW8_DRAWS    8
+#define DRAW8_COLS     4
+#define DRAW8_ROWS     2
+#define DRAW8_INSET    2
+#define DRAW8_LEGS_MIN 4
+static const GLfloat draw8_colour[DRAW8_DRAWS][4] = {
+   {1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 0.0f, 1.0f},
+   {1.0f, 0.0f, 1.0f, 1.0f}, {0.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f},
+   {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f, 0.0f},
+};
+
 /* the RGBA bytes the varyings give at pixel (x, y): each set interpolated
  * at the pixel's centre from the corners pv (w is the same at every vertex,
  * so perspective-correct is linear), combined as the mode's program does,
@@ -288,6 +308,8 @@ main(int argc, char **argv)
    int arrays = 0, w1 = 0, full = 0, shown = 0, uniform = 0;
    int strip = 0, fan = 0;
    int draw4 = 0; /* "draw4": the triangle three times, then a fourth draw covering the target */
+   int draw8 = 0, whole = 0; /* whole: the expected pixels are the whole target */
+   unsigned d8_cw = 0, d8_ch = 0, d8_legs = 0;
    /* "colour", "mediump", "vec2", "two", "two4": per-vertex values through n_vary
     * varyings, combined as mode says */
    const GLfloat(*vary)[3][4] = NULL;
@@ -342,6 +364,8 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "two4"))
          vary = vary_two4, n_vary = 2, mode = VARY_TWO4, vs_vary = vs_two4_src,
          fs_vary = fs_two4_src;
+      else if (!strcmp(argv[i], "draw8"))
+         draw8 = uniform = 1;
       else if (!strcmp(argv[i], "draw4"))
          draw4 = 1;
       else if (!strcmp(argv[i], "full"))
@@ -372,7 +396,8 @@ main(int argc, char **argv)
       far = (size < height ? size : height) - FAR_INSET_PX;
    if (!far || size > SIZE_PX_MAX || height > SIZE_PX_MAX) {
       fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full] [arrays] [strip] [fan] [far=N] "
-                      "[z=<f>] [w=<f>] [w1] [uniform] [colour|mediump|vec2|two|two4]\n");
+                      "[z=<f>] [w=<f>] [w1] [uniform] [colour|mediump|vec2|two|two4] "
+                      "[draw4|draw8]\n");
       return 2;
    }
    /* the viewport: a square of a power of two from (0,0), over the target, so that the
@@ -397,9 +422,26 @@ main(int argc, char **argv)
       verts[0][0] = verts[0][1] = verts[1][1] = verts[2][0] = TRI_NEAR_PX;
       verts[1][0] = verts[2][1] = (GLfloat)far;
    }
+   if (draw8) {
+      /* cell 0's triangle; the draws move it by whole cells */
+      d8_cw = size / DRAW8_COLS, d8_ch = height / DRAW8_ROWS;
+      d8_legs = (d8_cw < d8_ch ? d8_cw : d8_ch) - 2 * DRAW8_INSET;
+      if (d8_cw < DRAW8_LEGS_MIN + 2 * DRAW8_INSET || d8_ch < DRAW8_LEGS_MIN + 2 * DRAW8_INSET) {
+         fprintf(stderr, "sgx_tri544: draw8 needs a larger target\n");
+         return 2;
+      }
+      lo = DRAW8_INSET, hi = DRAW8_INSET + d8_legs - TRI_HI_INSET;
+      want = DRAW8_DRAWS * d8_legs * (d8_legs - 1) / 2;
+      verts[0][0] = verts[0][1] = verts[1][1] = verts[2][0] = DRAW8_INSET;
+      verts[1][0] = verts[2][1] = (GLfloat)(DRAW8_INSET + d8_legs);
+   }
+   /* draw4's fourth draw covers the target */
+   whole = full || draw4;
+   if (draw4)
+      lo = 0, hi = size - 1, want = size * height;
    x0 = size, y0 = height;
-   if (vary && (quad || draw4)) {
-      fprintf(stderr, "sgx_tri544: colour and two draw one triangle (no draw4, no full past "
+   if (vary && (quad || draw4 || draw8)) {
+      fprintf(stderr, "sgx_tri544: the varying modes draw one triangle (no draw4, draw8, full past "
                       "%u pixels)\n", TA_COORD_PX_MAX / FULL_SCALE / 2);
       return 2;
    }
@@ -454,7 +496,10 @@ main(int argc, char **argv)
    glUseProgram(prog);
    if (uniform) {
       glUniform4f(glGetUniformLocation(prog, "u_off"), 0.0f, 0.0f, 0.0f, 0.0f);
-      glUniform4f(glGetUniformLocation(prog, "u_colour"), 1.0f, 0.0f, 0.0f, 1.0f);
+      if (draw8)
+         glUniform4fv(glGetUniformLocation(prog, "u_colour"), 1, draw8_colour[0]);
+      else
+         glUniform4f(glGetUniformLocation(prog, "u_colour"), 1.0f, 0.0f, 0.0f, 1.0f);
    }
 
    glViewport(0, 0, vp, vp);
@@ -476,9 +521,21 @@ main(int argc, char **argv)
       glDrawArrays(GL_TRIANGLES, 0, 3);
    else
       glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
+   if (draw8) {
+      /* the other seven draws, each moved by whole cells (exact in clip
+       * coordinates) with its own colour; the first is drawn above */
+      for (unsigned d = 1; d < DRAW8_DRAWS; d++) {
+         float ox = (float)(d % DRAW8_COLS * d8_cw), oy = (float)(d / DRAW8_COLS * d8_ch);
+
+         glUniform4f(glGetUniformLocation(prog, "u_off"), ox * CLIP_PER_PX_SCALE / vp * w,
+                     oy * CLIP_PER_PX_SCALE / vp * w, 0.0f, 0.0f);
+         glUniform4fv(glGetUniformLocation(prog, "u_colour"), 1, draw8_colour[d]);
+         glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
+      }
+   }
    if (draw4) {
-      /* draws 2 and 3 repeat the triangle; draw 4 covers the whole target and must be
-       * dropped (the frame holds three draws), so the expected pixels stay the triangle's */
+      /* draws 2 and 3 repeat the triangle; draw 4 covers the whole target, so every
+       * pixel is red (the frame holds every draw in one TA kick) */
       static GLfloat cover[3][4];
 
       for (unsigned v = 0; v < 3; v++) {
@@ -493,6 +550,38 @@ main(int argc, char **argv)
       glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
    }
    glReadPixels(0, 0, size, height, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   if (draw8) {
+      /* every pixel against its cell's triangle */
+      unsigned bad = 0, got[DRAW8_DRAWS] = {0};
+
+      for (unsigned y = 0; y < height; y++) {
+         for (unsigned x = 0; x < size; x++) {
+            const unsigned char *p = px + 4 * (y * size + x);
+            unsigned cx = x / d8_cw, cy = y / d8_ch, d = cy * DRAW8_COLS + cx;
+            int dx = (int)(x % d8_cw) - DRAW8_INSET, dy = (int)(y % d8_ch) - DRAW8_INSET;
+            int in = cx < DRAW8_COLS && cy < DRAW8_ROWS && dx >= 0 && dy >= 0 &&
+                     dx + dy <= (int)d8_legs - TRI_HI_INSET;
+            unsigned char ref[4] = {0, 0, 255, 255};
+
+            if (in)
+               for (unsigned c = 0; c < 4; c++)
+                  ref[c] = (unsigned char)(draw8_colour[d][c] * 255.0f + 0.5f);
+            if (memcmp(p, ref, 4)) {
+               if (bad++ < ROWS_SHOWN_MAX)
+                  printf("  (%u,%u) %02x%02x%02x%02x, expected %02x%02x%02x%02x\n", x, y, p[0],
+                         p[1], p[2], p[3], ref[0], ref[1], ref[2], ref[3]);
+            } else if (in) {
+               got[d]++;
+            }
+         }
+      }
+      printf("sgx_tri544 (%ux%u, draw8, legs %u): %u pixels wrong; per draw right:", size,
+             height, d8_legs, bad);
+      for (unsigned d = 0; d < DRAW8_DRAWS; d++)
+         printf(" %u", got[d]);
+      printf(" (each %u); glGetError %#x\n", d8_legs * (d8_legs - 1) / 2, glGetError());
+      return bad ? 1 : 0;
+   }
 
    for (unsigned y = 0; y < height; y++) {
       for (unsigned x = 0; x < size; x++) {
@@ -517,12 +606,12 @@ main(int argc, char **argv)
    printf("sgx_tri544 (%ux%u%s, %s, z %g, w %g%s): %u pixels differ from the clear, %u red, "
           "box (%u,%u)-(%u,%u); expected %u, box (%u,%u)-(%u,%u); pixel (0,0) %02x%02x%02x%02x, "
           "(%u,%u) %02x%02x%02x%02x; glGetError %#x\n",
-          size, height, full ? ", full" : "",
+          size, height, full ? ", full" : draw4 ? ", draw4" : "",
           strip ? "glDrawArrays strip 0 1 2"
                 : fan   ? "glDrawArrays fan 0 1 2"
                         : arrays ? "glDrawArrays 0 1 2" : "glDrawElements 1 0 2",
           z, w, w1 ? ", w 1.0 in the program" : "", differ, red, x0, y0, x1, y1, want, lo, lo, hi,
-          full ? height - 1 : hi, px[0], px[1], px[2], px[3], PROBE_PX, PROBE_PX,
+          whole ? height - 1 : hi, px[0], px[1], px[2], px[3], PROBE_PX, PROBE_PX,
           px[4 * (PROBE_PX * size + PROBE_PX)], px[4 * (PROBE_PX * size + PROBE_PX) + 1],
           px[4 * (PROBE_PX * size + PROBE_PX) + 2], px[4 * (PROBE_PX * size + PROBE_PX) + 3],
           glGetError());
@@ -546,8 +635,8 @@ main(int argc, char **argv)
     * runs from lo to hi - (y - lo) for the triangle, lo to hi for full */
    for (unsigned y = 0; y < height && shown < ROWS_SHOWN_MAX; y++) {
       int r_lo = -1, r_hi = -1, n_row = 0;
-      int want_lo = y >= lo && (full ? y < height : y <= hi) ? (int)lo : -1;
-      int want_hi = want_lo < 0 ? -1 : full ? (int)hi : (int)(lo + hi) - (int)y;
+      int want_lo = y >= lo && (whole ? y < height : y <= hi) ? (int)lo : -1;
+      int want_hi = want_lo < 0 ? -1 : whole ? (int)hi : (int)(lo + hi) - (int)y;
 
       for (unsigned x = 0; x < size; x++) {
          const unsigned char *p = px + 4 * (y * size + x);
@@ -564,9 +653,9 @@ main(int argc, char **argv)
              want_hi);
       shown++;
    }
-   if (differ == want && (x0 != lo || x1 != hi || y0 != lo || y1 != (full ? height - 1 : hi)))
+   if (differ == want && (x0 != lo || x1 != hi || y0 != lo || y1 != (whole ? height - 1 : hi)))
       printf("sgx_tri544: the count is right, the box (%u,%u)-(%u,%u) not\n", lo, lo, hi,
-             full ? height - 1 : hi);
+             whole ? height - 1 : hi);
    /* a failed run's tiles: . all the clear, # all red, + both, x another colour */
    for (unsigned ty = 0; (differ != want || red != want) && ty * TILE_PX < height; ty++) {
       char line[MAP_COLS_MAX + 1];

@@ -285,7 +285,9 @@
 #define SGX544_EOT_R0_CHAN_MASK            GENMASK(23, 20)
 #define SGX544_EOT_R0_CHAN_VAL_RGBA        3u
 #define SGX544_EOT_R0_RAW_RENDER_LAYOUT    0x00010000u /* not understood */
-#define SGX544_EOT_R2_RAW_RENDER           0x0000001fu /* not understood */
+/* r2: the destination's pitch, pixels / 2 - 1 (0x1f for 64, 0x3f for 128:
+ * sgx544-a31.md, "Fifteenth round"; the field's width inferred) */
+#define SGX544_EOT_R2_HALF_PITCH_MASK      GENMASK(15, 0)
 #define SGX544_EOT_R5_WIDTH_MASK           GENMASK(11, 0)  /* width - 1 */
 #define SGX544_EOT_R5_HEIGHT_MASK          GENMASK(23, 12) /* height - 1 */
 /*

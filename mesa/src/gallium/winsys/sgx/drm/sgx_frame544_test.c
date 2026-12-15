@@ -389,6 +389,56 @@ blit_limm_o(unsigned reg, uint32_t imm, uint32_t w[2])
 
 /* ---- one test per builder ---- */
 
+/* The iterated varying's words (sgx544-a31.md "DOUTI on hardware": d1a, h3p2,
+ * r1, v2, v3, z2 and the blit's --tex primary): the DOUTI words that ran, the
+ * textured primary's data words 0, 1, 4 and 6-9 and its code, with the sample
+ * placed after the iteration; and the output select of set 0 (round 13, c4). */
+static void
+test_iterated(void)
+{
+   uint32_t w[SGX544_PRIMARY_WORDS];
+   static const uint32_t gold4[SGX544_PRIMARY_WORDS] = {
+      0x07001234, 0x0000000a, 0x00000000, 0x00000000,
+      0x02c00800, 0x00000000, 0x37005000, 0x3e000000,
+      0x000e0e00, 0xcc03f03f, 0x00000000, 0x00000000,
+      0x07000185, 0x07040032, 0x07081004, 0xaf000000,
+   };
+   static const uint32_t gold2[SGX544_PRIMARY_WORDS] = {
+      0x07001234, 0x0000000a, 0x00000000, 0x00000000,
+      0x02401800, 0x00000000, 0x37005000, 0x3e000000,
+      0x000e0e00, 0xcc03f03f, 0x00000000, 0x00000000,
+      0x07000185, 0x07040012, 0x07081004, 0xaf000000,
+   };
+   uint32_t base[SGX544_TA_BLOCK_WORDS] = {0};
+   unsigned n;
+
+   /* set 0, 2 components (d1a) and 4 (h3p2); set 1 (z2, d4p0) */
+   compare("douti 2 comps set 0", &(uint32_t){sgx544_douti_word(0, 2)}, 1,
+           &(uint32_t){0x02400800}, 1, NULL);
+   compare("douti 4 comps set 0", &(uint32_t){sgx544_douti_word(0, 4)}, 1,
+           &(uint32_t){0x02c00800}, 1, NULL);
+   compare("douti 2 comps set 1", &(uint32_t){sgx544_douti_word(1, 2)}, 1,
+           &(uint32_t){0x02401800}, 1, NULL);
+   compare("douti set 16 refused", &(uint32_t){sgx544_douti_word(16, 2)}, 1,
+           &(uint32_t){0}, 1, NULL);
+   compare("douti 5 comps refused", &(uint32_t){sgx544_douti_word(0, 5)}, 1,
+           &(uint32_t){0}, 1, NULL);
+   n = sgx544_primary_iterated(0x07001234, 0, 4, 0x37005000, 0x3e000000, w);
+   compare("primary iterated, 4 comps", w, n, gold4, SGX544_PRIMARY_WORDS, NULL);
+   n = sgx544_primary_iterated(0x07001234, 1, 2, 0x37005000, 0x3e000000, w);
+   compare("primary iterated, set 1, 2 comps", w, n, gold2, SGX544_PRIMARY_WORDS, NULL);
+   if (sgx544_primary_iterated(0x07001234, 0, 0, 0, 0, w)) {
+      printf("FAIL primary iterated: 0 components built\n");
+      failures++;
+   }
+   /* the state block's output select, set 0 as four f32: b11 clear */
+   sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0}, 2, 2, base);
+   compare("output select, colour", &base[SGX544_TA_BLOCK_OUTSEL_WORD], 1,
+           &(uint32_t){0x08001800}, 1, NULL);
+   compare("output select, set 0", &(uint32_t){SGX544_TA_BLOCK_OUTSEL_RAW_POS_SET0}, 1,
+           &(uint32_t){0x08001000}, 1, NULL);
+}
+
 static void
 test_words(void)
 {
@@ -799,6 +849,7 @@ int
 main(void)
 {
    test_words();
+   test_iterated();
    test_frame();
    test_ta();
    test_sizes();

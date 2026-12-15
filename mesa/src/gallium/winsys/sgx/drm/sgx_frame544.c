@@ -166,6 +166,40 @@ sgx544_primary_untextured(uint32_t task_w0, uint32_t out[SGX544_PRIMARY_WORDS])
                             SGX544_PRIMARY_CODE_WORDS, out);
 }
 
+uint32_t
+sgx544_douti_word(unsigned set, unsigned comps)
+{
+   if (set >= SGX544_DOUTI_SETS_MAX || comps < 1 || comps > SGX544_DOUTI_COMPS_MAX)
+      return 0;
+   return SGX544_DOUTI_SAMPLE_FLAG | FIELD_PREP(SGX544_DOUTI_SET_MASK, set) |
+          FIELD_PREP(SGX544_DOUTI_COMPS_MASK, comps - 1) | SGX544_DOUTI_B25_FLAG;
+}
+
+unsigned
+sgx544_primary_iterated(uint32_t task_w0, unsigned set, unsigned comps, uint32_t tex_va,
+                        uint32_t req_base, uint32_t out[SGX544_PRIMARY_WORDS])
+{
+   uint32_t douti = sgx544_douti_word(set, comps);
+
+   if (!douti)
+      return 0;
+   memset(out, 0, SGX544_PRIMARY_WORDS * sizeof(*out));
+   out[0] = task_w0;
+   out[SGX544_PRIMARY_DOUTU_W1_WORD] = SGX544_DOUTU_W1_RAW_TEXTURED;
+   out[SGX544_PRIMARY_DOUTI_WORD] = douti;
+   out[SGX544_PRIMARY_TEX_VA_WORD] = tex_va;
+   out[SGX544_PRIMARY_TEX_BASE_WORD] = req_base;
+   out[SGX544_PRIMARY_TEX_T2_WORD] = SGX544_TEX_RAW_T2;
+   out[SGX544_PRIMARY_TEX_T3_WORD] = SGX544_TEX_RAW_T3_64X64;
+   /* the sample lands right after the iteration's registers */
+   out[SGX544_PRIMARY_CODE_WORD] = SGX544_PDS_RAW_DOUTU_TEXTURED;
+   out[SGX544_PRIMARY_CODE_WORD + 1] =
+      SGX544_PDS_RAW_DOUTI | FIELD_PREP(SGX544_PDS_DOUTI_SAMPLE_PA_MASK, comps - 1);
+   out[SGX544_PRIMARY_CODE_WORD + 2] = SGX544_PDS_RAW_DOUTT;
+   out[SGX544_PRIMARY_CODE_WORD + 3] = SGX544_PDS_RAW_HALT;
+   return SGX544_PRIMARY_WORDS;
+}
+
 /*
  * The pixel-event program's operands (docs/PDS.md; sgx544-a31.md, "Sixth
  * round"): a src1 operand counts 16-bit halves, so 2 * w is DS0 word w; a

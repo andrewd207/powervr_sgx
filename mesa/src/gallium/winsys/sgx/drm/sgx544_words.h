@@ -273,6 +273,51 @@
  * made it finish (C 2026-12-15). */
 #define SGX544_DOUTU_W1_RAW_PIXEL          0x00000002u
 
+/* ---- iterating a varying: the textured primary (sgx544-a31.md, "DOUTI on
+ * hardware") ----------------------------------------------------------------
+ *
+ * The only form of a pixel task with an iterated set that ran: a DOUTI that
+ * iterates a set and samples with it, then a DOUTT. A DOUTI with no sample
+ * (b11 clear, or b0-3 = 15, with no DOUTT after it) timed out, so a varying
+ * with no texture bound has no form yet (sgx544-mesa-plan.md section 4,
+ * blocker 1). */
+/* DOUTU word 1 of a textured pixel task: 0xa, b3 more than the untextured's */
+#define SGX544_DOUTU_W1_RAW_TEXTURED       0x0000000au
+/* The DOUTI's data word (a row's DS0 word 0). The working words are 0x02400800
+ * (2 components of set 0) and 0x02c00800 (4); the stock's 0x0000f800 samples
+ * with no iteration. */
+#define SGX544_DOUTI_SAMPLE_SHIFT          11  /* a sample of set 0 follows (the DOUTT) */
+#define SGX544_DOUTI_SAMPLE_FLAG           BIT(SGX544_DOUTI_SAMPLE_SHIFT)
+#define SGX544_DOUTI_SET_MASK              GENMASK(15, 12)  /* the iterated set */
+#define SGX544_DOUTI_COMPS_MASK            GENMASK(23, 22)  /* components - 1 */
+#define SGX544_DOUTI_B25_SHIFT             25  /* set in every working word that iterates */
+#define SGX544_DOUTI_B25_FLAG              BIT(SGX544_DOUTI_B25_SHIFT)
+#define SGX544_DOUTI_COMPS_MAX             4u
+#define SGX544_DOUTI_SETS_MAX              16u
+/* The primary's three MOVS words after its DOUTU: DOUTI (src1 row 1), DOUTT
+ * (src2 row 1, src1 row 2), then HALT. The DOUTU is the textured one, 0x07000185
+ * (selects 0, 0, 3, 0, not the untextured primary's 0x070001a5). The DOUTI's
+ * b4-5 place the sample: pa = 1 + the field, so the sample follows the
+ * iteration when the field is the components less 1 (0x07040012 for 2, 0x07040032
+ * for 4). */
+#define SGX544_PDS_RAW_DOUTU_TEXTURED      0x07000185u
+#define SGX544_PDS_RAW_DOUTI               0x07040002u
+#define SGX544_PDS_DOUTI_SAMPLE_PA_MASK    GENMASK(5, 4)
+#define SGX544_PDS_RAW_DOUTT               0x07081004u
+/* the primary's data words: the DOUTI word in DS0 of row 1, the texture's
+ * address and the 3D request base in its DS1, the state words in row 2 */
+#define SGX544_PRIMARY_DOUTU_W1_WORD       1u
+#define SGX544_PRIMARY_DOUTI_WORD          4u
+#define SGX544_PRIMARY_TEX_VA_WORD         6u
+#define SGX544_PRIMARY_TEX_BASE_WORD       7u
+#define SGX544_PRIMARY_TEX_T2_WORD         8u
+#define SGX544_PRIMARY_TEX_T3_WORD         9u
+#define SGX544_PRIMARY_CODE_WORD           12u
+/* the texture state words after its address and base: the only texture known,
+ * 64 x 64 (size 63 at b0-5 and b12-17 of the second) */
+#define SGX544_TEX_RAW_T2                  0x000e0e00u
+#define SGX544_TEX_RAW_T3_64X64            0xcc03f03fu
+
 /* ---- the pixel-event program -------------------------------------------- */
 
 /*
@@ -450,6 +495,11 @@
 /* The working output select: o0-o3 the position, b11 o4-o7 packed into one
  * colour dword (the object's format 0x42). Copied, not understood. */
 #define SGX544_TA_BLOCK_OUTSEL_RAW_POS_COLOUR 0x08001800u
+/* The same select with b11 clear: o4-o7 are set 0, four f32 a vertex (the
+ * object's format 0x45: 1/w, then the set), which a DOUTI iterates (sgx544-a31.md
+ * round 13, c4-fset and c7-pa0: pa0 interpolated). Needs a sample with it, see
+ * SGX544_DOUTI_SAMPLE_FLAG. */
+#define SGX544_TA_BLOCK_OUTSEL_RAW_POS_SET0 0x08001000u
 /* the output registers that select reads, o0-o7; the blit's working vertex
  * task writes every one */
 #define SGX544_TA_VERTEX_OUT_REGS          8u

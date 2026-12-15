@@ -14,6 +14,18 @@ set -e
 REPO=$(cd "$(dirname "$0")/../../.." && pwd)
 B=${SGX_MESA_BUILD:-$REPO/build/m544}
 SRC=${1:-$REPO/build/demos/kmscube}
+# our option-parsing patch to the clone (getopt spins on the tablet's libc;
+# idempotent: skip when already applied)
+PATCH="$REPO/mesa/tests/kmscube/0001-plain-option-parsing.patch"
+if git -C "$SRC" apply --reverse --check "$PATCH" 2>/dev/null; then
+	echo "build-armhf.sh: option patch already applied"
+elif git -C "$SRC" apply --check "$PATCH"; then
+	git -C "$SRC" apply "$PATCH"
+	echo "build-armhf.sh: option patch applied to $SRC"
+else
+	echo "build-armhf.sh: cannot apply $PATCH to $SRC" >&2
+	exit 1
+fi
 I=$B/armhf/install
 K=$B/kmscube-armhf
 mkdir -p "$K"

@@ -4478,11 +4478,15 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
    if (vertex) {
       for (unsigned s = 0; s < SGX_MAX_SETS; s++)
          if (out->set_comps[s])
-            return "it writes varyings (no iteration yet)";
+            return "it writes varyings, which no pixel task can iterate yet: the SGX544's only "
+                   "iteration that ran samples a texture with it (sgx544-mesa-plan.md section 4, "
+                   "blocker 1: a DOUTI with no sample timed out)";
       if (out->point_size || out->n_clip)
          return "it writes a point size or clip distances";
    } else if (out->n_iters) {
-      return "it reads varyings (no iteration yet)";
+      return "it reads varyings, which no pixel task can iterate yet: the SGX544's only "
+             "iteration that ran samples a texture with it (sgx544-mesa-plan.md section 4, "
+             "blocker 1: a DOUTI with no sample timed out)";
    } else if (out->discards || out->writes_depth) {
       return "it discards or writes depth";
    }

@@ -170,6 +170,17 @@ unsigned sgx544_clear_program(uint32_t argb, uint32_t out[SGX544_CLEAR_PROGRAM_W
 unsigned sgx544_secondary(uint32_t nop_w0, uint32_t out[SGX544_SECONDARY_WORDS]);
 /* an untextured primary program: DOUTU of the task at task_w0, HALT */
 unsigned sgx544_primary_untextured(uint32_t task_w0, uint32_t out[SGX544_PRIMARY_WORDS]);
+/* The DOUTI word iterating comps (1-4) components of set (0-15) with a sample of
+ * set 0 after it; 0 if out of range */
+uint32_t sgx544_douti_word(unsigned set, unsigned comps);
+/* The primary program of a task that iterates a set into pa0.. and samples a
+ * 64 x 64 texture at tex_va into the register after them (the one form of an
+ * iteration that ran; a varying with no texture has none, plan section 4
+ * blocker 1): DOUTU of the task at task_w0, DOUTI, DOUTT, HALT. req_base is the
+ * 3D request base (sgx544_req_base). 0 if set or comps is out of range */
+unsigned sgx544_primary_iterated(uint32_t task_w0, unsigned set, unsigned comps,
+                                 uint32_t tex_va, uint32_t req_base,
+                                 uint32_t out[SGX544_PRIMARY_WORDS]);
 
 /* ---- the TA stage's builders ---- */
 

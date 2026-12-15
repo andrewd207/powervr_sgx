@@ -471,7 +471,7 @@ through Mesa (M3's program), not through a separate hardware check.
   Render targets are linear on this core.
 - **Stubbed** (each logged):
   - no SA load: uniforms are per-value immediates (below);
-  - no varyings or iteration;
+  - no varyings or iteration (below);
   - no background load: a frame starts from its clear, or from colour 0;
   - a fourth draw in a frame is dropped;
   - twiddled or 4x targets, and targets whose pitch differs from the width, are not rendered;
@@ -590,6 +590,32 @@ form 2.2 marks HW is used: **per-value `limm` specialization**.
 - **Test:** compiler tests with the values of a colour and of an identity matrix, and a
   component past the values; `sgx_tri544 uniform` draws the red triangle with its colour
   from a fragment uniform and a zero position offset from a vertex one.
+
+**Varyings (C 2026-12-15, PC only; not run on the tablet).** Built as far as the docs ground
+it; the rest is a loud stub on blocker 1 (section 4).
+- **Built and tested on the PC (`sgx_frame544_test`):**
+  - `sgx544_douti_word(set, comps)`: the DOUTI word that iterates `comps` (1-4) components of
+    a set and samples with it: b11, the set at b12-15, components less 1 at b22-23, b25
+    (0x02400800, 0x02c00800, set 1 0x02401800: each ran);
+  - `sgx544_primary_iterated()`: the textured primary's 16 words (DOUTU word 1 0xa, the DOUTI
+    word, the texture's address and request base, the 64 x 64 state words, the code DOUTU
+    `0x07000185`, DOUTI `0x07040002 | (comps - 1) << 4`, DOUTT `0x07081004`, HALT), the sample
+    landing right after the iteration's registers (the compiler's layout);
+  - `SGX544_TA_BLOCK_OUTSEL_RAW_POS_SET0` (`0x08001000`): the output select that makes o4-o7 set
+    0, four f32 a vertex, for the TA (round 13, c4-fset, c7-pa0).
+- **Already done by the compiler** (`sgx2_compiler`): a vertex program's varyings in o4.., sets
+  as the page's layout, and a fragment program's f32 varyings read from pa.
+- **Loud stub:** a vertex or fragment program with varyings is refused at compile with the
+  reason (`usse2_unsupported()`): a pixel task that iterates with no texture has no form
+  (blocker 1), and the form that ran needs a bound texture, which is M5. Nothing in the
+  winsys calls `sgx544_primary_iterated()` yet.
+- **Facts needed to lift it:**
+  1. A DOUTI that iterates with no sample (b11 clear or b0-3 = 15 timed out, with or without
+     a DOUTT): the word, or the DOUTU/pixel-control setting that makes the task not wait.
+  2. Where a second set lands (a second DOUTI's iteration was seen nowhere) and what the
+     TA's output select and VDM output field are for more than set 0; a vec2 varying's
+     object format (the 4-component form is the one that ran).
+  3. That a vertex output of w other than 1 interpolates correctly (o3, above).
 
 ### M3. The first clear and flat triangle through Mesa
 

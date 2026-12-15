@@ -18,6 +18,21 @@
  * task and primary program from `-c -t 0 --pix=8`, the blit's limm o0
  * clear, in place of --copy's sampled one.
  *
+ * The TA stage (test_ta) mirrors the blit's render job that draws one
+ * triangle, 1326 pixels on the tablet (sgx544-a31.md, round 14, j1-draw):
+ *
+ *   powervr_sgx_blit --ta=wk=1,r3d=1,arr=1,st=2,draw=1,vtask=0,vdoutu=1, \
+ *       vx2=1,vfmt=1,vz=1.0,sb8=0x08001800,sb9=0x00010000,sb10=0,sb11=0, \
+ *       tri=8:8:60:8:8:60,opri=1,rj=2
+ *
+ * its words from ta_build() (the terminate frame, the fixed programs),
+ * ta_draw_stream(), ta_draw_vpds(), ta_draw_vtask() and ta_draw_stask(),
+ * laid out as the blit lays them: the TA task object (terminate task at
+ * +0, empty task +0x200, vertex task +0x400, state task +0x600), the TA
+ * PDS object (terminate +0x200, state update +0x240, empty update +0x280,
+ * the draw's state program +0x300, its vertex program +0x340), the stream
+ * at the block + 0x2000, the index list at the vertex buffer + 0x100.
+ *
  * A word that holds a device address depends on where the buffers land, so
  * it is compared under a mask (0 in the golden array, its bit clear in the
  * mask array), and checked apart against the blit's formula for the
@@ -233,6 +248,107 @@ static const uint32_t gold_object[SGX544_OBJ_WORDS] = {
 };
 #define OBJ_TSP_COLOUR_DEFAULT 0xff4080bfu /* the blit's OBJ_TSP_COLOUR_RAW_DEFAULT */
 
+/* ---- the TA stage's places (the blit's ta_use, ta_pds, ta_vb) ---- */
+
+#define T_VUSE_HEAP     0x38000000u /* the USSE vertex heap */
+#define T_VUSE_INDEX    10u         /* its first code base (the blit's 10) */
+#define T_VWINDOW_LOG2  23u         /* the SGX544's code window */
+#define T_TA_USE        0x38001000u /* ta_use */
+#define T_TA_PDS        0x2f001000u /* ta_pds */
+#define T_TA_P          (T_TA_PDS + 0x200u)
+#define T_TA_SP         (T_TA_PDS + 0x300u)
+#define T_TA_VP         (T_TA_PDS + 0x340u)
+#define T_TA_STREAM     (T_BLOCK + 0x2000u)
+#define T_TA_VB         0x10150000u
+#define T_TA_IB         (T_TA_VB + 0x100u)
+#define T_OBJ_PRI       (T_PDS_PRI + 0x200u) /* opri=1: the object's primary */
+
+static const struct sgx544_code_heap t_vcode = {
+   .base = T_VUSE_HEAP, .window_log2 = T_VWINDOW_LOG2, .base_index = T_VUSE_INDEX,
+};
+
+/* ta_draw_stream() with draw=1, then ta_build()'s wk=1 part: the state
+ * update (rows 2, the block's 12 words in 3 units), the draw (3 indices,
+ * batch 8, vertices per task 8, vfmt=1's info word), the empty update, the
+ * three state updates (index 2-4), the terminate, the two ends. Words 0, 3,
+ * 6, 8, 10, 12, 14 and 16 are addresses. */
+static const uint32_t gold_ta_stream[SGX544_TA_STREAM_WORDS] = {
+   0x00000000, 0x0a022203, 0x81c00003, 0x00000000, 0x70000000, 0x003fffff,
+   0x00000000, 0x05800202, 0x00000000, 0x0800e100, 0x00000000, 0x1a024201,
+   0x00000000, 0x1a026201, 0x00000000, 0x1a028201, 0x00000000, 0x1a022201,
+   0xc0000000, 0xc0000000,
+};
+static const uint64_t skip_ta_stream[1] = {(1u << 0) | (1u << 3) | (1u << 6) | (1u << 8) |
+                                           (1u << 10) | (1u << 12) | (1u << 14) | (1u << 16)};
+
+/* ta_wk_pds(p, ta_pa0, 0, ta_pa1, 0x100, task): pa1 (nx - 1) << 16 |
+ * (ny - 1); word 8 the terminate task's DOUTU word 0 */
+static const uint32_t gold_ta_terminate[SGX544_TA_WK_PDS_WORDS] = {
+   0x00002000, 0x00000000, 0x00000000, 0x00000000,
+   0x00010001, 0x00000100, 0x00000000, 0x00000000,
+   0x00000000, 0x00000000, 0x00000000, 0x00000000,
+   0x070181a6, 0x070581a6, 0x070801a5, 0xaf000000,
+};
+/* ta_wk_pds(p + 0x40, 0x800, 0, 0, 0x100, task) */
+static const uint32_t gold_ta_update[SGX544_TA_WK_PDS_WORDS] = {
+   0x00000800, 0x00000000, 0x00000000, 0x00000000,
+   0x00000000, 0x00000100, 0x00000000, 0x00000000,
+   0x00000000, 0x00000000, 0x00000000, 0x00000000,
+   0x070181a6, 0x070581a6, 0x070801a5, 0xaf000000,
+};
+static const uint64_t skip_word8[1] = {0x100};
+/* ta_wk_pds(p + 0x80, 0, 0, 0, 0, the empty task), and ta_draw_stream()'s
+ * state program: DOUTU of row 0, HALT; word 0 the task */
+static const uint32_t gold_ta_doutu_pds[SGX544_TA_DOUTU_PDS_WORDS] = {
+   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x070001a5, 0xaf000000,
+};
+/* ta_draw_vpds() with vfmt=1, vx2=1, vdoutu=1: words 0 (the vertex buffer)
+ * and 4 (the vertex task's DOUTU word 0) are addresses */
+static const uint32_t gold_ta_vpds[] = {
+   0x00000000, 0x00000003, 0x00000010, 0x00000000,
+   0x00000000, 0x00000000, 0x00000000, 0x00000000,
+   0x67800072, 0x2f0191a3, 0x030401f5, 0xaf000000,
+};
+static const uint64_t skip_ta_vpds[1] = {0x11};
+/* ta_task() with wk=1 (tgt=1, emit=3): phas.i, the working move, the
+ * state emit */
+static const uint32_t gold_ta_term_task[SGX544_TA_TERM_TASK_WORDS] = {
+   0x00000000, 0xfa440700, 0xa0000000, 0x50a11009, 0xa0200000, 0xfb2f4000,
+};
+/* ta_build()'s wk_task: phas.i [end], nop [end] */
+static const uint32_t gold_ta_empty_task[SGX544_TA_EMPTY_TASK_WORDS] = {
+   0x00000000, 0xfa4c0700, 0x00000000, 0xf8040140,
+};
+/* ta_draw_stask(): the block (sb8-sb11 as above; words 3 and 5 the
+ * object's PDS addresses, word 4 the background's 0x0801e000; the region
+ * clip for 2 x 2 tiles) */
+static const uint32_t gold_ta_block[SGX544_TA_BLOCK_WORDS] = {
+   0x0000d4c3, 0x01d00200, 0x0000f000, 0x00000000, 0x0801e000, 0x00000000,
+   0x80000001, 0x00000001, 0x08001800, 0x00010000, 0x00000000, 0x00000000,
+};
+static const uint64_t skip_ta_block[1] = {0x28};
+/* and its task: phas.i, limm o0-o11 (sgxtex_usse2_limm | the o bank), the
+ * state emit; words 8-9 and 12-13 the limms of the addresses */
+static const uint32_t gold_ta_state_task[SGX544_TA_STATE_TASK_WORDS] = {
+   0x00000000, 0xfa440700, 0x0000d4c3, 0xfc200001, 0x00300200, 0xfc2000e1,
+   0x0040f000, 0xfc200001, 0x00000000, 0x00000000, 0x0081e000, 0xfc202001,
+   0x00000000, 0x00000000, 0x00c00001, 0xfc220001, 0x00e00001, 0xfc200001,
+   0x01001800, 0xfc202001, 0x01210000, 0xfc200001, 0x01400000, 0xfc200001,
+   0x01600000, 0xfc200001, 0xa0200000, 0xfb2f4000,
+};
+static const uint64_t skip_ta_state_task[1] = {0x3300};
+/* ta_draw_vtask() with vtask=0, vfmt=1: phas.i; or o0-o2, pa0-pa2; limm
+ * o3 1.0 and o4-o7 the colour (0.25, 0.5, 0.75, 1.0); the vertex emit */
+static const uint32_t gold_ta_vtask[] = {
+   0x00000000, 0xfa440700, 0xa0000000, 0x50010009, 0xa0200080, 0x50010009,
+   0xa0400100, 0x50010009, 0x00600000, 0xfc20f1c1, 0x00800000, 0xfc20f141,
+   0x00a00000, 0xfc20f181, 0x00c00000, 0xfc20f1a1, 0x00e00000, 0xfc20f1c1,
+   0xa0200000, 0xfb275000,
+};
+/* the body the vertex task wraps: gold_ta_vtask's words 2-17 */
+#define T_VTASK_BODY_FIRST 2u
+#define T_VTASK_BODY_INSTRS 8u
+
 /* ---- the blit's address formulas ---- */
 
 /* sgxtex_doutu() with doutu_offset_bytes, the SGX544's */
@@ -242,6 +358,23 @@ blit_doutu(uint32_t use, unsigned temps)
    uint32_t off = use - T_USE_HEAP, in = off & ((1u << T_WINDOW_LOG2) - 1);
 
    return ((temps + 3) >> 2) << 24 | off >> T_WINDOW_LOG2 | (in & ~7u) << 4;
+}
+
+/* ta_build()'s and ta_draw_stream()'s vertex-side DOUTU word 0 */
+static uint32_t
+blit_vdoutu(uint32_t use, unsigned temps)
+{
+   uint32_t off = use - T_VUSE_HEAP;
+
+   return ((temps + 3) >> 2) << 24 | (T_VUSE_INDEX + (off >> 23)) | ((off & 0x7fffff) >> 3) << 4;
+}
+
+/* sgxtex_usse2_limm(w, reg, imm) with the o bank (U2_LIMM_OBANK_FLAG) */
+static void
+blit_limm_o(unsigned reg, uint32_t imm, uint32_t w[2])
+{
+   w[0] = (imm & 0x1fffff) | (reg & 0x7f) << 21;
+   w[1] = 0xfc200000u | ((imm >> 21) & 0x1f) << 4 | (imm >> 26) << 12 | 1u;
 }
 
 /* ---- one test per builder ---- */
@@ -341,7 +474,7 @@ test_frame(void)
    uint64_t skip_obj = 0x5;
    uint32_t obj[SGX544_OBJ_WORDS];
 
-   check("frame: the TA stage refuses", sgx544_frame_ta(&f) < 0, 1);
+   check("frame: no draws, no TA stage", sgx544_frame_ta(&f), 0);
    check("frame: the 3D stage", sgx544_frame_3d(&f), 0);
    check("frame: clear objects", sgx544_frame_clear_objects(&f), 0);
    compare("frame background", f.bg, SGX544_BG_WORDS, gold_bg, ARRAY_LEN(gold_bg), skip_bg);
@@ -393,8 +526,131 @@ test_frame(void)
    check("job region headers", f.job.region_headers, T_BLOCK);
    check("job last tile x", f.job.last_tile_x, 1);
    check("job last tile y", f.job.last_tile_y, 1);
-   check("job no TA", f.job.vdm, 0);
+   check("job no TA kick", f.job.n_kicks, 0);
    check("job width", f.job.width, T_SIZE_PX);
+}
+
+/* ---- the TA stage: one triangle ---- */
+
+static void
+test_ta(void)
+{
+   const uint32_t obj_pds[SGX544_OBJ_PDS_WORDS] = {T_PDS_SEC >> 4, 0x0801e000, T_OBJ_PRI >> 4};
+   uint64_t body[T_VTASK_BODY_INSTRS];
+   uint32_t w[64], limm[2];
+   unsigned n;
+
+   check("vertex DOUTU word 0 (ta_build's)", sgx544_vtx_doutu_w0(&t_vcode, T_TA_USE + 0x400, 0),
+         blit_vdoutu(T_TA_USE + 0x400, 0));
+   check("vertex DOUTU word 0, 5 temps", sgx544_vtx_doutu_w0(&t_vcode, T_TA_USE + 0x608, 5),
+         blit_vdoutu(T_TA_USE + 0x608, 5));
+
+   n = sgx544_ta_terminate_task(w);
+   compare("TA terminate task", w, n, gold_ta_term_task, ARRAY_LEN(gold_ta_term_task), NULL);
+   n = sgx544_ta_empty_task(w);
+   compare("TA empty task", w, n, gold_ta_empty_task, ARRAY_LEN(gold_ta_empty_task), NULL);
+
+   sgx544_ta_block(obj_pds, 2, 2, w);
+   compare("TA state block", w, SGX544_TA_BLOCK_WORDS, gold_ta_block, ARRAY_LEN(gold_ta_block),
+           skip_ta_block);
+   check("TA state block word 3 (bg[0])", w[3], T_PDS_SEC >> 4);
+   check("TA state block word 5 (bg[2] + 0x20)", w[5], (T_PDS_PRI >> 4) + 0x20);
+   {
+      uint32_t blk[SGX544_TA_BLOCK_WORDS];
+
+      memcpy(blk, w, sizeof(blk));
+      n = sgx544_ta_state_task(blk, w);
+      compare("TA state task", w, n, gold_ta_state_task, ARRAY_LEN(gold_ta_state_task),
+              skip_ta_state_task);
+      blit_limm_o(3, blk[3], limm);
+      check("TA state task limm o3 low", w[8], limm[0]);
+      check("TA state task limm o3 high", w[9], limm[1]);
+      blit_limm_o(5, blk[5], limm);
+      check("TA state task limm o5 low", w[12], limm[0]);
+      check("TA state task limm o5 high", w[13], limm[1]);
+   }
+
+   for (unsigned i = 0; i < T_VTASK_BODY_INSTRS; i++)
+      body[i] = gold_ta_vtask[T_VTASK_BODY_FIRST + 2 * i] |
+                (uint64_t)gold_ta_vtask[T_VTASK_BODY_FIRST + 2 * i + 1] << 32;
+   n = sgx544_vertex_task(body, T_VTASK_BODY_INSTRS, w, ARRAY_LEN(w));
+   compare("vertex task", w, n, gold_ta_vtask, ARRAY_LEN(gold_ta_vtask), NULL);
+   check("vertex task too big refused", sgx544_vertex_task(body, T_VTASK_BODY_INSTRS, w, 8), 0);
+
+   /* the whole stage */
+   struct sgx544_frame f = {
+      .width = T_SIZE_PX, .height = T_SIZE_PX, .clear_argb = T_COLOUR, .code = t_code,
+      .vcode = t_vcode,
+      .va = {
+         .bg_block = T_BG_BLOCK, .region_headers = T_BLOCK, .streams = T_STREAMS,
+         .object = T_OBJECT, .pds_secondary = T_PDS_SEC, .pds_primary = T_PDS_PRI,
+         .pds_event = T_PDS_EVENT, .use_nop = T_USE_NOP, .use_pixel = T_USE_PIXEL,
+         .use_eot = T_USE_EOT, .use_eor = T_USE_EOR, .target = T_TARGET,
+         .pds_ta_terminate = T_TA_P, .pds_ta_update = T_TA_P + 0x40,
+         .pds_ta_empty = T_TA_P + 0x80, .use_ta_terminate = T_TA_USE,
+         .use_ta_empty = T_TA_USE + 0x200,
+      },
+      .n_draws = 1,
+   };
+   struct sgx544_ta_draw *d = &f.draws[0];
+
+   *d = (struct sgx544_ta_draw){
+      /* vfmt=1: x, y, z and the colour, 16 bytes a vertex, to pa0 */
+      .streams = {{.va = T_TA_VB, .stride = 16, .dwords = 4, .reg = 0}},
+      .n_streams = 1,
+      .idx_va = T_TA_IB,
+      .n_idx = 3,
+      .use_vertex = T_TA_USE + 0x400,
+      .use_state = T_TA_USE + 0x600,
+      .pds_state = T_TA_SP,
+      .pds_vertex = T_TA_VP,
+      .stream = T_TA_STREAM,
+   };
+   check("TA stage", sgx544_frame_ta(&f), 0);
+   compare("TA stream", d->vdm, SGX544_TA_STREAM_WORDS, gold_ta_stream,
+           ARRAY_LEN(gold_ta_stream), skip_ta_stream);
+   check("TA stream word 0 (4 << 28 | sp >> 4)", d->vdm[0], 4u << 28 | T_TA_SP >> 4);
+   check("TA stream word 3 (the index list)", d->vdm[3], T_TA_IB);
+   check("TA stream word 6 (7 << 28 | vp >> 4)", d->vdm[6], 7u << 28 | T_TA_VP >> 4);
+   check("TA stream word 8 (the empty update)", d->vdm[8], 4u << 28 | (T_TA_P + 0x80) >> 4);
+   for (unsigned i = 0; i < 3; i++)
+      check("TA stream state update", d->vdm[10 + 2 * i], 4u << 28 | (T_TA_P + 0x40) >> 4);
+   check("TA stream word 16 (the terminate)", d->vdm[16], 6u << 28 | T_TA_P >> 4);
+
+   compare("TA terminate program", f.ta_terminate, SGX544_TA_WK_PDS_WORDS, gold_ta_terminate,
+           ARRAY_LEN(gold_ta_terminate), skip_word8);
+   check("TA terminate program word 8", f.ta_terminate[8], blit_vdoutu(T_TA_USE, 0));
+   compare("TA state-update program", f.ta_update, SGX544_TA_WK_PDS_WORDS, gold_ta_update,
+           ARRAY_LEN(gold_ta_update), skip_word8);
+   check("TA state-update program word 8", f.ta_update[8], blit_vdoutu(T_TA_USE, 0));
+   compare("TA empty-update program", f.ta_empty, SGX544_TA_DOUTU_PDS_WORDS, gold_ta_doutu_pds,
+           ARRAY_LEN(gold_ta_doutu_pds), skip_word0);
+   check("TA empty-update program word 0", f.ta_empty[0], blit_vdoutu(T_TA_USE + 0x200, 0));
+   compare("draw's state program", d->state_pds, SGX544_TA_DOUTU_PDS_WORDS, gold_ta_doutu_pds,
+           ARRAY_LEN(gold_ta_doutu_pds), skip_word0);
+   check("draw's state program word 0", d->state_pds[0], blit_vdoutu(T_TA_USE + 0x600, 0));
+   compare("draw's vertex program", d->vertex_pds, d->n_vertex_pds, gold_ta_vpds,
+           ARRAY_LEN(gold_ta_vpds), skip_ta_vpds);
+   check("draw's vertex program word 0", d->vertex_pds[0], T_TA_VB);
+   check("draw's vertex program word 4", d->vertex_pds[4], blit_vdoutu(T_TA_USE + 0x400, 0));
+
+   /* the kicks (rj=2): the stream, then its terminate frame (rjclose 0x20) */
+   check("TA kicks", f.n_kicks, 2);
+   check("TA draw kick", f.kicks[0], T_TA_STREAM);
+   check("TA closing kick (+0x20)", f.kicks[1], T_TA_STREAM + 0x20);
+
+   /* the 3D stage under it: the job carries the kicks; the region array
+    * has no marks (arr=1) */
+   check("frame: the 3D stage", sgx544_frame_3d(&f), 0);
+   check("job kicks", f.job.n_kicks, 2);
+   check("job closing kick", f.job.kicks[1], T_TA_STREAM + 0x20);
+   check("job background secondary", f.job.pds_secondary, T_PDS_SEC);
+   check("job background primary", f.job.pds_primary, T_PDS_PRI);
+   check("region array: no first mark", f.rgn[0], gold_rgn[0] & ~0x04000000u);
+   check("region array: no last mark", f.rgn[15], gold_rgn[15] & ~0x90000000u);
+
+   f.n_draws = SGX544_TA_DRAWS_MAX + 1;
+   check("TA stage: 4 draws refused", sgx544_frame_ta(&f) < 0, 1);
 }
 
 int
@@ -402,6 +658,7 @@ main(void)
 {
    test_words();
    test_frame();
+   test_ta();
    if (failures)
       printf("%d failed\n", failures);
    else

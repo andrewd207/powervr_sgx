@@ -57,6 +57,51 @@ struct pvrsgx_transfer_ctx {
 #define SGX544_TA_REGION_BOUND_X_MASK		GENMASK(31, 16)
 #define SGX544_TA_REGION_BOUND_Y_MASK		GENMASK(15, 0)
 
+/*
+ * The tiling (sgx544-a31.md, rounds 15, 17 and 32): the target's 32-pixel
+ * tiles split into a grid of macrotiles, 2 x 2 below
+ * PVRSGX_SGX544_MT_GRID_LARGE_MIN_TILES tiles and 4 x 4 from there, each a
+ * multiple of 4 tiles a side. The region array holds an entry for every tile
+ * of the grid, past the target's edge too, so a client lays it out from the
+ * same rule (docs/UAPI.md). The TA's macrotile registers (0x0208, 0x020c,
+ * 0x0214) and the 3D's copies (0x0520, 0x0524, 0x0528) come from it.
+ */
+#define PVRSGX_SGX544_MT_GRID_SMALL		2
+#define PVRSGX_SGX544_MT_GRID_LARGE		4
+#define PVRSGX_SGX544_MT_GRID_LARGE_MIN_TILES	300	/* 640 x 480 pixels */
+#define PVRSGX_SGX544_MT_SIDE_ALIGN		4
+/*
+ * A macrotile boundary register (0x0208 for x, 0x020c for y): three
+ * boundaries in tiles, the first macrotile's end at b22, the second's at b12,
+ * the third's at b0; in the 2 x 2 grid all three are the one boundary. b31
+ * of the x register selects the 4 x 4 grid.
+ */
+#define PVRSGX_SGX544_MTILE_FIRST_MASK		GENMASK(30, 22)
+#define PVRSGX_SGX544_MTILE_SECOND_MASK		GENMASK(21, 12)
+#define PVRSGX_SGX544_MTILE_THIRD_MASK		GENMASK(11, 0)
+#define PVRSGX_SGX544_MTILE_GRID_LARGE_SHIFT	31
+#define PVRSGX_SGX544_MTILE_GRID_LARGE_FLAG	BIT(PVRSGX_SGX544_MTILE_GRID_LARGE_SHIFT)
+
+struct pvrsgx_sgx544_tiling {
+	/** @grid: Macrotiles a side, 2 or 4. */
+	u32 grid;
+	/** @mt_x: A macrotile's tiles across. */
+	u32 mt_x;
+	/** @mt_y: A macrotile's tiles down. */
+	u32 mt_y;
+	/** @entries: The region array's, one a tile of the grid. */
+	u32 entries;
+	/** @mtile_x: 0x0208 and 0x0520. */
+	u32 mtile_x;
+	/** @mtile_y: 0x020c and 0x0524. */
+	u32 mtile_y;
+	/** @mt_tiles: 0x0214 and 0x0528, the tiles of a macrotile. */
+	u32 mt_tiles;
+};
+
+/* The tiling of a target of @tiles_x x @tiles_y tiles, both at least 1. */
+void pvrsgx_sgx544_tiling(u32 tiles_x, u32 tiles_y, struct pvrsgx_sgx544_tiling *t);
+
 /* A scene's steps, in the order pvrsgx_sgx544_ta_run() takes them. */
 enum pvrsgx_sgx544_ta_step_op {
 	/* The free list's load, the state page, the TA's request base, the tiling set. */
@@ -105,6 +150,8 @@ struct pvrsgx_sgx544_ta_scene {
 	u32 region_headers[PVRSGX_SGX544_MAX_CORES];
 	/** @region_bound: What the closing kick's terminate carries: last x << 16 | last y. */
 	u32 region_bound;
+	/** @tiling: The target's tiling, which sizes each core's array. */
+	struct pvrsgx_sgx544_tiling tiling;
 };
 
 /*

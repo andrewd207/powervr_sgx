@@ -1080,8 +1080,8 @@ struct drm_powervr_sgx_ext_sgx544_transfer_regions {
 	__u32 _padding_14;
 
 	/**
-	 * @region_headers_addr: Region headers the 3D walks, 12 bytes per tile
-	 * of the tile range.
+	 * @region_headers_addr: Region headers the 3D walks, 12 bytes for each
+	 * tile of the tile range's macrotile grid (docs/UAPI.md).
 	 */
 	__u64 region_headers_addr;
 };

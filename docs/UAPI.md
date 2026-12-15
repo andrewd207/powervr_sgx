@@ -474,9 +474,21 @@ block that the kernel makes at submit inside that base's reach. One kick is a cl
 alone; no TA kick is a 3D-only render over host-written headers, from the client's block.
 A nonzero `depth_addr`, `stencil_addr` or depth bias is -EOPNOTSUPP: this core does not
 program them yet. A nonzero `region_headers_core_stride` is -EINVAL until the TA runs on
-the second core, whose region headers it will place. The headers' 12 bytes per tile, the block's 0x200 bytes and
+the second core, whose region headers it will place. The headers' 12 bytes for each tile of the
+macrotile grid (below) in every core's array, the block's 0x200 bytes and
 each stream's 4 KiB must be mapped. The background programs' addresses are checked like any
 render's; the 3D finds them through the block.
+
+**The SGX544 region array covers the macrotile grid.** The hardware splits the target's
+32-pixel tiles into a grid of macrotiles: 2 x 2 below 300 tiles, 4 x 4 from 300 (640 x 480)
+up, each side of a macrotile the target's tiles over the grid rounded up to a multiple of 4.
+An array has an entry for every tile of the grid, the ones past the target's edge included:
+a 64 x 64 target has 64 entries, a 512 x 512 one 256, the panel's 2048 x 1536 3072 (16 x 12
+tiles a macrotile). Entries go macrotile by macrotile, the macrotiles column by column (number
+gx x grid + gy); within a macrotile, blocks of 4 x 4 tiles in rows, each block's tiles in
+rows. The TA rewrites the entries it marks in that order. Each core's array, and the stride
+between them, must hold the whole grid; the kernel checks both and writes the TA's and the
+3D's macrotile registers from the same rule (docs/porting/cores/sgx544-a31.md, round 32).
 
 Where a field says "mapped", that is a programming-error check made at submit time. A
 client can unmap afterwards, so this check is not a security boundary: section 7.1 says

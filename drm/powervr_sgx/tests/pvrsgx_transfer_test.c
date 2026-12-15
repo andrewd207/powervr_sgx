@@ -118,6 +118,8 @@ static void transfer_test_render_refused(struct kunit *test)
 #define T_CORE_STRIDE_MISALIGNED	(T_CORE_STRIDE + 8)
 /* Under one array's T_TILES_X * T_TILES_Y * 12 bytes, though aligned. */
 #define T_CORE_STRIDE_OVERLAP	0x50
+/* T_TILES_X * T_TILES_Y entries, aligned: short of the 4 x 4 macrotiles' 64 */
+#define T_CORE_STRIDE_UNPADDED	0x60
 
 static void t_vdms(u64 *vdm)
 {
@@ -205,6 +207,39 @@ static void transfer_test_scene_plan(struct kunit *test)
 						    T_TILES_X, T_TILES_Y), -EINVAL);
 	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, T_CORE_STRIDE_OVERLAP,
 						    T_TILES_X, T_TILES_Y), -EINVAL);
+	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, T_CORE_STRIDE_UNPADDED,
+						    T_TILES_X, T_TILES_Y), -EINVAL);
+}
+
+/*
+ * The tiling: the 2 x 2 grid of 4-tile macrotiles at 64 x 64 and 256 x 256
+ * (the values the TA worked with first), 512 x 512's, and the 4 x 4 grid from
+ * 640 x 480 up to the panel's 2048 x 1536 (sgx544-a31.md, round 32).
+ */
+static void transfer_test_tiling(struct kunit *test)
+{
+	static const struct {
+		u32 tiles_x, tiles_y, grid, mt_x, mt_y, entries, mtile_x, mtile_y;
+	} cases[] = {
+		{ 2, 2, 2, 4, 4, 64, 0x01004004, 0x01004004 },
+		{ 8, 8, 2, 4, 4, 64, 0x01004004, 0x01004004 },
+		{ 16, 16, 2, 8, 8, 256, 0x02008008, 0x02008008 },
+		{ 16, 8, 2, 8, 4, 128, 0x02008008, 0x01004004 },
+		{ 20, 15, 4, 8, 4, 512, 0x82010018, 0x0100800c },
+		{ 64, 48, 4, 16, 12, 3072, 0x84020030, 0x03018024 },
+	};
+	struct pvrsgx_sgx544_tiling t;
+
+	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+		pvrsgx_sgx544_tiling(cases[i].tiles_x, cases[i].tiles_y, &t);
+		KUNIT_EXPECT_EQ(test, t.grid, cases[i].grid);
+		KUNIT_EXPECT_EQ(test, t.mt_x, cases[i].mt_x);
+		KUNIT_EXPECT_EQ(test, t.mt_y, cases[i].mt_y);
+		KUNIT_EXPECT_EQ(test, t.entries, cases[i].entries);
+		KUNIT_EXPECT_EQ(test, t.mtile_x, cases[i].mtile_x);
+		KUNIT_EXPECT_EQ(test, t.mtile_y, cases[i].mtile_y);
+		KUNIT_EXPECT_EQ(test, t.mt_tiles, cases[i].mt_x * cases[i].mt_y);
+	}
 }
 
 /* A recording of the steps the runner calls, and the one made to fail. */
@@ -294,6 +329,7 @@ static struct kunit_case pvrsgx_transfer_test_cases[] = {
 	KUNIT_CASE(transfer_test_render_3d_only),
 	KUNIT_CASE(transfer_test_render_refused),
 	KUNIT_CASE(transfer_test_scene_plan),
+	KUNIT_CASE(transfer_test_tiling),
 	KUNIT_CASE(transfer_test_scene_run),
 	{}
 };

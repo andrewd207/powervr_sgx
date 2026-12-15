@@ -117,6 +117,7 @@ int
 main(int argc, char **argv)
 {
    int arrays = 0, w1 = 0, full = 0, shown = 0, uniform = 0;
+   int draw4 = 0; /* "draw4": the triangle three times, then a fourth draw covering the target */
    unsigned size = SIZE_PX_DEFAULT, far = 0, lo, hi, want;
    float z = DEFAULT_Z;
    float w = DEFAULT_W;
@@ -142,6 +143,8 @@ main(int argc, char **argv)
          w1 = 1;
       else if (!strcmp(argv[i], "uniform"))
          uniform = 1;
+      else if (!strcmp(argv[i], "draw4"))
+         draw4 = 1;
       else if (!strcmp(argv[i], "full"))
          full = 1;
       else if (!strncmp(argv[i], "z=", 2))
@@ -229,6 +232,22 @@ main(int argc, char **argv)
       glDrawArrays(GL_TRIANGLES, 0, 3);
    else
       glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
+   if (draw4) {
+      /* draws 2 and 3 repeat the triangle; draw 4 covers the whole target and must be
+       * dropped (the frame holds three draws), so the expected pixels stay the triangle's */
+      static GLfloat cover[3][4];
+
+      for (unsigned v = 0; v < 3; v++) {
+         cover[v][0] = v == 1 ? 3.0f : -1.0f;
+         cover[v][1] = v == 2 ? 3.0f : -1.0f;
+         cover[v][2] = verts[v][2] / verts[v][3];
+         cover[v][3] = 1.0f;
+      }
+      for (unsigned d = 0; d < 2; d++)
+         glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
+      glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, cover);
+      glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
+   }
    glReadPixels(0, 0, size, size, GL_RGBA, GL_UNSIGNED_BYTE, px);
 
    for (unsigned y = 0; y < size; y++) {

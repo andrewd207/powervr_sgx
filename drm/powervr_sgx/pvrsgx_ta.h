@@ -45,6 +45,11 @@ struct pvrsgx_ta_ctx {
 	 * buffer (pvrsgx_ta.c, SGX544_TA_SCENE_*), or NULL for a transfer's pass.
 	 */
 	struct pvrsgx_kobj *areas;
+	/**
+	 * @buf_04c0: Bring-up (sgx544_ta_render_dpm b5): a zeroed page each 3D
+	 * core's 0x04c0 names for the render, logged after the job, or NULL.
+	 */
+	struct pvrsgx_kobj *buf_04c0;
 	/** @sent: The job reached the GPU: its objects wait for it, not for now. */
 	bool sent;
 };

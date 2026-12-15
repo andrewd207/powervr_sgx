@@ -564,6 +564,19 @@ static int ta_bg_copy(struct pvrsgx_device *sdev, struct pvrsgx_vm *vm, struct p
 	return err;
 }
 
+/*
+ * Bring-up (sgx544_ta_render_dpm b5, below): each 3D core's 0x04c0 names one
+ * zeroed 0x1000-byte page of TA data for the render, as the hardware's render
+ * does (O 2026-12-15: both cores the same page, every render). Read back after
+ * the job.
+ */
+static unsigned int pvrsgx_sgx544_ta_render_dpm;
+#define SGX544_TA_RENDER_DPM_04C0_FLAG		BIT(5)
+#define SGX544_TA_04C0_BYTES			0x1000
+#define SGX544_CORE0_3D_04C0			0x84c0
+#define SGX544_CORE1_3D_04C0			0xc4c0
+#define SGX544_TA_04C0_LOG_WORDS		64u
+
 int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 {
 	struct pvrsgx_device *sdev = job->ctx->sdev;
@@ -628,6 +641,14 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 		if (err)
 			goto fail;
 		ta->areas->transfer = true;
+		if (READ_ONCE(pvrsgx_sgx544_ta_render_dpm) & SGX544_TA_RENDER_DPM_04C0_FLAG) {
+			err = pvrsgx_kobj_new(sdev, &ta->buf_04c0, PVRSGX_KRANGE_TADATA,
+					      SGX544_TA_04C0_BYTES, 0, vm);
+			if (err)
+				goto fail;
+			memset(kobj_cpu(ta->buf_04c0), 0, SGX544_TA_04C0_BYTES);
+			ta->buf_04c0->transfer = true;
+		}
 	}
 	if (scene || READ_ONCE(pvrsgx_sgx544_ta_bg_in_pb)) {
 		err = ta_bg_copy(sdev, vm, ta, tj->xfer.base.bg_block_addr);
@@ -668,6 +689,13 @@ void pvrsgx_ta_job_fini(struct pvrsgx_job *job)
 	pvrsgx_kobj_drop_sent(sdev, &ta->tail, ta->sent);
 	if (ta->areas)
 		pvrsgx_kobj_drop_sent(sdev, &ta->areas, ta->sent);
+	if (ta->buf_04c0) {
+		u32 left = SGX544_TA_04C0_LOG_WORDS;
+
+		if (ta->sent)
+			ta_dump_kobj(sdev, "0x04c0 page", ta->buf_04c0, SGX544_TA_04C0_BYTES, &left);
+		pvrsgx_kobj_drop_sent(sdev, &ta->buf_04c0, ta->sent);
+	}
 	if (ta->bg)
 		pvrsgx_kobj_drop_sent(sdev, &ta->bg, ta->sent);
 	if (ta->tail_obj) {
@@ -1311,10 +1339,11 @@ static int scene_load(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
  *  b2: before the hand-over: master 0x4800's b31 set.
  *  b3: without b1: 0x0658 = 1 alone, after the hand-over.
  *  b4: without b1: b1's commit alone, 0x0658 left as it is.
+ *  b5: each 3D core's 0x04c0 a zeroed page (SGX544_TA_RENDER_DPM_04C0_FLAG
+ *      above), written with the hand-over.
  */
-static unsigned int pvrsgx_sgx544_ta_render_dpm;
 module_param_named(sgx544_ta_render_dpm, pvrsgx_sgx544_ta_render_dpm, uint, 0644);
-MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): the render's DPM steps around the hand-over: b0 the state moved to the 3D, b1 0x063c = 2 committed and 0x0658 = 1, b2 master 0x4800 b31, b3 0x0658 = 1 alone, b4 the commit alone (default 0)");
+MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): the render's DPM steps around the hand-over: b0 the state moved to the 3D, b1 0x063c = 2 committed and 0x0658 = 1, b2 master 0x4800 b31, b3 0x0658 = 1 alone, b4 the commit alone, b5 each core's 0x04c0 a zeroed page (default 0)");
 #define SGX544_TA_RENDER_DPM_MOVE_FLAG		BIT(0)
 #define SGX544_TA_RENDER_DPM_COMMIT_FLAG	BIT(1)
 #define SGX544_TA_RENDER_DPM_MASTER_FLAG	BIT(2)
@@ -1424,6 +1453,14 @@ static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	}
 	if (rd & SGX544_TA_RENDER_DPM_MASTER_FLAG)
 		ta_wr(sdev, SGX544_MASTER_4800, sgx_rd(sdev, SGX544_MASTER_4800) | SGX544_MASTER_4800_B31_FLAG);
+	if (job->transfer.ta->buf_04c0) {
+		u32 va = kobj_va(job->transfer.ta->buf_04c0);
+
+		ta_wr(sdev, SGX544_CORE0_3D_04C0, va);
+		ta_wr(sdev, SGX544_CORE1_3D_04C0, va);
+		drm_info(&sdev->base, "ta: 0x04c0 page 0x%08x: 0x84c0 0x%08x 0xc4c0 0x%08x\n", va,
+			 sgx_rd(sdev, SGX544_CORE0_3D_04C0), sgx_rd(sdev, SGX544_CORE1_3D_04C0));
+	}
 	pvrsgx_ta_handover(sdev, 0);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
 		      SGX544_TA_WAIT_HANDOVER, pd);

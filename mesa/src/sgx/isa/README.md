@@ -150,7 +150,8 @@ below.
 `sgx2.xml` describes the USSE2 classes the microkernel uses, from
 [usse2-isa.md](../../../../docs/porting/cores/usse2-isa.md): test and
 testmask (0x09, 0x0f), the bitwise classes (0x0a-0x0d), the vector move
-(0x07), ima16, imae and
+(0x07), the lowp classes sop2, the sop3 family, sopwm, dot3/dot4 and fpma
+(0x10-0x12, 0x18, 0x19), ima16, imae and
 ima32 (0x14, 0x15, 0x1a), the texture read smp (0x1c), ld and st
 (0x1d, 0x1e), and the special class's
 nop, br, ba, lapc, wdf, emit, smlsi and limm (0x1f), and the single word
@@ -213,6 +214,17 @@ The text notation is the one above. Where USSE2 differs from the SGX545:
   set in the words the page quotes, and h12-15 is open: they print as
   `h1=n`, `h5_6=n`, `h19_22=n` and `h12_15=n`, only when they differ from
   their usual value (0);
+- the lowp classes - `sop2` (0x10), the sop3 family `sop3`, `sop3l`, `lrp1`,
+  `sop3x` (0x11), `sopwm` (0x12), `dot3`, `dot4`, `dot3s`, `dot4s` (0x18) and
+  `fpma` (0x19) - are the C10 fixed-point math, ported from the SGX545's
+  layouts (usse2-isa.md, "The lowp classes"; every word the page quotes
+  decodes with no unexplained bit). They carry no format control, so their
+  operands print plain (no `.c10`) and read the number field whole: the
+  census word `a0002042 9180f802` is `sopwm pa0, pa64, pa66` here, where the
+  SGX545 reads the same word under format select as `pa0.c10, pa2.c10`.
+  The operand selects print as `c1=`, `c2=`, `a1=`, `a2=` etc. with the
+  `1-x` complement spelling; sopwm's write mask prints `mask=n` only when
+  not all 16 lanes;
 - `fa440700` is the word `00000000 fa440700`, spelled as its high word
   because what it does is unknown (an event task needs it between `emit`
   and `nop [end]` for the emitted task to start); it has no fields;
@@ -254,6 +266,7 @@ there.
 | testmask (0x0f), sources and destination | pairs | the field (not known) |
 | ldr's destination | pairs | (r only) |
 | smp (0x1c), every slot | pairs | pairs (the state slot is not settled: every word seen has field 0) |
+| the lowp classes (0x10-0x12, 0x18, 0x19) | single (the number field reads whole; not tested on the hardware, so no format select applies) | single |
 | ima16, imae, ima32, the bitwise classes, limm, ld, st, str | single | single |
 
 Under format select (test's `fmt`) the test classes keep the F16 / C10

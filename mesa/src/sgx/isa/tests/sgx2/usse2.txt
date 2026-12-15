@@ -248,6 +248,29 @@ smp.2d pa0, pa0, sa0                           ; e0000000 e0010484 ; page-differ
 # state in pa, the lod source the unused pattern for a replace lod)
 smp.2d.lod pa20, pa10, pa0, #0 [skipinv]       ; a1414000 e0810684
 
+# --- usse2-isa.md: the lowp classes, "The lowp classes" -----------------------
+# the census words, one op per shader; usse1-fit: every word decodes with the
+# SGX545 tables and no unexplained bit, and the operands match the shader
+# (add_l a sopwm add of two varyings, mad_l an fpma of the same three, dp4_l
+# a dot4, mix_l a sop3l with c1=1-s0 c2=s0). SGX545 reads the operands under
+# the C10 format select and prints them .c10 (pa0.c10, pa2.c10); USSE2 has no
+# format control, so the number reads plainly (pa64, pa66) - the flag bit is
+# part of the number here.
+sopwm pa0, pa64, pa66 [skipinv c1=one c2=one]  ; a0002042 9180f802
+sopwm pa0, pa64, pa66 [skipinv c1=s2 c2=zero]  ; a0002042 90807982
+fpma pa0, pa68, pa64, pa66 [skipinv c0=s0 c1=s1 c2=s2 a0=s0a sat] ; a0112042 c8800806
+sop3 pa0, pa64, pa66, sa74 [skipinv c1=1-s2 c2=s0 a=1-s2a] ; b010214a 898071a6
+sopwm pa0, pa64, #0 [skipinv c1=one c2=one cop=max aop=max] ; a0002000 91b1fe02
+dot4 pa0, pa64, pa66 [skipinv a1=zero a2=x3]   ; a0002042 c1800602
+sopwm pa66, pa66, sa74 [skipinv c1=s2 c2=zero] ; b840214a 90807982
+fpma pa0, pa66, pa64, sa76 [skipinv c0=s0 c1=s1 c2=s2 a0=s0a sat] ; b010a04c c8800806
+sop3 pa10, pa76, pa74, pa78 [skipinv c1=one c2=s0 cop=sub a=one aop=sub] ; a153254e 89904226
+lrp1 pa0, pa64, c56, r64 [skipinv l1=zero l2=s2 cs=s0 c1=one c2=zero] ; 40101c40 89a21006
+sop2 pa0, pa0, c56 [skipinv c1=one c2=zero a1=zero a2=one] ; 90000038 81810006 ; page: sop2 pa0, pa0, c56 [c1=one c2=zero a1=zero a2=one]
+sop3 pa64, pa68, pa64, sa74 [skipinv c1=1-s2 c2=s0 a=1-s2a] ; b811204a 898071a6
+sopwm pa0, pa64, #0 [skipinv c1=one c2=zero]   ; a0002000 91817802
+sop3l pa0, pa68, pa66, pa64 [skipinv c1=1-s0 c2=s0 a1=s1a a2=s2a] ; a0112140 89803526
+
 # --- usse2-isa.md: the vector move (class 0x07), "0x07: vector moves" ----------
 # the smallest vertex program, gl_Position = a: every bit it holds is a usual
 # value, so the text carries no item

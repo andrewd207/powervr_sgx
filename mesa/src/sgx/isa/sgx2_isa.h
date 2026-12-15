@@ -430,6 +430,20 @@ struct sgx2_isa_instr {
                     varying writes that follow 1-4 */
    uint8_t osel; /* the source component select: x 0, y 1, z 2, w 3 */
 
+   /*
+    * The lowp classes (sop2, sopwm, the sop3 family, dot, fpma):
+    * each select is a value and a complement flag ("1-x").
+    */
+   uint8_t c0, c1, c2, a0, a1, a2, asel;
+   bool c0c, c1c, c2c, a0c, a1c, a2c, aselc;
+   uint8_t cop, aop;
+   bool cs1c, as1c, aneg, arev, cneg;
+   uint8_t l1, l2, lcs, p; /* lrp1, sop3x */
+   bool l1c, l2c;
+   bool f4, f6, s1c, s2c, s1ac; /* dot */
+   uint8_t dcs, das;            /* dot color / alpha scale */
+   uint8_t mask;                /* sopwm write mask */
+
    /* bitwise */
    bool inv, partial;
    uint8_t rot;

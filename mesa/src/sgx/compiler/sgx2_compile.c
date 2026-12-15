@@ -35,8 +35,8 @@
  * words follow one another with no nops between a write and a read.
  *
  * What is not known fails the compile with the reason in the log: the select
- * (class 0x05), uniforms (no SA load), textures, loops, discard and vertex
- * programs. There is no fallback.
+ * (class 0x05), indexed uniforms, textures, loops, discard and clip
+ * distances. There is no fallback.
  */
 
 #include <math.h>
@@ -59,6 +59,7 @@
  * register window"): the temporaries count up from r0 and pa0 sits at the
  * window's top less a fixed pair. The window is tested up to 16 registers
  * (b30 hung, 20-28 untried), so a program has at most 16 - 2 temporaries.
+ * A vertex task's window has not been measured: the same limit is used.
  */
 #define S2_WINDOW_MAX_REGS 16
 #define S2_WINDOW_PA_PAIR_REGS 2
@@ -91,6 +92,28 @@
 /* the one output a pixel program writes: o0 (sgx544-mesa-plan.md 2.7) */
 #define S2_COLOUR_O_REG 0
 
+/*
+ * Uniform components, one SA register each, from sa10 in both stages: the
+ * compiler's first uniform is sa10 over a base of 9 in a pixel program (its
+ * table's slot 1) and its vertex matrix sa10-sa25 over a base of 10
+ * (sgx544-a31.md "Constants and the secondary program", usse2-isa.md
+ * "Vertex programs from the compiler"). The or class's sa field counts
+ * single registers and ends at sa127.
+ */
+#define S2_SA_FIRST_UNIFORM_REG 10
+#define S2_SA_LAST_REG 127
+/* a constant-table record for one f32 component (sgx_const_map.fmt) */
+#define S2_CONST_FMT_VAL_F32 1
+
+/* gl_PointSize is clamped with fmin (usse2-isa.md, "Where the outputs go");
+ * the limit is the one the USSE1 path uses, 511.0: the SGX544's own is not
+ * known */
+#define S2_POINT_SIZE_MAX_BITS 0x43ff8000u
+
+/* the input mask's words (sgx_shader.in_mask): pa0-pa127 */
+#define S2_PA_MASK_WORDS 4
+#define S2_PA_MASK_WORD_BITS 32
+
 /* a pair source's forms (enum sgx2_isa_lane), as a mask */
 #define S2_FORM_VEC_FLAG BIT(SGX2_ISA_LANE_XY)
 #define S2_FORM_X_FLAG BIT(SGX2_ISA_LANE_X)
@@ -105,6 +128,7 @@ enum s2_file {
    S2_PA,  /* primary attribute n (an iterated input) */
    S2_O,   /* output n */
    S2_I,   /* internal register n */
+   S2_SA,  /* secondary attribute n (a uniform component) */
    S2_K,   /* a 32-bit constant, n its bits: no register until legalized */
    S2_IMM, /* an immediate field, n */
 };
@@ -143,6 +167,7 @@ enum s2_val_kind {
    S2_VAL_V,  /* vreg n from component comp */
    S2_VAL_PA, /* pa n on */
    S2_VAL_K,  /* constant bits k[] */
+   S2_VAL_U,  /* uniform components from n */
 };
 
 struct s2_val {
@@ -161,6 +186,11 @@ struct s2_ctx {
    struct s2_ref colour[S2_VEC4];
    unsigned colour_mask;
    unsigned n_temps;
+   /* the SA register of each uniform component read, plus 1 (0 none) */
+   uint16_t *sa_of_k;
+   unsigned n_uniforms;
+   /* the pa registers read (vertex: the input mask) */
+   uint32_t pa_read[S2_PA_MASK_WORDS];
 };
 
 /* ------------------------------------------------------------------------
@@ -413,6 +443,42 @@ s2_lane0_r(struct s2_ctx *s, struct s2_ref r)
 /* ------------------------------------------------------------------------
  * NIR values */
 
+/*
+ * Uniform component k: an SA register of its own, which the driver loads
+ * from the constant table (one record per component read, sgx544-a31.md
+ * "The constant/uniform table"). Read only through the single-numbered
+ * classes: how fma and the other pair-numbered classes number sa is not
+ * known, so their operands copy it into r first (s2_pair_src).
+ */
+static struct s2_ref
+s2_uniform(struct s2_ctx *s, unsigned k)
+{
+   if (k >= SGX_MAX_CONST_K) {
+      sgx_fail(s->c, "USSE2: uniform component %u (the table holds %u)", k,
+               SGX_MAX_CONST_K);
+      return s2_ref(S2_K, 0);
+   }
+   if (!s->sa_of_k[k]) {
+      unsigned reg = S2_SA_FIRST_UNIFORM_REG + s->n_uniforms++;
+      if (reg > S2_SA_LAST_REG) {
+         /* (constants in memory, ld, are not in the backend yet) */
+         sgx_fail(s->c, "USSE2: more uniform components than SA registers "
+                        "sa%u-sa%u", S2_SA_FIRST_UNIFORM_REG, S2_SA_LAST_REG);
+         return s2_ref(S2_K, 0);
+      }
+      s->sa_of_k[k] = reg + 1;
+   }
+   return s2_ref(S2_SA, s->sa_of_k[k] - 1);
+}
+
+static struct s2_ref
+s2_pa(struct s2_ctx *s, unsigned n)
+{
+   if (n / S2_PA_MASK_WORD_BITS < S2_PA_MASK_WORDS)
+      s->pa_read[n / S2_PA_MASK_WORD_BITS] |= BIT(n % S2_PA_MASK_WORD_BITS);
+   return s2_ref(S2_PA, n);
+}
+
 static struct s2_ref
 s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
 {
@@ -429,9 +495,11 @@ s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
    case S2_VAL_V:
       return s2_vref(v->n, v->comp + comp);
    case S2_VAL_PA:
-      return s2_ref(S2_PA, v->n + comp);
+      return s2_pa(s, v->n + comp);
    case S2_VAL_K:
       return s2_ref(S2_K, v->k[comp]);
+   case S2_VAL_U:
+      return s2_uniform(s, v->n + comp);
    default:
       sgx_fail(s->c, "USSE2: use of a value with no register (ssa %u)", ls->ssa->index);
       return s2_ref(S2_K, 0);
@@ -528,24 +596,15 @@ s2_group_lanes(unsigned mask, unsigned g)
  * reads per lane with no modifier; b is a vector or a broadcast of its
  * pair's lane 0 (l18), with a negate (h5) (the page, "Ops on hardware") */
 static void
-s2_falu(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
-        nir_alu_instr *alu, unsigned ia, unsigned ib, bool commutative)
+s2_falu_pair(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
+             unsigned pair_comp, unsigned lanes, struct s2_ref a[S2_LANES],
+             struct s2_ref b[S2_LANES], bool commutative)
 {
    const struct s2_slot slot_a = {.forms = S2_FORM_VEC_FLAG};
    const struct s2_slot slot_b = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG,
                                   .neg = opc != SGX2_ISA_OPC_FFRC};
 
-   for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
-      unsigned lanes = s2_group_lanes(d->mask, g);
-      if (!lanes)
-         continue;
-      struct s2_ref a[S2_LANES] = {0}, b[S2_LANES] = {0};
-      for (unsigned l = 0; l < S2_LANES; l++) {
-         if (!(lanes & BIT(l)))
-            continue;
-         a[l] = s2_alu_src(s, alu, ia, S2_LANES * g + l);
-         b[l] = s2_alu_src(s, alu, ib, S2_LANES * g + l);
-      }
+   {
       if (commutative && !s2_fits(a, lanes, slot_a) && s2_fits(b, lanes, slot_a)) {
          struct s2_ref t[S2_LANES];
          memcpy(t, a, sizeof(t));
@@ -562,7 +621,6 @@ s2_falu(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
          pb.neg = false;
       }
 
-      unsigned pair_comp = d->base + S2_LANES * g;
       bool direct = s2_whole_pair_direct(s, d, pair_comp, lanes);
       unsigned t = direct ? 0 : s2_new_vreg(s, S2_LANES);
       struct s2_ins *i = s2_add(s, op);
@@ -575,6 +633,25 @@ s2_falu(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
       i->in.src[1].neg = pb.neg;
       if (!direct)
          s2_put_lanes(s, d, pair_comp, lanes, t);
+   }
+}
+
+static void
+s2_falu(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
+        nir_alu_instr *alu, unsigned ia, unsigned ib, bool commutative)
+{
+   for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
+      unsigned lanes = s2_group_lanes(d->mask, g);
+      if (!lanes)
+         continue;
+      struct s2_ref a[S2_LANES] = {0}, b[S2_LANES] = {0};
+      for (unsigned l = 0; l < S2_LANES; l++) {
+         if (!(lanes & BIT(l)))
+            continue;
+         a[l] = s2_alu_src(s, alu, ia, S2_LANES * g + l);
+         b[l] = s2_alu_src(s, alu, ib, S2_LANES * g + l);
+      }
+      s2_falu_pair(s, opc, d, d->base + S2_LANES * g, lanes, a, b, commutative);
    }
 }
 
@@ -1006,6 +1083,60 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
 /* ------------------------------------------------------------------------
  * intrinsics */
 
+/*
+ * A vertex output, written where the store is: gl_Position in o0-o3, the
+ * varyings' sets after it and the point size last (sgx_lower()'s
+ * c->out_reg, the layout usse2-isa.md "Vertex programs from the compiler"
+ * finds: o0-o3, then each varying in order; point size o6 with no varying,
+ * o10 after one vec4). Each component goes over with `or o<n>, x, #0`, the
+ * move the hardware's vertex task runs (sgx544-a31.md "TA bring-up").
+ */
+static void
+s2_vertex_output(struct s2_ctx *s, nir_intrinsic_instr *in)
+{
+   struct sgx_ctx *c = s->c;
+   unsigned slot = nir_intrinsic_io_semantics(in).location;
+   unsigned comp0 = nir_intrinsic_component(in);
+   unsigned wm = nir_intrinsic_write_mask(in) << comp0;
+   nir_legacy_src ls = nir_legacy_chase_src(&in->src[0]);
+
+   if (in->src[0].ssa->bit_size != 32) {
+      sgx_fail(c, "USSE2: a %u-bit vertex output", in->src[0].ssa->bit_size);
+      return;
+   }
+   if (slot == VARYING_SLOT_CLIP_DIST0 || slot == VARYING_SLOT_CLIP_DIST1) {
+      sgx_fail(c, "USSE2: user clip distances (no clip-plane form is known)");
+      return;
+   }
+   if (slot == VARYING_SLOT_PSIZ) {
+      int r = c->out_reg[VARYING_SLOT_PSIZ * S2_VEC4];
+      if (r < 0)
+         return;
+      struct s2_ref x = s2_src_comp(s, &ls, 0);
+      if (x.file == S2_K) {
+         s2_limm(s, s2_ref(S2_O, r),
+                 uif(x.n) > uif(S2_POINT_SIZE_MAX_BITS) ? S2_POINT_SIZE_MAX_BITS : x.n);
+         return;
+      }
+      struct s2_dst d = {.vreg = s2_new_vreg(s, 1), .base = 0, .mask = BIT(0)};
+      struct s2_ref a[S2_LANES] = {x}, b[S2_LANES] = {s2_ref(S2_K, S2_POINT_SIZE_MAX_BITS)};
+      s2_falu_pair(s, SGX2_ISA_OPC_FMIN, &d, 0, BIT(0), a, b, true);
+      s2_copy(s, s2_ref(S2_O, r), s2_vref(d.vreg, 0));
+      return;
+   }
+   for (unsigned k = 0; k < S2_VEC4; k++) {
+      unsigned at = slot * S2_VEC4 + k;
+      if (!(wm & BIT(k)) || at >= ARRAY_SIZE(c->out_reg) || c->out_reg[at] < 0)
+         continue;
+      if (c->out_hi[at] >= 0) {
+         sgx_fail(c, "USSE2: an integer varying (split in two halves; no pack "
+                     "form for it yet)");
+         return;
+      }
+      s2_copy(s, s2_ref(S2_O, c->out_reg[at]), s2_src_comp(s, &ls, k - comp0));
+   }
+}
+
 static void
 s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
 {
@@ -1080,6 +1211,10 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
       return;
    }
    case nir_intrinsic_store_output: {
+      if (c->stage == MESA_SHADER_VERTEX) {
+         s2_vertex_output(s, in);
+         return;
+      }
       nir_io_semantics sem = nir_intrinsic_io_semantics(in);
       if (sem.location != FRAG_RESULT_COLOR && sem.location != FRAG_RESULT_DATA0) {
          sgx_fail(c, "USSE2: fragment output %u (only the colour, o0)", sem.location);
@@ -1093,10 +1228,27 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
       s->colour_mask |= wm & SGX2_ISA_MOVE_WMASK_VAL_XYZW;
       return;
    }
-   case nir_intrinsic_load_uniform:
+   case nir_intrinsic_load_uniform: {
+      if (in->def.bit_size != 32) {
+         sgx_fail(c, "USSE2: a %u-bit uniform (no F16 forms yet)", in->def.bit_size);
+         return;
+      }
+      if (!nir_src_is_const(in->src[0])) {
+         /* an index register's form for sa is not known */
+         sgx_fail(c, "USSE2: an indexed uniform array (no indexed SA read is "
+                     "known yet)");
+         return;
+      }
+      /* (nir_lower_int_to_float may have made the offset a float) */
+      uint32_t off = nir_src_as_uint(in->src[0]);
+      if (off >= 0x10000)
+         off = (uint32_t)uif(off);
+      v->kind = S2_VAL_U;
+      v->n = nir_intrinsic_base(in) + off;
+      return;
+   }
    case nir_intrinsic_load_ubo:
-      sgx_fail(c, "USSE2: uniforms need an SA load, which is not known on the "
-                  "SGX544 (sgx544-mesa-plan.md, \"Blockers known today\")");
+      sgx_fail(c, "USSE2: a uniform block (no memory load in the backend yet)");
       return;
    case nir_intrinsic_terminate:
    case nir_intrinsic_terminate_if:
@@ -1432,6 +1584,10 @@ s2_operand(struct s2_ctx *s, const struct s2_ref *r, struct sgx2_isa_src *o)
       o->file = SGX2_ISA_FILE_I;
       o->num = r->n;
       break;
+   case S2_SA:
+      o->file = SGX2_ISA_FILE_SA;
+      o->num = r->n;
+      break;
    case S2_IMM:
       o->file = SGX2_ISA_FILE_IMM;
       o->num = r->n;
@@ -1459,6 +1615,8 @@ s2_encode(struct s2_ctx *s, struct s2_ins *i)
    return sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
 }
 
+static int s2_dump(struct s2_ctx *s, const struct sgx_shader *out);
+
 static void
 s2_block(struct util_dynarray *b, unsigned kind, unsigned label, unsigned at,
          unsigned n)
@@ -1475,14 +1633,25 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    struct util_dynarray code, blocks;
    util_dynarray_init(&code, c);
    util_dynarray_init(&blocks, NULL);
+   bool frag = c->stage == MESA_SHADER_FRAGMENT;
 
-   /* every SGX544 task so far starts with fa440700 (the plan's "Forms the
-    * backend needs": program start) */
-   struct sgx2_isa_instr start = {.opc = SGX2_ISA_OPC_FA440700};
-   util_dynarray_append_typed(&code, uint64_t, sgx2_isa_encode(&start, SGX2_ISA_CORE_SGX544));
+   /*
+    * A pixel program starts with fa440700 (the plan's "Forms the backend
+    * needs": program start) and ends with `nop [end]`. A vertex program is
+    * its body alone: the driver puts phas.i (wait 7) before it and the
+    * vertex emit, `emit.t1 r0, #0, #0 [end f12 f3_20]`, after it, as for the
+    * compiler's own vertex programs (usse2-isa.md "The end of a vertex
+    * program"; sgx2.xml has no form for that emit yet). Branch targets are
+    * relative, so the words around it move nothing.
+    */
+   if (frag) {
+      struct sgx2_isa_instr start = {.opc = SGX2_ISA_OPC_FA440700};
+      util_dynarray_append_typed(&code, uint64_t,
+                                 sgx2_isa_encode(&start, SGX2_ISA_CORE_SGX544));
+   }
 
    /* where each label lands */
-   unsigned at = 1;
+   unsigned at = util_dynarray_num_elements(&code, uint64_t);
    list_for_each_entry (struct s2_ins, i, &s->ins, link) {
       if (i->kind == S2_INS_LABEL)
          label_at[i->label] = at;
@@ -1518,11 +1687,14 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    }
 
    /* nop with h18 ends the program (the page, "End of program: h18") */
-   struct sgx2_isa_instr end = {.opc = SGX2_ISA_OPC_NOP, .end_guess = true};
-   util_dynarray_append_typed(&code, uint64_t, sgx2_isa_encode(&end, SGX2_ISA_CORE_SGX544));
+   if (frag) {
+      struct sgx2_isa_instr end = {.opc = SGX2_ISA_OPC_NOP, .end_guess = true};
+      util_dynarray_append_typed(&code, uint64_t,
+                                 sgx2_isa_encode(&end, SGX2_ISA_CORE_SGX544));
+   }
 
    out->n_code = util_dynarray_num_elements(&code, uint64_t);
-   out->code = malloc(out->n_code * sizeof(uint64_t));
+   out->code = malloc(MAX2(out->n_code, 1) * sizeof(uint64_t));
    memcpy(out->code, code.data, out->n_code * sizeof(uint64_t));
    out->n_blocks = util_dynarray_num_elements(&blocks, struct sgx_block);
    out->blocks = malloc(MAX2(out->n_blocks, 1) * sizeof(struct sgx_block));
@@ -1530,6 +1702,40 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    util_dynarray_fini(&blocks);
 
    out->n_temps = s->n_temps;
+
+   /* the constant table: one f32 record per uniform component read, its
+    * slot counted from the SA base (sgx544-a31.md "The constant/uniform
+    * table") */
+   out->sa_base = c->sa_base;
+   out->sa_slots = 0;
+   out->n_consts = 0;
+   for (unsigned k = 0; k < SGX_MAX_CONST_K; k++) {
+      if (!s->sa_of_k[k])
+         continue;
+      unsigned slot = s->sa_of_k[k] - 1 - c->sa_base;
+      out->consts[out->n_consts++] = (struct sgx_const_map){
+         .k = k,
+         .slot = slot,
+         .fmt = S2_CONST_FMT_VAL_F32,
+      };
+      out->sa_slots = MAX2(out->sa_slots, slot + 1);
+   }
+
+   if (!frag) {
+      /* the input mask is the pa registers read, the PA count the last of
+       * them plus one (usse2-isa.md "How the attributes arrive") */
+      memcpy(out->in_mask, s->pa_read, sizeof(out->in_mask));
+      out->n_pa = 0;
+      for (unsigned n = 0; n < S2_PA_MASK_WORDS * S2_PA_MASK_WORD_BITS; n++)
+         if (s->pa_read[n / S2_PA_MASK_WORD_BITS] & BIT(n % S2_PA_MASK_WORD_BITS))
+            out->n_pa = n + 1;
+      for (unsigned k = 0; k < SGX_MAX_SETS; k++)
+         out->set_comps[k] = c->vary->set_comps[k];
+      out->point_size = c->vary->point_size;
+      out->n_out_regs = c->n_out_regs;
+      return s2_dump(s, out);
+   }
+
    out->n_pa = c->n_pa_inputs;
    out->n_iters = c->n_iters;
    for (unsigned k = 0; k < c->n_iters; k++) {
@@ -1542,7 +1748,13 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          .flat = it->flat,
       };
    }
-   if (c->opts->verbose) {
+   return s2_dump(s, out);
+}
+
+static int
+s2_dump(struct s2_ctx *s, const struct sgx_shader *out)
+{
+   if (s->c->opts->verbose) {
       for (unsigned k = 0; k < out->n_code; k++) {
          char text[160];
          sgx2_disasm_one(out->code[k], SGX2_ISA_CORE_SGX544, text, sizeof(text));
@@ -1561,16 +1773,13 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
 {
    struct s2_ctx s = {.c = c};
 
-   if (c->stage != MESA_SHADER_FRAGMENT) {
-      /* the vertex task's outputs and its emit to the TA are being brought
-       * up on the tablet (sgx544-a31.md "TA bring-up": no triangle is binned
-       * yet) */
-      sgx_fail(c, "USSE2: vertex programs are not in the backend until the "
-                  "vertex task's emit to the TA is known");
+   if (c->stage != MESA_SHADER_FRAGMENT && c->stage != MESA_SHADER_VERTEX) {
+      sgx_fail(c, "USSE2: only vertex and pixel programs");
       return -1;
    }
    nir_function_impl *impl = nir_shader_get_entrypoint(c->nir);
    s.vals = rzalloc_array(c, struct s2_val, impl->ssa_alloc + 1);
+   s.sa_of_k = rzalloc_array(c, uint16_t, SGX_MAX_CONST_K);
    util_dynarray_init(&s.vregs, c);
    list_inithead(&s.ins);
 

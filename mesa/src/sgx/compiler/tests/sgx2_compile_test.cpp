@@ -99,6 +99,25 @@ class sgx2_compile_test : public ::testing::Test {
       return s;
    }
 
+   void start_vertex()
+   {
+      ralloc_free(b.shader);
+      b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, sgx_nir_options(), "test");
+   }
+
+   /* n f32 records, uniform components k0.. in slots slot0.. */
+   void expect_consts(unsigned k0, unsigned slot0, unsigned n)
+   {
+      ASSERT_EQ(out.n_consts, n);
+      for (unsigned i = 0; i < n; i++) {
+         EXPECT_EQ(out.consts[i].k, k0 + i);
+         EXPECT_EQ(out.consts[i].slot, slot0 + i);
+         EXPECT_EQ(out.consts[i].shift, 0u);
+         EXPECT_EQ(out.consts[i].fmt, 1u); /* f32 */
+      }
+      EXPECT_EQ(out.sa_slots, slot0 + n);
+   }
+
    uint64_t word(uint32_t lo, uint32_t hi)
    {
       return (uint64_t)hi << 32 | lo;
@@ -308,27 +327,181 @@ TEST_F(sgx2_compile_test, if_else_branches)
    EXPECT_EQ(out.n_flow, 1u);
 }
 
-TEST_F(sgx2_compile_test, uniform_is_a_loud_stub)
+TEST_F(sgx2_compile_test, uniform_colour)
 {
    nir_variable *u = var(nir_var_uniform, glsl_vec4_type(), "u", -1);
    colour(nir_load_var(&b, u));
-   EXPECT_FALSE(compile());
-   ASSERT_NE(out.log, nullptr);
-   EXPECT_NE(strstr(out.log, "SA load"), nullptr) << out.log;
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "or r0, sa10, #0 [skipinv]\n"
+      "or r1, sa11, #0 [skipinv]\n"
+      "or r2, sa12, #0 [skipinv]\n"
+      "or r3, sa13, #0 [skipinv]\n"
+      "pck o0, r0.xyzw, r2\n"
+   ));
+   /* sgx544-a31.md "The constant SA base is relative": base 9, the first
+    * uniform component in slot 1 = sa10, one record per component */
+   EXPECT_EQ(out.sa_base, 9u);
+   expect_consts(0, 1, 4);
 }
 
-TEST_F(sgx2_compile_test, vertex_is_a_loud_stub)
+TEST_F(sgx2_compile_test, uniform_times_varying)
 {
-   ralloc_free(b.shader);
-   b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, sgx_nir_options(), "test");
-   nir_variable *in =
-      var(nir_var_shader_in, glsl_vec4_type(), "a_position", VERT_ATTRIB_GENERIC0);
+   nir_variable *u = var(nir_var_uniform, glsl_vec4_type(), "u", -1);
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   colour(nir_fmul(&b, nir_load_var(&b, u), nir_load_var(&b, x)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "or r0, sa10, #0 [skipinv]\n"
+      "or r1, sa11, #0 [skipinv]\n"
+      "fmul r2, pa0, r0\n"
+      "or r0, sa12, #0 [skipinv]\n"
+      "or r1, sa13, #0 [skipinv]\n"
+      "fmul r4, pa2, r0\n"
+      "pck o0, r2.xyzw, r4\n"
+   ));
+   expect_consts(0, 1, 4);
+}
+
+TEST_F(sgx2_compile_test, vertex_position)
+{
+   start_vertex();
+   nir_variable *in = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
    nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
                            VARYING_SLOT_POS);
    nir_store_var(&b, pos, nir_load_var(&b, in), 0xf);
-   EXPECT_FALSE(compile());
-   ASSERT_NE(out.log, nullptr);
-   EXPECT_NE(strstr(out.log, "vertex"), nullptr) << out.log;
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), std::string(
+      "or o0, pa0, #0 [skipinv]\n"
+      "or o1, pa1, #0 [skipinv]\n"
+      "or o2, pa2, #0 [skipinv]\n"
+      "or o3, pa3, #0 [skipinv]\n"
+   ));
+   /* usse2-isa.md "How the attributes arrive": a vec4 is mask 0xf, PA
+    * count 4 */
+   EXPECT_EQ(out.in_mask[0], 0xfu);
+   EXPECT_EQ(out.n_pa, 4u);
+   EXPECT_EQ(out.n_out_regs, 4u);
+   EXPECT_EQ(out.n_consts, 0u);
+}
+
+TEST_F(sgx2_compile_test, vertex_varying_and_vec2)
+{
+   start_vertex();
+   nir_variable *a = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+   nir_variable *t = var(nir_var_shader_in, glsl_vec_type(2), "t", VERT_ATTRIB_GENERIC1);
+   nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                           VARYING_SLOT_POS);
+   nir_variable *v = var(nir_var_shader_out, glsl_vec_type(2), "v", VARYING_SLOT_VAR0);
+   nir_store_var(&b, pos, nir_load_var(&b, a), 0xf);
+   nir_store_var(&b, v, nir_fadd_imm(&b, nir_load_var(&b, t), 1.0), 0x3);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), std::string(
+      "limm r0, #1065353216 [skipinv]\n"
+      "limm r1, #1065353216 [skipinv]\n"
+      "fadd r2, pa4, r0\n"
+      "or o0, pa0, #0 [skipinv]\n"
+      "or o1, pa1, #0 [skipinv]\n"
+      "or o2, pa2, #0 [skipinv]\n"
+      "or o3, pa3, #0 [skipinv]\n"
+      "or o4, r2, #0 [skipinv]\n"
+      "or o5, r3, #0 [skipinv]\n"
+   ));
+   /* the second attribute in slot 1 (pa4); the count is the last live
+    * register plus one */
+   EXPECT_EQ(out.in_mask[0], 0x3fu);
+   EXPECT_EQ(out.n_pa, 6u);
+   EXPECT_EQ(out.set_comps[0], 2u);
+   EXPECT_EQ(out.n_out_regs, 6u);
+}
+
+TEST_F(sgx2_compile_test, vertex_mvp)
+{
+   start_vertex();
+   nir_variable *a = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+   nir_variable *m = var(nir_var_uniform, glsl_matrix_type(GLSL_TYPE_FLOAT, 4, 4), "u_mvp", -1);
+   nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                           VARYING_SLOT_POS);
+   nir_def *va = nir_load_var(&b, a);
+   nir_deref_instr *md = nir_build_deref_var(&b, m);
+   nir_def *r = nir_fmul(&b, nir_load_deref(&b, nir_build_deref_array_imm(&b, md, 0)),
+                         nir_channel(&b, va, 0));
+   for (unsigned c = 1; c < 4; c++)
+      r = nir_ffma(&b, nir_load_deref(&b, nir_build_deref_array_imm(&b, md, c)),
+                   nir_channel(&b, va, c), r);
+   nir_store_var(&b, pos, r, 0xf);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), std::string(
+      "or r0, sa10, #0 [skipinv]\n"
+      "or r1, sa11, #0 [skipinv]\n"
+      "fmul r2, r0, pa0.x\n"
+      "or r0, sa12, #0 [skipinv]\n"
+      "or r1, sa13, #0 [skipinv]\n"
+      "fmul r4, r0, pa0.x\n"
+      "or r0, sa14, #0 [skipinv]\n"
+      "or r1, sa15, #0 [skipinv]\n"
+      "or r6, pa1, #0 [skipinv]\n"
+      "or r7, pa1, #0 [skipinv]\n"
+      "fma r8, r0, r6, r2\n"
+      "or r0, sa16, #0 [skipinv]\n"
+      "or r1, sa17, #0 [skipinv]\n"
+      "or r6, pa1, #0 [skipinv]\n"
+      "or r7, pa1, #0 [skipinv]\n"
+      "fma r10, r0, r6, r4\n"
+      "or r0, sa18, #0 [skipinv]\n"
+      "or r1, sa19, #0 [skipinv]\n"
+      "fma r2, r0, pa2.x, r8\n"
+      "or r0, sa20, #0 [skipinv]\n"
+      "or r1, sa21, #0 [skipinv]\n"
+      "fma r4, r0, pa2.x, r10\n"
+      "or r0, sa22, #0 [skipinv]\n"
+      "or r1, sa23, #0 [skipinv]\n"
+      "or r6, pa3, #0 [skipinv]\n"
+      "or r7, pa3, #0 [skipinv]\n"
+      "fma r8, r0, r6, r2\n"
+      "or r0, sa24, #0 [skipinv]\n"
+      "or r1, sa25, #0 [skipinv]\n"
+      "or r6, pa3, #0 [skipinv]\n"
+      "or r7, pa3, #0 [skipinv]\n"
+      "fma r10, r0, r6, r4\n"
+      "or o0, r8, #0 [skipinv]\n"
+      "or o1, r9, #0 [skipinv]\n"
+      "or o2, r10, #0 [skipinv]\n"
+      "or o3, r11, #0 [skipinv]\n"
+   ));
+   /* usse2-isa.md "What the USP says": the matrix's 16 components in
+    * sa10-sa25 over a base of 10, one record each */
+   EXPECT_EQ(out.sa_base, 10u);
+   expect_consts(0, 0, 16);
+   EXPECT_EQ(out.in_mask[0], 0xfu);
+}
+
+TEST_F(sgx2_compile_test, vertex_point_size)
+{
+   start_vertex();
+   nir_variable *a = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+   nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                           VARYING_SLOT_POS);
+   nir_variable *ps = var(nir_var_shader_out, glsl_float_type(), "gl_PointSize",
+                          VARYING_SLOT_PSIZ);
+   nir_def *va = nir_load_var(&b, a);
+   nir_store_var(&b, pos, va, 0xf);
+   nir_store_var(&b, ps, nir_channel(&b, va, 2), 0x1);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), std::string(
+      "or o0, pa0, #0 [skipinv]\n"
+      "or o1, pa1, #0 [skipinv]\n"
+      "or o2, pa2, #0 [skipinv]\n"
+      "or o3, pa3, #0 [skipinv]\n"
+      "or r0, pa2, #0 [skipinv]\n"
+      "limm r2, #1140817920 [skipinv]\n"
+      "fmin r4, r0, r2\n"
+      "or o6, r4, #0 [skipinv]\n"
+   ));
+   /* usse2-isa.md "Where the outputs go": with no varying the point size
+    * is o6 (set 0 reserved, o4-o5) */
+   EXPECT_TRUE(out.point_size);
+   EXPECT_EQ(out.n_out_regs, 7u);
 }
 
 } /* namespace */

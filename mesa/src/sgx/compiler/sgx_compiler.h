@@ -367,7 +367,9 @@ struct sgx_shader {
    uint8_t mem_base_slot[SGX_MAX_MEM_BASES];
    /* fragment: reads sa[front_sa], so it must be loaded */
    bool uses_front_face;
-   uint64_t *code; /* main program, flat (branch targets resolved) */
+   /* main program, flat (branch targets resolved). A USSE2 vertex program
+    * is its body alone: phas.i and the vertex emit are the driver's */
+   uint64_t *code;
    unsigned n_code;
    unsigned n_samples;
    struct sgx_sample_info samples[SGX_MAX_SAMPLES];

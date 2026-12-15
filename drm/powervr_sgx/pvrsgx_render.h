@@ -74,6 +74,8 @@ struct pvrsgx_render_ctx {
  * them, so a caller that knows the size it wants subtracts this (pvrsgx_ta.c).
  */
 #define PB_EXTRA_PAGES		0x22
+/* A free-list link to no page: the first page's prev, the last page's next */
+#define PB_FREELIST_END_VAL	0xffffu
 
 /* The PB a context gets without asking: the default, or the core's largest. */
 #define pvrsgx_pb_default_pages(sdev) \
@@ -85,6 +87,8 @@ void pvrsgx_pb_unmap(struct pvrsgx_vm *vm);
 struct pvrsgx_pb *pvrsgx_pb_get(struct pvrsgx_device *sdev, u32 req_pages);
 /* The PB and its free list into the VM, at their device addresses; once per VM. */
 int pvrsgx_pb_map(struct pvrsgx_vm *vm, struct pvrsgx_pb *pb);
+/* The PB's free list in memory as new (pages first to last, linked in order) */
+void pvrsgx_pb_freelist_reset(struct pvrsgx_pb *pb);
 
 /* A render target's tiling numbers. */
 struct pvrsgx_rt_numbers {

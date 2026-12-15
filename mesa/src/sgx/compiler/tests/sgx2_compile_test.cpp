@@ -128,6 +128,18 @@ class sgx2_compile_test : public ::testing::Test {
    bool compiled = false;
 };
 
+/*
+ * The colour pack to o0 in the target's BGRA8888 byte order, lanes (z, y,
+ * x, w). Its high word and the pa form are sgx544-a31.md "Sixteenth round"'s
+ * pack, a01d0082 40800c3d, which stored the right colour from pa0-pa3. The r
+ * form clears the two source bank bits (l29, l31) as usse2-isa.md "0x08:
+ * conversions and the colour pack"'s run on hardware did: 001d8002 40800c3d
+ * in lane order (x, y, z, w), o0 = 0x004080ff from r0-r3.
+ */
+constexpr uint32_t PCK_O0_HI = 0x40800c3d;
+constexpr uint32_t PCK_PA0_PA2_BGRA_LO = 0xa01d0082;
+constexpr uint32_t PCK_R0_R2_BGRA_LO = 0x001d0082;
+
 /* the program's first and last words, the same in every test */
 const char *const START = "fa440700\n";
 const char *const END = "nop [end]\n";
@@ -147,11 +159,9 @@ TEST_F(sgx2_compile_test, constant_colour)
       "limm r1, #1056964608 [skipinv]\n"
       "limm r2, #1048576000 [skipinv]\n"
       "limm r3, #1065353216 [skipinv]\n"
-      "pck o0, r0.xyzw, r2\n"
+      "pck o0, r0.zyxw, r2\n"
    ));
-   /* usse2-isa.md "0x08: conversions and the colour pack": pck o0,
-    * r0.xyzw, r2 = 001d8002 40800c3d ran, o0 = 0x004080ff */
-   EXPECT_EQ(out.code[out.n_code - 2], word(0x001d8002, 0x40800c3d));
+   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
    EXPECT_EQ(out.n_temps, 4u);
 }
 
@@ -161,8 +171,9 @@ TEST_F(sgx2_compile_test, varying_passthrough)
    colour(nir_load_var(&b, v));
    ASSERT_TRUE(compile()) << out.log;
    EXPECT_EQ(text(), program(
-      "pck o0, pa0.xyzw, pa2\n"
+      "pck o0, pa0.zyxw, pa2\n"
    ));
+   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_PA0_PA2_BGRA_LO, PCK_O0_HI));
    EXPECT_EQ(out.n_temps, 0u);
    EXPECT_EQ(out.n_pa, 4u);
    EXPECT_EQ(out.n_iters, 1u);
@@ -179,11 +190,9 @@ TEST_F(sgx2_compile_test, mad)
    EXPECT_EQ(text(), program(
       "fma r0, pa0, pa4, pa8\n"
       "fma r2, pa2, pa6, pa10\n"
-      "pck o0, r0.xyzw, r2\n"
+      "pck o0, r0.zyxw, r2\n"
    ));
-   /* usse2-isa.md "0x08: conversions and the colour pack": pck o0,
-    * r0.xyzw, r2 = 001d8002 40800c3d ran, o0 = 0x004080ff */
-   EXPECT_EQ(out.code[out.n_code - 2], word(0x001d8002, 0x40800c3d));
+   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
 }
 
 TEST_F(sgx2_compile_test, dot)
@@ -200,7 +209,7 @@ TEST_F(sgx2_compile_test, dot)
       "or r3, r0, #0 [skipinv]\n"
       "or r4, r0, #0 [skipinv]\n"
       "or r5, r0, #0 [skipinv]\n"
-      "pck o0, r2.xyzw, r4\n"
+      "pck o0, r2.zyxw, r4\n"
    ));
 }
 
@@ -214,11 +223,9 @@ TEST_F(sgx2_compile_test, rcp)
       "frcp r0.y, pa0.y\n"
       "frcp r2.x, pa2.x\n"
       "frcp r2.y, pa2.y\n"
-      "pck o0, r0.xyzw, r2\n"
+      "pck o0, r0.zyxw, r2\n"
    ));
-   /* usse2-isa.md "0x08: conversions and the colour pack": pck o0,
-    * r0.xyzw, r2 = 001d8002 40800c3d ran, o0 = 0x004080ff */
-   EXPECT_EQ(out.code[out.n_code - 2], word(0x001d8002, 0x40800c3d));
+   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
 }
 
 TEST_F(sgx2_compile_test, floor_fract)
@@ -236,7 +243,7 @@ TEST_F(sgx2_compile_test, floor_fract)
       "ffrc r8, pa2, pa2 [h2=0 h9_11=7]\n"
       "fadd r10, r2, r6\n"
       "fadd r12, r4, r8\n"
-      "pck o0, r10.xyzw, r12\n"
+      "pck o0, r10.zyxw, r12\n"
    ));
    EXPECT_EQ(out.n_temps, 14u);
 }
@@ -265,11 +272,9 @@ TEST_F(sgx2_compile_test, compare_value)
       "or r6, pa7, #0 [skipinv]\n"
       "testmask.fsub.lt.dword r8, r4, r6 [skipinv nosched h12_15=8]\n"
       "or r3, r8, #0 [skipinv]\n"
-      "pck o0, r0.xyzw, r2\n"
+      "pck o0, r0.zyxw, r2\n"
    ));
-   /* usse2-isa.md "0x08: conversions and the colour pack": pck o0,
-    * r0.xyzw, r2 = 001d8002 40800c3d ran, o0 = 0x004080ff */
-   EXPECT_EQ(out.code[out.n_code - 2], word(0x001d8002, 0x40800c3d));
+   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
 }
 
 /* a short if becomes a select (nir_opt_peephole_select), and the select's
@@ -323,7 +328,7 @@ TEST_F(sgx2_compile_test, if_else_branches)
    /* the branch lands on the pack, past the then-side's last write */
    const unsigned br_at = 7, br_target = 426;
    EXPECT_EQ(out.n_code, br_at + br_target + 2);
-   EXPECT_EQ(out.code[br_at + br_target], word(0x001d8002, 0x40800c3d));
+   EXPECT_EQ(out.code[br_at + br_target], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
    EXPECT_EQ(out.n_flow, 1u);
 }
 
@@ -337,7 +342,7 @@ TEST_F(sgx2_compile_test, uniform_colour)
       "or r1, sa11, #0 [skipinv]\n"
       "or r2, sa12, #0 [skipinv]\n"
       "or r3, sa13, #0 [skipinv]\n"
-      "pck o0, r0.xyzw, r2\n"
+      "pck o0, r0.zyxw, r2\n"
    ));
    /* sgx544-a31.md "The constant SA base is relative": base 9, the first
     * uniform component in slot 1 = sa10, one record per component */
@@ -358,7 +363,7 @@ TEST_F(sgx2_compile_test, uniform_times_varying)
       "or r0, sa12, #0 [skipinv]\n"
       "or r1, sa13, #0 [skipinv]\n"
       "fmul r4, pa2, r0\n"
-      "pck o0, r2.xyzw, r4\n"
+      "pck o0, r2.zyxw, r4\n"
    ));
    expect_consts(0, 1, 4);
 }

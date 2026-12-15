@@ -91,6 +91,14 @@
 
 /* the one output a pixel program writes: o0 (sgx544-mesa-plan.md 2.7) */
 #define S2_COLOUR_O_REG 0
+/*
+ * The byte o0's colour component k is packed into: the target is BGRA8888
+ * (B in byte 0, the word 0xAARRGGBB), stored as o0 holds it with the
+ * end-of-tile channel order 0, so the pack's lanes read (z, y, x, w):
+ * sgx544-a31.md "Sixteenth round", whose pack a01d0082 40800c3d stored the
+ * right colour. Lane k packs into byte k (usse2-isa.md "0x08").
+ */
+static const uint8_t s2_colour_byte[4] = {2, 1, 0, 3};
 
 /*
  * Uniform components, one SA register each, from sa10 in both stages: the
@@ -1421,8 +1429,12 @@ s2_emit_cf_list(struct s2_ctx *s, struct exec_list *list)
  * The colour: pck o0, packing four floats to 8-bit unorm, lane k into byte k.
  * Its x,y come from one pair and z,w from another, each output lane picking
  * one of those four by its select (the page, "0x08: conversions and the
- * colour pack"). The pack to o0 ran on the hardware (001d8002 40800c3d) and
- * o0 reaches the PBE (sgx544-mesa-plan.md 2.7); the stock compiler packs into
+ * colour pack"); lane s2_colour_byte[k] takes component k, so the word is
+ * the target's BGRA8888. The pack to o0 ran on the hardware (001d8002
+ * 40800c3d) and o0 reaches the PBE (sgx544-mesa-plan.md 2.7). In the lane
+ * order (x, y, z, w) red packs to 0xff0000ff, the clear's word for blue,
+ * which fits sgx_tri544's red triangle showing in the blue clear's colour
+ * (sgx544-a31.md "Twenty-first round"). The stock compiler packs into
  * pa instead, and what carries it from there to the PBE is not known. A
  * swizzle naming one lane four times takes another path in the compiler's
  * words (h16) that is not understood, so such a colour is copied first.
@@ -1475,8 +1487,12 @@ s2_emit_colour(struct s2_ctx *s)
    if (np == 1)
       pairs[1] = pairs[0];
    struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_PCK);
-   i->in.wmask = s->colour_mask;
-   memcpy(i->in.sel, sel, sizeof(sel));
+   i->in.wmask = 0;
+   for (unsigned k = 0; k < S2_VEC4; k++) {
+      i->in.sel[s2_colour_byte[k]] = sel[k];
+      if (s->colour_mask & BIT(k))
+         i->in.wmask |= BIT(s2_colour_byte[k]);
+   }
    i->dst = s2_ref(S2_O, S2_COLOUR_O_REG);
    i->src[1] = pairs[0];
    i->src[2] = pairs[1];

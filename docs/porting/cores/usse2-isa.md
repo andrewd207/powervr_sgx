@@ -295,6 +295,34 @@ swizzle on src1 (h1), `0201ffff fa140000` `smlsi #2, #1, #-1, #-1 [nosched]` (h1
 the increments set the way they run; the open microkernel already does this on the
 SGX545.
 
+### Register numbering by class: pairs or single (C 2026-12-14)
+
+Some register fields count **pairs**, where field n is r(2n); others count single registers,
+where field n is rN. The compiler's own words are consistent under either reading, so only
+the hardware tells them apart. Each probe loads r1 and r2 with different values and uses
+field 1 (`lab/pairs/probe/`, README.txt there). All gave one value on 4096/4096 pixels, with
+no faults.
+
+| Class | Source fields | Destination field |
+|---|---|---|
+| fma (0x00) | pairs | pairs ("fma on hardware") |
+| test (0x09), bank r | pairs; it compares **lane 0 only** | (writes a predicate) |
+| test (0x09), bank o | **single**: field 1 is o1 | |
+| testmask (0x0f) | pairs: field 1 read r2 | pairs: field 1 wrote r2 |
+| ima16 (0x14), imae (0x15), ima32 (0x1a) | single | single |
+| pack (0x08, `001d8002 40800c3d` form) | pairs | **single**: field 1 wrote r1 |
+| or (0x0a), limm (0x1f) | single (every probe's readback) | single |
+| smp (0x1c), ldr | pairs (compiler and earlier runs, not this sweep) | pairs (ldr) |
+
+- **test's lane:** `t_laneA` (lane 0 false, lane 1 true) gave false, and `t_laneB` (lane 0
+  true, lane 1 false) gave true. So the predicate comes from lane 0, r(2n), alone.
+- **testmask's true value is 1.0** (0x3f800000) with this word (h4-5 = 2), not an all-ones
+  mask.
+- **The bank decides, not only the class:** test reads o1 for field 1 in bank o but r2 in
+  bank r. How pa, sa and the other banks number under each class is open, and so is whether
+  fma's o destination counts pairs.
+- **Integer ops count single registers in all three classes**, as the SGX545 does.
+
 ### Control flow from the compiler (C 2026-12-14)
 
 The class table above says the test classes (0x09, 0x0f) and the special class's branch

@@ -281,7 +281,7 @@ static const struct sgx544_code_heap t_vcode = {
  * batch 8, vertices per task 8, vfmt=1's info word), the empty update, the
  * three state updates (index 2-4), the terminate, the two ends. Words 0, 3,
  * 6, 8, 10, 12, 14 and 16 are addresses. */
-static const uint32_t gold_ta_stream[SGX544_TA_STREAM_WORDS] = {
+static const uint32_t gold_ta_stream[SGX544_TA_STREAM_WORDS(1)] = {
    0x00000000, 0x0a022203, 0x81c00003, 0x00000000, 0x70000000, 0x003fffff,
    0x00000000, 0x05800202, 0x00000000, 0x0800e100, 0x00000000, 0x1a024201,
    0x00000000, 0x1a026201, 0x00000000, 0x1a028201, 0x00000000, 0x1a022201,
@@ -742,7 +742,7 @@ test_ta(void)
       uint32_t blk[SGX544_TA_BLOCK_WORDS];
 
       memcpy(blk, w, sizeof(blk));
-      n = sgx544_ta_state_task(blk, w);
+      n = sgx544_ta_state_task(blk, SGX544_TA_BLOCK_WORDS, w);
       compare("TA state task", w, n, gold_ta_state_task, ARRAY_LEN(gold_ta_state_task),
               skip_ta_state_task);
       blit_limm_o(3, blk[3], limm);
@@ -786,7 +786,7 @@ test_ta(void)
          .use_eot = T_USE_EOT, .use_eor = T_USE_EOR, .target = T_TARGET,
          .pds_ta_terminate = T_TA_P, .pds_ta_update = T_TA_P + 0x40,
          .pds_ta_empty = T_TA_P + 0x80, .use_ta_terminate = T_TA_USE,
-         .use_ta_empty = T_TA_USE + 0x200,
+         .use_ta_empty = T_TA_USE + 0x200, .stream = T_TA_STREAM,
       },
       .n_draws = 1,
    };
@@ -802,18 +802,18 @@ test_ta(void)
       .use_state = T_TA_USE + 0x600,
       .pds_state = T_TA_SP,
       .pds_vertex = T_TA_VP,
-      .stream = T_TA_STREAM,
+      .block_words = SGX544_TA_BLOCK_WORDS,
    };
    check("TA stage", sgx544_frame_ta(&f), 0);
-   compare("TA stream", d->vdm, SGX544_TA_STREAM_WORDS, gold_ta_stream,
+   compare("TA stream", f.vdm, f.n_vdm, gold_ta_stream,
            ARRAY_LEN(gold_ta_stream), skip_ta_stream);
-   check("TA stream word 0 (4 << 28 | sp >> 4)", d->vdm[0], 4u << 28 | T_TA_SP >> 4);
-   check("TA stream word 3 (the index list)", d->vdm[3], T_TA_IB);
-   check("TA stream word 6 (7 << 28 | vp >> 4)", d->vdm[6], 7u << 28 | T_TA_VP >> 4);
-   check("TA stream word 8 (the empty update)", d->vdm[8], 4u << 28 | (T_TA_P + 0x80) >> 4);
+   check("TA stream word 0 (4 << 28 | sp >> 4)", f.vdm[0], 4u << 28 | T_TA_SP >> 4);
+   check("TA stream word 3 (the index list)", f.vdm[3], T_TA_IB);
+   check("TA stream word 6 (7 << 28 | vp >> 4)", f.vdm[6], 7u << 28 | T_TA_VP >> 4);
+   check("TA stream word 8 (the empty update)", f.vdm[8], 4u << 28 | (T_TA_P + 0x80) >> 4);
    for (unsigned i = 0; i < 3; i++)
-      check("TA stream state update", d->vdm[10 + 2 * i], 4u << 28 | (T_TA_P + 0x40) >> 4);
-   check("TA stream word 16 (the terminate)", d->vdm[16], 6u << 28 | T_TA_P >> 4);
+      check("TA stream state update", f.vdm[10 + 2 * i], 4u << 28 | (T_TA_P + 0x40) >> 4);
+   check("TA stream word 16 (the terminate)", f.vdm[16], 6u << 28 | T_TA_P >> 4);
 
    compare("TA terminate program", f.ta_terminate, SGX544_TA_WK_PDS_WORDS, gold_ta_terminate,
            ARRAY_LEN(gold_ta_terminate), skip_word8);
@@ -851,7 +851,7 @@ test_ta(void)
     * 0x05800202), then with 8 temporaries (IN = 12) */
    d->vs_temps = 8;
    check("TA stage, 8 vertex temps", sgx544_frame_ta(&f), 0);
-   check("TA stream word 7, 4 attributes + 8 temps (IN = 12)", d->vdm[7], 0x05800602);
+   check("TA stream word 7, 4 attributes + 8 temps (IN = 12)", f.vdm[7], 0x05800602);
    d->vs_temps = SGX544_VDM_DRAW_WINDOW_REGS_MAX - 4;
    check("TA stage, window at the limit", sgx544_frame_ta(&f), 0);
    d->vs_temps = SGX544_VDM_DRAW_WINDOW_REGS_MAX - 4 + 1;
@@ -860,30 +860,82 @@ test_ta(void)
    /* temporaries count in fours: 10 take 12 (IN = 16) */
    d->vs_temps = 10;
    check("TA stage, 10 vertex temps", sgx544_frame_ta(&f), 0);
-   check("TA stream word 7, 4 attributes + 10 temps (IN = 16)", d->vdm[7], 0x05800802);
+   check("TA stream word 7, 4 attributes + 10 temps (IN = 16)", f.vdm[7], 0x05800802);
    d->vs_temps = 0;
    /* the outputs as sets (round 34): the output field 2 x the dwords in fours
     * + 1, vertices per task 128 / the dwords in fours, at most 16 */
    d->vs_out = SGX544_TA_VERTEX_OUT_REGS;
    check("TA stage, 8 output dwords", sgx544_frame_ta(&f), 0);
-   check("TA stream word 7, 8 output dwords (OUT = 5)", d->vdm[7], 0x05800202);
-   check("TA stream word 6, 8 output dwords (16 a task)", d->vdm[6], 0xfu << 28 | T_TA_VP >> 4);
+   check("TA stream word 7, 8 output dwords (OUT = 5)", f.vdm[7], 0x05800202);
+   check("TA stream word 6, 8 output dwords (16 a task)", f.vdm[6], 0xfu << 28 | T_TA_VP >> 4);
    d->vs_out = 4;
    check("TA stage, 4 output dwords", sgx544_frame_ta(&f), 0);
-   check("TA stream word 7, 4 output dwords (OUT = 3)", d->vdm[7], 0x03800202);
+   check("TA stream word 7, 4 output dwords (OUT = 3)", f.vdm[7], 0x03800202);
    d->vs_out = 10;
    check("TA stage, 10 output dwords", sgx544_frame_ta(&f), 0);
-   check("TA stream word 7, 10 output dwords (OUT = 7)", d->vdm[7], 0x07800202);
-   check("TA stream word 6, 10 output dwords (10 a task)", d->vdm[6], 9u << 28 | T_TA_VP >> 4);
+   check("TA stream word 7, 10 output dwords (OUT = 7)", f.vdm[7], 0x07800202);
+   check("TA stream word 6, 10 output dwords (10 a task)", f.vdm[6], 9u << 28 | T_TA_VP >> 4);
    d->vs_out = 12;
    check("TA stage, 12 output dwords", sgx544_frame_ta(&f), 0);
-   check("TA stream word 7, 12 output dwords (OUT = 7)", d->vdm[7], 0x07800202);
-   check("TA stream word 6, 12 output dwords (10 a task)", d->vdm[6], 9u << 28 | T_TA_VP >> 4);
+   check("TA stream word 7, 12 output dwords (OUT = 7)", f.vdm[7], 0x07800202);
+   check("TA stream word 6, 12 output dwords (10 a task)", f.vdm[6], 9u << 28 | T_TA_VP >> 4);
    d->vs_out = 0;
 
 
+   /* many draws in one stream (round 34): per draw the state update and the
+    * draw, the first with the whole block (size 3), a later one with the
+    * same state the short block (size 1), then one terminate frame; the
+    * draw kick the stream's start, the closing kick its terminate frame */
+   {
+      const unsigned head = SGX544_TA_DRAW_HEAD_WORDS;
+
+      f.n_draws = 3;
+      for (unsigned i = 1; i < f.n_draws; i++) {
+         f.draws[i] = f.draws[0];
+         f.draws[i].pds_state = T_TA_SP + 0x80 * i;
+         f.draws[i].pds_vertex = T_TA_VP + 0x100 * i;
+      }
+      f.draws[1].block_words = SGX544_TA_SHORT_BLOCK_WORDS;
+      check("TA stage, 3 draws", sgx544_frame_ta(&f), 0);
+      check("3 draws: stream words", f.n_vdm, 3 * head + SGX544_TA_TERM_FRAME_WORDS + 1);
+      for (unsigned i = 0; i < f.n_draws; i++) {
+         check("3 draws: state entry", f.vdm[head * i], 4u << 28 | (T_TA_SP + 0x80 * i) >> 4);
+         check("3 draws: state entry info", f.vdm[head * i + 1], i == 1 ? 0x0a022201 : 0x0a022203);
+         check("3 draws: draw", f.vdm[head * i + 2], 0x81c00003);
+         check("3 draws: vertex program", f.vdm[head * i + 6] & 0x0fffffffu,
+               (T_TA_VP + 0x100 * i) >> 4);
+      }
+      compare("3 draws: the terminate frame", f.vdm + 3 * head, SGX544_TA_TERM_FRAME_WORDS + 1,
+              gold_ta_stream + head, SGX544_TA_TERM_FRAME_WORDS + 1,
+              (const uint64_t[1]){skip_ta_stream[0] >> SGX544_TA_DRAW_HEAD_WORDS});
+      check("3 draws: kicks", f.n_kicks, 2);
+      check("3 draws: draw kick", f.kicks[0], T_TA_STREAM);
+      check("3 draws: closing kick", f.kicks[1], T_TA_STREAM + 3 * head * 4);
+      f.draws[0].block_words = SGX544_TA_SHORT_BLOCK_WORDS;
+      check("TA stage: a first short block refused", sgx544_frame_ta(&f) < 0, 1);
+      f.draws[0].block_words = SGX544_TA_BLOCK_WORDS;
+      f.n_draws = 1;
+   }
+   /* the short block: the PDS group alone, header 0x0040; the same state
+    * whatever the PDS words */
+   {
+      uint32_t a[SGX544_TA_BLOCK_WORDS], b[SGX544_TA_BLOCK_WORDS];
+      uint32_t s[SGX544_TA_SHORT_BLOCK_WORDS];
+      const uint32_t want[SGX544_TA_SHORT_BLOCK_WORDS] = {0x40, 0x11, 0x0801e000, 0x13};
+
+      sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0x11, 0x0801e000, 0x13}, 2, 2, a);
+      sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0x21, 0x1001e000, 0x23}, 2, 2, b);
+      sgx544_ta_short_block(a, s);
+      compare("short block", s, SGX544_TA_SHORT_BLOCK_WORDS, want, ARRAY_LEN(want), NULL);
+      check("same state, other programs", sgx544_ta_block_same_state(a, b), 1);
+      b[SGX544_TA_BLOCK_ISPA_WORD] ^= 1;
+      check("other ISP state", sgx544_ta_block_same_state(a, b), 0);
+      n = sgx544_ta_state_task(s, SGX544_TA_SHORT_BLOCK_WORDS, w);
+      check("short block's state task: words", n, 2 * (1 + SGX544_TA_SHORT_BLOCK_WORDS + 1));
+   }
+
    f.n_draws = SGX544_TA_DRAWS_MAX + 1;
-   check("TA stage: 4 draws refused", sgx544_frame_ta(&f) < 0, 1);
+   check("TA stage: past the draws refused", sgx544_frame_ta(&f) < 0, 1);
 }
 
 /* ---- target sizes: 64, 128 (one macrotile), 256 (four) ---- */
@@ -924,7 +976,7 @@ test_sizes(void)
             .use_eot = T_USE_EOT, .use_eor = T_USE_EOR, .target = T_TARGET,
             .pds_ta_terminate = T_TA_P, .pds_ta_update = T_TA_P + 0x40,
             .pds_ta_empty = T_TA_P + 0x80, .use_ta_terminate = T_TA_USE,
-            .use_ta_empty = T_TA_USE + 0x200,
+            .use_ta_empty = T_TA_USE + 0x200, .stream = T_TA_STREAM,
          },
          .n_draws = 1,
       };
@@ -932,7 +984,7 @@ test_sizes(void)
          .streams = {{.va = T_TA_VB, .stride = 16, .dwords = 4, .reg = 0}},
          .n_streams = 1, .idx_va = T_TA_IB, .n_idx = 3,
          .use_vertex = T_TA_USE + 0x400, .use_state = T_TA_USE + 0x600,
-         .pds_state = T_TA_SP, .pds_vertex = T_TA_VP, .stream = T_TA_STREAM,
+         .pds_state = T_TA_SP, .pds_vertex = T_TA_VP, .block_words = SGX544_TA_BLOCK_WORDS,
       };
 
 #define AT(fmt) (snprintf(what, sizeof(what), "%u: " fmt, t->px), what)

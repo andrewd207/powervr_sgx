@@ -453,16 +453,35 @@ sgx544_ta_sets(const uint8_t *comps, unsigned n, uint32_t *tsp)
 #define USSE2_STATE_EMIT  "emit.t1 o0, #0, #0 [end f3_20]"
 #define USSE2_VERTEX_EMIT "emit.t1 r0, #0, #0 [end f12 f3_20]"
 
+void
+sgx544_ta_short_block(const uint32_t block[SGX544_TA_BLOCK_WORDS],
+                      uint32_t out[SGX544_TA_SHORT_BLOCK_WORDS])
+{
+   out[SGX544_TA_BLOCK_HDR_WORD] = SGX544_TA_BLOCK_HDR_PDS_FLAG;
+   memcpy(out + 1, block + SGX544_TA_BLOCK_PDS_WORD, SGX544_OBJ_PDS_WORDS * sizeof(*out));
+}
+
+bool
+sgx544_ta_block_same_state(const uint32_t a[SGX544_TA_BLOCK_WORDS],
+                           const uint32_t b[SGX544_TA_BLOCK_WORDS])
+{
+   for (unsigned i = 0; i < SGX544_TA_BLOCK_WORDS; i++)
+      if (a[i] != b[i] &&
+          (i < SGX544_TA_BLOCK_PDS_WORD || i >= SGX544_TA_BLOCK_PDS_WORD + SGX544_OBJ_PDS_WORDS))
+         return false;
+   return true;
+}
+
 unsigned
-sgx544_ta_state_task(const uint32_t block[SGX544_TA_BLOCK_WORDS],
+sgx544_ta_state_task(const uint32_t *block, unsigned words,
                      uint32_t out[SGX544_TA_STATE_TASK_WORDS])
 {
    unsigned n = 0;
 
-   if (!usse2(out, USSE2_TASK_START))
+   if (words > SGX544_TA_BLOCK_WORDS || !usse2(out, USSE2_TASK_START))
       return 0;
    n += 2;
-   for (unsigned i = 0; i < SGX544_TA_BLOCK_WORDS; i++, n += 2)
+   for (unsigned i = 0; i < words; i++, n += 2)
       if (!usse2(out + n, "limm o%u, #%u", i, block[i]))
          return 0;
    if (!usse2(out + n, USSE2_STATE_EMIT))
@@ -855,11 +874,18 @@ sgx544_frame_ta(struct sgx544_frame *f)
    sgx544_ta_wk_pds(SGX544_TA_UPDATE_RAW_PA0, 0, term_w0, f->ta_update);
    sgx544_ta_doutu_pds(sgx544_vtx_doutu_w0(&f->vcode, f->va.use_ta_empty, 0), f->ta_empty);
 
+   /* one stream: per draw its state update and the draw, then the
+    * terminate frame, which the closing kick runs alone (round 34) */
+   f->n_vdm = 0;
    for (unsigned i = 0; i < f->n_draws; i++) {
       struct sgx544_ta_draw *d = &f->draws[i];
-      unsigned rows, in = 0, n = 0;
+      unsigned rows, in = 0;
 
       if (!d->n_idx || d->n_idx > SGX544_VDM_DRAW_W0_COUNT_MASK)
+         return -EINVAL;
+      /* the first draw sends the whole block */
+      if (!d->block_words || d->block_words > SGX544_TA_BLOCK_WORDS ||
+          (!i && d->block_words != SGX544_TA_BLOCK_WORDS))
          return -EINVAL;
       sgx544_ta_doutu_pds(sgx544_vtx_doutu_w0(&f->vcode, d->use_state, 0), d->state_pds);
       d->n_vertex_pds =
@@ -889,22 +915,20 @@ sgx544_frame_ta(struct sgx544_frame *f)
       sgx544_vdm_state(SGX544_VDM_TYPE_VAL_STATE, d->pds_state,
                        SGX544_PDS_ROW_WORDS * SGX544_TA_DOUTU_PDS_DATA_ROWS,
                        SGX544_VDM_STATE_RAW_TA_BLOCK, SGX544_VDM_STATE_INDEX_VAL_BLOCK,
-                       (SGX544_TA_BLOCK_WORDS + SGX544_VDM_STATE_SIZE_UNIT_DWORDS - 1) /
-                          SGX544_VDM_STATE_SIZE_UNIT_DWORDS,
-                       d->vdm + n);
-      n += SGX544_VDM_ENTRY_WORDS;
-      sgx544_vdm_draw(d->n_idx, d->idx_va, d->pds_vertex, rows, in, d->vs_out, d->vdm + n);
-      n += SGX544_VDM_DRAW_WORDS;
-      /* then the terminate frame, which the closing kick runs alone */
-      sgx544_ta_terminate_frame(f->va.pds_ta_empty, f->va.pds_ta_update,
-                                f->va.pds_ta_terminate, d->vdm + n);
-      n += SGX544_TA_TERM_FRAME_WORDS;
-      d->vdm[n++] = SGX544_VDM_RAW_END;
-      assert(n == SGX544_TA_STREAM_WORDS);
-      f->kicks[f->n_kicks++] = d->stream;
+                       DIV_ROUND_UP(d->block_words, SGX544_VDM_STATE_SIZE_UNIT_DWORDS),
+                       f->vdm + f->n_vdm);
+      f->n_vdm += SGX544_VDM_ENTRY_WORDS;
+      sgx544_vdm_draw(d->n_idx, d->idx_va, d->pds_vertex, rows, in, d->vs_out,
+                      f->vdm + f->n_vdm);
+      f->n_vdm += SGX544_VDM_DRAW_WORDS;
    }
-   f->kicks[f->n_kicks++] =
-      f->draws[f->n_draws - 1].stream + SGX544_TA_DRAW_HEAD_WORDS * sizeof(uint32_t);
+   f->kicks[f->n_kicks++] = f->va.stream;
+   f->kicks[f->n_kicks++] = f->va.stream + f->n_vdm * sizeof(uint32_t);
+   sgx544_ta_terminate_frame(f->va.pds_ta_empty, f->va.pds_ta_update, f->va.pds_ta_terminate,
+                             f->vdm + f->n_vdm);
+   f->n_vdm += SGX544_TA_TERM_FRAME_WORDS;
+   f->vdm[f->n_vdm++] = SGX544_VDM_RAW_END;
+   assert(f->n_vdm == SGX544_TA_STREAM_WORDS(f->n_draws));
    return 0;
 }
 

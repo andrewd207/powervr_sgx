@@ -7,11 +7,11 @@
  * SGX544 frames (sgx_frame544.c). A frame is two stages, as the SGX545's
  * render is (sgx_frame.c):
  *
- *  - the TA stage: per draw a VDM stream (the draw's state update, the
- *    draw, then the terminate frame) and its PDS programs, each stream a
- *    TA kick of the scene, then a closing kick of the last stream's
- *    terminate frame. The kernel runs the kicks in order and writes the
- *    parameter buffer and the region array.
+ *  - the TA stage: one VDM stream of every draw (per draw its state
+ *    update and the draw), then the terminate frame, and the draws' PDS
+ *    programs: one TA kick of the whole stream, then a closing kick of its
+ *    terminate frame (sgx544-a31.md round 34). The kernel runs the kicks in
+ *    order and writes the parameter buffer and the region array.
  *  - the 3D stage: the background block, the region array, the pixel
  *    event and its end-of-tile and end-of-render tasks.
  *
@@ -33,9 +33,12 @@
 
 struct sgx_core;
 
-/* A scene's draws: max_ta_kicks (4) less the closing kick. */
-#define SGX544_TA_DRAWS_MAX         3u
-#define SGX544_TA_KICKS_MAX         (SGX544_TA_DRAWS_MAX + 1u)
+/* A frame's draws, all in one kick's stream: as many as the frame's
+ * buffers are sized for; past them a draw is dropped (no background load
+ * for a split frame yet). */
+#define SGX544_TA_DRAWS_MAX         128u
+/* the draw kick of the whole stream, then the closing kick */
+#define SGX544_TA_KICKS_MAX         2u
 
 /* What the kick sends: one render job, or a transfer (sgx_powervr_sgx.c). */
 struct sgxws_sgx544_job {
@@ -98,10 +101,12 @@ struct sgx544_code_heap {
 #define SGX544_TA_TERM_FRAME_WORDS  (SGX544_VDM_ENTRY_WORDS * \
                                      (2u + SGX544_VDM_UPDATE_INDEX_LAST - \
                                       SGX544_VDM_UPDATE_INDEX_FIRST + 1u) + 1u)
-/* a draw's stream: its state update, the draw, the terminate frame, the
- * stream's end */
+/* a frame's stream: per draw its state update and the draw, then the
+ * terminate frame and the stream's end */
 #define SGX544_TA_DRAW_HEAD_WORDS   (SGX544_VDM_ENTRY_WORDS + SGX544_VDM_DRAW_WORDS)
-#define SGX544_TA_STREAM_WORDS      (SGX544_TA_DRAW_HEAD_WORDS + SGX544_TA_TERM_FRAME_WORDS + 1u)
+#define SGX544_TA_STREAM_WORDS(n)   ((n) * SGX544_TA_DRAW_HEAD_WORDS + SGX544_TA_TERM_FRAME_WORDS + \
+                                     1u)
+#define SGX544_TA_STREAM_WORDS_MAX  SGX544_TA_STREAM_WORDS(SGX544_TA_DRAWS_MAX)
 
 /* One vertex attribute stream the vertex program fetches. */
 struct sgx544_vertex_stream {
@@ -210,8 +215,16 @@ void sgx544_ta_block(const uint32_t pds[SGX544_OBJ_PDS_WORDS], unsigned tiles_x,
 /* The state block's set sizes word (SGX544_TA_BLOCK_TSP_WORD) for n sets of
  * comps[k] components; false for a size with no code */
 bool sgx544_ta_sets(const uint8_t *comps, unsigned n, uint32_t *tsp);
-/* phas.i; limm o0-o11 with the block; the state emit */
-unsigned sgx544_ta_state_task(const uint32_t block[SGX544_TA_BLOCK_WORDS],
+/* the short block of a draw whose state but its programs is the last
+ * draw's: the PDS group of the full block alone */
+void sgx544_ta_short_block(const uint32_t block[SGX544_TA_BLOCK_WORDS],
+                           uint32_t out[SGX544_TA_SHORT_BLOCK_WORDS]);
+/* true when two full blocks differ only in their PDS words */
+bool sgx544_ta_block_same_state(const uint32_t a[SGX544_TA_BLOCK_WORDS],
+                                const uint32_t b[SGX544_TA_BLOCK_WORDS]);
+/* phas.i; limm o0 to o<words - 1> with a block of words words (a full or a
+ * short block); the state emit */
+unsigned sgx544_ta_state_task(const uint32_t *block, unsigned words,
                               uint32_t out[SGX544_TA_STATE_TASK_WORDS]);
 /* phas.i; the move; the state emit */
 unsigned sgx544_ta_terminate_task(uint32_t out[SGX544_TA_TERM_TASK_WORDS]);
@@ -256,6 +269,7 @@ struct sgx544_frame_layout {
    /* the TA stage's fixed programs: PDS (vertex heap) and code */
    uint32_t pds_ta_terminate, pds_ta_update, pds_ta_empty;
    uint32_t use_ta_terminate, use_ta_empty;
+   uint32_t stream; /* the TA stage's VDM stream */
 };
 
 /* One draw of the TA stage: what the caller places, then what
@@ -271,13 +285,15 @@ struct sgx544_ta_draw {
    unsigned vs_out;      /* its output dwords as sets, 0 for the colour form */
    uint32_t use_state;   /* sgx544_ta_state_task()'s code */
    uint32_t pds_state, pds_vertex; /* where its PDS programs go */
-   uint32_t stream;      /* and its VDM stream */
+   /* its state block's words: SGX544_TA_BLOCK_WORDS, or the short block
+    * (SGX544_TA_SHORT_BLOCK_WORDS) of a draw whose other state is the last
+    * draw's */
+   unsigned block_words;
 
    /* sgx544_frame_ta()'s */
    uint32_t state_pds[SGX544_TA_DOUTU_PDS_WORDS];
    uint32_t vertex_pds[SGX544_VERTEX_PDS_WORDS_MAX];
    unsigned n_vertex_pds;
-   uint32_t vdm[SGX544_TA_STREAM_WORDS];
 };
 
 struct sgx544_frame {
@@ -312,7 +328,9 @@ struct sgx544_frame {
    uint32_t ta_terminate[SGX544_TA_WK_PDS_WORDS];
    uint32_t ta_update[SGX544_TA_WK_PDS_WORDS];
    uint32_t ta_empty[SGX544_TA_DOUTU_PDS_WORDS];
-   /* the kicks' streams */
+   /* the TA stage's VDM stream, put at va.stream, and the kicks into it */
+   uint32_t vdm[SGX544_TA_STREAM_WORDS_MAX];
+   unsigned n_vdm;
    uint32_t kicks[SGX544_TA_KICKS_MAX];
    unsigned n_kicks;
    struct sgxws_sgx544_job job;

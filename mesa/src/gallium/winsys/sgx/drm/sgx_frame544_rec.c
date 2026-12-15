@@ -13,7 +13,7 @@
  *
  * What it doesn't do yet (each logged when met): a frame's background is
  * the clear (a frame without one starts from colour 0, not the target's
- * pixels); a fourth draw is dropped; twiddled, 4x and non-BGRA8888
+ * pixels); a draw past SGX544_TA_DRAWS_MAX is dropped; twiddled, 4x and non-BGRA8888
  * targets, fragment programs of more than two varying sets, and anything
  * but triangle lists are not drawn. A vertex program maps its position to
  * window pixels itself (sgx_compile_options viewport): the TA takes it so.
@@ -227,15 +227,14 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       return 0;
    }
    if (s->n_draws == SGX544_TA_DRAWS_MAX) {
-      /* LOUD STUB: a draw is one TA kick and the scene holds SGX544_TA_DRAWS_MAX of
-       * them. Open facts: whether one kick's VDM stream may hold several draw
-       * entries (none was seen), and a mid-frame flush that keeps the tile
-       * contents (the background load; nothing known loads the target back). */
+      /* LOUD STUB: the frame's draws go in one TA kick's stream, sized for
+       * SGX544_TA_DRAWS_MAX of them. Past that a frame would need a mid-frame
+       * flush that keeps the tile contents (the background load; nothing
+       * known loads the target back). */
       if (!s->told_dropped)
-         mesa_loge("sgx: SGX544: STUB: a frame holds %u draws (one TA kick each); the "
-                   "next draw and the rest of the frame's are NOT DRAWN (needs: several "
-                   "draw entries in one VDM stream, or a background load for a split "
-                   "frame)", SGX544_TA_DRAWS_MAX);
+         mesa_loge("sgx: SGX544: STUB: a frame holds %u draws; the next draw and the "
+                   "rest of the frame's are NOT DRAWN (needs a background load for a "
+                   "split frame)", SGX544_TA_DRAWS_MAX);
       s->told_dropped = true;
       return 0;
    }
@@ -397,6 +396,13 @@ sgxws_544_build(struct sgxws_ctx *c)
          return -ENOMEM;
    }
    f->n_draws = s->n_draws;
+   if (s->n_draws) {
+      f->va.stream = reserve(c, SGXWS_FRAME_VDM, SGX544_TA_STREAM_WORDS(s->n_draws) * 4,
+                             ALIGN_BLOCK);
+      if (!f->va.stream)
+         return -ENOMEM;
+   }
+   uint32_t last_block[SGX544_TA_BLOCK_WORDS] = {0};
    for (unsigned i = 0; i < s->n_draws; i++) {
       const struct s544_draw *r = &s->draws[i];
       struct sgx544_ta_draw *d = &f->draws[i];
@@ -440,8 +446,21 @@ sgxws_544_build(struct sgxws_ctx *c)
             return -EINVAL;
          }
       }
-      n = sgx544_ta_state_task(block, task);
-      d->use_state = cached_code(c, true, block, SGX544_TA_BLOCK_WORDS, task, n);
+      /* a draw whose state but its programs is the last draw's sends the
+       * PDS group alone (round 34); the first draw the whole block */
+      if (i && sgx544_ta_block_same_state(block, last_block)) {
+         uint32_t short_block[SGX544_TA_SHORT_BLOCK_WORDS];
+
+         sgx544_ta_short_block(block, short_block);
+         d->block_words = SGX544_TA_SHORT_BLOCK_WORDS;
+         n = sgx544_ta_state_task(short_block, d->block_words, task);
+         d->use_state = cached_code(c, true, short_block, d->block_words, task, n);
+      } else {
+         d->block_words = SGX544_TA_BLOCK_WORDS;
+         n = sgx544_ta_state_task(block, d->block_words, task);
+         d->use_state = cached_code(c, true, block, d->block_words, task, n);
+      }
+      memcpy(last_block, block, sizeof(last_block));
       d->n_streams = r->attrs;
       for (unsigned k = 0; k < r->attrs; k++)
          d->streams[k] = (struct sgx544_vertex_stream){
@@ -455,8 +474,7 @@ sgxws_544_build(struct sgxws_ctx *c)
       d->pds_state = reserve(c, SGXWS_FRAME_PDS_VTX, SGX544_TA_DOUTU_PDS_WORDS * 4, ALIGN_PDS);
       d->pds_vertex = reserve(c, SGXWS_FRAME_PDS_VTX, SGX544_VERTEX_PDS_WORDS_MAX * 4,
                               ALIGN_PDS);
-      d->stream = reserve(c, SGXWS_FRAME_VDM, SGX544_TA_STREAM_WORDS * 4, ALIGN_BLOCK);
-      if (!d->use_state || !d->pds_state || !d->pds_vertex || !d->stream)
+      if (!d->use_state || !d->pds_state || !d->pds_vertex)
          return -ENOMEM;
    }
 
@@ -485,8 +503,9 @@ sgxws_544_build(struct sgxws_ctx *c)
 
       put(c, SGXWS_FRAME_PDS_VTX, d->pds_state, d->state_pds, SGX544_TA_DOUTU_PDS_WORDS);
       put(c, SGXWS_FRAME_PDS_VTX, d->pds_vertex, d->vertex_pds, d->n_vertex_pds);
-      put(c, SGXWS_FRAME_VDM, d->stream, d->vdm, SGX544_TA_STREAM_WORDS);
    }
+   if (f->n_draws)
+      put(c, SGXWS_FRAME_VDM, f->va.stream, f->vdm, f->n_vdm);
    c->sgx544_job = f->job;
    return 0;
 }

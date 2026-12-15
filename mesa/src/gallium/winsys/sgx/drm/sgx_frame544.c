@@ -307,7 +307,7 @@ sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, uint32_t out[SGX544_EOT
       SGX544_EOT_R0_RAW_RENDER_LAYOUT |
          FIELD_PREP(SGX544_EOT_R0_CHAN_MASK, SGX544_EOT_R0_CHAN_VAL_RGBA),
       dst_va,
-      SGX544_EOT_R2_RAW_RENDER,
+      FIELD_PREP(SGX544_EOT_R2_HALF_PITCH_MASK, w / 2 - 1), /* the pitch is the width */
       0,
       0,
       FIELD_PREP(SGX544_EOT_R5_WIDTH_MASK, w - 1) | FIELD_PREP(SGX544_EOT_R5_HEIGHT_MASK, h - 1),
@@ -663,15 +663,6 @@ static unsigned
 tiles(unsigned px)
 {
    return (px + SGX544_TILE_PX - 1) / SGX544_TILE_PX;
-}
-
-bool
-sgx544_frame_supported(const struct sgx_core *core)
-{
-   mesa_loge("sgx: %s: frames need the TA stage (sgx_frame544.c, sgx544_frame_ta), which is "
-             "being brought up; nothing is recorded on this core yet",
-             core ? core->name : "SGX544");
-   return false;
 }
 
 int

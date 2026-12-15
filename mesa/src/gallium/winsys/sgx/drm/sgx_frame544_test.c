@@ -422,6 +422,9 @@ test_words(void)
    check("end-of-tile r1 low", w[4], (T_TARGET & 0x1fffff) | 1u << 21);
    check("end-of-tile r1 high",
          w[5], 0xfca00000u | ((T_TARGET >> 21) & 0x1f) << 4 | (T_TARGET >> 26) << 12);
+   /* a 128-pixel target: r2 0x3f (blit r2a=p, round 15), limm r2 low word */
+   sgx544_eot_task(T_TARGET, 2 * T_SIZE_PX, 2 * T_SIZE_PX, w);
+   check("end-of-tile r2 for 128 (0x3f)", w[6], 0x3fu | 2u << 21);
    n = sgx544_eor_task(w);
    compare("end-of-render task", w, n, gold_eor, ARRAY_LEN(gold_eor), NULL);
 

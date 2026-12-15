@@ -410,6 +410,26 @@ sgx544_ta_block(const uint32_t pds[SGX544_OBJ_PDS_WORDS], unsigned tiles_x, unsi
    out[SGX544_TA_BLOCK_MTE_WORD] = SGX544_TA_BLOCK_MTE_RAW;
 }
 
+bool
+sgx544_ta_sets(const uint8_t *comps, unsigned n, uint32_t *tsp)
+{
+   static const uint8_t code[SGX544_DOUTI_COMPS_MAX + 1] = {
+      [2] = SGX544_TA_BLOCK_TSP_VAL_2,
+      [3] = SGX544_TA_BLOCK_TSP_VAL_3,
+      [4] = SGX544_TA_BLOCK_TSP_VAL_4,
+   };
+
+   *tsp = 0;
+   for (unsigned k = 0; k < n; k++) {
+      /* (a one-component set: no code run yet) */
+      if (comps[k] < 2 || comps[k] > SGX544_DOUTI_COMPS_MAX ||
+          (k + 1) * SGX544_TA_BLOCK_TSP_SET_BITS > 32)
+         return false;
+      *tsp |= (uint32_t)code[comps[k]] << (k * SGX544_TA_BLOCK_TSP_SET_BITS);
+   }
+   return true;
+}
+
 /* The TA tasks' ending emits (sgx2.xml's emit form) */
 #define USSE2_STATE_EMIT  "emit.t1 o0, #0, #0 [end f3_20]"
 #define USSE2_VERTEX_EMIT "emit.t1 r0, #0, #0 [end f12 f3_20]"
@@ -576,7 +596,7 @@ sgx544_vdm_state(unsigned type, uint32_t pds_va, unsigned data_dwords, uint32_t 
 
 void
 sgx544_vdm_draw(unsigned n_idx, uint32_t idx_va, uint32_t vpds_va, unsigned rows,
-                unsigned in_dwords, uint32_t out[SGX544_VDM_DRAW_WORDS])
+                unsigned in_dwords, unsigned out_dwords, uint32_t out[SGX544_VDM_DRAW_WORDS])
 {
    out[0] = SGX544_VDM_DRAW_W0_RAW_TRIANGLES | FIELD_PREP(SGX544_VDM_DRAW_W0_COUNT_MASK, n_idx);
    out[1] = idx_va;
@@ -587,7 +607,11 @@ sgx544_vdm_draw(unsigned n_idx, uint32_t idx_va, uint32_t vpds_va, unsigned rows
    out[5] = FIELD_PREP(SGX544_VDM_DRAW_INFO_ROWS_MASK, rows) |
             FIELD_PREP(SGX544_VDM_DRAW_INFO_IN_MASK, in_dwords) |
             FIELD_PREP(SGX544_VDM_DRAW_INFO_B22_MASK, SGX544_VDM_DRAW_INFO_B22_VAL) |
-            FIELD_PREP(SGX544_VDM_DRAW_INFO_OUT_MASK, SGX544_VDM_DRAW_INFO_OUT_VAL_POS_COLOUR);
+            FIELD_PREP(SGX544_VDM_DRAW_INFO_OUT_MASK,
+                       out_dwords && out_dwords != SGX544_TA_VERTEX_OUT_REGS ?
+                          DIV_ROUND_UP(out_dwords, SGX544_VDM_DRAW_INFO_OUT_DWORDS_PER_UNIT) +
+                             SGX544_VDM_DRAW_INFO_OUT_UNITS_BIAS :
+                          SGX544_VDM_DRAW_INFO_OUT_VAL_POS_COLOUR);
 }
 
 void
@@ -821,12 +845,18 @@ sgx544_frame_ta(struct sgx544_frame *f)
          return -E2BIG;
       for (unsigned k = 0; k < d->n_streams; k++)
          in += d->streams[k].dwords;
-      /* the window holds the attributes and the program's temporaries */
-      in += d->vs_temps;
+      /* the window holds the attributes and the program's temporaries as
+       * the DOUTU allocates them, in fours: with 8 attribute dwords and 10
+       * temporaries a window of 18 left attribute dwords 6-7 stale, 20 read
+       * them (sgx544-a31.md round 33) */
+      unsigned temps = (d->vs_temps + SGX544_DOUTU_TEMPS_PER_UNIT - 1) /
+                       SGX544_DOUTU_TEMPS_PER_UNIT * SGX544_DOUTU_TEMPS_PER_UNIT;
+
+      in += temps;
       if (in > SGX544_VDM_DRAW_WINDOW_REGS_MAX) {
          mesa_loge("sgx: SGX544: the vertex task window is %u registers (%u attribute dwords + "
                    "%u temporaries); more than %u is untested: draw refused",
-                   in, in - d->vs_temps, d->vs_temps, SGX544_VDM_DRAW_WINDOW_REGS_MAX);
+                   in, in - temps, temps, SGX544_VDM_DRAW_WINDOW_REGS_MAX);
          return -E2BIG;
       }
 
@@ -838,7 +868,7 @@ sgx544_frame_ta(struct sgx544_frame *f)
                           SGX544_VDM_STATE_SIZE_UNIT_DWORDS,
                        d->vdm + n);
       n += SGX544_VDM_ENTRY_WORDS;
-      sgx544_vdm_draw(d->n_idx, d->idx_va, d->pds_vertex, rows, in, d->vdm + n);
+      sgx544_vdm_draw(d->n_idx, d->idx_va, d->pds_vertex, rows, in, d->vs_out, d->vdm + n);
       n += SGX544_VDM_DRAW_WORDS;
       /* then the terminate frame, which the closing kick runs alone */
       sgx544_ta_terminate_frame(f->va.pds_ta_empty, f->va.pds_ta_update,

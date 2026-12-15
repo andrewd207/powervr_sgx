@@ -55,6 +55,11 @@ struct s544_draw {
    unsigned vs_temps, fs_temps;
    uint32_t verts_va, stride;
    unsigned attrs; /* vec4 attributes a vertex, stream k = attribute k */
+   unsigned vs_out; /* the vertex program's output dwords */
+   struct sgx544_iter iters[SGXWS_544_ITERS_MAX]; /* the fragment program's */
+   unsigned n_iters;
+   uint8_t set_comps[SGXWS_544_ITERS_MAX]; /* the vertex program's sets */
+   unsigned n_sets;
    uint32_t idx_va;
    unsigned n_idx;
 };
@@ -239,7 +244,16 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       .use_vertex = vs->code, .use_fs = fs->code,
       .vs_temps = vs->temps, .fs_temps = fs->temps,
       .stride = vs->attr_dwords * 4, .attrs = attrs, .n_idx = n_idx,
+      .vs_out = vs->out_dwords, .n_iters = fs->n_iter544,
    };
+   if (fs->n_iter544 > SGXWS_544_ITERS_MAX) {
+      mesa_loge("sgx: SGX544: a fragment program of %u iterations: not drawn", fs->n_iter544);
+      return 0;
+   }
+   for (unsigned k = 0; k < fs->n_iter544; k++)
+      r->iters[k] = (struct sgx544_iter){fs->iter544[k].set, fs->iter544[k].comps};
+   for (unsigned k = 0; k < SGXWS_544_ITERS_MAX && vs->set_comps544[k]; k++)
+      r->set_comps[r->n_sets++] = vs->set_comps544[k];
    /* the vertices and 16-bit indices, in this frame's general ring */
    r->verts_va = sgxws_frame_alloc(c, SGXWS_FRAME_GEN, d->count * r->stride, ALIGN_DMA, &p);
    if (!r->verts_va)
@@ -370,6 +384,18 @@ sgxws_544_build(struct sgxws_ctx *c)
        !f->va.pds_secondary || !f->va.pds_primary || !f->va.pds_event)
       return -ENOMEM;
 
+   /* A pixel task that iterates needs a sample after the iteration
+    * (SGX544_DOUTI_SAMPLE_FLAG): it samples this texture into the register
+    * after the varying, which the program never reads. Its contents don't
+    * matter; any coordinate stays inside it. */
+   for (unsigned i = 0; i < s->n_draws && !f->va.iter_tex; i++) {
+      if (!s->draws[i].n_iters)
+         continue;
+      f->va.iter_tex = reserve(c, SGXWS_FRAME_GEN, SGX544_TEX_64X64_BYTES,
+                               SGX544_TEX_ALIGN_BYTES);
+      if (!f->va.iter_tex)
+         return -ENOMEM;
+   }
    /* the TA stage: each draw's object runs its fragment program through a
     * primary program of its own, under the background's secondary */
    if (s->n_draws) {
@@ -388,9 +414,23 @@ sgxws_544_build(struct sgxws_ctx *c)
       struct sgx544_ta_draw *d = &f->draws[i];
       uint32_t pri[SGX544_PRIMARY_WORDS], pds[SGX544_OBJ_PDS_WORDS];
       uint32_t block[SGX544_TA_BLOCK_WORDS], task[SGX544_TA_STATE_TASK_WORDS], pri_va;
+      uint32_t task_w0 = sgx544_doutu_w0(&f->code, r->use_fs, r->fs_temps);
+      unsigned pri_words = SGX544_PRIMARY_WORDS;
 
-      sgx544_primary_untextured(sgx544_doutu_w0(&f->code, r->use_fs, r->fs_temps), pri);
-      pri_va = place(c, SGXWS_FRAME_PDS_PIX, pri, SGX544_PRIMARY_WORDS, 0, ALIGN_PDS);
+      if (r->n_iters) {
+         /* one set, sampled after it (see iter_tex); a second DOUTI's
+          * iteration was never seen (sgx544-a31.md round 33) */
+         pri_words = r->n_iters == 1 ?
+            sgx544_primary_iterated(task_w0, r->iters[0].set, r->iters[0].comps,
+                                    f->va.iter_tex, sgx544_req_base(f->va.bg_block), pri) : 0;
+         if (!pri_words) {
+            mesa_loge("sgx: SGX544: a fragment program's iterations are out of range");
+            return -EINVAL;
+         }
+      } else {
+         sgx544_primary_untextured(task_w0, pri);
+      }
+      pri_va = place(c, SGXWS_FRAME_PDS_PIX, pri, pri_words, 0, ALIGN_PDS);
       if (!pri_va)
          return -ENOMEM;
       pds[SGX544_OBJ_SECONDARY_WORD] = sgx544_pds_state_word(f->va.pds_secondary);
@@ -401,6 +441,18 @@ sgxws_544_build(struct sgxws_ctx *c)
       }
       pds[SGX544_OBJ_PRIMARY_WORD] = sgx544_pds_primary_word(pri_va);
       sgx544_ta_block(pds, tl.tiles_x, tl.tiles_y, block);
+      if (r->n_iters) {
+         /* the vertex program's sets go through as they are, sized by
+          * the set sizes word */
+         block[SGX544_TA_BLOCK_OUTSEL_WORD] =
+            FIELD_PREP(SGX544_TA_BLOCK_OUTSEL_DWORDS_MASK,
+                       MAX2(r->vs_out, SGX544_TA_VERTEX_OUT_REGS)) |
+            SGX544_TA_BLOCK_OUTSEL_RAW_SETS;
+         if (!sgx544_ta_sets(r->set_comps, r->n_sets, &block[SGX544_TA_BLOCK_TSP_WORD])) {
+            mesa_loge("sgx: SGX544: a vertex program set size with no TA code: not drawn");
+            return -EINVAL;
+         }
+      }
       n = sgx544_ta_state_task(block, task);
       d->use_state = cached_code(c, true, block, SGX544_TA_BLOCK_WORDS, task, n);
       d->n_streams = r->attrs;
@@ -412,6 +464,7 @@ sgxws_544_build(struct sgxws_ctx *c)
       d->n_idx = r->n_idx;
       d->use_vertex = r->use_vertex;
       d->vs_temps = r->vs_temps;
+      d->vs_out = r->n_iters ? MAX2(r->vs_out, SGX544_TA_VERTEX_OUT_REGS) : 0;
       d->pds_state = reserve(c, SGXWS_FRAME_PDS_VTX, SGX544_TA_DOUTU_PDS_WORDS * 4, ALIGN_PDS);
       d->pds_vertex = reserve(c, SGXWS_FRAME_PDS_VTX, SGX544_VERTEX_PDS_WORDS_MAX * 4,
                               ALIGN_PDS);

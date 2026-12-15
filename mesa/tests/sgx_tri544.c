@@ -90,6 +90,46 @@ static const char fs_uni_src[] =
 static const char fs_src[] =
    "precision mediump float;\n"
    "void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+/* "colour": a per-vertex colour, one highp vec4 varying */
+static const char vs_col_src[] =
+   "attribute vec4 a_pos;\n"
+   "attribute vec4 a_v0;\n"
+   "varying vec4 v0;\n"
+   "void main() { gl_Position = a_pos; v0 = a_v0; }\n";
+static const char fs_col_src[] =
+   "precision highp float;\n"
+   "varying vec4 v0;\n"
+   "void main() { gl_FragColor = v0; }\n";
+/* "two": two highp vec4 varyings, summed (two sets: not drawn on the SGX544
+ * until a second iteration lands, sgx544-mesa-plan.md blocker 1) */
+static const char vs_two_src[] =
+   "attribute vec4 a_pos;\n"
+   "attribute vec4 a_v0;\n"
+   "attribute vec4 a_v1;\n"
+   "varying vec4 v0;\n"
+   "varying vec4 v1;\n"
+   "void main() { gl_Position = a_pos; v0 = a_v0; v1 = a_v1; }\n";
+static const char fs_two_src[] =
+   "precision highp float;\n"
+   "varying vec4 v0;\n"
+   "varying vec4 v1;\n"
+   "void main() { gl_FragColor = v0 + v1; }\n";
+
+/* the varyings' values at the three vertices (8,8), (F,8), (8,F): "colour"
+ * takes set 0, "two" both and sums them. None of the pixels can come out
+ * as the clear (alpha below 1 towards the third vertex). */
+#define VARY_SETS_MAX 2
+static const GLfloat vary_colour[VARY_SETS_MAX][3][4] = {
+   {{1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f, 0.5f}},
+   {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}},
+};
+static const GLfloat vary_two[VARY_SETS_MAX][3][4] = {
+   {{0.5f, 0.0f, 0.0f, 0.5f}, {0.0f, 0.5f, 0.0f, 0.5f}, {0.0f, 0.0f, 0.5f, 0.25f}},
+   {{0.0f, 0.0f, 0.5f, 0.5f}, {0.5f, 0.0f, 0.0f, 0.5f}, {0.0f, 0.5f, 0.0f, 0.25f}},
+};
+/* a channel may be off by this much from the reference (the pack's rounding,
+ * the interpolation's precision); SGX_TRI544_TOL overrides it */
+#define VARY_TOL_DEFAULT 2
 
 /* x, y (pixels), z (set from z=), w; x and y set from the size */
 static GLfloat verts[4][4] = {
@@ -107,6 +147,47 @@ static const GLushort quad_indices[6] = {1, 0, 2, 1, 2, 3};
  * clipped (sgx544-a31.md round 32), so "full"'s one triangle of legs
  * FULL_SCALE * vp serves viewports to 1024 */
 #define TA_COORD_PX_MAX 3072
+
+/* the RGBA bytes the varyings give at pixel (x, y): each set interpolated
+ * at the pixel's centre from the corners pv (w is the same at every vertex,
+ * so perspective-correct is linear), summed, clamped to [0, 1] */
+static void
+vary_ref(const GLfloat (*vary)[3][4], unsigned n_vary, const float pv[3][2], unsigned x,
+         unsigned y, unsigned char out[4])
+{
+   float cx = x + 0.5f, cy = y + 0.5f;
+   float d = (pv[1][0] - pv[0][0]) * (pv[2][1] - pv[0][1]) -
+             (pv[2][0] - pv[0][0]) * (pv[1][1] - pv[0][1]);
+   float l1 = ((cx - pv[0][0]) * (pv[2][1] - pv[0][1]) - (pv[2][0] - pv[0][0]) * (cy - pv[0][1])) / d;
+   float l2 = ((pv[1][0] - pv[0][0]) * (cy - pv[0][1]) - (cx - pv[0][0]) * (pv[1][1] - pv[0][1])) / d;
+   float l0 = 1.0f - l1 - l2;
+
+   for (unsigned c = 0; c < 4; c++) {
+      float v = 0.0f;
+
+      for (unsigned k = 0; k < n_vary; k++)
+         v += l0 * vary[k][0][c] + l1 * vary[k][1][c] + l2 * vary[k][2][c];
+      v = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+      out[c] = (unsigned char)(v * 255.0f + 0.5f);
+   }
+}
+
+/* the largest channel difference of pixel p from the reference */
+static unsigned
+vary_off(const GLfloat (*vary)[3][4], unsigned n_vary, const float pv[3][2], unsigned x,
+         unsigned y, const unsigned char *p)
+{
+   unsigned char ref[4];
+   unsigned off = 0;
+
+   vary_ref(vary, n_vary, pv, x, y, ref);
+   for (unsigned c = 0; c < 4; c++) {
+      unsigned d = p[c] > ref[c] ? p[c] - ref[c] : ref[c] - p[c];
+
+      off = d > off ? d : off;
+   }
+   return off;
+}
 
 static GLuint
 shader(GLenum type, const char *src)
@@ -131,6 +212,10 @@ main(int argc, char **argv)
 {
    int arrays = 0, w1 = 0, full = 0, shown = 0, uniform = 0;
    int draw4 = 0; /* "draw4": the triangle three times, then a fourth draw covering the target */
+   /* "colour" and "two": per-vertex values through n_vary varyings */
+   const GLfloat(*vary)[3][4] = NULL;
+   unsigned n_vary = 0, worst = 0, worst_x = 0, worst_y = 0;
+   int tol = getenv("SGX_TRI544_TOL") ? atoi(getenv("SGX_TRI544_TOL")) : VARY_TOL_DEFAULT;
    unsigned size = SIZE_PX_DEFAULT, height = 0, far = 0, far_arg = 0, lo, hi, want, vp;
    char *end;
    float z = DEFAULT_Z;
@@ -145,6 +230,7 @@ main(int argc, char **argv)
    static unsigned char px[SIZE_PX_MAX * SIZE_PX_MAX * 4];
    unsigned differ = 0, red = 0, x0, y0, x1 = 0, y1 = 0;
    unsigned nverts = 3, quad = 0;
+   float pv[3][2];
    EGLConfig cfg;
    EGLSurface surf;
    EGLContext ctx;
@@ -158,6 +244,10 @@ main(int argc, char **argv)
          w1 = 1;
       else if (!strcmp(argv[i], "uniform"))
          uniform = 1;
+      else if (!strcmp(argv[i], "colour"))
+         vary = vary_colour, n_vary = 1;
+      else if (!strcmp(argv[i], "two"))
+         vary = vary_two, n_vary = 2;
       else if (!strcmp(argv[i], "draw4"))
          draw4 = 1;
       else if (!strcmp(argv[i], "full"))
@@ -188,7 +278,7 @@ main(int argc, char **argv)
       far = (size < height ? size : height) - FAR_INSET_PX;
    if (!far || size > SIZE_PX_MAX || height > SIZE_PX_MAX) {
       fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full] [arrays] [far=N] [z=<f>] [w=<f>] "
-                      "[w1] [uniform]\n");
+                      "[w1] [uniform] [colour|two]\n");
       return 2;
    }
    /* the viewport: a square of a power of two from (0,0), over the target, so that the
@@ -214,6 +304,14 @@ main(int argc, char **argv)
       verts[1][0] = verts[2][1] = (GLfloat)far;
    }
    x0 = size, y0 = height;
+   if (vary && (quad || draw4)) {
+      fprintf(stderr, "sgx_tri544: colour and two draw one triangle (no draw4, no full past "
+                      "%u pixels)\n", TA_COORD_PX_MAX / FULL_SCALE / 2);
+      return 2;
+   }
+   /* the triangle's window corners, for the varyings' reference */
+   for (unsigned v = 0; v < 3; v++)
+      pv[v][0] = verts[v][0], pv[v][1] = verts[v][1];
    /* window pixels and depth to clip coordinates (the viewport maps them back) */
    for (unsigned v = 0; v < nverts; v++) {
       verts[v][0] =(verts[v][0] * CLIP_PER_PX_SCALE / (float)vp - 1.0f) * w;
@@ -248,9 +346,17 @@ main(int argc, char **argv)
 
    prog = glCreateProgram();
    glAttachShader(prog, shader(GL_VERTEX_SHADER,
-                               uniform ? vs_uni_src : w1 ? vs_w1_src : vs_src));
-   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, uniform ? fs_uni_src : fs_src));
+                               n_vary == 2 ? vs_two_src : n_vary ? vs_col_src
+                               : uniform   ? vs_uni_src
+                               : w1        ? vs_w1_src
+                                           : vs_src));
+   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, n_vary == 2 ? fs_two_src
+                                                   : n_vary    ? fs_col_src
+                                                   : uniform   ? fs_uni_src
+                                                               : fs_src));
    glBindAttribLocation(prog, 0, "a_pos");
+   glBindAttribLocation(prog, 1, "a_v0");
+   glBindAttribLocation(prog, 2, "a_v1");
    glLinkProgram(prog);
    glUseProgram(prog);
    if (uniform) {
@@ -263,6 +369,10 @@ main(int argc, char **argv)
    glClear(GL_COLOR_BUFFER_BIT);
    glEnableVertexAttribArray(0);
    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, verts);
+   for (unsigned k = 0; k < n_vary; k++) {
+      glEnableVertexAttribArray(1 + k);
+      glVertexAttribPointer(1 + k, 4, GL_FLOAT, GL_FALSE, 0, vary[k]);
+   }
    if (quad)
       glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, quad_indices);
    else if (arrays)
@@ -294,7 +404,15 @@ main(int argc, char **argv)
          if (p[0] == 0 && p[1] == 0 && p[2] == 255 && p[3] == 255)
             continue; /* the clear */
          differ++;
-         red += p[0] == 255 && p[1] == 0 && p[2] == 0 && p[3] == 255;
+         if (vary) {
+            unsigned off = vary_off(vary, n_vary, pv, x, y, p);
+
+            red += off <= (unsigned)tol;
+            if (off > worst)
+               worst = off, worst_x = x, worst_y = y;
+         } else {
+            red += p[0] == 255 && p[1] == 0 && p[2] == 0 && p[3] == 255;
+         }
          x0 = x < x0 ? x : x0, y0 = y < y0 ? y : y0;
          x1 = x > x1 ? x : x1, y1 = y > y1 ? y : y1;
       }
@@ -308,6 +426,22 @@ main(int argc, char **argv)
           px[4 * (PROBE_PX * size + PROBE_PX)], px[4 * (PROBE_PX * size + PROBE_PX) + 1],
           px[4 * (PROBE_PX * size + PROBE_PX) + 2], px[4 * (PROBE_PX * size + PROBE_PX) + 3],
           glGetError());
+   if (vary) {
+      /* ("red" above counts the pixels within tol of the reference) */
+      const unsigned probe[][2] = {{lo, lo}, {hi, lo}, {lo, hi}, {worst_x, worst_y}};
+
+      printf("sgx_tri544: %u varying%s: %u of %u pixels within %d of the reference, the "
+             "largest error %u at (%u,%u)\n", n_vary, n_vary > 1 ? "s" : "", red, differ, tol,
+             worst, worst_x, worst_y);
+      for (unsigned k = 0; k < sizeof(probe) / sizeof(probe[0]); k++) {
+         unsigned char ref[4];
+         const unsigned char *p = px + 4 * (probe[k][1] * size + probe[k][0]);
+
+         vary_ref(vary, n_vary, pv, probe[k][0], probe[k][1], ref);
+         printf("  (%u,%u) %02x%02x%02x%02x, reference %02x%02x%02x%02x\n", probe[k][0],
+                probe[k][1], p[0], p[1], p[2], p[3], ref[0], ref[1], ref[2], ref[3]);
+      }
+   }
    /* the rows whose run of differing pixels isn't the expected one: row y
     * runs from lo to hi - (y - lo) for the triangle, lo to hi for full */
    for (unsigned y = 0; y < height && shown < ROWS_SHOWN_MAX; y++) {

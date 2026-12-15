@@ -4466,7 +4466,8 @@ lower_es2_mag(nir_builder *b, nir_tex_instr *tex, void *data)
 }
 
 /* What a USSE2 program needs that the SGX544's draws don't do yet: no SA
- * load (constants read garbage), no iteration (varyings), no samples */
+ * load (constants read garbage), no samples, and of the varyings only F32
+ * ones the PDS iterates in order (sgx544-mesa-plan.md section 4) */
 static const char *
 usse2_unsupported(const struct sgx_shader *out, bool vertex)
 {
@@ -4476,19 +4477,35 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
    if (out->code1 || out->n_code1)
       return "it runs in two phases";
    if (vertex) {
-      for (unsigned s = 0; s < SGX_MAX_SETS; s++)
-         if (out->set_comps[s])
-            return "it writes varyings, which no pixel task can iterate yet: the SGX544's only "
-                   "iteration that ran samples a texture with it (sgx544-mesa-plan.md section 4, "
-                   "blocker 1: a DOUTI with no sample timed out)";
       if (out->point_size || out->n_clip)
          return "it writes a point size or clip distances";
-   } else if (out->n_iters) {
-      return "it reads varyings, which no pixel task can iterate yet: the SGX544's only "
-             "iteration that ran samples a texture with it (sgx544-mesa-plan.md section 4, "
-             "blocker 1: a DOUTI with no sample timed out)";
-   } else if (out->discards || out->writes_depth) {
+      for (unsigned k = SGXWS_544_ITERS_MAX; k < SGX_MAX_SETS; k++)
+         if (out->set_comps[k])
+            return "it writes more sets than the TA's state describes here";
+      /* LOUD STUB: the set sizes word has no code run for one component */
+      for (unsigned k = 0; k < SGXWS_544_ITERS_MAX && k < SGX_MAX_SETS; k++)
+         if (out->set_comps[k] == 1)
+            return "it writes a one-component set: no SGX544 TA set size for that yet";
+      return NULL;
+   }
+   if (out->discards || out->writes_depth)
       return "it discards or writes depth";
+   /* LOUD STUB: one set (a varying of up to 4 components, or several the
+    * compiler packed into one set): a second DOUTI's iteration never
+    * reached pa (sgx544-a31.md round 33; sgx544-mesa-plan.md blocker 1) */
+   if (out->n_iters > 1)
+      return "it reads more than one varying set: the SGX544 pixel task iterates one so far";
+   for (unsigned k = 0, pa = 0; k < out->n_iters; k++) {
+      const struct sgx_iter_info *it = &out->iters[k];
+
+      /* LOUD STUB: F16 (mediump packed two a register), flat and the point
+       * coordinate have no DOUTI form on this core yet */
+      if (it->sample || it->f16 || it->flat || it->pointcoord || it->proj)
+         return "it reads a varying as F16, flat or the point coordinate, or samples one: "
+                "no SGX544 iteration form for that yet (sgx544-mesa-plan.md section 4)";
+      if (it->pa != pa || it->regs != it->comps)
+         return "its iterations are not in pa order";
+      pa += it->regs;
    }
    return NULL;
 }
@@ -4516,10 +4533,17 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    so->prog.vertex = vertex;
    so->prog.temps = out->n_temps;
    if (vertex) {
-      /* attribute k a vec4 in pa4k-pa4k+3; outputs o0-o7 (the position,
-       * then the set the TA packs as a colour) */
+      /* attribute k a vec4 in pa4k-pa4k+3; outputs o0-o3 the position,
+       * then the sets in order (the winsys reads at least o0-o7) */
       so->prog.in_dwords = so->prog.attr_dwords = 4 * MAX2(so->n_attribs, 1);
-      so->prog.out_dwords = 8;
+      so->prog.out_dwords = out->n_out_regs;
+      for (unsigned k = 0; k < SGX_MAX_SETS && k < SGXWS_544_ITERS_MAX; k++)
+         so->prog.set_comps544[k] = out->set_comps[k];
+   } else {
+      /* the sets the PDS iterates, in pa order (usse2_unsupported) */
+      so->prog.n_iter544 = out->n_iters;
+      for (unsigned k = 0; k < out->n_iters; k++)
+         so->prog.iter544[k] = (struct sgxws_iter544){out->iters[k].set, out->iters[k].comps};
    }
    if (sgx_drv_debug & SGX_DEBUG_NIR)
       fprintf(stderr, "sgx: compiled %s shader for USSE2: %u instructions, %u temps\n",

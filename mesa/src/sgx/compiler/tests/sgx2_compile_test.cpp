@@ -140,7 +140,6 @@ class sgx2_compile_test : public ::testing::Test {
  * in lane order (x, y, z, w), o0 = 0x004080ff from r0-r3.
  */
 constexpr uint32_t PCK_O0_HI = 0x40800c3d;
-constexpr uint32_t PCK_PA0_PA2_BGRA_LO = 0xa01d0082;
 constexpr uint32_t PCK_R0_R2_BGRA_LO = 0x001d0082;
 
 /* the program's first and last words, the same in every test */
@@ -173,11 +172,17 @@ TEST_F(sgx2_compile_test, varying_passthrough)
    nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
    colour(nir_load_var(&b, v));
    ASSERT_TRUE(compile()) << out.log;
+   /* copied out of pa first: a pack reading pa directly lost the lane of
+    * the first pair's x on the hardware (sgx544-a31.md round 33) */
    EXPECT_EQ(text(), program(
-      "pck o0, pa0.zyxw, pa2\n"
+      "or r0, pa0, #0 [skipinv]\n"
+      "or r1, pa1, #0 [skipinv]\n"
+      "or r2, pa2, #0 [skipinv]\n"
+      "or r3, pa3, #0 [skipinv]\n"
+      "pck o0, r0.zyxw, r2\n"
    ));
-   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_PA0_PA2_BGRA_LO, PCK_O0_HI));
-   EXPECT_EQ(out.n_temps, 0u);
+   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
+   EXPECT_EQ(out.n_temps, 4u);
    EXPECT_EQ(out.n_pa, 4u);
    EXPECT_EQ(out.n_iters, 1u);
 }

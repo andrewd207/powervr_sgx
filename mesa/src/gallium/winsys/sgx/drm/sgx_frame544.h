@@ -192,6 +192,13 @@ unsigned sgx544_primary_iterated(uint32_t task_w0, unsigned set, unsigned comps,
                                  uint32_t tex_va, uint32_t req_base,
                                  uint32_t out[SGX544_PRIMARY_WORDS]);
 
+/* One iteration of a pixel task: comps F32 components of coordinate set
+ * set (the vertex program's outputs from o4 on, in order) into the next
+ * pa registers. */
+struct sgx544_iter {
+   uint8_t set;
+   uint8_t comps;
+};
 /* ---- the TA stage's builders ---- */
 
 /* a vertex-side DOUTU word 0 (h: the vertex USSE heap) */
@@ -200,6 +207,9 @@ uint32_t sgx544_vtx_doutu_w0(const struct sgx544_code_heap *h, uint32_t use_va, 
  * for tiles_x x tiles_y tiles */
 void sgx544_ta_block(const uint32_t pds[SGX544_OBJ_PDS_WORDS], unsigned tiles_x,
                      unsigned tiles_y, uint32_t out[SGX544_TA_BLOCK_WORDS]);
+/* The state block's set sizes word (SGX544_TA_BLOCK_TSP_WORD) for n sets of
+ * comps[k] components; false for a size with no code */
+bool sgx544_ta_sets(const uint8_t *comps, unsigned n, uint32_t *tsp);
 /* phas.i; limm o0-o11 with the block; the state emit */
 unsigned sgx544_ta_state_task(const uint32_t block[SGX544_TA_BLOCK_WORDS],
                               uint32_t out[SGX544_TA_STATE_TASK_WORDS]);
@@ -225,9 +235,11 @@ unsigned sgx544_vertex_pds(const struct sgx544_vertex_stream *s, unsigned n, uin
 void sgx544_vdm_state(unsigned type, uint32_t pds_va, unsigned data_dwords, uint32_t raw,
                       unsigned index, unsigned size, uint32_t out[SGX544_VDM_ENTRY_WORDS]);
 /* the draw entry: n_idx 16-bit indices at idx_va, the vertex program at
- * vpds_va with rows data rows, in_dwords a vertex */
+ * vpds_va with rows data rows, in_dwords a vertex, out_dwords the vertex
+ * program's outputs (0: o0-o7) */
 void sgx544_vdm_draw(unsigned n_idx, uint32_t idx_va, uint32_t vpds_va, unsigned rows,
-                     unsigned in_dwords, uint32_t out[SGX544_VDM_DRAW_WORDS]);
+                     unsigned in_dwords, unsigned out_dwords,
+                     uint32_t out[SGX544_VDM_DRAW_WORDS]);
 /* the terminate frame naming the three fixed programs */
 void sgx544_ta_terminate_frame(uint32_t empty_va, uint32_t update_va, uint32_t terminate_va,
                                uint32_t out[SGX544_TA_TERM_FRAME_WORDS]);
@@ -243,6 +255,8 @@ struct sgx544_frame_layout {
    /* the TA stage's fixed programs: PDS (vertex heap) and code */
    uint32_t pds_ta_terminate, pds_ta_update, pds_ta_empty;
    uint32_t use_ta_terminate, use_ta_empty;
+   /* the texture an iterating draw's primary samples and discards */
+   uint32_t iter_tex;
 };
 
 /* One draw of the TA stage: what the caller places, then what
@@ -255,6 +269,7 @@ struct sgx544_ta_draw {
    unsigned n_idx;       /* a triangle list's */
    uint32_t use_vertex;  /* sgx544_vertex_task()'s code */
    unsigned vs_temps;
+   unsigned vs_out;      /* its output dwords, 0 for o0-o7 */
    uint32_t use_state;   /* sgx544_ta_state_task()'s code */
    uint32_t pds_state, pds_vertex; /* where its PDS programs go */
    uint32_t stream;      /* and its VDM stream */

@@ -438,6 +438,20 @@ test_iterated(void)
            &(uint32_t){0x08001800}, 1, NULL);
    compare("output select, set 0", &(uint32_t){SGX544_TA_BLOCK_OUTSEL_RAW_POS_SET0}, 1,
            &(uint32_t){0x08001000}, 1, NULL);
+   /* the set sizes word: 4 components 7, 3 3, 2 0, 3 bits a set (round 33:
+    * set 0 alone 7, two 4-component sets 0x3f) */
+   {
+      uint32_t tsp = ~0u;
+
+      check("set sizes, one of 4", sgx544_ta_sets((const uint8_t[]){4}, 1, &tsp) ? tsp : ~0u, 7);
+      check("set sizes, two of 4",
+            sgx544_ta_sets((const uint8_t[]){4, 4}, 2, &tsp) ? tsp : ~0u, 0x3f);
+      check("set sizes, 2, 3, 4",
+            sgx544_ta_sets((const uint8_t[]){2, 3, 4}, 3, &tsp) ? tsp : ~0u, 0x1d8);
+      check("set sizes, one component refused",
+            sgx544_ta_sets((const uint8_t[]){1}, 1, &tsp), 0);
+      check("set sizes, none", sgx544_ta_sets(NULL, 0, &tsp) ? tsp : ~0u, 0);
+   }
 }
 
 /* an entry's word 0 without the marks: coordinates and macrotile only */
@@ -824,6 +838,19 @@ test_ta(void)
    d->vs_temps = SGX544_VDM_DRAW_WINDOW_REGS_MAX - 4 + 1;
    check("TA stage, window over the limit refused", sgx544_frame_ta(&f) < 0, 1);
    d->vs_temps = 0;
+   /* temporaries count in fours: 10 take 12 (IN = 16) */
+   d->vs_temps = 10;
+   check("TA stage, 10 vertex temps", sgx544_frame_ta(&f), 0);
+   check("TA stream word 7, 4 attributes + 10 temps (IN = 16)", d->vdm[7], 0x05800802);
+   d->vs_temps = 0;
+   /* the output field: o0-o7 5, o0-o11 6 (the dwords in fours + 3) */
+   d->vs_out = SGX544_TA_VERTEX_OUT_REGS;
+   check("TA stage, 8 output dwords", sgx544_frame_ta(&f), 0);
+   check("TA stream word 7, 8 output dwords (OUT = 5)", d->vdm[7], 0x05800202);
+   d->vs_out = 12;
+   check("TA stage, 12 output dwords", sgx544_frame_ta(&f), 0);
+   check("TA stream word 7, 12 output dwords (OUT = 6)", d->vdm[7], 0x06800202);
+   d->vs_out = 0;
 
 
    f.n_draws = SGX544_TA_DRAWS_MAX + 1;

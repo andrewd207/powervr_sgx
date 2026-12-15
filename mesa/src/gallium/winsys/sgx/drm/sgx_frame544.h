@@ -146,6 +146,11 @@ unsigned sgx544_pixel_event(uint32_t eot_w0, uint32_t eor_w0, uint32_t out[SGX54
 /* fa440700; nop [end] */
 unsigned sgx544_nop_task(uint32_t out[SGX544_NOP_TASK_WORDS]);
 /* the clear's pixel task: fa440700; limm o0, #argb; fa440700; nop [end]; nops */
+/* The word o0 must hold for the target to store argb, the BGRA8888 word
+ * (0xAARRGGBB, B in byte 0), under end-of-tile channel order chan
+ * (SGX544_EOT_R0_CHAN_VAL_*) */
+uint32_t sgx544_o0_word(uint32_t argb, unsigned chan);
+/* argb: the target's BGRA8888 word */
 unsigned sgx544_clear_program(uint32_t argb, uint32_t out[SGX544_CLEAR_PROGRAM_WORDS]);
 /* the background's secondary program: DOUTU of the task at nop_w0, HALT */
 unsigned sgx544_secondary(uint32_t nop_w0, uint32_t out[SGX544_SECONDARY_WORDS]);

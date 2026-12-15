@@ -270,6 +270,20 @@ sgx544_nop_task(uint32_t out[SGX544_NOP_TASK_WORDS])
    return SGX544_NOP_TASK_WORDS;
 }
 
+uint32_t
+sgx544_o0_word(uint32_t argb, unsigned chan)
+{
+   switch (chan) {
+   case SGX544_EOT_R0_CHAN_VAL_ROTL8:
+      /* stored rotated left: rotate it right first */
+      return argb >> SGX544_EOT_CHAN_ROTL8_BITS |
+             argb << (32 - SGX544_EOT_CHAN_ROTL8_BITS);
+   case SGX544_EOT_R0_CHAN_VAL_DIRECT:
+   default: /* (no other order has been run) */
+      return argb;
+   }
+}
+
 unsigned
 sgx544_clear_program(uint32_t argb, uint32_t out[SGX544_CLEAR_PROGRAM_WORDS])
 {
@@ -278,7 +292,7 @@ sgx544_clear_program(uint32_t argb, uint32_t out[SGX544_CLEAR_PROGRAM_WORDS])
    if (!usse2(out + n, USSE2_TASK_START))
       return 0;
    n += 2;
-   if (!usse2(out + n, "limm o0, #%u", argb))
+   if (!usse2(out + n, "limm o0, #%u", sgx544_o0_word(argb, SGX544_EOT_R0_CHAN_VAL_TARGET)))
       return 0;
    n += 2;
    if (!sgx544_nop_task(out + n))
@@ -312,7 +326,7 @@ sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, uint32_t out[SGX544_EOT
 {
    const uint32_t r[SGX544_EOT_REGS] = {
       SGX544_EOT_R0_RAW_RENDER_LAYOUT |
-         FIELD_PREP(SGX544_EOT_R0_CHAN_MASK, SGX544_EOT_R0_CHAN_VAL_RGBA),
+         FIELD_PREP(SGX544_EOT_R0_CHAN_MASK, SGX544_EOT_R0_CHAN_VAL_TARGET),
       dst_va,
       FIELD_PREP(SGX544_EOT_R2_HALF_PITCH_MASK, w / 2 - 1), /* the pitch is the width */
       0,

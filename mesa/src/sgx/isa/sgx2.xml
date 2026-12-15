@@ -38,7 +38,7 @@ by their bits, printed only when they differ from the value every word on
 the page has (or, where the words differ, a hardware word's).
 
 Every other class (the float and vector classes 0x02, 0x04, 0x05
-and 0x0e, 0x10-0x13, 0x16-0x19, 0x1b) decodes as
+and 0x0e, ima8 0x13, and 0x16, 0x17, 0x1b) decodes as
 "unknown <lo>, <hi>", the raw words. Within a described class only the forms the page describes
 decode: the special class has nop, br, ba, lapc, limm, wdf, emit, smlsi,
 ldr and str (the immediate-index forms) and the one word fa440700;
@@ -362,6 +362,304 @@ rest number in these classes is open.
 	<value val="3" display=" cin=i2"/>
 </enum>
 
+
+<enum name="#rm15">
+	<value val="0" display=" mask=0"/>
+	<value val="1" display=" mask=1"/>
+	<value val="2" display=" mask=2"/>
+	<value val="3" display=" mask=3"/>
+	<value val="4" display=" mask=4"/>
+	<value val="5" display=" mask=5"/>
+	<value val="6" display=" mask=6"/>
+	<value val="7" display=" mask=7"/>
+	<value val="8" display=" mask=8"/>
+	<value val="9" display=" mask=9"/>
+	<value val="10" display=" mask=10"/>
+	<value val="11" display=" mask=11"/>
+	<value val="12" display=" mask=12"/>
+	<value val="13" display=" mask=13"/>
+	<value val="14" display=" mask=14"/>
+	<value val="15" display=""/>
+</enum>
+
+<enum name="#sop2-c1">
+	<value val="0" display=" c1=zero"/>
+	<value val="1" display=" c1=s1"/>
+	<value val="2" display=" c1=s2"/>
+	<value val="3" display=" c1=s1a"/>
+	<value val="4" display=" c1=s2a"/>
+	<value val="5" display=" c1=asat"/>
+	<value val="6" display=" c1=k18"/>
+	<value val="7" display=" c1=x7"/>
+	<value val="8" display=" c1=one"/>
+	<value val="9" display=" c1=1-s1"/>
+	<value val="10" display=" c1=1-s2"/>
+	<value val="11" display=" c1=1-s1a"/>
+	<value val="12" display=" c1=1-s2a"/>
+	<value val="13" display=" c1=1-asat"/>
+	<value val="14" display=" c1=1-k18"/>
+	<value val="15" display=" c1=1-x7"/>
+</enum>
+
+<enum name="#sop2-c2">
+	<value val="0" display=" c2=zero"/>
+	<value val="1" display=" c2=s1"/>
+	<value val="2" display=" c2=s2"/>
+	<value val="3" display=" c2=s1a"/>
+	<value val="4" display=" c2=s2a"/>
+	<value val="5" display=" c2=asat"/>
+	<value val="6" display=" c2=k19"/>
+	<value val="7" display=" c2=x7"/>
+	<value val="8" display=" c2=one"/>
+	<value val="9" display=" c2=1-s1"/>
+	<value val="10" display=" c2=1-s2"/>
+	<value val="11" display=" c2=1-s1a"/>
+	<value val="12" display=" c2=1-s2a"/>
+	<value val="13" display=" c2=1-asat"/>
+	<value val="14" display=" c2=1-k19"/>
+	<value val="15" display=" c2=1-x7"/>
+</enum>
+
+<enum name="#sop2-a1">
+	<value val="0" display=" a1=zero"/>
+	<value val="1" display=" a1=s1a"/>
+	<value val="2" display=" a1=s2a"/>
+	<value val="3" display=" a1=k18"/>
+	<value val="4" display=" a1=one"/>
+	<value val="5" display=" a1=1-s1a"/>
+	<value val="6" display=" a1=1-s2a"/>
+	<value val="7" display=" a1=1-k18"/>
+</enum>
+
+<enum name="#sop2-a2">
+	<value val="0" display=" a2=zero"/>
+	<value val="1" display=" a2=s1a"/>
+	<value val="2" display=" a2=s2a"/>
+	<value val="3" display=" a2=k19"/>
+	<value val="4" display=" a2=one"/>
+	<value val="5" display=" a2=1-s1a"/>
+	<value val="6" display=" a2=1-s2a"/>
+	<value val="7" display=" a2=1-k19"/>
+</enum>
+
+<enum name="#sopwm-c1">
+	<value val="0" display=" c1=zero"/>
+	<value val="1" display=" c1=asat"/>
+	<value val="2" display=" c1=s1"/>
+	<value val="3" display=" c1=s1a"/>
+	<value val="4" display=" c1=x4"/>
+	<value val="5" display=" c1=x5"/>
+	<value val="6" display=" c1=s2"/>
+	<value val="7" display=" c1=s2a"/>
+	<value val="8" display=" c1=one"/>
+	<value val="9" display=" c1=1-asat"/>
+	<value val="10" display=" c1=1-s1"/>
+	<value val="11" display=" c1=1-s1a"/>
+	<value val="12" display=" c1=1-x4"/>
+	<value val="13" display=" c1=1-x5"/>
+	<value val="14" display=" c1=1-s2"/>
+	<value val="15" display=" c1=1-s2a"/>
+</enum>
+
+<enum name="#sopwm-c2">
+	<value val="0" display=" c2=zero"/>
+	<value val="1" display=" c2=asat"/>
+	<value val="2" display=" c2=s1"/>
+	<value val="3" display=" c2=s1a"/>
+	<value val="4" display=" c2=x4"/>
+	<value val="5" display=" c2=x5"/>
+	<value val="6" display=" c2=s2"/>
+	<value val="7" display=" c2=s2a"/>
+	<value val="8" display=" c2=one"/>
+	<value val="9" display=" c2=1-asat"/>
+	<value val="10" display=" c2=1-s1"/>
+	<value val="11" display=" c2=1-s1a"/>
+	<value val="12" display=" c2=1-x4"/>
+	<value val="13" display=" c2=1-x5"/>
+	<value val="14" display=" c2=1-s2"/>
+	<value val="15" display=" c2=1-s2a"/>
+</enum>
+
+<enum name="#sop3-c1">
+	<value val="0" display=" c1=zero"/>
+	<value val="1" display=" c1=asat"/>
+	<value val="2" display=" c1=s1"/>
+	<value val="3" display=" c1=s1a"/>
+	<value val="4" display=" c1=s0"/>
+	<value val="5" display=" c1=s0a"/>
+	<value val="6" display=" c1=s2"/>
+	<value val="7" display=" c1=s2a"/>
+	<value val="8" display=" c1=one"/>
+	<value val="9" display=" c1=1-asat"/>
+	<value val="10" display=" c1=1-s1"/>
+	<value val="11" display=" c1=1-s1a"/>
+	<value val="12" display=" c1=1-s0"/>
+	<value val="13" display=" c1=1-s0a"/>
+	<value val="14" display=" c1=1-s2"/>
+	<value val="15" display=" c1=1-s2a"/>
+</enum>
+
+<enum name="#sop3-c2">
+	<value val="0" display=" c2=zero"/>
+	<value val="1" display=" c2=asat"/>
+	<value val="2" display=" c2=s1"/>
+	<value val="3" display=" c2=s1a"/>
+	<value val="4" display=" c2=s0"/>
+	<value val="5" display=" c2=s0a"/>
+	<value val="6" display=" c2=s2"/>
+	<value val="7" display=" c2=s2a"/>
+	<value val="8" display=" c2=one"/>
+	<value val="9" display=" c2=1-asat"/>
+	<value val="10" display=" c2=1-s1"/>
+	<value val="11" display=" c2=1-s1a"/>
+	<value val="12" display=" c2=1-s0"/>
+	<value val="13" display=" c2=1-s0a"/>
+	<value val="14" display=" c2=1-s2"/>
+	<value val="15" display=" c2=1-s2a"/>
+</enum>
+
+<enum name="#sop3-a">
+	<value val="0" display=" a=zero"/>
+	<value val="1" display=" a=s0a"/>
+	<value val="2" display=" a=s1a"/>
+	<value val="3" display=" a=s2a"/>
+	<value val="4" display=" a=one"/>
+	<value val="5" display=" a=1-s0a"/>
+	<value val="6" display=" a=1-s1a"/>
+	<value val="7" display=" a=1-s2a"/>
+</enum>
+
+<enum name="#sop3-a1">
+	<value val="0" display=" a1=zero"/>
+	<value val="1" display=" a1=s1a"/>
+	<value val="2" display=" a1=one"/>
+	<value val="3" display=" a1=1-s1a"/>
+</enum>
+
+<enum name="#sop3-a2">
+	<value val="0" display=" a2=zero"/>
+	<value val="1" display=" a2=s2a"/>
+	<value val="2" display=" a2=one"/>
+	<value val="3" display=" a2=1-s2a"/>
+</enum>
+
+<enum name="#lrp1-l1">
+	<value val="0" display=" l1=zero"/>
+	<value val="1" display=" l1=s1"/>
+	<value val="2" display=" l1=one"/>
+	<value val="3" display=" l1=1-s1"/>
+</enum>
+
+<enum name="#lrp1-l2">
+	<value val="0" display=" l2=zero"/>
+	<value val="1" display=" l2=s2"/>
+	<value val="2" display=" l2=one"/>
+	<value val="3" display=" l2=1-s2"/>
+</enum>
+
+<enum name="#dot-a1">
+	<value val="0" display=" a1=zero"/>
+	<value val="1" display=" a1=s1a"/>
+	<value val="2" display=" a1=s2a"/>
+	<value val="3" display=" a1=x3"/>
+	<value val="4" display=" a1=one"/>
+	<value val="5" display=" a1=1-s1a"/>
+	<value val="6" display=" a1=1-s2a"/>
+	<value val="7" display=" a1=1-x3"/>
+</enum>
+
+<enum name="#dot-a2">
+	<value val="0" display=" a2=zero"/>
+	<value val="1" display=" a2=s1a"/>
+	<value val="2" display=" a2=s2a"/>
+	<value val="3" display=" a2=x3"/>
+	<value val="4" display=" a2=one"/>
+	<value val="5" display=" a2=1-s1a"/>
+	<value val="6" display=" a2=1-s2a"/>
+	<value val="7" display=" a2=1-x3"/>
+</enum>
+
+<enum name="#ima8-c0">
+	<value val="0" display=" c0=s0"/>
+	<value val="1" display=" c0=s1"/>
+	<value val="2" display=" c0=s0a"/>
+	<value val="3" display=" c0=s1a"/>
+	<value val="4" display=" c0=1-s0"/>
+	<value val="5" display=" c0=1-s1"/>
+	<value val="6" display=" c0=1-s0a"/>
+	<value val="7" display=" c0=1-s1a"/>
+</enum>
+
+<enum name="#ima8-c1">
+	<value val="0" display=" c1=s1"/>
+	<value val="1" display=" c1=s1a"/>
+	<value val="2" display=" c1=1-s1"/>
+	<value val="3" display=" c1=1-s1a"/>
+</enum>
+
+<enum name="#ima8-c2">
+	<value val="0" display=" c2=s2"/>
+	<value val="1" display=" c2=s2a"/>
+	<value val="2" display=" c2=1-s2"/>
+	<value val="3" display=" c2=1-s2a"/>
+</enum>
+
+<enum name="#ima8-a0">
+	<value val="0" display=" a0=s0a"/>
+	<value val="1" display=" a0=s1a"/>
+	<value val="2" display=" a0=1-s0a"/>
+	<value val="3" display=" a0=1-s1a"/>
+</enum>
+
+<enum name="#cop4">
+	<value val="0" display=""/>
+	<value val="1" display=" cop=sub"/>
+	<value val="2" display=" cop=min"/>
+	<value val="3" display=" cop=max"/>
+</enum>
+
+<enum name="#aop4">
+	<value val="0" display=""/>
+	<value val="1" display=" aop=sub"/>
+	<value val="2" display=" aop=min"/>
+	<value val="3" display=" aop=max"/>
+</enum>
+
+<enum name="#cop2">
+	<value val="0" display=""/>
+	<value val="1" display=" cop=sub"/>
+</enum>
+
+<enum name="#aop2">
+	<value val="0" display=""/>
+	<value val="1" display=" aop=sub"/>
+</enum>
+
+<enum name="#dot-cs">
+	<value val="0" display=""/>
+	<value val="1" display=" cs=x2"/>
+	<value val="2" display=" cs=x4"/>
+	<value val="3" display=" cs=x8"/>
+</enum>
+
+<enum name="#dot-as">
+	<value val="0" display=""/>
+	<value val="1" display=" as=x2"/>
+	<value val="2" display=" as=x4"/>
+	<value val="3" display=" as=x8"/>
+</enum>
+
+<enum name="#sop3x-p">
+	<value val="0" display=" p=s1.s2"/>
+	<value val="1" display=" p=s1.1-s2"/>
+	<value val="2" display=" p=one.s2"/>
+	<value val="3" display=" p=1-s1.s2"/>
+</enum>
+
+<enum name="#lrp1-cs">
+	<value val="0" display=" cs=s0"/>
+	<value val="1" display=" cs=s0a"/>
+</enum>
 <!-- ===================================================================== -->
 <!-- Operands (the SGX545's slots and bank codes, usse2-isa.md)             -->
 <!-- ===================================================================== -->
@@ -1018,6 +1316,46 @@ The dot's A lane selects (one per product): x, y, z, w, 4 reads zero;
 		<map name="CI">src->ci</map>
 		<map name="HI">src->hi</map>
 		<map name="NEGP">src->negp</map>
+
+		<!-- lowp fields (sop2, sopwm, the sop3 family, dot, fpma) -->
+		<map name="C0SEL">src->c0 &amp; 3</map>
+		<map name="C1SEL">src->c1</map>
+		<map name="C1C">src->c1c</map>
+		<map name="C2SEL">src->c2</map>
+		<map name="C2C">src->c2c</map>
+		<map name="A0SEL">src->a0</map>
+		<map name="A0C">src->a0c</map>
+		<map name="A1SEL">src->a1</map>
+		<map name="A1C">src->a1c</map>
+		<map name="A2SEL">src->a2</map>
+		<map name="A2C">src->a2c</map>
+		<map name="ASEL">src->asel</map>
+		<map name="AC">src->aselc</map>
+		<map name="COP">src->cop</map>
+		<map name="AOP">src->aop</map>
+		<map name="CS1C">src->cs1c</map>
+		<map name="AS1C">src->as1c</map>
+		<map name="ANEG">src->aneg</map>
+		<map name="AREV">src->arev</map>
+		<map name="CNEG">src->cneg</map>
+		<map name="L1SEL">src->l1</map>
+		<map name="L1C">src->l1c</map>
+		<map name="L2SEL">src->l2</map>
+		<map name="L2C">src->l2c</map>
+		<map name="LCS">src->lcs</map>
+		<map name="P0">src->p &amp; 1</map>
+		<map name="P1">src->p &gt;&gt; 1</map>
+		<map name="M012">src->mask &amp; 7</map>
+		<map name="M3">src->mask &gt;&gt; 3</map>
+		<map name="F4">src->f4</map>
+		<map name="F6">src->f6</map>
+		<map name="DCS">src->dcs</map>
+		<map name="DAS">src->das</map>
+		<map name="S1C">src->s1c</map>
+		<map name="S2C">src->s2c</map>
+		<map name="S1AC">src->s1ac</map>
+		<map name="C0C">src->c0c</map>
+		<map name="S0NEG">src->src[0].neg</map>
 	</encode>
 </bitset>
 
@@ -2057,6 +2395,265 @@ destination keeps plain numbering (its numbering is not known).
 </bitset>
 
 <!-- ===================================================================== -->
+<!-- 10-12, 18, 19: the lowp classes (usse2-isa.md "The lowp classes")     -->
+<!-- ===================================================================== -->
+
+<!--
+The lowp (C10 fixed-point) math. usse2-isa.md's verdict for all five
+classes is usse1-fit: every quoted word decodes with the SGX545 tables
+and no unexplained bit, so the layouts below are the SGX545's. USSE2
+has no format control, so the operands read plainly (MODE 0) instead
+of under the C10 format select the SGX545's tables use; the fields
+are the same bits either way. Each select is a value and a
+complement flag ("1-x"). The enum names keep the SGX545's #ima8-* /
+#sop2-* spellings.
+-->
+
+<bitset name="sop2" extends="#int">
+	<doc>
+		dst.rgb = (src1 * c1) cop (src2 * c2), dst.a = (src1.a * a1) aop
+		(src2.a * a2). No src0: l14-20 hold the alpha controls. Reached
+		by the masked fragment output write and by lowp dFdx.
+	</doc>
+	<display>
+		{PRED}{NAME} {DST}, {SRC1}, {SRC2} [{INT_FLAGS} {RPT} {C1} {C2} {COP} {CS1C} {A1} {A2} {AOP} {AS1C} {ANEG}]
+	</display>
+	<field name="ANEG" pos="14" type="bool" display=" aneg"/>
+	<field name="AS1C" pos="15" type="bool" display=" as1c"/>
+	<field name="AOP" low="16" high="17" type="#aop4"/>
+	<field name="COP" low="18" high="19" type="#cop4"/>
+	<field name="CS1C" pos="20" type="bool" display=" cs1c"/>
+	<field name="A2C" pos="34" type="uint"/>
+	<field name="C2SEL" low="35" high="37" type="uint"/>
+	<field name="C1SEL" low="38" high="40" type="uint"/>
+	<field name="A2SEL" low="41" high="42" type="uint"/>
+	<field name="A1C" pos="43" type="uint"/>
+	<field name="RPT" low="44" high="46" type="#rpt8"/>
+	<field name="C2C" pos="47" type="uint"/>
+	<field name="A1SEL" low="52" high="53" type="uint"/>
+	<field name="C1C" pos="56" type="uint"/>
+	<pattern low="59" high="63">10000</pattern>
+	<derived name="C1" type="#sop2-c1"><expr>{C1SEL} | ({C1C} &lt;&lt; 3)</expr></derived>
+	<derived name="C2" type="#sop2-c2"><expr>{C2SEL} | ({C2C} &lt;&lt; 3)</expr></derived>
+	<derived name="A1" type="#sop2-a1"><expr>{A1SEL} | ({A1C} &lt;&lt; 2)</expr></derived>
+	<derived name="A2" type="#sop2-a2"><expr>{A2SEL} | ({A2C} &lt;&lt; 2)</expr></derived>
+</bitset>
+
+<bitset name="sopwm" extends="#int">
+	<doc>
+		dst = (src1 * c1) cop (src2 * c2) per byte, with a write mask whose
+		bits 0-3 are stored in h12, h13, h14, h11. No repeat. The operation
+		cop/aop is confirmed on the compiler's words (usse2-isa.md
+		"The lowp classes").
+	</doc>
+	<display>
+		{PRED}{NAME} {DST}, {SRC1}, {SRC2} [{INT_FLAGS} {MASK} {C1} {C2} {COP} {AOP}]
+	</display>
+	<pattern low="14" high="20">0000000</pattern>
+	<pattern pos="34">0</pattern>
+	<field name="C2SEL" low="35" high="37" type="uint"/>
+	<field name="C1SEL" low="38" high="40" type="uint"/>
+	<field name="AOP" low="41" high="42" type="#aop4"/>
+	<field name="M3" pos="43" type="uint"/>
+	<field name="M012" low="44" high="46" type="uint"/>
+	<field name="C2C" pos="47" type="uint"/>
+	<field name="COP" low="52" high="53" type="#cop4"/>
+	<field name="C1C" pos="56" type="uint"/>
+	<pattern low="59" high="63">10010</pattern>
+	<derived name="MASK" type="#rm15"><expr>{M012} | ({M3} &lt;&lt; 3)</expr></derived>
+	<derived name="C1" type="#sopwm-c1"><expr>{C1SEL} | ({C1C} &lt;&lt; 3)</expr></derived>
+	<derived name="C2" type="#sopwm-c2"><expr>{C2SEL} | ({C2C} &lt;&lt; 3)</expr></derived>
+</bitset>
+
+<bitset name="#sop3" extends="#int">
+	<doc>
+		dst, src0 (r/pa), src1, src2; c1/c2 selects h6-8 + h24, h3-5 + h15;
+		h21 picks the color op, h10 the coissued alpha op. No repeat.
+	</doc>
+	<field name="S0N" low="14" high="20" type="uint"/>
+	<field name="S0B" pos="34" type="uint"/>
+	<field name="C2SEL" low="35" high="37" type="uint"/>
+	<field name="C1SEL" low="38" high="40" type="uint"/>
+	<field name="C2C" pos="47" type="uint"/>
+	<field name="C1C" pos="56" type="uint"/>
+	<pattern low="59" high="63">10001</pattern>
+	<derived name="C1" type="#sop3-c1"><expr>{C1SEL} | ({C1C} &lt;&lt; 3)</expr></derived>
+	<derived name="C2" type="#sop3-c2"><expr>{C2SEL} | ({C2C} &lt;&lt; 3)</expr></derived>
+	<derived name="SRC0" type="#src0" width="9">
+		<expr>{S0N} | ({S0B} &lt;&lt; 7)</expr>
+		<param name="IMODE" as="MODE"/>
+	</derived>
+</bitset>
+
+<bitset name="sop3" extends="#sop3">
+	<display>
+		{PRED}{NAME} {DST}, {SRC0}, {SRC1}, {SRC2} [{INT_FLAGS} {C1} {C2} {COP} {A} {AOP} {AREV}]
+	</display>
+	<field name="AOP" pos="41" type="#aop2"/>
+	<pattern pos="42">0</pattern>
+	<field name="AREV" pos="43" type="bool" display=" arev"/>
+	<field name="ASEL" low="44" high="45" type="uint"/>
+	<field name="AC" pos="46" type="uint"/>
+	<field name="COP" pos="52" type="#cop2"/>
+	<pattern pos="53">0</pattern>
+	<derived name="A" type="#sop3-a"><expr>{ASEL} | ({AC} &lt;&lt; 2)</expr></derived>
+</bitset>
+
+<bitset name="sop3l" extends="#sop3">
+	<doc>h10 = 1: a varying factor gives this form (usse2-isa.md).</doc>
+	<display>
+		{PRED}{NAME} {DST}, {SRC0}, {SRC1}, {SRC2} [{INT_FLAGS} {C1} {C2} {COP} {A1} {A2} {CNEG}]
+	</display>
+	<field name="A1C" pos="41" type="uint"/>
+	<pattern pos="42">1</pattern>
+	<field name="CNEG" pos="43" type="bool" display=" cneg"/>
+	<field name="A2SEL" pos="44" type="uint"/>
+	<field name="A1SEL" pos="45" type="uint"/>
+	<field name="A2C" pos="46" type="uint"/>
+	<field name="COP" pos="52" type="#cop2"/>
+	<pattern pos="53">0</pattern>
+	<derived name="A1" type="#sop3-a1"><expr>{A1SEL} | ({A1C} &lt;&lt; 1)</expr></derived>
+	<derived name="A2" type="#sop3-a2"><expr>{A2SEL} | ({A2C} &lt;&lt; 1)</expr></derived>
+</bitset>
+
+<bitset name="lrp1" extends="#sop3">
+	<doc>h21 = 1: the linear-interpolation form, normalize among them.</doc>
+	<display>
+		{PRED}{NAME} {DST}, {SRC0}, {SRC1}, {SRC2} [{INT_FLAGS} {L1} {L2} {LCS} {C1} {C2} {AOP}]
+	</display>
+	<field name="AOP" pos="41" type="#aop2"/>
+	<pattern pos="42">0</pattern>
+	<field name="LCS" pos="43" type="#lrp1-cs"/>
+	<field name="L2SEL" pos="44" type="uint"/>
+	<field name="L1SEL" pos="45" type="uint"/>
+	<field name="L2C" pos="46" type="uint"/>
+	<field name="L1C" pos="52" type="uint"/>
+	<pattern pos="53">1</pattern>
+	<derived name="L1" type="#lrp1-l1"><expr>{L1SEL} | ({L1C} &lt;&lt; 1)</expr></derived>
+	<derived name="L2" type="#lrp1-l2"><expr>{L2SEL} | ({L2C} &lt;&lt; 1)</expr></derived>
+</bitset>
+
+<bitset name="sop3x" extends="#sop3">
+	<doc>
+		h10 = 1, h21 = 1. Never seen in the corpus; its encoding is the
+		SGX545's and nothing more (usse2-isa.md "What stays open").
+	</doc>
+	<display>
+		{PRED}{NAME} {DST}, {SRC0}, {SRC1}, {SRC2} [{INT_FLAGS} {C1} {C2} {P} {A1} {A2}]
+	</display>
+	<field name="A1C" pos="41" type="uint"/>
+	<pattern pos="42">1</pattern>
+	<field name="P0" pos="43" type="uint"/>
+	<field name="A2SEL" pos="44" type="uint"/>
+	<field name="A1SEL" pos="45" type="uint"/>
+	<field name="A2C" pos="46" type="uint"/>
+	<field name="P1" pos="52" type="uint"/>
+	<pattern pos="53">1</pattern>
+	<derived name="P" type="#sop3x-p"><expr>{P0} | ({P1} &lt;&lt; 1)</expr></derived>
+	<derived name="A1" type="#sop3-a1"><expr>{A1SEL} | ({A1C} &lt;&lt; 1)</expr></derived>
+	<derived name="A2" type="#sop3-a2"><expr>{A2SEL} | ({A2C} &lt;&lt; 1)</expr></derived>
+</bitset>
+
+<bitset name="#dot" extends="#int">
+	<doc>
+		h24 = 4-vector (dot4, probable on the compiler's words);
+		h5 = a coissued alpha op with src0 (dot3s/dot4s);
+		cs h7-8 color scale; src1/src2 complement h11/h15.
+	</doc>
+	<field name="A2C" pos="35" type="uint"/>
+	<field name="F4" pos="36" type="bool" display=" f4"/>
+	<field name="F6" pos="38" type="bool" display=" f6"/>
+	<field name="DCS" low="39" high="40" type="#dot-cs"/>
+	<field name="A2SEL" low="41" high="42" type="uint"/>
+	<field name="S1C" pos="43" type="bool" display=" s1c"/>
+	<field name="RPT" low="44" high="46" type="#rpt8"/>
+	<field name="S2C" pos="47" type="bool" display=" s2c"/>
+	<field name="A1SEL" low="52" high="53" type="uint"/>
+	<pattern low="59" high="63">11000</pattern>
+	<derived name="A2" type="#dot-a2"><expr>{A2SEL} | ({A2C} &lt;&lt; 2)</expr></derived>
+</bitset>
+
+<bitset name="#dot-noalpha" extends="#dot">
+	<display>
+		{PRED}{NAME} {DST}, {SRC1}, {SRC2} [{INT_FLAGS} {RPT} {DCS} {DAS} {A1} {A2} {S1C} {S2C} {S1AC} {F4} {F6}]
+	</display>
+	<pattern pos="14">0</pattern>
+	<field name="S1AC" pos="15" type="bool" display=" s1ac"/>
+	<field name="DAS" low="16" high="17" type="#dot-as"/>
+	<pattern low="18" high="20">000</pattern>
+	<field name="A1C" pos="34" type="uint"/>
+	<pattern pos="37">0</pattern>
+	<derived name="A1" type="#dot-a1"><expr>{A1SEL} | ({A1C} &lt;&lt; 2)</expr></derived>
+</bitset>
+
+<bitset name="#dot-s" extends="#dot">
+	<doc>h5 = 1: the coissued-alpha forms, with src0.</doc>
+	<display>
+		{PRED}{NAME} {DST}, {SRC0}, {SRC1}, {SRC2} [{INT_FLAGS} {RPT} {DCS} {A1} {A2} {S1C} {S2C} {F4} {F6}]
+	</display>
+	<field name="S0N" low="14" high="20" type="uint"/>
+	<field name="S0B" pos="34" type="uint"/>
+	<pattern pos="37">1</pattern>
+	<derived name="A1" type="#dot-a1"><expr>{A1SEL}</expr></derived>
+	<derived name="SRC0" type="#src0" width="9">
+		<expr>{S0N} | ({S0B} &lt;&lt; 7)</expr>
+		<param name="IMODE" as="MODE"/>
+	</derived>
+</bitset>
+
+<bitset name="dot3" extends="#dot-noalpha">
+	<pattern pos="56">0</pattern>
+</bitset>
+<bitset name="dot4" extends="#dot-noalpha">
+	<pattern pos="56">1</pattern>
+</bitset>
+<bitset name="dot3s" extends="#dot-s">
+	<pattern pos="56">0</pattern>
+</bitset>
+<bitset name="dot4s" extends="#dot-s">
+	<pattern pos="56">1</pattern>
+</bitset>
+
+<bitset name="#ima8" extends="#int">
+	<doc>
+		dst = c0 * c1 + c2 per channel, alpha = a0 * s1a + s2a; src0 (r/pa)
+		negate h3. The SGX545 shares this layout with ima8 (hw 13); on
+		USSE2 only fpma (0x19) is described, so the layout lives here with
+		a single leaf.
+	</doc>
+	<display>
+		{PRED}{NAME} {DST}, {S0NEG}{SRC0}, {SRC1}, {SRC2} [{INT_FLAGS} {RPT} {C0} {C1} {C2} {A0} {A1C} {A2C} {SAT}]
+	</display>
+	<field name="S0N" low="14" high="20" type="uint"/>
+	<field name="S0B" pos="34" type="uint"/>
+	<field name="S0NEG" pos="35" type="bool" display="-"/>
+	<field name="C2SEL" pos="36" type="uint"/>
+	<field name="C1SEL" pos="37" type="uint"/>
+	<field name="A0C" pos="38" type="uint"/>
+	<field name="A1C" pos="39" type="bool" display=" a1c"/>
+	<field name="A2C" pos="40" type="bool" display=" a2c"/>
+	<field name="A0SEL" pos="41" type="uint"/>
+	<field name="C0C" pos="42" type="uint"/>
+	<field name="SAT" pos="43" type="bool" display=" sat"/>
+	<field name="RPT" low="44" high="46" type="#rpt8"/>
+	<field name="C2C" pos="47" type="uint"/>
+	<field name="C0SEL" low="52" high="53" type="uint"/>
+	<field name="C1C" pos="56" type="uint"/>
+	<derived name="C0" type="#ima8-c0"><expr>{C0SEL} | ({C0C} &lt;&lt; 2)</expr></derived>
+	<derived name="C1" type="#ima8-c1"><expr>{C1SEL} | ({C1C} &lt;&lt; 1)</expr></derived>
+	<derived name="C2" type="#ima8-c2"><expr>{C2SEL} | ({C2C} &lt;&lt; 1)</expr></derived>
+	<derived name="A0" type="#ima8-a0"><expr>{A0SEL} | ({A0C} &lt;&lt; 1)</expr></derived>
+	<derived name="SRC0" type="#src0" width="9">
+		<expr>{S0N} | ({S0B} &lt;&lt; 7)</expr>
+		<param name="IMODE" as="MODE"/>
+	</derived>
+</bitset>
+
+<bitset name="fpma" extends="#ima8">
+	<pattern low="59" high="63">11001</pattern>
+</bitset>
+
+<!-- ===================================================================== -->
 <!-- 1c smp (usse2-isa.md "0x1c: texture reads")                            -->
 <!-- ===================================================================== -->
 
@@ -2673,18 +3270,6 @@ destination keeps plain numbering (its numbering is not known).
 	<pattern low="59" high="63">01110</pattern>
 	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 1879048192</expr></derived>
 </bitset>
-<bitset name="unknown.c10" extends="#unknown" displayname="unknown">
-	<pattern low="59" high="63">10000</pattern>
-	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 2147483648</expr></derived>
-</bitset>
-<bitset name="unknown.c11" extends="#unknown" displayname="unknown">
-	<pattern low="59" high="63">10001</pattern>
-	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 2281701376</expr></derived>
-</bitset>
-<bitset name="unknown.c12" extends="#unknown" displayname="unknown">
-	<pattern low="59" high="63">10010</pattern>
-	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 2415919104</expr></derived>
-</bitset>
 <bitset name="unknown.c13" extends="#unknown" displayname="unknown">
 	<pattern low="59" high="63">10011</pattern>
 	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 2550136832</expr></derived>
@@ -2696,14 +3281,6 @@ destination keeps plain numbering (its numbering is not known).
 <bitset name="unknown.c17" extends="#unknown" displayname="unknown">
 	<pattern low="59" high="63">10111</pattern>
 	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 3087007744</expr></derived>
-</bitset>
-<bitset name="unknown.c18" extends="#unknown" displayname="unknown">
-	<pattern low="59" high="63">11000</pattern>
-	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 3221225472</expr></derived>
-</bitset>
-<bitset name="unknown.c19" extends="#unknown" displayname="unknown">
-	<pattern low="59" high="63">11001</pattern>
-	<derived name="RAWHI" type="custom" width="32"><expr>{HI} | 3355443200</expr></derived>
 </bitset>
 <bitset name="unknown.c1b" extends="#unknown" displayname="unknown">
 	<pattern low="59" high="63">11011</pattern>

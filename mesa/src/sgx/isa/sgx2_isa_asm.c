@@ -342,6 +342,27 @@ is_int(enum sgx2_isa_opc opc)
 }
 
 static bool
+is_lowp(enum sgx2_isa_opc opc)
+{
+   switch (opc) {
+   case SGX2_ISA_OPC_SOP2:
+   case SGX2_ISA_OPC_SOPWM:
+   case SGX2_ISA_OPC_SOP3:
+   case SGX2_ISA_OPC_SOP3L:
+   case SGX2_ISA_OPC_LRP1:
+   case SGX2_ISA_OPC_SOP3X:
+   case SGX2_ISA_OPC_DOT3:
+   case SGX2_ISA_OPC_DOT4:
+   case SGX2_ISA_OPC_DOT3S:
+   case SGX2_ISA_OPC_DOT4S:
+   case SGX2_ISA_OPC_FPMA:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
 is_bitwise(enum sgx2_isa_opc opc)
 {
    switch (opc) {
@@ -397,6 +418,78 @@ set_enum(const char *const *tbl, unsigned n, const char *v, uint8_t *out)
    *out = i;
    return true;
 }
+
+/*
+ * The lowp selects: a name from the table, or "1-name" (one = 1-zero,
+ * zero = 1-one). A number is the stored field value, the complement bit
+ * included.
+ */
+static bool
+parse_sel(const char *const *names, unsigned n, const char *s, uint8_t *v,
+          bool *comp)
+{
+   int i;
+   char *end;
+   long long num = strtoll(s, &end, 0);
+   *comp = false;
+   if (*s && !*end) {
+      unsigned bits = 0;
+      while ((1u << bits) < n)
+         bits++;
+      if (num < 0 || num >= (2ll << bits))
+         return false;
+      *v = num & ((1u << bits) - 1);
+      *comp = num >> bits;
+      return true;
+   }
+   if (!strcmp(s, "one"))
+      s = "1-zero";
+   if (!strncmp(s, "1-", 2)) {
+      *comp = true;
+      s += 2;
+   }
+   if (!strcmp(s, "zero") || (s[0] == 'x' && s[1] >= '0' && s[1] <= '9')) {
+      long long x = strcmp(s, "zero") ? strtoll(s + 1, &end, 10) : 0;
+      if (strcmp(s, "zero") && (*end || x >= (long long)n))
+         return false;
+      i = !strcmp(s, "zero") ? lookup(names, n, "zero") : (int)x;
+      if (i < 0)
+         return false;
+   } else {
+      i = lookup(names, n, s);
+   }
+   if (i < 0 || i >= (int)n)
+      return false;
+   *v = i;
+   return true;
+}
+
+#define SEL(tbl, s, v, c) parse_sel(tbl, ARRAY_LEN(tbl), s, v, c)
+
+static const char *const sop2_c1[] = {"zero", "s1",   "s2",  "s1a",
+                                      "s2a",  "asat", "k18", NULL};
+static const char *const sop2_c2[] = {"zero", "s1",   "s2",  "s1a",
+                                      "s2a",  "asat", "k19", NULL};
+static const char *const sop2_a1[] = {"zero", "s1a", "s2a", "k18"};
+static const char *const sop2_a2[] = {"zero", "s1a", "s2a", "k19"};
+static const char *const sopwm_c[] = {"zero", "asat", "s1", "s1a",
+                                      NULL,   NULL,   "s2", "s2a"};
+static const char *const sop3_c[] = {"zero", "asat", "s1", "s1a",
+                                     "s0",   "s0a",  "s2", "s2a"};
+static const char *const sop3_a[] = {"zero", "s0a", "s1a", "s2a"};
+static const char *const sop3_a1[] = {"zero", "s1a"};
+static const char *const sop3_a2[] = {"zero", "s2a"};
+static const char *const lrp1_l1[] = {"zero", "s1"};
+static const char *const lrp1_l2[] = {"zero", "s2"};
+static const char *const lrp1_cs[] = {"s0", "s0a"};
+static const char *const sop3x_p[] = {"s1.s2", "s1.1-s2", "one.s2", "1-s1.s2"};
+static const char *const dot_a[] = {"zero", "s1a", "s2a", "x3"};
+static const char *const dot_scale[] = {"x1", "x2", "x4", "x8"};
+static const char *const ima8_c0[] = {"s0", "s1", "s0a", "s1a"};
+static const char *const ima8_c1[] = {"s1", "s1a"};
+static const char *const ima8_c2[] = {"s2", "s2a"};
+static const char *const ima8_a0[] = {"s0a", "s1a"};
+static const char *const ops4[] = {"add", "sub", "min", "max"};
 
 /* Bracket items: "name" or "name=value". */
 static bool
@@ -535,6 +628,155 @@ parse_item(struct asm_ctx *c, struct sgx2_isa_instr *I, char *item)
                    fail(c, "%s doesn't fit its field", val);
       }
    }
+
+   /*
+    * The lowp classes. Each select is a value and a complement flag
+    * ("1-x"); a select a form doesn't have, and a flag it doesn't have,
+    * are refused here so the encoder can't drop them.
+    */
+   if (is_lowp(I->opc)) {
+      bool sop2 = I->opc == SGX2_ISA_OPC_SOP2;
+      bool sopwm = I->opc == SGX2_ISA_OPC_SOPWM;
+      bool sop3 = I->opc == SGX2_ISA_OPC_SOP3;
+      bool sop3l = I->opc == SGX2_ISA_OPC_SOP3L;
+      bool lrp1 = I->opc == SGX2_ISA_OPC_LRP1;
+      bool sop3x = I->opc == SGX2_ISA_OPC_SOP3X;
+      bool dot = I->opc == SGX2_ISA_OPC_DOT3 || I->opc == SGX2_ISA_OPC_DOT4 ||
+                 I->opc == SGX2_ISA_OPC_DOT3S || I->opc == SGX2_ISA_OPC_DOT4S;
+      bool ima8 = I->opc == SGX2_ISA_OPC_FPMA;
+
+      if (!eq) {
+         static const struct {
+            const char *name;
+            size_t off;
+         } flags[] = {
+#define F(n) {#n, offsetof(struct sgx2_isa_instr, n)}
+            F(cs1c), F(as1c), F(aneg),   /* sop2 */
+            F(arev),                     /* sop3 */
+            F(cneg),                     /* sop3l */
+            F(f4), F(f6), F(s1c), F(s2c), F(s1ac), /* dot */
+#undef F
+         };
+         for (unsigned i = 0; i < ARRAY_LEN(flags); i++) {
+            if (!strcmp(item, flags[i].name)) {
+               *(bool *)((char *)I + flags[i].off) = true;
+               return true;
+            }
+         }
+         /* fpma's own flags: its A1C/A2C are plain bits, not select
+          * complements as in the other forms */
+         if (ima8) {
+            if (!strcmp(item, "sat"))
+               return I->sat = true;
+            if (!strcmp(item, "a1c"))
+               return I->a1c = true;
+            if (!strcmp(item, "a2c"))
+               return I->a2c = true;
+         }
+      } else if (!strcmp(item, "mask") && sopwm && v >= 0)
+         return (v <= 15 && STORE(I->mask, v)) ||
+                fail(c, "%s doesn't fit its field", val);
+      else if (!strcmp(item, "c1")) {
+         if (sop2)
+            return SEL(sop2_c1, val, &I->c1, &I->c1c) ||
+                   fail(c, "bad c1 '%s'", val);
+         if (sopwm)
+            return SEL(sopwm_c, val, &I->c1, &I->c1c) ||
+                   fail(c, "bad c1 '%s'", val);
+         if (sop3 || sop3l || lrp1 || sop3x)
+            return SEL(sop3_c, val, &I->c1, &I->c1c) ||
+                   fail(c, "bad c1 '%s'", val);
+         if (ima8)
+            return SEL(ima8_c1, val, &I->c1, &I->c1c) ||
+                   fail(c, "bad c1 '%s'", val);
+      } else if (!strcmp(item, "c2")) {
+         if (sop2)
+            return SEL(sop2_c2, val, &I->c2, &I->c2c) ||
+                   fail(c, "bad c2 '%s'", val);
+         if (sopwm)
+            return SEL(sopwm_c, val, &I->c2, &I->c2c) ||
+                   fail(c, "bad c2 '%s'", val);
+         if (sop3 || sop3l || lrp1 || sop3x)
+            return SEL(sop3_c, val, &I->c2, &I->c2c) ||
+                   fail(c, "bad c2 '%s'", val);
+         if (ima8)
+            return SEL(ima8_c2, val, &I->c2, &I->c2c) ||
+                   fail(c, "bad c2 '%s'", val);
+      } else if (!strcmp(item, "c0") && ima8)
+         return SEL(ima8_c0, val, &I->c0, &I->c0c) ||
+                fail(c, "bad c0 '%s'", val);
+      else if (!strcmp(item, "a0") && ima8)
+         return SEL(ima8_a0, val, &I->a0, &I->a0c) ||
+                fail(c, "bad a0 '%s'", val);
+      else if (!strcmp(item, "a1")) {
+         if (sop2)
+            return SEL(sop2_a1, val, &I->a1, &I->a1c) ||
+                   fail(c, "bad a1 '%s'", val);
+         if (sop3l || sop3x)
+            return SEL(sop3_a1, val, &I->a1, &I->a1c) ||
+                   fail(c, "bad a1 '%s'", val);
+         if (dot)
+            return SEL(dot_a, val, &I->a1, &I->a1c) ||
+                   fail(c, "bad a1 '%s'", val);
+      } else if (!strcmp(item, "a2")) {
+         if (sop2)
+            return SEL(sop2_a2, val, &I->a2, &I->a2c) ||
+                   fail(c, "bad a2 '%s'", val);
+         if (sop3l || sop3x)
+            return SEL(sop3_a2, val, &I->a2, &I->a2c) ||
+                   fail(c, "bad a2 '%s'", val);
+         if (dot)
+            return SEL(dot_a, val, &I->a2, &I->a2c) ||
+                   fail(c, "bad a2 '%s'", val);
+      } else if (!strcmp(item, "a") && I->opc == SGX2_ISA_OPC_SOP3)
+         return SEL(sop3_a, val, &I->asel, &I->aselc) ||
+                fail(c, "bad a '%s'", val);
+      else if (!strcmp(item, "l1") && lrp1)
+         return SEL(lrp1_l1, val, &I->l1, &I->l1c) ||
+                fail(c, "bad l1 '%s'", val);
+      else if (!strcmp(item, "l2") && lrp1)
+         return SEL(lrp1_l2, val, &I->l2, &I->l2c) ||
+                fail(c, "bad l2 '%s'", val);
+      else if (!strcmp(item, "cs")) {
+         if (lrp1)
+            return set_enum(lrp1_cs, ARRAY_LEN(lrp1_cs), val, &I->lcs) ||
+                   fail(c, "bad cs '%s'", val);
+         if (dot) {
+            const char *x = val;
+            if (x[0] == 'c' && x[1] == 'x')
+               x++;
+            return set_enum(dot_scale, ARRAY_LEN(dot_scale), x, &I->dcs) ||
+                   fail(c, "bad cs '%s'", val);
+         }
+      } else if (!strcmp(item, "as") && dot) {
+         const char *x = val;
+         if (x[0] == 'a' && x[1] == 'x')
+            x++;
+         return set_enum(dot_scale, ARRAY_LEN(dot_scale), x, &I->das) ||
+                fail(c, "bad as '%s'", val);
+      } else if (!strcmp(item, "p") && sop3x)
+         return set_enum(sop3x_p, ARRAY_LEN(sop3x_p), val, &I->p) ||
+                fail(c, "bad p '%s'", val);
+      else if (!strcmp(item, "cop")) {
+         static const char *const ops2[] = {"add", "sub"};
+         /* #cop2 (sop3, sop3l) holds 0-1 only */
+         if (!(sop2 || sopwm || I->opc == SGX2_ISA_OPC_SOP3 || sop3l))
+            return false;
+         return set_enum(sop2 || sopwm ? ops4 : ops2,
+                         sop2 || sopwm ? ARRAY_LEN(ops4) : 2,
+                         val, &I->cop) ||
+                fail(c, "bad cop '%s'", val);
+      } else if (!strcmp(item, "aop")) {
+         static const char *const ops2[] = {"add", "sub"};
+         /* #aop2 (sop3, lrp1) holds 0-1 only */
+         if (!(sop2 || sopwm || I->opc == SGX2_ISA_OPC_SOP3 || lrp1))
+            return false;
+         return set_enum(sop2 || sopwm ? ops4 : ops2,
+                         sop2 || sopwm ? ARRAY_LEN(ops4) : 2,
+                         val, &I->aop) ||
+                fail(c, "bad aop '%s'", val);
+      }
+   }
    return fail(c, "unknown item '%s'", item);
 }
 
@@ -643,6 +885,12 @@ static const struct {
    {"fdp3", SGX2_ISA_OPC_FDP, "D01"},    {"fdp4", SGX2_ISA_OPC_FDP, "D01"},
    {"c03", SGX2_ISA_OPC_FDP, "D01"},     {"pck", SGX2_ISA_OPC_PCK, "D12"},
    {"vmov", SGX2_ISA_OPC_VMOV, "D12"},   {"movi", SGX2_ISA_OPC_VMOV, "D12"},
+   {"sop2", SGX2_ISA_OPC_SOP2, "D12"},   {"sopwm", SGX2_ISA_OPC_SOPWM, "D12"},
+   {"sop3", SGX2_ISA_OPC_SOP3, "D012"},  {"sop3l", SGX2_ISA_OPC_SOP3L, "D012"},
+   {"lrp1", SGX2_ISA_OPC_LRP1, "D012"},  {"sop3x", SGX2_ISA_OPC_SOP3X, "D012"},
+   {"dot3", SGX2_ISA_OPC_DOT3, "D12"},   {"dot4", SGX2_ISA_OPC_DOT4, "D12"},
+   {"dot3s", SGX2_ISA_OPC_DOT3S, "D012"}, {"dot4s", SGX2_ISA_OPC_DOT4S, "D012"},
+   {"fpma", SGX2_ISA_OPC_FPMA, "D012"},
 };
 
 /* Forms with no predicate field reject a prefix. */
@@ -967,6 +1215,9 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
          break;
       }
    }
+   /* sopwm's write mask defaults to all lanes set */
+   if (I->opc == SGX2_ISA_OPC_SOPWM)
+      I->mask = 15;
    /* class 0x03's width is the mnemonic, or c03's h20_22=n; movi is vmov
     * into i0-i3 */
    bool c03 = !strcmp(base, "c03"), movi = !strcmp(base, "movi");
@@ -1061,7 +1312,8 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
 
    if (*predtext && (pat[0] == 'R' || !has_pred(I->opc)))
       return fail(&c, "'%s' has no predicate field", mnem);
-   if (*predtext && !parse_pred(predtext, is_int(I->opc), &I->pred))
+   if (*predtext && !parse_pred(predtext, is_int(I->opc) || is_lowp(I->opc),
+                                &I->pred))
       return fail(&c, "bad predicate '%s'", predtext);
 
    if (!parse_operands(&c, I, pat, ops, nops))
@@ -1202,7 +1454,7 @@ too_wide(const struct sgx2_isa_instr *I)
                      counts_pairs(I, k + 1, &I->src[k])))
          return k == 0 ? "src0" : k == 1 ? "src1" : "src2";
    }
-   if (I->rpt > (is_int(I->opc) ? 8 : 16))
+   if (I->rpt > ((is_int(I->opc) || is_lowp(I->opc)) ? 8 : 16))
       return "rpt";
    if (I->opc == SGX2_ISA_OPC_BR ? I->target < -(1 << 19) || I->target >= 1 << 19
                                  : I->target < 0 || I->target >= 1 << 20)
@@ -1358,6 +1610,7 @@ misfit(const struct sgx2_isa_instr *I)
    FIT(chan);
    FIT(h12_15);
    FIT(rot);
+   FIT(mask);
    FIT(imm);
    FIT(target);
    FIT(f2_15);

@@ -216,10 +216,12 @@ Rules (rev3-commands.md section 3):
   <extension name="SGX544_RENDER" id="8" command="render" cores="sgx544">
     <field name="flags" type="u32" check="mask" mask="0x00000000"
            doc="Reserved; this field must be zero"/>
-    <!-- Per-core arrays for the second core (stage 8): raised from 0 when the
-         kernel runs the TA on both cores. Took the struct's padding. -->
-    <field name="region_headers_core_stride" type="u32" check="range" min="0" max="0"
-           doc="Bytes from one core's region headers to the next core's, in the same buffer; 0 for one array, the only value taken until the TA runs on two cores"/>
+    <!-- Per-core arrays (stage 8): nonzero runs the TA on every core, each
+         marking its own array and each 3D core walking it. The kernel checks the
+         stride's alignment, that it doesn't overlap, and every core's array mapped.
+         Took the struct's padding. -->
+    <field name="region_headers_core_stride" type="u32" check="range" min="0" max="0x40000"
+           doc="Bytes from one core's region headers to the next core's, in the same buffer, a multiple of 16 no smaller than one array; 0 for one array, the TA on one core"/>
     <field name="bg_block_addr" type="u64" check="addr" align="16" extent="0x200"
            doc="Background block: the background object's PDS program triple; with a TA kick the kernel copies it into the parameter buffer's reach"/>
     <field name="region_headers_addr" type="u64" check="addr" align="16" extent="12"

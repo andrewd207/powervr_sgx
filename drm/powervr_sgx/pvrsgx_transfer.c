@@ -2,6 +2,7 @@
 /* Copyright © 2026 Joseph Telaak */
 
 #include <drm/drm_file.h>
+#include <drm/drm_print.h>
 
 #include <linux/bitfield.h>
 #include <linux/math.h>
@@ -205,12 +206,14 @@ int pvrsgx_sgx544_ta_plan(struct pvrsgx_sgx544_ta_scene *s, const u64 *vdm, u32 
 	memset(s, 0, sizeof(*s));
 	if (!nkicks || nkicks > PVRSGX_SGX544_MAX_TA_KICKS || !tiles_x || !tiles_y)
 		return -EINVAL;
-	/* The second core's arrays wait for its TA (stage 8). */
-	if (core_stride)
-		return -EOPNOTSUPP;
+	/* Each core's array apart from the last's (sgx544-a31.md, "Twenty-seventh round"). */
+	if (core_stride && (core_stride % PVRSGX_SGX544_REGION_CORE_ALIGN ||
+			    core_stride < tiles_x * tiles_y * PVRSGX_SGX544_REGION_ENTRY_BYTES))
+		return -EINVAL;
 
-	s->ncores = PVRSGX_SGX544_TA_CORES;
-	s->region_headers[0] = (u32)region_headers;
+	s->ncores = core_stride ? PVRSGX_SGX544_MAX_CORES : PVRSGX_SGX544_TA_CORES;
+	for (u32 c = 0; c < s->ncores; c++)
+		s->region_headers[c] = (u32)(region_headers + (u64)c * core_stride);
 	s->region_bound = FIELD_PREP(SGX544_TA_REGION_BOUND_X_MASK, tiles_x - 1) |
 			  FIELD_PREP(SGX544_TA_REGION_BOUND_Y_MASK, tiles_y - 1);
 	s->nkicks = nkicks;
@@ -410,6 +413,18 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 					    DIV_ROUND_UP(height, BIT(SGX544_RENDER_TILE_LOG2)));
 		if (err)
 			return err;
+		/*
+		 * Every core's array past core 0's (whose extent the transfer's table
+		 * checks) mapped in the client's VM, on a part with that many cores.
+		 */
+		if (tj->scene.ncores > sdev->num_cores)
+			return -EOPNOTSUPP;
+		for (u32 c = 1; c < tj->scene.ncores; c++)
+			if (!pvrsgx_cmd_mapped(vm, tj->scene.region_headers[c],
+					       (u64)PVRSGX_SGX544_REGION_ENTRY_BYTES *
+					       DIV_ROUND_UP(width, BIT(SGX544_RENDER_TILE_LOG2)) *
+					       DIV_ROUND_UP(height, BIT(SGX544_RENDER_TILE_LOG2))))
+				return -EINVAL;
 		/* The first kick's stream is the one ext 7's pass names (pvrsgx_ta.c). */
 		rj->kick[0].base.vdm_base = vdm[0];
 		rj->nkicks = 1;
@@ -579,6 +594,14 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 #define SGX544_CR_ISP_RGN_BASE			0x0408	/* the region headers */
 #define SGX544_CR_RGN_ARRAY			0x050c	/* the region array */
 #define SGX544_CR_RGN_WALK			0x0510	/* the region array the core walks */
+/*
+ * Per-core region arrays (O, the hardware's two-core render; sgx544-a31.md,
+ * "Twenty-seventh round"): core 0's 3D walks 0x0408, core 1's the master's
+ * 0x4510 (which unbanked 0x0510 reads back), 0x451c holds the arrays' stride,
+ * and each core's 0x050c names one per-frame buffer, not an array.
+ */
+#define SGX544_MASTER_RGN_CORE1			0x4510
+#define SGX544_MASTER_RGN_STRIDE		0x451c
 #define SGX544_XFER_REG_048C			0x048c
 #define SGX544_XFER_REG_0490			0x0490
 #define SGX544_XFER_REG_04CC			0x04cc
@@ -592,6 +615,14 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 #define SGX544_XFER_STOCK_0520_VAL		0x01004004	/* 0x0520 and 0x0524 */
 #define SGX544_XFER_STOCK_0528_VAL		0x10
 
+/* A render with per-core arrays: its per-frame buffer for each core's 0x050c, else 0. */
+static u32 sgx544_frame_3d(const struct pvrsgx_job *job)
+{
+	const struct pvrsgx_ta_ctx *ta = job->transfer.ta;
+
+	return ta && ta->frame_off ? kobj_va(ta->tail) + ta->frame_off : 0;
+}
+
 /* In the order the blit's r3d line wrote them, for a 3D-only render only. */
 void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 {
@@ -604,9 +635,26 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 	rgn = (u32)job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
 
 	sgx_wr(sdev, SGX544_CR_ISP_RGN_BASE, rgn);
-	sgx_wr(sdev, SGX544_CR_RGN_ARRAY, rgn);
-	sgx_wr(sdev, SGX544_CR_RGN_WALK, rgn);
+	if (!sgx544_frame_3d(job)) {
+		sgx_wr(sdev, SGX544_CR_RGN_ARRAY, rgn);
+		sgx_wr(sdev, SGX544_CR_RGN_WALK, rgn);
+	}
 	sgx_wr(sdev, SGX544_XFER_WALK_CTL, SGX544_XFER_WALK_ON_VAL);
+	if (sgx544_frame_3d(job)) {
+		const struct pvrsgx_sgx544_ta_scene *sc = &job->transfer.scene;
+
+		static_assert(PVRSGX_SGX544_MAX_CORES == 2);	/* one master register for core 1 */
+		sgx_wr(sdev, SGX544_MASTER_RGN_CORE1, sc->region_headers[1]);
+		sgx_wr(sdev, SGX544_MASTER_RGN_STRIDE, sc->region_headers[1] - sc->region_headers[0]);
+		for (u32 c = 0; c < sc->ncores; c++)
+			sgx_wr_core(sdev, c, SGX544_CR_RGN_ARRAY, sgx544_frame_3d(job));
+		drm_dbg(&sdev->base,
+			 "3d: per-core arrays: 0x0408 0x%08x 0x0510 0x%08x 0x4510 0x%08x 0x051c 0x%08x 0x451c 0x%08x 0x850c 0x%08x 0xc50c 0x%08x\n",
+			 sgx_rd(sdev, SGX544_CR_ISP_RGN_BASE), sgx_rd(sdev, SGX544_CR_RGN_WALK),
+			 sgx_rd(sdev, SGX544_MASTER_RGN_CORE1), sgx_rd(sdev, SGX544_XFER_WALK_CTL),
+			 sgx_rd(sdev, SGX544_MASTER_RGN_STRIDE),
+			 sgx_rd_core(sdev, 0, SGX544_CR_RGN_ARRAY), sgx_rd_core(sdev, 1, SGX544_CR_RGN_ARRAY));
+	}
 	if (!job->transfer.dpm_committed)
 		sgx_wr(sdev, SGX544_XFER_DEALLOC_3D, SGX544_XFER_DEALLOC_DONE_VAL);
 	sgx_wr(sdev, SGX544_XFER_REG_048C, SGX544_XFER_STOCK_ONE_VAL);
@@ -670,6 +718,7 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 		cmd->rt_ctl = 0;		/* word 7: no bit 31 */
 		cmd->first_tile = 0;		/* word 12: tile range (0,0) */
 		cmd->last_tile = 0;		/* word 13: tile range (0,0) */
+		cmd->frame_3d = sgx544_frame_3d(job);
 	}
 	/* SGX530 host tiling: the CPU's region headers and streams, not the tile range. */
 	if (ht->flags & DRM_POWERVR_SGX_EXT_SGX530_TRANSFER_HOST_TILED) {

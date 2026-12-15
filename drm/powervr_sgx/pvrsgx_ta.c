@@ -192,6 +192,13 @@ static u32 pvrsgx_ta_screen(const struct drm_powervr_sgx_ext_sgx544_ta *e)
 
 /* The tail pointers, sized from the tile range. */
 #define SGX544_TA_TAIL_BYTES		4	/* one word per tail-pointer entry */
+/*
+ * A scene with per-core arrays: the 3D's per-frame buffer, which each core's
+ * 0x050c names, after the cores' tail pointers in the same page (O, the
+ * hardware's two-core render; sgx544-a31.md, "Twenty-seventh round"). Its
+ * contents are the hardware's; it starts zeroed.
+ */
+#define SGX544_TA_FRAME_BUF_BYTES	0x200
 
 /*
  * Bring-up (SGX544, default 0 = the device's own size): cap the TA's parameter
@@ -584,7 +591,7 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 	const struct drm_powervr_sgx_ext_sgx544_ta *e = &tj->xfer.sgx544_ta;
 	struct pvrsgx_vm *vm = job->ctx->vm;
 	struct pvrsgx_ta_ctx *ta;
-	u32 tiles_x, tiles_y, big, m, err;
+	u32 tiles_x, tiles_y, big, m, err, ncores, tail_bytes;
 	bool scene = tj->scene.nkicks;
 
 	if (sdev->family->core != PVRSGX_CORE_SGX544 || !e->vdm_addr)
@@ -615,14 +622,23 @@ int pvrsgx_ta_job_init(struct pvrsgx_job *job)
 	ta->first = ta->pb->first;
 	ta->last = ta->pb->last;
 
+	/* Each TA core's tail pointers, then the per-frame buffer with per-core arrays. */
+	ta->tail_core_bytes = (scene || (READ_ONCE(pvrsgx_sgx544_ta_kick_set) &
+					 SGX544_TA_KICK_SET_TAIL_FLAG)) ?
+			      max_t(u32, big * big * SGX544_TA_TAIL_BYTES, SGX544_TA_TAIL_HW_BYTES) :
+			      big * big * SGX544_TA_TAIL_BYTES;
+	ncores = scene ? tj->scene.ncores : PVRSGX_SGX544_TA_CORES;
+	tail_bytes = ta->tail_core_bytes * ncores;
+	if (ncores > PVRSGX_SGX544_TA_CORES) {
+		ta->frame_off = tail_bytes;
+		tail_bytes += SGX544_TA_FRAME_BUF_BYTES;
+	}
 	err = pvrsgx_kobj_new(sdev, &ta->state, PVRSGX_KRANGE_TADATA, SGX544_TA_STATE_BYTES, 0, vm);
-	err = err ?: pvrsgx_kobj_new(sdev, &ta->tail, PVRSGX_KRANGE_TADATA,
-				     (scene || (READ_ONCE(pvrsgx_sgx544_ta_kick_set) &
-						SGX544_TA_KICK_SET_TAIL_FLAG)) ?
-				     max_t(u32, big * big * SGX544_TA_TAIL_BYTES, SGX544_TA_TAIL_HW_BYTES) :
-				     big * big * SGX544_TA_TAIL_BYTES, 0, vm);
+	err = err ?: pvrsgx_kobj_new(sdev, &ta->tail, PVRSGX_KRANGE_TADATA, tail_bytes, 0, vm);
 	if (err)
 		goto fail;
+	if (ta->frame_off)
+		memset((u8 *)kobj_cpu(ta->tail) + ta->frame_off, 0, SGX544_TA_FRAME_BUF_BYTES);
 	/*
 	 * A transfer's: freed after a later transfer, not a render, has
 	 * finished. Counted against renders, which a TA transfer never runs,
@@ -1112,6 +1128,25 @@ static u32 scene_area(struct pvrsgx_ta_ctx *ta, u32 off, u32 bytes, u32 core)
 	return kobj_va(ta->areas) + off + core * bytes;
 }
 
+/* One register in core @core's bank, logged as ta_wr()'s are. */
+static void ta_wr_core(struct pvrsgx_device *sdev, u32 core, u32 reg, u32 val)
+{
+	drm_dbg(&sdev->base, "ta: core %u 0x%04x = 0x%08x\n", core, reg, val);
+	sgx_wr_core(sdev, core, reg, val);
+}
+
+/* A scene with per-core arrays: every core runs the TA, each on its own. */
+static bool scene_per_core(const struct pvrsgx_sgx544_ta_scene *s)
+{
+	return s->ncores > PVRSGX_SGX544_TA_CORES;
+}
+
+/* Core @core's tail pointers. */
+static u32 scene_tail(struct pvrsgx_ta_ctx *ta, u32 core)
+{
+	return kobj_va(ta->tail) + core * ta->tail_core_bytes;
+}
+
 /* The master's command @cmd on the scene's buffer (1 clear, 2 load, 4 store). */
 static void scene_master_cmd(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta, u32 cmd)
 {
@@ -1202,7 +1237,16 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	ta_wr(sdev, SGX544_TA_TILE_FLAGS, SGX544_TA_TILE_FLAGS_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_TA_FLAGS, SGX544_TA_TILE_TA_FLAGS_DRAW_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_RGN, s->region_headers[SGX544_TA_SCENE_CORE]);
-	ta_wr(sdev, SGX544_TA_TILE_TAIL, kobj_va(ta->tail));
+	ta_wr(sdev, SGX544_TA_TILE_TAIL, scene_tail(ta, SGX544_TA_SCENE_CORE));
+	/*
+	 * Per-core arrays: the write above reaches every core; each core's own
+	 * region headers and tail pointers then go in its bank (O, the hardware's
+	 * two-core TA: 0x821c and 0xc21c apart, 0x8220 and 0xc220 apart).
+	 */
+	for (u32 c = 0; scene_per_core(s) && c < s->ncores; c++) {
+		ta_wr_core(sdev, c, SGX544_TA_TILE_RGN, s->region_headers[c]);
+		ta_wr_core(sdev, c, SGX544_TA_TILE_TAIL, scene_tail(ta, c));
+	}
 	ta_wr(sdev, SGX544_TA_TILE_VDM, s->kick[0].vdm);
 	ta_wr(sdev, SGX544_TA_TILE_MISC, SGX544_TA_TILE_MISC_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_COLOR, SGX544_TA_TILE_COLOR_CLEAR_VAL);
@@ -1309,14 +1353,22 @@ static int scene_kick(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
 {
 	struct pvrsgx_job *job = priv;
 	struct pvrsgx_device *sdev = job->ctx->sdev;
+	int err;
 
 	ta_wr(sdev, SGX544_TA_TILE_TA_FLAGS, s->kick[k].ta_flags);
 	if (k)
 		ta_wr(sdev, SGX544_TA_TILE_VDM, s->kick[k].vdm);
 	ta_dir_log(sdev);
 	ta_wr(sdev, SGX544_TA_KICK, SGX544_TA_KICK_RUN_VAL);
-	return ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG,
-		       SGX544_TA_WAIT_FINISHED, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG,
+		      SGX544_TA_WAIT_FINISHED, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+	/* Per-core arrays: what each core's TA left, and whether a fault came with it. */
+	if (scene_per_core(s))
+		drm_dbg(&sdev->base,
+			 "ta: kick %u: events cores 0x%08x 0x%08x, BIF int stat 0x%08x fault 0x%08x\n", k,
+			 sgx_rd_core(sdev, 0, SGX_CR_EVENT_STATUS), sgx_rd_core(sdev, 1, SGX_CR_EVENT_STATUS),
+			 sgx_rd(sdev, SGX_CR_BIF_INT_STAT), sgx_rd(sdev, SGX_CR_BIF_FAULT));
+	return err;
 }
 
 /* After a draw kick: the DPM state and the TA's control stored, the master's command 4. */
@@ -1338,12 +1390,33 @@ static int scene_store(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k
 	ta_wr(sdev, SGX544_TA_DPM_STATE_STORE, scene_area(ta, SGX544_TA_SCENE_DPM_OFF,
 							  SGX544_TA_SCENE_DPM_BYTES,
 							  SGX544_TA_SCENE_CORE));
+	/* Per-core arrays: each core's DPM area (a bank-0 write leaves core 1's at 0, run p3). */
+	for (u32 c = 0; scene_per_core(s) && c < s->ncores; c++)
+		ta_wr_core(sdev, c, SGX544_TA_DPM_STATE_STORE,
+			   scene_area(ta, SGX544_TA_SCENE_DPM_OFF, SGX544_TA_SCENE_DPM_BYTES, c));
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_DPM_STORE_VAL);
 	ta_wr(sdev, SGX544_TA_CTL_STORE,
 	      scene_area(ta, SGX544_TA_SCENE_CTL_OFF, SGX544_TA_SCENE_CTL_BYTES,
 			 SGX544_TA_SCENE_CORE));
+	/* Per-core arrays: each core's control stored in its own area (O, one word per core). */
+	for (u32 c = 0; scene_per_core(s) && c < s->ncores; c++)
+		ta_wr_core(sdev, c, SGX544_TA_CTL_STORE,
+			   scene_area(ta, SGX544_TA_SCENE_CTL_OFF, SGX544_TA_SCENE_CTL_BYTES, c));
 	ta_wr(sdev, SGX544_TA_CLEAR_KICK, SGX544_TA_CLEAR_KICK_STORE_VAL);
 	ta_wr(sdev, SGX544_TA_TILE_TAIL, tail);
+	for (u32 c = 0; scene_per_core(s) && c < s->ncores; c++)
+		ta_wr_core(sdev, c, SGX544_TA_TILE_TAIL, scene_tail(ta, c));
+	if (scene_per_core(s))
+		drm_dbg(&sdev->base,
+			 "ta: store: 0x0230 0x%08x cores 0x%08x 0x%08x master 0x%08x; 0x0220 cores 0x%08x 0x%08x; 0x0634 cores 0x%08x 0x%08x; 0x062c cores 0x%08x 0x%08x\n",
+			 sgx_rd(sdev, SGX544_TA_CTL_STORE),
+			 sgx_rd_core(sdev, 0, SGX544_TA_CTL_STORE), sgx_rd_core(sdev, 1, SGX544_TA_CTL_STORE),
+			 sgx_rd(sdev, SGX544_CR_MASTER_CORE + SGX544_TA_CTL_STORE),
+			 sgx_rd_core(sdev, 0, SGX544_TA_TILE_TAIL), sgx_rd_core(sdev, 1, SGX544_TA_TILE_TAIL),
+			 sgx_rd_core(sdev, 0, SGX544_TA_DPM_STATE_STORE),
+			 sgx_rd_core(sdev, 1, SGX544_TA_DPM_STATE_STORE),
+			 sgx_rd_core(sdev, 0, SGX544_TA_DPM_STATE_PAGE),
+			 sgx_rd_core(sdev, 1, SGX544_TA_DPM_STATE_PAGE));
 	ta_wr(sdev, SGX544_TA_STORE_0224, SGX544_TA_STORE_0224_RAW);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_STORE_DONE_VAL,
 		      SGX544_TA_WAIT_STORE, pd);
@@ -1370,10 +1443,17 @@ static int scene_load(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
 	ta_wr(sdev, SGX544_TA_DPM_STATE_STORE, scene_area(ta, SGX544_TA_SCENE_DPM_OFF,
 							  SGX544_TA_SCENE_DPM_BYTES,
 							  SGX544_TA_SCENE_CORE));
+	/* Per-core arrays: each core's DPM area (a bank-0 write leaves core 1's at 0, run p3). */
+	for (u32 c = 0; scene_per_core(s) && c < s->ncores; c++)
+		ta_wr_core(sdev, c, SGX544_TA_DPM_STATE_STORE,
+			   scene_area(ta, SGX544_TA_SCENE_DPM_OFF, SGX544_TA_SCENE_DPM_BYTES, c));
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_DPM_LOAD_VAL);
 	ta_wr(sdev, SGX544_TA_CTL_LOAD,
 	      scene_area(ta, SGX544_TA_SCENE_CTL_OFF, SGX544_TA_SCENE_CTL_BYTES,
 			 SGX544_TA_SCENE_CORE));
+	for (u32 c = 0; scene_per_core(s) && c < s->ncores; c++)
+		ta_wr_core(sdev, c, SGX544_TA_CTL_LOAD,
+			   scene_area(ta, SGX544_TA_SCENE_CTL_OFF, SGX544_TA_SCENE_CTL_BYTES, c));
 	ta_wr(sdev, SGX544_TA_CLEAR_KICK, SGX544_TA_CLEAR_KICK_LOAD_VAL);
 	udelay(SGX544_INVAL_SETTLE_US);
 	scene_master_cmd(sdev, ta, SGX544_MASTER_CMD_LOAD_VAL);
@@ -1415,8 +1495,7 @@ MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): the render's DPM step
 #define SGX544_TA_DPM_063C_RENDER_VAL		2
 #define SGX544_TA_DPM_COMMIT			0x06a4	/* 1: commit 0x063c */
 #define SGX544_TA_DPM_COMMIT_RUN_VAL		1
-#define SGX544_MASTER_4A58			0x4a58	/* b0 cleared around the commit */
-#define SGX544_MASTER_4A58_B0_FLAG		BIT(0)
+#define SGX544_CR_MASTER_EVENT_PDS_ENABLE_B0_FLAG		BIT(0)
 /* EVENT_STATUS b0, "DPM 3D memory free": the commit's event (0x4a58 b0 masks it meanwhile) */
 #define SGX544_TA_EVENT_STATUS_COMMIT_FLAG	BIT(0)
 #define SGX544_MASTER_EVENT_STATUS		0x412c	/* the master's and each core's copies */
@@ -1472,11 +1551,11 @@ static int scene_dpm_move(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta, 
 /* b1's steps: 0x063c = 2, committed, and 0x0658 = 1 (with @render_0658). */
 static int scene_dpm_commit(struct pvrsgx_device *sdev, u32 pd, bool render_0658)
 {
-	u32 m = sgx_rd(sdev, SGX544_MASTER_4A58);
+	u32 m = sgx_rd(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE);
 	int err;
 
 	ta_wr(sdev, SGX544_TA_DPM_063C, SGX544_TA_DPM_063C_RENDER_VAL);
-	ta_wr(sdev, SGX544_MASTER_4A58, m & ~SGX544_MASTER_4A58_B0_FLAG);
+	ta_wr(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE, m & ~SGX544_CR_MASTER_EVENT_PDS_ENABLE_B0_FLAG);
 	ta_wr(sdev, SGX544_TA_DPM_COMMIT, SGX544_TA_DPM_COMMIT_RUN_VAL);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_COMMIT_FLAG,
 		      SGX544_TA_WAIT_COMMIT, pd);
@@ -1484,7 +1563,7 @@ static int scene_dpm_commit(struct pvrsgx_device *sdev, u32 pd, bool render_0658
 		drm_err(&sdev->base, "ta: commit: 0x412c 0x%08x 0x812c 0x%08x 0xc12c 0x%08x\n",
 			sgx_rd(sdev, SGX544_MASTER_EVENT_STATUS), sgx_rd(sdev, SGX544_CORE0_EVENT_STATUS),
 			sgx_rd(sdev, SGX544_CORE1_EVENT_STATUS));
-	ta_wr(sdev, SGX544_MASTER_4A58, m);
+	ta_wr(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE, m);
 	if (err)
 		return err;
 	if (render_0658)
@@ -1521,9 +1600,9 @@ static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
 		      SGX544_TA_WAIT_HANDOVER, pd);
 	/* Between the TA and the 3D: what may start the event program, or the host's IRQ, on b0. */
-	drm_info(&sdev->base,
+	drm_dbg(&sdev->base,
 		 "ta: event enables: master 0x4a58 0x%08x, cores 0x%08x 0x%08x; 0x0130 0x%08x 0x%08x 0x%08x\n",
-		 sgx_rd(sdev, SGX544_MASTER_4A58),
+		 sgx_rd(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE),
 		 sgx_rd_core(sdev, 0, sdev->cr->event_pds_enable),
 		 sgx_rd_core(sdev, 1, sdev->cr->event_pds_enable),
 		 sgx_rd(sdev, SGX_CR_EVENT_HOST_ENABLE),
@@ -1566,7 +1645,9 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job)
 		return 0;
 
 	cores = sgx_rd(sdev, SGX544_TA_MASTER_CORE);
-	ta_wr(sdev, SGX544_TA_MASTER_CORE, SGX544_TA_MASTER_ONE_CORE_VAL);
+	/* A scene with per-core arrays runs on every core, as the 3D does. */
+	if (!job->transfer.scene.nkicks || !scene_per_core(&job->transfer.scene))
+		ta_wr(sdev, SGX544_TA_MASTER_CORE, SGX544_TA_MASTER_ONE_CORE_VAL);
 	/* A render's scene, or a transfer's pass with the bring-up parameters. */
 	err = job->transfer.scene.nkicks ?
 	      pvrsgx_sgx544_ta_run(&job->transfer.scene, &scene_ops, job) : ta_pass(job);

@@ -441,8 +441,10 @@ static void test_sgx544_render(void)
 	e.flags = 1;
 	EXPECT_EQ(submit_render(c, def, &r, &all), -EINVAL, "a reserved flag");
 	e.flags = 0;
-	e.region_headers_core_stride = 0x300;
-	EXPECT_EQ(submit_render(c, def, &r, &all), -EINVAL, "a second core's region headers");
+	e.region_headers_core_stride = 0x400;
+	EXPECT_EQ(submit_render(c, def, &r, &all), 0, "a second core's region headers");
+	e.region_headers_core_stride = 0x40010;
+	EXPECT_EQ(submit_render(c, def, &r, &all), -EINVAL, "a core stride past the limit");
 	e.region_headers_core_stride = 0;
 	e.bg_block_addr = 0x3e000208;
 	EXPECT_EQ(submit_render(c, def, &r, &all), -EINVAL, "a misaligned background block");

@@ -115,6 +115,9 @@ static void transfer_test_render_refused(struct kunit *test)
 #define T_TA_FLAGS_DRAW		0x01000000	/* the working draw kick's, read back */
 #define T_TA_FLAGS_CLOSE	0x01400000	/* the working closing kick's */
 #define T_CORE_STRIDE		0x300
+#define T_CORE_STRIDE_MISALIGNED	(T_CORE_STRIDE + 8)
+/* Under one array's T_TILES_X * T_TILES_Y * 12 bytes, though aligned. */
+#define T_CORE_STRIDE_OVERLAP	0x50
 
 static void t_vdms(u64 *vdm)
 {
@@ -183,7 +186,14 @@ static void transfer_test_scene_plan(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, s->kick[k].ta_flags, T_TA_FLAGS_DRAW);
 	KUNIT_EXPECT_EQ(test, s->kick[PVRSGX_SGX544_MAX_TA_KICKS - 1].ta_flags, T_TA_FLAGS_CLOSE);
 
-	/* No kick, too many, an empty target, a second core's arrays. */
+	/* Per-core arrays: every core's, a stride apart. */
+	KUNIT_ASSERT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, T_CORE_STRIDE,
+						    T_TILES_X, T_TILES_Y), 0);
+	KUNIT_EXPECT_EQ(test, s->ncores, PVRSGX_SGX544_MAX_CORES);
+	KUNIT_EXPECT_EQ(test, s->region_headers[0], (u32)T_REGIONS);
+	KUNIT_EXPECT_EQ(test, s->region_headers[1], (u32)(T_REGIONS + T_CORE_STRIDE));
+
+	/* No kick, too many, an empty target, a stride misaligned or overlapping. */
 	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 0, T_REGIONS, 0, T_TILES_X,
 						    T_TILES_Y), -EINVAL);
 	KUNIT_EXPECT_EQ(test, s->nsteps, 0);
@@ -191,8 +201,10 @@ static void transfer_test_scene_plan(struct kunit *test)
 						    T_REGIONS, 0, T_TILES_X, T_TILES_Y), -EINVAL);
 	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, 0, 0, T_TILES_Y),
 			-EINVAL);
-	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, T_CORE_STRIDE,
-						    T_TILES_X, T_TILES_Y), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, T_CORE_STRIDE_MISALIGNED,
+						    T_TILES_X, T_TILES_Y), -EINVAL);
+	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, T_CORE_STRIDE_OVERLAP,
+						    T_TILES_X, T_TILES_Y), -EINVAL);
 }
 
 /* A recording of the steps the runner calls, and the one made to fail. */

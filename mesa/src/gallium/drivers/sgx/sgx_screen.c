@@ -468,6 +468,14 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
           format != PIPE_FORMAT_B8G8R8X8_UNORM)
          return false;
    }
+   /* The SGX544 (USSE2): its programs write the target's BGRA8888 word and
+    * the end-of-tile task stores it as it is (sgx544_words.h,
+    * SGX544_EOT_R0_CHAN_VAL_TARGET); no store order that swaps R and B has
+    * run, so RGBA8 is not a target there (st picks BGRA8888 for GL_RGBA) */
+   if ((usage & PIPE_BIND_RENDER_TARGET) &&
+       sgx_screen(pscreen)->core->usse == SGX_USSE2 &&
+       format != PIPE_FORMAT_B8G8R8A8_UNORM && format != PIPE_FORMAT_B8G8R8X8_UNORM)
+      return false;
    /* 16- and 10-bit integers: a word a channel, as R32 and the RG32 /
     * RGBA32 planes (sgx_tex_int_conv); checked below */
    if ((usage & PIPE_BIND_RENDER_TARGET) && !sgx_tex_int_conv(format)) {

@@ -572,7 +572,8 @@ TEST_F(sgx2_compile_test, uniform_colour_immediates)
    EXPECT_EQ(out.uniform_dwords_read, 4u);
 }
 
-/* a component past the values reads 0, and only the highest one read counts */
+/* a component past the values fails the compile: the bound is the driver's
+ * error, and a silent 0 would draw wrong */
 TEST_F(sgx2_compile_test, uniform_immediates_past_the_values)
 {
    uint32_t bits[1] = {0x3f800000u};
@@ -584,16 +585,9 @@ TEST_F(sgx2_compile_test, uniform_immediates_past_the_values)
    nir_def *v = nir_load_var(&b, u);
    colour(nir_vec4(&b, nir_channel(&b, v, 3), nir_channel(&b, v, 0), nir_channel(&b, v, 1),
                    nir_channel(&b, v, 0)));
-   ASSERT_TRUE(compile()) << out.log;
-   EXPECT_EQ(text(), program(
-      "limm r0, #0 [skipinv]\n"
-      "limm r1, #1065353216 [skipinv]\n"
-      "limm r2, #0 [skipinv]\n"
-      "limm r3, #1065353216 [skipinv]\n"
-      "pck o0, r0.zyxw, r2\n"
-   ));
-   EXPECT_EQ(out.n_consts, 0u);
-   EXPECT_EQ(out.uniform_dwords_read, 4u);
+   EXPECT_FALSE(compile());
+   ASSERT_NE(out.log, nullptr);
+   EXPECT_NE(strstr(out.log, "component 3 is past the 1"), nullptr) << out.log;
 }
 
 /* the vertex matrix times a position with the values of the identity: the

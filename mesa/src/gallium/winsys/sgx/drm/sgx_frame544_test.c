@@ -199,7 +199,8 @@ static const uint64_t skip_pixel_event[1] = {0x15};
 /* ta_build() with arr=2 (the first and last marks), st=2 (one stream per
  * inside tile, 64 bytes apart), nx = ny = 2. Word 1 of each inside entry
  * (entries 0, 1, 4, 5) is its stream's offset from the request base. */
-static const uint32_t gold_rgn[SGX544_RGN_WORDS] = {
+#define T_RGN_WORDS_64 (64u * SGX544_RGN_ENTRY_WORDS) /* 64 x 64: 8 x 8 entries */
+static const uint32_t gold_rgn[T_RGN_WORDS_64] = {
    0x04000000, 0x00000000, 0x00000000, 0x00020000, 0x00000000, 0x00000000,
    0x00040200, 0x00000000, 0x00000000, 0x00060200, 0x00000000, 0x00000000,
    0x00000002, 0x00000000, 0x00000000, 0x90020002, 0x00000000, 0x00000000,
@@ -439,10 +440,69 @@ test_iterated(void)
            &(uint32_t){0x08001000}, 1, NULL);
 }
 
+/* an entry's word 0 without the marks: coordinates and macrotile only */
+#define T_RGN_W0_PLACE (SGX544_RGN_W0_X_MASK | SGX544_RGN_W0_Y_MASK | SGX544_RGN_W0_MT_MASK)
+
+/*
+ * Targets past one macrotile (round 32): the TA's own layout of a 512 x 512
+ * array, read back after a pass on the tablet, and the panel's 2048 x 1536.
+ */
+static void
+test_tiling_large(uint32_t *w)
+{
+   static const struct {
+      unsigned entry;
+      uint32_t w0;
+   } gold_512[] = {
+      {0, 0x00000000},   /* macrotile 0, block 0 */
+      {1, 0x00020000},   /* x 1 */
+      {4, 0x00000002},   /* y 1: a block's rows are 4 tiles */
+      {16, 0x00080000},  /* block 1: x 4 */
+      {32, 0x00000008},  /* block 2: y 4 */
+      {48, 0x00080008},  /* block 3 */
+      {64, 0x00001010},  /* macrotile 1: x 0, y 8, down the first column */
+      {128, 0x00102000}, /* macrotile 2: x 8, y 0 */
+      {255, 0x001e301e}, /* macrotile 3's last: x 15, y 15 */
+   };
+   struct sgx544_tiling tl;
+
+   check("macrotile number, 2 x 2: (1, 0)", sgx544_mt_number(SGX544_MT_GRID_SMALL, 1, 0), 2);
+   check("macrotile number, 4 x 4: (1, 2)", sgx544_mt_number(SGX544_MT_GRID_LARGE, 1, 2), 6);
+
+   check("tiling, 512 x 512", sgx544_tiling(512, 512, &tl), 1);
+   check("tiling, 512 x 512: grid", tl.grid, SGX544_MT_GRID_SMALL);
+   check("tiling, 512 x 512: macrotile side", tl.mt_x, 8);
+   check("tiling, 512 x 512: entries", tl.entries, 256);
+   sgx544_region_array(&tl, T_STREAMS, T_STREAMS, w);
+   for (unsigned k = 0; k < ARRAY_LEN(gold_512); k++)
+      check("region entry, 512 x 512",
+            w[SGX544_RGN_ENTRY_WORDS * gold_512[k].entry] & T_RGN_W0_PLACE, gold_512[k].w0);
+
+   check("tiling, 640 x 480", sgx544_tiling(640, 480, &tl), 1);
+   check("tiling, 640 x 480: the large grid from 300 tiles", tl.grid, SGX544_MT_GRID_LARGE);
+   check("tiling, 640 x 480: macrotile across", tl.mt_x, 8);
+   check("tiling, 640 x 480: macrotile down", tl.mt_y, 4);
+
+   check("tiling, 2048 x 1536", sgx544_tiling(2048, 1536, &tl), 1);
+   check("tiling, 2048 x 1536: grid", tl.grid, SGX544_MT_GRID_LARGE);
+   check("tiling, 2048 x 1536: macrotile across", tl.mt_x, 16);
+   check("tiling, 2048 x 1536: macrotile down", tl.mt_y, 12);
+   check("tiling, 2048 x 1536: entries", tl.entries, 3072);
+   sgx544_region_array(&tl, T_STREAMS, T_STREAMS, w);
+   check("2048 x 1536: macrotile 1 starts at y 12",
+         w[SGX544_RGN_ENTRY_WORDS * 192] & T_RGN_W0_PLACE, 0x00001018);
+   check("2048 x 1536: the last entry, x 63 y 47, macrotile 15",
+         w[SGX544_RGN_ENTRY_WORDS * 3071] & T_RGN_W0_PLACE, 0x007ef05e);
+   check("2048 x 1536: the last entry marked last",
+         !!(w[SGX544_RGN_ENTRY_WORDS * 3071] & SGX544_RGN_W0_B31_FLAG), 1);
+}
+
 static void
 test_words(void)
 {
-   uint32_t w[SGX544_RGN_WORDS], pctl;
+   static uint32_t w[SGX544_RGN_WORDS_MAX];
+   uint32_t pctl;
+   struct sgx544_tiling tl;
    const struct sgx544_vertex tri[3] = {{0, 0, 1}, {128, 0, 1}, {0, 128, 1}};
    uint32_t base = sgx544_req_base(T_BG_BLOCK);
    unsigned n;
@@ -518,12 +578,16 @@ test_words(void)
    check("pixel event word 2", w[2], blit_doutu(T_USE_EOR, 8));
    check("pixel event word 4", w[4], blit_doutu(T_USE_EOT, 8));
 
-   check("region array, 2 x 2", sgx544_region_array(2, 2, T_STREAMS, base, w), 1);
-   compare("region array", w, SGX544_RGN_WORDS, gold_rgn, ARRAY_LEN(gold_rgn), skip_rgn);
+   check("tiling, 64 x 64", sgx544_tiling(T_SIZE_PX, T_SIZE_PX, &tl), 1);
+   check("tiling, 64 x 64: 64 entries", tl.entries, 64);
+   sgx544_region_array(&tl, T_STREAMS, base, w);
+   compare("region array", w, T_RGN_WORDS_64, gold_rgn, ARRAY_LEN(gold_rgn), skip_rgn);
    for (unsigned k = 0; k < ARRAY_LEN(rgn_inside); k++)
       check("region entry's stream (block + 0x3800 + 64k - base)",
             w[SGX544_RGN_ENTRY_WORDS * rgn_inside[k] + 1], T_STREAMS + 64 * k - base);
-   check("region array, 9 columns refused", sgx544_region_array(9, 1, T_STREAMS, base, w), 0);
+   check("tiling, past the largest target refused",
+         sgx544_tiling(SGX544_TARGET_PX_MAX + 1, 1, &tl), 0);
+   test_tiling_large(w);
 
    sgx544_stream(T_OBJECT + SGX544_OBJ_ISP_FIRST_WORD * 4, base, w);
    compare("stream", w, SGX544_STREAM_WORDS, gold_stream, ARRAY_LEN(gold_stream), skip_stream);
@@ -585,7 +649,7 @@ test_frame(void)
     * --pe3 gives each 8 */
    check("frame pixel event word 0", f.pixel_event[0], blit_doutu(T_USE_EOT, 6));
    check("frame pixel event word 2", f.pixel_event[2], blit_doutu(T_USE_EOR, 2));
-   compare("frame region array", f.rgn, SGX544_RGN_WORDS, gold_rgn, ARRAY_LEN(gold_rgn),
+   compare("frame region array", f.rgn, T_RGN_WORDS_64, gold_rgn, ARRAY_LEN(gold_rgn),
            skip_rgn);
    for (unsigned k = 0; k < ARRAY_LEN(rgn_inside); k++)
       check("frame region entry's stream", f.rgn[SGX544_RGN_ENTRY_WORDS * rgn_inside[k] + 1],
@@ -839,7 +903,7 @@ test_sizes(void)
       check(AT("3D-only: last mark"),
             f.rgn[SGX544_RGN_ENTRY_WORDS * t->last_entry] & T_RGN_LAST_MARKS, T_RGN_LAST_MARKS);
       unsigned streams = 0;
-      for (unsigned i = 0; i < SGX544_RGN_ENTRIES; i++)
+      for (unsigned i = 0; i < f.tiling.entries; i++)
          streams += !(f.rgn[SGX544_RGN_ENTRY_WORDS * i] & SGX544_RGN_W0_OUTSIDE_FLAG);
       check(AT("3D-only: entries with a stream"), streams, t->tiles * t->tiles);
 
@@ -850,11 +914,9 @@ test_sizes(void)
       check(AT("TA block clip y"), w[SGX544_TA_BLOCK_CLIP_Y_WORD], t->tiles - 1);
 #undef AT
    }
-   /* past the region array's 8 x 8 tiles: refused */
-   struct sgx544_frame big = {.width = 288, .height = 64};
-   check("288 wide: refused", sgx544_frame_3d(&big) < 0, 1);
-   check("two cores within the stride's limit",
-         SGX544_TA_CORES * SGX544_RGN_CORE_STRIDE_BYTES <= SGX544_RGN_CORE_STRIDE_MAX, 1);
+   /* past the largest target: refused */
+   static struct sgx544_frame big = {.width = SGX544_TARGET_PX_MAX + SGX544_TILE_PX, .height = 64};
+   check("past the largest target: refused", sgx544_frame_3d(&big) < 0, 1);
 }
 
 int

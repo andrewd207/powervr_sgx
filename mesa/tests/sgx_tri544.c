@@ -30,7 +30,7 @@
  * hardware's own run drew this triangle in (sgx544-a31.md, round 14);
  * "arrays" draws 0, 1, 2 with glDrawArrays instead (the other winding).
  *
- *   sgx_tri544 [size=64|128|256] [full] [arrays] [z=<f>] [w=<f>] [w1] [uniform]
+ *   sgx_tri544 [size=N|WxH] [full] [arrays] [far=N] [z=<f>] [w=<f>] [w1] [uniform]
  *
  * Prints the pixels that differ from the clear colour, the ones of the
  * triangle's colour, and their box, then each row whose run differs from
@@ -49,15 +49,19 @@
 #include <GLES2/gl2.h>
 
 #define SIZE_PX_DEFAULT 64
-#define SIZE_PX_MAX    256
+#define SIZE_PX_MAX    2048 /* a side: the panel's width */
 #define TRI_NEAR_PX    8   /* the triangle's corner, x and y */
 /* the last pixel inside a hypotenuse whose far vertex is at F: F - 2 */
 #define TRI_HI_INSET   2
-#define FULL_SCALE     2   /* "full": legs of twice the target */
-/* each size and its far vertex, the blit's */
+#define FULL_SCALE     2   /* "full": legs of twice the viewport */
+/* each size and its far vertex, the blit's; any other target, square or not,
+ * has its far vertex FAR_INSET_PX inside its shorter side */
 static const struct {
    unsigned px, far;
 } sizes[] = {{64, 60}, {128, 120}, {256, 250}};
+#define FAR_INSET_PX   6
+#define TILE_PX        32  /* a failed run's map: one character a render tile */
+#define MAP_COLS_MAX   64
 #define PROBE_PX       16  /* the pixel printed besides (0,0) */
 #define ROWS_SHOWN_MAX 16
 #define DEFAULT_Z      0.5f
@@ -88,12 +92,21 @@ static const char fs_src[] =
    "void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
 
 /* x, y (pixels), z (set from z=), w; x and y set from the size */
-static GLfloat verts[3][4] = {
+static GLfloat verts[4][4] = {
+   {0, 0, DEFAULT_Z, 1.0f},
    {0, 0, DEFAULT_Z, 1.0f},
    {0, 0, DEFAULT_Z, 1.0f},
    {0, 0, DEFAULT_Z, 1.0f},
 };
 static const GLushort indices[3] = {1, 0, 2};
+/* "full" past the TA's coordinate range: two triangles over the target, the
+ * fourth vertex its far corner */
+static const GLushort quad_indices[6] = {1, 0, 2, 1, 2, 3};
+#define QUAD_VERTS 4
+/* the TA takes window coordinates below this; past it a vertex is clamped, not
+ * clipped (sgx544-a31.md round 32), so "full"'s one triangle of legs
+ * FULL_SCALE * vp serves viewports to 1024 */
+#define TA_COORD_PX_MAX 3072
 
 static GLuint
 shader(GLenum type, const char *src)
@@ -118,7 +131,8 @@ main(int argc, char **argv)
 {
    int arrays = 0, w1 = 0, full = 0, shown = 0, uniform = 0;
    int draw4 = 0; /* "draw4": the triangle three times, then a fourth draw covering the target */
-   unsigned size = SIZE_PX_DEFAULT, far = 0, lo, hi, want;
+   unsigned size = SIZE_PX_DEFAULT, height = 0, far = 0, far_arg = 0, lo, hi, want, vp;
+   char *end;
    float z = DEFAULT_Z;
    float w = DEFAULT_W;
    EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -130,6 +144,7 @@ main(int argc, char **argv)
    static const EGLint xattr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
    static unsigned char px[SIZE_PX_MAX * SIZE_PX_MAX * 4];
    unsigned differ = 0, red = 0, x0, y0, x1 = 0, y1 = 0;
+   unsigned nverts = 3, quad = 0;
    EGLConfig cfg;
    EGLSurface surf;
    EGLContext ctx;
@@ -151,26 +166,46 @@ main(int argc, char **argv)
          z = strtof(argv[i] + 2, NULL);
       else if (!strncmp(argv[i], "w=", 2))
          w = strtof(argv[i] + 2, NULL);
-      else if (!strncmp(argv[i], "size=", 5))
-         size = strtoul(argv[i] + 5, NULL, 10);
-      else
+      else if (!strncmp(argv[i], "far=", 4))
+         far_arg = strtoul(argv[i] + 4, NULL, 10);
+      else if (!strncmp(argv[i], "size=", 5)) {
+         size = strtoul(argv[i] + 5, &end, 10);
+         height = *end == 'x' ? strtoul(end + 1, NULL, 10) : 0;
+      } else
          size = 0;
    }
    /* (a literal w of 1.0 in the program can't be scaled) */
    if (w1)
       w = DEFAULT_W;
+   if (!height)
+      height = size;
    for (unsigned k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++)
-      if (sizes[k].px == size)
+      if (sizes[k].px == size && height == size)
          far = sizes[k].far;
-   if (!far) {
-      fprintf(stderr, "usage: sgx_tri544 [size=64|128|256] [full] [arrays] [z=<f>] [w=<f>] [w1] [uniform]\n");
+   if (far_arg)
+      far = far_arg > TRI_NEAR_PX + 1 && far_arg <= size && far_arg <= height ? far_arg : 0;
+   if (!far && size > TRI_NEAR_PX + FAR_INSET_PX && height > TRI_NEAR_PX + FAR_INSET_PX)
+      far = (size < height ? size : height) - FAR_INSET_PX;
+   if (!far || size > SIZE_PX_MAX || height > SIZE_PX_MAX) {
+      fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full] [arrays] [far=N] [z=<f>] [w=<f>] "
+                      "[w1] [uniform]\n");
       return 2;
    }
+   /* the viewport: a square of a power of two from (0,0), over the target, so that the
+    * clip coordinates below are exact */
+   for (vp = 1; vp < size || vp < height; vp <<= 1)
+      ;
    /* the triangle and what it should cover: the fill rule's L (L - 1) / 2
     * for legs of L, or the whole target */
    if (full) {
-      lo = 0, hi = size - 1, want = size * size;
-      verts[1][0] = verts[2][1] = (GLfloat)(FULL_SCALE * size);
+      lo = 0, hi = size - 1, want = size * height;
+      if (FULL_SCALE * vp < TA_COORD_PX_MAX) {
+         verts[1][0] = verts[2][1] = (GLfloat)(FULL_SCALE * vp);
+      } else {
+         quad = 1, nverts = QUAD_VERTS;
+         verts[1][0] = verts[3][0] = (GLfloat)size;
+         verts[2][1] = verts[3][1] = (GLfloat)height;
+      }
    } else {
       unsigned legs = far - TRI_NEAR_PX;
 
@@ -178,11 +213,11 @@ main(int argc, char **argv)
       verts[0][0] = verts[0][1] = verts[1][1] = verts[2][0] = TRI_NEAR_PX;
       verts[1][0] = verts[2][1] = (GLfloat)far;
    }
-   x0 = y0 = size;
+   x0 = size, y0 = height;
    /* window pixels and depth to clip coordinates (the viewport maps them back) */
-   for (unsigned v = 0; v < 3; v++) {
-      verts[v][0] = (verts[v][0] * CLIP_PER_PX_SCALE / (float)size - 1.0f) * w;
-      verts[v][1] = (verts[v][1] * CLIP_PER_PX_SCALE / (float)size - 1.0f) * w;
+   for (unsigned v = 0; v < nverts; v++) {
+      verts[v][0] =(verts[v][0] * CLIP_PER_PX_SCALE / (float)vp - 1.0f) * w;
+      verts[v][1] = (verts[v][1] * CLIP_PER_PX_SCALE / (float)vp - 1.0f) * w;
       verts[v][2] = (z * CLIP_PER_PX_SCALE - 1.0f) * w;
       verts[v][3] = w;
    }
@@ -202,7 +237,7 @@ main(int argc, char **argv)
    glGenTextures(1, &tex);
    glBindTexture(GL_TEXTURE_2D, tex);
    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, size, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
    glGenFramebuffers(1, &fbo);
    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
@@ -223,12 +258,14 @@ main(int argc, char **argv)
       glUniform4f(glGetUniformLocation(prog, "u_colour"), 1.0f, 0.0f, 0.0f, 1.0f);
    }
 
-   glViewport(0, 0, size, size);
+   glViewport(0, 0, vp, vp);
    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
    glClear(GL_COLOR_BUFFER_BIT);
    glEnableVertexAttribArray(0);
    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, verts);
-   if (arrays)
+   if (quad)
+      glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, quad_indices);
+   else if (arrays)
       glDrawArrays(GL_TRIANGLES, 0, 3);
    else
       glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
@@ -248,9 +285,9 @@ main(int argc, char **argv)
       glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, cover);
       glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
    }
-   glReadPixels(0, 0, size, size, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   glReadPixels(0, 0, size, height, GL_RGBA, GL_UNSIGNED_BYTE, px);
 
-   for (unsigned y = 0; y < size; y++) {
+   for (unsigned y = 0; y < height; y++) {
       for (unsigned x = 0; x < size; x++) {
          const unsigned char *p = px + 4 * (y * size + x);
 
@@ -265,17 +302,17 @@ main(int argc, char **argv)
    printf("sgx_tri544 (%ux%u%s, %s, z %g, w %g%s): %u pixels differ from the clear, %u red, "
           "box (%u,%u)-(%u,%u); expected %u, box (%u,%u)-(%u,%u); pixel (0,0) %02x%02x%02x%02x, "
           "(%u,%u) %02x%02x%02x%02x; glGetError %#x\n",
-          size, size, full ? ", full" : "", arrays ? "glDrawArrays 0 1 2" : "glDrawElements 1 0 2",
+          size, height, full ? ", full" : "", arrays ? "glDrawArrays 0 1 2" : "glDrawElements 1 0 2",
           z, w, w1 ? ", w 1.0 in the program" : "", differ, red, x0, y0, x1, y1, want, lo, lo, hi,
-          hi, px[0], px[1], px[2], px[3], PROBE_PX, PROBE_PX,
+          full ? height - 1 : hi, px[0], px[1], px[2], px[3], PROBE_PX, PROBE_PX,
           px[4 * (PROBE_PX * size + PROBE_PX)], px[4 * (PROBE_PX * size + PROBE_PX) + 1],
           px[4 * (PROBE_PX * size + PROBE_PX) + 2], px[4 * (PROBE_PX * size + PROBE_PX) + 3],
           glGetError());
    /* the rows whose run of differing pixels isn't the expected one: row y
     * runs from lo to hi - (y - lo) for the triangle, lo to hi for full */
-   for (unsigned y = 0; y < size && shown < ROWS_SHOWN_MAX; y++) {
+   for (unsigned y = 0; y < height && shown < ROWS_SHOWN_MAX; y++) {
       int r_lo = -1, r_hi = -1, n_row = 0;
-      int want_lo = y >= lo && y <= hi ? (int)lo : -1;
+      int want_lo = y >= lo && (full ? y < height : y <= hi) ? (int)lo : -1;
       int want_hi = want_lo < 0 ? -1 : full ? (int)hi : (int)(lo + hi) - (int)y;
 
       for (unsigned x = 0; x < size; x++) {
@@ -293,7 +330,32 @@ main(int argc, char **argv)
              want_hi);
       shown++;
    }
-   if (differ == want && (x0 != lo || x1 != hi || y0 != lo || y1 != hi))
-      printf("sgx_tri544: the count is right, the box (%u,%u)-(%u,%u) not\n", lo, lo, hi, hi);
+   if (differ == want && (x0 != lo || x1 != hi || y0 != lo || y1 != (full ? height - 1 : hi)))
+      printf("sgx_tri544: the count is right, the box (%u,%u)-(%u,%u) not\n", lo, lo, hi,
+             full ? height - 1 : hi);
+   /* a failed run's tiles: . all the clear, # all red, + both, x another colour */
+   for (unsigned ty = 0; (differ != want || red != want) && ty * TILE_PX < height; ty++) {
+      char line[MAP_COLS_MAX + 1];
+      unsigned tx;
+
+      for (tx = 0; tx * TILE_PX < size && tx < MAP_COLS_MAX; tx++) {
+         unsigned n_clear = 0, n_red = 0, n_px = 0;
+
+         for (unsigned y = ty * TILE_PX; y < (ty + 1) * TILE_PX && y < height; y++)
+            for (unsigned x = tx * TILE_PX; x < (tx + 1) * TILE_PX && x < size; x++) {
+               const unsigned char *p = px + 4 * (y * size + x);
+
+               n_px++;
+               n_clear += p[0] == 0 && p[1] == 0 && p[2] == 255 && p[3] == 255;
+               n_red += p[0] == 255 && p[1] == 0 && p[2] == 0 && p[3] == 255;
+            }
+         line[tx] = n_clear == n_px ? '.'
+                    : n_red == n_px ? '#'
+                    : n_clear + n_red == n_px ? '+'
+                                              : 'x';
+      }
+      line[tx] = 0;
+      printf("  map %2u %s\n", ty, line);
+   }
    return differ == want && red == want ? 0 : 1;
 }

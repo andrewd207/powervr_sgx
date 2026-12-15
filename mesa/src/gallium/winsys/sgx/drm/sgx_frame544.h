@@ -78,11 +78,7 @@ struct sgx544_code_heap {
 #define SGX544_PRIMARY_CODE_WORDS   4u
 #define SGX544_PRIMARY_WORDS        (SGX544_PDS_ROW_WORDS * SGX544_PRIMARY_DATA_ROWS + \
                                      SGX544_PRIMARY_CODE_WORDS)
-#define SGX544_RGN_WORDS            (SGX544_RGN_ENTRIES * SGX544_RGN_ENTRY_WORDS)
-/* one core's array, rounded to the stride's alignment */
-#define SGX544_RGN_CORE_STRIDE_BYTES \
-   ((SGX544_RGN_WORDS * 4u + SGX544_RGN_CORE_ALIGN - 1u) / SGX544_RGN_CORE_ALIGN * \
-    SGX544_RGN_CORE_ALIGN)
+#define SGX544_RGN_WORDS_MAX        (SGX544_RGN_ENTRIES_MAX * SGX544_RGN_ENTRY_WORDS)
 /* The TA's background programs' rows in a render job, as the blit's
  * (RJ_PDS_ROWS); the kernel reads the programs from the block. */
 #define SGX544_RENDER_BG_PDS_ROWS   3u
@@ -132,17 +128,31 @@ uint32_t sgx544_pds_doutu(unsigned row);
 
 void sgx544_bg_block(uint32_t secondary_va, uint32_t pctl, uint32_t primary_va,
                      unsigned w, unsigned h, uint32_t out[SGX544_BG_WORDS]);
-/* the region array for tiles_x x tiles_y 32-pixel tiles, each tile's
- * stream at stream_base + k * 64 in entry order; false if out of range */
-bool sgx544_region_array(unsigned tiles_x, unsigned tiles_y, uint32_t stream_base,
-                         uint32_t request_base, uint32_t out[SGX544_RGN_WORDS]);
-/* The region arrays a frame of tiles_x x tiles_y tiles takes: one for a
- * target within one macrotile or a 3D-only frame (the form every such run
- * took), SGX544_TA_CORES for a TA pass over more than one macrotile (the
- * only form that draws past the first, round 27). */
-unsigned sgx544_region_cores(unsigned tiles_x, unsigned tiles_y, bool ta);
+/* The tiling of a w x h target (sgx544_words.h, the region array) */
+struct sgx544_tiling {
+   unsigned tiles_x, tiles_y; /* the target's tiles */
+   unsigned grid;             /* macrotiles a side: 2 or 4 */
+   unsigned mt_x, mt_y;       /* a macrotile's tiles a side */
+   unsigned pad_x, pad_y;     /* the grid's tiles a side: grid * mt */
+   unsigned entries;          /* the array's: pad_x * pad_y */
+};
+/* false for an empty target or one past SGX544_TARGET_PX_MAX */
+bool sgx544_tiling(unsigned w, unsigned h, struct sgx544_tiling *t);
+/* the number of the macrotile in grid column gx and row gy */
+unsigned sgx544_mt_number(unsigned grid, unsigned gx, unsigned gy);
+/* the region array of a tiling, t->entries of them: each tile inside the
+ * target its stream at stream_base + k * 64, k counting in entry order */
+void sgx544_region_array(const struct sgx544_tiling *t, uint32_t stream_base,
+                         uint32_t request_base, uint32_t *out);
+/* The region arrays a frame takes: one for a target within one macrotile or
+ * a 3D-only frame (the form every such run took), SGX544_TA_CORES for a TA
+ * pass over more than one macrotile (the only form that draws past the
+ * first, round 27). */
+unsigned sgx544_region_cores(const struct sgx544_tiling *t, bool ta);
+/* one core's array in bytes, rounded to the stride's alignment */
+uint32_t sgx544_region_core_bytes(const struct sgx544_tiling *t);
 /* region_headers_core_stride for that many arrays: 0 for one */
-uint32_t sgx544_region_core_stride(unsigned cores);
+uint32_t sgx544_region_core_stride(const struct sgx544_tiling *t, unsigned cores);
 /* a tile's stream naming one object whose ISP words are at isp_va */
 void sgx544_stream(uint32_t isp_va, uint32_t request_base,
                    uint32_t out[SGX544_STREAM_WORDS]);
@@ -272,8 +282,9 @@ struct sgx544_frame {
 
    /* what the stages write, for the caller to put at va */
    uint32_t bg[SGX544_BG_WORDS];
-   uint32_t rgn[SGX544_RGN_WORDS];
-   uint32_t streams[SGX544_RGN_ENTRIES * SGX544_STREAM_STRIDE_WORDS];
+   struct sgx544_tiling tiling;
+   uint32_t rgn[SGX544_RGN_WORDS_MAX];
+   uint32_t streams[SGX544_RGN_ENTRIES_MAX * SGX544_STREAM_STRIDE_WORDS];
    unsigned n_streams;
    uint32_t object[SGX544_OBJ_WORDS];
    uint32_t secondary[SGX544_SECONDARY_WORDS];

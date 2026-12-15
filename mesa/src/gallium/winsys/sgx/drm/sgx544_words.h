@@ -100,22 +100,35 @@
 /* ---- the region array (the region headers the 3D walks) ----------------- */
 
 /*
- * 64 entries of 12 bytes, 32-pixel tiles, x fastest in halves of four
- * columns: entry i is half i / 32 (columns 4-7 in the second), column
- * (i % 4) + 4 * half, row (i % 32) / 4. The TA rewrites the first and last
- * marks itself; a 3D-only render needs them set (sgx544-a31.md, RT15).
+ * The tiles are 32 x 32 pixels. The tiling splits the target into a grid of
+ * macrotiles, 2 x 2 or 4 x 4, each of mt_x x mt_y tiles. The array holds one
+ * entry of 12 bytes per tile of the whole grid (grid * mt_x by grid * mt_y
+ * tiles, past the target's edge too), macrotile by macrotile, and each
+ * macrotile's entries row by row, x fastest. Macrotile m covers grid column
+ * and row given by its number's bits (SGX544_RGN_W0_MT_*). A macrotile's side
+ * in tiles is ((tiles + 1) / 2 + 3) & ~3 in the 2 x 2 grid and
+ * ((tiles + 3) / 4 + 3) & ~3 in the 4 x 4 one. The TA rewrites the first and
+ * last marks itself; a 3D-only render needs them set (sgx544-a31.md, RT15
+ * and rounds 15, 25 and 32).
  */
-#define SGX544_RGN_ENTRIES                 64u
 #define SGX544_RGN_ENTRY_WORDS             3u
-#define SGX544_RGN_HALF_ENTRIES            32u
-#define SGX544_RGN_HALF_COLS               4u
-#define SGX544_RGN_COLS_MAX                8u
-#define SGX544_RGN_ROWS_MAX                8u
-#define SGX544_RGN_ROW_HALF                4u  /* rows 4-7 carry Y_HIGH */
 #define SGX544_TILE_PX                     32u /* the render's tiles */
-/* A macrotile: 4 x 4 tiles (128 x 128 pixels), one quarter of the array,
- * entries 16m to 16m + 15 (sgx544-a31.md, rounds 22 and 25) */
-#define SGX544_MACROTILE_TILES             4u
+#define SGX544_MT_GRID_SMALL               2u  /* macrotiles a side */
+#define SGX544_MT_GRID_LARGE               4u
+#define SGX544_MT_SIDE_ALIGN               4u  /* a macrotile's side, in tiles */
+/* a macrotile's tiles go in blocks of this many a side (round 32) */
+#define SGX544_MT_BLOCK_TILES              SGX544_MT_SIDE_ALIGN
+/* The 4 x 4 grid from this many target tiles (640 x 480 pixels and up) */
+#define SGX544_MT_GRID_LARGE_MIN_TILES     300u
+/* The largest target tried (round 32): the panel's 2048 pixels a side */
+#define SGX544_TARGET_PX_MAX               2048u
+#define SGX544_TARGET_TILES_MAX            (SGX544_TARGET_PX_MAX / SGX544_TILE_PX)
+/* The array's entries at most: the largest grid at the largest target */
+#define SGX544_RGN_MT_SIDE_MAX \
+   ((((SGX544_TARGET_TILES_MAX + SGX544_MT_GRID_LARGE - 1u) / SGX544_MT_GRID_LARGE) + \
+     SGX544_MT_SIDE_ALIGN - 1u) / SGX544_MT_SIDE_ALIGN * SGX544_MT_SIDE_ALIGN)
+#define SGX544_RGN_ENTRIES_MAX \
+   (SGX544_MT_GRID_LARGE * SGX544_RGN_MT_SIDE_MAX * SGX544_MT_GRID_LARGE * SGX544_RGN_MT_SIDE_MAX)
 /*
  * Per-core arrays (region_headers_core_stride, sgx544-a31.md, "Twenty-
  * seventh round"): the TA runs on both cores of the SGX544MP2, each marking
@@ -128,15 +141,14 @@
 #define SGX544_RGN_CORE_STRIDE_MAX         0x40000u
 #define SGX544_RGN_COORD_PX                16u /* the coordinates' unit */
 
-/* Word 0. */
-#define SGX544_RGN_W0_Y_MASK               GENMASK(3, 0)   /* row, 16-pixel units */
+/* Word 0. The coordinates' widths are inferred: wide enough for the largest
+ * target run. */
+#define SGX544_RGN_W0_Y_MASK               GENMASK(7, 0)   /* row, 16-pixel units */
 #define SGX544_RGN_W0_OUTSIDE_SHIFT        9   /* no stream: outside the target */
 #define SGX544_RGN_W0_OUTSIDE_FLAG         BIT(SGX544_RGN_W0_OUTSIDE_SHIFT)
-#define SGX544_RGN_W0_Y_HIGH_SHIFT         12  /* rows 4-7 */
-#define SGX544_RGN_W0_Y_HIGH_FLAG          BIT(SGX544_RGN_W0_Y_HIGH_SHIFT)
-#define SGX544_RGN_W0_X_HIGH_SHIFT         13  /* the second half, columns 4-7 */
-#define SGX544_RGN_W0_X_HIGH_FLAG          BIT(SGX544_RGN_W0_X_HIGH_SHIFT)
-#define SGX544_RGN_W0_X_MASK               GENMASK(19, 16) /* column, 16-pixel units */
+/* The macrotile's number: in the 2 x 2 grid b12 its row and b13 its column */
+#define SGX544_RGN_W0_MT_MASK              GENMASK(15, 12)
+#define SGX544_RGN_W0_X_MASK               GENMASK(23, 16) /* column, 16-pixel units */
 #define SGX544_RGN_W0_FIRST_SHIFT          26  /* the first entry */
 #define SGX544_RGN_W0_FIRST_FLAG           BIT(SGX544_RGN_W0_FIRST_SHIFT)
 /* The last entry with a stream carries b28 and b31 together; what each

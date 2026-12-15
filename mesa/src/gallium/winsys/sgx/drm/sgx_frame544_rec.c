@@ -294,7 +294,8 @@ sgxws_544_build(struct sgxws_ctx *c)
    const struct sgxws_dev *dev = c->dev;
    const unsigned bg_pds_bytes = SGX544_RENDER_BG_PDS_ROWS * SGX544_PDS_ROW_WORDS * 4;
    uint32_t w[SGX544_CLEAR_PROGRAM_WORDS], key[3];
-   unsigned n, tiles_x, tiles_y;
+   struct sgx544_tiling tl;
+   unsigned n;
    int e;
 
    if (sgxws_target_twiddled(&c->target) || c->target.samples > 1) {
@@ -328,11 +329,9 @@ sgxws_544_build(struct sgxws_ctx *c)
       .window_log2 = dev->usse_window_log2,
       .base_index = dev->usse_base_index[1],
    };
-   tiles_x = (f->width + SGX544_TILE_PX - 1) / SGX544_TILE_PX;
-   tiles_y = (f->height + SGX544_TILE_PX - 1) / SGX544_TILE_PX;
-   if (tiles_x > SGX544_RGN_COLS_MAX || tiles_y > SGX544_RGN_ROWS_MAX) {
-      mesa_loge("sgx: SGX544: a %ux%u target is past the region array's %u x %u tiles",
-                f->width, f->height, SGX544_RGN_COLS_MAX, SGX544_RGN_ROWS_MAX);
+   if (!sgx544_tiling(f->width, f->height, &tl)) {
+      mesa_loge("sgx: SGX544: a %ux%u target is past the %u pixels a side run",
+                f->width, f->height, SGX544_TARGET_PX_MAX);
       return -E2BIG;
    }
 
@@ -356,10 +355,11 @@ sgxws_544_build(struct sgxws_ctx *c)
     * and object above it in the same ring (offsets from its 1 MiB) */
    f->va.bg_block = reserve(c, SGXWS_FRAME_GEN, SGX544_BG_BLOCK_BYTES, ALIGN_BLOCK);
    /* room for every core's array (sgx544_region_cores) */
-   f->va.region_headers = reserve(c, SGXWS_FRAME_GEN, SGX544_TA_CORES * SGX544_RGN_CORE_STRIDE_BYTES,
+   f->va.region_headers = reserve(c, SGXWS_FRAME_GEN,
+                                  SGX544_TA_CORES * sgx544_region_core_bytes(&tl),
                                   ALIGN_BLOCK);
    f->va.streams = reserve(c, SGXWS_FRAME_GEN,
-                           tiles_x * tiles_y * SGX544_STREAM_STRIDE_BYTES, ALIGN_BLOCK);
+                           tl.tiles_x * tl.tiles_y * SGX544_STREAM_STRIDE_BYTES, ALIGN_BLOCK);
    f->va.object = reserve(c, SGXWS_FRAME_GEN, SGX544_OBJ_WORDS * 4, ALIGN_BLOCK);
    f->va.pds_secondary = reserve(c, SGXWS_FRAME_PDS_PIX,
                                  MAX2(SGX544_SECONDARY_WORDS * 4, bg_pds_bytes), ALIGN_PDS);
@@ -400,7 +400,7 @@ sgxws_544_build(struct sgxws_ctx *c)
          return -E2BIG;
       }
       pds[SGX544_OBJ_PRIMARY_WORD] = sgx544_pds_primary_word(pri_va);
-      sgx544_ta_block(pds, tiles_x, tiles_y, block);
+      sgx544_ta_block(pds, tl.tiles_x, tl.tiles_y, block);
       n = sgx544_ta_state_task(block, task);
       d->use_state = cached_code(c, true, block, SGX544_TA_BLOCK_WORDS, task, n);
       d->n_streams = r->attrs;
@@ -428,7 +428,7 @@ sgxws_544_build(struct sgxws_ctx *c)
    put(c, SGXWS_FRAME_GEN, f->va.bg_block, f->bg, SGX544_BG_WORDS);
    for (unsigned k = 0; k < f->region_cores; k++)
       put(c, SGXWS_FRAME_GEN, f->va.region_headers + k * f->job.region_core_stride, f->rgn,
-          SGX544_RGN_WORDS);
+          f->tiling.entries * SGX544_RGN_ENTRY_WORDS);
    put(c, SGXWS_FRAME_GEN, f->va.streams, f->streams, f->n_streams * SGX544_STREAM_STRIDE_WORDS);
    put(c, SGXWS_FRAME_GEN, f->va.object, f->object, SGX544_OBJ_WORDS);
    put(c, SGXWS_FRAME_PDS_PIX, f->va.pds_secondary, f->secondary, SGX544_SECONDARY_WORDS);

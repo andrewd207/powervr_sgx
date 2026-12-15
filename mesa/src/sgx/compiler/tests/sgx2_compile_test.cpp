@@ -390,6 +390,34 @@ TEST_F(sgx2_compile_test, vertex_position)
    EXPECT_EQ(out.n_consts, 0u);
 }
 
+/* gl_Position = vec4(a.xyz, 1.0), sgx_tri544's w1: the blit's working
+ * vertex task (sgx544-a31.md round 14, j1) moves x, y, z and sets w = 1.0
+ * with a limm */
+TEST_F(sgx2_compile_test, vertex_position_w1)
+{
+   start_vertex();
+   nir_variable *in = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+   nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                           VARYING_SLOT_POS);
+   nir_def *a = nir_load_var(&b, in);
+   nir_store_var(&b, pos,
+                 nir_vec4(&b, nir_channel(&b, a, 0), nir_channel(&b, a, 1),
+                          nir_channel(&b, a, 2), nir_imm_float(&b, 1.0)),
+                 0xf);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), std::string(
+      "or r0, pa0, #0 [skipinv]\n"
+      "or r1, pa1, #0 [skipinv]\n"
+      "or r2, pa2, #0 [skipinv]\n"
+      "limm r3, #1065353216 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+      "or o1, r1, #0 [skipinv]\n"
+      "or o2, r2, #0 [skipinv]\n"
+      "or o3, r3, #0 [skipinv]\n"
+   ));
+   EXPECT_EQ(out.n_out_regs, 4u);
+}
+
 TEST_F(sgx2_compile_test, vertex_varying_and_vec2)
 {
    start_vertex();

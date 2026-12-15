@@ -284,7 +284,7 @@
 /* DOUTU word 1 of a textured pixel task: 0xa, b3 more than the untextured's */
 #define SGX544_DOUTU_W1_RAW_TEXTURED       0x0000000au
 /* The DOUTI's data word (a row's DS0 word 0). The working words are 0x02400800
- * (2 components of set 0) and 0x02c00800 (4); the stock's 0x0000f800 samples
+ * (2 components of set 0) and 0x02c00800 (4); 0x0000f800 samples
  * with no iteration. */
 #define SGX544_DOUTI_SAMPLE_SHIFT          11  /* a sample of set 0 follows (the DOUTT) */
 #define SGX544_DOUTI_SAMPLE_FLAG           BIT(SGX544_DOUTI_SAMPLE_SHIFT)
@@ -385,7 +385,7 @@
 #define SGX544_EMIT_LO_L_MASK              GENMASK(25, 21)
 #define SGX544_EMIT_LO_L_VAL_PBE           25u
 #define SGX544_EMIT_LO_RPT_MASK            GENMASK(20, 16)
-/* The end-of-tile emit's high word: 0xfb240000, the stock copy's per-tile
+/* The end-of-tile emit's high word: 0xfb240000, the copy's per-tile
  * emit and every working TA render of the blit (hia=0xfb240000). The
  * event's high half with low half 0x0002 (0xfb200002) is a --copy run's
  * (C 2026-12-15; the change alone untested). */

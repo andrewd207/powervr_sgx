@@ -417,9 +417,11 @@ sgx544_ta_empty_task(uint32_t out[SGX544_TA_EMPTY_TASK_WORDS])
 }
 
 unsigned
-sgx544_vertex_task(const uint64_t *body, unsigned n, uint32_t *out, unsigned max)
+sgx544_vertex_task(const uint64_t *body, unsigned n, unsigned n_out, uint32_t *out,
+                   unsigned max)
 {
-   unsigned words = 2 * (n + 2);
+   unsigned pad = n_out < SGX544_TA_VERTEX_OUT_REGS ? SGX544_TA_VERTEX_OUT_REGS - n_out : 0;
+   unsigned words = 2 * (n + pad + 2);
 
    if (words > max || !usse2(out, USSE2_TASK_START))
       return 0;
@@ -427,6 +429,11 @@ sgx544_vertex_task(const uint64_t *body, unsigned n, uint32_t *out, unsigned max
       out[2 + 2 * i] = (uint32_t)body[i];
       out[3 + 2 * i] = (uint32_t)(body[i] >> 32);
    }
+   /* the outputs the program leaves: 0, not the last vertex's words (the
+    * output select reads all of them as the colour set) */
+   for (unsigned k = 0; k < pad; k++)
+      if (!usse2(out + 2 * (1 + n + k), "limm o%u, #0", n_out + k))
+         return 0;
    if (!usse2(out + words - 2, USSE2_VERTEX_EMIT))
       return 0;
    return words;

@@ -166,16 +166,18 @@ sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask)
 }
 
 uint32_t
-sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code, unsigned n)
+sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code, unsigned n,
+                   unsigned n_out)
 {
-   unsigned max = 2 * (n + 2 + SGX544_CLEAR_PROGRAM_TAIL_NOPS), words = 0;
+   unsigned max = 2 * (n + 2 + MAX2(SGX544_CLEAR_PROGRAM_TAIL_NOPS, SGX544_TA_VERTEX_OUT_REGS)),
+            words = 0;
    uint32_t *w = malloc(max * sizeof(*w)), va = 0;
 
    if (!w)
       return 0;
    if (vertex) {
-      /* phas.i, the body, the vertex emit */
-      words = sgx544_vertex_task(code, n, w, max);
+      /* phas.i, the body, the unwritten outputs' limms, the vertex emit */
+      words = sgx544_vertex_task(code, n, n_out, w, max);
    } else {
       /* the program as compiled (fa440700 first, nop [end] last), then
        * nops after the end, as the clear's */

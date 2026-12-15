@@ -356,6 +356,8 @@ static const uint32_t gold_ta_vtask[] = {
 /* the body the vertex task wraps: gold_ta_vtask's words 2-17 */
 #define T_VTASK_BODY_FIRST 2u
 #define T_VTASK_BODY_INSTRS 8u
+/* its moves and limm of the position, o0-o3 */
+#define T_VTASK_POS_INSTRS 4u
 
 /* ---- the blit's address formulas ---- */
 
@@ -607,9 +609,24 @@ test_ta(void)
    for (unsigned i = 0; i < T_VTASK_BODY_INSTRS; i++)
       body[i] = gold_ta_vtask[T_VTASK_BODY_FIRST + 2 * i] |
                 (uint64_t)gold_ta_vtask[T_VTASK_BODY_FIRST + 2 * i + 1] << 32;
-   n = sgx544_vertex_task(body, T_VTASK_BODY_INSTRS, w, ARRAY_LEN(w));
+   n = sgx544_vertex_task(body, T_VTASK_BODY_INSTRS, SGX544_TA_VERTEX_OUT_REGS, w,
+                          ARRAY_LEN(w));
    compare("vertex task", w, n, gold_ta_vtask, ARRAY_LEN(gold_ta_vtask), NULL);
-   check("vertex task too big refused", sgx544_vertex_task(body, T_VTASK_BODY_INSTRS, w, 8), 0);
+   check("vertex task too big refused",
+         sgx544_vertex_task(body, T_VTASK_BODY_INSTRS, SGX544_TA_VERTEX_OUT_REGS, w, 8), 0);
+   /* a body that writes the position alone (its first four moves, o0-o3):
+    * o4-o7 are set to 0 by limm, the emit last */
+   n = sgx544_vertex_task(body, T_VTASK_POS_INSTRS, T_VTASK_POS_INSTRS, w, ARRAY_LEN(w));
+   check("vertex task, position only: words", n, ARRAY_LEN(gold_ta_vtask));
+   for (unsigned k = T_VTASK_POS_INSTRS; k < SGX544_TA_VERTEX_OUT_REGS; k++) {
+      uint32_t limm[2];
+
+      blit_limm_o(k, 0, limm);
+      check("vertex task, position only: limm o<k>, #0 low", w[2 + 2 * k], limm[0]);
+      check("vertex task, position only: limm o<k>, #0 high", w[3 + 2 * k], limm[1]);
+   }
+   check("vertex task, position only: emit low", w[n - 2], gold_ta_vtask[n - 2]);
+   check("vertex task, position only: emit high", w[n - 1], gold_ta_vtask[n - 1]);
 
    /* the whole stage */
    struct sgx544_frame f = {

@@ -194,10 +194,17 @@ rlp h27-31=0x0e dst:reg:bank=h0-1+h19,num=l21-27,table=dst:g src1:reg:bank=l30-3
 # The condition fields, the ALU op and the predicate destination are where the
 # SGX545 has them (usse1-fit, all 142 words of the corpus). h12-15 holds 0, 4,
 # 8 or 12 in the compiler's test words and the page leaves its meaning open.
+#
+# 2026-12-14 (the control-flow lab): testmask's h4-5 is the type field, not
+# chan -- docs/ISA.md gives chan to test only, and type (0 byte, 1 word,
+# 2 dword) to testmask only. All 25 testmasks of the lab read h4-5 = 2,
+# dword, the SGX545's only corpus type, so the form names the two bits it
+# has and h6, which no word ever set, prints raw. The rest of the class is
+# unchanged: the 42 test/testmask words of the lab decode with these fields.
 # --------------------------------------------------------------------------
 
 test h27-31=0x09 combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:pred:pdst:p chan:h4-6:g h12_15:h12-15:g
-testmask h27-31=0x0f combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:pred:pdst:p chan:h4-6:g h12_15:h12-15:g
+testmask h27-31=0x0f combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:pred:pdst:p type:h4-5:p h12_15:h12-15:g
 
 # --------------------------------------------------------------------------
 # 0x14, 0x15, 0x1a, the integer classes: ima16, imae, ima32.

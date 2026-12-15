@@ -295,6 +295,181 @@ swizzle on src1 (h1), `0201ffff fa140000` `smlsi #2, #1, #-1, #-1 [nosched]` (h1
 the increments set the way they run; the open microkernel already does this on the
 SGX545.
 
+### Control flow from the compiler (C 2026-12-14)
+
+The class table above says the test classes (0x09, 0x0f) and the special class's branch
+forms keep the USSE1 layout. This section checks that against the stock compiler's own
+output on forms the old corpus did not cover, and reads what is new. One construct per
+shader, families changing one property at a time, in
+`firmware/work/usse2/lab/flow/` (`f_if.glsl`, `f_loop.glsl`, `f_disc.glsl`, `f_sel.glsl`,
+`f_cmp.glsl`, `f_whilef.glsl`, outputs `o_if` to `o_whilef`): 42 test/testmask words, 11
+branch words, 26 nops. Bodies are three ops each and conditions read uniforms and
+varyings, so nothing folds. **corpus** and **usse1-fit** are this page's own kinds;
+nothing here is hardware.
+
+**What the compiler emits per construct.**
+
+| construct | words | branch? |
+|---|---|---|
+| `if`, `if/else`, nested `if` (two levels), `?:` | a **testmask** (0x0f) writes a per-lane mask, then a select word | no |
+| nested `if` (three levels) | a **test** (0x09, p0) for the outer condition and one `(!p0) br`; the two inner conditions stay testmasks | yes |
+| `for`, constant count (2, 4, 8) | a **test** (p0) at the bottom and `(p0) br` back to the head | yes |
+| loop with `break` on a uniform | a **test** (ge) + `(p0) br` past the end at the head; a **test** (lt) + `(p0) br` back at the bottom | yes |
+| `while`, uniform bound | an entry **test** (lt) + `(p0) br` into the loop; a zero-trip exit (unconditional `br` past the end, vertex; `(!p0) br` to the last instruction, fragment); a bottom **test** + `(p0) br` back | yes |
+| `discard` | a **test** writing p1 with the inverted condition, then a nop placeholder | no |
+| `any` / `all` of a compare | a **testmask**, the same six conditions as the scalar compares | no |
+| `step` | a **testmask**, aluop 2, ge | no |
+| `sign` | no test word at all: class 0x07/0x08 moves and class 0x01 ops | no |
+
+The `if` family is if-converted: the select word after the testmask is a class 0x05 word
+in `fif`, `fifelse` and `fnest2` (`dfd41b85 28c40010`, `8fb48780 28c40010`,
+`90144382 28c40111`) and a class 0x07 move in `fsel` and `fbranch_vice`
+(`0ff40f40 38800d00`). Class 0x05 is the move class the bitwise section calls unknown on
+USSE2, so the select's own fields are not read here. Flipping the condition changes only
+the testmask's condition bits: `fif` (gt) and `fif_not` (le) differ in the testmask only,
+with the same select word `dfd41b85 28c40010` in both; the same holds for `fifelse`
+against `fifelse_swap` and for `fnest2` against `fnest2_flip`. The loop-count sweep
+(2, 4, 8) changed nothing in the branch words — `000ffff9 f9000040` in all three — so
+the count lives in the body, not the branch; that sweep proves nothing about the count
+and says only that the branch is count-independent.
+
+**Predicates.** A test (0x09) writes its predicate destination h2-3: p0 in the 13 words
+that guard a branch, if or loop, and p1 in all 4 discard words, with the inverted keep
+condition (`if (a.x > b.y) discard` writes le, keep = !(a > b)). A testmask (0x0f) never
+writes a predicate — h2-3 reads 0 in all 25 — its mask goes to the dst slot. A branch
+reads its predicate in h24-26: 0 unconditional (1 word, `fwhile`'s exit), 1 p0 (8 words)
+or 5 !p0 (2 words, `fwhile_f`'s entry and `fnest3`'s outer if); the disassembler's pred
+table covers all three. The condition fields are the SGX545's: h7 combine (1 AND, 0 OR),
+h8-9 zero (1 zero, 2 nonzero), h10-11 sign (1 set, 2 clear), and the six GLSL comparisons
+map onto the SGX545's six conditions exactly — lt = set/nonzero/AND, le = set/zero/OR,
+eq = none/zero/AND, ne = none/nonzero/AND, gt = clear/nonzero/AND, ge = clear/zero/OR
+(the six testmasks of `f_cmp.glsl` share one low word and move only these bits).
+
+The fieldmap over that family, each field varied alone over the six comparisons:
+
+    s: 6 variants, 3 distinct values, class 0x0f
+      h7   varies
+      h8   varies
+      h9   varies
+      h10  s[0]
+      h11  s[1]
+    fields:
+      s[0..1] at h10-h11
+    confounders: h7 h8 h9
+    note: fewer than 4 distinct values; call the fields probable
+
+    z: 6 variants, 2 distinct values, class 0x0f
+      h7   varies
+      h8   z[0]
+      h9   ~z[0]
+      h10  varies
+      h11  varies
+    fields:
+      z[0..0] at h8-h8
+      z[0..0] at h9-h9 (inverted)
+    confounders: h7 h10 h11
+    note: fewer than 4 distinct values; call the fields probable
+
+    m: 6 variants, 2 distinct values, class 0x0f
+      h7   m[0]
+      h8   varies
+      h9   varies
+      h10  varies
+      h11  varies
+    fields:
+      m[0..0] at h7-h7
+    confounders: h8 h9 h10 h11
+    note: fewer than 4 distinct values; call the fields probable
+
+Each run is the only field in its range with no `warn:`, so the positions are the
+SGX545's; the sign field has three distinct values and the other two have two, so by the
+tool's rule these are **probable**, not confirmed. The zero run's h9 line is the label's
+artifact: zero takes only the values 1 and 2 in these comparisons, so its two bits are
+complements and the second line is the same field.
+
+**The ALU op (l14-19)** takes two values in these words: fsub (14) for the float and int
+compares and the `while` and `for` counters of `ffor2`/`ffor8`/`fwhile`, and alu02 (2)
+for the `fbrk` counter tests, the `fnest2`/`fnest3` outer tests and `step`. The SGX545
+table names no op for 0x02, and the SGX545 corpus's loop counters used it too. No
+property varied moved it alone — `ffor2` and `ffor8` use 14 where `ffor4` uses 2 — so
+which compare gets which op is the compiler's choice, not a field. h12-15 holds 8 or 12
+in these 42 words (the old corpus also had 0 and 4), with no pattern; chan h4-6 holds 0,
+1 or 2, and 2 in every testmask — both still **unknown**, as above. h4-5 = 2 in all 25
+testmasks is the SGX545's dword type, its only corpus type.
+
+One oddity, recorded and not chased: `fnest2` writes p0 with the test at word 5, and no
+branch reads it — the two select words' pred field is 0. Either the p0 is dead or the
+class 0x05 word reads it through a field this page does not decode. **open**.
+
+**Branch targets.** The listing's index column is decimal (usse2c writes `%04u`), one
+line per 64-bit instruction, and `main N` counts those lines. A br's 20-bit signed target
+l0-19 counts **instructions**, **relative to the branch's own index**, sign-extended from
+bit 19. Every back-edge lands exactly on the loop head: `ffor2/4/8` br@9 -7 → 2 (the
+fadd); `fbrk` br@11 -9 → 2 (the test); `fwhile` br@13 -7 → 6 (the fadd); `fwhile_f`
+br@11 -7 → 4 (the fadd). Forward targets land on the instruction past the end — `fbrk`
+br@3 +9 → 12 of a 12-instruction program; `fwhile` br@3 +11 → 14 of 14; `fnest3` br@11
++21 → 32 of 32 — or on the last instruction itself, `fwhile_f` br@1 +12 → 13, the colour
+pack. "Past the end" is the compiler's exit for a loop whose result is already in its
+destination register; `fwhile_f`'s zero-trip branch instead lands ON the pack, so past
+the end is not the only forward target. A 32-bit-word reading is ruled out: the odd
+back-edges (-7, -9) would land mid-instruction. This confirms the reading above ("relative
+to the branch itself") and the hardware table ("relative to the branch, sign-extended
+from bit 19"). One caveat for the tools: the disassembler reads the IDX column as hex, so
+for programs of ten instructions or more its printed target is off (`fbrk`'s br at index
+11 prints -> 8 where the true target is 2); the check above is by hand on the decimal
+indices. The `ba` form was not exercised: no shader here calls a function.
+
+`fnest3`'s false path (c <= 0.25) jumps past the epilogue that writes gl_Position (words
+30-31, the same two vmov words `fif` ends with). Whether that is correct for a shader
+whose output is written only there is a dataflow question this page does not answer, and
+the class 0x05/0x07 words between 12 and 31 are not decoded here. **open**.
+
+**discard.** `if (cond) discard` compiles to a test writing the keep predicate **p1**
+with the inverted condition, then a nop placeholder:
+
+| shader | test word | condition (keep) | aluop |
+|---|---|---|---|
+| `if (a.x > b.y) discard` | `a0008100 488cc515` | le | 2 |
+| `if (a.x < b.y) discard` | `a0008100 488cc915` | ge | 2 |
+| `if (a.x == b.y) discard` | `a0008100 488cc295` | ne | 2 |
+| `if (u.x > 0.5) discard` | `d003828c 48898505` | le | 14 |
+
+Then `00000000 f8000140` (nop, h18 clear, h8 set) at index 1, then the colour computation
+and pack. No instruction in the compiled program kills a pixel. On the SGX545 the
+draw-time builder replaces the discard nop with `atst8` predicated on p1 and splits the
+program into two phases (ISA.md); the same division of labour is the natural reading
+here, though the A31 driver's finalizer is not observable from this harness.
+**probable**. The libusc parameter block marks the shader: word 0 is `0x00020924` in all
+four discard shaders and `0x00020104` in every non-discard one — bits 5 and 11 (0x820),
+the same two bits ISA.md records for the SGX545's compile flags (b5 = visibility
+feedback, b11 = discard). **corpus**.
+
+**usse1-fit per form.**
+
+- test (0x09): **yes** — condition, aluop and pdst decode with the SGX545 tables in all
+  17 words, and the operand slots decode too (`fdisc_gt` reads pa2 and pa0). Bits the
+  tables do not explain: h12-15, chan h4-6, and h18/h19/h0, which the compiler's words
+  set but no table names.
+- testmask (0x0f): **yes** — the same fields in all 25 words; h4-5 = 2 (dword) in every
+  one.
+- br (0x1f, op 1): **yes except the target width** — l0-19 (20 bits) where the SGX545 has
+  l0-17 (18 bits); op h6-8 = 1, pred h24-26, link h9 and syncend h23 all match. This is
+  the page's known one difference.
+- ba (0x1f, op 0): not emitted by the compiler in any shader here; the page's note that
+  it is unknown on USSE2 stands.
+- the nop placeholder: decodes as nop (h6-8 = 5) with h8 = 1; h8 is set in every corpus
+  nop (`f8000940`, `f8040140`) and is not listed on the SGX545. An unknown bit, not a
+  difference.
+
+The class table's rows for 0x09/0x0f and 0x1f stand as they are.
+
+Two probes are written to be run, not run (`lab/flow/probe/`): `a_pred.txt`, a test
+setting p0 then two predicated `limm o0` guarded by p0 and !p0, to settle whether a
+predicated limm honours its predicate (expected o0 = 0x111 honoured, 0x222 ignored); and
+`b_br.txt`, a forward `br #2` over one `limm o0`, to settle the target units on hardware
+(expected o0 = 0x515 for instruction units relative to the branch, 0x222 for 32-bit word
+units, a fault for next-instruction relative).
+
 ## The float classes
 
 ### 0x00-0x01: the float multiply-add family (oracle, 2026-12-13, revised 2026-12-13, sources swept 2026-12-13)

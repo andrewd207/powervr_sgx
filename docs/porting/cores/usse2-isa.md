@@ -3358,6 +3358,83 @@ words in `tests/known.txt` as indices 100-10e. Manifests (`usse2/lab/smp/`):
 dim, dst and coord runs warn on program length by design and are reading aids, not
 evidence.
 
+### 0x1c, the read in sequence: operand widths, the wait, and probes (oracle, 2026-12-16)
+
+**Status: spec side, 2026-12-16. Nothing here has run on the GPU.** The section above
+reads the smp word alone. This one asks what the words *around* it must be for the
+read to execute: how many registers each operand takes, when a wait is needed and
+which one, and what a minimal hardware probe is. The corpus is our own GLSL, the
+`smpc_*` family in `gen.py` (`texture()` → `smp_seq()`; each shader declares only what
+it uses, so all of them compile; outputs in `usse2/lab/smp/geno/`). Manifests in
+`tools/usse2/manifests/`: `smp-lod-frag` (no warn), `smp-pair-seq` (its first two members), `smp-dst-bank` (no warn, but its members differ in the lod mode too),
+`smp-drc`, `smp-dim-seq` and `smp-mask` (reading aid members, each says which).
+Words outside the family are named by file. The probes are
+`usse2/lab/smp/probe/seq_*.asm`, assembled by `sgx2-asm -c sgx544` to the words cited.
+Every word cited is class 0x1c.
+
+**Operand widths (confirmed for the destination; probable for the rest).** The
+coordinate, the destination, the state and the lod source are **one register each**.
+Their numbers count register pairs except for a top bit that extends them, but S2E
+h16 does not extend a number at all: it is 1 exactly when S2N is 0, so it is a marker
+bit on the zero (the unused-source pattern), whatever bank S2B names. The others:
+- coordinate, CN l14-20 counts pairs: a product in pa0-pa1 reads 0, a swizzle at
+  pa2-pa3 reads 1, and the internal r124 (i0) reads 62 with CB1 h18 set
+  (l6o's cube words) -- r124 > 63 needs h18, and l14-20 alone cannot hold it.
+  CB0 h2 is the bank's low bit (0 r, 1 pa); the r0 words (`…0400`) are the
+  separate ones a second read writes in r. **probable**: no fieldmap reaches the top.
+- destination, DN l21-27 with DB h7: 0 and 1 are pair 0 and pair 1 -- the two reads
+  of one frame are `e001c404` and `e001c484` -- and h7 is the bank (0 r, 1 pa). 32 is
+  l8 and l23 set with l27, i.e. l8-l24 as a 17-bit field whose l26 is the zero point
+  (register 64), so 32 needs the bit above it (`e001c484`, h16). Run `smp-pair-seq`
+  (the frame's two reads, values 0 and 32).
+- state, S1N l7-13 with S1B l30-31 (2 = sa) and S1E h17: the compiler names sa pair
+  0 in every word, the same word for one sampler and for a second one; four samplers
+  and two uniforms give byte-identical words (`sam2.glsl`, `uo.glsl`).
+- lod source, S2N l0-6, S2B l28-29, S2E h16: the unused pattern (S2B 2, S2E 1,
+  S2N 0) with no lod; sa pair 5 (sa10-sa11) for a bias or a lod from a one-component
+  uniform, with S2E 0. The assembler (`sgx2.xml`) reads h16 as one of the four
+  numbers (`…C1C_H1`, `CB0`, `CB1`) plus the #0 pattern.
+- the coordinate's format: h3 is set by mediump alone (`l6o/q_2d16`, h3 set; every highp read here has it clear).
+- mask h12-15 and the wait's h19 move only with a post-wait use (below).
+
+**The wait, `wdf` (oracle).** The compiler appends `wdf` to every read whose result it uses arithmetically, at the first use, and carries the read's drc:
+- two reads with independent coordinates share one wdf with drc 0 (`smpc_two2`: `e001c404` at 1 and `e001c484` at 3, one `f9200000` after the second, mask 0 on both);
+- a read whose coordinate is the previous read's result is waited for before the second is issued: read drc 0, `f9200000`, read drc 1, `f9200001` (`smpc_chain`: `e001c404`, `f9200000`, `e0010481`, `f9200001`); the rule is about the register: the one-sampler chain (`my/s_chain1`) and a two-sampler one (`my/s_chain`) differ only in the second read, `e0010481` (r0, sa pair 0) against `e001c401` (pa0, sa pair 2) -- the compiler moves the first texel into a temporary the second reads.
+- drc is h0 of the read and l0-2 of the wait. Run `smp-drc`: the chain's second read against the independent pair's prints `dep[0..0] at h0-h0` and `at h2-h2 (inverted)` (the coordinate bank moves with the register it names; 3 words, a reading aid).
+- the mask h12-15 = 0xc on a read whose texel is waited on and then used as floats (`smpc_use`, `smpc_two2`), 0 on one only waited on for the pack (`smpc_out`, `smpc_copy`) or waited on but used only as the output (`smpc_bias`, `e000c500`); the wait's h19 (l10) is set in the same frames (`f9200800`). **probable**.
+- the wait comes with the first *arithmetic* use, not with the pack: `smpc_out` (3 words: read, wdf) and `smpc_bias`'s frame (6 words: read, wdf, the pack) both wait, so no frame here reads a result without a wait; a read word with no wdf after it is not a frame the compiler makes, and whether hardware needs the wdf at all is untested.
+
+**The modes.** `lod[0..1] at h8-h9` with `lod[1..1] at h23-h23` (skipinv) over none, bias and explicit lod on three 6-word frames (`smp-lod-frag`, no warn), and 1 for a bias and 2 for an explicit lod more often since. The **dimension** is 1 for a 2D read and 2 for the cube: the cube word carries 0x800 in h10-11 where the 2D ones carry 0x400 and the 2D reads of one frame's two words both read 1; a run over frames of different lengths (`smp-dim-seq`) is a reading aid and its 1/2 is read from the words, **probable**. The cube coordinate is i0 (r124, CN 62 with h18); a 2D coordinate is a pair the shader computed, in r or pa.
+
+**The mask h12-15.** Two 6-word frames with a read at index 1 differ only in what happens to the texel: `smpc_use` adds it to a varying (0xc) and `smpc_bias` uses it only as the output's float (`e000c500`, h12-15 = 0) -- and a frame that only copies it (`smpc_copy`, its pack folded to the plain read) is 0. So 0xc is the compiler's mark for a texel waited on and then taken into a general register, **probable**; the move runs with the bank, coordinate and lod bits, so `smp-mask` itself is a reading aid. One bias read gives two words: without a post-wait use it is `e0000584` with the lod source at sa pair 5 (S2N 5), and with one `e000c500` with the lod source at the unused pattern -- the src2 slot moves with the use here and no family moved it alone. Neither word is the one the assembler can write: see the gaps below.
+
+**Projection and the vertex stage.** `texture2DProj(s, v * 2.0)` has **no projective
+bit**: a countdown nop, a multiply by 2, an `frcp` of the w component, a class
+`fop03` word, then the same `smp.2d pa0, pa0, sa0` -- **confirmed**: the 2D word is
+the plain one. A vertex shader's plain `texture2D` is a **lod-2 read**, `f0008005
+e080c604` (as earlier); `texture2DProj`, `texture2DLod` and the cube behave as in
+the fragment stage. The vertex bias form still does not compile, and
+`textureCubeLodEXT` is rejected (no overload).
+
+**The texture state.** The compiler names sa pair 0 in every word. The four state
+words are the draw's to place; `sgx544-a31.md`'s round-45 choice (sa10-sa13, S1N
+5, S1B 2, S1E 0) is the same kind of number. The SGX545's 4-word state in 4
+consecutive sa registers is the reading of that choice, **probable** here: no
+compiler word carries more than its name.
+
+**The minimal sequences** (assembled by `sgx2-asm -c sgx544`; sources in `firmware/work/usse2/lab/smp/probe/`). A read is one word of one register each, so "sample unit N at the coordinate in rA (rB = rA+1), result to rC" is one `smp.2d` with rC as its destination and rA as its coordinate; the register numbers count pairs, so rA is an even register or the internal i<n>. The unit number N is not in the word: the state pair is, and the driver writes the bound texture's four words there. Then the wait, then the use.
+- **2D:** `smp.2d pa0, pa0, sa0` -> `e0000000 e0010484` (the compiler's own, `probe/seq_2d.asm`: nop, read, `wdf` `f9200000`, `or o0, pa0, #0 [rpt=3 skipinv]` `50812009`). The assembler writes `smp.2d pa0, pa0, sa0 [h12_15=0xc]` -> `e0000000 e001c484` for the consumed form.
+- **bias:** `smp.2d.bias pa0, pa0, sa0, sa10 [h12_15=0xc]` -> `f0000005 e000c584`: lod h8-9 = 1 and the lod source at sa10; the compiler's `f0000005 e000c500` differs only in S2E (h16, the source's extension) and in its state slot (see the gaps).
+- **explicit lod:** `smp.2d.lod pa0, pa0, sa0, sa10 [h12_15=0xc]` -> `f0000005 e000c684`, lod 2; the compiler's vertex word `f0008005 e080c604` has the same lod and skipinv.
+- **cube:** `smp.2d pa0, r124, sa0 [h12_15=0xc]` -> `e00f8000 e001c480`, dim 2; the compiler's `e01f0000 e001c800` differs only in h18 (the gaps).
+- **a dependent chain:** `smp.2d pa0, pa0, sa0`, `wdf`, `smp.2d pa0, pa0, sa2 [drc=1]`, `wdf [drc=1]`; the compiler's `e001c404`, `f9200000`, `e0010481`, `f9200001` (`probe/seq_chain.asm`) have drc 0 then 1 like this.
+- **the probe as a task** (`probe/seq_rd.asm`): `nop [nosched]`, the read, `wdf`, `fa440700` (the stock task's own word between sample and output), `or o0, pa0, #0 [rpt=3 skipinv]`, `nop [end]` -- `f8000940`, `e0010484`, `f9200000`, `fa440700`, `50812009`, `f8040140`. The harness sets pa0-pa1 to the texture's centre and puts the four state words at sa0-sa3 before the task runs.
+
+**Assembler gaps found (in `sgx2-asm`, not worked around).** Each line below is its own one-line source (`usse2/lab/smp/probe/gaps.txt` holds them):
+- the smp state slot checks a pair number as a register: `smp.2d.bias pa0, pa0, sa5, sa10` and `smp.2d.bias pa0, pa0, sa0, sa5` both fail ("r5 is odd"), and `smp.2d pa0, sa5, pa0` too. With `sa0`/`sa10`, `smp.2d.bias pa0, pa0, sa0, sa5` writes the compiler's `f0000005 e0000584` (S1E 0, S2E 0, lod 1), and `smp.2d.bias pa0, pa0, sa0, sa10` fails on the lod source instead. So the bias with its uniform at sa pair 5 has no spelling whose state and source are both the compiler's: `f0000005 e000c584` (h16 set) at best.
+- **CB1 (h18)** is never written: `smp.2d pa0, r124, sa0` -> `e00f8000 e0010480`, and `i0` (which parses to r124) gives the same, where the compiler's cube word is `e01f0000 e001c800`. The extension bit needs its own path in `sgx2-isa-encode.c`; i0-i3 likely want their own 3-bit number (an operand with h18 set prints as r124 = i0, so i0 should encode 0).
+- `[copy]` is not an item: the mask's float semantics cannot be said.
+
 ## Newer compilers (1.17)
 
 The tablet's compiler for this core is rev 115 of the 1.9 driver. TI ships a newer

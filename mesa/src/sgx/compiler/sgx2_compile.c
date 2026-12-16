@@ -1802,7 +1802,9 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       return;
    }
    const uint32_t *words = trial ? no_words : c->opts->dep_tex_words[unit];
-   unsigned pa = c->opts->dep_pa0 && !s->n_dep
+   /* the coordinate and the texel in pa0-pa1 when the varying that made it is all the pa there is
+    * (hardware: the pa2 form is wrong on every pixel; sgx544-a31.md "dependent reads") */
+   unsigned pa = c->opts->dep_pa0 && !s->n_dep && c->n_pa_inputs <= S2_DEP_COORD_REGS
                     ? 0
                     : ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS) + S2_DEP_COORD_REGS * s->n_dep;
    nir_legacy_src ls = nir_legacy_chase_src(&tex->src[ci].src);

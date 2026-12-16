@@ -84,6 +84,9 @@ rt_sampled_in_place(const struct pipe_sampler_view *view, const struct sgx544_te
    const struct pipe_resource *p = view->texture;
    const struct sgx_resource *res = sgx_resource(view->texture);
 
+   /* SGX_RT_NO_INPLACE: the twiddled copy instead, to compare the two (a probe) */
+   if (debug_get_bool_option("SGX_RT_NO_INPLACE", false))
+      return false;
    return p->target == PIPE_TEXTURE_2D && p->array_size == 1 && p->nr_samples <= 1 &&
           (p->bind & PIPE_BIND_RENDER_TARGET) &&
           !(p->bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) &&

@@ -3,7 +3,7 @@
 # sgx2-disasm (A) and usse2.def's usse2dis (B). Fails on a mnemonic
 # disagreement. Spelling differences that name the same instruction are
 # folded: A's fsub is B's fadd with negb, A's ffrc is B's ffract, A's move is
-# B's vmov, and a raw no-match / .word is unknown on both sides.
+# B's vmov, A's c03 is B's fop03, and a raw no-match / .word is unknown on both sides.
 #
 #   check-dis-qwen.py [--a PATH] [--b PATH] [--defs PATH]
 
@@ -58,6 +58,8 @@ def a_mnemonic(text):
         base = "ffract"
     elif base == "move":
         base = "vmov"
+    elif base == "c03":
+        base = "fop03"
     return base
 
 

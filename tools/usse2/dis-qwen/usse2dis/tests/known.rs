@@ -231,14 +231,14 @@ fn stats_count_the_runs() {
 ///
 /// The input is four class 0x0a `and` words whose raw runs were worked out by
 /// hand from usse2.def's `and` form: it fixes h27-31=0x0a and h3=0 and names
-/// dst, src1, src2, inv and rpt, leaving l14-20, h2, h4-10, h18 and h20-26
-/// raw. Words 0 and 1 differ only in l0, which src2 covers, so every raw run
-/// of all four reads 0 except word 2's l14-20 (l14 set, so 1) and word 3's
-/// h4-10 (h6 set, so 0x40).
+/// dst, src1, src2, inv, rpt, end, nosched, partial, pred, skipinv and syncs,
+/// leaving l14-20, h4-10 and h21 raw. Words 0 and 1 differ only in l0, which
+/// src2 covers, so every raw run of all four reads 0 except word 2's l14-20
+/// (l14 set, so 1) and word 3's h4-10 (h6 set, so 0x40).
 ///
-/// That gives l14-20 and h4-10 two values each over four words, and h2, h18
-/// and h20-26 one value each. All five groups carry four words, so the top
-/// five are the whole report and the tie order is the ranges' own.
+/// That gives l14-20 and h4-10 two values each over four words, and h21 one
+/// value. All three groups carry four words, so the top three are the whole
+/// report and the tie order is the ranges' own.
 #[test]
 fn stats_report_the_common_raw_groups() {
     let input = "\
@@ -258,9 +258,9 @@ fn stats_report_the_common_raw_groups() {
         ),
         "{text}"
     );
-    // One class, four words, five groups.
+    // One class, four words, three groups.
     assert!(
-        text.contains(";   class 0x0a (h27-31) -- 4 words, 5 groups"),
+        text.contains(";   class 0x0a (h27-31) -- 4 words, 3 groups"),
         "{text}"
     );
     // The two groups that varied, most-held value first.
@@ -272,17 +272,9 @@ fn stats_report_the_common_raw_groups() {
         text.contains(";     raw[h4-10] words 4, 2 values: 0x0(3) 0x40(1)"),
         "{text}"
     );
-    // The three that did not: one value over all four words.
+    // The one that did not: one value over all four words.
     assert!(
-        text.contains(";     raw[h2] words 4, 1 values: 0x0(4)"),
-        "{text}"
-    );
-    assert!(
-        text.contains(";     raw[h18] words 4, 1 values: 0x0(4)"),
-        "{text}"
-    );
-    assert!(
-        text.contains(";     raw[h20-26] words 4, 1 values: 0x8(4)"),
+        text.contains(";     raw[h21] words 4, 1 values: 0x0(4)"),
         "{text}"
     );
 }
@@ -309,8 +301,8 @@ fn stats_cut_the_groups_by_mnemonic() {
     assert!(run.ok, "the binary failed: {}", run.stderr);
     let text = &run.stdout;
     // Two slices, one per mnemonic, two words each.
-    assert!(text.contains(";   mnemonic and -- 2 words, 5 groups"), "{text}");
-    assert!(text.contains(";   mnemonic or -- 2 words, 5 groups"), "{text}");
+    assert!(text.contains(";   mnemonic and -- 2 words, 3 groups"), "{text}");
+    assert!(text.contains(";   mnemonic or -- 2 words, 3 groups"), "{text}");
     // No class slice: the cut replaced it.
     assert!(!text.contains("class 0x0a (h27-31)"), "{text}");
 }

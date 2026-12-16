@@ -1038,12 +1038,13 @@ pub fn mnemonic_from_text(text: &str) -> String {
 /// Fold the known spelling differences between the C and Rust tables.
 ///
 /// The same folds `check-dis-qwen.py` applies: fsub is fadd with negb, ffrc
-/// is ffract, and move is vmov.
+/// is ffract, move is vmov, and c03 is the dot class's other width codes.
 pub fn fold_mnemonic(name: &str) -> String {
     match name {
         "fsub" => "fadd".to_string(),
         "ffrc" => "ffract".to_string(),
         "move" => "vmov".to_string(),
+        "c03" => "fop03".to_string(),
         other => other.to_string(),
     }
 }

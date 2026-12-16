@@ -135,6 +135,7 @@ XFER_A74_MASK_CMD = True
 # init writes nothing to the DPM here: the SGX545's load-select and slot-select
 # registers are U on this core. The event timer init arms is above.
 INIT_ZERO_REGS = []
+INIT_DPM_CLEAR = []
 # init_set's control-block zero stores are left out: the driver zeroes the
 # whole block before every start (pvrsgx_fw.c, ta3dctl_fill()), so they are
 # redundant. They were left out first because a task the event starts makes

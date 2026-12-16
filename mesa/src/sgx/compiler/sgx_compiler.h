@@ -195,6 +195,11 @@ struct sgx_compile_options {
    bool dep_pa0;
    /* probes of the order and spacing around the smp (SGX_DEP_VARIANT_*): a bit mask */
    unsigned dep_variant;
+   /* probes of where the smp reads its state: temporaries from this register on (0: wherever
+    * they fit), or a pa quad starting at dep_state_pa */
+   unsigned dep_state_reg;
+   bool dep_state_in_pa;
+   unsigned dep_state_pa;
    uint64_t dep_smp_xor;
    bool dep_coord_const;
    float dep_coord_const_val[2];

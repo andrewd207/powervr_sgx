@@ -4666,6 +4666,19 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    simple_mtx_unlock(&screen->lock);
    so->prog.vertex = vertex;
    so->prog.temps = out->n_temps;
+   /* SGX_FS_TEMPS_EXTRA=N (a probe): a pixel program declares N temporaries more than it uses,
+    * to tell a window that is too small from other causes of a task clobbering another's */
+   if (!vertex && getenv("SGX_FS_TEMPS_EXTRA"))
+      so->prog.temps += (unsigned)atoi(getenv("SGX_FS_TEMPS_EXTRA"));
+   if (!vertex) {
+      /* the window the draw asks for: the temporaries, then the attributes (at least two, the
+       * pa pair at the window's top), in fours (sgx544_pctl_iterated) */
+      unsigned pa = MAX2(MAX2(out->n_pa, 2u), 0u);
+
+      SGX_DBG(DRAW, "pixel program: highest temporary named r%d, %u declared (allocator %u), %u pa, window %u registers%s\n",
+              (int)out->n_temps_used - 1, so->prog.temps, out->n_temps, out->n_pa, ALIGN_POT(so->prog.temps + pa, 4u),
+              out->dep_tex_read ? ", with dependent reads" : "");
+   }
    if (vertex) {
       /* attribute k a vec4 in pa4k-pa4k+3; outputs o0-o3 the position,
        * then the sets in order (the winsys reads at least o0-o7) */
@@ -4695,6 +4708,9 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
             so->prog.iter544[k] = (struct sgxws_iter544){out->iters[k].set, out->iters[k].comps};
          /* a dependent read's pairs and texels are pa registers past the iterations' */
          so->prog.pa544 = out->dep_tex_read ? out->n_pa : 0;
+         /* SGX_FS_PA_EXTRA=N (a probe): the window is sized for N more pa registers */
+         if (so->prog.pa544 && getenv("SGX_FS_PA_EXTRA"))
+            so->prog.pa544 += (unsigned)atoi(getenv("SGX_FS_PA_EXTRA"));
       }
    }
    if (out->dep_tex_read && !vertex)

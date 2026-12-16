@@ -790,6 +790,7 @@ s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
        * returns blue first holds the shader's red in byte 2 (probable: the byte select and that
        * a read of any format returns RGBA8 as the PDS's does) */
       return s2_u8_channel(s, v->n,
+                           s->c->opts->dep_u8_map[0] ? s->c->opts->dep_u8_map[comp] - '0' :
                            s->c->opts->tex_bgra >> v->comp & 1 ? s2_bgr_channel[comp] : comp,
                            &s->dep_conv[v->k[0]][comp], &s->dep_copy[v->k[0]]);
    default:
@@ -1920,8 +1921,13 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    i->src[0] = s2_ref(S2_PA, pa);
    i->src[1] = state;
    i->src[2] = s2_ref(S2_IMM, 0); /* no lod or bias source */
-   s2_add(s, SGX2_ISA_OPC_WDF);
-   s->vals[tex->def.index].kind = S2_VAL_DEPTEXEL;
+   struct s2_ins *w = s2_add(s, SGX2_ISA_OPC_WDF);
+
+   w->in.tex_f32 = c->opts->dep_texf32; /* a probe: the sample writes floats (usse2-isa.md "A sampled texel as a float") */
+   if (c->opts->dep_texf32)
+      s->pa_extra = MAX2(s->pa_extra, pa + S2_VEC4);
+   /* (a probe: with the float write the four channels are the registers from pa, in the unit's order) */
+   s->vals[tex->def.index].kind = c->opts->dep_texf32 ? S2_VAL_PA : S2_VAL_DEPTEXEL;
    s->vals[tex->def.index].n = pa;
    s->vals[tex->def.index].comp = unit;
    s->vals[tex->def.index].k[0] = s->n_dep;

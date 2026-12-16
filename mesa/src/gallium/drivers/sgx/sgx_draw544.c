@@ -117,6 +117,7 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
    struct sgx_resource *res = NULL;
    struct sgx544_tex_fmt f;
    uint32_t va = 0;
+   unsigned was_rendered = 0; /* the levels the GPU rendered, before the CPU copy caught up */
 
    if (!view || !view->texture || !ss) {
       why = "no texture or sampler is bound";
@@ -175,6 +176,7 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
       else {
          /* a texture the GPU rendered into and the sampler does not read in place: the CPU copy
           * catches up first (as for a map), and the twiddled copy is made from it */
+         was_rendered = res->rendered;
          if (res->rendered) {
             sgx_flush_resource_writes(ctx, res);
             if (sgxws_bo_wait(&res->bo, 2000))
@@ -186,9 +188,9 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
          }
          va = sgx_tex544_shadow(res, &why);
       }
-      SGX_DBG(DRAW, "SGX544: unit %u samples a texture through its %s%s (target bit %u, rendered mask %#x), format %s %ux%u\n",
+      SGX_DBG(DRAW, "SGX544: unit %u samples a texture through its %s%s (target bit %u, levels rendered before the catch-up %#x), format %s %ux%u\n",
               unit, res->texture ? "twiddled copy" : "own storage", va ? "" : " (none made)",
-              !!(view->texture->bind & PIPE_BIND_RENDER_TARGET), (unsigned)res->rendered,
+              !!(view->texture->bind & PIPE_BIND_RENDER_TARGET), was_rendered,
               util_format_short_name(view->texture->format), view->texture->width0, view->texture->height0);
       if (!va && !why)
          why = "it has no device copy";

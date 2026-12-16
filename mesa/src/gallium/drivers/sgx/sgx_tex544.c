@@ -410,3 +410,9 @@ sgx544_tex_set_layout(uint32_t t[SGX544_TEX_WORDS], unsigned layout, unsigned pi
               FIELD_PREP(SGX544_T0_PITCH_REST_MASK, m1 >> SGX544_T0_PITCH_LOW_BITS);
    }
 }
+
+bool
+sgx544_ints_as_floats_ok(bool usse2_core)
+{
+   return !usse2_core;
+}

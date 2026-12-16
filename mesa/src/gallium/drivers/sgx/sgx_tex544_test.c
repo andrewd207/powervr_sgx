@@ -472,9 +472,19 @@ test_pipe_state(void)
    CHECK(t[1] == 0x0c003003, "level 2: T1 %#x", t[1]);
 }
 
+/* a USSE2 core's programs keep their native integers (the dependent read test faulted with
+ * floats), the others' may be floats */
+static void
+test_ints_as_floats(void)
+{
+   CHECK(!sgx544_ints_as_floats_ok(true), "a USSE2 core took its integers as floats");
+   CHECK(sgx544_ints_as_floats_ok(false), "another core refused its integers as floats");
+}
+
 int
 main(void)
 {
+   test_ints_as_floats();
    test_pad();
    test_twiddle_17x13();
    test_twiddle_100x30();

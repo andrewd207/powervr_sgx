@@ -1400,6 +1400,14 @@ demote_sample_noperspective(nir_shader *nir)
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
 
+            /* (before nir_lower_io the input is a load_deref of the variable) */
+            if (in->intrinsic == nir_intrinsic_load_deref) {
+               if (nir_deref_instr_get_variable(nir_src_as_deref(in->src[0])) == var) {
+                  any = true;
+                  only &= only_sample_coords(&in->def, SAMPLE_COORD_ALU_DEPTH);
+               }
+               continue;
+            }
             if (in->intrinsic != nir_intrinsic_load_input &&
                 in->intrinsic != nir_intrinsic_load_interpolated_input)
                continue;

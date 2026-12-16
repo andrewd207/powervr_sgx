@@ -726,23 +726,60 @@ tex_wrap(GLenum m, int i, int n)
    return i < 0 ? 0 : i >= n ? n - 1 : i;
 }
 
-/* the alternative filter models "alt" tries against the hardware's pixels. An NPOT texture's
- * linear taps came out slightly off on the tablet, and a fit of its row 20 says the bilinear
- * weights are cut down (floored) to 1/32 steps: the 16 x 16 texture's weights were all multiples
- * of 1/4, which a cut to 1/32 leaves alone. The models: the reference as it is (0); weights
- * floored to 1/32 (1); the mirror's position folded into [0, 1] first, then the weights floored
- * (2); the weights floored to 1/16 (3) and to 1/64 (4) */
-enum tex_alt { TEXALT_REAL, TEXALT_FLOOR32, TEXALT_FLOOR32_FOLD, TEXALT_FLOOR16, TEXALT_FLOOR64, TEXALT_COUNT };
-#define TEX_WEIGHT_STEPS_32 32.0f
+/*
+ * The linear filter's bilinear weights on an NPOT texture (hardware, fitted to the tablet's
+ * 17 x 13 pixels, clamp and mirror, whole 64 x 64 images: 0 channels off by more than 1).
+ * With the texel position fx = u * size - 0.5 and its fraction f, the weight of the higher tap:
+ *  - u in [0, 1): f floored to 1/32 steps;
+ *  - u below 0 (mirror): the weight is floored in the mirrored position, 1 - floor32(1 - f);
+ *  - u of 1 and above (mirror): f as it is; the fit cannot tell it from a floor to 1/64, as
+ *    the test's positions are all multiples of 1/64.
+ * A texture whose sides are both powers of two takes the exact weights (the 16 x 16 case is exact:
+ * its weights are all multiples of 1/4, so it doesn't tell either way).
+ * The models "alt" compares: the exact weights (0); this hardware model (1); weights floored to
+ * 1/16 (2), 1/32 (3) and 1/64 (4) everywhere.
+ */
+enum tex_alt { TEXALT_EXACT, TEXALT_HW, TEXALT_FLOOR16, TEXALT_FLOOR32, TEXALT_FLOOR64, TEXALT_COUNT };
 #define TEX_WEIGHT_STEPS_16 16.0f
+#define TEX_WEIGHT_STEPS_32 32.0f
 #define TEX_WEIGHT_STEPS_64 64.0f
-#define TEX_MIRROR_PERIOD   2.0f
+#define TEX_UNIT_LOW        0.0f
+#define TEX_UNIT_HIGH       1.0f
 
 static float
-tex_fold(float t)
+tex_floor_steps(float f, float steps)
 {
-   t -= TEX_MIRROR_PERIOD * floorf(t / TEX_MIRROR_PERIOD);
-   return t > 1.0f ? TEX_MIRROR_PERIOD - t : t;
+   return floorf(f * steps) / steps;
+}
+
+/* the weight of the higher tap of an axis: p the normalised coordinate, f the texel position's fraction */
+static float
+tex_weight(enum tex_alt alt, int npot, GLenum wrap, float p, float f)
+{
+   switch (alt) {
+   case TEXALT_FLOOR16:
+      return tex_floor_steps(f, TEX_WEIGHT_STEPS_16);
+   case TEXALT_FLOOR32:
+      return tex_floor_steps(f, TEX_WEIGHT_STEPS_32);
+   case TEXALT_FLOOR64:
+      return tex_floor_steps(f, TEX_WEIGHT_STEPS_64);
+   case TEXALT_HW:
+      if (!npot)
+         return f;
+      if (wrap == GL_MIRRORED_REPEAT && p < TEX_UNIT_LOW)
+         return 1.0f - tex_floor_steps(1.0f - f, TEX_WEIGHT_STEPS_32);
+      if (wrap == GL_MIRRORED_REPEAT && p >= TEX_UNIT_HIGH)
+         return f;
+      return tex_floor_steps(f, TEX_WEIGHT_STEPS_32);
+   default:
+      return f;
+   }
+}
+
+static int
+tex_is_pow2(unsigned n)
+{
+   return n && !(n & (n - 1));
 }
 
 static void
@@ -756,18 +793,11 @@ tex_sample_alt(const struct tex_level *l, GLenum wrap, int linear, float u, floa
          out[c] = l->rgba[4 * (y * l->w + x) + c];
       return;
    }
-   if (alt == TEXALT_FLOOR32_FOLD && wrap == GL_MIRRORED_REPEAT)
-      u = tex_fold(u), v = tex_fold(v);
+   int npot = !tex_is_pow2(l->w) || !tex_is_pow2(l->h);
    float fx = u * l->w - 0.5f, fy = v * l->h - 0.5f;
    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
-   float ax = fx - x0, ay = fy - y0;
+   float ax = tex_weight(alt, npot, wrap, u, fx - x0), ay = tex_weight(alt, npot, wrap, v, fy - y0);
 
-   if (alt != TEXALT_REAL) {
-      float q = alt == TEXALT_FLOOR16 ? TEX_WEIGHT_STEPS_16 : alt == TEXALT_FLOOR64 ? TEX_WEIGHT_STEPS_64
-                                                                                    : TEX_WEIGHT_STEPS_32;
-
-      ax = floorf(ax * q) / q, ay = floorf(ay * q) / q;
-   }
    for (unsigned c = 0; c < 4; c++) {
       float t[2][2];
 
@@ -781,7 +811,7 @@ tex_sample_alt(const struct tex_level *l, GLenum wrap, int linear, float u, floa
 static void
 tex_sample(const struct tex_level *l, GLenum wrap, int linear, float u, float v, float out[4])
 {
-   tex_sample_alt(l, wrap, linear, u, v, out, TEXALT_REAL);
+   tex_sample_alt(l, wrap, linear, u, v, out, TEXALT_HW);
 }
 
 /*
@@ -961,6 +991,7 @@ tex_main(int argc, char **argv)
    static struct tex_level lv[TEX_LEVELS_MAX];
    int dump_row = -1, alts = 0;
    const char *raw_path = NULL;
+   float uv_lo = TEX_UV_LO, uv_hi = TEX_UV_HI; /* "uv=LO,HI": the coordinate range over the target */
    unsigned alt_worst[TEXALT_COUNT] = {0}, alt_bad[TEXALT_COUNT] = {0};
    unsigned tol_nearest = TEX_TOL_NEAREST, tol_linear = TEX_TOL_LINEAR;
    static unsigned char px[TEX_TARGET_PX * TEX_TARGET_PX * 4];
@@ -1004,6 +1035,9 @@ tex_main(int argc, char **argv)
          dump_row = (int)strtol(argv[i] + 4, NULL, 10);
       } else if (!strcmp(argv[i], "alt")) {
          alts = 1;
+      } else if (!strncmp(argv[i], "uv=", 3)) {
+         if (sscanf(argv[i] + 3, "%f,%f", &uv_lo, &uv_hi) != 2)
+            uv_lo = TEX_UV_LO, uv_hi = TEX_UV_HI;
       } else if (!strncmp(argv[i], "raw=", 4)) {
          raw_path = argv[i] + 4;
       } else if (!strcmp(argv[i], "op=mul")) {
@@ -1019,7 +1053,7 @@ tex_main(int argc, char **argv)
    if (!f || !w || !h || w > SIZE_PX_MAX || h > SIZE_PX_MAX ||
        (f->kind == TEXK_ETC1 && (w % 4 || h % 4 || mips))) {
       fprintf(stderr, "usage: sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 "
-                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep|col|colm] [alt] [row=N] [raw=FILE]\n"
+                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep|col|colm] [alt] [row=N] [raw=FILE] [uv=LO,HI]\n"
                       "  (etc1: sides a multiple of 4, no mips)\n");
       return 2;
    }
@@ -1033,10 +1067,10 @@ tex_main(int argc, char **argv)
       lvl_ref = rho <= 1.0f ? 0 : (unsigned)(log2f(rho) + 0.5f);
       lvl_ref = lvl_ref >= n_levels ? n_levels - 1 : lvl_ref;
    }
-   u0 = mips ? 0.0f : TEX_UV_LO + TEX_EDGE_SHIFT_TEXELS / w;
-   u1 = mips ? 1.0f : TEX_UV_HI + TEX_EDGE_SHIFT_TEXELS / w;
-   v0 = mips ? 0.0f : TEX_UV_LO + TEX_EDGE_SHIFT_TEXELS / h;
-   v1 = mips ? 1.0f : TEX_UV_HI + TEX_EDGE_SHIFT_TEXELS / h;
+   u0 = mips ? 0.0f : uv_lo + TEX_EDGE_SHIFT_TEXELS / w;
+   u1 = mips ? 1.0f : uv_hi + TEX_EDGE_SHIFT_TEXELS / w;
+   v0 = mips ? 0.0f : uv_lo + TEX_EDGE_SHIFT_TEXELS / h;
+   v1 = mips ? 1.0f : uv_hi + TEX_EDGE_SHIFT_TEXELS / h;
    for (unsigned k = 0; k < 4; k++)
       quad_uv[k][0] = k & 1 ? u1 : u0, quad_uv[k][1] = k & 2 ? v1 : v0;
 
@@ -1146,7 +1180,7 @@ tex_main(int argc, char **argv)
                alt_bad[m] += o > (linear ? tol_linear : tol_nearest);
             }
             if ((int)y == dump_row)
-               printf("  row %u x %2u: got %3u,  ref %6.1f  f32 %6.1f  f32fold %6.1f  f16 %6.1f  f64 %6.1f  (red; u=%.4f)\n",
+               printf("  row %u x %2u: got %3u,  exact %6.1f  hw %6.1f  f16 %6.1f  f32 %6.1f  f64 %6.1f  (red; u=%.4f)\n",
                       y, x, p[0], a[0][0], a[1][0], a[2][0], a[3][0], a[4][0], u);
          }
          if (off > tol && bad++ < TEX_ROWS_SHOWN)
@@ -1163,8 +1197,8 @@ tex_main(int argc, char **argv)
    if (alts)
       for (unsigned m = 0; m < TEXALT_COUNT; m++)
          printf("  model %s: %u pixels off by more than %u, the largest %u\n",
-                m == TEXALT_REAL ? "real" : m == TEXALT_FLOOR32 ? "floor-1/32" : m == TEXALT_FLOOR32_FOLD ? "floor-1/32-folded"
-                : m == TEXALT_FLOOR16 ? "floor-1/16" : "floor-1/64", alt_bad[m], linear ? tol_linear : tol_nearest, alt_worst[m]);
+                m == TEXALT_EXACT ? "exact" : m == TEXALT_HW ? "hardware" : m == TEXALT_FLOOR16 ? "floor-1/16"
+                : m == TEXALT_FLOOR32 ? "floor-1/32" : "floor-1/64", alt_bad[m], linear ? tol_linear : tol_nearest, alt_worst[m]);
    return bad ? 1 : 0;
 }
 

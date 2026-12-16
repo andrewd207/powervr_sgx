@@ -6536,6 +6536,7 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
 
    if (screen->base.shader_caps[orig->info.stage].integers &&
+       sgx544_ints_as_floats_ok(screen->core->usse == SGX_USSE2) &&
        float_ints(orig, so) &&
        compile_shader_ints(ctx, so, orig, fs_vary, srgb, srgb_filter, swz,
                            not_bgra, vtx_fmt, points, depth, compare,

@@ -216,6 +216,7 @@ struct sgx_compile_options {
    bool dep_raw_on;
    unsigned dep_raw_k;
    uint64_t dep_wdf_or;
+   unsigned dep_smp_mask; /* the smp word's h12-15 (SGX_DEP_SMP_MASK): 0xc is the stock compiler's mark of a texel waited on and then used as floats (usse2-isa.md "The mask h12-15") */
    bool dep_coord_const;
    float dep_coord_const_val[2];
 };

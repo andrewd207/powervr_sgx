@@ -767,6 +767,7 @@ s2_f16_varying(struct s2_ctx *s, unsigned h)
    return s2_ref(S2_K, 0);
 }
 
+static struct s2_ref s2_dep_u8_channel(struct s2_ctx *s, unsigned pa, unsigned byte, int *conv);
 static struct s2_ref
 s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
 {
@@ -793,13 +794,12 @@ s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
    case S2_VAL_F16:
       return s2_f16_varying(s, v->n + comp);
    case S2_VAL_DEPTEXEL:
-      /* the texel is packed U8 in pa<n> (the PDS's form), made F32 a byte at a time; a unit that
-       * returns blue first holds the shader's red in byte 2 (probable: the byte select and that
-       * a read of any format returns RGBA8 as the PDS's does) */
-      return s2_u8_channel(s, v->n,
-                           s->c->opts->dep_u8_map[0] ? s->c->opts->dep_u8_map[comp] - '0' :
-                           s->c->opts->tex_bgra >> v->comp & 1 ? s2_bgr_channel[comp] : comp,
-                           &s->dep_conv[v->k[0]][comp], &s->dep_copy[v->k[0]]);
+      /* the texel is one register of packed bytes in storage order (hardware, SGX_DEP_RAW); a unit
+       * that returns blue first holds the shader's red in byte 2 */
+      return s2_dep_u8_channel(s, v->n,
+                               s->c->opts->dep_u8_map[0] ? s->c->opts->dep_u8_map[comp] - '0' :
+                               s->c->opts->tex_bgra >> v->comp & 1 ? s2_bgr_channel[comp] : comp,
+                               &s->dep_conv[v->k[0]][comp]);
    default:
       sgx_fail(s->c, "USSE2: use of a value with no register (ssa %u)", ls->ssa->index);
       return s2_ref(S2_K, 0);
@@ -936,6 +936,67 @@ s2_falu_pair(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
    }
 }
 
+
+/*
+ * Byte `byte` of a dependent read's result register (pa n), as an F32 in 0..1.
+ *
+ * Hardware (SGX_DEP_RAW, 2026-12-16): a 2D dependent smp writes exactly one 32-bit register, its
+ * destination: four 8-bit lanes in storage order, byte 0 blue, 1 green, 2 red, 3 alpha. Nothing
+ * else of the destination's neighbours is a result. So the channel is taken out with the bit
+ * operations the ISA has (shr, and, or) and made a float with the exponent trick: the byte
+ * ORed under the exponent of 2^23 is the float 2^23 + v, from which 2^23 is subtracted (exact)
+ * and the rest scaled by 1/255.
+ */
+#define S2_U8_BITS_PER_BYTE   8u
+#define S2_U8_BYTE_MASK       0xffu
+#define S2_U8_LAST_BYTE       3u
+#define S2_F32_2P23_BITS      0x4b000000u /* 2^23 as an F32: the byte ORed under it is 2^23 + v */
+#define S2_F32_2P23_NEG       (-8388608.0f)
+#define S2_U8_UNORM_SCALE     (1.0f / 255.0f)
+
+static struct s2_ref
+s2_bitop(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref a, uint32_t k)
+{
+   struct s2_ref m = s2_vref(s2_new_vreg(s, 1), 0), d = s2_vref(s2_new_vreg(s, 1), 0);
+
+   s2_limm(s, m, k);
+   struct s2_ins *i = s2_add(s, opc);
+
+   i->in.skipinv = true;
+   i->dst = d;
+   i->src[1] = a;
+   i->src[2] = m;
+   return d;
+}
+
+static struct s2_ref
+s2_f32_scalar(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref a, float k)
+{
+   unsigned t = s2_new_vreg(s, S2_LANES);
+   struct s2_dst d = {.vreg = t, .base = 0, .mask = 1};
+   struct s2_ref ar[S2_LANES] = {a}, br[S2_LANES] = {s2_ref(S2_K, fui(k))};
+
+   s2_falu_pair(s, opc, &d, 0, 1, ar, br, true);
+   return s2_vref(t, 0);
+}
+
+static struct s2_ref
+s2_dep_u8_channel(struct s2_ctx *s, unsigned pa, unsigned byte, int *conv)
+{
+   if (*conv < 0) {
+      struct s2_ref v = s2_pa(s, pa);
+
+      if (byte)
+         v = s2_bitop(s, SGX2_ISA_OPC_SHR, v, byte * S2_U8_BITS_PER_BYTE);
+      if (byte != S2_U8_LAST_BYTE)
+         v = s2_bitop(s, SGX2_ISA_OPC_AND, v, S2_U8_BYTE_MASK);
+      v = s2_bitop(s, SGX2_ISA_OPC_OR, v, S2_F32_2P23_BITS);
+      v = s2_f32_scalar(s, SGX2_ISA_OPC_FADD, v, S2_F32_2P23_NEG);
+      v = s2_f32_scalar(s, SGX2_ISA_OPC_FMUL, v, S2_U8_UNORM_SCALE);
+      *conv = (int)v.n;
+   }
+   return s2_vref((unsigned)*conv, 0);
+}
 static void
 s2_falu(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
         nir_alu_instr *alu, unsigned ia, unsigned ib, bool commutative)
@@ -1950,6 +2011,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    i->src[0] = s2_ref(S2_PA, pa);
    i->src[1] = state;
    i->src[2] = s2_ref(S2_IMM, 0); /* no lod or bias source */
+   i->in.h12_15 = c->opts->dep_smp_mask;
    if (lod_i >= 0) {
       nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
 

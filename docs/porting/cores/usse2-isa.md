@@ -1906,6 +1906,109 @@ the two that set it are `floor(u) + v`, where it is the addend's negate rather t
 floor/ceil choice. So **h5 does not pick floor from ceil**. Which bit does was settled
 afterwards by the rounding lab below: **no bit does**, because sub-op 2 is one operation.
 
+### A sampled texel as a float: unpack at the sample (oracle, 2026-12-15)
+
+**Status: spec side, 2026-12-15. Nothing here has run on the GPU.** A plain
+`texture2D` whose coordinate is a varying costs no word: the PDS samples, and the texel
+arrives in one pa register already packed U8 (4 channels in one 32-bit register; the
+hardware record is sgx544-a31.md, round 45). This section asks how that packed value
+becomes floats for arithmetic. All **oracle**: the stock compiler on the PC, our own
+shaders, compiled into `firmware/work/usse2/lab/texunp/` (families `c.glsl`, `c2.glsl`,
+`j.glsl`, `g.glsl`, `tr.glsl`, `st2.glsl`, `st3.glsl`, `chk.glsl` and `i8.txt`; manifests
+`texunp-src`, `texunp-fmt`, `texunp-ldep`).
+
+**The answer: there is no unpack word.** Nothing in any shader here converts U8 to
+float with a field of its own — no class converts 8-bit lanes to floats. Instead the
+sample **writes floats**: the same shader read arithmetically carries `wdf`'s control
+word h16-31 = 00080000 (`...f9200800`) where the same read moved straight to
+`gl_FragColor` carries 00000000 (`...f9200000`). Moving the texel does not move those
+bits, only using it does (a read times `vec4(1.0)`, which folds away, keeps them 0).
+The bits are in the `wdf`'s high word, not in the sample's (the 0x1c word is
+`e0000000 e001c484` and is the same before and after), so they are the wait's control
+and not a field of the sample itself. The table in "0x08: conversions and the colour
+pack" reads a varying arriving as U8 to the colour output the same way: a `highp`
+`gl_FragColor = v` ends in a pack that converts float to unorm, `mediump` and `lowp`
+give one other word, and no instruction pre-converts the varying. So a float result
+out of `texture2D` (any precision: a highp, mediump and lowp `texture2D(s, v)` all
+give main 0) is produced at the sample, and the shader's first float instruction takes
+a float (below). **probable** for "the sample writes floats": one bit field, in one
+family, and the readback has not been done. What the field's other values mean, and
+whether a lowp `texture2D` in a lowp expression (main 0, so untold here) gives U8
+lanes instead, are **open**.
+
+**The source format the compiler uses.** A class-0x08 word in these programs is either
+the pack or the compiler's scalar `movi` (its l23-27 = all ones, idst in l21-22). The
+`movi` in the `dep` family (index 3 of 6) takes the texel into the fma, and with the
+fma's sources varied (texel times texel, times a uniform, times a varying, plus a
+uniform, plus a varying; five programs, five values, no `warn:`), nothing in it
+follows — l29 and l31 only move with a varying against a uniform elsewhere in the same
+register (a program with `v.xy * v.zw` and `* v` writes pair 1 where `* u` writes pair 2,
+and the `movi` reads pair 2 in both). The copy to a temporary is where precision shows:
+with the texel copied to a highp, mediump or lowp temporary before the fma (`fmt`: one =
+highp, two = mediump, three = lowp, three programs, no `warn:`; label value 1 +
+precision), the move's word is `af998002 40c00dbc` (highp), `af998000 40c10bbc` (mediump)
+and `af9d8000 40c101bc` (lowp), and the fma beside it keeps the high words and changes
+only its movement (0f998002, 0f998000, 0f9d8000). The code in the move's word (h9-11,
+l18, l1, h16) is one field: `fmt[0..1] at h9-h10 (inverted)` and `fmt[1..1] at l1-l1
+(inverted)` and `at h16-h16` in label order, h9, h11 and l18 in another, and given the
+compiler's own move to a mediump or lowp temporary from the census (`a01d8000 40810a3e`
+for both), the run's confounders (l18, h11) are that field's top bits and the fit is an
+accident of three labels. So the run says only that the three words differ at h9-h11,
+l1, l18 and h16; which bits are the format code is **open**. mediump's and lowp's
+format codes are the docs' F16 and C10 (ISA.md), so the two are told apart in the
+compiler's words; a copy to a mediump *or* lowp temporary gives the fma a source in
+that format, and the fma taking it is class 0x08 rather than the float 0x00-0x01.
+Without a copy the texel reaches the fma as the `movi` writes it, and nothing in the
+fma or the `movi` then says which format that is. That it is f32 is a reading of the
+sample's behaviour (the paragraph above): **probable**. That the texel's lanes in the
+`movi` are U8 is its text in the census move (`dest` four U8, `src` four U8, from
+docs/ISA.md); **probable**, since this run never read the lanes.
+
+**What the compiler picks for the three precisions.** Float arithmetic reads the
+sample's floats as they arrive, at f32, in mediump and lowp as in highp (the census's
+`f_add` and this section's dependent-read and copy frames all use the highp fma forms).
+A lowp *shader's* float multiply of two sampled texels is not the fma path:
+`texture2D(s, v) * texture2D(s, v)` is `90400000 08244186` at mediump and highp and
+`a0000000 90807982` at lowp, a class-0x00/0x01 word at one precision and a class-0x10
+word at the other, and this section has not decoded either. A `texture2D` times a
+uniform or a varying is a float fma at lowp and highp alike. So the compiler keeps the
+*sampled* texel in floats and switches the arithmetic to the lowp classes by the
+shader's precision, not the texel's format.
+
+**The channel order of the packed texel.** The component swizzles of a texel moved
+straight to `gl_FragColor` come out as pack words whose lane selects name the source
+components: `.xxxx` is `a0000000 4081003e`, `.yyyy` `a0094001 4081003e`, `.zzzz`
+`a0128002 4081003e`, `.wwww` `a01bc003 4081003e`; `.wzyx` and `.bgra` (the same
+shader, byte for byte) are `a0220003 4081000e` then `a0200001 40810032`, exactly what
+a move of a vec4 in RGBA gets (the table in "0x08"). The compiler treats the texel as
+an RGBA vec4 and names lanes x y z w, only at the output pack's byte conversion, never
+per input channel. So **the compiler's words do not say which of the packed texel's
+bytes is red**: the unpack, byte by byte and lane by lane, is the sample's, and a
+texel's byte order in memory is the texture state's (docs/ISA.md's "per-channel
+format"). Our RGBA8888 uploads and BGRA output are a matter of those two, not of the
+shader's words; **open** on the compiler side.
+
+**The dependent read's `wdf`.** A dependent read (`texunp-ldep`, four programs, no
+`warn:`) ends its `wdf` in 0000000 or 00080000; on the same side of the runs the
+0x1c word's destination moves (`e0000000` against `e0200000`, the sample landing in
+pair 1) with the coordinate computation's sources. That destination is the fma's
+destination: with the coordinate fma's own sources varied and the rest of the frame held
+still, the fma writes pair 0 when it reads a varying and a uniform
+(`.xy * u.xy + .xy`) and pair 1 when it reads two varyings (`.xy * .xy + .xy`) — the
+compiler's choice of register, **probable**. Round 45's pixel programs do not settle the
+readback either (their texels were used through a pack to the output).
+
+The disassembler names nothing new: the copy and the fma are its `movi` and pack forms,
+and `wdf`'s high word is not a field any form names.
+
+Manifests (`tools/usse2/manifests/`): `texunp-src` (the move's source kinds, five
+values), `texunp-fmt` (the copy's precision: `fmt[0..1] at h9-h10 (inverted)`,
+`fmt[1..1] at l1-l1 (inverted)` and `at h16-h16`, with l18 and h11 as confounders,
+**probable**, because three variants cannot confirm; with the labels taken in a
+different order the three bits follow the low label bits instead, so the run says the
+three words differ at h9-h11, l1, l18 and h16 and no more), `texunp-ldep` (the
+dependent read's `wdf` and destination).
+
 #### The rounding family: sub-op 2 is one op, and the compiler builds the rest (C 2026-12-14)
 
 **On hardware (C 2026-12-14): sub-op 2 computes fract, and floor is built from it.** Probes on

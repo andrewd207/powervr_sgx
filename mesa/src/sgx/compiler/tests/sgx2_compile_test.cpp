@@ -911,6 +911,31 @@ TEST_F(sgx2_compile_test, texture_single_channel_as_colour_converts)
    EXPECT_NE(t.find("pck o0"), std::string::npos) << t;
 }
 
+/* textureCube(s, v) with a vec3 varying: the PDS samples the whole coordinate (round 47), the
+ * program is the same single move, and the iteration is marked as a cube's */
+TEST_F(sgx2_compile_test, texture_cube_sample_is_colour_move)
+{
+   nir_variable *dir = varying("dir", 3, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_CUBE, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   nir_deref_instr *sd = nir_build_deref_var(&b, smp);
+   struct nir_tex_builder tb = {};
+
+   tb.coord = nir_load_var(&b, dir);
+   tb.texture_deref = sd;
+   tb.sampler_deref = sd;
+   tb.dim = GLSL_SAMPLER_DIM_CUBE;
+   tb.dest_type = nir_type_float32;
+   extra_opts.tex_bgra = 1;
+   colour(nir_build_tex_struct(&b, nir_texop_tex, tb));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program("or o0, pa0, #0 [skipinv]\n"));
+   ASSERT_EQ(out.n_iters, 1u);
+   EXPECT_EQ(out.iters[0].sample, 1u);
+   EXPECT_EQ(out.iters[0].cube, 1u);
+   EXPECT_EQ(out.iters[0].comps, 3u);
+}
+
 /* a computed coordinate is a dependent read: refused, with the reason */
 TEST_F(sgx2_compile_test, texture_computed_coordinate_refused)
 {

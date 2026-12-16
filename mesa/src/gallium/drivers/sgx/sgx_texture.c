@@ -692,14 +692,16 @@ atlas_offset(const struct pipe_resource *prsc, unsigned level)
    return off;
 }
 
-/* A 2D texture the SGX544 samples (sgx_tex544.h): a USSE2 core, a format with
- * a texture word there, not a render target (those are rows, sgx_frame544.c).
- * Its device layout is the padded twiddle, not the code below's. */
+/* A 2D texture or a cube map the SGX544 samples (sgx_tex544.h): a USSE2 core, a format
+ * with a texture word there, not a render target (those are rows, sgx_frame544.c).
+ * Its device layout is the padded twiddle, not the code below's; a cube's six faces
+ * each follow it (sgx544_tex_face_stride). */
 bool
 sgx_tex544_layout(const struct pipe_resource *prsc)
 {
    return sgx_screen(prsc->screen)->core->usse == SGX_USSE2 &&
-          prsc->target == PIPE_TEXTURE_2D && prsc->array_size == 1 &&
+          ((prsc->target == PIPE_TEXTURE_2D && prsc->array_size == 1) ||
+           (prsc->target == PIPE_TEXTURE_CUBE && prsc->array_size == SGX544_CUBE_FACES)) &&
           !(prsc->bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET |
                           PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) &&
           sgx544_tex_format(prsc->format, NULL);
@@ -710,7 +712,9 @@ bool
 sgx_tex544_shadowed(const struct pipe_resource *prsc)
 {
    return sgx_screen(prsc->screen)->core->usse == SGX_USSE2 &&
-          prsc->target == PIPE_TEXTURE_2D && prsc->array_size == 1 && prsc->nr_samples <= 1 &&
+          ((prsc->target == PIPE_TEXTURE_2D && prsc->array_size == 1) ||
+           (prsc->target == PIPE_TEXTURE_CUBE && prsc->array_size == SGX544_CUBE_FACES)) &&
+          prsc->nr_samples <= 1 &&
           (prsc->bind & PIPE_BIND_RENDER_TARGET) &&
           !(prsc->bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) &&
           sgx544_tex_format(prsc->format, NULL);
@@ -731,7 +735,11 @@ sgx_tex544_shadow(struct sgx_resource *res, const char **why)
       *why = "it was rendered into, and only its CPU copy can be re-laid out for sampling";
       return 0;
    }
-   bytes = sgx544_tex_chain_bytes(&f, res->base.width0, res->base.height0, res->base.last_level);
+   unsigned faces = res->base.target == PIPE_TEXTURE_CUBE ? SGX544_CUBE_FACES : 1;
+   size_t face_stride = sgx544_tex_face_stride(&f, res->base.width0, res->base.height0,
+                                               res->base.last_level);
+
+   bytes = faces * face_stride;
    if (!res->shadow544.va) {
       int e;
 
@@ -746,14 +754,18 @@ sgx_tex544_shadow(struct sgx_resource *res, const char **why)
       res->shadow544_gen = res->write_gen544 - 1;
    }
    if (res->shadow544_gen != res->write_gen544) {
-      for (unsigned l = 0; l <= res->base.last_level; l++) {
-         unsigned w = u_minify(res->base.width0, l), h = u_minify(res->base.height0, l);
+      for (unsigned face = 0; face < faces; face++) {
+         for (unsigned l = 0; l <= res->base.last_level; l++) {
+            unsigned w = u_minify(res->base.width0, l), h = u_minify(res->base.height0, l);
+            size_t stride = util_format_get_stride(res->base.format, w);
 
-         sgx544_tex_encode_box(&f, w, h,
-                               (uint8_t *)res->shadow544.map +
-                                  sgx544_tex_level_offset(&f, res->base.width0, res->base.height0, l),
-                               (const uint8_t *)res->data + res->level_offset[l],
-                               util_format_get_stride(res->base.format, w), 0, 0, ~0u, ~0u);
+            sgx544_tex_encode_box(&f, w, h,
+                                  (uint8_t *)res->shadow544.map + face * face_stride +
+                                     sgx544_tex_level_offset(&f, res->base.width0, res->base.height0, l),
+                                  (const uint8_t *)res->data + res->level_offset[l] +
+                                     face * stride * util_format_get_nblocksy(res->base.format, h),
+                                  stride, 0, 0, ~0u, ~0u);
+         }
       }
       res->shadow544_gen = res->write_gen544;
    }
@@ -765,7 +777,8 @@ sgx_tex_offset(const struct pipe_resource *prsc, unsigned level, unsigned layer)
    struct sgx544_tex_fmt f544;
 
    if (sgx_tex544_layout(prsc) && sgx544_tex_format(prsc->format, &f544))
-      return sgx544_tex_level_offset(&f544, prsc->width0, prsc->height0, level);
+      return layer * sgx544_tex_face_stride(&f544, prsc->width0, prsc->height0, prsc->last_level) +
+             sgx544_tex_level_offset(&f544, prsc->width0, prsc->height0, level);
    if (sgx_tex_volume(prsc))
       return vol_offset(prsc, level);
    if (sgx_tex_npot_cube(prsc))
@@ -818,7 +831,8 @@ sgx_tex_size(const struct pipe_resource *prsc)
    struct sgx544_tex_fmt f544;
 
    if (sgx_tex544_layout(prsc) && sgx544_tex_format(prsc->format, &f544))
-      return sgx544_tex_chain_bytes(&f544, prsc->width0, prsc->height0, prsc->last_level);
+      return (prsc->target == PIPE_TEXTURE_CUBE ? SGX544_CUBE_FACES : 1) *
+             sgx544_tex_face_stride(&f544, prsc->width0, prsc->height0, prsc->last_level);
    if (sgx_tex_volume(prsc))
       return sgx_tex_raw32(prsc->format) > 1
                 ? (size_t)sgx_tex_raw32(prsc->format) *
@@ -1178,8 +1192,10 @@ sgx_tex_encode_box(struct sgx_resource *res, unsigned level, unsigned layer,
       unsigned w = u_minify(res->base.width0, level), h = u_minify(res->base.height0, level);
 
       sgx544_tex_encode_box(&f544, w, h,
-                            (uint8_t *)res->bo.map + sgx_tex_offset(&res->base, level, 0),
-                            (const uint8_t *)res->data + res->level_offset[level],
+                            (uint8_t *)res->bo.map + sgx_tex_offset(&res->base, level, layer),
+                            (const uint8_t *)res->data + res->level_offset[level] +
+                               (size_t)layer * util_format_get_stride(res->base.format, w) *
+                                  util_format_get_nblocksy(res->base.format, h),
                             util_format_get_stride(res->base.format, w), x0, y0, x1, y1);
       return;
    }
@@ -1281,9 +1297,12 @@ sgx_tex_decode_box(struct sgx_resource *res, unsigned level, unsigned layer,
    struct sgx544_tex_fmt f544;
 
    if (sgx_tex544_layout(prsc) && sgx544_tex_format(prsc->format, &f544)) {
-      sgx544_tex_decode_box(&f544, w, h, (uint8_t *)res->data + res->level_offset[level],
+      sgx544_tex_decode_box(&f544, w, h,
+                            (uint8_t *)res->data + res->level_offset[level] +
+                               (size_t)layer * util_format_get_stride(prsc->format, w) *
+                                  util_format_get_nblocksy(prsc->format, h),
                             util_format_get_stride(prsc->format, w),
-                            (const uint8_t *)res->bo.map + sgx_tex_offset(prsc, level, 0), x0, y0,
+                            (const uint8_t *)res->bo.map + sgx_tex_offset(prsc, level, layer), x0, y0,
                             x1, y1);
       return;
    }

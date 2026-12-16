@@ -211,6 +211,7 @@ unsigned sgx544_primary_iterated(uint32_t task_w0, const struct sgx544_iter *it,
 struct sgx544_sample {
    uint8_t set;
    bool proj;
+   bool cube; /* a cube map: the coordinate is a vec3 (DOUTI kind 3) */
    /* the sample returns F16 pairs (T3 b31 is set here), two pa registers; with iterate,
     * the one DOUTI also iterates set iter_set (iter_comps components, F16) into the
     * registers before the sample's (probable): one sample only in either case */
@@ -221,6 +222,8 @@ struct sgx544_sample {
 /* The sampling DOUTI's data word: the coordinate from set (0-15), last for
  * the program's last DOUTI; 0 if the set is out of range */
 uint32_t sgx544_douti_sample_word(unsigned set, bool proj, bool last);
+/* the same with the coordinate kind named (SGX544_DOUTS_KIND_VAL_*) */
+uint32_t sgx544_douti_sample_word_kind(unsigned set, unsigned kind, bool last);
 /* the combined DOUTI's data word: set iter_set (1-4 components, F16) iterated, the
  * sample's coordinate from set; 0 if out of range */
 uint32_t sgx544_douti_iter_sample_word(unsigned iter_set, unsigned iter_comps, unsigned set);

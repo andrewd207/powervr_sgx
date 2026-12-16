@@ -4562,7 +4562,7 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          for (unsigned k = 0; k < out->n_iters; k++)
             so->prog.sample544[k] = (struct sgxws_sample544){
                .set = out->iters[k].set, .unit = out->iters[k].sampler, .proj = out->iters[k].proj,
-               .regs = out->iters[k].regs,
+               .cube = out->iters[k].cube, .regs = out->iters[k].regs,
             };
       } else {
          /* the sets the PDS iterates, in pa order (usse2_unsupported) */

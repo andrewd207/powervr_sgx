@@ -369,14 +369,15 @@
 /* The sampling DOUTI's data word, as the stock driver's samples ran it:
  * b0-3 the iterated set the coordinate comes from, b11 the last DOUTI of the
  * program, b12-15 15 (as the iterate-only word has b0-3 at 15: the two
- * fields swap their jobs), b26 and b27 on every one. b8-9 is 1 for a plain
- * read and 2 for a projective one (texture2DProj's word is 0x0c00fa00, with
- * b8 clear); the round calls b8 open, so this reading of the pair is
- * probable. */
+ * fields swap their jobs), b26 and b27 on every one. b8-9 is the coordinate kind: 1 a 2D
+ * read (0x0c00f100), 2 a projective one (0x0c00fa00), 3 a cube map's vec3
+ * (0x0c00fb00; sgx544-a31.md round 47, which replaces round 45's "b8 always set, b9
+ * projective" reading). */
 #define SGX544_DOUTS_COORD_SET_MASK        GENMASK(3, 0)
 #define SGX544_DOUTS_KIND_MASK             GENMASK(9, 8)
 #define SGX544_DOUTS_KIND_VAL_PLAIN        1u
 #define SGX544_DOUTS_KIND_VAL_PROJECTIVE   2u
+#define SGX544_DOUTS_KIND_VAL_CUBE         3u
 #define SGX544_DOUTS_LAST_SHIFT            11
 #define SGX544_DOUTS_LAST_FLAG             BIT(SGX544_DOUTS_LAST_SHIFT)
 #define SGX544_DOUTS_ITER_MASK             GENMASK(15, 12)
@@ -394,7 +395,8 @@
 #define SGX544_PDS_RAW_DOUTI_SAMPLE_SECOND 0x07082102u /* data word 8 */
 #define SGX544_PDS_RAW_DOUTT_SECOND        0x070c2804u /* data words 10-13 */
 /* a sample that returns F16 pairs (texel arithmetic, sgx544-a31.md round 46): the
- * DOUTI's and DOUTT's MOVS words have b4-5 = 1, two pa registers a texel */
+ * DOUTI's MOVS has b4-5 = 1 and the DOUTT's b4-5 = 2 (0x07041024; round 47 corrects round
+ * 46's reading of the DOUTT's as 1), two pa registers a texel */
 #define SGX544_PDS_RAW_DOUTI_SAMPLE_FIRST_F16 0x07040c52u
 #define SGX544_PDS_RAW_DOUTT_FIRST_F16     0x07041024u
 #define SGX544_TEX_T3_INDEX                3u /* T3: the state's last word */

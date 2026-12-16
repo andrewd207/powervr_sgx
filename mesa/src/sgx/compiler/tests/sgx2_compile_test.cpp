@@ -740,6 +740,27 @@ TEST_F(sgx2_compile_test, texture_sample_times_const)
    EXPECT_EQ(t.find(".wwww"), std::string::npos) << t;
 }
 
+/* a unit that returns blue first (tex_bgra): the shader's red is channel 2, so its first move
+ * reads the texel's second register (copied first) and its blue the first */
+TEST_F(sgx2_compile_test, texture_sample_blue_first_trades_red_and_blue)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   colour(nir_fmul(&b, tex_of(b, smp, nir_load_var(&b, uv)),
+                   nir_imm_vec4(&b, 0.5, 1.0, 0.25, 1.0)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   size_t copy = t.find("or r"), first_pck = t.find("pck r");
+
+   ASSERT_NE(copy, std::string::npos) << t;
+   EXPECT_LT(copy, first_pck) << t; /* the second register is copied before the first move */
+   EXPECT_NE(t.find(".xxxx, r0 [h7_8=3"), std::string::npos) << t; /* red from the copy, low half */
+   EXPECT_NE(t.find(".xxxx, pa0 [h7_8=3"), std::string::npos) << t; /* blue from pa0, low half */
+}
+
 TEST_F(sgx2_compile_test, texture_sample_arithmetic_beside_second_sample_refused)
 {
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);

@@ -65,6 +65,12 @@ struct sgx544_tex_fmt {
 
 /* The format's description; false if the sampler has no word for it. */
 bool sgx544_tex_format(enum pipe_format format, struct sgx544_tex_fmt *out);
+/* Whether a sample of this format returns channel 0 as blue (and 2 as red): every colour
+ * format here, the unit giving the bytes in the colour output's B, G, R, A order (the
+ * 8888 ones because st stores them BGRA, 565, 4444 and 5551 through their selector, ETC1
+ * because its blocks are uploaded with red and blue traded); luminance, luminance-alpha
+ * and alpha give their own channels. Measured: sgx544-a31.md round 46's retest */
+bool sgx544_tex_bgr_order(enum pipe_format format);
 
 /* ---- layout ---- */
 

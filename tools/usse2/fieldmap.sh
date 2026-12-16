@@ -21,10 +21,14 @@
 #   ~LABEL[k]        equals its inverse
 #   varies           changes, but follows no bit of the label (a confounder)
 # then folds runs of LABEL[k], LABEL[k+1].. on consecutive bits into fields.
+#
+# A line whose word is missing, or that carries no LABEL= at all, is a warn:; a
+# run with any variant dropped prints a note and fails rather than sweep the rest
+# of the set as if it were the whole. Only main-program words are read: the
+# secondary program has no index.
 set -eu
 [ $# -ge 2 ] || { echo "usage: $0 MANIFEST LABEL [OUTDIR]" >&2; exit 2; }
 man=$1 lab=$2 dir=${3:-$(dirname "$1")}
-
 awk -v lab="$lab" -v dir="$dir" '
 function hex2n(s,   i, c, n) {
 	n = 0; s = tolower(s)
@@ -43,8 +47,9 @@ function load(file, idx,   line, f, inmain, len, got) {
 	while ((getline line < file) > 0) {
 		split(line, f, " ")
 		if (f[1] == "main") { inmain = 1; len = f[2] + 0; continue }
+		# A "sec" line is not a number, so it ends the search on its own.
 		if (f[1] == "sec") inmain = 0
-		if (inmain && f[1] + 0 == idx && f[1] ~ /^[0-9]+$/) {
+		if (inmain && f[1] ~ /^[0-9]+$/ && f[1] + 0 == idx) {
 			LO = hex2n(f[2]); HI = hex2n(f[3]); got = 1
 		}
 	}
@@ -60,13 +65,17 @@ function load(file, idx,   line, f, inmain, len, got) {
 		split(kv[i], p, "=")
 		if (p[1] == lab) val = p[2]
 	}
-	if (val == "") next
+	if (val == "") { printf "warn: %s has no %s= label\n", $1, lab; next }
 	file = $2; if (file !~ /^\//) file = dir "/" file
-	if (!load(file, $3 + 0)) {
-		printf "warn: %s has no word %s in its main program\n", $2, $3
+	# $3 + 0 would prefix a hex string like 0x1c with "0". A decimal index is
+	# passed on as text that looks like a number, and awk compares two such
+	# strings as text here (a manifest whose index fits the file reported it
+	# missing), so manifests write indices 0xNN and this side converts them.
+	IDX = ($3 ~ /^0[xX]/) ? hex2n(substr($3, 3)) : $3 + 0
+	if (!load(file, IDX)) {
 		next
 	}
-	n++
+	n++; NRECS = n
 	V[n] = num(val); NAME[n] = $2
 	for (b = 0; b < 32; b++) { B[n, b] = bit(LO, b); B[n, b + 32] = bit(HI, b) }
 	cls = int(HI / 2 ^ 27) % 32
@@ -77,8 +86,12 @@ function load(file, idx,   line, f, inmain, len, got) {
 }
 END {
 	nd = 0; for (v in distinct) nd++
+	if (!n) { print "note: no line of the manifest carries the " lab "= label"; exit 1 }
+	if (failed) exit 1
+	if (NRECS != n) { print "note: a variant could not be read; fix the warnings above"; exit 1 }
 	printf "%s: %d variants, %d distinct values, class 0x%02x\n", lab, n, nd, cls1
-	if (nd < 2) { print "need at least two distinct values"; exit 1 }
+	# exit skips END, so END must only be entered on success.
+	if (nd < 2) { print "need at least two distinct values"; failed = 1 }
 	maxv = 0; for (i = 1; i <= n; i++) if (V[i] > maxv) maxv = V[i]
 	vb = 0; while (2 ^ vb <= maxv) vb++
 	for (b = 0; b < 64; b++) {
@@ -108,4 +121,5 @@ END {
 	conf = ""; for (b = 0; b < 64; b++) if (K[b] == -2) conf = conf " " ((b < 32) ? "l" b : "h" (b - 32))
 	if (conf != "") print "confounders:" conf
 	if (nd < 4) print "note: fewer than 4 distinct values; call the fields probable"
+	if (failed) exit 1
 }' "$man"

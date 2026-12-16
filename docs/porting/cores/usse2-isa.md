@@ -790,6 +790,492 @@ Two probes are written to be run, not run (`lab/sel/probe/`): `a_sel_a.txt` and
 in the other, so that the two expected outcomes of one word can be told apart on the
 pixel task.
 
+**l14-17 separate two selects that read two uniform pairs (oracle, 2026-12-15).**
+Two selects whose arms read two uniforms in opposite order (`cv` against `cvc`,
+one statement each) compile into words that differ in **l14-l17** alone where the
+low half is shared, set in one and clear in the other. **probable** over 2 values.
+What these 4 bits hold is **open**; the value fields are not them.
+
+**One word, and the value's constant stays inside it (oracle, 2026-12-15).** The
+select is one 64-bit word in every shape tried. In the vertex shape `float(a.x < b.y ?
+k.w : C) + a + b` it is word 5, and the words either side are the same for every C.
+Inside it, a registered C moves a few bits that nothing else moves (the registers'
+own bits differ too): 1.0 against 2.0 moves **l6, l7**; 2.0 against 0.0 (the bank's
+zero) moves **l6 and h3**; 0.0 against the uniform's k.z moves **l0, l1, l8, l31,
+h3, h17**. Each pair is **probable** over 2 values; no field is pinned here, and
+nothing follows C's bytes. A fragment's copy of the shape is byte-identical for four
+C, because a fragment's two live values go through the chain below first.
+
+**A value's origin is what the select sees, not its GLSL expression (oracle).**
+`fif`'s `dfd41b85 28c40010` is byte-identical for a product of two attributes
+written back through a temporary and for a varying product with a uniform in it
+(three shaders). A varying or an attribute reaches the select through a chain read
+once; a value the compiler built by joining a uniform's own lane to another source
+(a sum, or a swizzled register, identity swizzle included) takes a re-registering
+step first, and the select of it is nested. What it keeps of the GLSL expression is
+the value's **type**: two products with the same operands differ in their opcode
+alone, `0x01` against `0x03` (two shaders). **corpus**.
+
+**The probes test the mask, not the values.** `a_sel_a` and `a_sel_b` are two
+hand-written end-of-tile programs, not a spec. They take the compiler's select
+`dfd41b85 28c40010`, point its l21-27 from i2 (what the testmask writes) to r10, fill
+r10 with all ones (a) or zero (b) and put sentinels 0x11111111 and 0x22222222 in other
+registers. They expect o0 to differ between a and b, which is the test for "the
+condition is a value read from the destination register". None of the sentinels is in
+a register the select names, so they say nothing yet about which source is the true
+value or how a value is compared with zero. A next pair would put the sentinels in
+the two registers the select's operand fields name, and a third would hold r10 at 1.0
+and the other field at 0.0 or at 2.0, which tells a zero test from a low-bit test.
+
+
+- **A 1.0/0.0 from a compare (oracle, 2026-12-15).** The stock form is that testmask,
+  and it writes its value into a **register** the consumer then reads. In the vertex
+  stage `float(step(u.x, u.y))` stored as gl_Position is a single lit store `c3000140
+  38801521`; the same value summed and stored is the testmask `a0b38285 7880c922` in
+  the update program, then one word `a14d4501 40810c3e` that adds the constant and
+  keeps the testmask's register number. In the fragment stage, where the device takes
+  its store on the output's own register, `step` as the whole value is written to a
+  temporary in `bf041005 08a40784` and the output by one `mov` (two words, nothing
+  between them). As one source of `s * v` there, `step` is `cf110005 18b18780` and the
+  multiply reads that register in the next word. So the compiler puts the 1.0/0.0 into
+  the register the consumer uses, in the same word as the compare, with no second
+  source or nop after it. The 1.0 is the mask's value once the compare is done.
+- **`float(a < b)` is `step` (oracle, 2026-12-15).** `vec4(step(u.x, u.y))`,
+  `vec4(float(u.x < u.y))` and `vec4(u.x < u.y ? 1.0 : 0.0)` compile to
+  byte-identical programs, the form above. **corpus**.
+
+
+The `if` family is if-converted: the select word after the testmask is a class 0x05 word
+in `fif`, `fifelse` and `fnest2` (`dfd41b85 28c40010`, `8fb48780 28c40010`,
+`90144382 28c40111`) and a class 0x07 move in `fsel` and `fbranch_vice`
+(`0ff40f40 38800d00`). Class 0x05 is the move class the bitwise section calls unknown on
+USSE2, so the select's own fields are not read here. Flipping the condition changes only
+the testmask's condition bits: `fif` (gt) and `fif_not` (le) differ in the testmask only,
+with the same select word `dfd41b85 28c40010` in both; the same holds for `fifelse`
+against `fifelse_swap` and for `fnest2` against `fnest2_flip`. The loop-count sweep
+(2, 4, 8) changed nothing in the branch words — `000ffff9 f9000040` in all three — so
+the count lives in the body, not the branch; that sweep proves nothing about the count
+and says only that the branch is count-independent.
+
+**Predicates.** A test (0x09) writes its predicate destination h2-3: p0 in the 13 words
+that guard a branch, if or loop, and p1 in all 4 discard words, with the inverted keep
+condition (`if (a.x > b.y) discard` writes le, keep = !(a > b)). A testmask (0x0f) never
+writes a predicate — h2-3 reads 0 in all 25 — its mask goes to the dst slot. A branch
+reads its predicate in h24-26: 0 unconditional (1 word, `fwhile`'s exit), 1 p0 (8 words)
+or 5 !p0 (2 words, `fwhile_f`'s entry and `fnest3`'s outer if); the disassembler's pred
+table covers all three. The condition fields are the SGX545's: h7 combine (1 AND, 0 OR),
+h8-9 zero (1 zero, 2 nonzero), h10-11 sign (1 set, 2 clear), and the six GLSL comparisons
+map onto the SGX545's six conditions exactly — lt = set/nonzero/AND, le = set/zero/OR,
+eq = none/zero/AND, ne = none/nonzero/AND, gt = clear/nonzero/AND, ge = clear/zero/OR
+(the six testmasks of `f_cmp.glsl` share one low word and move only these bits).
+
+The fieldmap over that family, each field varied alone over the six comparisons:
+
+    s: 6 variants, 3 distinct values, class 0x0f
+      h7   varies
+      h8   varies
+      h9   varies
+      h10  s[0]
+      h11  s[1]
+    fields:
+      s[0..1] at h10-h11
+    confounders: h7 h8 h9
+    note: fewer than 4 distinct values; call the fields probable
+
+    z: 6 variants, 2 distinct values, class 0x0f
+      h7   varies
+      h8   z[0]
+      h9   ~z[0]
+      h10  varies
+      h11  varies
+    fields:
+      z[0..0] at h8-h8
+      z[0..0] at h9-h9 (inverted)
+    confounders: h7 h10 h11
+    note: fewer than 4 distinct values; call the fields probable
+
+    m: 6 variants, 2 distinct values, class 0x0f
+      h7   m[0]
+      h8   varies
+      h9   varies
+      h10  varies
+      h11  varies
+    fields:
+      m[0..0] at h7-h7
+    confounders: h8 h9 h10 h11
+    note: fewer than 4 distinct values; call the fields probable
+
+Each run is the only field in its range with no `warn:`, so the positions are the
+SGX545's; the sign field has three distinct values and the other two have two, so by the
+tool's rule these are **probable**, not confirmed. The zero run's h9 line is the label's
+artifact: zero takes only the values 1 and 2 in these comparisons, so its two bits are
+complements and the second line is the same field.
+
+**The ALU op (l14-19)** takes two values in these words: fsub (14) for the float and int
+compares and the `while` and `for` counters of `ffor2`/`ffor8`/`fwhile`, and alu02 (2)
+for the `fbrk` counter tests, the `fnest2`/`fnest3` outer tests and `step`. The SGX545
+table names no op for 0x02, and the SGX545 corpus's loop counters used it too. No
+property varied moved it alone — `ffor2` and `ffor8` use 14 where `ffor4` uses 2 — so
+which compare gets which op is the compiler's choice, not a field. h12-15 holds 8 or 12
+in these 42 words (the old corpus also had 0 and 4), with no pattern; chan h4-6 holds 0,
+1 or 2, and 2 in every testmask — both still **unknown**, as above. h4-5 = 2 in all 25
+testmasks is the SGX545's dword type, its only corpus type.
+
+One oddity, recorded and not chased: `fnest2` writes p0 with the test at word 5, and no
+branch reads it — the two select words' pred field is 0. Either the p0 is dead or the
+class 0x05 word reads it through a field this page does not decode. **open**.
+
+**Branch targets.** The listing's index column is decimal (usse2c writes `%04u`), one
+line per 64-bit instruction, and `main N` counts those lines. A br's 20-bit signed target
+l0-19 counts **instructions**, **relative to the branch's own index**, sign-extended from
+bit 19. Every back-edge lands exactly on the loop head: `ffor2/4/8` br@9 -7 → 2 (the
+fadd); `fbrk` br@11 -9 → 2 (the test); `fwhile` br@13 -7 → 6 (the fadd); `fwhile_f`
+br@11 -7 → 4 (the fadd). Forward targets land on the instruction past the end — `fbrk`
+br@3 +9 → 12 of a 12-instruction program; `fwhile` br@3 +11 → 14 of 14; `fnest3` br@11
++21 → 32 of 32 — or on the last instruction itself, `fwhile_f` br@1 +12 → 13, the colour
+pack. "Past the end" is the compiler's exit for a loop whose result is already in its
+destination register; `fwhile_f`'s zero-trip branch instead lands ON the pack, so past
+the end is not the only forward target. A 32-bit-word reading is ruled out: the odd
+back-edges (-7, -9) would land mid-instruction. This confirms the reading above ("relative
+to the branch itself") and the hardware table ("relative to the branch, sign-extended
+from bit 19"). One caveat for the tools: the disassembler reads the IDX column as hex, so
+for programs of ten instructions or more its printed target is off (`fbrk`'s br at index
+11 prints -> 8 where the true target is 2); the check above is by hand on the decimal
+indices. The `ba` form was not exercised: no shader here calls a function.
+
+`fnest3`'s false path (c <= 0.25) jumps past the epilogue that writes gl_Position (words
+30-31, the same two vmov words `fif` ends with). Whether that is correct for a shader
+whose output is written only there is a dataflow question this page does not answer, and
+the class 0x05/0x07 words between 12 and 31 are not decoded here. **open**.
+
+**discard.** `if (cond) discard` compiles to a test writing the keep predicate **p1**
+with the inverted condition, then a nop placeholder:
+
+| shader | test word | condition (keep) | aluop |
+|---|---|---|---|
+| `if (a.x > b.y) discard` | `a0008100 488cc515` | le | 2 |
+| `if (a.x < b.y) discard` | `a0008100 488cc915` | ge | 2 |
+| `if (a.x == b.y) discard` | `a0008100 488cc295` | ne | 2 |
+| `if (u.x > 0.5) discard` | `d003828c 48898505` | le | 14 |
+
+Then `00000000 f8000140` (nop, h18 clear, h8 set) at index 1, then the colour computation
+and pack. No instruction in the compiled program kills a pixel. On the SGX545 the
+draw-time builder replaces the discard nop with `atst8` predicated on p1 and splits the
+program into two phases (ISA.md); the same division of labour is the natural reading
+here, though the A31 driver's finalizer is not observable from this harness.
+**probable**. The libusc parameter block marks the shader: word 0 is `0x00020924` in all
+four discard shaders and `0x00020104` in every non-discard one — bits 5 and 11 (0x820),
+the same two bits ISA.md records for the SGX545's compile flags (b5 = visibility
+feedback, b11 = discard). **corpus**.
+
+**usse1-fit per form.**
+
+- test (0x09): **yes** — condition, aluop and pdst decode with the SGX545 tables in all
+  17 words, and the operand slots decode too (`fdisc_gt` reads pa2 and pa0). Bits the
+  tables do not explain: h12-15, chan h4-6, and h18/h19/h0, which the compiler's words
+  set but no table names.
+- testmask (0x0f): **yes** — the same fields in all 25 words; h4-5 = 2 (dword) in every
+  one.
+- br (0x1f, op 1): **yes except the target width** — l0-19 (20 bits) where the SGX545 has
+  l0-17 (18 bits); op h6-8 = 1, pred h24-26, link h9 and syncend h23 all match. This is
+  the page's known one difference.
+- ba (0x1f, op 0): not emitted by the compiler in any shader here; the page's note that
+  it is unknown on USSE2 stands.
+- the nop placeholder: decodes as nop (h6-8 = 5) with h8 = 1; h8 is set in every corpus
+  nop (`f8000940`, `f8040140`) and is not listed on the SGX545. An unknown bit, not a
+  difference.
+
+The class table's rows for 0x09/0x0f and 0x1f stand as they are.
+
+Two probes are written to be run, not run (`lab/flow/probe/`): `a_pred.txt`, a test
+setting p0 then two predicated `limm o0` guarded by p0 and !p0, to settle whether a
+predicated limm honours its predicate (expected o0 = 0x111 honoured, 0x222 ignored); and
+`b_br.txt`, a forward `br #2` over one `limm o0`, to settle the target units on hardware
+(expected o0 = 0x515 for instruction units relative to the branch, 0x222 for 32-bit word
+units, a fault for next-instruction relative).
+
+### Vertex programs from the compiler (C 2026-12-15)
+
+**Status: spec side. Nothing here has run on the GPU.** 48 vertex shaders written to
+`firmware/work/usse2/lab/vert/` (`v_attr.glsl`, `v_out.glsl`, `v_mix.glsl`,
+`v_const.glsl`, one compile per file, one property changed per shader; 44 compiled, the
+4 failures are our own invalid GLSL constructors), read with `usse2dis` and the USP
+headers read with `lab/vary/uspa.sh` and `od`. The fadd/fmul operand fields below are the
+page's hardware-confirmed ones ("fma on hardware", "Ops on hardware"); everything else is
+**corpus**, and the few places the words do not add up are marked **open**.
+
+**How the attributes arrive.** In pa (the fadd/fmul source banks read 2 = pa in every
+attribute word), one register per component as the mask shows — the words read them as
+floats, and F32 is inference (the vertex USP has no format field; list A is the fragment
+iteration list) — and in declaration order for equal sizes (the mixed-size case below is
+different). Each attribute takes a **four-register slot**: attribute *i* starts at pa(4·i)
+and uses as many of its slot's registers as it has components. The USP's vertex input
+mask says exactly which registers are live:
+
+| shader | attributes | input mask (USP 0x8c) | PA count (0x44) |
+|---|---|---|---|
+| va1s2 | vec2 | 0x3 = pa0,pa1 | 2 |
+| va1s3 | vec3 | 0x7 = pa0-pa2 | 3 |
+| va2s2 | vec2, vec2 | 0x33 = pa0,pa1, pa4,pa5 | 6 |
+| va3s2 | vec2 ×3 | 0x333 = pa0,pa1, pa4,pa5, pa8,pa9 | 10 |
+| va2s3 | vec3, vec3 | 0x77 = pa0-pa2, pa4-pa6 | 7 |
+| va3s3 | vec3 ×3 | 0x777 = pa0-pa2, pa4-pa6, pa8-pa10 | 11 |
+| va1..va4 | vec4 ×1-4 | 0xf, 0xff, 0xfff, 0xffff | 4, 8, 12, 16 |
+
+The PA count is the highest live pa register plus one, not the sum of the attributes'
+sizes: two vec2 attributes fill one 4-register slot each but the count is 6, because
+pa2,pa3 (the hole in the first slot) are never read. The words agree — va2s2's fadd reads
+papair0 (pa0,pa1) and its fmul reads papair2 (pa4,pa5), so the second vec2 sits at
+pa4,pa5. **corpus** (the mask rule and the count rule over 12 shaders; the word reads in
+three of them).
+
+Two mixed-size shaders do not follow declaration order. va1s4mix (`vec4 a; vec2 b;
+gl_Position = a + vec4(b, 0.0, 0.0);`) has mask 0xf3 = pa0,pa1, pa4-pa7 and va1s3mix
+(`vec4 a; vec3 b;`) has 0xf7 = pa0-pa2, pa4-pa7: in both the **smaller** attribute took
+slot 0 and the vec4 took slot 1, and the mask is exactly the attributes' registers with
+the slots' holes left out. va1s3mix's words fit that layout (its second fadd reads
+pa2,pa3 + pa6,pa7: the vec3's z lane over a.zw, the 0.0 lane being the hole at pa3, which
+must read 0 — unverified). va1s4mix's do not fit: under the same layout its second fadd
+reads pa6,pa7 + pa0,pa1, so it computes a.zw + b.xy where the shader's z,w lanes are
+a.z + 0.0 and a.w + 0.0 — the word adds b.xy instead of the zero the layout would put in
+the hole at pa2,pa3. **open**: what decides the slot order of mixed sizes, and where
+va1s4mix's 0.0 lanes come from.
+
+**What the USP says.** The header fields that matter for a vertex shader (offsets in this
+DDK's USP, header 0x8c bytes):
+
+| off | field | what it holds here |
+|---|---|---|
+| 0x3c | constant SA base | 10 (vertex); the uniform matrix's 16 dwords go to sa10-sa25 |
+| 0x44 | PA count | the highest live pa register + 1 (the table above) |
+| 0x4e | list A entries | 0 — list A is the fragment iteration list |
+| 0x50 | list C records | 16 for a mat4 uniform (one per component); 2 in the point-size shaders (kind-2 records, values not decoded here); 0 otherwise |
+| 0x80 | (unnamed) | 0 without constants and without gl_PointSize; 3 with point size; 16 with a mat4 uniform; 19 with both. "uniform components + 3 per point size" and "list C records + 1 per point size" both fit the 24 shaders tried; not told apart |
+| 0x82 | input mask bits | the PA count again (the mask's width, not its popcount: va1s4mix's mask 0xf3 has 6 bits set, the field reads 8) |
+| 0x84 | output mask bits | always 0x80 |
+| after the lists | input mask | ceil(bits/32) u32s: the live pa registers — what the vertex-fetch PDS must load. At 0x8c when the shader has no constants |
+| after it | output mask | 4 u32s, always `ffffffff ffffffff 0 0` |
+
+So the USP tells the driver's vertex fetch which pa registers to fill and how many, and
+records nothing about the outputs beyond the always-all-ones mask — the TA's words
+(output select, TSP) are the driver's to build, as on the SGX545 (ISA.md, "Vertex
+shaders"). A vertex shader with no constants puts its input mask at 0x8c, where a fragment
+USP puts list A. **corpus** (24 shaders).
+
+**Where the outputs go.** gl_Position is o0-o3 and the varyings follow it in o registers,
+as on the SGX545 (ISA.md: position o0-o3, then the sets in order, point size last).
+
+- A **computed** output is written by an ALU word whose destination bank (h0-1) is 1 = o,
+  the pair number in l22-27: vo_v4attr (`v = a + b`) writes o4-o7 with two fadds (pairs 2
+  and 3), vo_v2 (`w = a + vec4(1.0)`) writes o8-o11 (pairs 4 and 5), vo_v3sets writes
+  o8-o15 (pairs 4-7) for its two computed varyings while its pass-through `v` gets no
+  word. The varyings' output registers follow the order the varyings appear — position
+  o0-o3, then each varying in turn, as on the SGX545 (ISA.md: position o0-o3, then the
+  enabled sets in order) and as the page's 0x07 confirmation that the vmov
+  destination-slot field counts varyings 1,2,3,4 in order of appearance implies. Where a
+  pass-through varying's value comes from is **open** — no word writes its registers.
+  **corpus** (the dst fields; the layout match is the observation).
+- A **pass-through vec4** varying (`v = a`) produces **no word at all**: vo_v1
+  (`v = a; gl_Position = a;`) is one smlsi and one vmov (the vmov is gl_Position, slot 0),
+  and vo_v2's `v = a` has no word while its computed `w` does. A **swizzled** pass-through
+  sometimes does: vo_v2s3 (`v = a.xyz; w = a.xyz;`) adds two class 0x08 pck words reading
+  the attribute's pa pairs, while vo_v2s2 (`v = a.xy; w = a.zw;`) adds none — two varyings
+  each, pck words in one and none in the other, so what decides it is **open**. Whether the
+  smlsi (MOE state) or the driver writes a pass-through vec4's registers is **open**; the
+  pck words are the page's 0x08 pack class.
+- **gl_PointSize** is written by an `fmin` (the clamp the SGX545's corpus also shows,
+  ISA.md "gl_PointSize") against a limit in sa (bank 3, the SGX545's driver range): vo_ps
+  writes o6,o7 (dst pair 3), and vo_ps_v — which also has a pass-through vec4 varying —
+  writes o10,o11 (dst pair 5). o6 with no varyings and o10 with one vec4 varying match the
+  SGX545's "set 0 reserved, point size last" layout (ISA.md: vo_ps o6, vo_psv size at o10).
+  **corpus** (the words; the match to the SGX545's numbers is the observation).
+
+**The end of a vertex program.** There is no emit word and no end flag. The only class
+0x1f words in the 44 programs are `nop [nosched]` (a scheduling nop at the head of some
+programs) and `smlsi` (MOE state). The compiler never sets h18 — the same result the
+fragment corpus gave ("End of program: h18") — so the finalizer adds the end, and the
+program's last word is an ordinary one: a vmov (va1, vo_none, vo_ps), an fadd (va2s2) or
+an fop03 (vo_mvp). A fragment program ends with a class 0x08 pack; a vertex
+program has no fixed ending word. The SGX545's emit (`emit.<t0..t3>`, ISA.md hw 1f op 3,
+whose t1 is the geometry-shader vertex emit) does not appear in any compiled vertex
+program here; the core does have that word — the hardware section below confirms
+`fb20b108` starts a worker task — but it is a task-emission word for the microkernel, not
+part of a shader program. **corpus**.
+
+**The smallest vertex program.** `attribute vec4 a; void main() { gl_Position = a; }`
+compiles to **one word**, the class 0x07 move:
+
+    0000  83000000 38801521
+
+Field by field (the class 0x07 fields are the page's "0x07: vector moves"):
+
+- `h27-31 = 7` — the vector-move class.
+- `l19-21 = 0` — the destination output slot: 0 is gl_Position (**confirmed** field;
+  varying writes that follow count 1, 2, 3, 4).
+- `l6` and `h3` = 0, 0 — the field the page confirms as the source component select,
+  x = 0; the move here is a full vec4 identity, and the page does not say what the select
+  means for a whole-vector move. **corpus** for the field's position, as on the page.
+- **No source register number is in the word.** The page's re-run over eight attributes
+  (`gl_Position = a<k>` for k = 0-7) gave the same word for all eight: the attribute's
+  register never reaches a class 0x07 move. What the move reads from is therefore
+  implicit, and for a hand-built program the hardware must already know where the value
+  is. **open**.
+- `h8`, `h10`, `h23` = 1 and `h6`, `h7`, `h21`, `h22` = 0, as in every 0x07 word.
+- `h0`, `h5`, `h12` = 1 (`h13` = 0 here; vo_v1's move, in a shader with one varying, is
+  `38803521` — `h13` set, meaning unknown), `l24-25` = 3, `l31` = 1: the bits the page
+  lists as changing with the shape of the write and unexplained. **unconfirmed**, as on
+  the page.
+- No write mask, no end bit. The program is this one instruction; the finalizer's end
+  word is what ends the task, not anything in the compiled program.
+
+**A uniform matrix.** `gl_Position = u_mvp * a;` (vo_mvp) compiles to seven words:
+
+    0000  00000000 f8000940   nop [nosched]
+    0001  af998002 40c00dbc   movi: i0 = the attribute (pa0-pa3, lanes x,y from pair 0,
+                              z,w from pair 1, identity swizzle)
+    0002  cf44027c 08a40f84   fmul: r pair 61 = sa pair 9 * r pair 60
+    0003  cf451107 18b18f80   fop03 (class 0x03, h20-22 = 3)
+    0004  cf491105 18b18f80   fop03
+    0005  c00d110b 18b18181   fop03, dst o pair 0 (o0,o1)
+    0006  c04ed10c 18b18181   fop03, dst o pair 1 (o2,o3)
+
+The op itself is not decoded — the page's hardware dots are h20-22 = 0 or 1, and the
+class's other ops (h20-22 = 2, 3, 6) are **open**, and vo_mvp's four are h20-22 = 3 — the
+same fop03 the attribute shaders use (va3, va4, va2s2, va2s3, va3s3 all contain one,
+h20-22 = 2). Reading the words with the dot layout (A pair l0-5, A bank l30-31; dst pair
+l22-27, dst bank h0-1), the four carry bank 3 = sa in l30-31 — the matrix — and the last
+two carry dst bank 1 = o at pairs 0 and 1, gl_Position, which the movi has loaded the
+attribute into i0 for; that reading is inference, the op's own layout being open. What the
+fadd-family words read before anything writes them — r pair 60 in va3/va4/va2s3/vo_mvp,
+o pair 1 in va2s2, va3s2, vo_v2, vo_v3sets and the vc_* shaders — is the same **open**
+question the constant-materialization shaders raise: whether those banks mean o under
+class 0x01 at all — the page confirms bank code 1 = o for class 0x00 (fma) only, and
+class 0x01's bank codes were never probed — or a constant pair the compiler assumes. The
+words are recorded as emitted; the meaning stays open.
+
+**Register numbering.** The pa and o fields of the float classes count **pairs**: pair n
+is registers 2n and 2n+1 (the fma hardware section, confirmed, and class 0x01 keeps the
+fma's fields). The attribute words agree with the mask on the pa side: va2s2's second
+attribute sits at pa4,pa5 in the mask, and the fmul reads it as papair2 — pair 2, the
+slot's first pair. On the o side the dst pair numbers are hardware-confirmed for the fma's
+destination (pairs 1-4, "fma on hardware") and for class 0x01's dst (l22-23, M7/H9-H13);
+the o bank as a **source** under class 0x01 is the open question above. The integer
+classes count singles, as the page's "Register numbering by class" says, and nothing in
+the vertex programs touches them.
+
+### kmscube vertex position (observed, C 2026-12-15)
+
+**Status: spec side. Nothing here has run on the GPU.** kmscube's smooth cube vertex
+shader (our copy of the public demo), its source string compiled as written by the
+stock compiler (`lab/kmcube/kc.glsl`: 25 words), and small shaders of the same
+multiply (`gen.py`, the `kmscube` family). The multiply is read with the page's own
+hardware layouts (0x01: src l30-31 l6-11, addend l28-29 l0-5, dst h0-1 l22-27, mulmod
+h2, lane1 l18; 0x03: srcA l30-31 l0-5, four product selects l6-17, second operand in
+i0/i1 (l28) or the B swizzle l18-21, lane mask h7-8, dst l22-27). Two manifests cover
+what is varied (`kmc-src`, `kmc-bsw`); each prints no `warn:` line. All **corpus**.
+
+**The words of `mw * p` change with what surrounds them.** The same two lines
+(`gl_Position = mw * p + u2; o0 = p;`) compile to a class 0x01 product followed by
+four class 0x03 words when the other attribute is read, and to one class 0x01
+product, three class 0x03 words and one class 0x01 product when the varying is a
+value the shader builds; summing a uniform into the position before the multiply
+gives another shape again. So the compiler schedules and fuses the multiply by its
+context, and only the following survive every shape:
+
+- **The product words are class 0x03 with the matrix in sa as srcA** (bank 3, an even
+  pair), in every shape tried (six).
+- **The four words of one program's product read four source pairs in memory order:**
+  5, 6, 1, 0 (`kmc_mvp`, words 3-6; `kmc-src` over the same words read as one label).
+  **probable**.
+- **The position reaches a product through the identity B swizzle and a move of the
+  attribute into an internal register (class 0x08, sometimes class 0x07)**, never as a
+  source pair of its own. **probable**.
+- **A swizzled position moves the product selects, not the source pair:**
+  `p.zwxy * mw`, `p.wzyx * mw`, `p.yzwx * mw` all read the source pair `src = 3`,
+  `6`, `9` (two labels over the same three programs; three values each, l13's bit 1
+  alone moves, the pair bits l6, l9, l12, l15 vary as confounders). **probable**.
+- **The modelview and the normal matrix get their own rows:** in kmscube's program the
+  position products read matrix words 4 and 6 (source pairs 9, 11), the modelview
+  products read another slot's words 6 and 4 (pairs 11, 9 differ from the MVP's in the
+  same word), and the normal products the same slot's words 1, 3, 5; so each uniform
+  its own groups. The uniform's name never reaches any word: three names give the 25
+  words identical (**confirmed**).
+
+**gl_Position and w.** The program writes o0-o3 and no other output but gl_PointSize
+(o6, the fmin clamp, "Where the outputs go" above); the fragment program is one
+pack. w is taken from the position's own lane or from the matrix's w column,
+whichever the product select shows, and nothing divides it: no rcp or rsq is in
+any shape. **corpus**.
+
+**What the forensics do not settle.** Which select reads pos.x and which pos.w in a
+given word (the select semantics of l6-17 are the dot's, and the words' selects vary
+with the shape); where in a matrix slot its column 0 begins (a source pair alone
+cannot say, and a transposed matrix compiles to the same-shaped words); and how the
+normal products relate to the modelview's, which the same shader's 25 words show
+differently under one scheduling.
+
+### 0x05: select (C 2026-12-14)
+
+Class 0x05 is the SGX545's move class, and on USSE2 the word it carries is the **select**
+an if-converted `if`, `else` or `?:` needs after its testmask. This section is the field
+reading of that word; nothing here has run on the GPU.
+
+**What the word is.** Every shader the stock compiler if-converts emits, in order: a
+**testmask** (0x0f) computing a per-lane mask into a register, then a **class 0x05 word**
+that picks between two values by that mask. The control-flow lab's `fif` is the smallest
+example — `0007 bfd38008 78c08aa0` (testmask, gt) then `0008 dfd41b85 28c40010` (select) —
+and the same pair closes `fifelse`, `fnest2`, `fnest3`, `fcmp_*` and every one of the
+lab sweeps below. So the select is a mask-driven two-way pick, not a compare: the compare
+already happened, one word earlier.
+
+**The condition is the mask register, and it is a destination.** The select's l21-27
+holds the same register the testmask wrote its mask to. That was checked over every
+testmask whose next word is class 0x05 in the flow lab and the sweeps: 22 of 23 match,
+the exception being `fstep`, whose select is not the same construct. The pairs are
+`fif` 126/126, `fifelse` 125/125, `fcmp_*` 125/125, `o_c` 125/125. r124-r127 are the
+internal registers i0-i3, so the mask goes to i2 or i1 and the select reads it back out
+of that register and writes the chosen value into it. **probable** — one field, read off
+the compiler's own words, never varied on hardware.
+
+**The comparison is not in this word.** Flipping the operator changes only the testmask:
+`fif` (gt) and `fif_not` (le) share one select word, `dfd41b85 28c40010`, and the six
+`fcmp_*` shaders of the comparison family all compile to the same select
+`efb42785 28c40010`. `fifelse` against `fifelse_swap` and `fnest2` against `fnest2_flip`
+behave the same way. So the select carries no sign, zero or combine bit of its own — it
+cannot say which of the two values wins, and does not need to. That sweep **proves
+nothing about the select's own fields** and is recorded only as the negative that the
+condition lives entirely in the testmask.
+
+**Register numbers count single registers, not pairs.** This is the one field the corpus
+settles cleanly. l21-27 reads 126 and 125 in these words. Pair numbering would make
+field n mean r(2n), which needs r252 and r250 — past the end of a 128-register file — so
+the reading is impossible, and l21 is set in most words (125 is odd), which puts the
+field's low bit on the register itself rather than on a lane. A second, independent
+reading agrees: a `-s` sweep of one UniFlex source's register number over 2..11 prints,
+under fieldmap, `n[0..3] at l1-l4` — the number unhalved, 2..11 landing in the field as
+2..11. So class 0x05 numbers like `or` and `limm`, not like fma or the test class.
+**probable**, from two readings that do not depend on each other.
+
+**What is not named.** The two value operands. No sweep moved them: eight shaders whose
+only difference was which of twelve uniforms the initial value came from compile to
+byte-identical select words, because libusc allocates its own temporaries and the shader's
+register numbers never reach the word. `-D` is the documented way to vary a destination
+and the tools' own notes record that libusc ignores it. So the operands' positions stay
+**open**, and so does what h4, h8, h12-15 and h18 mean — h4 and h8 are set in most words
+and h18 tracks whether the destination is a temporary or an output, none of it varied.
+
+**usse1-fit: no.** ISA.md's hw 05 puts a form in h8-10 (0 mov, 1-5 `movc`, 6 and 7
+`op0xf3`) and a movc condition in h7 with h22. Here h8-10 reads 0 in 28 of the class's
+words, and a plain mov cannot select. The SGX545 does have the right *idea* — ISA.md
+records the idiom `movc.nz.i32 d, d, c52, c48` after every testmask, which is this word's
+shape — but the SGX545's fdual and movc encodings do not explain these bits. The class
+table's verdict for 0x00-0x05 stands: it differs.
+
+Two probes are written to be run, not run (`lab/sel/probe/`): `a_sel_a.txt` and
+`a_sel_b.txt`, the same select whose mask register holds 0xffffffff in one and 0x00000000
+in the other, so that the two expected outcomes of one word can be told apart on the
+pixel task.
+
 ## The float classes
 
 #### Control flow on hardware (C 2026-12-14)

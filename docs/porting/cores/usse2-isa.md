@@ -2895,9 +2895,12 @@ The shaders are `gen.py`'s `s07cond_*` and `s07alse_*` (33 of them), compiled in
 read off the compiler's words, from fieldmaps whose runs printed no `warn:`.
 
 - **The condition is a testmask, never a test or a predicate.** Its operator lives in the
-  testmask's h7-h11, per the compare table above; a fieldmap over the six operators can
-  pin h10 and h11 (`sel07-cond`: `C[1..1] at h10-h10`, `C[3..3] at h11-h11`, 4-6 values,
-  h7-h9 confounders). The selects carry no predicate (h14-17 = 0) and never name p0-p3.
+  testmask's h7-h11, per the compare table above. The six operators (`sel07-cond`)
+  separate only in pairs that differ in one condition field: when the first of a pair is
+  the wider value (`lt` 0x0 and `le` 0x1 against `ge` 0x8 and `gt` 0x9, `ne` 0x0 against
+  `eq` 0x1) the fieldmap pins h10-h11 (`C[1..1] at h10-h10`, `C[3..3] at h11-h11`,
+  h7-h9 confounders); otherwise they are confounders. The selects carry no predicate
+  (h14-17 = 0) and never name p0-p3.
   The lane the compare reads is not one of h7-h11: it moves with the compare's separate
   data word (`sel07-lane`: `h3 C[0]` over the x- and y-lane conditions, **probable**).
 - **The copies, and which value a copy holds.** In `sel07-text` (4 variants, one arm a

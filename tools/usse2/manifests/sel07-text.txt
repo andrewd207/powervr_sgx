@@ -1,4 +1,4 @@
-A=0 s07cond_lt.txt 0x02
-A=1 s07alse_swap.txt 0x03
+A=0 s07alse_swap.txt 0x03
+A=1 s07alse_unifF.txt 0x03
 A=2 s07alse_unifT.txt 0x03
-A=3 s07alse_unifF.txt 0x03
+A=3 s07alse_unifB.txt 0x03

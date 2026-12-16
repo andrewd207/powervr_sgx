@@ -468,7 +468,11 @@ test_iterated(void)
       check("pctl, vec4 + vec2", sgx544_pctl_iterated(0, 6, 2, &pctl) ? pctl : ~0u, 0x1341e000);
       check("pctl, 4 temps and a vec4",
             sgx544_pctl_iterated(4, 4, 1, &pctl) ? pctl : ~0u, 0x1001e000);
-      check("pctl, past the window", sgx544_pctl_iterated(12, 8, 2, &pctl), 0);
+      check("pctl, 12 temps and two vec4s (20)",
+            sgx544_pctl_iterated(12, 8, 2, &pctl) ? pctl : ~0u, 0x2b41e000);
+      check("pctl, 20 temps and two vec4s (28)",
+            sgx544_pctl_iterated(20, 8, 2, &pctl) ? pctl : ~0u, 0x3b41e000);
+      check("pctl, past the window", sgx544_pctl_iterated(21, 8, 2, &pctl), 0);
    }
    /* the state block's output select, the colour form: b11 */
    sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0}, t_viewport, 0, base);
@@ -573,7 +577,10 @@ test_words(void)
    /* pctl_window_sized() */
    check("pctl, no temps", sgx544_pctl(0, &pctl) ? pctl : 0, 0x0801e000);
    check("pctl, 8 temps (the probe's 0x1801e000)", sgx544_pctl(8, &pctl) ? pctl : 0, 0x1801e000);
-   check("pctl, 15 temps refused", sgx544_pctl(15, &pctl), 0);
+   check("pctl, 18 temps (20)", sgx544_pctl(18, &pctl) ? pctl : 0, 0x2801e000);
+   check("pctl, 22 temps (24)", sgx544_pctl(22, &pctl) ? pctl : 0, 0x3001e000);
+   check("pctl, 26 temps (28)", sgx544_pctl(26, &pctl) ? pctl : 0, 0x3801e000);
+   check("pctl, 27 temps refused", sgx544_pctl(27, &pctl), 0);
 
    sgx544_bg_block(T_PDS_SEC, 0x0801e000, T_PDS_PRI, T_SIZE_PX, T_SIZE_PX, w);
    compare("background block", w, SGX544_BG_WORDS, gold_bg, ARRAY_LEN(gold_bg), skip_bg);

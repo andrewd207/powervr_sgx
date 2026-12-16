@@ -54,8 +54,9 @@
  */
 #define SGX544_PCTL_WINDOW_MASK            GENMASK(29, 27)
 #define SGX544_PCTL_WINDOW_REGS_PER_UNIT   4u
-#define SGX544_PCTL_WINDOW_UNITS_MAX       4u  /* 16 registers: the most run;
-                                                  20-28 untried, b30 hung */
+#define SGX544_PCTL_WINDOW_UNITS_MAX       7u  /* 28 registers, the field's 3 bits
+                                                  (sgx544-a31.md "The pixel window
+                                                  past 16") */
 #define SGX544_PIXEL_TASK_PA_REGS          2u  /* pa0-pa1 at the window's top */
 /* The word's other bits as every working render has them (0x0801e000 with
  * a window of one unit). Copied, not understood. */
@@ -573,8 +574,8 @@
  * output field.
  */
 /* The window above this is refused. 32 ran (kmscube's lit vertex
- * program: 12 attribute dwords + 20 temporaries, sgx544-a31.md round 37); the
- * pixel task's window of 32 is known to time out. */
+ * program: 12 attribute dwords + 20 temporaries, sgx544-a31.md round 37); past
+ * 32 is untried. */
 #define SGX544_VDM_DRAW_WINDOW_REGS_MAX    32u
 
 #define SGX544_VDM_DRAW_WORDS              6u

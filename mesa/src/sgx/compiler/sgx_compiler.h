@@ -61,6 +61,11 @@ struct sgx_layout {
 
 /* a texture's state words as the SGX544's smp reads them (T0 to T3) */
 #define SGX_DEP_TEX_WORDS 4u
+/* the dependent read's variants (sgx_compile_options.dep_variant) */
+#define SGX_DEP_VARIANT_STATE_FIRST 0x1u /* the four state limms start the program, the quad living on to the smp */
+#define SGX_DEP_VARIANT_PAD         0x2u /* nops after the coordinate copy and after the state limms */
+#define SGX_DEP_VARIANT_NOSCHED     0x4u /* nosched on the state limms and the coordinate copy */
+
 /* the texture units a dependent read can name */
 #define SGX_DEP_TEX_UNITS 16u
 
@@ -188,6 +193,8 @@ struct sgx_compile_options {
     * coordinate no longer needs) as in the program that ran; dep_smp_xor is xored into every smp
     * word, to test its fields one bit at a time */
    bool dep_pa0;
+   /* probes of the order and spacing around the smp (SGX_DEP_VARIANT_*): a bit mask */
+   unsigned dep_variant;
    uint64_t dep_smp_xor;
    bool dep_coord_const;
    float dep_coord_const_val[2];

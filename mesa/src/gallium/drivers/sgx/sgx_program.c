@@ -5103,6 +5103,8 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          const char *sx = getenv("SGX_DEP_SMP_XOR"); /* hex: bits flipped in the smp words */
 
          opts.dep_pa0 = getenv("SGX_DEP_PA0") != NULL;
+         if (getenv("SGX_DEP_VARIANT"))
+            opts.dep_variant = (unsigned)strtoul(getenv("SGX_DEP_VARIANT"), NULL, 16);
          if (sx)
             opts.dep_smp_xor = strtoull(sx, NULL, 16);
          if (cc && sscanf(cc, "%f,%f", &cu, &cv) == 2) {

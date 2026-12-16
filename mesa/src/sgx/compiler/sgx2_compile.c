@@ -229,6 +229,7 @@ struct s2_vreg {
 #define S2_DEP_COORD_REGS     2u /* the coordinate pair, and the texel over its first register */
 #define S2_SMP_DIM_2D         1u /* smp's dimension field (the assembler's "2d") */
 #define S2_DEP_READS_MAX      4u
+#define S2_DEP_PAD_NOPS       2u /* the SGX_DEP_VARIANT_PAD probe */
 
 enum s2_val_kind {
    S2_VAL_NONE = 0,
@@ -1803,14 +1804,34 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
                     : ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS) + S2_DEP_COORD_REGS * s->n_dep;
    nir_legacy_src ls = nir_legacy_chase_src(&tex->src[ci].src);
 
-   for (unsigned k = 0; k < S2_DEP_COORD_REGS; k++)
+   unsigned var = c->opts->dep_variant;
+
+   for (unsigned k = 0; k < S2_DEP_COORD_REGS; k++) {
       if (c->opts->dep_coord_const)
          s2_limm(s, s2_ref(S2_PA, pa + k), fui(c->opts->dep_coord_const_val[k]));
       else
          s2_copy(s, s2_ref(S2_PA, pa + k), s2_src_comp(s, &ls, k));
+      if (var & SGX_DEP_VARIANT_NOSCHED)
+         list_last_entry(&s->ins, struct s2_ins, link)->in.nosched = true;
+   }
+   if (var & SGX_DEP_VARIANT_PAD)
+      for (unsigned k = 0; k < S2_DEP_PAD_NOPS; k++)
+         s2_add(s, SGX2_ISA_OPC_NOP)->in.nosched = true;
    unsigned t = s2_new_vreg(s, S2_DEP_TEX_STATE_REGS);
-   for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++)
+   for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++) {
       s2_limm(s, s2_vref(t, k), words[k]);
+      struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
+
+      l->in.nosched |= !!(var & SGX_DEP_VARIANT_NOSCHED);
+      if (var & SGX_DEP_VARIANT_STATE_FIRST) {
+         /* the program's start: no temporary of the coordinate's arithmetic shares the quad */
+         list_del(&l->link);
+         list_add(&l->link, &s->ins);
+      }
+   }
+   if (var & SGX_DEP_VARIANT_PAD)
+      for (unsigned k = 0; k < S2_DEP_PAD_NOPS; k++)
+         s2_add(s, SGX2_ISA_OPC_NOP)->in.nosched = true;
    s2_add(s, SGX2_ISA_OPC_NOP)->in.nosched = true;
    struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_SMP);
    i->in.dim = S2_SMP_DIM_2D;

@@ -24,6 +24,12 @@ struct pvrsgx_transfer_ctx {
 	u32 ccb_woff;
 	/* A command for it was built: its objects may be the GPU's. */
 	bool sent;
+	/*
+	 * SGX544: an empty region array in the context's VM, core 1's walk on a
+	 * render with one array (pvrsgx_transfer_sgx544_setup()), so that only
+	 * core 0 walks the render's tiles. NULL on other cores.
+	 */
+	struct pvrsgx_kobj *empty_rgn;
 };
 
 /*

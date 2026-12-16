@@ -85,6 +85,21 @@
  */
 #define XFER_UNK194_RAW_SGX544		0x02000000
 
+/*
+ * An empty SGX544 region array: one entry, outside the target (no tile, no
+ * stream), marked first and last (sgx544-a31.md: the TA marks a one-tile
+ * array's entry 0 with both, b26 and b31|b28; b9 is an entry past the
+ * target's edge, which the 3D skips).
+ */
+#define SGX544_RGN_W0_OUTSIDE_FLAG		BIT(9)
+#define SGX544_RGN_W0_FIRST_FLAG		BIT(26)
+#define SGX544_RGN_W0_B28_FLAG			BIT(28)
+#define SGX544_RGN_W0_B31_FLAG			BIT(31)
+#define SGX544_RGN_W0_LAST_FLAGS		(SGX544_RGN_W0_B31_FLAG | SGX544_RGN_W0_B28_FLAG)
+#define SGX544_RGN_EMPTY_W0			(SGX544_RGN_W0_OUTSIDE_FLAG | SGX544_RGN_W0_FIRST_FLAG | \
+						 SGX544_RGN_W0_LAST_FLAGS)
+#define SGX544_RGN_EMPTY_BYTES			PVRSGX_SGX544_REGION_ENTRY_BYTES
+
 int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx)
 {
 	struct pvrsgx_transfer_ctx *x = kzalloc_obj(*x);
@@ -107,6 +122,18 @@ int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *
 	x->ccbctl->transfer = true;
 	x->done->transfer = true;
 	x->hwctx->transfer = true;
+	if (sdev->family->core == PVRSGX_CORE_SGX544) {
+		u32 *e;
+
+		err = pvrsgx_kobj_new(sdev, &x->empty_rgn, PVRSGX_KRANGE_TADATA,
+				      SGX544_RGN_EMPTY_BYTES, 0, ctx->vm);
+		if (err)
+			goto fail;
+		x->empty_rgn->transfer = true;
+		e = kobj_cpu(x->empty_rgn);
+		memset(e, 0, SGX544_RGN_EMPTY_BYTES);
+		e[0] = SGX544_RGN_EMPTY_W0;
+	}
 
 	/* The words a transfer context needs; the rest stays zero. */
 	hw = (void *)kobj_cpu(x->hwctx);
@@ -130,6 +157,8 @@ void pvrsgx_transfer_ctx_fini(struct pvrsgx_device *sdev, struct pvrsgx_context 
 	if (!x)
 		return;
 	sent = READ_ONCE(x->sent);
+	if (x->empty_rgn)
+		pvrsgx_kobj_drop_sent(sdev, &x->empty_rgn, sent);
 	pvrsgx_kobj_drop_sent(sdev, &x->hwctx, sent);
 	pvrsgx_kobj_drop_sent(sdev, &x->done, sent);
 	pvrsgx_kobj_drop_sent(sdev, &x->ccbctl, sent);
@@ -682,8 +711,14 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 
 	sgx_wr(sdev, SGX544_CR_ISP_RGN_BASE, rgn);
 	if (!sgx544_frame_3d(job)) {
+		/*
+		 * One array: core 0 walks it (0x0408). Unbanked 0x0510 is master
+		 * 0x4510, core 1's walk: at the same array, every tile would be
+		 * shaded by both cores (a blend applied twice, the cores racing on
+		 * the tile), so core 1 walks the context's empty array.
+		 */
 		sgx_wr(sdev, SGX544_CR_RGN_ARRAY, rgn);
-		sgx_wr(sdev, SGX544_CR_RGN_WALK, rgn);
+		sgx_wr(sdev, SGX544_CR_RGN_WALK, kobj_va(job->ctx->transfer->empty_rgn));
 	}
 	sgx_wr(sdev, SGX544_XFER_WALK_CTL, SGX544_XFER_WALK_ON_VAL);
 	if (sgx544_frame_3d(job)) {

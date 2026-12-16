@@ -248,10 +248,14 @@ movi i0, r4.xyzw, r6                           ; 0f998206 40c00dbc ; constructed
 # the base word: the dependent 2D read at highp; the page's text shows the
 # lod source (#0) and drc=0, which this form leaves out and does not print
 smp.2d pa0, pa0, sa0                           ; e0000000 e0010484 ; page-differs: smp.2d pa0, pa0, sa0, #0 [drc=0]
+# the destination is a REGISTER number (hardware, 2026-12-16): pa4 is DN 4, where the coordinate and
+# state fields count pairs; the cube lands at pa4 and the bias at pa2 as named
+smp.2d pa4, pa0, sa0                           ; e0800000 e0010484
+smp.2d pa2, pa0, sa0                           ; e0400000 e0010484
 # the uniform-coordinate anomaly: the fields sit where the table puts them,
 # the operands do not fit the main program's window (pair 5, pair 10, the
 # state in pa, the lod source the unused pattern for a replace lod)
-smp.2d.lod pa20, pa10, pa0, #0 [skipinv]       ; a1414000 e0810684
+smp.2d.lod pa10, pa10, pa0, #0 [skipinv]       ; a1414000 e0810684
 
 # --- usse2-isa.md: the lowp classes, "The lowp classes" -----------------------
 # the census words, one op per shader; usse1-fit: every word decodes with the
@@ -569,7 +573,6 @@ reject unknown 0x00000000, 0x48000000
 reject smp pa0, pa0, sa0
 reject smp.4d pa0, pa0, sa0
 reject smp.2d pa0, pa0
-reject smp.2d pa1, pa0, sa0
 reject smp.2d pa0, pa0, sa0, #0
 reject smp.2d.lod pa20, pa10, pa0
 reject smp.2d pa0, pa0, sa0 [h1]

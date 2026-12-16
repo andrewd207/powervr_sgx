@@ -1347,6 +1347,75 @@ cmp_varying(const void *a, const void *b)
    return (int)x->data.location_frac - (int)y->data.location_frac;
 }
 
+/* every use of def is a texture's coordinate, directly or through moves and vectors of it */
+static bool
+only_sample_coords(nir_def *def, unsigned depth)
+{
+   nir_foreach_use (use, def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *p = nir_src_use_instr(use);
+
+      if (p->type == nir_instr_type_tex) {
+         nir_tex_instr *tex = nir_instr_as_tex(p);
+
+         if (tex->src[0].src_type != nir_tex_src_coord || &tex->src[0].src != use)
+            return false;
+         continue;
+      }
+      if (p->type != nir_instr_type_alu || !depth)
+         return false;
+      nir_alu_instr *a = nir_instr_as_alu(p);
+
+      if ((a->op != nir_op_mov && a->op != nir_op_vec2 && a->op != nir_op_vec3 &&
+           a->op != nir_op_vec4) || !only_sample_coords(&a->def, depth - 1))
+         return false;
+   }
+   return true;
+}
+
+#define SAMPLE_COORD_ALU_DEPTH 3u
+
+/* A noperspective input that only picks a texture's coordinate is smooth (the texture unit
+ * iterates a coordinate perspective-correct, and takes nothing computed from it).  Only the state
+ * tracker's own blit and upload shaders have such an input (GLES2 has no noperspective), and they
+ * draw with w = 1 everywhere, where the two are the same.  The fragment layout carries the
+ * choice to the vertex shader, which then writes no w. */
+static void
+demote_sample_noperspective(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+
+   nir_foreach_shader_in_variable (var, nir) {
+      if (var->data.interpolation != INTERP_MODE_NOPERSPECTIVE || var->data.location < VARYING_SLOT_VAR0)
+         continue;
+      unsigned first = var->data.location, n = glsl_count_vec4_slots(var->type, false, false);
+      bool only = true, any = false;
+
+      nir_foreach_block (blk, impl) {
+         nir_foreach_instr (instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+
+            if (in->intrinsic != nir_intrinsic_load_input &&
+                in->intrinsic != nir_intrinsic_load_interpolated_input)
+               continue;
+            unsigned loc = nir_intrinsic_io_semantics(in).location;
+
+            if (loc + nir_intrinsic_io_semantics(in).num_slots <= first || loc >= first + n)
+               continue;
+            any = true;
+            only &= only_sample_coords(&in->def, SAMPLE_COORD_ALU_DEPTH);
+         }
+      }
+      if (any && only)
+         var->data.interpolation = INTERP_MODE_SMOOTH;
+   }
+}
+
 /* The varyings' sets.  sprite: a fragment shader that reads gl_PointCoord
  * (found here), or a vertex shader to go with one: the ISP writes the
  * coordinate into set 0 (STATE.md "Lines and points"), so everything else
@@ -4854,6 +4923,7 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    if (vertex)
       so->flat_inputs = flat_only_inputs(nir, fs_vary);
    remap_legacy_varyings(nir, fs_vary);
+   demote_sample_noperspective(nir);
    /* (names the variables the way the list does) */
    assign_varyings(nir, &vary, false, !screen->core->host_tiled);
    bool sprite = fs_vary && fs_vary->point_size;

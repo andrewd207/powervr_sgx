@@ -726,23 +726,23 @@ tex_wrap(GLenum m, int i, int n)
    return i < 0 ? 0 : i >= n ? n - 1 : i;
 }
 
-/* the alternative filter models "alt=" tries against the hardware's pixels (an NPOT texture's
- * linear taps came out slightly off on the tablet): the reference as it is (0); the fraction
- * and taps worked out at the padded power of two with the taps wrapped at the real size (1);
- * the tap from the real size and the weight from the padded one (2); the weights rounded to
- * 1/16 (3) and to 1/32 (4) */
-enum tex_alt { TEXALT_REAL, TEXALT_PADDED, TEXALT_PADDED_WEIGHT, TEXALT_Q16, TEXALT_Q32, TEXALT_COUNT };
-#define TEX_Q16_STEPS 16.0f
-#define TEX_Q32_STEPS 32.0f
+/* the alternative filter models "alt" tries against the hardware's pixels. An NPOT texture's
+ * linear taps came out slightly off on the tablet, and a fit of its row 20 says the bilinear
+ * weights are cut down (floored) to 1/32 steps: the 16 x 16 texture's weights were all multiples
+ * of 1/4, which a cut to 1/32 leaves alone. The models: the reference as it is (0); weights
+ * floored to 1/32 (1); the mirror's position folded into [0, 1] first, then the weights floored
+ * (2); the weights floored to 1/16 (3) and to 1/64 (4) */
+enum tex_alt { TEXALT_REAL, TEXALT_FLOOR32, TEXALT_FLOOR32_FOLD, TEXALT_FLOOR16, TEXALT_FLOOR64, TEXALT_COUNT };
+#define TEX_WEIGHT_STEPS_32 32.0f
+#define TEX_WEIGHT_STEPS_16 16.0f
+#define TEX_WEIGHT_STEPS_64 64.0f
+#define TEX_MIRROR_PERIOD   2.0f
 
-static unsigned
-tex_pot(unsigned n)
+static float
+tex_fold(float t)
 {
-   unsigned p = 1;
-
-   while (p < n)
-      p <<= 1;
-   return p;
+   t -= TEX_MIRROR_PERIOD * floorf(t / TEX_MIRROR_PERIOD);
+   return t > 1.0f ? TEX_MIRROR_PERIOD - t : t;
 }
 
 static void
@@ -756,25 +756,17 @@ tex_sample_alt(const struct tex_level *l, GLenum wrap, int linear, float u, floa
          out[c] = l->rgba[4 * (y * l->w + x) + c];
       return;
    }
-   float sw = alt == TEXALT_PADDED ? (float)tex_pot(l->w) : (float)l->w;
-   float sh = alt == TEXALT_PADDED ? (float)tex_pot(l->h) : (float)l->h;
-   float fx = u * sw - 0.5f, fy = v * sh - 0.5f;
+   if (alt == TEXALT_FLOOR32_FOLD && wrap == GL_MIRRORED_REPEAT)
+      u = tex_fold(u), v = tex_fold(v);
+   float fx = u * l->w - 0.5f, fy = v * l->h - 0.5f;
    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
    float ax = fx - x0, ay = fy - y0;
 
-   if (alt == TEXALT_PADDED_WEIGHT) {
-      float rx = u * l->w - 0.5f, ry = v * l->h - 0.5f;
+   if (alt != TEXALT_REAL) {
+      float q = alt == TEXALT_FLOOR16 ? TEX_WEIGHT_STEPS_16 : alt == TEXALT_FLOOR64 ? TEX_WEIGHT_STEPS_64
+                                                                                    : TEX_WEIGHT_STEPS_32;
 
-      x0 = (int)floorf(rx), y0 = (int)floorf(ry);
-      ax = (u * tex_pot(l->w) - 0.5f);
-      ax -= floorf(ax);
-      ay = (v * tex_pot(l->h) - 0.5f);
-      ay -= floorf(ay);
-   }
-   if (alt == TEXALT_Q16 || alt == TEXALT_Q32) {
-      float q = alt == TEXALT_Q16 ? TEX_Q16_STEPS : TEX_Q32_STEPS;
-
-      ax = floorf(ax * q + 0.5f) / q, ay = floorf(ay * q + 0.5f) / q;
+      ax = floorf(ax * q) / q, ay = floorf(ay * q) / q;
    }
    for (unsigned c = 0; c < 4; c++) {
       float t[2][2];
@@ -968,6 +960,7 @@ tex_main(int argc, char **argv)
    unsigned w = TEX_TARGET_PX, h = TEX_TARGET_PX, n_levels = 1, bad = 0;
    static struct tex_level lv[TEX_LEVELS_MAX];
    int dump_row = -1, alts = 0;
+   const char *raw_path = NULL;
    unsigned alt_worst[TEXALT_COUNT] = {0}, alt_bad[TEXALT_COUNT] = {0};
    unsigned tol_nearest = TEX_TOL_NEAREST, tol_linear = TEX_TOL_LINEAR;
    static unsigned char px[TEX_TARGET_PX * TEX_TARGET_PX * 4];
@@ -1011,6 +1004,8 @@ tex_main(int argc, char **argv)
          dump_row = (int)strtol(argv[i] + 4, NULL, 10);
       } else if (!strcmp(argv[i], "alt")) {
          alts = 1;
+      } else if (!strncmp(argv[i], "raw=", 4)) {
+         raw_path = argv[i] + 4;
       } else if (!strcmp(argv[i], "op=mul")) {
          op = TEXOP_MUL;
       } else if (!strcmp(argv[i], "op=dep")) {
@@ -1024,7 +1019,7 @@ tex_main(int argc, char **argv)
    if (!f || !w || !h || w > SIZE_PX_MAX || h > SIZE_PX_MAX ||
        (f->kind == TEXK_ETC1 && (w % 4 || h % 4 || mips))) {
       fprintf(stderr, "usage: sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 "
-                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep|col|colm] [alt] [row=N]\n"
+                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep|col|colm] [alt] [row=N] [raw=FILE]\n"
                       "  (etc1: sides a multiple of 4, no mips)\n");
       return 2;
    }
@@ -1104,6 +1099,15 @@ tex_main(int argc, char **argv)
    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
    glReadPixels(0, 0, TEX_TARGET_PX, TEX_TARGET_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
 
+   if (raw_path) {
+      /* every pixel as read back (RGBA bytes, rows from the bottom), for a fit on the PC */
+      FILE *rf = fopen(raw_path, "wb");
+
+      if (rf) {
+         fwrite(px, 1, sizeof(px), rf);
+         fclose(rf);
+      }
+   }
    for (unsigned y = 0; y < TEX_TARGET_PX; y++) {
       for (unsigned x = 0; x < TEX_TARGET_PX; x++) {
          float s[4], u = u0 + (u1 - u0) * (x + 0.5f) / TEX_TARGET_PX,
@@ -1142,7 +1146,7 @@ tex_main(int argc, char **argv)
                alt_bad[m] += o > (linear ? tol_linear : tol_nearest);
             }
             if ((int)y == dump_row)
-               printf("  row %u x %2u: got %3u,  ref %6.1f  padded %6.1f  padweight %6.1f  q16 %6.1f  q32 %6.1f  (red; u=%.4f)\n",
+               printf("  row %u x %2u: got %3u,  ref %6.1f  f32 %6.1f  f32fold %6.1f  f16 %6.1f  f64 %6.1f  (red; u=%.4f)\n",
                       y, x, p[0], a[0][0], a[1][0], a[2][0], a[3][0], a[4][0], u);
          }
          if (off > tol && bad++ < TEX_ROWS_SHOWN)
@@ -1159,8 +1163,8 @@ tex_main(int argc, char **argv)
    if (alts)
       for (unsigned m = 0; m < TEXALT_COUNT; m++)
          printf("  model %s: %u pixels off by more than %u, the largest %u\n",
-                m == TEXALT_REAL ? "real" : m == TEXALT_PADDED ? "padded" : m == TEXALT_PADDED_WEIGHT ? "padded-weight"
-                : m == TEXALT_Q16 ? "weights-1/16" : "weights-1/32", alt_bad[m], linear ? tol_linear : tol_nearest, alt_worst[m]);
+                m == TEXALT_REAL ? "real" : m == TEXALT_FLOOR32 ? "floor-1/32" : m == TEXALT_FLOOR32_FOLD ? "floor-1/32-folded"
+                : m == TEXALT_FLOOR16 ? "floor-1/16" : "floor-1/64", alt_bad[m], linear ? tol_linear : tol_nearest, alt_worst[m]);
    return bad ? 1 : 0;
 }
 

@@ -1176,6 +1176,31 @@ s2_cmp_only_for_ifs(nir_alu_instr *alu)
    return !list_is_empty(&alu->def.uses);
 }
 
+/* how many moves and vectors deep a sample's coordinate may be built */
+#define S2_ALIAS_DEPTH_MAX 3u
+
+/* every use of def is a texture read, or a move or vector whose result is such a use too */
+static bool
+s2_sample_coord_only(nir_def *def, unsigned depth)
+{
+   nir_foreach_use (use, def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *p = nir_src_use_instr(use);
+
+      if (p->type == nir_instr_type_tex)
+         continue;
+      if (p->type != nir_instr_type_alu || !depth)
+         return false;
+      nir_alu_instr *a = nir_instr_as_alu(p);
+
+      if ((a->op != nir_op_mov && a->op != nir_op_vec2 && a->op != nir_op_vec3 &&
+           a->op != nir_op_vec4) || !s2_sample_coord_only(&a->def, depth - 1))
+         return false;
+   }
+   return true;
+}
+
 /*
  * A move or a vector of consecutive iterated components (in_0.xy of a larger set, a vec2
  * built from a vec4's first two) that only a sample reads is that run of pa registers itself: nothing is copied, and a
@@ -1191,12 +1216,10 @@ s2_alias_pa(struct s2_ctx *s, nir_alu_instr *alu)
 
    if (alu->op != nir_op_mov && !vec)
       return false;
-   /* only a value a sample reads: other readers keep their copy into a temporary */
-   if (s->c->stage != MESA_SHADER_FRAGMENT || n < 2)
+   /* only a value a sample reads (through moves and vectors of it too: scalar moves under a
+    * vec2 coordinate): other readers keep their copy into a temporary */
+   if (s->c->stage != MESA_SHADER_FRAGMENT || !s2_sample_coord_only(&alu->def, S2_ALIAS_DEPTH_MAX))
       return false;
-   nir_foreach_use (use, &alu->def)
-      if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_tex)
-         return false;
    if (!nir_legacy_chase_alu_dest(&alu->def).dest.is_ssa || nir_legacy_chase_alu_dest(&alu->def).fsat)
       return false;
    for (unsigned ch = 0; ch < n; ch++) {
@@ -1739,8 +1762,15 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
       }
    }
    if (!it) {
+      nir_instr *ci_instr = nir_def_instr(tex->src[ci].src.ssa);
+
       sgx_fail(c, "USSE2: a sample's coordinate must be a whole varying (the start of an "
-                  "iterated set), not a computed or partial value");
+                  "iterated set), not a computed or partial value (the coordinate is ssa %u: "
+                  "instruction type %u%s%s, register kind %u, pa %u; %u iterations)",
+               tex->src[ci].src.ssa->index, (unsigned)ci_instr->type,
+               ci_instr->type == nir_instr_type_alu ? ", op " : "",
+               ci_instr->type == nir_instr_type_alu ? nir_op_infos[nir_instr_as_alu(ci_instr)->op].name : "",
+               (unsigned)cv->kind, cv->n, c->n_iters);
       return;
    }
    s->samples[s->n_samples].set = it->set;

@@ -5126,6 +5126,8 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          const char *sx = getenv("SGX_DEP_SMP_XOR"); /* hex: bits flipped in the smp words */
 
          /* on unless SGX_DEP_PA0=0 */
+         /* every 2D read dependent, wrapped in the shader (the wrap tests' probe) */
+         opts.dep_force = getenv("SGX_DEP_FORCE") && atoi(getenv("SGX_DEP_FORCE")) != 0;
          opts.dep_pa0 = !getenv("SGX_DEP_PA0") || atoi(getenv("SGX_DEP_PA0")) != 0;
          /* the state words go to sa through the draw's secondary program unless SGX_DEP_STATE_SA=0
           * (then four limms into temporaries, the old form, kept for A/B runs) */

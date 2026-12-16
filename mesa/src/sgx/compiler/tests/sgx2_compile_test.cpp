@@ -1727,3 +1727,16 @@ TEST_F(sgx2_dep_lod_test, cube_bias_is_smp_3d_bias)
    EXPECT_EQ(t.find("FAILED"), std::string::npos) << t;
    EXPECT_NE(t.find("smp.3d.bias pa"), std::string::npos) << t;
 }
+
+/* SGX_DEP_RAW: the register k past the read's base goes to o0 as it is, with no unpack or pack (and
+ * SGX_DEP_RAW_WDF is ORed into the wait's word: not in a golden, the disassembler cannot read it back) */
+TEST_F(sgx2_dep_lod_test, raw_probe_moves_the_result_register_to_o0)
+{
+   extra_opts.dep_raw_on = true;
+   extra_opts.dep_raw_k = 1;
+   std::string t = compile_read(false, nir_texop_tex);
+
+   EXPECT_EQ(t.find("FAILED"), std::string::npos) << t;
+   EXPECT_NE(t.find("wdf\nor o0, pa5, #0"), std::string::npos) << t;
+   EXPECT_EQ(t.find("pck"), std::string::npos) << t;
+}

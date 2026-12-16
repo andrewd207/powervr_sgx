@@ -210,6 +210,12 @@ struct sgx_compile_options {
    bool dep_state_sa;
    unsigned dep_state_sa_base;
    uint64_t dep_smp_xor;
+   /* probes of a dependent read's result: dep_raw_on writes the raw bits of the register dep_raw_k past the
+    * read's base (the texel's first, or a coordinate register) straight to o0 with no unpack or pack;
+    * dep_wdf_or is ORed into the wait's encoded word */
+   bool dep_raw_on;
+   unsigned dep_raw_k;
+   uint64_t dep_wdf_or;
    bool dep_coord_const;
    float dep_coord_const_val[2];
 };

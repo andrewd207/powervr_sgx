@@ -614,7 +614,8 @@ static const char fs_tex_depbias_src[] =
    "precision highp float;\n"
    "uniform sampler2D s;\n"
    "varying vec2 v0;\n"
-   "void main() { gl_FragColor = texture2D(s, v0 * 2.0 - 0.5, 0.0); }\n";
+   "uniform float b;\n"
+   "void main() { gl_FragColor = texture2D(s, v0 * 2.0 - 0.5, b); }\n";
 static const char fs_tex_deplod_src[] =
    "#version 120\n"
    "#extension GL_ARB_shader_texture_lod : enable\n"
@@ -720,6 +721,14 @@ etc1_decode(const unsigned char b[ETC1_BLOCK_BYTES], unsigned char out[16][4])
 }
 
 /* the level's upload bytes (hash-filled) and what each texel reads as */
+/* "bias=B" (op=depbias): every level of the chain is one solid colour, so the level a read chose shows in
+ * the pixels; the table is the colour of level 0, 1, 2 ... (wrapping) */
+#define TEX_SOLID_LEVEL_COLOURS 8u
+static const unsigned char tex_solid_level[TEX_SOLID_LEVEL_COLOURS][4] = {
+   {255, 0, 0, 255},   {0, 255, 0, 255},     {0, 0, 255, 255},     {255, 255, 0, 255},
+   {0, 255, 255, 255}, {255, 0, 255, 255},   {255, 255, 255, 255}, {128, 128, 128, 255}};
+static int tex_solid_levels;
+
 static void
 tex_level_make(const struct tex_fmt_info *f, unsigned lvl, struct tex_level *l)
 {
@@ -732,6 +741,9 @@ tex_level_make(const struct tex_fmt_info *f, unsigned lvl, struct tex_level *l)
       l->raw = malloc(l->raw_bytes);
       for (unsigned i = 0; i < l->raw_bytes; i++)
          l->raw[i] = (unsigned char)tex_hash(i, lvl, 7);
+      if (tex_solid_levels && f->kind == TEXK_RGBA8)
+         for (unsigned i = 0; i < n; i++)
+            memcpy(l->raw + 4 * i, tex_solid_level[lvl % TEX_SOLID_LEVEL_COLOURS], 4);
       for (unsigned k = 0; k < bw * bh; k++) {
          unsigned char *b = l->raw + k * ETC1_BLOCK_BYTES;
 
@@ -989,6 +1001,29 @@ cube_dir(unsigned f, float s, float t, float d[3])
    }
 }
 
+/* SGX_DEP_RAW: the readback holds the raw bits of a result register, so it is printed, not compared:
+ * the first 4 rows by 8 columns, the centre, and the last row's first 4 pixels, one RGBA word each (bytes
+ * as read back, x then y from the bottom left) */
+static void
+dump_raw_pixels(const unsigned char *px, unsigned w, unsigned h)
+{
+   for (unsigned y = 0; y < 4 && y < h; y++) {
+      printf("raw row %u:", y);
+      for (unsigned x = 0; x < 8 && x < w; x++)
+         printf(" %02x%02x%02x%02x", px[4 * (y * w + x)], px[4 * (y * w + x) + 1], px[4 * (y * w + x) + 2],
+                px[4 * (y * w + x) + 3]);
+      printf("\n");
+   }
+   {
+      const unsigned char *c = px + 4 * ((h / 2) * w + w / 2), *l = px + 4 * ((h - 1) * w);
+
+      printf("raw centre: %02x%02x%02x%02x; last row:", c[0], c[1], c[2], c[3]);
+      for (unsigned x = 0; x < 4 && x < w; x++)
+         printf(" %02x%02x%02x%02x", l[4 * x], l[4 * x + 1], l[4 * x + 2], l[4 * x + 3]);
+      printf("\n");
+   }
+}
+
 static int
 cube_main(int argc, char **argv)
 {
@@ -1091,6 +1126,11 @@ cube_main(int argc, char **argv)
       glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 0, uv);
       glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
       glReadPixels(0, 0, TEX_TARGET_PX, TEX_TARGET_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      if (getenv("SGX_DEP_RAW")) {
+         printf("face %u\n", f);
+         dump_raw_pixels(px, TEX_TARGET_PX, TEX_TARGET_PX);
+         continue;
+      }
       for (unsigned y = 0; y < TEX_TARGET_PX; y++) {
          for (unsigned x = 0; x < TEX_TARGET_PX; x++) {
             float s = -1.0f + 2.0f * (x + 0.5f) / TEX_TARGET_PX,
@@ -1126,6 +1166,7 @@ tex_main(int argc, char **argv)
 {
    const struct tex_fmt_info *f = NULL;
    int linear = 0, mips = 0;
+   float bias_val = 0.0f;  /* "bias=B": op=depbias reads with this bias, every level one solid colour */
    enum tex_op op = TEXOP_PLAIN;
    GLenum wrap = GL_REPEAT;
    unsigned tp = TEX_TARGET_PX; /* "target=N": the pbuffer's side */
@@ -1201,6 +1242,10 @@ tex_main(int argc, char **argv)
          op = TEXOP_MUL;
       } else if (!strcmp(argv[i], "op=dep") || !strcmp(argv[i], "dep")) {
          op = TEXOP_DEP;
+      } else if (!strncmp(argv[i], "bias=", 5)) {
+         bias_val = strtof(argv[i] + 5, NULL);
+         op = TEXOP_DEPBIAS;
+         tex_solid_levels = 1;
       } else if (!strcmp(argv[i], "op=depbias")) {
          op = TEXOP_DEPBIAS;
       } else if (!strcmp(argv[i], "op=deplod")) {
@@ -1284,6 +1329,8 @@ tex_main(int argc, char **argv)
    glLinkProgram(prog);
    glUseProgram(prog);
    glUniform1i(glGetUniformLocation(prog, "s"), 0);
+   if (op == TEXOP_DEPBIAS)
+      glUniform1f(glGetUniformLocation(prog, "b"), bias_val);
    if (!vp_w)
       vp_w = tp;
    glViewport(vp_x, 0, vp_w, tp);
@@ -1311,6 +1358,24 @@ tex_main(int argc, char **argv)
    }
    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
    glReadPixels(0, 0, tp, tp, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   if (tex_solid_levels) {
+      /* the level a pixel read: its colour against the chain's solid ones */
+      for (unsigned p = 0; p < 3; p++) {
+         unsigned x = p == 0 ? 0 : p == 1 ? tp / 2 : tp - 1, y = x;
+         const unsigned char *c = px + 4 * (y * tp + x);
+         int lvl = -1;
+
+         for (unsigned k = 0; k < n_levels; k++)
+            if (!memcmp(c, tex_solid_level[k % TEX_SOLID_LEVEL_COLOURS], 3))
+               lvl = (int)k;
+         printf("bias %.2f: pixel (%u,%u) %02x%02x%02x%02x is level %d\n", bias_val, x, y, c[0], c[1], c[2], c[3], lvl);
+      }
+      return 0;
+   }
+   if (getenv("SGX_DEP_RAW")) {
+      dump_raw_pixels(px, tp, tp);
+      return 0;
+   }
    if (split && vp_w < tp) {
       unsigned lost = 0;
 

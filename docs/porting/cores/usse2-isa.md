@@ -3625,6 +3625,62 @@ cube coordinate in the r/pa bank and in i0 is read as the first three registers 
 hardware (the ISA page's hardware cube read is on the 2D/3D form); the state words
 for a cube are still T0-T3 with T1 layout 2, with no word-level difference.
 
+### 0x1c on hardware: what a dependent smp writes (C 2026-12-16)
+
+**Status: hardware, 2026-12-16, our own programs only.** The probe build (b7d3c4b8)
+writes one register of the pixel task straight to o0 after the dependent read and its
+wait, with no pack (`SGX_DEP_RAW=k`: pa(base+k), base the read's destination as the
+compiler named it), and `sgx_tri544` prints the raw 32-bit words. The target is
+BGRA8888, so a printed RGBA pixel `p0 p1 p2 p3` is the register `p3<<24 | p0<<16 |
+p1<<8 | p2`. A 4x4 texture, nearest, with known bytes; both a constant coordinate
+(`SGX_DEP_COORD=0.375,0.625`, texel (1,2)) and one texel per pixel (`uv=0.1875,8.1875`
+under `op=dep`), read over rows 0-3 and columns 0-7, so both rows of each row pair and
+every texel. Runs, outputs and scripts: scratchpad `smp/` (matrix.sh, dn.sh, runs/).
+
+**One register, packed U8, in the stored order (confirmed).** The destination of a 2D
+dependent read holds the texel as four 8-bit lanes, exact on every pixel and on both
+rows of every row pair:
+- rgba8888: the stored bytes, byte 0 B, byte 1 G, byte 2 R, byte 3 A (the texture's
+  BGRA copy), e.g. texel (1,2) `d5d5a272` read back as uploaded;
+- 565: widened to 8888 by bit replication in the same order, A = 0xff (texel (1,2),
+  stored 0x74a4, reads R 0x73 G 0x96 B 0x21 A 0xff);
+- L8: L in bytes 0-2, A = 0xff (`c3c3c3ff` for 0xc3).
+
+The read writes **only** that register. k=1 is the coordinate's v, untouched (0.625
+for the constant coordinate; (y+0.5)/4 per row otherwise), and k=2, k=3 are registers
+the read never writes (values left by the coordinate's arithmetic or earlier tasks,
+patterned by column and by row pair). **The wait's float bit does nothing here:**
+with `SGX_DEP_TEXF32=1` (the `wdf` with h19 set, as the stock compiler writes before
+an arithmetic use) k=0..3 are word for word the runs without it, in all three formats.
+So no float channels appear in pa+0..pa+3. A program that reads the texel as four
+F32 registers from the destination reads the coordinate and stale registers, which is
+the alternate-row striping and wrong colours of every arithmetic dependent read. The
+texel needs an unpack from the one U8 register (or a return-format state bit, as T3's
+F16 bit does for the PDS's samples; untried on smp).
+
+**The destination field counts registers, the coordinate field pairs (confirmed).**
+The plain 2D read worked because its destination is pa0. The cube read (`tex=cube
+dep`, word `e0408000 e0010884`, DN 2, CN 2, the direction in pa4-pa6) and the bias read
+with mipmaps (`op=depbias mips`, `e0204002 e0000584`, DN 1, CN 1, the coordinate in
+pa2-pa3, bias at pa4) both left their named destination untouched: in the cube, k=0..2
+were the direction's x, y, z (2.0 / -2.0 on the major axis, every face) and in the bias
+the coordinate's float, at B = 0, 1, 2 and -1 alike. Flipping only DN in the word
+(`SGX_DEP_SMP_XOR`):
+- cube, DN 2 -> 4: pa4 holds the texel, exact on all six faces (each face's own texel
+  (0,0) on row 0, (0,3) on the last row; the hardware picks the face);
+- bias, DN 1 -> 2: pa2 holds a texel; pa4 (where pair 2 would be) holds 0.
+
+So **DN is a register number** (pa<DN>; 0 is pa0 under either reading), while the
+coordinate kept its pair reading in both words (CN 2 = pa4 for the cube's direction,
+CN 1 = pa2 for the bias's coordinate: the reads fetched the right texels). The
+compiler and this page's earlier sections encode DN as a pair number, which writes
+pa(2N), not pa(N), for any destination above pa0. The cube's 3-component direction
+from the named register works on hardware once the texel lands.
+
+**Bias with mipmaps.** The bias runs read hashed level data, not solid levels: the
+test's solid-colour fill applies only inside its ETC1 branch, so `bias=B` cannot yet
+tell levels apart. Rerun after DN is fixed and the fill is moved.
+
 ## Newer compilers (1.17)
 
 The tablet's compiler for this core is rev 115 of the 1.9 driver. TI ships a newer

@@ -294,6 +294,10 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
       };
 
       sgx_draw_build_state(ctx, &st);
+      struct sgx2_blend blend;
+
+      if (sgx544_blend_options(ctx, &blend) && blend.enable)
+         st.pass_type = SGXWS_PASS_TYPE_VAL_TRANSLUCENT;
       if (sgxws_draw(ctx->hw, &d))
          SGX_DBG(DRAW, "SGX544: the draw wasn't recorded\n");
       else

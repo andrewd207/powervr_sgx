@@ -1217,7 +1217,10 @@ s2_cmp_cond(nir_op op, enum sgx2_isa_test_cond *cond)
 }
 
 /* a comparison whose every use is an if's condition: the if tests it into
- * p0 itself, and the value is never made */
+ * p0 itself, and the value is never made. Its operands must be SSA values:
+ * a register variable's load_reg is read when the if is emitted, and the
+ * register may have been stored to since the comparison (a loop counter's
+ * i++ before its test). */
 static bool
 s2_cmp_only_for_ifs(nir_alu_instr *alu)
 {
@@ -1226,6 +1229,9 @@ s2_cmp_only_for_ifs(nir_alu_instr *alu)
       return false;
    if (nir_legacy_chase_alu_dest(&alu->def).dest.is_ssa == false)
       return false;
+   for (unsigned k = 0; k < 2; k++)
+      if (!nir_legacy_chase_alu_src(&alu->src[k], true).src.is_ssa)
+         return false;
    nir_foreach_use_including_if (u, &alu->def)
       if (!nir_src_is_if(u))
          return false;

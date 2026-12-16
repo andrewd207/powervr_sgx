@@ -1890,6 +1890,33 @@ remat_single_use(nir_def *sd, nir_instr *a, nir_instr *b)
    return na <= 1 && nb <= 1;
 }
 
+/* a source that may stay where it is when the value using it is copied:
+ * an SSA ALU result (fixed once computed) or a load that names no register
+ * variable (a register load may have been stored to before the copy) */
+static bool
+remat_source_ok(nir_def *sd)
+{
+   nir_instr *si = nir_def_instr(sd);
+
+   if (si->type == nir_instr_type_alu || si->type == nir_instr_type_load_const)
+      return true;
+   if (si->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *in = nir_instr_as_intrinsic(si);
+
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_uniform:
+      return nir_src_is_const(in->src[0]);
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool
 remat_cheap(nir_def *d, unsigned depth)
 {
@@ -1917,9 +1944,14 @@ remat_cheap(nir_def *d, unsigned depth)
    nir_alu_instr *a = nir_instr_as_alu(i);
    for (unsigned k = 0; k < nir_op_infos[a->op].num_inputs; k++) {
       nir_def *sd = a->src[k].src.ssa;
-      /* a source used elsewhere is live anyway: the copy may read it */
-      if (remat_single_use(sd, i, NULL) && !remat_cheap(sd, depth + 1))
+      /* a source used elsewhere is live anyway: the copy may read it, as
+       * long as it is an SSA result or a load with no register behind it */
+      if (remat_single_use(sd, i, NULL)) {
+         if (!remat_cheap(sd, depth + 1))
+            return false;
+      } else if (!remat_source_ok(sd)) {
          return false;
+      }
    }
    return true;
 }
@@ -1941,6 +1973,8 @@ remat_vec_cheap(nir_def *d, unsigned depth)
          return nir_src_is_const(in->src[0]);
       case nir_intrinsic_load_input:
       case nir_intrinsic_load_interpolated_input:
+      case nir_intrinsic_load_barycentric_pixel:
+      case nir_intrinsic_load_barycentric_centroid:
          return true;
       default:
          return false;
@@ -1978,7 +2012,7 @@ remat_vec_cheap(nir_def *d, unsigned depth)
       if (!remat_single_use(sd, i, NULL)) {
          /* a source read elsewhere stays; it must be a load or constant,
           * or the value would be held live by the copy instead */
-         if (si->type == nir_instr_type_alu)
+         if (!remat_source_ok(sd) || si->type == nir_instr_type_alu)
             return false;
          continue;
       }
@@ -2054,8 +2088,14 @@ remat_uses_pass(nir_builder *b, nir_alu_instr *a, void *data)
        (nir_op_infos[a->op].num_inputs == 0 ||
         !(d->num_components > 1 ? remat_vec_cheap(d, 0) : remat_cheap(d, 0))))
       return false;
-   nir_foreach_use_including_if (u, d)
+   nir_foreach_use_including_if (u, d) {
+      /* a phi source must stay in its predecessor: a copy placed before the
+       * phi (in its block) would break the phi group, and an if condition
+       * has no instruction to place a copy before */
+      if (nir_src_is_if(u) || nir_src_use_instr(u)->type == nir_instr_type_phi)
+         return false;
       n++;
+   }
    if (n < REMAT_USES_MIN)
       return false;
    /* each ALU use gets a copy right before it (the original goes dead) */
@@ -2070,287 +2110,6 @@ remat_uses_pass(nir_builder *b, nir_alu_instr *a, void *data)
    return progress;
 }
 
-/* ------------------------------------------------------------------------
- * instruction scheduling: reorder the pure instructions of each basic block
- * so a value's definition is delayed until its operands are needed. The
- * NIR order is the front end's; a row of a matrix or a term of a polynomial
- * computed early lives until its last use, and the pixel task's window is
- * small. The scheduler is a greedy list scheduler: among the ready
- * instructions it takes the one that frees the most live registers (a
- * value's weight is its pair-rounded register count), then the one with the
- * longest path to the end of the block. */
-
-#define SCHED_DEPS_MAX 16
-
-struct sched_node {
-   nir_instr *ins;
-   nir_def *def;
-   unsigned weight; /* registers the value takes, 0 for no vreg */
-   unsigned rem;    /* uses left in the run, plus 1 while used outside it */
-   bool ext;        /* used outside the run (kept live to the run's end) */
-   unsigned ndep;
-   int dep[SCHED_DEPS_MAX];   /* producer nodes */
-   unsigned cnt[SCHED_DEPS_MAX];
-   unsigned depth;  /* longest path to the run's end */
-   unsigned indeg;  /* producer nodes not yet scheduled */
-   unsigned orig;
-};
-
-struct sched_srcs {
-   nir_def *def[SCHED_DEPS_MAX];
-   unsigned n;
-};
-
-static bool
-sched_src_cb(nir_src *src, void *data)
-{
-   struct sched_srcs *st = data;
-
-   if (src->ssa && st->n < SCHED_DEPS_MAX)
-      st->def[st->n++] = src->ssa;
-   return true;
-}
-
-static bool
-sched_pure_instr(nir_instr *ins)
-{
-   switch (ins->type) {
-   case nir_instr_type_alu:
-   case nir_instr_type_load_const:
-   case nir_instr_type_undef:
-      return true;
-   case nir_instr_type_intrinsic: {
-      nir_intrinsic_instr *in = nir_instr_as_intrinsic(ins);
-
-      switch (in->intrinsic) {
-      case nir_intrinsic_load_uniform:
-      case nir_intrinsic_load_input:
-      case nir_intrinsic_load_interpolated_input:
-      case nir_intrinsic_load_barycentric_pixel:
-      case nir_intrinsic_load_barycentric_centroid:
-      case nir_intrinsic_load_reg:
-         return true;
-      default:
-         return false;
-      }
-   }
-   default:
-      return false;
-   }
-}
-
-static bool
-sched_folded_const(nir_instr *ins)
-{
-   if (ins->type != nir_instr_type_alu)
-      return false;
-   nir_alu_instr *a = nir_instr_as_alu(ins);
-
-   if (a->op != nir_op_mov && !nir_op_is_vec(a->op))
-      return false;
-   for (unsigned k = 0; k < nir_op_infos[a->op].num_inputs; k++)
-      if (!nir_src_is_const(a->src[k].src))
-         return false;
-   return true;
-}
-
-static int
-sched_find_producer(struct sched_node *nodes, unsigned n, nir_def *def)
-{
-   for (unsigned i = 0; i < n; i++)
-      if (nodes[i].def == def)
-         return (int)i;
-   return -1;
-}
-
-static bool
-sched_run(nir_shader *shader, nir_instr **run, unsigned n, nir_instr **out)
-{
-   struct sched_node *nodes = ralloc_array(shader, struct sched_node, n);
-   bool changed = false;
-
-   for (unsigned i = 0; i < n; i++) {
-      struct sched_node *nd = &nodes[i];
-
-      memset(nd, 0, sizeof(*nd));
-      nd->ins = run[i];
-      nd->def = nir_instr_def(run[i]);
-      nd->weight = run[i]->type == nir_instr_type_alu && nd->def &&
-                          !sched_folded_const(run[i])
-                      ? DIV_ROUND_UP(nd->def->num_components, 2) * 2
-                      : 0;
-      nd->depth = 1;
-      nd->orig = i;
-   }
-   for (unsigned i = 0; i < n; i++) {
-      struct sched_node *nd = &nodes[i];
-      struct sched_srcs srcs = {0};
-
-      if (nd->ins->type == nir_instr_type_alu ||
-          nd->ins->type == nir_instr_type_intrinsic)
-         nir_foreach_src(nd->ins, sched_src_cb, &srcs);
-      for (unsigned k = 0; k < srcs.n; k++) {
-         int j = sched_find_producer(nodes, n, srcs.def[k]);
-         if (j < 0)
-            continue;
-         nodes[j].rem++;
-         unsigned d;
-         for (d = 0; d < nd->ndep; d++)
-            if (nd->dep[d] == j)
-               break;
-         if (d == nd->ndep) {
-            nd->dep[nd->ndep] = j;
-            nd->cnt[nd->ndep] = 1;
-            nd->ndep++;
-         } else {
-            nd->cnt[d]++;
-         }
-      }
-   }
-   for (unsigned i = 0; i < n; i++) {
-      struct sched_node *nd = &nodes[i];
-
-      if (!nd->def)
-         continue;
-      nir_foreach_use_including_if (u, nd->def) {
-         if (nir_src_is_if(u)) {
-            nd->ext = true;
-            break;
-         }
-         nir_instr *user = nir_src_use_instr(u);
-         bool in_run = false;
-         for (unsigned k = 0; k < n; k++)
-            if (run[k] == user) {
-               in_run = true;
-               break;
-            }
-         if (!in_run) {
-            nd->ext = true;
-            break;
-         }
-      }
-      if (nd->ext)
-         nd->rem++;
-   }
-   /* depths: original order has every def before its uses */
-   for (unsigned i = n; i-- > 0;) {
-      for (unsigned d = 0; d < nodes[i].ndep; d++) {
-         int j = nodes[i].dep[d];
-         nodes[j].depth = MAX2(nodes[j].depth, nodes[i].depth + 1);
-      }
-   }
-   for (unsigned i = 0; i < n; i++)
-      nodes[i].indeg = nodes[i].ndep;
-
-   unsigned *order = ralloc_array(shader, unsigned, n);
-   bool *done = ralloc_array(shader, bool, n);
-   memset(done, 0, n * sizeof(*done));
-   for (unsigned step = 0; step < n; step++) {
-      int best = -1;
-      int best_delta = 0;
-
-      for (unsigned i = 0; i < n; i++) {
-         struct sched_node *nd = &nodes[i];
-         if (done[i] || nd->indeg)
-            continue;
-         int delta = nd->rem > 0 ? (int)nd->weight : 0;
-
-         for (unsigned d = 0; d < nd->ndep; d++) {
-            int j = nd->dep[d];
-            if (nodes[j].rem == nd->cnt[d] && !nodes[j].ext)
-               delta -= (int)nodes[j].weight;
-         }
-         if (best < 0 || delta < best_delta ||
-             (delta == best_delta &&
-              (nd->depth > nodes[best].depth ||
-               (nd->depth == nodes[best].depth && nd->orig < nodes[best].orig)))) {
-            best = (int)i;
-            best_delta = delta;
-         }
-      }
-      if (best < 0) {
-         /* (a cycle: not possible in SSA, keep the rest as they are) */
-         for (unsigned i = 0; i < n; i++)
-            if (!done[i]) {
-               done[i] = true;
-               order[step++] = i;
-            }
-         break;
-      }
-      done[best] = true;
-      order[step] = (unsigned)best;
-      if ((unsigned)best != step)
-         changed = true;
-      struct sched_node *nd = &nodes[best];
-      for (unsigned d = 0; d < nd->ndep; d++) {
-         int j = nd->dep[d];
-         nodes[j].rem -= nd->cnt[d];
-      }
-      for (unsigned k = 0; k < n; k++) {
-         if (done[k])
-            continue;
-         for (unsigned d = 0; d < nodes[k].ndep; d++)
-            if (nodes[k].dep[d] == best) {
-               nodes[k].indeg--;
-               break;
-            }
-      }
-   }
-   for (unsigned i = 0; i < n; i++)
-      out[i] = run[order[i]];
-   ralloc_free(order);
-   ralloc_free(done);
-   ralloc_free(nodes);
-   return changed;
-}
-
-static void
-schedule_blocks(nir_shader *s)
-{
-   nir_foreach_function_impl (impl, s) {
-      nir_foreach_block (blk, impl) {
-         unsigned nall = exec_list_length(&blk->instr_list);
-         if (nall < 2)
-            continue;
-         nir_instr **all = ralloc_array(s, nir_instr *, nall);
-         nir_instr **out = ralloc_array(s, nir_instr *, nall);
-         unsigned k = 0;
-         bool changed = false;
-
-         nir_foreach_instr (in, blk)
-            all[k++] = in;
-         for (unsigned pos = 0; pos < nall;) {
-            if (!sched_pure_instr(all[pos])) {
-               out[pos] = all[pos];
-               pos++;
-               continue;
-            }
-            unsigned start = pos;
-            while (pos < nall && sched_pure_instr(all[pos]))
-               pos++;
-            unsigned n = pos - start;
-            if (n < 2) {
-               for (unsigned i = start; i < pos; i++)
-                  out[i] = all[i];
-               continue;
-            }
-            changed |= sched_run(s, &all[start], n, &out[start]);
-         }
-         if (changed) {
-            struct exec_list tmp;
-
-            exec_list_make_empty(&tmp);
-            for (unsigned i = 0; i < nall; i++) {
-               exec_node_remove(&out[i]->node);
-               exec_list_push_tail(&tmp, &out[i]->node);
-            }
-            exec_list_move_nodes_to(&tmp, &blk->instr_list);
-         }
-         ralloc_free(all);
-         ralloc_free(out);
-      }
-   }
-}
 
 static bool
 keep_early_exit_loops(nir_shader *s)
@@ -4199,7 +3958,6 @@ sgx_lower(struct sgx_ctx *c)
                nir_metadata_control_flow, NULL);
       if (rm)
          NIR_PASS(_, s, nir_opt_dce);
-      schedule_blocks(s);
    }
    NIR_PASS(_, s, nir_convert_from_ssa, true, false);
    /* 16-bit vectors stay vecN: the backend packs F16 halves itself; the

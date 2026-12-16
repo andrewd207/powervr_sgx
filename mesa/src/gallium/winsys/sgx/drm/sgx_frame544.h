@@ -176,8 +176,9 @@ uint32_t sgx544_ispa(unsigned dcmp, bool depth_write);
 bool sgx544_object(const uint32_t pds_words[SGX544_OBJ_PDS_WORDS], unsigned temps,
                    uint32_t colour, const struct sgx544_vertex v[SGX544_OBJ_VERTICES],
                    uint32_t out[SGX544_OBJ_WORDS]);
-/* the end-of-tile task (render form) writing a w x h target at dst_va */
-unsigned sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h,
+/* the end-of-tile task (render form) writing a w x h target at dst_va, its rows pitch pixels apart
+ * (a multiple of 2: the field counts 8-byte units; w for a target whose rows are as wide as it) */
+unsigned sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch,
                          uint32_t out[SGX544_EOT_TASK_WORDS]);
 /* the end-of-render task */
 unsigned sgx544_eor_task(uint32_t out[SGX544_EOR_TASK_WORDS]);

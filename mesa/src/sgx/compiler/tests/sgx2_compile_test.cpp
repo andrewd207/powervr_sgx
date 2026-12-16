@@ -334,7 +334,7 @@ TEST_F(sgx2_compile_test, if_else_branches)
                                  "or r2, pa6, #0 [skipinv]\n"
                                  "or r3, pa7, #0 [skipinv]\n"
                                  "or r4, pa0, #0 [skipinv]\n"
-                                 "test.fsub.lt p0, r4, r0 [skipinv h12_15=12 chan=1]\n"
+                                 "test.fsub.lt p0, r4, r0 [skipinv h12_15=8]\n"
                                  "(!p0) br #426\n"));
    /* the branch lands on the pack, past the then-side's last write */
    const unsigned br_at = 7, br_target = 426;
@@ -373,7 +373,7 @@ TEST_F(sgx2_compile_test, loop_with_break_branches_back_to_its_head)
     * at 4, is +4 to the first word past the way back (8) */
    EXPECT_EQ(text(), program("or r0, pa0, #0 [skipinv]\n"
                              "or r2, pa4, #0 [skipinv]\n"
-                             "test.fsub.lt p0, r2, r0 [skipinv h12_15=12 chan=1]\n"
+                             "test.fsub.lt p0, r2, r0 [skipinv h12_15=8]\n"
                              "(p0) br #4\n"
                              "or r2, pa5, #0 [skipinv]\n"
                              "fmul r0, r0, r2\n"
@@ -424,11 +424,11 @@ TEST_F(sgx2_compile_test, nested_loops)
     * held to the outer back branch */
    EXPECT_EQ(text(), program("or r0, pa0, #0 [skipinv]\n"
                              "or r2, pa4, #0 [skipinv]\n"
-                             "test.fsub.lt p0, r2, r0 [skipinv h12_15=12 chan=1]\n"
+                             "test.fsub.lt p0, r2, r0 [skipinv h12_15=8]\n"
                              "(p0) br #18\n"
                              "or r2, pa1, #0 [skipinv]\n"
                              "or r4, pa5, #0 [skipinv]\n"
-                             "test.fsub.lt p0, r4, r2 [skipinv h12_15=12 chan=1]\n"
+                             "test.fsub.lt p0, r4, r2 [skipinv h12_15=8]\n"
                              "(p0) br #13\n"
                              "fmul r4, r2, pa6\n"
                              "or r6, pa7, #0 [skipinv]\n"
@@ -485,7 +485,7 @@ TEST_F(sgx2_compile_test, loop_carried_rotate_copies_the_overwritten_lane_aside)
                              "or r3, pa3, #0 [skipinv]\n"
                              "limm r4, #0 [skipinv]\n"
                              "or r6, sa10, #0 [skipinv]\n"
-                             "test.fsub.ge p0, r4, r6 [skipinv h12_15=12 chan=1]\n"
+                             "test.fsub.ge p0, r4, r6 [skipinv h12_15=8]\n"
                              "(p0) br #9\n"
                              "or r6, r0, #0 [skipinv]\n"
                              "or r0, r1, #0 [skipinv]\n"
@@ -532,7 +532,7 @@ TEST_F(sgx2_compile_test, loop_carried_rotate_negated_lane_is_flipped_once)
                              "or r3, pa3, #0 [skipinv]\n"
                              "limm r4, #0 [skipinv]\n"
                              "or r6, sa10, #0 [skipinv]\n"
-                             "test.fsub.ge p0, r4, r6 [skipinv h12_15=12 chan=1]\n"
+                             "test.fsub.ge p0, r4, r6 [skipinv h12_15=8]\n"
                              "(p0) br #13\n"
                              "limm r6, #2147483648 [skipinv]\n"
                              "xor r11, r0, r6 [skipinv]\n"
@@ -547,6 +547,40 @@ TEST_F(sgx2_compile_test, loop_carried_rotate_negated_lane_is_flipped_once)
                              "fadd r4, r4, r6\n"
                              "br #-14\n"
                              "pck o0, r0.zyxw, r2\n"));
+}
+
+/*
+ * The test that feeds a branch compares lane 0 of each source pair alone:
+ * h12-15 = 8 and chan (h4-6) = 0, the `a_pred` probe's word, hardware:
+ * `(p0) br` taken 4096/4096. With 12 and chan = 1 it compares both lanes,
+ * and a lane nothing wrote made p0 differ per instance.
+ */
+TEST_F(sgx2_compile_test, branch_test_compares_lane_zero_only)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_def *vx = nir_load_var(&b, x), *vy = nir_load_var(&b, y);
+   nir_variable *res = nir_local_variable_create(b.impl, glsl_float_type(), "res");
+   nir_store_var(&b, res, nir_imm_float(&b, 0.0f), 1);
+   nir_push_loop(&b);
+   nir_push_if(&b, nir_flt(&b, nir_channel(&b, vy, 0), nir_load_var(&b, res)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_store_var(&b, res, nir_fadd(&b, nir_load_var(&b, res), nir_channel(&b, vx, 0)), 1);
+   nir_pop_loop(&b, NULL);
+   nir_def *r = nir_load_var(&b, res);
+   colour(nir_vec4(&b, r, r, r, r));
+   ASSERT_TRUE(compile()) << out.log;
+   unsigned tests = 0;
+   for (unsigned i = 0; i < out.n_code; i++) {
+      uint32_t hi = out.code[i] >> 32;
+      if ((hi >> 27) != 9) /* class 0x09: test */
+         continue;
+      tests++;
+      EXPECT_EQ((hi >> 12) & 0xf, 8u) << "h12-15 of word " << i;
+      EXPECT_EQ((hi >> 4) & 0x7, 0u) << "chan of word " << i;
+   }
+   EXPECT_EQ(tests, 1u);
 }
 
 TEST_F(sgx2_compile_test, uniform_colour)

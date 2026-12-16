@@ -1247,6 +1247,35 @@ TEST_F(sgx2_compile_test, texture_dependent_read_pa0_probe)
    EXPECT_NE(text().find("smp.2d pa0, pa0, r0"), std::string::npos) << text();
 }
 
+/* the variants of the order and spacing around the smp: the state first puts its four limms
+ * before the coordinate's arithmetic and keeps the quad off that arithmetic's registers */
+TEST_F(sgx2_compile_test, texture_dependent_read_state_first_variant)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   extra_opts.dep_variant = SGX_DEP_VARIANT_STATE_FIRST | SGX_DEP_VARIANT_PAD | SGX_DEP_VARIANT_NOSCHED;
+   colour(tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   size_t state = t.find("limm r"), fma = t.find("fma");
+
+   /* the first limm is a state word (T3 of the reversed order), before any arithmetic, and
+    * the quad is not the arithmetic's registers */
+   EXPECT_NE(t.find("#1040187392"), std::string::npos) << t;
+   EXPECT_LT(t.find("#1040187392"), fma) << t;
+   EXPECT_LT(t.find("#921088"), fma) << t;
+   EXPECT_NE(state, std::string::npos);
+   EXPECT_NE(t.find("[nosched"), std::string::npos) << t;
+}
+
 /* a unit with no words (no texture bound, say) cannot be read this way */
 TEST_F(sgx2_compile_test, texture_computed_coordinate_of_a_unit_without_words_refused)
 {

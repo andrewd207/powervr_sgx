@@ -4959,6 +4959,13 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       if (!opts.native_integers)
          NIR_PASS(_, nir, nir_lower_tex, &txd);
    }
+   /* a projective read on a USSE2 core: the coordinate divided in the shader (so a dependent read),
+    * with or without the native integers the rest of the texture lowering needs */
+   if (opts.usse2) {
+      nir_lower_tex_options txp = {.lower_txp = ~0u};
+
+      NIR_PASS(_, nir, nir_lower_tex, &txp);
+   }
    /* textureGrad, the Offset variants and texelFetch as smp can do them;
     * the sizes they ask for are lower_txs's */
    if (opts.native_integers) {
@@ -5128,6 +5135,7 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          /* on unless SGX_DEP_PA0=0 */
          /* every 2D read dependent, wrapped in the shader (the wrap tests' probe) */
          opts.dep_force = getenv("SGX_DEP_FORCE") && atoi(getenv("SGX_DEP_FORCE")) != 0;
+         opts.dep_wrap_off = getenv("SGX_DEP_WRAP") && atoi(getenv("SGX_DEP_WRAP")) == 0;
          opts.dep_pa0 = !getenv("SGX_DEP_PA0") || atoi(getenv("SGX_DEP_PA0")) != 0;
          /* the state words go to sa through the draw's secondary program unless SGX_DEP_STATE_SA=0
           * (then four limms into temporaries, the old form, kept for A/B runs) */

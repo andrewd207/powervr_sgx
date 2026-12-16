@@ -1104,6 +1104,7 @@ tex_main(int argc, char **argv)
    float vt_lo = 0, vt_hi = 0;  /* "vt=LO,HI": the t range, when it is not the s one */
    int has_vt = 0;
    unsigned vp_x = 0, vp_w = 0;  /* "vpx=X,W": only this stripe of the target is drawn and checked */
+   int split = 0;  /* "split": the other stripe is drawn and read back first, as dEQP's wrap test does, and must survive */
    static struct tex_level lv[TEX_LEVELS_MAX];
    int dump_row = -1, alts = 0;
    const char *raw_path = NULL;
@@ -1160,6 +1161,8 @@ tex_main(int argc, char **argv)
             tp = TEX_TARGET_PX;
       } else if (!strncmp(argv[i], "vt=", 3)) {
          has_vt = sscanf(argv[i] + 3, "%f,%f", &vt_lo, &vt_hi) == 2;
+      } else if (!strcmp(argv[i], "split")) {
+         split = 1;
       } else if (!strncmp(argv[i], "vpx=", 4)) {
          if (sscanf(argv[i] + 4, "%u,%u", &vp_x, &vp_w) != 2)
             vp_x = vp_w = 0;
@@ -1258,8 +1261,26 @@ tex_main(int argc, char **argv)
       glEnableVertexAttribArray(2);
       glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 0, quad_col);
    }
+   static unsigned char px_first[TEX_TARGET_MAX_PX * TEX_TARGET_MAX_PX * 4];
+   unsigned o_lo = vp_x ? 0 : vp_w, o_hi = vp_x ? vp_x : tp; /* the other stripe */
+
+   if (split && vp_w < tp) {
+      glViewport(o_lo, 0, o_hi - o_lo, tp);
+      glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
+      glReadPixels(0, 0, tp, tp, GL_RGBA, GL_UNSIGNED_BYTE, px_first);
+      glViewport(vp_x, 0, vp_w, tp);
+   }
    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
    glReadPixels(0, 0, tp, tp, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   if (split && vp_w < tp) {
+      unsigned lost = 0;
+
+      for (unsigned y = 0; y < tp; y++)
+         for (unsigned x = o_lo; x < o_hi; x++)
+            lost += memcmp(px + 4 * (y * tp + x), px_first + 4 * (y * tp + x), 4) != 0;
+      printf("sgx_tri544 (split): %u of %u pixels of the first-drawn stripe changed after the second draw's readback\n",
+             lost, (o_hi - o_lo) * tp);
+   }
 
    if (raw_path) {
       /* every pixel as read back (RGBA bytes, rows from the bottom), for a fit on the PC */

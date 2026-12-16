@@ -186,6 +186,10 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
          }
          va = sgx_tex544_shadow(res, &why);
       }
+      SGX_DBG(DRAW, "SGX544: unit %u samples a texture through its %s%s (target bit %u, rendered mask %#x), format %s %ux%u\n",
+              unit, res->texture ? "twiddled copy" : "own storage", va ? "" : " (none made)",
+              !!(view->texture->bind & PIPE_BIND_RENDER_TARGET), (unsigned)res->rendered,
+              util_format_short_name(view->texture->format), view->texture->width0, view->texture->height0);
       if (!va && !why)
          why = "it has no device copy";
       else if (va && !sgx544_tex_words(view, ss,

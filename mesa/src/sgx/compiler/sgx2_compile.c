@@ -1976,8 +1976,12 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
        ci < 0 || tex->num_srcs != 1 || tex->coord_components != (cube ? 3u : 2u) ||
        tex->def.num_components != S2_VEC4 || tex->def.bit_size != 32) {
       sgx_fail(c, "USSE2: only texture2D(sampler2D, varying) and textureCube(samplerCube, varying) "
-                  "are sampled; a computed coordinate is a dependent read. Bias, lod, projection, other "
-                  "targets and vertex reads have no confirmed smp encoding");
+                  "are sampled; a computed coordinate is a dependent read. Bias, lod, other "
+                  "targets and vertex reads have no confirmed smp encoding (this read: stage %u, op %u, dim %u, "
+                  "%u sources, coordinate of %u components, result of %u x %u bits%s%s)",
+               (unsigned)c->stage, (unsigned)tex->op, (unsigned)tex->sampler_dim, tex->num_srcs,
+               tex->coord_components, tex->def.num_components, tex->def.bit_size,
+               tex->is_array ? ", array" : "", tex->is_shadow ? ", shadow" : "");
       return;
    }
    if (s->n_samples == S2_SAMPLES_MAX) {

@@ -343,6 +343,164 @@ TEST_F(sgx2_compile_test, if_else_branches)
    EXPECT_EQ(out.n_flow, 1u);
 }
 
+
+/*
+ * A loop NIR could not unroll (its exit depends on the varying): the body is
+ * a test of the exit condition, `(!p0) br` over the break, the break's
+ * branch to the exit, the body's work, and a branch back to the head. The
+ * targets count instructions from the branch (usse2-isa.md "Branches").
+ */
+TEST_F(sgx2_compile_test, loop_with_break_branches_back_to_its_head)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_def *vx = nir_load_var(&b, x), *vy = nir_load_var(&b, y);
+   nir_store_var(&b, acc, nir_channel(&b, vx, 0), 1);
+   nir_push_loop(&b);
+   nir_def *a = nir_load_var(&b, acc);
+   nir_push_if(&b, nir_flt(&b, nir_channel(&b, vy, 0), a));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_store_var(&b, acc, nir_fmul(&b, a, nir_channel(&b, vy, 1)), 1);
+   nir_pop_loop(&b, NULL);
+   nir_def *r = nir_load_var(&b, acc);
+   colour(nir_vec4(&b, r, r, r, r));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(out.n_flow, 3u); /* over the break, the break, the way back */
+   /* the head is the first word of the loop (index 2, the copy the test
+    * reads); the way back at index 8 is -6 to it, the break at 5 is +4 to
+    * the first word past the way back (9), the branch over it +2 */
+   EXPECT_EQ(text(), program("or r0, pa0, #0 [skipinv]\n"
+                             "or r2, pa4, #0 [skipinv]\n"
+                             "test.fsub.lt p0, r2, r0 [skipinv h12_15=12 chan=1]\n"
+                             "(!p0) br #2\n"
+                             "br #4\n"
+                             "or r2, pa5, #0 [skipinv]\n"
+                             "fmul r0, r0, r2\n"
+                             "br #-6\n"
+                             "or r2, r0, #0 [skipinv]\n"
+                             "or r3, r0, #0 [skipinv]\n"
+                             "or r4, r0, #0 [skipinv]\n"
+                             "or r5, r0, #0 [skipinv]\n"
+                             "pck o0, r2.zyxw, r4\n"));
+}
+
+/*
+ * A loop inside a loop: the inner break leaves only the inner loop and a
+ * value the outer loop carries through the inner one stays in its register
+ * to the outer back branch.
+ */
+TEST_F(sgx2_compile_test, nested_loops)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_variable *inner = nir_local_variable_create(b.impl, glsl_float_type(), "inner");
+   nir_def *vx = nir_load_var(&b, x), *vy = nir_load_var(&b, y);
+   nir_store_var(&b, acc, nir_channel(&b, vx, 0), 1);
+   nir_loop *outer = nir_push_loop(&b);
+   nir_push_if(&b, nir_flt(&b, nir_channel(&b, vy, 0), nir_load_var(&b, acc)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_store_var(&b, inner, nir_channel(&b, vx, 1), 1);
+   nir_push_loop(&b);
+   nir_def *n = nir_load_var(&b, inner);
+   nir_push_if(&b, nir_flt(&b, nir_channel(&b, vy, 1), n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_store_var(&b, inner, nir_fmul(&b, n, nir_channel(&b, vy, 2)), 1);
+   nir_push_if(&b, nir_flt(&b, nir_channel(&b, vy, 3), n));
+   nir_store_var(&b, acc, nir_fadd(&b, nir_load_var(&b, acc), n), 1);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, NULL);
+   nir_pop_loop(&b, outer);
+   nir_def *r = nir_load_var(&b, acc);
+   colour(nir_vec4(&b, r, r, r, r));
+   ASSERT_TRUE(compile()) << out.log;
+   /* indices from the START word at 0: the outer head is 2 (-21 from the way
+    * back at 23, the outer break at 5 is +19 to 24); the inner head is 7
+    * (-15 from 22, its break at 10 is +13 to 23, just before the outer way
+    * back); the outer's value (r0) is read inside the inner loop, so it is
+    * held to the outer back branch */
+   EXPECT_EQ(text(), program("or r0, pa0, #0 [skipinv]\n"
+                             "or r2, pa4, #0 [skipinv]\n"
+                             "test.fsub.lt p0, r2, r0 [skipinv h12_15=12 chan=1]\n"
+                             "(!p0) br #2\n"
+                             "br #19\n"
+                             "or r2, pa1, #0 [skipinv]\n"
+                             "or r4, pa5, #0 [skipinv]\n"
+                             "test.fsub.lt p0, r4, r2 [skipinv h12_15=12 chan=1]\n"
+                             "(!p0) br #2\n"
+                             "br #13\n"
+                             "fmul r4, r2, pa6\n"
+                             "or r6, pa7, #0 [skipinv]\n"
+                             "testmask.fsub.lt.dword r8, r6, r2 [skipinv nosched h12_15=8]\n"
+                             "fadd r6, r0, r2\n"
+                             "limm r10, #0 [skipinv]\n"
+                             "testmask.fsub.ne.dword r12, r8, r10 [skipinv nosched h12_15=8]\n"
+                             "limm r8, #1065353216 [skipinv]\n"
+                             "fsub r10, r8, r12\n"
+                             "fmul r8, r10, r0\n"
+                             "fma r0.x, r12, r6, r8\n"
+                             "or r2, r4, #0 [skipinv]\n"
+                             "br #-15\n"
+                             "br #-21\n"
+                             "or r2, r0, #0 [skipinv]\n"
+                             "or r3, r0, #0 [skipinv]\n"
+                             "or r4, r0, #0 [skipinv]\n"
+                             "or r5, r0, #0 [skipinv]\n"
+                             "pck o0, r2.zyxw, r4\n"));
+}
+
+/*
+
+/*
+ * res = res.yzwx with a counted exit, as dEQP's loops write it: the rotate
+ * is made in the loop-carried register itself, one copy after another, so
+ * the copy that reads x reads it aside before the first copy overwrites it
+ */
+TEST_F(sgx2_compile_test, loop_carried_rotate_copies_the_overwritten_lane_aside)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *u = var(nir_var_uniform, glsl_float_type(), "u", -1);
+   nir_variable *res = nir_local_variable_create(b.impl, glsl_vec4_type(), "res");
+   nir_variable *i = nir_local_variable_create(b.impl, glsl_float_type(), "i");
+   nir_store_var(&b, res, nir_load_var(&b, x), 0xf);
+   nir_store_var(&b, i, nir_imm_float(&b, 0.0f), 1);
+   nir_push_loop(&b);
+   nir_def *n = nir_load_var(&b, i);
+   nir_push_if(&b, nir_fge(&b, n, nir_load_var(&b, u)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_def *a = nir_load_var(&b, res);
+   nir_store_var(&b, res, nir_swizzle(&b, a, (unsigned[]){1, 2, 3, 0}, 4), 0xf);
+   nir_store_var(&b, i, nir_fadd_imm(&b, n, 1.0f), 1);
+   nir_pop_loop(&b, NULL);
+   colour(nir_load_var(&b, res));
+   ASSERT_TRUE(compile()) << out.log;
+   /* r0..r3 is res; x is parked in r6 before r0 takes y, and r3 takes it from
+    * there */
+   EXPECT_EQ(text(), program("or r0, pa0, #0 [skipinv]\n"
+                             "or r1, pa1, #0 [skipinv]\n"
+                             "or r2, pa2, #0 [skipinv]\n"
+                             "or r3, pa3, #0 [skipinv]\n"
+                             "limm r4, #0 [skipinv]\n"
+                             "or r6, sa10, #0 [skipinv]\n"
+                             "test.fsub.ge p0, r4, r6 [skipinv h12_15=12 chan=1]\n"
+                             "(!p0) br #2\n"
+                             "br #9\n"
+                             "or r6, r0, #0 [skipinv]\n"
+                             "or r0, r1, #0 [skipinv]\n"
+                             "or r1, r2, #0 [skipinv]\n"
+                             "or r2, r3, #0 [skipinv]\n"
+                             "or r3, r6, #0 [skipinv]\n"
+                             "limm r6, #1065353216 [skipinv]\n"
+                             "fadd r4, r4, r6\n"
+                             "br #-11\n"
+                             "pck o0, r0.zyxw, r2\n"));
+}
+
 TEST_F(sgx2_compile_test, uniform_colour)
 {
    nir_variable *u = var(nir_var_uniform, glsl_vec4_type(), "u", -1);

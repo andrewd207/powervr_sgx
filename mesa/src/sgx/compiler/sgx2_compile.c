@@ -80,6 +80,7 @@
 #define S2_F32_SIGN_FLAG BIT(S2_F32_SIGN_SHIFT)
 #define S2_F32_MAGNITUDE_MASK GENMASK(30, 0)
 #define S2_F32_ZERO_BITS 0x00000000u
+#define S2_F32_ONE_BITS  0x3f800000u
 
 /*
  * test's and testmask's h12-15 and test's chan: their meaning is not known
@@ -220,12 +221,36 @@ struct s2_val {
    uint32_t k[NIR_MAX_VEC_COMPONENTS];
 };
 
+/* loops: how deep the one being emitted may nest, and how many a program has */
+#define S2_LOOP_DEPTH_MAX 8u
+#define S2_LOOPS_MAX      64u
+
+/*
+ * A loop closes with a backward branch to its head, and a break or continue
+ * is a branch to its exit or head. The corpus's backward branches are all
+ * predicated on p0, each after a test (usse2-isa.md "Branches"); an
+ * unconditional backward br (predicate none) is the same word with the
+ * predicate field 0, as the forward unconditional br of a zero-trip exit
+ * is, but it has not run on the hardware. With this false the closing
+ * branch (and a continue) is `test ne p0, 1.0, 0.0` plus `(p0) br`, the
+ * form the corpus has.
+ */
+#define S2_LOOP_BACK_UNCONDITIONAL true
+
+struct s2_loop {
+   unsigned head, exit; /* labels: before the first instruction; past the back branch */
+};
+
 struct s2_ctx {
    struct sgx_ctx *c;
    struct s2_val *vals;
    struct util_dynarray vregs; /* struct s2_vreg */
    struct list_head ins;
    unsigned n_labels;
+   unsigned loop_depth;
+   struct s2_loop loop_stack[S2_LOOP_DEPTH_MAX];
+   unsigned n_loops;
+   struct s2_loop loops[S2_LOOPS_MAX];
    /* the fragment colour, by channel */
    struct s2_ref colour[S2_VEC4];
    unsigned colour_mask;
@@ -1116,13 +1141,35 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
    case nir_op_vec3:
    case nir_op_vec4:
    case nir_op_fneg:
-   case nir_op_fabs:
+   case nir_op_fabs: {
+      /* the copies run one after another: a source that is a component an
+       * earlier copy has already written (res = res.yzwx, in the register a
+       * loop carries) is first copied aside */
+      struct s2_ref xs[S2_VEC4];
+      bool vec = alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
+                 alu->op == nir_op_vec4;
       for (unsigned ch = 0; ch < S2_VEC4; ch++) {
          if (!(d.mask & BIT(ch)))
             continue;
-         bool vec = alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
-                    alu->op == nir_op_vec4;
-         struct s2_ref x = s2_alu_src(s, alu, vec ? ch : 0, vec ? 0 : ch);
+         xs[ch] = s2_alu_src(s, alu, vec ? ch : 0, vec ? 0 : ch);
+      }
+      for (unsigned ch = 0; ch < S2_VEC4; ch++) {
+         if (!(d.mask & BIT(ch)) || xs[ch].file != S2_V || xs[ch].n != d.vreg)
+            continue;
+         for (unsigned e = 0; e < ch; e++) {
+            if ((d.mask & BIT(e)) && xs[ch].comp == d.base + e) {
+               unsigned t = s2_new_vreg(s, S2_LANES);
+               s2_copy(s, s2_vref(t, 0), xs[ch]);
+               xs[ch].n = t;
+               xs[ch].comp = 0;
+               break;
+            }
+         }
+      }
+      for (unsigned ch = 0; ch < S2_VEC4; ch++) {
+         if (!(d.mask & BIT(ch)))
+            continue;
+         struct s2_ref x = xs[ch];
          if (alu->op == nir_op_fneg)
             x.neg = !x.neg;
          if (alu->op == nir_op_fabs)
@@ -1132,6 +1179,7 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
          s2_copy(s, s2_vref(d.vreg, d.base + ch), x);
       }
       return;
+   }
    case nir_op_fadd:
       s2_falu(s, SGX2_ISA_OPC_FADD, &d, alu, 0, 1, true);
       return;
@@ -1529,6 +1577,63 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
    s->vals[tex->def.index].n = s->n_samples++;
 }
 
+/* a branch to label l, always taken; backward when l is a loop head */
+static void
+s2_br_always(struct s2_ctx *s, unsigned l)
+{
+   if (S2_LOOP_BACK_UNCONDITIONAL) {
+      s2_br(s, l, SGX2_ISA_PRED3_NONE);
+      return;
+   }
+   /* 1.0 != 0.0: p0 is true */
+   s2_test_p0(s, SGX2_ISA_TEST_COND_NE, s2_ref(S2_K, S2_F32_ONE_BITS),
+              s2_ref(S2_K, S2_F32_ZERO_BITS));
+   s2_br(s, l, SGX2_ISA_PRED3_P0);
+}
+
+/* break and continue: a branch to the innermost loop's exit and head */
+static void
+s2_emit_jump(struct s2_ctx *s, nir_jump_instr *j)
+{
+   if ((j->type != nir_jump_break && j->type != nir_jump_continue) || !s->loop_depth) {
+      sgx_fail(s->c, "USSE2: a jump of type %u (only break and continue in a loop)",
+               j->type);
+      return;
+   }
+   struct s2_loop *l = &s->loop_stack[s->loop_depth - 1];
+   s2_br_always(s, j->type == nir_jump_break ? l->exit : l->head);
+}
+
+/*
+ * loop: head label, the body, a branch back to the head, exit label. The
+ * loop has no test of its own: NIR puts each exit in the body as an if with
+ * a break, which is a test, `(!p0) br` over the break and the break's
+ * branch to the exit. Registers the loop carries are the registers
+ * convert_from_ssa made of its phis; the allocator keeps those a loop reads
+ * alive to its back branch (s2_allocate).
+ */
+static void
+s2_emit_loop(struct s2_ctx *s, nir_loop *loop)
+{
+   if (nir_loop_has_continue_construct(loop)) {
+      sgx_fail(s->c, "USSE2: a loop with a continue construct");
+      return;
+   }
+   if (s->loop_depth == S2_LOOP_DEPTH_MAX || s->n_loops == S2_LOOPS_MAX) {
+      sgx_fail(s->c, "USSE2: loops nested more than %u deep, or more than %u loops",
+               S2_LOOP_DEPTH_MAX, S2_LOOPS_MAX);
+      return;
+   }
+   struct s2_loop l = {.head = s2_new_label(s), .exit = s2_new_label(s)};
+   s->loops[s->n_loops++] = l;
+   s->loop_stack[s->loop_depth++] = l;
+   s2_label(s, l.head);
+   s2_emit_cf_list(s, &loop->body);
+   s->loop_depth--;
+   s2_br_always(s, l.head);
+   s2_label(s, l.exit);
+}
+
 static void
 s2_emit_block(struct s2_ctx *s, nir_block *b)
 {
@@ -1563,8 +1668,10 @@ s2_emit_block(struct s2_ctx *s, nir_block *b)
             return;
          break;
       case nir_instr_type_jump:
-         sgx_fail(s->c, "USSE2: a jump (loops are not in the backend yet)");
-         return;
+         s2_emit_jump(s, nir_instr_as_jump(instr));
+         if (s->c->failed)
+            return;
+         break;
       default:
          sgx_fail(s->c, "USSE2: NIR instruction type %u", instr->type);
          return;
@@ -1586,11 +1693,8 @@ s2_emit_cf_list(struct s2_ctx *s, struct exec_list *list)
          s2_emit_if(s, nir_cf_node_as_if(node));
          break;
       case nir_cf_node_loop:
-         /* a back edge needs liveness across it and the loop-counter test
-          * the page records (test + (p0) br); not in the backend yet */
-         sgx_fail(s->c, "USSE2: a loop NIR didn't unroll (loops are not in the "
-                        "backend yet)");
-         return;
+         s2_emit_loop(s, nir_cf_node_as_loop(node));
+         break;
       default:
          sgx_fail(s->c, "USSE2: control flow node %u", node->type);
          return;
@@ -1723,6 +1827,28 @@ s2_allocate(struct s2_ctx *s)
       s2_touch(s, &i->dst, i->ip);
       for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
          s2_touch(s, &i->src[k], i->ip);
+   }
+
+   /* a vreg a loop's body reads that was written before the loop is read
+    * again on each trip: it lives to the loop's back branch (the exit
+    * label follows it). Loops nest, so repeat until nothing moves. */
+   int *label_ip = ralloc_array(s->c, int, MAX2(s->n_labels, 1));
+   list_for_each_entry (struct s2_ins, i, &s->ins, link)
+      if (i->kind == S2_INS_LABEL)
+         label_ip[i->label] = i->ip;
+   unsigned nv = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
+   for (bool moved = s->n_loops > 0; moved;) {
+      moved = false;
+      for (unsigned k = 0; k < s->n_loops; k++) {
+         int head = label_ip[s->loops[k].head], exit = label_ip[s->loops[k].exit];
+         for (unsigned v = 0; v < nv; v++) {
+            struct s2_vreg *r = s2_vreg(s, v);
+            if (r->first >= 0 && r->first < head && r->last >= head && r->last < exit) {
+               r->last = exit;
+               moved = true;
+            }
+         }
+      }
    }
 
    unsigned n = util_dynarray_num_elements(&s->vregs, struct s2_vreg);

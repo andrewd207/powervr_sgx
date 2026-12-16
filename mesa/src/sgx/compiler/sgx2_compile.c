@@ -229,6 +229,11 @@ struct s2_vreg {
 #define S2_DEP_TEX_STATE_REGS 4u /* T0 to T3 */
 #define S2_DEP_COORD_REGS     2u /* the coordinate pair, and the texel over its first register */
 #define S2_SMP_DIM_2D         1u /* smp's dimension field (the assembler's "2d") */
+#define S2_SMP_DIM_3D         2u /* the cube's dimension (the assembler's "3d") */
+#define S2_SMP_LOD_BIAS       1u /* smp's lod mode field: bias */
+#define S2_SMP_LOD_EXPLICIT   2u /* ... explicit lod (3 is gradients) */
+#define S2_DEP_CUBE_COORD_REGS 4u /* a cube's three coordinates, padded to a pair */
+#define S2_DEP_LOD_REGS       2u /* the bias or lod value's pair */
 #define S2_DEP_READS_MAX      4u
 #define S2_DEP_PAD_NOPS       2u /* the SGX_DEP_VARIANT_PAD probe */
 
@@ -331,6 +336,7 @@ struct s2_ctx {
    uint32_t dep_units;
    int dep_colour_pa;
    unsigned pa_extra; /* pa registers past the iterations and the coordinate pairs the program uses */
+   unsigned dep_pa_next; /* the first pa register past the dependent reads' coordinates, texels and lod values */
    unsigned dep_sa_base, n_dep_sa; /* the sa words a dependent read's state is (dep_state_sa) */
    uint32_t dep_sa[SGX_DEP_SA_MAX];
 };
@@ -1853,20 +1859,36 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    const uint32_t *words = trial ? no_words : c->opts->dep_tex_words[unit];
    /* the coordinate and the texel in pa0-pa1 when the varying that made it is all the pa there is
     * (hardware: the pa2 form is wrong on every pixel; sgx544-a31.md "dependent reads") */
-   unsigned pa = c->opts->dep_pa0 && !s->n_dep && c->n_pa_inputs <= S2_DEP_COORD_REGS
+   const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   /* a cube's coordinate is three registers (and the texel over the first), the lod value a pair
+    * after it: smp's second source (usse2-isa.md "The mode field"; probable, nothing has run) */
+   const unsigned coord_regs = cube ? S2_DEP_CUBE_COORD_REGS : S2_DEP_COORD_REGS;
+   const int lod_i = tex->op == nir_texop_txb ? nir_tex_instr_src_index(tex, nir_tex_src_bias)
+                                              : tex->op == nir_texop_txl
+                                                   ? nir_tex_instr_src_index(tex, nir_tex_src_lod) : -1;
+   const unsigned lod_regs = lod_i >= 0 ? S2_DEP_LOD_REGS : 0;
+   unsigned pa = c->opts->dep_pa0 && !s->n_dep && !cube && !lod_regs && c->n_pa_inputs <= S2_DEP_COORD_REGS
                     ? 0
-                    : ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS) + S2_DEP_COORD_REGS * s->n_dep;
+                    : MAX2(ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS), s->dep_pa_next);
+   s->dep_pa_next = pa + coord_regs + lod_regs;
+   s->pa_extra = MAX2(s->pa_extra, s->dep_pa_next);
    nir_legacy_src ls = nir_legacy_chase_src(&tex->src[ci].src);
 
    unsigned var = c->opts->dep_variant;
 
-   for (unsigned k = 0; k < S2_DEP_COORD_REGS; k++) {
+   for (unsigned k = 0; k < tex->coord_components; k++) {
       if (c->opts->dep_coord_const)
          s2_limm(s, s2_ref(S2_PA, pa + k), fui(c->opts->dep_coord_const_val[k]));
       else
          s2_copy(s, s2_ref(S2_PA, pa + k), s2_src_comp(s, &ls, k));
       if (var & SGX_DEP_VARIANT_NOSCHED)
          list_last_entry(&s->ins, struct s2_ins, link)->in.nosched = true;
+   }
+   if (lod_i >= 0) {
+      /* the bias or lod value, in the pair after the coordinate: smp's second source */
+      nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
+
+      s2_copy(s, s2_ref(S2_PA, pa + coord_regs), s2_src_comp(s, &lsrc, 0));
    }
    if (var & SGX_DEP_VARIANT_PAD)
       for (unsigned k = 0; k < S2_DEP_PAD_NOPS; k++)
@@ -1916,11 +1938,18 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
          s2_add(s, SGX2_ISA_OPC_NOP)->in.nosched = true;
    s2_add(s, SGX2_ISA_OPC_NOP)->in.nosched = true;
    struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_SMP);
-   i->in.dim = S2_SMP_DIM_2D;
+   i->in.dim = cube ? S2_SMP_DIM_3D : S2_SMP_DIM_2D;
    i->dst = s2_ref(S2_PA, pa);
    i->src[0] = s2_ref(S2_PA, pa);
    i->src[1] = state;
    i->src[2] = s2_ref(S2_IMM, 0); /* no lod or bias source */
+   if (lod_i >= 0) {
+      nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
+
+      i->in.lod = tex->op == nir_texop_txb ? S2_SMP_LOD_BIAS : S2_SMP_LOD_EXPLICIT;
+      i->in.skipinv = tex->op == nir_texop_txl; /* h23: set for an explicit lod, clear for a bias */
+      i->src[2] = s2_ref(S2_PA, pa + coord_regs);
+   }
    struct s2_ins *w = s2_add(s, SGX2_ISA_OPC_WDF);
 
    w->in.tex_f32 = c->opts->dep_texf32; /* a probe: the sample writes floats (usse2-isa.md "A sampled texel as a float") */
@@ -1947,7 +1976,10 @@ s2_any_computed_coord(nir_function_impl *impl)
          nir_tex_instr *tex = nir_instr_as_tex(instr);
          int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
 
-         if (ci < 0 || tex->op != nir_texop_tex || tex->sampler_dim != GLSL_SAMPLER_DIM_2D)
+         if (ci >= 0 && (tex->op == nir_texop_txb || tex->op == nir_texop_txl))
+            return true; /* a bias and an lod are smp reads */
+         if (ci < 0 || tex->op != nir_texop_tex ||
+             (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE))
             continue;
          nir_instr *def = nir_def_instr(tex->src[ci].src.ssa);
 
@@ -1970,16 +2002,18 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
    bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
 
    if (c->stage == MESA_SHADER_FRAGMENT && ci >= 0 &&
-       (tex->op == nir_texop_txb || tex->op == nir_texop_txl || tex->op == nir_texop_txd)) {
-      sgx_fail(c, "USSE2: a texture read with a bias, an explicit lod or gradients (texture2D(s, c, bias), "
-                  "texture2DLod, textureGrad): no SGX544 smp or PDS form for them is confirmed");
+       tex->op == nir_texop_txd) {
+      sgx_fail(c, "USSE2: a texture read with gradients (textureGrad): lowered to an explicit lod first, so this one "
+                  "is a gradient the lowering left");
       return;
    }
    /* texture2D(sampler2D, vec2) and textureCube(samplerCube, vec3): the PDS takes the whole
     * coordinate (DOUTI kind 2D or cube, sgx544-a31.md round 47) */
-   if (c->stage != MESA_SHADER_FRAGMENT || tex->op != nir_texop_tex ||
+   const bool lodded = tex->op == nir_texop_txb || tex->op == nir_texop_txl;
+
+   if (c->stage != MESA_SHADER_FRAGMENT || (tex->op != nir_texop_tex && !lodded) ||
        (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !cube) || tex->is_array || tex->is_shadow ||
-       ci < 0 || tex->num_srcs != 1 || tex->coord_components != (cube ? 3u : 2u) ||
+       ci < 0 || tex->num_srcs != (lodded ? 2u : 1u) || tex->coord_components != (cube ? 3u : 2u) ||
        tex->def.num_components != S2_VEC4 || tex->def.bit_size != 32) {
       sgx_fail(c, "USSE2: only texture2D(sampler2D, varying) and textureCube(samplerCube, varying) "
                   "are sampled; a computed coordinate is a dependent read. Bias, lod, other "
@@ -2004,25 +2038,13 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
             it = i;
       }
    }
-   if ((!it || s->all_dep) && !cube) {
+   /* a read with a bias or an lod, or at a computed coordinate, or beside one: smp (a cube's is the 3d form) */
+   if (lodded || !it || s->all_dep) {
       s2_emit_dep_tex(s, tex, ci);
       return;
    }
    if (s->n_dep) {
       sgx_fail(c, "USSE2: a plain sample beside a dependent read (the PDS samples and smp do not mix yet)");
-      return;
-   }
-   if (!it) {
-      nir_instr *ci_instr = nir_def_instr(tex->src[ci].src.ssa);
-
-      sgx_fail(c, "USSE2: a cube read at a computed or partial coordinate (no smp cube form is known; only a whole "
-                  "varying is sampled by the PDS) - a sample's coordinate must be a whole varying (the start of an "
-                  "iterated set), not a computed or partial value (the coordinate is ssa %u: "
-                  "instruction type %u%s%s, register kind %u, pa %u; %u iterations)",
-               tex->src[ci].src.ssa->index, (unsigned)ci_instr->type,
-               ci_instr->type == nir_instr_type_alu ? ", op " : "",
-               ci_instr->type == nir_instr_type_alu ? nir_op_infos[nir_instr_as_alu(ci_instr)->op].name : "",
-               (unsigned)cv->kind, cv->n, c->n_iters);
       return;
    }
    s->samples[s->n_samples].set = it->set;

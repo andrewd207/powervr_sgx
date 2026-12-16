@@ -551,7 +551,8 @@ lower_dep_wrap_instr(nir_builder *b, nir_instr *instr, void *data)
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
 
-   if (ci < 0 || tex->op != nir_texop_tex || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+   if (ci < 0 || (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl) ||
+       tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
        tex->is_array || tex->is_shadow || tex->coord_components != 2 ||
        tex->texture_index >= SGX_DEP_TEX_UNITS || !(o->dep_tex_mask >> tex->texture_index & 1) ||
        (!d->all && coord_is_whole_varying(tex->src[ci].src.ssa)))
@@ -585,7 +586,10 @@ lower_dep_wrap(nir_shader *s, const struct sgx_compile_options *o)
             nir_tex_instr *tex = nir_instr_as_tex(instr);
             int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
 
-            if (ci >= 0 && tex->op == nir_texop_tex && tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+            if (ci >= 0 && (tex->op == nir_texop_txb || tex->op == nir_texop_txl))
+               d.all = true; /* a bias and an lod are smp reads */
+            if (ci >= 0 && tex->op == nir_texop_tex &&
+                (tex->sampler_dim == GLSL_SAMPLER_DIM_2D || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) &&
                 !coord_is_whole_varying(tex->src[ci].src.ssa))
                d.all = true;
          }

@@ -2878,88 +2878,63 @@ The 0x07 select below reads its components the same way, in `l2-3` and `l26-27`.
 
 ### 0x07: the `?:` select (oracle, 2026-12-15)
 
-`c ? a : b`, and an `if`/`else` whose arms don't fold, compile to a comparison, two
-**copies** that put the arms in one place, and a **class 0x07 select**; the result stays
-in a temporary and the final store is two class 0x07 vmovs. `p.x < q.x ? r : t` is, for
-example:
+In the vertex stage a `?:`, and an `if`/`else` whose arms don't fold, compile to a
+**testmask** (0x0f), two **copies** of the arm values and two **class 0x07 selects**;
+two 0x07 vmovs then store the result. `p.x < q.x ? r : t` is:
 
-    0000 a0138002 78c086a2   testmask: the compare, 1.0/0.0 per lane into r10
-    0001 8ff00000 38800d00   copy: t into r4
-    0002 a3f7c184 38804d20   copy: r into r4 (over t)
-    0003 830001c0 38800d22   select: r4 := (r10 zero) ? r4 : pa0
-    0004 acf7c005 38804d40   copy: t into r4 where r10 is not zero
-    0005 03000f40 38800521   the store: o0,o1
-    0006 03040f40 38800559   the store: o2,o3
+    0000 a0138002 78c086a2   testmask: the compare, 1.0/0.0 per lane (h10 active)
+    0001 8ff00000 38800d00   copy: the second value
+    0002 a3f7c184 38804d20   copy: the first value
+    0003 830001c0 38800d22   select
+    0004 acf7c005 38804d40   select
+    0005 03000f40 38800521   store o0,o1
+    0006 03040f40 38800559   store o2,o3
 
-(Registers named here are from an earlier run of the same shaders; `lab/sel07/`,
-`s07-glsl.txt`, the shaders, and the `sel07-*` manifests in `tools/usse2/manifests/`.)
+The shaders are `gen.py`'s `s07cond_*` and `s07alse_*` (33 of them), compiled into
+`lab/sel07/`; the manifests are `sel07-*` in `tools/usse2/manifests/`. Everything here is
+read off the compiler's words, from fieldmaps whose runs printed no `warn:`.
 
-- **The condition: a value read from a register, tested against zero.** The compare is a
-  **testmask** (0x0f) writing 1.0/0.0 per lane; a select's A register `l22-25` is that
-  register and the `l6` bit its not-zero sense. No predicate is used for a `?:`; the
-  testmask's h2-3 (predicate) reads 0 like every other testmask. The six comparisons move
-  the testmask's h7-h11 exactly as the compare table says (manifest `sel07-tcond`,
-  4 values): `S[2..2] at h8-h8`, `~ at h9-h9`, `S[3..3] at h11-h11`, h7 and h10
-  confounders; and in the six-value run (`sel07-cond`) h10 and h11 track C[1] and C[3]
-  (6 values). The one **fold**: when the condition's register is one of the arms
-  (`p.x < r.x ? r : t`), the select disappears. The program is one **test** (0x09)
-  writing p0 and two 0x07 moves each carrying a **predicate** in h14 (0 none, 1 p0),
-  there the store (`a3f7c184 38804d20` vs `830001c0 38800d22`, manifest `sel07-testp`,
-  2 values, **probable**). A select under a predicate is not in the corpus.
-- **The condition is a testmask; no predicate.** The compare is a **testmask** (0x0f)
-  and its operator is the testmask's h7-h11, exactly as the compare table says; nothing
-  about it reaches the selects. No test (0x09) is emitted for a `?:` and no select reads a
-  predicate (h14-17 = 0 in every select word). Six comparisons (`sel07-tcond`, 4
-  values): `S[2..2] at h8-h8`, `~ at h9-h9`, `S[3..3] at h11-h11`, h7 and h10 confounders
-  (**probable**; the six-value run `sel07-cond` prints the same shape in the same class).
-  The one **fold**: when the condition's own register is an arm (`p.x < r.x ? r : t`),
-  no select is emitted. The program is one test (0x09) writing p0 and two 0x07 moves that
-  each carry a **predicate** in h14-17 (0 → none, 1 → p0): the store `a3f7c184 38804d20`
-  against `830001c0 38800d22` (manifest `sel07-testp`, 2 values, **probable**). A select
-  under a predicate is not in the corpus.
-- **The pair's second select is not decoded.** The first writes `r4` from `r4` or `pa0`,
-  the second writes `r4` from `r4` or the second value's copy. Read with one such sense
-  for both, the second undoes the first wherever the mask is set, so the two selects must
-  disagree about what they read — a surviving register field in `l18-21`, the reserved
-  bits the 0x05 section leaves unnamed, is the first candidate. Read on a hand-built
-  program: the first probe below.
-- **Which side is zero and which not: h9, h10 and h13, set in every select.** A select is
-  `...c184 38804d20`, h9, h10, h13 and h14 set; swapping the arms or `<` for `>=` moves
-  **l6** alone (manifest `sel07-text`, 3 values, 2 distinct for l6, **probable**).
-- **The true value's register: l22-27** by the 0x05 reading (single registers; the two
-  selects `830001c0 38800d22` and `acf7c005 38804d40` name two different registers);
-  the first select's B is a **pa** register (`l28-31 = pa0`, `l0` clear). The false
-  value's copy, and the copy of the true value, read registers no field here names.
-- **The component pick of a value copy: `l6` and `h3`** (the vmov section above:
-  `vec4(p.x)` is 0, `vec4(p.y)` is `h3 = 1`; manifest `sel07-lane`, 2 values). The values'
-  own swizzles (`r.zzzz`, `r.wzyx`) change only the copies and the stores, not the select
-  (`sel07-text`).
-- **A uniform or constant as an arm** goes through the same copies; the select word is
-  byte-identical for a uniform and for a `vec4` constant as the true value. What differs
-  is the copy, `e3f7c144 38804d20` (uniform) and `f3f7c146 38804d20` (constant), and
-  for two uniforms against two constants `fcf7c1c8 38804d40` in both: l2 and l3 of the
-  copy follow the constant pair, which is the const-materialization path elsewhere on
-  this page, not the select.
-- **Destination and write mask.** A select writes a temporary (single-register numbering
-  would make `...c184` a register past r127 only if read as pairs). There is no
-  lane-enable in the select: `vec4(p.x < q.x ? r.x : t.x, …)` compiles to one testmask,
-  a copy, one select and a copy per arm and then the store (`s07alse_comp`, 8 words),
-  so the compiler **predicates whole-register moves**; it never has a per-component
-  select instruction. The write mask lives on the class 0x08 store (see that class).
-- **Fragment stage: no select word.** `gl_FragColor = a.x < b.x ? c : u` is one test
-  (0x09), the pack of one arm, and one class 0x0a word (`e0000500 5581000a`) that needs
-  the pack class's fields; the arms are whole vec4s of registers and the pick is the test,
-  so a fragment `?:` predicates the *store*, not a select. The fragment form in
-  `lab/sel07/f/` (2 shaders).
+- **The condition is a testmask, never a test or a predicate.** Its operator lives in the
+  testmask's h7-h11, per the compare table above; a fieldmap over the six operators can
+  pin h10 and h11 (`sel07-cond`: `C[1..1] at h10-h10`, `C[3..3] at h11-h11`, 4-6 values,
+  h7-h9 confounders). The selects carry no predicate (h14-17 = 0) and never name p0-p3.
+  The lane the compare reads is not one of h7-h11: it moves with the compare's separate
+  data word (`sel07-lane`: `h3 C[0]` over the x- and y-lane conditions, **probable**).
+- **The copies, and `l7`.** In `sel07-text` — 4 variants, the true value an attribute
+  twice and a uniform once, the false an attribute, then a uniform — the true value's
+  copy moves `l2, l6, l14-l18, l20-l23` and the false value's `l7` (inverted, i.e. a
+  field that the second value sets): **probable**. `h3` is a copy's lane pick for a
+  value (`vec4(p.x)` 0, `vec4(p.y)` 1; `sel07-lane`, the vmov section above,
+  **probable**).
+- **The selects.** Both name the same A register; their B is a `pa` register in the
+  first and `r5` in the second. Which value each writes is **open**: under one sense of
+  the zero test the second undoes the first. The first hardware probe below settles it.
+- **The fold shows the predicate field.** When the compare's own data is one of the arms
+  (`p.x < r.x ? r : t`), the selects go; a **test** (0x09) writes **p0** and two 0x07
+  vmovs carry **h14-17 = 1** (p0). The check's copy `a3f7c184 38804d20` is an
+  unpredicated copy's `a3f7c184 38808d24` plus h14-17 and one bit (**probable**, word
+  diff; the `sel07-testp` byte pair reads the test word, not this copy).
+- **Related words this shape excludes:** a class 0x05 word, a class 0x08 pack, a lapc —
+  none appears in a vertex `?:` here, and the fragment form below has no class 0x07
+  word either.
+- **Whole-value, not per-component.** `vec4(p.x < q.x ? r.x : t.x, …)` compiles to a
+  testmask, a copy, then the store: no component select instruction exists here.
+- **Fragment stage: a predicated store.** `gl_FragColor = a.x < b.x ? c : u` is a test
+  (0x09), the pack, and one class 0x0a word (`e0000500 5581000a`). The colour output
+  has no register a select could write.
 
-**Hardware probes for the parts that are probable or open** (small `o0` programs):
-1. The pair itself: write `r10` to 1.0 on lane 0 only and 0.0 elsewhere, put
-   sentinels in `pa0`, `r4` and the register the copy word names, run the two select
-   words alone and read `o0`: settles what each select does.
-2. Four distinct lane sentinels with l0-l3 and l28-31 varied: the true value's register
-   and bank, which the tool cannot vary here.
-3. `l6` and h9-h12 one at a time with a two-sided mask: the select's sense.
-4. The folded store with p0 written 1.0 and 0.0: the h14 predicate's sense.
+**Hardware probes (small `o0` programs) for the open parts**
+1. Words 1-4 of the listing by hand, with sentinels in `r4`, `pa0` and the second B
+   register: which value each select writes.
+2. The same with the compare's register 1.0 on lane 0 only and 0.0 elsewhere: per-lane or
+   whole value.
+3. Each bit of l6, l7 and l14-l18 one at a time with four lane sentinels: the copies'
+   banks.
+
+**`:?` conditions in the control-flow section (oracle).** The class 0x07 words after
+the testmasks there are these selects; no test (0x09) is emitted for a `?:`, and a
+predicate appears only in the fold above. The fragment form is a predicated store (a
+test, the pack, a class 0x0a word).
 
 ### 0x08: conversions and the colour pack (C 2026-12-14)
 

@@ -470,6 +470,109 @@ lower_tex_derefs(nir_shader *s, struct sgx_ctx *c)
                                        nir_metadata_control_flow, &t);
 }
 
+/*
+ * Wrap modes of a dependent read, done in the shader: smp reads past the texture's edge fault, so
+ * a computed or partial coordinate is brought into [0, 1) first. Clamp to edge: into
+ * [0.5 / size, 1 - 0.5 / size], the centres of the edge texels, where a linear tap and a nearest
+ * one both read the edge texel as GL clamps. Repeat: the fraction. Mirror: the folded position,
+ * 1 - |2 fract(c / 2) - 1|, held just under 1. The texture's own wrap words stay in force for the
+ * taps beside the edge of a repeat or mirror read. The modes and sizes come from the draw's
+ * texture words (T0 b3-5 wrap t, b6-8 wrap s: 0 repeat, 1 mirror, 2 clamp; T1 b0-11 height - 1
+ * and b12-23 width - 1; gallium/drivers/sgx/sgx_tex544.h). A coordinate that is the start of a
+ * varying, whole, is the PDS's, and its wrap is the sampler's.
+ */
+#define DEP_T0_WRAP_T_SHIFT    3u
+#define DEP_T0_WRAP_S_SHIFT    6u
+#define DEP_T0_WRAP_MASK       7u
+#define DEP_WRAP_VAL_REPEAT    0u
+#define DEP_WRAP_VAL_MIRROR    1u
+#define DEP_WRAP_VAL_CLAMP     2u
+#define DEP_T1_HEIGHT_MASK     0xfffu
+#define DEP_T1_WIDTH_SHIFT     12u
+#define DEP_T1_WIDTH_MASK      0xfffu
+#define DEP_COORD_TOP          (1.0f - 1.0f / 16384.0f)
+#define DEP_COORD_HALF         0.5f
+#define DEP_MIRROR_PERIOD      2.0f
+
+/* the coordinate's components are the leading ones of one varying read, in order */
+static bool
+coord_is_whole_varying(nir_def *coord)
+{
+   nir_scalar first = nir_scalar_resolved(coord, 0);
+
+   if (!nir_scalar_is_intrinsic(first))
+      return false;
+   if (nir_scalar_intrinsic_op(first) != nir_intrinsic_load_input &&
+       nir_scalar_intrinsic_op(first) != nir_intrinsic_load_interpolated_input)
+      return false;
+   for (unsigned k = 0; k < coord->num_components; k++) {
+      nir_scalar s = nir_scalar_resolved(coord, k);
+
+      if (s.def != first.def || s.comp != k)
+         return false;
+   }
+   return true;
+}
+
+static nir_def *
+dep_wrap_axis(nir_builder *b, nir_def *c, unsigned mode, unsigned size)
+{
+   switch (mode) {
+   case DEP_WRAP_VAL_REPEAT:
+      return nir_fsub(b, c, nir_ffloor(b, c));
+   case DEP_WRAP_VAL_MIRROR: {
+      nir_def *h = nir_fmul_imm(b, c, 1.0f / DEP_MIRROR_PERIOD);
+      nir_def *t = nir_fmul_imm(b, nir_fsub(b, h, nir_ffloor(b, h)), DEP_MIRROR_PERIOD);
+      nir_def *m = nir_fsub(b, nir_imm_float(b, 1.0f), nir_fabs(b, nir_fadd_imm(b, t, -1.0f)));
+
+      return nir_fmin(b, m, nir_imm_float(b, DEP_COORD_TOP));
+   }
+   default: {
+      float lo = DEP_COORD_HALF / (float)size;
+
+      return nir_fmin(b, nir_fmax(b, c, nir_imm_float(b, lo)), nir_imm_float(b, 1.0f - lo));
+   }
+   }
+}
+
+static bool
+lower_dep_wrap_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   const struct sgx_compile_options *o = data;
+
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+
+   if (ci < 0 || tex->op != nir_texop_tex || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+       tex->is_array || tex->is_shadow || tex->coord_components != 2 ||
+       tex->texture_index >= SGX_DEP_TEX_UNITS || !(o->dep_tex_mask >> tex->texture_index & 1) ||
+       coord_is_whole_varying(tex->src[ci].src.ssa))
+      return false;
+   const uint32_t *w = o->dep_tex_words[tex->texture_index];
+   unsigned width = ((w[1] >> DEP_T1_WIDTH_SHIFT) & DEP_T1_WIDTH_MASK) + 1,
+            height = (w[1] & DEP_T1_HEIGHT_MASK) + 1;
+   unsigned wrap_s = (w[0] >> DEP_T0_WRAP_S_SHIFT) & DEP_T0_WRAP_MASK,
+            wrap_t = (w[0] >> DEP_T0_WRAP_T_SHIFT) & DEP_T0_WRAP_MASK;
+
+   b->cursor = nir_before_instr(instr);
+   nir_def *c = tex->src[ci].src.ssa;
+
+   nir_src_rewrite(&tex->src[ci].src,
+                   nir_vec2(b, dep_wrap_axis(b, nir_channel(b, c, 0), wrap_s, width),
+                            dep_wrap_axis(b, nir_channel(b, c, 1), wrap_t, height)));
+   return true;
+}
+
+/* (the dependent reads of a draw whose texture words are known) */
+static bool
+lower_dep_wrap(nir_shader *s, const struct sgx_compile_options *o)
+{
+   return nir_shader_instructions_pass(s, lower_dep_wrap_instr, nir_metadata_control_flow,
+                                       (void *)o);
+}
+
 /* a texel of a tex_f32 unit: its first component, the rest (0, 0, 1),
  * an integer 1 for an integer sampler */
 static bool
@@ -3030,6 +3133,9 @@ sgx_lower_tex(nir_shader *s, const struct sgx_compile_options *opts)
       .lower_rect_offset = true,
       .lower_rect = true,
       .lower_1d = true,
+      /* (a projective read divides its coordinate first: a computed one, a dependent read on the
+       * SGX544) */
+      .lower_txp = opts && opts->usse2 ? ~0u : 0,
       .lower_offset_filter = all_offsets,
    };
    bool progress = false;
@@ -3523,6 +3629,8 @@ sgx_lower(struct sgx_ctx *c)
 
    NIR_PASS(_, s, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             type_size_vec4, 0);
+   if (c->opts->usse2 && c->opts->dep_tex_words && s->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, s, lower_dep_wrap, c->opts);
    if (c->opts->poly_offset)
       NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_poly_offset,
                nir_metadata_control_flow, (void *)&c->opts->poly_offset);

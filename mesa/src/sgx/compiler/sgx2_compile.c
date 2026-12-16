@@ -88,8 +88,18 @@
  * own words': test.fsub.<cond> p0 `a0038006 4888c691` (h12_15=12 chan=1)
  * and testmask.fsub.<cond>.dword `a0138002 78c086a2` (h12_15=8).
  */
-#define S2_TEST_H12_15_VAL_CORPUS 12
-#define S2_TEST_CHAN_VAL_CORPUS 1
+/*
+ * On hardware (a counted loop's probes): a test with h12_15 = 12 and chan = 1
+ * compares BOTH lanes of each source pair and combines them into p0, so
+ * lane 1 of a pair nothing wrote made p0 differ per instance (a branch taken
+ * in 692 of 4096). h12_15 = 8 with chan = 0 compares lane 0 alone: p0 was
+ * uniform, `(p0) br` taken 4096/4096. Every test that feeds a branch uses
+ * the one-lane form.
+ */
+#define S2_TEST_H12_15_VAL_LANE0 8
+#define S2_TEST_CHAN_VAL_LANE0 0
+#define S2_TEST_H12_15_VAL_TWO_LANES 12
+#define S2_TEST_CHAN_VAL_TWO_LANES 1
 #define S2_TESTMASK_H12_15_VAL_CORPUS 8
 
 /*
@@ -1623,8 +1633,8 @@ s2_test_p0(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref a,
    i->in.tcond = cond;
    i->in.pdst = 0;
    i->in.skipinv = true;
-   i->in.h12_15 = S2_TEST_H12_15_VAL_CORPUS;
-   i->in.chan = S2_TEST_CHAN_VAL_CORPUS;
+   i->in.h12_15 = S2_TEST_H12_15_VAL_LANE0;
+   i->in.chan = S2_TEST_CHAN_VAL_LANE0;
    i->src[1] = ra;
    i->src[2] = rb;
 }

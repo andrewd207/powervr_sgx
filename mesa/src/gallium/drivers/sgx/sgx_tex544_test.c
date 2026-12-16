@@ -378,6 +378,11 @@ test_refused(void)
          sgx544_tex_bgr_order(PIPE_FORMAT_ETC1_RGB8) && !sgx544_tex_bgr_order(PIPE_FORMAT_L8A8_UNORM) &&
          !sgx544_tex_bgr_order(PIPE_FORMAT_A8_UNORM) && !sgx544_tex_bgr_order(PIPE_FORMAT_R8G8B8A8_UNORM),
          "which formats return blue first");
+   CHECK(sgx544_tex_raw_is_colour(PIPE_FORMAT_B8G8R8A8_UNORM) && sgx544_tex_raw_is_colour(PIPE_FORMAT_L8_UNORM) &&
+         sgx544_tex_raw_is_colour(PIPE_FORMAT_L8A8_UNORM) && sgx544_tex_raw_is_colour(PIPE_FORMAT_A8_UNORM) &&
+         !sgx544_tex_raw_is_colour(PIPE_FORMAT_R8G8B8A8_UNORM) &&
+         !sgx544_tex_raw_is_colour(PIPE_FORMAT_R8G8B8X8_UNORM),
+         "which formats a plain read may pass through");
    CHECK(!sgx544_tex_format(PIPE_FORMAT_Z24_UNORM_S8_UINT, NULL), "depth is not a texture here");
 }
 

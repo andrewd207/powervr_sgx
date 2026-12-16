@@ -5794,8 +5794,10 @@ tex_key_of(const nir_shader *nir, uint32_t dep_lod, bool ints,
 
       if (sgx_screen(v->texture->screen)->core->usse == SGX_USSE2) {
          /* the SGX544: channel 0 of the unit's texel is blue for the colour formats
-          * (sgx544_tex_bgr_order), and the compiler reads channels by that */
-         if (!sgx544_tex_bgr_order(v->format))
+          * (sgx544_tex_bgr_order), and the compiler reads channels by that. The bit is set
+          * for luminance and alpha too, whose channels 0 and 2 are equal, so a plain read
+          * of them is still the one move; a unit in the other order is converted and packed */
+         if (!sgx544_tex_raw_is_colour(v->format))
             k->not_bgra |= 1u << unit;
       } else if ((!sgx_tex_bgra(v->format) && !bgr565_layered) || plane) {
          k->not_bgra |= 1u << unit;

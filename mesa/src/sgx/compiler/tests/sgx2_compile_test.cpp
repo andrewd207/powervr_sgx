@@ -686,6 +686,7 @@ TEST_F(sgx2_compile_test, texture_sample_is_colour_move)
    nir_variable *smp = var(nir_var_uniform,
       glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
 
+   extra_opts.tex_bgra = 1; /* a unit that returns blue first: its bytes are the colour's order */
    colour(tex_of(b, smp, nir_load_var(&b, uv)));
    ASSERT_TRUE(compile()) << out.log;
    EXPECT_EQ(text(), program("or o0, pa0, #0 [skipinv]\n"));
@@ -696,6 +697,43 @@ TEST_F(sgx2_compile_test, texture_sample_is_colour_move)
    EXPECT_EQ(out.iters[0].regs, 1u);
    EXPECT_EQ(out.iters[0].sampler, 0u);
    EXPECT_EQ(out.n_pa, 1u);
+}
+
+/* a plain read of a unit in the other order (tex_bgra clear) is not the colour as its bytes
+ * are: each channel is converted from F16 and the colour packed, so the red and blue land
+ * in the right bytes. The F16 route (two registers per sample) carries it */
+TEST_F(sgx2_compile_test, texture_plain_read_in_other_order_converts_and_packs)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 0;
+   colour(tex_of(b, smp, nir_load_var(&b, uv)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   ASSERT_EQ(out.n_iters, 1u);
+   EXPECT_EQ(out.iters[0].regs, 2u);
+   EXPECT_NE(t.find("pck r"), std::string::npos) << t;
+   EXPECT_NE(t.find("pck o0"), std::string::npos) << t; /* the colour's pack */
+   EXPECT_EQ(t.find("or o0, pa0"), std::string::npos) << t; /* not the raw move */
+}
+
+/* part of a texel as the colour (a single channel splat) converts too, in either order */
+TEST_F(sgx2_compile_test, texture_single_channel_as_colour_converts)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   nir_def *t0 = tex_of(b, smp, nir_load_var(&b, uv));
+   colour(nir_vec4(&b, nir_channel(&b, t0, 0), nir_channel(&b, t0, 0), nir_channel(&b, t0, 0),
+                   nir_imm_float(&b, 1.0)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_EQ(out.iters[0].regs, 2u);
+   EXPECT_NE(t.find("pck o0"), std::string::npos) << t;
 }
 
 /* a computed coordinate is a dependent read: refused, with the reason */

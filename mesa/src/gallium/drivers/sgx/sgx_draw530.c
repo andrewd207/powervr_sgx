@@ -7,7 +7,8 @@
  * Draws on a core whose frames are binned on the CPU (sgx_core.host_tiled):
  * the draw module runs the vertex shader, clips and culls, and its last stage
  * hands each triangle in window coordinates to the winsys (sgxws_ht_tri),
- * which bins it into the tiles' streams.  The fragment shader's colour is
+ * which bins it into the tiles' streams; a point or a line is one quad or two
+ * (ht_point, ht_line).  The fragment shader's colour is
  * a constant, a uniform, or a varying the triangle's vertices carry (Gouraud,
  * or the provoking vertex's when flat), or a 2D texture's sample at a
  * varying's x and y; or a compiled program's (ht_finish_fs), its varyings
@@ -47,7 +48,13 @@ struct ht_stage {
    uint32_t sa[128]; /* and its constants, from prog_hw.sa_base */
    unsigned n_sa;
    bool scissored;
+   bool visible; /* scissored with the ISP's visible bit (ht_scissor), else cut */
    float scissor[4]; /* x0, y0, x1, y1, in window coordinates */
+   /* a varying color's program, for a triangle whose color leaves [0, 1]:
+    * the core clamps a vertex's color before it interpolates */
+   const struct sgxws_ht_prog *wide;
+   int psize;  /* gl_PointSize's output, else -1 */
+   bool front; /* the front's ISP words are [1] (ht_quad) */
    int err;
 };
 
@@ -90,23 +97,66 @@ ht_emit(struct ht_stage *st, const struct ht_vtx *a, const struct ht_vtx *b,
                                  st->tcol >= 0 ? (const float(*)[4])rgba : NULL);
       return;
    }
-   for (int i = 0; i < 3; i++)
+   bool wide = false;
+
+   for (int i = 0; i < 3; i++) {
       memcpy(rgba[i], t[i]->v + 4, sizeof(rgba[i]));
+      for (int k = 0; k < 4; k++)
+         wide |= !(rgba[i][k] >= 0.0f && rgba[i][k] <= 1.0f);
+   }
+   if (wide && st->wide) {
+      const float *v[3] = {a->v + 4, b->v + 4, c->v + 4};
+
+      st->err = sgxws_ht_tri_prog(st->ctx->hw, xyz, v, st->wide, NULL, 0);
+      return;
+   }
    st->err = sgxws_ht_tri(st->ctx->hw, xyz, rgba);
 }
 
-/* The scissor (this core's ISP has none): the triangle clipped to it, a fan.
- * Its attributes are interpolated perspective-correct, as the core does, so
- * the pieces draw the pixels of the whole the scissor keeps */
+/* The scissor (this core's ISP has none). The tiles inside it take the
+ * triangle whole: a cut vertex snaps to the 1/16-pixel grid off the edge it
+ * cuts, and near 45 degrees that moves the line's steps far from the cut
+ * (#330). The tiles its edges cross take the triangle clipped to it, a fan,
+ * its attributes interpolated perspective-correct, as the core does */
 static void
 ht_clip(struct ht_stage *st, const struct ht_vtx in[3], unsigned n)
 {
    struct ht_vtx buf[2][8];
    unsigned cnt = 3;
+   /* the tiles the scissor touches (b) and those inside it (i), 16x16 */
+   int sx0 = (int)st->scissor[0], sy0 = (int)st->scissor[1];
+   int sx1 = (int)st->scissor[2], sy1 = (int)st->scissor[3];
+   int bx0 = sx0 / 16, by0 = sy0 / 16, bx1 = (sx1 - 1) / 16, by1 = (sy1 - 1) / 16;
+   int ix0 = (sx0 + 15) / 16, iy0 = (sy0 + 15) / 16, ix1 = sx1 / 16 - 1, iy1 = sy1 / 16 - 1;
+   bool inner = ix0 <= ix1 && iy0 <= iy1;
+   unsigned ring[4][4], n_ring = 0;
 
+   if (inner) {
+      const unsigned win[4] = {ix0, iy0, ix1, iy1};
+
+      sgxws_ht_tile_window(st->ctx->hw, win);
+      ht_emit(st, &in[0], &in[1], &in[2]);
+      if (iy0 > by0)
+         memcpy(ring[n_ring++], (unsigned[4]){bx0, by0, bx1, iy0 - 1}, sizeof(ring[0]));
+      if (iy1 < by1)
+         memcpy(ring[n_ring++], (unsigned[4]){bx0, iy1 + 1, bx1, by1}, sizeof(ring[0]));
+      if (ix0 > bx0)
+         memcpy(ring[n_ring++], (unsigned[4]){bx0, iy0, ix0 - 1, iy1}, sizeof(ring[0]));
+      if (ix1 < bx1)
+         memcpy(ring[n_ring++], (unsigned[4]){ix1 + 1, iy0, bx1, iy1}, sizeof(ring[0]));
+   } else {
+      memcpy(ring[n_ring++], (unsigned[4]){bx0, by0, bx1, by1}, sizeof(ring[0]));
+   }
+
+   /* cut the triangle the core draws, its corners on the 1/16 grid, so a cut
+    * along an edge whose run and rise fit the grid stays on that edge */
    memcpy(buf[0], in, 3 * sizeof(*in));
+   for (unsigned i = 0; i < 3; i++) {
+      buf[0][i].v[0] = roundf(buf[0][i].v[0] * 16.0f) / 16.0f;
+      buf[0][i].v[1] = roundf(buf[0][i].v[1] * 16.0f) / 16.0f;
+   }
    /* x >= x0, y >= y0, x <= x1, y <= y1 */
-   for (unsigned p = 0; p < 4; p++) {
+   for (unsigned p = 0; p < 4 && cnt >= 3; p++) {
       const struct ht_vtx *src = buf[p & 1];
       struct ht_vtx *dst = buf[~p & 1];
       unsigned axis = p & 1, out = 0;
@@ -129,11 +179,104 @@ ht_clip(struct ht_stage *st, const struct ht_vtx in[3], unsigned n)
             out++;
          }
       }
-      if ((cnt = out) < 3)
-         return;
+      cnt = out;
    }
-   for (unsigned i = 1; i + 1 < cnt; i++)
-      ht_emit(st, &buf[0][0], &buf[0][i], &buf[0][i + 1]);
+   for (unsigned w = 0; cnt >= 3 && w < n_ring; w++) {
+      sgxws_ht_tile_window(st->ctx->hw, ring[w]);
+      for (unsigned i = 1; i + 1 < cnt; i++)
+         ht_emit(st, &buf[0][0], &buf[0][i], &buf[0][i + 1]);
+   }
+   sgxws_ht_tile_window(st->ctx->hw, NULL);
+}
+
+/* a vertex's position and attributes (a color, the provoking vertex pv's
+ * when flat), the attributes' count */
+static unsigned
+ht_load(const struct ht_stage *st, const struct vertex_header *vh,
+        const struct vertex_header *pv, struct ht_vtx *v)
+{
+   memcpy(v->v, vh->data[st->pos], 4 * sizeof(float));
+   if (st->prog) {
+      static const float zero[4];
+
+      for (unsigned s = 0; s < st->prog_hw.n_sets / 2; s++)
+         memcpy(v->v + 4 + 4 * s, st->set_out[s] >= 0 ? vh->data[st->set_out[s]] : zero,
+                4 * sizeof(float));
+      return 2 * st->prog_hw.n_sets;
+   }
+   if (st->textured) {
+      memcpy(v->v + 4, vh->data[st->col], 2 * sizeof(float));
+      if (st->tcol >= 0)
+         memcpy(v->v + 6, vh->data[st->tcol], 4 * sizeof(float));
+      return 6;
+   }
+   memcpy(v->v + 4, st->col < 0 ? st->rgba : (pv ? pv : vh)->data[st->col],
+          4 * sizeof(float));
+   return 4;
+}
+
+/* The scissor with the visible bit: the draw's triangles go only to the
+ * tiles it touches, which have the bit reset, then set over the scissor, so
+ * each triangle is drawn whole, its pixels outside left out (#330: a cut
+ * vertex snaps to the 1/16 grid, off its edge).  After the draw, set again
+ * over those tiles.  begin: before the draw */
+static void
+ht_scissor(struct ht_stage *st, bool begin)
+{
+   struct sgxws_ctx *hw = st->ctx->hw;
+   const struct pipe_framebuffer_state *fb = &st->ctx->framebuffer;
+   const unsigned sx0 = st->scissor[0], sy0 = st->scissor[1];
+   const unsigned sx1 = st->scissor[2], sy1 = st->scissor[3];
+   const unsigned win[4] = {sx0 / 16, sy0 / 16, (sx1 - 1) / 16, (sy1 - 1) / 16};
+   const unsigned tiles[4] = {win[0] * 16, win[1] * 16, MIN2((win[2] + 1) * 16, fb->width),
+                              MIN2((win[3] + 1) * 16, fb->height)};
+   const unsigned rect[4] = {sx0, sy0, sx1, sy1};
+   int e;
+
+   if (begin) {
+      sgxws_ht_tile_window(hw, win);
+      e = sgxws_ht_visible(hw, tiles, false);
+      if (!e)
+         e = sgxws_ht_visible(hw, rect, true);
+   } else {
+      e = sgxws_ht_visible(hw, tiles, true);
+      sgxws_ht_tile_window(hw, NULL);
+   }
+   if (e && !st->err)
+      st->err = e;
+}
+
+/* Whether a draw may write depth or stencil.  The visible bit keeps a hidden
+ * pixel's color but not its depth and stencil (STATE.md "Scissor and
+ * partial viewports"), so such a draw is cut to the scissor instead.  In
+ * doubt (no state), it may. */
+static bool
+ht_writes_zs(const struct sgx_context *ctx)
+{
+   const struct pipe_depth_stencil_alpha_state *z = ctx->dsa ? &ctx->dsa->base : NULL;
+
+   return !z || z->depth_writemask || z->stencil[0].enabled || z->stencil[1].enabled;
+}
+
+/* a triangle, cut to the scissor if it crosses it (no visible bit) */
+static void
+ht_put(struct ht_stage *st, const struct ht_vtx *a, const struct ht_vtx *b,
+       const struct ht_vtx *c, unsigned n)
+{
+   const struct ht_vtx *t[3] = {a, b, c};
+
+   for (int i = 0; st->scissored && !st->visible && i < 3; i++) {
+      const float *p = t[i]->v;
+
+      if (p[0] < st->scissor[0] || p[1] < st->scissor[1] || p[0] > st->scissor[2] ||
+          p[1] > st->scissor[3]) {
+         struct ht_vtx in[3] = {*a, *b, *c};
+
+         ht_clip(st, in, n);
+         return;
+      }
+   }
+   ht_emit(st, a, b, c);
 }
 
 static void
@@ -142,55 +285,129 @@ ht_tri(struct draw_stage *s, struct prim_header *h)
    struct ht_stage *st = ht_stage(s);
    struct ht_vtx v[3] = {0};
    unsigned n = 0;
-   bool inside = true;
 
    /* (a texture's coordinates not written: undefined; not drawn) */
    if (st->textured && st->col < 0)
       return;
-   for (int i = 0; i < 3; i++) {
-      const float *p = h->v[i]->data[st->pos];
-
-      memcpy(v[i].v, p, 4 * sizeof(float));
-      if (st->prog) {
-         static const float zero[4];
-
-         n = 2 * st->prog_hw.n_sets;
-         for (unsigned s = 0; s < st->prog_hw.n_sets / 2; s++)
-            memcpy(v[i].v + 4 + 4 * s,
-                   st->set_out[s] >= 0 ? h->v[i]->data[st->set_out[s]] : zero,
-                   4 * sizeof(float));
-      } else if (st->textured) {
-         n = 6;
-         memcpy(v[i].v + 4, h->v[i]->data[st->col], 2 * sizeof(float));
-         if (st->tcol >= 0)
-            memcpy(v[i].v + 6, h->v[i]->data[st->tcol], 4 * sizeof(float));
-      } else {
-         const float *c = st->col < 0    ? st->rgba
-                          : st->flat < 0 ? h->v[i]->data[st->col]
-                                         : h->v[st->flat]->data[st->col];
-
-         n = 4;
-         memcpy(v[i].v + 4, c, 4 * sizeof(float));
-      }
-      if (st->scissored)
-         inside &= p[0] >= st->scissor[0] && p[1] >= st->scissor[1] &&
-                   p[0] <= st->scissor[2] && p[1] <= st->scissor[3];
-   }
-   if (inside)
-      ht_emit(st, &v[0], &v[1], &v[2]);
-   else
-      ht_clip(st, v, n);
+   for (int i = 0; i < 3; i++)
+      n = ht_load(st, h->v[i], st->flat < 0 ? NULL : h->v[st->flat], &v[i]);
+   ht_put(st, &v[0], &v[1], &v[2], n);
 }
 
+/* A point or a line is a quad, q its corners in order around, front facing:
+ * its triangles take the front's ISP words (sgxws_ht_state takes [0] for a
+ * positive area, y down; gallium's front is [1] when two-sided with
+ * front_ccw, sgx_draw.c) */
 static void
-ht_not_yet(struct draw_stage *s, struct prim_header *h)
+ht_quad(struct ht_stage *st, const struct ht_vtx q[4], unsigned n)
 {
-   struct sgx_context *ctx = ht_stage(s)->ctx;
+   float area = (q[1].v[0] - q[0].v[0]) * (q[2].v[1] - q[0].v[1]) -
+                (q[2].v[0] - q[0].v[0]) * (q[1].v[1] - q[0].v[1]);
 
-   if (!ctx->warned_prim) {
-      fprintf(stderr, "sgx: points and lines aren't drawn on this core yet\n");
-      ctx->warned_prim = true;
+   if ((area <= 0.0f) == st->front) {
+      ht_put(st, &q[0], &q[1], &q[2], n);
+      ht_put(st, &q[0], &q[2], &q[3], n);
+   } else {
+      ht_put(st, &q[0], &q[2], &q[1], n);
+      ht_put(st, &q[0], &q[3], &q[2], n);
    }
+}
+
+/* a point: a square its size wide (gl_PointSize, clamped, or the
+ * rasterizer's), nudged as the draw module's wide points are */
+static void
+ht_point(struct draw_stage *s, struct prim_header *h)
+{
+   static const float dx[4] = {-1, 1, 1, -1}, dy[4] = {-1, -1, 1, 1};
+   struct ht_stage *st = ht_stage(s);
+   const struct pipe_rasterizer_state *rs = s->draw->rasterizer;
+   struct ht_vtx q[4] = {0};
+   float r, b = rs->half_pixel_center ? 0.125f : 0.0f;
+   unsigned n;
+
+   if (st->textured && st->col < 0)
+      return;
+   n = ht_load(st, h->v[0], NULL, &q[0]);
+   /* (clamped to the size range: no fixed-function clamp on this path) */
+   r = 0.5f * CLAMP(st->psize >= 0 ? h->v[0]->data[st->psize][0] : rs->point_size, 1.0f,
+                    st->ctx->base.screen->caps.max_point_size);
+   for (int i = 3; i >= 0; i--) {
+      q[i] = q[0];
+      q[i].v[0] += dx[i] * r + b;
+      q[i].v[1] += dy[i] * r - b;
+   }
+   ht_quad(st, q, n);
+}
+
+/* o: the line a to b's vertex g along it (0 at a, 1 at b) in window
+ * coordinates, z and 1/w, its attributes perspective-correct; its x and y a's */
+static void
+ht_along(const struct ht_vtx *a, const struct ht_vtx *b, float g, unsigned n,
+         struct ht_vtx *o)
+{
+   float ra = a->v[3], rb = b->v[3], r = ra + g * (rb - ra);
+
+   *o = *a;
+   o->v[2] = a->v[2] + g * (b->v[2] - a->v[2]);
+   o->v[3] = r;
+   for (unsigned k = 4; k < 4 + n; k++)
+      o->v[k] = (ra * a->v[k] + g * (rb * b->v[k] - ra * a->v[k])) / r;
+}
+
+/* a band from a to b, r either side of it across axis w and nudged by bias
+ * there, as the draw module draws a wide line; its ends' attributes a's and
+ * b's */
+static void
+ht_band(struct ht_stage *st, const struct ht_vtx *a, const struct ht_vtx *b, unsigned w,
+        float r, float bias, unsigned n)
+{
+   struct ht_vtx q[4] = {*a, *b, *b, *a};
+
+   for (int i = 0; i < 4; i++)
+      q[i].v[w] += (i < 2 ? -r : r) + bias;
+   ht_quad(st, q, n);
+}
+
+/* a line: a band its width wide across its major axis, moved half a pixel
+ * back along that axis so its first pixel is drawn and its last isn't. The
+ * moved end takes the line's z and attributes there, so each pixel takes its
+ * own; the half pixel before the start keeps the start's, not extrapolated
+ * past it (a color at a vertex clamps to [0, 1]) */
+static void
+ht_line(struct draw_stage *s, struct prim_header *h)
+{
+   struct ht_stage *st = ht_stage(s);
+   const struct pipe_rasterizer_state *rs = s->draw->rasterizer;
+   const struct vertex_header *pv = st->flat < 0 ? NULL : h->v[st->flat ? 1 : 0];
+   struct ht_vtx e[2] = {0};
+   float r = 0.5f * rs->line_width, b = rs->half_pixel_center ? 0.125f : 0.0f;
+   unsigned n;
+
+   if (st->textured && st->col < 0)
+      return;
+   n = ht_load(st, h->v[0], pv, &e[0]);
+   ht_load(st, h->v[1], pv, &e[1]);
+
+   /* w: the axis it's widened along, l: the one it runs along */
+   bool xmajor = fabsf(e[1].v[0] - e[0].v[0]) > fabsf(e[1].v[1] - e[0].v[1]);
+   unsigned w = xmajor ? 1 : 0, l = !w;
+   float shift = !rs->half_pixel_center ? 0.0f : e[0].v[l] < e[1].v[l] ? -0.5f : 0.5f;
+   float d = e[1].v[l] - e[0].v[l], bias = xmajor ? -b : b;
+
+   if (shift != 0.0f && fabsf(d) >= 1.0f) {
+      struct ht_vtx end, pre = e[0];
+
+      ht_along(&e[0], &e[1], 1.0f + shift / d, n, &end);
+      memcpy(end.v, e[1].v, 2 * sizeof(float));
+      end.v[l] += shift;
+      pre.v[l] += shift;
+      ht_band(st, &e[0], &end, w, r, bias, n);
+      ht_band(st, &pre, &e[0], w, r, bias, n);
+      return;
+   }
+   e[0].v[l] += shift;
+   e[1].v[l] += shift;
+   ht_band(st, &e[0], &e[1], w, r, bias, n);
 }
 
 static void
@@ -224,8 +441,8 @@ ht_draw(struct sgx_context *ctx)
    }
    st->base.draw = ctx->ht_draw;
    st->base.name = "sgx_ht";
-   st->base.point = ht_not_yet;
-   st->base.line = ht_not_yet;
+   st->base.point = ht_point;
+   st->base.line = ht_line;
    st->base.tri = ht_tri;
    st->base.flush = ht_flush;
    st->base.reset_stipple_counter = ht_reset_stipple;
@@ -446,16 +663,22 @@ sgx_draw530_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
       return;
    st = ctx->ht_stage;
    st->col = st->flat = -1;
-   /* the scissor: each triangle is clipped to it (ht_clip) */
+   st->wide = NULL;
+   /* the scissor, when it leaves out part of the target: the visible bit
+    * (ht_scissor), or a cut (ht_put) for a draw that may write depth or
+    * stencil */
    st->scissored = ctx->rasterizer->base.scissor;
    if (st->scissored) {
       const struct pipe_scissor_state *sc = &ctx->scissor;
 
       if (sc->minx >= sc->maxx || sc->miny >= sc->maxy)
          return;
+      st->scissored = sc->minx > 0 || sc->miny > 0 || sc->maxx < ctx->framebuffer.width ||
+                      sc->maxy < ctx->framebuffer.height;
       st->scissor[0] = sc->minx, st->scissor[1] = sc->miny;
       st->scissor[2] = sc->maxx, st->scissor[3] = sc->maxy;
    }
+   st->visible = st->scissored && !ht_writes_zs(ctx);
 
    /* the ISP words (STATE.md "ISPA", "ISPB"): the depth compare and write,
     * the colour mask; a blend's pass is translucent (o0 starts as the
@@ -558,6 +781,16 @@ sgx_draw530_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
             return;
          }
       }
+      /* a discard runs as two phases, the color out the second
+       * (sgxws_ht_upload_fs): no blended or masked variant of it yet */
+      if (st->prog_hw.doutu1 && epilogue && hs.color_mask) {
+         if (!ctx->warned_shader) {
+            fprintf(stderr, "sgx: a discard with a blend or color mask isn't drawn on this "
+                            "core yet\n");
+            ctx->warned_shader = true;
+         }
+         return;
+      }
       if (epilogue && hs.color_mask &&
           !(st->prog_hw.code = sgx_fs_program(ctx, fs, &epi, false)))
          return;
@@ -586,6 +819,26 @@ sgx_draw530_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
          st->prog_hw.sa_base = SGXWS_BLEND_CONST_SA;
          st->prog_hw.psize = psize;
       }
+   }
+   /* a discard: punch-through objects (ISPA pass type 4), and the visibility
+    * test's words in sa3, sa4 ahead of the program's constants, as on the
+    * SGX545 (sgx_draw.c; STATE.md "SGX530 discard"): sa3 = 0xe000 | the
+    * depth compare (7 with the test off) | 8 without depth writes, sa4 =
+    * 0xee00 */
+   if (kind == SGX_SHADER_COMPILED && st->prog_hw.doutu1) {
+      const unsigned skip = SGXWS_HT_SA_BASE - 3;
+
+      if (st->n_sa + skip > ARRAY_SIZE(st->sa))
+         return;
+      memmove(st->sa + skip, st->sa, st->n_sa * 4);
+      memset(st->sa, 0, skip * 4);
+      st->sa[0] = 0xe000 | (hs.depth_func ? (hs.depth_func - SGXWS_NEVER) & 7 : 7) |
+                  (hs.depth_write ? 0 : 8);
+      st->sa[1] = 0xee00;
+      st->n_sa += skip;
+      st->prog_hw.sa_base = 3;
+      for (unsigned f = 0; f < 2; f++)
+         isp[f].a = (isp[f].a & ~(7u << 25)) | 4u << 25;
    }
    draw_set_viewport_states(draw, 0, 1, &ctx->viewport);
    draw_set_rasterizer_state(draw, &ctx->rasterizer->base, ctx->rasterizer);
@@ -619,6 +872,10 @@ sgx_draw530_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
    simple_mtx_lock(&screen->lock);
    if (sgx_draw_begin_frame(ctx)) {
       st->pos = draw_current_shader_position_output(draw);
+      st->psize = ctx->rasterizer->base.point_size_per_vertex
+                     ? draw_find_shader_output(draw, TGSI_SEMANTIC_PSIZE, 0)
+                     : -1;
+      st->front = hs.stencil && hs.two_sided && ctx->rasterizer->base.front_ccw;
       st->err = 0;
       st->textured = kind == SGX_SHADER_FS_TEXTURE;
       st->prog = kind == SGX_SHADER_COMPILED ? fs : NULL;
@@ -649,9 +906,20 @@ sgx_draw530_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
 
             memcpy(st->rgba, black, sizeof(black));
          }
+         /* its compiled program reads the same four floats a vertex as one
+          * set (a flat color isn't interpolated: nothing to clamp) */
+         if (kind == SGX_SHADER_FS_VARYING && st->col >= 0 && st->flat < 0 &&
+             fs->ht_compiled && fs->ht_prog.n_sets == 2 && !fs->ht_prog.n_tex &&
+             !fs->ht_n_sa && fs->ht_slot[0] != 0xff &&
+             VARYING_SLOT_VAR0 + fs->ht_slot[0] == fs->varying_loc)
+            st->wide = &fs->ht_prog;
       }
+      if (st->visible)
+         ht_scissor(st, true);
       draw_vbo(draw, info, drawid_offset, NULL, draws, num_draws, 0);
       draw_flush(draw);
+      if (st->visible)
+         ht_scissor(st, false);
       if (st->err)
          fprintf(stderr, "sgx: a draw's triangles weren't recorded: %d\n", st->err);
    }

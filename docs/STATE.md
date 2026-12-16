@@ -355,6 +355,35 @@ ISP words, 2 (`0x44a8ffff`) for A and B and 3 (`0x44e8ffff`) with C. Left at 2, 
 with ISPC stalled the 3D. There is no two-sided bit: each triangle carries its own face's words
 (log 2026-12-07-0800).
 
+#### SGX530 discard (punch-through)
+
+Provenance: the words are from a capture of the stock stack drawing one discarding triangle on
+the OMAP3630 test board (2026-12-14; its object words, PDS words and DMA'd secondary
+attributes, no USSE program read) [capture]. What the DOUTU word 1 fields mean, and the
+program's form, come from img-sgx, a cleared SGX535 source [L: img-sgx]. Whether our
+encodings run is tagged where it is tested.
+
+- **The object:** ISPA pass type 4 (`0x09d00200` with the depth test off, `0x08400200` with
+  LESS and depth writes) [capture].
+- **The pixel PDS program:** `DOUTU`, one `DOUTI` per input, then a `DOUTI` for the depth
+  plane, then `HALT` [capture]. The depth plane's DOUTI word is `0x0f80e00f`: no sample, USE
+  issue 14, three components, perspective on, the last iteration. It is the SGX545's DOUTI
+  source 0x22 [capture]. The second word of a non-sampling DOUTI isn't used (the stock program
+  leaves stale memory there) [capture].
+- **DOUTU word 1** is `0x0100002d` for this program and 0 for the stock's plain ones [capture].
+  b24-25 are the punch-through mode (0 off, 1 phase one, 2 phase two). b0 says phase 1's entry
+  is valid, and b1-11 hold that entry as word 0's b8-18, so phase 1 starts on 16 bytes in
+  word 0's code bank [L: img-sgx; capture: the entry is 0x20 bytes after phase 0's].
+- **The secondary attributes:** sa3 = `0xe000` | the depth compare (7 with the test off) |
+  8 without depth writes (`0xe00f` off, `0xe001` LESS + write), sa4 = `0xee00`. These are the
+  SGX545's words for its discard feedback [capture].
+- **The program:** there is no phase instruction; the PDS starts phase 1. Phase 0 starts with
+  the pcoeff that hands over the depth plane, which must not be in pa0, and ends with the
+  visibility test (atst8) on sa3 and sa4 [L: img-sgx].
+- **The object word** is `0x12078005` at pixel size 5. Program objects without a discard have
+  b25-29 = 16 (`0x20078003`). Whether b28 is a punch-through flag or this is a smaller task
+  count is open [capture].
+
 ### ISPB
 
 | bits | field | tag |
@@ -732,6 +761,23 @@ program runs):
 - Pixel centers inside the strip get the bit: moving its left edge from
   x 100 to 150 moved the scissor's edge [hardware: q2].
 - The set object only reaches its region clip's tiles [hardware: q3].
+- Host-tiled SGX530: a host-built triangle pair with ISPA `07f00300` (pass
+  type 3, ISPB follows, no depth or color write), ISPB 0 and ISPC b25 set
+  or clear sets or resets the bit in the tiles it is binned to. Draws
+  binned after it keep their **color** to the bit [hardware: the #330
+  gate].
+- With those words the bit does **not** keep a hidden pixel's depth and
+  stencil: a scissored draw's stencil ops and depth writes still reached
+  the pixels outside the scissor in its edge tiles, and later tests there
+  went wrong (`fragment_ops.random.61`, `.82`,
+  `interaction.basic_shader.41`) [hardware, 2026-12-14]. The driver cuts
+  such draws to the scissor instead.
+- The stock words (ISPA `07e00100`, ISPC, no ISPB, depth write on) don't
+  keep hidden pixels' depth or stencil either. One scissored stencil
+  replace draw, with its scissor (6,6)-(41,41) on a 64x64 target, set the
+  stencil on all 1079 pixels outside the scissor in the scissor's tiles
+  (48x48 minus 35x35). Its color stayed inside the scissor [hardware,
+  2026-12-14, #362].
 - **Region clip words:** `0x80000000 | x0/32 << 16 | (x1-1)/32`,
   `y0/16 << 16 | (y1-1)/16`, for a rectangle `[x0,x1) × [y0,y1)` in target
   pixels. `glScissor(37, 23, 101, 57)` on 720×480 = x 37..138, y 400..457 =

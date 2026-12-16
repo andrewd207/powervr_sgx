@@ -400,6 +400,26 @@ sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler
                                base, t);
 }
 
+bool
+sgx544_tex_target_words(enum pipe_format format, unsigned w, unsigned h, uint32_t va,
+                        unsigned pitch, uint32_t t[SGX544_TEX_WORDS])
+{
+   const struct sgx544_tex_state s = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .mip_filter = PIPE_TEX_MIPFILTER_NONE,
+   };
+   struct sgx544_tex_fmt f;
+
+   if (!sgx544_tex_format(format, &f) || f.etc1 || !sgx544_tex_words_raw(&f, w, h, &s, va, t))
+      return false;
+   sgx544_tex_set_layout(t,
+                         pitch == align(w, SGX544_LINEAR_PITCH_ROUND_TEXELS) ? SGX544_T1_LAYOUT_VAL_LINEAR
+                                                                             : SGX544_T1_LAYOUT_VAL_STRIDED,
+                         pitch);
+   return true;
+}
+
 void
 sgx544_tex_set_layout(uint32_t t[SGX544_TEX_WORDS], unsigned layout, unsigned pitch)
 {

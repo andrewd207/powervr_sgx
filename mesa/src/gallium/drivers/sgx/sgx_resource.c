@@ -25,6 +25,7 @@
 #include "sgx_resource.h"
 #include "sgx_scanout.h"
 #include "sgx_screen.h"
+#include "sgx_tex544.h"
 #include "sgx_texture.h"
 
 /* What a window or pbuffer is, and the colour buffers in a format that isn't
@@ -737,6 +738,17 @@ sgx_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *prsc)
    FREE(res);
 }
 
+/* SGX544: the words the render's background load samples the target with, when it is one the
+ * load reads (rows, not twiddled); else none, and a render that doesn't clear starts from 0 */
+static void
+target_load544(const struct sgx_screen *screen, const struct sgx_resource *res, unsigned w,
+               unsigned h, struct sgxws_target *t)
+{
+   if (screen->core->usse != SGX_USSE2 || !t->t1_layout ||
+       !sgx544_tex_target_words(res->base.format, w, h, t->va, t->stride, t->tex544))
+      memset(t->tex544, 0, sizeof(t->tex544));
+}
+
 bool
 sgx_resource_target(struct sgx_screen *screen, struct sgx_resource *res,
                     unsigned level, unsigned layer, struct sgxws_target *t)
@@ -847,6 +859,7 @@ sgx_resource_target(struct sgx_screen *screen, struct sgx_resource *res,
       spares_stale(res); /* the render isn't in the spares */
       if (!level)
          res->level0_gen++;
+      target_load544(screen, res, w, h, t);
       return true;
    }
    if (!res->bo.va || !res->pitch || level || layer ||
@@ -855,6 +868,7 @@ sgx_resource_target(struct sgx_screen *screen, struct sgx_resource *res,
    t->va = res->bo.va;
    t->stride = res->pitch;
    t->t1_layout = 6;
+   target_load544(screen, res, res->base.width0, res->base.height0, t);
    return true;
 }
 

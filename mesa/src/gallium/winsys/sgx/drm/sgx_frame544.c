@@ -470,6 +470,29 @@ sgx544_clear_program(uint32_t argb, uint32_t out[SGX544_CLEAR_PROGRAM_WORDS])
    return n;
 }
 
+unsigned
+sgx544_load_program(unsigned w, unsigned h, uint32_t out[SGX544_LOAD_PROGRAM_WORDS])
+{
+   const uint32_t r[SGX544_LOAD_TEMPS] = {f32_bits(1.0f / w), f32_bits(1.0f / h), 0, 0};
+   unsigned n = 0;
+
+   if (!w || !h || !usse2(out + n, USSE2_TASK_START))
+      return 0;
+   n += 2;
+   for (unsigned i = 0; i < SGX544_LOAD_TEMPS; i++, n += 2)
+      if (!usse2(out + n, "limm r%u, #%u [skipinv]", i, r[i]))
+         return 0;
+   if (!usse2(out + n, "fma pa0, pa0, r0, r2") || !usse2(out + n + 2, "nop [nosched]") ||
+       !usse2(out + n + 4, "smp.2d pa0, pa0, sa0") || !usse2(out + n + 6, "wdf") ||
+       !usse2(out + n + 8, "or o0, pa0, #0 [skipinv]") || !usse2(out + n + 10, "nop [end]"))
+      return 0;
+   n += 12;
+   for (unsigned i = 0; i < SGX544_CLEAR_PROGRAM_TAIL_NOPS; i++, n += 2)
+      if (!usse2(out + n, "nop"))
+         return 0;
+   return n;
+}
+
 /* fa440700, limm r0..r<n-1> [skipinv], then the emit's two words */
 static unsigned
 emit_task(const uint32_t *r, unsigned nr, uint32_t lo, uint32_t hi, uint32_t *out)
@@ -1097,15 +1120,37 @@ sgx544_frame_3d(struct sgx544_frame *f)
    if (!sgx544_tiling(f->width, f->height, t))
       return -E2BIG;
    /* the background: the secondary runs fa440700; nop [end], the primary
-    * the clear's pixel task, which uses no temporaries */
-   if (!sgx544_nop_task(f->nop) || !sgx544_clear_program(f->clear_argb, f->pixel) ||
+    * the clear's pixel task, which uses no temporaries, or the load's */
+   if (!sgx544_nop_task(f->nop) ||
+       !(f->load ? sgx544_load_program(f->width, f->height, f->pixel)
+                 : sgx544_clear_program(f->clear_argb, f->pixel)) ||
        !sgx544_eot_task(f->va.target, f->width, f->height, f->width, f->eot) ||
        !sgx544_eor_task(f->eor))
       return -EINVAL;
-   sgx544_secondary(sgx544_doutu_w0(&f->code, f->va.use_nop, 0), f->secondary);
-   sgx544_primary_untextured(sgx544_doutu_w0(&f->code, f->va.use_pixel, 0), f->primary);
-   if (!sgx544_pctl(0, &pctl))
-      return -E2BIG;
+   static_assert(SGX544_PRIMARY_ITERATED_WORDS >= SGX544_PRIMARY_WORDS,
+                 "the frame's primary holds either program");
+   static_assert(SGX544_PRIMARY_CODE_WORD + 3u <= SGX544_PRIMARY_WORDS,
+                 "the load's primary (DOUTU, one DOUTI, HALT) is in the words written");
+   if (f->load) {
+      /* the position into pa0-pa1, the target's words into sa0-sa3 */
+      const struct sgx544_iter pos = {SGX544_LOAD_POS_SET, SGX544_LOAD_POS_COMPS};
+
+      f->n_secondary = sgx544_pixel_secondary(f->load_tex, SGX544_LOAD_SA_BASE,
+                                              SGX544_TEX_WORDS_PER_SAMPLE,
+                                              sgx544_doutu_w0(&f->code, f->va.use_nop, 0),
+                                              f->secondary);
+      if (!f->n_secondary ||
+          !sgx544_primary_iterated(sgx544_doutu_w0(&f->code, f->va.use_pixel, SGX544_LOAD_TEMPS),
+                                   &pos, 1, f->primary) ||
+          !sgx544_pctl_iterated(SGX544_LOAD_TEMPS, pos.comps, 1, &pctl))
+         return -E2BIG;
+      pctl |= SGX544_PCTL_SECONDARY_FLAG;
+   } else {
+      f->n_secondary = sgx544_secondary(sgx544_doutu_w0(&f->code, f->va.use_nop, 0), f->secondary);
+      sgx544_primary_untextured(sgx544_doutu_w0(&f->code, f->va.use_pixel, 0), f->primary);
+      if (!sgx544_pctl(0, &pctl))
+         return -E2BIG;
+   }
    sgx544_bg_block(f->va.pds_secondary, pctl, f->va.pds_primary, f->width, f->height, f->bg);
    sgx544_pixel_event(sgx544_doutu_w0(&f->code, f->va.use_eot, SGX544_EOT_TEMPS),
                       sgx544_doutu_w0(&f->code, f->va.use_eor, SGX544_EOR_REGS),

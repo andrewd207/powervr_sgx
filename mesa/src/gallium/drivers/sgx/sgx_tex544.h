@@ -207,6 +207,13 @@ bool sgx544_tex_words_raw(const struct sgx544_tex_fmt *f, unsigned w, unsigned h
 bool sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
                       uint32_t base, uint32_t t[SGX544_TEX_WORDS]);
 
+/* The words a render's background load samples its own target with (sgx_frame544.h
+ * sgx544_load_program): the w x h image of format at va, rows pitch texels apart, nearest and
+ * clamped, read where it lies in layout 3 (pitch the width rounded up to 8) or 6 (any other
+ * pitch). False for a format the SGX544 doesn't sample. */
+bool sgx544_tex_target_words(enum pipe_format format, unsigned w, unsigned h, uint32_t va,
+                             unsigned pitch, uint32_t t[SGX544_TEX_WORDS]);
+
 /* the words of a level of a render target's linear memory, from sgx544_tex_words' (filtering as the sampler says, not yet checked on a linear layout): layout, and for the strided one the pitch (in texels) */
 void sgx544_tex_set_layout(uint32_t t[SGX544_TEX_WORDS], unsigned layout, unsigned pitch);
 

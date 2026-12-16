@@ -769,24 +769,31 @@ tex_wrap(GLenum m, int i, int n)
 }
 
 /*
- * The linear filter's bilinear weights on an NPOT texture (hardware, fitted to the tablet's
- * 17 x 13 pixels, clamp and mirror, whole 64 x 64 images: 0 channels off by more than 1).
- * With the texel position fx = u * size - 0.5 and its fraction f, the weight of the higher tap:
- *  - u in [0, 1): f floored to 1/32 steps;
- *  - u below 0 (mirror): the weight is floored in the mirrored position, 1 - floor32(1 - f);
- *  - u of 1 and above (mirror): f as it is; the fit cannot tell it from a floor to 1/64, as
- *    the test's positions are all multiples of 1/64.
- * A texture whose sides are both powers of two takes the exact weights (the 16 x 16 case is exact:
- * its weights are all multiples of 1/4, so it doesn't tell either way).
- * The models "alt" compares: the exact weights (0); this hardware model (1); weights floored to
- * 1/16 (2), 1/32 (3) and 1/64 (4) everywhere.
+ * The linear filter on an NPOT texture, as the tablet does it: fitted to 14 whole 64 x 64 images of
+ * the 17 x 13 texture (clamp, repeat and mirror, five coordinate ranges), every channel of every
+ * pixel exact. Not a float computation:
+ *  - the texel position t = u * size, less a hair (TEX_HW_SCALE_BIAS, relative: it settles the ties
+ *    the test's positions sit on), is truncated to a fixed point of TEX_HW_FRAC_BITS bits;
+ *  - mirror folds that fixed point: in the odd periods of 2 * size texels it is the period's top
+ *    less one less the position in it (a bitwise not), so a position of u < 0 reflects as
+ *    -1 - X; repeat takes it modulo the period; clamp leaves it;
+ *  - less half a texel, its integer part picks the taps (wrapped for repeat, clamped otherwise)
+ *    and its top TEX_HW_WEIGHT_BITS fraction bits are the weight (floored);
+ *  - the lerp is in fixed point: along x each row (a * (64 - w) + b * w + 32) >> 6, then the same
+ *    down y on the two results, each rounded half up.
+ * A texture with both sides a power of two takes the exact floats (the 16 x 16 case matches
+ * either, its weights being multiples of 1/4: not fitted). The models "alt" compares: exact floats
+ * (0); the fixed-point model (1); the weights floored to 1/16 (2), 1/32 (3) and 1/64 (4) of the
+ * float position everywhere.
  */
 enum tex_alt { TEXALT_EXACT, TEXALT_HW, TEXALT_FLOOR16, TEXALT_FLOOR32, TEXALT_FLOOR64, TEXALT_COUNT };
 #define TEX_WEIGHT_STEPS_16 16.0f
 #define TEX_WEIGHT_STEPS_32 32.0f
 #define TEX_WEIGHT_STEPS_64 64.0f
-#define TEX_UNIT_LOW        0.0f
-#define TEX_UNIT_HIGH       1.0f
+#define TEX_HW_FRAC_BITS    8    /* any of 6 and up fits; the weight takes the top TEX_HW_WEIGHT_BITS */
+#define TEX_HW_WEIGHT_BITS  6
+#define TEX_HW_SCALE_BIAS   1e-5 /* 2e-6 to 2e-5 fit */
+#define TEX_HW_HALF_TEXEL   (1L << (TEX_HW_FRAC_BITS - 1))
 
 static float
 tex_floor_steps(float f, float steps)
@@ -794,9 +801,57 @@ tex_floor_steps(float f, float steps)
    return floorf(f * steps) / steps;
 }
 
-/* the weight of the higher tap of an axis: p the normalised coordinate, f the texel position's fraction */
+static long
+tex_floor_div(long a, long b)
+{
+   long q = a / b;
+
+   return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+}
+
+/* one axis of the hardware model: the two taps and the weight (of the second, 0 to 64) of
+ * coordinate p over n texels */
+static void
+tex_hw_axis(GLenum wrap, float p, int n, int *i0, int *i1, int *w)
+{
+   const long one = 1L << TEX_HW_FRAC_BITS, period = (long)n * one;
+   long x = (long)floor((double)one * p * n * (1.0 - TEX_HW_SCALE_BIAS));
+
+   if (wrap == GL_MIRRORED_REPEAT) {
+      long b = tex_floor_div(x, period), in = x - b * period;
+
+      x = (b & 1) ? period - 1 - in : in;
+   } else if (wrap == GL_REPEAT) {
+      x -= tex_floor_div(x, period) * period;
+   }
+   long fx = x - TEX_HW_HALF_TEXEL, t0 = tex_floor_div(fx, one), fr = fx - t0 * one;
+
+   *w = (int)(fr >> (TEX_HW_FRAC_BITS - TEX_HW_WEIGHT_BITS));
+   *i0 = tex_wrap(wrap, (int)t0, n);
+   *i1 = tex_wrap(wrap, (int)t0 + 1, n);
+}
+
+static void
+tex_sample_hw(const struct tex_level *l, GLenum wrap, float u, float v, float out[4])
+{
+   const int one = 1 << TEX_HW_WEIGHT_BITS, half = one >> 1;
+   int x0, x1, y0, y1, wx, wy;
+
+   tex_hw_axis(wrap, u, l->w, &x0, &x1, &wx);
+   tex_hw_axis(wrap, v, l->h, &y0, &y1, &wy);
+   for (unsigned c = 0; c < 4; c++) {
+      int a = (int)l->rgba[4 * (y0 * l->w + x0) + c], b = (int)l->rgba[4 * (y0 * l->w + x1) + c],
+          d = (int)l->rgba[4 * (y1 * l->w + x0) + c], e = (int)l->rgba[4 * (y1 * l->w + x1) + c];
+      int top = (a * (one - wx) + b * wx + half) >> TEX_HW_WEIGHT_BITS,
+          bottom = (d * (one - wx) + e * wx + half) >> TEX_HW_WEIGHT_BITS;
+
+      out[c] = (float)((top * (one - wy) + bottom * wy + half) >> TEX_HW_WEIGHT_BITS);
+   }
+}
+
+/* the weight of the higher tap of an axis for the plain floor models */
 static float
-tex_weight(enum tex_alt alt, int npot, GLenum wrap, float p, float f)
+tex_weight(enum tex_alt alt, float f)
 {
    switch (alt) {
    case TEXALT_FLOOR16:
@@ -805,14 +860,6 @@ tex_weight(enum tex_alt alt, int npot, GLenum wrap, float p, float f)
       return tex_floor_steps(f, TEX_WEIGHT_STEPS_32);
    case TEXALT_FLOOR64:
       return tex_floor_steps(f, TEX_WEIGHT_STEPS_64);
-   case TEXALT_HW:
-      if (!npot)
-         return f;
-      if (wrap == GL_MIRRORED_REPEAT && p < TEX_UNIT_LOW)
-         return 1.0f - tex_floor_steps(1.0f - f, TEX_WEIGHT_STEPS_32);
-      if (wrap == GL_MIRRORED_REPEAT && p >= TEX_UNIT_HIGH)
-         return f;
-      return tex_floor_steps(f, TEX_WEIGHT_STEPS_32);
    default:
       return f;
    }
@@ -836,9 +883,14 @@ tex_sample_alt(const struct tex_level *l, GLenum wrap, int linear, float u, floa
       return;
    }
    int npot = !tex_is_pow2(l->w) || !tex_is_pow2(l->h);
+
+   if (alt == TEXALT_HW && npot) {
+      tex_sample_hw(l, wrap, u, v, out);
+      return;
+   }
    float fx = u * l->w - 0.5f, fy = v * l->h - 0.5f;
    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
-   float ax = tex_weight(alt, npot, wrap, u, fx - x0), ay = tex_weight(alt, npot, wrap, v, fy - y0);
+   float ax = tex_weight(alt, fx - x0), ay = tex_weight(alt, fy - y0);
 
    for (unsigned c = 0; c < 4; c++) {
       float t[2][2];
@@ -1246,7 +1298,7 @@ tex_main(int argc, char **argv)
 
 /*
  * "rtsample layout=0|3|6" [size=WxH]: does the sampler read a render target's own linear memory?
- * A texture of an NPOT size (60 x 60 by default: rendered linear, rows 64 texels apart) is drawn
+ * A texture of an NPOT size (64 x 60 by default: rendered linear) is drawn
  * into as a colour ramp (red the column, green the row), read back, then sampled nearest at its
  * texel centres into the pbuffer and read back again; the two are compared. The driver (run with
  * SGX_RT_SAMPLE_LAYOUT set, as this sets it) builds the sampled texture's words over the render's
@@ -1255,7 +1307,9 @@ tex_main(int argc, char **argv)
  * words, unconfirmed on the SGX544; layout 0 (twiddled) is the control, which reads a linear
  * buffer as if it were twiddled and should NOT match. The words it used are in stderr.
  */
-#define RT_SIZE_DEFAULT     60u
+#define RT_W_DEFAULT        64u /* the 544's end-of-tile pitch is the width: a multiple of 8, or no render */
+#define RT_H_DEFAULT        60u /* NPOT, so rendered linear */
+#define RT_RAMP_MIN_END     200u /* the ramp's far corner is bright in red and green, if it was drawn */
 #define RT_PX_MAX           64u
 #define RT_TOL              1u
 #define RT_ROWS_SHOWN       8
@@ -1270,7 +1324,7 @@ static const char fs_rt_ramp_src[] =
 static int
 rtsample_main(int argc, char **argv)
 {
-   unsigned w = RT_SIZE_DEFAULT, h = RT_SIZE_DEFAULT, bad = 0, worst = 0;
+   unsigned w = RT_W_DEFAULT, h = RT_H_DEFAULT, bad = 0, worst = 0;
    int layout = -1;
    static unsigned char first[RT_PX_MAX * RT_PX_MAX * 4], second[RT_PX_MAX * RT_PX_MAX * 4];
    static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
@@ -1293,7 +1347,7 @@ rtsample_main(int argc, char **argv)
          sscanf(argv[i] + 5, "%ux%u", &w, &h);
    }
    if ((layout != 0 && layout != 3 && layout != 6) || !w || !h || w > RT_PX_MAX || h > RT_PX_MAX) {
-      fprintf(stderr, "usage: sgx_tri544 rtsample layout=0|3|6 [size=WxH (up to 64)]\n");
+      fprintf(stderr, "usage: sgx_tri544 rtsample layout=0|3|6 [size=WxH (up to 64, W a multiple of 8)]\n");
       return 2;
    }
    char val[8];
@@ -1349,6 +1403,17 @@ rtsample_main(int argc, char **argv)
    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, first);
    glFinish();
+   {
+      /* the ramp's far corner is bright if the render happened (it is dropped when the target's
+       * pitch is not its width: a width that is not a multiple of 8) */
+      const unsigned char *end = first + 4 * ((h - 1) * w + w - 1);
+
+      if (end[0] < RT_RAMP_MIN_END || end[1] < RT_RAMP_MIN_END) {
+         printf("sgx_tri544 (rtsample layout=%d, %ux%u): the ramp was not drawn (corner %02x%02x%02x%02x); "
+                "the compare would mean nothing\n", layout, w, h, end[0], end[1], end[2], end[3]);
+         return 3;
+      }
+   }
    /* pass 2: the texture, nearest at its texel centres, into the pbuffer */
    glBindFramebuffer(GL_FRAMEBUFFER, 0);
    glViewport(0, 0, w, h);

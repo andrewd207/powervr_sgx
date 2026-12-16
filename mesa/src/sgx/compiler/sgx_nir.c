@@ -92,6 +92,27 @@ init_options_ht(void)
    options_ht.max_unroll_iterations = 8;
 }
 
+/* USSE2: as above, but ftrunc stays one op. lower_ftrunc makes it
+ * floor(|x|) picked by the sign of x with a select, which the USSE2 backend
+ * has no operands for (class 0x05); usse2_ftrunc_instr lowers it with the
+ * sign as a clamp instead */
+static nir_shader_compiler_options options_usse2;
+
+static void
+init_options_usse2(void)
+{
+   options_usse2 = options;
+   options_usse2.lower_ftrunc = false;
+}
+
+static const nir_shader_compiler_options *
+usse2_nir_options(void)
+{
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   util_call_once(&once, init_options_usse2);
+   return &options_usse2;
+}
+
 const nir_shader_compiler_options *
 sgx_nir_options_ht(void)
 {
@@ -3204,6 +3225,31 @@ sgx530_instr(nir_builder *b, nir_alu_instr *alu, void *data)
    return true;
 }
 
+/* The magnitude that makes a float's sign a clamp's whole range: any x with
+ * |x| >= 1 times it is past +-1 (an overflow to infinity clamps as well) */
+#define USSE2_TRUNC_SIGN_SCALE 0x1p64f
+
+/* ftrunc for USSE2, which has no select to pick floor(x) or -floor(-x) by
+ * sign (the page, "0x05: select": its value operands are not known).
+ * nir_lower_int_to_float makes it of every float -> int conversion and of
+ * every integer division. trunc(x) = floor(|x|) * s, with s the sign of x as
+ * a clamp: fmin(fmax(x * 2^64, -1), 1). For |x| < 1 the floor is 0 whatever
+ * s is, so the product is a zero. */
+static bool
+usse2_ftrunc_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_ftrunc || alu->def.bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *mag = nir_ffloor(b, nir_fabs(b, x));
+   nir_def *s = nir_fmin(b, nir_fmax(b, nir_fmul_imm(b, x, USSE2_TRUNC_SIGN_SCALE),
+                                     nir_imm_float(b, -1.0f)),
+                         nir_imm_float(b, 1.0f));
+   nir_def_replace(&alu->def, nir_fmul(b, mag, s));
+   return true;
+}
+
 /* The constant term of the polygon offset, added after the divide by w (GL
  * 2.0 §3.5.4): the ISP adds units * r to z before its own divide by w, so a
  * pixel got units * r / w — nothing at w = 1 for one unit, thousands of
@@ -3293,6 +3339,8 @@ sgx_lower(struct sgx_ctx *c)
 
    /* the caller creates the shader with sgx_nir_options() */
    assert(s->options == &options);
+   if (c->opts->usse2)
+      s->options = usse2_nir_options();
    NIR_PASS(_, s, nir_shader_alu_pass, copysign_instr,
             nir_metadata_control_flow, NULL);
    if (c->p16 && s->info.stage == MESA_SHADER_FRAGMENT &&
@@ -3443,6 +3491,9 @@ sgx_lower(struct sgx_ctx *c)
    /* the USSE2 backend has no clamp or sqrt form yet either */
    if (c->opts->sgx530 || c->opts->usse2)
       NIR_PASS(_, s, nir_shader_alu_pass, sgx530_instr,
+               nir_metadata_control_flow, NULL);
+   if (c->opts->usse2)
+      NIR_PASS(_, s, nir_shader_alu_pass, usse2_ftrunc_instr,
                nir_metadata_control_flow, NULL);
 
    NIR_PASS(_, s, nir_convert_from_ssa, true, false);

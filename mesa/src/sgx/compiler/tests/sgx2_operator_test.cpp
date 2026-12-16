@@ -1,0 +1,159 @@
+/*
+ * Copyright © 2026 Joseph Telaak
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * The USSE2 backend on the shapes dEQP-GLES2's operator tests make: small
+ * shaders built with nir_builder, compiled for the SGX544, and the program
+ * text up to its colour pack compared with the one expected. Each word must
+ * also disassemble and assemble back to itself.
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include <string>
+#include <gtest/gtest.h>
+
+#include "compiler/glsl_types.h"
+#include "nir.h"
+#include "nir_builder.h"
+#include "sgx2_isa.h"
+#include "sgx_compiler.h"
+
+namespace {
+
+/* sizes for a disassembled word's text and an assembler error */
+constexpr size_t TEXT_SIZE = 192;
+constexpr size_t ERR_SIZE = 128;
+
+/* the program's first word, the same in every pixel program */
+const char *const START = "fa440700\n";
+/* where the colour pack starts: what follows is the colour's way out, which
+ * these tests leave to sgx2_compile_test */
+const char *const PACK = "pck ";
+
+class sgx2_operator_test : public ::testing::Test {
+ protected:
+   sgx2_operator_test()
+   {
+      glsl_type_singleton_init_or_ref();
+      b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, sgx_nir_options(), "test");
+   }
+
+   ~sgx2_operator_test()
+   {
+      if (compiled)
+         sgx_shader_free(&out);
+      ralloc_free(b.shader);
+      glsl_type_singleton_decref();
+   }
+
+   nir_variable *var(nir_variable_mode mode, const glsl_type *type, const char *name,
+                     int location)
+   {
+      nir_variable *v = nir_variable_create(b.shader, mode, type, name);
+      v->data.location = location;
+      return v;
+   }
+
+   nir_def *varying(const char *name, int location)
+   {
+      return nir_load_var(&b, var(nir_var_shader_in, glsl_vec4_type(), name, location));
+   }
+
+   void colour(nir_def *v)
+   {
+      nir_variable *col =
+         var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor", FRAG_RESULT_COLOR);
+      nir_store_var(&b, col, v, 0xf);
+   }
+
+   bool compile()
+   {
+      struct sgx_compile_options opts = {};
+      struct sgx_varyings vary = {};
+
+      opts.usse2 = true;
+      opts.driver_consts = true;
+      sgx_assign_varyings(b.shader, false, &vary);
+      compiled = true;
+      return sgx_compile(b.shader, &opts, &vary, &out) == 0;
+   }
+
+   /* the program, one instruction a line, up to the colour pack; every word
+    * must disassemble and assemble back to itself */
+   std::string text()
+   {
+      std::string s;
+      for (unsigned i = 0; i < out.n_code; i++) {
+         char t[TEXT_SIZE], err[ERR_SIZE] = "";
+         EXPECT_TRUE(sgx2_disasm_one(out.code[i], SGX2_ISA_CORE_SGX544, t, sizeof(t)))
+            << "word " << i;
+         struct sgx2_isa_instr in = {};
+         EXPECT_TRUE(sgx2_isa_asm_line(t, &in, err, sizeof(err))) << t << ": " << err;
+         EXPECT_EQ(sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544), out.code[i]) << t;
+         if (!strncmp(t, PACK, strlen(PACK)))
+            break;
+         s += t;
+         s += '\n';
+      }
+      return s;
+   }
+
+   nir_builder b = {};
+   struct sgx_shader out = {};
+   bool compiled = false;
+};
+
+/*
+ * float -> int -> float, what int(x) is in GLSL ES 1.00 (integers are floats
+ * to the backend). The truncation is floor(|x|) times the sign of x as a
+ * clamp, fmin(fmax(x * 2^64, -1), 1): the select that lower_ftrunc would
+ * make of it has no known operands, and every dEQP int case failed to
+ * compile on it.
+ */
+TEST_F(sgx2_operator_test, int_of_float_is_floor_of_magnitude_times_sign)
+{
+   nir_def *x = nir_channel(&b, varying("x", VARYING_SLOT_VAR0), 2);
+   nir_def *t = nir_i2f32(&b, nir_f2i32(&b, x));
+   colour(nir_vec4(&b, t, nir_imm_float(&b, 0.0), nir_imm_float(&b, 0.0),
+                   nir_imm_float(&b, 1.0)));
+   ASSERT_TRUE(compile()) << out.log;
+   /* (the colour's own moves follow the last fmul: only the prefix is compared) */
+   const std::string expected = std::string(START) +
+      "or r0, pa2, #0 [skipinv]\n"
+      "limm r2, #2147483647 [skipinv]\n"
+      "and r4, r0, r2 [skipinv]\n"
+      "ffrc r2, r4, r4 [h2=0 h9_11=7]\n"
+      "fsub r6, r4, r2\n"
+      "limm r2, #1602224128 [skipinv]\n"
+      "fmul r4, r0, r2\n"
+      "limm r0, #3212836864 [skipinv]\n"
+      "fmax r2, r4, r0\n"
+      "limm r0, #1065353216 [skipinv]\n"
+      "fmin r4, r2, r0\n"
+      "fmul r0, r6, r4\n";
+   EXPECT_EQ(text().substr(0, expected.size()), expected);
+}
+
+/* int + int: the two truncations, then one fadd (dEQP binary_operator.add.*int) */
+TEST_F(sgx2_operator_test, int_add)
+{
+   nir_def *x = nir_channel(&b, varying("x", VARYING_SLOT_VAR0), 2);
+   nir_def *y = nir_channel(&b, varying("y", VARYING_SLOT_VAR1), 0);
+   nir_def *s = nir_iadd(&b, nir_f2i32(&b, x), nir_f2i32(&b, y));
+   colour(nir_vec4(&b, nir_i2f32(&b, s), nir_imm_float(&b, 0.0), nir_imm_float(&b, 0.0),
+                   nir_imm_float(&b, 1.0)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_EQ(t.find("fcsel"), std::string::npos);
+   EXPECT_NE(t.find("fadd "), std::string::npos) << t;
+   /* two truncations: two floors */
+   size_t n = 0, at = 0;
+   while ((at = t.find("ffrc ", at)) != std::string::npos)
+      n++, at++;
+   EXPECT_EQ(n, 2u) << t;
+}
+
+} /* namespace */

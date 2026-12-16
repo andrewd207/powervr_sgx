@@ -192,6 +192,9 @@ struct sgx_usse2_spec {
    uint32_t tex_mask;
    bool specialised; /* made for a draw (the words are its); false: a trial at creation */
    uint32_t tex[SGX_SPEC_TEX_UNITS][SGX_SPEC_TEX_WORDS];
+   /* the draw's blend epilogue (sgx544_blend_options); disabled when the
+    * program is made without one */
+   struct sgx2_blend blend;
 };
 
 struct sgx_pipe_shader {

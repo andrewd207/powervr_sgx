@@ -216,6 +216,9 @@
  * when depth writes are off. The clear's word is ALWAYS with no write (a
  * depth clear sets the render's background depth instead: round 35).
  */
+#define SGX544_ISPA_PASS_TYPE_MASK         GENMASK(27, 25)
+#define SGX544_ISPA_PASS_TYPE_VAL_OPAQUE   0u
+#define SGX544_ISPA_PASS_TYPE_VAL_TRANSLUCENT 1u
 #define SGX544_ISPA_DCMP_MASK              GENMASK(24, 22)
 #define SGX544_ISPA_DCMP_VAL_LESS          1u
 #define SGX544_ISPA_DCMP_VAL_LEQUAL        3u

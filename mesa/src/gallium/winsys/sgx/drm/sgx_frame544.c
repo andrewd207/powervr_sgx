@@ -973,6 +973,13 @@ sgx544_ispa(unsigned dcmp, bool depth_write)
           (depth_write ? 0 : SGX544_ISPA_DWRITE_OFF_FLAG);
 }
 
+uint32_t
+sgx544_ispa_pass(unsigned dcmp, bool depth_write, unsigned pass_type)
+{
+   return (sgx544_ispa(dcmp, depth_write) & ~SGX544_ISPA_PASS_TYPE_MASK) |
+          FIELD_PREP(SGX544_ISPA_PASS_TYPE_MASK, pass_type);
+}
+
 bool
 sgx544_object(const uint32_t pds_words[SGX544_OBJ_PDS_WORDS], unsigned temps, uint32_t colour,
               const struct sgx544_vertex v[SGX544_OBJ_VERTICES], uint32_t out[SGX544_OBJ_WORDS])

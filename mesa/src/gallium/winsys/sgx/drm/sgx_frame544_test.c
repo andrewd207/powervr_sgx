@@ -1164,6 +1164,12 @@ test_depth(void)
    check("ISPA: LESS, write", sgx544_ispa(SGX544_ISPA_DCMP_VAL_LESS, true), 0x00400200);
    check("ISPA: LEQUAL, no write", sgx544_ispa(SGX544_ISPA_DCMP_VAL_LEQUAL, false), 0x00d00200);
    check("ISPA: always, write", sgx544_ispa(SGX544_ISPA_DCMP_VAL_ALWAYS, true), 0x01c00200);
+   check("ISPA: opaque pass", sgx544_ispa_pass(SGX544_ISPA_DCMP_VAL_ALWAYS, false,
+                                               SGX544_ISPA_PASS_TYPE_VAL_OPAQUE), 0x01d00200);
+   check("ISPA: translucent pass", sgx544_ispa_pass(SGX544_ISPA_DCMP_VAL_ALWAYS, false,
+                                                    SGX544_ISPA_PASS_TYPE_VAL_TRANSLUCENT), 0x03d00200);
+   check("ISPA: translucent pass, depth write", sgx544_ispa_pass(SGX544_ISPA_DCMP_VAL_ALWAYS, true,
+                                                                 SGX544_ISPA_PASS_TYPE_VAL_TRANSLUCENT), 0x03c00200);
    check("3D stage", sgx544_frame_3d(&f), 0);
    check("no depth clear: background depth 1.0", f.job.bg_depth == 1.0f, 1);
    f.clear_depth_write = true;

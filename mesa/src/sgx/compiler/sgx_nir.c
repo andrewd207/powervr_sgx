@@ -3383,6 +3383,10 @@ sgx_lower(struct sgx_ctx *c)
    NIR_PASS(_, s, nir_split_var_copies);
    NIR_PASS(_, s, nir_lower_var_copies);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
+   /* a loop's continue construct is folded into its body: the backend has
+    * one back edge */
+   if (c->opts->usse2)
+      NIR_PASS(_, s, nir_lower_continue_constructs);
    if (!sgx_debug(c, SGX_DBG_UNROLL_EXITS))
       NIR_PASS(_, s, keep_early_exit_loops);
    if (!sgx_debug(c, SGX_DBG_FLATTEN_UNIFORM)) {

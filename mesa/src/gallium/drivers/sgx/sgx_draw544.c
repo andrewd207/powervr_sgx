@@ -134,7 +134,7 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
 
          if (layout != SGX544_LAYOUT_OVERRIDE_OFF && !said) {
             /* the override is a test's control: say once that it took effect */
-            fprintf(stderr, "sgx: SGX544: render targets are sampled in place with layout %d "
+            fprintf(stderr, "sgx: SGX544: textures that are render targets are sampled in place with layout %d "
                             "(SGX_RT_SAMPLE_LAYOUT)\n", layout);
             said = true;
          }
@@ -147,7 +147,7 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
             why = "its size or wrap mode has no texture word";
          } else {
             sgx544_tex_set_layout(tex, (unsigned)layout, pitch);
-            SGX_DBG(DRAW, "SGX544: unit %u samples a render target in place: layout %d, pitch %u, "
+            SGX_DBG(DRAW, "SGX544: unit %u samples a texture in place (rows as rendered): layout %d, pitch %u, "
                           "T0 %08x T1 %08x T2 %08x T3 %08x\n",
                     unit, layout, pitch, tex[0], tex[1], tex[2], tex[3]);
             *whyp = NULL;

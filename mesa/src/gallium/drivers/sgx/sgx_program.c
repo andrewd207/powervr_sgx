@@ -4670,6 +4670,10 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          so->prog.pa544 = out->dep_tex_read ? out->n_pa : 0;
       }
    }
+   if (out->dep_tex_read && !vertex)
+      for (unsigned k = 0; k < out->n_code; k++)
+         SGX_DBG(DRAW, "dependent read program %03u: %08x %08x\n", k, (uint32_t)out->code[k],
+                 (uint32_t)(out->code[k] >> 32));
    if (sgx_drv_debug & SGX_DEBUG_NIR)
       fprintf(stderr, "sgx: compiled %s shader for USSE2: %u instructions, %u temps\n",
               vertex ? "vertex" : "fragment", out->n_code, out->n_temps);
@@ -5064,6 +5068,14 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.uniform_dwords = ctx->usse2_spec.n_values;
       /* (no words at all: a trial program, made again for the draw's textures) */
       if (ctx->usse2_spec.specialised) {
+         const char *cc = getenv("SGX_DEP_COORD"); /* "u,v": the probe, a constant coordinate */
+         float cu, cv;
+
+         if (cc && sscanf(cc, "%f,%f", &cu, &cv) == 2) {
+            opts.dep_coord_const = true;
+            opts.dep_coord_const_val[0] = cu;
+            opts.dep_coord_const_val[1] = cv;
+         }
          opts.dep_tex_mask = ctx->usse2_spec.tex_mask;
          opts.dep_tex_words = (const uint32_t(*)[SGX_DEP_TEX_WORDS])ctx->usse2_spec.tex;
       }
@@ -5536,6 +5548,19 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 
 /* a USSE2 program's key: the constant buffer dwords it reads */
 
+#define SGX_DEP_T0_ENV "SGX_DEP_T0"
+#define SGX_DEP_T3_ENV "SGX_DEP_T3"
+
+/* a state word replaced by the hexadecimal value of an environment variable, when it is set */
+static void
+dep_word_override(uint32_t *word, const char *env)
+{
+   const char *v = getenv(env);
+
+   if (v)
+      *word = (uint32_t)strtoul(v, NULL, 16);
+}
+
 /* a specialisation's key: the constant buffer dwords the program read, then, for each texture unit
  * its dependent reads took, whether the unit had words and the four of them */
 static unsigned
@@ -5575,8 +5600,14 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
       for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
          const char *why;
 
-         if ((used >> u & 1) && sgx544_unit_words(ctx, u, spec.tex[u], &why))
+         if ((used >> u & 1) && sgx544_unit_words(ctx, u, spec.tex[u], &why)) {
             spec.tex_mask |= 1u << u;
+            /* the dependent read's state words are tried with another T0 or T3 while their
+             * form is settled on the hardware (a stock program's dependent state has T3 3e000000
+             * and no filter bits in T0; sgx544-a31.md "dependent reads") */
+            dep_word_override(&spec.tex[u][0], SGX_DEP_T0_ENV);
+            dep_word_override(&spec.tex[u][3], SGX_DEP_T3_ENV);
+         }
       }
    }
    /* The vertex program is made for the bound fragment program's sets: this

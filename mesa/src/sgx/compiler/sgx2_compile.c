@@ -1802,7 +1802,10 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    nir_legacy_src ls = nir_legacy_chase_src(&tex->src[ci].src);
 
    for (unsigned k = 0; k < S2_DEP_COORD_REGS; k++)
-      s2_copy(s, s2_ref(S2_PA, pa + k), s2_src_comp(s, &ls, k));
+      if (c->opts->dep_coord_const)
+         s2_limm(s, s2_ref(S2_PA, pa + k), fui(c->opts->dep_coord_const_val[k]));
+      else
+         s2_copy(s, s2_ref(S2_PA, pa + k), s2_src_comp(s, &ls, k));
    unsigned t = s2_new_vreg(s, S2_DEP_TEX_STATE_REGS);
    for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++)
       s2_limm(s, s2_vref(t, k), words[k]);

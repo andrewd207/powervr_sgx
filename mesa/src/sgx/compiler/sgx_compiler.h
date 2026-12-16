@@ -181,6 +181,11 @@ struct sgx_compile_options {
     * cannot be read this way */
    uint32_t dep_tex_mask;
    const uint32_t (*dep_tex_words)[SGX_DEP_TEX_WORDS];
+   /* a probe: every dependent read takes this constant coordinate (loaded by limm into its pa
+    * pair, the form that ran) instead of the computed one, to tell the state words from the
+    * coordinate copy when a read faults */
+   bool dep_coord_const;
+   float dep_coord_const_val[2];
 };
 
 /* nir_tex_instr.backend_flags: a texelFetch lowered to txl (the driver's

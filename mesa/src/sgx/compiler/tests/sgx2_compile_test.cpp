@@ -1184,6 +1184,44 @@ TEST_F(sgx2_compile_test, texture_dependent_read_trial_then_draw_with_words)
    EXPECT_NE(draw.find("limm r0, #921088 [skipinv]"), std::string::npos) << draw;
 }
 
+/* The words of the program that ran on the hardware (usse2/lab/smp vr.s: T0 to T3 of a 64 x 64
+ * texture into r0-r3 by limm, the coordinate (0.5, 0.5) into pa0 and pa1 by limm, `smp.2d pa0,
+ * pa0, r0`, `wdf`): a constant coordinate compiles to the same words, so each of them must be in
+ * the program, including the smp, whose state operand is the pair r0 and whose coordinate and
+ * destination are the pair pa0. */
+TEST_F(sgx2_compile_test, texture_dependent_read_matches_the_hardware_probe_words)
+{
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+   static const uint64_t probe[] = {
+      0xfca00000000e0e00ull, /* limm r0, T0 */
+      0xfca330000023f03full, /* limm r1, T1 */
+      0xfca0f10000407000ull, /* limm r2, T2 */
+      0xfca0f10000600000ull, /* limm r3, T3 */
+      0xfca0f18200000000ull, /* limm pa0, 0.5 */
+      0xfca0f18200200000ull, /* limm pa1, 0.5 */
+      0xf800094000000000ull, /* nop [nosched] */
+      0xe001048420000000ull, /* smp.2d pa0, pa0, r0 */
+      0xf920000000000000ull, /* wdf */
+   };
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   colour(tex_of(b, smp, nir_imm_vec2(&b, 0.5f, 0.5f)));
+   ASSERT_TRUE(compile()) << out.log;
+   for (unsigned k = 0; k < ARRAY_SIZE(probe); k++) {
+      bool found = false;
+
+      for (unsigned i = 0; i < out.n_code; i++)
+         found |= out.code[i] == probe[k];
+      EXPECT_TRUE(found) << "probe word " << k << " is not in the program:\n" << text();
+   }
+}
+
 /* a unit with no words (no texture bound, say) cannot be read this way */
 TEST_F(sgx2_compile_test, texture_computed_coordinate_of_a_unit_without_words_refused)
 {

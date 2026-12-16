@@ -335,6 +335,7 @@ struct s2_ctx {
    unsigned n_dep;
    uint32_t dep_units;
    int dep_colour_pa;
+   int dep_raw_pa; /* the register a raw-bits probe writes to o0 (SGX_DEP_RAW), -1 none */
    unsigned pa_extra; /* pa registers past the iterations and the coordinate pairs the program uses */
    unsigned dep_pa_next; /* the first pa register past the dependent reads' coordinates, texels and lod values */
    unsigned dep_sa_base, n_dep_sa; /* the sa words a dependent read's state is (dep_state_sa) */
@@ -1618,6 +1619,12 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
          sgx_fail(c, "USSE2: fragment output %u (only the colour, o0)", sem.location);
          return;
       }
+      if (s->dep_raw_pa >= 0) {
+         /* the raw-bits probe: the result register, as it is, is the colour */
+         s->dep_colour_pa = s->dep_raw_pa;
+         s->colour_mask = SGX2_ISA_MOVE_WMASK_VAL_XYZW;
+         return;
+      }
       unsigned wm = nir_intrinsic_write_mask(in) << nir_intrinsic_component(in);
       nir_legacy_src ls = nir_legacy_chase_src(&in->src[0]);
       if (ls.is_ssa && s->vals[ls.ssa->index].kind == S2_VAL_DEPTEXEL &&
@@ -1951,6 +1958,10 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       i->src[2] = s2_ref(S2_PA, pa + coord_regs);
    }
    struct s2_ins *w = s2_add(s, SGX2_ISA_OPC_WDF);
+   if (c->opts->dep_raw_on)
+      s->dep_raw_pa = (int)(pa + c->opts->dep_raw_k);
+   if (c->opts->dep_raw_on)
+      s->pa_extra = MAX2(s->pa_extra, pa + c->opts->dep_raw_k + 1);
 
    w->in.tex_f32 = c->opts->dep_texf32; /* a probe: the sample writes floats (usse2-isa.md "A sampled texel as a float") */
    if (c->opts->dep_texf32)
@@ -2450,6 +2461,8 @@ s2_encode(struct s2_ctx *s, struct s2_ins *i)
       in.dst.file = SGX2_ISA_FILE_R;
       in.dst.num += SGX2_ISA_MOVI_DST_VAL_I0;
    }
+   if (in.opc == SGX2_ISA_OPC_WDF)
+      return sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544) | s->c->opts->dep_wdf_or;
    if (in.opc == SGX2_ISA_OPC_SMP)
       return sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544) ^ s->c->opts->dep_smp_xor;
    return sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
@@ -2733,6 +2746,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
    struct s2_ctx s = {.c = c};
    s.texel_colour = -1;
    s.dep_colour_pa = -1;
+   s.dep_raw_pa = -1;
    memset(s.texel_conv, -1, sizeof(s.texel_conv));
    memset(s.texel_hi, -1, sizeof(s.texel_hi));
    memset(s.dep_conv, -1, sizeof(s.dep_conv));

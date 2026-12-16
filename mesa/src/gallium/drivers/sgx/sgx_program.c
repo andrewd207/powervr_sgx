@@ -5135,6 +5135,12 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          /* on unless SGX_DEP_PA0=0 */
          /* every 2D read dependent, wrapped in the shader (the wrap tests' probe) */
          opts.dep_force = getenv("SGX_DEP_FORCE") && atoi(getenv("SGX_DEP_FORCE")) != 0;
+         if (getenv("SGX_DEP_RAW")) {
+            opts.dep_raw_on = true;
+            opts.dep_raw_k = (unsigned)atoi(getenv("SGX_DEP_RAW"));
+         }
+         if (getenv("SGX_DEP_RAW_WDF"))
+            opts.dep_wdf_or = strtoull(getenv("SGX_DEP_RAW_WDF"), NULL, 16);
          opts.dep_texf32 = getenv("SGX_DEP_TEXF32") && atoi(getenv("SGX_DEP_TEXF32")) != 0;
          if (getenv("SGX_DEP_U8_MAP") && strlen(getenv("SGX_DEP_U8_MAP")) == 4) /* e.g. 0123, 2103 */
             memcpy(opts.dep_u8_map, getenv("SGX_DEP_U8_MAP"), 4);

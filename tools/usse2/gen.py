@@ -242,6 +242,64 @@ def texture():
     out.append(frag("ftex_use", "gl_FragColor = min(texture2D(s, a.xy * 2.0), b) + a;"))
     out.append(frag("ftex_two", "gl_FragColor = texture2D(s, a.yx * 2.0) + a * 2.0"
                                 " + texture2D(t, b.zw * 2.0);", decl="uniform sampler2D t;\n"))
+    out += smp_seq()
+    return out
+
+
+SMPHEAD = ("#extension GL_EXT_shader_texture_lod : enable\n"
+           "precision highp float;\n"
+           "varying vec4 a; varying vec4 b;\n"
+           "#ifdef WITH_U\nuniform vec4 u;\n#endif\n"
+           "#ifdef WITH_T\nuniform sampler2D t;\n#endif\n"
+           "#ifdef WITH_C\nuniform samplerCube c;\n#endif\n"
+           "uniform sampler2D s;\n")
+
+
+def sfrag(name, defs, decl, body):
+    """A fragment shader of the smp_seq family: only the decls the body uses."""
+    return (f"@frag {name}\n#define {defs}\n{SMPHEAD}{decl}"
+            f"void main() {{ {body} }}\n")
+
+
+def smp_seq():
+    """The dependent read's word and the words around it (usse2-isa.md, 0x1c
+    sequential reads): the plain read to the output, the same read added to a
+    varying (the texel then waits past the wdf in a general register), two
+    reads under one wdf, a read whose coordinate is the previous read's text,
+    the cube read, a bias, an explicit lod and gradients, and the projective
+    read (the divide is the shader's, then a plain 2D word). Each shader
+    declares only what it uses, so all of them compile."""
+    out = [sfrag("smpc_out", "NONE", "", "gl_FragColor = texture2D(s, a.xy * 2.0);")]
+    out.append(sfrag("smpc_use", "NONE", "", "gl_FragColor = texture2D(s, a.xy * 2.0) + a;"))
+    out.append(sfrag("smpc_two", "WITH_T", "",
+                     "gl_FragColor = texture2D(s, a.xy * 2.0) + a * 3.0"
+                     " + texture2D(t, b.zw * 2.0);"))
+    out.append(sfrag("smpc_wait", "NONE", "",
+                     "vec4 x = texture2D(s, a.xy * 2.0); vec4 y = a * 3.0;"
+                     " gl_FragColor = x + y;"))
+    out.append(sfrag("smpc_chain", "WITH_T", "",
+                     "vec4 x = texture2D(s, a.xy * 2.0); gl_FragColor = texture2D(t, x.xy);"))
+    # the same two frames with a literal coordinate: each then starts on its
+    # coordinate's multiply, so the reads sit one index earlier
+    out.append(sfrag("smpc_two2", "WITH_T", "",
+                     "gl_FragColor = texture2D(s, a.xy * 2.0) + a * 2.0"
+                     " + texture2D(t, b.zw * 2.0);"))
+    out.append(sfrag("smpc_wait2", "NONE", "",
+                     "vec4 x = texture2D(s, a.xy * 2.0); vec4 y = a * 2.0;"
+                     " gl_FragColor = x + y;"))
+    # smpc_use's frame with the texel only copied: pairs the mask's run
+    out.append(sfrag("smpc_copy", "NONE", "",
+                     "vec4 x = texture2D(s, a.xy * 2.0); vec4 y = a * 2.0;"
+                     " gl_FragColor = x + y * 0.0;"))
+    out.append(sfrag("smpc_cube", "WITH_C", "",
+                     "gl_FragColor = textureCube(c, a.xyz * 2.0) + a;"))
+    out.append(sfrag("smpc_bias", "WITH_U", "",
+                     "gl_FragColor = texture2D(s, a.xy * 2.0, u.x) + a;"))
+    out.append(sfrag("smpc_lodx", "WITH_U", "",
+                     "gl_FragColor = texture2DLodEXT(s, a.xy * 2.0, u.x) + a;"))
+    out.append(sfrag("smpc_grad", "NONE", "",
+                     "gl_FragColor = texture2DGradEXT(s, a.xy * 2.0, a.yx, a.yx);"))
+    out.append(sfrag("smpc_proj", "NONE", "", "gl_FragColor = texture2DProj(s, a * 2.0);"))
     return out
 
 

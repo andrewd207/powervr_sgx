@@ -31,6 +31,8 @@ bool sgx_tex_snorm(enum pipe_format format);
 unsigned sgx_tex_dev_last(const struct pipe_resource *prsc);
 bool sgx_tex_volume(const struct pipe_resource *prsc);
 bool sgx_tex_twiddled(const struct pipe_resource *prsc, unsigned w, unsigned h);
+/* a 2D texture the SGX544 samples, laid out as sgx_tex544.h says */
+bool sgx_tex544_layout(const struct pipe_resource *prsc);
 void sgx_tex_set_tail(struct sgx_resource *res, unsigned l);
 
 /* a buffer texture's format (GL_ARB_texture_buffer_object): a plain one of

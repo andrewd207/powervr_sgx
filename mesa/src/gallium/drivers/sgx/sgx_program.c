@@ -4473,7 +4473,7 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
 {
    if (out->n_consts || out->sa_slots || out->mem_dwords || out->n_samples ||
        out->n_dep_states || out->uses_front_face)
-      return "it reads textures, or constants through SA or memory (uniforms are immediates)";
+      return "it reads constants through SA or memory (uniforms are immediates), or has a dependent texture read";
    if (out->code1 || out->n_code1)
       return "it runs in two phases";
    if (vertex) {
@@ -4493,6 +4493,20 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
    /* LOUD STUB: two sets at most (each a varying of up to 4 components, or
     * several the compiler packed into one set): the primary's data and MOVS
     * for a third DOUTI are not known (sgx544-a31.md round 34) */
+   /* the plain samples the PDS performs (sgx544-a31.md round 45): all the
+    * program's iterations, one pa register each */
+   if (out->n_iters && out->iters[0].sample) {
+      if (out->n_iters > SGXWS_544_SAMPLES_MAX)
+         return "it samples more textures than the SGX544 pixel task's two so far";
+      for (unsigned k = 0; k < out->n_iters; k++) {
+         const struct sgx_iter_info *it = &out->iters[k];
+
+         if (!it->sample || it->f16 || it->flat || it->pointcoord || it->proj || it->pa != k ||
+             it->regs != 1)
+            return "it mixes a texture sample with other iterations, or projects: not run on the SGX544";
+      }
+      return NULL;
+   }
    if (out->n_iters > SGXWS_544_PIXEL_ITERS_MAX)
       return "it reads more than two varying sets: the SGX544 pixel task iterates two so far";
    for (unsigned k = 0, pa = 0; k < out->n_iters; k++) {
@@ -4540,10 +4554,20 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       for (unsigned k = 0; k < SGX_MAX_SETS && k < SGXWS_544_ITERS_MAX; k++)
          so->prog.set_comps544[k] = out->set_comps[k];
    } else {
-      /* the sets the PDS iterates, in pa order (usse2_unsupported) */
-      so->prog.n_iter544 = out->n_iters;
-      for (unsigned k = 0; k < out->n_iters; k++)
-         so->prog.iter544[k] = (struct sgxws_iter544){out->iters[k].set, out->iters[k].comps};
+      if (out->n_iters && out->iters[0].sample) {
+         /* the samples the PDS performs, the texel of k in pa k */
+         so->prog.n_iter544 = 0;
+         so->prog.n_sample544 = out->n_iters;
+         for (unsigned k = 0; k < out->n_iters; k++)
+            so->prog.sample544[k] = (struct sgxws_sample544){
+               .set = out->iters[k].set, .unit = out->iters[k].sampler, .proj = out->iters[k].proj,
+            };
+      } else {
+         /* the sets the PDS iterates, in pa order (usse2_unsupported) */
+         so->prog.n_iter544 = out->n_iters;
+         for (unsigned k = 0; k < out->n_iters; k++)
+            so->prog.iter544[k] = (struct sgxws_iter544){out->iters[k].set, out->iters[k].comps};
+      }
    }
    if (sgx_drv_debug & SGX_DEBUG_NIR)
       fprintf(stderr, "sgx: compiled %s shader for USSE2: %u instructions, %u temps\n",

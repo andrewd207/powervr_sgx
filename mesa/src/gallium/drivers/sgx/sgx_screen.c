@@ -19,6 +19,7 @@
 #include "sgx_program.h"
 #include "sgx_resource.h"
 #include "sgx_screen.h"
+#include "sgx_tex544.h"
 #include "sgx_texture.h"
 
 uint64_t sgx_drv_debug;
@@ -578,8 +579,9 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    /* textures: the formats with a T1 code (docs/TEX.md); render targets
     * (an imported dma-buf among them: EGLImage, glamor's screen pixmap) are
     * sampled in place through the strided layout */
-   if ((usage & PIPE_BIND_SAMPLER_VIEW) && !sgx_tex_format(format) &&
-       !(usage & PIPE_BIND_RENDER_TARGET))
+   if ((usage & PIPE_BIND_SAMPLER_VIEW) && !(usage & PIPE_BIND_RENDER_TARGET) &&
+       !(sgx_screen(pscreen)->core->usse == SGX_USSE2 ? sgx544_tex_format(format, NULL)
+                                                       : sgx_tex_format(format) != 0))
       return false;
    /* A8, L8 and LA88 on a host-tiled core: no T1 code of its returns GL's
     * channels for them (sgx530-host-tiling.md), so st keeps them as RGBA8,

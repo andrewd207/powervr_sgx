@@ -608,6 +608,19 @@ static const char fs_tex_dep_src[] =
    "uniform sampler2D s;\n"
    "varying vec2 v0;\n"
    "void main() { gl_FragColor = texture2D(s, v0 * 2.0 - 0.5); }\n";
+/* "op=depbias" and "op=deplod": the computed-coordinate read with a bias of 0 and at lod 0 (the
+ * texture has its base level only, so both read the same texels as "op=dep"; smp's bias and lod modes) */
+static const char fs_tex_depbias_src[] =
+   "precision highp float;\n"
+   "uniform sampler2D s;\n"
+   "varying vec2 v0;\n"
+   "void main() { gl_FragColor = texture2D(s, v0 * 2.0 - 0.5, 0.0); }\n";
+static const char fs_tex_deplod_src[] =
+   "#extension GL_EXT_shader_texture_lod : enable\n"
+   "precision highp float;\n"
+   "uniform sampler2D s;\n"
+   "varying vec2 v0;\n"
+   "void main() { gl_FragColor = texture2DLodEXT(s, v0 * 2.0 - 0.5, 0.0); }\n";
 /* "op=col" and "op=colm": the texel times a per-vertex colour varying (a varying iterated beside
  * the sample, sgx544-a31.md round 47): the colour is the same at all four corners, so the
  * reference is the multiply of "op=mul"; "colm" declares it mediump */
@@ -635,7 +648,9 @@ static const char fs_tex_colm_src[] =
 #define TEX_DEP_SCALE 2.0f
 #define TEX_DEP_BIAS  -0.5f
 #define TEX_TOL_OP    2u /* a multiply's rounding on top */
-enum tex_op { TEXOP_PLAIN, TEXOP_MUL, TEXOP_DEP, TEXOP_COL, TEXOP_COLM };
+enum tex_op { TEXOP_PLAIN, TEXOP_MUL, TEXOP_DEP, TEXOP_COL, TEXOP_COLM, TEXOP_DEPBIAS, TEXOP_DEPLOD };
+/* the reads at a computed coordinate: plain, with a zero bias, and at an explicit lod 0 */
+#define TEXOP_IS_DEP(o) ((o) == TEXOP_DEP || (o) == TEXOP_DEPBIAS || (o) == TEXOP_DEPLOD)
 
 struct tex_level {
    unsigned w, h;
@@ -951,6 +966,15 @@ static const char fs_cube_src[] =
    "varying vec3 v0;\n"
    "void main() { gl_FragColor = textureCube(s, v0); }\n";
 
+/* "dep": the direction scaled by a uniform, so the coordinate is computed and the read is a dependent
+ * one (smp.3d, the face picked by the hardware); the scale keeps the face, so the reference is the same */
+static const char fs_cube_dep_src[] =
+   "precision highp float;\n"
+   "uniform samplerCube s;\n"
+   "uniform float k;\n"
+   "varying vec3 v0;\n"
+   "void main() { gl_FragColor = textureCube(s, v0 * k); }\n";
+
 /* the direction of face f for the face's s, t in -1..1 (GL's table) */
 static void
 cube_dir(unsigned f, float s, float t, float d[3])
@@ -970,6 +994,7 @@ cube_main(int argc, char **argv)
 {
    unsigned n = CUBE_SIZE_DEFAULT, n_levels = 1, lvl_ref = 0, bad = 0, worst = 0;
    int mips = 0;
+   int cube_dep = 0;  /* "dep": a computed direction */
    static unsigned char px[TEX_TARGET_PX * TEX_TARGET_PX * 4];
    static unsigned char *face[CUBE_FACES][TEX_LEVELS_MAX];
    static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
@@ -990,6 +1015,8 @@ cube_main(int argc, char **argv)
    for (int i = 1; i < argc; i++) {
       if (!strncmp(argv[i], "size=", 5))
          n = strtoul(argv[i] + 5, NULL, 10);
+      else if (!strcmp(argv[i], "dep"))
+         cube_dep = 1;
       else if (!strcmp(argv[i], "mips"))
          mips = 1;
    }
@@ -1037,12 +1064,14 @@ cube_main(int argc, char **argv)
    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
    prog = glCreateProgram();
    glAttachShader(prog, shader(GL_VERTEX_SHADER, vs_cube_src));
-   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, fs_cube_src));
+   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, cube_dep ? fs_cube_dep_src : fs_cube_src));
    glBindAttribLocation(prog, 0, "a_pos");
    glBindAttribLocation(prog, 1, "a_v0");
    glLinkProgram(prog);
    glUseProgram(prog);
    glUniform1i(glGetUniformLocation(prog, "s"), 0);
+   if (cube_dep)
+      glUniform1f(glGetUniformLocation(prog, "k"), 2.0f);
    glViewport(0, 0, TEX_TARGET_PX, TEX_TARGET_PX);
    glEnableVertexAttribArray(0);
    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, quad_pos);
@@ -1172,6 +1201,10 @@ tex_main(int argc, char **argv)
          op = TEXOP_MUL;
       } else if (!strcmp(argv[i], "op=dep") || !strcmp(argv[i], "dep")) {
          op = TEXOP_DEP;
+      } else if (!strcmp(argv[i], "op=depbias")) {
+         op = TEXOP_DEPBIAS;
+      } else if (!strcmp(argv[i], "op=deplod")) {
+         op = TEXOP_DEPLOD;
       } else if (!strcmp(argv[i], "op=col")) {
          op = TEXOP_COL;
       } else if (!strcmp(argv[i], "op=colm")) {
@@ -1236,7 +1269,7 @@ tex_main(int argc, char **argv)
 
    prog = glCreateProgram();
    glAttachShader(prog, shader(GL_VERTEX_SHADER, op == TEXOP_COL || op == TEXOP_COLM ? vs_tex_col_src : vs_tex_src));
-   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, op == TEXOP_MUL ? fs_tex_mul_src : op == TEXOP_DEP ? fs_tex_dep_src
+   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, op == TEXOP_MUL ? fs_tex_mul_src : op == TEXOP_DEP ? fs_tex_dep_src : op == TEXOP_DEPBIAS ? fs_tex_depbias_src : op == TEXOP_DEPLOD ? fs_tex_deplod_src
                                                    : op == TEXOP_COL ? fs_tex_col_src : op == TEXOP_COLM ? fs_tex_colm_src
                                                    : fs_tex_src));
    glBindAttribLocation(prog, 0, "a_pos");
@@ -1298,7 +1331,7 @@ tex_main(int argc, char **argv)
          const unsigned char *p = px + 4 * (y * tp + x);
          unsigned off = 0, tol = linear ? tol_linear : tol_nearest;
 
-         if (op == TEXOP_DEP)
+         if (TEXOP_IS_DEP(op))
             u = u * TEX_DEP_SCALE + TEX_DEP_BIAS, v = v * TEX_DEP_SCALE + TEX_DEP_BIAS;
          tex_sample(&lv[lvl_ref], wrap, linear, u, v, s);
          if (op == TEXOP_MUL || op == TEXOP_COL || op == TEXOP_COLM)
@@ -1341,7 +1374,7 @@ tex_main(int argc, char **argv)
    printf("sgx_tri544 (tex=%s %ux%u, filter=%s, wrap=%s%s, op=%s, level %u): %u of %u pixels off by more than %u, "
           "the largest %u; glGetError %#x\n", f->name, w, h, linear ? "linear" : "nearest",
           wrap == GL_REPEAT ? "repeat" : wrap == GL_MIRRORED_REPEAT ? "mirror" : "clamp",
-          mips ? ", mips" : "", op == TEXOP_MUL ? "mul" : op == TEXOP_DEP ? "dep" : op == TEXOP_COL ? "col" : op == TEXOP_COLM ? "colm" : "plain", lvl_ref, bad, tp * tp,
+          mips ? ", mips" : "", op == TEXOP_MUL ? "mul" : op == TEXOP_DEP ? "dep" : op == TEXOP_DEPBIAS ? "depbias" : op == TEXOP_DEPLOD ? "deplod" : op == TEXOP_COL ? "col" : op == TEXOP_COLM ? "colm" : "plain", lvl_ref, bad, tp * tp,
           linear ? tol_linear : tol_nearest, worst, glGetError());
    if (alts)
       for (unsigned m = 0; m < TEXALT_COUNT; m++)

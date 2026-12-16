@@ -1636,3 +1636,94 @@ TEST_F(sgx2_dep_wrap_test, plain_sample_beside_a_computed_one_is_dependent_too)
       frc++;
    EXPECT_EQ(frc, 4u) << text();
 }
+
+/*
+ * A cube read at a computed coordinate, and a bias or an lod: smp.3d for a cube, with the lod mode
+ * and a second source for the value (usse2-isa.md "The mode field"; probable, no run yet). The
+ * cube's coordinate is three registers with the texel over the first; the value goes in the pair
+ * after them.
+ */
+class sgx2_dep_lod_test : public sgx2_dep_wrap_test {
+ protected:
+   nir_def *tex_with(nir_variable *smp, nir_def *coord, nir_texop op, nir_def *value, bool cube)
+   {
+      nir_deref_instr *sd = nir_build_deref_var(&b, smp);
+      struct nir_tex_builder tb = {};
+
+      tb.coord = coord;
+      tb.texture_deref = sd;
+      tb.sampler_deref = sd;
+      tb.dim = cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D;
+      tb.dest_type = nir_type_float32;
+      if (op != nir_texop_tex)
+         tb.lod = value; /* (the builder has no bias: made as an lod, then turned into one) */
+      nir_def *d = nir_build_tex_struct(&b, op == nir_texop_tex ? op : nir_texop_txl, tb);
+
+      if (op == nir_texop_txb) {
+         nir_tex_instr *t = nir_instr_as_tex(nir_def_instr(d));
+
+         t->op = nir_texop_txb;
+         for (unsigned k = 0; k < t->num_srcs; k++)
+            if (t->src[k].src_type == nir_tex_src_lod)
+               t->src[k].src_type = nir_tex_src_bias;
+      }
+      return d;
+   }
+
+   std::string compile_read(bool cube, nir_texop op)
+   {
+      unsigned comps = cube ? 3 : 2;
+      nir_variable *uv = varying("uv", 4, VARYING_SLOT_VAR0);
+      nir_variable *smp = var(nir_var_uniform,
+         glsl_sampler_type(cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+         "t", -1);
+
+      words[0][0] = DEP_WRAP_T0_REPEAT;
+      extra_opts.tex_bgra = 1;
+      extra_opts.dep_tex_mask = 1;
+      extra_opts.dep_tex_words = words;
+      extra_opts.dep_state_sa = true;
+      extra_opts.uniform_immediates = true;
+      nir_def *v = nir_load_var(&b, uv);
+      nir_def *coord = nir_fadd_imm(&b, nir_trim_vector(&b, v, comps), 0.25);
+      nir_def *value = op == nir_texop_tex ? NULL : nir_channel(&b, v, 3);
+
+      colour(tex_with(smp, coord, op, value, cube));
+      return compile() ? text() : std::string("FAILED: ") + out.log;
+   }
+};
+
+TEST_F(sgx2_dep_lod_test, cube_read_at_a_computed_coordinate_is_smp_3d)
+{
+   std::string t = compile_read(true, nir_texop_tex);
+
+   EXPECT_NE(t.find("smp.3d pa"), std::string::npos) << t;
+   EXPECT_EQ(t.find("FAILED"), std::string::npos) << t;
+   EXPECT_EQ(out.dep_tex_read, 1u);
+   EXPECT_EQ(out.n_dep_sa, 4u);
+}
+
+TEST_F(sgx2_dep_lod_test, bias_is_smp_2d_bias_with_its_value_in_the_pair_after_the_coordinate)
+{
+   std::string t = compile_read(false, nir_texop_txb);
+
+   EXPECT_EQ(t.find("FAILED"), std::string::npos) << t;
+   EXPECT_NE(t.find("smp.2d.bias pa"), std::string::npos) << t;
+   EXPECT_EQ(t.find("skipinv]\nwdf"), std::string::npos) << t;
+}
+
+TEST_F(sgx2_dep_lod_test, explicit_lod_is_smp_2d_lod)
+{
+   std::string t = compile_read(false, nir_texop_txl);
+
+   EXPECT_EQ(t.find("FAILED"), std::string::npos) << t;
+   EXPECT_NE(t.find("smp.2d.lod pa"), std::string::npos) << t;
+}
+
+TEST_F(sgx2_dep_lod_test, cube_bias_is_smp_3d_bias)
+{
+   std::string t = compile_read(true, nir_texop_txb);
+
+   EXPECT_EQ(t.find("FAILED"), std::string::npos) << t;
+   EXPECT_NE(t.find("smp.3d.bias pa"), std::string::npos) << t;
+}

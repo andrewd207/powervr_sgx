@@ -1376,6 +1376,33 @@ only_sample_coords(nir_def *def, unsigned depth)
    return true;
 }
 
+/* SGX_DEP_CLAMP (a probe): a computed texture coordinate is clamped into [0, DEP_CLAMP_MAX]
+ * before the sample, for the dependent read whose smp may fault on coordinates at or past the
+ * edge (the TPU's clamp-mode wrap on a dependent read is not known to apply). Right only for
+ * clamp-to-edge wraps. */
+#define DEP_CLAMP_ENV "SGX_DEP_CLAMP"
+#define DEP_CLAMP_MAX (1.0f - 1.0f / 16384.0f)
+
+static bool
+clamp_dep_coord(nir_builder *b, nir_instr *instr, void *data)
+{
+   (void)data;
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+
+   if (ci < 0 || tex->op != nir_texop_tex || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+       nir_def_instr(tex->src[ci].src.ssa)->type != nir_instr_type_alu)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *c = tex->src[ci].src.ssa;
+   nir_def *lo = nir_fmax(b, c, nir_imm_float(b, 0.0f));
+
+   nir_src_rewrite(&tex->src[ci].src, nir_fmin(b, lo, nir_imm_float(b, DEP_CLAMP_MAX)));
+   return true;
+}
+
 #define SAMPLE_COORD_ALU_DEPTH 3u
 
 /* A noperspective input that only picks a texture's coordinate is smooth (the texture unit
@@ -4941,6 +4968,8 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       so->flat_inputs = flat_only_inputs(nir, fs_vary);
    remap_legacy_varyings(nir, fs_vary);
    demote_sample_noperspective(nir);
+   if (getenv(DEP_CLAMP_ENV) && nir->info.stage == MESA_SHADER_FRAGMENT)
+      nir_shader_instructions_pass(nir, clamp_dep_coord, nir_metadata_control_flow, NULL);
    /* (names the variables the way the list does) */
    assign_varyings(nir, &vary, false, !screen->core->host_tiled);
    bool sprite = fs_vary && fs_vary->point_size;

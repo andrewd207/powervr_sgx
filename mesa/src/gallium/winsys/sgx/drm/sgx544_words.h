@@ -586,9 +586,11 @@
  * output field.
  */
 /* The window above this is refused. 32 ran (kmscube's lit vertex
- * program: 12 attribute dwords + 20 temporaries, sgx544-a31.md round 37); past
- * 32 is untried. */
-#define SGX544_VDM_DRAW_WINDOW_REGS_MAX    32u
+ * program: 12 attribute dwords + 20 temporaries, sgx544-a31.md round 37);
+ * 36/40 confirmed on hardware (dEQP draws of 36 and 40 registers draw right);
+ * 41-64 untested until the vertex-window probe (registers near the top of
+ * a 48 and a 64 window) has run. */
+#define SGX544_VDM_DRAW_WINDOW_REGS_MAX    64u
 
 #define SGX544_VDM_DRAW_WORDS              6u
 #define SGX544_VDM_DRAW_W0_RAW_TRIANGLES   0x81c00000u

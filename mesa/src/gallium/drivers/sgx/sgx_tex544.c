@@ -35,6 +35,11 @@ static const struct {
 } formats[] = {
    {PIPE_FORMAT_R8G8B8A8_UNORM,
     {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
+   /* the bytes as they are: a B, G, R, A texture reads back in the colour output's own order */
+   {PIPE_FORMAT_B8G8R8A8_UNORM,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
+   {PIPE_FORMAT_B8G8R8X8_UNORM,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, true, 4, 1, 1}},
    {PIPE_FORMAT_R8G8B8X8_UNORM,
     {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, true, 4, 1, 1}},
    {PIPE_FORMAT_B5G6R5_UNORM,

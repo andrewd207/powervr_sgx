@@ -33,6 +33,13 @@ bool sgx_tex_volume(const struct pipe_resource *prsc);
 bool sgx_tex_twiddled(const struct pipe_resource *prsc, unsigned w, unsigned h);
 /* a 2D texture the SGX544 samples, laid out as sgx_tex544.h says */
 bool sgx_tex544_layout(const struct pipe_resource *prsc);
+
+/* a 2D texture the SGX544 samples from a twiddled copy of its CPU data, because it is
+ * also a render target (its own copy is laid out for the PBE) */
+bool sgx_tex544_shadowed(const struct pipe_resource *prsc);
+struct sgx_resource;
+/* that copy's device address, made or brought up to date; 0, with a reason in *why */
+uint32_t sgx_tex544_shadow(struct sgx_resource *res, const char **why);
 void sgx_tex_set_tail(struct sgx_resource *res, unsigned l);
 
 /* a buffer texture's format (GL_ARB_texture_buffer_object): a plain one of

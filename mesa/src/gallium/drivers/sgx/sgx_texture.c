@@ -705,6 +705,60 @@ sgx_tex544_layout(const struct pipe_resource *prsc)
           sgx544_tex_format(prsc->format, NULL);
 }
 
+
+bool
+sgx_tex544_shadowed(const struct pipe_resource *prsc)
+{
+   return sgx_screen(prsc->screen)->core->usse == SGX_USSE2 &&
+          prsc->target == PIPE_TEXTURE_2D && prsc->array_size == 1 && prsc->nr_samples <= 1 &&
+          (prsc->bind & PIPE_BIND_RENDER_TARGET) &&
+          !(prsc->bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) &&
+          sgx544_tex_format(prsc->format, NULL);
+}
+
+uint32_t
+sgx_tex544_shadow(struct sgx_resource *res, const char **why)
+{
+   struct sgx_screen *screen = sgx_screen(res->base.screen);
+   struct sgx544_tex_fmt f;
+   size_t bytes;
+
+   if (!sgx544_tex_format(res->base.format, &f) || !res->data || !res->texture) {
+      *why = "it has no CPU copy to make the sampled layout from";
+      return 0;
+   }
+   if (res->rendered) {
+      *why = "it was rendered into, and only its CPU copy can be re-laid out for sampling";
+      return 0;
+   }
+   bytes = sgx544_tex_chain_bytes(&f, res->base.width0, res->base.height0, res->base.last_level);
+   if (!res->shadow544.va) {
+      int e;
+
+      simple_mtx_lock(&screen->lock);
+      e = sgxws_bo_alloc(screen->dev, &res->shadow544, SGXWS_MEM_TEXTURE,
+                         align(MAX2(bytes, 1), 4096), 0x1000);
+      simple_mtx_unlock(&screen->lock);
+      if (e) {
+         *why = "the sampled copy could not be allocated";
+         return 0;
+      }
+      res->shadow544_gen = res->write_gen544 - 1;
+   }
+   if (res->shadow544_gen != res->write_gen544) {
+      for (unsigned l = 0; l <= res->base.last_level; l++) {
+         unsigned w = u_minify(res->base.width0, l), h = u_minify(res->base.height0, l);
+
+         sgx544_tex_encode_box(&f, w, h,
+                               (uint8_t *)res->shadow544.map +
+                                  sgx544_tex_level_offset(&f, res->base.width0, res->base.height0, l),
+                               (const uint8_t *)res->data + res->level_offset[l],
+                               util_format_get_stride(res->base.format, w), 0, 0, ~0u, ~0u);
+      }
+      res->shadow544_gen = res->write_gen544;
+   }
+   return res->shadow544.va;
+}
 size_t
 sgx_tex_offset(const struct pipe_resource *prsc, unsigned level, unsigned layer)
 {

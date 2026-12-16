@@ -373,7 +373,7 @@ test_refused(void)
    CHECK(!sgx544_tex_words_raw(&f, SGX544_T1_SIZE_MAX + 1, 16, &s, BASE_VA, t),
          "a size past T1 has a word");
    CHECK(sgx544_tex_words_raw(&f, SGX544_T1_SIZE_MAX, 16, &s, BASE_VA, t), "4096 wide has none");
-   CHECK(!sgx544_tex_format(PIPE_FORMAT_B8G8R8A8_UNORM, NULL), "BGRA8 is not a texture here");
+   CHECK(sgx544_tex_format(PIPE_FORMAT_B8G8R8A8_UNORM, NULL), "BGRA8 is read as its bytes are");
    CHECK(!sgx544_tex_format(PIPE_FORMAT_Z24_UNORM_S8_UINT, NULL), "depth is not a texture here");
 }
 

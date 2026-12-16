@@ -14,6 +14,7 @@
  */
 
 #include "util/format/u_format.h"
+#include "util/u_dump.h"
 #include "util/u_math.h"
 #include "util/u_prim.h"
 
@@ -82,18 +83,36 @@ sample_words(struct sgx_context *ctx, const struct sgx_pipe_shader *fs,
       const struct pipe_sampler_view *view = unit < PIPE_MAX_SHADER_SAMPLER_VIEWS ? ctx->views[unit] : NULL;
       const struct pipe_sampler_state *ss = unit < PIPE_MAX_SAMPLERS ? ctx->samplers[unit] : NULL;
       const char *why = NULL;
-      const struct sgx_resource *res;
+      struct sgx_resource *res = NULL;
+      struct sgx544_tex_fmt f;
+      uint32_t va = 0;
 
-      if (!view || !view->texture || !ss)
+      if (!view || !view->texture || !ss) {
          why = "no texture or sampler is bound";
-      else if (view->target != PIPE_TEXTURE_2D || !sgx_tex544_layout(view->texture))
+      } else if (view->target != PIPE_TEXTURE_2D ||
+                 (!sgx_tex544_layout(view->texture) && !sgx_tex544_shadowed(view->texture))) {
+         fprintf(stderr, "sgx: SGX544: texture unit %u: view target %s, texture target %s, format %s, bind %#x\n",
+                 unit, util_str_tex_target(view->target, true),
+                 util_str_tex_target(view->texture->target, true),
+                 util_format_short_name(view->texture->format), view->texture->bind);
          why = "it is not a 2D texture of a format the SGX544 samples";
-      else if (!(res = sgx_resource(view->texture))->texture || !res->bo.va)
-         why = "it has no device copy";
-      else if (!sgx544_tex_words(view, ss,
-                                 res->bo.va + sgx_tex_offset(view->texture, view->u.tex.first_level, 0),
-                                 tex[k]))
-         why = "its size or wrap mode has no texture word";
+      } else if (!sgx544_tex_format(view->texture->format, &f)) {
+         why = "its format has no texture word";
+      } else {
+         res = sgx_resource(view->texture);
+         if (sgx_tex544_layout(view->texture))
+            va = res->texture ? res->bo.va : 0;
+         else
+            va = sgx_tex544_shadow(res, &why);
+         if (!va && !why)
+            why = "it has no device copy";
+         else if (va && !sgx544_tex_words(view, ss,
+                                          va + sgx544_tex_level_offset(&f, view->texture->width0,
+                                                                       view->texture->height0,
+                                                                       view->u.tex.first_level),
+                                          tex[k]))
+            why = "its size or wrap mode has no texture word";
+      }
       if (why) {
          if (!ctx->warned_prim)
             fprintf(stderr, "sgx: SGX544: texture unit %u: %s: not drawn\n", unit, why);

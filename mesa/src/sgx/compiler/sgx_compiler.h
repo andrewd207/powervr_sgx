@@ -70,6 +70,48 @@ struct sgx_layout {
 #define SGX_DEP_TEX_UNITS 16u
 #define SGX_DEP_SA_MAX    16u /* state words in sa: four a read, up to four reads */
 
+/* A GL blend factor for the SGX544 pixel epilogue (sgx2_compile.c). */
+enum sgx2_blend_factor {
+   SGX2_BLEND_FACTOR_ZERO,
+   SGX2_BLEND_FACTOR_ONE,
+   SGX2_BLEND_FACTOR_SRC_COLOR,
+   SGX2_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+   SGX2_BLEND_FACTOR_SRC_ALPHA,
+   SGX2_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+   SGX2_BLEND_FACTOR_DST_COLOR,
+   SGX2_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
+   SGX2_BLEND_FACTOR_DST_ALPHA,
+   SGX2_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+   SGX2_BLEND_FACTOR_SRC_ALPHA_SATURATE,
+   SGX2_BLEND_FACTOR_CONST_COLOR,
+   SGX2_BLEND_FACTOR_ONE_MINUS_CONST_COLOR,
+   SGX2_BLEND_FACTOR_CONST_ALPHA,
+   SGX2_BLEND_FACTOR_ONE_MINUS_CONST_ALPHA,
+   SGX2_BLEND_FACTOR_MAX,
+};
+
+/* A GL blend equation for the SGX544 pixel epilogue. */
+enum sgx2_blend_func {
+   SGX2_BLEND_FUNC_ADD,
+   SGX2_BLEND_FUNC_SUBTRACT,
+   SGX2_BLEND_FUNC_REVERSE_SUBTRACT,
+   SGX2_BLEND_FUNC_MIN,
+   SGX2_BLEND_FUNC_MAX,
+   SGX2_BLEND_FUNC_COUNT,
+};
+
+/* The SGX544 pixel program's blend epilogue: an sop2 combining the
+ * program's colour with the tile's (o0), or sopwm products followed by an
+ * sop2 when a factor reads the blend colour or an equation needs them.
+ * colour is the blend colour packed BGRA8 (A << 24 | R << 16 | G << 8 | B). */
+struct sgx2_blend {
+   bool enable;
+   uint8_t rgb_func, alpha_func; /* enum sgx2_blend_func */
+   uint8_t rgb_src, rgb_dst;     /* enum sgx2_blend_factor */
+   uint8_t alpha_src, alpha_dst; /* enum sgx2_blend_factor */
+   uint32_t colour;
+};
+
 struct sgx_compile_options {
    const struct sgx_layout *layout; /* NULL: the compiler's own numbering */
    /* code for the SGX530 (ISA.md "SGX530"): the float 3-source and dot
@@ -219,6 +261,9 @@ struct sgx_compile_options {
    unsigned dep_smp_mask; /* the smp word's h12-15 (SGX_DEP_SMP_MASK): 0xc is the stock compiler's mark of a texel waited on and then used as floats (usse2-isa.md "The mask h12-15") */
    bool dep_coord_const;
    float dep_coord_const_val[2];
+   /* a USSE2 fragment program's blend epilogue (sgx2_compile.c); disabled:
+    * the program ends in nop [end] as before */
+   struct sgx2_blend blend;
 };
 
 /* nir_tex_instr.backend_flags: a texelFetch lowered to txl (the driver's

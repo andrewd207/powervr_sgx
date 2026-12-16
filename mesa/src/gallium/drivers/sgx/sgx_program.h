@@ -13,6 +13,7 @@ struct nir_shader_compiler_options;
 struct sgx_context;
 struct sgx_pipe_shader;
 struct sgxws_blend;
+struct sgx2_blend;
 
 const struct nir_shader_compiler_options *sgx_get_nir_options(bool host_tiled);
 uint32_t sgx_fs_program(struct sgx_context *ctx, struct sgx_pipe_shader *so,
@@ -49,5 +50,12 @@ struct sgx_pipe_shader *sgx_fs_for_ht(struct sgx_context *ctx, struct sgx_pipe_s
  * stand in for the SA load the draws do not have yet).  false if it cannot be
  * made */
 bool sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so);
+
+/* The SGX544 pixel program's blend epilogue for the bound blend state:
+ * false when blending is off or ONE/ZERO with ADD (opaque pass, no
+ * epilogue); true with *b filled when the epilogue is needed. An
+ * unrepresentable factor or equation leaves *b with an invalid value for
+ * the compiler to refuse. */
+bool sgx544_blend_options(const struct sgx_context *ctx, struct sgx2_blend *b);
 
 #endif

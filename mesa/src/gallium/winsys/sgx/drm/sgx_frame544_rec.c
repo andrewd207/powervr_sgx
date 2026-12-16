@@ -308,6 +308,9 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
 
       if (st->depth_func)
          r->ispa = sgx544_ispa(st->depth_func - SGXWS_NEVER, st->depth_write);
+      if (st->pass_type)
+         r->ispa = (r->ispa & ~SGX544_ISPA_PASS_TYPE_MASK) |
+                   FIELD_PREP(SGX544_ISPA_PASS_TYPE_MASK, st->pass_type);
       r->cull = mte_cull(st);
       sgx544_ta_viewport(st->vp_scale, st->vp_translate, r->viewport);
    } else {

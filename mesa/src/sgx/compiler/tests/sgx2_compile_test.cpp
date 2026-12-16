@@ -167,6 +167,213 @@ TEST_F(sgx2_compile_test, constant_colour)
    EXPECT_EQ(out.n_temps, 4u);
 }
 
+static struct sgx2_blend
+blend_opts(uint8_t rgb_func, uint8_t rgb_src, uint8_t rgb_dst,
+           uint8_t alpha_func, uint8_t alpha_src, uint8_t alpha_dst,
+           uint32_t colour = 0)
+{
+   return (struct sgx2_blend){
+      .enable = true,
+      .rgb_func = rgb_func,
+      .alpha_func = alpha_func,
+      .rgb_src = rgb_src,
+      .rgb_dst = rgb_dst,
+      .alpha_src = alpha_src,
+      .alpha_dst = alpha_dst,
+      .colour = colour,
+   };
+}
+
+/* the constant-colour body's four limms and pack, with the pack into pa0
+ * for a blended draw */
+static std::string
+blend_body(const std::string &tail)
+{
+   return std::string(START) +
+      "limm r0, #1065353216 [skipinv]\n"
+      "limm r1, #1056964608 [skipinv]\n"
+      "limm r2, #1048576000 [skipinv]\n"
+      "limm r3, #1065353216 [skipinv]\n"
+      "pck pa0, r0.zyxw, r2\n" +
+      tail;
+}
+
+/* blend disabled: the program is unchanged, ending in nop [end] */
+TEST_F(sgx2_compile_test, blend_disabled_unchanged)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend.enable = false;
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "limm r0, #1065353216 [skipinv]\n"
+      "limm r1, #1056964608 [skipinv]\n"
+      "limm r2, #1048576000 [skipinv]\n"
+      "limm r3, #1065353216 [skipinv]\n"
+      "pck o0, r0.zyxw, r2\n"
+   ));
+}
+
+/* SRC_ALPHA / ONE_MINUS_SRC_ALPHA, ADD */
+TEST_F(sgx2_compile_test, blend_src_alpha_one_minus_src_alpha)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_SRC_ALPHA,
+                                 SGX2_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                                 SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_SRC_ALPHA,
+                                 SGX2_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), blend_body(
+      "sop2 o0, pa0, o0 [skipinv end_guess c1=s1a c2=1-s1a a1=s1a a2=1-s1a]\n"));
+}
+
+/* ONE / ONE, ADD */
+TEST_F(sgx2_compile_test, blend_one_one)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ONE,
+                                 SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ONE);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), blend_body(
+      "sop2 o0, pa0, o0 [skipinv end_guess c1=one c2=one a1=one a2=one]\n"));
+}
+
+/* ONE / ONE, FUNC_SUBTRACT */
+TEST_F(sgx2_compile_test, blend_subtract)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_SUBTRACT,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ONE,
+                                 SGX2_BLEND_FUNC_SUBTRACT,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ONE);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), blend_body(
+      "sop2 o0, pa0, o0 [skipinv end_guess c1=one c2=one cop=sub a1=one a2=one aop=sub]\n"));
+}
+
+/* ONE / ONE, FUNC_REVERSE_SUBTRACT: the operands trade places */
+TEST_F(sgx2_compile_test, blend_reverse_subtract)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_REVERSE_SUBTRACT,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ONE,
+                                 SGX2_BLEND_FUNC_REVERSE_SUBTRACT,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ONE);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), blend_body(
+      "sop2 o0, o0, pa0 [skipinv end_guess c1=one c2=one cop=sub a1=one a2=one aop=sub]\n"));
+}
+
+/* separate RGB and alpha factors */
+TEST_F(sgx2_compile_test, blend_separate_factors)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_SRC_ALPHA,
+                                 SGX2_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                                 SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ZERO);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), blend_body(
+      "sop2 o0, pa0, o0 [skipinv end_guess c1=s1a c2=1-s1a a1=one a2=zero]\n"));
+}
+
+/* SRC_ALPHA_SATURATE's colour selector is asat, its alpha factor is one */
+TEST_F(sgx2_compile_test, blend_saturate)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_SRC_ALPHA_SATURATE,
+                                 SGX2_BLEND_FACTOR_ONE,
+                                 SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ZERO);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), blend_body(
+      "sop2 o0, pa0, o0 [skipinv end_guess c1=asat c2=one a1=one a2=zero]\n"));
+}
+
+/* CONSTANT_COLOR / ZERO: the blend colour is an immediate in r2 and the
+ * factors are multiplied out with sopwm before the final sop2 */
+TEST_F(sgx2_compile_test, blend_constant_color_zero)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_CONST_COLOR,
+                                 SGX2_BLEND_FACTOR_ZERO,
+                                 SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ZERO,
+                                 0xff4080bfu);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), blend_body(
+      "limm r2, #4282417343 [skipinv]\n"
+      "sopwm r0, pa0, r2 [skipinv c1=s2 c2=zero]\n"
+      "sopwm r1, pa0, o0 [skipinv c1=zero c2=zero]\n"
+      "sopwm r0, pa0, pa0 [skipinv mask=8 c1=one c2=zero]\n"
+      "sopwm r1, pa0, o0 [skipinv mask=8 c1=zero c2=zero]\n"
+      "sop2 o0, r0, r1 [skipinv end_guess c1=one c2=one a1=one a2=one]\n"));
+}
+
+/* RGB SUBTRACT with alpha REVERSE_SUBTRACT: the products trade the alpha
+ * byte between r0 and r1 (atrade) so one final sop2 subtracts both ways */
+TEST_F(sgx2_compile_test, blend_mixed_subtract_reverse)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_SUBTRACT,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ONE,
+                                 SGX2_BLEND_FUNC_REVERSE_SUBTRACT,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ONE);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), blend_body(
+      "sopwm r0, pa0, pa0 [skipinv c1=one c2=zero]\n"
+      "sopwm r1, pa0, o0 [skipinv c1=zero c2=one]\n"
+      "sopwm r1, pa0, pa0 [skipinv mask=8 c1=one c2=zero]\n"
+      "sopwm r0, pa0, o0 [skipinv mask=8 c1=zero c2=one]\n"
+      "sop2 o0, r0, r1 [skipinv end_guess c1=one c2=one cop=sub a1=one a2=one aop=sub]\n"));
+}
+
+/* a reverse subtract with SRC_ALPHA_SATURATE: asat cannot be traded by
+ * swapping the sop2 operands, so the products form it first */
+TEST_F(sgx2_compile_test, blend_reverse_saturate)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_REVERSE_SUBTRACT,
+                                 SGX2_BLEND_FACTOR_SRC_ALPHA_SATURATE,
+                                 SGX2_BLEND_FACTOR_ONE,
+                                 SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ZERO);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), blend_body(
+      "sopwm r0, pa0, o0 [skipinv c1=asat c2=zero]\n"
+      "sopwm r1, pa0, o0 [skipinv c1=zero c2=one]\n"
+      "sopwm r0, pa0, pa0 [skipinv mask=8 c1=one c2=zero]\n"
+      "sopwm r1, pa0, o0 [skipinv mask=8 c1=zero c2=zero]\n"
+      "sop2 o0, r1, r0 [skipinv end_guess c1=one c2=one cop=sub a1=one a2=one]\n"));
+}
+
+/* CONSTANT_ALPHA / ONE_MINUS_CONSTANT_ALPHA: the alpha selector forms */
+TEST_F(sgx2_compile_test, blend_constant_alpha)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_CONST_ALPHA,
+                                 SGX2_BLEND_FACTOR_ONE_MINUS_CONST_ALPHA,
+                                 SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_CONST_ALPHA,
+                                 SGX2_BLEND_FACTOR_ONE_MINUS_CONST_ALPHA,
+                                 0x604080bfu);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), blend_body(
+      "limm r2, #1614839999 [skipinv]\n"
+      "sopwm r0, pa0, r2 [skipinv c1=s2a c2=zero]\n"
+      "sopwm r1, r2, o0 [skipinv c1=zero c2=1-s1a]\n"
+      "sopwm r0, pa0, r2 [skipinv mask=8 c1=s2a c2=zero]\n"
+      "sopwm r1, r2, o0 [skipinv mask=8 c1=zero c2=1-s1a]\n"
+      "sop2 o0, r0, r1 [skipinv end_guess c1=one c2=one a1=one a2=one]\n"));
+}
+
 TEST_F(sgx2_compile_test, varying_passthrough)
 {
    nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);

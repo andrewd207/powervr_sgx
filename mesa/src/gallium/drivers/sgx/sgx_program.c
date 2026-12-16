@@ -5103,6 +5103,16 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          const char *sx = getenv("SGX_DEP_SMP_XOR"); /* hex: bits flipped in the smp words */
 
          opts.dep_pa0 = getenv("SGX_DEP_PA0") != NULL;
+         /* the state limms first, so the quad is not the coordinate arithmetic's registers (the
+          * right column of the 2-core run sampled correctly with it; SGX_DEP_VARIANT=0 is the
+          * old order) */
+         opts.dep_variant = SGX_DEP_VARIANT_STATE_FIRST;
+         if (getenv("SGX_DEP_STATE_REG"))
+            opts.dep_state_reg = (unsigned)atoi(getenv("SGX_DEP_STATE_REG"));
+         if (getenv("SGX_DEP_STATE_PA")) {
+            opts.dep_state_in_pa = true;
+            opts.dep_state_pa = (unsigned)atoi(getenv("SGX_DEP_STATE_PA"));
+         }
          if (getenv("SGX_DEP_VARIANT"))
             opts.dep_variant = (unsigned)strtoul(getenv("SGX_DEP_VARIANT"), NULL, 16);
          if (sx)

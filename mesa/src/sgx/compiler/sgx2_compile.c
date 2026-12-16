@@ -190,6 +190,7 @@ struct s2_vreg {
    unsigned size; /* registers */
    int phys;      /* first register (even), -1 unplaced */
    int first, last;
+   unsigned min_reg; /* not placed below this register (the dependent read's state probe) */
 };
 
 /*
@@ -324,6 +325,7 @@ struct s2_ctx {
    unsigned n_dep;
    uint32_t dep_units;
    int dep_colour_pa;
+   unsigned pa_extra; /* pa registers past the iterations and the coordinate pairs the program uses */
 };
 
 /* ------------------------------------------------------------------------
@@ -1817,9 +1819,22 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    if (var & SGX_DEP_VARIANT_PAD)
       for (unsigned k = 0; k < S2_DEP_PAD_NOPS; k++)
          s2_add(s, SGX2_ISA_OPC_NOP)->in.nosched = true;
-   unsigned t = s2_new_vreg(s, S2_DEP_TEX_STATE_REGS);
+   /* the state quad: temporaries (not below dep_state_reg), or a pa quad (a probe: the smp may
+    * address a temporary absolutely, where a shared register is the stock form's) */
+   unsigned t = 0;
+   struct s2_ref state;
+
+   if (c->opts->dep_state_in_pa) {
+      state = s2_ref(S2_PA, c->opts->dep_state_pa);
+      s->pa_extra = MAX2(s->pa_extra, c->opts->dep_state_pa + S2_DEP_TEX_STATE_REGS);
+   } else {
+      t = s2_new_vreg(s, S2_DEP_TEX_STATE_REGS);
+      s2_vreg(s, t)->min_reg = c->opts->dep_state_reg;
+      state = s2_vref(t, 0);
+   }
    for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++) {
-      s2_limm(s, s2_vref(t, k), words[k]);
+      s2_limm(s, c->opts->dep_state_in_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
+              words[k]);
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
 
       l->in.nosched |= !!(var & SGX_DEP_VARIANT_NOSCHED);
@@ -1837,7 +1852,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    i->in.dim = S2_SMP_DIM_2D;
    i->dst = s2_ref(S2_PA, pa);
    i->src[0] = s2_ref(S2_PA, pa);
-   i->src[1] = s2_vref(t, 0);
+   i->src[1] = state;
    i->src[2] = s2_ref(S2_IMM, 0); /* no lod or bias source */
    s2_add(s, SGX2_ISA_OPC_WDF);
    s->vals[tex->def.index].kind = S2_VAL_DEPTEXEL;
@@ -2221,7 +2236,7 @@ s2_allocate(struct s2_ctx *s)
       struct s2_vreg *v = order[k];
       unsigned np = DIV_ROUND_UP(v->size, S2_LANES);
       unsigned p;
-      for (p = 0; p + np <= ARRAY_SIZE(busy); p++) {
+      for (p = v->min_reg / S2_LANES; p + np <= ARRAY_SIZE(busy); p++) {
          bool free = true;
          for (unsigned j = 0; j < np; j++)
             free &= busy[p + j] < v->first;
@@ -2538,7 +2553,8 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          };
       return s2_dump(s, out);
    }
-   out->n_pa = s->n_dep ? ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS) + S2_DEP_COORD_REGS * s->n_dep
+   out->n_pa = s->n_dep ? MAX2(ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS) + S2_DEP_COORD_REGS * s->n_dep,
+                               s->pa_extra)
                         : c->n_pa_inputs;
    out->dep_tex_read = s->dep_units;
    out->n_iters = c->n_iters;

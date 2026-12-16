@@ -14,6 +14,7 @@
  */
 
 #include "util/format/u_format.h"
+#include "util/u_debug.h"
 #include "util/u_dump.h"
 #include "util/u_math.h"
 #include "util/u_prim.h"
@@ -104,6 +105,24 @@ sample_words(struct sgx_context *ctx, const struct sgx_pipe_shader *fs,
          why = "a cube view that starts above level 0 has no texture word";
       } else {
          res = sgx_resource(view->texture);
+         /* the probe (sgx_tri544 rtsample): a render target's own memory, sampled in the layout
+          * the environment names */
+         int probe = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_PROBE_LAYOUT_OFF);
+
+         if (probe != SGX544_PROBE_LAYOUT_OFF && res->texture && res->bo.va &&
+             (view->texture->bind & PIPE_BIND_RENDER_TARGET) &&
+             view->texture->target == PIPE_TEXTURE_2D && !view->u.tex.first_level &&
+             !sgx_tex_twiddled(view->texture, view->texture->width0, view->texture->height0)) {
+            unsigned pitch = sgx_tex_row_pitch(view->texture, view->texture->width0,
+                                               view->texture->height0);
+
+            if (sgx544_tex_words(view, ss, res->bo.va + sgx_tex_offset(view->texture, 0, 0), tex[k])) {
+               sgx544_tex_probe_layout(tex[k], (unsigned)probe, pitch);
+               fprintf(stderr, "sgx: SGX544 probe: unit %u, T0 %08x T1 %08x T2 %08x T3 %08x (pitch %u)\n",
+                       unit, tex[k][0], tex[k][1], tex[k][2], tex[k][3], pitch);
+               continue;
+            }
+         }
          if (sgx_tex544_layout(view->texture))
             va = res->texture ? res->bo.va : 0;
          else

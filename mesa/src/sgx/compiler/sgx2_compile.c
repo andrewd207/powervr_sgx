@@ -1115,6 +1115,47 @@ s2_cmp_only_for_ifs(nir_alu_instr *alu)
    return !list_is_empty(&alu->def.uses);
 }
 
+/*
+ * A move or a vector of consecutive iterated components (in_0.xy of a larger set, a vec2
+ * built from a vec4's first two) that only a sample reads is that run of pa registers itself: nothing is copied, and a
+ * sample whose coordinate is the first components of a set (the PDS iterates a set's leading
+ * components) finds the iteration it reads.
+ */
+static bool
+s2_alias_pa(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   bool vec = alu->op == nir_op_vec2 || alu->op == nir_op_vec3 || alu->op == nir_op_vec4;
+   unsigned n = alu->def.num_components;
+   struct s2_ref first = {0};
+
+   if (alu->op != nir_op_mov && !vec)
+      return false;
+   /* only a value a sample reads: other readers keep their copy into a temporary */
+   if (s->c->stage != MESA_SHADER_FRAGMENT || n < 2)
+      return false;
+   nir_foreach_use (use, &alu->def)
+      if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_tex)
+         return false;
+   if (!nir_legacy_chase_alu_dest(&alu->def).dest.is_ssa || nir_legacy_chase_alu_dest(&alu->def).fsat)
+      return false;
+   for (unsigned ch = 0; ch < n; ch++) {
+      nir_legacy_alu_src ls = nir_legacy_chase_alu_src(&alu->src[vec ? ch : 0], true);
+
+      if (!ls.src.is_ssa || ls.fabs || ls.fneg || s->vals[ls.src.ssa->index].kind != S2_VAL_PA)
+         return false;
+      struct s2_val *v = &s->vals[ls.src.ssa->index];
+      unsigned pa = v->n + ls.swizzle[vec ? 0 : ch];
+
+      if (ch == 0)
+         first.n = pa;
+      else if (pa != first.n + ch)
+         return false;
+   }
+   s->vals[alu->def.index].kind = S2_VAL_PA;
+   s->vals[alu->def.index].n = first.n;
+   return true;
+}
+
 static void
 s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
 {
@@ -1128,6 +1169,9 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
       return;
    }
    if (s2_cmp_only_for_ifs(alu))
+      return;
+
+   if (s2_alias_pa(s, alu))
       return;
 
    struct s2_dst d;

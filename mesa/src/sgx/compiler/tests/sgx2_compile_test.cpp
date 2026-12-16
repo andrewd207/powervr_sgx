@@ -857,6 +857,23 @@ TEST_F(sgx2_compile_test, texture_sample_is_colour_move)
    EXPECT_EQ(out.n_pa, 1u);
 }
 
+/* the coordinate is the first two components of a four-component varying (in_0.xy): the PDS
+ * iterates the set's leading components, so it is still the plain sample, with no copy */
+TEST_F(sgx2_compile_test, texture_coordinate_is_leading_components_of_a_larger_varying)
+{
+   nir_variable *uv = varying("uv", 4, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   colour(tex_of(b, smp, nir_trim_vector(&b, nir_load_var(&b, uv), 2)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program("or o0, pa0, #0 [skipinv]\n"));
+   ASSERT_EQ(out.n_iters, 1u);
+   EXPECT_EQ(out.iters[0].sample, 1u);
+   EXPECT_EQ(out.iters[0].comps, 2u);
+}
+
 /* a plain read of a unit in the other order (tex_bgra clear) is not the colour as its bytes
  * are: each channel is converted from F16 and the colour packed, so the red and blue land
  * in the right bytes. The F16 route (two registers per sample) carries it */

@@ -704,8 +704,28 @@ tex_wrap(GLenum m, int i, int n)
    return i < 0 ? 0 : i >= n ? n - 1 : i;
 }
 
+/* the alternative filter models "alt=" tries against the hardware's pixels (an NPOT texture's
+ * linear taps came out slightly off on the tablet): the reference as it is (0); the fraction
+ * and taps worked out at the padded power of two with the taps wrapped at the real size (1);
+ * the tap from the real size and the weight from the padded one (2); the weights rounded to
+ * 1/16 (3) and to 1/32 (4) */
+enum tex_alt { TEXALT_REAL, TEXALT_PADDED, TEXALT_PADDED_WEIGHT, TEXALT_Q16, TEXALT_Q32, TEXALT_COUNT };
+#define TEX_Q16_STEPS 16.0f
+#define TEX_Q32_STEPS 32.0f
+
+static unsigned
+tex_pot(unsigned n)
+{
+   unsigned p = 1;
+
+   while (p < n)
+      p <<= 1;
+   return p;
+}
+
 static void
-tex_sample(const struct tex_level *l, GLenum wrap, int linear, float u, float v, float out[4])
+tex_sample_alt(const struct tex_level *l, GLenum wrap, int linear, float u, float v, float out[4],
+               enum tex_alt alt)
 {
    if (!linear) {
       int x = tex_wrap(wrap, (int)floorf(u * l->w), l->w), y = tex_wrap(wrap, (int)floorf(v * l->h), l->h);
@@ -714,10 +734,26 @@ tex_sample(const struct tex_level *l, GLenum wrap, int linear, float u, float v,
          out[c] = l->rgba[4 * (y * l->w + x) + c];
       return;
    }
-   float fx = u * l->w - 0.5f, fy = v * l->h - 0.5f;
+   float sw = alt == TEXALT_PADDED ? (float)tex_pot(l->w) : (float)l->w;
+   float sh = alt == TEXALT_PADDED ? (float)tex_pot(l->h) : (float)l->h;
+   float fx = u * sw - 0.5f, fy = v * sh - 0.5f;
    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
    float ax = fx - x0, ay = fy - y0;
 
+   if (alt == TEXALT_PADDED_WEIGHT) {
+      float rx = u * l->w - 0.5f, ry = v * l->h - 0.5f;
+
+      x0 = (int)floorf(rx), y0 = (int)floorf(ry);
+      ax = (u * tex_pot(l->w) - 0.5f);
+      ax -= floorf(ax);
+      ay = (v * tex_pot(l->h) - 0.5f);
+      ay -= floorf(ay);
+   }
+   if (alt == TEXALT_Q16 || alt == TEXALT_Q32) {
+      float q = alt == TEXALT_Q16 ? TEX_Q16_STEPS : TEX_Q32_STEPS;
+
+      ax = floorf(ax * q + 0.5f) / q, ay = floorf(ay * q + 0.5f) / q;
+   }
    for (unsigned c = 0; c < 4; c++) {
       float t[2][2];
 
@@ -726,6 +762,12 @@ tex_sample(const struct tex_level *l, GLenum wrap, int linear, float u, float v,
             t[j][i] = l->rgba[4 * (tex_wrap(wrap, y0 + j, l->h) * l->w + tex_wrap(wrap, x0 + i, l->w)) + c];
       out[c] = (t[0][0] * (1 - ax) + t[0][1] * ax) * (1 - ay) + (t[1][0] * (1 - ax) + t[1][1] * ax) * ay;
    }
+}
+
+static void
+tex_sample(const struct tex_level *l, GLenum wrap, int linear, float u, float v, float out[4])
+{
+   tex_sample_alt(l, wrap, linear, u, v, out, TEXALT_REAL);
 }
 
 static int
@@ -737,6 +779,8 @@ tex_main(int argc, char **argv)
    GLenum wrap = GL_REPEAT;
    unsigned w = TEX_TARGET_PX, h = TEX_TARGET_PX, n_levels = 1, bad = 0;
    static struct tex_level lv[TEX_LEVELS_MAX];
+   int dump_row = -1, alts = 0;
+   unsigned alt_worst[TEXALT_COUNT] = {0}, alt_bad[TEXALT_COUNT] = {0};
    unsigned tol_nearest = TEX_TOL_NEAREST, tol_linear = TEX_TOL_LINEAR;
    static unsigned char px[TEX_TARGET_PX * TEX_TARGET_PX * 4];
    static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
@@ -775,6 +819,10 @@ tex_main(int argc, char **argv)
          h = *e == 'x' ? strtoul(e + 1, NULL, 10) : w;
       } else if (!strcmp(argv[i], "mips")) {
          mips = 1;
+      } else if (!strncmp(argv[i], "row=", 4)) {
+         dump_row = (int)strtol(argv[i] + 4, NULL, 10);
+      } else if (!strcmp(argv[i], "alt")) {
+         alts = 1;
       } else if (!strcmp(argv[i], "op=mul")) {
          op = TEXOP_MUL;
       } else if (!strcmp(argv[i], "op=dep")) {
@@ -784,7 +832,7 @@ tex_main(int argc, char **argv)
    if (!f || !w || !h || w > SIZE_PX_MAX || h > SIZE_PX_MAX ||
        (f->kind == TEXK_ETC1 && (w % 4 || h % 4 || mips))) {
       fprintf(stderr, "usage: sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 "
-                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep]\n"
+                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep] [alt] [row=N]\n"
                       "  (etc1: sides a multiple of 4, no mips)\n");
       return 2;
    }
@@ -875,6 +923,26 @@ tex_main(int argc, char **argv)
             off = di > off ? di : off;
          }
          worst = off > worst ? off : worst;
+         if (alts || (int)y == dump_row) {
+            /* each alternative model's worst channel error against this pixel */
+            float a[TEXALT_COUNT][4];
+
+            for (unsigned m = 0; m < TEXALT_COUNT; m++) {
+               unsigned o = 0;
+
+               tex_sample_alt(&lv[lvl_ref], wrap, linear, u, v, a[m], (enum tex_alt)m);
+               for (unsigned c = 0; c < 4; c++) {
+                  float d = fabsf(p[c] - a[m][c]);
+
+                  o = (unsigned)d > o ? (unsigned)d : o;
+               }
+               alt_worst[m] = o > alt_worst[m] ? o : alt_worst[m];
+               alt_bad[m] += o > (linear ? tol_linear : tol_nearest);
+            }
+            if ((int)y == dump_row)
+               printf("  row %u x %2u: got %3u,  ref %6.1f  padded %6.1f  padweight %6.1f  q16 %6.1f  q32 %6.1f  (red; u=%.4f)\n",
+                      y, x, p[0], a[0][0], a[1][0], a[2][0], a[3][0], a[4][0], u);
+         }
          if (off > tol && bad++ < TEX_ROWS_SHOWN)
             printf("  (%u,%u) got %02x%02x%02x%02x, reference %02x%02x%02x%02x\n", x, y, p[0], p[1],
                    p[2], p[3], (unsigned)(s[0] + 0.5f), (unsigned)(s[1] + 0.5f),
@@ -886,6 +954,11 @@ tex_main(int argc, char **argv)
           wrap == GL_REPEAT ? "repeat" : wrap == GL_MIRRORED_REPEAT ? "mirror" : "clamp",
           mips ? ", mips" : "", op == TEXOP_MUL ? "mul" : op == TEXOP_DEP ? "dep" : "plain", lvl_ref, bad, TEX_TARGET_PX * TEX_TARGET_PX,
           linear ? tol_linear : tol_nearest, worst, glGetError());
+   if (alts)
+      for (unsigned m = 0; m < TEXALT_COUNT; m++)
+         printf("  model %s: %u pixels off by more than %u, the largest %u\n",
+                m == TEXALT_REAL ? "real" : m == TEXALT_PADDED ? "padded" : m == TEXALT_PADDED_WEIGHT ? "padded-weight"
+                : m == TEXALT_Q16 ? "weights-1/16" : "weights-1/32", alt_bad[m], linear ? tol_linear : tol_nearest, alt_worst[m]);
    return bad ? 1 : 0;
 }
 

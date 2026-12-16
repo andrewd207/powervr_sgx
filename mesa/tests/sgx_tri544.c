@@ -616,11 +616,11 @@ static const char fs_tex_depbias_src[] =
    "varying vec2 v0;\n"
    "void main() { gl_FragColor = texture2D(s, v0 * 2.0 - 0.5, 0.0); }\n";
 static const char fs_tex_deplod_src[] =
-   "#extension GL_EXT_shader_texture_lod : enable\n"
-   "precision highp float;\n"
+   "#version 120\n"
+   "#extension GL_ARB_shader_texture_lod : enable\n"
    "uniform sampler2D s;\n"
    "varying vec2 v0;\n"
-   "void main() { gl_FragColor = texture2DLodEXT(s, v0 * 2.0 - 0.5, 0.0); }\n";
+   "void main() { gl_FragColor = texture2DLod(s, v0 * 2.0 - 0.5, 0.0); }\n";
 /* "op=col" and "op=colm": the texel times a per-vertex colour varying (a varying iterated beside
  * the sample, sgx544-a31.md round 47): the colour is the same at all four corners, so the
  * reference is the multiply of "op=mul"; "colm" declares it mediump */
@@ -1141,11 +1141,11 @@ tex_main(int argc, char **argv)
    unsigned alt_worst[TEXALT_COUNT] = {0}, alt_bad[TEXALT_COUNT] = {0};
    unsigned tol_nearest = TEX_TOL_NEAREST, tol_linear = TEX_TOL_LINEAR;
    static unsigned char px[TEX_TARGET_MAX_PX * TEX_TARGET_MAX_PX * 4];
-   static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+   EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
                                   EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
                                   EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
    EGLint sattr[] = {EGL_WIDTH, 0, EGL_HEIGHT, 0, EGL_NONE};
-   static const EGLint xattr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+   EGLint xattr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
    EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
    EGLConfig cfg;
    EGLint nc = 0;
@@ -1235,11 +1235,17 @@ tex_main(int argc, char **argv)
    for (unsigned k = 0; k < 4; k++)
       quad_uv[k][0] = k & 1 ? u1 : u0, quad_uv[k][1] = k & 2 ? v1 : v0;
 
+   /* "op=deplod" is a desktop GL context: GL_EXT_shader_texture_lod does not exist on GLES2 in Mesa
+    * (a fragment lod is ARB_shader_texture_lod, desktop only) */
+   if (op == TEXOP_DEPLOD) {
+      cattr[4] = EGL_OPENGL_BIT;
+      xattr[0] = EGL_NONE;
+   }
    if (!eglInitialize(dpy, NULL, NULL) || !eglChooseConfig(dpy, cattr, &cfg, 1, &nc) || !nc) {
       fprintf(stderr, "sgx_tri544: no EGL config\n");
       return 2;
    }
-   eglBindAPI(EGL_OPENGL_ES_API);
+   eglBindAPI(op == TEXOP_DEPLOD ? EGL_OPENGL_API : EGL_OPENGL_ES_API);
    sattr[1] = sattr[3] = (EGLint)tp;
    EGLSurface surf = eglCreatePbufferSurface(dpy, cfg, sattr);
    EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xattr);

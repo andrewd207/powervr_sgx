@@ -3650,7 +3650,8 @@ sgx_lower(struct sgx_ctx *c)
 
    NIR_PASS(_, s, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             type_size_vec4, 0);
-   if (c->opts->usse2 && c->opts->dep_tex_words && s->info.stage == MESA_SHADER_FRAGMENT)
+   if (c->opts->usse2 && c->opts->dep_tex_words && !c->opts->dep_wrap_off &&
+       s->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, s, lower_dep_wrap, c->opts);
    if (c->opts->poly_offset)
       NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_poly_offset,

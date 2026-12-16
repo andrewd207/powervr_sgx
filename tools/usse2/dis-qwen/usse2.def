@@ -148,9 +148,23 @@ lapc h27-31=0x1f h20-22=0 h6-8=2
 # 'f9200001' is wdf [drc=1], so the drc bit sits in the high word.
 wdf h27-31=0x1f h20-22=2 h24-26=1 drc:h0:p
 
-# smlsi: MOE control group, op 2. The page names only the src1 swizzle (h1)
-# and nosched (h18); the four '#' increments it brackets are not described.
-smlsi h27-31=0x1f h20-22=1 h24-26=2 swiz:h1:p nosched:h18:p
+# smlsi: MOE control group, op 2. The four operands are 8-bit values (dst,
+# src0, src1, src2) with a swizzle flag at h3, h2, h1, h0; nosched is h18
+# (usse2-isa.md "MOE: smlsi" gives the examples 01010101, 01014401, 0201ffff).
+smlsi h27-31=0x1f h20-22=1 h24-26=2 v0:l24-31:p v1:l16-23:p v2:l8-15:p v3:l0-7:p sw0:h3:p sw1:h2:p sw2:h1:p sw3:h0:p nosched:h18:p
+
+# emit: the task hand-off (hardware, usse2-isa.md "Settled on the hardware"
+# and the task notes). Three source slots, the target h14-15, end h18.
+emit h27-31=0x1f h20-22=2 h24-26=3 tgt:h14-15:p src0:reg:bank=h2+h19,num=l14-20,table=src0:p src1:reg:bank=l30-31+h17,num=l7-13,table=src:p src2:reg:bank=l28-29+h16,num=l0-6,table=src:p f3_20:l21:p nosched:h11:p end:h18:c f10:h10:p f12:h12:p f13:h13:p n:h0-1,h9:p imm:l22-27,h3-8,h22-23:imm:p
+
+# ldr/str: core register access with an immediate word index (hardware,
+# usse2-isa.md "Settled on the hardware"). ldr's destination counts pairs;
+# str's source is a plain temporary.
+ldr h27-31=0x1f h20-22=2 h24-26=6 l29=1 l30-31=0 h0-19=0x10000 l7-13=0 l21=0 idx:l0-6,l14-20:p dp:l22-28:p
+str h27-31=0x1f h20-22=2 h24-26=6 l29=1 l30-31=0 h0-19=0x90000 l21-28=0 idx:l0-6,l14-20:p sn:l7-13:p
+
+# fa440700: the one fixed word, needed after emit and at task end (hardware).
+fa440700 l0-31=0 h0-31=0xfa440700
 
 # limm: the other group, op 4. The immediate is one 32-bit field spread over
 # three ranges, each bit position backed by a corpus word (the temporary
@@ -203,23 +217,21 @@ rlp h27-31=0x0e dst:reg:bank=h0-1+h19,num=l21-27,table=dst:g src1:reg:bank=l30-3
 # unchanged: the 42 test/testmask words of the lab decode with these fields.
 #
 # 2026-12-14, hardware: the test's source fields count register PAIRS --
-# field n is r(2n), at least in bank r (usse2-isa.md, "Control flow on
-# hardware": r0 = 2, r2 = 3 gave all true for src1 field 0, src2 field 1;
-# the fields read r2, not r1). The slots are the SGX545's (the class is
-# usse1-fit in all 142 words), so the form names src1 and src2 with a pair
-# table, as the fma's fpsrc does: rpair/opair/papair for codes 0-2. The
-# hardware settled the pair numbering in bank r (the status); the o and pa
-# pair names follow the fma's analogy, and whether the test reads lane 1
-# at all is still open (lab/pairs probes). sa, idx, cg, '#' and i keep the
-# SGX545 names -- a pair has no meaning for an immediate. testmask stays
-# unnamed until the lab/pairs probes decide its numbering.
+# field n is r(2n), in bank r (usse2-isa.md, "Control flow on hardware":
+# r0 = 2, r2 = 3 gave all true for src1 field 0, src2 field 1; the fields
+# read r2, not r1). Bank o is single: field 1 is o1 (the page's register
+# numbering table). How pa and the other banks number is open, so papair
+# here is the pair analogy and not a hardware reading. sa, idx, cg, '#' and
+# i keep the SGX545 names -- a pair has no meaning for an immediate.
+# testmask's sources and destination count pairs in bank r on hardware; the
+# other banks follow the same open question as test.
 # --------------------------------------------------------------------------
 
 # The test's source pair table: the bank codes and extensions of the src
-# table above, with the three register banks numbered in pairs (rpair1 is
-# r2 and r3, as the fma's).
+# table above; bank r is paired (rpair1 is r2 and r3), bank o single, and
+# bank pa follows the pair analogy (open).
 bank tpair 0 rpair
-bank tpair 1 opair
+bank tpair 1 o
 bank tpair 2 papair
 bank tpair 3 sa
 bank tpair 4 idx
@@ -227,8 +239,38 @@ bank tpair 5 cg
 bank tpair 6 #
 bank tpair 7 i
 
-test h27-31=0x09 combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:pred:pdst:p src1:reg:bank=l30-31+h17,num=l7-13,table=tpair:c src2:reg:bank=l28-29+h16,num=l0-6,table=tpair:c chan:h4-6:g h12_15:h12-15:g
-testmask h27-31=0x0f combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:pred:pdst:p type:h4-5:p h12_15:h12-15:g
+# The select's mask register: l21-27 counts single registers and h0-1/h19 are
+# not bank bits (usse2-isa.md "0x05: select"), so every bank code names r.
+bank sel 0 r
+bank sel 1 r
+bank sel 2 r
+bank sel 3 r
+bank sel 4 r
+bank sel 5 r
+bank sel 6 r
+bank sel 7 r
+
+# Class 0x08's single-register destination: h0-1 bank, 0 r, 1 o, 2 pa, 3 b3_.
+bank sdst 0 r
+bank sdst 1 o
+bank sdst 2 pa
+bank sdst 3 b3_
+
+# testmask's destination bank: the dst slot's codes, bank r in pairs.
+bank tmaskdst 0 rpair
+bank tmaskdst 1 o
+bank tmaskdst 2 papair
+bank tmaskdst 3 idx
+bank tmaskdst 4 sa
+bank tmaskdst 5 g
+bank tmaskdst 6 idx
+bank tmaskdst 7 i
+
+test h27-31=0x09 combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:h2-3:pred:pdst:p src1:reg:bank=l30-31+h17,num=l7-13,table=tpair:c src2:reg:bank=l28-29+h16,num=l0-6,table=tpair:c chan:h4-6:g h12_15:h12-15:g skipinv:h23:p nosched:h22:p
+# testmask writes its mask into a register, never a predicate: h2-3 reads 0
+# (usse2-isa.md "test and testmask"). Its sources and destination count pairs
+# in bank r on hardware; the other banks follow the same open question as test.
+testmask h27-31=0x0f h2-3=0 combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p type:h4-5:p h12_15:h12-15:g skipinv:h23:p nosched:h22:p dst:reg:bank=h0-1+h19,num=l21-27,table=tmaskdst:c src1:reg:bank=l30-31+h17,num=l7-13,table=tpair:c src2:reg:bank=l28-29+h16,num=l0-6,table=tpair:c
 
 # --------------------------------------------------------------------------
 # 0x05, the select.
@@ -268,7 +310,7 @@ testmask h27-31=0x0f combine:h7:p zero:h8-9:p sign:h10-11:p aluop:l14-19:p pred:
 # left raw rather than guessed.
 # --------------------------------------------------------------------------
 
-sel h27-31=0x05 dst:reg:bank=h0-1+h19,num=l21-27,table=dst:p skipinv:h23:p
+sel h27-31=0x05 dst:reg:bank=h0-1+h19,num=l21-27,table=sel:p skipinv:h23:p
 
 # --------------------------------------------------------------------------
 # 0x14, 0x15, 0x1a, the integer classes: ima16, imae, ima32.
@@ -304,10 +346,13 @@ ima32 h27-31=0x1a dst:l21-27:p src0:l14-20:p src1:l7-13:p src2:l0-6:p
 
 # st: 'st.l.d sa0, sa10, pa0 [moe rpt=16]', 'st.l.d sa1, #32, pa0 [moe]',
 # 'st.a.d' to a probe page with offsets #0 and #1.
-st h27-31=0x1e mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c nosched:h22:p dst:reg:bank=h7,num=l21-27,table=onebit:p src0:reg:bank=h2+h18,num=l14-20,table=src0:p src1:l7-13:p data:l0-6:p
+st h27-31=0x1e l21-27=0 mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c nosched:h22:p skipinv:h23:p pred:h24-26:pred:p src0:reg:bank=h2+h18,num=l14-20,table=src0:p src1:reg:bank=l30-31+h17,num=l7-13,table=src:p src2:reg:bank=l28-29+h16,num=l0-6,table=src:p
 # ld: 'ld.l.d pa2, sa0, sa10 [moe rpt=2]', 'ld.a.q r0, sa0, c0 [rpt=2]',
-# 'ld.a.d r0, sa0, #0'.
-ld h27-31=0x1d mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c dst:reg:bank=h7,num=l21-27,table=onebit:p src0:reg:bank=h2+h18,num=l14-20,table=src0:p src1:l7-13:p data:l0-6:p
+# 'ld.a.d r0, sa0, #0'. h22 is nosched on stores only (usse2-isa.md).
+# The non-range form carries no src2: its slot is the fixed unused pattern
+# (l0-6 = 0, bank 2, extension h16 set), and the page's text leaves it out.
+ld h27-31=0x1d h6=0 l0-6=0 l28-29=2 h16=1 mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c skipinv:h23:p pred:h24-26:pred:p dst:reg:bank=h7,num=l21-27,table=onebit:p src0:reg:bank=h2+h18,num=l14-20,table=src0:p src1:reg:bank=l30-31+h17,num=l7-13,table=src:p
+ld h27-31=0x1d h6=1 mode:h10-11:p size:h4-5:c rpt:h12-15:p drc:h0:p moe:h21:c skipinv:h23:p pred:h24-26:pred:p dst:reg:bank=h7,num=l21-27,table=onebit:p src0:reg:bank=h2+h18,num=l14-20,table=src0:p src1:reg:bank=l30-31+h17,num=l7-13,table=src:p src2:reg:bank=l28-29+h16,num=l0-6,table=src:p
 
 # --------------------------------------------------------------------------
 # 0x1c, the texture-sample class: smp.
@@ -530,7 +575,13 @@ vmov h27-31=0x07 sel:l6,h3:p dstslot:l19-21:c
 # because it needs no z,w pair, not as a flag.
 movi h27-31=0x08 h0-1=0 l23-27=0x1f idst:l21-22:c srcxy:reg:bank=l30-31,num=l8-13,table=fpsrc:c srczw:reg:bank=l28-29,num=l1-6,table=fpsrc:c sel0:l0,l7:c sel1:l16-17:c sel2:l14-15:c sel3:l19-20:c mask:h2-5:p
 
-pck h27-31=0x08 srcxy:reg:bank=l30-31,num=l8-13,table=fpsrc:p srczw:reg:bank=l28-29,num=l1-6,table=fpsrc:p sel0:l0,l7:c sel1:l16-17:c sel2:l14-15:c sel3:l19-20:c mask:h2-5:c broadcast:h16:c
+# A move (h22 set) to an ordinary register. The page never saw one; the
+# destination field is the pack's single register.
+vmov h27-31=0x08 h22=1 dst:reg:bank=h0-1,num=l21-27,table=sdst:p srcxy:reg:bank=l30-31,num=l8-13,table=fpsrc:p srczw:reg:bank=l28-29,num=l1-6,table=fpsrc:p sel0:l0,l7:c sel1:l16-17:c sel2:l14-15:c sel3:l19-20:c mask:h2-5:p
+
+# The pack (h22 clear). Its destination is a single register in h0-1 (the
+# hardware settled the bank and single numbering), l21-27.
+pck h27-31=0x08 h22=0 dst:reg:bank=h0-1,num=l21-27,table=sdst:p srcxy:reg:bank=l30-31,num=l8-13,table=fpsrc:p srczw:reg:bank=l28-29,num=l1-6,table=fpsrc:p sel0:l0,l7:c sel1:l16-17:c sel2:l14-15:c sel3:l19-20:c mask:h2-5:c broadcast:h16:c
 
 # --------------------------------------------------------------------------
 # 0x06, the scalar functions.

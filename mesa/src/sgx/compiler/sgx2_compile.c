@@ -188,8 +188,9 @@ struct s2_ins {
 
 struct s2_vreg {
    unsigned size; /* registers */
-   int phys;      /* first register (even), -1 unplaced */
-   int first, last;
+   int *pairs;    /* the pair holding each two registers, -1 unplaced */
+   int *pfirst, *plast; /* live range of each pair, -1 unused */
+   bool contig;   /* its pairs must be in a row (a four-register run) */
    unsigned min_reg; /* not placed below this register (the dependent read's state probe) */
 };
 
@@ -353,7 +354,18 @@ s2_vreg(struct s2_ctx *s, unsigned v)
 static unsigned
 s2_new_vreg(struct s2_ctx *s, unsigned size)
 {
-   struct s2_vreg v = {.size = size, .phys = -1, .first = -1, .last = -1};
+   unsigned np = MAX2(DIV_ROUND_UP(size, S2_LANES), 1);
+   struct s2_vreg v = {.size = size, .pairs = NULL, .pfirst = NULL,
+                       .plast = NULL};
+
+   v.pairs = ralloc_array(s->c, int, np);
+   v.pfirst = ralloc_array(s->c, int, np);
+   v.plast = ralloc_array(s->c, int, np);
+   for (unsigned j = 0; j < np; j++) {
+      v.pairs[j] = -1;
+      v.pfirst[j] = -1;
+      v.plast[j] = -1;
+   }
    util_dynarray_append_typed(&s->vregs, struct s2_vreg, v);
    return util_dynarray_num_elements(&s->vregs, struct s2_vreg) - 1;
 }
@@ -1059,16 +1071,19 @@ s2_dot(struct s2_ctx *s, unsigned n, const struct s2_dst *d, nir_alu_instr *alu)
    uint8_t sel[S2_VEC4];
    if (run) {
       pa = s2_pair_base(a[0]);
-      if (pa.file == S2_V)
+      if (pa.file == S2_V) {
          pa.comp = e;
-      else
+         s2_vreg(s, pa.n)->contig = true;
+      } else {
          pa.n = e;
+      }
       neg ^= a[0].neg;
       a_abs = a[0].abs;
       for (unsigned k = 0; k < n; k++)
          sel[k] = s2_pos(&a[k]) - e;
    } else {
       unsigned t = s2_new_vreg(s, S2_VEC4);
+      s2_vreg(s, t)->contig = true;
       for (unsigned k = 0; k < n; k++) {
          s2_copy(s, s2_vref(t, k), a[k]);
          sel[k] = k;
@@ -1278,6 +1293,38 @@ s2_alias_pa(struct s2_ctx *s, nir_alu_instr *alu)
    return true;
 }
 
+/*
+ * A move or vector construction of constants: the value is the constants
+ * themselves, no register (a broadcast scalar in a vector op otherwise
+ * takes a whole vector vreg with one limm per component).
+ */
+static bool
+s2_fold_const_vec(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   bool vec = alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
+              alu->op == nir_op_vec4;
+   if (alu->op != nir_op_mov && !vec)
+      return false;
+   nir_legacy_alu_dest ld = nir_legacy_chase_alu_dest(&alu->def);
+   if (!ld.dest.is_ssa || ld.fsat || alu->def.num_components > S2_VEC4)
+      return false;
+   for (unsigned k = 0; k < (vec ? alu->def.num_components : 1); k++)
+      if (!nir_src_is_const(alu->src[k].src))
+         return false;
+   uint32_t k[S2_VEC4] = {0};
+   for (unsigned ch = 0; ch < alu->def.num_components; ch++) {
+      struct s2_ref r = vec ? s2_alu_src(s, alu, ch, 0)
+                            : s2_alu_src(s, alu, 0, ch);
+      if (r.file != S2_K)
+         return false;
+      k[ch] = r.n;
+   }
+   struct s2_val *v = &s->vals[alu->def.index];
+   v->kind = S2_VAL_K;
+   memcpy(v->k, k, sizeof(k));
+   return true;
+}
+
 static void
 s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
 {
@@ -1294,6 +1341,8 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
       return;
 
    if (s2_alias_pa(s, alu))
+      return;
+   if (s2_fold_const_vec(s, alu))
       return;
 
    struct s2_dst d;
@@ -1833,6 +1882,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    } else {
       t = s2_new_vreg(s, S2_DEP_TEX_STATE_REGS);
       s2_vreg(s, t)->min_reg = c->opts->dep_state_reg;
+      s2_vreg(s, t)->contig = true;
       state = s2_vref(t, 0);
    }
    for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++) {
@@ -2171,23 +2221,38 @@ s2_touch(struct s2_ctx *s, const struct s2_ref *r, unsigned ip)
    if (r->file != S2_V)
       return;
    struct s2_vreg *v = s2_vreg(s, r->n);
-   if (v->first < 0)
-      v->first = ip;
-   v->last = ip;
+   unsigned np = DIV_ROUND_UP(v->size, S2_LANES);
+   unsigned pair = r->comp / S2_LANES;
+
+   if (pair >= np)
+      pair = np - 1;
+   if (v->pfirst[pair] < 0)
+      v->pfirst[pair] = ip;
+   v->plast[pair] = ip;
 }
 
+struct s2_unit {
+   struct s2_vreg *v;
+   unsigned j;   /* first pair of the vreg the unit places */
+   unsigned np;  /* pairs it places (1 unless the vreg must be contiguous) */
+   int first, last;
+   unsigned minp;
+};
+
 static int
-s2_cmp_first(const void *a, const void *b)
+s2_cmp_unit_first(const void *a, const void *b)
 {
-   const struct s2_vreg *const *x = a, *const *y = b;
-   return (*x)->first - (*y)->first;
+   const struct s2_unit *x = a, *y = b;
+   return x->first - y->first;
 }
 
 /*
- * Linear scan over register pairs: each vreg takes ceil(size / 2) pairs in
- * a row, so its components keep their lanes. A pair is free again once the
- * last instruction that touches its vreg is past (not at it: an instruction
- * never writes a pair another of its operands still holds).
+ * Linear scan over register pairs: a vreg's pairs are placed one at a time
+ * (each with its own live range, so a vec3's second pair can go while its
+ * first is still read), except a run a four-register instruction reads as a
+ * row. A pair is free again once the last instruction that touches it is
+ * past (not at it: an instruction never writes a pair another of its
+ * operands still holds).
  */
 static void
 s2_allocate(struct s2_ctx *s)
@@ -2214,21 +2279,52 @@ s2_allocate(struct s2_ctx *s)
          int head = label_ip[s->loops[k].head], exit = label_ip[s->loops[k].exit];
          for (unsigned v = 0; v < nv; v++) {
             struct s2_vreg *r = s2_vreg(s, v);
-            if (r->first >= 0 && r->first < head && r->last >= head && r->last < exit) {
-               r->last = exit;
-               moved = true;
-            }
+            unsigned np = DIV_ROUND_UP(r->size, S2_LANES);
+
+            for (unsigned j = 0; j < np; j++)
+               if (r->pfirst[j] >= 0 && r->pfirst[j] < head &&
+                   r->plast[j] >= head && r->plast[j] < exit) {
+                  r->plast[j] = exit;
+                  moved = true;
+               }
          }
       }
    }
 
    unsigned n = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
-   struct s2_vreg **order = ralloc_array(s->c, struct s2_vreg *, MAX2(n, 1));
-   unsigned m = 0;
+   unsigned max_units = 0;
    for (unsigned v = 0; v < n; v++)
-      if (s2_vreg(s, v)->first >= 0)
-         order[m++] = s2_vreg(s, v);
-   qsort(order, m, sizeof(*order), s2_cmp_first);
+      max_units += DIV_ROUND_UP(s2_vreg(s, v)->size, S2_LANES);
+   struct s2_unit *units = ralloc_array(s->c, struct s2_unit, MAX2(max_units, 1));
+   unsigned m = 0;
+   for (unsigned v = 0; v < n; v++) {
+      struct s2_vreg *r = s2_vreg(s, v);
+      unsigned np = DIV_ROUND_UP(r->size, S2_LANES);
+      unsigned minp = r->min_reg / S2_LANES;
+
+      if (r->contig) {
+         int first = -1, last = -1;
+         for (unsigned j = 0; j < np; j++)
+            if (r->pfirst[j] >= 0) {
+               if (first < 0 || r->pfirst[j] < first)
+                  first = r->pfirst[j];
+               if (last < 0 || r->plast[j] > last)
+                  last = r->plast[j];
+            }
+         if (first >= 0)
+            units[m++] = (struct s2_unit){.v = r, .j = 0, .np = np,
+                                          .first = first, .last = last,
+                                          .minp = minp};
+      } else {
+         for (unsigned j = 0; j < np; j++)
+            if (r->pfirst[j] >= 0)
+               units[m++] = (struct s2_unit){.v = r, .j = j, .np = 1,
+                                             .first = r->pfirst[j],
+                                             .last = r->plast[j],
+                                             .minp = minp};
+      }
+   }
+   qsort(units, m, sizeof(*units), s2_cmp_unit_first);
 
    /* the last ip of the vreg holding each pair, -1 free */
    int busy[SGX2_ISA_PSRC_NUM_MASK + 1];
@@ -2236,13 +2332,13 @@ s2_allocate(struct s2_ctx *s)
       busy[p] = -1;
    unsigned top = 0;
    for (unsigned k = 0; k < m; k++) {
-      struct s2_vreg *v = order[k];
-      unsigned np = DIV_ROUND_UP(v->size, S2_LANES);
-      unsigned p;
-      for (p = v->min_reg / S2_LANES; p + np <= ARRAY_SIZE(busy); p++) {
+      struct s2_unit *u = &units[k];
+      unsigned np = u->np, p;
+
+      for (p = u->minp; p + np <= ARRAY_SIZE(busy); p++) {
          bool free = true;
          for (unsigned j = 0; j < np; j++)
-            free &= busy[p + j] < v->first;
+            free &= busy[p + j] < u->first;
          if (free)
             break;
       }
@@ -2250,10 +2346,11 @@ s2_allocate(struct s2_ctx *s)
          sgx_fail(s->c, "USSE2: out of register pairs");
          return;
       }
-      for (unsigned j = 0; j < np; j++)
-         busy[p + j] = v->last;
-      v->phys = p * S2_LANES;
-      top = MAX2(top, (p + np) * S2_LANES);
+      for (unsigned j = 0; j < np; j++) {
+         u->v->pairs[u->j + j] = p + j;
+         busy[p + j] = u->last;
+         top = MAX2(top, (p + j + 1) * S2_LANES);
+      }
    }
    s->n_temps = top;
    if (s->c->stage == MESA_SHADER_VERTEX) {
@@ -2276,11 +2373,18 @@ static void
 s2_operand(struct s2_ctx *s, const struct s2_ref *r, struct sgx2_isa_src *o)
 {
    switch (r->file) {
-   case S2_V:
+   case S2_V: {
+      struct s2_vreg *v = s2_vreg(s, r->n);
+      unsigned np = DIV_ROUND_UP(v->size, S2_LANES);
+      unsigned pair = r->comp / S2_LANES;
+
+      if (pair >= np)
+         pair = np - 1;
       o->file = SGX2_ISA_FILE_R;
-      o->num = s2_vreg(s, r->n)->phys + r->comp;
-      s->r_used = MAX2(s->r_used, s2_vreg(s, r->n)->phys + MAX2(s2_vreg(s, r->n)->size, r->comp + 1u));
+      o->num = v->pairs[pair] * S2_LANES + r->comp % S2_LANES;
+      s->r_used = MAX2(s->r_used, o->num + 1);
       break;
+   }
    case S2_PA:
       o->file = SGX2_ISA_FILE_PA;
       o->num = r->n;

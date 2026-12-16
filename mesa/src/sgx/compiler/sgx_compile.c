@@ -8016,7 +8016,8 @@ sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
    c->face_f32 = -1;
    c->colour_k = -1;
    memset(c->lit_packed_k, 0xff, sizeof(c->lit_packed_k));
-   c->p16 = opts->f16;
+   /* (USSE2 has no F16 forms: mediump and lowp run in F32, as GLSL ES allows) */
+   c->p16 = opts->f16 && !opts->usse2;
    c->sa_base = c->stage == MESA_SHADER_FRAGMENT ? 9 : 10;
    util_dynarray_init(&c->vregs, c);
    util_dynarray_init(&c->words, c);

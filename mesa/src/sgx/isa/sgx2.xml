@@ -3080,15 +3080,19 @@ complement flag ("1-x"). The enum names keep the SGX545's #ima8-* /
 <bitset name="wdf" extends="#other">
 	<doc>Wait for the data fence of DRC h0.</doc>
 	<display>
-		{NAME} [{NOSCHED} {DRC}]
+		{NAME} [{NOSCHED} {DRC} {TEXF32}]
 	</display>
 	<pattern low="0" high="31">00000000000000000000000000000000</pattern>
 	<field name="DRC" pos="32" type="#drc"/>
 	<pattern low="33" high="42">0000000000</pattern>
 	<field name="NOSCHED" pos="43" type="bool" display=" nosched"/>
-	<pattern low="44" high="51">00000000</pattern>
+	<pattern low="44" high="50">0000000</pattern>
+	<field name="TEXF32" pos="51" type="bool" display=" texf32"/>
 	<pattern low="54" high="55">00</pattern>
 	<pattern low="56" high="58">001</pattern>
+	<encode>
+		<map name="TEXF32">src->tex_f32</map>
+	</encode>
 </bitset>
 
 <bitset name="emit" extends="#other">

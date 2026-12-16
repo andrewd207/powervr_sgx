@@ -4501,8 +4501,8 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
       for (unsigned k = 0; k < out->n_iters; k++) {
          const struct sgx_iter_info *it = &out->iters[k];
 
-         if (!it->sample || it->f16 || it->flat || it->pointcoord || it->proj || it->pa != k ||
-             it->regs != 1)
+         if (!it->sample || it->f16 || it->flat || it->pointcoord || it->proj ||
+             (it->regs != 1 && it->regs != SGX_TEXEL_F32_REGS) || it->pa != it->regs * k)
             return "it mixes a texture sample with other iterations, or projects: not run on the SGX544";
       }
       return NULL;
@@ -4561,6 +4561,7 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          for (unsigned k = 0; k < out->n_iters; k++)
             so->prog.sample544[k] = (struct sgxws_sample544){
                .set = out->iters[k].set, .unit = out->iters[k].sampler, .proj = out->iters[k].proj,
+               .regs = out->iters[k].regs,
             };
       } else {
          /* the sets the PDS iterates, in pa order (usse2_unsupported) */

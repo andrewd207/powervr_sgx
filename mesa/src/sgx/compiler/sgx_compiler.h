@@ -333,6 +333,9 @@ struct sgx_block {
 
 /* texture reads a program may make (a game's post-processing pass: a blur's
  * taps, each effect's own reads under a uniform branch) */
+/* the registers a PDS-sampled texel takes when the program reads it as floats: a channel each */
+#define SGX_TEXEL_F32_REGS 4u
+
 #define SGX_MAX_SAMPLES 256
 
 struct sgx_shader {

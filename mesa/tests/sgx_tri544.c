@@ -49,7 +49,7 @@
  *              [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|lit] [draw4|draw8]
  *              [cull=back|front|none [cw]] [depth=less|lequal [dmask=0] [cdepth=<f>]]
  *   sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 [filter=nearest|linear]
- *              [wrap=repeat|mirror|clamp] [size=WxH] [mips]   (the textured quad, see "tex=" below)
+ *              [wrap=repeat|mirror|clamp] [size=WxH] [mips]   [op=mul|dep]   (the textured quad, see "tex=" below)
  *
  * Prints the pixels that differ from the clear colour, the ones of the
  * triangle's colour, and their box, then each row whose run differs from
@@ -515,6 +515,26 @@ static const char fs_tex_src[] =
    "varying vec2 v0;\n"
    "void main() { gl_FragColor = texture2D(s, v0); }\n";
 
+/* "op=mul": the texel times a constant (arithmetic on a sampled texel: its floats, and the wait
+ * that marks them, are the probable bits of usse2-isa.md "A sampled texel as a float");
+ * "op=dep": a computed coordinate (a dependent read: the compiler refuses it so far) */
+static const char fs_tex_mul_src[] =
+   "precision highp float;\n"
+   "uniform sampler2D s;\n"
+   "varying vec2 v0;\n"
+   "void main() { gl_FragColor = texture2D(s, v0) * vec4(0.5, 1.0, 0.25, 1.0); }\n";
+static const char fs_tex_dep_src[] =
+   "precision highp float;\n"
+   "uniform sampler2D s;\n"
+   "varying vec2 v0;\n"
+   "void main() { gl_FragColor = texture2D(s, v0 * 0.5 + 0.25); }\n";
+#define TEX_MUL_K0 0.5f
+#define TEX_MUL_K2 0.25f
+#define TEX_DEP_SCALE 0.5f
+#define TEX_DEP_BIAS  0.25f
+#define TEX_TOL_OP    2u /* a multiply's rounding on top */
+enum tex_op { TEXOP_PLAIN, TEXOP_MUL, TEXOP_DEP };
+
 struct tex_level {
    unsigned w, h;
    unsigned char *raw;    /* what is uploaded */
@@ -536,9 +556,12 @@ tex_hash(unsigned a, unsigned b, unsigned c)
 static unsigned char
 tex_expand(unsigned v, unsigned bits)
 {
-   unsigned m = (1u << bits) - 1;
+   /* the hardware widens by bit replication (5-bit 20 is 0xa5) */
+   unsigned r = v << (8 - bits);
 
-   return (unsigned char)(v * 255u / m);
+   for (unsigned s = bits; s < 8; s *= 2)
+      r |= r >> s;
+   return (unsigned char)r;
 }
 
 /* an ETC1 block's 4 x 4 texels: modes, tables and sign extension as the format's definition */
@@ -690,6 +713,7 @@ tex_main(int argc, char **argv)
 {
    const struct tex_fmt_info *f = NULL;
    int linear = 0, mips = 0;
+   enum tex_op op = TEXOP_PLAIN;
    GLenum wrap = GL_REPEAT;
    unsigned w = TEX_TARGET_PX, h = TEX_TARGET_PX, n_levels = 1, bad = 0;
    static struct tex_level lv[TEX_LEVELS_MAX];
@@ -731,12 +755,16 @@ tex_main(int argc, char **argv)
          h = *e == 'x' ? strtoul(e + 1, NULL, 10) : w;
       } else if (!strcmp(argv[i], "mips")) {
          mips = 1;
+      } else if (!strcmp(argv[i], "op=mul")) {
+         op = TEXOP_MUL;
+      } else if (!strcmp(argv[i], "op=dep")) {
+         op = TEXOP_DEP;
       }
    }
    if (!f || !w || !h || w > SIZE_PX_MAX || h > SIZE_PX_MAX ||
        (f->kind == TEXK_ETC1 && (w % 4 || h % 4 || mips))) {
       fprintf(stderr, "usage: sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 "
-                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips]\n"
+                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep]\n"
                       "  (etc1: sides a multiple of 4, no mips)\n");
       return 2;
    }
@@ -790,7 +818,7 @@ tex_main(int argc, char **argv)
 
    prog = glCreateProgram();
    glAttachShader(prog, shader(GL_VERTEX_SHADER, vs_tex_src));
-   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, fs_tex_src));
+   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, op == TEXOP_MUL ? fs_tex_mul_src : op == TEXOP_DEP ? fs_tex_dep_src : fs_tex_src));
    glBindAttribLocation(prog, 0, "a_pos");
    glBindAttribLocation(prog, 1, "a_v0");
    glLinkProgram(prog);
@@ -813,7 +841,13 @@ tex_main(int argc, char **argv)
          const unsigned char *p = px + 4 * (y * TEX_TARGET_PX + x);
          unsigned off = 0, tol = linear ? tol_linear : tol_nearest;
 
+         if (op == TEXOP_DEP)
+            u = u * TEX_DEP_SCALE + TEX_DEP_BIAS, v = v * TEX_DEP_SCALE + TEX_DEP_BIAS;
          tex_sample(&lv[lvl_ref], wrap, linear, u, v, s);
+         if (op == TEXOP_MUL)
+            s[0] *= TEX_MUL_K0, s[2] *= TEX_MUL_K2;
+         if (op != TEXOP_PLAIN)
+            tol = tol < TEX_TOL_OP ? TEX_TOL_OP : tol;
          for (unsigned c = 0; c < 4; c++) {
             float d = fabsf(p[c] - s[c]);
             unsigned di = (unsigned)(d + (linear ? 0.0f : 0.5f));

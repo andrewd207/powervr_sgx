@@ -62,6 +62,7 @@ struct s544_draw {
    struct sgx544_iter iters[SGXWS_544_ITERS_MAX]; /* the fragment program's */
    struct sgx544_sample samples[SGX544_PDS_SAMPLES_MAX]; /* or its samples, no iterations */
    unsigned n_samples;
+   unsigned sample_regs; /* the pa registers of all their texels */
    unsigned n_iters;
    uint8_t set_comps[SGXWS_544_ITERS_MAX]; /* the vertex program's sets */
    unsigned n_sets;
@@ -317,6 +318,7 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       for (unsigned k = 0; k < r->n_samples; k++) {
          r->samples[k].set = fs->sample544[k].set;
          r->samples[k].proj = fs->sample544[k].proj;
+         r->sample_regs += fs->sample544[k].regs ? fs->sample544[k].regs : 1;
          memcpy(r->samples[k].tex, d->tex[k], sizeof(r->samples[k].tex));
       }
    }
@@ -496,7 +498,7 @@ sgxws_544_build(struct sgxws_ctx *c)
          pa_regs += r->iters[k].comps;
       if (r->n_samples) {
          /* a sample's texel is one pa register (packed U8) */
-         pa_regs = r->n_samples;
+         pa_regs = r->sample_regs;
          pri_words = sgx544_primary_sampled(task_w0, r->samples, r->n_samples, pri,
                                             &pri_data_words);
          if (!pri_words) {

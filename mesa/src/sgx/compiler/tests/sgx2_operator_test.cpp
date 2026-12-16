@@ -69,9 +69,12 @@ class sgx2_operator_test : public ::testing::Test {
       nir_store_var(&b, col, v, 0xf);
    }
 
+   /* options a test sets before compile() */
+   struct sgx_compile_options extra_opts = {};
+
    bool compile()
    {
-      struct sgx_compile_options opts = {};
+      struct sgx_compile_options opts = extra_opts;
       struct sgx_varyings vary = {};
 
       opts.usse2 = true;
@@ -154,6 +157,26 @@ TEST_F(sgx2_operator_test, int_add)
    while ((at = t.find("ffrc ", at)) != std::string::npos)
       n++, at++;
    EXPECT_EQ(n, 2u) << t;
+}
+
+/*
+ * A mediump varying is iterated as F32 on USSE2 even when the caller asks for
+ * F16 arithmetic (opts.f16, fs_mediump): GLSL ES lets mediump run at higher
+ * precision, and the backend has no F16 iteration ("only f32 varyings are
+ * iterated so far" failed every mediump and lowp varying that reached it).
+ */
+TEST_F(sgx2_operator_test, mediump_varying_is_iterated_as_f32)
+{
+   extra_opts.f16 = true;
+   extra_opts.fs_mediump = true;
+   nir_variable *v = var(nir_var_shader_in, glsl_vec4_type(), "v", VARYING_SLOT_VAR0);
+   v->data.precision = GLSL_PRECISION_MEDIUM;
+   nir_def *x = nir_load_var(&b, v);
+   colour(nir_fadd(&b, x, x));
+   ASSERT_TRUE(compile()) << out.log;
+   ASSERT_EQ(out.n_iters, 1u);
+   EXPECT_EQ(out.iters[0].f16, 0u);
+   EXPECT_EQ(out.iters[0].regs, 4u);
 }
 
 } /* namespace */

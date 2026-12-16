@@ -319,6 +319,7 @@ struct s2_ctx {
    /* a texel is read arithmetically: it returns F16 pairs (SGX_TEXEL_F16_REGS registers) and each
     * channel read is converted once, to the vreg held here (-1: not yet) */
    bool texel_f16;
+   bool texel_u8; /* a texel of several samples read as numbers, unpacked from U8 */
    int texel_conv[S2_SAMPLES_MAX][S2_VEC4];
    int texel_hi[S2_SAMPLES_MAX]; /* the vreg holding a texel's second register (B, A), -1: not copied */
    /* dependent reads: how many, the units they took, and the pa register of the first texel
@@ -680,6 +681,39 @@ s2_f16_channel(struct s2_ctx *s, unsigned reg, unsigned ch, int *conv, int *hi)
    return s2_vref(*conv, 0);
 }
 
+/* Byte ch of a packed-U8 texel (sample n, pa n), as F32: the class-0x08 move with the U8
+ * source format (h9-11 = 0, o0 sweep: 4096 of 4096), its source select taking the byte. The
+ * move's source names a pair, so the texel's register is copied to a pair-aligned temporary
+ * first. Two samples in arithmetic come this way (round 47: both stay packed U8, pa0 and
+ * pa1); the byte select is PROBABLE, nothing has run on the hardware. */
+static struct s2_ref
+s2_u8_channel(struct s2_ctx *s, unsigned n, unsigned ch, int *conv, int *copy)
+{
+   if (*conv < 0) {
+      unsigned t = s2_new_vreg(s, S2_LANES);
+      struct s2_ins *i;
+
+      if (*copy < 0) {
+         *copy = s2_new_vreg(s, S2_LANES);
+         s2_copy(s, s2_vref(*copy, 0), s2_pa(s, S2_TEXEL_PA_TAG + n));
+      }
+      i = s2_add(s, SGX2_ISA_OPC_PCK);
+      i->in.wmask = SGX2_ISA_WMASK_LANE0_FLAG;
+      for (unsigned k = 0; k < S2_VEC4; k++)
+         i->in.sel[k] = ch;
+      i->in.unnamed[SGX2_ISA_UNNAMED_C08P_H7_8] =
+         S2_TEXEL_CVT_C08P_H7_8_VAL ^ SGX2_ISA_C08P_H7_8_VAL_USUAL;
+      i->in.unnamed[SGX2_ISA_UNNAMED_C08_H9_11] =
+         S2_C08_SRC_FMT_VAL_U8 ^ SGX2_ISA_C08_H9_11_VAL_USUAL;
+      i->in.unnamed[SGX2_ISA_UNNAMED_C08_H16] =
+         S2_TEXEL_CVT_C08_H16_VAL ^ SGX2_ISA_C08_H16_VAL_USUAL;
+      i->dst = s2_vref(t, 0);
+      i->src[1] = i->src[2] = s2_vref(*copy, 0);
+      *conv = t;
+   }
+   return s2_vref(*conv, 0);
+}
+
 /* channel comp of texel n as F32 */
 static struct s2_ref
 s2_texel_channel(struct s2_ctx *s, unsigned n, unsigned comp)
@@ -688,6 +722,12 @@ s2_texel_channel(struct s2_ctx *s, unsigned n, unsigned comp)
     * shader's red is the texel's channel 2 and its blue channel 0 */
    unsigned src = s->c->opts->tex_bgra >> s->samples[n].unit & 1 ? s2_bgr_channel[comp] : comp;
 
+   if (s->samples[n].mode == S2_SMP_U8 && s->n_tex_instrs > 1) {
+      /* more than one sample: each stays packed U8 (the F16 words of a second sample are not
+       * known), and its bytes are made F32 here */
+      s->texel_u8 = true;
+      return s2_u8_channel(s, n, src, &s->texel_conv[n][comp], &s->texel_hi[n]);
+   }
    if (s->samples[n].mode == S2_SMP_F32) {
       /* the four channels are F32 registers already */
       s->texel_f16 = true;
@@ -2540,7 +2580,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
 
       list_for_each_entry (struct s2_ins, i, &s->ins, link)
          n_ins++;
-      if (!s->texel_f16 && !mixed && (s->texel_colour < 0 || n_ins != 1)) {
+      if (!s->texel_f16 && !s->texel_u8 && !mixed && (s->texel_colour < 0 || n_ins != 1)) {
          sgx_fail(c, "USSE2: a sample's texel is the colour as it is, or read as numbers");
          return -1;
       }

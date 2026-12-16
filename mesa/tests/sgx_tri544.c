@@ -35,7 +35,8 @@
  * pixels unchanged).
  * The varying modes check every pixel against the interpolated values
  * (SGX_TRI544_TOL, default 2): "colour" a highp vec4 colour, "mediump" the
- * same at mediump, "vec2" a vec2 as red and green, "two" a vec4 colour times
+ * same at mediump, "vec2" a vec2 as red and green, "three2" a vec3 times a vec2
+ * (the second set at an odd pa register), "two" a vec4 colour times
  * a vec2 (two sets), "two4" two vec4s summed, "lit" kmscube's lit vertex
  * program over the whole target (see vs_lit_src). "draw4" draws the triangle
  * three times and then a fourth triangle over the whole target (every pixel
@@ -46,7 +47,7 @@
  * draws three overlapping triangles at different depths (see DEPTH_*).
  *
  *   sgx_tri544 [size=N|WxH] [full|full=K|slope=K] [frames=N] [arrays] [strip] [fan] [far=N] [z=<f>] [w=<f>]
- *              [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|lit] [draw4|draw8]
+ *              [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|three2|lit] [draw4|draw8]
  *              [cull=back|front|none [cw]] [depth=less|lequal [dmask=0] [cdepth=<f>]]
  *   sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 [filter=nearest|linear]
  *              [wrap=repeat|mirror|clamp] [size=WxH] [mips]   [op=mul|dep]   (the textured quad, see "tex=" below)
@@ -147,6 +148,21 @@ static const char fs_two4_src[] =
    "varying vec4 v0;\n"
    "varying vec4 v1;\n"
    "void main() { gl_FragColor = v0 + v1; }\n";
+/* "three2": a vec3 colour and a vec2 that scales its red and green: the
+ * second set's two registers start at pa3, an odd register (sgx544-a31.md,
+ * the open issue of a fifth iterated register) */
+static const char vs_three2_src[] =
+   "attribute vec4 a_pos;\n"
+   "attribute vec4 a_v0;\n"
+   "attribute vec4 a_v1;\n"
+   "varying vec3 v0;\n"
+   "varying vec2 v1;\n"
+   "void main() { gl_Position = a_pos; v0 = a_v0.xyz; v1 = a_v1.xy; }\n";
+static const char fs_three2_src[] =
+   "precision highp float;\n"
+   "varying vec3 v0;\n"
+   "varying vec2 v1;\n"
+   "void main() { gl_FragColor = vec4(v0 * vec3(v1, 1.0), 1.0); }\n";
 /* "vec2": one vec2 varying as red and green */
 static const char vs_vec2_src[] =
    "attribute vec4 a_pos;\n"
@@ -170,6 +186,7 @@ enum vary_mode {
    VARY_TWO,     /* set 0 times (set 1's x, y, 1, 1) */
    VARY_TWO4,    /* set 0 + set 1 */
    VARY_VEC2,    /* (set 0's x, y, 0.25, 1) */
+   VARY_THREE2,  /* (set 0 times (set 1's x, y, 1), 1) */
 };
 #define VEC2_BLUE  0.25f
 
@@ -405,6 +422,9 @@ vary_ref(enum vary_mode mode, const GLfloat (*vary)[3][4], const float pv[3][2],
          break;
       case VARY_TWO4:
          v = s[0][c] + s[1][c];
+         break;
+      case VARY_THREE2:
+         v = c == 3 ? 1.0f : s[0][c] * (c < 2 ? s[1][c] : 1.0f);
          break;
       case VARY_VEC2:
          v = c < 2 ? s[0][c] : c == 2 ? VEC2_BLUE : 1.0f;
@@ -946,6 +966,9 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "two"))
          vary = vary_two, n_vary = 2, mode = VARY_TWO, vs_vary = vs_two_src,
          fs_vary = fs_two_src;
+      else if (!strcmp(argv[i], "three2"))
+         vary = vary_two, n_vary = 2, mode = VARY_THREE2, vs_vary = vs_three2_src,
+         fs_vary = fs_three2_src;
       else if (!strcmp(argv[i], "clear"))
          clear_only = 1;
       else if (!strcmp(argv[i], "lit"))
@@ -1006,7 +1029,7 @@ main(int argc, char **argv)
       far = (size < height ? size : height) - FAR_INSET_PX;
    if (!far || size > SIZE_PX_MAX || height > SIZE_PX_MAX) {
       fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full|full=K|slope=K] [frames=N] [arrays] [strip] [fan] [far=N] "
-                      "[z=<f>] [w=<f>] [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|lit] "
+                      "[z=<f>] [w=<f>] [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|three2|lit] "
                       "[draw4|draw8] [cull=back|front|none [cw]]\n"
                       "  [depth=less|lequal [dmask=0] [cdepth=<f>]]\n");
       return 2;

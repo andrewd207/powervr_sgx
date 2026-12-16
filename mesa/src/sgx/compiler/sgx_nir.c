@@ -2641,6 +2641,11 @@ assign_io(struct sgx_ctx *c)
           * register) */
          it->colour = c->vary->colour && set == 0;
          it->comps = it->colour ? 4 : MIN2(comps, 4);
+         /* (USSE2: a whole number of pairs, the set laid out so in
+          * sgx_compile; a DOUTI after an odd count lands a register early) */
+         if (c->opts->usse2 && !it->colour &&
+             align(it->comps, SGX_USSE2_SET_COMPS_ALIGN) <= c->vary->set_comps[set])
+            it->comps = align(it->comps, SGX_USSE2_SET_COMPS_ALIGN);
          it->pa = pa;
          it->f16 = set16[set] && !it->colour;
          it->flat = flat[set] && !smooth[set];

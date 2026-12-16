@@ -139,10 +139,11 @@ struct sgx_sample {
    struct sgx_ins *ins;
 };
 
-/* USSE2 (the SGX544): the one set size its TA has no code for, and the size
- * such a set is laid out as (sgx_compile, assign_io) */
-#define SGX_USSE2_SET_COMPS_UNSUPPORTED 1u
-#define SGX_USSE2_SET_COMPS_MIN 2u
+/* USSE2 (the SGX544): sets are laid out, and iterated, in whole register
+ * pairs (sgx_compile, assign_io). The TA has no set size of one component,
+ * and a DOUTI after one of an odd register count lands a register early, on
+ * the pair (sgx544-a31.md, "a fifth iterated register") */
+#define SGX_USSE2_SET_COMPS_ALIGN 2u
 
 struct sgx_ctx {
    uint64_t debug; /* enum sgx_debug */

@@ -1342,12 +1342,13 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
       }
       unsigned wm = nir_intrinsic_write_mask(in) << nir_intrinsic_component(in);
       nir_legacy_src ls = nir_legacy_chase_src(&in->src[0]);
-      if (ls.is_ssa && s->vals[ls.ssa->index].kind == S2_VAL_TEXEL) {
-         /* the whole texel as the colour: moved to o0 as it is */
-         if (wm != SGX2_ISA_MOVE_WMASK_VAL_XYZW || nir_intrinsic_component(in)) {
-            sgx_fail(c, "USSE2: part of a sampled texel as the colour (it is packed U8)");
-            return;
-         }
+      if (ls.is_ssa && s->vals[ls.ssa->index].kind == S2_VAL_TEXEL &&
+          wm == SGX2_ISA_MOVE_WMASK_VAL_XYZW && !nir_intrinsic_component(in) &&
+          s->c->opts->tex_bgra >> s->samples[s->vals[ls.ssa->index].n].unit & 1) {
+         /* the whole texel of a unit that returns blue first as the colour: its packed bytes
+          * are already the colour's order, so they are moved to o0 as they are. Any other
+          * read (a unit in the other order, part of a texel) converts each channel to F32
+          * and packs it like arithmetic does */
          s->texel_colour = s->vals[ls.ssa->index].n;
          s->colour_mask = wm;
          return;

@@ -90,6 +90,20 @@ sgx544_tex_bgr_order(enum pipe_format format)
    }
 }
 
+bool
+sgx544_tex_raw_is_colour(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_L8A8_UNORM:
+   case PIPE_FORMAT_L8_UNORM:
+   case PIPE_FORMAT_A8_UNORM:
+      /* the channels 0 and 2 hold the same value, so either order is the colour's */
+      return true;
+   default:
+      return sgx544_tex_bgr_order(format);
+   }
+}
+
 /* ---- layout ---- */
 
 unsigned

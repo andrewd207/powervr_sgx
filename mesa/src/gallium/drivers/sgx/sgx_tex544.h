@@ -72,6 +72,12 @@ bool sgx544_tex_format(enum pipe_format format, struct sgx544_tex_fmt *out);
  * and alpha give their own channels. Measured: sgx544-a31.md round 46's retest */
 bool sgx544_tex_bgr_order(enum pipe_format format);
 
+/* Whether a plain read of this format may move the unit's packed bytes to the colour output as
+ * they are: the formats that return blue first (the colour's own order) and the ones whose
+ * channels 0 and 2 are equal (luminance, luminance-alpha, alpha). Any other order is converted
+ * channel by channel and packed. The compiler's tex_bgra bit is set for these units */
+bool sgx544_tex_raw_is_colour(enum pipe_format format);
+
 /* ---- layout ---- */
 
 /* n rounded up to a power of two (1 for 0) */

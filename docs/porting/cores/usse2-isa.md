@@ -1971,7 +1971,7 @@ A lowp *shader's* float multiply of two sampled texels is not the fma path:
 `texture2D(s, v) * texture2D(s, v)` is `90400000 08244186` at mediump and highp and
 `a0000000 90807982` at lowp, a class-0x00/0x01 word at one precision and a class-0x10
 word at the other, and this section has not decoded either. A `texture2D` times a
-uniform or a varying is a float fma at lowp and highp alike. So the compiler keeps the
+uniform or a varying is a float fma at lowp and highp alike. (Superseded in part, 2026-12-15: a texel times a uniform or a varying at mediump and lowp is the F16 class 0x02, not the fma -- see "F16 arithmetic" below. A texel times a texel is still the class-0x00/0x01 word at mediump and highp.) So the compiler keeps the
 *sampled* texel in floats and switches the arithmetic to the lowp classes by the
 shader's precision, not the texel's format.
 
@@ -2000,6 +2000,127 @@ readback either (their texels were used through a pack to the output).
 
 The disassembler names nothing new: the copy and the fma are its `movi` and pack forms,
 and `wdf`'s high word is not a field any form names.
+
+### F16 arithmetic: class 0x02, two lanes per word (oracle, 2026-12-15)
+
+**Status: spec side, 2026-12-15. Nothing here has run on the GPU.** The question: a
+texel used arithmetically, and a mediump varying, arrive as F16 pairs (sgx544-a31.md,
+round 46). How does the compiler do F16 arithmetic with them, and what does it emit to
+convert to and from float? All **oracle**: the stock compiler on the PC, our own
+shaders, compiled into `firmware/work/usse2/lab/f16/` (`keep/*.glsl`, the shaders;
+`build.sh` recompiles them into `out/`; manifest `f16-src-half`, run with the lab
+folder as `OUTDIR`).
+
+**Findings, in short.**
+
+1. A fragment shader at mediump or lowp does F16 arithmetic in **class 0x02**, **two
+   lanes per word**, and a full-vec4 op is one 0x02 word. `texture2D(s, v) * u` from a
+   mediump varying and a mediump sampler is `e0040140 10a44786`: one word, then the
+   colour pack.
+2. **There is no F16-to-F32 conversion word.** A highp use of a texel or a mediump
+   varying is a class 0x08 `movi` (the move the page reads as a copy) plus the
+   ordinary F32 class 0x01 op.
+3. **There is no F16 add or F16 fma word.** An F16 add is the 0x02 word with l12 = 1;
+   a fused multiply-add over a texel (`texture2D(s,v) * u + u`) is F32, class 0x00.
+4. The F16 **move to the colour output** is the ordinary class-0x08 pack
+   (`a0040000 40810a3e` for a one-lane F16 value), the same word the F32 path ends in;
+   nothing extra packs the pair. So the compiler never converts: it either writes the
+   texel/varying straight out (`gl_FragColor = v`, main 0 and 1 word) or stays in F16
+   for the whole expression and packs once at the end.
+5. A **mediump varying arriving with a sample** (DOUTI b29) is one operand, pair 1
+   (l15-21 bits 16-1), bank 3 (l30-31); the sampler's texel is the other, bank 2
+   (l28-29). `t * v2` gives `a0040001 10a44786` and `u * t` `e0040140 10a40786`: the
+   operand that moves is the varying, and it is the pair-number-plus-one that follows
+   it. The high word's h17-h24 (the sampler's coordinate format) read 0x825 = `10a44786`
+   for a mediump sampler over a texel used in F16, against two other values: the
+   highp-statement fragment (`t * u` highp, which is F32) reads 0x824 (`8f04003c
+   08a44784`, a different operand pair), and **two** three-lane F16 words read 0x82a
+   (`10c4478a`: `u.xy * t.xy` and `u.r * t.g`); a four-lane word with the same pair
+   fixed by a constant lane is 0x826 (`10a40086`). So bits 1 and 3 of that value move
+   with how many lanes the word serves, and what they say is **open**.
+
+**The one- and two-lane forms.** A one-lane expression (`vec4(t.r * u.r)`) is a class
+0x02 word of `b0000004 10802082`-shape, and a two- or three-lane one (`u.xy * t.xy`) a
+packed form (`b0040004 10a4b186`); v32 of such words is 2 or 4, and what that says is
+**open**. The four-lane form is `e0040140 10a44786` with v32 = 6.
+
+**The class 0x02 word, fields** (offsets are the compiler's, s0 = the constant, s1 = the
+sampler's texel; a field is one bit unless a run says otherwise). Confirmed means four
+or more distinct values and no `warn:`; probable means two or three.
+
+| field | bits | what | status |
+|---|---|---|---|
+| op | l19-20 | 0 mul (the shade kernel), 1 add, 2 sub (the shade kernel, `e0111100 10c000aa`); in the compiler's one-lane kernel the same bit sits at h2, and h3 is it in the four-lane "unshade" kernel | **probable** (four-lane: mul/add/sub in one shape, `op[0..1] at l19-l20`, `op[1..1] at h5-h5`, `op[0..1] at h21-h22`; one-lane: `u.r * t.r` against `u.r - t.r` moves the same three bits, in two values only) |
+| s0 high half | l15, l18, l21, h18 | set when the constant is read from the high half (u.a) and clear for the low (u.x) | **probable** (`f16-src-half`, three values; one bit drives all four positions) |
+| s1 high half | l2, l8, l16, l19, l28, l30, h2, h13, h21 | the same for the sampler's texel (t.g vs t.r), and for the uniform when it is the first operand (u.g vs u.r, u.a vs t.r) | **probable** (two or three values per run, `l15`-style confounders from the lane) |
+| pair numbers | l15-21 bits 16-1 (s1), l0-6 and l8-14 (s0) | the F16 pair each operand reads | **open** (no sweep) |
+| operand banks | l28-31 (s1), and s0's | 0 varying/input, 2 sample, 3 uniform/constant in these words (s1 l30-31 = 3, s0 l30-31 = 0 for a varying, 3 for a uniform) | **open** (nothing banked r/o) |
+| second row | the word after a two-row form | the second lane, an F16 move of operand s0 with l28-31 = 2 (the sampler's pair) | **open** |
+| kernel | h30-31 | 0 for the one- and two-lane kernels, 3 for the four-lane one | **probable** (constant over each program, two outcomes) |
+| class | h27-31 | 0x02 | — |
+
+So `texture2D(s, v) * u` reads pa0-pa1 (the pair at l15-21 bits 16-1) as s1 and u's
+pair as s0, lane 0 of each in the low half, and multiplies them. A mediump varying
+shares the form: `t * v2` gives `a0040001 10a44786` (operand s0's number 1) and `t * u`
+`e0040140 10a44786` (uniform). The `.r * 2.0` case is **not** an F16 kernel over a
+texel: it is a lowp class-0x12 sopwm (`b000004a 908079c2`) or a constant class-0x0a
+word (`e0000500 5081000a`), so an immediate folds into the lowp path.
+**F16 add and fma.** An add uses the same word, `e0091100 10a00086` for `t.r + u.r`
+against `e0090100 10a00086` for the multiply (one bit); in the shade kernel an add
+looks like `e0041140 10a44786`. The three operations in one shape differ in op bits
+and operands only (one shape, `texture2D(s, v).r` against `u.r`), and no word carries a product and an addend
+at once: a mediump F16 word never appears in a `t * u + u` program, which is class 0x00
+(fma, `f0000145 04a09286`). Whether the hardware's 0x02 has an fma form this compiler
+never picks is **open** (the SGX545's fmad16 suggests it may).
+
+**F16 to F32.** `highp float x = texture2D(s, v).r` read highp and used
+(`x * u.a`, `x + u.r`) is `a0040000 40810186` (class 0x08, the `movi` the page calls a
+copy, the texel's pair as source) then the F32 class-0x01 word; `sin` adds a 0x12 word
+and the pack. A mediump varying read by a highp statement gives the same `movi`
+(`a0040000 40810186`) then `b0000004 08801082`. So the conversion is the move's
+reading of the F16 pair as F32 **probable**: the compiler picks the move only for
+highp, but nothing here reads the lanes back, and the same `movi` shape in highp and
+mediump (below) leaves the compiler's format code open. **No F32-to-F16 conversion was
+seen either**: nothing converts a highp value down into an F16 expression in this
+corner.
+
+**The pack.** `gl_FragColor = <F16 value>` is one class 0x08 pack,
+`a0040000 40810a3e` for one lane (`a01d8000 40810a3e` for four), the same word the
+mediump and F32 paths end in. A mediump `gl_FragColor = a` that is only a varying
+costs one word (`a01d8000 40810a3e`) against the highp `a01d8002 40800c3e`: h9/h10 = 1
+is the mediump F16 value and h9 = 1, h10 = 0 the highp one (**probable**, one pair;
+consistent with the pack's precision discussion above). Whether the pack's source is
+already F16, so that the h9-h10 code tells the pack not to reconvert, stays **open**.
+
+**Vertex: no F16 arithmetic there.** In a mediump vertex shader every float op seen
+(fma, add, mul, by uniform, attribute, varying, immediate, 2.0) is the F32 class
+0x00/0x01, byte-identical to the highp program; the only precision effect is an
+attribute load different at h15 (`b0040005` mediump against `b0040004` highp,
+**probable**, one pair). So either the compiler computes vertex positions at highp or
+it has no F16 vertex math; the page's lowp census says the same.
+
+**Rules for a compiler.** (A) Stay in F32: a texel or a mediump varying read by a
+highp statement becomes F32 through the class-0x08 move with the pair as source and no
+modifier, and everything else is the ordinary F32 path; the pack re-encodes at the
+end. (B) Stay in F16: a mediump/lowp fragment expression over texels and varyings is a
+class 0x02 word per two lanes, the op in l19-20, the high-half selects at the bits
+above, the varying in pair 1 bank 3 and the sample in bank 2, then one pack. Which
+of the two our compiler needs depends on the hardware only in that the 0x02 word's
+meaning is still unrun: the o0 probes to run first are a 0x02 mul of two pa pairs with
+l19-20 = 0 and 1, and the same word with l15, l18, l21 and h18 each flipped, to see
+the half each lane reads.
+
+**Open.** The per-lane samples (`texture2D(s, v).r * u.a`) run in the compiler's
+"slow" kernel with one lane per word, and nothing above pins their form. The pair
+numbers and the operand banks of the four-lane form were never swept. The colour
+pack's exact reading of an F16 source is not settled either. So for our compiler, path
+(A) is the one this corner supports.
+
+Manifests (`tools/usse2/manifests/`: `f16-src-half`, the constant's half, three words).
+Until those run on hardware, neither
+reading should drive the compiler: the form our compiler emits today (F32 throughout,
+with the class-0x08 move as its only unpack) is the one this corner shows the compiler
+takes for every highp use, so path (A) needs no word that has not run.
 
 Manifests (`tools/usse2/manifests/`): `texunp-src` (the move's source kinds, five
 values), `texunp-fmt` (the copy's precision: `fmt[0..1] at h9-h10 (inverted)`,
@@ -2743,6 +2864,102 @@ l30-31 change with the shape of the write and were not varied alone. **unconfirm
   extension bit.
 - The fragment color write is not this class.
 - The repeated copy form (`38800d00`): no variant here produced one; **unconfirmed**.
+
+**A computed value is staged through r4-r9 and the index holds a component select
+(oracle, 2026-12-15).** A vmov reads its value's `x,y` lanes from `r4,r5` and `z,w` from
+`r6,r7`; `l6` (and h3) selects the component, x = 0 … w = 3: a broadcast `vec4(p.x)` is
+`l6,h3 = 0` and `p.y` is `h3 = 1`, one thing varied (manifest `sel07-lane`).
+`gl_Position = vec4(1.0)` is `43000040 38820509` and `43040000 38800521`: `r8`/`r9` hold
+the 1.0 the program's first word writes (when the compiler cannot use a literal) and
+l21-27 = 16 is that slot's r8, with `l7` set and `h8 = 0`. A copy from a uniform alternates
+between `8ff00000 38800d00` and `af998002 40c00dbc` as a shader gets longer (both r4 as the
+x,y pair); the same uniform's copy can also read sa (see `h16` in 0x07's copy notes below).
+The 0x07 select below reads its components the same way, in `l2-3` and `l26-27`.
+
+### 0x07: the `?:` select (oracle, 2026-12-15)
+
+`c ? a : b`, and an `if`/`else` whose arms don't fold, compile to a comparison, two
+**copies** that put the arms in one place, and a **class 0x07 select**; the result stays
+in a temporary and the final store is two class 0x07 vmovs. `p.x < q.x ? r : t` is, for
+example:
+
+    0000 a0138002 78c086a2   testmask: the compare, 1.0/0.0 per lane into r10
+    0001 8ff00000 38800d00   copy: t into r4
+    0002 a3f7c184 38804d20   copy: r into r4 (over t)
+    0003 830001c0 38800d22   select: r4 := (r10 zero) ? r4 : pa0
+    0004 acf7c005 38804d40   copy: t into r4 where r10 is not zero
+    0005 03000f40 38800521   the store: o0,o1
+    0006 03040f40 38800559   the store: o2,o3
+
+(Registers named here are from an earlier run of the same shaders; `lab/sel07/`,
+`s07-glsl.txt`, the shaders, and the `sel07-*` manifests in `tools/usse2/manifests/`.)
+
+- **The condition: a value read from a register, tested against zero.** The compare is a
+  **testmask** (0x0f) writing 1.0/0.0 per lane; a select's A register `l22-25` is that
+  register and the `l6` bit its not-zero sense. No predicate is used for a `?:`; the
+  testmask's h2-3 (predicate) reads 0 like every other testmask. The six comparisons move
+  the testmask's h7-h11 exactly as the compare table says (manifest `sel07-tcond`,
+  4 values): `S[2..2] at h8-h8`, `~ at h9-h9`, `S[3..3] at h11-h11`, h7 and h10
+  confounders; and in the six-value run (`sel07-cond`) h10 and h11 track C[1] and C[3]
+  (6 values). The one **fold**: when the condition's register is one of the arms
+  (`p.x < r.x ? r : t`), the select disappears. The program is one **test** (0x09)
+  writing p0 and two 0x07 moves each carrying a **predicate** in h14 (0 none, 1 p0),
+  there the store (`a3f7c184 38804d20` vs `830001c0 38800d22`, manifest `sel07-testp`,
+  2 values, **probable**). A select under a predicate is not in the corpus.
+- **The condition is a testmask; no predicate.** The compare is a **testmask** (0x0f)
+  and its operator is the testmask's h7-h11, exactly as the compare table says; nothing
+  about it reaches the selects. No test (0x09) is emitted for a `?:` and no select reads a
+  predicate (h14-17 = 0 in every select word). Six comparisons (`sel07-tcond`, 4
+  values): `S[2..2] at h8-h8`, `~ at h9-h9`, `S[3..3] at h11-h11`, h7 and h10 confounders
+  (**probable**; the six-value run `sel07-cond` prints the same shape in the same class).
+  The one **fold**: when the condition's own register is an arm (`p.x < r.x ? r : t`),
+  no select is emitted. The program is one test (0x09) writing p0 and two 0x07 moves that
+  each carry a **predicate** in h14-17 (0 → none, 1 → p0): the store `a3f7c184 38804d20`
+  against `830001c0 38800d22` (manifest `sel07-testp`, 2 values, **probable**). A select
+  under a predicate is not in the corpus.
+- **The pair's second select is not decoded.** The first writes `r4` from `r4` or `pa0`,
+  the second writes `r4` from `r4` or the second value's copy. Read with one such sense
+  for both, the second undoes the first wherever the mask is set, so the two selects must
+  disagree about what they read — a surviving register field in `l18-21`, the reserved
+  bits the 0x05 section leaves unnamed, is the first candidate. Read on a hand-built
+  program: the first probe below.
+- **Which side is zero and which not: h9, h10 and h13, set in every select.** A select is
+  `...c184 38804d20`, h9, h10, h13 and h14 set; swapping the arms or `<` for `>=` moves
+  **l6** alone (manifest `sel07-text`, 3 values, 2 distinct for l6, **probable**).
+- **The true value's register: l22-27** by the 0x05 reading (single registers; the two
+  selects `830001c0 38800d22` and `acf7c005 38804d40` name two different registers);
+  the first select's B is a **pa** register (`l28-31 = pa0`, `l0` clear). The false
+  value's copy, and the copy of the true value, read registers no field here names.
+- **The component pick of a value copy: `l6` and `h3`** (the vmov section above:
+  `vec4(p.x)` is 0, `vec4(p.y)` is `h3 = 1`; manifest `sel07-lane`, 2 values). The values'
+  own swizzles (`r.zzzz`, `r.wzyx`) change only the copies and the stores, not the select
+  (`sel07-text`).
+- **A uniform or constant as an arm** goes through the same copies; the select word is
+  byte-identical for a uniform and for a `vec4` constant as the true value. What differs
+  is the copy, `e3f7c144 38804d20` (uniform) and `f3f7c146 38804d20` (constant), and
+  for two uniforms against two constants `fcf7c1c8 38804d40` in both: l2 and l3 of the
+  copy follow the constant pair, which is the const-materialization path elsewhere on
+  this page, not the select.
+- **Destination and write mask.** A select writes a temporary (single-register numbering
+  would make `...c184` a register past r127 only if read as pairs). There is no
+  lane-enable in the select: `vec4(p.x < q.x ? r.x : t.x, …)` compiles to one testmask,
+  a copy, one select and a copy per arm and then the store (`s07alse_comp`, 8 words),
+  so the compiler **predicates whole-register moves**; it never has a per-component
+  select instruction. The write mask lives on the class 0x08 store (see that class).
+- **Fragment stage: no select word.** `gl_FragColor = a.x < b.x ? c : u` is one test
+  (0x09), the pack of one arm, and one class 0x0a word (`e0000500 5581000a`) that needs
+  the pack class's fields; the arms are whole vec4s of registers and the pick is the test,
+  so a fragment `?:` predicates the *store*, not a select. The fragment form in
+  `lab/sel07/f/` (2 shaders).
+
+**Hardware probes for the parts that are probable or open** (small `o0` programs):
+1. The pair itself: write `r10` to 1.0 on lane 0 only and 0.0 elsewhere, put
+   sentinels in `pa0`, `r4` and the register the copy word names, run the two select
+   words alone and read `o0`: settles what each select does.
+2. Four distinct lane sentinels with l0-l3 and l28-31 varied: the true value's register
+   and bank, which the tool cannot vary here.
+3. `l6` and h9-h12 one at a time with a two-sided mask: the select's sense.
+4. The folded store with p0 written 1.0 and 0.0: the h14 predicate's sense.
 
 ### 0x08: conversions and the colour pack (C 2026-12-14)
 

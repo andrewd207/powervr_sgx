@@ -771,6 +771,57 @@ sgx_tex544_shadow(struct sgx_resource *res, const char **why)
    }
    return res->shadow544.va;
 }
+
+/* A cube map with mip levels, sampled without mipmapping (SGX544): the sampler then spaces the
+ * faces by level 0 alone (docs/TEX.md "Mip levels sampled without mipmapping"), so it samples
+ * a copy of the six level-0 faces, back to back, in res->cube0 (the same copy the SGX530's path
+ * keeps, there in its own layout). Made again when level 0 has been written. 0 and a reason if
+ * it cannot be made. */
+uint32_t
+sgx_tex544_cube0(struct sgx_resource *res, const char **why)
+{
+   struct sgx_screen *screen = sgx_screen(res->base.screen);
+   struct sgx544_tex_fmt f;
+
+   if (!sgx544_tex_format(res->base.format, &f) || !res->data || !res->texture) {
+      *why = "it has no CPU copy to make the level-0 faces from";
+      return 0;
+   }
+   if (res->rendered) {
+      *why = "it was rendered into, and a cube map's level 0 is not sampled where it lies";
+      return 0;
+   }
+   size_t face_stride = sgx544_tex_face_stride(&f, res->base.width0, res->base.height0, 0);
+
+   if (!res->cube0.va) {
+      int e;
+
+      simple_mtx_lock(&screen->lock);
+      e = sgxws_bo_alloc(screen->dev, &res->cube0, SGXWS_MEM_TEXTURE,
+                         align(MAX2(SGX544_CUBE_FACES * face_stride, 1), 4096), 0x1000);
+      simple_mtx_unlock(&screen->lock);
+      if (e) {
+         memset(&res->cube0, 0, sizeof(res->cube0));
+         *why = "the level-0 copy could not be allocated";
+         return 0;
+      }
+      res->cube0_gen = res->level0_gen - 1;
+   }
+   if (res->cube0_gen != res->level0_gen) {
+      size_t stride = util_format_get_stride(res->base.format, res->base.width0);
+
+      for (unsigned face = 0; face < SGX544_CUBE_FACES; face++)
+         sgx544_tex_encode_box(&f, res->base.width0, res->base.height0,
+                               (uint8_t *)res->cube0.map + face * face_stride,
+                               (const uint8_t *)res->data + res->level_offset[0] +
+                                  face * stride * util_format_get_nblocksy(res->base.format,
+                                                                            res->base.height0),
+                               stride, 0, 0, ~0u, ~0u);
+      res->cube0_gen = res->level0_gen;
+   }
+   return res->cube0.va;
+}
+
 size_t
 sgx_tex_offset(const struct pipe_resource *prsc, unsigned level, unsigned layer)
 {

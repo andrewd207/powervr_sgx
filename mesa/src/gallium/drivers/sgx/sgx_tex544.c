@@ -209,6 +209,8 @@ sgx544_tex_face_stride(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0,
 
    if (!last_level)
       return bytes;
+   if (bytes < SGX544_CUBE_PACK_CHAIN_BYTES)
+      return ALIGN_POT(bytes, SGX544_CUBE_PACKED_FACE_ALIGN);
    return (bytes + SGX544_CUBE_FACE_CHAIN_ALIGN - 1) / SGX544_CUBE_FACE_CHAIN_ALIGN *
           SGX544_CUBE_FACE_CHAIN_ALIGN;
 }

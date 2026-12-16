@@ -40,6 +40,8 @@ bool sgx_tex544_shadowed(const struct pipe_resource *prsc);
 struct sgx_resource;
 /* that copy's device address, made or brought up to date; 0, with a reason in *why */
 uint32_t sgx_tex544_shadow(struct sgx_resource *res, const char **why);
+/* a cube map with levels, sampled without mipmapping: its level-0 faces alone (SGX544) */
+uint32_t sgx_tex544_cube0(struct sgx_resource *res, const char **why);
 void sgx_tex_set_tail(struct sgx_resource *res, unsigned l);
 
 /* a buffer texture's format (GL_ARB_texture_buffer_object): a plain one of

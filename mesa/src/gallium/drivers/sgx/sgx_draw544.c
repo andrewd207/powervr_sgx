@@ -156,6 +156,10 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
             *whyp = NULL;
             return true;
          }
+      } else if (view->target == PIPE_TEXTURE_CUBE && view->texture->last_level &&
+                 ss->min_mip_filter == PIPE_TEX_MIPFILTER_NONE) {
+         /* the sampler spaces the faces by level 0 alone */
+         va = sgx_tex544_cube0(res, &why);
       } else if (sgx_tex544_layout(view->texture))
          va = res->texture ? res->bo.va : 0;
       else

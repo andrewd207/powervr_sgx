@@ -199,6 +199,14 @@ test_cube_face_stride(void)
    CHECK(sgx544_tex_face_stride(&f, 32, 32, 0) == 0x1000, "32 x 32 faces, no mips: %#zx",
          sgx544_tex_face_stride(&f, 32, 32, 0));
    CHECK(sgx544_tex_face_stride(&f, 64, 64, 0) == 0x4000, "64 x 64 faces, no mips");
+   {
+      struct sgx544_tex_fmt l8 = fmt(PIPE_FORMAT_L8_UNORM);
+
+      /* a chain under 0x200 bytes packs; one over keeps the 2 KiB grid */
+      CHECK(sgx544_tex_face_stride(&l8, 16, 16, 4) == ALIGN_POT(sgx544_tex_chain_bytes(&l8, 16, 16, 4), 4),
+            "16 x 16 L8 faces with mips pack: %#zx", sgx544_tex_face_stride(&l8, 16, 16, 4));
+      CHECK(sgx544_tex_face_stride(&l8, 32, 32, 5) % 2048 == 0, "32 x 32 L8 faces with mips: 2 KiB grid");
+   }
    CHECK(sgx544_tex_face_stride(&f, 32, 32, 5) == 0x1800, "32 x 32 faces with mips: %#zx",
          sgx544_tex_face_stride(&f, 32, 32, 5));
 }

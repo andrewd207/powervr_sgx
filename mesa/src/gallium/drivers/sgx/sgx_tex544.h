@@ -110,10 +110,14 @@ size_t sgx544_tex_chain_bytes(const struct sgx544_tex_fmt *f, unsigned w0, unsig
 #define SGX544_CUBE_FACES                6u
 /* The faces follow each other in GL's order (+X, -X, +Y, -Y, +Z, -Z), each laid out as a 2D
  * texture of its size. Without mips they are back to back; with them each face carries its
- * own chain and the next face starts after the chain rounded up. A 32 x 32 RGBA8888 chain is
- * 0x1554 bytes and the faces sat 0x1800 apart, which 1 KiB and 2 KiB both give; the 64 x 64
- * chain that would tell them apart hung the stock driver. 1 KiB is taken: probable */
-#define SGX544_CUBE_FACE_CHAIN_ALIGN     1024u
+ * own chain. A chain of 0x200 bytes or more starts the next face on the next 2 KiB (the grid the
+ * SGX530's cube maps keep, docs/TEX.md section 8: a 32 x 32 RGBA8888 chain, 0x1554 bytes, sits
+ * 0x1800 apart); a smaller chain packs, its faces a multiple of 4 bytes apart (a 16 x 16 L8 chain,
+ * 0x155 bytes, 0x158 apart; a 1 KiB grid read five of its faces wrong). That the 544 does as the
+ * 530 does is probable. */
+#define SGX544_CUBE_FACE_CHAIN_ALIGN     2048u
+#define SGX544_CUBE_PACK_CHAIN_BYTES     0x200u
+#define SGX544_CUBE_PACKED_FACE_ALIGN    4u
 /* the bytes from one face's base to the next */
 size_t sgx544_tex_face_stride(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0,
                               unsigned last_level);

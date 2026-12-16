@@ -1630,4 +1630,9 @@ TEST_F(sgx2_dep_wrap_test, plain_sample_beside_a_computed_one_is_dependent_too)
    colour(nir_fadd(&b, a, d));
    ASSERT_TRUE(compile()) << out.log;
    EXPECT_EQ(out.n_dep_sa, 8u) << text();
+   /* both reads are wrapped, the plain one too: two axes of repeat each */
+   size_t frc = 0;
+   for (size_t at = text().find("ffrc"); at != std::string::npos; at = text().find("ffrc", at + 1))
+      frc++;
+   EXPECT_EQ(frc, 4u) << text();
 }

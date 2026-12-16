@@ -535,10 +535,16 @@ dep_wrap_axis(nir_builder *b, nir_def *c, unsigned mode, unsigned size)
    }
 }
 
+struct dep_wrap_data {
+   const struct sgx_compile_options *o;
+   bool all; /* the program has a computed coordinate (or the probe): every 2D read is dependent */
+};
+
 static bool
 lower_dep_wrap_instr(nir_builder *b, nir_instr *instr, void *data)
 {
-   const struct sgx_compile_options *o = data;
+   const struct dep_wrap_data *d = data;
+   const struct sgx_compile_options *o = d->o;
 
    if (instr->type != nir_instr_type_tex)
       return false;
@@ -548,7 +554,7 @@ lower_dep_wrap_instr(nir_builder *b, nir_instr *instr, void *data)
    if (ci < 0 || tex->op != nir_texop_tex || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
        tex->is_array || tex->is_shadow || tex->coord_components != 2 ||
        tex->texture_index >= SGX_DEP_TEX_UNITS || !(o->dep_tex_mask >> tex->texture_index & 1) ||
-       coord_is_whole_varying(tex->src[ci].src.ssa))
+       (!d->all && coord_is_whole_varying(tex->src[ci].src.ssa)))
       return false;
    const uint32_t *w = o->dep_tex_words[tex->texture_index];
    unsigned width = ((w[1] >> DEP_T1_WIDTH_SHIFT) & DEP_T1_WIDTH_MASK) + 1,
@@ -569,8 +575,23 @@ lower_dep_wrap_instr(nir_builder *b, nir_instr *instr, void *data)
 static bool
 lower_dep_wrap(nir_shader *s, const struct sgx_compile_options *o)
 {
-   return nir_shader_instructions_pass(s, lower_dep_wrap_instr, nir_metadata_control_flow,
-                                       (void *)o);
+   struct dep_wrap_data d = {.o = o, .all = o->dep_force};
+
+   nir_foreach_function_impl (impl, s) {
+      nir_foreach_block (blk, impl) {
+         nir_foreach_instr (instr, blk) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+
+            if (ci >= 0 && tex->op == nir_texop_tex && tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+                !coord_is_whole_varying(tex->src[ci].src.ssa))
+               d.all = true;
+         }
+      }
+   }
+   return nir_shader_instructions_pass(s, lower_dep_wrap_instr, nir_metadata_control_flow, &d);
 }
 
 /* a texel of a tex_f32 unit: its first component, the rest (0, 0, 1),

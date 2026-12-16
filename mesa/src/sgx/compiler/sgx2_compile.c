@@ -2723,7 +2723,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
          if (instr->type == nir_instr_type_tex)
             s.n_tex_instrs++;
 
-   s.all_dep = s2_any_computed_coord(impl);
+   s.all_dep = c->opts->dep_force || s2_any_computed_coord(impl);
    s2_emit_cf_list(&s, &impl->body);
    if (!c->failed)
       s2_emit_colour(&s);

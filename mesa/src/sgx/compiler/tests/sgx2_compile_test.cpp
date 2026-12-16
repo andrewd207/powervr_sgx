@@ -657,4 +657,65 @@ TEST_F(sgx2_compile_test, vertex_mvp_immediates)
    EXPECT_EQ(out.uniform_dwords_read, 16u);
 }
 
+
+/*
+ * A plain texture2D(s, varying) as the colour (sgx544-a31.md round 45): the PDS
+ * samples, the texel arrives packed U8 in pa0, and the program is the one move
+ * to o0. The varying has no iteration of its own, the sample is the set's.
+ */
+nir_def *
+tex_of(nir_builder &b, nir_variable *smp, nir_def *coord)
+{
+   nir_deref_instr *sd = nir_build_deref_var(&b, smp);
+   struct nir_tex_builder tb = {};
+
+   tb.coord = coord;
+   tb.texture_deref = sd;
+   tb.sampler_deref = sd;
+   tb.dim = GLSL_SAMPLER_DIM_2D;
+   tb.dest_type = nir_type_float32;
+   return nir_build_tex_struct(&b, nir_texop_tex, tb);
+}
+
+TEST_F(sgx2_compile_test, texture_sample_is_colour_move)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   colour(tex_of(b, smp, nir_load_var(&b, uv)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program("or o0, pa0, #0 [skipinv]\n"));
+   ASSERT_EQ(out.n_iters, 1u);
+   EXPECT_EQ(out.iters[0].sample, 1u);
+   EXPECT_EQ(out.iters[0].comps, 2u);
+   EXPECT_EQ(out.iters[0].pa, 0u);
+   EXPECT_EQ(out.iters[0].regs, 1u);
+   EXPECT_EQ(out.iters[0].sampler, 0u);
+   EXPECT_EQ(out.n_pa, 1u);
+}
+
+/* a texel used in arithmetic, or with a computed coordinate, is a dependent
+ * read or an unpack: refused, with the reason */
+TEST_F(sgx2_compile_test, texture_sample_in_arithmetic_refused)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   colour(nir_fmul_imm(&b, tex_of(b, smp, nir_load_var(&b, uv)), 0.5));
+   EXPECT_FALSE(compile());
+   EXPECT_NE(std::string(out.log).find("packed U8"), std::string::npos) << out.log;
+}
+
+TEST_F(sgx2_compile_test, texture_computed_coordinate_refused)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   colour(tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)));
+   EXPECT_FALSE(compile());
+   EXPECT_NE(std::string(out.log).find("whole varying"), std::string::npos) << out.log;
+}
 } /* namespace */

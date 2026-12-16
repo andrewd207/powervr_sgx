@@ -2843,10 +2843,13 @@ a four-value run:
   not discriminate. The bank bits are the SGX545's: pa in the fragment words (h2),
   r in the loop word (the loop's coordinate and result live in the r bank), and
   r124 for the internal-register coordinate.
-- **the destination, l21-27 with bank h7**: the base shader's word writes pair 0 in
-  place over the coordinate; two reads in one program write pairs 0 and 1; the loop
-  word writes r pair 2, and some add frames write r pair 0, with h7 clear. h7 is the
-  SGX545's one-bit dst bank (0 r, 1 pa).
+- **the destination, l21-27 with bank h7**: the pair the multiply wrote, which the
+  smp overwrites: pair 0 in place over the coordinate in the base word; pair 1 where
+  the shader's temporaries sit at pair 1 (a `w.yx` coordinate, whose multiply runs
+  with the pair-1 products as its addend); and, with two reads in one program, pair 0
+  for the first and pair 2 for the second. h7 is set in every fragment word and
+  cleared in the loop's (dst r). h7 is the SGX545's one-bit dst bank (0 r, 1 pa).
+  *(Corrected 2026-12-15, below: a pair-2 word reads `… e0010485`.)*
 - **the texture state, l7-13 with bank l30-31 and h17**: sa0 in every main-program
   word, all four samplers included. **The sampler number never reaches the word**:
   four shaders reading s0, s1, s2 and s3 compile to byte-identical words. On the
@@ -2854,10 +2857,11 @@ a four-value run:
   the compiler names sa0 and the driver has to put the bound texture's four state
   words there. Where the unit number lives is not in these words.
 - **the lod source, l0-6 with bank l28-29 and h16**: the unused pattern for lod 0 is
-  the SGX545's exactly (l29 plus h16, decoded as #0). Bias from a uniform names the
-  uniform's pair (sa5 = sa10, which the uniform-coordinate shader's own move confirms
-  is where u lives); bias from a varying names the varying's pair (pa2 = pa4, the
-  third iteration entry); gradients name i0 or i1.
+  the SGX545's exactly (l29 plus h16, decoded as #0). A bias from a single-component
+  uniform names sa5 (pa4 in pairs); a bias from a varying names the varying's pair (pa2
+  = pa4, the third iteration entry, a compile whose main word named sa5); gradients
+  name i0 or i1. *(Corrected 2026-12-15, below: an expression as the bias names a
+  temporary pair 1, not the uniform.)*
 - **the coordinate format, h3**: mediump sets it (F16, the SGX545's field) and **so
   does lowp** — a lowp read is byte-identical to a mediump one, and h4 (C10) is never
   set anywhere. A highp varying mixed with a mediump one keeps the highp word: the
@@ -2895,6 +2899,133 @@ flags 12, iterator 11, components 4, format 4, one register — values the varyi
 sweep has never seen. Whether the secondary program numbers its registers in another
 window, or the uniform sample is set up rather than performed, is **open**; one word
 cannot say.
+
+### 0x1c, dependent reads: the operands as the driver must patch them (C 2026-12-15)
+
+**Status: spec side, 2026-12-15. Nothing here has run on the GPU.** The section above
+read the smp's fields; this one settles what the **dependent** read names and what the
+driver has to rewrite in it, to compile for a texture state of our own choosing. Shaders
+are `usse2/lab/smpdep/*.glsl`, minimally a varying `v` (and a second `w`), one or two
+`sampler2D`s and a bit of GLSL; `fieldmap` runs are `smp-dst-slot` (two
+members) and `smp-two-slot2` (three), and both prints `warn`-free over their
+genuine members only; each manifest's other members are reading aids, said so in
+its header. Every word cited is class 0x1c.
+
+**The base word, read field by field.** `e0000000 e0010484` for
+`gl_FragColor = texture2D(s, v.xy * 2.0)` is the last of the multiply's, the smp's and
+the `wdf`'s three words.
+- h27-31 = 0x1c (class), h8-9 = 0 (no lod), h10-11 = 1 (2D). **confirmed** by the
+  lod run above.
+- The **coordinate** is src0: l14-20 (pair number) with bank h2 and the high bank bit
+  h18. It is pair 0 = pa0-pa1, the multiply's destination, because the multiply
+  rounds the second coordinate and keeps the result there. Where the shader moves
+  its coordinate through pair 1, the multiply is a GPR-pair form whose second-term
+  products read pair 1 (src lane 0, src lane 1; then pair-1 lane 0, pair-1 lane 1),
+  its result stays there, and the smp reads pair 1 (`e0000000 e001c484`). The
+  coordinate is a **computed pair, numbered in pairs**, never the varying's own pa
+  register. The difference reaches only the pair number in l14-20, and that number
+  also depends on the source bank and the register window of each shader, so a
+  fieldmap run over the family prints the varying's own pair as a confounder; the
+  reading is **confirmed** by the words and **probable** as a run.
+- The **destination** is l21-27 with one bank bit h7 (1 = pa). It is the same pair the
+  multiply wrote (the smp overwrites its coordinate). With two reads in one program
+  the first read writes pair 0 and the second **pair 2**: `e0000100 e0018484` then
+  `e0000100 e0010485` in the 10-word two-read frame, the h7-pa destination 2. Run
+  `smp-two-slot2` over the three programs of the frame reads
+  `slot[1..1] at h7-h7`, and `smp-dst-slot` over two single reads
+  `vpair[0..0] at h7-h7`, the bank. The pair number is only half in a run's
+  reach (l23 is the number's lowest bit, h7 the bank); the value 2 is read from
+  the word: **probable**.
+- The **texture state** is src1: l7-13 (pair number) with bank l30-31 and the high
+  bank bit h17. It is **sa0 in every word**, and a second sampler's read names the
+  same sa0 (`e0000100 e0018484`, its destination pair and coordinate the only
+  difference from the first's word): the compiler gives no selector, and the unit
+  number lives in the iteration list. The driver writes the four state words at the
+  pair the field names, counted in pairs as the dest and coordinate numbers are.
+  Round 45's rewrite of the compiler's field to pair 5 (sa10-13) is therefore a
+  choice of where to put the state, not a field the compiler fills: **confirmed**
+  that the compiler writes pair 0; the rewritten word is only a number.
+- The **lod source** is src2: l0-6, bank l28-29, h16. With lod 0 it holds the unused
+  pattern (the SGX545's `#0`). A bias or explicit lod from a single-component
+  uniform names **sa5** — sa10 in pairs, the uniform's own vec4 at the tenth SA —
+  and all of u.x/u.y/u.z/u.w give the same word (`f0000005 e0000584`).
+  **confirmed** by four values.
+- The **mask** h12-15 is 0 in every word whose main program does no arithmetic after
+  the sample, and 0xc in every word whose program then computes with the texel in a
+  general register — with or without a bias, with two reads, vertex or fragment, in a
+  loop or not. It does not follow the coordinate's pair, the destination's pair or
+  the sampler. **probable** that 0xc is "read the texel into a GPR as f32, not as
+  packed bytes"; the compiler never emitted another value, so the field's other
+  values are untested. h21 (repeat) is 0 everywhere, so h12-15 is never a repeat
+  count here.
+- h23 (skipinv) is 1 on lod and bias words and 0 on plain ones — the earlier
+  reading stands, **probable**.
+- **Not in the word:** the **texture unit** (the iteration list's field 1), where the
+  state comes from, and any projective bit.
+- **The destination's format:** packed U8 texel bytes in the destination pair, as
+  before; the driver unpacks it with following instructions, and the word does not
+  select the format (the state words do).
+
+**Bias and lod.** `texture2D(s, v.xy * 2.0, b)` sets lod 1 and names pair 1 for its
+source (`f0000005 e000c504`), the compiler's own bias temporary. A single-component
+uniform is the one case that names sa5 in a main word (`f0000005 e0000584`). An
+expression as the bias (`g.x + h.y`, `g.z * g.x`, a varying `f`, a literal) also gives
+pair 1, and there the bias is a move the compiler places in the **secondary program**
+(`vmov` of the uniform's lexicographically first component, an add, a multiply),
+whereas a one-component uniform, a product of uniform components or a varying `f` (as
+`f * 4.0`) leaves no secondary word at all: the compiler leaves the bias to the
+texture unit's state words (round 45's T0 bias field). A bias read with arithmetic
+after it lands in the **main** program with lod 1 and sa5, and the multiply before it
+only when the sample's coordinate is its own `vec2 t` temporary:
+`texture2D(s, v * 2.0, b) + w` with a literal is a 6-word main program (one multiply,
+the bias word, the `wdf`, the add). That word names the coordinate pair 0 in pa, its
+destination pa as well, and the texel then ends in an **r** temporary for the add.
+
+**texture2DLod in a vertex shader** compiles: `o0 = texture2DLod(s, q.xy * r.xy, l)`
+gives the multiply (`a0040084 08a44186`), the smp (`f0000005 e080c684`: lod 2, h23
+set, sa5, coordinate pa0 and destination pa0 with mask 0xc) and a `wdf`, between the
+attribute moves and the varying write. The lod value never reaches the word, only the
+mode — 0.0 and 1.0 are byte-identical. `texture2DLod(s, q.xy, 0.0)` on an untouched
+attribute is a main-program 2D smp with lod 2 and sa5 at the attribute's pair
+(`f0008005 e080c684`, h21 and h22 set, mask 0xc). A vertex
+`texture2D(s, q.xy * r.xy, l)` (bias) does not compile in this compiler — the
+overload search fails — so the vertex bias form is untested.
+
+**texture2DProj.** The projective divide is the shader's: an `rcp` (`rpair61,
+[mask=1]`, the reciprocal) and a multiply by it (the multiply whose second operand is
+the reciprocal), then an ordinary 2D smp with h10-11 = 1 and no projective bit:
+`texture2DProj(s, v * 2.0)` is 6 words; the vertex version does the same before the
+varying write. **confirmed** by the two stages. (A uniform coordinate read
+projectively is the iteration list's flags 1; the word is the same.)
+
+**What the driver must do to a dependent word** (the synthesis):
+1. The texture state is at sa0 (pair 0); move it, or rewrite l7-13 (and l30-31,
+   h17), to the pair where the secondary program DMAs the four words — sa10 (pair 5)
+   is the round-45 choice, and any pair with four free SAs is the same number.
+2. The coordinate and destination are pairs **in pa** (h2 = 0, h18 = 0, h7 = 1); a
+   dependent word never reads a varying directly and never writes r.
+3. Mask from use: 0 for a read whose result only feeds a pack or the output, 0xc for
+   one a following general-register instruction consumes. Both are legal words for
+   both uses on the SGX545, so this is a performance/scheduling choice, not a
+   correctness one — **untested here**.
+4. Bias/lod words always name a temporary pair (1) for their source; the driver must
+   know what the secondary program put there.
+
+**Corrections to the section above.** *(a)* The coordinate was called "always the
+multiply's destination"; it is not: with a `yx` swizzle and a non-trivial addend the
+multiply's destination is pair 1 and the smp reads pair 1. *(b)* Two reads in one
+program write pairs 0 and **2**, not 1. *(c)* A bias from a uniform names sa5 (sa10
+in pairs, all components), not a varying and not the uniform's earlier pair. *(d)* The
+compiler never puts the sample in the secondary program: `sec 1` means one word there
+(the bias move), and the smp always sits in the main program or not at all. A lod
+word with no add after it has no `wdf` (2-word main program) — the compiler relies
+on the next use's dependency.
+
+**Still needs a hardware probe:** the mask values other than 0 and 0xc (is 0xc a GPR
+read format?); a dependent word whose state is at pair 5 with the four words there
+(sa10-13), read back through a texel whose colour names each word; the vertex bias
+form (needs the extension or another compiler); and whether two reads to pair 0 and
+pair 2 hardware honours the second pair the same way.
 
 **Sweeps that change nothing, said so.** Three families moved nothing and therefore
 prove nothing about field positions: the sampler sweep (four samplers, identical

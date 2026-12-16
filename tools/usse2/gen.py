@@ -233,6 +233,15 @@ def texture():
     out.append(frag("ftex_dep", "gl_FragColor = texture2D(s, a.xy * b.xy);"))
     out.append(vert("vtex", "gl_Position = p; o0 = vec4(1.0);",
                     decl="uniform sampler2D vs;\n").replace("vec4(1.0)", "texture2DLod(vs, q.xy, 0.0)"))
+    # dependent reads: the operands the driver patches (usse2-isa.md, 0x1c
+    # dependent reads). ftex_yx's multiply lands the coordinate in pair 1;
+    # ftex_bias names its bias in the lod source; ftex_use reads the texel
+    # into a general register (mask 0xc); ftex_two covers two reads.
+    out.append(frag("ftex_yx", "gl_FragColor = texture2D(s, a.yx * 2.0) + b;"))
+    out.append(frag("ftex_bias", "gl_FragColor = texture2D(s, a.xy * 2.0, 1.0);"))
+    out.append(frag("ftex_use", "gl_FragColor = min(texture2D(s, a.xy * 2.0), b) + a;"))
+    out.append(frag("ftex_two", "gl_FragColor = texture2D(s, a.yx * 2.0) + a * 2.0"
+                                " + texture2D(t, b.zw * 2.0);", decl="uniform sampler2D t;\n"))
     return out
 
 

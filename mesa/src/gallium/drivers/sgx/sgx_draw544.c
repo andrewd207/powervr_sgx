@@ -356,7 +356,7 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
     * SA load: per-value immediates): sgx_usse2_specialize. The vertex
     * program hands the TA clip coordinates; the TA's viewport group maps
     * them (sgx544-a31.md round 36) */
-   if (!sgx_usse2_specialize(ctx, ctx->vs) || !sgx_usse2_specialize(ctx, ctx->fs)) {
+   if (!sgx_usse2_specialize(ctx, ctx->fs) || !sgx_usse2_specialize(ctx, ctx->vs)) {
       SGX_DBG(DRAW, "SGX544: a program could not be made for this draw's values: not "
                     "drawn\n");
       return;

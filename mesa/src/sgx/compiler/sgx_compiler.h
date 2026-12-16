@@ -197,6 +197,8 @@ struct sgx_compile_options {
    /* probes of the order and spacing around the smp (SGX_DEP_VARIANT_*): a bit mask */
    unsigned dep_variant;
    bool dep_force; /* every 2D read is a dependent read with its wrap in the shader (a probe: SGX_DEP_FORCE=1) */
+   bool dep_texf32; /* a probe (SGX_DEP_TEXF32=1): the dependent read's wait asks for floats, four registers from the texel's pa */
+   char dep_u8_map[5]; /* a probe (SGX_DEP_U8_MAP=ABCD): the byte each channel (r, g, b, a) of a dependent read's texel is unpacked from, instead of the unit's order */
    bool dep_wrap_off; /* the in-shader wrap is left out (a probe: SGX_DEP_WRAP=0, to tell the forced path from the wrap) */
    /* probes of where the smp reads its state: temporaries from this register on (0: wherever
     * they fit), or a pa quad starting at dep_state_pa */

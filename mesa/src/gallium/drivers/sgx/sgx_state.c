@@ -1225,6 +1225,14 @@ blit_dst_ok(struct pipe_screen *pscreen, const struct sgx_resource *dst,
 {
    if (!dst->texture)
       return dst->bo.va && dst->pitch;
+   /* (the SGX544 samples a texture from its twiddled copy, and a blit the PBE wrote into a
+    * texture that was never rendered into is a layout it does not sample: sgx_tex544_shadow
+    * refuses it, so a glCopyTexSubImage2D of an RGBA or RGB texture drew nothing right;
+    * the CPU copy writes the texture through its own path. A texture already rendered into
+    * is a render target and keeps the blit.) */
+   if (sgx_screen(pscreen)->core->usse == SGX_USSE2 && !dst->rendered &&
+       sgx_tex544_shadowed(&dst->base))
+      return false;
    if (sgx_drv_debug & SGX_DEBUG_NO_TEX_BLITS)
       return false;
    /* (a host-tiled core's PBE writes rows only: a mipmapped texture's

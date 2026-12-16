@@ -953,7 +953,8 @@ sgx544_region_array(const struct sgx544_tiling *t, uint32_t stream_base, uint32_
 unsigned
 sgx544_region_cores(const struct sgx544_tiling *t, bool ta)
 {
-   return ta && (t->tiles_x > t->mt_x || t->tiles_y > t->mt_y) ? SGX544_TA_CORES : 1;
+   (void)t;
+   return ta ? SGX544_TA_CORES : 1;
 }
 
 uint32_t

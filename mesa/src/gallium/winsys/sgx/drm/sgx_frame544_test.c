@@ -1052,15 +1052,15 @@ test_ta(void)
 
 /* What follows the target in each, by the blit's runs at px=64/128/256
  * (sgx544-a31.md rounds 15, 25 and 27): the tiles a side; the region arrays
- * (rcs= at 256, two cores); the last entry with a stream (entry order
+ * (two cores' with a TA pass at any size: one array is walked by both); the last entry with a stream (entry order
  * macrotile by macrotile); the end-of-tile r2 (pitch / 2 - 1). */
 struct t_size {
    unsigned px, tiles, cores, last_entry;
    uint32_t stride, r2;
 };
 static const struct t_size t_sizes[] = {
-   {64, 2, 1, 5, 0, 0x1f},
-   {128, 4, 1, 15, 0, 0x3f},
+   {64, 2, 2, 5, 0x300, 0x1f},
+   {128, 4, 2, 15, 0x300, 0x3f},
    {256, 8, 2, 63, 0x300, 0x7f},
 };
 #define T_EOT_R2_WORD   6u  /* limm r2's low word in the end-of-tile task */

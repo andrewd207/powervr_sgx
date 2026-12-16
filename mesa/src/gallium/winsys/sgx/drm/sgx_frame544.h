@@ -158,10 +158,10 @@ unsigned sgx544_mt_number(unsigned grid, unsigned gx, unsigned gy);
  * target its stream at stream_base + k * 64, k counting in entry order */
 void sgx544_region_array(const struct sgx544_tiling *t, uint32_t stream_base,
                          uint32_t request_base, uint32_t *out);
-/* The region arrays a frame takes: one for a target within one macrotile or
- * a 3D-only frame (the form every such run took), SGX544_TA_CORES for a TA
- * pass over more than one macrotile (the only form that draws past the
- * first, round 27). */
+/* The region arrays a frame takes: SGX544_TA_CORES for a TA pass, each core's TA binning
+ * its own tiles into its own array, whatever the target's size (with one array both cores'
+ * 3D walk it, so every tile is shaded twice: a blend applied twice, the cores racing on the
+ * tile); one for a 3D-only frame. */
 unsigned sgx544_region_cores(const struct sgx544_tiling *t, bool ta);
 /* one core's array in bytes, rounded to the stride's alignment */
 uint32_t sgx544_region_core_bytes(const struct sgx544_tiling *t);

@@ -130,8 +130,16 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
           * control and probes) */
          int layout = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_LAYOUT_OVERRIDE_OFF);
 
+         static bool said;
+
+         if (layout != SGX544_LAYOUT_OVERRIDE_OFF && !said) {
+            /* the override is a test's control: say once that it took effect */
+            fprintf(stderr, "sgx: SGX544: render targets are sampled in place with layout %d "
+                            "(SGX_RT_SAMPLE_LAYOUT)\n", layout);
+            said = true;
+         }
          if (layout == SGX544_LAYOUT_OVERRIDE_OFF)
-            layout = pitch == align(w, SGX544_LINEAR_PITCH_ROUND_TEXELS) ? SGX544_T1_LAYOUT_VAL_LINEAR
+            layout =pitch == align(w, SGX544_LINEAR_PITCH_ROUND_TEXELS) ? SGX544_T1_LAYOUT_VAL_LINEAR
                                                                            : SGX544_T1_LAYOUT_VAL_STRIDED;
          /* a render of it still being recorded is kicked first: the draw reads what it wrote */
          sgx_flush_resource_writes(ctx, res);
@@ -322,8 +330,10 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
                 const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
 {
    (void)drawid_offset;
-   if (!ctx->vs || !ctx->fs || ctx->vs->kind != SGX_SHADER_COMPILED ||
-       ctx->fs->kind != SGX_SHADER_COMPILED || !ctx->vs->prog.code || !ctx->fs->prog.code) {
+   /* (a program that failed for this draw's values or textures keeps its key, and is made again
+    * below when they change: sgx_usse2_specialize) */
+   if (!ctx->vs || !ctx->fs || (ctx->vs->kind != SGX_SHADER_COMPILED && !ctx->vs->spec.key) ||
+       (ctx->fs->kind != SGX_SHADER_COMPILED && !ctx->fs->spec.key)) {
       SGX_DBG(DRAW, "SGX544: a draw without both programs compiled for USSE2: not drawn\n");
       return;
    }

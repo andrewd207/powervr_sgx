@@ -1155,6 +1155,35 @@ TEST_F(sgx2_compile_test, texture_dependent_read_trial_has_zero_words)
    EXPECT_EQ(out.dep_tex_read, 1u);
 }
 
+/* The driver's order: the shader is compiled at creation (no words, a trial), a texture is bound
+ * and the draw compiles it again with the unit's words. The trial must not refuse, and the second
+ * program carries the words the first had as zeroes. */
+TEST_F(sgx2_compile_test, texture_dependent_read_trial_then_draw_with_words)
+{
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+   std::string trial, draw;
+
+   for (unsigned pass = 0; pass < 2; pass++) {
+      ralloc_free(b.shader);
+      b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, sgx_nir_options(), "test");
+      nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+      nir_variable *smp = var(nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+      extra_opts.tex_bgra = 1;
+      extra_opts.dep_tex_mask = pass ? 1 : 0;
+      extra_opts.dep_tex_words = pass ? words : NULL;
+      colour(tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)));
+      ASSERT_TRUE(compile()) << out.log;
+      (pass ? draw : trial) = text();
+   }
+   EXPECT_NE(trial, draw);
+   EXPECT_NE(trial.find("limm r0, #0 [skipinv]\nlimm r1, #0"), std::string::npos) << trial;
+   EXPECT_NE(draw.find("limm r0, #921088 [skipinv]"), std::string::npos) << draw;
+}
+
 /* a unit with no words (no texture bound, say) cannot be read this way */
 TEST_F(sgx2_compile_test, texture_computed_coordinate_of_a_unit_without_words_refused)
 {

@@ -4391,7 +4391,10 @@ lower_noperspective(nir_shader *s, nir_variable *wv)
 
 /* The SGX530 has no fsqrt and no three-source clamp (ISA.md "SGX530"):
  * sqrt(x) = rcp(rsq(x)) (0 -> rcp(inf) = 0), fsat(x) = min(max(x, 0), 1).
- * After the last algebraic pass, which would fold the clamp back. */
+ * After the last algebraic pass, which would fold the clamp back. A
+ * negative sqrt input is undefined in GLSL ES; clamping it to 0 keeps a
+ * guarded select's untaken arm finite (a NaN there leaks through the
+ * arithmetic select, usse2_fcsel_instr). */
 static bool
 sgx530_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
@@ -4400,7 +4403,7 @@ sgx530_instr(nir_builder *b, nir_alu_instr *alu, void *data)
    b->cursor = nir_before_instr(&alu->instr);
    nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
    nir_def *r = alu->op == nir_op_fsqrt
-                   ? nir_frcp(b, nir_frsq(b, x))
+                   ? nir_frcp(b, nir_frsq(b, nir_fmax(b, x, nir_imm_floatN_t(b, 0.0, x->bit_size))))
                    : nir_fmin(b, nir_fmax(b, x, nir_imm_floatN_t(b, 0.0, x->bit_size)),
                               nir_imm_floatN_t(b, 1.0, x->bit_size));
    nir_def_replace(&alu->def, r);

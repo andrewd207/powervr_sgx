@@ -14,7 +14,9 @@
  * run on the hardware, with the quote beside it.
  */
 
+#include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <string>
 #include <vector>
@@ -31,6 +33,8 @@ namespace {
 /* sizes for a disassembled word's text and an assembler error */
 constexpr size_t TEXT_SIZE = 192;
 constexpr size_t ERR_SIZE = 128;
+/* the USSE2 temporary registers r0-r127 */
+constexpr unsigned REGISTER_COUNT = 128;
 
 class sgx2_compile_test : public ::testing::Test {
  protected:
@@ -1740,6 +1744,73 @@ TEST_F(sgx2_compile_test, scheduler_moves_long_lived_comparison_past_a_chain)
     * already keeps the comparison before the chain and fits the window
     * (14 temporaries), so the backend scheduler keeps that order on the tie. */
    EXPECT_LT(first_test, last_fma) << t;
+}
+
+/* the program's text, one instruction a line */
+static std::vector<std::string>
+text_lines(const std::string &t)
+{
+   std::vector<std::string> lines;
+   size_t start = 0;
+   while (start < t.size()) {
+      size_t end = t.find('\n', start);
+      if (end == std::string::npos)
+         break;
+      lines.push_back(t.substr(start, end - start));
+      start = end + 1;
+   }
+   return lines;
+}
+
+/* dEQP refract: the guarded sqrt of k is in the select's else arm, which the
+ * arithmetic select computes for every pixel. With k < 0 the sqrt input must
+ * be clamped to 0 so the untaken arm is not NaN (0 * NaN leaks through the
+ * select's multiply). */
+TEST_F(sgx2_compile_test, refract_negative_k_sqrt_is_clamped)
+{
+   nir_variable *vx = varying("v_in0", 4, VARYING_SLOT_VAR0);
+   nir_variable *vy = varying("v_in1", 4, VARYING_SLOT_VAR1);
+   nir_variable *vz = varying("v_in2", 4, VARYING_SLOT_VAR2);
+   nir_variable *res = nir_local_variable_create(b.impl, glsl_vec4_type(), "res");
+   nir_def *in0 = nir_load_var(&b, vx);
+   nir_def *in1 = nir_load_var(&b, vy);
+   nir_def *in2 = nir_load_var(&b, vz);
+   nir_def *eta = nir_channel(&b, in2, 1);
+   nir_def *ndi = nir_fdot4(&b, in1, in0);
+   nir_def *k = nir_fsub(&b, nir_imm_float(&b, 1.0f),
+                         nir_fmul(&b, eta,
+                                  nir_fmul(&b, eta,
+                                           nir_fsub(&b, nir_imm_float(&b, 1.0f),
+                                                    nir_fmul(&b, ndi, ndi)))));
+   nir_push_if(&b, nir_flt(&b, k, nir_imm_float(&b, 0.0f)));
+   nir_store_var(&b, res, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f), 0xf);
+   nir_push_else(&b, NULL);
+   nir_def *term = nir_fmul(&b, nir_fadd(&b, nir_fmul(&b, eta, ndi), nir_fsqrt(&b, k)), in1);
+   nir_store_var(&b, res, nir_fsub(&b, nir_fmul(&b, eta, in0), term), 0xf);
+   nir_pop_if(&b, NULL);
+   colour(nir_load_var(&b, res));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   bool zero_reg[REGISTER_COUNT] = {0};
+   bool have_fmax = false, zero_clamp = false, frsq_clamped = false;
+   unsigned fmax_dst = 0;
+   for (const std::string &line : text_lines(t)) {
+      unsigned r, a, b, bits;
+      if (sscanf(line.c_str(), "limm r%u, #%u", &r, &bits) == 2 && bits == 0 &&
+          r < REGISTER_COUNT)
+         zero_reg[r] = true;
+      if (sscanf(line.c_str(), "fmax r%u, r%u, r%u", &r, &a, &b) == 3) {
+         have_fmax = true;
+         fmax_dst = r;
+         zero_clamp = (a < REGISTER_COUNT && zero_reg[a]) ||
+                      (b < REGISTER_COUNT && zero_reg[b]);
+      }
+      if (sscanf(line.c_str(), "frsq r%u.%*c, r%u", &r, &a) == 2)
+         frsq_clamped = have_fmax && a == fmax_dst && zero_clamp;
+   }
+   EXPECT_TRUE(have_fmax) << t;
+   EXPECT_TRUE(zero_clamp) << t;
+   EXPECT_TRUE(frsq_clamped) << t;
 }
 
 } /* namespace */

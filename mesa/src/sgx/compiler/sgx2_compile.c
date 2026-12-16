@@ -178,12 +178,16 @@ struct s2_vreg {
    int first, last;
 };
 
+/* the textures a pixel task samples (SGX544_PDS_SAMPLES_MAX) */
+#define S2_SAMPLES_MAX 2u
+
 enum s2_val_kind {
    S2_VAL_NONE = 0,
    S2_VAL_V,  /* vreg n from component comp */
    S2_VAL_PA, /* pa n on */
    S2_VAL_K,  /* constant bits k[] */
    S2_VAL_U,  /* uniform components from n */
+   S2_VAL_TEXEL, /* a texel the PDS samples: packed U8 in pa n */
 };
 
 struct s2_val {
@@ -209,6 +213,14 @@ struct s2_ctx {
    unsigned uniform_dwords_read;
    /* the pa registers read (vertex: the input mask) */
    uint32_t pa_read[S2_PA_MASK_WORDS];
+   /* the PDS's samples (sgx544-a31.md round 45): a plain texture2D(s, varying) is
+    * one DOUTI and DOUTT; its texel lands in pa k, packed U8 */
+   unsigned n_samples;
+   struct {
+      uint8_t set, unit;
+   } samples[S2_SAMPLES_MAX];
+   /* the colour is the first sample's texel as it is: its pa register, else -1 */
+   int texel_colour;
 };
 
 /* ------------------------------------------------------------------------
@@ -533,6 +545,10 @@ s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
       return s2_ref(S2_K, v->k[comp]);
    case S2_VAL_U:
       return s2_uniform(s, v->n + comp);
+   case S2_VAL_TEXEL:
+      sgx_fail(s->c, "USSE2: a sampled texel used in a computation: it arrives packed U8 and no "
+                     "unpack is known (only gl_FragColor = texture2D(s, v) is run)");
+      return s2_ref(S2_K, 0);
    default:
       sgx_fail(s->c, "USSE2: use of a value with no register (ssa %u)", ls->ssa->index);
       return s2_ref(S2_K, 0);
@@ -1255,6 +1271,16 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
       }
       unsigned wm = nir_intrinsic_write_mask(in) << nir_intrinsic_component(in);
       nir_legacy_src ls = nir_legacy_chase_src(&in->src[0]);
+      if (ls.is_ssa && s->vals[ls.ssa->index].kind == S2_VAL_TEXEL) {
+         /* the whole texel as the colour: moved to o0 as it is */
+         if (wm != SGX2_ISA_MOVE_WMASK_VAL_XYZW || nir_intrinsic_component(in)) {
+            sgx_fail(c, "USSE2: part of a sampled texel as the colour (it is packed U8)");
+            return;
+         }
+         s->texel_colour = s->vals[ls.ssa->index].n;
+         s->colour_mask = wm;
+         return;
+      }
       for (unsigned k = 0; k < S2_VEC4; k++)
          if (wm & BIT(k))
             s->colour[k] = s2_src_comp(s, &ls, k - nir_intrinsic_component(in));
@@ -1382,6 +1408,55 @@ s2_emit_if(struct s2_ctx *s, nir_if *nif)
    }
 }
 
+/*
+ * A texture read. Only the plain one the PDS performs is here: texture2D(s, v)
+ * with a 2D sampler and a varying v as it is (sgx544-a31.md round 45: DOUTI,
+ * DOUTT, and the texel packed U8 in the next pa register). Every other read
+ * (a computed coordinate, a bias, a projection, a vertex read) is a dependent
+ * one whose smp word is not confirmed (usse2-isa.md "0x1c: texture reads":
+ * the mask field is raw, the state operand and the unit are the driver's),
+ * so it fails here with that said.
+ */
+static void
+s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
+{
+   struct sgx_ctx *c = s->c;
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+
+   if (c->stage != MESA_SHADER_FRAGMENT || tex->op != nir_texop_tex ||
+       tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array || tex->is_shadow ||
+       ci < 0 || tex->num_srcs != 1 || tex->coord_components != 2 ||
+       tex->def.num_components != S2_VEC4 || tex->def.bit_size != 32) {
+      sgx_fail(c, "USSE2: only texture2D(sampler2D, varying) is sampled: bias, lod, "
+                  "projection, a computed coordinate, other targets and vertex reads are "
+                  "dependent reads with no confirmed smp encoding");
+      return;
+   }
+   if (s->n_samples == S2_SAMPLES_MAX) {
+      sgx_fail(c, "USSE2: more than %u samples", S2_SAMPLES_MAX);
+      return;
+   }
+   struct s2_val *cv = &s->vals[tex->src[ci].src.ssa->index];
+   const struct sgx_iter *it = NULL;
+   if (cv->kind == S2_VAL_PA) {
+      for (unsigned k = 0; k < c->n_iters; k++) {
+         const struct sgx_iter *i = &c->iters[k];
+         if (i->pa == cv->n && !i->f16 && !i->flat && !i->pointcoord && !i->colour &&
+             !i->sample && i->comps >= tex->coord_components)
+            it = i;
+      }
+   }
+   if (!it) {
+      sgx_fail(c, "USSE2: a sample's coordinate must be a whole varying (the start of an "
+                  "iterated set), not a computed or partial value");
+      return;
+   }
+   s->samples[s->n_samples].set = it->set;
+   s->samples[s->n_samples].unit = tex->texture_index;
+   s->vals[tex->def.index].kind = S2_VAL_TEXEL;
+   s->vals[tex->def.index].n = s->n_samples++;
+}
+
 static void
 s2_emit_block(struct s2_ctx *s, nir_block *b)
 {
@@ -1411,9 +1486,10 @@ s2_emit_block(struct s2_ctx *s, nir_block *b)
          s->vals[nir_instr_as_undef(instr)->def.index].kind = S2_VAL_K;
          break;
       case nir_instr_type_tex:
-         sgx_fail(s->c, "USSE2: texture reads (the PDS's plain sample and smp) "
-                        "are not in the backend yet");
-         return;
+         s2_emit_tex(s, nir_instr_as_tex(instr));
+         if (s->c->failed)
+            return;
+         break;
       case nir_instr_type_jump:
          sgx_fail(s->c, "USSE2: a jump (loops are not in the backend yet)");
          return;
@@ -1474,6 +1550,13 @@ s2_emit_colour(struct s2_ctx *s)
 
    if (!s->colour_mask)
       return;
+   if (s->texel_colour >= 0) {
+      /* the texel the PDS sampled, packed U8 in pa, moved to o0 by the
+       * trailing end nop, the stock program ends on the move itself
+       * does (round 45) */
+      s2_copy(s, s2_ref(S2_O, S2_COLOUR_O_REG), s2_pa(s, s->texel_colour));
+      return;
+   }
    for (unsigned k = 0; k < S2_VEC4 && fits; k++) {
       if (!(s->colour_mask & BIT(k)))
          continue;
@@ -1788,6 +1871,34 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
       return s2_dump(s, out);
    }
 
+   if (s->n_samples) {
+      /* the PDS samples and iterates nothing else, and the program is the
+       * colour's one move (a plain varying read beside a sample was not run) */
+      unsigned n_ins = 0, used = 0;
+
+      list_for_each_entry (struct s2_ins, i, &s->ins, link)
+         n_ins++;
+      for (unsigned k = 0; k < c->n_iters; k++)
+         for (unsigned j = 0; j < s->n_samples; j++)
+            if (s->samples[j].set == c->iters[k].set)
+               used |= BIT(k);
+      if (s->texel_colour < 0 || n_ins != 1 || used != BITFIELD_MASK(c->n_iters)) {
+         sgx_fail(c, "USSE2: a sample beside other work or other varyings (only "
+                     "gl_FragColor = texture2D(s, v) is run)");
+         return -1;
+      }
+      out->n_pa = out->n_iters = s->n_samples;
+      for (unsigned k = 0; k < s->n_samples; k++)
+         out->iters[k] = (struct sgx_iter_info){
+            .set = s->samples[k].set,
+            .comps = 2,
+            .pa = k,
+            .regs = 1, /* the texel, packed U8 */
+            .sample = 1,
+            .sampler = s->samples[k].unit,
+         };
+      return s2_dump(s, out);
+   }
    out->n_pa = c->n_pa_inputs;
    out->n_iters = c->n_iters;
    for (unsigned k = 0; k < c->n_iters; k++) {
@@ -1824,6 +1935,7 @@ int
 sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
 {
    struct s2_ctx s = {.c = c};
+   s.texel_colour = -1;
 
    if (c->stage != MESA_SHADER_FRAGMENT && c->stage != MESA_SHADER_VERTEX) {
       sgx_fail(c, "USSE2: only vertex and pixel programs");

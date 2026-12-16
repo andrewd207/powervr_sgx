@@ -741,9 +741,6 @@ tex_level_make(const struct tex_fmt_info *f, unsigned lvl, struct tex_level *l)
       l->raw = malloc(l->raw_bytes);
       for (unsigned i = 0; i < l->raw_bytes; i++)
          l->raw[i] = (unsigned char)tex_hash(i, lvl, 7);
-      if (tex_solid_levels && f->kind == TEXK_RGBA8)
-         for (unsigned i = 0; i < n; i++)
-            memcpy(l->raw + 4 * i, tex_solid_level[lvl % TEX_SOLID_LEVEL_COLOURS], 4);
       for (unsigned k = 0; k < bw * bh; k++) {
          unsigned char *b = l->raw + k * ETC1_BLOCK_BYTES;
 
@@ -760,6 +757,9 @@ tex_level_make(const struct tex_fmt_info *f, unsigned lvl, struct tex_level *l)
       l->raw = malloc(l->raw_bytes);
       for (unsigned i = 0; i < l->raw_bytes; i++)
          l->raw[i] = (unsigned char)tex_hash(i, lvl, 3);
+      if (tex_solid_levels && f->kind == TEXK_RGBA8)
+         for (unsigned i = 0; i < n; i++)
+            memcpy(l->raw + 4 * i, tex_solid_level[lvl % TEX_SOLID_LEVEL_COLOURS], 4);
    }
    l->rgba = malloc(n * 4);
    for (unsigned y = 0; y < l->h; y++) {

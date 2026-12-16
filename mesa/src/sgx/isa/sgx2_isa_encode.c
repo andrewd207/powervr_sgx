@@ -343,7 +343,6 @@ sgx2_isa_rpt(const struct sgx2_isa_instr *instr)
 #define SGX2_SRC0()    SGX2_OPND(_src0, 0, &src->src[0])
 /* smp: the coord and the lod source count pairs in every bank (MODE 4) */
 #define SGX2_SRC0P()   SGX2_OPND(_src0, 4, &src->src[0])
-#define SGX2_DST1P()   SGX2_OPND(_dst1, 4, &src->dst)
 /* Pair operands: NUM | BANK << 6 */
 #define SGX2_PDST()    SGX2_OPND(_pdst, 0, &src->dst)
 #define SGX2_PSRC(n)   SGX2_OPND(_psrc, 0, &src->src[n])

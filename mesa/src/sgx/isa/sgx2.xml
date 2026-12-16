@@ -2729,7 +2729,7 @@ complement flag ("1-x"). The enum names keep the SGX545's #ima8-* /
 		alike (F16).
 
 		Numbering: the coord, the state and the lod source count
-		register pairs, and so does the destination (usse2-isa.md
+		register pairs; the destination is a REGISTER number (hardware, 2026-12-16; usse2-isa.md
 		"Register numbering by class" and "0x1c: texture reads": the
 		swizzle reads pair 1, the attribute and the bias register the
 		pair number, two reads write pairs 0 and 1, the loop word writes
@@ -2781,9 +2781,10 @@ complement flag ("1-x"). The enum names keep the SGX545's #ima8-* /
 	<field name="PRED" low="56" high="58" type="#pred3"/>
 	<pattern low="59" high="63">11100</pattern>
 	<derived name="MODE4" expr="#four" type="uint"/>
+	<derived name="MODE0" expr="#zero" type="uint"/>
 	<derived name="DST" type="#dst1" width="8">
 		<expr>{DN} | ({DB} &lt;&lt; 7)</expr>
-		<param name="MODE4" as="MODE"/>
+		<param name="MODE0" as="MODE"/>
 	</derived>
 	<derived name="COORD" type="#src0" width="9">
 		<expr>{CN} | ({CB0} &lt;&lt; 7) | ({CB1} &lt;&lt; 8)</expr>
@@ -2801,8 +2802,8 @@ complement flag ("1-x"). The enum names keep the SGX545's #ima8-* /
 		<map name="CN">SGX2_SRC0P() &amp; 0x7f</map>
 		<map name="CB0">(SGX2_SRC0P() &gt;&gt; 7) &amp; 1</map>
 		<map name="CB1">SGX2_SRC0P() &gt;&gt; 8</map>
-		<map name="DN">SGX2_DST1P() &amp; 0x7f</map>
-		<map name="DB">SGX2_DST1P() &gt;&gt; 7</map>
+		<map name="DN">SGX2_DST1() &amp; 0x7f</map>
+		<map name="DB">SGX2_DST1() &gt;&gt; 7</map>
 		<map name="S1N">SGX2_SRC(1, 4) &amp; 0x7f</map>
 		<map name="S1B">(SGX2_SRC(1, 4) &gt;&gt; 7) &amp; 3</map>
 		<map name="S1E">SGX2_SRC(1, 4) &gt;&gt; 9</map>

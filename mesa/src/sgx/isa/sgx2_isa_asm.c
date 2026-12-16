@@ -155,7 +155,7 @@ pairs_r(const struct sgx2_isa_instr *I, unsigned k)
 
 /*
  * Whether an operand's field counts register pairs (field n is
- * bank(2n)). smp counts pairs in every bank and every slot (usse2-isa.md
+ * bank(2n)). smp counts pairs in every bank and slot but the destination, a register number (usse2-isa.md
  * "0x1c: texture reads"); the other pair classes only count bank r (and
  * only in the slots pairs_r() names), so their other banks keep the
  * field's number and are not checked.
@@ -174,7 +174,7 @@ counts_pairs(const struct sgx2_isa_instr *I, unsigned k,
       return false;
    }
    if (I->opc == SGX2_ISA_OPC_SMP)
-      return true;
+      return k != 0; /* the destination is a register number, the sources count pairs */
    return pairs_r(I, k) && o->file == SGX2_ISA_FILE_R;
 }
 

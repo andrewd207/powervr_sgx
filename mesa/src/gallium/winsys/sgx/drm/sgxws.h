@@ -93,6 +93,10 @@ struct sgxws_target {
     * zls_va is then required, a buffer of 4x the bytes, a depth and a
     * stencil per sample (STATE.md "Multisampling (4x)").  0 or 1: one. */
    uint8_t samples;
+   /* SGX544: the target's texture words (T0-T3, sgx_tex544.h) for the background load of a
+    * render that doesn't clear its colour: its memory at va, nearest and clamped, 1:1. T2 (the
+    * base) 0: none, and such a render starts from colour 0 */
+   uint32_t tex544[4];
 };
 
 /* A GPU reset since sgxws_reset_status last asked: this context's job

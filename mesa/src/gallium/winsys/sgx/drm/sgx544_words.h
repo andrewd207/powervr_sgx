@@ -402,6 +402,7 @@
  * 46's reading of the DOUTT's as 1), two pa registers a texel */
 #define SGX544_PDS_RAW_DOUTI_SAMPLE_FIRST_F16 0x07040c52u
 #define SGX544_PDS_RAW_DOUTT_FIRST_F16     0x07041024u
+#define SGX544_TEX_T2_INDEX                2u /* T2: the base address */
 #define SGX544_TEX_T3_INDEX                3u /* T3: the state's last word */
 #define SGX544_T3_RETURN_F16_SHIFT         31 /* the sample returns F16 pairs, not packed U8 */
 #define SGX544_T3_RETURN_F16_FLAG          BIT(SGX544_T3_RETURN_F16_SHIFT)

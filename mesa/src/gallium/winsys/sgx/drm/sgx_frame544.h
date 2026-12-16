@@ -193,6 +193,26 @@ unsigned sgx544_nop_task(uint32_t out[SGX544_NOP_TASK_WORDS]);
 uint32_t sgx544_o0_word(uint32_t argb, unsigned chan);
 /* argb: the target's BGRA8888 word */
 unsigned sgx544_clear_program(uint32_t argb, uint32_t out[SGX544_CLEAR_PROGRAM_WORDS]);
+/* The background load's pixel task, for a render that doesn't start with a colour clear: the
+ * background's primary iterates the pixel's position (SGX544_LOAD_POS_SET: x, y at pixel
+ * centres in the target's row order) into pa0-pa1, and the task reads the target's own memory
+ * there with a dependent read (the target's words in sa0-sa3, written by the background's
+ * secondary) and moves the texel, packed as it is stored, to o0 unchanged:
+ *   fa440700; limm r0-r3 = 1/w, 1/h, 0, 0; fma pa0, pa0, r0, r2 (both lanes: x/w, y/h);
+ *   nop [nosched]; smp.2d pa0, pa0, sa0; wdf; or o0, pa0, #0 [skipinv]; nop [end];
+ * then the clear's tail of nops. (The background object's own set 0 iterates to NaN: it
+ * carries no texture coordinates as the block is written.) Its words, 0 if it didn't
+ * assemble. */
+#define SGX544_LOAD_PROGRAM_INSTS   11u
+#define SGX544_LOAD_PROGRAM_WORDS   (2u * (SGX544_LOAD_PROGRAM_INSTS + SGX544_CLEAR_PROGRAM_TAIL_NOPS))
+#define SGX544_LOAD_TEMPS           4u  /* r0-r3: the scale pair and the zero pair */
+unsigned sgx544_load_program(unsigned w, unsigned h, uint32_t out[SGX544_LOAD_PROGRAM_WORDS]);
+/* the iterated set that is the pixel's position (the compiler's gl_FragCoord set) */
+#define SGX544_LOAD_POS_SET         13u
+#define SGX544_LOAD_POS_COMPS       2u
+/* the background's secondary: the target's four words into sa0-sa3 */
+#define SGX544_LOAD_SA_BASE         0u
+#define SGX544_BG_SECONDARY_WORDS_MAX SGX544_PIXEL_SECONDARY_WORDS(SGX544_TEX_WORDS_PER_SAMPLE)
 /* the background's secondary program: DOUTU of the task at nop_w0, HALT */
 unsigned sgx544_secondary(uint32_t nop_w0, uint32_t out[SGX544_SECONDARY_WORDS]);
 /* an untextured primary program: DOUTU of the task at task_w0, HALT */
@@ -359,6 +379,10 @@ struct sgx544_frame {
     * k * the stride; set by sgx544_frame_3d() */
    unsigned region_cores;
    uint32_t clear_argb;
+   /* the render keeps the target's colour: the background loads it (sgx544_load_program),
+    * sampling load_tex (T0-T3: the target's memory, nearest, clamped) instead of clearing */
+   bool load;
+   uint32_t load_tex[SGX544_TEX_WORDS_PER_SAMPLE];
    /* the clear's depth, when clear_depth_write: the render's background
     * depth (else 1.0, the far plane) */
    float clear_depth;
@@ -379,11 +403,15 @@ struct sgx544_frame {
    uint32_t streams[SGX544_RGN_ENTRIES_MAX * SGX544_STREAM_STRIDE_WORDS];
    unsigned n_streams;
    uint32_t object[SGX544_OBJ_WORDS];
-   uint32_t secondary[SGX544_SECONDARY_WORDS];
-   uint32_t primary[SGX544_PRIMARY_WORDS];
+   uint32_t secondary[SGX544_BG_SECONDARY_WORDS_MAX]; /* n_secondary words of it */
+   unsigned n_secondary;
+   /* the clear's untextured primary or the load's iterating one (one DOUTI: its first
+    * SGX544_PRIMARY_WORDS hold it, the words written) */
+   uint32_t primary[SGX544_PRIMARY_ITERATED_WORDS];
    uint32_t pixel_event[SGX544_PE_WORDS];
    uint32_t nop[SGX544_NOP_TASK_WORDS];
-   uint32_t pixel[SGX544_CLEAR_PROGRAM_WORDS];
+   uint32_t pixel[SGX544_LOAD_PROGRAM_WORDS > SGX544_CLEAR_PROGRAM_WORDS ? SGX544_LOAD_PROGRAM_WORDS
+                                                                     : SGX544_CLEAR_PROGRAM_WORDS];
    uint32_t eot[SGX544_EOT_TASK_WORDS];
    uint32_t eor[SGX544_EOR_TASK_WORDS];
    /* the TA stage's fixed PDS programs */

@@ -41,6 +41,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "util/macros.h"
+
 #include "sgx_frame544.h"
 
 static int failures;
@@ -1171,6 +1173,48 @@ test_depth(void)
    check("depth clear: background depth 0.5", f.job.bg_depth == 0.5f, 1);
 }
 
+/* A render that keeps the target's colour: the background's secondary puts the target's
+ * words in sa0-sa3, its primary iterates the pixel's position into pa0-pa1 (one DOUTI, after
+ * the load's four temporaries), and the pixel task reads the target there and moves the texel
+ * to o0 unchanged, the compiler's raw move (or o0, pa0, #0 [skipinv]: a0000000 50810009, the
+ * dependent-read probe's last word before the end) */
+#define T_LOAD_T0 0x07fe0090u
+#define T_LOAD_T1 0x6c03f03fu
+#define T_LOAD_T3 0x2000u
+#define T_OR_O0_PA0_LO 0xa0000000u
+#define T_OR_O0_PA0_HI 0x50810009u
+static void
+test_load(void)
+{
+   struct sgx544_frame f = {
+      .width = T_SIZE_PX, .height = T_SIZE_PX, .code = t_code, .load = true,
+      .load_tex = {T_LOAD_T0, T_LOAD_T1, T_TARGET, T_LOAD_T3},
+      .va = {
+         .bg_block = T_BG_BLOCK, .region_headers = T_BLOCK, .streams = T_STREAMS,
+         .object = T_OBJECT, .pds_secondary = T_PDS_SEC, .pds_primary = T_PDS_PRI,
+         .pds_event = T_PDS_EVENT, .use_nop = T_USE_NOP, .use_pixel = T_USE_PIXEL,
+         .use_eot = T_USE_EOT, .use_eor = T_USE_EOR, .target = T_TARGET,
+      },
+   };
+   uint32_t w[SGX544_LOAD_PROGRAM_WORDS], pctl;
+   const unsigned move = 2 * (1 + SGX544_LOAD_TEMPS + 4); /* after fa440700, the limms, fma, nop, smp, wdf */
+
+   check("load program", sgx544_load_program(T_SIZE_PX, T_SIZE_PX, w), SGX544_LOAD_PROGRAM_WORDS);
+   check("load program: the move, low", w[move], T_OR_O0_PA0_LO);
+   check("load program: the move, high", w[move + 1], T_OR_O0_PA0_HI);
+   check("load program: no size", sgx544_load_program(0, T_SIZE_PX, w), 0);
+   check("3D stage, load", sgx544_frame_3d(&f), 0);
+   check("load: DOUTU word 0", f.primary[0], sgx544_doutu_w0(&t_code, T_USE_PIXEL, SGX544_LOAD_TEMPS));
+   check("load: the secondary's words", f.n_secondary, SGX544_PIXEL_SECONDARY_WORDS(SGX544_TEX_WORDS_PER_SAMPLE));
+   check("load: sa2 the target", f.secondary[SGX544_PDS_ROW_WORDS * SGX544_TEX_T2_INDEX], T_TARGET);
+   check("load: background word 2", f.bg[SGX544_BG_PRIMARY_WORD], sgx544_pds_primary_word(T_PDS_PRI));
+   sgx544_pctl_iterated(SGX544_LOAD_TEMPS, SGX544_LOAD_POS_COMPS, 1, &pctl);
+   check("load: background word 1", f.bg[SGX544_BG_PCTL_WORD], pctl | SGX544_PCTL_SECONDARY_FLAG);
+   f.load = false;
+   check("3D stage, clear", sgx544_frame_3d(&f), 0);
+   check("clear: background word 2", f.bg[SGX544_BG_PRIMARY_WORD], sgx544_pds_primary_word(T_PDS_PRI));
+}
+
 /* The sampling primary programs of round 45: one texture (the base scene), two
  * (the second's DOUTI at data word 8 and its texture at 10-13), the same two
  * with the coordinates swapped between the textures, and a projective read.
@@ -1274,6 +1318,7 @@ main(void)
    test_iterated();
    test_sampled();
    test_depth();
+   test_load();
    test_frame();
    test_pixel_secondary();
    test_ta();

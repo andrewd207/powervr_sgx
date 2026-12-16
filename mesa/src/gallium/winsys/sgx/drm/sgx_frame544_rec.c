@@ -12,8 +12,8 @@
  * words there; the backend's kick sends the job (sgx_powervr_sgx.c).
  *
  * What it doesn't do yet (each logged when met): a frame's background is
- * the clear (a frame without one starts from colour 0, not the target's
- * pixels); a draw past SGX544_TA_DRAWS_MAX is dropped; twiddled, 4x and non-BGRA8888
+ * the clear or, with none, a load of the target's pixels (a masked clear
+ * clears every channel); a draw past SGX544_TA_DRAWS_MAX is dropped; twiddled, 4x and non-BGRA8888
  * targets, fragment programs of more than four varying sets, and anything
  * but triangle lists are not drawn; face culling is not applied (both faces
  * are drawn). Depth is tested within the render only: the tile's depth starts
@@ -46,6 +46,14 @@
  * block): kept by its key, the oldest freed when the cache is full. */
 #define CODE_CACHE        32u
 #define CODE_KEY_WORDS    SGX544_TA_BLOCK_WORDS
+/* the load's pixel task, by the render's size: a key of its own length (the clear's is 1
+ * word, the end-of-tile task's 4) */
+#define CODE_KEY_LOAD       0x10adu
+#define CODE_KEY_LOAD_WORDS 3u
+/* SGX_NO_LOAD=1: a render that doesn't clear starts from colour 0 (the old background) */
+#define SGX544_NO_LOAD_ENV   "SGX_NO_LOAD"
+/* SGX_LOAD_LOG=1: each render says whether its background loads or clears */
+#define SGX544_LOAD_LOG_ENV  "SGX_LOAD_LOG"
 
 struct code_entry {
    uint32_t key[CODE_KEY_WORDS];
@@ -87,6 +95,7 @@ struct sgxws_544 {
    unsigned age;
    /* the frame being recorded */
    uint32_t argb;
+   bool colour_cleared; /* the frame starts from a colour clear: else its background loads the target */
    float depth;      /* the clear's depth, when depth_write */
    bool depth_write;
    unsigned n_draws;
@@ -164,6 +173,7 @@ void
 sgxws_544_begin(struct sgxws_ctx *c)
 {
    c->s544->argb = 0;
+   c->s544->colour_cleared = false;
    c->s544->depth_write = false;
    c->s544->n_draws = 0;
 }
@@ -184,12 +194,11 @@ sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask, bool write_d
          return e;
    }
    if (wmask && wmask != 0xf)
-      mesa_logw("sgx: SGX544: a masked clear clears every channel (no background "
-                "load yet)");
-   /* a depth-only clear keeps the colour clear the frame has (no background
-    * load: a frame without a colour clear starts from colour 0) */
+      mesa_logw("sgx: SGX544: a masked clear clears every channel (the background "
+                "either loads or clears)");
+   /* a depth-only clear keeps the colour clear the frame has, or its load of the target */
    if (wmask)
-      s->argb = argb;
+      s->argb = argb, s->colour_cleared = true;
    if (write_depth)
       s->depth = depth, s->depth_write = true;
    return 0;
@@ -401,7 +410,9 @@ sgxws_544_build(struct sgxws_ctx *c)
    struct sgx544_frame *f = &s->f;
    const struct sgxws_dev *dev = c->dev;
    const unsigned bg_pds_bytes = SGX544_RENDER_BG_PDS_ROWS * SGX544_PDS_ROW_WORDS * 4;
-   uint32_t w[SGX544_CLEAR_PROGRAM_WORDS], key[4];
+   uint32_t w[SGX544_LOAD_PROGRAM_WORDS > SGX544_CLEAR_PROGRAM_WORDS ? SGX544_LOAD_PROGRAM_WORDS
+                                                                     : SGX544_CLEAR_PROGRAM_WORDS],
+      key[4];
    struct sgx544_tiling tl;
    unsigned n;
    int e;
@@ -430,6 +441,15 @@ sgxws_544_build(struct sgxws_ctx *c)
    f->width = c->rt->w;
    f->height = c->rt->h;
    f->clear_argb = s->argb;
+   /* a render that keeps the target's colour loads it as its background (SGX_NO_LOAD=1: the
+    * clear to colour 0 instead, as before the load) */
+   f->load = !s->colour_cleared && c->target.tex544[SGX544_TEX_T2_INDEX] &&
+             !getenv(SGX544_NO_LOAD_ENV);
+   memcpy(f->load_tex, c->target.tex544, sizeof(f->load_tex));
+   if (getenv(SGX544_LOAD_LOG_ENV))
+      mesa_logi("sgx: SGX544: render %ux%u at %08x: %s (colour cleared %d), T0-T3 %08x %08x %08x %08x",
+                f->width, f->height, c->target.va, f->load ? "the background loads the target" : "the background clears",
+                s->colour_cleared, f->load_tex[0], f->load_tex[1], f->load_tex[2], f->load_tex[3]);
    f->clear_depth = s->depth;
    f->clear_depth_write = s->depth_write;
    f->code = (struct sgx544_code_heap){
@@ -455,9 +475,15 @@ sgxws_544_build(struct sgxws_ctx *c)
    f->va.use_eor = s->use_eor;
    f->va.use_ta_terminate = s->use_ta_terminate;
    f->va.use_ta_empty = s->use_ta_empty;
-   key[0] = f->clear_argb;
-   n = sgx544_clear_program(f->clear_argb, w);
-   f->va.use_pixel = cached_code(c, false, key, 1, w, n);
+   if (f->load) {
+      key[0] = CODE_KEY_LOAD, key[1] = f->width, key[2] = f->height;
+      n = sgx544_load_program(f->width, f->height, w);
+      f->va.use_pixel = cached_code(c, false, key, CODE_KEY_LOAD_WORDS, w, n);
+   } else {
+      key[0] = f->clear_argb;
+      n = sgx544_clear_program(f->clear_argb, w);
+      f->va.use_pixel = cached_code(c, false, key, 1, w, n);
+   }
    key[0] = f->va.target, key[1] = f->width, key[2] = f->height, key[3] = c->target.stride;
    n = sgx544_eot_task(f->va.target, f->width, f->height, c->target.stride, w);
    f->va.use_eot = cached_code(c, false, key, 4, w, n);
@@ -475,7 +501,7 @@ sgxws_544_build(struct sgxws_ctx *c)
                            tl.tiles_x * tl.tiles_y * SGX544_STREAM_STRIDE_BYTES, ALIGN_BLOCK);
    f->va.object = reserve(c, SGXWS_FRAME_GEN, SGX544_OBJ_WORDS * 4, ALIGN_BLOCK);
    f->va.pds_secondary = reserve(c, SGXWS_FRAME_PDS_PIX,
-                                 MAX2(SGX544_SECONDARY_WORDS * 4, bg_pds_bytes), ALIGN_PDS);
+                                 MAX2(SGX544_BG_SECONDARY_WORDS_MAX * 4, bg_pds_bytes), ALIGN_PDS);
    f->va.pds_primary = reserve(c, SGXWS_FRAME_PDS_PIX,
                                MAX2(SGX544_PRIMARY_WORDS * 4, bg_pds_bytes), ALIGN_PDS);
    f->va.pds_event = reserve(c, SGXWS_FRAME_PDS_PIX, SGX544_PE_WORDS * 4, ALIGN_PDS);
@@ -653,7 +679,7 @@ sgxws_544_build(struct sgxws_ctx *c)
           f->tiling.entries * SGX544_RGN_ENTRY_WORDS);
    put(c, SGXWS_FRAME_GEN, f->va.streams, f->streams, f->n_streams * SGX544_STREAM_STRIDE_WORDS);
    put(c, SGXWS_FRAME_GEN, f->va.object, f->object, SGX544_OBJ_WORDS);
-   put(c, SGXWS_FRAME_PDS_PIX, f->va.pds_secondary, f->secondary, SGX544_SECONDARY_WORDS);
+   put(c, SGXWS_FRAME_PDS_PIX, f->va.pds_secondary, f->secondary, f->n_secondary);
    put(c, SGXWS_FRAME_PDS_PIX, f->va.pds_primary, f->primary, SGX544_PRIMARY_WORDS);
    put(c, SGXWS_FRAME_PDS_PIX, f->va.pds_event, f->pixel_event, SGX544_PE_WORDS);
    if (f->ta_pass) {

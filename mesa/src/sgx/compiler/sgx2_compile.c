@@ -57,8 +57,10 @@
 /*
  * The pixel task's register window (sgx544-a31.md, "The pixel task's
  * register window"): the temporaries count up from r0 and pa0 sits at the
- * window's top less a fixed pair. The window is tested up to 16 registers
- * (b30 hung, 20-28 untried), so a program has at most 16 - 2 temporaries.
+ * window's top less a fixed pair. The window field reaches 28 registers
+ * (sgx544-a31.md "The pixel window past 16"), so a program has at most
+ * 28 - 2 temporaries; the winsys checks the exact sum with its iterated
+ * registers.
  *
  * A vertex task's window holds its attribute dwords and its temporaries
  * (the VDM draw's IN field, sgx544-a31.md rounds 30 and 33), at most
@@ -66,7 +68,7 @@
  * per draw; here a program is refused only if its temporaries leave no
  * room for one vec4 attribute.
  */
-#define S2_WINDOW_MAX_REGS 16
+#define S2_WINDOW_MAX_REGS 28
 #define S2_WINDOW_PA_PAIR_REGS 2
 #define S2_MAX_TEMPS (S2_WINDOW_MAX_REGS - S2_WINDOW_PA_PAIR_REGS)
 #define S2_VERTEX_WINDOW_MAX_REGS 32
@@ -178,9 +180,6 @@ struct s2_vreg {
    int first, last;
 };
 
-/* the registers a texel takes once the program reads it as floats: one a channel */
-#define S2_TEXEL_F32_REGS SGX_TEXEL_F32_REGS
-
 /* the textures a pixel task samples (SGX544_PDS_SAMPLES_MAX) */
 #define S2_SAMPLES_MAX 2u
 
@@ -224,8 +223,6 @@ struct s2_ctx {
    } samples[S2_SAMPLES_MAX];
    /* the colour is the first sample's texel as it is: its pa register, else -1 */
    int texel_colour;
-   /* a texel is read as floats by an instruction: the wait before it says so */
-   bool texel_f32;
 };
 
 /* ------------------------------------------------------------------------
@@ -551,11 +548,13 @@ s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
    case S2_VAL_U:
       return s2_uniform(s, v->n + comp);
    case S2_VAL_TEXEL:
-      /* arithmetic on a texel: the sample then writes floats, the four of a
-       * texel in the registers from S2_TEXEL_F32_REGS * n (usse2-isa.md "A
-       * sampled texel as a float", probable) */
-      s->texel_f32 = true;
-      return s2_pa(s, S2_TEXEL_F32_REGS * v->n + comp);
+      /* Arithmetic on a texel: the sample returns F16 pairs (T3 b31; pa0 = R, G, pa1 =
+       * B, A; sgx544-a31.md round 46), and no confirmed instruction converts F16 to F32
+       * or multiplies F16 pairs (sgx2.xml has F16 operands in test and testmask only) */
+      sgx_fail(s->c, "USSE2: a sampled texel used in a computation: it returns F16 pairs and no "
+                     "F16 arithmetic or F16 to F32 conversion is confirmed yet (only "
+                     "gl_FragColor = texture2D(s, v) is run)");
+      return s2_ref(S2_K, 0);
    default:
       sgx_fail(s->c, "USSE2: use of a value with no register (ssa %u)", ls->ssa->index);
       return s2_ref(S2_K, 0);
@@ -1557,12 +1556,7 @@ s2_emit_colour(struct s2_ctx *s)
 
    if (!s->colour_mask)
       return;
-   if (s->texel_colour >= 0 && s->texel_f32) {
-      /* the texel as the colour among other uses of it: its floats are the colour's */
-      for (unsigned k = 0; k < S2_VEC4; k++)
-         s->colour[k] = s2_pa(s, S2_TEXEL_F32_REGS * s->texel_colour + k);
-      s->colour_mask = SGX2_ISA_MOVE_WMASK_VAL_XYZW;
-   } else if (s->texel_colour >= 0) {
+   if (s->texel_colour >= 0) {
       /* the texel the PDS sampled, packed U8 in pa, moved to o0 by the
        * trailing end nop, the stock program ends on the move itself
        * does (round 45) */
@@ -1701,7 +1695,7 @@ s2_allocate(struct s2_ctx *s)
                   top, S2_VERTEX_WINDOW_MAX_REGS);
    } else if (top > S2_MAX_TEMPS) {
       sgx_fail(s->c, "USSE2: the program needs %u temporaries; a pixel task's "
-                     "window is tested up to %u registers, %u of them the pa "
+                     "window holds at most %u registers, %u of them the pa "
                      "pair (sgx544-a31.md \"The pixel task's register window\")",
                top, S2_WINDOW_MAX_REGS, S2_WINDOW_PA_PAIR_REGS);
    }
@@ -1780,15 +1774,6 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    util_dynarray_init(&code, c);
    util_dynarray_init(&blocks, NULL);
    bool frag = c->stage == MESA_SHADER_FRAGMENT;
-
-   if (s->n_samples && s->texel_f32) {
-      /* the wait the floats are read after, first (the sample's own wait) */
-      struct s2_ins *w = s2_add(s, SGX2_ISA_OPC_WDF);
-
-      w->in.tex_f32 = true;
-      list_del(&w->link);
-      list_add(&w->link, &s->ins);
-   }
 
    /*
     * A pixel program starts with fa440700 (the plan's "Forms the backend
@@ -1896,7 +1881,6 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
       /* the PDS samples and iterates nothing else, and the program is the
        * colour's one move (a plain varying read beside a sample was not run) */
       unsigned n_ins = 0, used = 0;
-      unsigned regs = s->texel_f32 ? S2_TEXEL_F32_REGS : 1;
 
       list_for_each_entry (struct s2_ins, i, &s->ins, link)
          n_ins++;
@@ -1904,25 +1888,18 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          for (unsigned j = 0; j < s->n_samples; j++)
             if (s->samples[j].set == c->iters[k].set)
                used |= BIT(k);
-      if ((!s->texel_f32 && (s->texel_colour < 0 || n_ins != 1)) ||
-          used != BITFIELD_MASK(c->n_iters)) {
-         sgx_fail(c, "USSE2: a sample beside other varyings (a plain colour from texels is "
-                     "run, and arithmetic on one sample's texel)");
+      if (s->texel_colour < 0 || n_ins != 1 || used != BITFIELD_MASK(c->n_iters)) {
+         sgx_fail(c, "USSE2: a sample beside other work or other varyings (only "
+                     "gl_FragColor = texture2D(s, v) is run)");
          return -1;
       }
-      if (s->texel_f32 && s->n_samples > 1) {
-         sgx_fail(c, "USSE2: arithmetic on more than one sampled texel (where the second "
-                     "sample's floats land is not known)");
-         return -1;
-      }
-      out->n_pa = regs * s->n_samples;
-      out->n_iters = s->n_samples;
+      out->n_pa = out->n_iters = s->n_samples;
       for (unsigned k = 0; k < s->n_samples; k++)
          out->iters[k] = (struct sgx_iter_info){
             .set = s->samples[k].set,
             .comps = 2,
-            .pa = regs * k,
-            .regs = regs, /* the texel: packed U8, or four floats */
+            .pa = k,
+            .regs = 1, /* the texel, packed U8 */
             .sample = 1,
             .sampler = s->samples[k].unit,
          };

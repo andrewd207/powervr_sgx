@@ -1142,6 +1142,35 @@ test_sampled(void)
    check("DOUTI swapped, last set 0", sgx544_douti_sample_word(0, false, true), 0x0c00f900);
    check("DOUTI projective", sgx544_douti_sample_word(0, true, true), 0x0c00fa00);
    check("DOUTI set past the sets", sgx544_douti_sample_word(16, false, true), 0);
+   /* round 46: a sample that returns F16, and one DOUTI that iterates and samples */
+   check("DOUTI iterate set 0 (4 comps) and sample set 1", sgx544_douti_iter_sample_word(0, 4, 1),
+         0x2fc00901);
+   check("T3 F16 RGBA8888", sgx544_tex_t3_f16(0x00002000), 0x80002000);
+   check("T3 F16 565", sgx544_tex_t3_f16(0x10002000), 0x90002000);
+   {
+      struct sgx544_sample f = {.set = 0, .f16 = true, .tex = {0x07fe0000, 0x0c03f03f, 0x80100000, 0x00002000}};
+      struct sgx544_sample it = {.set = 1, .iterate = true, .iter_set = 0, .iter_comps = 4,
+                                 .tex = {0x07fe0000, 0x0c03f03f, 0x80100000, 0x00002000}};
+      uint32_t o[SGX544_PRIMARY_SAMPLED_WORDS_MAX];
+      unsigned dw = 0;
+
+      check("F16 primary words", sgx544_primary_sampled(0, &f, 1, o, &dw), 12);
+      check("F16 DOUTU word 1", o[1], 0xa);
+      check("F16 DOUTI data", o[3], 0x0c00f900);
+      check("F16 T3 in place", o[7], 0x80002000);
+      check("F16 DOUTI MOVS", o[9], 0x07040c52);
+      check("F16 DOUTT MOVS", o[10], 0x07041024);
+      check("F16 data words", dw, 8);
+      check("combined primary words", sgx544_primary_sampled(0, &it, 1, o, &dw), 12);
+      check("combined DOUTU word 1", o[1], 0xe);
+      check("combined DOUTI data", o[3], 0x2fc00901);
+      check("combined T3 in place", o[7], 0x80002000);
+      {
+         struct sgx544_sample two[2] = {f, f};
+
+         check("two F16 samples are refused", sgx544_primary_sampled(0, two, 2, o, &dw), 0);
+      }
+   }
    /* the state words: the data words over 4 in b27-31, over the address in 16-byte
     * units: the stock programs at 0x70008020 had 0x0f000802 for 4 data words */
    check("state word, 8 data words", sgx544_pds_sized_word(0x70008020, 8), 0x17000802);

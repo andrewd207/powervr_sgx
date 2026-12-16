@@ -439,6 +439,7 @@ struct sgx_shader {
    unsigned n_blocks1;
    unsigned n_alu, n_tex, n_flow; /* instruction counts */
    unsigned n_temps;
+   unsigned n_temps_used; /* one past the highest temporary an instruction names */
    unsigned n_pa; /* PA registers: inputs and colour */
    char *log;     /* listing / errors (malloc'd) */
 };

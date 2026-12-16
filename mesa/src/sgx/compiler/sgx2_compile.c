@@ -288,6 +288,7 @@ struct s2_ctx {
    struct s2_ref colour[S2_VEC4];
    unsigned colour_mask;
    unsigned n_temps;
+   unsigned r_used; /* one past the highest temporary any encoded operand names */
    /* the SA register of each uniform component read, plus 1 (0 none) */
    uint16_t *sa_of_k;
    unsigned n_uniforms;
@@ -2276,6 +2277,7 @@ s2_operand(struct s2_ctx *s, const struct s2_ref *r, struct sgx2_isa_src *o)
    case S2_V:
       o->file = SGX2_ISA_FILE_R;
       o->num = s2_vreg(s, r->n)->phys + r->comp;
+      s->r_used = MAX2(s->r_used, s2_vreg(s, r->n)->phys + MAX2(s2_vreg(s, r->n)->size, r->comp + 1u));
       break;
    case S2_PA:
       o->file = SGX2_ISA_FILE_PA;
@@ -2474,7 +2476,10 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    memcpy(out->blocks, blocks.data, out->n_blocks * sizeof(struct sgx_block));
    util_dynarray_fini(&blocks);
 
-   out->n_temps = s->n_temps;
+   /* every register an instruction names, not only the ones the allocator placed (the state quad
+    * a limm writes, the whole width of a vector), so the task's window covers what it uses */
+   out->n_temps = MAX2(s->n_temps, ALIGN_POT(s->r_used, S2_LANES));
+   out->n_temps_used = s->r_used;
    out->uniform_dwords_read = s->uniform_dwords_read;
 
    /* the constant table: one f32 record per uniform component read, its

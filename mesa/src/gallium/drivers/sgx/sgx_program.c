@@ -36,6 +36,7 @@
 #include "sgx_csb.h"
 #include "sgx_program.h"
 #include "sgx_screen.h"
+#include "sgx_tex544.h"
 #include "sgx_texture.h"
 
 const nir_shader_compiler_options *
@@ -5791,8 +5792,14 @@ tex_key_of(const nir_shader *nir, uint32_t dep_lod, bool ints,
            !sgx_screen(v->texture->screen)->core->host_tiled) ||
           (k->npot & (1u << unit)));
 
-      if ((!sgx_tex_bgra(v->format) && !bgr565_layered) || plane)
+      if (sgx_screen(v->texture->screen)->core->usse == SGX_USSE2) {
+         /* the SGX544: channel 0 of the unit's texel is blue for the colour formats
+          * (sgx544_tex_bgr_order), and the compiler reads channels by that */
+         if (!sgx544_tex_bgr_order(v->format))
+            k->not_bgra |= 1u << unit;
+      } else if ((!sgx_tex_bgra(v->format) && !bgr565_layered) || plane) {
          k->not_bgra |= 1u << unit;
+      }
       if (sgx_tex_snorm(v->format))
          k->snorm |= 1u << unit;
       /* a strided F32 texture's REPEAT / MIRRORED_REPEAT axes

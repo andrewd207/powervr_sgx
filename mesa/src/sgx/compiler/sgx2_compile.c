@@ -553,19 +553,25 @@ s2_pa(struct s2_ctx *s, unsigned n)
    return s2_ref(S2_PA, n);
 }
 
+/* the channel a blue-first unit holds each of the shader's: red and blue trade places */
+static const uint8_t s2_bgr_channel[S2_VEC4] = {2, 1, 0, 3};
+
 /* channel comp of texel n as F32: the F16 pair's half through the move, once */
 static struct s2_ref
 s2_texel_channel(struct s2_ctx *s, unsigned n, unsigned comp)
 {
    if (s->texel_conv[n][comp] < 0) {
       unsigned t = s2_new_vreg(s, S2_LANES);
-      /* channel k reads register k / 2 of the texel, half k % 2 */
+      /* a unit that returns blue first (the variant's tex_bgra bit, sgx544_tex_bgr_order): the
+       * shader's red is the texel's channel 2 and its blue channel 0 */
+      unsigned src = s->c->opts->tex_bgra >> s->samples[n].unit & 1 ? s2_bgr_channel[comp] : comp;
+      /* channel src reads register src / 2 of the texel, half src % 2 */
       struct s2_ref pair = s2_pa(s, SGX_TEXEL_F16_REGS * n);
 
       /* The move's source field names a pair, and an F16 read takes the low or high half of
        * the pair's first register only (z and w reread it): the second register (B, A) is
        * copied to a pair-aligned temporary of its own first */
-      if (comp / S2_TEXEL_CHANNELS_PER_REG) {
+      if (src / S2_TEXEL_CHANNELS_PER_REG) {
          if (s->texel_hi[n] < 0) {
             s->texel_hi[n] = s2_new_vreg(s, S2_LANES);
             s2_copy(s, s2_vref(s->texel_hi[n], 0), s2_pa(s, SGX_TEXEL_F16_REGS * n + 1));
@@ -577,7 +583,7 @@ s2_texel_channel(struct s2_ctx *s, unsigned n, unsigned comp)
       s->texel_f16 = true;
       i->in.wmask = SGX2_ISA_WMASK_LANE0_FLAG;
       for (unsigned k = 0; k < S2_VEC4; k++)
-         i->in.sel[k] = comp % S2_TEXEL_CHANNELS_PER_REG; /* x low half, y high; z and w are not used */
+         i->in.sel[k] = src % S2_TEXEL_CHANNELS_PER_REG; /* x low half, y high; z and w are not used */
       i->in.unnamed[SGX2_ISA_UNNAMED_C08P_H7_8] =
          S2_TEXEL_CVT_C08P_H7_8_VAL ^ SGX2_ISA_C08P_H7_8_VAL_USUAL;
       i->in.unnamed[SGX2_ISA_UNNAMED_C08_H9_11] =

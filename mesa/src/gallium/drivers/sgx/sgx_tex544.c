@@ -74,6 +74,22 @@ sgx544_tex_format(enum pipe_format format, struct sgx544_tex_fmt *out)
    return false;
 }
 
+bool
+sgx544_tex_bgr_order(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_B4G4R4A4_UNORM:
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_ETC1_RGB8:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* ---- layout ---- */
 
 unsigned

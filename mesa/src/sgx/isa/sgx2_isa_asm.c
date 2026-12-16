@@ -541,6 +541,10 @@ parse_item(struct asm_ctx *c, struct sgx2_isa_instr *I, char *item)
 
    /* emit's fields only, so no other form grows a spelling the encoder
     * would drop */
+   if (I->opc == SGX2_ISA_OPC_WDF && !strcmp(item, "texf32") && !eq) {
+      I->tex_f32 = true;
+      return true;
+   }
    if (I->opc == SGX2_ISA_OPC_EMIT) {
 #define FLAG(name, field)                                                     \
    if (!strcmp(item, name) && !eq) { I->field = true; return true; }

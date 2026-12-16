@@ -498,6 +498,9 @@ struct sgx2_isa_instr {
    /* emit */
    uint8_t tgt; /* the target, enum sgx2_emit_tgt (h14-15) */
    bool f10, f12, f13, f3_20;
+   /* wdf: h19, set where the wait is for a texture sample the program then reads as
+    * floats (usse2-isa.md "A sampled texel as a float": probable) */
+   bool tex_f32;
    uint8_t n;   /* h0-1 plus h9 */
 
    /* ima16 / imae / ima32 */

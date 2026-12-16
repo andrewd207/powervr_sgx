@@ -285,10 +285,9 @@ TEST_F(sgx2_compile_test, compare_value)
    EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
 }
 
-/* a short if becomes a select (nir_opt_peephole_select), which compiles as
- * arithmetic (sgx_nir.c usse2_fcsel_instr): the condition made 1.0 / 0.0 by a
- * testmask, then c * x + (1 - c) * y, no select word */
-TEST_F(sgx2_compile_test, select_is_arithmetic)
+/* a short if becomes a select (nir_opt_peephole_select), and the select's
+ * value operands are not known: the compile fails, saying so */
+TEST_F(sgx2_compile_test, select_is_a_loud_stub)
 {
    nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
    nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
@@ -300,11 +299,9 @@ TEST_F(sgx2_compile_test, select_is_arithmetic)
    nir_push_else(&b, NULL);
    nir_store_var(&b, col, vy, 0xf);
    nir_pop_if(&b, NULL);
-   ASSERT_TRUE(compile()) << out.log;
-   std::string t = text();
-   EXPECT_EQ(t.find("sel "), std::string::npos) << t;
-   EXPECT_NE(t.find("testmask.fsub.ne"), std::string::npos) << t;
-   EXPECT_NE(t.find("fma "), std::string::npos) << t;
+   EXPECT_FALSE(compile());
+   ASSERT_NE(out.log, nullptr);
+   EXPECT_NE(strstr(out.log, "class 0x05"), nullptr) << out.log;
 }
 
 /* a then-side too long to flatten (more than peephole_select's limit of 200

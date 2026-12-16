@@ -94,6 +94,18 @@ struct sgx_resource {
    uint32_t shadow544_gen, write_gen544;
    uint32_t level0_gen, cube0_gen;
 
+   /* A volume's slice isn't a 2D image the PBE can write: renders into one
+    * of its layers go to this 2D texture of the same format, made the first
+    * time a framebuffer attaches a layer (sgx_resource_vol_prepare). */
+   struct pipe_resource *vol_rt;
+
+   /* An sRGB texture's decoded copy (sgx_tex_srgb16), which the TPU filters
+    * after the decode.  Writes keep it current while srgb16_ok; one under a
+    * render that may sample it clears srgb16_ok, and the next draw rebuilds
+    * it.  targeted: ever a render target, so sampled the old way. */
+   struct sgxws_bo srgb16;
+   bool srgb16_ok, targeted;
+
    /* A mipmapped 2D texture's device chain runs to 1x1 (sgx_tex_dev_last);
     * its levels past tail_from are box-filtered from that level, so sampling
     * past GL_TEXTURE_MAX_LEVEL reads (a smaller copy of) the last level a
@@ -161,6 +173,15 @@ bool sgx_resource_target(struct sgx_screen *screen, struct sgx_resource *res,
                          unsigned level, unsigned layer,
                          struct sgxws_target *t);
 
+/* A layer of a volume as a colour buffer (TEX.md section 14), without the
+ * screen lock: vol_prepare makes the volume's 2D stand-in hold the layer and
+ * makes it the context's vol_target; vol_store ends the render into the
+ * stand-in and writes it back into the layer, if anything was rendered. */
+void sgx_resource_vol_prepare(struct sgx_context *ctx,
+                              struct pipe_resource *prsc, unsigned level,
+                              unsigned layer);
+void sgx_resource_vol_store(struct sgx_context *ctx);
+
 /* the ZLS buffer laid out from one sample count to another (1 <-> 4), with
  * the buffer idle; a render at the new count then loads what was stored */
 bool sgx_resource_zls_recount(struct sgx_resource *res, unsigned from,
@@ -173,6 +194,7 @@ void sgx_resource_zls_for_sampling(struct sgx_context *ctx,
 
 /* brings res->cube0 up to date with level 0 (sgx_tex_words samples it) */
 bool sgx_resource_cube0(struct sgx_context *ctx, struct sgx_resource *res);
+bool sgx_resource_srgb16(struct sgx_context *ctx, struct sgx_resource *res);
 
 void sgx_resource_tail(struct sgx_context *ctx, struct sgx_resource *res,
                        unsigned first, unsigned last, bool mips);

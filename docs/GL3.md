@@ -175,7 +175,7 @@ Formats wider than 32 bits, and more than one draw buffer, need either:
 | `EXT_packed_float` (R11G11B10F), `EXT_texture_shared_exponent` (RGB9E5) | no sampler format known | done (glsl130): sampled as F32 planes converted on upload; R11G11B10F also rendered, a pass a plane as RGBA32 (not blended), quantized on readback | `mesa/tests/sgx_es3fmt.c` | done (glsl130) |
 | `ARB_depth_buffer_float` (D32F, D32F_S8) | the ISP and ZLS keep float32 depth; it samples as F32 (0x12) | done (glsl130): Z32_FLOAT and Z32_FLOAT_S8X24_UINT as depth/stencil formats; depth and stencil tests as D24S8 | `mesa/tests/sgx_es3fmt.c` | done (glsl130) |
 | texture arrays (`EXT_texture_array`, 256 layers listed) | no layer field known in T0-T3 | done (`SGX_DEBUG=glsl130`): a layer a 2D texture (with its chain) at a layer stride (`sgx_tex_offset`); the driver's NIR (`lower_tex_array`) builds the sample's state from the unit's words (`SGX_K_TEXSTATE`) with T2 moved to layer clamp(floor(z + 0.5), 0, n - 1), and the compiler samples with the state in temporaries (a `texture_handle` source; smp's state operand in r, as hwt_smp ran it). texelFetch, textureSize, shadow arrays, rendering into a layer; 1D arrays as 2D ones a texel high. A mipmapped array picks its level in the fragment program (#195's `npot_levels`, each level's T2 moved to its layer), as the sampler has no chain across layers; vertex samples stay on the old path. The planar (32-bit word) formats too: a channel's plane is the whole layer stack (a layer's chain 4 KiB-aligned, `face_stride_levels`), so plane c of layer l is at (c * layers + l) * the layer stride and the program moves T2 on by plane * layers * the stride, the layer count being one of the unit's words (a packed 10:10:10:2 stays out: its planes would have to come back packed) | `mesa/tests/sgx_texarray.c` (case 16: an NPOT array; case 17: an RGBA32F one) on Clover Trail; ISA.md (dependent smp, state in r: hardware, hwt_smp) | done (glsl130) |
-| transform feedback (`EXT_transform_feedback`; ICD 4 × 4 separate, 64 interleaved) | no stream-out unit known | the vertex program stores its outputs with `st` at `vertex index × stride`; the driver unrolls strips, fans and indices on the CPU (it gathers them already) so the index is the output slot; counts and `PRIMITIVES_WRITTEN` are known on the CPU. Needs `st` to a driver address from a vertex program (**H4**). Fallback: gallium's `draw` module runs the vertex shader on the CPU and writes the buffers | ISA.md `ld`/`st` (corpus `st.l.d`); the ICD's small limits fit a store-based path | medium |
+| transform feedback (`EXT_transform_feedback`; ICD 4 × 4 separate, 64 interleaved; the driver 4 × 32 separate, 64 interleaved) | no stream-out unit known | the vertex program stores its outputs with `st` at `vertex index × stride`; the driver unrolls strips, fans and indices on the CPU (it gathers them already) so the index is the output slot; counts and `PRIMITIVES_WRITTEN` are known on the CPU. Needs `st` to a driver address from a vertex program (**H4**). Fallback: gallium's `draw` module runs the vertex shader on the CPU and writes the buffers | ISA.md `ld`/`st` (corpus `st.l.d`); the ICD's small limits fit a store-based path | medium |
 | `NV_conditional_render`, `ARB_conditional_render_inverted` | no predicate known in the VDM or ISP | done: `render_condition` reads the query's result on the CPU before each draw, clear and blit that honours it. The wait modes flush the query's frame and wait; the no-wait modes draw while the result isn't in, as the spec allows | piglit `nv_conditional_render` (13), `mesa/tests/sgx_condrender.c` (64 cases), a CE5300 board | done |
 | occlusion queries (GL 1.5, `SAMPLES_PASSED`) | **listed** (ICD, DDK GL: `ARB_occlusion_query`); no capture, no register known | **H5**. `ANY_SAMPLES_PASSED`: a store of 1 from every pixel shaded, in a translucent pass, which shades in order ("Status"; `SGX_DEBUG=noocclusion` turns them off). A count needs atomics or a counter in the hardware: `SAMPLES_PASSED` gets the framebuffer's samples when any passed | hardware, open driver (the boolean) | high (the boolean); low (the count) |
 | `ARB_shader_texture_lod` | `smp .lod` and `.grad` forms exist | done: `fragment_shader_texture_lod`; a 2D textureGrad is smp's gradient form, the others an explicit LOD (`sgx_txd_lowered`) | `mesa/tests/sgx_es3fmt.c` 1a/1b | done |
@@ -369,6 +369,42 @@ so four fetches cost nothing in filtering. 0x0e shows that the sampler can
 write two result registers. The register count follows the format, so the
 wider float formats may have their own codes outside this T3.
 
+**H2, filtering** (a CE5300 board, 2026-12-08, `tools/isa/hwt_filt16.py` and
+`hwt_filt32.py`; strided 2x2 textures, LINEAR halfway between two texels):
+
+| codes | texel | halfway between 0x0000 and 0x5a5a (16-bit) or 0x000 and 0x100 (low half of 32) |
+|---|---|---|
+| 0x07-0x0a | 16 bits | 0x2d2d: **filtered as unorm16** |
+| 0x0b | 16 bits | 0x565a: **filtered as F16** (half of 203.25) |
+| 0x0f, 0x10, 0x15, 0x16 | 32 bits | 0x0080: a 16-bit low channel filtered |
+| 0x11 | 32 bits | 0x0000 (F16 pair? 0x100 is an F16 denormal) |
+| 0x0c, 0x0d, 0x12, 0x13, 0x14, 0x1e, 0x1f | 32 bits | unfiltered here, or bytes (the carry is lost) |
+
+So the TPU filters 16-bit channels.
+
+**Both halves** (2026-12-09, `hwt_filt32h.py`). The 2x2 texture's row 0 is
+0x00000000 then 0xa5a55a5a. LINEAR halfway between them gives:
+
+| code | halfway | the two halves |
+|---|---|---|
+| 0x0f | 0x52d32d2d | **two unorm16** (0xa5a5 / 2, 0x5a5a / 2) |
+| 0x10 | 0xd2d32d2d | **two snorm16**: 0xa5a5 is negative, and half of it is 0xd2d3 |
+| 0x11 | 0xa1a5565a | **two F16** (half of -0.0222 and of 203.25) |
+| 0x15 | 0x0052ad2d | top byte forced to 0, the rest not 16-bit |
+| 0x16 | 0x5352ad2d | not two 16-bit halves |
+
+NEAREST returns the texel unchanged with each of these codes. So 0x0f holds
+two unorm16 channels that the TPU filters. An sRGB texture stored decoded as
+two such planes (R and G, B and A) would be filtered after the decode, as GL
+asks.
+
+**In use** (2026-12-09, dEQP-GLES3 on hardware). The driver now does that
+(`sgx_tex_srgb16`). Twiddled, mipmapped (trilinear), 2D array and cube
+layouts all filter right with 0x0f. An NPOT texture with REPEAT or
+MIRRORED_REPEAT doesn't. In `texture.wrap.astc_*_srgb.*repeat*_linear`, 19 of
+the cases fail with 0x0f and pass when the same texels are sampled as RGBA8
+through 0x0d. So those textures keep the shader's taps.
+
 **H1.** Hook: a test-supplied end-of-tile program that writes the frame's own
 target works (`eot_own`: RT 0x11111111). One that ends on RT2 alone works
 too (`eot_rt2_only`: RT2 0x11111111), so the second target's PBE words are
@@ -546,14 +582,19 @@ and 8 `textureSize`.
   from the covered pixels of a quad only (base level on a small primitive);
   1D samples take theirs from the derivatives now (`lower_dep_lod`), a
   projected one divided in NIR first (#289)
-- [ ] A `*Offset` on every target (piglit, and 133 dEQP-GLES3
-  `texture_functions.*offset` cases): `nir_lower_tex`'s `lower_offset`
-  divides the offset by the base level's size, where GL takes it in texels
-  of the level the sample reads. Right at level 0 only
+- [x] A `*Offset` on 2D, 2D array and float (planar) textures: an offset is
+  in texels of the level the sample reads, where `nir_lower_tex`'s
+  `lower_offset` divided it by the base level's size. The program picks the
+  level from an explicit LOD and adds offset / max(size >> level, 1)
+  (`lower_offset_level`, `npot_sample`, `plane_texels`). dEQP-GLES3
+  `texture_functions` 445 → 541 of 586 on dev adea4e0b; the 45 left fail
+  without an offset too (vertex `textureGrad`, float 2D-array and 3D LOD,
+  `samplerCubeShadow`). SGX545 only
 - [ ] A `1DShadow` and `1DArrayShadow`: every comparison fails, the base
   level and MAX_LEVEL 0 too, so not a level problem. The test clears the
   depth texture through an FBO; not diagnosed further
-- [ ] A 2DShadow `tex-miplevel-selection` crashes (16)
+- [ ] A 2DShadow `tex-miplevel-selection` (16): no longer crashes since the
+  depth chain (#291), but every case fails (dev adea4e0b)
 - [ ] A 3D and cube levels (es3-rt's queue)
 - [ ] A `texelFetch` on 1D, 1D array, 2D array and 3D, every sampler type
 
@@ -607,9 +648,13 @@ on 778 piglit tests, none on dEQP-GLES2.
   whole quad, each pixel's values held once it is done (`quad_loops`;
   vertex shader loops are grouped too and get the same). The bound is
   NIR's, or a counter's against a limit whose range is known.
-  `sgx_divloop` passes. This test's loop is still wrong: it steps by a
-  per-pixel `inc` that is 0 at one pixel (the one it discards), so no
-  bound can be proven, and loops without one keep the plain break
+  `sgx_divloop` passes. A vertex loop with no bound (the `order` tests'
+  hailstone loop) runs until none of its group's four does, the four
+  sharing their flags through memory (ISA.md "Instance slots"). This
+  test's loop is still wrong: it steps by a per-pixel `inc` that is 0 at
+  one pixel (the one it discards), so no bound can be proven, and fragment
+  loops without one keep the plain break (no fragment program has stored
+  to memory without faulting yet)
 - [x] I `bindfragdata-link-error`, `bindfragdata-nonexistent-variable`,
   `getfragdatalocation`: 8 draw buffers (#245)
 - [ ] I `gl30basic` crashes: it asks for a displayed window, which the
@@ -618,14 +663,22 @@ on 778 piglit tests, none on dEQP-GLES2.
 ### ES 3.0
 
 - [x] The switches above (#64).
-- [ ] dEQP-GLES3, full mustpass (44,768), on dev ac28cf9d with no switch:
-  42,173 pass, 1,682 fail, 4 timeouts. The fails are mostly `texture`
-  (1,220: class A and B's ES side) and `shaders` (368), then `fbo` (43) and
-  `fragment_ops` (33); `fragment_out` has none left. The timeouts are 3D
-  `linear_mipmap_linear` filtering of `r11f_g11f_b10f`, `rgb9_e5`,
-  `rgba16f` and `srgb8_alpha8`: each job page-faults at address 0 and the
-  GPU resets. (On dev 613141d6 with the switches: 39,239 pass, 3,593
-  fail.)
+- [x] A map or readback waits for the renders it needs until the kernel
+  ends them. It gave up after 2 s and decoded what was there before:
+  glReadPixels after a render of 4 s returned the old pixels
+  (`mesa/tests/sgx_readback_deep`). The wait now goes on while jobs finish
+  and gives up only after 12 s with none, past the kernel's five 2 s
+  timeouts for a render still drawing (`frame_wait`, SGX545 only).
+- [ ] dEQP-GLES3, full mustpass (44,768), on dev 32cfa62a (kernel d333e7da) with
+  no switch: 42,705 pass, 1,229 fail, 6 timeouts (the four named below, plus
+  `srgb_r8` and `srgb_rg8`), no GPU reset. Earlier, on dev ac28cf9d: 42,173
+  pass, 1,682 fail, 4 timeouts. The fails are mostly `texture` (1,220: class
+  A and B's ES side) and `shaders` (368), then `fbo` (43) and `fragment_ops`
+  (33); `fragment_out` has none left. The timeouts are 3D
+  `linear_mipmap_linear` filtering of `r11f_g11f_b10f`, `rgb9_e5`, `rgba16f`
+  and `srgb8_alpha8`: on ac28cf9d each job page-faulted at address 0 and the
+  GPU reset.
+  (On dev 613141d6 with the switches: 39,239 pass, 3,593 fail.)
 
 ## Status
 
@@ -1434,7 +1487,14 @@ Agreed with the compiler (2026-11-11):
   compiler's c4944e3f; its first fix, 941af328, broke GLES2 textures, run
   28). Exact in both stages on a board (run 32: 1, -1, 0x01020304,
   0x12345678, 0x8080c0c0, alone and after another flat varying), with
-  dEQP unchanged.
+  dEQP unchanged. A word copied intact through one F32 iteration with every
+  vertex holding the provoking value is still not safe to carry raw: read
+  as a scalar through integer ALU it is exact, but the same word sent to an
+  R8I/RGBA32I output comes back with NaN as 0x7fffffff and denormals as 0
+  (14-dec, 618/640, 900 and 730 wrong pixels, two-row layout intact). The
+  two rows travel as ordinary 0..65535 floats and are joined after the
+  iteration; a layout that overflows the ten sets is refused, not carried
+  as one raw dword.
 
 Still open:
 

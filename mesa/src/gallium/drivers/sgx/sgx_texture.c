@@ -16,6 +16,9 @@
 #include <string.h>
 
 #include "util/format/u_format.h"
+#include "util/format_srgb.h"
+#include "util/u_call_once.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 
 #include "sgx_context.h"
@@ -24,6 +27,7 @@
 #include "sgx_resource.h"
 #include "sgx_screen.h"
 #include "sgx_tex544.h"
+#include "sgx_tex_layout.h"
 #include "sgx_texture.h"
 
 #define TILE 16u
@@ -147,6 +151,13 @@ sgx_tex_format(enum pipe_format format)
    case PIPE_FORMAT_R16G16B16A16_SINT:
    case PIPE_FORMAT_R10G10B10A2_UINT:
       return 0x12;
+   /* ETC2 EAC is decompressed by st into these 16-bit R and RG formats
+    * (st_format.c): one F32 plane a channel, as the 16-bit floats are */
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_R16G16_UNORM:
+   case PIPE_FORMAT_R16_SNORM:
+   case PIPE_FORMAT_R16G16_SNORM:
+      return 0x12;
    default:
       return 0;
    }
@@ -167,6 +178,8 @@ sgx_tex_raw32(enum pipe_format format)
    case PIPE_FORMAT_R16_FLOAT:
    case PIPE_FORMAT_R16_UINT:
    case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_R16_SNORM:
       return 1;
    case PIPE_FORMAT_R32G32_UINT:
    case PIPE_FORMAT_R32G32_SINT:
@@ -174,6 +187,8 @@ sgx_tex_raw32(enum pipe_format format)
    case PIPE_FORMAT_R16G16_FLOAT:
    case PIPE_FORMAT_R16G16_UINT:
    case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16_UNORM:
+   case PIPE_FORMAT_R16G16_SNORM:
       return 2;
    case PIPE_FORMAT_R32G32B32A32_UINT:
    case PIPE_FORMAT_R32G32B32A32_SINT:
@@ -307,23 +322,29 @@ sgx_tex_bpp(enum pipe_format format)
    return util_format_get_blocksize(format);
 }
 
-/* An NPOT cube map of a format the TPU samples (not the 32-bit word formats
- * or depth).  Layout 2 has no NPOT form we know of, and sampling one locks
- * the 3D (TEX.md section 8).  Instead each level is an atlas: its six faces
- * one under the other, a linear w x 6h 2D texture the program reads
- * (sgx_program.c lower_npot_cube).  The atlas fits T1's height up to faces
- * of 341 texels.  Only where the program can read it: the native integers
- * (its state in temporaries), or a host-tiled core, whose program reads
- * level 0's atlas as a 2D texture without them (lower_npot_cube_ht) */
+/* An NPOT cube map: each level is an atlas, its six faces one under the
+ * other, a w x 6h 2D texture the program reads (sgx_program.c
+ * sgx_lower_npot_cube).  Layout 2 has no NPOT form we know of, and sampling one
+ * locks the 3D (TEX.md section 8), so every format takes this path, including
+ * the 32-bit words and depth: word planes and depth
+ * are stored as F32 rows, linear at the 8-texel pitch for the word-chain
+ * formats or strided at depth_pitch for depth (docs/TEX.md).  The atlas fits
+ * T1's height up to faces of 341 texels.  Only where the program can read it:
+ * the native integers (its state in temporaries), or a host-tiled core,
+ * whose program reads level 0's atlas as a 2D texture without them
+ * (lower_npot_cube_ht) */
 bool
 sgx_tex_npot_cube(const struct pipe_resource *prsc)
 {
    return prsc->target == PIPE_TEXTURE_CUBE &&
-          (sgx_screen(prsc->screen)->core->host_tiled ||
-           prsc->screen->shader_caps[MESA_SHADER_FRAGMENT].integers) &&
+          /* SGX530 (host_tiled) has no native integers and its level-0 path
+           * (lower_npot_cube_ht) has no plane offset: keep the word formats
+           * on its old stopgap.  On the SGX545 they take the atlas. */
+          (sgx_screen(prsc->screen)->core->host_tiled
+              ? !sgx_tex_word32(prsc->format)
+              : prsc->screen->shader_caps[MESA_SHADER_FRAGMENT].integers) &&
           !util_is_power_of_two_nonzero(prsc->width0) &&
-          prsc->height0 * 6 <= 2048 && !sgx_tex_word32(prsc->format) &&
-          !util_format_is_depth_or_stencil(prsc->format);
+          prsc->height0 * 6 <= 2048;
 }
 
 /* Power-of-two levels are twiddled, except in a texture something may render
@@ -374,8 +395,25 @@ sgx_tex_twiddled(const struct pipe_resource *prsc, unsigned w, unsigned h)
 bool
 sgx_tex_word_chain(const struct pipe_resource *prsc)
 {
+   /* A mipmapped depth 2D texture or array whose levels reach 1x1 is a
+    * twiddled F32 chain sampled as 0x12 (T1 layout 0, T0's mip bits), so a
+    * mip filter reads the level the LOD picks; the strided rows read the
+    * base level at every LOD.  A render into it goes to its ZLS buffer and
+    * is re-encoded before sampling (sgx_resource_zls_for_sampling).  A short
+    * chain keeps the rows, its tail can't be filtered (fill_tail); so does a
+    * host-tiled core, untested there. */
+   if (sgx_tex_depth(prsc->format) &&
+       sgx_tex_depth_chain(
+          prsc->target,
+          prsc->last_level > 0 &&
+             prsc->last_level == util_logbase2(MAX2(prsc->width0, prsc->height0)),
+          sgx_tex_twiddled(prsc, prsc->width0, prsc->height0),
+          sgx_screen(prsc->screen)->core->host_tiled))
+      return true;
+   /* a 2D array's layers each such a chain, at the layer stride */
    return sgx_tex_raw32(prsc->format) &&
-          ((prsc->target == PIPE_TEXTURE_2D &&
+          (((prsc->target == PIPE_TEXTURE_2D ||
+             prsc->target == PIPE_TEXTURE_2D_ARRAY) &&
             (sgx_tex_twiddled(prsc, prsc->width0, prsc->height0) ||
              sgx_tex_flat_chain(prsc))) ||
            prsc->target == PIPE_TEXTURE_CUBE);
@@ -394,7 +432,12 @@ sgx_tex_word_chain(const struct pipe_resource *prsc)
 bool
 sgx_tex_flat_chain(const struct pipe_resource *prsc)
 {
-   return prsc->target == PIPE_TEXTURE_2D && prsc->last_level > 0 &&
+   /* (a 2D array of word texels: each layer one; other arrays' levels are
+    * the program's, sgx_tex_level_select) */
+   return (prsc->target == PIPE_TEXTURE_2D ||
+           (prsc->target == PIPE_TEXTURE_2D_ARRAY &&
+            sgx_tex_raw32(prsc->format))) &&
+          prsc->last_level > 0 &&
           sgx_tex_bpp(prsc->format) == 4 &&
           !util_format_is_depth_or_stencil(prsc->format) &&
           !sgx_tex_twiddled(prsc, prsc->width0, prsc->height0) &&
@@ -673,13 +716,20 @@ vol_levels(const struct pipe_resource *prsc)
 }
 
 /* an NPOT cube's level: the atlas of its faces (sgx_tex_npot_cube), the
- * levels on 64 bytes, as an NPOT texture's (LEVEL_ALIGN) */
+ * levels on 64 bytes, as an NPOT texture's (LEVEL_ALIGN).  A depth cube's
+ * face is strided rows of depth_pitch words (word_index, tex_words), so its
+ * atlas is a strided w x 6h surface; a word-chain cube's faces are linear
+ * rows at the 8-texel pitch. */
 static size_t
 atlas_bytes(const struct pipe_resource *prsc, unsigned level)
 {
-   return level_bytes(prsc, u_minify(prsc->width0, level),
-                      u_minify(prsc->height0, level),
-                      sgx_tex_bpp(prsc->format));
+   unsigned w = u_minify(prsc->width0, level),
+            h = u_minify(prsc->height0, level);
+   unsigned bpp = sgx_tex_bpp(prsc->format);
+
+   if (sgx_tex_word32(prsc->format) && !sgx_tex_word_chain(prsc))
+      return (size_t)depth_pitch(dev_width(prsc->format, w)) * h * 4;
+   return level_bytes(prsc, w, h, bpp);
 }
 
 static size_t
@@ -864,6 +914,11 @@ sgx_tex_plane_stride(const struct pipe_resource *prsc)
 {
    if (sgx_tex_raw32(prsc->format) < 2)
       return 0;
+   /* an NPOT cube's planes are whole atlases (six faces, all levels), not
+    * the face chains a power-of-two cube has; the program adds plane c's
+    * stride to the atlas state's address (sgx_lower_npot_cube) */
+   if (sgx_tex_npot_cube(prsc))
+      return align64(atlas_offset(prsc, prsc->last_level + 1), 4096);
    if (prsc->target == PIPE_TEXTURE_CUBE)
       return align64(prsc->array_size * face_stride(prsc), 4096);
    /* a 2D array's plane is the whole layer stack (a layer's face_stride is
@@ -889,10 +944,15 @@ sgx_tex_size(const struct pipe_resource *prsc)
                 ? (size_t)sgx_tex_raw32(prsc->format) *
                      sgx_tex_plane_stride(prsc)
                 : vol_offset(prsc, vol_levels(prsc));
+   /* a planar NPOT cube's planes are whole atlases: its size is the plane
+    * stack, not the face chains the power-of-two cube has */
+   if (sgx_tex_npot_cube(prsc))
+      return sgx_tex_raw32(prsc->format) > 1
+                ? (size_t)sgx_tex_raw32(prsc->format) *
+                     sgx_tex_plane_stride(prsc)
+                : atlas_offset(prsc, prsc->last_level + 1);
    if (sgx_tex_raw32(prsc->format) > 1)
       return sgx_tex_raw32(prsc->format) * sgx_tex_plane_stride(prsc);
-   if (sgx_tex_npot_cube(prsc))
-      return atlas_offset(prsc, prsc->last_level + 1);
    return prsc->array_size > 1 ? prsc->array_size * face_stride(prsc)
                                : chain_offset(prsc, sgx_tex_dev_last(prsc) + 1);
 }
@@ -916,9 +976,9 @@ widen_texel(uint8_t *o, const uint8_t *s, unsigned cbpp, uint8_t alpha)
  * plane (a volume's slice, whose planes are whole volumes apart); -1 writes
  * every channel at its plane (sgx_tex_plane_stride). */
 static void
-encode_rect(struct sgx_resource *res, unsigned level, int plane,
-            const uint8_t *src, uint8_t *dst, unsigned x0, unsigned y0,
-            unsigned x1, unsigned y1)
+copy_rect(struct sgx_resource *res, unsigned level, int plane,
+          const uint8_t *src, uint8_t *dst, unsigned x0, unsigned y0,
+          unsigned x1, unsigned y1)
 {
    struct pipe_resource *prsc = &res->base;
    unsigned w = u_minify(prsc->width0, level),
@@ -941,12 +1001,25 @@ encode_rect(struct sgx_resource *res, unsigned level, int plane,
    if (x0 >= x1 || y0 >= y1)
       return;
    if (sgx_tex_depth(prsc->format)) {
-      size_t pitch = (size_t)depth_pitch(w) * 4;
+      if (sgx_tex_word_chain(prsc)) {
+         /* a chain's level: each texel at its own index (word_index) */
+         for (unsigned y = y0; y < y1; y++)
+            for (unsigned x = x0; x < x1; x++) {
+               float f;
 
-      for (unsigned y = y0; y < y1; y++)
-         util_format_unpack_z_float(
-            prsc->format, (float *)(dst + y * pitch) + x0,
-            src + y * src_stride + (size_t)x0 * cbpp, x1 - x0);
+               util_format_unpack_z_float(prsc->format, &f,
+                                          src + y * src_stride +
+                                             (size_t)x * cbpp, 1);
+               memcpy(dst + word_index(prsc, w, h, x, y) * 4, &f, 4);
+            }
+      } else {
+         size_t pitch = (size_t)depth_pitch(w) * 4;
+
+         for (unsigned y = y0; y < y1; y++)
+            util_format_unpack_z_float(
+               prsc->format, (float *)(dst + y * pitch) + x0,
+               src + y * src_stride + (size_t)x0 * cbpp, x1 - x0);
+      }
       return;
    }
    if (sgx_tex_raw32(prsc->format)) {
@@ -1082,6 +1155,90 @@ encode_rect(struct sgx_resource *res, unsigned level, int plane,
    }
 }
 
+/* an sRGB8 value as linear unorm16 */
+static uint16_t srgb16_lut[256];
+
+static void
+srgb16_lut_init(void)
+{
+   for (unsigned i = 0; i < 256; i++)
+      srgb16_lut[i] =
+         (uint16_t)(util_format_srgb_8unorm_to_linear_float(i) * 65535.0f +
+                    0.5f);
+}
+
+/* The box of an sRGB level (src, the CPU copy's) into the decoded copy at
+ * off, as copy_rect lays the texture out: plane 0 R | G << 16, plane 1
+ * B | A << 16, each a word a texel (sgx_tex_srgb16) */
+static void
+encode_srgb16_rect(struct sgx_resource *res, unsigned level,
+                   const uint8_t *src, size_t off, unsigned x0, unsigned y0,
+                   unsigned x1, unsigned y1)
+{
+   struct pipe_resource *prsc = &res->base;
+   unsigned w = u_minify(prsc->width0, level),
+            h = u_minify(prsc->height0, level);
+   size_t src_stride = util_format_get_stride(prsc->format, w);
+   unsigned cbpp = util_format_get_blocksize(prsc->format);
+   size_t stride = (size_t)sgx_tex_bpp(prsc->format) * w;
+   size_t ps = sgx_tex_srgb16_stride(prsc);
+   bool rgbx = prsc->format == PIPE_FORMAT_R8G8B8X8_SRGB;
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   uint8_t *tmp;
+   /* the decoded copy is two planes of words, one word a texel even when
+    * the CPU copy widens R8 / RG8 to RGBA8: copy the staging rows as RGBA8 */
+   struct sgx_resource rgbares = *res;
+
+   rgbares.base.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+
+   x1 = MIN2(x1, w);
+   y1 = MIN2(y1, h);
+   if (x0 >= x1 || y0 >= y1)
+      return;
+   util_call_once(&once, srgb16_lut_init);
+   tmp = malloc((y1 - y0) * stride);
+   if (!tmp)
+      return;
+   for (unsigned p = 0; p < 2; p++) {
+      for (unsigned y = y0; y < y1; y++) {
+         const uint8_t *t = src + y * src_stride + (size_t)x0 * cbpp;
+         uint32_t *o = (uint32_t *)(tmp + (y - y0) * stride) + x0;
+
+         if (cbpp == 4) {
+            for (unsigned x = x0; x < x1; x++, t += 4)
+               *o++ = p ? srgb16_lut[t[2]] | (rgbx ? 0xffffu : t[3] * 257u) << 16
+                        : srgb16_lut[t[0]] | (uint32_t)srgb16_lut[t[1]] << 16;
+            continue;
+         }
+         /* R8, RG8: G and B 0, A 1 */
+         for (unsigned x = x0; x < x1; x++, t += cbpp)
+            *o++ = p ? srgb16_lut[0] | 0xffffu << 16
+                     : srgb16_lut[t[0]] |
+                          (uint32_t)srgb16_lut[cbpp > 1 ? t[1] : 0] << 16;
+      }
+      /* (rows from y0: copy_rect reads row y at y * stride) */
+      copy_rect(&rgbares, level, -1, tmp - (ptrdiff_t)y0 * stride,
+                (uint8_t *)res->srgb16.map + p * ps + off, x0, y0, x1, y1);
+   }
+   free(tmp);
+}
+
+/* A box of a level onto the device: the texture's copy at dst, and its
+ * decoded one too when dst is in the texture's buffer and that is current
+ * (not a cube0 copy's) */
+static void
+encode_rect(struct sgx_resource *res, unsigned level, int plane,
+            const uint8_t *src, uint8_t *dst, unsigned x0, unsigned y0,
+            unsigned x1, unsigned y1)
+{
+   uint8_t *bo = (uint8_t *)res->bo.map;
+
+   copy_rect(res, level, plane, src, dst, x0, y0, x1, y1);
+   if (res->srgb16_ok && res->srgb16.map && bo && dst >= bo &&
+       dst < bo + sgx_tex_size(&res->base))
+      encode_srgb16_rect(res, level, src, dst - bo, x0, y0, x1, y1);
+}
+
 /* a box of a level of the CPU copy (plane: one channel of a planar format
  * into a dst that points at its plane, -1 every channel) */
 static void
@@ -1161,7 +1318,7 @@ encode_volume_slice(struct sgx_resource *res, unsigned level, unsigned z,
  * the one before, from tail_from's CPU copy. */
 static void
 fill_tail_layer(struct sgx_resource *res, unsigned layer, unsigned last,
-                unsigned end, float *a, float *b, uint8_t *row)
+                unsigned end, float *a, float *b, uint8_t *row, bool s16)
 {
    const struct pipe_resource *prsc = &res->base;
    enum pipe_format f = prsc->format;
@@ -1198,17 +1355,22 @@ fill_tail_layer(struct sgx_resource *res, unsigned layer, unsigned last,
       for (unsigned y = 0; y < nh; y++)
          util_format_pack_rgba(f, row + (size_t)y * nw * cbpp,
                                b + (size_t)y * nw * 4, nw);
-      encode_rect(res, l, -1, row,
-                  (uint8_t *)res->bo.map + sgx_tex_offset(prsc, l, layer), 0, 0,
-                  nw, nh);
+      if (s16)
+         encode_srgb16_rect(res, l, row, sgx_tex_offset(prsc, l, layer), 0, 0,
+                            nw, nh);
+      else
+         encode_rect(res, l, -1, row,
+                     (uint8_t *)res->bo.map + sgx_tex_offset(prsc, l, layer),
+                     0, 0, nw, nh);
       t = a, a = b, b = t;
       w = nw, h = nh;
    }
 }
 
-/* the tail of the texture, of every layer an array has */
+/* the tail of the texture, of every layer an array has (s16: into the
+ * decoded copy alone) */
 static void
-fill_tail(struct sgx_resource *res)
+fill_tail_s16(struct sgx_resource *res, bool s16)
 {
    const struct pipe_resource *prsc = &res->base;
    unsigned last = res->tail_from, end = sgx_tex_dev_last(prsc);
@@ -1218,7 +1380,8 @@ fill_tail(struct sgx_resource *res)
    float *a, *b;
    uint8_t *row;
 
-   if (end == last)
+   /* (no RGBA unpack for depth or stencil: its levels keep their own texels) */
+   if (end == last || util_format_is_depth_or_stencil(prsc->format))
       return;
    a = malloc((size_t)w * h * 4 * sizeof(float));
    b = malloc((size_t)w * h * 4 * sizeof(float));
@@ -1226,11 +1389,17 @@ fill_tail(struct sgx_resource *res)
    if (!a || !b || !row)
       goto out;
    for (unsigned layer = 0; layer < layers; layer++)
-      fill_tail_layer(res, layer, last, end, a, b, row);
+      fill_tail_layer(res, layer, last, end, a, b, row, s16);
 out:
    free(a);
    free(b);
    free(row);
+}
+
+static void
+fill_tail(struct sgx_resource *res)
+{
+   fill_tail_s16(res, false);
 }
 
 void
@@ -1294,6 +1463,41 @@ sgx_tex_encode_cube0(struct sgx_resource *res)
    for (unsigned layer = 0; layer < res->base.array_size; layer++)
       encode_box(res, 0, layer, -1, (uint8_t *)res->cube0.map + layer * stride,
                  0, 0, ~0u, ~0u);
+}
+
+/* the decoded copy from the CPU copy, every level and layer the device
+ * has (sgx_tex_encode_box's), the tail too */
+void
+sgx_tex_encode_srgb16(struct sgx_resource *res)
+{
+   const struct pipe_resource *prsc = &res->base;
+   bool tail = prsc->target == PIPE_TEXTURE_2D ||
+               prsc->target == PIPE_TEXTURE_2D_ARRAY;
+   unsigned last = tail ? MIN2(res->tail_from, prsc->last_level)
+                        : prsc->last_level;
+
+   for (unsigned l = 0; l <= last; l++) {
+      unsigned w = u_minify(prsc->width0, l), h = u_minify(prsc->height0, l);
+      size_t bytes = util_format_get_stride(prsc->format, w) * h;
+
+      for (unsigned layer = 0; layer < prsc->array_size; layer++)
+         encode_srgb16_rect(res, l,
+                            (const uint8_t *)res->data + res->level_offset[l] +
+                               layer * bytes,
+                            sgx_tex_offset(prsc, l, layer), 0, 0, ~0u, ~0u);
+   }
+   if (tail)
+      fill_tail_s16(res, true);
+}
+
+/* a plane of the decoded copy to the next: a whole texture (a 2D array's
+ * layer stack, as lower_tex_array's array_state takes it) */
+size_t
+sgx_tex_srgb16_stride(const struct pipe_resource *prsc)
+{
+   return prsc->target == PIPE_TEXTURE_2D_ARRAY
+             ? sgx_tex_size(prsc)
+             : align64(sgx_tex_size(prsc), 4096);
 }
 
 bool
@@ -1493,18 +1697,75 @@ sgx_tex_srgb_taps(const struct pipe_sampler_view *view,
            view->u.tex.first_level == view->u.tex.last_level);
 }
 
-/* taps: the shader filters (sgx_tex_srgb_taps), so the TPU reads NEAREST */
+/* An sRGB texture sampled with a LINEAR filter from its decoded copy
+ * (res->srgb16): T1 0x0f filters each 16-bit half of a word as unorm16
+ * (docs/GL3.md H2), so the TPU filters after the decode, as GL asks, and
+ * the program reads two planes.  A 2D texture, array or cube the CPU copy
+ * holds, never rendered into; not a cube0, NPOT cube or program-picked
+ * level (their own copies and paths) */
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_no_srgb16, "SGX_NO_SRGB16", false)
+
+bool
+sgx_tex_srgb16(const struct pipe_sampler_view *view,
+               const struct pipe_sampler_state *ss)
+{
+   const struct pipe_resource *prsc = view->texture;
+   const struct sgx_resource *res = (const struct sgx_resource *)prsc;
+
+   if (debug_get_option_sgx_no_srgb16() || !ss ||
+       sgx_screen(prsc->screen)->core->host_tiled ||
+       view->format != prsc->format ||
+       (prsc->format != PIPE_FORMAT_R8G8B8A8_SRGB &&
+        prsc->format != PIPE_FORMAT_R8G8B8X8_SRGB &&
+        prsc->format != PIPE_FORMAT_R8_SRGB &&
+        prsc->format != PIPE_FORMAT_R8G8_SRGB) ||
+       !res->texture || !res->data || res->shared || res->targeted ||
+       res->plane_format ||
+       (prsc->target != PIPE_TEXTURE_2D &&
+        prsc->target != PIPE_TEXTURE_2D_ARRAY &&
+        prsc->target != PIPE_TEXTURE_CUBE) ||
+       sgx_tex_npot_cube(prsc))
+      return false;
+   bool mipped = ss->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
+                 view->u.tex.last_level > view->u.tex.first_level;
+   if (ss->mag_img_filter != PIPE_TEX_FILTER_LINEAR &&
+       ss->min_img_filter != PIPE_TEX_FILTER_LINEAR &&
+       !(mipped && ss->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR))
+      return false;
+   /* an NPOT one REPEAT or MIRRORED_REPEAT: 0x0f filters the wrong texels
+    * across the seam (dEQP-GLES3 texture.wrap.astc_*_srgb.*repeat*_linear,
+    * which pass as RGBA8 through 0x0d), so the old path's taps wrap */
+   if ((!util_is_power_of_two_or_zero(prsc->width0) ||
+        !util_is_power_of_two_or_zero(prsc->height0)) &&
+       (ss->wrap_s == PIPE_TEX_WRAP_REPEAT ||
+        ss->wrap_s == PIPE_TEX_WRAP_MIRROR_REPEAT ||
+        ss->wrap_t == PIPE_TEX_WRAP_REPEAT ||
+        ss->wrap_t == PIPE_TEX_WRAP_MIRROR_REPEAT))
+      return false;
+   return !sgx_tex_uses_cube0(view, ss) && !sgx_tex_level_select(view, ss);
+}
+
+/* taps: the shader filters (sgx_tex_srgb_taps), so the TPU reads NEAREST;
+ * s16: the decoded copy's plane 0 (sgx_tex_srgb16) */
 static void
 tex_words(const struct pipe_sampler_view *view,
-          const struct pipe_sampler_state *sampler, uint32_t t[4], bool taps)
+          const struct pipe_sampler_state *sampler, uint32_t t[4], bool taps,
+          bool s16)
 {
    const struct pipe_resource *prsc = view->texture;
    const struct sgx_resource *res = (const struct sgx_resource *)prsc;
    /* a word chain's words come back unchanged through 0x0c, never filtered
     * (sgx_tex_word_chain) */
    bool chain = sgx_tex_word_chain(prsc);
+   /* 0x0c returns a word unchanged through B, G, R, A; a depth chain keeps
+    * its own 0x12, one F32 a texel.  The host-tiled core's B/G/R/A swap
+    * (sgx_tex_rb_swap) still takes 0x0c on its own. */
+   bool dchain = chain && sgx_tex_depth(prsc->format);
    unsigned fmt =
-      chain || sgx_tex_rb_swap(prsc) ? 0x0c : sgx_tex_format(prsc->format);
+      s16 ? 0x0f
+      : (chain && !dchain) || sgx_tex_rb_swap(prsc)
+         ? 0x0c
+         : sgx_tex_format(prsc->format);
    /* A view from a later base level (GL_TEXTURE_BASE_LEVEL) of a 2D texture
     * starts at that level: the levels after it follow it as they follow
     * level 0 (TEX.md "Mipmaps"), so it reads as a texture of that size */
@@ -1569,7 +1830,8 @@ tex_words(const struct pipe_sampler_view *view,
    sgx_pack(&t[2], TEXSTATE_WORD2, t2)
    {
       t2.address =
-         SGX_DEV_ADDR(sgx_tex_uses_cube0(view, sampler) && res->cube0.va
+         SGX_DEV_ADDR(s16 ? res->srgb16.va + sgx_tex_offset(prsc, base, 0)
+                      : sgx_tex_uses_cube0(view, sampler) && res->cube0.va
                          ? res->cube0.va
                          : res->bo.va + sgx_tex_offset(prsc, base, 0));
    }
@@ -1608,13 +1870,23 @@ tex_words(const struct pipe_sampler_view *view,
             t2.address = SGX_DEV_ADDR(res->bo.va + res->plane_offset);
       }
    }
-   if (sgx_tex_word32(prsc->format) && !chain && !volume) {
+   /* A depth cube keeps the cube layout: its six faces are face_stride()
+    * bytes apart (sgx_tex_offset, sgx_tex_encode_cube0), and a strided T1
+    * has no face offset at all, so every face would read face 0.  Its F32
+    * texels are stored on the cube's chain grid (TEX.md section 8), which
+    * the sampler walks from the cube words.  A host-tiled core is left
+    * alone: the SGX530 keeps its old words bit for bit. */
+   if (sgx_tex_word32(prsc->format) &&
+       sgx_tex_word_strided(cube, chain, volume,
+                            sgx_screen(prsc->screen)->core->host_tiled)) {
       /* rows of depth_pitch texels, strided as a render target is read
        * (16x16: T0 00060e00, T1 d200f00f), base level only; an RG32 or
        * RGBA32 texture's plane 0 (a read of channel c adds c planes,
        * sgx_tex_plane_stride).  A volume keeps layout 1 and its depth
        * (T3), its plane 0 per channel likewise: the volume's texels are
-       * the cubes' order whatever the word's format */
+       * the cubes' order whatever the word's format.  A depth NPOT cube's
+       * atlas is this strided surface six faces tall (sgx_lower_npot_cube), so
+       * its words carry the pitch the program's level state needs. */
       unsigned dw = dev_width(prsc->format, w);
       unsigned p = depth_pitch(dw) - 1;
 
@@ -1638,21 +1910,40 @@ tex_words(const struct pipe_sampler_view *view,
       }
    }
    /* T3: the sample instruction's half; 00800800 for a single 2-D sample [D];
-    * a volume's depth - 1 in the low bits */
+    * a volume's depth - 1 in the low bits; a shadow compare's function in
+    * b29-31 (TEX.md section 15: measured on a CE5300, in GL's ref OP texel
+    * order, which is not the pipe enum's; the SGX530 compares in the shader) */
    sgx_pack(&t[3], TEXSTATE_WORD3, t3)
    {
       t3.unknown_11 = true;
       if (volume)
          t3.depth = u_minify(prsc->depth0, base) - 1;
+      /* (the view's format: a stencil view of a depth-stencil texture
+       * compares nothing; a cube's compare is the shader's) */
+      if (sampler && sgx_tex_depth(view->format) &&
+          sampler->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE &&
+          view->target != PIPE_TEXTURE_CUBE &&
+          view->target != PIPE_TEXTURE_CUBE_ARRAY &&
+          !sgx_screen(prsc->screen)->core->host_tiled) {
+         /* 0 NEVER, 1 GREATER, 2 EQUAL, 3 GEQUAL, 4 LESS, 5 LEQUAL,
+          * 6 NOTEQUAL, 7 ALWAYS */
+         static const uint8_t code[PIPE_FUNC_ALWAYS + 1] = {0, 4, 2, 5, 1,
+                                                            6, 3, 7};
+         unsigned f = MIN2((unsigned)sampler->compare_func,
+                           (unsigned)PIPE_FUNC_ALWAYS);
+
+         t3.compare = code[f];
+      }
    }
 }
 
 void
 sgx_tex_words(const struct pipe_sampler_view *view,
               const struct pipe_sampler_state *sampler, uint32_t t[4],
-              bool near)
+              bool near, bool s16)
 {
-   tex_words(view, sampler, t, near && sgx_tex_srgb_taps(view, sampler));
+   tex_words(view, sampler, t,
+             !s16 && near && sgx_tex_srgb_taps(view, sampler), s16);
 }
 
 /* A mipmapped view the TPU can't mipmap through, whose program picks the
@@ -1661,8 +1952,9 @@ sgx_tex_words(const struct pipe_sampler_view *view,
  * renders into), whose chain locks the 3D on cores with npot_mip_hangs; an
  * NPOT volume, whose levels the sampler would overlap (sgx_tex_volume); and
  * an NPOT R32 or R32F texture, read as strided rows (sgx_tex_word_chain).
- * Not the planar RG32 / RGBA32 ones (the compiler splits their reads by
- * plane: tex_r32x2 / x4) or depth textures. */
+ * Not depth textures, or the planar RG32 / RGBA32 2D and 2D array ones
+ * (the compiler splits their reads by plane: tex_r32x2 / x4); a planar
+ * volume's planes are moved in the program (lower_plane_handle). */
 bool
 sgx_tex_level_select(const struct pipe_sampler_view *view,
                      const struct pipe_sampler_state *sampler)
@@ -1676,9 +1968,9 @@ sgx_tex_level_select(const struct pipe_sampler_view *view,
        view->u.tex.last_level - base >= SGX_K_NPOT_LEVELS ||
        util_format_is_depth_or_stencil(prsc->format))
       return false;
+   /* (a planar one's planes: sgx_program.c lower_plane_handle) */
    if (prsc->target == PIPE_TEXTURE_3D)
-      return sgx_tex_volume(prsc) && !vol_pot(prsc) &&
-             !sgx_tex_word32(prsc->format);
+      return sgx_tex_volume(prsc) && !vol_pot(prsc);
    /* A 2D array is a set of layers, each a 2D texture of its own at a layer
     * stride: the sampler has no chain across the layers to walk (it reads T3's
     * depth as 0 here), so a mipmapped view needs the program's level pick as
@@ -1726,6 +2018,6 @@ sgx_tex_level_word(const struct pipe_sampler_view *view,
    if (sgx_tex_npot_cube(prsc))
       alone.min_img_filter = alone.mag_img_filter = PIPE_TEX_FILTER_NEAREST;
    /* (the view itself is mipmapped: the shader doesn't filter it) */
-   tex_words(&one, &alone, t, false);
+   tex_words(&one, &alone, t, false, false);
    return t[w == 2 ? 3 : w];
 }

@@ -223,4 +223,10 @@ struct sgx_context;
 bool sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t t[SGX544_TEX_WORDS],
                        const char **why);
 
+/* Whether a program of GLSL before 1.30 or GLSL ES 1.00 may be compiled with its integers as
+ * floats (sgx_program.c float_ints) on this core. A USSE2 core's texture lowering (sgx_lower_tex,
+ * the dependent reads' state) is the native integers' only, so its programs never are: with
+ * floats a dependent read on the SGX544 faulted */
+bool sgx544_ints_as_floats_ok(bool usse2_core);
+
 #endif

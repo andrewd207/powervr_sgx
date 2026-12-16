@@ -285,9 +285,10 @@ TEST_F(sgx2_compile_test, compare_value)
    EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
 }
 
-/* a short if becomes a select (nir_opt_peephole_select), and the select's
- * value operands are not known: the compile fails, saying so */
-TEST_F(sgx2_compile_test, select_is_a_loud_stub)
+/* a short if becomes a select (nir_opt_peephole_select), which compiles as
+ * arithmetic (sgx_nir.c usse2_fcsel_instr): the condition made 1.0 / 0.0 by a
+ * testmask, then c * x + (1 - c) * y, no select word */
+TEST_F(sgx2_compile_test, select_is_arithmetic)
 {
    nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
    nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
@@ -299,9 +300,11 @@ TEST_F(sgx2_compile_test, select_is_a_loud_stub)
    nir_push_else(&b, NULL);
    nir_store_var(&b, col, vy, 0xf);
    nir_pop_if(&b, NULL);
-   EXPECT_FALSE(compile());
-   ASSERT_NE(out.log, nullptr);
-   EXPECT_NE(strstr(out.log, "class 0x05"), nullptr) << out.log;
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_EQ(t.find("sel "), std::string::npos) << t;
+   EXPECT_NE(t.find("testmask.fsub.ne"), std::string::npos) << t;
+   EXPECT_NE(t.find("fma "), std::string::npos) << t;
 }
 
 /* a then-side too long to flatten (more than peephole_select's limit of 200
@@ -728,10 +731,13 @@ TEST_F(sgx2_compile_test, texture_sample_times_const)
    EXPECT_NE(t.find("pck r"), std::string::npos) << t;
    EXPECT_EQ(t.find("wdf"), std::string::npos) << t;
    /* the first channel's move, the doc's word with a temporary for a destination */
-   EXPECT_NE(t.find(".xxxx, pa0 [h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t;
-   EXPECT_NE(t.find(".yyyy, pa0 [h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t;
-   EXPECT_NE(t.find(".zzzz, pa0 [h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t;
-   EXPECT_NE(t.find(".wwww, pa0 [h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t;
+   EXPECT_NE(t.find(".xxxx, pa0 [h7_8=3 h9_11=5 h16=1]"), std::string::npos) << t;
+   EXPECT_NE(t.find(".yyyy, pa0 [h7_8=3 h9_11=5 h16=1]"), std::string::npos) << t;
+   /* B and A: the texel's second register copied to a pair of its own, then read by x and y */
+   EXPECT_NE(t.find("or r"), std::string::npos) << t;
+   EXPECT_NE(t.find(", pa1, #0"), std::string::npos) << t;
+   EXPECT_EQ(t.find(".zzzz"), std::string::npos) << t;
+   EXPECT_EQ(t.find(".wwww"), std::string::npos) << t;
 }
 
 TEST_F(sgx2_compile_test, texture_sample_arithmetic_beside_second_sample_refused)
@@ -758,6 +764,18 @@ TEST(sgx2_texel_convert, doc_word)
    ASSERT_TRUE(sgx2_isa_asm_line("pck pa0.x, pa0.xxxx, pa0 [h7_8=3 h9_11=0 h16=1]", &in, err,
                                  sizeof(err))) << err;
    EXPECT_EQ(sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544), (uint64_t)0x40810186a0040000ull);
+}
+
+/* the same move reading F16 (h9-11 = 5, hardware): the stock word's shape with the F16 code */
+TEST(sgx2_texel_convert, f16_word)
+{
+   struct sgx2_isa_instr in = {};
+   char err[ERR_SIZE] = "";
+
+   ASSERT_TRUE(sgx2_isa_asm_line("pck pa0.x, pa0.yyyy, pa0 [h7_8=3 h9_11=5 h16=1]", &in, err,
+                                 sizeof(err))) << err;
+   uint64_t w = sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
+   EXPECT_EQ((w >> 41) & 7u, 5u); /* h9-11 */
 }
 
 } /* namespace */

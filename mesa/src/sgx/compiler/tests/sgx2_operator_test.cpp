@@ -232,4 +232,24 @@ TEST_F(sgx2_operator_test, select_is_c_times_a_plus_one_minus_c_times_b)
    EXPECT_NE(t.find("fma "), std::string::npos) << t;
 }
 
+/*
+ * A vec3 varying then a vec2: the first set is iterated as four components,
+ * so the second starts on a register pair (pa4). A DOUTI after one of three
+ * registers lands a register early, on pa2 (sgx544-a31.md, "a fifth iterated
+ * register").
+ */
+TEST_F(sgx2_operator_test, iterations_start_on_a_register_pair)
+{
+   nir_def *x = nir_load_var(&b, var(nir_var_shader_in, glsl_vec_type(3), "x", VARYING_SLOT_VAR0));
+   nir_def *y = nir_load_var(&b, var(nir_var_shader_in, glsl_vec_type(2), "y", VARYING_SLOT_VAR1));
+   colour(nir_vec4(&b, nir_fmul(&b, nir_channel(&b, x, 0), nir_channel(&b, y, 0)),
+                   nir_fmul(&b, nir_channel(&b, x, 1), nir_channel(&b, y, 1)),
+                   nir_channel(&b, x, 2), nir_imm_float(&b, 1.0)));
+   ASSERT_TRUE(compile()) << out.log;
+   ASSERT_EQ(out.n_iters, 2u);
+   EXPECT_EQ(out.iters[0].comps, 4u);
+   EXPECT_EQ(out.iters[1].pa, 4u);
+   EXPECT_EQ(out.iters[1].comps, 2u);
+}
+
 } /* namespace */

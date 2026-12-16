@@ -189,6 +189,20 @@ test_mip_offsets(void)
    CHECK(sgx544_tex_level_bytes(&f, 100, 30) == 128 * 32 * BYTES_RGBA, "100x30 level");
 }
 
+/* a cube's faces: back to back without mips, the chain rounded up with them (0x1800 for 32 x 32,
+ * round 47) */
+static void
+test_cube_face_stride(void)
+{
+   struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_R8G8B8A8_UNORM);
+
+   CHECK(sgx544_tex_face_stride(&f, 32, 32, 0) == 0x1000, "32 x 32 faces, no mips: %#zx",
+         sgx544_tex_face_stride(&f, 32, 32, 0));
+   CHECK(sgx544_tex_face_stride(&f, 64, 64, 0) == 0x4000, "64 x 64 faces, no mips");
+   CHECK(sgx544_tex_face_stride(&f, 32, 32, 5) == 0x1800, "32 x 32 faces with mips: %#zx",
+         sgx544_tex_face_stride(&f, 32, 32, 5));
+}
+
 /* encode then decode returns every texel of the box, in each format; the
  * padding is left as it was */
 static void
@@ -301,6 +315,10 @@ struct words_case {
    {.wrap_s = (ws), .wrap_t = (wt), .min_linear = (mn), .mag_linear = (mg), \
     .mip_filter = (mip), .mipmapped = (mips)}
 
+#define STATE_CUBE(ws, wt, mn, mg, mip, mips) \
+   {.wrap_s = (ws), .wrap_t = (wt), .min_linear = (mn), .mag_linear = (mg), \
+    .mip_filter = (mip), .mipmapped = (mips), .cube = true}
+
 #define BASE_VA 0x1009c000u
 
 static void
@@ -341,6 +359,19 @@ test_words(void)
       {"100x30", PIPE_FORMAT_R8G8B8A8_UNORM, 100, 30,
        STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
        0x07fe0090, 0x0c06301d, 0x00002000},
+      /* cube maps (round 47): T1's layout 2, the rest as for 2D */
+      {"cube 32", PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+       STATE_CUBE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0090, 0x4c01f01f, 0x00002000},
+      {"cube 64", PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64,
+       STATE_CUBE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0090, 0x4c03f03f, 0x00002000},
+      {"cube 32 mag linear", PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+       STATE_CUBE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 1, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe1090, 0x4c01f01f, 0x00002000},
+      {"cube 32 mips linear", PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+       STATE_CUBE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 1, 1, PIPE_TEX_MIPFILTER_LINEAR, 1),
+       0x07f81690, 0x4c01f01f, 0x00002000},
       /* the formats: T1 b24-28, T3 b28-30, T0 b31 */
       {"rgbx", PIPE_FORMAT_R8G8B8X8_UNORM, 16, 16,
        STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
@@ -456,6 +487,7 @@ main(void)
    test_pad_edge();
    test_etc1();
    test_words();
+   test_cube_face_stride();
    test_refused();
    test_pipe_state();
    if (failures) {

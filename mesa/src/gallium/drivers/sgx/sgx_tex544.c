@@ -201,6 +201,18 @@ sgx544_tex_chain_bytes(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0,
    return sgx544_tex_level_offset(f, w0, h0, last_level + 1);
 }
 
+size_t
+sgx544_tex_face_stride(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0,
+                       unsigned last_level)
+{
+   size_t bytes = sgx544_tex_chain_bytes(f, w0, h0, last_level);
+
+   if (!last_level)
+      return bytes;
+   return (bytes + SGX544_CUBE_FACE_CHAIN_ALIGN - 1) / SGX544_CUBE_FACE_CHAIN_ALIGN *
+          SGX544_CUBE_FACE_CHAIN_ALIGN;
+}
+
 /* one unit from the linear copy to its place: an RGBX texel's X byte opaque,
  * an ETC1 block's halves each byte-swapped */
 static void
@@ -354,7 +366,9 @@ sgx544_tex_words_raw(const struct sgx544_tex_fmt *f, unsigned w, unsigned h,
       t0 |= SGX544_T0_ETC1_FLAG;
    t[0] = t0;
    t[1] = FIELD_PREP(SGX544_T1_HEIGHT_MASK, h - 1) | FIELD_PREP(SGX544_T1_WIDTH_MASK, w - 1) |
-          FIELD_PREP(SGX544_T1_FORMAT_MASK, f->t1_format);
+          FIELD_PREP(SGX544_T1_FORMAT_MASK, f->t1_format) |
+          FIELD_PREP(SGX544_T1_LAYOUT_MASK, s->cube ? SGX544_T1_LAYOUT_VAL_CUBE
+                                                    : SGX544_T1_LAYOUT_VAL_2D);
    t[2] = base;
    t[3] = SGX544_T3_B13_FLAG | FIELD_PREP(SGX544_T3_SELECT_MASK, f->t3_select);
    return true;
@@ -378,6 +392,7 @@ sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler
       .mag_linear = ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR,
       .mip_filter = ss->min_mip_filter,
       .mipmapped = view->u.tex.last_level > first,
+      .cube = prsc->target == PIPE_TEXTURE_CUBE,
    };
    return sgx544_tex_words_raw(&f, minify(prsc->width0, first), minify(prsc->height0, first), &s,
                                base, t);

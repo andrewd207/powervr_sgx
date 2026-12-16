@@ -1148,6 +1148,7 @@ test_sampled(void)
    check("DOUTI swapped, first set 1", sgx544_douti_sample_word(1, false, false), 0x0c00f101);
    check("DOUTI swapped, last set 0", sgx544_douti_sample_word(0, false, true), 0x0c00f900);
    check("DOUTI projective", sgx544_douti_sample_word(0, true, true), 0x0c00fa00);
+   check("DOUTI cube map (round 47)", sgx544_douti_sample_word_kind(0, SGX544_DOUTS_KIND_VAL_CUBE, true), 0x0c00fb00);
    check("DOUTI set past the sets", sgx544_douti_sample_word(16, false, true), 0);
    /* round 46: a sample that returns F16, and one DOUTI that iterates and samples */
    check("DOUTI iterate set 0 (4 comps) and sample set 1", sgx544_douti_iter_sample_word(0, 4, 1),

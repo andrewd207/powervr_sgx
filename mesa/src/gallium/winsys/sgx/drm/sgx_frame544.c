@@ -220,16 +220,22 @@ sgx544_primary_iterated(uint32_t task_w0, const struct sgx544_iter *it, unsigned
 }
 
 uint32_t
-sgx544_douti_sample_word(unsigned set, bool proj, bool last)
+sgx544_douti_sample_word_kind(unsigned set, unsigned kind, bool last)
 {
    if (set >= SGX544_DOUTI_SETS_MAX)
       return 0;
    return FIELD_PREP(SGX544_DOUTS_COORD_SET_MASK, set) |
-          FIELD_PREP(SGX544_DOUTS_KIND_MASK, proj ? SGX544_DOUTS_KIND_VAL_PROJECTIVE
-                                                  : SGX544_DOUTS_KIND_VAL_PLAIN) |
+          FIELD_PREP(SGX544_DOUTS_KIND_MASK, kind) |
           FIELD_PREP(SGX544_DOUTS_ITER_MASK, SGX544_DOUTS_ITER_VAL_ALL) |
           SGX544_DOUTS_B26_FLAG | SGX544_DOUTS_B27_FLAG |
           (last ? SGX544_DOUTS_LAST_FLAG : 0);
+}
+
+uint32_t
+sgx544_douti_sample_word(unsigned set, bool proj, bool last)
+{
+   return sgx544_douti_sample_word_kind(set, proj ? SGX544_DOUTS_KIND_VAL_PROJECTIVE
+                                                  : SGX544_DOUTS_KIND_VAL_PLAIN, last);
 }
 
 uint32_t
@@ -284,7 +290,12 @@ sgx544_primary_sampled(uint32_t task_w0, const struct sgx544_sample *s, unsigned
       bool f16 = s[k].f16 || s[k].iterate;
       uint32_t douti = s[k].iterate
                           ? sgx544_douti_iter_sample_word(s[k].iter_set, s[k].iter_comps, s[k].set)
-                          : sgx544_douti_sample_word(s[k].set, s[k].proj, k == n - 1);
+                          : sgx544_douti_sample_word_kind(
+                               s[k].set,
+                               s[k].cube ? SGX544_DOUTS_KIND_VAL_CUBE
+                                         : s[k].proj ? SGX544_DOUTS_KIND_VAL_PROJECTIVE
+                                                     : SGX544_DOUTS_KIND_VAL_PLAIN,
+                               k == n - 1);
       uint32_t douti_movs = place[k].douti_movs, doutt_movs = place[k].doutt_movs;
 
       /* the F16 words are known for the first sample only */

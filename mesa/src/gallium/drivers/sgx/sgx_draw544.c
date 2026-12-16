@@ -89,15 +89,19 @@ sample_words(struct sgx_context *ctx, const struct sgx_pipe_shader *fs,
 
       if (!view || !view->texture || !ss) {
          why = "no texture or sampler is bound";
-      } else if (view->target != PIPE_TEXTURE_2D ||
+      } else if ((view->target != PIPE_TEXTURE_2D && view->target != PIPE_TEXTURE_CUBE) ||
+                 view->target != view->texture->target ||
                  (!sgx_tex544_layout(view->texture) && !sgx_tex544_shadowed(view->texture))) {
          fprintf(stderr, "sgx: SGX544: texture unit %u: view target %s, texture target %s, format %s, bind %#x\n",
                  unit, util_str_tex_target(view->target, true),
                  util_str_tex_target(view->texture->target, true),
                  util_format_short_name(view->texture->format), view->texture->bind);
-         why = "it is not a 2D texture of a format the SGX544 samples";
+         why = "it is not a 2D texture or cube map of a format the SGX544 samples";
       } else if (!sgx544_tex_format(view->texture->format, &f)) {
          why = "its format has no texture word";
+      } else if (view->target == PIPE_TEXTURE_CUBE && view->u.tex.first_level) {
+         /* the faces' stride is the chain's from level 0 (T2 is face 0's base) */
+         why = "a cube view that starts above level 0 has no texture word";
       } else {
          res = sgx_resource(view->texture);
          if (sgx_tex544_layout(view->texture))

@@ -267,6 +267,7 @@ struct s2_ctx {
    unsigned n_samples;
    struct {
       uint8_t set, unit;
+      bool cube;
    } samples[S2_SAMPLES_MAX];
    /* the colour is the first sample's texel as it is: its pa register, else -1 */
    int texel_colour;
@@ -1587,11 +1588,16 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
    struct sgx_ctx *c = s->c;
    int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
 
+   bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+
+   /* texture2D(sampler2D, vec2) and textureCube(samplerCube, vec3): the PDS takes the whole
+    * coordinate (DOUTI kind 2D or cube, sgx544-a31.md round 47) */
    if (c->stage != MESA_SHADER_FRAGMENT || tex->op != nir_texop_tex ||
-       tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array || tex->is_shadow ||
-       ci < 0 || tex->num_srcs != 1 || tex->coord_components != 2 ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !cube) || tex->is_array || tex->is_shadow ||
+       ci < 0 || tex->num_srcs != 1 || tex->coord_components != (cube ? 3u : 2u) ||
        tex->def.num_components != S2_VEC4 || tex->def.bit_size != 32) {
-      sgx_fail(c, "USSE2: only texture2D(sampler2D, varying) is sampled: bias, lod, "
+      sgx_fail(c, "USSE2: only texture2D(sampler2D, varying) and textureCube(samplerCube, varying) "
+                  "are sampled: bias, lod, "
                   "projection, a computed coordinate, other targets and vertex reads are "
                   "dependent reads with no confirmed smp encoding");
       return;
@@ -1617,6 +1623,7 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
    }
    s->samples[s->n_samples].set = it->set;
    s->samples[s->n_samples].unit = tex->texture_index;
+   s->samples[s->n_samples].cube = cube;
    s->vals[tex->def.index].kind = S2_VAL_TEXEL;
    s->vals[tex->def.index].n = s->n_samples++;
 }
@@ -2146,11 +2153,12 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
       for (unsigned k = 0; k < s->n_samples; k++)
          out->iters[k] = (struct sgx_iter_info){
             .set = s->samples[k].set,
-            .comps = 2,
+            .comps = s->samples[k].cube ? 3 : 2,
             .pa = regs * k,
             .regs = regs, /* the texel: packed U8, or F16 pairs (arithmetic) */
             .sample = 1,
             .sampler = s->samples[k].unit,
+            .cube = s->samples[k].cube,
          };
       return s2_dump(s, out);
    }

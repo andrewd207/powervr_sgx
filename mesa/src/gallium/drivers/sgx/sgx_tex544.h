@@ -105,6 +105,19 @@ size_t sgx544_tex_level_offset(const struct sgx544_tex_fmt *f, unsigned w0, unsi
 size_t sgx544_tex_chain_bytes(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0,
                               unsigned last_level);
 
+/* ---- cube maps (round 47) ---- */
+
+#define SGX544_CUBE_FACES                6u
+/* The faces follow each other in GL's order (+X, -X, +Y, -Y, +Z, -Z), each laid out as a 2D
+ * texture of its size. Without mips they are back to back; with them each face carries its
+ * own chain and the next face starts after the chain rounded up. A 32 x 32 RGBA8888 chain is
+ * 0x1554 bytes and the faces sat 0x1800 apart, which 1 KiB and 2 KiB both give; the 64 x 64
+ * chain that would tell them apart hung the stock driver. 1 KiB is taken: probable */
+#define SGX544_CUBE_FACE_CHAIN_ALIGN     1024u
+/* the bytes from one face's base to the next */
+size_t sgx544_tex_face_stride(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0,
+                              unsigned last_level);
+
 /* Copy the box x0..x1, y0..y1 (texels, clamped to the level; ETC1 takes the
  * blocks it touches) of a level from its linear copy (src, rows src_stride
  * bytes apart, units as a util_format row has them) into the level's memory
@@ -145,6 +158,9 @@ void sgx544_tex_decode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned 
 #define SGX544_T1_HEIGHT_MASK            GENMASK(11, 0)
 #define SGX544_T1_WIDTH_MASK             GENMASK(23, 12)
 #define SGX544_T1_FORMAT_MASK            GENMASK(28, 24)
+#define SGX544_T1_LAYOUT_MASK            GENMASK(31, 29)
+#define SGX544_T1_LAYOUT_VAL_2D          0u /* twiddled, 2D (NPOT included) */
+#define SGX544_T1_LAYOUT_VAL_CUBE        2u /* a cube map: T2 is face 0's base (round 47) */
 #define SGX544_T1_SIZE_MAX               4096u /* 12 bits of size less one */
 
 /* T3 */
@@ -159,6 +175,7 @@ struct sgx544_tex_state {
    uint8_t wrap_s, wrap_t; /* enum pipe_tex_wrap */
    uint8_t min_linear, mag_linear, mip_filter; /* enum pipe_tex_filter, enum pipe_tex_mipfilter */
    bool mipmapped; /* the view has more than one level */
+   bool cube;      /* a cube map: T1's layout 2 */
 };
 
 /* T0, T1, T3 of the level w x h in format f, its memory at base: false if

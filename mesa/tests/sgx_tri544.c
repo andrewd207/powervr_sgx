@@ -770,6 +770,172 @@ tex_sample(const struct tex_level *l, GLenum wrap, int linear, float u, float v,
    tex_sample_alt(l, wrap, linear, u, v, out, TEXALT_REAL);
 }
 
+/*
+ * "tex=cube": a cube map of RGBA8888 faces, each with its own hash pattern, sampled nearest
+ * through textureCube(s, v0) with a vec3 varying (sgx544-a31.md round 47: the PDS takes the
+ * vec3). One draw a face, the direction running over the face from -1 to 1 on both axes
+ * (GL's face table: the major axis fixed, the other two the face's s and t), compared with a
+ * CPU lookup. [size=N] (a power of two, 32 by default; the stock driver hung on a 64 cube
+ * with a full chain) [mips] (the level the draw's footprint names, as for 2D). Linear filtering
+ * and the seams are not run.
+ */
+#define CUBE_FACES        6u
+#define CUBE_SIZE_DEFAULT 32u
+#define CUBE_FACE_HASH    0x51u
+#define CUBE_FACE_PX_BASE 3u
+
+static const char vs_cube_src[] =
+   "attribute vec4 a_pos;\n"
+   "attribute vec4 a_v0;\n"
+   "varying vec3 v0;\n"
+   "void main() { gl_Position = a_pos; v0 = a_v0.xyz; }\n";
+static const char fs_cube_src[] =
+   "precision highp float;\n"
+   "uniform samplerCube s;\n"
+   "varying vec3 v0;\n"
+   "void main() { gl_FragColor = textureCube(s, v0); }\n";
+
+/* the direction of face f for the face's s, t in -1..1 (GL's table) */
+static void
+cube_dir(unsigned f, float s, float t, float d[3])
+{
+   switch (f) {
+   case 0: d[0] = 1, d[1] = -t, d[2] = -s; break;
+   case 1: d[0] = -1, d[1] = -t, d[2] = s; break;
+   case 2: d[0] = s, d[1] = 1, d[2] = t; break;
+   case 3: d[0] = s, d[1] = -1, d[2] = -t; break;
+   case 4: d[0] = s, d[1] = -t, d[2] = 1; break;
+   default: d[0] = -s, d[1] = -t, d[2] = -1; break;
+   }
+}
+
+static int
+cube_main(int argc, char **argv)
+{
+   unsigned n = CUBE_SIZE_DEFAULT, n_levels = 1, lvl_ref = 0, bad = 0, worst = 0;
+   int mips = 0;
+   static unsigned char px[TEX_TARGET_PX * TEX_TARGET_PX * 4];
+   static unsigned char *face[CUBE_FACES][TEX_LEVELS_MAX];
+   static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+                                  EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                                  EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+   static const EGLint sattr[] = {EGL_WIDTH, TEX_TARGET_PX, EGL_HEIGHT, TEX_TARGET_PX, EGL_NONE};
+   static const EGLint xattr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+   static const GLenum targets[CUBE_FACES] = {
+      GL_TEXTURE_CUBE_MAP_POSITIVE_X, GL_TEXTURE_CUBE_MAP_NEGATIVE_X, GL_TEXTURE_CUBE_MAP_POSITIVE_Y,
+      GL_TEXTURE_CUBE_MAP_NEGATIVE_Y, GL_TEXTURE_CUBE_MAP_POSITIVE_Z, GL_TEXTURE_CUBE_MAP_NEGATIVE_Z};
+   static const GLushort idx[6] = {0, 1, 2, 2, 1, 3};
+   const GLfloat quad_pos[4][4] = {{-1, -1, 0, 1}, {1, -1, 0, 1}, {-1, 1, 0, 1}, {1, 1, 0, 1}};
+   EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+   EGLConfig cfg;
+   EGLint nc = 0;
+   GLuint tex, prog;
+
+   for (int i = 1; i < argc; i++) {
+      if (!strncmp(argv[i], "size=", 5))
+         n = strtoul(argv[i] + 5, NULL, 10);
+      else if (!strcmp(argv[i], "mips"))
+         mips = 1;
+   }
+   if (!n || (n & (n - 1)) || n > SIZE_PX_MAX) {
+      fprintf(stderr, "usage: sgx_tri544 tex=cube [size=N (a power of two)] [mips]\n");
+      return 2;
+   }
+   if (mips) {
+      float rho = (float)n / TEX_TARGET_PX;
+
+      for (unsigned c = n; c > 1; c >>= 1)
+         n_levels++;
+      lvl_ref = rho <= 1.0f ? 0 : (unsigned)(log2f(rho) + 0.5f);
+      lvl_ref = lvl_ref >= n_levels ? n_levels - 1 : lvl_ref;
+   }
+   if (!eglInitialize(dpy, NULL, NULL) || !eglChooseConfig(dpy, cattr, &cfg, 1, &nc) || !nc) {
+      fprintf(stderr, "sgx_tri544: no EGL config\n");
+      return 2;
+   }
+   eglBindAPI(EGL_OPENGL_ES_API);
+   EGLSurface surf = eglCreatePbufferSurface(dpy, cfg, sattr);
+   EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xattr);
+
+   if (!surf || !ctx || !eglMakeCurrent(dpy, surf, surf, ctx)) {
+      fprintf(stderr, "sgx_tri544: no context\n");
+      return 2;
+   }
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   glGenTextures(1, &tex);
+   glBindTexture(GL_TEXTURE_CUBE_MAP, tex);
+   for (unsigned f = 0; f < CUBE_FACES; f++) {
+      for (unsigned l = 0, c = n; l < n_levels; l++, c = c > 1 ? c / 2 : 1) {
+         unsigned bytes = c * c * 4;
+
+         face[f][l] = malloc(bytes);
+         for (unsigned i = 0; i < bytes; i++)
+            face[f][l][i] = (unsigned char)tex_hash(i, l * CUBE_FACES + f, CUBE_FACE_HASH);
+         glTexImage2D(targets[f], l, GL_RGBA, c, c, 0, GL_RGBA, GL_UNSIGNED_BYTE, face[f][l]);
+      }
+   }
+   glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER,
+                   mips ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
+   glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   prog = glCreateProgram();
+   glAttachShader(prog, shader(GL_VERTEX_SHADER, vs_cube_src));
+   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, fs_cube_src));
+   glBindAttribLocation(prog, 0, "a_pos");
+   glBindAttribLocation(prog, 1, "a_v0");
+   glLinkProgram(prog);
+   glUseProgram(prog);
+   glUniform1i(glGetUniformLocation(prog, "s"), 0);
+   glViewport(0, 0, TEX_TARGET_PX, TEX_TARGET_PX);
+   glEnableVertexAttribArray(0);
+   glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, quad_pos);
+   glEnableVertexAttribArray(1);
+   for (unsigned f = 0; f < CUBE_FACES; f++) {
+      GLfloat uv[4][4] = {{0}};
+      unsigned lw = n >> lvl_ref ? n >> lvl_ref : 1, face_bad = 0, face_worst = 0;
+
+      for (unsigned k = 0; k < 4; k++) {
+         float d[3];
+
+         cube_dir(f, k & 1 ? 1.0f : -1.0f, k & 2 ? 1.0f : -1.0f, d);
+         memcpy(uv[k], d, sizeof(d));
+      }
+      glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 0, uv);
+      glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
+      glReadPixels(0, 0, TEX_TARGET_PX, TEX_TARGET_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      for (unsigned y = 0; y < TEX_TARGET_PX; y++) {
+         for (unsigned x = 0; x < TEX_TARGET_PX; x++) {
+            float s = -1.0f + 2.0f * (x + 0.5f) / TEX_TARGET_PX,
+                  t = -1.0f + 2.0f * (y + 0.5f) / TEX_TARGET_PX;
+            unsigned tx = (unsigned)floorf((s + 1.0f) * 0.5f * lw), ty = (unsigned)floorf((t + 1.0f) * 0.5f * lw);
+            const unsigned char *want = face[f][lvl_ref] + 4 * (ty * lw + tx);
+            const unsigned char *p = px + 4 * (y * TEX_TARGET_PX + x);
+            unsigned off = 0;
+
+            for (unsigned c = 0; c < 4; c++) {
+               unsigned d = p[c] > want[c] ? p[c] - want[c] : want[c] - p[c];
+
+               off = d > off ? d : off;
+            }
+            face_worst = off > face_worst ? off : face_worst;
+            if (off > TEX_TOL_NEAREST && face_bad++ < TEX_ROWS_SHOWN && !bad)
+               printf("  face %u (%u,%u) got %02x%02x%02x%02x, reference %02x%02x%02x%02x\n", f, x, y,
+                      p[0], p[1], p[2], p[3], want[0], want[1], want[2], want[3]);
+         }
+      }
+      printf("  face %u: %u of %u pixels off, the largest %u\n", f, face_bad, TEX_TARGET_PX * TEX_TARGET_PX,
+             face_worst);
+      bad += face_bad;
+      worst = face_worst > worst ? face_worst : worst;
+   }
+   printf("sgx_tri544 (tex=cube %ux%u%s, level %u): %u pixels off over %u faces, the largest %u; glGetError %#x\n",
+          n, n, mips ? ", mips" : "", lvl_ref, bad, CUBE_FACES, worst, glGetError());
+   return bad ? 1 : 0;
+}
+
 static int
 tex_main(int argc, char **argv)
 {
@@ -1014,7 +1180,9 @@ main(int argc, char **argv)
    GLuint tex, fbo, prog;
 
    for (int i = 1; i < argc; i++)
-      if (!strncmp(argv[i], "tex=", 4))
+      if (!strcmp(argv[i], "tex=cube"))
+         return cube_main(argc, argv);
+      else if (!strncmp(argv[i], "tex=", 4))
          return tex_main(argc, argv);
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "arrays"))

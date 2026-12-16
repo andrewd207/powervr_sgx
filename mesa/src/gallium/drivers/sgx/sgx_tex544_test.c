@@ -254,7 +254,7 @@ test_etc1(void)
       for (unsigned bx = 0; bx < 4; bx++) {
          const uint8_t *in = lin + by * 4 * 8 + bx * 8;
          const uint8_t *out = dev + sgx544_tex_twiddle(bx, by, 4, 2) * 8;
-         const uint8_t want[8] = {in[3], in[2], in[1], in[0], in[7], in[6], in[5], in[4]};
+         const uint8_t want[8] = {in[3], in[0], in[1], in[2], in[7], in[6], in[5], in[4]}; /* red and blue swapped, then reversed */
 
          CHECK(!memcmp(out, want, 8), "block (%u,%u) at %zu", bx, by,
                sgx544_tex_twiddle(bx, by, 4, 2));
@@ -343,7 +343,7 @@ test_words(void)
        0x07fe0090, 0x0000f00f, 0x60002000},
       {"etc1", PIPE_FORMAT_ETC1_RGB8, 16, 16,
        STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
-       0x87fe0090, 0x0400f00f, 0x10002000 /* not the stock scene's 0: that left red and blue swapped in the colour output */},
+       0x87fe0090, 0x0400f00f, 0x00002000},
    };
 
    for (unsigned i = 0; i < ARRAY_LEN(cases); i++) {

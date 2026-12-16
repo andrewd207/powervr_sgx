@@ -706,17 +706,58 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_refused)
    EXPECT_FALSE(compile());
    EXPECT_NE(std::string(out.log).find("whole varying"), std::string::npos) << out.log;
 }
-/* arithmetic on a PDS-sampled texel: the sample returns F16 pairs (sgx544-a31.md round 46) and
- * no F16 arithmetic or conversion is confirmed yet, so it is refused with that said */
-TEST_F(sgx2_compile_test, texture_sample_times_const_refused)
+/*
+ * Arithmetic on a PDS-sampled texel: it returns F16 pairs (sgx544-a31.md round 46, pa0 = R, G,
+ * pa1 = B, A) and each channel read is converted to F32 by the class-0x08 move the stock
+ * compiler uses for a highp read (a0040000 40810186; usse2-isa.md "F16 to F32", probable).
+ */
+TEST_F(sgx2_compile_test, texture_sample_times_const)
 {
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
    nir_variable *smp = var(nir_var_uniform,
       glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
 
-   colour(nir_fmul_imm(&b, tex_of(b, smp, nir_load_var(&b, uv)), 0.5));
+   colour(nir_fmul(&b, tex_of(b, smp, nir_load_var(&b, uv)),
+                   nir_imm_vec4(&b, 0.5, 1.0, 0.25, 1.0)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   ASSERT_EQ(out.n_iters, 1u);
+   EXPECT_EQ(out.iters[0].regs, 2u);
+   EXPECT_EQ(out.iters[0].pa, 0u);
+   EXPECT_EQ(out.n_pa, 2u);
+   EXPECT_NE(t.find("pck r"), std::string::npos) << t;
+   EXPECT_EQ(t.find("wdf"), std::string::npos) << t;
+   /* the first channel's move, the doc's word with a temporary for a destination */
+   EXPECT_NE(t.find(".xxxx, pa0 [h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t;
+   EXPECT_NE(t.find(".yyyy, pa0 [h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t;
+   EXPECT_NE(t.find(".zzzz, pa0 [h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t;
+   EXPECT_NE(t.find(".wwww, pa0 [h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t;
+}
+
+TEST_F(sgx2_compile_test, texture_sample_arithmetic_beside_second_sample_refused)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *uw = varying("uw", 2, VARYING_SLOT_VAR1);
+   nir_variable *s0 = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   nir_variable *s1 = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t2", -1);
+
+   s1->data.binding = 1;
+   colour(nir_fmul(&b, tex_of(b, s0, nir_load_var(&b, uv)), tex_of(b, s1, nir_load_var(&b, uw))));
    EXPECT_FALSE(compile());
-   EXPECT_NE(std::string(out.log).find("F16"), std::string::npos) << out.log;
+}
+
+/* the doc's F16 to F32 move, assembled from the text our compiler prints for it:
+ * usse2-isa.md "F16 to F32", a0040000 40810186 */
+TEST(sgx2_texel_convert, doc_word)
+{
+   struct sgx2_isa_instr in = {};
+   char err[ERR_SIZE] = "";
+
+   ASSERT_TRUE(sgx2_isa_asm_line("pck pa0.x, pa0.xxxx, pa0 [h7_8=3 h9_11=0 h16=1]", &in, err,
+                                 sizeof(err))) << err;
+   EXPECT_EQ(sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544), (uint64_t)0x40810186a0040000ull);
 }
 
 } /* namespace */

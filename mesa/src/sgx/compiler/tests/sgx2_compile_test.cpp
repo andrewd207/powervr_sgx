@@ -307,6 +307,35 @@ TEST_F(sgx2_compile_test, select_is_arithmetic)
    EXPECT_NE(t.find("fma "), std::string::npos) << t;
 }
 
+/* an index test made from a uniform and a constant (an indexed array's
+ * select chain) is computed again at each use, not held in a register pair
+ * from the first use to the last */
+TEST_F(sgx2_compile_test, uniform_test_recomputed_at_each_use)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_variable *col =
+      var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor", FRAG_RESULT_COLOR);
+   nir_def *vx = nir_load_var(&b, x), *vy = nir_load_var(&b, y);
+   nir_def *u = nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0), .base = 0,
+                                 .range = 1, .dest_type = nir_type_float32);
+   nir_def *c = nir_flt(&b, u, nir_imm_float(&b, 2.0f));
+   nir_def *s0 = nir_bcsel(&b, c, nir_channel(&b, vx, 0), nir_channel(&b, vy, 0));
+   nir_def *s1 = nir_bcsel(&b, c, nir_channel(&b, vx, 1), nir_channel(&b, vy, 1));
+   nir_store_var(&b, col, nir_vec4(&b, s0, s1, s0, s1), 0xf);
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   unsigned n = 0;
+   for (size_t at = t.find("testmask"); at != std::string::npos;
+        at = t.find("testmask", at + 1))
+      n++;
+   /* the less-than and the made-exact test (sne) are each computed where the
+    * select reads them (twice a select: c * x and 1 - c), 4 reads of the
+    * 1.0 / 0.0; held, it would be 2 */
+   constexpr unsigned TESTS_PER_READ = 2, READS = 4;
+   EXPECT_EQ(n, TESTS_PER_READ * READS) << t;
+}
+
 /* a then-side too long to flatten (more than peephole_select's limit of 200
  * instructions) stays a branch: test into p0, (!p0) br over it */
 constexpr unsigned LONG_BRANCH_MULS = 210;

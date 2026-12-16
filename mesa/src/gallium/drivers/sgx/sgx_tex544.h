@@ -57,8 +57,8 @@ struct sgx544_tex_fmt {
 
 /* T3 b28-30: what the channels become (the reading is probable; the values
  * are what the sampler was given) */
-#define SGX544_T3_SELECT_VAL_RGBA         0u /* 8888 and ETC1 */
-#define SGX544_T3_SELECT_VAL_PACKED16     1u /* 565, 4444 and 5551 */
+#define SGX544_T3_SELECT_VAL_RGBA         0u /* 8888: the bytes as they are */
+#define SGX544_T3_SELECT_VAL_PACKED16     1u /* 565, 4444 and 5551; reads out in the colour output order (B, G, R, A), as ETC1 needs (hardware: selector 0 left ETC1 red and blue swapped) */
 #define SGX544_T3_SELECT_VAL_L_TO_RGB_A   2u /* luminance to RGB, and alpha */
 #define SGX544_T3_SELECT_VAL_L_TO_RGB_A1  5u /* luminance to RGB, alpha 1 */
 #define SGX544_T3_SELECT_VAL_A_ALONE      6u /* alpha alone */

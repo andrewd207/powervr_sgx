@@ -343,7 +343,7 @@ test_words(void)
        0x07fe0090, 0x0000f00f, 0x60002000},
       {"etc1", PIPE_FORMAT_ETC1_RGB8, 16, 16,
        STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
-       0x87fe0090, 0x0400f00f, 0x00002000},
+       0x87fe0090, 0x0400f00f, 0x10002000 /* not the stock scene's 0: that left red and blue swapped in the colour output */},
    };
 
    for (unsigned i = 0; i < ARRAY_LEN(cases); i++) {

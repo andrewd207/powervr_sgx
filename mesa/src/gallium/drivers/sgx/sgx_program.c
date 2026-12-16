@@ -5579,13 +5579,27 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
             spec.tex_mask |= 1u << u;
       }
    }
+   /* The vertex program is made for the bound fragment program's sets: this
+    * draw path takes ctx->vs as it is, and a vertex program with a layout of
+    * its own (v_in0..v_in2 in sets 0..2) feeds a fragment program that reads
+    * only v_in1 at set 0 the wrong varying. The fragment program is made
+    * first (sgx_draw544_vbo). */
+   const struct sgx_varyings *fs_vary =
+      stage == MESA_SHADER_VERTEX && ctx->fs && ctx->fs->kind == SGX_SHADER_COMPILED
+         ? ctx->fs->vary
+         : NULL;
+   bool layout_same = !fs_vary || !so->vary ||
+                      (same_varyings(so->vary, fs_vary) &&
+                       so->vary->point_size == fs_vary->point_size);
+
    n_key = spec_key(so, &spec, cb, avail, key);
-   if (so->spec.key && so->spec.n_key == n_key && !memcmp(so->spec.key, key, n_key * sizeof(*key)))
+   if (layout_same && so->spec.key && so->spec.n_key == n_key &&
+       !memcmp(so->spec.key, key, n_key * sizeof(*key)))
       return so->kind == SGX_SHADER_COMPILED;
 
    /* made again, for these values */
    ctx->usse2_spec = spec;
-   bool ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0,
+   bool ok = compile_shader(ctx, so, so->nir, fs_vary, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0,
                             false, false);
    memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
    /* (what it reads is known now: the key is of those; a program that failed for want of a

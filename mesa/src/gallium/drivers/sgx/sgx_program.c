@@ -685,6 +685,8 @@ lower_tex_array(nir_builder *b, nir_tex_instr *tex, void *data)
  * one plane stride on: sgx_draw.c fill_consts) and take it in registers,
  * which costs a unit one block (the compiler's dep_states); constants that
  * don't fit in SA go to memory. */
+/* the varying-layout dump's switch (a probe tool, compile_shader) */
+#define SGX_VARY_DUMP_ENV "SGX_VARY_DUMP"
 #define SGX_STATE_ROOM 16
 
 static bool
@@ -5076,6 +5078,27 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       sgx_shader_free(&out);
       ralloc_free(nir);
       return false;
+   }
+   /* SGX_VARY_DUMP (a probe tool): the stage's varying layout and what the
+    * program reads or writes of it */
+   if (opts.usse2 && getenv(SGX_VARY_DUMP_ENV)) {
+      fprintf(stderr, "sgx vary: %s, %u varyings, colour %d point_size %d\n",
+              vertex ? "vertex" : "fragment", vary.n, vary.colour, vary.point_size);
+      for (unsigned i = 0; i < vary.n; i++)
+         fprintf(stderr, "sgx vary:   %s set %u comp %u rows %u comps %u split %d\n",
+                 vary.v[i].name, vary.v[i].set, vary.v[i].comp, vary.v[i].rows,
+                 vary.v[i].comps, vary.v[i].split);
+      fprintf(stderr, "sgx vary:   layout set_comps");
+      for (unsigned k = 0; k < SGX_MAX_SETS; k++)
+         fprintf(stderr, " %u", vary.set_comps[k]);
+      fprintf(stderr, "\nsgx vary:   program set_comps");
+      for (unsigned k = 0; k < SGX_MAX_SETS; k++)
+         fprintf(stderr, " %u", out.set_comps[k]);
+      fprintf(stderr, ", n_out_regs %u, %u iterations\n", out.n_out_regs, out.n_iters);
+      for (unsigned k = 0; k < out.n_iters; k++)
+         fprintf(stderr, "sgx vary:   iter %u: set %u comps %u pa %u regs %u f16 %u flat %u\n", k,
+                 out.iters[k].set, out.iters[k].comps, out.iters[k].pa, out.iters[k].regs,
+                 out.iters[k].f16, out.iters[k].flat);
    }
    if (sgx_dump_code_dir()) {
       static unsigned seq;

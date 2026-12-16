@@ -151,6 +151,8 @@
  *              --tex's sampled source, the copy_words pixel-event program and its two
  *              tasks (COPY_TASKS_KEYS); --pe3 and --pe-raw keys after it override. The clear's
  *              check wants the source texel, and the channel order found is printed
+ *   --sec-probe=FILE (SGX544, a probe tool) the secondary task becomes FILE's words (the
+ *              --probe format), so a probe can fill sa with limm before the pixel task
  *   --probe=FILE[,init=FILE2], --probe-dump   (SGX544) hand-written USSE2 instructions in the
  *              render's pixel task (--ta r3d=1, implied), docs/porting/cores/sgx544-a31.md
  *              "Instruction probes": FILE's lines are LOW HIGH hex (one instruction a line;
@@ -1171,6 +1173,48 @@ static uint32_t probe_inst[PROBE_WORDS_MAX], probe_inst_n, probe_init_reg[PROBE_
 static uint32_t probe_prog[PROBE_WORDS_MAX], probe_prog_n;	/* the task's whole program */
 static uint32_t probe_slot;	/* the code object's slot this build takes */
 
+/*
+ * --sec-probe=FILE (SGX544, a probe tool): the secondary program (the pixel
+ * secondary PDS's DOUTU task, `nop [end]` by default) becomes FILE's words, in a
+ * buffer of its own. The secondary task is the one that may write the sa
+ * registers, so a probe that needs sa filled (texture state words, a uniform
+ * array) loads them there with limm. FILE is --probe's format.
+ */
+#define SEC_PROBE_WORDS_MAX	256u
+#define SEC_PROBE_BUF_BYTES	(SEC_PROBE_WORDS_MAX * 4u)
+static const char *sec_probe_file;
+static uint32_t sec_probe_w[SEC_PROBE_WORDS_MAX], sec_probe_n;
+static struct buf secb;
+
+static int sec_probe_load(void)
+{
+	char buf[PROBE_LINE_BYTES];
+	FILE *f = fopen(sec_probe_file, "r");
+
+	if (!f) {
+		fprintf(stderr, "powervr_sgx_blit: --sec-probe: %s: %s\n", sec_probe_file, strerror(errno));
+		return -1;
+	}
+	while (fgets(buf, sizeof(buf), f)) {
+		char *c = strchr(buf, '#');
+		unsigned lo, hi;
+
+		if (c)
+			*c = 0;
+		if (sscanf(buf, "%x %x", &lo, &hi) != PROBE_WORDS_PER_INST)
+			continue;
+		if (sec_probe_n + PROBE_WORDS_PER_INST > SEC_PROBE_WORDS_MAX) {
+			fclose(f);
+			fprintf(stderr, "powervr_sgx_blit: --sec-probe: over %u words\n", SEC_PROBE_WORDS_MAX);
+			return -1;
+		}
+		sec_probe_w[sec_probe_n++] = lo;
+		sec_probe_w[sec_probe_n++] = hi;
+	}
+	fclose(f);
+	return sec_probe_n ? 0 : -1;
+}
+
 /* A line's two words: 1, 0 if empty or a comment, -1 once it says what is wrong. */
 static int probe_split(char *s, uint32_t v[2], const char *what)
 {
@@ -1972,6 +2016,13 @@ static void programs(void)
 
 		put(&usse, emit, w, n);
 		put(&usse, nop, w, n);
+	}
+	if (sec_probe_file) {	/* --sec-probe: the secondary task is the file's */
+		secb = bo(DRM_POWERVR_SGX_HEAP_USSE_PIXEL, SEC_PROBE_BUF_BYTES);
+		nop = secb.va;
+		put(&secb, nop, sec_probe_w, sec_probe_n);
+		upload(&secb, nop, sec_probe_n * 4);
+		printf("secondary task (--sec-probe) at 0x%08x, %u words\n", nop, sec_probe_n);
 	}
 	if (obj_words && obj_in_usse) {	/* below 0x200: uploaded with the static programs */
 		obj_use = usse.va + obj_in_usse;
@@ -3786,6 +3837,7 @@ int main(int argc, char **argv)
 		{ "probe", required_argument, NULL, 0x10d },
 		{ "probe-dump", no_argument, NULL, 0x10e },
 		{ "dst-tex", no_argument, NULL, 0x10f },
+		{ "sec-probe", required_argument, NULL, 0x110 },
 		{ 0 },
 	};
 
@@ -3823,6 +3875,11 @@ int main(int argc, char **argv)
 		}
 		case 0x10e: probe_dump = 1; break;
 		case 0x10f: dst_heap = DRM_POWERVR_SGX_HEAP_TEXTURE; break;
+		case 0x110:	/* --sec-probe=FILE */
+			sec_probe_file = optarg;
+			if (sec_probe_load())
+				return 2;
+			break;
 		case 0x104:	/* --each=keys/keys/...: round r takes keys r (mod their number) */
 			pe3 = 1;
 			for (char *t = optarg, *e2; t && each_n < 64; t = e2 ? e2 + 1 : NULL) {

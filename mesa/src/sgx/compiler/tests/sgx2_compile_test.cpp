@@ -452,15 +452,15 @@ TEST_F(sgx2_compile_test, floor_fract)
    EXPECT_EQ(text(), program(
       "ffrc r0, pa0, pa0 [h2=0 h9_11=7]\n"
       "fsub r2, pa0, r0\n"
+      "ffrc r0, pa0, pa0 [h2=0 h9_11=7]\n"
+      "fadd r4, r2, r0\n"
       "ffrc r0, pa2, pa2 [h2=0 h9_11=7]\n"
-      "fsub r4, pa2, r0\n"
-      "ffrc r6, pa0, pa0 [h2=0 h9_11=7]\n"
-      "ffrc r8, pa2, pa2 [h2=0 h9_11=7]\n"
-      "fadd r10, r2, r6\n"
-      "fadd r12, r4, r8\n"
-      "pck o0, r10.zyxw, r12\n"
+      "fsub r2, pa2, r0\n"
+      "ffrc r0, pa2, pa2 [h2=0 h9_11=7]\n"
+      "fadd r6, r2, r0\n"
+      "pck o0, r4.zyxw, r6\n"
    ));
-   EXPECT_EQ(out.n_temps, 14u);
+   EXPECT_EQ(out.n_temps, 8u);
 }
 
 TEST_F(sgx2_compile_test, compare_value)
@@ -475,14 +475,14 @@ TEST_F(sgx2_compile_test, compare_value)
       "or r2, pa4, #0 [skipinv]\n"
       "testmask.fsub.lt.dword r4, r0, r2 [skipinv nosched h12_15=8]\n"
       "or r0, r4, #0 [skipinv]\n"
-      "or r4, pa1, #0 [skipinv]\n"
-      "or r6, pa5, #0 [skipinv]\n"
-      "testmask.fsub.lt.dword r8, r4, r6 [skipinv nosched h12_15=8]\n"
-      "or r1, r8, #0 [skipinv]\n"
-      "or r4, pa2, #0 [skipinv]\n"
-      "or r6, pa6, #0 [skipinv]\n"
-      "testmask.fsub.lt.dword r8, r4, r6 [skipinv nosched h12_15=8]\n"
-      "or r2, r8, #0 [skipinv]\n"
+      "or r2, pa1, #0 [skipinv]\n"
+      "or r4, pa5, #0 [skipinv]\n"
+      "testmask.fsub.lt.dword r6, r2, r4 [skipinv nosched h12_15=8]\n"
+      "or r1, r6, #0 [skipinv]\n"
+      "or r2, pa2, #0 [skipinv]\n"
+      "or r4, pa6, #0 [skipinv]\n"
+      "testmask.fsub.lt.dword r6, r2, r4 [skipinv nosched h12_15=8]\n"
+      "or r2, r6, #0 [skipinv]\n"
       "or r4, pa3, #0 [skipinv]\n"
       "or r6, pa7, #0 [skipinv]\n"
       "testmask.fsub.lt.dword r8, r4, r6 [skipinv nosched h12_15=8]\n"
@@ -510,7 +510,8 @@ TEST_F(sgx2_compile_test, select_is_arithmetic)
    ASSERT_TRUE(compile()) << out.log;
    std::string t = text();
    EXPECT_EQ(t.find("sel "), std::string::npos) << t;
-   EXPECT_NE(t.find("testmask.fsub.ne"), std::string::npos) << t;
+   EXPECT_NE(t.find("testmask.fsub.lt"), std::string::npos) << t;
+   EXPECT_EQ(t.find("testmask.fsub.ne"), std::string::npos) << t;
    EXPECT_NE(t.find("fma "), std::string::npos) << t;
 }
 
@@ -653,32 +654,30 @@ TEST_F(sgx2_compile_test, nested_loops)
    nir_def *r = nir_load_var(&b, acc);
    colour(nir_vec4(&b, r, r, r, r));
    ASSERT_TRUE(compile()) << out.log;
-   /* indices from the START word at 0: the outer head is 2 (-21 from the way
-    * back at 23, the outer break at 5 is +19 to 24); the inner head is 7
-    * (-15 from 22, its break at 10 is +13 to 23, just before the outer way
+   /* indices from the START word at 0: the outer head is 2 (-17 from the way
+    * back at 19, the outer break at 4 is +16 to 20); the inner head is 6
+    * (-12 from 18, its break at 8 is +11 to 19, just before the outer way
     * back); the outer's value (r0) is read inside the inner loop, so it is
     * held to the outer back branch */
    EXPECT_EQ(text(), program("or r0, pa0, #0 [skipinv]\n"
                              "or r2, pa4, #0 [skipinv]\n"
                              "test.fsub.lt p0, r2, r0 [skipinv h12_15=8]\n"
-                             "(p0) br #18\n"
+                             "(p0) br #16\n"
                              "or r2, pa1, #0 [skipinv]\n"
                              "or r4, pa5, #0 [skipinv]\n"
                              "test.fsub.lt p0, r4, r2 [skipinv h12_15=8]\n"
-                             "(p0) br #13\n"
+                             "(p0) br #11\n"
                              "fmul r4, r2, pa6\n"
                              "or r6, pa7, #0 [skipinv]\n"
                              "testmask.fsub.lt.dword r8, r6, r2 [skipinv nosched h12_15=8]\n"
                              "fadd r6, r0, r2\n"
-                             "limm r10, #0 [skipinv]\n"
-                             "testmask.fsub.ne.dword r12, r8, r10 [skipinv nosched h12_15=8]\n"
-                             "limm r8, #1065353216 [skipinv]\n"
-                             "fsub r10, r8, r12\n"
-                             "fmul r8, r10, r0\n"
-                             "fma r0.x, r12, r6, r8\n"
                              "or r2, r4, #0 [skipinv]\n"
-                             "br #-14\n"
-                             "br #-19\n"
+                             "limm r4, #1065353216 [skipinv]\n"
+                             "fsub r10, r4, r8\n"
+                             "fmul r4, r10, r0\n"
+                             "fma r0.x, r8, r6, r4\n"
+                             "br #-12\n"
+                             "br #-17\n"
                              "or r2, r0, #0 [skipinv]\n"
                              "or r3, r0, #0 [skipinv]\n"
                              "or r4, r0, #0 [skipinv]\n"
@@ -761,7 +760,8 @@ TEST_F(sgx2_compile_test, loop_carried_rotate_negated_lane_is_flipped_once)
    colour(nir_load_var(&b, res));
    ASSERT_TRUE(compile()) << out.log;
    /* the exit test reads the counter (r4, which the fadd writes) and the
-    * bound (r6); the negation is one xor */
+    * bound (r6); the negation is one xor and the rotate is in place, the
+    * overwritten lane copied aside into r8 */
    EXPECT_EQ(text(), program("or r0, pa0, #0 [skipinv]\n"
                              "or r1, pa1, #0 [skipinv]\n"
                              "or r2, pa2, #0 [skipinv]\n"
@@ -769,19 +769,16 @@ TEST_F(sgx2_compile_test, loop_carried_rotate_negated_lane_is_flipped_once)
                              "limm r4, #0 [skipinv]\n"
                              "or r6, sa10, #0 [skipinv]\n"
                              "test.fsub.ge p0, r4, r6 [skipinv h12_15=8]\n"
-                             "(p0) br #13\n"
+                             "(p0) br #10\n"
                              "limm r6, #2147483648 [skipinv]\n"
-                             "xor r11, r0, r6 [skipinv]\n"
-                             "or r8, r1, #0 [skipinv]\n"
-                             "or r9, r2, #0 [skipinv]\n"
-                             "or r10, r3, #0 [skipinv]\n"
-                             "or r0, r8, #0 [skipinv]\n"
-                             "or r1, r9, #0 [skipinv]\n"
-                             "or r2, r10, #0 [skipinv]\n"
-                             "or r3, r11, #0 [skipinv]\n"
+                             "xor r8, r0, r6 [skipinv]\n"
+                             "or r0, r1, #0 [skipinv]\n"
+                             "or r1, r2, #0 [skipinv]\n"
+                             "or r2, r3, #0 [skipinv]\n"
+                             "or r3, r8, #0 [skipinv]\n"
                              "limm r6, #1065353216 [skipinv]\n"
                              "fadd r4, r4, r6\n"
-                             "br #-14\n"
+                             "br #-11\n"
                              "pck o0, r0.zyxw, r2\n"));
 }
 
@@ -965,15 +962,15 @@ TEST_F(sgx2_compile_test, vertex_mvp)
       "fma r8, r0, r6, r2\n"
       "or r0, sa16, #0 [skipinv]\n"
       "or r1, sa17, #0 [skipinv]\n"
-      "or r6, pa1, #0 [skipinv]\n"
-      "or r7, pa1, #0 [skipinv]\n"
-      "fma r10, r0, r6, r4\n"
+      "or r2, pa1, #0 [skipinv]\n"
+      "or r3, pa1, #0 [skipinv]\n"
+      "fma r6, r0, r2, r4\n"
       "or r0, sa18, #0 [skipinv]\n"
       "or r1, sa19, #0 [skipinv]\n"
       "fma r2, r0, pa2.x, r8\n"
       "or r0, sa20, #0 [skipinv]\n"
       "or r1, sa21, #0 [skipinv]\n"
-      "fma r4, r0, pa2.x, r10\n"
+      "fma r4, r0, pa2.x, r6\n"
       "or r0, sa22, #0 [skipinv]\n"
       "or r1, sa23, #0 [skipinv]\n"
       "or r6, pa3, #0 [skipinv]\n"
@@ -981,13 +978,13 @@ TEST_F(sgx2_compile_test, vertex_mvp)
       "fma r8, r0, r6, r2\n"
       "or r0, sa24, #0 [skipinv]\n"
       "or r1, sa25, #0 [skipinv]\n"
-      "or r6, pa3, #0 [skipinv]\n"
-      "or r7, pa3, #0 [skipinv]\n"
-      "fma r10, r0, r6, r4\n"
+      "or r2, pa3, #0 [skipinv]\n"
+      "or r3, pa3, #0 [skipinv]\n"
+      "fma r6, r0, r2, r4\n"
       "or o0, r8, #0 [skipinv]\n"
       "or o1, r9, #0 [skipinv]\n"
-      "or o2, r10, #0 [skipinv]\n"
-      "or o3, r11, #0 [skipinv]\n"
+      "or o2, r6, #0 [skipinv]\n"
+      "or o3, r7, #0 [skipinv]\n"
    ));
    /* usse2-isa.md "What the USP says": the matrix's 16 components in
     * sa10-sa25 over a base of 10, one record each */
@@ -1108,15 +1105,15 @@ TEST_F(sgx2_compile_test, vertex_mvp_immediates)
       "fma r8, r0, r6, r2\n"
       "limm r0, #0 [skipinv]\n"
       "limm r1, #0 [skipinv]\n"
-      "or r6, pa1, #0 [skipinv]\n"
-      "or r7, pa1, #0 [skipinv]\n"
-      "fma r10, r0, r6, r4\n"
+      "or r2, pa1, #0 [skipinv]\n"
+      "or r3, pa1, #0 [skipinv]\n"
+      "fma r6, r0, r2, r4\n"
       "limm r0, #0 [skipinv]\n"
       "limm r1, #0 [skipinv]\n"
       "fma r2, r0, pa2.x, r8\n"
       "limm r0, #1065353216 [skipinv]\n"
       "limm r1, #0 [skipinv]\n"
-      "fma r4, r0, pa2.x, r10\n"
+      "fma r4, r0, pa2.x, r6\n"
       "limm r0, #0 [skipinv]\n"
       "limm r1, #0 [skipinv]\n"
       "or r6, pa3, #0 [skipinv]\n"
@@ -1124,13 +1121,13 @@ TEST_F(sgx2_compile_test, vertex_mvp_immediates)
       "fma r8, r0, r6, r2\n"
       "limm r0, #0 [skipinv]\n"
       "limm r1, #1065353216 [skipinv]\n"
-      "or r6, pa3, #0 [skipinv]\n"
-      "or r7, pa3, #0 [skipinv]\n"
-      "fma r10, r0, r6, r4\n"
+      "or r2, pa3, #0 [skipinv]\n"
+      "or r3, pa3, #0 [skipinv]\n"
+      "fma r6, r0, r2, r4\n"
       "or o0, r8, #0 [skipinv]\n"
       "or o1, r9, #0 [skipinv]\n"
-      "or o2, r10, #0 [skipinv]\n"
-      "or o3, r11, #0 [skipinv]\n"
+      "or o2, r6, #0 [skipinv]\n"
+      "or o3, r7, #0 [skipinv]\n"
    ));
    EXPECT_EQ(out.n_consts, 0u);
    EXPECT_EQ(out.uniform_dwords_read, 16u);
@@ -1709,6 +1706,40 @@ TEST(sgx2_texel_convert, f16_word)
                                  sizeof(err))) << err;
    uint64_t w = sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
    EXPECT_EQ((w >> 41) & 7u, 5u); /* h9-11 */
+}
+
+/* A vector comparison over a varying held to the end of a polynomial chain:
+ * the scheduler moves its computation past the chain so the two do not
+ * overlap, and the program stays within the window's temporaries for its
+ * eight iterated registers (28 - 8 = 20). */
+TEST_F(sgx2_compile_test, scheduler_moves_long_lived_comparison_past_a_chain)
+{
+   nir_variable *vx = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *vy = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_def *x = nir_load_var(&b, vx);
+   nir_def *y = nir_load_var(&b, vy);
+   nir_def *cmp = nir_flt(&b, nir_fmin(&b, x, nir_frcp(&b, nir_fabs(&b, y))),
+                          nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f));
+   nir_def *x2 = nir_fmul(&b, x, x);
+   nir_def *h = nir_ffma(&b, nir_imm_vec4(&b, -0.012132f, -0.012132f, -0.012132f, -0.012132f),
+                         x2, nir_imm_vec4(&b, 0.053681f, 0.053681f, 0.053681f, 0.053681f));
+   h = nir_ffma(&b, h, x2, nir_imm_vec4(&b, -0.117350f, -0.117350f, -0.117350f, -0.117350f));
+   h = nir_ffma(&b, h, x2, nir_imm_vec4(&b, 0.193892f, 0.193892f, 0.193892f, 0.193892f));
+   h = nir_ffma(&b, h, x2, nir_imm_vec4(&b, -0.332676f, -0.332676f, -0.332676f, -0.332676f));
+   h = nir_ffma(&b, h, x2, nir_imm_vec4(&b, 0.999979f, 0.999979f, 0.999979f, 0.999979f));
+   colour(nir_fadd(&b, h, nir_b2f32(&b, cmp)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(out.n_pa, 8u);
+   EXPECT_LE(out.n_temps, 20u) << text();
+   std::string t = text();
+   size_t last_fma = t.rfind("fma ");
+   size_t first_test = t.find("testmask");
+   ASSERT_NE(last_fma, std::string::npos) << t;
+   ASSERT_NE(first_test, std::string::npos) << t;
+   /* With the NIR schedule_blocks pass removed, the original NIR order
+    * already keeps the comparison before the chain and fits the window
+    * (14 temporaries), so the backend scheduler keeps that order on the tie. */
+   EXPECT_LT(first_test, last_fma) << t;
 }
 
 } /* namespace */

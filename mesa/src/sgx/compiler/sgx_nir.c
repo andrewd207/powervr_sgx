@@ -182,6 +182,17 @@ var_used(nir_shader *nir, nir_variable *var, bool store)
    return false;
 }
 
+/* A fragment input the program uses. The noperspective w varying is added
+ * before assign_io but its loads only appear in lower_noperspective, after
+ * assign_io, so it counts as used even before they exist. */
+static bool
+frag_var_used(nir_shader *nir, nir_variable *var)
+{
+   if (var->name && !strcmp(var->name, SGX_NOPERSPECTIVE_W))
+      return true;
+   return var_used(nir, var, false);
+}
+
 bool
 sgx_lower_clip_fs(nir_shader *fs, unsigned ucp_enables)
 {
@@ -314,18 +325,121 @@ sgx_assign_varyings(nir_shader *nir, bool vertex, struct sgx_varyings *out)
       if (set < SGX_MAX_SETS)
          out->set_comps[set] = 1;
    }
-   sgx_pack_varyings(out);
+   sgx_pack_varyings(out, false);
+}
+
+/* the components a set's used mask reaches, rounded to the pairs USSE2
+ * iterates */
+static unsigned
+vary_set_cost(uint8_t mask)
+{
+   unsigned hi = 0;
+
+   for (unsigned b = 4; b-- > 0;)
+      if (mask & (1u << b)) {
+         hi = b + 1;
+         break;
+      }
+   return ALIGN_POT(hi, 2);
 }
 
 bool
-sgx_pack_varyings(struct sgx_varyings *out)
+sgx_pack_varyings(struct sgx_varyings *out, bool pack_shared)
 {
    bool fits = true;
    for (unsigned i = 0; i < out->n; i++)
       fits &= out->v[i].set + out->v[i].rows <= SGX_MAX_SETS &&
               out->v[i].comp + out->v[i].comps <= 4;
-   if (fits)
+   if (fits && !pack_shared)
       return true;
+
+   if (pack_shared) {
+      /* USSE2: pack the varyings into as few set components as they take
+       * (a float varying of its own is a pair of registers, two of them in
+       * one set are still one pair). Larger rows and widths first, then
+       * each into the placement that adds the fewest iterated registers.
+       * Deterministic in the list, so both stages agree. */
+      uint8_t used[SGX_MAX_SETS] = {0};
+      unsigned idx[ARRAY_SIZE(out->v)];
+      unsigned n = out->n;
+
+      for (unsigned i = 0; i < n; i++)
+         idx[i] = i;
+      for (unsigned i = 1; i < n; i++) {
+         for (unsigned j = i; j > 0; j--) {
+            struct sgx_varying *a = &out->v[idx[j - 1]], *b = &out->v[idx[j]];
+            bool swap = a->comps < b->comps ||
+                        (a->comps == b->comps && a->rows < b->rows);
+            if (!swap)
+               break;
+            unsigned t = idx[j - 1];
+            idx[j - 1] = idx[j];
+            idx[j] = t;
+         }
+      }
+      if (out->point_size || out->colour)
+         used[0] = 0xf;
+      for (unsigned i = 0; i < n; i++) {
+         struct sgx_varying *v = &out->v[i];
+
+         if (out->colour && v->set == 0 && v->comp == 0) {
+            used[0] |= ((1u << v->comps) - 1);
+            continue;
+         }
+      }
+      for (unsigned ii = 0; ii < n; ii++) {
+         struct sgx_varying *v = &out->v[idx[ii]];
+         unsigned mask = (1u << v->comps) - 1;
+         int best_s = -1, best_c = -1;
+         unsigned best_delta = ~0u;
+
+         if (out->colour && v->set == 0 && v->comp == 0)
+            continue;
+         for (unsigned s = 0; s + v->rows <= SGX_MAX_SETS; s++) {
+            for (unsigned c = 0; c + v->comps <= 4; c++) {
+               bool ok = true;
+               unsigned delta = 0;
+               for (unsigned r = 0; r < v->rows && ok; r++) {
+                  uint8_t before = used[s + r];
+                  ok = !(before & (mask << c));
+                  delta += vary_set_cost(before | (mask << c)) -
+                           vary_set_cost(before);
+               }
+               if (!ok)
+                  continue;
+               if (delta < best_delta ||
+                   (delta == best_delta &&
+                    (best_s < 0 || s < (unsigned)best_s ||
+                     (s == (unsigned)best_s && c < (unsigned)best_c)))) {
+                  best_delta = delta;
+                  best_s = (int)s;
+                  best_c = (int)c;
+               }
+            }
+         }
+         if (best_s < 0)
+            return false;
+         v->set = (unsigned)best_s;
+         v->comp = (unsigned)best_c;
+         for (unsigned r = 0; r < v->rows; r++)
+            used[v->set + r] |= mask << v->comp;
+      }
+      memset(out->set_comps, 0, sizeof(out->set_comps));
+      for (unsigned k = 0; k < SGX_MAX_SETS; k++) {
+         unsigned hi = 0;
+
+         for (unsigned b = 4; b-- > 0;)
+            if (used[k] & (1u << b)) {
+               hi = b + 1;
+               break;
+            }
+         if (hi)
+            out->set_comps[k] = hi;
+      }
+      if (out->point_size && !out->colour)
+         out->set_comps[0] = MAX2(out->set_comps[0], 2);
+      return true;
+   }
 
    /* a set per row while sets remain, then rows into free components of
     * earlier sets. It packs by
@@ -1886,53 +2000,211 @@ keep_early_exit_loops_cf(struct exec_list *list)
    return progress;
 }
 
-/* A value computed from uniforms and constants alone is cheap to compute
- * again; each select over an indexed array wants its own index test (a
- * comparison of the uniform), and the tests held to the last read take a
- * register pair each (a whole program of them past the window). */
+/* A value computed from uniforms, constants and inputs alone is cheap to
+ * compute again; each select over an indexed array wants its own index test
+ * (a comparison of the uniform), and the tests held to the last read take a
+ * register pair each (a whole program of them past the window). A vector
+ * comparison held to a late use is the same: recomputed at the use, its
+ * input is still there and the vector's registers are free between. */
 #define REMAT_DEPTH_MAX 4
 #define REMAT_USES_MIN 2
+
+/* sd's only uses are by a and (if not NULL) b, at most once in each */
+static bool
+remat_single_use(nir_def *sd, nir_instr *a, nir_instr *b)
+{
+   unsigned na = 0, nb = 0;
+
+   nir_foreach_use_including_if (u, sd) {
+      if (nir_src_is_if(u))
+         return false;
+      nir_instr *user = nir_src_use_instr(u);
+      if (user == a)
+         na++;
+      else if (b && user == b)
+         nb++;
+      else
+         return false;
+   }
+   return na <= 1 && nb <= 1;
+}
+
+/* a source that may stay where it is when the value using it is copied:
+ * an SSA ALU result (fixed once computed) or a load that names no register
+ * variable (a register load may have been stored to before the copy) */
+static bool
+remat_source_ok(nir_def *sd)
+{
+   nir_instr *si = nir_def_instr(sd);
+
+   if (si->type == nir_instr_type_alu || si->type == nir_instr_type_load_const)
+      return true;
+   if (si->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *in = nir_instr_as_intrinsic(si);
+
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_uniform:
+      return nir_src_is_const(in->src[0]);
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid:
+      return true;
+   default:
+      return false;
+   }
+}
 
 static bool
 remat_cheap(nir_def *d, unsigned depth)
 {
    nir_instr *i = nir_def_instr(d);
 
-   if (d->num_components != 1 || depth > REMAT_DEPTH_MAX)
+   if (depth > REMAT_DEPTH_MAX)
       return false;
    if (i->type == nir_instr_type_load_const)
       return true;
-   if (i->type == nir_instr_type_intrinsic)
-      return nir_instr_as_intrinsic(i)->intrinsic == nir_intrinsic_load_uniform &&
-             nir_src_is_const(nir_instr_as_intrinsic(i)->src[0]);
+   if (i->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(i);
+
+      switch (in->intrinsic) {
+      case nir_intrinsic_load_uniform:
+         return nir_src_is_const(in->src[0]);
+      case nir_intrinsic_load_input:
+      case nir_intrinsic_load_interpolated_input:
+         return true;
+      default:
+         return false;
+      }
+   }
    if (i->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *a = nir_instr_as_alu(i);
-   for (unsigned k = 0; k < nir_op_infos[a->op].num_inputs; k++)
-      if (!remat_cheap(a->src[k].src.ssa, depth + 1))
+   for (unsigned k = 0; k < nir_op_infos[a->op].num_inputs; k++) {
+      nir_def *sd = a->src[k].src.ssa;
+      /* a source used elsewhere is live anyway: the copy may read it, as
+       * long as it is an SSA result or a load with no register behind it */
+      if (remat_single_use(sd, i, NULL)) {
+         if (!remat_cheap(sd, depth + 1))
+            return false;
+      } else if (!remat_source_ok(sd)) {
          return false;
+      }
+   }
+   return true;
+}
+
+static bool
+remat_vec_cheap(nir_def *d, unsigned depth)
+{
+   nir_instr *i = nir_def_instr(d);
+
+   if (depth > REMAT_DEPTH_MAX)
+      return false;
+   if (i->type == nir_instr_type_load_const)
+      return true;
+   if (i->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(i);
+
+      switch (in->intrinsic) {
+      case nir_intrinsic_load_uniform:
+         return nir_src_is_const(in->src[0]);
+      case nir_intrinsic_load_input:
+      case nir_intrinsic_load_interpolated_input:
+      case nir_intrinsic_load_barycentric_pixel:
+      case nir_intrinsic_load_barycentric_centroid:
+         return true;
+      default:
+         return false;
+      }
+   }
+   if (i->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *a = nir_instr_as_alu(i);
+
+   switch (a->op) {
+   case nir_op_mov:
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+   case nir_op_fabs:
+   case nir_op_fneg:
+   case nir_op_fmin:
+   case nir_op_fmax:
+   case nir_op_feq:
+   case nir_op_fneu:
+   case nir_op_flt:
+   case nir_op_fge:
+   case nir_op_slt:
+   case nir_op_sge:
+   case nir_op_seq:
+   case nir_op_sne:
+      break;
+   default:
+      return false;
+   }
+   for (unsigned k = 0; k < nir_op_infos[a->op].num_inputs; k++) {
+      nir_def *sd = a->src[k].src.ssa;
+      nir_instr *si = nir_def_instr(sd);
+
+      if (!remat_single_use(sd, i, NULL)) {
+         /* a source read elsewhere stays; it must be a load or constant,
+          * or the value would be held live by the copy instead */
+         if (!remat_source_ok(sd) || si->type == nir_instr_type_alu)
+            return false;
+         continue;
+      }
+      if (!remat_vec_cheap(sd, depth + 1))
+         return false;
+   }
    return true;
 }
 
 static nir_def *
 remat_clone(nir_builder *b, nir_def *d)
 {
-   nir_instr *c = nir_instr_clone(b->shader, nir_def_instr(d));
+   nir_instr *orig = nir_def_instr(d);
+   nir_instr *c = nir_instr_clone(b->shader, orig);
    /* in first, so that its sources have their uses to rewrite; the copies of
     * what it reads go before it */
    nir_builder_instr_insert(b, c);
    if (c->type == nir_instr_type_alu) {
       nir_alu_instr *a = nir_instr_as_alu(c);
       for (unsigned k = 0; k < nir_op_infos[a->op].num_inputs; k++) {
-         nir_builder sb = nir_builder_at(nir_before_instr(c));
          nir_def *sd = a->src[k].src.ssa;
-         if (sd->num_components != 1 || !remat_cheap(sd, 0))
+         nir_instr *si = nir_def_instr(sd);
+         bool cheap = sd->num_components > 1 ? remat_vec_cheap(sd, 0)
+                                             : remat_cheap(sd, 0);
+         /* only a cheap value this instruction alone uses is copied: one
+          * that is also read elsewhere stays where it is */
+         if (si->type != nir_instr_type_alu || !cheap ||
+             !remat_single_use(sd, orig, c))
             continue;
+         nir_builder sb = nir_builder_at(nir_before_instr(c));
          nir_def *src = remat_clone(&sb, sd);
          nir_src_rewrite(&a->src[k].src, src);
       }
    }
    return nir_instr_def(c);
+}
+
+static bool
+remat_vec_op(nir_op op)
+{
+   switch (op) {
+   case nir_op_feq:
+   case nir_op_fneu:
+   case nir_op_flt:
+   case nir_op_fge:
+   case nir_op_slt:
+   case nir_op_sge:
+   case nir_op_seq:
+   case nir_op_sne:
+      return true;
+   default:
+      return false;
+   }
 }
 
 static bool
@@ -1947,11 +2219,22 @@ remat_uses_pass(nir_builder *b, nir_alu_instr *a, void *data)
    bool scaled = d->num_components > 1 && a->op == nir_op_fmul &&
                  nir_src_is_const(a->src[1].src) &&
                  a->src[0].src.ssa->num_components == d->num_components;
-   if (!scaled && (d->num_components != 1 ||
-                   nir_op_infos[a->op].num_inputs == 0 || !remat_cheap(d, 0)))
+   /* a vector is only copied for a comparison: a comparison of an input held
+    * to a late select takes its registers for the whole expression */
+   if (d->num_components > 1 && !scaled && !remat_vec_op(a->op))
       return false;
-   nir_foreach_use_including_if (u, d)
+   if (!scaled &&
+       (nir_op_infos[a->op].num_inputs == 0 ||
+        !(d->num_components > 1 ? remat_vec_cheap(d, 0) : remat_cheap(d, 0))))
+      return false;
+   nir_foreach_use_including_if (u, d) {
+      /* a phi source must stay in its predecessor: a copy placed before the
+       * phi (in its block) would break the phi group, and an if condition
+       * has no instruction to place a copy before */
+      if (nir_src_is_if(u) || nir_src_use_instr(u)->type == nir_instr_type_phi)
+         return false;
       n++;
+   }
    if (n < REMAT_USES_MIN)
       return false;
    /* each ALU use gets a copy right before it (the original goes dead) */
@@ -1965,6 +2248,7 @@ remat_uses_pass(nir_builder *b, nir_alu_instr *a, void *data)
    }
    return progress;
 }
+
 
 static bool
 keep_early_exit_loops(nir_shader *s)
@@ -2595,6 +2879,23 @@ find_varying(const struct sgx_varyings *v, const char *name)
    return NULL;
 }
 
+/* the varying is read by the program as it stands (after the lowering's
+ * dead-code elimination: an overwritten gl_FragColor's inputs are not) */
+static bool
+varying_used(nir_shader *s, const struct sgx_varying *vy)
+{
+   nir_foreach_shader_in_variable (var, s) {
+      if (var->name && !strcmp(var->name, vy->name))
+         return frag_var_used(s, var);
+      char names[8][64];
+      unsigned n = var_names(var, names, 8);
+      for (unsigned i = 0; i < n; i++)
+         if (!strcmp(names[i], vy->name))
+            return frag_var_used(s, var);
+   }
+   return false;
+}
+
 /* per component of a varying variable, the register: base[set] + the
  * varying's component in the set */
 static bool
@@ -2768,7 +3069,8 @@ assign_io(struct sgx_ctx *c)
          nir_foreach_shader_in_variable (var, s) {
             char names[8][64];
             unsigned l = var->data.location, n = var_names(var, names, 8);
-            if (l < VARYING_SLOT_VAR0 || l >= 128)
+            if (l < VARYING_SLOT_VAR0 || l >= 128 ||
+                !frag_var_used(s, var))
                continue;
             for (unsigned i = 0; i < n; i++) {
                const struct sgx_varying *vy = find_varying(c->vary, names[i]);
@@ -2789,7 +3091,8 @@ assign_io(struct sgx_ctx *c)
       nir_foreach_shader_in_variable (var, s) {
          char names[8][64];
          unsigned l = var->data.location, n = var_names(var, names, 8);
-         if (l < VARYING_SLOT_VAR0 || l >= 128)
+         if (l < VARYING_SLOT_VAR0 || l >= 128 ||
+             !frag_var_used(s, var))
             continue;
          bool f = var->data.interpolation == INTERP_MODE_FLAT;
          for (unsigned i = 0; i < n; i++) {
@@ -2807,6 +3110,8 @@ assign_io(struct sgx_ctx *c)
       unsigned pa = 0;
       bool fragcoord = false, pointcoord = false;
       nir_foreach_shader_in_variable (var, s) {
+         if (!frag_var_used(s, var))
+            continue;
          fragcoord |= var->data.location == VARYING_SLOT_POS;
          pointcoord |= var->data.location == VARYING_SLOT_PNTC;
       }
@@ -2838,7 +3143,8 @@ assign_io(struct sgx_ctx *c)
          unsigned comps = 0;
          for (unsigned v = 0; v < c->vary->n; v++) {
             const struct sgx_varying *vy = &c->vary->v[v];
-            if (set >= vy->set && set < vy->set + vy->rows)
+            if (set >= vy->set && set < vy->set + vy->rows &&
+                varying_used(s, vy))
                comps = MAX2(comps, vy->comp + vy->comps);
          }
          if (!comps)
@@ -2865,7 +3171,8 @@ assign_io(struct sgx_ctx *c)
       }
       c->n_pa_inputs = pa;
       nir_foreach_shader_in_variable (var, s)
-         if (var->data.location >= VARYING_SLOT_VAR0)
+         if (var->data.location >= VARYING_SLOT_VAR0 &&
+             frag_var_used(s, var))
             if (!map_varying(c->in_reg, c->in_hi, var, c->vary, pbase,
                              o->native_integers))
                sgx_fail(c, "integer varying %s not split", var->name);
@@ -3476,6 +3783,30 @@ usse2_ftrunc_instr(nir_builder *b, nir_alu_instr *alu, void *data)
  * c = 0 gives 0 * a + b; an infinite or NaN arm leaks into the other. The
  * backend has no select yet (the class 0x05 and 0x07 selects' writes are
  * not decoded, usse2-isa.md). */
+/* a float boolean the backend already makes exactly 1.0 or 0.0: a
+ * comparison's result (testmask) */
+static bool
+usse2_bool_exact(nir_def *d)
+{
+   nir_instr *i = nir_def_instr(d);
+
+   if (i->type != nir_instr_type_alu)
+      return false;
+   switch (nir_instr_as_alu(i)->op) {
+   case nir_op_feq:
+   case nir_op_fneu:
+   case nir_op_flt:
+   case nir_op_fge:
+   case nir_op_slt:
+   case nir_op_sge:
+   case nir_op_seq:
+   case nir_op_sne:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool
 usse2_fcsel_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
@@ -3491,7 +3822,9 @@ usse2_fcsel_instr(nir_builder *b, nir_alu_instr *alu, void *data)
       same &= alu->src[0].swizzle[k] == alu->src[0].swizzle[0];
    nir_def *c0 = same ? nir_channel(b, alu->src[0].src.ssa, alu->src[0].swizzle[0])
                       : nir_ssa_for_alu_src(b, alu, 0);
-   nir_def *c = nir_sne(b, c0, nir_imm_float(b, USSE2_BOOL_FALSE_F));
+   nir_def *c = usse2_bool_exact(alu->src[0].src.ssa)
+                   ? c0
+                   : nir_sne(b, c0, nir_imm_float(b, USSE2_BOOL_FALSE_F));
    nir_def *x = nir_ssa_for_alu_src(b, alu, 1);
    nir_def *y = nir_ssa_for_alu_src(b, alu, 2);
    nir_def *rest = nir_fmul(b, nir_fsub(b, nir_imm_float(b, USSE2_BOOL_TRUE_F), c), y);
@@ -3596,7 +3929,8 @@ sgx_lower(struct sgx_ctx *c)
        (c->opts->fs_mediump || !sgx_debug(c, SGX_DBG_NO_MEDIUMP)))
       NIR_PASS(_, s, lower_mediump, c->opts->fs_mediump);
    nir_variable *w = add_noperspective_w(s);
-   assign_io(c);
+   if (s->info.stage == MESA_SHADER_VERTEX)
+      assign_io(c);
    NIR_PASS(_, s, nir_lower_io_vars_to_temporaries,
             nir_shader_get_entrypoint(s), nir_var_shader_out);
    NIR_PASS(_, s, nir_lower_global_vars_to_local);
@@ -3652,6 +3986,8 @@ sgx_lower(struct sgx_ctx *c)
       NIR_PASS(_, s, nir_shader_intrinsics_pass, front_true_instr,
                nir_metadata_control_flow, NULL);
 
+   if (s->info.stage != MESA_SHADER_VERTEX)
+      assign_io(c);
    NIR_PASS(_, s, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             type_size_vec4, 0);
    if (c->opts->usse2 && c->opts->dep_tex_words && !c->opts->dep_wrap_off &&
@@ -3676,8 +4012,8 @@ sgx_lower(struct sgx_ctx *c)
       NIR_PASS(_, s, uniform_formats, c);
    }
    NIR_PASS(_, s, nir_opt_dce);
-   NIR_PASS(_, s, lower_sincos, c->opts->sgx530 || c->opts->usse2);
    optimize(s);
+   NIR_PASS(_, s, lower_sincos, c->opts->sgx530 || c->opts->usse2);
    if (c->opts->native_integers) {
       /* no integer divide: a reciprocal and a fix-up */
       bool idiv = false;
@@ -3757,6 +4093,11 @@ sgx_lower(struct sgx_ctx *c)
                nir_metadata_control_flow, NULL);
 
    if (c->opts->usse2) {
+      NIR_PASS(_, s, nir_opt_constant_folding);
+      NIR_PASS(_, s, nir_opt_cse);
+      NIR_PASS(_, s, nir_opt_dce);
+   }
+   if (c->opts->usse2) {
       bool rm = false;
       NIR_PASS(rm, s, nir_shader_alu_pass, remat_uses_pass,
                nir_metadata_control_flow, NULL);
@@ -3764,8 +4105,10 @@ sgx_lower(struct sgx_ctx *c)
          NIR_PASS(_, s, nir_opt_dce);
    }
    NIR_PASS(_, s, nir_convert_from_ssa, true, false);
-   /* 16-bit vectors stay vecN: the backend packs F16 halves itself */
-   NIR_PASS(_, s, nir_lower_vec_to_regs, vec_to_regs_32, NULL);
+   /* 16-bit vectors stay vecN: the backend packs F16 halves itself; the
+    * USSE2 backend takes vecN too */
+   if (!c->opts->usse2)
+      NIR_PASS(_, s, nir_lower_vec_to_regs, vec_to_regs_32, NULL);
    NIR_PASS(_, s, nir_opt_dce);
    NIR_PASS(_, s, nir_legacy_trivialize, true);
    nir_index_ssa_defs(nir_shader_get_entrypoint(s));

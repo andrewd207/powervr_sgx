@@ -128,15 +128,16 @@ TEST_F(sgx2_operator_test, int_of_float_is_floor_of_magnitude_times_sign)
       "or r0, pa2, #0 [skipinv]\n"
       "limm r2, #2147483647 [skipinv]\n"
       "and r4, r0, r2 [skipinv]\n"
-      "ffrc r2, r4, r4 [h2=0 h9_11=7]\n"
-      "fsub r6, r4, r2\n"
-      "limm r2, #1602224128 [skipinv]\n"
-      "fmul r4, r0, r2\n"
+      "ffrc r0, r4, r4 [h2=0 h9_11=7]\n"
+      "fsub r2, r4, r0\n"
+      "or r0, pa2, #0 [skipinv]\n"
+      "limm r4, #1602224128 [skipinv]\n"
+      "fmul r6, r0, r4\n"
       "limm r0, #3212836864 [skipinv]\n"
-      "fmax r2, r4, r0\n"
+      "fmax r4, r6, r0\n"
       "limm r0, #1065353216 [skipinv]\n"
-      "fmin r4, r2, r0\n"
-      "fmul r0, r6, r4\n";
+      "fmin r6, r4, r0\n"
+      "fmul r0, r2, r6\n";
    EXPECT_EQ(text().substr(0, expected.size()), expected);
 }
 
@@ -228,7 +229,7 @@ TEST_F(sgx2_operator_test, select_is_c_times_a_plus_one_minus_c_times_b)
    std::string t = text();
    EXPECT_EQ(t.find("sel "), std::string::npos) << t;
    EXPECT_NE(t.find("testmask.fsub.lt"), std::string::npos) << t;
-   EXPECT_NE(t.find("testmask.fsub.ne"), std::string::npos) << t;
+   EXPECT_EQ(t.find("testmask.fsub.ne"), std::string::npos) << t;
    EXPECT_NE(t.find("fma "), std::string::npos) << t;
 }
 

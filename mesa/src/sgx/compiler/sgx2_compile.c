@@ -243,8 +243,9 @@ struct s2_ins {
 
 struct s2_vreg {
    unsigned size; /* registers */
-   int phys;      /* first register (even), -1 unplaced */
-   int first, last;
+   int *pairs;    /* the pair holding each two registers, -1 unplaced */
+   int *pfirst, *plast; /* live range of each pair, -1 unused */
+   bool contig;   /* its pairs must be in a row (a four-register run) */
    unsigned min_reg; /* not placed below this register (the dependent read's state probe) */
 };
 
@@ -339,6 +340,7 @@ struct s2_ctx {
    struct s2_val *vals;
    struct util_dynarray vregs; /* struct s2_vreg */
    struct list_head ins;
+   nir_block *cur_block; /* the block being emitted, for deferred if tests */
    unsigned n_labels;
    unsigned loop_depth;
    struct s2_loop loop_stack[S2_LOOP_DEPTH_MAX];
@@ -395,6 +397,9 @@ struct s2_ctx {
    unsigned dep_pa_next; /* the first pa register past the dependent reads' coordinates, texels and lod values */
    unsigned dep_sa_base, n_dep_sa; /* the sa words a dependent read's state is (dep_state_sa) */
    uint32_t dep_sa[SGX_DEP_SA_MAX];
+   /* pair scheduling: one key per vreg pair, its first in vreg_key_base */
+   unsigned *vreg_key_base;
+   unsigned n_keys;
 };
 
 /* ------------------------------------------------------------------------
@@ -421,7 +426,18 @@ s2_vreg(struct s2_ctx *s, unsigned v)
 static unsigned
 s2_new_vreg(struct s2_ctx *s, unsigned size)
 {
-   struct s2_vreg v = {.size = size, .phys = -1, .first = -1, .last = -1};
+   unsigned np = MAX2(DIV_ROUND_UP(size, S2_LANES), 1);
+   struct s2_vreg v = {.size = size, .pairs = NULL, .pfirst = NULL,
+                       .plast = NULL};
+
+   v.pairs = ralloc_array(s->c, int, np);
+   v.pfirst = ralloc_array(s->c, int, np);
+   v.plast = ralloc_array(s->c, int, np);
+   for (unsigned j = 0; j < np; j++) {
+      v.pairs[j] = -1;
+      v.pfirst[j] = -1;
+      v.plast[j] = -1;
+   }
    util_dynarray_append_typed(&s->vregs, struct s2_vreg, v);
    return util_dynarray_num_elements(&s->vregs, struct s2_vreg) - 1;
 }
@@ -1231,16 +1247,19 @@ s2_dot(struct s2_ctx *s, unsigned n, const struct s2_dst *d, nir_alu_instr *alu)
    uint8_t sel[S2_VEC4];
    if (run) {
       pa = s2_pair_base(a[0]);
-      if (pa.file == S2_V)
+      if (pa.file == S2_V) {
          pa.comp = e;
-      else
+         s2_vreg(s, pa.n)->contig = true;
+      } else {
          pa.n = e;
+      }
       neg ^= a[0].neg;
       a_abs = a[0].abs;
       for (unsigned k = 0; k < n; k++)
          sel[k] = s2_pos(&a[k]) - e;
    } else {
       unsigned t = s2_new_vreg(s, S2_VEC4);
+      s2_vreg(s, t)->contig = true;
       for (unsigned k = 0; k < n; k++) {
          s2_copy(s, s2_vref(t, k), a[k]);
          sel[k] = k;
@@ -1370,16 +1389,76 @@ s2_cmp_cond(nir_op op, enum sgx2_isa_test_cond *cond)
    }
 }
 
-/* a comparison whose every use is an if's condition: the if tests it into
- * p0 itself, and the value is never made */
+/* a deferred comparison reads a load_reg source at the if's position: reject
+ * it when the if is not at the end of the comparison's block, or a store to
+ * the register lies between the comparison and that end (a loop counter's
+ * i++ before its test). */
 static bool
-s2_cmp_only_for_ifs(nir_alu_instr *alu)
+s2_cmp_reg_safe_to_defer(struct s2_ctx *s, nir_alu_instr *alu,
+                         const nir_reg_src *reg, bool at_alu)
+{
+   nir_block *blk = s->cur_block;
+
+   if (!blk)
+      return false;
+   if (!at_alu) {
+      bool found = false;
+
+      nir_foreach_instr (in, blk)
+         if (in == &alu->instr) {
+            found = true;
+            break;
+         }
+      if (!found)
+         return false;
+   }
+   nir_foreach_use_including_if (u, &alu->def) {
+      if (!nir_src_is_if(u))
+         return false;
+      nir_cf_node *prev = nir_cf_node_prev(&nir_src_use_if(u)->cf_node);
+
+      if (!prev || prev->type != nir_cf_node_block ||
+          nir_cf_node_as_block(prev) != blk)
+         return false;
+   }
+   for (nir_instr *in = nir_instr_next(&alu->instr); in;
+        in = nir_instr_next(in)) {
+      if (in->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *st = nir_instr_as_intrinsic(in);
+
+         if (nir_is_store_reg(st) && st->src[1].ssa == reg->handle)
+            return false;
+      } else if (in->type == nir_instr_type_alu) {
+         nir_legacy_alu_dest ld =
+            nir_legacy_chase_alu_dest(&nir_instr_as_alu(in)->def);
+
+         if (!ld.dest.is_ssa && ld.dest.reg.handle == reg->handle)
+            return false;
+      }
+   }
+   return true;
+}
+
+/* a comparison whose every use is an if's condition: the if tests it into
+ * p0 itself, and the value is never made. A register variable's load_reg is
+ * read when the if is emitted, so it is deferred only while no store can
+ * intervene between the comparison and the if (a loop counter's i++ before
+ * its test). */
+static bool
+s2_cmp_only_for_ifs(struct s2_ctx *s, nir_alu_instr *alu, bool at_alu)
 {
    enum sgx2_isa_test_cond cond;
    if (!s2_cmp_cond(alu->op, &cond) || alu->def.num_components != 1)
       return false;
    if (nir_legacy_chase_alu_dest(&alu->def).dest.is_ssa == false)
       return false;
+   for (unsigned k = 0; k < 2; k++) {
+      nir_legacy_alu_src cs = nir_legacy_chase_alu_src(&alu->src[k], true);
+
+      if (!cs.src.is_ssa &&
+          !s2_cmp_reg_safe_to_defer(s, alu, &cs.src.reg, at_alu))
+         return false;
+   }
    nir_foreach_use_including_if (u, &alu->def)
       if (!nir_src_is_if(u))
          return false;
@@ -1450,6 +1529,38 @@ s2_alias_pa(struct s2_ctx *s, nir_alu_instr *alu)
    return true;
 }
 
+/*
+ * A move or vector construction of constants: the value is the constants
+ * themselves, no register (a broadcast scalar in a vector op otherwise
+ * takes a whole vector vreg with one limm per component).
+ */
+static bool
+s2_fold_const_vec(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   bool vec = alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
+              alu->op == nir_op_vec4;
+   if (alu->op != nir_op_mov && !vec)
+      return false;
+   nir_legacy_alu_dest ld = nir_legacy_chase_alu_dest(&alu->def);
+   if (!ld.dest.is_ssa || ld.fsat || alu->def.num_components > S2_VEC4)
+      return false;
+   for (unsigned k = 0; k < (vec ? alu->def.num_components : 1); k++)
+      if (!nir_src_is_const(alu->src[k].src))
+         return false;
+   uint32_t k[S2_VEC4] = {0};
+   for (unsigned ch = 0; ch < alu->def.num_components; ch++) {
+      struct s2_ref r = vec ? s2_alu_src(s, alu, ch, 0)
+                            : s2_alu_src(s, alu, 0, ch);
+      if (r.file != S2_K)
+         return false;
+      k[ch] = r.n;
+   }
+   struct s2_val *v = &s->vals[alu->def.index];
+   v->kind = S2_VAL_K;
+   memcpy(v->k, k, sizeof(k));
+   return true;
+}
+
 static void
 s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
 {
@@ -1462,10 +1573,12 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
                alu->def.bit_size, nir_op_infos[alu->op].name);
       return;
    }
-   if (s2_cmp_only_for_ifs(alu))
+   if (s2_cmp_only_for_ifs(s, alu, true))
       return;
 
    if (s2_alias_pa(s, alu))
+      return;
+   if (s2_fold_const_vec(s, alu))
       return;
 
    struct s2_dst d;
@@ -1900,7 +2013,7 @@ s2_emit_if(struct s2_ctx *s, nir_if *nif)
    nir_alu_instr *cmp = ls.is_ssa ? nir_def_as_alu_or_null(ls.ssa) : NULL;
    enum sgx2_isa_test_cond cond;
 
-   if (cmp && s2_cmp_only_for_ifs(cmp)) {
+   if (cmp && s2_cmp_only_for_ifs(s, cmp, false)) {
       s2_cmp_cond(cmp->op, &cond);
       s2_test_p0(s, cond, s2_alu_src(s, cmp, 0, 0), s2_alu_src(s, cmp, 1, 0));
    } else {
@@ -2042,6 +2155,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    } else {
       t = s2_new_vreg(s, S2_DEP_TEX_STATE_REGS);
       s2_vreg(s, t)->min_reg = c->opts->dep_state_reg;
+      s2_vreg(s, t)->contig = true;
       state = s2_vref(t, 0);
    }
    for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !c->opts->dep_state_sa; k++) {
@@ -2261,6 +2375,7 @@ s2_emit_loop(struct s2_ctx *s, nir_loop *loop)
 static void
 s2_emit_block(struct s2_ctx *s, nir_block *b)
 {
+   s->cur_block = b;
    nir_foreach_instr (instr, b) {
       if (s->c->failed)
          return;
@@ -2439,6 +2554,856 @@ s2_emit_colour(struct s2_ctx *s)
 }
 
 /* ------------------------------------------------------------------------
+ * pair scheduling */
+
+/*
+ * The selection emits a vector instruction as one word per register pair,
+ * pair 0 then pair 1. Keeping the pair groups adjacent keeps both halves of
+ * a chain live at once. Between the words that have implicit effects (labels,
+ * branches, tests, samples, the colour output, internal registers, anything
+ * flagged nosched) the scheduler reorders the pure register-to-register
+ * words of a straight-line run: dependencies are tracked per (vreg, pair),
+ * and a ready word is chosen by how many live pairs it adds or frees, then
+ * by whether it continues the chain just scheduled (so one pair finishes its
+ * chain before the other pair starts). Testmask is a plain value producer and
+ * may move too. Several variants are measured with the allocator's own pass
+ * and the fewest temporaries wins; a program still past its register budget
+ * is improved by a bounded relocation search.
+ */
+#define S2_SCHED_KEY_MAX 5u /* three source operands, a dot's run, and a write */
+#define S2_SCHED_VISIT_SHIFT 1u /* visit word = (stamp << shift) | result */
+#define S2_SCHED_SEARCH_DIRS 2u /* later and earlier relocation */
+#define S2_SCHED_PAIR_OFF_SELF 0u /* the operand's own pair */
+#define S2_SCHED_PAIR_OFF_NEXT 1u /* the next pair of a dot's four-register run */
+#define S2_SCHED_MODE_PRESSURE 1u
+#define S2_SCHED_MODE_DEPTH 2u
+/* placement search limits when a program is still past its register budget */
+#define S2_SCHED_SEARCH_MOVES_MAX 64u
+#define S2_SCHED_SEARCH_EVALS_MAX 20000u
+#define S2_SCHED_SEARCH_BLOCK_MAX 4u /* words moved together (a def and its uses) */
+#define S2_NO_PLACEMENT UINT_MAX
+
+struct s2_sched_edge {
+   unsigned to;
+   int next;
+};
+
+struct s2_sched_node {
+   struct s2_ins *ins;
+   unsigned orig;
+   unsigned nread;
+   uint32_t read[S2_SCHED_KEY_MAX];
+   uint32_t write;
+   bool has_write;
+   bool leaf; /* reads no temporary: a constant, an input copy, or a conversion */
+   bool barrier; /* an implicit effect or a control-flow marker */
+   bool hot;  /* continues the chain just scheduled */
+   unsigned depth;
+   unsigned kills;
+   unsigned indeg;
+   bool done;
+};
+
+struct s2_unit {
+   struct s2_vreg *v;
+   unsigned j;   /* first pair of the vreg the unit places */
+   unsigned np;  /* pairs it places (1 unless the vreg must be contiguous) */
+   int first, last;
+   unsigned minp;
+};
+
+static int
+s2_cmp_unit_first(const void *a, const void *b)
+{
+   const struct s2_unit *x = a, *y = b;
+   return x->first - y->first;
+}
+
+/* a word with an implicit effect, or a control-flow marker: a barrier */
+static bool
+s2_sched_barrier(const struct s2_ins *i, bool sched_testmask)
+{
+   /* testmask is a plain value producer: its nosched bit is for the
+    * hardware scheduler, not a software ordering constraint */
+   if (i->kind != S2_INS_ALU ||
+       (i->in.nosched &&
+        !(sched_testmask && i->in.opc == SGX2_ISA_OPC_TESTMASK)))
+      return true;
+   if (i->dst.file == S2_NONE || i->dst.file == S2_O || i->dst.file == S2_PA ||
+       i->dst.file == S2_I)
+      return true;
+   if (i->in.opc == SGX2_ISA_OPC_TEST || i->in.opc == SGX2_ISA_OPC_SMP ||
+       i->in.opc == SGX2_ISA_OPC_WDF || i->in.opc == SGX2_ISA_OPC_NOP)
+      return true;
+   for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
+      if (i->src[k].file == S2_I || i->src[k].file == S2_O)
+         return true;
+   return false;
+}
+
+/* one key per vreg pair: the first key of each vreg, then its pairs in order */
+static void
+s2_sched_key_layout(struct s2_ctx *s)
+{
+   unsigned nv = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
+   unsigned total = 0;
+
+   s->vreg_key_base = ralloc_array(s->c, unsigned, MAX2(nv, 1));
+   for (unsigned v = 0; v < nv; v++) {
+      s->vreg_key_base[v] = total;
+      total += DIV_ROUND_UP(s2_vreg(s, v)->size, S2_LANES);
+   }
+   s->n_keys = MAX2(total, 1);
+}
+
+static uint32_t
+s2_sched_key(struct s2_ctx *s, const struct s2_ref *r, unsigned pair_off)
+{
+   struct s2_vreg *v = s2_vreg(s, r->n);
+   unsigned np = DIV_ROUND_UP(v->size, S2_LANES);
+   unsigned pair = r->comp / S2_LANES;
+
+   if (pair >= np)
+      pair = np - 1;
+   pair = MIN2(pair + pair_off, np - 1);
+   return s->vreg_key_base[r->n] + pair;
+}
+
+static void
+s2_sched_add_key(uint32_t *keys, unsigned *n, uint32_t key)
+{
+   for (unsigned k = 0; k < *n; k++)
+      if (keys[k] == key)
+         return;
+   if (*n < S2_SCHED_KEY_MAX)
+      keys[(*n)++] = key;
+}
+
+/* the read keys and the write key of a scheduled word */
+static void
+s2_sched_keys(struct s2_ctx *s, struct s2_sched_node *n)
+{
+   struct s2_ins *i = n->ins;
+
+   for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++) {
+      if (i->src[k].file != S2_V)
+         continue;
+      s2_sched_add_key(n->read, &n->nread,
+                       s2_sched_key(s, &i->src[k], S2_SCHED_PAIR_OFF_SELF));
+      /* a dot's A operand is a four-register run from one even register */
+      if (i->in.opc == SGX2_ISA_OPC_FDP && k == 0)
+         s2_sched_add_key(n->read, &n->nread,
+                          s2_sched_key(s, &i->src[k], S2_SCHED_PAIR_OFF_NEXT));
+   }
+   n->has_write = i->dst.file == S2_V;
+   if (n->has_write)
+      n->write = s2_sched_key(s, &i->dst, S2_SCHED_PAIR_OFF_SELF);
+}
+
+struct s2_sched_reader {
+   unsigned node;
+   int next;
+};
+
+static void
+s2_sched_add_edge(struct util_dynarray *edges, int *head, unsigned from, unsigned to)
+{
+   struct s2_sched_edge e = {
+      .to = to,
+      .next = head[from],
+   };
+
+   head[from] = util_dynarray_num_elements(edges, struct s2_sched_edge);
+   util_dynarray_append_typed(edges, struct s2_sched_edge, e);
+}
+
+/* the distinct temporary pairs a word touches (reads or writes) */
+static unsigned
+s2_sched_touched(const struct s2_sched_node *n, uint32_t *keys)
+{
+   unsigned nt = 0;
+
+   for (unsigned j = 0; j < n->nread; j++)
+      s2_sched_add_key(keys, &nt, n->read[j]);
+   if (n->has_write)
+      s2_sched_add_key(keys, &nt, n->write);
+   return nt;
+}
+
+/*
+ * How many live pairs issuing node n adds (negative: frees pairs). A pair
+ * occupies a register from its first touch to its last touch, as in
+ * s2_allocate, so a value is live at entry if it was touched before the
+ * region and stays live past it if it is touched after.
+ */
+static int
+s2_sched_delta(const struct s2_sched_node *n, const int *remaining,
+               const bool *live_out, const bool *key_live)
+{
+   int d = 0;
+   uint32_t keys[S2_SCHED_KEY_MAX];
+   unsigned nt = s2_sched_touched(n, keys);
+
+   for (unsigned j = 0; j < nt; j++) {
+      uint32_t key = keys[j];
+      bool was = key_live[key];
+      bool will = remaining[key] > 1 || live_out[key];
+      d += (will ? 1 : 0) - (was ? 1 : 0);
+   }
+   return d;
+}
+
+/*
+ * A word is eager when it continues the chain just scheduled. A leaf (which
+ * has no temporary predecessors) is eager only when a consumer it feeds has
+ * all its non-leaf predecessors scheduled: a leaf is pulled in just before
+ * the consumer that needs it, not hoisted for a chain step still far away.
+ */
+static bool
+s2_sched_eager(const struct s2_sched_node *nodes, const int *head,
+               struct util_dynarray *edges, const int *rem_nonleaf,
+               unsigned *visit, unsigned stamp, unsigned k)
+{
+   if (!nodes[k].leaf)
+      return nodes[k].hot;
+   if ((visit[k] >> S2_SCHED_VISIT_SHIFT) == stamp)
+      return visit[k] & 1;
+   visit[k] = stamp << S2_SCHED_VISIT_SHIFT;
+   bool res = false;
+   for (int e = head[k]; e >= 0 && !res;
+        e = util_dynarray_element(edges, struct s2_sched_edge, e)->next) {
+      unsigned to = util_dynarray_element(edges, struct s2_sched_edge, e)->to;
+      if (nodes[to].done)
+         continue;
+      if (!nodes[to].leaf) {
+         res = rem_nonleaf[to] == 0;
+      } else {
+         res = s2_sched_eager(nodes, head, edges, rem_nonleaf, visit, stamp, to);
+      }
+   }
+   visit[k] = (stamp << S2_SCHED_VISIT_SHIFT) | (res ? 1u : 0u);
+   return res;
+}
+
+static bool
+s2_sched_better(const struct s2_sched_node *nodes, const int *head,
+                struct util_dynarray *edges, const int *rem_nonleaf,
+                unsigned *visit, unsigned stamp,
+                const int *remaining, const bool *live_out, const bool *key_live,
+                unsigned k, unsigned best, unsigned mode)
+{
+   int dk = s2_sched_delta(&nodes[k], remaining, live_out, key_live);
+   int db = s2_sched_delta(&nodes[best], remaining, live_out, key_live);
+   bool ek = s2_sched_eager(nodes, head, edges, rem_nonleaf, visit, stamp, k);
+   bool eb = s2_sched_eager(nodes, head, edges, rem_nonleaf, visit, stamp, best);
+
+   if (mode == S2_SCHED_MODE_DEPTH) {
+      if (ek != eb)
+         return ek;
+      if (dk != db)
+         return dk < db;
+   } else {
+      if (dk != db)
+         return dk < db;
+      if (ek != eb)
+         return ek;
+   }
+   if (nodes[k].depth != nodes[best].depth)
+      return nodes[k].depth > nodes[best].depth;
+   if (nodes[k].kills != nodes[best].kills)
+      return nodes[k].kills > nodes[best].kills;
+   return nodes[k].orig < nodes[best].orig;
+}
+
+/*
+ * Order one straight-line run of words (arr[first .. first + count)). Every
+ * conflict on a (vreg, pair) keeps its original order; independent words may
+ * move. Each word is scored by how many live pairs it adds (a pair is live
+ * from its first touch to its last); ties go to the chain just scheduled
+ * (hot), so one register pair finishes its chain before the other pair
+ * starts, and a leaf word (a constant or input copy with no temporary
+ * source) is pulled along with the consumer it feeds. arr is rewritten in
+ * place.
+ */
+static void
+s2_schedule_region(struct s2_ctx *s, struct s2_ins **arr, unsigned n_total,
+                   unsigned first, unsigned count, unsigned mode)
+{
+   if (count < 2)
+      return;
+
+   struct s2_sched_node *nodes = ralloc_array(s->c, struct s2_sched_node, count);
+   memset(nodes, 0, sizeof(*nodes) * count);
+   for (unsigned k = 0; k < count; k++) {
+      nodes[k].ins = arr[first + k];
+      nodes[k].orig = k;
+      s2_sched_keys(s, &nodes[k]);
+      nodes[k].leaf = nodes[k].nread == 0;
+   }
+
+   unsigned nk = s->n_keys;
+   int *last_write = ralloc_array(s->c, int, nk);
+   int *read_head = ralloc_array(s->c, int, nk);
+   int *rem_read = ralloc_array(s->c, int, nk);
+   int *remaining = ralloc_array(s->c, int, nk);
+   bool *live_out = ralloc_array(s->c, bool, nk);
+   bool *key_live = ralloc_array(s->c, bool, nk);
+   for (unsigned k = 0; k < nk; k++) {
+      last_write[k] = -1;
+      read_head[k] = -1;
+      rem_read[k] = 0;
+      remaining[k] = 0;
+      live_out[k] = false;
+      key_live[k] = false;
+   }
+   for (unsigned k = 0; k < count; k++) {
+      uint32_t keys[S2_SCHED_KEY_MAX];
+      unsigned nt = s2_sched_touched(&nodes[k], keys);
+
+      for (unsigned j = 0; j < nt; j++)
+         remaining[keys[j]]++;
+      for (unsigned j = 0; j < nodes[k].nread; j++)
+         rem_read[nodes[k].read[j]]++;
+   }
+   for (unsigned k = 0; k < count; k++) {
+      for (unsigned j = 0; j < nodes[k].nread; j++)
+         if (rem_read[nodes[k].read[j]] == 1)
+            nodes[k].kills++;
+   }
+
+   /* pairs touched before the region are live at entry */
+   for (unsigned pos = 0; pos < first; pos++) {
+      struct s2_sched_node tmp = {0};
+      tmp.ins = arr[pos];
+      s2_sched_keys(s, &tmp);
+      for (unsigned j = 0; j < tmp.nread; j++)
+         key_live[tmp.read[j]] = true;
+      if (tmp.has_write)
+         key_live[tmp.write] = true;
+   }
+   /* pairs touched after the region stay live past it */
+   for (unsigned pos = first + count; pos < n_total; pos++) {
+      struct s2_sched_node tmp = {0};
+      tmp.ins = arr[pos];
+      s2_sched_keys(s, &tmp);
+      for (unsigned j = 0; j < tmp.nread; j++)
+         live_out[tmp.read[j]] = true;
+      if (tmp.has_write)
+         live_out[tmp.write] = true;
+   }
+   struct s2_sched_reader *readers =
+      ralloc_array(s->c, struct s2_sched_reader, MAX2(count * S2_SCHED_KEY_MAX, 1));
+   unsigned n_readers = 0;
+   int *head = ralloc_array(s->c, int, count);
+   for (unsigned k = 0; k < count; k++)
+      head[k] = -1;
+   struct util_dynarray edges;
+   util_dynarray_init(&edges, s->c);
+
+   for (unsigned k = 0; k < count; k++) {
+      for (unsigned j = 0; j < nodes[k].nread; j++) {
+         uint32_t key = nodes[k].read[j];
+
+         if (last_write[key] >= 0)
+            s2_sched_add_edge(&edges, head, (unsigned)last_write[key], k);
+         readers[n_readers] = (struct s2_sched_reader){.node = k, .next = read_head[key]};
+         read_head[key] = (int)n_readers++;
+      }
+      if (!nodes[k].has_write)
+         continue;
+      uint32_t key = nodes[k].write;
+
+      if (last_write[key] >= 0)
+         s2_sched_add_edge(&edges, head, (unsigned)last_write[key], k);
+      for (int r = read_head[key]; r >= 0; r = readers[r].next)
+         if (readers[r].node != k)
+            s2_sched_add_edge(&edges, head, readers[r].node, k);
+      read_head[key] = -1;
+      last_write[key] = (int)k;
+   }
+
+   int *rem_nonleaf = ralloc_array(s->c, int, count);
+   for (unsigned k = 0; k < count; k++)
+      rem_nonleaf[k] = 0;
+   for (unsigned k = 0; k < count; k++) {
+      int e = head[k];
+      for (; e >= 0; e = util_dynarray_element(&edges, struct s2_sched_edge, e)->next) {
+         unsigned to = util_dynarray_element(&edges, struct s2_sched_edge, e)->to;
+         nodes[to].indeg++;
+         if (!nodes[k].leaf)
+            rem_nonleaf[to]++;
+      }
+   }
+   /* a word with no predecessor starts its chain */
+   for (unsigned k = 0; k < count; k++)
+      if (nodes[k].indeg == 0)
+         nodes[k].hot = true;
+   /* chain depth: leaves do not add a step (they are pulled in by eagerness) */
+   for (unsigned k = 0; k < count; k++) {
+      if (nodes[k].leaf)
+         continue;
+      int e = head[k];
+      for (; e >= 0; e = util_dynarray_element(&edges, struct s2_sched_edge, e)->next) {
+         unsigned to = util_dynarray_element(&edges, struct s2_sched_edge, e)->to;
+         if (!nodes[to].leaf)
+            nodes[to].depth = MAX2(nodes[to].depth, nodes[k].depth + 1);
+      }
+   }
+   /* a leaf goes along with the deepest consumer waiting for it (reverse
+    * order: edges point forward, so a leaf's successor leaves are set first) */
+   for (int k = (int)count - 1; k >= 0; k--) {
+      if (!nodes[k].leaf)
+         continue;
+      int e = head[k];
+      for (; e >= 0; e = util_dynarray_element(&edges, struct s2_sched_edge, e)->next) {
+         unsigned to = util_dynarray_element(&edges, struct s2_sched_edge, e)->to;
+         nodes[k].depth = MAX2(nodes[k].depth, nodes[to].depth);
+      }
+   }
+
+   struct s2_ins **out = ralloc_array(s->c, struct s2_ins *, count);
+   unsigned *eager_visit = ralloc_array(s->c, unsigned, count);
+   memset(eager_visit, 0, sizeof(*eager_visit) * count);
+   for (unsigned step = 0; step < count; step++) {
+      int best = -1;
+      unsigned stamp = step + 1;
+
+      for (unsigned k = 0; k < count; k++) {
+         if (nodes[k].done || nodes[k].indeg)
+            continue;
+         if (best < 0 ||
+             s2_sched_better(nodes, head, &edges, rem_nonleaf, eager_visit, stamp,
+                             remaining, live_out, key_live, k, (unsigned)best, mode))
+            best = (int)k;
+      }
+      if (best < 0) {
+         /* a cycle (should not happen): keep the original order */
+         for (unsigned k = 0; k < count; k++)
+            out[k] = nodes[k].ins;
+         break;
+      }
+      nodes[best].done = true;
+      out[step] = nodes[best].ins;
+      uint32_t keys[S2_SCHED_KEY_MAX];
+      unsigned nt = s2_sched_touched(&nodes[best], keys);
+      for (unsigned j = 0; j < nt; j++) {
+         uint32_t key = keys[j];
+
+         remaining[key]--;
+         key_live[key] = remaining[key] > 0 || live_out[key];
+      }
+
+      for (int e = head[best]; e >= 0;
+           e = util_dynarray_element(&edges, struct s2_sched_edge, e)->next) {
+         unsigned to = util_dynarray_element(&edges, struct s2_sched_edge, e)->to;
+         nodes[to].indeg--;
+         nodes[to].hot = true;
+         if (!nodes[best].leaf)
+            rem_nonleaf[to]--;
+      }
+   }
+   for (unsigned k = 0; k < count; k++)
+      arr[first + k] = out[k];
+}
+
+static void
+s2_schedule_order(struct s2_ctx *s, struct s2_ins **arr, unsigned n,
+                  unsigned mode, bool sched_testmask)
+{
+   unsigned start = 0;
+
+   for (unsigned at = 0; at <= n; at++) {
+      bool barrier = at == n || s2_sched_barrier(arr[at], sched_testmask);
+
+      if (barrier && at > start) {
+         s2_schedule_region(s, arr, n, start, at - start, mode);
+         start = at + 1;
+      } else if (barrier) {
+         start = at + 1;
+      }
+   }
+}
+
+struct s2_sched_variant {
+   unsigned mode;
+   bool sched_testmask;
+};
+
+struct s2_sched_ptr {
+   struct s2_ins *ins;
+   unsigned idx;
+};
+
+static int
+s2_cmp_sched_ptr(const void *a, const void *b)
+{
+   const struct s2_sched_ptr *x = a, *y = b;
+
+   if ((uintptr_t)x->ins < (uintptr_t)y->ins)
+      return -1;
+   if ((uintptr_t)x->ins > (uintptr_t)y->ins)
+      return 1;
+   return 0;
+}
+
+static unsigned
+s2_sched_ptr_index(const struct s2_sched_ptr *map, unsigned n, const struct s2_ins *ins)
+{
+   unsigned lo = 0, hi = n;
+
+   while (lo < hi) {
+      unsigned mid = lo + (hi - lo) / 2;
+      if ((uintptr_t)map[mid].ins < (uintptr_t)ins)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   return map[lo].idx;
+}
+
+/* the evaluator: the allocator's liveness and placement over a given order */
+struct s2_eval {
+   struct s2_ctx *s;
+   struct s2_sched_node *nodes;
+   unsigned n, nv, nk, max_units;
+   int *first, *last;
+   int *label_at;
+   struct s2_unit *units;
+};
+
+static void
+s2_eval_init(struct s2_eval *e, struct s2_ctx *s, struct s2_ins **arr, unsigned n)
+{
+   e->s = s;
+   e->n = n;
+   e->nv = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
+   e->nk = s->n_keys;
+   e->nodes = ralloc_array(s->c, struct s2_sched_node, n);
+   memset(e->nodes, 0, sizeof(*e->nodes) * n);
+   for (unsigned k = 0; k < n; k++) {
+      e->nodes[k].ins = arr[k];
+      e->nodes[k].orig = k;
+      s2_sched_keys(s, &e->nodes[k]);
+      e->nodes[k].leaf = e->nodes[k].nread == 0;
+      e->nodes[k].barrier = s2_sched_barrier(arr[k], true);
+   }
+   e->first = ralloc_array(s->c, int, e->nk);
+   e->last = ralloc_array(s->c, int, e->nk);
+   e->label_at = ralloc_array(s->c, int, MAX2(s->n_labels, 1));
+   for (unsigned k = 0; k < n; k++)
+      if (arr[k]->kind == S2_INS_LABEL)
+         e->label_at[arr[k]->label] = (int)k;
+   e->max_units = 0;
+   for (unsigned v = 0; v < e->nv; v++)
+      e->max_units += DIV_ROUND_UP(s2_vreg(s, v)->size, S2_LANES);
+   e->units = ralloc_array(s->c, struct s2_unit, MAX2(e->max_units, 1));
+}
+
+/* the temporaries the allocator would need for this instruction order;
+ * *area_out (if not NULL) gets the sum of the pair live ranges */
+static unsigned
+s2_eval_top(struct s2_eval *e, const unsigned *order, unsigned *area_out)
+{
+   struct s2_ctx *s = e->s;
+   unsigned n = e->n, nk = e->nk, nv = e->nv;
+
+   for (unsigned k = 0; k < nk; k++) {
+      e->first[k] = -1;
+      e->last[k] = -1;
+   }
+   for (unsigned pos = 0; pos < n; pos++) {
+      struct s2_sched_node *nd = &e->nodes[order[pos]];
+
+      for (unsigned j = 0; j < nd->nread; j++) {
+         uint32_t key = nd->read[j];
+         if (e->first[key] < 0)
+            e->first[key] = (int)pos;
+         e->last[key] = (int)pos;
+      }
+      if (nd->has_write) {
+         uint32_t key = nd->write;
+         if (e->first[key] < 0)
+            e->first[key] = (int)pos;
+         e->last[key] = (int)pos;
+      }
+   }
+   for (bool moved = s->n_loops > 0; moved;) {
+      moved = false;
+      for (unsigned k = 0; k < s->n_loops; k++) {
+         int head = e->label_at[s->loops[k].head], exit = e->label_at[s->loops[k].exit];
+         for (unsigned key = 0; key < nk; key++)
+            if (e->first[key] >= 0 && e->first[key] < head &&
+                e->last[key] >= head && e->last[key] < exit) {
+               e->last[key] = exit;
+               moved = true;
+            }
+      }
+   }
+
+   if (area_out) {
+      unsigned area = 0;
+      for (unsigned key = 0; key < nk; key++)
+         if (e->first[key] >= 0)
+            area += (unsigned)(e->last[key] - e->first[key] + 1);
+      *area_out = area;
+   }
+
+   unsigned m = 0;
+   for (unsigned v = 0; v < nv; v++) {
+      struct s2_vreg *r = s2_vreg(s, v);
+      unsigned np = DIV_ROUND_UP(r->size, S2_LANES);
+      unsigned minp = r->min_reg / S2_LANES;
+
+      if (r->contig) {
+         int first = -1, last = -1;
+         for (unsigned j = 0; j < np; j++) {
+            uint32_t key = s->vreg_key_base[v] + j;
+            if (e->first[key] >= 0) {
+               if (first < 0 || e->first[key] < first)
+                  first = e->first[key];
+               if (last < 0 || e->last[key] > last)
+                  last = e->last[key];
+            }
+         }
+         if (first >= 0)
+            e->units[m++] = (struct s2_unit){.v = r, .j = 0, .np = np,
+                                             .first = first, .last = last,
+                                             .minp = minp};
+      } else {
+         for (unsigned j = 0; j < np; j++) {
+            uint32_t key = s->vreg_key_base[v] + j;
+            if (e->first[key] >= 0)
+               e->units[m++] = (struct s2_unit){.v = r, .j = j, .np = 1,
+                                                .first = e->first[key],
+                                                .last = e->last[key],
+                                                .minp = minp};
+         }
+      }
+   }
+   qsort(e->units, m, sizeof(*e->units), s2_cmp_unit_first);
+
+   int busy[SGX2_ISA_PSRC_NUM_MASK + 1];
+   for (unsigned p = 0; p < ARRAY_SIZE(busy); p++)
+      busy[p] = -1;
+   unsigned top = 0;
+   for (unsigned k = 0; k < m; k++) {
+      struct s2_unit *u = &e->units[k];
+      unsigned np = u->np, p;
+
+      for (p = u->minp; p + np <= ARRAY_SIZE(busy); p++) {
+         bool free = true;
+         for (unsigned j = 0; j < np; j++)
+            free &= busy[p + j] < u->first;
+         if (free)
+            break;
+      }
+      if (p + np > ARRAY_SIZE(busy))
+         return S2_NO_PLACEMENT;
+      for (unsigned j = 0; j < np; j++) {
+         busy[p + j] = u->last;
+         top = MAX2(top, (p + j + 1) * S2_LANES);
+      }
+   }
+   return top;
+}
+
+/* whether two words conflict on a temporary pair (one of them writes it) */
+static bool
+s2_sched_conflict(const struct s2_sched_node *a, const struct s2_sched_node *b)
+{
+   uint32_t ka[S2_SCHED_KEY_MAX], kb[S2_SCHED_KEY_MAX];
+   unsigned na = s2_sched_touched(a, ka), nb = s2_sched_touched(b, kb);
+
+   if (a->has_write)
+      for (unsigned j = 0; j < nb; j++)
+         if (kb[j] == a->write)
+            return true;
+   if (b->has_write)
+      for (unsigned j = 0; j < na; j++)
+         if (ka[j] == b->write)
+            return true;
+   return false;
+}
+
+static bool
+s2_sched_score_better(unsigned top, unsigned area, unsigned best_top, unsigned best_area)
+{
+   return top < best_top || (top == best_top && area < best_area);
+}
+
+/* move the len words at order[pos .. pos+len) so they start at target */
+static void
+s2_sched_move_block(unsigned *order, unsigned pos, unsigned len, unsigned target)
+{
+   unsigned block[S2_SCHED_SEARCH_BLOCK_MAX];
+
+   for (unsigned k = 0; k < len; k++)
+      block[k] = order[pos + k];
+   if (target > pos) {
+      for (unsigned j = pos; j < target; j++)
+         order[j] = order[j + len];
+   } else if (target < pos) {
+      for (unsigned j = pos; j-- > target;)
+         order[j + len] = order[j];
+   }
+   for (unsigned k = 0; k < len; k++)
+      order[target + k] = block[k];
+}
+
+static bool
+s2_sched_block_conflict(const struct s2_eval *e, const unsigned *order,
+                        unsigned pos, unsigned len, unsigned j)
+{
+   for (unsigned k = 0; k < len; k++)
+      if (s2_sched_conflict(&e->nodes[order[pos + k]], &e->nodes[order[j]]))
+         return true;
+   return false;
+}
+
+/*
+ * A bounded descent over relocations of pure words, used when the greedy
+ * orders still leave the program past its register budget. A block of one to
+ * a few words may move to the latest or earliest place that keeps every
+ * conflict's order and does not cross a barrier, so control flow and
+ * implicit effects keep their places. A move is taken when the allocator
+ * would need fewer temporaries, or the same temporaries with shorter total
+ * live ranges (which walks a plateau until a long-lived definition passes the
+ * peak).
+ */
+static void
+s2_sched_local_search(struct s2_eval *e, unsigned *order, unsigned *top_io, unsigned budget)
+{
+   unsigned n = e->n, top = *top_io, evals = 0, area = 0;
+
+   s2_eval_top(e, order, &area);
+   for (unsigned move = 0; move < S2_SCHED_SEARCH_MOVES_MAX && top > budget &&
+                            evals < S2_SCHED_SEARCH_EVALS_MAX; move++) {
+      bool improved = false;
+
+      for (unsigned len = 1; len <= S2_SCHED_SEARCH_BLOCK_MAX && !improved; len++) {
+         for (unsigned pos = 0; pos + len <= n && !improved; pos++) {
+            bool ok = true;
+            for (unsigned k = 0; k < len; k++)
+               ok &= !e->nodes[order[pos + k]].barrier;
+            if (!ok)
+               continue;
+
+            for (unsigned dir = 0; dir < S2_SCHED_SEARCH_DIRS && !improved; dir++) {
+               unsigned crossed = 0;
+
+               if (dir == 0) {
+                  for (unsigned j = pos + len; j < n; j++) {
+                     if (e->nodes[order[j]].barrier ||
+                         s2_sched_block_conflict(e, order, pos, len, j))
+                        break;
+                     crossed++;
+                  }
+               } else {
+                  for (unsigned j = pos; j-- > 0;) {
+                     if (e->nodes[order[j]].barrier ||
+                         s2_sched_block_conflict(e, order, pos, len, j))
+                        break;
+                     crossed++;
+                  }
+               }
+               if (!crossed)
+                  continue;
+               unsigned target = dir == 0 ? pos + crossed : pos - crossed;
+               s2_sched_move_block(order, pos, len, target);
+               unsigned t, a;
+               t = s2_eval_top(e, order, &a);
+               evals++;
+               if (s2_sched_score_better(t, a, top, area)) {
+                  top = t;
+                  area = a;
+                  improved = true;
+                  break;
+               }
+               s2_sched_move_block(order, target, len, pos);
+            }
+         }
+      }
+      if (!improved)
+         break;
+   }
+   *top_io = top;
+}
+/* the temporaries a program may use before its task's window is full */
+static unsigned
+s2_sched_budget(struct s2_ctx *s)
+{
+   struct sgx_ctx *c = s->c;
+
+   if (c->stage == MESA_SHADER_VERTEX)
+      return S2_VERTEX_MAX_TEMPS;
+   unsigned pa = MAX2(c->n_pa_inputs, S2_WINDOW_PA_PAIR_REGS);
+   return MIN2(S2_MAX_TEMPS, S2_WINDOW_MAX_REGS - pa);
+}
+
+/*
+ * Reorder every straight-line run of pure words. Several variants are tried
+ * (testmask as a barrier or not, pressure or chain first); the one the
+ * allocator places in the fewest temporaries is kept, so scheduling never
+ * makes a program need more registers than its original order did. A
+ * program still past its register budget is then improved by a bounded
+ * search over relocations of pure words (and small blocks of them).
+ */
+static void
+s2_schedule(struct s2_ctx *s)
+{
+   static const struct s2_sched_variant variants[] = {
+      {S2_SCHED_MODE_PRESSURE, false},
+      {S2_SCHED_MODE_PRESSURE, true},
+      {S2_SCHED_MODE_DEPTH, false},
+      {S2_SCHED_MODE_DEPTH, true},
+   };
+   unsigned n = 0;
+   list_for_each_entry (struct s2_ins, i, &s->ins, link)
+      n++;
+   if (!n)
+      return;
+   s2_sched_key_layout(s);
+   struct s2_ins **arr = ralloc_array(s->c, struct s2_ins *, n);
+   struct s2_ins **warr = ralloc_array(s->c, struct s2_ins *, n);
+   struct s2_sched_ptr *map = ralloc_array(s->c, struct s2_sched_ptr, n);
+   unsigned k = 0;
+   list_for_each_entry (struct s2_ins, i, &s->ins, link)
+      arr[k++] = i;
+   for (k = 0; k < n; k++)
+      map[k] = (struct s2_sched_ptr){.ins = arr[k], .idx = k};
+   qsort(map, n, sizeof(*map), s2_cmp_sched_ptr);
+
+   struct s2_eval e;
+   s2_eval_init(&e, s, arr, n);
+   unsigned *work = ralloc_array(s->c, unsigned, n);
+   unsigned *best = ralloc_array(s->c, unsigned, n);
+   for (k = 0; k < n; k++)
+      best[k] = k;
+   unsigned best_top = s2_eval_top(&e, best, NULL);
+
+   for (unsigned v = 0; v < ARRAY_SIZE(variants); v++) {
+      memcpy(warr, arr, sizeof(*arr) * n);
+      s2_schedule_order(s, warr, n, variants[v].mode,
+                        variants[v].sched_testmask);
+      for (k = 0; k < n; k++)
+         work[k] = s2_sched_ptr_index(map, n, warr[k]);
+      unsigned top = s2_eval_top(&e, work, NULL);
+      if (top < best_top) {
+         best_top = top;
+         memcpy(best, work, sizeof(*best) * n);
+      }
+   }
+
+   unsigned budget = s2_sched_budget(s);
+   if (best_top > budget && best_top != S2_NO_PLACEMENT)
+      s2_sched_local_search(&e, best, &best_top, budget);
+
+   list_inithead(&s->ins);
+   for (k = 0; k < n; k++)
+      list_addtail(&e.nodes[best[k]].ins->link, &s->ins);
+}
+
+/* ------------------------------------------------------------------------
  * register allocation */
 
 static void
@@ -2447,27 +3412,33 @@ s2_touch(struct s2_ctx *s, const struct s2_ref *r, unsigned ip)
    if (r->file != S2_V)
       return;
    struct s2_vreg *v = s2_vreg(s, r->n);
-   if (v->first < 0)
-      v->first = ip;
-   v->last = ip;
-}
+   unsigned np = DIV_ROUND_UP(v->size, S2_LANES);
+   unsigned pair = r->comp / S2_LANES;
 
-static int
-s2_cmp_first(const void *a, const void *b)
-{
-   const struct s2_vreg *const *x = a, *const *y = b;
-   return (*x)->first - (*y)->first;
+   if (pair >= np)
+      pair = np - 1;
+   if (v->pfirst[pair] < 0)
+      v->pfirst[pair] = ip;
+   v->plast[pair] = ip;
 }
 
 /*
- * Linear scan over register pairs: each vreg takes ceil(size / 2) pairs in
- * a row, so its components keep their lanes. A pair is free again once the
- * last instruction that touches its vreg is past (not at it: an instruction
- * never writes a pair another of its operands still holds).
+ * Liveness over the current instruction order: each vreg pair's first and
+ * last touch, with a loop-carried pair extended to its loop's exit. Every
+ * allocation or placement measurement starts from these intervals.
  */
 static void
-s2_allocate(struct s2_ctx *s)
+s2_liveness(struct s2_ctx *s)
 {
+   unsigned nv = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
+   for (unsigned v = 0; v < nv; v++) {
+      struct s2_vreg *r = s2_vreg(s, v);
+      unsigned np = DIV_ROUND_UP(r->size, S2_LANES);
+      for (unsigned j = 0; j < np; j++) {
+         r->pfirst[j] = -1;
+         r->plast[j] = -1;
+      }
+   }
    unsigned ip = 0;
    list_for_each_entry (struct s2_ins, i, &s->ins, link) {
       i->ip = ip++;
@@ -2483,28 +3454,73 @@ s2_allocate(struct s2_ctx *s)
    list_for_each_entry (struct s2_ins, i, &s->ins, link)
       if (i->kind == S2_INS_LABEL)
          label_ip[i->label] = i->ip;
-   unsigned nv = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
    for (bool moved = s->n_loops > 0; moved;) {
       moved = false;
       for (unsigned k = 0; k < s->n_loops; k++) {
          int head = label_ip[s->loops[k].head], exit = label_ip[s->loops[k].exit];
          for (unsigned v = 0; v < nv; v++) {
             struct s2_vreg *r = s2_vreg(s, v);
-            if (r->first >= 0 && r->first < head && r->last >= head && r->last < exit) {
-               r->last = exit;
-               moved = true;
-            }
+            unsigned np = DIV_ROUND_UP(r->size, S2_LANES);
+
+            for (unsigned j = 0; j < np; j++)
+               if (r->pfirst[j] >= 0 && r->pfirst[j] < head &&
+                   r->plast[j] >= head && r->plast[j] < exit) {
+                  r->plast[j] = exit;
+                  moved = true;
+               }
          }
       }
    }
+}
 
+/*
+ * Linear scan over register pairs: a vreg's pairs are placed one at a time
+ * (each with its own live range, so a vec3's second pair can go while its
+ * first is still read), except a run a four-register instruction reads as a
+ * row. A pair is free again once the last instruction that touches it is
+ * past (not at it: an instruction never writes a pair another of its
+ * operands still holds). Returns the temporaries the program needs, or
+ * S2_NO_PLACEMENT when more than the 64 pairs exist at once. With apply
+ * false it only measures, leaving vreg->pairs alone.
+ */
+
+static unsigned
+s2_place(struct s2_ctx *s, bool apply)
+{
    unsigned n = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
-   struct s2_vreg **order = ralloc_array(s->c, struct s2_vreg *, MAX2(n, 1));
-   unsigned m = 0;
+   unsigned max_units = 0;
    for (unsigned v = 0; v < n; v++)
-      if (s2_vreg(s, v)->first >= 0)
-         order[m++] = s2_vreg(s, v);
-   qsort(order, m, sizeof(*order), s2_cmp_first);
+      max_units += DIV_ROUND_UP(s2_vreg(s, v)->size, S2_LANES);
+   struct s2_unit *units = ralloc_array(s->c, struct s2_unit, MAX2(max_units, 1));
+   unsigned m = 0;
+   for (unsigned v = 0; v < n; v++) {
+      struct s2_vreg *r = s2_vreg(s, v);
+      unsigned np = DIV_ROUND_UP(r->size, S2_LANES);
+      unsigned minp = r->min_reg / S2_LANES;
+
+      if (r->contig) {
+         int first = -1, last = -1;
+         for (unsigned j = 0; j < np; j++)
+            if (r->pfirst[j] >= 0) {
+               if (first < 0 || r->pfirst[j] < first)
+                  first = r->pfirst[j];
+               if (last < 0 || r->plast[j] > last)
+                  last = r->plast[j];
+            }
+         if (first >= 0)
+            units[m++] = (struct s2_unit){.v = r, .j = 0, .np = np,
+                                          .first = first, .last = last,
+                                          .minp = minp};
+      } else {
+         for (unsigned j = 0; j < np; j++)
+            if (r->pfirst[j] >= 0)
+               units[m++] = (struct s2_unit){.v = r, .j = j, .np = 1,
+                                             .first = r->pfirst[j],
+                                             .last = r->plast[j],
+                                             .minp = minp};
+      }
+   }
+   qsort(units, m, sizeof(*units), s2_cmp_unit_first);
 
    /* the last ip of the vreg holding each pair, -1 free */
    int busy[SGX2_ISA_PSRC_NUM_MASK + 1];
@@ -2512,24 +3528,38 @@ s2_allocate(struct s2_ctx *s)
       busy[p] = -1;
    unsigned top = 0;
    for (unsigned k = 0; k < m; k++) {
-      struct s2_vreg *v = order[k];
-      unsigned np = DIV_ROUND_UP(v->size, S2_LANES);
-      unsigned p;
-      for (p = v->min_reg / S2_LANES; p + np <= ARRAY_SIZE(busy); p++) {
+      struct s2_unit *u = &units[k];
+      unsigned np = u->np, p;
+
+      for (p = u->minp; p + np <= ARRAY_SIZE(busy); p++) {
          bool free = true;
          for (unsigned j = 0; j < np; j++)
-            free &= busy[p + j] < v->first;
+            free &= busy[p + j] < u->first;
          if (free)
             break;
       }
-      if (p + np > ARRAY_SIZE(busy)) {
-         sgx_fail(s->c, "USSE2: out of register pairs");
-         return;
+      if (p + np > ARRAY_SIZE(busy))
+         return S2_NO_PLACEMENT;
+      if (apply)
+         for (unsigned j = 0; j < np; j++)
+            u->v->pairs[u->j + j] = p + j;
+      for (unsigned j = 0; j < np; j++) {
+         busy[p + j] = u->last;
+         top = MAX2(top, (p + j + 1) * S2_LANES);
       }
-      for (unsigned j = 0; j < np; j++)
-         busy[p + j] = v->last;
-      v->phys = p * S2_LANES;
-      top = MAX2(top, (p + np) * S2_LANES);
+   }
+   return top;
+}
+
+static void
+s2_allocate(struct s2_ctx *s)
+{
+   s2_liveness(s);
+
+   unsigned top = s2_place(s, true);
+   if (top == S2_NO_PLACEMENT) {
+      sgx_fail(s->c, "USSE2: out of register pairs");
+      return;
    }
    s->n_temps = top;
    if (s->c->stage == MESA_SHADER_VERTEX) {
@@ -2552,11 +3582,18 @@ static void
 s2_operand(struct s2_ctx *s, const struct s2_ref *r, struct sgx2_isa_src *o)
 {
    switch (r->file) {
-   case S2_V:
+   case S2_V: {
+      struct s2_vreg *v = s2_vreg(s, r->n);
+      unsigned np = DIV_ROUND_UP(v->size, S2_LANES);
+      unsigned pair = r->comp / S2_LANES;
+
+      if (pair >= np)
+         pair = np - 1;
       o->file = SGX2_ISA_FILE_R;
-      o->num = s2_vreg(s, r->n)->phys + r->comp;
-      s->r_used = MAX2(s->r_used, s2_vreg(s, r->n)->phys + MAX2(s2_vreg(s, r->n)->size, r->comp + 1u));
+      o->num = v->pairs[pair] * S2_LANES + r->comp % S2_LANES;
+      s->r_used = MAX2(s->r_used, o->num + 1);
       break;
+   }
    case S2_PA:
       o->file = SGX2_ISA_FILE_PA;
       o->num = r->n;
@@ -3458,6 +4495,8 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
    s2_emit_cf_list(&s, &impl->body);
    if (!c->failed)
       s2_emit_colour(&s);
+   if (!c->failed)
+      s2_schedule(&s);
    if (!c->failed)
       s2_allocate(&s);
    if (c->failed)

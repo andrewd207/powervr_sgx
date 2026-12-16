@@ -185,12 +185,21 @@ struct s2_vreg {
  * in the high; pa1 = B, A) is made F32 one channel at a time by the class-0x08 move the
  * stock compiler uses for a highp read of a texel (usse2-isa.md "F16 to F32":
  * a0040000 40810186, a pck of one lane reading one of the four halves of the texel's pair through the source
- * select: x = R, y = G, z = B, w = A, probable).
+ * select: x = the register's low half, y = its high; hardware, with h9-11 = 5).
  * Every bit of it is PROBABLE: nothing has run on the hardware. The probe is in the
  * report (an F16 pair loaded into a register, the move, o0 read back as F32).
  */
 #define S2_TEXEL_CVT_C08P_H7_8_VAL       3u /* with the move's format code */
-#define S2_TEXEL_CVT_C08_H9_11_VAL       0u /* the source format: F16 (the pack's own is 6, highp F32) */
+/* the move's source format, h9-11 (hardware: o0 sweep, 4096 of 4096 pixels): */
+#define S2_C08_SRC_FMT_VAL_U8            0u /* U8 normalised */
+#define S2_C08_SRC_FMT_VAL_S8            1u /* S8 normalised */
+#define S2_C08_SRC_FMT_VAL_U16           3u /* U16 normalised (2 unclear) */
+#define S2_C08_SRC_FMT_VAL_S16           4u /* S16 normalised */
+#define S2_C08_SRC_FMT_VAL_F16           5u /* F16: sel x the register's low half, y its high */
+#define S2_C08_SRC_FMT_VAL_F32           6u /* an F32 copy */
+#define S2_C08_SRC_FMT_VAL_C10           7u /* probably C10 */
+#define S2_TEXEL_CVT_C08_H9_11_VAL       S2_C08_SRC_FMT_VAL_F16
+#define S2_TEXEL_CHANNELS_PER_REG        2u /* an F16 register holds two channels */
 #define S2_TEXEL_CVT_C08_H16_VAL         1u /* the broadcast select flag the stock word carries */
 
 /* the textures a pixel task samples (SGX544_PDS_SAMPLES_MAX) */
@@ -240,6 +249,7 @@ struct s2_ctx {
     * channel read is converted once, to the vreg held here (-1: not yet) */
    bool texel_f16;
    int texel_conv[S2_SAMPLES_MAX][S2_VEC4];
+   int texel_hi[S2_SAMPLES_MAX]; /* the vreg holding a texel's second register (B, A), -1: not copied */
 };
 
 /* ------------------------------------------------------------------------
@@ -549,14 +559,25 @@ s2_texel_channel(struct s2_ctx *s, unsigned n, unsigned comp)
 {
    if (s->texel_conv[n][comp] < 0) {
       unsigned t = s2_new_vreg(s, S2_LANES);
-      /* the texel's two registers are the move's source pair: select k names half k of the four */
+      /* channel k reads register k / 2 of the texel, half k % 2 */
       struct s2_ref pair = s2_pa(s, SGX_TEXEL_F16_REGS * n);
+
+      /* The move's source field names a pair, and an F16 read takes the low or high half of
+       * the pair's first register only (z and w reread it): the second register (B, A) is
+       * copied to a pair-aligned temporary of its own first */
+      if (comp / S2_TEXEL_CHANNELS_PER_REG) {
+         if (s->texel_hi[n] < 0) {
+            s->texel_hi[n] = s2_new_vreg(s, S2_LANES);
+            s2_copy(s, s2_vref(s->texel_hi[n], 0), s2_pa(s, SGX_TEXEL_F16_REGS * n + 1));
+         }
+         pair = s2_vref(s->texel_hi[n], 0);
+      }
       struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_PCK);
 
       s->texel_f16 = true;
       i->in.wmask = SGX2_ISA_WMASK_LANE0_FLAG;
       for (unsigned k = 0; k < S2_VEC4; k++)
-         i->in.sel[k] = comp;
+         i->in.sel[k] = comp % S2_TEXEL_CHANNELS_PER_REG; /* x low half, y high; z and w are not used */
       i->in.unnamed[SGX2_ISA_UNNAMED_C08P_H7_8] =
          S2_TEXEL_CVT_C08P_H7_8_VAL ^ SGX2_ISA_C08P_H7_8_VAL_USUAL;
       i->in.unnamed[SGX2_ISA_UNNAMED_C08_H9_11] =
@@ -1994,6 +2015,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
    struct s2_ctx s = {.c = c};
    s.texel_colour = -1;
    memset(s.texel_conv, -1, sizeof(s.texel_conv));
+   memset(s.texel_hi, -1, sizeof(s.texel_hi));
 
    if (c->stage != MESA_SHADER_FRAGMENT && c->stage != MESA_SHADER_VERTEX) {
       sgx_fail(c, "USSE2: only vertex and pixel programs");

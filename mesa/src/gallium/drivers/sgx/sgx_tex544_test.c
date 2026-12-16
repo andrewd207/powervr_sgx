@@ -218,6 +218,28 @@ test_round_trip(void)
    }
 }
 
+/* the padding of an NPOT level holds the last column and row, so a clamped tap that reads it
+ * reads the edge */
+static void
+test_pad_edge(void)
+{
+   struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_L8_UNORM);
+   const unsigned w = 3, h = 3, pw = 4, ph = 4;
+   uint8_t lin[3 * 3], dev[4 * 4];
+
+   for (unsigned i = 0; i < sizeof(lin); i++)
+      lin[i] = (uint8_t)(i + 1);
+   memset(dev, 0, sizeof(dev));
+   sgx544_tex_encode_box(&f, w, h, dev, lin, w, 0, 0, w, h);
+   for (unsigned y = 0; y < ph; y++)
+      for (unsigned x = 0; x < pw; x++) {
+         uint8_t want = lin[(y < h ? y : h - 1) * w + (x < w ? x : w - 1)];
+
+         CHECK(dev[sgx544_tex_twiddle(x, y, pw, ph)] == want, "texel (%u,%u): %u, want %u", x, y,
+               dev[sgx544_tex_twiddle(x, y, pw, ph)], want);
+      }
+}
+
 /* RGB888 is RGBX in memory, with X written 0xff */
 static void
 test_rgbx(void)
@@ -430,6 +452,8 @@ main(void)
    test_mip_offsets();
    test_round_trip();
    test_rgbx();
+   test_pad_edge();
+   test_pad_edge();
    test_etc1();
    test_words();
    test_refused();

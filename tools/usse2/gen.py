@@ -452,10 +452,66 @@ def kmscube():
     return out
 
 
+def selects():
+    """?: as the stock compiler builds it: a testmask, a copy of the true value
+    and two class 0x07 selects (lab/sel07). One thing changes per shader: the
+    operator, the condition's lane and operand, the arms' order and kind, the
+    values' swizzles, a component-wise select, two selects, a fold, a nested
+    select. They are vertex sources: the fragment header's a, b, c are varyings
+    there, so a fragment copy would read different words."""
+    out = []
+
+    def v(nm, cond, x, y):
+        out.append(vert(nm, "gl_Position = %s ? %s : %s;" % (cond, x, y)))
+
+    for nm, cond, x, y in (
+            ("s07cond_lt", "p.x < q.x", "r", "t"),
+            ("s07cond_le", "p.x <= q.x", "r", "t"),
+            ("s07cond_gt", "p.x > q.x", "r", "t"),
+            ("s07cond_ge", "p.x >= q.x", "r", "t"),
+            ("s07cond_eq", "p.x == q.x", "r", "t"),
+            ("s07cond_ne", "p.x != q.x", "r", "t"),
+            ("s07cond_y", "p.y < q.y", "r", "t"),
+            ("s07cond_swap", "p.x > q.x", "r", "t"),
+            ("s07cond_not", "!(p.x < q.x)", "r", "t"),
+            ("s07cond_ukx", "p.x < k.x", "r", "t"),
+            ("s07cond_ukz", "p.x < k.z", "r", "t"),
+            ("s07cond_c0", "p.x < 0.0", "r", "t"),
+            ("s07cond_and", "p.x < q.x && p.y < q.y", "r", "t"),
+            ("s07cond_or", "p.x < q.x || p.y < q.y", "r", "t"),
+            ("s07cond_r", "p.x < r.x", "r", "t"),
+            ("s07alse_swap", "p.x < q.x", "t", "r"),
+            ("s07alse_swapv", "p.x >= q.x", "r", "t"),
+            ("s07alse_true", "true", "r", "t"),
+            ("s07alse_false", "false", "r", "t"),
+            ("s07alse_unifT", "p.x < q.x", "k", "t"),
+            ("s07alse_unifF", "p.x < q.x", "r", "k"),
+            ("s07alse_unifB", "p.x < q.x", "k", "ka[0]"),
+            ("s07alse_const12", "p.x < q.x", "vec4(1.0, 2.0, 3.0, 4.0)",
+             "vec4(5.0, 6.0, 7.0, 8.0)"),
+            ("s07alse_swz", "p.x < q.x", "r.zzzz", "t"),
+            ("s07alse_rev", "p.x < q.x", "r.wzyx", "t.xyzw"),
+            ("s07alse_scalar", "p.x < q.x", "vec4(r.z)", "vec4(t.w)"),
+            ("s07alse_two", "p.x < q.x", "r", "t"),
+            ("s07alse_trs", "p.x < 0.0", "vec4(r.x)", "vec4(1.0, 2.0, 3.0, 4.0)"),
+            ("s07alse_sw2", "p.x < q.x", "r.yxwz", "t.wzyx")):
+        v(nm, cond, x, y)
+    out.append(vert("s07alse_nest",
+                    "gl_Position = p.x < q.x ? (p.y < q.y ? r : t) : r;"))
+    out.append(vert("s07alse_if", "vec4 w; if (p.x < q.x) w = r; else w = t;"
+                    " gl_Position = w;"))
+    out.append(vert("s07alse_comp",
+                    "gl_Position = vec4(p.x < q.x ? r.x : t.x, p.y < q.y ? r.y : t.y,"
+                    " p.z < q.z ? r.z : t.z, p.w < q.w ? r.w : t.w);"))
+    out.append(vert("s07alse_two_o1",
+                    "gl_Position = p.x < q.x ? r : t; o1 = p.x < q.x ? p : q;"))
+    return out
+
+
 def main():
     import sys
     fams = (moves, consts, alu, fmad, fma_width, integer, flow, memory, texture, vmovs, ext,
-            varyings, kmscube)
+            varyings, kmscube, selects)
     if sys.argv[1:] == ["--rewrite-bases"]:
         fams = (rewrite_bases,)
     elif sys.argv[1:] == ["--consts"]:

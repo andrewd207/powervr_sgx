@@ -1,0 +1,2 @@
+C=0 s07cond_lt.txt 0x01
+C=1 s07cond_y.txt 0x01

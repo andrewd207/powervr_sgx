@@ -124,6 +124,7 @@ sgxws_zls_pixels(uint32_t w, uint32_t h, bool ht)
  * set `set` (the vertex program's outputs from o4 on, set by set), comps
  * F32 components into the next comps pa registers */
 #define SGXWS_544_ITERS_MAX 8u
+#define SGXWS_544_SA_MAX    16u /* sa values a pixel secondary writes (SGX544_SECONDARY_SA_MAX) */
 /* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_DOUTIS_MAX) */
 #define SGXWS_544_PIXEL_ITERS_MAX 4u
 /* the textures a pixel task samples, one DOUTI and DOUTT each (SGX544_PDS_SAMPLES_MAX) */
@@ -179,6 +180,10 @@ struct sgxws_prog {
    /* SGX544 fragment: the pa registers the program uses, when more than its iterations fill (a
     * dependent read's coordinate pairs and texels; 0: the iterations' own) */
    uint32_t pa544;
+   /* SGX544 fragment: values the draw's secondary program writes to sa registers sa544_base..
+    * (a dependent read's texture words), n_sa544 of them, 0: no secondary of its own */
+   uint32_t sa544[SGXWS_544_SA_MAX];
+   uint32_t n_sa544, sa544_base;
    /* SGX544 vertex: each set's components (o4 on, set by set), 0 past the last */
    uint8_t set_comps544[SGXWS_544_ITERS_MAX];
    /* both: */

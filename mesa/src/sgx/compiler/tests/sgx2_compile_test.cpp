@@ -1340,6 +1340,34 @@ TEST_F(sgx2_compile_test, texture_dependent_read_declared_temps_cover_every_regi
    }
 }
 
+/* the state in sa: the smp reads saK, no limm writes the words, and the compile hands the words
+ * to the driver for the draw's secondary program */
+TEST_F(sgx2_compile_test, texture_dependent_read_state_in_sa)
+{
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   extra_opts.dep_state_sa = true;
+   extra_opts.dep_state_sa_base = 2;
+   colour(tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+
+   EXPECT_NE(t.find("smp.2d pa2, pa2, sa2"), std::string::npos) << t;
+   EXPECT_EQ(t.find("#1040187392"), std::string::npos) << t; /* T3: no limm of a state word */
+   EXPECT_EQ(out.n_dep_sa, 4u);
+   EXPECT_EQ(out.dep_sa_base, 2u);
+   for (unsigned k = 0; k < SGX_DEP_TEX_WORDS; k++)
+      EXPECT_EQ(out.dep_sa[k], words[0][k]) << k;
+}
+
 /* a unit with no words (no texture bound, say) cannot be read this way */
 TEST_F(sgx2_compile_test, texture_computed_coordinate_of_a_unit_without_words_refused)
 {

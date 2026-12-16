@@ -289,6 +289,10 @@ unsigned sgx544_vertex_task(const uint64_t *body, unsigned n, unsigned n_out, ui
 /* the working frame's two-DOUTA program */
 unsigned sgx544_ta_wk_pds(uint32_t douta0, uint32_t douta1, uint32_t task_w0,
                           uint32_t out[SGX544_TA_WK_PDS_WORDS]);
+/* a draw's pixel secondary: n DOUTAs writing vals to sa<first_reg>.., then the nop task at
+ * nop_w0, HALT; the words, 0 if n is 0 or past SGX544_SECONDARY_SA_MAX */
+unsigned sgx544_pixel_secondary(const uint32_t *vals, unsigned first_reg, unsigned n,
+                                uint32_t nop_w0, uint32_t *out);
 /* DOUTU of row 0 (word 1 0), HALT */
 unsigned sgx544_ta_doutu_pds(uint32_t task_w0, uint32_t out[SGX544_TA_DOUTU_PDS_WORDS]);
 /* the vertex program fetching n streams into the task at task_w0; its data

@@ -276,6 +276,22 @@ sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, ui
       for (unsigned x = b.ux0; x < b.ux1; x++)
          put_unit(f, dst + sgx544_tex_twiddle(x, y, b.pw, b.ph) * f->unit_bytes,
                   src + y * src_stride + (size_t)x * f->unit_bytes);
+   /* The padding up to the power of two is never written by a CPU upload, and a tap past the
+    * real edge (a clamped or mirrored linear one, or a clamp past the edge) may read it:
+    * the last column and row are copied into it, which is what clamp-to-edge and the mirror's
+    * edge both want. A repeat tap wraps at the real size (round 45) and does not read it */
+   if (b.ux1 == b.ux && b.pw > b.ux)
+      for (unsigned y = b.uy0; y < b.uy1; y++)
+         for (unsigned x = b.ux; x < b.pw; x++)
+            memcpy(dst + sgx544_tex_twiddle(x, y, b.pw, b.ph) * f->unit_bytes,
+                   dst + sgx544_tex_twiddle(b.ux - 1, y, b.pw, b.ph) * f->unit_bytes,
+                   f->unit_bytes);
+   if (b.uy1 == b.uy && b.ph > b.uy)
+      for (unsigned y = b.uy; y < b.ph; y++)
+         for (unsigned x = b.ux0; x < (b.ux1 == b.ux ? b.pw : b.ux1); x++)
+            memcpy(dst + sgx544_tex_twiddle(x, y, b.pw, b.ph) * f->unit_bytes,
+                   dst + sgx544_tex_twiddle(x, b.uy - 1, b.pw, b.ph) * f->unit_bytes,
+                   f->unit_bytes);
 }
 
 void

@@ -286,6 +286,71 @@ h21 moe, h22 nosched on stores.
 - `st.a` (absolute store), `ld`/`st` sizes `b` and `w`, the range form (h6), pre/post
   increment (h8, h9) and `idf`: not in the corpus (**unknown**).
 
+### Indexed addressing (oracle, 2026-12-16)
+
+How the stock compiler does a dynamic array index, as the words say. The shaders: a
+uniform vec4, float and int array `u[4]`/`u[8]`/`u[16]` read at a uniform `int` and at
+a value derived from a varying; temporary arrays `vec4 m[4]`, `float m[4]`, `float
+m[8]`, `float m[40]`, `float m[640]` and `vec3 m[4]` read and written at a running
+index; `mat4 m[2]` indexed; `vec4 v[i]`; mediump and highp. The family is `gen.py`'s
+`indexed()` (`idx_ua`, `idx_tmp_v4`, `idx_tmp_f4`, `idx_twr`, `idx_v_ua`).
+
+- **The index register is `idx1` (`i1`).** Every index the compiler builds goes to
+  `idx1`, by `ima16`; an index held in a uniform's int also lands there (`ima16.sgn
+  idx1, r124, #2, sa10`). **probable** (one index register seen; none in `idx0`).
+- **An indexed operand is bank `011`** — the disassembler's `idx`, l7-9 — **and its
+  number bits (l0-6) hold index register × 16 + offset**: the index register in l4-5,
+  the constant offset (0-15) in l0-3. This is the SGX545's `#dst.ix`/`#src.ix`
+  (`IB << (w-2) | (K-1) << (w-3) | OFF`) carried over, **usse1-fit**; the compiler's
+  words fit it (`idx1` reads have l4-5 = 2, an offset of 4 moves l2 in the words that
+  differ only there). **probable**.
+- **What the compiler indexes.** A class-0x00 fma source that reads `sa` (a uniform
+  array element): `u[i]`, `u[16]` and float and int arrays, in the fragment and the
+  vertex stage. The src1 of a class-0x01 word that names `sa` with `nosched` (h22),
+  used for the float temporary arrays (`float m[40]`, its write). Never a
+  destination, never `pa`, and a `vec4` temporary's element is not read that way (it
+  is `ld.l.d`ed, below). **probable** (no other indexed form seen in any of the
+  shaders above).
+- **The index is an element counter shifted into the slot's units** by `ima16`'s
+  immediate, with the array's base SA added. A uniform vec4 array indexed from a
+  uniform `int` gives `ima16.sgn idx1, r124, #2, sa10`; from a varying-derived value
+  held in a float temporary array it also gives `#2` (the `a * ua[int(b.x)]` shape,
+  float `m[4]`'s index even though its elements are dwords); a temporary `vec4`
+  array's element is `ima16 dst=1, src0=124, src1=2, src2=5, ...` and its float
+  `imae.sgn pa0, r124, #16, sa9`. **probable**: the slot's own units are not run.
+- **Temporary arrays are memory, not a register window.** A `vec4 m[4]` read or
+  written at a running index has all its elements stored to the scratch with one
+  `st.l.d` of `rpt=7` (`e0004480 f0a47404`; the write-then-read shader stores two
+  arrays, in two), the running index is made an integer through a class-0x00 word
+  that reads `ffract` (`00033060 40830d8e`), and `imae` (index × 16 bytes + the
+  scratch base `sa0`, `b000480a a8820886`) and `ld.l.d`/`st.l.d` reach the element.
+  A `float m[40]` is the same with `imae`/`st.l.d` per element and no `ld` before
+  the scratch base is known. **probable**: how the class-0x00 word and `ffract` make
+  an `int` is **open**.
+- **Not settled.** (a) The unit of an indexed `sa` operand: whether `idx1` reads the
+  element in dwords (the byte-offset reading, matching the scratch `imae`) is not
+  run, so a "sa[idx1+c] reads the c-th dword of the i-th element" statement is a
+  **guess**. (b) The probes for (a) (a class 0x00 vector word with its addend
+  `sa[idx0+off]`, answered by the exponent of 2.0 read back) could not be assembled:
+  `sgx2-isa-encode.h` has no `IX` case for the float classes' src1/src2, and the
+  local `sgx2_isa_asm.c` build in use miscompiles the indexed-operand test, so the
+  assembler needs a fix in class-file code before the probes can run. (c) The
+  sweeps that would decide the fields (the bank, the index register, the offset)
+  need indexed words differing in nothing else, which the compiler's register
+  allocation has not yet allowed; tools/usse2/manifests/ holds them once written.
+
+**The minimal sequences, as proposed (not run; see (b)).**
+
+- read `sa[base + i*4 + c]` (the c-th dword of a vec4 element, `i` in a temp):
+  `ima16.sgn idx1, rI, #2, saB`, then the class-0x00 word with `sa[idx1+c]` in its
+  vector form (lane 0, the `.vy` form, so its addend slot takes it).
+- write `r[base + i*2]` and read it back: `imae.sgn paA, paI, #16, sa10`,
+  `st.l.d sa0, paA, paV [moe]`, `wdf`; `imae.sgn paB, paI', #16, sa10`,
+  `ld.l.d paR, sa0, paB [moe]`, `wdf`.
+- read `sa[base + i]` (a float): `ima16.sgn idx1, rI, #1, saB`, then
+  `sa[idx1+0]` as the vector word's lane-0 source.
+
+
 ### MOE: smlsi
 
 `smlsi` (MOE control group, h20-22 = 1, op h24-26 = 2) brackets repeated and swizzled

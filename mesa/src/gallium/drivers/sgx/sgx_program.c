@@ -4629,6 +4629,7 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       return false;
    }
    so->spec.uniform_dwords = out->uniform_dwords_read;
+   so->spec.tex_read = out->dep_tex_read;
    memset(&so->prog, 0, sizeof(so->prog));
    simple_mtx_lock(&screen->lock);
    sgxws_code_free(ctx->hw, old_code);
@@ -4663,6 +4664,8 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          so->prog.n_iter544 = out->n_iters;
          for (unsigned k = 0; k < out->n_iters; k++)
             so->prog.iter544[k] = (struct sgxws_iter544){out->iters[k].set, out->iters[k].comps};
+         /* a dependent read's pairs and texels are pa registers past the iterations' */
+         so->prog.pa544 = out->dep_tex_read ? out->n_pa : 0;
       }
    }
    if (sgx_drv_debug & SGX_DEBUG_NIR)
@@ -5057,6 +5060,8 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.uniform_immediates = true;
       opts.uniform_values = ctx->usse2_spec.values;
       opts.uniform_dwords = ctx->usse2_spec.n_values;
+      opts.dep_tex_mask = ctx->usse2_spec.tex_mask;
+      opts.dep_tex_words = (const uint32_t(*)[SGX_DEP_TEX_WORDS])ctx->usse2_spec.tex;
       opts.f16 = opts.fs_mediump = false;
       opts.f16_samples = opts.dep_f16_samples = false;
       opts.pds_samples_alone = false;
@@ -5512,12 +5517,31 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
    const uint32_t *cb = (const uint32_t *)sgx_draw_constants(ctx, stage);
    const struct pipe_constant_buffer *cbuf = &ctx->constants[stage];
    unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
-   uint32_t key[SGX_MAX_CONST_K];
+   uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * SGX_SPEC_TEX_WORDS];
    unsigned n_key = 0;
    struct sgx_usse2_spec spec = {.values = cb, .n_values = avail};
 
+   /* the texture words of the units the shader samples (a dependent read loads them as
+    * immediates); a unit with no texture the SGX544 samples has none, and a read of it fails */
+   if (stage == MESA_SHADER_FRAGMENT) {
+      uint32_t used = so->nir->info.textures_used[0];
+
+      for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
+         const char *why;
+
+         if ((used >> u & 1) && sgx544_unit_words(ctx, u, spec.tex[u], &why))
+            spec.tex_mask |= 1u << u;
+      }
+   }
    for (unsigned k = 0; k < so->spec.uniform_dwords; k++)
       key[n_key++] = k < avail ? cb[k] : 0;
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
+      if (!(so->spec.tex_read >> u & 1))
+         continue;
+      key[n_key++] = spec.tex_mask >> u & 1;
+      for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
+         key[n_key++] = spec.tex[u][w];
+   }
    if (so->spec.key && so->spec.n_key == n_key && !memcmp(so->spec.key, key, n_key * sizeof(*key)))
       return so->kind == SGX_SHADER_COMPILED;
 
@@ -5532,6 +5556,13 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
    n_key = 0;
    for (unsigned k = 0; k < so->spec.uniform_dwords; k++)
       key[n_key++] = k < avail ? cb[k] : 0;
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
+      if (!(so->spec.tex_read >> u & 1))
+         continue;
+      key[n_key++] = spec.tex_mask >> u & 1;
+      for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
+         key[n_key++] = spec.tex[u][w];
+   }
    free(so->spec.key);
    so->spec.key = malloc(MAX2(n_key, 1) * sizeof(*key));
    if (!so->spec.key)

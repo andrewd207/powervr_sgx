@@ -180,9 +180,17 @@ struct ht_stage;
 
 /* What a USSE2 program is compiled for (sgx_compile_options
  * uniform_values): set around compile_shader() by sgx_usse2_specialize() */
+/* the texture units a specialisation names words for, and the words of each (T0 to T3) */
+#define SGX_SPEC_TEX_UNITS 16u
+#define SGX_SPEC_TEX_WORDS 4u
+
 struct sgx_usse2_spec {
    const uint32_t *values; /* constant buffer 0 */
    unsigned n_values;
+   /* the texture words of each unit with a texture the SGX544 samples (bit n of tex_mask), for the
+    * program's dependent reads (sgx_compile_options.dep_tex_words) */
+   uint32_t tex_mask;
+   uint32_t tex[SGX_SPEC_TEX_UNITS][SGX_SPEC_TEX_WORDS];
 };
 
 struct sgx_pipe_shader {
@@ -277,6 +285,8 @@ struct sgx_pipe_shader {
    struct {
       uint32_t *key;
       unsigned n_key, uniform_dwords;
+      /* the units a dependent read took (their words are in the key after the dwords) */
+      uint32_t tex_read;
    } spec;
    /* vertex: the input formats it unpacks (sgx_compile_options.vtx_fmt; all
     * 0, f32 x 4, unless SGX_DEBUG=zerocopy picked a variant) */

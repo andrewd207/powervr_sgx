@@ -50,7 +50,7 @@
  *              [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|three2|lit] [draw4|draw8]
  *              [cull=back|front|none [cw]] [depth=less|lequal [dmask=0] [cdepth=<f>]]
  *   sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 [filter=nearest|linear]
- *              [wrap=repeat|mirror|clamp] [size=WxH] [mips]   [op=mul|dep|col|colm]   (the textured quad, see "tex=" below)
+ *              [wrap=repeat|mirror|clamp] [size=WxH] [mips]   [op=mul|dep|col|colm] [dep]   (the textured quad, see "tex=" below)
  *
  * Prints the pixels that differ from the clear colour, the ones of the
  * triangle's colour, and their box, then each row whose run differs from
@@ -579,7 +579,7 @@ static const char fs_tex_src[] =
 
 /* "op=mul": the texel times a constant (arithmetic on a sampled texel: its floats, and the wait
  * that marks them, are the probable bits of usse2-isa.md "A sampled texel as a float");
- * "op=dep": a computed coordinate (a dependent read: the compiler refuses it so far) */
+ * "op=dep" (or "dep"): the coordinate v * 2.0 - 0.5 (a dependent read: smp at a computed coordinate, the texture words loaded by the program). With the default uv range it covers the whole texture */
 static const char fs_tex_mul_src[] =
    "precision highp float;\n"
    "uniform sampler2D s;\n"
@@ -589,7 +589,7 @@ static const char fs_tex_dep_src[] =
    "precision highp float;\n"
    "uniform sampler2D s;\n"
    "varying vec2 v0;\n"
-   "void main() { gl_FragColor = texture2D(s, v0 * 0.5 + 0.25); }\n";
+   "void main() { gl_FragColor = texture2D(s, v0 * 2.0 - 0.5); }\n";
 /* "op=col" and "op=colm": the texel times a per-vertex colour varying (a varying iterated beside
  * the sample, sgx544-a31.md round 47): the colour is the same at all four corners, so the
  * reference is the multiply of "op=mul"; "colm" declares it mediump */
@@ -614,8 +614,8 @@ static const char fs_tex_colm_src[] =
    "void main() { gl_FragColor = texture2D(s, v0) * c; }\n";
 #define TEX_MUL_K0 0.5f
 #define TEX_MUL_K2 0.25f
-#define TEX_DEP_SCALE 0.5f
-#define TEX_DEP_BIAS  0.25f
+#define TEX_DEP_SCALE 2.0f
+#define TEX_DEP_BIAS  -0.5f
 #define TEX_TOL_OP    2u /* a multiply's rounding on top */
 enum tex_op { TEXOP_PLAIN, TEXOP_MUL, TEXOP_DEP, TEXOP_COL, TEXOP_COLM };
 
@@ -1136,7 +1136,7 @@ tex_main(int argc, char **argv)
          raw_path = argv[i] + 4;
       } else if (!strcmp(argv[i], "op=mul")) {
          op = TEXOP_MUL;
-      } else if (!strcmp(argv[i], "op=dep")) {
+      } else if (!strcmp(argv[i], "op=dep") || !strcmp(argv[i], "dep")) {
          op = TEXOP_DEP;
       } else if (!strcmp(argv[i], "op=col")) {
          op = TEXOP_COL;
@@ -1147,7 +1147,7 @@ tex_main(int argc, char **argv)
    if (!f || !w || !h || w > SIZE_PX_MAX || h > SIZE_PX_MAX ||
        (f->kind == TEXK_ETC1 && (w % 4 || h % 4 || mips))) {
       fprintf(stderr, "usage: sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 "
-                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep|col|colm] [alt] [row=N] [raw=FILE] [uv=LO,HI]\n"
+                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep|col|colm] [dep] [alt] [row=N] [raw=FILE] [uv=LO,HI]\n"
                       "  (etc1: sides a multiple of 4, no mips)\n");
       return 2;
    }

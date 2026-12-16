@@ -1097,16 +1097,91 @@ TEST_F(sgx2_compile_test, texture_cube_sample_is_colour_move)
    EXPECT_EQ(out.iters[0].comps, 3u);
 }
 
-/* a computed coordinate is a dependent read: refused, with the reason */
-TEST_F(sgx2_compile_test, texture_computed_coordinate_refused)
+/* a computed coordinate is a dependent read (usse2-isa.md "smp"): the coordinate in a pair of pa
+ * past the iterated one, the four texture words loaded into a register quad, smp.2d and the wait;
+ * the texel is the colour as it is for a unit that returns blue first */
+TEST_F(sgx2_compile_test, texture_computed_coordinate_is_a_dependent_read)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   nir_def *c = nir_fadd_imm(&b, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0), -0.5);
+   colour(tex_of(b, smp, c));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      /* the coordinate: uv * 2 - 0.5, then into the pair at pa2 (the varying holds pa0-1) */
+      "limm r0, #1073741824 [skipinv]\n"
+      "limm r1, #1073741824 [skipinv]\n"
+      "limm r2, #3204448256 [skipinv]\n"
+      "limm r3, #3204448256 [skipinv]\n"
+      "fma r4, pa0, r0, r2\n"
+      "or pa2, r4, #0 [skipinv]\n"
+      "or pa3, r5, #0 [skipinv]\n"
+      /* the unit's four texture words, then the read and its wait */
+      "limm r0, #921088 [skipinv]\n"
+      "limm r1, #3422810175 [skipinv]\n"
+      "limm r2, #1040216064 [skipinv]\n"
+      "limm r3, #1040187392 [skipinv]\n"
+      "nop [nosched]\n"
+      "smp.2d pa2, pa2, r0\n"
+      "wdf\n"
+      "or o0, pa2, #0 [skipinv]\n"));
+   EXPECT_EQ(out.dep_tex_read, 1u);
+   EXPECT_EQ(out.n_samples, 0u);
+   EXPECT_EQ(out.n_iters, 1u);
+   EXPECT_EQ(out.iters[0].sample, 0u);
+   /* the varying's two registers, then the read's pair */
+   EXPECT_EQ(out.n_pa, 4u);
+}
+
+/* with no words given the program is a trial (the driver compiles at creation, before any texture
+ * is bound), and made again for the draw's */
+TEST_F(sgx2_compile_test, texture_dependent_read_trial_has_zero_words)
 {
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
    nir_variable *smp = var(nir_var_uniform,
       glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
 
+   extra_opts.tex_bgra = 1;
+   colour(tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(out.dep_tex_read, 1u);
+}
+
+/* a unit with no words (no texture bound, say) cannot be read this way */
+TEST_F(sgx2_compile_test, texture_computed_coordinate_of_a_unit_without_words_refused)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {};
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 0;
+   extra_opts.dep_tex_words = words;
    colour(tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)));
    EXPECT_FALSE(compile());
-   EXPECT_NE(std::string(out.log).find("whole varying"), std::string::npos) << out.log;
+   EXPECT_NE(std::string(out.log).find("texture words"), std::string::npos) << out.log;
+}
+
+/* a dependent read's texel is only the whole colour: arithmetic on it needs the U8 unpack */
+TEST_F(sgx2_compile_test, texture_dependent_read_arithmetic_refused)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   colour(nir_fmul_imm(&b, tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)), 0.5));
+   EXPECT_FALSE(compile());
+   EXPECT_NE(std::string(out.log).find("unpack"), std::string::npos) << out.log;
 }
 /*
  * Arithmetic on a PDS-sampled texel: it returns F16 pairs (sgx544-a31.md round 46, pa0 = R, G,

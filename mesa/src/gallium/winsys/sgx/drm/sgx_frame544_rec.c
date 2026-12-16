@@ -63,6 +63,7 @@ struct s544_draw {
    struct sgx544_sample samples[SGX544_PDS_SAMPLES_MAX]; /* or its samples, no iterations */
    unsigned n_samples;
    unsigned sample_regs; /* the pa registers of all their texels */
+   unsigned pa_used; /* the program's pa registers when more than its iterations fill */
    unsigned n_iters;
    uint8_t set_comps[SGXWS_544_ITERS_MAX]; /* the vertex program's sets */
    unsigned n_sets;
@@ -337,6 +338,7 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
    }
    for (unsigned k = 0; k < fs->n_iter544; k++)
       r->iters[k] = (struct sgx544_iter){fs->iter544[k].set, fs->iter544[k].comps};
+   r->pa_used = fs->pa544;
    for (unsigned k = 0; k < SGXWS_544_ITERS_MAX && vs->set_comps544[k]; k++)
       r->set_comps[r->n_sets++] = vs->set_comps544[k];
    /* the vertices and 16-bit indices, in this frame's general ring */
@@ -509,6 +511,8 @@ sgxws_544_build(struct sgxws_ctx *c)
 
       for (unsigned k = 0; k < r->n_iters; k++)
          pa_regs += r->iters[k].comps;
+      if (!r->n_samples && r->pa_used > pa_regs)
+         pa_regs = r->pa_used;
       if (r->n_samples) {
          /* a sample's texel is one pa register (packed U8) */
          pa_regs = r->sample_regs;

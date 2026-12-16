@@ -125,6 +125,7 @@ static inline void pvrsgx_probe_init_late(struct pvrsgx_device *sdev) { }
 #endif
 struct seq_file;
 void pvrsgx_fw_show_map(struct seq_file *m, struct pvrsgx_device *sdev);
+int pvrsgx_fw_restart(struct pvrsgx_device *sdev);
 void pvrsgx_fw_stop(struct pvrsgx_device *sdev);
 void pvrsgx_fw_halt(struct pvrsgx_device *sdev);
 u32 pvrsgx_fw_hostctl(struct pvrsgx_device *sdev, unsigned int word);

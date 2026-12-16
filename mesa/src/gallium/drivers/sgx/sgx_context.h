@@ -39,6 +39,9 @@ struct sgx_const {
                   * 0x10 F16 half of the C10 value, 0x11 the literal `value`;
                   * slot 0xffff: in the memory block only */
    uint16_t mem; /* word of the constant memory block, 0 none */
+   /* an integer (1) or boolean (2) uniform a float-integer program reads:
+    * its word uploaded as (float)(int32_t)word, or 1.0 or 0.0 */
+   uint8_t int_word;
    uint32_t value;
 };
 
@@ -72,6 +75,10 @@ static_assert(SGX_K_TEXSIZE + 2 * SGX_K_TEXSIZE_UNITS <= SGX_K_INSTANCE,
 /* 1 / the colour buffer's width and height, floats: an R, G or B plane's
  * blend reads the alpha plane at the pixel (blend_plane, SGX_RT_ALPHA_UNIT) */
 #define SGX_K_RT_SIZE 2042
+/* the instance slots' address - 4, a raw word (the compiler's group_k:
+ * quad_vote_any, a loop whose instances leave at different trips and that
+ * has no bound) */
+#define SGX_K_GROUP 2044
 /* the sampler unit that alpha plane is read through, past the API's */
 #define SGX_RT_ALPHA_UNIT (PIPE_MAX_SAMPLERS - 1)
 /* The driver's block of constant numbers for programs compiled with the
@@ -83,6 +90,8 @@ static_assert(SGX_K_TEXSIZE + 2 * SGX_K_TEXSIZE_UNITS <= SGX_K_INSTANCE,
 #define SGX_K_SIZE_UNITS   16
 static_assert(SGX_K_INSTANCE < SGX_K_POLYOFF && SGX_K_POLYOFF < SGX_K_SIZE,
               "the offset's constant is past gl_InstanceID");
+static_assert(SGX_K_RT_SIZE + 2 <= SGX_K_GROUP && SGX_K_GROUP < SGX_K_SIZE,
+              "the instance slots' address between them");
 static_assert(SGX_K_POLYOFF < SGX_K_RT_SIZE && SGX_K_RT_SIZE + 2 <= SGX_K_SIZE,
               "the colour buffer's size overlaps the native-integer block");
 #define SGX_K_INSTANCE_INT 2096
@@ -247,6 +256,11 @@ struct sgx_pipe_shader {
    uint64_t *code1;
    unsigned n_code1;
    int discard_pa; /* discards: the depth plane's first PA register; -1 doesn't */
+   /* fragment: the inputs need more DOUTIs than SGXWS_MAX_DOUTI (no program);
+    * no_pds_samples: compiled with every sample dependent, which needs none */
+   bool douti_overflow, no_pds_samples;
+   /* fragment: the inputs take more than SGXWS_MAX_PA registers (no program) */
+   bool pa_overflow;
    /* writes gl_FragDepth: in pa<depth_pa> at the feedback nop for a depthf;
     * -1 doesn't */
    int depth_pa;
@@ -331,6 +345,9 @@ struct sgx_pipe_shader {
    uint8_t rt_int;
    /* and an unsigned float one (R11G11B10F's planes): negative stored 0 */
    bool rt_ufloat;
+   /* colour buffer 0 is native RGB565 (PBE 3): output 0's channels packed
+    * as the DDK's colour word (pack_565_outputs) */
+   bool rt_565;
    /* an 8-bit one is signed: its channels clamped to [-128, 127], else to
     * [0, 255], whatever the output's type (clamp_bytes) */
    bool rt_sint;
@@ -361,7 +378,23 @@ struct sgx_pipe_shader {
    /* units bound to an RGBA32 / RG32 texture, read a plane at a time (the
     * compiler's tex_r32x4 / tex_r32x2) */
    uint32_t r32x4, r32x2;
-   /* shadow samples: each unit's compare function (lower_shadow) */
+   /* units bound to an sRGB texture read from its decoded copy, two planes
+    * of unorm16 pairs (sgx_tex_srgb16, the compiler's tex_srgb16) */
+   uint32_t srgb16;
+   /* shadow samples: the units whose depth texture is a fixed-point format,
+    * whose reference GL clamps to [0, 1] (lower_shadow_sample).  A .pcf
+    * compare's function is the state's (T3 b29-31, sgx_tex_words), so
+    * changing it costs no variant */
+   uint32_t ref_clamp;
+   /* ... and of those, the ones whose sampler has a LINEAR filter: the TPU
+    * doesn't filter the compare's result either, so the four taps are the
+    * shader's (lower_shadow_filter) */
+   uint32_t shadow_lin;
+   /* each shadow unit's compare function, compare_func + 1, 0 the unit's
+    * state unseen: smp's 3D compare is unmeasured (TEX.md section 15), so a
+    * program with a cube map's shadow sample keeps every compare in the
+    * shader (lower_shadow_in_shader), which reads the functions from here,
+    * as the SGX530's does; 0 in every other program (tex_key_of) */
    uint8_t compare[PIPE_MAX_SAMPLERS];
    /* fragment: the units an implicit-LOD sample reads dependently
     * (dep_lod_units, the base shader's), and of those the ones bound to a
@@ -371,6 +404,11 @@ struct sgx_pipe_shader {
    /* the units whose sampler has a LOD bias, MIN_LOD or MAX_LOD: this
     * variant's samples there take an explicit LOD (lower_lod_ctl) */
    uint32_t lod_ctl;
+   /* the units a sample with a texel offset reads (offset_units, the base
+    * shader's), and of those the ones bound to a mipmapped view and
+    * sampler, whose offset is scaled by the level read (lower_offset_level),
+    * and the ones of them that blend two levels (LINEAR_MIPMAP_*) */
+   uint32_t offset_units, ofs, ofs_lin;
    /* the units whose sampler has a LINEAR magnifier and a NEAREST in-level
     * minifier with a mipmap mode: an explicit LOD at most 0.5 magnifies
     * there, as dEQP's GLES2 reference does (lower_es2_mag) */
@@ -384,8 +422,11 @@ struct sgx_pipe_shader {
     * (sgx_tex_level_select, npot_levels), and the ones of them that blend
     * two levels (LINEAR_MIPMAP_*) */
    uint32_t npot, npot_lin;
-   /* NPOT cube units, read by taps of their faces' levels (lower_npot_cube) */
+   /* NPOT cube units, read by taps of their faces' levels (sgx_lower_npot_cube) */
    uint32_t npot_cube;
+   /* of those, the depth ones: their atlas is strided at depth_pitch, so
+    * the level state's T0 carries the pitch (npot_state's strided) */
+   uint32_t cube_strided;
    /* vertex: a variant adding the polygon offset's constant term to the
     * position (lower_poly_offset) */
    bool poly_off;
@@ -491,6 +532,14 @@ struct sgx_context {
    unsigned num_rts, max_rts;
    struct sgx_resource *recording; /* the target of the frame being recorded */
    struct sgx_resource *recording_zs; /* and its depth/stencil buffer */
+   /* The volume whose layer the framebuffer renders into, and that layer:
+    * the PBE can't write a volume's interleaved slices, so the renders go to
+    * the volume's 2D stand-in (sgx_resource.vol_rt), which holds the layer
+    * from set_framebuffer_state on (sgx_resource_vol_prepare).  vol_dirty:
+    * rendered into and not yet stored back (sgx_resource_vol_store). */
+   struct pipe_resource *vol_target;
+   unsigned vol_level, vol_layer;
+   bool vol_dirty;
    /* An RG32 or RGBA32 colour buffer is rendered a pass a channel into its
     * planes (sgx_tex_plane_stride): the plane the draw or clear is on, the
     * frame's plane, and whether an earlier pass of this draw already wrote
@@ -618,6 +667,9 @@ struct sgx_context {
    uint32_t xfb_base[PIPE_MAX_SO_BUFFERS];
    struct sgxws_bo xfb_scratch;
    unsigned xfb_scratch_size;
+   /* SGX_K_GROUP's memory, SGX_GROUP_BYTES for each stage, made at the
+    * first draw that needs it */
+   struct sgxws_bo group_slots;
    /* a capture with flat_draw's inputs, drawn twice (sgx_draw_vbo_impl):
     * the capture with nothing drawn, then the draw with its stores in
     * xfb_scratch */

@@ -22,6 +22,7 @@ PDS programs and host-kick table at — the open equivalent of the DDK build's
 fixed constants (docs/SRVINIT.md, "What still comes from Imagination").
 """
 import json
+import re
 import os
 import struct
 import sys
@@ -73,6 +74,7 @@ def resolve():
         except (usse2.Gap, ValueError) as e:
             sys.exit(f"build.py: {ukernel.CORE_NAME}: {e}")
         GUESSES.update(used)
+    resolve.waits = a.waits       # the bounded waits' ids (WAIT_BOUND), for the manifest
     # first pass: assign each real instruction an index; labels mark the next one
     idx = 0
     pending = []
@@ -149,7 +151,10 @@ def _encode_sgxasm(items, tool, tool45=None):
     emits raw little-endian lo,hi per instruction; raw items, and a USSE2
     core's guessed forms (text45, through tool45 = sgx-asm as the SGX545), are
     spliced back at their positions (docs/UKERNEL-TOOLING.md §2)."""
-    enc = iter(_run_asm(tool, ukernel.CORE_NAME,
+    # the encodings' core: a core assembled with another's (ISA_CORE: the SGX530 with the
+    # SGX545's), else its own
+    isa_core = f"sgx{ukernel.ISA_CORE}" if ISA == "usse1" and hasattr(ukernel, "ISA_CORE") else ukernel.CORE_NAME
+    enc = iter(_run_asm(tool, isa_core,
                         [t for kind, t in items if kind == "text"]))
     t45 = [t for kind, t in items if kind == "text45"]
     enc45 = iter(_run_asm(tool45, "sgx545", t45) if t45 else [])
@@ -164,8 +169,16 @@ def _encode_sgxasm(items, tool, tool45=None):
     return words
 
 
+def temps(items):
+    """the temporaries the image needs: its highest rN, plus 1 (i0-i3 are r124+)"""
+    n = [int(m.group(1)) for kind, v in items if kind == "text"
+         for m in re.finditer(r"\br(\d+)\b", v)]
+    return max((r for r in n if r < 124), default=-1) + 1
+
+
 def assemble():
     items, offset, patches = resolve()
+    assemble.items = items
     tool = os.environ.get("SGX_ASM")
     if ISA == "usse2":
         tool2 = os.environ.get("SGX2_ASM") or (
@@ -193,7 +206,7 @@ def main():
     # (the bgblock is CPU-written, so powervr_sgx drops kernel-heap sharing). Default 2:
     # secure mode is HW-proven and the open default (m2 2026-11-08). NOT bit 0 (cleanup-v2):
     # ours is defer-and-hold. build_id names the build. mkukfw --manifest reads both.
-    features = int(os.environ.get("UK_FEATURES", "2"), 0)
+    features = int(os.environ.get("UK_FEATURES", str(ukernel.FEATURES)), 0)
     # Feature bits 0-15 are host-visible and must be known to the driver; bits 16-31 are the
     # microkernel's own build variants, which the driver accepts and ignores (m2-drm 25f9d54).
     # A core that invalidates the data cache itself declares DCU_INVAL, so the driver leaves
@@ -222,6 +235,13 @@ def main():
         # the forms built from a guess (usse2.py), each with its use count: an image
         # with any is for testing those guesses on the hardware
         manifest["guesses"] = {k: {"uses": n, "as": how} for k, (n, how) in sorted(GUESSES.items())}
+    manifest["temps"] = temps(assemble.items)    # r registers the image uses (highest + 1): what an
+                                        # entry DOUTU's temporary count has to cover
+    if ISA == "usse1" and f"sgx{ukernel.ISA_CORE}" != ukernel.CORE_NAME:   # assembled with another core's encodings
+        manifest["isa"] = f"sgx{ukernel.ISA_CORE}"
+    if resolve.waits:             # a core built with bounded waits: id -> what it polls
+        manifest["waits"] = {str(i): {"poll": "0x%x" % p, "mask": "0x%x" % m, "until": u}
+                             for i, p, m, u in resolve.waits}
     with open(man, "w") as f:
         json.dump(manifest, f, indent=2)
     # a flat sidecar srvinit -o reads (plain text, fscanf-friendly): the entry

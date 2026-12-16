@@ -261,9 +261,24 @@ begin_frame(struct sgx_context *ctx, bool zs_cleared)
               res->base.height0);
       return false;
    }
+   /* A volume's layer: the PBE writes the volume's 2D stand-in, holding the
+    * layer set_framebuffer_state attached (sgx_resource_vol_prepare), and
+    * the frame is the stand-in's */
+   struct sgx_resource *target_res = res;
+
+   if (sgx_tex_volume(&res->base)) {
+      if (ctx->vol_target != &res->base || ctx->vol_level != level ||
+          ctx->vol_layer != layer) {
+         SGX_DBG(DRAW, "volume %s %ux%ux%u level %u layer %u: not the framebuffer's attached layer\n",
+                 util_format_short_name(res->base.format), res->base.width0,
+                 res->base.height0, res->base.depth0, level, layer);
+         return false;
+      }
+      target_res = sgx_resource(res->vol_rt);
+   }
    t.scanout = res->wrapped;
    /* a planar colour buffer: this pass's plane */
-   t.va += ctx->rt_plane * sgx_tex_plane_stride(&res->base);
+   t.va += ctx->rt_plane * sgx_tex_plane_stride(&target_res->base);
    /* the render is the framebuffer's size: with attachments of different
     * sizes that is the smallest (st takes their intersection), which may be
     * less than the colour buffer's */
@@ -288,7 +303,8 @@ begin_frame(struct sgx_context *ctx, bool zs_cleared)
                       sgxws_frame_objects(ctx->hw) == ctx->frame_clears;
 
    if (sgx_recording(ctx) &&
-       (ctx->recording != res || ctx->recording_plane != ctx->rt_plane)) {
+       (ctx->recording != target_res ||
+        ctx->recording_plane != ctx->rt_plane)) {
       SGX_DBG(SYNC, "target switch: %s %ux%u -> %s %ux%u\n",
               util_format_short_name(ctx->recording->base.format),
               ctx->recording->base.width0, ctx->recording->base.height0,
@@ -313,9 +329,13 @@ begin_frame(struct sgx_context *ctx, bool zs_cleared)
    }
    if (sgxws_begin(ctx->hw, rt, &t))
       return false;
-   ctx->recording = res;
+   ctx->recording = target_res;
    ctx->recording_zs = zs;
    ctx->recording_plane = ctx->rt_plane;
+   /* rendered into: stored back into the volume's layer when the
+    * framebuffer leaves it or the volume is read (sgx_resource_vol_store) */
+   if (target_res != res)
+      ctx->vol_dirty = true;
    /* its ZLS buffer is stored into by this render: freeing it flushes and
     * waits (sgx_resource_destroy).  After sgxws_begin, which may have
     * flushed another target's frame: the next kick is this render's. */
@@ -324,8 +344,8 @@ begin_frame(struct sgx_context *ctx, bool zs_cleared)
       zs->zls_stored = true;
    }
    /* a write to the texture waits for this render, as for one that samples it */
-   if (res->texture)
-      res->use_seq = sgxws_next_seq(ctx->hw);
+   if (target_res->texture)
+      target_res->use_seq = sgxws_next_seq(ctx->hw);
    /* drawn into after an invalidate: the render stores what it now holds */
    if (zs && zs->zls_invalid) {
       zs->zls_invalid = false;
@@ -348,9 +368,15 @@ static unsigned target_mask(const struct sgx_context *ctx);
 static unsigned
 word_mask(const struct sgx_context *ctx, unsigned mask)
 {
+   /* (an RGB565 target, PBE 3, is a host-tiled core's never) */
+   bool rgb565 = sgx_cbuf(ctx)->format == PIPE_FORMAT_B5G6R5_UNORM &&
+                 !sgx_screen(ctx->base.screen)->core->host_tiled;
+
    if (!sgx_cbuf(ctx)->texture ||
-       !sgx_tex_raw32(sgx_cbuf(ctx)->format))
+       (!sgx_tex_raw32(sgx_cbuf(ctx)->format) && !rgb565))
       return mask;
+   if (rgb565)
+      return mask ? PIPE_MASK_RGBA : 0;
    return mask >> ctx->rt_plane & 1 ? PIPE_MASK_RGBA : 0;
 }
 
@@ -770,7 +796,10 @@ sgx_draw_colour_epilogue(const struct sgx_context *ctx, struct sgxws_blend *epi)
    unsigned br = sgx_blend_rt(ctx->blend, ctx->rt_index);
 
    enum pipe_format cf = sgx_cbuf(ctx)->format;
-   /* (a float planar target too: a word a plane, F32, not blended) */
+   /* (a float planar target too: a word a plane, F32, not blended).
+    * RGB565 is packed into one word by pack_565_outputs, but it is NOT an
+    * integer target: its word keeps the DDK's BGRA byte order and the PBE
+    * blends it as RGBA8888, so src_over must stay in hardware. */
    bool int_rt = util_format_is_pure_integer(cf) || sgx_tex_raw32(cf);
 
    /* an integer target isn't blended (GL); its packed word is masked by
@@ -1254,13 +1283,16 @@ dep_states(struct sgx_context *ctx, const struct sgx_pipe_shader *so,
          return false;
       }
       /* (a texelFetch: fetch_sampler) */
+      bool s16 = so->srgb16 >> unit & 1;
+
       sgx_tex_words(view, so->dep_fetch[j] ? &fetch_sampler : samplers[unit],
-                    w, so->srgb_near >> unit & 1);
-      /* a read of plane c of an RG32 / RGBA32 texture: c planes on
-       * (T2 is the address, unshifted) */
+                    w, so->srgb_near >> unit & 1, s16);
+      /* a read of plane c of an RG32 / RGBA32 texture or a decoded sRGB
+       * copy: c planes on (T2 is the address, unshifted) */
       if (so->dep_plane[j])
-         w[2] +=
-            so->dep_plane[j] * (uint32_t)sgx_tex_plane_stride(view->texture);
+         w[2] += so->dep_plane[j] *
+                 (uint32_t)(s16 ? sgx_tex_srgb16_stride(view->texture)
+                                : sgx_tex_plane_stride(view->texture));
       /* an F16 texel: the whole T3, as for a PDS sample's, but a volume's
        * depth */
       if (so->dep_f16[j])
@@ -1401,6 +1433,14 @@ fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
                  !(k->k >= SGX_K_COVERAGE && k->k <= SGX_K_COVERAGE + 4);
       uint32_t word = raw ? ((const uint32_t *)cb)[k->k] : 0;
 
+      /* an integer or boolean uniform of a program that runs its integers
+       * as floats (sgx_program.c float_ints): st uploads it as an integer
+       * word (a boolean's true ~0), the program reads a float, true 1.0 */
+      if (k->int_word && raw) {
+         v = k->int_word == 2 ? (word ? 1.0f : 0.0f) : (float)(int32_t)word;
+         raw = false;
+      }
+
       /* uniform block n's address: the winsys's copy of it, written in
        * where the constant lives (sgxws_ubo); 0 until then */
       if (k->k >= SGX_K_UBO && k->k < SGX_K_UBO + SGX_MAX_UBOS) {
@@ -1430,13 +1470,16 @@ fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
             size_t stride = sgx_tex_offset(t, 0, 1) - sgx_tex_offset(t, 0, 0);
 
             sgx_tex_words(view, w < 4 ? ss : &fetch_sampler, tw,
-                          so->srgb_near >> u & 1);
+                          so->srgb_near >> u & 1, so->srgb16 >> u & 1);
             tw[2] += (uint32_t)(view->u.tex.first_layer * stride);
             word = tw[w & 3];
          } else if (t && w == 8) {
             /* (a planar texture that isn't an array: its plane stride, one
              * layer, for sgx_program.c lower_tex_state_room) */
-            word = t->target != PIPE_TEXTURE_2D_ARRAY && sgx_tex_raw32(t->format) > 1
+            word = t->target == PIPE_TEXTURE_2D_ARRAY
+                      ? (uint32_t)(sgx_tex_offset(t, 0, 1) - sgx_tex_offset(t, 0, 0))
+                   : so->srgb16 >> u & 1 ? (uint32_t)sgx_tex_srgb16_stride(t)
+                   : sgx_tex_raw32(t->format) > 1
                       ? (uint32_t)sgx_tex_plane_stride(t)
                       : (uint32_t)(sgx_tex_offset(t, 0, 1) - sgx_tex_offset(t, 0, 0));
          } else if (t && w == 9) {
@@ -1547,6 +1590,20 @@ fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
          raw = true;
       } else if (stage == MESA_SHADER_VERTEX && k->k == SGX_K_INSTANCE_INT) {
          word = ctx->instance;
+         raw = true;
+      } else if (k->k == SGX_K_GROUP) {
+         /* each stage its own slots, in case the two number their instances
+          * apart (st.a.d #i writes base + 4 * (i + 1)) */
+         struct sgxws_bo *g = &ctx->group_slots;
+         if (!sgxws_bo_valid(g) &&
+             sgxws_bo_alloc(sgx_screen(ctx->base.screen)->dev, g,
+                            SGXWS_MEM_VERTEX,
+                            align(2 * SGX_GROUP_BYTES, 4096), 0x1000))
+            memset(g, 0, sizeof(*g));
+         word = sgxws_bo_valid(g)
+                   ? g->va - 4 +
+                        (stage == MESA_SHADER_VERTEX ? 0 : SGX_GROUP_BYTES)
+                   : 0;
          raw = true;
       } else if (stage == MESA_SHADER_VERTEX && k->k >= SGX_K_XFB &&
                  k->k < SGX_K_XFB + PIPE_MAX_SO_BUFFERS) {
@@ -1690,7 +1747,9 @@ varyings_match(const struct sgxws_prog *vs, const struct sgxws_prog *fs)
  * gathered vertices and rebased 16-bit indices in device memory, found again
  * by what they were made from: the buffers (by id and write count), where in
  * them, the formats, the index range.  An entry the GPU may still read is
- * not freed.
+ * not freed.  A buffer still mapped for writes isn't cached from: a
+ * persistent map's writes reach it with no call that counts them (issue #72,
+ * wined3d with GL_ARB_buffer_storage).
  */
 #define VCACHE_BUDGET (40u << 20)
 
@@ -1786,14 +1845,12 @@ vcache_free(struct sgx_context *ctx, struct vcache_entry *v)
 static bool
 vcache_room(struct sgx_context *ctx, uint32_t bytes)
 {
-   uint32_t done = sgxws_done_seq(ctx->hw);
-
    while (ctx->vcache_bytes + bytes > VCACHE_BUDGET &&
           !list_is_empty(&ctx->vcache_lru)) {
       struct vcache_entry *v =
          list_last_entry(&ctx->vcache_lru, struct vcache_entry, link);
 
-      if (sgxws_seq_after(v->last_seq, done))
+      if (!sgxws_seq_done(ctx->hw, v->last_seq))
          return false;
       vcache_free(ctx, v);
    }
@@ -1836,7 +1893,7 @@ vcache_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
       return false;
    /* (the clock only for a draw the cache may take: a call each draw) */
    now = os_time_get_nano();
-   if (ib && now - ib->written_ns < 1000000000ull)
+   if (ib && (ib->write_maps || now - ib->written_ns < 1000000000ull))
       return false;
    memset(&key, 0, sizeof(key));
    key.n_fetch = n_fetch;
@@ -1857,7 +1914,8 @@ vcache_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
       } else {
          /* a buffer rewritten in the last second (the GUI's, the hand's
           * streams) would only churn the cache */
-         if (!f[e].res || now - f[e].res->written_ns < 1000000000ull)
+         if (!f[e].res || f[e].res->write_maps ||
+             now - f[e].res->written_ns < 1000000000ull)
             return false;
          key.el[e].uid = f[e].res->uid;
          key.el[e].gen = f[e].res->gen;
@@ -2319,9 +2377,11 @@ xfb_scratch(struct sgx_context *ctx)
  * triangles t+1, t, t+2, a fan's 0, t+1, t+2), each gathered on its own with
  * its number in the capture in the slot input, so the vertex program runs
  * once for each and stores it at its buffers' address (SGX_K_XFB) + number *
- * stride.  Only whole primitives that fit in every buffer are drawn.  A
- * pass that repeats the draw (MRT, planes: repeat) stores into
- * ctx->xfb_scratch instead.  Returns the vertices captured. */
+ * stride.  Only whole primitives that fit in every buffer are captured;
+ * unless nothing is drawn, the rest follow with their stores in
+ * ctx->xfb_scratch, all at slot 0 (GL draws them).  A pass that repeats the
+ * draw (MRT, planes: repeat) stores into the scratch too.  Returns the
+ * vertices captured. */
 static unsigned
 xfb_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
          const struct pipe_draw_start_count_bias *draw, const void *indices,
@@ -2375,24 +2435,37 @@ xfb_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
       sgxws_use_bo(ctx->hw, repeat ? &ctx->xfb_scratch : &so->bo, true);
    }
    ctx->xfb_prims_generated += repeat ? 0 : full / per;
-   if (!out)
-      return 0;
-   /* the vertex constants again, with these addresses */
-   ctx->n_draw_ubos = 0;
-   if (vs->mem_dwords)
-      mem_consts(ctx, MESA_SHADER_VERTEX, vs, vsc, 0, &d->vs_mem);
-   else
-      fill_consts(ctx, MESA_SHADER_VERTEX, vs, vsc, 0, NULL);
-   d->n_ubos = ctx->n_draw_ubos;
-   d->vs_consts = vsc;
+   /* the primitives past the room: drawn unless nothing is (discard, or
+    * the capture pass of a flat draw) */
+   unsigned total = out;
+   if (out < full && ctx->xfb_pass != SGX_XFB_CAPTURE &&
+       !(ctx->rasterizer && ctx->rasterizer->base.rasterizer_discard) &&
+       xfb_scratch(ctx))
+      total = full;
 
    const unsigned piece = 3072; /* whole points, lines and triangles */
-   for (unsigned p0 = 0; p0 < out; p0 += piece) {
-      unsigned np = MIN2(piece, out - p0);
+   for (unsigned p0 = 0, np; p0 < total; p0 += np) {
+      /* the vertex constants again, with these addresses: the buffers', then
+       * the scratch's past the room */
+      if (p0 == 0 || (p0 == out && !repeat)) {
+         if (p0 == out) {
+            for (unsigned b = 0; b < PIPE_MAX_SO_BUFFERS; b++)
+               ctx->xfb_base[b] = ctx->xfb_scratch.va;
+            sgxws_use_bo(ctx->hw, &ctx->xfb_scratch, true);
+         }
+         ctx->n_draw_ubos = 0;
+         if (vs->mem_dwords)
+            mem_consts(ctx, MESA_SHADER_VERTEX, vs, vsc, 0, &d->vs_mem);
+         else
+            fill_consts(ctx, MESA_SHADER_VERTEX, vs, vsc, 0, NULL);
+         d->n_ubos = ctx->n_draw_ubos;
+         d->vs_consts = vsc;
+      }
+      np = MIN2(piece, (p0 < out ? out : total) - p0);
       uint32_t *v = staging(ctx, (size_t)np * vertex_dwords);
 
       if (!v)
-         return p0;
+         return repeat ? 0 : MIN2(p0, out);
       for (unsigned i = p0; i < p0 + np; i++) {
          unsigned k = i;
          /* a primitive turned so that flat_draw's provoking corner is where
@@ -2415,15 +2488,16 @@ xfb_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
          for (unsigned e = 0; e < n_fetch; e++) {
             fetch_vertex(&f[e], index, dst);
             if (f[e].xfb_slot)
-               dst[0] = i;
+               dst[0] = i < out ? i : 0;
             dst += f[e].dwords;
          }
       }
       d->verts = v;
       d->count = np;
       d->indices = NULL;
-      SGX_DBG(DRAW, "xfb draw %s: vertices %u-%u of %u%s\n", u_prim_name(mode),
-              p0, p0 + np - 1, out, repeat ? " (repeat)" : "");
+      SGX_DBG(DRAW, "xfb draw %s: vertices %u-%u of %u, %u captured%s\n",
+              u_prim_name(mode), p0, p0 + np - 1, total, out,
+              repeat ? " (repeat)" : "");
       if (sgx_drv_debug & SGX_DEBUG_DRAW) {
          for (unsigned e = 0; e < n_fetch; e++)
             fprintf(stderr, "sgx:   input %u: %s stride %u%s%s%s\n", e,
@@ -2695,7 +2769,7 @@ sgx_draw_vbo_impl(struct pipe_context *pctx, const struct pipe_draw_info *info,
          if (view && view->target == PIPE_BUFFER)
             continue;
          /* an NPOT cube is read by the fragment program's taps alone
-          * (lower_npot_cube): the TPU's own read of one locks the 3D */
+          * (sgx_lower_npot_cube): the TPU's own read of one locks the 3D */
          if (view && sgx_tex_npot_cube(view->texture) &&
              (vtx || !(fs->npot_cube >> unit & 1))) {
             if (!ctx->warned_cube)
@@ -2732,6 +2806,10 @@ sgx_draw_vbo_impl(struct pipe_context *pctx, const struct pipe_draw_info *info,
          if (view && sgx_tex_uses_cube0(view, samplers[unit]) &&
              !sgx_resource_cube0(ctx, sgx_resource(view->texture)))
             SKIP("no level-0 copy of a cube map");
+         /* the decoded copy the program samples, current */
+         if (view && !vtx && (fs->srgb16 >> unit & 1) &&
+             !sgx_resource_srgb16(ctx, sgx_resource(view->texture)))
+            SKIP("no decoded copy of an sRGB texture");
       }
    }
    build_state(ctx, &st);
@@ -2977,7 +3055,7 @@ sgx_draw_vbo_impl(struct pipe_context *pctx, const struct pipe_draw_info *info,
          if (!sv->words_valid || sv->words_sampler != sid ||
              sv->words_va != tr->bo.va || sv->words_cube0_va != tr->cube0.va ||
              sv->words_near != near) {
-            sgx_tex_words(view, smp, sv->words, near);
+            sgx_tex_words(view, smp, sv->words, near, false);
             sv->words_near = near;
             sv->words_sampler = sid;
             sv->words_va = tr->bo.va;

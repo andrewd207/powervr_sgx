@@ -63,6 +63,10 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
     "depth and stencil not kept across renders (no ZLS load or store)"},
    {"noglsl130", SGX_DEBUG_NO_GLSL130,
     "no GLSL 1.30 or native integers, and so no ES 3.0, EXT_texture_integer, uniform blocks or vertex texture fetch: GLSL ES 1.00's float path alone, as 0.2 did"},
+   {"nogrowrings", SGX_DEBUG_NO_GROW_RINGS,
+    "SGX545: frame rings of ~20 MB a slot a context from the start, as before #358, not chunks that start small and grow"},
+   {"nativeints", SGX_DEBUG_NATIVE_INTS,
+    "GLSL 1.10/1.20 and GLSL ES 1.00 programs get the native integers too, not floats (#336)"},
    {"nomrt", SGX_DEBUG_NO_MRT,
     "one colour buffer, as before MRT (a draw a pass a buffer, H1: a second PBE emit hangs the GPU)"},
    {"noubo", SGX_DEBUG_NO_UBO,
@@ -84,9 +88,11 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
    {"htcompile", SGX_DEBUG_HT_COMPILE,
     "a host-tiled core (the SGX530): compile every fragment program, those a fixed program would draw too"},
    {"noxfb", SGX_DEBUG_NO_XFB,
-    "no transform feedback (EXT_transform_feedback: a vertex program st's what it captures, docs/GL3.md H4, 4 buffers of 4 separate or 64 interleaved components as Intel's ICD; st packs varyings with it on), and so no ES 3.0"},
+    "no transform feedback (EXT_transform_feedback: a vertex program st's what it captures, docs/GL3.md H4, 4 buffers of 32 separate or 64 interleaved components; st packs varyings with it on), and so no ES 3.0"},
    {"nobigvary", SGX_DEBUG_NO_BIGVARY,
     "ES 2.0's varying limits, not ES 3.0's 16 vec4 (64 components) out of a vertex program and into a fragment one (Chromium's ES 3.0 contexts require them; the hardware's ten texture coordinate sets hold 40, and a program past them fails to link, with the reason)"},
+   {"noborder", SGX_DEBUG_NO_BORDER,
+    "CLAMP_TO_BORDER (and GL_CLAMP under LINEAR) clamped to the edge by the TPU, as 0.2.4 and earlier did, not the border color in the program"},
    {"flushrt", SGX_DEBUG_FLUSH_RT,
     "send SGX_FLUSH_HW_RENDER_TARGET at a target's destruction (hangs a srvinit microkernel)"},
    DEBUG_NAMED_VALUE_END};
@@ -351,10 +357,26 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
     * (sgx_tex_float_planes, lower_srgb_filter).  With them (sgx_glsl130) */
    caps->texture_half_float_linear = sgx_glsl130();
    /* EXT_transform_feedback (sgx_xfb): the vertex program stores the
-    * captured outputs (docs/GL3.md H4), at the limits Intel's ICD gave */
+    * captured outputs (docs/GL3.md H4), at Intel's ICD's four buffers and
+    * 64 interleaved components.
+    * A separate buffer holds one varying: its components are each a store
+    * of its own (sgx_compile.c emit_xfb), so the width of a varying is not
+    * a record width, and the store's 7-bit dword offset (128) is nowhere
+    * near.  What a varying does cost is a row per line of the matrix, one
+    * set of the ten the fragment program reads it back from (docs/STATE.md
+    * "TSP word 0"), so a mat4[2] is 32 components and eight sets: 32 is
+    * what one varying can be, and a program whose varyings together pass
+    * the forty components fails the link with that reason.  Interleaved
+    * stays at one vertex's 64 dwords under the same offset.  The compiler's
+    * table (SGX_MAX_XFB_COMPONENTS) holds the most a program captures: four
+    * separate buffers full, or one interleaved one (no
+    * ARB_transform_feedback3 or ARB_enhanced_layouts to fill four) */
+   static_assert(4 * 32 <= SGX_MAX_XFB_COMPONENTS &&
+                 64 <= SGX_MAX_XFB_COMPONENTS,
+                 "a capture the transform feedback caps allow fits the table");
    if (sgx_xfb()) {
       caps->max_stream_output_buffers = 4;
-      caps->max_stream_output_separate_components = 4;
+      caps->max_stream_output_separate_components = 32;
       caps->max_stream_output_interleaved_components = 64;
    }
    /* GL_FRAMEBUFFER_SRGB: st hands over a linear view of the buffer when it's
@@ -480,10 +502,22 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    /* 16- and 10-bit integers: a word a channel, as R32 and the RG32 /
     * RGBA32 planes (sgx_tex_int_conv); checked below */
    if ((usage & PIPE_BIND_RENDER_TARGET) && !sgx_tex_int_conv(format)) {
-      /* the PBE's formats (sgx_resource_target).  Not 565: st would then
-       * pick it for GL_RGB565 textures, and T1 0x05 hands the compiler's
-       * unpack R and B swapped; RGBA8 stands in */
-      if (format != PIPE_FORMAT_B8G8R8A8_UNORM &&
+      /* Same answer for every target, 3D included: wined3d drops a format
+       * as a render target altogether when it is renderable as 2D but not
+       * as 3D while its fallback is (RGB565: a d3d8 game's 16-bit back
+       * buffer, #395).  A volume's layer is drawn into by no format
+       * (sgx_resource_target, TEX.md section 14); a one-slice 3D texture
+       * is drawn into like a 2D one */
+      /* the PBE's formats (sgx_resource_target).  RGB565 is PBE 3; T1 0x05
+       * hands the compiler the channels in the colour word's B, G, R order
+       * (the tex_bgra key in tex_key_of), so both sampling and rendering
+       * agree.  Not a host-tiled core's: its PBE stores BGRA8888 whatever
+       * the target, so RGBA8 stands in */
+      if (format == PIPE_FORMAT_B5G6R5_UNORM &&
+          sgx_screen(pscreen)->core->host_tiled)
+         return false;
+      if (format != PIPE_FORMAT_B5G6R5_UNORM &&
+          format != PIPE_FORMAT_B8G8R8A8_UNORM &&
           format != PIPE_FORMAT_B8G8R8X8_UNORM &&
           format != PIPE_FORMAT_R8G8B8A8_UNORM &&
           format != PIPE_FORMAT_R8G8B8X8_UNORM &&
@@ -582,6 +616,13 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    if ((usage & PIPE_BIND_SAMPLER_VIEW) && !(usage & PIPE_BIND_RENDER_TARGET) &&
        !(sgx_screen(pscreen)->core->usse == SGX_USSE2 ? sgx544_tex_format(format, NULL)
                                                        : sgx_tex_format(format) != 0))
+      return false;
+   /* 16-bit norm R and RG: st's ETC2 EAC stand-ins, which it creates
+    * without asking (st_mesa_format_to_pipe_format).  Answered no, so st
+    * keeps GL_R16 and GL_RG16 textures on a format that renders (GL 3.0),
+    * and ARB_ES3_compatibility stays off on desktop */
+   if (format == PIPE_FORMAT_R16_UNORM || format == PIPE_FORMAT_R16G16_UNORM ||
+       format == PIPE_FORMAT_R16_SNORM || format == PIPE_FORMAT_R16G16_SNORM)
       return false;
    /* A8, L8 and LA88 on a host-tiled core: no T1 code of its returns GL's
     * channels for them (sgx530-host-tiling.md), so st keeps them as RGBA8,
@@ -718,6 +759,7 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config,
       .frame_gap_us = debug_get_option_sgx_frame_gap_us(),
       .slots = debug_get_option_sgx_slots(),
       .state_always = debug_get_option_sgx_state_always(),
+      .grow_rings = !(sgx_drv_debug & SGX_DEBUG_NO_GROW_RINGS),
       .pb_pages = debug_get_option_sgx_pb_pages(),
    };
 

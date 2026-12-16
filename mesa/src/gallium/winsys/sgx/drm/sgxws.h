@@ -126,6 +126,13 @@ sgxws_zls_pixels(uint32_t w, uint32_t h, bool ht)
 #define SGXWS_544_ITERS_MAX 8u
 /* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_DOUTIS_MAX) */
 #define SGXWS_544_PIXEL_ITERS_MAX 2u
+/* the textures a pixel task samples, one DOUTI and DOUTT each (SGX544_PDS_SAMPLES_MAX) */
+#define SGXWS_544_SAMPLES_MAX 2u
+struct sgxws_sample544 {
+   uint8_t set;  /* the iterated set its coordinate comes from */
+   uint8_t unit; /* the texture unit: its words are tex[k] of the draw */
+   bool proj;    /* a projective read */
+};
 struct sgxws_iter544 {
    uint8_t set;
    uint8_t comps;
@@ -162,6 +169,10 @@ struct sgxws_prog {
    /* SGX544 fragment: the sets the PDS iterates into pa, in pa order */
    struct sgxws_iter544 iter544[SGXWS_544_ITERS_MAX];
    uint32_t n_iter544;
+   /* SGX544 fragment: the samples the PDS performs, which iterate nothing else
+    * (n_iter544 is 0): the texel of sample k lands in pa k, packed U8 */
+   struct sgxws_sample544 sample544[SGXWS_544_SAMPLES_MAX];
+   uint32_t n_sample544;
    /* SGX544 vertex: each set's components (o4 on, set by set), 0 past the last */
    uint8_t set_comps544[SGXWS_544_ITERS_MAX];
    /* both: */
@@ -318,7 +329,8 @@ struct sgxws_draw {
    const struct sgxws_state *state;
    const uint32_t *fs_consts; /* fs->sec_dwords dwords */
    const uint32_t *vs_consts; /* vs->const_dwords dwords */
-   const uint32_t (*tex)[4];  /* per sampler unit: the DOUTT words T0-T3 */
+   const uint32_t (*tex)[4];  /* per sampler unit: the DOUTT words T0-T3; on an SGX544
+                                 * per sample (fs->sample544[k]): the words of its texture */
    /* A program's constants that don't fit in SA (the compiler's ld.a.d from
     * a memory block): copied to frame memory, a new block each draw, whose
     * address + 512 * j goes in the program's SA register base[j] (an index

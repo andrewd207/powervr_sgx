@@ -2900,10 +2900,12 @@ read off the compiler's words, from fieldmaps whose runs printed no `warn:`.
   h7-h9 confounders). The selects carry no predicate (h14-17 = 0) and never name p0-p3.
   The lane the compare reads is not one of h7-h11: it moves with the compare's separate
   data word (`sel07-lane`: `h3 C[0]` over the x- and y-lane conditions, **probable**).
-- **The copies, and `l7`.** In `sel07-text` — 4 variants, the true value an attribute
-  twice and a uniform once, the false an attribute, then a uniform — the true value's
-  copy moves `l2, l6, l14-l18, l20-l23` and the false value's `l7` (inverted, i.e. a
-  field that the second value sets): **probable**. `h3` is a copy's lane pick for a
+- **The copies, and which value a copy holds.** In `sel07-text` (4 variants, one arm a
+  uniform at a time) a uniform as the true value gives the copy `b3f7c105 38804d20` and a
+  select `83000140 38800d22`; a uniform as the false value gives `e3f7c144 38804d20`.
+  Between the two the copy's `l2-3` and l6 move, and `l7` moves with the value's bank
+  (inverted): **probable**, and the select's `l0`, `l3-l7`, h6 and h14 are confounders
+  there, not one field. `h3` is a copy's lane pick for a
   value (`vec4(p.x)` 0, `vec4(p.y)` 1; `sel07-lane`, the vmov section above,
   **probable**).
 - **The selects.** Both name the same A register; their B is a `pa` register in the

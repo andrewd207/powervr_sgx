@@ -234,6 +234,11 @@ pck pa0, r120.xyzw, pa0 [h16=1]                ; 201dbc00 40810c3e
 movi i0, r0.xyzw, r2                           ; 0f998002 40c00dbc ; hw: i0 = r0-r3, read by the dot (W1)
 movi i0, pa4.xyzw, pa6                         ; af998206 40c00dbc ; i0 = pa4..pa7, dot(a0, a1)
 movi i1, pa12.xyzw, pa14                       ; afb9860e 40c00dbc
+# the stock compiler's indexed reads (lab/idx out6): no register was written to r96-r98, so
+# the sources are sa[idx1 + 0] and sa[idx1 + 1] (field 0x30 | offset, h17_21=1 and h16 mark them);
+# the assembler takes them as plain pair fields
+movi i0, r96.xyzw, r98 [h16=1 h17_21=1]         ; 0f99b062 40c30dbc ; indexed u[i], one vec4
+pck pa0.xy, r96.xwxx, r96 [l18=0 h7_8=3 h16=1 h17_21=1] ; 00033060 40830d8e ; indexed read in a pack
 # constructed: the page gives the low words only; W1's move's high word
 movi i0, r4.xyzw, r2                           ; 0f998202 40c00dbc ; constructed: x,y pair 2, z,w pair 1 (E5)
 movi i0, r4.xyzw, r0                           ; 0f998200 40c00dbc ; constructed: pairs 2 and 0 (E6, E10-E12)

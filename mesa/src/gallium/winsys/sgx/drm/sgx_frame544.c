@@ -1039,7 +1039,7 @@ sgx544_frame_ta(struct sgx544_frame *f)
       in += temps;
       if (in > SGX544_VDM_DRAW_WINDOW_REGS_MAX) {
          mesa_loge("sgx: SGX544: the vertex task window is %u registers (%u attribute dwords + "
-                   "%u temporaries); more than %u is untested: draw refused",
+                   "%u temporaries); more than %u is refused",
                    in, in - temps, temps, SGX544_VDM_DRAW_WINDOW_REGS_MAX);
          return -E2BIG;
       }

@@ -1798,7 +1798,9 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       return;
    }
    const uint32_t *words = trial ? no_words : c->opts->dep_tex_words[unit];
-   unsigned pa = ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS) + S2_DEP_COORD_REGS * s->n_dep;
+   unsigned pa = c->opts->dep_pa0 && !s->n_dep
+                    ? 0
+                    : ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS) + S2_DEP_COORD_REGS * s->n_dep;
    nir_legacy_src ls = nir_legacy_chase_src(&tex->src[ci].src);
 
    for (unsigned k = 0; k < S2_DEP_COORD_REGS; k++)
@@ -2279,6 +2281,8 @@ s2_encode(struct s2_ctx *s, struct s2_ins *i)
       in.dst.file = SGX2_ISA_FILE_R;
       in.dst.num += SGX2_ISA_MOVI_DST_VAL_I0;
    }
+   if (in.opc == SGX2_ISA_OPC_SMP)
+      return sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544) ^ s->c->opts->dep_smp_xor;
    return sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
 }
 

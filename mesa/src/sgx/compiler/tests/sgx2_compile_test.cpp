@@ -1222,6 +1222,31 @@ TEST_F(sgx2_compile_test, texture_dependent_read_matches_the_hardware_probe_word
    }
 }
 
+/* the probe of the smp word: dep_pa0 puts the first read's pair at pa0 as in the program that
+ * ran (20000000 e0010484) */
+TEST_F(sgx2_compile_test, texture_dependent_read_pa0_probe)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+   static const uint64_t smp_pa0 = 0xe001048420000000ull;
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   extra_opts.dep_pa0 = true;
+   colour(tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)));
+   ASSERT_TRUE(compile()) << out.log;
+   bool found = false;
+   for (unsigned i = 0; i < out.n_code; i++)
+      found |= out.code[i] == smp_pa0;
+   EXPECT_TRUE(found) << text();
+   EXPECT_NE(text().find("smp.2d pa0, pa0, r0"), std::string::npos) << text();
+}
+
 /* a unit with no words (no texture bound, say) cannot be read this way */
 TEST_F(sgx2_compile_test, texture_computed_coordinate_of_a_unit_without_words_refused)
 {

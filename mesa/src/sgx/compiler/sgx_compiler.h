@@ -184,6 +184,11 @@ struct sgx_compile_options {
    /* a probe: every dependent read takes this constant coordinate (loaded by limm into its pa
     * pair, the form that ran) instead of the computed one, to tell the state words from the
     * coordinate copy when a read faults */
+   /* probes of the smp word: the first read's pair is pa0 and pa1 (over the varying, which the
+    * coordinate no longer needs) as in the program that ran; dep_smp_xor is xored into every smp
+    * word, to test its fields one bit at a time */
+   bool dep_pa0;
+   uint64_t dep_smp_xor;
    bool dep_coord_const;
    float dep_coord_const_val[2];
 };

@@ -8010,6 +8010,20 @@ sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
    c->nir = nir;
    c->opts = opts;
    c->vary = vary;
+   /* USSE2 (the SGX544): a one-component set is laid out as two. The TA's
+    * set sizes word has no code for one component (sgx544_ta_sets), so the
+    * vertex program writes the set's first dword and leaves the second (the
+    * fragment program iterates what it reads); the copy keeps the caller's layout
+    * as it is */
+   if (opts->usse2 && vary) {
+      struct sgx_varyings *pad = ralloc(c, struct sgx_varyings);
+
+      *pad = *vary;
+      for (unsigned k = 0; k < SGX_MAX_SETS; k++)
+         if (pad->set_comps[k] == SGX_USSE2_SET_COMPS_UNSUPPORTED)
+            pad->set_comps[k] = SGX_USSE2_SET_COMPS_MIN;
+      c->vary = pad;
+   }
    c->stage = nir->info.stage;
    c->keep_vreg = -1;
    c->face_vreg = -1;

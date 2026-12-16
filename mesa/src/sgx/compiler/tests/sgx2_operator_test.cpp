@@ -179,4 +179,38 @@ TEST_F(sgx2_operator_test, mediump_varying_is_iterated_as_f32)
    EXPECT_EQ(out.iters[0].regs, 4u);
 }
 
+/*
+ * A float varying is a one-component set, which the SGX544 TA has no set size
+ * for: the vertex program lays it out as a set of two (sgx_compile), the
+ * output dword after it left unwritten.
+ */
+TEST_F(sgx2_operator_test, float_varying_is_a_set_of_two)
+{
+   nir_builder vb =
+      nir_builder_init_simple_shader(MESA_SHADER_VERTEX, sgx_nir_options(), "vs");
+   nir_variable *pos = nir_variable_create(vb.shader, nir_var_shader_out, glsl_vec4_type(),
+                                           "gl_Position");
+   nir_variable *v = nir_variable_create(vb.shader, nir_var_shader_out, glsl_float_type(), "v");
+   nir_variable *in = nir_variable_create(vb.shader, nir_var_shader_in, glsl_vec4_type(), "p");
+   struct sgx_compile_options opts = {};
+   struct sgx_varyings vary = {};
+   struct sgx_shader vs = {};
+
+   pos->data.location = VARYING_SLOT_POS;
+   v->data.location = VARYING_SLOT_VAR0;
+   in->data.location = VERT_ATTRIB_GENERIC0;
+   nir_def *x = nir_load_var(&vb, in);
+   nir_store_var(&vb, pos, x, 0xf);
+   nir_store_var(&vb, v, nir_channel(&vb, x, 0), 0x1);
+   opts.usse2 = true;
+   opts.driver_consts = true;
+   sgx_assign_varyings(vb.shader, true, &vary);
+   ASSERT_EQ(vary.set_comps[0], 1u);
+   ASSERT_EQ(sgx_compile(vb.shader, &opts, &vary, &vs), 0) << vs.log;
+   EXPECT_EQ(vs.set_comps[0], 2u);
+   EXPECT_EQ(vary.set_comps[0], 1u); /* the caller's layout as it was */
+   sgx_shader_free(&vs);
+   ralloc_free(vb.shader);
+}
+
 } /* namespace */

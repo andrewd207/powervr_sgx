@@ -488,13 +488,14 @@ emit_task(const uint32_t *r, unsigned nr, uint32_t lo, uint32_t hi, uint32_t *ou
 }
 
 unsigned
-sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, uint32_t out[SGX544_EOT_TASK_WORDS])
+sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch,
+                uint32_t out[SGX544_EOT_TASK_WORDS])
 {
    const uint32_t r[SGX544_EOT_REGS] = {
       SGX544_EOT_R0_RAW_RENDER_LAYOUT |
          FIELD_PREP(SGX544_EOT_R0_CHAN_MASK, SGX544_EOT_R0_CHAN_VAL_TARGET),
       dst_va,
-      FIELD_PREP(SGX544_EOT_R2_HALF_PITCH_MASK, w / 2 - 1), /* the pitch is the width */
+      FIELD_PREP(SGX544_EOT_R2_HALF_PITCH_MASK, pitch / 2 - 1), /* in 8-byte units less one */
       0,
       0,
       FIELD_PREP(SGX544_EOT_R5_WIDTH_MASK, w - 1) | FIELD_PREP(SGX544_EOT_R5_HEIGHT_MASK, h - 1),
@@ -1098,7 +1099,7 @@ sgx544_frame_3d(struct sgx544_frame *f)
    /* the background: the secondary runs fa440700; nop [end], the primary
     * the clear's pixel task, which uses no temporaries */
    if (!sgx544_nop_task(f->nop) || !sgx544_clear_program(f->clear_argb, f->pixel) ||
-       !sgx544_eot_task(f->va.target, f->width, f->height, f->eot) ||
+       !sgx544_eot_task(f->va.target, f->width, f->height, f->width, f->eot) ||
        !sgx544_eor_task(f->eor))
       return -EINVAL;
    sgx544_secondary(sgx544_doutu_w0(&f->code, f->va.use_nop, 0), f->secondary);

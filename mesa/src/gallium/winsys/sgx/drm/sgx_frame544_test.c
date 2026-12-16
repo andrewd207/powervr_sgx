@@ -653,15 +653,20 @@ test_words(void)
       check("clear program limm o0 blue, high", w[3], limm[1]);
    }
 
-   n = sgx544_eot_task(T_TARGET, T_SIZE_PX, T_SIZE_PX, w);
+   n = sgx544_eot_task(T_TARGET, T_SIZE_PX, T_SIZE_PX, T_SIZE_PX, w);
    compare("end-of-tile task", w, n, gold_eot, ARRAY_LEN(gold_eot), skip_eot);
    /* sgxtex_usse2_limm(r1, dst) | skipinv */
    check("end-of-tile r1 low", w[4], (T_TARGET & 0x1fffff) | 1u << 21);
    check("end-of-tile r1 high",
          w[5], 0xfca00000u | ((T_TARGET >> 21) & 0x1f) << 4 | (T_TARGET >> 26) << 12);
    /* a 128-pixel target: r2 0x3f (blit r2a=p, round 15), limm r2 low word */
-   sgx544_eot_task(T_TARGET, 2 * T_SIZE_PX, 2 * T_SIZE_PX, w);
+   sgx544_eot_task(T_TARGET, 2 * T_SIZE_PX, 2 * T_SIZE_PX, 2 * T_SIZE_PX, w);
    check("end-of-tile r2 for 128 (0x3f)", w[6], 0x3fu | 2u << 21);
+   /* a 111-wide render into rows of 112 (an NPOT target's stride): r2 from the pitch, r5 the extents */
+   sgx544_eot_task(T_TARGET, 111, 99, 112, w);
+   check("end-of-tile r2 for pitch 112 (0x37)", w[6], 0x37u | 2u << 21);
+   sgx544_eot_task(T_TARGET, 99, 99, 104, w);
+   check("end-of-tile r2 for pitch 104 (0x33)", w[6], 0x33u | 2u << 21);
    n = sgx544_eor_task(w);
    compare("end-of-render task", w, n, gold_eor, ARRAY_LEN(gold_eor), NULL);
 

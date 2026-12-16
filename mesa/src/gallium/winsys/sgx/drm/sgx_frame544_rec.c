@@ -401,7 +401,7 @@ sgxws_544_build(struct sgxws_ctx *c)
    struct sgx544_frame *f = &s->f;
    const struct sgxws_dev *dev = c->dev;
    const unsigned bg_pds_bytes = SGX544_RENDER_BG_PDS_ROWS * SGX544_PDS_ROW_WORDS * 4;
-   uint32_t w[SGX544_CLEAR_PROGRAM_WORDS], key[3];
+   uint32_t w[SGX544_CLEAR_PROGRAM_WORDS], key[4];
    struct sgx544_tiling tl;
    unsigned n;
    int e;
@@ -418,9 +418,12 @@ sgxws_544_build(struct sgxws_ctx *c)
                 "programs write BGRA8888, stored as it is)", c->target.pbe_format);
       return -ENOTSUP;
    }
-   if (c->target.stride != c->rt->w) {
+   /* the rows are stride pixels apart (an NPOT target's is its width rounded up to 8): the
+    * end-of-tile task's pitch field, 8-byte units less one (sgx544-a31.md round 15), so an even
+    * stride and one at least as wide as the render */
+   if (c->target.stride < c->rt->w || c->target.stride % 2) {
       mesa_loge("sgx: SGX544: a target of pitch %u for a render %u wide is not rendered "
-                "(the end-of-tile task's pitch is the width)", c->target.stride, c->rt->w);
+                "(the end-of-tile task's pitch is an even number of pixels, at least the width)", c->target.stride, c->rt->w);
       return -ENOTSUP;
    }
    memset(f, 0, sizeof(*f));
@@ -455,9 +458,9 @@ sgxws_544_build(struct sgxws_ctx *c)
    key[0] = f->clear_argb;
    n = sgx544_clear_program(f->clear_argb, w);
    f->va.use_pixel = cached_code(c, false, key, 1, w, n);
-   key[0] = f->va.target, key[1] = f->width, key[2] = f->height;
-   n = sgx544_eot_task(f->va.target, f->width, f->height, w);
-   f->va.use_eot = cached_code(c, false, key, 3, w, n);
+   key[0] = f->va.target, key[1] = f->width, key[2] = f->height, key[3] = c->target.stride;
+   n = sgx544_eot_task(f->va.target, f->width, f->height, c->target.stride, w);
+   f->va.use_eot = cached_code(c, false, key, 4, w, n);
    if (!f->va.use_pixel || !f->va.use_eot)
       return -ENOMEM;
 

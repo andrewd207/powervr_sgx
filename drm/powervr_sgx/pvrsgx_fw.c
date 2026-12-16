@@ -1142,7 +1142,7 @@ static void deinit_script(struct pvrsgx_device *sdev)
 static void reset_drained(struct pvrsgx_device *sdev)
 {
 	const struct pvrsgx_core_regs *cr = sdev->cr;
-	const u32 m = SGX_CR_BIF_MEM_REQ_STAT_READS;
+	const u32 m = SGX_CR_BIF_MEM_REQ_STAT_READS_MASK;
 	u32 reads = 0, left = 0;
 
 	sgx_wr(sdev, SGX_CR_SOFT_RESET, cr->soft_reset_cores);

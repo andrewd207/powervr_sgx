@@ -557,12 +557,12 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 		WRITE_ONCE(sdev->faulted, true);
 		fault = true;
 	}
-	if (locked && !more && READ_ONCE(dir_list0_live) && !READ_ONCE(dir_list0_hold) &&
+	if (!more && READ_ONCE(dir_list0_live) && !READ_ONCE(dir_list0_hold) &&
 	    READ_ONCE(sdev->powered)) {
 		pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
 		WRITE_ONCE(dir_list0_live, false);
 	}
-	if (locked && !more && READ_ONCE(probe_list_3d_live) && READ_ONCE(sdev->powered)) {
+	if (!more && READ_ONCE(probe_list_3d_live) && READ_ONCE(sdev->powered)) {
 		pvrsgx_probe_list3d(sdev, READ_ONCE(probe_list_3d_live), 0, true);
 		WRITE_ONCE(probe_list_3d_live, 0);
 	}

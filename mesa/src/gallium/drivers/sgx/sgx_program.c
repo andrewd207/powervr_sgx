@@ -5549,6 +5549,8 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 /* a USSE2 program's key: the constant buffer dwords it reads */
 
 #define SGX_DEP_T0_ENV "SGX_DEP_T0"
+#define SGX_DEP_T1_ENV "SGX_DEP_T1"
+#define SGX_DEP_T2_ENV "SGX_DEP_T2"
 #define SGX_DEP_T3_ENV "SGX_DEP_T3"
 
 /* a state word replaced by the hexadecimal value of an environment variable, when it is set */
@@ -5606,6 +5608,8 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
              * form is settled on the hardware (a stock program's dependent state has T3 3e000000
              * and no filter bits in T0; sgx544-a31.md "dependent reads") */
             dep_word_override(&spec.tex[u][0], SGX_DEP_T0_ENV);
+            dep_word_override(&spec.tex[u][1], SGX_DEP_T1_ENV);
+            dep_word_override(&spec.tex[u][2], SGX_DEP_T2_ENV);
             dep_word_override(&spec.tex[u][3], SGX_DEP_T3_ENV);
          }
       }

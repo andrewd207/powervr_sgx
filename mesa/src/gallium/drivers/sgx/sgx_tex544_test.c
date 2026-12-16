@@ -1,0 +1,434 @@
+/*
+ * Copyright © 2026 Joseph Telaak
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * sgx_tex544: the SGX544's texture layout and texture words against what
+ * sgx544-a31.md round 45 read from the stock driver's textures: the twiddle
+ * of 17 x 13 (32 x 16) and 100 x 30 (128 x 32), a 64 x 64 Morton order, the
+ * level offsets of a 16 x 16 and a 32 x 32 RGBA8888 chain, ETC1's swapped
+ * halves, and T0 to T3 of the scenes whose words the round quotes.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "sgx_tex544.h"
+
+static int failures;
+
+#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+
+#define CHECK(cond, ...)                                                                   \
+   do {                                                                                    \
+      if (!(cond)) {                                                                       \
+         printf("FAIL %s:%d: ", __func__, __LINE__);                                       \
+         printf(__VA_ARGS__);                                                              \
+         printf("\n");                                                                     \
+         failures++;                                                                       \
+      }                                                                                    \
+   } while (0)
+
+/* sizes of the cases */
+#define SIZE_64        64u
+#define SIZE_16        16u
+#define SIZE_32        32u
+#define BYTES_RGBA     4u
+
+/* the squares of the 100 x 30 level, in texels */
+#define SQUARE_TEXELS_32 0x400u
+
+/* round 45: the 16 x 16 chain's levels at 0x0, 0x400, 0x500, 0x540 and 0x550
+ * (0x554 bytes in all), the 32 x 32 chain's at 0x0, 0x1000, 0x1400, 0x1500,
+ * 0x1540 and 0x1550 */
+static const size_t offsets16[] = {0x0, 0x400, 0x500, 0x540, 0x550};
+static const size_t offsets32[] = {0x0, 0x1000, 0x1400, 0x1500, 0x1540, 0x1550};
+#define CHAIN16_BYTES 0x554u
+#define CHAIN32_BYTES 0x1554u
+
+static struct sgx544_tex_fmt
+fmt(enum pipe_format f)
+{
+   struct sgx544_tex_fmt out = {0};
+
+   CHECK(sgx544_tex_format(f, &out), "format %d has no entry", f);
+   return out;
+}
+
+/* the whole image maps one to one onto 0 .. pw * ph - 1, and untwiddle gives
+ * each texel back */
+static void
+check_bijection(unsigned pw, unsigned ph)
+{
+   size_t n = (size_t)pw * ph;
+   unsigned char *seen = calloc(n, 1);
+
+   for (unsigned y = 0; y < ph; y++) {
+      for (unsigned x = 0; x < pw; x++) {
+         size_t i = sgx544_tex_twiddle(x, y, pw, ph);
+         unsigned rx, ry;
+
+         CHECK(i < n, "%ux%u: (%u,%u) -> %zu past the image", pw, ph, x, y, i);
+         if (i >= n)
+            continue;
+         CHECK(!seen[i], "%ux%u: (%u,%u) shares index %zu", pw, ph, x, y, i);
+         seen[i] = 1;
+         sgx544_tex_untwiddle(i, pw, ph, &rx, &ry);
+         CHECK(rx == x && ry == y, "%ux%u: index %zu is (%u,%u), not (%u,%u)", pw, ph, i, rx,
+               ry, x, y);
+      }
+   }
+   free(seen);
+}
+
+static void
+test_pad(void)
+{
+   CHECK(sgx544_tex_pad(17) == 32, "17 -> %u", sgx544_tex_pad(17));
+   CHECK(sgx544_tex_pad(13) == 16, "13 -> %u", sgx544_tex_pad(13));
+   CHECK(sgx544_tex_pad(100) == 128, "100 -> %u", sgx544_tex_pad(100));
+   CHECK(sgx544_tex_pad(30) == 32, "30 -> %u", sgx544_tex_pad(30));
+   CHECK(sgx544_tex_pad(64) == 64, "64 -> %u", sgx544_tex_pad(64));
+   CHECK(sgx544_tex_pad(1) == 1, "1 -> %u", sgx544_tex_pad(1));
+}
+
+/* 17 x 13 is 32 x 16: one square of 16 per 16 columns, x4 on top (the
+ * second square's first texel is index 256) */
+static void
+test_twiddle_17x13(void)
+{
+   const unsigned pw = 32, ph = 16;
+
+   CHECK(sgx544_tex_twiddle(0, 0, pw, ph) == 0, "origin");
+   /* y is the lowest bit, x the next */
+   CHECK(sgx544_tex_twiddle(0, 1, pw, ph) == 1, "y0 is index bit 0");
+   CHECK(sgx544_tex_twiddle(1, 0, pw, ph) == 2, "x0 is index bit 1");
+   CHECK(sgx544_tex_twiddle(0, 2, pw, ph) == 4, "y1 is index bit 2");
+   CHECK(sgx544_tex_twiddle(2, 0, pw, ph) == 8, "x1 is index bit 3");
+   CHECK(sgx544_tex_twiddle(8, 0, pw, ph) == 0x80, "x3 is index bit 7");
+   CHECK(sgx544_tex_twiddle(0, 8, pw, ph) == 0x40, "y3 is index bit 6");
+   /* the squares follow along x */
+   CHECK(sgx544_tex_twiddle(16, 0, pw, ph) == 0x100, "x4 is the square: index bit 8");
+   CHECK(sgx544_tex_twiddle(16, 1, pw, ph) == 0x101, "second square, y0");
+   CHECK(sgx544_tex_twiddle(31, 15, pw, ph) == 0x1ff, "the last texel");
+   /* the real 17 x 13 texels all sit inside it */
+   for (unsigned y = 0; y < 13; y++)
+      for (unsigned x = 0; x < 17; x++)
+         CHECK(sgx544_tex_twiddle(x, y, pw, ph) < (size_t)pw * ph, "(%u,%u) outside", x, y);
+   check_bijection(pw, ph);
+}
+
+/* 100 x 30 is 128 x 32: four squares of 32, at texels 0x0, 0x400, 0x800 and
+ * 0xc00 */
+static void
+test_twiddle_100x30(void)
+{
+   const unsigned pw = 128, ph = 32;
+
+   for (unsigned s = 0; s < 4; s++)
+      CHECK(sgx544_tex_twiddle(s * SIZE_32, 0, pw, ph) == s * SQUARE_TEXELS_32,
+            "square %u starts at %zu", s, sgx544_tex_twiddle(s * SIZE_32, 0, pw, ph));
+   CHECK(sgx544_tex_twiddle(99, 29, pw, ph) ==
+            3 * SQUARE_TEXELS_32 + sgx544_tex_twiddle(99 - 96, 29, SIZE_32, SIZE_32),
+         "(99,29) is in the fourth square, at its place there");
+   check_bijection(pw, ph);
+}
+
+/* a tall image has its squares along y */
+static void
+test_twiddle_tall(void)
+{
+   CHECK(sgx544_tex_twiddle(0, 16, 16, 64) == 0x100, "the second square, down y");
+   CHECK(sgx544_tex_twiddle(0, 48, 16, 64) == 0x300, "the fourth square, down y");
+   check_bijection(16, 64);
+   check_bijection(1, 8);
+   check_bijection(8, 1);
+   check_bijection(1, 1);
+}
+
+/* 64 x 64 is one 12-bit Morton order (no 16 x 16 tiles as on the SGX545) */
+static void
+test_twiddle_64x64(void)
+{
+   for (unsigned y = 0; y < SIZE_64; y++) {
+      for (unsigned x = 0; x < SIZE_64; x++) {
+         size_t want = 0;
+
+         for (unsigned b = 0; b < 6; b++)
+            want |= (size_t)((y >> b) & 1) << (2 * b) | (size_t)((x >> b) & 1) << (2 * b + 1);
+         CHECK(sgx544_tex_twiddle(x, y, SIZE_64, SIZE_64) == want, "(%u,%u): %zu, want %zu", x,
+               y, sgx544_tex_twiddle(x, y, SIZE_64, SIZE_64), want);
+      }
+   }
+   /* the corners that tell a 16 x 16 tiling apart from a Morton order */
+   CHECK(sgx544_tex_twiddle(16, 0, SIZE_64, SIZE_64) == 0x200, "x4 is index bit 9");
+   CHECK(sgx544_tex_twiddle(0, 16, SIZE_64, SIZE_64) == 0x100, "y4 is index bit 8");
+   check_bijection(SIZE_64, SIZE_64);
+}
+
+static void
+test_mip_offsets(void)
+{
+   struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_R8G8B8A8_UNORM);
+
+   for (unsigned l = 0; l < ARRAY_LEN(offsets16); l++)
+      CHECK(sgx544_tex_level_offset(&f, SIZE_16, SIZE_16, l) == offsets16[l],
+            "16x16 level %u at %#zx, want %#zx", l, sgx544_tex_level_offset(&f, SIZE_16, SIZE_16, l),
+            offsets16[l]);
+   CHECK(sgx544_tex_chain_bytes(&f, SIZE_16, SIZE_16, 4) == CHAIN16_BYTES, "16x16 chain %#zx",
+         sgx544_tex_chain_bytes(&f, SIZE_16, SIZE_16, 4));
+   for (unsigned l = 0; l < ARRAY_LEN(offsets32); l++)
+      CHECK(sgx544_tex_level_offset(&f, SIZE_32, SIZE_32, l) == offsets32[l],
+            "32x32 level %u at %#zx, want %#zx", l, sgx544_tex_level_offset(&f, SIZE_32, SIZE_32, l),
+            offsets32[l]);
+   CHECK(sgx544_tex_chain_bytes(&f, SIZE_32, SIZE_32, 5) == CHAIN32_BYTES, "32x32 chain %#zx",
+         sgx544_tex_chain_bytes(&f, SIZE_32, SIZE_32, 5));
+   /* a level's bytes are its padded size */
+   CHECK(sgx544_tex_level_bytes(&f, 17, 13) == 32 * 16 * BYTES_RGBA, "17x13 level");
+   CHECK(sgx544_tex_level_bytes(&f, 100, 30) == 128 * 32 * BYTES_RGBA, "100x30 level");
+}
+
+/* encode then decode returns every texel of the box, in each format; the
+ * padding is left as it was */
+static void
+test_round_trip(void)
+{
+   static const enum pipe_format formats[] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_B5G6R5_UNORM, PIPE_FORMAT_B4G4R4A4_UNORM,
+      PIPE_FORMAT_B5G5R5A1_UNORM, PIPE_FORMAT_L8A8_UNORM,   PIPE_FORMAT_L8_UNORM,
+      PIPE_FORMAT_A8_UNORM,       PIPE_FORMAT_ETC1_RGB8,
+   };
+   const unsigned w = 17, h = 13;
+
+   for (unsigned i = 0; i < ARRAY_LEN(formats); i++) {
+      struct sgx544_tex_fmt f = fmt(formats[i]);
+      unsigned ux = sgx544_tex_units_w(&f, w), uy = sgx544_tex_units_h(&f, h);
+      size_t stride = (size_t)ux * f.unit_bytes, bytes = sgx544_tex_level_bytes(&f, w, h);
+      uint8_t *lin = malloc(stride * uy), *back = calloc(stride * uy, 1), *dev = calloc(bytes, 1);
+
+      for (size_t k = 0; k < stride * uy; k++)
+         lin[k] = (uint8_t)(k * 7 + 3);
+      sgx544_tex_encode_box(&f, w, h, dev, lin, stride, 0, 0, ~0u, ~0u);
+      sgx544_tex_decode_box(&f, w, h, back, stride, dev, 0, 0, ~0u, ~0u);
+      CHECK(!memcmp(lin, back, stride * uy), "format %d does not round-trip", formats[i]);
+      free(lin);
+      free(back);
+      free(dev);
+   }
+}
+
+/* RGB888 is RGBX in memory, with X written 0xff */
+static void
+test_rgbx(void)
+{
+   struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_R8G8B8X8_UNORM);
+   uint8_t lin[2 * 2 * BYTES_RGBA], dev[2 * 2 * BYTES_RGBA];
+
+   memset(lin, 0x11, sizeof(lin));
+   memset(dev, 0, sizeof(dev));
+   sgx544_tex_encode_box(&f, 2, 2, dev, lin, 2 * BYTES_RGBA, 0, 0, 2, 2);
+   for (unsigned t = 0; t < 4; t++)
+      CHECK(dev[t * BYTES_RGBA] == 0x11 && dev[t * BYTES_RGBA + 3] == 0xff,
+            "texel %u: %02x ... %02x", t, dev[t * BYTES_RGBA], dev[t * BYTES_RGBA + 3]);
+}
+
+/* ETC1: 8 bytes a 4 x 4 block, each 32-bit half's four bytes reversed, the
+ * blocks twiddled over the block grid (block (bx, by) at index y0 x0 y1 x1) */
+static void
+test_etc1(void)
+{
+   struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_ETC1_RGB8);
+   const unsigned w = 16, h = 8; /* a 4 x 2 grid of blocks, padded 4 x 2 */
+   uint8_t lin[4 * 2 * 8], dev[4 * 2 * 8];
+
+   CHECK(sgx544_tex_units_w(&f, w) == 4 && sgx544_tex_units_h(&f, h) == 2, "block grid");
+   CHECK(sgx544_tex_level_bytes(&f, w, h) == sizeof(dev), "level bytes");
+   /* a level of 1 x 1 is one block */
+   CHECK(sgx544_tex_level_bytes(&f, 1, 1) == 8, "1x1 level");
+   for (unsigned i = 0; i < sizeof(lin); i++)
+      lin[i] = (uint8_t)i;
+   memset(dev, 0xee, sizeof(dev));
+   sgx544_tex_encode_box(&f, w, h, dev, lin, 4 * 8, 0, 0, w, h);
+   for (unsigned by = 0; by < 2; by++) {
+      for (unsigned bx = 0; bx < 4; bx++) {
+         const uint8_t *in = lin + by * 4 * 8 + bx * 8;
+         const uint8_t *out = dev + sgx544_tex_twiddle(bx, by, 4, 2) * 8;
+         const uint8_t want[8] = {in[3], in[2], in[1], in[0], in[7], in[6], in[5], in[4]};
+
+         CHECK(!memcmp(out, want, 8), "block (%u,%u) at %zu", bx, by,
+               sgx544_tex_twiddle(bx, by, 4, 2));
+      }
+   }
+   /* blocks (0,0) (0,1) (1,0) (1,1) are indices 0 1 2 3 in a 2-block square */
+   CHECK(sgx544_tex_twiddle(0, 1, 4, 2) == 1 && sgx544_tex_twiddle(1, 0, 4, 2) == 2,
+         "y lowest over blocks");
+   CHECK(sgx544_tex_twiddle(2, 0, 4, 2) == 4, "the second square of blocks");
+}
+
+/* T0 to T3 of the scenes round 45 quotes */
+struct words_case {
+   const char *name;
+   enum pipe_format format;
+   unsigned w, h;
+   struct sgx544_tex_state s;
+   uint32_t t0, t1, t3;
+};
+
+#define STATE(ws, wt, mn, mg, mip, mips) \
+   {.wrap_s = (ws), .wrap_t = (wt), .min_linear = (mn), .mag_linear = (mg), \
+    .mip_filter = (mip), .mipmapped = (mips)}
+
+#define BASE_VA 0x1009c000u
+
+static void
+test_words(void)
+{
+   static const struct words_case cases[] = {
+      /* the base scene: 16 x 16 RGBA8888, NEAREST, CLAMP_TO_EDGE, no mips */
+      {"base", PIPE_FORMAT_R8G8B8A8_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0090, 0x0c00f00f, 0x00002000},
+      {"linear", PIPE_FORMAT_R8G8B8A8_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 1, 1, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe1490, 0x0c00f00f, 0x00002000},
+      {"mirror", PIPE_FORMAT_R8G8B8A8_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_MIRROR_REPEAT, PIPE_TEX_WRAP_MIRROR_REPEAT, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0048, 0x0c00f00f, 0x00002000},
+      {"repeat", PIPE_FORMAT_R8G8B8A8_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_REPEAT, PIPE_TEX_WRAP_REPEAT, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0000, 0x0c00f00f, 0x00002000},
+      /* S REPEAT with T CLAMP gives 0x10 */
+      {"s repeat, t clamp", PIPE_FORMAT_R8G8B8A8_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_REPEAT, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0010, 0x0c00f00f, 0x00002000},
+      {"nearest mip nearest", PIPE_FORMAT_R8G8B8A8_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_REPEAT, PIPE_TEX_WRAP_REPEAT, 0, 0, PIPE_TEX_MIPFILTER_NEAREST, 1),
+       0x07f80000, 0x0c00f00f, 0x00002000},
+      {"linear mip linear, mag linear", PIPE_FORMAT_R8G8B8A8_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_REPEAT, PIPE_TEX_WRAP_REPEAT, 1, 1, PIPE_TEX_MIPFILTER_LINEAR, 1),
+       0x07f81600, 0x0c00f00f, 0x00002000},
+      /* a mipmapped texture with min NEAREST keeps the no-mips word */
+      {"chain, min nearest", PIPE_FORMAT_R8G8B8A8_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_REPEAT, PIPE_TEX_WRAP_REPEAT, 0, 0, PIPE_TEX_MIPFILTER_NONE, 1),
+       0x07fe0000, 0x0c00f00f, 0x00002000},
+      /* real sizes, not the padded ones */
+      {"17x13", PIPE_FORMAT_R8G8B8A8_UNORM, 17, 13,
+       STATE(PIPE_TEX_WRAP_REPEAT, PIPE_TEX_WRAP_REPEAT, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0000, 0x0c01000c, 0x00002000},
+      {"100x30", PIPE_FORMAT_R8G8B8A8_UNORM, 100, 30,
+       STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0090, 0x0c06301d, 0x00002000},
+      /* the formats: T1 b24-28, T3 b28-30, T0 b31 */
+      {"rgbx", PIPE_FORMAT_R8G8B8X8_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0090, 0x0c00f00f, 0x00002000},
+      {"565", PIPE_FORMAT_B5G6R5_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0090, 0x0500f00f, 0x10002000},
+      {"4444", PIPE_FORMAT_B4G4R4A4_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0090, 0x0200f00f, 0x10002000},
+      {"5551", PIPE_FORMAT_B5G5R5A1_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0090, 0x0400f00f, 0x10002000},
+      {"la88", PIPE_FORMAT_L8A8_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0090, 0x0700f00f, 0x20002000},
+      {"l8", PIPE_FORMAT_L8_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0090, 0x0000f00f, 0x50002000},
+      {"a8", PIPE_FORMAT_A8_UNORM, 16, 16,
+       STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x07fe0090, 0x0000f00f, 0x60002000},
+      {"etc1", PIPE_FORMAT_ETC1_RGB8, 16, 16,
+       STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0),
+       0x87fe0090, 0x0400f00f, 0x00002000},
+   };
+
+   for (unsigned i = 0; i < ARRAY_LEN(cases); i++) {
+      const struct words_case *c = &cases[i];
+      struct sgx544_tex_fmt f = fmt(c->format);
+      uint32_t t[SGX544_TEX_WORDS] = {0};
+
+      CHECK(sgx544_tex_words_raw(&f, c->w, c->h, &c->s, BASE_VA, t), "%s: no words", c->name);
+      CHECK(t[0] == c->t0, "%s: T0 %#x, want %#x", c->name, t[0], c->t0);
+      CHECK(t[1] == c->t1, "%s: T1 %#x, want %#x", c->name, t[1], c->t1);
+      CHECK(t[2] == BASE_VA, "%s: T2 %#x", c->name, t[2]);
+      CHECK(t[3] == c->t3, "%s: T3 %#x, want %#x", c->name, t[3], c->t3);
+   }
+}
+
+/* what has no word is refused */
+static void
+test_refused(void)
+{
+   struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_R8G8B8A8_UNORM);
+   struct sgx544_tex_state s =
+      STATE(PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_WRAP_REPEAT, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0);
+   uint32_t t[SGX544_TEX_WORDS];
+
+   CHECK(!sgx544_tex_words_raw(&f, 16, 16, &s, BASE_VA, t), "a border wrap has a word");
+   s.wrap_s = PIPE_TEX_WRAP_REPEAT;
+   CHECK(!sgx544_tex_words_raw(&f, SGX544_T1_SIZE_MAX + 1, 16, &s, BASE_VA, t),
+         "a size past T1 has a word");
+   CHECK(sgx544_tex_words_raw(&f, SGX544_T1_SIZE_MAX, 16, &s, BASE_VA, t), "4096 wide has none");
+   CHECK(!sgx544_tex_format(PIPE_FORMAT_B8G8R8A8_UNORM, NULL), "BGRA8 is not a texture here");
+   CHECK(!sgx544_tex_format(PIPE_FORMAT_Z24_UNORM_S8_UINT, NULL), "depth is not a texture here");
+}
+
+/* the same words from gallium's state: a 16 x 16 texture with 5 levels, a
+ * view of all of them and of the last 3 (the view's first level sets the size) */
+static void
+test_pipe_state(void)
+{
+   struct pipe_resource res = {
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM, .width0 = 16, .height0 = 16, .depth0 = 1,
+      .array_size = 1, .last_level = 4, .target = PIPE_TEXTURE_2D,
+   };
+   struct pipe_sampler_view view = {.texture = &res, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+                                    .target = PIPE_TEXTURE_2D};
+   struct pipe_sampler_state ss = {
+      .wrap_s = PIPE_TEX_WRAP_REPEAT, .wrap_t = PIPE_TEX_WRAP_REPEAT,
+      .min_img_filter = PIPE_TEX_FILTER_LINEAR, .mag_img_filter = PIPE_TEX_FILTER_LINEAR,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR,
+   };
+   uint32_t t[SGX544_TEX_WORDS];
+
+   view.u.tex.first_level = 0;
+   view.u.tex.last_level = 4;
+   CHECK(sgx544_tex_words(&view, &ss, BASE_VA, t), "no words");
+   CHECK(t[0] == 0x07f81600 && t[1] == 0x0c00f00f, "T0 %#x T1 %#x", t[0], t[1]);
+   /* one level: no mipmaps whatever the filter */
+   view.u.tex.last_level = 0;
+   CHECK(sgx544_tex_words(&view, &ss, BASE_VA, t), "no words");
+   CHECK(t[0] == 0x07fe1400, "one level: T0 %#x", t[0]);
+   /* from level 2: the 4 x 4 size */
+   view.u.tex.first_level = 2;
+   view.u.tex.last_level = 4;
+   CHECK(sgx544_tex_words(&view, &ss, BASE_VA, t), "no words");
+   CHECK(t[1] == 0x0c003003, "level 2: T1 %#x", t[1]);
+}
+
+int
+main(void)
+{
+   test_pad();
+   test_twiddle_17x13();
+   test_twiddle_100x30();
+   test_twiddle_tall();
+   test_twiddle_64x64();
+   test_mip_offsets();
+   test_round_trip();
+   test_rgbx();
+   test_etc1();
+   test_words();
+   test_refused();
+   test_pipe_state();
+   if (failures) {
+      printf("%d failures\n", failures);
+      return 1;
+   }
+   printf("sgx_tex544: all passed\n");
+   return 0;
+}

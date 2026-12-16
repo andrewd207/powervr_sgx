@@ -522,8 +522,9 @@ void sgx_assign_varyings(struct nir_shader *nir, bool vertex,
  * re-placed in their order, sharing sets
  * (sgx_varying.comp); set_comps follows. Deterministic in the list, so two
  * stages with the same list agree. Anything that already fits is left as it
- * is. False: more than 10 x 4 components */
-bool sgx_pack_varyings(struct sgx_varyings *v);
+ * is unless pack_shared (USSE2: pack scalars into shared sets to save the
+ * pixel task's registers). False: more than 10 x 4 components */
+bool sgx_pack_varyings(struct sgx_varyings *v, bool pack_shared);
 
 /* GL user clip planes per pixel: discard where any plane in ucp_enables
  * has a negative distance. The distances are the vertex shader's clip

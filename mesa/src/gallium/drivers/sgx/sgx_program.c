@@ -1460,9 +1460,41 @@ demote_sample_noperspective(nir_shader *nir)
  * moves up one set.  legacy_flat: a flat built-in is flat (flat_only_inputs
  * fetches it from the provoking vertex); not on the SGX530, whose draw
  * module handles flat shading itself. */
+/* a fragment input the lowered program loads: its loads name the slot, not
+ * the variable, so the variable's uses are the loads in its slots */
+static bool
+frag_input_used(nir_shader *nir, nir_variable *var)
+{
+   int loc = var->data.location;
+   unsigned slots = glsl_count_vec4_slots(var->type, false, false);
+
+   if (loc < 0)
+      return false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+
+            if (in->intrinsic == nir_intrinsic_load_input ||
+                in->intrinsic == nir_intrinsic_load_interpolated_input) {
+               int l = nir_intrinsic_io_semantics(in).location;
+               if (l >= loc && l < loc + (int)slots)
+                  return true;
+            } else if (in->intrinsic == nir_intrinsic_load_deref) {
+               if (nir_deref_instr_get_variable(nir_src_as_deref(in->src[0])) == var)
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 static void
 assign_varyings(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
-                bool legacy_flat)
+                bool legacy_flat, bool pack_shared)
 {
    nir_variable_mode mode = nir->info.stage == MESA_SHADER_VERTEX
                                ? nir_var_shader_out
@@ -1483,6 +1515,9 @@ assign_varyings(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
           var->data.location == VARYING_SLOT_PSIZ)
          psize = true;
       if (var->data.location < VARYING_SLOT_VAR0 || n == ARRAY_SIZE(vars))
+         continue;
+      if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+          !frag_input_used(nir, var))
          continue;
       vars[n++] = var;
       for (unsigned r = 0; r < glsl_count_vec4_slots(var->type, false, false);
@@ -1633,7 +1668,7 @@ assign_varyings(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
    vary->point_size = sprite;
    if (sprite)
       vary->set_comps[0] = 2;
-   vary->overflow = !sgx_pack_varyings(vary);
+   vary->overflow = !sgx_pack_varyings(vary, pack_shared);
    if (vary->overflow && !warned) {
       fprintf(stderr, "sgx: varyings past ten sets of four components\n");
       warned = true;
@@ -5002,7 +5037,8 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    if (getenv(DEP_CLAMP_ENV) && nir->info.stage == MESA_SHADER_FRAGMENT)
       nir_shader_instructions_pass(nir, clamp_dep_coord, nir_metadata_control_flow, NULL);
    /* (names the variables the way the list does) */
-   assign_varyings(nir, &vary, false, !screen->core->host_tiled);
+   assign_varyings(nir, &vary, false, !screen->core->host_tiled,
+                   screen->core->usse == SGX_USSE2);
    bool sprite = fs_vary && fs_vary->point_size;
    if (fs_vary) {
       bool psize = vary.point_size;

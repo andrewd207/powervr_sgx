@@ -3250,6 +3250,30 @@ usse2_ftrunc_instr(nir_builder *b, nir_alu_instr *alu, void *data)
    return true;
 }
 
+/* a float boolean's two values (the testmask writes exactly these) */
+#define USSE2_BOOL_TRUE_F  1.0f
+#define USSE2_BOOL_FALSE_F 0.0f
+
+/* USSE2: a select on a float boolean as arithmetic, c * a + (1 - c) * b, with
+ * c made exactly 1.0 or 0.0 first (sne against zero: the testmask's 1.0 /
+ * 0.0, usse2-isa.md). It is exact for finite a and b: c = 1 gives a + 0 * b,
+ * c = 0 gives 0 * a + b; an infinite or NaN arm leaks into the other. The
+ * backend has no select yet (the class 0x05 and 0x07 selects' writes are
+ * not decoded, usse2-isa.md). */
+static bool
+usse2_fcsel_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_fcsel || alu->def.bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *c = nir_sne(b, nir_ssa_for_alu_src(b, alu, 0), nir_imm_float(b, USSE2_BOOL_FALSE_F));
+   nir_def *x = nir_ssa_for_alu_src(b, alu, 1);
+   nir_def *y = nir_ssa_for_alu_src(b, alu, 2);
+   nir_def *rest = nir_fmul(b, nir_fsub(b, nir_imm_float(b, USSE2_BOOL_TRUE_F), c), y);
+   nir_def_replace(&alu->def, nir_ffma(b, c, x, rest));
+   return true;
+}
+
 /* The constant term of the polygon offset, added after the divide by w (GL
  * 2.0 §3.5.4): the ISP adds units * r to z before its own divide by w, so a
  * pixel got units * r / w — nothing at w = 1 for one unit, thousands of
@@ -3494,6 +3518,10 @@ sgx_lower(struct sgx_ctx *c)
                nir_metadata_control_flow, NULL);
    if (c->opts->usse2)
       NIR_PASS(_, s, nir_shader_alu_pass, usse2_ftrunc_instr,
+               nir_metadata_control_flow, NULL);
+   /* (after the bool lowering: bcsel is fcsel on a 1.0 / 0.0 float there) */
+   if (c->opts->usse2)
+      NIR_PASS(_, s, nir_shader_alu_pass, usse2_fcsel_instr,
                nir_metadata_control_flow, NULL);
 
    NIR_PASS(_, s, nir_convert_from_ssa, true, false);

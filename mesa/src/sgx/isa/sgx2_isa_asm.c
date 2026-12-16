@@ -1411,10 +1411,17 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
    if (I->opc == SGX2_ISA_OPC_STR &&
        (I->src[1].file != SGX2_ISA_FILE_R || I->src[1].fmt))
       return fail(&c, "str's source is a temporary%s", "");
-   /* a slot whose field counts register pairs takes an even number */
+   /* a slot whose field counts register pairs takes an even number; smp's
+    * pair sources also take the internal registers i0-i3 (r124-r127), which
+    * are fields 124-127 (usse2-isa.md "Register numbering by class") */
    for (unsigned k = 0; k < 4; k++) {
       const struct sgx2_isa_src *o = k ? &I->src[k - 1] : &I->dst;
-      if (counts_pairs(I, k, o) && o->num % SGX2_ISA_REGS_PER_PAIR) {
+      bool smp_pair = I->opc == SGX2_ISA_OPC_SMP && k != 0;
+      bool internal = smp_pair && o->file == SGX2_ISA_FILE_R &&
+                      o->num >= SGX2_ISA_MOVI_DST_VAL_I0 &&
+                      o->num < SGX2_ISA_MOVI_DST_VAL_I0 + SGX2_ISA_I_REGS;
+      if (counts_pairs(I, k, o) && !internal &&
+          o->num % SGX2_ISA_REGS_PER_PAIR) {
          char num[16];
          snprintf(num, sizeof(num), "r%u", o->num);
          return fail(&c, "this field counts register pairs: %s is odd", num);

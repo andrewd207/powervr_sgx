@@ -256,6 +256,12 @@ smp.2d pa2, pa0, sa0                           ; e0400000 e0010484
 # the operands do not fit the main program's window (pair 5, pair 10, the
 # state in pa, the lod source the unused pattern for a replace lod)
 smp.2d.lod pa10, pa10, pa0, #0 [skipinv]       ; a1414000 e0810684
+# the internal register i0 is the coordinate field's 124 (hardware, 2026-12-16);
+# i0 and r124 are the same register and assemble the compiler's cube word
+smp.3d r0, r124, sa0                           ; e01f0000 e0010800
+smp.3d r0, i0, sa0 == smp.3d r0, r124, sa0
+smp.3d pa0, r124, sa0                          ; e01f0000 e0010880
+smp.3d pa0, i0, sa0 == smp.3d pa0, r124, sa0
 
 # --- usse2-isa.md: the lowp classes, "The lowp classes" -----------------------
 # the census words, one op per shader; usse1-fit: every word decodes with the

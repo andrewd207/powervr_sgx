@@ -249,7 +249,10 @@ fuzz(unsigned n, unsigned *count)
       uint64_t w2 = sgx2_isa_encode(&I, 0);
       if (w2 != w) {
          sgx2_disasm_one(w2, 0, dis2, sizeof(dis2));
-         if (fails++ < 40)
+         /* The smp coordinate's internal-register alias (fields 124-127,
+          * r124-r127) and pair fields 62-63 print the same r124/r126 text;
+          * a re-encode that decodes to the same text is that alias. */
+         if (!same_text(dis, dis2) && fails++ < 40)
             fprintf(stderr, "fuzz: %08x %08x: %s -> %08x %08x %s\n",
                     (uint32_t)w, (uint32_t)(w >> 32), dis, (uint32_t)w2,
                     (uint32_t)(w2 >> 32), dis2);

@@ -506,7 +506,13 @@ sgxws_544_build(struct sgxws_ctx *c)
       struct sgx544_ta_draw *d = &f->draws[i];
       uint32_t pri[SGX544_PRIMARY_SAMPLED_WORDS_MAX], pds[SGX544_OBJ_PDS_WORDS];
       uint32_t block[SGX544_TA_BLOCK_WORDS], task[SGX544_TA_STATE_TASK_WORDS], pri_va;
-      uint32_t task_w0 = sgx544_doutu_w0(&f->code, r->use_fs, r->fs_temps);
+      /* SGX_FS_DOUTU_TEMPS_EXTRA=N and SGX_FS_WINDOW_EXTRA=N (probes): the DOUTU word's temporaries
+       * count, or the pctl window, gets N registers more than the program needs, to show which
+       * of the two the hardware allocates by */
+      const char *doutu_extra = getenv("SGX_FS_DOUTU_TEMPS_EXTRA");
+      const char *window_extra = getenv("SGX_FS_WINDOW_EXTRA");
+      uint32_t task_w0 = sgx544_doutu_w0(&f->code, r->use_fs,
+                                         r->fs_temps + (doutu_extra ? (unsigned)atoi(doutu_extra) : 0));
       unsigned pri_words = SGX544_PRIMARY_WORDS, pa_regs = 0;
 
       unsigned pri_data_words = SGX544_PRIMARY_DATA_ROWS * SGX544_PDS_ROW_WORDS;
@@ -540,7 +546,16 @@ sgxws_544_build(struct sgxws_ctx *c)
       if (!pri_va)
          return -ENOMEM;
       pds[SGX544_OBJ_SECONDARY_WORD] = sgx544_pds_state_word(f->va.pds_secondary);
-      if (!sgx544_pctl_iterated(r->fs_temps, pa_regs,
+      unsigned win_temps = r->fs_temps;
+
+      if (window_extra) {
+         unsigned room = SGX544_PCTL_WINDOW_UNITS_MAX * SGX544_PCTL_WINDOW_REGS_PER_UNIT;
+         unsigned used = r->fs_temps + MAX2(pa_regs, SGX544_PIXEL_TASK_PA_REGS);
+
+         /* never past the window the field reaches */
+         win_temps += MIN2((unsigned)atoi(window_extra), room > used ? room - used : 0);
+      }
+      if (!sgx544_pctl_iterated(win_temps, pa_regs,
                                 r->n_samples ? (r->samples[0].iterate && !r->samples[0].iter_f16 ? 2 : 1)
                                              : r->n_iters,
                                 &pds[SGX544_OBJ_PCTL_WORD])) {

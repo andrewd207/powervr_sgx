@@ -549,6 +549,7 @@ shader(GLenum type, const char *src)
  * times the target (size=128x128 reads level 1); every level has its own contents.
  */
 #define TEX_TARGET_PX     64
+#define TEX_TARGET_MAX_PX 256 /* "target=N" (the dEQP wrap tests draw 256 x 256) */
 #define TEX_UV_LO         -0.5f
 #define TEX_UV_HI         1.5f
 #define TEX_EDGE_SHIFT_TEXELS 0.25f
@@ -1098,18 +1099,22 @@ tex_main(int argc, char **argv)
    int linear = 0, mips = 0;
    enum tex_op op = TEXOP_PLAIN;
    GLenum wrap = GL_REPEAT;
+   unsigned tp = TEX_TARGET_PX; /* "target=N": the pbuffer's side */
    unsigned w = TEX_TARGET_PX, h = TEX_TARGET_PX, n_levels = 1, bad = 0;
+   float vt_lo = 0, vt_hi = 0;  /* "vt=LO,HI": the t range, when it is not the s one */
+   int has_vt = 0;
+   unsigned vp_x = 0, vp_w = 0;  /* "vpx=X,W": only this stripe of the target is drawn and checked */
    static struct tex_level lv[TEX_LEVELS_MAX];
    int dump_row = -1, alts = 0;
    const char *raw_path = NULL;
    float uv_lo = TEX_UV_LO, uv_hi = TEX_UV_HI; /* "uv=LO,HI": the coordinate range over the target */
    unsigned alt_worst[TEXALT_COUNT] = {0}, alt_bad[TEXALT_COUNT] = {0};
    unsigned tol_nearest = TEX_TOL_NEAREST, tol_linear = TEX_TOL_LINEAR;
-   static unsigned char px[TEX_TARGET_PX * TEX_TARGET_PX * 4];
+   static unsigned char px[TEX_TARGET_MAX_PX * TEX_TARGET_MAX_PX * 4];
    static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
                                   EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
                                   EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
-   static const EGLint sattr[] = {EGL_WIDTH, TEX_TARGET_PX, EGL_HEIGHT, TEX_TARGET_PX, EGL_NONE};
+   EGLint sattr[] = {EGL_WIDTH, 0, EGL_HEIGHT, 0, EGL_NONE};
    static const EGLint xattr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
    EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
    EGLConfig cfg;
@@ -1149,6 +1154,15 @@ tex_main(int argc, char **argv)
       } else if (!strncmp(argv[i], "uv=", 3)) {
          if (sscanf(argv[i] + 3, "%f,%f", &uv_lo, &uv_hi) != 2)
             uv_lo = TEX_UV_LO, uv_hi = TEX_UV_HI;
+      } else if (!strncmp(argv[i], "target=", 7)) {
+         tp = strtoul(argv[i] + 7, NULL, 10);
+         if (tp < 8 || tp > TEX_TARGET_MAX_PX)
+            tp = TEX_TARGET_PX;
+      } else if (!strncmp(argv[i], "vt=", 3)) {
+         has_vt = sscanf(argv[i] + 3, "%f,%f", &vt_lo, &vt_hi) == 2;
+      } else if (!strncmp(argv[i], "vpx=", 4)) {
+         if (sscanf(argv[i] + 4, "%u,%u", &vp_x, &vp_w) != 2)
+            vp_x = vp_w = 0;
       } else if (!strncmp(argv[i], "raw=", 4)) {
          raw_path = argv[i] + 4;
       } else if (!strcmp(argv[i], "op=mul")) {
@@ -1164,14 +1178,14 @@ tex_main(int argc, char **argv)
    if (!f || !w || !h || w > SIZE_PX_MAX || h > SIZE_PX_MAX ||
        (f->kind == TEXK_ETC1 && (w % 4 || h % 4 || mips))) {
       fprintf(stderr, "usage: sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 "
-                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep|col|colm] [dep] [alt] [row=N] [raw=FILE] [uv=LO,HI]\n"
+                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep|col|colm] [dep] [alt] [row=N] [raw=FILE] [uv=LO,HI] [vt=LO,HI] [target=N] [vpx=X,W]\n"
                       "  (etc1: sides a multiple of 4, no mips)\n");
       return 2;
    }
    if (mips) {
       /* the chain down to 1 x 1, and the level the reference reads: the one
        * a pixel's footprint in texels (a power of two) names */
-      float rho = (float)(w > h ? w : h) / TEX_TARGET_PX;
+      float rho = (float)(w > h ? w : h) / tp;
 
       for (unsigned cw = w, ch = h; cw > 1 || ch > 1; n_levels++)
          cw = cw > 1 ? cw / 2 : 1, ch = ch > 1 ? ch / 2 : 1;
@@ -1180,8 +1194,8 @@ tex_main(int argc, char **argv)
    }
    u0 = mips ? 0.0f : uv_lo + TEX_EDGE_SHIFT_TEXELS / w;
    u1 = mips ? 1.0f : uv_hi + TEX_EDGE_SHIFT_TEXELS / w;
-   v0 = mips ? 0.0f : uv_lo + TEX_EDGE_SHIFT_TEXELS / h;
-   v1 = mips ? 1.0f : uv_hi + TEX_EDGE_SHIFT_TEXELS / h;
+   v0 = mips ? 0.0f : (has_vt ? vt_lo : uv_lo) + TEX_EDGE_SHIFT_TEXELS / h;
+   v1 = mips ? 1.0f : (has_vt ? vt_hi : uv_hi) + TEX_EDGE_SHIFT_TEXELS / h;
    for (unsigned k = 0; k < 4; k++)
       quad_uv[k][0] = k & 1 ? u1 : u0, quad_uv[k][1] = k & 2 ? v1 : v0;
 
@@ -1190,6 +1204,7 @@ tex_main(int argc, char **argv)
       return 2;
    }
    eglBindAPI(EGL_OPENGL_ES_API);
+   sattr[1] = sattr[3] = (EGLint)tp;
    EGLSurface surf = eglCreatePbufferSurface(dpy, cfg, sattr);
    EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xattr);
 
@@ -1227,7 +1242,9 @@ tex_main(int argc, char **argv)
    glLinkProgram(prog);
    glUseProgram(prog);
    glUniform1i(glGetUniformLocation(prog, "s"), 0);
-   glViewport(0, 0, TEX_TARGET_PX, TEX_TARGET_PX);
+   if (!vp_w)
+      vp_w = tp;
+   glViewport(vp_x, 0, vp_w, tp);
    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
    glClear(GL_COLOR_BUFFER_BIT);
    glEnableVertexAttribArray(0);
@@ -1242,7 +1259,7 @@ tex_main(int argc, char **argv)
       glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 0, quad_col);
    }
    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
-   glReadPixels(0, 0, TEX_TARGET_PX, TEX_TARGET_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   glReadPixels(0, 0, tp, tp, GL_RGBA, GL_UNSIGNED_BYTE, px);
 
    if (raw_path) {
       /* every pixel as read back (RGBA bytes, rows from the bottom), for a fit on the PC */
@@ -1253,11 +1270,11 @@ tex_main(int argc, char **argv)
          fclose(rf);
       }
    }
-   for (unsigned y = 0; y < TEX_TARGET_PX; y++) {
-      for (unsigned x = 0; x < TEX_TARGET_PX; x++) {
-         float s[4], u = u0 + (u1 - u0) * (x + 0.5f) / TEX_TARGET_PX,
-               v = v0 + (v1 - v0) * (y + 0.5f) / TEX_TARGET_PX;
-         const unsigned char *p = px + 4 * (y * TEX_TARGET_PX + x);
+   for (unsigned y = 0; y < tp; y++) {
+      for (unsigned x = vp_x; x < vp_x + vp_w; x++) {
+         float s[4], u = u0 + (u1 - u0) * (x - vp_x + 0.5f) / vp_w,
+               v = v0 + (v1 - v0) * (y + 0.5f) / tp;
+         const unsigned char *p = px + 4 * (y * tp + x);
          unsigned off = 0, tol = linear ? tol_linear : tol_nearest;
 
          if (op == TEXOP_DEP)
@@ -1303,7 +1320,7 @@ tex_main(int argc, char **argv)
    printf("sgx_tri544 (tex=%s %ux%u, filter=%s, wrap=%s%s, op=%s, level %u): %u of %u pixels off by more than %u, "
           "the largest %u; glGetError %#x\n", f->name, w, h, linear ? "linear" : "nearest",
           wrap == GL_REPEAT ? "repeat" : wrap == GL_MIRRORED_REPEAT ? "mirror" : "clamp",
-          mips ? ", mips" : "", op == TEXOP_MUL ? "mul" : op == TEXOP_DEP ? "dep" : op == TEXOP_COL ? "col" : op == TEXOP_COLM ? "colm" : "plain", lvl_ref, bad, TEX_TARGET_PX * TEX_TARGET_PX,
+          mips ? ", mips" : "", op == TEXOP_MUL ? "mul" : op == TEXOP_DEP ? "dep" : op == TEXOP_COL ? "col" : op == TEXOP_COLM ? "colm" : "plain", lvl_ref, bad, tp * tp,
           linear ? tol_linear : tol_nearest, worst, glGetError());
    if (alts)
       for (unsigned m = 0; m < TEXALT_COUNT; m++)

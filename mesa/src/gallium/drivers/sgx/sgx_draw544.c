@@ -245,6 +245,8 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
 
    simple_mtx_lock(&screen->lock);
    if (sgx_draw_begin_frame(ctx)) {
+      SGX_DBG(DRAW, "SGX544: the draw's pixel program declares %u temporaries and %u pa registers (the window's units are made from these, plus the probes' extras)\n",
+              fs->prog.temps, MAX2(fs->prog.pa544, fs->prog.pa_dwords));
       struct sgxws_state st;
       struct sgxws_draw d = {
          .prim = SGXWS_TRIANGLES,

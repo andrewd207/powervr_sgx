@@ -4675,8 +4675,8 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        * pa pair at the window's top), in fours (sgx544_pctl_iterated) */
       unsigned pa = MAX2(MAX2(out->n_pa, 2u), 0u);
 
-      SGX_DBG(DRAW, "pixel program: highest temporary named r%d, %u declared (allocator %u), %u pa, window %u registers%s\n",
-              (int)out->n_temps_used - 1, so->prog.temps, out->n_temps, out->n_pa, ALIGN_POT(so->prog.temps + pa, 4u),
+      SGX_DBG(DRAW, "pixel program (%s): highest temporary named r%d, %u declared (allocator %u), %u pa, window %u registers%s\n",
+              ctx->usse2_spec.specialised ? "specialised for the draw" : "trial, no texture words", (int)out->n_temps_used - 1, so->prog.temps, out->n_temps, out->n_pa, ALIGN_POT(so->prog.temps + pa, 4u),
               out->dep_tex_read ? ", with dependent reads" : "");
    }
    if (vertex) {

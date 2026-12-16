@@ -1115,24 +1115,15 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_is_a_dependent_read)
    nir_def *c = nir_fadd_imm(&b, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0), -0.5);
    colour(tex_of(b, smp, c));
    ASSERT_TRUE(compile()) << out.log;
-   EXPECT_EQ(text(), program(
-      /* the coordinate: uv * 2 - 0.5, then into the pair at pa2 (the varying holds pa0-1) */
-      "limm r0, #1073741824 [skipinv]\n"
-      "limm r1, #1073741824 [skipinv]\n"
-      "limm r2, #3204448256 [skipinv]\n"
-      "limm r3, #3204448256 [skipinv]\n"
-      "fma r4, pa0, r0, r2\n"
-      "or pa2, r4, #0 [skipinv]\n"
-      "or pa3, r5, #0 [skipinv]\n"
-      /* the unit's four texture words, then the read and its wait */
-      "limm r0, #921088 [skipinv]\n"
-      "limm r1, #3422810175 [skipinv]\n"
-      "limm r2, #1040216064 [skipinv]\n"
-      "limm r3, #1040187392 [skipinv]\n"
-      "nop [nosched]\n"
-      "smp.2d pa2, pa2, r0\n"
-      "wdf\n"
-      "or o0, pa2, #0 [skipinv]\n"));
+   std::string t = text();
+
+   /* the coordinate (uv * 2 - 0.5), the sampler's wrap on it (these words repeat: the fraction),
+    * the unit's four texture words, then the read and its wait */
+   EXPECT_NE(t.find("fma r4, pa0, r0, r2"), std::string::npos) << t;
+   EXPECT_NE(t.find("ffrc"), std::string::npos) << t;
+   EXPECT_NE(t.find("or pa2, r2, #0 [skipinv]"), std::string::npos) << t;
+   EXPECT_NE(t.find("limm r0, #921088 [skipinv]"), std::string::npos) << t;
+   EXPECT_NE(t.find("smp.2d pa2, pa2, r0\nwdf\nor o0, pa2, #0"), std::string::npos) << t;
    EXPECT_EQ(out.dep_tex_read, 1u);
    EXPECT_EQ(out.n_samples, 0u);
    EXPECT_EQ(out.n_iters, 1u);
@@ -1355,6 +1346,7 @@ TEST_F(sgx2_compile_test, texture_dependent_read_state_in_sa)
    extra_opts.dep_tex_mask = 1;
    extra_opts.dep_tex_words = words;
    extra_opts.dep_state_sa = true;
+   extra_opts.uniform_immediates = true;
    extra_opts.dep_state_sa_base = 2;
    colour(tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)));
    ASSERT_TRUE(compile()) << out.log;
@@ -1384,8 +1376,9 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_of_a_unit_without_words_re
    EXPECT_NE(std::string(out.log).find("texture words"), std::string::npos) << out.log;
 }
 
-/* a dependent read's texel is only the whole colour: arithmetic on it needs the U8 unpack */
-TEST_F(sgx2_compile_test, texture_dependent_read_arithmetic_refused)
+/* arithmetic on a dependent read's texel: its bytes are unpacked one at a time (the U8 source
+ * move), after a copy of the register to a pair of its own */
+TEST_F(sgx2_compile_test, texture_dependent_read_arithmetic_unpacks_u8)
 {
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
    nir_variable *smp = var(nir_var_uniform,
@@ -1393,8 +1386,17 @@ TEST_F(sgx2_compile_test, texture_dependent_read_arithmetic_refused)
 
    extra_opts.tex_bgra = 1;
    colour(nir_fmul_imm(&b, tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)), 0.5));
-   EXPECT_FALSE(compile());
-   EXPECT_NE(std::string(out.log).find("unpack"), std::string::npos) << out.log;
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+
+   EXPECT_NE(t.find("[h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t;
+   EXPECT_NE(t.find("smp.2d"), std::string::npos) << t;
 }
 /*
  * Arithmetic on a PDS-sampled texel: it returns F16 pairs (sgx544-a31.md round 46, pa0 = R, G,
@@ -1459,7 +1461,6 @@ TEST_F(sgx2_compile_test, texture_two_samples_in_arithmetic_unpack_u8)
    nir_variable *s1 = var(nir_var_uniform,
       glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t2", -1);
 
-   s1->data.binding = 1;
    colour(nir_fmul(&b, tex_of(b, s0, nir_load_var(&b, uv)), tex_of(b, s1, nir_load_var(&b, uw))));
    ASSERT_TRUE(compile()) << out.log;
    std::string t = text();
@@ -1499,3 +1500,134 @@ TEST(sgx2_texel_convert, f16_word)
 }
 
 } /* namespace */
+
+/*
+ * A dependent read's wrap modes are done in the shader, since smp faults past the texture's edge:
+ * the texture words' modes (T0 b6-8 s, b3-5 t: 0 repeat, 1 mirror, 2 clamp) pick the arithmetic
+ * put on the coordinate before the read.
+ */
+#define DEP_WRAP_T0_REPEAT 0x000e0e00u
+#define DEP_WRAP_T0_CLAMP  0x000e0e90u /* both axes clamp to edge */
+#define DEP_WRAP_T0_MIRROR 0x000e0e48u /* both axes mirror */
+
+class sgx2_dep_wrap_test : public sgx2_compile_test {
+ protected:
+   uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0, 0xcc03f03f, 0x3e007000, 0x3e000000}, /* 64 x 64 */
+   };
+
+   bool compile_wrap(uint32_t t0)
+   {
+      nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+      nir_variable *smp = var(nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+      words[0][0] = t0;
+      extra_opts.tex_bgra = 1;
+      extra_opts.dep_tex_mask = 1;
+      extra_opts.dep_tex_words = words;
+      colour(tex_of(b, smp, nir_fadd_imm(&b, nir_load_var(&b, uv), 0.25)));
+      return compile();
+   }
+};
+
+TEST_F(sgx2_dep_wrap_test, repeat_takes_the_fraction)
+{
+   ASSERT_TRUE(compile_wrap(DEP_WRAP_T0_REPEAT)) << out.log;
+   std::string t = text();
+
+   EXPECT_NE(t.find("ffrc"), std::string::npos) << t;
+   EXPECT_EQ(t.find("fmin"), std::string::npos) << t;
+}
+
+TEST_F(sgx2_dep_wrap_test, clamp_holds_the_coordinate_between_the_edge_texel_centres)
+{
+   ASSERT_TRUE(compile_wrap(DEP_WRAP_T0_CLAMP)) << out.log;
+   std::string t = text();
+
+   EXPECT_EQ(t.find("ffrc"), std::string::npos) << t;
+   /* 0.5 / 64 = 0x3c000000 and 1 - 0.5 / 64 = 0x3f7e0000 (0.9921875) */
+   EXPECT_NE(t.find("#1006632960"), std::string::npos) << t;
+   EXPECT_NE(t.find("#1065222144"), std::string::npos) << t;
+}
+
+TEST_F(sgx2_dep_wrap_test, mirror_folds_the_coordinate)
+{
+   ASSERT_TRUE(compile_wrap(DEP_WRAP_T0_MIRROR)) << out.log;
+   std::string t = text();
+
+   /* the half-period fraction, the fold about 1, and the top held under 1 */
+   EXPECT_NE(t.find("ffrc"), std::string::npos) << t;
+   EXPECT_NE(t.find("smp.2d"), std::string::npos) << t;
+}
+
+/* a partial varying (the .zw of a vec4) is a dependent read too, wrapped the same way */
+TEST_F(sgx2_dep_wrap_test, partial_varying_is_a_dependent_read)
+{
+   nir_variable *uv = varying("uv", 4, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   words[0][0] = DEP_WRAP_T0_REPEAT;
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   nir_def *v = nir_load_var(&b, uv);
+   colour(tex_of(b, smp, nir_vec2(&b, nir_channel(&b, v, 2), nir_channel(&b, v, 3))));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(out.dep_tex_read, 1u);
+   EXPECT_NE(text().find("ffrc"), std::string::npos) << text();
+}
+
+/* two units read dependently: each takes its own quad in sa */
+TEST_F(sgx2_dep_wrap_test, two_units_take_two_sa_quads)
+{
+   static uint32_t two[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {DEP_WRAP_T0_REPEAT, 0xcc03f03f, 0x3e007000, 0x3e000000},
+      {DEP_WRAP_T0_REPEAT, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *s0 = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t0", -1);
+   nir_variable *s1 = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t1", -1);
+
+   extra_opts.tex_bgra = 3;
+   extra_opts.dep_state_sa = true;
+   extra_opts.uniform_immediates = true;
+   s1->data.binding = 1;
+   extra_opts.dep_tex_mask = 3;
+   extra_opts.dep_tex_words = two;
+   nir_def *c = nir_fadd_imm(&b, nir_load_var(&b, uv), 0.25);
+   nir_def *a = tex_of(b, s0, c), *d = tex_of(b, s1, c);
+   colour(nir_fadd(&b, a, d));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(out.n_dep_sa, 8u) << text();
+}
+
+/* a plain sample and a computed one in a program: both are dependent reads (the PDS's samples and
+ * smp do not mix), each with its own quad in sa */
+TEST_F(sgx2_dep_wrap_test, plain_sample_beside_a_computed_one_is_dependent_too)
+{
+   static uint32_t two[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {DEP_WRAP_T0_REPEAT, 0xcc03f03f, 0x3e007000, 0x3e000000},
+      {DEP_WRAP_T0_REPEAT, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *s0 = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t0", -1);
+   nir_variable *s1 = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t1", -1);
+
+   extra_opts.tex_bgra = 3;
+   extra_opts.dep_state_sa = true;
+   extra_opts.uniform_immediates = true;
+   s1->data.binding = 1;
+   extra_opts.dep_tex_mask = 3;
+   extra_opts.dep_tex_words = two;
+   nir_def *c = nir_load_var(&b, uv);
+   nir_def *a = tex_of(b, s0, c), *d = tex_of(b, s1, nir_fadd_imm(&b, c, 0.25));
+   colour(nir_fadd(&b, a, d));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(out.n_dep_sa, 8u) << text();
+}

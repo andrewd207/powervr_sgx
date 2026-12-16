@@ -4783,6 +4783,9 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * screen's, so GLSL ES 1.00 programs come with integers then too */
    opts.native_integers = so->native_integers =
       screen->base.shader_caps[nir->info.stage].integers;
+   /* (usse2 is set early: the texture lowering of a USSE2 core divides a projective read's
+    * coordinate, which makes it a dependent read) */
+   opts.usse2 = screen->core->usse == SGX_USSE2;
    /* uniform block n's address in constant SGX_K_UBO + n (fill_consts) */
    if (nir->info.num_ubos)
       opts.ubo_base_k = SGX_K_UBO;

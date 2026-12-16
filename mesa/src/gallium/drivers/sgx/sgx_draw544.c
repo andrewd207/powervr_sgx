@@ -22,6 +22,8 @@
 #include "sgx_program.h"
 #include "sgx_resource.h"
 #include "sgx_screen.h"
+#include "sgx_tex544.h"
+#include "sgx_texture.h"
 
 #define VEC4_DWORDS 4u
 
@@ -68,9 +70,44 @@ index_at(const struct pipe_draw_info *info, const void *idx, unsigned i)
    }
 }
 
+/* The words of the textures the fragment program samples, sample k's in tex[k]
+ * (sgx_tex544.h): false, saying why once, when a unit's texture is not one the
+ * SGX544 samples. */
+static bool
+sample_words(struct sgx_context *ctx, const struct sgx_pipe_shader *fs,
+             uint32_t tex[SGXWS_544_SAMPLES_MAX][SGX544_TEX_WORDS])
+{
+   for (unsigned k = 0; k < fs->prog.n_sample544; k++) {
+      unsigned unit = fs->prog.sample544[k].unit;
+      const struct pipe_sampler_view *view = unit < PIPE_MAX_SHADER_SAMPLER_VIEWS ? ctx->views[unit] : NULL;
+      const struct pipe_sampler_state *ss = unit < PIPE_MAX_SAMPLERS ? ctx->samplers[unit] : NULL;
+      const char *why = NULL;
+      const struct sgx_resource *res;
+
+      if (!view || !view->texture || !ss)
+         why = "no texture or sampler is bound";
+      else if (view->target != PIPE_TEXTURE_2D || !sgx_tex544_layout(view->texture))
+         why = "it is not a 2D texture of a format the SGX544 samples";
+      else if (!(res = sgx_resource(view->texture))->texture || !res->bo.va)
+         why = "it has no device copy";
+      else if (!sgx544_tex_words(view, ss,
+                                 res->bo.va + sgx_tex_offset(view->texture, view->u.tex.first_level, 0),
+                                 tex[k]))
+         why = "its size or wrap mode has no texture word";
+      if (why) {
+         if (!ctx->warned_prim)
+            fprintf(stderr, "sgx: SGX544: texture unit %u: %s: not drawn\n", unit, why);
+         ctx->warned_prim = true;
+         return false;
+      }
+   }
+   return true;
+}
+
 static void
 draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
-         const struct pipe_draw_start_count_bias *dr)
+         const struct pipe_draw_start_count_bias *dr,
+         const uint32_t (*tex)[SGX544_TEX_WORDS])
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
    const struct sgx_pipe_shader *vs = ctx->vs, *fs = ctx->fs;
@@ -129,11 +166,16 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
          .fs = &fs->prog,
          /* the depth state (sgx_frame544_rec.c) */
          .state = &st,
+         .tex = tex,
       };
 
       sgx_draw_build_state(ctx, &st);
       if (sgxws_draw(ctx->hw, &d))
          SGX_DBG(DRAW, "SGX544: the draw wasn't recorded\n");
+      else
+         for (unsigned k = 0; k < fs->prog.n_sample544; k++)
+            sgx_resource(ctx->views[fs->prog.sample544[k].unit]->texture)->use_seq =
+               sgxws_next_seq(ctx->hw);
    }
    simple_mtx_unlock(&screen->lock);
 out:
@@ -146,7 +188,8 @@ out:
  * so the whole strip or fan is one draw and the list path above draws it. */
 static void
 draw_prim(struct sgx_context *ctx, const struct pipe_draw_info *info,
-          const struct pipe_draw_start_count_bias *dr)
+          const struct pipe_draw_start_count_bias *dr,
+          const uint32_t (*tex)[SGX544_TEX_WORDS])
 {
    struct pipe_draw_info list_info;
    struct pipe_draw_start_count_bias list_dr;
@@ -188,7 +231,7 @@ draw_prim(struct sgx_context *ctx, const struct pipe_draw_info *info,
    list_dr.start = 0;
    list_dr.count = n_list;
    list_dr.index_bias = 0;
-   draw_one(ctx, &list_info, &list_dr);
+   draw_one(ctx, &list_info, &list_dr, tex);
 out:
    free(pos);
    free(verts);
@@ -205,6 +248,8 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
       SGX_DBG(DRAW, "SGX544: a draw without both programs compiled for USSE2: not drawn\n");
       return;
    }
+   uint32_t tex[SGXWS_544_SAMPLES_MAX][SGX544_TEX_WORDS];
+
    if (indirect || info->instance_count != 1 ||
        (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
         info->mode != MESA_PRIM_TRIANGLE_FAN)) {
@@ -227,10 +272,12 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
                     "drawn\n");
       return;
    }
+   if (ctx->fs->prog.n_sample544 && !sample_words(ctx, ctx->fs, tex))
+      return;
    for (unsigned i = 0; i < num_draws; i++) {
       if (info->mode == MESA_PRIM_TRIANGLE_STRIP || info->mode == MESA_PRIM_TRIANGLE_FAN)
-         draw_prim(ctx, info, &draws[i]);
+         draw_prim(ctx, info, &draws[i], tex);
       else
-         draw_one(ctx, info, &draws[i]);
+         draw_one(ctx, info, &draws[i], tex);
    }
 }

@@ -244,7 +244,7 @@ sgx_resource_create(struct pipe_screen *pscreen,
    /* (a depth buffer that isn't sampled has none: the ISP keeps depth) */
    /* (a 3D texture of one slice is laid out as a 2D one, a deeper one as a
     * volume: sgx_tex_volume) */
-   if (sgx_tex_format(templ->format) &&
+   if ((sgx_tex_format(templ->format) || sgx_tex544_layout(prsc)) &&
        templ->last_level < ARRAY_SIZE(res->level_offset) &&
        (!sgx_tex_depth(templ->format) ||
         (templ->bind & PIPE_BIND_SAMPLER_VIEW))) {

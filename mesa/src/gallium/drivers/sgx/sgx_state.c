@@ -376,6 +376,28 @@ sgx_set_framebuffer_state(struct pipe_context *pctx,
                           const struct pipe_framebuffer_state *fb)
 {
    struct sgx_context *ctx = sgx_context(pctx);
+   struct sgx_screen *screen = sgx_screen(pctx->screen);
+   const struct pipe_surface *vol = NULL;
+
+   /* A layer of a volume renders into the volume's 2D stand-in: the layer
+    * the framebuffer leaves is stored back, the one it takes is loaded into
+    * the stand-in (sgx_resource_vol_*).  Here and not in begin_frame, which
+    * runs with the screen lock held.  One volume layer a framebuffer. */
+   for (unsigned i = 0; i < fb->nr_cbufs && !screen->core->host_tiled; i++) {
+      if (fb->cbufs[i].texture && sgx_tex_volume(fb->cbufs[i].texture)) {
+         vol = &fb->cbufs[i];
+         break;
+      }
+   }
+   if (ctx->vol_target &&
+       (!vol || vol->texture != ctx->vol_target ||
+        vol->level != ctx->vol_level || vol->first_layer != ctx->vol_layer)) {
+      sgx_resource_vol_store(ctx);
+      pipe_resource_reference(&ctx->vol_target, NULL);
+   }
+   if (vol && !ctx->vol_target)
+      sgx_resource_vol_prepare(ctx, vol->texture, vol->level,
+                               vol->first_layer);
 
    util_copy_framebuffer_state(&ctx->framebuffer, fb);
    ctx->fs_gen++;
@@ -750,7 +772,7 @@ sgx_begin_query(struct pipe_context *pctx, struct pipe_query *pq)
    }
    q->slot = ctx->query_next++ % SGX_QUERY_SLOTS;
    /* a slot a frame in flight may still store to: that frame first */
-   if (sgxws_seq_after(ctx->query_seq[q->slot], sgxws_done_seq(ctx->hw)))
+   if (!sgxws_seq_done(ctx->hw, ctx->query_seq[q->slot]))
       query_wait(ctx, ctx->query_seq[q->slot]);
    ctx->query_bo.map[q->slot] = 0;
    q->pending = ctx->query_pending;
@@ -917,7 +939,7 @@ query_result(struct sgx_context *ctx, struct sgx_query *q, bool wait,
    } else if (!q->pending) {
       visible = false;
    } else {
-      if (sgxws_seq_after(q->seq, sgxws_done_seq(ctx->hw))) {
+      if (!sgxws_seq_done(ctx->hw, q->seq)) {
          /* its frame: still recorded, or in flight */
          if (!wait) {
             if (flush && q->seq == sgxws_next_seq(ctx->hw))

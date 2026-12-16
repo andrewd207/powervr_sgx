@@ -151,7 +151,7 @@ static int pvrsgx_runtime_resume(struct device *dev)
 		/* The whole power-up order again: nothing survives a power-off. */
 		if (!sdev->lost)
 			pvrsgx_hw_start(sdev);
-	} else if (!sdev->lost && pvrsgx_fw_start(sdev)) {
+	} else if (!sdev->lost && pvrsgx_fw_restart(sdev)) {
 		drm_err(&sdev->base, "microkernel did not start on resume: device lost\n");
 		pvrsgx_fw_stop(sdev);
 		sdev->lost = true;

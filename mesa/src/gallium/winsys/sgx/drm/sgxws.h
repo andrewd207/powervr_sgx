@@ -143,6 +143,17 @@ struct sgxws_iter544 {
 
 /* A shader as the hardware runs it: USSE code plus what the PDS programs
  * need to know about it. */
+/* The pixel program's DOUTIs (sgxws_prog.douti): one per varying set,
+ * gl_FragCoord, non-dependent sample that can't share one, and a discard's
+ * depth plane.  Ten is what has been run; past it is unmeasured */
+#define SGXWS_MAX_DOUTI 12
+/* The pixel program's primary attribute registers (sgxws_prog.pa_dwords):
+ * 47 drew, 49 timed the job out (docs/ISA.md "How many DOUTIs").  A
+ * measured bound, not the hardware's.  (At 49 the PDS size word's b25-28,
+ * 12 over the 4-register units, is 0, sgxws_draw; a 4x target's
+ * sample word makes 47 48, 12 units) */
+#define SGXWS_MAX_PA 47
+
 struct sgxws_prog {
    bool vertex;
    uint32_t code;      /* USSE main program (device address) */
@@ -160,11 +171,12 @@ struct sgxws_prog {
    bool colour; /* vertex: set 0 is the vertex colour (output select b11) */
    /* fragment: */
    uint32_t sec_dwords; /* constant dwords DMA'd for the secondary program */
-   struct sgx_pds_douti douti[10]; /* DOUTIs, one per iterated input or sample */
-   uint8_t douti_tex[10]; /* 0, or the sampler unit + 1 whose DOUTT follows it */
+   /* DOUTIs, one per iterated input or sample (and the depth plane) */
+   struct sgx_pds_douti douti[SGXWS_MAX_DOUTI];
+   uint8_t douti_tex[SGXWS_MAX_DOUTI]; /* 0, or the sampler unit + 1 whose DOUTT follows it */
    /* that DOUTT's T3 for this sample: the unit's word with these bits
     * cleared, then these set (an F16 return, sgx_program.c) */
-   uint32_t douti_t3_clr[10], douti_t3_set[10];
+   uint32_t douti_t3_clr[SGXWS_MAX_DOUTI], douti_t3_set[SGXWS_MAX_DOUTI];
    uint32_t n_douti;
    uint32_t pds_middle; /* TA state PDS middle word (0: the default) */
    uint32_t
@@ -404,6 +416,7 @@ struct sgxws_dev_options {
    unsigned ta_split;     /* a TA kick every n objects of a frame, the scene's
                              render at its end (0: one kick a frame) */
    bool state_always;     /* every draw its own programs and TA state */
+   bool grow_rings;       /* frame rings start small and grow (sgx_frame.c) */
    unsigned pb_pages;     /* the parameter buffer's size; the device's first
                              render context sizes it for everyone (0: the
                              kernel's default) */
@@ -533,7 +546,8 @@ void sgxws_blend_words(const struct sgxws_blend *b, unsigned color_pa, bool end,
  * then the colour mask, or `mov o0, pa<c> [end]`; at most
  * SGXWS_EPILOGUE_MAX instructions into w, their count returned */
 #define SGXWS_EPILOGUE_MAX 6
-unsigned sgxws_fs_epilogue(uint32_t *w, const struct sgxws_blend *blend, unsigned color_pa);
+unsigned sgxws_fs_epilogue(uint32_t *w, const struct sgxws_blend *blend,
+                           unsigned color_pa, bool host_tiled);
 uint32_t sgxws_upload_fs_secondary(struct sgxws_ctx *c, const uint64_t *code,
                                    unsigned n);
 
@@ -631,10 +645,17 @@ struct sgxws_ht_prog {
    uint8_t douti_tex[SGXWS_HT_MAX_SETS + SGXWS_HT_MAX_SAMPLES];
    uint8_t n_tex;
    struct sgxws_ht_tex tex[SGXWS_HT_MAX_SAMPLES];
+   /* a program that discards: its DOUTU word 1 (punch-through phase one,
+    * phase 1's entry); 0 for the others */
+   uint32_t doutu1;
 };
-/* the compiler's code, then its colour out (sgxws_fs_epilogue): its address */
+/* the compiler's code, then its colour out (sgxws_fs_epilogue): its address.
+ * With plane_pa >= 0 the code discards (its last instruction the feedback
+ * nop): it runs as two phases, the visibility test on the depth plane the
+ * PDS iterates into pa<plane_pa>.. ending phase 0, and *doutu1 is set */
 uint32_t sgxws_ht_upload_fs(struct sgxws_ctx *c, const uint64_t *code, unsigned n,
-                            unsigned colour_pa, const struct sgxws_blend *blend);
+                            unsigned colour_pa, const struct sgxws_blend *blend,
+                            int plane_pa, uint32_t *doutu1);
 /* the ISP words the triangles from here take (STATE.md "ISPA", "ISPB",
  * "ISPC"): the depth compare and write, the pass type, the color mask, and
  * the stencil (c, when a's b8 is set).  face[0] for the triangles wound
@@ -644,6 +665,13 @@ struct sgxws_ht_isp {
    uint32_t a, b, c;
 };
 void sgxws_ht_state(struct sgxws_ctx *c, const struct sgxws_ht_isp face[2]);
+/* bin the next triangles only to tiles win[0]..win[2] across and win[1]..win[3]
+ * down (16x16 pixels, inclusive), the rest of each left out; NULL: every
+ * tile it covers */
+void sgxws_ht_tile_window(struct sgxws_ctx *c, const unsigned win[4]);
+/* set (or reset) the ISP's visible bit over pixels [r[0], r[2]) x [r[1], r[3]),
+ * in the tiles the window allows: later triangles draw only where it is set */
+int sgxws_ht_visible(struct sgxws_ctx *c, const unsigned r[4], bool set);
 /* a host-tiled triangle running a compiled program: sets[v] is vertex v's
  * 2 * p->n_sets floats; sa, n_sa words for its secondary attributes from
  * p->sa_base (the program's constants from SGXWS_HT_SA_BASE) */
@@ -655,7 +683,8 @@ int sgxws_ht_tri_prog(struct sgxws_ctx *c, const float xyzw[3][4],
  * when done), else return once it is submitted.  A no-op when nothing is
  * recorded. */
 int sgxws_flush(struct sgxws_ctx *c, unsigned timeout_ms);
-/* wait for every submitted render */
+/* wait for every submitted render.  On a core that isn't host-tiled the
+ * waits go on past timeout_ms while jobs finish (frame_wait) */
 int sgxws_wait_idle(struct sgxws_ctx *c, unsigned timeout_ms);
 /* wait for the renders up to kick number seq (0 when done; timeout 0 polls) */
 int sgxws_wait_seq(struct sgxws_ctx *c, uint32_t seq, unsigned timeout_ms);
@@ -663,6 +692,11 @@ int sgxws_wait_seq(struct sgxws_ctx *c, uint32_t seq, unsigned timeout_ms);
  * frame being recorded will get (renders finish in kick order) */
 uint32_t sgxws_done_seq(struct sgxws_ctx *c);
 uint32_t sgxws_next_seq(const struct sgxws_ctx *c);
+/* whether kick seq is done, looking without waiting: polls only when it
+ * isn't known done yet, and only the kicks up to it */
+bool sgxws_seq_done(struct sgxws_ctx *c, uint32_t seq);
+/* whether kick seq is known done, from what earlier polls saw: never polls */
+bool sgxws_seq_known_done(struct sgxws_ctx *c, uint32_t seq);
 /* Occlusion queries (powervr_sgx with a microkernel that collects the ISP's
  * visibility counters).  sgxws_vis_ok: whether the kernel takes them.
  * sgxws_vis_slot: the result slot of the frame being recorded, which

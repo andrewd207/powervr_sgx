@@ -50,6 +50,9 @@
 #define SGX_DEBUG_NO_CBF             (1ull << 33)
 #define SGX_DEBUG_NO_COUNTERS        (1ull << 34)
 #define SGX_DEBUG_HT_COMPILE         (1ull << 35)
+#define SGX_DEBUG_NATIVE_INTS        (1ull << 36)
+#define SGX_DEBUG_NO_BORDER          (1ull << 37)
+#define SGX_DEBUG_NO_GROW_RINGS      (1ull << 38)
 
 extern uint64_t sgx_drv_debug;
 struct sgx_screen;
@@ -129,14 +132,18 @@ struct sgx_screen {
    } retired[32];
    unsigned n_retired;
 
+   /* resources destroyed while the frame being recorded uses them: freed once
+    * that frame is submitted (sgx_resource_destroy) */
+   struct sgx_resource **doomed;
+   unsigned n_doomed, max_doomed;
+
    /* Small buffers' device copies, cut from slabs of device memory
     * (sgx_buffer_vbo): a game that re-specifies its vertex buffer every draw
     * (glBufferData, GL_STREAM_DRAW) made and freed a BO each, thousands a
     * second (issue #5).  An entry freed is used again once the kick it was
-    * last read by is done: vbo_done, the done kick at the allocation */
+    * last read by is done */
    struct pb_slabs vbo_slabs;
    bool vbo_slabs_ok;
-   uint32_t vbo_done;
 
    /* kmsro: the display device scanout buffers are allocated on */
    bool zero_copy; /* sgxws_device_info.zero_copy, unless SGX_DEBUG=nozerocopy */

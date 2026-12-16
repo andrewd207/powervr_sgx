@@ -174,6 +174,9 @@ struct sgxws_ht {
    int clear_stencil; /* -1: not cleared */
    /* the ISP words the next triangles take, by face (sgxws_ht_state) */
    struct sgxws_ht_isp isp[2];
+   /* the tiles the next triangles may be binned to (sgxws_ht_tile_window) */
+   bool win_on;
+   uint16_t win[4];
    /* the frame's triangles, in draw order (sgxws_ht_tri): the vertex words
     * (x << 16 | y in 16ths of a pixel from 0x4000), depths, colours or the
     * texture (an index into texs, else -1) and its coordinates, and the
@@ -289,6 +292,14 @@ sgxws_ht_state(struct sgxws_ctx *c, const struct sgxws_ht_isp face[2])
 }
 
 void
+sgxws_ht_tile_window(struct sgxws_ctx *c, const unsigned win[4])
+{
+   c->ht->win_on = win != NULL;
+   for (unsigned i = 0; win && i < 4; i++)
+      c->ht->win[i] = MIN2(win[i], 0xffff);
+}
+
+void
 sgxws_ht_clear(struct sgxws_ctx *c, uint32_t argb, float depth, bool colour, bool write_depth,
                int stencil)
 {
@@ -347,6 +358,33 @@ sgxws_ht_clear_tris(struct sgxws_ctx *c, uint32_t argb, float depth, bool colour
    return e;
 }
 
+/* ISP word A of the visible-bit objects (STATE.md, "Scissor and partial
+ * viewports"): pass type 3, depth always, no color or depth write, ISPB
+ * and ISPC follow.  ISPC b25-27: 1 sets each covered pixel's bit, 0 resets
+ * it; a later object draws only where it is set */
+#define HT_ISPA_VISIBLE 0x07f00300u
+#define HT_ISPC_VISIBLE_SET (1u << 25)
+
+int
+sgxws_ht_visible(struct sgxws_ctx *c, const unsigned r[4], bool set)
+{
+   struct sgxws_ht *h = c->ht;
+   const float x0 = r[0], y0 = r[1], x1 = r[2], y1 = r[3];
+   const float xyz[2][3][4] = {{{x0, y0, 0, 1}, {x1, y0, 0, 1}, {x0, y1, 0, 1}},
+                               {{x1, y0, 0, 1}, {x1, y1, 0, 1}, {x0, y1, 0, 1}}};
+   static const float rgba[3][4];
+   const struct sgxws_ht_isp saved[2] = {h->isp[0], h->isp[1]};
+   const struct sgxws_ht_isp isp = {HT_ISPA_VISIBLE, 0, set ? HT_ISPC_VISIBLE_SET : 0};
+   int e = 0;
+
+   h->isp[0] = h->isp[1] = isp;
+   for (int t = 0; t < 2 && !e; t++)
+      e = sgxws_ht_tri(c, xyz[t], rgba);
+   h->isp[0] = saved[0];
+   h->isp[1] = saved[1];
+   return e;
+}
+
 /* a vertex coordinate in 16ths of a pixel from 0x4000 (-1024 to 3071) */
 static uint32_t
 coord16(float p)
@@ -378,6 +416,17 @@ add_tri(struct sgxws_ctx *c, const float xyzw[3][4], int *e)
    /* off the target, or no pixel centre can be inside */
    if (!(x1 > 0 && y1 > 0 && x0 < s->w && y0 < s->h) || x0 == x1 || y0 == y1)
       return NULL;
+   unsigned tx0 = (unsigned)(MAX2(x0, 0.0f) / HT_TILE_W);
+   unsigned ty0 = (unsigned)(MAX2(y0, 0.0f) / HT_TILE_H);
+   unsigned tx1 = (unsigned)((MIN2(x1, (float)s->w) - 1e-3f) / HT_TILE_W);
+   unsigned ty1 = (unsigned)((MIN2(y1, (float)s->h) - 1e-3f) / HT_TILE_H);
+
+   if (h->win_on) {
+      tx0 = MAX2(tx0, h->win[0]), ty0 = MAX2(ty0, h->win[1]);
+      tx1 = MIN2(tx1, h->win[2]), ty1 = MIN2(ty1, h->win[3]);
+      if (tx0 > tx1 || ty0 > ty1)
+         return NULL;
+   }
    if (h->n_tris == h->max_tris) {
       unsigned n = MAX2(64, 2 * h->max_tris);
       void *p = realloc(h->tris, n * sizeof(*h->tris));
@@ -403,10 +452,7 @@ add_tri(struct sgxws_ctx *c, const float xyzw[3][4], int *e)
       t->z[i] = CLAMP(xyzw[i][2], 0.0f, 1.0f);
       t->rhw[i] = xyzw[i][3];
    }
-   t->tx0 = (uint16_t)(MAX2(x0, 0.0f) / HT_TILE_W);
-   t->ty0 = (uint16_t)(MAX2(y0, 0.0f) / HT_TILE_H);
-   t->tx1 = (uint16_t)((MIN2(x1, (float)s->w) - 1e-3f) / HT_TILE_W);
-   t->ty1 = (uint16_t)((MIN2(y1, (float)s->h) - 1e-3f) / HT_TILE_H);
+   t->tx0 = tx0, t->ty0 = ty0, t->tx1 = tx1, t->ty1 = ty1;
    c->draws++;
    return t;
 }
@@ -472,18 +518,49 @@ sgxws_ht_tri_tex(struct sgxws_ctx *c, const float xyzw[3][4], const float uv[3][
 
 uint32_t
 sgxws_ht_upload_fs(struct sgxws_ctx *c, const uint64_t *code, unsigned n, unsigned colour_pa,
-                   const struct sgxws_blend *blend)
+                   const struct sgxws_blend *blend, int plane_pa, uint32_t *doutu1)
 {
-   uint32_t *w = malloc((n + SGXWS_EPILOGUE_MAX) * 8), va;
+   uint32_t *w = malloc((n + SGXWS_EPILOGUE_MAX + 4) * 8), va;
+   unsigned k = 0, phase1 = 0;
 
    if (!w)
       return 0;
-   for (unsigned i = 0; i < n; i++)
-      w[2 * i] = (uint32_t)code[i], w[2 * i + 1] = (uint32_t)(code[i] >> 32);
+   if (plane_pa >= 0) {
+      /* a discard (STATE.md "SGX530 discard"): no phas, the phases are
+       * the PDS's.  Phase 0 = nop, pcoeff (the depth plane the PDS
+       * iterated into pa<plane>..), the code with the keep predicate in p1,
+       * and atst8 [end] in place of its feedback nop; phase 1, on 16 bytes,
+       * = the color out, from DOUTU word 1 */
+      w[2 * k] = 0, w[2 * k + 1] = 0xf8000140u, k++; /* nop */
+      w[2 * k] = 0xb0000004u | (uint32_t)plane_pa << 14 | (uint32_t)(plane_pa + 1) << 7;
+      w[2 * k + 1] = 0xf8300004u, k++; /* pcoeff pa<n>, pa<n+1>, sa4 */
+      for (unsigned i = 0; i + 1 < n; i++, k++)
+         w[2 * k] = (uint32_t)code[i], w[2 * k + 1] = (uint32_t)(code[i] >> 32);
+      w[2 * k] = 0xf0000184u | colour_pa << 21 | colour_pa << 14;
+      w[2 * k + 1] = 0xf9340406u, k++; /* atst8 pa<c>, p0.nw, pa<c>, sa3, sa4 [end] */
+      if (k & 1)
+         w[2 * k] = 0, w[2 * k + 1] = 0xf8000140u, k++;
+      phase1 = k;
+   } else {
+      for (unsigned i = 0; i < n; i++, k++)
+         w[2 * k] = (uint32_t)code[i], w[2 * k + 1] = (uint32_t)(code[i] >> 32);
+   }
    /* the colour out (no phas: a pixel task on this core runs without one) */
-   n += sgxws_fs_epilogue(w + 2 * n, blend, colour_pa);
-   va = sgxws_usse_upload(c, false, w, n, NULL, 0);
+   k += sgxws_fs_epilogue(w + 2 * k, blend, colour_pa, true);
+   va = sgxws_usse_upload(c, false, w, k, NULL, 0);
    free(w);
+   if (va && plane_pa >= 0) {
+      /* DOUTU word 1: b24 punch-through phase one, b1-11 phase 1's entry
+       * as word 0's b8-18 (16 bytes a step, in word 0's code bank), b0 it
+       * is valid */
+      uint32_t w0 = doutu(c, va, 0), w1 = doutu(c, va + 8 * phase1, 0);
+
+      if ((w0 & 0x7f) != (w1 & 0x7f) || (w1 & 0x80)) {
+         sgxws_code_free(c, va);
+         return 0;
+      }
+      *doutu1 = 1u << 24 | ((w1 >> 8) & 0x7ffu) << 1 | 1;
+   }
    return va;
 }
 
@@ -884,8 +961,9 @@ sgxws_ht_build(struct sgxws_ctx *c, struct sgxws_ht_job *j)
          prim[0] = doutu(c, h->iter_use, 0) | 1u << 19;
          prim[1] = 0x00000004;
          /* ds1[1]: no coordinate set, USE issue 10 (packed), four
-          * components, gouraud, the last issue (2026-12-01) */
-         prim[3] = 0x0ec0a00f;
+          * components, perspective-correct (b24), gouraud, the last issue
+          * (2026-12-01) */
+         prim[3] = 0x0fc0a00f;
          prim[12] = DOUTU_DS0;
          prim[13] = DOUTI_DS1;
          prim[14] = HALT;
@@ -959,7 +1037,7 @@ sgxws_ht_build(struct sgxws_ctx *c, struct sgxws_ht_job *j)
        * ds1[4] the sample, DOUTT, then `sop2 o0, pa0, pa1` (a byte by byte
        * multiply); two primary attributes a pixel */
       prim[0] = doutu(c, h->mod_use, 0) | 1u << 19 | 1u << 20;
-      prim[3] = 0x0ec0a00f;
+      prim[3] = 0x0fc0a00f;
       prim[10] = 0x0c00f900;
       prim[12] = 0x07000345; /* DOUTU ds0[0], ds0[1], ds1[0] */
       prim[13] = 0x070818a2; /* DOUTI ds1[1], ds0[4] (0) */
@@ -990,7 +1068,7 @@ sgxws_ht_build(struct sgxws_ctx *c, struct sgxws_ht_job *j)
          iterates |= !p->douti_tex[i];
       }
       prim[0] = doutu(c, p->code, 0) | (iterates ? 1u << 19 : 0) | (p->n_tex ? 1u << 20 : 0);
-      prim[1] = 0x00000004;
+      prim[1] = p->doutu1 ? p->doutu1 : 0x00000004;
       for (unsigned i = 0; i < p->n_tex; i++)
          sgxws_ht_tex_words(&p->tex[i], prim + 4 * (tex_row + i));
       prim[4 * rows + n++] = DOUTU_DS0;
@@ -1021,13 +1099,17 @@ sgxws_ht_build(struct sgxws_ctx *c, struct sgxws_ht_job *j)
    /* the background object (the stock render's form): the clear's PDS words;
     * (u, v) per vertex; vertex format 2; three vertices of x << 16 | y in
     * 16ths of a pixel from 0x4000, each with depth 1.0.  The clear object
-    * hides it everywhere. */
+    * hides it everywhere.  Both reach the bottom of the last tile row, not
+    * the target's: rows of a tile below every object, in a frame with a
+    * program's secondary attributes, time the 3D out (#360) */
+   const unsigned bottom = ny * HT_TILE_H;
+
    memcpy(w + HT_BG / 4, clear_pds, sizeof(clear_pds));
    w[HT_BG / 4 + 5] = w[HT_BG / 4 + 8] = 0x3f800000;
    w[HT_BG / 4 + 9] = 2;
    w[HT_BG / 4 + 11] = 0x40004000;
    w[HT_BG / 4 + 13] = (0x4000 + 16 * s->w) << 16 | 0x4000;
-   w[HT_BG / 4 + 15] = 0x40000000 | (0x4000 + 16 * s->h);
+   w[HT_BG / 4 + 15] = 0x40000000 | (0x4000 + 16 * bottom);
    w[HT_BG / 4 + 12] = w[HT_BG / 4 + 14] = w[HT_BG / 4 + 16] = 0x3f800000;
 
    /* the PBE words, then the pitch (SGX530: the extent at 12 bits a field,
@@ -1047,7 +1129,7 @@ sgxws_ht_build(struct sgxws_ctx *c, struct sgxws_ht_job *j)
    {
       const uint32_t colour[3] = {h->clear_argb, h->clear_argb, h->clear_argb};
       const uint32_t vtx[3] = {(0x4000 + 32 * s->w) << 16 | 0x4000,
-                               0x40000000 | (0x4000 + 32 * s->h), 0x40004000};
+                               0x40000000 | (0x4000 + 32 * bottom), 0x40004000};
       const float z[3] = {h->clear_depth, h->clear_depth, h->clear_depth};
       const float one[3] = {1, 1, 1};
       uint32_t pds[3] = {clear_pds[0], HT_OBJ_CTL | 1, clear_pds[2]};

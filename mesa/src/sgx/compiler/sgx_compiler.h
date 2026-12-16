@@ -32,9 +32,12 @@
 extern "C" {
 #endif
 
+struct nir_variable;
 struct nir_shader;
 struct nir_shader_compiler_options;
 struct nir_tex_instr;
+struct nir_builder;
+struct nir_def;
 
 #define SGX_MAX_SETS 10
 
@@ -57,7 +60,8 @@ struct sgx_layout {
 };
 
 #define SGX_MAX_XFB_BUFFERS    4
-#define SGX_MAX_XFB_COMPONENTS 64
+/* four separate buffers of 32 components each */
+#define SGX_MAX_XFB_COMPONENTS 128
 
 /* a texture's state words as the SGX544's smp reads them (T0 to T3) */
 #define SGX_DEP_TEX_WORDS 4u
@@ -119,11 +123,18 @@ struct sgx_compile_options {
     * texture stored as N R32 planes of its size, channel c in plane c
     * (sgx_lower_tex: one dependent read per plane, sgx_sample_info.plane) */
    uint32_t tex_r32x4, tex_r32x2;
+   /* bit n set, texture unit n is an sRGB texture read from its decoded
+    * copy: two planes, each a 32-bit word of two unorm16 channels (R | G
+    * << 16, then B | A << 16), one dependent read per plane */
+   uint32_t tex_srgb16;
    /* fragment shader: the driver's PDS samples a non-dependent texture from
     * the coordinate set itself, so a varying only such samples read needs no
     * plain iteration of its own (one PDS sample, no iteration).
     * Off when other code may read that iteration */
    bool pds_samples_alone;
+   /* fragment shader: every sample dependent (the program samples), none by
+    * the PDS: the driver's DOUTIs would overflow (sgxws.h SGXWS_MAX_DOUTI) */
+   bool no_pds_samples;
    /* fragment shader: the driver can have a non-dependent sample return F16
     * (the T3 word's F16-return bits):
     * a texel read at mediump then arrives as F16, two channels per register
@@ -147,6 +158,11 @@ struct sgx_compile_options {
     * integer units. Off: GLSL ES 1.00, whose integers and booleans are
     * computed as floats, as the DDK's compiler does */
    bool native_integers;
+   /* the uniforms' integers and booleans arrive as 32-bit integer words
+    * (the screen's native integers): without native_integers the program
+    * reads them as floats, so the constant map marks their words (int_word)
+    * for the driver to convert */
+   bool int_uniform_words;
    /* the constant number whose word the driver loads with uniform block
     * 0's GPU address; block n's is constant ubo_base_k + n (raw 32 bits).
     * 0: the program has no uniform blocks */
@@ -203,13 +219,35 @@ struct sgx_compile_options {
    uint64_t dep_smp_xor;
    bool dep_coord_const;
    float dep_coord_const_val[2];
+   /* the constant number whose word the driver loads with the address - 4
+    * of SGX_GROUP_BYTES of memory: a dword for each instance slot (ISA.md
+    * "Instance slots"). A vertex loop whose instances leave at different
+    * trips and that has no bound runs until none of its group's four is
+    * running, and they tell each other there (quad_vote_any). 0: none, and
+    * such a loop keeps its plain break */
+   unsigned group_k;
 };
+
+/* the instance slot buffer group_k points at, for each stage: 8192 slots of
+ * a dword */
+#define SGX_GROUP_BYTES 32768
 
 /* nir_tex_instr.backend_flags: a texelFetch lowered to txl (the driver's
  * lower_tex_array reads it too) */
 #define SGX_TEX_FETCH 1
 #define SGX_TEX_PLANAR 2 /* a plane of a tex_r32x4 / x2 unit: always dependent */
 #define SGX_TEX_PLANE_SHIFT 2
+/* its texel feeds a ddx/ddy (or fwidth): the sample must run on the quad's
+ * helper instances, or the neighbour holds another pixel's texel. Bit 4:
+ * bits 2-3 are the r32 plane index (SGX_TEX_PLANE_SHIFT), so this must not
+ * share them or every marked plane read samples the next channel. */
+#define SGX_TEX_DERIV 16
+
+/* a shadow compare the sampler does (smp .pcf, TEX.md section 15): the
+ * reference is the coordinate's last component, the function is the state's
+ * T3 and the texel's first channel is the compare's result (bit 5: bits 2-3
+ * are the plane, bit 4 is the derivative mark) */
+#define SGX_TEX_PCF 32
 
 /* a vertex attribute's raw format in PA, unpacked by the shader. Components
  * a format doesn't hold read as 0, 0, 1 (y, z, w) */
@@ -243,6 +281,13 @@ struct sgx_varying {
    /* flat in the fragment layout: the draw gives the vertex program the
     * provoking vertex's inputs (sgx_draw.c flat_draw) */
    bool flat;
+   /* the fragment layout reads this integer varying's bits into a highp
+    * unsigned output (a float bitcast): keep all 32 bits of the value, do
+    * not narrow to the declared lowp/mediump number.  Also set for a vector
+    * carrier, which has no two rows of its own. */
+   bool bits;
+   /* the varying slot, for the compiler to look bits up from the layout */
+   unsigned location;
 };
 
 /* noperspective: the vertex shader writes v * w (gl_Position.w) and w
@@ -291,6 +336,10 @@ struct sgx_const_map {
     * BGRA8, A << 24 | R << 16 | G << 8 | B, each channel clamped to [0, 1]
     * and rounded to nearest (the whole slot, shift 0) */
    uint8_t fmt;
+   /* an integer (1) or boolean (2) uniform's word, read as a float
+    * (int_uniform_words): the driver uploads (float)(int32_t)word, or a
+    * boolean's 1.0 or 0.0 (the float path's true, where st's is ~0) */
+   uint8_t int_word;
    uint32_t value; /* fmt 0x11 */
 };
 
@@ -448,10 +497,45 @@ const struct nir_shader_compiler_options *sgx_nir_options(void);
 /* the host-tiled core's (fewer unrolled trips) */
 const struct nir_shader_compiler_options *sgx_nir_options_ht(void);
 
+/* An ES lowp/mediump precision: the only integers that may narrow to one
+ * exact F32 dword (desktop GLSL's have none, and keep 32 bits) */
+bool sgx_narrow_precision(unsigned precision);
+/* Whether a varying is carried as two exact 16-bit rows instead of one
+ * F32 dword (not lowp/mediump, or a packed slot listing several
+ * contributors). */
+bool sgx_split_integer_varying(const struct nir_variable *var);
+/* The same in a layout past its ten sets: a packed slot goes by its own
+ * precision, the widest it holds (mesa/patches/0014), and one carrying a
+ * flat float's bits keeps its two rows (0015). */
+bool sgx_split_integer_varying_narrowing(const struct nir_variable *var);
+
+/* A flat integer varying read straight into a *highp* unsigned output carries
+ * a bit pattern (st lowers floatBitsToUint and dEQP compares the raw bits);
+ * a mediump output wants the integer value and its declared precision. */
+bool sgx_bitcast_carrier(const struct nir_shader *nir,
+                         const struct nir_variable *var);
+/* the layout's bit-carriers, looked up by the varying slot in the VS */
+bool sgx_varying_bits(const struct sgx_varyings *vary, unsigned loc);
+
 /* GLSL ES varyings to texture coordinate sets; call on each stage's NIR
  * before linking removes unused ones */
 void sgx_assign_varyings(struct nir_shader *nir, bool vertex,
                          struct sgx_varyings *out);
+
+/* A lowp/mediump integer varying is carried in one exact F32 dword; the
+ * backend converts at the output / iterated input (sgn = signed int). */
+bool sgx_int_as_float(const struct nir_shader *nir, unsigned loc, bool *sgn);
+/* as above, and also reports whether the VS computed the value with integer
+ * ALU (a mediump result can then overflow 16 bits and needs narrowing) */
+bool sgx_int_as_float_ex(const struct nir_shader *nir, unsigned loc,
+                         bool *sgn, bool *narrow);
+
+/* In the vertex shader, before the layout, zero a NaN bit pattern in a
+ * scalar int output whose value came from a float: the one-dword path this
+ * replaced did the same through i2f/f2i, and dEQP's builtin vertex precision
+ * cases depend on it.  The check follows the stored value's float origin,
+ * not the fragment consumer. */
+bool sgx_nir_sanitize_nan_varyings(struct nir_shader *nir);
 
 /* Varyings whose sets go past the ten (or past a set's four components):
  * re-placed in their order, sharing sets
@@ -484,6 +568,15 @@ bool sgx_lower_tex(struct nir_shader *s,
 /* lower and compile; 0 on success */
 int sgx_compile(struct nir_shader *nir, const struct sgx_compile_options *opts,
                 const struct sgx_varyings *vary, struct sgx_shader *out);
+
+/* Units a 3D sample with a texel offset reads (none on host_tiled): the
+ * driver keeps lower_lod_ctl on them. */
+uint32_t sgx_vol_offset_units(const struct nir_shader *nir, bool host_tiled);
+
+/* One colour word packed for the PBE (the driver's render-target packing).
+ * kind 0/1: B, G, R, A bytes; 2: R32; 3+c: channel c of an RG32/RGBA32 plane */
+struct nir_def *sgx_pack_word(struct nir_builder *b, struct nir_def *v,
+                              unsigned wm, unsigned kind);
 
 void sgx_shader_free(struct sgx_shader *s);
 

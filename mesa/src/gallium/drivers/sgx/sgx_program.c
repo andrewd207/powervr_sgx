@@ -5139,6 +5139,8 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
             opts.dep_raw_on = true;
             opts.dep_raw_k = (unsigned)atoi(getenv("SGX_DEP_RAW"));
          }
+         if (getenv("SGX_DEP_SMP_MASK"))
+            opts.dep_smp_mask = (unsigned)strtoul(getenv("SGX_DEP_SMP_MASK"), NULL, 0);
          if (getenv("SGX_DEP_RAW_WDF"))
             opts.dep_wdf_or = strtoull(getenv("SGX_DEP_RAW_WDF"), NULL, 16);
          opts.dep_texf32 = getenv("SGX_DEP_TEXF32") && atoi(getenv("SGX_DEP_TEXF32")) != 0;

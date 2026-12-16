@@ -1395,7 +1395,12 @@ TEST_F(sgx2_compile_test, texture_dependent_read_arithmetic_unpacks_u8)
    ASSERT_TRUE(compile()) << out.log;
    std::string t = text();
 
-   EXPECT_NE(t.find("[h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t;
+   /* the result register's bytes, one at a time: shr by 8, 16, 24 (the first byte needs none), and with
+    * 255, or under the exponent of 2^23 (0x4b000000), minus 2^23 (0xcb000000), times 1/255 */
+   EXPECT_NE(t.find("shr r"), std::string::npos) << t;
+   EXPECT_NE(t.find("limm r0, #1258291200"), std::string::npos) << t;
+   EXPECT_NE(t.find("limm r0, #3405774848"), std::string::npos) << t;
+   EXPECT_NE(t.find("limm r2, #998277249"), std::string::npos) << t;
    EXPECT_NE(t.find("smp.2d"), std::string::npos) << t;
 }
 /*

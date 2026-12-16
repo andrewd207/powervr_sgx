@@ -367,18 +367,17 @@ TEST_F(sgx2_compile_test, loop_with_break_branches_back_to_its_head)
    nir_def *r = nir_load_var(&b, acc);
    colour(nir_vec4(&b, r, r, r, r));
    ASSERT_TRUE(compile()) << out.log;
-   EXPECT_EQ(out.n_flow, 3u); /* over the break, the break, the way back */
+   EXPECT_EQ(out.n_flow, 2u); /* the break (one predicated br), the way back */
    /* the head is the first word of the loop (index 2, the copy the test
-    * reads); the way back at index 8 is -6 to it, the break at 5 is +4 to
-    * the first word past the way back (9), the branch over it +2 */
+    * reads); the way back at index 7 is -5 to it, and the break, one (p0) br
+    * at 4, is +4 to the first word past the way back (8) */
    EXPECT_EQ(text(), program("or r0, pa0, #0 [skipinv]\n"
                              "or r2, pa4, #0 [skipinv]\n"
                              "test.fsub.lt p0, r2, r0 [skipinv h12_15=12 chan=1]\n"
-                             "(!p0) br #2\n"
-                             "br #4\n"
+                             "(p0) br #4\n"
                              "or r2, pa5, #0 [skipinv]\n"
                              "fmul r0, r0, r2\n"
-                             "br #-6\n"
+                             "br #-5\n"
                              "or r2, r0, #0 [skipinv]\n"
                              "or r3, r0, #0 [skipinv]\n"
                              "or r4, r0, #0 [skipinv]\n"
@@ -426,13 +425,11 @@ TEST_F(sgx2_compile_test, nested_loops)
    EXPECT_EQ(text(), program("or r0, pa0, #0 [skipinv]\n"
                              "or r2, pa4, #0 [skipinv]\n"
                              "test.fsub.lt p0, r2, r0 [skipinv h12_15=12 chan=1]\n"
-                             "(!p0) br #2\n"
-                             "br #19\n"
+                             "(p0) br #18\n"
                              "or r2, pa1, #0 [skipinv]\n"
                              "or r4, pa5, #0 [skipinv]\n"
                              "test.fsub.lt p0, r4, r2 [skipinv h12_15=12 chan=1]\n"
-                             "(!p0) br #2\n"
-                             "br #13\n"
+                             "(p0) br #13\n"
                              "fmul r4, r2, pa6\n"
                              "or r6, pa7, #0 [skipinv]\n"
                              "testmask.fsub.lt.dword r8, r6, r2 [skipinv nosched h12_15=8]\n"
@@ -444,8 +441,8 @@ TEST_F(sgx2_compile_test, nested_loops)
                              "fmul r8, r10, r0\n"
                              "fma r0.x, r12, r6, r8\n"
                              "or r2, r4, #0 [skipinv]\n"
-                             "br #-15\n"
-                             "br #-21\n"
+                             "br #-14\n"
+                             "br #-19\n"
                              "or r2, r0, #0 [skipinv]\n"
                              "or r3, r0, #0 [skipinv]\n"
                              "or r4, r0, #0 [skipinv]\n"
@@ -479,8 +476,9 @@ TEST_F(sgx2_compile_test, loop_carried_rotate_copies_the_overwritten_lane_aside)
    nir_pop_loop(&b, NULL);
    colour(nir_load_var(&b, res));
    ASSERT_TRUE(compile()) << out.log;
-   /* r0..r3 is res; x is parked in r6 before r0 takes y, and r3 takes it from
-    * there */
+   /* the exit test reads the counter (r4, which the fadd writes) and the bound
+    * (r6, loaded at the head). r0..r3 is res; x is parked in r6 before r0
+    * takes y, and r3 takes it from there */
    EXPECT_EQ(text(), program("or r0, pa0, #0 [skipinv]\n"
                              "or r1, pa1, #0 [skipinv]\n"
                              "or r2, pa2, #0 [skipinv]\n"
@@ -488,8 +486,7 @@ TEST_F(sgx2_compile_test, loop_carried_rotate_copies_the_overwritten_lane_aside)
                              "limm r4, #0 [skipinv]\n"
                              "or r6, sa10, #0 [skipinv]\n"
                              "test.fsub.ge p0, r4, r6 [skipinv h12_15=12 chan=1]\n"
-                             "(!p0) br #2\n"
-                             "br #9\n"
+                             "(p0) br #9\n"
                              "or r6, r0, #0 [skipinv]\n"
                              "or r0, r1, #0 [skipinv]\n"
                              "or r1, r2, #0 [skipinv]\n"
@@ -497,7 +494,58 @@ TEST_F(sgx2_compile_test, loop_carried_rotate_copies_the_overwritten_lane_aside)
                              "or r3, r6, #0 [skipinv]\n"
                              "limm r6, #1065353216 [skipinv]\n"
                              "fadd r4, r4, r6\n"
-                             "br #-11\n"
+                             "br #-10\n"
+                             "pck o0, r0.zyxw, r2\n"));
+}
+
+/*
+ * The same rotate with the overwritten lane negated: the copy aside applies
+ * the negation once (a second flip on the way to the register would undo it)
+ */
+TEST_F(sgx2_compile_test, loop_carried_rotate_negated_lane_is_flipped_once)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *u = var(nir_var_uniform, glsl_float_type(), "u", -1);
+   nir_variable *res = nir_local_variable_create(b.impl, glsl_vec4_type(), "res");
+   nir_variable *i = nir_local_variable_create(b.impl, glsl_float_type(), "i");
+   nir_store_var(&b, res, nir_load_var(&b, x), 0xf);
+   nir_store_var(&b, i, nir_imm_float(&b, 0.0f), 1);
+   nir_push_loop(&b);
+   nir_def *n = nir_load_var(&b, i);
+   nir_push_if(&b, nir_fge(&b, n, nir_load_var(&b, u)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_def *a = nir_load_var(&b, res);
+   nir_store_var(&b, res,
+                 nir_vec4(&b, nir_channel(&b, a, 1), nir_channel(&b, a, 2),
+                          nir_channel(&b, a, 3), nir_fneg(&b, nir_channel(&b, a, 0))),
+                 0xf);
+   nir_store_var(&b, i, nir_fadd_imm(&b, n, 1.0f), 1);
+   nir_pop_loop(&b, NULL);
+   colour(nir_load_var(&b, res));
+   ASSERT_TRUE(compile()) << out.log;
+   /* the exit test reads the counter (r4, which the fadd writes) and the
+    * bound (r6); the negation is one xor */
+   EXPECT_EQ(text(), program("or r0, pa0, #0 [skipinv]\n"
+                             "or r1, pa1, #0 [skipinv]\n"
+                             "or r2, pa2, #0 [skipinv]\n"
+                             "or r3, pa3, #0 [skipinv]\n"
+                             "limm r4, #0 [skipinv]\n"
+                             "or r6, sa10, #0 [skipinv]\n"
+                             "test.fsub.ge p0, r4, r6 [skipinv h12_15=12 chan=1]\n"
+                             "(p0) br #13\n"
+                             "limm r6, #2147483648 [skipinv]\n"
+                             "xor r11, r0, r6 [skipinv]\n"
+                             "or r8, r1, #0 [skipinv]\n"
+                             "or r9, r2, #0 [skipinv]\n"
+                             "or r10, r3, #0 [skipinv]\n"
+                             "or r0, r8, #0 [skipinv]\n"
+                             "or r1, r9, #0 [skipinv]\n"
+                             "or r2, r10, #0 [skipinv]\n"
+                             "or r3, r11, #0 [skipinv]\n"
+                             "limm r6, #1065353216 [skipinv]\n"
+                             "fadd r4, r4, r6\n"
+                             "br #-14\n"
                              "pck o0, r0.zyxw, r2\n"));
 }
 

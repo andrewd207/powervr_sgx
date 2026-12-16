@@ -238,6 +238,11 @@ struct s2_val {
  */
 #define S2_LOOP_BACK_UNCONDITIONAL true
 
+/* a break or continue that is the whole of an if is one predicated br, as
+ * the stock compiler's loops have it; false: a branch over an unconditional
+ * br, as any other if */
+#define S2_LOOP_DIRECT_EXIT true
+
 struct s2_loop {
    unsigned head, exit; /* labels: before the first instruction; past the back branch */
 };
@@ -1262,6 +1267,8 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
                s2_copy(s, s2_vref(t, 0), xs[ch]);
                xs[ch].n = t;
                xs[ch].comp = 0;
+               /* (the copy applied the source's modifiers) */
+               xs[ch].neg = xs[ch].abs = false;
                break;
             }
          }
@@ -1601,6 +1608,39 @@ s2_test_p0(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref a,
 
 static void s2_emit_cf_list(struct s2_ctx *s, struct exec_list *list);
 
+/* a cf list with nothing in it (NIR keeps one empty block) */
+static bool
+s2_list_empty(struct exec_list *list)
+{
+   if (exec_list_is_empty(list))
+      return true;
+   if (!exec_list_is_singular(list))
+      return false;
+   nir_cf_node *n = exec_node_data(nir_cf_node, exec_list_get_head(list), node);
+   return n->type == nir_cf_node_block &&
+          exec_list_is_empty(&nir_cf_node_as_block(n)->instr_list);
+}
+
+/* a list that is one block holding only a break or continue: which one, else
+ * nir_jump_return (not one) */
+static bool
+s2_lone_jump(struct exec_list *list, nir_jump_type *type)
+{
+   if (exec_list_is_empty(list) || !exec_list_is_singular(list))
+      return false;
+   nir_cf_node *n = exec_node_data(nir_cf_node, exec_list_get_head(list), node);
+   if (n->type != nir_cf_node_block)
+      return false;
+   nir_block *b = nir_cf_node_as_block(n);
+   if (exec_list_is_empty(&b->instr_list) || !exec_list_is_singular(&b->instr_list))
+      return false;
+   nir_instr *i = nir_block_first_instr(b);
+   if (i->type != nir_instr_type_jump)
+      return false;
+   *type = nir_instr_as_jump(i)->type;
+   return *type == nir_jump_break || *type == nir_jump_continue;
+}
+
 /*
  * if: the condition tested into p0, then `(!p0) br` past the then-list
  * (and an unconditional br past the else-list after it). Branch targets
@@ -1620,6 +1660,25 @@ s2_emit_if(struct s2_ctx *s, nir_if *nif)
       /* a 1.0 / 0.0 float: true when not zero */
       s2_test_p0(s, SGX2_ISA_TEST_COND_NE, s2_src_comp(s, &ls, 0),
                  s2_ref(S2_K, S2_F32_ZERO_BITS));
+   }
+   /*
+    * `if (c) break;` and `if (c) continue;` (or the same on the else side)
+    * are the compiler's own loop form: the test, then one predicated br to
+    * the loop's exit or head (usse2-isa.md "Control flow from the compiler",
+    * fbrk), not a branch over a second, unconditional one
+    */
+   nir_jump_type jt;
+   if (s->loop_depth && S2_LOOP_DIRECT_EXIT) {
+      bool then_jump = s2_lone_jump(&nif->then_list, &jt) &&
+                       s2_list_empty(&nif->else_list);
+      bool else_jump = !then_jump && s2_lone_jump(&nif->else_list, &jt) &&
+                       s2_list_empty(&nif->then_list);
+      if (then_jump || else_jump) {
+         struct s2_loop *l = &s->loop_stack[s->loop_depth - 1];
+         s2_br(s, jt == nir_jump_break ? l->exit : l->head,
+               then_jump ? SGX2_ISA_PRED3_P0 : SGX2_ISA_PRED3_NP0);
+         return;
+      }
    }
    unsigned l_else = s2_new_label(s), l_end = s2_new_label(s);
    bool has_else = !exec_list_is_empty(&nif->else_list) &&

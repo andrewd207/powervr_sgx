@@ -973,7 +973,7 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 <bitset name="#src0" size="9">
 	<encode type="struct sgx2_isa_src *" case-prefix="SGX2_">
 		<map name="NUM">sgx2_isa_reg_num(src)</map>
-		<map name="PN">sgx2_isa_reg_num(src) / SGX2_ISA_REGS_PER_PAIR</map>
+		<map name="PN">((src->file == SGX2_ISA_FILE_R || src->file == SGX2_ISA_FILE_I) &amp;&amp; sgx2_isa_reg_num(src) &gt;= SGX2_ISA_MOVI_DST_VAL_I0 &amp;&amp; sgx2_isa_reg_num(src) &lt; SGX2_ISA_MOVI_DST_VAL_I0 + SGX2_ISA_I_REGS) ? sgx2_isa_reg_num(src) : sgx2_isa_reg_num(src) / SGX2_ISA_REGS_PER_PAIR</map>
 	</encode>
 </bitset>
 
@@ -986,8 +986,10 @@ depends on the class. Rebuilt as NUM | BANK << 7 | EXT << 8.
 	<override expr="#m-pair-all">
 		<display>r{PREG}</display>
 		<field name="PN" low="0" high="6" type="uint"/>
+		<!-- fields 124-127 are the internal registers i0-i3
+		     (SGX2_ISA_MOVI_DST_VAL_I0 + SGX2_ISA_I_REGS), not pair 62-63 -->
 		<derived name="PREG" type="uint">
-			<expr>{PN} &lt;&lt; 1</expr>
+			<expr>{PN} &gt;= 124 ? {PN} : ({PN} &lt;&lt; 1)</expr>
 		</derived>
 	</override>
 	<pattern low="7" high="8">00</pattern>

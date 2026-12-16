@@ -24,6 +24,8 @@
 #define RGBA_ALPHA_VAL_OPAQUE  0xffu
 #define ETC1_HALF_BYTES        4u    /* an ETC1 block's two 32-bit halves */
 #define ETC1_HALVES            2u
+#define ETC1_HDR_R_BYTE        0u    /* the header bytes holding the red and blue base colours */
+#define ETC1_HDR_B_BYTE        2u
 #define ETC1_BLOCK_TEXELS      4u    /* a block spans 4 x 4 texels */
 
 /* the formats the sampler has a word for (round 45, "Q2"); 4444 and 5551 are
@@ -55,7 +57,7 @@ static const struct {
    {PIPE_FORMAT_A8_UNORM,
     {SGX544_T1_FORMAT_VAL_L8_A8_OTHER, SGX544_T3_SELECT_VAL_A_ALONE, false, false, 1, 1, 1}},
    {PIPE_FORMAT_ETC1_RGB8,
-    {SGX544_T1_FORMAT_VAL_ETC1, SGX544_T3_SELECT_VAL_PACKED16, true, false, 8, ETC1_BLOCK_TEXELS,
+    {SGX544_T1_FORMAT_VAL_ETC1, SGX544_T3_SELECT_VAL_RGBA, true, false, 8, ETC1_BLOCK_TEXELS,
      ETC1_BLOCK_TEXELS}},
 };
 
@@ -175,9 +177,17 @@ static void
 put_unit(const struct sgx544_tex_fmt *f, uint8_t *to, const uint8_t *from)
 {
    if (f->etc1) {
+      uint8_t blk[ETC1_HALVES * ETC1_HALF_BYTES];
+
+      /* the block's red and blue base colours trade places (header bytes 0 and 2, in
+       * both its modes): the sample reads out in the memory order of the texel, R, G, B,
+       * and the colour output is B, G, R, A like the 8888 textures' bytes */
+      memcpy(blk, from, sizeof(blk));
+      blk[ETC1_HDR_R_BYTE] = from[ETC1_HDR_B_BYTE];
+      blk[ETC1_HDR_B_BYTE] = from[ETC1_HDR_R_BYTE];
       for (unsigned h = 0; h < ETC1_HALVES; h++)
          for (unsigned i = 0; i < ETC1_HALF_BYTES; i++)
-            to[h * ETC1_HALF_BYTES + i] = from[h * ETC1_HALF_BYTES + ETC1_HALF_BYTES - 1 - i];
+            to[h * ETC1_HALF_BYTES + i] = blk[h * ETC1_HALF_BYTES + ETC1_HALF_BYTES - 1 - i];
       return;
    }
    memcpy(to, from, f->unit_bytes);
@@ -190,7 +200,14 @@ static void
 get_unit(const struct sgx544_tex_fmt *f, uint8_t *to, const uint8_t *from)
 {
    if (f->etc1) {
-      put_unit(f, to, from);
+      uint8_t blk[ETC1_HALVES * ETC1_HALF_BYTES];
+
+      for (unsigned h = 0; h < ETC1_HALVES; h++)
+         for (unsigned i = 0; i < ETC1_HALF_BYTES; i++)
+            blk[h * ETC1_HALF_BYTES + i] = from[h * ETC1_HALF_BYTES + ETC1_HALF_BYTES - 1 - i];
+      memcpy(to, blk, sizeof(blk));
+      to[ETC1_HDR_R_BYTE] = blk[ETC1_HDR_B_BYTE];
+      to[ETC1_HDR_B_BYTE] = blk[ETC1_HDR_R_BYTE];
       return;
    }
    memcpy(to, from, f->unit_bytes);

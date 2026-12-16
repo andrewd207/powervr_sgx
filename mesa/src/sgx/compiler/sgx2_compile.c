@@ -71,8 +71,7 @@
 #define S2_WINDOW_MAX_REGS 28
 #define S2_WINDOW_PA_PAIR_REGS 2
 #define S2_MAX_TEMPS (S2_WINDOW_MAX_REGS - S2_WINDOW_PA_PAIR_REGS)
-/* SGX544_VDM_DRAW_WINDOW_REGS_MAX's value: 36/40 confirmed on hardware;
- * 41-64 untested until the vertex-window probe */
+/* SGX544_VDM_DRAW_WINDOW_REGS_MAX's value: 36 to 64 confirmed on hardware */
 #define S2_VERTEX_WINDOW_MAX_REGS 64
 #define S2_VERTEX_ATTR_DWORDS_MIN 4
 #define S2_VERTEX_MAX_TEMPS (S2_VERTEX_WINDOW_MAX_REGS - S2_VERTEX_ATTR_DWORDS_MIN)

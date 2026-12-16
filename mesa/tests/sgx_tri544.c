@@ -861,10 +861,10 @@ tex_main(int argc, char **argv)
                    (unsigned)(s[2] + 0.5f), (unsigned)(s[3] + 0.5f));
       }
    }
-   printf("sgx_tri544 (tex=%s %ux%u, %s, wrap %s%s, level %u): %u of %u pixels off by more than %u, "
+   printf("sgx_tri544 (tex=%s %ux%u, filter=%s, wrap=%s%s, op=%s, level %u): %u of %u pixels off by more than %u, "
           "the largest %u; glGetError %#x\n", f->name, w, h, linear ? "linear" : "nearest",
           wrap == GL_REPEAT ? "repeat" : wrap == GL_MIRRORED_REPEAT ? "mirror" : "clamp",
-          mips ? ", mips" : "", lvl_ref, bad, TEX_TARGET_PX * TEX_TARGET_PX,
+          mips ? ", mips" : "", op == TEXOP_MUL ? "mul" : op == TEXOP_DEP ? "dep" : "plain", lvl_ref, bad, TEX_TARGET_PX * TEX_TARGET_PX,
           linear ? tol_linear : tol_nearest, worst, glGetError());
    return bad ? 1 : 0;
 }

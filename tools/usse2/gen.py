@@ -293,13 +293,27 @@ def smp_seq():
                      " gl_FragColor = x + y * 0.0;"))
     out.append(sfrag("smpc_cube", "WITH_C", "",
                      "gl_FragColor = textureCube(c, a.xyz * 2.0) + a;"))
+    # the cube coordinate built in ordinary registers and normalised, and a
+    # cube bias (the coordinate is i0, the bias is src2)
+    out.append(sfrag("smpc_cube_sel", "WITH_C", "",
+                     "gl_FragColor = textureCube(c, vec3(a.x, -a.y, 1.0)) + a;"))
+    out.append(sfrag("smpc_cube_norm", "WITH_C", "",
+                     "gl_FragColor = textureCube(c, normalize(a.xyz * 2.0 - 1.0)) + a;"))
+    out.append(sfrag("smpc_cube_bias", "WITH_C", "uniform vec4 u;\n",
+                     "gl_FragColor = textureCube(c, a.xyz * 2.0, u.x) + a;"))
     out.append(sfrag("smpc_bias", "WITH_U", "",
                      "gl_FragColor = texture2D(s, a.xy * 2.0, u.x) + a;"))
+    out.append(sfrag("smpc_bias_var", "NONE", "",
+                     "gl_FragColor = texture2D(s, a.xy * 2.0, b.x) + a;"))
     out.append(sfrag("smpc_lodx", "WITH_U", "",
                      "gl_FragColor = texture2DLodEXT(s, a.xy * 2.0, u.x) + a;"))
     out.append(sfrag("smpc_grad", "NONE", "",
                      "gl_FragColor = texture2DGradEXT(s, a.xy * 2.0, a.yx, a.yx);"))
+    out.append(sfrag("smpc_grad_use", "NONE", "",
+                     "gl_FragColor = texture2DGradEXT(s, a.xy * 2.0, b.xy, b.zw) + a;"))
     out.append(sfrag("smpc_proj", "NONE", "", "gl_FragColor = texture2DProj(s, a * 2.0);"))
+    out.append(sfrag("smpc_proj_use", "NONE", "",
+                     "gl_FragColor = texture2DProj(s, a * 2.0) + a;"))
     return out
 
 

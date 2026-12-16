@@ -3500,6 +3500,131 @@ compiler word carries more than its name.
 - **CB1 (h18)** is never written: `smp.2d pa0, r124, sa0` -> `e00f8000 e0010480`, and `i0` (which parses to r124) gives the same, where the compiler's cube word is `e01f0000 e001c800`. The extension bit needs its own path in `sgx2-isa-encode.c`; i0-i3 likely want their own 3-bit number (an operand with h18 set prints as r124 = i0, so i0 should encode 0).
 - `[copy]` is not an item: the mask's float semantics cannot be said.
 
+### 0x1c, the cube read, and the bias, lod and gradient forms (oracle, 2026-12-16)
+
+**Status: spec side, 2026-12-16. Nothing here has run on the GPU.** The shaders are
+`usse2/lab/cubelod/q1.glsl` to `q19.glsl` (outputs `o1` to `o19`, chosen words in
+`gen/`), compiled by the same harness. Manifests are in `tools/usse2/manifests/`
+(`cubelod-lod`, `cubelod-lod-src-v`, `cubelod-bias-src`, `cubelod-src-bank`; OUTDIR
+`lab/cubelod`); the first two pin fields cleanly, the last two print no `warn:` but
+their labels move with each other, so they are read with the words. Every word cited
+is class 0x1c. The facts are the compiler's output and the ISA page's hardware notes;
+no new hardware run.
+
+**The cube read.** `textureCube(c, dir)` uses the same smp word as the 2D read with
+the dimension field h10-11 = 2 (2D is 1); no other bit changes and there is no
+projective or cube-face field. The shader's own words build the direction before the
+smp (a fmul for `a.xyz * 2.0`; dot, rsq and a multiply for `normalize`; pck/move
+words for a literal third component), and the word does no face selection or
+major-axis divide: the hardware does the cube lookup from the direction. The
+coordinate is the single register operand (CN l14-20, bank h2/h18) and names a
+**3-component run**: at highp, three consecutive 32-bit registers (x, y, z) starting
+at the named register, not a pair. When the compiler builds the direction in ordinary
+registers the words show the run: `textureCube(c, vec3(a.x, a.y, a.z + 1.0))` names
+pa0 and the one fadd writes pa2 (pa0, pa1 are the varying); `vec3(a.x, -a.y, 1.0)`
+names r0 and the pck/move fill r0, r1 then the third lane. When the direction is
+computed the compiler normally puts it in the internal register i0 and the coordinate
+field reads **124 in the r bank** (h2 = 0, h18 = 0): CN 124 is the single-register
+alias of i0, and the 3 components are the first three lanes of that 4-lane register.
+This corrects the earlier note on this page that the cube coordinate is CN 62 with
+h18 set: 62 is the pair number and the compiler does not write it, and h18 is 0. A
+coordinate in ordinary r is CN 0 (r0); in pa it is CN 0 with h2 = 1 (pa0). The
+precision: mediump and lowp set h3 (F16), where the 3 components pack two per
+register (two registers); highp clears it. The state operand is the same src1 slot
+(sa0 in every cube word) and the cube unit's state is the same **four words** as
+2D's: the word gives no larger state, and per the ISA page's hardware notes the cube
+is T1 layout 2 with the same T0-T3. **probable** for dim, the 3-component run and
+the 4-word state; **confirmed** that the coordinate field is a single register name
+and that no face/major-axis words are emitted (the shader family).
+
+**The plain-varying control.** `textureCube(c, v)` with an unmodified varying compiles
+to an empty main program: the PDS samples it, as for 2D. The USP differs from a plain
+2D read's in one 16-bit iteration-list field that is 3 for the cube read and 2 for
+the 2D one (the coordinate dimension); the compiler emits no smp word.
+
+**The lod and bias source.** The bias, explicit-lod and gradient modes all take their
+source from the same src2 slot: pair number l0-6, bank l28-29, extension h16. With
+mode 0 the slot holds the unused pattern (bank code 2, h16 = 1, number 0, the `#0`
+form). `cubelod-lod-src-v` (four 6-word vertex frames with the smp at index 2 and the
+lod source at pa pair 0, 2, 3 and 4, no warn) prints `n[0..2] at l0-l2`: the number
+is the **pair number** (bits 0-2 confirmed; the upper bits of the 7-bit field were
+not reached). The bank code is 2 for pa and 3 for sa (`cubelod-bias-src` and the
+words: a varying source names its pa pair, a uniform or literal source names sa pair
+5, sa10, in every shader tried; the compiler moves the selected uniform or literal
+into sa10). The value is not in the smp word: literal 0.0, 1.0 and 2.0 give the same
+main word and only the secondary program's move word changes, and a uniform component
+and a literal at sa10 give the same word. A bias from a varying at pa4 is
+`e0000002 e000c500`, a bias from sa10 is `f0000005 e000c500`; a vertex explicit lod
+from sa10 is `f0404005 e080c684`. **confirmed** for l0-2 as the source pair number;
+**probable** for the bank field (l28-29) and the sa10 placement.
+
+**The mode field.** h8-9 selects: 0 none, 1 bias, 2 explicit lod (replace), 3
+gradients. `cubelod-lod` over four 6-word frames with the smp at index 1 (none, bias,
+explicit lod, gradients; no warn) prints `lod[0..1] at h8-h9` and `lod[1..1] at
+h23-h23`: **confirmed** over four distinct values. h23 (skipinv) is set for explicit
+lod and gradients and clear for none and bias; the earlier note that bias sets it is
+wrong. The frames' src2 source and the gradient frame's destination move with the
+mode and print as confounders.
+
+**Cube bias and cube explicit lod.** `textureCube(c, dir, bias)` is the 2D bias word
+with dim 2 and the cube coordinate: `f01f0005 e000c900` (bias from sa10) and
+`e01f0002 e000c900` (bias from pa4), lod = 1, h23 clear. Vertex `textureCubeLod(c,
+dir, lod)` is `f01f0005 e080ca00`: dim 2, lod = 2, h23 set, source sa10. The fragment
+extension forms `textureCubeLodEXT` and `textureCubeGradEXT` are rejected (no
+matching overload), and the vertex bias overload fails, as for 2D. **probable** (the
+words; no separate run).
+
+**Gradients.** `texture2DGradEXT(s, coord, dFdx, dFdy)` sets lod = 3, h23 set, and
+src2 names the first of **four consecutive registers**: the two derivative vectors,
+in the ISA page's hardware order (ds/dx, ds/dy, dt/dx, dt/dy). The compiler's word
+names only the first, e.g. `e0000001 e0800784` for a gradient starting at pa pair 1
+(pa2-pa5); there is no separate gradient count or second source. The cube gradient
+extension does not compile, and the ISA page's hardware notes say `smp.3d.grad` is
+unusable while `smp.2d.grad` on a cube's state ignores the z derivatives, so the
+driver computes a cube's LOD in the program. **probable** for the source field; the
+four-register read is the ISA page's hardware note.
+
+**Projection.** `texture2DProj(s, computed)` has **no projective bit** in the smp
+word: the divide is the shader's. The compiler emits a reciprocal of the w component
+(class 0x06 rcp) and a class 0x03 multiply before an ordinary 2D smp.
+`texture2DProj(s, a * 2.0)` is nop, fmul, frcp, c03, then the plain 2D word
+`e0000000 e0010484` and wdf; with a post-use the word is `e0000000 e001c400`
+(destination r0, mask 0xc); with a bias it is the ordinary bias word
+`f0000005 e000c500`. The vertex form does the same before a lod-2 2D smp
+(`f0808005 e080c684`). A projective read of an untouched varying has an empty main
+program (the PDS samples it projectively; the iteration list's projective flag is the
+earlier section's). **confirmed** by the fragment and vertex forms and the word's
+identity with the plain 2D read.
+
+**Assembler spellings (sgx2-asm).** The compiler's words can be written, with one
+exception:
+- bias: `smp.2d.bias r0, r0, sa0, sa10 [h12_15=0xc]` -> `f0000005 e000c500` (the
+  earlier note that the assembler's sa10 sets h16 is wrong: the difference from
+  `e000c584` was the operands pa0 against r0);
+- explicit lod: `smp.2d.lod pa4, pa2, sa0, sa10 [skipinv h12_15=0xc]` ->
+  `f0404005 e080c684`;
+- gradients: `smp.2d.grad pa0, pa0, sa0, pa2 [skipinv]` -> `e0000001 e0800784`;
+  `smp.2d.grad pa8, r0, sa0, pa4 [skipinv h12_15=0xc]` -> `e0800002 e080c780`;
+- cube bias and cube lod: `smp.3d.bias r0, r248, sa0, sa10 [h12_15=0xc]` ->
+  `f01f0005 e000c900`, `smp.3d.lod r0, r248, sa0, sa10 [skipinv h12_15=0xc]` ->
+  `f01f0005 e080ca00`;
+- the cube read `e01f0000 e0010880` / `e01f0000 e001c800` is written `smp.3d r0,
+  r248, sa0 [h12_15=0xc]` (or without the mask): the assembler's smp pair numbering
+  divides the coordinate register number by 2, so `i0` and `r124` encode CN 62 and
+  not the compiler's 124, while `r248` (248 / 2 = 124) gives the compiler's word and
+  disassembles as r248, not i0. The internal-register alias (fields 124-127) needs
+  its own case: i0 should encode 124 without the pair division. The r0 coordinate
+  form is written directly: `smp.3d pa0, r0, sa0` -> `e0000000 e0010880`.
+- `smp.3d.f16` and `smp.3d.c10` exist and write h3 / h4.
+
+**Open.** Whether the float classes' r pair 60 and 61 (the compiler's temporary pair
+in every fma/fadd/fmul here) are the internal registers i0 and i1: the dataflow fits
+(a movi i0 followed by fadd pair 60, a fmul pair 60 followed by the cube smp at CN
+124), and the hardware probe in this page did not reach pair 60. Whether a 3-register
+cube coordinate in the r/pa bank and in i0 is read as the first three registers on
+hardware (the ISA page's hardware cube read is on the 2D/3D form); the state words
+for a cube are still T0-T3 with T1 layout 2, with no word-level difference.
+
 ## Newer compilers (1.17)
 
 The tablet's compiler for this core is rev 115 of the 1.9 driver. TI ships a newer

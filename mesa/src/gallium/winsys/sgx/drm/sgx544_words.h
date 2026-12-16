@@ -392,6 +392,25 @@
 #define SGX544_PDS_RAW_DOUTT_FIRST         0x07041004u /* data words 4-7 */
 #define SGX544_PDS_RAW_DOUTI_SAMPLE_SECOND 0x07082102u /* data word 8 */
 #define SGX544_PDS_RAW_DOUTT_SECOND        0x070c2804u /* data words 10-13 */
+/* a sample that returns F16 pairs (texel arithmetic, sgx544-a31.md round 46): the
+ * DOUTI's and DOUTT's MOVS words have b4-5 = 1, two pa registers a texel */
+#define SGX544_PDS_RAW_DOUTI_SAMPLE_FIRST_F16 0x07040c52u
+#define SGX544_PDS_RAW_DOUTT_FIRST_F16     0x07041024u
+#define SGX544_TEX_T3_INDEX                3u /* T3: the state's last word */
+#define SGX544_T3_RETURN_F16_SHIFT         31 /* the sample returns F16 pairs, not packed U8 */
+#define SGX544_T3_RETURN_F16_FLAG          BIT(SGX544_T3_RETURN_F16_SHIFT)
+#define SGX544_SAMPLE_F16_REGS             2u /* pa0 = R, G; pa1 = B, A (low half first) */
+/* the DOUTI that iterates a set and samples with another's coordinate, in one word
+ * (0x2fc00901: set 0 iterated as four F16 components, set 1 sampled): the iterated set
+ * is b12-15, its components less one b22-23, F16 b29, and b24-27 are all set */
+#define SGX544_DOUTS_ITER_COMPS_MASK       GENMASK(23, 22)
+#define SGX544_DOUTS_B24_SHIFT             24
+#define SGX544_DOUTS_B24_FLAG              BIT(SGX544_DOUTS_B24_SHIFT)
+#define SGX544_DOUTS_B25_SHIFT             25
+#define SGX544_DOUTS_B25_FLAG              BIT(SGX544_DOUTS_B25_SHIFT)
+#define SGX544_DOUTS_ITER_F16_SHIFT        29
+#define SGX544_DOUTS_ITER_F16_FLAG         BIT(SGX544_DOUTS_ITER_F16_SHIFT)
+#define SGX544_DOUTU_W1_RAW_SAMPLED_ITERATED 0x0000000eu /* b1-3: a varying iterated too */
 /* where each sample's words sit in the data */
 #define SGX544_SAMPLE_DOUTI_WORD_FIRST     SGX544_PRIMARY_DOUTI_FIRST_WORD
 #define SGX544_SAMPLE_TEX_WORD_FIRST       4u

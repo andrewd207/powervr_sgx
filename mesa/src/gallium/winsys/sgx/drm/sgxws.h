@@ -132,7 +132,7 @@ struct sgxws_sample544 {
    uint8_t set;  /* the iterated set its coordinate comes from */
    uint8_t unit; /* the texture unit: its words are tex[k] of the draw */
    bool proj;    /* a projective read */
-   uint8_t regs; /* the pa registers its texel takes: 1 packed U8, 4 floats */
+   uint8_t regs; /* the pa registers its texel takes: 1 packed U8, 2 F16 pairs */
 };
 struct sgxws_iter544 {
    uint8_t set;

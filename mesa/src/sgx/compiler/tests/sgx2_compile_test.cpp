@@ -706,25 +706,17 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_refused)
    EXPECT_FALSE(compile());
    EXPECT_NE(std::string(out.log).find("whole varying"), std::string::npos) << out.log;
 }
-/* arithmetic on a PDS-sampled texel (usse2-isa.md "A sampled texel as a float", probable):
- * the wait before it is marked, and the texel is four floats in pa0-pa3 */
-TEST_F(sgx2_compile_test, texture_sample_times_uniform)
+/* arithmetic on a PDS-sampled texel: the sample returns F16 pairs (sgx544-a31.md round 46) and
+ * no F16 arithmetic or conversion is confirmed yet, so it is refused with that said */
+TEST_F(sgx2_compile_test, texture_sample_times_const_refused)
 {
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
    nir_variable *smp = var(nir_var_uniform,
       glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
 
    colour(nir_fmul_imm(&b, tex_of(b, smp, nir_load_var(&b, uv)), 0.5));
-   ASSERT_TRUE(compile()) << out.log;
-   std::string t = text();
-   EXPECT_EQ(t.find(START), 0u) << t;
-   EXPECT_EQ(t.find("wdf [texf32]"), (size_t)strlen(START)) << t;
-   EXPECT_EQ(out.code[1], word(0x00000000, 0xf9280000)) << t; /* wdf with h19: usse2-isa.md 00080000 */
-   ASSERT_EQ(out.n_iters, 1u);
-   EXPECT_EQ(out.iters[0].regs, 4u);
-   EXPECT_EQ(out.iters[0].pa, 0u);
-   EXPECT_EQ(out.n_pa, 4u);
-   EXPECT_NE(t.find("pa2"), std::string::npos) << t;
+   EXPECT_FALSE(compile());
+   EXPECT_NE(std::string(out.log).find("F16"), std::string::npos) << out.log;
 }
 
 } /* namespace */

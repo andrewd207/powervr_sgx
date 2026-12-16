@@ -233,6 +233,26 @@ sgx544_douti_sample_word(unsigned set, bool proj, bool last)
 }
 
 uint32_t
+sgx544_douti_iter_sample_word(unsigned iter_set, unsigned iter_comps, unsigned set)
+{
+   if (iter_set >= SGX544_DOUTI_SETS_MAX || set >= SGX544_DOUTI_SETS_MAX || !iter_comps ||
+       iter_comps > SGX544_DOUTI_COMPS_MAX)
+      return 0;
+   return FIELD_PREP(SGX544_DOUTS_COORD_SET_MASK, set) |
+          FIELD_PREP(SGX544_DOUTS_KIND_MASK, SGX544_DOUTS_KIND_VAL_PLAIN) |
+          SGX544_DOUTS_LAST_FLAG | FIELD_PREP(SGX544_DOUTS_ITER_MASK, iter_set) |
+          FIELD_PREP(SGX544_DOUTS_ITER_COMPS_MASK, iter_comps - 1) | SGX544_DOUTS_B24_FLAG |
+          SGX544_DOUTS_B25_FLAG | SGX544_DOUTS_B26_FLAG | SGX544_DOUTS_B27_FLAG |
+          SGX544_DOUTS_ITER_F16_FLAG;
+}
+
+uint32_t
+sgx544_tex_t3_f16(uint32_t t3)
+{
+   return t3 | SGX544_T3_RETURN_F16_FLAG;
+}
+
+uint32_t
 sgx544_pds_sized_word(uint32_t pds_va, unsigned data_words)
 {
    return sgx544_pds_state_word(pds_va) |
@@ -261,14 +281,27 @@ sgx544_primary_sampled(uint32_t task_w0, const struct sgx544_sample *s, unsigned
    out[SGX544_PRIMARY_DOUTU_W1_WORD] = SGX544_DOUTU_W1_RAW_SAMPLED;
    out[c++] = SGX544_PDS_RAW_DOUTU_SAMPLED;
    for (unsigned k = 0; k < n; k++) {
-      uint32_t douti = sgx544_douti_sample_word(s[k].set, s[k].proj, k == n - 1);
+      bool f16 = s[k].f16 || s[k].iterate;
+      uint32_t douti = s[k].iterate
+                          ? sgx544_douti_iter_sample_word(s[k].iter_set, s[k].iter_comps, s[k].set)
+                          : sgx544_douti_sample_word(s[k].set, s[k].proj, k == n - 1);
+      uint32_t douti_movs = place[k].douti_movs, doutt_movs = place[k].doutt_movs;
 
-      if (!douti)
+      /* the F16 words are known for the first sample only */
+      if (!douti || (f16 && (k || n > 1)))
          return 0;
+      if (f16) {
+         douti_movs = SGX544_PDS_RAW_DOUTI_SAMPLE_FIRST_F16;
+         doutt_movs = SGX544_PDS_RAW_DOUTT_FIRST_F16;
+      }
+      if (s[k].iterate)
+         out[SGX544_PRIMARY_DOUTU_W1_WORD] = SGX544_DOUTU_W1_RAW_SAMPLED_ITERATED;
       out[place[k].douti_word] = douti;
       memcpy(out + place[k].tex_word, s[k].tex, sizeof(s[k].tex));
-      out[c++] = place[k].douti_movs;
-      out[c++] = place[k].doutt_movs;
+      if (f16)
+         out[place[k].tex_word + SGX544_TEX_T3_INDEX] = sgx544_tex_t3_f16(s[k].tex[SGX544_TEX_T3_INDEX]);
+      out[c++] = douti_movs;
+      out[c++] = doutt_movs;
    }
    out[c++] = SGX544_PDS_RAW_HALT;
    *data_words = data;

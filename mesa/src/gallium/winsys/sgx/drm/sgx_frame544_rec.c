@@ -318,6 +318,7 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       for (unsigned k = 0; k < r->n_samples; k++) {
          r->samples[k].set = fs->sample544[k].set;
          r->samples[k].proj = fs->sample544[k].proj;
+         r->samples[k].f16 = fs->sample544[k].regs == SGX544_SAMPLE_F16_REGS;
          r->sample_regs += fs->sample544[k].regs ? fs->sample544[k].regs : 1;
          memcpy(r->samples[k].tex, d->tex[k], sizeof(r->samples[k].tex));
       }

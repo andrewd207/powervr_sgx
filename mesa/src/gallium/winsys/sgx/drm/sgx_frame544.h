@@ -211,11 +211,21 @@ unsigned sgx544_primary_iterated(uint32_t task_w0, const struct sgx544_iter *it,
 struct sgx544_sample {
    uint8_t set;
    bool proj;
+   /* the sample returns F16 pairs (T3 b31 is set here), two pa registers; with iterate,
+    * the one DOUTI also iterates set iter_set (iter_comps components, F16) into the
+    * registers before the sample's (probable): one sample only in either case */
+   bool f16, iterate;
+   uint8_t iter_set, iter_comps;
    uint32_t tex[SGX544_TEX_WORDS_PER_SAMPLE];
 };
 /* The sampling DOUTI's data word: the coordinate from set (0-15), last for
  * the program's last DOUTI; 0 if the set is out of range */
 uint32_t sgx544_douti_sample_word(unsigned set, bool proj, bool last);
+/* the combined DOUTI's data word: set iter_set (1-4 components, F16) iterated, the
+ * sample's coordinate from set; 0 if out of range */
+uint32_t sgx544_douti_iter_sample_word(unsigned iter_set, unsigned iter_comps, unsigned set);
+/* T3 with the F16 return bit set */
+uint32_t sgx544_tex_t3_f16(uint32_t t3);
 /* The primary program of a task that samples n 2D textures (1 to
  * SGX544_PDS_SAMPLES_MAX), the texel of each landing in the next pa register,
  * and iterates nothing else: DOUTU of the task at task_w0, a DOUTI and a DOUTT

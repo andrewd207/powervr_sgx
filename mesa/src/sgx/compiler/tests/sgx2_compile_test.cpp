@@ -1458,4 +1458,35 @@ TEST(sgx2_texel_convert, f16_word)
    EXPECT_EQ((w >> 41) & 7u, 5u); /* h9-11 */
 }
 
+/* A vector comparison over a varying held to the end of a polynomial chain:
+ * the scheduler moves its computation past the chain so the two do not
+ * overlap, and the program stays within the window's temporaries for its
+ * eight iterated registers (28 - 8 = 20). */
+TEST_F(sgx2_compile_test, scheduler_moves_long_lived_comparison_past_a_chain)
+{
+   nir_variable *vx = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *vy = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_def *x = nir_load_var(&b, vx);
+   nir_def *y = nir_load_var(&b, vy);
+   nir_def *cmp = nir_flt(&b, nir_fmin(&b, x, nir_frcp(&b, nir_fabs(&b, y))),
+                          nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f));
+   nir_def *x2 = nir_fmul(&b, x, x);
+   nir_def *h = nir_ffma(&b, nir_imm_vec4(&b, -0.012132f, -0.012132f, -0.012132f, -0.012132f),
+                         x2, nir_imm_vec4(&b, 0.053681f, 0.053681f, 0.053681f, 0.053681f));
+   h = nir_ffma(&b, h, x2, nir_imm_vec4(&b, -0.117350f, -0.117350f, -0.117350f, -0.117350f));
+   h = nir_ffma(&b, h, x2, nir_imm_vec4(&b, 0.193892f, 0.193892f, 0.193892f, 0.193892f));
+   h = nir_ffma(&b, h, x2, nir_imm_vec4(&b, -0.332676f, -0.332676f, -0.332676f, -0.332676f));
+   h = nir_ffma(&b, h, x2, nir_imm_vec4(&b, 0.999979f, 0.999979f, 0.999979f, 0.999979f));
+   colour(nir_fadd(&b, h, nir_b2f32(&b, cmp)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(out.n_pa, 8u);
+   EXPECT_LE(out.n_temps, 20u) << text();
+   std::string t = text();
+   size_t last_fma = t.rfind("fma ");
+   size_t first_test = t.find("testmask");
+   ASSERT_NE(last_fma, std::string::npos) << t;
+   ASSERT_NE(first_test, std::string::npos) << t;
+   EXPECT_LT(last_fma, first_test) << t;
+}
+
 } /* namespace */

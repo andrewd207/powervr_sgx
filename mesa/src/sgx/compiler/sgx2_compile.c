@@ -180,6 +180,20 @@ struct s2_vreg {
    int first, last;
 };
 
+/*
+ * A texel the PDS returns as F16 pairs (sgx544-a31.md round 46: pa0 = R in the low half, G
+ * in the high; pa1 = B, A) is made F32 one channel at a time by the class-0x08 move the
+ * stock compiler uses for a highp read of a texel (usse2-isa.md "F16 to F32":
+ * a0040000 40810186, a pck of one lane reading the pair's half through the source select).
+ * Every bit of it is PROBABLE: nothing has run on the hardware. The probe is in the
+ * report (an F16 pair loaded into a register, the move, o0 read back as F32).
+ */
+#define S2_TEXEL_CVT_C08P_H7_8_VAL       3u /* with the move's format code */
+#define S2_TEXEL_CVT_C08_H9_11_VAL       0u /* the source format: F16 (the pack's own is 6, highp F32) */
+#define S2_TEXEL_CVT_C08_H16_VAL         1u /* the broadcast select flag the stock word carries */
+#define S2_TEXEL_CHANNELS_PER_PAIR       2u /* R, G in one pa register, B, A in the next */
+#define S2_TEXEL_PAIR_LOW_VAL            0u /* the source select picking the low half */
+
 /* the textures a pixel task samples (SGX544_PDS_SAMPLES_MAX) */
 #define S2_SAMPLES_MAX 2u
 
@@ -223,6 +237,10 @@ struct s2_ctx {
    } samples[S2_SAMPLES_MAX];
    /* the colour is the first sample's texel as it is: its pa register, else -1 */
    int texel_colour;
+   /* a texel is read arithmetically: it returns F16 pairs (SGX_TEXEL_F16_REGS registers) and each
+    * channel read is converted once, to the vreg held here (-1: not yet) */
+   bool texel_f16;
+   int texel_conv[S2_SAMPLES_MAX][S2_VEC4];
 };
 
 /* ------------------------------------------------------------------------
@@ -526,6 +544,32 @@ s2_pa(struct s2_ctx *s, unsigned n)
    return s2_ref(S2_PA, n);
 }
 
+/* channel comp of texel n as F32: the F16 pair's half through the move, once */
+static struct s2_ref
+s2_texel_channel(struct s2_ctx *s, unsigned n, unsigned comp)
+{
+   if (s->texel_conv[n][comp] < 0) {
+      unsigned t = s2_new_vreg(s, S2_LANES);
+      struct s2_ref pair = s2_pa(s, SGX_TEXEL_F16_REGS * n + comp / S2_TEXEL_CHANNELS_PER_PAIR);
+      struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_PCK);
+
+      s->texel_f16 = true;
+      i->in.wmask = SGX2_ISA_WMASK_VAL_X;
+      for (unsigned k = 0; k < S2_VEC4; k++)
+         i->in.sel[k] = S2_TEXEL_PAIR_LOW_VAL + comp % S2_TEXEL_CHANNELS_PER_PAIR;
+      i->in.unnamed[SGX2_ISA_UNNAMED_C08P_H7_8] =
+         S2_TEXEL_CVT_C08P_H7_8_VAL ^ SGX2_ISA_C08P_H7_8_VAL_USUAL;
+      i->in.unnamed[SGX2_ISA_UNNAMED_C08_H9_11] =
+         S2_TEXEL_CVT_C08_H9_11_VAL ^ SGX2_ISA_C08_H9_11_VAL_USUAL;
+      i->in.unnamed[SGX2_ISA_UNNAMED_C08_H16] =
+         S2_TEXEL_CVT_C08_H16_VAL ^ SGX2_ISA_C08_H16_VAL_USUAL;
+      i->dst = s2_vref(t, 0);
+      i->src[1] = i->src[2] = pair;
+      s->texel_conv[n][comp] = t;
+   }
+   return s2_vref(s->texel_conv[n][comp], 0);
+}
+
 static struct s2_ref
 s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
 {
@@ -548,13 +592,7 @@ s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
    case S2_VAL_U:
       return s2_uniform(s, v->n + comp);
    case S2_VAL_TEXEL:
-      /* Arithmetic on a texel: the sample returns F16 pairs (T3 b31; pa0 = R, G, pa1 =
-       * B, A; sgx544-a31.md round 46), and no confirmed instruction converts F16 to F32
-       * or multiplies F16 pairs (sgx2.xml has F16 operands in test and testmask only) */
-      sgx_fail(s->c, "USSE2: a sampled texel used in a computation: it returns F16 pairs and no "
-                     "F16 arithmetic or F16 to F32 conversion is confirmed yet (only "
-                     "gl_FragColor = texture2D(s, v) is run)");
-      return s2_ref(S2_K, 0);
+      return s2_texel_channel(s, v->n, comp);
    default:
       sgx_fail(s->c, "USSE2: use of a value with no register (ssa %u)", ls->ssa->index);
       return s2_ref(S2_K, 0);
@@ -1556,7 +1594,12 @@ s2_emit_colour(struct s2_ctx *s)
 
    if (!s->colour_mask)
       return;
-   if (s->texel_colour >= 0) {
+   if (s->texel_colour >= 0 && s->texel_f16) {
+      /* the texel also read arithmetically: it is F16 pairs, so the colour is its channels as F32 */
+      for (unsigned k = 0; k < S2_VEC4; k++)
+         s->colour[k] = s2_texel_channel(s, s->texel_colour, k);
+      s->colour_mask = SGX2_ISA_MOVE_WMASK_VAL_XYZW;
+   } else if (s->texel_colour >= 0) {
       /* the texel the PDS sampled, packed U8 in pa, moved to o0 by the
        * trailing end nop, the stock program ends on the move itself
        * does (round 45) */
@@ -1881,6 +1924,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
       /* the PDS samples and iterates nothing else, and the program is the
        * colour's one move (a plain varying read beside a sample was not run) */
       unsigned n_ins = 0, used = 0;
+      unsigned regs = s->texel_f16 ? SGX_TEXEL_F16_REGS : 1;
 
       list_for_each_entry (struct s2_ins, i, &s->ins, link)
          n_ins++;
@@ -1888,18 +1932,25 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          for (unsigned j = 0; j < s->n_samples; j++)
             if (s->samples[j].set == c->iters[k].set)
                used |= BIT(k);
-      if (s->texel_colour < 0 || n_ins != 1 || used != BITFIELD_MASK(c->n_iters)) {
-         sgx_fail(c, "USSE2: a sample beside other work or other varyings (only "
-                     "gl_FragColor = texture2D(s, v) is run)");
+      if ((!s->texel_f16 && (s->texel_colour < 0 || n_ins != 1)) ||
+          used != BITFIELD_MASK(c->n_iters)) {
+         sgx_fail(c, "USSE2: a sample beside other varyings (a plain colour from texels is "
+                     "run, and arithmetic on one sample's texel)");
          return -1;
       }
-      out->n_pa = out->n_iters = s->n_samples;
+      if (s->texel_f16 && s->n_samples > 1) {
+         sgx_fail(c, "USSE2: arithmetic on a texel beside another sample (the second sample's "
+                     "F16 return words are not known)");
+         return -1;
+      }
+      out->n_pa = regs * s->n_samples;
+      out->n_iters = s->n_samples;
       for (unsigned k = 0; k < s->n_samples; k++)
          out->iters[k] = (struct sgx_iter_info){
             .set = s->samples[k].set,
             .comps = 2,
-            .pa = k,
-            .regs = 1, /* the texel, packed U8 */
+            .pa = regs * k,
+            .regs = regs, /* the texel: packed U8, or F16 pairs (arithmetic) */
             .sample = 1,
             .sampler = s->samples[k].unit,
          };
@@ -1942,6 +1993,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
 {
    struct s2_ctx s = {.c = c};
    s.texel_colour = -1;
+   memset(s.texel_conv, -1, sizeof(s.texel_conv));
 
    if (c->stage != MESA_SHADER_FRAGMENT && c->stage != MESA_SHADER_VERTEX) {
       sgx_fail(c, "USSE2: only vertex and pixel programs");

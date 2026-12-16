@@ -179,6 +179,23 @@ static const char fs_med_src[] =
    "varying vec4 v0;\n"
    "void main() { gl_FragColor = v0; }\n";
 
+/* "skip=a|b|c|d": the vertex program writes three varyings from one attribute,
+ * v_in0 = a_v0, v_in1 = a_v0.yzwx, v_in2 = a_v0.zwxy; the fragment program reads a
+ * subset that is not a prefix (a: v_in1 alone, b: v_in2 alone, c: v_in0 and v_in2) or
+ * all three (d), and rebuilds a_v0 from it, so "colour"'s reference holds. */
+static const char vs_skip_src[] =
+   "attribute vec4 a_pos;\nattribute vec4 a_v0;\n"
+   "varying vec4 v_in0;\nvarying vec4 v_in1;\nvarying vec4 v_in2;\n"
+   "void main() { gl_Position = a_pos; v_in0 = a_v0; v_in1 = a_v0.yzwx; v_in2 = a_v0.zwxy; }\n";
+#define SKIP_FS_HEAD "precision highp float;\nvarying vec4 v_in0;\nvarying vec4 v_in1;\nvarying vec4 v_in2;\n"
+static const char *const fs_skip_src[] = {
+   SKIP_FS_HEAD "void main() { gl_FragColor = v_in1.wxyz; }\n",
+   SKIP_FS_HEAD "void main() { gl_FragColor = v_in2.zwxy; }\n",
+   SKIP_FS_HEAD "void main() { gl_FragColor = vec4(v_in0.xy, v_in2.xy); }\n",
+   SKIP_FS_HEAD "void main() { gl_FragColor = vec4(v_in0.x, v_in1.x, v_in2.x, v_in0.w); }\n",
+};
+#define SKIP_VARIANTS (sizeof(fs_skip_src) / sizeof(fs_skip_src[0]))
+
 /* "window=K": a vertex program of K vec4 temporaries, all live at once (defined
  * in order, summed in reverse), so its vertex task window is about 8 attribute
  * dwords + 4K temporaries. t_i = a_v0 * f_i + c_i, f_i alternating
@@ -1530,6 +1547,10 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "three2"))
          vary = vary_two, n_vary = 2, mode = VARY_THREE2, vs_vary = vs_three2_src,
          fs_vary = fs_three2_src;
+      else if (!strncmp(argv[i], "skip=", 5) && argv[i][5] >= 'a' &&
+               (unsigned)(argv[i][5] - 'a') < SKIP_VARIANTS)
+         vary = vary_colour, n_vary = 1, mode = VARY_COLOUR, vs_vary = vs_skip_src,
+         fs_vary = fs_skip_src[argv[i][5] - 'a'];
       else if (!strncmp(argv[i], "window=", 7)) {
          unsigned k = strtoul(argv[i] + 7, NULL, 0);
 

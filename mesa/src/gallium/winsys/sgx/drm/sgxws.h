@@ -264,6 +264,10 @@ struct sgxws_rect {
    uint32_t x0, y0, x1, y1;
 };
 
+/* sgxws_state.pass_type values (ISPA b25-27) */
+#define SGXWS_PASS_TYPE_VAL_OPAQUE      0u
+#define SGXWS_PASS_TYPE_VAL_TRANSLUCENT 1u
+
 struct sgxws_state {
    uint32_t depth_func; /* 0 = depth test off */
    bool depth_write;

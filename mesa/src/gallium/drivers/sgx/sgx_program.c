@@ -28,6 +28,7 @@
 #include "nir/tgsi_to_nir.h"
 #include "util/format/u_format.h"
 #include "util/os_time.h"
+#include "util/u_math.h"
 #include "util/u_memory.h"
 
 #include "sgx_compiler.h"
@@ -5178,6 +5179,8 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.f16_samples = opts.dep_f16_samples = false;
       opts.pds_samples_alone = false;
       opts.split_phases = false;
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         opts.blend = ctx->usse2_spec.blend;
    }
    if (sgx_compile(nir, &opts, &vary, &out)) {
       fprintf(stderr, "sgx: %s shader did not compile:\n%s\n",
@@ -5681,8 +5684,12 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
       t[k] = in[(o[k] - '0') % SGX_SPEC_TEX_WORDS];
 }
 
+/* the blend words a specialisation's key holds (sgx2_blend's fields) */
+#define SGX_SPEC_BLEND_WORDS 8u
+
 /* a specialisation's key: the constant buffer dwords the program read, then, for each texture unit
- * its dependent reads took, whether the unit had words and the four of them */
+ * its dependent reads took, whether the unit had words and the four of them, then the blend
+ * epilogue's state and colour */
 static unsigned
 spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, const uint32_t *cb,
          unsigned avail, uint32_t *key)
@@ -5698,7 +5705,127 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
       for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
          key[n_key++] = spec->tex[u][w];
    }
+   key[n_key++] = spec->blend.enable;
+   key[n_key++] = spec->blend.rgb_func;
+   key[n_key++] = spec->blend.alpha_func;
+   key[n_key++] = spec->blend.rgb_src;
+   key[n_key++] = spec->blend.rgb_dst;
+   key[n_key++] = spec->blend.alpha_src;
+   key[n_key++] = spec->blend.alpha_dst;
+   key[n_key++] = spec->blend.colour;
    return n_key;
+}
+
+static bool
+blend_factor544(enum pipe_blendfactor f, uint8_t *out)
+{
+   switch (f) {
+   case PIPE_BLENDFACTOR_ZERO:
+      *out = SGX2_BLEND_FACTOR_ZERO;
+      return true;
+   case PIPE_BLENDFACTOR_ONE:
+      *out = SGX2_BLEND_FACTOR_ONE;
+      return true;
+   case PIPE_BLENDFACTOR_SRC_COLOR:
+      *out = SGX2_BLEND_FACTOR_SRC_COLOR;
+      return true;
+   case PIPE_BLENDFACTOR_INV_SRC_COLOR:
+      *out = SGX2_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+      return true;
+   case PIPE_BLENDFACTOR_SRC_ALPHA:
+      *out = SGX2_BLEND_FACTOR_SRC_ALPHA;
+      return true;
+   case PIPE_BLENDFACTOR_INV_SRC_ALPHA:
+      *out = SGX2_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      return true;
+   case PIPE_BLENDFACTOR_DST_COLOR:
+      *out = SGX2_BLEND_FACTOR_DST_COLOR;
+      return true;
+   case PIPE_BLENDFACTOR_INV_DST_COLOR:
+      *out = SGX2_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+      return true;
+   case PIPE_BLENDFACTOR_DST_ALPHA:
+      *out = SGX2_BLEND_FACTOR_DST_ALPHA;
+      return true;
+   case PIPE_BLENDFACTOR_INV_DST_ALPHA:
+      *out = SGX2_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+      return true;
+   case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE:
+      *out = SGX2_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+      return true;
+   case PIPE_BLENDFACTOR_CONST_COLOR:
+      *out = SGX2_BLEND_FACTOR_CONST_COLOR;
+      return true;
+   case PIPE_BLENDFACTOR_INV_CONST_COLOR:
+      *out = SGX2_BLEND_FACTOR_ONE_MINUS_CONST_COLOR;
+      return true;
+   case PIPE_BLENDFACTOR_CONST_ALPHA:
+      *out = SGX2_BLEND_FACTOR_CONST_ALPHA;
+      return true;
+   case PIPE_BLENDFACTOR_INV_CONST_ALPHA:
+      *out = SGX2_BLEND_FACTOR_ONE_MINUS_CONST_ALPHA;
+      return true;
+   default:
+      *out = SGX2_BLEND_FACTOR_MAX;
+      return false;
+   }
+}
+
+static bool
+blend_func544(enum pipe_blend_func f, uint8_t *out)
+{
+   switch (f) {
+   case PIPE_BLEND_ADD:
+      *out = SGX2_BLEND_FUNC_ADD;
+      return true;
+   case PIPE_BLEND_SUBTRACT:
+      *out = SGX2_BLEND_FUNC_SUBTRACT;
+      return true;
+   case PIPE_BLEND_REVERSE_SUBTRACT:
+      *out = SGX2_BLEND_FUNC_REVERSE_SUBTRACT;
+      return true;
+   case PIPE_BLEND_MIN:
+      *out = SGX2_BLEND_FUNC_MIN;
+      return true;
+   case PIPE_BLEND_MAX:
+      *out = SGX2_BLEND_FUNC_MAX;
+      return true;
+   default:
+      *out = SGX2_BLEND_FUNC_COUNT;
+      return false;
+   }
+}
+
+bool
+sgx544_blend_options(const struct sgx_context *ctx, struct sgx2_blend *b)
+{
+   memset(b, 0, sizeof(*b));
+   if (!ctx->blend || ctx->blend->base.logicop_enable)
+      return false;
+   const struct pipe_rt_blend_state *rt = &ctx->blend->base.rt[sgx_blend_rt(ctx->blend, 0)];
+
+   if (!rt->blend_enable)
+      return false;
+   /* ONE/ZERO with ADD leaves the program's colour as it is */
+   if (rt->rgb_func == PIPE_BLEND_ADD && rt->alpha_func == PIPE_BLEND_ADD &&
+       rt->rgb_src_factor == PIPE_BLENDFACTOR_ONE &&
+       rt->rgb_dst_factor == PIPE_BLENDFACTOR_ZERO &&
+       rt->alpha_src_factor == PIPE_BLENDFACTOR_ONE &&
+       rt->alpha_dst_factor == PIPE_BLENDFACTOR_ZERO)
+      return false;
+   b->enable = true;
+   blend_func544(rt->rgb_func, &b->rgb_func);
+   blend_func544(rt->alpha_func, &b->alpha_func);
+   blend_factor544(rt->rgb_src_factor, &b->rgb_src);
+   blend_factor544(rt->rgb_dst_factor, &b->rgb_dst);
+   blend_factor544(rt->alpha_src_factor, &b->alpha_src);
+   blend_factor544(rt->alpha_dst_factor, &b->alpha_dst);
+   const float *c = ctx->blend_color.color;
+
+   b->colour = (uint32_t)float_to_ubyte(c[3]) << 24 |
+               (uint32_t)float_to_ubyte(c[0]) << 16 |
+               (uint32_t)float_to_ubyte(c[1]) << 8 | float_to_ubyte(c[2]);
+   return true;
 }
 
 bool
@@ -5708,9 +5835,13 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
    const uint32_t *cb = (const uint32_t *)sgx_draw_constants(ctx, stage);
    const struct pipe_constant_buffer *cbuf = &ctx->constants[stage];
    unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
-   uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * SGX_SPEC_TEX_WORDS];
+   uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * SGX_SPEC_TEX_WORDS +
+                 SGX_SPEC_BLEND_WORDS];
    unsigned n_key = 0;
    struct sgx_usse2_spec spec = {.values = cb, .n_values = avail, .specialised = true};
+
+   if (stage == MESA_SHADER_FRAGMENT)
+      sgx544_blend_options(ctx, &spec.blend);
 
    /* the texture words of the units the shader samples (a dependent read loads them as
     * immediates); a unit with no texture the SGX544 samples has none, and a read of it fails */

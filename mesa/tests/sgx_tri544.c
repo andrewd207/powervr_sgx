@@ -50,7 +50,7 @@
  *              [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|three2|lit] [draw4|draw8]
  *              [cull=back|front|none [cw]] [depth=less|lequal [dmask=0] [cdepth=<f>]]
  *   sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 [filter=nearest|linear]
- *              [wrap=repeat|mirror|clamp] [size=WxH] [mips]   [op=mul|dep]   (the textured quad, see "tex=" below)
+ *              [wrap=repeat|mirror|clamp] [size=WxH] [mips]   [op=mul|dep|col|colm]   (the textured quad, see "tex=" below)
  *
  * Prints the pixels that differ from the clear colour, the ones of the
  * triangle's colour, and their box, then each row whose run differs from
@@ -548,12 +548,34 @@ static const char fs_tex_dep_src[] =
    "uniform sampler2D s;\n"
    "varying vec2 v0;\n"
    "void main() { gl_FragColor = texture2D(s, v0 * 0.5 + 0.25); }\n";
+/* "op=col" and "op=colm": the texel times a per-vertex colour varying (a varying iterated beside
+ * the sample, sgx544-a31.md round 47): the colour is the same at all four corners, so the
+ * reference is the multiply of "op=mul"; "colm" declares it mediump */
+static const char vs_tex_col_src[] =
+   "attribute vec4 a_pos;\n"
+   "attribute vec4 a_v0;\n"
+   "attribute vec4 a_c;\n"
+   "varying vec2 v0;\n"
+   "varying vec4 c;\n"
+   "void main() { gl_Position = a_pos; v0 = a_v0.xy; c = a_c; }\n";
+static const char fs_tex_col_src[] =
+   "precision highp float;\n"
+   "uniform sampler2D s;\n"
+   "varying vec2 v0;\n"
+   "varying vec4 c;\n"
+   "void main() { gl_FragColor = texture2D(s, v0) * c; }\n";
+static const char fs_tex_colm_src[] =
+   "precision mediump float;\n"
+   "uniform sampler2D s;\n"
+   "varying mediump vec2 v0;\n"
+   "varying mediump vec4 c;\n"
+   "void main() { gl_FragColor = texture2D(s, v0) * c; }\n";
 #define TEX_MUL_K0 0.5f
 #define TEX_MUL_K2 0.25f
 #define TEX_DEP_SCALE 0.5f
 #define TEX_DEP_BIAS  0.25f
 #define TEX_TOL_OP    2u /* a multiply's rounding on top */
-enum tex_op { TEXOP_PLAIN, TEXOP_MUL, TEXOP_DEP };
+enum tex_op { TEXOP_PLAIN, TEXOP_MUL, TEXOP_DEP, TEXOP_COL, TEXOP_COLM };
 
 struct tex_level {
    unsigned w, h;
@@ -993,12 +1015,16 @@ tex_main(int argc, char **argv)
          op = TEXOP_MUL;
       } else if (!strcmp(argv[i], "op=dep")) {
          op = TEXOP_DEP;
+      } else if (!strcmp(argv[i], "op=col")) {
+         op = TEXOP_COL;
+      } else if (!strcmp(argv[i], "op=colm")) {
+         op = TEXOP_COLM;
       }
    }
    if (!f || !w || !h || w > SIZE_PX_MAX || h > SIZE_PX_MAX ||
        (f->kind == TEXK_ETC1 && (w % 4 || h % 4 || mips))) {
       fprintf(stderr, "usage: sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 "
-                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep] [alt] [row=N]\n"
+                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips] [op=mul|dep|col|colm] [alt] [row=N]\n"
                       "  (etc1: sides a multiple of 4, no mips)\n");
       return 2;
    }
@@ -1051,10 +1077,13 @@ tex_main(int argc, char **argv)
    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
 
    prog = glCreateProgram();
-   glAttachShader(prog, shader(GL_VERTEX_SHADER, vs_tex_src));
-   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, op == TEXOP_MUL ? fs_tex_mul_src : op == TEXOP_DEP ? fs_tex_dep_src : fs_tex_src));
+   glAttachShader(prog, shader(GL_VERTEX_SHADER, op == TEXOP_COL || op == TEXOP_COLM ? vs_tex_col_src : vs_tex_src));
+   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, op == TEXOP_MUL ? fs_tex_mul_src : op == TEXOP_DEP ? fs_tex_dep_src
+                                                   : op == TEXOP_COL ? fs_tex_col_src : op == TEXOP_COLM ? fs_tex_colm_src
+                                                   : fs_tex_src));
    glBindAttribLocation(prog, 0, "a_pos");
    glBindAttribLocation(prog, 1, "a_v0");
+   glBindAttribLocation(prog, 2, "a_c");
    glLinkProgram(prog);
    glUseProgram(prog);
    glUniform1i(glGetUniformLocation(prog, "s"), 0);
@@ -1065,6 +1094,13 @@ tex_main(int argc, char **argv)
    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, quad_pos);
    glEnableVertexAttribArray(1);
    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 0, quad_uv);
+   if (op == TEXOP_COL || op == TEXOP_COLM) {
+      static const GLfloat quad_col[4][4] = {{TEX_MUL_K0, 1.0f, TEX_MUL_K2, 1.0f}, {TEX_MUL_K0, 1.0f, TEX_MUL_K2, 1.0f},
+                                             {TEX_MUL_K0, 1.0f, TEX_MUL_K2, 1.0f}, {TEX_MUL_K0, 1.0f, TEX_MUL_K2, 1.0f}};
+
+      glEnableVertexAttribArray(2);
+      glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 0, quad_col);
+   }
    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
    glReadPixels(0, 0, TEX_TARGET_PX, TEX_TARGET_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
 
@@ -1078,7 +1114,7 @@ tex_main(int argc, char **argv)
          if (op == TEXOP_DEP)
             u = u * TEX_DEP_SCALE + TEX_DEP_BIAS, v = v * TEX_DEP_SCALE + TEX_DEP_BIAS;
          tex_sample(&lv[lvl_ref], wrap, linear, u, v, s);
-         if (op == TEXOP_MUL)
+         if (op == TEXOP_MUL || op == TEXOP_COL || op == TEXOP_COLM)
             s[0] *= TEX_MUL_K0, s[2] *= TEX_MUL_K2;
          if (op != TEXOP_PLAIN)
             tol = tol < TEX_TOL_OP ? TEX_TOL_OP : tol;
@@ -1118,7 +1154,7 @@ tex_main(int argc, char **argv)
    printf("sgx_tri544 (tex=%s %ux%u, filter=%s, wrap=%s%s, op=%s, level %u): %u of %u pixels off by more than %u, "
           "the largest %u; glGetError %#x\n", f->name, w, h, linear ? "linear" : "nearest",
           wrap == GL_REPEAT ? "repeat" : wrap == GL_MIRRORED_REPEAT ? "mirror" : "clamp",
-          mips ? ", mips" : "", op == TEXOP_MUL ? "mul" : op == TEXOP_DEP ? "dep" : "plain", lvl_ref, bad, TEX_TARGET_PX * TEX_TARGET_PX,
+          mips ? ", mips" : "", op == TEXOP_MUL ? "mul" : op == TEXOP_DEP ? "dep" : op == TEXOP_COL ? "col" : op == TEXOP_COLM ? "colm" : "plain", lvl_ref, bad, TEX_TARGET_PX * TEX_TARGET_PX,
           linear ? tol_linear : tol_nearest, worst, glGetError());
    if (alts)
       for (unsigned m = 0; m < TEXALT_COUNT; m++)

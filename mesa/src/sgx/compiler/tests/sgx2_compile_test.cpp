@@ -874,6 +874,56 @@ TEST_F(sgx2_compile_test, texture_coordinate_is_leading_components_of_a_larger_v
    EXPECT_EQ(out.iters[0].comps, 2u);
 }
 
+/* a highp varying times a sample (round 47): the PDS iterates the colour into pa0-3 as F32 and
+ * the texel comes back as F32 in pa4-7, so each channel is read as it is (no conversion) and the
+ * coordinate's own set is not iterated */
+TEST_F(sgx2_compile_test, texture_times_highp_varying_reads_f32_texel)
+{
+   nir_variable *col = varying("c", 4, VARYING_SLOT_VAR0);
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR1);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   colour(nir_fmul(&b, nir_load_var(&b, col), tex_of(b, smp, nir_load_var(&b, uv))));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   ASSERT_EQ(out.n_iters, 2u);
+   EXPECT_EQ(out.iters[0].sample, 0u);
+   EXPECT_EQ(out.iters[0].pa, 0u);
+   EXPECT_EQ(out.iters[0].regs, 4u);
+   EXPECT_EQ(out.iters[0].f16, 0u);
+   EXPECT_EQ(out.iters[1].sample, 1u);
+   EXPECT_EQ(out.iters[1].pa, 4u);
+   EXPECT_EQ(out.iters[1].regs, 4u);
+   EXPECT_EQ(out.n_pa, 8u);
+   EXPECT_EQ(t.find("pck r"), std::string::npos) << t; /* no F16 conversion */
+   EXPECT_NE(t.find("pa4"), std::string::npos) << t;   /* the texel after the colour's four */
+   EXPECT_NE(t.find("pa0"), std::string::npos) << t;
+   EXPECT_EQ(t.find("pa8"), std::string::npos) << t;
+}
+
+/* a colour declared mediump is still iterated as F32 by this compiler (no F16 iteration is
+ * assigned), so it takes the highp form: the F16 forms of the PDS (round 47's 0x2fc00901) are
+ * for a shader lowered to F16 arithmetic, which the backend does not run yet */
+TEST_F(sgx2_compile_test, texture_times_mediump_declared_varying_takes_the_highp_form)
+{
+   nir_variable *col = varying("c", 4, VARYING_SLOT_VAR0);
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR1);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   col->data.precision = GLSL_PRECISION_MEDIUM;
+   extra_opts.tex_bgra = 1;
+   colour(nir_fmul(&b, nir_load_var(&b, col), tex_of(b, smp, nir_load_var(&b, uv))));
+   ASSERT_TRUE(compile()) << out.log;
+   ASSERT_EQ(out.n_iters, 2u);
+   EXPECT_EQ(out.iters[0].f16, 0u);
+   EXPECT_EQ(out.iters[0].regs, 4u);
+   EXPECT_EQ(out.iters[1].regs, 4u);
+   EXPECT_EQ(out.n_pa, 8u);
+}
+
 /* a plain read of a unit in the other order (tex_bgra clear) is not the colour as its bytes
  * are: each channel is converted from F16 and the colour packed, so the red and blue land
  * in the right bytes. The F16 route (two registers per sample) carries it */

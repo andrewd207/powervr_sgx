@@ -336,6 +336,8 @@ struct sgx_block {
  * taps, each effect's own reads under a uniform branch) */
 /* the registers a PDS-sampled texel takes when it returns F16 pairs (round 46): R, G and B, A */
 #define SGX_TEXEL_F16_REGS 2u
+/* a sample returning F32 beside a highp varying: four registers (round 47, probable) */
+#define SGX_TEXEL_F32_REGS 4u
 
 #define SGX_MAX_SAMPLES 256
 

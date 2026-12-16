@@ -14,7 +14,7 @@
  * What it doesn't do yet (each logged when met): a frame's background is
  * the clear (a frame without one starts from colour 0, not the target's
  * pixels); a draw past SGX544_TA_DRAWS_MAX is dropped; twiddled, 4x and non-BGRA8888
- * targets, fragment programs of more than two varying sets, and anything
+ * targets, fragment programs of more than four varying sets, and anything
  * but triangle lists are not drawn; face culling is not applied (both faces
  * are drawn). Depth is tested within the render only: the tile's depth starts
  * at the frame's depth clear (else 1.0) and is never stored or loaded. A
@@ -307,9 +307,11 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       return 0;
    }
    if (fs->n_sample544) {
-      /* a program that samples iterates nothing else (round 45: the two
-       * together were not run) */
-      if (fs->n_iter544 || fs->n_sample544 > SGX544_PDS_SAMPLES_MAX || !d->tex) {
+      /* a program that samples iterates nothing else, but for one varying beside one sample
+       * (one DOUTI does both, round 47) */
+      bool mixed = fs->n_iter544 == 1 && fs->n_sample544 == 1;
+
+      if ((fs->n_iter544 && !mixed) || fs->n_sample544 > SGX544_PDS_SAMPLES_MAX || !d->tex) {
          mesa_loge("sgx: SGX544: a fragment program of %u samples and %u iterations: not drawn",
                    fs->n_sample544, fs->n_iter544);
          return 0;
@@ -322,6 +324,15 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
          r->samples[k].f16 = fs->sample544[k].regs == SGX544_SAMPLE_F16_REGS;
          r->sample_regs += fs->sample544[k].regs ? fs->sample544[k].regs : 1;
          memcpy(r->samples[k].tex, d->tex[k], sizeof(r->samples[k].tex));
+      }
+      if (mixed) {
+         const struct sgxws_iter544 *it = &fs->iter544[0];
+
+         r->samples[0].iterate = true;
+         r->samples[0].iter_f16 = it->f16;
+         r->samples[0].iter_set = it->set;
+         r->samples[0].iter_comps = it->comps;
+         r->sample_regs += it->f16 ? it->comps / 2 : it->comps;
       }
    }
    for (unsigned k = 0; k < fs->n_iter544; k++)
@@ -523,7 +534,10 @@ sgxws_544_build(struct sgxws_ctx *c)
       if (!pri_va)
          return -ENOMEM;
       pds[SGX544_OBJ_SECONDARY_WORD] = sgx544_pds_state_word(f->va.pds_secondary);
-      if (!sgx544_pctl_iterated(r->fs_temps, pa_regs, r->n_samples ? 1 : r->n_iters, &pds[SGX544_OBJ_PCTL_WORD])) {
+      if (!sgx544_pctl_iterated(r->fs_temps, pa_regs,
+                                r->n_samples ? (r->samples[0].iterate && !r->samples[0].iter_f16 ? 2 : 1)
+                                             : r->n_iters,
+                                &pds[SGX544_OBJ_PCTL_WORD])) {
          mesa_loge("sgx: SGX544: a fragment program of %u temporaries and %u iterated "
                    "registers is past the pixel task's window", r->fs_temps, pa_regs);
          return -E2BIG;

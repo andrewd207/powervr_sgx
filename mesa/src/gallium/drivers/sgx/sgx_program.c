@@ -4494,22 +4494,34 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
    /* LOUD STUB: two sets at most (each a varying of up to 4 components, or
     * several the compiler packed into one set): the primary's data and MOVS
     * for a third DOUTI are not known (sgx544-a31.md round 34) */
-   /* the plain samples the PDS performs (sgx544-a31.md round 45): all the
-    * program's iterations, one pa register each */
-   if (out->n_iters && out->iters[0].sample) {
-      if (out->n_iters > SGXWS_544_SAMPLES_MAX)
+   /* the plain samples the PDS performs (sgx544-a31.md round 45), and beside them one
+    * four-component varying the same DOUTI iterates (round 47): the varying first in pa, then
+    * each texel's registers */
+   if (out->n_iters && (out->iters[0].sample || out->iters[out->n_iters - 1].sample)) {
+      unsigned first = out->iters[0].sample ? 0 : 1, pa = 0;
+
+      if (first) {
+         const struct sgx_iter_info *v = &out->iters[0];
+
+         if (out->n_iters != 2 || v->flat || v->pointcoord || v->proj || v->comps != 4 ||
+             v->pa != 0 || (v->regs != 4 && !(v->f16 && v->regs == 2)))
+            return "it samples beside varyings other than one four-component highp varying: not run on the SGX544";
+         pa = v->regs;
+      }
+      if (out->n_iters - first > SGXWS_544_SAMPLES_MAX)
          return "it samples more textures than the SGX544 pixel task's two so far";
-      for (unsigned k = 0; k < out->n_iters; k++) {
+      for (unsigned k = first; k < out->n_iters; k++) {
          const struct sgx_iter_info *it = &out->iters[k];
 
          if (!it->sample || it->f16 || it->flat || it->pointcoord || it->proj ||
-             (it->regs != 1 && it->regs != SGX_TEXEL_F16_REGS) || it->pa != it->regs * k)
+             (it->regs != 1 && it->regs != SGX_TEXEL_F16_REGS && it->regs != SGX_TEXEL_F32_REGS) ||
+             it->pa != pa + it->regs * (k - first))
             return "it mixes a texture sample with other iterations, or projects: not run on the SGX544";
       }
       return NULL;
    }
    if (out->n_iters > SGXWS_544_PIXEL_ITERS_MAX)
-      return "it reads more than two varying sets: the SGX544 pixel task iterates two so far";
+      return "it reads more than four varying sets: the SGX544 pixel task iterates four so far";
    for (unsigned k = 0, pa = 0; k < out->n_iters; k++) {
       const struct sgx_iter_info *it = &out->iters[k];
 
@@ -4555,12 +4567,17 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       for (unsigned k = 0; k < SGX_MAX_SETS && k < SGXWS_544_ITERS_MAX; k++)
          so->prog.set_comps544[k] = out->set_comps[k];
    } else {
-      if (out->n_iters && out->iters[0].sample) {
-         /* the samples the PDS performs, the texel of k in pa k */
-         so->prog.n_iter544 = 0;
-         so->prog.n_sample544 = out->n_iters;
-         for (unsigned k = 0; k < out->n_iters; k++)
-            so->prog.sample544[k] = (struct sgxws_sample544){
+      if (out->n_iters && (out->iters[0].sample || out->iters[out->n_iters - 1].sample)) {
+         /* the samples the PDS performs, and the one varying it iterates with them, if any */
+         unsigned first = out->iters[0].sample ? 0 : 1;
+
+         so->prog.n_iter544 = first;
+         if (first)
+            so->prog.iter544[0] = (struct sgxws_iter544){
+               out->iters[0].set, out->iters[0].comps, out->iters[0].f16};
+         so->prog.n_sample544 = out->n_iters - first;
+         for (unsigned k = first; k < out->n_iters; k++)
+            so->prog.sample544[k - first] = (struct sgxws_sample544){
                .set = out->iters[k].set, .unit = out->iters[k].sampler, .proj = out->iters[k].proj,
                .cube = out->iters[k].cube, .regs = out->iters[k].regs,
             };

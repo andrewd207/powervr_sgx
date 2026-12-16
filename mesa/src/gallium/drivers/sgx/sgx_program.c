@@ -5568,6 +5568,24 @@ dep_word_override(uint32_t *word, const char *env)
       *word = (uint32_t)strtoul(v, NULL, 16);
 }
 
+/* SGX_DEP_ORDER=abcd: register k of the state quad takes word (the digit at k) of T0 to T3, to
+ * find where the TPU reads each word; SGX_DEP_T3=t2hi: T3 is T2's top 12 bits */
+static void
+dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
+{
+   const char *o = getenv("SGX_DEP_ORDER");
+   const char *t3 = getenv(SGX_DEP_T3_ENV);
+   uint32_t in[SGX_SPEC_TEX_WORDS];
+
+   if (t3 && !strcmp(t3, "t2hi"))
+      t[3] = t[2] & 0xfff00000u;
+   if (!o || strlen(o) < SGX_SPEC_TEX_WORDS)
+      return;
+   memcpy(in, t, sizeof(in));
+   for (unsigned k = 0; k < SGX_SPEC_TEX_WORDS; k++)
+      t[k] = in[(o[k] - '0') % SGX_SPEC_TEX_WORDS];
+}
+
 /* a specialisation's key: the constant buffer dwords the program read, then, for each texture unit
  * its dependent reads took, whether the unit had words and the four of them */
 static unsigned
@@ -5615,7 +5633,9 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
             dep_word_override(&spec.tex[u][0], SGX_DEP_T0_ENV);
             dep_word_override(&spec.tex[u][1], SGX_DEP_T1_ENV);
             dep_word_override(&spec.tex[u][2], SGX_DEP_T2_ENV);
-            dep_word_override(&spec.tex[u][3], SGX_DEP_T3_ENV);
+            if (!getenv(SGX_DEP_T3_ENV) || strcmp(getenv(SGX_DEP_T3_ENV), "t2hi"))
+               dep_word_override(&spec.tex[u][3], SGX_DEP_T3_ENV);
+            dep_words_probe(spec.tex[u]);
          }
       }
    }

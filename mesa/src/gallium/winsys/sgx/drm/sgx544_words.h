@@ -349,6 +349,71 @@
  */
 #define SGX544_PCTL_RAW_TWO_ITERS          0x03400000u
 
+/* ---- sampling textures (sgx544-a31.md round 45) ----------------------------
+ *
+ * A pixel task that samples a 2D texture whose coordinate is a varying runs a
+ * primary program of DOUTU, then for each sample a DOUTI and a DOUTT, then
+ * HALT. The PDS iterates the coordinate and samples; the program gets the
+ * texel packed U8 in the next pa register (one a sample), and iterates
+ * nothing else.
+ *
+ * Data words: 0-2 the DOUTU, 3 the first DOUTI word, 4-7 the first texture's
+ * T0 to T3. A second sample goes in the next 8: its DOUTI word at 8 (then a
+ * zero), its texture at 10-13. So 8 data words for one sample and 16 for two.
+ */
+#define SGX544_PDS_SAMPLES_MAX             2u
+/* DOUTU word 1 of a task that samples (the iterate-only 0x6 above has b3
+ * clear) */
+#define SGX544_DOUTU_W1_RAW_SAMPLED        0x0000000au
+/* The sampling DOUTI's data word, as the stock driver's samples ran it:
+ * b0-3 the iterated set the coordinate comes from, b11 the last DOUTI of the
+ * program, b12-15 15 (as the iterate-only word has b0-3 at 15: the two
+ * fields swap their jobs), b26 and b27 on every one. b8-9 is 1 for a plain
+ * read and 2 for a projective one (texture2DProj's word is 0x0c00fa00, with
+ * b8 clear); the round calls b8 open, so this reading of the pair is
+ * probable. */
+#define SGX544_DOUTS_COORD_SET_MASK        GENMASK(3, 0)
+#define SGX544_DOUTS_KIND_MASK             GENMASK(9, 8)
+#define SGX544_DOUTS_KIND_VAL_PLAIN        1u
+#define SGX544_DOUTS_KIND_VAL_PROJECTIVE   2u
+#define SGX544_DOUTS_LAST_SHIFT            11
+#define SGX544_DOUTS_LAST_FLAG             BIT(SGX544_DOUTS_LAST_SHIFT)
+#define SGX544_DOUTS_ITER_MASK             GENMASK(15, 12)
+#define SGX544_DOUTS_ITER_VAL_ALL          15u
+#define SGX544_DOUTS_B26_SHIFT             26
+#define SGX544_DOUTS_B26_FLAG              BIT(SGX544_DOUTS_B26_SHIFT)
+#define SGX544_DOUTS_B27_SHIFT             27
+#define SGX544_DOUTS_B27_FLAG              BIT(SGX544_DOUTS_B27_SHIFT)
+/* the MOVS words as the stock programs ran them (the DOUTU's reads data
+ * words 0-2; a DOUTI's the word at its place; a DOUTT's the four texture
+ * words) */
+#define SGX544_PDS_RAW_DOUTU_SAMPLED       0x070001b5u
+#define SGX544_PDS_RAW_DOUTI_SAMPLE_FIRST  0x07040c02u /* data word 3 */
+#define SGX544_PDS_RAW_DOUTT_FIRST         0x07041004u /* data words 4-7 */
+#define SGX544_PDS_RAW_DOUTI_SAMPLE_SECOND 0x07082102u /* data word 8 */
+#define SGX544_PDS_RAW_DOUTT_SECOND        0x070c2804u /* data words 10-13 */
+/* where each sample's words sit in the data */
+#define SGX544_SAMPLE_DOUTI_WORD_FIRST     SGX544_PRIMARY_DOUTI_FIRST_WORD
+#define SGX544_SAMPLE_TEX_WORD_FIRST       4u
+#define SGX544_SAMPLE_DOUTI_WORD_SECOND    8u
+#define SGX544_SAMPLE_TEX_WORD_SECOND      10u
+#define SGX544_TEX_WORDS_PER_SAMPLE        4u
+/* data words of a sampling primary: one sample 8, two 16 (the state word's
+ * b27-31 is this over 4) */
+#define SGX544_SAMPLE_DATA_WORDS           8u /* a sample's share of the data */
+#define SGX544_SAMPLED_DATA_WORDS(n)       ((n) * SGX544_SAMPLE_DATA_WORDS)
+/* code words: the DOUTU, a DOUTI and a DOUTT a sample, HALT */
+#define SGX544_SAMPLED_CODE_PER_SAMPLE     2u
+#define SGX544_SAMPLED_CODE_FIXED          2u
+#define SGX544_SAMPLED_CODE_WORDS(n)       (SGX544_SAMPLED_CODE_PER_SAMPLE * (n) + SGX544_SAMPLED_CODE_FIXED)
+#define SGX544_PRIMARY_SAMPLED_WORDS_MAX \
+   (SGX544_SAMPLED_DATA_WORDS(SGX544_PDS_SAMPLES_MAX) + \
+    SGX544_SAMPLED_CODE_WORDS(SGX544_PDS_SAMPLES_MAX))
+/* b27-31 of a primary program's state word: its data words over 4 (the
+ * address is the low 27 bits; 0x17000802 for 8 data words, 0x27000802 for 16) */
+#define SGX544_PDS_STATE_DATA_MASK         GENMASK(31, 27)
+#define SGX544_PDS_STATE_DATA_UNIT_WORDS   4u
+
 /* ---- the pixel-event program -------------------------------------------- */
 
 /*

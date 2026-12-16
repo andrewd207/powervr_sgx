@@ -1099,11 +1099,64 @@ test_depth(void)
    check("depth clear: background depth 0.5", f.job.bg_depth == 0.5f, 1);
 }
 
+/* The sampling primary programs of round 45: one texture (the base scene), two
+ * (the second's DOUTI at data word 8 and its texture at 10-13), the same two
+ * with the coordinates swapped between the textures, and a projective read.
+ * The DOUTI words and MOVS words are the stock driver's; the texture words are
+ * the base scene's T0 to T3 (0x07fe0090, 0x0c00f00f, the base, 0x2000). */
+static void
+test_sampled(void)
+{
+   uint32_t w[SGX544_PRIMARY_SAMPLED_WORDS_MAX];
+   unsigned n, data;
+   const uint32_t task = 0x07001234u;
+   struct sgx544_sample one = {.set = 0, .tex = {0x07fe0090, 0x0c00f00f, 0x1009c000, 0x00002000}};
+   struct sgx544_sample two[2] = {
+      {.set = 0, .tex = {0x07fe0090, 0x0c00f00f, 0x1009c000, 0x00002000}},
+      {.set = 1, .tex = {0x07fe0090, 0x0c00f00f, 0x1009c400, 0x00002000}},
+   };
+   static const uint32_t gold1[] = {
+      0x07001234, 0x0000000a, 0x00000000, 0x0c00f900,
+      0x07fe0090, 0x0c00f00f, 0x1009c000, 0x00002000,
+      0x070001b5, 0x07040c02, 0x07041004, 0xaf000000,
+   };
+   static const uint32_t gold2[] = {
+      0x07001234, 0x0000000a, 0x00000000, 0x0c00f100,
+      0x07fe0090, 0x0c00f00f, 0x1009c000, 0x00002000,
+      0x0c00f901, 0x00000000, 0x07fe0090, 0x0c00f00f,
+      0x1009c400, 0x00002000, 0x00000000, 0x00000000,
+      0x070001b5, 0x07040c02, 0x07041004, 0x07082102, 0x070c2804, 0xaf000000,
+   };
+
+   n = sgx544_primary_sampled(task, &one, 1, w, &data);
+   compare("sampled primary, one texture", w, n, gold1, ARRAY_LEN(gold1), NULL);
+   check("one sample's data words", data, 8);
+   n = sgx544_primary_sampled(task, two, 2, w, &data);
+   compare("sampled primary, two textures", w, n, gold2, ARRAY_LEN(gold2), NULL);
+   check("two samples' data words", data, 16);
+   /* the DOUTI words alone */
+   check("DOUTI one sample, set 0", sgx544_douti_sample_word(0, false, true), 0x0c00f900);
+   check("DOUTI first of two, set 0", sgx544_douti_sample_word(0, false, false), 0x0c00f100);
+   check("DOUTI last of two, set 1", sgx544_douti_sample_word(1, false, true), 0x0c00f901);
+   check("DOUTI swapped, first set 1", sgx544_douti_sample_word(1, false, false), 0x0c00f101);
+   check("DOUTI swapped, last set 0", sgx544_douti_sample_word(0, false, true), 0x0c00f900);
+   check("DOUTI projective", sgx544_douti_sample_word(0, true, true), 0x0c00fa00);
+   check("DOUTI set past the sets", sgx544_douti_sample_word(16, false, true), 0);
+   /* the state words: the data words over 4 in b27-31, over the address in 16-byte
+    * units: the stock programs at 0x70008020 had 0x0f000802 for 4 data words */
+   check("state word, 8 data words", sgx544_pds_sized_word(0x70008020, 8), 0x17000802);
+   check("state word, 16 data words", sgx544_pds_sized_word(0x70008020, 16), 0x27000802);
+   /* none or too many: no program */
+   check("no samples", sgx544_primary_sampled(task, &one, 0, w, &data), 0);
+   check("three samples", sgx544_primary_sampled(task, two, 3, w, &data), 0);
+}
+
 int
 main(void)
 {
    test_words();
    test_iterated();
+   test_sampled();
    test_depth();
    test_frame();
    test_ta();

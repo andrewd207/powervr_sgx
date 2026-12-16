@@ -205,6 +205,27 @@ uint32_t sgx544_douti_word(unsigned set, unsigned comps, bool last);
  * task at task_w0, a DOUTI per set, HALT. Its words, 0 if out of range */
 unsigned sgx544_primary_iterated(uint32_t task_w0, const struct sgx544_iter *it, unsigned n,
                                  uint32_t out[SGX544_PRIMARY_WORDS]);
+/* One sample of a pixel task: the iterated set its coordinate comes from, a
+ * projective read, and its texture's words (T0, T1, T2 (the base), T3: DOUTT's
+ * order). */
+struct sgx544_sample {
+   uint8_t set;
+   bool proj;
+   uint32_t tex[SGX544_TEX_WORDS_PER_SAMPLE];
+};
+/* The sampling DOUTI's data word: the coordinate from set (0-15), last for
+ * the program's last DOUTI; 0 if the set is out of range */
+uint32_t sgx544_douti_sample_word(unsigned set, bool proj, bool last);
+/* The primary program of a task that samples n 2D textures (1 to
+ * SGX544_PDS_SAMPLES_MAX), the texel of each landing in the next pa register,
+ * and iterates nothing else: DOUTU of the task at task_w0, a DOUTI and a DOUTT
+ * a sample, HALT. Its words, 0 if out of range; *data_words is the data's size
+ * (the state word's b27-31 is a quarter of it, sgx544_pds_sized_word) */
+unsigned sgx544_primary_sampled(uint32_t task_w0, const struct sgx544_sample *s, unsigned n,
+                                uint32_t out[SGX544_PRIMARY_SAMPLED_WORDS_MAX],
+                                unsigned *data_words);
+/* a primary program's state word: the address and its data words over 4 */
+uint32_t sgx544_pds_sized_word(uint32_t pds_va, unsigned data_words);
 
 /* ---- the TA stage's builders ---- */
 

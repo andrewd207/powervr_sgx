@@ -34,6 +34,8 @@
 #define ALIGN_PDS   64u /* as sgxws_pds_pix_alloc */
 #define ALIGN_BLOCK 64u /* the streams' 64-byte slots */
 #define ALIGN_DMA   32u /* a DMA source */
+/* the draw's varying words to stderr (a probe tool, SGX_VARY_DUMP set) */
+#define SGX544_VARY_DUMP_ENV "SGX_VARY_DUMP"
 
 /* sgxws_target.pbe_format of a BGRA8888 target (sgx_resource_target): the
  * one the SGX544's frames store, the programs' word as it is
@@ -559,6 +561,16 @@ sgxws_544_build(struct sgxws_ctx *c)
          if (!sgx544_ta_sets(r->set_comps, r->n_sets, &block[SGX544_TA_BLOCK_TSP_WORD])) {
             mesa_loge("sgx: SGX544: a vertex program set size with no TA code: not drawn");
             return -EINVAL;
+         }
+         if (getenv(SGX544_VARY_DUMP_ENV)) {
+            fprintf(stderr, "sgx vary: draw %u: vs_out %u, %u sets (", i, r->vs_out, r->n_sets);
+            for (unsigned k = 0; k < r->n_sets; k++)
+               fprintf(stderr, " %u", r->set_comps[k]);
+            fprintf(stderr, " ), TA set sizes 0x%08x, outsel 0x%08x; primary", block[SGX544_TA_BLOCK_TSP_WORD],
+                    block[SGX544_TA_BLOCK_OUTSEL_WORD]);
+            for (unsigned k = 0; k < pri_words; k++)
+               fprintf(stderr, " %08x", pri[k]);
+            fprintf(stderr, "\n");
          }
       }
       /* a draw whose state but its programs is the last draw's sends the

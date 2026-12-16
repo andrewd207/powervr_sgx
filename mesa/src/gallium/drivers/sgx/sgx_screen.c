@@ -733,6 +733,13 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config,
     * color buffer float (its host-tiled path is proven only there) */
    if (screen->core->host_tiled)
       sgx_drv_debug |= SGX_DEBUG_NO_GLSL130 | SGX_DEBUG_NO_CBF;
+   /* a USSE2 core (the SGX544): ES 2.0's float path as well.  Its backend
+    * has no integer instructions yet, so booleans must be floats (slt, sge,
+    * seq, sne: the testmask's 1.0 / 0.0) and integers float values; with the
+    * native integers a comparison stays flt32 / ige32 / ..., which it can't
+    * select */
+   if (screen->core->usse == SGX_USSE2)
+      sgx_drv_debug |= SGX_DEBUG_NO_GLSL130;
    /* the name says which path occlusion queries count on: the ISP's
     * visibility registers when the kernel and microkernel collect them
     * (DRM_POWERVR_SGX_EXT_VIS_RESULTS), else #52's store from every pixel --

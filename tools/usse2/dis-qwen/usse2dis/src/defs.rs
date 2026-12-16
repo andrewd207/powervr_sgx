@@ -9,7 +9,7 @@
 //! The fixed pattern picks the form out of the class: `name=value` on bit
 //! ranges, `h27-31=0x1f h18=1`, or `-` when nothing is fixed. The status says
 //! how well the page settles the field: `c` confirmed, `p` probable, `g`
-//! guessed; omitted, it is taken as guessed.
+//! guessed, `m` from the Mesa table; omitted, it is taken as guessed.
 //!
 //! An argument has a kind, which says how it prints:
 //!
@@ -20,16 +20,19 @@
 //! name:bits:addr[:status]                   signed relative branch target
 //! name:bits:pred[:status]                   predicate, from the default table
 //! name:bits:pred:TABLE[:status]             predicate, from table TABLE
+//! name:bits:enum:TABLE[:status]             named value, name=TEXT
 //! name:reg:bank=BANKS,num=NUMS[:status]     register
 //! name:reg:bank=BANKS,num=NUMS,table=T[:status]
 //! ```
 //!
 //! A register's bank and number are each a `+`-joined list of ranges, so a
 //! bank spread over two bits reads `bank=h2+h18`; the keys themselves are
-//! comma-separated. The bank and predicate names come from tables earlier in
-//! the same file, `bank TABLE NUM NAME` and `pred TABLE NUM TEXT`; a register
-//! with no table takes `default`, a predicate `default` too. A table entry
-//! whose name is `-` prints nothing, which is how a branch's "always" reads.
+//! comma-separated. The bank, predicate and enum names come from tables
+//! earlier in the same file, `bank TABLE NUM NAME`, `pred TABLE NUM TEXT` and
+//! `enum TABLE NUM TEXT`; a register with no table takes `default`, a
+//! predicate `default` too. A table entry whose name is `-` prints nothing,
+//! which is how a branch's "always" reads; an enum entry `@` omits the whole
+//! argument. An enum value with no entry prints its number.
 //!
 //! Lines are tried in file order, so a narrow form must come before a broad
 //! one that would also match it. Comments start with `#`; blank lines are
@@ -46,13 +49,17 @@ use crate::bits::{Range, Word};
 /// The page's own tags map onto these: anything it settles on the hardware or
 /// by a varied test is [`Status::Confirmed`]; its corpus, rewrite and
 /// usse1-fit evidence, and its "probable" fields, are [`Status::Probable`];
-/// "unconfirmed" and "guess" are [`Status::Guessed`].
+/// "unconfirmed" and "guess" are [`Status::Guessed`]. A field the page does
+/// not settle, taken from the Mesa instruction table instead, is
+/// [`Status::Mesa`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     /// Confirmed: the page settles the field, on the hardware or by a test.
     Confirmed,
     /// Probable: the evidence points here but is not unique.
     Probable,
+    /// From the Mesa instruction table, not the page.
+    Mesa,
     /// Guessed: the SGX545's layout, or a form the page leaves undescribed.
     Guessed,
 }
@@ -63,16 +70,18 @@ impl Status {
         match c {
             'c' | 'C' => Some(Status::Confirmed),
             'p' | 'P' => Some(Status::Probable),
+            'm' | 'M' => Some(Status::Mesa),
             'g' | 'G' => Some(Status::Guessed),
             _ => None,
         }
     }
 
-    /// The mark printed after a value of this status: none, `~` or `?`.
+    /// The mark printed after a value of this status: none, `~`, `!` or `?`.
     pub fn marker(self) -> &'static str {
         match self {
             Status::Confirmed => "",
             Status::Probable => "~",
+            Status::Mesa => "!",
             Status::Guessed => "?",
         }
     }
@@ -134,6 +143,13 @@ pub enum Kind {
         /// Which predicate table names the values.
         table: String,
     },
+    /// A named value, `name=text`, from a table.
+    Enum {
+        /// The bits the value reads.
+        ranges: Vec<Range>,
+        /// Which enum table names the values.
+        table: String,
+    },
 }
 
 impl Kind {
@@ -141,8 +157,11 @@ impl Kind {
     pub fn mask64(&self) -> u64 {
         let mut mask = 0u64;
         match self {
-            Kind::Plain { ranges } | Kind::Imm { ranges, .. } | Kind::Addr { ranges }
-            | Kind::Pred { ranges, .. } => {
+            Kind::Plain { ranges }
+            | Kind::Imm { ranges, .. }
+            | Kind::Addr { ranges }
+            | Kind::Pred { ranges, .. }
+            | Kind::Enum { ranges, .. } => {
                 for range in ranges {
                     mask |= range.mask64();
                 }
@@ -157,12 +176,15 @@ impl Kind {
     }
 
     /// The argument's main value: the number for a register, the offset for a
-    /// branch target, the code for a predicate. Each range is read out and
-    /// laid end to end, the first as the least significant bits.
+    /// branch target, the code for a predicate or enum. Each range is read
+    /// out and laid end to end, the first as the least significant bits.
     pub fn value(&self, word: &Word) -> u32 {
         let ranges = match self {
-            Kind::Plain { ranges } | Kind::Imm { ranges, .. } | Kind::Addr { ranges }
-            | Kind::Pred { ranges, .. } => ranges,
+            Kind::Plain { ranges }
+            | Kind::Imm { ranges, .. }
+            | Kind::Addr { ranges }
+            | Kind::Pred { ranges, .. }
+            | Kind::Enum { ranges, .. } => ranges,
             Kind::Reg { num, .. } => num,
         };
         pack(ranges, word)
@@ -184,7 +206,8 @@ impl Kind {
             Kind::Plain { ranges }
             | Kind::Imm { ranges, .. }
             | Kind::Addr { ranges }
-            | Kind::Pred { ranges, .. } => ranges,
+            | Kind::Pred { ranges, .. }
+            | Kind::Enum { ranges, .. } => ranges,
             Kind::Reg { num, .. } => num,
         };
         ranges.iter().map(|r| r.width()).sum()
@@ -269,6 +292,8 @@ pub struct Table {
     pub banks: BTreeMap<String, BTreeMap<u32, String>>,
     /// Predicate names, by table name then value.
     pub preds: BTreeMap<String, BTreeMap<u32, String>>,
+    /// Enum value names, by table name then value.
+    pub enums: BTreeMap<String, BTreeMap<u32, String>>,
 }
 
 impl Table {
@@ -276,14 +301,17 @@ impl Table {
     pub const DEFAULT_BANK: &'static str = "default";
     /// The predicate table a predicate field takes when it names none.
     pub const DEFAULT_PRED: &'static str = "default";
+    /// The enum table entry that omits the whole argument.
+    pub const ENUM_OMIT: &'static str = "@";
 
     /// Parse a definitions file's text.
     ///
-    /// Every error names the line it came from. The bank and predicate tables
-    /// are collected first, so a form may name one wherever it sits.
+    /// Every error names the line it came from. The bank, predicate and enum
+    /// tables are collected first, so a form may name one wherever it sits.
     pub fn parse(text: &str) -> Result<Table, String> {
         let mut banks: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
         let mut preds: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
+        let mut enums: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
         let mut lines: Vec<(usize, &str)> = Vec::new();
         for (i, line) in text.lines().enumerate() {
             let trimmed = line.trim();
@@ -307,21 +335,30 @@ impl Table {
                         parse_table_entry(words, *lineno, "pred")?;
                     preds.entry(table).or_default().insert(num, name);
                 }
+                Some("enum") => {
+                    let (table, num, name) =
+                        parse_table_entry(words, *lineno, "enum")?;
+                    enums.entry(table).or_default().insert(num, name);
+                }
                 _ => forms.push(*trimmed),
             }
         }
         // Second pass: the forms, which may name a table by name.
         let mut defs = Vec::new();
         for (lineno, trimmed) in &lines {
-            if trimmed.starts_with("bank ") || trimmed.starts_with("pred ") {
+            if trimmed.starts_with("bank ")
+                || trimmed.starts_with("pred ")
+                || trimmed.starts_with("enum ")
+            {
                 continue;
             }
-            defs.push(parse_line(trimmed, *lineno, &banks, &preds)?);
+            defs.push(parse_line(trimmed, *lineno, &banks, &preds, &enums)?);
         }
         Ok(Table {
             defs,
             banks,
             preds,
+            enums,
         })
     }
 
@@ -347,12 +384,20 @@ impl Table {
             .and_then(|t| t.get(&value))
             .cloned()
     }
+
+    /// The name of an enum value, or `None` when the table has no such value.
+    pub fn enum_name(&self, table: &str, value: u32) -> Option<String> {
+        self.enums
+            .get(table)
+            .and_then(|t| t.get(&value))
+            .cloned()
+    }
 }
 
-/// Parse one `TABLE NUM NAME` line of a bank or predicate table.
+/// Parse one `TABLE NUM NAME` line of a bank, predicate or enum table.
 ///
-/// A name of `-` means the value prints nothing, which is how a branch's
-/// "always" predicate reads.
+/// A predicate name of `-` means the value prints nothing, which is how a
+/// branch's "always" predicate reads; an enum name of `@` omits the argument.
 fn parse_table_entry(
     mut words: std::str::SplitWhitespace<'_>,
     lineno: usize,
@@ -387,6 +432,7 @@ fn parse_line(
     lineno: usize,
     banks: &BTreeMap<String, BTreeMap<u32, String>>,
     preds: &BTreeMap<String, BTreeMap<u32, String>>,
+    enums: &BTreeMap<String, BTreeMap<u32, String>>,
 ) -> Result<Def, String> {
     let mut tokens = line.split_whitespace();
     let mnemonic = tokens
@@ -407,7 +453,7 @@ fn parse_line(
         // A field always carries a colon; a register's spec carries '=' too,
         // so the colon decides first.
         if token.contains(':') {
-            fields.push(parse_field(token, lineno, banks, preds)?);
+            fields.push(parse_field(token, lineno, banks, preds, enums)?);
         } else if token.contains('=') {
             fixed.push(parse_fixed(token, lineno)?);
         } else {
@@ -458,14 +504,15 @@ fn parse_value(text: &str) -> Result<u32, String> {
 ///
 /// A register reads `name:reg:bank=BANKS,num=NUMS[,table=T][:status]`; every
 /// other kind reads `name:bits[:status]` or `name:bits:KIND[:status]`, the
-/// kind being `imm`, `imm-s`, `addr` or `pred`. A predicate may name its
-/// table after the kind. The status is the one letter c, p or g; left out it
-/// is taken as guessed.
+/// kind being `imm`, `imm-s`, `addr`, `pred` or `enum`. A predicate may name
+/// its table after the kind, and an enum must. The status is the one letter
+/// c, p, m or g; left out it is taken as guessed.
 fn parse_field(
     token: &str,
     lineno: usize,
     banks: &BTreeMap<String, BTreeMap<u32, String>>,
     preds: &BTreeMap<String, BTreeMap<u32, String>>,
+    enums: &BTreeMap<String, BTreeMap<u32, String>>,
 ) -> Result<Field, String> {
     let mut parts = token.split(':');
     let name = parts
@@ -502,8 +549,9 @@ fn parse_field(
                     (Kind::Plain { ranges }, status)
                 } else {
                     let mut kind = parse_kind(rest, lineno, token)?;
-                    // Only a predicate takes a table, and it comes next --
-                    // unless what follows is the status, which is one letter.
+                    // Only a predicate or enum takes a table, and it comes
+                    // next -- unless what follows is the status, which is one
+                    // letter.
                     if matches!(kind, Kind::Pred { .. }) {
                         let table = match parts.clone().next() {
                             Some(s) if !is_status_word(s) => {
@@ -519,6 +567,24 @@ fn parse_field(
                             ));
                         }
                         if let Kind::Pred { table: t, .. } = &mut kind {
+                            *t = table;
+                        }
+                    } else if matches!(kind, Kind::Enum { .. }) {
+                        let table = match parts.next() {
+                            Some(s) if !is_status_word(s) => s,
+                            _ => {
+                                return Err(format!(
+                                    "line {lineno}: '{token}' has no enum table"
+                                ))
+                            }
+                        }
+                        .to_string();
+                        if !enums.contains_key(&table) {
+                            return Err(format!(
+                                "line {lineno}: '{token}' names enum table '{table}', which the file has no entries for"
+                            ));
+                        }
+                        if let Kind::Enum { table: t, .. } = &mut kind {
                             *t = table;
                         }
                     }
@@ -648,7 +714,7 @@ fn parse_plus_ranges(text: &str, lineno: usize, name: &str) -> Result<Vec<Range>
     Ok(ranges)
 }
 
-/// Parse a kind word: `imm`, `imm-s`, `addr` or `pred`.
+/// Parse a kind word: `imm`, `imm-s`, `addr`, `pred` or `enum`.
 fn parse_kind(word: &str, lineno: usize, token: &str) -> Result<Kind, String> {
     match word {
         "imm" => Ok(Kind::Imm {
@@ -664,6 +730,10 @@ fn parse_kind(word: &str, lineno: usize, token: &str) -> Result<Kind, String> {
             ranges: Vec::new(),
             table: String::new(),
         }),
+        "enum" => Ok(Kind::Enum {
+            ranges: Vec::new(),
+            table: String::new(),
+        }),
         other => Err(format!(
             "line {lineno}: '{token}' has an unknown kind '{other}'"
         )),
@@ -673,7 +743,10 @@ fn parse_kind(word: &str, lineno: usize, token: &str) -> Result<Kind, String> {
 /// Give a kind the bits the argument named.
 fn with_ranges(mut kind: Kind, ranges: Vec<Range>) -> Kind {
     match &mut kind {
-        Kind::Imm { ranges: r, .. } | Kind::Addr { ranges: r } | Kind::Pred { ranges: r, .. } => {
+        Kind::Imm { ranges: r, .. }
+        | Kind::Addr { ranges: r }
+        | Kind::Pred { ranges: r, .. }
+        | Kind::Enum { ranges: r, .. } => {
             *r = ranges;
         }
         // A register and a plain argument carry their own ranges.
@@ -690,11 +763,29 @@ mod tests {
     fn parses_statuses() {
         assert_eq!(Status::parse('c'), Some(Status::Confirmed));
         assert_eq!(Status::parse('p'), Some(Status::Probable));
+        assert_eq!(Status::parse('m'), Some(Status::Mesa));
         assert_eq!(Status::parse('g'), Some(Status::Guessed));
         assert_eq!(Status::parse('x'), None);
         assert_eq!(Status::Confirmed.marker(), "");
         assert_eq!(Status::Probable.marker(), "~");
+        assert_eq!(Status::Mesa.marker(), "!");
         assert_eq!(Status::Guessed.marker(), "?");
+    }
+
+    #[test]
+    fn parses_an_enum_argument() {
+        let text = "demo - mode:h10-11:enum:am:p";
+        let table = Table::parse(&format!("enum am 0 a\nenum am 1 l\n{text}")).unwrap();
+        let field = &table.defs[0].fields[0];
+        match &field.kind {
+            Kind::Enum { ranges, table: name } => {
+                assert_eq!(ranges, &vec![Range::parse("h10-11").unwrap()]);
+                assert_eq!(name, "am");
+            }
+            other => panic!("expected an enum argument, got {other:?}"),
+        }
+        assert_eq!(field.status, Status::Probable);
+        assert_eq!(table.enum_name("am", 1).as_deref(), Some("l"));
     }
 
     #[test]

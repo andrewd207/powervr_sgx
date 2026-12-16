@@ -808,7 +808,7 @@ fn scan_reverse(
 
 /// Whether Rust gives the values of a C enum field names.
 ///
-/// The Rust table only names values through predicate and bank tables; a
+/// The Rust table names values through predicate, bank and enum tables; a
 /// plain numeric argument prints the number, not a name.
 fn rust_names_enum(def: &Def, table: &Table, enum_mask: u64, word: &Word) -> bool {
     for field in &def.fields {
@@ -827,6 +827,12 @@ fn rust_names_enum(def: &Def, table: &Table, enum_mask: u64, word: &Word) -> boo
                     if table.bank_name(bank_table, bank).is_some() {
                         return true;
                     }
+                }
+            }
+            Kind::Enum { table: enum_table, .. } => {
+                let value = field.kind.value(word);
+                if table.enum_name(enum_table, value).is_some() {
+                    return true;
                 }
             }
             _ => {}
@@ -960,6 +966,18 @@ fn generate_rust_samples(table: &Table, def: &Def) -> Vec<Sample> {
                     push_sample(&mut samples, &mut seen, sample(word));
                 }
             }
+            Kind::Enum { table: enum_table, .. } => {
+                let Some(enums) = table.enums.get(enum_table) else {
+                    continue;
+                };
+                for value in enums.keys() {
+                    if samples.len() >= MAX_SAMPLES_PER_FORM {
+                        break;
+                    }
+                    let word = set_rust_field(base, fixed_mask, field, *value as u64);
+                    push_sample(&mut samples, &mut seen, sample(word));
+                }
+            }
             _ => {}
         }
     }
@@ -1046,7 +1064,8 @@ fn set_rust_field(base: Word, fixed_mask: u64, field: &Field, value: u64) -> Wor
         Kind::Plain { ranges }
         | Kind::Imm { ranges, .. }
         | Kind::Addr { ranges }
-        | Kind::Pred { ranges, .. } => {
+        | Kind::Pred { ranges, .. }
+        | Kind::Enum { ranges, .. } => {
             let mut shift = 0u32;
             for range in ranges {
                 place_range(&mut word_value, *range, value, shift, fixed_mask);
@@ -1284,6 +1303,7 @@ fn status_label(status: Status) -> &'static str {
     match status {
         Status::Confirmed => "confirmed",
         Status::Probable => "probable",
+        Status::Mesa => "mesa",
         Status::Guessed => "guessed",
     }
 }
@@ -1295,6 +1315,7 @@ fn form_max_status(def: &Def) -> Status {
         best = match (best, field.status) {
             (Status::Confirmed, _) | (_, Status::Confirmed) => Status::Confirmed,
             (Status::Probable, _) | (_, Status::Probable) => Status::Probable,
+            (Status::Mesa, _) | (_, Status::Mesa) => Status::Mesa,
             _ => Status::Guessed,
         };
     }
@@ -1512,6 +1533,7 @@ mod tests {
         assert_eq!(mesa::fold_mnemonic("fsub"), "fadd");
         assert_eq!(mesa::fold_mnemonic("ffrc"), "ffract");
         assert_eq!(mesa::fold_mnemonic("move"), "vmov");
+        assert_eq!(mesa::fold_mnemonic("c03"), "fop03");
         assert_eq!(mesa::fold_mnemonic("fadd"), "fadd");
     }
 

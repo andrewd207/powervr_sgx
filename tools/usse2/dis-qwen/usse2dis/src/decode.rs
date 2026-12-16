@@ -77,6 +77,11 @@ pub enum ArgKind {
         /// The predicate's name, or `None` to print nothing.
         text: Option<String>,
     },
+    /// A named value; `None` omits the argument, as a table entry `@` says.
+    Enum {
+        /// The value's name, or `None` to omit the argument.
+        text: Option<String>,
+    },
 }
 
 /// One argument read out of a matched word.
@@ -209,6 +214,17 @@ impl<'a> Decoder<'a> {
                     None => Some(format!("pred{value}")),
                 };
                 ArgKind::Pred { text }
+            }
+            crate::defs::Kind::Enum { table, .. } => {
+                let value = field.kind.value(word);
+                // A '@' entry omits the argument; a value the table does not
+                // name prints its number.
+                let text = match self.table.enum_name(table, value) {
+                    Some(name) if name == crate::defs::Table::ENUM_OMIT => None,
+                    Some(name) => Some(name),
+                    None => Some(value.to_string()),
+                };
+                ArgKind::Enum { text }
             }
         };
         Arg {
@@ -692,6 +708,35 @@ br h27-31=0x1f h20-22=0 h6-8=1 target:l0-19:addr:c pred:h24-26:pred:c
         match &pred.kind {
             ArgKind::Pred { text } => assert_eq!(text.as_deref(), Some("p0")),
             other => panic!("expected a predicate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enum_arguments_name_their_values() {
+        let table = Table::parse(
+            "enum am 0 a\nenum am 1 l\nenum am 2 @\ndemo h27-31=0x1f mode:h10-11:enum:am:p",
+        )
+        .unwrap();
+        let decoder = Decoder::new(&table);
+        let word0 = Word::parse("00000000", "f8000000").unwrap();
+        let word1 = Word::parse("00000000", "f8000400").unwrap();
+        let word2 = Word::parse("00000000", "f8000800").unwrap();
+        let a0 = &decode_word(&decoder, &word0).unwrap().args[0];
+        match &a0.kind {
+            ArgKind::Enum { text } => assert_eq!(text.as_deref(), Some("a")),
+            other => panic!("expected an enum argument, got {other:?}"),
+        }
+        assert_eq!(a0.status, Status::Probable);
+        let a1 = &decode_word(&decoder, &word1).unwrap().args[0];
+        match &a1.kind {
+            ArgKind::Enum { text } => assert_eq!(text.as_deref(), Some("l")),
+            other => panic!("expected an enum argument, got {other:?}"),
+        }
+        // A table entry of '@' omits the argument.
+        let a2 = &decode_word(&decoder, &word2).unwrap().args[0];
+        match &a2.kind {
+            ArgKind::Enum { text } => assert_eq!(*text, None),
+            other => panic!("expected an enum argument, got {other:?}"),
         }
     }
 

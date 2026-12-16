@@ -70,6 +70,9 @@ fn argument(arg: &Arg) -> Option<String> {
         ArgKind::Pred { text: Some(name) } => format!("{name}{mark}"),
         // A branch's "always" predicate prints nothing.
         ArgKind::Pred { text: None } => return None,
+        ArgKind::Enum { text: Some(text) } => format!("{}={text}{mark}", arg.name),
+        // A table entry of '@' omits the whole argument.
+        ArgKind::Enum { text: None } => return None,
     };
     Some(text)
 }

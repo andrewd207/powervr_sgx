@@ -184,15 +184,14 @@ struct s2_vreg {
  * A texel the PDS returns as F16 pairs (sgx544-a31.md round 46: pa0 = R in the low half, G
  * in the high; pa1 = B, A) is made F32 one channel at a time by the class-0x08 move the
  * stock compiler uses for a highp read of a texel (usse2-isa.md "F16 to F32":
- * a0040000 40810186, a pck of one lane reading the pair's half through the source select).
+ * a0040000 40810186, a pck of one lane reading one of the four halves of the texel's pair through the source
+ * select: x = R, y = G, z = B, w = A, probable).
  * Every bit of it is PROBABLE: nothing has run on the hardware. The probe is in the
  * report (an F16 pair loaded into a register, the move, o0 read back as F32).
  */
 #define S2_TEXEL_CVT_C08P_H7_8_VAL       3u /* with the move's format code */
 #define S2_TEXEL_CVT_C08_H9_11_VAL       0u /* the source format: F16 (the pack's own is 6, highp F32) */
 #define S2_TEXEL_CVT_C08_H16_VAL         1u /* the broadcast select flag the stock word carries */
-#define S2_TEXEL_CHANNELS_PER_PAIR       2u /* R, G in one pa register, B, A in the next */
-#define S2_TEXEL_PAIR_LOW_VAL            0u /* the source select picking the low half */
 
 /* the textures a pixel task samples (SGX544_PDS_SAMPLES_MAX) */
 #define S2_SAMPLES_MAX 2u
@@ -550,13 +549,14 @@ s2_texel_channel(struct s2_ctx *s, unsigned n, unsigned comp)
 {
    if (s->texel_conv[n][comp] < 0) {
       unsigned t = s2_new_vreg(s, S2_LANES);
-      struct s2_ref pair = s2_pa(s, SGX_TEXEL_F16_REGS * n + comp / S2_TEXEL_CHANNELS_PER_PAIR);
+      /* the texel's two registers are the move's source pair: select k names half k of the four */
+      struct s2_ref pair = s2_pa(s, SGX_TEXEL_F16_REGS * n);
       struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_PCK);
 
       s->texel_f16 = true;
-      i->in.wmask = SGX2_ISA_WMASK_VAL_X;
+      i->in.wmask = SGX2_ISA_WMASK_LANE0_FLAG;
       for (unsigned k = 0; k < S2_VEC4; k++)
-         i->in.sel[k] = S2_TEXEL_PAIR_LOW_VAL + comp % S2_TEXEL_CHANNELS_PER_PAIR;
+         i->in.sel[k] = comp;
       i->in.unnamed[SGX2_ISA_UNNAMED_C08P_H7_8] =
          S2_TEXEL_CVT_C08P_H7_8_VAL ^ SGX2_ISA_C08P_H7_8_VAL_USUAL;
       i->in.unnamed[SGX2_ISA_UNNAMED_C08_H9_11] =

@@ -775,6 +775,34 @@ test_frame(void)
 }
 
 /* ---- the TA stage: one triangle ---- */
+/* a draw's pixel secondary: two values are the working two-DOUTA program with the pixel task's
+ * word 1; each further row is a DOUTA, its register number << 8 in word 1 */
+static void
+test_pixel_secondary(void)
+{
+   const uint32_t vals[4] = {0x11, 0x22, 0x33, 0x44};
+   uint32_t two[SGX544_PIXEL_SECONDARY_WORDS_MAX], wk[SGX544_TA_WK_PDS_WORDS];
+   uint32_t four[SGX544_PIXEL_SECONDARY_WORDS_MAX];
+   unsigned n2 = sgx544_pixel_secondary(vals, 0, 2, 0x1234, two);
+   unsigned n4 = sgx544_pixel_secondary(vals, 4, 4, 0x1234, four);
+   unsigned bad = 0;
+
+   check("pixel secondary of two: words", n2, SGX544_TA_WK_PDS_WORDS);
+   sgx544_ta_wk_pds(0x11, 0x22, 0x1234, wk);
+   wk[SGX544_PDS_ROW_WORDS * SGX544_TA_WK_TASK_ROW + 1] = SGX544_DOUTU_W1_RAW_PIXEL;
+   for (unsigned k = 0; k < n2; k++)
+      bad += two[k] != wk[k];
+   check("pixel secondary of two: the working program's words", bad, 0);
+   check("pixel secondary of four: words", n4, SGX544_PIXEL_SECONDARY_WORDS(4));
+   check("pixel secondary of four: value 3", four[SGX544_PDS_ROW_WORDS * 2], 0x33);
+   check("pixel secondary of four: control 3 (sa6)", four[SGX544_PDS_ROW_WORDS * 2 + 1], 6u << 8);
+   check("pixel secondary of four: the task row", four[SGX544_PDS_ROW_WORDS * 4], 0x1234);
+   check("pixel secondary of four: ends in HALT", four[n4 - 1], SGX544_PDS_RAW_HALT);
+   check("pixel secondary of none", sgx544_pixel_secondary(vals, 0, 0, 0, four), 0);
+   check("pixel secondary of too many",
+         sgx544_pixel_secondary(vals, 0, SGX544_SECONDARY_SA_MAX + 1, 0, four), 0);
+}
+
 
 static void
 test_ta(void)
@@ -1242,6 +1270,7 @@ main(void)
    test_sampled();
    test_depth();
    test_frame();
+   test_pixel_secondary();
    test_ta();
    test_sizes();
    if (failures)

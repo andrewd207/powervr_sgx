@@ -68,6 +68,7 @@ struct sgx_layout {
 
 /* the texture units a dependent read can name */
 #define SGX_DEP_TEX_UNITS 16u
+#define SGX_DEP_SA_MAX    16u /* state words in sa: four a read, up to four reads */
 
 struct sgx_compile_options {
    const struct sgx_layout *layout; /* NULL: the compiler's own numbering */
@@ -200,6 +201,10 @@ struct sgx_compile_options {
    unsigned dep_state_reg;
    bool dep_state_in_pa;
    unsigned dep_state_pa;
+   /* the state words in sa registers the driver fills per draw (a secondary program), from
+    * sa<dep_state_sa_base> on, four a read; none are loaded by the program */
+   bool dep_state_sa;
+   unsigned dep_state_sa_base;
    uint64_t dep_smp_xor;
    bool dep_coord_const;
    float dep_coord_const_val[2];
@@ -403,6 +408,10 @@ struct sgx_shader {
    unsigned uniform_dwords_read;
    /* the units whose texture words a dependent read took (bit n: unit n) */
    uint32_t dep_tex_read;
+   /* with dep_state_sa: the words the draw's secondary program writes to sa registers
+    * dep_sa_base.., in order (zeros in a trial compile) */
+   unsigned dep_sa_base, n_dep_sa;
+   uint32_t dep_sa[SGX_DEP_SA_MAX];
    /* vertex: user clip distances 0..n_clip-1, plane p's in o<clip_o + p>
     * through fdpc into cp<p>, after the sets; the driver enables planes
     * 0..n_clip-1 in the TA's output select (b0-7) and counts n_clip more

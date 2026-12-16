@@ -787,4 +787,20 @@
 #define SGX544_TA_TERM_MOVE_LO_RAW         0xa0000000u
 #define SGX544_TA_TERM_MOVE_HI_RAW         0x50a11009u
 
+
+/* ---- a draw's pixel secondary program: values into sa registers ------------------------- */
+
+/*
+ * One DOUTA row per sa register (word 0 the value, word 1 the control: the register number <<
+ * 8), then the DOUTU row of the nop task (word 1 the pixel value, 2), then one MOVS to DOUTA per
+ * row, one to DOUTU and HALT (sgx544-a31.md, the sa probes of 2026-12-16: sa0 and sa1 confirmed
+ * on both cores). The object's pixel control word needs b17 or the values never arrive. A
+ * DOUTD (DMA) form faults and is not used.
+ */
+#define SGX544_SECONDARY_SA_MAX            16u
+#define SGX544_DOUTA_CTL_REG_SHIFT         8u
+#define SGX544_PCTL_SECONDARY_FLAG         BITFIELD_BIT(17)
+#define SGX544_PIXEL_SECONDARY_WORDS(n)    (SGX544_PDS_ROW_WORDS * ((n) + 1u) + (n) + 2u)
+#define SGX544_PIXEL_SECONDARY_WORDS_MAX   SGX544_PIXEL_SECONDARY_WORDS(SGX544_SECONDARY_SA_MAX)
+
 #endif

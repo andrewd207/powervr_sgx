@@ -66,6 +66,8 @@ struct s544_draw {
    unsigned n_samples;
    unsigned sample_regs; /* the pa registers of all their texels */
    unsigned pa_used; /* the program's pa registers when more than its iterations fill */
+   uint32_t sa[SGXWS_544_SA_MAX]; /* the pixel secondary's sa values, from sa_base */
+   unsigned n_sa, sa_base;
    unsigned n_iters;
    uint8_t set_comps[SGXWS_544_ITERS_MAX]; /* the vertex program's sets */
    unsigned n_sets;
@@ -341,6 +343,9 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
    for (unsigned k = 0; k < fs->n_iter544; k++)
       r->iters[k] = (struct sgx544_iter){fs->iter544[k].set, fs->iter544[k].comps};
    r->pa_used = fs->pa544;
+   r->n_sa = MIN2(fs->n_sa544, SGXWS_544_SA_MAX);
+   r->sa_base = fs->sa544_base;
+   memcpy(r->sa, fs->sa544, sizeof(r->sa));
    for (unsigned k = 0; k < SGXWS_544_ITERS_MAX && vs->set_comps544[k]; k++)
       r->set_comps[r->n_sets++] = vs->set_comps544[k];
    /* the vertices and 16-bit indices, in this frame's general ring */
@@ -546,6 +551,18 @@ sgxws_544_build(struct sgxws_ctx *c)
       if (!pri_va)
          return -ENOMEM;
       pds[SGX544_OBJ_SECONDARY_WORD] = sgx544_pds_state_word(f->va.pds_secondary);
+      if (r->n_sa) {
+         /* this draw's own secondary: its values into sa, then the nop task (b17 of the pixel
+          * control says there is one) */
+         uint32_t sw[SGX544_PIXEL_SECONDARY_WORDS_MAX];
+         unsigned n_sw = sgx544_pixel_secondary(r->sa, r->sa_base, r->n_sa,
+                                                sgx544_doutu_w0(&f->code, f->va.use_nop, 0), sw);
+         uint32_t sva = n_sw ? place(c, SGXWS_FRAME_PDS_PIX, sw, n_sw, 0, ALIGN_PDS) : 0;
+
+         if (!sva)
+            return -ENOMEM;
+         pds[SGX544_OBJ_SECONDARY_WORD] = sgx544_pds_state_word(sva);
+      }
       unsigned win_temps = r->fs_temps;
 
       if (window_extra) {
@@ -563,6 +580,8 @@ sgxws_544_build(struct sgxws_ctx *c)
                    "registers is past the pixel task's window", r->fs_temps, pa_regs);
          return -E2BIG;
       }
+      if (r->n_sa)
+         pds[SGX544_OBJ_PCTL_WORD] |= SGX544_PCTL_SECONDARY_FLAG;
       pds[SGX544_OBJ_PRIMARY_WORD] = r->n_samples ? sgx544_pds_sized_word(pri_va, pri_data_words)
                                                       : sgx544_pds_primary_word(pri_va);
       sgx544_ta_block(pds, r->viewport, r->cull, block);

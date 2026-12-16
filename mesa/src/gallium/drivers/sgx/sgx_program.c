@@ -4708,6 +4708,10 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
             so->prog.iter544[k] = (struct sgxws_iter544){out->iters[k].set, out->iters[k].comps};
          /* a dependent read's pairs and texels are pa registers past the iterations' */
          so->prog.pa544 = out->dep_tex_read ? out->n_pa : 0;
+         /* a dependent read's state words, in the sa registers its draw's secondary fills */
+         so->prog.n_sa544 = MIN2(out->n_dep_sa, SGXWS_544_SA_MAX);
+         so->prog.sa544_base = out->dep_sa_base;
+         memcpy(so->prog.sa544, out->dep_sa, sizeof(so->prog.sa544));
          /* SGX_FS_PA_EXTRA=N (a probe): the window is sized for N more pa registers */
          if (so->prog.pa544 && getenv("SGX_FS_PA_EXTRA"))
             so->prog.pa544 += (unsigned)atoi(getenv("SGX_FS_PA_EXTRA"));
@@ -5120,6 +5124,10 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 
          /* on unless SGX_DEP_PA0=0 */
          opts.dep_pa0 = !getenv("SGX_DEP_PA0") || atoi(getenv("SGX_DEP_PA0")) != 0;
+         /* the state words go to sa through the draw's secondary program unless SGX_DEP_STATE_SA=0
+          * (then four limms into temporaries, the old form, kept for A/B runs) */
+         opts.dep_state_sa = !getenv("SGX_DEP_STATE_SA") || atoi(getenv("SGX_DEP_STATE_SA")) != 0;
+         opts.dep_state_sa_base = getenv("SGX_DEP_SA_BASE") ? (unsigned)atoi(getenv("SGX_DEP_SA_BASE")) : 0;
          /* the state limms first, so the quad is not the coordinate arithmetic's registers (the
           * right column of the 2-core run sampled correctly with it; SGX_DEP_VARIANT=0 is the
           * old order) */

@@ -327,6 +327,8 @@ struct s2_ctx {
    uint32_t dep_units;
    int dep_colour_pa;
    unsigned pa_extra; /* pa registers past the iterations and the coordinate pairs the program uses */
+   unsigned dep_sa_base, n_dep_sa; /* the sa words a dependent read's state is (dep_state_sa) */
+   uint32_t dep_sa[SGX_DEP_SA_MAX];
 };
 
 /* ------------------------------------------------------------------------
@@ -1827,7 +1829,17 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    unsigned t = 0;
    struct s2_ref state;
 
-   if (c->opts->dep_state_in_pa) {
+   if (c->opts->dep_state_sa) {
+      /* the state words are the draw's secondary program's, in sa: the smp reads them there
+       * and no limm writes them (the confirmed stock form: smp.2d paN, paN, saK) */
+      unsigned base = c->opts->dep_state_sa_base + S2_DEP_TEX_STATE_REGS * s->n_dep;
+
+      state = s2_ref(S2_SA, base);
+      s->dep_sa_base = c->opts->dep_state_sa_base;
+      for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++)
+         s->dep_sa[S2_DEP_TEX_STATE_REGS * s->n_dep + k] = words[k];
+      s->n_dep_sa = S2_DEP_TEX_STATE_REGS * (s->n_dep + 1);
+   } else if (c->opts->dep_state_in_pa) {
       state = s2_ref(S2_PA, c->opts->dep_state_pa);
       s->pa_extra = MAX2(s->pa_extra, c->opts->dep_state_pa + S2_DEP_TEX_STATE_REGS);
    } else {
@@ -1835,7 +1847,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       s2_vreg(s, t)->min_reg = c->opts->dep_state_reg;
       state = s2_vref(t, 0);
    }
-   for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++) {
+   for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !c->opts->dep_state_sa; k++) {
       s2_limm(s, c->opts->dep_state_in_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
               words[k]);
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
@@ -2564,6 +2576,9 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
                                s->pa_extra)
                         : c->n_pa_inputs;
    out->dep_tex_read = s->dep_units;
+   out->dep_sa_base = s->dep_sa_base;
+   out->n_dep_sa = s->n_dep_sa;
+   memcpy(out->dep_sa, s->dep_sa, sizeof(out->dep_sa));
    out->n_iters = c->n_iters;
    for (unsigned k = 0; k < c->n_iters; k++) {
       const struct sgx_iter *it = &c->iters[k];

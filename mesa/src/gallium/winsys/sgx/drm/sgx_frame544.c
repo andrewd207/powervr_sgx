@@ -684,6 +684,28 @@ sgx544_ta_wk_pds(uint32_t douta0, uint32_t douta1, uint32_t task_w0,
 }
 
 unsigned
+sgx544_pixel_secondary(const uint32_t *vals, unsigned first_reg, unsigned n, uint32_t nop_w0,
+                       uint32_t *out)
+{
+   unsigned code;
+
+   if (!n || n > SGX544_SECONDARY_SA_MAX)
+      return 0;
+   code = SGX544_PDS_ROW_WORDS * (n + 1);
+   memset(out, 0, SGX544_PIXEL_SECONDARY_WORDS(n) * sizeof(*out));
+   for (unsigned k = 0; k < n; k++) {
+      out[SGX544_PDS_ROW_WORDS * k] = vals[k];
+      out[SGX544_PDS_ROW_WORDS * k + 1] = (first_reg + k) << SGX544_DOUTA_CTL_REG_SHIFT;
+      out[code + k] = ta_movs(k, SGX544_PDS_MOVS_SRC2_VAL_DOUTA, SGX544_PDS_MOVS_DEST_VAL_DOUTA);
+   }
+   out[SGX544_PDS_ROW_WORDS * n] = nop_w0;
+   out[SGX544_PDS_ROW_WORDS * n + 1] = SGX544_DOUTU_W1_RAW_PIXEL;
+   out[code + n] = ta_movs(n, 0, SGX544_PDS_MOVS_DEST_VAL_DOUTU);
+   out[code + n + 1] = SGX544_PDS_RAW_HALT;
+   return SGX544_PIXEL_SECONDARY_WORDS(n);
+}
+
+unsigned
 sgx544_ta_doutu_pds(uint32_t task_w0, uint32_t out[SGX544_TA_DOUTU_PDS_WORDS])
 {
    return pds_doutu_program(task_w0, 0, SGX544_TA_DOUTU_PDS_DATA_ROWS, 2, out);

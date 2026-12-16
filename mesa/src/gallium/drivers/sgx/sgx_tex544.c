@@ -399,14 +399,14 @@ sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler
 }
 
 void
-sgx544_tex_probe_layout(uint32_t t[SGX544_TEX_WORDS], unsigned layout, unsigned pitch)
+sgx544_tex_set_layout(uint32_t t[SGX544_TEX_WORDS], unsigned layout, unsigned pitch)
 {
    t[1] = (t[1] & ~SGX544_T1_LAYOUT_MASK) | FIELD_PREP(SGX544_T1_LAYOUT_MASK, layout);
-   if (layout == SGX544_PROBE_T1_LAYOUT_VAL_STRIDED) {
+   if (layout == SGX544_T1_LAYOUT_VAL_STRIDED) {
       unsigned m1 = pitch - 1;
 
-      t[0] &= ~(SGX544_PROBE_T0_PITCH_LOW_MASK | SGX544_PROBE_T0_PITCH_REST_MASK);
-      t[0] |= FIELD_PREP(SGX544_PROBE_T0_PITCH_LOW_MASK, m1 & BITFIELD_MASK(SGX544_PROBE_PITCH_LOW_BITS)) |
-              FIELD_PREP(SGX544_PROBE_T0_PITCH_REST_MASK, m1 >> SGX544_PROBE_PITCH_LOW_BITS);
+      t[0] &= ~(SGX544_T0_PITCH_LOW_MASK | SGX544_T0_PITCH_REST_MASK);
+      t[0] |= FIELD_PREP(SGX544_T0_PITCH_LOW_MASK, m1 & BITFIELD_MASK(SGX544_T0_PITCH_LOW_BITS)) |
+              FIELD_PREP(SGX544_T0_PITCH_REST_MASK, m1 >> SGX544_T0_PITCH_LOW_BITS);
    }
 }

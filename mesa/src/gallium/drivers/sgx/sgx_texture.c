@@ -732,7 +732,7 @@ sgx_tex544_shadow(struct sgx_resource *res, const char **why)
       return 0;
    }
    if (res->rendered) {
-      *why = "it was rendered into, and only its CPU copy can be re-laid out for sampling";
+      *why = "it was rendered into, and is mipmapped or of a format whose rows are not sampled where they lie (only a plain level 0 of a colour format is)";
       return 0;
    }
    unsigned faces = res->base.target == PIPE_TEXTURE_CUBE ? SGX544_CUBE_FACES : 1;

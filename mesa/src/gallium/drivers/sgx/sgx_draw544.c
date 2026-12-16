@@ -72,6 +72,26 @@ index_at(const struct pipe_draw_info *info, const void *idx, unsigned i)
    }
 }
 
+/* A texture the GPU renders into, sampled where it lies (sgx_tex544.h, T1 layout 3 or 6): its
+ * memory is linear rows in the CPU-visible layout, uploads and renders both write it, so one copy
+ * serves both and no twiddled shadow is made. Only a plain 2D level 0 of a format whose texel is
+ * stored as it is sampled: a mipmapped or cube one is twiddled (the end-of-tile task renders
+ * neither), an X format needs its alpha forced (which the shadow does), and a view of a higher
+ * level has no linear walk. */
+static bool
+rt_sampled_in_place(const struct pipe_sampler_view *view, const struct sgx544_tex_fmt *f)
+{
+   const struct pipe_resource *p = view->texture;
+   const struct sgx_resource *res = sgx_resource(view->texture);
+
+   return p->target == PIPE_TEXTURE_2D && p->array_size == 1 && p->nr_samples <= 1 &&
+          (p->bind & PIPE_BIND_RENDER_TARGET) &&
+          !(p->bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) &&
+          !p->last_level && !view->u.tex.first_level && res->texture && res->bo.va &&
+          !f->etc1 && !f->force_alpha && f->unit_bytes == sgx_tex_bpp(p->format) &&
+          !sgx_tex_twiddled(p, p->width0, p->height0);
+}
+
 /* The words of the texture and sampler bound to unit `unit` (sgx_tex544.h), or false, with the
  * reason in *whyp, when the unit's texture is not one the SGX544 samples. */
 bool
@@ -90,7 +110,8 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
    } else if ((view->target != PIPE_TEXTURE_2D && view->target != PIPE_TEXTURE_CUBE) ||
               view->target != view->texture->target ||
               (!sgx_tex544_layout(view->texture) && !sgx_tex544_shadowed(view->texture))) {
-      fprintf(stderr, "sgx: SGX544: texture unit %u: view target %s, texture target %s, format %s, bind %#x\n",
+      if (!ctx->warned_prim)
+         fprintf(stderr, "sgx: SGX544: texture unit %u: view target %s, texture target %s, format %s, bind %#x\n",
               unit, util_str_tex_target(view->target, true),
               util_str_tex_target(view->texture->target, true),
               util_format_short_name(view->texture->format), view->texture->bind);
@@ -102,26 +123,29 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
       why = "a cube view that starts above level 0 has no texture word";
    } else {
       res = sgx_resource(view->texture);
-      /* the probe (sgx_tri544 rtsample): a render target's own memory, sampled in the layout
-       * the environment names */
-      int probe = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_PROBE_LAYOUT_OFF);
+      if (rt_sampled_in_place(view, &f)) {
+         unsigned w = view->texture->width0, h = view->texture->height0;
+         unsigned pitch = sgx_tex_row_pitch(view->texture, w, h);
+         /* SGX_RT_SAMPLE_LAYOUT names a layout to try instead (0, 3, 6: sgx_tri544 rtsample's
+          * control and probes) */
+         int layout = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_LAYOUT_OVERRIDE_OFF);
 
-      if (probe != SGX544_PROBE_LAYOUT_OFF && res->texture && res->bo.va &&
-          (view->texture->bind & PIPE_BIND_RENDER_TARGET) &&
-          view->texture->target == PIPE_TEXTURE_2D && !view->u.tex.first_level &&
-          !sgx_tex_twiddled(view->texture, view->texture->width0, view->texture->height0)) {
-         unsigned pitch = sgx_tex_row_pitch(view->texture, view->texture->width0,
-                                            view->texture->height0);
-
-         if (sgx544_tex_words(view, ss, res->bo.va + sgx_tex_offset(view->texture, 0, 0), tex)) {
-            sgx544_tex_probe_layout(tex, (unsigned)probe, pitch);
-            fprintf(stderr, "sgx: SGX544 probe: unit %u, T0 %08x T1 %08x T2 %08x T3 %08x (pitch %u)\n",
-                    unit, tex[0], tex[1], tex[2], tex[3], pitch);
+         if (layout == SGX544_LAYOUT_OVERRIDE_OFF)
+            layout = pitch == align(w, SGX544_LINEAR_PITCH_ROUND_TEXELS) ? SGX544_T1_LAYOUT_VAL_LINEAR
+                                                                           : SGX544_T1_LAYOUT_VAL_STRIDED;
+         /* a render of it still being recorded is kicked first: the draw reads what it wrote */
+         sgx_flush_resource_writes(ctx, res);
+         if (!sgx544_tex_words(view, ss, res->bo.va + sgx_tex_offset(view->texture, 0, 0), tex)) {
+            why = "its size or wrap mode has no texture word";
+         } else {
+            sgx544_tex_set_layout(tex, (unsigned)layout, pitch);
+            SGX_DBG(DRAW, "SGX544: unit %u samples a render target in place: layout %d, pitch %u, "
+                          "T0 %08x T1 %08x T2 %08x T3 %08x\n",
+                    unit, layout, pitch, tex[0], tex[1], tex[2], tex[3]);
             *whyp = NULL;
             return true;
          }
-      }
-      if (sgx_tex544_layout(view->texture))
+      } else if (sgx_tex544_layout(view->texture))
          va = res->texture ? res->bo.va : 0;
       else
          va = sgx_tex544_shadow(res, &why);

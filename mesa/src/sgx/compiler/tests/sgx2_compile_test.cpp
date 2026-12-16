@@ -1448,7 +1448,9 @@ TEST_F(sgx2_compile_test, texture_sample_blue_first_trades_red_and_blue)
    EXPECT_NE(t.find(".xxxx, pa0 [h7_8=3"), std::string::npos) << t; /* blue from pa0, low half */
 }
 
-TEST_F(sgx2_compile_test, texture_sample_arithmetic_beside_second_sample_refused)
+/* two samples in arithmetic (the fbo mix shader): both stay packed U8, pa0 and pa1 (round 47),
+ * and each channel is unpacked from its byte with the U8 source format move */
+TEST_F(sgx2_compile_test, texture_two_samples_in_arithmetic_unpack_u8)
 {
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
    nir_variable *uw = varying("uw", 2, VARYING_SLOT_VAR1);
@@ -1459,7 +1461,17 @@ TEST_F(sgx2_compile_test, texture_sample_arithmetic_beside_second_sample_refused
 
    s1->data.binding = 1;
    colour(nir_fmul(&b, tex_of(b, s0, nir_load_var(&b, uv)), tex_of(b, s1, nir_load_var(&b, uw))));
-   EXPECT_FALSE(compile());
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+
+   ASSERT_EQ(out.n_iters, 2u);
+   EXPECT_EQ(out.iters[0].regs, 1u); /* packed U8, one register each */
+   EXPECT_EQ(out.iters[1].pa, 1u);
+   EXPECT_EQ(out.n_pa, 2u);
+   EXPECT_NE(t.find("pck r"), std::string::npos) << t;
+   EXPECT_NE(t.find("[h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t; /* the U8 source */
+   EXPECT_EQ(t.find("h9_11=5"), std::string::npos) << t;                /* no F16 unpack */
+   EXPECT_NE(t.find("or r"), std::string::npos) << t;                   /* pa1 copied to a pair */
 }
 
 /* the doc's F16 to F32 move, assembled from the text our compiler prints for it:

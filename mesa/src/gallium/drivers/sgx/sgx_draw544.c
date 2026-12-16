@@ -72,6 +72,72 @@ index_at(const struct pipe_draw_info *info, const void *idx, unsigned i)
    }
 }
 
+/* The words of the texture and sampler bound to unit `unit` (sgx_tex544.h), or false, with the
+ * reason in *whyp, when the unit's texture is not one the SGX544 samples. */
+bool
+sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TEX_WORDS],
+                  const char **whyp)
+{
+   const struct pipe_sampler_view *view = unit < PIPE_MAX_SHADER_SAMPLER_VIEWS ? ctx->views[unit] : NULL;
+   const struct pipe_sampler_state *ss = unit < PIPE_MAX_SAMPLERS ? ctx->samplers[unit] : NULL;
+   const char *why = NULL;
+   struct sgx_resource *res = NULL;
+   struct sgx544_tex_fmt f;
+   uint32_t va = 0;
+
+   if (!view || !view->texture || !ss) {
+      why = "no texture or sampler is bound";
+   } else if ((view->target != PIPE_TEXTURE_2D && view->target != PIPE_TEXTURE_CUBE) ||
+              view->target != view->texture->target ||
+              (!sgx_tex544_layout(view->texture) && !sgx_tex544_shadowed(view->texture))) {
+      fprintf(stderr, "sgx: SGX544: texture unit %u: view target %s, texture target %s, format %s, bind %#x\n",
+              unit, util_str_tex_target(view->target, true),
+              util_str_tex_target(view->texture->target, true),
+              util_format_short_name(view->texture->format), view->texture->bind);
+      why = "it is not a 2D texture or cube map of a format the SGX544 samples";
+   } else if (!sgx544_tex_format(view->texture->format, &f)) {
+      why = "its format has no texture word";
+   } else if (view->target == PIPE_TEXTURE_CUBE && view->u.tex.first_level) {
+      /* the faces' stride is the chain's from level 0 (T2 is face 0's base) */
+      why = "a cube view that starts above level 0 has no texture word";
+   } else {
+      res = sgx_resource(view->texture);
+      /* the probe (sgx_tri544 rtsample): a render target's own memory, sampled in the layout
+       * the environment names */
+      int probe = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_PROBE_LAYOUT_OFF);
+
+      if (probe != SGX544_PROBE_LAYOUT_OFF && res->texture && res->bo.va &&
+          (view->texture->bind & PIPE_BIND_RENDER_TARGET) &&
+          view->texture->target == PIPE_TEXTURE_2D && !view->u.tex.first_level &&
+          !sgx_tex_twiddled(view->texture, view->texture->width0, view->texture->height0)) {
+         unsigned pitch = sgx_tex_row_pitch(view->texture, view->texture->width0,
+                                            view->texture->height0);
+
+         if (sgx544_tex_words(view, ss, res->bo.va + sgx_tex_offset(view->texture, 0, 0), tex)) {
+            sgx544_tex_probe_layout(tex, (unsigned)probe, pitch);
+            fprintf(stderr, "sgx: SGX544 probe: unit %u, T0 %08x T1 %08x T2 %08x T3 %08x (pitch %u)\n",
+                    unit, tex[0], tex[1], tex[2], tex[3], pitch);
+            *whyp = NULL;
+            return true;
+         }
+      }
+      if (sgx_tex544_layout(view->texture))
+         va = res->texture ? res->bo.va : 0;
+      else
+         va = sgx_tex544_shadow(res, &why);
+      if (!va && !why)
+         why = "it has no device copy";
+      else if (va && !sgx544_tex_words(view, ss,
+                                       va + sgx544_tex_level_offset(&f, view->texture->width0,
+                                                                    view->texture->height0,
+                                                                    view->u.tex.first_level),
+                                       tex))
+         why = "its size or wrap mode has no texture word";
+   }
+   *whyp = why;
+   return !why;
+}
+
 /* The words of the textures the fragment program samples, sample k's in tex[k]
  * (sgx_tex544.h): false, saying why once, when a unit's texture is not one the
  * SGX544 samples. */
@@ -81,62 +147,9 @@ sample_words(struct sgx_context *ctx, const struct sgx_pipe_shader *fs,
 {
    for (unsigned k = 0; k < fs->prog.n_sample544; k++) {
       unsigned unit = fs->prog.sample544[k].unit;
-      const struct pipe_sampler_view *view = unit < PIPE_MAX_SHADER_SAMPLER_VIEWS ? ctx->views[unit] : NULL;
-      const struct pipe_sampler_state *ss = unit < PIPE_MAX_SAMPLERS ? ctx->samplers[unit] : NULL;
-      const char *why = NULL;
-      struct sgx_resource *res = NULL;
-      struct sgx544_tex_fmt f;
-      uint32_t va = 0;
+      const char *why;
 
-      if (!view || !view->texture || !ss) {
-         why = "no texture or sampler is bound";
-      } else if ((view->target != PIPE_TEXTURE_2D && view->target != PIPE_TEXTURE_CUBE) ||
-                 view->target != view->texture->target ||
-                 (!sgx_tex544_layout(view->texture) && !sgx_tex544_shadowed(view->texture))) {
-         fprintf(stderr, "sgx: SGX544: texture unit %u: view target %s, texture target %s, format %s, bind %#x\n",
-                 unit, util_str_tex_target(view->target, true),
-                 util_str_tex_target(view->texture->target, true),
-                 util_format_short_name(view->texture->format), view->texture->bind);
-         why = "it is not a 2D texture or cube map of a format the SGX544 samples";
-      } else if (!sgx544_tex_format(view->texture->format, &f)) {
-         why = "its format has no texture word";
-      } else if (view->target == PIPE_TEXTURE_CUBE && view->u.tex.first_level) {
-         /* the faces' stride is the chain's from level 0 (T2 is face 0's base) */
-         why = "a cube view that starts above level 0 has no texture word";
-      } else {
-         res = sgx_resource(view->texture);
-         /* the probe (sgx_tri544 rtsample): a render target's own memory, sampled in the layout
-          * the environment names */
-         int probe = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_PROBE_LAYOUT_OFF);
-
-         if (probe != SGX544_PROBE_LAYOUT_OFF && res->texture && res->bo.va &&
-             (view->texture->bind & PIPE_BIND_RENDER_TARGET) &&
-             view->texture->target == PIPE_TEXTURE_2D && !view->u.tex.first_level &&
-             !sgx_tex_twiddled(view->texture, view->texture->width0, view->texture->height0)) {
-            unsigned pitch = sgx_tex_row_pitch(view->texture, view->texture->width0,
-                                               view->texture->height0);
-
-            if (sgx544_tex_words(view, ss, res->bo.va + sgx_tex_offset(view->texture, 0, 0), tex[k])) {
-               sgx544_tex_probe_layout(tex[k], (unsigned)probe, pitch);
-               fprintf(stderr, "sgx: SGX544 probe: unit %u, T0 %08x T1 %08x T2 %08x T3 %08x (pitch %u)\n",
-                       unit, tex[k][0], tex[k][1], tex[k][2], tex[k][3], pitch);
-               continue;
-            }
-         }
-         if (sgx_tex544_layout(view->texture))
-            va = res->texture ? res->bo.va : 0;
-         else
-            va = sgx_tex544_shadow(res, &why);
-         if (!va && !why)
-            why = "it has no device copy";
-         else if (va && !sgx544_tex_words(view, ss,
-                                          va + sgx544_tex_level_offset(&f, view->texture->width0,
-                                                                       view->texture->height0,
-                                                                       view->u.tex.first_level),
-                                          tex[k]))
-            why = "its size or wrap mode has no texture word";
-      }
-      if (why) {
+      if (!sgx544_unit_words(ctx, unit, tex[k], &why)) {
          if (!ctx->warned_prim)
             fprintf(stderr, "sgx: SGX544: texture unit %u: %s: not drawn\n", unit, why);
          ctx->warned_prim = true;

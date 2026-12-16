@@ -207,4 +207,10 @@ bool sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sa
  * filtering, as the probe asks): layout, and for the strided one the pitch (in texels) */
 void sgx544_tex_probe_layout(uint32_t t[SGX544_TEX_WORDS], unsigned layout, unsigned pitch);
 
+struct sgx_context;
+/* the words of the texture and sampler bound to a unit of the context (sgx_draw544.c), or false
+ * with the reason in *why */
+bool sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t t[SGX544_TEX_WORDS],
+                       const char **why);
+
 #endif

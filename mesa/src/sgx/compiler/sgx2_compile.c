@@ -217,6 +217,19 @@ struct s2_vreg {
 /* the textures a pixel task samples (SGX544_PDS_SAMPLES_MAX) */
 #define S2_SAMPLES_MAX 2u
 
+/*
+ * A dependent read (a sample at a computed coordinate), the form that ran on the hardware
+ * (usse2-isa.md "smp"): the four texture words in r0-r3 by limm, the coordinate pair in pa, then
+ * `smp.2d pa, pa, r` and `wdf`. The texel comes back in one register, in the source's byte order
+ * as the PDS's U8 return does, over the coordinate pair's first register. A temporary as the
+ * coordinate or the destination, an sa state block, a bias and two reads sharing one wait did not
+ * work, so each read takes its own pair, state registers and wait.
+ */
+#define S2_DEP_TEX_STATE_REGS 4u /* T0 to T3 */
+#define S2_DEP_COORD_REGS     2u /* the coordinate pair, and the texel over its first register */
+#define S2_SMP_DIM_2D         1u /* smp's dimension field (the assembler's "2d") */
+#define S2_DEP_READS_MAX      4u
+
 enum s2_val_kind {
    S2_VAL_NONE = 0,
    S2_VAL_V,  /* vreg n from component comp */
@@ -225,6 +238,7 @@ enum s2_val_kind {
    S2_VAL_U,  /* uniform components from n */
    S2_VAL_TEXEL, /* a texel the PDS samples: packed U8 in pa n */
    S2_VAL_F16,   /* an F16 iteration's half n (half 2p + k is channel k of the run at pa p) */
+   S2_VAL_DEPTEXEL, /* a dependent read's texel: packed U8 in pa n */
 };
 
 struct s2_val {
@@ -304,6 +318,11 @@ struct s2_ctx {
    bool texel_f16;
    int texel_conv[S2_SAMPLES_MAX][S2_VEC4];
    int texel_hi[S2_SAMPLES_MAX]; /* the vreg holding a texel's second register (B, A), -1: not copied */
+   /* dependent reads: how many, the units they took, and the pa register of the first texel
+    * the colour is as it is (-1: none) */
+   unsigned n_dep;
+   uint32_t dep_units;
+   int dep_colour_pa;
 };
 
 /* ------------------------------------------------------------------------
@@ -717,6 +736,10 @@ s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
       return s2_texel_channel(s, v->n, comp);
    case S2_VAL_F16:
       return s2_f16_varying(s, v->n + comp);
+   case S2_VAL_DEPTEXEL:
+      sgx_fail(s->c, "USSE2: a dependent read's texel is only the whole colour, of a unit that returns "
+                     "blue first; any other use needs the U8 unpack, which no instruction does yet");
+      return s2_ref(S2_K, 0);
    default:
       sgx_fail(s->c, "USSE2: use of a value with no register (ssa %u)", ls->ssa->index);
       return s2_ref(S2_K, 0);
@@ -1538,6 +1561,14 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
       }
       unsigned wm = nir_intrinsic_write_mask(in) << nir_intrinsic_component(in);
       nir_legacy_src ls = nir_legacy_chase_src(&in->src[0]);
+      if (ls.is_ssa && s->vals[ls.ssa->index].kind == S2_VAL_DEPTEXEL &&
+          wm == SGX2_ISA_MOVE_WMASK_VAL_XYZW && !nir_intrinsic_component(in) &&
+          s->c->opts->tex_bgra >> s->vals[ls.ssa->index].comp & 1) {
+         /* as a PDS texel: the packed bytes are the colour's order, so they are moved to o0 */
+         s->dep_colour_pa = (int)s->vals[ls.ssa->index].n;
+         s->colour_mask = wm;
+         return;
+      }
       if (ls.is_ssa && s->vals[ls.ssa->index].kind == S2_VAL_TEXEL &&
           wm == SGX2_ISA_MOVE_WMASK_VAL_XYZW && !nir_intrinsic_component(in) &&
           s->samples[s->vals[ls.ssa->index].n].mode == S2_SMP_U8 &&
@@ -1738,6 +1769,58 @@ s2_emit_if(struct s2_ctx *s, nir_if *nif)
  * the mask field is raw, the state operand and the unit are the driver's),
  * so it fails here with that said.
  */
+/*
+ * A sample at a computed coordinate: a dependent read (S2_DEP_*). The coordinate is copied into a
+ * pair of pa registers past the iterated ones, the unit's four texture words are loaded as
+ * immediates into a register quad, and `smp.2d` reads from them, its texel coming back over the
+ * coordinate's first register after the `wdf`. The words are the driver's, for the textures bound
+ * to this draw (sgx_compile_options.dep_tex_words), so the program is made for them.
+ */
+static void
+s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
+{
+   struct sgx_ctx *c = s->c;
+   unsigned unit = tex->texture_index;
+
+   if (s->n_samples || s->n_dep == S2_DEP_READS_MAX) {
+      sgx_fail(c, "USSE2: dependent reads and plain samples in one program, or more than %u "
+                  "dependent reads (each read takes its own pair and wait)", S2_DEP_READS_MAX);
+      return;
+   }
+   /* with no words given at all the program is a trial, made again for the draw's textures
+    * (the driver compiles at creation, before any texture is bound) */
+   static const uint32_t no_words[SGX_DEP_TEX_WORDS];
+   bool trial = !c->opts->dep_tex_words;
+
+   if (unit >= SGX_DEP_TEX_UNITS || (!trial && !(c->opts->dep_tex_mask >> unit & 1))) {
+      sgx_fail(c, "USSE2: a dependent read of texture unit %u, which has no texture words "
+                  "(no texture or sampler is bound, or its format or size has none)", unit);
+      return;
+   }
+   const uint32_t *words = trial ? no_words : c->opts->dep_tex_words[unit];
+   unsigned pa = ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS) + S2_DEP_COORD_REGS * s->n_dep;
+   nir_legacy_src ls = nir_legacy_chase_src(&tex->src[ci].src);
+
+   for (unsigned k = 0; k < S2_DEP_COORD_REGS; k++)
+      s2_copy(s, s2_ref(S2_PA, pa + k), s2_src_comp(s, &ls, k));
+   unsigned t = s2_new_vreg(s, S2_DEP_TEX_STATE_REGS);
+   for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++)
+      s2_limm(s, s2_vref(t, k), words[k]);
+   s2_add(s, SGX2_ISA_OPC_NOP)->in.nosched = true;
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_SMP);
+   i->in.dim = S2_SMP_DIM_2D;
+   i->dst = s2_ref(S2_PA, pa);
+   i->src[0] = s2_ref(S2_PA, pa);
+   i->src[1] = s2_vref(t, 0);
+   i->src[2] = s2_ref(S2_IMM, 0); /* no lod or bias source */
+   s2_add(s, SGX2_ISA_OPC_WDF);
+   s->vals[tex->def.index].kind = S2_VAL_DEPTEXEL;
+   s->vals[tex->def.index].n = pa;
+   s->vals[tex->def.index].comp = unit;
+   s->dep_units |= BIT(unit);
+   s->n_dep++;
+}
+
 static void
 s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
 {
@@ -1753,9 +1836,12 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
        ci < 0 || tex->num_srcs != 1 || tex->coord_components != (cube ? 3u : 2u) ||
        tex->def.num_components != S2_VEC4 || tex->def.bit_size != 32) {
       sgx_fail(c, "USSE2: only texture2D(sampler2D, varying) and textureCube(samplerCube, varying) "
-                  "are sampled: bias, lod, "
-                  "projection, a computed coordinate, other targets and vertex reads are "
-                  "dependent reads with no confirmed smp encoding");
+                  "are sampled; a computed coordinate is a dependent read. Bias, lod, projection, other "
+                  "targets and vertex reads have no confirmed smp encoding");
+      return;
+   }
+   if (s->n_dep) {
+      sgx_fail(c, "USSE2: a plain sample beside a dependent read (the PDS samples and smp do not mix yet)");
       return;
    }
    if (s->n_samples == S2_SAMPLES_MAX) {
@@ -1771,6 +1857,10 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
              !i->sample && i->comps >= tex->coord_components)
             it = i;
       }
+   }
+   if (!it && !cube) {
+      s2_emit_dep_tex(s, tex, ci);
+      return;
    }
    if (!it) {
       nir_instr *ci_instr = nir_def_instr(tex->src[ci].src.ssa);
@@ -1959,6 +2049,10 @@ s2_emit_colour(struct s2_ctx *s)
 
    if (!s->colour_mask)
       return;
+   if (s->dep_colour_pa >= 0) {
+      s2_copy(s, s2_ref(S2_O, S2_COLOUR_O_REG), s2_ref(S2_PA, s->dep_colour_pa));
+      return;
+   }
    if (s->texel_colour >= 0 && s->texel_f16) {
       /* the texel also read arithmetically: it is F16 pairs, so the colour is its channels as F32 */
       for (unsigned k = 0; k < S2_VEC4; k++)
@@ -2416,7 +2510,9 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          };
       return s2_dump(s, out);
    }
-   out->n_pa = c->n_pa_inputs;
+   out->n_pa = s->n_dep ? ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS) + S2_DEP_COORD_REGS * s->n_dep
+                        : c->n_pa_inputs;
+   out->dep_tex_read = s->dep_units;
    out->n_iters = c->n_iters;
    for (unsigned k = 0; k < c->n_iters; k++) {
       const struct sgx_iter *it = &c->iters[k];
@@ -2453,6 +2549,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
 {
    struct s2_ctx s = {.c = c};
    s.texel_colour = -1;
+   s.dep_colour_pa = -1;
    memset(s.texel_conv, -1, sizeof(s.texel_conv));
    memset(s.texel_hi, -1, sizeof(s.texel_hi));
    memset(s.f16_conv, -1, sizeof(s.f16_conv));

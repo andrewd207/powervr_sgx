@@ -59,6 +59,11 @@ struct sgx_layout {
 #define SGX_MAX_XFB_BUFFERS    4
 #define SGX_MAX_XFB_COMPONENTS 64
 
+/* a texture's state words as the SGX544's smp reads them (T0 to T3) */
+#define SGX_DEP_TEX_WORDS 4u
+/* the texture units a dependent read can name */
+#define SGX_DEP_TEX_UNITS 16u
+
 struct sgx_compile_options {
    const struct sgx_layout *layout; /* NULL: the compiler's own numbering */
    /* code for the SGX530 (ISA.md "SGX530"): the float 3-source and dot
@@ -169,6 +174,13 @@ struct sgx_compile_options {
    bool uniform_immediates;
    const uint32_t *uniform_values;
    unsigned uniform_dwords;
+   /* a USSE2 fragment program's dependent texture reads (a sample at a computed coordinate):
+    * texture unit n's four state words (T0 to T3) for each unit named in dep_tex_mask. The
+    * smp reads its state from four registers the program loads with the words as immediates, so
+    * the program is made for those words, as for the uniform values. A unit with no bit set
+    * cannot be read this way */
+   uint32_t dep_tex_mask;
+   const uint32_t (*dep_tex_words)[SGX_DEP_TEX_WORDS];
 };
 
 /* nir_tex_instr.backend_flags: a texelFetch lowered to txl (the driver's
@@ -367,6 +379,8 @@ struct sgx_shader {
     * highest component (0: none), so a caller can tell which values the
     * program was made for */
    unsigned uniform_dwords_read;
+   /* the units whose texture words a dependent read took (bit n: unit n) */
+   uint32_t dep_tex_read;
    /* vertex: user clip distances 0..n_clip-1, plane p's in o<clip_o + p>
     * through fdpc into cp<p>, after the sets; the driver enables planes
     * 0..n_clip-1 in the TA's output select (b0-7) and counts n_clip more

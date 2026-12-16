@@ -176,6 +176,9 @@ struct sgxws_prog {
     * (n_iter544 is 0): the texel of sample k lands in pa k, packed U8 */
    struct sgxws_sample544 sample544[SGXWS_544_SAMPLES_MAX];
    uint32_t n_sample544;
+   /* SGX544 fragment: the pa registers the program uses, when more than its iterations fill (a
+    * dependent read's coordinate pairs and texels; 0: the iterations' own) */
+   uint32_t pa544;
    /* SGX544 vertex: each set's components (o4 on, set by set), 0 past the last */
    uint8_t set_comps544[SGXWS_544_ITERS_MAX];
    /* both: */

@@ -5060,8 +5060,11 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.uniform_immediates = true;
       opts.uniform_values = ctx->usse2_spec.values;
       opts.uniform_dwords = ctx->usse2_spec.n_values;
-      opts.dep_tex_mask = ctx->usse2_spec.tex_mask;
-      opts.dep_tex_words = (const uint32_t(*)[SGX_DEP_TEX_WORDS])ctx->usse2_spec.tex;
+      /* (no words at all: a trial program, made again for the draw's textures) */
+      if (ctx->usse2_spec.specialised) {
+         opts.dep_tex_mask = ctx->usse2_spec.tex_mask;
+         opts.dep_tex_words = (const uint32_t(*)[SGX_DEP_TEX_WORDS])ctx->usse2_spec.tex;
+      }
       opts.f16 = opts.fs_mediump = false;
       opts.f16_samples = opts.dep_f16_samples = false;
       opts.pds_samples_alone = false;
@@ -5510,6 +5513,26 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 
 /* a USSE2 program's key: the constant buffer dwords it reads */
 
+/* a specialisation's key: the constant buffer dwords the program read, then, for each texture unit
+ * its dependent reads took, whether the unit had words and the four of them */
+static unsigned
+spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, const uint32_t *cb,
+         unsigned avail, uint32_t *key)
+{
+   unsigned n_key = 0;
+
+   for (unsigned k = 0; k < so->spec.uniform_dwords; k++)
+      key[n_key++] = k < avail ? cb[k] : 0;
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
+      if (!(so->spec.tex_read >> u & 1))
+         continue;
+      key[n_key++] = spec->tex_mask >> u & 1;
+      for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
+         key[n_key++] = spec->tex[u][w];
+   }
+   return n_key;
+}
+
 bool
 sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
 {
@@ -5519,7 +5542,7 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
    unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
    uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * SGX_SPEC_TEX_WORDS];
    unsigned n_key = 0;
-   struct sgx_usse2_spec spec = {.values = cb, .n_values = avail};
+   struct sgx_usse2_spec spec = {.values = cb, .n_values = avail, .specialised = true};
 
    /* the texture words of the units the shader samples (a dependent read loads them as
     * immediates); a unit with no texture the SGX544 samples has none, and a read of it fails */
@@ -5533,15 +5556,7 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
             spec.tex_mask |= 1u << u;
       }
    }
-   for (unsigned k = 0; k < so->spec.uniform_dwords; k++)
-      key[n_key++] = k < avail ? cb[k] : 0;
-   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
-      if (!(so->spec.tex_read >> u & 1))
-         continue;
-      key[n_key++] = spec.tex_mask >> u & 1;
-      for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
-         key[n_key++] = spec.tex[u][w];
-   }
+   n_key = spec_key(so, &spec, cb, avail, key);
    if (so->spec.key && so->spec.n_key == n_key && !memcmp(so->spec.key, key, n_key * sizeof(*key)))
       return so->kind == SGX_SHADER_COMPILED;
 
@@ -5550,26 +5565,18 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
    bool ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0,
                             false, false);
    memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
-   if (!ok)
-      return false;
-   /* (the dwords it reads are known now: the key is of those) */
-   n_key = 0;
-   for (unsigned k = 0; k < so->spec.uniform_dwords; k++)
-      key[n_key++] = k < avail ? cb[k] : 0;
-   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
-      if (!(so->spec.tex_read >> u & 1))
-         continue;
-      key[n_key++] = spec.tex_mask >> u & 1;
-      for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
-         key[n_key++] = spec.tex[u][w];
-   }
+   /* (what it reads is known now: the key is of those; a program that failed for want of a
+    * texture is tried again only when a unit it samples changes, so it keeps the key of them all) */
+   if (!ok && stage == MESA_SHADER_FRAGMENT)
+      so->spec.tex_read = so->nir->info.textures_used[0] & BITFIELD_MASK(SGX_SPEC_TEX_UNITS);
+   n_key = spec_key(so, &spec, cb, avail, key);
    free(so->spec.key);
    so->spec.key = malloc(MAX2(n_key, 1) * sizeof(*key));
    if (!so->spec.key)
       return false;
    memcpy(so->spec.key, key, n_key * sizeof(*key));
    so->spec.n_key = n_key;
-   return true;
+   return ok;
 }
 
 static void sgx_delete_shader_state(struct pipe_context *pctx, void *hwcso);

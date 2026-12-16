@@ -190,6 +190,7 @@ struct sgx_usse2_spec {
    /* the texture words of each unit with a texture the SGX544 samples (bit n of tex_mask), for the
     * program's dependent reads (sgx_compile_options.dep_tex_words) */
    uint32_t tex_mask;
+   bool specialised; /* made for a draw (the words are its); false: a trial at creation */
    uint32_t tex[SGX_SPEC_TEX_UNITS][SGX_SPEC_TEX_WORDS];
 };
 

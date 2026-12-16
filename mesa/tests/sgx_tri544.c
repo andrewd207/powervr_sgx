@@ -48,6 +48,8 @@
  *   sgx_tri544 [size=N|WxH] [full|full=K|slope=K] [frames=N] [arrays] [strip] [fan] [far=N] [z=<f>] [w=<f>]
  *              [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|lit] [draw4|draw8]
  *              [cull=back|front|none [cw]] [depth=less|lequal [dmask=0] [cdepth=<f>]]
+ *   sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 [filter=nearest|linear]
+ *              [wrap=repeat|mirror|clamp] [size=WxH] [mips]   (the textured quad, see "tex=" below)
  *
  * Prints the pixels that differ from the clear colour, the ones of the
  * triangle's colour, and their box, then each row whose run differs from
@@ -451,6 +453,388 @@ shader(GLenum type, const char *src)
    return s;
 }
 
+/*
+ * "tex=": the textured quad (sgx544-a31.md round 45). A texture of the format
+ * and size asked for, filled with a hash of its own coordinates (so every texel
+ * differs, and every mip level too), is drawn over a TEX_TARGET_PX square target by
+ * gl_FragColor = texture2D(s, v0), and every pixel is compared with a CPU
+ * sampler working from the texture's own bytes: nearest exactly, linear within
+ * one (SGX_TEX544_TOL overrides both). The coordinates run from TEX_UV_LO to
+ * TEX_UV_HI over the target (0 to 1 with "mips"), a quarter texel off the
+ * edges so that no pixel centre sits on one.
+ *
+ *   sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 [filter=nearest|linear]
+ *              [wrap=repeat|mirror|clamp] [size=WxH] [mips]
+ *
+ * "mips" draws with the nearest level of the chain, the texture a power of two
+ * times the target (size=128x128 reads level 1); every level has its own contents.
+ */
+#define TEX_TARGET_PX     64
+#define TEX_UV_LO         -0.5f
+#define TEX_UV_HI         1.5f
+#define TEX_EDGE_SHIFT_TEXELS 0.25f
+#define TEX_TOL_NEAREST   0u
+#define TEX_TOL_LINEAR    1u
+#define TEX_ROWS_SHOWN    8
+#define TEX_LEVELS_MAX    14
+#define TEX_HASH_MUL_A    0x9e3779b1u
+#define TEX_HASH_MUL_B    0x85ebca6bu
+#define TEX_HASH_SHIFT    15
+#define ETC1_BLOCK_PX     4
+#define ETC1_BLOCK_BYTES  8
+#define GL_ETC1_RGB8_OES_ 0x8D64
+
+enum tex_kind { TEXK_RGBA8, TEXK_RGB8, TEXK_565, TEXK_4444, TEXK_5551, TEXK_LA, TEXK_L, TEXK_A, TEXK_ETC1 };
+
+static const struct tex_fmt_info {
+   const char *name;
+   enum tex_kind kind;
+   GLenum internal, format, type;
+   unsigned bytes; /* per texel, 0 for ETC1 */
+} tex_fmts[] = {
+   {"rgba8888", TEXK_RGBA8, GL_RGBA, GL_RGBA, GL_UNSIGNED_BYTE, 4},
+   {"rgb888", TEXK_RGB8, GL_RGB, GL_RGB, GL_UNSIGNED_BYTE, 3},
+   {"565", TEXK_565, GL_RGB, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, 2},
+   {"4444", TEXK_4444, GL_RGBA, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, 2},
+   {"5551", TEXK_5551, GL_RGBA, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, 2},
+   {"la", TEXK_LA, GL_LUMINANCE_ALPHA, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, 2},
+   {"l", TEXK_L, GL_LUMINANCE, GL_LUMINANCE, GL_UNSIGNED_BYTE, 1},
+   {"a", TEXK_A, GL_ALPHA, GL_ALPHA, GL_UNSIGNED_BYTE, 1},
+   {"etc1", TEXK_ETC1, GL_ETC1_RGB8_OES_, 0, 0, 0},
+};
+#define TEX_FMT_COUNT (sizeof(tex_fmts) / sizeof(tex_fmts[0]))
+
+static const char vs_tex_src[] =
+   "attribute vec4 a_pos;\n"
+   "attribute vec4 a_v0;\n"
+   "varying vec2 v0;\n"
+   "void main() { gl_Position = a_pos; v0 = a_v0.xy; }\n";
+static const char fs_tex_src[] =
+   "precision highp float;\n"
+   "uniform sampler2D s;\n"
+   "varying vec2 v0;\n"
+   "void main() { gl_FragColor = texture2D(s, v0); }\n";
+
+struct tex_level {
+   unsigned w, h;
+   unsigned char *raw;    /* what is uploaded */
+   unsigned raw_bytes;
+   unsigned char *rgba;   /* what a texel reads as, w * h * 4 */
+};
+
+static unsigned
+tex_hash(unsigned a, unsigned b, unsigned c)
+{
+   unsigned h = a * TEX_HASH_MUL_A ^ b * TEX_HASH_MUL_B ^ c * TEX_HASH_MUL_A;
+
+   h ^= h >> TEX_HASH_SHIFT;
+   h *= TEX_HASH_MUL_B;
+   h ^= h >> TEX_HASH_SHIFT;
+   return h;
+}
+
+static unsigned char
+tex_expand(unsigned v, unsigned bits)
+{
+   unsigned m = (1u << bits) - 1;
+
+   return (unsigned char)(v * 255u / m);
+}
+
+/* an ETC1 block's 4 x 4 texels: modes, tables and sign extension as the format's definition */
+static void
+etc1_decode(const unsigned char b[ETC1_BLOCK_BYTES], unsigned char out[16][4])
+{
+   static const int mod[8][2] = {{2, 8}, {5, 17}, {9, 29}, {13, 42}, {18, 60}, {24, 80}, {33, 106}, {47, 183}};
+   int diff = b[3] & 2, flip = b[3] & 1, base[2][3];
+   unsigned lsb = b[6] << 8 | b[7], msb = b[4] << 8 | b[5];
+
+   if (diff) {
+      for (unsigned c = 0; c < 3; c++) {
+         int c1 = b[c] >> 3, d = b[c] & 7;
+
+         d -= d >= 4 ? 8 : 0;
+         base[0][c] = c1 << 3 | c1 >> 2;
+         base[1][c] = (c1 + d) << 3 | (c1 + d) >> 2;
+      }
+   } else {
+      for (unsigned c = 0; c < 3; c++) {
+         base[0][c] = (b[c] >> 4) * 17;
+         base[1][c] = (b[c] & 15) * 17;
+      }
+   }
+   for (unsigned x = 0; x < ETC1_BLOCK_PX; x++) {
+      for (unsigned y = 0; y < ETC1_BLOCK_PX; y++) {
+         unsigned i = x * ETC1_BLOCK_PX + y, sub = flip ? y >= 2 : x >= 2;
+         unsigned cw = sub ? (b[3] >> 2) & 7 : (b[3] >> 5) & 7;
+         int m = mod[cw][(lsb >> i) & 1], neg = (msb >> i) & 1;
+
+         for (unsigned c = 0; c < 3; c++) {
+            int v = base[sub][c] + (neg ? -m : m);
+
+            out[y * ETC1_BLOCK_PX + x][c] = v < 0 ? 0 : v > 255 ? 255 : v;
+         }
+         out[y * ETC1_BLOCK_PX + x][3] = 255;
+      }
+   }
+}
+
+/* the level's upload bytes (hash-filled) and what each texel reads as */
+static void
+tex_level_make(const struct tex_fmt_info *f, unsigned lvl, struct tex_level *l)
+{
+   unsigned n = l->w * l->h;
+
+   if (f->kind == TEXK_ETC1) {
+      unsigned bw = (l->w + 3) / 4, bh = (l->h + 3) / 4;
+
+      l->raw_bytes = bw * bh * ETC1_BLOCK_BYTES;
+      l->raw = malloc(l->raw_bytes);
+      for (unsigned i = 0; i < l->raw_bytes; i++)
+         l->raw[i] = (unsigned char)tex_hash(i, lvl, 7);
+      for (unsigned k = 0; k < bw * bh; k++) {
+         unsigned char *b = l->raw + k * ETC1_BLOCK_BYTES;
+
+         for (unsigned c = 0; c < 3 && (b[3] & 2); c++) {
+            int c1 = b[c] >> 3, d = b[c] & 7;
+
+            d -= d >= 4 ? 8 : 0;
+            if (c1 + d < 0 || c1 + d > 31)
+               b[3] &= ~2; /* an overflowing differential block is not valid: individual */
+         }
+      }
+   } else {
+      l->raw_bytes = n * f->bytes;
+      l->raw = malloc(l->raw_bytes);
+      for (unsigned i = 0; i < l->raw_bytes; i++)
+         l->raw[i] = (unsigned char)tex_hash(i, lvl, 3);
+   }
+   l->rgba = malloc(n * 4);
+   for (unsigned y = 0; y < l->h; y++) {
+      for (unsigned x = 0; x < l->w; x++) {
+         unsigned char *o = l->rgba + 4 * (y * l->w + x);
+         const unsigned char *p = l->raw + (y * l->w + x) * f->bytes;
+         unsigned v = f->bytes == 2 ? p[0] | p[1] << 8 : 0;
+
+         switch (f->kind) {
+         case TEXK_RGBA8: memcpy(o, p, 4); break;
+         case TEXK_RGB8: memcpy(o, p, 3), o[3] = 255; break;
+         case TEXK_565:
+            o[0] = tex_expand(v >> 11, 5), o[1] = tex_expand((v >> 5) & 63, 6),
+            o[2] = tex_expand(v & 31, 5), o[3] = 255;
+            break;
+         case TEXK_4444:
+            o[0] = tex_expand(v >> 12, 4), o[1] = tex_expand((v >> 8) & 15, 4),
+            o[2] = tex_expand((v >> 4) & 15, 4), o[3] = tex_expand(v & 15, 4);
+            break;
+         case TEXK_5551:
+            o[0] = tex_expand(v >> 11, 5), o[1] = tex_expand((v >> 6) & 31, 5),
+            o[2] = tex_expand((v >> 1) & 31, 5), o[3] = (v & 1) ? 255 : 0;
+            break;
+         case TEXK_LA: o[0] = o[1] = o[2] = p[0], o[3] = p[1]; break;
+         case TEXK_L: o[0] = o[1] = o[2] = p[0], o[3] = 255; break;
+         case TEXK_A: o[0] = o[1] = o[2] = 0, o[3] = p[0]; break;
+         case TEXK_ETC1: {
+            unsigned char blk[16][4];
+            unsigned bw = (l->w + 3) / 4;
+
+            etc1_decode(l->raw + ((y / 4) * bw + x / 4) * ETC1_BLOCK_BYTES, blk);
+            memcpy(o, blk[(y % 4) * 4 + x % 4], 4);
+            break;
+         }
+         }
+      }
+   }
+}
+
+/* texel index i of an n-texel side under wrap mode m (GL_REPEAT, GL_MIRRORED_REPEAT, clamp) */
+static int
+tex_wrap(GLenum m, int i, int n)
+{
+   if (m == GL_REPEAT)
+      return ((i % n) + n) % n;
+   if (m == GL_MIRRORED_REPEAT) {
+      int k = ((i % (2 * n)) + 2 * n) % (2 * n);
+
+      return k < n ? k : 2 * n - 1 - k;
+   }
+   return i < 0 ? 0 : i >= n ? n - 1 : i;
+}
+
+static void
+tex_sample(const struct tex_level *l, GLenum wrap, int linear, float u, float v, float out[4])
+{
+   if (!linear) {
+      int x = tex_wrap(wrap, (int)floorf(u * l->w), l->w), y = tex_wrap(wrap, (int)floorf(v * l->h), l->h);
+
+      for (unsigned c = 0; c < 4; c++)
+         out[c] = l->rgba[4 * (y * l->w + x) + c];
+      return;
+   }
+   float fx = u * l->w - 0.5f, fy = v * l->h - 0.5f;
+   int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+   float ax = fx - x0, ay = fy - y0;
+
+   for (unsigned c = 0; c < 4; c++) {
+      float t[2][2];
+
+      for (unsigned j = 0; j < 2; j++)
+         for (unsigned i = 0; i < 2; i++)
+            t[j][i] = l->rgba[4 * (tex_wrap(wrap, y0 + j, l->h) * l->w + tex_wrap(wrap, x0 + i, l->w)) + c];
+      out[c] = (t[0][0] * (1 - ax) + t[0][1] * ax) * (1 - ay) + (t[1][0] * (1 - ax) + t[1][1] * ax) * ay;
+   }
+}
+
+static int
+tex_main(int argc, char **argv)
+{
+   const struct tex_fmt_info *f = NULL;
+   int linear = 0, mips = 0;
+   GLenum wrap = GL_REPEAT;
+   unsigned w = TEX_TARGET_PX, h = TEX_TARGET_PX, n_levels = 1, bad = 0;
+   static struct tex_level lv[TEX_LEVELS_MAX];
+   unsigned tol_nearest = TEX_TOL_NEAREST, tol_linear = TEX_TOL_LINEAR;
+   static unsigned char px[TEX_TARGET_PX * TEX_TARGET_PX * 4];
+   static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+                                  EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                                  EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+   static const EGLint sattr[] = {EGL_WIDTH, TEX_TARGET_PX, EGL_HEIGHT, TEX_TARGET_PX, EGL_NONE};
+   static const EGLint xattr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+   EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+   EGLConfig cfg;
+   EGLint nc = 0;
+   GLuint tex, prog;
+   float u0, u1, v0, v1;
+   unsigned lvl_ref = 0, worst = 0;
+   GLfloat quad_pos[4][4] = {{-1, -1, 0, 1}, {1, -1, 0, 1}, {-1, 1, 0, 1}, {1, 1, 0, 1}};
+   GLfloat quad_uv[4][4] = {{0}};
+   static const GLushort idx[6] = {0, 1, 2, 2, 1, 3};
+
+   if (getenv("SGX_TEX544_TOL"))
+      tol_nearest = tol_linear = atoi(getenv("SGX_TEX544_TOL"));
+   for (int i = 1; i < argc; i++) {
+      if (!strncmp(argv[i], "tex=", 4)) {
+         for (unsigned k = 0; k < TEX_FMT_COUNT; k++)
+            if (!strcmp(argv[i] + 4, tex_fmts[k].name))
+               f = &tex_fmts[k];
+      } else if (!strcmp(argv[i], "filter=linear")) {
+         linear = 1;
+      } else if (!strcmp(argv[i], "filter=nearest")) {
+         linear = 0;
+      } else if (!strncmp(argv[i], "wrap=", 5)) {
+         wrap = !strcmp(argv[i] + 5, "mirror") ? GL_MIRRORED_REPEAT
+                : !strcmp(argv[i] + 5, "clamp") ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+      } else if (!strncmp(argv[i], "size=", 5)) {
+         char *e;
+
+         w = strtoul(argv[i] + 5, &e, 10);
+         h = *e == 'x' ? strtoul(e + 1, NULL, 10) : w;
+      } else if (!strcmp(argv[i], "mips")) {
+         mips = 1;
+      }
+   }
+   if (!f || !w || !h || w > SIZE_PX_MAX || h > SIZE_PX_MAX ||
+       (f->kind == TEXK_ETC1 && (w % 4 || h % 4 || mips))) {
+      fprintf(stderr, "usage: sgx_tri544 tex=rgba8888|rgb888|565|4444|5551|la|l|a|etc1 "
+                      "[filter=nearest|linear] [wrap=repeat|mirror|clamp] [size=WxH] [mips]\n"
+                      "  (etc1: sides a multiple of 4, no mips)\n");
+      return 2;
+   }
+   if (mips) {
+      /* the chain down to 1 x 1, and the level the reference reads: the one
+       * a pixel's footprint in texels (a power of two) names */
+      float rho = (float)(w > h ? w : h) / TEX_TARGET_PX;
+
+      for (unsigned cw = w, ch = h; cw > 1 || ch > 1; n_levels++)
+         cw = cw > 1 ? cw / 2 : 1, ch = ch > 1 ? ch / 2 : 1;
+      lvl_ref = rho <= 1.0f ? 0 : (unsigned)(log2f(rho) + 0.5f);
+      lvl_ref = lvl_ref >= n_levels ? n_levels - 1 : lvl_ref;
+   }
+   u0 = mips ? 0.0f : TEX_UV_LO + TEX_EDGE_SHIFT_TEXELS / w;
+   u1 = mips ? 1.0f : TEX_UV_HI + TEX_EDGE_SHIFT_TEXELS / w;
+   v0 = mips ? 0.0f : TEX_UV_LO + TEX_EDGE_SHIFT_TEXELS / h;
+   v1 = mips ? 1.0f : TEX_UV_HI + TEX_EDGE_SHIFT_TEXELS / h;
+   for (unsigned k = 0; k < 4; k++)
+      quad_uv[k][0] = k & 1 ? u1 : u0, quad_uv[k][1] = k & 2 ? v1 : v0;
+
+   if (!eglInitialize(dpy, NULL, NULL) || !eglChooseConfig(dpy, cattr, &cfg, 1, &nc) || !nc) {
+      fprintf(stderr, "sgx_tri544: no EGL config\n");
+      return 2;
+   }
+   eglBindAPI(EGL_OPENGL_ES_API);
+   EGLSurface surf = eglCreatePbufferSurface(dpy, cfg, sattr);
+   EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xattr);
+
+   if (!surf || !ctx || !eglMakeCurrent(dpy, surf, surf, ctx)) {
+      fprintf(stderr, "sgx_tri544: no context\n");
+      return 2;
+   }
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   glGenTextures(1, &tex);
+   glBindTexture(GL_TEXTURE_2D, tex);
+   for (unsigned k = 0, cw = w, ch = h; k < n_levels; k++) {
+      lv[k].w = cw, lv[k].h = ch;
+      tex_level_make(f, k, &lv[k]);
+      if (f->kind == TEXK_ETC1)
+         glCompressedTexImage2D(GL_TEXTURE_2D, k, f->internal, cw, ch, 0, lv[k].raw_bytes, lv[k].raw);
+      else
+         glTexImage2D(GL_TEXTURE_2D, k, f->internal, cw, ch, 0, f->format, f->type, lv[k].raw);
+      cw = cw > 1 ? cw / 2 : 1, ch = ch > 1 ? ch / 2 : 1;
+   }
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                   mips ? (linear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST)
+                        : (linear ? GL_LINEAR : GL_NEAREST));
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+
+   prog = glCreateProgram();
+   glAttachShader(prog, shader(GL_VERTEX_SHADER, vs_tex_src));
+   glAttachShader(prog, shader(GL_FRAGMENT_SHADER, fs_tex_src));
+   glBindAttribLocation(prog, 0, "a_pos");
+   glBindAttribLocation(prog, 1, "a_v0");
+   glLinkProgram(prog);
+   glUseProgram(prog);
+   glUniform1i(glGetUniformLocation(prog, "s"), 0);
+   glViewport(0, 0, TEX_TARGET_PX, TEX_TARGET_PX);
+   glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glEnableVertexAttribArray(0);
+   glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, quad_pos);
+   glEnableVertexAttribArray(1);
+   glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 0, quad_uv);
+   glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
+   glReadPixels(0, 0, TEX_TARGET_PX, TEX_TARGET_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+
+   for (unsigned y = 0; y < TEX_TARGET_PX; y++) {
+      for (unsigned x = 0; x < TEX_TARGET_PX; x++) {
+         float s[4], u = u0 + (u1 - u0) * (x + 0.5f) / TEX_TARGET_PX,
+               v = v0 + (v1 - v0) * (y + 0.5f) / TEX_TARGET_PX;
+         const unsigned char *p = px + 4 * (y * TEX_TARGET_PX + x);
+         unsigned off = 0, tol = linear ? tol_linear : tol_nearest;
+
+         tex_sample(&lv[lvl_ref], wrap, linear, u, v, s);
+         for (unsigned c = 0; c < 4; c++) {
+            float d = fabsf(p[c] - s[c]);
+            unsigned di = (unsigned)(d + (linear ? 0.0f : 0.5f));
+
+            off = di > off ? di : off;
+         }
+         worst = off > worst ? off : worst;
+         if (off > tol && bad++ < TEX_ROWS_SHOWN)
+            printf("  (%u,%u) got %02x%02x%02x%02x, reference %02x%02x%02x%02x\n", x, y, p[0], p[1],
+                   p[2], p[3], (unsigned)(s[0] + 0.5f), (unsigned)(s[1] + 0.5f),
+                   (unsigned)(s[2] + 0.5f), (unsigned)(s[3] + 0.5f));
+      }
+   }
+   printf("sgx_tri544 (tex=%s %ux%u, %s, wrap %s%s, level %u): %u of %u pixels off by more than %u, "
+          "the largest %u; glGetError %#x\n", f->name, w, h, linear ? "linear" : "nearest",
+          wrap == GL_REPEAT ? "repeat" : wrap == GL_MIRRORED_REPEAT ? "mirror" : "clamp",
+          mips ? ", mips" : "", lvl_ref, bad, TEX_TARGET_PX * TEX_TARGET_PX,
+          linear ? tol_linear : tol_nearest, worst, glGetError());
+   return bad ? 1 : 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -502,6 +886,9 @@ main(int argc, char **argv)
    EGLint n = 0;
    GLuint tex, fbo, prog;
 
+   for (int i = 1; i < argc; i++)
+      if (!strncmp(argv[i], "tex=", 4))
+         return tex_main(argc, argv);
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "arrays"))
          arrays = 1;

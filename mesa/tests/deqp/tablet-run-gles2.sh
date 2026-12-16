@@ -20,6 +20,8 @@
 #   PRE_CHUNK   command run before every deqp-gles2 invocation (default none),
 #               e.g. a module reload after a crash
 #   FILTER      grep -E pattern; only matching cases are run
+#   CASELIST    the case list to run (default $DEQP_DIR/gles2-main.txt);
+#               point it at a rerun-list-gles2.sh output to rerun a pick
 #   RESULTS     where the results go (default $DEQP_DIR/results)
 #
 # Each chunk is a list of CHUNK cases; its results accumulate in

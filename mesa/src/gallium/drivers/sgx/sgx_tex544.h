@@ -1,0 +1,164 @@
+/*
+ * Copyright © 2026 Joseph Telaak
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 2D textures on the SGX544 (docs/porting/cores/sgx544-a31.md, round 45):
+ * the memory layout of a texture as the sampler reads it, and the four
+ * texture words (T0 to T3) a sample's DOUTT hands the texture unit. Pure
+ * functions of sizes, formats and sampler state: no device, no context.
+ *
+ * Layout. Each side of a level is padded up to a power of two (a 17 x 13
+ * level to 32 x 16). The padded image is cut into squares whose side is the
+ * shorter padded side; inside a square, the texel index interleaves the
+ * coordinate bits with y lowest (index bit 0 = y0, bit 1 = x0, bit 2 = y1,
+ * and so on); the squares follow each other along the longer side. Level
+ * n + 1 starts right after level n, with no padding, each level twiddled by
+ * its own size. The padding texels are never written. An ETC1 block (8
+ * bytes) is a texel of that layout, over the block grid.
+ */
+
+#ifndef SGX_TEX544_H
+#define SGX_TEX544_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "sgx2_isa.h" /* BIT(), GENMASK(), FIELD_PREP(), FIELD_GET() */
+
+#include "pipe/p_defines.h"
+#include "util/format/u_formats.h"
+#include "pipe/p_state.h"
+
+/* ---- formats (round 45, "Q2": the texture words) ---- */
+
+/* One sampled format: its texel (or block) in memory and the T1 and T3
+ * codes that tell the sampler how to read it. */
+struct sgx544_tex_fmt {
+   uint8_t t1_format;  /* T1 b24-28 */
+   uint8_t t3_select;  /* T3 b28-30: the channel routing */
+   bool etc1;          /* T0 b31; the unit is a 4 x 4 block */
+   bool force_alpha;   /* the X byte of an RGBX texel is stored as 0xff */
+   uint8_t unit_bytes; /* bytes of a texel, or of an ETC1 block */
+   uint8_t block_w;    /* texels a unit spans along x */
+   uint8_t block_h;    /* ... and along y */
+};
+
+/* T1's format codes */
+#define SGX544_T1_FORMAT_VAL_L8_A8_OTHER 0x00u /* L8 and A8, told apart by T3 */
+#define SGX544_T1_FORMAT_VAL_ARGB4444    0x02u
+#define SGX544_T1_FORMAT_VAL_ARGB1555    0x04u /* and ETC1, told apart by T0 b31 */
+#define SGX544_T1_FORMAT_VAL_ETC1        0x04u
+#define SGX544_T1_FORMAT_VAL_RGB565      0x05u
+#define SGX544_T1_FORMAT_VAL_LA88        0x07u
+#define SGX544_T1_FORMAT_VAL_RGBA8888    0x0cu
+
+/* T3 b28-30: what the channels become (the reading is probable; the values
+ * are what the sampler was given) */
+#define SGX544_T3_SELECT_VAL_RGBA         0u /* 8888 and ETC1 */
+#define SGX544_T3_SELECT_VAL_PACKED16     1u /* 565, 4444 and 5551 */
+#define SGX544_T3_SELECT_VAL_L_TO_RGB_A   2u /* luminance to RGB, and alpha */
+#define SGX544_T3_SELECT_VAL_L_TO_RGB_A1  5u /* luminance to RGB, alpha 1 */
+#define SGX544_T3_SELECT_VAL_A_ALONE      6u /* alpha alone */
+
+/* The format's description; false if the sampler has no word for it. */
+bool sgx544_tex_format(enum pipe_format format, struct sgx544_tex_fmt *out);
+
+/* ---- layout ---- */
+
+/* n rounded up to a power of two (1 for 0) */
+unsigned sgx544_tex_pad(unsigned n);
+
+/* The index, in units, of unit (x, y) in a padded pw x ph image (both powers
+ * of two): the square's index along the longer side, then the interleaved
+ * coordinate bits, y lowest. */
+size_t sgx544_tex_twiddle(unsigned x, unsigned y, unsigned pw, unsigned ph);
+
+/* its inverse */
+void sgx544_tex_untwiddle(size_t index, unsigned pw, unsigned ph, unsigned *x, unsigned *y);
+
+/* the units a w x h level spans along each side (blocks for ETC1) */
+unsigned sgx544_tex_units_w(const struct sgx544_tex_fmt *f, unsigned w);
+unsigned sgx544_tex_units_h(const struct sgx544_tex_fmt *f, unsigned h);
+
+/* the bytes of a w x h level in memory: its padded units */
+size_t sgx544_tex_level_bytes(const struct sgx544_tex_fmt *f, unsigned w, unsigned h);
+
+/* the byte offset of a level of a chain whose level 0 is w0 x h0, and the
+ * bytes of the levels 0 to last */
+size_t sgx544_tex_level_offset(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0,
+                               unsigned level);
+size_t sgx544_tex_chain_bytes(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0,
+                              unsigned last_level);
+
+/* Copy the box x0..x1, y0..y1 (texels, clamped to the level; ETC1 takes the
+ * blocks it touches) of a level from its linear copy (src, rows src_stride
+ * bytes apart, units as a util_format row has them) into the level's memory
+ * (dst, the level's offset already added). */
+void sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
+                           const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
+                           unsigned x1, unsigned y1);
+
+/* and back, from the level's memory into the linear copy */
+void sgx544_tex_decode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
+                           size_t dst_stride, const uint8_t *src, unsigned x0, unsigned y0,
+                           unsigned x1, unsigned y1);
+
+/* ---- the texture words ---- */
+
+/* T0 */
+#define SGX544_T0_WRAP_T_MASK            GENMASK(5, 3)
+#define SGX544_T0_WRAP_S_MASK            GENMASK(8, 6)
+#define SGX544_T0_WRAP_VAL_REPEAT        0u
+#define SGX544_T0_WRAP_VAL_MIRROR        1u
+#define SGX544_T0_WRAP_VAL_CLAMP         2u
+#define SGX544_T0_MIP_LINEAR_SHIFT       9
+#define SGX544_T0_MIP_LINEAR_FLAG        BIT(SGX544_T0_MIP_LINEAR_SHIFT)
+#define SGX544_T0_MIN_LINEAR_SHIFT       10
+#define SGX544_T0_MIN_LINEAR_FLAG        BIT(SGX544_T0_MIN_LINEAR_SHIFT)
+#define SGX544_T0_MAG_LINEAR_SHIFT       12
+#define SGX544_T0_MAG_LINEAR_FLAG        BIT(SGX544_T0_MAG_LINEAR_SHIFT)
+/* b17-26: 0x3ff, the SGX545's "no bias" in b21-26 included, without mipmaps;
+ * with them b17 and b18 are clear. A mipmapped texture's chain is implied
+ * by its size: there is no level count or LOD field. */
+#define SGX544_T0_B17_26_MASK            GENMASK(26, 17)
+#define SGX544_T0_B17_26_VAL_NO_MIPS     0x3ffu
+#define SGX544_T0_B17_26_VAL_MIPS        0x3fcu
+#define SGX544_T0_ETC1_SHIFT             31
+#define SGX544_T0_ETC1_FLAG              BIT(SGX544_T0_ETC1_SHIFT)
+
+/* T1: the level's real size less one, whatever its padding */
+#define SGX544_T1_HEIGHT_MASK            GENMASK(11, 0)
+#define SGX544_T1_WIDTH_MASK             GENMASK(23, 12)
+#define SGX544_T1_FORMAT_MASK            GENMASK(28, 24)
+#define SGX544_T1_SIZE_MAX               4096u /* 12 bits of size less one */
+
+/* T3 */
+#define SGX544_T3_B13_SHIFT              13 /* set in every scene seen */
+#define SGX544_T3_B13_FLAG               BIT(SGX544_T3_B13_SHIFT)
+#define SGX544_T3_SELECT_MASK            GENMASK(30, 28)
+
+#define SGX544_TEX_WORDS                 4u /* T0, T1, T2 (the base), T3: DOUTT's order */
+
+/* What a sampler asks of a texture: the words need these and the level size. */
+struct sgx544_tex_state {
+   uint8_t wrap_s, wrap_t; /* enum pipe_tex_wrap */
+   uint8_t min_linear, mag_linear, mip_filter; /* enum pipe_tex_filter, enum pipe_tex_mipfilter */
+   bool mipmapped; /* the view has more than one level */
+};
+
+/* T0, T1, T3 of the level w x h in format f, its memory at base: false if
+ * the size or the state has no word (a border colour, a size past T1's
+ * 12 bits). */
+bool sgx544_tex_words_raw(const struct sgx544_tex_fmt *f, unsigned w, unsigned h,
+                          const struct sgx544_tex_state *s, uint32_t base,
+                          uint32_t t[SGX544_TEX_WORDS]);
+
+/* The same from gallium's state: the view's first level, its levels and the
+ * sampler. base is the device address of the view's first level. */
+bool sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
+                      uint32_t base, uint32_t t[SGX544_TEX_WORDS]);
+
+#endif

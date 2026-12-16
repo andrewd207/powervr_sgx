@@ -18,6 +18,8 @@ files_sgx = files(
   'sgx_screen.c',
   'sgx_screen.h',
   'sgx_state.c',
+  'sgx_tex544.c',
+  'sgx_tex544.h',
   'sgx_texture.c',
   'sgx_texture.h',
 )
@@ -29,7 +31,7 @@ libsgx = static_library(
     inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_gallium_drivers,
   ],
   dependencies : [idep_nir, idep_mesautil, idep_sgx_ws, idep_sgx_compiler,
-                  idep_sgx_core],
+                  idep_sgx_core, idep_sgx2_isa],
 )
 
 driver_sgx = declare_dependency(
@@ -58,6 +60,20 @@ if with_tests
   test(
     'sgx_scanout',
     executable('sgx_scanout_test', files('sgx_scanout_test.c')),
+    suite : ['sgx'],
+  )
+endif
+
+# the SGX544's texture layout and texture words (sgx_tex544.h), on the CPU alone
+if with_tests
+  test(
+    'sgx_tex544',
+    executable(
+      'sgx_tex544_test',
+      files('sgx_tex544_test.c', 'sgx_tex544.c'),
+      include_directories : [inc_src, inc_include, inc_gallium, inc_gallium_aux],
+      dependencies : [idep_mesautil, idep_sgx2_isa],
+    ),
     suite : ['sgx'],
   )
 endif

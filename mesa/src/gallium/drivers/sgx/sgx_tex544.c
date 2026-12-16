@@ -1,0 +1,316 @@
+/*
+ * Copyright © 2026 Joseph Telaak
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 2D textures on the SGX544: layout and texture words (sgx_tex544.h).
+ * sgx544-a31.md round 45 has every layout rule and word below from texel-by-texel
+ * reads of the stock driver's textures and frames that sampled right.
+ */
+#include <string.h>
+
+#include "sgx_tex544.h"
+
+/* the twiddle's interleave: each coordinate bit takes two index bits, y the
+ * lower one (round 45, "Q3") */
+#define TWIDDLE_STEP_BITS      2u
+#define TWIDDLE_Y_BIT          0u
+#define TWIDDLE_X_BIT          1u
+#define BIT_VAL_ONE            1u
+
+/* the fields of a texel's or a block's bytes */
+#define RGBA_ALPHA_BYTE        3u    /* the X byte of an RGBX texel */
+#define RGBA_ALPHA_VAL_OPAQUE  0xffu
+#define ETC1_HALF_BYTES        4u    /* an ETC1 block's two 32-bit halves */
+#define ETC1_HALVES            2u
+#define ETC1_BLOCK_TEXELS      4u    /* a block spans 4 x 4 texels */
+
+/* the formats the sampler has a word for (round 45, "Q2"); 4444 and 5551 are
+ * the ushort rotated, ARGB4444 and ARGB1555, as gallium's B4G4R4A4 and
+ * B5G5R5A1 already hold them */
+static const struct {
+   enum pipe_format format;
+   struct sgx544_tex_fmt f;
+} formats[] = {
+   {PIPE_FORMAT_R8G8B8A8_UNORM,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
+   {PIPE_FORMAT_R8G8B8X8_UNORM,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, true, 4, 1, 1}},
+   {PIPE_FORMAT_B5G6R5_UNORM,
+    {SGX544_T1_FORMAT_VAL_RGB565, SGX544_T3_SELECT_VAL_PACKED16, false, false, 2, 1, 1}},
+   {PIPE_FORMAT_B4G4R4A4_UNORM,
+    {SGX544_T1_FORMAT_VAL_ARGB4444, SGX544_T3_SELECT_VAL_PACKED16, false, false, 2, 1, 1}},
+   {PIPE_FORMAT_B5G5R5A1_UNORM,
+    {SGX544_T1_FORMAT_VAL_ARGB1555, SGX544_T3_SELECT_VAL_PACKED16, false, false, 2, 1, 1}},
+   {PIPE_FORMAT_L8A8_UNORM,
+    {SGX544_T1_FORMAT_VAL_LA88, SGX544_T3_SELECT_VAL_L_TO_RGB_A, false, false, 2, 1, 1}},
+   {PIPE_FORMAT_L8_UNORM,
+    {SGX544_T1_FORMAT_VAL_L8_A8_OTHER, SGX544_T3_SELECT_VAL_L_TO_RGB_A1, false, false, 1, 1, 1}},
+   {PIPE_FORMAT_A8_UNORM,
+    {SGX544_T1_FORMAT_VAL_L8_A8_OTHER, SGX544_T3_SELECT_VAL_A_ALONE, false, false, 1, 1, 1}},
+   {PIPE_FORMAT_ETC1_RGB8,
+    {SGX544_T1_FORMAT_VAL_ETC1, SGX544_T3_SELECT_VAL_RGBA, true, false, 8, ETC1_BLOCK_TEXELS,
+     ETC1_BLOCK_TEXELS}},
+};
+
+bool
+sgx544_tex_format(enum pipe_format format, struct sgx544_tex_fmt *out)
+{
+   for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+      if (formats[i].format == format) {
+         if (out)
+            *out = formats[i].f;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* ---- layout ---- */
+
+unsigned
+sgx544_tex_pad(unsigned n)
+{
+   unsigned p = 1;
+
+   while (p < n)
+      p *= 2;
+   return p;
+}
+
+/* the log2 of a power of two */
+static unsigned
+log2_pot(unsigned n)
+{
+   return __builtin_ctz(n);
+}
+
+/* one bit of a coordinate */
+#define BIT_AT(v, b) (((v) >> (b)) & BIT_VAL_ONE)
+
+size_t
+sgx544_tex_twiddle(unsigned x, unsigned y, unsigned pw, unsigned ph)
+{
+   unsigned n = log2_pot(pw < ph ? pw : ph);
+   size_t inner = 0;
+
+   for (unsigned b = 0; b < n; b++)
+      inner |= (size_t)BIT_AT(y, b) << (TWIDDLE_STEP_BITS * b + TWIDDLE_Y_BIT) |
+               (size_t)BIT_AT(x, b) << (TWIDDLE_STEP_BITS * b + TWIDDLE_X_BIT);
+   /* the squares along the longer side; a square image has the one */
+   return ((size_t)(pw >= ph ? x >> n : y >> n) << (TWIDDLE_STEP_BITS * n)) | inner;
+}
+
+void
+sgx544_tex_untwiddle(size_t index, unsigned pw, unsigned ph, unsigned *x, unsigned *y)
+{
+   unsigned n = log2_pot(pw < ph ? pw : ph), ux = 0, uy = 0;
+   size_t square = index >> (TWIDDLE_STEP_BITS * n);
+
+   for (unsigned b = 0; b < n; b++) {
+      uy |= (unsigned)BIT_AT(index, TWIDDLE_STEP_BITS * b + TWIDDLE_Y_BIT) << b;
+      ux |= (unsigned)BIT_AT(index, TWIDDLE_STEP_BITS * b + TWIDDLE_X_BIT) << b;
+   }
+   if (pw >= ph)
+      ux |= (unsigned)square << n;
+   else
+      uy |= (unsigned)square << n;
+   *x = ux;
+   *y = uy;
+}
+
+unsigned
+sgx544_tex_units_w(const struct sgx544_tex_fmt *f, unsigned w)
+{
+   return (w + f->block_w - 1) / f->block_w;
+}
+
+unsigned
+sgx544_tex_units_h(const struct sgx544_tex_fmt *f, unsigned h)
+{
+   return (h + f->block_h - 1) / f->block_h;
+}
+
+size_t
+sgx544_tex_level_bytes(const struct sgx544_tex_fmt *f, unsigned w, unsigned h)
+{
+   return (size_t)sgx544_tex_pad(sgx544_tex_units_w(f, w)) *
+          sgx544_tex_pad(sgx544_tex_units_h(f, h)) * f->unit_bytes;
+}
+
+/* the size of level l of a chain from w0 x h0, never below one */
+static unsigned
+minify(unsigned n, unsigned l)
+{
+   n >>= l;
+   return n ? n : 1;
+}
+
+size_t
+sgx544_tex_level_offset(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0, unsigned level)
+{
+   size_t off = 0;
+
+   for (unsigned l = 0; l < level; l++)
+      off += sgx544_tex_level_bytes(f, minify(w0, l), minify(h0, l));
+   return off;
+}
+
+size_t
+sgx544_tex_chain_bytes(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0,
+                       unsigned last_level)
+{
+   return sgx544_tex_level_offset(f, w0, h0, last_level + 1);
+}
+
+/* one unit from the linear copy to its place: an RGBX texel's X byte opaque,
+ * an ETC1 block's halves each byte-swapped */
+static void
+put_unit(const struct sgx544_tex_fmt *f, uint8_t *to, const uint8_t *from)
+{
+   if (f->etc1) {
+      for (unsigned h = 0; h < ETC1_HALVES; h++)
+         for (unsigned i = 0; i < ETC1_HALF_BYTES; i++)
+            to[h * ETC1_HALF_BYTES + i] = from[h * ETC1_HALF_BYTES + ETC1_HALF_BYTES - 1 - i];
+      return;
+   }
+   memcpy(to, from, f->unit_bytes);
+   if (f->force_alpha)
+      to[RGBA_ALPHA_BYTE] = RGBA_ALPHA_VAL_OPAQUE;
+}
+
+/* and back; the X byte stays as stored, the swap is its own inverse */
+static void
+get_unit(const struct sgx544_tex_fmt *f, uint8_t *to, const uint8_t *from)
+{
+   if (f->etc1) {
+      put_unit(f, to, from);
+      return;
+   }
+   memcpy(to, from, f->unit_bytes);
+}
+
+/* the units a box covers, clamped to the level's */
+struct unit_box {
+   unsigned ux, uy, ux0, uy0, ux1, uy1, pw, ph;
+};
+
+static void
+unit_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, unsigned x0, unsigned y0,
+         unsigned x1, unsigned y1, struct unit_box *b)
+{
+   b->ux = sgx544_tex_units_w(f, w);
+   b->uy = sgx544_tex_units_h(f, h);
+   b->pw = sgx544_tex_pad(b->ux);
+   b->ph = sgx544_tex_pad(b->uy);
+   x1 = x1 > w ? w : x1;
+   y1 = y1 > h ? h : y1;
+   b->ux0 = x0 / f->block_w;
+   b->uy0 = y0 / f->block_h;
+   b->ux1 = (x1 + f->block_w - 1) / f->block_w;
+   b->uy1 = (y1 + f->block_h - 1) / f->block_h;
+}
+
+void
+sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
+                      const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
+                      unsigned x1, unsigned y1)
+{
+   struct unit_box b;
+
+   unit_box(f, w, h, x0, y0, x1, y1, &b);
+   for (unsigned y = b.uy0; y < b.uy1; y++)
+      for (unsigned x = b.ux0; x < b.ux1; x++)
+         put_unit(f, dst + sgx544_tex_twiddle(x, y, b.pw, b.ph) * f->unit_bytes,
+                  src + y * src_stride + (size_t)x * f->unit_bytes);
+}
+
+void
+sgx544_tex_decode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
+                      size_t dst_stride, const uint8_t *src, unsigned x0, unsigned y0,
+                      unsigned x1, unsigned y1)
+{
+   struct unit_box b;
+
+   unit_box(f, w, h, x0, y0, x1, y1, &b);
+   for (unsigned y = b.uy0; y < b.uy1; y++)
+      for (unsigned x = b.ux0; x < b.ux1; x++)
+         get_unit(f, dst + y * dst_stride + (size_t)x * f->unit_bytes,
+                  src + sgx544_tex_twiddle(x, y, b.pw, b.ph) * f->unit_bytes);
+}
+
+/* ---- the texture words ---- */
+
+static bool
+wrap_value(unsigned wrap, unsigned *out)
+{
+   switch (wrap) {
+   case PIPE_TEX_WRAP_REPEAT:
+      *out = SGX544_T0_WRAP_VAL_REPEAT;
+      return true;
+   case PIPE_TEX_WRAP_MIRROR_REPEAT:
+      *out = SGX544_T0_WRAP_VAL_MIRROR;
+      return true;
+   case PIPE_TEX_WRAP_CLAMP_TO_EDGE:
+   case PIPE_TEX_WRAP_CLAMP:
+      *out = SGX544_T0_WRAP_VAL_CLAMP;
+      return true;
+   default:
+      return false; /* border and the mirrored clamps: no word known */
+   }
+}
+
+bool
+sgx544_tex_words_raw(const struct sgx544_tex_fmt *f, unsigned w, unsigned h,
+                     const struct sgx544_tex_state *s, uint32_t base,
+                     uint32_t t[SGX544_TEX_WORDS])
+{
+   unsigned wrap_s, wrap_t;
+   bool mips = s->mipmapped && s->mip_filter != PIPE_TEX_MIPFILTER_NONE;
+   uint32_t t0;
+
+   if (!w || !h || w > SGX544_T1_SIZE_MAX || h > SGX544_T1_SIZE_MAX ||
+       !wrap_value(s->wrap_s, &wrap_s) || !wrap_value(s->wrap_t, &wrap_t))
+      return false;
+   t0 = FIELD_PREP(SGX544_T0_WRAP_S_MASK, wrap_s) | FIELD_PREP(SGX544_T0_WRAP_T_MASK, wrap_t) |
+        FIELD_PREP(SGX544_T0_B17_26_MASK,
+                   mips ? SGX544_T0_B17_26_VAL_MIPS : SGX544_T0_B17_26_VAL_NO_MIPS);
+   if (s->min_linear)
+      t0 |= SGX544_T0_MIN_LINEAR_FLAG;
+   if (s->mag_linear)
+      t0 |= SGX544_T0_MAG_LINEAR_FLAG;
+   if (mips && s->mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
+      t0 |= SGX544_T0_MIP_LINEAR_FLAG;
+   if (f->etc1)
+      t0 |= SGX544_T0_ETC1_FLAG;
+   t[0] = t0;
+   t[1] = FIELD_PREP(SGX544_T1_HEIGHT_MASK, h - 1) | FIELD_PREP(SGX544_T1_WIDTH_MASK, w - 1) |
+          FIELD_PREP(SGX544_T1_FORMAT_MASK, f->t1_format);
+   t[2] = base;
+   t[3] = SGX544_T3_B13_FLAG | FIELD_PREP(SGX544_T3_SELECT_MASK, f->t3_select);
+   return true;
+}
+
+bool
+sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
+                 uint32_t base, uint32_t t[SGX544_TEX_WORDS])
+{
+   const struct pipe_resource *prsc = view->texture;
+   struct sgx544_tex_fmt f;
+   struct sgx544_tex_state s;
+   unsigned first = view->u.tex.first_level;
+
+   if (!sgx544_tex_format(prsc->format, &f))
+      return false;
+   s = (struct sgx544_tex_state){
+      .wrap_s = ss->wrap_s,
+      .wrap_t = ss->wrap_t,
+      .min_linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR,
+      .mag_linear = ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR,
+      .mip_filter = ss->min_mip_filter,
+      .mipmapped = view->u.tex.last_level > first,
+   };
+   return sgx544_tex_words_raw(&f, minify(prsc->width0, first), minify(prsc->height0, first), &s,
+                               base, t);
+}

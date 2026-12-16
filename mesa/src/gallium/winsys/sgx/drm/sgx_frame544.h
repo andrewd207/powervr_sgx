@@ -81,6 +81,10 @@ struct sgx544_code_heap {
 #define SGX544_PRIMARY_CODE_WORDS   4u
 #define SGX544_PRIMARY_WORDS        (SGX544_PDS_ROW_WORDS * SGX544_PRIMARY_DATA_ROWS + \
                                      SGX544_PRIMARY_CODE_WORDS)
+/* an iterating primary: the same data rows, then the DOUTU, a DOUTI a set
+ * and HALT */
+#define SGX544_PRIMARY_ITERATED_WORDS (SGX544_PDS_ROW_WORDS * SGX544_PRIMARY_DATA_ROWS + \
+                                       SGX544_PRIMARY_DOUTIS_MAX + 2u)
 #define SGX544_RGN_WORDS_MAX        (SGX544_RGN_ENTRIES_MAX * SGX544_RGN_ENTRY_WORDS)
 /* The TA's background programs' rows in a render job, as the blit's
  * (RJ_PDS_ROWS); the kernel reads the programs from the block. */
@@ -93,7 +97,9 @@ struct sgx544_code_heap {
 #define SGX544_TA_STATE_TASK_WORDS  (2u * (1u + SGX544_TA_BLOCK_WORDS + 1u))
 #define SGX544_TA_TERM_TASK_WORDS   (2u * 3u)
 #define SGX544_TA_EMPTY_TASK_WORDS  (2u * 2u)
-#define SGX544_TA_STREAMS_MAX       4u /* vertex attribute streams */
+/* vertex attribute streams, one data row and two code words each (eight
+ * ran, sgx544-a31.md round 47) */
+#define SGX544_TA_STREAMS_MAX       8u
 #define SGX544_VERTEX_PDS_WORDS_MAX (SGX544_PDS_ROW_WORDS * (SGX544_TA_STREAMS_MAX + 1u) + \
                                      2u * SGX544_TA_STREAMS_MAX + 2u)
 /* the terminate frame: the empty update, three updates, the terminate, the
@@ -204,7 +210,7 @@ uint32_t sgx544_douti_word(unsigned set, unsigned comps, bool last);
  * SGX544_PRIMARY_DOUTIS_MAX) into pa0.., each after the last: DOUTU of the
  * task at task_w0, a DOUTI per set, HALT. Its words, 0 if out of range */
 unsigned sgx544_primary_iterated(uint32_t task_w0, const struct sgx544_iter *it, unsigned n,
-                                 uint32_t out[SGX544_PRIMARY_WORDS]);
+                                 uint32_t out[SGX544_PRIMARY_ITERATED_WORDS]);
 /* One sample of a pixel task: the iterated set its coordinate comes from, a
  * projective read, and its texture's words (T0, T1, T2 (the base), T3: DOUTT's
  * order). */
@@ -216,6 +222,7 @@ struct sgx544_sample {
     * the one DOUTI also iterates set iter_set (iter_comps components, F16) into the
     * registers before the sample's (probable): one sample only in either case */
    bool f16, iterate;
+   bool iter_f16; /* with iterate: the varying is F16 (mediump), else F32 and the sample returns F32 */
    uint8_t iter_set, iter_comps;
    uint32_t tex[SGX544_TEX_WORDS_PER_SAMPLE];
 };
@@ -227,6 +234,9 @@ uint32_t sgx544_douti_sample_word_kind(unsigned set, unsigned kind, bool last);
 /* the combined DOUTI's data word: set iter_set (1-4 components, F16) iterated, the
  * sample's coordinate from set; 0 if out of range */
 uint32_t sgx544_douti_iter_sample_word(unsigned iter_set, unsigned iter_comps, unsigned set);
+/* the same, the iterated varying F16 (mediump, 0x2fc00901) or F32 (highp, 0x0fc00901) */
+uint32_t sgx544_douti_iter_sample_word_prec(unsigned iter_set, unsigned iter_comps, unsigned set,
+                                            bool f16);
 /* T3 with the F16 return bit set */
 uint32_t sgx544_tex_t3_f16(uint32_t t3);
 /* The primary program of a task that samples n 2D textures (1 to

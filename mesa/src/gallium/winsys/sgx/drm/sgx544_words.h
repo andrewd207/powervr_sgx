@@ -327,9 +327,9 @@
 #define SGX544_DOUTI_B27_FLAG              BIT(SGX544_DOUTI_B27_SHIFT)
 #define SGX544_DOUTI_COMPS_MAX             4u
 #define SGX544_DOUTI_SETS_MAX              16u
-/* DOUTIs a primary carries: the two data words' places run (a third's
- * place in the data and its MOVS are not known) */
-#define SGX544_PRIMARY_DOUTIS_MAX          2u
+/* DOUTIs a primary carries: one a set, the data words consecutive from
+ * SGX544_PRIMARY_DOUTI_FIRST_WORD (four seen, sgx544-a31.md round 47) */
+#define SGX544_PRIMARY_DOUTIS_MAX          4u
 /* The primary's code after its DOUTU (0x07000185: selects 0, 0, 3, 0, the
  * form every iterating replay ran): a MOVS per DOUTI, then HALT. The first
  * DOUTI's MOVS sends data word 3 (DS1 of row 0, its high word), the second's
@@ -338,6 +338,9 @@
 #define SGX544_PDS_RAW_DOUTU_ITERATED      0x07000185u
 #define SGX544_PDS_RAW_DOUTI_FIRST         0x07040c02u
 #define SGX544_PDS_RAW_DOUTI_SECOND        0x07041102u
+/* the third and fourth DOUTIs' MOVS, data words 5 and 6 (round 47) */
+#define SGX544_PDS_RAW_DOUTI_THIRD         0x07041602u
+#define SGX544_PDS_RAW_DOUTI_FOURTH        0x07081b02u
 #define SGX544_PDS_DOUTI_REGS_MASK         GENMASK(5, 4)
 /* the primary's data words: DOUTU words 0 and 1, then the DOUTI words */
 #define SGX544_PRIMARY_DOUTU_W1_WORD       1u
@@ -414,6 +417,13 @@
 #define SGX544_DOUTS_ITER_F16_SHIFT        29
 #define SGX544_DOUTS_ITER_F16_FLAG         BIT(SGX544_DOUTS_ITER_F16_SHIFT)
 #define SGX544_DOUTU_W1_RAW_SAMPLED_ITERATED 0x0000000eu /* b1-3: a varying iterated too */
+/* A highp varying iterated beside the sample (round 47): the DOUTI word has no b29 (0x0fc00901),
+ * the MOVS words have b4-7 = 3 for the DOUTI and b4-5 = 3 for the DOUTT, T3's b31 is still set,
+ * and the sample comes back as F32 in four registers after the varying's four (probable). The
+ * pixel control word is the two-iteration one (0x1341e000) */
+#define SGX544_PDS_RAW_DOUTI_SAMPLE_FIRST_F32 0x07040cf2u
+#define SGX544_PDS_RAW_DOUTT_FIRST_F32     0x07041034u
+#define SGX544_SAMPLE_F32_REGS             4u
 /* where each sample's words sit in the data */
 #define SGX544_SAMPLE_DOUTI_WORD_FIRST     SGX544_PRIMARY_DOUTI_FIRST_WORD
 #define SGX544_SAMPLE_TEX_WORD_FIRST       4u
@@ -727,8 +737,8 @@
  * index) by the stride into DS1 word 0x32 + 2k, then the .x2 DOUTD of row
  * k, which adds src2's first word (that product) to the address; then the
  * closing DOUTU, HALT. Source rows are 2 dwords of a bank on this core
- * (sgx544-a31.md, "Twelfth round"). One stream is the hardware's run;
- * streams past the first are the same words again (untried).
+ * (sgx544-a31.md, "Twelfth round"). Every stream is the same words again,
+ * one data row and two code words each (eight seen, round 47).
  */
 #define SGX544_PDS_OP_VAL_MUL16            0x6u
 #define SGX544_PDS_ALU_SRC1_VAL_IN0_LO     0x80u  /* in0's low half */
@@ -736,6 +746,9 @@
 #define SGX544_PDS_SRC_ROW_DWORDS          2u
 #define SGX544_PDS_VTX_DS1_TMP_FIRST       0x32u
 #define SGX544_PDS_VTX_DS1_TMP_STRIDE      2u
+/* the products' DS1 words, reused in turn: stream k writes word
+ * TMP_FIRST + TMP_STRIDE * (k % TMPS), its DOUTD reading it at once */
+#define SGX544_PDS_VTX_DS1_TMPS            4u
 #define SGX544_PDS_MOVS_DEST_VAL_DOUTD     3u
 /* The .x2 MOVS: b24-27 set and op 2. */
 #define SGX544_PDS_MOVS_OPCC_MASK          GENMASK(31, 24)

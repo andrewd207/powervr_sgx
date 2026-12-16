@@ -419,7 +419,7 @@ blit_limm_o(unsigned reg, uint32_t imm, uint32_t w[2])
 static void
 test_iterated(void)
 {
-   uint32_t w[SGX544_PRIMARY_WORDS];
+   uint32_t w[SGX544_PRIMARY_ITERATED_WORDS];
    static const uint32_t gold4[] = {
       0x07001234, 0x00000006, 0x00000000, 0x0fc0000f,
       0x00000000, 0x00000000, 0x00000000, 0x00000000,
@@ -438,6 +438,13 @@ test_iterated(void)
       0x00000000, 0x00000000, 0x00000000, 0x00000000,
       0x07000185, 0x07040c12, 0x07041132, 0xaf000000,
    };
+   static const uint32_t gold4444[] = {
+      0x07001234, 0x00000006, 0x00000000, 0x0dc0000f,
+      0x0dc0100f, 0x0dc0200f, 0x0fc0300f, 0x00000000,
+      0x00000000, 0x00000000, 0x00000000, 0x00000000,
+      0x07000185, 0x07040c32, 0x07041132, 0x07041632,
+      0x07081b32, 0xaf000000,
+   };
    uint32_t base[SGX544_TA_BLOCK_WORDS] = {0};
    unsigned n;
 
@@ -454,9 +461,34 @@ test_iterated(void)
    compare("primary, vec4 + vec4", w, n, gold44, ARRAY_LEN(gold44), NULL);
    n = sgx544_primary_iterated(0x07001234, (const struct sgx544_iter[]){{1, 2}, {0, 4}}, 2, w);
    compare("primary, vec2 then vec4", w, n, gold24, ARRAY_LEN(gold24), NULL);
-   check("primary, three sets refused",
-         sgx544_primary_iterated(0x07001234,
-                                 (const struct sgx544_iter[]){{0, 4}, {1, 4}, {2, 4}}, 3, w), 0);
+   /* four vec4 sets: round 47's data words and MOVS */
+   n = sgx544_primary_iterated(0x07001234,
+                               (const struct sgx544_iter[]){{0, 4}, {1, 4}, {2, 4}, {3, 4}}, 4, w);
+   compare("primary, four vec4s", w, n, gold4444, ARRAY_LEN(gold4444), NULL);
+   check("primary, five sets refused",
+         sgx544_primary_iterated(
+            0x07001234,
+            (const struct sgx544_iter[]){{0, 4}, {1, 4}, {2, 4}, {3, 4}, {4, 4}}, 5, w), 0);
+   /* eight attribute streams (round 47): a data row each, then the DOUTU's;
+    * stream 7's product reuses stream 3's DS1 word; a ninth is refused */
+   {
+      struct sgx544_vertex_stream vs[SGX544_TA_STREAMS_MAX + 1];
+      uint32_t vp[SGX544_VERTEX_PDS_WORDS_MAX];
+      unsigned rows = 0, vn;
+
+      for (unsigned k = 0; k <= SGX544_TA_STREAMS_MAX; k++)
+         vs[k] = (struct sgx544_vertex_stream){
+            .va = 0x1000 * (k + 1), .stride = 128, .dwords = 4, .reg = 4 * k};
+      vn = sgx544_vertex_pds(vs, SGX544_TA_STREAMS_MAX, 0x07001234, vp, &rows);
+      check("vertex PDS, 8 streams: rows", rows, SGX544_TA_STREAMS_MAX + 1);
+      check("vertex PDS, 8 streams: words", vn, 4 * 9 + 2 * 8 + 2);
+      check("vertex PDS, stream 7 address", vp[4 * 7], 0x8000);
+      check("vertex PDS, stream 7 DMA word", vp[4 * 7 + 1], 0x00001c03);
+      check("vertex PDS, stream 7 product into stream 3's DS1 word",
+            vp[4 * 9 + 2 * 7] & 0x1ff, vp[4 * 9 + 2 * 3] & 0x1ff);
+      check("vertex PDS, 9 streams refused",
+            sgx544_vertex_pds(vs, SGX544_TA_STREAMS_MAX + 1, 0x07001234, vp, &rows), 0);
+   }
    check("primary, 0 components refused",
          sgx544_primary_iterated(0x07001234, (const struct sgx544_iter[]){{0, 0}}, 1, w), 0);
    /* the pixel control word: one varying 0x0801e000, two 0x1341e000 */
@@ -1157,7 +1189,7 @@ test_sampled(void)
    check("T3 F16 565", sgx544_tex_t3_f16(0x10002000), 0x90002000);
    {
       struct sgx544_sample f = {.set = 0, .f16 = true, .tex = {0x07fe0000, 0x0c03f03f, 0x80100000, 0x00002000}};
-      struct sgx544_sample it = {.set = 1, .iterate = true, .iter_set = 0, .iter_comps = 4,
+      struct sgx544_sample it = {.set = 1, .iterate = true, .iter_f16 = true, .iter_set = 0, .iter_comps = 4,
                                  .tex = {0x07fe0000, 0x0c03f03f, 0x80100000, 0x00002000}};
       uint32_t o[SGX544_PRIMARY_SAMPLED_WORDS_MAX];
       unsigned dw = 0;
@@ -1173,6 +1205,20 @@ test_sampled(void)
       check("combined DOUTU word 1", o[1], 0xe);
       check("combined DOUTI data", o[3], 0x2fc00901);
       check("combined T3 in place", o[7], 0x80002000);
+      {
+         /* round 47: a highp varying beside the sample, F32 back */
+         struct sgx544_sample hp = it;
+
+         hp.iter_f16 = false;
+         check("highp DOUTI data (no b29)", sgx544_douti_iter_sample_word_prec(0, 4, 1, false), 0x0fc00901);
+         check("highp primary words", sgx544_primary_sampled(0, &hp, 1, o, &dw), 12);
+         check("highp DOUTU word 1", o[1], 0xe);
+         check("highp DOUTI data in place", o[3], 0x0fc00901);
+         check("highp T3 in place", o[7], 0x80002000);
+         check("highp DOUTI MOVS", o[9], 0x07040cf2);
+         check("highp DOUTT MOVS", o[10], 0x07041034);
+         check("highp data words", dw, 8);
+      }
       {
          struct sgx544_sample two[2] = {f, f};
 

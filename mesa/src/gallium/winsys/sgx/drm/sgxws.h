@@ -125,7 +125,7 @@ sgxws_zls_pixels(uint32_t w, uint32_t h, bool ht)
  * F32 components into the next comps pa registers */
 #define SGXWS_544_ITERS_MAX 8u
 /* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_DOUTIS_MAX) */
-#define SGXWS_544_PIXEL_ITERS_MAX 2u
+#define SGXWS_544_PIXEL_ITERS_MAX 4u
 /* the textures a pixel task samples, one DOUTI and DOUTT each (SGX544_PDS_SAMPLES_MAX) */
 #define SGXWS_544_SAMPLES_MAX 2u
 struct sgxws_sample544 {
@@ -133,11 +133,12 @@ struct sgxws_sample544 {
    uint8_t unit; /* the texture unit: its words are tex[k] of the draw */
    bool proj;    /* a projective read */
    bool cube;    /* a cube map: a vec3 coordinate */
-   uint8_t regs; /* the pa registers its texel takes: 1 packed U8, 2 F16 pairs */
+   uint8_t regs; /* the pa registers its texel takes: 1 packed U8, 2 F16 pairs, 4 F32 */
 };
 struct sgxws_iter544 {
    uint8_t set;
    uint8_t comps;
+   bool f16; /* iterated as F16: two components a register */
 };
 
 /* A shader as the hardware runs it: USSE code plus what the PDS programs

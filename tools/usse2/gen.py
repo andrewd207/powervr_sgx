@@ -446,6 +446,28 @@ def lvert(name, decl, body):
     return f"@vert {name}\n{decl}void main() {{ {body} }}\n"
 
 
+def indexed():
+    """Indexed addressing as the compiler uses it: a running index loaded with
+    ima16 into idx1, read as idx1[<reg>+<offset>] by the scalar and vector
+    float forms, and temporary arrays spilled to the scratch (ld.l.d/st.l.d).
+    The lab/idx probes ask what the indexed operand's fields say on hardware."""
+    out = []
+    # indexed uniform array reads: one source, the same idiom
+    out.append(frag("idx_ua", "gl_FragColor = a * ua[int(b.x)];"))
+    init4 = "m[0] = a; m[1] = b; m[2] = a * 2.0; m[3] = b * 3.0; "
+    initx = "m[0] = a.x; m[1] = b.x; m[2] = a.y; m[3] = b.y; "
+    # vec4 and float temporary arrays read at a running index
+    out.append(frag("idx_tmp_v4", "vec4 m[4]; " + init4 +
+                    "gl_FragColor = m[int(a.x)];"))
+    out.append(frag("idx_tmp_f4", "float m[4]; " + initx +
+                    "gl_FragColor = vec4(m[int(a.x)]);"))
+    # a dynamic write at a running index, then a read at another
+    out.append(frag("idx_twr", "vec4 m[4]; m[0] = a; m[1] = b; m[2] = a; m[3] = b; "
+                    "m[int(a.x)] = a + b; gl_FragColor = m[0] + m[int(b.y)];"))
+    out.append(vert("idx_v_ua", "gl_Position = p * ka[int(q.x)];"))
+    return out
+
+
 def varyings():
     """The iteration list (docs, "Varyings: the iteration list"). One
     property per shader: the number, the size, the precision, the order, the
@@ -569,7 +591,7 @@ def selects():
 def main():
     import sys
     fams = (moves, consts, alu, fmad, fma_width, integer, flow, memory, texture, vmovs, ext,
-            varyings, kmscube, selects)
+            indexed, varyings, kmscube, selects)
     if sys.argv[1:] == ["--rewrite-bases"]:
         fams = (rewrite_bases,)
     elif sys.argv[1:] == ["--consts"]:

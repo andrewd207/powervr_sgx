@@ -363,7 +363,9 @@ The `if` family is if-converted: the select word after the testmask is a class 0
 in `fif`, `fifelse` and `fnest2` (`dfd41b85 28c40010`, `8fb48780 28c40010`,
 `90144382 28c40111`) and a class 0x07 move in `fsel` and `fbranch_vice`
 (`0ff40f40 38800d00`). Class 0x05 is the move class the bitwise section calls unknown on
-USSE2, so the select's own fields are not read here. Flipping the condition changes only
+USSE2, so the select's own fields are not read here. A `?:` in the vertex stage is
+read in the float section ("0x07: the `?:` select"): a testmask, copies of the arms
+and two 0x07 selects, with no predicate. Flipping the condition changes only
 the testmask's condition bits: `fif` (gt) and `fif_not` (le) differ in the testmask only,
 with the same select word `dfd41b85 28c40010` in both; the same holds for `fifelse`
 against `fifelse_swap` and for `fnest2` against `fnest2_flip`. The loop-count sweep
@@ -849,7 +851,9 @@ The `if` family is if-converted: the select word after the testmask is a class 0
 in `fif`, `fifelse` and `fnest2` (`dfd41b85 28c40010`, `8fb48780 28c40010`,
 `90144382 28c40111`) and a class 0x07 move in `fsel` and `fbranch_vice`
 (`0ff40f40 38800d00`). Class 0x05 is the move class the bitwise section calls unknown on
-USSE2, so the select's own fields are not read here. Flipping the condition changes only
+USSE2, so the select's own fields are not read here. A `?:` in the vertex stage is
+read in the float section ("0x07: the `?:` select"): a testmask, copies of the arms
+and two 0x07 selects, with no predicate. Flipping the condition changes only
 the testmask's condition bits: `fif` (gt) and `fif_not` (le) differ in the testmask only,
 with the same select word `dfd41b85 28c40010` in both; the same holds for `fifelse`
 against `fifelse_swap` and for `fnest2` against `fnest2_flip`. The loop-count sweep

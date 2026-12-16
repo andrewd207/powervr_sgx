@@ -711,6 +711,7 @@ sgx_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *prsc)
                          (int64_t)align(MAX2(sgx_tex_size(&res->base), 1), 4096));
       free(res->spare);
       sgxws_bo_free(screen->dev, &res->cube0);
+      sgxws_bo_free(screen->dev, &res->shadow544);
       simple_mtx_unlock(&screen->lock);
    }
    if (sgxws_bo_valid(&res->zls)) {
@@ -1339,6 +1340,7 @@ tex_write(struct sgx_context *ctx, struct sgx_resource *res, unsigned level,
       }
    }
    sgx_tex_encode_box(res, level, layer, x0, y0, x1, y1);
+   res->write_gen544++;
    for (unsigned i = 0; i < res->n_spares; i++)
       spare_dirty_add(&res->spare[i], level, layer, x0, y0, x1, y1);
    if (!level)

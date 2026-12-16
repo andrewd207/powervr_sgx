@@ -111,6 +111,10 @@ static const char fs_uni_src[] =
 static const char fs_src[] =
    "precision mediump float;\n"
    "void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+/* "blend=": the stock blend scenes' colour, over the clear (0, 0, 0.5, 1) */
+static const char fs_blend_src[] =
+   "precision highp float;\n"
+   "void main() { gl_FragColor = vec4(1.0, 0.25, 0.0, 0.5); }\n";
 /* "colour": a per-vertex colour, one highp vec4 varying */
 static const char vs_col_src[] =
    "attribute vec4 a_pos;\n"
@@ -1533,6 +1537,176 @@ rtsample_main(int argc, char **argv)
    return bad ? 1 : 0;
 }
 
+/* "blend=": the GL blend factors and equations sgx_tri544 can name */
+struct blend_name {
+   const char *name;
+   GLenum value;
+};
+static const struct blend_name blend_factor_names[] = {
+   {"ZERO", GL_ZERO},
+   {"ONE", GL_ONE},
+   {"SRC_COLOR", GL_SRC_COLOR},
+   {"ONE_MINUS_SRC_COLOR", GL_ONE_MINUS_SRC_COLOR},
+   {"SRC_ALPHA", GL_SRC_ALPHA},
+   {"ONE_MINUS_SRC_ALPHA", GL_ONE_MINUS_SRC_ALPHA},
+   {"DST_COLOR", GL_DST_COLOR},
+   {"ONE_MINUS_DST_COLOR", GL_ONE_MINUS_DST_COLOR},
+   {"DST_ALPHA", GL_DST_ALPHA},
+   {"ONE_MINUS_DST_ALPHA", GL_ONE_MINUS_DST_ALPHA},
+   {"SRC_ALPHA_SATURATE", GL_SRC_ALPHA_SATURATE},
+   {"CONSTANT_COLOR", GL_CONSTANT_COLOR},
+   {"ONE_MINUS_CONSTANT_COLOR", GL_ONE_MINUS_CONSTANT_COLOR},
+   {"CONSTANT_ALPHA", GL_CONSTANT_ALPHA},
+   {"ONE_MINUS_CONSTANT_ALPHA", GL_ONE_MINUS_CONSTANT_ALPHA},
+};
+static const struct blend_name blend_equation_names[] = {
+   {"ADD", GL_FUNC_ADD},
+   {"SUBTRACT", GL_FUNC_SUBTRACT},
+   {"REVERSE_SUBTRACT", GL_FUNC_REVERSE_SUBTRACT},
+};
+
+static int
+blend_lookup(const struct blend_name *t, unsigned n, const char *s, GLenum *out)
+{
+   for (unsigned k = 0; k < n; k++)
+      if (!strcmp(t[k].name, s)) {
+         *out = t[k].value;
+         return 1;
+      }
+   return 0;
+}
+
+static const char *
+blend_name_of(const struct blend_name *t, unsigned n, GLenum v)
+{
+   for (unsigned k = 0; k < n; k++)
+      if (t[k].value == v)
+         return t[k].name;
+   return "?";
+}
+
+/* float to the 8-bit unorm the hardware packs (round to nearest) */
+#define BLEND_BYTE_MAX 255u
+#define BLEND_UNORM_MAX 255.0f
+#define BLEND_UNORM_HALF 0.5f
+#define BLEND_PRODUCT_ROUND 127u
+
+static unsigned
+blend_byte(float v)
+{
+   return v <= 0.0f ? 0
+          : v >= 1.0f ? BLEND_BYTE_MAX
+                      : (unsigned)(v * BLEND_UNORM_MAX + BLEND_UNORM_HALF);
+}
+
+/* one channel of a GL blend factor, as a byte 0-255 */
+static unsigned
+blend_factor_value(GLenum f, const unsigned s[4], const unsigned d[4],
+                   const unsigned k[4], unsigned c, int alpha)
+{
+   switch (f) {
+   case GL_ZERO:
+      return 0;
+   case GL_ONE:
+      return BLEND_BYTE_MAX;
+   case GL_SRC_COLOR:
+      return alpha ? s[3] : s[c];
+   case GL_ONE_MINUS_SRC_COLOR:
+      return BLEND_BYTE_MAX - (alpha ? s[3] : s[c]);
+   case GL_SRC_ALPHA:
+      return s[3];
+   case GL_ONE_MINUS_SRC_ALPHA:
+      return BLEND_BYTE_MAX - s[3];
+   case GL_DST_COLOR:
+      return alpha ? d[3] : d[c];
+   case GL_ONE_MINUS_DST_COLOR:
+      return BLEND_BYTE_MAX - (alpha ? d[3] : d[c]);
+   case GL_DST_ALPHA:
+      return d[3];
+   case GL_ONE_MINUS_DST_ALPHA:
+      return BLEND_BYTE_MAX - d[3];
+   case GL_SRC_ALPHA_SATURATE:
+      return alpha ? BLEND_BYTE_MAX : (s[3] < BLEND_BYTE_MAX - d[3] ? s[3] : BLEND_BYTE_MAX - d[3]);
+   case GL_CONSTANT_COLOR:
+      return alpha ? k[3] : k[c];
+   case GL_ONE_MINUS_CONSTANT_COLOR:
+      return BLEND_BYTE_MAX - (alpha ? k[3] : k[c]);
+   case GL_CONSTANT_ALPHA:
+      return k[3];
+   case GL_ONE_MINUS_CONSTANT_ALPHA:
+      return BLEND_BYTE_MAX - k[3];
+   default:
+      return 0;
+   }
+}
+
+/* the hardware's sop2 arithmetic: each product rounded to nearest, then
+ * the equation with per-byte clamping */
+static unsigned
+blend_product(unsigned a, unsigned b)
+{
+   return (a * b + BLEND_PRODUCT_ROUND) / BLEND_BYTE_MAX;
+}
+
+static unsigned
+blend_channel(GLenum eq, const unsigned s[4], const unsigned d[4],
+              const unsigned k[4], GLenum sf, GLenum df, unsigned c, int alpha)
+{
+   unsigned ps = blend_product(s[c], blend_factor_value(sf, s, d, k, c, alpha));
+   unsigned pd = blend_product(d[c], blend_factor_value(df, s, d, k, c, alpha));
+
+   if (eq == GL_FUNC_SUBTRACT)
+      return ps > pd ? ps - pd : 0;
+   if (eq == GL_FUNC_REVERSE_SUBTRACT)
+      return pd > ps ? pd - ps : 0;
+   return ps + pd > BLEND_BYTE_MAX ? BLEND_BYTE_MAX : ps + pd;
+}
+
+/* Check every pixel of a blended triangle against the reference: the clear
+ * outside the triangle, the blend inside. Prints the expected pixel. */
+static int
+blend_check(const unsigned char *px, unsigned size, unsigned height, unsigned lo,
+            unsigned hi, GLenum src, GLenum dst, GLenum eq, const float bcol[4])
+{
+   static const unsigned clear[4] = {0, 0, 128, 255}; /* clear (0, 0, 0.5, 1) */
+   static const unsigned src_col[4] = {255, 64, 0, 128}; /* (1, 0.25, 0, 0.5) */
+   unsigned k[4], expected[4];
+   unsigned bad = 0, shown = 0, inside = 0;
+
+   for (unsigned c = 0; c < 4; c++)
+      k[c] = blend_byte(bcol[c]);
+   for (unsigned c = 0; c < 4; c++)
+      expected[c] = blend_channel(eq, src_col, clear, k, src, dst, c, c == 3);
+   for (unsigned y = 0; y < height; y++) {
+      for (unsigned x = 0; x < size; x++) {
+         const unsigned char *p = px + 4 * (y * size + x);
+         int in = x >= lo && x <= hi && y >= lo && y <= hi && x + y <= lo + hi;
+         const unsigned *ref = in ? expected : clear;
+
+         inside += in;
+         if (p[0] == ref[0] && p[1] == ref[1] && p[2] == ref[2] && p[3] == ref[3])
+            continue;
+         if (shown++ < 8)
+            printf("  (%u,%u) %02x%02x%02x%02x, expected %02x%02x%02x%02x\n", x, y, p[0],
+                   p[1], p[2], p[3], ref[0], ref[1], ref[2], ref[3]);
+         bad++;
+      }
+   }
+   printf("sgx_tri544 (%ux%u, blend %s/%s %s, bcol %g,%g,%g,%g): expected pixel "
+          "0x%02x%02x%02x%02x (%u,%u,%u,%u) inside %u px, clear 0x%02x%02x%02x%02x; "
+          "%u of %u pixels wrong; glGetError %#x\n",
+          size, height, blend_name_of(blend_factor_names,
+                                      sizeof(blend_factor_names) / sizeof(blend_factor_names[0]), src),
+          blend_name_of(blend_factor_names,
+                        sizeof(blend_factor_names) / sizeof(blend_factor_names[0]), dst),
+          blend_name_of(blend_equation_names,
+                        sizeof(blend_equation_names) / sizeof(blend_equation_names[0]), eq),
+          bcol[0], bcol[1], bcol[2], bcol[3], expected[0], expected[1], expected[2],
+          expected[3], expected[0], expected[1], expected[2], expected[3], inside, clear[0],
+          clear[1], clear[2], clear[3], bad, size * height, glGetError());
+   return bad ? 1 : 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1552,6 +1726,11 @@ main(int argc, char **argv)
    int dmask = 1;
    float cdepth = 1.0f;
    unsigned dlegs = 0;
+   /* "blend=SRC,DST[,EQ]" and "bcol=r,g,b,a": a known colour over the clear */
+   const char *blend_arg = NULL;
+   float bcol[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+   GLenum blend_src = GL_ONE, blend_dst = GL_ZERO, blend_eq = GL_FUNC_ADD;
+   int blend_on = 0;
    /* "colour", "mediump", "vec2", "two", "two4": per-vertex values through n_vary
     * varyings, combined as mode says */
    const GLfloat(*vary)[3][4] = NULL;
@@ -1674,11 +1853,46 @@ main(int argc, char **argv)
          w = strtof(argv[i] + 2, NULL);
       else if (!strncmp(argv[i], "far=", 4))
          far_arg = strtoul(argv[i] + 4, NULL, 10);
-      else if (!strncmp(argv[i], "size=", 5)) {
+      else if (!strncmp(argv[i], "blend=", 6))
+         blend_arg = argv[i] + 6;
+      else if (!strncmp(argv[i], "bcol=", 5)) {
+         if (sscanf(argv[i] + 5, "%f,%f,%f,%f", &bcol[0], &bcol[1], &bcol[2], &bcol[3]) != 4) {
+            fprintf(stderr, "sgx_tri544: bcol=r,g,b,a\n");
+            return 2;
+         }
+      } else if (!strncmp(argv[i], "size=", 5)) {
          size = strtoul(argv[i] + 5, &end, 10);
          height = *end == 'x' ? strtoul(end + 1, NULL, 10) : 0;
       } else
          size = 0;
+   }
+   if (blend_arg) {
+      char buf[160];
+      char *p[4];
+
+      if (strlen(blend_arg) >= sizeof(buf)) {
+         fprintf(stderr, "sgx_tri544: blend= argument too long\n");
+         return 2;
+      }
+      strcpy(buf, blend_arg);
+      p[0] = strtok(buf, ",");
+      p[1] = p[0] ? strtok(NULL, ",") : NULL;
+      p[2] = p[1] ? strtok(NULL, ",") : NULL;
+      p[3] = p[2] ? strtok(NULL, ",") : NULL;
+      if (!p[0] || !p[1] || p[3] ||
+          !blend_lookup(blend_factor_names,
+                        sizeof(blend_factor_names) / sizeof(blend_factor_names[0]), p[0],
+                        &blend_src) ||
+          !blend_lookup(blend_factor_names,
+                        sizeof(blend_factor_names) / sizeof(blend_factor_names[0]), p[1],
+                        &blend_dst) ||
+          (p[2] && !blend_lookup(blend_equation_names,
+                                 sizeof(blend_equation_names) / sizeof(blend_equation_names[0]),
+                                 p[2], &blend_eq))) {
+         fprintf(stderr, "sgx_tri544: blend=SRC,DST[,ADD|SUBTRACT|REVERSE_SUBTRACT]\n");
+         return 2;
+      }
+      blend_on = 1;
    }
    /* (a literal w of 1.0 in the program can't be scaled) */
    if (w1)
@@ -1696,7 +1910,12 @@ main(int argc, char **argv)
       fprintf(stderr, "usage: sgx_tri544 [size=N|WxH] [full|full=K|slope=K] [frames=N] [arrays] [strip] [fan] [far=N] "
                       "[z=<f>] [w=<f>] [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|three2|lit] "
                       "[draw4|draw8] [cull=back|front|none [cw]]\n"
-                      "  [depth=less|lequal [dmask=0] [cdepth=<f>]]\n");
+                      "  [depth=less|lequal [dmask=0] [cdepth=<f>]]\n"
+                      "  [blend=SRC,DST[,ADD|SUBTRACT|REVERSE_SUBTRACT] [bcol=r,g,b,a]]\n");
+      return 2;
+   }
+   if (blend_on && (full || draw8 || draw4 || dfunc || vary || slope || quad)) {
+      fprintf(stderr, "sgx_tri544: blend= draws the default triangle only\n");
       return 2;
    }
    /* the viewport: a square of a power of two from (0,0), over the target, so that the
@@ -1850,6 +2069,7 @@ main(int argc, char **argv)
                                            : vs_src));
    glAttachShader(prog, shader(GL_FRAGMENT_SHADER, fs_vary ? fs_vary
                                                    : uniform   ? fs_uni_src
+                                                   : blend_on  ? fs_blend_src
                                                                : fs_src));
    glBindAttribLocation(prog, 0, "a_pos");
    glBindAttribLocation(prog, 1, "a_v0");
@@ -1873,7 +2093,15 @@ main(int argc, char **argv)
    }
 
    glViewport(0, 0, vp, vp);
-   glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+   if (blend_on) {
+      glClearColor(0.0f, 0.0f, 0.5f, 1.0f);
+      glEnable(GL_BLEND);
+      glBlendColor(bcol[0], bcol[1], bcol[2], bcol[3]);
+      glBlendFunc(blend_src, blend_dst);
+      glBlendEquation(blend_eq);
+   } else {
+      glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+   }
    glClearDepthf(cdepth);
    glClear(GL_COLOR_BUFFER_BIT | (dfunc ? GL_DEPTH_BUFFER_BIT : 0));
    glEnableVertexAttribArray(0);
@@ -1999,6 +2227,8 @@ main(int argc, char **argv)
       glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, indices);
    }
    glReadPixels(0, 0, size, height, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   if (blend_on)
+      return blend_check(px, size, height, lo, hi, blend_src, blend_dst, blend_eq, bcol);
    if (slope) {
       /* every pixel: red where its centre is above the edge y = x / 2 */
       unsigned bad = 0, n_red = 0;

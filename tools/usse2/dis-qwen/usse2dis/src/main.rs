@@ -6,6 +6,8 @@
 //!
 //! ```text
 //! usse2dis [--stats] [--by-mnemonic] [--defs FILE] [FILE...]
+//! usse2dis --scan-mesa XML [--asm FILE] [--disasm FILE] [--defs FILE]
+//!          [--scan-mesa-json]
 //! ```
 //!
 //! The input is lines of `IDX LOW HIGH`: LOW and HIGH in hex, IDX in decimal
@@ -15,11 +17,30 @@
 //! the runs of words nothing matched, plus the most common raw bit groups
 //! under each class; `--by-mnemonic` cuts those groups by decoded mnemonic
 //! instead, which is the list of decoding questions a corpus leaves open.
+//!
+//! `--scan-mesa XML` instead compares the two instruction tables, both ways.
+//! It parses the Mesa isaspec description (`sgx2.xml`) into its instruction
+//! forms and fields, generates sample words for every C form (fixed bits,
+//! each field at 0 and its maximum, and small enum values, capped per form)
+//! and decodes them with the Rust table: an unknown instruction, a mnemonic
+//! mismatch, an unknown variation (missing field or enum value), or an
+//! informational Rust-only field. With `--disasm PATH` the words are also run
+//! through the C disassembler (`sgx2-disasm -x -w`) in one batch and words C
+//! rejects are dropped. It then generates sample words for every Rust form
+//! (fixed bits, each field at 0 and its maximum, and its named bank and
+//! predicate values), runs them through the same C disassembler, and reports
+//! Rust-only instructions, mnemonic mismatches and Rust-only variations,
+//! each Rust-only finding carrying its Rust field's status. `--scan-mesa-json`
+//! prints the same report as JSON. `--asm` is accepted for the documented
+//! interface; the scan only runs the disassembler.
 
 mod bits;
 mod decode;
 mod defs;
 mod format;
+mod mesa;
+mod scan;
+mod xml;
 
 use std::env;
 use std::fs;
@@ -41,6 +62,12 @@ struct Args {
     by_mnemonic: bool,
     /// The input files; empty means standard input.
     files: Vec<PathBuf>,
+    /// The Mesa XML description to scan, when `--scan-mesa` was given.
+    scan_mesa: Option<PathBuf>,
+    /// Whether to print the scan report as JSON.
+    scan_mesa_json: bool,
+    /// The C disassembler the scan runs its words through.
+    disasm: Option<PathBuf>,
 }
 
 /// Parse the command line.
@@ -50,6 +77,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         want_stats: false,
         by_mnemonic: false,
         files: Vec::new(),
+        scan_mesa: None,
+        scan_mesa_json: false,
+        disasm: None,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -63,6 +93,28 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     .get(i)
                     .ok_or_else(|| "--defs needs a file".to_string())?;
                 args.defs = Some(PathBuf::from(path));
+            }
+            "--scan-mesa" => {
+                i += 1;
+                let path = argv
+                    .get(i)
+                    .ok_or_else(|| "--scan-mesa needs a file".to_string())?;
+                args.scan_mesa = Some(PathBuf::from(path));
+            }
+            "--scan-mesa-json" => args.scan_mesa_json = true,
+            "--disasm" => {
+                i += 1;
+                let path = argv
+                    .get(i)
+                    .ok_or_else(|| "--disasm needs a file".to_string())?;
+                args.disasm = Some(PathBuf::from(path));
+            }
+            "--asm" => {
+                i += 1;
+                // Accepted for the documented interface; the scan only runs
+                // the disassembler.
+                argv.get(i)
+                    .ok_or_else(|| "--asm needs a file".to_string())?;
             }
             "--help" | "-h" => {
                 print_usage();
@@ -80,12 +132,24 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
 
 /// Print how to run the tool.
 fn print_usage() {
-    println!("usage: usse2dis [--stats] [--by-mnemonic] [--defs FILE] [FILE...]");
+    println!(
+        "usage: usse2dis [--stats] [--by-mnemonic] [--defs FILE] [FILE...]"
+    );
+    println!(
+        "       usse2dis --scan-mesa XML [--asm FILE] [--disasm FILE] [--defs FILE] [--scan-mesa-json]"
+    );
     println!();
     println!("  --stats       print a summary of classes, coverage and unknown runs,");
     println!("                and the most common raw bit groups under each class");
     println!("  --by-mnemonic cut those raw groups by decoded mnemonic; .word keeps its class");
     println!("  --defs FILE   read the instruction forms from FILE");
+    println!("  --scan-mesa XML");
+    println!("                compare the Mesa isaspec description XML against the Rust");
+    println!("                table, in both directions, and print the findings");
+    println!("  --asm FILE    accepted for the documented interface; unused");
+    println!("  --disasm FILE run sample words through the C disassembler (sgx2-disasm -x -w)");
+    println!("  --scan-mesa-json");
+    println!("                print the scan report as JSON");
     println!();
     println!("The input is lines of 'IDX LOW HIGH': words in hex, IDX in decimal (hex with 0x or a hex letter); other lines are skipped.");
     println!("With no FILE the words come from standard input.");
@@ -195,6 +259,25 @@ fn read_input(files: &[PathBuf]) -> Result<String, String> {
 fn run(args: Args) -> Result<(), String> {
     let defs_path = find_defs(args.defs.as_deref())?;
     let table = Table::load(&defs_path)?;
+    if let Some(xml_path) = &args.scan_mesa {
+        if !args.files.is_empty() {
+            return Err("FILE arguments are not used with --scan-mesa".to_string());
+        }
+        let isa = mesa::MesaIsa::load(xml_path)?;
+        let report = scan::scan_all(&isa, &table, args.disasm.as_deref())?;
+        let out = io::stdout();
+        if args.scan_mesa_json {
+            write!(out.lock(), "{}", scan::report_json(&report))
+                .map_err(|e| format!("cannot write: {e}"))?;
+        } else {
+            write!(out.lock(), "{}", scan::report_text(&report))
+                .map_err(|e| format!("cannot write: {e}"))?;
+        }
+        return Ok(());
+    }
+    if args.scan_mesa_json {
+        return Err("--scan-mesa-json needs --scan-mesa XML".to_string());
+    }
     let text = read_input(&args.files)?;
     let entries = read_entries(&text);
     let lines = disassemble(&table, &entries);

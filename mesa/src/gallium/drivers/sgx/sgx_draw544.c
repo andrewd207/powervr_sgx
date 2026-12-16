@@ -79,12 +79,22 @@ index_at(const struct pipe_draw_info *info, const void *idx, unsigned i)
  * neither), an X format needs its alpha forced (which the shadow does), and a view of a higher
  * level has no linear walk. */
 static bool
-rt_sampled_in_place(const struct pipe_sampler_view *view, const struct sgx544_tex_fmt *f)
+rt_sampled_in_place(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
+                    const struct sgx544_tex_fmt *f)
 {
    const struct pipe_resource *p = view->texture;
    const struct sgx_resource *res = sgx_resource(view->texture);
 
    /* SGX_RT_NO_INPLACE: the twiddled copy instead, to compare the two (a probe) */
+   /* Only what the hardware has been shown to read: NEAREST taps with CLAMP wrap (rtsample, the
+    * dependent reads). A linear tap or a repeat or mirror wrap of linear rows is unchecked, and a
+    * tap past the rows reset the GPU in the FBO tests; those go through the twiddled copy.
+    * SGX_RT_INPLACE_ANY=1 lifts it, to confirm one (a probe). */
+   if (!debug_get_bool_option("SGX_RT_INPLACE_ANY", false) &&
+       (ss->min_img_filter != PIPE_TEX_FILTER_NEAREST || ss->mag_img_filter != PIPE_TEX_FILTER_NEAREST ||
+        (ss->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE && ss->wrap_s != PIPE_TEX_WRAP_CLAMP) ||
+        (ss->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE && ss->wrap_t != PIPE_TEX_WRAP_CLAMP)))
+      return false;
    if (debug_get_bool_option("SGX_RT_NO_INPLACE", false))
       return false;
    return p->target == PIPE_TEXTURE_2D && p->array_size == 1 && p->nr_samples <= 1 &&
@@ -126,7 +136,7 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
       why = "a cube view that starts above level 0 has no texture word";
    } else {
       res = sgx_resource(view->texture);
-      if (rt_sampled_in_place(view, &f)) {
+      if (rt_sampled_in_place(view, ss, &f)) {
          unsigned w = view->texture->width0, h = view->texture->height0;
          unsigned pitch = sgx_tex_row_pitch(view->texture, w, h);
          /* SGX_RT_SAMPLE_LAYOUT names a layout to try instead (0, 3, 6: sgx_tri544 rtsample's
@@ -162,8 +172,20 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
          va = sgx_tex544_cube0(res, &why);
       } else if (sgx_tex544_layout(view->texture))
          va = res->texture ? res->bo.va : 0;
-      else
+      else {
+         /* a texture the GPU rendered into and the sampler does not read in place: the CPU copy
+          * catches up first (as for a map), and the twiddled copy is made from it */
+         if (res->rendered) {
+            sgx_flush_resource_writes(ctx, res);
+            if (sgxws_bo_wait(&res->bo, 2000))
+               fprintf(stderr, "sgx: a render into a sampled texture did not finish\n");
+            u_foreach_bit (l, res->rendered)
+               sgx_tex_decode_level(res, l);
+            res->rendered = 0;
+            res->write_gen544++;
+         }
          va = sgx_tex544_shadow(res, &why);
+      }
       if (!va && !why)
          why = "it has no device copy";
       else if (va && !sgx544_tex_words(view, ss,

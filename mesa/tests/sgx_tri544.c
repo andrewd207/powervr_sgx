@@ -179,6 +179,48 @@ static const char fs_med_src[] =
    "varying vec4 v0;\n"
    "void main() { gl_FragColor = v0; }\n";
 
+/* "window=K": a vertex program of K vec4 temporaries, all live at once (defined
+ * in order, summed in reverse), so its vertex task window is about 8 attribute
+ * dwords + 4K temporaries. t_i = a_v0 * f_i + c_i, f_i alternating
+ * WINDOW_F_LOW/WINDOW_F_HIGH and c_i i * WINDOW_C_STEP;
+ * v0 = (sum t_i - sum c_i) / sum f_i, which is a_v0 again, so a
+ * register the window loses shows as a wrong colour. */
+#define WINDOW_VEC4S_MIN  2u
+#define WINDOW_VEC4S_MAX  16u
+#define WINDOW_SRC_BYTES  8192u
+#define WINDOW_F_LOW      0.5f
+#define WINDOW_F_HIGH     1.5f
+#define WINDOW_C_STEP     0.0625f
+
+static const char *
+vs_window_src(unsigned k)
+{
+   static char src[WINDOW_SRC_BYTES];
+   size_t n = 0;
+   float c_sum = 0.0f, f_sum = 0.0f;
+
+   n += snprintf(src + n, sizeof(src) - n,
+                 "attribute vec4 a_pos;\nattribute vec4 a_v0;\nvarying vec4 v0;\n"
+                 "void main() {\n  gl_Position = a_pos;\n");
+   for (unsigned i = 0; i < k; i++) {
+      float f = (i & 1) ? WINDOW_F_HIGH : WINDOW_F_LOW, c = i * WINDOW_C_STEP;
+
+      c_sum += c;
+      f_sum += f;
+      n += snprintf(src + n, sizeof(src) - n,
+                    "  vec4 t%u = a_v0 * %.4f + vec4(%.4f, %.4f, %.4f, %.4f);\n", i, f, c,
+                    c + WINDOW_C_STEP, c + 2 * WINDOW_C_STEP, c + 3 * WINDOW_C_STEP);
+   }
+   n += snprintf(src + n, sizeof(src) - n, "  vec4 s = t%u;\n", k - 1);
+   for (unsigned i = k - 1; i-- > 0;)
+      n += snprintf(src + n, sizeof(src) - n, "  s += t%u;\n", i);
+   snprintf(src + n, sizeof(src) - n,
+            "  v0 = (s - vec4(%.4f, %.4f, %.4f, %.4f)) * %.8f;\n}\n", c_sum,
+            c_sum + k * WINDOW_C_STEP, c_sum + 2 * k * WINDOW_C_STEP,
+            c_sum + 3 * k * WINDOW_C_STEP, 1.0 / f_sum);
+   return src;
+}
+
 /* How a mode makes the colour of its interpolated sets. */
 enum vary_mode {
    VARY_NONE,
@@ -1202,6 +1244,142 @@ tex_main(int argc, char **argv)
    return bad ? 1 : 0;
 }
 
+/*
+ * "rtsample layout=0|3|6" [size=WxH]: does the sampler read a render target's own linear memory?
+ * A texture of an NPOT size (60 x 60 by default: rendered linear, rows 64 texels apart) is drawn
+ * into as a colour ramp (red the column, green the row), read back, then sampled nearest at its
+ * texel centres into the pbuffer and read back again; the two are compared. The driver (run with
+ * SGX_RT_SAMPLE_LAYOUT set, as this sets it) builds the sampled texture's words over the render's
+ * memory with T1 layout 3 (linear rows, the pitch derived from the width rounded to 8 texels) or 6
+ * (strided, the pitch in T0 as pitch - 1: low 3 bits in b9-11, the rest in b17-26), the SGX545's
+ * words, unconfirmed on the SGX544; layout 0 (twiddled) is the control, which reads a linear
+ * buffer as if it were twiddled and should NOT match. The words it used are in stderr.
+ */
+#define RT_SIZE_DEFAULT     60u
+#define RT_PX_MAX           64u
+#define RT_TOL              1u
+#define RT_ROWS_SHOWN       8
+#define RT_ENV_LAYOUT       "SGX_RT_SAMPLE_LAYOUT"
+#define RT_ENV_OVERWRITE    1
+
+static const char fs_rt_ramp_src[] =
+   "precision highp float;\n"
+   "varying vec2 v0;\n"
+   "void main() { gl_FragColor = vec4(v0, 0.5, 1.0); }\n";
+
+static int
+rtsample_main(int argc, char **argv)
+{
+   unsigned w = RT_SIZE_DEFAULT, h = RT_SIZE_DEFAULT, bad = 0, worst = 0;
+   int layout = -1;
+   static unsigned char first[RT_PX_MAX * RT_PX_MAX * 4], second[RT_PX_MAX * RT_PX_MAX * 4];
+   static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+                                  EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                                  EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+   static const EGLint sattr[] = {EGL_WIDTH, RT_PX_MAX, EGL_HEIGHT, RT_PX_MAX, EGL_NONE};
+   static const EGLint xattr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+   static const GLushort idx[6] = {0, 1, 2, 2, 1, 3};
+   const GLfloat quad_pos[4][4] = {{-1, -1, 0, 1}, {1, -1, 0, 1}, {-1, 1, 0, 1}, {1, 1, 0, 1}};
+   const GLfloat quad_uv[4][4] = {{0, 0, 0, 0}, {1, 0, 0, 0}, {0, 1, 0, 0}, {1, 1, 0, 0}};
+   EGLDisplay dpy;
+   EGLConfig cfg;
+   EGLint nc = 0;
+   GLuint tex, fbo, ramp, copy;
+
+   for (int i = 1; i < argc; i++) {
+      if (!strncmp(argv[i], "layout=", 7))
+         layout = (int)strtol(argv[i] + 7, NULL, 10);
+      else if (!strncmp(argv[i], "size=", 5))
+         sscanf(argv[i] + 5, "%ux%u", &w, &h);
+   }
+   if ((layout != 0 && layout != 3 && layout != 6) || !w || !h || w > RT_PX_MAX || h > RT_PX_MAX) {
+      fprintf(stderr, "usage: sgx_tri544 rtsample layout=0|3|6 [size=WxH (up to 64)]\n");
+      return 2;
+   }
+   char val[8];
+
+   snprintf(val, sizeof val, "%d", layout);
+   setenv(RT_ENV_LAYOUT, val, RT_ENV_OVERWRITE);
+   dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+   if (!eglInitialize(dpy, NULL, NULL) || !eglChooseConfig(dpy, cattr, &cfg, 1, &nc) || !nc) {
+      fprintf(stderr, "sgx_tri544: no EGL config\n");
+      return 2;
+   }
+   eglBindAPI(EGL_OPENGL_ES_API);
+   EGLSurface surf = eglCreatePbufferSurface(dpy, cfg, sattr);
+   EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xattr);
+
+   if (!surf || !ctx || !eglMakeCurrent(dpy, surf, surf, ctx)) {
+      fprintf(stderr, "sgx_tri544: no context\n");
+      return 2;
+   }
+   glGenTextures(1, &tex);
+   glBindTexture(GL_TEXTURE_2D, tex);
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   glGenFramebuffers(1, &fbo);
+   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+   if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      fprintf(stderr, "sgx_tri544: the %ux%u texture is not a complete framebuffer\n", w, h);
+      return 2;
+   }
+   ramp = glCreateProgram();
+   glAttachShader(ramp, shader(GL_VERTEX_SHADER, vs_tex_src));
+   glAttachShader(ramp, shader(GL_FRAGMENT_SHADER, fs_rt_ramp_src));
+   glBindAttribLocation(ramp, 0, "a_pos");
+   glBindAttribLocation(ramp, 1, "a_v0");
+   glLinkProgram(ramp);
+   copy = glCreateProgram();
+   glAttachShader(copy, shader(GL_VERTEX_SHADER, vs_tex_src));
+   glAttachShader(copy, shader(GL_FRAGMENT_SHADER, fs_tex_src));
+   glBindAttribLocation(copy, 0, "a_pos");
+   glBindAttribLocation(copy, 1, "a_v0");
+   glLinkProgram(copy);
+   glEnableVertexAttribArray(0);
+   glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, quad_pos);
+   glEnableVertexAttribArray(1);
+   glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 0, quad_uv);
+   /* pass 1: the ramp into the texture */
+   glViewport(0, 0, w, h);
+   glUseProgram(ramp);
+   glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
+   glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, first);
+   glFinish();
+   /* pass 2: the texture, nearest at its texel centres, into the pbuffer */
+   glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   glViewport(0, 0, w, h);
+   glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+   glClear(GL_COLOR_BUFFER_BIT);
+   glUseProgram(copy);
+   glUniform1i(glGetUniformLocation(copy, "s"), 0);
+   glBindTexture(GL_TEXTURE_2D, tex);
+   glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
+   glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, second);
+   for (unsigned y = 0; y < h; y++) {
+      for (unsigned x = 0; x < w; x++) {
+         const unsigned char *g = second + 4 * (y * w + x), *e = first + 4 * (y * w + x);
+         unsigned off = 0;
+
+         for (unsigned c = 0; c < 4; c++) {
+            unsigned d = g[c] > e[c] ? g[c] - e[c] : e[c] - g[c];
+
+            off = d > off ? d : off;
+         }
+         worst = off > worst ? off : worst;
+         if (off > RT_TOL && bad++ < RT_ROWS_SHOWN)
+            printf("  (%u,%u) got %02x%02x%02x%02x, expected %02x%02x%02x%02x\n", x, y, g[0], g[1], g[2],
+                   g[3], e[0], e[1], e[2], e[3]);
+      }
+   }
+   printf("sgx_tri544 (rtsample layout=%d, %ux%u): %u of %u pixels off by more than %u, the largest %u; "
+          "glGetError %#x\n", layout, w, h, bad, w * h, RT_TOL, worst, glGetError());
+   return bad ? 1 : 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1254,6 +1432,9 @@ main(int argc, char **argv)
    GLuint tex, fbo, prog;
 
    for (int i = 1; i < argc; i++)
+      if (!strcmp(argv[i], "rtsample"))
+         return rtsample_main(argc, argv);
+   for (int i = 1; i < argc; i++)
       if (!strcmp(argv[i], "tex=cube"))
          return cube_main(argc, argv);
       else if (!strncmp(argv[i], "tex=", 4))
@@ -1284,6 +1465,18 @@ main(int argc, char **argv)
       else if (!strcmp(argv[i], "three2"))
          vary = vary_two, n_vary = 2, mode = VARY_THREE2, vs_vary = vs_three2_src,
          fs_vary = fs_three2_src;
+      else if (!strncmp(argv[i], "window=", 7)) {
+         unsigned k = strtoul(argv[i] + 7, NULL, 0);
+
+         if (k < WINDOW_VEC4S_MIN || k > WINDOW_VEC4S_MAX) {
+            fprintf(stderr, "window=K: K %u..%u\n", WINDOW_VEC4S_MIN, WINDOW_VEC4S_MAX);
+            return 2;
+         }
+         vary = vary_colour, n_vary = 1, mode = VARY_COLOUR, vs_vary = vs_window_src(k),
+         fs_vary = fs_col_src;
+         if (getenv("SGX_TRI544_SHOW_VS"))
+            fputs(vs_vary, stderr);
+      }
       else if (!strcmp(argv[i], "clear"))
          clear_only = 1;
       else if (!strcmp(argv[i], "lit"))

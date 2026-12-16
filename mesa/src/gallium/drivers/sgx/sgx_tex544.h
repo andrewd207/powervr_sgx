@@ -163,18 +163,18 @@ void sgx544_tex_decode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned 
 #define SGX544_T1_LAYOUT_VAL_CUBE        2u /* a cube map: T2 is face 0's base (round 47) */
 #define SGX544_T1_SIZE_MAX               4096u /* 12 bits of size less one */
 
-/* PROBE, from the SGX545 and unconfirmed on the SGX544 (TEX.md sections 4 and 11): a render
- * target's own linear memory sampled directly. T1 layout 3 is linear rows, the pitch derived from
- * the width rounded up to 8 texels; layout 6 is strided, the pitch in T0 as (pitch - 1), its low 3
- * bits in b9-11 and the rest in b17-26. Layout 0 is the control (twiddled, which a linear buffer
- * is not). Taken from the environment (SGX_RT_SAMPLE_LAYOUT) by the draw, for sgx_tri544 rtsample. */
-#define SGX544_PROBE_T1_LAYOUT_VAL_LINEAR   3u
-#define SGX544_PROBE_T1_LAYOUT_VAL_STRIDED  6u
-#define SGX544_PROBE_T0_PITCH_LOW_MASK      GENMASK(11, 9)
-#define SGX544_PROBE_T0_PITCH_REST_MASK     GENMASK(26, 17)
-#define SGX544_PROBE_PITCH_LOW_BITS         3u
-#define SGX544_PROBE_PITCH_ROUND_TEXELS     8u
-#define SGX544_PROBE_LAYOUT_OFF             (-1)
+/* A render target's own linear memory, sampled where it lies (sgx_tri544 rtsample, 2026-12-16,
+ * CONFIRMED on the SGX544: layout 3 and layout 6 both read a rendered image exactly; the
+ * twiddled layout 0 does not). T1 layout 3 is linear rows, the pitch derived from the width
+ * rounded up to 8 texels (SGX544_LINEAR_PITCH_ROUND_TEXELS); layout 6 is strided, the pitch in
+ * T0 as (pitch - 1), its low 3 bits in b9-11 and the rest in b17-26. */
+#define SGX544_T1_LAYOUT_VAL_LINEAR   3u
+#define SGX544_T1_LAYOUT_VAL_STRIDED  6u
+#define SGX544_T0_PITCH_LOW_MASK      GENMASK(11, 9)
+#define SGX544_T0_PITCH_REST_MASK     GENMASK(26, 17)
+#define SGX544_T0_PITCH_LOW_BITS         3u
+#define SGX544_LINEAR_PITCH_ROUND_TEXELS     8u
+#define SGX544_LAYOUT_OVERRIDE_OFF             (-1)
 
 /* T3 */
 #define SGX544_T3_B13_SHIFT              13 /* set in every scene seen */
@@ -203,9 +203,8 @@ bool sgx544_tex_words_raw(const struct sgx544_tex_fmt *f, unsigned w, unsigned h
 bool sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
                       uint32_t base, uint32_t t[SGX544_TEX_WORDS]);
 
-/* the words of a level of a render target's linear memory, from sgx544_tex_words' (nearest
- * filtering, as the probe asks): layout, and for the strided one the pitch (in texels) */
-void sgx544_tex_probe_layout(uint32_t t[SGX544_TEX_WORDS], unsigned layout, unsigned pitch);
+/* the words of a level of a render target's linear memory, from sgx544_tex_words' (filtering as the sampler says, not yet checked on a linear layout): layout, and for the strided one the pitch (in texels) */
+void sgx544_tex_set_layout(uint32_t t[SGX544_TEX_WORDS], unsigned layout, unsigned pitch);
 
 struct sgx_context;
 /* the words of the texture and sampler bound to a unit of the context (sgx_draw544.c), or false

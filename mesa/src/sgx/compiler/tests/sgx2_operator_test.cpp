@@ -213,4 +213,23 @@ TEST_F(sgx2_operator_test, float_varying_is_a_set_of_two)
    ralloc_free(vb.shader);
 }
 
+/*
+ * A select (x < y ? x : y as bcsel, fcsel after the bool lowering) is
+ * arithmetic on USSE2: the condition made 1.0 / 0.0 by a testmask, then
+ * c * x + (1 - c) * y as a multiply and an fma. No select word is emitted.
+ */
+TEST_F(sgx2_operator_test, select_is_c_times_a_plus_one_minus_c_times_b)
+{
+   nir_def *x = nir_channel(&b, varying("x", VARYING_SLOT_VAR0), 0);
+   nir_def *y = nir_channel(&b, varying("y", VARYING_SLOT_VAR1), 1);
+   nir_def *m = nir_bcsel(&b, nir_flt(&b, x, y), x, y);
+   colour(nir_vec4(&b, m, m, m, m));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_EQ(t.find("sel "), std::string::npos) << t;
+   EXPECT_NE(t.find("testmask.fsub.lt"), std::string::npos) << t;
+   EXPECT_NE(t.find("testmask.fsub.ne"), std::string::npos) << t;
+   EXPECT_NE(t.find("fma "), std::string::npos) << t;
+}
+
 } /* namespace */

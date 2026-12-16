@@ -138,6 +138,17 @@ sgxws_bo_alloc(struct sgxws_dev *d, struct sgxws_bo *bo, enum sgxws_mem mem,
 {
    int e;
 
+   /* SGX_TEX_GENERAL_HEAP: sampled buffers go to the general heap (addresses from 0x3e000000), a
+    * probe of the dependent read's state address, whose top nibble may not be covered */
+   if ((mem == SGXWS_MEM_TEXTURE || mem == SGXWS_MEM_RENDER_TARGET) &&
+       debug_get_bool_option("SGX_TEX_GENERAL_HEAP", false)) {
+      e = sgxws_bo_alloc_heap(d, bo, SGX_HEAP_GENERAL,
+                              mem == SGXWS_MEM_TEXTURE ? 0x3 : SGXWS_ATTRIBS_COLOR, size, align);
+      if (!e && mem == SGXWS_MEM_RENDER_TARGET)
+         sgxws_bo_prepare_target(d, bo);
+      return e;
+   }
+
    /* Whatever the texture unit samples lives in the texture heap: render
     * targets are sampled too (FBO textures, the back buffer a blit reads).
     * Sampling from elsewhere hangs some cores (the sample cache erratum,

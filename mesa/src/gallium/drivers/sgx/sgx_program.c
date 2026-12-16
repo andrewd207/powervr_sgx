@@ -5579,6 +5579,11 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 
    if (t3 && !strcmp(t3, "t2hi"))
       t[3] = t[2] & 0xfff00000u;
+   /* the address as the state word may hold it: shifted right or left by n bits */
+   if (getenv("SGX_DEP_T2_SHR"))
+      t[2] >>= atoi(getenv("SGX_DEP_T2_SHR"));
+   if (getenv("SGX_DEP_T2_SHL"))
+      t[2] <<= atoi(getenv("SGX_DEP_T2_SHL"));
    if (!o || strlen(o) < SGX_SPEC_TEX_WORDS)
       return;
    memcpy(in, t, sizeof(in));

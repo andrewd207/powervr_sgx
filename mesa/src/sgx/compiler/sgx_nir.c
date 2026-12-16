@@ -1758,6 +1758,86 @@ keep_early_exit_loops_cf(struct exec_list *list)
    return progress;
 }
 
+/* A value computed from uniforms and constants alone is cheap to compute
+ * again; each select over an indexed array wants its own index test (a
+ * comparison of the uniform), and the tests held to the last read take a
+ * register pair each (a whole program of them past the window). */
+#define REMAT_DEPTH_MAX 4
+#define REMAT_USES_MIN 2
+
+static bool
+remat_cheap(nir_def *d, unsigned depth)
+{
+   nir_instr *i = nir_def_instr(d);
+
+   if (d->num_components != 1 || depth > REMAT_DEPTH_MAX)
+      return false;
+   if (i->type == nir_instr_type_load_const)
+      return true;
+   if (i->type == nir_instr_type_intrinsic)
+      return nir_instr_as_intrinsic(i)->intrinsic == nir_intrinsic_load_uniform &&
+             nir_src_is_const(nir_instr_as_intrinsic(i)->src[0]);
+   if (i->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *a = nir_instr_as_alu(i);
+   for (unsigned k = 0; k < nir_op_infos[a->op].num_inputs; k++)
+      if (!remat_cheap(a->src[k].src.ssa, depth + 1))
+         return false;
+   return true;
+}
+
+static nir_def *
+remat_clone(nir_builder *b, nir_def *d)
+{
+   nir_instr *c = nir_instr_clone(b->shader, nir_def_instr(d));
+   /* in first, so that its sources have their uses to rewrite; the copies of
+    * what it reads go before it */
+   nir_builder_instr_insert(b, c);
+   if (c->type == nir_instr_type_alu) {
+      nir_alu_instr *a = nir_instr_as_alu(c);
+      for (unsigned k = 0; k < nir_op_infos[a->op].num_inputs; k++) {
+         nir_builder sb = nir_builder_at(nir_before_instr(c));
+         nir_def *sd = a->src[k].src.ssa;
+         if (sd->num_components != 1 || !remat_cheap(sd, 0))
+            continue;
+         nir_def *src = remat_clone(&sb, sd);
+         nir_src_rewrite(&a->src[k].src, src);
+      }
+   }
+   return nir_instr_def(c);
+}
+
+static bool
+remat_uses_pass(nir_builder *b, nir_alu_instr *a, void *data)
+{
+   nir_def *d = &a->def;
+   unsigned n = 0;
+   bool progress = false;
+
+   /* a vector scaled by a constant: the vector is live anyway (a scaled copy
+    * of each of an array's elements lasted to the last read) */
+   bool scaled = d->num_components > 1 && a->op == nir_op_fmul &&
+                 nir_src_is_const(a->src[1].src) &&
+                 a->src[0].src.ssa->num_components == d->num_components;
+   if (!scaled && (d->num_components != 1 ||
+                   nir_op_infos[a->op].num_inputs == 0 || !remat_cheap(d, 0)))
+      return false;
+   nir_foreach_use_including_if (u, d)
+      n++;
+   if (n < REMAT_USES_MIN)
+      return false;
+   /* each ALU use gets a copy right before it (the original goes dead) */
+   nir_foreach_use_safe (u, d) {
+      nir_instr *user = nir_src_use_instr(u);
+
+      b->cursor = nir_before_instr(user);
+      nir_def *c = remat_clone(b, d);
+      nir_src_rewrite(u, c);
+      progress = true;
+   }
+   return progress;
+}
+
 static bool
 keep_early_exit_loops(nir_shader *s)
 {
@@ -3271,7 +3351,16 @@ usse2_fcsel_instr(nir_builder *b, nir_alu_instr *alu, void *data)
    if (alu->op != nir_op_fcsel || alu->def.bit_size != 32)
       return false;
    b->cursor = nir_before_instr(&alu->instr);
-   nir_def *c = nir_sne(b, nir_ssa_for_alu_src(b, alu, 0), nir_imm_float(b, USSE2_BOOL_FALSE_F));
+   /* one condition for every component (a scalar test broadcast over a
+    * vector select): the test and its complement are a scalar each, read
+    * with a broadcast swizzle, not a vector of copies (an arm of three took
+    * four registers for each) */
+   bool same = true;
+   for (unsigned k = 1; k < alu->def.num_components; k++)
+      same &= alu->src[0].swizzle[k] == alu->src[0].swizzle[0];
+   nir_def *c0 = same ? nir_channel(b, alu->src[0].src.ssa, alu->src[0].swizzle[0])
+                      : nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *c = nir_sne(b, c0, nir_imm_float(b, USSE2_BOOL_FALSE_F));
    nir_def *x = nir_ssa_for_alu_src(b, alu, 1);
    nir_def *y = nir_ssa_for_alu_src(b, alu, 2);
    nir_def *rest = nir_fmul(b, nir_fsub(b, nir_imm_float(b, USSE2_BOOL_TRUE_F), c), y);
@@ -3533,6 +3622,13 @@ sgx_lower(struct sgx_ctx *c)
       NIR_PASS(_, s, nir_shader_alu_pass, usse2_fcsel_instr,
                nir_metadata_control_flow, NULL);
 
+   if (c->opts->usse2) {
+      bool rm = false;
+      NIR_PASS(rm, s, nir_shader_alu_pass, remat_uses_pass,
+               nir_metadata_control_flow, NULL);
+      if (rm)
+         NIR_PASS(_, s, nir_opt_dce);
+   }
    NIR_PASS(_, s, nir_convert_from_ssa, true, false);
    /* 16-bit vectors stay vecN: the backend packs F16 halves itself */
    NIR_PASS(_, s, nir_lower_vec_to_regs, vec_to_regs_32, NULL);

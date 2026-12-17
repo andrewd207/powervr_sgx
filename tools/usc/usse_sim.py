@@ -123,7 +123,7 @@ class Sim:
         a = [x for x in re.split(r",\s*", args) if x] if args else []
         base = op.split(".")[0]
         if base == "br":
-            return pc + int(a[0], 0)
+            return pc + int(a[0].lstrip('#'), 0)
         rpt = int(fl.get("rpt", 1))
         for k in range(rpt):
             st = [0, 0, 0, 0]

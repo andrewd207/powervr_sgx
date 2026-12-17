@@ -2520,23 +2520,17 @@ s2_test_p0(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref a,
    i->src[2] = rb;
 }
 
-/* test.and.ne p0, m, m: p0 true when an integer condition is not zero
- * (the corpus's test.and.ne and the SGX545 compiler's native-integer if
- * test; the fields are usse1-fit on USSE2) */
+/* an integer condition (0 / ~0) tested into p0: 1.0 / 0.0 through the
+ * b2f32 mask, then test.fsub.ne against 0.0 (hardware-confirmed test
+ * form; test.and.ne is corpus only and not known to write p0 on USSE2) */
 static void
 s2_test_p0_int(struct s2_ctx *s, struct s2_ref m)
 {
-   struct s2_ref rm = s2_lane0_r(s, m);
-   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_TEST);
+   struct s2_ref f = s2_vref(s2_new_vreg(s, 1), 0);
 
-   i->in.alu = SGX2_ISA_TEST_ALU_AND;
-   i->in.tcond = SGX2_ISA_TEST_COND_NE;
-   i->in.pdst = 0;
-   i->in.skipinv = true;
-   i->in.h12_15 = S2_TEST_H12_15_VAL_LANE0;
-   i->in.chan = S2_TEST_CHAN_VAL_LANE0;
-   i->src[1] = rm;
-   i->src[2] = rm;
+   s2_bitwise(s, SGX2_ISA_OPC_AND, f, s2_int_src(s, m),
+              s2_limm_reg(s, S2_F32_ONE_BITS), false);
+   s2_test_p0(s, SGX2_ISA_TEST_COND_NE, f, s2_ref(S2_K, S2_F32_ZERO_BITS));
 }
 
 static void s2_emit_cf_list(struct s2_ctx *s, struct exec_list *list);
@@ -4148,6 +4142,17 @@ s2_allocate(struct s2_ctx *s)
                      "window holds at most %u registers, %u of them the pa "
                      "pair (sgx544-a31.md \"The pixel task's register window\")",
                top, S2_WINDOW_MAX_REGS, S2_WINDOW_PA_PAIR_REGS);
+   } else if (s->c->opts->native_integers) {
+      /* the pa registers sit at the window's top: temporaries plus the
+       * iterated inputs must fit its 28 registers, not just S2_MAX_TEMPS */
+      unsigned pa = MAX2(MAX2(s->c->n_pa_inputs, S2_WINDOW_PA_PAIR_REGS),
+                         s->dep_pa_next);
+
+      if (top + pa > S2_WINDOW_MAX_REGS)
+         sgx_fail(s->c, "USSE2: the program needs %u temporaries and %u pa "
+                        "registers; a pixel task's window holds at most %u "
+                        "registers (sgx544-a31.md \"The pixel task's register "
+                        "window\")", top, pa, S2_WINDOW_MAX_REGS);
    }
 }
 

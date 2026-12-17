@@ -2628,7 +2628,8 @@ TEST_F(sgx2_compile_test, int_b32csel)
       "or o0, r0, #0 [skipinv]\n"
    );
 }
-/* an if on an integer comparison: the condition tested with test.and.ne */
+/* an if on an integer comparison, if-converted to a select on the 0 / ~0
+ * mask (no branch, so no predicate test) */
 TEST_F(sgx2_compile_test, int_if_condition)
 {
    int_begin();
@@ -2653,6 +2654,48 @@ TEST_F(sgx2_compile_test, int_if_condition)
       "and.inv r2, pa0, r4 [skipinv]\n"
       "or r4, r0, r2 [skipinv]\n"
       "or o0, r4, #0 [skipinv]\n"
+   );
+}
+/* a loop whose break tests an integer comparison: the 0 / ~0 mask goes
+ * through b2f32 and test.fsub.ne writes p0 (test.and.ne is corpus only and
+ * not known to write a predicate on USSE2) */
+TEST_F(sgx2_compile_test, native_int_loop_break_tests_the_mask)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_int_type(), "acc");
+
+   nir_store_var(&b, acc, x, 1);
+   nir_push_loop(&b);
+   nir_def *a = nir_load_var(&b, acc);
+
+   nir_push_if(&b, nir_ige(&b, a, y));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_store_var(&b, acc, nir_iadd_imm(&b, a, 1), 1);
+   nir_pop_loop(&b, NULL);
+   int_store(nir_load_var(&b, acc));
+   expect_text(
+      "or r0, pa0, #0 [skipinv]\n"
+      "limm r2, #1 [skipinv]\n"
+      "xor r4, r0, pa4 [skipinv]\n"
+      "ima32 r6, r0, r2, -pa4 [skipinv]\n"
+      "and.inv r2, r6, r4 [skipinv]\n"
+      "and r6, r4, r0 [skipinv]\n"
+      "or r4, r2, r6 [skipinv]\n"
+      "limm r2, #31 [skipinv]\n"
+      "asr r6, r4, r2 [skipinv]\n"
+      "xor.inv r2, r6, #0 [skipinv]\n"
+      "limm r4, #1065353216 [skipinv]\n"
+      "and r6, r2, r4 [skipinv]\n"
+      "limm r2, #0 [skipinv]\n"
+      "test.fsub.ne p0, r6, r2 [skipinv h12_15=8]\n"
+      "(p0) br #5\n"
+      "limm r2, #1 [skipinv]\n"
+      "limm r4, #1 [skipinv]\n"
+      "ima32 r0, r0, r2, r4 [skipinv]\n"
+      "br #-17\n"
+      "or o0, r0, #0 [skipinv]\n"
    );
 }
 

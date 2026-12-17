@@ -215,7 +215,7 @@ fake_dev_init(struct fake_dev *fd, unsigned variant, bool nosubmit)
    fd->base.usse_base_index[0] = 0;
    fd->base.usse_base_index[1] = FAKE_VTX_BASE_INDEX;
    for (unsigned h = 0; h < 16; h++) {
-      uint32_t off = variant ? 0x40000u : 0x1000u;
+      uint32_t off = variant ? 0x400000u : 0x1000u;
 
       fd->base.heap_base[h] = bases[h];
       if (h == SGX_HEAP_PIXSHADER || h == SGX_HEAP_VTXSHADER)
@@ -240,6 +240,8 @@ struct draw_params {
    bool sample;
    uint32_t sample_tex[SGX544_TEX_WORDS_PER_SAMPLE];
    uint64_t tex_fprint;
+   bool spill;
+   uint32_t spill_sa, spill_dwords, spill_slot, spill_keys;
 };
 
 static void
@@ -322,6 +324,12 @@ run_draw(const struct draw_params *p, unsigned variant, bool nosubmit,
    vs.code = sgxws_upload_usse2(c, true, p->vs_code, 1, 4, &vs.code_fprint);
    fs.vertex = false;
    fs.temps = 4;
+   if (p->spill) {
+      fs.spill_sa544 = p->spill_sa;
+      fs.spill_dwords544 = p->spill_dwords;
+      fs.spill_slot_bytes544 = p->spill_slot;
+      fs.spill_keys544 = p->spill_keys;
+   }
    if (p->sample) {
       fs.n_sample544 = 1;
       fs.sample544[0] = (struct sgxws_sample544){.set = 0, .unit = 0, .regs = 1};
@@ -516,6 +524,44 @@ test_texture_content(void)
 }
 
 static void
+test_spill_hash(void)
+{
+   struct draw_params p = {0}, q;
+   struct run_result a, b;
+
+   params_default(&p);
+   p.spill = true;
+   p.spill_sa = 3;
+   p.spill_dwords = 4;
+   p.spill_slot = 8;
+   p.spill_keys = 1;
+   run_draw(&p, 0, false, &a);
+   run_draw(&p, 1, false, &b);
+   CHECK(a.hash == b.hash, "spill scratch address changed the hash");
+   q = p;
+   q.spill_slot = 16;
+   run_draw(&q, 0, false, &b);
+   CHECK(a.hash != b.hash, "spill slot size did not change the hash");
+   q = p;
+   q.spill_dwords = 8;
+   run_draw(&q, 0, false, &b);
+   CHECK(a.hash != b.hash, "spill dwords did not change the hash");
+   q = p;
+   q.spill_keys = 2;
+   run_draw(&q, 0, false, &b);
+   CHECK(a.hash != b.hash, "spill key count did not change the hash");
+   q = p;
+   q.spill_sa = 4;
+   run_draw(&q, 0, false, &b);
+   CHECK(a.hash != b.hash, "spill sa register did not change the hash");
+   q = p;
+   q.fs_code[0] ^= 1;
+   run_draw(&q, 0, false, &b);
+   CHECK(a.hash != b.hash, "spill program words did not change the hash");
+   printf("ok   spill form and slot size change the hash, scratch address skipped\n");
+}
+
+static void
 test_clear(void)
 {
    struct draw_params p = {0}, q;
@@ -569,6 +615,7 @@ main(void)
    test_state_changes();
    test_texture_and_data_changes();
    test_texture_content();
+   test_spill_hash();
    test_clear();
    test_nosubmit();
    if (failures)

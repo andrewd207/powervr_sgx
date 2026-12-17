@@ -11,23 +11,29 @@
  * grows the number of quads, and so the draws, vertices, indices and the
  * TA's binned objects and tile streams, one step at a time.
  *
- *   sgx_quad544 [quads] [draws|single] [size=WxH] [frames=F]
+ *   sgx_quad544 [quads] [draws|single|wide] [size=WxH] [frames=F]
  *
  * quads is the number of quads covering the target in a grid (default 64).
  * draws gives each quad its own glDrawElements (the per-frame draw count,
  * as glmark2's pulsar does); single puts all quads in one glDrawElements
- * (the same geometry and binned objects without the draw count). size is
+ * (the same geometry and binned objects without the draw count). wide is
+ * draws whose each draw also names vertex 0 in a degenerate triangle, so
+ * the driver copies every vertex from the first up to its quad's: the
+ * frame's vertex data grows as the square of the quads (about 64 MB at
+ * 1000), past what one render's rings hold, so the frame is split into
+ * renders that load the target. size is
  * the pbuffer target, 800x600 by default (glmark2's window). frames is how
  * many frames are rendered and waited for (default 1).
  *
  * Prints ms a frame, glGetError, the reset status, and the colour of three
  * pixels: the centre, the first quad's cell and the last quad's cell. A
- * frame is drawn in red on a blue clear. Past SGX544_TA_DRAWS_MAX draws a
- * frame's later draws are dropped by the winsys (sgx_frame544_rec.c), so
- * the last quad's pixel is reported separately and is not a failure.
+ * frame is drawn in red on a blue clear. Then the whole target is read back
+ * and every quad's cell centre checked: the number of quads not drawn, and
+ * the first and last of them; and the cells no quad covers (a part-filled
+ * last row) must stay the clear's blue.
  *
- * Exit 0 when every frame finished with no GL error or reset and the first
- * quad and the centre are red; 1 otherwise.
+ * Exit 0 when every frame finished with no GL error or reset, every quad's
+ * cell is red and every uncovered cell blue; 1 otherwise.
  *
  * Build (armhf, musl):
  *   zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -O2 \
@@ -58,9 +64,11 @@
 #define PROBE_TARGET_PX_MAX 2048u
 #define PROBE_FRAMES_DEFAULT 1u
 #define PROBE_FRAMES_MAX 16u
-#define PROBE_DRAWS_MAX_EXPECTED 128u /* SGX544_TA_DRAWS_MAX (sgx_frame544.h) */
 #define PROBE_VERTICES_PER_QUAD 4u
 #define PROBE_INDICES_PER_QUAD 6u
+/* wide: the quad's two triangles, then a degenerate one naming vertex 0 */
+#define PROBE_INDICES_PER_WIDE_QUAD 9u
+#define PROBE_WIDE_FIRST_VERTEX 0u
 #define PROBE_VERTEX_FLOATS 7u /* x, y, z, r, g, b, a */
 #define PROBE_INDEX_BYTES 2u
 #define PROBE_VERTEX_Z 0.0f
@@ -76,6 +84,12 @@
 #define PROBE_WANT_RED_R 255
 #define PROBE_WANT_RED_G 0
 #define PROBE_WANT_RED_B 0
+#define PROBE_WANT_BLUE_R 0
+#define PROBE_WANT_BLUE_G 0
+#define PROBE_WANT_BLUE_B 255
+#define PROBE_RGBA_BYTES 4u
+/* a cell's centre, as a fraction of the cell */
+#define PROBE_CELL_CENTRE 0.5
 #define PROBE_GL_CONTEXT_LOST 0x0507 /* GL_CONTEXT_LOST (robustness) */
 #define PROBE_MS_PER_SEC 1000.0
 
@@ -162,14 +176,64 @@ read_red(GLint x, GLint y, unsigned char px[4])
    return ok;
 }
 
+/* whether a read-back pixel is the colour wanted, within the tolerance */
+static int
+px_is(const unsigned char *px, int r, int g, int b)
+{
+   return abs((int)px[0] - r) <= PROBE_PIXEL_TOL && abs((int)px[1] - g) <= PROBE_PIXEL_TOL &&
+          abs((int)px[2] - b) <= PROBE_PIXEL_TOL;
+}
+
+/* the pixel at a grid cell's centre, in a w x h read-back */
+static const unsigned char *
+cell_px(const unsigned char *all, unsigned w, unsigned h, unsigned cols, unsigned rows,
+        unsigned col, unsigned row)
+{
+   unsigned x = (unsigned)(((double)col + PROBE_CELL_CENTRE) * w / cols);
+   unsigned y = (unsigned)(((double)row + PROBE_CELL_CENTRE) * h / rows);
+
+   return all + ((size_t)y * w + x) * PROBE_RGBA_BYTES;
+}
+
+/* Every quad's cell centre red, every cell no quad covers blue: the quads
+ * missing (and the first and last of them, or -1), the uncovered cells
+ * wrong. 0 when the read-back fails. */
+static int
+check_cells(unsigned w, unsigned h, unsigned cols, unsigned rows, unsigned quads,
+            unsigned *missing, int *first_missing, int *last_missing, unsigned *stray)
+{
+   unsigned char *all = malloc((size_t)w * h * PROBE_RGBA_BYTES);
+
+   *missing = *stray = 0;
+   *first_missing = *last_missing = -1;
+   if (!all)
+      return 0;
+   glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, all);
+   for (unsigned c = 0; c < cols * rows; c++) {
+      const unsigned char *px = cell_px(all, w, h, cols, rows, c % cols, c / cols);
+
+      if (c >= quads) {
+         if (!px_is(px, PROBE_WANT_BLUE_R, PROBE_WANT_BLUE_G, PROBE_WANT_BLUE_B))
+            (*stray)++;
+      } else if (!px_is(px, PROBE_WANT_RED_R, PROBE_WANT_RED_G, PROBE_WANT_RED_B)) {
+         (*missing)++;
+         if (*first_missing < 0)
+            *first_missing = (int)c;
+         *last_missing = (int)c;
+      }
+   }
+   free(all);
+   return 1;
+}
+
 int
 main(int argc, char **argv)
 {
    unsigned quads = PROBE_QUADS_DEFAULT, w = PROBE_TARGET_W_DEFAULT,
             h = PROBE_TARGET_H_DEFAULT, frames = PROBE_FRAMES_DEFAULT;
-   int single = 0;
+   int single = 0, wide = 0;
    const char *mode_name = "draws";
-   unsigned cols, rows, nv, ni, i;
+   unsigned cols, rows, nv, ni, i, per_quad;
    float *verts;
    uint16_t *idx;
    EGLDisplay dpy;
@@ -188,10 +252,16 @@ main(int argc, char **argv)
       const char *s = argv[a];
 
       if (!strcmp(s, "draws")) {
-         single = 0;
+         single = wide = 0;
+         mode_name = "draws";
       } else if (!strcmp(s, "single")) {
          single = 1;
+         wide = 0;
          mode_name = "single";
+      } else if (!strcmp(s, "wide")) {
+         single = 0;
+         wide = 1;
+         mode_name = "wide";
       } else if (!strncmp(s, "size=", 5)) {
          unsigned tw = 0, th = 0;
 
@@ -221,7 +291,7 @@ main(int argc, char **argv)
          quads = (unsigned)q;
       } else {
          fprintf(stderr,
-                 "sgx_quad544: usage: sgx_quad544 [quads] [draws|single] "
+                 "sgx_quad544: usage: sgx_quad544 [quads] [draws|single|wide] "
                  "[size=WxH] [frames=F]\n");
          return 2;
       }
@@ -231,7 +301,8 @@ main(int argc, char **argv)
    cols = (unsigned)ceil(sqrt((double)quads));
    rows = (quads + cols - 1) / cols;
    nv = quads * PROBE_VERTICES_PER_QUAD;
-   ni = quads * PROBE_INDICES_PER_QUAD;
+   per_quad = wide ? PROBE_INDICES_PER_WIDE_QUAD : PROBE_INDICES_PER_QUAD;
+   ni = quads * per_quad;
    verts = calloc((size_t)nv * PROBE_VERTEX_FLOATS, sizeof(*verts));
    idx = calloc(ni, sizeof(*idx));
    if (!verts || !idx) {
@@ -262,12 +333,19 @@ main(int argc, char **argv)
          p[6] = PROBE_COLOUR_A;
       }
       {
-         uint16_t *q = idx + (size_t)i * PROBE_INDICES_PER_QUAD;
+         uint16_t *q = idx + (size_t)i * per_quad;
          uint16_t b = (uint16_t)(i * PROBE_VERTICES_PER_QUAD);
 
          q[0] = b; q[1] = (uint16_t)(b + 1); q[2] = (uint16_t)(b + 2);
          q[3] = (uint16_t)(b + 2); q[4] = (uint16_t)(b + 1);
          q[5] = (uint16_t)(b + 3);
+         if (wide) {
+            /* a triangle of no area naming the first vertex: the draw's
+             * vertices run from it */
+            q[6] = (uint16_t)PROBE_WIDE_FIRST_VERTEX;
+            q[7] = (uint16_t)PROBE_WIDE_FIRST_VERTEX;
+            q[8] = b;
+         }
       }
    }
 
@@ -341,13 +419,15 @@ main(int argc, char **argv)
                             (void *)(3 * sizeof(float)));
    }
    glClearColor(PROBE_CLEAR_R, PROBE_CLEAR_G, PROBE_CLEAR_B, PROBE_CLEAR_A);
-   printf("sgx_quad544: quads=%u mode=%s size=%ux%u frames=%u draws_max=%u\n",
-          quads, mode_name, w, h, frames, PROBE_DRAWS_MAX_EXPECTED);
+   printf("sgx_quad544: quads=%u mode=%s size=%ux%u frames=%u\n", quads, mode_name, w, h,
+          frames);
    for (unsigned f = 0; f < frames; f++) {
       double t0, t1;
       GLenum err, reset = GL_NO_ERROR;
       unsigned char centre[4] = {0, 0, 0, 0}, first[4] = {0, 0, 0, 0},
                     last[4] = {0, 0, 0, 0};
+      unsigned missing = 0, stray = 0;
+      int first_missing = -1, last_missing = -1;
       int first_red, centre_red, last_red;
       GLint fx = (GLint)((w / cols) / 2), fy = (GLint)((h / rows) / 2);
       GLint lx = (GLint)(w - (w / cols) / 2 - 1),
@@ -362,9 +442,9 @@ main(int argc, char **argv)
                         (void *)0);
       } else {
          for (i = 0; i < quads; i++)
-            glDrawElements(GL_TRIANGLES, (GLsizei)PROBE_INDICES_PER_QUAD,
+            glDrawElements(GL_TRIANGLES, (GLsizei)per_quad,
                            GL_UNSIGNED_SHORT,
-                           (void *)((size_t)i * PROBE_INDICES_PER_QUAD *
+                           (void *)((size_t)i * per_quad *
                                     PROBE_INDEX_BYTES));
       }
       glFinish();
@@ -386,8 +466,13 @@ main(int argc, char **argv)
              first_red ? "red" : "not-red", centre[0], centre[1], centre[2],
              centre[3], centre_red ? "red" : "not-red", last[0], last[1],
              last[2], last[3], last_red ? "red" : "not-red");
+      if (!check_cells(w, h, cols, rows, quads, &missing, &first_missing, &last_missing, &stray))
+         failed = 1;
+      printf("sgx_quad544: frame %u: %u of %u quads not drawn (first %d, last %d), %u "
+             "uncovered cells not the clear\n",
+             f, missing, quads, first_missing, last_missing, stray);
       if (err != GL_NO_ERROR || reset != GL_NO_ERROR || !first_red ||
-          !centre_red)
+          !centre_red || missing || stray)
          failed = 1;
       if (err == PROBE_GL_CONTEXT_LOST || reset != GL_NO_ERROR)
          break;

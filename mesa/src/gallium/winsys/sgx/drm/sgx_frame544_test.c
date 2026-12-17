@@ -39,6 +39,7 @@
  * addresses the test chose.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "util/macros.h"
@@ -862,6 +863,11 @@ test_pixel_secondary(void)
 }
 
 
+/* the TA stage's draws and stream room a test frame is given (sgx544_frame.draws, .vdm) */
+#define T_TA_DRAWS 3u
+static struct sgx544_ta_draw t_ta_draws[T_TA_DRAWS];
+static uint32_t t_ta_vdm[SGX544_TA_STREAM_WORDS(T_TA_DRAWS)];
+
 static void
 test_ta(void)
 {
@@ -937,6 +943,7 @@ test_ta(void)
          .use_ta_empty = T_TA_USE + 0x200, .stream = T_TA_STREAM,
       },
       .n_draws = 1,
+      .draws = t_ta_draws, .vdm = t_ta_vdm, .vdm_words_max = ARRAY_LEN(t_ta_vdm),
    };
    struct sgx544_ta_draw *d = &f.draws[0];
 
@@ -1095,13 +1102,83 @@ test_ta(void)
    check("no draw: closing kick", f.kicks[1], T_TA_STREAM);
    f.ta_pass = false;
    f.n_draws = 1;
-   /* NOTE: assumes a frame of at most SGX544_TA_DRAWS_MAX (128) draws. The
-    * a31-draws branch (not merged) records any number of draws in one render;
-    * when it lands this check goes with the limit. */
-   f.n_draws = SGX544_TA_DRAWS_MAX + 1;
-   check("TA stage: past the draws refused", sgx544_frame_ta(&f) < 0, 1);
+   /* a stream with no room for every draw's words is refused, never cut short */
+   f.vdm_words_max = SGX544_TA_STREAM_WORDS(f.n_draws) - 1;
+   check("TA stage: a stream past its room refused", sgx544_frame_ta(&f) < 0, 1);
+   f.vdm_words_max = ARRAY_LEN(t_ta_vdm);
 }
 
+
+/* ---- many draws: past the old 128, in one draw kick's stream ---- */
+
+/* the draws of the test: past the 128 a frame once held, and past what one
+ * 64 KiB stream slot held */
+#define T_MANY_DRAWS         4096u
+/* each draw's PDS programs and indices, this far after the last's */
+#define T_MANY_PDS_STEP_BYTES 0x80u
+#define T_MANY_IDX_STEP_BYTES 0x10u
+
+static void
+test_ta_many(void)
+{
+   const unsigned head = SGX544_TA_DRAW_HEAD_WORDS;
+   const unsigned words = SGX544_TA_STREAM_WORDS(T_MANY_DRAWS);
+   struct sgx544_ta_draw *draws = calloc(T_MANY_DRAWS, sizeof(*draws));
+   uint32_t *vdm = calloc(words, sizeof(*vdm));
+   struct sgx544_frame f = {
+      .width = T_SIZE_PX, .height = T_SIZE_PX, .clear_argb = T_COLOUR, .code = t_code,
+      .vcode = t_vcode,
+      .va = {
+         .pds_ta_terminate = T_TA_P, .pds_ta_update = T_TA_P + 0x40,
+         .pds_ta_empty = T_TA_P + 0x80, .use_ta_terminate = T_TA_USE,
+         .use_ta_empty = T_TA_USE + 0x200, .stream = T_TA_STREAM,
+      },
+      .draws = draws, .n_draws = T_MANY_DRAWS, .vdm = vdm, .vdm_words_max = words,
+   };
+   unsigned bad_state = 0, bad_draw = 0, bad_idx = 0;
+
+   if (!draws || !vdm) {
+      check("many draws: test memory", 0, 1);
+      free(draws);
+      free(vdm);
+      return;
+   }
+   for (unsigned i = 0; i < T_MANY_DRAWS; i++)
+      draws[i] = (struct sgx544_ta_draw){
+         .streams = {{.va = T_TA_VB, .stride = 16, .dwords = 4, .reg = 0}},
+         .n_streams = 1, .idx_va = T_TA_IB + T_MANY_IDX_STEP_BYTES * i, .n_idx = 3,
+         .use_vertex = T_TA_USE + 0x400, .use_state = T_TA_USE + 0x600,
+         .pds_state = T_TA_SP + T_MANY_PDS_STEP_BYTES * i,
+         .pds_vertex = T_TA_VP + T_MANY_PDS_STEP_BYTES * i,
+         .block_words = i ? SGX544_TA_SHORT_BLOCK_WORDS : SGX544_TA_BLOCK_WORDS,
+      };
+   check("many draws: TA stage", sgx544_frame_ta(&f), 0);
+   check("many draws: stream words", f.n_vdm, words);
+   /* every draw in order: its state update, its draw of its own indices */
+   for (unsigned i = 0; i < T_MANY_DRAWS; i++) {
+      const uint32_t *e = vdm + head * i;
+
+      bad_state += e[0] != (4u << 28 | (T_TA_SP + T_MANY_PDS_STEP_BYTES * i) >> 4);
+      bad_draw += e[SGX544_VDM_ENTRY_WORDS] != 0x81c00003;
+      bad_idx += e[SGX544_VDM_ENTRY_WORDS + 1] != T_TA_IB + T_MANY_IDX_STEP_BYTES * i;
+   }
+   check("many draws: state entries in order", bad_state, 0);
+   check("many draws: draw entries", bad_draw, 0);
+   check("many draws: each draw's indices", bad_idx, 0);
+   compare("many draws: the terminate frame", vdm + T_MANY_DRAWS * head,
+           SGX544_TA_TERM_FRAME_WORDS + 1, gold_ta_stream + head, SGX544_TA_TERM_FRAME_WORDS + 1,
+           (const uint64_t[1]){skip_ta_stream[0] >> SGX544_TA_DRAW_HEAD_WORDS});
+   check("many draws: the stream's last word", vdm[words - 1], SGX544_VDM_RAW_END);
+   /* still one draw kick and the closing kick */
+   check("many draws: kicks", f.n_kicks, 2);
+   check("many draws: draw kick", f.kicks[0], T_TA_STREAM);
+   check("many draws: closing kick", f.kicks[1], T_TA_STREAM + T_MANY_DRAWS * head * 4);
+   /* one word short of the room: refused, not cut */
+   f.vdm_words_max = words - 1;
+   check("many draws: a stream past its room refused", sgx544_frame_ta(&f) < 0, 1);
+   free(draws);
+   free(vdm);
+}
 /* ---- target sizes: 64, 128 (one macrotile), 256 (four) ---- */
 
 /* What follows the target in each, by the blit's runs at px=64/128/256
@@ -1143,6 +1220,7 @@ test_sizes(void)
             .use_ta_empty = T_TA_USE + 0x200, .stream = T_TA_STREAM,
          },
          .n_draws = 1,
+         .draws = t_ta_draws, .vdm = t_ta_vdm, .vdm_words_max = ARRAY_LEN(t_ta_vdm),
       };
       f.draws[0] = (struct sgx544_ta_draw){
          .streams = {{.va = T_TA_VB, .stride = 16, .dwords = 4, .reg = 0}},
@@ -1481,6 +1559,7 @@ main(void)
    test_frame();
    test_pixel_secondary();
    test_ta();
+   test_ta_many();
    test_sizes();
    test_pctl_hangs();
    if (failures)

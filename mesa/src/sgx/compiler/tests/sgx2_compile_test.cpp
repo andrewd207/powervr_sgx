@@ -2072,6 +2072,7 @@ TEST(sgx2_liveness, selftest)
 /* a pixel task's whole window (sgx544-a31.md "The pixel window past 16") and
  * the pa pair it always holds */
 constexpr unsigned PIXEL_WINDOW_REGS = 28;
+constexpr unsigned SPILL_SLOT_MIN_BYTES = 16; /* the `l` form's S, a multiple of 16 */
 constexpr unsigned PIXEL_PA_MIN_REGS = 2;
 /* the values of a pressure shader: each vec4 takes two pairs */
 constexpr unsigned SPILL_REGS_PER_VALUE = 4;
@@ -2159,8 +2160,12 @@ class sgx2_spill_test : public sgx2_compile_test {
       EXPECT_GT(out.spill_dwords, 0u);
       EXPECT_NE(out.spill_sa, 0u);
       EXPECT_LE(out.n_temps + std::max(out.n_pa, PIXEL_PA_MIN_REGS), PIXEL_WINDOW_REGS) << t;
-      EXPECT_NE(t.find("st.l.d sa"), std::string::npos) << t;
+      /* the `l` form: from the prologue's pa base, through a packed offset register */
+      EXPECT_NE(t.find("st.l.d pa"), std::string::npos) << t;
       EXPECT_NE(t.find("ld.l.d r"), std::string::npos) << t;
+      EXPECT_NE(t.find("shl pa"), std::string::npos) << t;
+      EXPECT_GE(out.spill_slot_bytes, SPILL_SLOT_MIN_BYTES);
+      EXPECT_EQ(out.spill_slot_bytes & (out.spill_slot_bytes - 1), 0u);
       EXPECT_EQ(fence_errors(t), "") << t;
    }
 };

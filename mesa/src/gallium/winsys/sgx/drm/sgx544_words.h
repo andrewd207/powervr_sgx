@@ -83,7 +83,9 @@
 #define SGX544_PCTL_B13_16_VAL_W40         0xbu /* b13 b14 b16 */
 #define SGX544_PCTL_B13_16_VAL_W56         0x7u /* b13-15, also the stock's 72 */
 /* b25: with a second DOUTI in the stock's window of 8 (0x1341e000 against one DOUTI's
- * 0x0801e000, whatever the sets' sizes); not in its words at 40-72. Copied, not understood */
+ * 0x0801e000, whatever the sets' sizes); not in its words at 40-72. Set with two or more
+ * DOUTIs to 28 only: past it two DOUTIs with b25 hung at 40, 52 and 56 and ran without it
+ * (the bigwin A/B, 2026-12-17), though 32 and 36 ran with it. Copied, not understood */
 #define SGX544_PCTL_B25_SHIFT              25
 #define SGX544_PCTL_B25_FLAG               BITFIELD_BIT(SGX544_PCTL_B25_SHIFT)
 /* the largest window that keeps the small windows' bits with one DOUTI (b13-16 ran to 20) */
@@ -378,8 +380,8 @@
 #define SGX544_PRIMARY_DOUTU_W1_WORD       1u
 #define SGX544_PRIMARY_DOUTI_FIRST_WORD    3u
 #define SGX544_PRIMARY_CODE_WORD           12u
-/* (the pixel control word of a task with two DOUTIs: SGX544_PCTL_B25_FLAG and
- * SGX544_PCTL_B22_24_VAL_TWO_ITERS, with the window bits above) */
+/* (the pixel control word of a task with two DOUTIs: to 28, SGX544_PCTL_B25_FLAG and
+ * SGX544_PCTL_B22_24_VAL_TWO_ITERS; past it the window's bits alone, above) */
 
 /* ---- sampling textures (sgx544-a31.md round 45) ----------------------------
  *

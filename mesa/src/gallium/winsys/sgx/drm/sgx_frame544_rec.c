@@ -53,6 +53,24 @@ sgx544_debug_pctl_or(void)
    return v ? (uint32_t)strtoul(v, NULL, 0) : 0;
 }
 
+/*
+ * SGX_FS_PCTL_B25=auto|on|off (an A/B knob): b25 of a task with two or more DOUTIs as the
+ * table has it (auto: to 28 only), always (on, as before the bigwin A/B) or never (off)
+ */
+static uint32_t
+sgx544_debug_pctl_b25(uint32_t pctl, unsigned n_iters)
+{
+   const char *v = getenv("SGX_FS_PCTL_B25");
+
+   if (!v || n_iters < 2 || !strcmp(v, "auto"))
+      return pctl;
+   if (!strcmp(v, "on"))
+      return pctl | SGX544_PCTL_B25_FLAG;
+   if (!strcmp(v, "off"))
+      return pctl & ~SGX544_PCTL_B25_FLAG;
+   return pctl;
+}
+
 /* SGX_FS_PCTL_CLEAR=0x... (a probe tool): bits cleared from it first, e.g. b25 (0x02000000)
  * on a two-DOUTI program past 28, where the table's b25 is a guess */
 static uint32_t
@@ -747,6 +765,8 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
 
    if (!sgx544_pctl_iterated(win_temps, pa_regs, pctl_iters, &pctl))
       pctl = 0;
+   else
+      pctl = sgx544_debug_pctl_b25(pctl, pctl_iters);
    if (r->n_sa)
       pctl |= SGX544_PCTL_SECONDARY_FLAG;
    pctl = (pctl & ~sgx544_debug_pctl_clear()) | sgx544_debug_pctl_or();
@@ -1229,6 +1249,7 @@ sgxws_544_build(struct sgxws_ctx *c)
                    "registers is past the pixel task's window", r->fs_temps, pa_regs);
          return -E2BIG;
       }
+      pds[SGX544_OBJ_PCTL_WORD] = sgx544_debug_pctl_b25(pds[SGX544_OBJ_PCTL_WORD], pctl_iters);
       if (r->n_sa)
          pds[SGX544_OBJ_PCTL_WORD] |= SGX544_PCTL_SECONDARY_FLAG;
       if (s544_debug_draw())

@@ -506,8 +506,12 @@ test_iterated(void)
             sgx544_pctl_iterated(12, 8, 2, &pctl) ? pctl : ~0u, 0x2b41e000);
       check("pctl, 20 temps and two vec4s (28)",
             sgx544_pctl_iterated(20, 8, 2, &pctl) ? pctl : ~0u, 0x3b41e000);
-      check("pctl, 30 temps and two vec4s (40): the window's bits and b25",
-            sgx544_pctl_iterated(30, 8, 2, &pctl) ? pctl : ~0u, 0x52816000);
+      check("pctl, 30 temps and two vec4s (40): the window's bits, no b25",
+            sgx544_pctl_iterated(30, 8, 2, &pctl) ? pctl : ~0u, 0x50816000);
+      check("pctl, 24 temps and two vec4s (32): no b25 past 28",
+            sgx544_pctl_iterated(24, 8, 2, &pctl) ? pctl : ~0u, 0x40816000);
+      check("pctl, 46 temps and two vec4s (56): the stock's 56, no b25",
+            sgx544_pctl_iterated(46, 8, 2, &pctl) ? pctl : ~0u, 0x7040e000);
       check("pctl, two DOUTIs to 28 not provisional", sgx544_pctl_window_provisional(20, 8, 2), 0);
       check("pctl, two DOUTIs past 28 provisional", sgx544_pctl_window_provisional(30, 8, 2), 1);
       check("pctl, past the window", sgx544_pctl_iterated(89, 8, 2, &pctl), 0);

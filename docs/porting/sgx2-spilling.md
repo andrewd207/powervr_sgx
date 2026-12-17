@@ -599,6 +599,66 @@ address in r6 with a `limm` before the probe, so no secondary runs. The
 A6g, A6wg), e.g.
 `BLIT=blitspill drm/tests/usse-probe/spill/run.sh A1g --probe-page-reg=6`.
 
+### Group A through r6 (2026-12-17): round trips work, the page stays empty
+
+Results (coordinator, blit 22c7e40f, `--probe-page-reg=6`):
+- `or o0, r6, #0` reads 0x3e001000: r6 holds the page.
+- A1g, A2g (64 x 64 and 32 x 32), A4bg and A4cg return their value on every
+  pixel with no fault, A2g with no word between the store and the load.
+- **The CPU sees nothing**: 0 nonzero dwords in the page after every run.
+- A5rg faults at 0x3f800000 (requestor b10, the DCU): its `rpt=8` load into
+  r0-r7 rewrote the base r6 (with 1.0, not the stored r6), and the next
+  memory word used it. A6g and A6wg have the base inside the repeat too.
+- (a) b17 with the base line's `-b sec` secondary: harmless. (b) background
+  word 0 = 0x02e00100 for the secondary at 0x2e001000: that is the address
+  >> 4 (`bg_pds_full`, no size field with `bg_rows_shift` 0), not a row count,
+  and the same form as the 6-word program's. It does not explain the PDS fault.
+
+**Why the page stays empty (probable).** The page is mapped write-combined
+(`map_wc`, `pvrsgx_gem.c`), so the CPU reads memory, not a CPU cache. On the
+GPU side, the master's system-level cache caches the USSE's requests (the
+driver sets `SLC_CTRL_BYPASS` to BYP_CC alone, `pvrsgx_hw.h`), and the driver
+flushes and invalidates it (`SLC_CTRL_FLUSH_INV` 0x4d34, b4-7) **before each
+kick only** (`pvrsgx_cache_invalidate()`, `pvrsgx_job.c`), never after a job.
+sgx544-a31.md already records the effect: with the SLC caching and no flush,
+0 of the event task's ten stores reached memory, and `SLC_CTRL_FLUSH` (0x4d2c)
+b4 by hand wrote back the same ten. So a pixel task's stores are in the SLC
+when the job completes; the GPU reads them back (round trips work), the CPU
+does not. The per-core DCU (invalidate 0x0810, done `EVENT_STATUS2` b7) is
+invalidated per transfer by the microkernel; no DCU flush register is named in
+our docs. Also: without `[moe]` an `a`-mode access goes to base + 4 (i + 1)
+(usse2-isa.md, "ld/st address rule"), so A1g's store was at dword 1. The new
+probes all use `[moe]`.
+
+For the driver this matters beyond probes: anything the CPU reads that a
+USSE task stored (not a PBE write) needs an SLC flush after the job. The fix
+to try is `SLC_CTRL_FLUSH` b4 (or 0x4d34) in the job-completion path; spill
+scratch itself is GPU-only and needs none.
+
+**Next probes** (`drm/tests/usse-probe/spill/`, blit `--probe-page-keep`: the
+page is zeroed once, so with `-n 2` the report after round 2 shows round 1's
+stores, which round 2's pre-kick flush wrote back; run.sh prints each round's
+o0):
+
+```
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh M1   --probe-page-reg=6 --probe-page-keep -n 2
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh X1   --probe-page-reg=6 --probe-page-keep -n 2
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh N1   --probe-page-reg=6 --probe-page-keep -n 2
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh R16a --probe-page-reg=16 -m 1=0x2801e000 --probe-page-keep -n 2
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh R16l --probe-page-reg=16 -m 1=0x2801e000 --probe-page-keep -n 2
+```
+
+| probe | body | expected |
+|---|---|---|
+| M1 | stores 0xcafe0021 at `#0` and 0xcafe0022 at `#1` (moe), loads `#1` | o0 0xcafe0022 both rounds; round 1's page empty, round 2's dwords 0 and 1 (the SLC explanation); if round 2's page is empty too, the stores go elsewhere |
+| X1 | load `#2`, then store 0xcafe0030 at `#2` | o0 0 in round 1, 0xcafe0030 in round 2: a store outlives its job and the next job reads it (store in one task, load in the next) |
+| N1 | store without moe at `#0`, load with moe at `#1` | o0 0xcafe0040: the no-moe store is at base + 4 |
+| R16a | `rpt=8` store and load of r0-r7 in `a` mode, base r16 at window 20 | o0 0xcafe0007; page dwords 0-7, dword 7 0xcafe0007 |
+| R16l | the same in `l` mode | o0 0xcafe0007; the page shows the per-instance layout (A2b's question) |
+
+If M1's round-2 page is still empty, the next step is a kernel one: the SLC
+flush after the job (a module parameter, to test), not another probe.
+
 ## Group B: calibration
 
 | probe | body | measures |

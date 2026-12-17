@@ -49,14 +49,11 @@ ssh $X $HOST "cd /root/instr; sed -e 's|BL=\"[^\"]*\"|BL=\"$FLAGS\"|' -e 's|BLIT
 	>/dev/null 2>&1)
 out=$(ssh $X $HOST "grep -E '^(probe|secondary PDS)' /root/instr/o-P$NAME.txt")
 faults=$(ssh $X $HOST "dmesg | grep -cE 'fault|timed out'")
-line=$(echo "$out" | grep -E '^probe: 0x' | head -1)
-v=$(echo "$line" | grep -oE '0x[0-9a-f]+' | head -1)
-cnt=$(echo "$line" | grep -oE '\([0-9]+/[0-9]+\)')
-if [ -n "$v" ]; then
-	o0=$(printf '0x%08x' $(( ((v >> O0_ROTATE_BITS) | (v << (32 - O0_ROTATE_BITS))) & WORD_MASK )))
-else
-	o0=NONE
-fi
-echo "$NAME o0=$o0 $cnt faults=$faults | flags: $*"
+# one result line a round (-n): o0 un-rotated and its count
+res=$(echo "$out" | grep -E '^probe: 0x[0-9a-f]+ \(' | while read -r _ v cnt; do
+	printf '0x%08x %s ' $(( ((v >> O0_ROTATE_BITS) | (v << (32 - O0_ROTATE_BITS))) & WORD_MASK )) "$cnt"
+done)
+v=$res
+echo "$NAME o0=${res:-NONE} faults=$faults | flags: $*"
 echo "$out" | grep -vE '^probe: 0x' | head -40
 [ -n "$v" ]

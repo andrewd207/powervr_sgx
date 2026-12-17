@@ -157,9 +157,11 @@
  *              probe's loads and stores, its address in saN through a DOUTA of the secondary
  *              PDS program (pixel control b17 set too); after the render the page's nonzero
  *              dwords are printed (`probe page dword I (+0xB): 0xV`, then the count)
- *   --probe-page-reg=N (SGX544, a probe tool) the same page, its address in rN (r0-r7) by a
+ *   --probe-page-reg=N (SGX544, a probe tool) the same page, its address in rN (r0-r127) by a
  *              `limm rN, #page [skipinv]` the blit adds before the probe's words: no
  *              secondary program, no b17 (use it where --probe-page-sa's secondary faults)
+ *   --probe-page-keep the page zeroed once, not every round: with -n 2 the report after round 2
+ *              shows what round 1 stored once the next kick's cache flush wrote it back
  *   --probe-reps=N (a probe tool) the render N times (1..PROBE_REPS_MAX); prints the wall time of
  *              each submit-and-wait as min, median and max, and, when the module samples job
  *              times (a31-gputime's module: the blit sets its job_timing parameter for the
@@ -1231,8 +1233,15 @@ static int probe_page_sa = -1;
  * --probe-page-reg=N: the same page, its address put in rN by a `limm rN, #page [skipinv]` the
  * blit adds to the probe after init='s limms: no secondary program, no b17.
  */
-#define PROBE_PAGE_REG_MAX	(PROBE_TASK_TEMPS - 1u)
+#define PROBE_PAGE_REG_MAX	127u	/* r0-r127; at window 12 only r0-r7 are the probe's, at 20 r0-r17 */
 static int probe_page_reg = -1;
+/*
+ * --probe-page-keep: the page is zeroed once, not before every round. The driver flushes and
+ * invalidates the system-level cache before each kick, not after a job, so a pixel task's
+ * stores can sit in that cache when the job completes; the next round's kick writes them back,
+ * and the page report after round 2 shows round 1's stores (-n 2).
+ */
+static int probe_page_keep;
 static struct buf pageb;
 
 /*
@@ -4136,6 +4145,7 @@ int main(int argc, char **argv)
 		{ "probe-target", required_argument, NULL, 0x113 },
 		{ "probe-times", required_argument, NULL, 0x114 },
 		{ "probe-page-reg", required_argument, NULL, 0x115 },
+		{ "probe-page-keep", no_argument, NULL, 0x116 },
 		{ 0 },
 	};
 
@@ -4196,6 +4206,7 @@ int main(int argc, char **argv)
 			probe_target_px = (uint32_t)strtoul(optarg, NULL, 0);
 			break;
 		case 0x114: probe_times_file = optarg; break;
+		case 0x116: probe_page_keep = 1; break;
 		case 0x115:	/* --probe-page-reg=N */
 			probe_page_reg = (int)strtoul(optarg, NULL, 0);
 			if (probe_page_reg > (int)PROBE_PAGE_REG_MAX) {
@@ -4791,7 +4802,7 @@ int main(int argc, char **argv)
 			__sync_synchronize();
 			if (probe_file)	/* the render's own task, before every round's render */
 				probe_upload(probe_build());
-			if (pageb.cpu)
+			if (pageb.cpu && !probe_page_keep)
 				memset(pageb.cpu, 0, PROBE_PAGE_BYTES);
 			e = probe_reps ? probe_timed(&s_clr) : clear(&s_clr);
 			if (pageb.cpu)

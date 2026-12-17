@@ -1782,7 +1782,8 @@ TEST_F(sgx2_compile_test, texture_srgb_decode)
       "or r1, r5, #0 [skipinv]\n"
       "or r4, r6, #0 [skipinv]\n"
       "or r5, r2, #0 [skipinv]\n"
-      "pck o0, r0.zyxw, r4\n"
+      "pck pa0, r0.zyxw, r4\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
 }
 
@@ -1882,7 +1883,8 @@ TEST_F(sgx2_compile_test, texture_srgb_decode_unit_one_only)
       "pck r2.x, r4.wwww, r4 [h7_8=3 h9_11=0 h16=1]\n"
       "or r9, r2, #0 [skipinv]\n"
       "fadd r2, r0, r8\n"
-      "pck o0, r6.zyxw, r2\n"
+      "pck pa0, r6.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
 }
 

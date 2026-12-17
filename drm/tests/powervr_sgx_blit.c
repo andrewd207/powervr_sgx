@@ -173,6 +173,9 @@
  *              reps; debugfs pvrsgx_job_times), the SGX_CR_TIMER deltas of the jobs those
  *              renders made per kind of job and timer bank, in ticks and microseconds
  *              (GPU_TIMER_HZ, 18.75 MHz); --probe-dump's report follows the last rep
+ *   --probe-doutu-units=N (--copy) the copy round's DOUTU word 0 b24-31 = N (fours of
+ *              registers, the temporaries field), whatever the program set: the window probes
+ *              (usse-probe/regwin)
  *   --probe-times=PATH the debugfs file to read (default: the first
  *              pvrsgx_job_times under /sys/kernel/debug/dri)
  *   --probe-target=W (a probe tool) a W x W target (TA_TILE_PX steps, to 1024 for --copy,
@@ -1243,6 +1246,9 @@ static struct buf secb;
 #define PDS_STATE_DATA_UNIT_WORDS	4u
 static int probe_page_sa = -1;
 static uint32_t probe_page_align_bytes;	/* --probe-page-align=BYTES: the registers get the page's first address so aligned */
+static int probe_doutu_units_set;	/* --probe-doutu-units=N */
+static uint32_t probe_doutu_units;
+#define DOUTU_W0_UNITS_MASK	GENMASK(31, 24)	/* DOUTU word 0's temporaries count, in fours */
 
 /* the address the page registers and the secondary hand the probe */
 static uint32_t probe_page_addr(void);
@@ -2325,6 +2331,8 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		if (core_cfg.usse2)	/* the window that holds the temporaries and pa0-pa1 */
 			b.bg[BG_PCTL_WORD] = pctl_window_sized(b.bg[BG_PCTL_WORD], PROBE_TASK_TEMPS);
 	}
+	if (!clr && probe_doutu_units_set)	/* --probe-doutu-units: the copy round's b24-31 */
+		b.pds[0] = (b.pds[0] & ~DOUTU_W0_UNITS_MASK) | FIELD_PREP(DOUTU_W0_UNITS_MASK, probe_doutu_units);
 	if (tex_douti_set && !clr)
 		b.pds[3] = tex_douti;
 	primary(&b, dst);
@@ -4238,6 +4246,7 @@ int main(int argc, char **argv)
 		{ "probe-page-reg2", required_argument, NULL, 0x117 },
 		{ "probe-dump-file", required_argument, NULL, 0x118 },
 		{ "probe-page-align", required_argument, NULL, 0x119 },
+		{ "probe-doutu-units", required_argument, NULL, 0x11a },
 		{ 0 },
 	};
 
@@ -4300,6 +4309,15 @@ int main(int argc, char **argv)
 		case 0x114: probe_times_file = optarg; break;
 		case 0x116: probe_page_keep = 1; break;
 		case 0x118: probe_dump_file = optarg; break;
+		case 0x11a:	/* --probe-doutu-units=N */
+			probe_doutu_units = (uint32_t)strtoul(optarg, NULL, 0);
+			if (probe_doutu_units > FIELD_GET(DOUTU_W0_UNITS_MASK, DOUTU_W0_UNITS_MASK)) {
+				fprintf(stderr, "powervr_sgx_blit: --probe-doutu-units takes 0-%u\n",
+					(unsigned)FIELD_GET(DOUTU_W0_UNITS_MASK, DOUTU_W0_UNITS_MASK));
+				return 2;
+			}
+			probe_doutu_units_set = 1;
+			break;
 		case 0x119:	/* --probe-page-align=BYTES */
 			probe_page_align_bytes = (uint32_t)strtoul(optarg, NULL, 0);
 			if (probe_page_align_bytes & (probe_page_align_bytes - 1) ||

@@ -22,8 +22,10 @@
 #   DUMPFILE  a local path: --probe-dump-file too, the target's words copied back there (o0
 #          rotated left by 8, as the blit has them) and the layout lines printed
 #   G      a number put for @G@ in NAME.s (the g-register sweep, Gn.s)
+#   PROBES the directory NAME.s is in (default this one; ../regwin for the window probes)
+#   KO     a module on the tablet put for the base line's KO= (e.g. /root/powervr_sgx-cmb3.ko)
 set -u
-[ $# -ge 1 ] || { sed -n 5,21p "$0"; exit 1; }
+[ $# -ge 1 ] || { sed -n 5,26p "$0"; exit 1; }
 NAME=$1
 shift
 here=$(cd "$(dirname "$0")" && pwd)
@@ -41,12 +43,13 @@ RUN_TIMEOUT_S=150
 
 mkdir -p "$TMP" || exit 1
 trap 'rm -rf "$TMP"' EXIT
-grep -v '^#' "$here/$NAME.s" | sed "s/@G@/${G:-0}/g" > "$TMP/$NAME.s"
+PROBES=${PROBES:-$here}
+grep -v '^#' "$PROBES/$NAME.s" | sed "s/@G@/${G:-0}/g" > "$TMP/$NAME.s"
 "$ASM" "$TMP/$NAME.s" > "$TMP/$NAME.txt" || { echo "$NAME: ASM FAIL"; exit 1; }
 FLAGS="--copy --probe=/root/instr/p-$NAME.txt${DUMP:+ --probe-dump}${DUMPFILE:+ --probe-dump-file=/root/instr/d-$NAME.bin}${*:+ $*}"
 
 scp -q $X "$TMP/$NAME.txt" $HOST:/root/instr/p-$NAME.txt || exit 1
-ssh $X $HOST "cd /root/instr; sed -e 's|BL=\"[^\"]*\"|BL=\"$FLAGS\"|' -e 's|BLIT=[^ ]*|BLIT=$BLIT|' $BASE > pr-$NAME.line" ||
+ssh $X $HOST "cd /root/instr; sed -e 's|BL=\"[^\"]*\"|BL=\"$FLAGS\"|' -e 's|BLIT=[^ ]*|BLIT=$BLIT|' ${KO:+-e 's|KO=[^ ]*|KO=$KO|'} $BASE > pr-$NAME.line" ||
 	exit 1
 (cd "$TABLET" && timeout $RUN_TIMEOUT_S ./run-copy.sh P$NAME "" "" sgx544_ukernel-dropconst-tag.bin pr-$NAME.line \
 	>/dev/null 2>&1)

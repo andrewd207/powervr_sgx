@@ -55,6 +55,83 @@ f32_bits(float f)
 
 /* -------------------------------------------------------- pixel control */
 
+/*
+ * The bits below the window field by window (SGX544_PCTL_B22_24_MASK and
+ * SGX544_PCTL_B13_16_MASK), for a task with one DOUTI: the first row whose
+ * regs reach the window. Rows at 24, 40, 56 and 72 are the stock's words; the
+ * windows to 20 keep the word our renders ran with. The rest (provisional) take
+ * the nearest captured window's bits, the larger one's on a tie, until a run or
+ * a capture settles them.
+ */
+static const struct sgx544_pctl_window_row {
+   uint8_t regs;
+   uint8_t b22_24;
+   uint8_t b13_16;
+   bool provisional;
+} sgx544_pctl_window_rows[] = {
+   {20, SGX544_PCTL_B22_24_VAL_SMALL, SGX544_PCTL_B13_16_VAL_W24, false},
+   {24, SGX544_PCTL_B22_24_VAL_W24, SGX544_PCTL_B13_16_VAL_W24, false},
+   {28, SGX544_PCTL_B22_24_VAL_W24, SGX544_PCTL_B13_16_VAL_W24, true},  /* 24's */
+   {36, SGX544_PCTL_B22_24_VAL_W40, SGX544_PCTL_B13_16_VAL_W40, true},  /* 40's (32 a tie) */
+   {40, SGX544_PCTL_B22_24_VAL_W40, SGX544_PCTL_B13_16_VAL_W40, false},
+   {44, SGX544_PCTL_B22_24_VAL_W40, SGX544_PCTL_B13_16_VAL_W40, true},  /* 40's */
+   {52, SGX544_PCTL_B22_24_VAL_W56, SGX544_PCTL_B13_16_VAL_W56, true},  /* 56's (48 a tie) */
+   {56, SGX544_PCTL_B22_24_VAL_W56, SGX544_PCTL_B13_16_VAL_W56, false},
+   {68, SGX544_PCTL_B22_24_VAL_W56, SGX544_PCTL_B13_16_VAL_W56, true},  /* 56's or 72's, alike */
+   {72, SGX544_PCTL_B22_24_VAL_W56, SGX544_PCTL_B13_16_VAL_W56, false},
+   {SGX544_PCTL_WINDOW_UNITS_MAX * SGX544_PCTL_WINDOW_REGS_PER_UNIT,
+    SGX544_PCTL_B22_24_VAL_W56, SGX544_PCTL_B13_16_VAL_W56, true},        /* 72's */
+};
+
+static const struct sgx544_pctl_window_row *
+sgx544_pctl_window_row(unsigned units)
+{
+   unsigned regs = units * SGX544_PCTL_WINDOW_REGS_PER_UNIT;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(sgx544_pctl_window_rows); i++)
+      if (regs <= sgx544_pctl_window_rows[i].regs)
+         return &sgx544_pctl_window_rows[i];
+   return NULL;
+}
+
+bool
+sgx544_pctl_window_provisional(unsigned temps, unsigned pa_regs, unsigned n_iters)
+{
+   unsigned units = (temps + MAX2(pa_regs, SGX544_PIXEL_TASK_PA_REGS) +
+                     SGX544_PCTL_WINDOW_REGS_PER_UNIT - 1) / SGX544_PCTL_WINDOW_REGS_PER_UNIT;
+   const struct sgx544_pctl_window_row *row = sgx544_pctl_window_row(units);
+
+   if (n_iters > 1)
+      return units * SGX544_PCTL_WINDOW_REGS_PER_UNIT > SGX544_PCTL_TWO_ITERS_WINDOW_REGS;
+   return row && row->provisional;
+}
+
+/* the word for a window of units fours with n_iters DOUTIs, or 0 past the field */
+static uint32_t
+sgx544_pctl_word(unsigned units, unsigned n_iters)
+{
+   const struct sgx544_pctl_window_row *row = sgx544_pctl_window_row(units);
+   unsigned b22_24, b13_16;
+
+   if (units > SGX544_PCTL_WINDOW_UNITS_MAX || !row)
+      return 0;
+   b22_24 = row->b22_24;
+   b13_16 = row->b13_16;
+   bool two_iters_small = n_iters > 1 &&
+                          units * SGX544_PCTL_WINDOW_REGS_PER_UNIT <= SGX544_PCTL_TWO_ITERS_WINDOW_REGS;
+
+   /* two DOUTIs to 28: the small windows' two-DOUTI word (b22 b24 b25, the word that ran);
+    * past 28 the window's own bits and no b25 (with it, two DOUTIs hung at 40-56) */
+   if (two_iters_small) {
+      b22_24 = SGX544_PCTL_B22_24_VAL_TWO_ITERS;
+      b13_16 = SGX544_PCTL_B13_16_VAL_W24;
+   }
+   return FIELD_PREP(SGX544_PCTL_WINDOW_MASK, units) |
+          FIELD_PREP(SGX544_PCTL_B22_24_MASK, b22_24) |
+          FIELD_PREP(SGX544_PCTL_B13_16_MASK, b13_16) |
+          (two_iters_small ? SGX544_PCTL_B25_FLAG : 0);
+}
+
 bool
 sgx544_pctl_window(uint32_t word1, unsigned temps, uint32_t *out)
 {
@@ -70,7 +147,7 @@ sgx544_pctl_window(uint32_t word1, unsigned temps, uint32_t *out)
 bool
 sgx544_pctl(unsigned temps, uint32_t *out)
 {
-   return sgx544_pctl_window(SGX544_PCTL_RAW_OTHER, temps, out);
+   return sgx544_pctl_iterated(temps, 0, 1, out);
 }
 
 bool
@@ -78,11 +155,11 @@ sgx544_pctl_iterated(unsigned temps, unsigned pa_regs, unsigned n_iters, uint32_
 {
    unsigned units = (temps + MAX2(pa_regs, SGX544_PIXEL_TASK_PA_REGS) +
                      SGX544_PCTL_WINDOW_REGS_PER_UNIT - 1) / SGX544_PCTL_WINDOW_REGS_PER_UNIT;
+   uint32_t word = sgx544_pctl_word(units, n_iters);
 
-   if (units > SGX544_PCTL_WINDOW_UNITS_MAX)
+   if (!word)
       return false;
-   *out = SGX544_PCTL_RAW_OTHER | (n_iters > 1 ? SGX544_PCTL_RAW_TWO_ITERS : 0) |
-          FIELD_PREP(SGX544_PCTL_WINDOW_MASK, units);
+   *out = word;
    return true;
 }
 

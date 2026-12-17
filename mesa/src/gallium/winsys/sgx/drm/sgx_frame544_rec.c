@@ -40,6 +40,47 @@
 /* the draw's varying words to stderr (a probe tool, SGX_VARY_DUMP set) */
 #define SGX544_VARY_DUMP_ENV "SGX_VARY_DUMP"
 
+/*
+ * SGX_FS_PCTL_OR=0x... (a probe tool): bits ORed into every fragment program's pixel control
+ * word, e.g. b22/b24 (0x01400000) or b25 on a one-DOUTI program (sgx2-spilling.md, "Tenth
+ * round"), to try a window's bits before they go in the table (sgx_frame544.c)
+ */
+static uint32_t
+sgx544_debug_pctl_or(void)
+{
+   const char *v = getenv("SGX_FS_PCTL_OR");
+
+   return v ? (uint32_t)strtoul(v, NULL, 0) : 0;
+}
+
+/*
+ * SGX_FS_PCTL_B25=auto|on|off (an A/B knob): b25 of a task with two or more DOUTIs as the
+ * table has it (auto: to 28 only), always (on, as before the bigwin A/B) or never (off)
+ */
+static uint32_t
+sgx544_debug_pctl_b25(uint32_t pctl, unsigned n_iters)
+{
+   const char *v = getenv("SGX_FS_PCTL_B25");
+
+   if (!v || n_iters < 2 || !strcmp(v, "auto"))
+      return pctl;
+   if (!strcmp(v, "on"))
+      return pctl | SGX544_PCTL_B25_FLAG;
+   if (!strcmp(v, "off"))
+      return pctl & ~SGX544_PCTL_B25_FLAG;
+   return pctl;
+}
+
+/* SGX_FS_PCTL_CLEAR=0x... (a probe tool): bits cleared from it first, e.g. b25 (0x02000000)
+ * on a two-DOUTI program past 28, where the table's b25 is a guess */
+static uint32_t
+sgx544_debug_pctl_clear(void)
+{
+   const char *v = getenv("SGX_FS_PCTL_CLEAR");
+
+   return v ? (uint32_t)strtoul(v, NULL, 0) : 0;
+}
+
 /* sgxws_target.pbe_format of a BGRA8888 target (sgx_resource_target): the
  * one the SGX544's frames store, the programs' word as it is
  * (SGX544_EOT_R0_CHAN_VAL_TARGET) */
@@ -724,8 +765,11 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
 
    if (!sgx544_pctl_iterated(win_temps, pa_regs, pctl_iters, &pctl))
       pctl = 0;
+   else
+      pctl = sgx544_debug_pctl_b25(pctl, pctl_iters);
    if (r->n_sa)
       pctl |= SGX544_PCTL_SECONDARY_FLAG;
+   pctl = (pctl & ~sgx544_debug_pctl_clear()) | sgx544_debug_pctl_or();
    h = sgx_fprint_u32(h, pctl);
 
    /* the draw's TA state block and state task, addresses zeroed */
@@ -1197,16 +1241,32 @@ sgxws_544_build(struct sgxws_ctx *c)
          /* never past the window the field reaches */
          win_temps += MIN2((unsigned)atoi(window_extra), room > used ? room - used : 0);
       }
-      if (!sgx544_pctl_iterated(win_temps, pa_regs,
-                                r->n_samples ? (r->samples[0].iterate && !r->samples[0].iter_f16 ? 2 : 1)
-                                             : r->n_iters,
-                                &pds[SGX544_OBJ_PCTL_WORD])) {
+      unsigned pctl_iters = r->n_samples ? (r->samples[0].iterate && !r->samples[0].iter_f16 ? 2 : 1)
+                                         : r->n_iters;
+
+      if (!sgx544_pctl_iterated(win_temps, pa_regs, pctl_iters, &pds[SGX544_OBJ_PCTL_WORD])) {
          mesa_loge("sgx: SGX544: a fragment program of %u temporaries and %u iterated "
                    "registers is past the pixel task's window", r->fs_temps, pa_regs);
          return -E2BIG;
       }
+      pds[SGX544_OBJ_PCTL_WORD] = sgx544_debug_pctl_b25(pds[SGX544_OBJ_PCTL_WORD], pctl_iters);
       if (r->n_sa)
          pds[SGX544_OBJ_PCTL_WORD] |= SGX544_PCTL_SECONDARY_FLAG;
+      if (s544_debug_draw())
+         /* SGX_DEBUG=draw: the window and its word, and whether its low bits are a guess */
+         mesa_logi("sgx: SGX544: draw %u pixel window %u registers (%u temporaries, %u pa, %u "
+                   "DOUTIs), control word 0x%08x%s",
+                   i, (unsigned)FIELD_GET(SGX544_PCTL_WINDOW_MASK, pds[SGX544_OBJ_PCTL_WORD]) *
+                         SGX544_PCTL_WINDOW_REGS_PER_UNIT,
+                   r->fs_temps, pa_regs, pctl_iters, pds[SGX544_OBJ_PCTL_WORD],
+                   sgx544_pctl_window_provisional(win_temps, pa_regs, pctl_iters) ? " (provisional)"
+                                                                                  : "");
+      if (sgx544_debug_pctl_or() || sgx544_debug_pctl_clear()) {
+         pds[SGX544_OBJ_PCTL_WORD] =
+            (pds[SGX544_OBJ_PCTL_WORD] & ~sgx544_debug_pctl_clear()) | sgx544_debug_pctl_or();
+         mesa_logi("sgx: SGX544: pixel control word 0x%08x (SGX_FS_PCTL_OR, SGX_FS_PCTL_CLEAR)",
+                   pds[SGX544_OBJ_PCTL_WORD]);
+      }
       pds[SGX544_OBJ_PRIMARY_WORD] = r->n_samples ? sgx544_pds_sized_word(pri_va, pri_data_words)
                                                       : sgx544_pds_primary_word(pri_va);
       sgx544_ta_block(pds, r->viewport, r->cull, block);

@@ -46,21 +46,52 @@
 /* ---- the pixel control word (background word 1, object word 1) ---------- */
 
 /*
- * b27-29: the pixel task's register window in units of four registers.
- * Temporaries count up from r0, the two primary attributes take the top
- * (pa0 at the window less two). Writes past the window are lost. A drawn
- * object's task takes its window from the object's own word 1, not the
- * background's (sgx544-a31.md, "The drawn object's register window").
+ * b27-31: the pixel task's register window in units of four registers, to 24
+ * units (96 registers, the stock driver's limit). Temporaries count up from
+ * r0, the two primary attributes take the top (pa0 at the window less two).
+ * Writes past the window are lost. A drawn object's task takes its window
+ * from the object's own word 1, not the background's (sgx544-a31.md, "The
+ * drawn object's register window"). b27-29 ran to 28 (sgx544-a31.md "The
+ * pixel window past 16"); b30-31 as the stock's 10, 14 and 18 at 40, 56 and
+ * 72, and our window of 72 kept r69 (the regwin round 2, 2026-12-17).
  */
-#define SGX544_PCTL_WINDOW_MASK            GENMASK(29, 27)
+#define SGX544_PCTL_WINDOW_MASK            GENMASK(31, 27)
 #define SGX544_PCTL_WINDOW_REGS_PER_UNIT   4u
-#define SGX544_PCTL_WINDOW_UNITS_MAX       7u  /* 28 registers, the field's 3 bits
-                                                  (sgx544-a31.md "The pixel window
-                                                  past 16") */
+#define SGX544_PCTL_WINDOW_UNITS_MAX       24u /* 96 registers */
 #define SGX544_PIXEL_TASK_PA_REGS          2u  /* pa0-pa1 at the window's top */
-/* The word's other bits as every working render has them (0x0801e000 with
- * a window of one unit). Copied, not understood. */
-#define SGX544_PCTL_RAW_OTHER              0x0001e000u
+/*
+ * The bits below the field that go with the window's size. Not understood:
+ * the stock's words by window (b17, the secondary flag, apart) are
+ *   24: b24, b13-16    40: b23, b13 b14 b16    56 and 72: b22, b13-15
+ * and its window of 4 with one DOUTI has b13-16 only, its window of 8 with
+ * two DOUTIs b22 b24 b25 b13-16. A window past 28 with b13-16 and none of
+ * b22-24 hung (regwin round 2: 0x9001e000 at 72), 0x9040e000 ran; a spilling
+ * program at a window of 28 with one DOUTI hung with b13-16 alone and ran with
+ * b22 and b24 added (the SGX_FS_PCTL_OR runs, 2026-12-17).
+ *
+ * b22-24 read as a field (the stock's 4, 2, 1 as the window grows, our small
+ * windows' 0 with one DOUTI and 5 with two); b13-16 as another (0xf, 0xb, 0x7).
+ */
+#define SGX544_PCTL_B22_24_MASK            GENMASK(24, 22)
+#define SGX544_PCTL_B22_24_VAL_SMALL       0u  /* windows to 20, one DOUTI */
+#define SGX544_PCTL_B22_24_VAL_TWO_ITERS   5u  /* b22 b24: windows to 28, two DOUTIs */
+#define SGX544_PCTL_B22_24_VAL_W24         4u  /* b24 */
+#define SGX544_PCTL_B22_24_VAL_W40         2u  /* b23 */
+#define SGX544_PCTL_B22_24_VAL_W56         1u  /* b22, also the stock's 72 */
+#define SGX544_PCTL_B13_16_MASK            GENMASK(16, 13)
+#define SGX544_PCTL_B13_16_VAL_W24         0xfu /* b13-16, every window to 24 */
+#define SGX544_PCTL_B13_16_VAL_W40         0xbu /* b13 b14 b16 */
+#define SGX544_PCTL_B13_16_VAL_W56         0x7u /* b13-15, also the stock's 72 */
+/* b25: with a second DOUTI in the stock's window of 8 (0x1341e000 against one DOUTI's
+ * 0x0801e000, whatever the sets' sizes); not in its words at 40-72. Set with two or more
+ * DOUTIs to 28 only: past it two DOUTIs with b25 hung at 40, 52 and 56 and ran without it
+ * (the bigwin A/B, 2026-12-17), though 32 and 36 ran with it. Copied, not understood */
+#define SGX544_PCTL_B25_SHIFT              25
+#define SGX544_PCTL_B25_FLAG               BITFIELD_BIT(SGX544_PCTL_B25_SHIFT)
+/* the largest window that keeps the small windows' bits with one DOUTI (b13-16 ran to 20) */
+#define SGX544_PCTL_SMALL_WINDOW_REGS      20u
+/* the largest window whose two-DOUTI word is the small windows' (0x3b41e000 at 28 ran) */
+#define SGX544_PCTL_TWO_ITERS_WINDOW_REGS  28u
 
 /* ---- the background block ----------------------------------------------- */
 
@@ -349,12 +380,8 @@
 #define SGX544_PRIMARY_DOUTU_W1_WORD       1u
 #define SGX544_PRIMARY_DOUTI_FIRST_WORD    3u
 #define SGX544_PRIMARY_CODE_WORD           12u
-/*
- * The pixel control word of a task with two DOUTIs: b22, b24 and b25 added
- * (0x1341e000 against one DOUTI's 0x0801e000, whatever the sets' sizes).
- * Copied, not understood; a two-DOUTI replay with the one-DOUTI word ran too.
- */
-#define SGX544_PCTL_RAW_TWO_ITERS          0x03400000u
+/* (the pixel control word of a task with two DOUTIs: to 28, SGX544_PCTL_B25_FLAG and
+ * SGX544_PCTL_B22_24_VAL_TWO_ITERS; past it the window's bits alone, above) */
 
 /* ---- sampling textures (sgx544-a31.md round 45) ----------------------------
  *

@@ -719,6 +719,73 @@ and the base of a spill must sit in r0-r15; if B16 passes and R16a's fault
 stays, the repeat steps the base, and the compiler's repeated spills keep the
 base outside, or use single-dword spills.
 
+### Third round (2026-12-17): the base field is fine; the repeat steps the base
+
+Results (coordinator, window 20, the gputime module, no flush):
+- **B8, B12, B15, B16 pass**: o0 right and page dword 0 right. The base field
+  reaches r16 with no repeat (**hardware**).
+- **R8a faults** at 0xbf800000 + 0x50 (-1.0f, the DCU), as R16a did at r7's
+  value + 0x50: a repeated `ld`/`st` with `[moe]` takes its address from other
+  registers than the named base.
+
+**Reading (probable).** ISA.md's repeat rule (SGX545, hardware for the ALU
+classes): with h21 (`moe`) set, a repeat steps **every operand** by the MOE
+increments, which are 1 at program start; `smlsi` (MOE control op 2) sets
+them per operand (dest, src0, src1, src2). For `ld` and `st` the base is src0,
+so iteration *i* reads its base from r(B + *i*): R8a's second iteration used
+r9 (-1.0f there), and the extra 0x50 is the offset operand stepping too. The
+compiler's own repeated memory words (`st.l.d sa0, sa10, pa0 [moe rpt=16]`,
+usse2-isa.md) are then either bracketed by an `smlsi` that holds the base, or
+rely on sa0..sa15 all holding the base. A1-A6's `rpt` assumptions were wrong
+for this reason, not because of the base field.
+
+**Why B's stores were in memory after round 1 and M1's not (guess).** The
+SLC is write-back: a line reaches memory when it is flushed **or evicted**.
+Whether one is evicted before the job ends depends on other traffic through
+the cache in that job (window 20 runs fewer instances at once, so a different
+amount of it), so a store being visible without a flush proves nothing either
+way. B8 at window 12 against M1 at window 20 would separate the window from
+the program; the flush (`slc_flush_done`) makes it deterministic.
+
+**Fourth round: the repeat's semantics** (base r8 = page by
+`--probe-page-reg=8`, r9 by the new `--probe-page-reg2=9:OFF` = page + OFF;
+window 20; data r0 = 0xcafe0100, r1 = 0xcafe0101):
+
+```
+P="--probe-page-reg=8 -m 1=0x2801e000 --probe-page-keep -n 2"
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh Q1 $P --probe-page-reg2=9:0
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh Q1 $P --probe-page-reg2=9:0x100
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh Q3 $P --probe-page-reg2=9:0x100
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh Q4 $P --probe-page-reg2=9:0x100
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh Q5 $P --probe-page-reg2=9:0x100
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh Q6 $P --probe-page-reg2=9:0x100
+```
+
+| probe | body | reading of the page |
+|---|---|---|
+| Q1 (9:0) | `st.a.d r8, #0, r0 [moe rpt=2]` | 0xcafe0100 at dword 0; 0xcafe0101 at dword 0 + k, k the offset's step |
+| Q1 (9:0x100) | the same, r9 = page + 0x100 | 0xcafe0101 at dword 64 + k: **the base steps**; at dword 1: it doesn't |
+| Q3 | the repeat without `moe` | what steps with h21 clear (no-moe addresses are base + 4) |
+| Q4 | `smlsi #0, #0, #0, #1` first (data steps only) | 0xcafe0101 over dword 0: the address doesn't step by itself; at dword 1: it does |
+| Q5 | `smlsi #0, #0, #1, #1` (offset and data step, base held) | dwords 0 and 1: the form a repeated spill wants |
+| Q6 | Q5's store, then `smlsi #1, #0, #1, #0` and `ld.a.d r0, r8, #0 [moe rpt=2]` | o0 0xcafe0111: the repeated reload |
+
+A base in pa or sa would step the same way under `moe` (the stepping is per
+operand, not per bank), so it isn't a separate probe; sa is also not
+reachable until the secondary's PDS fault is solved.
+
+**For the spiller.** Phase 2 emitted a whole pair as `rpt=2` with `[moe]` (the
+base would step to the next sa register on the second dword) and a single
+dword without `[moe]` (base + 4 x (offset + 1): consistent between store and
+load, but one dword past the slot, so the last slot overran the scratch
+size). It now emits one word a dword, each `[moe]`, no repeat
+(`S2_SPILL_RPT`, `s2_spill_pair()`): `st.l.d saB, #2k, rLo [moe]; st.l.d
+saB, #2k+1, rHi [moe]`, the form B8-B16 confirm. The 18 spilling dEQP
+programs recompile and agree with their unspilled forms in the simulator (20
+runs each); the unit tests pass. A repeated spill of a contiguous group needs the `smlsi` form Q5/Q6 confirm,
+before the word, and the MOE state restored after it if later code relies on
+the default; until Q5 and Q6 pass, the compiler keeps single dwords.
+
 ## Group B: calibration
 
 | probe | body | measures |

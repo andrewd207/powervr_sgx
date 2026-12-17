@@ -3925,6 +3925,12 @@ the probe page's address in a temporary by a `limm`; probes in
   base inside the repeat's range (A5rg: base r6, `rpt=8` into r0-r7) is overwritten by
   the load, as expected. The single-dword probes B8, B12, B15 and B16 and the repeats R8a
   and R8l settle it.
+- **The base field reaches r16; a repeat steps the base** (**hardware** for the first, B8,
+  B12, B15 and B16 at window 20 all pass; **probable** for the second): R8a's `rpt=8` with
+  base r8 faulted at r9's value (-1.0f) + 0x50, as ISA.md's MOE rule predicts (with `moe`
+  every operand, src0 the base included, steps by the MOE increments, 1 at program start).
+  Probes Q1-Q6 (sgx2-spilling.md, "Third round") test it and the `smlsi` form that holds the
+  base.
 ### Varyings: the iteration list (C 2026-12-15)
 
 **Status: spec side. Nothing here has run on the GPU.** How a fragment program tells

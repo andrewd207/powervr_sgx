@@ -162,6 +162,7 @@
  *              secondary program, no b17 (use it where --probe-page-sa's secondary faults)
  *   --probe-page-keep the page zeroed once, not every round: with -n 2 the report after round 2
  *              shows what round 1 stored once the next kick's cache flush wrote it back
+ *   --probe-page-reg2=M:OFF a second register, rM = the page + OFF bytes (a second limm)
  *   --probe-reps=N (a probe tool) the render N times (1..PROBE_REPS_MAX); prints the wall time of
  *              each submit-and-wait as min, median and max, and, when the module samples job
  *              times (a31-gputime's module: the blit sets its job_timing parameter for the
@@ -1242,6 +1243,12 @@ static int probe_page_reg = -1;
  * and the page report after round 2 shows round 1's stores (-n 2).
  */
 static int probe_page_keep;
+/*
+ * --probe-page-reg2=M:OFF: a second register, rM = the page + OFF bytes, by a second limm after
+ * --probe-page-reg's (for the repeat probes: which base register an iteration reads).
+ */
+static int probe_page_reg2 = -1;
+static uint32_t probe_page_reg2_off_bytes;
 static struct buf pageb;
 
 /*
@@ -1409,6 +1416,12 @@ static uint32_t probe_build(void)
 		uint32_t w[PROBE_LIMM_WORDS];
 
 		sgxtex_usse2_limm(w, (uint32_t)probe_page_reg, pageb.va);
+		probe_add(w[PROBE_LOW_WORD], w[PROBE_HIGH_WORD] | SKIPINV);
+	}
+	if (probe_page_reg2 >= 0) {	/* --probe-page-reg2: rM = the page + OFF */
+		uint32_t w[PROBE_LIMM_WORDS];
+
+		sgxtex_usse2_limm(w, (uint32_t)probe_page_reg2, pageb.va + probe_page_reg2_off_bytes);
 		probe_add(w[PROBE_LOW_WORD], w[PROBE_HIGH_WORD] | SKIPINV);
 	}
 	for (uint32_t i = 0; i < probe_inst_n; i += PROBE_WORDS_PER_INST)
@@ -4146,6 +4159,7 @@ int main(int argc, char **argv)
 		{ "probe-times", required_argument, NULL, 0x114 },
 		{ "probe-page-reg", required_argument, NULL, 0x115 },
 		{ "probe-page-keep", no_argument, NULL, 0x116 },
+		{ "probe-page-reg2", required_argument, NULL, 0x117 },
 		{ 0 },
 	};
 
@@ -4207,6 +4221,18 @@ int main(int argc, char **argv)
 			break;
 		case 0x114: probe_times_file = optarg; break;
 		case 0x116: probe_page_keep = 1; break;
+		case 0x117: {	/* --probe-page-reg2=M:OFF */
+			char *e;
+
+			probe_page_reg2 = (int)strtoul(optarg, &e, 0);
+			probe_page_reg2_off_bytes = *e == ':' ? (uint32_t)strtoul(e + 1, &e, 0) : 0;
+			if (*e || probe_page_reg2 > (int)PROBE_PAGE_REG_MAX || probe_page_reg2_off_bytes >= PROBE_PAGE_BYTES) {
+				fprintf(stderr, "powervr_sgx_blit: --probe-page-reg2 takes M:OFF, r0-r%u, OFF below 0x%x\n",
+					PROBE_PAGE_REG_MAX, PROBE_PAGE_BYTES);
+				return 2;
+			}
+			break;
+		}
 		case 0x115:	/* --probe-page-reg=N */
 			probe_page_reg = (int)strtoul(optarg, NULL, 0);
 			if (probe_page_reg > (int)PROBE_PAGE_REG_MAX) {
@@ -4556,7 +4582,7 @@ int main(int argc, char **argv)
 	 * probe_prog and uploads with the static programs (0x000-0x200, once: a later upload
 	 * below that end is refused). So the probe is read and built before programs().
 	 */
-	if (probe_page_sa >= 0 || probe_page_reg >= 0) {
+	if (probe_page_sa >= 0 || probe_page_reg >= 0 || probe_page_reg2 >= 0) {
 		/* before the probe's build (--probe-page-reg's limm) and programs() (the secondary) */
 		if (!core_cfg.usse2)
 			die("--probe-page-sa and --probe-page-reg are for the SGX544", EINVAL);

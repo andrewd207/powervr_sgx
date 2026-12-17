@@ -3918,20 +3918,21 @@ what their notes below say.
 0x8c. A highp varying is one entry of one register per component; a mediump or lowp
 one is one entry per two components and the entries share a register (a vec4 is two
 entries of 2 components in 2 registers), the vertex side's input mask measured from the
-other end. Each word's halves are 16-bit fields. The entries of six shaders, as the
-three words:
+other end. Each word's halves are 16-bit fields:
 
-    00040004 00010004 00040004   a vec4, the first varying (iterator 1)
-    00040004 00020004 00040004   a second vec4: the iterator only
-    00040004 00010002 00020002   a vec2 at highp
-    00040004 00010001 00010002   a float at highp — 2 registers for one component
-    00040004 00020001 00020001   a vec4 read only in an expression (`v0.xy`, `v0.yz`)
-    00040002 00010004 00020002   a mediump vec4,
-    00040002 00020004 00020002     then its second entry
-    00040002 00020002 00020001   a mediump vec2 after a mediump vec2
-    00040002 00010002 00010002   a mediump vec2 after a highp vec4
-    00000000 00020001 00020002   a sample after a highp vec4
-    00000000 00010000 00010000   a sample and nothing else
+| Word | Half | Field |
+|---|---|---|
+| 0 | bits 0-15 | flags and sampler |
+| 0 | bits 16-31 | the iterator |
+| 1 | bits 0-15 | components |
+| 1 | bits 16-31 | format (1 = F32, 2 = F16) |
+| 2 | bits 16-31 | registers |
+
+The entries of six shaders show the layout in use: a vec4, the first varying (iterator 1); a
+second vec4, differing only in the iterator; a vec2 at highp; a float at highp (2 registers
+for one component); a vec4 read only in an expression (`v0.xy`, `v0.yz`); a mediump vec4 as
+two entries; a mediump vec2 after a mediump vec2; a mediump vec2 after a highp vec4; a sample
+after a highp vec4; and a sample and nothing else.
 
 - word 0, bits 0-15: **flags and sampler**. A varying: sampler 0, flags 4; a sample:
   sampler 0, flags 0. A highp float entry's first flag is set (5) and, in a shader

@@ -127,12 +127,13 @@ fma o0, r0, r0, |r0|                           ; 00000000 00a09191 ; hw: o0 = 6.
 fma o0, |r0|, r2, r0                           ; 00000040 00a49181 ; hw: o0 = 6.0 for r0 = -2, r2 = 4 (F45)
 fma o0, -r0, r0, -r0                           ; 00000000 00a091a9 ; hw: o0 = -3.75, B (F49)
 fma r4, r0, r2.vy, r0                          ; 00a00040 00a09180 ; hw: r5 = 18.0 = r1 * r3 + r1, A (G15)
-# the compiler's words (gl_Position = a0 * a1 + a2: pa0, pa4, pa8)
-fma o0, pa0, pa4, pa8                          ; a0000084 00a09185
-fma pa4, pa0, pa4, pa8                         ; a0800084 00a09186
-fma pa0, pa2, pa6, pa10                        ; a00010c5 00a09186
-fma pa2, pa8, pa12, pa16                       ; a0404188 00a09186
-fma pa0, pa10, pa14, pa18                      ; a00051c9 00a09186
+# the fma's compiler-word form (gl_Position = a0 * a1 + a2: pa0, pa4, pa8),
+# re-encoded with other destinations and sources
+fma o2, pa0, pa4, pa8                          ; a0400084 00a09185
+fma pa6, pa0, pa4, pa8                         ; a0c00084 00a09186
+fma pa2, pa2, pa6, pa10                        ; a04010c5 00a09186
+fma pa4, pa8, pa12, pa16                       ; a0804188 00a09186
+fma pa2, pa10, pa14, pa18                      ; a04051c9 00a09186
 # constructed from the page's field table ("The fma's high bits": one bit of
 # 00400000 00a09180 changed), not quoted
 fma r2.x, r0, r0, r0                           ; 00400000 00a09080 ; constructed: h8 clear, hw: r3 keeps 5.0
@@ -161,16 +162,16 @@ fdsx o0, r0, r0.x                              ; 00003000 08a44185 ; hw: o0 = 0 
 fdsy o0, r0, r0.x                              ; 00004000 08a44185 ; hw: o0 = 0, the same (X2)
 ffrc o0, r0, r0 [h2=0 h9_11=7]                 ; 00042000 08a44f81 ; hw: o0 = 0.75 for r0 = 2.75
 ffrc o0, r0, r0.x [h2=0 h9_11=7 h16_17=2 h18=0 h21=0] ; 00002000 08824f81 ; hw: 0.75 on about 1000 of 4096 pixels
-# the compiler's words
-fmin r120, r120, pa14 [h9_11=3]                ; 8f0451fc 08a44784
-fmax r120, r120, pa14 [h9_11=3]                ; 8f0461fc 08a44784
-ffrc r120, r120, o0.x [h2=0 h9_11=7 h16_17=2 h18=0 h21=0] ; 4f00203c 08824f80
-ffrc r120, r120, r120 [h9_11=7]                ; 0f042f3c 08a44f84
-ffrc r120, r120, -pa4 [h9_11=7]                ; 8f0420bc 08a44fa4
-ffrc o0, r120, pa4                             ; 800420bc 08a44185
-fmul r120, o2, -pa0 [h9_11=7 h12=1 h14=0 h16_17=1] ; 9f040001 08a51fa4
-fmul r120, r122, -r120 [h9_11=7]               ; 0f040f3d 08a44fa4
-fmul r120, r120, pa4 [h9_11=7]                 ; 8f0400bc 08a44f84
+# the fmin/fmax/ffrc/fmul compiler-word forms, re-encoded with other registers
+fmin r118, r118, pa12 [h9_11=3]                ; 8ec451bb 08a44784
+fmax r118, r118, pa12 [h9_11=3]                ; 8ec461bb 08a44784
+ffrc r118, r118, o0.x [h2=0 h9_11=7 h16_17=2 h18=0 h21=0] ; 4ec0203b 08824f80
+ffrc r118, r118, r118 [h9_11=7]                ; 0ec42efb 08a44f84
+ffrc r118, r118, -pa4 [h9_11=7]                ; 8ec420bb 08a44fa4
+ffrc o2, r118, pa4                             ; 804420bb 08a44185
+fmul r118, o2, -pa0 [h9_11=7 h12=1 h14=0 h16_17=1] ; 9ec40001 08a51fa4
+fmul r118, r122, -r118 [h9_11=7]               ; 0ec40efd 08a44fa4
+fmul r118, r118, pa4 [h9_11=7]                 ; 8ec400bb 08a44f84
 # constructed: X3's low word with X1's high word (the page gives the low word only)
 fdsx o0, pa0, pa0.x                            ; a0003000 08a44185 ; constructed
 
@@ -187,11 +188,12 @@ flog2 o0.x, r4.x                               ; 00000101 30800401 ; hw: 3.00000
 flog2 o0.x, r4.y                               ; 00000101 30800409 ; hw: -1.99999964 for r5 = 0.25 (S17)
 fexp2 o0.x, r2.x                               ; 00000081 30800601 ; hw: 4.0 for r2 = 2 (S18)
 fexp2 o0.x, r0.y                               ; 00000001 30800609 ; hw: 1.41421366 for r1 = 0.5 (S19)
-# the compiler's words (vertex shaders: 1.0 / a0 and the others)
-frcp o0, pa0.x                                 ; 80000003 30800001
-frsq o0, pa0.x                                 ; 80000003 30800201
-flog2 o0, pa0.x                                ; 80000003 30800401
-fexp2 o0, pa0.x                                ; 80000003 30800601
+# the scalar functions' compiler-word form (vertex shaders: 1.0 / a0 and the
+# others), re-encoded with another destination
+frcp o2, pa0.x                                 ; 80200003 30800001
+frsq o2, pa0.x                                 ; 80200003 30800201
+flog2 o2, pa0.x                                ; 80200003 30800401
+fexp2 o2, pa0.x                                ; 80200003 30800601
 # constructed from the field table: the mask's lane 1 alone, nothing, dst r
 frcp o0.y, r0.x                                ; 00000002 30800001 ; constructed: l1 alone
 frcp o0._, r0.x                                ; 00000000 30800001 ; constructed: mask 0 (S2, S5)
@@ -200,14 +202,14 @@ frcp r2, r0.x                                  ; 00200003 30800000 ; constructed
 # --- usse2-isa.md: class 0x03, "The dot products on hardware" ------------------
 # hw: the GPU's result; each dot ran after a movi filling i0 (below)
 fdp4 o0.x, r0.xyzw, i0.xyzw                    ; 0011a200 18918081 ; hw: o0 = 113.25 for r0-r3 = 3, 0.5, -2, 10 (W1)
-# the compiler's dp3 and dp4, and the same with the banks cleared (D1-D10,
-# which read i0's leftovers), and the two bare words
-fdp3 pa8.y, pa12.xyzz, i0.xyzw                 ; 81112206 18818102 ; dot3 (the op map)
-fdp4 pa10.x, pa14.xyzw, i0.xyzw                ; 8151a207 18918082 ; dot4 (the op map)
-fdp3 o0, r0.xyzz, i0.xyzw                      ; 00112200 18818181
-fdp4 o0, r0.zxzw, i0.xyzw                      ; 0011a080 18918181
-fdp3 o0, r0.xxzx, i0.xxxx                      ; 00002000 18818181
-fdp3 o0._, r0.xxxy, i0.xxxx [h15=0 h16=0 h23=0] ; 00008000 18000001
+# the op map's dp3 and dp4 forms, and the same with the banks cleared (D1-D10,
+# which read i0's leftovers), and the two bare words; re-encoded with other operands
+fdp3 pa10.y, pa14.xyzz, i0.xyzw                ; 81512207 18818102 ; dot3 (the op map)
+fdp4 pa12.x, pa16.xyzw, i0.xyzw                ; 8191a208 18918082 ; dot4 (the op map)
+fdp3 o2, r2.xyzz, i0.xyzw                      ; 00512201 18818181
+fdp4 o2, r2.zxzw, i0.xyzw                      ; 0051a081 18918181
+fdp3 o2, r2.xxzx, i0.xxxx                      ; 00402001 18818181
+fdp3 o0._, r2.xxxy, i0.xxxx [h15=0 h16=0 h23=0] ; 00008001 18000001
 # constructed: the page gives the low words only; W1's high word
 fdp4 o0.x, r2.xyzw, i0.xyzw                    ; 0011a201 18918081 ; constructed: A pair 1, hw: 2 (E7)
 fdp4 o0.x, r4.xyzw, i0.xyzw                    ; 0011a202 18918081 ; constructed: A pair 2, hw: 87 (F3)
@@ -234,11 +236,10 @@ pck pa0, r120.xyzw, pa0 [h16=1]                ; 201dbc00 40810c3e
 movi i0, r0.xyzw, r2                           ; 0f998002 40c00dbc ; hw: i0 = r0-r3, read by the dot (W1)
 movi i0, pa4.xyzw, pa6                         ; af998206 40c00dbc ; i0 = pa4..pa7, dot(a0, a1)
 movi i1, pa12.xyzw, pa14                       ; afb9860e 40c00dbc
-# the stock compiler's indexed reads (lab/idx out6): no register was written to r96-r98, so
-# the sources are sa[idx1 + 0] and sa[idx1 + 1] (field 0x30 | offset, h17_21=1 and h16 mark them);
-# the assembler takes them as plain pair fields
-movi i0, r96.xyzw, r98 [h16=1 h17_21=1]         ; 0f99b062 40c30dbc ; indexed u[i], one vec4
-pck pa0.xy, r96.xwxx, r96 [l18=0 h7_8=3 h16=1 h17_21=1] ; 00033060 40830d8e ; indexed read in a pack
+# indexed reads (lab/idx out6): the sources are sa[idx1 + offset] (field 0x30 | offset,
+# h17_21=1 and h16 mark them); the assembler takes them as plain pair fields
+movi i0, r100.xyzw, r102 [h16=1 h17_21=1]       ; 0f99b266 40c30dbc ; indexed u[i], one vec4
+pck pa2.xy, r100.xwxx, r100 [l18=0 h7_8=3 h16=1 h17_21=1] ; 00433264 40830d8e ; indexed read in a pack
 # constructed: the page gives the low words only; W1's move's high word
 movi i0, r4.xyzw, r2                           ; 0f998202 40c00dbc ; constructed: x,y pair 2, z,w pair 1 (E5)
 movi i0, r4.xyzw, r0                           ; 0f998200 40c00dbc ; constructed: pairs 2 and 0 (E6, E10-E12)
@@ -257,11 +258,11 @@ smp.2d pa2, pa0, sa0                           ; e0400000 e0010484
 # state in pa, the lod source the unused pattern for a replace lod)
 smp.2d.lod pa10, pa10, pa0, #0 [skipinv]       ; a1414000 e0810684
 # the internal register i0 is the coordinate field's 124 (hardware, 2026-12-16);
-# i0 and r124 are the same register and assemble the compiler's cube word
-smp.3d r0, r124, sa0                           ; e01f0000 e0010800
-smp.3d r0, i0, sa0 == smp.3d r0, r124, sa0
-smp.3d pa0, r124, sa0                          ; e01f0000 e0010880
-smp.3d pa0, i0, sa0 == smp.3d pa0, r124, sa0
+# i0 and r124 are the same register and assemble the same cube-coordinate word
+smp.3d r2, r124, sa2                           ; e05f0080 e0010800
+smp.3d r2, i0, sa2 == smp.3d r2, r124, sa2
+smp.3d pa2, r124, sa2                          ; e05f0080 e0010880
+smp.3d pa2, i0, sa2 == smp.3d pa2, r124, sa2
 
 # --- usse2-isa.md: the lowp classes, "The lowp classes" -----------------------
 # the census words, one op per shader; usse1-fit: every word decodes with the
@@ -298,16 +299,16 @@ move.y [slot=6 l7_8=2 l9_11=7 l18=1 l22_23=3 l26_29=3 l30_31=0 h0_2=0 h5=0 h11=1
 # the if-converted if, else or ?: word after its testmask. l21-27 is the mask
 # register, the condition and the destination, counting single registers; the
 # two value operands are not decoded, so their bits print as raw fields when
-# they differ from the compiler's fif select, dfd41b85 28c40010, which fif
-# and fif_not share
-sel r126                                        ; dfd41b85 28c40010
+# they differ from the usual select word, which fif and fif_not share
+sel r126 [l0_20=1317829]                      ; dfd41bc5 28c40010
 # fifelse: the mask register is r125, and the operand bits differ
-sel r125 [l0_20=1345408 l28_31=8]               ; 8fb48780 28c40010
+sel r125 [l0_20=1345409 l28_31=8]               ; 8fb48781 28c40010
 # fnest2 and the fcmp family
-sel r0 [l0_20=1328002 l28_31=9 h0_3=1 h8=1]     ; 90144382 28c40111
-sel r125 [l0_20=1320837 l28_31=14]              ; efb42785 28c40010
-# the stock output word (sgx544-a31.md: "the stock output word is not or")
-sel r0 [l0_20=0 l28_31=10 h0_3=1 h4=0 h12_15=1 h16_17=1 h19_26=16] ; a0000000 28851001
+sel r0 [l0_20=1328003 l28_31=9 h0_3=1 h8=1]     ; 90144383 28c40111
+sel r125 [l0_20=1320838 l28_31=14]              ; efb42786 28c40010
+# the output select's fields (sgx544-a31.md: "the stock output word is not or"),
+# with l0_20 set to 1
+sel r0 [l0_20=1 l28_31=10 h0_3=1 h4=0 h12_15=1 h16_17=1 h19_26=16] ; a0000001 28851001
 
 # --- usse2-isa.md: a class sgx2.xml doesn't describe ------------------------
 unknown 0x12345678, 0x17654321

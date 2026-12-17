@@ -1162,9 +1162,11 @@ So on a31-bigwin:
   stays to try bits before they go in the table.
 
 With the window at 96 none of the dEQP programs that spilled at 28 spills any more (a
-PC compile through the driver's pipeline, `sgx_pcrepro`): M and N take 28 and 26
-temporaries (windows of 32), the integer divisions 26 to 46 (32 to 56), the matrix
-conversions 16 to 26 with 16 pa (32 to 44). **open**: the provisional windows (28,
+PC compile through the driver's pipeline, `sgx_pcrepro`): M and N take 26
+temporaries (windows of 32), the integer divisions 24 to 46 (32 to 56), the matrix
+conversions 14 to 20 with 16 pa (32 to 36). The scheduler's search still aims for a
+window of 28 (`S2_SCHED_WINDOW_REGS`), so a program that fitted 28 before keeps its
+words; only those past it take a larger window. **open**: the provisional windows (28,
 32-36, 44-52, 60-68, 76-96) on hardware, and whether one DOUTI at 28 runs with b24
 alone (the stock's 24) or needs b22 as well.
 

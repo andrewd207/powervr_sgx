@@ -71,6 +71,10 @@
  * room for one vec4 attribute.
  */
 #define S2_WINDOW_MAX_REGS 96 /* SGX544_PCTL_WINDOW_UNITS_MAX fours */
+/* the window the scheduler's search still aims for: 28, the window every program ran
+ * in before b30-31 (and a small window leaves room for more tasks); past it a program
+ * takes a larger window rather than spilling */
+#define S2_SCHED_WINDOW_REGS 28
 #define S2_WINDOW_PA_PAIR_REGS 2
 /* SGX544_VDM_DRAW_WINDOW_REGS_MAX's value: 36 to 64 confirmed on hardware */
 #define S2_VERTEX_WINDOW_MAX_REGS 64
@@ -4008,7 +4012,7 @@ s2_sched_budget(struct s2_ctx *s)
 
    if (c->stage == MESA_SHADER_VERTEX)
       return S2_VERTEX_MAX_TEMPS;
-   unsigned window = s2_pixel_window_regs(s);
+   unsigned window = MIN2(s2_pixel_window_regs(s), S2_SCHED_WINDOW_REGS);
    unsigned pa = MAX2(c->n_pa_inputs, S2_WINDOW_PA_PAIR_REGS);
    return pa >= window ? 0 : window - pa;
 }

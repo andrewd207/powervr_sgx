@@ -580,6 +580,8 @@ struct sgx_shader {
    unsigned spill_sa;
    /* and with a key (n_spill_key), the bytes each key's slot takes (a power of two) */
    unsigned spill_slot_bytes;
+   /* the spill form, in words, and its first spill word's disassembly (SGX_DEBUG=draw) */
+   char spill_form[256];
    char *log;     /* listing / errors (malloc'd) */
 };
 

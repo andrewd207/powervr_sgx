@@ -980,6 +980,13 @@ DUMP=1 $S L1 $P     # S = 16 in the offset register: o0 0 on all 4096 if each in
 DUMP=1 $S L0 $P     # A/B: S = 0 in the high half: the shared result expected
 ```
 
+**Tablet (2026-12-17, a7a4c930):** the sized secondary fixed the fault (R8 with
+`--probe-page-sa=8`: 4096/4096); `mat4_fragment` **passes** with `SGX_SPILL=1
+SGX_SPILL_MODE=l` and with `SGX_SPILL_KEY=23:9,24:4,18:0,45:0`, no faults. The two
+logs were identical (S = 32 either way), so `SGX_DEBUG=draw` now prints the form ("l-mode,
+S=…", "a-mode key g…", "shared") and the first spill word's disassembly. L1/L0 were
+13 words, over the copy's slot; now 11 (no leading `limm o0`, the token g24 alone).
+
 L1/L0: base r0 = page | g45 << 12 | g17 << 10 (64·16 = 1 KiB regions), r1
 = S << 16, an `l` store of g23 << 5 | g24 and its load back; o0 = loaded xor
 stored. The histogram's 0 count is the instances that read their own; the

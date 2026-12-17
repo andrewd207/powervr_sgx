@@ -3741,6 +3741,8 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 #define S2_SPILL_LOCAL_SLOT_SHIFT     16u /* `l` offset register: the slot bytes in the high half */
 #define S2_SPILL_LOCAL_SLOT_MIN_BYTES 16u /* S, a multiple of 16 (usse2-isa.md) */
 #define S2_SPILL_LOCAL_REGION_SLOTS   64u /* a region is 64 x S bytes */
+#define S2_SPILL_LOCAL_SCRATCH_SLOTS  512u /* 8 regions */
+#define S2_SPILL_FORM_TEXT_BYTES      160u
 #define S2_SPILL_LOCAL_HIGH_SHIFT     2u  /* the region key: g45 x 4 + g17 */
 #define S2_G_PIPE                     17u
 #define S2_G_SLOT_HIGH                45u
@@ -3845,6 +3847,8 @@ s2_new_ins(struct s2_ctx *s, enum sgx2_isa_opc opc)
    i->in.opc = opc;
    return i;
 }
+
+static void s2_spill_describe(struct s2_ctx *s, struct sgx_shader *out);
 
 /* a spill word's mode: `l` with SGX_SPILL_MODE=l, `a` from a keyed base, else `l` (shared) */
 static unsigned
@@ -5133,6 +5137,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    out->spill_dwords = s->n_spill_slots * S2_SPILL_SLOT_DWORDS;
    out->spill_sa = s->n_spill_slots ? s->spill_sa : 0;
    out->spill_slot_bytes = s->n_spill_slots ? s->spill_slot_bytes : 0;
+   out->spill_form[0] = 0;
    out->uniform_dwords_read = s->uniform_dwords_read;
 
    /* the constant table: one f32 record per uniform component read, its
@@ -5229,7 +5234,45 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          .flat = it->flat,
       };
    }
+   s2_spill_describe(s, out);
    return s2_dump(s, out);
+}
+
+/* sgx_shader.spill_form: which spill form the program uses, and its first spill word */
+static void
+s2_spill_describe(struct s2_ctx *s, struct sgx_shader *out)
+{
+   const struct sgx_compile_options *o = s->c->opts;
+   char first[S2_SPILL_FORM_TEXT_BYTES] = "none found";
+   int n;
+
+   if (!s->n_spill_slots)
+      return;
+   for (unsigned k = 0; k < out->n_code; k++) {
+      char text[S2_SPILL_FORM_TEXT_BYTES];
+
+      if (sgx2_disasm_one(out->code[k], SGX2_ISA_CORE_SGX544, text, sizeof(text)) &&
+          (!strncmp(text, "st.", 3) || !strncmp(text, "ld.", 3))) {
+         snprintf(first, sizeof(first), "%s", text);
+         break;
+      }
+   }
+   if (s->spill_local)
+      n = snprintf(out->spill_form, sizeof(out->spill_form),
+                   "l-mode, S=%u, regions 8x64*S (4*g45+g17), scratch %u bytes",
+                   s->spill_slot_bytes, S2_SPILL_LOCAL_SCRATCH_SLOTS * s->spill_slot_bytes);
+   else if (s->spill_keyed) {
+      n = snprintf(out->spill_form, sizeof(out->spill_form), "a-mode key");
+      for (unsigned k = 0; k < o->n_spill_key && n > 0 && (size_t)n < sizeof(out->spill_form); k++)
+         n += snprintf(out->spill_form + n, sizeof(out->spill_form) - n, "%sg%u:%u", k ? "," : " ",
+                       o->spill_key_g[k], o->spill_key_shift[k]);
+      if (n > 0 && (size_t)n < sizeof(out->spill_form))
+         n += snprintf(out->spill_form + n, sizeof(out->spill_form) - n, ", %u bytes a key",
+                       s->spill_slot_bytes);
+   } else
+      n = snprintf(out->spill_form, sizeof(out->spill_form), "shared (l-mode, immediate offsets, no key)");
+   if (n > 0 && (size_t)n < sizeof(out->spill_form))
+      snprintf(out->spill_form + n, sizeof(out->spill_form) - n, "; first spill word: %s", first);
 }
 
 static int

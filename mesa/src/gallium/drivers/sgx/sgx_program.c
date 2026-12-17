@@ -5459,8 +5459,8 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       if (out->spill_slot_bytes)
          so->prog.pa544 = MAX2(so->prog.pa544, out->n_pa);
       if (out->spill_dwords)
-         SGX_DBG(DRAW, "SGX544: the pixel program spills %u dwords an instance, its base in sa%u, %u bytes a key\n",
-                 out->spill_dwords, out->spill_sa, out->spill_slot_bytes);
+         SGX_DBG(DRAW, "SGX544: the pixel program spills %u dwords an instance, its base in sa%u: %s\n",
+                 out->spill_dwords, out->spill_sa, out->spill_form);
    }
    if (out->dep_tex_read && !vertex)
       for (unsigned k = 0; k < out->n_code; k++)

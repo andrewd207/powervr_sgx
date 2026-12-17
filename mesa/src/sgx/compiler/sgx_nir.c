@@ -190,6 +190,30 @@ usse2_nir_options(void)
    return &options_usse2;
 }
 
+/* Native integers: the hardware has 32-bit shifts and masks, so the
+ * power-of-two and bitwise rules in nir_opt_algebraic may run, and isign
+ * stays one op for the backend. The float path keeps the options above. */
+static nir_shader_compiler_options options_native, options_usse2_native;
+
+static void
+init_options_native(void)
+{
+   options_native = options;
+   options_native.lower_bitops = false;
+   options_native.lower_isign = false;
+   options_native.lower_uadd_sat = true;
+   options_usse2_native = options_native;
+   options_usse2_native.lower_ftrunc = false;
+}
+
+static const nir_shader_compiler_options *
+native_nir_options(bool usse2)
+{
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   util_call_once(&once, init_options_native);
+   return usse2 ? &options_usse2_native : &options_native;
+}
+
 const nir_shader_compiler_options *
 sgx_nir_options_ht(void)
 {
@@ -4583,7 +4607,9 @@ sgx_lower(struct sgx_ctx *c)
 
    /* the caller creates the shader with sgx_nir_options() */
    assert(s->options == &options);
-   if (c->opts->usse2)
+   if (c->opts->native_integers)
+      s->options = native_nir_options(c->opts->usse2);
+   else if (c->opts->usse2)
       s->options = usse2_nir_options();
    NIR_PASS(_, s, nir_shader_alu_pass, copysign_instr,
             nir_metadata_control_flow, NULL);
@@ -4689,8 +4715,12 @@ sgx_lower(struct sgx_ctx *c)
    optimize(s);
    NIR_PASS(_, s, lower_sincos, c->opts->sgx530 || c->opts->usse2);
    if (c->opts->native_integers) {
-      /* no integer divide: a reciprocal and a fix-up */
       bool idiv = false;
+      NIR_PASS(idiv, s, nir_opt_idiv_const, 32);
+      if (idiv)
+         optimize(s);
+      /* no integer divide: a reciprocal and a fix-up */
+      idiv = false;
       NIR_PASS(idiv, s, nir_lower_idiv,
                &(nir_lower_idiv_options){.allow_fp16 = false});
       if (idiv)

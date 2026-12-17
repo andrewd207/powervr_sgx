@@ -2863,6 +2863,166 @@ TEST_F(sgx2_compile_test, int_if_condition)
       "or o0, r4, #0 [skipinv]\n"
    );
 }
+/* native integers: power-of-two multiply is a shift; find_lsb on the
+ * constant folds away in nir_opt_constant_folding */
+TEST_F(sgx2_compile_test, int_mul2_is_shl)
+{
+   int_begin();
+   int_store(nir_imul_imm(&b, int_x(), 2));
+   expect_text(
+      "limm r0, #1 [skipinv]\n"
+      "shl r2, pa0, r0 [skipinv]\n"
+      "or o0, r2, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_mul8_is_shl)
+{
+   int_begin();
+   int_store(nir_imul_imm(&b, int_x(), 8));
+   expect_text(
+      "limm r0, #3 [skipinv]\n"
+      "shl r2, pa0, r0 [skipinv]\n"
+      "or o0, r2, #0 [skipinv]\n"
+   );
+}
+/* a negative power of two: ishl then ineg (find_lsb(iabs(-8)) folds to 3) */
+TEST_F(sgx2_compile_test, int_mulneg8_is_shl_ineg)
+{
+   int_begin();
+   int_store(nir_imul_imm(&b, int_x(), -8));
+   expect_text(
+      "limm r0, #3 [skipinv]\n"
+      "shl r2, pa0, r0 [skipinv]\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r4, #1 [skipinv]\n"
+      "ima32 r6, r0, r4, -r2 [skipinv]\n"
+      "or o0, r6, #0 [skipinv]\n"
+   );
+}
+/* unsigned divide by a power of two: one shift */
+TEST_F(sgx2_compile_test, int_udiv4_is_shr)
+{
+   int_begin();
+   int_store(nir_udiv(&b, int_x(), nir_imm_int(&b, 4)));
+   expect_text(
+      "limm r0, #2 [skipinv]\n"
+      "shr r2, pa0, r0 [skipinv]\n"
+      "or o0, r2, #0 [skipinv]\n"
+   );
+}
+/* signed and unsigned modulo by a power of two: a mask */
+TEST_F(sgx2_compile_test, int_imod16_is_mask)
+{
+   int_begin();
+   int_store(nir_imod(&b, int_x(), nir_imm_int(&b, 16)));
+   expect_text(
+      "limm r0, #15 [skipinv]\n"
+      "and r2, pa0, r0 [skipinv]\n"
+      "or o0, r2, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_umod16_is_mask)
+{
+   int_begin();
+   int_store(nir_umod(&b, int_x(), nir_imm_int(&b, 16)));
+   expect_text(
+      "limm r0, #15 [skipinv]\n"
+      "and r2, pa0, r0 [skipinv]\n"
+      "or o0, r2, #0 [skipinv]\n"
+   );
+}
+/* signed remainder (C's %, NIR irem) by a power of two keeps its sign:
+ * x - ((x < 0 ? x + 15 : x) & -16) */
+TEST_F(sgx2_compile_test, int_irem16_sign_adjust)
+{
+   int_begin();
+   int_store(nir_irem(&b, int_x(), nir_imm_int(&b, 16)));
+   expect_text(
+      "limm r0, #0 [skipinv]\n"
+      "limm r2, #1 [skipinv]\n"
+      "xor r4, pa0, r0 [skipinv]\n"
+      "ima32 r6, pa0, r2, -r0 [skipinv]\n"
+      "and.inv r0, r6, r4 [skipinv]\n"
+      "and r2, r4, pa0 [skipinv]\n"
+      "or r4, r0, r2 [skipinv]\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r2, r4, r0 [skipinv]\n"
+      "limm r0, #1 [skipinv]\n"
+      "limm r4, #15 [skipinv]\n"
+      "ima32 r6, pa0, r0, r4 [skipinv]\n"
+      "and r0, r6, r2 [skipinv]\n"
+      "and.inv r4, pa0, r2 [skipinv]\n"
+      "or r2, r0, r4 [skipinv]\n"
+      "limm r0, #4294967280 [skipinv]\n"
+      "and r4, r2, r0 [skipinv]\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r2, #1 [skipinv]\n"
+      "ima32 r6, r0, r2, -r4 [skipinv]\n"
+      "limm r0, #1 [skipinv]\n"
+      "ima32 r2, pa0, r0, r6 [skipinv]\n"
+      "or o0, r2, #0 [skipinv]\n"
+   );
+}
+/* signed divide by a power of two: isign, iabs, shift and multiply */
+TEST_F(sgx2_compile_test, int_idiv4)
+{
+   int_begin();
+   int_store(nir_idiv(&b, int_x(), nir_imm_int(&b, 4)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_NE(t.find("asr"), std::string::npos) << t;
+   EXPECT_NE(t.find("shr"), std::string::npos) << t;
+   EXPECT_EQ(t.find("frcp"), std::string::npos) << t;
+   EXPECT_LE(out.n_temps, 10u) << t;
+}
+/* sign(int) on USSE2: (x >> 31) | ((x | -x) >> 31), no select */
+TEST_F(sgx2_compile_test, int_isign)
+{
+   int_begin();
+   int_store(nir_isign(&b, int_x()));
+   expect_text(
+      "limm r0, #0 [skipinv]\n"
+      "limm r2, #1 [skipinv]\n"
+      "ima32 r4, r0, r2, -pa0 [skipinv]\n"
+      "or r0, pa0, r4 [skipinv]\n"
+      "limm r2, #31 [skipinv]\n"
+      "shr r4, r0, r2 [skipinv]\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r2, pa0, r0 [skipinv]\n"
+      "or r0, r2, r4 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+   );
+}
+/* division by a non-power-of-two constant: nir_opt_idiv_const's
+ * multiply-high sequence, not the reciprocal of nir_lower_idiv */
+TEST_F(sgx2_compile_test, int_idiv3_constant)
+{
+   int_begin();
+   int_store(nir_idiv(&b, int_x(), nir_imm_int(&b, 3)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_EQ(t.find("frcp"), std::string::npos) << t;
+   EXPECT_NE(t.find("ima32"), std::string::npos) << t;
+   EXPECT_LE(out.n_temps, 16u) << t;
+}
+TEST_F(sgx2_compile_test, int_udiv3_constant)
+{
+   int_begin();
+   int_store(nir_udiv(&b, int_x(), nir_imm_int(&b, 3)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_EQ(t.find("frcp"), std::string::npos) << t;
+   EXPECT_NE(t.find("ima32"), std::string::npos) << t;
+   EXPECT_LE(out.n_temps, 16u) << t;
+}
+/* a variable divisor still takes nir_lower_idiv's reciprocal */
+TEST_F(sgx2_compile_test, int_divide_variable)
+{
+   int_begin();
+   int_store(nir_idiv(&b, int_x(), int_y()));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_NE(text().find("frcp"), std::string::npos) << text();
+}
 /* the driver's group-vote option reaches sgx_lower for a vertex loop; a
  * USSE2 vertex task has no group slots and must keep the plain break, not
  * ask for quad_vote_any (which the USSE2 backend cannot emit) */

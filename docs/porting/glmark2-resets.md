@@ -506,10 +506,13 @@ parameters `sgx544_ta_areas_begin`, `sgx544_ta_store_area_early` and
   `ta: store timed out on the master and every core (0x012c & 0x00080480,
   read 0x00280180)`, then a TA-requestor BIF fault (`0x00090004`) on a
   TA-data page (`0x2007a000`, `0x20103000`, `0x2006c000`). The cores' events
-  were now `0x24340300`/`0x04340300`: with their store bits cleared before
-  the store, **neither the master nor any core reports b7/b10/b19**. So
-  the store never completes, and the master is not just missing a bit the
-  cores have. The "store done on every core" line never appeared.
+  were now `0x24340300`/`0x04340300`. Both the master's and the cores' store
+  bits are cleared before the store, so these are this store's events. **The
+  master raises b7 and b19 but not b10 (`TPC_FLUSH`), and the cores raise
+  none of the three.** The cores' `0x780` in the earlier logs was left over
+  from earlier stores, not a sign that the cores finished. The TPC flush
+  really does not complete; the master is not just missing a bit the cores
+  have. The "store done on every core" line never appeared.
 - **sgx_quad544, one process** (64 draws, 129 draws, 4096 single, 8 frames):
   clean. The 129-draw run drops the last quad (blue) with no reset.
 - **Two sgx_quad544 processes at once** (64 draws, 16 frames each, area log

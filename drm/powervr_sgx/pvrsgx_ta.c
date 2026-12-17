@@ -92,6 +92,49 @@ static_assert(SGX544_TA_SCENE_CTL_OFF + PVRSGX_SGX544_MAX_CORES * SGX544_TA_SCEN
 #define SGX544_TA_MASTER_LATE_US	1000	/* the master's TA finish, after the cores' */
 #define SGX544_TA_WAIT_MS_DEFAULT	2000	/* TA finish wait: the SGX544's job timeout */
 #define SGX544_TA_ERR_TIMEOUT		-ETIMEDOUT	/* a wait that never arrived */
+#define SGX544_TA_SPIN_STEP_US		1	/* between reads while a wait spins */
+
+/*
+ * SGX544 (default 0): how long each of the TA pass's waits spins, reading the
+ * register about every microsecond, before it sleeps between reads. A sleep
+ * costs a timer wake-up, tens to hundreds of microseconds on this CPU, and a
+ * scene's pass waits a dozen times, mostly for handshakes that answer within
+ * microseconds (docs/porting/ta-3d-overlap.md, stage 0).
+ */
+static unsigned int pvrsgx_sgx544_ta_spin_us;
+module_param_named(sgx544_ta_spin_us, pvrsgx_sgx544_ta_spin_us, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_spin_us, "SGX544: each TA pass wait spins this long, in us, before it sleeps between reads (default 0: sleeps from the first read)");
+
+/*
+ * SGX544 (default 200, SGX544_TA_FINISH_POLL_US): the sleep between a TA
+ * finish wait's reads, in us, once its spin is over.
+ */
+static unsigned int pvrsgx_sgx544_ta_finish_poll_us = SGX544_TA_FINISH_POLL_US;
+module_param_named(sgx544_ta_finish_poll_us, pvrsgx_sgx544_ta_finish_poll_us, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_finish_poll_us, "SGX544: sleep between a TA finish wait's reads, in us, after its spin (default 200)");
+
+static unsigned long ta_finish_poll_us(void)
+{
+	return READ_ONCE(pvrsgx_sgx544_ta_finish_poll_us) ?: SGX544_TA_FINISH_POLL_US;
+}
+
+/*
+ * read_poll_timeout() for the TA pass's waits: sgx544_ta_spin_us of spinning
+ * first, then the sleeping poll over the whole @timeout_us. Process context.
+ */
+#define ta_read_poll(op, val, cond, sleep_us, timeout_us, sleep_before, args...)		\
+({												\
+	unsigned int __spin_us = READ_ONCE(pvrsgx_sgx544_ta_spin_us);				\
+	int __ret = -ETIMEDOUT;									\
+												\
+	if (__spin_us)										\
+		__ret = read_poll_timeout_atomic(op, val, cond, SGX544_TA_SPIN_STEP_US,		\
+						 __spin_us, false, args);			\
+	if (__ret)										\
+		__ret = read_poll_timeout(op, val, cond, sleep_us, timeout_us, sleep_before,	\
+					  args);						\
+	__ret;											\
+})
 
 /* The waits' names, for the log when one never arrives. */
 #define SGX544_TA_WAIT_FREE_LIST	"free list load"
@@ -782,7 +825,7 @@ static u32 ta_wait_mask(struct pvrsgx_device *sdev, u32 reg, u32 mask, unsigned 
 	u32 clr = reg == SGX_CR_EVENT_STATUS2 ? SGX_CR_EVENT_HOST_CLEAR2 : SGX_CR_EVENT_HOST_CLEAR;
 	u32 st;
 
-	read_poll_timeout(sgx_rd, st, (st & mask) == mask, poll_us, timeout_us, false,
+	ta_read_poll(sgx_rd, st, (st & mask) == mask, poll_us, timeout_us, false,
 			  sdev, reg);
 	sgx_wr(sdev, clr, st & mask);
 	return st;
@@ -976,7 +1019,7 @@ static int ta_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask, const char *wh
 /* The TA's workload wait: ta_wait_ms, not a handshake's 10 ms. */
 static int ta_wait_finish(struct pvrsgx_device *sdev, u32 reg, u32 mask, const char *what, u32 pd)
 {
-	return ta_wait_timeout(sdev, reg, mask, what, pd, SGX544_TA_FINISH_POLL_US,
+	return ta_wait_timeout(sdev, reg, mask, what, pd, ta_finish_poll_us(),
 			       ta_finish_timeout_us());
 }
 
@@ -1667,7 +1710,7 @@ static int scene_dcu_inval(struct pvrsgx_device *sdev, u32 pd)
 		scene_dcu_snap_log(sdev, "before", &before, false);
 	t0 = ktime_get();
 	ta_wr(sdev, SGX544_CR_0810, SGX544_INVAL_RUN_VAL);
-	err = read_poll_timeout(sgx_rd, st,
+	err = ta_read_poll(sgx_rd, st,
 				(st & mask) == mask || (cores && (on_cores = scene_cores_have2(sdev, mask))),
 				SGX544_TA_HANDSHAKE_POLL_US, SGX544_TA_HANDSHAKE_WAIT_US, false,
 				sdev, SGX_CR_EVENT_STATUS2);
@@ -1812,14 +1855,14 @@ static int scene_store_wait(struct pvrsgx_device *sdev, u32 pd)
 	u32 st;
 	int err;
 
-	err = read_poll_timeout(sgx_rd, st, (st & mask) == mask || scene_cores_have(sdev, mask),
+	err = ta_read_poll(sgx_rd, st, (st & mask) == mask || scene_cores_have(sdev, mask),
 				SGX544_TA_HANDSHAKE_POLL_US, SGX544_TA_HANDSHAKE_WAIT_US, false,
 				sdev, SGX_CR_EVENT_STATUS);
 	if (!err && (st & mask) != mask) {
 		u32 first = st;
 
 		/* (the master's bits may follow the cores' by a little, as b13's do) */
-		if (read_poll_timeout(sgx_rd, st, (st & mask) == mask, SGX544_TA_HANDSHAKE_POLL_US,
+		if (ta_read_poll(sgx_rd, st, (st & mask) == mask, SGX544_TA_HANDSHAKE_POLL_US,
 				      SGX544_TA_MASTER_LATE_US, false, sdev, SGX_CR_EVENT_STATUS))
 			dev_info_ratelimited(sdev->base.dev,
 					     "ta: %s done on every core, not the master (0x%04x read 0x%08x, then 0x%08x)\n",
@@ -1846,16 +1889,16 @@ static int scene_kick_wait(struct pvrsgx_device *sdev, u32 pd)
 	u32 st;
 	int err;
 
-	err = read_poll_timeout(sgx_rd, st,
+	err = ta_read_poll(sgx_rd, st,
 				(st & SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG) ||
 				scene_cores_finished(sdev),
-				SGX544_TA_FINISH_POLL_US, ta_finish_timeout_us(), false,
+				ta_finish_poll_us(), ta_finish_timeout_us(), false,
 				sdev, SGX_CR_EVENT_STATUS);
 	sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR, st & SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG);
 	if (!err) {
 		/* (the master's bit mostly follows the cores' by a little) */
 		if (!(st & SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG) &&
-		    read_poll_timeout(sgx_rd, st, st & SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG,
+		    ta_read_poll(sgx_rd, st, st & SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG,
 				      SGX544_TA_HANDSHAKE_POLL_US, SGX544_TA_MASTER_LATE_US, false,
 				      sdev, SGX_CR_EVENT_STATUS))
 			drm_dbg(&sdev->base, "ta: the cores finished, the master did not\n");

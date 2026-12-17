@@ -4802,9 +4802,12 @@ sgx_lower(struct sgx_ctx *c)
       NIR_PASS(_, s, nir_opt_dce);
    }
    /* a vertex loop's bound (a uniform load and its integer multiply) is
-    * loop-invariant: compute it once before the loop, not on every trip */
+    * loop-invariant: compute it once before the loop, not on every trip
+    * (SGX_VLOOP_NOLICM turns this off for hardware isolation) */
+   const char *vloop_nolicm = getenv("SGX_VLOOP_NOLICM");
    if (c->opts->native_integers && c->opts->usse2 &&
-       s->info.stage == MESA_SHADER_VERTEX) {
+       s->info.stage == MESA_SHADER_VERTEX &&
+       (!vloop_nolicm || !vloop_nolicm[0] || !strcmp(vloop_nolicm, "0"))) {
       NIR_PASS(_, s, nir_opt_licm, NULL);
       NIR_PASS(_, s, nir_opt_dce);
    }

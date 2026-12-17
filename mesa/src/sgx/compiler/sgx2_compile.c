@@ -42,6 +42,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "util/list.h"
@@ -336,6 +337,19 @@ struct s2_val {
  * program's start, not at each use inside a loop */
 #define S2_CONST_HOIST_MAX      16u
 #define S2_CONST_HOIST_MAX_BITS 0xffffu
+
+/* debug switches: each turns off one vertex-loop change for hardware isolation */
+#define S2_VLOOP_NOHOIST_ENV "SGX_VLOOP_NOHOIST"
+#define S2_VLOOP_NOIMM_ENV   "SGX_VLOOP_NOIMM"
+#define S2_VLOOP_MASKTEST_ENV "SGX_VLOOP_MASKTEST"
+
+static bool
+s2_vloop_off(const char *name)
+{
+   const char *v = getenv(name);
+
+   return v && v[0] && strcmp(v, "0") != 0;
+}
 
 struct s2_const_hoist {
    uint32_t bits;
@@ -1516,6 +1530,8 @@ s2_cmp_only_for_ifs(struct s2_ctx *s, nir_alu_instr *alu, bool at_alu)
 static bool
 s2_int_cmp_only_for_ifs(struct s2_ctx *s, nir_alu_instr *alu, bool at_alu)
 {
+   if (s2_vloop_off(S2_VLOOP_MASKTEST_ENV))
+      return false;
    if (!s->c->opts->native_integers || alu->def.num_components != 1)
       return false;
    switch (alu->op) {
@@ -1659,7 +1675,8 @@ s2_fold_const_vec(struct s2_ctx *s, nir_alu_instr *alu)
 static struct s2_ref
 s2_limm_reg(struct s2_ctx *s, uint32_t bits)
 {
-   if (s->c->stage == MESA_SHADER_VERTEX && s->c->opts->native_integers &&
+   if (!s2_vloop_off(S2_VLOOP_NOHOIST_ENV) &&
+       s->c->stage == MESA_SHADER_VERTEX && s->c->opts->native_integers &&
        s->loop_depth > 0 && bits <= S2_CONST_HOIST_MAX_BITS) {
       for (unsigned k = 0; k < s->n_const_hoist; k++)
          if (s->const_hoist[k].bits == bits)
@@ -1718,6 +1735,16 @@ s2_ima32(struct s2_ctx *s, struct s2_ref d, struct s2_ref a, struct s2_ref b,
    i->src[1] = b;
    i->src[2] = e;
    i->in.src[2].neg = neg_e;
+}
+
+/* the multiplier 1 in ima32's src1 slot: the 7-bit immediate, or a limm
+ * register when SGX_VLOOP_NOIMM is set */
+static struct s2_ref
+s2_ima32_one(struct s2_ctx *s)
+{
+   if (s2_vloop_off(S2_VLOOP_NOIMM_ENV))
+      return s2_limm_reg(s, S2_INT_ONE);
+   return s2_ref(S2_IMM, S2_INT_ONE);
 }
 
 /* and / or / xor / shl / shr / asr with a register second operand; inv_b
@@ -1927,7 +1954,7 @@ s2_lt_rslt(struct s2_ctx *s, struct s2_ref a, struct s2_ref b, bool sgn)
    struct s2_ref r = s2_vref(s2_new_vreg(s, 1), 0);
 
    s2_bitwise(s, SGX2_ISA_OPC_XOR, ab, a, b, false);
-   s2_ima32(s, df, a, s2_ref(S2_IMM, S2_INT_ONE), b, true); /* a - b */
+   s2_ima32(s, df, a, s2_ima32_one(s), b, true); /* a - b */
    s2_bitwise(s, SGX2_ISA_OPC_AND, x, df, ab, true); /* (a - b) & ~(a ^ b) */
    s2_bitwise(s, SGX2_ISA_OPC_AND, y, ab, sgn ? a : b, false);
    s2_bitwise(s, SGX2_ISA_OPC_OR, r, x, y, false);
@@ -2068,10 +2095,10 @@ s2_emit_int_op_into(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d
          c = s2_alu_src(s, alu, 2, ch);
       switch (alu->op) {
       case nir_op_iadd:
-         s2_ima32(s, dst, a, s2_ref(S2_IMM, S2_INT_ONE), b, false);
+         s2_ima32(s, dst, a, s2_ima32_one(s), b, false);
          break;
       case nir_op_isub:
-         s2_ima32(s, dst, a, s2_ref(S2_IMM, S2_INT_ONE), b, true);
+         s2_ima32(s, dst, a, s2_ima32_one(s), b, true);
          break;
       case nir_op_imul: {
          /* ima32's src1 is its low 16 bits, zero-extended (hardware), so
@@ -2698,6 +2725,14 @@ s2_test_p0_mask(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref m)
 static void
 s2_test_p0_int(struct s2_ctx *s, struct s2_ref m)
 {
+   if (s2_vloop_off(S2_VLOOP_MASKTEST_ENV)) {
+      struct s2_ref f = s2_vref(s2_new_vreg(s, 1), 0);
+
+      s2_bitwise(s, SGX2_ISA_OPC_AND, f, s2_int_src(s, m),
+                 s2_limm_reg(s, S2_F32_ONE_BITS), false);
+      s2_test_p0(s, SGX2_ISA_TEST_COND_NE, f, s2_ref(S2_K, S2_F32_ZERO_BITS));
+      return;
+   }
    s2_test_p0_mask(s, SGX2_ISA_TEST_COND_NE, m);
 }
 

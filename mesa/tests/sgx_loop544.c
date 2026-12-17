@@ -408,6 +408,17 @@ make_grid(GLfloat *pos, GLfloat *coords, GLfloat *one, GLushort *idx)
    }
 }
 
+static int
+variant_selected(int argc, char **argv, const char *name)
+{
+   if (argc <= 1)
+      return 1;
+   for (int i = 1; i < argc; i++)
+      if (!strcmp(argv[i], name))
+         return 1;
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -436,8 +447,6 @@ main(int argc, char **argv)
    GLfloat *grid_one = calloc(PROBE_GRID_VERTS, sizeof(GLfloat));
    GLushort *grid_idx = calloc(PROBE_GRID_INDICES, sizeof(GLushort));
 
-   (void)argc;
-   (void)argv;
    printf("sgx_loop544: %s=%s\n", ENV_NATIVE_INTS,
           getenv(ENV_NATIVE_INTS) ? getenv(ENV_NATIVE_INTS) : "(unset)");
    if (!grid_pos || !grid_coords || !grid_one || !grid_idx) {
@@ -462,6 +471,8 @@ main(int argc, char **argv)
 
    for (unsigned v = 0; v < sizeof(variants) / sizeof(variants[0]); v++) {
       const struct variant *va = &variants[v];
+      if (!variant_selected(argc, argv, va->name))
+         continue;
       GLuint prog = make_program(va->vs, va->name);
       GLint pos_loc = glGetAttribLocation(prog, "a_position");
       GLint coords_loc = glGetAttribLocation(prog, "a_coords");

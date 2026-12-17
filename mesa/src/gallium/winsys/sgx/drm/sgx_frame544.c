@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "util/log.h"
@@ -131,11 +132,19 @@ pds_bra(unsigned cc, bool inv, unsigned target)
           FIELD_PREP(SGX544_PDS_BRA_TARGET_MASK, target);
 }
 
+/* SGX544_DOUTU_SEL3_STOCK=1: the pixel primary and secondary DOUTUs take
+ * select 3 from the stock copy's primary form (0) instead of the working TA
+ * form (1). A probe option for the missing-pixel glitch. */
+#define SGX544_DOUTU_SEL3_STOCK_ENV "SGX544_DOUTU_SEL3_STOCK"
+
 uint32_t
 sgx544_pds_doutu(unsigned row)
 {
-   return pds_movs(row, 0, false, 0, SGX544_PDS_DOUTU_SEL2_VAL,
-                   SGX544_PDS_DOUTU_SEL3_VAL_PRIMARY, SGX544_PDS_MOVS_DEST_VAL_DOUTU);
+   unsigned sel3 = getenv(SGX544_DOUTU_SEL3_STOCK_ENV) ? SGX544_PDS_DOUTU_SEL3_VAL_STOCK
+                                                        : SGX544_PDS_DOUTU_SEL3_VAL_PRIMARY;
+
+   return pds_movs(row, 0, false, 0, SGX544_PDS_DOUTU_SEL2_VAL, sel3,
+                   SGX544_PDS_MOVS_DEST_VAL_DOUTU);
 }
 
 uint32_t
@@ -732,7 +741,14 @@ sgx544_pixel_secondary(const uint32_t *vals, unsigned first_reg, unsigned n, uin
 unsigned
 sgx544_ta_doutu_pds(uint32_t task_w0, uint32_t out[SGX544_TA_DOUTU_PDS_WORDS])
 {
-   return pds_doutu_program(task_w0, 0, SGX544_TA_DOUTU_PDS_DATA_ROWS, 2, out);
+   unsigned n = pds_doutu_program(task_w0, 0, SGX544_TA_DOUTU_PDS_DATA_ROWS, 2, out);
+
+   /* the TA's DOUTU keeps the working TA select 3 (1), whatever the pixel
+    * probe option says (SGX544_DOUTU_SEL3_STOCK) */
+   out[SGX544_PDS_ROW_WORDS * SGX544_TA_DOUTU_PDS_DATA_ROWS] =
+      pds_movs(0, 0, false, 0, SGX544_PDS_DOUTU_SEL2_VAL, SGX544_PDS_DOUTU_SEL3_VAL_PRIMARY,
+               SGX544_PDS_MOVS_DEST_VAL_DOUTU);
+   return n;
 }
 
 /* DS1 word k's place in memory: rows of DS0 DS0 DS1 DS1 */

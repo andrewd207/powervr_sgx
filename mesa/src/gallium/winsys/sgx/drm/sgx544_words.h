@@ -268,6 +268,11 @@
  * secondary or primary, (0, 0, 3, 0) in the pixel event. */
 #define SGX544_PDS_DOUTU_SEL2_VAL          3u
 #define SGX544_PDS_DOUTU_SEL3_VAL_PRIMARY  1u
+/* The stock copy's primary DOUTU has select 3 clear (0x07000185; sgx544-a31.md
+ * "The copy's PDS programs..."), while the working TA DOUTUs have it set
+ * (0x070001a5). A probe option (SGX544_DOUTU_SEL3_STOCK) runs the pixel
+ * primary and secondary with this value instead of SEL3_VAL_PRIMARY. */
+#define SGX544_PDS_DOUTU_SEL3_VAL_STOCK    0u
 /* LOGIC (op 0xc): b27 and (1) or or (0); src1 in 16-bit halves, src2. */
 #define SGX544_PDS_LOGIC_AND_SHIFT         27
 #define SGX544_PDS_LOGIC_AND_FLAG          BIT(SGX544_PDS_LOGIC_AND_SHIFT)

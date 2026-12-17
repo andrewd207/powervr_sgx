@@ -1778,6 +1778,341 @@ blend_check(const unsigned char *px, unsigned size, unsigned height, unsigned lo
    return bad ? 1 : 0;
 }
 
+/* -------------------------------------------------------------------------
+ * "glitch": the missing-pixel probe (GLITCH-NOTES.md).
+ *
+ * A target (an EGL pbuffer, the window-style y flip dEQP's surface has, or an
+ * RGBA texture FBO, the positive y scale sgx_tri544's other modes use) is
+ * cleared to dEQP's clear colour and a quad is drawn over a viewport placed at
+ * (vpx, vpy), then the whole target is read back and every pixel is checked
+ * against the quad's expected coverage. A pixel inside the quad that is still
+ * the clear colour is a missing pixel. The vertex clip coordinates are
+ * +-quad, so quad=1.0 puts the quad's edge exactly on the viewport edge (the
+ * dEQP case) and quad>1 moves the edge outside the viewport.
+ *
+ *   sgx_tri544 glitch [target=N] [fbo|pbuf] [vp=WxH] [vpx=X]
+ *                     [vpy=Y | vpy=LO,HI[,STEP]] [quad=S] [runs=N]
+ *                     [tri=two|one] [twopass] [nodraw] [scissor] [quiet]
+ *
+ * Prints one line per run that lost pixels and one summary line per vpy:
+ * runs, failing runs, missing pixels, the row counts (GL top row, GL bottom
+ * row, elsewhere) and the missing pixels' memory-row residues mod 16.
+ * Exit 0 when no run lost a pixel.
+ */
+#define GLITCH_TARGET_DEFAULT 256u
+#define GLITCH_TARGET_MAX     1024u
+#define GLITCH_VP_DEFAULT     128u
+#define GLITCH_RUNS_DEFAULT   1u
+#define GLITCH_QUAD_DEFAULT   1.0f
+#define GLITCH_COORD_DEFAULT  0.0f
+#define GLITCH_STEP_DEFAULT   1u
+#define GLITCH_SHOWN_MAX      8u
+#define GLITCH_CLEAR_R        32u  /* glClearColor(0.125, 0.25, 0.5, 1.0) */
+#define GLITCH_CLEAR_G        64u
+#define GLITCH_CLEAR_B        128u
+#define GLITCH_CLEAR_A        255u
+#define GLITCH_DRAW_R         255u /* vec4(1.0) */
+#define GLITCH_DRAW_G         255u
+#define GLITCH_DRAW_B         255u
+#define GLITCH_DRAW_A         255u
+#define GLITCH_PIXEL_BYTES    4u
+#define GLITCH_MOD16          16u
+#define GLITCH_TRI_VERTS      3u
+#define GLITCH_QUAD_VERTS     4u
+#define GLITCH_QUAD_INDICES   6u
+#define GLITCH_VP_MAX_PX      2048u
+
+struct glitch_missing {
+   unsigned x, y, mem_y; /* GL window x/y and the target's memory row */
+};
+
+static int
+glitch_tri_contains(double px, double py, const double v[GLITCH_TRI_VERTS][2])
+{
+   double c0 = (v[1][0] - v[0][0]) * (py - v[0][1]) - (v[1][1] - v[0][1]) * (px - v[0][0]);
+   double c1 = (v[2][0] - v[1][0]) * (py - v[1][1]) - (v[2][1] - v[1][1]) * (px - v[1][0]);
+   double c2 = (v[0][0] - v[2][0]) * (py - v[2][1]) - (v[0][1] - v[2][1]) * (px - v[2][0]);
+
+   return (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) ||
+          (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0);
+}
+
+static int
+glitch_main(int argc, char **argv)
+{
+   unsigned target = GLITCH_TARGET_DEFAULT, vw = GLITCH_VP_DEFAULT, vh = GLITCH_VP_DEFAULT;
+   unsigned vpx = 0, vpy_lo = 0, vpy_hi = 0, vpy_step = GLITCH_STEP_DEFAULT;
+   unsigned runs = GLITCH_RUNS_DEFAULT;
+   int fbo = 0, twopass = 0, nodraw = 0, scissor = 0, quiet = 0, tri_one = 0, vary = 0;
+   float quad = GLITCH_QUAD_DEFAULT;
+   EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+   static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+                                  EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                                  EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+   EGLint sattr[] = {EGL_WIDTH, 0, EGL_HEIGHT, 0, EGL_NONE};
+   static const EGLint xattr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+   static unsigned char px[GLITCH_TARGET_MAX * GLITCH_TARGET_MAX * GLITCH_PIXEL_BYTES];
+   EGLConfig cfg;
+   EGLSurface surf;
+   EGLContext ctx;
+   EGLint n = 0;
+   GLuint tex = 0, fbo_id = 0, prog;
+   unsigned total_runs = 0, total_fail = 0, total_missing = 0, total_extra = 0, total_wrong = 0;
+
+   for (int i = 1; i < argc; i++) {
+      if (!strcmp(argv[i], "glitch"))
+         continue;
+      else if (!strncmp(argv[i], "target=", 7))
+         target = strtoul(argv[i] + 7, NULL, 10);
+      else if (!strcmp(argv[i], "fbo"))
+         fbo = 1;
+      else if (!strcmp(argv[i], "pbuf"))
+         fbo = 0;
+      else if (!strncmp(argv[i], "vp=", 3)) {
+         char *e;
+
+         vw = strtoul(argv[i] + 3, &e, 10);
+         vh = *e == 'x' ? strtoul(e + 1, NULL, 10) : vw;
+      } else if (!strncmp(argv[i], "vpx=", 4))
+         vpx = strtoul(argv[i] + 4, NULL, 10);
+      else if (!strncmp(argv[i], "vpy=", 4)) {
+         char *e;
+
+         vpy_lo = strtoul(argv[i] + 4, &e, 10);
+         vpy_hi = *e == ',' ? strtoul(e + 1, &e, 10) : vpy_lo;
+         vpy_step = *e == ',' ? strtoul(e + 1, NULL, 10) : GLITCH_STEP_DEFAULT;
+         if (!vpy_step)
+            vpy_step = GLITCH_STEP_DEFAULT;
+      } else if (!strncmp(argv[i], "quad=", 5))
+         quad = strtof(argv[i] + 5, NULL);
+      else if (!strncmp(argv[i], "runs=", 5))
+         runs = strtoul(argv[i] + 5, NULL, 10);
+      else if (!strcmp(argv[i], "tri=one"))
+         tri_one = 1;
+      else if (!strcmp(argv[i], "tri=two"))
+         tri_one = 0;
+      else if (!strcmp(argv[i], "twopass"))
+         twopass = 1;
+      else if (!strcmp(argv[i], "nodraw"))
+         nodraw = 1;
+      else if (!strcmp(argv[i], "scissor"))
+         scissor = 1;
+      else if (!strcmp(argv[i], "vary"))
+         vary = 1;
+      else if (!strcmp(argv[i], "quiet"))
+         quiet = 1;
+      else {
+         fprintf(stderr, "sgx_tri544 glitch: unknown option %s\n", argv[i]);
+         return 2;
+      }
+   }
+   if (!target || target > GLITCH_TARGET_MAX || !vw || !vh || vw > GLITCH_VP_MAX_PX ||
+       vh > GLITCH_VP_MAX_PX || vpx + vw > target || vpy_lo + vh > target ||
+       vpy_hi + vh > target || vpy_lo > vpy_hi || !runs || quad <= 0.0f) {
+      fprintf(stderr, "usage: sgx_tri544 glitch [target=N] [fbo|pbuf] [vp=WxH] [vpx=X] "
+                      "[vpy=Y|vpy=LO,HI[,STEP]] [quad=S] [runs=N] [tri=two|one] "
+                      "[twopass] [nodraw] [scissor] [vary] [quiet]\n");
+      return 2;
+   }
+   if (!eglInitialize(dpy, NULL, NULL) || !eglChooseConfig(dpy, cattr, &cfg, 1, &n) || !n) {
+      fprintf(stderr, "sgx_tri544 glitch: no EGL config\n");
+      return 2;
+   }
+   sattr[1] = sattr[3] = (EGLint)target;
+   eglBindAPI(EGL_OPENGL_ES_API);
+   surf = eglCreatePbufferSurface(dpy, cfg, sattr);
+   ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xattr);
+   if (!surf || !ctx || !eglMakeCurrent(dpy, surf, surf, ctx)) {
+      fprintf(stderr, "sgx_tri544 glitch: no context\n");
+      return 2;
+   }
+   if (fbo) {
+      glGenTextures(1, &tex);
+      glBindTexture(GL_TEXTURE_2D, tex);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, target, target, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+      glGenFramebuffers(1, &fbo_id);
+      glBindFramebuffer(GL_FRAMEBUFFER, fbo_id);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+         fprintf(stderr, "sgx_tri544 glitch: the FBO is incomplete\n");
+         return 2;
+      }
+   }
+   prog = glCreateProgram();
+   glAttachShader(prog, shader(GL_VERTEX_SHADER,
+                               vary ? vs_col_src
+                                    : "attribute vec4 a_pos;\n"
+                                      "void main() { gl_Position = a_pos; }\n"));
+   glAttachShader(prog, shader(GL_FRAGMENT_SHADER,
+                               vary ? fs_col_src
+                                    : "precision mediump float;\n"
+                                      "void main() { gl_FragColor = vec4(1.0, 1.0, 1.0, 1.0); }\n"));
+   glBindAttribLocation(prog, 0, "a_pos");
+   glBindAttribLocation(prog, 1, "a_v0");
+   glLinkProgram(prog);
+   glUseProgram(prog);
+   glDisable(GL_DEPTH_TEST);
+   glDisable(GL_CULL_FACE);
+   glDisable(GL_BLEND);
+   glClearColor(0.125f, 0.25f, 0.5f, 1.0f);
+   glPixelStorei(GL_PACK_ALIGNMENT, 1);
+   if (scissor)
+      glEnable(GL_SCISSOR_TEST);
+   glEnableVertexAttribArray(0);
+   if (vary) {
+      static const GLfloat vcol[4][4] = {{1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f},
+                                         {1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}};
+
+      glEnableVertexAttribArray(1);
+      glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 0, vcol);
+   }
+   printf("sgx_tri544 glitch: target=%u %s, viewport %ux%u at x=%u, quad=%g, runs=%u, %s%s%s%s%s\n",
+          target, fbo ? "fbo" : "pbuf", vw, vh, vpx, quad, runs,
+          tri_one ? "one triangle" : "two triangles", twopass ? ", twopass" : "",
+          nodraw ? ", nodraw" : "", scissor ? ", scissor" : "", vary ? ", varying" : "");
+   for (unsigned vpy = vpy_lo; vpy <= vpy_hi; vpy += vpy_step) {
+      unsigned y_runs = 0, y_fail = 0, y_missing = 0, y_max = 0, y_extra = 0, y_wrong = 0;
+      unsigned y_top = 0, y_bottom = 0, y_other = 0;
+      unsigned mod16[GLITCH_MOD16] = {0};
+
+      for (unsigned r = 0; r < runs; r++) {
+         static GLfloat verts[GLITCH_QUAD_VERTS][4];
+         static const GLushort two_indices[GLITCH_QUAD_INDICES] = {0, 1, 2, 1, 3, 2};
+         static const GLushort one_indices[GLITCH_TRI_VERTS] = {0, 1, 2};
+         double tri[GLITCH_TRI_VERTS][2];
+         unsigned missing = 0, extra = 0, wrong = 0, shown = 0;
+         struct glitch_missing first[GLITCH_SHOWN_MAX];
+         unsigned run_top = 0, run_bottom = 0, run_other = 0;
+
+         if (tri_one) {
+            verts[0][0] = verts[0][1] = -quad;
+            verts[1][0] = 3.0f * quad, verts[1][1] = -quad;
+            verts[2][0] = -quad, verts[2][1] = 3.0f * quad;
+            verts[0][2] = verts[1][2] = verts[2][2] = 0.0f;
+            verts[0][3] = verts[1][3] = verts[2][3] = 1.0f;
+            for (unsigned k = 0; k < GLITCH_TRI_VERTS; k++) {
+               tri[k][0] = vpx + vw * 0.5 + verts[k][0] * vw * 0.5;
+               tri[k][1] = vpy + vh * 0.5 + verts[k][1] * vh * 0.5;
+            }
+         } else {
+            verts[0][0] = verts[0][1] = -quad;
+            verts[1][0] = -quad, verts[1][1] = quad;
+            verts[2][0] = quad, verts[2][1] = -quad;
+            verts[3][0] = verts[3][1] = quad;
+            for (unsigned k = 0; k < GLITCH_QUAD_VERTS; k++)
+               verts[k][2] = 0.0f, verts[k][3] = 1.0f;
+         }
+         glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, verts);
+         glViewport((GLint)vpx, (GLint)vpy, (GLsizei)vw, (GLsizei)vh);
+         if (scissor)
+            glScissor((GLint)vpx, (GLint)vpy, (GLsizei)vw, (GLsizei)vh);
+         glClear(GL_COLOR_BUFFER_BIT);
+         if (twopass)
+            glReadPixels(0, 0, (GLsizei)target, (GLsizei)target, GL_RGBA, GL_UNSIGNED_BYTE, px);
+         if (!nodraw) {
+            if (tri_one)
+               glDrawElements(GL_TRIANGLES, GLITCH_TRI_VERTS, GL_UNSIGNED_SHORT, one_indices);
+            else
+               glDrawElements(GL_TRIANGLES, GLITCH_QUAD_INDICES, GL_UNSIGNED_SHORT,
+                              two_indices);
+         }
+         glReadPixels(0, 0, (GLsizei)target, (GLsizei)target, GL_RGBA, GL_UNSIGNED_BYTE, px);
+         for (unsigned y = 0; y < target; y++) {
+            for (unsigned x = 0; x < target; x++) {
+               const unsigned char *p = px + GLITCH_PIXEL_BYTES * (y * target + x);
+               int in_vp = x >= vpx && x < vpx + vw && y >= vpy && y < vpy + vh;
+               int exp;
+
+               if (nodraw)
+                  exp = 0;
+               else if (tri_one)
+                  exp = glitch_tri_contains(x + 0.5, y + 0.5, tri) &&
+                        (!scissor || in_vp);
+               else {
+                  double dx = (x + 0.5) - (vpx + vw * 0.5);
+                  double dy = (y + 0.5) - (vpy + vh * 0.5);
+
+                  exp = fabs(dx) < quad * vw * 0.5 && fabs(dy) < quad * vh * 0.5 &&
+                        (!scissor || in_vp);
+               }
+               int isdraw = p[0] == GLITCH_DRAW_R && p[1] == GLITCH_DRAW_G &&
+                            p[2] == GLITCH_DRAW_B && p[3] == GLITCH_DRAW_A;
+               int isclear = p[0] == GLITCH_CLEAR_R && p[1] == GLITCH_CLEAR_G &&
+                             p[2] == GLITCH_CLEAR_B && p[3] == GLITCH_CLEAR_A;
+
+               if (nodraw) {
+                  if (!isclear) {
+                     wrong++;
+                     if (shown < GLITCH_SHOWN_MAX)
+                        first[shown++] = (struct glitch_missing){x, y, fbo ? y : target - 1 - y};
+                  }
+                  continue;
+               }
+               if (exp) {
+                  if (!isdraw) {
+                     unsigned gy = y - vpy, mem_y = fbo ? y : target - 1 - y;
+
+                     missing++;
+                     if (gy == vh - 1)
+                        run_top++;
+                     else if (gy == 0)
+                        run_bottom++;
+                     else
+                        run_other++;
+                     mod16[mem_y % GLITCH_MOD16]++;
+                     if (shown < GLITCH_SHOWN_MAX)
+                        first[shown++] = (struct glitch_missing){x, y, mem_y};
+                     if (!isclear)
+                        wrong++;
+                  }
+               } else if (!isclear) {
+                  extra++;
+               }
+            }
+         }
+         y_runs++;
+         y_missing += missing;
+         y_extra += extra;
+         y_wrong += wrong;
+         y_top += run_top;
+         y_bottom += run_bottom;
+         y_other += run_other;
+         if (missing > y_max)
+            y_max = missing;
+         if (missing || extra || wrong) {
+            y_fail++;
+            if (!quiet) {
+               printf("vpy=%u run=%u: missing=%u extra=%u wrong=%u%s", vpy, r, missing, extra,
+                      wrong, shown ? " first:" : "\n");
+               for (unsigned k = 0; k < shown; k++)
+                  printf(" (gx=%u,gy=%u,mem_y=%u)", first[k].x - vpx, first[k].y - vpy,
+                         first[k].mem_y);
+               if (shown)
+                  printf("\n");
+            }
+         }
+      }
+      total_runs += y_runs;
+      total_fail += y_fail;
+      total_missing += y_missing;
+      total_extra += y_extra;
+      total_wrong += y_wrong;
+      printf("vpy=%u: runs=%u fail=%u missing=%u max=%u extra=%u wrong=%u "
+             "top=%u bottom=%u other=%u mod16:",
+             vpy, y_runs, y_fail, y_missing, y_max, y_extra, y_wrong, y_top, y_bottom, y_other);
+      for (unsigned k = 0; k < GLITCH_MOD16; k++)
+         if (mod16[k])
+            printf(" %u:%u", k, mod16[k]);
+      printf("\n");
+      fflush(stdout);
+   }
+   printf("glitch total: runs=%u fail=%u missing=%u extra=%u wrong=%u glGetError %#x\n",
+          total_runs, total_fail, total_missing, total_extra, total_wrong, glGetError());
+   return total_fail ? 1 : 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1834,6 +2169,9 @@ main(int argc, char **argv)
    EGLint n = 0;
    GLuint tex, fbo, prog;
 
+   for (int i = 1; i < argc; i++)
+      if (!strcmp(argv[i], "glitch"))
+         return glitch_main(argc, argv);
    for (int i = 1; i < argc; i++)
       if (!strcmp(argv[i], "rtsample"))
          return rtsample_main(argc, argv);
@@ -1982,7 +2320,10 @@ main(int argc, char **argv)
                       "[z=<f>] [w=<f>] [w1] [uniform] [clear] [colour|mediump|vec2|two|two4|three2|lit] "
                       "[draw4|draw8] [cull=back|front|none [cw]]\n"
                       "  [depth=less|lequal [dmask=0] [cdepth=<f>]]\n"
-                      "  [blend=SRC,DST[,ADD|SUBTRACT|REVERSE_SUBTRACT] [bcol=r,g,b,a]]\n");
+                      "  [blend=SRC,DST[,ADD|SUBTRACT|REVERSE_SUBTRACT] [bcol=r,g,b,a]]\n"
+                      "  sgx_tri544 glitch [target=N] [fbo|pbuf] [vp=WxH] [vpx=X] [vpy=Y|LO,HI[,STEP]]\n"
+                      "                   [quad=S] [runs=N] [tri=two|one] [twopass] [nodraw] [scissor]\n"
+                      "                   [vary] [quiet]\n");
       return 2;
    }
    if (blend_on && (full || draw8 || draw4 || dfunc || vary || slope || quad)) {

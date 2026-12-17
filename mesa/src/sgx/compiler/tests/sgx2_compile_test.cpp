@@ -1321,6 +1321,31 @@ TEST_F(sgx2_compile_test, texture_plain_read_in_other_order_converts_and_packs)
    EXPECT_NE(t.find("or o0, pa0, #0 [skipinv end_guess]"), std::string::npos) << t; /* the end move */
 }
 
+/* a plain read as the colour under blending: the texel the PDS put in pa0 is what the blend
+ * epilogue reads, so the main program is empty and the blend ends the task */
+TEST_F(sgx2_compile_test, texture_plain_read_as_colour_with_blending)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_SRC_ALPHA,
+                                 SGX2_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                                 SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_SRC_ALPHA,
+                                 SGX2_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+   colour(tex_of(b, smp, nir_load_var(&b, uv)));
+   ASSERT_TRUE(compile()) << out.log;
+   ASSERT_EQ(out.n_iters, 1u);
+   EXPECT_EQ(out.iters[0].sample, 1u);
+   EXPECT_EQ(out.iters[0].pa, 0u);
+   EXPECT_EQ(out.iters[0].regs, 1u); /* packed U8 */
+   EXPECT_EQ(text(), std::string(START) +
+      "sop2 o0, pa0, o0 [skipinv end_guess c1=s1a c2=1-s1a a1=s1a a2=1-s1a]\n");
+}
+
 /* part of a texel as the colour (a single channel splat) converts too, in either order */
 TEST_F(sgx2_compile_test, texture_single_channel_as_colour_converts)
 {

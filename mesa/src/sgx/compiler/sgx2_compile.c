@@ -5917,7 +5917,11 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
 
       list_for_each_entry (struct s2_ins, i, &s->ins, link)
          n_ins++;
-      if (!s->texel_f16 && !s->texel_u8 && !mixed && (s->texel_colour < 0 || n_ins != 1)) {
+      /* a plain colour from a texel is the move to o0, or with blending nothing at all: the
+       * texel is in pa0, where the blend epilogue reads the colour */
+      const unsigned colour_ins = c->opts->blend.enable ? 0 : 1;
+
+      if (!s->texel_f16 && !s->texel_u8 && !mixed && (s->texel_colour < 0 || n_ins != colour_ins)) {
          sgx_fail(c, "USSE2: a sample's texel is the colour as it is, or read as numbers");
          return -1;
       }

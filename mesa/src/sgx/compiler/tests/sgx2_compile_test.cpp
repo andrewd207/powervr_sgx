@@ -2302,6 +2302,25 @@ TEST_F(sgx2_dep_wrap_test, reads_of_five_units_refused)
    EXPECT_NE(std::string(out.log).find("texture units"), std::string::npos) << out.log;
 }
 
+/* a dependent read writes its texel over its coordinate's first register: it does not take pa0
+ * when the varying there is read after it */
+TEST_F(sgx2_dep_wrap_test, pa0_kept_for_a_varying_read_after_the_read)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   extra_opts.dep_pa0 = true;
+   nir_def *tx = tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0));
+   colour(nir_fmul(&b, tx, nir_channel(&b, nir_load_var(&b, uv), 0)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_NE(text().find("smp.2d pa2, pa2"), std::string::npos) << text();
+   EXPECT_EQ(text().find("smp.2d pa0"), std::string::npos) << text();
+}
+
 /*
  * A cube read at a computed coordinate, and a bias or an lod: smp.3d for a cube, with the lod mode
  * and a second source for the value (usse2-isa.md "The mode field"; probable, no run yet). The

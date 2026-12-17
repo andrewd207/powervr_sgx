@@ -436,6 +436,7 @@ struct s2_ctx {
    uint8_t dep_read_unit[S2_DEP_STATE_QUADS_MAX]; /* the sampler unit of each state quad in sa */
    unsigned n_dep_quads; /* the state quads in sa (dep_state_sa) */
    bool dep_eager; /* more reads than the pa window: each texel is unpacked after its wait */
+   bool dep_pa0_ok; /* no varying is read after the program's one read: it may write over pa0 */
    unsigned dep_pa_top; /* one past the highest pa register a dependent read uses */
    /* pair scheduling: one key per vreg pair, its first in vreg_key_base */
    unsigned *vreg_key_base;
@@ -2779,8 +2780,10 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
                                               : tex->op == nir_texop_txl
                                                    ? nir_tex_instr_src_index(tex, nir_tex_src_lod) : -1;
    const unsigned lod_regs = lod_i >= 0 ? S2_DEP_LOD_REGS : 0;
+   /* (the smp writes its texel over pa0, so only when no varying is read after it) */
    const unsigned pa_base = ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS);
-   unsigned pa = c->opts->dep_pa0 && !s->n_dep && !cube && !lod_regs && c->n_pa_inputs <= S2_DEP_COORD_REGS
+   unsigned pa = c->opts->dep_pa0 && s->dep_pa0_ok && !s->n_dep && !cube && !lod_regs &&
+                       c->n_pa_inputs <= S2_DEP_COORD_REGS
                     ? 0
                     : MAX2(pa_base, s->dep_pa_next);
    /* past the window, a program whose texels are unpacked after their waits takes its pairs again
@@ -2936,6 +2939,44 @@ s2_any_computed_coord(nir_function_impl *impl)
       }
    }
    return false;
+}
+
+static bool
+s2_src_is_input(nir_src *src, void *data)
+{
+   nir_intrinsic_instr *in = nir_src_as_intrinsic(*src);
+
+   (void)data;
+   return !(in && (in->intrinsic == nir_intrinsic_load_input ||
+                   in->intrinsic == nir_intrinsic_load_interpolated_input));
+}
+
+/* whether no varying is read after the program's first texture read: a dependent read writes its
+ * texel over its coordinate's first register, so it may take pa0 only then (the varying is read
+ * from pa where the PDS put it, and pa0 is the first varying's) */
+static bool
+s2_no_input_after_tex(nir_function_impl *impl)
+{
+   bool seen = false;
+
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         if (seen && !nir_foreach_src(instr, s2_src_is_input, NULL))
+            return false;
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         /* (a read in a loop comes before the loop body's next iteration) */
+         for (nir_cf_node *n = &blk->cf_node; n; n = n->parent)
+            if (n->type == nir_cf_node_loop)
+               return false;
+         seen = true;
+      }
+      nir_if *nif = nir_block_get_following_if(blk);
+
+      if (seen && nif && !s2_src_is_input(&nif->condition, NULL))
+         return false;
+   }
+   return true;
 }
 
 static void
@@ -6125,6 +6166,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
 
    s.all_dep = c->opts->dep_force || s2_any_computed_coord(impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
+   s.dep_pa0_ok = s2_no_input_after_tex(impl);
    s2_emit_cf_list(&s, &impl->body);
    if (!c->failed)
       s2_emit_colour(&s);

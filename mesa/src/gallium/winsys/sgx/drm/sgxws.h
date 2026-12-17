@@ -437,6 +437,7 @@ struct sgxws_dev_options {
                              render context sizes it for everyone (0: the
                              kernel's default) */
    bool fprint;           /* SGX_DEBUG=fprint: log one sgx: fprint line per job */
+   bool nosubmit;         /* SGX_DEBUG=nosubmit: build every frame, never kick it */
 };
 
 /* fd: the GPU's kernel driver; opts may be NULL */

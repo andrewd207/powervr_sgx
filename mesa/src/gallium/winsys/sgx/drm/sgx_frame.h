@@ -84,6 +84,7 @@ struct sgxws_dev {
    unsigned slots;
    int dry_run;
    bool fprint;   /* SGX_DEBUG=fprint: log a fingerprint per job */
+   bool nosubmit; /* SGX_DEBUG=nosubmit: build frames, never kick them */
    unsigned ta_split; /* sgxws_dev_options */
    /* buffers allocated; of those, the backend's cache gave; and cached ones
     * of the size passed over, still in use (SGX_STATS) */

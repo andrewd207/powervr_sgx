@@ -55,6 +55,7 @@
 #define SGX_DEBUG_NO_GROW_RINGS      (1ull << 38)
 #define SGX_DEBUG_NI_CHECK           (1ull << 39)
 #define SGX_DEBUG_FPRINT             (1ull << 40)
+#define SGX_DEBUG_NOSUBMIT           (1ull << 41)
 
 extern uint64_t sgx_drv_debug;
 struct sgx_screen;
@@ -62,6 +63,14 @@ struct sgx_screen;
  * kernel and microkernel collect them, and SGX_DEBUG=nocounters doesn't ask
  * for #52's store instead): sgx_state.c's q->vis, and the screen name */
 bool sgx_vis_counters(const struct sgx_screen *screen);
+
+/* SGX_DEBUG=nosubmit: build every job but never kick it; readbacks see
+ * zeros and waits return at once */
+static inline bool
+sgx_nosubmit(void)
+{
+   return (sgx_drv_debug & SGX_DEBUG_NOSUBMIT) != 0;
+}
 
 /* The ES 3.0 pieces, on unless SGX_DEBUG turns them off: GLSL 1.30 and the
  * compiler's native integers (noglsl130), and with them uniform blocks

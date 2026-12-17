@@ -1309,6 +1309,8 @@ sgx_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
       ptrans->stride = 0;
       ptrans->layer_stride = 0;
       *out = ptrans;
+      if (sgx_nosubmit() && ((usage & PIPE_MAP_READ) || !(usage & PIPE_MAP_WRITE)))
+         memset((uint8_t *)res->data + box->x, 0, box->width);
       return (uint8_t *)res->data + box->x;
    }
 
@@ -1326,9 +1328,19 @@ sgx_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
       (uintptr_t)stride *
       util_format_get_nblocksy(prsc->format, u_minify(prsc->height0, level));
    *out = ptrans;
-   return base + box->z * ptrans->layer_stride +
-          util_format_get_nblocksy(prsc->format, box->y) * stride +
-          util_format_get_stride(prsc->format, box->x);
+   uint8_t *ptr = base + box->z * ptrans->layer_stride +
+                  util_format_get_nblocksy(prsc->format, box->y) * stride +
+                  util_format_get_stride(prsc->format, box->x);
+
+   if (sgx_nosubmit() && ((usage & PIPE_MAP_READ) || !(usage & PIPE_MAP_WRITE))) {
+      unsigned row_bytes = util_format_get_stride(prsc->format, box->width);
+      unsigned rows = util_format_get_nblocksy(prsc->format, box->height);
+
+      for (int z = 0; z < box->depth; z++)
+         for (unsigned r = 0; r < rows; r++)
+            memset(ptr + z * ptrans->layer_stride + (size_t)r * stride, 0, row_bytes);
+   }
+   return ptr;
 }
 
 static void

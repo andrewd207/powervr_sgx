@@ -934,7 +934,9 @@ query_result(struct sgx_context *ctx, struct sgx_query *q, bool wait,
          result->b = samples != 0;
       return true;
    }
-   if (!q->exact) {
+   if (sgx_nosubmit()) {
+      visible = false;
+   } else if (!q->exact) {
       visible = q->drawn;
    } else if (!q->pending) {
       visible = false;

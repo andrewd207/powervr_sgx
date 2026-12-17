@@ -89,9 +89,13 @@ struct sgx_resource {
    struct sgxws_bo cube0;
    /* SGX544: a texture that is also a render target keeps its legacy copy (bo),
     * and is sampled from this twiddled one (sgx_tex544_shadow), made again when
-    * write_gen544 has moved on from shadow544_gen */
+    * write_gen544 has moved on from shadow544_gen.  A shared/imported buffer
+    * has no CPU copy: its twiddled sampled copy (sgx_tex544_shared_shadow) is
+    * made here from the mapped BO when the linear layout can't serve the sampler. */
    struct sgxws_bo shadow544;
    uint32_t shadow544_gen, write_gen544;
+   uint32_t shadow544_seq; /* the last kick that sampled shadow544 (a shared copy's) */
+   uint8_t sample544_path; /* the last SGX544 sampling path logged for this resource */
    uint32_t level0_gen, cube0_gen;
 
    /* A volume's slice isn't a 2D image the PBE can write: renders into one

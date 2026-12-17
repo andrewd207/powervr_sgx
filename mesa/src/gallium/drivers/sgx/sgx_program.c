@@ -6123,11 +6123,6 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       ralloc_free(nir);
       return false;
    }
-   if (!upload) {
-      sgx_shader_free(&out);
-      ralloc_free(nir);
-      return true;
-   }
    /* SGX_VARY_DUMP (a probe tool): the stage's varying layout and what the
     * program reads or writes of it */
    if (opts.usse2 && getenv(SGX_VARY_DUMP_ENV)) {
@@ -6173,6 +6168,11 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          fclose(fp);
       }
       seq++;
+   }
+   if (!upload) {
+      sgx_shader_free(&out);
+      ralloc_free(nir);
+      return true;
    }
    /* A USSE2 program (the SGX544): loaded as it is, its PDS programs and
     * TA state the winsys's (sgx_frame544_rec.c); read_program() reads USSE1

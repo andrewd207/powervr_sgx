@@ -422,7 +422,7 @@ main(int argc, char **argv)
    printf("sgx_quad544: quads=%u mode=%s size=%ux%u frames=%u\n", quads, mode_name, w, h,
           frames);
    for (unsigned f = 0; f < frames; f++) {
-      double t0, t1;
+      double t0, t_drawn, t1;
       GLenum err, reset = GL_NO_ERROR;
       unsigned char centre[4] = {0, 0, 0, 0}, first[4] = {0, 0, 0, 0},
                     last[4] = {0, 0, 0, 0};
@@ -447,6 +447,7 @@ main(int argc, char **argv)
                            (void *)((size_t)i * per_quad *
                                     PROBE_INDEX_BYTES));
       }
+      t_drawn = now_ms();
       glFinish();
       t1 = now_ms();
       err = glGetError();
@@ -466,6 +467,8 @@ main(int argc, char **argv)
              first_red ? "red" : "not-red", centre[0], centre[1], centre[2],
              centre[3], centre_red ? "red" : "not-red", last[0], last[1],
              last[2], last[3], last_red ? "red" : "not-red");
+      printf("sgx_quad544: frame %u: the draw calls %.2f ms, glFinish %.2f ms\n", f,
+             t_drawn - t0, t1 - t_drawn);
       if (!check_cells(w, h, cols, rows, quads, &missing, &first_missing, &last_missing, &stray))
          failed = 1;
       printf("sgx_quad544: frame %u: %u of %u quads not drawn (first %d, last %d), %u "

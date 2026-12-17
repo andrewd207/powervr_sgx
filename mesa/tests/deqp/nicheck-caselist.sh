@@ -33,6 +33,7 @@ for f in "$@"; do
 done
 
 awk -v prefix="$HEADER_PREFIX_LEN" -v suffix="$HEADER_SUFFIX_LEN" '
+	FNR == 1 { case_name = "" }
 	/^Test case / {
 		case_name = substr($0, prefix + 1)
 		if (length(case_name) > suffix)

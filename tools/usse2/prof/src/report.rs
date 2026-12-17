@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Joseph Telaak
 //! Printing a profile: the source with a cycles column, the per-program
 //! counts, the shared words, and a totals check.
 //!

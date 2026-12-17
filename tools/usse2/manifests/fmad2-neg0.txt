@@ -1,2 +1,4 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 neg0=0 m_0.txt 1
 neg0=1 m_s0.txt 1

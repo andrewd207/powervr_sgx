@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # The probe runs on the copy's every pixel: one store of a constant into pa0, the colour the
 # output step `or o0, pa0, #0` gives the PBE. Every word is one run on the tablet before:
 # a limm (sgxtex_usse2_limm's words), a st.a.d [moe] and a wdf (the clear of stores').

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Joseph Telaak
 //! Cross-checking the Rust table against the Mesa XML description.
 //!
 //! The scan runs in both directions:

@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Joseph Telaak */
 /* LD_PRELOAD (musl --preload): print each SUBMIT_JOBS job's command, its extensions and
  * kicks as words, and 48 words at every address in them that a CPU-mapped buffer holds. */
 #define _GNU_SOURCE

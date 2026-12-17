@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Joseph Telaak
 //! Matching a word against the definitions and pulling its arguments out.
 //!
 //! Every word is decoded on its own: the definitions are tried in file order

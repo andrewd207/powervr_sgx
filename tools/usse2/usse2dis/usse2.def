@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # USSE2 instruction forms, filled from docs/porting/cores/usse2-isa.md and
 # docs/ISA.md only.
 #

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # The smp word of a plain texture2D whose coordinate the shader computes: the
 # dependent read's one 0x1c word (index 1 of a 3-word program). Its lod source
 # is unused by the shader, but it is encoded as an unused-pattern register that

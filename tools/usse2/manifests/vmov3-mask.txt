@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # lanes of gl_Position written from p, as a bitmask x=1 y=2 z=4 w=8, word 0
 mask=0x0f d_all.txt 0
 mask=0x03 d_xy.txt 0

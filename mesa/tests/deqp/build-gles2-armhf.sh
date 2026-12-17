@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # Build dEQP-GLES2 for the SGX544 tablet (armhf, musl, Cortex-A8) — the
 # armhf case of build-deqp.sh, standalone: deqp-gles2 alone, no deqp-runner,
 # against the armhf Mesa install (mesa/build.sh armhf). Same CTS release,

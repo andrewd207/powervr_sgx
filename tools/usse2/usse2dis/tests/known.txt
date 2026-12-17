@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # Known USSE2 words, from our own tools and the ISA page's field definitions.
 #
 # Each line is 'IDX LOW HIGH => the output line the decoder must print'. The

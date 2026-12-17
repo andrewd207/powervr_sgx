@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # Pick cases out of a dEQP-GLES2 results.csv into a list for another run
 # (one case per line), for rerunning a pattern's cases on the tablet with
 # tablet-run-gles2.sh:

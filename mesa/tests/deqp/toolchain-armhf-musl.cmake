@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # dEQP armhf (musl, Cortex-A8) cross toolchain for build-gles2-armhf.sh.
 #
 # CMake takes no compiler arguments inline, and the target and -mcpu have to

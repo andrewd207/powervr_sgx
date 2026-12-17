@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # The probe runs: a store into the source's first texel, so the sampled colour changes.
 # Every word is one run on the tablet before (docs/porting/cores/sgx544-a31.md, "The first
 # task ran"), in this order: two limm (sgxtex_usse2_limm's words, run as a clear's), a

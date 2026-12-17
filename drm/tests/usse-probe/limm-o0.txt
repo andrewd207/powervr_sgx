@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # limm o0, #0x12345678 (bank 1 in h0-1); nop [end]. Expected probe: 0x34567812
 00145678 fc204111
 00000000 f8040140

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 src0=1 s0_1.txt 1
 src0=2 s0_2.txt 1
 src0=3 s0_3.txt 1

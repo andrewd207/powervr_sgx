@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # Copy the armhf dEQP-GLES2 build to the tablet: deqp-gles2, its gles2 data
 # directory and the case list, into /root/deqp (tablet-run-gles2.sh reads them
 # from there).  Run on the PC, after build-gles2-armhf.sh:

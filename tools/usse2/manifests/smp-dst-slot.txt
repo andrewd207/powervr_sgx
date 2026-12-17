@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # Destination pair (l21-27) of a dependent 2D read. Two genuine members: 0
 # where the coordinate's multiply runs in place (its own destination, pair 0)
 # and 1 where the shader's result waits in pair 1 and the word writes there.

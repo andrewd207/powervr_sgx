@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # Build scangrab: cross-compiled for the armhf install with zig cc's musl
 # target (static, so it runs on the tablet without our loader), plus a
 # native build for the PC-side tests.

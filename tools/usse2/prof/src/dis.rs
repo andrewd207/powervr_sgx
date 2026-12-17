@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Joseph Telaak
 //! Decoding words through the `usse2dis` disassembler, as an external program.
 //!
 //! The profiler does not decode words itself: it feeds each program's words

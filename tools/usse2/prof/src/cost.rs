@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Joseph Telaak
 //! The cost model: what one instruction word is worth in cycles.
 //!
 //! The hardware's timing is not in this repository, so every number here is a

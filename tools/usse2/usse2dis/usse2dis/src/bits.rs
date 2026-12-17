@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Joseph Telaak
 //! Bit ranges over the two 32-bit halves of a USSE2 instruction word.
 //!
 //! A USSE2 instruction is one 64-bit word, written as two 32-bit hex halves,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Joseph Telaak
 //! Attribution: which words belong to which source line, by neutralisation.
 //!
 //! The compiler is a black box with one input (the source) and one output

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # The destination's pair number: 0 and 1 (gen.py's smpc_two2, the two reads of
 # one frame, which differ in nothing but their words), and 32, the pair the
 # compiler writes in r when the texel must outlive the shared wait (h16 set,

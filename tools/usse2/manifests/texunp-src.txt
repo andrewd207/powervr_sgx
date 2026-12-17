@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # The U8 texel as a source operand of the fma that follows the dependent read,
 # one word at index 3 of a 6-word frame (the coordinate fma, the smp, wdf, this
 # fma, the pack's source move, the pack). At this point the compiler has the

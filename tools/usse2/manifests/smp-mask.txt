@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 # The read word's mask (h12-15): its high bits on two 6-word frames that
 # differ only in what happens to the texel after the wait (gen.py's smpc_*
 # family, OUTDIR lab/smp/geno). smpc_use uses it arithmetically, smpc_copy

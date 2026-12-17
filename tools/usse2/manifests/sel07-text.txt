@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 A=0 s07alse_swap.txt 0x03
 A=1 s07alse_unifF.txt 0x03
 A=2 s07alse_unifT.txt 0x03

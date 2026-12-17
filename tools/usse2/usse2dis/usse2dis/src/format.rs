@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Joseph Telaak
 //! Rendering a disassembly as text.
 //!
 //! A decoded word prints as

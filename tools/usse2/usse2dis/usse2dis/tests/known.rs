@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Joseph Telaak
 //! Integration tests: the real binary over the page's known words, and over a
 //! run of unknown words.
 //!

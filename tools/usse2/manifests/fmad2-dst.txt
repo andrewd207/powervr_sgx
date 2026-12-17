@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Joseph Telaak
 dst=1 d1.txt 2
 dst=2 d2.txt 2
 dst=3 d3.txt 2

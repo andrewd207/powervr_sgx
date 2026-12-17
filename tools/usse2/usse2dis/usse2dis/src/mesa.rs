@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Joseph Telaak
 //! The Mesa isaspec description (`sgx2.xml`) as a model the scan can use.
 //!
 //! The file describes instruction bitsets as a hierarchy: `#instruction` is

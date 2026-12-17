@@ -1,0 +1,584 @@
+<!--
+SPDX-License-Identifier: MIT
+Copyright © 2026 Andrew Haines
+-->
+
+# USSE2 register spilling with latency hiding (design)
+
+This is the plan for letting the SGX544 compiler backend
+(`mesa/src/sgx/compiler/sgx2_compile.c`) compile programs that need more
+registers than a task's window holds. Today such a program either fails the
+compile or, worse, compiles and is refused by the winsys when it is drawn. The
+feature is built in phases. Phase 1 is this document and its hardware
+measurement plan, phase 2 the foundations (the simulator's memory model, exact
+liveness, the simplest correct spiller). Phases 3 and later make it fast.
+
+Status, as each phase lands, is at the end of the page ("Status").
+
+## Where things stand
+
+### The limits
+
+- **Pixel task.** The background or object state's pixel control word sizes
+  the window in fours, at most `SGX544_PCTL_WINDOW_UNITS_MAX` (7) units, so 28
+  registers. The temporaries count up from r0 and the primary attributes sit at
+  the top: the winsys refuses a draw when temporaries + max(pa registers, 2) is
+  over 28 (`sgx544_pctl_iterated()`, sgx544-a31.md "The pixel window past 16").
+- **Vertex task.** The VDM draw's window holds the attribute dwords and the
+  temporaries, the temporaries rounded up to fours
+  (`SGX544_DOUTU_TEMPS_PER_UNIT`): the winsys refuses a draw whose sum is over
+  `SGX544_VDM_DRAW_WINDOW_REGS_MAX` (64; 36 to 64 confirmed on hardware). The
+  compiler's own check is looser: `S2_VERTEX_MAX_TEMPS` is 64 less one vec4.
+- **What the compiler checks today.** `s2_allocate()` fails a pixel program
+  only past `S2_MAX_TEMPS` (26, the window less the fixed pa pair) and a vertex
+  program past 60. A pixel program with many iterated registers can pass that
+  and still be refused at the draw. That is how the dEQP window failures
+  happen: `conversions.scalar_to_matrix.int_to_mat4_vertex`'s fragment program
+  needs 14 temporaries with 16 iterated registers, 30 in all (our `sgxc -2`
+  on the PC), and the draw is refused.
+
+### The allocator
+
+The backend's register unit is a **pair** (two 32-bit registers, an even
+first): every vreg takes whole pairs, because the pair-numbered classes name a
+pair and write either lane. `s2_liveness()` gives each vreg pair one interval,
+its first and last touch over the instruction order, with a pair written before
+a loop and read in it stretched to the loop's exit. `s2_place()` is a linear
+scan over those intervals; a pair is free again for an interval that starts
+after the last touch, never at it (an instruction never writes a pair that one
+of its own sources still holds). A vreg marked `contig` (a dot product's
+four-register run, a dependent read's state quad) is placed as one block.
+
+Before allocation, the register-pressure scheduler (`s2_schedule()`) reorders
+straight-line runs of pure words and keeps whichever of several orders the
+allocator places in the fewest temporaries, then searches relocations while the
+program is still over its budget (`s2_sched_budget()`). Spilling starts where
+that leaves off.
+
+### The memory path: what exists and what does not
+
+The brief for this work assumed that local arrays already use a scratch path on
+the SGX544. **They do not.** On USSE2 the NIR options unroll every indirect
+access (`force_indirect_unrolling`), arrays become ordinary vregs, and the
+backend fails an indirect register access outright. Neither the compiler nor
+the gallium driver nor the winsys has a per-instance scratch buffer today. What
+is known about the memory instructions:
+
+- **Encodings** (usse2-isa.md "Loads, stores and fences"): `ld` (class 0x1d)
+  and `st` (0x1e) with the SGX545's fields: base, offset, data or destination,
+  the mode (`a` absolute, `l` local), the size, the repeat count (up to 16), the
+  DRC bit h0, and `wdf` with its DRC. The assembler and `sgx2_isa_encode()`
+  already handle them.
+- **On hardware, SGX544:** `st.a.d` from an event task and from the `--copy`
+  round's pixel task lands (sgx544-a31.md "The first task ran", the
+  `store.txt` probe); `st.a.d base, #0` writes at base + 0, not base + 4 as on
+  the SGX545. `ld.a.d` from an event task reads back with a `wdf`. An event
+  task may make only ten memory operations (sgx544-a31.md "Ten memory
+  operations per event task"); **whether a pixel or vertex task has a limit
+  like it is not known**, and a spilling program would make many.
+- **From the stock programs' structure** (our own description, usse2-isa.md):
+  loads alternate DRC 0 and 1, each DRC has its own `wdf` before its data is
+  used; a temporary array's base is `sa0`/`sa1`, set by the secondary program.
+- **On the SGX545** (ISA.md, hardware): an `l` (local) load or store is offset
+  per instance by the hardware, so a program addresses its own slots with one
+  base for all instances. Not run on the SGX544.
+
+So the spiller needs a scratch buffer from the driver and three hardware
+facts first (does `.l` offset per instance here, how big is one instance's
+share and how many instances share the buffer, does a pixel task have a memory
+operation limit). The measurement plan's group A settles them. Phase 2 builds
+the compiler side against a contract that leaves those three open (below,
+"The scratch contract").
+
+## 1. Liveness and last use
+
+The allocator's interval per pair is right for placement but too coarse for
+spilling: the spiller needs to know, at each instruction, which values are
+live, when each is next used, and the exact instruction after which each dies.
+
+**Definitions.** The unit of liveness is the allocation unit, the vreg pair
+(or a contiguous vreg as one block). At each instruction index `ip`:
+
+- a pair is **defined** at `ip` when the instruction's destination names it;
+  the definition is **partial** when it writes one lane (the single-register
+  classes, a pair class with a one-lane write mask) and **full** when it writes
+  both. A predicated destination (any predicate but "always") is partial in
+  effect: when the predicate is false nothing is written, so the old value
+  survives. A partial definition reads the other lane's old value in the sense
+  that matters here: the register must still hold it after the instruction.
+- a pair is **used** at `ip` when a source names it.
+- the **last use** of a value is the last instruction, along every path, that
+  reads the pair before the next full definition or the end of the program.
+  The pair's register is free from the instruction after its last use. An
+  instruction may not write a register one of its own sources reads, so a
+  register freed by a last use at `ip` is free for definitions at `ip + 1`
+  (that is the rule `s2_place()` keeps, and it stays: changing it would change
+  every fitting program's code, below).
+
+**Control flow.** The selection's control flow is structured: forward branches
+for `if`, one backward branch per loop to its head, `break` and `continue` as
+branches to the loop's exit or head. Liveness is computed as a backward
+data-flow problem over the blocks the labels and branches cut the linear order
+into, iterated to a fixed point (loops make it cyclic). That gives, per block,
+the set of pairs live at its entry and exit, and inside a block the exact last
+use by a backward walk. The present interval rule ("written before the loop and
+read in it: live to the loop's exit") is the special case for a value read
+around the back edge; the data-flow form also gets right a value **defined
+inside** a loop and read on the next trip before it is redefined, and a value
+live out of only one arm of an `if`.
+
+**Outputs.** Pixel outputs (`o0`) and vertex outputs (`o` registers) are not
+vregs; they are written in place and never allocated, so they are not spilled.
+A value copied into an output dies at that copy if nothing else reads it. The
+primary attributes (`pa`) are the program's inputs: re-reading a pa register is
+free, so a value that is a pa copy is rematerialised, never spilled (section 2).
+
+**Internal registers.** `i0`-`i3` are not vregs either. They are assumed not to
+survive a deschedule, and a `wdf` deschedules, so no spill code may be placed
+between the instruction that writes an internal register and the last one that
+reads it (a dot product's `vmov i0` and its `fdp` words). The spiller treats
+such a run as one **group**: a reload for any word in it goes before the
+group, a store after it.
+
+**What the allocator gets.** Phase 2 exposes, per pair, its interval (as now)
+and a sorted list of the instruction indices that touch it with a flag each for
+use, full definition and partial definition; from those the spiller derives
+next use and last use. The block-level data-flow form replaces the interval
+rule in phase 3, behind a check that fitting programs keep their code.
+
+**Fitting programs keep their code.** Spilling and every later phase only run
+when the allocator's first placement is over the task's budget. A program
+that fits is allocated exactly as today, word for word; the PC tests and the
+dEQP survey check this (section 8).
+
+## 2. What to spill
+
+**Belady, weighted.** At a point where too many pairs are live, evict the live
+pair whose next use is furthest away; that is optimal for one register class
+with uniform costs. Two weights correct it here:
+
+- **loop depth:** a use inside a loop of depth `d` counts as `W^d` uses
+  (`W` = 8, a named constant until measurements say otherwise), and a pair
+  whose next use is in a deeper loop than the spill point is a poor candidate
+  even if it is far away in linear order, because the reload repeats every
+  trip;
+- **cost:** each candidate's cost is what spilling it adds (one store per
+  definition, one reload per use group) under the cost model of section 6,
+  divided by the pressure it relieves (the instructions over budget its
+  interval covers). The cheapest per unit of relief goes first.
+
+**Cheaper than a spill: rematerialisation.** Some values can be made again
+from what is always there, with no store and no wait. In order of preference:
+
+1. **constants:** a `limm`, or a constant the selection placed in a register
+   (`s2_limm`, `s2_copy` of an `S2_K`): re-emit the `limm` before the use. One
+   word, no latency.
+2. **uniforms:** a copy of an `sa` register (`S2_VAL_U`): read the `sa` again,
+   or fold the `sa` straight into the use when its operand slot takes `sa`.
+3. **iterated values:** a copy of a `pa` register (an iterated varying, a
+   texel's register) is re-read from `pa`, which keeps its value for the whole
+   task unless the program writes it (the dependent read's coordinate pairs
+   are written; those are not candidates).
+4. **one-word functions of the above:** a conversion or a negation of a
+   rematerialisable value (`i2f` of a uniform, a texel channel's unpack) when
+   its single source is itself available at the use.
+
+A remat candidate is cheaper than any spill and is chosen first, as long as
+its sources are available at the use.
+
+**Shrinking pressure before spilling.** Some sequences hold more temporaries
+than their result needs: the integer conversion chains (`i2f`/`f2i` of a
+vector, each channel's clamp, truncate and convert kept live together), the
+integer division expansions and the per-channel selects of an `ivec4`
+selection. The scheduler already reorders straight-line pure words; phase 4
+adds a selection-level change so a vector conversion is emitted channel by
+channel to completion instead of stage by stage, and checks the dEQP window
+cases (`operator.selection.*_ivec4_fragment`, the `int` divisions,
+`conversions.scalar_to_matrix.*_to_mat4_vertex`) for which of them then fit
+with no spill at all.
+
+## 3. Live-range splitting
+
+**A reload makes a new value.** Spilling a pair splits its live range at every
+use: each use group (one instruction, or one internal-register group) gets a
+**new vreg** that the reload defines and that group's references are renamed
+to. The allocator places each new vreg in whatever pair is free at that
+point; nothing is copied back to a "home" register, because there is none.
+Phase 2 reloads right before each use group ("spill everywhere"); phase 3
+merges neighbouring uses into one reload when the register stays affordable
+between them.
+
+**Definitions.** Every definition of a spilled pair writes a new vreg too and
+is followed by a store of it. A partial or predicated definition needs the
+other lane (or the old value) in its register, so it is preceded by a reload
+into that new vreg unless it is the pair's first definition (nothing to
+preserve). A full, unpredicated definition needs no reload.
+
+**Spill slots.** The scratch area is per instance (the scratch contract).
+A spilled pair takes one slot of two dwords; a slot is free again after the
+last reload of the value it holds, so slots are coloured like registers, by an
+interval scan over the spilled values' memory lifetimes (first store to last
+reload). Phase 2 gives each spilled pair its own slot; reuse comes in phase 3.
+A contiguous vreg (four registers) takes two adjacent slots and moves as one
+repeat-4 `ld`/`st`.
+
+**Loads and stores as words.** A store of a pair is one
+`st.l.d <base>, #<slot dword>, rN [rpt=2]`; a reload is one
+`ld.l.d rM, <base>, #<slot dword> [rpt=2, drc=k]` then, before the first use,
+`wdf [drc=k]`. A run of adjacent slots reloaded together is one `ld` with a
+larger repeat (up to 16 dwords). The immediate offset has 7 bits, so 128 dwords
+(64 pairs) are reachable from one base without address arithmetic; past that
+the program fails the compile (far beyond any shader seen).
+
+## 4. Latency hiding
+
+A reload's data is not there until its `wdf`; the time in between is free for
+other work. The phases after 2 move the spill code from "load, wait, use" to:
+
+- **Early reloads.** Issue a reload as early as the registers allow: the
+  earliest point after which a pair stays free until the use. The trade-off is
+  explicit: an early reload ties up its destination pair from the `ld` to the
+  use, which is pressure. The existing regpress scheduler gets the spill code
+  as ordinary nodes with two new kinds of edge (a `ld` before its `wdf`, the
+  `wdf` before the uses) and a cost: for each candidate placement it already
+  measures temporaries; it now also counts the cycles between `ld` and `wdf`
+  that are covered by independent work. A placement is better when it hides
+  more latency without pushing the program over its budget.
+- **Independent work between the `ld` and its `wdf`.** Anything that does not
+  read the reloaded register can go there: the scheduler fills the gap with
+  ready pure words, then lets the `wdf` sink to the first use.
+- **Two channels, double buffered.** The two data return channels each have
+  their own `wdf`. Reloads are grouped: group *n* goes on DRC *n mod 2*. While
+  group *n*'s data is being used, group *n + 1*'s loads are already in flight on
+  the other channel; its `wdf` waits only for its own channel. Within a group,
+  several reloads share one `wdf`, issued before the group's first use.
+  "Keep a couple of registers available": the register budget the scheduler
+  plans with reserves one group's destinations for the group in flight, and the
+  group in use holds the other set: two sets, swapped each group.
+- **Stores right after the definition.** A store has no wait of its own; it is
+  issued directly after the word that defines the value, so the register is
+  free for the next value as soon as possible. If the value has a later use
+  before the pressure point, it stays live in its register as well (a split:
+  register until the pressure point, memory after).
+- **A store and a later load of the same slot.** Within one instance, a load
+  issued after a store to the same address must see the stored data. Whether
+  the hardware keeps a task's memory operations in order is not known for the
+  SGX544 (the SGX545 is seen to: an instance's own loads read its earlier
+  stores, ISA.md "Instance slots"). Until probe A4 settles it, the spiller
+  keeps a minimum distance in words between a store and any load of the same
+  slot (`S2_SPILL_STORE_LOAD_MIN_WORDS`), and probe A4 also tells whether an
+  `idf` (the other fence) is needed in between. With slot reuse, the same holds
+  for a store to a slot that an earlier reload of another value read: the
+  reload's `wdf` must come before the new store.
+- **Deschedules and internal registers.** Each `wdf` lets the core switch to
+  another instance; nothing may wait while an internal register is live
+  (section 1). The double-buffered schedule places its waits at group
+  boundaries for the same reason.
+
+## 5. Occupancy
+
+The core keeps several instances in flight and switches between them when one
+waits (a `wdf`, a texture read). The registers per instance decide how many
+fit in the core's register store at once: a 12-register window may let more
+instances run than a 28-register one, and more instances hide more latency
+(each `wdf` is more likely to find another instance ready).
+
+This is a **hypothesis**, not a fact: nothing in our documents says how the
+SGX544 shares its register store, or whether the window size changes the
+number of instances in flight. Probe group E measures it: the same shader's
+time at windows 12, 16, 20, 24 and 28. Three outcomes are possible and the
+cost model uses each differently:
+
+- **No effect:** the window costs nothing; spill only what does not fit.
+- **A step function** (time jumps at certain window sizes): then a program
+  just above a step may run faster with a few spills that bring it below.
+  The cost model compares, for each window step below the program's need, the
+  spill cost to reach it against the measured speed-up of that step, and picks
+  the cheaper. The spiller gets a target budget smaller than the window.
+- **Smooth:** each register costs a measurable fraction of throughput; the
+  cost model adds it per temporary and the trade-off is continuous.
+
+Until measured, the target budget is the window itself.
+
+## 6. The cost model
+
+**One table, measured numbers.** `tools/usse2/prof/usse2.cost` already prices
+each class in cycles, every number a guess (one word, one cycle). The
+measurements of the plan below replace the guesses for the load, the store
+and the wait, and add what a static per-word price cannot say: a latency.
+
+The model:
+
+- **issue cost** per word (cycles the instance's pipe is busy): from
+  `usse2.cost`, by class or mnemonic;
+- **load latency** `L(n)`: cycles from a `ld` of `n` dwords (1, 4, 16 measured,
+  others interpolated) to its `wdf` releasing, when nothing else hides it;
+- **hidden cycles**: the issue cost of the words between a `ld` and its `wdf`
+  that do not depend on it; the exposed wait is `max(0, L(n) - hidden)`;
+- **overlap**: whether two loads on DRC 0 and DRC 1 overlap (probe C). If they
+  do, two groups in flight cost `max` of their latencies, not the sum;
+- **occupancy factor**: from probe group E, the throughput at the program's
+  window relative to the smallest window.
+
+**Where it is used.** The spiller uses it to rank candidates (section 2) and
+to choose between spilling and a smaller target window (section 5). The same
+model prices a finished program: phase 3 adds a backend estimate, printed by
+`sgxc -2` (and `SGX_COMPILER_DEBUG=cost` in the driver's log), that walks the
+final words with the model above and reports issue cycles, exposed wait cycles
+and the total, so two spill strategies for the same shader are compared on the
+PC. `usse2prof` prices the stock compiler's words per source line and stays a
+separate tool; it reads the same `usse2.cost`, so its load, store and wait
+prices follow the measurements too.
+
+## 7. The simulator
+
+`tools/usc/usse_sim.py` runs our emitted words on one instance from the
+disassembler's text. It takes the native-int branch's USSE2 float classes and
+gains a memory model:
+
+- a per-instance **scratch memory** (dwords, from the `l` mode's base and
+  offset; the base register's value is an address the test chooses);
+- `st` writes memory at once (the order question is the hardware's, probe A4;
+  the simulator is strict instead, below);
+- `ld` is **asynchronous**: its destination registers are marked **poisoned**
+  with the DRC it used, and the loaded data is held aside;
+- `wdf [drc=k]` delivers every pending load on DRC `k` into its registers and
+  clears their poison;
+- **reading a poisoned register fails the run** with the instruction and the
+  register named, and so does **writing** one (the load would overwrite it
+  later), a `wdf` with nothing pending on its DRC is allowed (harmless), and
+  ending the program with a load pending fails;
+- a store reading a poisoned register fails the same way.
+
+So a missing `wdf`, a `wdf` on the wrong channel, or a use moved above its
+`wdf` fails the PC tests instead of producing a plausible wrong value.
+
+## 8. Testing
+
+**Compiler tests** (`mesa/src/sgx/compiler/tests/sgx2_compile_test.cpp`):
+
+- every existing test keeps its words (the goldens are unchanged);
+- shaders built with `nir_builder` that need about 30, 40 and 60 temporaries
+  (many independent values kept live to a final sum): each compiles, fits the
+  window, contains `st`/`ld`/`wdf`, and every `ld`'s destination is waited on
+  before it is read (a static check over the decoded words);
+- unit tests of the liveness information: next use and last use on straight
+  code, an `if`, a loop with a carried value, partial (one-lane) definitions.
+
+**Simulator checks.** The spilling shaders are run in `usse_sim.py` with
+random inputs and compared with the same shader computed on the host; the
+memory model above makes a misplaced or missing fence fail. A small set of
+hand-written programs checks the model itself: one `ld` with and without its
+`wdf`, a `wdf` on the other channel, two channels interleaved.
+
+**dEQP compile survey.** The native-int work's survey (`survey.py` over the
+GLES2 shader test files, compiled with our `sgxc -2`) now also checks the
+window: a program that compiles but would be refused at the draw counts as a
+failure. Before and after spilling the survey reports how many cases compile
+and fit, and the emitted words of every case that fit before are compared:
+they must be identical. The cases known to fail on the window on hardware
+(`conversions.scalar_to_matrix.*_to_mat4_vertex` and `_to_mat3_vertex`,
+`operator.selection.*_ivec3_fragment` and `_ivec4_fragment`, the `int`
+division `ivec4` cases, and the rest of the native-int and float-int lists)
+are the hardware tests once the driver side exists.
+
+## The scratch contract (compiler and driver)
+
+The compiler side, so that phase 2 stands on its own:
+
+- a program that spills reports `sgx_shader.spill_dwords`, the dwords one
+  instance needs, and `sgx_shader.spill_sa`, the absolute `sa` register that
+  must hold the scratch base. The base is allocated like a uniform, after the
+  program's uniforms;
+- the spill code addresses `<base>, #<dword offset>` in the `l` mode;
+- the driver allocates the buffer and writes its address into `spill_sa`
+  through the secondary program, as it does for the constant-memory block's
+  bases (`mem_base_slot`). How large it must be (dwords per instance times the
+  instances that can be in flight, per core) and whether the base must be
+  offset per pipe the way the SGX545's temporary arrays are (`g17`), the
+  probes say.
+- until the driver does this, `sgx_compile_options.spill` stays off in the
+  driver, and a program that needs to spill fails the compile as before. The
+  PC tests and the survey turn it on.
+
+If probe A2 finds that `l` mode does not offset per instance on the SGX544,
+the fallback is the `a` mode with an address the program computes once at its
+start (base + instance key × `spill_dwords` × 4); the instance key would then
+need its own probe (the SGX545's is built from `g17`, `g21`, `g22`, `g25`).
+The spill code itself does not change, only its base register.
+
+## Phase plan
+
+| phase | content | where it is tested |
+|---|---|---|
+| 1 | this document; the measurement plan | review |
+| 2 | simulator memory model; liveness and last use exposed; spill on failure (Belady, reload into any free register, one `wdf` right before the use); the scratch contract | PC: unit tests, goldens, simulator, dEQP survey |
+| 3 | latency scheduling: early reloads, independent work under the load, DRC 0/1 double buffering, shared `wdf`, slot reuse; block-level liveness; the backend cost estimate | PC, then tablet timing (plan group D) |
+| 4 | rematerialisation (constants, uniforms, iterated values); selection that keeps conversion chains short | PC, survey |
+| 5 | the occupancy-aware cost model and target budget | tablet (plan group E) |
+| driver | the scratch buffer and its `sa` base (after probe group A) | tablet: the dEQP window cases |
+
+---
+
+# Hardware measurement plan (phase 1b; written, not run)
+
+Every probe below runs as an o0 probe of the `--copy` round's pixel task, the
+harness the native-int hardware work used
+(`firmware/work/usse2/lab/intshw/run.sh`, which assembles a probe with our
+`sgx2-asm`, wraps it in a sentinel `limm o0` and `nop [end]`, and runs
+`tools/tablet/probe-run.sh`; base line `s-r1-w.line`, blit `blitta40`,
+window 12: r0-r7 are the probe's, pa0 is r10). The result is o0 and the count
+of the 4096 pixels that agree; faults are counted from dmesg.
+
+Probe files go in `firmware/work/usse2/lab/spill/` (our own lab files).
+Values below are hex unless marked.
+
+## Tool additions the plan needs (small; blit `drm/tests/powervr_sgx_blit.c`)
+
+1. **`--probe-page-sa=N`:** the secondary program also writes the probe page's
+   GPU address into `sa N` (the blit already allocates the page, `probeb`, and
+   knows its address). Every memory probe uses it as its base, so no probe
+   hard-codes an address. Default off; with it off nothing changes.
+2. **`--probe-reps=N`:** submit the same render N times (one setup, N
+   submit-and-wait pairs) and print `probe time: min A us, median B us, max C
+   us over N` from `CLOCK_MONOTONIC` around each submit and wait. The first
+   render's result line is printed as now.
+3. **`--probe-target=W`:** a W x W target instead of 64 x 64 (W up to 1024,
+   within the targets already allowed), so the shader's time dominates the
+   submit overhead; the result check reads pixel (0, 0) and counts the pixels
+   that agree, as now.
+
+Timing is CPU wall time over many repeated renders; there is no GPU cycle
+counter we know of. Every timing probe is therefore a **difference**: the same
+loop with and without the thing measured, so the fixed costs cancel, and the
+per-pixel per-iteration cost in core clocks is
+
+    cycles = (t_probe - t_base) * f_core * pipes / (pixels * iterations)
+
+with `f_core` 300 MHz (`SYS_SGX_CORE_CLOCK_SPEED` on this board,
+sgx544-a31.md) and `pipes` the parallel instances retiring per clock, which
+probe B0 calibrates rather than assumes.
+
+## The loop every timing probe uses
+
+A counted loop of `K` trips around a body, in the form our compiler emits
+for a loop and that ran on hardware (`s2_emit_loop()`: a `test` into p0 with
+h12_15 = 8 and chan = 0, the one-lane form, then a predicated backward `br`;
+sgx544-a31.md and the counted-loop probes it cites). `r7` is the counter, an F32
+count down, `r6` holds 1.0 and `r5` 0.0 (no hardware constant is assumed):
+
+```
+limm r7, #K_AS_F32 [skipinv]
+limm r6, #3f800000 [skipinv]
+limm r5, #0 [skipinv]
+loop:
+  BODY
+  fsub r7, r7, r6            ; written as our selection writes a float subtract
+  test.fsub.gt p0, r7, r5    ; the one-lane test our loops use
+  (p0) br loop
+or o0, rX, #0                ; the body's check value
+```
+
+The exact words are whatever `sgx2-asm` gives for these lines with the fields
+our compiler sets (its loop emission is the reference); each probe file keeps
+the assembler text beside the words, as `intshw` does. The bodies use r0-r4
+only, so the counter registers stay clear of them.
+
+`K` = 1000 (0x447a0000) for the timing runs; a K = 1 run of each probe checks
+the value first. Each probe is run with `--probe-target=512 --probe-reps=50`
+(262144 pixels x 1000 trips: about a second of shader time at one cycle per
+word, against a submit overhead of milliseconds).
+
+## Group A: does the memory path work from a pixel task (run first)
+
+| probe | body (after `--probe-page-sa=8`) | expected o0 (4096 of 4096) | tells |
+|---|---|---|---|
+| A1 | `limm r1, #CAFE0001; st.a.d sa8, #0, r1; ld.a.d r2, sa8, #0; wdf; or o0, r2, #0` | 0xcafe0001 | `a`-mode store and load round trip in a pixel task |
+| A2 | `limm r1, #CAFE0002; st.l.d sa8, #0, r1; ld.l.d r2, sa8, #0; wdf; or o0, r2, #0` | 0xcafe0002 | `l` mode from a pixel task, same base |
+| A2b | A2, then the CPU reads the probe page (blit `-s`'s dump of the page): where did the 4096 stores go | one word per instance, or all at word 0 | whether `l` offsets per instance, and by what stride |
+| A3 | a store of a per-instance value (`or r1, g25, g22 << 4`, built from the special registers named in ISA.md; if they read 0 here, `pa0`'s per-pixel bits) then a load of the same slot | the per-instance value, on every pixel (`--probe-dump` histogram as wide as the stored values) | that each instance reads its own slot back |
+| A4 | `st.l.d sa8, #0, r1` then **at once** `ld.l.d r2, sa8, #0; wdf` (no word between) | the stored value | store-then-load order with no fence; if not, repeat with `idf` between (A4b) and with 1, 2, 4 words between (A4c) |
+| A5 | 40 stores and 40 loads in one task (`st.l.d` / `ld.l.d` to slots 0-39, the loads summed with `iadd32`-style `imae d, a, #1, b`) | the sum | **no ten-operation limit** in a pixel task (the event task's limit, sgx544-a31.md); if the sum stops at ten, spilling needs the limit's cause first |
+| A6 | A2 with `rpt=16`: 16 dwords stored from r0-r15 written by `limm` at window 20, loaded into the same registers after clearing them, ORed | the OR of the 16 values | the repeat's step (one dword per register) |
+
+Each also reads its probe page after the run: the expected page contents are
+the stored words at the expected places. A2b's layout decides the scratch
+buffer's size rule: if instance *i*'s word 0 lands at base + *i* × stride, the
+stride and the largest *i* are the driver's numbers.
+
+## Group B: calibration
+
+| probe | body | measures |
+|---|---|---|
+| B0 | empty body (the loop alone) | the loop's own cost per trip: the baseline every other timing subtracts |
+| B1 | 8 independent `fmul r0..r6` words | one ALU word's issue cost: `(t_B1 - t_B0) / 8` |
+| B2 | 8 dependent `fmul r0, r0, r0` words | whether a dependent chain costs more than independent words (no read-after-write hazard is documented, so expected equal to B1) |
+
+B1 gives `pipes` in the cycles formula: with an issue cost of one clock per
+word, `pipes = pixels * iterations * 8 / ((t_B1 - t_B0) * f_core)`.
+
+## Group C: load and store latency
+
+All with `--probe-page-sa=8`, the loaded slots written once before the loop.
+
+| probe | body | measures |
+|---|---|---|
+| C1 | `ld.l.d r1, sa8, #0; wdf; fadd r2, r2, r1` | 1-dword load latency, exposed: `(t_C1 - t_B0)` less one ALU word |
+| C4 | `ld.l.d r0, sa8, #0 [rpt=4]; wdf; fadd r5, r5, r3` | 4-dword load |
+| C16 | `ld.l.d r0, sa8, #0 [rpt=16]` at window 20 (r0-r15), `wdf`, one `fadd` | 16-dword load: whether latency grows with the repeat |
+| CS1 | `st.l.d sa8, #0, r1` | store issue cost (no wait) |
+| CS16 | `st.l.d sa8, #0, r0 [rpt=16]` (window 20) | 16-dword store |
+| CS1W | `st.l.d sa8, #0, r1; wdf` | whether a `wdf` waits for a store at all (equal to CS1 if not) |
+| CD | `ld.l.d r1, sa8, #0 [drc=0]; wdf [drc=0]; ld.l.d r2, sa8, #1 [drc=1]; wdf [drc=1]` against **CO**: `ld.l.d r1 ... [drc=0]; ld.l.d r2 ... [drc=1]; wdf [drc=0]; wdf [drc=1]` | **DRC overlap**: CO about half of CD's load time means the two channels overlap |
+| CA | C1 with the slot address the same for all instances (`a` mode, fixed address) against C1 (per-instance `l` slots) | whether a shared, cached word is faster than per-instance slots |
+
+Expected outputs: each probe's o0 is the loaded value or the sum it computes
+(the K = 1 check run). For the timings the expected form is a latency in tens to
+hundreds of clocks for C1 (that is why the `wdf` exists); C16 should cost no
+more than C1 plus 15 issue clocks if the memory interface streams.
+
+## Group D: how much independent work hides a load
+
+| probe | body | measures |
+|---|---|---|
+| D_n, n = 0, 2, 4, 8, 16, 32, 64 | `ld.l.d r1, sa8, #0; ` *n* independent `fmul r2..r6` words `; wdf; fadd r0, r0, r1` | the exposed wait after *n* words: `t(D_n) - t(B0) - n * issue` |
+
+Plotted against *n*, the exposed wait falls to zero at *n* about `L(1)` /
+issue cost if a single instance hides its own load. If it reaches zero far
+earlier, other instances already hide it (occupancy), and the early-reload
+work of phase 3 matters less than the register it ties up. This curve is the
+number the scheduler's latency weight comes from.
+
+## Group E: occupancy (the window's effect)
+
+The same shader at windows 12, 16, 20, 24 and 28 (the blit's `-m 1=` sets the
+pixel control word's window field b27-29: 0x1801e000, 0x2001e000, 0x2801e000,
+0x3001e000, 0x3801e000; sgx544-a31.md "The pixel window past 16" used exactly
+these words). The program touches only r0-r7, so it runs the same at every
+window; only the window differs.
+
+| probe | body | measures |
+|---|---|---|
+| E_alu(w) | B1's body at window w | whether pure ALU throughput depends on the window (expected: no) |
+| E_ld(w) | C1's body at window w | whether a load's exposed latency shrinks with a smaller window (more instances to switch to) |
+| E_d8(w) | D_8's body at window w | the same with some hiding in the instance |
+
+Expected outputs: o0 as in B1, C1, D_8. The result is three curves of time
+against window size; their shape (flat, steps, smooth) picks the cost model's
+occupancy rule (section 5).
+
+## Running order and safety
+
+1. A1-A6 first, each once; stop at the first that faults or times out and
+   report it (a fault here is a page fault through the probe page's base: the
+   base register or the size field is wrong, not the GPU).
+2. B0-B2, then C, D, E with `--probe-reps=50`, two runs each on different
+   boots to see the spread.
+3. Battery and the usual tablet rules apply; nothing here writes NAND.
+
+---
+
+## Status
+
+- **Phase 1** (this document and the plan): written.
+- **Phase 2:** in progress below.

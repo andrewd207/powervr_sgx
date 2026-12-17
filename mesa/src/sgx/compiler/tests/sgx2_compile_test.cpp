@@ -3188,6 +3188,10 @@ TEST(sgx2_liveness, selftest)
  * the pa pair it always holds */
 constexpr unsigned PIXEL_WINDOW_REGS = 28;
 constexpr unsigned SPILL_SLOT_MIN_BYTES = 16; /* the `l` form's S, a multiple of 16 */
+constexpr unsigned SPILL_PAIR_REGS = 2;      /* the spill base and offset, the window's top temporaries */
+constexpr unsigned PRESSURE_VARYING_PA_REGS = 4; /* the pressure shader's one vec4 varying */
+constexpr unsigned SPILL_PAD_SET_REGS = 2;     /* the second iteration after one set */
+constexpr unsigned PADDED_ITERATIONS = 2;      /* the one set and its dummy */
 constexpr unsigned PIXEL_PA_MIN_REGS = 2;
 /* the values of a pressure shader: each vec4 takes two pairs */
 constexpr unsigned SPILL_REGS_PER_VALUE = 4;
@@ -3275,10 +3279,14 @@ class sgx2_spill_test : public sgx2_compile_test {
       EXPECT_GT(out.spill_dwords, 0u);
       EXPECT_NE(out.spill_sa, 0u);
       EXPECT_LE(out.n_temps + std::max(out.n_pa, PIXEL_PA_MIN_REGS), PIXEL_WINDOW_REGS) << t;
-      /* the `l` form: from the prologue's pa base, through a packed offset register */
-      EXPECT_NE(t.find("st.l.d pa"), std::string::npos) << t;
+      /* the `l` form: from the prologue's base, through a packed offset register, the two
+       * the window's top temporaries (not pa past the inputs: sgx2-spilling.md, "Eighth
+       * round") */
+      std::string base = "r" + std::to_string(out.n_temps - SPILL_PAIR_REGS);
+      std::string offset = "r" + std::to_string(out.n_temps - SPILL_PAIR_REGS + 1);
+      EXPECT_NE(t.find("st.l.d " + base + ", " + offset + ", "), std::string::npos) << t;
       EXPECT_NE(t.find("ld.l.d r"), std::string::npos) << t;
-      EXPECT_NE(t.find("shl pa"), std::string::npos) << t;
+      EXPECT_NE(t.find("shl " + base + ", g"), std::string::npos) << t;
       EXPECT_GE(out.spill_slot_bytes, SPILL_SLOT_MIN_BYTES);
       EXPECT_EQ(out.spill_slot_bytes & (out.spill_slot_bytes - 1), 0u);
       EXPECT_EQ(fence_errors(t), "") << t;
@@ -3299,6 +3307,40 @@ TEST_F(sgx2_spill_test, forty_temporaries)
 TEST_F(sgx2_spill_test, sixty_temporaries)
 {
    expect_spilled_within_window(60 / SPILL_REGS_PER_VALUE);
+}
+
+/*
+ * One vec4 varying: one DOUTI, its four pa. The spill pair is not pa4-pa5 past them (a
+ * task like that hung the GPU on its first job): the pa stay the inputs', and the pair
+ * is the window's top two temporaries.
+ */
+TEST_F(sgx2_spill_test, one_douti_keeps_the_pair_out_of_pa)
+{
+   expect_spilled_within_window(40 / SPILL_REGS_PER_VALUE);
+   std::string t = text();
+   EXPECT_EQ(out.n_pa, PRESSURE_VARYING_PA_REGS) << t;
+   for (unsigned k = PRESSURE_VARYING_PA_REGS; k < PRESSURE_VARYING_PA_REGS + SPILL_PAIR_REGS; k++) {
+      std::string pa = "pa" + std::to_string(k);
+      for (size_t at = 0; (at = t.find(pa, at)) != std::string::npos; at += pa.size())
+         EXPECT_TRUE(at + pa.size() < t.size() && isdigit((unsigned char)t[at + pa.size()])) << pa << " named:\n" << t;
+   }
+}
+
+/*
+ * The default (spill_pad_one_set): one iterated set gets a second iteration, a pair the
+ * program never reads, since a spilling task with one DOUTI hung the GPU. The window's
+ * registers stay within 28.
+ */
+TEST_F(sgx2_spill_test, one_set_gets_a_second_iteration)
+{
+   extra_opts.spill_pad_one_set = true;
+   expect_spilled_within_window(40 / SPILL_REGS_PER_VALUE);
+   std::string t = text();
+   ASSERT_EQ(out.n_iters, PADDED_ITERATIONS) << t;
+   EXPECT_EQ(out.n_pa, PRESSURE_VARYING_PA_REGS + SPILL_PAD_SET_REGS) << t;
+   EXPECT_EQ(out.iters[1].set, out.iters[0].set);
+   EXPECT_EQ(out.iters[1].pa, PRESSURE_VARYING_PA_REGS);
+   EXPECT_EQ(out.iters[1].regs, SPILL_PAD_SET_REGS);
 }
 
 /* without the option, the same shader is over the window: spilling is what makes it fit */

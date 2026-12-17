@@ -5352,6 +5352,7 @@ spill_mode_a_key(void)
  * largest any g register has read on the SGX544, sgx2-spilling.md), 1 with no key */
 #define SPILL_KEY_PART_MAX 31u
 #define SPILL_KEY_SHIFT_MAX 26u /* (a larger one is past any buffer) */
+#define SPILL_KNOB_REGS_MAX 28u /* the spill A/B knobs' cap: the pixel window's registers */
 static uint32_t
 spill_key_parse(struct sgx_compile_options *opts)
 {
@@ -6209,6 +6210,15 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        * 23:9,24:4,18:0,45:0) */
       if (opts.spill && spill_mode_a_key())
          spill_key_parse(&opts);
+      /* a spilling program of one iterated set gets a second (sgx2-spilling.md, "Tenth
+       * round"). A/B knobs: SGX_SPILL_MIN_PA=N pads its pa to N with a second iteration
+       * instead (0: no padding); SGX_SPILL_MAX_TEMPS=N spills until its temporaries are at
+       * most N */
+      opts.spill_pad_one_set = opts.spill && !getenv("SGX_SPILL_MIN_PA");
+      if (opts.spill && getenv("SGX_SPILL_MIN_PA"))
+         opts.spill_min_pa = MIN2((unsigned)atoi(getenv("SGX_SPILL_MIN_PA")), SPILL_KNOB_REGS_MAX);
+      if (opts.spill && getenv("SGX_SPILL_MAX_TEMPS"))
+         opts.spill_max_temps = MIN2((unsigned)atoi(getenv("SGX_SPILL_MAX_TEMPS")), SPILL_KNOB_REGS_MAX);
       /* (no words at all: a trial program, made again for the draw's textures) */
       if (ctx->usse2_spec.specialised) {
          const char *cc = getenv("SGX_DEP_COORD"); /* "u,v": the probe, a constant coordinate */

@@ -1033,6 +1033,105 @@ On the PC after this round:
 - `sgx2_compiler_test`'s pressure tests look for the `l` form (the prologue's
   `shl pa`, `st.l.d pa`, a power-of-two slot of at least 16 bytes).
 
+### Eighth round (2026-12-17): the spill pair moves from pa to temporaries
+
+Tablet (a31-cmb3 2d0d6620, native integers): 6 spilling programs hung the GPU on
+their first job (`job timed out`, done word 0 for 1), 3 passed.
+- **Hang:** `matrix_subscript.mat3_dynamic_write_{static_read, static_loop_read,
+  dynamic_loop_read}`, `nested_tricky_dataflow_1`, `div.mediump_ivec3_int`,
+  `div_assign_result.highp_ivec3_int` (all `_fragment`).
+- **Pass:** `div.lowp_int_ivec2`, `div_assign_result.lowp_ivec4_int`,
+  `div.highp_ivec4`.
+
+Every program summed to the full 28-register window. Spill size, branches and loops
+don't separate the two groups.
+
+What does separate them is the iteration:
+- Every hanging program iterates **one set** of 4 registers. That is one DOUTI,
+  and its pixel control word lacks the two-DOUTI bits (b22, b24, b25). Its spill
+  pair sat at pa4-pa5, just past the iterated registers.
+- Every passing program, here and on the float path (12 and 16 iterated
+  registers), iterates **two or more** sets.
+
+The window facts ("The pixel window past 16" in sgx544-a31.md) put pa0 at the
+window less two, so pa2 and up are already past the window's top. Iterated
+registers there read back right, so the hardware must back them with storage it
+sizes from the iteration. A pa past what the PDS iterates has no such backing.
+With one DOUTI, a write there probably reaches registers another task owns.
+**probable**: it fits all 9 programs plus the float-path passes, but no probe has
+isolated it.
+
+The fix (a31-spillpa):
+- The base and offset are now the window's two top temporaries, r(n - 2) and
+  r(n - 1), placed after the allocator's. They sit below pa0 inside the window,
+  where every register holds its value (the window probes).
+- The window budget keeps two temporaries for them, so the window's total is
+  unchanged: the pa count is back to the inputs, and the temporaries go up by two.
+- The pair is its own register kind in the compiler (S2_SPILL). The sample
+  layout pass, which renumbers pa operands, no longer touches it.
+- A new test, `sgx2_spill_test.one_douti_keeps_the_pair_out_of_pa`, compiles one
+  vec4 varying under pressure. It checks that the pa count stays 4, that no pa4
+  or pa5 is named, and that the pair is the top two temporaries.
+
+### Ninth round (2026-12-17): the pair in temporaries; still a hang
+
+Tablet (f8f0110d): the pair moved as planned (`st.l.d r22, r23` in the six), but the
+six still hang, now 24 temporaries + 4 pa (one DOUTI). The three controls pass at
+22 + 6 and 20 + 8. So the pair's place was not the cause. Left: one DOUTI, or more
+than 22 temporaries.
+
+On the PC no program of the GLES2 shader files goes past 20 temporaries without
+spilling (native integers; 18 on the float path), so a window of 24 temporaries
+has only ever run with spilling.
+
+Two A/B knobs for a spilling fragment program (driver env, compiler options):
+- `SGX_SPILL_MIN_PA=N` (`spill_min_pa`): pads its pa to N with a second iteration
+  of its last set, a DOUTI the program never reads. The window keeps 28, so the
+  temporaries drop by the padding (24 + 4 becomes 22 + 6).
+- `SGX_SPILL_MAX_TEMPS=N` (`spill_max_temps`): it spills until its temporaries,
+  the pair included, are at most N (24 + 4 becomes 22 + 4, one DOUTI).
+
+Both leave non-spilling programs alone.
+
+### Tenth round (2026-12-17): one iterated set is the trigger
+
+Tablet A/B (e65fdb9a), on `mat3_dynamic_write_static_read` (M) and
+`nested_tricky_dataflow_1` (N):
+
+| run | temps / pa | sets (DOUTIs) | M | N |
+|---|---|---|---|---|
+| baseline | 24 / 4 | 1 | hang | hang |
+| `SGX_SPILL_MIN_PA=6` | 22 / 6 | 2 | pass (1.7 s) | pass (0.46 s) |
+| `SGX_SPILL_MAX_TEMPS=22` | 22 / 4 | 1 | hang | hang |
+
+**A spilling pixel program with one iterated set hangs the GPU on its first job; the
+same program with a second iteration (a pair it never reads) runs.** **hardware**
+(two programs, three runs each, plus the three two-set controls). The temporaries
+count and where the spill pair sits are not it (the Ninth round's moved pair, and
+MAX_TEMPS=22, still hang).
+
+The cause is **unknown**. What it fits, **guessed**: an `l` access's instance slot
+comes from the hardware (the region from 4 x g45 + g17 in our base, the instance
+within the region from the S in the offset's high half: "Seventh round"), so the
+hardware numbers pixel instances for `l` accesses itself. If that numbering, or the
+instance's local-memory allocation, depends on the task's iteration setup (the pixel
+control word's two-DOUTI bits b22/b24/b25, set only with two or more DOUTIs), a
+one-DOUTI task would get no valid slot and the store or load would never complete:
+a hang, not a fault, as seen. Nothing here tests that reading.
+
+The stock compiler: our clean-room material doesn't say whether any of its spilling
+shaders iterate one set. The u1 `vld_tmp`/`vst_tmp` words in usse2-isa.md show the
+scratch base made in a secondary program, not the iterations. **open** (a question
+for the spec side).
+
+Now the default: a spilling fragment program of plain iterations (no samples, no
+dependent reads) with one set gets a second iteration of the same set into the next
+pair (`spill_pad_one_set`, set by the driver). The window budget counts the pair, so
+the temporaries drop by two. `SGX_SPILL_MIN_PA=0` turns the padding off and
+`SGX_SPILL_MIN_PA=N` pads to N instead; `SGX_SPILL_MAX_TEMPS` stays an A/B knob.
+Open: a spilling program with no iteration at all, or one whose only DOUTI is a
+sample, is not padded and untested.
+
 ## Group B: calibration
 
 | probe | body | measures |

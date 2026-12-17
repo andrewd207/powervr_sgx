@@ -252,6 +252,16 @@ struct sgx_compile_options {
    uint8_t spill_key_g[SGX_SPILL_KEY_PARTS_MAX];
    uint8_t spill_key_shift[SGX_SPILL_KEY_PARTS_MAX];
    unsigned n_spill_key;
+   /* a spilling fragment program that iterates one set gets a second iteration, a pair the
+    * program never reads: with one DOUTI a spilling task hung the GPU, with two it ran
+    * (sgx2-spilling.md, "Tenth round"). The driver sets it unless SGX_SPILL_MIN_PA is given */
+   bool spill_pad_one_set;
+   /* debug A/B knobs for a spilling fragment program (0: off). spill_min_pa: its pa padded
+    * to at least this many with a dummy iteration of its last set (a second DOUTI);
+    * spill_max_temps: it spills until its temporaries, the spill pair included, are at
+    * most this many (sgx2-spilling.md, "Ninth round") */
+   unsigned spill_min_pa;
+   unsigned spill_max_temps;
    const uint32_t *uniform_values;
    unsigned uniform_dwords;
    /* a USSE2 fragment program's dependent texture reads (a sample at a computed coordinate):

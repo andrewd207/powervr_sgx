@@ -233,6 +233,8 @@ enum s2_file {
    S2_K,   /* a 32-bit constant, n its bits: no register until legalized */
    S2_IMM, /* an immediate field, n */
    S2_G,   /* special register g<n> */
+   S2_SPILL, /* the spill pair: n S2_SPILL_BASE_REG or S2_SPILL_OFFSET_REG, two temporaries
+              * placed past the allocator's (s2_allocate) */
 };
 
 struct s2_ref {
@@ -430,7 +432,7 @@ struct s2_ctx {
     * temporary of the prologue), 0 none; the slot bytes */
    bool spill_keyed;
    bool spill_local; /* SGX_SPILL_MODE=l: `l` words, packed offset registers */
-   unsigned spill_pa;
+   unsigned spill_r; /* the spill pair's first temporary (s2_allocate) */
    unsigned spill_slot_bytes;
 };
 
@@ -488,7 +490,7 @@ s2_add(struct s2_ctx *s, enum sgx2_isa_opc opc)
 static bool
 s2_pair_file(unsigned file)
 {
-   return file == S2_V || file == S2_PA || file == S2_O;
+   return file == S2_V || file == S2_PA || file == S2_O || file == S2_SPILL;
 }
 
 /* the register a ref names, within its vreg or bank */
@@ -4383,7 +4385,10 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 #define S2_SPILL_DRC             0u       /* phase 2: every reload on DRC 0, waited on at once */
 #define S2_SPILL_RPT             1u       /* one dword a word: a repeat steps the base too */
 #define S2_SPILL_DWORD_BYTES     4u
-#define S2_SPILL_PA_REGS         2u       /* a slot key's base pa and the prologue's temporary */
+#define S2_SPILL_PAIR_REGS       2u       /* the spill pair: the base, then the offset (the prologue's temporary) */
+#define S2_SPILL_BASE_REG        0u       /* S2_SPILL n: the base */
+#define S2_SPILL_OFFSET_REG      1u       /* S2_SPILL n: the offset */
+#define S2_SPILL_PAD_SET_REGS    2u       /* the dummy second iteration after one set: a pair */
 #define S2_WORD_BITS             32u
 #define S2_SPILL_LOCAL_SLOT_SHIFT     16u /* `l` offset register: the slot bytes in the high half */
 #define S2_SPILL_LOCAL_SLOT_MIN_BYTES 16u /* S, a multiple of 16 (usse2-isa.md) */
@@ -4430,7 +4435,11 @@ s2_window_budget(struct s2_ctx *s)
                   S2_VERTEX_MAX_TEMPS);
    }
    unsigned pa = MAX2(s2_pixel_pa_regs(s), S2_WINDOW_PA_PAIR_REGS);
-   return pa >= S2_WINDOW_MAX_REGS ? 0 : MIN2(S2_MAX_TEMPS, S2_WINDOW_MAX_REGS - pa);
+   /* a spilling program's base and offset: two temporaries past the allocator's */
+   unsigned pair = s->spill_keyed ? S2_SPILL_PAIR_REGS : 0;
+
+   return pa + pair >= S2_WINDOW_MAX_REGS ? 0
+                                          : MIN2(S2_MAX_TEMPS, S2_WINDOW_MAX_REGS - pa) - pair;
 }
 
 /*
@@ -4507,7 +4516,7 @@ s2_spill_am(const struct s2_ctx *s)
 /*
  * A spill word's offset operand: the dword immediate, or in `l` mode the stock form
  * (usse2-isa.md, "The spill instructions"), a register holding (S << 16) | byte offset, S the
- * slot bytes: a limm into the prologue's spare pa, its high half filled in once S is known
+ * slot bytes: a limm into the spill pair's offset temporary, its high half filled in once S is known
  * (s2_spill_prologue). The limm goes before `at` (before) or right after it (!before).
  */
 static struct s2_ref
@@ -4519,7 +4528,7 @@ s2_spill_offset(struct s2_ctx *s, unsigned dword, bool skipinv, struct list_head
    l->in.imm = dword * S2_SPILL_DWORD_BYTES;
    l->in.skipinv = skipinv;
    l->spill_packed = true;
-   l->dst = s2_ref(S2_PA, s->spill_pa + 1);
+   l->dst = s2_ref(S2_SPILL, S2_SPILL_OFFSET_REG);
    if (before)
       list_addtail(&l->link, at);
    else
@@ -4527,12 +4536,12 @@ s2_spill_offset(struct s2_ctx *s, unsigned dword, bool skipinv, struct list_head
    return l->dst;
 }
 
-/* the register a spill load or store addresses from: this instance's base in pa with a slot
- * key, else the scratch base in sa */
+/* the register a spill load or store addresses from: this instance's base in the spill pair with
+ * a slot key, else the scratch base in sa */
 static struct s2_ref
 s2_spill_base(const struct s2_ctx *s)
 {
-   return s->spill_keyed ? s2_ref(S2_PA, s->spill_pa) : s2_ref(S2_SA, s->spill_sa);
+   return s->spill_keyed ? s2_ref(S2_SPILL, S2_SPILL_BASE_REG) : s2_ref(S2_SA, s->spill_sa);
 }
 
 /*
@@ -4704,8 +4713,9 @@ static unsigned s2_pixel_pa_regs(struct s2_ctx *s);
 
 /*
  * With a slot key (sgx_compile_options.spill_key_*), the program's first words make this
- * instance's base: pa = sa base | (key x slot bytes), the key's parts shifted and ORed (the
- * next pa a temporary). The scratch is aligned to its size, so the OR is the add.
+ * instance's base: the spill pair's base = sa base | (key x slot bytes), the key's parts
+ * shifted and ORed (the pair's offset register a temporary). The scratch is aligned to its
+ * size, so the OR is the add.
  */
 static void
 s2_spill_prologue(struct s2_ctx *s)
@@ -4715,7 +4725,7 @@ s2_spill_prologue(struct s2_ctx *s)
                                                 S2_SPILL_LOCAL_SLOT_MIN_BYTES));
    unsigned slot_shift = util_logbase2(bytes);
    struct list_head *at = &s->ins;
-   struct s2_ref base = s2_ref(S2_PA, s->spill_pa), tmp = s2_ref(S2_PA, s->spill_pa + 1);
+   struct s2_ref base = s2_ref(S2_SPILL, S2_SPILL_BASE_REG), tmp = s2_ref(S2_SPILL, S2_SPILL_OFFSET_REG);
    /* `l` mode: the region key 4 x g45 + g17 (usse2-isa.md, "The per-instance scratch
     * slot"), each region S2_SPILL_LOCAL_REGION_SLOTS slots; else the options' key */
    static const uint8_t local_g[] = {S2_G_SLOT_HIGH, S2_G_PIPE}, local_shift[] = {S2_SPILL_LOCAL_HIGH_SHIFT, 0};
@@ -4778,11 +4788,14 @@ s2_spill(struct s2_ctx *s, unsigned budget)
    if (s->c->stage == MESA_SHADER_FRAGMENT) {
       /* the stock `l` form (sgx2-spilling.md, "Sixth round": 18/18 on the tablet); a key in
        * the options is the `a`-mode debug form (SGX_SPILL_MODE=a) */
-      s->spill_pa = s2_pixel_pa_regs(s);
       s->spill_keyed = true;
       s->spill_local = !s->c->opts->n_spill_key;
-      /* the key's base and temporary are pa the window holds: fewer temporaries */
+      /* the spill pair (the base and the offset) takes two of the window's temporaries */
       budget = MIN2(budget, s2_window_budget(s));
+      /* SGX_SPILL_MAX_TEMPS (an A/B knob): fewer temporaries, the pair included */
+      if (s->c->opts->spill_max_temps)
+         budget = MIN2(budget, s->c->opts->spill_max_temps > S2_SPILL_PAIR_REGS
+                                  ? s->c->opts->spill_max_temps - S2_SPILL_PAIR_REGS : 0);
    }
    s2_spill_loop(s, budget);
    if (s->spill_keyed && s->n_spill_slots && !s->c->failed) {
@@ -4967,6 +4980,13 @@ s2_allocate(struct s2_ctx *s)
       sgx_fail(s->c, "USSE2: out of register pairs");
       return;
    }
+   /* the spill pair: two temporaries past the rest, inside the window. As pa past the
+    * iterated inputs they hung the GPU in tasks with one DOUTI (sgx2-spilling.md,
+    * "Eighth round") */
+   if (s->spill_keyed && s->n_spill_slots) {
+      s->spill_r = ALIGN_POT(top, S2_LANES);
+      top = s->spill_r + S2_SPILL_PAIR_REGS;
+   }
    s->n_temps = top;
    if (s->c->stage == MESA_SHADER_VERTEX) {
       if (top > S2_VERTEX_MAX_TEMPS)
@@ -4983,10 +5003,6 @@ s2_allocate(struct s2_ctx *s)
        * iterated inputs must fit its 28 registers, not just S2_MAX_TEMPS */
       unsigned pa = MAX2(MAX2(s->c->n_pa_inputs, S2_WINDOW_PA_PAIR_REGS),
                          s->dep_pa_next);
-
-      /* a spilling program's base and offset pa sit past the rest */
-      if (s->spill_keyed)
-         pa = MAX2(pa, s->spill_pa + S2_SPILL_PA_REGS);
 
       if (top + pa > S2_WINDOW_MAX_REGS)
          sgx_fail(s->c, "USSE2: the program needs %u temporaries and %u pa "
@@ -5039,6 +5055,11 @@ s2_operand(struct s2_ctx *s, const struct s2_ref *r, struct sgx2_isa_src *o)
       o->file = SGX2_ISA_FILE_G;
       o->num = r->n;
       break;
+   case S2_SPILL:
+      o->file = SGX2_ISA_FILE_R;
+      o->num = s->spill_r + r->n;
+      s->r_used = MAX2(s->r_used, o->num + 1);
+      break;
    default:
       /* (constants are legalized into registers during selection) */
       o->file = SGX2_ISA_FILE_NONE;
@@ -5071,13 +5092,39 @@ static int s2_dump(struct s2_ctx *s, const struct sgx_shader *out);
 /* a pixel task's pa registers, as s2_finish() reports them (sgx_shader.n_pa) */
 static unsigned s2_pixel_pa_regs_used(struct s2_ctx *s);
 
+/* the pa a spilling program of plain iterations is padded to: a second iteration
+ * (spill_pad_one_set) after one set, or SGX_SPILL_MIN_PA's count; else its own */
+static unsigned
+s2_spill_padded_pa(const struct s2_ctx *s)
+{
+   const struct sgx_compile_options *o = s->c->opts;
+   unsigned n = s->c->n_pa_inputs;
+
+   if (!s->spill_keyed || s->n_samples || s->n_dep || !s->c->n_iters)
+      return n;
+   if (o->spill_pad_one_set && s->c->n_iters == 1)
+      n = ALIGN_POT(n, S2_LANES) + S2_SPILL_PAD_SET_REGS;
+   if (o->spill_min_pa)
+      n = MAX2(n, ALIGN_POT(o->spill_min_pa, S2_LANES));
+   return n;
+}
+
+static bool
+s2_spill_pads_pa(const struct s2_ctx *s)
+{
+   return s2_spill_padded_pa(s) > s->c->n_pa_inputs;
+}
+
 static unsigned
 s2_pixel_pa_regs(struct s2_ctx *s)
 {
    unsigned n = s2_pixel_pa_regs_used(s);
 
-   /* a slot key's base and its temporary, past the rest */
-   return s->spill_keyed ? MAX2(n, s->spill_pa + S2_SPILL_PA_REGS) : n;
+   /* (the spill pair is two temporaries, not pa: s2_allocate); a spilling program of one set
+    * gets a dummy second iteration (s2_spill_padded_pa) */
+   if (s2_spill_pads_pa(s))
+      n = MAX2(n, s2_spill_padded_pa(s));
+   return n;
 }
 
 static unsigned
@@ -5903,6 +5950,20 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          .pa = it->pa,
          .regs = it->comps, /* f32: one register per component */
          .flat = it->flat,
+      };
+   }
+   /* a spilling program's padding (s2_spill_padded_pa): the last set iterated again into it,
+    * a second DOUTI the program never reads */
+   if (s2_spill_pads_pa(s) && out->n_iters < ARRAY_SIZE(out->iters)) {
+      const struct sgx_iter *last = &c->iters[c->n_iters - 1];
+      unsigned regs = out->n_pa - c->n_pa_inputs;
+
+      out->iters[out->n_iters++] = (struct sgx_iter_info){
+         .set = last->set,
+         .comps = MIN2(regs, last->comps),
+         .pa = c->n_pa_inputs,
+         .regs = MIN2(regs, last->comps),
+         .flat = last->flat,
       };
    }
    s2_spill_describe(s, out);

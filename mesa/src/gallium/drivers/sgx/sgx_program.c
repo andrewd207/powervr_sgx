@@ -5331,15 +5331,16 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
    return NULL;
 }
 
-/* SGX_SPILL_MODE=l: the stock spill form (`l` words, a packed offset register, a base keyed
- * by region); its scratch is SPILL_LOCAL_SLOTS slots of S bytes: 8 regions of 64 */
+/* Spilling is the stock `l` form (`l` words, a packed offset register, a base moved by
+ * region); its scratch is SPILL_LOCAL_SLOTS slots of S bytes, 8 regions of 64.
+ * SGX_SPILL_MODE=a (debug): the `a`-mode form with SGX_SPILL_KEY's key instead */
 #define SPILL_LOCAL_SLOTS 512u
 static bool
-spill_mode_local(void)
+spill_mode_a_key(void)
 {
    const char *m = getenv("SGX_SPILL_MODE");
 
-   return m && !strcmp(m, "l");
+   return m && !strcmp(m, "a");
 }
 
 /* SGX_SPILL_KEY="g:shift,...": the special registers and shifts of a spill slot key, into
@@ -5453,8 +5454,8 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       so->prog.spill_dwords544 = out->spill_dwords;
       so->prog.spill_slot_bytes544 = out->spill_slot_bytes;
       so->prog.spill_keys544 = !out->spill_slot_bytes ? 0
-                               : spill_mode_local() ? SPILL_LOCAL_SLOTS
-                                                    : spill_key_parse(NULL);
+                               : !spill_mode_a_key() ? SPILL_LOCAL_SLOTS
+                                                     : spill_key_parse(NULL);
       /* a slot key's base is a pa register past the rest: the window covers it */
       if (out->spill_slot_bytes)
          so->prog.pa544 = MAX2(so->prog.pa544, out->n_pa);
@@ -6117,18 +6118,16 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.uniform_immediates = true;
       opts.uniform_values = ctx->usse2_spec.values;
       opts.uniform_dwords = ctx->usse2_spec.n_values;
-      /* SGX_SPILL=1 (to test, docs/porting/sgx2-spilling.md): a fragment program past its window
-       * spills pairs to the context's scratch, its base written by the draw's secondary
-       * (sgx_frame544_rec.c); vertex programs don't spill yet */
-      opts.spill = nir->info.stage == MESA_SHADER_FRAGMENT && getenv("SGX_SPILL") &&
-                   atoi(getenv("SGX_SPILL")) != 0;
-      /* SGX_SPILL_KEY="g:shift,...": the instance key that picks each instance's scratch slot
-       * (sgx_compile_options.spill_key_*), e.g. 17:11,21:6,22:2,25:0; unset, every instance
-       * shares one slot */
-      if (opts.spill) {
+      /* a fragment program past its window spills pairs to the context's scratch, its base
+       * written by the draw's secondary (docs/porting/sgx2-spilling.md); SGX_SPILL=0: not,
+       * the program refused as before. Vertex programs don't spill: their window takes far
+       * more temporaries (64 registers) and the vertex task has no scratch wiring yet */
+      opts.spill = nir->info.stage == MESA_SHADER_FRAGMENT &&
+                   (!getenv("SGX_SPILL") || atoi(getenv("SGX_SPILL")) != 0);
+      /* SGX_SPILL_MODE=a SGX_SPILL_KEY="g:shift,...": the `a`-mode debug form, keyed (e.g.
+       * 23:9,24:4,18:0,45:0) */
+      if (opts.spill && spill_mode_a_key())
          spill_key_parse(&opts);
-         opts.spill_local = spill_mode_local();
-      }
       /* (no words at all: a trial program, made again for the draw's textures) */
       if (ctx->usse2_spec.specialised) {
          const char *cc = getenv("SGX_DEP_COORD"); /* "u,v": the probe, a constant coordinate */

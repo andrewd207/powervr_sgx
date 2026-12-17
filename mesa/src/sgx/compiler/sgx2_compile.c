@@ -4128,10 +4128,12 @@ s2_spill(struct s2_ctx *s, unsigned budget)
       }
       s->spill_sa = reg;
    }
-   if ((s->c->opts->n_spill_key || s->c->opts->spill_local) && s->c->stage == MESA_SHADER_FRAGMENT) {
+   if (s->c->stage == MESA_SHADER_FRAGMENT) {
+      /* the stock `l` form (sgx2-spilling.md, "Sixth round": 18/18 on the tablet); a key in
+       * the options is the `a`-mode debug form (SGX_SPILL_MODE=a) */
       s->spill_pa = s2_pixel_pa_regs(s);
       s->spill_keyed = true;
-      s->spill_local = s->c->opts->spill_local;
+      s->spill_local = !s->c->opts->n_spill_key;
       /* the key's base and temporary are pa the window holds: fewer temporaries */
       budget = MIN2(budget, s2_window_budget(s));
    }

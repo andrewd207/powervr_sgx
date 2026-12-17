@@ -401,9 +401,9 @@ The compiler side, so that phase 2 stands on its own:
   instances that can be in flight, per core) and whether the base must be
   offset per pipe the way the SGX545's temporary arrays are (`g17`), the
   probes say.
-- the driver does this for SGX544 fragment programs under `SGX_SPILL=1`
-  through the draw's pixel secondary ("Fourth round" below); off, a program
-  that needs to spill fails the compile as before. The PC tests and the
+- the driver does this for every SGX544 fragment program that needs it, in the
+  `l` form ("Seventh round" below), through the draw's pixel secondary;
+  `SGX_SPILL=0` turns it off and such a program fails the compile as before. The PC tests and the
   survey turn it on.
 
 If probe A2 finds that `l` mode does not offset per instance on the SGX544,
@@ -992,6 +992,26 @@ L1/L0: base r0 = page | g45 << 12 | g17 << 10 (64·16 = 1 KiB regions), r1
 stored. The histogram's 0 count is the instances that read their own; the
 page shows where the slots fell (16 bytes apart within a region if the
 hardware indexes by S).
+
+### Seventh round (2026-12-17): `l` confirmed; the default
+
+Tablet (b6f6d8eb): **L1 0 on 4096/4096** (the slots 16 bytes apart, every
+64-slot region filled); L0 (S = 0) 1380/4096, one dword a region. The 18
+spilling dEQP programs: **`l` form 18/18**, keyed `a` form 7/18, shared 1/18;
+no faults. So the hardware indexes an `l` access's instance within its region
+by the S in the offset register's high half, and 4 x g45 + g17 picks the
+region (**hardware**).
+
+Now:
+- **Spilling is on by default** for fragment programs (`SGX_SPILL=0` turns it
+  off; a program past its window is then refused as before), in the `l` form
+  only: the prologue's base, a `limm` of `S << 16 | offset` before each
+  `st.l.d`/`ld.l.d`, the scratch 512 x S.
+- The keyed `a` form stays as a debug option only (`SGX_SPILL_MODE=a` with
+  `SGX_SPILL_KEY`); the shared form is gone for fragment programs.
+- **Vertex programs don't spill**: their window is 64 registers (the survey
+  found no vertex program past it), and the vertex task has no scratch base
+  wiring; the compiler's shared form would be the only one there.
 
 ## Group B: calibration
 

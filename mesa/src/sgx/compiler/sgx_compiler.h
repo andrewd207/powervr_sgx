@@ -242,18 +242,16 @@ struct sgx_compile_options {
     * must then load sgx_shader.spill_sa with the scratch base; until it does,
     * leave this off */
    bool spill;
-   /* USSE2 spilling: the instance key that picks a scratch slot, (g<spill_key_g[k]> <<
-    * spill_key_shift[k]) ORed over n_spill_key parts; each instance's base is then the
-    * scratch base OR key x the slot bytes (a power of two), so the driver aligns the scratch
-    * to its size. 0 parts: every instance uses the base itself, right only with one in
-    * flight (sgx2-spilling.md, "Fifth round") */
+   /* USSE2 spilling is the stock `l` form: `l` words whose offset register holds
+    * (S << 16) | byte offset, from a base its prologue moves by region, 64 x S x
+    * (4 x g45 + g17); the scratch is 512 x S bytes (spill_slot_bytes = S). A fragment
+    * program only; a vertex program that spills uses the shared form (one slot).
+    * Debug only (SGX_SPILL_MODE=a): n_spill_key > 0 gives the `a`-mode form instead, the
+    * instance key (g<spill_key_g[k]> << spill_key_shift[k]) ORed over the parts, each base
+    * the scratch base OR key x the slot bytes (7/18 on the tablet) */
    uint8_t spill_key_g[SGX_SPILL_KEY_PARTS_MAX];
    uint8_t spill_key_shift[SGX_SPILL_KEY_PARTS_MAX];
    unsigned n_spill_key;
-   /* USSE2 spilling in the stock form (SGX_SPILL_MODE=l): `l` words whose offset register
-    * holds (S << 16) | byte offset, from a base keyed by region, 64 x S x (4 x g45 + g17);
-    * the scratch is 512 x S bytes (spill_slot_bytes = S). Overrides the key */
-   bool spill_local;
    const uint32_t *uniform_values;
    unsigned uniform_dwords;
    /* a USSE2 fragment program's dependent texture reads (a sample at a computed coordinate):

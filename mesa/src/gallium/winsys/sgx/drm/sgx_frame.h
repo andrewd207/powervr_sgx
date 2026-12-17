@@ -400,6 +400,12 @@ enum sgxws_frame_mem {
 uint32_t sgxws_frame_alloc(struct sgxws_ctx *c, enum sgxws_frame_mem m, uint32_t bytes,
                            uint32_t align, uint32_t **cpu);
 uint32_t *sgxws_frame_ptr(struct sgxws_ctx *c, enum sgxws_frame_mem m, uint32_t va);
+/* Room for bytes more of this frame's part, in one piece: a growing ring
+ * takes a chunk of its own for them when the current one is short (what the
+ * frame placed before stays where it is). 0, or -ENOSPC when the frame's
+ * part or the ring's cap has no more. An allocation of n bytes at alignment
+ * a takes at most n + a of it (sgxws_frame_alloc). */
+int sgxws_frame_room(struct sgxws_ctx *c, enum sgxws_frame_mem m, uint32_t bytes);
 
 /* SGX544 frames (sgx_frame544_rec.c); build fills c->sgx544_job */
 int sgxws_544_init(struct sgxws_ctx *c);

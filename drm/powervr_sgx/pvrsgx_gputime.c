@@ -39,26 +39,6 @@ static_assert(SGX544_CR_0B7C - SGX544_CR_0B40 ==
 	      (SGX544_CR_0B40_WORDS - 1) * sizeof(u32));
 static_assert(PVRSGX_GPUTIME_PERF_WORDS == SGX544_CR_0B40_WORDS);
 
-static const char *const gputime_bank_names[PVRSGX_GPUTIME_BANKS] = {
-	[PVRSGX_GPUTIME_BANK0] = "bank0",
-	[PVRSGX_GPUTIME_CORE0] = "core0",
-	[PVRSGX_GPUTIME_CORE1] = "core1",
-};
-
-static const char *gputime_job_kind(u32 type)
-{
-	switch (type) {
-	case DRM_POWERVR_SGX_JOB_TYPE_RENDER:
-		return "render";
-	case DRM_POWERVR_SGX_JOB_TYPE_TRANSFER:
-		return "transfer";
-	case DRM_POWERVR_SGX_JOB_TYPE_NULL:
-		return "null";
-	default:
-		return "unknown";
-	}
-}
-
 /* SGX_CR_TIMER through bank 0, core 0's bank and core 1's bank. */
 static void gputime_read_timer(struct pvrsgx_device *sdev,
 			       u32 out[PVRSGX_GPUTIME_BANKS])
@@ -181,6 +161,26 @@ void pvrsgx_gputime_jobs_done(struct pvrsgx_device *sdev, struct list_head *fini
 }
 
 #if IS_ENABLED(CONFIG_DEBUG_FS)
+
+static const char *const gputime_bank_names[PVRSGX_GPUTIME_BANKS] = {
+	[PVRSGX_GPUTIME_BANK0] = "bank0",
+	[PVRSGX_GPUTIME_CORE0] = "core0",
+	[PVRSGX_GPUTIME_CORE1] = "core1",
+};
+
+static const char *gputime_job_kind(u32 type)
+{
+	switch (type) {
+	case DRM_POWERVR_SGX_JOB_TYPE_RENDER:
+		return "render";
+	case DRM_POWERVR_SGX_JOB_TYPE_TRANSFER:
+		return "transfer";
+	case DRM_POWERVR_SGX_JOB_TYPE_NULL:
+		return "null";
+	default:
+		return "unknown";
+	}
+}
 
 static void gputime_copy_ring(struct pvrsgx_gputime_ring *ring,
 			      struct pvrsgx_gputime_entry *snap, unsigned int *out_count)

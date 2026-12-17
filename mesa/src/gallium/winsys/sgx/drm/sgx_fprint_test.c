@@ -9,6 +9,11 @@
  * same draw's fingerprint must stay the same.  Changing a shader word, a
  * state field, a texture word, a vertex or an index must change it, and
  * SGX_DEBUG=nosubmit must build and hash without calling kick or waiting.
+ *
+ * The same backend checks a frame of many draws: every draw in one draw
+ * kick's stream, in order, each naming its own indices and vertices; with
+ * fixed rings a frame past them is split into renders that hold every draw;
+ * a draw past what a frame holds is refused with an error.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -31,11 +36,34 @@ static int failures;
       }                                                                                    \
    } while (0)
 
+/* the buffers a fake device has, for reading words back by address */
+#define FAKE_BOS_MAX 4096u
+
+struct fake_bo_rec {
+   uint32_t va, size;
+   uint32_t *map;
+};
+
 struct fake_dev {
    struct sgxws_dev base;
    uint32_t next_va[16];
    unsigned kicks, waits;
+   struct fake_bo_rec bos[FAKE_BOS_MAX];
+   unsigned n_bos;
+   /* called at each kick, with the frame built */
+   void (*on_kick)(struct fake_dev *fd, struct sgxws_ctx *c);
 };
+
+/* the CPU view of bytes at a device address, NULL if no buffer holds them */
+static void *
+fake_ptr(struct fake_dev *fd, uint32_t va, uint32_t bytes)
+{
+   for (unsigned i = 0; i < fd->n_bos; i++)
+      if (fd->bos[i].map && va >= fd->bos[i].va &&
+          va - fd->bos[i].va + bytes <= fd->bos[i].size)
+         return (char *)fd->bos[i].map + (va - fd->bos[i].va);
+   return NULL;
+}
 
 static const struct sgxws_kif fake_kif;
 
@@ -68,15 +96,21 @@ fake_bo_alloc(struct sgxws_dev *d, struct sgxws_bo *bo, enum sgx_heap heap,
       return -1;
    }
    bo->impl = impl;
+   if (fd->n_bos < FAKE_BOS_MAX)
+      fd->bos[fd->n_bos++] = (struct fake_bo_rec){bo->va, sz, bo->map};
    return 0;
 }
 
 static void
 fake_bo_free(struct sgxws_dev *d, struct sgxws_bo *bo)
 {
-   (void)d;
+   struct fake_dev *fd = (struct fake_dev *)d;
+
    if (!bo->impl)
       return;
+   for (unsigned i = 0; i < fd->n_bos; i++)
+      if (fd->bos[i].map == bo->map)
+         fd->bos[i].map = NULL;
    free(bo->map);
    free(bo->impl);
 }
@@ -124,6 +158,8 @@ fake_kick(struct sgxws_ctx *c, uint32_t seq)
 
    (void)seq;
    fd->kicks++;
+   if (fd->on_kick)
+      fd->on_kick(fd, c);
    return 0;
 }
 
@@ -607,6 +643,238 @@ test_nosubmit(void)
    printf("ok   nosubmit builds and hashes without a kick\n");
 }
 
+
+/* ---------------------------------------------------------- many draws */
+
+/* a frame of more draws than the old fixed array held, a thousand, and the
+ * most a probe sends */
+#define MANY_DRAWS_PAST_OLD_CAP 129u
+#define MANY_DRAWS_THOUSAND     1000u
+#define MANY_DRAWS_PROBE_MAX    4096u
+/* a frame that fixed rings can't hold in one render */
+#define MANY_DRAWS_SPLIT        8192u
+/* a draw of more vertices than a fixed ring's slot holds (16 bytes each) */
+#define MANY_HUGE_VERTICES      0x20000u
+#define MANY_VERTS_PER_DRAW     3u
+#define MANY_ATTR_DWORDS        4u
+
+/* what the kicks of a many-draw run held */
+struct many_seen {
+   unsigned kicks;     /* render jobs */
+   unsigned draws;     /* draws found in their streams, in order */
+   unsigned bad;       /* draws whose words or data were wrong */
+   unsigned max_draws; /* the most draws one job held */
+   unsigned bad_kicks; /* jobs whose stream wasn't one draw kick and a close */
+};
+
+static struct many_seen many_seen;
+static const uint16_t many_idx[MANY_VERTS_PER_DRAW] = {0, 1, 2};
+
+/* each draw's vertices carry its number as their x: the stream must name
+ * them in the order drawn, each with its own indices */
+static void
+many_on_kick(struct fake_dev *fd, struct sgxws_ctx *c)
+{
+   const struct sgxws_sgx544_job *j = &c->sgx544_job;
+   unsigned n = 0;
+
+   many_seen.kicks++;
+   if (j->n_kicks != SGX544_TA_KICKS_MAX ||
+       (j->kicks[1] - j->kicks[0]) % (SGX544_TA_DRAW_HEAD_WORDS * 4)) {
+      many_seen.bad_kicks++;
+      return;
+   }
+   n = (j->kicks[1] - j->kicks[0]) / (SGX544_TA_DRAW_HEAD_WORDS * 4);
+   for (unsigned i = 0; i < n; i++) {
+      const uint32_t *w = fake_ptr(fd, j->kicks[0] + i * SGX544_TA_DRAW_HEAD_WORDS * 4,
+                                   SGX544_TA_DRAW_HEAD_WORDS * 4);
+      const uint32_t *draw = w ? w + SGX544_VDM_ENTRY_WORDS : NULL;
+      const uint16_t *idx;
+      const uint32_t *vpds;
+      const float *v;
+
+      if (!draw ||
+          (draw[0] & ~SGX544_VDM_DRAW_W0_COUNT_MASK) != SGX544_VDM_DRAW_W0_RAW_TRIANGLES ||
+          FIELD_GET(SGX544_VDM_DRAW_W0_COUNT_MASK, draw[0]) != MANY_VERTS_PER_DRAW) {
+         many_seen.bad++;
+         continue;
+      }
+      idx = fake_ptr(fd, draw[1], MANY_VERTS_PER_DRAW * sizeof(*idx));
+      vpds = fake_ptr(fd, (draw[4] & SGX544_VDM_PDS_ADDR_MASK) * SGX544_VDM_PDS_ADDR_UNIT_BYTES,
+                      sizeof(*vpds));
+      v = vpds ? fake_ptr(fd, vpds[0], MANY_VERTS_PER_DRAW * MANY_ATTR_DWORDS * 4) : NULL;
+      if (!idx || !v || idx[0] != 0 || idx[1] != 1 || idx[2] != 2 ||
+          v[0] != (float)many_seen.draws || v[MANY_ATTR_DWORDS] != (float)many_seen.draws)
+         many_seen.bad++;
+      many_seen.draws++;
+   }
+   /* the closing kick: the terminate frame, then the end */
+   const uint32_t *end = fake_ptr(fd, j->kicks[1] + SGX544_TA_TERM_FRAME_WORDS * 4, 4);
+
+   if (!end || *end != SGX544_VDM_RAW_END)
+      many_seen.bad_kicks++;
+   many_seen.max_draws = MAX2(many_seen.max_draws, n);
+}
+
+/* n draws of one triangle each into a frame and its flush, rings growing or
+ * fixed; the first draw huge_verts vertices if not 0. Each draw's result in
+ * rc_first (the first draw's) and n_failed. */
+static void
+run_many(unsigned n, bool grow, unsigned huge_verts, int *rc_first, unsigned *n_failed)
+{
+   struct fake_dev *fd = calloc(1, sizeof(*fd));
+   struct sgxws_ctx *c;
+   struct sgxws_rt *rt;
+   struct sgxws_target t = {0};
+   struct sgxws_prog vs = {0}, fs = {0};
+   struct sgxws_state st = {0};
+   struct sgxws_draw d = {0};
+   const uint64_t vs_code[1] = {0x1111111122222222ull};
+   const uint64_t fs_code[2] = {0x3333333344444444ull, 0x5555555566666666ull};
+   uint32_t zero[1] = {0};
+   unsigned n_verts = MAX2(huge_verts, MANY_VERTS_PER_DRAW);
+   float(*verts)[MANY_ATTR_DWORDS] = calloc(n_verts, sizeof(*verts));
+
+   memset(&many_seen, 0, sizeof(many_seen));
+   *n_failed = 0;
+   *rc_first = 0;
+   CHECK(fd && verts, "memory");
+   if (!fd || !verts)
+      goto out;
+   fake_dev_init(fd, 0, false);
+   fd->base.grow_rings = grow;
+   fd->base.fprint = false;
+   fd->on_kick = many_on_kick;
+   c = sgxws_ctx_create(&fd->base, 0);
+   CHECK(c != NULL, "ctx create");
+   if (!c)
+      goto out;
+   rt = sgxws_rt_create(c, FAKE_TARGET_W, FAKE_TARGET_H);
+   CHECK(rt != NULL, "rt create");
+   t.va = 0x10200000u;
+   t.stride = FAKE_TARGET_STRIDE;
+   t.t1_format = 0x0cu;
+   t.t1_layout = 6;
+   t.samples = 1;
+   t.tex544[0] = 0x1000u;
+   t.tex544[1] = 0x2000u;
+   t.tex544[2] = 0x10100000u;
+   t.tex544[3] = 0x3000u;
+   vs.vertex = true;
+   vs.temps = 4;
+   vs.attr_dwords = MANY_ATTR_DWORDS;
+   vs.out_dwords = 4;
+   vs.code = sgxws_upload_usse2(c, true, vs_code, 1, 4, &vs.code_fprint);
+   fs.temps = 4;
+   fs.code = sgxws_upload_usse2(c, false, fs_code, 2, 0, &fs.code_fprint);
+   CHECK(vs.code && fs.code, "program upload");
+   st.depth_func = SGXWS_ALWAYS;
+   st.color_mask = 0xf;
+   st.vp_scale[0] = st.vp_scale[1] = st.vp_translate[0] = st.vp_translate[1] = 32.0f;
+   st.vp_scale[2] = st.vp_translate[2] = 0.5f;
+   st.clip = (struct sgxws_rect){0, 0, FAKE_TARGET_W, FAKE_TARGET_H};
+   st.line_width = 1.0f;
+   d.prim = SGXWS_TRIANGLES;
+   d.verts = (const uint32_t *)verts;
+   d.vs = &vs;
+   d.fs = &fs;
+   d.state = &st;
+   d.tex = (const uint32_t(*)[4])&zero;
+   /* indexed: a huge draw's vertices are its range, its triangle one */
+   d.indices = many_idx;
+   d.n_indices = MANY_VERTS_PER_DRAW;
+
+   if (rt && sgxws_begin(c, rt, &t) == 0) {
+      const float rgba[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+
+      CHECK(sgxws_clear(c, rgba, 1.0f, true, 0xf, -1) == 0, "clear");
+      for (unsigned i = 0, drawn = 0; i < n; i++) {
+         int e;
+
+         d.count = i == 0 && huge_verts ? huge_verts : MANY_VERTS_PER_DRAW;
+         for (unsigned k = 0; k < MANY_VERTS_PER_DRAW; k++)
+            verts[k][0] = (float)drawn;
+         verts[2][1] = 1.0f;
+         if ((e = sgxws_draw(c, &d)))
+            (*n_failed)++;
+         else
+            drawn++;
+         if (!i)
+            *rc_first = e;
+      }
+      CHECK(sgxws_flush(c, 0) == 0, "flush");
+   }
+   if (rt)
+      sgxws_rt_destroy(c, rt);
+   sgxws_ctx_destroy(c);
+out:
+   free(verts);
+   free(fd);
+}
+
+static void
+test_many_draws(void)
+{
+   static const unsigned counts[] = {MANY_DRAWS_PAST_OLD_CAP, MANY_DRAWS_THOUSAND,
+                                     MANY_DRAWS_PROBE_MAX};
+   unsigned failed;
+   int rc;
+
+   for (unsigned k = 0; k < ARRAY_SIZE(counts); k++) {
+      unsigned n = counts[k];
+
+      run_many(n, true, 0, &rc, &failed);
+      CHECK(failed == 0, "%u draws: %u refused", n, failed);
+      CHECK(many_seen.kicks == 1, "%u draws: %u renders, not one", n, many_seen.kicks);
+      CHECK(many_seen.draws == n && many_seen.bad == 0 && many_seen.bad_kicks == 0,
+            "%u draws: %u in the stream, %u wrong, %u bad streams", n, many_seen.draws,
+            many_seen.bad, many_seen.bad_kicks);
+   }
+   printf("ok   %u, %u and %u draws: one render, every draw in its stream\n",
+          MANY_DRAWS_PAST_OLD_CAP, MANY_DRAWS_THOUSAND, MANY_DRAWS_PROBE_MAX);
+}
+
+static void
+test_many_draws_split(void)
+{
+   unsigned failed;
+   int rc;
+
+   run_many(MANY_DRAWS_SPLIT, false, 0, &rc, &failed);
+   CHECK(failed == 0, "fixed rings: %u draws refused", failed);
+   CHECK(many_seen.kicks > 1, "fixed rings: %u draws in %u render", MANY_DRAWS_SPLIT,
+         many_seen.kicks);
+   CHECK(many_seen.draws == MANY_DRAWS_SPLIT && many_seen.bad == 0 && many_seen.bad_kicks == 0,
+         "fixed rings: %u draws rendered, %u wrong, %u bad streams", many_seen.draws,
+         many_seen.bad, many_seen.bad_kicks);
+   printf("ok   fixed rings: %u draws split into %u renders (at most %u a render), none lost\n",
+          MANY_DRAWS_SPLIT, many_seen.kicks, many_seen.max_draws);
+   run_many(MANY_DRAWS_SPLIT, true, 0, &rc, &failed);
+   CHECK(failed == 0 && many_seen.kicks == 1 && many_seen.draws == MANY_DRAWS_SPLIT &&
+            many_seen.bad == 0,
+         "growing rings: %u draws: %u refused, %u renders, %u drawn, %u wrong",
+         MANY_DRAWS_SPLIT, failed, many_seen.kicks, many_seen.draws, many_seen.bad);
+   printf("ok   growing rings: %u draws in one render\n", MANY_DRAWS_SPLIT);
+}
+
+static void
+test_huge_draw(void)
+{
+   unsigned failed;
+   int rc;
+
+   /* fixed rings: the huge first draw is refused with an error, the rest drawn */
+   run_many(MANY_DRAWS_PAST_OLD_CAP, false, MANY_HUGE_VERTICES, &rc, &failed);
+   CHECK(rc == -E2BIG && failed == 1, "a huge draw: rc %d, %u refused", rc, failed);
+   CHECK(many_seen.draws == MANY_DRAWS_PAST_OLD_CAP - 1 && many_seen.bad == 0,
+         "after a refused draw: %u drawn, %u wrong", many_seen.draws, many_seen.bad);
+   /* growing rings: it fits */
+   run_many(MANY_DRAWS_PAST_OLD_CAP, true, MANY_HUGE_VERTICES, &rc, &failed);
+   CHECK(rc == 0 && failed == 0, "a huge draw, growing rings: rc %d, %u refused", rc, failed);
+   CHECK(many_seen.draws == MANY_DRAWS_PAST_OLD_CAP && many_seen.bad == 0,
+         "a huge draw, growing rings: %u drawn, %u wrong", many_seen.draws, many_seen.bad);
+   printf("ok   a draw past a frame's rings is refused with an error, not dropped\n");
+}
 int
 main(void)
 {
@@ -618,6 +886,9 @@ main(void)
    test_spill_hash();
    test_clear();
    test_nosubmit();
+   test_many_draws();
+   test_many_draws_split();
+   test_huge_draw();
    if (failures)
       printf("%d failed\n", failures);
    else

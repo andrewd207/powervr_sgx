@@ -1152,7 +1152,9 @@ sgx544_frame_ta(struct sgx544_frame *f)
    f->n_kicks = 0;
    if (!f->n_draws && !f->ta_pass)
       return 0;
-   if (f->n_draws > SGX544_TA_DRAWS_MAX)
+   /* the stream goes in the caller's room, which holds every draw's */
+   if (!f->vdm || f->vdm_words_max < SGX544_TA_STREAM_WORDS(f->n_draws) ||
+       (f->n_draws && !f->draws))
       return -E2BIG;
    if (!sgx544_tiling(f->width, f->height, &t))
       return -E2BIG;

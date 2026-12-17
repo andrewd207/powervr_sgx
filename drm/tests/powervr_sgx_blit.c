@@ -1174,6 +1174,14 @@ static void print_words(const uint32_t *w, uint32_t n)
 #define BG_PCTL_WINDOW_MASK		GENMASK(29, 27)	/* registers / 4 */
 #define BG_PCTL_WINDOW_REGS_PER_UNIT	4u
 #define BG_PCTL_WINDOW_UNITS_MAX	4u	/* 16 registers, the most tested (20-28 untried) */
+/*
+ * TODO: the window field is b27-31 (to 96 registers) and the bits below it go with the
+ * window's size (sgx544-a31.md, "The pixel window to 96"); this mask and cap keep the
+ * probe's windows to 16, where b13-16 alone ran. Words given whole (pctl=v, -m 1=) are
+ * not checked against the observed hangs: a window of 28 with one DOUTI and a secondary
+ * needs b24, and past 28 b25 with two DOUTIs, or none of b22-24, hung ("A window of 28
+ * needs b24", "b25 past 28"; the rules are in sgx_frame544_test.c, pctl_known_hang()).
+ */
 #define PIXEL_TASK_PA_REGS		2u	/* pa0-pa1 at the window's top (the copy's sample in pa0) */
 #define TEX_TASK_TEMPS			0u	/* the --tex task: phas.i; or o0, pa0, #0 */
 #define TEX_RB_TASK_TEMPS		3u	/* --tex rb=1 adds r0 (the address) and r2 (pa0's copy) */

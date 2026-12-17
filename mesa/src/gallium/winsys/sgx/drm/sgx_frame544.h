@@ -33,10 +33,9 @@
 
 struct sgx_core;
 
-/* A frame's draws, all in one kick's stream: as many as the frame's
- * buffers are sized for; past them a draw is dropped (no background load
- * for a split frame yet). */
-#define SGX544_TA_DRAWS_MAX         128u
+/* A frame's draws are all in one draw kick's stream, however many: the
+ * caller gives the draws (sgx544_frame.draws) and the stream's room
+ * (sgx544_frame.vdm), sized for them (SGX544_TA_STREAM_WORDS). */
 /* the draw kick of the whole stream, then the closing kick */
 #define SGX544_TA_KICKS_MAX         2u
 
@@ -113,7 +112,6 @@ struct sgx544_code_heap {
 #define SGX544_TA_DRAW_HEAD_WORDS   (SGX544_VDM_ENTRY_WORDS + SGX544_VDM_DRAW_WORDS)
 #define SGX544_TA_STREAM_WORDS(n)   ((n) * SGX544_TA_DRAW_HEAD_WORDS + SGX544_TA_TERM_FRAME_WORDS + \
                                      1u)
-#define SGX544_TA_STREAM_WORDS_MAX  SGX544_TA_STREAM_WORDS(SGX544_TA_DRAWS_MAX)
 
 /* One vertex attribute stream the vertex program fetches. */
 struct sgx544_vertex_stream {
@@ -407,9 +405,10 @@ struct sgx544_frame {
    bool clear_depth_write;
    struct sgx544_code_heap code;
    struct sgx544_frame_layout va;
-   /* the TA stage's: the vertex code heap, and the draws */
+   /* the TA stage's: the vertex code heap, and the draws (n_draws of them, the
+    * caller's array) */
    struct sgx544_code_heap vcode;
-   struct sgx544_ta_draw draws[SGX544_TA_DRAWS_MAX];
+   struct sgx544_ta_draw *draws;
    unsigned n_draws;
    /* run the TA pass (the terminate frame alone) with no draws too */
    bool ta_pass;
@@ -436,8 +435,11 @@ struct sgx544_frame {
    uint32_t ta_terminate[SGX544_TA_WK_PDS_WORDS];
    uint32_t ta_update[SGX544_TA_WK_PDS_WORDS];
    uint32_t ta_empty[SGX544_TA_DOUTU_PDS_WORDS];
-   /* the TA stage's VDM stream, put at va.stream, and the kicks into it */
-   uint32_t vdm[SGX544_TA_STREAM_WORDS_MAX];
+   /* the TA stage's VDM stream, put at va.stream: the caller's room of
+    * vdm_words_max words (SGX544_TA_STREAM_WORDS(n_draws) at least), n_vdm
+    * written; and the kicks into it */
+   uint32_t *vdm;
+   unsigned vdm_words_max;
    unsigned n_vdm;
    uint32_t kicks[SGX544_TA_KICKS_MAX];
    unsigned n_kicks;

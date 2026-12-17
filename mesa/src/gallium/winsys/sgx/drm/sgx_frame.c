@@ -285,6 +285,14 @@ ring_room(const struct sgxws_ring *r)
  * grew to is where every slot starts once its render is done, its chunks
  * one again.  A context that draws little holds little. */
 #define RING_CHUNK_ALIGN 0x10000u
+/* An SGX544's growing VDM ring (sgx_frame544_rec.c), at 32 bytes a draw: its
+ * own part, which nothing outlives a frame in; a slot's first chunk, 2048
+ * draws' stream; and the most a slot's chunks take (ring_grow: a frame's
+ * largest chunk holds 24576 draws' stream, 49152 once the slot's chunks are
+ * merged; a frame past that is split, sgx_frame544_rec.c) */
+#define RING_PERSISTENT_VDM_BYTES 0x1000u
+#define RING_VDM_WANT_BYTES       0x10000u
+#define RING_VDM_CAP_BYTES        0x200000u
 
 /* the slot's next chunk, of at least bytes */
 static int
@@ -416,6 +424,20 @@ sgxws_frame_alloc(struct sgxws_ctx *c, enum sgxws_frame_mem m, uint32_t bytes,
    p = ring_alloc(r, bytes, align);
    *cpu = p.p;
    return p.va;
+}
+
+int
+sgxws_frame_room(struct sgxws_ctx *c, enum sgxws_frame_mem m, uint32_t bytes)
+{
+   struct sgxws_ring *r = frame_ring(c, m);
+
+   if (ring_room(r) >= bytes)
+      return 0;
+   /* a growing ring: a chunk of its own with room for all of it, while the
+    * frame stays within the ring's cap */
+   if (r->slot && ring_grow(c, r, bytes))
+      return 0;
+   return -ENOSPC;
 }
 
 uint32_t *
@@ -1168,15 +1190,19 @@ sgxws_ctx_create(struct sgxws_dev *d, int priority)
     * it (heaps: PDS pixel 32 MB, PDS vertex 28 MB, general 2.8 GB).  A
     * host-tiled core's heaps are 8, 8 and 56 MB, and it records no VDM. */
    unsigned ht = d->core->host_tiled || d->core->usse == SGX_USSE2 ? 8 : 1;
-   /* growing rings: the persistent part alone here */
-   bool grow = d->grow_rings && ht == 1;
+   /* growing rings: the persistent part alone here. An SGX544 frame grows
+    * its VDM ring too: its one stream holds every draw (sgx_frame544_rec.c) */
+   bool usse2 = d->core->usse == SGX_USSE2;
+   bool grow = d->grow_rings && (ht == 1 || usse2);
+   bool grow_vdm = grow && usse2;
    unsigned fs = grow ? 0 : d->slots;
 
    if (ring_init(d, &c->pds_pix, H_PDSPIXEL, 0x40000 + fs * 0x200000 / ht) ||
        ring_init(d, &c->pds_vtx, H_PDSVERTEX, 0x40000 + fs * 0x200000 / ht) ||
        ring_init(d, &c->gen, H_GENERAL,
                  0x80000 + fs * (ht > 1 ? 0x1000000 / 16 : 0x1000000)) ||
-       ring_init(d, &c->vdm, H_GENERAL, d->slots * 0x80000 / ht + 0x1000) ||
+       ring_init(d, &c->vdm, H_GENERAL,
+                 grow_vdm ? RING_PERSISTENT_VDM_BYTES : d->slots * 0x80000 / ht + 0x1000) ||
        ring_init(d, &c->eot_pool[0], H_PIXSHADER,
                  SGXWS_EOT_CACHE * 0x80 + 0x100) ||
        ring_init(d, &c->eot_pool[1], H_PIXSHADER,
@@ -1287,11 +1313,13 @@ mark:
    if (grow) {
       /* the frame part starts as a 256 KB chunk of vertices and 64 KB ones
        * of PDS programs a slot; a frame takes at most the share it had */
-      struct sgxws_ring *g[] = {&c->pds_pix, &c->pds_vtx, &c->gen};
-      const uint32_t want[] = {0x10000, 0x10000, 0x40000};
-      const uint32_t cap[] = {0x200000, 0x200000, 0x1000000};
+      struct sgxws_ring *g[] = {&c->pds_pix, &c->pds_vtx, &c->gen, &c->vdm};
+      const uint32_t want[] = {0x10000, 0x10000, 0x40000, RING_VDM_WANT_BYTES};
+      const uint32_t cap[] = {0x200000, 0x200000, 0x1000000, RING_VDM_CAP_BYTES};
+      /* the VDM ring last: an SGX544's alone */
+      unsigned n = grow_vdm ? ARRAY_SIZE(g) : ARRAY_SIZE(g) - 1;
 
-      for (unsigned i = 0; i < ARRAY_SIZE(g); i++) {
+      for (unsigned i = 0; i < n; i++) {
          g[i]->base = g[i]->bo;
          g[i]->want = want[i];
          g[i]->cap = cap[i];
@@ -2995,7 +3023,8 @@ sgxws_flush_(struct sgxws_ctx *c, unsigned timeout_ms)
 
       if ((g = ring_slot_reset(c, &c->pds_pix)) ||
           (g = ring_slot_reset(c, &c->pds_vtx)) ||
-          (g = ring_slot_reset(c, &c->gen)))
+          (g = ring_slot_reset(c, &c->gen)) ||
+          (c->vdm.slot && (g = ring_slot_reset(c, &c->vdm))))
          e = e ? e : g;
    }
    return e;

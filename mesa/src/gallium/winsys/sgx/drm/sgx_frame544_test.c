@@ -39,6 +39,7 @@
  * addresses the test chose.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "util/macros.h"
@@ -862,6 +863,11 @@ test_pixel_secondary(void)
 }
 
 
+/* the TA stage's draws and stream room a test frame is given (sgx544_frame.draws, .vdm) */
+#define T_TA_DRAWS 3u
+static struct sgx544_ta_draw t_ta_draws[T_TA_DRAWS];
+static uint32_t t_ta_vdm[SGX544_TA_STREAM_WORDS(T_TA_DRAWS)];
+
 static void
 test_ta(void)
 {
@@ -937,6 +943,7 @@ test_ta(void)
          .use_ta_empty = T_TA_USE + 0x200, .stream = T_TA_STREAM,
       },
       .n_draws = 1,
+      .draws = t_ta_draws, .vdm = t_ta_vdm, .vdm_words_max = ARRAY_LEN(t_ta_vdm),
    };
    struct sgx544_ta_draw *d = &f.draws[0];
 
@@ -1095,10 +1102,83 @@ test_ta(void)
    check("no draw: closing kick", f.kicks[1], T_TA_STREAM);
    f.ta_pass = false;
    f.n_draws = 1;
-   f.n_draws = SGX544_TA_DRAWS_MAX + 1;
-   check("TA stage: past the draws refused", sgx544_frame_ta(&f) < 0, 1);
+   /* a stream with no room for every draw's words is refused, never cut short */
+   f.vdm_words_max = SGX544_TA_STREAM_WORDS(f.n_draws) - 1;
+   check("TA stage: a stream past its room refused", sgx544_frame_ta(&f) < 0, 1);
+   f.vdm_words_max = ARRAY_LEN(t_ta_vdm);
 }
 
+
+/* ---- many draws: past the old 128, in one draw kick's stream ---- */
+
+/* the draws of the test: past the 128 a frame once held, and past what one
+ * 64 KiB stream slot held */
+#define T_MANY_DRAWS         4096u
+/* each draw's PDS programs and indices, this far after the last's */
+#define T_MANY_PDS_STEP_BYTES 0x80u
+#define T_MANY_IDX_STEP_BYTES 0x10u
+
+static void
+test_ta_many(void)
+{
+   const unsigned head = SGX544_TA_DRAW_HEAD_WORDS;
+   const unsigned words = SGX544_TA_STREAM_WORDS(T_MANY_DRAWS);
+   struct sgx544_ta_draw *draws = calloc(T_MANY_DRAWS, sizeof(*draws));
+   uint32_t *vdm = calloc(words, sizeof(*vdm));
+   struct sgx544_frame f = {
+      .width = T_SIZE_PX, .height = T_SIZE_PX, .clear_argb = T_COLOUR, .code = t_code,
+      .vcode = t_vcode,
+      .va = {
+         .pds_ta_terminate = T_TA_P, .pds_ta_update = T_TA_P + 0x40,
+         .pds_ta_empty = T_TA_P + 0x80, .use_ta_terminate = T_TA_USE,
+         .use_ta_empty = T_TA_USE + 0x200, .stream = T_TA_STREAM,
+      },
+      .draws = draws, .n_draws = T_MANY_DRAWS, .vdm = vdm, .vdm_words_max = words,
+   };
+   unsigned bad_state = 0, bad_draw = 0, bad_idx = 0;
+
+   if (!draws || !vdm) {
+      check("many draws: test memory", 0, 1);
+      free(draws);
+      free(vdm);
+      return;
+   }
+   for (unsigned i = 0; i < T_MANY_DRAWS; i++)
+      draws[i] = (struct sgx544_ta_draw){
+         .streams = {{.va = T_TA_VB, .stride = 16, .dwords = 4, .reg = 0}},
+         .n_streams = 1, .idx_va = T_TA_IB + T_MANY_IDX_STEP_BYTES * i, .n_idx = 3,
+         .use_vertex = T_TA_USE + 0x400, .use_state = T_TA_USE + 0x600,
+         .pds_state = T_TA_SP + T_MANY_PDS_STEP_BYTES * i,
+         .pds_vertex = T_TA_VP + T_MANY_PDS_STEP_BYTES * i,
+         .block_words = i ? SGX544_TA_SHORT_BLOCK_WORDS : SGX544_TA_BLOCK_WORDS,
+      };
+   check("many draws: TA stage", sgx544_frame_ta(&f), 0);
+   check("many draws: stream words", f.n_vdm, words);
+   /* every draw in order: its state update, its draw of its own indices */
+   for (unsigned i = 0; i < T_MANY_DRAWS; i++) {
+      const uint32_t *e = vdm + head * i;
+
+      bad_state += e[0] != (4u << 28 | (T_TA_SP + T_MANY_PDS_STEP_BYTES * i) >> 4);
+      bad_draw += e[SGX544_VDM_ENTRY_WORDS] != 0x81c00003;
+      bad_idx += e[SGX544_VDM_ENTRY_WORDS + 1] != T_TA_IB + T_MANY_IDX_STEP_BYTES * i;
+   }
+   check("many draws: state entries in order", bad_state, 0);
+   check("many draws: draw entries", bad_draw, 0);
+   check("many draws: each draw's indices", bad_idx, 0);
+   compare("many draws: the terminate frame", vdm + T_MANY_DRAWS * head,
+           SGX544_TA_TERM_FRAME_WORDS + 1, gold_ta_stream + head, SGX544_TA_TERM_FRAME_WORDS + 1,
+           (const uint64_t[1]){skip_ta_stream[0] >> SGX544_TA_DRAW_HEAD_WORDS});
+   check("many draws: the stream's last word", vdm[words - 1], SGX544_VDM_RAW_END);
+   /* still one draw kick and the closing kick */
+   check("many draws: kicks", f.n_kicks, 2);
+   check("many draws: draw kick", f.kicks[0], T_TA_STREAM);
+   check("many draws: closing kick", f.kicks[1], T_TA_STREAM + T_MANY_DRAWS * head * 4);
+   /* one word short of the room: refused, not cut */
+   f.vdm_words_max = words - 1;
+   check("many draws: a stream past its room refused", sgx544_frame_ta(&f) < 0, 1);
+   free(draws);
+   free(vdm);
+}
 /* ---- target sizes: 64, 128 (one macrotile), 256 (four) ---- */
 
 /* What follows the target in each, by the blit's runs at px=64/128/256
@@ -1140,6 +1220,7 @@ test_sizes(void)
             .use_ta_empty = T_TA_USE + 0x200, .stream = T_TA_STREAM,
          },
          .n_draws = 1,
+         .draws = t_ta_draws, .vdm = t_ta_vdm, .vdm_words_max = ARRAY_LEN(t_ta_vdm),
       };
       f.draws[0] = (struct sgx544_ta_draw){
          .streams = {{.va = T_TA_VB, .stride = 16, .dwords = 4, .reg = 0}},
@@ -1368,6 +1449,105 @@ test_sampled(void)
    check("three samples", sgx544_primary_sampled(task, two, 3, w, &data), 0);
 }
 
+/* ---- the pixel control words known to hang the 3D ----
+ *
+ * Observed on hardware, not understood: the combinations of the window field
+ * and the bits below it that hung the pixel task (a 3D job time-out, no BIF
+ * fault), against the same programs' words that ran. The bits' meaning is
+ * unknown, so these are rules from runs (sgx544-a31.md "A window of 28 needs
+ * b24", "b25 past 28" and "The pixel window to 96"; sgx2-spilling.md, the
+ * eleventh round; frag74-hang.md on a31-frag74):
+ *  - a window of 28 with one DOUTI and a secondary (b17) needs b24:
+ *    0x3803e000 hung (fragment.74, and the spilling M and N), 0x3903e000 ran.
+ *    0x3801e000 (no secondary, a probe with no sample) ran, so the secondary
+ *    is part of the rule; whether it is the cause is not separated;
+ *  - past 28, two or more DOUTIs with b25 hung at 40, 52 and 56 (0x52836000,
+ *    0x6a40e000, 0x7240e000) and ran without it. 32 and 36 ran with it
+ *    (0x42816000, 0x4a816000) for reasons unknown; the rule flags b25 at every
+ *    window past 28, as the driver no longer sets it there;
+ *  - past 28 with none of b22-24 hung at 40, 56 and 72 (0x5001e000,
+ *    0x7001e000, 0x9001e000, one DOUTI).
+ */
+#define T_PCTL_B24_SHIFT                  24
+#define T_PCTL_B24_FLAG                   BITFIELD_BIT(T_PCTL_B24_SHIFT)
+/* the window at which one DOUTI with a secondary needs b24 */
+#define T_PCTL_NEEDS_B24_WINDOW_REGS      28u
+/* the largest window b25 ran at in every run with two DOUTIs */
+#define T_PCTL_B25_WINDOW_REGS_MAX        28u
+/* the largest window a word with none of b22-24 ran at (b13-16 alone ran to 28) */
+#define T_PCTL_NO_B22_24_WINDOW_REGS_MAX  28u
+/* the sweep over what sgx544_pctl_iterated() may be asked for */
+#define T_PCTL_SWEEP_TEMPS_MAX            96u
+#define T_PCTL_SWEEP_PA_REGS_MAX          32u
+#define T_PCTL_SWEEP_ITERS_MAX            4u
+
+/* why word w would hang a task with n_iters DOUTIs, or NULL if no run says so */
+static const char *
+pctl_known_hang(uint32_t w, unsigned n_iters)
+{
+   unsigned regs = FIELD_GET(SGX544_PCTL_WINDOW_MASK, w) * SGX544_PCTL_WINDOW_REGS_PER_UNIT;
+
+   if (regs == T_PCTL_NEEDS_B24_WINDOW_REGS && n_iters == 1 &&
+       (w & SGX544_PCTL_SECONDARY_FLAG) && !(w & T_PCTL_B24_FLAG))
+      return "a window of 28 with one DOUTI and a secondary, no b24";
+   if (regs > T_PCTL_B25_WINDOW_REGS_MAX && n_iters > 1 && (w & SGX544_PCTL_B25_FLAG))
+      return "b25 past a window of 28 with two or more DOUTIs";
+   if (regs > T_PCTL_NO_B22_24_WINDOW_REGS_MAX && !FIELD_GET(SGX544_PCTL_B22_24_MASK, w))
+      return "none of b22-24 past a window of 28";
+   return NULL;
+}
+
+/* The hang rules against the hardware's words, then every word the winsys
+ * builds, with a secondary and without, against the rules. */
+static void
+test_pctl_hangs(void)
+{
+   static const struct {
+      uint32_t word;
+      unsigned n_iters;
+      bool hangs;
+   } runs[] = {
+      {0x3803e000, 1, true},  {0x3903e000, 1, false}, {0x3801e000, 1, false},
+      {0x52836000, 2, true},  {0x6a40e000, 2, true},  {0x7240e000, 2, true},
+      {0x6840e000, 2, false}, {0x7040e000, 2, false},
+      {0x5001e000, 1, true},  {0x7001e000, 1, true},  {0x9001e000, 1, true},
+      {0x7042e000, 1, false}, {0x9042e000, 1, false}, {0x9040e000, 1, false},
+      {0x0801e000, 1, false}, {0x1341e000, 2, false}, {0x3b41e000, 2, false},
+      {0x1003e000, 1, false}, {0x1801e000, 1, false},
+      /* ran on hardware, but b25 past 28: flagged by the rule */
+      {0x42816000, 2, true},  {0x4a816000, 2, true},
+   };
+   char what[96];
+   unsigned bad = 0, words = 0;
+
+   for (unsigned i = 0; i < ARRAY_LEN(runs); i++) {
+      snprintf(what, sizeof(what), "pctl hang rule, 0x%08x with %u DOUTI%s", runs[i].word,
+               runs[i].n_iters, runs[i].n_iters > 1 ? "s" : "");
+      check(what, pctl_known_hang(runs[i].word, runs[i].n_iters) != NULL, runs[i].hangs);
+   }
+   for (unsigned temps = 0; temps <= T_PCTL_SWEEP_TEMPS_MAX; temps++) {
+      for (unsigned pa = 0; pa <= T_PCTL_SWEEP_PA_REGS_MAX; pa++) {
+         for (unsigned it = 1; it <= T_PCTL_SWEEP_ITERS_MAX; it++) {
+            uint32_t w;
+
+            if (!sgx544_pctl_iterated(temps, pa, it, &w))
+               continue;
+            words++;
+            for (unsigned sec = 0; sec < 2; sec++) {
+               uint32_t ws = sec ? w | SGX544_PCTL_SECONDARY_FLAG : w;
+               const char *why = pctl_known_hang(ws, it);
+
+               if (why && bad++ < 4)
+                  printf("FAIL pctl %u temps, %u pa, %u DOUTIs: 0x%08x would hang (%s)\n",
+                         temps, pa, it, ws, why);
+            }
+         }
+      }
+   }
+   snprintf(what, sizeof(what), "pctl: none of the winsys's %u words is a known hang", words);
+   check(what, bad, 0);
+}
+
 int
 main(void)
 {
@@ -1379,7 +1559,9 @@ main(void)
    test_frame();
    test_pixel_secondary();
    test_ta();
+   test_ta_many();
    test_sizes();
+   test_pctl_hangs();
    if (failures)
       printf("%d failed\n", failures);
    else

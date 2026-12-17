@@ -279,11 +279,13 @@ int pvrsgx_gputime_timer_cal_show(struct seq_file *m, void *unused)
 		   pvrsgx_clock_hz(sdev), (unsigned long long)elapsed_ns);
 	for (unsigned int b = 0; b < PVRSGX_GPUTIME_BANKS; b++) {
 		u32 delta = t1[b] - t0[b];
+		s32 sdelta = (s32)delta;
+		u32 magnitude = sdelta < 0 ? 0u - delta : delta;
 		u64 ticks_per_s = elapsed_ns ?
-			div64_u64((u64)delta * NSEC_PER_SEC, elapsed_ns) : 0;
+			div64_u64((u64)magnitude * NSEC_PER_SEC, elapsed_ns) : 0;
 
 		seq_printf(m, "%-5s start 0x%08x end 0x%08x delta %u (signed %d) ticks/s %llu\n",
-			   gputime_bank_names[b], t0[b], t1[b], delta, (s32)delta,
+			   gputime_bank_names[b], t0[b], t1[b], delta, sdelta,
 			   (unsigned long long)ticks_per_s);
 	}
 	return 0;

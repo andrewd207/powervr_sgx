@@ -1,0 +1,496 @@
+# glmark2 resets on the SGX544: diagnosis and test
+
+A31 tablet (SGX544MP2, two cores), our open stack (kernel `powervr_sgx`, Mesa
+`sgx`, the open microkernel). PC-only work: code and docs read, public
+glmark2 source, no tablet run. What is **confirmed** from the code and the
+captured logs is marked so; what is a **hypothesis** is marked and names the
+test or fact that settles it.
+
+## 1. What the logs say
+
+Three resets per scene, `effect2d` and `pulsar`, at 3 FPS on an 800x600
+window under Weston. The kernel messages, in order, repeat this pattern:
+
+1. `ta: store timed out (0x012c & 0x00080480, read 0x00280180)`, then a BIF
+   fault at a page such as `0x2007a000` or `0x2006c000`, then
+   `job timed out (ccb 0, ...); resetting`.
+2. After the restart, the same store timeout and fault again (`0x2006c000`).
+3. `ta: TA finish timed out on every core (0x012c read 0x00200100)`, a BIF
+   fault at `0x2008c000` (`effect2d`) or `0x200c6000` (`pulsar`), another
+   job timeout.
+
+Decoded against our register and event names (`drm/powervr_sgx/pvrsgx_ta.c`,
+`docs/UKERNEL.md`):
+
+- **Confirmed:** the store wait's mask `0x00080480` is `BIT(7) | BIT(10) |
+  BIT(19)` = `SGX544_TA_EVENT_STATUS_STORE_DONE_VAL` (`pvrsgx_ta.c:404`,
+  used at `pvrsgx_ta.c:1589`): `DPM_CONTROL_STORE` (b7), `TPC_FLUSH` (b10),
+  `OTPM_FLUSHED` (b19) (`docs/UKERNEL.md:1066`). The value read,
+  `0x00280180`, has b7 and b19 set and **b10 clear**; its b8
+  (`DPM_CONTROL_LOAD`) and b21 (`ISP2_ZLS_CSW_FINISHED`) are left over from
+  earlier waits because `ta_wait_mask()` clears only the bits it waited for
+  (`pvrsgx_ta.c:770-780`).
+- **Confirmed:** at that timeout both cores' own `EVENT_STATUS` are
+  `0x243c0780` / `0x043c0780`, which include b7, b8, b9 and b10
+  (`0x780`), i.e. both cores report the TPC flush done, while the master's
+  `0x012c` does not. This is the same "the master's copy of an event can
+  miss while the cores report it" behaviour round 40 found for
+  `TA_FINISHED` (`docs/porting/cores/sgx544-a31.md:6773-6827`). Our store
+  wait polls only the master (`pvrsgx_ta.c:1589`), unlike `scene_kick_wait()`
+  (`pvrsgx_ta.c:1483-1510`).
+- **Confirmed:** at the third timeout core 0's `EVENT_STATUS` is
+  `0x243c2780`, which has b13 `TA_FINISHED` (`0x2000`) set, while core 1's
+  `0x043c0780` does not. `scene_kick_wait()` accepts the master's b13 or
+  every core's b13 (`pvrsgx_ta.c:1483-1500`), so core 1's TA is the one still
+  stuck.
+- **Confirmed:** the BIF fault is `BIF_INT_STAT 0x00090004`: faulting
+  requestors b0-15 = `0x4`, bit 2, the **TA requestor** (`docs/porting/cores/
+  sgx530.md:181`; the SGX544's own confirmation at
+  `docs/porting/cores/sgx544-a31.md:5743`), fault type 1 (bits 16-18;
+  reads/unmapped pages in the examples at `sgx544-a31.md:404-405, 1932`).
+  `BIF_FAULT 0x2007a020` has the page in b12-31 (`0x2007a000`), CID 0 in b0-3
+  and SB 2 in b4-8 (`pvrsgx_core.h:288-290`, `pvrsgx_device.c:926-931`,
+  `docs/UKERNEL.md:1076`). **The `+0x20` is SB = 2, not an offset in the
+  page**; the fault is at page start.
+- **Confirmed:** the DPM live counters (`pvrsgx_ta.c:825-834`) show the
+  parameter buffer nearly empty at every fault. `0x0700` packs the PB's last
+  page in b16-31 and the TA's free-list head in b0-15 (the same
+  `last << 16 | head` form as the descriptor's `free_head`,
+  `pvrsgx_render.c:146`; `docs/UKERNEL.md:1184-1194`). In the logs `0x0700`
+  is `0x10210000`, `0x1021000d`, `0x10210005`, `0x10210001`: head 0, 13, 5,
+  1 of `0x1021` (4129) pages. `0x0724`/`0x072c` high halves (local and
+  global pages taken) are 0-13 and 0-1. No out-of-memory or threshold event
+  bit (`DPM_OUT_OF_MEMORY_MT` b1, `_GBL` b2, `DPM_REACHED_MEM_THRESH` b3,
+  `DPM_OUT_OF_MEMORY_ZLS` b25, `docs/UKERNEL.md:1066`) is set in either
+  `0x00280180` or `0x00200100`.
+
+## 2. Question 1: which address range are the fault pages in?
+
+**Confirmed: the TA data heap, `0x20000000`-`0x2d000000`.** The heap table is
+`pvrsgx_fw.h:14-26` and `docs/UAPI.md:708-720`:
+
+| heap | base | upper bound | what the SGX544 render path puts there |
+|---|---|---|---|
+| 3D params | `0x10000000` | `0x20000000` | PB, free list, scratch, background block copy (`pvrsgx_render.c:180-195, 343, 684`; `pvrsgx_ta.c:573`) |
+| TA data | `0x20000000` | `0x2d000000` | kernel TA objects: state page, tail pointers, store/load areas (`pvrsgx_ta.c:651-652, 670`), RT dataset arrays (`pvrsgx_render.c:675-688`) |
+| general | `0x3e000000` | `0xf0000000` | the client's frame rings: VDM stream, region array, streams, object, vertices and indices (`sgx_frame544_rec.c:1080-1117, 1272-1294`; `sgx_frame.c:1174-1176`; heap map `pvrsgx_vm.c:41-72`, `sgx_powervr_sgx.c:1995-2008`) |
+
+`0x2007a000`, `0x2006c000`, `0x2008c000`, `0x200c6000` are all in the TA data
+heap (`0x20000000`-`0x2d000000`). They are **not** the parameter buffer (in
+the 3D params heap at `0x10000000`, 16 MiB, see §3), not the TA control
+stream or vertex/index data (the client's general heap at `0x3e000000`+), and
+not the frame ring (also in the general heap: `sgxws_bo_alloc_heap(...,
+H_GENERAL, ...)` at `sgx_frame.c:239-243, 1174-1176`, and
+`SGXWS_FRAME_GEN`/`SGXWS_FRAME_VDM` both map to `c->gen`/`c->vdm` in
+`H_GENERAL`, `sgx_frame.c:388-397`).
+
+What is in the TA data heap on this core's path:
+
+- Every job's TA pass allocates three kernel objects in
+  `PVRSGX_KRANGE_TADATA` with `pvrsgx_kobj_new(..., vm)`:
+  - `ta->state`: one page, the DPM state page (`0x062c`),
+    `pvrsgx_ta.c:651, 1335, 1552, 1605, 1685`;
+  - `ta->tail`: the per-core tail-pointer arrays (`big*big*16` bytes a core
+    plus the 0x200-byte per-frame buffer with per-core arrays),
+    `pvrsgx_ta.c:641-652`, `SGX544_TA_TAIL_BYTES` = 16 at
+    `pvrsgx_ta.c:204`;
+  - `ta->areas`: one page holding the master's 0x100-byte buffer and, per
+    core, the 0x80-byte DPM store area (`0x0634`) and the 0x100-byte
+    control store/load area (`0x0230`/`0x0234`), `pvrsgx_ta.c:61-69,
+    418-419, 670`.
+- `CREATE_RT_DATASET` also allocates, in TA data, `s->rgn[0..1]`,
+  `s->tailptr`, `s->ta40`, `s->ta50`, `s->ta88[0..1]` (`pvrsgx_render.c:
+  675-688`). On the SGX544 the render job goes through
+  `pvrsgx_transfer_sgx544_render_init()` (`pvrsgx_job.c:1602-1607`), which
+  plans the TA scene from the **client's** `region_headers_addr`
+  (`pvrsgx_transfer.c:470-480`) and uses the kernel's per-job `ta->state`,
+  `ta->tail` and `ta->areas`; the RT dataset's kernel `rgn`/`tailptr` are
+  not used by the TA on this path. Region headers are therefore in the
+  client's general heap, not TA data.
+- Kernel objects are mapped only in the VM of the context that created them
+  (`pvrsgx_kobj.c:96-120`; the PB is the exception, mapped in every VM at
+  the same address, `pvrsgx_render.c:263-300`), and released objects are
+  unmapped after a later job completes and on a restart
+  (`pvrsgx_kobj.c:180-236`, `pvrsgx_job.c:630-647`). So a TA data page that
+  belongs to another context, or to a reaped job, is unmapped in the
+  faulting job's VM.
+
+**Confirmed:** the faulting page is one of the TA data heap's kernel-owned
+TA structures (or the unmapped page just past one), not any client buffer.
+Which structure exactly is not logged (see §5 for the leading hypothesis).
+
+## 3. Question 2: the parameter buffer, its page list, and out-of-memory
+
+**Confirmed from the code:**
+
+- **Size:** 16 MiB by default: `PVRSGX_PB_DEFAULT_PAGES` = `0x1000` pages
+  requested plus `PB_EXTRA_PAGES` = `0x22`, i.e. `0x1022` pages (4130),
+  `pvrsgx_render.h:68, 76`; `pb_create()` `pages = (req_pages ?:
+  pvrsgx_pb_default_pages(sdev)) + PB_EXTRA_PAGES` at `pvrsgx_render.c:171`;
+  the dmesg line `parameter buffer: 0x1022 pages` is
+  `pvrsgx_render.c:245`. The default is capped by the core's
+  `pb_max_pages` = `0x8000` (128 MiB, `pvrsgx_core.c:266-282`,
+  `pvrsgx_render.h:81-82`). `PVRSGX_PB_MIN_PAGES` = `0x100`
+  (`pvrsgx_render.h:70`).
+- **One PB per device, shared by every render context of every client, at
+  the 3D-params heap base** (`pvrsgx_render.c:160-167, 233-253`;
+  `pvrsgx_render.h:27-44`). The first context creates it; a later context
+  asking for a different size is refused with `-EINVAL`
+  (`pvrsgx_render.c:246-249`); asking with 0 (the default) gets the shared
+  one. The DPM numbers PB pages from the heap base and a PB anywhere else
+  hangs it (`pvrsgx_render.c:182-185`, `docs/UAPI.md:1262` G15).
+- **Its page list ("free list"):** `FREELIST_BYTES` = `0x40000` (256 KiB,
+  one 32-bit `prev<<16 | next` word per page of the 256 MiB range),
+  `pvrsgx_render.c:45, 189`; indexed from the heap base, filled by
+  `pvrsgx_pb_freelist_reset()` (`pvrsgx_render.c:109-117`) before every
+  SGX544 scene (`pvrsgx_ta.c:1304`) and on re-arm
+  (`pvrsgx_render.c:1005-1012`). `0xffff` is the end-of-list value
+  (`pvrsgx_render.h:78`).
+- **Thresholds** programmed at each scene's load (`pvrsgx_ta.c:958-960`,
+  from `pb_init()` `pvrsgx_render.c:138-156`): TA `0x0620` = `pages + 0x10`
+  (`PVRSGX_PB_TA_EXTRA_PAGES`), ZLS `0x0624` = `pages - 0x22`, global
+  `0x0628` = `(pages - 0x22) | 0x10000` (policy b16), PDS `0x0614` =
+  `min(ZLS, TA) - 0x100` (`PVRSGX_PB_PDS_HEADROOM_PAGES`). For `0x1022`
+  pages: TA 0x1032, ZLS 0x1000, PDS 0xf00.
+- **Fixed, not growing:** nothing in `pvrsgx_pb_*` grows the PB. There is a
+  bring-up cap (`sgx544_ta_pb_pages`, `pvrsgx_ta.c:214-243`) that can only
+  shrink the request, and `pb_rearm()` only rebuilds the list and
+  descriptor after a restart or reset (`pvrsgx_render.c:1005-1012`).
+- **Out-of-memory / partial render in the driver: not handled at all.**
+  `drm/powervr_sgx/` has no `DPM_OUT_OF_MEMORY_*` or `DPM_REACHED_MEM_THRESH`
+  handling: the TA pass waits only for `TA_FINISHED` (b13), the store/load
+  and clear events, and the hand-over (b0/b1 of `EVENT_STATUS2`)
+  (`pvrsgx_ta.c:74-88, 402-405, 954-998, 1140-1150, 1552-1595,
+  1605-1625`); a TA that stops for OOM ends in the finish timeout, the job
+  fails and the core resets (`pvrsgx_job.c:780-815`, `pvrsgx_ta.c:860-892`).
+  The **open microkernel** does implement the exhaustion path
+  (`ukernel/ukernel.py:884-885` dispatches `EVENT_STATUS` 0x6 = b1|b2 to
+  `k_oom` and b12 `TA_TERMINATE` to `k_oom_terminate`; state in
+  `ukernel/cores/sgx545.py:48-90, 247-251`; described in
+  `docs/UKERNEL.md:814-960`), including the partial render: stop the TA,
+  terminate, render what is binned, free pages, resume, with the register
+  names `0x69c` (`CR_DPM_OOM`: 4 hold, 1 resume), `0x0a74` b0 pause,
+  `0x063c` deallocate, `0x050c = 0x0408` region-header redirect,
+  `0x065c` load-select gate and `0x0658`. So a hardware OOM today would be
+  handled inside the firmware, and the driver's job is to (a) keep those
+  events enabled for the microkernel's event program and (b) not mistake a
+  partial render's `TA_TERMINATE` (b12) or `DPM_3D_MEM_FREE` (b0) for a
+  failure. It does not currently wait on or acknowledge either itself.
+- **In these glmark2 failures the PB is not full** (DPM counters in §1): at
+  most ~14 of 4130 pages were in use. The resets are **not** a PB
+  out-of-memory failure.
+
+## 4. Question 3: do effect2d and pulsar exceed our limits?
+
+From glmark2's public source (github.com/glmark2/glmark2, `src/scene-effect-2d.cpp`,
+`src/scene-pulsar.cpp`, `data/shaders/effect-2d*.frag`, `pulsar.vert`):
+
+| scene | draws/frame | triangles | vertices | indices | other |
+|---|---|---|---|---|---|
+| `effect2d` | 1 (`mesh_.render_vbo()` once) | 2 (`make_grid(1,1,2.0,2.0,0.0)`) | 4 | 6 | one full-screen quad; fragment shader is a 3x3 convolution, 9 `texture2D` samples (the default kernel normalises to centre 1, the 9 samples are still emitted); one texture |
+| `pulsar` | 5 (default `quads=5`, one `glBindBuffer`/`render_vbo` per quad) | 10 | 20 | 30 | 4 vertices and 6 indices per quad; 2 attributes (pos vec3, colour vec4), one varying; blending on (src alpha, 0.4) |
+
+So both scenes are tiny: **1 draw** and **5 draws**, far below
+`SGX544_TA_DRAWS_MAX` = 128 (`sgx_frame544.h:39`), and 4/20 vertices, far
+below any vertex limit. The PB pages they need match the logs' ~1-14 pages:
+for 800x600 the target is 25 x 19 = 475 tiles of 32x32 (32-pixel tiles,
+`sgx544_words.h:115-119`); the 4x4 macrotile grid (300-tile threshold,
+`pvrsgx_transfer.h:77`) has 8x8-tile macrotiles, 32 x 32 = 1024 grid entries
+per core (`pvrsgx_sgx544_tiling()`, `pvrsgx_transfer.c:238-260`). Each
+tile's control stream is 64 bytes (`sgx544_words.h:169`), so a full-screen
+quad's streams are ~475 x 64 = 30,400 bytes ≈ 8 PB pages, plus one object
+page per draw (1 for effect2d, 5 for pulsar) in the global list, plus a
+little — the 1 to 14 pages observed. Per-tile lists: one stream page per
+macrotile (8x8 tiles = 64 streams of 64 bytes = 4096 bytes = one page), one
+global object page per draw; the DPM state page's 16 macrotile descriptors
+(8 bytes each, `+0x0`..`+0x7f`) and global list descriptor at `+0x80`
+(`sgx544-a31.md:5781-5786`, `5674-5677`) are well inside one page.
+
+**Confirmed by this arithmetic:** neither scene approaches the 128-draw cap,
+the vertex/stream limits, the PB's 4130 pages or the DPM state page's
+capacity. The 800x600 target's 4x4 macrotile grid with 1024 entries per core
+and the two-kick, two-core scene are exercised, but 2048x1536 (3072 entries,
+`sgx544-a31.md:6155-6235`) works in the existing tests. What glmark2 adds
+over those tests is **two clients/contexts sharing the one device PB and one
+set of DPM registers** (Weston compositing to the 2048x1536 panel and
+glmark2 drawing the 800x600 window), and repeated context/job churn.
+
+## 5. Diagnosis: what is broken
+
+### Confirmed
+
+1. The fault is a **TA requestor** BIF fault at an **unmapped TA data heap
+   page** (requestor b2, type 1, CID 0, SB 2; §1, §2).
+2. The PB is **not** exhausted and no OOM event bit is set (§1, §3).
+3. The scenes are **1 and 5 draws**; the 128-draw cap and geometry sizes are
+   not the cause (§4).
+4. In the store timeouts the **cores report the TPC flush (b10) but the
+   master does not**, and the driver polls only the master
+   (`pvrsgx_ta.c:1589`). In the third timeout core 0 reports
+   `TA_FINISHED` (b13) and core 1 does not (`pvrsgx_ta.c:1483-1510`).
+5. `scene_begin()` programs `0x062c` (state page) but **never programs the
+   store/load area registers** `0x0634` (`DPM_STATE_STORE`), `0x0230`
+   (`CTL_STORE`) or `0x0234` (`CTL_LOAD`) (`pvrsgx_ta.c:1294-1387, 1342-1351` vs
+   `pvrsgx_ta.c:393-395`). `scene_store()` sets `0x0634` only **after**
+   writing `0x0694 = 1` and waiting for `DPM_STATE_STORE` (b4)
+   (`pvrsgx_ta.c:1552-1566`), and `scene_load()` sets them after its own
+   `0x0694 = 4` wait (`pvrsgx_ta.c:1605-1620`). The reference firmware's scene set-up writes
+   the RT entry's words 5 and 6 to `0x062c`/`0x0634` **at the first kick,
+   before the DPM clear** (`docs/UKERNEL.md:1246-1266`; in our words
+   `sgx544-a31.md:4926-4927`), and the hardware's store sequence also writes
+   `0x0634` after the b4 wait only because the first-kick value is already
+   this scene's (`sgx544-a31.md:5061-5065`).
+6. TA data kobjects are mapped **only in their owner context's VM**
+   (`pvrsgx_kobj.c:96-120`), and a restart reaps and unmaps objects from
+   earlier runs (`pvrsgx_kobj.c:219-224`).
+
+### Leading hypothesis (settles by the test below and a one-line log)
+
+**The DPM state/control area registers are stale when a scene first uses
+them, so the DPM/TA reads or writes a previous job's TA data page.**
+
+- The DPM registers are one device-wide set (`pvrsgx_ta.c:9-12`;
+   `sgx544-a31.md:1881-1886`: "the DPM registers are the master's").
+- With Weston and glmark2 both rendering, consecutive jobs belong to
+  different contexts and VMs. Job N's `scene_begin()`/`scene_first_clear()`
+  and the first `scene_store()`'s `0x0694 = 1` (state store, before `0x0634`
+  is written) use the `0x0634`/`0x0230`/`0x0234` left by job N-1, which is
+  an address in job N-1's `ta->areas` page — mapped in job N-1's VM, not in
+  job N's VM. The TA/DPM's access faults at that TA data page. After a
+  reset, the restart has unmapped the old objects even in the same VM, so
+  the stale address faults there too. That fits all three timeouts, the
+  deterministic first two fault pages (`0x2007a000`, `0x2006c000` in both
+  boots), the faulting requestor (TA, b2), and why both scenes (800x600,
+  two clients) fail the same way while the single-client tests (64-2048
+  px, `sgx_tri544`, `sgx_bigscene`, kmscube) pass.
+- The store's b4 wait still succeeds (the event can be raised before the
+  stalled memory access), and the stalled TA/DPM then never raises the
+  master's `TPC_FLUSH` (b10), giving the `0x00280180` read. In the closing
+  kick / first kick case the stalled core 1 never raises `TA_FINISHED` (b13),
+  giving the "on every core" timeout.
+- **Not yet proven:** which of `0x0634`, `0x0230`, `0x0234` the first
+  kick's clear/store actually reads, and whether the faulting page is
+  exactly a prior job's `ta->areas` page. The test below separates "frame
+  size" from "two contexts"; logging `kobj_va(ta->state/tail/areas)` and
+  the live `0x0634`/`0x0230`/`0x0234` at each scene start in the driver
+  would confirm it directly (one line per job, `sgx544_ta_dpm_log`-style).
+- **Separate bug, confirmed:** even when the hardware does complete, the
+  store wait requires the master's b10 and the kick wait the master's b13;
+  round 40 showed the master's copy can miss while the cores report it.
+  The store wait needs the same core fallback as `scene_kick_wait()`.
+
+### Other candidates ruled out or lower
+
+- PB exhaustion: ruled out by the DPM counters (§1, §3).
+- Tail-pointer or region-array overflow: 1024 entries x 16 bytes per core =
+  0x4000 allocated per core, 2 words (8 bytes) written per tile
+  (`sgx544-a31.md:5252-5256`); 2x headroom. Region array 1024 x 12 = 0x3000
+  per core matches the client allocation (`sgx_frame544_rec.c:1082-1084`).
+- The 128-draw cap / frame-ring full: not reached by these scenes (§4, §6).
+
+## 6. Question 4: are the 128-draw limit and "frame ring full" related?
+
+**Confirmed: they are two different per-frame limits in different layers.**
+
+- **128 draws** is `SGX544_TA_DRAWS_MAX` (`sgx_frame544.h:39`): one frame is
+  one TA kick's VDM stream, sized for 128 draws
+  (`SGX544_TA_STREAM_WORDS(n)` = `n * 8 + 11 + 1` words,
+  `sgx_frame544.h:114-116`, `sgx544_frame_ta()` refuses more with `-E2BIG` at
+  `sgx_frame544.c:1078`). The recorder silently drops draws past 128 and logs
+  a STUB (`sgx_frame544_rec.c:825-835`); the comment says a split frame
+  would need a background load. The cap is the TA stream's one-kick design.
+- **"frame ring full"** is `sgxws_frame_alloc()` finding
+  `ring_room(r) < bytes + align` and logging `frame ring at %#x full`
+  (`sgx_frame.c:403-411`); `sgxws_544_draw()` then returns `-ENOMEM`
+  (`sgx_frame544_rec.c:944-951`) and the frame fails. The rings live in the
+  general heap (`sgx_frame.c:1174-1176`): for the SGX544 (`ht = 8`,
+  `sgx_frame.c:1167-1168`) they are fixed, not growing: `gen` 0x680000
+  bytes, `vdm` 0x61000, `pds_pix` and `pds_vtx` 0x1c0000 each, split into
+  `c->slots` (default 6) frame parts (`sgx_frame.c:1172-1187, 1279-1284`).
+  A frame with very large vertex/index buffers (or many big draws) fills a
+  slot's `gen` part; the cap on draws does not prevent that, since 128
+  draws can carry any number of vertices. They interact only in that both
+  bound a frame's size: the draw cap drops draws silently, the ring fails
+  the frame with `-ENOMEM`. Neither is reached by effect2d (1 draw, 4
+  vertices) or pulsar (5 draws, 20 vertices).
+
+## 7. Test of our own: `mesa/tests/sgx_quad544.c`
+
+A surfaceless-EGL probe, built for armhf like `sgx_loop544`/`sgx_tri544`
+(`zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -O2 -I<install>/usr/include
+mesa/tests/sgx_quad544.c -L<install>/usr/lib -lEGL -lGLESv2 -o sgx_quad544`).
+
+- One frame of N quads covering the whole target in a grid, red on a blue
+  clear, rendered on an 800x600 pbuffer (glmark2's window).
+- `draws` (default): one `glDrawElements` per quad, so N is the frame's draw
+  count; `single`: one `glDrawElements` of all 6N indices, same geometry
+  without the draw count.
+- Prints ms a frame, `glGetError`, `glGetGraphicsResetStatusEXT`, and the
+  pixels at the centre, the first quad's cell and the last quad's cell (the
+  last one detects draws dropped past 128). Exit 0 when no error/reset and
+  the first quad and centre are red.
+
+Ten runs that bracket the thresholds (one process each; watch `dmesg` for
+`ta: store timed out`, `TA finish timed out`, `BIF: ... requestor ... 0x4`,
+`job timed out` and `microkernel started again`):
+
+```
+EGL_PLATFORM=surfaceless LD_LIBRARY_PATH=/opt/m544/lib ./sgx_quad544 64   draws
+EGL_PLATFORM=surfaceless LD_LIBRARY_PATH=/opt/m544/lib ./sgx_quad544 128  draws
+EGL_PLATFORM=surfaceless LD_LIBRARY_PATH=/opt/m544/lib ./sgx_quad544 129  draws
+EGL_PLATFORM=surfaceless LD_LIBRARY_PATH=/opt/m544/lib ./sgx_quad544 256  draws
+EGL_PLATFORM=surfaceless LD_LIBRARY_PATH=/opt/m544/lib ./sgx_quad544 1024 draws
+EGL_PLATFORM=surfaceless LD_LIBRARY_PATH=/opt/m544/lib ./sgx_quad544 4096 draws
+EGL_PLATFORM=surfaceless LD_LIBRARY_PATH=/opt/m544/lib ./sgx_quad544 64   single
+EGL_PLATFORM=surfaceless LD_LIBRARY_PATH=/opt/m544/lib ./sgx_quad544 256  single
+EGL_PLATFORM=surfaceless LD_LIBRARY_PATH=/opt/m544/lib ./sgx_quad544 1024 single
+EGL_PLATFORM=surfaceless LD_LIBRARY_PATH=/opt/m544/lib ./sgx_quad544 4096 single
+```
+
+What each settles:
+
+- If a run resets with the same TA data-heap BIF fault at the first frame,
+  the frame's geometry/tile lists or the single-context path reproduce it;
+  if only a second client (a second `sgx_quad544` process, or Weston
+  running) triggers it, the stale-area-register hypothesis of §5 is
+  confirmed. A pair run (`sgx_quad544 64 draws` in one process while another
+  renders) is the follow-up for that case.
+- `129 draws` is the first draw past the cap: the last quad should be
+  missing with the STUB log and no reset, separating the drop from a reset.
+- `single` at 4096 quads (24576 indices, 16384 vertices) checks the frame
+  ring and vertex/stream limits without the draw count.
+- Run `frames=8` on the first failing size to see whether the fault needs a
+  second frame or the first (the logs' resets are 1-2.5 s apart, a few
+  frames at 3 FPS).
+
+## 8. Fix plan
+
+### 8.1 Stale DPM area registers (leading fix)
+
+In `pvrsgx_ta.c`:
+
+1. In `scene_begin()`, alongside `0x062c` (`SGX544_TA_DPM_STATE_PAGE`,
+   `pvrsgx_ta.c:1335`), program the scene's own areas **before**
+   `scene_first_clear()`'s DPM clear (`0x0694 = 0x0698 = 2`,
+   `SGX544_TA_DPM_CLEAR_A/B`, `pvrsgx_ta.c:1426-1435`):
+   - bank 0 and each core's bank: `0x0634` (`SGX544_TA_DPM_STATE_STORE`) =
+     `scene_area(ta, SGX544_TA_SCENE_DPM_OFF, SGX544_TA_SCENE_DPM_BYTES,
+     core)`;
+   - `0x0230` (`SGX544_TA_CTL_STORE`) and `0x0234` (`SGX544_TA_CTL_LOAD`) =
+     `scene_area(ta, SGX544_TA_SCENE_CTL_OFF, SGX544_TA_SCENE_CTL_BYTES,
+     core)`;
+   - the master's `0x4804` (`SGX544_MASTER_SCENE_BUF`) =
+     `scene_area(ta, SGX544_TA_SCENE_MASTER_OFF, 0, 0)` (already done before
+     the master's clear, `pvrsgx_ta.c:1426`).
+   This is the reference firmware's first-kick order (`docs/UKERNEL.md:1246-1266`).
+2. In `scene_store()`, set `0x0634` before the `0x0694 = 1` / b4 wait (the
+   same value; harmless if already set) so the state store never depends on
+   an earlier register write.
+3. Clear the areas (or zero the master's buffer) at the scene's end if a
+   later job could read them before its own `scene_begin()`; after 1 and 2
+   no job does.
+
+Events and registers: `SGX544_TA_DPM_STATE_PAGE` (0x062c),
+`SGX544_TA_DPM_STATE_STORE` (0x0634), `SGX544_TA_CTL_STORE` (0x0230),
+`SGX544_TA_CTL_LOAD` (0x0234), `SGX544_TA_DPM_CLEAR_A/B` (0x0694/0x0698),
+`SGX544_TA_DPM_SLOT` (0x0630), `SGX544_TA_DPM_065C` (0x065c),
+`SGX544_MASTER_SCENE_BUF` (0x4804), events `DPM_STATE_STORE` b4,
+`DPM_STATE_LOAD` b5, `DPM_CONTROL_STORE` b7, `DPM_CONTROL_LOAD` b8,
+`DPM_CONTROL_CLEAR` b9, `TPC_FLUSH` b10, `OTPM_FLUSHED` b19,
+`DPM_3D_MEM_FREE` b0, `TA_TERMINATE` b12, `TA_FINISHED` b13.
+
+### 8.2 Master/core completion waits
+
+- `scene_store()`'s second wait (`pvrsgx_ta.c:1589`) polls only the master
+  (`0x012c`) for `STORE_DONE_VAL` = bits 7|10|19. Give it the same fallback
+  as `scene_kick_wait()` (`pvrsgx_ta.c:1483-1510`): done when the master has
+  all three bits or every core's `EVENT_STATUS` has them, clearing each
+  register's bits that were seen. The logs show both cores with b7-b10 set
+  (`0x780`) while the master reads `0x00280180`.
+- `ta_wait_mask()` (`pvrsgx_ta.c:770-780`) clears only the bits it waited
+  for; clear every set bit of the event register that is acknowledged (or
+  at least the documented event bits) so the next timeout's read is not
+  polluted by b8/b21 leftovers.
+- The same core fallback belongs on the clear/load waits if they can miss
+  on the master.
+
+### 8.3 Parameter buffer: size, growth, out-of-memory
+
+- **Size today:** 16 MiB shared device PB, `0x1000 + 0x22 = 0x1022` pages
+  (`PVRSGX_PB_DEFAULT_PAGES`, `PB_EXTRA_PAGES`, `pvrsgx_render.h:68-76`),
+  one PB at `0x10000000` mapped in every VM (`pvrsgx_render.c:160-207,
+  263-300`). Keep it; the logs show it is not the limit.
+- **Growth (only if needed):** one PB per device at the heap base means
+  growth cannot be a per-job swap: the DPM numbers pages from the heap base
+  and one shared free list serves every VM (`pvrsgx_render.c:9-14`). A
+  growth path must be device-wide, under `sdev->pb_lock`: quiesce the GPU
+  (no job in flight; the scheduler runs one job at a time,
+  `pvrsgx_job.c:1123-1127`), drop the old PB's objects, create a larger one
+  at the same base with `pb_create()` (up to `pb_max_pages` = `0x8000`
+  pages = 128 MiB, `pvrsgx_core.c:280`), remap its `pb_nodes` in every VM
+  (`pvrsgx_pb_map()` already does this once per VM), rebuild the free list
+  and descriptor (`pb_init()`), and bump `fw_gen` so `pb_rearm()` re-arms
+  the next job (`pvrsgx_render.c:1005-1012`). **Unknown (spec-side):**
+  whether the hardware accepts a larger PB without a full core reset and
+  microkernel restart; the descriptor's free list is 0x40000 bytes (256 MiB
+  of pages), so up to `0x10000` pages fit, and `pb_max_pages` 0x8000 is
+  within it. Until that fact is known, the safe growth is "reset the core
+  and recreate the device PB", and the first context's `req_pages` (or a
+  device property) sets the size.
+- **Out-of-memory / partial render:** the open microkernel implements the
+  exhaustion path (`k_oom`, `k_oom_terminate`, `ukernel/ukernel.py:884-885`,
+  `ukernel/cores/sgx545.py:48-90, 247-251`; `docs/UKERNEL.md:814-960`).
+  The driver's part:
+  - keep `DPM_OUT_OF_MEMORY_MT` (b1), `_GBL` (b2), `_ZLS` (b25),
+    `DPM_REACHED_MEM_THRESH` (b3), `TA_TERMINATE` (b12) and
+    `DPM_3D_MEM_FREE` (b0) enabled in the event program/host enables so the
+    microkernel's event handler runs the partial-render path
+    (`docs/UKERNEL.md:856-960`, `1066`);
+  - do not treat `TA_TERMINATE` (b12) or a `DPM_3D_MEM_FREE` (b0) arriving
+    without `TA_FINISHED` (b13) as a failure, and do not reset a job that
+    is in a partial render (the microkernel resumes the TA and completes
+    the render normally, `docs/UKERNEL.md:956-960`);
+  - if a firmware image without the OOM handler is ever used, the driver
+    fallback is: on a TA finish timeout with any of b1/b2/b3/b25 set, pause
+    the TA (`0x0a74` b0), hold allocation (`0x069c = 4`), let the 3D render
+    the binned scene with the region-header redirect (`0x050c = 0x0408`)
+    and `0x063c = 3`, wait for `DPM_3D_MEM_FREE` (b0), resume the TA
+    (`0x069c = 1`, `0x0a74` clear), then continue the scene. **Unknown
+    (spec-side):** what `0x069c` values 1 and 4 command exactly, the
+    stage-1 threshold-raise and grant sequence, and which of
+    `DPM_OUT_OF_MEMORY_ZLS`/`DPM_REACHED_MEM_THRESH` are acknowledged where
+    (`docs/UKERNEL.md:945-960`). Those need the reference firmware facts
+    before the fallback is written; the microkernel path is the supported
+    one.
+- **Thresholds to keep in step with any size:** `pb_init()` sets
+  `ta_pages = pages + 0x10`, `zls_pages = pages - 0x22`, global
+  `zls_pages | 0x10000`, PDS `min(zls, ta) - 0x100`
+  (`pvrsgx_render.c:138-156`); the TA load writes them to `0x0620`, `0x0624`,
+  `0x0628`, `0x0614` (`pvrsgx_ta.c:958-960`).
+
+### 8.4 Tests for the fixes
+
+- `sgx_quad544` above, run with the fix: `draws` up to 129 and `single` up
+  to 4096 must not reset; the 129-draw run should drop only the last quad.
+- Two processes at once (one `sgx_quad544`, one Weston or a second probe):
+  the stale-area case.
+- `sgx_bigscene` (120,000 quads a frame) to exercise a real PB exhaustion
+  once the OOM path is enabled; today it passes through the microkernel's
+  handler (`docs/PERF.md:56, 80-92`).
+- `sgx_tri544`, `sgx_loop544` and the 64-2048 px regression set to show the
+  area-register and wait changes break nothing.
+
+## 9. Facts still open (spec side)
+
+1. Whether the hardware's DPM clear/store on a first kick reads `0x0634` /
+   `0x0230` / `0x0234` before they are written (the stale-address
+   hypothesis). The hardware's working driver sets entry word 5 to `0x062c`
+   and word 6 to `0x0634` at the first kick (`docs/UKERNEL.md:1263-1266`),
+   so it never relies on a previous value; what our core does with a stale
+   value is only observable on hardware.
+2. Whether the master's `TPC_FLUSH` (b10) is a reporting quirk like the
+   master's `TA_FINISHED` (b13) in round 40, or a consequence of the stalled
+   TA. The fix in §8.2 handles either.
+3. A PB resize without a core reset (for §8.3 growth).
+4. The `0x069c` values and the grant/stage-1 sequence of the OOM path
+   (`docs/UKERNEL.md:945-960`).

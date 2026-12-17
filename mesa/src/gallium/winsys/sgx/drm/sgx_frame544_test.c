@@ -506,7 +506,11 @@ test_iterated(void)
             sgx544_pctl_iterated(12, 8, 2, &pctl) ? pctl : ~0u, 0x2b41e000);
       check("pctl, 20 temps and two vec4s (28)",
             sgx544_pctl_iterated(20, 8, 2, &pctl) ? pctl : ~0u, 0x3b41e000);
-      check("pctl, past the window", sgx544_pctl_iterated(21, 8, 2, &pctl), 0);
+      check("pctl, 30 temps and two vec4s (40): the window's bits and b25",
+            sgx544_pctl_iterated(30, 8, 2, &pctl) ? pctl : ~0u, 0x52816000);
+      check("pctl, two DOUTIs to 28 not provisional", sgx544_pctl_window_provisional(20, 8, 2), 0);
+      check("pctl, two DOUTIs past 28 provisional", sgx544_pctl_window_provisional(30, 8, 2), 1);
+      check("pctl, past the window", sgx544_pctl_iterated(89, 8, 2, &pctl), 0);
    }
    /* the state block's output select, the colour form: b11 */
    sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0}, t_viewport, 0, base);
@@ -612,9 +616,22 @@ test_words(void)
    check("pctl, no temps", sgx544_pctl(0, &pctl) ? pctl : 0, 0x0801e000);
    check("pctl, 8 temps (the probe's 0x1801e000)", sgx544_pctl(8, &pctl) ? pctl : 0, 0x1801e000);
    check("pctl, 18 temps (20)", sgx544_pctl(18, &pctl) ? pctl : 0, 0x2801e000);
-   check("pctl, 22 temps (24)", sgx544_pctl(22, &pctl) ? pctl : 0, 0x3001e000);
-   check("pctl, 26 temps (28)", sgx544_pctl(26, &pctl) ? pctl : 0, 0x3801e000);
-   check("pctl, 27 temps refused", sgx544_pctl(27, &pctl), 0);
+   /* past 20 the window's bits (sgx544_words.h): the stock's at 24, 40, 56 and 72 (b17, the
+    * secondary, apart), the nearest captured window's elsewhere */
+   check("pctl, 22 temps (24): b24", sgx544_pctl(22, &pctl) ? pctl : 0, 0x3101e000);
+   check("pctl, 26 temps (28): 24's", sgx544_pctl(26, &pctl) ? pctl : 0, 0x3901e000);
+   check("pctl, 28 provisional", sgx544_pctl_window_provisional(26, 0, 1), 1);
+   check("pctl, 24 not provisional", sgx544_pctl_window_provisional(22, 0, 1), 0);
+   check("pctl, 27 temps (32): 40's", sgx544_pctl(27, &pctl) ? pctl : 0, 0x40816000);
+   check("pctl, 38 temps (40): b23, b13 b14 b16", sgx544_pctl(38, &pctl) ? pctl : 0, 0x50816000);
+   check("pctl, 40 not provisional", sgx544_pctl_window_provisional(38, 0, 1), 0);
+   check("pctl, 54 temps (56): b22, b13-15", sgx544_pctl(54, &pctl) ? pctl : 0, 0x7040e000);
+   check("pctl, 70 temps (72): the word that ran", sgx544_pctl(70, &pctl) ? pctl : 0, 0x9040e000);
+   check("pctl, 94 temps (96): 72's", sgx544_pctl(94, &pctl) ? pctl : 0, 0xc040e000);
+   check("pctl, 96 provisional", sgx544_pctl_window_provisional(94, 0, 1), 1);
+   check("pctl, 95 temps refused", sgx544_pctl(95, &pctl), 0);
+   check("pctl window, 70 temps (72) keeps the other bits",
+         sgx544_pctl_window(0x0001e000, 70, &pctl) ? pctl : 0, 0x9001e000);
 
    sgx544_bg_block(T_PDS_SEC, 0x0801e000, T_PDS_PRI, T_SIZE_PX, T_SIZE_PX, w);
    compare("background block", w, SGX544_BG_WORDS, gold_bg, ARRAY_LEN(gold_bg), skip_bg);

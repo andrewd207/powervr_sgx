@@ -129,14 +129,18 @@ uint32_t sgx544_req_base(uint32_t bg_block_va);
 uint32_t sgx544_pds_state_word(uint32_t pds_va);
 /* a primary program's word: the address and its rows field */
 uint32_t sgx544_pds_primary_word(uint32_t pds_va);
-/* word 1 with its window sized for temps temporaries and pa0-pa1; false if
- * they need more than the 16 registers run so far */
+/* word 1 with its window field sized for temps temporaries and pa0-pa1, its
+ * other bits kept; false past the field's 96 registers */
 bool sgx544_pctl_window(uint32_t word1, unsigned temps, uint32_t *out);
 /* the pixel control word of a task with temps temporaries */
 bool sgx544_pctl(unsigned temps, uint32_t *out);
 /* the pixel control word of an iterating task: temps temporaries and pa_regs
- * iterated registers in the window, n_iters DOUTIs; false past the window */
+ * iterated registers in the window, n_iters DOUTIs, with the bits that go with
+ * the window's size (sgx544_words.h); false past the window */
 bool sgx544_pctl_iterated(unsigned temps, unsigned pa_regs, unsigned n_iters, uint32_t *out);
+/* whether that word's bits below the window field are a guess (a window no run
+ * or capture has had them for) */
+bool sgx544_pctl_window_provisional(unsigned temps, unsigned pa_regs, unsigned n_iters);
 uint32_t sgx544_doutu_w0(const struct sgx544_code_heap *h, uint32_t use_va, unsigned temps);
 /* DOUTU src1 row r, the selects of a secondary or primary */
 uint32_t sgx544_pds_doutu(unsigned row);

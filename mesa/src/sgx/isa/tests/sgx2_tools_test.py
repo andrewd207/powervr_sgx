@@ -1,4 +1,4 @@
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # SPDX-License-Identifier: MIT
 
 """sgx2-asm and sgx2-disasm over the USSE2 test lists.

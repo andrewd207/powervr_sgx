@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # Cross-build the public kmscube for the armhf install (mesa/build.sh armhf):
 # EGL on a GBM device over the sun4i-drm display, our SGX544 rendering through
 # kmsro (docs/porting/cores/sgx544-mesa-plan.md, "kmsro on the A31").

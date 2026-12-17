@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # kmscube vertex position, stock compiler: where a swizzled position takes each
 # product from (B swizzle l18-21) in the swapped form. Shaders: gen.py's kmscube
 # family, @vert kmc_sw_<sw>, compiled to lab/kmcube/gen-o/kmc_sw_<sw>.txt;

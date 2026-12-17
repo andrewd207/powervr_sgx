@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 #
 # SGX544 (USSE2), bring-up plan stage 4: the first EDM task stores one known
 # word to the probe page. The first-output recipe's step 3 store test

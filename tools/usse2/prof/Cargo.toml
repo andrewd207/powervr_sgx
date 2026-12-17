@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright (c) 2026 Joseph Telaak
+# Copyright (c) 2026 Andrew Haines
 [package]
 name = "usse2prof"
 version = "0.1.0"

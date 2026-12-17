@@ -1,4 +1,4 @@
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # SPDX-License-Identifier: MIT
 #
 # USSE2 (SGX544, sgx2.xml) in the text notation: "<text> ; <lo> <hi>".

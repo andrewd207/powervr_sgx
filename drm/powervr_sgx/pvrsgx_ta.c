@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Copyright © 2026 Joseph Telaak */
+/* Copyright © 2026 Andrew Haines */
 
 /*
  * The SGX544's TA pass on the render path (sgx544-a31.md, "Driver integration

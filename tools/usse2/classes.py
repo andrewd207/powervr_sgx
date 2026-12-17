@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 """Survey a usse2c corpus: every program's words, grouped by the hardware
 class (h27-31), each word run through the SGX545 (USSE1) disassembler built
 from mesa/src/sgx/isa (sh ukernel/sgx-asm.sh DIR). A class whose every word

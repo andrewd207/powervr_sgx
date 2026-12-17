@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # Run the armhf dEQP-GLES2 build on the tablet in chunks, and turn every
 # chunk's .qpa into results-<case>,<Status> lines.  The loader and the GL
 # libraries live in /opt/m544/lib (tablet-deploy-gles2.sh put deqp-gles2, its

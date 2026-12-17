@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Joseph Telaak
+// Copyright (c) 2026 Andrew Haines
 //! An end-to-end test of the profiler on the chained shader the coordinator
 //! supplied as `p.glsl`.
 //!

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 #
 # Build usse2c for ARM with the Android NDK's clang, linked against the
 # sysroot's own (Android 4.x) libc and libdl, so the old dynamic linker can

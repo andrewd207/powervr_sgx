@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # Cross-check the two USSE2 disassemblers over the golden words: sgx2.xml's
 # sgx2-disasm (A) and usse2.def's usse2dis (B). Fails on a mnemonic
 # disagreement. Spelling differences that name the same instruction are

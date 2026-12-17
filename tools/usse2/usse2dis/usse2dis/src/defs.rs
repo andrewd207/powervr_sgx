@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Joseph Telaak
+// Copyright (c) 2026 Andrew Haines
 //! The definitions file: one line per USSE2 instruction form.
 //!
 //! A line is

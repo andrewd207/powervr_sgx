@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # gl_Position = p.<sw>, index 0
 swz=xyzw s_xyzw.txt 0
 swz=xyxy s_xyxy.txt 0

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 #
 # Build the whole USSE2 corpus into OUT (outside the repository): the SGX545
 # GLSL corpora c1-c3 (tools/isa/corpus), u1 (gen.py); k_mem, gen.py's constant

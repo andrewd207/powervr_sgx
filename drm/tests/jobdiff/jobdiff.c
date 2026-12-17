@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Copyright (c) 2026 Joseph Telaak */
+/* Copyright (c) 2026 Andrew Haines */
 
 /*
  * jobdiff: compare two GPU job dumps word by word, with our field names.

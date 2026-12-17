@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 #
 # The SGX544's first transfer with the forms still to test (powervr_sgx_blit -b,
 # and the transfer words the client doesn't send through the driver's

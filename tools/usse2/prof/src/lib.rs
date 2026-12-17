@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Joseph Telaak
+// Copyright (c) 2026 Andrew Haines
 //! usse2prof: a static cost estimate for a SGX544 shader, by line
 //! neutralisation.
 //!

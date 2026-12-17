@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 s3=0 vfma_aa.txt 1
 s3=1 vfma_sub.txt 1
 s3=2 vfma_aa.txt 1

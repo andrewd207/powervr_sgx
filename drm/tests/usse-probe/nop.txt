@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # A probe of no words: the render's pixel task as it is, phas.i, `or o0, pa0, #0 [end]` and
 # nop [end]. It must write the render's colour, 0xff4080bf, 4096 pixels of 4096.
 #

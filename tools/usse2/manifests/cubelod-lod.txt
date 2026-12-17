@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # The read's lod mode (h8-9) over all four values, on 6-word frames with the
 # smp at index 1: none (smpc_use), bias (smpc_bias), explicit lod (smpc_lodx)
 # and gradients (g2, texture2DGradEXT + a). The frames' other fields (the

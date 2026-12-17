@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Joseph Telaak
+// Copyright (c) 2026 Andrew Haines
 //! The GLSL source: its lines, which of them are statements, and the
 //! variants of the same source with one line taken out.
 //!

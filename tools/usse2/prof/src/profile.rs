@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Joseph Telaak
+// Copyright (c) 2026 Andrew Haines
 //! The profiling run: compile the shader, then one neutralised variant per
 //! line, and attribute the operations by what each neutralisation removes.
 //!

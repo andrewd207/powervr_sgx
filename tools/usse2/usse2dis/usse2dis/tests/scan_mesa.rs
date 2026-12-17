@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Joseph Telaak
+// Copyright (c) 2026 Andrew Haines
 //! Integration test: the scan mode over a tiny sample description.
 //!
 //! The sample XML has one form the Rust table knows, one it does not, and one

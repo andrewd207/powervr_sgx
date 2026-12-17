@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # SPDX-License-Identifier: MIT
 """Blind check of the USSE2 encoder (mesa/src/sgx/isa/sgx2.xml) on a list of
 instruction words: each word is disassembled with sgx2-disasm, the text is

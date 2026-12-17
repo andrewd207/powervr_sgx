@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # pack pa0-pa3 (f32 r, g, b, a) to o0 as 8-bit unorm, lanes (z, y, x, w) = BGRA bytes; nop [end]
 a01d0082 40800c3d
 00000000 f8040140

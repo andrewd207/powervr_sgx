@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # NOTE (2026-12-14): the last word writes r0, not pa0 (h0-1 = 0). See sgx544-a31.md, "Instruction probes on the copy".
 # r4 = 0xa5a5a5a5, with the kept classes only (docs/porting/cores/usse2-isa.md, "Bitwise":
 # `or d, s, #0` is the compiler's move, and #n is a 16-bit immediate whose layout is

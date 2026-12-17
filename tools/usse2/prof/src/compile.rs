@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Joseph Telaak
+// Copyright (c) 2026 Andrew Haines
 //! Running the stock compiler, and the compilers there are.
 //!
 //! One compile is one process that leaves `OUTDIR/NAME.txt` per shader. The

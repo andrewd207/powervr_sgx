@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright © 2026 Joseph Telaak
+// Copyright © 2026 Andrew Haines
 //
 // usse2c -- run the stock SGX544 GLSL ES compiler (Android DDK user space) as
 // a black-box oracle and write out the USSE2 words it emits.

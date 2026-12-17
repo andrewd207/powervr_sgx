@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Joseph Telaak
+// Copyright (c) 2026 Andrew Haines
 //! usse2dis: a table-driven disassembler for USSE2, the SGX544's shader ISA.
 //!
 //! Every instruction is one 64-bit word, written as two 32-bit hex halves,

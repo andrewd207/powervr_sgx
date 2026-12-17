@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 """The USSE2 layer: ukernel.py's instruction text, as the SGX545 spells it, for
 sgx2-asm (mesa/src/sgx/isa/sgx2.xml).
 

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright © 2026 Joseph Telaak */
+/* Copyright © 2026 Andrew Haines */
 
 #ifndef PVRSGX_EDM_TASK_H
 #define PVRSGX_EDM_TASK_H

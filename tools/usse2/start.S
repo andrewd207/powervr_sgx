@@ -1,5 +1,5 @@
 @ SPDX-License-Identifier: MIT
-@ Copyright © 2026 Joseph Telaak
+@ Copyright © 2026 Andrew Haines
 @
 @ _start for the glibc (Debian armhf) build of usse2c: glibc's own startup
 @ objects are not in the rootfs we extract from, and lld cannot write a

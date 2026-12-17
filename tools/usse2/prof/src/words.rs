@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Joseph Telaak
+// Copyright (c) 2026 Andrew Haines
 //! Reading the word lists out of a usse2c output file.
 //!
 //! A usse2c run leaves one `NAME.txt` per shader: header lines (`name`,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # The fma's destination temporary in a chain of N independent fmas summed
 # (vector temporaries t0..tN-1, summed left to right). The observed word is
 # word 4 of each program, the third or later fma of the chain; label dst = the

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 """Count the memory operations each microkernel handler makes in one task.
 
     python3 ukernel/stores.py [core]          # default sgx545; SGX_CORE also works

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Copyright © 2026 Joseph Telaak */
+/* Copyright © 2026 Andrew Haines */
 
 /*
  * Bring-up: one EDM task on core 0, started from debugfs with no microkernel,

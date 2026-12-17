@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Copyright © 2026 Joseph Telaak */
+/* Copyright © 2026 Andrew Haines */
 
 /*
  * KUnit tests of the page tables' addresses, included from pvrsgx_mmu.c: the

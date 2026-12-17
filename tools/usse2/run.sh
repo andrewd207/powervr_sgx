@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 #
 # Compile a corpus file with the stock compiler under qemu-arm. X="-x OFF:MASK"
 # passes an experiment option through (usse2c.c).

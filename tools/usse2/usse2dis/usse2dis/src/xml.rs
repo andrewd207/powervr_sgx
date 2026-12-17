@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Joseph Telaak
+// Copyright (c) 2026 Andrew Haines
 //! A minimal XML reader for the instruction-set description.
 //!
 //! The description files (sgx2.xml, sgx.xml) are plain XML with elements,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # the output slot the word writes: 1=first varying write, 2=second, 3=third, 4=fourth
 dst=1 s4.txt 1
 dst=2 s4.txt 3

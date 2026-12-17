@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Joseph Telaak
+// Copyright (c) 2026 Andrew Haines
 //! Neutralising one line of a shader so the rest of it still compiles.
 //!
 //! Deleting a declaration line is not enough: the lines that read the value

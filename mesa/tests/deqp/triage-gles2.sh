@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # Triage a dEQP-GLES2 results.csv (tablet-run-gles2.sh writes it: one
 # "case,Status" line per case) as markdown tables, to find the patterns in
 # a run worth chasing:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 """The USSE2 corpus: one-feature GLSL ES 1.00 shaders for usse2c, printed to
 stdout in the corpus format of tools/isa/corpus ("@frag name" / "@vert name"
 then the source).

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # sentinel o0; limm r4 #0xff00; or o0, pa0, r4; nop [end]
 001e1234 fc232171
 0080ff00 fc200000

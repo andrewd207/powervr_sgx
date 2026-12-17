@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Copyright © 2026 Joseph Telaak */
+/* Copyright © 2026 Andrew Haines */
 
 /* KUnit tests of an MP part's reset, included from pvrsgx_device.c. */
 

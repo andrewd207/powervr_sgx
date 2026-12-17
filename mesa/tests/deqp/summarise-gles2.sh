@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # Summarise a dEQP-GLES2 results.csv (tablet-run-gles2.sh writes it: one
 # "case,Status" line per case): counts per status, then the top 20 failing
 # groups by the first three name components.  With a board fails file in the

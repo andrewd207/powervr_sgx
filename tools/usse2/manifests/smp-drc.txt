@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # The read's drc (h0): the dependent read that waits on the previous one's
 # texel (smpc_chain, index 3) against the second read of a frame whose reads
 # share one wait (smpc_two2, index 3). The two differ in their lengths too, so

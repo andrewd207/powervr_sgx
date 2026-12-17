@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 """Offline checks of the SGX544 (USSE2) microkernel image. No GPU.
 
     SGX_ASM=.../sgx-asm python3 -I ukernel/test_usse2.py

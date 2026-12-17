@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # usse2.cost -- what one instruction word costs, in cycles.
 #
 # One line per entry:

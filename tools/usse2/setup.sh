@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 #
 # Build the sysroot usse2c runs in: an Android 4.x /system/bin/linker and the
 # bionic libraries the compiler needs, from a ROM zip, plus the SGX544 user

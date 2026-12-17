@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 """Per-core microkernel configuration for the SGX544MP2 of the Allwinner A31
 (docs/UKERNEL-TOOLING.md §3; the bring-up plan's stage 5,
 docs/porting/cores/sgx544-a31-plan.md).

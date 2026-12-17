@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 src2u=1 u1_1.txt 1
 src2u=2 u1_2.txt 1
 src2u=3 u1_3.txt 1

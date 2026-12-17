@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright © 2026 Joseph Telaak
+# Copyright © 2026 Andrew Haines
 # kmscube vertex position, stock compiler: which matrix word each product
 # takes, in the form the program is built for. The shader is gen.py's kmscube
 # family @vert kmc_mvp (gl_Position = mw * p; o0 = p;), compiled to

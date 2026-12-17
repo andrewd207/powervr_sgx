@@ -60,6 +60,20 @@ struct pvrsgx_ta_ctx {
 	struct pvrsgx_kobj *buf_04c0;
 	/** @sent: The job reached the GPU: its objects wait for it, not for now. */
 	bool sent;
+	/**
+	 * @live_3d: Another job's 3D was on the GPU when this scene's TA stage
+	 * began (docs/porting/ta-3d-overlap.md); set by run_job.
+	 */
+	bool live_3d;
+	/**
+	 * @handover_pending: The TA stage ran (pvrsgx_ta_setup_ta()) and the
+	 * hand-over to the 3D is still to come (pvrsgx_ta_setup_3d()).
+	 */
+	bool handover_pending;
+	/** @begin_late: The scene's start-up writes are left to the 3D stage (sgx544_ovl_begin_late). */
+	bool begin_late;
+	/** @half: The PB half this scene's TA was given (0 without sgx544_pb_halves). */
+	u32 half;
 };
 
 /* At submit: the TA's context, or -EOPNOTSUPP when the core has no TA pass. */
@@ -99,6 +113,18 @@ void pvrsgx_ta_job_fini(struct pvrsgx_job *job);
  * starts on a half-made free list. The caller fails the job and resets.
  */
 int pvrsgx_ta_setup(struct pvrsgx_job *job);
+/*
+ * The same pass in two stages (sgx544_overlap >= 1, docs/porting/
+ * ta-3d-overlap.md): the TA stage, every step of a render scene but the
+ * hand-over, which a 3D still running may overlap; then the 3D stage, the
+ * hand-over (the DPM's move to the 3D and the 3D's free-list load), with no
+ * other 3D and no TA running. A job without a render scene runs its whole pass
+ * in the TA stage and nothing in the 3D stage. Same errors as pvrsgx_ta_setup().
+ */
+int pvrsgx_ta_setup_ta(struct pvrsgx_job *job);
+int pvrsgx_ta_setup_3d(struct pvrsgx_job *job);
+/* Whether the job's TA runs a render scene on every core (no MASTER_CORE write). */
+bool pvrsgx_ta_scene_per_core(const struct pvrsgx_job *job);
 /*
  * The 3D's free list from the TA's live counters, as the SGX545's 3D start does:
  * @base is the free list's head, or 0 to read 0x0618. The probe's hand-over and

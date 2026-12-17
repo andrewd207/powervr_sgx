@@ -286,6 +286,32 @@ struct pvrsgx_device {
 	struct list_head active;
 	/** @last_fence: Hardware fence of the job last sent to the firmware. */
 	struct dma_fence *last_fence;
+	/**
+	 * @ovl: SGX544 TA/3D overlap (docs/porting/ta-3d-overlap.md). @ovl.mode
+	 * is sgx544_overlap as the scheduler was made with it.
+	 */
+	struct pvrsgx_overlap {
+		/** @ovl.mode: PVRSGX_OVL_* (pvrsgx_job.c). */
+		u32 mode;
+		/**
+		 * @ovl.pending: The job whose TA stage has run and whose 3D stage
+		 * waits for the 3D before it to finish, or NULL. Under @done_lock.
+		 */
+		struct pvrsgx_job *pending;
+		/** @ovl.last_vm: The VM of the job last run; compared, never dereferenced. */
+		const void *last_vm;
+		/**
+		 * @ovl.pd_3d: PVRSGX_OVL_ANY_VM: the directory the 3D last kicked
+		 * translates through on its own list, or 0.
+		 */
+		u32 pd_3d;
+		/**
+		 * @ovl.overlapped, @ovl.deferred, @ovl.held: TA stages begun beside
+		 * a running 3D; 3D stages left to the completion path; jobs held
+		 * back to run alone (another VM's 3D in flight).
+		 */
+		u64 overlapped, deferred, held;
+	} ovl;
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	/** @dbg_render: The last render submitted, for debugfs "render". */
 	struct pvrsgx_render_dbg {

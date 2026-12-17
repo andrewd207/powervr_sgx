@@ -891,6 +891,12 @@ $S P1 $P                                                          # a pa registe
   first block. **The key**: four values in every quad (per instance) or one
   a quad but varying between quads, with a small range (the histogram).
   Compare with the SGX545 table; run each twice (g21 changed between runs).
+- **Hardware (coordinator, 2026-12-17): a register offset is not added**: `st.a.d r6, r3, r5`
+  stored at the base + 0 whatever r3 held, so Kg and Kp as written test nothing; the key
+  must go into the base register (P1: a pa base, 4096/4096 right). The g sweep: g24 0-31
+  with four values in every quad, g23 0-31 one a quad, g17 0-3 a quad, g40 = g17 x 4, g25
+  0-3 the pixel in its quad; g21 (0x16-0x1f) and g22 (0-15) changed between runs; g0-16,
+  g26-39, g41-44 read 0. The keyed spill below already folds the key into its base.
 - `Kg`/`Kp`: each instance stores `0x8000 | key` at the page + its key
   (register offset, its unit only scales), loads it back. o0 = its own value
   on every pixel and as many page dwords as keys: no two instances in flight

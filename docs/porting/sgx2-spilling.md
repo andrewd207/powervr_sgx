@@ -427,88 +427,143 @@ The spill code itself does not change, only its base register.
 # Hardware measurement plan (phase 1b; written, not run)
 
 Every probe below runs as an o0 probe of the `--copy` round's pixel task, the
-harness the native-int hardware work used
-(`firmware/work/usse2/lab/intshw/run.sh`, which assembles a probe with our
-`sgx2-asm`, wraps it in a sentinel `limm o0` and `nop [end]`, and runs
-`tools/tablet/probe-run.sh`; base line `s-r1-w.line`, blit `blitta40`,
-window 12: r0-r7 are the probe's, pa0 is r10). The result is o0 and the count
-of the 4096 pixels that agree; faults are counted from dmesg.
+harness the native-int hardware work used: base line `s-r1-w.line` (window 12:
+r0-r7 are the probe's, pa0 is r10), the probe wrapped in a sentinel `limm o0`
+and `nop [end]`, at most 10 instructions in all (the copy's 0x80-byte shader
+slot holds the splice too). The result is o0 and the count of the target's
+pixels that agree; faults are counted from dmesg.
 
-Probe files go in `firmware/work/usse2/lab/spill/` (our own lab files).
-Values below are hex unless marked.
+The probe sources are `drm/tests/usse-probe/spill/*.s` (our assembler text,
+sentinel and end included), and `drm/tests/usse-probe/spill/run.sh NAME
+[FLAGS]` runs one: it assembles NAME.s with our `sgx2-asm`, copies it to the
+tablet, writes the base line with `BLIT=` set to `$BLIT` and `BL` set to
+`--copy --probe=FILE FLAGS`, runs `tools/tablet/run-copy.sh` (main checkout)
+as `probe-run.sh` does, and prints o0 un-rotated, the count, the probe page,
+timing and secondary-program lines, and the fault count. Values below are hex
+unless marked.
 
-## Tool additions the plan needs (small; blit `drm/tests/powervr_sgx_blit.c`)
+## The blit's probe flags (`drm/tests/powervr_sgx_blit.c`, branch a31-spill)
 
-1. **`--probe-page-sa=N`:** the secondary program also writes the probe page's
-   GPU address into `sa N` (the blit already allocates the page, `probeb`, and
-   knows its address). Every memory probe uses it as its base, so no probe
-   hard-codes an address. Default off; with it off nothing changes.
-2. **`--probe-reps=N`:** submit the same render N times (one setup, N
-   submit-and-wait pairs) and print `probe time: min A us, median B us, max C
-   us over N` from `CLOCK_MONOTONIC` around each submit and wait. The first
-   render's result line is printed as now.
-3. **`--probe-target=W`:** a W x W target instead of 64 x 64 (W up to 1024,
-   within the targets already allowed), so the shader's time dominates the
-   submit overhead; the result check reads pixel (0, 0) and counts the pixels
-   that agree, as now.
+1. **`--probe-page-sa=N`:** a zeroed 1 MiB page in the general heap, its GPU
+   address in `sa N`. The secondary PDS program delivers it the way the
+   driver's draw-time constants are delivered (sgx544-a31.md, "Draw-time
+   constants in sa: the pixel secondary program"): data row 0 is the address
+   and the DOUTA control word `N << 8`, row 1 the DOUTU of the nop task (word
+   1 = 2), code DOUTA, DOUTU, HALT. The blit also sets pixel control b17 in
+   background word 1 after any `-m` pokes, without which the pixel task does
+   not see the secondary's sa. The words are printed (`secondary PDS at
+   ...`). After each render the page's nonzero dwords are printed, `probe page
+   dword I (+0xB): 0xV` for the first 64, then `probe page: K nonzero dwords of
+   262144`. Off by default; with it off nothing changes.
+2. **`--probe-reps=N`** (1-255): the render N times, one setup. Prints
+   `probe time: min A us, median B us, max C us over N (wall, submit to wait)`
+   from `CLOCK_MONOTONIC` around each submit and wait. Then, when the module
+   is a31-gputime's (it has the `job_timing` parameter and debugfs
+   `pvrsgx_job_times`), the GPU timer deltas of the jobs those renders made:
+   the blit sets `job_timing` to 1 for the reps (and back to 0 if it was 0),
+   reads the ring's lines with ids above the last one before the reps, and
+   prints one line per kind of job and timer bank:
+   `probe gpu transfer bank0: min A, median B, max C ticks (a, b, c us) over N jobs`.
+   Without that module it says so and the wall times stand alone.
+   `--probe-times=PATH` names the debugfs file if it is not the first
+   `pvrsgx_job_times` under `/sys/kernel/debug/dri`.
+3. **`--probe-target=W`:** a W x W target instead of 64 x 64, in steps of 32,
+   up to 1024 for `--copy` (256 for `--ta`, its region array's limit); the
+   result line counts the W x W pixels that agree with pixel (0, 0).
 
-Timing is CPU wall time over many repeated renders; there is no GPU cycle
-counter we know of. Every timing probe is therefore a **difference**: the same
-loop with and without the thing measured, so the fixed costs cancel, and the
-per-pixel per-iteration cost in core clocks is
+The armhf binary is built with `out/armhf-musl/build-blit.sh` (the script
+the tablet's blits come from; clang, lld from `/usr/lib/llvm-18/bin` on the
+PATH): `sh out/armhf-musl/build-blit.sh src/powervr_sgx-spill
+out/powervr_sgx/powervr_sgx_blit-spill`, copied to the tablet as
+`/root/instr/blitspill` (run.sh's default `BLIT`).
 
-    cycles = (t_probe - t_base) * f_core * pipes / (pixels * iterations)
+### Timing: the GPU timer, not wall time
 
-with `f_core` 300 MHz (`SYS_SGX_CORE_CLOCK_SPEED` on this board,
-sgx544-a31.md) and `pipes` the parallel instances retiring per clock, which
-probe B0 calibrates rather than assumes.
+SGX_CR_TIMER (0x0144) counts at the core clock / 16: 18.75 MHz at 300 MHz,
+one tick = 16 core clocks (sgx544-a31.md). Bank 0 is core 0's. The module
+samples it when a job starts and when its completion is seen, so a job's delta
+covers the job and the kick and completion overhead around it, about 87 us a
+job (5.2 us of resolution is 1/16 of that, small). Every timing probe is
+therefore still a **difference**, the same loop with and without the thing
+measured, now of the median **per-job GPU delta** (bank 0 for core 0; core1's
+line when both cores run), not of CPU wall time:
+
+    clocks per pixel per trip = (d_probe - d_base) * 16 * cores_running * pipes
+                                / (pixels * iterations)
+
+with `d` in ticks, `pixels` = W x W, `cores_running` 1 or 2 (both cores take
+tiles of one render), and `pipes` the parallel instances retiring per clock,
+which probe B0/B1 calibrates rather than assumes. To keep the 87 us overhead
+and the tick small against the measured work, a timing probe wants a delta in
+the thousands of ticks: `--probe-target=512` (262144 pixels) with K = 1000
+trips is 2.6e8 instance-trips, milliseconds at any plausible rate. Wall time
+is printed as well and is the fallback when the module lacks the timer.
 
 ## The loop every timing probe uses
 
 A counted loop of `K` trips around a body, in the form our compiler emits
 for a loop and that ran on hardware (`s2_emit_loop()`: a `test` into p0 with
-h12_15 = 8 and chan = 0, the one-lane form, then a predicated backward `br`;
-sgx544-a31.md and the counted-loop probes it cites). `r7` is the counter, an F32
-count down, `r6` holds 1.0 and `r5` 0.0 (no hardware constant is assumed):
+h12_15 = 8, the one-lane form, then a predicated backward `br`). F32 operands
+name register pairs by their even register, so the counter is r6 and the step
+1.0 is in r4; the test compares against the immediate 0, so no zero register
+is needed. The body has r0-r3:
 
 ```
-limm r7, #K_AS_F32 [skipinv]
-limm r6, #3f800000 [skipinv]
-limm r5, #0 [skipinv]
+limm r6, #K_AS_F32 [skipinv]
+limm r4, #0x3f800000 [skipinv]
 loop:
   BODY
-  fsub r7, r7, r6            ; written as our selection writes a float subtract
-  test.fsub.gt p0, r7, r5    ; the one-lane test our loops use
-  (p0) br loop
+  fsub r6, r6, r4
+  test.fsub.gt p0, r6, #0 [h12_15=8]
+  (p0) br #-(BODY_WORDS + 2)
 or o0, rX, #0                ; the body's check value
 ```
 
-The exact words are whatever `sgx2-asm` gives for these lines with the fields
-our compiler sets (its loop emission is the reference); each probe file keeps
-the assembler text beside the words, as `intshw` does. The bodies use r0-r4
-only, so the counter registers stay clear of them.
+`sgx2-asm` assembles each of these lines (checked: `fsub r6, r6, r4` is
+00c41083 08a441a4, `test.fsub.gt p0, r6, #0 [h12_15=8]` 20038180 48098a81).
+The slot's 10-instruction limit leaves a body of at most 2 words beside the
+sentinel, the two limms, the three loop words, the result `or` and `nop
+[end]`; longer bodies (B1, D_n) need a larger probe slot in the blit first
+(open: `PROBE_SHADER_SLOT` is 0x80 bytes).
 
 `K` = 1000 (0x447a0000) for the timing runs; a K = 1 run of each probe checks
-the value first. Each probe is run with `--probe-target=512 --probe-reps=50`
-(262144 pixels x 1000 trips: about a second of shader time at one cycle per
-word, against a submit overhead of milliseconds).
+the value first. Each probe is run with `--probe-target=512 --probe-reps=50`.
 
 ## Group A: does the memory path work from a pixel task (run first)
 
-| probe | body (after `--probe-page-sa=8`) | expected o0 (4096 of 4096) | tells |
-|---|---|---|---|
-| A1 | `limm r1, #CAFE0001; st.a.d sa8, #0, r1; ld.a.d r2, sa8, #0; wdf; or o0, r2, #0` | 0xcafe0001 | `a`-mode store and load round trip in a pixel task |
-| A2 | `limm r1, #CAFE0002; st.l.d sa8, #0, r1; ld.l.d r2, sa8, #0; wdf; or o0, r2, #0` | 0xcafe0002 | `l` mode from a pixel task, same base |
-| A2b | A2, then the CPU reads the probe page (blit `-s`'s dump of the page): where did the 4096 stores go | one word per instance, or all at word 0 | whether `l` offsets per instance, and by what stride |
-| A3 | a store of a per-instance value (`or r1, g25, g22 << 4`, built from the special registers named in ISA.md; if they read 0 here, `pa0`'s per-pixel bits) then a load of the same slot | the per-instance value, on every pixel (`--probe-dump` histogram as wide as the stored values) | that each instance reads its own slot back |
-| A4 | `st.l.d sa8, #0, r1` then **at once** `ld.l.d r2, sa8, #0; wdf` (no word between) | the stored value | store-then-load order with no fence; if not, repeat with `idf` between (A4b) and with 1, 2, 4 words between (A4c) |
-| A5 | 40 stores and 40 loads in one task (`st.l.d` / `ld.l.d` to slots 0-39, the loads summed with `iadd32`-style `imae d, a, #1, b`) | the sum | **no ten-operation limit** in a pixel task (the event task's limit, sgx544-a31.md); if the sum stops at ten, spilling needs the limit's cause first |
-| A6 | A2 with `rpt=16`: 16 dwords stored from r0-r15 written by `limm` at window 20, loaded into the same registers after clearing them, ORed | the OR of the 16 values | the repeat's step (one dword per register) |
+All with `--probe-page-sa=8`; every file is in `drm/tests/usse-probe/spill/`
+and fits the slot. The commands, from the worktree:
 
-Each also reads its probe page after the run: the expected page contents are
-the stored words at the expected places. A2b's layout decides the scratch
-buffer's size rule: if instance *i*'s word 0 lands at base + *i* × stride, the
-stride and the largest *i* are the driver's numbers.
+```
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh A1  --probe-page-sa=8
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh A2  --probe-page-sa=8
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh A2  --probe-page-sa=8 --probe-target=32
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh A4b --probe-page-sa=8
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh A4c --probe-page-sa=8
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh A6  --probe-page-sa=8
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh A5r --probe-page-sa=8
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh A6w --probe-page-sa=8 -m 1=0x2801e000
+```
+
+| probe | body (between the sentinel and `nop [end]`) | expected | tells |
+|---|---|---|---|
+| A1 | `limm r1, #0xcafe0001; st.a.d sa8, #0, r1; ld.a.d r2, sa8, #0; wdf; or o0, r2, #0` | o0 0xcafe0001 on every pixel; page dword 0 = 0xcafe0001, 1 nonzero dword | `a`-mode store and load in a pixel task, and the sa delivery |
+| A2 (A4) | `limm r1, #0xcafe0002; st.l.d sa8, #0, r1; ld.l.d r2, sa8, #0; wdf; or o0, r2, #0` | o0 0xcafe0002 | `l` mode from a pixel task, and (no word between the store and the load) store-then-load order without a fence |
+| A2b | A2 again at 64 x 64 and at `--probe-target=32`: the page lines | one dword per instance slot, or all at dword 0 | whether `l` offsets per instance, by what stride, and whether by pixel (count grows 4x with the target) or by hardware slot (count stays) |
+| A4b | A2 with `wdf` between the store and the load | o0 0xcafe0004 | the fence after a store, if A2 failed |
+| A4c | A2 with two `nop`s between | o0 0xcafe0005 | a gap instead of a fence, if A2 failed |
+| A6 | `limm r7, #0xcafe0007; st.l.d sa8, #0, r0 [rpt=8]; limm r7, #0; ld.l.d r0, sa8, #0 [rpt=8]; wdf; or o0, r7, #0` | o0 0xcafe0007; dword 7 of each slot 0xcafe0007 | the repeat's step (one dword per register) both ways |
+| A5r | A6 with a second store and load at offset 8: 32 dwords in 4 memory words | o0 0xcafe0006 | past ten dword operations in one pixel task (the event task's limit, sgx544-a31.md); 40 separate memory words need the larger slot |
+| A6w | A6 with r15 and `rpt=16`, at window 20 | o0 0xcafe000f | 16-dword repeat; the `probe page: pixel control word` line shows 0x2803e000 (if the base line's own `-m 1=` comes after BL's, it wins: check before reading the result) |
+
+A3 (a per-instance value stored and read back) waits for a register known
+to differ per instance in this task; A2b's page answers most of its question.
+
+Each probe's page lines are the second result: the stored words at the
+expected places. A2b's layout decides the scratch buffer's size rule: if
+instance *i*'s word 0 lands at base + *i* x stride, the stride and the largest
+*i* are the driver's numbers. A fault here is a page fault through sa8: the
+delivery or the `l` stride (beyond 1 MiB) is wrong, not the GPU.
 
 ## Group B: calibration
 
@@ -576,8 +631,10 @@ occupancy rule (section 5).
 1. A1-A6 first, each once; stop at the first that faults or times out and
    report it (a fault here is a page fault through the probe page's base: the
    base register or the size field is wrong, not the GPU).
-2. B0-B2, then C, D, E with `--probe-reps=50`, two runs each on different
-   boots to see the spread.
+2. B0-B2, then C, D, E with `--probe-target=512 --probe-reps=50` and the
+   a31-gputime module (the `probe gpu` lines are the measurement; wall time
+   only as a cross-check), two runs each on different boots to see the
+   spread.
 3. Battery and the usual tablet rules apply; nothing here writes NAND.
 
 ---
@@ -585,6 +642,11 @@ occupancy rule (section 5).
 ## Status
 
 - **Phase 1** (this document and the plan): written.
+- **Phase 1b tools** (2026-12-17): the blit's `--probe-page-sa`, `--probe-reps`
+  (wall time and the GPU timer's per-job deltas), `--probe-target` and
+  `--probe-times`; group A's probe files and `run.sh` in
+  `drm/tests/usse-probe/spill/`. Built and checked on the PC (options, the
+  job-times parser on a sample ring); not yet run on the tablet.
 - **Phase 2** (2026-12-16): done, on the PC.
   - `tools/usc/usse_sim.py` (the native-int branch's USSE2 simulator) models
     `ld`, `st` and `wdf` with the two channels and poisoned registers;

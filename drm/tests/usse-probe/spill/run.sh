@@ -1,0 +1,62 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Andrew Haines
+#
+# Run one spill probe (docs/porting/sgx2-spilling.md, "Hardware measurement plan") on the
+# tablet as the --copy round's pixel task, with the blit's probe flags.
+#
+#   run.sh NAME [BLIT FLAGS...]
+#
+# NAME.s here is assembled with our sgx2-asm (comment lines dropped) and run the way
+# tools/tablet/probe-run.sh runs a probe, except that the base line's BLIT= is replaced by
+# $BLIT (a blit with --probe-page-sa, --probe-reps and --probe-target) and the flags after
+# NAME go into BL after --copy --probe=FILE. Prints the probe's o0 (un-rotated), its count,
+# the probe page and timing lines, and the dmesg fault count.
+#
+# Environment:
+#   BLIT   the blit's name in /root/instr on the tablet (default blitspill)
+#   BASE   the --copy base line in /root/instr (default s-r1-w.line: window 12)
+#   ASM    sgx2-asm (default this worktree's build/m544-sp native one)
+#   TABLET tools/tablet of the main checkout, for run-copy.sh
+#   DUMP   set: --probe-dump too
+set -u
+[ $# -ge 1 ] || { sed -n 5,21p "$0"; exit 1; }
+NAME=$1
+shift
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(cd "$here/../../../.." && pwd)
+HOST=root@10.42.0.2
+X="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=8"
+BLIT=${BLIT:-blitspill}
+BASE=${BASE:-s-r1-w.line}
+ASM=${ASM:-$top/build/m544-sp/native/src/sgx/isa/sgx2-asm}
+TABLET=${TABLET:-$(cd "$top/../.." && pwd)/tools/tablet}
+TMP=${TMPDIR:-/tmp}/spill-probe.$$
+O0_ROTATE_BITS=8	# the blit prints o0 rotated left by 8 (probe-run.sh)
+WORD_MASK=0xffffffff
+RUN_TIMEOUT_S=150
+
+mkdir -p "$TMP" || exit 1
+trap 'rm -rf "$TMP"' EXIT
+grep -v '^#' "$here/$NAME.s" > "$TMP/$NAME.s"
+"$ASM" "$TMP/$NAME.s" > "$TMP/$NAME.txt" || { echo "$NAME: ASM FAIL"; exit 1; }
+FLAGS="--copy --probe=/root/instr/p-$NAME.txt${DUMP:+ --probe-dump}${*:+ $*}"
+
+scp -q $X "$TMP/$NAME.txt" $HOST:/root/instr/p-$NAME.txt || exit 1
+ssh $X $HOST "cd /root/instr; sed -e 's|BL=\"[^\"]*\"|BL=\"$FLAGS\"|' -e 's|BLIT=[^ ]*|BLIT=$BLIT|' $BASE > pr-$NAME.line" ||
+	exit 1
+(cd "$TABLET" && timeout $RUN_TIMEOUT_S ./run-copy.sh P$NAME "" "" sgx544_ukernel-dropconst-tag.bin pr-$NAME.line \
+	>/dev/null 2>&1)
+out=$(ssh $X $HOST "grep -E '^(probe|secondary PDS)' /root/instr/o-P$NAME.txt")
+faults=$(ssh $X $HOST "dmesg | grep -cE 'fault|timed out'")
+line=$(echo "$out" | grep -E '^probe: 0x' | head -1)
+v=$(echo "$line" | grep -oE '0x[0-9a-f]+' | head -1)
+cnt=$(echo "$line" | grep -oE '\([0-9]+/[0-9]+\)')
+if [ -n "$v" ]; then
+	o0=$(printf '0x%08x' $(( ((v >> O0_ROTATE_BITS) | (v << (32 - O0_ROTATE_BITS))) & WORD_MASK )))
+else
+	o0=NONE
+fi
+echo "$NAME o0=$o0 $cnt faults=$faults | flags: $*"
+echo "$out" | grep -vE '^probe: 0x' | head -40
+[ -n "$v" ]

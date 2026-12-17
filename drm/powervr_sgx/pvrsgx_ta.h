@@ -106,8 +106,10 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job);
  */
 void pvrsgx_ta_handover(struct pvrsgx_device *sdev, u32 base);
 /*
- * Wait up to 10 ms for every bit of @mask in @reg, then clear them through the
- * register's own host clear. Returns what was read; the caller logs it.
+ * Wait up to 10 ms, sleeping between reads, for every bit of @mask in @reg,
+ * then clear them through the register's own host clear. Returns what was
+ * read; the caller logs it. Callers run in process context (the scheduler's
+ * run_job work).
  */
 u32 pvrsgx_ta_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask);
 

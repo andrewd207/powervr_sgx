@@ -19,6 +19,9 @@
 #   ASM    sgx2-asm (default this worktree's build/m544-sp native one)
 #   TABLET tools/tablet of the main checkout, for run-copy.sh
 #   DUMP   set: --probe-dump too
+#   DUMPFILE  a local path: --probe-dump-file too, the target's words copied back there (o0
+#          rotated left by 8, as the blit has them) and the layout lines printed
+#   G      a number put for @G@ in NAME.s (the g-register sweep, Gn.s)
 set -u
 [ $# -ge 1 ] || { sed -n 5,21p "$0"; exit 1; }
 NAME=$1
@@ -38,9 +41,9 @@ RUN_TIMEOUT_S=150
 
 mkdir -p "$TMP" || exit 1
 trap 'rm -rf "$TMP"' EXIT
-grep -v '^#' "$here/$NAME.s" > "$TMP/$NAME.s"
+grep -v '^#' "$here/$NAME.s" | sed "s/@G@/${G:-0}/g" > "$TMP/$NAME.s"
 "$ASM" "$TMP/$NAME.s" > "$TMP/$NAME.txt" || { echo "$NAME: ASM FAIL"; exit 1; }
-FLAGS="--copy --probe=/root/instr/p-$NAME.txt${DUMP:+ --probe-dump}${*:+ $*}"
+FLAGS="--copy --probe=/root/instr/p-$NAME.txt${DUMP:+ --probe-dump}${DUMPFILE:+ --probe-dump-file=/root/instr/d-$NAME.bin}${*:+ $*}"
 
 scp -q $X "$TMP/$NAME.txt" $HOST:/root/instr/p-$NAME.txt || exit 1
 ssh $X $HOST "cd /root/instr; sed -e 's|BL=\"[^\"]*\"|BL=\"$FLAGS\"|' -e 's|BLIT=[^ ]*|BLIT=$BLIT|' $BASE > pr-$NAME.line" ||
@@ -60,4 +63,5 @@ echo "$out" | grep -E '^probe: 0x[0-9a-f]+ x[0-9]+' | while read -r _ v n; do
 	printf 'o0 0x%08x %s\n' $(( ((v >> O0_ROTATE_BITS) | (v << (32 - O0_ROTATE_BITS))) & WORD_MASK )) "$n"
 done
 echo "$out" | grep -vE '^probe: 0x' | head -40
+[ -z "${DUMPFILE:-}" ] || scp -q $X $HOST:/root/instr/d-$NAME.bin "$DUMPFILE" || echo "$NAME: no dump file"
 [ -n "$v" ]

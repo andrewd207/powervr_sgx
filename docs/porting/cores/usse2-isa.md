@@ -3950,6 +3950,13 @@ the probe page's address in a temporary by a `limm`; probes in
 - **Cross-instance visibility, counted** (**hardware**, X1 with the histogram): in round 1,
   505 of 4096 pixels read 0 and 3591 read another instance's 0xcafe0030; the zero readers
   are the first 8 x 8 blocks shaded. Round 2: 0xcafe0030 everywhere.
+- **`l` mode is not per instance on the SGX544** (**hardware**, A2g: one `st.l.d` and
+  `ld.l.d`, no moe, page kept): at 32, 64 and 128 square the page held one dword, the
+  same for every instance. (The SGX545 offsets `l` per instance.) A per-instance scratch
+  address is the program's to make, from the special registers (sgx2-spilling.md, "Fifth
+  round").
+- **The post- and pre-increment flags (h9, h8) and a register offset with `smlsi`'s src1
+  increment step nothing** (**hardware**, Q7-Q9): the base wasn't written back either.
 ### Varyings: the iteration list (C 2026-12-15)
 
 **Status: spec side. Nothing here has run on the GPU.** How a fragment program tells

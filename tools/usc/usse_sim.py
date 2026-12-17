@@ -39,6 +39,7 @@ import subprocess
 import sys
 
 M32 = 0xffffffff
+SPECIAL_REG_VALUE = 0  # the g registers (instance and slot numbers) of the one instance run
 DRCS = 2  # data return channels, each with its own wdf
 DWORD_BYTES = 4
 RANDOM_INPUT_REGS = 128  # pa and sa registers given random floats by --compare
@@ -112,6 +113,8 @@ class Sim:
         bank, n = m.group(1), int(m.group(2)) + step
         if bank == "c":
             v = HWC[n]
+        elif bank == "g":
+            v = SPECIAL_REG_VALUE  # one instance: every special register reads as this
         else:
             if (bank, n) in self.poison:
                 raise SimError(f"word {self.pc}: read of {bank}{n} before the wdf of its load "

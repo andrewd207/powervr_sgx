@@ -5265,7 +5265,8 @@ lower_es2_mag(nir_builder *b, nir_tex_instr *tex, void *data)
 static const char *
 usse2_unsupported(const struct sgx_shader *out, bool vertex)
 {
-   if (out->n_consts || out->sa_slots || out->mem_dwords || out->n_samples ||
+   /* (a spilling program's only sa is its scratch base, which the draw's secondary loads) */
+   if (out->n_consts || (out->sa_slots && !out->spill_sa) || out->mem_dwords || out->n_samples ||
        out->n_dep_states || out->uses_front_face)
       return "it reads constants through SA or memory (uniforms are immediates), or has a dependent texture read";
    if (out->code1 || out->n_code1)
@@ -5407,9 +5408,12 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    if (!vertex) { /* a spilling program's scratch base and size, for the draw's secondary */
       so->prog.spill_sa544 = out->spill_sa;
       so->prog.spill_dwords544 = out->spill_dwords;
+      /* a slot key's base is a pa register past the rest: the window covers it */
+      if (out->spill_slot_bytes)
+         so->prog.pa544 = MAX2(so->prog.pa544, out->n_pa);
       if (out->spill_dwords)
-         SGX_DBG(DRAW, "SGX544: the pixel program spills %u dwords an instance, its base in sa%u\n",
-                 out->spill_dwords, out->spill_sa);
+         SGX_DBG(DRAW, "SGX544: the pixel program spills %u dwords an instance, its base in sa%u, %u bytes a key\n",
+                 out->spill_dwords, out->spill_sa, out->spill_slot_bytes);
    }
    if (out->dep_tex_read && !vertex)
       for (unsigned k = 0; k < out->n_code; k++)
@@ -6071,6 +6075,19 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        * (sgx_frame544_rec.c); vertex programs don't spill yet */
       opts.spill = nir->info.stage == MESA_SHADER_FRAGMENT && getenv("SGX_SPILL") &&
                    atoi(getenv("SGX_SPILL")) != 0;
+      /* SGX_SPILL_KEY="g:shift,...": the instance key that picks each instance's scratch slot
+       * (sgx_compile_options.spill_key_*), e.g. 17:11,21:6,22:2,25:0; unset, every instance
+       * shares one slot */
+      if (opts.spill && getenv("SGX_SPILL_KEY"))
+         for (const char *p = getenv("SGX_SPILL_KEY"); *p && opts.n_spill_key < SGX_SPILL_KEY_PARTS_MAX;) {
+            char *e;
+
+            opts.spill_key_g[opts.n_spill_key] = (uint8_t)strtoul(p, &e, 0);
+            opts.spill_key_shift[opts.n_spill_key++] = *e == ':' ? (uint8_t)strtoul(e + 1, &e, 0) : 0;
+            if (*e != ',')
+               break;
+            p = e + 1;
+         }
       /* (no words at all: a trial program, made again for the draw's textures) */
       if (ctx->usse2_spec.specialised) {
          const char *cc = getenv("SGX_DEP_COORD"); /* "u,v": the probe, a constant coordinate */

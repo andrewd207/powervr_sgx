@@ -163,6 +163,8 @@
  *   --probe-page-keep the page zeroed once, not every round: with -n 2 the report after round 2
  *              shows what round 1 stored once the next kick's cache flush wrote it back
  *   --probe-page-reg2=M:OFF a second register, rM = the page + OFF bytes (a second limm)
+ *   --probe-dump-file=PATH the probe's target words to PATH (o0 rotated as reported), and its
+ *              layout: quads holding one value or four, 8 x 8 blocks holding one, the first block
  *   --probe-reps=N (a probe tool) the render N times (1..PROBE_REPS_MAX); prints the wall time of
  *              each submit-and-wait as min, median and max, and, when the module samples job
  *              times (a31-gputime's module: the blit sets its job_timing parameter for the
@@ -1143,6 +1145,8 @@ static void print_words(const uint32_t *w, uint32_t n)
 #define USSE2_WDF_LOW		0x00000000u	/* wdf */
 #define USSE2_WDF_HIGH		0xf9200000u
 #define PROBE_DUMP_STEP_PX	8u		/* --probe-dump's row and column, every 8 pixels */
+#define PROBE_QUAD_PX		2u		/* --probe-dump-file's layout: a 2 x 2 quad */
+#define PROBE_BLOCK_PX		8u		/* and an 8 x 8 block */
 #define PROBE_PIXEL_0		0u
 #define PROBE_SKIPINV_SHIFT	23
 #define PROBE_LIMM_WORDS	2u
@@ -1187,6 +1191,7 @@ static const uint32_t probe_nop_end[] = { 0x00000000, 0xf8040140 };	/* nop [end]
 
 static const char *probe_file, *probe_init_file;
 static int probe_dump;
+static const char *probe_dump_file;	/* --probe-dump-file=PATH */
 static uint32_t probe_inst[PROBE_WORDS_MAX], probe_inst_n, probe_init_reg[PROBE_INIT_MAX],
 		probe_init_val[PROBE_INIT_MAX], probe_init_n;
 static uint32_t probe_prog[PROBE_WORDS_MAX], probe_prog_n;	/* the task's whole program */
@@ -1471,6 +1476,56 @@ static void probe_upload(uint32_t n)
 }
 
 /*
+ * --probe-dump-file: the target's words as they are (o0 rotated, as the report's) to PATH,
+ * row by row, and how the value is laid out: how many 2 x 2 quads hold one value and how many
+ * four different ones, and how many 8 x 8 blocks one value. A per-instance register reads as
+ * four values a quad; a per-quad one as one value a quad but not a block.
+ */
+static int block_same(const uint32_t *p, uint32_t x0, uint32_t y0, uint32_t side)
+{
+	for (uint32_t y = y0; y < y0 + side; y++)
+		for (uint32_t x = x0; x < x0 + side; x++)
+			if (p[y * tgt_px + x] != p[y0 * tgt_px + x0])
+				return 0;
+	return 1;
+}
+
+static void probe_layout(const uint32_t *p)
+{
+	uint32_t quads = 0, quad_same = 0, quad_distinct = 0, blocks = 0, block_one = 0;
+	FILE *f;
+
+	if (!probe_dump_file)
+		return;
+	f = fopen(probe_dump_file, "wb");
+	if (!f || fwrite(p, sizeof(*p), (size_t)tgt_px * tgt_px, f) != (size_t)tgt_px * tgt_px)
+		fprintf(stderr, "powervr_sgx_blit: --probe-dump-file %s: %s\n", probe_dump_file, strerror(errno));
+	if (f)
+		fclose(f);
+	for (uint32_t y = 0; y + PROBE_QUAD_PX <= tgt_px; y += PROBE_QUAD_PX)
+		for (uint32_t x = 0; x + PROBE_QUAD_PX <= tgt_px; x += PROBE_QUAD_PX) {
+			uint32_t a = p[y * tgt_px + x], b = p[y * tgt_px + x + 1];
+			uint32_t c = p[(y + 1) * tgt_px + x], d = p[(y + 1) * tgt_px + x + 1];
+
+			quads++;
+			quad_same += a == b && a == c && a == d;
+			quad_distinct += a != b && a != c && a != d && b != c && b != d && c != d;
+		}
+	for (uint32_t y = 0; y + PROBE_BLOCK_PX <= tgt_px; y += PROBE_BLOCK_PX)
+		for (uint32_t x = 0; x + PROBE_BLOCK_PX <= tgt_px; x += PROBE_BLOCK_PX) {
+			blocks++;
+			block_one += block_same(p, x, y, PROBE_BLOCK_PX);
+		}
+	printf("probe layout: %u/%u quads one value, %u/%u four values, %u/%u 8x8 blocks one value\n",
+	       quad_same, quads, quad_distinct, quads, block_one, blocks);
+	printf("probe layout: the first 8 x 8 block, row by row:");
+	for (uint32_t y = 0; y < PROBE_BLOCK_PX && y < tgt_px; y++)
+		for (uint32_t x = 0; x < PROBE_BLOCK_PX && x < tgt_px; x++)
+			printf(" %08x", p[y * tgt_px + x]);
+	printf("\n");
+}
+
+/*
  * After the render: pixel (0,0)'s value, and how many of the 64 x 64 equal it; with
  * --probe-dump, every distinct value and its count (the first 256 values: the colours a
  * probe writes are few).
@@ -1497,6 +1552,7 @@ static void probe_report(const struct buf *dst)
 		cnt[k]++;
 	}
 	printf("probe: 0x%08x (%u/%u)\n", v, same, tgt_px * tgt_px);
+	probe_layout(p);
 	if (!probe_dump)
 		return;
 	/* the target is 64 x 64 words, row by row: a row and a column, for a value that varies */
@@ -4160,6 +4216,7 @@ int main(int argc, char **argv)
 		{ "probe-page-reg", required_argument, NULL, 0x115 },
 		{ "probe-page-keep", no_argument, NULL, 0x116 },
 		{ "probe-page-reg2", required_argument, NULL, 0x117 },
+		{ "probe-dump-file", required_argument, NULL, 0x118 },
 		{ 0 },
 	};
 
@@ -4221,6 +4278,7 @@ int main(int argc, char **argv)
 			break;
 		case 0x114: probe_times_file = optarg; break;
 		case 0x116: probe_page_keep = 1; break;
+		case 0x118: probe_dump_file = optarg; break;
 		case 0x117: {	/* --probe-page-reg2=M:OFF */
 			char *e;
 

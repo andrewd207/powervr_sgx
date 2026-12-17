@@ -73,6 +73,7 @@ struct sgx_layout {
 /* the texture units a dependent read can name */
 #define SGX_DEP_TEX_UNITS 16u
 #define SGX_DEP_SA_MAX    16u /* state words in sa: four a read, up to four reads */
+#define SGX_SPILL_KEY_PARTS_MAX 4u /* special registers a spill slot key is built from */
 
 /* A GL blend factor for the SGX544 pixel epilogue (sgx2_compile.c). */
 enum sgx2_blend_factor {
@@ -241,6 +242,14 @@ struct sgx_compile_options {
     * must then load sgx_shader.spill_sa with the scratch base; until it does,
     * leave this off */
    bool spill;
+   /* USSE2 spilling: the instance key that picks a scratch slot, (g<spill_key_g[k]> <<
+    * spill_key_shift[k]) ORed over n_spill_key parts; each instance's base is then the
+    * scratch base OR key x the slot bytes (a power of two), so the driver aligns the scratch
+    * to its size. 0 parts: every instance uses the base itself, right only with one in
+    * flight (sgx2-spilling.md, "Fifth round") */
+   uint8_t spill_key_g[SGX_SPILL_KEY_PARTS_MAX];
+   uint8_t spill_key_shift[SGX_SPILL_KEY_PARTS_MAX];
+   unsigned n_spill_key;
    const uint32_t *uniform_values;
    unsigned uniform_dwords;
    /* a USSE2 fragment program's dependent texture reads (a sample at a computed coordinate):
@@ -565,6 +574,8 @@ struct sgx_shader {
     * with the scratch base the program's `l` loads and stores address */
    unsigned spill_dwords;
    unsigned spill_sa;
+   /* and with a key (n_spill_key), the bytes each key's slot takes (a power of two) */
+   unsigned spill_slot_bytes;
    char *log;     /* listing / errors (malloc'd) */
 };
 

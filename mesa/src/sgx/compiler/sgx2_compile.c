@@ -218,6 +218,7 @@ enum s2_file {
    S2_SA,  /* secondary attribute n (a uniform component) */
    S2_K,   /* a 32-bit constant, n its bits: no register until legalized */
    S2_IMM, /* an immediate field, n */
+   S2_G,   /* special register g<n> */
 };
 
 struct s2_ref {
@@ -406,6 +407,11 @@ struct s2_ctx {
    /* spilling: the sa register holding the scratch base (0 none), slots used */
    unsigned spill_sa;
    unsigned n_spill_slots;
+   /* with a slot key: the pa register holding this instance's base (and the next, a
+    * temporary of the prologue), 0 none; the slot bytes */
+   bool spill_keyed;
+   unsigned spill_pa;
+   unsigned spill_slot_bytes;
 };
 
 /* ------------------------------------------------------------------------
@@ -3727,8 +3733,13 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 #define S2_SPILL_SCORE_SCALE     16u      /* fixed point for the gap per weighted touch */
 #define S2_SPILL_DRC             0u       /* phase 2: every reload on DRC 0, waited on at once */
 #define S2_SPILL_RPT             1u       /* one dword a word: a repeat steps the base too */
+#define S2_SPILL_DWORD_BYTES     4u
+#define S2_SPILL_PA_REGS         2u       /* a slot key's base pa and the prologue's temporary */
+#define S2_WORD_BITS             32u
 /* ld/st's mode and size fields (usse2-isa.md "Loads, stores and fences") */
-#define S2_LDST_AM_VAL_LOCAL     1u       /* l: per-instance scratch */
+#define S2_LDST_AM_VAL_ABSOLUTE  0u       /* a: the address as given */
+#define S2_LDST_AM_VAL_LOCAL     1u       /* l: per-instance scratch on the SGX545; on the SGX544 the
+                                             same address for every instance (A2g) */
 #define S2_LDST_SIZE_VAL_DWORD   0u
 
 /* a touch's weight for the spill cost: S2_SPILL_LOOP_WEIGHT ^ depth */
@@ -3827,6 +3838,14 @@ s2_new_ins(struct s2_ctx *s, enum sgx2_isa_opc opc)
    return i;
 }
 
+/* the register a spill load or store addresses from: this instance's base in pa with a slot
+ * key, else the scratch base in sa */
+static struct s2_ref
+s2_spill_base(const struct s2_ctx *s)
+{
+   return s->spill_keyed ? s2_ref(S2_PA, s->spill_pa) : s2_ref(S2_SA, s->spill_sa);
+}
+
 /*
  * Spill everywhere: every group that touches the pair gets a new vreg in its
  * place (the allocator puts it in whatever pair is free there), loaded from
@@ -3890,14 +3909,14 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
       if (load) {
          for (unsigned d = 0; d < dwords; d++) {
             struct s2_ins *ld = s2_new_ins(s, SGX2_ISA_OPC_LD);
-            ld->in.am = S2_LDST_AM_VAL_LOCAL;
+            ld->in.am = s->spill_keyed ? S2_LDST_AM_VAL_ABSOLUTE : S2_LDST_AM_VAL_LOCAL;
             ld->in.size = S2_LDST_SIZE_VAL_DWORD;
             ld->in.rpt = S2_SPILL_RPT;
             ld->in.moe = true;
             ld->in.drc = S2_SPILL_DRC;
             ld->in.skipinv = skipinv;
             ld->dst = s2_vref(nv, d);
-            ld->src[0] = s2_ref(S2_SA, s->spill_sa);
+            ld->src[0] = s2_spill_base(s);
             ld->src[1] = s2_ref(S2_IMM, offset + d);
             ld->src[2] = s2_ref(S2_IMM, 0); /* no range: the assembler's unused source */
             list_addtail(&ld->link, &L->ins[g0]->link);
@@ -3911,12 +3930,12 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
          /* list_add after g1 in reverse, so the words run in dword order */
          for (unsigned d = dwords; d-- > 0;) {
             struct s2_ins *st = s2_new_ins(s, SGX2_ISA_OPC_ST);
-            st->in.am = S2_LDST_AM_VAL_LOCAL;
+            st->in.am = s->spill_keyed ? S2_LDST_AM_VAL_ABSOLUTE : S2_LDST_AM_VAL_LOCAL;
             st->in.size = S2_LDST_SIZE_VAL_DWORD;
             st->in.rpt = S2_SPILL_RPT;
             st->in.moe = true;
             st->in.skipinv = skipinv;
-            st->src[0] = s2_ref(S2_SA, s->spill_sa);
+            st->src[0] = s2_spill_base(s);
             st->src[1] = s2_ref(S2_IMM, offset + d);
             st->src[2] = s2_vref(nv, d);
             list_add(&st->link, &L->ins[g1]->link);
@@ -3991,6 +4010,57 @@ s2_spill_pick(struct s2_ctx *s, const struct s2_live *L, unsigned budget_pairs,
  * that fits gets are never touched. Fails (and leaves the rest to
  * s2_allocate()'s messages) when nothing more can be spilled.
  */
+static unsigned s2_pixel_pa_regs(struct s2_ctx *s);
+
+/*
+ * With a slot key (sgx_compile_options.spill_key_*), the program's first words make this
+ * instance's base: pa = sa base | (key x slot bytes), the key's parts shifted and ORed (the
+ * next pa a temporary). The scratch is aligned to its size, so the OR is the add.
+ */
+static void
+s2_spill_prologue(struct s2_ctx *s)
+{
+   const struct sgx_compile_options *o = s->c->opts;
+   unsigned bytes = util_next_power_of_two(s->n_spill_slots * S2_SPILL_SLOT_DWORDS * S2_SPILL_DWORD_BYTES);
+   unsigned slot_shift = util_logbase2(bytes);
+   struct list_head *at = &s->ins;
+   struct s2_ref base = s2_ref(S2_PA, s->spill_pa), tmp = s2_ref(S2_PA, s->spill_pa + 1);
+
+   s->spill_slot_bytes = bytes;
+   for (unsigned k = 0; k <= o->n_spill_key; k++) {
+      bool last = k == o->n_spill_key;
+      struct s2_ins *i = s2_new_ins(s, last || k ? SGX2_ISA_OPC_OR : SGX2_ISA_OPC_SHL);
+
+      if (!last && o->spill_key_shift[k] + slot_shift >= S2_WORD_BITS) {
+         sgx_fail(s->c, "USSE2: the spill key's part %u shifted past 32 bits", k);
+         return;
+      }
+      if (!last && k) { /* tmp = g << shift, then base |= tmp */
+         struct s2_ins *sh = s2_new_ins(s, SGX2_ISA_OPC_SHL);
+         sh->dst = tmp;
+         sh->src[1] = s2_ref(S2_G, o->spill_key_g[k]);
+         sh->src[2] = s2_ref(S2_IMM, o->spill_key_shift[k] + slot_shift);
+         list_add(&sh->link, at);
+         at = &sh->link;
+      }
+      i->dst = base;
+      if (last) {
+         i->src[1] = base;
+         i->src[2] = s2_ref(S2_SA, s->spill_sa);
+      } else if (k) {
+         i->src[1] = base;
+         i->src[2] = tmp;
+      } else {
+         i->src[1] = s2_ref(S2_G, o->spill_key_g[k]);
+         i->src[2] = s2_ref(S2_IMM, o->spill_key_shift[k] + slot_shift);
+      }
+      list_add(&i->link, at);
+      at = &i->link;
+   }
+}
+
+static void s2_spill_loop(struct s2_ctx *s, unsigned budget);
+
 static void
 s2_spill(struct s2_ctx *s, unsigned budget)
 {
@@ -4002,6 +4072,20 @@ s2_spill(struct s2_ctx *s, unsigned budget)
       }
       s->spill_sa = reg;
    }
+   if (s->c->opts->n_spill_key && s->c->stage == MESA_SHADER_FRAGMENT) {
+      s->spill_pa = s2_pixel_pa_regs(s);
+      s->spill_keyed = true;
+   }
+   s2_spill_loop(s, budget);
+   if (s->spill_keyed && s->n_spill_slots && !s->c->failed) {
+      s2_spill_prologue(s);
+      s2_liveness(s);
+   }
+}
+
+static void
+s2_spill_loop(struct s2_ctx *s, unsigned budget)
+{
    for (;;) {
       s2_liveness(s);
       unsigned top = s2_place(s, false);
@@ -4228,6 +4312,10 @@ s2_operand(struct s2_ctx *s, const struct s2_ref *r, struct sgx2_isa_src *o)
       o->file = SGX2_ISA_FILE_IMM;
       o->num = r->n;
       break;
+   case S2_G:
+      o->file = SGX2_ISA_FILE_G;
+      o->num = r->n;
+      break;
    default:
       /* (constants are legalized into registers during selection) */
       o->file = SGX2_ISA_FILE_NONE;
@@ -4258,8 +4346,19 @@ s2_encode(struct s2_ctx *s, struct s2_ins *i)
 static int s2_dump(struct s2_ctx *s, const struct sgx_shader *out);
 
 /* a pixel task's pa registers, as s2_finish() reports them (sgx_shader.n_pa) */
+static unsigned s2_pixel_pa_regs_used(struct s2_ctx *s);
+
 static unsigned
 s2_pixel_pa_regs(struct s2_ctx *s)
+{
+   unsigned n = s2_pixel_pa_regs_used(s);
+
+   /* a slot key's base and its temporary, past the rest */
+   return s->spill_keyed ? MAX2(n, s->spill_pa + S2_SPILL_PA_REGS) : n;
+}
+
+static unsigned
+s2_pixel_pa_regs_used(struct s2_ctx *s)
 {
    if (s->n_samples) {
       unsigned mode = s->samples[0].mode;
@@ -4978,6 +5077,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    out->n_temps_used = s->r_used;
    out->spill_dwords = s->n_spill_slots * S2_SPILL_SLOT_DWORDS;
    out->spill_sa = s->n_spill_slots ? s->spill_sa : 0;
+   out->spill_slot_bytes = s->n_spill_slots ? s->spill_slot_bytes : 0;
    out->uniform_dwords_read = s->uniform_dwords_read;
 
    /* the constant table: one f32 record per uniform component read, its

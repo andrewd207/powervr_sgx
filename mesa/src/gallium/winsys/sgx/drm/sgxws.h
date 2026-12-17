@@ -130,17 +130,17 @@ sgxws_zls_pixels(uint32_t w, uint32_t h, bool ht)
 #define SGXWS_544_ITERS_MAX 8u
 #define SGXWS_544_SA_MAX    16u /* sa values a pixel secondary writes (SGX544_SECONDARY_SA_MAX) */
 /*
- * A spilling pixel program's scratch (docs/porting/sgx2-spilling.md): `l`-mode loads and
- * stores at the base plus a per-instance offset whose rule is not yet measured, so the buffer
- * is sized for SGXWS_544_SPILL_INSTANCES instances (a guess: every pixel of a 64 x 64 target)
- * of the most an instance can spill (the ld/st immediate offset's 128 dwords).
+ * A spilling pixel program's scratch (docs/porting/sgx2-spilling.md): each instance's slot
+ * is picked by a key from the special registers (SGX_SPILL_KEY) whose largest value is not
+ * yet measured, so the buffer is sized for SGXWS_544_SPILL_INSTANCES keys (a guess) of the
+ * most an instance can spill (the ld/st immediate offset's 128 dwords).
  */
 #define SGXWS_544_SPILL_DWORD_BYTES   4u
 #define SGXWS_544_SPILL_DWORDS_MAX    128u
 #define SGXWS_544_SPILL_INSTANCES     4096u
 #define SGXWS_544_SPILL_BYTES         (SGXWS_544_SPILL_DWORDS_MAX * SGXWS_544_SPILL_DWORD_BYTES * \
                                        SGXWS_544_SPILL_INSTANCES)
-#define SGXWS_544_SPILL_ALIGN_BYTES   4096u
+#define SGXWS_544_SPILL_ALIGN_BYTES   SGXWS_544_SPILL_BYTES /* to its size: a keyed base is base | offset */
 /* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_DOUTIS_MAX) */
 #define SGXWS_544_PIXEL_ITERS_MAX 4u
 /* the textures a pixel task samples, one DOUTI and DOUTT each (SGX544_PDS_SAMPLES_MAX) */

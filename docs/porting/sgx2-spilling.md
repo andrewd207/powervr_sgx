@@ -852,6 +852,77 @@ the `slc_flush_done` module:
    per pixel and larger than 4096 instances, so the R8l probe goes first.
 The other 17 follow with the dEQP failed-only list.
 
+### Fifth round (2026-12-17): `l` is not per instance; the slot key
+
+Results (coordinator): R8l faulted (rpt=8 steps the base). A2g (one
+`st.l.d`/`ld.l.d`, no moe, `--probe-page-keep`) at 64, 32 and 128 square:
+the page always held **one** dword (dword 1), so **`l` mode does not offset
+per instance on the SGX544**: every instance stores to the same address (at
+128 x 128 only 8192 of 16384 pixels were right; not understood). Q7/Q8
+(post/pre-increment, base held) and Q9 (register offset with an `smlsi`
+src1 increment) didn't step and didn't write the base back. Single-dword
+`[moe]` stays. `mat4_fragment` with `SGX_SPILL=1` compiled but the draw gate
+refused it ("reads constants through SA"): the scratch base's sa counted as
+a constant. Fixed: the gate (`usse2_unsupported`) passes a program whose
+only sa is its scratch base.
+
+**The per-instance address is software's.** The corpus's scratch arrays
+take an instance number from the special registers (usse2-isa.md,
+`imae pa26, pa26, g45, g17`), and on the SGX545 (docs/ISA.md "Special
+registers (g<n>), read back", **hardware**) g17 is per pipe (0-3), g21 a
+slot 0-31 per quad, g22 the quad's place in its 8 x 8 block (0-15), g25 the
+pixel's place in its quad (0-3), and in a vertex program
+`g17 << 11 | g21 << 6 | g22 << 2 | g25` numbered the instances in flight.
+Nothing has read a g register on the SGX544 yet. Probes
+(`drm/tests/usse-probe/spill/`, window 12, page in r6):
+
+```
+S=drm/tests/usse-probe/spill/run.sh; P="--probe-page-reg=6 --probe-page-keep"
+for g in $(seq 0 45); do G=$g DUMPFILE=/tmp/g$g.bin $S Gn; done   # each g: values + layout
+DUMPFILE=/tmp/gpack.bin $S Gpack                                  # g17|g21|g25|g22 bytes
+G=21 DUMPFILE=/tmp/k21.bin $S Kg $P                               # one register as the key
+DUMPFILE=/tmp/kp.bin $S Kp $P                                     # the SGX545 key
+$S P1 $P                                                          # a pa register as the ld/st base
+```
+
+- `Gn` (G=N): o0 = gN. The blit's new `--probe-dump-file` (run.sh
+  `DUMPFILE=`) copies the target back and prints "probe layout: q/1024
+  quads one value, d/1024 four values, b/64 8x8 blocks one value" and the
+  first block. **The key**: four values in every quad (per instance) or one
+  a quad but varying between quads, with a small range (the histogram).
+  Compare with the SGX545 table; run each twice (g21 changed between runs).
+- `Kg`/`Kp`: each instance stores `0x8000 | key` at the page + its key
+  (register offset, its unit only scales), loads it back. o0 = its own value
+  on every pixel and as many page dwords as keys: no two instances in flight
+  share the key, which is what a slot key needs. Values of other keys: they
+  do. The largest key bounds the scratch (key x slot bytes).
+- `P1`: a pa register as the base (the keyed spill's form): page dword 3 and
+  o0 0xcafe0201.
+
+**The keyed spill** (compiler and driver, to test after the probes):
+- `sgx_compile_options.spill_key_g[]`, `spill_key_shift[]`, `n_spill_key`
+  (`SGX_SPILL_KEY="17:11,21:6,22:2,25:0"` in the driver, `SGXC_SPILL_KEY`
+  in the PC tool): a fragment program that spills starts with
+  `shl paS, gA, #(shiftA + log2 slot)`, for each further part
+  `shl paS+1, gB, #(...)` and `or paS, paS, paS+1`, then
+  `or paS, paS, sa<spill_sa>`; its spill words are `st.a.d`/`ld.a.d` from
+  paS. paS is the first pa past the program's own (the window grows by two
+  pa); the slot is the spill bytes rounded up to a power of two
+  (`sgx_shader.spill_slot_bytes`). The OR is the add because the scratch is
+  aligned to its size (`SGXWS_544_SPILL_ALIGN_BYTES` = the 2 MiB).
+- Unset, the spill words address `sa<spill_sa>` in `l` mode as before
+  (shared by every instance: right only with one in flight).
+- The 18 spilling programs compiled with the SGX545 key agree with their
+  unspilled forms in the simulator (18/18; g registers read 0 there).
+- The 2 MiB buffer stays until Kg/Kp give the largest key: a key past
+  2 MiB / slot bytes would address past the buffer (with the SGX545 key,
+  13 bits, slots up to 256 bytes fit).
+
+The first spilled-shader test becomes: `mat4_fragment` with `SGX_SPILL=1`
+and `SGX_SPILL_KEY=` the key the probes find, `SGX_DEBUG=draw` (the
+"spills N dwords ... bytes a key" line); without the key, the same to see
+the shared slot's damage.
+
 ## Group B: calibration
 
 | probe | body | measures |

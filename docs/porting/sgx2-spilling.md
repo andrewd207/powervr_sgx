@@ -1073,6 +1073,26 @@ The fix (a31-spillpa):
   vec4 varying under pressure. It checks that the pa count stays 4, that no pa4
   or pa5 is named, and that the pair is the top two temporaries.
 
+### Ninth round (2026-12-17): the pair in temporaries; still a hang
+
+Tablet (f8f0110d): the pair moved as planned (`st.l.d r22, r23` in the six), but the
+six still hang, now 24 temporaries + 4 pa (one DOUTI). The three controls pass at
+22 + 6 and 20 + 8. So the pair's place was not the cause. Left: one DOUTI, or more
+than 22 temporaries.
+
+On the PC no program of the GLES2 shader files goes past 20 temporaries without
+spilling (native integers; 18 on the float path), so a window of 24 temporaries
+has only ever run with spilling.
+
+Two A/B knobs for a spilling fragment program (driver env, compiler options):
+- `SGX_SPILL_MIN_PA=N` (`spill_min_pa`): pads its pa to N with a second iteration
+  of its last set, a DOUTI the program never reads. The window keeps 28, so the
+  temporaries drop by the padding (24 + 4 becomes 22 + 6).
+- `SGX_SPILL_MAX_TEMPS=N` (`spill_max_temps`): it spills until its temporaries,
+  the pair included, are at most N (24 + 4 becomes 22 + 4, one DOUTI).
+
+Both leave non-spilling programs alone.
+
 ## Group B: calibration
 
 | probe | body | measures |

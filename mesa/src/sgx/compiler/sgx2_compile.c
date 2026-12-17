@@ -4791,6 +4791,10 @@ s2_spill(struct s2_ctx *s, unsigned budget)
       s->spill_local = !s->c->opts->n_spill_key;
       /* the spill pair (the base and the offset) takes two of the window's temporaries */
       budget = MIN2(budget, s2_window_budget(s));
+      /* SGX_SPILL_MAX_TEMPS (an A/B knob): fewer temporaries, the pair included */
+      if (s->c->opts->spill_max_temps)
+         budget = MIN2(budget, s->c->opts->spill_max_temps > S2_SPILL_PAIR_REGS
+                                  ? s->c->opts->spill_max_temps - S2_SPILL_PAIR_REGS : 0);
    }
    s2_spill_loop(s, budget);
    if (s->spill_keyed && s->n_spill_slots && !s->c->failed) {
@@ -5087,11 +5091,24 @@ static int s2_dump(struct s2_ctx *s, const struct sgx_shader *out);
 /* a pixel task's pa registers, as s2_finish() reports them (sgx_shader.n_pa) */
 static unsigned s2_pixel_pa_regs_used(struct s2_ctx *s);
 
+/* SGX_SPILL_MIN_PA: a spilling program of plain iterations whose pa it pads */
+static bool
+s2_spill_pads_pa(const struct s2_ctx *s)
+{
+   return s->spill_keyed && s->c->opts->spill_min_pa && !s->n_samples && !s->n_dep &&
+          s->c->n_iters && s->c->n_pa_inputs < s->c->opts->spill_min_pa;
+}
+
 static unsigned
 s2_pixel_pa_regs(struct s2_ctx *s)
 {
-   /* (the spill pair is two temporaries, not pa: s2_allocate) */
-   return s2_pixel_pa_regs_used(s);
+   unsigned n = s2_pixel_pa_regs_used(s);
+
+   /* (the spill pair is two temporaries, not pa: s2_allocate); SGX_SPILL_MIN_PA (an A/B
+    * knob) pads a spilling program's pa with a dummy iteration (s2_spill_pad_pa) */
+   if (s2_spill_pads_pa(s))
+      n = MAX2(n, ALIGN_POT(s->c->opts->spill_min_pa, S2_LANES));
+   return n;
 }
 
 static unsigned
@@ -5917,6 +5934,20 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          .pa = it->pa,
          .regs = it->comps, /* f32: one register per component */
          .flat = it->flat,
+      };
+   }
+   /* SGX_SPILL_MIN_PA: the last set iterated again into the padding, a second DOUTI the
+    * program never reads */
+   if (s2_spill_pads_pa(s) && out->n_iters < ARRAY_SIZE(out->iters)) {
+      const struct sgx_iter *last = &c->iters[c->n_iters - 1];
+      unsigned regs = out->n_pa - c->n_pa_inputs;
+
+      out->iters[out->n_iters++] = (struct sgx_iter_info){
+         .set = last->set,
+         .comps = MIN2(regs, last->comps),
+         .pa = c->n_pa_inputs,
+         .regs = MIN2(regs, last->comps),
+         .flat = last->flat,
       };
    }
    s2_spill_describe(s, out);

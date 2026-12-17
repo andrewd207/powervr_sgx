@@ -1512,6 +1512,8 @@ psgx_kick_sgx544(struct sgxws_ctx *c, uint32_t seq)
    }
    if (c->target.bo)
       add_shared(sh, &n_sh, c->target.bo, true);
+   for (unsigned i = 0; i < c->n_use; i++)
+      add_shared(sh, &n_sh, c->use[i].bo, c->use[i].write);
    n_ranges = cache_ranges(c, sh, n_sh, ranges);
 
    simple_mtx_lock(&dd->lock);
@@ -1578,6 +1580,9 @@ psgx_kick_sgx544(struct sgxws_ctx *c, uint32_t seq)
    k->point[seq % c->slots] = point;
    if (c->target.bo && c->target.bo->impl)
       dbo(c->target.bo)->write_point = point;
+   for (unsigned i = 0; i < c->n_use; i++)
+      if (c->use[i].write)
+         dbo(c->use[i].bo)->write_point = point;
    return e == -ECANCELED || e == -EIO ? 0 : e;
 }
 

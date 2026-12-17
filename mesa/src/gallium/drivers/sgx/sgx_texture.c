@@ -32,6 +32,8 @@
 #include "sgx_texture.h"
 
 #define TILE 16u
+/* how long a sampled copy waits for a submitted render that sampled the old one */
+#define SGX_TEX544_COPY_WAIT_MS 2000u
 
 bool
 sgx_tbo_format(enum pipe_format format)
@@ -870,6 +872,63 @@ sgx_tex544_shadow(struct sgx_resource *res, const char **why)
    }
    if (tex_fprint_is_gpu(res))
       res->content_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
+   return res->shadow544.va;
+}
+
+/* A shared/imported linear buffer's twiddled sampled copy (res->shadow544): the linear layout
+ * can't serve every sampler (repeat wrap, or a pitch its T0 field can't carry), and the
+ * SGX544's PBE writes no twiddled target for a GPU copy.  The rows are copied through the
+ * transfer map from the mapped dma-buf, which waits for the renders that wrote it and its
+ * dma-buf fences; the copy is made again each time, as another process may write the buffer. */
+uint32_t
+sgx_tex544_shared_shadow(struct sgx_context *ctx, struct sgx_resource *res, const char **why)
+{
+   struct sgx_screen *screen = sgx_screen(res->base.screen);
+   struct sgx544_tex_fmt f;
+   const struct pipe_resource *p = &res->base;
+   unsigned w = p->width0, h = p->height0;
+   size_t bytes;
+
+   if (!sgx544_tex_format(p->format, &f) || f.etc1 || f.unit_bytes != 4 ||
+       p->target != PIPE_TEXTURE_2D || p->array_size != 1 || p->last_level ||
+       p->nr_samples > 1 || res->plane_format || !res->bo.map || !res->bo.va ||
+       !res->pitch || w > SGX544_T1_SIZE_MAX || h > SGX544_T1_SIZE_MAX) {
+      *why = "its format or size has no twiddled sampled copy";
+      return 0;
+   }
+   bytes = sgx544_tex_face_stride(&f, w, h, 0);
+   if (!res->shadow544.va) {
+      int e;
+
+      simple_mtx_lock(&screen->lock);
+      e = sgxws_bo_alloc(screen->dev, &res->shadow544, SGXWS_MEM_TEXTURE,
+                         align(MAX2(bytes, 1), 4096), 0x1000);
+      simple_mtx_unlock(&screen->lock);
+      if (e) {
+         memset(&res->shadow544, 0, sizeof(res->shadow544));
+         *why = "the sampled copy could not be allocated";
+         return 0;
+      }
+   }
+   /* a submitted render may still sample the old copy */
+   if (ctx->hw && res->shadow544_seq && res->shadow544_seq != sgxws_next_seq(ctx->hw) &&
+       sgxws_seq_after(res->shadow544_seq, sgxws_done_seq(ctx->hw)) &&
+       sgxws_wait_seq(ctx->hw, res->shadow544_seq, SGX_TEX544_COPY_WAIT_MS))
+      fprintf(stderr, "sgx: a render sampling a copied buffer did not finish\n");
+   {
+      struct pipe_box box = {.width = w, .height = h, .depth = 1};
+      struct pipe_transfer *trans = NULL;
+      const uint8_t *src =
+         ctx->base.texture_map(&ctx->base, &res->base, 0, PIPE_MAP_READ, &box, &trans);
+
+      if (!src) {
+         *why = "its dma-buf could not be mapped for a sampled copy";
+         return 0;
+      }
+      sgx544_tex_encode_box(&f, w, h, (uint8_t *)res->shadow544.map, src, trans->stride, 0, 0,
+                            ~0u, ~0u);
+      ctx->base.texture_unmap(&ctx->base, trans);
+   }
    return res->shadow544.va;
 }
 

@@ -73,37 +73,92 @@ index_at(const struct pipe_draw_info *info, const void *idx, unsigned i)
    }
 }
 
-/* A texture the GPU renders into, sampled where it lies (sgx_tex544.h, T1 layout 3 or 6): its
- * memory is linear rows in the CPU-visible layout, uploads and renders both write it, so one copy
- * serves both and no twiddled shadow is made. Only a plain 2D level 0 of a format whose texel is
- * stored as it is sampled: a mipmapped or cube one is twiddled (the end-of-tile task renders
- * neither), an X format needs its alpha forced (which the shadow does), and a view of a higher
- * level has no linear walk. */
-static bool
-rt_sampled_in_place(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
-                    const struct sgx544_tex_fmt *f)
+/* A linear 2D level-0 surface the SGX544 can sample where it lies, and its row pitch in
+ * texels: a render target in the texture heap (sgx_resource_target writes rows, pitch
+ * align(w, 8)), or a shared/imported buffer outside it (rows stride / 4 texels apart,
+ * sgx_resource_from_handle).  0 for anything else. */
+static unsigned
+linear_rt_pitch(const struct pipe_resource *p, const struct sgx_resource *res)
+{
+   if (p->target != PIPE_TEXTURE_2D || p->array_size != 1 || p->nr_samples > 1 ||
+       p->last_level != 0 || res->plane_format || !res->bo.va || !p->width0 || !p->height0)
+      return 0;
+   if (res->texture)
+      return (p->bind & PIPE_BIND_RENDER_TARGET) &&
+                     !sgx_tex_twiddled(p, p->width0, p->height0)
+                ? sgx_tex_row_pitch(p, p->width0, p->height0)
+                : 0;
+   return res->pitch;
+}
+
+/* Why a linear surface can't be sampled in place with this sampler and format, or NULL.
+ * NEAREST and LINEAR with CLAMP are what the linear layouts read (rtsample: NEAREST and
+ * CLAMP; LINEAR on linear rows is probed by sgx_tri544 dmabuf).  Repeat/mirror wrap and
+ * mipmaps are not read on a linear layout: they take the twiddled copy.  SGX_RT_INPLACE_ANY
+ * lifts the filter/wrap check, for a probe. */
+static const char *
+linear_inplace_refusal(const struct pipe_sampler_view *view,
+                       const struct pipe_sampler_state *ss, const struct sgx544_tex_fmt *f,
+                       unsigned pitch)
 {
    const struct pipe_resource *p = view->texture;
-   const struct sgx_resource *res = sgx_resource(view->texture);
+   unsigned layout;
 
-   /* SGX_RT_NO_INPLACE: the twiddled copy instead, to compare the two (a probe) */
-   /* Only what the hardware has been shown to read: NEAREST taps with CLAMP wrap (rtsample, the
-    * dependent reads). A linear tap or a repeat or mirror wrap of linear rows is unchecked, and a
-    * tap past the rows reset the GPU in the FBO tests; those go through the twiddled copy.
-    * SGX_RT_INPLACE_ANY=1 lifts it, to confirm one (a probe). */
+   if (debug_get_bool_option("SGX_RT_NO_INPLACE", false))
+      return "SGX_RT_NO_INPLACE";
    if (!debug_get_bool_option("SGX_RT_INPLACE_ANY", false) &&
-       (ss->min_img_filter != PIPE_TEX_FILTER_NEAREST || ss->mag_img_filter != PIPE_TEX_FILTER_NEAREST ||
+       ((ss->min_img_filter != PIPE_TEX_FILTER_NEAREST &&
+         ss->min_img_filter != PIPE_TEX_FILTER_LINEAR) ||
+        (ss->mag_img_filter != PIPE_TEX_FILTER_NEAREST &&
+         ss->mag_img_filter != PIPE_TEX_FILTER_LINEAR) ||
         (ss->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE && ss->wrap_s != PIPE_TEX_WRAP_CLAMP) ||
         (ss->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE && ss->wrap_t != PIPE_TEX_WRAP_CLAMP)))
-      return false;
-   if (debug_get_bool_option("SGX_RT_NO_INPLACE", false))
-      return false;
-   return p->target == PIPE_TEXTURE_2D && p->array_size == 1 && p->nr_samples <= 1 &&
-          (p->bind & PIPE_BIND_RENDER_TARGET) &&
-          !(p->bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) &&
-          !p->last_level && !view->u.tex.first_level && res->texture && res->bo.va &&
-          !f->etc1 && !f->force_alpha && f->unit_bytes == sgx_tex_bpp(p->format) &&
-          !sgx_tex_twiddled(p, p->width0, p->height0);
+      return "filter or wrap the linear layout can't serve";
+   if (view->target != PIPE_TEXTURE_2D || view->u.tex.first_level || view->u.tex.last_level)
+      return "a view level above 0";
+   if (f->etc1 || f->unit_bytes != 4 || sgx_tex_bpp(p->format) != 4)
+      return "a format the linear layout can't sample";
+   if (p->width0 > SGX544_T1_SIZE_MAX || p->height0 > SGX544_T1_SIZE_MAX)
+      return "a size past the texture word";
+   if (!sgx544_tex_linear_layout(p->width0, pitch, &layout))
+      return "a pitch the strided layout can't encode";
+   return NULL;
+}
+
+/* the sampling paths a linear/shared resource takes, for the once-a-path log */
+enum sgx544_sample_path {
+   SGX544_SAMPLE_PATH_NONE = 0,
+   SGX544_SAMPLE_PATH_LINEAR,
+   SGX544_SAMPLE_PATH_STRIDED,
+   SGX544_SAMPLE_PATH_COPY,
+   SGX544_SAMPLE_PATH_OTHER,
+};
+
+/* Log once each path a linear/shared resource is sampled by (again only if the path changes). */
+static void
+log_sample544(struct sgx_resource *res, const struct pipe_sampler_state *ss,
+              bool in_place, unsigned layout, unsigned pitch, const char *refusal)
+{
+   const struct pipe_resource *p = &res->base;
+   uint8_t path = !in_place ? SGX544_SAMPLE_PATH_COPY
+                  : layout == SGX544_T1_LAYOUT_VAL_LINEAR ? SGX544_SAMPLE_PATH_LINEAR
+                  : layout == SGX544_T1_LAYOUT_VAL_STRIDED ? SGX544_SAMPLE_PATH_STRIDED
+                                                          : SGX544_SAMPLE_PATH_OTHER;
+
+   if (res->sample544_path == path)
+      return;
+   res->sample544_path = path;
+   if (in_place)
+      fprintf(stderr, "sgx: SGX544: %s %ux%u %s sampled in place: layout %u, pitch %u, %s, clamp\n",
+              res->texture ? "render target" : res->shared ? "shared buffer" : "linear buffer",
+              p->width0, p->height0, util_format_short_name(p->format), layout, pitch,
+              (ss->min_img_filter == PIPE_TEX_FILTER_LINEAR ||
+               ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR) ? "linear" : "nearest");
+   else
+      fprintf(stderr, "sgx: SGX544: %s %ux%u %s sampled through a twiddled CPU copy (%s)\n",
+              res->texture ? "render target" : res->shared ? "shared buffer" : "linear buffer",
+              p->width0, p->height0, util_format_short_name(p->format),
+              refusal ? refusal : "the linear layout can't serve the sampler");
 }
 
 /* SGX_DEBUG=fprint: the content hash of the copy of unit's texture the
@@ -142,65 +197,71 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
    const struct pipe_sampler_state *ss = unit < PIPE_MAX_SAMPLERS ? ctx->samplers[unit] : NULL;
    const char *why = NULL;
    struct sgx_resource *res = NULL;
+   struct pipe_resource *p = NULL;
    struct sgx544_tex_fmt f;
    uint32_t va = 0;
    unsigned was_rendered = 0; /* the levels the GPU rendered, before the CPU copy caught up */
+   unsigned pitch = 0;
+   const char *refusal = NULL;
 
    if (!view || !view->texture || !ss) {
       why = "no texture or sampler is bound";
-   } else if ((view->target != PIPE_TEXTURE_2D && view->target != PIPE_TEXTURE_CUBE) ||
-              view->target != view->texture->target ||
-              (!sgx_tex544_layout(view->texture) && !sgx_tex544_shadowed(view->texture))) {
+   } else {
+      p = view->texture;
+      res = sgx_resource(p);
+      pitch = linear_rt_pitch(p, res);
+   }
+   if (!why && ((view->target != PIPE_TEXTURE_2D && view->target != PIPE_TEXTURE_CUBE) ||
+                view->target != p->target ||
+                (!sgx_tex544_layout(p) && !sgx_tex544_shadowed(p) && !pitch))) {
       if (!ctx->warned_prim)
          fprintf(stderr, "sgx: SGX544: texture unit %u: view target %s, texture target %s, format %s, bind %#x\n",
               unit, util_str_tex_target(view->target, true),
-              util_str_tex_target(view->texture->target, true),
-              util_format_short_name(view->texture->format), view->texture->bind);
+              util_str_tex_target(p->target, true),
+              util_format_short_name(p->format), p->bind);
       why = "it is not a 2D texture or cube map of a format the SGX544 samples";
-   } else if (!sgx544_tex_format(view->texture->format, &f)) {
+   } else if (!why && !sgx544_tex_format(p->format, &f)) {
       why = "its format has no texture word";
-   } else if (view->target == PIPE_TEXTURE_CUBE && view->u.tex.first_level) {
+   } else if (!why && view->target == PIPE_TEXTURE_CUBE && view->u.tex.first_level) {
       /* the faces' stride is the chain's from level 0 (T2 is face 0's base) */
       why = "a cube view that starts above level 0 has no texture word";
-   } else {
-      res = sgx_resource(view->texture);
-      if (rt_sampled_in_place(view, ss, &f)) {
-         unsigned w = view->texture->width0, h = view->texture->height0;
-         unsigned pitch = sgx_tex_row_pitch(view->texture, w, h);
-         /* SGX_RT_SAMPLE_LAYOUT names a layout to try instead (0, 3, 6: sgx_tri544 rtsample's
-          * control and probes) */
-         int layout = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_LAYOUT_OVERRIDE_OFF);
+   } else if (!why && pitch &&
+              (refusal = linear_inplace_refusal(view, ss, &f, pitch)) == NULL) {
+      unsigned w = p->width0, h = p->height0, layout;
+      int override = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_LAYOUT_OVERRIDE_OFF);
 
-         static bool said;
+      static bool said;
 
-         if (layout != SGX544_LAYOUT_OVERRIDE_OFF && !said) {
-            /* the override is a test's control: say once that it took effect */
-            fprintf(stderr, "sgx: SGX544: textures that are render targets are sampled in place with layout %d "
-                            "(SGX_RT_SAMPLE_LAYOUT)\n", layout);
-            said = true;
-         }
-         if (layout == SGX544_LAYOUT_OVERRIDE_OFF)
-            layout =pitch == align(w, SGX544_LINEAR_PITCH_ROUND_TEXELS) ? SGX544_T1_LAYOUT_VAL_LINEAR
-                                                                           : SGX544_T1_LAYOUT_VAL_STRIDED;
-         /* a render of it still being recorded is kicked first: the draw reads what it wrote */
-         sgx_flush_resource_writes(ctx, res);
-         if (!sgx544_tex_words(view, ss, res->bo.va + sgx_tex_offset(view->texture, 0, 0), tex)) {
-            why = "its size or wrap mode has no texture word";
-         } else {
-            sgx544_tex_set_layout(tex, (unsigned)layout, pitch);
-            SGX_DBG(DRAW, "SGX544: unit %u samples a texture in place (rows as rendered): layout %d, pitch %u, "
-                          "T0 %08x T1 %08x T2 %08x T3 %08x\n",
-                    unit, layout, pitch, tex[0], tex[1], tex[2], tex[3]);
-            *whyp = NULL;
-            return true;
-         }
-      } else if (view->target == PIPE_TEXTURE_CUBE && view->texture->last_level &&
-                 ss->min_mip_filter == PIPE_TEX_MIPFILTER_NONE) {
+      if (override != SGX544_LAYOUT_OVERRIDE_OFF && !said) {
+         /* the override is a test's control: say once that it took effect */
+         fprintf(stderr, "sgx: SGX544: textures that are render targets are sampled in place with layout %d "
+                         "(SGX_RT_SAMPLE_LAYOUT)\n", override);
+         said = true;
+      }
+      sgx544_tex_linear_layout(w, pitch, &layout);
+      if (override != SGX544_LAYOUT_OVERRIDE_OFF)
+         layout = (unsigned)override;
+      /* a render of it still being recorded is kicked first: the draw reads what it wrote */
+      sgx_flush_resource_writes(ctx, res);
+      if (!sgx544_tex_words(view, ss, res->bo.va, tex)) {
+         why = "its size or wrap mode has no texture word";
+      } else {
+         sgx544_tex_set_layout(tex, layout, pitch);
+         SGX_DBG(DRAW, "SGX544: unit %u samples a texture in place (rows as rendered): layout %u, pitch %u, "
+                       "T0 %08x T1 %08x T2 %08x T3 %08x\n",
+                 unit, layout, pitch, tex[0], tex[1], tex[2], tex[3]);
+         log_sample544(res, ss, true, layout, pitch, NULL);
+         *whyp = NULL;
+         return true;
+      }
+   } else if (!why) {
+      if (view->target == PIPE_TEXTURE_CUBE && p->last_level &&
+          ss->min_mip_filter == PIPE_TEX_MIPFILTER_NONE) {
          /* the sampler spaces the faces by level 0 alone */
          va = sgx_tex544_cube0(res, &why);
-      } else if (sgx_tex544_layout(view->texture))
-         va = res->texture ? res->bo.va : 0;
-      else {
+      } else if (res->texture && sgx_tex544_layout(p)) {
+         va = res->bo.va;
+      } else if (res->texture) {
          /* a texture the GPU rendered into and the sampler does not read in place: the CPU copy
           * catches up first (as for a map), and the twiddled copy is made from it */
          was_rendered = res->rendered;
@@ -214,19 +275,32 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
             res->write_gen544++;
          }
          va = sgx_tex544_shadow(res, &why);
+         if (pitch)
+            log_sample544(res, ss, false, 0, pitch, refusal);
+      } else {
+         /* a shared/imported linear buffer the linear layout can't serve (repeat wrap, a pitch
+          * it can't carry, ...): a twiddled copy from its mapped dma-buf */
+         va = sgx_tex544_shared_shadow(ctx, res, &why);
+         if (pitch)
+            log_sample544(res, ss, false, 0, pitch, refusal);
       }
-      SGX_DBG(DRAW, "SGX544: unit %u samples a texture through its %s%s (target bit %u, levels rendered before the catch-up %#x), format %s %ux%u\n",
-              unit, res->texture ? "twiddled copy" : "own storage", va ? "" : " (none made)",
-              !!(view->texture->bind & PIPE_BIND_RENDER_TARGET), was_rendered,
-              util_format_short_name(view->texture->format), view->texture->width0, view->texture->height0);
-      if (!va && !why)
-         why = "it has no device copy";
-      else if (va && !sgx544_tex_words(view, ss,
-                                       va + sgx544_tex_level_offset(&f, view->texture->width0,
-                                                                    view->texture->height0,
-                                                                    view->u.tex.first_level),
-                                       tex))
-         why = "its size or wrap mode has no texture word";
+      if (!why) {
+         SGX_DBG(DRAW, "SGX544: unit %u samples a texture through its %s%s (target bit %u, levels rendered before the catch-up %#x), format %s %ux%u\n",
+                 unit, res->texture ? "twiddled copy" : "own storage", va ? "" : " (none made)",
+                 !!(p->bind & PIPE_BIND_RENDER_TARGET), was_rendered,
+                 util_format_short_name(p->format), p->width0, p->height0);
+         if (!va)
+            why = "it has no device copy";
+         else if (!sgx544_tex_words(view, ss,
+                                    va + sgx544_tex_level_offset(&f, p->width0, p->height0,
+                                                                 view->u.tex.first_level),
+                                    tex))
+            why = "its size or wrap mode has no texture word";
+         else {
+            *whyp = NULL;
+            return true;
+         }
+      }
    }
    *whyp = why;
    return !why;
@@ -305,8 +379,29 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
    for (unsigned i = 0; indices && i < dr->count; i++)
       indices[i] = index_at(info, idx, i) + dr->index_bias - first;
 
+   const struct sgxws_bo *shared[SGXWS_544_SAMPLES_MAX];
+   unsigned n_shared = 0;
+
+   for (unsigned k = 0; k < fs->prog.n_sample544; k++) {
+      struct sgx_resource *tres =
+         sgx_resource(ctx->views[fs->prog.sample544[k].unit]->texture);
+
+      if (tres->shared)
+         shared[n_shared++] = &tres->bo;
+   }
    simple_mtx_lock(&screen->lock);
-   if (sgx_draw_begin_frame(ctx)) {
+   bool begun = sgx_draw_begin_frame(ctx);
+
+   if (begun && !sgxws_use_bo_room(ctx->hw, shared, n_shared)) {
+      /* the frame's list of shared buffers is full: submit it, then start again */
+      sgxws_flush(ctx->hw, 0);
+      ctx->recording = NULL;
+      ctx->stats.fl_other++;
+      begun = sgx_draw_begin_frame(ctx);
+   }
+   if (begun) {
+      for (unsigned k = 0; k < n_shared; k++)
+         sgxws_use_bo(ctx->hw, shared[k], false);
       SGX_DBG(DRAW, "SGX544: the draw's pixel program declares %u temporaries and %u pa registers (the window's units are made from these, plus the probes' extras); n_sa %u from sa%u\n",
               fs->prog.temps, MAX2(fs->prog.pa544, fs->prog.pa_dwords), fs->prog.n_sa544, fs->prog.sa544_base);
       struct sgxws_state st;
@@ -333,9 +428,14 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
       if (sgxws_draw(ctx->hw, &d))
          SGX_DBG(DRAW, "SGX544: the draw wasn't recorded\n");
       else
-         for (unsigned k = 0; k < fs->prog.n_sample544; k++)
-            sgx_resource(ctx->views[fs->prog.sample544[k].unit]->texture)->use_seq =
-               sgxws_next_seq(ctx->hw);
+         for (unsigned k = 0; k < fs->prog.n_sample544; k++) {
+            struct sgx_resource *r =
+               sgx_resource(ctx->views[fs->prog.sample544[k].unit]->texture);
+
+            r->use_seq = sgxws_next_seq(ctx->hw);
+            if (r->sample544_path == SGX544_SAMPLE_PATH_COPY)
+               r->shadow544_seq = sgxws_next_seq(ctx->hw);
+         }
    }
    simple_mtx_unlock(&screen->lock);
 out:

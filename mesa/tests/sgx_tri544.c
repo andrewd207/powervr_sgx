@@ -62,12 +62,19 @@
  * triangle read upside down.
  */
 
+#include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
+#include <unistd.h>
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
+#include <drm_fourcc.h>
+#include <gbm.h>
 
 #define SIZE_PX_DEFAULT 64
 #define SIZE_PX_MAX    2048 /* a side: the panel's width */
@@ -2120,6 +2127,411 @@ glitch_main(int argc, char **argv)
    return total_fail ? 1 : 0;
 }
 
+/*
+ * "dmabuf": an imported linear dma-buf sampled in place (sgx_draw544.c, sgx_tex544.h).
+ * A linear GBM BO of our driver (exported with gbm_bo_get_fd) is imported as an EGLImage,
+ * rendered into through an FBO with a coordinate pattern, read back as the reference, then
+ * imported again as a second EGLImage/texture and drawn over a second target with NEAREST or
+ * LINEAR and CLAMP_TO_EDGE; the pixels are compared (the X formats' X byte is written 0 and
+ * read back as alpha 1).  The BO's rows are 32 pixels rounded up (our export's pitch), so a
+ * width that is a multiple of 32 samples with layout 3 and another width with layout 6.
+ *
+ *   sgx_tri544 dmabuf [filter=nearest|linear|both] [fmt=xrgb8888|argb8888|xbgr8888|abgr8888|all]
+ *                     [size=WxH (up to 255)]
+ */
+#define DMABUF_W_DEFAULT     64u
+#define DMABUF_H_DEFAULT     60u
+#define DMABUF_PX_MAX        255u
+#define DMABUF_TOL           1u
+#define DMABUF_MISMATCH_SHOWN 8
+#define DMABUF_NODE_FIRST    128
+#define DMABUF_NODE_LAST     192
+#define DMABUF_PATH_MAX      64
+#define DMABUF_LINK_MAX      256
+
+/* render_fourcc is the renderable BGR(A)8 format the buffer is rendered in;
+ * sample_fourcc is the format the second image imports it as: the XBGR/ABGR cases
+ * read the same bytes as R,G,B,X/A and expect red and blue traded. */
+struct dmabuf_fmt {
+   const char *name;
+   uint32_t gbm_format, render_fourcc, sample_fourcc;
+   int has_alpha, swap_rb;
+};
+
+static const struct dmabuf_fmt dmabuf_fmts[] = {
+   {"xrgb8888", GBM_FORMAT_XRGB8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB8888, 0, 0},
+   {"argb8888", GBM_FORMAT_ARGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_ARGB8888, 1, 0},
+   {"xbgr8888", GBM_FORMAT_XRGB8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888, 0, 1},
+   {"abgr8888", GBM_FORMAT_ARGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_ABGR8888, 1, 1},
+};
+#define DMABUF_FMT_COUNT (sizeof(dmabuf_fmts) / sizeof(dmabuf_fmts[0]))
+
+static const char fs_dmabuf_pat_src[] =
+   "precision highp float;\n"
+   "uniform float xfmt;\n"
+   "void main() {\n"
+   "   float x = floor(gl_FragCoord.x), y = floor(gl_FragCoord.y);\n"
+   "   float r = x / 255.0, g = y / 255.0;\n"
+   "   float b = floor((x + y) * 0.5) / 255.0;\n"
+   "   float a = xfmt > 0.5 ? 0.0 : (128.0 + floor((x + y) * 0.25)) / 255.0;\n"
+   "   gl_FragColor = vec4(r, g, b, a);\n"
+   "}\n";
+
+/* the render node whose device driver is powervr_sgx */
+static int
+dmabuf_open_sgx(void)
+{
+   char path[DMABUF_PATH_MAX], link[DMABUF_LINK_MAX];
+
+   for (int i = DMABUF_NODE_FIRST; i < DMABUF_NODE_LAST; i++) {
+      snprintf(path, sizeof(path), "/sys/class/drm/renderD%d/device/driver", i);
+      ssize_t len = readlink(path, link, sizeof(link) - 1);
+
+      if (len < 0)
+         continue;
+      link[len] = 0;
+      const char *name = strrchr(link, '/');
+
+      if (strcmp(name ? name + 1 : link, "powervr_sgx"))
+         continue;
+      snprintf(path, sizeof(path), "/dev/dri/renderD%d", i);
+      return open(path, O_RDWR | O_CLOEXEC);
+   }
+   return -1;
+}
+
+static int
+dmabuf_case(struct gbm_device *gbm, EGLDisplay dpy, const struct dmabuf_fmt *fmt, unsigned w,
+            unsigned h, int linear, GLuint pat_prog, GLuint copy_prog)
+{
+   static const GLfloat quad_pos[4][4] = {{-1, -1, 0, 1}, {1, -1, 0, 1}, {-1, 1, 0, 1}, {1, 1, 0, 1}};
+   static const GLfloat quad_uv[4][4] = {{0, 0, 0, 0}, {1, 0, 0, 0}, {0, 1, 0, 0}, {1, 1, 0, 0}};
+   static const GLushort idx[6] = {0, 1, 2, 2, 1, 3};
+   PFNEGLCREATEIMAGEKHRPROC create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+   PFNEGLDESTROYIMAGEKHRPROC destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+   PFNGLEGLIMAGETARGETTEXTURE2DOESPROC target =
+      (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+   const char *filt = linear ? "linear" : "nearest";
+   struct gbm_bo *bo = NULL;
+   EGLImageKHR img_a = EGL_NO_IMAGE_KHR, img_b = EGL_NO_IMAGE_KHR;
+   GLuint tex_a = 0, tex_b = 0, tex_c = 0, fb_a = 0, fb_c = 0;
+   uint8_t *ref = NULL, *got = NULL;
+   uint32_t stride;
+   int fd = -1, fails = 0, bad = 0, drawn = 0;
+   unsigned worst = 0, tol = DMABUF_TOL;
+
+   if (!create_image || !destroy_image || !target) {
+      printf("sgx_tri544 (dmabuf %s %ux%u filter=%s): no EGLImage entry points\n", fmt->name, w, h,
+             filt);
+      return 1;
+   }
+   bo = gbm_bo_create(gbm, w, h, fmt->gbm_format, GBM_BO_USE_LINEAR | GBM_BO_USE_RENDERING);
+   if (!bo) {
+      printf("sgx_tri544 (dmabuf %s %ux%u filter=%s): gbm_bo_create failed\n", fmt->name, w, h, filt);
+      return 1;
+   }
+   stride = gbm_bo_get_stride(bo);
+   fd = gbm_bo_get_fd(bo);
+   if (fd < 0) {
+      printf("sgx_tri544 (dmabuf %s %ux%u filter=%s): gbm_bo_get_fd failed\n", fmt->name, w, h, filt);
+      gbm_bo_destroy(bo);
+      return 1;
+   }
+   ref = malloc((size_t)w * h * 4);
+   got = malloc((size_t)w * h * 4);
+   if (!ref || !got) {
+      printf("sgx_tri544 (dmabuf %s %ux%u filter=%s): out of memory\n", fmt->name, w, h, filt);
+      fails = 1;
+      goto out;
+   }
+   {
+      EGLint ia[] = {EGL_WIDTH, (EGLint)w,
+                     EGL_HEIGHT, (EGLint)h,
+                     EGL_LINUX_DRM_FOURCC_EXT, (EGLint)fmt->render_fourcc,
+                     EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+                     EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+                     EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)stride,
+                     EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0,
+                     EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+                     EGL_NONE};
+
+      img_a = create_image(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, ia);
+      if (img_a == EGL_NO_IMAGE_KHR) {
+         printf("sgx_tri544 (dmabuf %s %ux%u filter=%s): eglCreateImageKHR failed (0x%x)\n",
+                fmt->name, w, h, filt, eglGetError());
+         fails = 1;
+         goto out;
+      }
+      glGenTextures(1, &tex_a);
+      glBindTexture(GL_TEXTURE_2D, tex_a);
+      target(GL_TEXTURE_2D, img_a);
+      if (glGetError()) {
+         printf("sgx_tri544 (dmabuf %s %ux%u filter=%s): glEGLImageTargetTexture2DOES failed\n",
+                fmt->name, w, h, filt);
+         fails = 1;
+         goto out;
+      }
+      glGenFramebuffers(1, &fb_a);
+      glBindFramebuffer(GL_FRAMEBUFFER, fb_a);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_a, 0);
+      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+         printf("sgx_tri544 (dmabuf %s %ux%u filter=%s): render FBO incomplete\n", fmt->name, w, h,
+                filt);
+         fails = 1;
+         goto out;
+      }
+      glViewport(0, 0, (GLsizei)w, (GLsizei)h);
+      glDisable(GL_BLEND);
+      glDisable(GL_DEPTH_TEST);
+      glDisable(GL_CULL_FACE);
+      glDisable(GL_SCISSOR_TEST);
+      glUseProgram(pat_prog);
+      glUniform1f(glGetUniformLocation(pat_prog, "xfmt"), fmt->has_alpha ? 0.0f : 1.0f);
+      glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, quad_pos);
+      glEnableVertexAttribArray(0);
+      glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
+      glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, ref);
+      glFinish();
+      for (unsigned i = 0; i < w * h; i++) {
+         if (!fmt->has_alpha)
+            ref[i * 4 + 3] = 255;
+         if (fmt->swap_rb) {
+            uint8_t t = ref[i * 4];
+
+            ref[i * 4] = ref[i * 4 + 2];
+            ref[i * 4 + 2] = t;
+         }
+         if (ref[i * 4] || ref[i * 4 + 1] || ref[i * 4 + 2])
+            drawn = 1;
+      }
+      if (!drawn) {
+         printf("sgx_tri544 (dmabuf %s %ux%u filter=%s): the pattern was not drawn\n", fmt->name,
+                w, h, filt);
+         fails = 1;
+         goto out;
+      }
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      {
+         EGLint ib[] = {EGL_WIDTH, (EGLint)w,
+                        EGL_HEIGHT, (EGLint)h,
+                        EGL_LINUX_DRM_FOURCC_EXT, (EGLint)fmt->sample_fourcc,
+                        EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+                        EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+                        EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)stride,
+                        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0,
+                        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+                        EGL_NONE};
+
+         img_b = create_image(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, ib);
+      }
+      if (img_b == EGL_NO_IMAGE_KHR) {
+         printf("sgx_tri544 (dmabuf %s %ux%u filter=%s): second eglCreateImageKHR failed (0x%x)\n",
+                fmt->name, w, h, filt, eglGetError());
+         fails = 1;
+         goto out;
+      }
+      glGenTextures(1, &tex_b);
+      glBindTexture(GL_TEXTURE_2D, tex_b);
+      target(GL_TEXTURE_2D, img_b);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+      glGenTextures(1, &tex_c);
+      glBindTexture(GL_TEXTURE_2D, tex_c);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0, GL_RGBA,
+                   GL_UNSIGNED_BYTE, NULL);
+      glGenFramebuffers(1, &fb_c);
+      glBindFramebuffer(GL_FRAMEBUFFER, fb_c);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_c, 0);
+      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+         printf("sgx_tri544 (dmabuf %s %ux%u filter=%s): second FBO incomplete\n", fmt->name, w, h,
+                filt);
+         fails = 1;
+         goto out;
+      }
+      glViewport(0, 0, (GLsizei)w, (GLsizei)h);
+      glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glUseProgram(copy_prog);
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_2D, tex_b);
+      glUniform1i(glGetUniformLocation(copy_prog, "s"), 0);
+      glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, quad_pos);
+      glEnableVertexAttribArray(0);
+      glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 0, quad_uv);
+      glEnableVertexAttribArray(1);
+      glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, idx);
+      glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, got);
+      glFinish();
+      for (unsigned y = 0; y < h; y++)
+         for (unsigned x = 0; x < w; x++) {
+            const uint8_t *g = got + 4 * ((size_t)y * w + x), *e = ref + 4 * ((size_t)y * w + x);
+            unsigned off = 0;
+
+            for (unsigned c = 0; c < 4; c++) {
+               unsigned d = g[c] > e[c] ? g[c] - e[c] : e[c] - g[c];
+
+               off = d > off ? d : off;
+            }
+            worst = off > worst ? off : worst;
+            if (off > tol) {
+               if (bad < DMABUF_MISMATCH_SHOWN)
+                  printf("  (%u,%u) got %02x%02x%02x%02x, expected %02x%02x%02x%02x\n", x, y,
+                         g[0], g[1], g[2], g[3], e[0], e[1], e[2], e[3]);
+               bad++;
+            }
+         }
+      printf("sgx_tri544 (dmabuf %s %ux%u stride %u pitch %u filter=%s): %u of %u pixels off by more "
+             "than %u, the largest %u; glGetError %#x\n",
+             fmt->name, w, h, stride, stride / 4, filt, (unsigned)bad, w * h, tol, worst,
+             glGetError());
+      if (bad)
+         fails = 1;
+   }
+out:
+   if (fb_c)
+      glDeleteFramebuffers(1, &fb_c);
+   if (tex_c)
+      glDeleteTextures(1, &tex_c);
+   if (fb_a)
+      glDeleteFramebuffers(1, &fb_a);
+   if (tex_b)
+      glDeleteTextures(1, &tex_b);
+   if (tex_a)
+      glDeleteTextures(1, &tex_a);
+   if (img_b != EGL_NO_IMAGE_KHR)
+      destroy_image(dpy, img_b);
+   if (img_a != EGL_NO_IMAGE_KHR)
+      destroy_image(dpy, img_a);
+   free(ref);
+   free(got);
+   close(fd);
+   gbm_bo_destroy(bo);
+   return fails;
+}
+
+static int
+dmabuf_main(int argc, char **argv)
+{
+   static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+                                  EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                                  EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+   static const EGLint sattr[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+   static const EGLint xattr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+   unsigned w = DMABUF_W_DEFAULT, h = DMABUF_H_DEFAULT;
+   int want_nearest = 1, want_linear = 1, want_all = 1, want_fmt[DMABUF_FMT_COUNT] = {0};
+   int fd, fails = 0, nc = 0;
+   struct gbm_device *gbm;
+   EGLDisplay dpy;
+   EGLConfig cfg;
+   EGLSurface surf;
+   EGLContext ctx;
+   GLuint pat_prog, copy_prog;
+
+   for (unsigned i = 0; i < DMABUF_FMT_COUNT; i++)
+      want_fmt[i] = 0;
+   for (int i = 1; i < argc; i++) {
+      if (!strcmp(argv[i], "dmabuf"))
+         continue;
+      else if (!strncmp(argv[i], "filter=", 7)) {
+         const char *f = argv[i] + 7;
+
+         want_nearest = !strcmp(f, "nearest") || !strcmp(f, "both");
+         want_linear = !strcmp(f, "linear") || !strcmp(f, "both");
+         if (!want_nearest && !want_linear) {
+            fprintf(stderr, "sgx_tri544 dmabuf: filter=nearest|linear|both\n");
+            return 2;
+         }
+      } else if (!strncmp(argv[i], "fmt=", 4)) {
+         const char *f = argv[i] + 4;
+
+         want_all = !strcmp(f, "all");
+         if (!want_all) {
+            int found = 0;
+
+            for (unsigned k = 0; k < DMABUF_FMT_COUNT; k++)
+               if (!strcmp(f, dmabuf_fmts[k].name)) {
+                  want_fmt[k] = 1;
+                  found = 1;
+               }
+            if (!found) {
+               fprintf(stderr, "sgx_tri544 dmabuf: fmt=xrgb8888|argb8888|xbgr8888|abgr8888|all\n");
+               return 2;
+            }
+         }
+      } else if (!strncmp(argv[i], "size=", 5)) {
+         if (sscanf(argv[i] + 5, "%ux%u", &w, &h) != 2) {
+            fprintf(stderr, "sgx_tri544 dmabuf: size=WxH\n");
+            return 2;
+         }
+      } else {
+         fprintf(stderr, "usage: sgx_tri544 dmabuf [filter=nearest|linear|both] "
+                         "[fmt=xrgb8888|argb8888|xbgr8888|abgr8888|all] [size=WxH (up to 255)]\n");
+         return 2;
+      }
+   }
+   if (!w || !h || w > DMABUF_PX_MAX || h > DMABUF_PX_MAX) {
+      fprintf(stderr, "sgx_tri544 dmabuf: size up to %ux%u\n", DMABUF_PX_MAX, DMABUF_PX_MAX);
+      return 2;
+   }
+   fd = dmabuf_open_sgx();
+   if (fd < 0) {
+      fprintf(stderr, "sgx_tri544 dmabuf: no powervr_sgx render node\n");
+      return 2;
+   }
+   gbm = gbm_create_device(fd);
+   if (!gbm) {
+      fprintf(stderr, "sgx_tri544 dmabuf: gbm_create_device failed\n");
+      close(fd);
+      return 2;
+   }
+   dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+   if (!eglInitialize(dpy, NULL, NULL) || !eglChooseConfig(dpy, cattr, &cfg, 1, &nc) || !nc) {
+      fprintf(stderr, "sgx_tri544 dmabuf: no EGL config\n");
+      gbm_device_destroy(gbm);
+      close(fd);
+      return 2;
+   }
+   eglBindAPI(EGL_OPENGL_ES_API);
+   surf = eglCreatePbufferSurface(dpy, cfg, sattr);
+   ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xattr);
+   if (!surf || !ctx || !eglMakeCurrent(dpy, surf, surf, ctx)) {
+      fprintf(stderr, "sgx_tri544 dmabuf: no context\n");
+      gbm_device_destroy(gbm);
+      close(fd);
+      return 2;
+   }
+   pat_prog = glCreateProgram();
+   glAttachShader(pat_prog, shader(GL_VERTEX_SHADER, vs_src));
+   glAttachShader(pat_prog, shader(GL_FRAGMENT_SHADER, fs_dmabuf_pat_src));
+   glBindAttribLocation(pat_prog, 0, "a_pos");
+   glLinkProgram(pat_prog);
+   copy_prog = glCreateProgram();
+   glAttachShader(copy_prog, shader(GL_VERTEX_SHADER, vs_tex_src));
+   glAttachShader(copy_prog, shader(GL_FRAGMENT_SHADER, fs_tex_src));
+   glBindAttribLocation(copy_prog, 0, "a_pos");
+   glBindAttribLocation(copy_prog, 1, "a_v0");
+   glLinkProgram(copy_prog);
+   for (unsigned k = 0; k < DMABUF_FMT_COUNT; k++) {
+      if (!want_all && !want_fmt[k])
+         continue;
+      if (want_nearest)
+         fails += dmabuf_case(gbm, dpy, &dmabuf_fmts[k], w, h, 0, pat_prog, copy_prog);
+      if (want_linear)
+         fails += dmabuf_case(gbm, dpy, &dmabuf_fmts[k], w, h, 1, pat_prog, copy_prog);
+   }
+   glDeleteProgram(pat_prog);
+   glDeleteProgram(copy_prog);
+   eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+   eglDestroyContext(dpy, ctx);
+   eglDestroySurface(dpy, surf);
+   gbm_device_destroy(gbm);
+   close(fd);
+   return fails ? 1 : 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2182,6 +2594,9 @@ main(int argc, char **argv)
    for (int i = 1; i < argc; i++)
       if (!strcmp(argv[i], "rtsample"))
          return rtsample_main(argc, argv);
+   for (int i = 1; i < argc; i++)
+      if (!strcmp(argv[i], "dmabuf"))
+         return dmabuf_main(argc, argv);
    for (int i = 1; i < argc; i++)
       if (!strcmp(argv[i], "tex=cube"))
          return cube_main(argc, argv);
@@ -2330,7 +2745,8 @@ main(int argc, char **argv)
                       "  [blend=SRC,DST[,ADD|SUBTRACT|REVERSE_SUBTRACT] [bcol=r,g,b,a]]\n"
                       "  sgx_tri544 glitch [target=N] [fbo|pbuf] [vp=WxH] [vpx=X] [vpy=Y|LO,HI[,STEP]]\n"
                       "                   [quad=S] [zwin=F] [runs=N] [tri=two|one] [twopass]\n"
-                      "                   [nodraw] [scissor] [vary] [quiet]\n");
+                      "                   [nodraw] [scissor] [vary] [quiet]\n"
+                      "  sgx_tri544 dmabuf [filter=nearest|linear|both] [fmt=xrgb8888|argb8888|xbgr8888|abgr8888|all] [size=WxH]\n");
       return 2;
    }
    if (blend_on && (full || draw8 || draw4 || dfunc || vary || slope || quad)) {

@@ -10,6 +10,9 @@
  */
 #include <string.h>
 
+#include "util/format/u_format.h"
+#include "util/u_math.h"
+
 #include "sgx_tex544.h"
 
 /* the twiddle's interleave: each coordinate bit takes two index bits, y the
@@ -419,6 +422,36 @@ sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler
 }
 
 bool
+sgx544_tex_view_swizzle(enum pipe_format format, const uint8_t swz[4], uint16_t *out)
+{
+   unsigned sw[4] = {swz[0], swz[1], swz[2], swz[3]};
+
+   if (util_format_get_blocksize(format) == 4 && !util_format_has_alpha(format) &&
+       !util_format_is_depth_or_stencil(format) &&
+       util_format_description(format)->channel[3].type == UTIL_FORMAT_TYPE_VOID)
+      for (unsigned c = 0; c < 4; c++)
+         if (sw[c] == PIPE_SWIZZLE_W)
+            sw[c] = PIPE_SWIZZLE_1;
+   if (sw[0] == PIPE_SWIZZLE_X && sw[1] == PIPE_SWIZZLE_Y && sw[2] == PIPE_SWIZZLE_Z &&
+       sw[3] == PIPE_SWIZZLE_W)
+      return false;
+   *out = 0x8000u | sw[0] | sw[1] << 3 | sw[2] << 6 | sw[3] << 9;
+   return true;
+}
+
+bool
+sgx544_tex_linear_layout(unsigned w, unsigned pitch, unsigned *layout)
+{
+   if (!w || !pitch || pitch < w || pitch > SGX544_STRIDED_PITCH_MAX_TEXELS ||
+       pitch % SGX544_LINEAR_PITCH_ROUND_TEXELS)
+      return false;
+   *layout = pitch == align(w, SGX544_LINEAR_PITCH_ROUND_TEXELS)
+                ? SGX544_T1_LAYOUT_VAL_LINEAR
+                : SGX544_T1_LAYOUT_VAL_STRIDED;
+   return true;
+}
+
+bool
 sgx544_tex_target_words(enum pipe_format format, unsigned w, unsigned h, uint32_t va,
                         unsigned pitch, uint32_t t[SGX544_TEX_WORDS])
 {
@@ -428,13 +461,12 @@ sgx544_tex_target_words(enum pipe_format format, unsigned w, unsigned h, uint32_
       .mip_filter = PIPE_TEX_MIPFILTER_NONE,
    };
    struct sgx544_tex_fmt f;
+   unsigned layout;
 
-   if (!sgx544_tex_format(format, &f) || f.etc1 || !sgx544_tex_words_raw(&f, w, h, &s, va, t))
+   if (!sgx544_tex_format(format, &f) || f.etc1 || !sgx544_tex_words_raw(&f, w, h, &s, va, t) ||
+       !sgx544_tex_linear_layout(w, pitch, &layout))
       return false;
-   sgx544_tex_set_layout(t,
-                         pitch == align(w, SGX544_LINEAR_PITCH_ROUND_TEXELS) ? SGX544_T1_LAYOUT_VAL_LINEAR
-                                                                             : SGX544_T1_LAYOUT_VAL_STRIDED,
-                         pitch);
+   sgx544_tex_set_layout(t, layout, pitch);
    return true;
 }
 

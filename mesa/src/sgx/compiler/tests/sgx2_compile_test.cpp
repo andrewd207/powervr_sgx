@@ -1321,6 +1321,31 @@ TEST_F(sgx2_compile_test, texture_plain_read_in_other_order_converts_and_packs)
    EXPECT_NE(t.find("or o0, pa0, #0 [skipinv end_guess]"), std::string::npos) << t; /* the end move */
 }
 
+/* a plain read as the colour under blending: the texel the PDS put in pa0 is what the blend
+ * epilogue reads, so the main program is empty and the blend ends the task */
+TEST_F(sgx2_compile_test, texture_plain_read_as_colour_with_blending)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_SRC_ALPHA,
+                                 SGX2_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                                 SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_SRC_ALPHA,
+                                 SGX2_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+   colour(tex_of(b, smp, nir_load_var(&b, uv)));
+   ASSERT_TRUE(compile()) << out.log;
+   ASSERT_EQ(out.n_iters, 1u);
+   EXPECT_EQ(out.iters[0].sample, 1u);
+   EXPECT_EQ(out.iters[0].pa, 0u);
+   EXPECT_EQ(out.iters[0].regs, 1u); /* packed U8 */
+   EXPECT_EQ(text(), std::string(START) +
+      "sop2 o0, pa0, o0 [skipinv end_guess c1=s1a c2=1-s1a a1=s1a a2=1-s1a]\n");
+}
+
 /* part of a texel as the colour (a single channel splat) converts too, in either order */
 TEST_F(sgx2_compile_test, texture_single_channel_as_colour_converts)
 {
@@ -2195,6 +2220,105 @@ TEST_F(sgx2_dep_wrap_test, plain_sample_beside_a_computed_one_is_dependent_too)
    for (size_t at = text().find("ffrc"); at != std::string::npos; at = text().find("ffrc", at + 1))
       frc++;
    EXPECT_EQ(frc, 4u) << text();
+}
+
+static unsigned
+count_of(const std::string &t, const char *what)
+{
+   unsigned n = 0;
+
+   for (size_t at = t.find(what); at != std::string::npos; at = t.find(what, at + 1))
+      n++;
+   return n;
+}
+
+/* a blur's taps: more reads than the pa window. Every read of the unit names the one state quad,
+ * each texel is unpacked after its wait, and the reads take the window's pairs again in turn */
+TEST_F(sgx2_dep_wrap_test, many_reads_of_one_unit_share_a_quad_and_take_pairs_again)
+{
+   static const unsigned taps = 9;
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   words[0][0] = DEP_WRAP_T0_REPEAT;
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   extra_opts.dep_state_sa = true;
+   extra_opts.uniform_immediates = true;
+   nir_def *sum = NULL;
+   for (unsigned k = 0; k < taps; k++) {
+      nir_def *c = nir_fadd(&b, nir_load_var(&b, uv),
+                            nir_imm_vec2(&b, 0.01f * ((float)k - taps / 2), 0.0f));
+      nir_def *t = nir_fmul_imm(&b, tex_of(b, smp, c), 1.0f / taps);
+
+      sum = sum ? nir_fadd(&b, sum, t) : t;
+   }
+   colour(sum);
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+
+   EXPECT_EQ(count_of(t, "smp.2d"), taps) << t;
+   EXPECT_EQ(count_of(t, ", sa0\n"), taps) << t; /* the one quad */
+   EXPECT_EQ(out.n_dep_sa, 4u);
+   EXPECT_EQ(out.dep_read_unit[0], 0u);
+   /* the varying's pair and the window's four */
+   EXPECT_EQ(out.n_pa, 10u) << t;
+   EXPECT_EQ(t.find("pa10"), std::string::npos) << t;
+   EXPECT_EQ(count_of(t, "smp.2d pa2, pa2"), 3u) << t;
+   /* each texel's bytes come out before the next read writes a coordinate */
+   EXPECT_EQ(t.find("smp.2d pa2, pa2, sa0\nwdf\nor pa"), std::string::npos) << t;
+}
+
+/* one unit more than the state quads the secondary writes */
+#define DEP_TEST_UNITS_PAST_QUADS (SGX_DEP_SA_MAX / SGX_DEP_TEX_WORDS + 1)
+
+/* reads of more units than the secondary has state quads for are refused, said so */
+TEST_F(sgx2_dep_wrap_test, reads_of_five_units_refused)
+{
+   static const unsigned units = DEP_TEST_UNITS_PAST_QUADS;
+   uint32_t five[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {};
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_def *sum = NULL;
+
+   for (unsigned k = 0; k < units; k++) {
+      nir_variable *s = var(nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+      nir_def *t;
+
+      s->data.binding = k;
+      five[k][1] = words[0][1];
+      t = tex_of(b, s, nir_fadd_imm(&b, nir_load_var(&b, uv), 0.25f));
+      sum = sum ? nir_fadd(&b, sum, t) : t;
+   }
+   extra_opts.tex_bgra = BITFIELD_MASK(units);
+   extra_opts.dep_tex_mask = BITFIELD_MASK(units);
+   extra_opts.dep_tex_words = five;
+   extra_opts.dep_state_sa = true;
+   extra_opts.uniform_immediates = true;
+   colour(sum);
+   EXPECT_FALSE(compile());
+   EXPECT_NE(std::string(out.log).find("texture units"), std::string::npos) << out.log;
+}
+
+/* a dependent read writes its texel over its coordinate's first register: it does not take pa0
+ * when the varying there is read after it */
+TEST_F(sgx2_dep_wrap_test, pa0_kept_for_a_varying_read_after_the_read)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   extra_opts.dep_pa0 = true;
+   nir_def *tx = tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0));
+   colour(nir_fmul(&b, tx, nir_channel(&b, nir_load_var(&b, uv), 0)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_NE(text().find("smp.2d pa2, pa2"), std::string::npos) << text();
+   EXPECT_EQ(text().find("smp.2d pa0"), std::string::npos) << text();
 }
 
 /*

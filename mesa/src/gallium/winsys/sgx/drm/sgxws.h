@@ -162,6 +162,9 @@ struct sgxws_iter544 {
 struct sgxws_prog {
    bool vertex;
    uint32_t code;      /* USSE main program (device address) */
+   /* SGX_DEBUG=fprint: FNV-1a 64 of the final USSE words the SGX544 uploads
+    * (the wrapped vertex task or fragment program with its tail); 0 none */
+   uint64_t code_fprint;
    uint32_t sec;       /* USSE secondary program (fragment), or 0 */
    uint32_t sec_temps; /* its temporaries */
    uint32_t temps;     /* temporary registers */
@@ -433,6 +436,7 @@ struct sgxws_dev_options {
    unsigned pb_pages;     /* the parameter buffer's size; the device's first
                              render context sizes it for everyone (0: the
                              kernel's default) */
+   bool fprint;           /* SGX_DEBUG=fprint: log one sgx: fprint line per job */
 };
 
 /* fd: the GPU's kernel driver; opts may be NULL */
@@ -522,7 +526,7 @@ void sgxws_rt_destroy(struct sgxws_ctx *c, struct sgxws_rt *rt);
  * program as compiled with nops after it. Its device address, 0 if it
  * doesn't load. */
 uint32_t sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code,
-                            unsigned n, unsigned n_out);
+                            unsigned n, unsigned n_out, uint64_t *fprint);
 uint32_t sgxws_upload_vs(struct sgxws_ctx *c, const uint64_t *code, unsigned n,
                          unsigned temps);
 /* A fragment program's visibility feedback (docs/ISA.md "Phases, visibility

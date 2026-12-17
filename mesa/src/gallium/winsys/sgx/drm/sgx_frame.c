@@ -1041,6 +1041,7 @@ sgxws_dev_create(int fd, const struct sgxws_dev_options *opts)
    d->slots = opts->slots ? CLAMP(opts->slots, 2, SGXWS_MAX_SLOTS) : 6;
    d->ta_split = d->kif->kick_ta ? opts->ta_split : 0;
    d->dry_run = opts->dry_run;
+   d->fprint = opts->fprint;
 
    drmDevicePtr dev = NULL;
    if (!drmGetDevice2(fd, 0, &dev)) {

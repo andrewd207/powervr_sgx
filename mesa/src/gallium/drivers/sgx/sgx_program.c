@@ -5353,7 +5353,8 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    memset(&so->prog, 0, sizeof(so->prog));
    simple_mtx_lock(&screen->lock);
    sgxws_code_free(ctx->hw, old_code);
-   so->prog.code = sgxws_upload_usse2(ctx->hw, vertex, out->code, out->n_code, out->n_out_regs);
+   so->prog.code = sgxws_upload_usse2(ctx->hw, vertex, out->code, out->n_code, out->n_out_regs,
+                                      &so->prog.code_fprint);
    simple_mtx_unlock(&screen->lock);
    so->prog.vertex = vertex;
    so->prog.temps = out->n_temps;

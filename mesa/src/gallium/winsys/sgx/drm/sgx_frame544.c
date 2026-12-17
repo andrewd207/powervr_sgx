@@ -486,9 +486,9 @@ sgx544_load_program(unsigned w, unsigned h, uint32_t out[SGX544_LOAD_PROGRAM_WOR
          return 0;
    if (!usse2(out + n, "fma pa0, pa0, r0, r2") || !usse2(out + n + 2, "nop [nosched]") ||
        !usse2(out + n + 4, "smp.2d pa0, pa0, sa0") || !usse2(out + n + 6, "wdf") ||
-       !usse2(out + n + 8, "or o0, pa0, #0 [skipinv]") || !usse2(out + n + 10, "nop [end]"))
+       !usse2(out + n + 8, "or o0, pa0, #0 [skipinv end_guess]"))
       return 0;
-   n += 12;
+   n += 10;
    for (unsigned i = 0; i < SGX544_CLEAR_PROGRAM_TAIL_NOPS; i++, n += 2)
       if (!usse2(out + n, "nop"))
          return 0;

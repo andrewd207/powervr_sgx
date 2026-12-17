@@ -1183,7 +1183,7 @@ test_depth(void)
 #define T_LOAD_T1 0x6c03f03fu
 #define T_LOAD_T3 0x2000u
 #define T_OR_O0_PA0_LO 0xa0000000u
-#define T_OR_O0_PA0_HI 0x50810009u
+#define T_OR_O0_PA0_HI 0x50850009u /* or o0, pa0, #0 [skipinv end_guess] */
 static void
 test_load(void)
 {

@@ -203,13 +203,14 @@ unsigned sgx544_clear_program(uint32_t argb, uint32_t out[SGX544_CLEAR_PROGRAM_W
  * background's primary iterates the pixel's position (SGX544_LOAD_POS_SET: x, y at pixel
  * centres in the target's row order) into pa0-pa1, and the task reads the target's own memory
  * there with a dependent read (the target's words in sa0-sa3, written by the background's
- * secondary) and moves the texel, packed as it is stored, to o0 unchanged:
+ * secondary) and moves the texel, packed as it is stored, to o0 unchanged, ending on that
+ * move:
  *   fa440700; limm r0-r3 = 1/w, 1/h, 0, 0; fma pa0, pa0, r0, r2 (both lanes: x/w, y/h);
- *   nop [nosched]; smp.2d pa0, pa0, sa0; wdf; or o0, pa0, #0 [skipinv]; nop [end];
+ *   nop [nosched]; smp.2d pa0, pa0, sa0; wdf; or o0, pa0, #0 [skipinv end_guess];
  * then the clear's tail of nops. (The background object's own set 0 iterates to NaN: it
  * carries no texture coordinates as the block is written.) Its words, 0 if it didn't
  * assemble. */
-#define SGX544_LOAD_PROGRAM_INSTS   11u
+#define SGX544_LOAD_PROGRAM_INSTS   10u
 #define SGX544_LOAD_PROGRAM_WORDS   (2u * (SGX544_LOAD_PROGRAM_INSTS + SGX544_CLEAR_PROGRAM_TAIL_NOPS))
 #define SGX544_LOAD_TEMPS           4u  /* r0-r3: the scale pair and the zero pair */
 unsigned sgx544_load_program(unsigned w, unsigned h, uint32_t out[SGX544_LOAD_PROGRAM_WORDS]);

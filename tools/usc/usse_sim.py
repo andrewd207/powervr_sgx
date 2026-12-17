@@ -14,7 +14,9 @@ fmaxmin, frcp, pck (f32/f16-free pairs: s16, u16, f32; USSE2's colour pack),
 test/testmask with fsub/fadd and the bitwise ALU ops, and/or/xor/shl/shr/asr
 (immediates with rot, inv), ima32 (hi, src2 negate), predicates, br to an
 offset, and USSE2's float classes (fmul, fadd, fsub, fmax, fmin, ffrc, fma,
-frcp; testmask's dword true value 1.0 at h12_15=8, hardware).
+frcp; testmask's dword true value 1.0 at h12_15=8, hardware).  ima32's
+src1 is its low 16 bits zero-extended and a testmask with an integer or
+bitwise ALU writes nothing (hardware).
 Not covered: F16/C10 operands, repeats of anything but the float classes'
 inc/moe, efo, fdual, smp, ld/st, phases.
 """
@@ -204,27 +206,26 @@ class Sim:
             y = self.rd(a[2])
             e = self.rd(a[3])
             sgn = "sgn" in parts
-            # ASSUMED: immediates are 7-bit, signed with sgn (ISA.md, oracle)
-            yv = y[0]
-            if y[4] and sgn and yv & 0x40:
-                yv -= 0x80
+            # hardware: src0 and src2 are full 32-bit values; src1 is only its
+            # low 16 bits, zero-extended (.sgn does not sign-extend it)
+            yv = y[0] & 0xffff
             ev = e[0]
             if e[4] and sgn and ev & 0x40:
                 ev -= 0x80
-            xv = s32(x) if sgn else x
-            yv = s32(yv) if sgn and not y[4] else yv
+            xv = x
             ev = -ev if e[1] else ev
-            full = xv * yv + (s32(ev) if sgn else ev)
+            full = xv * yv + ev
             self.wr(a[0], full)
             hi = fl.get("hi")
             if hi:
                 self.r[("i", int(hi[1]))] = (full >> 32) & M32
         elif base in ("test", "testmask"):
             alu, cond = parts[1], parts[2]
-            if base == "test":
-                pd, x, y = a[0], a[1], a[2]
-            else:
-                pd, x, y = a[0], a[1], a[2]
+            pd, x, y = a[0], a[1], a[2]
+            # hardware: a testmask with an integer or bitwise ALU writes
+            # nothing; only the float group writes its 1.0 / 0.0
+            if base == "testmask" and alu not in ("fsub", "fadd"):
+                return
             r = self.alu(alu, x, y)
             t = self.cond(cond, r)
             if base == "test":

@@ -6683,7 +6683,7 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 /* the per-unit texture flags a specialisation's key holds (srgb, not_bgra) */
 #define SGX_SPEC_FLAG_WORDS  2u
 /* the per-unit view swizzles a specialisation's key holds */
-#define SGX_SPEC_SWZ_WORDS   SGX_SPEC_TEX_UNITS
+#define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 
 /* a specialisation's key: the constant buffer dwords the program read, then, for each texture unit
  * its dependent reads took, whether the unit had words and the four of them, then the blend
@@ -6843,7 +6843,7 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
    unsigned unit;
 
    *srgb = *not_bgra = 0;
-   memset(swz, 0, SGX_SPEC_TEX_UNITS * sizeof(*swz));
+   memset(swz, 0, PIPE_MAX_SAMPLERS * sizeof(*swz));
    if (!nir || nir->info.stage != MESA_SHADER_FRAGMENT)
       return;
    BITSET_FOREACH_SET (unit, nir->info.textures_used, PIPE_MAX_SAMPLERS) {
@@ -6860,8 +6860,7 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
          s |= 1u << unit;
       if (!sgx544_tex_raw_is_colour(v->format))
          nb |= 1u << unit;
-      if (unit < SGX_SPEC_TEX_UNITS)
-         sgx544_tex_view_swizzle(v->format, view_swz, &swz[unit]);
+      sgx544_tex_view_swizzle(v->format, view_swz, &swz[unit]);
    }
    *srgb = s;
    *not_bgra = nb;

@@ -31,7 +31,12 @@ instance cannot tell from `a` memory, so both are one dword map here.
 DISASM [RUNS]` runs two programs (a spilled one and the same shader unspilled)
 on the same random inputs and fails if their outputs differ.
 Not covered: F16/C10 operands, repeats of anything but the float classes'
-inc/moe and ld/st, efo, fdual, smp, phases.
+inc/moe and ld/st, efo, fdual, smp, phases. Nor the pixel task's register
+window and its pixel control word: a program that runs here can still hang
+the 3D with the wrong word (fragment.74 ran clean here and hung on the tablet
+at a window of 28 without b24; frag74-hang.md on a31-frag74, sgx544-a31.md
+"A window of 28 needs b24" and "b25 past 28"). The observed hang rules are
+checked in sgx_frame544_test.c (pctl_known_hang()).
 """
 import math
 import re

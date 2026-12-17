@@ -494,3 +494,75 @@ Events and registers: `SGX544_TA_DPM_STATE_PAGE` (0x062c),
 3. A PB resize without a core reset (for §8.3 growth).
 4. The `0x069c` values and the grant/stage-1 sequence of the OOM path
    (`docs/UKERNEL.md:945-960`).
+
+## 10. Tablet results for the §8.1/§8.2 fix (2026-12-17)
+
+Module `powervr_sgx-glmark.ko` (commit 7a5d72a6, md5 2f4864f8), with the
+parameters `sgx544_ta_areas_begin`, `sgx544_ta_store_area_early` and
+`sgx544_ta_store_wait_cores` (default 1) and `sgx544_ta_area_log` (default 0).
+
+- **glmark2 under Weston, all three on: no change.** `effect2d` scored 3 and
+  `pulsar` 2, with 2-3 GPU resets each. The log shows the same
+  `ta: store timed out on the master and every core (0x012c & 0x00080480,
+  read 0x00280180)`, then a TA-requestor BIF fault (`0x00090004`) on a
+  TA-data page (`0x2007a000`, `0x20103000`, `0x2006c000`). The cores' events
+  were now `0x24340300`/`0x04340300`: with their store bits cleared before
+  the store, **neither the master nor any core reports b7/b10/b19**. So
+  the store never completes, and the master is not just missing a bit the
+  cores have. The "store done on every core" line never appeared.
+- **sgx_quad544, one process** (64 draws, 129 draws, 4096 single, 8 frames):
+  clean. The 129-draw run drops the last quad (blue) with no reset.
+- **Two sgx_quad544 processes at once** (64 draws, 16 frames each, area log
+  on):
+
+  | run | areas_begin | store_area_early | store_wait_cores | result |
+  |---|---|---|---|---|
+  | r6 | 1 | 1 | 1 | one `cache invalidate timed out (0x0118 & 0x80)`, BIF fault requestor 0x0 at page 0, one job time-out |
+  | r7 | 0 | 0 | 0 | the same as r6 |
+  | r8 | 1 | 0 | 0 | clean |
+  | r9 | 0 | 0 | 1 | clean |
+
+  **r7 (all off): the stale area values are real, but they did not fault.**
+  The area log shows each job starting with the previous job's `0x0634`,
+  `0x0230` and `0x0234`: `job+0x100`/`+0x200` in bank 0 and core 0,
+  `+0x180`/`+0x300` in core 1. After a module load all three start at 0.
+  The two processes' jobs interleave, so those values are often the other
+  context's pages. Yet no TA-requestor (0x4) fault came. The one failure in
+  r6 and r7 alike is a cache-invalidate time-out with a requestor-0 fault at
+  page 0, which the fix does not change.
+
+**Conclusion: the stale-area hypothesis (§5) is not confirmed as the cause
+of the glmark2 resets.** The registers are stale as §5 says, but stale
+values did not reproduce the fault. The kernel change stays: it is
+harmless, its parameters default on, and it makes each scene independent
+of the last.
+
+### 10.1 The pixel control words glmark2 and Weston get (PC compile)
+
+The other lead is the 3D hang with a fragment program at window 28, one
+DOUTI and a secondary (`0x3803e000` on a31-cmb3, fixed by b22/b24). To test
+it, glmark2's shaders were compiled on the PC through the driver pipeline:
+`sgx_pcrepro` (a31-pcrepro) linked against a31-cmb3's compiler. The GLSL is
+rebuilt as glmark2 2023.01 generates it: `effect-2d-convolution.frag` with
+the default kernel `0,0,0;0,1,0;0,0,0`, `TextureStepX/Y` = 1/800, 1/600, and
+`precision mediump float`; `pulsar.vert` with `light-basic.frag`; Weston
+14.0.2's `fragment.glsl` for RGBX, RGBA and SOLID, identity colour
+pipeline. Each word comes from that branch's own `sgx544_pctl_iterated()`.
+The compiler differences between a31-cmb3 and a31-bigwin are only the
+window cap and spilling, which these small programs never reach.
+
+| program | temporaries | pa | DOUTIs | secondary | window | a31-cmb3 | a31-bigwin |
+|---|---|---|---|---|---|---|---|
+| effect2d fragment | 6 | 2 (one PDS sample) | 1 | no | 8 | `0x1001e000` | `0x1001e000` |
+| pulsar fragment | 4 | 4 (one vec4 varying) | 1 | no | 8 | `0x1001e000` | `0x1001e000` |
+| Weston RGBX/RGBA | 8 | 2 (one PDS sample) | 1 | no | 12 | `0x1801e000` | `0x1801e000` |
+| Weston SOLID | 8 | 0 | 0 | no | 12 | `0x1801e000` | `0x1801e000` |
+| background load | 4 | 2 | 1 | yes | 8 | `0x1003e000` | `0x1003e000` |
+| (for comparison) 22 temporaries + 6 pa, 1 DOUTI, secondary | | | | | 28 | `0x3803e000` | `0x3903e000` |
+
+effect2d's eight zero-weighted samples fold away, leaving one non-dependent
+sample. **Predicted: no draw in either scene, glmark2's or Weston's, uses a
+window of 28 or a secondary of its own, and the words are the same on both
+branches.** This is a prediction: the PC compile has no real texture
+formats or uniform values. `SGX_DEBUG=draw` on the tablet prints the real
+words (`draw N pixel window ... control word 0x...` on a31-bigwin).

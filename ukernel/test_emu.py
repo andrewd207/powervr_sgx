@@ -18,6 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
 sys.path.insert(0, os.path.join(ROOT, "tools", "ukernel"))
 from emu import USSE, Mem, Regs  # noqa: E402
+import sgxsim  # noqa: E402
 
 HOSTCTL = 0x32003100
 CTLBLK = 0x32003000
@@ -239,6 +240,59 @@ def test_vis_results(code, man):
     print("  render completion: visibility counters added to the results block over 32 bits  OK")
 
 
+def test_dcu_inval_race(code, man):
+    """the host's DCU invalidate against the event dispatcher's acknowledge
+    (docs/porting/glmark2-resets.md §12.2, §12.5; observed on the SGX544MP2):
+    the dispatcher clears the done bit in bank 0 at every event task, the
+    timer's included, so a done bit that lands between two host reads can be
+    gone from the master before the host sees it, while the cores keep theirs.
+    Runs the real event entry (a timer event) between the host's reads, with
+    this image's own done bit (b10 on the SGX545, b7 on the SGX544)."""
+    import importlib
+    sys.path.insert(0, HERE)
+    core = importlib.import_module("cores." + os.environ.get("SGX_CORE", "sgx545"))
+    done = core.DCU_INVALID
+    if not done:
+        print("  DCU invalidate race: this core has no DCU done bit  SKIP")
+        return
+    # what the cores read before an invalidate on the tablet: an earlier
+    # invalidate's done bit and one unrelated bit (0xa0 on the SGX544)
+    stale_other_flag = 0x20
+    stale = done | stale_other_flag
+    never_polls = 2 * sgxsim.HANDSHAKE_POLLS     # a done bit later than the wait
+
+    def setup(core_status2, delay_polls=1):
+        u, mem, regs = machine(code)
+        mem.wr(HOSTCTL, 1)                        # init done: events are dispatched
+        sgxsim.install_hw_model(regs)
+        m = sgxsim.install_dcu_inval_model(regs, done, delay_polls=delay_polls)
+        for c in range(len(m.cores)):
+            m.cores[c][sgxsim.CR_EVENT_STATUS2] = core_status2
+        return regs, m, lambda: run_event(u, man, regs, core.EVENT_TIMER)
+
+    # the old master-only wait, a timer task between every two reads: lost
+    regs, m, timer = setup(stale)
+    assert m.host_wait(timer, wait_cores=False) is None, "the master's done bit must be lost"
+    acks = [v for (op, a, v, pc) in regs.log if op == "str" and a == sgxsim.CR_EVENT_HOST_CLEAR2]
+    assert acks and all(v & done for v in acks), f"the dispatcher must ack the done bit: {acks}"
+    assert not regs.v.get(sgxsim.CR_EVENT_STATUS2, 0) & done and m.cores_have(), \
+        "bank 0 cleared, the cores' copies kept"
+    # with no event task between the reads the master-only wait sees it
+    regs, m, _ = setup(0)
+    assert m.host_wait(lambda: None, wait_cores=False) == "master"
+    # the fix: the cores' bits cleared first, then the master's or every core's
+    regs, m, timer = setup(stale)
+    assert m.host_wait(timer) == "cores", "the cores' done bits must stand in for the master's"
+    # the first clear is needed: without it the stale bits pass a wait whose
+    # invalidate has not finished, and with it that wait times out
+    regs, m, timer = setup(stale, never_polls)
+    assert m.host_wait(timer, clear_cores_first=False, polls=1) == "cores"
+    regs, m, timer = setup(stale, never_polls)
+    assert m.host_wait(timer, polls=1) is None
+    print("  DCU invalidate: the dispatcher's bank-0 ack loses the master's done bit;"
+          " the cores' bits, cleared first, stand in  OK")
+
+
 def main():
     code, man = load()
     print("microkernel offline tests:")
@@ -250,6 +304,7 @@ def main():
     test_render_counter_32bit(code, man)
     test_xfer_counter_32bit(code, man)
     test_vis_results(code, man)
+    test_dcu_inval_race(code, man)
     print("all OK")
     print("(the registers a whole frame programs: ukernel/run_ours.py TRACE)")
 

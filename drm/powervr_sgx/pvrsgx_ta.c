@@ -843,6 +843,84 @@ static void ta_dpm_log(struct pvrsgx_device *sdev, const char *when)
 }
 
 /*
+ * The last render scenes' TA-data objects, to name the owner of a fault page
+ * (docs/porting/glmark2-resets.md, §11): which scene's state page, tail
+ * pointers or areas the TA touched, and in which VM. run_job runs one job at a
+ * time (the scheduler's credit limit is 1), so the ring needs no lock.
+ * sgx544_ta_fault_owner (default 1) logs the owner on a TA wait's time-out.
+ */
+#define SGX544_TA_SCENE_RING_LEN	16
+struct sgx544_ta_scene_rec {
+	u64 seq;		/* the scene's number since the module loaded, from 1 */
+	u32 pd;			/* its VM's directory */
+	u32 screen;		/* its 0x0248, the tiles */
+	u32 state, tail, tail_bytes, areas;
+};
+static struct sgx544_ta_scene_rec sgx544_ta_scene_ring[SGX544_TA_SCENE_RING_LEN];
+static u64 sgx544_ta_scene_seq;
+
+static unsigned int pvrsgx_sgx544_ta_fault_owner = 1;
+module_param_named(sgx544_ta_fault_owner, pvrsgx_sgx544_ta_fault_owner, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_fault_owner, "SGX544: on a TA wait's time-out, name the recent render scene whose state page, tail pointers or areas hold the BIF fault page (default 1; logging only)");
+
+static const struct sgx544_ta_scene_rec *sgx544_ta_scene_rec_get(u64 seq)
+{
+	const struct sgx544_ta_scene_rec *r =
+		&sgx544_ta_scene_ring[seq % SGX544_TA_SCENE_RING_LEN];
+
+	return seq && r->seq == seq ? r : NULL;
+}
+
+/* @addr's offset in the object at @base of @bytes, or -1 when it is not in it. */
+static s64 scene_rec_off(u32 addr, u32 base, u32 bytes)
+{
+	return base && addr >= base && addr - base < bytes ? (s64)(addr - base) : -1;
+}
+
+static void ta_fault_owner_log(struct pvrsgx_device *sdev)
+{
+	u32 stat = sgx_rd(sdev, SGX_CR_BIF_INT_STAT);
+	u32 addr = sgx_rd(sdev, SGX_CR_BIF_FAULT) & sdev->cr->bif_fault_addr;
+	const struct sgx544_ta_scene_rec *cur = sgx544_ta_scene_rec_get(sgx544_ta_scene_seq);
+	u64 now = sgx544_ta_scene_seq;
+	bool found = false;
+
+	if (!READ_ONCE(pvrsgx_sgx544_ta_fault_owner) || !(stat & sdev->cr->bif_int_stat_fault_req))
+		return;
+	for (u64 seq = now; seq && seq + SGX544_TA_SCENE_RING_LEN > now; seq--) {
+		const struct sgx544_ta_scene_rec *r = sgx544_ta_scene_rec_get(seq);
+		const char *what = NULL;
+		s64 off;
+
+		if (!r)
+			break;
+		off = scene_rec_off(addr, r->state, SGX544_TA_STATE_BYTES);
+		if (off >= 0) {
+			what = "state page";
+		} else {
+			off = scene_rec_off(addr, r->tail, r->tail_bytes);
+			if (off >= 0) {
+				what = "tail pointers";
+			} else {
+				off = scene_rec_off(addr, r->areas, SGX544_TA_SCENE_BYTES);
+				if (off >= 0)
+					what = "areas";
+			}
+		}
+		if (!what)
+			continue;
+		found = true;
+		drm_err(&sdev->base,
+			"ta: fault page 0x%08x is scene %llu's %s + 0x%llx (%llu scenes back; its pd 0x%08x, screen 0x%08x; this scene's pd 0x%08x, screen 0x%08x)\n",
+			addr, r->seq, what, off, now - seq, r->pd, r->screen,
+			cur ? cur->pd : 0, cur ? cur->screen : 0);
+	}
+	if (!found)
+		drm_err(&sdev->base, "ta: fault page 0x%08x is in none of the last %u scenes' TA objects\n",
+			addr, SGX544_TA_SCENE_RING_LEN);
+}
+
+/*
  * What the TA and the DPM say about a pass that stopped, on a wait that never
  * arrived: the second event register, the core's clock gates (which units are
  * still clocked), the BIF's outstanding-memory-read count, and the DPM's live
@@ -867,6 +945,7 @@ static void ta_status_log(struct pvrsgx_device *sdev, u32 pd)
 			c, sgx_rd_core(sdev, c, SGX_CR_EVENT_STATUS), sgx_rd_core(sdev, c, SGX_CR_EVENT_STATUS2),
 			sgx_rd_core(sdev, c, sdev->cr->clkgatestatus));
 	pvrsgx_bif_fault_log(sdev, pd);
+	ta_fault_owner_log(sdev);
 }
 
 /*
@@ -1316,13 +1395,15 @@ static void scene_area_wr(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta, 
 		ta_wr_core(sdev, c, reg, scene_area(ta, off, bytes, c));
 }
 
-static void scene_area_log(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta)
+static void scene_area_log(struct pvrsgx_device *sdev, struct pvrsgx_job *job, struct pvrsgx_ta_ctx *ta)
 {
 	if (!READ_ONCE(pvrsgx_sgx544_ta_area_log))
 		return;
 	drm_info(&sdev->base,
-		 "ta: areas: job 0x%08x (state 0x%08x tail 0x%08x); before: bank 0 0x0634 0x%08x 0x0230 0x%08x 0x0234 0x%08x\n",
-		 kobj_va(ta->areas), kobj_va(ta->state), kobj_va(ta->tail),
+		 "ta: areas: scene %llu pd 0x%08x screen 0x%08x: job 0x%08x (state 0x%08x tail 0x%08x + 0x%x); before: bank 0 0x0634 0x%08x 0x0230 0x%08x 0x0234 0x%08x\n",
+		 sgx544_ta_scene_seq, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu),
+		 pvrsgx_ta_screen(&job->transfer.xfer.sgx544_ta),
+		 kobj_va(ta->areas), kobj_va(ta->state), kobj_va(ta->tail), (u32)ta->tail->node.size,
 		 sgx_rd(sdev, SGX544_TA_DPM_STATE_STORE), sgx_rd(sdev, SGX544_TA_CTL_STORE),
 		 sgx_rd(sdev, SGX544_TA_CTL_LOAD));
 	for (u32 c = 0; c < scene_area_cores(sdev); c++)
@@ -1370,9 +1451,18 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	struct pvrsgx_device *sdev = job->ctx->sdev;
 	struct pvrsgx_ta_ctx *ta = job->transfer.ta;
 	u32 pd = pvrsgx_mmu_pd_addr(job->ctx->vm->mmu);
+	struct sgx544_ta_scene_rec *rec;
 	int err;
 
 	ta->sent = true;
+	/* this scene in the ring ta_fault_owner_log() searches */
+	rec = &sgx544_ta_scene_ring[++sgx544_ta_scene_seq % SGX544_TA_SCENE_RING_LEN];
+	*rec = (struct sgx544_ta_scene_rec){
+		.seq = sgx544_ta_scene_seq, .pd = pd,
+		.screen = pvrsgx_ta_screen(&job->transfer.xfer.sgx544_ta),
+		.state = kobj_va(ta->state), .tail = kobj_va(ta->tail),
+		.tail_bytes = (u32)ta->tail->node.size, .areas = kobj_va(ta->areas),
+	};
 	/* the list's memory as its registers below say it is (round 39) */
 	pvrsgx_pb_freelist_reset(ta->pb);
 	/* The free list in the hardware's form (sgx544-a31.md, "Tenth round"). */
@@ -1407,7 +1497,7 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	ta_wr(sdev, SGX544_TA_DPM_SLOT, SGX544_TA_DPM_SLOT_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
 	/* The scene's own store and load areas before anything uses them (see above). */
-	scene_area_log(sdev, ta);
+	scene_area_log(sdev, job, ta);
 	if (READ_ONCE(pvrsgx_sgx544_ta_areas_begin)) {
 		scene_area_wr(sdev, ta, SGX544_TA_DPM_STATE_STORE, SGX544_TA_SCENE_DPM_OFF,
 			      SGX544_TA_SCENE_DPM_BYTES);
@@ -1639,6 +1729,29 @@ static int scene_kick_wait(struct pvrsgx_device *sdev, u32 pd)
 	return SGX544_TA_ERR_TIMEOUT;
 }
 
+/*
+ * The store wait's TPC flush (b10) never came in the glmark2 resets, and the
+ * fault page was in the TA-data heap (docs/porting/glmark2-resets.md, §11).
+ * The driver stores a scene's TA state only between its kicks, never after
+ * the closing kick, while the working driver stores the TA's current scene
+ * (0x024c = 4, the OTPM and TPC flushes) under that scene's own BIF context
+ * before a kick of another scene (docs/UKERNEL.md, "At every kick"). So the
+ * TPC may still hold the last scene's tail-pointer lines, with that scene's
+ * addresses, at the next scene's first store.
+ * sgx544_ta_close_flush (default 0, an experiment): scene_store() after the
+ *   closing kick as well, in the scene's own VM.
+ * sgx544_ta_store_log (default 0): each store's registers and events before
+ *   it starts, and what its wait read and how long it took.
+ */
+static unsigned int pvrsgx_sgx544_ta_close_flush;
+module_param_named(sgx544_ta_close_flush, pvrsgx_sgx544_ta_close_flush, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_close_flush, "SGX544 render scene (experiment): a store, with its TPC and OTPM flushes, after the closing kick too (default 0)");
+static unsigned int pvrsgx_sgx544_ta_store_log;
+module_param_named(sgx544_ta_store_log, pvrsgx_sgx544_ta_store_log, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_store_log, "Bring-up (SGX544): log each render scene store's tail, control area and events, and its wait (default 0: off)");
+
+static int scene_store(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k);
+
 /* Kick @k: 0x0218 (and the stream, past the first), the kick, the wait for the TA. */
 static int scene_kick(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
 {
@@ -1668,6 +1781,13 @@ static int scene_kick(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
 			 sgx_rd_core(sdev, 0, SGX_CR_EVENT_STATUS), sgx_rd_core(sdev, 1, SGX_CR_EVENT_STATUS),
 			 sgx_rd(sdev, SGX_CR_BIF_INT_STAT), sgx_rd(sdev, SGX_CR_BIF_FAULT));
 	scene_cores_clear(sdev);
+	/*
+	 * sgx544_ta_close_flush: a store after the closing kick too, so the TA's
+	 * tail pointer and OTPM caches are written back while this scene's VM is
+	 * the BIF's, not at the next scene's first store in another VM.
+	 */
+	if (!err && k == s->nkicks - 1 && READ_ONCE(pvrsgx_sgx544_ta_close_flush))
+		err = scene_store(priv, s, k);
 	return err;
 }
 
@@ -1680,8 +1800,20 @@ static int scene_store(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k
 	u32 pd = pvrsgx_mmu_pd_addr(job->ctx->vm->mmu);
 	u32 tail = sgx_rd(sdev, SGX544_TA_TILE_TAIL);
 	bool wait_cores = READ_ONCE(pvrsgx_sgx544_ta_store_wait_cores) && scene_per_core(s);
+	bool log = READ_ONCE(pvrsgx_sgx544_ta_store_log);
+	ktime_t t0 = 0;
 	int err;
 
+	if (log) {
+		drm_info(&sdev->base,
+			 "ta: store: scene %llu kick %u: 0x0220 bank 0 0x%08x cores 0x%08x 0x%08x, 0x0230 cores 0x%08x 0x%08x, events master 0x%08x cores 0x%08x 0x%08x\n",
+			 sgx544_ta_scene_seq, k, tail,
+			 sgx_rd_core(sdev, 0, SGX544_TA_TILE_TAIL), sgx_rd_core(sdev, 1, SGX544_TA_TILE_TAIL),
+			 sgx_rd_core(sdev, 0, SGX544_TA_CTL_STORE), sgx_rd_core(sdev, 1, SGX544_TA_CTL_STORE),
+			 sgx_rd(sdev, SGX_CR_EVENT_STATUS), sgx_rd_core(sdev, 0, SGX_CR_EVENT_STATUS),
+			 sgx_rd_core(sdev, 1, SGX_CR_EVENT_STATUS));
+		t0 = ktime_get();
+	}
 	/* (sgx544_ta_store_wait_cores: no bit left from an earlier store ends the wait) */
 	if (wait_cores) {
 		sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR, SGX544_TA_EVENT_STATUS_STORE_DONE_VAL);
@@ -1738,6 +1870,12 @@ static int scene_store(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k
 	else
 		err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_STORE_DONE_VAL,
 			      SGX544_TA_WAIT_STORE, pd);
+	if (log)
+		drm_info(&sdev->base,
+			 "ta: store: scene %llu kick %u: %s after %lld us, events master 0x%08x cores 0x%08x 0x%08x\n",
+			 sgx544_ta_scene_seq, k, err ? "timed out" : "done",
+			 ktime_us_delta(ktime_get(), t0), sgx_rd(sdev, SGX_CR_EVENT_STATUS),
+			 sgx_rd_core(sdev, 0, SGX_CR_EVENT_STATUS), sgx_rd_core(sdev, 1, SGX_CR_EVENT_STATUS));
 	if (err)
 		return err;
 	scene_master_cmd(sdev, ta, SGX544_MASTER_CMD_STORE_VAL);

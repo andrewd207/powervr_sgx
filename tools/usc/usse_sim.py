@@ -26,7 +26,9 @@ the program with a load pending fails the run (SimError). ASSUMED: an
 immediate offset counts dwords from the base (the SGX544 stores `st.a.d
 base, #0` at base + 0, sgx544-a31.md); `l` memory is per instance, which one
 instance cannot tell from `a` memory, so both are one dword map here.
-`--self-test` runs the memory model's own checks.
+`--self-test` runs the memory model's own checks; `--compare A.code B.code
+DISASM [RUNS]` runs two programs (a spilled one and the same shader unspilled)
+on the same random inputs and fails if their outputs differ.
 Not covered: F16/C10 operands, repeats of anything but the float classes'
 inc/moe and ld/st, efo, fdual, smp, phases.
 """
@@ -39,6 +41,9 @@ import sys
 M32 = 0xffffffff
 DRCS = 2  # data return channels, each with its own wdf
 DWORD_BYTES = 4
+RANDOM_INPUT_REGS = 128  # pa and sa registers given random floats by --compare
+RANDOM_INPUT_RANGE = 4.0
+COMPARE_OUTPUTS = 16  # o registers --compare checks
 
 
 class SimError(Exception):
@@ -509,11 +514,39 @@ def self_test():
     return bad
 
 
+def compare(code_a, code_b, disasm_tool, runs, seed, outs):
+    """run two programs (one spilled, one not) on the same random inputs; the
+    outputs must agree and neither may fail the memory model"""
+    import random
+    rnd = random.Random(seed)
+    la, lb = disasm(code_a, disasm_tool), disasm(code_b, disasm_tool)
+    for n in range(runs):
+        regs = {}
+        for bank in ("pa", "sa"):
+            for k in range(RANDOM_INPUT_REGS):
+                regs[(bank, k)] = b(rnd.uniform(-RANDOM_INPUT_RANGE, RANDOM_INPUT_RANGE))
+        res = []
+        for lines in (la, lb):
+            s = Sim(regs)
+            s.run(lines)
+            res.append([s.r[("o", k)] for k in outs])
+        if res[0] != res[1]:
+            print(f"run {n}: outputs differ: {[hex(v) for v in res[0]]} {[hex(v) for v in res[1]]}")
+            return 1
+    print(f"{runs} runs agree")
+    return 0
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()
     if sys.argv[1:] == ["--self-test"]:
         sys.exit(1 if self_test() else 0)
+    if sys.argv[1:2] == ["--compare"]:
+        # --compare A.code B.code DISASM [RUNS]
+        a = sys.argv[2:]
+        sys.exit(compare(a[0], a[1], a[2], int(a[3]) if len(a) > 3 else 20, 1,
+                         range(COMPARE_OUTPUTS)))
     ap.add_argument("code")
     ap.add_argument("regs", nargs="*", help="reg=value (pa0=1, sa9=0x10, pa1=f:2.5)")
     ap.add_argument("--disasm", default="sgx-disasm")

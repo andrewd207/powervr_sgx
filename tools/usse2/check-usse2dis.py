@@ -5,7 +5,7 @@
 # folded: A's fsub is B's fadd with negb, A's ffrc is B's ffract, A's move is
 # B's vmov, A's c03 is B's fop03, and a raw no-match / .word is unknown on both sides.
 #
-#   check-dis-qwen.py [--a PATH] [--b PATH] [--defs PATH]
+#   check-usse2dis.py [--a PATH] [--b PATH] [--defs PATH]
 
 import argparse
 import os
@@ -17,8 +17,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 GOLDEN_USSE2 = os.path.join(ROOT, "mesa/src/sgx/isa/tests/sgx2/usse2.txt")
 GOLDEN_FIXED = os.path.join(ROOT, "mesa/src/sgx/compiler/tests/sgx_fixed_golden.h")
 DEFAULT_A = os.path.join(ROOT, "build/m544-dis/native/src/sgx/isa/sgx2-disasm")
-DEFAULT_B = os.path.join(ROOT, "tools/usse2/dis-qwen/usse2dis/target/release/usse2dis")
-DEFAULT_DEFS = os.path.join(ROOT, "tools/usse2/dis-qwen/usse2.def")
+DEFAULT_B = os.path.join(ROOT, "tools/usse2/usse2dis/usse2dis/target/release/usse2dis")
+DEFAULT_DEFS = os.path.join(ROOT, "tools/usse2/usse2dis/usse2.def")
 
 HEX_WORD = re.compile(r"0x([0-9a-fA-F]{8})")
 

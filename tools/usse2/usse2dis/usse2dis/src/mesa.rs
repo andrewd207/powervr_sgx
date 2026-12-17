@@ -906,7 +906,7 @@ impl MesaIsa {
     /// This is the fallback for when no C disassembler is given, and it also
     /// names forms for grouping. It expands the active display template and
     /// substitutes the leading placeholders, then takes the first token the
-    /// way `check-dis-qwen.py` does.
+    /// way `check-usse2dis.py` does.
     pub fn c_mnemonic_from_xml(&self, form: &MesaForm, word: &Word) -> String {
         let state = self.display_state(form, word);
         let display = state
@@ -1037,7 +1037,7 @@ pub fn mnemonic_from_text(text: &str) -> String {
 
 /// Fold the known spelling differences between the C and Rust tables.
 ///
-/// The same folds `check-dis-qwen.py` applies: fsub is fadd with negb, ffrc
+/// The same folds `check-usse2dis.py` applies: fsub is fadd with negb, ffrc
 /// is ffract, move is vmov, and c03 is the dot class's other width codes.
 pub fn fold_mnemonic(name: &str) -> String {
     match name {

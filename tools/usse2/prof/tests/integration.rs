@@ -98,7 +98,7 @@ fn toolchain_ready(root: &Path) -> Option<Dis> {
         eprintln!("integration: skip, no powervr_sgx checkout found");
         return None;
     };
-    let base = sgx.join("tools/usse2/dis-qwen");
+    let base = sgx.join("tools/usse2/usse2dis");
     let bin = base.join("usse2dis/target/debug/usse2dis");
     let defs = base.join("usse2.def");
     if !bin.is_file() || !defs.is_file() {

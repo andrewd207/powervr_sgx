@@ -2616,7 +2616,7 @@ SGX545's and nothing more.
 Manifests and outputs (`usse2/lab/lowp/`): `lowp.glsl` and `pairs.glsl` the
 shaders, `out/` and `outp/` their words, `m_op.mf`/`m_w.mf`/`m_src.mf`/`m_fp.mf`/
 `m_sm.mf` the fieldmap manifests and `f_op.txt`/`f_w.txt`/`f_src.txt`/`f_fp.txt`/
-`f_sm.txt` their runs. The forms are in `tools/usse2/dis-qwen/usse2.def`
+`f_sm.txt` their runs. The forms are in `tools/usse2/usse2dis/usse2.def`
 (sop2, the four sop3 forms, sopwm with its operands, dot3/dot4, fpma) with the
 eleven test words in `tests/known.txt`.
 
@@ -3415,7 +3415,7 @@ SGX545 hardware the same kind of read on an RGBA8888 texel returned one register
 BGRA order, so a texel back from o0 would confirm the in-place write, the pair
 numbering and the state operand together.
 
-The disassembler carries one `smp` form in `tools/usse2/dis-qwen/usse2.def` (the
+The disassembler carries one `smp` form in `tools/usse2/usse2dis/usse2.def` (the
 confirmed lod field, the probable fields above, the mask raw) with the fifteen real
 words in `tests/known.txt` as indices 100-10e. Manifests (`usse2/lab/smp/`):
 `man_lod4.mf` (the confirmed run), `man_lod.mf`, `man_dim.mf`, `man_prec.mf`,

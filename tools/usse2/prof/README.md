@@ -7,7 +7,7 @@ and works out which words belong to which line by changing one line and
 watching the words change.
 
 Everything here runs on the PC. The compilers run under `qemu-arm`; the
-decoding is done by the `usse2dis` disassembler under `dis-qwen/`, called as
+decoding is done by the `usse2dis` disassembler under `usse2dis/`, called as
 an external program, so this crate holds no decoder of its own.
 
 ## Running it
@@ -33,7 +33,7 @@ usse2prof [--compiler 1.9|1.17|1.14] [--stage frag|vert] [--words]
   default. `1.17` and `1.14` are TI's newer glibc builds; see the note below.
 - `--words` -- print each line's words and their disassembly under the line.
 - `--defs FILE` -- the instruction forms for the disassembler (default:
-  `dis-qwen/usse2.def`).
+  `usse2dis/usse2.def`).
 - `--dis FILE` -- the `usse2dis` binary (default: its debug build).
 - `--cost FILE` -- the cost model (default: `usse2.cost` beside this crate).
 - `--root DIR` -- the repository's work directory.

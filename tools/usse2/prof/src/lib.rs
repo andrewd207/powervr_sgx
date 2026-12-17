@@ -10,7 +10,7 @@
 //! it, plus per-program counts and a totals check.
 //!
 //! Everything here is on the PC: the compilers run under qemu-arm and the
-//! disassembler is the `usse2dis` binary under `dis-qwen/`.
+//! disassembler is the `usse2dis` binary under `usse2dis/`.
 
 pub mod attrib;
 pub mod compile;
@@ -140,8 +140,8 @@ pub fn print_usage() {
     println!("  --compiler V   the compiler to use: 1.9 (default), 1.17 or 1.14");
     println!("  --stage S      the shader's stage: frag (default) or vert");
     println!("  --words        the words and their disassembly under each line");
-    println!("  --defs FILE    the instruction forms (default: dis-qwen/usse2.def)");
-    println!("  --dis FILE     the usse2dis binary (default: dis-qwen's debug build)");
+    println!("  --defs FILE    the instruction forms (default: usse2dis/usse2.def)");
+    println!("  --dis FILE     the usse2dis binary (default: usse2dis's debug build)");
     println!("  --cost FILE    the cost model (default: usse2.cost beside the tool)");
     println!("  --root DIR     the repository's work directory (default: found from the tool)");
     println!("  --lab DIR      where this run's files go (default: firmware/work/usse2/lab/prof/run)");
@@ -201,17 +201,17 @@ pub fn sgx_dir(root: &Path) -> PathBuf {
     root.join("src/powervr_sgx")
 }
 
-/// The disassembler: the one named, else the debug build under dis-qwen.
+/// The disassembler: the one named, else the debug build under usse2dis.
 pub fn find_dis(args: &Args, root: &Path) -> Result<Dis, String> {
     let sgx = sgx_dir(root);
-    let base = sgx.join("tools/usse2/dis-qwen");
+    let base = sgx.join("tools/usse2/usse2dis");
     let bin = match &args.dis {
         Some(path) => path.clone(),
         None => base.join("usse2dis/target/debug/usse2dis"),
     };
     if !bin.is_file() {
         return Err(format!(
-            "the disassembler is not built ({}); build dis-qwen or name one with --dis",
+            "the disassembler is not built ({}); build usse2dis or name one with --dis",
             bin.display()
         ));
     }

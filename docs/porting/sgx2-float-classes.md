@@ -8,7 +8,7 @@ describe decodes as `unknown <lo>, <hi>`.
 The source is [usse2-isa.md](cores/usse2-isa.md), and only that page.
 - Test words are the words the page quotes, as in `tests/sgx2/usse2.txt`
   today.
-- The decoding tool's corpus (`tools/usse2/dis-qwen/tests/known.txt`) and
+- The decoding tool's corpus (`tools/usse2/usse2dis/tests/known.txt`) and
   the lab outputs are research material. They are not inputs here.
 - If a form needs a word the page doesn't quote, the page gets it first.
 

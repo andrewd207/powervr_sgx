@@ -67,6 +67,8 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
     "SGX545: frame rings of ~20 MB a slot a context from the start, as before #358, not chunks that start small and grow"},
    {"nativeints", SGX_DEBUG_NATIVE_INTS,
     "GLSL 1.10/1.20 and GLSL ES 1.00 programs get the native integers too, not floats (#336)"},
+   {"nicheck", SGX_DEBUG_NI_CHECK,
+    "compile every SGX544 shader both with and without the native integers (the second on the CPU alone) and print one sgx: nicheck line saying whether their machine words are the same, differ, or one was refused"},
    {"nomrt", SGX_DEBUG_NO_MRT,
     "one colour buffer, as before MRT (a draw a pass a buffer, H1: a second PBE emit hangs the GPU)"},
    {"noubo", SGX_DEBUG_NO_UBO,

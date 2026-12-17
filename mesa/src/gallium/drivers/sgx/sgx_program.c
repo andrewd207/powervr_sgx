@@ -20,12 +20,16 @@
  * gl_Position = attribute 0, gl_FragColor = one vec4 uniform or constant.
  */
 
+#include <inttypes.h>
+
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_xfb_info.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_builtin_builder.h"
 #include "compiler/nir/nir_format_convert.h"
+#include "compiler/nir/nir_serialize.h"
 #include "nir/tgsi_to_nir.h"
+#include "util/blob.h"
 #include "util/format/u_format.h"
 #include "util/os_time.h"
 #include "util/u_math.h"
@@ -5576,15 +5580,83 @@ float_ints(const nir_shader *nir, const struct sgx_pipe_shader *so)
    return true;
 }
 
+/* SGX_DEBUG=nicheck: which native-integer mode one compile uses */
+enum sgx_ints_mode {
+   SGX_INTS_SCREEN = -1, /* the screen's, as the driver runs it */
+   SGX_INTS_OFF = 0,
+   SGX_INTS_ON = 1,
+};
+
+/* SGX_DEBUG=nicheck: what one compile produced, to compare the two modes */
+struct sgx_ints_result {
+   bool ok; /* sgx_compile succeeded and the program is usable */
+   unsigned n_code, n_code1;
+   uint64_t words_hash;
+};
+
+/* FNV-1a over a shader's serialized NIR and over its machine words */
+#define SGX_NICHECK_HASH_OFFSET 0xcbf29ce484222325ull
+#define SGX_NICHECK_HASH_PRIME 0x100000001b3ull
+#define SGX_NICHECK_HASH_BITS_PER_BYTE 8
+#define SGX_NICHECK_HASH_BYTE_MASK 0xffu
+
+static uint64_t
+nicheck_hash_bytes(uint64_t hash, const void *data, size_t size)
+{
+   const uint8_t *p = data;
+
+   for (size_t i = 0; i < size; i++) {
+      hash ^= p[i];
+      hash *= SGX_NICHECK_HASH_PRIME;
+   }
+   return hash;
+}
+
+static uint64_t
+nicheck_hash_words(uint64_t hash, const uint64_t *code, unsigned n)
+{
+   for (unsigned i = 0; i < n; i++) {
+      uint32_t lo = (uint32_t)code[i];
+      uint32_t hi = (uint32_t)(code[i] >> 32);
+
+      /* least-significant byte first, whatever the host's endianness */
+      for (unsigned b = 0; b < sizeof(lo); b++) {
+         hash ^= (lo >> (b * SGX_NICHECK_HASH_BITS_PER_BYTE)) &
+                 SGX_NICHECK_HASH_BYTE_MASK;
+         hash *= SGX_NICHECK_HASH_PRIME;
+      }
+      for (unsigned b = 0; b < sizeof(hi); b++) {
+         hash ^= (hi >> (b * SGX_NICHECK_HASH_BITS_PER_BYTE)) &
+                 SGX_NICHECK_HASH_BYTE_MASK;
+         hash *= SGX_NICHECK_HASH_PRIME;
+      }
+   }
+   return hash;
+}
+
+static uint64_t
+nicheck_nir_hash(const nir_shader *nir)
+{
+   struct blob blob;
+   uint64_t hash = SGX_NICHECK_HASH_OFFSET;
+
+   blob_init(&blob);
+   nir_serialize(&blob, nir, true);
+   hash = nicheck_hash_bytes(hash, blob.data, blob.size);
+   blob_finish(&blob);
+   return hash;
+}
+
 static bool
-compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
-                    nir_shader *orig, const struct sgx_varyings *fs_vary,
-                    unsigned srgb, uint32_t srgb_filter, const uint16_t *swz,
-                    uint32_t not_bgra, const uint8_t *vtx_fmt, bool points,
-                    uint32_t depth, const uint8_t *compare, uint32_t ref_clamp,
-                    uint32_t shadow_lin, uint32_t dep_mip,
-                    uint32_t es2_mag, bool cov, bool poly_offset,
-                    bool as_floats, bool upload)
+compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
+                         nir_shader *orig, const struct sgx_varyings *fs_vary,
+                         unsigned srgb, uint32_t srgb_filter, const uint16_t *swz,
+                         uint32_t not_bgra, const uint8_t *vtx_fmt, bool points,
+                         uint32_t depth, const uint8_t *compare, uint32_t ref_clamp,
+                         uint32_t shadow_lin, uint32_t dep_mip,
+                         uint32_t es2_mag, bool cov, bool poly_offset,
+                         bool as_floats, bool upload, int native_ints,
+                         struct sgx_ints_result *res)
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
    nir_shader *nir = nir_shader_clone(NULL, orig);
@@ -5593,11 +5665,18 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    struct sgx_shader out;
    struct prog_info info = {0};
    bool vertex = nir->info.stage == MESA_SHADER_VERTEX;
+   /* the other way round (SGX_DEBUG=nicheck): no diagnostics or dumps */
+   bool quiet = native_ints != SGX_INTS_SCREEN;
+   bool screen_ints = screen->base.shader_caps[nir->info.stage].integers != 0;
+   bool ints = native_ints == SGX_INTS_SCREEN ? screen_ints
+                                              : native_ints == SGX_INTS_ON;
    /* the units the LOD passes below still have to handle: a float plane's
     * filter works its LOD out here instead (see lower_plane_filter) */
    uint32_t lod_ctl = so->lod_ctl;
 
-   opts.verbose = (sgx_drv_debug & SGX_DEBUG_NIR) != 0;
+   if (res)
+      memset(res, 0, sizeof(*res));
+   opts.verbose = !quiet && (sgx_drv_debug & SGX_DEBUG_NIR) != 0;
    /* The point size (st gives every vertex program one) is an output only
     * for points: elsewhere it costs a dword a vertex in the parameter buffer
     * and rounds the vertex up to the next four (the DDK's triangles carry
@@ -5632,10 +5711,8 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    /* GLSL 1.30's integers, once the screen has them; a program whose
     * integers are floats' (float_ints) without them.  Its integer and
     * boolean uniforms still arrive as the screen's integer words */
-   opts.int_uniform_words = screen->base.shader_caps[nir->info.stage].integers;
-   opts.native_integers = so->native_integers =
-   opts.native_integers = so->native_integers =
-      opts.int_uniform_words && !as_floats;
+   opts.int_uniform_words = ints;
+   opts.native_integers = so->native_integers = ints && !as_floats;
    /* (usse2 is set early: the texture lowering of a USSE2 core divides a projective read's
     * coordinate, which makes it a dependent read) */
    opts.usse2 = screen->core->usse == SGX_USSE2;
@@ -5980,13 +6057,14 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                                  glsl_count_attribute_slots(var->type, true));
       }
       if (!setup_xfb(nir, &opts, so)) {
-         fprintf(stderr, "sgx: vertex shader: more transform feedback "
-                         "components than the capture holds\n");
+         if (!quiet)
+            fprintf(stderr, "sgx: vertex shader: more transform feedback "
+                            "components than the capture holds\n");
          ralloc_free(nir);
          return false;
       }
    }
-   if (sgx_drv_debug & SGX_DEBUG_NIR)
+   if (!quiet && (sgx_drv_debug & SGX_DEBUG_NIR))
       nir_print_shader(nir, stderr);
    /* a discarding fragment program in two phases, as the DDK runs its
     * alpha-tested ones: the test before the visibility feedback, the colour
@@ -6014,7 +6092,7 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          opts.rt_packed = 1;
          so->reads_tile = so->rt_blend.blend_enable && kind >= 2;
       }
-      if (sgx_drv_debug & SGX_DEBUG_NIR) {
+      if (!quiet && (sgx_drv_debug & SGX_DEBUG_NIR)) {
          fprintf(stderr, "sgx: after pack_int_outputs (kind %u):\n", kind);
          nir_print_shader(nir, stderr);
       }
@@ -6022,7 +6100,7 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    if (!vertex && so->rt_565) {
       if (pack_565_outputs(nir))
          opts.rt_packed = 1;
-      if (sgx_drv_debug & SGX_DEBUG_NIR) {
+      if (!quiet && (sgx_drv_debug & SGX_DEBUG_NIR)) {
          fprintf(stderr, "sgx: after pack_565_outputs:\n");
          nir_print_shader(nir, stderr);
       }
@@ -6032,7 +6110,7 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       so->reads_tile = lower_srgb_output(nir, so) && so->rt_srgb == 2;
       if (so->reads_tile)
          opts.rt_packed = 1;
-      if (sgx_drv_debug & SGX_DEBUG_NIR) {
+      if (!quiet && (sgx_drv_debug & SGX_DEBUG_NIR)) {
          fprintf(stderr, "sgx: after lower_srgb_output (%u):\n", so->rt_srgb);
          nir_print_shader(nir, stderr);
       }
@@ -6117,15 +6195,25 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          opts.blend = ctx->usse2_spec.blend;
    }
    if (sgx_compile(nir, &opts, &vary, &out)) {
-      fprintf(stderr, "sgx: %s shader did not compile:\n%s\n",
-              vertex ? "vertex" : "fragment", out.log ? out.log : "");
+      if (!quiet)
+         fprintf(stderr, "sgx: %s shader did not compile:\n%s\n",
+                 vertex ? "vertex" : "fragment", out.log ? out.log : "");
       sgx_shader_free(&out);
       ralloc_free(nir);
       return false;
    }
+   if (res) {
+      res->ok = true;
+      res->n_code = out.n_code;
+      res->n_code1 = out.n_code1;
+      res->words_hash =
+         nicheck_hash_words(nicheck_hash_words(SGX_NICHECK_HASH_OFFSET,
+                                               out.code, out.n_code),
+                            out.code1, out.n_code1);
+   }
    /* SGX_VARY_DUMP (a probe tool): the stage's varying layout and what the
     * program reads or writes of it */
-   if (opts.usse2 && getenv(SGX_VARY_DUMP_ENV)) {
+   if (!quiet && opts.usse2 && getenv(SGX_VARY_DUMP_ENV)) {
       fprintf(stderr, "sgx vary: %s, %u varyings, colour %d point_size %d\n",
               vertex ? "vertex" : "fragment", vary.n, vary.colour, vary.point_size);
       for (unsigned i = 0; i < vary.n; i++)
@@ -6144,7 +6232,7 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                  out.iters[k].set, out.iters[k].comps, out.iters[k].pa, out.iters[k].regs,
                  out.iters[k].f16, out.iters[k].flat);
    }
-   if (sgx_dump_code_dir()) {
+   if (!quiet && sgx_dump_code_dir()) {
       static unsigned seq;
       char path[512];
       FILE *fp;
@@ -6170,6 +6258,8 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       seq++;
    }
    if (!upload) {
+      if (res && opts.usse2 && usse2_unsupported(&out, vertex))
+         res->ok = false;
       sgx_shader_free(&out);
       ralloc_free(nir);
       return true;
@@ -6180,6 +6270,8 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    if (opts.usse2) {
       bool ok = usse2_finish(ctx, so, &out, vertex);
 
+      if (res)
+         res->ok = ok;
       sgx_shader_free(&out);
       ralloc_free(nir);
       return ok;
@@ -6599,6 +6691,69 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    sgx_shader_free(&out);
    ralloc_free(nir);
    return so->kind == SGX_SHADER_COMPILED;
+}
+
+/* SGX_DEBUG=nicheck: compile the shader as usual, then compile it the other
+ * way (native integers on vs off) on the CPU alone, in a scratch copy of the
+ * shader with no upload, and print one line per shader: whether the machine
+ * words are the same, differ, or one mode was refused. */
+static bool
+compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
+                    nir_shader *orig, const struct sgx_varyings *fs_vary,
+                    unsigned srgb, uint32_t srgb_filter, const uint16_t *swz,
+                    uint32_t not_bgra, const uint8_t *vtx_fmt, bool points,
+                    uint32_t depth, const uint8_t *compare, uint32_t ref_clamp,
+                    uint32_t shadow_lin, uint32_t dep_mip,
+                    uint32_t es2_mag, bool cov, bool poly_offset,
+                    bool as_floats, bool upload)
+{
+   struct sgx_ints_result active = {0};
+   bool ok = compile_shader_ints_mode(ctx, so, orig, fs_vary, srgb,
+                                      srgb_filter, swz, not_bgra, vtx_fmt,
+                                      points, depth, compare, ref_clamp,
+                                      shadow_lin, dep_mip, es2_mag, cov,
+                                      poly_offset, as_floats, upload,
+                                      SGX_INTS_SCREEN, &active);
+   struct sgx_screen *screen = sgx_screen(ctx->base.screen);
+
+   if (!(sgx_drv_debug & SGX_DEBUG_NI_CHECK) ||
+       screen->core->usse != SGX_USSE2)
+      return ok;
+
+   bool active_on = so->native_integers;
+   struct sgx_pipe_shader scratch = *so;
+   struct sgx_ints_result other = {0};
+
+   /* the second compile owns nothing the first one does: its varyings are
+    * its own to free, and its program and specialisation are unused */
+   memset(&scratch.prog, 0, sizeof(scratch.prog));
+   memset(&scratch.spec, 0, sizeof(scratch.spec));
+   scratch.vary = NULL;
+   compile_shader_ints_mode(ctx, &scratch, orig, fs_vary, srgb, srgb_filter,
+                            swz, not_bgra, vtx_fmt, points, depth, compare,
+                            ref_clamp, shadow_lin, dep_mip, es2_mag, cov,
+                            poly_offset, false, false,
+                            active_on ? SGX_INTS_OFF : SGX_INTS_ON, &other);
+   free(scratch.vary);
+
+   const char *verdict;
+   if (active.ok && other.ok)
+      verdict = active.n_code == other.n_code &&
+                   active.n_code1 == other.n_code1 &&
+                   active.words_hash == other.words_hash
+                   ? "same"
+                   : "differs";
+   else if (!active.ok && !other.ok)
+      verdict = "same"; /* neither mode makes a program */
+   else {
+      bool on_ok = active_on ? active.ok : other.ok;
+
+      verdict = on_ok ? "refused-off" : "refused-on";
+   }
+   fprintf(stderr, "sgx: nicheck %s %016" PRIx64 " %s\n",
+           orig->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment",
+           nicheck_nir_hash(orig), verdict);
+   return ok;
 }
 
 /* A program float_ints picks compiled with its integers as floats, and

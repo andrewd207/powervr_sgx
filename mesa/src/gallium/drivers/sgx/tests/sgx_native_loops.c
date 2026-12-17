@@ -22,7 +22,9 @@
 #include "sgx_core.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static struct sgx_screen screen;
 static struct sgx_core core;
@@ -139,6 +141,98 @@ make_constant_loop_shader(unsigned trips)
    return b.shader;
 }
 
+/* an int-free vertex shader: float position and colour only */
+static struct nir_shader *
+make_float_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, sgx_get_nir_options(false), "nicheck_float");
+   nir_variable *a_pos = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_vec4_type(), "a_position");
+   nir_variable *a_col = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_vec4_type(), "a_color");
+   nir_variable *pos = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   nir_variable *col = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec_type(3), "v_color");
+
+   a_pos->data.location = VERT_ATTRIB_GENERIC0;
+   a_pos->data.driver_location = 0;
+   a_col->data.location = VERT_ATTRIB_GENERIC1;
+   a_col->data.driver_location = 1;
+   pos->data.location = VARYING_SLOT_POS;
+   col->data.location = VARYING_SLOT_VAR0;
+   col->data.precision = GLSL_PRECISION_MEDIUM;
+
+   nir_store_var(&b, pos, nir_load_var(&b, a_pos), 0xf);
+   nir_def *c = nir_fadd_imm(&b, nir_load_var(&b, a_col), 1.0f);
+   nir_store_var(&b, col, nir_trim_vector(&b, c, 3), 0x7);
+   return b.shader;
+}
+
+/* compile through the driver with stderr captured, returning its text */
+static char *
+compile_capture(struct sgx_context *c, struct sgx_pipe_shader *shader,
+                struct nir_shader *nir, bool *ok)
+{
+   FILE *tmp = tmpfile();
+   char *text = NULL;
+   int saved;
+
+   if (!tmp)
+      return NULL;
+   saved = dup(STDERR_FILENO);
+   if (saved < 0) {
+      fclose(tmp);
+      return NULL;
+   }
+   fflush(stderr);
+   dup2(fileno(tmp), STDERR_FILENO);
+   *ok = sgx_program_compile_nir(c, shader, nir);
+   fflush(stderr);
+   dup2(saved, STDERR_FILENO);
+   close(saved);
+   if (fseek(tmp, 0, SEEK_END) == 0) {
+      long len = ftell(tmp);
+
+      if (len >= 0 && fseek(tmp, 0, SEEK_SET) == 0) {
+         text = calloc((size_t)len + 1, 1);
+
+         if (text && fread(text, 1, (size_t)len, tmp) != (size_t)len) {
+            free(text);
+            text = NULL;
+         }
+      }
+   }
+   fclose(tmp);
+   return text;
+}
+
+/* the verdict word of the first sgx: nicheck line in text, or NULL */
+static const char *
+nicheck_verdict(const char *text)
+{
+   static char verdict[32];
+   const char *p = text ? strstr(text, "sgx: nicheck ") : NULL;
+   const char *end, *start;
+   size_t len;
+
+   if (!p)
+      return NULL;
+   end = strchr(p, '\n');
+   if (!end)
+      end = p + strlen(p);
+   start = end;
+   while (start > p && start[-1] != ' ')
+      start--;
+   len = (size_t)(end - start);
+   if (len == 0 || len >= sizeof(verdict))
+      return NULL;
+   memcpy(verdict, start, len);
+   verdict[len] = 0;
+   return verdict;
+}
+
 int
 main(void)
 {
@@ -174,6 +268,48 @@ main(void)
       printf("  101-iteration constant vertex loop: compiled through the driver pipeline\n");
    }
    ralloc_free(nir);
+
+   /* SGX_DEBUG=nicheck: an int-free shader compiles the same either way, a
+    * loop's integers differ (native integer ops, or floats) */
+   sgx_drv_debug |= SGX_DEBUG_NI_CHECK;
+   {
+      static const struct {
+         const char *what;
+         bool loop;
+         const char *want;
+      } checks[] = {
+         {"int-free vertex shader", false, "same"},
+         {"integer loop vertex shader", true, "differs"},
+      };
+
+      for (unsigned i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+         bool ok = false;
+         const char *verdict;
+         char *log;
+
+         nir = checks[i].loop ? make_loop_shader(3) : make_float_shader();
+         log = compile_capture(&ctx, &so, nir, &ok);
+         verdict = nicheck_verdict(log);
+
+         if (!ok) {
+            fprintf(stderr, "FAIL: %s did not compile\n", checks[i].what);
+            fails++;
+         } else if (!verdict) {
+            fprintf(stderr, "FAIL: %s: no nicheck line (log: %s)\n",
+                    checks[i].what, log ? log : "");
+            fails++;
+         } else if (strcmp(verdict, checks[i].want)) {
+            fprintf(stderr, "FAIL: %s: nicheck %s, expected %s\n",
+                    checks[i].what, verdict, checks[i].want);
+            fails++;
+         } else {
+            printf("  %s: nicheck %s\n", checks[i].what, verdict);
+         }
+         free(log);
+         ralloc_free(nir);
+      }
+   }
+   sgx_drv_debug &= ~SGX_DEBUG_NI_CHECK;
    free(so.vary);
 
    if (fails)

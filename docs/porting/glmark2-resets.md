@@ -569,3 +569,114 @@ window of 28 or a secondary of its own, and the words are the same on both
 branches.** This is a prediction: the PC compile has no real texture
 formats or uniform values. `SGX_DEBUG=draw` on the tablet prints the real
 words (`draw N pixel window ... control word 0x...` on a31-bigwin).
+
+## 11. The stuck TPC flush: what the code shows, and a bisect (2026-12-17)
+
+The lead: in the glmark2 store, the master raises b7 and b19 but never b10
+(`TPC_FLUSH`), and a TA-requestor fault lands on a TA-data page (§10).
+
+### 11.1 What a TPC flush could be waiting on
+
+- **A pending 3D render: not from the driver's side.** The scheduler's
+  credit limit is 1 (`pvrsgx_job_init()`, `pvrsgx_job.c`). A job's fence
+  signals only when the microkernel reports it done, so the next job's
+  `run_job()`, and with it its TA pass, starts after the previous job's 3D
+  has been reported finished. Whether the 3D's last writes have drained by
+  then is the microkernel's business, and nothing here checks it.
+- **The SLC flush (`slc_flush_done`, default on).** `pvrsgx_slc_flush()`
+  writes `0x4d2c` b4 when jobs finish, before their fences signal. It has no
+  known done bit; the read-back only orders the write. The next job then
+  runs `pvrsgx_cache_invalidate()` (SLC flush+invalidate, PDS invalidates,
+  also with no wait) and `scene_first_clear()`'s SLC step (`0x4d34 = 0x22`,
+  a poll of `0x4d10` b2 that is logged but never fails). So an SLC
+  write-back could still be running when the TA starts. But the first kick
+  then finishes, which a stalled memory path should prevent; this is a
+  candidate, not a fit. A/B: `slc_flush_done=0` (0644).
+- **The cache-invalidate time-out (`0x0118 & 0x80`).** This is
+  `scene_first_clear()`'s DCU invalidate: `0x0810 = 1`, waiting for
+  `EVENT_STATUS2` b7 (`SGX544_CR_DCU_INVAL`, `pvrsgx_hw.h`). In r6 and r7
+  (two 800x600 processes) it read 0 and came with a requestor-0, type-0
+  fault at page 0, with the area fix on or off.
+  - That is a different failure: it happens before the first kick, has no
+    TA requestor, and never involves a store.
+  - What it shares with the glmark2 resets is two VMs alternating.
+  - Not explained yet. The new fault-owner line (below) prints "in none of
+    the last 16 scenes" for it, because the requestor field is 0 and the
+    log skips it.
+- **Stale tail-pointer cache lines (the best fit).**
+  - **What the driver does:** it stores a scene's TA state (the
+    `0x024c = 4` store with its OTPM and TPC flushes) only between kicks,
+    never after the closing kick. The handover runs `scene_dpm_move()`,
+    which is DPM state only.
+  - **What the working driver does:** at a kick of another scene, it first
+    stores the TA's current scene, including `0x24c = 4` and the
+    `0x220`/`0x224` OTPM and TPC flushes, with the BIF pointed at that
+    scene's own context (`docs/UKERNEL.md`, "At every kick").
+  - **So:** after our closing kick, the TPC may still hold dirty
+    tail-pointer lines carrying the last scene's addresses. The next
+    scene's first store flushes them under the new scene's VM. If the last
+    scene was another context's, those tail pages are unmapped here: a
+    TA-requestor fault on a TA-data page, and a TPC flush (b10) that never
+    completes, while b7 (control store) and b19 (OTPM) do.
+  - **Why the earlier two-process runs did not fault:** both processes
+    drew 800x600 scenes with the same tiles. Each scene's own lines may
+    replace the last one's, leaving nothing stale. Under Weston the
+    compositor draws 2048x1536 and glmark2 800x600, so Weston's lines for
+    tiles outside 800x600 would survive into glmark2's scene.
+  - **What it predicts:** two `sgx_quad544` processes at different sizes
+    should reproduce the fault. The fault page should be the previous
+    scene's (Weston's) tail-pointer object, in the other VM. A store after
+    the closing kick should cure it.
+  - **What is unknown:** whether the TA's closing-kick terminate or the
+    first kick's clear (`0x024c = 1`) already writes back or drops the
+    TPC's lines. If either does, this hypothesis is wrong.
+
+### 11.2 New logging and an experiment (module `powervr_sgx-glmark-b.ko`)
+
+| param | default | what |
+|---|---|---|
+| `sgx544_ta_fault_owner` | 1 | On any TA wait's time-out with a BIF fault, names the owner of the fault page from a ring of the last 16 render scenes' TA objects: `ta: fault page 0x... is scene N's tail pointers + 0x... (K scenes back; its pd ..., screen ...; this scene's pd ..., screen ...)`. Logging only. |
+| `sgx544_ta_area_log` | 0 | Now also prints the scene number, its pd, its screen (`0x0248`) and the tail pointers' size. |
+| `sgx544_ta_store_log` | 0 | Each store: `0x0220` (bank 0 and per core), each core's `0x0230`, and the master's and cores' events before it starts; then `done`/`timed out`, how long it took, and the events after. |
+| `sgx544_ta_close_flush` | 0 | Experiment: `scene_store()` after the closing kick too, in the scene's own VM (the working driver's store-before-switch). |
+| `slc_flush_done` | 1 | (existing) the SLC write-back after jobs. |
+
+### 11.3 The bisect (8 runs)
+
+What separates glmark2 under Weston (faults) from one sgx_quad544 process
+(clean): two submitting processes, two target sizes, dmabuf and window
+surfaces, textures and glmark2's GL state. The runs, in order:
+
+| run | what | separates | expected if §11.1's TPC hypothesis holds |
+|---|---|---|---|
+| q1 | two sgx_quad544 at once, 2048x1536 and 800x600, logs on | two VMs **and two sizes**, no Weston, no dmabuf, no textures | TA fault; owner = the other process's tail pointers |
+| q2 | two sgx_quad544, both 2048x1536 | the same with one size | clean, like r8/r9 |
+| q3 | q1 with `sgx544_ta_close_flush=1` | the candidate fix | clean |
+| w1 | Weston + weston-simple-egl, 60 s | compositor and one small GL client, dmabuf, no glmark2 | faults (sizes differ) |
+| w2 | Weston + glmark2 effect2d `--off-screen`, logs on | glmark2's GL state, with no window surface or dmabuf frames | faults if size and VM are what matter |
+| w3 | Weston + glmark2 effect2d with `sgx544_ta_close_flush=1`, logs on | the candidate fix on the real case | no resets, Score above 3 |
+| b1 | a31-bigwin glibc libs, cmb3 module, effect2d, `SGX_DEBUG=draw` | confirms the predicted pixel control words (§10.1) | `0x1001e000` / `0x1801e000` only |
+| d1 | `glmark2-es2-drm -b effect2d --off-screen -s 800x600`, no Weston | glmark2 alone, one VM | clean |
+
+**How to read it:**
+- If q1 is clean, the size/TPC hypothesis is wrong. Then w1 and w2 tell
+  "any compositor and client" from "glmark2 itself", and d1 tells
+  "glmark2's own GL state" from "two processes".
+- If q1 faults and q3 cures it, w3 is the check on the real case.
+- If the fault-owner line names something else, for example "in none of
+  the last 16 scenes", the fault is not on a TA object of a recent scene.
+
+d1 needs the Debian trixie `glmark2-es2-drm` binary
+(`glmark2-es2-drm_2023.01+dfsg-2_armhf.deb`, 0.3 MB, one file
+`/usr/bin/glmark2-es2-drm`). Its dependencies (`glmark2-data`, `libgles2`,
+`libgbm1`, `libdrm2`, `libudev1`, `libjpeg62-turbo`, `libpng16-16t64`) are
+the Wayland flavour's, already met by `/opt/weston`, apart from `libudev1`
+from the rootfs. It can be unpacked into `/opt/weston/bin` the way
+`scripts/build-weston-bundle.sh` takes `glmark2-es2-wayland`, with no apt
+install. glmark2's `--off-screen` (an FBO, no swap) is in 2023.01 for every
+flavour, so w2 needs nothing new.
+
+Fault-page reading for every run: with `sgx544_ta_area_log=1`, each
+`ta: areas: scene N pd P screen S: job A (state B tail C + size)` line gives
+the pages a later fault can be matched against, and the fault-owner line
+does that matching automatically.

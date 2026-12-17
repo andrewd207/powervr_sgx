@@ -2277,6 +2277,172 @@ TEST_F(sgx2_compile_test, int_ushr)
       "or o0, r0, #0 [skipinv]\n"
    );
 }
+TEST_F(sgx2_compile_test, int_ieq32)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_ieq32(&b, x, y));
+   expect_text(
+      "or r0, pa0, #0 [skipinv]\n"
+      "or r2, pa4, #0 [skipinv]\n"
+      "testmask.xor.eq.dword r4, r0, r2 [skipinv nosched h12_15=8]\n"
+      "limm r0, #1056964608 [skipinv]\n"
+      "fsub r2, r0, r4\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r4, r2, r0 [skipinv]\n"
+      "or o0, r4, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_ine32)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_ine32(&b, x, y));
+   expect_text(
+      "or r0, pa0, #0 [skipinv]\n"
+      "or r2, pa4, #0 [skipinv]\n"
+      "testmask.xor.ne.dword r4, r0, r2 [skipinv nosched h12_15=8]\n"
+      "limm r0, #1056964608 [skipinv]\n"
+      "fsub r2, r0, r4\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r4, r2, r0 [skipinv]\n"
+      "or o0, r4, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_ilt32)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_ilt32(&b, x, y));
+   expect_text(
+      "limm r0, #1 [skipinv]\n"
+      "xor r2, pa0, pa4 [skipinv]\n"
+      "ima32 r4, pa0, r0, -pa4 [skipinv]\n"
+      "and.inv r0, r4, r2 [skipinv]\n"
+      "and r4, r2, pa0 [skipinv]\n"
+      "or r2, r0, r4 [skipinv]\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r4, r2, r0 [skipinv]\n"
+      "or o0, r4, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_ige32)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_ige32(&b, x, y));
+   expect_text(
+      "limm r0, #1 [skipinv]\n"
+      "xor r2, pa0, pa4 [skipinv]\n"
+      "ima32 r4, pa0, r0, -pa4 [skipinv]\n"
+      "and.inv r0, r4, r2 [skipinv]\n"
+      "and r4, r2, pa0 [skipinv]\n"
+      "or r2, r0, r4 [skipinv]\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r4, r2, r0 [skipinv]\n"
+      "xor.inv r0, r4, #0 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_ult32)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_ult32(&b, x, y));
+   expect_text(
+      "limm r0, #1 [skipinv]\n"
+      "xor r2, pa0, pa4 [skipinv]\n"
+      "ima32 r4, pa0, r0, -pa4 [skipinv]\n"
+      "and.inv r0, r4, r2 [skipinv]\n"
+      "and r4, r2, pa4 [skipinv]\n"
+      "or r2, r0, r4 [skipinv]\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r4, r2, r0 [skipinv]\n"
+      "or o0, r4, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_uge32)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_uge32(&b, x, y));
+   expect_text(
+      "limm r0, #1 [skipinv]\n"
+      "xor r2, pa0, pa4 [skipinv]\n"
+      "ima32 r4, pa0, r0, -pa4 [skipinv]\n"
+      "and.inv r0, r4, r2 [skipinv]\n"
+      "and r4, r2, pa4 [skipinv]\n"
+      "or r2, r0, r4 [skipinv]\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r4, r2, r0 [skipinv]\n"
+      "xor.inv r0, r4, #0 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_flt32)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_flt32(&b, x, y));
+   expect_text(
+      "or r0, pa0, #0 [skipinv]\n"
+      "or r2, pa4, #0 [skipinv]\n"
+      "testmask.fsub.lt.dword r4, r0, r2 [skipinv nosched h12_15=8]\n"
+      "limm r0, #1056964608 [skipinv]\n"
+      "fsub r2, r0, r4\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r4, r2, r0 [skipinv]\n"
+      "or o0, r4, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_fge32)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_fge32(&b, x, y));
+   expect_text(
+      "or r0, pa0, #0 [skipinv]\n"
+      "or r2, pa4, #0 [skipinv]\n"
+      "testmask.fsub.ge.dword r4, r0, r2 [skipinv nosched h12_15=8]\n"
+      "limm r0, #1056964608 [skipinv]\n"
+      "fsub r2, r0, r4\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r4, r2, r0 [skipinv]\n"
+      "or o0, r4, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_feq32)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_feq32(&b, x, y));
+   expect_text(
+      "or r0, pa0, #0 [skipinv]\n"
+      "or r2, pa4, #0 [skipinv]\n"
+      "testmask.fsub.eq.dword r4, r0, r2 [skipinv nosched h12_15=8]\n"
+      "limm r0, #1056964608 [skipinv]\n"
+      "fsub r2, r0, r4\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r4, r2, r0 [skipinv]\n"
+      "or o0, r4, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_fneu32)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_fneu32(&b, x, y));
+   expect_text(
+      "or r0, pa0, #0 [skipinv]\n"
+      "or r2, pa4, #0 [skipinv]\n"
+      "testmask.fsub.ne.dword r4, r0, r2 [skipinv nosched h12_15=8]\n"
+      "limm r0, #1056964608 [skipinv]\n"
+      "fsub r2, r0, r4\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r4, r2, r0 [skipinv]\n"
+      "or o0, r4, #0 [skipinv]\n"
+   );
+}
 TEST_F(sgx2_compile_test, int_ineg)
 {
    int_begin();
@@ -2325,4 +2491,30 @@ TEST_F(sgx2_compile_test, int_b32csel)
    );
 }
 /* an if on an integer comparison: the condition tested with test.and.ne */
+TEST_F(sgx2_compile_test, int_if_condition)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   nir_if *nif = nir_push_if(&b, nir_ilt(&b, x, y));
+   nir_def *then_v = nir_iadd_imm(&b, x, 0);
+
+   nir_pop_if(&b, nif);
+   nir_def *else_v = nir_iadd_imm(&b, y, 0);
+
+   int_store(nir_if_phi(&b, then_v, else_v));
+   expect_text(
+      "limm r0, #1 [skipinv]\n"
+      "xor r2, pa4, pa0 [skipinv]\n"
+      "ima32 r4, pa4, r0, -pa0 [skipinv]\n"
+      "and.inv r0, r4, r2 [skipinv]\n"
+      "and r4, r2, pa4 [skipinv]\n"
+      "or r2, r0, r4 [skipinv]\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r4, r2, r0 [skipinv]\n"
+      "and r0, pa4, r4 [skipinv]\n"
+      "and.inv r2, pa0, r4 [skipinv]\n"
+      "or r4, r0, r2 [skipinv]\n"
+      "or o0, r4, #0 [skipinv]\n"
+   );
+}
 

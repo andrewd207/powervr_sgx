@@ -1693,16 +1693,80 @@ s2_shift(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref d,
 }
 
 /* a single-lane float op on registers: d = a OP b (FSUB is a - b) */
+static struct s2_ref
+s2_fop_ref(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref a,
+           struct s2_ref b)
+{
+   struct s2_ref pa = s2_lane0_r(s, a), pb = s2_lane0_r(s, b);
+   unsigned t = s2_new_vreg(s, 1);
+   struct s2_dst d = {.vreg = t, .base = 0, .mask = BIT(0)};
+   struct s2_ref ar[S2_LANES] = {pa}, br[S2_LANES] = {pb};
+
+   s2_falu_pair(s, opc, &d, 0, BIT(0), ar, br, false);
+   return s2_vref(t, 0);
+}
+
 /* d = a * b + c, one lane (fma, class 0x00: hardware on USSE2). Its uses
  * here have an exact product, so whether it fuses does not matter. */
 /* floor of a float, one lane: x - fract(x) (the backend's ffloor) */
 /* 0 / ~0 from a float boolean 1.0 / 0.0: 0.5 - x is negative for 1.0,
  * and asr 31 spreads its sign */
+static void
+s2_mask_from_fbool(struct s2_ctx *s, struct s2_ref d, struct s2_ref x)
+{
+   struct s2_ref half = s2_limm_reg(s, S2_F32_HALF_BITS);
+   struct s2_ref f = s2_fop_ref(s, SGX2_ISA_OPC_FSUB, half, x);
+
+   s2_bitop_into(s, SGX2_ISA_OPC_ASR, d, f, S2_INT_SHIFT_MAX);
+}
+
 /* testmask.<alu>.<cond>.dword (the page, "test and testmask") */
+static void
+s2_testmask(struct s2_ctx *s, uint8_t alu, enum sgx2_isa_test_cond cond,
+            struct s2_ref d, struct s2_ref a, struct s2_ref b)
+{
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_TESTMASK);
+
+   i->in.alu = alu;
+   i->in.tcond = cond;
+   i->in.ttype = SGX2_ISA_TESTMASK_TYPE_DWORD;
+   i->in.skipinv = i->in.nosched = true;
+   i->in.h12_15 = S2_TESTMASK_H12_15_VAL_CORPUS;
+   i->dst = d;
+   i->src[1] = a;
+   i->src[2] = b;
+}
+
 /* a float comparison as 0 / ~0: testmask gives 1.0 / 0.0 on USSE2
  * (hardware), then 0.5 - x and asr 31 */
+static void
+s2_fcmp_mask(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref d,
+             nir_alu_instr *alu, unsigned ch)
+{
+   struct s2_ref a = s2_lane0_r(s, s2_alu_src(s, alu, 0, ch));
+   struct s2_ref b = s2_lane0_r(s, s2_alu_src(s, alu, 1, ch));
+   unsigned t = s2_new_vreg(s, 1);
+
+   s2_testmask(s, SGX2_ISA_TEST_ALU_FSUB, cond, s2_vref(t, 0), a, b);
+   s2_mask_from_fbool(s, d, s2_vref(t, 0));
+}
+
 /* a == b (eq) or a != b (!eq) as 0 / ~0: testmask.xor (the SGX545's
  * hwt_int form; its fields are usse1-fit on USSE2) */
+static void
+s2_icmp_eq(struct s2_ctx *s, bool eq, struct s2_ref d, nir_alu_instr *alu,
+           unsigned ch)
+{
+   struct s2_ref a = s2_lane0_r(s, s2_alu_src(s, alu, 0, ch));
+   struct s2_ref b = s2_lane0_r(s, s2_alu_src(s, alu, 1, ch));
+   unsigned t = s2_new_vreg(s, 1);
+
+   s2_testmask(s, SGX2_ISA_TEST_ALU_XOR,
+               eq ? SGX2_ISA_TEST_COND_EQ : SGX2_ISA_TEST_COND_NE,
+               s2_vref(t, 0), a, b);
+   s2_mask_from_fbool(s, d, s2_vref(t, 0));
+}
+
 /* a < b (signed or unsigned) as 0 / ~0: the SGX545 compiler's lt_parts,
  * whose result's sign bit is a < b without overflow, then asr 31 */
 static void
@@ -1820,6 +1884,36 @@ s2_emit_int_op(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
       case nir_op_ushr:
          s2_shift(s, SGX2_ISA_OPC_SHR, dst, a, b);
          break;
+      case nir_op_ieq32:
+      case nir_op_ine32:
+         s2_icmp_eq(s, alu->op == nir_op_ieq32, dst, alu, ch);
+         break;
+      case nir_op_ilt32:
+      case nir_op_ige32:
+      case nir_op_ult32:
+      case nir_op_uge32: {
+         bool sgn = alu->op == nir_op_ilt32 || alu->op == nir_op_ige32;
+         bool lt = alu->op == nir_op_ilt32 || alu->op == nir_op_ult32;
+         struct s2_ref mask = lt ? dst : s2_vref(s2_new_vreg(s, 1), 0);
+
+         s2_lt_mask(s, mask, a, b, sgn);
+         if (!lt)
+            s2_invert(s, dst, mask);
+         break;
+      }
+      case nir_op_flt32:
+      case nir_op_fge32:
+      case nir_op_feq32:
+      case nir_op_fneu32: {
+         enum sgx2_isa_test_cond cond =
+            alu->op == nir_op_flt32  ? SGX2_ISA_TEST_COND_LT
+            : alu->op == nir_op_fge32 ? SGX2_ISA_TEST_COND_GE
+            : alu->op == nir_op_feq32 ? SGX2_ISA_TEST_COND_EQ
+                                      : SGX2_ISA_TEST_COND_NE;
+
+         s2_fcmp_mask(s, cond, dst, alu, ch);
+         break;
+      }
       case nir_op_b32csel:
          s2_select_mask(s, dst, b, c, a);
          break;
@@ -1970,6 +2064,16 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
    case nir_op_ishl:
    case nir_op_ishr:
    case nir_op_ushr:
+   case nir_op_ieq32:
+   case nir_op_ine32:
+   case nir_op_ilt32:
+   case nir_op_ige32:
+   case nir_op_ult32:
+   case nir_op_uge32:
+   case nir_op_flt32:
+   case nir_op_fge32:
+   case nir_op_feq32:
+   case nir_op_fneu32:
    case nir_op_b32csel:
       s2_emit_int_op(s, alu, &d);
       return;
@@ -2255,6 +2359,22 @@ s2_test_p0(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref a,
 /* test.and.ne p0, m, m: p0 true when an integer condition is not zero
  * (the corpus's test.and.ne and the SGX545 compiler's native-integer if
  * test; the fields are usse1-fit on USSE2) */
+static void
+s2_test_p0_int(struct s2_ctx *s, struct s2_ref m)
+{
+   struct s2_ref rm = s2_lane0_r(s, m);
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_TEST);
+
+   i->in.alu = SGX2_ISA_TEST_ALU_AND;
+   i->in.tcond = SGX2_ISA_TEST_COND_NE;
+   i->in.pdst = 0;
+   i->in.skipinv = true;
+   i->in.h12_15 = S2_TEST_H12_15_VAL_LANE0;
+   i->in.chan = S2_TEST_CHAN_VAL_LANE0;
+   i->src[1] = rm;
+   i->src[2] = rm;
+}
+
 static void s2_emit_cf_list(struct s2_ctx *s, struct exec_list *list);
 
 /* a cf list with nothing in it (NIR keeps one empty block) */
@@ -2305,6 +2425,9 @@ s2_emit_if(struct s2_ctx *s, nir_if *nif)
    if (cmp && s2_cmp_only_for_ifs(s, cmp, false)) {
       s2_cmp_cond(cmp->op, &cond);
       s2_test_p0(s, cond, s2_alu_src(s, cmp, 0, 0), s2_alu_src(s, cmp, 1, 0));
+   } else if (s->c->opts->native_integers) {
+      /* an integer boolean: 0 / ~0, true when not zero */
+      s2_test_p0_int(s, s2_src_comp(s, &ls, 0));
    } else {
       /* a 1.0 / 0.0 float: true when not zero */
       s2_test_p0(s, SGX2_ISA_TEST_COND_NE, s2_src_comp(s, &ls, 0),

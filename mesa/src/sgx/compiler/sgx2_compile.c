@@ -94,6 +94,7 @@
 #define S2_INT_ONE        1u
 #define S2_INT_NEG_ONE    0xffffffffu
 #define S2_INT_SHIFT_MAX  31u /* a shift count's mask, NIR's mod 32 */
+#define S2_INT_HALF_BITS  16u /* the bits in each half of an int32 */
 #define S2_INT_LOW16      0xffffu
 
 /*
@@ -1868,7 +1869,7 @@ s2_f2i(struct s2_ctx *s, struct s2_ref d, nir_alu_instr *alu, unsigned ch)
    struct s2_ref t = s2_vref(s2_new_vreg(s, 1), 0);
    struct s2_ref one = s2_limm_reg(s, S2_INT_ONE);
 
-   s2_bitop_into(s, SGX2_ISA_OPC_SHL, hb, hb_f, 16);
+   s2_bitop_into(s, SGX2_ISA_OPC_SHL, hb, hb_f, S2_INT_HALF_BITS);
    s2_bitop_into(s, SGX2_ISA_OPC_AND, lb, lb_f, S2_INT_LOW16);
    s2_bitwise(s, SGX2_ISA_OPC_OR, u, hb, lb, false);
    s2_bitwise(s, SGX2_ISA_OPC_XOR, t, u, sm, false);
@@ -1888,7 +1889,7 @@ s2_i2f(struct s2_ctx *s, struct s2_ref d, nir_alu_instr *alu, unsigned ch,
    struct s2_ref hif_u = s2_vref(s2_new_vreg(s, 1), 0);
    struct s2_ref lof_u = s2_vref(s2_new_vreg(s, 1), 0);
 
-   s2_bitop_into(s, SGX2_ISA_OPC_SHR, hiu, a, 16);
+   s2_bitop_into(s, SGX2_ISA_OPC_SHR, hiu, a, S2_INT_HALF_BITS);
    s2_bitop_into(s, SGX2_ISA_OPC_AND, lou, a, S2_INT_LOW16);
    s2_bitwise(s, SGX2_ISA_OPC_OR, hif_u, hiu, c2p23, false);
    s2_bitwise(s, SGX2_ISA_OPC_OR, lof_u, lou, c2p23, false);

@@ -3184,9 +3184,11 @@ TEST(sgx2_liveness, selftest)
    EXPECT_EQ(sgx2_liveness_selftest(msg, sizeof(msg)), 0u) << msg;
 }
 
-/* a pixel task's whole window (sgx544-a31.md "The pixel window past 16") and
- * the pa pair it always holds */
+/* a pixel task's whole window: the field's 96 by default, 28 (the window before b30-31,
+ * sgx544-a31.md "The pixel window past 16") through pixel_window_regs, as the spill tests
+ * set it */
 constexpr unsigned PIXEL_WINDOW_REGS = 28;
+constexpr unsigned PIXEL_WINDOW_DEFAULT_REGS = 96;
 constexpr unsigned SPILL_SLOT_MIN_BYTES = 16; /* the `l` form's S, a multiple of 16 */
 constexpr unsigned SPILL_PAIR_REGS = 2;      /* the spill base and offset, the window's top temporaries */
 constexpr unsigned PRESSURE_VARYING_PA_REGS = 4; /* the pressure shader's one vec4 varying */
@@ -3270,15 +3272,17 @@ class sgx2_spill_test : public sgx2_compile_test {
       return err;
    }
 
-   void expect_spilled_within_window(unsigned n)
+   /* n values spilled to fit a window of `window` registers (28 unless given) */
+   void expect_spilled_within_window(unsigned n, unsigned window = PIXEL_WINDOW_REGS)
    {
       extra_opts.spill = true;
+      extra_opts.pixel_window_regs = window;
       pressure(n);
       ASSERT_TRUE(compile()) << out.log;
       std::string t = text();
       EXPECT_GT(out.spill_dwords, 0u);
       EXPECT_NE(out.spill_sa, 0u);
-      EXPECT_LE(out.n_temps + std::max(out.n_pa, PIXEL_PA_MIN_REGS), PIXEL_WINDOW_REGS) << t;
+      EXPECT_LE(out.n_temps + std::max(out.n_pa, PIXEL_PA_MIN_REGS), window) << t;
       /* the `l` form: from the prologue's base, through a packed offset register, the two
        * the window's top temporaries (not pa past the inputs: sgx2-spilling.md, "Eighth
        * round") */
@@ -3327,9 +3331,9 @@ TEST_F(sgx2_spill_test, one_douti_keeps_the_pair_out_of_pa)
 }
 
 /*
- * The default (spill_pad_one_set): one iterated set gets a second iteration, a pair the
- * program never reads, since a spilling task with one DOUTI hung the GPU. The window's
- * registers stay within 28.
+ * spill_pad_one_set (the driver's SGX_SPILL_PAD_ONE_SET, off by default now that the window's
+ * pixel control bits ran it with one DOUTI): one iterated set gets a second iteration, a pair
+ * the program never reads. The window's registers stay within 28.
  */
 TEST_F(sgx2_spill_test, one_set_gets_a_second_iteration)
 {
@@ -3343,12 +3347,36 @@ TEST_F(sgx2_spill_test, one_set_gets_a_second_iteration)
    EXPECT_EQ(out.iters[1].regs, SPILL_PAD_SET_REGS);
 }
 
-/* without the option, the same shader is over the window: spilling is what makes it fit */
+/* without the option, the same shader is over a window of 28: spilling is what makes it fit */
 TEST_F(sgx2_spill_test, without_spilling_it_does_not_fit)
 {
+   extra_opts.pixel_window_regs = PIXEL_WINDOW_REGS;
    unsigned need = need_without_spill(40 / SPILL_REGS_PER_VALUE);
    if (need)
       EXPECT_GT(need + std::max(out.n_pa, PIXEL_PA_MIN_REGS), PIXEL_WINDOW_REGS);
+}
+
+/* at the default window (96) 40 and 60 temporaries of pressure fit unspilled, past 28 */
+TEST_F(sgx2_spill_test, the_default_window_takes_sixty_unspilled)
+{
+   extra_opts.spill = true;
+   pressure(60 / SPILL_REGS_PER_VALUE);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(out.spill_dwords, 0u) << text();
+   EXPECT_GT(out.n_temps + std::max(out.n_pa, PIXEL_PA_MIN_REGS), PIXEL_WINDOW_REGS);
+   EXPECT_LE(out.n_temps + std::max(out.n_pa, PIXEL_PA_MIN_REGS), PIXEL_WINDOW_DEFAULT_REGS);
+}
+
+/* spilling starts only past the default window: 120 temporaries of pressure spill into 96 */
+TEST_F(sgx2_spill_test, past_the_default_window_it_spills)
+{
+   expect_spilled_within_window(120 / SPILL_REGS_PER_VALUE, PIXEL_WINDOW_DEFAULT_REGS);
+}
+
+/* spilling off, a program past the default window is refused */
+TEST_F(sgx2_spill_test, past_the_default_window_unspilled_is_refused)
+{
+   EXPECT_EQ(need_without_spill(120 / SPILL_REGS_PER_VALUE), 0u);
 }
 
 /* a program that fits is not changed by the option: the same words */

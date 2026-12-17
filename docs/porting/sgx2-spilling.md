@@ -1132,6 +1132,42 @@ the temporaries drop by two. `SGX_SPILL_MIN_PA=0` turns the padding off and
 Open: a spilling program with no iteration at all, or one whose only DOUTI is a
 sample, is not padded and untested.
 
+### Eleventh round (2026-12-17): the pixel control word's window bits, and a window of 96
+
+Tablet runs (the coordinator's, with `SGX_FS_PCTL_OR` on 64589f2c), M and N
+unpadded (`SGX_SPILL_MIN_PA=0`: 24 temporaries, 4 pa, one DOUTI, a window of 28):
+
+| `SGX_FS_PCTL_OR` | bits added | M | N |
+|---|---|---|---|
+| `0x03400000` | b22 b24 b25 | pass | pass |
+| `0x01400000` | b22 b24 | pass | pass |
+
+**The hang was the pixel control word's bits below the window field, not the DOUTI
+count.** **hardware** (two programs, no time-outs). The same register-window round
+showed the field is b27-31 (a window of 72 ran with the stock's b22 and b13-15, and
+hung with our b13-16 alone): those bits go with the window's size, and a two-DOUTI
+word happened to carry two of them.
+
+So on a31-bigwin:
+
+- the winsys builds the bits from a table by window (`sgx_frame544.c`,
+  `sgx544_pctl_window_rows`): the stock's words at 24, 40, 56 and 72, our own to 20,
+  and the nearest captured window's elsewhere, marked provisional
+  (`SGX_DEBUG=draw` prints each draw's window and word, and says so);
+- the compiler's pixel window is `sgx_compile_options.pixel_window_regs`, 96 by
+  default (the field's 24 fours, the stock's limit); a program spills only past it.
+  `SGX_FS_WINDOW_MAX=N` sets a smaller one (28 for the old behaviour);
+- `spill_pad_one_set` is off by default; `SGX_SPILL_PAD_ONE_SET=1` turns it back on.
+  `SGX_SPILL_MIN_PA` and `SGX_SPILL_MAX_TEMPS` stay A/B knobs, and `SGX_FS_PCTL_OR`
+  stays to try bits before they go in the table.
+
+With the window at 96 none of the dEQP programs that spilled at 28 spills any more (a
+PC compile through the driver's pipeline, `sgx_pcrepro`): M and N take 28 and 26
+temporaries (windows of 32), the integer divisions 26 to 46 (32 to 56), the matrix
+conversions 16 to 26 with 16 pa (32 to 44). **open**: the provisional windows (28,
+32-36, 44-52, 60-68, 76-96) on hardware, and whether one DOUTI at 28 runs with b24
+alone (the stock's 24) or needs b22 as well.
+
 ## Group B: calibration
 
 | probe | body | measures |

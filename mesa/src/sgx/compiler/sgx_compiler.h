@@ -254,8 +254,13 @@ struct sgx_compile_options {
    unsigned n_spill_key;
    /* a spilling fragment program that iterates one set gets a second iteration, a pair the
     * program never reads: with one DOUTI a spilling task hung the GPU, with two it ran
-    * (sgx2-spilling.md, "Tenth round"). The driver sets it unless SGX_SPILL_MIN_PA is given */
+    * (sgx2-spilling.md, "Tenth round"); the window's own pixel control bits ran it with one
+    * (the SGX_FS_PCTL_OR runs), so the driver leaves it off unless SGX_SPILL_PAD_ONE_SET=1 */
    bool spill_pad_one_set;
+   /* USSE2: the pixel task's register window, its temporaries and pa registers (0: the
+    * window field's 96, the stock's limit). A fragment program spills only past it. The
+    * driver sets it from SGX_FS_WINDOW_MAX (e.g. 28, the window before b30-31 were known) */
+   unsigned pixel_window_regs;
    /* debug A/B knobs for a spilling fragment program (0: off). spill_min_pa: its pa padded
     * to at least this many with a dummy iteration of its last set (a second DOUTI);
     * spill_max_temps: it spills until its temporaries, the spill pair included, are at

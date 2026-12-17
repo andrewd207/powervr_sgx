@@ -58,10 +58,11 @@
 /*
  * The pixel task's register window (sgx544-a31.md, "The pixel task's
  * register window"): the temporaries count up from r0 and pa0 sits at the
- * window's top less a fixed pair. The window field reaches 28 registers
- * (sgx544-a31.md "The pixel window past 16"), so a program has at most
- * 28 - 2 temporaries; the winsys checks the exact sum with its iterated
- * registers.
+ * window's top less a fixed pair. The window field (b27-31) reaches 96
+ * registers, the stock's limit (the regwin round 2 ran 72), so a program has at
+ * most 96 - 2 temporaries; sgx_compile_options.pixel_window_regs sets a smaller
+ * window (SGX_FS_WINDOW_MAX, e.g. 28 as before). The winsys checks the exact
+ * sum with its iterated registers.
  *
  * A vertex task's window holds its attribute dwords and its temporaries
  * (the VDM draw's IN field, sgx544-a31.md rounds 30 and 33), at most
@@ -69,9 +70,8 @@
  * per draw; here a program is refused only if its temporaries leave no
  * room for one vec4 attribute.
  */
-#define S2_WINDOW_MAX_REGS 28
+#define S2_WINDOW_MAX_REGS 96 /* SGX544_PCTL_WINDOW_UNITS_MAX fours */
 #define S2_WINDOW_PA_PAIR_REGS 2
-#define S2_MAX_TEMPS (S2_WINDOW_MAX_REGS - S2_WINDOW_PA_PAIR_REGS)
 /* SGX544_VDM_DRAW_WINDOW_REGS_MAX's value: 36 to 64 confirmed on hardware */
 #define S2_VERTEX_WINDOW_MAX_REGS 64
 #define S2_VERTEX_ATTR_DWORDS_MIN 4
@@ -3991,6 +3991,15 @@ s2_sched_local_search(struct s2_eval *e, unsigned *order, unsigned *top_io, unsi
    }
    *top_io = top;
 }
+/* the pixel task's window: sgx_compile_options.pixel_window_regs, else the field's 96 */
+static unsigned
+s2_pixel_window_regs(const struct s2_ctx *s)
+{
+   unsigned w = s->c->opts->pixel_window_regs;
+
+   return w ? MIN2(w, S2_WINDOW_MAX_REGS) : S2_WINDOW_MAX_REGS;
+}
+
 /* the temporaries a program may use before its task's window is full */
 static unsigned
 s2_sched_budget(struct s2_ctx *s)
@@ -3999,8 +4008,9 @@ s2_sched_budget(struct s2_ctx *s)
 
    if (c->stage == MESA_SHADER_VERTEX)
       return S2_VERTEX_MAX_TEMPS;
+   unsigned window = s2_pixel_window_regs(s);
    unsigned pa = MAX2(c->n_pa_inputs, S2_WINDOW_PA_PAIR_REGS);
-   return MIN2(S2_MAX_TEMPS, S2_WINDOW_MAX_REGS - pa);
+   return pa >= window ? 0 : window - pa;
 }
 
 /*
@@ -4417,7 +4427,7 @@ s2_spill_weight(unsigned depth)
 /*
  * The registers a program may use before its task's window is full, as the
  * winsys checks it: a pixel task's temporaries plus its pa registers (at
- * least the pair) in 28 (sgx544_pctl_iterated()); a vertex task's
+ * least the pair) in the window, 96 or pixel_window_regs (sgx544_pctl_iterated()); a vertex task's
  * temporaries, rounded up to fours, plus its attribute dwords in 64.
  */
 static unsigned s2_pixel_pa_regs(struct s2_ctx *s);
@@ -4434,12 +4444,12 @@ s2_window_budget(struct s2_ctx *s)
       return MIN2((S2_VERTEX_WINDOW_MAX_REGS - attr) / S2_VERTEX_TEMPS_PER_UNIT * S2_VERTEX_TEMPS_PER_UNIT,
                   S2_VERTEX_MAX_TEMPS);
    }
+   unsigned window = s2_pixel_window_regs(s);
    unsigned pa = MAX2(s2_pixel_pa_regs(s), S2_WINDOW_PA_PAIR_REGS);
    /* a spilling program's base and offset: two temporaries past the allocator's */
    unsigned pair = s->spill_keyed ? S2_SPILL_PAIR_REGS : 0;
 
-   return pa + pair >= S2_WINDOW_MAX_REGS ? 0
-                                          : MIN2(S2_MAX_TEMPS, S2_WINDOW_MAX_REGS - pa) - pair;
+   return pa + pair >= window ? 0 : window - pa - pair;
 }
 
 /*
@@ -4993,22 +5003,22 @@ s2_allocate(struct s2_ctx *s)
          sgx_fail(s->c, "USSE2: the vertex program needs %u temporaries; a vertex task's "
                         "window holds at most %u registers, its attributes included",
                   top, S2_VERTEX_WINDOW_MAX_REGS);
-   } else if (top > S2_MAX_TEMPS) {
+   } else if (top + S2_WINDOW_PA_PAIR_REGS > s2_pixel_window_regs(s)) {
       sgx_fail(s->c, "USSE2: the program needs %u temporaries; a pixel task's "
                      "window holds at most %u registers, %u of them the pa "
                      "pair (sgx544-a31.md \"The pixel task's register window\")",
-               top, S2_WINDOW_MAX_REGS, S2_WINDOW_PA_PAIR_REGS);
+               top, s2_pixel_window_regs(s), S2_WINDOW_PA_PAIR_REGS);
    } else if (s->c->opts->native_integers || s->spill_keyed) {
       /* the pa registers sit at the window's top: temporaries plus the
-       * iterated inputs must fit its 28 registers, not just S2_MAX_TEMPS */
+       * iterated inputs must fit the window, not just its temporaries */
       unsigned pa = MAX2(MAX2(s->c->n_pa_inputs, S2_WINDOW_PA_PAIR_REGS),
                          s->dep_pa_next);
 
-      if (top + pa > S2_WINDOW_MAX_REGS)
+      if (top + pa > s2_pixel_window_regs(s))
          sgx_fail(s->c, "USSE2: the program needs %u temporaries and %u pa "
                         "registers; a pixel task's window holds at most %u "
                         "registers (sgx544-a31.md \"The pixel task's register "
-                        "window\")", top, pa, S2_WINDOW_MAX_REGS);
+                        "window\")", top, pa, s2_pixel_window_regs(s));
    }
 }
 

@@ -113,6 +113,9 @@ DEBUG_GET_ONCE_NUM_OPTION(sgx_slots, "SGX_SLOTS", 0)
 /* every draw its own programs and TA state; the parameter buffer's size */
 DEBUG_GET_ONCE_BOOL_OPTION(sgx_state_always, "SGX_STATE_ALWAYS", false)
 DEBUG_GET_ONCE_NUM_OPTION(sgx_pb_pages, "SGX_PB_PAGES", 0)
+/* the USSE2 native-integer switch: USSE2 compiles its integers and
+ * booleans natively, at ES 2.0's feature level */
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_native_ints, "SGX_NATIVE_INTS", false)
 
 const char *
 sgx_dump_code_dir(void)
@@ -231,8 +234,11 @@ sgx_init_shader_caps(struct pipe_screen *pscreen)
       caps->indirect_const_addr = true;
       caps->max_temps = f->gl_max_temps;
       /* GLSL 1.30's integers (the compiler's native_integers), unless
-       * SGX_DEBUG=noglsl130 */
-      caps->integers = sgx_glsl130();
+       * SGX_DEBUG=noglsl130; a USSE2 core with the native-integer switch
+       * (SGX_NATIVE_INTS=1 or SGX_DEBUG=nativeints) reports them too, at
+       * ES 2.0's feature level */
+      caps->integers = sgx_glsl130() ||
+         (f->usse == SGX_USSE2 && (sgx_drv_debug & SGX_DEBUG_NATIVE_INTS));
       /* vertex texture fetch (sgx_vtf): the compiler's dependent smp at
        * LOD 0 with its state in the vertex program's SA (ISA.md "Vertex
        * texture fetch"); the 16 units docs/GL3.md lists, their sizes in the
@@ -775,13 +781,17 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config,
     * color buffer float (its host-tiled path is proven only there) */
    if (screen->core->host_tiled)
       sgx_drv_debug |= SGX_DEBUG_NO_GLSL130 | SGX_DEBUG_NO_CBF;
-   /* a USSE2 core (the SGX544): ES 2.0's float path as well.  Its backend
-    * has no integer instructions yet, so booleans must be floats (slt, sge,
-    * seq, sne: the testmask's 1.0 / 0.0) and integers float values; with the
-    * native integers a comparison stays flt32 / ige32 / ..., which it can't
-    * select */
-   if (screen->core->usse == SGX_USSE2)
+   /* a USSE2 core (the SGX544): ES 2.0's float path, unless the native
+    * integers are switched on (SGX_NATIVE_INTS=1 or SGX_DEBUG=nativeints),
+    * which compiles its integers and 0 / ~0 booleans natively (ES 1.00
+    * programs too). Its feature level stays ES 2.0 either way: the backend
+    * has no uniform blocks or vertex samples yet */
+   if (screen->core->usse == SGX_USSE2) {
+      if ((sgx_drv_debug & SGX_DEBUG_NATIVE_INTS) ||
+          debug_get_option_sgx_native_ints())
+         sgx_drv_debug |= SGX_DEBUG_NATIVE_INTS;
       sgx_drv_debug |= SGX_DEBUG_NO_GLSL130;
+   }
    /* the name says which path occlusion queries count on: the ISP's
     * visibility registers when the kernel and microkernel collect them
     * (DRM_POWERVR_SGX_EXT_VIS_RESULTS), else #52's store from every pixel --

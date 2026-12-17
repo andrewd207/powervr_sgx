@@ -106,6 +106,45 @@ class sgx2_compile_test : public ::testing::Test {
       return s;
    }
 
+   /* native-integer goldens: two vec4 attributes a and b (pa0-3 and pa4-7,
+    * raw 32-bit words), the scalar op on their first components stored raw
+    * to gl_Position.x (o0) with no conversion or pack */
+   nir_variable *int_a, *int_b;
+
+   void int_begin()
+   {
+      extra_opts.native_integers = true;
+      start_vertex();
+      int_a = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+      int_b = var(nir_var_shader_in, glsl_vec4_type(), "b", VERT_ATTRIB_GENERIC1);
+      (void)var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                VARYING_SLOT_POS);
+   }
+
+   nir_def *int_x()
+   {
+      return nir_channel(&b, nir_load_var(&b, int_a), 0);
+   }
+
+   nir_def *int_y()
+   {
+      return nir_channel(&b, nir_load_var(&b, int_b), 0);
+   }
+
+   void int_store(nir_def *r)
+   {
+      nir_store_output(&b, r, nir_imm_int(&b, 0),
+                       .base = 0, .range = 1, .write_mask = 0x1, .component = 0,
+                       .src_type = nir_type_int32,
+                       .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+   }
+
+   void expect_text(const char *expected)
+   {
+      ASSERT_TRUE(compile()) << out.log;
+      EXPECT_EQ(text(), std::string(expected));
+   }
+
    void start_vertex()
    {
       ralloc_free(b.shader);
@@ -2054,3 +2093,143 @@ TEST_F(sgx2_dep_lod_test, raw_probe_moves_the_result_register_to_o0)
    EXPECT_NE(t.find("wdf\nor o0, pa5, #0"), std::string::npos) << t;
    EXPECT_EQ(t.find("pck"), std::string::npos) << t;
 }
+
+/* ---- native integers (native_integers): one golden per op ---- */
+TEST_F(sgx2_compile_test, int_iadd)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_iadd(&b, x, y));
+   expect_text(
+      "limm r0, #1 [skipinv]\n"
+      "ima32 r2, pa0, r0, pa4 [skipinv]\n"
+      "or o0, r2, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_isub)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_isub(&b, x, y));
+   expect_text(
+      "limm r0, #4294967295 [skipinv]\n"
+      "limm r2, #0 [skipinv]\n"
+      "ima32 r4, pa4, r0, r2 [skipinv]\n"
+      "limm r0, #1 [skipinv]\n"
+      "ima32 r2, pa0, r0, r4 [skipinv]\n"
+      "or o0, r2, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_imul)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_imul(&b, x, y));
+   expect_text(
+      "limm r0, #0 [skipinv]\n"
+      "ima32 r2, pa0, pa4, r0 [skipinv]\n"
+      "or o0, r2, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_iand)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_iand(&b, x, y));
+   expect_text(
+      "and r0, pa0, pa4 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_ior)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_ior(&b, x, y));
+   expect_text(
+      "or r0, pa0, pa4 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_ixor)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_ixor(&b, x, y));
+   expect_text(
+      "xor r0, pa0, pa4 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_ishl)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_ishl(&b, x, y));
+   expect_text(
+      "limm r0, #31 [skipinv]\n"
+      "and r2, pa4, r0 [skipinv]\n"
+      "shl r0, pa0, r2 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_ishr)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_ishr(&b, x, y));
+   expect_text(
+      "limm r0, #31 [skipinv]\n"
+      "and r2, pa4, r0 [skipinv]\n"
+      "asr r0, pa0, r2 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_ushr)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   int_store(nir_ushr(&b, x, y));
+   expect_text(
+      "limm r0, #31 [skipinv]\n"
+      "and r2, pa4, r0 [skipinv]\n"
+      "shr r0, pa0, r2 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_ineg)
+{
+   int_begin();
+   int_store(nir_ineg(&b, int_x()));
+   expect_text(
+      "limm r0, #4294967295 [skipinv]\n"
+      "limm r2, #0 [skipinv]\n"
+      "ima32 r4, pa0, r0, r2 [skipinv]\n"
+      "or o0, r4, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_iabs)
+{
+   int_begin();
+   int_store(nir_iabs(&b, int_x()));
+   expect_text(
+      "limm r0, #31 [skipinv]\n"
+      "asr r2, pa0, r0 [skipinv]\n"
+      "xor r0, pa0, r2 [skipinv]\n"
+      "limm r4, #1 [skipinv]\n"
+      "ima32 r6, r0, r4, -r2 [skipinv]\n"
+      "or o0, r6, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_inot)
+{
+   int_begin();
+   int_store(nir_inot(&b, int_x()));
+   expect_text(
+      "xor.inv r0, pa0, #0 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+   );
+}
+/* bcsel on a 0 / ~0 boolean: cond a, then b, else ~b */
+/* an if on an integer comparison: the condition tested with test.and.ne */
+

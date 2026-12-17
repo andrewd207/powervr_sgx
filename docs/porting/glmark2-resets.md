@@ -694,11 +694,11 @@ and r7 in §10 were two processes).
 
 What the logs (`scratchpad/regtime/res/*/dmesg.txt`) add:
 
-- **When it happens:** 6 of the 7 logged cases come right after
-  `parameter buffer: 0x1022 pages`, at a process's first render scene once
-  the device PB exists. The seventh comes right after
-  `microkernel started again`. So it is the first `scene_first_clear()`
-  after the PB is created or after a restart, not a scene deep in the run.
+- **When it happens:** 6 of the 7 logged cases are the first error line
+  after `parameter buffer: 0x1022 pages`, and the seventh the first after
+  `microkernel started again`. The timestamps put them 4-45 s after those
+  lines, so they are scenes deep in a run, not a process's first scene
+  (corrected in §12; the info lines are simply all the log has between).
 - **What is read at the time-out, every time:**
   - the master's `EVENT_STATUS2` is 0, and so are `CLKGATESTATUS` and
     `BIF_MEM_REQ_STAT`;
@@ -731,3 +731,131 @@ How it fits the bisect:
     wait, after clearing the cores' `EVENT_STATUS2` b7 first;
   - log `CLKGATESTATUS` and the cores' `EVENT_STATUS2` just before the
     `0x0810` write.
+
+## 12. Bisect results, the DCU-invalidate race, and the next runs (2026-12-17)
+
+### 12.1 What the bisect showed
+
+| Run | Setup | Result |
+|---|---|---|
+| q1 | 2048x1536 + 800x600 quads | 16 resets, TA store time-outs, BIF requestor 0x4. 14 owner lines: 7 name the other (2048x1536) process's tail pointers at + 0x0-0x18000, 3-12 scenes back; 4 name the faulting process's own state page or tail pointers; 3 name none of the last 16 |
+| q2 | two 2048x1536 quads | clean |
+| q3 | q1 with `sgx544_ta_close_flush=1` | no TA-store fault and no owner line; 2 resets, both DCU time-outs |
+| w1 | Weston and weston-simple-egl, 60 s | 10 resets, all DCU time-outs |
+| w2 | glmark2 effect2d, off-screen | score 5; one TA-store time-out (BIF 0x4 at `0x2007a000`, owner none of the last 16) |
+| w3 | w2 with `sgx544_ta_close_flush=1` | score 2; 2 resets, both DCU time-outs; no TA fault |
+| b1 | bigwin libs, effect2d | control words `0x1001e000` (glmark2) and `0x1801e000` (Weston), as §10.1 predicted; TA-store faults as before |
+
+- **The TPC hypothesis (§11) holds for the TA-store faults.** They need two
+  scene sizes (q1 against q2), they name another scene's tail pointers, and
+  a store after the closing kick cures them (q3, w3). `sgx544_ta_close_flush`
+  now defaults to 1.
+- **The owner lines that name the faulting process's own objects, or none of
+  the last 16 scenes,** fit the same cause: a stale TPC line holds whatever
+  tail address the TA last had, and objects are reaped and their pages reused.
+- **The DCU-invalidate time-out is the remaining reset, everywhere:** Weston
+  with simple-egl (w1), glmark2 (w3), two quads (q3) and one quad (regtime,
+  §11.4).
+
+### 12.2 Why the DCU wait misses its done bit: the microkernel clears it
+
+From the code:
+
+- `scene_first_clear()` writes `0x0810` = 1 and polls the master's
+  `EVENT_STATUS2` for b7 every 50 µs, for up to 10 ms.
+- The microkernel runs alongside this host-driven TA. Its event
+  dispatcher writes `EVENT_HOST_CLEAR2` = b7 (bank 0) unconditionally,
+  before dispatching any event (`ukernel/ukernel.py`, the `DCU_INVALID`
+  acknowledge, added for the CE5310's post-init storm, `docs/UKERNEL.md` §2).
+  Every event task runs it, including the EVENT_TIMER task at 1 kHz
+  (`UKERNEL_TIMER_HZ`, `pvrsgx_fw.c`).
+- So if the invalidate completes and a timer (or kick or 3D-end) task
+  starts before the host's next read, the microkernel clears the master's b7.
+  The host never sees it, and the wait times out reading 0.
+- The image on the tablet declares features 0x82, without DCU_INVAL, so the
+  microkernel does not itself invalidate the DCU. That is the only
+  difference: its acknowledge alone is enough.
+
+The logs fit this:
+
+- **The master reads 0, both cores read b7.** The bank-0 clear does not
+  reach the cores' banks (the cores' b7 and b26 stay set though the
+  transfers' waits acknowledge them, `docs/porting/cores/sgx544-a31.md`),
+  so the cores keep the done the master lost.
+- **The rate depends on how late the host's reads are.** About 0.3% of
+  scenes in a single quiet quad process (regtime), and once every few
+  seconds with Weston and a client (w1), where the host's sleeping poll
+  wakes later.
+- **The "page-0 fault" is not a fault.** `BIF_INT_STAT` reads `0x00080000`
+  at these time-outs: b19 alone, with requestor 0 and fault address 0. The
+  real TA-store faults read `0x00090004` (requestor 0x4, type 1, b19 too).
+  So b19 is set in both cases, and the DCU time-out has no BIF fault at all;
+  the reset follows only because the pass failed.
+
+The working driver has no such race: its microkernel does the TA's kicks
+and the invalidates itself, so only one agent writes `EVENT_HOST_CLEAR2`.
+`docs/UKERNEL.md` ("At every kick") lists the stores and loads around a kick
+but no host-side DCU invalidate.
+
+**Is the invalidate needed at the first clear?** It came with the
+hardware's own first-kick order (`sgx544_ta_first_seq` b3). The DCU is
+the USSE data cache. It is on from init (`0x0814` = 0xffff,
+`sgx544_cache_on()`), and with a 0x82 image nothing else invalidates it
+while the device runs. So the TA's USSE loads in a scene, and the
+microkernel's own loads, could see lines from before the host wrote the
+memory. The A/B below tests it, rather than dropping it on reasoning alone.
+
+**The clocks:** `CLKGATESTATUS` reads 0 in the master and both cores at
+every time-out. With the race above, the invalidate is not stuck, so
+there's no reason to suspect gated clocks. The new before-snapshot will show
+whether the reading is the same before the invalidate.
+
+### 12.3 New parameters (module `powervr_sgx-glmark-c.ko`)
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `sgx544_ta_close_flush` | **1** (was 0) | the store after the closing kick (§11.2) |
+| `sgx544_ta_dcu_inval` | 1 | 0 leaves the first clear's `0x0810` invalidate and its wait out |
+| `sgx544_ta_dcu_wait_cores` | 1 | each core's b7 cleared through its own `EVENT_HOST_CLEAR2` first, then done is b7 on the master **or** on every core; a done on the cores alone logs `ta: DCU invalidate done on every core, not the master` (rate-limited); 0 is the old master-only wait |
+| `sgx544_ta_dcu_soft` | 0 | a wait that times out is logged and the scene goes on (no pass failure, no reset) |
+| `sgx544_ta_dcu_log` | 0 | b0: before each invalidate, the master's `EVENT_STATUS2`, `CLKGATESTATUS`, `BIF_INT_STAT` and each core's `EVENT_STATUS2`/`CLKGATESTATUS`, then the wait's time and result |
+
+At a time-out, the "before" snapshot and an "at the time-out" snapshot are
+always logged (`ta: DCU invalidate before: ...`, `... at the time-out: ...`).
+Then come the old status lines, unless `sgx544_ta_dcu_soft` is set. The time-out
+line now reads `ta: DCU invalidate timed out`, not `ta: cache invalidate
+timed out` (the TCU's `0x0808` wait keeps the old name).
+
+### 12.4 The next runs (8)
+
+The script is `scratchpad/gm-dcu/run.sh`. Each run loads `powervr_sgx-glmark-c.ko` with
+the render image (features 0x82). Weston runs use `tools/tablet/weston-run.sh` with
+`REUSE_MODULE=1`, as the bisect did.
+
+| Run | Client | Parameters (else the defaults) | What it answers |
+|---|---|---|---|
+| e0 | simple-egl, 60 s | `dcu_wait_cores=0` | baseline with close_flush on: expect about 10 DCU time-outs, as w1 |
+| e1 | simple-egl, 60 s | defaults | the fallback: no DCU time-out; `done on every core` lines count the master's lost bits |
+| e2 | simple-egl, 60 s | `dcu_wait_cores=0 dcu_soft=1` | the time-outs counted, with no reset: does the scene draw right when b7 was missed? |
+| e3 | simple-egl, 60 s | `dcu_inval=0` | is the invalidate needed? Watch for faults and wrong pixels |
+| q4 | three quads: 2048x1536, 800x600 (48 frames each), and 1024x768 single (200 frames) | defaults | the quad probe with both fixes: no store time-out and no DCU time-out |
+| g1 | glmark2 effect2d and pulsar under Weston | defaults | the score with both fixes |
+| d1a | glmark2-es2-drm, no Weston, off-screen, 800x600 | defaults | glmark2 alone |
+| d1b | as d1a | `close_flush=0` | close_flush against one process alone |
+
+**How glmark2-es2-drm picks the card.** `--winsys-options drm-device=PATH`
+names it. Unset, it scans udev for a `card*` whose parent has `boot_vga`
+(PCI only, so none on the A31). It then tries `drmOpen()` on a list of
+kernel driver names that includes `sun4i-drm` (the binary's strings). So the
+default should find sun4i-drm's card. The script names it anyway, taking the
+`card*` whose driver link is `sun4i-drm` from sysfs (card1 in the kmsro work,
+`sgx544-mesa-plan.md` §6). It renders through kmsro on `renderD128`, as
+kmscube does. It needs DRM master, so Weston must not be running; the
+script checks.
+
+**How to read them:**
+- **If e1 has no DCU time-out and some `done on every core` lines**, the
+  race is the cause and the fallback is the fix.
+- **If e1 still times out,** look at the before-snapshot: are the cores' b7
+  0 after the clear, and does it never come on either? Then the invalidate
+  really stalls, and e2 and e3 say whether the scene can do without it.

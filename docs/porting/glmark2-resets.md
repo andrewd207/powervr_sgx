@@ -885,8 +885,8 @@ What they show:
   before the invalidate starts. A wait that took the cores' b7 without
   clearing it would pass on stale bits.
 - **`CLKGATESTATUS` before the invalidate** reads `0x01000080` (master) or 0,
-  and on the cores `0x01000880`/`0x01000080`/0. It reads 0 everywhere at the
-  time-out. So nothing points to a gated clock stalling the invalidate.
+  on core 0 `0x01000080`, `0x01000880` or `0x00000880`, and on core 1
+  always 0. It reads 0 everywhere at the time-out. So nothing points to a gated clock stalling the invalidate.
 - **The resets glmark2 showed are gone** with both fixes on (g1, d1a), and
   the scores, 36 under Weston and 26 off-screen on DRM, are the first clean
   ones.

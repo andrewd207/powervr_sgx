@@ -10,9 +10,13 @@ they should under those semantics; it is no substitute for hwt tests on the
 hardware, which check the semantics themselves.
 
 Covered: mov, limm, movc (z/nz/ltz/gez, i32/f32), fmad, fsubflr, fminmax,
-fmaxmin, frcp, pck (f32/f16-free pairs: s16, u16, f32), test/testmask with
-fsub/fadd and the bitwise ALU ops, and/or/xor/shl/shr/asr (immediates with
-rot, inv), ima32 (hi, src2 negate), predicates, br to an offset.
+fmaxmin, frcp, pck (f32/f16-free pairs: s16, u16, f32; USSE2's colour pack),
+test/testmask with fsub/fadd and the bitwise ALU ops, and/or/xor/shl/shr/asr
+(immediates with rot, inv), ima32 (hi, src2 negate), predicates, br to an
+offset, and USSE2's float classes (fmul, fadd, fsub, fmax, fmin, ffrc, fma,
+frcp; testmask's dword true value 1.0 at h12_15=8, hardware).  ima32's
+src1 is its low 16 bits zero-extended and a testmask with an integer or
+bitwise ALU writes nothing (hardware).
 Not covered: F16/C10 operands, repeats of anything but the float classes'
 inc/moe, efo, fdual, smp, ld/st, phases.
 """
@@ -58,7 +62,11 @@ def s32(v):
 
 class Sim:
     def __init__(self, regs):
-        self.r = dict(regs)
+        self.r = {}
+        for bank, n in (("r", 128), ("pa", 128), ("o", 128), ("sa", 128), ("i", 4)):
+            for k in range(n):
+                self.r[(bank, k)] = 0
+        self.r.update(regs)
         self.p = [False] * 4
 
     def rd(self, o, step=0):
@@ -115,7 +123,7 @@ class Sim:
         a = [x for x in re.split(r",\s*", args) if x] if args else []
         base = op.split(".")[0]
         if base == "br":
-            return pc + int(a[0], 0)
+            return pc + int(a[0].lstrip('#'), 0)
         rpt = int(fl.get("rpt", 1))
         for k in range(rpt):
             st = [0, 0, 0, 0]
@@ -131,6 +139,8 @@ class Sim:
 
     def one(self, op, base, a, fl, st):
         parts = op.split(".")
+        if base == "fa440700":
+            return
         if base == "mov":
             self.wr(a[0], self.rd(a[1], st[1])[0], st[0])
         elif base == "limm":
@@ -148,25 +158,28 @@ class Sim:
             else:
                 raise NotImplementedError(op)
             self.wr(a[0], self.rd(a[2] if t else a[3], st[2 if t else 3])[0], st[0])
-        elif base in ("fmad", "fsubflr", "fminmax", "fmaxmin", "frcp"):
-            if base == "frcp":
-                x = self.fv(a[1], st[1])
-                r = math.inf if x == 0 else 1.0 / x
+        elif base in ("fmad", "fsubflr", "fminmax", "fmaxmin"):
+            x, y = self.fv(a[1], st[1]), self.fv(a[2], st[2])
+            if base == "fsubflr":
+                r = x - math.floor(y)
             else:
-                x, y = self.fv(a[1], st[1]), self.fv(a[2], st[2])
-                if base == "fsubflr":
-                    r = x - math.floor(y)
+                z = self.fv(a[3], st[3])
+                if base == "fmad":
+                    r = f(b(x * y)) + z
+                elif base == "fminmax":
+                    r = max(min(x, y), z)
                 else:
-                    z = self.fv(a[3], st[3])
-                    if base == "fmad":
-                        r = f(b(x * y)) + z
-                    elif base == "fminmax":
-                        r = max(min(x, y), z)
-                    else:
-                        r = min(max(x, y), z)
+                    r = min(max(x, y), z)
             self.wr(a[0], b(r), st[0])
         elif base == "pck":
-            self.pck(parts[1], parts[2], a, fl)
+            if len(parts) == 1:
+                self.colour_pck(a)
+            else:
+                self.pck(parts[1], parts[2], a, fl)
+        elif base in ("fmul", "fadd", "fsub", "fmax", "fmin", "ffrc", "frcp"):
+            self.falu2(base, a, fl, st)
+        elif base == "fma":
+            self.fma_op(a, fl, st)
         elif base in ("and", "or", "xor", "shl", "shr", "asr"):
             x = self.rd(a[1])[0]
             y, _, _, _, imm = self.rd(a[2])
@@ -193,33 +206,35 @@ class Sim:
             y = self.rd(a[2])
             e = self.rd(a[3])
             sgn = "sgn" in parts
-            # ASSUMED: immediates are 7-bit, signed with sgn (ISA.md, oracle)
-            yv = y[0]
-            if y[4] and sgn and yv & 0x40:
-                yv -= 0x80
+            # hardware: src0 and src2 are full 32-bit values; src1 is only its
+            # low 16 bits, zero-extended (.sgn does not sign-extend it)
+            yv = y[0] & 0xffff
             ev = e[0]
             if e[4] and sgn and ev & 0x40:
                 ev -= 0x80
-            xv = s32(x) if sgn else x
-            yv = s32(yv) if sgn and not y[4] else yv
+            xv = x
             ev = -ev if e[1] else ev
-            full = xv * yv + (s32(ev) if sgn else ev)
+            full = xv * yv + ev
             self.wr(a[0], full)
             hi = fl.get("hi")
             if hi:
                 self.r[("i", int(hi[1]))] = (full >> 32) & M32
         elif base in ("test", "testmask"):
             alu, cond = parts[1], parts[2]
-            if base == "test":
-                pd, x, y = a[0], a[1], a[2]
-            else:
-                pd, x, y = a[0], a[1], a[2]
+            pd, x, y = a[0], a[1], a[2]
+            # hardware: a testmask with an integer or bitwise ALU writes
+            # nothing; only the float group writes its 1.0 / 0.0
+            if base == "testmask" and alu not in ("fsub", "fadd"):
+                return
             r = self.alu(alu, x, y)
             t = self.cond(cond, r)
             if base == "test":
                 self.p[int(pd[1])] = t
             else:
-                w = {"byte": 0xff, "word": 0xffff, "dword": M32}[parts[3]]
+                if parts[3] == "dword" and fl.get("h12_15") == "8":
+                    w = 0x3f800000  # hardware: this word gives 1.0, not ~0
+                else:
+                    w = {"byte": 0xff, "word": 0xffff, "dword": M32}[parts[3]]
                 self.wr(pd, w if t else 0)
         elif base == "nop":
             pass
@@ -235,6 +250,111 @@ class Sim:
         yv = self.rd(y)[0]
         v = {"and": xv & yv, "or": xv | yv, "xor": xv ^ yv}[alu]
         return (v >> 31 == 1, v == 0)
+
+    def pair_lane(self, o, l):
+        o = o.strip()
+        neg = absf = False
+        while o.startswith("-") or o.startswith("|"):
+            if o.startswith("-"):
+                neg, o = not neg, o[1:]
+            else:
+                absf, o = True, o[1:]
+        m = re.match(r"([a-z]+)(\d+)(?:\.(x|y|z|w|vy))?$", o)
+        if not m:
+            raise NotImplementedError("pair operand " + o)
+        bank, n, sfx = m.group(1), int(m.group(2)), m.group(3)
+        if sfx == "x":
+            pass
+        elif sfx == "y":
+            n = n + 1
+        elif sfx == "vy":
+            n = n + l
+        elif sfx in ("z", "w"):
+            raise NotImplementedError("pair suffix " + sfx)
+        else:
+            n = n + l
+        v = self.r.get((bank, n))
+        if v is None:
+            raise KeyError(f"read of {bank}{n} before a write")
+        x = f(v)
+        if absf:
+            x = abs(x)
+        if neg:
+            x = -x
+        return x
+
+    def pair_dst(self, o, l, v, mask=False):
+        m = re.match(r"([a-z]+)(\d+)(?:\.(x|y|_))?$", o.strip())
+        if not m:
+            raise NotImplementedError("pair dst " + o)
+        bank, n, sfx = m.group(1), int(m.group(2)), m.group(3)
+        if mask:
+            if sfx == "x" and l != 0:
+                return
+            if sfx == "y" and l != 1:
+                return
+            if sfx == "_":
+                return
+        self.r[(bank, n + l)] = v & M32
+
+    def falu2(self, base, a, fl, st):
+        dst, sa = a[0], a[1]
+        sb = a[2] if len(a) > 2 else None
+        for l in range(2):
+            x = self.pair_lane(sa, l)
+            if base == "frcp":
+                self.pair_dst(dst, l, b(math.inf if x == 0 else 1.0 / x))
+                continue
+            y = self.pair_lane(sb, l)
+            if base == "fmul":
+                r = x * y
+            elif base == "fadd":
+                r = x + y
+            elif base == "fsub":
+                r = x - y
+            elif base == "fmax":
+                r = max(x, y)
+            elif base == "fmin":
+                r = min(x, y)
+            elif base == "ffrc":
+                r = x - math.floor(x) if math.isfinite(x) else x
+            self.pair_dst(dst, l, b(r))
+
+    def fma_op(self, a, fl, st):
+        dst, sa, sb, sc = a[0], a[1], a[2], a[3]
+        for l in range(2):
+            x = self.pair_lane(sa, l)
+            y = self.pair_lane(sb, l)
+            z = self.pair_lane(sc, l)
+            r = f(b(x * y)) + z
+            self.pair_dst(dst, l, b(r), mask=True)
+
+    def colour_pck(self, a):
+        dst, s1, s2 = a[0], a[1], a[2]
+        m = re.match(r"([a-z]+)(\d+)(?:\.([xyzw]{4}))?$", s1.strip())
+        if not m:
+            raise NotImplementedError("colour pck src " + s1)
+        bank1, n1, swz = m.group(1), int(m.group(2)), m.group(3) or "xyzw"
+        m2 = re.match(r"([a-z]+)(\d+)$", s2.strip())
+        if not m2:
+            raise NotImplementedError("colour pck src2 " + s2)
+        bank2, n2 = m2.group(1), int(m2.group(2))
+        lanes = [self.r.get((bank1, n1)), self.r.get((bank1, n1 + 1)),
+                 self.r.get((bank2, n2)), self.r.get((bank2, n2 + 1))]
+        out = 0
+        for k, ch in enumerate(swz):
+            v = lanes["xyzw".index(ch)]
+            if v is None:
+                raise KeyError("colour pck uninit lane")
+            x = f(v)
+            if not math.isfinite(x):
+                u = 0
+            else:
+                u = int(math.floor(x * 255.0 + 0.5))
+                u = max(0, min(255, u))
+            out |= u << (8 * k)
+        dm = re.match(r"([a-z]+)(\d+)$", dst.strip())
+        self.r[(dm.group(1), int(dm.group(2)))] = out & M32
 
     @staticmethod
     def cond(c, r):

@@ -1708,7 +1708,40 @@ s2_fop_ref(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref a,
 
 /* d = a * b + c, one lane (fma, class 0x00: hardware on USSE2). Its uses
  * here have an exact product, so whether it fuses does not matter. */
+static struct s2_ref
+s2_fma_ref(struct s2_ctx *s, struct s2_ref a, struct s2_ref b, struct s2_ref c)
+{
+   struct s2_ref pa = s2_lane0_r(s, a), pb = s2_lane0_r(s, b),
+                 pc = s2_lane0_r(s, c);
+   unsigned t = s2_new_vreg(s, 1);
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_FMA);
+
+   i->in.wmask = BIT(0);
+   i->dst = s2_vref(t, 0);
+   i->src[0] = pa;
+   i->in.src[0].lane = SGX2_ISA_LANE_XY;
+   i->src[1] = pb;
+   i->in.src[1].lane = SGX2_ISA_LANE_XY;
+   i->src[2] = pc;
+   i->in.src[2].lane = SGX2_ISA_LANE_XY;
+   return s2_vref(t, 0);
+}
+
 /* floor of a float, one lane: x - fract(x) (the backend's ffloor) */
+static struct s2_ref
+s2_floor_ref(struct s2_ctx *s, struct s2_ref x)
+{
+   struct s2_ref px = s2_lane0_r(s, x);
+   unsigned ft = s2_new_vreg(s, 1);
+   unsigned t = s2_new_vreg(s, 1);
+   struct s2_dst d = {.vreg = t, .base = 0, .mask = BIT(0)};
+   struct s2_ref ar[S2_LANES] = {px}, br[S2_LANES] = {s2_vref(ft, 0)};
+
+   s2_ffrc_word(s, s2_vref(ft, 0), px);
+   s2_falu_pair(s, SGX2_ISA_OPC_FSUB, &d, 0, BIT(0), ar, br, false);
+   return s2_vref(t, 0);
+}
+
 /* 0 / ~0 from a float boolean 1.0 / 0.0: 0.5 - x is negative for 1.0,
  * and asr 31 spreads its sign */
 static void
@@ -1808,8 +1841,77 @@ s2_select_mask(struct s2_ctx *s, struct s2_ref d, struct s2_ref x,
 
 /* float -> int, truncating toward zero: floor(|x|) with x's sign, then
  * the two 16-bit halves out of 2^23 + v (exact) as bits */
+static void
+s2_f2i(struct s2_ctx *s, struct s2_ref d, nir_alu_instr *alu, unsigned ch)
+{
+   struct s2_ref x = s2_alu_src(s, alu, 0, ch);
+   struct s2_ref ax = x;
+   struct s2_ref a = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref sm = s2_vref(s2_new_vreg(s, 1), 0);
+
+   ax.abs = true;
+   ax.neg = false;
+   s2_copy(s, a, ax);
+   struct s2_ref m = s2_floor_ref(s, a);
+   s2_bitop_into(s, SGX2_ISA_OPC_ASR, sm, x, S2_INT_SHIFT_MAX);
+   struct s2_ref c_2m16 = s2_limm_reg(s, S2_F32_2M16_BITS);
+   struct s2_ref hf = s2_fop_ref(s, SGX2_ISA_OPC_FMUL, m, c_2m16);
+   struct s2_ref hi = s2_floor_ref(s, hf);
+   struct s2_ref c_neg = s2_limm_reg(s, S2_F32_NEG_2P16_BITS);
+   struct s2_ref lo = s2_fma_ref(s, hi, c_neg, m);
+   struct s2_ref c2p23 = s2_limm_reg(s, S2_F32_2P23_BITS);
+   struct s2_ref hb_f = s2_fop_ref(s, SGX2_ISA_OPC_FADD, hi, c2p23);
+   struct s2_ref hb = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref lb_f = s2_fop_ref(s, SGX2_ISA_OPC_FADD, lo, c2p23);
+   struct s2_ref lb = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref u = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref t = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref one = s2_limm_reg(s, S2_INT_ONE);
+
+   s2_bitop_into(s, SGX2_ISA_OPC_SHL, hb, hb_f, 16);
+   s2_bitop_into(s, SGX2_ISA_OPC_AND, lb, lb_f, S2_INT_LOW16);
+   s2_bitwise(s, SGX2_ISA_OPC_OR, u, hb, lb, false);
+   s2_bitwise(s, SGX2_ISA_OPC_XOR, t, u, sm, false);
+   s2_ima32(s, d, t, one, sm, true); /* (u ^ s) - s */
+}
+
 /* int -> float: the high 16 bits (signed or not) * 65536 + the low 16
  * bits, each exact; the high half comes out of 2^23 + v */
+static void
+s2_i2f(struct s2_ctx *s, struct s2_ref d, nir_alu_instr *alu, unsigned ch,
+       bool sgn)
+{
+   struct s2_ref a = s2_int_src(s, s2_alu_src(s, alu, 0, ch));
+   struct s2_ref c2p23 = s2_limm_reg(s, S2_F32_2P23_BITS);
+   struct s2_ref hiu = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref lou = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref hif_u = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref lof_u = s2_vref(s2_new_vreg(s, 1), 0);
+
+   s2_bitop_into(s, SGX2_ISA_OPC_SHR, hiu, a, 16);
+   s2_bitop_into(s, SGX2_ISA_OPC_AND, lou, a, S2_INT_LOW16);
+   s2_bitwise(s, SGX2_ISA_OPC_OR, hif_u, hiu, c2p23, false);
+   s2_bitwise(s, SGX2_ISA_OPC_OR, lof_u, lou, c2p23, false);
+   struct s2_ref hif = s2_fop_ref(s, SGX2_ISA_OPC_FSUB, hif_u, c2p23);
+   struct s2_ref lof = s2_fop_ref(s, SGX2_ISA_OPC_FSUB, lof_u, c2p23);
+   struct s2_ref hi_s = hif;
+
+   if (sgn) {
+      struct s2_ref sm = s2_vref(s2_new_vreg(s, 1), 0);
+      struct s2_ref sf = s2_vref(s2_new_vreg(s, 1), 0);
+      struct s2_ref one_f = s2_limm_reg(s, S2_F32_ONE_BITS);
+      struct s2_ref c_neg = s2_limm_reg(s, S2_F32_NEG_2P16_BITS);
+
+      s2_bitop_into(s, SGX2_ISA_OPC_ASR, sm, a, S2_INT_SHIFT_MAX);
+      s2_bitwise(s, SGX2_ISA_OPC_AND, sf, sm, one_f, false);
+      hi_s = s2_fma_ref(s, sf, c_neg, hif);
+   }
+   struct s2_ref c_2p16 = s2_limm_reg(s, S2_F32_2P16_BITS);
+   struct s2_ref r = s2_fma_ref(s, hi_s, c_2p16, lof);
+
+   s2_copy(s, d, r);
+}
+
 /* one component of an integer or boolean ALU op */
 static void
 s2_emit_int_op(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
@@ -1916,6 +2018,24 @@ s2_emit_int_op(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
       }
       case nir_op_b32csel:
          s2_select_mask(s, dst, b, c, a);
+         break;
+      case nir_op_b2f32:
+         s2_bitwise(s, SGX2_ISA_OPC_AND, dst, a,
+                    s2_limm_reg(s, S2_F32_ONE_BITS), false);
+         break;
+      case nir_op_b2i32:
+         s2_bitwise(s, SGX2_ISA_OPC_AND, dst, a,
+                    s2_limm_reg(s, S2_INT_ONE), false);
+         break;
+      case nir_op_i2f32:
+         s2_i2f(s, dst, alu, ch, true);
+         break;
+      case nir_op_u2f32:
+         s2_i2f(s, dst, alu, ch, false);
+         break;
+      case nir_op_f2i32:
+      case nir_op_f2u32:
+         s2_f2i(s, dst, alu, ch);
          break;
       default:
          UNREACHABLE("not an integer op");
@@ -2075,6 +2195,12 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
    case nir_op_feq32:
    case nir_op_fneu32:
    case nir_op_b32csel:
+   case nir_op_b2f32:
+   case nir_op_b2i32:
+   case nir_op_i2f32:
+   case nir_op_u2f32:
+   case nir_op_f2i32:
+   case nir_op_f2u32:
       s2_emit_int_op(s, alu, &d);
       return;
    case nir_op_fcsel:

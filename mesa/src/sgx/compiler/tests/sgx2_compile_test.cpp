@@ -2476,6 +2476,134 @@ TEST_F(sgx2_compile_test, int_inot)
       "or o0, r0, #0 [skipinv]\n"
    );
 }
+TEST_F(sgx2_compile_test, int_b2f32)
+{
+   int_begin();
+   int_store(nir_b2f32(&b, int_x()));
+   expect_text(
+      "limm r0, #1065353216 [skipinv]\n"
+      "and r2, pa0, r0 [skipinv]\n"
+      "or o0, r2, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_b2i32)
+{
+   int_begin();
+   int_store(nir_b2i32(&b, int_x()));
+   expect_text(
+      "limm r0, #1 [skipinv]\n"
+      "and r2, pa0, r0 [skipinv]\n"
+      "or o0, r2, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_i2f32)
+{
+   int_begin();
+   int_store(nir_i2f32(&b, int_x()));
+   expect_text(
+      "limm r0, #16 [skipinv]\n"
+      "shr r2, pa0, r0 [skipinv]\n"
+      "limm r0, #1258291200 [skipinv]\n"
+      "or r4, r2, r0 [skipinv]\n"
+      "fsub r2, r4, r0\n"
+      "limm r4, #65535 [skipinv]\n"
+      "and r6, pa0, r4 [skipinv]\n"
+      "or r4, r6, r0 [skipinv]\n"
+      "fsub r6, r4, r0\n"
+      "limm r0, #31 [skipinv]\n"
+      "asr r4, pa0, r0 [skipinv]\n"
+      "limm r0, #1065353216 [skipinv]\n"
+      "and r8, r4, r0 [skipinv]\n"
+      "limm r0, #3347054592 [skipinv]\n"
+      "fma r4.x, r8, r0, r2\n"
+      "limm r0, #1199570944 [skipinv]\n"
+      "fma r2.x, r4, r0, r6\n"
+      "or r0, r2, #0 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_u2f32)
+{
+   int_begin();
+   int_store(nir_u2f32(&b, int_x()));
+   expect_text(
+      "limm r0, #1258291200 [skipinv]\n"
+      "limm r2, #16 [skipinv]\n"
+      "shr r4, pa0, r2 [skipinv]\n"
+      "limm r2, #65535 [skipinv]\n"
+      "and r6, pa0, r2 [skipinv]\n"
+      "or r2, r4, r0 [skipinv]\n"
+      "or r4, r6, r0 [skipinv]\n"
+      "fsub r6, r2, r0\n"
+      "fsub r2, r4, r0\n"
+      "limm r0, #1199570944 [skipinv]\n"
+      "fma r4.x, r6, r0, r2\n"
+      "or r0, r4, #0 [skipinv]\n"
+      "or o0, r0, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_f2i32)
+{
+   int_begin();
+   int_store(nir_f2i32(&b, int_x()));
+   expect_text(
+      "limm r0, #2147483647 [skipinv]\n"
+      "and r2, pa0, r0 [skipinv]\n"
+      "ffrc r0, r2, r2 [h2=0 h9_11=7]\n"
+      "fsub r4, r2, r0\n"
+      "limm r0, #931135488 [skipinv]\n"
+      "fmul r2, r4, r0\n"
+      "ffrc r0, r2, r2 [h2=0 h9_11=7]\n"
+      "fsub r6, r2, r0\n"
+      "limm r0, #1258291200 [skipinv]\n"
+      "limm r2, #3347054592 [skipinv]\n"
+      "fma r8.x, r6, r2, r4\n"
+      "fadd r2, r8, r0\n"
+      "fadd r4, r6, r0\n"
+      "limm r0, #65535 [skipinv]\n"
+      "and r6, r2, r0 [skipinv]\n"
+      "limm r0, #16 [skipinv]\n"
+      "shl r2, r4, r0 [skipinv]\n"
+      "or r0, r2, r6 [skipinv]\n"
+      "limm r2, #31 [skipinv]\n"
+      "asr r4, pa0, r2 [skipinv]\n"
+      "xor r2, r0, r4 [skipinv]\n"
+      "limm r0, #1 [skipinv]\n"
+      "ima32 r6, r2, r0, -r4 [skipinv]\n"
+      "or o0, r6, #0 [skipinv]\n"
+   );
+}
+TEST_F(sgx2_compile_test, int_f2u32)
+{
+   int_begin();
+   int_store(nir_f2u32(&b, int_x()));
+   expect_text(
+      "limm r0, #2147483647 [skipinv]\n"
+      "and r2, pa0, r0 [skipinv]\n"
+      "ffrc r0, r2, r2 [h2=0 h9_11=7]\n"
+      "fsub r4, r2, r0\n"
+      "limm r0, #931135488 [skipinv]\n"
+      "fmul r2, r4, r0\n"
+      "ffrc r0, r2, r2 [h2=0 h9_11=7]\n"
+      "fsub r6, r2, r0\n"
+      "limm r0, #1258291200 [skipinv]\n"
+      "limm r2, #3347054592 [skipinv]\n"
+      "fma r8.x, r6, r2, r4\n"
+      "fadd r2, r8, r0\n"
+      "fadd r4, r6, r0\n"
+      "limm r0, #65535 [skipinv]\n"
+      "and r6, r2, r0 [skipinv]\n"
+      "limm r0, #16 [skipinv]\n"
+      "shl r2, r4, r0 [skipinv]\n"
+      "or r0, r2, r6 [skipinv]\n"
+      "limm r2, #31 [skipinv]\n"
+      "asr r4, pa0, r2 [skipinv]\n"
+      "xor r2, r0, r4 [skipinv]\n"
+      "limm r0, #1 [skipinv]\n"
+      "ima32 r6, r2, r0, -r4 [skipinv]\n"
+      "or o0, r6, #0 [skipinv]\n"
+   );
+}
 /* bcsel on a 0 / ~0 boolean: cond a, then b, else ~b */
 TEST_F(sgx2_compile_test, int_b32csel)
 {

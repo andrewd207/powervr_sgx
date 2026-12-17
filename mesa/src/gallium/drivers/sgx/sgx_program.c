@@ -6665,10 +6665,12 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
 #define SGX_SPEC_BLEND_WORDS 8u
+/* the per-unit texture flags a specialisation's key holds (srgb, not_bgra) */
+#define SGX_SPEC_FLAG_WORDS  2u
 
 /* a specialisation's key: the constant buffer dwords the program read, then, for each texture unit
  * its dependent reads took, whether the unit had words and the four of them, then the blend
- * epilogue's state and colour */
+ * epilogue's state and colour, then the per-unit texture flags */
 static unsigned
 spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, const uint32_t *cb,
          unsigned avail, uint32_t *key)
@@ -6692,6 +6694,8 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->blend.alpha_src;
    key[n_key++] = spec->blend.alpha_dst;
    key[n_key++] = spec->blend.colour;
+   key[n_key++] = spec->srgb;
+   key[n_key++] = spec->not_bgra;
    return n_key;
 }
 
@@ -6807,6 +6811,36 @@ sgx544_blend_options(const struct sgx_context *ctx, struct sgx2_blend *b)
    return true;
 }
 
+/* A USSE2 fragment program's per-unit texture flags: the units bound to an
+ * sRGB view (decoded in the shader, lower_srgb), and the units whose texel is
+ * not in the colour's channel order (sgx544_tex_raw_is_colour: the compiler's
+ * tex_bgra bit).  The vertex stage samples nothing on the SGX544. */
+static void
+sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
+                 uint32_t *srgb, uint32_t *not_bgra)
+{
+   const nir_shader *nir = so->nir;
+   uint32_t s = 0, nb = 0;
+   unsigned unit;
+
+   *srgb = *not_bgra = 0;
+   if (!nir || nir->info.stage != MESA_SHADER_FRAGMENT)
+      return;
+   BITSET_FOREACH_SET (unit, nir->info.textures_used, PIPE_MAX_SAMPLERS) {
+      const struct pipe_sampler_view *v =
+         unit < PIPE_MAX_SHADER_SAMPLER_VIEWS ? ctx->views[unit] : NULL;
+
+      if (!v || !v->texture)
+         continue;
+      if (util_format_is_srgb(v->format))
+         s |= 1u << unit;
+      if (!sgx544_tex_raw_is_colour(v->format))
+         nb |= 1u << unit;
+   }
+   *srgb = s;
+   *not_bgra = nb;
+}
+
 bool
 sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
 {
@@ -6814,13 +6848,15 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
    const uint32_t *cb = (const uint32_t *)sgx_draw_constants(ctx, stage);
    const struct pipe_constant_buffer *cbuf = &ctx->constants[stage];
    unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
-   uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * SGX_SPEC_TEX_WORDS +
-                 SGX_SPEC_BLEND_WORDS];
+   uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * (1 + SGX_SPEC_TEX_WORDS) +
+                 SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS];
    unsigned n_key = 0;
    struct sgx_usse2_spec spec = {.values = cb, .n_values = avail, .specialised = true};
 
-   if (stage == MESA_SHADER_FRAGMENT)
+   if (stage == MESA_SHADER_FRAGMENT) {
       sgx544_blend_options(ctx, &spec.blend);
+      sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra);
+   }
 
    /* the texture words of the units the shader samples (a dependent read loads them as
     * immediates); a unit with no texture the SGX544 samples has none, and a read of it fails */
@@ -6864,8 +6900,8 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
 
    /* made again, for these values */
    ctx->usse2_spec = spec;
-   bool ok = compile_shader(ctx, so, so->nir, fs_vary, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0, 0,
-                            0, false, false);
+   bool ok = compile_shader(ctx, so, so->nir, fs_vary, spec.srgb, 0, NULL, spec.not_bgra, NULL,
+                            false, 0, NULL, 0, 0, 0, 0, false, false);
    memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
    /* (what it reads is known now: the key is of those; a program that failed for want of a
     * texture is tried again only when a unit it samples changes, so it keeps the key of them all) */

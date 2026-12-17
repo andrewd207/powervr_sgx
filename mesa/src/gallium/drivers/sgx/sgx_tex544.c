@@ -37,12 +37,22 @@ static const struct {
 } formats[] = {
    {PIPE_FORMAT_R8G8B8A8_UNORM,
     {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
+   /* an sRGB format is its linear twin here: the fragment program decodes
+    * what it samples (nir_lower_tex's lower_srgb, sgx_usse2_specialize's key) */
+   {PIPE_FORMAT_R8G8B8A8_SRGB,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
    /* the bytes as they are: a B, G, R, A texture reads back in the colour output's own order */
    {PIPE_FORMAT_B8G8R8A8_UNORM,
     {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
+   {PIPE_FORMAT_B8G8R8A8_SRGB,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
    {PIPE_FORMAT_B8G8R8X8_UNORM,
     {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, true, 4, 1, 1}},
+   {PIPE_FORMAT_B8G8R8X8_SRGB,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, true, 4, 1, 1}},
    {PIPE_FORMAT_R8G8B8X8_UNORM,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, true, 4, 1, 1}},
+   {PIPE_FORMAT_R8G8B8X8_SRGB,
     {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, true, 4, 1, 1}},
    {PIPE_FORMAT_B5G6R5_UNORM,
     {SGX544_T1_FORMAT_VAL_RGB565, SGX544_T3_SELECT_VAL_PACKED16, false, false, 2, 1, 1}},
@@ -52,7 +62,11 @@ static const struct {
     {SGX544_T1_FORMAT_VAL_ARGB1555, SGX544_T3_SELECT_VAL_PACKED16, false, false, 2, 1, 1}},
    {PIPE_FORMAT_L8A8_UNORM,
     {SGX544_T1_FORMAT_VAL_LA88, SGX544_T3_SELECT_VAL_L_TO_RGB_A, false, false, 2, 1, 1}},
+   {PIPE_FORMAT_L8A8_SRGB,
+    {SGX544_T1_FORMAT_VAL_LA88, SGX544_T3_SELECT_VAL_L_TO_RGB_A, false, false, 2, 1, 1}},
    {PIPE_FORMAT_L8_UNORM,
+    {SGX544_T1_FORMAT_VAL_L8_A8_OTHER, SGX544_T3_SELECT_VAL_L_TO_RGB_A1, false, false, 1, 1, 1}},
+   {PIPE_FORMAT_L8_SRGB,
     {SGX544_T1_FORMAT_VAL_L8_A8_OTHER, SGX544_T3_SELECT_VAL_L_TO_RGB_A1, false, false, 1, 1, 1}},
    {PIPE_FORMAT_A8_UNORM,
     {SGX544_T1_FORMAT_VAL_L8_A8_OTHER, SGX544_T3_SELECT_VAL_A_ALONE, false, false, 1, 1, 1}},
@@ -79,7 +93,9 @@ sgx544_tex_bgr_order(enum pipe_format format)
 {
    switch (format) {
    case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
    case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_SRGB:
    case PIPE_FORMAT_B5G6R5_UNORM:
    case PIPE_FORMAT_B4G4R4A4_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
@@ -95,7 +111,9 @@ sgx544_tex_raw_is_colour(enum pipe_format format)
 {
    switch (format) {
    case PIPE_FORMAT_L8A8_UNORM:
+   case PIPE_FORMAT_L8A8_SRGB:
    case PIPE_FORMAT_L8_UNORM:
+   case PIPE_FORMAT_L8_SRGB:
    case PIPE_FORMAT_A8_UNORM:
       /* the channels 0 and 2 hold the same value, so either order is the colour's */
       return true;

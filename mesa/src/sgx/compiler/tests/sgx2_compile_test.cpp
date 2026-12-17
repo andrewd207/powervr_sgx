@@ -1642,6 +1642,192 @@ TEST_F(sgx2_compile_test, texture_sample_times_const)
    EXPECT_EQ(t.find(".wwww"), std::string::npos) << t;
 }
 
+/* an sRGB sample: the lowering (nir_lower_tex's lower_srgb, as the driver asks
+ * for an sRGB view) decodes the RGB channels with the standard curve; the
+ * alpha is left as it is */
+TEST_F(sgx2_compile_test, texture_srgb_decode)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   nir_def *t = tex_of(b, smp, nir_load_var(&b, uv));
+   colour(t);
+   nir_lower_tex_options to = {.lower_srgb = 1u};
+   ASSERT_TRUE(nir_lower_tex(b.shader, &to));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "or r0, pa1, #0 [skipinv]\n"
+      "pck r2.x, r0.xxxx, r0 [h7_8=3 h9_11=5 h16=1]\n"
+      "pck r4.x, pa0.yyyy, pa0 [h7_8=3 h9_11=5 h16=1]\n"
+      "or r6, r2, #0 [skipinv]\n"
+      "or r7, r4, #0 [skipinv]\n"
+      "limm r8, #1033798545 [skipinv]\n"
+      "limm r9, #1033798545 [skipinv]\n"
+      "fmul r10, r6, r8\n"
+      "pck r6.x, pa0.xxxx, pa0 [h7_8=3 h9_11=5 h16=1]\n"
+      "limm r8, #1033798545 [skipinv]\n"
+      "fmul r12, r6, r8\n"
+      "or r8, r2, #0 [skipinv]\n"
+      "or r9, r4, #0 [skipinv]\n"
+      "limm r14, #1029785518 [skipinv]\n"
+      "limm r15, #1029785518 [skipinv]\n"
+      "fadd r16, r8, r14\n"
+      "limm r8, #1029785518 [skipinv]\n"
+      "fadd r14, r6, r8\n"
+      "limm r8, #1064478575 [skipinv]\n"
+      "limm r9, #1064478575 [skipinv]\n"
+      "fmul r18, r16, r8\n"
+      "limm r8, #1064478575 [skipinv]\n"
+      "fmul r16, r14, r8\n"
+      "flog2 r8.x, r18.x\n"
+      "flog2 r8.y, r18.y\n"
+      "flog2 r14.x, r16.x\n"
+      "limm r16, #1075419546 [skipinv]\n"
+      "limm r17, #1075419546 [skipinv]\n"
+      "fmul r18, r8, r16\n"
+      "limm r8, #1075419546 [skipinv]\n"
+      "fmul r16, r14, r8\n"
+      "fexp2 r8.x, r18.x\n"
+      "fexp2 r8.y, r18.y\n"
+      "fexp2 r14.x, r16.x\n"
+      "limm r16, #1025879782 [skipinv]\n"
+      "testmask.fsub.ge.dword r18, r16, r2 [skipinv nosched h12_15=8]\n"
+      "or r2, r18, #0 [skipinv]\n"
+      "limm r16, #1025879782 [skipinv]\n"
+      "testmask.fsub.ge.dword r18, r16, r4 [skipinv nosched h12_15=8]\n"
+      "or r3, r18, #0 [skipinv]\n"
+      "limm r4, #1025879782 [skipinv]\n"
+      "testmask.fsub.ge.dword r16, r4, r6 [skipinv nosched h12_15=8]\n"
+      "limm r4, #1065353216 [skipinv]\n"
+      "limm r5, #1065353216 [skipinv]\n"
+      "fsub r6, r4, r2\n"
+      "limm r4, #1065353216 [skipinv]\n"
+      "fsub r18, r4, r16\n"
+      "fmul r4, r6, r8\n"
+      "fmul r6, r18, r14\n"
+      "fma r8, r2, r10, r4\n"
+      "fma r2.x, r16, r12, r6\n"
+      "limm r4, #0 [skipinv]\n"
+      "limm r5, #0 [skipinv]\n"
+      "fmax r6, r8, r4\n"
+      "limm r4, #0 [skipinv]\n"
+      "fmax r8, r2, r4\n"
+      "limm r2, #1065353216 [skipinv]\n"
+      "limm r3, #1065353216 [skipinv]\n"
+      "fmin r4, r6, r2\n"
+      "limm r2, #1065353216 [skipinv]\n"
+      "fmin r6, r8, r2\n"
+      "pck r2.x, r0.yyyy, r0 [h7_8=3 h9_11=5 h16=1]\n"
+      "or r0, r4, #0 [skipinv]\n"
+      "or r1, r5, #0 [skipinv]\n"
+      "or r4, r6, #0 [skipinv]\n"
+      "or r5, r2, #0 [skipinv]\n"
+      "pck o0, r0.zyxw, r4\n"
+   ));
+}
+
+/* only the units the key marks sRGB are decoded: unit 0 stays linear, unit 1
+ * is decoded, and both texels are unpacked from packed U8 (two samples) */
+TEST_F(sgx2_compile_test, texture_srgb_decode_unit_one_only)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *uw = varying("uw", 2, VARYING_SLOT_VAR1);
+   nir_variable *s0 = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   nir_variable *s1 = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t2", -1);
+
+   s1->data.binding = 1;
+   s1->data.explicit_binding = true;
+   colour(nir_fadd(&b, tex_of(b, s0, nir_load_var(&b, uv)),
+                   tex_of(b, s1, nir_load_var(&b, uw))));
+   nir_lower_tex_options to = {.lower_srgb = 1u << 1};
+   ASSERT_TRUE(nir_lower_tex(b.shader, &to));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "or r0, pa1, #0 [skipinv]\n"
+      "pck r2.x, r0.xxxx, r0 [h7_8=3 h9_11=0 h16=1]\n"
+      "or r4, r2, #0 [skipinv]\n"
+      "or r6, r2, #0 [skipinv]\n"
+      "limm r8, #1025879782 [skipinv]\n"
+      "testmask.fsub.ge.dword r10, r8, r2 [skipinv nosched h12_15=8]\n"
+      "or r2, r10, #0 [skipinv]\n"
+      "pck r8.x, r0.yyyy, r0 [h7_8=3 h9_11=0 h16=1]\n"
+      "or r5, r8, #0 [skipinv]\n"
+      "or r7, r8, #0 [skipinv]\n"
+      "limm r10, #1033798545 [skipinv]\n"
+      "limm r11, #1033798545 [skipinv]\n"
+      "fmul r12, r4, r10\n"
+      "limm r4, #1029785518 [skipinv]\n"
+      "limm r5, #1029785518 [skipinv]\n"
+      "fadd r10, r6, r4\n"
+      "limm r4, #1064478575 [skipinv]\n"
+      "limm r5, #1064478575 [skipinv]\n"
+      "fmul r6, r10, r4\n"
+      "flog2 r4.x, r6.x\n"
+      "flog2 r4.y, r6.y\n"
+      "limm r6, #1075419546 [skipinv]\n"
+      "limm r7, #1075419546 [skipinv]\n"
+      "fmul r10, r4, r6\n"
+      "fexp2 r4.x, r10.x\n"
+      "fexp2 r4.y, r10.y\n"
+      "limm r6, #1025879782 [skipinv]\n"
+      "testmask.fsub.ge.dword r10, r6, r8 [skipinv nosched h12_15=8]\n"
+      "or r3, r10, #0 [skipinv]\n"
+      "limm r6, #1065353216 [skipinv]\n"
+      "limm r7, #1065353216 [skipinv]\n"
+      "fsub r8, r6, r2\n"
+      "fmul r6, r8, r4\n"
+      "fma r4, r2, r12, r6\n"
+      "limm r2, #0 [skipinv]\n"
+      "limm r3, #0 [skipinv]\n"
+      "fmax r6, r4, r2\n"
+      "limm r2, #1065353216 [skipinv]\n"
+      "limm r3, #1065353216 [skipinv]\n"
+      "fmin r4, r6, r2\n"
+      "or r2, r4, #0 [skipinv]\n"
+      "or r3, r5, #0 [skipinv]\n"
+      "pck r4.x, r0.zzzz, r0 [h7_8=3 h9_11=0 h16=1]\n"
+      "pck r6.x, r0.wwww, r0 [h7_8=3 h9_11=0 h16=1]\n"
+      "limm r0, #1033798545 [skipinv]\n"
+      "fmul r8, r4, r0\n"
+      "limm r0, #1029785518 [skipinv]\n"
+      "fadd r10, r4, r0\n"
+      "limm r0, #1064478575 [skipinv]\n"
+      "fmul r12, r10, r0\n"
+      "flog2 r0.x, r12.x\n"
+      "limm r10, #1075419546 [skipinv]\n"
+      "fmul r12, r0, r10\n"
+      "fexp2 r0.x, r12.x\n"
+      "limm r10, #1025879782 [skipinv]\n"
+      "testmask.fsub.ge.dword r12, r10, r4 [skipinv nosched h12_15=8]\n"
+      "limm r4, #1065353216 [skipinv]\n"
+      "fsub r10, r4, r12\n"
+      "fmul r4, r10, r0\n"
+      "fma r0.x, r12, r8, r4\n"
+      "limm r4, #0 [skipinv]\n"
+      "fmax r8, r0, r4\n"
+      "limm r0, #1065353216 [skipinv]\n"
+      "fmin r4, r8, r0\n"
+      "or r0, r4, #0 [skipinv]\n"
+      "or r1, r6, #0 [skipinv]\n"
+      "or r4, pa0, #0 [skipinv]\n"
+      "pck r6.x, r4.xxxx, r4 [h7_8=3 h9_11=0 h16=1]\n"
+      "or r8, r6, #0 [skipinv]\n"
+      "pck r6.x, r4.yyyy, r4 [h7_8=3 h9_11=0 h16=1]\n"
+      "or r9, r6, #0 [skipinv]\n"
+      "fadd r6, r2, r8\n"
+      "pck r2.x, r4.zzzz, r4 [h7_8=3 h9_11=0 h16=1]\n"
+      "or r8, r2, #0 [skipinv]\n"
+      "pck r2.x, r4.wwww, r4 [h7_8=3 h9_11=0 h16=1]\n"
+      "or r9, r2, #0 [skipinv]\n"
+      "fadd r2, r0, r8\n"
+      "pck o0, r6.zyxw, r2\n"
+   ));
+}
+
 /* a unit that returns blue first (tex_bgra): the shader's red is channel 2, so its first move
  * reads the texel's second register (copied first) and its blue the first */
 TEST_F(sgx2_compile_test, texture_sample_blue_first_trades_red_and_blue)

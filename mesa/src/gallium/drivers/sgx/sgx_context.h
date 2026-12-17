@@ -199,6 +199,10 @@ struct sgx_usse2_spec {
    /* the texture words of each unit with a texture the SGX544 samples (bit n of tex_mask), for the
     * program's dependent reads (sgx_compile_options.dep_tex_words) */
    uint32_t tex_mask;
+   /* the units bound to an sRGB view, decoded in the shader after the sample
+    * (nir_lower_tex's lower_srgb), and the units whose texel's channel order is
+    * not the colour's (sgx544_tex_raw_is_colour: the compiler's tex_bgra bit) */
+   uint32_t srgb, not_bgra;
    bool specialised; /* made for a draw (the words are its); false: a trial at creation */
    uint32_t tex[SGX_SPEC_TEX_UNITS][SGX_SPEC_TEX_WORDS];
    /* the draw's blend epilogue (sgx544_blend_options); disabled when the

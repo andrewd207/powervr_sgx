@@ -785,9 +785,9 @@ sgx_tex_update_fprint(struct sgx_resource *res)
 {
    if (!res->texture)
       return;
-   if (res->shared || res->wrapped)
+   if (res->shared || res->wrapped || res->content_fprint == SGX_FPRINT_TEX_IMPORTED)
       res->content_fprint = SGX_FPRINT_TEX_IMPORTED;
-   else if (tex_fprint_is_gpu(res))
+   else if (tex_fprint_is_gpu(res) || res->content_fprint == SGX_FPRINT_TEX_GPU_WRITTEN)
       res->content_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
    else
       res->content_fprint = res->bo.map
@@ -799,14 +799,24 @@ sgx_tex_update_fprint(struct sgx_resource *res)
 void
 sgx_tex_update_cube0_fprint(struct sgx_resource *res, size_t bytes)
 {
-   if (res->shared || res->wrapped)
+   if (res->shared || res->wrapped || res->cube0_fprint == SGX_FPRINT_TEX_IMPORTED)
       res->cube0_fprint = SGX_FPRINT_TEX_IMPORTED;
-   else if (tex_fprint_is_gpu(res))
+   else if (tex_fprint_is_gpu(res) || res->cube0_fprint == SGX_FPRINT_TEX_GPU_WRITTEN)
       res->cube0_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
    else
       res->cube0_fprint = res->cube0.map
                              ? sgx_fprint_bytes(sgx_fprint_init(), res->cube0.map, bytes)
                              : 0;
+}
+
+void
+sgx_tex_fprint_inherit(struct sgx_resource *dst, const struct sgx_resource *src)
+{
+   if (src->content_fprint != SGX_FPRINT_TEX_GPU_WRITTEN &&
+       src->content_fprint != SGX_FPRINT_TEX_IMPORTED)
+      return;
+   dst->content_fprint = src->content_fprint;
+   dst->cube0_fprint = src->content_fprint;
 }
 
 uint32_t

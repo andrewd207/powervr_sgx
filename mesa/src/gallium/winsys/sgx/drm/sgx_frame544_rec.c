@@ -367,6 +367,7 @@ fprint_frame_context(uint64_t h, const struct sgxws_ctx *c, const struct sgxws_5
    uint32_t ta_term[SGX544_TA_WK_PDS_WORDS], ta_update[SGX544_TA_WK_PDS_WORDS];
    uint32_t ta_empty[SGX544_TA_DOUTU_PDS_WORDS];
    uint32_t tt[SGX544_TA_TERM_TASK_WORDS], te[SGX544_TA_EMPTY_TASK_WORDS];
+   uint32_t tframe[SGX544_TA_TERM_FRAME_WORDS];
    bool load = !s->colour_cleared && t->tex544[SGX544_TEX_T2_INDEX] &&
                !getenv(SGX544_NO_LOAD_ENV);
    uint32_t pctl = 0, bound, n;
@@ -480,6 +481,8 @@ fprint_frame_context(uint64_t h, const struct sgxws_ctx *c, const struct sgxws_5
    h = sgx_fprint_words(h, tt, n);
    n = sgx544_ta_empty_task(te);
    h = sgx_fprint_words(h, te, n);
+   sgx544_ta_terminate_frame(0, 0, 0, tframe);
+   h = sgx_fprint_words(h, tframe, SGX544_TA_TERM_FRAME_WORDS);
 
    /* the job's non-address fields */
    h = sgx_fprint_f32(h, s->depth_write ? s->depth : SGX544_BG_DEPTH);

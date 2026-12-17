@@ -538,15 +538,26 @@ static void
 test_nosubmit(void)
 {
    struct draw_params p = {0};
-   struct run_result a;
+   struct run_result real, a;
 
    params_default(&p);
+   run_draw(&p, 0, false, &real);
    run_draw(&p, 0, true, &a);
    CHECK(a.kicks == 0, "nosubmit kicked %u times", a.kicks);
    CHECK(a.waits == 0, "nosubmit waited %u times", a.waits);
    CHECK(a.wait_rc == 0, "wait_idle returned %d", a.wait_rc);
    CHECK(a.done_seq == a.kicks_seq, "done_seq %u, kicks %u", a.done_seq, a.kicks_seq);
    CHECK(a.n_fprints == 1 && a.hash != 0, "nosubmit did not hash the job");
+   CHECK(a.hash == real.hash && a.n_fprints == real.n_fprints,
+         "nosubmit hash %016llx (%u), real %016llx (%u)",
+         (unsigned long long)a.hash, a.n_fprints, (unsigned long long)real.hash,
+         real.n_fprints);
+   p.clear = true;
+   run_draw(&p, 0, false, &real);
+   run_draw(&p, 0, true, &a);
+   CHECK(a.kicks == 0 && a.waits == 0, "nosubmit clear kicked or waited");
+   CHECK(a.hash == real.hash && a.n_fprints == real.n_fprints,
+         "nosubmit clear hash differs");
    printf("ok   nosubmit builds and hashes without a kick\n");
 }
 

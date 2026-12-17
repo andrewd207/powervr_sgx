@@ -713,9 +713,11 @@ What the logs (`scratchpad/regtime/res/*/dmesg.txt`) add:
   could also mean only that the master's copy of the event was missed, like
   `TA_FINISHED` in round 40. Neither is shown.
 - **The page-0 fault:** with requestor 0x0 and a fault address of 0, it is
-  not a TA access to a stale area. After a module load the area registers
-  are 0 (r7's log), but these runs had the area fix on (cmb3 has no fix,
-  yet faults at page 0 with no requestor are not TA-data accesses either).
+  not a TA-requestor fault on a TA-data page. After a module load the area
+  registers are 0 (r7's log), and the regtime module (cmb3) does not
+  set them, so a clear on a 0 area cannot be ruled out. But r6 had the
+  area fix on and showed the same time-out and page-0 fault, so the stale
+  areas are not its cause.
 
 How it fits the bisect:
 

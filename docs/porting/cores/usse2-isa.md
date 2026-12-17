@@ -2817,6 +2817,19 @@ for small values. An equality mask from the bitwise classes and shifts:
 x = a ^ b; ne = (x | −x) asr 31, where −x comes from the S2NEG ima32 above. **guess**
 (not run)
 
+**The bitwise test ALU in a loop exit against a run-time bound is wrong on hardware
+(observed, cause unknown).** The vertex-loop probe (`sgx_loop544`, SGX_NATIVE_INTS=1,
+2026-12-17) compiled `ige i, bound` as the direct `test.and.ge` on the `lt_parts` sign
+result. Against a run-time bound it exited at once (zero trips); the `test.and.lt` form
+was the same. With `SGX_VLOOP_MASKTEST` (the 0 / ~0 mask with `test.and.ne`) the dynamic
+loops instead ignored their bound, running 101 trips whether the bound was 3 or 101.
+The same direct `test.and.ge/lt/eq/ne` form in ordinary `if` conditions (`l`-`o` probe
+variants) passed. The constant-loop probe `k_const101_tiny_grid` also failed (got 3,
+want 255); `e`, `f` and `g` passed. `SGX_VLOOP_NOHOIST`, `SGX_VLOOP_NOLICM` and
+`SGX_VLOOP_NOIMM` changed none of these results. `tools/usc/usse_sim.py` predicts both
+forms should pass, so the simulator is wrong here (TODO in that file). The old mask +
+`test.fsub.ne` form works and is what the compiler keeps. **observed, cause unknown**
+
 **Shifts by a register count and the inverted bitwise forms work.** **confirmed**
 
 | # | word | r0, r1 | result |

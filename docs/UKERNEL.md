@@ -1397,6 +1397,49 @@ frames, with the emulator never hitting an unknown instruction and the final
 memory matching. Only then does it go to the box `srvinit` loads it on
 (step 5 of the task), under the recovery method the main session chooses.
 
+### What the model covers of the SGX544 findings of 2026-12-17
+
+The emulator runs the SGX545 and SGX530 images; the SGX544's USSE2 image is
+checked only statically (`ukernel/test_usse2.py`). These are the SGX544MP2
+facts of that day and where they stand in the PC checks. Every rule below is
+**observed** on hardware, not understood.
+
+- **Modelled: the DCU invalidate race** (`docs/porting/glmark2-resets.md`
+  §12.2, §12.5). `sgxsim.py`'s `DcuInvalModel` gives an MP's cores their own
+  `EVENT_STATUS2` beside bank 0: the host's `0x0810 = 1` raises the done bit
+  in bank 0 and every core, the microkernel's `EVENT_HOST_CLEAR2` clears bank
+  0 only, and a core's copy clears only through its own `EVENT_HOST_CLEAR2`.
+  Its `host_wait()` is the kernel's wait: master only, or the cores' bits
+  cleared first and the master's or every core's taken as done.
+  `test_emu.py` runs the real event entry (a timer task, the image's own done
+  bit, b10 on the SGX545) between the host's reads: the master-only wait loses
+  the bit, the cores' wait finds it, and skipping the first clear passes on
+  stale bits.
+- **Checked: the pixel control word** (`sgx544-a31.md`, "A window of 28
+  needs b24" and "b25 past 28"; `frag74-hang.md` on a31-frag74). Not a
+  microkernel matter, so not in this model: `sgx_frame544_test.c`'s
+  `pctl_known_hang()` flags a window of 28 with one DOUTI and a secondary
+  without b24, b25 past 28 with two or more DOUTIs (hung at 40, 52 and 56;
+  32 and 36 ran with it and are flagged anyway), and none of b22-24 past 28.
+  It is tested against the hardware's words, and every word
+  `sgx544_pctl_iterated()` builds must pass it. `usse_sim.py` does not model
+  the window or the word.
+- **Not modelled: the stuck TPC flush** (§11.1, §12.1). Stale tail-pointer
+  lines from another address space's scene make the store's TPC flush (b10)
+  never finish, with a BIF fault `0x00090004`; a store after the closing kick
+  cures it. The model raises b10 on every flush: it has no TA run, no
+  tail-pointer lines and no second address space, and the store is the host's.
+  A TODO at `sgxsim.py`'s TPC hook says so.
+- **Not modelled: `BIF_INT_STAT`.** `0x00080000` (b19, flush complete, alone)
+  is not a fault; real faults read `0x00090004` (§12.2). Nothing in the model
+  reads or raises it; the same TODO notes it for a later fault model.
+- **Not modelled: the TA wait.** The kernel's TA finish wait is a sleeping
+  poll of `ta_wait_ms` (2000 ms default); only the 10 ms handshakes
+  (`HANDSHAKE_POLLS`, 50 µs apart) are in `host_wait()`.
+- **Noted: the draw count.** `sgx_frame544_test.c` checks that a 129th draw
+  is refused (`SGX544_TA_DRAWS_MAX`); a31-draws, not merged, lifts the limit,
+  and the check is marked to go with it.
+
 ## 9. Open questions
 
 - The exact meaning of the `op0xff`/`op0x100` special instructions the

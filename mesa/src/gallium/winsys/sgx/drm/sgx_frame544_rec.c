@@ -53,6 +53,16 @@ sgx544_debug_pctl_or(void)
    return v ? (uint32_t)strtoul(v, NULL, 0) : 0;
 }
 
+/* SGX_FS_PCTL_CLEAR=0x... (a probe tool): bits cleared from it first, e.g. b25 (0x02000000)
+ * on a two-DOUTI program past 28, where the table's b25 is a guess */
+static uint32_t
+sgx544_debug_pctl_clear(void)
+{
+   const char *v = getenv("SGX_FS_PCTL_CLEAR");
+
+   return v ? (uint32_t)strtoul(v, NULL, 0) : 0;
+}
+
 /* sgxws_target.pbe_format of a BGRA8888 target (sgx_resource_target): the
  * one the SGX544's frames store, the programs' word as it is
  * (SGX544_EOT_R0_CHAN_VAL_TARGET) */
@@ -739,7 +749,7 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
       pctl = 0;
    if (r->n_sa)
       pctl |= SGX544_PCTL_SECONDARY_FLAG;
-   pctl |= sgx544_debug_pctl_or();
+   pctl = (pctl & ~sgx544_debug_pctl_clear()) | sgx544_debug_pctl_or();
    h = sgx_fprint_u32(h, pctl);
 
    /* the draw's TA state block and state task, addresses zeroed */
@@ -1230,9 +1240,11 @@ sgxws_544_build(struct sgxws_ctx *c)
                    r->fs_temps, pa_regs, pctl_iters, pds[SGX544_OBJ_PCTL_WORD],
                    sgx544_pctl_window_provisional(win_temps, pa_regs, pctl_iters) ? " (provisional)"
                                                                                   : "");
-      if (sgx544_debug_pctl_or()) {
-         pds[SGX544_OBJ_PCTL_WORD] |= sgx544_debug_pctl_or();
-         mesa_logi("sgx: SGX544: pixel control word 0x%08x (SGX_FS_PCTL_OR)", pds[SGX544_OBJ_PCTL_WORD]);
+      if (sgx544_debug_pctl_or() || sgx544_debug_pctl_clear()) {
+         pds[SGX544_OBJ_PCTL_WORD] =
+            (pds[SGX544_OBJ_PCTL_WORD] & ~sgx544_debug_pctl_clear()) | sgx544_debug_pctl_or();
+         mesa_logi("sgx: SGX544: pixel control word 0x%08x (SGX_FS_PCTL_OR, SGX_FS_PCTL_CLEAR)",
+                   pds[SGX544_OBJ_PCTL_WORD]);
       }
       pds[SGX544_OBJ_PRIMARY_WORD] = r->n_samples ? sgx544_pds_sized_word(pri_va, pri_data_words)
                                                       : sgx544_pds_primary_word(pri_va);

@@ -1170,6 +1170,13 @@ words; only those past it take a larger window. **open**: the provisional window
 32-36, 44-52, 60-68, 76-96) on hardware, and whether one DOUTI at 28 runs with b24
 alone (the stock's 24) or needs b22 as well.
 
+Later the same day (the a31-bigwin check lists, 957dd029): the 37-case list and the
+12-case b25 confirm list ran with no time-outs once b25 was dropped past 28 (sgx544-a31.md,
+"b25 past 28"); windows 32, 36, 40, 44, 52 and 56 ran. And the window-28 word is not a
+spilling matter: `random.all_features.fragment.74`, a one-DOUTI program with a secondary
+and no spilling, hung with the old 0x3803e000 and passes (0.40 s) with the table's
+0x3903e000 (b24). **hardware**. So every one-DOUTI program at a window of 28 needed b24.
+
 ## Group B: calibration
 
 | probe | body | measures |

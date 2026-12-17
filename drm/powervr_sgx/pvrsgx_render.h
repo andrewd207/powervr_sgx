@@ -43,6 +43,30 @@ struct pvrsgx_pb {
 	u32 ta_pages, zls_pages;
 	/** @fw_gen: The microkernel run (pvrsgx_device.fw_gen) it was last set up for. */
 	u32 fw_gen;
+	/**
+	 * @req_pages: The size the first context asked for (0: the default),
+	 * which later requests are checked against. With @halves the PB holds
+	 * twice that.
+	 */
+	u32 req_pages;
+	/**
+	 * @halves: The SGX544's PB is two halves, each the size asked for, that
+	 * alternate between render scenes (sgx544_pb_halves), so that one
+	 * scene's TA never takes a page the scene before it is still rendering
+	 * from (docs/porting/ta-3d-overlap.md).
+	 */
+	bool halves;
+};
+
+/**
+ * struct pvrsgx_pb_range - The pages and DPM thresholds one scene's TA is given.
+ * @first, @last: The free list's page indices.
+ * @ta_pages, @zls_pages: The TA's and the ZLS's thresholds.
+ * @pds_pages: The PDS threshold (0x0614 at the load).
+ */
+struct pvrsgx_pb_range {
+	u32 first, last;
+	u32 ta_pages, zls_pages, pds_pages;
 };
 
 struct pvrsgx_render_ctx {
@@ -89,6 +113,13 @@ struct pvrsgx_pb *pvrsgx_pb_get(struct pvrsgx_device *sdev, u32 req_pages);
 int pvrsgx_pb_map(struct pvrsgx_vm *vm, struct pvrsgx_pb *pb);
 /* The PB's free list in memory as new (pages first to last, linked in order) */
 void pvrsgx_pb_freelist_reset(struct pvrsgx_pb *pb);
+/* The same for the pages of @r alone; the other entries are not touched. */
+void pvrsgx_pb_freelist_reset_range(struct pvrsgx_pb *pb, const struct pvrsgx_pb_range *r);
+/* The number of halves of an SGX544 PB: 2 with sgx544_pb_halves, else 1. */
+#define PVRSGX_PB_HALVES		2
+#define PVRSGX_PB_WHOLE			1
+/* The pages and thresholds of half @half of @pb (the whole PB when it has no halves). */
+void pvrsgx_pb_range(const struct pvrsgx_pb *pb, u32 half, struct pvrsgx_pb_range *r);
 
 /* A render target's tiling numbers. */
 struct pvrsgx_rt_numbers {

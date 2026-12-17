@@ -565,6 +565,40 @@ instance *i*'s word 0 lands at base + *i* x stride, the stride and the largest
 *i* are the driver's numbers. A fault here is a page fault through sa8: the
 delivery or the `l` stride (beyond 1 MiB) is wrong, not the GPU.
 
+### First tablet run of `--probe-page-sa` (2026-12-17): the secondary faults
+
+The coordinator ran a31-spill 1f05ddb1 (the probe layout ahead of `-b sec`). A
+probe with no memory access, `or o0, sa8, #0` with `--probe-page-sa=8`,
+**faulted**: secondary words `3e001000 00000800 0 0 | 00002180 00000002 0 0 |
+070181a6 070401a5 af000000`, a page fault at 0x00004000, `BIF_INT_STAT`
+0x000d2000 (requestor b13, the PDS: sgx544-a31.md names b13 the PDS and b12
+the USSE code fetch; A1's store fault, 0x400, is b10, the DCU, the unit the
+USSE's memory operations go through), type 5; the render did not finish. A
+plain `limm r0; or o0, r0` probe gave 0x12345678 on every pixel.
+
+These eleven words are, word for word, `sgx544_pixel_secondary()`'s for one
+value (the draw path's, confirmed on hardware): row 0 the value and control
+`8 << 8`, row 1 the nop task's DOUTU words (0x2180, 2), code at word 8: DOUTA
+`0x070181a6` (src1 row 0, src2 24, selects 0 0 3 1), DOUTU `0x070401a5` (src1
+row 1), HALT. So the program's shape is not the difference. What differs is
+where it runs: a **transfer's background block** with b17, where no secondary
+has been seen to run (the stock transfer's pixel control has no b17, and the
+`--sec-probe` runs without it saw nothing), against the **draw's object
+secondary word**. Open, in the order to try:
+
+1. b17 alone in a transfer: the K probe with `-m 1=0x1803e000` (the base
+   line's `-b sec` secondary, DOUTU only). A fault there puts the cause in
+   running any secondary from a transfer's background, not in the DOUTA.
+2. Background word 0's data-size field (b28-31 with `-r`/`-b rows28`): with
+   `-v` the blit prints the background block; the draw's secondary word has
+   none, and a nonzero size moves where the PDS takes the code.
+
+Until then group A uses **`--probe-page-reg=6`**: the blit puts the page's
+address in r6 with a `limm` before the probe, so no secondary runs. The
+`*g.s` files are group A with r6 as the base (A1g, A2g, A4bg, A4cg, A5rg,
+A6g, A6wg), e.g.
+`BLIT=blitspill drm/tests/usse-probe/spill/run.sh A1g --probe-page-reg=6`.
+
 ## Group B: calibration
 
 | probe | body | measures |

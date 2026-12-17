@@ -157,6 +157,9 @@
  *              probe's loads and stores, its address in saN through a DOUTA of the secondary
  *              PDS program (pixel control b17 set too); after the render the page's nonzero
  *              dwords are printed (`probe page dword I (+0xB): 0xV`, then the count)
+ *   --probe-page-reg=N (SGX544, a probe tool) the same page, its address in rN (r0-r7) by a
+ *              `limm rN, #page [skipinv]` the blit adds before the probe's words: no
+ *              secondary program, no b17 (use it where --probe-page-sa's secondary faults)
  *   --probe-reps=N (a probe tool) the render N times (1..PROBE_REPS_MAX); prints the wall time of
  *              each submit-and-wait as min, median and max, and, when the module samples job
  *              times (a31-gputime's module: the blit sets its job_timing parameter for the
@@ -1224,6 +1227,12 @@ static struct buf secb;
 #define PROBE_DOUTA_CTL_REG_SHIFT	8	/* the DOUTA control word: the sa register from b8 */
 #define BG_PCTL_SECONDARY_FLAG	((uint32_t)BIT(17))	/* the pixel task sees the secondary's sa */
 static int probe_page_sa = -1;
+/*
+ * --probe-page-reg=N: the same page, its address put in rN by a `limm rN, #page [skipinv]` the
+ * blit adds to the probe after init='s limms: no secondary program, no b17.
+ */
+#define PROBE_PAGE_REG_MAX	(PROBE_TASK_TEMPS - 1u)
+static int probe_page_reg = -1;
 static struct buf pageb;
 
 /*
@@ -1385,6 +1394,12 @@ static uint32_t probe_build(void)
 		uint32_t w[PROBE_LIMM_WORDS];
 
 		sgxtex_usse2_limm(w, probe_init_reg[i], probe_init_val[i]);
+		probe_add(w[PROBE_LOW_WORD], w[PROBE_HIGH_WORD] | SKIPINV);
+	}
+	if (probe_page_reg >= 0) {	/* --probe-page-reg: the page's address in rN */
+		uint32_t w[PROBE_LIMM_WORDS];
+
+		sgxtex_usse2_limm(w, (uint32_t)probe_page_reg, pageb.va);
 		probe_add(w[PROBE_LOW_WORD], w[PROBE_HIGH_WORD] | SKIPINV);
 	}
 	for (uint32_t i = 0; i < probe_inst_n; i += PROBE_WORDS_PER_INST)
@@ -4120,6 +4135,7 @@ int main(int argc, char **argv)
 		{ "probe-reps", required_argument, NULL, 0x112 },
 		{ "probe-target", required_argument, NULL, 0x113 },
 		{ "probe-times", required_argument, NULL, 0x114 },
+		{ "probe-page-reg", required_argument, NULL, 0x115 },
 		{ 0 },
 	};
 
@@ -4180,6 +4196,13 @@ int main(int argc, char **argv)
 			probe_target_px = (uint32_t)strtoul(optarg, NULL, 0);
 			break;
 		case 0x114: probe_times_file = optarg; break;
+		case 0x115:	/* --probe-page-reg=N */
+			probe_page_reg = (int)strtoul(optarg, NULL, 0);
+			if (probe_page_reg > (int)PROBE_PAGE_REG_MAX) {
+				fprintf(stderr, "powervr_sgx_blit: --probe-page-reg takes r0-r%u\n", PROBE_PAGE_REG_MAX);
+				return 2;
+			}
+			break;
 		case 0x104:	/* --each=keys/keys/...: round r takes keys r (mod their number) */
 			pe3 = 1;
 			for (char *t = optarg, *e2; t && each_n < 64; t = e2 ? e2 + 1 : NULL) {
@@ -4522,18 +4545,20 @@ int main(int argc, char **argv)
 	 * probe_prog and uploads with the static programs (0x000-0x200, once: a later upload
 	 * below that end is refused). So the probe is read and built before programs().
 	 */
+	if (probe_page_sa >= 0 || probe_page_reg >= 0) {
+		/* before the probe's build (--probe-page-reg's limm) and programs() (the secondary) */
+		if (!core_cfg.usse2)
+			die("--probe-page-sa and --probe-page-reg are for the SGX544", EINVAL);
+		pageb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, PROBE_PAGE_BYTES);
+		memset(pageb.cpu, 0, PROBE_PAGE_BYTES);
+		printf("probe page at 0x%08x, its address in %s%d\n", pageb.va,
+		       probe_page_sa >= 0 ? "sa" : "r", probe_page_sa >= 0 ? probe_page_sa : probe_page_reg);
+	}
 	probe_early = probe_file && (copy_mode || (ta_mode && tex_mode));
 	if (probe_early) {	/* --ta --tex --probe too: usse2_clear() splices it into the --tex task */
 		if (probe_load())
 			return 2;
 		probe_build();
-	}
-	if (probe_page_sa >= 0) {	/* before programs(), which writes its address into the secondary task */
-		if (!core_cfg.usse2)
-			die("--probe-page-sa is for the SGX544", EINVAL);
-		pageb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, PROBE_PAGE_BYTES);
-		memset(pageb.cpu, 0, PROBE_PAGE_BYTES);
-		printf("probe page at 0x%08x, its address in sa%d\n", pageb.va, probe_page_sa);
 	}
 	programs();
 	if (cand) {

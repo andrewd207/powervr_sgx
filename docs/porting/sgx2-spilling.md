@@ -141,9 +141,12 @@ such a run as one **group**: a reload for any word in it goes before the
 group, a store after it.
 
 **What the allocator gets.** Phase 2 exposes, per pair, its interval (as now)
-and a sorted list of the instruction indices that touch it with a flag each for
-use, full definition and partial definition; from those the spiller derives
-next use and last use. The block-level data-flow form replaces the interval
+and a sorted list of the instruction indices that touch it, each with flags
+for a use, a definition and a predicated definition and with its loop depth
+(`struct s2_live`, `s2_live_build()`); from those the spiller derives next use
+and last use. Phase 2 does not yet tell a full write from a one-lane one: every
+write after the first is treated as partial (a reload before it), which is
+always correct and costs a load where the write covers both lanes. The block-level data-flow form replaces the interval
 rule in phase 3, behind a check that fitting programs keep their code.
 
 **Fitting programs keep their code.** Spilling and every later phase only run
@@ -264,10 +267,11 @@ other work. The phases after 2 move the spill code from "load, wait, use" to:
   issued after a store to the same address must see the stored data. Whether
   the hardware keeps a task's memory operations in order is not known for the
   SGX544 (the SGX545 is seen to: an instance's own loads read its earlier
-  stores, ISA.md "Instance slots"). Until probe A4 settles it, the spiller
-  keeps a minimum distance in words between a store and any load of the same
-  slot (`S2_SPILL_STORE_LOAD_MIN_WORDS`), and probe A4 also tells whether an
-  `idf` (the other fence) is needed in between. With slot reuse, the same holds
+  stores, ISA.md "Instance slots"). Phase 2 puts nothing between them (a reload can follow its store with only
+  the group in between); from phase 3 the spiller keeps a minimum distance in
+  words between a store and any load of the same slot until probe A4 settles
+  the order, and A4 also tells whether an `idf` (the other fence) is needed in
+  between. With slot reuse, the same holds
   for a store to a slot that an earlier reload of another value read: the
   reload's `wdf` must come before the new store.
 - **Deschedules and internal registers.** Each `wdf` lets the core switch to
@@ -581,4 +585,57 @@ occupancy rule (section 5).
 ## Status
 
 - **Phase 1** (this document and the plan): written.
-- **Phase 2:** in progress below.
+- **Phase 2** (2026-12-16): done, on the PC.
+  - `tools/usc/usse_sim.py` (the native-int branch's USSE2 simulator) models
+    `ld`, `st` and `wdf` with the two channels and poisoned registers;
+    `--self-test` checks the model (a missing `wdf`, one on the other channel,
+    a write over a pending load, a load left pending: all fail), `--compare`
+    runs a spilled program and the unspilled one on the same random inputs.
+  - `sgx2_compile.c`: `struct s2_live` and `s2_live_build()` (every touch of a
+    pair with its kind and loop depth, next use, last use),
+    `sgx2_liveness_selftest()`; `s2_window_budget()` (the window exactly as
+    the winsys checks it); `s2_spill()`: Belady choice weighted by loop depth,
+    spill everywhere, reloads into new vregs placed anywhere, `ld` then `wdf`
+    right before the group, `st` right after a write; groups keep an internal
+    register's run and a nosched word with its successor whole.
+    `sgx_compile_options.spill` turns it on (off by default: no scratch buffer
+    in the driver yet); `sgx_shader.spill_dwords` and `spill_sa` report it.
+  - Tests: `sgx2_compiler_test` passes all 78 (every golden unchanged; new:
+    the liveness self-test, shaders of about 30, 40 and 60 temporaries that
+    spill into the window with every load waited on before use, the same
+    shader over the window without the option, a fitting shader's words the
+    same with the option on). `meson test --suite sgx`: 14 of 14.
+  - dEQP compile survey (the GLES2 shader test files, `sgxc -2`, with the
+    window checked as the winsys does): 1633 of 1664 valid cases fit before,
+    **1651 with spilling** (the 18 more are every case over the window: the
+    `mat4` conversions and `functions.datatypes.mat4_*`, all fragment programs
+    with 16 or more iterated registers). Of the 3781 programs compiled, the
+    only 18 whose words changed are those 18 over-window fragment programs;
+    every program that fit before has identical words. In the simulator the
+    18 spilled programs agree with their unspilled versions on random inputs,
+    and the native-int work's dEQP harness gives the same verdict with and
+    without spilling (14 of the 18 pass; the other four fail the same way
+    unspilled, from that harness, not from spilling).
+  - The `operator.selection.*_ivec4` cases fit without spilling on this
+    branch (16 temporaries and 12 pa registers); they go over the window
+    only with the native-integer selection, which is on another branch.
+- **Phase 3, next:**
+  - liveness by blocks (data flow over the labels and branches), a full
+    write told from a one-lane one (no reload before it);
+  - reloads shared by neighbouring use groups while a pair stays free;
+    slot reuse by an interval scan over the spilled values' memory lifetimes;
+  - latency scheduling: spill code inserted before the regpress scheduler
+    runs, as nodes with `ld` to `wdf` to use edges, the `ld` hoisted as far as
+    the budget allows with independent words under it, reload groups
+    alternating DRC 0 and 1 with one `wdf` per group (two register sets in
+    flight and in use), stores right after their definitions; the store to
+    load distance rule until probe A4;
+  - the backend cost estimate (`sgxc -2` prints issue, exposed wait and total
+    cycles from `usse2.cost` plus the measured latencies) to compare
+    strategies on the survey's spilling programs.
+- **Phase 4:** rematerialisation (constants, uniforms, `pa` copies, one-word
+  functions of them) before any spill; conversion chains emitted channel by
+  channel.
+- **Phase 5 and the driver:** after the tablet runs of the plan: the scratch
+  buffer and its base in `spill_sa` (group A decides `l` or `a` mode and the
+  size rule), then the occupancy-aware target budget (group E).

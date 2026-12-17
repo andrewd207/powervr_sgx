@@ -1955,7 +1955,8 @@ static void eot_place(void)
 }
 
 /*
- * The secondary program into client memory: as sgxtex lays it out, or with -b sec
+ * The secondary program into client memory: with --probe-page-sa the probe layout (it
+ * wins over -b sec, which base lines carry); else as sgxtex lays it out, or with -b sec
  * (to test) DOUTU word 0, word 1, 0, 0 and the code at +0x10; then -d's words.
  * It has 0x40 bytes before the pixel-event program.
  */
@@ -1963,13 +1964,7 @@ static void secondary(const uint32_t *sec)
 {
 	uint32_t m[16] = {}, n;
 
-	if (cand & CAND_sec_flag) {
-		m[0] = sec[0];
-		m[1] = sec[1];
-		m[4] = sec[4];	/* DOUTU; HALT */
-		m[5] = sec[5];
-		n = 6;
-	} else if (probe_page_sa >= 0) {	/* --probe-page-sa: the page's address into saN */
+	if (probe_page_sa >= 0) {	/* --probe-page-sa: the page's address into saN */
 		m[PROBE_PDS_ROW_WORDS * PROBE_PDS_DOUTA_ROW] = pageb.va;
 		m[PROBE_PDS_ROW_WORDS * PROBE_PDS_DOUTA_ROW + 1] = (uint32_t)probe_page_sa << PROBE_DOUTA_CTL_REG_SHIFT;
 		m[PROBE_PDS_ROW_WORDS * PROBE_PDS_DOUTU_ROW] = sec[PROBE_LOW_WORD];
@@ -1981,6 +1976,12 @@ static void secondary(const uint32_t *sec)
 						     PROBE_PDS_SEL3_VAL, PE_DOUTU);
 		m[PROBE_PDS_CODE_WORD + 2] = PDS_HALT_WORD;
 		n = PROBE_PDS_WORDS;
+	} else if (cand & CAND_sec_flag) {
+		m[0] = sec[0];
+		m[1] = sec[1];
+		m[4] = sec[4];	/* DOUTU; HALT */
+		m[5] = sec[5];
+		n = 6;
 	} else {
 		n = sgxtex_pds_layout(m, sec, 1, 2) * 4 + 2;
 	}

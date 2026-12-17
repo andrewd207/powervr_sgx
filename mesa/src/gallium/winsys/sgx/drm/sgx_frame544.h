@@ -316,6 +316,10 @@ unsigned sgx544_ta_wk_pds(uint32_t douta0, uint32_t douta1, uint32_t task_w0,
  * nop_w0, HALT; the words, 0 if n is 0 or past SGX544_SECONDARY_SA_MAX */
 unsigned sgx544_pixel_secondary(const uint32_t *vals, unsigned first_reg, unsigned n,
                                 uint32_t nop_w0, uint32_t *out);
+/* the same with each value's own sa register, regs[k] (sparse: a dependent read's state words
+ * and a spilling program's scratch base) */
+unsigned sgx544_pixel_secondary_regs(const uint32_t *vals, const uint8_t *regs, unsigned n,
+                                     uint32_t nop_w0, uint32_t *out);
 /* DOUTU of row 0 (word 1 0), HALT */
 unsigned sgx544_ta_doutu_pds(uint32_t task_w0, uint32_t out[SGX544_TA_DOUTU_PDS_WORDS]);
 /* the vertex program fetching n streams into the task at task_w0; its data

@@ -74,8 +74,9 @@ struct s544_draw {
    unsigned n_samples;
    unsigned sample_regs; /* the pa registers of all their texels */
    unsigned pa_used; /* the program's pa registers when more than its iterations fill */
-   uint32_t sa[SGXWS_544_SA_MAX]; /* the pixel secondary's sa values, from sa_base */
-   unsigned n_sa, sa_base;
+   uint32_t sa[SGX544_SECONDARY_SA_MAX]; /* the pixel secondary's sa values */
+   uint8_t sa_reg[SGX544_SECONDARY_SA_MAX]; /* and the sa register of each */
+   unsigned n_sa;
    unsigned n_iters;
    uint8_t set_comps[SGXWS_544_ITERS_MAX]; /* the vertex program's sets */
    unsigned n_sets;
@@ -356,8 +357,36 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       r->iters[k] = (struct sgx544_iter){fs->iter544[k].set, fs->iter544[k].comps};
    r->pa_used = fs->pa544;
    r->n_sa = MIN2(fs->n_sa544, SGXWS_544_SA_MAX);
-   r->sa_base = fs->sa544_base;
-   memcpy(r->sa, fs->sa544, sizeof(r->sa));
+   for (unsigned k = 0; k < r->n_sa; k++) {
+      r->sa[k] = fs->sa544[k];
+      r->sa_reg[k] = fs->sa544_base + k;
+   }
+   if (fs->spill_dwords544) {
+      /* a spilling program: the context's scratch, its address in the sa the compiler named */
+      uint32_t bytes = fs->spill_dwords544 * SGXWS_544_SPILL_DWORD_BYTES * SGXWS_544_SPILL_INSTANCES;
+
+      if (r->n_sa == SGX544_SECONDARY_SA_MAX) {
+         mesa_loge("sgx: SGX544: a spilling program with %u sa values of its own: not drawn", r->n_sa);
+         return 0;
+      }
+      /* one buffer of the largest size, made at the first spilling draw: never moved, so no
+       * frame in flight is left with a freed one */
+      if (bytes > SGXWS_544_SPILL_BYTES) {
+         mesa_loge("sgx: SGX544: a program spilling %u dwords an instance, past the scratch's %u bytes: not drawn",
+                   fs->spill_dwords544, SGXWS_544_SPILL_BYTES);
+         return 0;
+      }
+      if (!c->spill_bo.impl) {
+         if (sgxws_bo_alloc(c->dev, &c->spill_bo, SGXWS_MEM_VERTEX, SGXWS_544_SPILL_BYTES,
+                            SGXWS_544_SPILL_ALIGN_BYTES)) {
+            mesa_loge("sgx: SGX544: no %u bytes of spill scratch: not drawn", SGXWS_544_SPILL_BYTES);
+            return 0;
+         }
+         c->spill_bytes = SGXWS_544_SPILL_BYTES;
+      }
+      r->sa[r->n_sa] = c->spill_bo.va;
+      r->sa_reg[r->n_sa++] = fs->spill_sa544;
+   }
    for (unsigned k = 0; k < SGXWS_544_ITERS_MAX && vs->set_comps544[k]; k++)
       r->set_comps[r->n_sets++] = vs->set_comps544[k];
    /* the vertices and 16-bit indices, in this frame's general ring */
@@ -587,8 +616,8 @@ sgxws_544_build(struct sgxws_ctx *c)
          /* this draw's own secondary: its values into sa, then the nop task (b17 of the pixel
           * control says there is one) */
          uint32_t sw[SGX544_PIXEL_SECONDARY_WORDS_MAX];
-         unsigned n_sw = sgx544_pixel_secondary(r->sa, r->sa_base, r->n_sa,
-                                                sgx544_doutu_w0(&f->code, f->va.use_nop, 0), sw);
+         unsigned n_sw = sgx544_pixel_secondary_regs(r->sa, r->sa_reg, r->n_sa,
+                                                     sgx544_doutu_w0(&f->code, f->va.use_nop, 0), sw);
          uint32_t sva = n_sw ? place(c, SGXWS_FRAME_PDS_PIX, sw, n_sw, 0, ALIGN_PDS) : 0;
 
          if (!sva)

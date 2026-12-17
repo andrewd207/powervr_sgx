@@ -129,6 +129,18 @@ sgxws_zls_pixels(uint32_t w, uint32_t h, bool ht)
  * F32 components into the next comps pa registers */
 #define SGXWS_544_ITERS_MAX 8u
 #define SGXWS_544_SA_MAX    16u /* sa values a pixel secondary writes (SGX544_SECONDARY_SA_MAX) */
+/*
+ * A spilling pixel program's scratch (docs/porting/sgx2-spilling.md): `l`-mode loads and
+ * stores at the base plus a per-instance offset whose rule is not yet measured, so the buffer
+ * is sized for SGXWS_544_SPILL_INSTANCES instances (a guess: every pixel of a 64 x 64 target)
+ * of the most an instance can spill (the ld/st immediate offset's 128 dwords).
+ */
+#define SGXWS_544_SPILL_DWORD_BYTES   4u
+#define SGXWS_544_SPILL_DWORDS_MAX    128u
+#define SGXWS_544_SPILL_INSTANCES     4096u
+#define SGXWS_544_SPILL_BYTES         (SGXWS_544_SPILL_DWORDS_MAX * SGXWS_544_SPILL_DWORD_BYTES * \
+                                       SGXWS_544_SPILL_INSTANCES)
+#define SGXWS_544_SPILL_ALIGN_BYTES   4096u
 /* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_DOUTIS_MAX) */
 #define SGXWS_544_PIXEL_ITERS_MAX 4u
 /* the textures a pixel task samples, one DOUTI and DOUTT each (SGX544_PDS_SAMPLES_MAX) */
@@ -200,6 +212,10 @@ struct sgxws_prog {
     * (a dependent read's texture words), n_sa544 of them, 0: no secondary of its own */
    uint32_t sa544[SGXWS_544_SA_MAX];
    uint32_t n_sa544, sa544_base;
+   /* SGX544 fragment: a program that spills (docs/porting/sgx2-spilling.md): the sa register
+    * its scratch base goes in, and the scratch dwords one instance needs (0: no spilling). The
+    * draw's secondary writes the context's scratch buffer's address there */
+   uint32_t spill_sa544, spill_dwords544;
    /* SGX544 vertex: each set's components (o4 on, set by set), 0 past the last */
    uint8_t set_comps544[SGXWS_544_ITERS_MAX];
    /* both: */

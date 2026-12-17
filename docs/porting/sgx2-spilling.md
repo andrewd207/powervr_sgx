@@ -401,9 +401,10 @@ The compiler side, so that phase 2 stands on its own:
   instances that can be in flight, per core) and whether the base must be
   offset per pipe the way the SGX545's temporary arrays are (`g17`), the
   probes say.
-- until the driver does this, `sgx_compile_options.spill` stays off in the
-  driver, and a program that needs to spill fails the compile as before. The
-  PC tests and the survey turn it on.
+- the driver does this for SGX544 fragment programs under `SGX_SPILL=1`
+  through the draw's pixel secondary ("Fourth round" below); off, a program
+  that needs to spill fails the compile as before. The PC tests and the
+  survey turn it on.
 
 If probe A2 finds that `l` mode does not offset per instance on the SGX544,
 the fallback is the `a` mode with an address the program computes once at its
@@ -785,6 +786,71 @@ programs recompile and agree with their unspilled forms in the simulator (20
 runs each); the unit tests pass. A repeated spill of a contiguous group needs the `smlsi` form Q5/Q6 confirm,
 before the word, and the MOE state restored after it if later code relies on
 the default; until Q5 and Q6 pass, the compiler keeps single dwords.
+
+### Fourth round (2026-12-17): the repeat, settled; the flush works
+
+Results (coordinator, the `slc_flush_done` module, window 20, base r8, no
+faults): Q1 the base steps (r9) and the offset doesn't; Q3 without moe both
+the base and the address step (r8 + 4, then r9 + 8); Q4 `smlsi` with a zero
+base increment holds the base but nothing then moves the address; Q5 the
+immediate offset doesn't step even with the src1 increment; Q6 o0 right on
+3671 and 3657 of 4096 (the rest the shared-dword race of `a` mode); X1 505
+zero readers (the first 8 x 8 blocks) and 3591 of another instance's value;
+M1's page visible after round 1. Recorded in usse2-isa.md, "Loads and stores
+from a pixel task", as **hardware**.
+
+**The repeated spill.** With an immediate offset there is no form: held, the
+base writes every iteration to one dword; stepped, each iteration needs its
+own base register holding the same address (a register per dword, which is
+what spilling saves). Three ideas are left, each one probe:
+
+```
+P="--probe-page-reg=8 -m 1=0x2801e000 --probe-page-keep -n 2 --probe-page-reg2=9:0x100"
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh Q7 $P   # postinc (h9), base held; o0 = r8 after
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh Q8 $P   # preinc (h8), the same
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh Q9 $P   # a register offset r10 = 0, r11 = 4, src1 increment 1
+```
+
+Q7/Q8: if the address steps (0xcafe0101 at dword 1) a held base plus a
+post-increment is the repeated form; if r8 changes, the flag writes the base
+back (a stride walk, not a spill form). Q9: 0xcafe0101 at dword 1 means a
+register offset steps and counts bytes (dword 4: dwords); a repeated spill
+would then need its offsets in consecutive registers, which costs what it
+saves unless they are shared. Until one passes, the compiler keeps **one
+dword a word with `[moe]`** (c6c9f5a9), which every probe above confirms.
+
+**The driver's scratch** (a31-spill):
+- `SGX_SPILL=1` turns `sgx_compile_options.spill` on for SGX544 fragment
+  programs (`sgx_program.c`); vertex programs don't spill yet. The program's
+  `spill_sa` and `spill_dwords` go to `sgxws_prog.spill_sa544` and
+  `spill_dwords544` (with `SGX_DEBUG=draw`: "the pixel program spills N
+  dwords an instance, its base in saM").
+- The draw (`sgxws_544_draw()`, `sgx_frame544_rec.c`) adds one value to the
+  draw's own pixel secondary, the one the gallium draw path already uses for
+  a dependent read's state words (confirmed on hardware; not the transfer's
+  background secondary, which faults): the context's scratch buffer's address
+  into `sa<spill_sa>`. `sgx544_pixel_secondary_regs()` takes a register per
+  value, so the dependent read's sa0.. and the scratch base (sa10 with no
+  uniforms) go in one program; pixel control b17 follows from it.
+- The buffer (`sgxws_ctx.spill_bo`) is made at the first spilling draw, one
+  size for good (`SGXWS_544_SPILL_BYTES`: 128 dwords x 4096 instances, 2 MiB),
+  so no frame in flight is left with a freed buffer. 4096 instances is a guess
+  (every pixel of a 64 x 64 target) until the `l` mode's per-instance layout
+  is measured: R8l or A2g with `--probe-page-keep` on the flush module.
+
+**First spilled-shader tablet test.** `dEQP-GLES2.functional.shaders.functions.
+datatypes.mat4_fragment` (one of the 18 over-window programs, fragment only,
+no dependent read), the armhf libraries from `build/m544-sp/armhf-install`,
+the `slc_flush_done` module:
+1. `SGX_SPILL=0`: the compile fails as today (the baseline: Fail or
+   NotSupported, no draw).
+2. `SGX_SPILL=1 SGX_DEBUG=draw`: the "spills N dwords ... sa10" line, the
+   draw's secondary with two DOUTAs or one, no BIF fault; the case passes.
+3. If it fails with no fault, the same with `SGX_SPILL=1` and a 32 x 32
+   viewport (fewer instances) to see whether the scratch layout is the
+   cause; a DCU fault (requestor b10) past the buffer says the `l` offset is
+   per pixel and larger than 4096 instances, so the R8l probe goes first.
+The other 17 follow with the dEQP failed-only list.
 
 ## Group B: calibration
 

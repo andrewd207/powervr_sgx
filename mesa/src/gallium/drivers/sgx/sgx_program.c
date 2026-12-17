@@ -5404,6 +5404,13 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
             so->prog.pa544 += (unsigned)atoi(getenv("SGX_FS_PA_EXTRA"));
       }
    }
+   if (!vertex) { /* a spilling program's scratch base and size, for the draw's secondary */
+      so->prog.spill_sa544 = out->spill_sa;
+      so->prog.spill_dwords544 = out->spill_dwords;
+      if (out->spill_dwords)
+         SGX_DBG(DRAW, "SGX544: the pixel program spills %u dwords an instance, its base in sa%u\n",
+                 out->spill_dwords, out->spill_sa);
+   }
    if (out->dep_tex_read && !vertex)
       for (unsigned k = 0; k < out->n_code; k++)
          SGX_DBG(DRAW, "dependent read program %03u: %08x %08x\n", k, (uint32_t)out->code[k],
@@ -6059,6 +6066,11 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.uniform_immediates = true;
       opts.uniform_values = ctx->usse2_spec.values;
       opts.uniform_dwords = ctx->usse2_spec.n_values;
+      /* SGX_SPILL=1 (to test, docs/porting/sgx2-spilling.md): a fragment program past its window
+       * spills pairs to the context's scratch, its base written by the draw's secondary
+       * (sgx_frame544_rec.c); vertex programs don't spill yet */
+      opts.spill = nir->info.stage == MESA_SHADER_FRAGMENT && getenv("SGX_SPILL") &&
+                   atoi(getenv("SGX_SPILL")) != 0;
       /* (no words at all: a trial program, made again for the draw's textures) */
       if (ctx->usse2_spec.specialised) {
          const char *cc = getenv("SGX_DEP_COORD"); /* "u,v": the probe, a constant coordinate */

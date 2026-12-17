@@ -3931,6 +3931,25 @@ the probe page's address in a temporary by a `limm`; probes in
   every operand, src0 the base included, steps by the MOE increments, 1 at program start).
   Probes Q1-Q6 (sgx2-spilling.md, "Third round") test it and the `smlsi` form that holds the
   base.
+- **A repeat steps the base register, not the offset** (**hardware**, Q1, Q3, window 20,
+  base r8, `--probe-page-reg2` setting r9): `st.a.d r8, #0, r0 [moe rpt=2]` wrote
+  iteration 1 through r9 (r9 = page: both at dword 0; r9 = page + 0x100: dword 64), at the
+  same immediate offset. Without `moe` (Q3) iteration 0 went to r8 + 4 and iteration 1 to
+  r9 + 8: the base still steps, and the no-moe address is base + 4·(offset + 1 + i).
+- **`smlsi` with a zero src0 increment holds the base** (**hardware**, Q4): after `smlsi #0,
+  #0, #0, #1` both iterations went through r8 to dword 0 (the second over the first): the
+  address doesn't step by itself.
+- **An immediate offset doesn't step, even with `smlsi`'s src1 increment** (**hardware**,
+  Q5: `smlsi #0, #0, #1, #1` also put both at dword 0). Whether a register offset steps
+  (Q9), or the pre/post-increment flags h8/h9 step the address or write the base back (Q7,
+  Q8), is open. Until one of them works, a repeat can't address consecutive dwords from one
+  base: spill and reload one dword a word.
+- **The system-level cache flush after a job makes stores visible to the CPU at once**
+  (**hardware**, M1 on the `slc_flush_done` module: the page held round 1's stores after
+  round 1; renders, textures and four dEQP cases unchanged).
+- **Cross-instance visibility, counted** (**hardware**, X1 with the histogram): in round 1,
+  505 of 4096 pixels read 0 and 3591 read another instance's 0xcafe0030; the zero readers
+  are the first 8 x 8 blocks shaded. Round 2: 0xcafe0030 everywhere.
 ### Varyings: the iteration list (C 2026-12-15)
 
 **Status: spec side. Nothing here has run on the GPU.** How a fragment program tells

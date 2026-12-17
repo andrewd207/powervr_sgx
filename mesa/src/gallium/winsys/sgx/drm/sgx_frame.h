@@ -294,6 +294,9 @@ struct sgxws_ctx {
    /* occlusion-query results: SGXWS_VIS_SLOTS of 32 bytes the kernel writes
     * a frame's counters to; the recording frame's slot (-1: none) */
    struct sgxws_bo vis_bo;
+   /* the scratch a spilling SGX544 pixel program stores to (sgx_frame544_rec.c) */
+   struct sgxws_bo spill_bo;
+   uint32_t spill_bytes;
    int vis_slot;
    unsigned vis_next;
    uint32_t vis_seq[SGXWS_VIS_SLOTS]; /* the kick each slot's frame was */

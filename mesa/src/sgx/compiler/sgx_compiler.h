@@ -236,6 +236,11 @@ struct sgx_compile_options {
     * reads 0), so the program is made for those values. Off: the components
     * are SA registers, which the SGX544's draws cannot load yet */
    bool uniform_immediates;
+   /* USSE2: a program past its task's register window spills pairs to per-instance
+    * scratch memory instead of failing (docs/porting/sgx2-spilling.md). The driver
+    * must then load sgx_shader.spill_sa with the scratch base; until it does,
+    * leave this off */
+   bool spill;
    const uint32_t *uniform_values;
    unsigned uniform_dwords;
    /* a USSE2 fragment program's dependent texture reads (a sample at a computed coordinate):
@@ -555,6 +560,11 @@ struct sgx_shader {
    unsigned n_temps;
    unsigned n_temps_used; /* one past the highest temporary an instruction names */
    unsigned n_pa; /* PA registers: inputs and colour */
+   /* with sgx_compile_options.spill, a program that spilled: the dwords of scratch
+    * one instance uses (0: none), and the absolute sa register the driver loads
+    * with the scratch base the program's `l` loads and stores address */
+   unsigned spill_dwords;
+   unsigned spill_sa;
    char *log;     /* listing / errors (malloc'd) */
 };
 

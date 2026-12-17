@@ -2054,3 +2054,154 @@ TEST_F(sgx2_dep_lod_test, raw_probe_moves_the_result_register_to_o0)
    EXPECT_NE(t.find("wdf\nor o0, pa5, #0"), std::string::npos) << t;
    EXPECT_EQ(t.find("pck"), std::string::npos) << t;
 }
+
+/* ------------------------------------------------------------------------
+ * spilling (docs/porting/sgx2-spilling.md) */
+
+extern "C" unsigned sgx2_liveness_selftest(char *msg, size_t n);
+
+/* the backend's liveness on hand-built programs: last use, next use, a
+ * one-lane and a predicated write, a loop's carried value, internal-register
+ * groups */
+TEST(sgx2_liveness, selftest)
+{
+   char msg[TEXT_SIZE];
+   EXPECT_EQ(sgx2_liveness_selftest(msg, sizeof(msg)), 0u) << msg;
+}
+
+/* a pixel task's whole window (sgx544-a31.md "The pixel window past 16") and
+ * the pa pair it always holds */
+constexpr unsigned PIXEL_WINDOW_REGS = 28;
+constexpr unsigned PIXEL_PA_MIN_REGS = 2;
+/* the values of a pressure shader: each vec4 takes two pairs */
+constexpr unsigned SPILL_REGS_PER_VALUE = 4;
+
+class sgx2_spill_test : public sgx2_compile_test {
+ protected:
+   /*
+    * n vec4 values fract(x * k + c), all live at once: the colour is the sum
+    * of every product of two of them, so each value is read until its last
+    * product. That needs about n * 4 temporaries.
+    */
+   void pressure(unsigned n)
+   {
+      nir_def *x = nir_load_var(&b, varying("x", 4, VARYING_SLOT_VAR0));
+      std::vector<nir_def *> v;
+      for (unsigned i = 0; i < n; i++)
+         v.push_back(nir_ffract(&b, nir_ffma(&b, x, nir_imm_vec4(&b, 1.5f + i, 2.25f + i, 0.75f * i, 3.0f),
+                                             nir_imm_vec4(&b, 0.125f * i, 0.5f, 0.25f, 0.0625f * i))));
+      nir_def *sum = nir_imm_vec4(&b, 0, 0, 0, 0);
+      for (unsigned i = 0; i < n; i++)
+         for (unsigned j = i + 1; j < n; j++)
+            sum = nir_fadd(&b, sum, nir_fmul(&b, v[i], v[j]));
+      colour(sum);
+   }
+
+   /* the temporaries the shader needs with no spilling, or 0 if over the pixel limit */
+   unsigned need_without_spill(unsigned n)
+   {
+      pressure(n);
+      bool ok = compile();
+      return ok ? out.n_temps : 0;
+   }
+
+   /*
+    * Every ld's destination is waited on (wdf on its channel) before any
+    * word reads or writes it, and no load is pending at the end. The text
+    * is the program, one word a line.
+    */
+   std::string fence_errors(const std::string &t)
+   {
+      std::vector<int> pending(REGISTER_COUNT, -1);
+      std::string err;
+      size_t at = 0;
+      for (unsigned line = 0; at < t.size(); line++) {
+         size_t nl = t.find('\n', at);
+         std::string w = t.substr(at, nl - at);
+         at = nl + 1;
+         unsigned drc = w.find("drc=1") != std::string::npos ? 1 : 0;
+         if (w.rfind("wdf", 0) == 0) {
+            for (int &p : pending)
+               if (p == (int)drc)
+                  p = -1;
+            continue;
+         }
+         /* every rN the word names */
+         for (size_t k = 0; (k = w.find('r', k)) != std::string::npos; k++) {
+            if (k && isalnum((unsigned char)w[k - 1]))
+               continue;
+            unsigned r;
+            if (sscanf(w.c_str() + k, "r%u", &r) == 1 && r < REGISTER_COUNT && pending[r] >= 0)
+               err += "line " + std::to_string(line) + ": r" + std::to_string(r) +
+                      " before its wdf: " + w + "\n";
+         }
+         unsigned d, rpt = 1;
+         if (sscanf(w.c_str(), "ld.l.d r%u", &d) == 1) {
+            size_t p = w.find("rpt=");
+            if (p != std::string::npos)
+               rpt = atoi(w.c_str() + p + 4);
+            for (unsigned k = 0; k < rpt && d + k < REGISTER_COUNT; k++)
+               pending[d + k] = drc;
+         }
+      }
+      for (unsigned r = 0; r < REGISTER_COUNT; r++)
+         if (pending[r] >= 0)
+            err += "r" + std::to_string(r) + " pending at the end\n";
+      return err;
+   }
+
+   void expect_spilled_within_window(unsigned n)
+   {
+      extra_opts.spill = true;
+      pressure(n);
+      ASSERT_TRUE(compile()) << out.log;
+      std::string t = text();
+      EXPECT_GT(out.spill_dwords, 0u);
+      EXPECT_NE(out.spill_sa, 0u);
+      EXPECT_LE(out.n_temps + std::max(out.n_pa, PIXEL_PA_MIN_REGS), PIXEL_WINDOW_REGS) << t;
+      EXPECT_NE(t.find("st.l.d sa"), std::string::npos) << t;
+      EXPECT_NE(t.find("ld.l.d r"), std::string::npos) << t;
+      EXPECT_EQ(fence_errors(t), "") << t;
+   }
+};
+
+/* 30, 40 and 60 temporaries of pressure fit the window once pairs are spilled */
+TEST_F(sgx2_spill_test, thirty_temporaries)
+{
+   expect_spilled_within_window(30 / SPILL_REGS_PER_VALUE);
+}
+
+TEST_F(sgx2_spill_test, forty_temporaries)
+{
+   expect_spilled_within_window(40 / SPILL_REGS_PER_VALUE);
+}
+
+TEST_F(sgx2_spill_test, sixty_temporaries)
+{
+   expect_spilled_within_window(60 / SPILL_REGS_PER_VALUE);
+}
+
+/* without the option, the same shader is over the window: spilling is what makes it fit */
+TEST_F(sgx2_spill_test, without_spilling_it_does_not_fit)
+{
+   unsigned need = need_without_spill(40 / SPILL_REGS_PER_VALUE);
+   if (need)
+      EXPECT_GT(need + std::max(out.n_pa, PIXEL_PA_MIN_REGS), PIXEL_WINDOW_REGS);
+}
+
+/* a program that fits is not changed by the option: the same words */
+TEST_F(sgx2_spill_test, a_fitting_program_keeps_its_words)
+{
+   pressure(2);
+   ASSERT_TRUE(compile()) << out.log;
+   std::vector<uint64_t> before(out.code, out.code + out.n_code);
+   sgx_shader_free(&out);
+   compiled = false;
+   ralloc_free(b.shader);
+   b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, sgx_nir_options(), "test");
+   extra_opts.spill = true;
+   pressure(2);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(std::vector<uint64_t>(out.code, out.code + out.n_code), before);
+   EXPECT_EQ(out.spill_dwords, 0u);
+}

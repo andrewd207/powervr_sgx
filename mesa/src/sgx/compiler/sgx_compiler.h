@@ -284,8 +284,9 @@ struct sgx_compile_options {
     * of SGX_GROUP_BYTES of memory: a dword for each instance slot (ISA.md
     * "Instance slots"). A vertex loop whose instances leave at different
     * trips and that has no bound runs until none of its group's four is
-    * running, and they tell each other there (quad_vote_any). 0: none, and
-    * such a loop keeps its plain break */
+    * running, and they tell each other there (quad_vote_any; the SGX545's
+    * instance slots only: a USSE2 vertex task is one invocation per vertex and
+    * never votes). 0: none, and such a loop keeps its plain break */
    unsigned group_k;
 };
 

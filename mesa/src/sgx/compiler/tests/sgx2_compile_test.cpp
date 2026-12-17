@@ -35,6 +35,9 @@ constexpr size_t TEXT_SIZE = 192;
 constexpr size_t ERR_SIZE = 128;
 /* the USSE2 temporary registers r0-r127 */
 constexpr unsigned REGISTER_COUNT = 128;
+/* the driver's group-vote constant buffer number (sgx_context.h's
+ * SGX_K_GROUP) */
+constexpr unsigned TEST_GROUP_K = 2044;
 
 class sgx2_compile_test : public ::testing::Test {
  protected:
@@ -2656,6 +2659,32 @@ TEST_F(sgx2_compile_test, int_if_condition)
       "or o0, r4, #0 [skipinv]\n"
    );
 }
+/* the driver's group-vote option reaches sgx_lower for a vertex loop; a
+ * USSE2 vertex task has no group slots and must keep the plain break, not
+ * ask for quad_vote_any (which the USSE2 backend cannot emit) */
+TEST_F(sgx2_compile_test, native_int_vertex_loop_ignores_group_vote)
+{
+   int_begin();
+   extra_opts.group_k = TEST_GROUP_K;
+   nir_def *x = int_x();
+   nir_variable *res = nir_local_variable_create(b.impl, glsl_ivec4_type(), "res");
+   nir_variable *i = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+
+   nir_store_var(&b, res, nir_vec4(&b, x, x, x, x), 0xf);
+   nir_store_var(&b, i, nir_imm_int(&b, 0), 1);
+   nir_push_loop(&b);
+   nir_def *iv = nir_load_var(&b, i);
+   nir_push_if(&b, nir_ige(&b, iv, x));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_def *r = nir_load_var(&b, res);
+   nir_store_var(&b, res, nir_swizzle(&b, r, (unsigned[]){1, 2, 3, 0}, 4), 0xf);
+   nir_store_var(&b, i, nir_iadd_imm(&b, iv, 1), 1);
+   nir_pop_loop(&b, NULL);
+   int_store(nir_channel(&b, nir_load_var(&b, res), 0));
+   ASSERT_TRUE(compile()) << out.log;
+}
+
 /* a loop whose break tests an integer comparison: the 0 / ~0 mask goes
  * through b2f32 and test.fsub.ne writes p0 (test.and.ne is corpus only and
  * not known to write a predicate on USSE2) */

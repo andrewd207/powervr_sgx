@@ -97,3 +97,23 @@ if with_tests
     suite : ['sgx'],
   )
 endif
+
+if with_tests
+  test(
+    'sgx_native_loops',
+    executable(
+      'sgx_native_loops',
+      files('tests/sgx_native_loops.c'),
+      include_directories : [
+        inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_gallium_drivers,
+        include_directories('../../winsys/sgx/drm', '../../../sgx/pds',
+                            '../../../sgx', '../../../sgx/common',
+                            '../../../sgx/compiler', '../../../sgx/csbgen'),
+      ],
+      dependencies : [driver_sgx, idep_mesautil, idep_sgx_core,
+                      idep_sgx_compiler, idep_sgx_isa],
+      link_with : [libgallium],
+    ),
+    suite : ['sgx'],
+  )
+endif

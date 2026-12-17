@@ -5584,7 +5584,7 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                     uint32_t depth, const uint8_t *compare, uint32_t ref_clamp,
                     uint32_t shadow_lin, uint32_t dep_mip,
                     uint32_t es2_mag, bool cov, bool poly_offset,
-                    bool as_floats)
+                    bool as_floats, bool upload)
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
    nir_shader *nir = nir_shader_clone(NULL, orig);
@@ -6042,7 +6042,8 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    /* a loop whose instances leave at different trips and that has no bound
     * runs until none of its group's four does, through SGX_K_GROUP's
     * memory (the instance slots are known on the SGX545 only) */
-   if (opts.native_integers && !screen->core->host_tiled)
+   if (opts.native_integers && !screen->core->host_tiled &&
+       screen->core->usse != SGX_USSE2)
       opts.group_k = SGX_K_GROUP;
    if (screen->core->host_tiled) {
       opts.sgx530 = true;
@@ -6121,6 +6122,11 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       sgx_shader_free(&out);
       ralloc_free(nir);
       return false;
+   }
+   if (!upload) {
+      sgx_shader_free(&out);
+      ralloc_free(nir);
+      return true;
    }
    /* SGX_VARY_DUMP (a probe tool): the stage's varying layout and what the
     * program reads or writes of it */
@@ -6615,12 +6621,21 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        compile_shader_ints(ctx, so, orig, fs_vary, srgb, srgb_filter, swz,
                            not_bgra, vtx_fmt, points, depth, compare,
                            ref_clamp, shadow_lin, dep_mip, es2_mag, cov,
-                           poly_offset, true))
+                           poly_offset, true, true))
       return true;
    return compile_shader_ints(ctx, so, orig, fs_vary, srgb, srgb_filter, swz,
                               not_bgra, vtx_fmt, points, depth, compare,
                               ref_clamp, shadow_lin, dep_mip, es2_mag, cov,
-                              poly_offset, false);
+                              poly_offset, false, true);
+}
+
+bool
+sgx_program_compile_nir(struct sgx_context *ctx, struct sgx_pipe_shader *so,
+                        nir_shader *orig)
+{
+   return compile_shader_ints(ctx, so, orig, NULL, 0, 0, NULL, 0, NULL,
+                              false, 0, NULL, 0, 0, 0, 0, false, false,
+                              false, false);
 }
 
 /* a USSE2 program's key: the constant buffer dwords it reads */

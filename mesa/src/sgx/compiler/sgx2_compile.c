@@ -4331,6 +4331,13 @@ s2_allocate(struct s2_ctx *s)
                      "window holds at most %u registers, %u of them the pa "
                      "pair (sgx544-a31.md \"The pixel task's register window\")",
                top, S2_WINDOW_MAX_REGS, S2_WINDOW_PA_PAIR_REGS);
+   } else if (s->spill_keyed && top + s2_pixel_pa_regs(s) > S2_WINDOW_MAX_REGS) {
+      /* the spill base and offset pa sit past the inputs at the window's top:
+       * a program with many inputs may not get under the window by spilling */
+      sgx_fail(s->c, "USSE2: the spilling program needs %u temporaries and %u pa "
+                     "registers; a pixel task's window holds at most %u registers "
+                     "(sgx544-a31.md \"The pixel task's register window\")",
+               top, s2_pixel_pa_regs(s), S2_WINDOW_MAX_REGS);
    }
 }
 

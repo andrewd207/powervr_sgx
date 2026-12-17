@@ -95,6 +95,31 @@ static void pvrsgx_cache_invalidate(struct pvrsgx_device *sdev)
 		sgx_wr(sdev, bank + SGX_CR_PDS_INV_CSC, SGX_CR_PDS_INV_REQ_FLAG);
 	}
 }
+/*
+ * The SLC holds what USSE tasks store until something writes it back: the
+ * flush and invalidate above runs only before a kick, so a job's stores sat in
+ * the cache after its fence signalled and the CPU read the old memory (spill
+ * probes M1 and X1, sgx2-spilling.md "SLC"). SLC_CTRL_FLUSH (0x4d2c) b4 writes
+ * the whole cache back; written after jobs finish, before their fences signal.
+ * No done bit is known for it (the bits read back as written): the read-back
+ * below only orders the write. slc_flush_done=0 leaves it out.
+ */
+#define SGX_CR_MASTER_SLC_CTRL_FLUSH		0x4d2c
+#define SLC_FLUSH_ALL_SHIFT			4
+#define SLC_FLUSH_ALL_FLAG			BIT(SLC_FLUSH_ALL_SHIFT)
+static bool slc_flush_done = true;
+module_param(slc_flush_done, bool, 0644);
+MODULE_PARM_DESC(slc_flush_done,
+		 "Write the system level cache back after jobs finish, so the CPU sees what shaders stored (default on)");
+
+static void pvrsgx_slc_flush(struct pvrsgx_device *sdev)
+{
+	if (!sdev->family->mp || !sdev->family->mp->slc_ctrl)
+		return;
+	sgx_wr(sdev, SGX_CR_MASTER_SLC_CTRL_FLUSH, SLC_FLUSH_ALL_FLAG);
+	sgx_rd(sdev, SGX_CR_MASTER_SLC_CTRL_FLUSH);
+}
+
 static int job_timeout_ms = -1;
 module_param(job_timeout_ms, int, 0444);
 MODULE_PARM_DESC(job_timeout_ms,
@@ -566,6 +591,9 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 		pvrsgx_probe_list3d(sdev, READ_ONCE(probe_list_3d_live), 0, true);
 		WRITE_ONCE(probe_list_3d_live, 0);
 	}
+	/* Before the fences signal: what the jobs stored reaches memory first. */
+	if (locked && !list_empty(&finished) && READ_ONCE(slc_flush_done) && READ_ONCE(sdev->powered))
+		pvrsgx_slc_flush(sdev);
 	if (locked)
 		mutex_unlock(&sdev->reset_lock);
 

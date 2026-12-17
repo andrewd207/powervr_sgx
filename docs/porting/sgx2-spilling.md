@@ -1013,6 +1013,26 @@ Now:
   found no vertex program past it), and the vertex task has no scratch base
   wiring; the compiler's shared form would be the only one there.
 
+On the PC after this round:
+- A spilling program's base and offset pa sit past its inputs at the window's
+  top. One program with 20 pa of inputs
+  (`matrix_combine.float_ivec3_bvec3_vec4_ivec2_float_vec2_to_mat4_fragment`)
+  spilled down to 8 temporaries and still went 2 registers past the window;
+  the compiler now refuses it as before (7a1f878e), and the native-integer
+  window check counts the spill pa too (on the combined branch).
+- **Native integers** (the combined branch, `sgxc -N`): of the GLES2 shader
+  files' programs, 21 were refused for the pixel window; with spilling 20 fit
+  and the one above is still refused. Integer division shaped like the
+  operator tests' `div`, `div_assign_effect` and `div_assign_result` cases
+  (int, ivec2-4, vector-scalar both ways, three precisions, vertex and
+  fragment: 144 programs): 51 fragment programs were refused for the window,
+  **all 51 fit with spilling**; no vertex program was refused.
+- Simulator (`usse_sim.py --compare`, 5 random runs each, against the same
+  program compiled with the window checks off): the 51 division programs and
+  the 20 survey programs all agree.
+- `sgx2_compiler_test`'s pressure tests look for the `l` form (the prologue's
+  `shl pa`, `st.l.d pa`, a power-of-two slot of at least 16 bytes).
+
 ## Group B: calibration
 
 | probe | body | measures |

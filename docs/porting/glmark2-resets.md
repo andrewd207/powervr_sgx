@@ -680,3 +680,52 @@ Fault-page reading for every run: with `sgx544_ta_area_log=1`, each
 `ta: areas: scene N pd P screen S: job A (state B tail C + size)` line gives
 the pages a later fault can be matched against, and the fault-owner line
 does that matching automatically.
+
+### 11.4 The DCU-invalidate time-out happens in one process too (regtime, 2026-12-17)
+
+The regtime probe ran one process: a 1024x768 full-screen quad, 200 frames
+a run, with 3D jobs of 40-580 ms a frame, on the a31-regtime module (cmb3
+plus job timing). It had 8
+`ta: cache invalidate timed out (0x0118 & 0x80, read 0x00000000)` events
+in 7 of 12 runs. Each was followed by a BIF fault (`int stat 0x00080000`,
+requestor 0x0, type 0, page 0) and a job time-out and reset, and every run
+recovered. **So the DCU-invalidate stall is not a two-process effect** (r6
+and r7 in §10 were two processes).
+
+What the logs (`scratchpad/regtime/res/*/dmesg.txt`) add:
+
+- **When it happens:** 6 of the 7 logged cases come right after
+  `parameter buffer: 0x1022 pages`, at a process's first render scene once
+  the device PB exists. The seventh comes right after
+  `microkernel started again`. So it is the first `scene_first_clear()`
+  after the PB is created or after a restart, not a scene deep in the run.
+- **What is read at the time-out, every time:**
+  - the master's `EVENT_STATUS2` is 0, and so are `CLKGATESTATUS` and
+    `BIF_MEM_REQ_STAT`;
+  - both cores' `EVENT_STATUS2` is `0x000000a0`, which includes b7, the
+    DCU-invalidate done bit the wait looks for;
+  - the cores' `EVENT_STATUS` are `0x243c0780`/`0x043c0780`.
+- **Caveat on the cores' b7:** nothing clears the cores' `EVENT_STATUS2`,
+  so their b7 may be left over from an earlier invalidate, just as their
+  store bits were (§10).
+- **What the readings could mean:** the master's clock-gate status reading
+  0 could mean its clocks were gated when the invalidate was requested. It
+  could also mean only that the master's copy of the event was missed, like
+  `TA_FINISHED` in round 40. Neither is shown.
+- **The page-0 fault:** with requestor 0x0 and a fault address of 0, it is
+  not a TA access to a stale area. After a module load the area registers
+  are 0 (r7's log), but these runs had the area fix on (cmb3 has no fix,
+  yet faults at page 0 with no requestor are not TA-data accesses either).
+
+How it fits the bisect:
+
+- A q-run or w-run that shows this time-out is not evidence for or against
+  the TPC hypothesis. Count it separately.
+- If it shows up at a scene's first clear right after a restart that a TPC
+  fault caused, the two can chain: TPC fault, reset, then the DCU stall on
+  the first scene after the restart.
+- Cheap follow-ups, each a module parameter only once the bisect is in:
+  - give the DCU wait the same master-or-every-core fallback as the store
+    wait, after clearing the cores' `EVENT_STATUS2` b7 first;
+  - log `CLKGATESTATUS` and the cores' `EVENT_STATUS2` just before the
+    `0x0810` write.

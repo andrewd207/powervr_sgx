@@ -1033,6 +1033,46 @@ On the PC after this round:
 - `sgx2_compiler_test`'s pressure tests look for the `l` form (the prologue's
   `shl pa`, `st.l.d pa`, a power-of-two slot of at least 16 bytes).
 
+### Eighth round (2026-12-17): the spill pair moves from pa to temporaries
+
+Tablet (a31-cmb3 2d0d6620, native integers): 6 spilling programs hung the GPU on
+their first job (`job timed out`, done word 0 for 1), 3 passed.
+- **Hang:** `matrix_subscript.mat3_dynamic_write_{static_read, static_loop_read,
+  dynamic_loop_read}`, `nested_tricky_dataflow_1`, `div.mediump_ivec3_int`,
+  `div_assign_result.highp_ivec3_int` (all `_fragment`).
+- **Pass:** `div.lowp_int_ivec2`, `div_assign_result.lowp_ivec4_int`,
+  `div.highp_ivec4`.
+
+Every program summed to the full 28-register window. Spill size, branches and loops
+don't separate the two groups.
+
+What does separate them is the iteration:
+- Every hanging program iterates **one set** of 4 registers. That is one DOUTI,
+  and its pixel control word lacks the two-DOUTI bits (b22, b24, b25). Its spill
+  pair sat at pa4-pa5, just past the iterated registers.
+- Every passing program, here and on the float path (12 and 16 iterated
+  registers), iterates **two or more** sets.
+
+The window facts ("The pixel window past 16" in sgx544-a31.md) put pa0 at the
+window less two, so pa2 and up are already past the window's top. Iterated
+registers there read back right, so the hardware must back them with storage it
+sizes from the iteration. A pa past what the PDS iterates has no such backing.
+With one DOUTI, a write there probably reaches registers another task owns.
+**probable**: it fits all 9 programs plus the float-path passes, but no probe has
+isolated it.
+
+The fix (a31-spillpa):
+- The base and offset are now the window's two top temporaries, r(n - 2) and
+  r(n - 1), placed after the allocator's. They sit below pa0 inside the window,
+  where every register holds its value (the window probes).
+- The window budget keeps two temporaries for them, so the window's total is
+  unchanged: the pa count is back to the inputs, and the temporaries go up by two.
+- The pair is its own register kind in the compiler (S2_SPILL). The sample
+  layout pass, which renumbers pa operands, no longer touches it.
+- A new test, `sgx2_spill_test.one_douti_keeps_the_pair_out_of_pa`, compiles one
+  vec4 varying under pressure. It checks that the pa count stays 4, that no pa4
+  or pa5 is named, and that the pair is the top two temporaries.
+
 ## Group B: calibration
 
 | probe | body | measures |

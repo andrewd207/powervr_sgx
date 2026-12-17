@@ -198,13 +198,48 @@ Where it can go, and which reading of run q tells them apart:
 | the TA's per-draw work: a state update (the PDS state program and its block DMA) and a vertex task launch per draw (`sgx544_frame_ta()`, `sgx_frame544.c`) | GPU, inside the TA pass | the ring's `TA` near the frame time with low client CPU (the kworker running `run_job` sleeps in the polls) |
 | the 3D's per-draw state: each draw is its own object with its own pixel state in every tile it touches | GPU 3D | the ring's `3D` near the frame time |
 
-**Hypothesis**, from the numbers: 1.14 ms is about 340,000 GPU clocks a
-draw. That is far too much for one state update and two triangles on the
-GPU, unless something per draw waits on memory or the TA restarts. On the
-CPU it is about a million A7 cycles, which fits work done per draw over a
-large buffer: a copy or fetch from write-combined (uncached) memory, a
-fingerprint, or a large per-draw structure. Run q settles which side it is
-on.
+**Measured (2026-12-17, run q): it was the CPU, in the winsys's text
+assembler.** On the tablet, 1000 draws took 1114 ms in the draw calls and
+19 ms in `glFinish`. The process used 3.6 s of user time for three frames.
+The ring's TA pass for the 1000-draw scene was 4.3 ms and its 3D 1.4 ms, so
+the GPU's own per-draw cost is a few µs.
+
+A native benchmark of the recorder on the fake backend of
+`sgx_fprint_test.c` found it (72 µs a draw on the PC at -O2), and callgrind
+named the cause:
+- `sgxws_544_draw` builds each draw's TA state task with `sgx544_ta_state_task()`
+  (`sgx_frame544.c`), a dozen `limm o<i>, #<word>` lines plus the task's
+  first word and the emit.
+- Each line went through `usse2()`, which calls `sgx2_isa_asm_line()`. That
+  function checks every line by encoding it, disassembling it and parsing
+  the result again (`misfit()`, `too_wide()`): about 130,000 host
+  instructions a line.
+- The per-frame clear, load and end-of-tile programs were assembled the same
+  way at every flush. That cost about 8 ms a frame on the tablet, and is what
+  made glmark2's client and Weston spend 80% and 40% of a CPU.
+
+`SGX_DEBUG=nosubmit` is not a clean "no GPU" split: it also turns on the
+fingerprints (`sgx_screen.c:776`), which hash and log every draw. It ran
+about 10 times slower than a real submit. The draw calls against `glFinish`
+(sgx_quad544 since 51960306) is the clean split.
+
+**Fix (e452f40d):** constant lines are assembled once a process, and limm
+lines once per form and register, with the immediate set in the parsed
+instruction (`usse2_const()`, `usse2_limm()`). A new test holds 64 blocks
+of state-task limms to the text assembler's words (`sgx_frame544_test.c`,
+`test_limm_memo`). The recorder went from 72 to 2 µs a draw natively. On the
+tablet, 1000 draws went from 1134 to 40 ms a frame, 128 draws from 165 to
+11 ms, and the single 1000-quad draw from 21 to 9 ms (§9).
+
+What remains per draw on the CPU is about 30 µs (1000 draws in 29.7 ms of
+draw calls). Most of it is Gallium's `draw_one()` (`sgx_draw544.c:333`):
+- two mallocs;
+- a `util_format_unpack_rgba()` per attribute per vertex, from the buffer's
+  mapping;
+- the screen lock and `sgx_draw_begin_frame()`.
+
+The scenes with many vertices (build, pulsar) still keep the client at
+87% of a CPU (§9).
 
 ## 5. The "texture heap is full" warning
 
@@ -226,31 +261,32 @@ the tablet.
 
 ## 6. Ranked speed work
 
-Gains are for glmark2 under Weston unless stated. Run numbers are §7's.
+Gains are for glmark2 under Weston unless stated. The numbers are §9's,
+measured after the recorder fix (e452f40d), which was item 1 of the first
+ranking: the score went from 31 to 65.
 
-| # | work | expected gain | certainty, and what settles it |
+| # | work | expected gain | evidence |
 |---|---|---|---|
-| 1 | **The per-draw cost** (§4): find the 1.14 ms and remove it (CPU: cache or skip per-draw work; TA: skip identical state updates) | for scenes and apps with many draws, up to 10-100x on the draw part; pulsar (5 draws) about 5 ms a frame; little for effect2d (1 draw) | measured cost, unknown cause; run q |
-| 2 | **Import syncs**: sync only the damage rows, or skip the CPU maintenance for exporters that map write-combined (`pvrsgx_prime.c:126`) | 1-4 ms a composited frame (hypothesis); helps every Weston frame | run e: Weston's `run->TA` and the gap after its jobs |
-| 3 | **TA waits**: spin briefly before sleeping in `read_poll_timeout()` (or a TA-finish interrupt); the polls give 10+ sleeps a scene of 13-200 µs each | 0.3-1.5 ms a scene, two scenes a composited frame; 5-15% at 60 FPS, less in slower scenes | run e/p: `TA` against a few-draw TA's real length |
-| 4 | **Reuse the per-job TA objects** (state page, tail pointers, areas, background copy: `pvrsgx_ta.c:606-700`) per context rather than allocating, mapping and reaping them for every job | submit CPU and reap kworker time; 0.2-1 ms a job (hypothesis) | the `submit->queue` column; kworker CPU in the snapshot |
-| 5 | **Pipeline idle between jobs**: the completion path's import flush and SLC write-back before signalling, and the scheduler's work-queue wake-up | whatever the gap column shows; each 100 µs is 1-2% of a 2-job frame at 60 FPS | the gap median |
-| 6 | **TA/3D overlap** (§6.1) | 0-10% for fill-bound scenes; up to the 3D's length per frame when the TA is long (if #1 is on the TA side, overlap hides some of it, but fixing #1 is better) | after 1-3, from the ring's TA and 3D busy |
-| 7 | **CPU and bus clocks**: cpufreq governor (schedutil) during polled TA passes; AHB1 at 50 MHz against the stock 200 MHz | a few % of the host's register-heavy TA path | cpufreq residency in the snapshot; one run with the performance governor |
-| 8 | Memory clock 330 -> 336 MHz as the stock OS has it | <2%, fill-bound scenes only | not worth a run yet |
+| 1 | **The TA pass: about 3 ms a scene whatever its size.** One draw (effect2d) takes 3.0 ms and 1000 draws 4.3 ms, so nearly all of it is fixed cost. That is the CPU-driven pass with sleeping polls (`pvrsgx_ta.c:779`, 50 and 200 µs sleeps, about a dozen waits a scene). Spin before sleeping, poll the whole scene in one place, or take the TA's events as an interrupt | in effect2d the TA is 42% of a pipeline that is 99% busy. Bringing it to 0.5 ms gives about 1.6x on GPU-bound scenes, and about 3 ms more on every Weston composite | measured: ring TA column, runs e/t/q |
+| 2 | **Weston's composite: 16 ms of 3D for each 2048x1536 frame** (64x48 tiles), plus 3.3 ms of TA. Weston composites only about 20 times a second while the client renders 115 (effect2d), so the panel shows about 20 FPS. Options: render only the tiles in the damage or scissor, skip the background load where the composite covers the tile, or put the client on a plane (no composite) | up to 3x in what the screen shows; also frees 33% of the GPU for clients | measured: 64x48 jobs at 19.9/s, 3D 16.2 ms (ktime and timer agree) |
+| 3 | **Gallium's per-vertex CPU** (`sgx_draw544.c:333` `draw_one`: mallocs, `util_format_unpack_rgba()` per attribute per vertex, a copy into the ring). Build and pulsar keep the client at 87% of a CPU | build 39 FPS and pulsar 76 are CPU-bound; a straight float copy, or zero copy, could give 1.5-2x there | measured: client CPU in runs b and p; about 30 µs per one-quad draw in run q |
+| 4 | **TA/3D overlap** (§6.1) | now larger than first thought: effect2d is TA 42% and 3D 57% of busy time, so hiding the TA gives up to 1.7x. After item 1, much less | measured split; design risk unchanged |
+| 5 | **Import syncs**: sync only the damage rows (`pvrsgx_prime.c:126`) | not measured on its own. Weston now uses 14% of a CPU at 20 composites/s (about 7 ms each) and its jobs' `run->TA` is 9-16 µs, so the sync before the job is small. The one after completion is in the gap, which is 61 µs median in effect2d | probably small now; a debugfs counter would settle it |
+| 6 | **Pipeline idle between jobs** | effect2d: 61 µs median gap, pipeline 99% busy. Build, shading and pulsar: 1-5 ms gaps, from client CPU (item 3), not the kernel | measured |
+| 7 | **Reuse the per-job TA objects** (`pvrsgx_ta.c:606`) | `submit->queue` is 170-400 µs a job, on the client's CPU | measured, small |
+| 8 | **CPU and bus clocks**: AHB1 at 50 MHz against the stock 200 MHz; schedutil (all four CPUs stayed at 1008 MHz in the effect2d window) | a few % of item 1's register traffic | clocks read (§1) |
+| 9 | Memory clock 330 -> 336 MHz as the stock OS has it | <2% | not worth a run |
 
 Not limits: the GPU core clock (300 MHz, as stock), DVFS (none), the
 texture heap (§5), and the completion interrupt (it works without
 `DONE_SEQ`).
 
-**Off-screen numbers are not comparable.** glmark2's `--off-screen` ends
-each frame with `glFinish()` (its generic canvas's default frame end
-off-screen; hypothesis from glmark2's source, to check). So CPU recording,
-submit, TA, 3D and completion all add up: effect2d is 32 ms off-screen,
-against 16.7-19 ms on screen, where Mesa's six frame slots
-(`sgx_frame.c:1044`) let the client record frame N+1 while N renders.
-Under Weston, effect2d at 53-60 FPS is at or near the panel's 60 Hz, so it
-is probably display-bound. Pulsar (about 50 ms) and build (55 ms) are not.
+**Off-screen numbers are not comparable.** glmark2-es2-drm `--off-screen`
+renders at the panel's size, not the `-s 800x600` window: its jobs have the
+64x48 tile grid, 13.3 ms of 3D each. Its frames are also serial, so CPU
+recording, TA, 3D and completion add up. It went from 32 to 49 FPS with the
+fix. Under Weston the client is not held to the panel's 60 Hz: it renders
+115 FPS in effect2d while Weston composites about 20 times a second (item 2).
 
 ### 6.1 Design note: TA of frame N+1 during the 3D of frame N
 
@@ -362,3 +398,71 @@ Plus `L` and `R` before and after: install the glibc Weston libs
   sample before the SLC write-back).
 - 59aed12d: the ring labelled by what was submitted, by phase, by level.
 - 1f77d550: the texture-heap warning only when the heap refused a buffer.
+- 5c4e3c8b: a31-cmb3 7aaa8e05 (the a31-draws merge) merged in.
+- 51960306: sgx_quad544 times the draw calls and `glFinish` apart.
+- e452f40d: the SGX544 task words without the text assembler per draw (§4).
+
+## 9. Measured on the tablet (2026-12-17)
+
+Two runs of §7's plan, as written in `run.sh` and `run2.sh`:
+- **before:** module `powervr_sgx-prof.ko` with `job_timing=1`, the glibc
+  Weston libs 54dcfe0c and the musl libs cba44067 (a31-cmb3 7aaa8e05);
+- **after:** the same, with libgallium relinked with e452f40d's
+  `sgx_frame544.c` (glibc c95c5232, musl cd4e8c1b).
+
+The clocks read as §1 says: gpu-core 300 MHz from pll9, gpu-memory and
+gpu-hyd 330 MHz from pll-gpu, ahb1 50 MHz, the GPU timer at 18.75 MHz.
+`perf` is not installed.
+
+**glmark2-es2-wayland under Weston** (FPS):
+
+| scene | before | after |
+|---|---|---|
+| six-scene run: build / texture / shading / bump / desktop / effect2d | 19 / 40 / 18 / 38 / 19 / 59, score 31 | 36 / 100 / 26 / 76 / 40 / 118, score 65 |
+| effect2d, 20 s | 57 | 115 |
+| pulsar, 20 s | 28 | 76 |
+| build (use-vbo), 20 s | 20 | 39 |
+| texture (mipmap), 20 s | 39 | 100 |
+| glmark2-es2-drm off-screen, effect2d | 32 | 49 |
+
+No "frame ring full" message in any run: the a31-draws merge fixed it.
+Desktop still has shader compile failures. Weston runs had no resets
+before or after. The off-screen run before the fix had two job page faults
+with resets (0x3f332000, 0x3f1d2000); it had none after.
+
+**CPU** (5 s window, % of one CPU):
+
+| scene | glmark2 before | glmark2 after | weston before | weston after |
+|---|---|---|---|---|
+| effect2d | 80 | 18 | 41 | 14 |
+| pulsar | 84 | 88 | 40 | 14 |
+| build | 72 | 87 | 41 | 16 |
+| texture | 76 | 71 | 41 | 15 |
+
+**Where a frame's time goes after the fix** (the ring, 5 s window; mean µs
+a job):
+
+| scene | job | jobs/s | TA | 3D | pipeline busy | gap median |
+|---|---|---|---|---|---|---|
+| effect2d | client 25x19 | 118 | 2983 | 2156 | 99% (TA 42%, 3D 57%) | 61 |
+| effect2d | Weston 64x48 | 20 | 3349 | 15841 | | |
+| pulsar | client | 79 | 3015 | 1744 | 78% (TA 30%, 3D 47%) | 937 |
+| build | client | 40 | 3876 | 1361 | 60% (TA 22%, 3D 38%) | 4854 |
+| texture | client | 102 | 3023 | 1706 | 88% (TA 38%, 3D 50%) | 1401 |
+| off-screen effect2d | client 64x48 | 48 | 3426 | 13346 | 80% | 3635 |
+
+The 3D by ktime and by the GPU timer agree to within 1%. Host set-up in
+`run_job` (import flush, cache invalidates, directory) is 8-16 µs. The 3D
+set-up after the TA is 17-29 µs. Submit to queue is 170-400 µs.
+
+**sgx_quad544, 800x600** (ms a frame, steady state):
+
+| case | before | after |
+|---|---|---|
+| 1000 draws: draw calls + `glFinish` | 1114 + 19 | 29.7 + 10.6 |
+| 128 draws | 148-154 + 15.5 | 4.1 + 6.7 |
+| 1000 quads in one draw | 6.3 + 14.8 | 2.9 + 6.3 |
+| 1000 draws, `SGX_DEBUG=nosubmit` (fingerprints on) | 10683 | 1045 |
+
+For 1000 draws the ring's TA pass was 4.3 ms and its 3D 1.4 ms. That is the
+GPU's whole share of a frame that used to take 1134 ms.

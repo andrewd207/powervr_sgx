@@ -2725,14 +2725,6 @@ s2_test_p0_mask(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref m)
 static void
 s2_test_p0_int(struct s2_ctx *s, struct s2_ref m)
 {
-   if (s2_vloop_off(S2_VLOOP_MASKTEST_ENV)) {
-      struct s2_ref f = s2_vref(s2_new_vreg(s, 1), 0);
-
-      s2_bitwise(s, SGX2_ISA_OPC_AND, f, s2_int_src(s, m),
-                 s2_limm_reg(s, S2_F32_ONE_BITS), false);
-      s2_test_p0(s, SGX2_ISA_TEST_COND_NE, f, s2_ref(S2_K, S2_F32_ZERO_BITS));
-      return;
-   }
    s2_test_p0_mask(s, SGX2_ISA_TEST_COND_NE, m);
 }
 

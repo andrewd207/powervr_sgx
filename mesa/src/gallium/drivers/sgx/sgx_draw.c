@@ -25,6 +25,7 @@
 #include "sgx_compiler.h"
 #include "sgx_context.h"
 #include "sgx_core.h"
+#include "sgx_fprint.h"
 #include "sgx_csb.h"
 #include "sgx_prim.h"
 #include "sgx_program.h"
@@ -299,6 +300,11 @@ begin_frame(struct sgx_context *ctx, bool zs_cleared)
    zs = ctx->framebuffer.zsbuf.texture
            ? sgx_resource(ctx->framebuffer.zsbuf.texture)
            : NULL;
+   if (zs) {
+      zs->targeted = true;
+      zs->content_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
+      zs->cube0_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
+   }
    bool clears_only = sgx_recording(ctx) && ctx->frame_clears &&
                       sgxws_frame_objects(ctx->hw) == ctx->frame_clears;
 

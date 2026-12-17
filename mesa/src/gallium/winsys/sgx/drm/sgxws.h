@@ -97,6 +97,9 @@ struct sgxws_target {
     * render that doesn't clear its colour: its memory at va, nearest and clamped, 1:1. T2 (the
     * base) 0: none, and such a render starts from colour 0 */
    uint32_t tex544[4];
+   /* SGX_DEBUG=fprint: the target's content hash (or GPU/imported marker),
+    * folded into the job hash in place of T2 */
+   uint64_t tex_fprint;
 };
 
 /* A GPU reset since sgxws_reset_status last asked: this context's job
@@ -138,6 +141,8 @@ sgxws_zls_pixels(uint32_t w, uint32_t h, bool ht)
 #define SGXWS_544_SPILL_DWORD_BYTES   4u
 #define SGXWS_544_SPILL_BYTES         0x200000u
 #define SGXWS_544_SPILL_ALIGN_BYTES   SGXWS_544_SPILL_BYTES /* to its size: a keyed base is base | offset */
+#define SGXWS_544_SA_READ_WORDS 4u /* T0-T3 of a dependent read's texture state */
+#define SGXWS_544_SA_READS_MAX (SGXWS_544_SA_MAX / SGXWS_544_SA_READ_WORDS)
 /* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_DOUTIS_MAX) */
 #define SGXWS_544_PIXEL_ITERS_MAX 4u
 /* the textures a pixel task samples, one DOUTI and DOUTT each (SGX544_PDS_SAMPLES_MAX) */
@@ -171,6 +176,9 @@ struct sgxws_iter544 {
 struct sgxws_prog {
    bool vertex;
    uint32_t code;      /* USSE main program (device address) */
+   /* SGX_DEBUG=fprint: FNV-1a 64 of the final USSE words the SGX544 uploads
+    * (the wrapped vertex task or fragment program with its tail); 0 none */
+   uint64_t code_fprint;
    uint32_t sec;       /* USSE secondary program (fragment), or 0 */
    uint32_t sec_temps; /* its temporaries */
    uint32_t temps;     /* temporary registers */
@@ -208,6 +216,8 @@ struct sgxws_prog {
    /* SGX544 fragment: values the draw's secondary program writes to sa registers sa544_base..
     * (a dependent read's texture words), n_sa544 of them, 0: no secondary of its own */
    uint32_t sa544[SGXWS_544_SA_MAX];
+   /* SGX544: the sampler unit each 4-word sa544 group came from */
+   uint8_t sa544_unit[SGXWS_544_SA_READS_MAX];
    uint32_t n_sa544, sa544_base;
    /* SGX544 fragment: a program that spills (docs/porting/sgx2-spilling.md): the sa register
     * its scratch base goes in, and the scratch dwords one instance needs (0: no spilling). The
@@ -378,6 +388,10 @@ struct sgxws_draw {
    const uint32_t *vs_consts; /* vs->const_dwords dwords */
    const uint32_t (*tex)[4];  /* per sampler unit: the DOUTT words T0-T3; on an SGX544
                                  * per sample (fs->sample544[k]): the words of its texture */
+   /* SGX_DEBUG=fprint: content hashes of those textures (or markers), folded
+    * into the job hash in place of each T2 address; NULL: zeros */
+   const uint64_t *tex_fprint; /* fs->n_sample544 entries */
+   const uint64_t *sa_fprint;  /* fs->n_sa544 / SGXWS_544_SA_READ_WORDS entries */
    /* A program's constants that don't fit in SA (the compiler's ld.a.d from
     * a memory block): copied to frame memory, a new block each draw, whose
     * address + 512 * j goes in the program's SA register base[j] (an index
@@ -449,6 +463,8 @@ struct sgxws_dev_options {
    unsigned pb_pages;     /* the parameter buffer's size; the device's first
                              render context sizes it for everyone (0: the
                              kernel's default) */
+   bool fprint;           /* SGX_DEBUG=fprint: log one sgx: fprint line per job */
+   bool nosubmit;         /* SGX_DEBUG=nosubmit: build every frame, never kick it */
 };
 
 /* fd: the GPU's kernel driver; opts may be NULL */
@@ -538,7 +554,7 @@ void sgxws_rt_destroy(struct sgxws_ctx *c, struct sgxws_rt *rt);
  * program as compiled with nops after it. Its device address, 0 if it
  * doesn't load. */
 uint32_t sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code,
-                            unsigned n, unsigned n_out);
+                            unsigned n, unsigned n_out, uint64_t *fprint);
 uint32_t sgxws_upload_vs(struct sgxws_ctx *c, const uint64_t *code, unsigned n,
                          unsigned temps);
 /* A fragment program's visibility feedback (docs/ISA.md "Phases, visibility

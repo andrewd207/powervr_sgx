@@ -1041,6 +1041,8 @@ sgxws_dev_create(int fd, const struct sgxws_dev_options *opts)
    d->slots = opts->slots ? CLAMP(opts->slots, 2, SGXWS_MAX_SLOTS) : 6;
    d->ta_split = d->kif->kick_ta ? opts->ta_split : 0;
    d->dry_run = opts->dry_run;
+   d->fprint = opts->fprint;
+   d->nosubmit = opts->nosubmit;
 
    drmDevicePtr dev = NULL;
    if (!drmGetDevice2(fd, 0, &dev)) {
@@ -1329,9 +1331,12 @@ bool
 sgxws_vis_sum(struct sgxws_ctx *c, uint32_t lo, uint32_t hi, unsigned reg,
               uint64_t *sum)
 {
-   uint32_t done = sgxws_done_seq(c);
+   uint32_t done;
 
    *sum = 0;
+   if (c->dev->nosubmit)
+      return true;
+   done = sgxws_done_seq(c);
    if (sgxws_seq_after(hi, done))
       return false;
    /* the oldest slot still holding its frame is SGXWS_VIS_SLOTS back */
@@ -2696,6 +2701,11 @@ slot_wait(struct sgxws_ctx *c, unsigned i, unsigned ms)
 
    bool timed = ms && c->slot_kick[i].kicked_ns;
 
+   if (c->dev->nosubmit) {
+      if (sgxws_seq_after(seq, c->done_seq))
+         c->done_seq = seq;
+      return 0;
+   }
    if (!sgxws_seq_after(seq, c->done_seq))
       return 0;
    /* Render latency times only the renders a wait sees end: one already
@@ -2722,6 +2732,10 @@ slot_wait(struct sgxws_ctx *c, unsigned i, unsigned ms)
 uint32_t
 sgxws_done_seq(struct sgxws_ctx *c)
 {
+   if (c->dev->nosubmit) {
+      c->done_seq = c->kicks;
+      return c->done_seq;
+   }
    /* oldest first: each one done moves done_seq on */
    for (unsigned n = 1; n <= c->slots; n++) {
       unsigned i = (c->slot + n) % c->slots;
@@ -2735,12 +2749,14 @@ sgxws_done_seq(struct sgxws_ctx *c)
 bool
 sgxws_seq_known_done(struct sgxws_ctx *c, uint32_t seq)
 {
-   return !sgxws_seq_after(seq, c->done_seq);
+   return c->dev->nosubmit || !sgxws_seq_after(seq, c->done_seq);
 }
 
 bool
 sgxws_seq_done(struct sgxws_ctx *c, uint32_t seq)
 {
+   if (c->dev->nosubmit)
+      return true;
    if (!sgxws_seq_after(seq, c->done_seq))
       return true;
    for (unsigned n = 1; n <= c->slots; n++) {
@@ -2758,6 +2774,8 @@ static int sgxws_wait_seq_(struct sgxws_ctx *c, uint32_t seq,
 int
 sgxws_wait_seq(struct sgxws_ctx *c, uint32_t seq, unsigned timeout_ms)
 {
+   if (c->dev->nosubmit)
+      return 0;
    uint64_t t0 = sgxws_now_ns();
    int e = sgxws_wait_seq_(c, seq, timeout_ms);
 
@@ -2783,6 +2801,8 @@ sgxws_wait_seq_(struct sgxws_ctx *c, uint32_t seq, unsigned timeout_ms)
 int
 sgxws_wait_idle(struct sgxws_ctx *c, unsigned timeout_ms)
 {
+   if (c->dev->nosubmit)
+      return 0;
    return sgxws_wait_seq_(c, c->kicks, timeout_ms);
 }
 
@@ -2843,7 +2863,7 @@ target_wait(struct sgxws_ctx *c)
    struct sgxws_rt *s = c->rt;
    uint64_t t0 = sgxws_now_ns();
 
-   if (!c->dev->kif->rt_one_in_flight || c->ta_kicks)
+   if (!c->dev->kif->rt_one_in_flight || c->ta_kicks || c->dev->nosubmit)
       return;
    if (sgxws_seq_after(s->seq, c->done_seq) &&
        c->slot_kick[s->seq_slot].seq == s->seq &&
@@ -2867,7 +2887,7 @@ kick_ta(struct sgxws_ctx *c)
       return 0;
    target_wait(c);
    sgxws_vdm_end(c);
-   if ((e = code_sync(c)) || (e = kif->kick_ta(c)))
+   if ((e = code_sync(c)) || (e = c->dev->nosubmit ? 0 : kif->kick_ta(c)))
       return e;
    c->ta_kicks++;
    c->last_blk_n = 0; /* the next kick's MTE starts without state */
@@ -2908,15 +2928,19 @@ sgxws_flush_(struct sgxws_ctx *c, unsigned timeout_ms)
       mesa_loge("sgx: shader upload refused: %d", e);
    else if (built)
       e = built == -ENOTSUP ? 0 : built; /* nothing this core renders yet */
+   else if (c->dev->nosubmit)
+      e = 0; /* built (and fingerprinted) only: never kicked */
    else
       e = kif->kick(c, seq);
    c->kicks = seq;
+   if (c->dev->nosubmit)
+      c->done_seq = seq;
    c->slot_kick[c->slot].seq = seq;
    c->slot_kick[c->slot].kicked_ns = sgxws_now_ns();
    c->slot_kick[c->slot].scanout = c->target.scanout;
    s->seq = seq;
    s->seq_slot = c->slot;
-   if (!e && timeout_ms) {
+   if (!e && timeout_ms && !c->dev->nosubmit) {
       uint64_t t0 = sgxws_now_ns();
 
       e = slot_wait(c, s->seq_slot, timeout_ms);
@@ -2949,7 +2973,7 @@ sgxws_flush_(struct sgxws_ctx *c, unsigned timeout_ms)
       uint64_t t0 = sgxws_now_ns(), dt;
       uint32_t waited = c->slot_kick[c->slot].seq, done = c->done_seq;
 
-      if (slot_wait(c, c->slot, 2000) && !e)
+      if (!c->dev->nosubmit && slot_wait(c, c->slot, 2000) && !e)
          e = -ETIMEDOUT;
       dt = sgxws_now_ns() - t0;
       c->ns_slot_wait += dt;

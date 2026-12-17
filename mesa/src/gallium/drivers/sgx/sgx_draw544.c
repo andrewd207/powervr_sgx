@@ -20,6 +20,7 @@
 #include "util/u_prim.h"
 
 #include "sgx_context.h"
+#include "sgx_fprint.h"
 #include "sgx_prim.h"
 #include "sgx_program.h"
 #include "sgx_resource.h"
@@ -103,6 +104,32 @@ rt_sampled_in_place(const struct pipe_sampler_view *view, const struct pipe_samp
           !p->last_level && !view->u.tex.first_level && res->texture && res->bo.va &&
           !f->etc1 && !f->force_alpha && f->unit_bytes == sgx_tex_bpp(p->format) &&
           !sgx_tex_twiddled(p, p->width0, p->height0);
+}
+
+/* SGX_DEBUG=fprint: the content hash of the copy of unit's texture the
+ * SGX544 samples (or a marker when the GPU or another device wrote it).
+ * Called after sgx544_unit_words has made the cube0 or shadow copy. */
+static uint64_t
+sgx544_unit_fprint(struct sgx_context *ctx, unsigned unit)
+{
+   const struct pipe_sampler_view *view =
+      unit < PIPE_MAX_SHADER_SAMPLER_VIEWS ? ctx->views[unit] : NULL;
+   const struct pipe_sampler_state *ss = unit < PIPE_MAX_SAMPLERS ? ctx->samplers[unit] : NULL;
+   struct sgx_resource *res;
+
+   if (!view || !view->texture || !ss)
+      return 0;
+   res = sgx_resource(view->texture);
+   if (res->shared || res->wrapped)
+      return SGX_FPRINT_TEX_IMPORTED;
+   if (res->targeted || (view->texture->bind & PIPE_BIND_RENDER_TARGET))
+      return SGX_FPRINT_TEX_GPU_WRITTEN;
+   if (view->target == PIPE_TEXTURE_CUBE && view->texture->last_level &&
+       ss->min_mip_filter == PIPE_TEX_MIPFILTER_NONE)
+      return res->cube0_fprint;
+   if (sgx_tex544_layout(view->texture))
+      return res->content_fprint;
+   return SGX_FPRINT_TEX_GPU_WRITTEN;
 }
 
 /* The words of the texture and sampler bound to unit `unit` (sgx_tex544.h), or false, with the
@@ -210,7 +237,8 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
  * SGX544 samples. */
 static bool
 sample_words(struct sgx_context *ctx, const struct sgx_pipe_shader *fs,
-             uint32_t tex[SGXWS_544_SAMPLES_MAX][SGX544_TEX_WORDS])
+             uint32_t tex[SGXWS_544_SAMPLES_MAX][SGX544_TEX_WORDS],
+             uint64_t fprint[SGXWS_544_SAMPLES_MAX])
 {
    for (unsigned k = 0; k < fs->prog.n_sample544; k++) {
       unsigned unit = fs->prog.sample544[k].unit;
@@ -222,6 +250,7 @@ sample_words(struct sgx_context *ctx, const struct sgx_pipe_shader *fs,
          ctx->warned_prim = true;
          return false;
       }
+      fprint[k] = sgx544_unit_fprint(ctx, unit);
    }
    return true;
 }
@@ -229,7 +258,8 @@ sample_words(struct sgx_context *ctx, const struct sgx_pipe_shader *fs,
 static void
 draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
          const struct pipe_draw_start_count_bias *dr,
-         const uint32_t (*tex)[SGX544_TEX_WORDS])
+         const uint32_t (*tex)[SGX544_TEX_WORDS],
+         const uint64_t *tex_fprint, const uint64_t *sa_fprint)
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
    const struct sgx_pipe_shader *vs = ctx->vs, *fs = ctx->fs;
@@ -291,6 +321,8 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
          /* the depth state (sgx_frame544_rec.c) */
          .state = &st,
          .tex = tex,
+         .tex_fprint = tex_fprint,
+         .sa_fprint = sa_fprint,
       };
 
       sgx_draw_build_state(ctx, &st);
@@ -317,7 +349,8 @@ out:
 static void
 draw_prim(struct sgx_context *ctx, const struct pipe_draw_info *info,
           const struct pipe_draw_start_count_bias *dr,
-          const uint32_t (*tex)[SGX544_TEX_WORDS])
+          const uint32_t (*tex)[SGX544_TEX_WORDS],
+          const uint64_t *tex_fprint, const uint64_t *sa_fprint)
 {
    struct pipe_draw_info list_info;
    struct pipe_draw_start_count_bias list_dr;
@@ -359,7 +392,7 @@ draw_prim(struct sgx_context *ctx, const struct pipe_draw_info *info,
    list_dr.start = 0;
    list_dr.count = n_list;
    list_dr.index_bias = 0;
-   draw_one(ctx, &list_info, &list_dr, tex);
+   draw_one(ctx, &list_info, &list_dr, tex, tex_fprint, sa_fprint);
 out:
    free(pos);
    free(verts);
@@ -379,6 +412,8 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
       return;
    }
    uint32_t tex[SGXWS_544_SAMPLES_MAX][SGX544_TEX_WORDS];
+   uint64_t tex_fprint[SGXWS_544_SAMPLES_MAX] = {0};
+   uint64_t sa_fprint[SGXWS_544_SA_READS_MAX] = {0};
 
    if (indirect || info->instance_count != 1 ||
        (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
@@ -402,12 +437,18 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
                     "drawn\n");
       return;
    }
-   if (ctx->fs->prog.n_sample544 && !sample_words(ctx, ctx->fs, tex))
+   if (ctx->fs->prog.n_sample544 && !sample_words(ctx, ctx->fs, tex, tex_fprint))
       return;
+   {
+      unsigned n_reads = ctx->fs->prog.n_sa544 / SGXWS_544_SA_READ_WORDS;
+
+      for (unsigned j = 0; j < n_reads && j < SGXWS_544_SA_READS_MAX; j++)
+         sa_fprint[j] = sgx544_unit_fprint(ctx, ctx->fs->prog.sa544_unit[j]);
+   }
    for (unsigned i = 0; i < num_draws; i++) {
       if (info->mode == MESA_PRIM_TRIANGLE_STRIP || info->mode == MESA_PRIM_TRIANGLE_FAN)
-         draw_prim(ctx, info, &draws[i], tex);
+         draw_prim(ctx, info, &draws[i], tex, tex_fprint, sa_fprint);
       else
-         draw_one(ctx, info, &draws[i], tex);
+         draw_one(ctx, info, &draws[i], tex, tex_fprint, sa_fprint);
    }
 }

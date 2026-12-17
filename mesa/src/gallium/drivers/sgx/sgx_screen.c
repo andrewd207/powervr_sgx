@@ -69,6 +69,10 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
     "GLSL 1.10/1.20 and GLSL ES 1.00 programs get the native integers too, not floats (#336)"},
    {"nicheck", SGX_DEBUG_NI_CHECK,
     "compile every SGX544 shader both with and without the native integers (the second on the CPU alone) and print one sgx: nicheck line saying whether their machine words are the same, differ, or one was refused"},
+   {"fprint", SGX_DEBUG_FPRINT,
+    "hash every SGX544 job's GPU-visible work (programs, PDS, state, vertex and index data, texture words, addresses skipped) and print one sgx: fprint <hash> line per job to stderr"},
+   {"nosubmit", SGX_DEBUG_NOSUBMIT,
+    "build every SGX544 job up to the kick (with fprint hashes) but never submit it; waits return at once and readbacks return zeros"},
    {"nomrt", SGX_DEBUG_NO_MRT,
     "one colour buffer, as before MRT (a draw a pass a buffer, H1: a second PBE emit hangs the GPU)"},
    {"noubo", SGX_DEBUG_NO_UBO,
@@ -769,6 +773,8 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config,
       .state_always = debug_get_option_sgx_state_always(),
       .grow_rings = !(sgx_drv_debug & SGX_DEBUG_NO_GROW_RINGS),
       .pb_pages = debug_get_option_sgx_pb_pages(),
+      .fprint = (sgx_drv_debug & (SGX_DEBUG_FPRINT | SGX_DEBUG_NOSUBMIT)) != 0,
+      .nosubmit = (sgx_drv_debug & SGX_DEBUG_NOSUBMIT) != 0,
    };
 
    if (screen->dev_fd == fd && !(screen->dev = sgxws_dev_create(fd, &wsopts))) {

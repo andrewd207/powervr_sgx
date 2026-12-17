@@ -22,12 +22,15 @@
  * (sgx_compile_options viewport): the TA takes it so.
  */
 #include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "util/log.h"
 #include "util/macros.h"
 
+#include "sgx_fprint.h"
 #include "sgx_frame.h"
 
 /* the frame rings, as sgx_frame.c names them for sgxws_frame_alloc */
@@ -56,6 +59,8 @@
 #define SGX544_LOAD_LOG_ENV  "SGX_LOAD_LOG"
 /* SGX544_DRAW_ISPA=<hex>: a debug override of every draw's ISP A word */
 #define SGX544_DRAW_ISPA_ENV "SGX544_DRAW_ISPA"
+/* the four dwords of a vertex stream's vec4 attribute */
+#define SGX544_VERTEX_STREAM_DWORDS 4u
 
 struct code_entry {
    uint32_t key[CODE_KEY_WORDS];
@@ -89,6 +94,8 @@ struct s544_draw {
    uint32_t ispa;
    unsigned cull; /* SGX544_TA_BLOCK_MTE_CULL_VAL_* */
    float viewport[SGX544_TA_BLOCK_VIEWPORT_WORDS];
+   /* SGX_DEBUG=fprint: the draw's job hash, logged when the frame is built */
+   uint64_t fprint;
 };
 
 struct sgxws_544 {
@@ -99,6 +106,7 @@ struct sgxws_544 {
    /* the frame being recorded */
    uint32_t argb;
    bool colour_cleared; /* the frame starts from a colour clear: else its background loads the target */
+   bool clear_recorded; /* a clear was recorded in this frame */
    float depth;      /* the clear's depth, when depth_write */
    bool depth_write;
    unsigned n_draws;
@@ -177,6 +185,8 @@ sgxws_544_begin(struct sgxws_ctx *c)
 {
    c->s544->argb = 0;
    c->s544->colour_cleared = false;
+   c->s544->clear_recorded = false;
+   c->s544->depth = 0.0f;
    c->s544->depth_write = false;
    c->s544->n_draws = 0;
 }
@@ -204,17 +214,21 @@ sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask, bool write_d
       s->argb = argb, s->colour_cleared = true;
    if (write_depth)
       s->depth = depth, s->depth_write = true;
+   if (wmask || write_depth)
+      s->clear_recorded = true;
    return 0;
 }
 
 uint32_t
 sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code, unsigned n,
-                   unsigned n_out)
+                   unsigned n_out, uint64_t *fprint)
 {
    unsigned max = 2 * (n + 2 + MAX2(SGX544_CLEAR_PROGRAM_TAIL_NOPS, SGX544_TA_VERTEX_OUT_REGS)),
             words = 0;
    uint32_t *w = malloc(max * sizeof(*w)), va = 0;
 
+   if (fprint)
+      *fprint = 0;
    if (!w)
       return 0;
    if (vertex) {
@@ -236,8 +250,11 @@ sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code, unsig
          words = 2 * n + tail;
       }
    }
-   if (words)
+   if (words) {
       va = upload(c, vertex, w, words);
+      if (fprint && va)
+         *fprint = sgx_fprint_words(sgx_fprint_init(), w, words);
+   }
    free(w);
    return va;
 }
@@ -275,6 +292,513 @@ s544_debug_draw(void)
       on = e && strstr(e, "draw");
    }
    return on;
+}
+
+/* ------------------------------------------------------------ fingerprints */
+
+/*
+ * SGX_DEBUG=fprint: a 64-bit FNV-1a hash of everything the GPU sees that
+ * determines a job's result.  Every device address is a field the recorder
+ * already knows: code and buffer addresses are not hashed (the final
+ * program words are hashed with the DOUTU base/offset and texture T2
+ * fields zeroed, and the vertex/index bytes are hashed instead of their
+ * addresses).  Texture image contents are not hashed: the texture words
+ * (format, size, layout, filters and wrap, T2 excluded) are.
+ */
+
+/* A DOUTU word 0 with only its temporaries field: the code address fields
+ * (base, offset) are skipped, so where the program landed doesn't matter. */
+static uint32_t
+fprint_doutu_temps(unsigned temps)
+{
+   return FIELD_PREP(SGX544_DOUTU_W0_TEMPS_MASK,
+                     (temps + SGX544_DOUTU_TEMPS_PER_UNIT - 1) / SGX544_DOUTU_TEMPS_PER_UNIT);
+}
+
+/* T0, T1, the content hash (in place of T2, the base address) and T3. */
+static uint64_t
+fprint_tex_words(uint64_t h, const uint32_t t[SGX544_TEX_WORDS_PER_SAMPLE],
+                 uint64_t content)
+{
+   for (unsigned k = 0; k < SGX544_TEX_WORDS_PER_SAMPLE; k++) {
+      if (k == SGX544_TEX_T2_INDEX)
+         h = sgx_fprint_u64(h, content);
+      else
+         h = sgx_fprint_u32(h, t[k]);
+   }
+   return h;
+}
+
+static uint64_t
+fprint_state(uint64_t h, const struct sgxws_state *st)
+{
+   h = sgx_fprint_u32(h, st->depth_func);
+   h = sgx_fprint_u32(h, st->depth_write);
+   h = sgx_fprint_u32(h, st->cull);
+   h = sgx_fprint_u32(h, st->front_ccw);
+   h = sgx_fprint_u32(h, st->color_mask);
+   h = sgx_fprint_u32(h, st->pass_type);
+   for (unsigned k = 0; k < 3; k++) {
+      h = sgx_fprint_f32(h, st->vp_scale[k]);
+      h = sgx_fprint_f32(h, st->vp_translate[k]);
+   }
+   h = sgx_fprint_u32(h, st->clip.x0);
+   h = sgx_fprint_u32(h, st->clip.y0);
+   h = sgx_fprint_u32(h, st->clip.x1);
+   h = sgx_fprint_u32(h, st->clip.y1);
+   h = sgx_fprint_f32(h, st->line_width);
+   h = sgx_fprint_u32(h, st->sprite);
+   h = sgx_fprint_u32(h, st->stencil);
+   h = sgx_fprint_u32(h, st->two_sided);
+   h = sgx_fprint_u32(h, st->ispc[0]);
+   h = sgx_fprint_u32(h, st->ispc[1]);
+   h = sgx_fprint_u32(h, st->stencil_ref[0]);
+   h = sgx_fprint_u32(h, st->stencil_ref[1]);
+   h = sgx_fprint_u32(h, st->depth_bias);
+   h = sgx_fprint_u32(h, (uint32_t)st->bias_units);
+   h = sgx_fprint_f32(h, st->bias_factor);
+   h = sgx_fprint_u32(h, st->vis);
+   return h;
+}
+
+/* The frame's target, background and internal programs, with every address
+ * field known and skipped. */
+static uint64_t
+fprint_frame_context(uint64_t h, const struct sgxws_ctx *c, const struct sgxws_544 *s,
+                     bool ta_pass)
+{
+   const struct sgxws_target *t = &c->target;
+   const struct sgxws_rt *rt = c->rt;
+   struct sgx544_tiling tl;
+   uint32_t pixel[SGX544_LOAD_PROGRAM_WORDS > SGX544_CLEAR_PROGRAM_WORDS
+                       ? SGX544_LOAD_PROGRAM_WORDS
+                       : SGX544_CLEAR_PROGRAM_WORDS];
+   uint32_t nop[SGX544_NOP_TASK_WORDS], eor[SGX544_EOR_TASK_WORDS];
+   uint32_t eot[SGX544_EOT_TASK_WORDS], pe[SGX544_PE_WORDS];
+   uint32_t sec[SGX544_BG_SECONDARY_WORDS_MAX], pri[SGX544_PRIMARY_ITERATED_WORDS];
+   uint32_t bg[SGX544_BG_WORDS], obj[SGX544_OBJ_WORDS], stream[SGX544_STREAM_WORDS];
+   uint32_t rgn[SGX544_RGN_WORDS_MAX];
+   uint32_t ta_term[SGX544_TA_WK_PDS_WORDS], ta_update[SGX544_TA_WK_PDS_WORDS];
+   uint32_t ta_empty[SGX544_TA_DOUTU_PDS_WORDS];
+   uint32_t tt[SGX544_TA_TERM_TASK_WORDS], te[SGX544_TA_EMPTY_TASK_WORDS];
+   uint32_t tframe[SGX544_TA_TERM_FRAME_WORDS];
+   bool load = !s->colour_cleared && t->tex544[SGX544_TEX_T2_INDEX] &&
+               !getenv(SGX544_NO_LOAD_ENV);
+   uint32_t pctl = 0, bound, n;
+
+   h = sgx_fprint_u32(h, rt->w);
+   h = sgx_fprint_u32(h, rt->h);
+   h = sgx_fprint_u32(h, t->stride);
+   h = sgx_fprint_u32(h, t->pbe_format);
+   h = sgx_fprint_u32(h, t->t1_format);
+   h = sgx_fprint_u32(h, t->t1_layout);
+   h = sgx_fprint_u32(h, t->raw);
+   h = sgx_fprint_u32(h, t->samples);
+   h = sgx_fprint_u32(h, t->zls_load);
+   h = sgx_fprint_u32(h, t->zls_nostore);
+   h = sgx_fprint_u32(h, s->colour_cleared);
+   h = sgx_fprint_u32(h, s->argb);
+   h = sgx_fprint_u32(h, s->depth_write);
+   h = sgx_fprint_f32(h, s->depth_write ? s->depth : 0.0f);
+   h = sgx_fprint_u32(h, load);
+   h = fprint_tex_words(h, t->tex544, t->tex_fprint);
+   h = sgx_fprint_u32(h, ta_pass);
+
+   if (!sgx544_tiling(rt->w, rt->h, &tl)) {
+      h = sgx_fprint_u32(h, 0);
+      return h;
+   }
+   h = sgx_fprint_u32(h, tl.tiles_x);
+   h = sgx_fprint_u32(h, tl.tiles_y);
+   h = sgx_fprint_u32(h, tl.grid);
+   h = sgx_fprint_u32(h, tl.mt_x);
+   h = sgx_fprint_u32(h, tl.mt_y);
+   h = sgx_fprint_u32(h, tl.pad_x);
+   h = sgx_fprint_u32(h, tl.pad_y);
+   h = sgx_fprint_u32(h, tl.entries);
+
+   /* fixed tasks */
+   n = sgx544_nop_task(nop);
+   h = sgx_fprint_words(h, nop, n);
+   n = sgx544_eor_task(eor);
+   h = sgx_fprint_words(h, eor, n);
+   n = sgx544_eot_task(0, rt->w, rt->h, rt->w, eot);
+   h = sgx_fprint_words(h, eot, n);
+   n = sgx544_pixel_event(fprint_doutu_temps(SGX544_EOT_TEMPS),
+                          fprint_doutu_temps(SGX544_EOR_REGS), pe);
+   h = sgx_fprint_words(h, pe, n);
+
+   /* background programs */
+   if (load) {
+      const struct sgx544_iter pos = {SGX544_LOAD_POS_SET, SGX544_LOAD_POS_COMPS};
+      uint32_t load_tex[SGX544_TEX_WORDS_PER_SAMPLE];
+
+      memcpy(load_tex, t->tex544, sizeof(load_tex));
+      load_tex[SGX544_TEX_T2_INDEX] = 0;
+      n = sgx544_load_program(rt->w, rt->h, pixel);
+      h = sgx_fprint_words(h, pixel, n);
+      n = sgx544_pixel_secondary(load_tex, SGX544_LOAD_SA_BASE,
+                                 SGX544_TEX_WORDS_PER_SAMPLE,
+                                 fprint_doutu_temps(0), sec);
+      h = sgx_fprint_words(h, sec, n);
+      n = sgx544_primary_iterated(fprint_doutu_temps(SGX544_LOAD_TEMPS), &pos, 1, pri);
+      h = sgx_fprint_words(h, pri, n);
+      if (!sgx544_pctl_iterated(SGX544_LOAD_TEMPS, SGX544_LOAD_POS_COMPS, 1, &pctl))
+         pctl = 0;
+      pctl |= SGX544_PCTL_SECONDARY_FLAG;
+   } else {
+      n = sgx544_clear_program(s->argb, pixel);
+      h = sgx_fprint_words(h, pixel, n);
+      n = sgx544_secondary(fprint_doutu_temps(0), sec);
+      h = sgx_fprint_words(h, sec, n);
+      n = sgx544_primary_untextured(fprint_doutu_temps(0), pri);
+      h = sgx_fprint_words(h, pri, n);
+      if (!sgx544_pctl(0, &pctl))
+         pctl = 0;
+   }
+   h = sgx_fprint_u32(h, pctl);
+   sgx544_bg_block(0, pctl, 0, rt->w, rt->h, bg);
+   if (load)
+      bg[SGX544_BG_SECONDARY_WORD] =
+         sgx544_pixel_secondary_word(0, SGX544_TEX_WORDS_PER_SAMPLE);
+   h = sgx_fprint_words(h, bg, SGX544_BG_WORDS);
+
+   /* the clear's object and the tile streams (addresses zeroed) */
+   {
+      const struct sgx544_vertex tri[SGX544_OBJ_VERTICES] = {
+         {0, 0, SGX544_BG_DEPTH},
+         {SGX544_OBJ_CLEAR_TRI_PX, 0, SGX544_BG_DEPTH},
+         {0, SGX544_OBJ_CLEAR_TRI_PX, SGX544_BG_DEPTH},
+      };
+
+      if (!sgx544_object(bg, 0, s->argb, tri, obj))
+         h = sgx_fprint_u32(h, 0);
+      else
+         h = sgx_fprint_words(h, obj, SGX544_OBJ_WORDS);
+   }
+   sgx544_stream(0, 0, stream);
+   h = sgx_fprint_words(h, stream, SGX544_STREAM_WORDS);
+   sgx544_region_array(&tl, 0, 0, rgn);
+   if (ta_pass)
+      for (unsigned i = 0; i < tl.entries; i++)
+         rgn[SGX544_RGN_ENTRY_WORDS * i] &=
+            ~(SGX544_RGN_W0_FIRST_FLAG | SGX544_RGN_W0_B28_FLAG | SGX544_RGN_W0_B31_FLAG);
+   h = sgx_fprint_words(h, rgn, tl.entries * SGX544_RGN_ENTRY_WORDS);
+
+   /* the TA's fixed programs (DOUTU code addresses masked) */
+   bound = FIELD_PREP(SGX544_TA_BOUND_X_MASK, tl.tiles_x - 1) |
+           FIELD_PREP(SGX544_TA_BOUND_Y_MASK, tl.tiles_y - 1);
+   n = sgx544_ta_wk_pds(SGX544_TA_TERM_RAW_PA0, bound, fprint_doutu_temps(0), ta_term);
+   h = sgx_fprint_words(h, ta_term, n);
+   n = sgx544_ta_wk_pds(SGX544_TA_UPDATE_RAW_PA0, 0, fprint_doutu_temps(0), ta_update);
+   h = sgx_fprint_words(h, ta_update, n);
+   n = sgx544_ta_doutu_pds(fprint_doutu_temps(0), ta_empty);
+   h = sgx_fprint_words(h, ta_empty, n);
+   n = sgx544_ta_terminate_task(tt);
+   h = sgx_fprint_words(h, tt, n);
+   n = sgx544_ta_empty_task(te);
+   h = sgx_fprint_words(h, te, n);
+   sgx544_ta_terminate_frame(0, 0, 0, tframe);
+   h = sgx_fprint_words(h, tframe, SGX544_TA_TERM_FRAME_WORDS);
+
+   /* the job's non-address fields */
+   h = sgx_fprint_f32(h, s->depth_write ? s->depth : SGX544_BG_DEPTH);
+   h = sgx_fprint_u32(h, tl.tiles_x - 1);
+   h = sgx_fprint_u32(h, tl.tiles_y - 1);
+   h = sgx_fprint_u32(h, sgx544_region_cores(&tl, ta_pass));
+   h = sgx_fprint_u32(h, sgx544_region_core_stride(&tl,
+                        sgx544_region_cores(&tl, ta_pass)));
+   h = sgx_fprint_u32(h, rt->w);
+   h = sgx_fprint_u32(h, rt->h);
+   return h;
+}
+
+static uint64_t
+fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_draw *d,
+            const struct s544_draw *r)
+{
+   const struct sgxws_prog *vs = d->vs, *fs = d->fs;
+   const struct sgxws_state *st = d->state;
+   struct sgx544_iter iters[SGXWS_544_ITERS_MAX];
+   struct sgx544_sample samples[SGX544_PDS_SAMPLES_MAX];
+   unsigned n_iters = fs->n_iter544, n_samples = 0, sample_regs = 0;
+   uint32_t pri[SGX544_PRIMARY_SAMPLED_WORDS_MAX], sw[SGX544_PIXEL_SECONDARY_WORDS_MAX];
+   uint32_t block[SGX544_TA_BLOCK_WORDS], task[SGX544_TA_STATE_TASK_WORDS];
+   uint32_t state_pds[SGX544_TA_DOUTU_PDS_WORDS];
+   uint32_t vpds[SGX544_VERTEX_PDS_WORDS_MAX], vstate[SGX544_VDM_ENTRY_WORDS];
+   uint32_t vdraw[SGX544_VDM_DRAW_WORDS];
+   uint32_t pds[SGX544_OBJ_PDS_WORDS], pctl = 0, pri_data_words = 0;
+   unsigned n_dep_sa = MIN2(fs->n_sa544, SGXWS_544_SA_MAX);
+   uint32_t sa_norm[SGX544_SECONDARY_SA_MAX];
+   uint64_t h = sgx_fprint_init();
+
+   h = fprint_frame_context(h, c, s, true);
+
+   /* what the draw is */
+   h = sgx_fprint_u32(h, d->prim);
+   h = sgx_fprint_u32(h, d->count);
+   h = sgx_fprint_u32(h, r->n_idx);
+   h = sgx_fprint_u32(h, r->attrs);
+   h = sgx_fprint_u32(h, r->vs_out);
+   h = sgx_fprint_u32(h, r->stride);
+   h = sgx_fprint_u32(h, r->n_sets);
+   for (unsigned k = 0; k < r->n_sets; k++)
+      h = sgx_fprint_u32(h, r->set_comps[k]);
+   h = sgx_fprint_u32(h, r->ispa);
+   h = sgx_fprint_u32(h, r->cull);
+   for (unsigned k = 0; k < SGX544_TA_BLOCK_VIEWPORT_WORDS; k++)
+      h = sgx_fprint_f32(h, r->viewport[k]);
+
+   /* the vertex and index data the GPU is given, not where they sit */
+   h = sgx_fprint_words(h, d->verts, (unsigned)((size_t)d->count * r->stride / sizeof(uint32_t)));
+   h = sgx_fprint_u32(h, d->indices != NULL);
+   for (unsigned i = 0; i < r->n_idx; i++)
+      h = sgx_fprint_u32(h, d->indices ? d->indices[i] : (uint16_t)i);
+
+   /* the final vertex and fragment programs, and what the PDS reads of them */
+   h = sgx_fprint_u64(h, vs->code_fprint);
+   h = sgx_fprint_u32(h, vs->temps);
+   h = sgx_fprint_u32(h, vs->attr_dwords);
+   h = sgx_fprint_u32(h, vs->out_dwords);
+   for (unsigned k = 0; k < SGXWS_544_ITERS_MAX; k++)
+      h = sgx_fprint_u32(h, vs->set_comps544[k]);
+   h = sgx_fprint_u64(h, fs->code_fprint);
+   h = sgx_fprint_u32(h, fs->temps);
+   h = sgx_fprint_u32(h, fs->n_iter544);
+   for (unsigned k = 0; k < n_iters && k < SGXWS_544_ITERS_MAX; k++) {
+      iters[k] = (struct sgx544_iter){fs->iter544[k].set, fs->iter544[k].comps};
+      h = sgx_fprint_u32(h, iters[k].set);
+      h = sgx_fprint_u32(h, iters[k].comps);
+      h = sgx_fprint_u32(h, fs->iter544[k].f16);
+   }
+   h = sgx_fprint_u32(h, fs->n_sample544);
+   for (unsigned k = 0; k < fs->n_sample544 && k < SGX544_PDS_SAMPLES_MAX; k++) {
+      const struct sgxws_sample544 *sp = &fs->sample544[k];
+
+      h = sgx_fprint_u32(h, sp->set);
+      h = sgx_fprint_u32(h, sp->unit);
+      h = sgx_fprint_u32(h, sp->proj);
+      h = sgx_fprint_u32(h, sp->cube);
+      h = sgx_fprint_u32(h, sp->regs);
+      if (d->tex)
+         h = fprint_tex_words(h, d->tex[k], d->tex_fprint ? d->tex_fprint[k] : 0);
+      else
+         h = sgx_fprint_u32(h, 0);
+   }
+   h = sgx_fprint_u32(h, fs->pa544);
+   h = sgx_fprint_u32(h, fs->spill_sa544);
+   h = sgx_fprint_u32(h, fs->spill_dwords544);
+   h = sgx_fprint_u32(h, fs->spill_slot_bytes544);
+   h = sgx_fprint_u32(h, fs->spill_keys544);
+   h = sgx_fprint_u32(h, r->n_sa);
+   for (unsigned k = 0; k < r->n_sa; k++) {
+      h = sgx_fprint_u32(h, r->sa_reg[k]);
+      if (k < n_dep_sa) {
+         unsigned group = k / SGX544_TEX_WORDS_PER_SAMPLE;
+
+         sa_norm[k] = r->sa[k];
+         if (k % SGX544_TEX_WORDS_PER_SAMPLE == SGX544_TEX_T2_INDEX) {
+            sa_norm[k] = 0; /* a dependent read's T2 base address */
+            h = sgx_fprint_u64(h, d->sa_fprint && group < SGXWS_544_SA_READS_MAX
+                                      ? d->sa_fprint[group]
+                                      : 0);
+         } else {
+            h = sgx_fprint_u32(h, sa_norm[k]);
+         }
+      } else {
+         /* the spill scratch base: the form and slot size are in the
+          * program words and spill fields; the address is skipped */
+         sa_norm[k] = 0;
+         h = sgx_fprint_u32(h, sa_norm[k]);
+      }
+   }
+   if (d->fs_consts)
+      h = sgx_fprint_words(h, d->fs_consts, fs->sec_dwords);
+   else
+      h = sgx_fprint_u32(h, 0);
+   if (d->vs_consts)
+      h = sgx_fprint_words(h, d->vs_consts, vs->const_dwords);
+   else
+      h = sgx_fprint_u32(h, 0);
+   if (d->vs_mem.words)
+      h = sgx_fprint_words(h, d->vs_mem.words, d->vs_mem.dwords);
+   else
+      h = sgx_fprint_u32(h, 0);
+   if (d->fs_mem.words)
+      h = sgx_fprint_words(h, d->fs_mem.words, d->fs_mem.dwords);
+   else
+      h = sgx_fprint_u32(h, 0);
+   h = sgx_fprint_u32(h, d->n_ubos);
+   for (unsigned i = 0; i < d->n_ubos && i < SGXWS_MAX_UBOS; i++) {
+      const struct sgxws_ubo *u = &d->ubos[i];
+
+      h = sgx_fprint_u32(h, u->bytes);
+      h = sgx_fprint_u32(h, u->fs);
+      h = sgx_fprint_u32(h, (uint32_t)(int32_t)u->sa);
+      h = sgx_fprint_u32(h, u->mem);
+      if (u->data)
+         h = sgx_fprint_bytes(h, u->data, u->bytes);
+   }
+   if (st)
+      h = fprint_state(h, st);
+   else
+      h = sgx_fprint_u32(h, 0);
+
+   /* the draw's pixel programs: samples as the recorder builds them */
+   if (fs->n_sample544) {
+      bool mixed = fs->n_iter544 == 1 && fs->n_sample544 == 1;
+
+      for (unsigned k = 0; k < fs->n_sample544 && k < SGX544_PDS_SAMPLES_MAX; k++) {
+         const struct sgxws_sample544 *sp = &fs->sample544[k];
+
+         samples[k] = (struct sgx544_sample){
+            .set = sp->set,
+            .proj = sp->proj,
+            .cube = sp->cube,
+            .f16 = sp->regs == SGX544_SAMPLE_F16_REGS,
+         };
+         if (d->tex) {
+            memcpy(samples[k].tex, d->tex[k], sizeof(samples[k].tex));
+            samples[k].tex[SGX544_TEX_T2_INDEX] = 0;
+         }
+         sample_regs += sp->regs ? sp->regs : 1;
+      }
+      n_samples = fs->n_sample544;
+      if (mixed) {
+         const struct sgxws_iter544 *it = &fs->iter544[0];
+
+         samples[0].iterate = true;
+         samples[0].iter_f16 = it->f16;
+         samples[0].iter_set = it->set;
+         samples[0].iter_comps = it->comps;
+         sample_regs += it->f16 ? it->comps / 2 : it->comps;
+      }
+   }
+   unsigned pa_regs = 0;
+
+   for (unsigned k = 0; k < n_iters; k++)
+      pa_regs += iters[k].comps;
+   if (!n_samples && r->pa_used > pa_regs)
+      pa_regs = r->pa_used;
+   if (n_samples)
+      pa_regs = sample_regs;
+   unsigned fs_temps = r->fs_temps;
+   const char *doutu_extra = getenv("SGX_FS_DOUTU_TEMPS_EXTRA");
+   const char *window_extra = getenv("SGX_FS_WINDOW_EXTRA");
+   unsigned task_temps = fs_temps + (doutu_extra ? (unsigned)atoi(doutu_extra) : 0);
+   uint32_t task_w0 = fprint_doutu_temps(task_temps);
+
+   if (n_samples) {
+      unsigned words = sgx544_primary_sampled(task_w0, samples, n_samples, pri,
+                                              &pri_data_words);
+
+      h = sgx_fprint_words(h, pri, words);
+   } else if (n_iters) {
+      unsigned words = sgx544_primary_iterated(task_w0, iters, n_iters, pri);
+
+      h = sgx_fprint_words(h, pri, words);
+   } else {
+      unsigned words = sgx544_primary_untextured(task_w0, pri);
+
+      h = sgx_fprint_words(h, pri, words);
+   }
+   if (r->n_sa) {
+      unsigned words = sgx544_pixel_secondary_regs(sa_norm, r->sa_reg, r->n_sa,
+                                                   fprint_doutu_temps(0), sw);
+
+      h = sgx_fprint_words(h, sw, words);
+   } else {
+      h = sgx_fprint_u32(h, 0);
+   }
+   unsigned win_temps = fs_temps;
+
+   if (window_extra) {
+      unsigned room = SGX544_PCTL_WINDOW_UNITS_MAX * SGX544_PCTL_WINDOW_REGS_PER_UNIT;
+      unsigned used = fs_temps + MAX2(pa_regs, SGX544_PIXEL_TASK_PA_REGS);
+
+      win_temps += MIN2((unsigned)atoi(window_extra), room > used ? room - used : 0);
+   }
+   unsigned pctl_iters = n_samples
+                            ? (samples[0].iterate && !samples[0].iter_f16 ? 2 : 1)
+                            : n_iters;
+
+   if (!sgx544_pctl_iterated(win_temps, pa_regs, pctl_iters, &pctl))
+      pctl = 0;
+   if (r->n_sa)
+      pctl |= SGX544_PCTL_SECONDARY_FLAG;
+   h = sgx_fprint_u32(h, pctl);
+
+   /* the draw's TA state block and state task, addresses zeroed */
+   pds[SGX544_OBJ_SECONDARY_WORD] =
+      r->n_sa ? sgx544_pixel_secondary_word(0, r->n_sa) : sgx544_pds_state_word(0);
+   pds[SGX544_OBJ_PCTL_WORD] = pctl;
+   pds[SGX544_OBJ_PRIMARY_WORD] =
+      n_samples ? sgx544_pds_sized_word(0, pri_data_words) : sgx544_pds_primary_word(0);
+   sgx544_ta_block(pds, r->viewport, r->cull, block);
+   block[SGX544_TA_BLOCK_ISPA_WORD] = r->ispa;
+   if (n_iters || n_samples) {
+      uint32_t tsp = 0;
+
+      block[SGX544_TA_BLOCK_OUTSEL_WORD] =
+         FIELD_PREP(SGX544_TA_BLOCK_OUTSEL_DWORDS_MASK, r->vs_out) |
+         SGX544_TA_BLOCK_OUTSEL_RAW_SETS;
+      if (!sgx544_ta_sets(r->set_comps, r->n_sets, &tsp))
+         tsp = 0;
+      block[SGX544_TA_BLOCK_TSP_WORD] = tsp;
+   }
+   h = sgx_fprint_words(h, block, SGX544_TA_BLOCK_WORDS);
+   unsigned n_task = sgx544_ta_state_task(block, SGX544_TA_BLOCK_WORDS, task);
+
+   h = sgx_fprint_words(h, task, n_task);
+
+   /* the draw's vertex PDS program (stream addresses zeroed) */
+   {
+      struct sgx544_vertex_stream streams[SGX544_TA_STREAMS_MAX];
+      unsigned rows = 0, words;
+      unsigned n_state_pds;
+
+      for (unsigned k = 0; k < r->attrs && k < SGX544_TA_STREAMS_MAX; k++)
+         streams[k] = (struct sgx544_vertex_stream){
+            .va = 0,
+            .stride = r->stride,
+            .dwords = SGX544_VERTEX_STREAM_DWORDS,
+            .reg = SGX544_VERTEX_STREAM_DWORDS * k,
+         };
+      words = sgx544_vertex_pds(streams, r->attrs, fprint_doutu_temps(r->vs_temps), vpds,
+                                &rows);
+      h = sgx_fprint_words(h, vpds, words);
+      h = sgx_fprint_u32(h, rows);
+      n_state_pds = sgx544_ta_doutu_pds(fprint_doutu_temps(0), state_pds);
+      h = sgx_fprint_words(h, state_pds, n_state_pds);
+   }
+
+   /* the VDM entries the TA walks (index and PDS addresses zeroed) */
+   {
+      unsigned dwords = SGX544_PDS_ROW_WORDS * SGX544_TA_DOUTU_PDS_DATA_ROWS;
+      unsigned size = DIV_ROUND_UP(SGX544_TA_BLOCK_WORDS, SGX544_VDM_STATE_SIZE_UNIT_DWORDS);
+      unsigned in = r->attrs * SGX544_VERTEX_STREAM_DWORDS +
+                    (r->vs_temps + SGX544_DOUTU_TEMPS_PER_UNIT - 1) /
+                       SGX544_DOUTU_TEMPS_PER_UNIT * SGX544_DOUTU_TEMPS_PER_UNIT;
+      unsigned vs_out = (n_iters || n_samples) ? r->vs_out : 0;
+
+      sgx544_vdm_state(SGX544_VDM_TYPE_VAL_STATE, 0, dwords,
+                       SGX544_VDM_STATE_RAW_TA_BLOCK, SGX544_VDM_STATE_INDEX_VAL_BLOCK,
+                       size, vstate);
+      h = sgx_fprint_words(h, vstate, SGX544_VDM_ENTRY_WORDS);
+      h = sgx_fprint_u32(h, in);
+      /* rows from the vertex PDS builder: 4 data rows per stream + the task row */
+      sgx544_vdm_draw(r->n_idx, 0, 0, r->attrs + 1, in, vs_out, vdraw);
+      h = sgx_fprint_words(h, vdraw, SGX544_VDM_DRAW_WORDS);
+   }
+   return h;
+}
+
+static void
+fprint_log(struct sgxws_ctx *c, uint64_t hash)
+{
+   c->last_fprint = hash;
+   c->n_fprints++;
+   fprintf(stderr, "sgx: fprint %016" PRIx64 "\n", hash);
 }
 
 int
@@ -426,6 +950,8 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       return -ENOMEM;
    for (unsigned i = 0; i < n_idx; i++)
       ((uint16_t *)p)[i] = d->indices ? d->indices[i] : (uint16_t)i;
+   if (c->dev->fprint)
+      r->fprint = fprint_draw(c, s, d, r);
    s->n_draws++;
    c->draws++;
    return 0;
@@ -767,5 +1293,11 @@ sgxws_544_build(struct sgxws_ctx *c)
    if (f->ta_pass)
       put(c, SGXWS_FRAME_VDM, f->va.stream, f->vdm, f->n_vdm);
    c->sgx544_job = f->job;
+   if (c->dev->fprint) {
+      if (s->clear_recorded || s->n_draws == 0)
+         fprint_log(c, fprint_frame_context(sgx_fprint_init(), c, s, f->ta_pass));
+      for (unsigned i = 0; i < s->n_draws; i++)
+         fprint_log(c, s->draws[i].fprint);
+   }
    return 0;
 }

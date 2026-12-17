@@ -21,6 +21,7 @@
 
 #include "sgx_context.h"
 #include "sgx_core.h"
+#include "sgx_fprint.h"
 #include "sgx_csb.h"
 #include "sgx_resource.h"
 #include "sgx_scanout.h"
@@ -156,6 +157,8 @@ make_scanout(struct sgx_screen *screen, struct sgx_resource *res)
       sgxws_bo_free(screen->dev, &res->bo);
       res->bo = bo;
       res->shared = true;
+      res->content_fprint = SGX_FPRINT_TEX_IMPORTED;
+      res->cube0_fprint = SGX_FPRINT_TEX_IMPORTED;
    }
    simple_mtx_unlock(&screen->lock);
    close(handle.handle);
@@ -203,6 +206,8 @@ sgx_resource_create(struct pipe_screen *pscreen,
       simple_mtx_unlock(&screen->lock);
       if (e)
          goto fail;
+      res->content_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
+      res->cube0_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
       SGX_DBG(SYNC, "render target %ux%u %s at %#x\n", templ->width0,
               templ->height0, util_format_short_name(templ->format),
               res->bo.va);
@@ -278,6 +283,8 @@ sgx_resource_create(struct pipe_screen *pscreen,
          for (size_t i = 0; i < n; i++)
             res->bo.map[i] = a;
       }
+      sgx_tex_update_fprint(res);
+      res->cube0_fprint = res->content_fprint;
    }
    return prsc;
 
@@ -318,6 +325,8 @@ sgx_resource_from_user_memory(struct pipe_screen *pscreen,
       return NULL;
    }
    res->wrapped = true;
+   res->content_fprint = SGX_FPRINT_TEX_IMPORTED;
+   res->cube0_fprint = SGX_FPRINT_TEX_IMPORTED;
    return &res->base;
 }
 
@@ -365,6 +374,8 @@ sgx_resource_from_handle(struct pipe_screen *pscreen,
       FREE(res);
       return NULL;
    }
+   res->content_fprint = SGX_FPRINT_TEX_IMPORTED;
+   res->cube0_fprint = SGX_FPRINT_TEX_IMPORTED;
    /* kmsro: a handle of it on the display device, for renderonly_get_handle */
    if (screen->ro)
       res->scanout = renderonly_create_gpu_import_for_resource(
@@ -400,6 +411,8 @@ sgx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
       if (sgxws_bo_kms_handle(&res->bo, &whandle->handle))
          return false;
       res->shared = true;
+      res->content_fprint = SGX_FPRINT_TEX_IMPORTED;
+      res->cube0_fprint = SGX_FPRINT_TEX_IMPORTED;
       return true;
    case WINSYS_HANDLE_TYPE_FD:
       simple_mtx_lock(&screen->lock);
@@ -409,6 +422,8 @@ sgx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
          return false;
       whandle->handle = (unsigned)fd;
       res->shared = true;
+      res->content_fprint = SGX_FPRINT_TEX_IMPORTED;
+      res->cube0_fprint = SGX_FPRINT_TEX_IMPORTED;
       return true;
    default:
       return false;
@@ -823,6 +838,11 @@ sgx_resource_target(struct sgx_screen *screen, struct sgx_resource *res,
                     unsigned level, unsigned layer, struct sgxws_target *t)
 {
    memset(t, 0, sizeof(*t));
+   res->targeted = true;
+   res->content_fprint = res->shared || res->wrapped ? SGX_FPRINT_TEX_IMPORTED
+                                                     : SGX_FPRINT_TEX_GPU_WRITTEN;
+   res->cube0_fprint = res->content_fprint;
+   t->tex_fprint = res->content_fprint;
    t->bo = &res->bo;
    /* an imported video plane is sampled only: a render would store at the
     * dma-buf's start, not at plane_offset, over the other plane */
@@ -1309,6 +1329,8 @@ sgx_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
       ptrans->stride = 0;
       ptrans->layer_stride = 0;
       *out = ptrans;
+      if (sgx_nosubmit() && ((usage & PIPE_MAP_READ) || !(usage & PIPE_MAP_WRITE)))
+         memset((uint8_t *)res->data + box->x, 0, box->width);
       return (uint8_t *)res->data + box->x;
    }
 
@@ -1326,9 +1348,19 @@ sgx_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
       (uintptr_t)stride *
       util_format_get_nblocksy(prsc->format, u_minify(prsc->height0, level));
    *out = ptrans;
-   return base + box->z * ptrans->layer_stride +
-          util_format_get_nblocksy(prsc->format, box->y) * stride +
-          util_format_get_stride(prsc->format, box->x);
+   uint8_t *ptr = base + box->z * ptrans->layer_stride +
+                  util_format_get_nblocksy(prsc->format, box->y) * stride +
+                  util_format_get_stride(prsc->format, box->x);
+
+   if (sgx_nosubmit() && ((usage & PIPE_MAP_READ) || !(usage & PIPE_MAP_WRITE))) {
+      unsigned row_bytes = util_format_get_stride(prsc->format, box->width);
+      unsigned rows = util_format_get_nblocksy(prsc->format, box->height);
+
+      for (int z = 0; z < box->depth; z++)
+         for (unsigned r = 0; r < rows; r++)
+            memset(ptr + z * ptrans->layer_stride + (size_t)r * stride, 0, row_bytes);
+   }
+   return ptr;
 }
 
 static void
@@ -1457,6 +1489,7 @@ tex_write(struct sgx_context *ctx, struct sgx_resource *res, unsigned level,
       }
    }
    sgx_tex_encode_box(res, level, layer, x0, y0, x1, y1);
+   sgx_tex_update_fprint(res);
    res->write_gen544++;
    for (unsigned i = 0; i < res->n_spares; i++)
       spare_dirty_add(&res->spare[i], level, layer, x0, y0, x1, y1);
@@ -1520,6 +1553,7 @@ sgx_resource_vol_prepare(struct sgx_context *ctx, struct pipe_resource *prsc,
       memcpy((uint8_t *)rt->data + y * dst_stride, src + y * src_stride,
              src_stride);
    sgx_tex_encode_box(rt, 0, 0, 0, 0, w, h);
+   sgx_tex_update_fprint(rt);
    rt->rendered = 0;
    pipe_resource_reference(&ctx->vol_target, prsc);
    ctx->vol_level = level;
@@ -1602,6 +1636,7 @@ sgx_resource_cube0(struct sgx_context *ctx, struct sgx_resource *res)
    if (ctx->hw && !sgxws_seq_done(ctx->hw, res->use_seq))
       sgx_finish(ctx);
    sgx_tex_encode_cube0(res);
+   sgx_tex_update_cube0_fprint(res, sgx_tex_cube0_size(&res->base));
    res->cube0_gen = res->level0_gen;
    return true;
 }
@@ -1671,6 +1706,7 @@ sgx_resource_tail(struct sgx_context *ctx, struct sgx_resource *res,
    if (ctx->hw && !sgxws_seq_done(ctx->hw, res->use_seq))
       sgx_finish(ctx);
    sgx_tex_set_tail(res, last);
+   sgx_tex_update_fprint(res);
    spares_stale(res); /* the spares have the old tail */
 }
 

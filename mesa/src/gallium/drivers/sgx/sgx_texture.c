@@ -26,6 +26,7 @@
 #include "sgx_csb.h"
 #include "sgx_resource.h"
 #include "sgx_screen.h"
+#include "sgx_fprint.h"
 #include "sgx_tex544.h"
 #include "sgx_tex_layout.h"
 #include "sgx_texture.h"
@@ -770,6 +771,54 @@ sgx_tex544_shadowed(const struct pipe_resource *prsc)
           sgx544_tex_format(prsc->format, NULL);
 }
 
+/* SGX_DEBUG=fprint: a texture the GPU or another device writes gets a marker
+ * in the draw hash, not a hash of its bytes */
+static bool
+tex_fprint_is_gpu(const struct sgx_resource *res)
+{
+   return res->shared || res->wrapped || res->targeted ||
+          (res->base.bind & PIPE_BIND_RENDER_TARGET);
+}
+
+void
+sgx_tex_update_fprint(struct sgx_resource *res)
+{
+   if (!res->texture)
+      return;
+   if (res->shared || res->wrapped || res->content_fprint == SGX_FPRINT_TEX_IMPORTED)
+      res->content_fprint = SGX_FPRINT_TEX_IMPORTED;
+   else if (tex_fprint_is_gpu(res) || res->content_fprint == SGX_FPRINT_TEX_GPU_WRITTEN)
+      res->content_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
+   else
+      res->content_fprint = res->bo.map
+                               ? sgx_fprint_bytes(sgx_fprint_init(), res->bo.map,
+                                                  sgx_tex_size(&res->base))
+                               : 0;
+}
+
+void
+sgx_tex_update_cube0_fprint(struct sgx_resource *res, size_t bytes)
+{
+   if (res->shared || res->wrapped || res->cube0_fprint == SGX_FPRINT_TEX_IMPORTED)
+      res->cube0_fprint = SGX_FPRINT_TEX_IMPORTED;
+   else if (tex_fprint_is_gpu(res) || res->cube0_fprint == SGX_FPRINT_TEX_GPU_WRITTEN)
+      res->cube0_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
+   else
+      res->cube0_fprint = res->cube0.map
+                             ? sgx_fprint_bytes(sgx_fprint_init(), res->cube0.map, bytes)
+                             : 0;
+}
+
+void
+sgx_tex_fprint_inherit(struct sgx_resource *dst, const struct sgx_resource *src)
+{
+   if (src->content_fprint != SGX_FPRINT_TEX_GPU_WRITTEN &&
+       src->content_fprint != SGX_FPRINT_TEX_IMPORTED)
+      return;
+   dst->content_fprint = src->content_fprint;
+   dst->cube0_fprint = src->content_fprint;
+}
+
 uint32_t
 sgx_tex544_shadow(struct sgx_resource *res, const char **why)
 {
@@ -819,6 +868,8 @@ sgx_tex544_shadow(struct sgx_resource *res, const char **why)
       }
       res->shadow544_gen = res->write_gen544;
    }
+   if (tex_fprint_is_gpu(res))
+      res->content_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
    return res->shadow544.va;
 }
 
@@ -868,6 +919,7 @@ sgx_tex544_cube0(struct sgx_resource *res, const char **why)
                                                                             res->base.height0),
                                stride, 0, 0, ~0u, ~0u);
       res->cube0_gen = res->level0_gen;
+      sgx_tex_update_cube0_fprint(res, (size_t)SGX544_CUBE_FACES * face_stride);
    }
    return res->cube0.va;
 }

@@ -534,6 +534,8 @@ struct sgx_shader {
     * dep_sa_base.., in order (zeros in a trial compile) */
    unsigned dep_sa_base, n_dep_sa;
    uint32_t dep_sa[SGX_DEP_SA_MAX];
+   /* the sampler unit of each dependent read, in dep_sa's 4-word group order */
+   uint8_t dep_read_unit[SGX_DEP_SA_MAX];
    /* vertex: user clip distances 0..n_clip-1, plane p's in o<clip_o + p>
     * through fdpc into cp<p>, after the sets; the driver enables planes
     * 0..n_clip-1 in the TA's output select (b0-7) and counts n_clip more

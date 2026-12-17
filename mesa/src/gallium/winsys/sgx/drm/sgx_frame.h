@@ -83,6 +83,8 @@ struct sgxws_dev {
    bool grow_rings;
    unsigned slots;
    int dry_run;
+   bool fprint;   /* SGX_DEBUG=fprint: log a fingerprint per job */
+   bool nosubmit; /* SGX_DEBUG=nosubmit: build frames, never kick them */
    unsigned ta_split; /* sgxws_dev_options */
    /* buffers allocated; of those, the backend's cache gave; and cached ones
     * of the size passed over, still in use (SGX_STATS) */
@@ -277,6 +279,9 @@ struct sgxws_ctx {
       bool scanout;
    } slot_kick[SGXWS_MAX_SLOTS];
    uint32_t kicks, done_seq; /* kicks submitted, the last one known done */
+   /* SGX_DEBUG=fprint: the last job's hash and how many were logged (tests) */
+   uint64_t last_fprint;
+   unsigned n_fprints;
    uint64_t ns_kick, ns_target_wait,
       ns_slot_wait;        /* where sgxws_flush's time goes (stats) */
    uint64_t ns_fence_wait; /* fences waited for (sgxws_wait_seq) */

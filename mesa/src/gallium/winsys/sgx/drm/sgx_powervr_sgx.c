@@ -904,7 +904,11 @@ static int
 psgx_bo_wait(const struct sgxws_bo *bo, unsigned timeout_ms)
 {
    struct psgx_bo *impl = dbo(bo);
-   int e = frame_wait(impl->dev, &impl->write_point, timeout_ms);
+   int e;
+
+   if (impl->dev->base.nosubmit)
+      return 0;
+   e = frame_wait(impl->dev, &impl->write_point, timeout_ms);
 
    /* and whoever else writes an imported buffer: its dma-buf's write fences */
    if (!e && impl->dmabuf_fd >= 0) {
@@ -1306,6 +1310,9 @@ static int
 psgx_kick_transfer(struct sgxws_ctx *c, uint32_t seq)
 {
    struct psgx_dev *dd = ddev(c->dev);
+
+   if (c->dev->nosubmit)
+      return 0;
    struct psgx_ctx *k = c->k;
    const struct sgxws_ht_job *j = &c->ht_job;
    struct drm_powervr_sgx_ext_sgx530_zls zls = {
@@ -1431,6 +1438,9 @@ static int
 psgx_kick_sgx544(struct sgxws_ctx *c, uint32_t seq)
 {
    struct psgx_dev *dd = ddev(c->dev);
+
+   if (c->dev->nosubmit)
+      return 0;
    struct psgx_ctx *k = c->k;
    const struct sgxws_sgx544_job *j = &c->sgx544_job;
    struct drm_powervr_sgx_ext_sgx544_transfer_regions rgn = {
@@ -1656,6 +1666,9 @@ static int
 psgx_kick(struct sgxws_ctx *c, uint32_t seq)
 {
    struct psgx_dev *dd = ddev(c->dev);
+
+   if (c->dev->nosubmit)
+      return 0;
    struct psgx_ctx *k = c->k;
    uint32_t pds = c->dev->heap_base[SGX_HEAP_PDSPIXEL];
    struct drm_powervr_sgx_cmd_render render = {
@@ -1831,6 +1844,8 @@ psgx_wait_seq(struct sgxws_ctx *c, uint32_t seq, unsigned timeout_ms)
 {
    struct psgx_ctx *k = c->k;
 
+   if (c->dev->nosubmit)
+      return 0;
    return frame_wait(ddev(c->dev), &k->point[seq % c->slots], timeout_ms);
 }
 

@@ -934,7 +934,9 @@ query_result(struct sgx_context *ctx, struct sgx_query *q, bool wait,
          result->b = samples != 0;
       return true;
    }
-   if (!q->exact) {
+   if (sgx_nosubmit()) {
+      visible = false;
+   } else if (!q->exact) {
       visible = q->drawn;
    } else if (!q->pending) {
       visible = false;
@@ -1026,6 +1028,7 @@ sgx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
 {
    util_resource_copy_region(pctx, dst, dst_level, dstx, dsty, dstz, src,
                              src_level, src_box);
+   sgx_tex_fprint_inherit(sgx_resource(dst), sgx_resource(src));
 }
 
 /* A mip level from the one above (glGenerateMipmap, credit danilolc, #131):
@@ -1155,6 +1158,8 @@ sgx_blit_cpu(struct pipe_context *pctx, const struct pipe_blit_info *info)
       pipe_texture_unmap(pctx, st);
       return false;
    }
+   sgx_tex_fprint_inherit(sgx_resource(info->dst.resource),
+                          sgx_resource(info->src.resource));
 
    unsigned sbpp = util_format_get_blocksize(info->src.format);
 
@@ -1376,6 +1381,8 @@ sgx_blit_zs(struct pipe_context *pctx, const struct pipe_blit_info *info)
       pipe_texture_unmap(pctx, st);
       return false;
    }
+   sgx_tex_fprint_inherit(sgx_resource(info->dst.resource),
+                          sgx_resource(info->src.resource));
    unsigned sbpp = util_format_get_blocksize(sf);
    float *zr = malloc(sizeof(float) * dw);
    uint8_t *sr = malloc(dw);
@@ -1545,6 +1552,8 @@ sgx_blit_cpu_box(struct pipe_context *pctx, const struct pipe_blit_info *info)
       pipe_texture_unmap(pctx, st);
       return false;
    }
+   sgx_tex_fprint_inherit(sgx_resource(info->dst.resource),
+                          sgx_resource(info->src.resource));
    unsigned sbpp = util_format_get_blocksize(sf);
    bool lin = info->filter == PIPE_TEX_FILTER_LINEAR;
    bool lx = lin && sw != dw, ly = lin && sh != dh, lz = lin && sd != dd;

@@ -12,7 +12,7 @@ idep_sgx_ws = declare_dependency(
 # The powervr_sgx backend: the uAPI header (include/drm-uapi), its command
 # structs included.
 sgx_ws_files = files('sgx_frame.c', 'sgx_frame530.c', 'sgx_frame544.c', 'sgx_frame544_rec.c',
-                     'sgx_powervr_sgx.c')
+                     'sgx_fprint.c', 'sgx_powervr_sgx.c')
 sgx_ws_args = []
 sgx_ws_inc = [include_directories('.')]
 
@@ -66,6 +66,22 @@ if with_tests
       files('sgx_frame544_test.c', 'sgx_frame544.c'),
       include_directories : [sgx_ws_inc, inc_src, inc_include],
       dependencies : [idep_mesautil, idep_sgx_core, idep_sgx2_isa],
+    ),
+    suite : ['sgx'],
+  )
+
+  # SGX_DEBUG=fprint and SGX_DEBUG=nosubmit on the SGX544 recorder, through
+  # a fake backend with no GPU (sgx_fprint_test.c).
+  test(
+    'sgx_fprint',
+    executable(
+      'sgx_fprint_test',
+      files('sgx_fprint_test.c', 'sgx_fprint.c', 'sgx_frame.c', 'sgx_frame530.c',
+            'sgx_frame544.c', 'sgx_frame544_rec.c', '../../../drivers/sgx/sgx_tex544.c'),
+      include_directories : [sgx_ws_inc, inc_src, inc_include, inc_gallium,
+                             inc_gallium_aux, include_directories('../../../drivers/sgx')],
+      dependencies : [idep_mesautil, dep_libdrm, dep_m, idep_sgx_pds, idep_sgx_csb,
+                      idep_sgx_core, idep_sgx_compiler, idep_sgx2_isa],
     ),
     suite : ['sgx'],
   )

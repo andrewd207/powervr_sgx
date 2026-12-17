@@ -519,6 +519,89 @@ test_pipe_state(void)
    CHECK(t[1] == 0x0c003003, "level 2: T1 %#x", t[1]);
 }
 
+/* the layout and pitch of a linear 2D surface: layout 3 when the pitch is the width rounded
+ * to 8 texels, layout 6 with the pitch otherwise; pitches it can't carry are refused */
+static void
+test_linear_layout(void)
+{
+   unsigned layout;
+
+   CHECK(sgx544_tex_linear_layout(64, 64, &layout) && layout == SGX544_T1_LAYOUT_VAL_LINEAR,
+         "64 wide, pitch 64: layout %u", layout);
+   CHECK(sgx544_tex_linear_layout(40, 40, &layout) && layout == SGX544_T1_LAYOUT_VAL_LINEAR,
+         "40 wide, pitch 40: layout %u", layout);
+   CHECK(sgx544_tex_linear_layout(300, 304, &layout) && layout == SGX544_T1_LAYOUT_VAL_LINEAR,
+         "300 wide, pitch 304 (align 8): layout %u", layout);
+   CHECK(sgx544_tex_linear_layout(300, 320, &layout) && layout == SGX544_T1_LAYOUT_VAL_STRIDED,
+         "300 wide, pitch 320 (our export's align 32): layout %u", layout);
+   CHECK(sgx544_tex_linear_layout(64, 96, &layout) && layout == SGX544_T1_LAYOUT_VAL_STRIDED,
+         "64 wide, pitch 96: layout %u", layout);
+   CHECK(sgx544_tex_linear_layout(64, SGX544_STRIDED_PITCH_MAX_TEXELS, &layout) &&
+            layout == SGX544_T1_LAYOUT_VAL_STRIDED,
+         "the largest pitch T0 carries");
+   CHECK(!sgx544_tex_linear_layout(64, 60, &layout), "a pitch below the width");
+   CHECK(!sgx544_tex_linear_layout(64, 65, &layout), "a pitch not a multiple of 8");
+   CHECK(!sgx544_tex_linear_layout(64, SGX544_STRIDED_PITCH_MAX_TEXELS + 8, &layout),
+         "a pitch past T0's 13 bits");
+   CHECK(!sgx544_tex_linear_layout(0, 64, &layout), "a zero width");
+}
+
+/* an imported strided 2D surface's texture words: 300 x 60 BGRX8 in an exported buffer with
+ * 320-texel rows (layout 6, pitch 320), and the same width at the 8-texel pitch (layout 3).
+ * LINEAR sets the mag filter bit; layout 6's pitch occupies b9-11 where min_linear would be,
+ * so the min filter bit is part of the pitch there.  The X format's words are its alpha
+ * twin's: the compiler's swizzle forces alpha to 1. */
+static void
+test_imported_strided(void)
+{
+   struct pipe_resource res = {
+      .format = PIPE_FORMAT_B8G8R8X8_UNORM, .width0 = 300, .height0 = 60, .depth0 = 1,
+      .array_size = 1, .last_level = 0, .target = PIPE_TEXTURE_2D,
+   };
+   struct pipe_sampler_view view = {
+      .texture = &res, .format = PIPE_FORMAT_B8G8R8X8_UNORM, .target = PIPE_TEXTURE_2D,
+   };
+   struct pipe_sampler_state nearest = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .min_img_filter = PIPE_TEX_FILTER_NEAREST, .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+   };
+   struct pipe_sampler_state linear = nearest;
+   uint32_t t[SGX544_TEX_WORDS];
+   unsigned layout;
+
+   linear.min_img_filter = PIPE_TEX_FILTER_LINEAR;
+   linear.mag_img_filter = PIPE_TEX_FILTER_LINEAR;
+   view.u.tex.first_level = 0;
+   view.u.tex.last_level = 0;
+   CHECK(sgx544_tex_words(&view, &nearest, BASE_VA, t), "strided nearest: no words");
+   CHECK(sgx544_tex_linear_layout(300, 320, &layout) && layout == SGX544_T1_LAYOUT_VAL_STRIDED,
+         "300 wide, pitch 320 is layout %u", layout);
+   sgx544_tex_set_layout(t, layout, 320);
+   CHECK(t[0] == 0x004e0e90, "strided nearest T0 %#x", t[0]);
+   CHECK(t[1] == 0xcc12b03b, "strided T1 %#x", t[1]);
+   CHECK(t[2] == BASE_VA, "strided T2 %#x", t[2]);
+   CHECK(t[3] == 0x00002000, "strided T3 %#x", t[3]);
+
+   CHECK(sgx544_tex_words(&view, &linear, BASE_VA, t), "strided linear: no words");
+   sgx544_tex_set_layout(t, SGX544_T1_LAYOUT_VAL_STRIDED, 320);
+   CHECK(t[0] == 0x004e1e90, "strided linear T0 %#x", t[0]);
+   CHECK(t[1] == 0xcc12b03b, "strided linear T1 %#x", t[1]);
+
+   CHECK(sgx544_tex_linear_layout(300, 304, &layout) && layout == SGX544_T1_LAYOUT_VAL_LINEAR,
+         "300 wide, pitch 304 is layout %u", layout);
+   CHECK(sgx544_tex_words(&view, &linear, BASE_VA, t), "layout 3 linear: no words");
+   sgx544_tex_set_layout(t, layout, 304);
+   CHECK(t[0] == 0x07fe1490, "layout 3 linear T0 %#x", t[0]);
+   CHECK(t[1] == 0x6c12b03b, "layout 3 linear T1 %#x", t[1]);
+
+   res.format = view.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+   CHECK(sgx544_tex_words(&view, &nearest, BASE_VA, t), "alpha twin: no words");
+   sgx544_tex_set_layout(t, SGX544_T1_LAYOUT_VAL_STRIDED, 320);
+   CHECK(t[0] == 0x004e0e90 && t[1] == 0xcc12b03b && t[3] == 0x00002000,
+         "alpha twin words T0 %#x T1 %#x T3 %#x", t[0], t[1], t[3]);
+}
+
 /* a USSE2 core's programs keep their native integers (the dependent read test faulted with
  * floats), the others' may be floats */
 static void
@@ -548,6 +631,8 @@ main(void)
    test_refused();
    test_srgb_formats();
    test_pipe_state();
+   test_linear_layout();
+   test_imported_strided();
    if (failures) {
       printf("%d failures\n", failures);
       return 1;

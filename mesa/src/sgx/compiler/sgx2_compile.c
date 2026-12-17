@@ -1705,7 +1705,43 @@ s2_shift(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref d,
  * hwt_int form; its fields are usse1-fit on USSE2) */
 /* a < b (signed or unsigned) as 0 / ~0: the SGX545 compiler's lt_parts,
  * whose result's sign bit is a < b without overflow, then asr 31 */
+static void
+s2_lt_mask(struct s2_ctx *s, struct s2_ref d, struct s2_ref a, struct s2_ref b,
+           bool sgn)
+{
+   a = s2_int_src(s, a);
+   b = s2_int_src(s, b);
+   struct s2_ref ab = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref df = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref x = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref y = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref r = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref one = s2_limm_reg(s, S2_INT_ONE);
+
+   s2_bitwise(s, SGX2_ISA_OPC_XOR, ab, a, b, false);
+   s2_ima32(s, df, a, one, b, true); /* a - b */
+   s2_bitwise(s, SGX2_ISA_OPC_AND, x, df, ab, true); /* (a - b) & ~(a ^ b) */
+   s2_bitwise(s, SGX2_ISA_OPC_AND, y, ab, sgn ? a : b, false);
+   s2_bitwise(s, SGX2_ISA_OPC_OR, r, x, y, false);
+   s2_bitop_into(s, SGX2_ISA_OPC_ASR, d, r, S2_INT_SHIFT_MAX);
+}
+
 /* mask ? x : y, for a mask of 0 / ~0: (x & mask) | (y & ~mask) */
+static void
+s2_select_mask(struct s2_ctx *s, struct s2_ref d, struct s2_ref x,
+               struct s2_ref y, struct s2_ref mask)
+{
+   x = s2_int_src(s, x);
+   y = s2_int_src(s, y);
+   mask = s2_int_src(s, mask);
+   struct s2_ref t1 = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref t2 = s2_vref(s2_new_vreg(s, 1), 0);
+
+   s2_bitwise(s, SGX2_ISA_OPC_AND, t1, x, mask, false);
+   s2_bitwise(s, SGX2_ISA_OPC_AND, t2, y, mask, true);
+   s2_bitwise(s, SGX2_ISA_OPC_OR, d, t1, t2, false);
+}
+
 /* float -> int, truncating toward zero: floor(|x|) with x's sign, then
  * the two 16-bit halves out of 2^23 + v (exact) as bits */
 /* int -> float: the high 16 bits (signed or not) * 65536 + the low 16
@@ -1750,6 +1786,19 @@ s2_emit_int_op(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
          s2_ima32(s, dst, t, s2_limm_reg(s, S2_INT_ONE), sm, true);
          break;
       }
+      case nir_op_imin:
+      case nir_op_imax:
+      case nir_op_umin:
+      case nir_op_umax: {
+         bool sgn = alu->op == nir_op_imin || alu->op == nir_op_imax;
+         bool mn = alu->op == nir_op_imin || alu->op == nir_op_umin;
+         struct s2_ref mask = s2_vref(s2_new_vreg(s, 1), 0);
+         struct s2_ref x = s2_int_src(s, a), y = s2_int_src(s, b);
+
+         s2_lt_mask(s, mask, x, y, sgn);
+         s2_select_mask(s, dst, mn ? x : y, mn ? y : x, mask);
+         break;
+      }
       case nir_op_iand:
          s2_bitwise(s, SGX2_ISA_OPC_AND, dst, a, b, false);
          break;
@@ -1770,6 +1819,9 @@ s2_emit_int_op(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
          break;
       case nir_op_ushr:
          s2_shift(s, SGX2_ISA_OPC_SHR, dst, a, b);
+         break;
+      case nir_op_b32csel:
+         s2_select_mask(s, dst, b, c, a);
          break;
       default:
          UNREACHABLE("not an integer op");
@@ -1907,6 +1959,10 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
    case nir_op_imul:
    case nir_op_ineg:
    case nir_op_iabs:
+   case nir_op_imin:
+   case nir_op_imax:
+   case nir_op_umin:
+   case nir_op_umax:
    case nir_op_iand:
    case nir_op_ior:
    case nir_op_ixor:
@@ -1914,11 +1970,11 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
    case nir_op_ishl:
    case nir_op_ishr:
    case nir_op_ushr:
+   case nir_op_b32csel:
       s2_emit_int_op(s, alu, &d);
       return;
    case nir_op_fcsel:
    case nir_op_bcsel:
-   case nir_op_b32csel:
       /* the stock compiler if-converts with a testmask, then a class 0x05
        * select whose value operands are not decoded */
       sgx_fail(s->c, "USSE2: %s needs the select (class 0x05), whose value "

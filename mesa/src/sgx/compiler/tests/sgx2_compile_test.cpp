@@ -141,19 +141,20 @@ class sgx2_compile_test : public ::testing::Test {
  * pack, a01d0082 40800c3d, which stored the right colour from pa0-pa3. The r
  * form clears the two source bank bits (l29, l31) as usse2-isa.md "0x08:
  * conversions and the colour pack"'s run on hardware did: 001d8002 40800c3d
- * in lane order (x, y, z, w), o0 = 0x004080ff from r0-r3.
+ * in lane order (x, y, z, w), o0 = 0x004080ff from r0-r3. The pack now goes
+ * to pa0 (high word 40800c3e) and the move to o0 ends the program.
  */
-constexpr uint32_t PCK_O0_HI = 0x40800c3d;
+constexpr uint32_t PCK_PA0_HI = 0x40800c3e;
 constexpr uint32_t PCK_R0_R2_BGRA_LO = 0x001d0082;
 
-/* the program's first and last words, the same in every test */
+/* the program's first word; the body's last instruction (the move to o0, or
+ * the blend epilogue's sop2) ends it */
 const char *const START = "fa440700\n";
-const char *const END = "nop [end]\n";
 
 std::string
 program(const std::string &body)
 {
-   return START + body + END;
+   return START + body;
 }
 
 TEST_F(sgx2_compile_test, constant_colour)
@@ -165,9 +166,10 @@ TEST_F(sgx2_compile_test, constant_colour)
       "limm r1, #1056964608 [skipinv]\n"
       "limm r2, #1048576000 [skipinv]\n"
       "limm r3, #1065353216 [skipinv]\n"
-      "pck o0, r0.zyxw, r2\n"
+      "pck pa0, r0.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
-   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
+   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_PA0_HI));
    EXPECT_EQ(out.n_temps, 4u);
 }
 
@@ -202,7 +204,7 @@ blend_body(const std::string &tail)
       tail;
 }
 
-/* blend disabled: the program is unchanged, ending in nop [end] */
+/* blend disabled: the program ends on its output move */
 TEST_F(sgx2_compile_test, blend_disabled_unchanged)
 {
    colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
@@ -213,7 +215,8 @@ TEST_F(sgx2_compile_test, blend_disabled_unchanged)
       "limm r1, #1056964608 [skipinv]\n"
       "limm r2, #1048576000 [skipinv]\n"
       "limm r3, #1065353216 [skipinv]\n"
-      "pck o0, r0.zyxw, r2\n"
+      "pck pa0, r0.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
 }
 
@@ -390,9 +393,10 @@ TEST_F(sgx2_compile_test, varying_passthrough)
       "or r1, pa1, #0 [skipinv]\n"
       "or r2, pa2, #0 [skipinv]\n"
       "or r3, pa3, #0 [skipinv]\n"
-      "pck o0, r0.zyxw, r2\n"
+      "pck pa0, r0.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
-   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
+   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_PA0_HI));
    EXPECT_EQ(out.n_temps, 4u);
    EXPECT_EQ(out.n_pa, 4u);
    EXPECT_EQ(out.n_iters, 1u);
@@ -409,9 +413,10 @@ TEST_F(sgx2_compile_test, mad)
    EXPECT_EQ(text(), program(
       "fma r0, pa0, pa4, pa8\n"
       "fma r2, pa2, pa6, pa10\n"
-      "pck o0, r0.zyxw, r2\n"
+      "pck pa0, r0.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
-   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
+   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_PA0_HI));
 }
 
 TEST_F(sgx2_compile_test, dot)
@@ -428,7 +433,8 @@ TEST_F(sgx2_compile_test, dot)
       "or r3, r0, #0 [skipinv]\n"
       "or r4, r0, #0 [skipinv]\n"
       "or r5, r0, #0 [skipinv]\n"
-      "pck o0, r2.zyxw, r4\n"
+      "pck pa0, r2.zyxw, r4\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
 }
 
@@ -442,9 +448,10 @@ TEST_F(sgx2_compile_test, rcp)
       "frcp r0.y, pa0.y\n"
       "frcp r2.x, pa2.x\n"
       "frcp r2.y, pa2.y\n"
-      "pck o0, r0.zyxw, r2\n"
+      "pck pa0, r0.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
-   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
+   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_PA0_HI));
 }
 
 TEST_F(sgx2_compile_test, floor_fract)
@@ -462,7 +469,8 @@ TEST_F(sgx2_compile_test, floor_fract)
       "fsub r2, pa2, r0\n"
       "ffrc r0, pa2, pa2 [h2=0 h9_11=7]\n"
       "fadd r6, r2, r0\n"
-      "pck o0, r4.zyxw, r6\n"
+      "pck pa0, r4.zyxw, r6\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
    EXPECT_EQ(out.n_temps, 8u);
 }
@@ -491,9 +499,10 @@ TEST_F(sgx2_compile_test, compare_value)
       "or r6, pa7, #0 [skipinv]\n"
       "testmask.fsub.lt.dword r8, r4, r6 [skipinv nosched h12_15=8]\n"
       "or r3, r8, #0 [skipinv]\n"
-      "pck o0, r0.zyxw, r2\n"
+      "pck pa0, r0.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
-   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
+   EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_PA0_HI));
 }
 
 /* a short if becomes a select (nir_opt_peephole_select), which compiles as
@@ -580,7 +589,7 @@ TEST_F(sgx2_compile_test, if_else_branches)
    /* the branch lands on the pack, past the then-side's last write */
    const unsigned br_at = 7, br_target = 426;
    EXPECT_EQ(out.n_code, br_at + br_target + 2);
-   EXPECT_EQ(out.code[br_at + br_target], word(PCK_R0_R2_BGRA_LO, PCK_O0_HI));
+   EXPECT_EQ(out.code[br_at + br_target], word(PCK_R0_R2_BGRA_LO, PCK_PA0_HI));
    EXPECT_EQ(out.n_flow, 1u);
 }
 
@@ -623,7 +632,8 @@ TEST_F(sgx2_compile_test, loop_with_break_branches_back_to_its_head)
                              "or r3, r0, #0 [skipinv]\n"
                              "or r4, r0, #0 [skipinv]\n"
                              "or r5, r0, #0 [skipinv]\n"
-                             "pck o0, r2.zyxw, r4\n"));
+                             "pck pa0, r2.zyxw, r4\n"
+                             "or o0, pa0, #0 [skipinv end_guess]\n"));
 }
 
 /*
@@ -686,7 +696,8 @@ TEST_F(sgx2_compile_test, nested_loops)
                              "or r3, r0, #0 [skipinv]\n"
                              "or r4, r0, #0 [skipinv]\n"
                              "or r5, r0, #0 [skipinv]\n"
-                             "pck o0, r2.zyxw, r4\n"));
+                             "pck pa0, r2.zyxw, r4\n"
+                             "or o0, pa0, #0 [skipinv end_guess]\n"));
 }
 
 /*
@@ -734,7 +745,8 @@ TEST_F(sgx2_compile_test, loop_carried_rotate_copies_the_overwritten_lane_aside)
                              "limm r6, #1065353216 [skipinv]\n"
                              "fadd r4, r4, r6\n"
                              "br #-10\n"
-                             "pck o0, r0.zyxw, r2\n"));
+                             "pck pa0, r0.zyxw, r2\n"
+                             "or o0, pa0, #0 [skipinv end_guess]\n"));
 }
 
 /*
@@ -783,7 +795,8 @@ TEST_F(sgx2_compile_test, loop_carried_rotate_negated_lane_is_flipped_once)
                              "limm r6, #1065353216 [skipinv]\n"
                              "fadd r4, r4, r6\n"
                              "br #-11\n"
-                             "pck o0, r0.zyxw, r2\n"));
+                             "pck pa0, r0.zyxw, r2\n"
+                             "or o0, pa0, #0 [skipinv end_guess]\n"));
 }
 
 /*
@@ -830,7 +843,8 @@ TEST_F(sgx2_compile_test, uniform_colour)
       "or r1, sa11, #0 [skipinv]\n"
       "or r2, sa12, #0 [skipinv]\n"
       "or r3, sa13, #0 [skipinv]\n"
-      "pck o0, r0.zyxw, r2\n"
+      "pck pa0, r0.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
    /* sgx544-a31.md "The constant SA base is relative": base 9, the first
     * uniform component in slot 1 = sa10, one record per component */
@@ -851,7 +865,8 @@ TEST_F(sgx2_compile_test, uniform_times_varying)
       "or r0, sa12, #0 [skipinv]\n"
       "or r1, sa13, #0 [skipinv]\n"
       "fmul r4, pa2, r0\n"
-      "pck o0, r2.zyxw, r4\n"
+      "pck pa0, r2.zyxw, r4\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
    expect_consts(0, 1, 4);
 }
@@ -1045,7 +1060,8 @@ TEST_F(sgx2_compile_test, uniform_colour_immediates)
       "limm r1, #1056964608 [skipinv]\n"
       "limm r2, #1048576000 [skipinv]\n"
       "limm r3, #0 [skipinv]\n"
-      "pck o0, r0.zyxw, r2\n"
+      "pck pa0, r0.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
    EXPECT_EQ(out.n_consts, 0u);
    EXPECT_EQ(out.sa_slots, 0u);
@@ -1166,7 +1182,7 @@ TEST_F(sgx2_compile_test, texture_sample_is_colour_move)
    extra_opts.tex_bgra = 1; /* a unit that returns blue first: its bytes are the colour's order */
    colour(tex_of(b, smp, nir_load_var(&b, uv)));
    ASSERT_TRUE(compile()) << out.log;
-   EXPECT_EQ(text(), program("or o0, pa0, #0 [skipinv]\n"));
+   EXPECT_EQ(text(), program("or o0, pa0, #0 [skipinv end_guess]\n"));
    ASSERT_EQ(out.n_iters, 1u);
    EXPECT_EQ(out.iters[0].sample, 1u);
    EXPECT_EQ(out.iters[0].comps, 2u);
@@ -1187,7 +1203,7 @@ TEST_F(sgx2_compile_test, texture_coordinate_is_leading_components_of_a_larger_v
    extra_opts.tex_bgra = 1;
    colour(tex_of(b, smp, nir_trim_vector(&b, nir_load_var(&b, uv), 2)));
    ASSERT_TRUE(compile()) << out.log;
-   EXPECT_EQ(text(), program("or o0, pa0, #0 [skipinv]\n"));
+   EXPECT_EQ(text(), program("or o0, pa0, #0 [skipinv end_guess]\n"));
    ASSERT_EQ(out.n_iters, 1u);
    EXPECT_EQ(out.iters[0].sample, 1u);
    EXPECT_EQ(out.iters[0].comps, 2u);
@@ -1259,8 +1275,8 @@ TEST_F(sgx2_compile_test, texture_plain_read_in_other_order_converts_and_packs)
    ASSERT_EQ(out.n_iters, 1u);
    EXPECT_EQ(out.iters[0].regs, 2u);
    EXPECT_NE(t.find("pck r"), std::string::npos) << t;
-   EXPECT_NE(t.find("pck o0"), std::string::npos) << t; /* the colour's pack */
-   EXPECT_EQ(t.find("or o0, pa0"), std::string::npos) << t; /* not the raw move */
+   EXPECT_NE(t.find("pck pa0"), std::string::npos) << t; /* the colour's pack */
+   EXPECT_NE(t.find("or o0, pa0, #0 [skipinv end_guess]"), std::string::npos) << t; /* the end move */
 }
 
 /* part of a texel as the colour (a single channel splat) converts too, in either order */
@@ -1277,7 +1293,7 @@ TEST_F(sgx2_compile_test, texture_single_channel_as_colour_converts)
    ASSERT_TRUE(compile()) << out.log;
    std::string t = text();
    EXPECT_EQ(out.iters[0].regs, 2u);
-   EXPECT_NE(t.find("pck o0"), std::string::npos) << t;
+   EXPECT_NE(t.find("pck pa0"), std::string::npos) << t;
 }
 
 /* textureCube(s, v) with a vec3 varying: the PDS samples the whole coordinate (round 47), the
@@ -1298,7 +1314,7 @@ TEST_F(sgx2_compile_test, texture_cube_sample_is_colour_move)
    extra_opts.tex_bgra = 1;
    colour(nir_build_tex_struct(&b, nir_texop_tex, tb));
    ASSERT_TRUE(compile()) << out.log;
-   EXPECT_EQ(text(), program("or o0, pa0, #0 [skipinv]\n"));
+   EXPECT_EQ(text(), program("or o0, pa0, #0 [skipinv end_guess]\n"));
    ASSERT_EQ(out.n_iters, 1u);
    EXPECT_EQ(out.iters[0].sample, 1u);
    EXPECT_EQ(out.iters[0].cube, 1u);
@@ -1331,7 +1347,7 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_is_a_dependent_read)
    EXPECT_NE(t.find("ffrc"), std::string::npos) << t;
    EXPECT_NE(t.find("or pa2, r2, #0 [skipinv]"), std::string::npos) << t;
    EXPECT_NE(t.find("limm r0, #921088 [skipinv]"), std::string::npos) << t;
-   EXPECT_NE(t.find("smp.2d pa2, pa2, r0\nwdf\nor o0, pa2, #0"), std::string::npos) << t;
+   EXPECT_NE(t.find("smp.2d pa2, pa2, r0\nwdf\nor pa0, pa2, #0 [skipinv]\nor o0, pa0, #0 [skipinv end_guess]"), std::string::npos) << t;
    EXPECT_EQ(out.dep_tex_read, 1u);
    EXPECT_EQ(out.n_samples, 0u);
    EXPECT_EQ(out.n_iters, 1u);
@@ -2051,6 +2067,6 @@ TEST_F(sgx2_dep_lod_test, raw_probe_moves_the_result_register_to_o0)
    std::string t = compile_read(false, nir_texop_tex);
 
    EXPECT_EQ(t.find("FAILED"), std::string::npos) << t;
-   EXPECT_NE(t.find("wdf\nor o0, pa5, #0"), std::string::npos) << t;
+   EXPECT_NE(t.find("wdf\nor pa0, pa5, #0 [skipinv]\nor o0, pa0, #0 [skipinv end_guess]"), std::string::npos) << t;
    EXPECT_EQ(t.find("pck"), std::string::npos) << t;
 }

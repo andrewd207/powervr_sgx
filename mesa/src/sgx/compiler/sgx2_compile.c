@@ -20,7 +20,8 @@
  *     pairs, so a pair-numbered class can name any vreg and a class that
  *     writes both lanes of a pair never lands on another value.
  *  4. encoding: operands to registers, labels to branch offsets, the task's
- *     start word before the program and `nop [end]` after it.
+ *     start word before the program; a pixel program ends on its output
+ *     instruction (the move to o0, or the blend epilogue's sop2).
  *
  * The facts each step relies on are in docs/porting/cores/usse2-isa.md
  * ("the page" below) and sgx544-a31.md. Register numbering (the page's
@@ -349,6 +350,9 @@ struct s2_ctx {
    /* the fragment colour, by channel */
    struct s2_ref colour[S2_VEC4];
    unsigned colour_mask;
+   /* the pixel program's output instruction (the move to o0): its h18 ends
+    * the task, as the clear program's does */
+   struct s2_ins *colour_out;
    unsigned n_temps;
    unsigned r_used; /* one past the highest temporary any encoded operand names */
    /* the SA register of each uniform component read, plus 1 (0 none) */
@@ -2441,13 +2445,14 @@ s2_emit_cf_list(struct s2_ctx *s, struct exec_list *list)
    }
 }
 
-/* Where a pixel program's colour goes: o0 normally, pa0 when the blend
- * epilogue combines it with the tile in o0. */
+/* Where a pixel program's colour goes: pa0. The blend epilogue combines it
+ * with the tile in o0; without blending the move from pa0 to o0 is the
+ * output instruction and ends the task. */
 static struct s2_ref
 s2_colour_dst(const struct s2_ctx *s)
 {
-   return s->c->opts->blend.enable ? s2_ref(S2_PA, S2_BLEND_COLOUR_PA)
-                                   : s2_ref(S2_O, S2_COLOUR_O_REG);
+   (void)s;
+   return s2_ref(S2_PA, S2_BLEND_COLOUR_PA);
 }
 
 static void
@@ -2460,8 +2465,20 @@ s2_colour_move(struct s2_ctx *s, struct s2_ref r)
    s2_copy(s, d, r);
 }
 
+/* Without blending, the move from pa0 to o0 is the output write and ends the
+ * task: the clear program's bug (a separate nop [end] after the output loses
+ * partially covered blocks) does not apply to the shaders either. */
+static void
+s2_colour_finish(struct s2_ctx *s)
+{
+   if (s->c->opts->blend.enable)
+      return;
+   s2_copy(s, s2_ref(S2_O, S2_COLOUR_O_REG), s2_ref(S2_PA, S2_BLEND_COLOUR_PA));
+   s->colour_out = list_last_entry(&s->ins, struct s2_ins, link);
+}
+
 /*
- * The colour: pck o0, packing four floats to 8-bit unorm, lane k into byte k.
+ * The colour: pck pa0, packing four floats to 8-bit unorm, lane k into byte k.
  * Its x,y come from one pair and z,w from another, each output lane picking
  * one of those four by its select (the page, "0x08: conversions and the
  * colour pack"); lane s2_colour_byte[k] takes component k, so the word is
@@ -2469,10 +2486,11 @@ s2_colour_move(struct s2_ctx *s, struct s2_ref r)
  * 40800c3d) and o0 reaches the PBE (sgx544-mesa-plan.md 2.7). In the lane
  * order (x, y, z, w) red packs to 0xff0000ff, the clear's word for blue,
  * which fits sgx_tri544's red triangle showing in the blue clear's colour
- * (sgx544-a31.md "Twenty-first round"). The stock compiler packs into
- * pa instead, and what carries it from there to the PBE is not known. A
- * swizzle naming one lane four times takes another path in the compiler's
- * words (h16) that is not understood, so such a colour is copied first.
+ * (sgx544-a31.md "Twenty-first round"). The stock compiler packs into pa
+ * and moves it to o0 with the end flag; the pack here goes to pa0 too, and
+ * s2_colour_finish moves it to o0 with h18 on that move. A swizzle naming
+ * one lane four times takes another path in the compiler's words (h16) that
+ * is not understood, so such a colour is copied first.
  */
 static void
 s2_emit_colour(struct s2_ctx *s)
@@ -2486,6 +2504,7 @@ s2_emit_colour(struct s2_ctx *s)
       return;
    if (s->dep_colour_pa >= 0) {
       s2_colour_move(s, s2_ref(S2_PA, s->dep_colour_pa));
+      s2_colour_finish(s);
       return;
    }
    if (s->texel_colour >= 0 && s->texel_f16) {
@@ -2494,10 +2513,10 @@ s2_emit_colour(struct s2_ctx *s)
          s->colour[k] = s2_texel_channel(s, s->texel_colour, k);
       s->colour_mask = SGX2_ISA_MOVE_WMASK_VAL_XYZW;
    } else if (s->texel_colour >= 0) {
-      /* the texel the PDS sampled, packed U8 in pa, moved to o0 by the
-       * trailing end nop, the stock program ends on the move itself
-       * does (round 45) */
+      /* the texel the PDS sampled, packed U8 in pa, moved to pa0 and then
+       * to o0 with the end flag on that move */
       s2_colour_move(s, s2_pa(s, s->texel_colour));
+      s2_colour_finish(s);
       return;
    }
    for (unsigned k = 0; k < S2_VEC4 && fits; k++) {
@@ -2551,6 +2570,7 @@ s2_emit_colour(struct s2_ctx *s)
    i->dst = s2_colour_dst(s);
    i->src[1] = pairs[0];
    i->src[2] = pairs[1];
+   s2_colour_finish(s);
 }
 
 /* ------------------------------------------------------------------------
@@ -4272,8 +4292,9 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
 
    /*
     * A pixel program starts with fa440700 (the plan's "Forms the backend
-    * needs": program start) and ends with `nop [end]`. A vertex program is
-    * its body alone: the driver puts phas.i (wait 7) before it and the
+    * needs": program start) and ends on its output instruction: the move to
+    * o0 carries h18, or the blend epilogue's last sop2 does. A vertex program
+    * is its body alone: the driver puts phas.i (wait 7) before it and the
     * vertex emit, `emit.t1 r0, #0, #0 [end f12 f3_20]`, after it, as for the
     * compiler's own vertex programs (usse2-isa.md "The end of a vertex
     * program"; sgx2.xml has no form for that emit yet). Branch targets are
@@ -4293,6 +4314,10 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
       else
          at++;
    }
+
+   /* the move to o0 ends a non-blended pixel program: h18 on that word */
+   if (frag && !c->opts->blend.enable && s->colour_out)
+      s->colour_out->in.end_guess = true;
 
    int run = -1;
    list_for_each_entry (struct s2_ins, i, &s->ins, link) {
@@ -4321,13 +4346,14 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
       }
    }
 
-   /* The blend epilogue ends the program when blending is on; otherwise
-    * nop with h18 ends it (the page, "End of program: h18"). */
+   /* The blend epilogue ends the program when blending is on. Otherwise the
+    * move to o0 ends it (h18 on the output instruction); a program with no
+    * colour output keeps nop [end]. */
    if (frag) {
       if (c->opts->blend.enable) {
          if (!s2_emit_blend(s, &code))
             return -1;
-      } else {
+      } else if (!s->colour_out) {
          struct sgx2_isa_instr end = {.opc = SGX2_ISA_OPC_NOP, .end_guess = true};
          util_dynarray_append_typed(&code, uint64_t,
                                     sgx2_isa_encode(&end, SGX2_ISA_CORE_SGX544));

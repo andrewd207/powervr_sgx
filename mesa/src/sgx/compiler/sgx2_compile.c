@@ -4958,11 +4958,15 @@ s2_allocate(struct s2_ctx *s)
                      "window holds at most %u registers, %u of them the pa "
                      "pair (sgx544-a31.md \"The pixel task's register window\")",
                top, S2_WINDOW_MAX_REGS, S2_WINDOW_PA_PAIR_REGS);
-   } else if (s->c->opts->native_integers) {
+   } else if (s->c->opts->native_integers || s->spill_keyed) {
       /* the pa registers sit at the window's top: temporaries plus the
        * iterated inputs must fit its 28 registers, not just S2_MAX_TEMPS */
       unsigned pa = MAX2(MAX2(s->c->n_pa_inputs, S2_WINDOW_PA_PAIR_REGS),
                          s->dep_pa_next);
+
+      /* a spilling program's base and offset pa sit past the rest */
+      if (s->spill_keyed)
+         pa = MAX2(pa, s->spill_pa + S2_SPILL_PA_REGS);
 
       if (top + pa > S2_WINDOW_MAX_REGS)
          sgx_fail(s->c, "USSE2: the program needs %u temporaries and %u pa "

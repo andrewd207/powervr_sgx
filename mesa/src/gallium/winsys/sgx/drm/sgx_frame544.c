@@ -132,19 +132,11 @@ pds_bra(unsigned cc, bool inv, unsigned target)
           FIELD_PREP(SGX544_PDS_BRA_TARGET_MASK, target);
 }
 
-/* SGX544_DOUTU_SEL3_STOCK=1: the pixel primary and secondary DOUTUs take
- * select 3 from the stock copy's primary form (0) instead of the working TA
- * form (1). A probe option for the missing-pixel glitch. */
-#define SGX544_DOUTU_SEL3_STOCK_ENV "SGX544_DOUTU_SEL3_STOCK"
-
 uint32_t
 sgx544_pds_doutu(unsigned row)
 {
-   unsigned sel3 = getenv(SGX544_DOUTU_SEL3_STOCK_ENV) ? SGX544_PDS_DOUTU_SEL3_VAL_STOCK
-                                                        : SGX544_PDS_DOUTU_SEL3_VAL_PRIMARY;
-
-   return pds_movs(row, 0, false, 0, SGX544_PDS_DOUTU_SEL2_VAL, sel3,
-                   SGX544_PDS_MOVS_DEST_VAL_DOUTU);
+   return pds_movs(row, 0, false, 0, SGX544_PDS_DOUTU_SEL2_VAL,
+                   SGX544_PDS_DOUTU_SEL3_VAL_PRIMARY, SGX544_PDS_MOVS_DEST_VAL_DOUTU);
 }
 
 uint32_t
@@ -467,24 +459,13 @@ sgx544_clear_program(uint32_t argb, uint32_t out[SGX544_CLEAR_PROGRAM_WORDS])
    if (!usse2(out + n, USSE2_TASK_START))
       return 0;
    n += 2;
-   if (getenv("SGX544_CLEAR_END")) {
-      /* the stock form: the output instruction ends the task, with skipinv */
-      if (!usse2(out + n, "limm r0, #%u [skipinv]",
-                 sgx544_o0_word(argb, SGX544_EOT_R0_CHAN_VAL_TARGET)) ||
-          !usse2(out + n + 2, "or o0, r0, #0 [skipinv end_guess]"))
-         return 0;
-      n += 4;
-      for (unsigned i = 0; i < SGX544_CLEAR_PROGRAM_TAIL_NOPS; i++, n += 2)
-         if (!usse2(out + n, "nop"))
-            return 0;
-      return n;
-   }
-   if (!usse2(out + n, "limm o0, #%u", sgx544_o0_word(argb, SGX544_EOT_R0_CHAN_VAL_TARGET)))
+   /* the output instruction ends the task, with skipinv: a separate nop [end]
+    * after it loses partially covered 8x4 blocks of the next draw */
+   if (!usse2(out + n, "limm r0, #%u [skipinv]",
+              sgx544_o0_word(argb, SGX544_EOT_R0_CHAN_VAL_TARGET)) ||
+       !usse2(out + n + 2, "or o0, r0, #0 [skipinv end_guess]"))
       return 0;
-   n += 2;
-   if (!sgx544_nop_task(out + n))
-      return 0;
-   n += SGX544_NOP_TASK_WORDS;
+   n += 4;
    for (unsigned i = 0; i < SGX544_CLEAR_PROGRAM_TAIL_NOPS; i++, n += 2)
       if (!usse2(out + n, "nop"))
          return 0;
@@ -589,32 +570,6 @@ sgx544_ta_block(const uint32_t pds[SGX544_OBJ_PDS_WORDS],
       SGX544_TA_BLOCK_MTE_RAW | FIELD_PREP(SGX544_TA_BLOCK_MTE_CULL_MASK, cull);
 }
 
-unsigned
-sgx544_ta_block_clip(const uint32_t pds[SGX544_OBJ_PDS_WORDS],
-                     const float viewport[SGX544_TA_BLOCK_VIEWPORT_WORDS], unsigned cull,
-                     unsigned w, unsigned h, uint32_t out[SGX544_TA_BLOCK_CLIP_WORDS])
-{
-   uint32_t base[SGX544_TA_BLOCK_WORDS];
-   unsigned x1, y1;
-
-   if (!w || !h)
-      return 0;
-   sgx544_ta_block(pds, viewport, cull, base);
-   memset(out, 0, SGX544_TA_BLOCK_CLIP_WORDS * sizeof(*out));
-   out[SGX544_TA_BLOCK_HDR_WORD] = SGX544_TA_BLOCK_RAW_HDR | SGX544_TA_BLOCK_HDR_CLIP_FLAG;
-   memcpy(out + SGX544_TA_BLOCK_ISPA_WORD, base + SGX544_TA_BLOCK_ISPA_WORD,
-          SGX544_TA_BLOCK_PDS_WORD * sizeof(*out));
-   x1 = (w - 1u) / SGX544_TA_CLIP_X1_DIV;
-   y1 = (h - 1u) / SGX544_TA_CLIP_Y1_DIV;
-   out[SGX544_TA_BLOCK_CLIP_WORD] = SGX544_TA_CLIP_X0_B31_FLAG |
-                                    (x1 & SGX544_TA_CLIP_X1_MASK);
-   out[SGX544_TA_BLOCK_CLIP_WORD + 1] = y1 & SGX544_TA_CLIP_Y1_MASK;
-   memcpy(out + SGX544_TA_BLOCK_CLIP_WORD + SGX544_TA_BLOCK_CLIP_WORDS_N,
-          base + SGX544_TA_BLOCK_VIEWPORT_WORD,
-          (SGX544_TA_BLOCK_WORDS - SGX544_TA_BLOCK_VIEWPORT_WORD) * sizeof(*out));
-   return SGX544_TA_BLOCK_CLIP_WORDS;
-}
-
 void
 sgx544_ta_viewport(const float scale[3], const float translate[3],
                    float out[SGX544_TA_BLOCK_VIEWPORT_WORDS])
@@ -657,20 +612,14 @@ sgx544_ta_short_block(const uint32_t block[SGX544_TA_BLOCK_WORDS],
 }
 
 bool
-sgx544_ta_block_same_state_n(const uint32_t *a, const uint32_t *b, unsigned words)
+sgx544_ta_block_same_state(const uint32_t a[SGX544_TA_BLOCK_WORDS],
+                           const uint32_t b[SGX544_TA_BLOCK_WORDS])
 {
-   for (unsigned i = 0; i < words; i++)
+   for (unsigned i = 0; i < SGX544_TA_BLOCK_WORDS; i++)
       if (a[i] != b[i] &&
           (i < SGX544_TA_BLOCK_PDS_WORD || i >= SGX544_TA_BLOCK_PDS_WORD + SGX544_OBJ_PDS_WORDS))
          return false;
    return true;
-}
-
-bool
-sgx544_ta_block_same_state(const uint32_t a[SGX544_TA_BLOCK_WORDS],
-                           const uint32_t b[SGX544_TA_BLOCK_WORDS])
-{
-   return sgx544_ta_block_same_state_n(a, b, SGX544_TA_BLOCK_WORDS);
 }
 
 unsigned
@@ -679,7 +628,7 @@ sgx544_ta_state_task(const uint32_t *block, unsigned words,
 {
    unsigned n = 0;
 
-   if (words > SGX544_TA_BLOCK_CLIP_WORDS || !usse2(out, USSE2_TASK_START))
+   if (words > SGX544_TA_BLOCK_WORDS || !usse2(out, USSE2_TASK_START))
       return 0;
    n += 2;
    for (unsigned i = 0; i < words; i++, n += 2)
@@ -730,21 +679,6 @@ sgx544_vertex_task(const uint64_t *body, unsigned n, unsigned n_out, uint32_t *o
    if (!usse2(out + words - 2, USSE2_VERTEX_EMIT))
       return 0;
    return words;
-}
-
-unsigned
-sgx544_clear_vertex_task(uint32_t out[SGX544_CLEAR_VERTEX_TASK_WORDS])
-{
-   uint64_t body[SGX544_CLEAR_VERTEX_MOVS];
-   uint32_t w[2];
-
-   for (unsigned i = 0; i < SGX544_CLEAR_VERTEX_MOVS; i++) {
-      if (!usse2(w, "or o%u, pa%u, #0 [skipinv]", i, i))
-         return 0;
-      body[i] = (uint64_t)w[0] | (uint64_t)w[1] << 32;
-   }
-   return sgx544_vertex_task(body, SGX544_CLEAR_VERTEX_MOVS, SGX544_CLEAR_VERTEX_OUT_REGS,
-                             out, SGX544_CLEAR_VERTEX_TASK_WORDS);
 }
 
 /* A MOVS of the TA programs: selects (0, 0, 3, 1) */
@@ -800,14 +734,7 @@ sgx544_pixel_secondary(const uint32_t *vals, unsigned first_reg, unsigned n, uin
 unsigned
 sgx544_ta_doutu_pds(uint32_t task_w0, uint32_t out[SGX544_TA_DOUTU_PDS_WORDS])
 {
-   unsigned n = pds_doutu_program(task_w0, 0, SGX544_TA_DOUTU_PDS_DATA_ROWS, 2, out);
-
-   /* the TA's DOUTU keeps the working TA select 3 (1), whatever the pixel
-    * probe option says (SGX544_DOUTU_SEL3_STOCK) */
-   out[SGX544_PDS_ROW_WORDS * SGX544_TA_DOUTU_PDS_DATA_ROWS] =
-      pds_movs(0, 0, false, 0, SGX544_PDS_DOUTU_SEL2_VAL, SGX544_PDS_DOUTU_SEL3_VAL_PRIMARY,
-               SGX544_PDS_MOVS_DEST_VAL_DOUTU);
-   return n;
+   return pds_doutu_program(task_w0, 0, SGX544_TA_DOUTU_PDS_DATA_ROWS, 2, out);
 }
 
 /* DS1 word k's place in memory: rows of DS0 DS0 DS1 DS1 */
@@ -947,11 +874,6 @@ sgx544_bg_block(uint32_t secondary_va, uint32_t pctl, uint32_t primary_va, unsig
                                SGX544_BG_WIDTH_B4_FLAG;
    out[SGX544_BG_HEIGHT_WORD] = FIELD_PREP(SGX544_BG_HEIGHT_MASK, h + SGX544_BG_SIZE_BIAS_PX);
    out[SGX544_BG_W21_WORD] = SGX544_BG_W21_RAW;
-   if (getenv("SGX544_BG_STOCK_BLOCK")) {
-      out[SGX544_BG_W17_WORD] = SGX544_BG_W17_RAW_STOCK;
-      out[SGX544_BG_W19_WORD] = SGX544_F32_RAW_ONE;
-      out[SGX544_BG_W22_WORD] = SGX544_BG_W22_RAW_STOCK;
-   }
 }
 
 /* a macrotile's side in tiles, for a side of tiles in a grid of that many */
@@ -1151,9 +1073,8 @@ sgx544_frame_ta(struct sgx544_frame *f)
       if (!d->n_idx || d->n_idx > SGX544_VDM_DRAW_W0_COUNT_MASK)
          return -EINVAL;
       /* the first draw sends the whole block */
-      if (!d->block_words || d->block_words > SGX544_TA_BLOCK_CLIP_WORDS ||
-          (!i && d->block_words != SGX544_TA_BLOCK_WORDS &&
-           d->block_words != SGX544_TA_BLOCK_CLIP_WORDS))
+      if (!d->block_words || d->block_words > SGX544_TA_BLOCK_WORDS ||
+          (!i && d->block_words != SGX544_TA_BLOCK_WORDS))
          return -EINVAL;
       sgx544_ta_doutu_pds(sgx544_vtx_doutu_w0(&f->vcode, d->use_state, 0), d->state_pds);
       d->n_vertex_pds =
@@ -1205,7 +1126,6 @@ sgx544_frame_3d(struct sgx544_frame *f)
 {
    struct sgx544_tiling *t = &f->tiling;
    uint32_t pctl;
-   float bg_depth = f->clear_depth_write ? f->clear_depth : SGX544_BG_DEPTH;
 
    if (!sgx544_tiling(f->width, f->height, t))
       return -E2BIG;
@@ -1236,36 +1156,15 @@ sgx544_frame_3d(struct sgx544_frame *f)
          return -E2BIG;
       pctl |= SGX544_PCTL_SECONDARY_FLAG;
    } else {
-      uint32_t bg_task = f->bg_nop ? f->va.use_nop : f->va.use_pixel;
-
       f->n_secondary = sgx544_secondary(sgx544_doutu_w0(&f->code, f->va.use_nop, 0), f->secondary);
-      if (getenv("SGX544_BG_ITER")) {
-         /* probe: the background clear's primary iterates the position, as the
-          * load's does, instead of the untextured DOUTU alone */
-         const struct sgx544_iter pos = {SGX544_LOAD_POS_SET, SGX544_LOAD_POS_COMPS};
-
-         if (!sgx544_primary_iterated(sgx544_doutu_w0(&f->code, bg_task, 0), &pos, 1, f->primary) ||
-             !sgx544_pctl_iterated(0, pos.comps, 1, &pctl))
-            return -E2BIG;
-      } else {
-         sgx544_primary_untextured(sgx544_doutu_w0(&f->code, bg_task, 0), f->primary);
-         if (!sgx544_pctl(0, &pctl))
-            return -E2BIG;
-      }
-      if (getenv("SGX544_BG_B17"))
-         pctl |= SGX544_PCTL_SECONDARY_FLAG;
+      sgx544_primary_untextured(sgx544_doutu_w0(&f->code, f->va.use_pixel, 0), f->primary);
+      if (!sgx544_pctl(0, &pctl))
+         return -E2BIG;
    }
    sgx544_bg_block(f->va.pds_secondary, pctl, f->va.pds_primary, f->width, f->height, f->bg);
    sgx544_pixel_event(sgx544_doutu_w0(&f->code, f->va.use_eot, SGX544_EOT_TEMPS),
                       sgx544_doutu_w0(&f->code, f->va.use_eor, SGX544_EOR_REGS),
                       f->pixel_event);
-   {
-      /* SGX544_BG_DEPTH=<f>: a probe override of the background depth */
-      const char *bd = getenv("SGX544_BG_DEPTH");
-
-      if (bd)
-         bg_depth = strtof(bd, NULL);
-   }
    sgx544_region_array(t, f->va.streams, sgx544_req_base(f->va.bg_block), f->rgn);
    /* with a TA stage the TA writes the first and last marks (the blit's
     * arr=1 under a draw) */
@@ -1286,7 +1185,7 @@ sgx544_frame_3d(struct sgx544_frame *f)
       .last_tile_x = t->tiles_x - 1,
       .last_tile_y = t->tiles_y - 1,
       /* a depth clear is the render's background depth (round 35) */
-      .bg_depth = bg_depth,
+      .bg_depth = f->clear_depth_write ? f->clear_depth : SGX544_BG_DEPTH,
       .n_kicks = f->n_kicks,
       .width = f->width,
       .height = f->height,

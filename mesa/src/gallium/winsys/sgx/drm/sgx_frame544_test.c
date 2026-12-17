@@ -149,11 +149,11 @@ static const uint32_t gold_nop[SGX544_NOP_TASK_WORDS] = {
    0x00000000, 0xfa440700, 0x00000000, 0xf8040140,
 };
 
-/* usse2_clear() with --pix=8 (b3: fa440700 first): limm o0, #0xff00ff00,
- * sgxtex_usse2_nop(w, 1), then its 16 nops. */
+/* The clear's pixel task: fa440700; limm r0, #0xff00ff00 [skipinv];
+ * or o0, r0, #0 [skipinv end_guess]; then its 16 nops. */
 static const uint32_t gold_clear[SGX544_CLEAR_PROGRAM_WORDS] = {
-   0x00000000, 0xfa440700, 0x0000ff00, 0xfc23f181,
-   0x00000000, 0xfa440700, 0x00000000, 0xf8040140,
+   0x00000000, 0xfa440700, 0x0000ff00, 0xfca3f180,
+   0x20000000, 0x50850009,
    0x00000000, 0xf8000140, 0x00000000, 0xf8000140,
    0x00000000, 0xf8000140, 0x00000000, 0xf8000140,
    0x00000000, 0xf8000140, 0x00000000, 0xf8000140,
@@ -646,14 +646,9 @@ test_words(void)
          sgx544_o0_word(T_G29_LIMM, SGX544_EOT_R0_CHAN_VAL_TARGET), T_G29_LIMM);
    /* sgx_tri544's blue clear: the limm carries the BGRA8888 word (bytes ff
     * 00 00 ff), not round 21's 0xff0000ff stored as 0x0000ffff */
-   {
-      uint32_t limm[2];
-
-      blit_limm_o(0, T_BLUE_BGRA, limm);
-      sgx544_clear_program(T_BLUE_BGRA, w);
-      check("clear program limm o0 blue, low", w[2], limm[0]);
-      check("clear program limm o0 blue, high", w[3], limm[1]);
-   }
+   sgx544_clear_program(T_BLUE_BGRA, w);
+   check("clear program limm r0 blue, low", w[2], T_BLUE_BGRA & 0x1fffffu);
+   check("clear program limm r0 blue, high", w[3], 0xfca3f180u);
 
    n = sgx544_eot_task(T_TARGET, T_SIZE_PX, T_SIZE_PX, T_SIZE_PX, w);
    compare("end-of-tile task", w, n, gold_eot, ARRAY_LEN(gold_eot), skip_eot);
@@ -835,23 +830,6 @@ test_ta(void)
    check("TA state block word 3 (bg[0])", w[3], T_PDS_SEC >> 4);
    check("TA state block word 5 (bg[2] + 0x20)", w[5], (T_PDS_PRI >> 4) + 0x20);
    {
-      uint32_t clip[SGX544_TA_BLOCK_CLIP_WORDS];
-
-      check("TA state block with clip: words",
-            sgx544_ta_block_clip(obj_pds, t_viewport, SGX544_TA_BLOCK_MTE_CULL_VAL_NONE,
-                                 T_SIZE_PX, T_SIZE_PX, clip),
-            SGX544_TA_BLOCK_CLIP_WORDS);
-      check("TA state block with clip: header", clip[0],
-            SGX544_TA_BLOCK_RAW_HDR | SGX544_TA_BLOCK_HDR_CLIP_FLAG);
-      check("TA state block with clip: x", clip[SGX544_TA_BLOCK_CLIP_WORD], 0x80000001u);
-      check("TA state block with clip: y", clip[SGX544_TA_BLOCK_CLIP_WORD + 1], 0x00000003u);
-      check("TA state block with clip: viewport x offset",
-            clip[SGX544_TA_BLOCK_CLIP_WORD + SGX544_TA_BLOCK_CLIP_WORDS_N], w[6]);
-      check("TA state block with clip: MTE word",
-            clip[SGX544_TA_BLOCK_MTE_WORD + SGX544_TA_BLOCK_CLIP_WORDS_N],
-            w[SGX544_TA_BLOCK_MTE_WORD]);
-   }
-   {
       uint32_t blk[SGX544_TA_BLOCK_WORDS];
 
       memcpy(blk, t_block12, sizeof(t_block12));
@@ -888,13 +866,6 @@ test_ta(void)
    }
    check("vertex task, position only: emit low", w[n - 2], gold_ta_vtask[n - 2]);
    check("vertex task, position only: emit high", w[n - 1], gold_ta_vtask[n - 1]);
-
-   n = sgx544_clear_vertex_task(w);
-   check("clear vertex task: words", n, SGX544_CLEAR_VERTEX_TASK_WORDS);
-   check("clear vertex task: first body word nonzero", w[2] != 0, 1);
-   check("clear vertex task: last body word nonzero", w[2 + 2 * SGX544_CLEAR_VERTEX_MOVS - 1] != 0, 1);
-   check("clear vertex task: emit low", w[n - 2], gold_ta_vtask[ARRAY_LEN(gold_ta_vtask) - 2]);
-   check("clear vertex task: emit high", w[n - 1], gold_ta_vtask[ARRAY_LEN(gold_ta_vtask) - 1]);
 
    /* the whole stage */
    struct sgx544_frame f = {

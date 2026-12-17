@@ -54,18 +54,8 @@
 #define SGX544_NO_LOAD_ENV   "SGX_NO_LOAD"
 /* SGX_LOAD_LOG=1: each render says whether its background loads or clears */
 #define SGX544_LOAD_LOG_ENV  "SGX_LOAD_LOG"
-/* SGX544_CLEAR_STREAM=1: a colour clear also goes in the TA stream as its
- * first object (a clear triangle with the fixed vertex task), as the stock
- * frame does, instead of only the 3D background object. A probe for the
- * missing-pixel glitch. */
-#define SGX544_CLEAR_STREAM_ENV "SGX544_CLEAR_STREAM"
-/* SGX544_BG_NOP=1 (with SGX544_CLEAR_STREAM): the background pixel task is
- * the nop task, so the TA stream's clear object is the only colour write. */
-#define SGX544_BG_NOP_ENV    "SGX544_BG_NOP"
-#define SGX544_CLEAR_VERTS   3u
-#define SGX544_CLEAR_VERTS_DWORDS 4u
-#define SGX544_CLEAR_STRIDE_BYTES 16u
-#define SGX544_CLEAR_INDEX_BYTES  2u
+/* SGX544_DRAW_ISPA=<hex>: a debug override of every draw's ISP A word */
+#define SGX544_DRAW_ISPA_ENV "SGX544_DRAW_ISPA"
 
 struct code_entry {
    uint32_t key[CODE_KEY_WORDS];
@@ -102,7 +92,7 @@ struct s544_draw {
 
 struct sgxws_544 {
    /* fixed code */
-   uint32_t use_nop, use_eor, use_ta_terminate, use_ta_empty, use_clear_vs;
+   uint32_t use_nop, use_eor, use_ta_terminate, use_ta_empty;
    struct code_entry cache[CODE_CACHE];
    unsigned age;
    /* the frame being recorded */
@@ -158,7 +148,6 @@ sgxws_544_init(struct sgxws_ctx *c)
 {
    uint32_t w[SGX544_EOR_TASK_WORDS > SGX544_TA_TERM_TASK_WORDS ? SGX544_EOR_TASK_WORDS
                                                                 : SGX544_TA_TERM_TASK_WORDS];
-   uint32_t cv[SGX544_CLEAR_VERTEX_TASK_WORDS];
    struct sgxws_544 *s = calloc(1, sizeof(*s));
 
    if (!s)
@@ -168,9 +157,7 @@ sgxws_544_init(struct sgxws_ctx *c)
    s->use_eor = upload(c, false, w, sgx544_eor_task(w));
    s->use_ta_terminate = upload(c, true, w, sgx544_ta_terminate_task(w));
    s->use_ta_empty = upload(c, true, w, sgx544_ta_empty_task(w));
-   s->use_clear_vs = upload(c, true, cv, sgx544_clear_vertex_task(cv));
-   if (!s->use_nop || !s->use_eor || !s->use_ta_terminate || !s->use_ta_empty ||
-       !s->use_clear_vs) {
+   if (!s->use_nop || !s->use_eor || !s->use_ta_terminate || !s->use_ta_empty) {
       mesa_loge("sgx: SGX544: the frame's fixed tasks didn't assemble or load");
       return -ENOMEM;
    }
@@ -335,9 +322,9 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       sgx544_ta_viewport(scale, translate, r->viewport);
    }
    {
-      /* SGX544_DRAW_ISPA=<hex>: a probe override of the draw's ISP A word
+      /* SGX544_DRAW_ISPA=<hex>: a debug override of the draw's ISP A word
        * (pass type, depth compare and write) */
-      const char *ispa_env = getenv("SGX544_DRAW_ISPA");
+      const char *ispa_env = getenv(SGX544_DRAW_ISPA_ENV);
 
       if (ispa_env)
          r->ispa = (uint32_t)strtoul(ispa_env, NULL, 16);
@@ -472,12 +459,6 @@ sgxws_544_build(struct sgxws_ctx *c)
    f->load = !s->colour_cleared && c->target.tex544[SGX544_TEX_T2_INDEX] &&
              !getenv(SGX544_NO_LOAD_ENV);
    memcpy(f->load_tex, c->target.tex544, sizeof(f->load_tex));
-   /* a colour clear can also be the TA stream's first object (a probe) */
-   bool clear_stream = !f->load && getenv(SGX544_CLEAR_STREAM_ENV) &&
-                       s->n_draws < SGX544_TA_DRAWS_MAX;
-   unsigned n_total = s->n_draws + (clear_stream ? 1u : 0u);
-
-   f->bg_nop = clear_stream && getenv(SGX544_BG_NOP_ENV);
    if (getenv(SGX544_LOAD_LOG_ENV))
       mesa_logi("sgx: SGX544: render %ux%u at %08x: %s (colour cleared %d), T0-T3 %08x %08x %08x %08x",
                 f->width, f->height, c->target.va, f->load ? "the background loads the target" : "the background clears",
@@ -559,66 +540,19 @@ sgxws_544_build(struct sgxws_ctx *c)
       if (!f->va.pds_ta_terminate || !f->va.pds_ta_update || !f->va.pds_ta_empty)
          return -ENOMEM;
    }
-   f->n_draws = n_total;
+   f->n_draws = s->n_draws;
    if (f->ta_pass) {
-      f->va.stream = reserve(c, SGXWS_FRAME_VDM, SGX544_TA_STREAM_WORDS(n_total) * 4,
+      f->va.stream = reserve(c, SGXWS_FRAME_VDM, SGX544_TA_STREAM_WORDS(s->n_draws) * 4,
                              ALIGN_BLOCK);
       if (!f->va.stream)
          return -ENOMEM;
    }
-   /* the clear as the TA stream's first object: a triangle over the whole
-    * target, its own full-target viewport (clip coordinates), the clear pixel
-    * program and the fixed vertex task */
-   struct s544_draw clear_draw;
-   memset(&clear_draw, 0, sizeof(clear_draw));
-   if (clear_stream) {
-      static const float cv[SGX544_CLEAR_VERTS][SGX544_CLEAR_VERTS_DWORDS] = {
-         {-1.0f, -1.0f, 0.0f, 1.0f},
-         {3.0f, -1.0f, 0.0f, 1.0f},
-         {-1.0f, 3.0f, 0.0f, 1.0f},
-      };
-      const float scale[3] = {f->width / 2.0f, f->height / 2.0f, 0.5f};
-      const float translate[3] = {f->width / 2.0f, f->height / 2.0f, 0.5f};
-      uint32_t *p;
-      uint32_t verts_va = sgxws_frame_alloc(c, SGXWS_FRAME_GEN,
-                                            SGX544_CLEAR_VERTS * SGX544_CLEAR_STRIDE_BYTES,
-                                            ALIGN_DMA, &p);
-
-      if (!verts_va)
-         return -ENOMEM;
-      memcpy(p, cv, sizeof(cv));
-      uint32_t idx_va = sgxws_frame_alloc(c, SGXWS_FRAME_GEN,
-                                          SGX544_CLEAR_VERTS * SGX544_CLEAR_INDEX_BYTES,
-                                          ALIGN_DMA, &p);
-
-      if (!idx_va)
-         return -ENOMEM;
-      ((uint16_t *)p)[0] = 0;
-      ((uint16_t *)p)[1] = 1;
-      ((uint16_t *)p)[2] = 2;
-      clear_draw.use_vertex = s->use_clear_vs;
-      clear_draw.use_fs = f->va.use_pixel;
-      clear_draw.vs_temps = 0;
-      clear_draw.fs_temps = 0;
-      clear_draw.verts_va = verts_va;
-      clear_draw.stride = SGX544_CLEAR_STRIDE_BYTES;
-      clear_draw.attrs = 1;
-      clear_draw.vs_out = SGX544_CLEAR_VERTEX_OUT_REGS;
-      clear_draw.idx_va = idx_va;
-      clear_draw.n_idx = SGX544_CLEAR_VERTS;
-      clear_draw.ispa = sgx544_ispa(SGX544_ISPA_DCMP_VAL_ALWAYS, false);
-      clear_draw.cull = SGX544_TA_BLOCK_MTE_CULL_VAL_NONE;
-      sgx544_ta_viewport(scale, translate, clear_draw.viewport);
-   }
-   bool ta_clip = getenv("SGX544_TA_CLIP") != NULL;
-   uint32_t last_block[SGX544_TA_BLOCK_CLIP_WORDS] = {0};
-   for (unsigned i = 0; i < n_total; i++) {
-      const struct s544_draw *r = (clear_stream && i == 0) ? &clear_draw
-                                                           : &s->draws[clear_stream ? i - 1 : i];
+   uint32_t last_block[SGX544_TA_BLOCK_WORDS] = {0};
+   for (unsigned i = 0; i < s->n_draws; i++) {
+      const struct s544_draw *r = &s->draws[i];
       struct sgx544_ta_draw *d = &f->draws[i];
       uint32_t pri[SGX544_PRIMARY_SAMPLED_WORDS_MAX], pds[SGX544_OBJ_PDS_WORDS];
-      uint32_t block[SGX544_TA_BLOCK_CLIP_WORDS], task[SGX544_TA_STATE_TASK_WORDS], pri_va;
-      unsigned block_shift = ta_clip ? SGX544_TA_BLOCK_CLIP_WORDS_N : 0;
+      uint32_t block[SGX544_TA_BLOCK_WORDS], task[SGX544_TA_STATE_TASK_WORDS], pri_va;
       /* SGX_FS_DOUTU_TEMPS_EXTRA=N and SGX_FS_WINDOW_EXTRA=N (probes): the DOUTU word's temporaries
        * count, or the pctl window, gets N registers more than the program needs, to show which
        * of the two the hardware allocates by */
@@ -692,20 +626,15 @@ sgxws_544_build(struct sgxws_ctx *c)
          pds[SGX544_OBJ_PCTL_WORD] |= SGX544_PCTL_SECONDARY_FLAG;
       pds[SGX544_OBJ_PRIMARY_WORD] = r->n_samples ? sgx544_pds_sized_word(pri_va, pri_data_words)
                                                       : sgx544_pds_primary_word(pri_va);
-      memset(block, 0, sizeof(block));
-      if (ta_clip)
-         sgx544_ta_block_clip(pds, r->viewport, r->cull, f->width, f->height, block);
-      else
-         sgx544_ta_block(pds, r->viewport, r->cull, block);
+      sgx544_ta_block(pds, r->viewport, r->cull, block);
       block[SGX544_TA_BLOCK_ISPA_WORD] = r->ispa;
       if (r->n_iters || r->n_samples) {
          /* the vertex program's sets go through as they are, sized by
           * the set sizes word */
-         block[SGX544_TA_BLOCK_OUTSEL_WORD + block_shift] =
+         block[SGX544_TA_BLOCK_OUTSEL_WORD] =
             FIELD_PREP(SGX544_TA_BLOCK_OUTSEL_DWORDS_MASK, r->vs_out) |
             SGX544_TA_BLOCK_OUTSEL_RAW_SETS;
-         if (!sgx544_ta_sets(r->set_comps, r->n_sets,
-                             &block[SGX544_TA_BLOCK_TSP_WORD + block_shift])) {
+         if (!sgx544_ta_sets(r->set_comps, r->n_sets, &block[SGX544_TA_BLOCK_TSP_WORD])) {
             mesa_loge("sgx: SGX544: a vertex program set size with no TA code: not drawn");
             return -EINVAL;
          }
@@ -714,8 +643,7 @@ sgxws_544_build(struct sgxws_ctx *c)
             for (unsigned k = 0; k < r->n_sets; k++)
                fprintf(stderr, " %u", r->set_comps[k]);
             fprintf(stderr, " ), TA set sizes 0x%08x, outsel 0x%08x; primary",
-                    block[SGX544_TA_BLOCK_TSP_WORD + block_shift],
-                    block[SGX544_TA_BLOCK_OUTSEL_WORD + block_shift]);
+                    block[SGX544_TA_BLOCK_TSP_WORD], block[SGX544_TA_BLOCK_OUTSEL_WORD]);
             for (unsigned k = 0; k < pri_words; k++)
                fprintf(stderr, " %08x", pri[k]);
             fprintf(stderr, "\n");
@@ -723,9 +651,7 @@ sgxws_544_build(struct sgxws_ctx *c)
       }
       /* a draw whose state but its programs is the last draw's sends the
        * PDS group alone (round 34); the first draw the whole block */
-      if (i && sgx544_ta_block_same_state_n(block, last_block,
-                                            ta_clip ? SGX544_TA_BLOCK_CLIP_WORDS
-                                                    : SGX544_TA_BLOCK_WORDS)) {
+      if (i && sgx544_ta_block_same_state(block, last_block)) {
          uint32_t short_block[SGX544_TA_SHORT_BLOCK_WORDS];
 
          sgx544_ta_short_block(block, short_block);
@@ -733,7 +659,7 @@ sgxws_544_build(struct sgxws_ctx *c)
          n = sgx544_ta_state_task(short_block, d->block_words, task);
          d->use_state = cached_code(c, true, short_block, d->block_words, task, n);
       } else {
-         d->block_words = ta_clip ? SGX544_TA_BLOCK_CLIP_WORDS : SGX544_TA_BLOCK_WORDS;
+         d->block_words = SGX544_TA_BLOCK_WORDS;
          n = sgx544_ta_state_task(block, d->block_words, task);
          d->use_state = cached_code(c, true, block, d->block_words, task, n);
       }

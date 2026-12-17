@@ -21,6 +21,7 @@
 #include "pvrsgx_dump.h"
 #include "pvrsgx_edm_task.h"
 #include "pvrsgx_fw.h"
+#include "pvrsgx_gputime.h"
 #include "pvrsgx_mmu.h"
 #include "pvrsgx_kobj.h"
 #include "pvrsgx_render.h"
@@ -379,12 +380,17 @@ static const struct drm_debugfs_info pvrsgx_debugfs_list[] = {
 	{ "render", render_show, 0 },
 	{ "inval_probe", inval_probe_show, 0 },
 	{ "fwmap", fwmap_show, 0 },
+	{ "pvrsgx_job_times", pvrsgx_gputime_job_times_show, 0 },
+	{ "pvrsgx_timer_cal", pvrsgx_gputime_timer_cal_show, 0 },
+	{ "pvrsgx_perf_counters", pvrsgx_gputime_perf_show, 0 },
 };
 
 /* A core in bring-up has no microkernel, so no control blocks or renders. */
 static const struct drm_debugfs_info pvrsgx_debugfs_hw_only[] = {
 	{ "status", status_show, 0 },
 	{ "banks", banks_show, 0 },
+	{ "pvrsgx_timer_cal", pvrsgx_gputime_timer_cal_show, 0 },
+	{ "pvrsgx_perf_counters", pvrsgx_gputime_perf_show, 0 },
 };
 
 void pvrsgx_debugfs_init(struct drm_minor *minor)

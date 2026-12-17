@@ -42,6 +42,7 @@
 #include "pvrsgx_drv.h"
 #include "pvrsgx_dump.h"
 #include "pvrsgx_fw.h"
+#include "pvrsgx_gputime.h"
 #include "pvrsgx_job.h"
 #include "pvrsgx_prime.h"
 #include "pvrsgx_kobj.h"
@@ -591,6 +592,9 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 		pvrsgx_probe_list3d(sdev, READ_ONCE(probe_list_3d_live), 0, true);
 		WRITE_ONCE(probe_list_3d_live, 0);
 	}
+	/* The timing sample first, so the cache write-back below is not in it. */
+	if (locked && !list_empty(&finished))
+		pvrsgx_gputime_jobs_done(sdev, &finished);
 	/* Before the fences signal: what the jobs stored reaches memory first. */
 	if (locked && !list_empty(&finished) && READ_ONCE(slc_flush_done) && READ_ONCE(sdev->powered))
 		pvrsgx_slc_flush(sdev);
@@ -841,6 +845,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	}
 
 	job->start_ns = ktime_get_ns();
+	pvrsgx_gputime_job_start(sdev, job);
 	/* After the send, so every no-op ahead of it counts; one just after only delays it. */
 	job->noops_before = READ_ONCE(sdev->noops_sent);
 	trace_pvrsgx_kick(job->type, job->ccb_seq, fence->seqno);
@@ -1138,12 +1143,18 @@ int pvrsgx_job_init(struct pvrsgx_device *sdev)
 			 cpu_latency_us < 0 ? sdev->core->cpu_latency_us : cpu_latency_us);
 	INIT_DELAYED_WORK(&sdev->poll_work, poll_work_fn);
 	INIT_WORK(&sdev->reap_work, reap_work_fn);
+	err = pvrsgx_gputime_init(sdev);
+	if (err)
+		return err;
 	sdev->wq = alloc_workqueue("powervr_sgx", WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI, 0);
-	if (!sdev->wq)
+	if (!sdev->wq) {
+		pvrsgx_gputime_fini(sdev);
 		return -ENOMEM;
+	}
 	sdev->free_wq = alloc_workqueue("powervr_sgx_free", WQ_UNBOUND, 0);
 	if (!sdev->free_wq) {
 		destroy_workqueue(sdev->wq);
+		pvrsgx_gputime_fini(sdev);
 		return -ENOMEM;
 	}
 	lockdep_prime(sdev);
@@ -1154,6 +1165,7 @@ int pvrsgx_job_init(struct pvrsgx_device *sdev)
 		pvrsgx_coredump_fini(sdev);
 		destroy_workqueue(sdev->free_wq);
 		destroy_workqueue(sdev->wq);
+		pvrsgx_gputime_fini(sdev);
 	}
 	return err;
 }
@@ -1255,6 +1267,7 @@ void pvrsgx_job_fini(struct pvrsgx_device *sdev)
 	destroy_workqueue(sdev->free_wq);
 	sdev->free_wq = NULL;
 	destroy_workqueue(sdev->wq);
+	pvrsgx_gputime_fini(sdev);
 	pvrsgx_coredump_fini(sdev);
 	dma_fence_put(sdev->last_fence);
 	sdev->last_fence = NULL;

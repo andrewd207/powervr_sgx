@@ -1368,6 +1368,105 @@ test_sampled(void)
    check("three samples", sgx544_primary_sampled(task, two, 3, w, &data), 0);
 }
 
+/* ---- the pixel control words known to hang the 3D ----
+ *
+ * Observed on hardware, not understood: the combinations of the window field
+ * and the bits below it that hung the pixel task (a 3D job time-out, no BIF
+ * fault), against the same programs' words that ran. The bits' meaning is
+ * unknown, so these are rules from runs (sgx544-a31.md "A window of 28 needs
+ * b24", "b25 past 28" and "The pixel window to 96"; sgx2-spilling.md, the
+ * eleventh round; frag74-hang.md on a31-frag74):
+ *  - a window of 28 with one DOUTI and a secondary (b17) needs b24:
+ *    0x3803e000 hung (fragment.74, and the spilling M and N), 0x3903e000 ran.
+ *    0x3801e000 (no secondary, a probe with no sample) ran, so the secondary
+ *    is part of the rule; whether it is the cause is not separated;
+ *  - past 28, two or more DOUTIs with b25 hung at 40, 52 and 56 (0x52836000,
+ *    0x6a40e000, 0x7240e000) and ran without it. 32 and 36 ran with it
+ *    (0x42816000, 0x4a816000) for reasons unknown; the rule flags b25 at every
+ *    window past 28, as the driver no longer sets it there;
+ *  - past 28 with none of b22-24 hung at 40, 56 and 72 (0x5001e000,
+ *    0x7001e000, 0x9001e000, one DOUTI).
+ */
+#define T_PCTL_B24_SHIFT                  24
+#define T_PCTL_B24_FLAG                   BITFIELD_BIT(T_PCTL_B24_SHIFT)
+/* the window at which one DOUTI with a secondary needs b24 */
+#define T_PCTL_NEEDS_B24_WINDOW_REGS      28u
+/* the largest window b25 ran at in every run with two DOUTIs */
+#define T_PCTL_B25_WINDOW_REGS_MAX        28u
+/* the largest window a word with none of b22-24 ran at (b13-16 alone ran to 28) */
+#define T_PCTL_NO_B22_24_WINDOW_REGS_MAX  28u
+/* the sweep over what sgx544_pctl_iterated() may be asked for */
+#define T_PCTL_SWEEP_TEMPS_MAX            96u
+#define T_PCTL_SWEEP_PA_REGS_MAX          32u
+#define T_PCTL_SWEEP_ITERS_MAX            4u
+
+/* why word w would hang a task with n_iters DOUTIs, or NULL if no run says so */
+static const char *
+pctl_known_hang(uint32_t w, unsigned n_iters)
+{
+   unsigned regs = FIELD_GET(SGX544_PCTL_WINDOW_MASK, w) * SGX544_PCTL_WINDOW_REGS_PER_UNIT;
+
+   if (regs == T_PCTL_NEEDS_B24_WINDOW_REGS && n_iters == 1 &&
+       (w & SGX544_PCTL_SECONDARY_FLAG) && !(w & T_PCTL_B24_FLAG))
+      return "a window of 28 with one DOUTI and a secondary, no b24";
+   if (regs > T_PCTL_B25_WINDOW_REGS_MAX && n_iters > 1 && (w & SGX544_PCTL_B25_FLAG))
+      return "b25 past a window of 28 with two or more DOUTIs";
+   if (regs > T_PCTL_NO_B22_24_WINDOW_REGS_MAX && !FIELD_GET(SGX544_PCTL_B22_24_MASK, w))
+      return "none of b22-24 past a window of 28";
+   return NULL;
+}
+
+/* The hang rules against the hardware's words, then every word the winsys
+ * builds, with a secondary and without, against the rules. */
+static void
+test_pctl_hangs(void)
+{
+   static const struct {
+      uint32_t word;
+      unsigned n_iters;
+      bool hangs;
+   } runs[] = {
+      {0x3803e000, 1, true},  {0x3903e000, 1, false}, {0x3801e000, 1, false},
+      {0x52836000, 2, true},  {0x6a40e000, 2, true},  {0x7240e000, 2, true},
+      {0x6840e000, 2, false}, {0x7040e000, 2, false},
+      {0x5001e000, 1, true},  {0x7001e000, 1, true},  {0x9001e000, 1, true},
+      {0x7042e000, 1, false}, {0x9042e000, 1, false}, {0x9040e000, 1, false},
+      {0x0801e000, 1, false}, {0x1341e000, 2, false}, {0x3b41e000, 2, false},
+      {0x1003e000, 1, false}, {0x1801e000, 1, false},
+      /* ran on hardware, but b25 past 28: flagged by the rule */
+      {0x42816000, 2, true},  {0x4a816000, 2, true},
+   };
+   char what[96];
+   unsigned bad = 0, words = 0;
+
+   for (unsigned i = 0; i < ARRAY_LEN(runs); i++) {
+      snprintf(what, sizeof(what), "pctl hang rule, 0x%08x with %u DOUTI%s", runs[i].word,
+               runs[i].n_iters, runs[i].n_iters > 1 ? "s" : "");
+      check(what, pctl_known_hang(runs[i].word, runs[i].n_iters) != NULL, runs[i].hangs);
+   }
+   for (unsigned temps = 0; temps <= T_PCTL_SWEEP_TEMPS_MAX; temps++) {
+      for (unsigned pa = 0; pa <= T_PCTL_SWEEP_PA_REGS_MAX; pa++) {
+         for (unsigned it = 1; it <= T_PCTL_SWEEP_ITERS_MAX; it++) {
+            uint32_t w;
+
+            if (!sgx544_pctl_iterated(temps, pa, it, &w))
+               continue;
+            words++;
+            for (unsigned sec = 0; sec < 2; sec++) {
+               uint32_t ws = sec ? w | SGX544_PCTL_SECONDARY_FLAG : w;
+               const char *why = pctl_known_hang(ws, it);
+
+               if (why && bad++ < 4)
+                  printf("FAIL pctl %u temps, %u pa, %u DOUTIs: 0x%08x would hang (%s)\n",
+                         temps, pa, it, ws, why);
+            }
+         }
+      }
+   }
+   snprintf(what, sizeof(what), "pctl: none of the winsys's %u words is a known hang", words);
+   check(what, bad, 0);
+}
+
 int
 main(void)
 {
@@ -1380,6 +1479,7 @@ main(void)
    test_pixel_secondary();
    test_ta();
    test_sizes();
+   test_pctl_hangs();
    if (failures)
       printf("%d failed\n", failures);
    else

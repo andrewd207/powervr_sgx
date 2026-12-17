@@ -2698,4 +2698,81 @@ TEST_F(sgx2_compile_test, native_int_loop_break_tests_the_mask)
       "or o0, r0, #0 [skipinv]\n"
    );
 }
+/* a conditional vector assignment in a loop: b32csel with res.yzwx as an
+ * arm reads the register it writes, so the lanes must go to a temporary
+ * before the register is overwritten */
+TEST_F(sgx2_compile_test, native_int_loop_conditional_rotate_in_place)
+{
+   int_begin();
+   nir_def *x = int_x(), *y = int_y();
+   nir_variable *res = nir_local_variable_create(b.impl, glsl_ivec4_type(), "res");
+   nir_variable *i = nir_local_variable_create(b.impl, glsl_int_type(), "i");
 
+   nir_store_var(&b, res, nir_vec4(&b, x, y, x, y), 0xf);
+   nir_store_var(&b, i, nir_imm_int(&b, 0), 1);
+   nir_push_loop(&b);
+   nir_def *iv = nir_load_var(&b, i);
+
+   nir_push_if(&b, nir_ige(&b, iv, nir_imm_int(&b, 2)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_def *r = nir_load_var(&b, res);
+   nir_push_if(&b, nir_ilt(&b, x, y));
+   nir_store_var(&b, res, nir_swizzle(&b, r, (unsigned[]){1, 2, 3, 0}, 4), 0xf);
+   nir_pop_if(&b, NULL);
+   nir_store_var(&b, i, nir_iadd_imm(&b, iv, 1), 1);
+   nir_pop_loop(&b, NULL);
+   int_store(nir_channel(&b, nir_load_var(&b, res), 0));
+   expect_text(
+      "or r0, pa0, #0 [skipinv]\n"
+      "or r1, pa4, #0 [skipinv]\n"
+      "or r2, pa0, #0 [skipinv]\n"
+      "or r3, pa4, #0 [skipinv]\n"
+      "limm r4, #0 [skipinv]\n"
+      "limm r6, #2 [skipinv]\n"
+      "limm r8, #1 [skipinv]\n"
+      "xor r10, r4, r6 [skipinv]\n"
+      "ima32 r12, r4, r8, -r6 [skipinv]\n"
+      "and.inv r6, r12, r10 [skipinv]\n"
+      "and r8, r10, r4 [skipinv]\n"
+      "or r10, r6, r8 [skipinv]\n"
+      "limm r6, #31 [skipinv]\n"
+      "asr r8, r10, r6 [skipinv]\n"
+      "xor.inv r6, r8, #0 [skipinv]\n"
+      "limm r8, #1065353216 [skipinv]\n"
+      "and r10, r6, r8 [skipinv]\n"
+      "limm r6, #0 [skipinv]\n"
+      "test.fsub.ne p0, r10, r6 [skipinv h12_15=8]\n"
+      "(p0) br #29\n"
+      "limm r6, #1 [skipinv]\n"
+      "xor r8, pa0, pa4 [skipinv]\n"
+      "ima32 r10, pa0, r6, -pa4 [skipinv]\n"
+      "and.inv r6, r10, r8 [skipinv]\n"
+      "and r10, r8, pa0 [skipinv]\n"
+      "or r8, r6, r10 [skipinv]\n"
+      "limm r6, #31 [skipinv]\n"
+      "asr r10, r8, r6 [skipinv]\n"
+      "and r6, r1, r10 [skipinv]\n"
+      "and.inv r8, r0, r10 [skipinv]\n"
+      "or r12, r6, r8 [skipinv]\n"
+      "and r6, r2, r10 [skipinv]\n"
+      "and.inv r8, r1, r10 [skipinv]\n"
+      "or r13, r6, r8 [skipinv]\n"
+      "and r6, r3, r10 [skipinv]\n"
+      "and.inv r8, r2, r10 [skipinv]\n"
+      "or r14, r6, r8 [skipinv]\n"
+      "and r6, r0, r10 [skipinv]\n"
+      "and.inv r8, r3, r10 [skipinv]\n"
+      "or r15, r6, r8 [skipinv]\n"
+      "or r0, r12, #0 [skipinv]\n"
+      "or r1, r13, #0 [skipinv]\n"
+      "or r2, r14, #0 [skipinv]\n"
+      "or r3, r15, #0 [skipinv]\n"
+      "limm r6, #1 [skipinv]\n"
+      "limm r8, #1 [skipinv]\n"
+      "ima32 r4, r4, r6, r8 [skipinv]\n"
+      "br #-42\n"
+      "or r2, r0, #0 [skipinv]\n"
+      "or o0, r2, #0 [skipinv]\n"
+   );
+}

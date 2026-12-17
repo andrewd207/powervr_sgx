@@ -1095,6 +1095,9 @@ test_ta(void)
    check("no draw: closing kick", f.kicks[1], T_TA_STREAM);
    f.ta_pass = false;
    f.n_draws = 1;
+   /* NOTE: assumes a frame of at most SGX544_TA_DRAWS_MAX (128) draws. The
+    * a31-draws branch (not merged) records any number of draws in one render;
+    * when it lands this check goes with the limit. */
    f.n_draws = SGX544_TA_DRAWS_MAX + 1;
    check("TA stage: past the draws refused", sgx544_frame_ta(&f) < 0, 1);
 }

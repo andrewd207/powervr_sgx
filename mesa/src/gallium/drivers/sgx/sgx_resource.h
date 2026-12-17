@@ -63,6 +63,9 @@ struct sgx_resource {
    size_t level_offset[16]; /* each level in the linear CPU copy */
    bool texture;      /* data is the CPU copy of bo (texture heap, laid out by
                          sgx_texture.c) */
+   /* SGX_DEBUG=fprint: the hash of the final device bytes the sampler reads
+    * from bo / cube0, or a marker when the GPU or another device writes them */
+   uint64_t content_fprint, cube0_fprint;
    uint32_t rendered; /* a texture's levels rendered into since data was last
                          brought up to date */
    uint32_t pitch;    /* pixels per row of a render target (a multiple of 32) */

@@ -22,6 +22,12 @@
 #define SGX_FPRINT_HASH_BITS_PER_BYTE 8u
 #define SGX_FPRINT_HASH_BYTE_MASK    0xffu
 
+/* A texture whose bytes the GPU or another device writes (a render target,
+ * an imported dma-buf): the draw hash gets this marker in place of the
+ * texture's content hash. */
+#define SGX_FPRINT_TEX_GPU_WRITTEN   0xffffffffffffffffull
+#define SGX_FPRINT_TEX_IMPORTED      0xfffffffffffffffeull
+
 uint64_t sgx_fprint_init(void);
 uint64_t sgx_fprint_bytes(uint64_t hash, const void *data, size_t size);
 uint64_t sgx_fprint_u32(uint64_t hash, uint32_t value);

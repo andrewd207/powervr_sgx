@@ -414,6 +414,7 @@ struct s2_ctx {
    unsigned dep_pa_next; /* the first pa register past the dependent reads' coordinates, texels and lod values */
    unsigned dep_sa_base, n_dep_sa; /* the sa words a dependent read's state is (dep_state_sa) */
    uint32_t dep_sa[SGX_DEP_SA_MAX];
+   uint8_t dep_read_unit[S2_DEP_READS_MAX]; /* the sampler unit of each read */
    /* pair scheduling: one key per vreg pair, its first in vreg_key_base */
    unsigned *vreg_key_base;
    unsigned n_keys;
@@ -2759,6 +2760,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       s->dep_sa_base = c->opts->dep_state_sa_base;
       for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++)
          s->dep_sa[S2_DEP_TEX_STATE_REGS * s->n_dep + k] = words[k];
+      s->dep_read_unit[s->n_dep] = unit;
       s->n_dep_sa = S2_DEP_TEX_STATE_REGS * (s->n_dep + 1);
    } else if (c->opts->dep_state_in_pa) {
       state = s2_ref(S2_PA, c->opts->dep_state_pa);
@@ -5075,6 +5077,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    out->dep_sa_base = s->dep_sa_base;
    out->n_dep_sa = s->n_dep_sa;
    memcpy(out->dep_sa, s->dep_sa, sizeof(out->dep_sa));
+   memcpy(out->dep_read_unit, s->dep_read_unit, sizeof(s->dep_read_unit));
    out->n_iters = c->n_iters;
    for (unsigned k = 0; k < c->n_iters; k++) {
       const struct sgx_iter *it = &c->iters[k];

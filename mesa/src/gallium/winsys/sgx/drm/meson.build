@@ -77,9 +77,9 @@ if with_tests
     executable(
       'sgx_fprint_test',
       files('sgx_fprint_test.c', 'sgx_fprint.c', 'sgx_frame.c', 'sgx_frame530.c',
-            'sgx_frame544.c', 'sgx_frame544_rec.c'),
+            'sgx_frame544.c', 'sgx_frame544_rec.c', '../../../drivers/sgx/sgx_tex544.c'),
       include_directories : [sgx_ws_inc, inc_src, inc_include, inc_gallium,
-                             inc_gallium_aux],
+                             inc_gallium_aux, include_directories('../../../drivers/sgx')],
       dependencies : [idep_mesautil, dep_libdrm, dep_m, idep_sgx_pds, idep_sgx_csb,
                       idep_sgx_core, idep_sgx_compiler, idep_sgx2_isa],
     ),

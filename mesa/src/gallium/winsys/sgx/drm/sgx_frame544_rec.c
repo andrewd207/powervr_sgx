@@ -301,13 +301,17 @@ fprint_doutu_temps(unsigned temps)
                      (temps + SGX544_DOUTU_TEMPS_PER_UNIT - 1) / SGX544_DOUTU_TEMPS_PER_UNIT);
 }
 
-/* T0, T1 and T3; T2 (SGX544_TEX_T2_INDEX) is the base address, skipped. */
+/* T0, T1, the content hash (in place of T2, the base address) and T3. */
 static uint64_t
-fprint_tex_words(uint64_t h, const uint32_t t[SGX544_TEX_WORDS_PER_SAMPLE])
+fprint_tex_words(uint64_t h, const uint32_t t[SGX544_TEX_WORDS_PER_SAMPLE],
+                 uint64_t content)
 {
-   for (unsigned k = 0; k < SGX544_TEX_WORDS_PER_SAMPLE; k++)
-      if (k != SGX544_TEX_T2_INDEX)
+   for (unsigned k = 0; k < SGX544_TEX_WORDS_PER_SAMPLE; k++) {
+      if (k == SGX544_TEX_T2_INDEX)
+         h = sgx_fprint_u64(h, content);
+      else
          h = sgx_fprint_u32(h, t[k]);
+   }
    return h;
 }
 
@@ -382,7 +386,7 @@ fprint_frame_context(uint64_t h, const struct sgxws_ctx *c, const struct sgxws_5
    h = sgx_fprint_u32(h, s->depth_write);
    h = sgx_fprint_f32(h, s->depth_write ? s->depth : 0.0f);
    h = sgx_fprint_u32(h, load);
-   h = fprint_tex_words(h, t->tex544);
+   h = fprint_tex_words(h, t->tex544, t->tex_fprint);
    h = sgx_fprint_u32(h, ta_pass);
 
    if (!sgx544_tiling(rt->w, rt->h, &tl)) {
@@ -557,7 +561,7 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
       h = sgx_fprint_u32(h, sp->cube);
       h = sgx_fprint_u32(h, sp->regs);
       if (d->tex)
-         h = fprint_tex_words(h, d->tex[k]);
+         h = fprint_tex_words(h, d->tex[k], d->tex_fprint ? d->tex_fprint[k] : 0);
       else
          h = sgx_fprint_u32(h, 0);
    }
@@ -565,10 +569,17 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
    h = sgx_fprint_u32(h, n_sa);
    h = sgx_fprint_u32(h, fs->sa544_base);
    for (unsigned k = 0; k < n_sa; k++) {
+      unsigned group = k / SGX544_TEX_WORDS_PER_SAMPLE;
+
       sa_norm[k] = fs->sa544[k];
-      if (k % SGX544_TEX_WORDS_PER_SAMPLE == SGX544_TEX_T2_INDEX)
+      if (k % SGX544_TEX_WORDS_PER_SAMPLE == SGX544_TEX_T2_INDEX) {
          sa_norm[k] = 0; /* a dependent read's T2 base address */
-      h = sgx_fprint_u32(h, sa_norm[k]);
+         h = sgx_fprint_u64(h, d->sa_fprint && group < SGXWS_544_SA_READS_MAX
+                                   ? d->sa_fprint[group]
+                                   : 0);
+      } else {
+         h = sgx_fprint_u32(h, sa_norm[k]);
+      }
    }
    if (d->fs_consts)
       h = sgx_fprint_words(h, d->fs_consts, fs->sec_dwords);

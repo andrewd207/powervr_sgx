@@ -17,6 +17,7 @@
 
 #include "sgx_fprint.h"
 #include "sgx_frame.h"
+#include "sgx_tex544.h"
 
 static int failures;
 
@@ -236,6 +237,9 @@ struct draw_params {
    uint32_t depth_func;
    uint32_t clear_argb;
    bool clear;
+   bool sample;
+   uint32_t sample_tex[SGX544_TEX_WORDS_PER_SAMPLE];
+   uint64_t tex_fprint;
 };
 
 static void
@@ -286,6 +290,8 @@ run_draw(const struct draw_params *p, unsigned variant, bool nosubmit,
       {0.0f, 1.0f, 0.5f, 1.0f},
    };
    uint32_t zero[1] = {0};
+   uint32_t sample_tex[1][SGX544_TEX_WORDS_PER_SAMPLE];
+   uint64_t sample_fprint[1] = {0};
 
    memset(out, 0, sizeof(*out));
    memcpy(&v1x, &p->vertex_word, sizeof(v1x));
@@ -316,6 +322,13 @@ run_draw(const struct draw_params *p, unsigned variant, bool nosubmit,
    vs.code = sgxws_upload_usse2(c, true, p->vs_code, 1, 4, &vs.code_fprint);
    fs.vertex = false;
    fs.temps = 4;
+   if (p->sample) {
+      fs.n_sample544 = 1;
+      fs.sample544[0] = (struct sgxws_sample544){.set = 0, .unit = 0, .regs = 1};
+      memcpy(sample_tex[0], p->sample_tex, sizeof(sample_tex[0]));
+      sample_fprint[0] = p->tex_fprint;
+      vs.set_comps544[0] = 4;
+   }
    fs.code = sgxws_upload_usse2(c, false, p->fs_code, 2, 0, &fs.code_fprint);
    CHECK(vs.code && fs.code, "program upload");
 
@@ -341,7 +354,12 @@ run_draw(const struct draw_params *p, unsigned variant, bool nosubmit,
    d.vs = &vs;
    d.fs = &fs;
    d.state = &st;
-   d.tex = (const uint32_t(*)[4])&zero; /* unused: no PDS samples */
+   if (p->sample) {
+      d.tex = (const uint32_t(*)[4])sample_tex;
+      d.tex_fprint = sample_fprint;
+   } else {
+      d.tex = (const uint32_t(*)[4])&zero; /* unused: no PDS samples */
+   }
 
    CHECK(sgxws_begin(c, rt, &t) == 0, "begin");
    if (p->clear) {
@@ -457,6 +475,47 @@ test_texture_and_data_changes(void)
 }
 
 static void
+test_texture_content(void)
+{
+   enum { W = 8u, H = 8u };
+   struct sgx544_tex_fmt f;
+   uint8_t src_a[W * H * 4], src_b[W * H * 4];
+   uint8_t dst_a[W * H * 4], dst_b[W * H * 4];
+   struct draw_params p = {0}, q;
+   struct run_result a, b;
+   size_t bytes;
+
+   CHECK(sgx544_tex_format(PIPE_FORMAT_R8G8B8A8_UNORM, &f), "format");
+   for (unsigned i = 0; i < sizeof(src_a); i++)
+      src_a[i] = (uint8_t)(i * 3 + 1);
+   memcpy(src_b, src_a, sizeof(src_a));
+   src_b[0] ^= 0xffu; /* one texel byte differs */
+   bytes = sgx544_tex_level_bytes(&f, W, H);
+   CHECK(bytes <= sizeof(dst_a), "encoded size %zu", bytes);
+   memset(dst_a, 0, sizeof(dst_a));
+   memset(dst_b, 0, sizeof(dst_b));
+   sgx544_tex_encode_box(&f, W, H, dst_a, src_a, W * 4, 0, 0, W, H);
+   sgx544_tex_encode_box(&f, W, H, dst_b, src_b, W * 4, 0, 0, W, H);
+   CHECK(memcmp(dst_a, dst_b, bytes) != 0, "different texels encoded the same");
+
+   params_default(&p);
+   p.sample = true;
+   p.sample_tex[0] = 0x1000u;
+   p.sample_tex[1] = 0x2000u;
+   p.sample_tex[2] = 0x3000u;
+   p.sample_tex[3] = 0x4000u;
+   p.tex_fprint = sgx_fprint_bytes(sgx_fprint_init(), dst_a, bytes);
+   run_draw(&p, 0, false, &a);
+   run_draw(&p, 1, false, &b);
+   CHECK(a.hash == b.hash, "same texel bytes and words changed the hash with addresses");
+   q = p;
+   q.tex_fprint = sgx_fprint_bytes(sgx_fprint_init(), dst_b, bytes);
+   run_draw(&q, 0, false, &b);
+   CHECK(a.hash != b.hash, "different uploaded texel bytes did not change the hash");
+   printf("ok   texture content hash changes with uploaded texel bytes\n");
+}
+
+static void
 test_clear(void)
 {
    struct draw_params p = {0}, q;
@@ -498,6 +557,7 @@ main(void)
    test_shader_word_changes();
    test_state_changes();
    test_texture_and_data_changes();
+   test_texture_content();
    test_clear();
    test_nosubmit();
    if (failures)

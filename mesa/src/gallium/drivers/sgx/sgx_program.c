@@ -5404,6 +5404,7 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          so->prog.n_sa544 = MIN2(out->n_dep_sa, SGXWS_544_SA_MAX);
          so->prog.sa544_base = out->dep_sa_base;
          memcpy(so->prog.sa544, out->dep_sa, sizeof(so->prog.sa544));
+         memcpy(so->prog.sa544_unit, out->dep_read_unit, sizeof(so->prog.sa544_unit));
          /* SGX_FS_PA_EXTRA=N (a probe): the window is sized for N more pa registers */
          if (so->prog.pa544 && getenv("SGX_FS_PA_EXTRA"))
             so->prog.pa544 += (unsigned)atoi(getenv("SGX_FS_PA_EXTRA"));

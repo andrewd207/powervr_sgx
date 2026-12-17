@@ -97,6 +97,9 @@ struct sgxws_target {
     * render that doesn't clear its colour: its memory at va, nearest and clamped, 1:1. T2 (the
     * base) 0: none, and such a render starts from colour 0 */
    uint32_t tex544[4];
+   /* SGX_DEBUG=fprint: the target's content hash (or GPU/imported marker),
+    * folded into the job hash in place of T2 */
+   uint64_t tex_fprint;
 };
 
 /* A GPU reset since sgxws_reset_status last asked: this context's job
@@ -129,6 +132,8 @@ sgxws_zls_pixels(uint32_t w, uint32_t h, bool ht)
  * F32 components into the next comps pa registers */
 #define SGXWS_544_ITERS_MAX 8u
 #define SGXWS_544_SA_MAX    16u /* sa values a pixel secondary writes (SGX544_SECONDARY_SA_MAX) */
+#define SGXWS_544_SA_READ_WORDS 4u /* T0-T3 of a dependent read's texture state */
+#define SGXWS_544_SA_READS_MAX (SGXWS_544_SA_MAX / SGXWS_544_SA_READ_WORDS)
 /* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_DOUTIS_MAX) */
 #define SGXWS_544_PIXEL_ITERS_MAX 4u
 /* the textures a pixel task samples, one DOUTI and DOUTT each (SGX544_PDS_SAMPLES_MAX) */
@@ -202,6 +207,8 @@ struct sgxws_prog {
    /* SGX544 fragment: values the draw's secondary program writes to sa registers sa544_base..
     * (a dependent read's texture words), n_sa544 of them, 0: no secondary of its own */
    uint32_t sa544[SGXWS_544_SA_MAX];
+   /* SGX544: the sampler unit each 4-word sa544 group came from */
+   uint8_t sa544_unit[SGXWS_544_SA_READS_MAX];
    uint32_t n_sa544, sa544_base;
    /* SGX544 vertex: each set's components (o4 on, set by set), 0 past the last */
    uint8_t set_comps544[SGXWS_544_ITERS_MAX];
@@ -365,6 +372,10 @@ struct sgxws_draw {
    const uint32_t *vs_consts; /* vs->const_dwords dwords */
    const uint32_t (*tex)[4];  /* per sampler unit: the DOUTT words T0-T3; on an SGX544
                                  * per sample (fs->sample544[k]): the words of its texture */
+   /* SGX_DEBUG=fprint: content hashes of those textures (or markers), folded
+    * into the job hash in place of each T2 address; NULL: zeros */
+   const uint64_t *tex_fprint; /* fs->n_sample544 entries */
+   const uint64_t *sa_fprint;  /* fs->n_sa544 / SGXWS_544_SA_READ_WORDS entries */
    /* A program's constants that don't fit in SA (the compiler's ld.a.d from
     * a memory block): copied to frame memory, a new block each draw, whose
     * address + 512 * j goes in the program's SA register base[j] (an index

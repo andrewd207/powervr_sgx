@@ -58,6 +58,11 @@ size_t sgx_tex_offset(const struct pipe_resource *prsc, unsigned level,
                       unsigned layer);
 
 /* lay a level out in device memory from the resource's linear CPU copy */
+/* SGX_DEBUG=fprint: refresh the content hash of the sampled device copy
+ * (res->bo, or cube0 for its copy) after a CPU write, or mark it GPU-written
+ * / imported */
+void sgx_tex_update_fprint(struct sgx_resource *res);
+void sgx_tex_update_cube0_fprint(struct sgx_resource *res, size_t bytes);
 void sgx_tex_encode_level(struct sgx_resource *res, unsigned level);
 void sgx_tex_encode_box(struct sgx_resource *res, unsigned level,
                         unsigned layer, unsigned x0, unsigned y0, unsigned x1,

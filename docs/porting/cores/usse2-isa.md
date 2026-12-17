@@ -2592,7 +2592,7 @@ sopwm's source kind was run the same way and is **invalid**: `u * v`, both
 uniform, compiles its sopwm into the secondary program and leaves only an `or`
 move in main, so the run warns and pins nothing:
 
-    warn: /home/andrew/Programming/Projects/nextway-f9x/firmware/work/usse2/lab/lowp/outp/s_mul_uu.txt word is class 0x0a, the first variant 0x12
+    warn: lab/lowp/outp/s_mul_uu.txt word is class 0x0a, the first variant 0x12
 
 The pairs that did stay in main say the source kind moves only the operand
 slots: `a*b` and `a*u` share the high word `90807982` and differ in the low;
@@ -3635,7 +3635,7 @@ BGRA8888, so a printed RGBA pixel `p0 p1 p2 p3` is the register `p3<<24 | p0<<16
 p1<<8 | p2`. A 4x4 texture, nearest, with known bytes; both a constant coordinate
 (`SGX_DEP_COORD=0.375,0.625`, texel (1,2)) and one texel per pixel (`uv=0.1875,8.1875`
 under `op=dep`), read over rows 0-3 and columns 0-7, so both rows of each row pair and
-every texel. Runs, outputs and scripts: scratchpad `smp/` (matrix.sh, dn.sh, runs/).
+every texel. Runs, outputs and scripts: `lab/smp/` (matrix.sh, dn.sh, runs/).
 
 **One register, packed U8, in the stored order (confirmed).** The destination of a 2D
 dependent read holds the texel as four 8-bit lanes, exact on every pixel and on both

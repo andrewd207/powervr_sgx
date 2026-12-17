@@ -67,6 +67,21 @@ fn find_root() -> Option<PathBuf> {
     None
 }
 
+/// Find the powervr_sgx checkout by walking up from the crate for
+/// `tools/usse2/run.sh`.
+fn find_sgx_root() -> Option<PathBuf> {
+    let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for _ in 0..10 {
+        if dir.join("tools/usse2/run.sh").is_file() {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
 /// Whether the 1.9 toolchain is installed: the sysroot, qemu and the
 /// disassembler.
 fn toolchain_ready(root: &Path) -> Option<Dis> {
@@ -79,7 +94,11 @@ fn toolchain_ready(root: &Path) -> Option<Dis> {
         eprintln!("integration: skip, qemu-arm is not on PATH");
         return None;
     }
-    let base = root.join("src/powervr_sgx-stage5/tools/usse2/dis-qwen");
+    let Some(sgx) = find_sgx_root() else {
+        eprintln!("integration: skip, no powervr_sgx checkout found");
+        return None;
+    };
+    let base = sgx.join("tools/usse2/dis-qwen");
     let bin = base.join("usse2dis/target/debug/usse2dis");
     let defs = base.join("usse2.def");
     if !bin.is_file() || !defs.is_file() {

@@ -80,11 +80,11 @@ impl Compiler {
     }
 }
 
-/// The path of `run.sh`, the 1.9 compiler's runner, under the repo root.
+/// The path of `run.sh`, the 1.9 compiler's runner, under the checkout.
 ///
-/// The stock runner lives at `<root>/src/powervr_sgx-stage5/tools/usse2/`.
+/// The stock runner lives at `<checkout>/tools/usse2/run.sh`.
 pub fn run_script(root: &Path) -> PathBuf {
-    root.join("src/powervr_sgx-stage5/tools/usse2/run.sh")
+    crate::sgx_dir(root).join("tools/usse2/run.sh")
 }
 
 /// Where the compilers' work goes: one directory per run, under the

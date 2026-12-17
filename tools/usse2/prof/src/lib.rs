@@ -164,8 +164,8 @@ pub fn tool_dir() -> PathBuf {
 /// The repository's work directory: the one named, else found by walking up
 /// from the tool's own directory for a `firmware/` directory.
 ///
-/// The tool lives in `<root>/src/powervr_sgx-stage5/tools/usse2/prof/`, so the
-/// root is several levels up from the binary.
+/// The tool lives in `<checkout>/tools/usse2/prof/`, several levels below the
+/// work directory that holds `firmware/`.
 pub fn find_root(named: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = named {
         return Ok(path.to_path_buf());
@@ -182,9 +182,23 @@ pub fn find_root(named: Option<&Path>) -> Result<PathBuf, String> {
     Err("cannot find the repository root; name one with --root".to_string())
 }
 
-/// The powervr_sgx checkout, found under the repository root.
+/// The powervr_sgx checkout: `POWVR_SGX_DIR` when set, else found by walking
+/// up from the tool's own directory for `tools/usse2/run.sh`, else the
+/// default checkout under the work directory.
 pub fn sgx_dir(root: &Path) -> PathBuf {
-    root.join("src/powervr_sgx-stage5")
+    if let Some(dir) = env::var_os("POWVR_SGX_DIR") {
+        return PathBuf::from(dir);
+    }
+    let mut dir = tool_dir();
+    for _ in 0..10 {
+        if dir.join("tools/usse2/run.sh").is_file() {
+            return dir;
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    root.join("src/powervr_sgx")
 }
 
 /// The disassembler: the one named, else the debug build under dis-qwen.

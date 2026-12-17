@@ -3726,6 +3726,7 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 #define S2_SPILL_LOOP_DEPTH_MAX  6u       /* (the weight's power stops here) */
 #define S2_SPILL_SCORE_SCALE     16u      /* fixed point for the gap per weighted touch */
 #define S2_SPILL_DRC             0u       /* phase 2: every reload on DRC 0, waited on at once */
+#define S2_SPILL_RPT             1u       /* one dword a word: a repeat steps the base too */
 /* ld/st's mode and size fields (usse2-isa.md "Loads, stores and fences") */
 #define S2_LDST_AM_VAL_LOCAL     1u       /* l: per-instance scratch */
 #define S2_LDST_SIZE_VAL_DWORD   0u
@@ -3881,35 +3882,45 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
                refs[m]->comp %= S2_LANES;
             }
       }
+      /*
+       * One word a dword, each with [moe] (the address is base + 4 x offset; without it
+       * base + 4 x (offset + 1)), and no repeat: a repeat with moe steps every operand,
+       * the base register too (usse2-isa.md, "Loads and stores from a pixel task").
+       */
       if (load) {
-         struct s2_ins *ld = s2_new_ins(s, SGX2_ISA_OPC_LD);
-         ld->in.am = S2_LDST_AM_VAL_LOCAL;
-         ld->in.size = S2_LDST_SIZE_VAL_DWORD;
-         ld->in.rpt = dwords;
-         ld->in.moe = dwords > 1;
-         ld->in.drc = S2_SPILL_DRC;
-         ld->in.skipinv = skipinv;
-         ld->dst = s2_vref(nv, 0);
-         ld->src[0] = s2_ref(S2_SA, s->spill_sa);
-         ld->src[1] = s2_ref(S2_IMM, offset);
-         ld->src[2] = s2_ref(S2_IMM, 0); /* no range: the assembler's unused source */
-         list_addtail(&ld->link, &L->ins[g0]->link);
+         for (unsigned d = 0; d < dwords; d++) {
+            struct s2_ins *ld = s2_new_ins(s, SGX2_ISA_OPC_LD);
+            ld->in.am = S2_LDST_AM_VAL_LOCAL;
+            ld->in.size = S2_LDST_SIZE_VAL_DWORD;
+            ld->in.rpt = S2_SPILL_RPT;
+            ld->in.moe = true;
+            ld->in.drc = S2_SPILL_DRC;
+            ld->in.skipinv = skipinv;
+            ld->dst = s2_vref(nv, d);
+            ld->src[0] = s2_ref(S2_SA, s->spill_sa);
+            ld->src[1] = s2_ref(S2_IMM, offset + d);
+            ld->src[2] = s2_ref(S2_IMM, 0); /* no range: the assembler's unused source */
+            list_addtail(&ld->link, &L->ins[g0]->link);
+         }
          struct s2_ins *w = s2_new_ins(s, SGX2_ISA_OPC_WDF);
          w->in.drc = S2_SPILL_DRC;
          w->in.skipinv = skipinv;
          list_addtail(&w->link, &L->ins[g0]->link);
       }
       if (store) {
-         struct s2_ins *st = s2_new_ins(s, SGX2_ISA_OPC_ST);
-         st->in.am = S2_LDST_AM_VAL_LOCAL;
-         st->in.size = S2_LDST_SIZE_VAL_DWORD;
-         st->in.rpt = dwords;
-         st->in.moe = dwords > 1;
-         st->in.skipinv = skipinv;
-         st->src[0] = s2_ref(S2_SA, s->spill_sa);
-         st->src[1] = s2_ref(S2_IMM, offset);
-         st->src[2] = s2_vref(nv, 0);
-         list_add(&st->link, &L->ins[g1]->link);
+         /* list_add after g1 in reverse, so the words run in dword order */
+         for (unsigned d = dwords; d-- > 0;) {
+            struct s2_ins *st = s2_new_ins(s, SGX2_ISA_OPC_ST);
+            st->in.am = S2_LDST_AM_VAL_LOCAL;
+            st->in.size = S2_LDST_SIZE_VAL_DWORD;
+            st->in.rpt = S2_SPILL_RPT;
+            st->in.moe = true;
+            st->in.skipinv = skipinv;
+            st->src[0] = s2_ref(S2_SA, s->spill_sa);
+            st->src[1] = s2_ref(S2_IMM, offset + d);
+            st->src[2] = s2_vref(nv, d);
+            list_add(&st->link, &L->ins[g1]->link);
+         }
       }
    }
 }

@@ -303,7 +303,7 @@ class Sim:
         for l in range(2):
             x = self.pair_lane(sa, l)
             if base == "frcp":
-                self.pair_dst(dst, l, b(math.inf if x == 0 else 1.0 / x))
+                self.pair_dst(dst, l, b(math.inf if x == 0 else 1.0 / x), mask=True)
                 continue
             y = self.pair_lane(sb, l)
             if base == "fmul":
@@ -318,7 +318,7 @@ class Sim:
                 r = min(x, y)
             elif base == "ffrc":
                 r = x - math.floor(x) if math.isfinite(x) else x
-            self.pair_dst(dst, l, b(r))
+            self.pair_dst(dst, l, b(r), mask=True)
 
     def fma_op(self, a, fl, st):
         dst, sa, sb, sc = a[0], a[1], a[2], a[3]

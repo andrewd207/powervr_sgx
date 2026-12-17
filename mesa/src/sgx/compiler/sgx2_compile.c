@@ -1932,9 +1932,28 @@ s2_i2f(struct s2_ctx *s, struct s2_ref d, nir_alu_instr *alu, unsigned ch,
    s2_copy(s, d, hi);
 }
 
+/* whether an integer op's sources read a destination component other than
+ * their own: a vector op writing in place (res = b32csel(cond, res, res.yzwx))
+ * would otherwise read a lane an earlier component already overwrote */
+static bool
+s2_int_op_aliases(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
+{
+   unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+
+   for (unsigned i = 0; i < nsrc; i++)
+      for (unsigned ch = 0; ch < S2_VEC4; ch++) {
+         if (!(d->mask & BIT(ch)))
+            continue;
+         struct s2_ref r = s2_alu_src(s, alu, i, ch);
+         if (r.file == S2_V && r.n == d->vreg && r.comp != d->base + ch)
+            return true;
+      }
+   return false;
+}
+
 /* one component of an integer or boolean ALU op */
 static void
-s2_emit_int_op(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
+s2_emit_int_op_into(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
 {
    unsigned nsrc = nir_op_infos[alu->op].num_inputs;
 
@@ -2079,6 +2098,24 @@ s2_emit_int_op(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
          UNREACHABLE("not an integer op");
       }
    }
+}
+
+static void
+s2_emit_int_op(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
+{
+   if (!s2_int_op_aliases(s, alu, d)) {
+      s2_emit_int_op_into(s, alu, d);
+      return;
+   }
+   unsigned size = MAX2(s2_vreg(s, d->vreg)->size, d->base + S2_VEC4);
+   unsigned t = s2_new_vreg(s, size);
+   struct s2_dst td = {.vreg = t, .base = d->base, .mask = d->mask};
+
+   s2_emit_int_op_into(s, alu, &td);
+   for (unsigned ch = 0; ch < S2_VEC4; ch++)
+      if (d->mask & BIT(ch))
+         s2_copy(s, s2_vref(d->vreg, d->base + ch),
+                 s2_vref(t, d->base + ch));
 }
 
 static void

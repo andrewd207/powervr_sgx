@@ -4620,9 +4620,12 @@ sgx_lower(struct sgx_ctx *c)
    if (c->opts->native_integers && !sgx_debug(c, SGX_DBG_NO_QUAD_LOOPS)) {
       bool q = false;
       /* (vertex programs only: no fragment program has stored to memory
-       * yet without faulting; #279) */
+       * yet without faulting; #279.  A USSE2 vertex task is one invocation
+       * per vertex and has no group slots, so it keeps the plain break and
+       * never asks for a quad vote) */
       NIR_PASS(q, s, quad_loops, sgx_debug(c, SGX_DBG_LOOPS),
-               c->opts->group_k && s->info.stage == MESA_SHADER_VERTEX &&
+               c->opts->group_k && !c->opts->usse2 &&
+                  s->info.stage == MESA_SHADER_VERTEX &&
                   !sgx_debug(c, SGX_DBG_NO_ANY_LOOPS));
       if (q)
          optimize(s);

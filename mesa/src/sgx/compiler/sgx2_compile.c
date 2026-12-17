@@ -84,6 +84,19 @@
 #define S2_F32_ZERO_BITS 0x00000000u
 #define S2_F32_ONE_BITS  0x3f800000u
 
+/* more IEEE single precision bits, for the integer conversions and the
+ * testmask's 1.0 / 0.0 to 0 / ~0 */
+#define S2_F32_HALF_BITS     0x3f000000u /* 0.5 */
+#define S2_F32_2P16_BITS     0x47800000u /* 65536.0, 2^16 */
+#define S2_F32_NEG_2P16_BITS 0xc7800000u /* -65536.0 */
+#define S2_F32_2M16_BITS     0x37800000u /* 2^-16 */
+/* integer constants of the native-integer selection */
+#define S2_INT_ZERO       0u
+#define S2_INT_ONE        1u
+#define S2_INT_SHIFT_MAX  31u /* a shift count's mask, NIR's mod 32 */
+#define S2_INT_HALF_BITS  16u /* the bits in each half of an int32 */
+#define S2_INT_LOW16      0xffffu
+
 /*
  * test's and testmask's h12-15 and test's chan: their meaning is not known
  * on USSE2 (the page, "test and testmask"). The values are the compiler's
@@ -1565,6 +1578,550 @@ s2_fold_const_vec(struct s2_ctx *s, nir_alu_instr *alu)
    return true;
 }
 
+/* ------------------------------------------------------------------------
+ * 32-bit integers (native_integers): single registers, booleans 0 / ~0
+ *
+ * The single-register classes (limm, the bitwise classes, ima32, test and
+ * testmask) count registers one by one, as on the SGX545 (the page,
+ * "Register numbering by class": confirmed on the hardware for ima32, or
+ * and limm; the integer and bitwise fields are usse1-fit, and the SGX545's
+ * hardware runs of the same forms are docs/ISA.md's hwt_p7 and hwt_int).
+ * testmask's true value on USSE2 is 1.0, not ~0 (hardware, the page), so a
+ * comparison's 0 / ~0 comes from 0.5 - mask and an arithmetic shift right
+ * of 31.
+ */
+
+/* a constant in a register (limm) */
+static struct s2_ref
+s2_limm_reg(struct s2_ctx *s, uint32_t bits)
+{
+   unsigned t = s2_new_vreg(s, 1);
+   struct s2_ref r = s2_vref(t, 0);
+
+   s2_limm(s, r, bits);
+   return r;
+}
+
+/* an integer operand in a register: a constant becomes a limm */
+static struct s2_ref
+s2_int_src(struct s2_ctx *s, struct s2_ref r)
+{
+   if (r.file == S2_K) {
+      r.n = s2_k_bits(&r);
+      r.neg = r.abs = false;
+      return s2_limm_reg(s, r.n);
+   }
+   r.neg = r.abs = false;
+   return r;
+}
+
+/* ima32 d, a, b, [-e]: d = a * b + e (the low word: the SGX545's add,
+ * subtract and multiply, docs/ISA.md hwt_int) */
+static void
+s2_ima32(struct s2_ctx *s, struct s2_ref d, struct s2_ref a, struct s2_ref b,
+         struct s2_ref e, bool neg_e)
+{
+   a = s2_int_src(s, a);
+   b = s2_int_src(s, b);
+   e = s2_int_src(s, e);
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_IMA32);
+
+   i->in.skipinv = true;
+   i->dst = d;
+   i->src[0] = a;
+   i->src[1] = b;
+   i->src[2] = e;
+   i->in.src[2].neg = neg_e;
+}
+
+/* and / or / xor / shl / shr / asr with a register second operand; inv_b
+ * inverts it (h11: docs/ISA.md hwt_int) */
+static void
+s2_bitwise(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref d,
+           struct s2_ref a, struct s2_ref b, bool inv_b)
+{
+   a = s2_int_src(s, a);
+   b = s2_int_src(s, b);
+   struct s2_ins *i = s2_add(s, opc);
+
+   i->in.skipinv = true;
+   i->in.inv = inv_b;
+   i->dst = d;
+   i->src[1] = a;
+   i->src[2] = b;
+}
+
+/* d = a OP k for a constant k in a register */
+static void
+s2_bitop_into(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref d,
+              struct s2_ref a, uint32_t k)
+{
+   s2_bitwise(s, opc, d, a, s2_limm_reg(s, k), false);
+}
+
+/* not: xor.inv d, a, #0 (the corpus's not; hardware on the SGX545) */
+static void
+s2_invert(struct s2_ctx *s, struct s2_ref d, struct s2_ref a)
+{
+   a = s2_int_src(s, a);
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_XOR);
+
+   i->in.skipinv = true;
+   i->in.inv = true;
+   i->dst = d;
+   i->src[1] = a;
+   i->src[2] = s2_ref(S2_IMM, 0);
+}
+
+/* NIR's shift count is mod 32; the hardware's register count is not
+ * (a shift by 33 gives 0: docs/ISA.md hwt_p7), so mask it */
+static void
+s2_shift(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref d,
+         struct s2_ref a, struct s2_ref b)
+{
+   a = s2_int_src(s, a);
+   if (b.file == S2_K) {
+      uint32_t n = b.n & S2_INT_SHIFT_MAX;
+
+      if (!n) {
+         s2_copy(s, d, a);
+         return;
+      }
+      s2_bitop_into(s, opc, d, a, n);
+      return;
+   }
+   struct s2_ref c = s2_vref(s2_new_vreg(s, 1), 0);
+
+   s2_bitwise(s, SGX2_ISA_OPC_AND, c, b, s2_limm_reg(s, S2_INT_SHIFT_MAX), false);
+   s2_bitwise(s, opc, d, a, c, false);
+}
+
+/* a single-lane float op on registers, into d: d = a OP b (FSUB is a - b) */
+static void
+s2_fop_into(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref d,
+            struct s2_ref a, struct s2_ref b)
+{
+   struct s2_ref pa = s2_lane0_r(s, a), pb = s2_lane0_r(s, b);
+   struct s2_dst dd = {.vreg = d.n, .base = 0, .mask = BIT(0)};
+   struct s2_ref ar[S2_LANES] = {pa}, br[S2_LANES] = {pb};
+
+   s2_falu_pair(s, opc, &dd, 0, BIT(0), ar, br, false);
+}
+
+static struct s2_ref
+s2_fop_ref(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref a,
+           struct s2_ref b)
+{
+   unsigned t = s2_new_vreg(s, 1);
+
+   s2_fop_into(s, opc, s2_vref(t, 0), a, b);
+   return s2_vref(t, 0);
+}
+
+/* d = a * b + c, one lane (fma, class 0x00: hardware on USSE2). Its uses
+ * here have an exact product, so whether it fuses does not matter. */
+static void
+s2_fma_into(struct s2_ctx *s, struct s2_ref d, struct s2_ref a, struct s2_ref b,
+            struct s2_ref c)
+{
+   struct s2_ref pa = s2_lane0_r(s, a), pb = s2_lane0_r(s, b),
+                 pc = s2_lane0_r(s, c);
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_FMA);
+
+   i->in.wmask = BIT(0);
+   i->dst = d;
+   i->src[0] = pa;
+   i->in.src[0].lane = SGX2_ISA_LANE_XY;
+   i->src[1] = pb;
+   i->in.src[1].lane = SGX2_ISA_LANE_XY;
+   i->src[2] = pc;
+   i->in.src[2].lane = SGX2_ISA_LANE_XY;
+}
+
+static struct s2_ref
+s2_fma_ref(struct s2_ctx *s, struct s2_ref a, struct s2_ref b, struct s2_ref c)
+{
+   unsigned t = s2_new_vreg(s, 1);
+
+   s2_fma_into(s, s2_vref(t, 0), a, b, c);
+   return s2_vref(t, 0);
+}
+
+/* floor of a float, one lane: x - fract(x) (the backend's ffloor) */
+static struct s2_ref
+s2_floor_ref(struct s2_ctx *s, struct s2_ref x)
+{
+   struct s2_ref px = s2_lane0_r(s, x);
+   unsigned ft = s2_new_vreg(s, 1);
+   unsigned t = s2_new_vreg(s, 1);
+   struct s2_dst d = {.vreg = t, .base = 0, .mask = BIT(0)};
+   struct s2_ref ar[S2_LANES] = {px}, br[S2_LANES] = {s2_vref(ft, 0)};
+
+   s2_ffrc_word(s, s2_vref(ft, 0), px);
+   s2_falu_pair(s, SGX2_ISA_OPC_FSUB, &d, 0, BIT(0), ar, br, false);
+   return s2_vref(t, 0);
+}
+
+/* 0 / ~0 from a float boolean 1.0 / 0.0: 0.5 - x is negative for 1.0,
+ * and asr 31 spreads its sign */
+static void
+s2_mask_from_fbool(struct s2_ctx *s, struct s2_ref d, struct s2_ref x)
+{
+   struct s2_ref half = s2_limm_reg(s, S2_F32_HALF_BITS);
+   struct s2_ref f = s2_fop_ref(s, SGX2_ISA_OPC_FSUB, half, x);
+
+   s2_bitop_into(s, SGX2_ISA_OPC_ASR, d, f, S2_INT_SHIFT_MAX);
+}
+
+/* testmask.<alu>.<cond>.dword (the page, "test and testmask") */
+static void
+s2_testmask(struct s2_ctx *s, uint8_t alu, enum sgx2_isa_test_cond cond,
+            struct s2_ref d, struct s2_ref a, struct s2_ref b)
+{
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_TESTMASK);
+
+   i->in.alu = alu;
+   i->in.tcond = cond;
+   i->in.ttype = SGX2_ISA_TESTMASK_TYPE_DWORD;
+   i->in.skipinv = i->in.nosched = true;
+   i->in.h12_15 = S2_TESTMASK_H12_15_VAL_CORPUS;
+   i->dst = d;
+   i->src[1] = a;
+   i->src[2] = b;
+}
+
+/* a float comparison as 0 / ~0: testmask gives 1.0 / 0.0 on USSE2
+ * (hardware), then 0.5 - x and asr 31 */
+static void
+s2_fcmp_mask(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref d,
+             nir_alu_instr *alu, unsigned ch)
+{
+   struct s2_ref a = s2_lane0_r(s, s2_alu_src(s, alu, 0, ch));
+   struct s2_ref b = s2_lane0_r(s, s2_alu_src(s, alu, 1, ch));
+   unsigned t = s2_new_vreg(s, 1);
+
+   s2_testmask(s, SGX2_ISA_TEST_ALU_FSUB, cond, s2_vref(t, 0), a, b);
+   s2_mask_from_fbool(s, d, s2_vref(t, 0));
+}
+
+/* a == b (eq) or a != b (!eq) as 0 / ~0.  testmask writes nothing for an
+ * integer ALU on USSE2 (hardware), so the mask is x = a ^ b; (x | -x) has
+ * its sign set iff x != 0; asr 31 spreads it; xor.inv inverts it */
+static void
+s2_icmp_eq(struct s2_ctx *s, bool eq, struct s2_ref d, nir_alu_instr *alu,
+           unsigned ch)
+{
+   struct s2_ref a = s2_int_src(s, s2_alu_src(s, alu, 0, ch));
+   struct s2_ref b = s2_int_src(s, s2_alu_src(s, alu, 1, ch));
+   struct s2_ref x = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref neg = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref o = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref zero = s2_limm_reg(s, S2_INT_ZERO);
+   struct s2_ref one = s2_limm_reg(s, S2_INT_ONE);
+
+   s2_bitwise(s, SGX2_ISA_OPC_XOR, x, a, b, false);
+   s2_ima32(s, neg, zero, one, x, true); /* -x = 0 * 1 + (-x) */
+   s2_bitwise(s, SGX2_ISA_OPC_OR, o, x, neg, false);
+   s2_bitop_into(s, SGX2_ISA_OPC_ASR, d, o, S2_INT_SHIFT_MAX);
+   if (eq)
+      s2_invert(s, d, d);
+}
+
+/* a < b (signed or unsigned) as 0 / ~0: the SGX545 compiler's lt_parts,
+ * whose result's sign bit is a < b without overflow, then asr 31 */
+static void
+s2_lt_mask(struct s2_ctx *s, struct s2_ref d, struct s2_ref a, struct s2_ref b,
+           bool sgn)
+{
+   a = s2_int_src(s, a);
+   b = s2_int_src(s, b);
+   struct s2_ref ab = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref df = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref x = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref y = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref r = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref one = s2_limm_reg(s, S2_INT_ONE);
+
+   s2_bitwise(s, SGX2_ISA_OPC_XOR, ab, a, b, false);
+   s2_ima32(s, df, a, one, b, true); /* a - b */
+   s2_bitwise(s, SGX2_ISA_OPC_AND, x, df, ab, true); /* (a - b) & ~(a ^ b) */
+   s2_bitwise(s, SGX2_ISA_OPC_AND, y, ab, sgn ? a : b, false);
+   s2_bitwise(s, SGX2_ISA_OPC_OR, r, x, y, false);
+   s2_bitop_into(s, SGX2_ISA_OPC_ASR, d, r, S2_INT_SHIFT_MAX);
+}
+
+/* mask ? x : y, for a mask of 0 / ~0: (x & mask) | (y & ~mask) */
+static void
+s2_select_mask(struct s2_ctx *s, struct s2_ref d, struct s2_ref x,
+               struct s2_ref y, struct s2_ref mask)
+{
+   x = s2_int_src(s, x);
+   y = s2_int_src(s, y);
+   mask = s2_int_src(s, mask);
+   struct s2_ref t1 = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref t2 = s2_vref(s2_new_vreg(s, 1), 0);
+
+   s2_bitwise(s, SGX2_ISA_OPC_AND, t1, x, mask, false);
+   s2_bitwise(s, SGX2_ISA_OPC_AND, t2, y, mask, true);
+   s2_bitwise(s, SGX2_ISA_OPC_OR, d, t1, t2, false);
+}
+
+/* float -> int, truncating toward zero: floor(|x|) with x's sign, then
+ * the two 16-bit halves out of 2^23 + v (exact) as bits */
+static void
+s2_f2i(struct s2_ctx *s, struct s2_ref d, nir_alu_instr *alu, unsigned ch)
+{
+   struct s2_ref x = s2_alu_src(s, alu, 0, ch);
+   struct s2_ref ax = x;
+   struct s2_ref a = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref sm = s2_vref(s2_new_vreg(s, 1), 0);
+
+   ax.abs = true;
+   ax.neg = false;
+   s2_copy(s, a, ax);
+   struct s2_ref m = s2_floor_ref(s, a);
+   s2_bitop_into(s, SGX2_ISA_OPC_ASR, sm, x, S2_INT_SHIFT_MAX);
+   struct s2_ref c_2m16 = s2_limm_reg(s, S2_F32_2M16_BITS);
+   struct s2_ref hf = s2_fop_ref(s, SGX2_ISA_OPC_FMUL, m, c_2m16);
+   struct s2_ref hi = s2_floor_ref(s, hf);
+   struct s2_ref c_neg = s2_limm_reg(s, S2_F32_NEG_2P16_BITS);
+   struct s2_ref lo = s2_fma_ref(s, hi, c_neg, m);
+   struct s2_ref c2p23 = s2_limm_reg(s, S2_F32_2P23_BITS);
+   struct s2_ref hb_f = s2_fop_ref(s, SGX2_ISA_OPC_FADD, hi, c2p23);
+   struct s2_ref hb = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref lb_f = s2_fop_ref(s, SGX2_ISA_OPC_FADD, lo, c2p23);
+   struct s2_ref lb = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref u = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref t = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref one = s2_limm_reg(s, S2_INT_ONE);
+
+   s2_bitop_into(s, SGX2_ISA_OPC_SHL, hb, hb_f, S2_INT_HALF_BITS);
+   s2_bitop_into(s, SGX2_ISA_OPC_AND, lb, lb_f, S2_INT_LOW16);
+   s2_bitwise(s, SGX2_ISA_OPC_OR, u, hb, lb, false);
+   s2_bitwise(s, SGX2_ISA_OPC_XOR, t, u, sm, false);
+   s2_ima32(s, d, t, one, sm, true); /* (u ^ s) - s */
+}
+
+/* int -> float: the high 16 bits (signed or not) * 65536 + the low 16
+ * bits, each exact; the high half comes out of 2^23 + v. Each chain works
+ * in place, so a component needs two temporaries (plus the constants). */
+static void
+s2_i2f(struct s2_ctx *s, struct s2_ref d, nir_alu_instr *alu, unsigned ch,
+       bool sgn)
+{
+   struct s2_ref a = s2_int_src(s, s2_alu_src(s, alu, 0, ch));
+   struct s2_ref c2p23 = s2_limm_reg(s, S2_F32_2P23_BITS);
+   struct s2_ref hi = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref lo = s2_vref(s2_new_vreg(s, 1), 0);
+
+   s2_bitop_into(s, SGX2_ISA_OPC_SHR, hi, a, S2_INT_HALF_BITS);
+   s2_bitwise(s, SGX2_ISA_OPC_OR, hi, hi, c2p23, false);
+   s2_fop_into(s, SGX2_ISA_OPC_FSUB, hi, hi, c2p23);
+   /* the sign adjust before the low half, so its temporaries die first */
+   if (sgn) {
+      struct s2_ref sm = s2_vref(s2_new_vreg(s, 1), 0);
+      struct s2_ref one_f = s2_limm_reg(s, S2_F32_ONE_BITS);
+      struct s2_ref c_neg = s2_limm_reg(s, S2_F32_NEG_2P16_BITS);
+
+      s2_bitop_into(s, SGX2_ISA_OPC_ASR, sm, a, S2_INT_SHIFT_MAX);
+      s2_bitwise(s, SGX2_ISA_OPC_AND, sm, sm, one_f, false);
+      s2_fma_into(s, hi, sm, c_neg, hi);
+   }
+   s2_bitop_into(s, SGX2_ISA_OPC_AND, lo, a, S2_INT_LOW16);
+   s2_bitwise(s, SGX2_ISA_OPC_OR, lo, lo, c2p23, false);
+   s2_fop_into(s, SGX2_ISA_OPC_FSUB, lo, lo, c2p23);
+   struct s2_ref c_2p16 = s2_limm_reg(s, S2_F32_2P16_BITS);
+
+   s2_fma_into(s, hi, hi, c_2p16, lo);
+   s2_copy(s, d, hi);
+}
+
+/* whether an integer op's sources read a destination component other than
+ * their own: a vector op writing in place (res = b32csel(cond, res, res.yzwx))
+ * would otherwise read a lane an earlier component already overwrote */
+static bool
+s2_int_op_aliases(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
+{
+   unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+
+   for (unsigned i = 0; i < nsrc; i++)
+      for (unsigned ch = 0; ch < S2_VEC4; ch++) {
+         if (!(d->mask & BIT(ch)))
+            continue;
+         struct s2_ref r = s2_alu_src(s, alu, i, ch);
+         if (r.file == S2_V && r.n == d->vreg && r.comp != d->base + ch)
+            return true;
+      }
+   return false;
+}
+
+/* one component of an integer or boolean ALU op */
+static void
+s2_emit_int_op_into(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
+{
+   unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+
+   for (unsigned ch = 0; ch < S2_VEC4; ch++) {
+      if (!(d->mask & BIT(ch)))
+         continue;
+      struct s2_ref dst = s2_vref(d->vreg, d->base + ch);
+      struct s2_ref a = s2_alu_src(s, alu, 0, ch);
+      struct s2_ref b = s2_ref(S2_K, 0), c = s2_ref(S2_K, 0);
+
+      if (nsrc > 1)
+         b = s2_alu_src(s, alu, 1, ch);
+      if (nsrc > 2)
+         c = s2_alu_src(s, alu, 2, ch);
+      switch (alu->op) {
+      case nir_op_iadd:
+         s2_ima32(s, dst, a, s2_limm_reg(s, S2_INT_ONE), b, false);
+         break;
+      case nir_op_isub:
+         s2_ima32(s, dst, a, s2_limm_reg(s, S2_INT_ONE), b, true);
+         break;
+      case nir_op_imul: {
+         /* ima32's src1 is its low 16 bits, zero-extended (hardware), so
+          * split the multiplier: t = a * (b >> 16), t <<= 16, then
+          * d = a * (b & 0xffff) + t */
+         struct s2_ref x = s2_int_src(s, a), y = s2_int_src(s, b);
+         struct s2_ref lo = s2_vref(s2_new_vreg(s, 1), 0);
+         struct s2_ref hi = s2_vref(s2_new_vreg(s, 1), 0);
+         struct s2_ref t = s2_vref(s2_new_vreg(s, 1), 0);
+         struct s2_ref zero = s2_limm_reg(s, S2_INT_ZERO);
+
+         s2_bitop_into(s, SGX2_ISA_OPC_AND, lo, y, S2_INT_LOW16);
+         s2_bitop_into(s, SGX2_ISA_OPC_SHR, hi, y, S2_INT_HALF_BITS);
+         s2_ima32(s, t, x, hi, zero, false);
+         s2_bitop_into(s, SGX2_ISA_OPC_SHL, t, t, S2_INT_HALF_BITS);
+         s2_ima32(s, dst, x, lo, t, false);
+         break;
+      }
+      case nir_op_ineg: {
+         /* 0 * 1 + (-a): src1 is 1, not -1 (ima32's src1 is 16 bits) */
+         struct s2_ref zero = s2_limm_reg(s, S2_INT_ZERO);
+         struct s2_ref one = s2_limm_reg(s, S2_INT_ONE);
+
+         s2_ima32(s, dst, zero, one, a, true);
+         break;
+      }
+      case nir_op_iabs: {
+         struct s2_ref sm = s2_vref(s2_new_vreg(s, 1), 0);
+         struct s2_ref t = s2_vref(s2_new_vreg(s, 1), 0);
+
+         s2_bitop_into(s, SGX2_ISA_OPC_ASR, sm, a, S2_INT_SHIFT_MAX);
+         s2_bitwise(s, SGX2_ISA_OPC_XOR, t, a, sm, false);
+         s2_ima32(s, dst, t, s2_limm_reg(s, S2_INT_ONE), sm, true);
+         break;
+      }
+      case nir_op_imin:
+      case nir_op_imax:
+      case nir_op_umin:
+      case nir_op_umax: {
+         bool sgn = alu->op == nir_op_imin || alu->op == nir_op_imax;
+         bool mn = alu->op == nir_op_imin || alu->op == nir_op_umin;
+         struct s2_ref mask = s2_vref(s2_new_vreg(s, 1), 0);
+         struct s2_ref x = s2_int_src(s, a), y = s2_int_src(s, b);
+
+         s2_lt_mask(s, mask, x, y, sgn);
+         s2_select_mask(s, dst, mn ? x : y, mn ? y : x, mask);
+         break;
+      }
+      case nir_op_iand:
+         s2_bitwise(s, SGX2_ISA_OPC_AND, dst, a, b, false);
+         break;
+      case nir_op_ior:
+         s2_bitwise(s, SGX2_ISA_OPC_OR, dst, a, b, false);
+         break;
+      case nir_op_ixor:
+         s2_bitwise(s, SGX2_ISA_OPC_XOR, dst, a, b, false);
+         break;
+      case nir_op_inot:
+         s2_invert(s, dst, a);
+         break;
+      case nir_op_ishl:
+         s2_shift(s, SGX2_ISA_OPC_SHL, dst, a, b);
+         break;
+      case nir_op_ishr:
+         s2_shift(s, SGX2_ISA_OPC_ASR, dst, a, b);
+         break;
+      case nir_op_ushr:
+         s2_shift(s, SGX2_ISA_OPC_SHR, dst, a, b);
+         break;
+      case nir_op_ieq32:
+      case nir_op_ine32:
+         s2_icmp_eq(s, alu->op == nir_op_ieq32, dst, alu, ch);
+         break;
+      case nir_op_ilt32:
+      case nir_op_ige32:
+      case nir_op_ult32:
+      case nir_op_uge32: {
+         bool sgn = alu->op == nir_op_ilt32 || alu->op == nir_op_ige32;
+         bool lt = alu->op == nir_op_ilt32 || alu->op == nir_op_ult32;
+         struct s2_ref mask = lt ? dst : s2_vref(s2_new_vreg(s, 1), 0);
+
+         s2_lt_mask(s, mask, a, b, sgn);
+         if (!lt)
+            s2_invert(s, dst, mask);
+         break;
+      }
+      case nir_op_flt32:
+      case nir_op_fge32:
+      case nir_op_feq32:
+      case nir_op_fneu32: {
+         enum sgx2_isa_test_cond cond =
+            alu->op == nir_op_flt32  ? SGX2_ISA_TEST_COND_LT
+            : alu->op == nir_op_fge32 ? SGX2_ISA_TEST_COND_GE
+            : alu->op == nir_op_feq32 ? SGX2_ISA_TEST_COND_EQ
+                                      : SGX2_ISA_TEST_COND_NE;
+
+         s2_fcmp_mask(s, cond, dst, alu, ch);
+         break;
+      }
+      case nir_op_b32csel:
+         s2_select_mask(s, dst, b, c, a);
+         break;
+      case nir_op_b2f32:
+         s2_bitwise(s, SGX2_ISA_OPC_AND, dst, a,
+                    s2_limm_reg(s, S2_F32_ONE_BITS), false);
+         break;
+      case nir_op_b2i32:
+         s2_bitwise(s, SGX2_ISA_OPC_AND, dst, a,
+                    s2_limm_reg(s, S2_INT_ONE), false);
+         break;
+      case nir_op_i2f32:
+         s2_i2f(s, dst, alu, ch, true);
+         break;
+      case nir_op_u2f32:
+         s2_i2f(s, dst, alu, ch, false);
+         break;
+      case nir_op_f2i32:
+      case nir_op_f2u32:
+         s2_f2i(s, dst, alu, ch);
+         break;
+      default:
+         UNREACHABLE("not an integer op");
+      }
+   }
+}
+
+static void
+s2_emit_int_op(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
+{
+   if (!s2_int_op_aliases(s, alu, d)) {
+      s2_emit_int_op_into(s, alu, d);
+      return;
+   }
+   unsigned size = MAX2(s2_vreg(s, d->vreg)->size, d->base + S2_VEC4);
+   unsigned t = s2_new_vreg(s, size);
+   struct s2_dst td = {.vreg = t, .base = d->base, .mask = d->mask};
+
+   s2_emit_int_op_into(s, alu, &td);
+   for (unsigned ch = 0; ch < S2_VEC4; ch++)
+      if (d->mask & BIT(ch))
+         s2_copy(s, s2_vref(d->vreg, d->base + ch),
+                 s2_vref(t, d->base + ch));
+}
+
 static void
 s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
 {
@@ -1690,9 +2247,43 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
       s2_cmp_cond(alu->op, &cond);
       s2_cmp_value(s, cond, &d, alu);
       return;
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_imul:
+   case nir_op_ineg:
+   case nir_op_iabs:
+   case nir_op_imin:
+   case nir_op_imax:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_inot:
+   case nir_op_ishl:
+   case nir_op_ishr:
+   case nir_op_ushr:
+   case nir_op_ieq32:
+   case nir_op_ine32:
+   case nir_op_ilt32:
+   case nir_op_ige32:
+   case nir_op_ult32:
+   case nir_op_uge32:
+   case nir_op_flt32:
+   case nir_op_fge32:
+   case nir_op_feq32:
+   case nir_op_fneu32:
+   case nir_op_b32csel:
+   case nir_op_b2f32:
+   case nir_op_b2i32:
+   case nir_op_i2f32:
+   case nir_op_u2f32:
+   case nir_op_f2i32:
+   case nir_op_f2u32:
+      s2_emit_int_op(s, alu, &d);
+      return;
    case nir_op_fcsel:
    case nir_op_bcsel:
-   case nir_op_b32csel:
       /* the stock compiler if-converts with a testmask, then a class 0x05
        * select whose value operands are not decoded */
       sgx_fail(s->c, "USSE2: %s needs the select (class 0x05), whose value "
@@ -1970,6 +2561,19 @@ s2_test_p0(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref a,
    i->src[2] = rb;
 }
 
+/* an integer condition (0 / ~0) tested into p0: 1.0 / 0.0 through the
+ * b2f32 mask, then test.fsub.ne against 0.0 (hardware-confirmed test
+ * form; test.and.ne is corpus only and not known to write p0 on USSE2) */
+static void
+s2_test_p0_int(struct s2_ctx *s, struct s2_ref m)
+{
+   struct s2_ref f = s2_vref(s2_new_vreg(s, 1), 0);
+
+   s2_bitwise(s, SGX2_ISA_OPC_AND, f, s2_int_src(s, m),
+              s2_limm_reg(s, S2_F32_ONE_BITS), false);
+   s2_test_p0(s, SGX2_ISA_TEST_COND_NE, f, s2_ref(S2_K, S2_F32_ZERO_BITS));
+}
+
 static void s2_emit_cf_list(struct s2_ctx *s, struct exec_list *list);
 
 /* a cf list with nothing in it (NIR keeps one empty block) */
@@ -2020,6 +2624,9 @@ s2_emit_if(struct s2_ctx *s, nir_if *nif)
    if (cmp && s2_cmp_only_for_ifs(s, cmp, false)) {
       s2_cmp_cond(cmp->op, &cond);
       s2_test_p0(s, cond, s2_alu_src(s, cmp, 0, 0), s2_alu_src(s, cmp, 1, 0));
+   } else if (s->c->opts->native_integers) {
+      /* an integer boolean: 0 / ~0, true when not zero */
+      s2_test_p0_int(s, s2_src_comp(s, &ls, 0));
    } else {
       /* a 1.0 / 0.0 float: true when not zero */
       s2_test_p0(s, SGX2_ISA_TEST_COND_NE, s2_src_comp(s, &ls, 0),
@@ -3592,6 +4199,17 @@ s2_allocate(struct s2_ctx *s)
                      "window holds at most %u registers, %u of them the pa "
                      "pair (sgx544-a31.md \"The pixel task's register window\")",
                top, S2_WINDOW_MAX_REGS, S2_WINDOW_PA_PAIR_REGS);
+   } else if (s->c->opts->native_integers) {
+      /* the pa registers sit at the window's top: temporaries plus the
+       * iterated inputs must fit its 28 registers, not just S2_MAX_TEMPS */
+      unsigned pa = MAX2(MAX2(s->c->n_pa_inputs, S2_WINDOW_PA_PAIR_REGS),
+                         s->dep_pa_next);
+
+      if (top + pa > S2_WINDOW_MAX_REGS)
+         sgx_fail(s->c, "USSE2: the program needs %u temporaries and %u pa "
+                        "registers; a pixel task's window holds at most %u "
+                        "registers (sgx544-a31.md \"The pixel task's register "
+                        "window\")", top, pa, S2_WINDOW_MAX_REGS);
    }
 }
 

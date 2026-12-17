@@ -2732,6 +2732,77 @@ The "hazard" the fma section recorded was a mis-encoded read (see its correction
   read r5: r1*r3 + r1 = 3*5 + 3 = 18 (G15). With F36/F40, **confirmed**.
 - l19, l20 and the high bits h7-17, h19-26 are still **open**.
 
+### Integer ops on hardware (C 2026-12-16)
+
+These probes ran as the `--copy` round's pixel task on blitta40, as in "Ops on hardware" above
+(window 12, r0-r7 temporaries). Each probe has the same shape:
+- a sentinel `limm o0, #0xa0a0`;
+- `limm` loads into r0-r2, plus a second sentinel 0x12345678 in r4 and r5 for the testmask
+  probes;
+- the word under test, writing r3 (r4 for testmask);
+- `or o0, r3, #0` (or `r4`) to read the result back.
+
+Every result was uniform on 4096/4096 pixels with no fault. 35 probes. The probe files
+(text `.s`, words `.txt`), the runner and `log.txt` are in
+`firmware/work/usse2/lab/intshw/`. These ops are what the native-integer path (`SGX_NATIVE_INTS=1`)
+selects. Its dEQP run failed every case that uses integer sub, negate, mul or div, or
+integer/boolean `==`/`!=`, and passed add, ++/--, the ordered compares and the logical ops.
+
+**ima32 is dst = src0 × src1 + src2, but src1 is only its low 16 bits, zero-extended.**
+src0 and src2 are full 32-bit values. The low word of the result is exact for those
+multipliers. **confirmed**
+
+| # | word | r0, r1, r2 | result | reading |
+|---|---|---|---|---|
+| I1 | `00600082 d0800000` | 3, 5, 7 | 22 | s0 × s1 + s2 (not s0 + s1 × s2 = 38, nor s0 × s2 + s1 = 26) |
+| I2 | `00600082 d0800080` (h39, S2NEG) | 3, 5, 7 | 8 | 3 × 5 − 7: S2NEG negates src2 |
+| I3 | `00600082 d0800000` | 0x10000, 3, 0 | 0x30000 | src0 is 32 bits |
+| I4 / I5 | `.. d0800000` / `.. d0800200` (.sgn) | −2, 3, 0 | 0xfffffffa | a negative src0 gives −6 with or without `.sgn` |
+| I6 | `00600082 d0800000` | 3, 0xffffffff, 0 | 0x0002fffd | 3 × 0xffff: src1's high half is dropped and it is not sign-extended |
+| I7 | `00600082 d0800000` | 3, 0x10000, 0 | 0 | 3 × 0: only src1's low 16 bits count |
+| I8 | `00600082 d0800200` (.sgn) | 3, 0xfffffffe, 0 | 0x0002fffa | 3 × 0xfffe: `.sgn` doesn't sign-extend src1 |
+
+So, with the multiplier in src1:
+- `x × 1 + y` (iadd) is right.
+- `x × −1` and `x × b` for a negative b, or for b of 0x10000 and up, are wrong.
+- `isub` and `ineg` can use S2NEG instead: `ima32 d, a, #1, -b` and `ima32 d, 0, 1, -a`.
+- A 32-bit `imul` can be built from two ima32s: t = a × (b >> 16) + 0, t <<= 16, then
+  d = a × b + t, since src1 takes b's low half. **guess** (not run)
+- Whether the `hi`/`cin` fields (h36-38, h42-43) or the src1 bank change the width is
+  **open**.
+
+**testmask writes nothing for an integer or bitwise ALU op.** testmask.xor.eq/.ne.dword
+left r4 at its sentinel for every pair:
+- equal (5, 5);
+- unequal (5, 6);
+- differing only in the top bit (5, 0x80000005).
+
+So did testmask.and.eq, .or.eq, .iadd32.eq (5 and −5, and 5 and 7) and .xor.eq.byte
+(words `005c8001 78c081a0`, `005c0001 78c081a0`, `005c4001 78c081a0`,
+`00570001 78c081a0`, `005c8001 78c08180`). **confirmed** (the register and pair
+numbering are the same as for the fsub runs, which did write).
+
+testmask.fsub.eq.dword (`00538001 78c081a0`) wrote 1.0 (0x3f800000) for 1.0 = 1.0, and
+0.0 for 1.0 against 2.0. It also wrote 1.0 for the integer pairs 5, 5 and 5, 6: as floats
+those are denormals, which compare equal (flushed to zero). **confirmed**
+
+So integer equality cannot be a testmask on USSE2, and fsub of raw integer words is wrong
+for small values. An equality mask from the bitwise classes and shifts:
+x = a ^ b; ne = (x | −x) asr 31, where −x comes from the S2NEG ima32 above. **guess**
+(not run)
+
+**Shifts by a register count and the inverted bitwise forms work.** **confirmed**
+
+| # | word | r0, r1 | result |
+|---|---|---|---|
+| H1 / H2 | `00600001 60800000` shl | 0x80000001, 1 / 31 | 0x00000002 / 0x80000000 |
+| H3 / H4 | shr | 0x80000001, 1 / 31 | 0x40000000 / 0x00000001 |
+| H5 / H6 | `00600001 68800008` asr | 0x80000001, 1 / 31 | 0xc0000000 / 0xffffffff |
+| H7 | asr | 0x40000001, 31 | 0 |
+| N1 | `00600001 50800800` and.inv | 0xff00ff00, 0x0ff00ff0 | 0xf000f000 = a & ~b |
+| N2 | `00600001 50800808` or.inv | same | 0xff0fff0f = a \| ~b |
+| N3 | `00600001 58800800` xor.inv | same | 0x0f0f0f0f = ~(a ^ b) |
+
 ### The dot products on hardware (C 2026-12-14)
 
 The dot words run as the `--copy` round's pixel task on blitta40 (window 12: r0-r7 are

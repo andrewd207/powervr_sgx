@@ -11,6 +11,7 @@
 
 struct nir_builder;
 struct nir_tex_instr;
+struct nir_shader;
 struct nir_shader_compiler_options;
 struct sgx_context;
 struct sgx_pipe_shader;
@@ -20,6 +21,12 @@ struct sgx2_blend;
 const struct nir_shader_compiler_options *sgx_get_nir_options(bool host_tiled);
 uint32_t sgx_fs_program(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                         const struct sgxws_blend *b, bool ms4);
+
+/* Lower and compile a stage's NIR with the driver's passes and compiler
+ * options, without uploading the program (for host tests: the same code path
+ * as a real compile).  False and a log on failure. */
+bool sgx_program_compile_nir(struct sgx_context *ctx, struct sgx_pipe_shader *so,
+                             struct nir_shader *orig);
 
 /* the NPOT-cube atlas pass, exposed for the native plane-order test */
 bool sgx_lower_npot_cube(struct nir_builder *b, struct nir_tex_instr *tex, void *data);

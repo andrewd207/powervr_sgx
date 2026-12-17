@@ -265,6 +265,13 @@ class Sim:
             if hi:
                 self.r[("i", int(hi[1]))] = (full >> 32) & M32
         elif base in ("test", "testmask"):
+            # TODO: hardware disagrees with this model for test.and on the
+            # lt_parts sign result used as a loop exit against a run-time
+            # bound (SGX_VLOOP isolation run, 2026-12-17): direct test.and.ge/lt
+            # exited at once (zero trips), and the 0 / ~0 mask with
+            # test.and.ne ran 101 trips for bound 3 or 101, while the same
+            # direct test passed in an if. Cause unknown; update this model
+            # when known.
             alu, cond = parts[1], parts[2]
             pd, x, y = a[0], a[1], a[2]
             # hardware: a testmask with an integer or bitwise ALU writes

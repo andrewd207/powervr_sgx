@@ -42,7 +42,6 @@
 
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "util/list.h"
@@ -333,28 +332,6 @@ struct s2_val {
 /* loops: how deep the one being emitted may nest, and how many a program has */
 #define S2_LOOP_DEPTH_MAX 8u
 #define S2_LOOPS_MAX      64u
-/* vertex native-integer loops: small integer constants are loaded once at the
- * program's start, not at each use inside a loop */
-#define S2_CONST_HOIST_MAX      16u
-#define S2_CONST_HOIST_MAX_BITS 0xffffu
-
-/* debug switches: each turns off one vertex-loop change for hardware isolation */
-#define S2_VLOOP_NOHOIST_ENV "SGX_VLOOP_NOHOIST"
-#define S2_VLOOP_NOIMM_ENV   "SGX_VLOOP_NOIMM"
-#define S2_VLOOP_MASKTEST_ENV "SGX_VLOOP_MASKTEST"
-
-static bool
-s2_vloop_off(const char *name)
-{
-   const char *v = getenv(name);
-
-   return v && v[0] && strcmp(v, "0") != 0;
-}
-
-struct s2_const_hoist {
-   uint32_t bits;
-   unsigned vreg;
-};
 
 /*
  * A loop closes with a backward branch to its head, and a break or continue
@@ -455,9 +432,6 @@ struct s2_ctx {
    bool spill_local; /* SGX_SPILL_MODE=l: `l` words, packed offset registers */
    unsigned spill_pa;
    unsigned spill_slot_bytes;
-   /* small integer constants hoisted out of a vertex native-integer loop */
-   struct s2_const_hoist const_hoist[S2_CONST_HOIST_MAX];
-   unsigned n_const_hoist;
 };
 
 /* ------------------------------------------------------------------------
@@ -1523,43 +1497,6 @@ s2_cmp_only_for_ifs(struct s2_ctx *s, nir_alu_instr *alu, bool at_alu)
    return !list_is_empty(&alu->def.uses);
 }
 
-/* an integer comparison whose every use is an if's condition: test.and
- * reads the comparison's sign or zero bit directly into p0 (hardware: a
- * scalar test.and.ne writes p0 and a branch reads it), so no 0 / ~0 mask is
- * made */
-static bool
-s2_int_cmp_only_for_ifs(struct s2_ctx *s, nir_alu_instr *alu, bool at_alu)
-{
-   if (s2_vloop_off(S2_VLOOP_MASKTEST_ENV))
-      return false;
-   if (!s->c->opts->native_integers || alu->def.num_components != 1)
-      return false;
-   switch (alu->op) {
-   case nir_op_ieq32:
-   case nir_op_ine32:
-   case nir_op_ilt32:
-   case nir_op_ige32:
-   case nir_op_ult32:
-   case nir_op_uge32:
-      break;
-   default:
-      return false;
-   }
-   if (nir_legacy_chase_alu_dest(&alu->def).dest.is_ssa == false)
-      return false;
-   for (unsigned k = 0; k < 2; k++) {
-      nir_legacy_alu_src cs = nir_legacy_chase_alu_src(&alu->src[k], true);
-
-      if (!cs.src.is_ssa &&
-          !s2_cmp_reg_safe_to_defer(s, alu, &cs.src.reg, at_alu))
-         return false;
-   }
-   nir_foreach_use_including_if (u, &alu->def)
-      if (!nir_src_is_if(u))
-         return false;
-   return !list_is_empty(&alu->def.uses);
-}
-
 /* how many moves and vectors deep a sample's coordinate may be built */
 #define S2_ALIAS_DEPTH_MAX 3u
 
@@ -1669,35 +1606,10 @@ s2_fold_const_vec(struct s2_ctx *s, nir_alu_instr *alu)
  * of 31.
  */
 
-/* a constant in a register (limm). A small integer constant first needed in a
- * vertex native-integer loop is loaded once before the loop: the limm goes at
- * the start of the program, before the loop's head label. */
+/* a constant in a register (limm) */
 static struct s2_ref
 s2_limm_reg(struct s2_ctx *s, uint32_t bits)
 {
-   if (!s2_vloop_off(S2_VLOOP_NOHOIST_ENV) &&
-       s->c->stage == MESA_SHADER_VERTEX && s->c->opts->native_integers &&
-       s->loop_depth > 0 && bits <= S2_CONST_HOIST_MAX_BITS) {
-      for (unsigned k = 0; k < s->n_const_hoist; k++)
-         if (s->const_hoist[k].bits == bits)
-            return s2_vref(s->const_hoist[k].vreg, 0);
-      if (s->n_const_hoist < S2_CONST_HOIST_MAX) {
-         unsigned t = s2_new_vreg(s, 1);
-         struct s2_ref r = s2_vref(t, 0);
-         struct s2_ins *i = rzalloc(s->c, struct s2_ins);
-
-         i->kind = S2_INS_ALU;
-         i->in.opc = SGX2_ISA_OPC_LIMM;
-         i->in.skipinv = true;
-         i->in.imm = bits;
-         i->dst = r;
-         list_add(&i->link, &s->ins);
-         s->const_hoist[s->n_const_hoist].bits = bits;
-         s->const_hoist[s->n_const_hoist].vreg = t;
-         s->n_const_hoist++;
-         return r;
-      }
-   }
    unsigned t = s2_new_vreg(s, 1);
    struct s2_ref r = s2_vref(t, 0);
 
@@ -1735,16 +1647,6 @@ s2_ima32(struct s2_ctx *s, struct s2_ref d, struct s2_ref a, struct s2_ref b,
    i->src[1] = b;
    i->src[2] = e;
    i->in.src[2].neg = neg_e;
-}
-
-/* the multiplier 1 in ima32's src1 slot: the 7-bit immediate, or a limm
- * register when SGX_VLOOP_NOIMM is set */
-static struct s2_ref
-s2_ima32_one(struct s2_ctx *s)
-{
-   if (s2_vloop_off(S2_VLOOP_NOIMM_ENV))
-      return s2_limm_reg(s, S2_INT_ONE);
-   return s2_ref(S2_IMM, S2_INT_ONE);
 }
 
 /* and / or / xor / shl / shr / asr with a register second operand; inv_b
@@ -1940,10 +1842,11 @@ s2_icmp_eq(struct s2_ctx *s, bool eq, struct s2_ref d, nir_alu_instr *alu,
       s2_invert(s, d, d);
 }
 
-/* a < b (signed or unsigned): the SGX545 compiler's lt_parts, whose result's
- * sign bit is a < b without overflow. r is that result before asr 31 */
-static struct s2_ref
-s2_lt_rslt(struct s2_ctx *s, struct s2_ref a, struct s2_ref b, bool sgn)
+/* a < b (signed or unsigned) as 0 / ~0: the SGX545 compiler's lt_parts,
+ * whose result's sign bit is a < b without overflow, then asr 31 */
+static void
+s2_lt_mask(struct s2_ctx *s, struct s2_ref d, struct s2_ref a, struct s2_ref b,
+           bool sgn)
 {
    a = s2_int_src(s, a);
    b = s2_int_src(s, b);
@@ -1952,22 +1855,13 @@ s2_lt_rslt(struct s2_ctx *s, struct s2_ref a, struct s2_ref b, bool sgn)
    struct s2_ref x = s2_vref(s2_new_vreg(s, 1), 0);
    struct s2_ref y = s2_vref(s2_new_vreg(s, 1), 0);
    struct s2_ref r = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref one = s2_limm_reg(s, S2_INT_ONE);
 
    s2_bitwise(s, SGX2_ISA_OPC_XOR, ab, a, b, false);
-   s2_ima32(s, df, a, s2_ima32_one(s), b, true); /* a - b */
+   s2_ima32(s, df, a, one, b, true); /* a - b */
    s2_bitwise(s, SGX2_ISA_OPC_AND, x, df, ab, true); /* (a - b) & ~(a ^ b) */
    s2_bitwise(s, SGX2_ISA_OPC_AND, y, ab, sgn ? a : b, false);
    s2_bitwise(s, SGX2_ISA_OPC_OR, r, x, y, false);
-   return r;
-}
-
-/* a < b (signed or unsigned) as 0 / ~0 */
-static void
-s2_lt_mask(struct s2_ctx *s, struct s2_ref d, struct s2_ref a, struct s2_ref b,
-           bool sgn)
-{
-   struct s2_ref r = s2_lt_rslt(s, a, b, sgn);
-
    s2_bitop_into(s, SGX2_ISA_OPC_ASR, d, r, S2_INT_SHIFT_MAX);
 }
 
@@ -2095,10 +1989,10 @@ s2_emit_int_op_into(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d
          c = s2_alu_src(s, alu, 2, ch);
       switch (alu->op) {
       case nir_op_iadd:
-         s2_ima32(s, dst, a, s2_ima32_one(s), b, false);
+         s2_ima32(s, dst, a, s2_limm_reg(s, S2_INT_ONE), b, false);
          break;
       case nir_op_isub:
-         s2_ima32(s, dst, a, s2_ima32_one(s), b, true);
+         s2_ima32(s, dst, a, s2_limm_reg(s, S2_INT_ONE), b, true);
          break;
       case nir_op_imul: {
          /* ima32's src1 is its low 16 bits, zero-extended (hardware), so
@@ -2273,8 +2167,6 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
       return;
    }
    if (s2_cmp_only_for_ifs(s, alu, true))
-      return;
-   if (s2_int_cmp_only_for_ifs(s, alu, true))
       return;
 
    if (s2_alias_pa(s, alu))
@@ -2702,53 +2594,17 @@ s2_test_p0(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref a,
    i->src[2] = rb;
 }
 
-/* an integer test into p0: test.and.<cond> p0, r, r (hardware-confirmed
- * for a scalar integer; h12_15 has no effect on it, the lane-0 form is the
- * one the branches use) */
-static void
-s2_test_p0_mask(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref m)
-{
-   struct s2_ref r = s2_lane0_r(s, s2_int_src(s, m));
-   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_TEST);
-
-   i->in.alu = SGX2_ISA_TEST_ALU_AND;
-   i->in.tcond = cond;
-   i->in.pdst = 0;
-   i->in.skipinv = true;
-   i->in.h12_15 = S2_TEST_H12_15_VAL_LANE0;
-   i->in.chan = S2_TEST_CHAN_VAL_LANE0;
-   i->src[1] = r;
-   i->src[2] = r;
-}
-
-/* an integer condition (0 / ~0) tested into p0 */
+/* an integer condition (0 / ~0) tested into p0: 1.0 / 0.0 through the
+ * b2f32 mask, then test.fsub.ne against 0.0 (hardware-confirmed test
+ * form; test.and.ne is corpus only and not known to write p0 on USSE2) */
 static void
 s2_test_p0_int(struct s2_ctx *s, struct s2_ref m)
 {
-   s2_test_p0_mask(s, SGX2_ISA_TEST_COND_NE, m);
-}
+   struct s2_ref f = s2_vref(s2_new_vreg(s, 1), 0);
 
-/* an integer comparison whose result is only an if's condition: test its
- * sign or zero bit into p0 directly */
-static void
-s2_emit_int_cmp_test(struct s2_ctx *s, nir_alu_instr *alu)
-{
-   struct s2_ref a = s2_alu_src(s, alu, 0, 0);
-   struct s2_ref b = s2_alu_src(s, alu, 1, 0);
-
-   if (alu->op == nir_op_ieq32 || alu->op == nir_op_ine32) {
-      struct s2_ref x = s2_vref(s2_new_vreg(s, 1), 0);
-
-      s2_bitwise(s, SGX2_ISA_OPC_XOR, x, a, b, false);
-      s2_test_p0_mask(s, alu->op == nir_op_ine32 ? SGX2_ISA_TEST_COND_NE
-                                                  : SGX2_ISA_TEST_COND_EQ, x);
-      return;
-   }
-   bool sgn = alu->op == nir_op_ilt32 || alu->op == nir_op_ige32;
-   bool lt = alu->op == nir_op_ilt32 || alu->op == nir_op_ult32;
-   struct s2_ref r = s2_lt_rslt(s, a, b, sgn);
-
-   s2_test_p0_mask(s, lt ? SGX2_ISA_TEST_COND_LT : SGX2_ISA_TEST_COND_GE, r);
+   s2_bitwise(s, SGX2_ISA_OPC_AND, f, s2_int_src(s, m),
+              s2_limm_reg(s, S2_F32_ONE_BITS), false);
+   s2_test_p0(s, SGX2_ISA_TEST_COND_NE, f, s2_ref(S2_K, S2_F32_ZERO_BITS));
 }
 
 static void s2_emit_cf_list(struct s2_ctx *s, struct exec_list *list);
@@ -2798,9 +2654,7 @@ s2_emit_if(struct s2_ctx *s, nir_if *nif)
    nir_alu_instr *cmp = ls.is_ssa ? nir_def_as_alu_or_null(ls.ssa) : NULL;
    enum sgx2_isa_test_cond cond;
 
-   if (cmp && s2_int_cmp_only_for_ifs(s, cmp, false)) {
-      s2_emit_int_cmp_test(s, cmp);
-   } else if (cmp && s2_cmp_only_for_ifs(s, cmp, false)) {
+   if (cmp && s2_cmp_only_for_ifs(s, cmp, false)) {
       s2_cmp_cond(cmp->op, &cond);
       s2_test_p0(s, cond, s2_alu_src(s, cmp, 0, 0), s2_alu_src(s, cmp, 1, 0));
    } else if (s->c->opts->native_integers) {

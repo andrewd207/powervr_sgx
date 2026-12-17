@@ -1804,6 +1804,9 @@ blend_check(const unsigned char *px, unsigned size, unsigned height, unsigned lo
 #define GLITCH_VP_DEFAULT     128u
 #define GLITCH_RUNS_DEFAULT   1u
 #define GLITCH_QUAD_DEFAULT   1.0f
+#define GLITCH_ZWIN_DEFAULT   0.5f
+#define GLITCH_Z_CLIP_SCALE   2.0f
+#define GLITCH_Z_CLIP_OFFSET  -1.0f
 #define GLITCH_COORD_DEFAULT  0.0f
 #define GLITCH_STEP_DEFAULT   1u
 #define GLITCH_SHOWN_MAX      8u
@@ -1845,6 +1848,7 @@ glitch_main(int argc, char **argv)
    unsigned runs = GLITCH_RUNS_DEFAULT;
    int fbo = 0, twopass = 0, nodraw = 0, scissor = 0, quiet = 0, tri_one = 0, vary = 0;
    float quad = GLITCH_QUAD_DEFAULT;
+   float zwin = GLITCH_ZWIN_DEFAULT;
    EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
    static const EGLint cattr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
                                   EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
@@ -1885,6 +1889,8 @@ glitch_main(int argc, char **argv)
             vpy_step = GLITCH_STEP_DEFAULT;
       } else if (!strncmp(argv[i], "quad=", 5))
          quad = strtof(argv[i] + 5, NULL);
+      else if (!strncmp(argv[i], "zwin=", 5))
+         zwin = strtof(argv[i] + 5, NULL);
       else if (!strncmp(argv[i], "runs=", 5))
          runs = strtoul(argv[i] + 5, NULL, 10);
       else if (!strcmp(argv[i], "tri=one"))
@@ -1910,7 +1916,7 @@ glitch_main(int argc, char **argv)
        vh > GLITCH_VP_MAX_PX || vpx + vw > target || vpy_lo + vh > target ||
        vpy_hi + vh > target || vpy_lo > vpy_hi || !runs || quad <= 0.0f) {
       fprintf(stderr, "usage: sgx_tri544 glitch [target=N] [fbo|pbuf] [vp=WxH] [vpx=X] "
-                      "[vpy=Y|vpy=LO,HI[,STEP]] [quad=S] [runs=N] [tri=two|one] "
+                      "[vpy=Y|vpy=LO,HI[,STEP]] [quad=S] [zwin=F] [runs=N] [tri=two|one] "
                       "[twopass] [nodraw] [scissor] [vary] [quiet]\n");
       return 2;
    }
@@ -1990,7 +1996,8 @@ glitch_main(int argc, char **argv)
             verts[0][0] = verts[0][1] = -quad;
             verts[1][0] = 3.0f * quad, verts[1][1] = -quad;
             verts[2][0] = -quad, verts[2][1] = 3.0f * quad;
-            verts[0][2] = verts[1][2] = verts[2][2] = 0.0f;
+            verts[0][2] = verts[1][2] = verts[2][2] =
+               zwin * GLITCH_Z_CLIP_SCALE + GLITCH_Z_CLIP_OFFSET;
             verts[0][3] = verts[1][3] = verts[2][3] = 1.0f;
             for (unsigned k = 0; k < GLITCH_TRI_VERTS; k++) {
                tri[k][0] = vpx + vw * 0.5 + verts[k][0] * vw * 0.5;
@@ -2002,7 +2009,7 @@ glitch_main(int argc, char **argv)
             verts[2][0] = quad, verts[2][1] = -quad;
             verts[3][0] = verts[3][1] = quad;
             for (unsigned k = 0; k < GLITCH_QUAD_VERTS; k++)
-               verts[k][2] = 0.0f, verts[k][3] = 1.0f;
+               verts[k][2] = zwin * GLITCH_Z_CLIP_SCALE + GLITCH_Z_CLIP_OFFSET, verts[k][3] = 1.0f;
          }
          glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, verts);
          glViewport((GLint)vpx, (GLint)vpy, (GLsizei)vw, (GLsizei)vh);
@@ -2322,8 +2329,8 @@ main(int argc, char **argv)
                       "  [depth=less|lequal [dmask=0] [cdepth=<f>]]\n"
                       "  [blend=SRC,DST[,ADD|SUBTRACT|REVERSE_SUBTRACT] [bcol=r,g,b,a]]\n"
                       "  sgx_tri544 glitch [target=N] [fbo|pbuf] [vp=WxH] [vpx=X] [vpy=Y|LO,HI[,STEP]]\n"
-                      "                   [quad=S] [runs=N] [tri=two|one] [twopass] [nodraw] [scissor]\n"
-                      "                   [vary] [quiet]\n");
+                      "                   [quad=S] [zwin=F] [runs=N] [tri=two|one] [twopass]\n"
+                      "                   [nodraw] [scissor] [vary] [quiet]\n");
       return 2;
    }
    if (blend_on && (full || draw8 || draw4 || dfunc || vary || slope || quad)) {

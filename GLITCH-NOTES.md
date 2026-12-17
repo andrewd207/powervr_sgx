@@ -493,3 +493,134 @@ probe and the DOUTU select switch only. Depending on the probes:
   (the doc's `--pe-raw` capture) and try the stock's path order/fields, or
   an explicit delay between the pixel task and the end-of-tile emit, to
   confirm the race before changing the frame builder.
+
+## 5. Tablet results and candidate fixes (2026-12-17)
+
+The probes were run on the tablet; the raw outputs are in
+`/tmp/claude-1000/s/777423564925/scratchpad/glitch/`. What they changed:
+
+- `vpx=0` is almost clean (0/1600 frames), while `vpx=37` fails 551/1600 at
+  every odd `vpy`. The 16-row band bias does not reproduce.
+- The lost pixels are an aligned 8-wide x 4-tall block at a quad edge: on the
+  top edge, 8 contiguous top-row pixels with x aligned to 8; on a side edge,
+  1 column x 4 rows aligned to 4 rows. They keep the clear colour.
+- The failure rate depends on `vpx`: 0 -> 0/100, 1 -> 1, 4 -> 2, 32 -> 65,
+  37 -> 90, 64 -> 84, 100 -> 79, 127 -> 54, 128 -> 7. Crossing the 128-px
+  macrotile boundary in x is the trigger (vpx=0 and vpx=128 do not cross).
+- `quad=1.0` and `1.001` fail (90, 86 of 100); `1.01` and `1.5` fail 0/100:
+  the block must be partially covered.
+- `twopass` (clear in its own render, draw frame loads the cleared target)
+  fails 0/100 on both pbuf and fbo; the single-frame clear+draw fails 90/100.
+  So the 3D background clear object in the same frame as the draw is needed.
+- `SGX544_DOUTU_SEL3_STOCK=1` changes nothing (H2 is out).
+- One core (module p45 with `probe_xfer_regs=0x4000,0`) fails 100/100 at
+  `vpx=37 vpy=5`, top edge only; two cores add the side-edge losses and make
+  it intermittent.
+
+The likely mechanism is how the background object and a partially covered
+8x4 block of the draw resolve in the ISP/HSR: the background clear object
+leaves the block's draw pixels at the background colour. The stock frame
+puts the clear in the TA stream as an object (and the background object is
+the load object only); our driver uses the 3D background object as the clear.
+
+### Candidate fixes behind environment switches
+
+All are read at run time by the driver; the default path is unchanged.
+
+- `SGX544_CLEAR_STREAM=1`: adds a clear draw as the TA stream's first object
+  (fixed USSE2 vertex task `sgx544_clear_vertex_task`, clip-space triangle
+  over the whole target, the clear pixel program, full-target viewport).
+  The background block stays as it is.
+- `SGX544_CLEAR_STREAM=1 SGX544_BG_NOP=1`: as above, and the background
+  pixel task is the nop task (the stream clear object is the only colour
+  write).
+- `SGX544_CLEAR_END=1`: the clear pixel program ends on its output
+  instruction (`limm r0 [skipinv]; or o0, r0, #0 [skipinv end_guess]`)
+  instead of a separate `nop [end]`, matching the stock clear's ending.
+- `SGX544_BG_ITER=1`: the background clear's primary iterates the pixel
+  position (DOUTU word 1 = 6, DOUTI) as the background load's does, instead
+  of the untextured DOUTU alone.
+- `SGX544_BG_B17=1`: the background pixel control word gets bit 17 (the
+  secondary-program flag the load path sets).
+- `SGX544_BG_STOCK_BLOCK=1`: background block words 17 and 22 = 0x3f80 and
+  word 19 = 1.0f, as the stock render's background block has them
+  (STATE.md "Background object block"); the transfer block we copied leaves
+  them 0.
+- `SGX544_TA_CLIP=1`: the TA state block gains the region clip group (header
+  0xdfc3, 20 words) over the whole target, as the stock clear/draw block
+  carries it (header 0xd4c3 / 0xdfc3).
+- `SGX544_BG_DEPTH=<f>`: overrides the render's background depth (default
+  1.0) to test HSR depth resolution; the probe's draw z is 0.5 by default
+  and `zwin=<f>` in the glitch probe changes it.
+- `SGX544_DRAW_ISPA=<hex>`: overrides the draw's ISP A word (pass type,
+  depth compare/write).
+
+The probe binary now also takes `zwin=F` (window depth of the quad, default
+0.5). Builds: the armhf libs are in
+`/home/andrew/Programming/Projects/nextway-f9x/src/powervr_sgx-combined/build/m544-cmb/armhf-install/usr/lib`;
+the binary is
+`/home/andrew/Programming/Projects/nextway-f9x/src/powervr_sgx-glitch/build/m544-cmb/sgx_tri544`
+(also `.../powervr_sgx-combined/build/m544-cmb/sgx_tri544`).
+
+### Commands (g.sh is the coordinator's tablet wrapper)
+
+Two-core baseline (expect ~90/100 fail) and controls:
+
+```
+sh g.sh C0   "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet"
+sh g.sh C0x0 "pbuf vp=128x128 vpx=0  vpy=5 runs=100 quiet"
+sh g.sh C0tp "pbuf vp=128x128 vpx=37 vpy=5 twopass runs=100 quiet"
+sh g.sh C0fbo "fbo vp=128x128 vpx=37 vpy=4 runs=100 quiet"
+```
+
+One-core baseline (expect 100/100 top-edge only):
+
+```
+sh g.sh C1 "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "" /root/powervr_sgx-p45.ko "probe_xfer_regs=0x4000,0"
+```
+
+Candidate A/B (each two-core; run the one-core form too if a switch moves
+the rate):
+
+```
+sh g.sh A1  "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_CLEAR_STREAM=1"
+sh g.sh A2  "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_CLEAR_STREAM=1 SGX544_BG_NOP=1"
+sh g.sh A3  "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_CLEAR_END=1"
+sh g.sh A4  "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_BG_ITER=1"
+sh g.sh A5  "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_BG_B17=1"
+sh g.sh A6  "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_BG_STOCK_BLOCK=1"
+sh g.sh A7  "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_TA_CLIP=1"
+sh g.sh A8  "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_BG_DEPTH=0.0"
+sh g.sh A9  "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_BG_DEPTH=0.5"
+sh g.sh A10 "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_BG_DEPTH=0.75"
+sh g.sh A11 "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_DRAW_ISPA=03d00200"
+sh g.sh A12 "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_DRAW_ISPA=01c00200"
+sh g.sh A13 "pbuf vp=128x128 vpx=37 vpy=5 runs=100 quiet" "SGX544_DRAW_ISPA=00d00200"
+sh g.sh A14 "pbuf vp=128x128 vpx=37 vpy=5 zwin=0.0 runs=100 quiet"
+sh g.sh A15 "pbuf vp=128x128 vpx=37 vpy=5 zwin=1.0 runs=100 quiet"
+```
+
+Expected outcomes:
+
+- A1/A2 (or A3/A4/A5/A6) dropping to 0/100: the 3D background clear
+  object's interaction with the draw is the cause. The fix is the switch
+  that works: clear in the TA stream, background nop, the clear program's
+  ending, the background primary's form, or the stock background block
+  words. If A1 alone works, move the clear into the TA stream; if only A2
+  works, the background object must also stop writing.
+- A7 (region clip) dropping to 0/100: the TA state block's missing region
+  clip group (stock header 0xd4c3/0xdfc3) is the cause; make the 20-word
+  clip block the default.
+- A8-A10 changing the rate (A8, nearer background, likely worse): HSR depth
+  resolution between background and draw is involved; the fix is the
+  background depth/compare or the draw's depth state.
+- A11-A13 changing the rate: pass type or depth compare/write affects the
+  partial-block resolution.
+- A14/A15 changing the rate: the draw's z relative to the background depth
+  matters.
+- All unchanged: the background clear object's pixel task/primary form is
+  not the trigger; next probe the stock clear object as a TA stream object
+  with its own 12-word block (header 0xd4c3, region clip, MTE 0x40, output
+  select 0x00081800, screen-space `clear_vs` vertices) and dump the TA's
+  binned object for the failing frame to compare its vertex/coverage state
+  with the stock one.

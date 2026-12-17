@@ -83,6 +83,15 @@
 #define SGX544_BG_W16_RAW                  0x00001000u /* copied, not understood */
 #define SGX544_BG_W21_WORD                 21u
 #define SGX544_BG_W21_RAW                  0x00001000u /* copied, not understood */
+/* The stock render's background block (STATE.md "Background object block")
+ * also has words 17 and 22 at 0x3f80 and word 19 at 1.0f; the transfer's
+ * background block (sgxtex_blit_bg's SGX544 form) leaves them 0. A probe
+ * option (SGX544_BG_STOCK_BLOCK) sets them. */
+#define SGX544_BG_W17_WORD                 17u
+#define SGX544_BG_W17_RAW_STOCK            0x00003f80u
+#define SGX544_BG_W19_WORD                 19u
+#define SGX544_BG_W22_WORD                 22u
+#define SGX544_BG_W22_RAW_STOCK            0x00003f80u
 /*
  * Words 18 and 20 carry the target's size: word 18 is
  * ((w + 0x1000) * 0x100) << 8 | 0x10, word 20 (h + 0x1000) * 0x100. Read as
@@ -644,6 +653,20 @@
  * coordinates; the TA divides by w and applies the viewport.
  */
 #define SGX544_TA_BLOCK_WORDS              18u
+/* the same block with the region clip group (header bit 0x80) after the PDS
+ * group: two more words (STATE.md section 3; the stock clear object's block
+ * header d4c3, a draw without a clear before it dfc3) */
+#define SGX544_TA_BLOCK_CLIP_WORDS         20u
+#define SGX544_TA_BLOCK_HDR_CLIP_SHIFT     7
+#define SGX544_TA_BLOCK_HDR_CLIP_FLAG      BIT(SGX544_TA_BLOCK_HDR_CLIP_SHIFT)
+#define SGX544_TA_BLOCK_CLIP_WORD          6u /* two words */
+#define SGX544_TA_BLOCK_CLIP_WORDS_N       2u
+#define SGX544_TA_CLIP_X0_B31_SHIFT        31
+#define SGX544_TA_CLIP_X0_B31_FLAG         BIT(SGX544_TA_CLIP_X0_B31_SHIFT)
+#define SGX544_TA_CLIP_X1_MASK             GENMASK(15, 0)
+#define SGX544_TA_CLIP_Y1_MASK             GENMASK(15, 0)
+#define SGX544_TA_CLIP_X1_DIV              32u /* 32-pixel tiles */
+#define SGX544_TA_CLIP_Y1_DIV              16u /* 16-pixel rows */
 #define SGX544_TA_BLOCK_HDR_WORD           0u
 #define SGX544_TA_BLOCK_RAW_HDR            0x0000df43u
 /*

@@ -94,7 +94,7 @@ struct sgx544_code_heap {
 #define SGX544_BG_BLOCK_BYTES       0x200u
 
 /* The TA stage's programs. */
-#define SGX544_TA_STATE_TASK_WORDS  (2u * (1u + SGX544_TA_BLOCK_WORDS + 1u))
+#define SGX544_TA_STATE_TASK_WORDS  (2u * (1u + SGX544_TA_BLOCK_CLIP_WORDS + 1u))
 #define SGX544_TA_TERM_TASK_WORDS   (2u * 3u)
 #define SGX544_TA_EMPTY_TASK_WORDS  (2u * 2u)
 /* vertex attribute streams, one data row and two code words each (eight
@@ -283,6 +283,11 @@ uint32_t sgx544_vtx_doutu_w0(const struct sgx544_code_heap *h, uint32_t use_va, 
 void sgx544_ta_block(const uint32_t pds[SGX544_OBJ_PDS_WORDS],
                      const float viewport[SGX544_TA_BLOCK_VIEWPORT_WORDS], unsigned cull,
                      uint32_t out[SGX544_TA_BLOCK_WORDS]);
+/* the block with the region clip group over the whole w x h target */
+unsigned sgx544_ta_block_clip(const uint32_t pds[SGX544_OBJ_PDS_WORDS],
+                              const float viewport[SGX544_TA_BLOCK_VIEWPORT_WORDS],
+                              unsigned cull, unsigned w, unsigned h,
+                              uint32_t out[SGX544_TA_BLOCK_CLIP_WORDS]);
 /* the viewport group from gallium's scale and translate (x, y, z) */
 void sgx544_ta_viewport(const float scale[3], const float translate[3],
                         float out[SGX544_TA_BLOCK_VIEWPORT_WORDS]);
@@ -296,6 +301,7 @@ void sgx544_ta_short_block(const uint32_t block[SGX544_TA_BLOCK_WORDS],
 /* true when two full blocks differ only in their PDS words */
 bool sgx544_ta_block_same_state(const uint32_t a[SGX544_TA_BLOCK_WORDS],
                                 const uint32_t b[SGX544_TA_BLOCK_WORDS]);
+bool sgx544_ta_block_same_state_n(const uint32_t *a, const uint32_t *b, unsigned words);
 /* phas.i; limm o0 to o<words - 1> with a block of words words (a full or a
  * short block); the state emit */
 unsigned sgx544_ta_state_task(const uint32_t *block, unsigned words,
@@ -309,6 +315,14 @@ unsigned sgx544_ta_empty_task(uint32_t out[SGX544_TA_EMPTY_TASK_WORDS]);
  * emit; 0 if it doesn't fit max words */
 unsigned sgx544_vertex_task(const uint64_t *body, unsigned n, unsigned n_out, uint32_t *out,
                             unsigned max);
+/* The fixed vertex task of a clear drawn as a TA stream object: mov o0-o3
+ * from pa0-pa3 (the clip coordinates of the attribute stream), the rest of
+ * the outputs 0, the vertex emit. */
+#define SGX544_CLEAR_VERTEX_MOVS            4u
+#define SGX544_CLEAR_VERTEX_OUT_REGS        4u
+#define SGX544_CLEAR_VERTEX_TASK_WORDS      \
+   (2u * (1u + SGX544_CLEAR_VERTEX_MOVS + (SGX544_TA_VERTEX_OUT_REGS - SGX544_CLEAR_VERTEX_OUT_REGS) + 1u))
+unsigned sgx544_clear_vertex_task(uint32_t out[SGX544_CLEAR_VERTEX_TASK_WORDS]);
 /* the working frame's two-DOUTA program */
 unsigned sgx544_ta_wk_pds(uint32_t douta0, uint32_t douta1, uint32_t task_w0,
                           uint32_t out[SGX544_TA_WK_PDS_WORDS]);
@@ -384,6 +398,9 @@ struct sgx544_frame {
    /* the render keeps the target's colour: the background loads it (sgx544_load_program),
     * sampling load_tex (T0-T3: the target's memory, nearest, clamped) instead of clearing */
    bool load;
+   /* the background pixel task is the nop task instead of the clear (a probe:
+    * the clear is then the TA stream's first object only) */
+   bool bg_nop;
    uint32_t load_tex[SGX544_TEX_WORDS_PER_SAMPLE];
    /* the clear's depth, when clear_depth_write: the render's background
     * depth (else 1.0, the far plane) */

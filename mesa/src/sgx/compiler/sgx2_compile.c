@@ -4075,6 +4075,8 @@ s2_spill(struct s2_ctx *s, unsigned budget)
    if (s->c->opts->n_spill_key && s->c->stage == MESA_SHADER_FRAGMENT) {
       s->spill_pa = s2_pixel_pa_regs(s);
       s->spill_keyed = true;
+      /* the key's base and temporary are pa the window holds: fewer temporaries */
+      budget = MIN2(budget, s2_window_budget(s));
    }
    s2_spill_loop(s, budget);
    if (s->spill_keyed && s->n_spill_slots && !s->c->failed) {

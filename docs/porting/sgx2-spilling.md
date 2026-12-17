@@ -906,6 +906,13 @@ $S P1 $P                                                          # a pa registe
   o0 0xcafe0201.
 
 **The keyed spill** (compiler and driver, to test after the probes):
+- (2026-12-17, tablet) mat4_fragment keyed: "spills 4 dwords ... 16 bytes a key", then not
+  drawn: 12 temporaries + 18 pa past the 28-register window, the key's two pa uncounted.
+  Fixed: once keyed, the spiller's budget is the window less the key's pa too, so it
+  spills further. Unkeyed it drew and faulted at 0x00000000 (requestor b13, the PDS,
+  BIF 0x000d2000), not a spill store (those fault as the DCU, b10). `SGX_DEBUG=draw` now
+  prints each draw's pixel secondary (address, state word, every word, the sa values) and
+  the scratch's address and size.
 - `sgx_compile_options.spill_key_g[]`, `spill_key_shift[]`, `n_spill_key`
   (`SGX_SPILL_KEY="17:11,21:6,22:2,25:0"` in the driver, `SGXC_SPILL_KEY`
   in the PC tool): a fragment program that spills starts with

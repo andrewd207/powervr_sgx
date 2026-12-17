@@ -261,6 +261,20 @@ mte_cull(const struct sgxws_state *st)
    return SGX544_TA_BLOCK_MTE_CULL_VAL_NONE;
 }
 
+/* SGX_DEBUG has "draw" (the driver's option, read here too) */
+static bool
+s544_debug_draw(void)
+{
+   static int on = -1;
+
+   if (on < 0) {
+      const char *e = getenv("SGX_DEBUG");
+
+      on = e && strstr(e, "draw");
+   }
+   return on;
+}
+
 int
 sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
 {
@@ -623,6 +637,17 @@ sgxws_544_build(struct sgxws_ctx *c)
          if (!sva)
             return -ENOMEM;
          pds[SGX544_OBJ_SECONDARY_WORD] = sgx544_pds_state_word(sva);
+         if (s544_debug_draw()) {
+            /* SGX_DEBUG=draw: the secondary, where it went and what it loads */
+            mesa_logi("sgx: SGX544: draw %u pixel secondary at 0x%08x (state word 0x%08x), %u words:",
+                      i, sva, pds[SGX544_OBJ_SECONDARY_WORD], n_sw);
+            for (unsigned k = 0; k < n_sw; k++)
+               mesa_logi("sgx: SGX544:   %3u: %08x", k, sw[k]);
+            for (unsigned k = 0; k < r->n_sa; k++)
+               mesa_logi("sgx: SGX544:   sa%u = 0x%08x", r->sa_reg[k], r->sa[k]);
+            if (c->spill_bo.impl)
+               mesa_logi("sgx: SGX544:   spill scratch at 0x%08x, %u bytes", c->spill_bo.va, c->spill_bytes);
+         }
       }
       unsigned win_temps = r->fs_temps;
 

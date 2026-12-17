@@ -519,6 +519,39 @@ test_pipe_state(void)
    CHECK(t[1] == 0x0c003003, "level 2: T1 %#x", t[1]);
 }
 
+/* the sampler view swizzle: an X8 colour format's X byte reads as alpha in the sampler, and
+ * the view swizzle replaces it with 1; alpha formats and an explicit view swizzle pass through */
+static void
+test_view_swizzle(void)
+{
+   static const uint8_t xyzw[4] = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z,
+                                   PIPE_SWIZZLE_W};
+   static const uint8_t zyxw[4] = {PIPE_SWIZZLE_Z, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_X,
+                                   PIPE_SWIZZLE_W};
+   static const uint8_t xyza1[4] = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z,
+                                    PIPE_SWIZZLE_1};
+   uint16_t sw = 0;
+
+   CHECK(!sgx544_tex_view_swizzle(PIPE_FORMAT_B8G8R8A8_UNORM, xyzw, &sw), "BGRA8 XYZW swizzle %#x", sw);
+   CHECK(!sgx544_tex_view_swizzle(PIPE_FORMAT_R8G8B8A8_UNORM, xyzw, &sw), "RGBA8 XYZW swizzle %#x", sw);
+   CHECK(sgx544_tex_view_swizzle(PIPE_FORMAT_B8G8R8X8_UNORM, xyzw, &sw), "BGRX8 XYZW has no swizzle");
+   CHECK(sw == (0x8000u | PIPE_SWIZZLE_X | PIPE_SWIZZLE_Y << 3 | PIPE_SWIZZLE_Z << 6 |
+                PIPE_SWIZZLE_1 << 9),
+         "BGRX8 XYZW swizzle %#x", sw);
+   CHECK(sgx544_tex_view_swizzle(PIPE_FORMAT_R8G8B8X8_UNORM, xyzw, &sw), "RGBX8 XYZW has no swizzle");
+   CHECK(sw == (0x8000u | PIPE_SWIZZLE_X | PIPE_SWIZZLE_Y << 3 | PIPE_SWIZZLE_Z << 6 |
+                PIPE_SWIZZLE_1 << 9),
+         "RGBX8 XYZW swizzle %#x", sw);
+   CHECK(sgx544_tex_view_swizzle(PIPE_FORMAT_B8G8R8X8_UNORM, zyxw, &sw), "BGRX8 ZYXW has no swizzle");
+   CHECK(sw == (0x8000u | PIPE_SWIZZLE_Z | PIPE_SWIZZLE_Y << 3 | PIPE_SWIZZLE_X << 6 |
+                PIPE_SWIZZLE_1 << 9),
+         "BGRX8 ZYXW swizzle %#x", sw);
+   CHECK(sgx544_tex_view_swizzle(PIPE_FORMAT_B8G8R8X8_UNORM, xyza1, &sw), "BGRX8 XYZ1 has no swizzle");
+   CHECK(sw == (0x8000u | PIPE_SWIZZLE_X | PIPE_SWIZZLE_Y << 3 | PIPE_SWIZZLE_Z << 6 |
+                PIPE_SWIZZLE_1 << 9),
+         "BGRX8 XYZ1 swizzle %#x", sw);
+}
+
 /* the layout and pitch of a linear 2D surface: layout 3 when the pitch is the width rounded
  * to 8 texels, layout 6 with the pitch otherwise; pitches it can't carry are refused */
 static void
@@ -631,6 +664,7 @@ main(void)
    test_refused();
    test_srgb_formats();
    test_pipe_state();
+   test_view_swizzle();
    test_linear_layout();
    test_imported_strided();
    if (failures) {

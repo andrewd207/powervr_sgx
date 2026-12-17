@@ -10,6 +10,7 @@
  */
 #include <string.h>
 
+#include "util/format/u_format.h"
 #include "util/u_math.h"
 
 #include "sgx_tex544.h"
@@ -418,6 +419,24 @@ sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler
    };
    return sgx544_tex_words_raw(&f, minify(prsc->width0, first), minify(prsc->height0, first), &s,
                                base, t);
+}
+
+bool
+sgx544_tex_view_swizzle(enum pipe_format format, const uint8_t swz[4], uint16_t *out)
+{
+   unsigned sw[4] = {swz[0], swz[1], swz[2], swz[3]};
+
+   if (util_format_get_blocksize(format) == 4 && !util_format_has_alpha(format) &&
+       !util_format_is_depth_or_stencil(format) &&
+       util_format_description(format)->channel[3].type == UTIL_FORMAT_TYPE_VOID)
+      for (unsigned c = 0; c < 4; c++)
+         if (sw[c] == PIPE_SWIZZLE_W)
+            sw[c] = PIPE_SWIZZLE_1;
+   if (sw[0] == PIPE_SWIZZLE_X && sw[1] == PIPE_SWIZZLE_Y && sw[2] == PIPE_SWIZZLE_Z &&
+       sw[3] == PIPE_SWIZZLE_W)
+      return false;
+   *out = 0x8000u | sw[0] | sw[1] << 3 | sw[2] << 6 | sw[3] << 9;
+   return true;
 }
 
 bool

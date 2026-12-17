@@ -203,6 +203,8 @@ struct sgx_usse2_spec {
     * (nir_lower_tex's lower_srgb), and the units whose texel's channel order is
     * not the colour's (sgx544_tex_raw_is_colour: the compiler's tex_bgra bit) */
    uint32_t srgb, not_bgra;
+   /* the sampler view swizzles of the units, with an X format's alpha forced to 1 */
+   uint16_t swz[SGX_SPEC_TEX_UNITS];
    bool specialised; /* made for a draw (the words are its); false: a trial at creation */
    uint32_t tex[SGX_SPEC_TEX_UNITS][SGX_SPEC_TEX_WORDS];
    /* the draw's blend epilogue (sgx544_blend_options); disabled when the

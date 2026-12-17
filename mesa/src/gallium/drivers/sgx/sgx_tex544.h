@@ -185,6 +185,12 @@ void sgx544_tex_decode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned 
 #define SGX544_STRIDED_PITCH_MAX_TEXELS      (1u << SGX544_STRIDED_PITCH_BITS)
 #define SGX544_LAYOUT_OVERRIDE_OFF             (-1)
 
+/* The swizzle a sampler view's texel gets, as the 12-bit view-swizzle code the driver's
+ * shaders use (0x8000 | r | g<<3 | b<<6 | a<<9), or false for XYZW.  An X8 colour format
+ * (4 bytes, no alpha, channel 3 void) reads its X byte as alpha, which GL reads as 1: the
+ * X byte is replaced by PIPE_SWIZZLE_1. */
+bool sgx544_tex_view_swizzle(enum pipe_format format, const uint8_t swz[4], uint16_t *out);
+
 /* T3 */
 #define SGX544_T3_B13_SHIFT              13 /* set in every scene seen */
 #define SGX544_T3_B13_FLAG               BIT(SGX544_T3_B13_SHIFT)

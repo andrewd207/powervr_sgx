@@ -4388,6 +4388,7 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 #define S2_SPILL_PAIR_REGS       2u       /* the spill pair: the base, then the offset (the prologue's temporary) */
 #define S2_SPILL_BASE_REG        0u       /* S2_SPILL n: the base */
 #define S2_SPILL_OFFSET_REG      1u       /* S2_SPILL n: the offset */
+#define S2_SPILL_PAD_SET_REGS    2u       /* the dummy second iteration after one set: a pair */
 #define S2_WORD_BITS             32u
 #define S2_SPILL_LOCAL_SLOT_SHIFT     16u /* `l` offset register: the slot bytes in the high half */
 #define S2_SPILL_LOCAL_SLOT_MIN_BYTES 16u /* S, a multiple of 16 (usse2-isa.md) */
@@ -5091,12 +5092,27 @@ static int s2_dump(struct s2_ctx *s, const struct sgx_shader *out);
 /* a pixel task's pa registers, as s2_finish() reports them (sgx_shader.n_pa) */
 static unsigned s2_pixel_pa_regs_used(struct s2_ctx *s);
 
-/* SGX_SPILL_MIN_PA: a spilling program of plain iterations whose pa it pads */
+/* the pa a spilling program of plain iterations is padded to: a second iteration
+ * (spill_pad_one_set) after one set, or SGX_SPILL_MIN_PA's count; else its own */
+static unsigned
+s2_spill_padded_pa(const struct s2_ctx *s)
+{
+   const struct sgx_compile_options *o = s->c->opts;
+   unsigned n = s->c->n_pa_inputs;
+
+   if (!s->spill_keyed || s->n_samples || s->n_dep || !s->c->n_iters)
+      return n;
+   if (o->spill_pad_one_set && s->c->n_iters == 1)
+      n = ALIGN_POT(n, S2_LANES) + S2_SPILL_PAD_SET_REGS;
+   if (o->spill_min_pa)
+      n = MAX2(n, ALIGN_POT(o->spill_min_pa, S2_LANES));
+   return n;
+}
+
 static bool
 s2_spill_pads_pa(const struct s2_ctx *s)
 {
-   return s->spill_keyed && s->c->opts->spill_min_pa && !s->n_samples && !s->n_dep &&
-          s->c->n_iters && s->c->n_pa_inputs < s->c->opts->spill_min_pa;
+   return s2_spill_padded_pa(s) > s->c->n_pa_inputs;
 }
 
 static unsigned
@@ -5104,10 +5120,10 @@ s2_pixel_pa_regs(struct s2_ctx *s)
 {
    unsigned n = s2_pixel_pa_regs_used(s);
 
-   /* (the spill pair is two temporaries, not pa: s2_allocate); SGX_SPILL_MIN_PA (an A/B
-    * knob) pads a spilling program's pa with a dummy iteration (s2_spill_pad_pa) */
+   /* (the spill pair is two temporaries, not pa: s2_allocate); a spilling program of one set
+    * gets a dummy second iteration (s2_spill_padded_pa) */
    if (s2_spill_pads_pa(s))
-      n = MAX2(n, ALIGN_POT(s->c->opts->spill_min_pa, S2_LANES));
+      n = MAX2(n, s2_spill_padded_pa(s));
    return n;
 }
 
@@ -5936,8 +5952,8 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          .flat = it->flat,
       };
    }
-   /* SGX_SPILL_MIN_PA: the last set iterated again into the padding, a second DOUTI the
-    * program never reads */
+   /* a spilling program's padding (s2_spill_padded_pa): the last set iterated again into it,
+    * a second DOUTI the program never reads */
    if (s2_spill_pads_pa(s) && out->n_iters < ARRAY_SIZE(out->iters)) {
       const struct sgx_iter *last = &c->iters[c->n_iters - 1];
       unsigned regs = out->n_pa - c->n_pa_inputs;

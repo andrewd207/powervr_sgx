@@ -1093,6 +1093,45 @@ Two A/B knobs for a spilling fragment program (driver env, compiler options):
 
 Both leave non-spilling programs alone.
 
+### Tenth round (2026-12-17): one iterated set is the trigger
+
+Tablet A/B (e65fdb9a), on `mat3_dynamic_write_static_read` (M) and
+`nested_tricky_dataflow_1` (N):
+
+| run | temps / pa | sets (DOUTIs) | M | N |
+|---|---|---|---|---|
+| baseline | 24 / 4 | 1 | hang | hang |
+| `SGX_SPILL_MIN_PA=6` | 22 / 6 | 2 | pass (1.7 s) | pass (0.46 s) |
+| `SGX_SPILL_MAX_TEMPS=22` | 22 / 4 | 1 | hang | hang |
+
+**A spilling pixel program with one iterated set hangs the GPU on its first job; the
+same program with a second iteration (a pair it never reads) runs.** **hardware**
+(two programs, three runs each, plus the three two-set controls). The temporaries
+count and where the spill pair sits are not it (the Ninth round's moved pair, and
+MAX_TEMPS=22, still hang).
+
+The cause is **unknown**. What it fits, **guessed**: an `l` access's instance slot
+comes from the hardware (the region from 4 x g45 + g17 in our base, the instance
+within the region from the S in the offset's high half: "Seventh round"), so the
+hardware numbers pixel instances for `l` accesses itself. If that numbering, or the
+instance's local-memory allocation, depends on the task's iteration setup (the pixel
+control word's two-DOUTI bits b22/b24/b25, set only with two or more DOUTIs), a
+one-DOUTI task would get no valid slot and the store or load would never complete:
+a hang, not a fault, as seen. Nothing here tests that reading.
+
+The stock compiler: our clean-room material doesn't say whether any of its spilling
+shaders iterate one set. The u1 `vld_tmp`/`vst_tmp` words in usse2-isa.md show the
+scratch base made in a secondary program, not the iterations. **open** (a question
+for the spec side).
+
+Now the default: a spilling fragment program of plain iterations (no samples, no
+dependent reads) with one set gets a second iteration of the same set into the next
+pair (`spill_pad_one_set`, set by the driver). The window budget counts the pair, so
+the temporaries drop by two. `SGX_SPILL_MIN_PA=0` turns the padding off and
+`SGX_SPILL_MIN_PA=N` pads to N instead; `SGX_SPILL_MAX_TEMPS` stays an A/B knob.
+Open: a spilling program with no iteration at all, or one whose only DOUTI is a
+sample, is not padded and untested.
+
 ## Group B: calibration
 
 | probe | body | measures |

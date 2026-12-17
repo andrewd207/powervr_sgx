@@ -6210,9 +6210,11 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        * 23:9,24:4,18:0,45:0) */
       if (opts.spill && spill_mode_a_key())
          spill_key_parse(&opts);
-      /* A/B knobs for a spilling program (sgx2-spilling.md, "Ninth round"): SGX_SPILL_MIN_PA=N
-       * pads its pa to N with a second iteration; SGX_SPILL_MAX_TEMPS=N spills until its
-       * temporaries are at most N */
+      /* a spilling program of one iterated set gets a second (sgx2-spilling.md, "Tenth
+       * round"). A/B knobs: SGX_SPILL_MIN_PA=N pads its pa to N with a second iteration
+       * instead (0: no padding); SGX_SPILL_MAX_TEMPS=N spills until its temporaries are at
+       * most N */
+      opts.spill_pad_one_set = opts.spill && !getenv("SGX_SPILL_MIN_PA");
       if (opts.spill && getenv("SGX_SPILL_MIN_PA"))
          opts.spill_min_pa = MIN2((unsigned)atoi(getenv("SGX_SPILL_MIN_PA")), SPILL_KNOB_REGS_MAX);
       if (opts.spill && getenv("SGX_SPILL_MAX_TEMPS"))

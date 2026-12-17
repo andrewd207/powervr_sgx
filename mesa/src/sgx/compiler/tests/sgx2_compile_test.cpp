@@ -3190,6 +3190,8 @@ constexpr unsigned PIXEL_WINDOW_REGS = 28;
 constexpr unsigned SPILL_SLOT_MIN_BYTES = 16; /* the `l` form's S, a multiple of 16 */
 constexpr unsigned SPILL_PAIR_REGS = 2;      /* the spill base and offset, the window's top temporaries */
 constexpr unsigned PRESSURE_VARYING_PA_REGS = 4; /* the pressure shader's one vec4 varying */
+constexpr unsigned SPILL_PAD_SET_REGS = 2;     /* the second iteration after one set */
+constexpr unsigned PADDED_ITERATIONS = 2;      /* the one set and its dummy */
 constexpr unsigned PIXEL_PA_MIN_REGS = 2;
 /* the values of a pressure shader: each vec4 takes two pairs */
 constexpr unsigned SPILL_REGS_PER_VALUE = 4;
@@ -3322,6 +3324,23 @@ TEST_F(sgx2_spill_test, one_douti_keeps_the_pair_out_of_pa)
       for (size_t at = 0; (at = t.find(pa, at)) != std::string::npos; at += pa.size())
          EXPECT_TRUE(at + pa.size() < t.size() && isdigit((unsigned char)t[at + pa.size()])) << pa << " named:\n" << t;
    }
+}
+
+/*
+ * The default (spill_pad_one_set): one iterated set gets a second iteration, a pair the
+ * program never reads, since a spilling task with one DOUTI hung the GPU. The window's
+ * registers stay within 28.
+ */
+TEST_F(sgx2_spill_test, one_set_gets_a_second_iteration)
+{
+   extra_opts.spill_pad_one_set = true;
+   expect_spilled_within_window(40 / SPILL_REGS_PER_VALUE);
+   std::string t = text();
+   ASSERT_EQ(out.n_iters, PADDED_ITERATIONS) << t;
+   EXPECT_EQ(out.n_pa, PRESSURE_VARYING_PA_REGS + SPILL_PAD_SET_REGS) << t;
+   EXPECT_EQ(out.iters[1].set, out.iters[0].set);
+   EXPECT_EQ(out.iters[1].pa, PRESSURE_VARYING_PA_REGS);
+   EXPECT_EQ(out.iters[1].regs, SPILL_PAD_SET_REGS);
 }
 
 /* without the option, the same shader is over the window: spilling is what makes it fit */

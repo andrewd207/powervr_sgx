@@ -2222,6 +2222,86 @@ TEST_F(sgx2_dep_wrap_test, plain_sample_beside_a_computed_one_is_dependent_too)
    EXPECT_EQ(frc, 4u) << text();
 }
 
+static unsigned
+count_of(const std::string &t, const char *what)
+{
+   unsigned n = 0;
+
+   for (size_t at = t.find(what); at != std::string::npos; at = t.find(what, at + 1))
+      n++;
+   return n;
+}
+
+/* a blur's taps: more reads than the pa window. Every read of the unit names the one state quad,
+ * each texel is unpacked after its wait, and the reads take the window's pairs again in turn */
+TEST_F(sgx2_dep_wrap_test, many_reads_of_one_unit_share_a_quad_and_take_pairs_again)
+{
+   static const unsigned taps = 9;
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   words[0][0] = DEP_WRAP_T0_REPEAT;
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   extra_opts.dep_state_sa = true;
+   extra_opts.uniform_immediates = true;
+   nir_def *sum = NULL;
+   for (unsigned k = 0; k < taps; k++) {
+      nir_def *c = nir_fadd(&b, nir_load_var(&b, uv),
+                            nir_imm_vec2(&b, 0.01f * ((float)k - taps / 2), 0.0f));
+      nir_def *t = nir_fmul_imm(&b, tex_of(b, smp, c), 1.0f / taps);
+
+      sum = sum ? nir_fadd(&b, sum, t) : t;
+   }
+   colour(sum);
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+
+   EXPECT_EQ(count_of(t, "smp.2d"), taps) << t;
+   EXPECT_EQ(count_of(t, ", sa0\n"), taps) << t; /* the one quad */
+   EXPECT_EQ(out.n_dep_sa, 4u);
+   EXPECT_EQ(out.dep_read_unit[0], 0u);
+   /* the varying's pair and the window's four */
+   EXPECT_EQ(out.n_pa, 10u) << t;
+   EXPECT_EQ(t.find("pa10"), std::string::npos) << t;
+   EXPECT_EQ(count_of(t, "smp.2d pa2, pa2"), 3u) << t;
+   /* each texel's bytes come out before the next read writes a coordinate */
+   EXPECT_EQ(t.find("smp.2d pa2, pa2, sa0\nwdf\nor pa"), std::string::npos) << t;
+}
+
+/* one unit more than the state quads the secondary writes */
+#define DEP_TEST_UNITS_PAST_QUADS (SGX_DEP_SA_MAX / SGX_DEP_TEX_WORDS + 1)
+
+/* reads of more units than the secondary has state quads for are refused, said so */
+TEST_F(sgx2_dep_wrap_test, reads_of_five_units_refused)
+{
+   static const unsigned units = DEP_TEST_UNITS_PAST_QUADS;
+   uint32_t five[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {};
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_def *sum = NULL;
+
+   for (unsigned k = 0; k < units; k++) {
+      nir_variable *s = var(nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+      nir_def *t;
+
+      s->data.binding = k;
+      five[k][1] = words[0][1];
+      t = tex_of(b, s, nir_fadd_imm(&b, nir_load_var(&b, uv), 0.25f));
+      sum = sum ? nir_fadd(&b, sum, t) : t;
+   }
+   extra_opts.tex_bgra = BITFIELD_MASK(units);
+   extra_opts.dep_tex_mask = BITFIELD_MASK(units);
+   extra_opts.dep_tex_words = five;
+   extra_opts.dep_state_sa = true;
+   extra_opts.uniform_immediates = true;
+   colour(sum);
+   EXPECT_FALSE(compile());
+   EXPECT_NE(std::string(out.log).find("texture units"), std::string::npos) << out.log;
+}
+
 /*
  * A cube read at a computed coordinate, and a bias or an lod: smp.3d for a cube, with the lod mode
  * and a second source for the value (usse2-isa.md "The mode field"; probable, no run yet). The

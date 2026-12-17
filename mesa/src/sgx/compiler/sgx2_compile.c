@@ -315,7 +315,15 @@ struct s2_vreg {
 #define S2_SMP_LOD_EXPLICIT   2u /* ... explicit lod (3 is gradients) */
 #define S2_DEP_CUBE_COORD_REGS 4u /* a cube's three coordinates, padded to a pair */
 #define S2_DEP_LOD_REGS       2u /* the bias or lod value's pair */
-#define S2_DEP_READS_MAX      4u
+/* a program's dependent reads: each is its own smp and wdf. Up to S2_DEP_PA_WINDOW_READS of them
+ * each keep a pair of their own (the form that ran); a program with more unpacks every texel right
+ * after its wait and takes the pairs of that window again in turn */
+#define S2_DEP_READS_MAX      32u
+#define S2_DEP_PA_WINDOW_READS 4u
+#define S2_DEP_PA_WINDOW_REGS (S2_DEP_PA_WINDOW_READS * S2_DEP_COORD_REGS)
+/* the state quads in sa: one per texture unit the reads name, reads of one unit sharing it (the
+ * stock form names one quad for every read, usse2-isa.md "0x1c, dependent reads") */
+#define S2_DEP_STATE_QUADS_MAX (SGX_DEP_SA_MAX / S2_DEP_TEX_STATE_REGS)
 #define S2_DEP_PAD_NOPS       2u /* the SGX_DEP_VARIANT_PAD probe */
 
 enum s2_val_kind {
@@ -425,7 +433,10 @@ struct s2_ctx {
    unsigned dep_pa_next; /* the first pa register past the dependent reads' coordinates, texels and lod values */
    unsigned dep_sa_base, n_dep_sa; /* the sa words a dependent read's state is (dep_state_sa) */
    uint32_t dep_sa[SGX_DEP_SA_MAX];
-   uint8_t dep_read_unit[S2_DEP_READS_MAX]; /* the sampler unit of each read */
+   uint8_t dep_read_unit[S2_DEP_STATE_QUADS_MAX]; /* the sampler unit of each state quad in sa */
+   unsigned n_dep_quads; /* the state quads in sa (dep_state_sa) */
+   bool dep_eager; /* more reads than the pa window: each texel is unpacked after its wait */
+   unsigned dep_pa_top; /* one past the highest pa register a dependent read uses */
    /* pair scheduling: one key per vreg pair, its first in vreg_key_base */
    unsigned *vreg_key_base;
    unsigned n_keys;
@@ -877,6 +888,19 @@ s2_f16_varying(struct s2_ctx *s, unsigned h)
 }
 
 static struct s2_ref s2_dep_u8_channel(struct s2_ctx *s, unsigned pa, unsigned byte, int *conv);
+
+/* channel comp of a dependent read's texel (an S2_VAL_DEPTEXEL value) as F32, unpacked once */
+static struct s2_ref
+s2_dep_texel_channel(struct s2_ctx *s, const struct s2_val *v, unsigned comp)
+{
+   /* the texel is one register of packed bytes in storage order (hardware, SGX_DEP_RAW); a unit
+    * that returns blue first holds the shader's red in byte 2 */
+   return s2_dep_u8_channel(s, v->n,
+                            s->c->opts->dep_u8_map[0] ? s->c->opts->dep_u8_map[comp] - '0' :
+                            s->c->opts->tex_bgra >> v->comp & 1 ? s2_bgr_channel[comp] : comp,
+                            &s->dep_conv[v->k[0]][comp]);
+}
+
 static struct s2_ref
 s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
 {
@@ -905,10 +929,7 @@ s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
    case S2_VAL_DEPTEXEL:
       /* the texel is one register of packed bytes in storage order (hardware, SGX_DEP_RAW); a unit
        * that returns blue first holds the shader's red in byte 2 */
-      return s2_dep_u8_channel(s, v->n,
-                               s->c->opts->dep_u8_map[0] ? s->c->opts->dep_u8_map[comp] - '0' :
-                               s->c->opts->tex_bgra >> v->comp & 1 ? s2_bgr_channel[comp] : comp,
-                               &s->dep_conv[v->k[0]][comp]);
+      return s2_dep_texel_channel(s, v, comp);
    default:
       sgx_fail(s->c, "USSE2: use of a value with no register (ssa %u)", ls->ssa->index);
       return s2_ref(S2_K, 0);
@@ -2491,6 +2512,7 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
       unsigned wm = nir_intrinsic_write_mask(in) << nir_intrinsic_component(in);
       nir_legacy_src ls = nir_legacy_chase_src(&in->src[0]);
       if (ls.is_ssa && s->vals[ls.ssa->index].kind == S2_VAL_DEPTEXEL &&
+          !s->dep_eager &&
           wm == SGX2_ISA_MOVE_WMASK_VAL_XYZW && !nir_intrinsic_component(in) &&
           s->c->opts->tex_bgra >> s->vals[ls.ssa->index].comp & 1) {
          /* as a PDS texel: the packed bytes are the colour's order, so they are moved to o0 */
@@ -2727,9 +2749,13 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    struct sgx_ctx *c = s->c;
    unsigned unit = tex->texture_index;
 
-   if (s->n_samples || s->n_dep == S2_DEP_READS_MAX) {
-      sgx_fail(c, "USSE2: dependent reads and plain samples in one program, or more than %u "
-                  "dependent reads (each read takes its own pair and wait)", S2_DEP_READS_MAX);
+   if (s->n_samples) {
+      sgx_fail(c, "USSE2: a dependent read after a plain sample (a program's reads are all made "
+                  "dependent when one is, and this one was not seen as one beforehand)");
+      return;
+   }
+   if (s->n_dep == S2_DEP_READS_MAX) {
+      sgx_fail(c, "USSE2: more than %u dependent reads", S2_DEP_READS_MAX);
       return;
    }
    /* with no words given at all the program is a trial, made again for the draw's textures
@@ -2753,10 +2779,16 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
                                               : tex->op == nir_texop_txl
                                                    ? nir_tex_instr_src_index(tex, nir_tex_src_lod) : -1;
    const unsigned lod_regs = lod_i >= 0 ? S2_DEP_LOD_REGS : 0;
+   const unsigned pa_base = ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS);
    unsigned pa = c->opts->dep_pa0 && !s->n_dep && !cube && !lod_regs && c->n_pa_inputs <= S2_DEP_COORD_REGS
                     ? 0
-                    : MAX2(ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS), s->dep_pa_next);
+                    : MAX2(pa_base, s->dep_pa_next);
+   /* past the window, a program whose texels are unpacked after their waits takes its pairs again
+    * from the window's start: every earlier texel is in temporaries by now */
+   if (s->dep_eager && pa && pa + coord_regs + lod_regs > pa_base + S2_DEP_PA_WINDOW_REGS)
+      pa = pa_base;
    s->dep_pa_next = pa + coord_regs + lod_regs;
+   s->dep_pa_top = MAX2(s->dep_pa_top, s->dep_pa_next);
    s->pa_extra = MAX2(s->pa_extra, s->dep_pa_next);
    nir_legacy_src ls = nir_legacy_chase_src(&tex->src[ci].src);
 
@@ -2792,14 +2824,25 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
          sgx_fail(c, "USSE2: dependent-read state in sa needs uniforms as immediates (sa holds them otherwise)");
          return;
       }
-      unsigned base = c->opts->dep_state_sa_base + S2_DEP_TEX_STATE_REGS * s->n_dep;
+      /* one quad per unit: a later read of the unit names the quad the first one took */
+      unsigned q = 0;
 
-      state = s2_ref(S2_SA, base);
+      while (q < s->n_dep_quads && s->dep_read_unit[q] != unit)
+         q++;
+      if (q == s->n_dep_quads) {
+         if (q == S2_DEP_STATE_QUADS_MAX) {
+            sgx_fail(c, "USSE2: dependent reads of more than %u texture units (the secondary "
+                        "writes %u state words)", S2_DEP_STATE_QUADS_MAX, SGX_DEP_SA_MAX);
+            return;
+         }
+         for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++)
+            s->dep_sa[S2_DEP_TEX_STATE_REGS * q + k] = words[k];
+         s->dep_read_unit[q] = unit;
+         s->n_dep_quads++;
+         s->n_dep_sa = S2_DEP_TEX_STATE_REGS * s->n_dep_quads;
+      }
+      state = s2_ref(S2_SA, c->opts->dep_state_sa_base + S2_DEP_TEX_STATE_REGS * q);
       s->dep_sa_base = c->opts->dep_state_sa_base;
-      for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++)
-         s->dep_sa[S2_DEP_TEX_STATE_REGS * s->n_dep + k] = words[k];
-      s->dep_read_unit[s->n_dep] = unit;
-      s->n_dep_sa = S2_DEP_TEX_STATE_REGS * (s->n_dep + 1);
    } else if (c->opts->dep_state_in_pa) {
       state = s2_ref(S2_PA, c->opts->dep_state_pa);
       s->pa_extra = MAX2(s->pa_extra, c->opts->dep_state_pa + S2_DEP_TEX_STATE_REGS);
@@ -2855,6 +2898,15 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    s->vals[tex->def.index].k[0] = s->n_dep;
    s->dep_units |= BIT(unit);
    s->n_dep++;
+   /* a program with more reads than the window: the channels the shader reads are unpacked
+    * here, in the read's own block, so a later read may take its pair again */
+   if (s->dep_eager && s->vals[tex->def.index].kind == S2_VAL_DEPTEXEL) {
+      nir_component_mask_t used = nir_def_components_read(&tex->def);
+
+      for (unsigned k = 0; k < S2_VEC4; k++)
+         if (used & BIT(k))
+            s2_dep_texel_channel(s, &s->vals[tex->def.index], k);
+   }
 }
 
 /* a 2D read's coordinate that is not a varying's first components, whole (a computed or partial one):
@@ -5016,7 +5068,7 @@ s2_allocate(struct s2_ctx *s)
       /* the pa registers sit at the window's top: temporaries plus the
        * iterated inputs must fit the window, not just its temporaries */
       unsigned pa = MAX2(MAX2(s->c->n_pa_inputs, S2_WINDOW_PA_PAIR_REGS),
-                         s->dep_pa_next);
+                         s->dep_pa_top);
 
       if (top + pa > s2_pixel_window_regs(s))
          sgx_fail(s->c, "USSE2: the program needs %u temporaries and %u pa "
@@ -5151,7 +5203,7 @@ s2_pixel_pa_regs_used(struct s2_ctx *s)
       return s->colour_regs + regs * s->n_samples;
    }
    return s->n_dep ? MAX2(ALIGN_POT(s->c->n_pa_inputs, S2_DEP_COORD_REGS) +
-                             S2_DEP_COORD_REGS * s->n_dep,
+                             S2_DEP_COORD_REGS * MIN2(s->n_dep, S2_DEP_PA_WINDOW_READS),
                           s->pa_extra)
                    : s->c->n_pa_inputs;
 }
@@ -6072,6 +6124,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
             s.n_tex_instrs++;
 
    s.all_dep = c->opts->dep_force || s2_any_computed_coord(impl);
+   s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
    s2_emit_cf_list(&s, &impl->body);
    if (!c->failed)
       s2_emit_colour(&s);

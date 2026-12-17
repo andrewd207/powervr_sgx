@@ -141,6 +141,9 @@ uint32_t sgx544_doutu_w0(const struct sgx544_code_heap *h, uint32_t use_va, unsi
 /* DOUTU src1 row r, the selects of a secondary or primary */
 uint32_t sgx544_pds_doutu(unsigned row);
 
+/* a pixel secondary of n values' state word, its data words declared (SGX_PDS_SEC_UNSIZED=1:
+ * the address alone, the old word, for A/B runs) */
+uint32_t sgx544_pixel_secondary_word(uint32_t pds_va, unsigned n);
 void sgx544_bg_block(uint32_t secondary_va, uint32_t pctl, uint32_t primary_va,
                      unsigned w, unsigned h, uint32_t out[SGX544_BG_WORDS]);
 /* The tiling of a w x h target (sgx544_words.h, the region array) */
@@ -321,6 +324,10 @@ unsigned sgx544_ta_wk_pds(uint32_t douta0, uint32_t douta1, uint32_t task_w0,
  * nop_w0, HALT; the words, 0 if n is 0 or past SGX544_SECONDARY_SA_MAX */
 unsigned sgx544_pixel_secondary(const uint32_t *vals, unsigned first_reg, unsigned n,
                                 uint32_t nop_w0, uint32_t *out);
+/* the same with each value's own sa register, regs[k] (sparse: a dependent read's state words
+ * and a spilling program's scratch base) */
+unsigned sgx544_pixel_secondary_regs(const uint32_t *vals, const uint8_t *regs, unsigned n,
+                                     uint32_t nop_w0, uint32_t *out);
 /* DOUTU of row 0 (word 1 0), HALT */
 unsigned sgx544_ta_doutu_pds(uint32_t task_w0, uint32_t out[SGX544_TA_DOUTU_PDS_WORDS]);
 /* the vertex program fetching n streams into the task at task_w0; its data

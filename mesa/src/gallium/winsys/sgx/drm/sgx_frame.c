@@ -1098,6 +1098,7 @@ ctx_free(struct sgxws_ctx *c)
    for (unsigned v = 0; v < 2; v++)
       sgxws_bo_free(c->dev, &c->code_hold[v]);
    sgxws_bo_free(c->dev, &c->vis_bo);
+   sgxws_bo_free(c->dev, &c->spill_bo);
    free(c->pds_pix.memo);
    free(c->last_u);
    c->dev->kif->ctx_fini(c);

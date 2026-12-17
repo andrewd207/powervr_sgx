@@ -3995,6 +3995,65 @@ probe page and read back (**hardware**, 2026-12-11):
 Why the extra unit without moe (a default pre-increment, as the SGX545 docs describe the
 increment modes) is a **guess**; the microkernel can write every access with `[moe]` and
 base + 4·i.
+
+### Loads and stores from a pixel task (C 2026-12-17, hardware)
+
+Run as o0 probes of the `--copy` round's pixel task (blit a31-spill, `--probe-page-reg`:
+the probe page's address in a temporary by a `limm`; probes in
+`drm/tests/usse-probe/spill/`, results in sgx2-spilling.md, "Group A through r6"):
+
+- **Round trips work** (**hardware**): `st` then `ld` of the same dword in `a` and `l`
+  mode, with or without a `wdf` or two `nop`s between, return the stored value on every
+  pixel, no fault.
+- **The moe rule holds in a pixel task** (**hardware**, N1): `st.a.d base, #0` without
+  `[moe]` lands at base + 4, as the EDM-task rule above says.
+- **Another instance's `a`-mode store is visible within the same job** (**hardware**, X1):
+  a load of a shared dword, then a store to it, read 0 on 512 of 4096 pixels and
+  (probably) the other instances' stored value on the rest. Instances are not isolated
+  through memory; `a` mode with a fixed address is shared scratch.
+- **Stores reach memory only when the system-level cache is written back**
+  (**hardware**, M1): the page read by the CPU right after the job is empty; after the
+  next job's kick (whose `SLC_CTRL_FLUSH_INV` the driver writes) the stores are there.
+  The GPU's own loads see them at once.
+- **The base field with r16 and `rpt=8` is open** (**hardware**, R16a): `st.a.d r16, #0,
+  r0 [moe rpt=8]` (`80040000 f0227000`, the base 16 in l14-20) faulted at page 0xcafe0000
+  (address 0xcafe0050), r7's value, though r16 held the page (`or o0, r16` read it). Either
+  the field is narrower than l14-20 for temporaries, or the repeat steps the base too. A
+  base inside the repeat's range (A5rg: base r6, `rpt=8` into r0-r7) is overwritten by
+  the load, as expected. The single-dword probes B8, B12, B15 and B16 and the repeats R8a
+  and R8l settle it.
+- **The base field reaches r16; a repeat steps the base** (**hardware** for the first, B8,
+  B12, B15 and B16 at window 20 all pass; **probable** for the second): R8a's `rpt=8` with
+  base r8 faulted at r9's value (-1.0f) + 0x50, as ISA.md's MOE rule predicts (with `moe`
+  every operand, src0 the base included, steps by the MOE increments, 1 at program start).
+  Probes Q1-Q6 (sgx2-spilling.md, "Third round") test it and the `smlsi` form that holds the
+  base.
+- **A repeat steps the base register, not the offset** (**hardware**, Q1, Q3, window 20,
+  base r8, `--probe-page-reg2` setting r9): `st.a.d r8, #0, r0 [moe rpt=2]` wrote
+  iteration 1 through r9 (r9 = page: both at dword 0; r9 = page + 0x100: dword 64), at the
+  same immediate offset. Without `moe` (Q3) iteration 0 went to r8 + 4 and iteration 1 to
+  r9 + 8: the base still steps, and the no-moe address is base + 4·(offset + 1 + i).
+- **`smlsi` with a zero src0 increment holds the base** (**hardware**, Q4): after `smlsi #0,
+  #0, #0, #1` both iterations went through r8 to dword 0 (the second over the first): the
+  address doesn't step by itself.
+- **An immediate offset doesn't step, even with `smlsi`'s src1 increment** (**hardware**,
+  Q5: `smlsi #0, #0, #1, #1` also put both at dword 0). Whether a register offset steps
+  (Q9), or the pre/post-increment flags h8/h9 step the address or write the base back (Q7,
+  Q8), is open. Until one of them works, a repeat can't address consecutive dwords from one
+  base: spill and reload one dword a word.
+- **The system-level cache flush after a job makes stores visible to the CPU at once**
+  (**hardware**, M1 on the `slc_flush_done` module: the page held round 1's stores after
+  round 1; renders, textures and four dEQP cases unchanged).
+- **Cross-instance visibility, counted** (**hardware**, X1 with the histogram): in round 1,
+  505 of 4096 pixels read 0 and 3591 read another instance's 0xcafe0030; the zero readers
+  are the first 8 x 8 blocks shaded. Round 2: 0xcafe0030 everywhere.
+- **`l` mode is not per instance on the SGX544** (**hardware**, A2g: one `st.l.d` and
+  `ld.l.d`, no moe, page kept): at 32, 64 and 128 square the page held one dword, the
+  same for every instance. (The SGX545 offsets `l` per instance.) A per-instance scratch
+  address is the program's to make, from the special registers (sgx2-spilling.md, "Fifth
+  round").
+- **The post- and pre-increment flags (h9, h8) and a register offset with `smlsi`'s src1
+  increment step nothing** (**hardware**, Q7-Q9): the base wasn't written back either.
 ### Varyings: the iteration list (C 2026-12-15)
 
 **Status: spec side. Nothing here has run on the GPU.** How a fragment program tells

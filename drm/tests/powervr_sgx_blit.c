@@ -153,6 +153,31 @@
  *              check wants the source texel, and the channel order found is printed
  *   --sec-probe=FILE (SGX544, a probe tool) the secondary task becomes FILE's words (the
  *              --probe format), so a probe can fill sa with limm before the pixel task
+ *   --probe-page-sa=N (SGX544, a probe tool) a zeroed page (PROBE_PAGE_BYTES, 1 MiB) for the
+ *              probe's loads and stores, its address in saN through a DOUTA of the secondary
+ *              PDS program (pixel control b17 set too); after the render the page's nonzero
+ *              dwords are printed (`probe page dword I (+0xB): 0xV`, then the count)
+ *   --probe-page-reg=N (SGX544, a probe tool) the same page, its address in rN (r0-r127) by a
+ *              `limm rN, #page [skipinv]` the blit adds before the probe's words: no
+ *              secondary program, no b17 (use it where --probe-page-sa's secondary faults)
+ *   --probe-page-keep the page zeroed once, not every round: with -n 2 the report after round 2
+ *              shows what round 1 stored once the next kick's cache flush wrote it back
+ *   --probe-page-reg2=M:OFF a second register, rM = the page + OFF bytes (a second limm)
+ *   --probe-page-align=BYTES the page registers (and the secondary's value) get the page's first
+ *              address aligned to BYTES (a power of two), so a probe can OR an offset in
+ *   --probe-dump-file=PATH the probe's target words to PATH (o0 rotated as reported), and its
+ *              layout: quads holding one value or four, 8 x 8 blocks holding one, the first block
+ *   --probe-reps=N (a probe tool) the render N times (1..PROBE_REPS_MAX); prints the wall time of
+ *              each submit-and-wait as min, median and max, and, when the module samples job
+ *              times (a31-gputime's module: the blit sets its job_timing parameter for the
+ *              reps; debugfs pvrsgx_job_times), the SGX_CR_TIMER deltas of the jobs those
+ *              renders made per kind of job and timer bank, in ticks and microseconds
+ *              (GPU_TIMER_HZ, 18.75 MHz); --probe-dump's report follows the last rep
+ *   --probe-times=PATH the debugfs file to read (default: the first
+ *              pvrsgx_job_times under /sys/kernel/debug/dri)
+ *   --probe-target=W (a probe tool) a W x W target (TA_TILE_PX steps, to 1024 for --copy,
+ *              TGT_PX_MAX for --ta) instead
+ *              of 64 x 64; the probe report counts its W x W pixels
  *   --probe=FILE[,init=FILE2], --probe-dump   (SGX544) hand-written USSE2 instructions in the
  *              render's pixel task (--ta r3d=1, implied), docs/porting/cores/sgx544-a31.md
  *              "Instruction probes": FILE's lines are LOW HIGH hex (one instruction a line;
@@ -1121,9 +1146,9 @@ static void print_words(const uint32_t *w, uint32_t n)
 #define USSE2_ST_R1_AT_R0_HIGH	0xf0220000u
 #define USSE2_WDF_LOW		0x00000000u	/* wdf */
 #define USSE2_WDF_HIGH		0xf9200000u
-#define PROBE_TARGET_PX		64u		/* the render's target, 64 x 64 pixels */
-#define PROBE_PIXELS		(PROBE_TARGET_PX * PROBE_TARGET_PX)
 #define PROBE_DUMP_STEP_PX	8u		/* --probe-dump's row and column, every 8 pixels */
+#define PROBE_QUAD_PX		2u		/* --probe-dump-file's layout: a 2 x 2 quad */
+#define PROBE_BLOCK_PX		8u		/* and an 8 x 8 block */
 #define PROBE_PIXEL_0		0u
 #define PROBE_SKIPINV_SHIFT	23
 #define PROBE_LIMM_WORDS	2u
@@ -1168,6 +1193,7 @@ static const uint32_t probe_nop_end[] = { 0x00000000, 0xf8040140 };	/* nop [end]
 
 static const char *probe_file, *probe_init_file;
 static int probe_dump;
+static const char *probe_dump_file;	/* --probe-dump-file=PATH */
 static uint32_t probe_inst[PROBE_WORDS_MAX], probe_inst_n, probe_init_reg[PROBE_INIT_MAX],
 		probe_init_val[PROBE_INIT_MAX], probe_init_n;
 static uint32_t probe_prog[PROBE_WORDS_MAX], probe_prog_n;	/* the task's whole program */
@@ -1185,6 +1211,89 @@ static uint32_t probe_slot;	/* the code object's slot this build takes */
 static const char *sec_probe_file;
 static uint32_t sec_probe_w[SEC_PROBE_WORDS_MAX], sec_probe_n;
 static struct buf secb;
+
+/*
+ * --probe-page-sa=N: a page for a probe's memory operations, its address in saN. The
+ * secondary PDS program delivers it as the driver's draw-time constants are (sgx544-a31.md,
+ * "Draw-time constants in sa: the pixel secondary program"): data row 0 the address and the
+ * DOUTA control word (the sa register from b8), row 1 the DOUTU of the nop task (word 1 = 2,
+ * the draw's; -b doutu|sec's word 1 overrides it), then the code: DOUTA row 0, DOUTU row 1, HALT. The pixel control word needs b17 for
+ * the pixel task to see it; --probe-page-sa sets it in background block word 1.
+ */
+#define PROBE_PAGE_BYTES	0x100000u	/* 1 MiB: room for per-instance slots of a 512 x 512 target */
+#define PROBE_PAGE_DWORDS	(PROBE_PAGE_BYTES / 4u)
+#define PROBE_PAGE_LIST_MAX	64u		/* nonzero dwords printed after the render */
+#define PROBE_SA_MAX		127u
+#define PROBE_PDS_ROW_WORDS	4u		/* a data row: DS0 word 0 and 1, then two unused */
+#define PROBE_PDS_DOUTA_ROW	0u
+#define PROBE_PDS_DOUTU_ROW	1u
+#define PROBE_PDS_DATA_ROWS	2u
+#define PROBE_PDS_CODE_WORD	(PROBE_PDS_ROW_WORDS * PROBE_PDS_DATA_ROWS)
+#define PROBE_PDS_WORDS		(PROBE_PDS_CODE_WORD + 3u)	/* DOUTA, DOUTU, HALT */
+#define PROBE_PDS_SRC2_VAL_DOUTA	24u	/* the working DOUTAs' src2 field (sgx544_words.h) */
+#define PROBE_PDS_SEL2_VAL	3u
+#define PROBE_PDS_SEL3_VAL	1u
+#define PROBE_PDS_DOUTU_W1_RAW_PIXEL	2u	/* the draw's pixel secondary's DOUTU word 1 (sgx544_words.h) */
+#define PROBE_DOUTA_CTL_REG_SHIFT	8	/* the DOUTA control word: the sa register from b8 */
+#define BG_PCTL_SECONDARY_FLAG	((uint32_t)BIT(17))	/* the pixel task sees the secondary's sa */
+#define BG_SECONDARY_WORD	0u		/* the background block's word 0: the secondary's state word */
+/* b27-31 of a PDS state word: the program's data words over 4 (sgx544_words.h); a two-row
+ * secondary left at 0 runs its second row as code */
+#define PDS_STATE_DATA_MASK		GENMASK(31, 27)
+#define PDS_STATE_DATA_UNIT_WORDS	4u
+static int probe_page_sa = -1;
+static uint32_t probe_page_align_bytes;	/* --probe-page-align=BYTES: the registers get the page's first address so aligned */
+
+/* the address the page registers and the secondary hand the probe */
+static uint32_t probe_page_addr(void);
+/*
+ * --probe-page-reg=N: the same page, its address put in rN by a `limm rN, #page [skipinv]` the
+ * blit adds to the probe after init='s limms: no secondary program, no b17.
+ */
+#define PROBE_PAGE_REG_MAX	127u	/* r0-r127; at window 12 only r0-r7 are the probe's, at 20 r0-r17 */
+static int probe_page_reg = -1;
+/*
+ * --probe-page-keep: the page is zeroed once, not before every round. The driver flushes and
+ * invalidates the system-level cache before each kick, not after a job, so a pixel task's
+ * stores can sit in that cache when the job completes; the next round's kick writes them back,
+ * and the page report after round 2 shows round 1's stores (-n 2).
+ */
+static int probe_page_keep;
+/*
+ * --probe-page-reg2=M:OFF: a second register, rM = the page + OFF bytes, by a second limm after
+ * --probe-page-reg's (for the repeat probes: which base register an iteration reads).
+ */
+static int probe_page_reg2 = -1;
+static uint32_t probe_page_reg2_off_bytes;
+static struct buf pageb;
+
+/*
+ * --probe-reps=N: the render N times, timed. The GPU timer (SGX_CR_TIMER, 0x0144) counts at
+ * the core clock / 16, 18.75 MHz at 300 MHz (sgx544-a31.md); the module samples it at each
+ * job's start and end with job_timing=1 and lists the last PVRSGX_GPUTIME_RING_ENTRIES jobs
+ * in debugfs pvrsgx_job_times, one line each:
+ *   id kind cores start_bank0 end_bank0 delta_bank0 start_core0 end_core0 delta_core0
+ *   start_core1 end_core1 delta_core1 start_ns end_ns delta_ns
+ */
+#define PROBE_REPS_MAX		255u		/* below the module's ring of 256 jobs */
+#define GPU_TIMER_HZ		18750000ull	/* SGX_CR_TIMER: 300 MHz / 16 */
+#define NSEC_PER_USEC		1000ull
+#define USEC_PER_SEC		1000000ull
+#define PROBE_TIMES_DIR		"/sys/kernel/debug/dri"
+#define PROBE_TIMES_NAME	"pvrsgx_job_times"
+#define PROBE_JOB_TIMING_PARAM	"/sys/module/powervr_sgx/parameters/job_timing"
+#define PROBE_TIMES_FIELDS	15		/* the fields of a job line */
+#define PROBE_TIMES_KIND_BYTES	16
+#define PROBE_TIMER_BANKS	3u		/* bank0, core0, core1 */
+#define PROBE_JOBS_MAX		256u		/* the module's ring, PVRSGX_GPUTIME_RING_ENTRIES */
+static unsigned probe_reps;
+/*
+ * --probe-target=W: the --copy transfer's target, W x W (TA_TILE_PX steps, up to
+ * PROBE_TARGET_PX_MAX: 4 MiB); a --ta render's stays within its region array's TGT_PX_MAX.
+ */
+#define PROBE_TARGET_PX_MAX	1024u
+static uint32_t probe_target_px;
+static const char *probe_times_file;
 
 static int sec_probe_load(void)
 {
@@ -1319,6 +1428,18 @@ static uint32_t probe_build(void)
 		sgxtex_usse2_limm(w, probe_init_reg[i], probe_init_val[i]);
 		probe_add(w[PROBE_LOW_WORD], w[PROBE_HIGH_WORD] | SKIPINV);
 	}
+	if (probe_page_reg >= 0) {	/* --probe-page-reg: the page's address in rN */
+		uint32_t w[PROBE_LIMM_WORDS];
+
+		sgxtex_usse2_limm(w, (uint32_t)probe_page_reg, probe_page_addr());
+		probe_add(w[PROBE_LOW_WORD], w[PROBE_HIGH_WORD] | SKIPINV);
+	}
+	if (probe_page_reg2 >= 0) {	/* --probe-page-reg2: rM = the page + OFF */
+		uint32_t w[PROBE_LIMM_WORDS];
+
+		sgxtex_usse2_limm(w, (uint32_t)probe_page_reg2, probe_page_addr() + probe_page_reg2_off_bytes);
+		probe_add(w[PROBE_LOW_WORD], w[PROBE_HIGH_WORD] | SKIPINV);
+	}
 	for (uint32_t i = 0; i < probe_inst_n; i += PROBE_WORDS_PER_INST)
 		probe_add(probe_inst[i], probe_inst[i + PROBE_HIGH_WORD]);
 	probe_add(sgxtex_copy_shader[PROBE_SHADER_OR], sgxtex_copy_shader[PROBE_SHADER_OR + PROBE_HIGH_WORD]);
@@ -1366,6 +1487,56 @@ static void probe_upload(uint32_t n)
 }
 
 /*
+ * --probe-dump-file: the target's words as they are (o0 rotated, as the report's) to PATH,
+ * row by row, and how the value is laid out: how many 2 x 2 quads hold one value and how many
+ * four different ones, and how many 8 x 8 blocks one value. A per-instance register reads as
+ * four values a quad; a per-quad one as one value a quad but not a block.
+ */
+static int block_same(const uint32_t *p, uint32_t x0, uint32_t y0, uint32_t side)
+{
+	for (uint32_t y = y0; y < y0 + side; y++)
+		for (uint32_t x = x0; x < x0 + side; x++)
+			if (p[y * tgt_px + x] != p[y0 * tgt_px + x0])
+				return 0;
+	return 1;
+}
+
+static void probe_layout(const uint32_t *p)
+{
+	uint32_t quads = 0, quad_same = 0, quad_distinct = 0, blocks = 0, block_one = 0;
+	FILE *f;
+
+	if (!probe_dump_file)
+		return;
+	f = fopen(probe_dump_file, "wb");
+	if (!f || fwrite(p, sizeof(*p), (size_t)tgt_px * tgt_px, f) != (size_t)tgt_px * tgt_px)
+		fprintf(stderr, "powervr_sgx_blit: --probe-dump-file %s: %s\n", probe_dump_file, strerror(errno));
+	if (f)
+		fclose(f);
+	for (uint32_t y = 0; y + PROBE_QUAD_PX <= tgt_px; y += PROBE_QUAD_PX)
+		for (uint32_t x = 0; x + PROBE_QUAD_PX <= tgt_px; x += PROBE_QUAD_PX) {
+			uint32_t a = p[y * tgt_px + x], b = p[y * tgt_px + x + 1];
+			uint32_t c = p[(y + 1) * tgt_px + x], d = p[(y + 1) * tgt_px + x + 1];
+
+			quads++;
+			quad_same += a == b && a == c && a == d;
+			quad_distinct += a != b && a != c && a != d && b != c && b != d && c != d;
+		}
+	for (uint32_t y = 0; y + PROBE_BLOCK_PX <= tgt_px; y += PROBE_BLOCK_PX)
+		for (uint32_t x = 0; x + PROBE_BLOCK_PX <= tgt_px; x += PROBE_BLOCK_PX) {
+			blocks++;
+			block_one += block_same(p, x, y, PROBE_BLOCK_PX);
+		}
+	printf("probe layout: %u/%u quads one value, %u/%u four values, %u/%u 8x8 blocks one value\n",
+	       quad_same, quads, quad_distinct, quads, block_one, blocks);
+	printf("probe layout: the first 8 x 8 block, row by row:");
+	for (uint32_t y = 0; y < PROBE_BLOCK_PX && y < tgt_px; y++)
+		for (uint32_t x = 0; x < PROBE_BLOCK_PX && x < tgt_px; x++)
+			printf(" %08x", p[y * tgt_px + x]);
+	printf("\n");
+}
+
+/*
  * After the render: pixel (0,0)'s value, and how many of the 64 x 64 equal it; with
  * --probe-dump, every distinct value and its count (the first 256 values: the colours a
  * probe writes are few).
@@ -1376,7 +1547,7 @@ static void probe_report(const struct buf *dst)
 	uint32_t val[PROBE_HISTOGRAM_WORDS], cnt[PROBE_HISTOGRAM_WORDS], n = 0, v = p[PROBE_PIXEL_0];
 	uint32_t same = 0, rest = 0;
 
-	for (uint32_t i = 0; i < PROBE_PIXELS; i++) {
+	for (uint32_t i = 0; i < tgt_px * tgt_px; i++) {
 		uint32_t k;
 
 		same += p[i] == v;
@@ -1391,22 +1562,49 @@ static void probe_report(const struct buf *dst)
 		}
 		cnt[k]++;
 	}
-	printf("probe: 0x%08x (%u/%u)\n", v, same, PROBE_PIXELS);
+	printf("probe: 0x%08x (%u/%u)\n", v, same, tgt_px * tgt_px);
+	probe_layout(p);
 	if (!probe_dump)
 		return;
 	/* the target is 64 x 64 words, row by row: a row and a column, for a value that varies */
 	printf("probe: row 0 at x = 0, 8, ... 56, 63:");
-	for (uint32_t x = 0; x < PROBE_TARGET_PX; x += PROBE_DUMP_STEP_PX)
+	for (uint32_t x = 0; x < tgt_px; x += PROBE_DUMP_STEP_PX)
 		printf(" %08x", p[x]);
-	printf(" %08x\n", p[PROBE_TARGET_PX - 1]);
+	printf(" %08x\n", p[tgt_px - 1]);
 	printf("probe: column 0 at y = 0, 8, ... 56, 63:");
-	for (uint32_t y = 0; y < PROBE_TARGET_PX; y += PROBE_DUMP_STEP_PX)
-		printf(" %08x", p[y * PROBE_TARGET_PX]);
-	printf(" %08x\n", p[(PROBE_TARGET_PX - 1) * PROBE_TARGET_PX]);
+	for (uint32_t y = 0; y < tgt_px; y += PROBE_DUMP_STEP_PX)
+		printf(" %08x", p[y * tgt_px]);
+	printf(" %08x\n", p[(tgt_px - 1) * tgt_px]);
 	for (uint32_t k = 0; k < n; k++)
 		printf("probe: 0x%08x x%u\n", val[k], cnt[k]);
 	if (rest)
 		printf("probe: %u more values than the histogram's %u\n", rest, PROBE_HISTOGRAM_WORDS);
+}
+
+static uint32_t probe_page_addr(void)
+{
+	uint32_t a = probe_page_align_bytes;
+
+	return a ? (pageb.va + a - 1) & ~(a - 1) : pageb.va;
+}
+
+/*
+ * --probe-page-sa: the page's nonzero dwords after the render, as dword offset and value (the
+ * first PROBE_PAGE_LIST_MAX), and how many there were.
+ */
+static void probe_page_report(void)
+{
+	const volatile uint32_t *p = (const volatile uint32_t *)pageb.cpu;
+	uint32_t n = 0;
+
+	for (uint32_t i = 0; i < PROBE_PAGE_DWORDS; i++) {
+		if (!p[i])
+			continue;
+		if (n < PROBE_PAGE_LIST_MAX)
+			printf("probe page dword %u (+0x%x): 0x%08x\n", i, i * 4u, p[i]);
+		n++;
+	}
+	printf("probe page: %u nonzero dwords of %u\n", n, PROBE_PAGE_DWORDS);
 }
 
 /*
@@ -1868,7 +2066,8 @@ static void eot_place(void)
 }
 
 /*
- * The secondary program into client memory: as sgxtex lays it out, or with -b sec
+ * The secondary program into client memory: with --probe-page-sa the probe layout (it
+ * wins over -b sec, which base lines carry); else as sgxtex lays it out, or with -b sec
  * (to test) DOUTU word 0, word 1, 0, 0 and the code at +0x10; then -d's words.
  * It has 0x40 bytes before the pixel-event program.
  */
@@ -1876,7 +2075,19 @@ static void secondary(const uint32_t *sec)
 {
 	uint32_t m[16] = {}, n;
 
-	if (cand & CAND_sec_flag) {
+	if (probe_page_sa >= 0) {	/* --probe-page-sa: the page's address into saN */
+		m[PROBE_PDS_ROW_WORDS * PROBE_PDS_DOUTA_ROW] = probe_page_addr();
+		m[PROBE_PDS_ROW_WORDS * PROBE_PDS_DOUTA_ROW + 1] = (uint32_t)probe_page_sa << PROBE_DOUTA_CTL_REG_SHIFT;
+		m[PROBE_PDS_ROW_WORDS * PROBE_PDS_DOUTU_ROW] = sec[PROBE_LOW_WORD];
+		m[PROBE_PDS_ROW_WORDS * PROBE_PDS_DOUTU_ROW + 1] = sec_w1_set ? sec[PROBE_HIGH_WORD] :
+								   PROBE_PDS_DOUTU_W1_RAW_PIXEL;
+		m[PROBE_PDS_CODE_WORD] = PE_MOVS(PROBE_PDS_DOUTA_ROW, PROBE_PDS_SRC2_VAL_DOUTA, 0, 0,
+						 PROBE_PDS_SEL2_VAL, PROBE_PDS_SEL3_VAL, PE_DOUTA);
+		m[PROBE_PDS_CODE_WORD + 1] = PE_MOVS(PROBE_PDS_DOUTU_ROW, 0, 0, 0, PROBE_PDS_SEL2_VAL,
+						     PROBE_PDS_SEL3_VAL, PE_DOUTU);
+		m[PROBE_PDS_CODE_WORD + 2] = PDS_HALT_WORD;
+		n = PROBE_PDS_WORDS;
+	} else if (cand & CAND_sec_flag) {
 		m[0] = sec[0];
 		m[1] = sec[1];
 		m[4] = sec[4];	/* DOUTU; HALT */
@@ -1890,7 +2101,7 @@ static void secondary(const uint32_t *sec)
 		n = sec_poke[i].i + 1 > n ? sec_poke[i].i + 1 : n;
 	}
 	put(&pdsc, X.pds_secondary, m, n);
-	if (cand || n_sec_poke || verbose) {
+	if (cand || n_sec_poke || verbose || probe_page_sa >= 0) {
 		printf("secondary PDS at 0x%08x:", X.pds_secondary);
 		print_words(m, n);
 	}
@@ -2121,6 +2332,15 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		memcpy(pdse.cpu, b.pds, sizeof(b.pds));
 	for (int i = 0; i < n_bg_poke; i++)
 		b.bg[bg_poke[i].i] = bg_poke[i].v;
+	if (probe_page_sa >= 0) {	/* --probe-page-sa: the pixel task sees the secondary's sa */
+		static int said;
+
+		b.bg[BG_PCTL_WORD] |= BG_PCTL_SECONDARY_FLAG;
+		b.bg[BG_SECONDARY_WORD] = (b.bg[BG_SECONDARY_WORD] & ~PDS_STATE_DATA_MASK) |
+					  FIELD_PREP(PDS_STATE_DATA_MASK, PROBE_PDS_CODE_WORD / PDS_STATE_DATA_UNIT_WORDS);
+		if (!said++)
+			printf("probe page: pixel control word (background word 1) 0x%08x\n", b.bg[BG_PCTL_WORD]);
+	}
 	if (obj_words) {
 		uint32_t op[SGXTEX_BLIT_PDS_WORDS];
 
@@ -2464,6 +2684,177 @@ static int clear(const struct sgxtex_surface *dst)
 			e |= submit(dst, dst, SGXTEX_FILTER_NEAREST, 1);
 		}
 	tile_range[0] = -1;
+	return e;
+}
+
+/* --probe-times, else the first /sys/kernel/debug/dri/<n>/pvrsgx_job_times that opens */
+static FILE *probe_times_open(void)
+{
+	static char path[PROBE_LINE_BYTES];
+	DIR *dir;
+	struct dirent *d;
+	FILE *f = NULL;
+
+	if (probe_times_file)
+		return fopen(probe_times_file, "r");
+	if (!(dir = opendir(PROBE_TIMES_DIR)))
+		return NULL;
+	while (!f && (d = readdir(dir))) {
+		if (d->d_name[0] == '.')
+			continue;
+		snprintf(path, sizeof(path), "%s/%s/%s", PROBE_TIMES_DIR, d->d_name, PROBE_TIMES_NAME);
+		f = fopen(path, "r");
+	}
+	closedir(dir);
+	if (f)
+		probe_times_file = path;
+	return f;
+}
+
+struct probe_job_time {
+	unsigned long long id;
+	char kind[PROBE_TIMES_KIND_BYTES];
+	uint32_t ticks[PROBE_TIMER_BANKS];
+};
+
+/*
+ * The module's job lines with an id above after_id, up to max of them; returns how many,
+ * or -1 when the file cannot be read. *last_id is the highest id listed.
+ */
+static int probe_times_read(unsigned long long after_id, struct probe_job_time *out, unsigned max,
+			    unsigned long long *last_id)
+{
+	char line[PROBE_LINE_BYTES];
+	FILE *f = probe_times_open();
+	int n = 0;
+
+	*last_id = after_id;
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f)) {
+		struct probe_job_time t;
+		unsigned cores, s[PROBE_TIMER_BANKS], en[PROBE_TIMER_BANKS];
+		unsigned long long sn, enn, dn;
+
+		if (line[0] == '#')
+			continue;
+		if (sscanf(line, "%llu %15s %u %x %x %u %x %x %u %x %x %u %llu %llu %llu", &t.id, t.kind, &cores,
+			   &s[0], &en[0], &t.ticks[0], &s[1], &en[1], &t.ticks[1], &s[2], &en[2], &t.ticks[2],
+			   &sn, &enn, &dn) != PROBE_TIMES_FIELDS)
+			continue;
+		if (t.id > *last_id)
+			*last_id = t.id;
+		if (t.id > after_id && (unsigned)n < max)
+			out[n++] = t;
+	}
+	fclose(f);
+	return n;
+}
+
+static int probe_u64_cmp(const void *a, const void *b)
+{
+	const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/* min, median and max of n values (sorted in place) */
+static void probe_stats(uint64_t *v, unsigned n, uint64_t *min, uint64_t *med, uint64_t *max)
+{
+	qsort(v, n, sizeof(*v), probe_u64_cmp);
+	*min = v[0];
+	*med = v[n / 2];
+	*max = v[n - 1];
+}
+
+/*
+ * The module's job_timing parameter (a31-gputime's module): set to on, returning what it
+ * was (0 or 1), or -1 when the module has none or it cannot be written.
+ */
+static int probe_job_timing(int on)
+{
+	FILE *f = fopen(PROBE_JOB_TIMING_PARAM, "r+");
+	int c, was;
+
+	if (!f)
+		return -1;
+	c = fgetc(f);
+	was = c == '1' || c == 'Y' || c == 'y';
+	rewind(f);
+	if (fputs(on ? "1" : "0", f) < 0) {
+		fclose(f);
+		return -1;
+	}
+	return fclose(f) ? -1 : was;
+}
+
+/* GPU timer ticks to microseconds, rounded to the nearest */
+static uint64_t probe_ticks_us(uint64_t ticks)
+{
+	return (ticks * USEC_PER_SEC + GPU_TIMER_HZ / 2) / GPU_TIMER_HZ;
+}
+
+/*
+ * --probe-reps: the render probe_reps times, each submit-and-wait timed on the CPU; then the
+ * GPU timer deltas of the jobs they made, from the module's ring (job_timing=1), per kind
+ * of job (a render with --ta is a TA job and a 3D job, a --copy one transfer job).
+ */
+static int probe_timed(const struct sgxtex_surface *dst)
+{
+	static const char *const bank_names[PROBE_TIMER_BANKS] = { "bank0", "core0", "core1" };
+	/* the ring holds what jobs the reps made, a render's TA and 3D jobs too */
+	uint64_t wall[PROBE_REPS_MAX], v[PROBE_REPS_MAX], lo, med, hi;
+	struct probe_job_time jt[PROBE_JOBS_MAX];
+	unsigned long long first_id, last_id;
+	int e = 0, n, timing_was = probe_job_timing(1);
+
+	probe_times_read(0, NULL, 0, &first_id);
+	for (unsigned i = 0; i < probe_reps; i++) {
+		struct timespec t0, t1;
+
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		e |= clear(dst);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		wall[i] = (uint64_t)((t1.tv_sec - t0.tv_sec) * NSEC_PER_SEC + (t1.tv_nsec - t0.tv_nsec));
+	}
+	if (timing_was == 0)
+		probe_job_timing(0);
+	for (unsigned i = 0; i < probe_reps; i++)
+		v[i] = (wall[i] + NSEC_PER_USEC / 2) / NSEC_PER_USEC;
+	probe_stats(v, probe_reps, &lo, &med, &hi);
+	printf("probe time: min %llu us, median %llu us, max %llu us over %u (wall, submit to wait)\n",
+	       (unsigned long long)lo, (unsigned long long)med, (unsigned long long)hi, probe_reps);
+	n = probe_times_read(first_id, jt, sizeof(jt) / sizeof(jt[0]), &last_id);
+	if (n < 0) {
+		printf("probe gpu: no job times (%s: load the module with job_timing=1, mount debugfs)\n",
+		       probe_times_file ? probe_times_file : PROBE_TIMES_DIR "/*/" PROBE_TIMES_NAME);
+		return e;
+	}
+	if (!n) {
+		printf("probe gpu: %s lists no job after id %llu (job_timing=0?)\n", probe_times_file, first_id);
+		return e;
+	}
+	/* one line per kind of job and timer bank: the kinds in the order the first rep made them */
+	for (int k = 0; k < n; k++) {
+		int seen = 0;
+		unsigned m = 0;
+
+		for (int j = 0; j < k && !seen; j++)
+			seen = !strcmp(jt[j].kind, jt[k].kind);
+		if (seen)
+			continue;
+		for (unsigned b = 0; b < PROBE_TIMER_BANKS; b++) {
+			m = 0;
+			for (int j = k; j < n; j++)
+				if (!strcmp(jt[j].kind, jt[k].kind) && m < PROBE_REPS_MAX)
+					v[m++] = jt[j].ticks[b];
+			probe_stats(v, m, &lo, &med, &hi);
+			printf("probe gpu %s %s: min %llu, median %llu, max %llu ticks (%llu, %llu, %llu us) over %u jobs\n",
+			       jt[k].kind, bank_names[b], (unsigned long long)lo, (unsigned long long)med,
+			       (unsigned long long)hi, (unsigned long long)probe_ticks_us(lo),
+			       (unsigned long long)probe_ticks_us(med), (unsigned long long)probe_ticks_us(hi), m);
+		}
+	}
 	return e;
 }
 
@@ -3838,6 +4229,15 @@ int main(int argc, char **argv)
 		{ "probe-dump", no_argument, NULL, 0x10e },
 		{ "dst-tex", no_argument, NULL, 0x10f },
 		{ "sec-probe", required_argument, NULL, 0x110 },
+		{ "probe-page-sa", required_argument, NULL, 0x111 },
+		{ "probe-reps", required_argument, NULL, 0x112 },
+		{ "probe-target", required_argument, NULL, 0x113 },
+		{ "probe-times", required_argument, NULL, 0x114 },
+		{ "probe-page-reg", required_argument, NULL, 0x115 },
+		{ "probe-page-keep", no_argument, NULL, 0x116 },
+		{ "probe-page-reg2", required_argument, NULL, 0x117 },
+		{ "probe-dump-file", required_argument, NULL, 0x118 },
+		{ "probe-page-align", required_argument, NULL, 0x119 },
 		{ 0 },
 	};
 
@@ -3879,6 +4279,54 @@ int main(int argc, char **argv)
 			sec_probe_file = optarg;
 			if (sec_probe_load())
 				return 2;
+			break;
+		case 0x111:	/* --probe-page-sa=N */
+			probe_page_sa = (int)strtoul(optarg, NULL, 0);
+			if (probe_page_sa > (int)PROBE_SA_MAX) {
+				fprintf(stderr, "powervr_sgx_blit: --probe-page-sa takes sa0-sa%u\n", PROBE_SA_MAX);
+				return 2;
+			}
+			break;
+		case 0x112:	/* --probe-reps=N */
+			probe_reps = (unsigned)strtoul(optarg, NULL, 0);
+			if (!probe_reps || probe_reps > PROBE_REPS_MAX) {
+				fprintf(stderr, "powervr_sgx_blit: --probe-reps takes 1-%u\n", PROBE_REPS_MAX);
+				return 2;
+			}
+			break;
+		case 0x113:	/* --probe-target=W, checked against the mode after the options */
+			probe_target_px = (uint32_t)strtoul(optarg, NULL, 0);
+			break;
+		case 0x114: probe_times_file = optarg; break;
+		case 0x116: probe_page_keep = 1; break;
+		case 0x118: probe_dump_file = optarg; break;
+		case 0x119:	/* --probe-page-align=BYTES */
+			probe_page_align_bytes = (uint32_t)strtoul(optarg, NULL, 0);
+			if (probe_page_align_bytes & (probe_page_align_bytes - 1) ||
+			    probe_page_align_bytes > PROBE_PAGE_BYTES / 2) {
+				fprintf(stderr, "powervr_sgx_blit: --probe-page-align takes a power of two up to 0x%x\n",
+					PROBE_PAGE_BYTES / 2);
+				return 2;
+			}
+			break;
+		case 0x117: {	/* --probe-page-reg2=M:OFF */
+			char *e;
+
+			probe_page_reg2 = (int)strtoul(optarg, &e, 0);
+			probe_page_reg2_off_bytes = *e == ':' ? (uint32_t)strtoul(e + 1, &e, 0) : 0;
+			if (*e || probe_page_reg2 > (int)PROBE_PAGE_REG_MAX || probe_page_reg2_off_bytes >= PROBE_PAGE_BYTES) {
+				fprintf(stderr, "powervr_sgx_blit: --probe-page-reg2 takes M:OFF, r0-r%u, OFF below 0x%x\n",
+					PROBE_PAGE_REG_MAX, PROBE_PAGE_BYTES);
+				return 2;
+			}
+			break;
+		}
+		case 0x115:	/* --probe-page-reg=N */
+			probe_page_reg = (int)strtoul(optarg, NULL, 0);
+			if (probe_page_reg > (int)PROBE_PAGE_REG_MAX) {
+				fprintf(stderr, "powervr_sgx_blit: --probe-page-reg takes r0-r%u\n", PROBE_PAGE_REG_MAX);
+				return 2;
+			}
 			break;
 		case 0x104:	/* --each=keys/keys/...: round r takes keys r (mod their number) */
 			pe3 = 1;
@@ -4122,6 +4570,18 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
+	if (probe_target_px) {	/* --probe-target: --copy's transfer to PROBE_TARGET_PX_MAX, --ta's to TGT_PX_MAX */
+		const uint32_t max = ta_mode ? TGT_PX_MAX : PROBE_TARGET_PX_MAX;
+
+		if (probe_target_px < TA_TILE_PX || probe_target_px > max || probe_target_px % TA_TILE_PX) {
+			fprintf(stderr, "powervr_sgx_blit: --probe-target takes %u-%u in steps of %u\n",
+				TA_TILE_PX, max, TA_TILE_PX);
+			return 2;
+		}
+		tgt_px = probe_target_px;
+		if (ta_mode)
+			ta_nx = ta_ny = tgt_px / TA_TILE_PX;
+	}
 	/* -b: the forms to test (sgxtex takes pctl and obj from set_core) */
 	if ((cand & CAND_rows28_flag) && !r_given) {
 		bg_rows_shift = 28;
@@ -4210,6 +4670,18 @@ int main(int argc, char **argv)
 	 * probe_prog and uploads with the static programs (0x000-0x200, once: a later upload
 	 * below that end is refused). So the probe is read and built before programs().
 	 */
+	if (probe_page_sa >= 0 || probe_page_reg >= 0 || probe_page_reg2 >= 0) {
+		/* before the probe's build (--probe-page-reg's limm) and programs() (the secondary) */
+		if (!core_cfg.usse2)
+			die("--probe-page-sa and --probe-page-reg are for the SGX544", EINVAL);
+		pageb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, PROBE_PAGE_BYTES);
+		memset(pageb.cpu, 0, PROBE_PAGE_BYTES);
+		printf("probe page at 0x%08x, its address in %s%d\n", pageb.va,
+		       probe_page_sa >= 0 ? "sa" : "r", probe_page_sa >= 0 ? probe_page_sa : probe_page_reg);
+		if (probe_page_align_bytes)
+			printf("probe page: the registers get 0x%08x, page dword %u (aligned to 0x%x)\n", probe_page_addr(),
+			       (probe_page_addr() - pageb.va) / 4u, probe_page_align_bytes);
+	}
 	probe_early = probe_file && (copy_mode || (ta_mode && tex_mode));
 	if (probe_early) {	/* --ta --tex --probe too: usse2_clear() splices it into the --tex task */
 		if (probe_load())
@@ -4447,7 +4919,11 @@ int main(int argc, char **argv)
 			__sync_synchronize();
 			if (probe_file)	/* the render's own task, before every round's render */
 				probe_upload(probe_build());
-			e = clear(&s_clr);
+			if (pageb.cpu && !probe_page_keep)
+				memset(pageb.cpu, 0, PROBE_PAGE_BYTES);
+			e = probe_reps ? probe_timed(&s_clr) : clear(&s_clr);
+			if (pageb.cpu)
+				probe_page_report();
 			if (ta_mode)
 				ta_report();
 			if (pe3)

@@ -447,6 +447,45 @@ test_refused(void)
    CHECK(!sgx544_tex_format(PIPE_FORMAT_Z24_UNORM_S8_UINT, NULL), "depth is not a texture here");
 }
 
+/* an sRGB format has its linear twin's texture words; the shader decodes the
+ * sample (nir_lower_tex's lower_srgb), and the channel order is the twin's */
+static void
+test_srgb_formats(void)
+{
+   static const struct {
+      enum pipe_format srgb, linear;
+   } pairs[] = {
+      {PIPE_FORMAT_R8G8B8A8_SRGB, PIPE_FORMAT_R8G8B8A8_UNORM},
+      {PIPE_FORMAT_B8G8R8A8_SRGB, PIPE_FORMAT_B8G8R8A8_UNORM},
+      {PIPE_FORMAT_R8G8B8X8_SRGB, PIPE_FORMAT_R8G8B8X8_UNORM},
+      {PIPE_FORMAT_B8G8R8X8_SRGB, PIPE_FORMAT_B8G8R8X8_UNORM},
+      {PIPE_FORMAT_L8_SRGB, PIPE_FORMAT_L8_UNORM},
+      {PIPE_FORMAT_L8A8_SRGB, PIPE_FORMAT_L8A8_UNORM},
+   };
+
+   for (unsigned i = 0; i < ARRAY_LEN(pairs); i++) {
+      struct sgx544_tex_fmt s = fmt(pairs[i].srgb);
+      struct sgx544_tex_fmt l = fmt(pairs[i].linear);
+
+      CHECK(s.t1_format == l.t1_format && s.t3_select == l.t3_select &&
+               s.etc1 == l.etc1 && s.force_alpha == l.force_alpha &&
+               s.unit_bytes == l.unit_bytes && s.block_w == l.block_w &&
+               s.block_h == l.block_h,
+            "sRGB format %d does not match its linear twin", pairs[i].srgb);
+      CHECK(sgx544_tex_bgr_order(pairs[i].srgb) == sgx544_tex_bgr_order(pairs[i].linear),
+            "sRGB format %d's channel order", pairs[i].srgb);
+      CHECK(sgx544_tex_raw_is_colour(pairs[i].srgb) ==
+               sgx544_tex_raw_is_colour(pairs[i].linear),
+            "sRGB format %d's plain-read order", pairs[i].srgb);
+   }
+   CHECK(sgx544_tex_bgr_order(PIPE_FORMAT_B8G8R8A8_SRGB) &&
+            !sgx544_tex_bgr_order(PIPE_FORMAT_R8G8B8A8_SRGB),
+         "sRGB 8888 channel order");
+   CHECK(sgx544_tex_raw_is_colour(PIPE_FORMAT_L8_SRGB) &&
+            sgx544_tex_raw_is_colour(PIPE_FORMAT_L8A8_SRGB),
+         "sRGB luminance's plain read");
+}
+
 /* the same words from gallium's state: a 16 x 16 texture with 5 levels, a
  * view of all of them and of the last 3 (the view's first level sets the size) */
 static void
@@ -507,6 +546,7 @@ main(void)
    test_words();
    test_cube_face_stride();
    test_refused();
+   test_srgb_formats();
    test_pipe_state();
    if (failures) {
       printf("%d failures\n", failures);

@@ -14,9 +14,10 @@ fmaxmin, frcp, pck (f32/f16-free pairs: s16, u16, f32; USSE2's colour pack),
 test/testmask with fsub/fadd and the bitwise ALU ops, and/or/xor/shl/shr/asr
 (immediates with rot, inv), ima32 (hi, src2 negate), predicates, br to an
 offset, and USSE2's float classes (fmul, fadd, fsub, fmax, fmin, ffrc, fma,
-frcp; testmask's dword true value 1.0 at h12_15=8, hardware).  ima32's
-src1 is its low 16 bits zero-extended and a testmask with an integer or
-bitwise ALU writes nothing (hardware).
+frcp, flog2, fexp2, frsq; testmask's dword true value 1.0 at h12_15=8,
+hardware), and class 0x08's conversion move from a U8 byte or an F16 half.
+ima32's src1 is its low 16 bits zero-extended and a testmask with an integer
+or bitwise ALU writes nothing (hardware).
 Not covered: F16/C10 operands, repeats of anything but the float classes'
 inc/moe, efo, fdual, smp, ld/st, phases.
 """
@@ -173,9 +174,14 @@ class Sim:
             self.wr(a[0], b(r), st[0])
         elif base == "pck":
             if len(parts) == 1:
-                self.colour_pck(a)
+                if "." in a[0]:
+                    self.conv_pck(a, fl)
+                else:
+                    self.colour_pck(a)
             else:
                 self.pck(parts[1], parts[2], a, fl)
+        elif base in ("flog2", "fexp2", "frsq"):
+            self.scalar_math(base, a)
         elif base in ("fmul", "fadd", "fsub", "fmax", "fmin", "ffrc", "frcp"):
             self.falu2(base, a, fl, st)
         elif base == "fma":
@@ -296,6 +302,54 @@ class Sim:
             if sfx == "_":
                 return
         self.r[(bank, n + l)] = v & M32
+
+    def conv_pck(self, a, fl):
+        """class 0x08's format conversion move: a U8 byte (h9_11 = 0) or an
+        F16 half (h9_11 = 5) of a pair register to one F32 lane."""
+        m = re.match(r"([a-z]+)(\d+)(?:\.(x|y))?$", a[0].strip())
+        if not m:
+            raise NotImplementedError("conv pck dst " + a[0])
+        dbank, dn, dlane = m.group(1), int(m.group(2)), m.group(3)
+        if dlane == "y":
+            dn += 1
+        m = re.match(r"([a-z]+)(\d+)(?:\.([xyzw]{4}))?$", a[1].strip())
+        if not m:
+            raise NotImplementedError("conv pck src " + a[1])
+        sbank, sn, swz = m.group(1), int(m.group(2)), m.group(3) or "xxxx"
+        ch = "xyzw".index(swz[0])
+        v = self.r.get((sbank, sn), 0)
+        fmt = fl.get("h9_11", "0")
+        if fmt == "0":
+            x = ((v >> (8 * ch)) & 0xff) / 255.0
+        elif fmt == "5":
+            h = (v >> (16 * (ch % 2))) & 0xffff
+            x = struct.unpack("<e", struct.pack("<H", h))[0]
+        else:
+            raise NotImplementedError("conv pck format h9_11=" + fmt)
+        self.r[(dbank, dn)] = b(x)
+
+    def scalar_math(self, base, a):
+        """class 0x06's one scalar lane to the lanes its mask names."""
+        m = re.match(r"([a-z]+)(\d+)\.(x|y)$", a[0].strip())
+        if not m:
+            raise NotImplementedError(base + " dst " + a[0])
+        dbank, dn, dlane = m.group(1), int(m.group(2)), m.group(3)
+        if dlane == "y":
+            dn += 1
+        m = re.match(r"([a-z]+)(\d+)\.(x|y)$", a[1].strip())
+        if not m:
+            raise NotImplementedError(base + " src " + a[1])
+        sbank, sn, slane = m.group(1), int(m.group(2)), m.group(3)
+        if slane == "y":
+            sn += 1
+        x = f(self.r.get((sbank, sn), 0))
+        if base == "flog2":
+            r = math.log2(x) if x > 0 else (float("-inf") if x == 0 else float("nan"))
+        elif base == "fexp2":
+            r = math.pow(2.0, x)
+        else:
+            r = math.inf if x == 0 else 1.0 / math.sqrt(x) if x > 0 else float("nan")
+        self.r[(dbank, dn)] = b(r)
 
     def falu2(self, base, a, fl, st):
         dst, sa = a[0], a[1]

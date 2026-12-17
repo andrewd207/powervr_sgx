@@ -830,9 +830,8 @@ the PC. No submission is needed for the package to be done.
    - Build a 64x64 clear (2x2 tiles of 32) and compare every word with golden arrays.
    - The golden arrays are the words the blit prints for the same frame (its `-v` output:
      `--ta st=2: the object's PDS words`, `the object:`, the streams, the region array).
-   - An agent without the tablet takes them from the blit's source: it can compute them by
-     reading the code paths named above, or ask the caller for a saved `-v` log. Never
-     invent them.
+   - Without the tablet, take them from the blit's source: compute them by reading the
+     code paths named above, or ask the caller for a saved `-v` log. Never invent them.
    - One test per builder function, plus one for the whole frame.
 6. **Check:**
    - `meson test --suite sgx` and the compiler gtests pass (the SGX530 and SGX545 unchanged);

@@ -581,7 +581,7 @@ transfer command with render type 0 over the region headers, `req_base_3d` = the
 `pvrsgx_transfer.c` also runs the plan: `pvrsgx_sgx544_ta_run()` calls one function per step,
 in order, and stops at the first that fails, so no hand-over ever follows a wait that never
 arrived. The step functions are the TA's register sequences, which stay in `pvrsgx_ta.c`
-(a patch, `build/renderjob/`, since the TA agent owns that file); KUnit checks the plan and
+(a patch, `build/renderjob/`, since the TA work owns that file); KUnit checks the plan and
 the runner with a recording table of steps. MASTER_CORE is one core for the pass, as before.
 
 The step functions' register order is the proven one: `sgx544_ta_first_seq` = 255 with

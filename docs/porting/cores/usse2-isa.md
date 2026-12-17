@@ -2768,8 +2768,34 @@ So, with the multiplier in src1:
 - `isub` and `ineg` can use S2NEG instead: `ima32 d, a, #1, -b` and `ima32 d, 0, 1, -a`.
 - A 32-bit `imul` can be built from two ima32s: t = a × (b >> 16) + 0, t <<= 16, then
   d = a × b + t, since src1 takes b's low half. **guess** (not run)
-- Whether the `hi`/`cin` fields (h36-38, h42-43) or the src1 bank change the width is
-  **open**.
+- Neither the `hi` nor the `cin` field widens the multiply (below).
+
+**ima32's `hi` field (h36-38) changes nothing, and `cin` (h42-43) adds 1.** Same harness
+(blitta40, window 12). Each probe changed only the field, starting from I1's word
+`00600082 d0800000`. 63 probes; all uniform on 4096/4096 with no fault unless the table
+says otherwise. Probe files and the log are in the scratchpad set `ima/`. **confirmed**
+
+| field | r0 × r1 + r2 | o0 for every field value |
+|---|---|---|
+| hi = 0..7 (`d08000h0`) | 3 × 0x10000 + 0 | 0 |
+| hi = 0..7 | 0x12345678 × 0x00020003 + 0 | 0x369d0368 (× 3 only: 32 × 16) |
+| hi = 0..7 | 0xffffffff × 0xffff + 0 | 0xffff0001 (low word only) |
+| hi = 0..7, read r4 (preset 0x5a5a5a5a) | 0xffffffff × 0xffff + 0 | 0x5a5a5a5a: no high word in dst + 1 |
+| cin = 1, 2, 3 (`d0800400`, `800`, `c00`) | the three above | 1, 0x369d0369, 0xffff0002 |
+| cin = 1, 2, 3 | 1 × 1 + 0xffffffff | 1 (0 with cin = 0) |
+
+- `cin` is a carry-in of 1 for any nonzero value. It adds 1 after the src2 add, and the
+  carry out of bit 31 is lost.
+- `hi` has no visible effect on dst, on dst + 1 or on the result's width.
+- **i1 holds no high word on the SGX544.** `ima32 … [nosched]` (h54) with `or o0, i1, #0`
+  straight after it gave a non-uniform o0 for every `hi` value: the most common value was
+  0x00020003 on 81-320 pixels. That is a src1 value from earlier probes, i.e. stale. It
+  wasn't 0xfffe (the high word of 0xffffffff × 0xffff).
+- src1 bank: an `o1` operand read o0's sentinel (3 × 0xa0a0 = 0x1e1e0 on 3575/4096), and an
+  `i0` operand gave noise. The immediate form (`#-1` assembles to 0x7f) gives 3 × 0x7f =
+  0x17d: a 7-bit immediate that is not sign-extended. None of them is wider than 16 bits.
+- So no setting found gives a 32 × 32 low product or the high product. A 32-bit `imul`
+  needs the two-ima32 form above, or 16-bit halves.
 
 **testmask writes nothing for an integer or bitwise ALU op.** testmask.xor.eq/.ne.dword
 left r4 at its sentinel for every pair:

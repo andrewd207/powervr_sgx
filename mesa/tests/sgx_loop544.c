@@ -480,12 +480,12 @@ main(int argc, char **argv)
       if (pos_loc >= 0) {
          glEnableVertexAttribArray((GLuint)pos_loc);
          glVertexAttribPointer((GLuint)pos_loc, 4, GL_FLOAT, GL_FALSE, 0,
-                               va->draw == DRAW_GRID ? grid_pos : pos);
+                               va->draw == DRAW_GRID ? grid_pos : (const GLfloat *)pos);
       }
       if (coords_loc >= 0) {
          glEnableVertexAttribArray((GLuint)coords_loc);
          glVertexAttribPointer((GLuint)coords_loc, 4, GL_FLOAT, GL_FALSE, 0,
-                               va->draw == DRAW_GRID ? grid_coords : coords);
+                               va->draw == DRAW_GRID ? grid_coords : (const GLfloat *)coords);
       }
       if (one_loc >= 0) {
          glEnableVertexAttribArray((GLuint)one_loc);

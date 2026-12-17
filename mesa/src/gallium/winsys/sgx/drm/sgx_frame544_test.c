@@ -45,6 +45,7 @@
 #include "util/macros.h"
 
 #include "sgx_frame544.h"
+#include "sgx2_isa.h"
 
 static int failures;
 
@@ -1548,10 +1549,56 @@ test_pctl_hangs(void)
    check(what, bad, 0);
 }
 
+/* The state task's limms, now set in a parsed instruction (usse2_limm), against the text
+ * assembler's words for the same lines: blocks of varied values */
+#define T_LIMM_BLOCKS     64u
+#define T_LIMM_SEED       0x9e3779b9u
+#define T_LIMM_LCG_MUL    1664525u
+#define T_LIMM_LCG_ADD    1013904223u
+
+static void
+test_limm_memo(void)
+{
+   uint32_t v = T_LIMM_SEED;
+   unsigned bad = 0;
+
+   for (unsigned b = 0; b < T_LIMM_BLOCKS; b++) {
+      uint32_t block[SGX544_TA_BLOCK_WORDS], w[SGX544_TA_STATE_TASK_WORDS];
+      unsigned n;
+
+      for (unsigned i = 0; i < SGX544_TA_BLOCK_WORDS; i++) {
+         v = v * T_LIMM_LCG_MUL + T_LIMM_LCG_ADD;
+         /* every few blocks the edges: 0 and all ones */
+         block[i] = b % 4 == 1 ? 0 : b % 4 == 2 ? ~0u : v;
+      }
+      n = sgx544_ta_state_task(block, SGX544_TA_BLOCK_WORDS, w);
+      check("state task words", n, 2u * (SGX544_TA_BLOCK_WORDS + 2));
+      for (unsigned i = 0; i < SGX544_TA_BLOCK_WORDS && n; i++) {
+         struct sgx2_isa_instr in;
+         char line[64], err[128];
+         uint64_t want;
+
+         snprintf(line, sizeof(line), "limm o%u, #%u", i, block[i]);
+         if (!sgx2_isa_asm_line(line, &in, err, sizeof(err))) {
+            printf("FAIL \"%s\": %s\n", line, err);
+            failures++;
+            continue;
+         }
+         want = sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
+         if (w[2 + 2 * i] != (uint32_t)want || w[3 + 2 * i] != (uint32_t)(want >> 32))
+            bad++;
+      }
+   }
+   check("state task limms that differ from the text assembler's", bad, 0);
+   if (!bad)
+      printf("ok   state task limms: %u blocks match the text assembler\n", T_LIMM_BLOCKS);
+}
+
 int
 main(void)
 {
    test_words();
+   test_limm_memo();
    test_iterated();
    test_sampled();
    test_depth();

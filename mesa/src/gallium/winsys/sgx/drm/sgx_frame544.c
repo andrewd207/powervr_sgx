@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "util/log.h"
+#include "util/simple_mtx.h"
 
 #include "sgx_core.h"
 #include "sgx_frame544.h"
@@ -503,13 +504,106 @@ usse2(uint32_t *w, const char *fmt, ...)
    return true;
 }
 
+/*
+ * The text assembler checks each instruction by disassembling it again, about
+ * 130,000 host instructions a line: a millisecond on the tablet's CPU for a
+ * draw's state task of a dozen lines (docs/porting/perf-survey.md). So a line
+ * with no conversion in it is assembled once a process, and a limm once a
+ * form and register, its immediate then set in the parsed instruction.
+ */
+#define USSE2_MEMO_LINES_MAX 16u /* constant lines remembered */
+#define USSE2_MEMO_LIMMS_MAX 64u /* limm forms and registers remembered */
+
+struct usse2_memo_line {
+   const char *fmt;
+   uint32_t w[2];
+};
+
+struct usse2_memo_limm {
+   const char *fmt;
+   unsigned reg;
+   struct sgx2_isa_instr in;
+};
+
+static simple_mtx_t usse2_memo_lock = SIMPLE_MTX_INITIALIZER;
+static struct usse2_memo_line usse2_memo_lines[USSE2_MEMO_LINES_MAX];
+static unsigned usse2_n_memo_lines;
+static struct usse2_memo_limm usse2_memo_limms[USSE2_MEMO_LIMMS_MAX];
+static unsigned usse2_n_memo_limms;
+
+/* a constant line (no conversion in fmt), assembled once a process */
+static bool
+usse2_const(uint32_t *w, const char *fmt)
+{
+   bool ok = true;
+   unsigned i;
+
+   simple_mtx_lock(&usse2_memo_lock);
+   for (i = 0; i < usse2_n_memo_lines && usse2_memo_lines[i].fmt != fmt; i++)
+      ;
+   if (i < usse2_n_memo_lines) {
+      memcpy(w, usse2_memo_lines[i].w, sizeof(usse2_memo_lines[i].w));
+   } else {
+      ok = usse2(w, "%s", fmt);
+      if (ok && usse2_n_memo_lines < USSE2_MEMO_LINES_MAX) {
+         usse2_memo_lines[usse2_n_memo_lines].fmt = fmt;
+         memcpy(usse2_memo_lines[usse2_n_memo_lines++].w, w, sizeof(usse2_memo_lines[0].w));
+      }
+   }
+   simple_mtx_unlock(&usse2_memo_lock);
+   return ok;
+}
+
+/* "limm <reg>, #imm": fmt is the line with %u for the register and #0 for the
+ * immediate, parsed once a form and register; imm then set and encoded */
+static bool
+usse2_limm(uint32_t *w, const char *fmt, unsigned reg, uint32_t imm)
+{
+   struct sgx2_isa_instr in;
+   bool ok = true;
+   unsigned i;
+
+   simple_mtx_lock(&usse2_memo_lock);
+   for (i = 0; i < usse2_n_memo_limms &&
+               (usse2_memo_limms[i].fmt != fmt || usse2_memo_limms[i].reg != reg);
+        i++)
+      ;
+   if (i < usse2_n_memo_limms) {
+      in = usse2_memo_limms[i].in;
+   } else {
+      char line[96], err[128];
+
+      snprintf(line, sizeof(line), fmt, reg);
+      ok = sgx2_isa_asm_line(line, &in, err, sizeof(err)) && in.opc == SGX2_ISA_OPC_LIMM;
+      if (!ok)
+         mesa_loge("sgx: SGX544 \"%s\": %s", line, err);
+      else if (usse2_n_memo_limms < USSE2_MEMO_LIMMS_MAX)
+         usse2_memo_limms[usse2_n_memo_limms++] = (struct usse2_memo_limm){fmt, reg, in};
+   }
+   simple_mtx_unlock(&usse2_memo_lock);
+   if (ok) {
+      uint64_t word;
+
+      in.imm = imm;
+      word = sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
+      w[0] = (uint32_t)word;
+      w[1] = (uint32_t)(word >> 32);
+   }
+   return ok;
+}
+
 /* The word every SGX544 task so far starts with (fa440700) */
 #define USSE2_TASK_START "fa440700"
+/* the other lines the tasks repeat, and the limm forms (usse2_limm) */
+#define USSE2_NOP             "nop"
+#define USSE2_NOP_END         "nop [end]"
+#define USSE2_LIMM_O          "limm o%u, #0"
+#define USSE2_LIMM_R_SKIPINV  "limm r%u, #0 [skipinv]"
 
 unsigned
 sgx544_nop_task(uint32_t out[SGX544_NOP_TASK_WORDS])
 {
-   if (!usse2(out, USSE2_TASK_START) || !usse2(out + 2, "nop [end]"))
+   if (!usse2_const(out, USSE2_TASK_START) || !usse2_const(out + 2, USSE2_NOP_END))
       return 0;
    return SGX544_NOP_TASK_WORDS;
 }
@@ -533,18 +627,18 @@ sgx544_clear_program(uint32_t argb, uint32_t out[SGX544_CLEAR_PROGRAM_WORDS])
 {
    unsigned n = 0;
 
-   if (!usse2(out + n, USSE2_TASK_START))
+   if (!usse2_const(out + n, USSE2_TASK_START))
       return 0;
    n += 2;
    /* the output instruction ends the task, with skipinv: a separate nop [end]
     * after it loses partially covered 8x4 blocks of the next draw */
-   if (!usse2(out + n, "limm r0, #%u [skipinv]",
-              sgx544_o0_word(argb, SGX544_EOT_R0_CHAN_VAL_TARGET)) ||
-       !usse2(out + n + 2, "or o0, r0, #0 [skipinv end_guess]"))
+   if (!usse2_limm(out + n, USSE2_LIMM_R_SKIPINV, 0,
+                   sgx544_o0_word(argb, SGX544_EOT_R0_CHAN_VAL_TARGET)) ||
+       !usse2_const(out + n + 2, "or o0, r0, #0 [skipinv end_guess]"))
       return 0;
    n += 4;
    for (unsigned i = 0; i < SGX544_CLEAR_PROGRAM_TAIL_NOPS; i++, n += 2)
-      if (!usse2(out + n, "nop"))
+      if (!usse2_const(out + n, USSE2_NOP))
          return 0;
    return n;
 }
@@ -555,19 +649,19 @@ sgx544_load_program(unsigned w, unsigned h, uint32_t out[SGX544_LOAD_PROGRAM_WOR
    const uint32_t r[SGX544_LOAD_TEMPS] = {f32_bits(1.0f / w), f32_bits(1.0f / h), 0, 0};
    unsigned n = 0;
 
-   if (!w || !h || !usse2(out + n, USSE2_TASK_START))
+   if (!w || !h || !usse2_const(out + n, USSE2_TASK_START))
       return 0;
    n += 2;
    for (unsigned i = 0; i < SGX544_LOAD_TEMPS; i++, n += 2)
-      if (!usse2(out + n, "limm r%u, #%u [skipinv]", i, r[i]))
+      if (!usse2_limm(out + n, USSE2_LIMM_R_SKIPINV, i, r[i]))
          return 0;
-   if (!usse2(out + n, "fma pa0, pa0, r0, r2") || !usse2(out + n + 2, "nop [nosched]") ||
-       !usse2(out + n + 4, "smp.2d pa0, pa0, sa0") || !usse2(out + n + 6, "wdf") ||
-       !usse2(out + n + 8, "or o0, pa0, #0 [skipinv end_guess]"))
+   if (!usse2_const(out + n, "fma pa0, pa0, r0, r2") || !usse2_const(out + n + 2, "nop [nosched]") ||
+       !usse2_const(out + n + 4, "smp.2d pa0, pa0, sa0") || !usse2_const(out + n + 6, "wdf") ||
+       !usse2_const(out + n + 8, "or o0, pa0, #0 [skipinv end_guess]"))
       return 0;
    n += 10;
    for (unsigned i = 0; i < SGX544_CLEAR_PROGRAM_TAIL_NOPS; i++, n += 2)
-      if (!usse2(out + n, "nop"))
+      if (!usse2_const(out + n, USSE2_NOP))
          return 0;
    return n;
 }
@@ -578,11 +672,11 @@ emit_task(const uint32_t *r, unsigned nr, uint32_t lo, uint32_t hi, uint32_t *ou
 {
    unsigned n = 0;
 
-   if (!usse2(out, USSE2_TASK_START))
+   if (!usse2_const(out, USSE2_TASK_START))
       return 0;
    n += 2;
    for (unsigned i = 0; i < nr; i++, n += 2)
-      if (!usse2(out + n, "limm r%u, #%u [skipinv]", i, r[i]))
+      if (!usse2_limm(out + n, USSE2_LIMM_R_SKIPINV, i, r[i]))
          return 0;
    out[n++] = lo;
    out[n++] = hi;
@@ -705,13 +799,13 @@ sgx544_ta_state_task(const uint32_t *block, unsigned words,
 {
    unsigned n = 0;
 
-   if (words > SGX544_TA_BLOCK_WORDS || !usse2(out, USSE2_TASK_START))
+   if (words > SGX544_TA_BLOCK_WORDS || !usse2_const(out, USSE2_TASK_START))
       return 0;
    n += 2;
    for (unsigned i = 0; i < words; i++, n += 2)
-      if (!usse2(out + n, "limm o%u, #%u", i, block[i]))
+      if (!usse2_limm(out + n, USSE2_LIMM_O, i, block[i]))
          return 0;
-   if (!usse2(out + n, USSE2_STATE_EMIT))
+   if (!usse2_const(out + n, USSE2_STATE_EMIT))
       return 0;
    return n + 2;
 }
@@ -719,7 +813,7 @@ sgx544_ta_state_task(const uint32_t *block, unsigned words,
 unsigned
 sgx544_ta_terminate_task(uint32_t out[SGX544_TA_TERM_TASK_WORDS])
 {
-   if (!usse2(out, USSE2_TASK_START) || !usse2(out + 4, USSE2_STATE_EMIT))
+   if (!usse2_const(out, USSE2_TASK_START) || !usse2_const(out + 4, USSE2_STATE_EMIT))
       return 0;
    out[2] = SGX544_TA_TERM_MOVE_LO_RAW;
    out[3] = SGX544_TA_TERM_MOVE_HI_RAW;
@@ -729,7 +823,7 @@ sgx544_ta_terminate_task(uint32_t out[SGX544_TA_TERM_TASK_WORDS])
 unsigned
 sgx544_ta_empty_task(uint32_t out[SGX544_TA_EMPTY_TASK_WORDS])
 {
-   if (!usse2(out, USSE2_TASK_START) || !usse2(out + 2, "nop [end]"))
+   if (!usse2_const(out, USSE2_TASK_START) || !usse2_const(out + 2, USSE2_NOP_END))
       return 0;
    out[1] |= SGX544_PHAS_HI_END_FLAG;
    return SGX544_TA_EMPTY_TASK_WORDS;
@@ -742,7 +836,7 @@ sgx544_vertex_task(const uint64_t *body, unsigned n, unsigned n_out, uint32_t *o
    unsigned pad = n_out < SGX544_TA_VERTEX_OUT_REGS ? SGX544_TA_VERTEX_OUT_REGS - n_out : 0;
    unsigned words = 2 * (n + pad + 2);
 
-   if (words > max || !usse2(out, USSE2_TASK_START))
+   if (words > max || !usse2_const(out, USSE2_TASK_START))
       return 0;
    for (unsigned i = 0; i < n; i++) {
       out[2 + 2 * i] = (uint32_t)body[i];
@@ -751,9 +845,9 @@ sgx544_vertex_task(const uint64_t *body, unsigned n, unsigned n_out, uint32_t *o
    /* the outputs the program leaves: 0, not the last vertex's words (the
     * output select reads all of them as the colour set) */
    for (unsigned k = 0; k < pad; k++)
-      if (!usse2(out + 2 * (1 + n + k), "limm o%u, #0", n_out + k))
+      if (!usse2_limm(out + 2 * (1 + n + k), USSE2_LIMM_O, n_out + k, 0))
          return 0;
-   if (!usse2(out + words - 2, USSE2_VERTEX_EMIT))
+   if (!usse2_const(out + words - 2, USSE2_VERTEX_EMIT))
       return 0;
    return words;
 }

@@ -906,6 +906,20 @@ $S P1 $P                                                          # a pa registe
   o0 0xcafe0201.
 
 **The keyed spill** (compiler and driver, to test after the probes):
+- (2026-12-17) **The pixel secondary's state word must declare its data words.** A
+  two-row secondary (one DOUTA row, the DOUTU row) with the size field (b27-31) left 0
+  faulted in the PDS (requestor b13) at an address made from its second row, in the draw
+  (mat4_fragment) and in the blit (`--probe-page-sa`); the one-row secondaries never did.
+  The stock frames' state words carry the size at 4, 8 and 16 data words. The draw's and
+  the load's secondaries and the blit's probe secondary now carry it
+  (`sgx544_pixel_secondary_word`; `SGX_PDS_SEC_UNSIZED=1` restores the old word for A/B).
+  The earlier "makes no difference at 12 data words" (sgx544-a31.md) may have been luck:
+  data words whose condition field is 0 run as no-ops; the scratch address 0x3e800000
+  doesn't. **To confirm on the tablet.**
+- The 4-part key `SGX_SPILL_KEY=23:9,24:4,18:0,45:0` compiles mat4_fragment to 10
+  temporaries + 18 pa (28) with 8 spilled dwords; the prologue builds the key in its two
+  pa alone, no temporaries. The driver bounds the keys at (31 << shift) ORed + 1 (16384
+  here) and refuses a draw whose keys x slot bytes pass the 2 MiB.
 - (2026-12-17, tablet) mat4_fragment keyed: "spills 4 dwords ... 16 bytes a key", then not
   drawn: 12 temporaries + 18 pa past the 28-register window, the key's two pa uncounted.
   Fixed: once keyed, the spiller's budget is the window less the key's pa too, so it

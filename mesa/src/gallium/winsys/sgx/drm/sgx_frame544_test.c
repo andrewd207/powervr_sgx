@@ -808,6 +808,41 @@ test_pixel_secondary(void)
    check("pixel secondary of none", sgx544_pixel_secondary(vals, 0, 0, 0, four), 0);
    check("pixel secondary of too many",
          sgx544_pixel_secondary(vals, 0, SGX544_SECONDARY_SA_MAX + 1, 0, four), 0);
+
+   /* one value (a spilling program's scratch base): the two-row form, field by field */
+   {
+      const uint8_t reg = 10;
+      const uint32_t va = 0x2e0012c0u, base = 0x3e800000u, nop = 0x00020200u;
+      uint32_t one[SGX544_PIXEL_SECONDARY_WORDS_MAX];
+      unsigned n1 = sgx544_pixel_secondary_regs(&base, &reg, 1, nop, one);
+      const unsigned code = SGX544_PIXEL_SECONDARY_DATA_WORDS(1);
+      uint32_t douta = one[code], doutu = one[code + 1], sw = sgx544_pixel_secondary_word(va, 1);
+
+      check("one-value secondary: words", n1, code + 3);
+      check("one-value secondary: row 0 the value", one[0], base);
+      check("one-value secondary: row 0 the control (sa10)", one[1], (uint32_t)reg << SGX544_DOUTA_CTL_REG_SHIFT);
+      check("one-value secondary: row 1 the task", one[SGX544_PDS_ROW_WORDS], nop);
+      check("one-value secondary: row 1 word 1", one[SGX544_PDS_ROW_WORDS + 1], SGX544_DOUTU_W1_RAW_PIXEL);
+      check("one-value secondary: DOUTA op", FIELD_GET(SGX544_PDS_OP_MASK, douta), SGX544_PDS_OP_VAL_MOVS);
+      check("one-value secondary: DOUTA always", FIELD_GET(SGX544_PDS_CC_MASK, douta), SGX544_PDS_CC_VAL_ALWAYS);
+      check("one-value secondary: DOUTA src1 row 0", FIELD_GET(SGX544_PDS_MOVS_SRC1_MASK, douta), 0);
+      check("one-value secondary: DOUTA src2", FIELD_GET(SGX544_PDS_MOVS_SRC2_MASK, douta), SGX544_PDS_MOVS_SRC2_VAL_DOUTA);
+      check("one-value secondary: DOUTA dest", FIELD_GET(SGX544_PDS_MOVS_DEST_MASK, douta), SGX544_PDS_MOVS_DEST_VAL_DOUTA);
+      check("one-value secondary: DOUTU src1 row 1", FIELD_GET(SGX544_PDS_MOVS_SRC1_MASK, doutu), 1);
+      check("one-value secondary: DOUTU src2 row 0", FIELD_GET(SGX544_PDS_MOVS_SRC2_MASK, doutu), 0);
+      check("one-value secondary: DOUTU selects 2", FIELD_GET(SGX544_PDS_MOVS_SEL2_MASK, doutu), SGX544_PDS_DOUTU_SEL2_VAL);
+      check("one-value secondary: DOUTU selects 3", FIELD_GET(SGX544_PDS_MOVS_SEL3_MASK, doutu), SGX544_PDS_DOUTU_SEL3_VAL_PRIMARY);
+      check("one-value secondary: DOUTU dest", FIELD_GET(SGX544_PDS_MOVS_DEST_MASK, doutu), SGX544_PDS_MOVS_DEST_VAL_DOUTU);
+      check("one-value secondary: DOUTU as the one-row form's, row 1", doutu, sgx544_pds_doutu(1));
+      check("one-value secondary: HALT", one[code + 2], SGX544_PDS_RAW_HALT);
+      check("one-value secondary: state word address", FIELD_GET(SGX544_PDS_STATE_ADDR_MASK & ~SGX544_PDS_STATE_DATA_MASK, sw),
+            va / SGX544_PDS_STATE_ADDR_UNIT_BYTES);
+      check("one-value secondary: state word declares 8 data words", FIELD_GET(SGX544_PDS_STATE_DATA_MASK, sw),
+            code / SGX544_PDS_STATE_DATA_UNIT_WORDS);
+      check("pixel secondary of sixteen: data words fit the state word",
+            SGX544_PIXEL_SECONDARY_DATA_WORDS(SGX544_SECONDARY_SA_MAX) / SGX544_PDS_STATE_DATA_UNIT_WORDS <=
+               FIELD_GET(SGX544_PDS_STATE_DATA_MASK, SGX544_PDS_STATE_DATA_MASK), 1);
+   }
 }
 
 

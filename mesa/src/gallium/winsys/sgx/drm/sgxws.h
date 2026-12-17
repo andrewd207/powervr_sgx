@@ -131,15 +131,12 @@ sgxws_zls_pixels(uint32_t w, uint32_t h, bool ht)
 #define SGXWS_544_SA_MAX    16u /* sa values a pixel secondary writes (SGX544_SECONDARY_SA_MAX) */
 /*
  * A spilling pixel program's scratch (docs/porting/sgx2-spilling.md): each instance's slot
- * is picked by a key from the special registers (SGX_SPILL_KEY) whose largest value is not
- * yet measured, so the buffer is sized for SGXWS_544_SPILL_INSTANCES keys (a guess) of the
- * most an instance can spill (the ld/st immediate offset's 128 dwords).
+ * is picked by a key from the special registers (SGX_SPILL_KEY); a draw whose keys times slot
+ * bytes pass it is refused. 2 MiB holds the 4-part key 23:9,24:4,18:0,45:0 (16384 keys) with
+ * slots up to 128 bytes.
  */
 #define SGXWS_544_SPILL_DWORD_BYTES   4u
-#define SGXWS_544_SPILL_DWORDS_MAX    128u
-#define SGXWS_544_SPILL_INSTANCES     4096u
-#define SGXWS_544_SPILL_BYTES         (SGXWS_544_SPILL_DWORDS_MAX * SGXWS_544_SPILL_DWORD_BYTES * \
-                                       SGXWS_544_SPILL_INSTANCES)
+#define SGXWS_544_SPILL_BYTES         0x200000u
 #define SGXWS_544_SPILL_ALIGN_BYTES   SGXWS_544_SPILL_BYTES /* to its size: a keyed base is base | offset */
 /* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_DOUTIS_MAX) */
 #define SGXWS_544_PIXEL_ITERS_MAX 4u
@@ -216,6 +213,9 @@ struct sgxws_prog {
     * its scratch base goes in, and the scratch dwords one instance needs (0: no spilling). The
     * draw's secondary writes the context's scratch buffer's address there */
    uint32_t spill_sa544, spill_dwords544;
+   /* with a slot key: each key's bytes and how many keys there can be (the scratch must hold
+    * their product) */
+   uint32_t spill_slot_bytes544, spill_keys544;
    /* SGX544 vertex: each set's components (o4 on, set by set), 0 past the last */
    uint8_t set_comps544[SGXWS_544_ITERS_MAX];
    /* both: */

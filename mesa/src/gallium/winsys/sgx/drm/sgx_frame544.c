@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "util/log.h"
@@ -720,6 +721,20 @@ sgx544_pixel_secondary(const uint32_t *vals, unsigned first_reg, unsigned n, uin
    return sgx544_pixel_secondary_regs(vals, regs, n, nop_w0, out);
 }
 
+uint32_t
+sgx544_pixel_secondary_word(uint32_t pds_va, unsigned n)
+{
+   static int unsized = -1;
+
+   if (unsized < 0) {
+      const char *e = getenv("SGX_PDS_SEC_UNSIZED");
+
+      unsized = e && atoi(e) != 0;
+   }
+   return unsized ? sgx544_pds_state_word(pds_va)
+                  : sgx544_pds_sized_word(pds_va, SGX544_PIXEL_SECONDARY_DATA_WORDS(n));
+}
+
 unsigned
 sgx544_pixel_secondary_regs(const uint32_t *vals, const uint8_t *regs, unsigned n, uint32_t nop_w0,
                             uint32_t *out)
@@ -1173,6 +1188,9 @@ sgx544_frame_3d(struct sgx544_frame *f)
          return -E2BIG;
    }
    sgx544_bg_block(f->va.pds_secondary, pctl, f->va.pds_primary, f->width, f->height, f->bg);
+   if (f->load) /* the load's secondary is SGX544_TEX_WORDS_PER_SAMPLE DOUTA rows and the DOUTU's */
+      f->bg[SGX544_BG_SECONDARY_WORD] =
+         sgx544_pixel_secondary_word(f->va.pds_secondary, SGX544_TEX_WORDS_PER_SAMPLE);
    sgx544_pixel_event(sgx544_doutu_w0(&f->code, f->va.use_eot, SGX544_EOT_TEMPS),
                       sgx544_doutu_w0(&f->code, f->va.use_eor, SGX544_EOR_REGS),
                       f->pixel_event);

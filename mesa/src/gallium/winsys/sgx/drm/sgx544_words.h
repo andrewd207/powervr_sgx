@@ -806,5 +806,11 @@
 #define SGX544_PCTL_SECONDARY_FLAG         BITFIELD_BIT(17)
 #define SGX544_PIXEL_SECONDARY_WORDS(n)    (SGX544_PDS_ROW_WORDS * ((n) + 1u) + (n) + 2u)
 #define SGX544_PIXEL_SECONDARY_WORDS_MAX   SGX544_PIXEL_SECONDARY_WORDS(SGX544_SECONDARY_SA_MAX)
+/* its data words (the DOUTA rows and the DOUTU row), which its state word must declare
+ * (b27-31, sgx544_pds_sized_word): left 0, a program of more than one row faulted in the PDS
+ * at an address made from its second row (mat4_fragment, the blit's --probe-page-sa,
+ * 2026-12-17), as the PDS ran past the data it was told of. The stock frames' state words
+ * carry the size for 4, 8 and 16 data words. */
+#define SGX544_PIXEL_SECONDARY_DATA_WORDS(n) (SGX544_PDS_ROW_WORDS * ((n) + 1u))
 
 #endif

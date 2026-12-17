@@ -377,7 +377,9 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
    }
    if (fs->spill_dwords544) {
       /* a spilling program: the context's scratch, its address in the sa the compiler named */
-      uint32_t bytes = fs->spill_dwords544 * SGXWS_544_SPILL_DWORD_BYTES * SGXWS_544_SPILL_INSTANCES;
+      /* keyed: every key's slot; not: the one slot every instance shares */
+      uint64_t bytes = fs->spill_keys544 ? (uint64_t)fs->spill_keys544 * fs->spill_slot_bytes544
+                                         : (uint64_t)fs->spill_dwords544 * SGXWS_544_SPILL_DWORD_BYTES;
 
       if (r->n_sa == SGX544_SECONDARY_SA_MAX) {
          mesa_loge("sgx: SGX544: a spilling program with %u sa values of its own: not drawn", r->n_sa);
@@ -386,8 +388,9 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       /* one buffer of the largest size, made at the first spilling draw: never moved, so no
        * frame in flight is left with a freed one */
       if (bytes > SGXWS_544_SPILL_BYTES) {
-         mesa_loge("sgx: SGX544: a program spilling %u dwords an instance, past the scratch's %u bytes: not drawn",
-                   fs->spill_dwords544, SGXWS_544_SPILL_BYTES);
+         mesa_loge("sgx: SGX544: a program spilling %u dwords an instance (%u keys of %u bytes), past "
+                   "the scratch's %u bytes: not drawn",
+                   fs->spill_dwords544, fs->spill_keys544, fs->spill_slot_bytes544, SGXWS_544_SPILL_BYTES);
          return 0;
       }
       if (!c->spill_bo.impl) {
@@ -636,7 +639,7 @@ sgxws_544_build(struct sgxws_ctx *c)
 
          if (!sva)
             return -ENOMEM;
-         pds[SGX544_OBJ_SECONDARY_WORD] = sgx544_pds_state_word(sva);
+         pds[SGX544_OBJ_SECONDARY_WORD] = sgx544_pixel_secondary_word(sva, r->n_sa);
          if (s544_debug_draw()) {
             /* SGX_DEBUG=draw: the secondary, where it went and what it loads */
             mesa_logi("sgx: SGX544: draw %u pixel secondary at 0x%08x (state word 0x%08x), %u words:",

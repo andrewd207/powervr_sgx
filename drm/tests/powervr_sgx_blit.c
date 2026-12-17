@@ -1234,6 +1234,11 @@ static struct buf secb;
 #define PROBE_PDS_DOUTU_W1_RAW_PIXEL	2u	/* the draw's pixel secondary's DOUTU word 1 (sgx544_words.h) */
 #define PROBE_DOUTA_CTL_REG_SHIFT	8	/* the DOUTA control word: the sa register from b8 */
 #define BG_PCTL_SECONDARY_FLAG	((uint32_t)BIT(17))	/* the pixel task sees the secondary's sa */
+#define BG_SECONDARY_WORD	0u		/* the background block's word 0: the secondary's state word */
+/* b27-31 of a PDS state word: the program's data words over 4 (sgx544_words.h); a two-row
+ * secondary left at 0 runs its second row as code */
+#define PDS_STATE_DATA_MASK		GENMASK(31, 27)
+#define PDS_STATE_DATA_UNIT_WORDS	4u
 static int probe_page_sa = -1;
 /*
  * --probe-page-reg=N: the same page, its address put in rN by a `limm rN, #page [skipinv]` the
@@ -2318,6 +2323,8 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		static int said;
 
 		b.bg[BG_PCTL_WORD] |= BG_PCTL_SECONDARY_FLAG;
+		b.bg[BG_SECONDARY_WORD] = (b.bg[BG_SECONDARY_WORD] & ~PDS_STATE_DATA_MASK) |
+					  FIELD_PREP(PDS_STATE_DATA_MASK, PROBE_PDS_CODE_WORD / PDS_STATE_DATA_UNIT_WORDS);
 		if (!said++)
 			printf("probe page: pixel control word (background word 1) 0x%08x\n", b.bg[BG_PCTL_WORD]);
 	}

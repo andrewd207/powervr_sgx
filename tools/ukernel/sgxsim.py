@@ -119,7 +119,125 @@ def install_hw_model(r):
         if v & 0x40000000:
             regs.v[0x12C] = regs.v.get(0x12C, 0) | 0x400
     r.on_write[0x224] = tpc
+    # TODO (not modelled): the TPC flush never finishing on the SGX544. A
+    # scene store (0x024c = 4 with the OTPM and TPC flushes) raised the
+    # master's EVENT_STATUS b7 and b19 but not b10 (TPC flush done) when the
+    # tail-pointer cache still held a previous scene's lines from another
+    # address space whose pages are unmapped in this one; BIF_INT_STAT then
+    # read 0x00090004 (requestor 0x4, type 1). Two scenes of the same size did
+    # not do it, and a store after the closing kick cured it
+    # (docs/porting/glmark2-resets.md §11.1, §12.1). This model raises b10 on
+    # every flush: it has no TA run, no tail-pointer lines and no second
+    # address space to stale them with, and the store is the host's (the
+    # SGX544's host-driven TA), not the microkernel's. BIF_INT_STAT 0x00080000
+    # (b19, flush complete, alone: requestor 0, address 0) is not a fault
+    # (§12.2); a model that adds BIF faults must not count it as one.
 
-    def host_clear2(regs, v):
-        regs.v[0x118] = regs.v.get(0x118, 0) & ~v
+    def host_clear2(regs, v):       # bank 0 only: a core's own copy is not touched
+        regs.v[0x118] = regs.v.get(0x118, 0) & ~v      # (DcuInvalModel, below)
     r.on_write[0x114] = host_clear2
+
+
+# ---- the cores' own banks and the host's DCU invalidate (SGX544 MP) --------
+# docs/porting/glmark2-resets.md §12.2 and §12.5, observed on the SGX544MP2
+# (hardware, 2026-12-17): the host writes 0x0810 = 1 and polls the master's
+# EVENT_STATUS2 for the done bit. Every core of an MP keeps its own
+# EVENT_STATUS2 copy. The microkernel's event dispatcher writes
+# EVENT_HOST_CLEAR2 = the done bit in bank 0 at every event task, the 1 kHz
+# timer's included, which clears the master's copy only; the cores' copies stay
+# set (and go stale) until each core's own EVENT_HOST_CLEAR2 is written.
+CR_EVENT_STATUS2 = 0x118
+CR_EVENT_HOST_CLEAR2 = 0x114
+CR_DCU_INVAL = 0x810            # SGX544_CR_0810 in the kernel driver
+DCU_INVAL_RUN_VAL = 1
+# the SGX544's DCU done bit (SGX544_TA_EVENT_STATUS2_0810_DONE_FLAG); the
+# SGX545's is b10 (ukernel/cores/sgx545.py, DCU_INVALID), passed in by a test
+SGX544_EVENT_STATUS2_DCU_INVAL_DONE_SHIFT = 7
+SGX544_EVENT_STATUS2_DCU_INVAL_DONE_FLAG = 1 << SGX544_EVENT_STATUS2_DCU_INVAL_DONE_SHIFT
+MP_CORES = 2                    # the A31's SGX544MP2
+# the kernel's handshake wait (pvrsgx_ta.c): 10 ms, one read every 50 us. The
+# TA finish wait is a separate sleeping poll of ta_wait_ms (2000 ms default)
+# and is not modelled here.
+SGX544_TA_HANDSHAKE_WAIT_US = 10000
+SGX544_TA_HANDSHAKE_POLL_US = 50
+HANDSHAKE_POLLS = SGX544_TA_HANDSHAKE_WAIT_US // SGX544_TA_HANDSHAKE_POLL_US
+
+
+class DcuInvalModel:
+    """the DCU invalidate as an MP presents it to the host: the cores' banks
+    beside bank 0 (the emulator's Regs, the master, which the microkernel's
+    ldr/str reach), and a done bit that lands `delay_polls` host reads after
+    the 0x0810 write, in bank 0 and in every core's bank at once. Observed,
+    not understood: the timing of the done bit and why the cores keep it are
+    not known, only that the logs read so (glmark2-resets.md §12.5)."""
+
+    def __init__(self, regs, done_flag, n_cores=MP_CORES, delay_polls=1):
+        self.regs = regs
+        self.done_flag = done_flag
+        self.cores = [dict() for _ in range(n_cores)]
+        self.delay_polls = delay_polls
+        self.pending = None                 # host reads left before the done bit lands
+
+    def core_rd(self, c, a):
+        return self.cores[c].get(a, 0)
+
+    def core_wr(self, c, a, v):
+        """a host write to core c's own bank: its EVENT_HOST_CLEAR2 clears its
+        own EVENT_STATUS2 only"""
+        if a == CR_EVENT_HOST_CLEAR2:
+            self.cores[c][CR_EVENT_STATUS2] = self.core_rd(c, CR_EVENT_STATUS2) & ~v
+        else:
+            self.cores[c][a] = v
+
+    def _start(self, regs, v):
+        if v & DCU_INVAL_RUN_VAL:
+            self.pending = self.delay_polls
+            self.tick()
+
+    def tick(self):
+        """the GPU side between two host reads: the done bit lands once its
+        delay has run out"""
+        if self.pending is None:
+            return
+        if self.pending > 0:
+            self.pending -= 1
+            return
+        self.pending = None
+        self.regs.v[CR_EVENT_STATUS2] = self.regs.v.get(CR_EVENT_STATUS2, 0) | self.done_flag
+        for c in range(len(self.cores)):
+            self.cores[c][CR_EVENT_STATUS2] = self.core_rd(c, CR_EVENT_STATUS2) | self.done_flag
+
+    def cores_have(self):
+        return all(self.core_rd(c, CR_EVENT_STATUS2) & self.done_flag
+                   for c in range(len(self.cores)))
+
+    def host_wait(self, between, wait_cores=True, clear_cores_first=True,
+                  polls=HANDSHAKE_POLLS):
+        """the kernel's scene_dcu_inval() (pvrsgx_ta.c): clear the cores' done
+        bits first, write 0x0810, then poll the master's EVENT_STATUS2, taking
+        the master's done or every core's. `between()` runs what the GPU side
+        does between two reads (an event task, say). wait_cores=False is the
+        old master-only wait; clear_cores_first=False the fallback without its
+        first clear, which passes on stale bits. Returns 'master', 'cores' or
+        None (timed out)."""
+        if wait_cores and clear_cores_first:
+            for c in range(len(self.cores)):
+                self.core_wr(c, CR_EVENT_HOST_CLEAR2, self.done_flag)
+        self.regs.wr(CR_DCU_INVAL, DCU_INVAL_RUN_VAL)
+        for _ in range(polls):
+            between()
+            if self.regs.rd(CR_EVENT_STATUS2) & self.done_flag:
+                return "master"
+            if wait_cores and self.cores_have():
+                return "cores"
+            self.tick()
+        return None
+
+
+def install_dcu_inval_model(r, done_flag, n_cores=MP_CORES, delay_polls=1):
+    """add the cores' banks and the host's DCU invalidate to a register model
+    (after install_hw_model, whose EVENT_HOST_CLEAR2 hook clears bank 0 only,
+    as the hardware's does); returns the DcuInvalModel"""
+    m = DcuInvalModel(r, done_flag, n_cores, delay_polls)
+    r.on_write[CR_DCU_INVAL] = m._start
+    return m

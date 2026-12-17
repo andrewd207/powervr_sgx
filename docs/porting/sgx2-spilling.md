@@ -659,6 +659,66 @@ BLIT=blitspill drm/tests/usse-probe/spill/run.sh R16l --probe-page-reg=16 -m 1=0
 If M1's round-2 page is still empty, the next step is a kernel one: the SLC
 flush after the job (a module parameter, to test), not another probe.
 
+### Second round (2026-12-17): the SLC confirmed; the base field open
+
+Results (coordinator, blit 69ded267):
+- **M1:** page empty after round 1; dwords 0 and 1 = 0xcafe0021, 0xcafe0022
+  after round 2; o0 right both rounds. **The SLC holds a job's stores until
+  the next kick's flush** (**hardware**).
+- **N1:** the store without moe at `#0` landed at dword 1 (0xcafe0040)
+  (**hardware**: base + 4 without moe, as usse2-isa.md's EDM rule).
+- **X1:** round 1 read 0 on only 512 of 4096 pixels, the rest (probably)
+  0xcafe0030 from other instances' stores to the shared `a`-mode dword;
+  round 2 0xcafe0030 everywhere and page dword 2. **Instances see each other's
+  `a`-mode stores within a job** (**hardware**; the values on the 3584 pixels
+  are **probable** until X1 runs with `DUMP=1`).
+- `or o0, r16, #0` at window 20 read the page: r16 is usable there.
+- **R16a faulted** at 0xcafe0050 (page 0xcafe0000, requestor b10, the DCU):
+  r7's value, not r16's. Word `st.a.d r16, #0, r0 [moe rpt=8]` = `80040000
+  f0227000`. Whether the base field is narrower than l14-20, or the repeat
+  steps the base, is **open**.
+
+For spilling: per-instance slots need `l` mode (or an address computed from
+an instance index); an `a`-mode slot at a fixed address is shared by every
+instance. The SLC does not matter for spill scratch (the GPU's own loads see
+the stores), only for anything the CPU reads back.
+
+**The kernel side** (a31-spill, `pvrsgx_job.c`): `slc_flush_done` (module
+parameter, bool, default on) writes `SLC_CTRL_FLUSH` (0x4d2c) b4 in
+`pvrsgx_job_process_done()` when jobs have finished, under the reset lock with
+the GPU powered, before their fences signal; the cores without the master
+bank's SLC (`family->mp->slc_ctrl` unset) skip it. No done bit is known for
+the flush (its bits read back as written), so the write is followed only by a
+read-back that orders it; if a page still comes back short, a short poll or
+delay there is the next thing to try. What it affects: every CPU read of what
+a USSE task stored (probe pages, `-s` probe stores, transform-feedback-like
+or compute-style stores later); not PBE output, which reaches memory today
+(render readbacks work). It adds one register write per completion batch.
+Confirm with M1 on that module: the page shows dwords 0 and 1 after round 1.
+
+**Third round of probes** (window 20, `-m 1=0x2801e000`):
+
+```
+for b in 8 12 15 16; do BLIT=blitspill drm/tests/usse-probe/spill/run.sh B$b --probe-page-reg=$b -m 1=0x2801e000 --probe-page-keep -n 2; done
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh R8a --probe-page-reg=8 -m 1=0x2801e000 --probe-page-keep -n 2
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh R8l --probe-page-reg=8 -m 1=0x2801e000 --probe-page-keep -n 2
+DUMP=1 BLIT=blitspill drm/tests/usse-probe/spill/run.sh X1 --probe-page-reg=6 --probe-page-keep -n 2
+BLIT=blitspill drm/tests/usse-probe/spill/run.sh M1 --probe-page-reg=6 --probe-page-keep -n 2   # with powervr_sgx-slcflush.ko
+```
+
+| probe | body | expected | settles |
+|---|---|---|---|
+| B8, B12, B15, B16 | `limm r1, #0xcafe01NN; st.a.d rN, #0, r1 [moe]; limm r2, #0; ld.a.d r2, rN, #0 [moe]; wdf; or o0, r2` | o0 0xcafe01NN; page dword 0 | the base field's width with no repeat: a fault at a register's value names which register the field reached |
+| R8a | `rpt=8` store and load of r0-r7 in `a` mode, base r8 | o0 0xcafe0007; dwords 0-7 | the repeat with the base outside its range; against R16a, whether the base steps |
+| R8l | R8a in `l` mode | o0 0xcafe0007; the page's per-instance layout | the spill slot layout (A2b's question) |
+| X1 (`DUMP=1`) | as before | run.sh prints the o0 histogram un-rotated (`o0 0xV xN`) | how many instances read 0 and how many another's store |
+| M1 on the new module | as before | page dwords 0 and 1 **after round 1** | the kernel flush |
+
+If B16 faults where B15 doesn't, the field is 4 bits for temporaries (r0-r15)
+and the base of a spill must sit in r0-r15; if B16 passes and R16a's fault
+stays, the repeat steps the base, and the compiler's repeated spills keep the
+base outside, or use single-dword spills.
+
 ## Group B: calibration
 
 | probe | body | measures |

@@ -55,5 +55,9 @@ res=$(echo "$out" | grep -E '^probe: 0x[0-9a-f]+ \(' | while read -r _ v cnt; do
 done)
 v=$res
 echo "$NAME o0=${res:-NONE} faults=$faults | flags: $*"
+# --probe-dump's histogram (`probe: 0xV xN`), un-rotated too
+echo "$out" | grep -E '^probe: 0x[0-9a-f]+ x[0-9]+' | while read -r _ v n; do
+	printf 'o0 0x%08x %s\n' $(( ((v >> O0_ROTATE_BITS) | (v << (32 - O0_ROTATE_BITS))) & WORD_MASK )) "$n"
+done
 echo "$out" | grep -vE '^probe: 0x' | head -40
 [ -n "$v" ]

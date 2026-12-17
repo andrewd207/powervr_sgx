@@ -3898,6 +3898,33 @@ probe page and read back (**hardware**, 2026-12-11):
 Why the extra unit without moe (a default pre-increment, as the SGX545 docs describe the
 increment modes) is a **guess**; the microkernel can write every access with `[moe]` and
 base + 4·i.
+
+### Loads and stores from a pixel task (C 2026-12-17, hardware)
+
+Run as o0 probes of the `--copy` round's pixel task (blit a31-spill, `--probe-page-reg`:
+the probe page's address in a temporary by a `limm`; probes in
+`drm/tests/usse-probe/spill/`, results in sgx2-spilling.md, "Group A through r6"):
+
+- **Round trips work** (**hardware**): `st` then `ld` of the same dword in `a` and `l`
+  mode, with or without a `wdf` or two `nop`s between, return the stored value on every
+  pixel, no fault.
+- **The moe rule holds in a pixel task** (**hardware**, N1): `st.a.d base, #0` without
+  `[moe]` lands at base + 4, as the EDM-task rule above says.
+- **Another instance's `a`-mode store is visible within the same job** (**hardware**, X1):
+  a load of a shared dword, then a store to it, read 0 on 512 of 4096 pixels and
+  (probably) the other instances' stored value on the rest. Instances are not isolated
+  through memory; `a` mode with a fixed address is shared scratch.
+- **Stores reach memory only when the system-level cache is written back**
+  (**hardware**, M1): the page read by the CPU right after the job is empty; after the
+  next job's kick (whose `SLC_CTRL_FLUSH_INV` the driver writes) the stores are there.
+  The GPU's own loads see them at once.
+- **The base field with r16 and `rpt=8` is open** (**hardware**, R16a): `st.a.d r16, #0,
+  r0 [moe rpt=8]` (`80040000 f0227000`, the base 16 in l14-20) faulted at page 0xcafe0000
+  (address 0xcafe0050), r7's value, though r16 held the page (`or o0, r16` read it). Either
+  the field is narrower than l14-20 for temporaries, or the repeat steps the base too. A
+  base inside the repeat's range (A5rg: base r6, `rpt=8` into r0-r7) is overwritten by
+  the load, as expected. The single-dword probes B8, B12, B15 and B16 and the repeats R8a
+  and R8l settle it.
 ### Varyings: the iteration list (C 2026-12-15)
 
 **Status: spec side. Nothing here has run on the GPU.** How a fragment program tells

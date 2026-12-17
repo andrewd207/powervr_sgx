@@ -950,6 +950,42 @@ and `SGX_SPILL_KEY=` the key the probes find, `SGX_DEBUG=draw` (the
 "spills N dwords ... bytes a key" line); without the key, the same to see
 the shared slot's damage.
 
+### Sixth round (2026-12-17): the stock `l` form, behind SGX_SPILL_MODE=l
+
+usse2-isa.md, "Spilling and per-instance scratch" (spec side), says the
+stock compiler's spills are `st.l.d`/`ld.l.d` whose offset operand is a
+**register** holding `(S << 16) | byte offset`, S the per-instance slot
+bytes (a multiple of 16), from a base the secondary update program moves
+once per task by 64·S·(4·g45 + g17): eight regions of 64 slots, 512·S bytes
+in all. Our A2g gave `l` an immediate offset and no S, which would explain
+its shared address. Both forms are now in:
+
+- **`SGX_SPILL_MODE=l`** (PC tool: `SGXC_SPILL_MODE=l`): the prologue builds
+  pa_base = sa base | (g45 << (2 + log2 64S)) | (g17 << log2 64S), S rounded
+  up to a power of two (at least 16) so the OR is the add; each spill word is
+  `limm pa_base+1, #(S << 16 | 4·dword)` then `st.l.d`/`ld.l.d pa_base,
+  pa_base+1, …` with moe. The driver sizes the scratch at 512·S
+  (`spill_keys544` = 512). mat4_fragment: S = 32, 10 temporaries + 18 pa;
+  the 18 programs agree with their unspilled forms in the simulator (18/18).
+- **Default** stays the keyed `a` form (`SGX_SPILL_KEY`), until the tablet
+  says which works.
+
+Probes (window 12; the blit's new `--probe-page-align=BYTES` hands r6 the
+page's first 8 KiB-aligned address, so the probe ORs the region in):
+
+```
+S=drm/tests/usse-probe/spill/run.sh
+P="--probe-page-reg=6 --probe-page-align=8192 --probe-page-keep"
+DUMP=1 $S L1 $P     # S = 16 in the offset register: o0 0 on all 4096 if each instance has its slot
+DUMP=1 $S L0 $P     # A/B: S = 0 in the high half: the shared result expected
+```
+
+L1/L0: base r0 = page | g45 << 12 | g17 << 10 (64·16 = 1 KiB regions), r1
+= S << 16, an `l` store of g23 << 5 | g24 and its load back; o0 = loaded xor
+stored. The histogram's 0 count is the instances that read their own; the
+page shows where the slots fell (16 bytes apart within a region if the
+hardware indexes by S).
+
 ## Group B: calibration
 
 | probe | body | measures |

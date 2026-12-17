@@ -163,6 +163,8 @@
  *   --probe-page-keep the page zeroed once, not every round: with -n 2 the report after round 2
  *              shows what round 1 stored once the next kick's cache flush wrote it back
  *   --probe-page-reg2=M:OFF a second register, rM = the page + OFF bytes (a second limm)
+ *   --probe-page-align=BYTES the page registers (and the secondary's value) get the page's first
+ *              address aligned to BYTES (a power of two), so a probe can OR an offset in
  *   --probe-dump-file=PATH the probe's target words to PATH (o0 rotated as reported), and its
  *              layout: quads holding one value or four, 8 x 8 blocks holding one, the first block
  *   --probe-reps=N (a probe tool) the render N times (1..PROBE_REPS_MAX); prints the wall time of
@@ -1240,6 +1242,10 @@ static struct buf secb;
 #define PDS_STATE_DATA_MASK		GENMASK(31, 27)
 #define PDS_STATE_DATA_UNIT_WORDS	4u
 static int probe_page_sa = -1;
+static uint32_t probe_page_align_bytes;	/* --probe-page-align=BYTES: the registers get the page's first address so aligned */
+
+/* the address the page registers and the secondary hand the probe */
+static uint32_t probe_page_addr(void);
 /*
  * --probe-page-reg=N: the same page, its address put in rN by a `limm rN, #page [skipinv]` the
  * blit adds to the probe after init='s limms: no secondary program, no b17.
@@ -1425,13 +1431,13 @@ static uint32_t probe_build(void)
 	if (probe_page_reg >= 0) {	/* --probe-page-reg: the page's address in rN */
 		uint32_t w[PROBE_LIMM_WORDS];
 
-		sgxtex_usse2_limm(w, (uint32_t)probe_page_reg, pageb.va);
+		sgxtex_usse2_limm(w, (uint32_t)probe_page_reg, probe_page_addr());
 		probe_add(w[PROBE_LOW_WORD], w[PROBE_HIGH_WORD] | SKIPINV);
 	}
 	if (probe_page_reg2 >= 0) {	/* --probe-page-reg2: rM = the page + OFF */
 		uint32_t w[PROBE_LIMM_WORDS];
 
-		sgxtex_usse2_limm(w, (uint32_t)probe_page_reg2, pageb.va + probe_page_reg2_off_bytes);
+		sgxtex_usse2_limm(w, (uint32_t)probe_page_reg2, probe_page_addr() + probe_page_reg2_off_bytes);
 		probe_add(w[PROBE_LOW_WORD], w[PROBE_HIGH_WORD] | SKIPINV);
 	}
 	for (uint32_t i = 0; i < probe_inst_n; i += PROBE_WORDS_PER_INST)
@@ -1573,6 +1579,13 @@ static void probe_report(const struct buf *dst)
 		printf("probe: 0x%08x x%u\n", val[k], cnt[k]);
 	if (rest)
 		printf("probe: %u more values than the histogram's %u\n", rest, PROBE_HISTOGRAM_WORDS);
+}
+
+static uint32_t probe_page_addr(void)
+{
+	uint32_t a = probe_page_align_bytes;
+
+	return a ? (pageb.va + a - 1) & ~(a - 1) : pageb.va;
 }
 
 /*
@@ -2063,7 +2076,7 @@ static void secondary(const uint32_t *sec)
 	uint32_t m[16] = {}, n;
 
 	if (probe_page_sa >= 0) {	/* --probe-page-sa: the page's address into saN */
-		m[PROBE_PDS_ROW_WORDS * PROBE_PDS_DOUTA_ROW] = pageb.va;
+		m[PROBE_PDS_ROW_WORDS * PROBE_PDS_DOUTA_ROW] = probe_page_addr();
 		m[PROBE_PDS_ROW_WORDS * PROBE_PDS_DOUTA_ROW + 1] = (uint32_t)probe_page_sa << PROBE_DOUTA_CTL_REG_SHIFT;
 		m[PROBE_PDS_ROW_WORDS * PROBE_PDS_DOUTU_ROW] = sec[PROBE_LOW_WORD];
 		m[PROBE_PDS_ROW_WORDS * PROBE_PDS_DOUTU_ROW + 1] = sec_w1_set ? sec[PROBE_HIGH_WORD] :
@@ -4224,6 +4237,7 @@ int main(int argc, char **argv)
 		{ "probe-page-keep", no_argument, NULL, 0x116 },
 		{ "probe-page-reg2", required_argument, NULL, 0x117 },
 		{ "probe-dump-file", required_argument, NULL, 0x118 },
+		{ "probe-page-align", required_argument, NULL, 0x119 },
 		{ 0 },
 	};
 
@@ -4286,6 +4300,15 @@ int main(int argc, char **argv)
 		case 0x114: probe_times_file = optarg; break;
 		case 0x116: probe_page_keep = 1; break;
 		case 0x118: probe_dump_file = optarg; break;
+		case 0x119:	/* --probe-page-align=BYTES */
+			probe_page_align_bytes = (uint32_t)strtoul(optarg, NULL, 0);
+			if (probe_page_align_bytes & (probe_page_align_bytes - 1) ||
+			    probe_page_align_bytes > PROBE_PAGE_BYTES / 2) {
+				fprintf(stderr, "powervr_sgx_blit: --probe-page-align takes a power of two up to 0x%x\n",
+					PROBE_PAGE_BYTES / 2);
+				return 2;
+			}
+			break;
 		case 0x117: {	/* --probe-page-reg2=M:OFF */
 			char *e;
 
@@ -4655,6 +4678,9 @@ int main(int argc, char **argv)
 		memset(pageb.cpu, 0, PROBE_PAGE_BYTES);
 		printf("probe page at 0x%08x, its address in %s%d\n", pageb.va,
 		       probe_page_sa >= 0 ? "sa" : "r", probe_page_sa >= 0 ? probe_page_sa : probe_page_reg);
+		if (probe_page_align_bytes)
+			printf("probe page: the registers get 0x%08x, page dword %u (aligned to 0x%x)\n", probe_page_addr(),
+			       (probe_page_addr() - pageb.va) / 4u, probe_page_align_bytes);
 	}
 	probe_early = probe_file && (copy_mode || (ta_mode && tex_mode));
 	if (probe_early) {	/* --ta --tex --probe too: usse2_clear() splices it into the --tex task */

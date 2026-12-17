@@ -242,6 +242,7 @@ struct s2_ins {
    struct sgx2_isa_instr in;
    struct s2_ref dst, src[3];
    unsigned ip;
+   bool spill_packed; /* an `l` spill's offset limm: the slot bytes go in its high half */
 };
 
 struct s2_vreg {
@@ -410,6 +411,7 @@ struct s2_ctx {
    /* with a slot key: the pa register holding this instance's base (and the next, a
     * temporary of the prologue), 0 none; the slot bytes */
    bool spill_keyed;
+   bool spill_local; /* SGX_SPILL_MODE=l: `l` words, packed offset registers */
    unsigned spill_pa;
    unsigned spill_slot_bytes;
 };
@@ -3736,6 +3738,12 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 #define S2_SPILL_DWORD_BYTES     4u
 #define S2_SPILL_PA_REGS         2u       /* a slot key's base pa and the prologue's temporary */
 #define S2_WORD_BITS             32u
+#define S2_SPILL_LOCAL_SLOT_SHIFT     16u /* `l` offset register: the slot bytes in the high half */
+#define S2_SPILL_LOCAL_SLOT_MIN_BYTES 16u /* S, a multiple of 16 (usse2-isa.md) */
+#define S2_SPILL_LOCAL_REGION_SLOTS   64u /* a region is 64 x S bytes */
+#define S2_SPILL_LOCAL_HIGH_SHIFT     2u  /* the region key: g45 x 4 + g17 */
+#define S2_G_PIPE                     17u
+#define S2_G_SLOT_HIGH                45u
 /* ld/st's mode and size fields (usse2-isa.md "Loads, stores and fences") */
 #define S2_LDST_AM_VAL_ABSOLUTE  0u       /* a: the address as given */
 #define S2_LDST_AM_VAL_LOCAL     1u       /* l: per-instance scratch on the SGX545; on the SGX544 the
@@ -3838,6 +3846,36 @@ s2_new_ins(struct s2_ctx *s, enum sgx2_isa_opc opc)
    return i;
 }
 
+/* a spill word's mode: `l` with SGX_SPILL_MODE=l, `a` from a keyed base, else `l` (shared) */
+static unsigned
+s2_spill_am(const struct s2_ctx *s)
+{
+   return s->spill_keyed && !s->spill_local ? S2_LDST_AM_VAL_ABSOLUTE : S2_LDST_AM_VAL_LOCAL;
+}
+
+/*
+ * A spill word's offset operand: the dword immediate, or in `l` mode the stock form
+ * (usse2-isa.md, "The spill instructions"), a register holding (S << 16) | byte offset, S the
+ * slot bytes: a limm into the prologue's spare pa, its high half filled in once S is known
+ * (s2_spill_prologue). The limm goes before `at` (before) or right after it (!before).
+ */
+static struct s2_ref
+s2_spill_offset(struct s2_ctx *s, unsigned dword, bool skipinv, struct list_head *at, bool before)
+{
+   if (!s->spill_local)
+      return s2_ref(S2_IMM, dword);
+   struct s2_ins *l = s2_new_ins(s, SGX2_ISA_OPC_LIMM);
+   l->in.imm = dword * S2_SPILL_DWORD_BYTES;
+   l->in.skipinv = skipinv;
+   l->spill_packed = true;
+   l->dst = s2_ref(S2_PA, s->spill_pa + 1);
+   if (before)
+      list_addtail(&l->link, at);
+   else
+      list_add(&l->link, at);
+   return l->dst;
+}
+
 /* the register a spill load or store addresses from: this instance's base in pa with a slot
  * key, else the scratch base in sa */
 static struct s2_ref
@@ -3909,7 +3947,7 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
       if (load) {
          for (unsigned d = 0; d < dwords; d++) {
             struct s2_ins *ld = s2_new_ins(s, SGX2_ISA_OPC_LD);
-            ld->in.am = s->spill_keyed ? S2_LDST_AM_VAL_ABSOLUTE : S2_LDST_AM_VAL_LOCAL;
+            ld->in.am = s2_spill_am(s);
             ld->in.size = S2_LDST_SIZE_VAL_DWORD;
             ld->in.rpt = S2_SPILL_RPT;
             ld->in.moe = true;
@@ -3917,7 +3955,7 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
             ld->in.skipinv = skipinv;
             ld->dst = s2_vref(nv, d);
             ld->src[0] = s2_spill_base(s);
-            ld->src[1] = s2_ref(S2_IMM, offset + d);
+            ld->src[1] = s2_spill_offset(s, offset + d, skipinv, &L->ins[g0]->link, true);
             ld->src[2] = s2_ref(S2_IMM, 0); /* no range: the assembler's unused source */
             list_addtail(&ld->link, &L->ins[g0]->link);
          }
@@ -3930,15 +3968,16 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
          /* list_add after g1 in reverse, so the words run in dword order */
          for (unsigned d = dwords; d-- > 0;) {
             struct s2_ins *st = s2_new_ins(s, SGX2_ISA_OPC_ST);
-            st->in.am = s->spill_keyed ? S2_LDST_AM_VAL_ABSOLUTE : S2_LDST_AM_VAL_LOCAL;
+            st->in.am = s2_spill_am(s);
             st->in.size = S2_LDST_SIZE_VAL_DWORD;
             st->in.rpt = S2_SPILL_RPT;
             st->in.moe = true;
             st->in.skipinv = skipinv;
             st->src[0] = s2_spill_base(s);
-            st->src[1] = s2_ref(S2_IMM, offset + d);
             st->src[2] = s2_vref(nv, d);
             list_add(&st->link, &L->ins[g1]->link);
+            /* (its offset limm, added after g1 now, runs before it) */
+            st->src[1] = s2_spill_offset(s, offset + d, skipinv, &L->ins[g1]->link, false);
          }
       }
    }
@@ -4021,25 +4060,38 @@ static void
 s2_spill_prologue(struct s2_ctx *s)
 {
    const struct sgx_compile_options *o = s->c->opts;
-   unsigned bytes = util_next_power_of_two(s->n_spill_slots * S2_SPILL_SLOT_DWORDS * S2_SPILL_DWORD_BYTES);
+   unsigned bytes = util_next_power_of_two(MAX2(s->n_spill_slots * S2_SPILL_SLOT_DWORDS * S2_SPILL_DWORD_BYTES,
+                                                S2_SPILL_LOCAL_SLOT_MIN_BYTES));
    unsigned slot_shift = util_logbase2(bytes);
    struct list_head *at = &s->ins;
    struct s2_ref base = s2_ref(S2_PA, s->spill_pa), tmp = s2_ref(S2_PA, s->spill_pa + 1);
+   /* `l` mode: the region key 4 x g45 + g17 (usse2-isa.md, "The per-instance scratch
+    * slot"), each region S2_SPILL_LOCAL_REGION_SLOTS slots; else the options' key */
+   static const uint8_t local_g[] = {S2_G_SLOT_HIGH, S2_G_PIPE}, local_shift[] = {S2_SPILL_LOCAL_HIGH_SHIFT, 0};
+   const uint8_t *key_g = s->spill_local ? local_g : o->spill_key_g;
+   const uint8_t *key_shift = s->spill_local ? local_shift : o->spill_key_shift;
+   unsigned n_key = s->spill_local ? ARRAY_SIZE(local_g) : o->n_spill_key;
 
    s->spill_slot_bytes = bytes;
-   for (unsigned k = 0; k <= o->n_spill_key; k++) {
-      bool last = k == o->n_spill_key;
+   if (s->spill_local) {
+      slot_shift += util_logbase2(S2_SPILL_LOCAL_REGION_SLOTS);
+      list_for_each_entry(struct s2_ins, i, &s->ins, link)
+         if (i->spill_packed)
+            i->in.imm |= bytes << S2_SPILL_LOCAL_SLOT_SHIFT;
+   }
+   for (unsigned k = 0; k <= n_key; k++) {
+      bool last = k == n_key;
       struct s2_ins *i = s2_new_ins(s, last || k ? SGX2_ISA_OPC_OR : SGX2_ISA_OPC_SHL);
 
-      if (!last && o->spill_key_shift[k] + slot_shift >= S2_WORD_BITS) {
+      if (!last && key_shift[k] + slot_shift >= S2_WORD_BITS) {
          sgx_fail(s->c, "USSE2: the spill key's part %u shifted past 32 bits", k);
          return;
       }
       if (!last && k) { /* tmp = g << shift, then base |= tmp */
          struct s2_ins *sh = s2_new_ins(s, SGX2_ISA_OPC_SHL);
          sh->dst = tmp;
-         sh->src[1] = s2_ref(S2_G, o->spill_key_g[k]);
-         sh->src[2] = s2_ref(S2_IMM, o->spill_key_shift[k] + slot_shift);
+         sh->src[1] = s2_ref(S2_G, key_g[k]);
+         sh->src[2] = s2_ref(S2_IMM, key_shift[k] + slot_shift);
          list_add(&sh->link, at);
          at = &sh->link;
       }
@@ -4051,8 +4103,8 @@ s2_spill_prologue(struct s2_ctx *s)
          i->src[1] = base;
          i->src[2] = tmp;
       } else {
-         i->src[1] = s2_ref(S2_G, o->spill_key_g[k]);
-         i->src[2] = s2_ref(S2_IMM, o->spill_key_shift[k] + slot_shift);
+         i->src[1] = s2_ref(S2_G, key_g[k]);
+         i->src[2] = s2_ref(S2_IMM, key_shift[k] + slot_shift);
       }
       list_add(&i->link, at);
       at = &i->link;
@@ -4072,9 +4124,10 @@ s2_spill(struct s2_ctx *s, unsigned budget)
       }
       s->spill_sa = reg;
    }
-   if (s->c->opts->n_spill_key && s->c->stage == MESA_SHADER_FRAGMENT) {
+   if ((s->c->opts->n_spill_key || s->c->opts->spill_local) && s->c->stage == MESA_SHADER_FRAGMENT) {
       s->spill_pa = s2_pixel_pa_regs(s);
       s->spill_keyed = true;
+      s->spill_local = s->c->opts->spill_local;
       /* the key's base and temporary are pa the window holds: fewer temporaries */
       budget = MIN2(budget, s2_window_budget(s));
    }

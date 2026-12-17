@@ -5331,6 +5331,17 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
    return NULL;
 }
 
+/* SGX_SPILL_MODE=l: the stock spill form (`l` words, a packed offset register, a base keyed
+ * by region); its scratch is SPILL_LOCAL_SLOTS slots of S bytes: 8 regions of 64 */
+#define SPILL_LOCAL_SLOTS 512u
+static bool
+spill_mode_local(void)
+{
+   const char *m = getenv("SGX_SPILL_MODE");
+
+   return m && !strcmp(m, "l");
+}
+
 /* SGX_SPILL_KEY="g:shift,...": the special registers and shifts of a spill slot key, into
  * opts; returns how many keys there can be, each part taken as at most SPILL_KEY_PART_MAX (the
  * largest any g register has read on the SGX544, sgx2-spilling.md), 1 with no key */
@@ -5441,7 +5452,9 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       so->prog.spill_sa544 = out->spill_sa;
       so->prog.spill_dwords544 = out->spill_dwords;
       so->prog.spill_slot_bytes544 = out->spill_slot_bytes;
-      so->prog.spill_keys544 = out->spill_slot_bytes ? spill_key_parse(NULL) : 0;
+      so->prog.spill_keys544 = !out->spill_slot_bytes ? 0
+                               : spill_mode_local() ? SPILL_LOCAL_SLOTS
+                                                    : spill_key_parse(NULL);
       /* a slot key's base is a pa register past the rest: the window covers it */
       if (out->spill_slot_bytes)
          so->prog.pa544 = MAX2(so->prog.pa544, out->n_pa);
@@ -6112,8 +6125,10 @@ compile_shader_ints(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       /* SGX_SPILL_KEY="g:shift,...": the instance key that picks each instance's scratch slot
        * (sgx_compile_options.spill_key_*), e.g. 17:11,21:6,22:2,25:0; unset, every instance
        * shares one slot */
-      if (opts.spill)
+      if (opts.spill) {
          spill_key_parse(&opts);
+         opts.spill_local = spill_mode_local();
+      }
       /* (no words at all: a trial program, made again for the draw's textures) */
       if (ctx->usse2_spec.specialised) {
          const char *cc = getenv("SGX_DEP_COORD"); /* "u,v": the probe, a constant coordinate */

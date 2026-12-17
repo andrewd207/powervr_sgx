@@ -250,6 +250,10 @@ struct sgx_compile_options {
    uint8_t spill_key_g[SGX_SPILL_KEY_PARTS_MAX];
    uint8_t spill_key_shift[SGX_SPILL_KEY_PARTS_MAX];
    unsigned n_spill_key;
+   /* USSE2 spilling in the stock form (SGX_SPILL_MODE=l): `l` words whose offset register
+    * holds (S << 16) | byte offset, from a base keyed by region, 64 x S x (4 x g45 + g17);
+    * the scratch is 512 x S bytes (spill_slot_bytes = S). Overrides the key */
+   bool spill_local;
    const uint32_t *uniform_values;
    unsigned uniform_dwords;
    /* a USSE2 fragment program's dependent texture reads (a sample at a computed coordinate):

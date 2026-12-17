@@ -838,7 +838,7 @@ the render image (features 0x82). Weston runs use `tools/tablet/weston-run.sh` w
 | e1 | simple-egl, 60 s | defaults | the fallback: no DCU time-out; `done on every core` lines count the master's lost bits |
 | e2 | simple-egl, 60 s | `dcu_wait_cores=0 dcu_soft=1` | the time-outs counted, with no reset: does the scene draw right when b7 was missed? |
 | e3 | simple-egl, 60 s | `dcu_inval=0` | is the invalidate needed? Watch for faults and wrong pixels |
-| q4 | three quads: 2048x1536, 800x600 (48 frames each), and 1024x768 single (200 frames) | defaults | the quad probe with both fixes: no store time-out and no DCU time-out |
+| q4 | three quads: 2048x1536 and 800x600 (64 draws), and 1024x768 single, 16 frames each (the probe's limit, `PROBE_FRAMES_MAX`; first written as 48 and 200, which it rejects) | defaults | the quad probe with both fixes: no store time-out and no DCU time-out |
 | g1 | glmark2 effect2d and pulsar under Weston | defaults | the score with both fixes |
 | d1a | glmark2-es2-drm, no Weston, off-screen, 800x600 | defaults | glmark2 alone |
 | d1b | as d1a | `close_flush=0` | close_flush against one process alone |
@@ -859,3 +859,39 @@ script checks.
 - **If e1 still times out,** look at the before-snapshot: are the cores' b7
   0 after the clear, and does it never come on either? Then the invalidate
   really stalls, and e2 and e3 say whether the scene can do without it.
+
+### 12.5 Results (2026-12-17): the fix holds
+
+| Run | Result |
+|---|---|
+| e0, old master-only wait | 5 resets, all DCU time-outs |
+| e1, defaults | 0 resets; 2 `DCU invalidate done on every core, not the master` (master read 0) |
+| e2, old wait, soft | 8 misses logged, no reset, no fault; the scenes went on |
+| e3, no invalidate | clean (no reset or fault), but no pixel check was made |
+| q4r, the three quads at 16 frames each | all PASS (red at first, centre and last pixel), no time-out |
+| g1, glmark2 under Weston, effect2d and pulsar 5 s each | Score 36 (effect2d 53 FPS, pulsar 21 FPS), no reset |
+| d1a, glmark2-es2-drm off-screen on `/dev/dri/card1` | Score 26 (effect2d 31 FPS, pulsar 23 FPS), no reset |
+| d1b, as d1a with `close_flush=0` | Score 26, no reset (one process alone doesn't need it) |
+
+What they show:
+
+- **The race of §12.2 is the cause.** e1's two fallbacks are b7 found on
+  both cores after the wait had cleared them first, so they are this
+  invalidate's done bits, with the master's lost. In e2 the scenes after each
+  miss ran on with no fault and no later stall, so the invalidate had
+  completed; only its done bit was gone.
+- **Clearing the cores first is needed.** The before-snapshots (e2) show the
+  master's `EVENT_STATUS2` at 0 and both cores' at `0xa0`, b7 already set
+  before the invalidate starts. A wait that took the cores' b7 without
+  clearing it would pass on stale bits.
+- **`CLKGATESTATUS` before the invalidate** reads `0x01000080` (master) or 0,
+  and on the cores `0x01000880`/`0x01000080`/0. It reads 0 everywhere at the
+  time-out. So nothing points to a gated clock stalling the invalidate.
+- **The resets glmark2 showed are gone** with both fixes on (g1, d1a), and
+  the scores, 36 under Weston and 26 off-screen on DRM, are the first clean
+  ones.
+- **The invalidate itself stays on.** e3 shows that leaving it out didn't
+  break a 60 s simple-egl run. Without a pixel check, that is no reason to
+  drop it.
+- Defaults now: `sgx544_ta_close_flush=1`, `sgx544_ta_dcu_wait_cores=1`,
+  `sgx544_ta_dcu_inval=1`, `sgx544_ta_dcu_soft=0`.

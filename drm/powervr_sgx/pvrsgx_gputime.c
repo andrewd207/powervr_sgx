@@ -2,11 +2,13 @@
 /* Copyright © 2026 Andrew Haines */
 
 /*
- * Per-job GPU-side timing: SGX_CR_TIMER and the perf counter block read through
- * every bank at the kick and at completion, for debugfs. Reads only: no
- * register is written and clock gating is left alone. The timer's rate and
- * which banks see it are not known yet, so every sample keeps the raw values
- * from bank 0, core 0 and core 1.
+ * Per-job timing, for debugfs: ktime at each phase of a job (submit, queue,
+ * run_job, the host-driven TA pass, the kick, completion), and SGX_CR_TIMER
+ * over kick to completion. job_timing=1 reads the timer through bank 0 only;
+ * job_timing=2 also reads it, and the perf counter block, through each core's
+ * bank. Reads only: no register is written and clock gating is left alone.
+ * The timer counts at the core clock / 16 (sgx544-a31.md, "The GPU timer and
+ * the perf block").
  */
 
 #include <drm/drm_debugfs.h>
@@ -30,20 +32,39 @@
 #include "pvrsgx_job.h"
 #include "pvrsgx_regs.h"
 
-static bool pvrsgx_job_timing;
-module_param_named(job_timing, pvrsgx_job_timing, bool, 0644);
+static unsigned int pvrsgx_job_timing = PVRSGX_GPUTIME_LEVEL_OFF;
+module_param_named(job_timing, pvrsgx_job_timing, uint, 0644);
 MODULE_PARM_DESC(job_timing,
-		 "Record SGX_CR_TIMER and the perf counters around each job, for debugfs (default off)");
+		 "Record each job's phases for debugfs pvrsgx_job_times: 1 ktime and bank 0's SGX_CR_TIMER, 2 also the cores' banks and the perf counters (default 0: off)");
+
+static u32 gputime_level(void)
+{
+	return min_t(u32, READ_ONCE(pvrsgx_job_timing), PVRSGX_GPUTIME_LEVEL_BANKS);
+}
+
+/* ktime now when job_timing is on, else 0: a phase with no sample. */
+static u64 gputime_now(void)
+{
+	return gputime_level() != PVRSGX_GPUTIME_LEVEL_OFF ? ktime_get_ns() : 0;
+}
 
 static_assert(SGX544_CR_0B7C - SGX544_CR_0B40 ==
 	      (SGX544_CR_0B40_WORDS - 1) * sizeof(u32));
 static_assert(PVRSGX_GPUTIME_PERF_WORDS == SGX544_CR_0B40_WORDS);
 
-/* SGX_CR_TIMER through bank 0, core 0's bank and core 1's bank. */
-static void gputime_read_timer(struct pvrsgx_device *sdev,
+/*
+ * SGX_CR_TIMER through bank 0, and at LEVEL_BANKS through core 0's bank and
+ * core 1's bank too (0 otherwise).
+ */
+static void gputime_read_timer(struct pvrsgx_device *sdev, u32 level,
 			       u32 out[PVRSGX_GPUTIME_BANKS])
 {
 	out[PVRSGX_GPUTIME_BANK0] = sgx_rd(sdev, SGX_CR_TIMER);
+	if (level < PVRSGX_GPUTIME_LEVEL_BANKS) {
+		out[PVRSGX_GPUTIME_CORE0] = 0;
+		out[PVRSGX_GPUTIME_CORE1] = 0;
+		return;
+	}
 	if (!sdev->family->mp) {
 		out[PVRSGX_GPUTIME_CORE0] = out[PVRSGX_GPUTIME_BANK0];
 		out[PVRSGX_GPUTIME_CORE1] = 0;
@@ -101,15 +122,77 @@ void pvrsgx_gputime_fini(struct pvrsgx_device *sdev)
 	sdev->gputime.count = 0;
 }
 
+/*
+ * The job as its client submitted it. Always recorded, since an SGX544
+ * render is a transfer from its init on (pvrsgx_transfer_sgx544_render_init())
+ * and the ring labels it by what was submitted.
+ */
+void pvrsgx_gputime_job_created(struct pvrsgx_job *job, u32 submit_type, u64 client_id)
+{
+	job->gputime.submit_type = submit_type;
+	job->gputime.client_id = client_id;
+	job->gputime.submit_ns = gputime_now();
+}
+
+/* Pushed to its context's scheduler queue: from here it waits for its dependencies. */
+void pvrsgx_gputime_job_queued(struct pvrsgx_job *job)
+{
+	job->gputime.queued_ns = gputime_now();
+}
+
+/* Taken by run_job: the scheduler had a credit for it. */
+void pvrsgx_gputime_job_run(struct pvrsgx_job *job)
+{
+	job->gputime.run_ns = gputime_now();
+	job->gputime.ta_start_ns = 0;
+	job->gputime.ta_end_ns = 0;
+}
+
+/* Around the host-driven TA pass in run_job (pvrsgx_ta_setup()). */
+void pvrsgx_gputime_ta_start(struct pvrsgx_job *job)
+{
+	if (!job->transfer.ta)
+		return;
+	job->gputime.ta_start_ns = gputime_now();
+}
+
+void pvrsgx_gputime_ta_end(struct pvrsgx_job *job)
+{
+	if (!job->transfer.ta)
+		return;
+	job->gputime.ta_end_ns = gputime_now();
+}
+
 void pvrsgx_gputime_job_start(struct pvrsgx_device *sdev, struct pvrsgx_job *job)
 {
-	if (!READ_ONCE(pvrsgx_job_timing) || !sdev->gputime.entries)
+	u32 level = gputime_level();
+
+	if (level == PVRSGX_GPUTIME_LEVEL_OFF || !sdev->gputime.entries)
 		return;
+	job->gputime.level = level;
 	job->gputime.id = job->hw_fence ? job->hw_fence->seqno : 0;
 	job->gputime.start_ns = job->start_ns;
-	gputime_read_timer(sdev, job->gputime.start_timer);
-	gputime_read_perf(sdev, job->gputime.start_perf);
+	gputime_read_timer(sdev, level, job->gputime.start_timer);
+	if (level >= PVRSGX_GPUTIME_LEVEL_BANKS)
+		gputime_read_perf(sdev, job->gputime.start_perf);
 	job->gputime.valid = true;
+}
+
+static u32 gputime_kind(const struct pvrsgx_job *job)
+{
+	switch (job->gputime.submit_type) {
+	case DRM_POWERVR_SGX_JOB_TYPE_RENDER:
+		/* An SGX544 render's scene; other cores' renders are TA jobs too. */
+		if (job->type == DRM_POWERVR_SGX_JOB_TYPE_TRANSFER && !job->transfer.scene.nkicks)
+			return PVRSGX_GPUTIME_KIND_RENDER_3D;
+		return PVRSGX_GPUTIME_KIND_RENDER;
+	case DRM_POWERVR_SGX_JOB_TYPE_TRANSFER:
+		return PVRSGX_GPUTIME_KIND_TRANSFER;
+	case DRM_POWERVR_SGX_JOB_TYPE_NULL:
+		return PVRSGX_GPUTIME_KIND_NULL;
+	default:
+		return PVRSGX_GPUTIME_KIND_UNKNOWN;
+	}
 }
 
 static void gputime_job_end(struct pvrsgx_device *sdev, struct pvrsgx_job *job, u64 end_ns)
@@ -117,25 +200,41 @@ static void gputime_job_end(struct pvrsgx_device *sdev, struct pvrsgx_job *job, 
 	struct pvrsgx_gputime_entry entry = {};
 	struct pvrsgx_gputime_ring *ring = &sdev->gputime;
 	u32 end_perf[PVRSGX_GPUTIME_BANKS][PVRSGX_GPUTIME_PERF_WORDS];
+	const struct pvrsgx_gputime_job *g = &job->gputime;
 	unsigned long flags;
 
 	if (!job->gputime.valid)
 		return;
 	job->gputime.valid = false;
 
-	entry.id = job->gputime.id;
-	entry.start_ns = job->gputime.start_ns;
+	entry.id = g->id;
+	entry.client_id = g->client_id;
+	entry.submit_ns = g->submit_ns;
+	entry.queued_ns = g->queued_ns;
+	entry.run_ns = g->run_ns;
+	entry.ta_start_ns = g->ta_start_ns;
+	entry.ta_end_ns = g->ta_end_ns;
+	entry.start_ns = g->start_ns;
 	entry.end_ns = end_ns;
 	entry.delta_ns = end_ns >= entry.start_ns ? end_ns - entry.start_ns : 0;
-	entry.type = job->type;
+	entry.kind = gputime_kind(job);
+	entry.level = g->level;
 	entry.cores = sdev->num_cores;
-	memcpy(entry.start_timer, job->gputime.start_timer, sizeof(entry.start_timer));
-	gputime_read_timer(sdev, entry.end_timer);
-	gputime_read_perf(sdev, end_perf);
-	for (unsigned int b = 0; b < PVRSGX_GPUTIME_BANKS; b++)
-		for (unsigned int i = 0; i < PVRSGX_GPUTIME_PERF_WORDS; i++)
-			entry.perf_delta[b][i] = end_perf[b][i] -
-						 job->gputime.start_perf[b][i];
+	if (job->type == DRM_POWERVR_SGX_JOB_TYPE_TRANSFER) {
+		const struct drm_powervr_sgx_cmd_transfer *t = &job->transfer.xfer.base;
+
+		entry.tiles_x = t->last_tile_x - t->first_tile_x + 1;
+		entry.tiles_y = t->last_tile_y - t->first_tile_y + 1;
+		entry.ta_kicks = job->transfer.scene.nkicks;
+	}
+	memcpy(entry.start_timer, g->start_timer, sizeof(entry.start_timer));
+	gputime_read_timer(sdev, g->level, entry.end_timer);
+	if (g->level >= PVRSGX_GPUTIME_LEVEL_BANKS) {
+		gputime_read_perf(sdev, end_perf);
+		for (unsigned int b = 0; b < PVRSGX_GPUTIME_BANKS; b++)
+			for (unsigned int i = 0; i < PVRSGX_GPUTIME_PERF_WORDS; i++)
+				entry.perf_delta[b][i] = end_perf[b][i] - g->start_perf[b][i];
+	}
 
 	spin_lock_irqsave(&ring->lock, flags);
 	ring->entries[ring->next] = entry;
@@ -153,8 +252,8 @@ void pvrsgx_gputime_jobs_done(struct pvrsgx_device *sdev, struct list_head *fini
 {
 	struct pvrsgx_job *job;
 
-	if (!READ_ONCE(pvrsgx_job_timing) || !sdev->gputime.entries ||
-	    !READ_ONCE(sdev->powered))
+	/* Every job with a kick sample, even if job_timing went off since. */
+	if (!sdev->gputime.entries || !READ_ONCE(sdev->powered))
 		return;
 	list_for_each_entry(job, finished, node)
 		gputime_job_end(sdev, job, ktime_get_ns());
@@ -168,18 +267,17 @@ static const char *const gputime_bank_names[PVRSGX_GPUTIME_BANKS] = {
 	[PVRSGX_GPUTIME_CORE1] = "core1",
 };
 
-static const char *gputime_job_kind(u32 type)
+static const char *const gputime_kind_names[] = {
+	[PVRSGX_GPUTIME_KIND_RENDER] = "render",
+	[PVRSGX_GPUTIME_KIND_RENDER_3D] = "render3d",
+	[PVRSGX_GPUTIME_KIND_TRANSFER] = "transfer",
+	[PVRSGX_GPUTIME_KIND_NULL] = "null",
+	[PVRSGX_GPUTIME_KIND_UNKNOWN] = "unknown",
+};
+
+static const char *gputime_kind_name(u32 kind)
 {
-	switch (type) {
-	case DRM_POWERVR_SGX_JOB_TYPE_RENDER:
-		return "render";
-	case DRM_POWERVR_SGX_JOB_TYPE_TRANSFER:
-		return "transfer";
-	case DRM_POWERVR_SGX_JOB_TYPE_NULL:
-		return "null";
-	default:
-		return "unknown";
-	}
+	return kind < ARRAY_SIZE(gputime_kind_names) ? gputime_kind_names[kind] : "unknown";
 }
 
 static void gputime_copy_ring(struct pvrsgx_gputime_ring *ring,
@@ -225,31 +323,32 @@ int pvrsgx_gputime_job_times_show(struct seq_file *m, void *unused)
 	gputime_copy_ring(&sdev->gputime, snap, &count);
 	drm_dev_exit(idx);
 
-	seq_printf(m, "# pvrsgx job times: %u of %u jobs, job_timing=%d\n",
+	seq_printf(m, "# pvrsgx job times: %u of %u jobs, job_timing=%u\n",
 		   count, PVRSGX_GPUTIME_RING_ENTRIES, READ_ONCE(pvrsgx_job_timing));
-	seq_puts(m, "# timer delta = (u32)(end - start); raw timer values per bank\n");
-	seq_puts(m, "# id kind cores start_bank0 end_bank0 delta_bank0 start_core0 end_core0 delta_core0 start_core1 end_core1 delta_core1 start_ns end_ns delta_ns\n");
+	seq_puts(m, "# kind: what was submitted (render: a TA scene; render3d: no TA kick)\n");
+	seq_puts(m, "# *_ns: ktime at submit, push to the queue, run_job, TA start, TA end (0: no TA), kick, completion\n");
+	seq_puts(m, "# ticks_*: (u32)(end - start) of SGX_CR_TIMER over kick to completion; core banks only at job_timing=2\n");
+	seq_puts(m, "# id kind client cores tiles_x tiles_y ta_kicks submit_ns queued_ns run_ns ta_start_ns ta_end_ns kick_ns end_ns ticks_bank0 ticks_core0 ticks_core1\n");
 	for (i = 0; i < count; i++) {
 		const struct pvrsgx_gputime_entry *e = &snap[i];
 
-		seq_printf(m, "%llu %s %u 0x%08x 0x%08x %u 0x%08x 0x%08x %u 0x%08x 0x%08x %u %llu %llu %llu\n",
-			   (unsigned long long)e->id, gputime_job_kind(e->type),
-			   e->cores,
-			   e->start_timer[PVRSGX_GPUTIME_BANK0],
-			   e->end_timer[PVRSGX_GPUTIME_BANK0],
-			   (u32)(e->end_timer[PVRSGX_GPUTIME_BANK0] -
-				 e->start_timer[PVRSGX_GPUTIME_BANK0]),
-			   e->start_timer[PVRSGX_GPUTIME_CORE0],
-			   e->end_timer[PVRSGX_GPUTIME_CORE0],
-			   (u32)(e->end_timer[PVRSGX_GPUTIME_CORE0] -
-				 e->start_timer[PVRSGX_GPUTIME_CORE0]),
-			   e->start_timer[PVRSGX_GPUTIME_CORE1],
-			   e->end_timer[PVRSGX_GPUTIME_CORE1],
-			   (u32)(e->end_timer[PVRSGX_GPUTIME_CORE1] -
-				 e->start_timer[PVRSGX_GPUTIME_CORE1]),
+		seq_printf(m, "%llu %s %llu %u %u %u %u %llu %llu %llu %llu %llu %llu %llu %u %u %u\n",
+			   (unsigned long long)e->id, gputime_kind_name(e->kind),
+			   (unsigned long long)e->client_id, e->cores,
+			   e->tiles_x, e->tiles_y, e->ta_kicks,
+			   (unsigned long long)e->submit_ns,
+			   (unsigned long long)e->queued_ns,
+			   (unsigned long long)e->run_ns,
+			   (unsigned long long)e->ta_start_ns,
+			   (unsigned long long)e->ta_end_ns,
 			   (unsigned long long)e->start_ns,
 			   (unsigned long long)e->end_ns,
-			   (unsigned long long)e->delta_ns);
+			   (u32)(e->end_timer[PVRSGX_GPUTIME_BANK0] -
+				 e->start_timer[PVRSGX_GPUTIME_BANK0]),
+			   (u32)(e->end_timer[PVRSGX_GPUTIME_CORE0] -
+				 e->start_timer[PVRSGX_GPUTIME_CORE0]),
+			   (u32)(e->end_timer[PVRSGX_GPUTIME_CORE1] -
+				 e->start_timer[PVRSGX_GPUTIME_CORE1]));
 	}
 	kvfree(snap);
 	return 0;
@@ -268,10 +367,10 @@ int pvrsgx_gputime_timer_cal_show(struct seq_file *m, void *unused)
 	if (err)
 		return err;
 	k0 = ktime_get_ns();
-	gputime_read_timer(sdev, t0);
+	gputime_read_timer(sdev, PVRSGX_GPUTIME_LEVEL_BANKS, t0);
 	msleep(PVRSGX_GPUTIME_CAL_MS);
 	k1 = ktime_get_ns();
-	gputime_read_timer(sdev, t1);
+	gputime_read_timer(sdev, PVRSGX_GPUTIME_LEVEL_BANKS, t1);
 	pvrsgx_debugfs_hw_put(sdev, idx);
 
 	elapsed_ns = k1 >= k0 ? k1 - k0 : 0;
@@ -324,13 +423,13 @@ int pvrsgx_gputime_perf_show(struct seq_file *m, void *unused)
 	gputime_copy_ring(&sdev->gputime, snap, &count);
 	drm_dev_exit(idx);
 
-	seq_printf(m, "# job perf deltas: %u jobs, job_timing=%d\n",
+	seq_printf(m, "# job perf deltas: %u jobs, job_timing=%u\n",
 		   count, READ_ONCE(pvrsgx_job_timing));
 	for (i = 0; i < count; i++) {
 		const struct pvrsgx_gputime_entry *e = &snap[i];
 
 		seq_printf(m, "job %llu %s cores %u\n", (unsigned long long)e->id,
-			   gputime_job_kind(e->type), e->cores);
+			   gputime_kind_name(e->kind), e->cores);
 		for (b = 0; b < PVRSGX_GPUTIME_BANKS; b++) {
 			seq_printf(m, "  %s", gputime_bank_names[b]);
 			for (w = 0; w < PVRSGX_GPUTIME_PERF_WORDS; w++)

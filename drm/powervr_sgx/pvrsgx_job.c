@@ -716,6 +716,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 
 	if (sched_job->s_fence->finished.error)
 		return NULL;
+	pvrsgx_gputime_job_run(job);
 	/* A reset context's queued jobs build on work that never finished. */
 	if (READ_ONCE(job->ctx->state) != DRM_POWERVR_SGX_CONTEXT_STATE_OK)
 		return ERR_PTR(-ECANCELED);
@@ -792,7 +793,9 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 			 * The TA's pass first, then the kernel's own 3D set-up;
 			 * probe_xfer_regs still overrides both.
 			 */
+			pvrsgx_gputime_ta_start(job);
 			err = pvrsgx_ta_setup(job);
+			pvrsgx_gputime_ta_end(job);
 			if (err) {
 				/*
 				 * The TA never finished: its free list is half-made and the
@@ -1600,6 +1603,7 @@ static int job_create(struct drm_file *file, const struct drm_powervr_sgx_job *i
 	}
 	job->ctx = ctx;
 	job->type = in->type;
+	pvrsgx_gputime_job_created(job, in->type, file->client_id);
 	INIT_LIST_HEAD(&job->node);
 	ja->job = job;
 	atomic_inc(&sdev->live.jobs);
@@ -1737,6 +1741,7 @@ int pvrsgx_ioctl_submit_jobs(struct drm_device *drm, void *data, struct drm_file
 			}
 		}
 		probe_unmap(job);
+		pvrsgx_gputime_job_queued(job);
 		drm_sched_entity_push_job(&job->base);
 		ja[i].job = NULL;	/* the scheduler owns it now */
 		pushed++;

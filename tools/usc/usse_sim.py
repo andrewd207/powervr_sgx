@@ -17,8 +17,18 @@ offset, and USSE2's float classes (fmul, fadd, fsub, fmax, fmin, ffrc, fma,
 frcp; testmask's dword true value 1.0 at h12_15=8, hardware).  ima32's
 src1 is its low 16 bits zero-extended and a testmask with an integer or
 bitwise ALU writes nothing (hardware).
+Memory (docs/porting/sgx2-spilling.md, "The simulator"): `ld` and `st` in the
+`a` and `l` modes, dword size, with a repeat (one dword and one register per
+repeat), and `wdf`. A load is asynchronous: its destination registers are
+poisoned until a `wdf` on the load's data return channel (DRC) delivers the
+data, and reading or writing a poisoned register, storing from one, or ending
+the program with a load pending fails the run (SimError). ASSUMED: an
+immediate offset counts dwords from the base (the SGX544 stores `st.a.d
+base, #0` at base + 0, sgx544-a31.md); `l` memory is per instance, which one
+instance cannot tell from `a` memory, so both are one dword map here.
+`--self-test` runs the memory model's own checks.
 Not covered: F16/C10 operands, repeats of anything but the float classes'
-inc/moe, efo, fdual, smp, ld/st, phases.
+inc/moe and ld/st, efo, fdual, smp, phases.
 """
 import math
 import re
@@ -27,6 +37,12 @@ import subprocess
 import sys
 
 M32 = 0xffffffff
+DRCS = 2  # data return channels, each with its own wdf
+DWORD_BYTES = 4
+
+
+class SimError(Exception):
+    """a program the hardware would run wrongly: a fence missing or misplaced"""
 HWC = {4: 0x40000000, 5: 0x40800000, 6: 0x41000000, 7: 0x41800000, 8: 0x42000000,
        9: 0x42800000, 10: 0x43000000, 11: 0x43800000, 12: 0x44000000, 13: 0x44800000,
        14: 0x3f000000, 15: 0x3e800000, 16: 0x3e000000, 17: 0x3d800000, 18: 0x3d000000,
@@ -68,6 +84,10 @@ class Sim:
                 self.r[(bank, k)] = 0
         self.r.update(regs)
         self.p = [False] * 4
+        self.mem = {}  # byte address -> dword
+        self.pending = [[] for _ in range(DRCS)]  # per DRC: (register key, value)
+        self.poison = {}  # register key -> the DRC its load is on
+        self.pc = 0
 
     def rd(self, o, step=0):
         neg = absf = False
@@ -88,6 +108,9 @@ class Sim:
         if bank == "c":
             v = HWC[n]
         else:
+            if (bank, n) in self.poison:
+                raise SimError(f"word {self.pc}: read of {bank}{n} before the wdf of its load "
+                               f"(drc {self.poison[(bank, n)]})")
             v = self.r.get((bank, n))
             if v is None:
                 raise KeyError(f"read of {bank}{n} before a write")
@@ -102,6 +125,10 @@ class Sim:
 
     def wr(self, o, v, step=0):
         m = re.match(r"([a-z]+)(\d+)$", o.strip())
+        key = (m.group(1), int(m.group(2)) + step)
+        if key in self.poison:
+            raise SimError(f"word {self.pc}: write of {key[0]}{key[1]} while a load to it is "
+                           f"pending (drc {self.poison[key]})")
         self.r[(m.group(1), int(m.group(2)) + step)] = v & M32
 
     def run(self, lines):
@@ -111,7 +138,11 @@ class Sim:
             n += 1
             if n > 100000:
                 raise RuntimeError("runaway")
+            self.pc = pc
             pc = self.step(lines[pc], pc)
+        for d in range(DRCS):
+            if self.pending[d]:
+                raise SimError(f"the program ends with a load pending on drc {d}")
 
     def step(self, line, pc):
         m = re.match(r"(?:\((!?)p(\d)\)\s+)?(\S+)\s*(.*?)\s*(?:\[(.*)\])?\s*$", line)
@@ -236,10 +267,42 @@ class Sim:
                 else:
                     w = {"byte": 0xff, "word": 0xffff, "dword": M32}[parts[3]]
                 self.wr(pd, w if t else 0)
+        elif base in ("ld", "st"):
+            self.mem_op(base, parts, a, fl, st[0])
+        elif base == "wdf":
+            d = int(fl.get("drc", 0))
+            for key, v in self.pending[d]:
+                del self.poison[key]
+                self.r[key] = v
+            self.pending[d] = []
         elif base == "nop":
             pass
         else:
             raise NotImplementedError(op)
+
+    def mem_op(self, base, parts, a, fl, k):
+        """ld or st, repeat step k: one dword at base + offset + k dwords"""
+        if len(parts) != 3 or parts[1] not in ("a", "l") or parts[2] != "d":
+            raise NotImplementedError(".".join(parts))
+        if base == "ld":
+            dst, addr_base, off = a[0], a[1], a[2]
+        else:
+            addr_base, off, data = a[0], a[1], a[2]
+        bv = self.rd(addr_base)[0]
+        ov, _, _, _, imm = self.rd(off)
+        # ASSUMED: an immediate offset counts dwords, a register offset bytes
+        addr = (bv + (ov * DWORD_BYTES if imm else ov) + k * DWORD_BYTES) & M32
+        if base == "st":
+            self.mem[addr] = self.rd(data, k)[0]
+            return
+        m = re.match(r"([a-z]+)(\d+)$", dst.strip())
+        key = (m.group(1), int(m.group(2)) + k)
+        if key in self.poison:
+            raise SimError(f"word {self.pc}: a second load to {key[0]}{key[1]} before the "
+                           f"first one's wdf")
+        d = int(fl.get("drc", 0))
+        self.poison[key] = d
+        self.pending[d].append((key, self.mem.get(addr, 0)))
 
     def alu(self, alu, x, y):
         """(sign, zero) of the test's ALU result"""
@@ -406,9 +469,51 @@ def disasm(code, disasm_tool):
     return [l for l in out.stdout.decode().splitlines() if l.strip()]
 
 
+SELF_TESTS = [
+    # (name, program, the value o0 must hold, or None: the run must fail)
+    ("store, load, wait", ["limm r1, #0x1234", "st.l.d sa0, #2, r1", "ld.l.d r2, sa0, #2",
+                           "wdf", "or o0, r2, #0"], 0x1234),
+    ("no wait", ["limm r1, #5", "st.l.d sa0, #0, r1", "ld.l.d r2, sa0, #0",
+                 "or o0, r2, #0"], None),
+    ("wait on the other channel", ["limm r1, #5", "st.l.d sa0, #0, r1",
+                                   "ld.l.d r2, sa0, #0 [drc=1]", "wdf", "or o0, r2, #0"], None),
+    ("both channels", ["limm r1, #3", "limm r2, #4", "st.l.d sa0, #0, r1 [rpt=2]",
+                       "ld.l.d r4, sa0, #0 [drc=0]", "ld.l.d r6, sa0, #1 [drc=1]",
+                       "wdf [drc=1]", "or r8, r6, #0", "wdf [drc=0]", "or r9, r4, #0",
+                       "xor o0, r8, r9"], 7),
+    ("a repeated load waits for every register", ["limm r1, #9", "limm r2, #6",
+                                                  "st.l.d sa0, #0, r1 [rpt=2]",
+                                                  "ld.l.d r4, sa0, #0 [rpt=2]",
+                                                  "wdf", "xor o0, r4, r5"], 15),
+    ("write over a pending load", ["ld.l.d r2, sa0, #0", "limm r2, #1", "wdf"], None),
+    ("end with a load pending", ["ld.l.d r2, sa0, #0", "limm o0, #1"], None),
+    ("store from a pending register", ["ld.l.d r2, sa0, #0", "st.l.d sa0, #1, r2",
+                                       "wdf"], None),
+]
+
+
+def self_test():
+    bad = 0
+    for name, prog, want in SELF_TESTS:
+        s = Sim({("sa", 0): 0x1000})
+        try:
+            s.run(prog)
+            got = s.r[("o", 0)]
+            ok = want is not None and got == want
+            what = hex(got)
+        except SimError as e:
+            ok = want is None
+            what = f"fails: {e}"
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {what}")
+    return bad
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()
+    if sys.argv[1:] == ["--self-test"]:
+        sys.exit(1 if self_test() else 0)
     ap.add_argument("code")
     ap.add_argument("regs", nargs="*", help="reg=value (pa0=1, sa9=0x10, pa1=f:2.5)")
     ap.add_argument("--disasm", default="sgx-disasm")

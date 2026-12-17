@@ -2013,6 +2013,23 @@ s2_emit_int_op_into(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d
          s2_ima32(s, dst, t, s2_limm_reg(s, S2_INT_ONE), sm, true);
          break;
       }
+      case nir_op_isign: {
+         /* sign(x) = (x >> 31) | ((x | -x) >> 31): -1, 0 or 1.  The
+          * second shift is logical: -x is negative exactly when x > 0. */
+         struct s2_ref neg = s2_vref(s2_new_vreg(s, 1), 0);
+         struct s2_ref nz = s2_vref(s2_new_vreg(s, 1), 0);
+         struct s2_ref sp = s2_vref(s2_new_vreg(s, 1), 0);
+         struct s2_ref sn = s2_vref(s2_new_vreg(s, 1), 0);
+         struct s2_ref zero = s2_limm_reg(s, S2_INT_ZERO);
+         struct s2_ref one = s2_limm_reg(s, S2_INT_ONE);
+
+         s2_ima32(s, neg, zero, one, a, true);
+         s2_bitop_into(s, SGX2_ISA_OPC_ASR, sp, a, S2_INT_SHIFT_MAX);
+         s2_bitwise(s, SGX2_ISA_OPC_OR, nz, a, neg, false);
+         s2_bitop_into(s, SGX2_ISA_OPC_SHR, sn, nz, S2_INT_SHIFT_MAX);
+         s2_bitwise(s, SGX2_ISA_OPC_OR, dst, sp, sn, false);
+         break;
+      }
       case nir_op_imin:
       case nir_op_imax:
       case nir_op_umin:
@@ -2252,6 +2269,7 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
    case nir_op_imul:
    case nir_op_ineg:
    case nir_op_iabs:
+   case nir_op_isign:
    case nir_op_imin:
    case nir_op_imax:
    case nir_op_umin:

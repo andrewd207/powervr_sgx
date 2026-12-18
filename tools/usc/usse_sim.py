@@ -17,7 +17,8 @@ offset, and USSE2's float classes (fmul, fadd, fsub, fmax, fmin, ffrc, fma,
 frcp, flog2, fexp2, frsq; testmask's dword true value 1.0 at h12_15=8,
 hardware), class 0x01's lane selects (srcb a four-register run: l15-16, l18, l19),
 scalar addend (h14 clear, h12 the lane), abs (h4, h6) and write mask (h7-8), all
-hardware (o0 probes, 2026-12-17), and class 0x08's conversion move from a U8 byte or an F16 half.
+hardware (o0 probes, 2026-12-17), class 0x03's staged multiply-add (fmad4: the
+codes, negates, abs and mask, the same probes), and class 0x08's conversion move from a U8 byte or an F16 half.
 USSE2's dot products (fdp3, fdp4) with the class 0x08 move into an internal
 register that feeds their second source (usse2-isa.md "The dot products on
 hardware"), and a bitwise repeat (rpt=n) stepping the destination and every

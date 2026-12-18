@@ -3938,8 +3938,13 @@ No run faulted, timed out or reset (timeouts=0 resets=0 faults=0 lost=0).
   repeat and mirror, as it does to the PDS's sample. A coordinate past the edge does not
   fault (the compiler had wrapped every dependent coordinate on the belief that it would).
 - The compiler now leaves a clamp-to-edge axis to the unit (`dep_hw_clamp`, off with
-  `SGX_COMPILER_DEBUG=nodephwclamp`). Repeat and mirror are still done in the program; the
-  runs above say they need not be.
+  `SGX_COMPILER_DEBUG=nodephwclamp`), and repeat and mirror too (off with
+  `SGX_COMPILER_DEBUG2=nodephwwrap`, which takes the fraction or folds the coordinate in the
+  program as before). With linear filtering and repeat, the caustics read of sm_jelly (a
+  256 x 256 texture, its coordinate up to a few periods from 0) read the same CHECK pixels at
+  800x600 and one step closer to the stock driver's at 2048x1536 (the centre's red 59 to 60,
+  stock's value), and the 3D phase lost 7.5 ms (sgx544-a31.md, "The jellyfish 3D phase: texture
+  layout, wrap and the dependent read").
 
 **Open:** the other formats, a non-power-of-two size with repeat (GLES2 allows it only with
 clamp), and mipmapped reads.

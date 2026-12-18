@@ -337,6 +337,11 @@ struct pvrsgx_device {
 	 * reservations and free memory: never the queue that signals fences.
 	 */
 	struct workqueue_struct *free_wq;
+	/**
+	 * @sched_wq: The scheduler's run_job and free_job work with
+	 * sched_highpri (ordered, high priority); NULL: drm_sched's own queue.
+	 */
+	struct workqueue_struct *sched_wq;
 	/** @poll_work: Checks completions while jobs are out. */
 	struct delayed_work poll_work;
 

@@ -8527,6 +8527,12 @@ static const struct debug_named_value sgx_debug_options[] = {
     "USSE2: compile a fragment discard into a test into p1 (keep) and a feedback nop, assuming a false p1 kills the pixel"},
    {"nomovigap", SGX_DBG_NO_MOVI_GAP,
     "USSE2: no nop before a vertex movi that follows another word (on the tablet its internal register then does not always get the value)"},
+   {"nodepf32", SGX_DBG_NO_DEP_F32,
+    "USSE2: a dependent read returns packed U8 that the program unpacks, not four F32 registers"},
+   {"noalphaor", SGX_DBG_NO_ALPHA_OR,
+    "USSE2: an opaque colour packs its constant alpha like any lane, not by an or of the alpha byte"},
+   {"nocolourvec", SGX_DBG_NO_COLOUR_VEC,
+    "USSE2: the vec4 the colour is made of is copied into a vector of its own before the pack"},
    DEBUG_NAMED_VALUE_END,
 };
 

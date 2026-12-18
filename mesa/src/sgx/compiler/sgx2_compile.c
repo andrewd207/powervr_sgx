@@ -150,6 +150,8 @@ static const uint8_t s2_colour_byte[4] = {2, 1, 0, 3};
 #define S2_COLOUR_ALPHA_MASK GENMASK(31, 24)
 /* the alpha byte set on a texel colour: the limm of the mask and the or */
 #define S2_ALPHA_OR_INS 2u
+/* the vectors only the colour reads that a program keeps as their components (S2_VAL_REFS) */
+#define S2_COLOUR_VECS_MAX 4u
 /* a uniform's offset at or past this is a float's bits (nir_lower_int_to_float) */
 #define S2_UNIFORM_FLOAT_OFFSET_MIN 0x10000u
 /* the most sources an operation folded on constants has (ffma) */
@@ -407,6 +409,14 @@ struct s2_layout {
  * stock form names one quad for every read, usse2-isa.md "0x1c, dependent reads") */
 #define S2_DEP_STATE_QUADS_MAX (SGX_DEP_SA_MAX / S2_DEP_TEX_STATE_REGS)
 #define S2_DEP_PAD_NOPS       2u /* the SGX_DEP_VARIANT_PAD probe */
+/* smp's h12-15, the texel's return format (hardware 2026-12-18, usse2-isa.md "0x1c on hardware:
+ * the return format"): 0 one register of packed U8, 0x8 two registers of F16 pairs, 0xc four
+ * F32 registers. The float forms hold each stored byte as its value 0-255, byte k in register
+ * k (F16: half k), so a channel is that register times 1/255 */
+#define S2_SMP_RETURN_U8      0x0u
+#define S2_SMP_RETURN_F16     0x8u
+#define S2_SMP_RETURN_F32     0xcu
+#define S2_DEP_F32_REGS       4u /* a texel returned as F32: one register a stored byte */
 
 enum s2_val_kind {
    S2_VAL_NONE = 0,
@@ -421,6 +431,9 @@ enum s2_val_kind {
    /* a whole texel with its alpha forced to one (vec4(t.xyz, 1.0)) that only the colour
     * reads: sample n, packed U8 (s2_texel_alpha_one) */
    S2_VAL_TEXEL_OPAQUE,
+   /* a vector that only the colour reads, kept as its components' values (s2_colour_vec):
+    * entry n of colour_vec */
+   S2_VAL_REFS,
 };
 
 struct s2_val {
@@ -475,6 +488,9 @@ struct s2_ctx {
    /* the pixel program's output instruction (the move to o0): its h18 ends
     * the task, as the clear program's does */
    struct s2_ins *colour_out;
+   /* the vectors only the colour reads, their components where they are (S2_VAL_REFS) */
+   struct s2_ref colour_vec[S2_COLOUR_VECS_MAX][S2_VEC4];
+   unsigned n_colour_vec;
    unsigned n_temps;
    unsigned r_used; /* one past the highest temporary any encoded operand names */
    /* the SA register of each uniform component read, plus 1 (0 none) */
@@ -516,6 +532,11 @@ struct s2_ctx {
    int texel_conv[S2_SAMPLES_MAX][S2_VEC4];
    int texel_hi[S2_SAMPLES_MAX]; /* the vreg holding a texel's second register (B, A), -1: not copied */
    int dep_conv[S2_DEP_READS_MAX][S2_VEC4]; /* a dependent read's byte as F32, per read */
+   /* a dependent read returns F32 (S2_SMP_RETURN_F32): its bytes are registers, and dep_conv
+    * holds the vreg of each byte's scaled value, lane dep_lane (a pair multiply converts two) */
+   bool dep_f32[S2_DEP_READS_MAX];
+   uint8_t dep_f32_bytes[S2_DEP_READS_MAX]; /* the bytes the shader reads, a mask */
+   uint8_t dep_lane[S2_DEP_READS_MAX][S2_VEC4];
    int dep_copy[S2_DEP_READS_MAX];
    /* dependent reads: how many, the units they took, and the pa register of the first texel
     * the colour is as it is (-1: none) */
@@ -1208,17 +1229,28 @@ s2_f16_varying(struct s2_ctx *s, unsigned h)
 }
 
 static struct s2_ref s2_dep_u8_channel(struct s2_ctx *s, unsigned pa, unsigned byte, int *conv);
+static struct s2_ref s2_dep_f32_channel(struct s2_ctx *s, unsigned read, unsigned pa,
+                                        unsigned byte);
+
+/* the stored byte that holds channel comp of a dependent read of unit: storage order (hardware,
+ * SGX_DEP_RAW); a unit that returns blue first holds the shader's red in byte 2 */
+static unsigned
+s2_dep_byte_of(const struct s2_ctx *s, unsigned unit, unsigned comp)
+{
+   return s->c->opts->dep_u8_map[0] ? (unsigned)(s->c->opts->dep_u8_map[comp] - '0') % S2_VEC4
+          : s->c->opts->tex_bgra >> unit & 1 ? s2_bgr_channel[comp] : comp;
+}
 
 /* channel comp of a dependent read's texel (an S2_VAL_DEPTEXEL value) as F32, unpacked once */
 static struct s2_ref
 s2_dep_texel_channel(struct s2_ctx *s, const struct s2_val *v, unsigned comp)
 {
-   /* the texel is one register of packed bytes in storage order (hardware, SGX_DEP_RAW); a unit
-    * that returns blue first holds the shader's red in byte 2 */
-   return s2_dep_u8_channel(s, v->n,
-                            s->c->opts->dep_u8_map[0] ? s->c->opts->dep_u8_map[comp] - '0' :
-                            s->c->opts->tex_bgra >> v->comp & 1 ? s2_bgr_channel[comp] : comp,
-                            &s->dep_conv[v->k[0]][comp]);
+   unsigned byte = s2_dep_byte_of(s, v->comp, comp);
+
+   if (s->dep_f32[v->k[0]])
+      return s2_dep_f32_channel(s, v->k[0], v->n, byte);
+   /* the texel is one register of packed bytes */
+   return s2_dep_u8_channel(s, v->n, byte, &s->dep_conv[v->k[0]][comp]);
 }
 
 static struct s2_ref
@@ -1251,6 +1283,8 @@ s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
       /* (a store of part of it: its channels after all) */
       return comp == S2_COLOUR_ALPHA_COMP ? s2_ref(S2_K, S2_F32_ONE_BITS)
                                           : s2_texel_channel(s, v->n, comp);
+   case S2_VAL_REFS:
+      return s->colour_vec[v->n][comp];
    case S2_VAL_F16:
       return s2_f16_varying(s, v->n + comp);
    case S2_VAL_DEPTEXEL:
@@ -1573,6 +1607,37 @@ s2_dep_u8_channel(struct s2_ctx *s, unsigned pa, unsigned byte, int *conv)
       *conv = (int)v.n;
    }
    return s2_vref((unsigned)*conv, 0);
+}
+
+/* byte `byte` of dependent read `read`, returned as F32 from pa on (one register a byte, its value
+ * 0-255), scaled to 0-1 once: the bytes of its register pair that the shader reads in one multiply */
+static struct s2_ref
+s2_dep_f32_channel(struct s2_ctx *s, unsigned read, unsigned pa, unsigned byte)
+{
+   int *conv = s->dep_conv[read];
+
+   if (conv[byte] < 0) {
+      unsigned first = byte & ~(S2_LANES - 1);
+      unsigned lanes = (s->dep_f32_bytes[read] >> first) & BITFIELD_MASK(S2_LANES);
+      unsigned t = s2_new_vreg(s, S2_LANES);
+      struct s2_ref a[S2_LANES], b[S2_LANES];
+
+      lanes |= BIT(byte - first);
+      for (unsigned l = 0; l < S2_LANES; l++) {
+         a[l] = s2_pa(s, pa + first + l);
+         b[l] = s2_ref(S2_K, fui(S2_U8_UNORM_SCALE));
+      }
+      struct s2_dst d = {.vreg = t, .base = 0, .mask = lanes};
+
+      s2_falu_pair(s, SGX2_ISA_OPC_FMUL, &d, 0, lanes, a, b, true);
+      for (unsigned l = 0; l < S2_LANES; l++) {
+         if (lanes & BIT(l)) {
+            conv[first + l] = (int)t;
+            s->dep_lane[read][first + l] = l;
+         }
+      }
+   }
+   return s2_vref((unsigned)conv[byte], s->dep_lane[read][byte]);
 }
 /*
  * The registers a write fills (a mask over registers from d->base) and the
@@ -3546,6 +3611,38 @@ s2_def_only_colour(struct s2_ctx *s, nir_def *def)
  * its alpha byte set, an `or` of the alpha mask, where unpacking each channel and packing them
  * again takes eight instructions more. Only with cheap_colour.
  */
+/*
+ * The vec4 the colour is made of (vec4(color, 1.0)) is not copied into a vector of its own: its
+ * components stay where they are and the colour pack reads them there (s2_emit_colour copies
+ * only those it cannot read). Only a vector of SSA values that only the colour reads.
+ */
+static bool
+s2_colour_vec(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   if (alu->op != nir_op_vec4 || s->c->stage != MESA_SHADER_FRAGMENT ||
+       s->n_colour_vec == S2_COLOUR_VECS_MAX || sgx_debug(s->c, SGX_DBG_NO_COLOUR_VEC))
+      return false;
+   nir_legacy_alu_dest ld = nir_legacy_chase_alu_dest(&alu->def);
+
+   if (!ld.dest.is_ssa || ld.fsat || !s2_def_only_colour(s, &alu->def))
+      return false;
+   for (unsigned ch = 0; ch < S2_VEC4; ch++)
+      if (!nir_legacy_chase_alu_src(&alu->src[ch], true).src.is_ssa)
+         return false;
+   unsigned e = s->n_colour_vec++;
+
+   for (unsigned ch = 0; ch < S2_VEC4; ch++) {
+      struct s2_ref x = s2_alu_src(s, alu, ch, 0);
+
+      if (x.file == S2_K)
+         x.n = s2_k_bits(&x), x.neg = x.abs = false;
+      s->colour_vec[e][ch] = x;
+   }
+   s->vals[alu->def.index].kind = S2_VAL_REFS;
+   s->vals[alu->def.index].n = e;
+   return true;
+}
+
 static bool
 s2_texel_alpha_one(struct s2_ctx *s, nir_alu_instr *alu)
 {
@@ -4189,6 +4286,8 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
       return;
    if (s2_texel_alpha_one(s, alu))
       return;
+   if (s2_colour_vec(s, alu))
+      return;
    if (s2_fold_k_alu(s, alu))
       return;
    if (s2_fold_mul_one(s, alu))
@@ -4644,7 +4743,7 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
       unsigned wm = nir_intrinsic_write_mask(in) << nir_intrinsic_component(in);
       nir_legacy_src ls = nir_legacy_chase_src(&in->src[0]);
       if (ls.is_ssa && s->vals[ls.ssa->index].kind == S2_VAL_DEPTEXEL &&
-          !s->dep_eager &&
+          !s->dep_eager && !s->dep_f32[s->vals[ls.ssa->index].k[0]] &&
           wm == SGX2_ISA_MOVE_WMASK_VAL_XYZW && !nir_intrinsic_component(in) &&
           s->c->opts->tex_bgra >> s->vals[ls.ssa->index].comp & 1) {
          /* as a PDS texel: the packed bytes are the colour's order, so they are moved to o0 */
@@ -4892,6 +4991,30 @@ s2_emit_if(struct s2_ctx *s, nir_if *nif)
  * coordinate's first register after the `wdf`. The words are the driver's, for the textures bound
  * to this draw (sgx_compile_options.dep_tex_words), so the program is made for them.
  */
+/* whether a dependent read's texel is only the colour, whole, of a unit whose packed bytes are
+ * the colour's order: its register is then moved to o0 as it is (the store_output case below),
+ * so it stays packed U8 */
+static bool
+s2_dep_texel_is_colour(const struct s2_ctx *s, nir_tex_instr *tex)
+{
+   if (s->dep_eager || !(s->c->opts->tex_bgra >> tex->texture_index & 1))
+      return false;
+   nir_foreach_use_including_if (src, &tex->def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *u = nir_src_use_instr(src);
+
+      if (u->type != nir_instr_type_intrinsic)
+         return false;
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(u);
+
+      if (in->intrinsic != nir_intrinsic_store_output || nir_intrinsic_component(in) ||
+          nir_intrinsic_write_mask(in) != SGX2_ISA_MOVE_WMASK_VAL_XYZW)
+         return false;
+   }
+   return true;
+}
+
 static void
 s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
 {
@@ -4928,6 +5051,13 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
                                               : tex->op == nir_texop_txl
                                                    ? nir_tex_instr_src_index(tex, nir_tex_src_lod) : -1;
    const unsigned lod_regs = lod_i >= 0 ? S2_DEP_LOD_REGS : 0;
+   /* a texel the program does arithmetic on comes back as F32, four registers from the
+    * destination; a whole texel that is the colour stays packed U8 (its bytes are moved to o0).
+    * 2D reads only: the cube's float return has not run */
+   const bool f32 = !cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
+                    !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&
+                    !s2_dep_texel_is_colour(s, tex);
+   const unsigned regs = MAX2(coord_regs + lod_regs, f32 ? S2_DEP_F32_REGS : 0);
    /* (the smp writes its texel over pa0, so only when no varying is read after it) */
    const unsigned pa_base = ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS);
    unsigned pa = c->opts->dep_pa0 && s->dep_pa0_ok && !s->n_dep && !cube && !lod_regs &&
@@ -4936,9 +5066,9 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
                     : MAX2(pa_base, s->dep_pa_next);
    /* past the window, a program whose texels are unpacked after their waits takes its pairs again
     * from the window's start: every earlier texel is in temporaries by now */
-   if (s->dep_eager && pa && pa + coord_regs + lod_regs > pa_base + S2_DEP_PA_WINDOW_REGS)
+   if (s->dep_eager && pa && pa + regs > pa_base + S2_DEP_PA_WINDOW_REGS)
       pa = pa_base;
-   s->dep_pa_next = pa + coord_regs + lod_regs;
+   s->dep_pa_next = pa + regs;
    s->dep_pa_top = MAX2(s->dep_pa_top, s->dep_pa_next);
    s->pa_extra = MAX2(s->pa_extra, s->dep_pa_next);
    nir_legacy_src ls = nir_legacy_chase_src(&tex->src[ci].src);
@@ -5025,7 +5155,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    i->src[0] = s2_ref(S2_PA, pa);
    i->src[1] = state;
    i->src[2] = s2_ref(S2_IMM, 0); /* no lod or bias source */
-   i->in.h12_15 = c->opts->dep_smp_mask;
+   i->in.h12_15 = f32 ? S2_SMP_RETURN_F32 : c->opts->dep_smp_mask;
    if (lod_i >= 0) {
       nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
 
@@ -5047,6 +5177,15 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    s->vals[tex->def.index].n = pa;
    s->vals[tex->def.index].comp = unit;
    s->vals[tex->def.index].k[0] = s->n_dep;
+   s->dep_f32[s->n_dep] = f32;
+   s->dep_f32_bytes[s->n_dep] = 0;
+   if (f32) {
+      nir_component_mask_t used = nir_def_components_read(&tex->def);
+
+      for (unsigned k = 0; k < S2_VEC4; k++)
+         if (used & BIT(k))
+            s->dep_f32_bytes[s->n_dep] |= BIT(s2_dep_byte_of(s, unit, k));
+   }
    s->dep_units |= BIT(unit);
    s->n_dep++;
    /* a program with more reads than the window: the channels the shader reads are unpacked
@@ -5514,6 +5653,98 @@ s2_colour_finish(struct s2_ctx *s)
    s->colour_out = list_last_entry(&s->ins, struct s2_ins, link);
 }
 
+/* a value the colour pack reads as it is: a register of a pair (not a constant, not an iterated
+ * input, which a pack reading pa directly gave 0 for, sgx544-a31.md round 33), no modifier */
+static bool
+s2_colour_pack_src(const struct s2_ref *r)
+{
+   return r->file != S2_K && r->file != S2_PA && s2_pair_file(r->file) && !r->neg && !r->abs;
+}
+
+/* whether the colour's red, green and blue are values the pack reads as they are, in at most
+ * two pairs */
+static bool
+s2_colour_rgb_in_two_pairs(const struct s2_ctx *s)
+{
+   struct s2_ref pairs[S2_LANES];
+   unsigned np = 0;
+
+   for (unsigned k = 0; k < S2_COLOUR_ALPHA_COMP; k++) {
+      const struct s2_ref *r = &s->colour[k];
+
+      if (!s2_colour_pack_src(r))
+         return false;
+      struct s2_ref p = s2_pair_base(*r);
+      unsigned j;
+
+      for (j = 0; j < np; j++)
+         if (s2_same_unit(&pairs[j], &p) && s2_pos(&pairs[j]) == s2_pos(&p))
+            break;
+      if (j < np)
+         continue;
+      if (np == S2_LANES)
+         return false;
+      pairs[np++] = p;
+   }
+   return true;
+}
+
+/* a colour whose components do not all come from two pairs: when one pair of its own gives all
+ * but at most two of them, only those (a constant, an iterated input, one past the pairs) are
+ * copied, into a pair of their own, and the pack reads that pair and the other. Fills pairs and
+ * sel as s2_emit_colour does; false if no pair gives enough */
+static bool
+s2_colour_one_pair(struct s2_ctx *s, struct s2_ref *pairs, uint8_t *sel)
+{
+   for (unsigned c = 0; c < S2_VEC4; c++) {
+      const struct s2_ref *rc = &s->colour[c];
+
+      if (!(s->colour_mask & BIT(c)) || !s2_colour_pack_src(rc))
+         continue;
+      struct s2_ref p = s2_pair_base(*rc);
+      unsigned rest = 0;
+
+      for (unsigned k = 0; k < S2_VEC4; k++) {
+         const struct s2_ref *r = &s->colour[k];
+         struct s2_ref q;
+
+         if (!(s->colour_mask & BIT(k)))
+            continue;
+         if (s2_colour_pack_src(r)) {
+            q = s2_pair_base(*r);
+            if (s2_same_unit(&q, &p) && s2_pos(&q) == s2_pos(&p))
+               continue;
+         }
+         rest++;
+      }
+      if (rest > S2_LANES)
+         continue;
+      unsigned t = s2_new_vreg(s, S2_LANES);
+      unsigned lane = 0;
+
+      for (unsigned k = 0; k < S2_VEC4; k++) {
+         const struct s2_ref *r = &s->colour[k];
+         struct s2_ref q;
+
+         if (!(s->colour_mask & BIT(k)))
+            continue;
+         if (s2_colour_pack_src(r)) {
+            q = s2_pair_base(*r);
+            if (s2_same_unit(&q, &p) && s2_pos(&q) == s2_pos(&p)) {
+               sel[k] = s2_pos(r) % S2_LANES;
+               continue;
+            }
+         }
+         s2_copy(s, s2_vref(t, lane), *r);
+         sel[k] = S2_LANES + lane++;
+      }
+      pairs[0] = p;
+      pairs[1] = s2_vref(t, 0);
+      return true;
+   }
+   return false;
+}
+
 /*
  * The colour: pck pa0, packing four floats to 8-bit unorm, lane k into byte k.
  * Its x,y come from one pair and z,w from another, each output lane picking
@@ -5584,6 +5815,20 @@ s2_emit_colour(struct s2_ctx *s)
          return;
       }
    }
+   /* an opaque colour (alpha the constant 1.0, vec4(color, 1.0)) whose red, green and blue the
+    * pack reads where they are: the pack takes alpha from any lane and the alpha byte is set by
+    * the or that moves the word on (one limm of the mask more), so the constant does not need a
+    * lane of one of the pack's two pairs (a copy of it and of one other component) */
+   bool alpha_one = s->colour_mask == SGX2_ISA_MOVE_WMASK_VAL_XYZW &&
+                    s->colour[S2_COLOUR_ALPHA_COMP].file == S2_K &&
+                    s2_k_bits(&s->colour[S2_COLOUR_ALPHA_COMP]) == fui(1.0f) &&
+                    s2_colour_rgb_in_two_pairs(s) && !sgx_debug(s->c, SGX_DBG_NO_ALPHA_OR);
+   if (alpha_one) {
+      /* (a uniform's own value in the mask: specpatch cannot patch it) */
+      if (s->colour[S2_COLOUR_ALPHA_COMP].own)
+         s->uniform_folded = true;
+      s->colour[S2_COLOUR_ALPHA_COMP] = s->colour[0];
+   }
    for (unsigned k = 0; k < S2_VEC4 && fits; k++) {
       if (!(s->colour_mask & BIT(k)))
          continue;
@@ -5591,8 +5836,7 @@ s2_emit_colour(struct s2_ctx *s)
       /* a pack reading pa directly gave 0 in the lane that takes the
        * first pair's x (sgx544-a31.md round 33), so an iterated input is
        * copied first, as a pack from temporaries ran */
-      fits &= r->file != S2_K && r->file != S2_PA && s2_pair_file(r->file) && !r->neg &&
-              !r->abs;
+      fits &= s2_colour_pack_src(r);
       if (!fits)
          break;
       struct s2_ref p = s2_pair_base(*r);
@@ -5612,7 +5856,9 @@ s2_emit_colour(struct s2_ctx *s)
    bool broadcast = true;
    for (unsigned k = 1; k < S2_VEC4; k++)
       broadcast &= sel[k] == sel[0];
-   if (!fits || broadcast) {
+   if (!fits && !broadcast && s2_colour_one_pair(s, pairs, sel)) {
+      np = S2_LANES;
+   } else    if (!fits || broadcast) {
       unsigned t = s2_new_vreg(s, S2_VEC4);
       for (unsigned k = 0; k < S2_VEC4; k++) {
          if (s->colour_mask & BIT(k))
@@ -5635,7 +5881,17 @@ s2_emit_colour(struct s2_ctx *s)
    i->dst = s2_colour_dst(s);
    i->src[1] = pairs[0];
    i->src[2] = pairs[1];
-   s2_colour_finish(s);
+   if (!alpha_one) {
+      s2_colour_finish(s);
+      return;
+   }
+   if (s->c->opts->blend.enable) {
+      s2_bitop_into(s, SGX2_ISA_OPC_OR, s2_colour_dst(s), s2_colour_dst(s), S2_COLOUR_ALPHA_MASK);
+      return;
+   }
+   s2_bitop_into(s, SGX2_ISA_OPC_OR, s2_ref(S2_O, S2_COLOUR_O_REG), s2_colour_dst(s),
+                 S2_COLOUR_ALPHA_MASK);
+   s->colour_out = list_last_entry(&s->ins, struct s2_ins, link);
 }
 
 /* ------------------------------------------------------------------------

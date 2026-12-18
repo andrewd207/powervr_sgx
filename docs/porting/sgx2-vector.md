@@ -496,9 +496,9 @@ fmad4 changes none of them (the same words with `nofmad4`).
 
 The spec side answered questions 1, 5, 6, 7 and most of 9 below (usse2-isa.md
 "Internal registers i0-i3", from the reference compiler's words). Two debug
-knobs use the answers. Neither has run on the hardware, so both are off by
-default (the probes and the tablet plan are in
-`research/runs-2026-12-17/vec/iregs-plan.md`).
+knobs use the answers. Both ran on the tablet on 2026-12-18 ("On the tablet" below):
+iregs is now on by default (`noiregs` turns it off), and pairsa stays off because
+its programs failed.
 
 ### pairsa
 
@@ -516,7 +516,8 @@ The pixel programs lose their limms (w 46 to 37).
 
 ### iregs
 
-`SGX_COMPILER_DEBUG=iregs` (or `iregs`). Each word below is one four-lane word
+On by default; `SGX_COMPILER_DEBUG=noiregs` turns it off (`iregs` in the options,
+or `=iregs`, turns it back on). Each word below is one four-lane word
 into i0-i2:
 
 - a vec4 fmul or fadd is class 0x01 with h9-11 = 7. srcb is any four lanes of a
@@ -623,10 +624,80 @@ plain build: 80 of 80 agree for each of pairsa, iregs, and pairsa,iregs.
 `sgx2_compile_test` has two new tests: `pair_sa_reads_literals_from_bank_3`
 and `iregs_chain_is_four_lane_words`.
 
+### On the tablet (2026-12-18)
+
+The runs are in `research/runs-2026-12-17/vec` (`i0.out`, `i1*.out`, `i2-*.out`,
+`i3.out`, `w1-*.out`, `w2-*`, `w3-*`) and the probes in
+`research/runs-2026-12-17/iprobe`. Module cmb6. No run hung, timed out or reset.
+
+**The o0 probes.** 40 probes ran on the --copy harness, which takes about ten
+words a probe. All 33 internal-register probes gave the value the model expects:
+
+- fmad4 reads i0 as A through pair 60 (codes 0-3, and code 11 into a pair);
+- fmad4 with h9-10 = 3 writes all four lanes of i0;
+- an fmad4 whose destination is its own A reads every lane before it writes;
+- class 0x01 with h9-11 = 7 writes four lanes;
+- srcb's lane 2 and 3 selects (l21/h2, h18/h21) read wzyx;
+- the addend from an internal register by code 4, 9 (xywz), 10 (zxyw) and a
+  broadcast;
+- B = i2 through l29;
+- a class 0x01 pair word reading i0's z and w;
+- i0 keeps its value over a branch around a movi, and over a branch to the
+  next word.
+
+**The sa probes say nothing.** `limm sa40` from the pixel task does not hold:
+half the pixels read 3.0 and the rest garbage. Every bank-3 form read the same
+value as a single-numbered `sa40`, but that only shows the forms read the same
+thing, not that the thing is sa.
+
+**dEQP.** Of the 42 float cases:
+
+- 9 pass with `pairsa,iregs`;
+- with pairsa alone, five of the failures still fail, vertex and pixel;
+- with iregs alone, all 42 pass.
+
+A minus case's pixel program differs from the passing one only in
+`fma r0, -pa0, b3_10.x, b3_10.x` for `limm` + `fma`. A vertex program differs
+only in `fma o4, r0, b3_10.x, b3_12.x`. So bank 3 of a pair slot, numbered as
+our encoder numbers it, is not the sa the driver fills: the numbering or the
+bank's meaning is wrong. usse2-isa.md's F16 path reads a varying through
+"pair 1 bank 3" in a pixel program, which suggests pa. The next probe should
+read an sa the PDS loads.
+
+**The clobber check.** regtime t28 with `iregscross` keeps a value in i1 across
+the dependent sample. It ran but read wrong (`correct=no`), and the same
+program without crossing is correct. A sample overwrites the internal
+registers, as the planner assumes.
+
+**regpress (stock group, wall ms/frame, the 1x1-read sync):**
+
+| | r05 | r06 | r07 | r08 |
+|---|---|---|---|---|
+| default | 27.5 (w 36) | 56.6 (w 40) | 69.7 (w 44) | 72.7 (w 48) |
+| iregs | 27.5 (w 36) | 40.6 (w 32) | 44.4 (w 36) | 72.7 (w 48) |
+| reference compiler | 14.1 | 17.4 | 21.1 | 24.0 |
+
+The other points (r03-r04, r09-r14) do not change. iregs adds words (r06 80 to
+99, r07 89 to 116), but the program fits a window of 36 or less.
+
+**The window slope.** regtime p24, the same 26-temp program with the window
+padded by SGX_FS_WINDOW_EXTRA, runs at 27.9, 24.6, 43.0 and 42.2 ms at windows
+32, 36, 40 and 44. The window field itself costs about 55 % once it passes 36.
+t28 shows no such step (90.1, 91.5, 80.6 and 89.4 ms at 36-48). Its time, eight
+times the reference compiler's 11.1 ms, is the dependent read's.
+
+**glmark2 under Weston** (the vec4 libraries' default programs, before iregs
+was the default): desktop blur 7 FPS (156 ms), against 5 in r6 and 4 in s6;
+shadow 65 FPS. bump high-poly still validates black. SGX_DEBUG=draw shows why:
+its one draw has 144000 vertices, and `sgx_draw544.c` drops any draw over
+SGXWS_MAX_INDICES (0xffff) instead of splitting it. That is a driver limit, not
+the compiler.
+
 ## Encoding questions
 
 Questions 1, 5, 6, 7 and 9 have spec-side answers now (stage 3 above). The
-tablet probes for them are still to run. Each would unlock a further cut. They are written for the spec side. Answered
+tablet ran the internal-register forms (stage 3, "On the tablet"); bank 3 as sa failed
+there and is open again. Each would unlock a further cut. They are written for the spec side. Answered
 since the first list: class 0x01's h7-8 is a write mask and its destination
 takes bank o (the probes above; both used); the float classes have no repeat
 (the page).

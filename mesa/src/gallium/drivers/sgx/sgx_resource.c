@@ -1879,7 +1879,8 @@ display_has_planes(const struct renderonly *ro)
 void
 sgx_resource_screen_init(struct sgx_screen *screen)
 {
-   screen->display_planes = display_has_planes(screen->ro);
+   screen->display_planes =
+      !(sgx_drv_debug & SGX_DEBUG_NO_PLANES) && display_has_planes(screen->ro);
    screen->base.resource_create = sgx_resource_create;
    /* partial renders are the SGX544's (its region array's tiles) */
    if (screen->core->usse == SGX_USSE2 && !(sgx_drv_debug & SGX_DEBUG_NO_PARTIAL))

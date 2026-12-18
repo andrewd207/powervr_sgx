@@ -57,6 +57,7 @@
 #define SGX_DEBUG_FPRINT             (1ull << 40)
 #define SGX_DEBUG_NOSUBMIT           (1ull << 41)
 #define SGX_DEBUG_NO_PARTIAL         (1ull << 42)
+#define SGX_DEBUG_NO_PLANES          (1ull << 43)
 
 extern uint64_t sgx_drv_debug;
 struct sgx_screen;

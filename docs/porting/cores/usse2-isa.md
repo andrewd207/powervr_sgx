@@ -3913,6 +3913,45 @@ it is (`SGX_DEP_RAW=k`). Runs: `research/runs-2026-12-18/jgap/res/p1`-`p11`.
 **Open:** formats other than RGBA8888 and the linear filter in the float forms (the
 driver's `op=dep` runs check them against the CPU reference); the cube's float return.
 
+### 0x1c on hardware: the texture's wrap (C 2026-12-18)
+
+**Status: hardware, 2026-12-18, our own programs only.** `sgx_tri544 tex=rgba8888 op=dep`
+(the texel read at the varying times 2 minus 0.5, so the coordinate runs past both edges, and
+compared with the CPU's GL reference) with `SGX_DEP_WRAP=0`: the program puts no wrap of its
+own on the coordinate (checked in the `SGX_DEBUG=nir` dump: no fmin or fmax before the smp).
+Runs: `research/runs-2026-12-18/coal/res/c0`-`c7`.
+
+| run | wrap (T0) | filter | size | coordinate | pixels off |
+|---|---|---|---|---|---|
+| c0 | clamp | nearest | 64x64 | 0.1-0.9, in-shader clamp on (reference) | 0 of 4096 |
+| c1 | clamp | nearest | 64x64 | 0.1-0.9 | 0 |
+| c2 | clamp | nearest | 64x64 | -1.5 to 2.5 | 0 |
+| c3 | clamp | linear | 64x64 | -1.5 to 2.5 | 0 (tolerance 1) |
+| c4 | clamp | linear | 17x13 | -1.5 to 2.5 | 0 (tolerance 1) |
+| c7 | clamp | linear | 64x64 | about -100 to 100 | 0 (tolerance 1) |
+| c5 | repeat | nearest | 64x64 | -1.5 to 2.5 | 0 |
+| c6 | mirror | nearest | 64x64 | -1.5 to 2.5 | 0 |
+
+No run faulted, timed out or reset (timeouts=0 resets=0 faults=0 lost=0).
+
+- **The texture state's wrap applies to a dependent read (confirmed)**, for clamp to edge,
+  repeat and mirror, as it does to the PDS's sample. A coordinate past the edge does not
+  fault (the compiler had wrapped every dependent coordinate on the belief that it would).
+- The compiler now leaves a clamp-to-edge axis to the unit (`dep_hw_clamp`, off with
+  `SGX_COMPILER_DEBUG=nodephwclamp`). Repeat and mirror are still done in the program; the
+  runs above say they need not be.
+
+**Open:** the other formats, a non-power-of-two size with repeat (GLES2 allows it only with
+clamp), and mipmapped reads.
+
+**The coordinate written in place (hardware, 2026-12-18).** With the copies into the read's pa
+pair gone (s2_coalesce_copies), the coordinate's own words write it: `fma pa20.y, r0.x, ...`
+(lane 1 from lane-0 sources through the x forms) and `fma pa20.x, ...`, then `nop [nosched]`
+and the smp. sm_jelly at 800x600 and 2048x1536 gave CHECK pixels identical to the copying
+build, so fma's write mask into pa and its x broadcast hold ahead of a dependent read
+(`research/runs-2026-12-18/coal/res/j1`, `j2`). The nop before the smp is kept: the no-hazard
+rule above was measured between ALU words only, and every stock read has the nop.
+
 ## Newer compilers (1.17)
 
 The tablet's compiler for this core is rev 115 of the 1.9 driver. TI ships a newer

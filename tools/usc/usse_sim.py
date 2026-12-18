@@ -47,6 +47,7 @@ at a window of 28 without b24; frag74-hang.md on a31-frag74, sgx544-a31.md
 "A window of 28 needs b24" and "b25 past 28"). The observed hang rules are
 checked in sgx_frame544_test.c (pctl_known_hang()).
 """
+import os
 import math
 import re
 import struct
@@ -56,6 +57,8 @@ import sys
 M32 = 0xffffffff
 SPECIAL_REG_VALUE = 0  # the g registers (instance and slot numbers) of the one instance run
 DRCS = 2  # data return channels, each with its own wdf
+# USSE_SIM_B3_AS_SA=1: read bank 3 of a pair slot as sa (the pairsa model, which the tablet rejected)
+B3_AS_SA = os.environ.get("USSE_SIM_B3_AS_SA") == "1"
 DWORD_BYTES = 4
 RANDOM_INPUT_REGS = 128  # pa and sa registers given random floats by --compare
 RANDOM_INPUT_RANGE = 4.0
@@ -197,9 +200,13 @@ class Sim:
                 raise SimError(f"the program ends with a load pending on drc {d}")
 
     def step(self, line, pc):
-        # bank 3 of a pair-numbered slot is sa (usse2-isa.md "Banks for sa, constants and
-        # immediates", from the reference compiler's words; not yet on hardware)
-        line = re.sub(r"\bb3_(\d+)", r"sa\1", line)
+        # bank 3 of a pair-numbered slot: the reference compiler's words read it as sa (usse2-isa.md
+        # "Banks for sa, constants and immediates"), but programs that read their literals there
+        # failed dEQP on the tablet (2026-12-18), so the model stops unless asked for that reading
+        if re.search(r"\bb3_\d", line):
+            if not B3_AS_SA:
+                raise SimError(f"bank 3 in a pair-numbered slot, not sa on the hardware: {line.strip()}")
+            line = re.sub(r"\bb3_(\d+)", r"sa\1", line)
         m = re.match(r"(?:\((!?)p(\d)\)\s+)?(\S+)\s*(.*?)\s*(?:\[(.*)\])?\s*$", line)
         inv_p, pn, op, args, flags = m.groups()
         flags = flags or ""
@@ -891,6 +898,20 @@ SELF_TESTS = [
     ("fmad4 B and C swapped", "fmad4 r6, r0.p4, i1.p4, i0.p4", "r7", 0x41200000),
     ("fmad4 mask keeps lane 1", "fmad4 r6.x, r0.p4, i0.p4, i1.p4", "r7", 0x42c60000),
     ("fmad4 mask writes lane 1", "fmad4 r6.y, r0.p4, i0.p4, i1.p4", "r7", 0x41000000),
+]] + [(name, ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
+              "limm r3, #0x40800000", "movi i0, r0.xyzw, r2", "movi i1, r0.xxxx, r0"] + ops +
+       ["or o0, r4, #0"], want)
+      for name, ops, want in [
+    # the tablet's o0 probes (2026-12-18, research/runs-2026-12-17/iprobe): i8a, an fmad4 whose
+    # destination is its own A reads all four lanes before it writes (lane z + 1 = 5)
+    ("probe i8a: fmad4 dst = A", ["fmad4 r120, r120.p4, i1.p4, i1.p4 [h9_10=3 h11=1]",
+                                  "fmad4 r4, r120.p2, i1.p0, i1.p0"], 0x40a00000),
+    # i7a: the internal registers keep their values over a branch (3 * 1 + 1 = 4)
+    ("probe i7a: i0 kept over a branch", ["br #2", "movi i0, r0.xxxx, r0",
+                                          "fmad4 r4, r120.p2, i0.p0, i0.p0"], 0x40800000),
+    # i14a: B = i2 (2.0) from l29 (3 * 2 + 1 = 7)
+    ("probe i14a: fmad4 B = i2", ["movi i2, r0.yyyy, r0", "fmad4 r4, r0.p2, i2.p0, i1.p0"],
+     0x40e00000),
 ]]
 
 def self_test():

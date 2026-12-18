@@ -76,6 +76,17 @@ FALU_L19_LANE1_HIGH_FLAG = 1
 # (usse2-isa.md, "Class 0x03 with h20-21 = 3"; 0-4, 11 and 20 checked by the o0 probes)
 FMAD_PAIR_CODES = {0: (0, 0), 1: (1, 1), 2: (2, 2), 3: (3, 3), 4: (0, 1), 5: (1, 2), 11: (2, 3),
                    14: (0, 2), 20: (3, 1), 21: (3, 2), 24: (0, 3), 29: (2, 1)}
+# the four-lane forms (usse2-isa.md "Internal registers i0-i3"; the reference compiler's words,
+# not yet on hardware): class 0x01 with h9-11 = 3 or 7 and class 0x03 with h9-10 = 3 write all
+# four lanes of an internal register, which a pair-numbered field names as r120 + 2n; the
+# five-bit codes then pick four lanes, and class 0x01's addend reads an internal register by
+# the h12-15 code
+I_PAIR_FIRST_REG = 120
+I_FOUR_H9_11 = ("3", "7")
+FMAD_FOUR_CODES = {0: (0, 0, 0, 0), 1: (1, 1, 1, 1), 2: (2, 2, 2, 2), 3: (3, 3, 3, 3),
+                   4: (0, 1, 2, 3), 9: (0, 1, 3, 2), 10: (2, 0, 1, 3), 16: (1, 2, 0, 3),
+                   17: (2, 3, 0, 1), 18: (0, 2, 3, 1), 27: (0, 2, 1, 3), 29: (2, 1, 0, 3)}
+FALU_ADDEND_CODE_SCALAR_FLAG = 4  # h14: clear, the addend is one register (h12-13 its lane)
 
 
 class SimError(Exception):
@@ -259,7 +270,7 @@ class Sim:
         elif base == "movi":
             self.movi(a)
         elif base == "fmad4":
-            self.fmad4(a)
+            self.fmad4(a, fl)
         elif base in ("fdp3", "fdp4"):
             self.fdp(base, a)
         elif base in ("flog2", "fexp2", "frsq"):
@@ -513,23 +524,47 @@ class Sim:
         scalar_a = fl.get("h14", "1") == "0"
         a_lane = int(fl.get("h12", "0"))
         mask = int(fl.get("h7_8", str(FALU_WMASK_BOTH)))
+        four = fl.get("h9_11") in I_FOUR_H9_11
+        acode = (int(fl.get("h12", "0")) | int(fl.get("h13", "0")) << 1 |
+                 int(fl.get("h14", "1")) << 2 | int(fl.get("h15", "0")) << 3)
+        ak = self.ireg(abank, an)
         if sb is not None:
             bbank, bn, bx, bneg, babs = self.falu_operand(sb)
             babs |= fl.get("h6", "0") == "1"
             l15 = int(fl.get("l15_17", "0"))
             l19 = int(fl.get("l19_21", "0"))
-            if l15 > FALU_SEL_MAX or l19 & ~FALU_L19_LANE1_HIGH_FLAG:
-                raise NotImplementedError("class 0x01 select bits beyond the pair's two lanes")
-            sel = (l15, (0 if bx else 1) | ((l19 & FALU_L19_LANE1_HIGH_FLAG) << 1))
+            if l15 > FALU_SEL_MAX or l19 & 2:
+                raise NotImplementedError("class 0x01 third select bits (l17, l20)")
+            sel = (l15, (0 if bx else 1) | ((l19 & FALU_L19_LANE1_HIGH_FLAG) << 1),
+                   (l19 >> 2) | int(fl.get("h2", "1")) << 1,
+                   int(fl.get("h18", "1")) | int(fl.get("h21", "1")) << 1)
+            bk = self.ireg(bbank, bn)
         out, reads = [], []
-        for l in range(2):
-            if not (mask >> l) & 1:
+        for l in range(DOT_LANES if four else 2):
+            if not four and not (mask >> l) & 1:
                 continue
-            ra = an + (a_lane if scalar_a else (0 if ax else l))
-            reads.append((l, (abank, ra)))
-            x = self.falu_read(abank, ra, aneg, aabs)
+            if ak is not None:
+                if not acode & FALU_ADDEND_CODE_SCALAR_FLAG:
+                    al = acode & 3
+                elif acode in FMAD_FOUR_CODES:
+                    al = FMAD_FOUR_CODES[acode][l]
+                else:
+                    raise NotImplementedError(f"class 0x01 addend code {acode}")
+                x = f(self.iread(ak, al))
+                x = abs(x) if aabs else x
+                x = -x if aneg else x
+            else:
+                if l >= 2 and not scalar_a:
+                    raise NotImplementedError("class 0x01 four lanes from a register run addend")
+                ra = an + (a_lane if scalar_a else (0 if ax else l))
+                reads.append((l, (abank, ra)))
+                x = self.falu_read(abank, ra, aneg, aabs)
             y = 0.0
-            if sb is not None:
+            if sb is not None and bk is not None:
+                y = f(self.iread(bk, sel[l]))
+                y = abs(y) if babs else y
+                y = -y if bneg else y
+            elif sb is not None:
                 reads.append((l, (bbank, bn + sel[l])))
                 y = self.falu_read(bbank, bn + sel[l], bneg, babs)
             if base == "fmul":
@@ -545,6 +580,13 @@ class Sim:
             elif base == "ffrc":
                 r = x - math.floor(x) if math.isfinite(x) else x
             out.append((l, b(r)))
+        if four:
+            m = re.match(r"r(\d+)$", dst.strip())
+            k = self.ireg("r", int(m.group(1))) if m else None
+            if k is None:
+                raise NotImplementedError("class 0x01 four lanes into " + dst)
+            self.iv[k] = [v for _, v in out]
+            return
         # a lane reading the register the other lane writes: not measured, so not allowed
         dm = re.match(r"([a-z]+)(\d+)", dst.strip())
         written = {(dm.group(1), int(dm.group(2)) + l) for l, _ in out}
@@ -600,7 +642,19 @@ class Sim:
                 raise KeyError("movi reads a register before a write")
             iv[k] = v
 
-    def fmad4(self, a):
+    def ireg(self, bank, n):
+        """the internal register a pair-numbered operand names (r120 + 2k is ik), else None"""
+        if bank == "r" and n >= I_PAIR_FIRST_REG:
+            return (n - I_PAIR_FIRST_REG) // 2
+        return None
+
+    def iread(self, k, lane):
+        iv = self.iv.get(k)
+        if iv is None:
+            raise KeyError(f"a read of i{k} before a write")
+        return iv[lane]
+
+    def fmad4(self, a, fl):
         """class 0x03's staged multiply-add into a pair (usse2-isa.md, "Class 0x03 with
         h20-21 = 3"; the o0 probes): dst = A * B + C, A a four-register run from its pair,
         B and C internal registers, each source's code picking the two lanes
@@ -614,9 +668,14 @@ class Sim:
             if not m:
                 raise NotImplementedError("fmad4 operand " + o)
             code = int(m.group(3))
-            if code not in FMAD_PAIR_CODES:
+            codes = FMAD_FOUR_CODES if four else FMAD_PAIR_CODES
+            if code not in codes:
                 raise NotImplementedError(f"fmad4 code {code}")
-            return m.group(1), int(m.group(2)), FMAD_PAIR_CODES[code], neg, absf
+            bank, n = m.group(1), int(m.group(2))
+            k = self.ireg(bank, n)
+            if k is not None:
+                bank, n = "i", k
+            return bank, n, codes[code], neg, absf
 
         def lane(src, l):
             bank, n, lanes, _, absf = src
@@ -631,14 +690,22 @@ class Sim:
                     raise KeyError(f"fmad4 reads {bank}{n + lanes[l]} before a write")
             return abs(f(v)) if absf else f(v)
 
+        four = fl.get("h9_10") == "3"
         sa, sb, sc = operand(a[1]), operand(a[2]), operand(a[3])
         out = []
-        for l in range(2):
+        for l in range(DOT_LANES if four else 2):
             p = f(b(lane(sa, l) * lane(sb, l)))
             if sa[3]:
                 p = -p
             c = lane(sc, l)
             out.append(b(p + (-c if sc[3] else c)))
+        if four:
+            m = re.match(r"r(\d+)$", a[0].strip())
+            k = self.ireg("r", int(m.group(1))) if m else None
+            if k is None:
+                raise NotImplementedError("fmad4 four lanes into " + a[0])
+            self.iv[k] = out
+            return
         for l in range(2):
             self.pair_dst(a[0], l, out[l], mask=True)
 
@@ -803,6 +870,13 @@ SELF_TESTS = [
     ("falu abs addend", "fsub r6, r0, r4; fadd r6, r6, r0 [h4=1]", "r6", 0x41200000),
     ("falu abs srcb", "fsub r0, r0, r4; fadd r6, r4, r0.x [h6=1]", "r7", 0x41e80000),
     ("falu mask keeps lane 1", "fadd r6, r4, r0 [h7_8=1]", "r7", 0x42c60000),
+    # the four-lane forms into an internal register (r120 + 2n in a pair field): i0 = 10 * r0-r3,
+    # then 10 + its lane w; class 0x03's i1 = r0-r3 * i0 + i0, then its w + its x
+    ("falu four lanes into i0", "fmul r120, r4, r0 [h9_11=7 h14=0]; "
+     "fadd r6, r4, r120 [l15_17=3 h14=0]", "r6", 0x42480000),
+    ("fmad4 four lanes into i1", "fmul r120, r4, r0 [h9_11=7 h14=0]; "
+     "fmad4 r122, r0.p4, i0.p4, i0.p4 [h9_10=3 h11=1]; "
+     "fadd r6, r122, r122 [h12=1 h13=1 h14=0]", "r6", 0x435c0000),
 ]] + [(name, ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
              "limm r3, #0x40800000", "limm r6, #0x42c60000", "limm r7, #0x42c60000",
              "movi i0, r0.xyzw, r2", "movi i1, r2.xyzw, r0", op, "or o0, " + rd + ", #0"], want)

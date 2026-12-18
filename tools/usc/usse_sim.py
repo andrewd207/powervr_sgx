@@ -71,6 +71,10 @@ LANE_NAMES = "xyzw"
 FALU_WMASK_BOTH = 3
 FALU_SEL_MAX = 3
 FALU_L19_LANE1_HIGH_FLAG = 1
+# class 0x03's staged multiply-add into a pair: the two lanes of a source's four each code picks
+# (usse2-isa.md, "Class 0x03 with h20-21 = 3"; 0-4, 11 and 20 checked by the o0 probes)
+FMAD_PAIR_CODES = {0: (0, 0), 1: (1, 1), 2: (2, 2), 3: (3, 3), 4: (0, 1), 5: (1, 2), 11: (2, 3),
+                   14: (0, 2), 20: (3, 1), 21: (3, 2), 24: (0, 3), 29: (2, 1)}
 
 
 class SimError(Exception):
@@ -250,6 +254,8 @@ class Sim:
             self.smp(a)
         elif base == "movi":
             self.movi(a)
+        elif base == "fmad4":
+            self.fmad4(a)
         elif base in ("fdp3", "fdp4"):
             self.fdp(base, a)
         elif base in ("flog2", "fexp2", "frsq"):
@@ -590,6 +596,48 @@ class Sim:
                 raise KeyError("movi reads a register before a write")
             iv[k] = v
 
+    def fmad4(self, a):
+        """class 0x03's staged multiply-add into a pair (usse2-isa.md, "Class 0x03 with
+        h20-21 = 3"; the o0 probes): dst = A * B + C, A a four-register run from its pair,
+        B and C internal registers, each source's code picking the two lanes
+        (FMAD_PAIR_CODES)."""
+        def operand(o):
+            o = o.strip()
+            neg = o.startswith("-")
+            o = o.lstrip("-")
+            absf = o.startswith("|")
+            m = re.match(r"\|?([a-z]+)(\d+)\.p(\d+)\|?$", o)
+            if not m:
+                raise NotImplementedError("fmad4 operand " + o)
+            code = int(m.group(3))
+            if code not in FMAD_PAIR_CODES:
+                raise NotImplementedError(f"fmad4 code {code}")
+            return m.group(1), int(m.group(2)), FMAD_PAIR_CODES[code], neg, absf
+
+        def lane(src, l):
+            bank, n, lanes, _, absf = src
+            if bank == "i":
+                iv = self.iv.get(n)
+                if iv is None:
+                    raise KeyError("fmad4 reads an internal register before a move")
+                v = iv[lanes[l]]
+            else:
+                v = self.r.get((bank, n + lanes[l]))
+                if v is None:
+                    raise KeyError(f"fmad4 reads {bank}{n + lanes[l]} before a write")
+            return abs(f(v)) if absf else f(v)
+
+        sa, sb, sc = operand(a[1]), operand(a[2]), operand(a[3])
+        out = []
+        for l in range(2):
+            p = f(b(lane(sa, l) * lane(sb, l)))
+            if sa[3]:
+                p = -p
+            c = lane(sc, l)
+            out.append(b(p + (-c if sc[3] else c)))
+        for l in range(2):
+            self.pair_dst(a[0], l, out[l])
+
     def fdp(self, base, a):
         """the dot products: A's four lanes are a pair and the next one, each product
         taking A's lane by its select (0 reads zero) and the internal register's lane by
@@ -751,6 +799,18 @@ SELF_TESTS = [
     ("falu abs addend", "fsub r6, r0, r4; fadd r6, r6, r0 [h4=1]", "r6", 0x41200000),
     ("falu abs srcb", "fsub r0, r0, r4; fadd r6, r4, r0.x [h6=1]", "r7", 0x41e80000),
     ("falu mask keeps lane 1", "fadd r6, r4, r0 [h7_8=1]", "r7", 0x42c60000),
+]] + [(name, ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
+             "limm r3, #0x40800000", "limm r6, #0x42c60000", "limm r7, #0x42c60000",
+             "movi i0, r0.xyzw, r2", "movi i1, r2.xyzw, r0", op, "or o0, " + rd + ", #0"], want)
+     for name, op, rd, want in [
+    # class 0x03's multiply-add over A = r0-r3 = 1, 2, 3, 4, i0 = 1, 2, 3, 4 and
+    # i1 = 3, 4, 1, 2 (the hardware probes' values)
+    ("fmad4 lane 0", "fmad4 r6, r0.p4, i0.p4, i1.p4 [h11=1]", "r6", 0x40800000),
+    ("fmad4 lane 1", "fmad4 r6, r0.p4, i0.p4, i1.p4", "r7", 0x41000000),
+    ("fmad4 A broadcast w", "fmad4 r6, r0.p3, i0.p4, i1.p4", "r6", 0x40e00000),
+    ("fmad4 negated addend", "fmad4 r6, r0.p4, i0.p4, -i1.p4", "r6", 0xc0000000),
+    ("fmad4 negated product", "fmad4 r6, -r0.p4, i0.p4, i1.p4", "r6", 0x40000000),
+    ("fmad4 B and C swapped", "fmad4 r6, r0.p4, i1.p4, i0.p4", "r7", 0x41200000),
 ]]
 
 def self_test():

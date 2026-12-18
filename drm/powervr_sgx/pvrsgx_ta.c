@@ -88,10 +88,55 @@ static_assert(SGX544_TA_SCENE_CTL_OFF + PVRSGX_SGX544_MAX_CORES * SGX544_TA_SCEN
 /* The waits' timeouts and poll intervals. */
 #define SGX544_TA_HANDSHAKE_WAIT_US	10000	/* 10 ms: a short register handshake */
 #define SGX544_TA_HANDSHAKE_POLL_US	50	/* sleep between handshake reads */
-#define SGX544_TA_FINISH_POLL_US	200	/* sleep between a TA finish's reads */
+#define SGX544_TA_FINISH_POLL_US	20	/* sleep between a TA finish's reads */
+#define SGX544_TA_SPIN_DEFAULT_US	200	/* a wait's spin before it sleeps */
 #define SGX544_TA_MASTER_LATE_US	1000	/* the master's TA finish, after the cores' */
 #define SGX544_TA_WAIT_MS_DEFAULT	2000	/* TA finish wait: the SGX544's job timeout */
 #define SGX544_TA_ERR_TIMEOUT		-ETIMEDOUT	/* a wait that never arrived */
+#define SGX544_TA_SPIN_STEP_US		1	/* between reads while a wait spins */
+
+/*
+ * SGX544 (default 200): how long each of the TA pass's waits spins, reading the
+ * register about every microsecond, before it sleeps between reads. A sleep
+ * costs a timer wake-up, tens to hundreds of microseconds on this CPU, and a
+ * scene's pass waits a dozen times, mostly for handshakes that answer within
+ * microseconds (docs/porting/ta-3d-overlap.md, stage 0: 200 took glmark2's
+ * effect2d under Weston from 115 to 159 FPS). 0 sleeps from the first read.
+ */
+static unsigned int pvrsgx_sgx544_ta_spin_us = SGX544_TA_SPIN_DEFAULT_US;
+module_param_named(sgx544_ta_spin_us, pvrsgx_sgx544_ta_spin_us, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_spin_us, "SGX544: each TA pass wait spins this long, in us, before it sleeps between reads (default 200; 0 sleeps from the first read)");
+
+/*
+ * SGX544 (default 20, SGX544_TA_FINISH_POLL_US): the sleep between a TA
+ * finish wait's reads, in us, once its spin is over.
+ */
+static unsigned int pvrsgx_sgx544_ta_finish_poll_us = SGX544_TA_FINISH_POLL_US;
+module_param_named(sgx544_ta_finish_poll_us, pvrsgx_sgx544_ta_finish_poll_us, uint, 0644);
+MODULE_PARM_DESC(sgx544_ta_finish_poll_us, "SGX544: sleep between a TA finish wait's reads, in us, after its spin (default 20)");
+
+static unsigned long ta_finish_poll_us(void)
+{
+	return READ_ONCE(pvrsgx_sgx544_ta_finish_poll_us) ?: SGX544_TA_FINISH_POLL_US;
+}
+
+/*
+ * read_poll_timeout() for the TA pass's waits: sgx544_ta_spin_us of spinning
+ * first, then the sleeping poll over the whole @timeout_us. Process context.
+ */
+#define ta_read_poll(op, val, cond, sleep_us, timeout_us, sleep_before, args...)		\
+({												\
+	unsigned int __spin_us = READ_ONCE(pvrsgx_sgx544_ta_spin_us);				\
+	int __ret = -ETIMEDOUT;									\
+												\
+	if (__spin_us)										\
+		__ret = read_poll_timeout_atomic(op, val, cond, SGX544_TA_SPIN_STEP_US,		\
+						 __spin_us, false, args);			\
+	if (__ret)										\
+		__ret = read_poll_timeout(op, val, cond, sleep_us, timeout_us, sleep_before,	\
+					  args);						\
+	__ret;											\
+})
 
 /* The waits' names, for the log when one never arrives. */
 #define SGX544_TA_WAIT_FREE_LIST	"free list load"
@@ -782,7 +827,7 @@ static u32 ta_wait_mask(struct pvrsgx_device *sdev, u32 reg, u32 mask, unsigned 
 	u32 clr = reg == SGX_CR_EVENT_STATUS2 ? SGX_CR_EVENT_HOST_CLEAR2 : SGX_CR_EVENT_HOST_CLEAR;
 	u32 st;
 
-	read_poll_timeout(sgx_rd, st, (st & mask) == mask, poll_us, timeout_us, false,
+	ta_read_poll(sgx_rd, st, (st & mask) == mask, poll_us, timeout_us, false,
 			  sdev, reg);
 	sgx_wr(sdev, clr, st & mask);
 	return st;
@@ -920,6 +965,13 @@ static void ta_fault_owner_log(struct pvrsgx_device *sdev)
 			addr, SGX544_TA_SCENE_RING_LEN);
 }
 
+/* For a job page fault's report (pvrsgx_timedout_job()): the same owner search. */
+void pvrsgx_ta_fault_owner(struct pvrsgx_device *sdev)
+{
+	if (sdev->family->core == PVRSGX_CORE_SGX544)
+		ta_fault_owner_log(sdev);
+}
+
 /*
  * What the TA and the DPM say about a pass that stopped, on a wait that never
  * arrived: the second event register, the core's clock gates (which units are
@@ -976,7 +1028,7 @@ static int ta_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask, const char *wh
 /* The TA's workload wait: ta_wait_ms, not a handshake's 10 ms. */
 static int ta_wait_finish(struct pvrsgx_device *sdev, u32 reg, u32 mask, const char *what, u32 pd)
 {
-	return ta_wait_timeout(sdev, reg, mask, what, pd, SGX544_TA_FINISH_POLL_US,
+	return ta_wait_timeout(sdev, reg, mask, what, pd, ta_finish_poll_us(),
 			       ta_finish_timeout_us());
 }
 
@@ -1444,7 +1496,42 @@ module_param_named(sgx544_ta_scene_pre, pvrsgx_sgx544_ta_scene_pre, uint, 0644);
 MODULE_PARM_DESC(sgx544_ta_scene_pre, "Bring-up (SGX544): b0 the 3D's DPM side loaded before a render scene's first TA kick (default 0)");
 #define SGX544_TA_SCENE_PRE_3D_LOAD_FLAG	BIT(0)
 
+/*
+ * SGX544 overlap (default 0): 0x0664 at the free-list load of a scene whose TA
+ * starts while another scene's 3D, on the other PB half, is running; 0 keeps
+ * the serial value (sgx544_ta_load_sel's). The DDK writes a mask of which PBs
+ * differ there (docs/UKERNEL.md, "0x664"); with halves the TA's and the 3D's
+ * lists differ, so 5 (b0 and b2) is the candidate to A/B against the default
+ * (docs/porting/ta-3d-overlap.md, unknown U1).
+ */
+static unsigned int pvrsgx_sgx544_ovl_load_sel;
+module_param_named(sgx544_ovl_load_sel, pvrsgx_sgx544_ovl_load_sel, uint, 0644);
+MODULE_PARM_DESC(sgx544_ovl_load_sel, "SGX544 overlap: 0x0664 at a TA free-list load made while another scene's 3D runs (default 0: the serial value)");
+
 /* The free list's load, the state page, the TA's base and the tiling set, the zeros. */
+/*
+ * The scene's start-up writes outside the TA's own set (0x0a04, 0x0aa0, 0x0388,
+ * 0x0a74's field, 0x0c74 b9), which the 3D's kick writes too (0x0a74): with a
+ * 3D running they may belong to it (docs/porting/ta-3d-overlap.md, unknown U2).
+ */
+static void scene_begin_late(struct pvrsgx_device *sdev)
+{
+	ta_wr(sdev, SGX544_CR_0A04, SGX544_CR_ZERO_VAL);
+	ta_wr(sdev, SGX544_CR_0AA0, SGX544_CR_ZERO_VAL);
+	ta_wr(sdev, SGX544_CR_0388, SGX544_CR_ZERO_VAL);
+	ta_wr(sdev, SGX544_CR_0A74, (sgx_rd(sdev, SGX544_CR_0A74) & ~SGX544_CR_0A74_FIELD_MASK) |
+	      SGX544_CR_0A74_FIELD_RAW);
+	ta_wr(sdev, SGX544_CR_0C74, sgx_rd(sdev, SGX544_CR_0C74) & ~SGX544_CR_0C74_B9_FLAG);
+}
+
+/*
+ * SGX544 overlap (default 0): 1 leaves scene_begin_late()'s writes, when a 3D
+ * is running beside the scene's TA, to the scene's 3D stage (unknown U2's A/B).
+ */
+static unsigned int pvrsgx_sgx544_ovl_begin_late;
+module_param_named(sgx544_ovl_begin_late, pvrsgx_sgx544_ovl_begin_late, uint, 0644);
+MODULE_PARM_DESC(sgx544_ovl_begin_late, "SGX544 overlap: a TA beside a running 3D leaves 0x0a04/0x0aa0/0x0388/0x0a74/0x0c74 to its own 3D stage (default 0: written at the scene's start as always)");
+
 static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 {
 	struct pvrsgx_job *job = priv;
@@ -1452,6 +1539,8 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	struct pvrsgx_ta_ctx *ta = job->transfer.ta;
 	u32 pd = pvrsgx_mmu_pd_addr(job->ctx->vm->mmu);
 	struct sgx544_ta_scene_rec *rec;
+	struct pvrsgx_pb_range r;
+	u32 load_sel;
 	int err;
 
 	ta->sent = true;
@@ -1463,21 +1552,32 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 		.state = kobj_va(ta->state), .tail = kobj_va(ta->tail),
 		.tail_bytes = (u32)ta->tail->node.size, .areas = kobj_va(ta->areas),
 	};
+	/*
+	 * The scene's pages: the whole PB, or with sgx544_pb_halves the half the
+	 * scene before it did not take, which that scene's 3D may still be
+	 * reading (docs/porting/ta-3d-overlap.md, "Parameter buffer").
+	 */
+	ta->half = ta->pb->halves ? sgx544_ta_scene_seq % PVRSGX_PB_HALVES : 0;
+	pvrsgx_pb_range(ta->pb, ta->half, &r);
+	ta->first = r.first;
+	ta->last = r.last;
 	/* the list's memory as its registers below say it is (round 39) */
-	pvrsgx_pb_freelist_reset(ta->pb);
+	pvrsgx_pb_freelist_reset_range(ta->pb, &r);
 	/* The free list in the hardware's form (sgx544-a31.md, "Tenth round"). */
 	ta_wr(sdev, SGX544_TA_DPM_FREE_LIST, kobj_va(ta->pb->freelist));
 	ta_wr(sdev, SGX544_TA_DPM_FREE_RANGE, ta->last << SGX544_TA_PAGE_SHIFT | ta->first);
 	ta_wr(sdev, SGX544_TA_DPM_FREE_TAIL, (ta->last - 1) << SGX544_TA_PAGE_SHIFT);
 	ta_wr(sdev, SGX544_TA_DPM_FREE_NEXT, SGX544_TA_DPM_FREE_NEXT_NONE_VAL);
-	ta_wr(sdev, SGX544_TA_DPM_TA_THRESH, ta->pb->ta_pages);
-	ta_wr(sdev, SGX544_TA_DPM_ZLS_THRESH, ta->pb->zls_pages);
-	ta_wr(sdev, SGX544_TA_DPM_PDS_THRESH, ta->pb->zls_pages | SGX544_TA_DPM_THRESH_HIGH_FLAG);
-	ta_wr(sdev, SGX544_TA_DPM_CTL,
-	      ((struct pvrsgx_fw_pb_desc *)kobj_cpu(ta->pb->desc))->pds_threshold);
+	ta_wr(sdev, SGX544_TA_DPM_TA_THRESH, r.ta_pages);
+	ta_wr(sdev, SGX544_TA_DPM_ZLS_THRESH, r.zls_pages);
+	ta_wr(sdev, SGX544_TA_DPM_PDS_THRESH, r.zls_pages | SGX544_TA_DPM_THRESH_HIGH_FLAG);
+	ta_wr(sdev, SGX544_TA_DPM_CTL, r.pds_pages);
 	ta_wr(sdev, SGX544_MASTER_480C, SGX544_MASTER_480C_RAW);
-	ta_wr(sdev, SGX544_TA_DPM_STATE_CTL,
-	      READ_ONCE(pvrsgx_sgx544_ta_load_sel) ?: SGX544_TA_DPM_STATE_LOAD_HW_VAL);
+	load_sel = READ_ONCE(pvrsgx_sgx544_ta_load_sel) ?: SGX544_TA_DPM_STATE_LOAD_HW_VAL;
+	/* sgx544_ovl_load_sel: another value while a 3D on the other half runs (unknown U1) */
+	if (ta->live_3d && READ_ONCE(pvrsgx_sgx544_ovl_load_sel))
+		load_sel = READ_ONCE(pvrsgx_sgx544_ovl_load_sel);
+	ta_wr(sdev, SGX544_TA_DPM_STATE_CTL, load_sel);
 	ta_wr(sdev, SGX544_TA_DPM_FREE_CTL, SGX544_TA_DPM_FREE_LOAD_VAL);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_FREE_LOADED_FLAG,
 		      SGX544_TA_WAIT_FREE_LIST, pd);
@@ -1539,12 +1639,11 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 		ta_wr(sdev, SGX544_TA_TILE_EXTENT_Y, SGX544_TA_TILE_EXTENT_RAW);
 	}
 
-	ta_wr(sdev, SGX544_CR_0A04, SGX544_CR_ZERO_VAL);
-	ta_wr(sdev, SGX544_CR_0AA0, SGX544_CR_ZERO_VAL);
-	ta_wr(sdev, SGX544_CR_0388, SGX544_CR_ZERO_VAL);
-	ta_wr(sdev, SGX544_CR_0A74, (sgx_rd(sdev, SGX544_CR_0A74) & ~SGX544_CR_0A74_FIELD_MASK) |
-	      SGX544_CR_0A74_FIELD_RAW);
-	ta_wr(sdev, SGX544_CR_0C74, sgx_rd(sdev, SGX544_CR_0C74) & ~SGX544_CR_0C74_B9_FLAG);
+	/* sgx544_ovl_begin_late: beside a running 3D, the 3D stage writes these instead (U2) */
+	if (ta->live_3d && READ_ONCE(pvrsgx_sgx544_ovl_begin_late))
+		ta->begin_late = true;
+	else
+		scene_begin_late(sdev);
 	for (int i = 0; i + SGX544_TA_SCENE_REG_PAIR_WORDS <= READ_ONCE(pvrsgx_sgx544_ta_scene_regs_n);
 	     i += SGX544_TA_SCENE_REG_PAIR_WORDS) {
 		u32 reg = pvrsgx_sgx544_ta_scene_regs[i], v = pvrsgx_sgx544_ta_scene_regs[i + 1];
@@ -1667,7 +1766,7 @@ static int scene_dcu_inval(struct pvrsgx_device *sdev, u32 pd)
 		scene_dcu_snap_log(sdev, "before", &before, false);
 	t0 = ktime_get();
 	ta_wr(sdev, SGX544_CR_0810, SGX544_INVAL_RUN_VAL);
-	err = read_poll_timeout(sgx_rd, st,
+	err = ta_read_poll(sgx_rd, st,
 				(st & mask) == mask || (cores && (on_cores = scene_cores_have2(sdev, mask))),
 				SGX544_TA_HANDSHAKE_POLL_US, SGX544_TA_HANDSHAKE_WAIT_US, false,
 				sdev, SGX_CR_EVENT_STATUS2);
@@ -1812,14 +1911,14 @@ static int scene_store_wait(struct pvrsgx_device *sdev, u32 pd)
 	u32 st;
 	int err;
 
-	err = read_poll_timeout(sgx_rd, st, (st & mask) == mask || scene_cores_have(sdev, mask),
+	err = ta_read_poll(sgx_rd, st, (st & mask) == mask || scene_cores_have(sdev, mask),
 				SGX544_TA_HANDSHAKE_POLL_US, SGX544_TA_HANDSHAKE_WAIT_US, false,
 				sdev, SGX_CR_EVENT_STATUS);
 	if (!err && (st & mask) != mask) {
 		u32 first = st;
 
 		/* (the master's bits may follow the cores' by a little, as b13's do) */
-		if (read_poll_timeout(sgx_rd, st, (st & mask) == mask, SGX544_TA_HANDSHAKE_POLL_US,
+		if (ta_read_poll(sgx_rd, st, (st & mask) == mask, SGX544_TA_HANDSHAKE_POLL_US,
 				      SGX544_TA_MASTER_LATE_US, false, sdev, SGX_CR_EVENT_STATUS))
 			dev_info_ratelimited(sdev->base.dev,
 					     "ta: %s done on every core, not the master (0x%04x read 0x%08x, then 0x%08x)\n",
@@ -1846,16 +1945,16 @@ static int scene_kick_wait(struct pvrsgx_device *sdev, u32 pd)
 	u32 st;
 	int err;
 
-	err = read_poll_timeout(sgx_rd, st,
+	err = ta_read_poll(sgx_rd, st,
 				(st & SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG) ||
 				scene_cores_finished(sdev),
-				SGX544_TA_FINISH_POLL_US, ta_finish_timeout_us(), false,
+				ta_finish_poll_us(), ta_finish_timeout_us(), false,
 				sdev, SGX_CR_EVENT_STATUS);
 	sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR, st & SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG);
 	if (!err) {
 		/* (the master's bit mostly follows the cores' by a little) */
 		if (!(st & SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG) &&
-		    read_poll_timeout(sgx_rd, st, st & SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG,
+		    ta_read_poll(sgx_rd, st, st & SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG,
 				      SGX544_TA_HANDSHAKE_POLL_US, SGX544_TA_MASTER_LATE_US, false,
 				      sdev, SGX_CR_EVENT_STATUS))
 			drm_dbg(&sdev->base, "ta: the cores finished, the master did not\n");
@@ -2248,6 +2347,79 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job)
 	/* A render's scene, or a transfer's pass with the bring-up parameters. */
 	err = job->transfer.scene.nkicks ?
 	      pvrsgx_sgx544_ta_run(&job->transfer.scene, &scene_ops, job) : ta_pass(job);
+	ta_wr(sdev, SGX544_TA_MASTER_CORE, cores);
+	return err;
+}
+
+/* The TA stage's plan step for the hand-over: nothing; pvrsgx_ta_setup_3d() runs it. */
+static int scene_handover_later(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
+{
+	struct pvrsgx_job *job = priv;
+
+	job->transfer.ta->handover_pending = true;
+	return 0;
+}
+
+static const struct pvrsgx_sgx544_ta_ops scene_ops_ta = {
+	.begin = scene_begin,
+	.first_clear = scene_first_clear,
+	.load = scene_load,
+	.kick = scene_kick,
+	.store = scene_store,
+	.handover = scene_handover_later,
+};
+
+bool pvrsgx_ta_scene_per_core(const struct pvrsgx_job *job)
+{
+	return job->transfer.ta && job->transfer.scene.nkicks &&
+	       scene_per_core(&job->transfer.scene);
+}
+
+/*
+ * The TA stage. MASTER_CORE as pvrsgx_ta_setup() has it: a per-core scene
+ * never writes it, so one running beside another job's 3D leaves that 3D's
+ * cores alone; a one-core scene writes it and so never overlaps a 3D (run_job
+ * gives it the scheduler's every credit).
+ */
+int pvrsgx_ta_setup_ta(struct pvrsgx_job *job)
+{
+	struct pvrsgx_device *sdev = job->ctx->sdev;
+	u32 cores;
+	int err;
+
+	if (!job->transfer.ta)
+		return 0;
+	if (!job->transfer.scene.nkicks)
+		return pvrsgx_ta_setup(job);
+	cores = sgx_rd(sdev, SGX544_TA_MASTER_CORE);
+	if (!scene_per_core(&job->transfer.scene))
+		ta_wr(sdev, SGX544_TA_MASTER_CORE, SGX544_TA_MASTER_ONE_CORE_VAL);
+	job->transfer.ta->handover_pending = false;
+	job->transfer.ta->begin_late = false;
+	err = pvrsgx_sgx544_ta_run(&job->transfer.scene, &scene_ops_ta, job);
+	ta_wr(sdev, SGX544_TA_MASTER_CORE, cores);
+	return err;
+}
+
+/* The 3D stage: the hand-over, with MASTER_CORE as the TA stage had it. */
+int pvrsgx_ta_setup_3d(struct pvrsgx_job *job)
+{
+	struct pvrsgx_device *sdev = job->ctx->sdev;
+	struct pvrsgx_ta_ctx *ta = job->transfer.ta;
+	u32 cores;
+	int err;
+
+	if (!ta || !ta->handover_pending)
+		return 0;
+	ta->handover_pending = false;
+	cores = sgx_rd(sdev, SGX544_TA_MASTER_CORE);
+	if (!scene_per_core(&job->transfer.scene))
+		ta_wr(sdev, SGX544_TA_MASTER_CORE, SGX544_TA_MASTER_ONE_CORE_VAL);
+	if (ta->begin_late) {
+		ta->begin_late = false;
+		scene_begin_late(sdev);
+	}
+	err = scene_handover(job, &job->transfer.scene);
 	ta_wr(sdev, SGX544_TA_MASTER_CORE, cores);
 	return err;
 }

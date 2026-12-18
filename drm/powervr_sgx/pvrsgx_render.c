@@ -106,14 +106,60 @@ MODULE_PARM_DESC(probe_pb_skip, "Bring-up (SGX530): free-list pages to skip at t
  * than the last one follows a stale link off the list (sgx544-a31.md round
  * 39). Each SGX544 scene sets the memory to match, with nothing in flight.
  */
-void pvrsgx_pb_freelist_reset(struct pvrsgx_pb *pb)
+static void pb_freelist_link(struct pvrsgx_pb *pb, u32 first, u32 last)
 {
 	u32 *fl = kobj_cpu(pb->freelist);
 
-	for (u32 i = pb->first; i <= pb->last; i++)
-		fl[i] = (i == pb->first ? PB_FREELIST_END_VAL : i - 1) << SGX544_TA_PAGE_HIGH_BIT |
-			(i == pb->last ? PB_FREELIST_END_VAL : i + 1);
+	for (u32 i = first; i <= last; i++)
+		fl[i] = (i == first ? PB_FREELIST_END_VAL : i - 1) << SGX544_TA_PAGE_HIGH_BIT |
+			(i == last ? PB_FREELIST_END_VAL : i + 1);
 	wmb();
+}
+
+void pvrsgx_pb_freelist_reset(struct pvrsgx_pb *pb)
+{
+	pb_freelist_link(pb, pb->first, pb->last);
+}
+
+/*
+ * One half's pages only: the 3D may still be returning the other half's pages
+ * through their entries (docs/porting/ta-3d-overlap.md, "Parameter buffer").
+ */
+void pvrsgx_pb_freelist_reset_range(struct pvrsgx_pb *pb, const struct pvrsgx_pb_range *r)
+{
+	pb_freelist_link(pb, r->first, r->last);
+}
+
+/*
+ * The DPM thresholds of a free list of @pages: the ZLS's the pages beyond the
+ * extra ones, the TA's past the end, the PDS's a headroom below the lower.
+ */
+static void pb_thresholds(u32 pages, struct pvrsgx_pb_range *r)
+{
+	u32 pds;
+
+	r->zls_pages = pages - PB_EXTRA_PAGES;
+	r->ta_pages = pages + PVRSGX_PB_TA_EXTRA_PAGES;
+	pds = min(r->zls_pages, r->ta_pages);
+	r->pds_pages = pds > PVRSGX_PB_PDS_HEADROOM_PAGES ? pds - PVRSGX_PB_PDS_HEADROOM_PAGES : 0;
+}
+
+void pvrsgx_pb_range(const struct pvrsgx_pb *pb, u32 half, struct pvrsgx_pb_range *r)
+{
+	u32 n;
+
+	if (!pb->halves) {
+		r->first = pb->first;
+		r->last = pb->last;
+		r->ta_pages = pb->ta_pages;
+		r->zls_pages = pb->zls_pages;
+		r->pds_pages = ((struct pvrsgx_fw_pb_desc *)kobj_cpu(pb->desc))->pds_threshold;
+		return;
+	}
+	n = (pb->last - pb->first + 1) / PVRSGX_PB_HALVES;
+	r->first = pb->first + (half % PVRSGX_PB_HALVES) * n;
+	r->last = r->first + n - 1;
+	pb_thresholds(n, r);
 }
 
 /* The PB's free list and descriptor as new: at creation, and after a reset (pb_rearm). */
@@ -165,6 +211,18 @@ static void pb_init(struct pvrsgx_pb *pb)
  * VM (pvrsgx_pb_map). The first context sets the size; later requests for
  * another size are refused.
  */
+/*
+ * SGX544 (default 0, read at the PB's creation): the PB twice the size asked
+ * for, its pages in two halves that render scenes take in turn, so that the
+ * TA of one scene can run while the 3D of the scene before it still reads its
+ * own half (docs/porting/ta-3d-overlap.md, stage a). Each scene's free-list
+ * load names its half's pages and thresholds; the DPM's registers are the
+ * same ones either way.
+ */
+static unsigned int pvrsgx_sgx544_pb_halves;
+module_param_named(sgx544_pb_halves, pvrsgx_sgx544_pb_halves, uint, 0444);
+MODULE_PARM_DESC(sgx544_pb_halves, "SGX544: the parameter buffer twice the size, in two halves that render scenes alternate between (default 0: one PB, every scene the whole of it)");
+
 static struct pvrsgx_pb *pb_create(struct pvrsgx_device *sdev, u32 req_pages)
 {
 	struct pvrsgx_pb *pb = kzalloc_obj(*pb);
@@ -175,6 +233,17 @@ static struct pvrsgx_pb *pb_create(struct pvrsgx_device *sdev, u32 req_pages)
 		return ERR_PTR(-ENOMEM);
 	kref_init(&pb->ref);
 	pb->sdev = sdev;
+	pb->req_pages = req_pages;
+	/* Two halves, each the size asked for, when the 3D-params heap has room. */
+	if (sdev->family->core == PVRSGX_CORE_SGX544 && READ_ONCE(pvrsgx_sgx544_pb_halves)) {
+		if (pages * PVRSGX_PB_HALVES <= pvrsgx_heaps(sdev)->pb_max_pages + PB_EXTRA_PAGES) {
+			pages *= PVRSGX_PB_HALVES;
+			pb->halves = true;
+		} else {
+			drm_warn(&sdev->base, "sgx544_pb_halves: %#x pages twice is past the heap's %#x; one PB\n",
+				 pages, pvrsgx_heaps(sdev)->pb_max_pages);
+		}
+	}
 
 	/* The PB, and what is addressed from its 1 MiB-aligned base, in the VM. */
 	err = pvrsgx_kobj_new(sdev, &pb->buf, PVRSGX_KRANGE_3DPARAMS, pages << PAGE_SHIFT, 0, NULL);
@@ -242,8 +311,10 @@ struct pvrsgx_pb *pvrsgx_pb_get(struct pvrsgx_device *sdev, u32 req_pages)
 			return pb;
 		}
 		sdev->pb = pb;
-		drm_info(&sdev->base, "parameter buffer: %#x pages\n", pb->pages);
-	} else if (req_pages && req_pages != sdev->pb->pages - PB_EXTRA_PAGES) {
+		drm_info(&sdev->base, "parameter buffer: %#x pages%s\n", pb->pages,
+			 pb->halves ? ", two halves" : "");
+	} else if (req_pages && req_pages != (sdev->pb->req_pages ?:
+					      pvrsgx_pb_default_pages(sdev))) {
 		/* A size the live buffer doesn't have is refused, not ignored. */
 		mutex_unlock(&sdev->pb_lock);
 		return ERR_PTR(-EINVAL);

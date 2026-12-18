@@ -96,6 +96,73 @@ static void pvrsgx_cache_invalidate(struct pvrsgx_device *sdev)
 		sgx_wr(sdev, bank + SGX_CR_PDS_INV_CSC, SGX_CR_PDS_INV_REQ_FLAG);
 	}
 }
+
+/*
+ * The TA's side alone, for a TA stage that starts beside another job's 3D
+ * (sgx544_ovl_ta_inval=0): the SLC's vertex requests and each core's TA-side
+ * PDS cache (PDS_INV0; PDS_INV1 is the 3D's, ukernel/cores/sgx544.py). The
+ * scene's first clear then invalidates the TA's caches as always, and the 3D
+ * stage the whole set (docs/porting/ta-3d-overlap.md, "Caches").
+ */
+static void pvrsgx_cache_invalidate_ta(struct pvrsgx_device *sdev)
+{
+	sgx_wr(sdev, SGX_CR_MASTER_SLC_CTRL_FLUSH_INV, SLC_FLUSH_INV_VERTEX_FLAG);
+	for (u32 c = 0; c < sdev->num_cores; c++)
+		sgx_wr(sdev, pvrsgx_core_bank(sdev, c) + SGX_CR_PDS_INV0, SGX_CR_PDS_INV_REQ_FLAG);
+}
+
+/*
+ * TA/3D overlap on the SGX544 (docs/porting/ta-3d-overlap.md). Read when the
+ * scheduler is made, so a change needs a reload:
+ *  0 (PVRSGX_OVL_OFF): the serial path as before, untouched;
+ *  1 (PVRSGX_OVL_SPLIT): a render's run in two stages, the TA stage (all but
+ *    the hand-over) and the 3D stage (hand-over, 3D set-up, kick), still one
+ *    job at a time;
+ *  2 (PVRSGX_OVL_SAME_VM): the scheduler takes two jobs; a render's TA stage
+ *    may run while the previous render's 3D does, when both are in one VM. Its
+ *    3D stage then waits in the completion path for that 3D to end;
+ *  3 (PVRSGX_OVL_ANY_VM): 2, and across VMs: the 3D is routed to its own
+ *    directory list in every bank and the TA to list 0.
+ * 2 and 3 need sgx544_pb_halves=1 (else they act as 1).
+ */
+#define PVRSGX_OVL_OFF			0u
+#define PVRSGX_OVL_SPLIT		1u
+#define PVRSGX_OVL_SAME_VM		2u
+#define PVRSGX_OVL_ANY_VM		3u
+static unsigned int sgx544_overlap = PVRSGX_OVL_OFF;
+module_param(sgx544_overlap, uint, 0444);
+MODULE_PARM_DESC(sgx544_overlap, "SGX544: TA/3D overlap: 0 off, 1 TA and 3D stages run apart but serially, 2 a render's TA beside the previous render's 3D in the same VM, 3 in any VM (default 0; 2 and 3 need sgx544_pb_halves=1)");
+static unsigned int sgx544_ovl_ta_inval = 1;
+module_param(sgx544_ovl_ta_inval, uint, 0644);
+MODULE_PARM_DESC(sgx544_ovl_ta_inval, "SGX544 overlap: before a TA stage that a 3D runs beside, invalidate every cache as a serial job does (1, default) or the TA's side alone (0)");
+static unsigned int sgx544_ovl_3d_inval = 1;
+module_param(sgx544_ovl_3d_inval, uint, 0644);
+MODULE_PARM_DESC(sgx544_ovl_3d_inval, "SGX544 overlap: invalidate every cache again at a 3D stage the completion path runs (default 1)");
+/*
+ * 0x063c = 3 at a split render's 3D set-up, the 3D's page release
+ * (pvrsgx_transfer_sgx544_setup()), when the PB has halves: 1 as a serial
+ * render has it; 0 leaves it out, the scene's half then returned by the next
+ * load of its free list rather than by the 3D (unknown U1's A/B).
+ */
+static unsigned int sgx544_ovl_dealloc = 1;
+module_param(sgx544_ovl_dealloc, uint, 0644);
+MODULE_PARM_DESC(sgx544_ovl_dealloc, "SGX544 overlap: with sgx544_pb_halves, the 3D returns its pages at its end (0x063c = 3) as a serial render's does (default 1; 0 leaves it out)");
+static unsigned int sgx544_ovl_log;
+module_param(sgx544_ovl_log, uint, 0644);
+MODULE_PARM_DESC(sgx544_ovl_log, "SGX544 overlap: b0 log the overlap counts every 256 TA stages (default 0: off)");
+#define PVRSGX_OVL_LOG_COUNTS_FLAG	BIT(0)
+#define PVRSGX_OVL_LOG_EVERY		256u
+/* The scheduler's credits: one job at a time, or a TA stage beside a 3D. */
+#define PVRSGX_SCHED_CREDITS_SERIAL	1u
+#define PVRSGX_SCHED_CREDITS_OVERLAP	2u
+/* A job that may overlap takes one credit; every other job takes them all. */
+#define PVRSGX_JOB_CREDITS_OVERLAP	1u
+/*
+ * The directory list the render form's 3D translates through (ukernel.py,
+ * k_render3d: DIR_LIST_BASE1 and BIF_BANK0's 3D index 1); with
+ * PVRSGX_OVL_ANY_VM the host routes the 3D there in every bank too.
+ */
+#define PVRSGX_OVL_3D_DIR_LIST		1u
 /*
  * The SLC holds what USSE tasks store until something writes it back: the
  * flush and invalidate above runs only before a kick, so a job's stores sat in
@@ -217,6 +284,98 @@ static bool dir_list0_live;
  * a job retiring meanwhile can't put the idle directory back under it.
  */
 static bool dir_list0_hold;
+
+/*
+ * The idle directory's return to list 0 when the last job finishes, against
+ * what the GPU may still do after the job's done signal (docs/porting/
+ * ta-3d-overlap.md, "Page faults with list 0 idle"): two job page faults in a
+ * full glmark2 run, requestor b8 (the region walk), with list 0 already idle.
+ * sgx544_idle_dir (default 0: as before, the idle directory at once, before the
+ * SLC write-back):
+ *  b0 restore it after the SLC write-back (0x4d2c), not before;
+ *  b1 first wait, up to sgx544_idle_dir_wait_us, for the pixel pipe's clocks
+ *     (CLKGATESTATUS ISP, ISP2, TSP, PBE) off in every bank and no BIF read
+ *     outstanding, logging what was still busy if the wait runs out;
+ *  b2 first write the 3D's walk enable (0x051c) to 0 in every bank;
+ *  b3 leave the finished job's directory in list 0 (the next job writes its own),
+ *     the idle one going back only when the GPU is idle for good (suspend,
+ *     reset) -- the finished job's VM must then outlive it (U).
+ */
+#define PVRSGX_IDLE_DIR_AFTER_SLC_FLAG		BIT(0)
+#define PVRSGX_IDLE_DIR_WAIT_FLAG		BIT(1)
+#define PVRSGX_IDLE_DIR_WALK_OFF_FLAG		BIT(2)
+#define PVRSGX_IDLE_DIR_LAZY_FLAG		BIT(3)
+static unsigned int sgx544_idle_dir;
+module_param(sgx544_idle_dir, uint, 0644);
+MODULE_PARM_DESC(sgx544_idle_dir, "SGX544: the idle directory's return to list 0 after the last job: b0 after the SLC write-back, b1 wait for the pixel pipe and BIF reads first, b2 walk enable 0x051c = 0 first, b3 not at all until suspend or reset (default 0: at once)");
+#define PVRSGX_IDLE_DIR_WAIT_US_DEFAULT		200
+static unsigned int sgx544_idle_dir_wait_us = PVRSGX_IDLE_DIR_WAIT_US_DEFAULT;
+module_param(sgx544_idle_dir_wait_us, uint, 0644);
+MODULE_PARM_DESC(sgx544_idle_dir_wait_us, "SGX544: sgx544_idle_dir b1's longest wait, in us (default 200)");
+/* CLKGATESTATUS's pixel pipe (sgx544-a31.md): ISP b0, ISP2 b1, TSP b2, PBE b8. */
+#define SGX544_CLKGATESTATUS_PIXEL_PIPE_MASK	(BIT(0) | BIT(1) | BIT(2) | BIT(8))
+#define SGX544_IDLE_DIR_POLL_US			2
+#define SGX544_CR_WALK_CTL			0x051c	/* the 3D's walk enable */
+#define SGX544_CR_WALK_CTL_OFF_VAL		0
+/* For a page fault's report: when list 0 last went idle, after which job's VM. */
+static u64 idle_dir_ns;
+static u32 idle_dir_after_pd;
+
+/* Bank 0's and each core's pixel-pipe clocks, and the BIF's outstanding reads. */
+#define SGX544_IDLE_DIR_BANKS		(1 + PVRSGX_SGX544_MAX_CORES)
+static bool sgx544_idle_dir_busy(struct pvrsgx_device *sdev, u32 clk[SGX544_IDLE_DIR_BANKS],
+				 u32 *reads)
+{
+	const struct pvrsgx_core_regs *cr = sdev->cr;
+	bool busy;
+
+	clk[0] = sgx_rd(sdev, cr->clkgatestatus) & SGX544_CLKGATESTATUS_PIXEL_PIPE_MASK;
+	busy = clk[0];
+	for (u32 c = 0; c < sdev->num_cores && c + 1 < SGX544_IDLE_DIR_BANKS; c++) {
+		clk[c + 1] = sgx_rd_core(sdev, c, cr->clkgatestatus) & SGX544_CLKGATESTATUS_PIXEL_PIPE_MASK;
+		busy |= clk[c + 1];
+	}
+	*reads = cr->bif_mem_req_stat ?
+		 sgx_rd(sdev, cr->bif_mem_req_stat) & SGX_CR_BIF_MEM_REQ_STAT_READS_MASK : 0;
+	return busy || *reads;
+}
+
+/* What sgx544_idle_dir asks for before the idle directory goes back. */
+static void sgx544_idle_dir_prepare(struct pvrsgx_device *sdev)
+{
+	unsigned int mode = READ_ONCE(sgx544_idle_dir);
+	u32 clk[SGX544_IDLE_DIR_BANKS] = {}, reads = 0, waited = 0;
+	u32 max = READ_ONCE(sgx544_idle_dir_wait_us);
+	bool busy;
+
+	if (sdev->family->core != PVRSGX_CORE_SGX544)
+		return;
+	if (mode & PVRSGX_IDLE_DIR_WALK_OFF_FLAG)
+		for (u32 c = 0; c < sdev->num_cores; c++)
+			sgx_wr_core(sdev, c, SGX544_CR_WALK_CTL, SGX544_CR_WALK_CTL_OFF_VAL);
+	if (!(mode & PVRSGX_IDLE_DIR_WAIT_FLAG))
+		return;
+	while ((busy = sgx544_idle_dir_busy(sdev, clk, &reads)) && waited < max) {
+		udelay(SGX544_IDLE_DIR_POLL_US);
+		waited += SGX544_IDLE_DIR_POLL_US;
+	}
+	if (busy)
+		dev_info_ratelimited(sdev->base.dev,
+				     "idle directory: still busy after %u us (pixel clocks bank 0 0x%03x, cores 0x%03x 0x%03x; BIF reads %u)\n",
+				     waited, clk[0], clk[1], clk[2], reads);
+	else if (waited)
+		dev_dbg_ratelimited(sdev->base.dev, "idle directory: the pixel pipe went idle after %u us\n",
+				    waited);
+}
+
+static void job_idle_dir(struct pvrsgx_device *sdev)
+{
+	idle_dir_after_pd = sgx_rd(sdev, sgx_cr_bif_dir_list_base(0));
+	sgx544_idle_dir_prepare(sdev);
+	pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
+	idle_dir_ns = ktime_get_ns();
+	WRITE_ONCE(dir_list0_live, false);
+}
 
 /*
  * Bring-up, SGX544 (default 0, off): while a transfer runs, directory list n
@@ -526,12 +685,14 @@ static bool pvrsgx_job_bif_fault(struct pvrsgx_device *sdev)
 	return fault;
 }
 
+static bool job_kick_pending(struct pvrsgx_device *sdev);
+
 /* Signal every job the firmware has finished. Runs in the IRQ thread and the poll work. */
 void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 {
 	struct pvrsgx_job *job, *tmp;
 	unsigned long flags;
-	bool more, reap = false, locked, held, fault = false;
+	bool more, reap = false, locked, held, fault = false, fault_pending = false, idle;
 	LIST_HEAD(finished);
 	bool cookie;
 	u64 consumed;
@@ -583,12 +744,14 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 		WRITE_ONCE(sdev->faulted, true);
 		fault = true;
 	}
-	if (!more && READ_ONCE(dir_list0_live) && !READ_ONCE(dir_list0_hold) &&
-	    READ_ONCE(sdev->powered)) {
-		pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
-		WRITE_ONCE(dir_list0_live, false);
+	/* (a 3D stage waiting below goes on in this VM: the lists stay as they are) */
+	idle = !more && !sdev->ovl.pending && READ_ONCE(dir_list0_live) && !READ_ONCE(dir_list0_hold) &&
+	       READ_ONCE(sdev->powered) && !(READ_ONCE(sgx544_idle_dir) & PVRSGX_IDLE_DIR_LAZY_FLAG);
+	if (idle && !(READ_ONCE(sgx544_idle_dir) & PVRSGX_IDLE_DIR_AFTER_SLC_FLAG)) {
+		job_idle_dir(sdev);
+		idle = false;
 	}
-	if (!more && READ_ONCE(probe_list_3d_live) && READ_ONCE(sdev->powered)) {
+	if (!more && !sdev->ovl.pending && READ_ONCE(probe_list_3d_live) && READ_ONCE(sdev->powered)) {
 		pvrsgx_probe_list3d(sdev, READ_ONCE(probe_list_3d_live), 0, true);
 		WRITE_ONCE(probe_list_3d_live, 0);
 	}
@@ -598,6 +761,30 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 	/* Before the fences signal: what the jobs stored reaches memory first. */
 	if (locked && !list_empty(&finished) && READ_ONCE(slc_flush_done) && READ_ONCE(sdev->powered))
 		pvrsgx_slc_flush(sdev);
+	/* sgx544_idle_dir b0: list 0 idle only once the write-back is under way */
+	if (idle)
+		job_idle_dir(sdev);
+	/*
+	 * The 3D whose end a waiting 3D stage needed has ended (sgx544_overlap >= 2):
+	 * that stage now, before the finished jobs signal, so the scheduler, which
+	 * a signal frees a credit of, can't start another TA stage first
+	 * (docs/porting/ta-3d-overlap.md, "Ordering").
+	 */
+	if (sdev->ovl.pending && !more) {
+		if (!locked || !READ_ONCE(sdev->powered)) {
+			more = true;			/* look again */
+		} else if (held) {
+			/* a fault with nothing on the GPU: the reset fails the waiting job */
+			if (!sdev->faulted) {
+				WRITE_ONCE(sdev->faulted, true);
+				fault = true;
+			}
+		} else if (job_kick_pending(sdev)) {
+			more = true;
+		} else {
+			fault_pending = true;
+		}
+	}
 	if (locked)
 		mutex_unlock(&sdev->reset_lock);
 
@@ -621,7 +808,7 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 	mutex_unlock(&sdev->done_lock);
 
 	/* End the jobs at once rather than at their timeout. */
-	if (fault) {
+	if (fault || fault_pending) {
 		drm_sched_fault(&sdev->sched);
 		return;
 	}
@@ -703,6 +890,224 @@ static void sgx530_use_reset(struct pvrsgx_device *sdev)
 	usleep_range(SGX530_USE_RESET_PULSE_US, 2 * SGX530_USE_RESET_PULSE_US);
 }
 
+/* Whether @job's TA and 3D run as two stages (sgx544_overlap >= 1). */
+static bool job_split(const struct pvrsgx_job *job)
+{
+	const struct pvrsgx_device *sdev = job->ctx->sdev;
+
+	return sdev->ovl.mode >= PVRSGX_OVL_SPLIT && sdev->family->core == PVRSGX_CORE_SGX544 &&
+	       job->type == DRM_POWERVR_SGX_JOB_TYPE_TRANSFER && job->transfer.ta &&
+	       job->transfer.scene.nkicks && job->transfer.render_3d;
+}
+
+/*
+ * Whether @job's TA stage may run beside another job's 3D: a split render
+ * whose scene is per-core (no MASTER_CORE write) on a PB with halves.
+ */
+static bool job_may_overlap(const struct pvrsgx_job *job)
+{
+	return job->ctx->sdev->ovl.mode >= PVRSGX_OVL_SAME_VM && job_split(job) &&
+	       pvrsgx_ta_scene_per_core(job) && job->transfer.ta->pb->halves;
+}
+
+/* Whether a job is on the GPU now. */
+static bool job_gpu_busy(struct pvrsgx_device *sdev)
+{
+	unsigned long flags;
+	bool busy;
+
+	spin_lock_irqsave(&sdev->fence_lock, flags);
+	busy = !list_empty(&sdev->active);
+	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+	return busy;
+}
+
+/*
+ * PVRSGX_OVL_ANY_VM: the 3D on its own directory list (PVRSGX_OVL_3D_DIR_LIST)
+ * in every bank, BIF_BANK0's TA index 0 in every bank, so the TA beside it
+ * translates through list 0 and its job's directory.
+ */
+static void ovl_route_3d(struct pvrsgx_device *sdev, u32 pd)
+{
+	pvrsgx_probe_list3d(sdev, PVRSGX_OVL_3D_DIR_LIST, pd, true);
+	WRITE_ONCE(probe_list_3d_live, PVRSGX_OVL_3D_DIR_LIST);
+	sdev->ovl.pd_3d = pd;
+}
+
+/* A job that reached the GPU: its timing, its place on the active list. */
+static void job_kicked(struct pvrsgx_device *sdev, struct pvrsgx_job *job)
+{
+	unsigned long flags;
+
+	job->start_ns = ktime_get_ns();
+	pvrsgx_gputime_job_start(sdev, job);
+	/* After the send, so every no-op ahead of it counts; one just after only delays it. */
+	job->noops_before = READ_ONCE(sdev->noops_sent);
+	trace_pvrsgx_kick(job->type, job->ccb_seq, job->hw_fence->seqno);
+	spin_lock_irqsave(&sdev->fence_lock, flags);
+	list_add_tail(&job->node, &sdev->active);
+	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+}
+
+/*
+ * A job whose TA or 3D stage failed: nothing of it reached the microkernel. It
+ * goes on the active list for the reset to fail, through the path a page fault
+ * takes, so the next job starts on a clean core. The caller faults the scheduler.
+ */
+static void job_stage_failed(struct pvrsgx_device *sdev, struct pvrsgx_job *job)
+{
+	unsigned long flags;
+
+	mutex_lock(&sdev->kobj_lock);
+	sdev->transfers_submitted--;
+	mutex_unlock(&sdev->kobj_lock);
+	job->ta_failed = true;
+	/* Never sent: the reset's accounting starts here, not at zero. */
+	job->start_ns = ktime_get_ns();
+	spin_lock_irqsave(&sdev->fence_lock, flags);
+	list_add_tail(&job->node, &sdev->active);
+	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+}
+
+/*
+ * A split render's 3D stage: the hand-over, the 3D's set-up, the kick. With no
+ * other 3D on the GPU and no TA running: from run_job when the GPU is idle, or
+ * from the completion path, under done_lock and reset_lock, once the 3D before
+ * it has ended. Nothing in it sleeps longer than the TA's waits.
+ */
+static int job_stage_3d(struct pvrsgx_device *sdev, struct pvrsgx_job *job, bool deferred)
+{
+	u32 pd = pvrsgx_mmu_pd_addr(job->ctx->vm->mmu);
+	u32 data[6] = {};
+	int err;
+
+	/* A deferred stage: the caches as a job's start has them (sgx544_ovl_3d_inval) */
+	if (deferred && READ_ONCE(sgx544_ovl_3d_inval))
+		pvrsgx_cache_invalidate(sdev);
+	if (!READ_ONCE(sgx544_ovl_dealloc) && job->transfer.ta->pb->halves)
+		job->transfer.dpm_committed = true;
+	err = pvrsgx_ta_setup_3d(job);
+	if (err) {
+		drm_err_ratelimited(&sdev->base, "TA hand-over failed (%d); resetting\n", err);
+		return err;
+	}
+	pvrsgx_transfer_sgx544_setup(job);
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
+	probe_xfer_regs_write(sdev, pd);
+#endif
+	/* List 0 on the job's VM again: a retiring job may have put idle back. */
+	pvrsgx_bif_dir_list0(sdev, pd);
+	WRITE_ONCE(dir_list0_live, true);
+	if (sdev->ovl.mode >= PVRSGX_OVL_ANY_VM)
+		ovl_route_3d(sdev, pd);
+	pvrsgx_transfer_job_build(job, data);
+	err = pvrsgx_ccb_send(sdev, PVRSGX_KCMD_RENDER_3D, data, &job->ccb_seq);
+	if (err)
+		drm_err_ratelimited(&sdev->base, "3D not sent to the microkernel (%d); resetting\n", err);
+	return err;
+}
+
+/*
+ * The completion path's half (pvrsgx_job_process_done()): the waiting job's 3D
+ * stage, the 3D before it ended. Under done_lock and reset_lock. False when the
+ * stage failed, the job then on the active list for the reset to fail.
+ */
+static bool job_kick_pending(struct pvrsgx_device *sdev)
+{
+	struct pvrsgx_job *job = sdev->ovl.pending;
+	int idx, err = -ENODEV;
+
+	sdev->ovl.pending = NULL;
+	if (drm_dev_enter(&sdev->base, &idx)) {
+		err = job_stage_3d(sdev, job, true);
+		drm_dev_exit(idx);
+	}
+	if (err) {
+		job_stage_failed(sdev, job);
+		return false;
+	}
+	job_kicked(sdev, job);
+	return true;
+}
+
+/*
+ * run_job for a split render (sgx544_overlap >= 1): the TA stage, then, under
+ * done_lock, the 3D stage at once if the GPU is idle, else the job waits in
+ * ovl.pending for the completion path. Its fence goes back to the scheduler
+ * either way. @live: a 3D was on the GPU as the stage began.
+ */
+static struct dma_fence *run_job_split(struct pvrsgx_job *job, struct dma_fence *fence,
+				       int idx, bool live)
+{
+	struct pvrsgx_device *sdev = job->ctx->sdev;
+	bool failed = false;
+	int err;
+
+	job->transfer.ta->live_3d = live;
+	if (live) {
+		sdev->ovl.overlapped++;
+		/* the TA beside another VM's 3D: list 0 for the TA in every bank */
+		if (sdev->ovl.mode >= PVRSGX_OVL_ANY_VM && sdev->ovl.pd_3d)
+			ovl_route_3d(sdev, sdev->ovl.pd_3d);
+	}
+	pvrsgx_gputime_ta_start(job);
+	err = pvrsgx_ta_setup_ta(job);
+	pvrsgx_gputime_ta_end(job);
+	if (err)
+		drm_err_ratelimited(&sdev->base, "TA pass failed (%d); resetting\n", err);
+
+	mutex_lock(&sdev->done_lock);
+	dma_fence_put(sdev->last_fence);
+	sdev->last_fence = dma_fence_get(fence);
+	sdev->ovl.last_vm = job->ctx->vm;
+	if (err) {
+		job_stage_failed(sdev, job);
+		failed = true;
+	} else if (job_gpu_busy(sdev)) {
+		/* never signalled before its kick: the accounting of a reset starts here */
+		job->start_ns = ktime_get_ns();
+		sdev->ovl.pending = job;
+		sdev->ovl.deferred++;
+	} else if (job_stage_3d(sdev, job, false)) {
+		job_stage_failed(sdev, job);
+		failed = true;
+	} else {
+		job_kicked(sdev, job);
+	}
+	mutex_unlock(&sdev->done_lock);
+	WRITE_ONCE(dir_list0_hold, false);
+	if ((READ_ONCE(sgx544_ovl_log) & PVRSGX_OVL_LOG_COUNTS_FLAG) &&
+	    !(sdev->ovl.overlapped % PVRSGX_OVL_LOG_EVERY) && live)
+		drm_info(&sdev->base, "overlap: %llu TA stages beside a 3D, %llu 3D stages deferred, %llu jobs held\n",
+			 sdev->ovl.overlapped, sdev->ovl.deferred, sdev->ovl.held);
+	if (failed)
+		drm_sched_fault(&sdev->sched);
+	else
+		mod_delayed_work(sdev->wq, &sdev->poll_work, 0);
+	drm_dev_exit(idx);
+	return fence;
+}
+
+/*
+ * PVRSGX_OVL_SAME_VM: a job that may overlap waits for the job before it when
+ * that one is still running in another VM. Called in the run_job work, just
+ * before run_job, so @last_fence and @ovl.last_vm are run_job's own.
+ */
+static struct dma_fence *pvrsgx_prepare_job(struct drm_sched_job *sched_job,
+					    struct drm_sched_entity *entity)
+{
+	struct pvrsgx_job *job = to_pvrsgx_job(sched_job);
+	struct pvrsgx_device *sdev = job->ctx->sdev;
+
+	if (sdev->ovl.mode != PVRSGX_OVL_SAME_VM || sched_job->credits != PVRSGX_JOB_CREDITS_OVERLAP)
+		return NULL;
+	if (!sdev->last_fence || dma_fence_is_signaled(sdev->last_fence) ||
+	    sdev->ovl.last_vm == job->ctx->vm)
+		return NULL;
+	sdev->ovl.held++;
+	return dma_fence_get(sdev->last_fence);
+}
+
 static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 {
 	struct pvrsgx_job *job = to_pvrsgx_job(sched_job);
@@ -711,7 +1116,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	struct dma_fence *fence;
 	unsigned long flags;
 	u32 sent = 0;
-	bool cookie;
+	bool cookie, split, live;
 	int err, idx;
 
 	if (sched_job->s_fence->finished.error)
@@ -744,8 +1149,17 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	pvrsgx_probe_init_late(sdev);
 	pvrsgx_prime_flush(job, false);
 	WRITE_ONCE(job->ctx->vm->ran_gen, sdev->fw_gen + 1);
-	/* Invalidate the caches before any job, so no stale state from a previous job is read. */
-	pvrsgx_cache_invalidate(sdev);
+	/*
+	 * Invalidate the caches before any job, so no stale state from a previous
+	 * job is read; beside a running 3D, with sgx544_ovl_ta_inval=0, the TA's
+	 * side alone.
+	 */
+	split = job_split(job);
+	live = split && job_gpu_busy(sdev);
+	if (live && !READ_ONCE(sgx544_ovl_ta_inval))
+		pvrsgx_cache_invalidate_ta(sdev);
+	else
+		pvrsgx_cache_invalidate(sdev);
 	/*
 	 * Directory list 0 on the job's VM before any register write or kick, and with
 	 * the directory cache invalidated as pvrsgx_bif_dir_list0() does: the job's own
@@ -788,6 +1202,8 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 					    l3 & PROBE_LIST_3D_BANK0_FLAG);
 			WRITE_ONCE(probe_list_3d_live, l3 & PROBE_LIST_3D_LIST_MASK);
 		}
+		if (split)
+			return run_job_split(job, fence, idx, live);
 		if (sdev->family->core == PVRSGX_CORE_SGX544) {
 			/*
 			 * The TA's pass first, then the kernel's own 3D set-up;
@@ -927,6 +1343,10 @@ static enum drm_gpu_sched_stat pvrsgx_timedout_job(struct drm_sched_job *sched_j
 			sgx_rd(sdev, SGX_CR_BIF_FAULT) & sdev->cr->bif_fault_addr,
 			sgx_rd(sdev, SGX_CR_BIF_INT_STAT));
 		pvrsgx_bif_fault_log(sdev, pvrsgx_mmu_pd_addr(bad->ctx->vm->mmu));
+		if (idle_dir_ns)
+			drm_err(&sdev->base, "BIF: list 0 last went idle %llu us ago, after a job in directory 0x%08x\n",
+				div_u64(ktime_get_ns() - idle_dir_ns, NSEC_PER_USEC), idle_dir_after_pd);
+		pvrsgx_ta_fault_owner(sdev);
 	} else	/* the done word: did the firmware ever finish it? */
 		drm_err(&sdev->base,
 			"job timed out (ccb %llu, consumed %llu, done word 0x%x for 0x%x, events 0x%08x/0x%08x); resetting\n",
@@ -958,6 +1378,17 @@ fail:
 				    fault ? -EFAULT : -ETIME);
 		dma_fence_signal_locked(job->hw_fence);
 	}
+	/* A job between its TA and its 3D stage (sgx544_overlap >= 2): never kicked. */
+	job = sdev->ovl.pending;
+	sdev->ovl.pending = NULL;
+	if (job) {
+		job_account(job, ktime_get_ns());
+		if (job->ctx != bad->ctx)
+			WRITE_ONCE(job->ctx->state, DRM_POWERVR_SGX_CONTEXT_STATE_INNOCENT);
+		dma_fence_set_error(job->hw_fence, lost ? -ENODEV : job != bad ? -ECANCELED : -ETIME);
+		dma_fence_signal_locked(job->hw_fence);
+	}
+	sdev->ovl.pd_3d = 0;
 	spin_unlock_irqrestore(&sdev->fence_lock, flags);
 	mutex_unlock(&sdev->done_lock);
 	dma_fence_end_signalling(cookie);
@@ -1103,6 +1534,7 @@ static void pvrsgx_free_job(struct drm_sched_job *sched_job)
 }
 
 static const struct drm_sched_backend_ops pvrsgx_sched_ops = {
+	.prepare_job = pvrsgx_prepare_job,
 	.run_job = pvrsgx_run_job,
 	.timedout_job = pvrsgx_timedout_job,
 	.free_job = pvrsgx_free_job,
@@ -1128,16 +1560,24 @@ static void lockdep_prime(struct pvrsgx_device *sdev)
 
 int pvrsgx_job_init(struct pvrsgx_device *sdev)
 {
-	const struct drm_sched_init_args args = {
+	struct drm_sched_init_args args = {
 		.ops = &pvrsgx_sched_ops,
 		.num_rqs = DRM_SCHED_PRIORITY_COUNT,
-		.credit_limit = 1,
+		.credit_limit = PVRSGX_SCHED_CREDITS_SERIAL,
 		.timeout = msecs_to_jiffies(pvrsgx_job_timeout_ms(sdev)),
 		.name = "powervr_sgx",
 		.dev = sdev->base.dev,
 	};
 
 	int err;
+
+	/* TA/3D overlap: the SGX544's host-driven TA only (docs/porting/ta-3d-overlap.md) */
+	sdev->ovl.mode = sdev->family->core == PVRSGX_CORE_SGX544 ?
+			 min(READ_ONCE(sgx544_overlap), PVRSGX_OVL_ANY_VM) : PVRSGX_OVL_OFF;
+	if (sdev->ovl.mode >= PVRSGX_OVL_SAME_VM)
+		args.credit_limit = PVRSGX_SCHED_CREDITS_OVERLAP;
+	if (sdev->ovl.mode)
+		drm_info(&sdev->base, "TA/3D overlap mode %u\n", sdev->ovl.mode);
 
 	spin_lock_init(&sdev->fence_lock);
 	mutex_init(&sdev->reset_lock);
@@ -1195,6 +1635,13 @@ void pvrsgx_job_unplug(struct pvrsgx_device *sdev)
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	list_for_each_entry_safe(job, tmp, &sdev->active, node) {
 		list_del_init(&job->node);
+		job_account(job, ktime_get_ns());
+		dma_fence_set_error(job->hw_fence, -ENODEV);
+		dma_fence_signal_locked(job->hw_fence);
+	}
+	job = sdev->ovl.pending;
+	sdev->ovl.pending = NULL;
+	if (job) {
 		job_account(job, ktime_get_ns());
 		dma_fence_set_error(job->hw_fence, -ENODEV);
 		dma_fence_signal_locked(job->hw_fence);
@@ -1638,6 +2085,14 @@ static int job_create(struct drm_file *file, const struct drm_powervr_sgx_job *i
 	err = pvrsgx_prime_ranges(file, &in->cache_ranges, job);
 	if (err)
 		return err;
+	/*
+	 * sgx544_overlap >= 2: a render that may overlap takes one of the
+	 * scheduler's two credits, so its TA stage can start while the 3D of the
+	 * one before runs; every other job takes both and runs alone.
+	 */
+	if (sdev->ovl.mode >= PVRSGX_OVL_SAME_VM)
+		job->base.credits = job_may_overlap(job) ? PVRSGX_JOB_CREDITS_OVERLAP :
+				    PVRSGX_SCHED_CREDITS_OVERLAP;
 	return pvrsgx_validate_job(sdev, job);
 }
 

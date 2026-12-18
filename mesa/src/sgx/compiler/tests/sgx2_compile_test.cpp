@@ -500,11 +500,10 @@ TEST_F(sgx2_compile_test, swizzled_source_copy_is_reused)
       "fma r2, r0, pa2, pa4\n"
       "fma r4, r0, pa4, pa2\n"
       "fmul r0, r2, r4\n"
-      "or r2, r0, #0 [skipinv]\n"
-      "or r3, r1, #0 [skipinv]\n"
-      "limm r0, #0 [skipinv]\n"
-      "limm r1, #1065353216 [skipinv]\n"
-      "pck pa0, r2.zyxw, r0\n"
+      /* the colour's x, y are read where they are; only its constants take a pair */
+      "limm r2, #0 [skipinv]\n"
+      "limm r3, #1065353216 [skipinv]\n"
+      "pck pa0, r0.zyxw, r2\n"
       "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
 }
@@ -527,12 +526,10 @@ TEST_F(sgx2_compile_test, swizzled_ffma_of_three_lanes_masks_its_last_pair)
       "movi i1, pa8.xyzx, pa10\n"
       "fmad4 r0, pa4.p4, i0.p4, i1.p4 [h11=1]\n"
       "fmad4 r2.x, pa4.p2, i0.p11, i1.p11 [h11=1]\n"
-      "or r4, r0, #0 [skipinv]\n"
-      "or r5, r1, #0 [skipinv]\n"
-      "or r0, r2, #0 [skipinv]\n"
-      "limm r1, #1065353216 [skipinv]\n"
-      "pck pa0, r4.zyxw, r0\n"
-      "or o0, pa0, #0 [skipinv end_guess]\n"
+      /* an opaque colour: alpha packs from any lane and the move on sets its byte */
+      "pck pa0, r0.zyxx, r2\n"
+      "limm r0, #4278190080 [skipinv]\n"
+      "or o0, pa0, r0 [skipinv end_guess]\n"
    ));
 }
 
@@ -1307,6 +1304,7 @@ TEST_F(sgx2_compile_test, uniform_immediates_past_the_values)
    extra_opts.uniform_immediates = true;
    extra_opts.uniform_values = bits;
    extra_opts.uniform_dwords = 1;
+   extra_opts.cheap_colour = true;
    nir_variable *u = var(nir_var_uniform, glsl_vec4_type(), "u", -1);
    nir_def *v = nir_load_var(&b, u);
    colour(nir_vec4(&b, nir_channel(&b, v, 3), nir_channel(&b, v, 0), nir_channel(&b, v, 1),
@@ -2058,8 +2056,40 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_of_a_unit_without_words_re
    EXPECT_NE(std::string(out.log).find("texture words"), std::string::npos) << out.log;
 }
 
-/* arithmetic on a dependent read's texel: its bytes are unpacked one at a time (the U8 source
- * move), after a copy of the register to a pair of its own */
+/* smp h12-15 4: a value the hardware returns packed U8 for, as 0 (hardware 2026-12-18) */
+#define DEP_TEST_SMP_RETURN_U8_ALT 0x4u
+
+/* arithmetic on a dependent read's texel: the read returns it as four F32 registers (smp h12-15
+ * 0xc, hardware 2026-12-18), each holding a stored byte's value 0-255, so a channel is one multiply
+ * by 1/255 (two channels of a pair in one word) and nothing is unpacked */
+TEST_F(sgx2_compile_test, texture_dependent_read_arithmetic_returns_f32)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   colour(nir_fmul_imm(&b, tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)), 0.5));
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+
+   EXPECT_NE(t.find("smp.2d"), std::string::npos) << t;
+   EXPECT_NE(t.find("[h12_15=12]"), std::string::npos) << t;
+   EXPECT_EQ(t.find("shr r"), std::string::npos) << t;
+   EXPECT_EQ(t.find(", #1258291200 "), std::string::npos) << t;
+   EXPECT_NE(t.find(", #998277249 "), std::string::npos) << t;
+   /* the texel's four registers are pa: the window covers them */
+   EXPECT_GE(out.n_pa, 4u) << t;
+}
+
+/* with the U8 return asked for (h12-15 4, which returns packed U8 like 0 on the hardware) its bytes
+ * are unpacked one at a time from the one register */
 TEST_F(sgx2_compile_test, texture_dependent_read_arithmetic_unpacks_u8)
 {
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
@@ -2067,6 +2097,7 @@ TEST_F(sgx2_compile_test, texture_dependent_read_arithmetic_unpacks_u8)
       glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
 
    extra_opts.tex_bgra = 1;
+   extra_opts.dep_smp_mask = DEP_TEST_SMP_RETURN_U8_ALT;
    colour(nir_fmul_imm(&b, tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)), 0.5));
    static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
       {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
@@ -2179,11 +2210,9 @@ TEST_F(sgx2_compile_test, texture_srgb_decode)
       "fmin r2, r8, r4.x\n"
       "fmin r6, r10, r4.x\n"
       "pck r4.x, r0.yyyy, r0 [h7_8=3 h9_11=5 h16=1]\n"
-      "or r0, r2, #0 [skipinv]\n"
-      "or r1, r3, #0 [skipinv]\n"
-      "or r2, r6, #0 [skipinv]\n"
-      "or r3, r4, #0 [skipinv]\n"
-      "pck pa0, r0.zyxw, r2\n"
+      "or r0, r6, #0 [skipinv]\n"
+      "or r1, r4, #0 [skipinv]\n"
+      "pck pa0, r2.zyxw, r0\n"
       "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
 }
@@ -2621,15 +2650,15 @@ TEST_F(sgx2_dep_wrap_test, many_reads_of_one_unit_share_a_quad_and_take_pairs_ag
    std::string t = text();
 
    EXPECT_EQ(count_of(t, "smp.2d"), taps) << t;
-   EXPECT_EQ(count_of(t, ", sa0\n"), taps) << t; /* the one quad */
+   EXPECT_EQ(count_of(t, ", sa0 [h12_15=12]\n"), taps) << t; /* the one quad, each read F32 */
    EXPECT_EQ(out.n_dep_sa, 4u);
    EXPECT_EQ(out.dep_read_unit[0], 0u);
-   /* the varying's pair and the window's four */
+   /* the varying's pair and the window's eight registers: two F32 texels of four */
    EXPECT_EQ(out.n_pa, 10u) << t;
    EXPECT_EQ(t.find("pa10"), std::string::npos) << t;
-   EXPECT_EQ(count_of(t, "smp.2d pa2, pa2"), 3u) << t;
+   EXPECT_EQ(count_of(t, "smp.2d pa2, pa2"), 5u) << t;
    /* each texel's bytes come out before the next read writes a coordinate */
-   EXPECT_EQ(t.find("smp.2d pa2, pa2, sa0\nwdf\nor pa"), std::string::npos) << t;
+   EXPECT_EQ(t.find("smp.2d pa2, pa2, sa0 [h12_15=12]\nwdf\nor pa"), std::string::npos) << t;
 }
 
 /* one unit more than the state quads the secondary writes */
@@ -3989,4 +4018,108 @@ TEST_F(sgx2_invariance_test, shared_position_words_are_the_same)
    program(false);
    EXPECT_EQ(computing_words(), with_unrelated);
    expect_movi_gaps();
+}
+
+/* sm_jelly's jellyfish.frag (highp), the draw form the tablet runs: the caustics read is computed
+ * from vWorld and uCurrentTime (a dependent read), colorMap from vTextureCoord (dependent too,
+ * since the PDS's samples and smp do not mix), both clamped in the program. Each texel returns
+ * as four F32 registers. The bounds hold the program at its size on 2026-12-18: 67 words and 10
+ * temporaries, where the U8 unpack (nodepf32) took 118 and 14 */
+#define JELLY_FS_WORDS_MAX 67u
+#define JELLY_FS_TEMPS_MAX 10u
+#define JELLY_TIME 1.733f
+/* the units' state words as sm_jelly's draws have them (the textures' sizes and addresses aside) */
+#define JELLY_T0 0x07fe0090u
+#define JELLY_T1 0x4c03f03fu
+#define JELLY_T2_CAUSTICS 0x00100000u
+#define JELLY_T2_MAP 0x00200000u
+#define JELLY_T3 0x00002000u
+
+TEST_F(sgx2_dep_wrap_test, jellyfish_fragment_size)
+{
+   static uint32_t two[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {JELLY_T0, JELLY_T1, JELLY_T2_CAUSTICS, JELLY_T3},
+      {JELLY_T0, JELLY_T1, JELLY_T2_MAP, JELLY_T3},
+   };
+   const glsl_type *s2d = glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT);
+   nir_variable *tc = varying("vTextureCoord", 2, VARYING_SLOT_VAR0);
+   nir_variable *world = varying("vWorld", 4, VARYING_SLOT_VAR1);
+   nir_variable *diffuse = varying("vDiffuse", 3, VARYING_SLOT_VAR2);
+   nir_variable *ambient = varying("vAmbient", 3, VARYING_SLOT_VAR3);
+   nir_variable *fresnel = varying("vFresnel", 3, VARYING_SLOT_VAR4);
+   nir_variable *time = var(nir_var_uniform, glsl_float_type(), "uCurrentTime", -1);
+   nir_variable *s0 = var(nir_var_uniform, s2d, "uSampler", -1);
+   nir_variable *s1 = var(nir_var_uniform, s2d, "uSampler1", -1);
+   static const float time_value = JELLY_TIME;
+   uint32_t bits;
+
+   memcpy(&bits, &time_value, sizeof(bits));
+   s1->data.binding = 1;
+   extra_opts.tex_bgra = 3;
+   extra_opts.dep_state_sa = true;
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = &bits;
+   extra_opts.uniform_dwords = 1;
+   extra_opts.dep_tex_mask = 3;
+   extra_opts.dep_tex_words = two;
+   nir_def *w = nir_load_var(&b, world), *t = nir_load_var(&b, time);
+   nir_def *cx = nir_fadd(&b, nir_fdiv(&b, nir_channel(&b, w, 0), nir_imm_float(&b, 24.0f)),
+                          nir_fdiv(&b, t, nir_imm_float(&b, 20.0f)));
+   nir_def *cy = nir_fadd(&b, nir_fdiv(&b, nir_fsub(&b, nir_channel(&b, w, 2), nir_channel(&b, w, 1)),
+                                       nir_imm_float(&b, 48.0f)),
+                          nir_fdiv(&b, t, nir_imm_float(&b, 40.0f)));
+   nir_def *caustics = tex_of(b, s1, nir_vec2(&b, cx, cy));
+   nir_def *map = tex_of(b, s0, nir_load_var(&b, tc));
+   nir_def *fr = nir_channel(&b, nir_load_var(&b, fresnel), 0);
+   nir_def *alpha = nir_fadd_imm(&b, nir_fadd(&b, nir_channel(&b, map, 3),
+                                              nir_fpow(&b, fr, nir_imm_float(&b, 2.0f))), -0.3f);
+   nir_def *light = nir_fadd(&b, nir_fadd(&b, nir_load_var(&b, ambient), nir_load_var(&b, diffuse)),
+                             nir_trim_vector(&b, caustics, 3));
+   nir_def *rgb = nir_fmul(&b, light, nir_trim_vector(&b, map, 3));
+   colour(nir_vec4(&b, nir_channel(&b, rgb, 0), nir_channel(&b, rgb, 1), nir_channel(&b, rgb, 2),
+                   alpha));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+
+   EXPECT_EQ(count_of(s, "smp.2d"), 2u) << s;
+   EXPECT_EQ(count_of(s, "[h12_15=12]"), 2u) << s;
+   EXPECT_EQ(s.find("shr r"), std::string::npos) << s;
+   EXPECT_LE(out.n_code, JELLY_FS_WORDS_MAX) << s;
+   EXPECT_LE(out.n_temps, JELLY_FS_TEMPS_MAX) << s;
+}
+
+/* sm_jelly's gradient.frag (mediump), the background every pixel runs:
+ *   gl_FragColor = vec4(mix(color1, color2, uv.x * uv.y), 1.0);
+ * the colour's red and green are read where the mix leaves them and the alpha byte is set by the
+ * move to o0. On 2026-12-18 it was 16 words with the colour copied into a vector first (and
+ * the constant alpha a lane of the pack), 13 after */
+#define GRADIENT_FS_WORDS_MAX 13u
+#define GRADIENT_FS_TEMPS_MAX 10u
+
+TEST_F(sgx2_compile_test, gradient_fragment_size)
+{
+   static const float values[8] = {0.360784314f, 0.584313725f, 1.0f, 0.0f,
+                                   0.074509804f, 0.156862745f, 0.619607843f, 0.0f};
+   uint32_t bits[8];
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *c1 = var(nir_var_uniform, glsl_vec_type(3), "color1", -1);
+   nir_variable *c2 = var(nir_var_uniform, glsl_vec_type(3), "color2", -1);
+
+   memcpy(bits, values, sizeof(bits));
+   c2->data.driver_location = 4;
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = bits;
+   extra_opts.uniform_dwords = 8;
+   extra_opts.cheap_colour = true;
+   nir_def *u = nir_load_var(&b, uv);
+   nir_def *f = nir_fmul(&b, nir_channel(&b, u, 0), nir_channel(&b, u, 1));
+   nir_def *m = nir_flrp(&b, nir_load_var(&b, c1), nir_load_var(&b, c2), f);
+   colour(nir_vec4(&b, nir_channel(&b, m, 0), nir_channel(&b, m, 1), nir_channel(&b, m, 2),
+                   nir_imm_float(&b, 1.0f)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+
+   EXPECT_NE(s.find("or o0, pa0, r"), std::string::npos) << s;
+   EXPECT_LE(out.n_code, GRADIENT_FS_WORDS_MAX) << s;
+   EXPECT_LE(out.n_temps, GRADIENT_FS_TEMPS_MAX) << s;
 }

@@ -61,6 +61,12 @@ import sys
 M32 = 0xffffffff
 SPECIAL_REG_VALUE = 0  # the g registers (instance and slot numbers) of the one instance run
 DRCS = 2  # data return channels, each with its own wdf
+# smp's h12-15 return formats (hardware 2026-12-18, usse2-isa.md "0x1c on hardware: the return
+# format"); 0 and 4 return one register of packed U8
+SMP_RETURN_F16 = 0x8
+SMP_RETURN_F32 = 0xc
+SMP_HASH_SEED = 0x811c9dc5
+SMP_HASH_MUL = 0x01000193
 # USSE_SIM_B3_AS_SA=1: read bank 3 of a pair slot as sa (the pairsa model, which the tablet rejected)
 B3_AS_SA = os.environ.get("USSE_SIM_B3_AS_SA") == "1"
 DWORD_BYTES = 4
@@ -124,6 +130,19 @@ def b(x):
     if (r >> 23) & 0xff == 0:
         r &= 0x80000000
     return r
+
+
+def h16(x):
+    """x as F16 bits"""
+    return struct.unpack("<H", struct.pack("<e", x))[0]
+
+
+def smp_hash(words):
+    """the model's texel for a read whose coordinate pair and state quad hold words (six)"""
+    h = SMP_HASH_SEED
+    for w in words:
+        h = ((h ^ w) * SMP_HASH_MUL) & M32
+    return h
 
 
 def s32(v):
@@ -277,7 +296,7 @@ class Sim:
             else:
                 self.pck(parts[1], parts[2], a, fl)
         elif base == "smp":
-            self.smp(a)
+            self.smp(a, fl)
         elif base == "movi":
             self.movi(a)
         elif base == "fmad4":
@@ -615,18 +634,30 @@ class Sim:
             r = f(b(x * y)) + z
             self.pair_dst(dst, l, b(r), mask=True)
 
-    def smp(self, a):
+    def smp(self, a, fl=None):
         """a texture read, for comparing two programs only: the texel is a fixed hash of
-        the coordinate pair's and the state words' bits (no texture is modelled)"""
+        the coordinate pair's and the state words' bits (no texture is modelled). h12-15 is the
+        return format (hardware 2026-12-18): 0 or 4 the hash as one register of packed bytes,
+        12 four F32 registers holding its bytes' values 0-255 (byte k in register k), 8 two
+        registers of F16 pairs of the same (bytes 0, 1 in the first)"""
         m = re.match(r"([a-z]+)(\d+)$", a[1].strip())
         s = re.match(r"([a-z]+)(\d+)$", a[2].strip())
         if not m or not s:
             raise NotImplementedError("smp " + ", ".join(a))
-        h = 0x811c9dc5
+        h = SMP_HASH_SEED
         for bank, n, k in ((m.group(1), int(m.group(2)), 2), (s.group(1), int(s.group(2)), 4)):
             for j in range(k):
-                h = ((h ^ self.r.get((bank, n + j), 0)) * 0x01000193) & M32
-        self.wr(a[0], h)
+                h = ((h ^ self.r.get((bank, n + j), 0)) * SMP_HASH_MUL) & M32
+        ret = int((fl or {}).get("h12_15", "0"), 0)
+        byte = [(h >> (8 * k)) & 0xff for k in range(4)]
+        if ret == SMP_RETURN_F32:
+            for k in range(4):
+                self.wr(a[0], b(float(byte[k])), k)
+        elif ret == SMP_RETURN_F16:
+            for k in range(2):
+                self.wr(a[0], h16(float(byte[2 * k])) | h16(float(byte[2 * k + 1])) << 16, k)
+        else:
+            self.wr(a[0], h)
 
     def movi(self, a):
         """class 0x08's move into an internal register (usse2-isa.md "The dot products on
@@ -834,6 +865,13 @@ def disasm(code, disasm_tool):
 
 SELF_TESTS = [
     # (name, program, the value o0 must hold, or None: the run must fail)
+    # a read's return formats: one packed register, four F32 bytes, two F16 pairs
+    ("smp packed", ["smp.2d pa0, pa0, sa0", "wdf", "or o0, pa0, #0"], smp_hash([0, 0, 0x1000, 0, 0, 0])),
+    ("smp f32 byte 2", ["smp.2d pa0, pa0, sa0 [h12_15=12]", "wdf", "or o0, pa2, #0"],
+     b(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 16 & 0xff))),
+    ("smp f16 bytes 2, 3", ["smp.2d pa0, pa0, sa0 [h12_15=8]", "wdf", "or o0, pa1, #0"],
+     h16(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 16 & 0xff)) |
+     h16(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 24)) << 16),
     ("store, load, wait", ["limm r1, #0x1234", "st.l.d sa0, #2, r1", "ld.l.d r2, sa0, #2",
                            "wdf", "or o0, r2, #0"], 0x1234),
     ("no wait", ["limm r1, #5", "st.l.d sa0, #0, r1", "ld.l.d r2, sa0, #0",

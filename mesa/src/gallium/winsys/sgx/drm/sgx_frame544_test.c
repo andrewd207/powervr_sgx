@@ -1342,6 +1342,19 @@ test_load(void)
    check("load program: the move, low", w[move], T_OR_O0_PA0_LO);
    check("load program: the move, high", w[move + 1], T_OR_O0_PA0_HI);
    check("load program: no size", sgx544_load_program(0, T_SIZE_PX, w), 0);
+   {
+      /* SGX544_LOAD_FORM=fmul-nonop: two limms and the fmul, then the sample: the same size,
+       * the move two limms and the nop sooner */
+      const unsigned short_move = 2 * (1 + SGX544_LOAD_SCALE_TEMPS + 3);
+
+      setenv("SGX544_LOAD_FORM", SGX544_LOAD_FORM_FMUL_NONOP, 1);
+      check("load program, fmul-nonop", sgx544_load_program(T_SIZE_PX, T_SIZE_PX, w),
+            SGX544_LOAD_PROGRAM_WORDS);
+      check("load program, fmul-nonop: the move, low", w[short_move], T_OR_O0_PA0_LO);
+      check("load program, fmul-nonop: the move, high", w[short_move + 1], T_OR_O0_PA0_HI);
+      unsetenv("SGX544_LOAD_FORM");
+      sgx544_load_program(T_SIZE_PX, T_SIZE_PX, w);
+   }
    check("3D stage, load", sgx544_frame_3d(&f), 0);
    check("load: DOUTU word 0", f.primary[0], sgx544_doutu_w0(&t_code, T_USE_PIXEL, SGX544_LOAD_TEMPS));
    check("load: the secondary's words", f.n_secondary, SGX544_PIXEL_SECONDARY_WORDS(SGX544_TEX_WORDS_PER_SAMPLE));

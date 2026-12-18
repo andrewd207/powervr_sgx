@@ -520,6 +520,38 @@ struct sgxws_stats {
    uint64_t zombie_bytes, cached_bytes;
 };
 
+/* SGX_DEBUG=hosttime: where a frame's host time goes, phase by phase (sgxws_host_time_add),
+ * summed and printed as one "sgx hosttime:" line every SGXWS_HOST_TIME_REPORT_FRAMES frames */
+enum sgxws_host_phase {
+   /* the driver's: draw_vbo, of it the winsys's recording (sgxws_draw), clears, the flush
+    * (sgx_flush_frame), the waits for renders (sgx_finish, fences), maps for reading */
+   SGXWS_HOST_PHASE_DRAW,
+   SGXWS_HOST_PHASE_DRAW_RECORD,
+   SGXWS_HOST_PHASE_CLEAR,
+   SGXWS_HOST_PHASE_FLUSH,
+   SGXWS_HOST_PHASE_FINISH_WAIT,
+   SGXWS_HOST_PHASE_MAP,
+   /* the winsys's flush: the SGX544 frame build (all of it, then its parts) */
+   SGXWS_HOST_PHASE_BUILD,
+   SGXWS_HOST_PHASE_BUILD_CODE,   /* the background, end-of-tile and store programs */
+   SGXWS_HOST_PHASE_BUILD_ROOM,   /* the frame rings' room and places */
+   SGXWS_HOST_PHASE_BUILD_TA,     /* sgx544_frame_ta: the control stream */
+   SGXWS_HOST_PHASE_BUILD_3D,     /* sgx544_frame_3d but its region array */
+   SGXWS_HOST_PHASE_BUILD_REGION, /* the region array, its marks and kept tiles */
+   SGXWS_HOST_PHASE_BUILD_STREAMS, /* sgx544_frame_clear_objects: the tile streams */
+   SGXWS_HOST_PHASE_PUT_REGION,   /* the region arrays to the GPU's memory */
+   SGXWS_HOST_PHASE_PUT_STREAMS,  /* the tile streams to it */
+   SGXWS_HOST_PHASE_PUT_OTHER,    /* the rest of the frame's words to it */
+   /* the rest of the flush */
+   SGXWS_HOST_PHASE_TARGET_WAIT,
+   SGXWS_HOST_PHASE_CODE_SYNC,
+   SGXWS_HOST_PHASE_KICK,         /* the submit, its ioctl included */
+   SGXWS_HOST_PHASE_SLOT_WAIT,    /* the next ring slot's last render */
+   SGXWS_HOST_PHASE_RING_RESET,
+   SGXWS_HOST_PHASES
+};
+#define SGXWS_HOST_TIME_REPORT_FRAMES 50u
+
 /* debugging aids the driver passes on (its SGX_DEBUG options) */
 struct sgxws_dev_options {
    bool verbose;      /* print every frame submitted */
@@ -540,6 +572,7 @@ struct sgxws_dev_options {
                              kernel's default) */
    bool fprint;           /* SGX_DEBUG=fprint: log one sgx: fprint line per job */
    bool nosubmit;         /* SGX_DEBUG=nosubmit: build every frame, never kick it */
+   bool host_time;        /* SGX_DEBUG=hosttime: time the frame's host phases */
 };
 
 /* fd: the GPU's kernel driver; opts may be NULL */
@@ -842,6 +875,9 @@ sgxws_seq_after(uint32_t a, uint32_t b)
 unsigned sgxws_frame_objects(const struct sgxws_ctx *c);
 /* the winsys's counters; reset: start them again */
 void sgxws_get_stats(struct sgxws_ctx *c, struct sgxws_stats *s, bool reset);
+/* SGX_DEBUG=hosttime: ns more in phase p (nothing when off); whether it is on */
+void sgxws_host_time_add(struct sgxws_ctx *c, enum sgxws_host_phase p, uint64_t ns);
+bool sgxws_host_time_on(const struct sgxws_ctx *c);
 
 #ifdef __cplusplus
 }

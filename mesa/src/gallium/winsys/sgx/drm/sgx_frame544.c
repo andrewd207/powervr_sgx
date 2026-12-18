@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "util/log.h"
 #include "util/simple_mtx.h"
@@ -1398,6 +1399,17 @@ sgx544_object(const uint32_t pds_words[SGX544_OBJ_PDS_WORDS], unsigned temps, ui
 
 /* -------------------------------------------------------------- a frame */
 
+/* SGX_DEBUG=hosttime: CLOCK_MONOTONIC in ns (sgx544_frame.time_region) */
+static uint64_t
+frame_now_ns(void)
+{
+   const uint64_t ns_per_s = 1000000000ull;
+   struct timespec ts;
+
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * ns_per_s + ts.tv_nsec;
+}
+
 int
 sgx544_frame_ta(struct sgx544_frame *f)
 {
@@ -1546,6 +1558,8 @@ sgx544_frame_3d(struct sgx544_frame *f)
    };
    if (!sgx544_pixel_event_form(&pe, f->pe_form, f->pixel_event))
       return -EINVAL;
+   uint64_t t0 = f->time_region ? frame_now_ns() : 0;
+
    sgx544_region_array(t, f->va.streams, sgx544_req_base(f->va.bg_block), f->rgn);
    /* with a TA stage the TA writes the first and last marks (the blit's
     * arr=1 under a draw) */
@@ -1554,6 +1568,8 @@ sgx544_frame_3d(struct sgx544_frame *f)
          f->rgn[SGX544_RGN_ENTRY_WORDS * i] &=
             ~(SGX544_RGN_W0_FIRST_FLAG | SGX544_RGN_W0_B28_FLAG | SGX544_RGN_W0_B31_FLAG);
    f->walked_tiles = sgx544_region_keep(t, f->keep, f->keep_row_tiles, f->rgn);
+   if (f->time_region)
+      f->ns_region += frame_now_ns() - t0;
    /* every core's array starts as these words (the blit's rcs=) */
    f->region_cores = sgx544_region_cores(t, f->n_kicks);
    f->job = (struct sgxws_sgx544_job){

@@ -85,6 +85,7 @@ struct sgxws_dev {
    int dry_run;
    bool fprint;   /* SGX_DEBUG=fprint: log a fingerprint per job */
    bool nosubmit; /* SGX_DEBUG=nosubmit: build frames, never kick them */
+   bool host_time; /* SGX_DEBUG=hosttime: time the frame's host phases (ctx->ns_host) */
    unsigned ta_split; /* sgxws_dev_options */
    /* buffers allocated; of those, the backend's cache gave; and cached ones
     * of the size passed over, still in use (SGX_STATS) */
@@ -287,6 +288,9 @@ struct sgxws_ctx {
    uint64_t ns_fence_wait; /* fences waited for (sgxws_wait_seq) */
    uint64_t ns_flush, ns_cmd, ns_sync_wait; /* all of sgxws_flush; the command;
                                                a synchronous flush's wait */
+   /* SGX_DEBUG=hosttime: each phase's ns, over host_frames flushes since the last report */
+   uint64_t ns_host[SGXWS_HOST_PHASES];
+   unsigned host_frames;
    uint64_t ns_latency;
    unsigned n_latency; /* kick to done, renders a wait saw end */
    uint64_t ns_latency_scanout;
@@ -432,6 +436,24 @@ int sgxws_544_build(struct sgxws_ctx *c);
 void sgxws_vdm_end(struct sgxws_ctx *c);
 
 uint64_t sgxws_now_ns(void);
+/* SGX_DEBUG=hosttime: the time now when it is on, else 0; the time since t0 added to phase p */
+static inline uint64_t
+sgxws_host_t0(const struct sgxws_ctx *c)
+{
+   return c->dev->host_time ? sgxws_now_ns() : 0;
+}
+
+static inline uint64_t
+sgxws_host_lap(struct sgxws_ctx *c, enum sgxws_host_phase p, uint64_t t0)
+{
+   uint64_t now;
+
+   if (!c->dev->host_time)
+      return 0;
+   now = sgxws_now_ns();
+   c->ns_host[p] += now - t0;
+   return now;
+}
 uint32_t sgxws_f32(float x);
 
 #ifdef __cplusplus

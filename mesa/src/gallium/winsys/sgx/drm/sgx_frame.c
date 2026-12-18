@@ -1086,6 +1086,7 @@ sgxws_dev_create(int fd, const struct sgxws_dev_options *opts)
    d->dry_run = opts->dry_run;
    d->fprint = opts->fprint;
    d->nosubmit = opts->nosubmit;
+   d->host_time = opts->host_time;
 
    drmDevicePtr dev = NULL;
    if (!drmGetDevice2(fd, 0, &dev)) {
@@ -2342,8 +2343,20 @@ ubo_copy(struct sgxws_ctx *c, const struct sgxws_draw *d, unsigned i,
    return p.va;
 }
 
+static int sgxws_draw_(struct sgxws_ctx *c, const struct sgxws_draw *d);
+
 int
 sgxws_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
+{
+   uint64_t ht = sgxws_host_t0(c);
+   int e = sgxws_draw_(c, d);
+
+   sgxws_host_lap(c, SGXWS_HOST_PHASE_DRAW_RECORD, ht);
+   return e;
+}
+
+static int
+sgxws_draw_(struct sgxws_ctx *c, const struct sgxws_draw *d)
 {
    const struct sgxws_state *st = d->state;
    const struct sgxws_prog *vs = d->vs, *fs = d->fs;
@@ -2902,6 +2915,64 @@ code_sync(struct sgxws_ctx *c)
  * Different targets (the back buffer, then the swap's copy to fb0) are in
  * flight together; the microkernel runs them in order.
  */
+static const char *const host_phase_names[SGXWS_HOST_PHASES] = {
+   [SGXWS_HOST_PHASE_DRAW] = "draw",
+   [SGXWS_HOST_PHASE_DRAW_RECORD] = "draw_record",
+   [SGXWS_HOST_PHASE_CLEAR] = "clear",
+   [SGXWS_HOST_PHASE_FLUSH] = "flush",
+   [SGXWS_HOST_PHASE_FINISH_WAIT] = "finish_wait",
+   [SGXWS_HOST_PHASE_MAP] = "map",
+   [SGXWS_HOST_PHASE_BUILD] = "build",
+   [SGXWS_HOST_PHASE_BUILD_CODE] = "b_code",
+   [SGXWS_HOST_PHASE_BUILD_ROOM] = "b_room",
+   [SGXWS_HOST_PHASE_BUILD_TA] = "b_ta",
+   [SGXWS_HOST_PHASE_BUILD_3D] = "b_3d",
+   [SGXWS_HOST_PHASE_BUILD_REGION] = "b_region",
+   [SGXWS_HOST_PHASE_BUILD_STREAMS] = "b_streams",
+   [SGXWS_HOST_PHASE_PUT_REGION] = "put_region",
+   [SGXWS_HOST_PHASE_PUT_STREAMS] = "put_streams",
+   [SGXWS_HOST_PHASE_PUT_OTHER] = "put_other",
+   [SGXWS_HOST_PHASE_TARGET_WAIT] = "target_wait",
+   [SGXWS_HOST_PHASE_CODE_SYNC] = "code_sync",
+   [SGXWS_HOST_PHASE_KICK] = "kick",
+   [SGXWS_HOST_PHASE_SLOT_WAIT] = "slot_wait",
+   [SGXWS_HOST_PHASE_RING_RESET] = "ring_reset",
+};
+
+void
+sgxws_host_time_add(struct sgxws_ctx *c, enum sgxws_host_phase p, uint64_t ns)
+{
+   if (c->dev->host_time)
+      c->ns_host[p] += ns;
+}
+
+bool
+sgxws_host_time_on(const struct sgxws_ctx *c)
+{
+   return c->dev->host_time;
+}
+
+/* a phase's " name=ms" in the report at most */
+#define HOST_PHASE_CHARS 24u
+
+/* SGX_DEBUG=hosttime: every SGXWS_HOST_TIME_REPORT_FRAMES flushes, each phase's ms a frame */
+static void
+host_time_report(struct sgxws_ctx *c)
+{
+   const double ms_per_ns = 1e-6;
+   char line[SGXWS_HOST_PHASES * HOST_PHASE_CHARS];
+   unsigned n = 0;
+
+   if (!c->dev->host_time || ++c->host_frames < SGXWS_HOST_TIME_REPORT_FRAMES)
+      return;
+   for (unsigned p = 0; p < SGXWS_HOST_PHASES && n < sizeof(line); p++)
+      n += snprintf(line + n, sizeof(line) - n, " %s=%.3f", host_phase_names[p],
+                    c->ns_host[p] * ms_per_ns / c->host_frames);
+   fprintf(stderr, "sgx hosttime: frames=%u ms/frame%s\n", c->host_frames, line);
+   memset(c->ns_host, 0, sizeof(c->ns_host));
+   c->host_frames = 0;
+}
+
 static int sgxws_flush_(struct sgxws_ctx *c, unsigned timeout_ms);
 
 /* under services, the target's last render is done before its next scene's
@@ -2966,14 +3037,20 @@ sgxws_flush_(struct sgxws_ctx *c, unsigned timeout_ms)
    if (!s)
       return 0;
 
+   uint64_t ht = sgxws_host_t0(c);
+
    if (c->dev->core->host_tiled)
       built = sgxws_ht_build(c, &c->ht_job);
    else if (c->dev->core->usse == SGX_USSE2)
       built = sgxws_544_build(c);
    else
       sgxws_vdm_end(c);
+   ht = sgxws_host_lap(c, SGXWS_HOST_PHASE_BUILD, ht);
    target_wait(c);
-   if ((e = code_sync(c)))
+   ht = sgxws_host_lap(c, SGXWS_HOST_PHASE_TARGET_WAIT, ht);
+   e = code_sync(c);
+   ht = sgxws_host_lap(c, SGXWS_HOST_PHASE_CODE_SYNC, ht);
+   if (e)
       mesa_loge("sgx: shader upload refused: %d", e);
    else if (built)
       e = built == -ENOTSUP ? 0 : built; /* nothing this core renders yet */
@@ -2981,6 +3058,7 @@ sgxws_flush_(struct sgxws_ctx *c, unsigned timeout_ms)
       e = 0; /* built (and fingerprinted) only: never kicked */
    else
       e = kif->kick(c, seq);
+   ht = sgxws_host_lap(c, SGXWS_HOST_PHASE_KICK, ht);
    c->kicks = seq;
    if (c->dev->nosubmit)
       c->done_seq = seq;
@@ -3025,6 +3103,8 @@ sgxws_flush_(struct sgxws_ctx *c, unsigned timeout_ms)
       if (!c->dev->nosubmit && slot_wait(c, c->slot, 2000) && !e)
          e = -ETIMEDOUT;
       dt = sgxws_now_ns() - t0;
+      if (c->dev->host_time)
+         c->ns_host[SGXWS_HOST_PHASE_SLOT_WAIT] += dt;
       c->ns_slot_wait += dt;
       if (c->dev->verbose && dt > 2000000)
          mesa_logi(
@@ -3032,6 +3112,7 @@ sgxws_flush_(struct sgxws_ctx *c, unsigned timeout_ms)
             "%u)",
             c->slot, dt / 1e6, waited, c->kicks, done);
    }
+   ht = sgxws_host_t0(c);
    ring_use_slot(&c->pds_pix, c->slot);
    ring_use_slot(&c->pds_vtx, c->slot);
    ring_use_slot(&c->gen, c->slot);
@@ -3045,6 +3126,8 @@ sgxws_flush_(struct sgxws_ctx *c, unsigned timeout_ms)
           (c->vdm.slot && (g = ring_slot_reset(c, &c->vdm))))
          e = e ? e : g;
    }
+   sgxws_host_lap(c, SGXWS_HOST_PHASE_RING_RESET, ht);
+   host_time_report(c);
    return e;
 }
 

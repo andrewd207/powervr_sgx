@@ -480,6 +480,9 @@ struct sgx544_frame {
    const uint32_t *keep;
    unsigned keep_row_tiles;
    unsigned walked_tiles;
+   /* SGX_DEBUG=hosttime: time_region set, sgx544_frame_3d() adds its region array's ns */
+   bool time_region;
+   uint64_t ns_region;
 
    /* what the stages write, for the caller to put at va */
    uint32_t bg[SGX544_BG_WORDS];

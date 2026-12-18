@@ -1831,6 +1831,7 @@ sgxws_544_build(struct sgxws_ctx *c)
    struct sgx544_tiling tl;
    unsigned n;
    int e;
+   uint64_t ht = sgxws_host_t0(c);
 
    if (sgxws_target_twiddled(&c->target) || c->target.samples > 1) {
       if (!s->told_target)
@@ -1919,6 +1920,7 @@ sgxws_544_build(struct sgxws_ctx *c)
    if (!f->va.use_pixel || !f->va.use_eot)
       return s544_build_failed(c, "the frame's background or end-of-tile task didn't load",
                                -ENOMEM);
+   ht = sgxws_host_lap(c, SGXWS_HOST_PHASE_BUILD_CODE, ht);
 
    /* the frame's own PDS programs, placed with its first draw (a frame of
     * none places them now), and room for the rest, which each draw made */
@@ -1959,6 +1961,7 @@ sgxws_544_build(struct sgxws_ctx *c)
    /* the TA stage's draws, as each was placed when recorded */
    f->draws = s->ta_draws;
    f->n_draws = s->n_draws;
+   ht = sgxws_host_lap(c, SGXWS_HOST_PHASE_BUILD_ROOM, ht);
    for (unsigned i = 0; i < s->n_draws; i++) {
       const struct s544_draw *r = &s->draws[i];
       struct sgx544_ta_draw *d = &f->draws[i];
@@ -1979,8 +1982,22 @@ sgxws_544_build(struct sgxws_ctx *c)
          d->streams[k] = r->streams[k];
    }
 
-   if ((e = sgx544_frame_ta(f)) || (e = sgx544_frame_3d(f)) ||
-       (e = sgx544_frame_clear_objects(f)))
+   e = sgx544_frame_ta(f);
+   ht = sgxws_host_lap(c, SGXWS_HOST_PHASE_BUILD_TA, ht);
+   if (!e) {
+      /* the region array's time is sgx544_frame_3d's own count (f->ns_region) */
+      f->ns_region = 0;
+      f->time_region = c->dev->host_time;
+      e = sgx544_frame_3d(f);
+      ht = sgxws_host_lap(c, SGXWS_HOST_PHASE_BUILD_3D, ht);
+      c->ns_host[SGXWS_HOST_PHASE_BUILD_3D] -= f->ns_region;
+      c->ns_host[SGXWS_HOST_PHASE_BUILD_REGION] += f->ns_region;
+   }
+   if (!e) {
+      e = sgx544_frame_clear_objects(f);
+      ht = sgxws_host_lap(c, SGXWS_HOST_PHASE_BUILD_STREAMS, ht);
+   }
+   if (e)
       return s544_build_failed(c, "the frame's words didn't build", e);
    if (getenv(SGX544_LOAD_LOG_ENV))
       mesa_logi("sgx: SGX544: render %ux%u walks %u of %u tiles (%s)", f->width, f->height,
@@ -1992,7 +2009,9 @@ sgxws_544_build(struct sgxws_ctx *c)
    for (unsigned k = 0; k < f->region_cores; k++)
       put(rgn_cpu + k * f->job.region_core_stride / 4, f->rgn,
           f->tiling.entries * SGX544_RGN_ENTRY_WORDS);
+   ht = sgxws_host_lap(c, SGXWS_HOST_PHASE_PUT_REGION, ht);
    put(streams_cpu, f->streams, f->n_streams * SGX544_STREAM_STRIDE_WORDS);
+   ht = sgxws_host_lap(c, SGXWS_HOST_PHASE_PUT_STREAMS, ht);
    put(object_cpu, f->object, SGX544_OBJ_WORDS);
    put(s->fixed.secondary_cpu, f->secondary, f->n_secondary);
    put(s->fixed.primary_cpu, f->primary, SGX544_PRIMARY_WORDS);
@@ -2010,6 +2029,7 @@ sgxws_544_build(struct sgxws_ctx *c)
       put(r->pds_state_cpu, d->state_pds, SGX544_TA_DOUTU_PDS_WORDS);
       put(r->pds_vertex_cpu, d->vertex_pds, d->n_vertex_pds);
    }
+   sgxws_host_lap(c, SGXWS_HOST_PHASE_PUT_OTHER, ht);
    c->sgx544_job = f->job;
    if (c->dev->fprint) {
       if (s->clear_recorded || s->n_draws == 0)

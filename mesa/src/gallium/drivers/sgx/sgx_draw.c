@@ -3619,6 +3619,34 @@ sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       ctx->stats.verts += draws[n].count;
 }
 
+/* SGX_DEBUG=hosttime: the draw's and the clear's time, into the winsys's host phases */
+static void
+sgx_draw_vbo_host_timed(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                        unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
+                        const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
+{
+   struct sgx_context *ctx = sgx_context(pctx);
+   uint64_t t = os_time_get_nano();
+
+   sgx_draw_vbo(pctx, info, drawid_offset, indirect, draws, num_draws);
+   if (ctx->hw)
+      sgxws_host_time_add(ctx->hw, SGXWS_HOST_PHASE_DRAW, os_time_get_nano() - t);
+}
+
+static void
+sgx_clear_host_timed(struct pipe_context *pctx, unsigned buffers, uint32_t color_clear_mask,
+                     uint8_t stencil_clear_mask, const struct pipe_scissor_state *scissor_state,
+                     const union pipe_color_union *color, double depth, unsigned stencil)
+{
+   struct sgx_context *ctx = sgx_context(pctx);
+   uint64_t t = os_time_get_nano();
+
+   sgx_clear(pctx, buffers, color_clear_mask, stencil_clear_mask, scissor_state, color, depth,
+             stencil);
+   if (ctx->hw)
+      sgxws_host_time_add(ctx->hw, SGXWS_HOST_PHASE_CLEAR, os_time_get_nano() - t);
+}
+
 void
 sgx_draw_init(struct sgx_context *ctx)
 {
@@ -3630,4 +3658,8 @@ sgx_draw_init(struct sgx_context *ctx)
    }
    ctx->base.draw_vbo = sgx_draw_vbo;
    ctx->base.clear = sgx_clear;
+   if (sgx_drv_debug & SGX_DEBUG_HOST_TIME) {
+      ctx->base.draw_vbo = sgx_draw_vbo_host_timed;
+      ctx->base.clear = sgx_clear_host_timed;
+   }
 }

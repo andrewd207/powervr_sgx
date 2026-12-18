@@ -579,6 +579,37 @@ TEST_F(sgx2_compile_test, pair_sa_reads_literals_from_bank_3)
    EXPECT_EQ(lits, 4u);
 }
 
+/* iregs: a vec4 chain stays in the internal registers, one four-lane word an op; the last op
+ * writes its pairs */
+TEST_F(sgx2_compile_test, iregs_chain_is_four_lane_words)
+{
+   extra_opts.pair_sa = true;
+   extra_opts.iregs = true;
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_def *v = nir_load_var(&b, x);
+   nir_def *t = nir_fmul(&b, v, nir_imm_vec4(&b, 0.5f, 0.5f, 0.5f, 0.5f));
+   t = nir_ffma(&b, nir_swizzle(&b, t, (unsigned[]){2, 3, 0, 1}, 4),
+                nir_imm_vec4(&b, 0.25f, 0.25f, 0.25f, 0.25f), t);
+   t = nir_fadd(&b, nir_swizzle(&b, t, (unsigned[]){1, 2, 3, 0}, 4), v);
+   colour(nir_fmul(&b, t, t));
+   ASSERT_TRUE(compile()) << out.log;
+   /* the multiply-add reads t.zwxy by B's code 17; t.yzwx (no code) goes in the add's srcb,
+    * whose selects take any lanes, and v to the addend through 1.0 * v; t * t has both
+    * sources internal, so it is four lanes and then 1.0 times them into its pairs */
+   EXPECT_EQ(text(), program(
+      "fmul r120, b3_10, pa0 [h9_11=7 h14=0]\n"
+      "fmul r122, b3_10, pa0 [h9_11=7 h14=0]\n"
+      "fmad4 r124, b3_12.p0, i1.p17, i0.p4 [h9_10=3 h11=1]\n"
+      "fmul r120, b3_14, pa0 [h9_11=7 h14=0]\n"
+      "fadd r122, r120, r124.x [l15_17=1 l19_21=5 h9_11=7 h18=0 h21=0]\n"
+      "fmul r120, r122, r122 [h9_11=7]\n"
+      "fmul r0, b3_14, r120 [h14=0]\n"
+      "fmul r2, b3_14, r120 [l15_17=2 l19_21=1 h14=0]\n"
+      "pck pa0, r0.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
+   ));
+}
+
 /* class 0x01 reads a swizzle that crosses pairs through srcb's lane selects: no copy */
 TEST_F(sgx2_compile_test, swizzled_source_is_read_through_lane_selects)
 {

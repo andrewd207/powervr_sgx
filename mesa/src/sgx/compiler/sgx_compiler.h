@@ -265,6 +265,10 @@ struct sgx_compile_options {
     * reference compiler's words, not yet on the hardware (on for a test, or by
     * SGX_COMPILER_DEBUG=pairsa) */
    bool pair_sa;
+   /* USSE2: vec4 arithmetic as the reference compiler does it, one four-lane word an operation
+    * into the internal registers i0-i2, a chain kept there (not yet on the hardware: on for a
+    * test, or by SGX_COMPILER_DEBUG=iregs) */
+   bool iregs;
    /* debug A/B knobs for a spilling fragment program (0: off). spill_min_pa: its pa padded
     * to at least this many with a dummy iteration of its last set (a second DOUTI);
     * spill_max_temps: it spills until its temporaries, the spill pair included, are at

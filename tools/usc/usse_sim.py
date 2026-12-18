@@ -636,7 +636,7 @@ class Sim:
             c = lane(sc, l)
             out.append(b(p + (-c if sc[3] else c)))
         for l in range(2):
-            self.pair_dst(a[0], l, out[l])
+            self.pair_dst(a[0], l, out[l], mask=True)
 
     def fdp(self, base, a):
         """the dot products: A's four lanes are a pair and the next one, each product
@@ -811,6 +811,8 @@ SELF_TESTS = [
     ("fmad4 negated addend", "fmad4 r6, r0.p4, i0.p4, -i1.p4", "r6", 0xc0000000),
     ("fmad4 negated product", "fmad4 r6, -r0.p4, i0.p4, i1.p4", "r6", 0x40000000),
     ("fmad4 B and C swapped", "fmad4 r6, r0.p4, i1.p4, i0.p4", "r7", 0x41200000),
+    ("fmad4 mask keeps lane 1", "fmad4 r6.x, r0.p4, i0.p4, i1.p4", "r7", 0x42c60000),
+    ("fmad4 mask writes lane 1", "fmad4 r6.y, r0.p4, i0.p4, i1.p4", "r7", 0x41000000),
 ]]
 
 def self_test():

@@ -261,6 +261,10 @@ struct sgx_compile_options {
     * window field's 96, the stock's limit). A fragment program spills only past it. The
     * driver sets it from SGX_FS_WINDOW_MAX (e.g. 28, the window before b30-31 were known) */
    unsigned pixel_window_regs;
+   /* USSE2: sa read straight from bank 3 of the pair classes, with the literals kept in sa: the
+    * reference compiler's words, not yet on the hardware (on for a test, or by
+    * SGX_COMPILER_DEBUG=pairsa) */
+   bool pair_sa;
    /* debug A/B knobs for a spilling fragment program (0: off). spill_min_pa: its pa padded
     * to at least this many with a dummy iteration of its last set (a second DOUTI);
     * spill_max_temps: it spills until its temporaries, the spill pair included, are at

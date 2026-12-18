@@ -558,6 +558,27 @@ TEST_F(sgx2_compile_test, swizzled_ffma_is_a_staged_multiply_add)
    ));
 }
 
+/* pairsa: a literal is an sa slot the driver fills, read straight from bank 3 by fma's srcb and
+ * addend (srca has no bank 3); two different literals of a pair take two slots in a row */
+TEST_F(sgx2_compile_test, pair_sa_reads_literals_from_bank_3)
+{
+   extra_opts.pair_sa = true;
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   colour(nir_ffma(&b, nir_load_var(&b, x), nir_imm_vec4(&b, 0.4f, 0.4f, 0.4f, 0.4f),
+                   nir_imm_vec4(&b, 0.05f, 0.05f, 0.25f, 0.5f)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "fma r0, pa0, b3_10.x, b3_12.x\n"
+      "fma r2, pa2, b3_10.x, b3_14\n"
+      "pck pa0, r0.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
+   ));
+   unsigned lits = 0;
+   for (unsigned i = 0; i < out.n_consts; i++)
+      lits += out.consts[i].fmt == 0x11;
+   EXPECT_EQ(lits, 4u);
+}
+
 /* class 0x01 reads a swizzle that crosses pairs through srcb's lane selects: no copy */
 TEST_F(sgx2_compile_test, swizzled_source_is_read_through_lane_selects)
 {

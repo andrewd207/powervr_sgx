@@ -8505,6 +8505,8 @@ static const struct debug_named_value sgx_debug_options[] = {
     "USSE2: no class 0x03 multiply-add; a swizzled ffma copies its sources for fma"},
    {"nofmad4reuse", SGX_DBG_NO_FMAD4_REUSE,
     "USSE2: a multiply-add stages its sources again though the internal register holds them"},
+   {"pairsa", SGX_DBG_PAIR_SA,
+    "USSE2: read uniforms and literals (sa) straight from bank 3 in the pair classes (not yet on hardware)"},
    {"g17colour", SGX_DBG_G17_COLOUR,
     "Write g17 (or SGX_COMPILER_GREG's g register, or =pack) as the fragment colour word or each captured vertex output"},
    {"noanyloops", SGX_DBG_NO_ANY_LOOPS,

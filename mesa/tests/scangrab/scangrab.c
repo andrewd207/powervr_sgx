@@ -623,12 +623,135 @@ static int scangrab_selftest(void)
 	return EXIT_SUCCESS;
 }
 
+/* ---------------- planes (-P) ---------------- */
+
+/* a plane's properties scangrab reports, by name */
+#define SCANGRAB_PLANE_PROPS		6U
+#define SCANGRAB_MAX_PLANES		32U
+#define SCANGRAB_MAX_PLANE_PROPS	32U
+static const char *const scangrab_plane_prop_names[SCANGRAB_PLANE_PROPS] = {
+	"type", "zpos", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H",
+};
+
+/* the named properties' values of a plane; -1 for one it lacks */
+static void scangrab_plane_props(int fd, uint32_t plane_id,
+	int64_t out[SCANGRAB_PLANE_PROPS])
+{
+	uint32_t ids[SCANGRAB_MAX_PLANE_PROPS];
+	uint64_t values[SCANGRAB_MAX_PLANE_PROPS];
+	struct drm_mode_obj_get_properties op;
+	unsigned i, k;
+
+	for (k = 0; k < SCANGRAB_PLANE_PROPS; k++)
+		out[k] = -1;
+	memset(&op, 0, sizeof op);
+	op.obj_id = plane_id;
+	op.obj_type = DRM_MODE_OBJECT_PLANE;
+	op.props_ptr = (uintptr_t)ids;
+	op.prop_values_ptr = (uintptr_t)values;
+	op.count_props = SCANGRAB_MAX_PLANE_PROPS;
+	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op))
+		return;
+	for (i = 0; i < op.count_props && i < SCANGRAB_MAX_PLANE_PROPS; i++) {
+		struct drm_mode_get_property p;
+
+		memset(&p, 0, sizeof p);
+		p.prop_id = ids[i];
+		if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &p))
+			continue;
+		for (k = 0; k < SCANGRAB_PLANE_PROPS; k++)
+			if (!strcmp(p.name, scangrab_plane_prop_names[k]))
+				out[k] = (int64_t)values[i];
+	}
+}
+
+/*
+ * Every plane with a framebuffer: one line of planes.txt each (plane id,
+ * CRTC, fb id, the fb's size, type 0 overlay 1 primary 2 cursor, zpos and
+ * the CRTC rectangle) and its framebuffer as plane_ID_fbID.ppm,
+ * downscaled by scale. What the panel shows is the planes stacked by
+ * zpos, each at its CRTC rectangle.
+ */
+static int scangrab_planes(int fd, const char *outdir, uint32_t scale)
+{
+	uint32_t plane_ids[SCANGRAB_MAX_PLANES];
+	struct drm_mode_get_plane_res res;
+	struct drm_set_client_cap cap = {
+		.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1,
+	};
+	char path[4096];
+	FILE *list;
+	unsigned i;
+
+	if (ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap))
+		scangrab_die("DRM_CLIENT_CAP_UNIVERSAL_PLANES", errno);
+	memset(&res, 0, sizeof res);
+	res.plane_id_ptr = (uintptr_t)plane_ids;
+	res.count_planes = SCANGRAB_MAX_PLANES;
+	if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &res))
+		scangrab_die("DRM_IOCTL_MODE_GETPLANERESOURCES", errno);
+	if (mkdir(outdir, 0755) && errno != EEXIST)
+		scangrab_die("mkdir of the output directory", errno);
+	snprintf(path, sizeof path, "%s/planes.txt", outdir);
+	list = fopen(path, "w");
+	if (!list)
+		scangrab_die("writing planes.txt", errno);
+	for (i = 0; i < res.count_planes && i < SCANGRAB_MAX_PLANES; i++) {
+		struct drm_mode_get_plane pl;
+		scangrab_fb_info info = {0};
+		int64_t props[SCANGRAB_PLANE_PROPS];
+		size_t map_size = 0;
+		const uint8_t *src;
+		uint8_t *rgb;
+		uint32_t dst_w, dst_h;
+		FILE *f;
+
+		memset(&pl, 0, sizeof pl);
+		pl.plane_id = plane_ids[i];
+		if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &pl))
+			scangrab_die("DRM_IOCTL_MODE_GETPLANE", errno);
+		if (!pl.fb_id)
+			continue;
+		scangrab_plane_props(fd, pl.plane_id, props);
+		scangrab_fb_info_get(fd, pl.fb_id, &info);
+		fprintf(list, "plane %u crtc %u fb %u %ux%u type %lld zpos %lld at %lld,%lld %lldx%lld\n",
+			pl.plane_id, pl.crtc_id, pl.fb_id, info.width_px, info.height_px,
+			(long long)props[0], (long long)props[1], (long long)props[2],
+			(long long)props[3], (long long)props[4], (long long)props[5]);
+		dst_w = info.width_px / scale;
+		dst_h = info.height_px / scale;
+		if (!dst_w || !dst_h)
+			continue;
+		src = scangrab_map_fb(fd, &info, &map_size);
+		rgb = malloc((size_t)dst_w * dst_h * SCANGRAB_PPM_BYTES_PER_PX);
+		if (!rgb)
+			abort();
+		scangrab_downscale_nearest(src, info.pitch_bytes, info.width_px,
+			info.height_px, scale, rgb);
+		snprintf(path, sizeof path, "%s/plane_%u_fb%u.ppm", outdir,
+			pl.plane_id, pl.fb_id);
+		f = fopen(path, "wb");
+		if (!f)
+			scangrab_die("writing a plane's PPM", errno);
+		fprintf(f, "%s\n%u %u\n%u\n", SCANGRAB_PPM_MAGIC, dst_w, dst_h,
+			SCANGRAB_PPM_MAX_VALUE);
+		fwrite(rgb, 1, (size_t)dst_w * dst_h * SCANGRAB_PPM_BYTES_PER_PX, f);
+		if (fclose(f))
+			scangrab_die("writing a plane's PPM", errno);
+		free(rgb);
+	}
+	if (fclose(list))
+		scangrab_die("writing planes.txt", errno);
+	return EXIT_SUCCESS;
+}
+
 /* ---------------- main ---------------- */
 
 static void scangrab_usage(FILE *f)
 {
 	fprintf(f,
 		"usage: scangrab [-D CARD] [-n COUNT] [-i INTERVAL_MS] [-s SCALE] -o OUTDIR\n"
+		"       scangrab -P [-D CARD] [-s SCALE] -o OUTDIR   (every plane's framebuffer)\n"
 		"       scangrab --selftest\n"
 		"  -D CARD          DRM card (default %s)\n"
 		"  -n COUNT         number of grabs (default %u)\n"
@@ -660,6 +783,7 @@ int main(int argc, char **argv)
 	uint32_t interval_ms = SCANGRAB_DEFAULT_INTERVAL_MS;
 	uint32_t scale = SCANGRAB_DEFAULT_SCALE;
 	const char *outdir = NULL;
+	int planes = 0;
 	uint32_t crtc_id = 0;
 	uint32_t fb_id;
 	scangrab_fb_info info = {0};
@@ -685,7 +809,9 @@ int main(int argc, char **argv)
 			}
 			ai++;
 		}
-		if (!strcmp(a, "-D")) {
+		if (!strcmp(a, "-P")) {
+			planes = 1;
+		} else if (!strcmp(a, "-D")) {
 			card = argv[ai];
 		} else if (!strcmp(a, "-n")) {
 			count = scangrab_parse_u32("-n", argv[ai]);
@@ -718,6 +844,8 @@ int main(int argc, char **argv)
 	fd = open(card, O_RDWR | O_CLOEXEC);
 	if (fd < 0)
 		scangrab_die("open of the DRM card", errno);
+	if (planes)
+		return scangrab_planes(fd, outdir, scale);
 
 	fb_id = scangrab_find_scanout_fb(fd, &crtc_id);
 	scangrab_fb_info_get(fd, fb_id, &info);

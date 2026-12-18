@@ -377,3 +377,60 @@ The stage scripts sum it over the window with the busy columns.
 
 No microkernel change: the render image (sgx544_ukernel-render.bin) as
 today.
+
+## 8. Page faults with list 0 idle (cmb5's full glmark2 run)
+
+Two job page faults (research/runs-2026-12-17/cmb5/full-dmesg.txt): at
+0x40052000 and 0x3e282000, `BIF_INT_STAT` 0x000d0100 (type 5, requestor b8),
+bank 0's BIF_BANK0 0x7 (the EDM's index alone, so TA and 3D go through list 0
+there; 0x0bb4 = 0 sends the 3D through list 0 anyway), and **list 0 holding
+the idle directory** when the fault was logged, with the faulting job's own
+directory elsewhere. The first came at the switch from glmark2's effect2d to
+pulsar (the client log's reset line opens pulsar: "a new context"); the second
+about 130 s later, also in the stretch of scene changes. No fault in this
+work's 26 stage-0/a/b runs.
+
+What the code does (K): when the last job on the active list finishes,
+`pvrsgx_job_process_done()` writes the idle directory to list 0 in every bank
+and invalidates the directory cache **before** the SLC write-back (0x4d2c b4,
+no done bit) and before the fences signal; the reap of the job's objects
+(its TA state, tail pointers and region arrays, in the general heap from
+0x3e000000) is queued after. Nothing waits for the 3D's units to stop: the
+done signal is the microkernel's, at the pixel back-end's end of render.
+
+Requestor b8 is the unit that walks the region array (0x0510 / 0x4510, 12-byte
+entries) and fetches the streams (sgx544-a31.md, the S/V rounds: G). A walk, or
+its tail, after the done signal reads the array through list 0; with the idle
+directory there that is a type-5 fault at the array's page, and both faulting
+addresses are in the general heap where the per-job tail object (which holds
+the region array at `frame_off`) lives. Scene changes make it likelier: the
+previous scene's objects are reaped and a new context's first frame follows at
+once, so the gap between one job's end and the next job's list-0 write is short
+and the freed pages are new.
+
+Not proven: the race analysis in the code finds no path where the completion
+path writes idle under a job still on the active list (`dir_list0_hold`
+covers run_job; the idle write is under done_lock, before the signal that
+frees the next run_job). So the access is either the finished job's own tail
+(late) or a unit restarted by something after it (the walk enable 0x051c stays
+0xcc).
+
+Changes (all behind `sgx544_idle_dir`, default 0, as before):
+- b0: the idle directory after the SLC write-back, not before.
+- b1: first wait up to `sgx544_idle_dir_wait_us` (200) for the pixel pipe's
+  clocks (CLKGATESTATUS ISP b0, ISP2 b1, TSP b2, PBE b8) off in bank 0 and
+  both cores, and no outstanding BIF read; if they don't go off, log what was
+  busy (a direct test of "the 3D is still at work after its done signal").
+- b2: first write the walk enable 0x051c = 0 in both cores.
+- b3: don't restore it at completion at all (the next job writes its own; a
+  reset or power-up writes idle). Untested assumption: the finished job's
+  directory stays valid while list 0 still names it.
+
+Always on now: a job page fault's report says how long ago list 0 went idle
+and after which directory, and which of the last 16 render scenes' TA objects
+(state page, tail pointers and region array, areas) hold the fault page.
+
+Test: the full glmark2 run (or its scene changes: effect2d, pulsar,
+desktop, buffer, ideas, jellyfish, with Weston) at `sgx544_idle_dir` = 0,
+then 2 (the wait and its log), then 3 or 7. With 0 the new report names the
+scene and the gap; with 2 the log says whether the pixel pipe was still busy.

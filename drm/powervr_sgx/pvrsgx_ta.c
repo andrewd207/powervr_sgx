@@ -965,6 +965,13 @@ static void ta_fault_owner_log(struct pvrsgx_device *sdev)
 			addr, SGX544_TA_SCENE_RING_LEN);
 }
 
+/* For a job page fault's report (pvrsgx_timedout_job()): the same owner search. */
+void pvrsgx_ta_fault_owner(struct pvrsgx_device *sdev)
+{
+	if (sdev->family->core == PVRSGX_CORE_SGX544)
+		ta_fault_owner_log(sdev);
+}
+
 /*
  * What the TA and the DPM say about a pass that stopped, on a wait that never
  * arrived: the second event register, the core's clock gates (which units are

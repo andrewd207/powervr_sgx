@@ -294,6 +294,7 @@ struct sgx_pipe_shader {
    } variants[32];
    unsigned n_variants, next_variant;
    bool uses_front_face;      /* fragment: reads SGX_SA_FRONT */
+   bool discards544;          /* fragment, SGX544: a discard's kill word is in the program */
    bool native_integers;      /* compiled with them: its driver constants in
                                  the SGX_K_SIZE block, raw integers */
    bool reads_pointcoord;     /* fragment: its varyings start at set 1,

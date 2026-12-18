@@ -769,6 +769,10 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 	/* The timing sample first, so the cache write-back below is not in it. */
 	if (locked && !list_empty(&finished))
 		pvrsgx_gputime_jobs_done(sdev, &finished);
+	/* Bring-up: the TA's DPM counters after a serial render (no TA stage beside it). */
+	if (locked && !list_empty(&finished) && !more && !sdev->ovl.pending &&
+	    sdev->ovl.mode < PVRSGX_OVL_SAME_VM && READ_ONCE(sdev->powered))
+		pvrsgx_ta_dpm_log_render_end(sdev);
 	/* Before the fences signal: what the jobs stored reaches memory first. */
 	if (locked && !list_empty(&finished) && READ_ONCE(slc_flush_done) && READ_ONCE(sdev->powered))
 		pvrsgx_slc_flush(sdev);

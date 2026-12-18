@@ -272,6 +272,27 @@ struct s2_vreg {
    bool contig;   /* its pairs must be in a row (a four-register run) */
    unsigned min_reg; /* not placed below this register (the dependent read's state probe) */
    bool spill_tmp; /* made by the spiller (a reload or a stored definition): never spilled */
+   bool ssa;       /* an SSA value's: written by its one ALU instruction, then only read */
+};
+
+/*
+ * Pair copies a block has made (s2_pair_src): the lanes of a source no form
+ * reads as they are (a swizzle across pairs, a constant, a uniform) copied
+ * into a pair of their own. A later operand with the same lanes reads that
+ * pair again. Only sources nothing writes afterwards are kept: constants,
+ * uniforms, SSA values, and pa while no dependent read writes it. The list
+ * is emptied at every label, branch and block.
+ */
+#define S2_COPY_CACHE_MAX 32u
+/* a copy is read again only this many instructions after its last read: past that, copying
+ * again costs less than the pair it holds all the while */
+#define S2_COPY_REUSE_WINDOW_INS 16u
+
+struct s2_copy_cache {
+   struct s2_ref r[2]; /* the source of each lane, file S2_NONE where none */
+   unsigned vreg;
+   bool bcast; /* one register, read as a broadcast of the pair's lane 0 */
+   unsigned used; /* s2_ctx.n_ins when an operand last read it */
 };
 
 /*
@@ -450,6 +471,10 @@ struct s2_ctx {
    bool spill_local; /* SGX_SPILL_MODE=l: `l` words, packed offset registers */
    unsigned spill_r; /* the spill pair's first temporary (s2_allocate) */
    unsigned spill_slot_bytes;
+   /* the block's pair copies (struct s2_copy_cache), oldest first */
+   struct s2_copy_cache copies[S2_COPY_CACHE_MAX];
+   unsigned n_copies;
+   unsigned n_ins; /* instructions selected so far */
 };
 
 /* ------------------------------------------------------------------------
@@ -497,6 +522,7 @@ s2_add(struct s2_ctx *s, enum sgx2_isa_opc opc)
 {
    struct s2_ins *i = rzalloc(s->c, struct s2_ins);
    i->kind = S2_INS_ALU;
+   s->n_ins++;
    i->in.opc = opc;
    list_addtail(&i->link, &s->ins);
    return i;
@@ -654,6 +680,80 @@ s2_fits(const struct s2_ref r[S2_LANES], unsigned need, struct s2_slot slot)
    return s2_pair_form(r, need, slot.forms, &lane);
 }
 
+static bool
+s2_ref_equal(const struct s2_ref *a, const struct s2_ref *b)
+{
+   return a->file == b->file && a->n == b->n && a->comp == b->comp && a->neg == b->neg &&
+          a->abs == b->abs;
+}
+
+/* a source nothing writes after it is read: a copy of it stays good */
+static bool
+s2_copy_cacheable(struct s2_ctx *s, const struct s2_ref *r)
+{
+   switch (r->file) {
+   case S2_NONE:
+   case S2_K:
+   case S2_SA:
+      return true;
+   case S2_PA:
+      /* (a dependent read writes its coordinate and texel pairs in pa) */
+      return !s->all_dep;
+   case S2_V:
+      return s2_vreg(s, r->n)->ssa;
+   default:
+      return false;
+   }
+}
+
+static void
+s2_copy_flush(struct s2_ctx *s)
+{
+   s->n_copies = 0;
+}
+
+/*
+ * A copy that holds the lanes x[] names (S2_NONE: a lane not read). A
+ * broadcast reads lane 0 of any copy that holds the value there; a vector
+ * read needs each lane it reads in place.
+ */
+static struct s2_copy_cache *
+s2_copy_find(struct s2_ctx *s, const struct s2_ref x[S2_LANES], bool bcast)
+{
+   if (sgx_debug(s->c, SGX_DBG_NO_PAIR_REUSE))
+      return NULL;
+   for (int k = s->n_copies - 1; k >= 0; k--) {
+      struct s2_copy_cache *e = &s->copies[k];
+      bool hit = s->n_ins - e->used <= S2_COPY_REUSE_WINDOW_INS;
+
+      if (bcast)
+         hit &= s2_ref_equal(&e->r[0], &x[0]);
+      else
+         for (unsigned l = 0; l < S2_LANES; l++)
+            hit &= x[l].file == S2_NONE || (!e->bcast && s2_ref_equal(&e->r[l], &x[l]));
+      if (hit) {
+         e->used = s->n_ins;
+         return e;
+      }
+   }
+   return NULL;
+}
+
+static void
+s2_copy_add(struct s2_ctx *s, const struct s2_ref x[S2_LANES], bool bcast, unsigned vreg)
+{
+   for (unsigned l = 0; l < S2_LANES; l++)
+      if (!s2_copy_cacheable(s, &x[l]))
+         return;
+   if (s->n_copies == S2_COPY_CACHE_MAX) {
+      /* the oldest goes */
+      memmove(&s->copies[0], &s->copies[1], (S2_COPY_CACHE_MAX - 1) * sizeof(s->copies[0]));
+      s->n_copies--;
+   }
+   s->copies[s->n_copies++] = (struct s2_copy_cache){.r = {x[0], x[1]}, .vreg = vreg,
+                                                      .bcast = bcast, .used = s->n_ins};
+}
+
 /*
  * The pair source for r[] (the lanes in need), in a form the slot takes:
  * the register pair as it is, or a broadcast of one of its registers, or
@@ -673,25 +773,52 @@ s2_pair_src(struct s2_ctx *s, const struct s2_ref r[S2_LANES], unsigned need,
       return b;
    }
    /* copy into a pair of its own, lane for lane */
-   unsigned t = s2_new_vreg(s, S2_LANES);
    bool keep_neg = slot.neg, keep_abs = slot.abs;
    bool neg = false, abs = false;
+   struct s2_ref x[S2_LANES] = {0};
    for (unsigned l = 0; l < S2_LANES; l++) {
       if (!(need & BIT(l)))
          continue;
-      struct s2_ref x = r[l];
-      if (x.file != S2_K) {
+      x[l] = r[l];
+      if (x[l].file != S2_K) {
          /* a modifier the slot has stays on the operand (one per operand:
           * NIR gives one per source) */
-         if (keep_neg && x.neg)
-            neg = true, x.neg = false;
-         if (keep_abs && x.abs)
-            abs = true, x.abs = false;
+         if (keep_neg && x[l].neg)
+            neg = true, x[l].neg = false;
+         if (keep_abs && x[l].abs)
+            abs = true, x[l].abs = false;
       }
-      s2_copy(s, s2_vref(t, l), x);
    }
-   *lane = SGX2_ISA_LANE_XY;
-   struct s2_ref b = s2_vref(t, 0);
+   /* every lane the same value: one register, read as a broadcast of the
+    * pair's lane 0 where the slot has that form */
+   bool bcast = (slot.forms & S2_FORM_X_FLAG) && !sgx_debug(s->c, SGX_DBG_NO_PAIR_BCAST);
+   int first = -1;
+   for (unsigned l = 0; l < S2_LANES && bcast; l++) {
+      if (!(need & BIT(l)))
+         continue;
+      if (first < 0)
+         first = l;
+      else
+         bcast = s2_ref_equal(&x[first], &x[l]);
+   }
+   if (bcast && first >= 0) {
+      x[0] = x[first];
+      x[1] = (struct s2_ref){0};
+   }
+
+   struct s2_ref b;
+   struct s2_copy_cache *hit = s2_copy_find(s, x, bcast);
+   if (hit) {
+      b = s2_vref(hit->vreg, 0);
+   } else {
+      unsigned t = s2_new_vreg(s, S2_LANES);
+      for (unsigned l = 0; l < S2_LANES; l++)
+         if (x[l].file != S2_NONE)
+            s2_copy(s, s2_vref(t, l), x[l]);
+      s2_copy_add(s, x, bcast, t);
+      b = s2_vref(t, 0);
+   }
+   *lane = bcast ? SGX2_ISA_LANE_X : SGX2_ISA_LANE_XY;
    b.neg = neg;
    b.abs = abs;
    return b;
@@ -980,6 +1107,7 @@ s2_alu_dst(struct s2_ctx *s, nir_alu_instr *alu, struct s2_dst *d)
    struct s2_val *v = &s->vals[alu->def.index];
    v->kind = S2_VAL_V;
    v->n = s2_new_vreg(s, alu->def.num_components);
+   s2_vreg(s, v->n)->ssa = true;
    v->comp = 0;
    d->vreg = v->n;
    d->base = 0;
@@ -2586,6 +2714,7 @@ s2_new_label(struct s2_ctx *s)
 static void
 s2_label(struct s2_ctx *s, unsigned l)
 {
+   s2_copy_flush(s);
    struct s2_ins *i = rzalloc(s->c, struct s2_ins);
    i->kind = S2_INS_LABEL;
    i->label = l;
@@ -2595,6 +2724,7 @@ s2_label(struct s2_ctx *s, unsigned l)
 static void
 s2_br(struct s2_ctx *s, unsigned l, enum sgx2_isa_pred3 pred)
 {
+   s2_copy_flush(s);
    struct s2_ins *i = rzalloc(s->c, struct s2_ins);
    i->kind = S2_INS_BR;
    i->label = l;
@@ -3120,6 +3250,7 @@ static void
 s2_emit_block(struct s2_ctx *s, nir_block *b)
 {
    s->cur_block = b;
+   s2_copy_flush(s);
    nir_foreach_instr (instr, b) {
       if (s->c->failed)
          return;

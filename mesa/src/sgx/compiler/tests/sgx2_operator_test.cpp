@@ -132,11 +132,11 @@ TEST_F(sgx2_operator_test, int_of_float_is_floor_of_magnitude_times_sign)
       "fsub r2, r4, r0\n"
       "or r0, pa2, #0 [skipinv]\n"
       "limm r4, #1602224128 [skipinv]\n"
-      "fmul r6, r0, r4\n"
+      "fmul r6, r0, r4.x\n"
       "limm r0, #3212836864 [skipinv]\n"
-      "fmax r4, r6, r0\n"
+      "fmax r4, r6, r0.x\n"
       "limm r0, #1065353216 [skipinv]\n"
-      "fmin r6, r4, r0\n"
+      "fmin r6, r4, r0.x\n"
       "fmul r0, r2, r6\n";
    EXPECT_EQ(text().substr(0, expected.size()), expected);
 }

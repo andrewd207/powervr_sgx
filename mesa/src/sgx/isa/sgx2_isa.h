@@ -535,8 +535,8 @@ struct sgx2_isa_instr {
  * C's register in sel[2]'s low two bits and its code in sel[2]'s bit 2,
  * sel[3] and the width's bit 2 (h22), B's in border and h2 (B's register is
  * src[1], its bit 1 l29). C's abs and negate are h3 and h4. h11 as every probe had
- * it (SGX2_ISA_FMAD_H11_VAL_PROBED) is the caller's. The mask h7-8 is 3: 1 or 2
- * wrote neither lane in the probes.
+ * it (SGX2_ISA_FMAD_H11_VAL_PROBED) is the caller's. The mask h7-8 is fma's (wmask):
+ * the probes wrote lane 0 alone with 1, lane 1 alone with 2.
  */
 #define SGX2_ISA_FDP_WIDTH_VAL_FMAD     3
 #define SGX2_ISA_FMAD_WIDTH_FORM_MASK   3 /* the width's bits that make the form */

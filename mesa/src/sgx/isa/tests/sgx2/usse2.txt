@@ -243,6 +243,8 @@ fmad4 r4, r0.p11, i0.p11, i1.p11 [h11=1]       ; 00aed2c0 18b18980 ; hw: r4 = 10
 fmad4 r4, r0.p14, i0.p4, i1.p4 [h11=1]         ; 00911380 18b18980 ; hw: r5 = 10, code 14 x z (e2)
 fmad4 r4, r0.p4, i0.p20, i1.p4 [h11=1]         ; 00911100 18b18984 ; hw: r4 = 7, B's code bit 4 in h2 (e3)
 fmad4 r4, r0.p4, i0.p4, i1.p21 [h11=1]         ; 00915100 18f18980 ; hw: r4 = 3, C's code bit 4 in h22 (e4)
+fmad4 r4.x, r0.p4, i0.p4, i1.p4 [h11=1]        ; 00911100 18b18880 ; hw: r4 = 4, r5 kept (g1)
+fmad4 r4.y, r0.p4, i0.p4, i1.p4 [h11=1]        ; 00911100 18b18900 ; hw: r4 kept, r5 = 8 (g2)
 
 # --- usse2-isa.md: class 0x08, the pack and the dot's move ------------------------
 pck o0, r0.xyzw, r2                            ; 001d8002 40800c3d ; hw: o0 = 0x004080ff for r0-r3 = 1.0, 0.5, 0.25, 0.0

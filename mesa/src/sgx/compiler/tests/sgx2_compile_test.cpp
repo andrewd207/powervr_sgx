@@ -477,9 +477,37 @@ TEST_F(sgx2_compile_test, scalar_constant_is_one_broadcast_register)
    ));
 }
 
-/* a swizzle that crosses pairs, read by fma (which has no lane selects), is copied into a pair
+/* a swizzled pair read by fma (which has no lane selects) is copied into a pair
  * of its own once, and a second read of the same lanes reuses the copy */
 TEST_F(sgx2_compile_test, swizzled_source_copy_is_reused)
+{
+   nir_variable *x = varying("x", 2, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 2, VARYING_SLOT_VAR1);
+   nir_variable *z = varying("z", 2, VARYING_SLOT_VAR2);
+   nir_def *s = nir_swizzle(&b, nir_load_var(&b, x), (unsigned[]){1, 0}, 2);
+   nir_def *vy = nir_load_var(&b, y), *vz = nir_load_var(&b, z);
+   nir_def *m = nir_fmul(&b, nir_ffma(&b, s, vy, vz), nir_ffma(&b, s, vz, vy));
+   colour(nir_vec4(&b, nir_channel(&b, m, 0), nir_channel(&b, m, 1), nir_imm_float(&b, 0.0f),
+                   nir_imm_float(&b, 1.0f)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "or r0, pa1, #0 [skipinv]\n"
+      "or r1, pa0, #0 [skipinv]\n"
+      "fma r2, r0, pa2, pa4\n"
+      "fma r4, r0, pa4, pa2\n"
+      "fmul r0, r2, r4\n"
+      "or r2, r0, #0 [skipinv]\n"
+      "or r3, r1, #0 [skipinv]\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r1, #1065353216 [skipinv]\n"
+      "pck pa0, r2.zyxw, r0\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
+   ));
+}
+
+/* a swizzled ffma of four lanes: two movi stage the swizzled factor and the addend, two
+ * class 0x03 multiply-adds; the second ffma's factor is still in i0 */
+TEST_F(sgx2_compile_test, swizzled_ffma_is_a_staged_multiply_add)
 {
    nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
    nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
@@ -489,17 +517,16 @@ TEST_F(sgx2_compile_test, swizzled_source_copy_is_reused)
    colour(nir_fmul(&b, nir_ffma(&b, s, vy, vz), nir_ffma(&b, s, vz, vy)));
    ASSERT_TRUE(compile()) << out.log;
    EXPECT_EQ(text(), program(
-      "or r0, pa2, #0 [skipinv]\n"
-      "or r1, pa0, #0 [skipinv]\n"
-      "fma r2, r0, pa4, pa8\n"
-      "fma r4, r0, pa8, pa4\n"
-      "fmul r0, r2, r4\n"
-      "or r2, pa3, #0 [skipinv]\n"
-      "or r3, pa1, #0 [skipinv]\n"
-      "fma r4, r2, pa6, pa10\n"
-      "fma r6, r2, pa10, pa6\n"
-      "fmul r2, r4, r6\n"
-      "pck pa0, r0.zyxw, r2\n"
+      "movi i0, pa2.xzyw, pa0\n"
+      "movi i1, pa8.xyzw, pa10\n"
+      "fmad4 r0, pa4.p4, i0.p4, i1.p4 [h11=1]\n"
+      "fmad4 r2, pa4.p11, i0.p11, i1.p11 [h11=1]\n"
+      "movi i1, pa4.xyzw, pa6\n"
+      "fmad4 r4, pa8.p4, i0.p4, i1.p4 [h11=1]\n"
+      "fmad4 r6, pa8.p11, i0.p11, i1.p11 [h11=1]\n"
+      "fmul r8, r0, r4\n"
+      "fmul r0, r2, r6\n"
+      "pck pa0, r8.zyxw, r0\n"
       "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
 }

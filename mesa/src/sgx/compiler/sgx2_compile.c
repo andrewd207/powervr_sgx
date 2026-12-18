@@ -424,6 +424,8 @@ struct s2_loop {
 struct s2_ctx {
    struct sgx_ctx *c;
    unsigned lean; /* S2_LEAN_*_FLAG: a selection that holds fewer registers */
+   /* the last movi into each internal register (s2_movi_held) */
+   const struct s2_ins *movi_last[SGX2_ISA_I_REGS];
    struct s2_val *vals;
    struct util_dynarray vregs; /* struct s2_vreg */
    struct list_head ins;
@@ -753,7 +755,7 @@ s2_copy_flush(struct s2_ctx *s)
  * read needs each lane it reads in place.
  */
 static struct s2_copy_cache *
-s2_copy_find(struct s2_ctx *s, const struct s2_ref x[S2_LANES], bool bcast)
+s2_copy_find(struct s2_ctx *s, const struct s2_ref x[S2_LANES], bool bcast, bool touch)
 {
    if (sgx_debug(s->c, SGX_DBG_NO_PAIR_REUSE) || (s->lean & S2_LEAN_NO_REUSE_FLAG))
       return NULL;
@@ -771,7 +773,8 @@ s2_copy_find(struct s2_ctx *s, const struct s2_ref x[S2_LANES], bool bcast)
          for (unsigned l = 0; l < S2_LANES; l++)
             hit &= x[l].file == S2_NONE || (!e->bcast && s2_ref_equal(&e->r[l], &x[l]));
       if (hit) {
-         e->used = s->n_ins;
+         if (touch)
+            e->used = s->n_ins;
          return e;
       }
    }
@@ -793,29 +796,16 @@ s2_copy_add(struct s2_ctx *s, const struct s2_ref x[S2_LANES], bool bcast, unsig
                                                       .bcast = bcast, .used = s->n_ins};
 }
 
-/*
- * The pair source for r[] (the lanes in need), in a form the slot takes:
- * the register pair as it is, or a broadcast of one of its registers, or
- * else a new pair the lanes are copied into. Modifiers the slot has a bit
- * for stay on the operand (*neg, *abs); the others are applied in the copy.
- */
-static struct s2_ref
-s2_pair_src(struct s2_ctx *s, const struct s2_ref r[S2_LANES], unsigned need,
-            struct s2_slot slot, uint8_t *lane)
+/* the lanes a copy of r[] (the lanes in need) holds for a slot (the modifiers the slot has
+ * stay on the operand: *neg, *abs), and whether it is one register read as a broadcast */
+static bool
+s2_copy_lanes(struct s2_ctx *s, const struct s2_ref r[S2_LANES], unsigned need,
+              struct s2_slot slot, struct s2_ref x[S2_LANES], bool *neg_out, bool *abs_out)
 {
-   if (s2_fits(r, need, slot)) {
-      unsigned l = need & 1 ? 0 : 1;
-      struct s2_ref b = s2_pair_base(r[l]);
-      s2_pair_form(r, need, slot.forms, lane);
-      b.neg = r[l].neg;
-      b.abs = r[l].abs;
-      return b;
-   }
-   /* copy into a pair of its own, lane for lane */
    bool keep_neg = slot.neg, keep_abs = slot.abs;
    bool neg = false, abs = false;
-   struct s2_ref x[S2_LANES] = {0};
    for (unsigned l = 0; l < S2_LANES; l++) {
+      x[l] = (struct s2_ref){0};
       if (!(need & BIT(l)))
          continue;
       x[l] = r[l];
@@ -840,13 +830,41 @@ s2_pair_src(struct s2_ctx *s, const struct s2_ref r[S2_LANES], unsigned need,
       else
          bcast = s2_ref_equal(&x[first], &x[l]);
    }
-   if (bcast && first >= 0) {
+   bcast &= first >= 0;
+   if (bcast) {
       x[0] = x[first];
       x[1] = (struct s2_ref){0};
    }
+   *neg_out = neg;
+   *abs_out = abs;
+   return bcast;
+}
+
+/*
+ * The pair source for r[] (the lanes in need), in a form the slot takes:
+ * the register pair as it is, or a broadcast of one of its registers, or
+ * else a new pair the lanes are copied into. Modifiers the slot has a bit
+ * for stay on the operand (*neg, *abs); the others are applied in the copy.
+ */
+static struct s2_ref
+s2_pair_src(struct s2_ctx *s, const struct s2_ref r[S2_LANES], unsigned need,
+            struct s2_slot slot, uint8_t *lane)
+{
+   if (s2_fits(r, need, slot)) {
+      unsigned l = need & 1 ? 0 : 1;
+      struct s2_ref b = s2_pair_base(r[l]);
+      s2_pair_form(r, need, slot.forms, lane);
+      b.neg = r[l].neg;
+      b.abs = r[l].abs;
+      return b;
+   }
+   /* copy into a pair of its own, lane for lane */
+   bool neg, abs;
+   struct s2_ref x[S2_LANES];
+   bool bcast = s2_copy_lanes(s, r, need, slot, x, &neg, &abs);
 
    struct s2_ref b;
-   struct s2_copy_cache *hit = s2_copy_find(s, x, bcast);
+   struct s2_copy_cache *hit = s2_copy_find(s, x, bcast, true);
    if (hit) {
       b = s2_vref(hit->vreg, 0);
    } else {
@@ -1497,12 +1515,354 @@ s2_fma_src(struct s2_ctx *s, nir_alu_instr *alu, unsigned k, unsigned ch)
    }
 }
 
+/*
+ * Class 0x03's staged multiply-add (the page, "Class 0x03 with h20-21 = 3"; hardware, the o0
+ * probes 2026-12-17): dst = A * B + C into a pair, A a four-register run from a pair (as the
+ * dot's A, bank r or pa), B and C internal registers a movi fills first. Each source has a
+ * five-bit code that picks the two of its four lanes the pair's lanes read, so a swizzled fma
+ * of four lanes is two movi and two of these words where fma (no lane select) needs copies.
+ * The fields are the dot's: A's code in its selects (l6-10), C's register and code in the
+ * next selects (l12-17) and the width's high bit (h22), B's code in the order (l18-21) and h2,
+ * C's abs and negate h3 and h4; A's abs h5, the product's negate h6, B's abs h14.
+ */
+#define S2_FMAD_I_B               0u /* the internal registers B and C are staged in */
+#define S2_FMAD_I_C               1u
+#define S2_FMAD_CODE_VAL_PAIR_LO  4u /* lanes x, y of the four: the pair 0 */
+#define S2_FMAD_CODE_VAL_PAIR_HI  11u /* lanes z, w: the pair 1 */
+#define S2_FMAD_CODE_VAL_NONE     0xffu
+
+/* the code that reads lanes l0, l1 of the four into a pair's lanes (the page's table; 0-4, 11,
+ * 14, 17, 20 and 21 on hardware) */
+static unsigned
+s2_fmad_code(unsigned l0, unsigned l1)
+{
+   static const struct {
+      uint8_t l0, l1, code;
+   } codes[] = {
+      {0, 0, 0}, {1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {0, 1, 4}, {1, 2, 5}, {2, 3, 11},
+      {0, 2, 14}, {3, 1, 20}, {3, 2, 21}, {0, 3, 24}, {2, 1, 29},
+   };
+   for (unsigned k = 0; k < ARRAY_SIZE(codes); k++)
+      if (codes[k].l0 == l0 && codes[k].l1 == l1)
+         return codes[k].code;
+   return S2_FMAD_CODE_VAL_NONE;
+}
+
+/* A's run for the lanes in regs: its first register and each pair's code; false when they
+ * are not one run of four from an even register in bank r or pa with one abs */
+static bool
+s2_fmad_run(const struct s2_ref a[S2_VEC4], unsigned regs, unsigned *e, uint8_t code[S2_LANES])
+{
+   const struct s2_ref *f = NULL;
+   unsigned lo = UINT_MAX, hi = 0;
+
+   for (unsigned k = 0; k < S2_VEC4; k++) {
+      if (!(regs & BIT(k)))
+         continue;
+      if (a[k].file == S2_K || a[k].file == S2_O || !s2_pair_file(a[k].file))
+         return false;
+      if (f && (!s2_same_unit(f, &a[k]) || f->abs != a[k].abs))
+         return false;
+      f = f ? f : &a[k];
+      lo = MIN2(lo, s2_pos(&a[k]));
+      hi = MAX2(hi, s2_pos(&a[k]));
+   }
+   if (!f)
+      return false;
+   *e = lo & ~1u;
+   if (hi >= *e + S2_VEC4)
+      return false;
+   for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
+      if (!s2_group_lanes(regs, g))
+         continue;
+      code[g] = s2_fmad_code(s2_pos(&a[S2_LANES * g]) - *e, s2_pos(&a[S2_LANES * g + 1]) - *e);
+      if (code[g] == S2_FMAD_CODE_VAL_NONE)
+         return false;
+   }
+   return true;
+}
+
+/* the lanes in regs, as one movi reads them: from at most two pairs, with one abs and one
+ * negate (not constants) */
+static bool
+s2_movi_fits(const struct s2_ref v[S2_VEC4], unsigned regs)
+{
+   struct s2_ref pairs[S2_LANES];
+   unsigned np = 0;
+   const struct s2_ref *f = NULL;
+
+   for (unsigned k = 0; k < S2_VEC4; k++) {
+      if (!(regs & BIT(k)))
+         continue;
+      if (v[k].file == S2_K || !s2_pair_file(v[k].file))
+         return false;
+      if (f && (f->neg != v[k].neg || f->abs != v[k].abs))
+         return false;
+      f = f ? f : &v[k];
+      struct s2_ref p = s2_pair_base(v[k]);
+      unsigned j;
+      for (j = 0; j < np; j++)
+         if (s2_same_unit(&pairs[j], &p) && s2_pos(&pairs[j]) == s2_pos(&p))
+            break;
+      if (j == np) {
+         if (np == S2_LANES)
+            return false;
+         pairs[np++] = p;
+      }
+   }
+   return f != NULL;
+}
+
+/* the movi that reads v[] (the lanes in regs, which s2_movi_fits takes): its two pairs and
+ * the select of each lane */
+static void
+s2_movi_plan(const struct s2_ref v[S2_VEC4], unsigned regs, struct s2_ref pairs[S2_LANES],
+             uint8_t msel[S2_VEC4])
+{
+   unsigned np = 0;
+   memset(msel, 0, S2_VEC4);
+   for (unsigned k = 0; k < S2_VEC4; k++) {
+      if (!(regs & BIT(k)))
+         continue;
+      struct s2_ref p = s2_pair_base(v[k]);
+      p.neg = p.abs = false;
+      unsigned j;
+      for (j = 0; j < np; j++)
+         if (s2_same_unit(&pairs[j], &p) && s2_pos(&pairs[j]) == s2_pos(&p))
+            break;
+      if (j == np)
+         pairs[np++] = p;
+      msel[k] = S2_LANES * j + s2_pos(&v[k]) % S2_LANES;
+   }
+   if (np == 1)
+      pairs[1] = pairs[0];
+}
+
+/*
+ * Whether i<n> still holds what the movi of pairs and msel would write: the last movi into
+ * it wrote that, and every word since is a multiply-add that writes none of its pairs or a
+ * movi into another internal register.
+ */
+static bool
+s2_movi_held(struct s2_ctx *s, unsigned n, const struct s2_ref pairs[S2_LANES],
+             const uint8_t msel[S2_VEC4])
+{
+   const struct s2_ins *mv = s->movi_last[n];
+   if (!mv || sgx_debug(s->c, SGX_DBG_NO_FMAD4_REUSE) ||
+       memcmp(mv->in.sel, msel, S2_VEC4))
+      return false;
+   for (unsigned j = 0; j < S2_LANES; j++)
+      if (!s2_ref_equal(&mv->src[1 + j], &pairs[j]))
+         return false;
+   list_for_each_entry_rev(struct s2_ins, i, &s->ins, link) {
+      if (i == mv)
+         return true;
+      if (i->kind != S2_INS_ALU)
+         return false;
+      if (i->in.opc == SGX2_ISA_OPC_VMOV && i->dst.file == S2_I && i->dst.n != n &&
+          s->movi_last[i->dst.n] == i)
+         continue;
+      if (!sgx2_isa_is_fmad(&i->in) || i->dst.file != S2_V)
+         return false;
+      for (unsigned j = 0; j < S2_LANES; j++)
+         if (pairs[j].file == S2_V && pairs[j].n == i->dst.n)
+            return false;
+   }
+   return false;
+}
+
+/* the words staging v[] (the lanes in regs) in i<n> costs: copies, and the movi unless the
+ * register holds it already */
+static unsigned
+s2_movi_words(struct s2_ctx *s, unsigned n, const struct s2_ref v[S2_VEC4], unsigned regs)
+{
+   if (!s2_movi_fits(v, regs))
+      return util_bitcount(regs) + 1;
+   struct s2_ref pairs[S2_LANES];
+   uint8_t msel[S2_VEC4];
+   s2_movi_plan(v, regs, pairs, msel);
+   return s2_movi_held(s, n, pairs, msel) ? 0 : 1;
+}
+
+/* movi i<n>: lane k of the internal register is v[k] for k in regs, copied into a vector of
+ * its own first when one movi cannot read them, and no word when i<n> holds them already; the
+ * modifiers stay with the caller (*neg, *abs) */
+static void
+s2_movi(struct s2_ctx *s, unsigned n, const struct s2_ref v_in[S2_VEC4], unsigned regs,
+        bool *neg, bool *abs)
+{
+   struct s2_ref v[S2_VEC4];
+   memcpy(v, v_in, sizeof(v));
+   *neg = *abs = false;
+   if (!s2_movi_fits(v, regs)) {
+      unsigned t = s2_new_vreg(s, S2_VEC4);
+      for (unsigned k = 0; k < S2_VEC4; k++)
+         if (regs & BIT(k))
+            s2_copy(s, s2_vref(t, k), v[k]);
+      for (unsigned k = 0; k < S2_VEC4; k++)
+         v[k] = s2_vref(t, k);
+   } else {
+      for (unsigned k = 0; k < S2_VEC4; k++) {
+         if (regs & BIT(k)) {
+            *neg = v[k].neg;
+            *abs = v[k].abs;
+         }
+      }
+   }
+   struct s2_ref pairs[S2_LANES];
+   uint8_t msel[S2_VEC4];
+   s2_movi_plan(v, regs, pairs, msel);
+   if (s2_movi_held(s, n, pairs, msel))
+      return;
+   struct s2_ins *mv = s2_add(s, SGX2_ISA_OPC_VMOV);
+   mv->in.wmask = SGX2_ISA_MOVE_WMASK_VAL_XYZW;
+   mv->dst = s2_ref(S2_I, n);
+   mv->src[1] = pairs[0];
+   mv->src[2] = pairs[1];
+   memcpy(mv->in.sel, msel, sizeof(msel));
+   s->movi_last[n] = mv;
+}
+
+/* the words a lane-pair source of fma costs in copies: s2_pair_src's, none when a copy that
+ * holds it is still at hand */
+static unsigned
+s2_fma_copy_words(struct s2_ctx *s, const struct s2_ref r[S2_LANES], unsigned need,
+                  struct s2_slot slot)
+{
+   if (s2_fits(r, need, slot))
+      return 0;
+   bool neg, abs;
+   struct s2_ref x[S2_LANES];
+   bool bcast = s2_copy_lanes(s, r, need, slot, x, &neg, &abs);
+   if (s2_copy_find(s, x, bcast, false))
+      return 0;
+   return bcast ? 1 : util_bitcount(need);
+}
+
+/*
+ * Whether a source of the ffma reads a pair's lanes in an order fma cannot (a swizzle
+ * within or across pairs, or a broadcast of a lane 1): looked up in the NIR alone, as
+ * reading a source can emit code (a conversion made on first use)
+ */
+static bool
+s2_fmad4_may_pay(nir_alu_instr *alu, unsigned regs, const uint8_t comp_of[S2_VEC4])
+{
+   for (unsigned m = 0; m < nir_op_infos[alu->op].num_inputs; m++) {
+      nir_legacy_alu_src ls = nir_legacy_chase_alu_src(&alu->src[m], true);
+      if (ls.src.is_ssa && nir_def_instr(ls.src.ssa)->type == nir_instr_type_load_const)
+         continue;
+      for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
+         if (s2_group_lanes(regs, g) != BITFIELD_MASK(S2_LANES))
+            continue;
+         unsigned c0 = ls.swizzle[comp_of[S2_LANES * g]];
+         unsigned c1 = ls.swizzle[comp_of[S2_LANES * g + 1]];
+         if (c0 == c1 ? c0 % S2_LANES != 0 : (c0 % S2_LANES != 0 || c1 != c0 + 1))
+            return true;
+      }
+   }
+   return false;
+}
+
+/*
+ * ffma through class 0x03 when fma's copies would cost more words than the two movi: every
+ * pair the destination has written whole (the form's mask is 3; a partial mask is open), A
+ * (either factor) one run, one negate for the product.
+ */
+static bool
+s2_fmad4(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu,
+         struct s2_slot slot_ab, struct s2_slot slot_c)
+{
+   if (sgx_debug(s->c, SGX_DBG_NO_FMAD4) ||
+       (alu->op != nir_op_ffma && alu->op != nir_op_fmad))
+      return false;
+
+   uint8_t comp_of[S2_VEC4];
+   unsigned regs = s2_dst_regs(s, d, comp_of);
+   if (!s2_fmad4_may_pay(alu, regs, comp_of))
+      return false;
+   struct s2_ref f[3][S2_VEC4] = {0};
+   unsigned groups = 0, fma_words = 0;
+   bool pneg = false, first = true;
+   for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
+      unsigned lanes = s2_group_lanes(regs, g);
+      if (!lanes)
+         continue;
+      if (lanes != BITFIELD_MASK(S2_LANES))
+         return false;
+      groups++;
+      for (unsigned l = 0; l < S2_LANES; l++) {
+         unsigned k = S2_LANES * g + l;
+         for (unsigned m = 0; m < 3; m++)
+            f[m][k] = s2_alu_src(s, alu, m, comp_of[k]);
+         bool n = f[0][k].neg ^ f[1][k].neg;
+         if (!first && n != pneg)
+            return false;
+         pneg = n, first = false;
+         f[0][k].neg = f[1][k].neg = false;
+      }
+      fma_words += 1 + s2_fma_copy_words(s, &f[0][S2_LANES * g], lanes, slot_ab) +
+                   s2_fma_copy_words(s, &f[1][S2_LANES * g], lanes, slot_ab) +
+                   s2_fma_copy_words(s, &f[2][S2_LANES * g], lanes, slot_c);
+   }
+
+   /* A: the factor that is one run; the other goes through the movi */
+   unsigned ia = 0, e = 0;
+   uint8_t acode[S2_LANES] = {0};
+   if (!s2_fmad_run(f[0], regs, &e, acode)) {
+      ia = 1;
+      if (!s2_fmad_run(f[1], regs, &e, acode))
+         return false;
+   }
+   unsigned ib = 1 - ia;
+   if (s2_movi_words(s, S2_FMAD_I_B, f[ib], regs) + s2_movi_words(s, S2_FMAD_I_C, f[2], regs) +
+          groups >=
+       fma_words)
+      return false;
+
+   bool bneg, babs, cneg, cabs;
+   s2_movi(s, S2_FMAD_I_B, f[ib], regs, &bneg, &babs);
+   s2_movi(s, S2_FMAD_I_C, f[2], regs, &cneg, &cabs);
+   assert(!bneg);
+
+   struct s2_ref pa = s2_pair_base(f[ia][ffs(regs) - 1]);
+   bool a_abs = pa.abs;
+   pa.neg = pa.abs = false;
+   if (pa.file == S2_V) {
+      pa.comp = e;
+      s2_vreg(s, pa.n)->contig = true;
+   } else {
+      pa.n = e;
+   }
+   for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
+      if (!s2_group_lanes(regs, g))
+         continue;
+      unsigned bc = g ? S2_FMAD_CODE_VAL_PAIR_HI : S2_FMAD_CODE_VAL_PAIR_LO;
+      unsigned cc = bc;
+      struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_FDP);
+      sgx2_isa_fmad_pack(&i->in, acode[g], bc, S2_FMAD_I_C, cc, cabs, cneg);
+      i->in.unnamed[SGX2_ISA_UNNAMED_C03_H11] =
+         SGX2_ISA_FMAD_H11_VAL_PROBED ^ SGX2_ISA_C03_H11_VAL_USUAL;
+      i->in.wmask = BITFIELD_MASK(S2_LANES);
+      i->dst = s2_vref(d->vreg, d->base + S2_LANES * g);
+      i->src[0] = pa;
+      i->in.src[0].neg = pneg;
+      i->in.src[0].abs = a_abs;
+      i->src[1] = s2_ref(S2_I, S2_FMAD_I_B);
+      i->in.src[1].abs = babs;
+      /* C's register is in the selects; named here as a read of it */
+      i->src[2] = s2_ref(S2_I, S2_FMAD_I_C);
+   }
+   return true;
+}
+
 static void
 s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
 {
    const struct s2_slot slot_ab = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG, .abs = true};
    const struct s2_slot slot_c = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG,
                                   .neg = true, .abs = true};
+   if (s2_fmad4(s, d, alu, slot_ab, slot_c))
+      return;
 
    uint8_t comp_of[S2_VEC4];
    unsigned regs = s2_dst_regs(s, d, comp_of);
@@ -5151,7 +5511,7 @@ s2_spill_groups(const struct s2_live *L, unsigned *group_start, unsigned *group_
       const struct s2_ins *i = L->ins[ip];
       unsigned end = ip;
       if (i->kind == S2_INS_ALU && i->dst.file == S2_I) {
-         /* to the last reader of an internal register before the next write of one */
+         /* to the last reader of an internal register before the next write of it */
          for (unsigned k = ip + 1; k < n; k++) {
             const struct s2_ins *j = L->ins[k];
             if (j->kind != S2_INS_ALU)
@@ -5159,7 +5519,7 @@ s2_spill_groups(const struct s2_live *L, unsigned *group_start, unsigned *group_
             for (unsigned m = 0; m < ARRAY_SIZE(j->src); m++)
                if (j->src[m].file == S2_I)
                   end = k;
-            if (j->dst.file == S2_I)
+            if (j->dst.file == S2_I && j->dst.n == i->dst.n)
                break;
          }
       }

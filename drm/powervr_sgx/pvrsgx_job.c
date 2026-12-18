@@ -256,11 +256,13 @@ static bool pvrsgx_job_progressed(struct pvrsgx_device *sdev, struct pvrsgx_job 
  * high-priority queue of the driver's own instead of drm_sched's ordinary
  * one. A completion reaches the next run_job through two work hops; on the
  * ordinary queue each waits behind whatever the busy client's CPU runs
- * (docs/porting/ta-3d-overlap.md, "Queue efficiency"). Read at bind.
+ * (docs/porting/ta-3d-overlap.md, "Queue efficiency"). On by default: on the
+ * tablet the ready gaps went from 121 to 101 us with nothing else changed.
+ * Read at bind.
  */
-static bool sched_highpri;
+static bool sched_highpri = true;
 module_param(sched_highpri, bool, 0444);
-MODULE_PARM_DESC(sched_highpri, "Run the scheduler's work on a high-priority ordered queue (default 0: drm_sched's own queue)");
+MODULE_PARM_DESC(sched_highpri, "Run the scheduler's work on a high-priority ordered queue (default 1; 0: drm_sched's own queue)");
 
 static int cpu_latency_us = -1;
 module_param(cpu_latency_us, int, 0444);

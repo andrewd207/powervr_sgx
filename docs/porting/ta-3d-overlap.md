@@ -526,7 +526,7 @@ and 0.2-0.4% from the TA's end to the kick.
    also removes: about 7% in effect2d. It is 2% in the six-scene mix, where
    few jobs come back to back. Stage 0 already took the TA from 41% to 9%.
 
-**Changes, all off by default:**
+**Changes, all off by default (sched_highpri has since been turned on by default):**
 
 - `sched_highpri` (0444): drm_sched's work goes on an ordered WQ_HIGHPRI
   queue of the driver's own (`args.submit_wq`), so the two work hops of a

@@ -4281,50 +4281,62 @@ TEST_F(sgx2_invariance_test, shared_position_words_are_the_same)
 #define JELLY_T2_MAP 0x00200000u
 #define JELLY_T3 0x00002000u
 
-TEST_F(sgx2_dep_wrap_test, jellyfish_fragment_size)
-{
-   static uint32_t two[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+class sgx2_jelly_test : public sgx2_compile_test {
+ protected:
+   uint32_t two[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
       {JELLY_T0, JELLY_T1, JELLY_T2_CAUSTICS, JELLY_T3},
       {JELLY_T0, JELLY_T1, JELLY_T2_MAP, JELLY_T3},
    };
-   const glsl_type *s2d = glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT);
-   nir_variable *tc = varying("vTextureCoord", 2, VARYING_SLOT_VAR0);
-   nir_variable *world = varying("vWorld", 4, VARYING_SLOT_VAR1);
-   nir_variable *diffuse = varying("vDiffuse", 3, VARYING_SLOT_VAR2);
-   nir_variable *ambient = varying("vAmbient", 3, VARYING_SLOT_VAR3);
-   nir_variable *fresnel = varying("vFresnel", 3, VARYING_SLOT_VAR4);
-   nir_variable *time = var(nir_var_uniform, glsl_float_type(), "uCurrentTime", -1);
-   nir_variable *s0 = var(nir_var_uniform, s2d, "uSampler", -1);
-   nir_variable *s1 = var(nir_var_uniform, s2d, "uSampler1", -1);
-   static const float time_value = JELLY_TIME;
-   uint32_t bits;
+   uint32_t time_bits = 0;
 
-   memcpy(&bits, &time_value, sizeof(bits));
-   s1->data.binding = 1;
-   extra_opts.tex_bgra = 3;
-   extra_opts.dep_state_sa = true;
-   extra_opts.uniform_immediates = true;
-   extra_opts.uniform_values = &bits;
-   extra_opts.uniform_dwords = 1;
-   extra_opts.dep_tex_mask = 3;
-   extra_opts.dep_tex_words = two;
-   nir_def *w = nir_load_var(&b, world), *t = nir_load_var(&b, time);
-   nir_def *cx = nir_fadd(&b, nir_fdiv(&b, nir_channel(&b, w, 0), nir_imm_float(&b, 24.0f)),
-                          nir_fdiv(&b, t, nir_imm_float(&b, 20.0f)));
-   nir_def *cy = nir_fadd(&b, nir_fdiv(&b, nir_fsub(&b, nir_channel(&b, w, 2), nir_channel(&b, w, 1)),
-                                       nir_imm_float(&b, 48.0f)),
-                          nir_fdiv(&b, t, nir_imm_float(&b, 40.0f)));
-   nir_def *caustics = tex_of(b, s1, nir_vec2(&b, cx, cy));
-   nir_def *map = tex_of(b, s0, nir_load_var(&b, tc));
-   nir_def *fr = nir_channel(&b, nir_load_var(&b, fresnel), 0);
-   nir_def *alpha = nir_fadd_imm(&b, nir_fadd(&b, nir_channel(&b, map, 3),
-                                              nir_fpow(&b, fr, nir_imm_float(&b, 2.0f))), -0.3f);
-   nir_def *light = nir_fadd(&b, nir_fadd(&b, nir_load_var(&b, ambient), nir_load_var(&b, diffuse)),
-                             nir_trim_vector(&b, caustics, 3));
-   nir_def *rgb = nir_fmul(&b, light, nir_trim_vector(&b, map, 3));
-   colour(nir_vec4(&b, nir_channel(&b, rgb, 0), nir_channel(&b, rgb, 1), nir_channel(&b, rgb, 2),
-                   alpha));
-   ASSERT_TRUE(compile()) << out.log;
+   /* jellyfish.frag: caustics (unit 1) at a coordinate computed from vWorld and the time,
+    * colorMap (unit 0) at vTextureCoord */
+   bool compile_jellyfish(bool merge)
+   {
+      const glsl_type *s2d = glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT);
+      nir_variable *tc = varying("vTextureCoord", 2, VARYING_SLOT_VAR0);
+      nir_variable *world = varying("vWorld", 4, VARYING_SLOT_VAR1);
+      nir_variable *diffuse = varying("vDiffuse", 3, VARYING_SLOT_VAR2);
+      nir_variable *ambient = varying("vAmbient", 3, VARYING_SLOT_VAR3);
+      nir_variable *fresnel = varying("vFresnel", 3, VARYING_SLOT_VAR4);
+      nir_variable *time = var(nir_var_uniform, glsl_float_type(), "uCurrentTime", -1);
+      nir_variable *s0 = var(nir_var_uniform, s2d, "uSampler", -1);
+      nir_variable *s1 = var(nir_var_uniform, s2d, "uSampler1", -1);
+      static const float time_value = JELLY_TIME;
+
+      memcpy(&time_bits, &time_value, sizeof(time_bits));
+      s1->data.binding = 1;
+      extra_opts.tex_bgra = 3;
+      extra_opts.dep_state_sa = true;
+      extra_opts.uniform_immediates = true;
+      extra_opts.uniform_values = &time_bits;
+      extra_opts.uniform_dwords = 1;
+      extra_opts.dep_tex_mask = 3;
+      extra_opts.dep_tex_words = two;
+      extra_opts.pds_sample_merge = merge;
+      nir_def *w = nir_load_var(&b, world), *t = nir_load_var(&b, time);
+      nir_def *cx = nir_fadd(&b, nir_fdiv(&b, nir_channel(&b, w, 0), nir_imm_float(&b, 24.0f)),
+                             nir_fdiv(&b, t, nir_imm_float(&b, 20.0f)));
+      nir_def *cy = nir_fadd(&b, nir_fdiv(&b, nir_fsub(&b, nir_channel(&b, w, 2), nir_channel(&b, w, 1)),
+                                          nir_imm_float(&b, 48.0f)),
+                             nir_fdiv(&b, t, nir_imm_float(&b, 40.0f)));
+      nir_def *caustics = tex_of(b, s1, nir_vec2(&b, cx, cy));
+      nir_def *map = tex_of(b, s0, nir_load_var(&b, tc));
+      nir_def *fr = nir_channel(&b, nir_load_var(&b, fresnel), 0);
+      nir_def *alpha = nir_fadd_imm(&b, nir_fadd(&b, nir_channel(&b, map, 3),
+                                                 nir_fpow(&b, fr, nir_imm_float(&b, 2.0f))), -0.3f);
+      nir_def *light = nir_fadd(&b, nir_fadd(&b, nir_load_var(&b, ambient), nir_load_var(&b, diffuse)),
+                                nir_trim_vector(&b, caustics, 3));
+      nir_def *rgb = nir_fmul(&b, light, nir_trim_vector(&b, map, 3));
+      colour(nir_vec4(&b, nir_channel(&b, rgb, 0), nir_channel(&b, rgb, 1), nir_channel(&b, rgb, 2),
+                      alpha));
+      return compile();
+   }
+};
+
+TEST_F(sgx2_jelly_test, jellyfish_fragment_size)
+{
+   ASSERT_TRUE(compile_jellyfish(false)) << out.log;
    std::string s = text();
 
    EXPECT_EQ(count_of(s, "smp.2d"), 2u) << s;
@@ -4333,6 +4345,42 @@ TEST_F(sgx2_dep_wrap_test, jellyfish_fragment_size)
    EXPECT_LE(out.n_code, JELLY_FS_WORDS_MAX) << s;
    EXPECT_LE(out.n_temps, JELLY_FS_TEMPS_MAX) << s;
 }
+
+/* the same with pds_sample_merge: colorMap is the PDS's sample, merged into the last of the
+ * other iterations' DOUTIs, its texel F32 in the four pa registers after them; only the caustics
+ * read is an smp, its pairs past the texel */
+TEST_F(sgx2_jelly_test, jellyfish_fragment_pds_sample)
+{
+   ASSERT_TRUE(compile_jellyfish(true)) << out.log;
+   std::string s = text();
+   unsigned regs = 0;
+
+   EXPECT_EQ(count_of(s, "smp.2d"), 1u) << s;
+   ASSERT_GE(out.n_iters, 2u);
+   ASSERT_LE(out.n_iters, SGX2_PDS_MERGE_ITERS_MAX + 1u);
+   for (unsigned k = 0; k + 1 < out.n_iters; k++) {
+      EXPECT_FALSE(out.iters[k].sample) << k;
+      EXPECT_EQ(out.iters[k].pa, regs) << k;
+      EXPECT_EQ(out.iters[k].regs, out.iters[k].comps) << k;
+      regs += out.iters[k].regs;
+   }
+   const struct sgx_iter_info *smp = &out.iters[out.n_iters - 1];
+
+   EXPECT_TRUE(smp->sample);
+   EXPECT_EQ(smp->sampler, 0u);
+   EXPECT_EQ(smp->pa, regs);
+   EXPECT_EQ(smp->regs, SGX_TEXEL_F32_REGS);
+   EXPECT_EQ(out.dep_tex_read, 1u << 1) << "the caustics unit's read alone is dependent";
+   EXPECT_GE(out.n_pa, regs + SGX_TEXEL_F32_REGS);
+   EXPECT_LT(out.n_code, JELLY_FS_WORDS_MAX) << s;
+   if (getenv("SGX2_TEST_VERBOSE")) {
+      for (unsigned k = 0; k < out.n_iters; k++)
+         fprintf(stderr, "iter %u: set %u comps %u pa %u regs %u sample %u\n", k, out.iters[k].set,
+                 out.iters[k].comps, out.iters[k].pa, out.iters[k].regs, out.iters[k].sample);
+      fprintf(stderr, "%u words, %u temps, %u pa\n%s", out.n_code, out.n_temps, out.n_pa, s.c_str());
+   }
+}
+
 
 /* sm_jelly's gradient.frag (mediump), the background every pixel runs:
  *   gl_FragColor = vec4(mix(color1, color2, uv.x * uv.y), 1.0);

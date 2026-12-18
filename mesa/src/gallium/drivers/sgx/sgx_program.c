@@ -722,6 +722,9 @@ lower_plane_handle(nir_builder *b, nir_tex_instr *tex, void *data)
 #define SGX_VARY_DUMP_ENV "SGX_VARY_DUMP"
 /* SGX_DISCARD=1: the SGX544 compiles a fragment discard (off by default) */
 #define SGX_DISCARD_ENV "SGX_DISCARD"
+/* SGX_PDS_MERGE=0: a plain texture2D(s, v) beside a dependent read (or several varyings) is a
+ * dependent read too, as before pds_sample_merge (sgx_compiler.h) */
+#define SGX_PDS_MERGE_ENV "SGX_PDS_MERGE"
 #define SGX_STATE_ROOM 16
 
 static bool
@@ -5299,6 +5302,29 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
    /* the plain samples the PDS performs (sgx544-a31.md round 45), and beside them one
     * four-component varying the same DOUTI iterates (round 47): the varying first in pa, then
     * each texel's registers */
+   if (out->n_iters >= 2 && out->iters[out->n_iters - 1].sample && !out->iters[0].sample &&
+       (out->n_iters > 2 || out->dep_tex_read)) {
+      /* a sample merged after plain F32 iterations (pds_sample_merge): each in pa order, the F32
+       * texel after them (sgx544_primary_merged) */
+      unsigned pa = 0;
+
+      if (out->n_iters - 1 > SGXWS_544_PIXEL_ITERS_MAX)
+         return "it iterates more than four sets beside a sample";
+      for (unsigned k = 0; k + 1 < out->n_iters; k++) {
+         const struct sgx_iter_info *it = &out->iters[k];
+
+         if (it->sample || it->f16 || it->flat || it->pointcoord || it->proj || it->pa != pa ||
+             it->regs != it->comps)
+            return "it iterates beside a sample other than plain F32 sets in pa order";
+         pa += it->regs;
+      }
+      const struct sgx_iter_info *smp = &out->iters[out->n_iters - 1];
+
+      if (smp->f16 || smp->flat || smp->pointcoord || smp->proj || smp->cube || smp->pa != pa ||
+          smp->regs != SGX_TEXEL_F32_REGS)
+         return "its sample beside the iterations is not a plain 2D read returning F32";
+      return NULL;
+   }
    if (out->n_iters && (out->iters[0].sample || out->iters[out->n_iters - 1].sample)) {
       unsigned first = out->iters[0].sample ? 0 : 1, pa = 0;
 
@@ -5517,13 +5543,25 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          so->prog.set_comps544[k] = out->set_comps[k];
    } else {
       if (out->n_iters && (out->iters[0].sample || out->iters[out->n_iters - 1].sample)) {
-         /* the samples the PDS performs, and the one varying it iterates with them, if any */
-         unsigned first = out->iters[0].sample ? 0 : 1;
+         /* the samples the PDS performs, and the varyings it iterates before them, if any (one,
+          * or several with a merged sample, sgx544_primary_merged) */
+         unsigned first = 0;
 
+         while (first < out->n_iters && !out->iters[first].sample)
+            first++;
          so->prog.n_iter544 = first;
-         if (first)
-            so->prog.iter544[0] = (struct sgxws_iter544){
-               out->iters[0].set, out->iters[0].comps, out->iters[0].f16};
+         for (unsigned k = 0; k < first; k++)
+            so->prog.iter544[k] = (struct sgxws_iter544){
+               out->iters[k].set, out->iters[k].comps, out->iters[k].f16};
+         /* a merged sample's dependent reads: their pairs and texels past it, their state words
+          * in sa from the draw's secondary (as below) */
+         if (out->dep_tex_read) {
+            so->prog.pa544 = out->n_pa;
+            so->prog.n_sa544 = MIN2(out->n_dep_sa, SGXWS_544_SA_MAX);
+            so->prog.sa544_base = out->dep_sa_base;
+            memcpy(so->prog.sa544, out->dep_sa, sizeof(so->prog.sa544));
+            memcpy(so->prog.sa544_unit, out->dep_read_unit, sizeof(so->prog.sa544_unit));
+         }
          so->prog.n_sample544 = out->n_iters - first;
          for (unsigned k = first; k < out->n_iters; k++)
             so->prog.sample544[k - first] = (struct sgxws_sample544){
@@ -6304,6 +6342,10 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        * texel ORed with the alpha byte, a solid colour packed here; SGX_CHEAP_COLOUR=0 packs
        * them in the shader as before */
       opts.cheap_colour = !getenv("SGX_CHEAP_COLOUR") || atoi(getenv("SGX_CHEAP_COLOUR")) != 0;
+      /* the PDS samples a plain read beside the dependent ones, merged into the last iteration's
+       * DOUTI (sgx_compiler.h pds_sample_merge; sgx544_primary_merged) */
+      opts.pds_sample_merge = nir->info.stage == MESA_SHADER_FRAGMENT &&
+                              (!getenv(SGX_PDS_MERGE_ENV) || atoi(getenv(SGX_PDS_MERGE_ENV)) != 0);
       /* a fragment program past its window spills pairs to the context's scratch, its base
        * written by the draw's secondary (docs/porting/sgx2-spilling.md); SGX_SPILL=0: not,
        * the program refused as before. Vertex programs don't spill: their window takes far

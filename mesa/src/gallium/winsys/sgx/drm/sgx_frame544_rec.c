@@ -842,7 +842,8 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
 
    /* the draw's pixel programs: samples as the recorder builds them */
    if (fs->n_sample544) {
-      bool mixed = fs->n_iter544 == 1 && fs->n_sample544 == 1;
+      bool mixed = fs->n_iter544 >= 1 && fs->n_iter544 <= SGX544_PRIMARY_DOUTIS_MAX &&
+                   fs->n_sample544 == 1;
 
       for (unsigned k = 0; k < fs->n_sample544 && k < SGX544_PDS_SAMPLES_MAX; k++) {
          const struct sgxws_sample544 *sp = &fs->sample544[k];
@@ -861,13 +862,14 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
       }
       n_samples = fs->n_sample544;
       if (mixed) {
-         const struct sgxws_iter544 *it = &fs->iter544[0];
+         const struct sgxws_iter544 *it = &fs->iter544[fs->n_iter544 - 1];
 
          samples[0].iterate = true;
          samples[0].iter_f16 = it->f16;
          samples[0].iter_set = it->set;
          samples[0].iter_comps = it->comps;
-         sample_regs += it->f16 ? it->comps / 2 : it->comps;
+         for (unsigned k = 0; k < fs->n_iter544; k++)
+            sample_regs += fs->iter544[k].f16 ? fs->iter544[k].comps / 2 : fs->iter544[k].comps;
       }
    }
    unsigned pa_regs = 0;
@@ -877,14 +879,19 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
    if (!n_samples && r->pa_used > pa_regs)
       pa_regs = r->pa_used;
    if (n_samples)
-      pa_regs = sample_regs;
+      pa_regs = MAX2(sample_regs, r->pa_used);
    unsigned fs_temps = r->fs_temps;
    const char *doutu_extra = getenv("SGX_FS_DOUTU_TEMPS_EXTRA");
    const char *window_extra = getenv("SGX_FS_WINDOW_EXTRA");
    unsigned task_temps = fs_temps + (doutu_extra ? (unsigned)atoi(doutu_extra) : 0);
    uint32_t task_w0 = fprint_doutu_temps(task_temps);
 
-   if (n_samples) {
+   if (n_samples && n_iters > 1) {
+      unsigned words = sgx544_primary_merged(task_w0, iters, n_iters - 1, &samples[0], pri,
+                                             &pri_data_words);
+
+      h = sgx_fprint_words(h, pri, words);
+   } else if (n_samples) {
       unsigned words = sgx544_primary_sampled(task_w0, samples, n_samples, pri,
                                               &pri_data_words);
 
@@ -914,9 +921,9 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
 
       win_temps += MIN2((unsigned)atoi(window_extra), room > used ? room - used : 0);
    }
-   unsigned pctl_iters = n_samples
-                            ? (samples[0].iterate && !samples[0].iter_f16 ? 2 : 1)
-                            : n_iters;
+   unsigned pctl_iters = n_samples && n_iters > 1 ? n_iters + 1
+                         : n_samples ? (samples[0].iterate && !samples[0].iter_f16 ? 2 : 1)
+                                     : n_iters;
 
    if (!sgx544_pctl_iterated(win_temps, pa_regs, pctl_iters, &pctl))
       pctl = 0;
@@ -1236,9 +1243,20 @@ s544_draw_bytes(struct sgxws_ctx *c, const struct s544_draw *r, unsigned count,
       pa_regs += r->iters[k].comps;
    if (!r->n_samples && r->pa_used > pa_regs)
       pa_regs = r->pa_used;
-   if (r->n_samples) {
+   if (r->n_samples && r->n_iters > 1) {
+      /* plain iterations, then the last one's DOUTI with the sample, the texel F32 after them;
+       * a dependent read's pairs past it (pa_used) */
+      pa_regs = MAX2(r->sample_regs, r->pa_used);
+      b->n_pri = sgx544_primary_merged(task_w0, r->iters, r->n_iters - 1, &r->samples[0], b->pri,
+                                       &b->pri_data);
+      if (!b->n_pri) {
+         mesa_loge("sgx: SGX544: a fragment program's %u iterations beside a sample are out of "
+                   "range: not drawn", r->n_iters);
+         return -EINVAL;
+      }
+   } else if (r->n_samples) {
       /* a sample's texel is one pa register (packed U8) */
-      pa_regs = r->sample_regs;
+      pa_regs = MAX2(r->sample_regs, r->pa_used);
       b->n_pri = sgx544_primary_sampled(task_w0, r->samples, r->n_samples, b->pri, &b->pri_data);
       if (!b->n_pri) {
          mesa_loge("sgx: SGX544: a fragment program's %u samples are out of range: not drawn",
@@ -1279,8 +1297,9 @@ s544_draw_bytes(struct sgxws_ctx *c, const struct s544_draw *r, unsigned count,
       /* never past the window the field reaches */
       win_temps += MIN2((unsigned)atoi(window_extra), room > used ? room - used : 0);
    }
-   unsigned pctl_iters = r->n_samples ? (r->samples[0].iterate && !r->samples[0].iter_f16 ? 2 : 1)
-                                      : r->n_iters;
+   unsigned pctl_iters = r->n_samples && r->n_iters > 1 ? r->n_iters + 1
+                         : r->n_samples ? (r->samples[0].iterate && !r->samples[0].iter_f16 ? 2 : 1)
+                                        : r->n_iters;
 
    if (!sgx544_pctl_iterated(win_temps, pa_regs, pctl_iters, &b->pctl)) {
       mesa_loge("sgx: SGX544: a fragment program of %u temporaries and %u iterated "
@@ -1607,9 +1626,11 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       return 0;
    }
    if (fs->n_sample544) {
-      /* a program that samples iterates nothing else, but for one varying beside one sample
-       * (one DOUTI does both, round 47) */
-      bool mixed = fs->n_iter544 == 1 && fs->n_sample544 == 1;
+      /* a program that samples iterates nothing else, but for varyings beside one sample: the
+       * last one's DOUTI also samples (round 47), the others are plain DOUTIs before it
+       * (sgx544_primary_merged) */
+      bool mixed = fs->n_iter544 >= 1 && fs->n_iter544 <= SGX544_PRIMARY_DOUTIS_MAX &&
+                   fs->n_sample544 == 1;
 
       if ((fs->n_iter544 && !mixed) || fs->n_sample544 > SGX544_PDS_SAMPLES_MAX || !d->tex) {
          mesa_loge("sgx: SGX544: a fragment program of %u samples and %u iterations: not drawn",
@@ -1626,13 +1647,14 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
          memcpy(r->samples[k].tex, d->tex[k], sizeof(r->samples[k].tex));
       }
       if (mixed) {
-         const struct sgxws_iter544 *it = &fs->iter544[0];
+         const struct sgxws_iter544 *it = &fs->iter544[fs->n_iter544 - 1];
 
          r->samples[0].iterate = true;
          r->samples[0].iter_f16 = it->f16;
          r->samples[0].iter_set = it->set;
          r->samples[0].iter_comps = it->comps;
-         r->sample_regs += it->f16 ? it->comps / 2 : it->comps;
+         for (unsigned k = 0; k < fs->n_iter544; k++)
+            r->sample_regs += fs->iter544[k].f16 ? fs->iter544[k].comps / 2 : fs->iter544[k].comps;
       }
    }
    for (unsigned k = 0; k < fs->n_iter544; k++)

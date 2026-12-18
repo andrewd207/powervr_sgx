@@ -289,6 +289,14 @@ struct sgx_compile_options {
     * predicate tested into p1, then (p1) atst8 [end] ending phase 0 of a two-phase program
     * (docs/porting/cores/usse2-isa.md "discard") */
    bool no_discard;
+   /* USSE2 fragment program: the PDS samples one plain texture2D(s, v) (v a vec2 varying that
+    * nothing else reads) beside up to SGX2_PDS_MERGE_ITERS_MAX other F32 iterations and the
+    * program's dependent reads. Its DOUTI is merged into the last iteration's (the round-47
+    * iterate-and-sample word), the texel returns F32 in the four pa registers after the
+    * iterations, and the coordinate's set takes no pa (the stock jellyfish program's list:
+    * four F32 varyings, then a plain sample of four registers). Off: such a read is dependent
+    * beside a computed one, as before */
+   bool pds_sample_merge;
    /* debug A/B knobs for a spilling fragment program (0: off). spill_min_pa: its pa padded
     * to at least this many with a dummy iteration of its last set (a second DOUTI);
     * spill_max_temps: it spills until its temporaries, the spill pair included, are at
@@ -542,6 +550,9 @@ struct sgx_block {
 #define SGX_TEXEL_F16_REGS 2u
 /* a sample returning F32 beside a highp varying: four registers (round 47, probable) */
 #define SGX_TEXEL_F32_REGS 4u
+/* pds_sample_merge: the iterations a merged sample may follow, one DOUTI each, the sample's
+ * merged into the last (the SGX544 primary's four DOUTIs, sgx544_words.h) */
+#define SGX2_PDS_MERGE_ITERS_MAX 4u
 
 #define SGX_MAX_SAMPLES 256
 

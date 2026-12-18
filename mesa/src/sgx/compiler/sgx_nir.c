@@ -796,6 +796,7 @@ dep_wrap_axis(nir_builder *b, nir_def *c, unsigned mode, unsigned size)
 struct dep_wrap_data {
    const struct sgx_compile_options *o;
    bool all; /* the program has a computed coordinate (or the probe): every 2D read is dependent */
+   const nir_tex_instr *pds; /* the read the PDS samples (pds_sample_merge): not clamped */
 };
 
 static bool
@@ -809,7 +810,7 @@ lower_dep_wrap_instr(nir_builder *b, nir_instr *instr, void *data)
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
 
-   if (ci < 0 || (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl) ||
+   if (tex == d->pds || ci < 0 || (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl) ||
        tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
        tex->is_array || tex->is_shadow || tex->coord_components != 2 ||
        tex->texture_index >= SGX_DEP_TEX_UNITS || !(o->dep_tex_mask >> tex->texture_index & 1) ||
@@ -832,9 +833,15 @@ lower_dep_wrap_instr(nir_builder *b, nir_instr *instr, void *data)
 
 /* (the dependent reads of a draw whose texture words are known) */
 static bool
-lower_dep_wrap(nir_shader *s, const struct sgx_compile_options *o)
+lower_dep_wrap(nir_shader *s, struct sgx_ctx *c)
 {
+   const struct sgx_compile_options *o = c->opts;
    struct dep_wrap_data d = {.o = o, .all = o->dep_force};
+   struct sgx2_pds_merge m = {0};
+
+   /* the read the PDS samples keeps its coordinate as it is: the texture unit wraps it */
+   d.pds = sgx2_pds_merge_pick(c, nir_shader_get_entrypoint(s), &m);
+   c->pds_merge_unit = d.pds ? d.pds->texture_index + 1 : 0;
 
    nir_foreach_function_impl (impl, s) {
       nir_foreach_block (blk, impl) {
@@ -4690,7 +4697,7 @@ sgx_lower(struct sgx_ctx *c)
             type_size_vec4, 0);
    if (c->opts->usse2 && c->opts->dep_tex_words && !c->opts->dep_wrap_off &&
        s->info.stage == MESA_SHADER_FRAGMENT)
-      NIR_PASS(_, s, lower_dep_wrap, c->opts);
+      NIR_PASS(_, s, lower_dep_wrap, c);
    if (c->opts->poly_offset)
       NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_poly_offset,
                nir_metadata_control_flow, (void *)&c->opts->poly_offset);

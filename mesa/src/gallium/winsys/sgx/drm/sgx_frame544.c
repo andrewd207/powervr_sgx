@@ -411,6 +411,52 @@ sgx544_primary_sampled(uint32_t task_w0, const struct sgx544_sample *s, unsigned
    return c;
 }
 
+unsigned
+sgx544_primary_merged(uint32_t task_w0, const struct sgx544_iter *it, unsigned n,
+                      const struct sgx544_sample *s,
+                      uint32_t out[SGX544_PRIMARY_MERGED_WORDS_MAX], unsigned *data_words)
+{
+   static const uint32_t movs[SGX544_PRIMARY_DOUTIS_MAX] = {
+      SGX544_PDS_RAW_DOUTI_FIRST,
+      SGX544_PDS_RAW_DOUTI_SECOND,
+      SGX544_PDS_RAW_DOUTI_THIRD,
+      SGX544_PDS_RAW_DOUTI_FOURTH,
+   };
+   unsigned c = SGX544_MERGED_DATA_WORDS;
+
+   STATIC_ASSERT(SGX544_PRIMARY_MERGED_WORDS_MAX <= SGX544_PRIMARY_SAMPLED_WORDS_MAX);
+   STATIC_ASSERT(SGX544_PRIMARY_DOUTI_FIRST_WORD + SGX544_PRIMARY_DOUTIS_MAX <=
+                 SGX544_MERGED_TEX_WORD);
+   if (!n || n > SGX544_MERGED_PLAIN_MAX || !s->iterate || s->iter_f16 || s->f16 || s->proj ||
+       s->cube)
+      return 0;
+   memset(out, 0, SGX544_PRIMARY_MERGED_WORDS_MAX * sizeof(*out));
+   out[0] = task_w0;
+   out[SGX544_PRIMARY_DOUTU_W1_WORD] = SGX544_DOUTU_W1_RAW_SAMPLED_ITERATED;
+   out[c++] = SGX544_PDS_RAW_DOUTU_SAMPLED;
+   for (unsigned k = 0; k < n; k++) {
+      uint32_t douti = sgx544_douti_word(it[k].set, it[k].comps, false);
+
+      if (!douti)
+         return 0;
+      out[SGX544_PRIMARY_DOUTI_FIRST_WORD + k] = douti;
+      out[c++] = movs[k] | FIELD_PREP(SGX544_PDS_DOUTI_REGS_MASK, it[k].comps - 1);
+   }
+   uint32_t merged = sgx544_douti_iter_sample_word_prec(s->iter_set, s->iter_comps, s->set, false);
+
+   if (!merged)
+      return 0;
+   out[SGX544_PRIMARY_DOUTI_FIRST_WORD + n] = merged;
+   out[c++] = movs[n] | FIELD_PREP(SGX544_PDS_DOUTI_REGS_MASK, s->iter_comps - 1) |
+              FIELD_PREP(SGX544_PDS_DOUTI_TEXEL_REGS_MASK, SGX544_SAMPLE_F32_REGS - 1);
+   memcpy(out + SGX544_MERGED_TEX_WORD, s->tex, sizeof(s->tex));
+   out[SGX544_MERGED_TEX_WORD + SGX544_TEX_T3_INDEX] = sgx544_tex_t3_f16(s->tex[SGX544_TEX_T3_INDEX]);
+   out[c++] = SGX544_PDS_RAW_DOUTT_ROW2 |
+              FIELD_PREP(SGX544_PDS_DOUTT_RETURN_MASK, SGX544_PDS_DOUTT_RETURN_VAL_F32);
+   out[c++] = SGX544_PDS_RAW_HALT;
+   *data_words = SGX544_MERGED_DATA_WORDS;
+   return c;
+}
 /*
  * The pixel-event program's operands (docs/PDS.md; sgx544-a31.md, "Sixth
  * round"): a src1 operand counts 16-bit halves, so 2 * w is DS0 word w; a

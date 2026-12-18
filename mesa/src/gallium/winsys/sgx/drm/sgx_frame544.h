@@ -327,6 +327,15 @@ uint32_t sgx544_tex_t3_f16(uint32_t t3);
 unsigned sgx544_primary_sampled(uint32_t task_w0, const struct sgx544_sample *s, unsigned n,
                                 uint32_t out[SGX544_PRIMARY_SAMPLED_WORDS_MAX],
                                 unsigned *data_words);
+/* The primary program of a task that iterates n F32 sets (1 to SGX544_MERGED_PLAIN_MAX) and then
+ * one more beside a sample (s->iterate: set s->iter_set iterated F32, the coordinate from s->set,
+ * the texel F32): sgx544_words.h, "a sample merged after plain iterations". The texel lands in the
+ * four pa registers after every iteration's. Its words, 0 if out of range; *data_words the data's
+ * size */
+unsigned sgx544_primary_merged(uint32_t task_w0, const struct sgx544_iter *it, unsigned n,
+                               const struct sgx544_sample *s,
+                               uint32_t out[SGX544_PRIMARY_MERGED_WORDS_MAX],
+                               unsigned *data_words);
 /* a primary program's state word: the address and its data words over 4 */
 uint32_t sgx544_pds_sized_word(uint32_t pds_va, unsigned data_words);
 

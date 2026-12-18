@@ -1742,6 +1742,40 @@ test_region_keep(void)
    keep_check("keep, 256 x 256 middle", T_SMALL_PX, T_SMALL_PX, 3, 3, 5, 5);
 }
 
+
+/* A sample merged after plain iterations (sgx544_words.h, "a sample merged after plain
+ * iterations"): jellyfish's shape, three F32 vec4 sets as round 47's group 4 iterates them
+ * (their DOUTI and MOVS words), the fourth set's DOUTI the round-47 iterate-and-sample word at
+ * data word 6, the texture at 8-11 with T3's return bit, the DOUTT reading rows 2 for F32.
+ * Provisional words: the tablet runs decide them (research/runs-2026-12-18/pds). */
+static void
+test_merged(void)
+{
+   uint32_t w[SGX544_PRIMARY_MERGED_WORDS_MAX];
+   unsigned n, data = 0;
+   const uint32_t task = 0x07001234u;
+   const struct sgx544_iter plain[3] = {{0, 4}, {1, 4}, {2, 4}};
+   struct sgx544_sample s = {.set = 4, .iterate = true, .iter_set = 3, .iter_comps = 4,
+                             .tex = {0x07fe0090, 0x4c03f03f, 0x00200000, 0x00002000}};
+   static const uint32_t gold[] = {
+      0x07001234, 0x0000000e, 0x00000000, 0x0dc0000f,
+      0x0dc0100f, 0x0dc0200f, 0x0fc03904, 0x00000000,
+      0x07fe0090, 0x4c03f03f, 0x00200000, 0x80002000,
+      0x070001b5, 0x07040c32, 0x07041132, 0x07041632, 0x07081bf2, 0x07082034, 0xaf000000,
+   };
+
+   n = sgx544_primary_merged(task, plain, 3, &s, w, &data);
+   compare("merged primary, three sets and a sampling fourth", w, n, gold, ARRAY_LEN(gold), NULL);
+   check("merged data words", data, SGX544_MERGED_DATA_WORDS);
+   n = sgx544_primary_merged(task, plain, 1, &s, w, &data);
+   check("merged, one plain set: words", n, SGX544_MERGED_DATA_WORDS + SGX544_MERGED_CODE_FIXED + 1);
+   check("merged, one plain set: the merged DOUTI at word 4", w[4], 0x0fc03904);
+   check("merged, one plain set: its MOVS", w[SGX544_MERGED_DATA_WORDS + 2], 0x07041132 | 0xc0);
+   check("merged, no plain set: refused (sgx544_primary_sampled's)", sgx544_primary_merged(task, plain, 0, &s, w, &data), 0);
+   check("merged, four plain sets: refused", sgx544_primary_merged(task, plain, 4, &s, w, &data), 0);
+   s.iter_f16 = true;
+   check("merged, an F16 set: refused", sgx544_primary_merged(task, plain, 3, &s, w, &data), 0);
+}
 int
 main(void)
 {
@@ -1749,6 +1783,7 @@ main(void)
    test_limm_memo();
    test_iterated();
    test_sampled();
+   test_merged();
    test_depth();
    test_load();
    test_frame();

@@ -382,6 +382,7 @@ struct s2_layout {
 
 /* the textures a pixel task samples (SGX544_PDS_SAMPLES_MAX) */
 #define S2_SAMPLES_MAX 2u
+#define S2_ITERS_MAX 16u /* sgx_ctx.iters, the iteration list */
 
 /*
  * A dependent read (a sample at a computed coordinate), the form that ran on the hardware
@@ -529,6 +530,14 @@ struct s2_ctx {
    bool texel_f16;
    bool texel_u8; /* a texel of several samples read as numbers, unpacked from U8 */
    bool all_dep; /* some read has a computed coordinate: every read of the program is dependent */
+   /* pds_sample_merge (s2_plan_pds_merge): the plain read the PDS samples beside the other
+    * iterations and the dependent reads (every other read stays one), NULL none; its
+    * coordinate's iteration; each other iteration's pa in the PDS's layout (in list order,
+    * the coordinate's set left out), and their registers, after which the texel comes */
+   nir_tex_instr *pds_tex;
+   int pds_coord_iter;
+   uint8_t pds_iter_pa[S2_ITERS_MAX];
+   unsigned pds_others_regs;
    int texel_conv[S2_SAMPLES_MAX][S2_VEC4];
    int texel_hi[S2_SAMPLES_MAX]; /* the vreg holding a texel's second register (B, A), -1: not copied */
    int dep_conv[S2_DEP_READS_MAX][S2_VEC4]; /* a dependent read's byte as F32, per read */
@@ -818,7 +827,7 @@ s2_copy_cacheable(struct s2_ctx *s, const struct s2_ref *r)
       return true;
    case S2_PA:
       /* (a dependent read writes its coordinate and texel pairs in pa) */
-      return !s->all_dep;
+      return !s->all_dep && !s->pds_tex;
    case S2_V:
       return s2_vreg(s, r->n)->ssa;
    default:
@@ -5026,13 +5035,15 @@ s2_dep_texel_is_colour(const struct s2_ctx *s, nir_tex_instr *tex)
    return true;
 }
 
+static unsigned s2_pds_merge_pa(const struct s2_ctx *s);
+
 static void
 s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
 {
    struct sgx_ctx *c = s->c;
    unsigned unit = tex->texture_index;
 
-   if (s->n_samples) {
+   if (s->n_samples && !s->pds_tex) {
       sgx_fail(c, "USSE2: a dependent read after a plain sample (a program's reads are all made "
                   "dependent when one is, and this one was not seen as one beforehand)");
       return;
@@ -5070,8 +5081,9 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
                     !s2_dep_texel_is_colour(s, tex);
    const unsigned regs = MAX2(coord_regs + lod_regs, f32 ? S2_DEP_F32_REGS : 0);
    /* (the smp writes its texel over pa0, so only when no varying is read after it) */
-   const unsigned pa_base = ALIGN_POT(c->n_pa_inputs, S2_DEP_COORD_REGS);
-   unsigned pa = c->opts->dep_pa0 && s->dep_pa0_ok && !s->n_dep && !cube && !lod_regs &&
+   /* (a merged PDS sample: past its iterations and texel, s2_pds_merge_pa) */
+   const unsigned pa_base = ALIGN_POT(s->pds_tex ? s2_pds_merge_pa(s) : c->n_pa_inputs, S2_DEP_COORD_REGS);
+   unsigned pa = c->opts->dep_pa0 && s->dep_pa0_ok && !s->n_dep && !cube && !lod_regs && !s->pds_tex &&
                        c->n_pa_inputs <= S2_DEP_COORD_REGS
                     ? 0
                     : MAX2(pa_base, s->dep_pa_next);
@@ -5239,6 +5251,160 @@ s2_any_computed_coord(nir_function_impl *impl)
    return false;
 }
 
+/* the first pa register an input load reads (all its components consecutive, F32), or -1 */
+static int
+s2_input_pa(const struct sgx_ctx *c, const nir_intrinsic_instr *in)
+{
+   const nir_src *off = &in->src[in->intrinsic == nir_intrinsic_load_input ? 0 : 1];
+
+   if (!nir_src_is_const(*off))
+      return -1;
+   uint32_t o = nir_src_as_uint(*off);
+   unsigned slot = nir_intrinsic_io_semantics(in).location +
+                   (o >= 0x10000 ? (uint32_t)uif(o) : o);
+   unsigned at = slot * S2_VEC4 + nir_intrinsic_component(in);
+
+   if (at + in->def.num_components > ARRAY_SIZE(c->in_reg))
+      return -1;
+   int r = c->in_reg[at];
+
+   for (unsigned j = 0; j < in->def.num_components; j++)
+      if (c->in_reg[at + j] != r + (int)j || c->in_hi[at + j] >= 0)
+         return -1;
+   return r < 0 || (r & (SGX_IN_HALF | SGX_IN_U8)) ? -1 : r;
+}
+
+static bool
+s2_is_input_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+
+   return op == nir_intrinsic_load_input || op == nir_intrinsic_load_interpolated_input;
+}
+
+/*
+ * pds_sample_merge: pick the read the PDS samples in a program whose other reads are dependent
+ * (or that iterates several other varyings): a texture2D(sampler2D, v) whose v is a vec2 set of
+ * its own, loaded once and read by that sample alone, beside 1 to SGX2_PDS_MERGE_ITERS_MAX other
+ * plain F32 iterations, in a program with no discard. The other iterations keep their list order
+ * in pa without the coordinate's registers, and the texel (F32, four registers) follows them
+ * (s2_sample_layout). lower_dep_wrap (sgx_nir.c) leaves the read it picks unclamped, the backend
+ * picks it again (the same read: nothing between them changes what is tested here).
+ */
+nir_tex_instr *
+sgx2_pds_merge_pick(const struct sgx_ctx *c, nir_function_impl *impl, struct sgx2_pds_merge *m)
+{
+   nir_tex_instr *pick = NULL;
+   int coord = -1;
+
+   if (!c->opts->pds_sample_merge || c->stage != MESA_SHADER_FRAGMENT || c->opts->dep_force ||
+       c->n_iters < 2 || c->n_iters > S2_ITERS_MAX)
+      return NULL;
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+
+            if (op == nir_intrinsic_terminate || op == nir_intrinsic_terminate_if ||
+                op == nir_intrinsic_demote || op == nir_intrinsic_demote_if)
+               return NULL; /* (a discard's two phases share the list: not with this) */
+         }
+         if (instr->type != nir_instr_type_tex || pick)
+            continue;
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+
+         if (tex->op != nir_texop_tex || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+             tex->is_array || tex->is_shadow || ci < 0 || tex->num_srcs != 1 ||
+             tex->coord_components != 2 || tex->def.num_components != S2_VEC4 ||
+             tex->def.bit_size != 32)
+            continue;
+         nir_instr *def = nir_def_instr(tex->src[ci].src.ssa);
+
+         if (!s2_is_input_load(def) || !list_is_singular(&tex->src[ci].src.ssa->uses))
+            continue;
+         int pa = s2_input_pa(c, nir_instr_as_intrinsic(def));
+
+         for (unsigned k = 0; pa >= 0 && k < c->n_iters; k++) {
+            const struct sgx_iter *it = &c->iters[k];
+
+            if ((int)it->pa == pa && it->comps == 2 && !it->f16 && !it->flat &&
+                !it->pointcoord && !it->colour && !it->sample && !it->proj) {
+               pick = tex;
+               coord = (int)k;
+            }
+         }
+      }
+   }
+   if (!pick)
+      return NULL;
+   /* nothing else reads the coordinate's registers */
+   const struct sgx_iter *ci = &c->iters[coord];
+   nir_instr *coord_def =
+      nir_def_instr(pick->src[nir_tex_instr_src_index(pick, nir_tex_src_coord)].src.ssa);
+
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         if (!s2_is_input_load(instr) || instr == coord_def)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         int pa = s2_input_pa(c, in);
+
+         if (pa < 0 || (pa < (int)(ci->pa + ci->comps) &&
+                        pa + (int)in->def.num_components > (int)ci->pa))
+            return NULL;
+      }
+   }
+   /* the other iterations: plain F32 sets, one DOUTI each */
+   unsigned others = 0, regs = 0;
+
+   for (unsigned k = 0; k < c->n_iters; k++) {
+      const struct sgx_iter *it = &c->iters[k];
+
+      if ((int)k == coord)
+         continue;
+      if (it->f16 || it->flat || it->pointcoord || it->colour || it->sample || it->proj ||
+          !it->comps || it->comps > S2_VEC4)
+         return NULL;
+      m->iter_pa[k] = (uint8_t)regs;
+      regs += it->comps;
+      others++;
+   }
+   if (!others || others > SGX2_PDS_MERGE_ITERS_MAX)
+      return NULL;
+   /* the existing forms cover a lone sample and one varying beside it without dependent reads */
+   if (!s2_any_computed_coord(impl) && others < 2)
+      return NULL;
+   m->coord_iter = coord;
+   m->others_regs = regs;
+   return pick;
+}
+
+static void
+s2_plan_pds_merge(struct s2_ctx *s, nir_function_impl *impl)
+{
+   struct sgx2_pds_merge m = {0};
+
+   s->pds_tex = sgx2_pds_merge_pick(s->c, impl, &m);
+   s->pds_coord_iter = s->pds_tex ? m.coord_iter : -1;
+   s->pds_others_regs = m.others_regs;
+   memcpy(s->pds_iter_pa, m.iter_pa, sizeof(s->pds_iter_pa));
+   /* the read lower_dep_wrap left unclamped is this one (or none was, with no texture words) */
+   if (s->c->pds_merge_unit && (!s->pds_tex || s->pds_tex->texture_index + 1 != s->c->pds_merge_unit))
+      sgx_fail(s->c, "USSE2: the merged PDS sample is not the read the wrap lowering left to the PDS");
+}
+
+
+/* the pa registers a merged sample's program fills before its dependent reads' pairs: the other
+ * iterations and the texel, or what the compiler's list took if more */
+static unsigned
+s2_pds_merge_pa(const struct s2_ctx *s)
+{
+   return MAX2(s->pds_others_regs + SGX_TEXEL_F32_REGS, s->c->n_pa_inputs);
+}
+
 static bool
 s2_src_is_input(nir_src *src, void *data)
 {
@@ -5322,8 +5488,19 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
             it = i;
       }
    }
-   /* a read with a bias or an lod, or at a computed coordinate, or beside one: smp (a cube's is the 3d form) */
-   if (lodded || !it || s->all_dep) {
+   /* a read with a bias or an lod, or at a computed coordinate, or beside one: smp (a cube's is the 3d form);
+    * a merged PDS sample (s2_plan_pds_merge) stays the PDS's, every other read is smp */
+   if (tex == s->pds_tex) {
+      s->samples[s->n_samples].set = c->iters[s->pds_coord_iter].set;
+      s->samples[s->n_samples].unit = tex->texture_index;
+      s->samples[s->n_samples].cube = false;
+      s->samples[s->n_samples].mode = S2_SMP_F32; /* beside F32 iterations (round 47) */
+      s->mixed = true;
+      s->vals[tex->def.index].kind = S2_VAL_TEXEL;
+      s->vals[tex->def.index].n = s->n_samples++;
+      return;
+   }
+   if (lodded || !it || s->all_dep || s->pds_tex) {
       s2_emit_dep_tex(s, tex, ci);
       return;
    }
@@ -7875,6 +8052,9 @@ s2_pixel_pa_regs(struct s2_ctx *s)
 static unsigned
 s2_pixel_pa_regs_used(struct s2_ctx *s)
 {
+   /* a merged sample: the other iterations, the texel, then the dependent reads' pairs */
+   if (s->pds_tex)
+      return MAX2(s->pds_others_regs + SGX_TEXEL_F32_REGS, s->pa_extra);
    if (s->n_samples) {
       unsigned mode = s->samples[0].mode;
       unsigned regs = mode == S2_SMP_F32 ? SGX_TEXEL_F32_REGS
@@ -7908,6 +8088,39 @@ s2_sample_layout(struct s2_ctx *s)
    struct sgx_ctx *c = s->c;
    unsigned others = 0, colour_start = 0, colour_regs = 0;
 
+   if (s->pds_tex) {
+      /* a merged sample (s2_plan_pds_merge): the other iterations move down over the
+       * coordinate's registers, the texel follows them; the dependent reads' pairs are past
+       * both already (s2_pds_merge_pa) */
+      s->colour_regs = s->pds_others_regs;
+      list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+         if (i->kind != S2_INS_ALU)
+            continue;
+         for (unsigned j = 0; j <= ARRAY_SIZE(i->src); j++) {
+            struct s2_ref *r = j < ARRAY_SIZE(i->src) ? &i->src[j] : &i->dst;
+
+            if (r->file != S2_PA)
+               continue;
+            if (r->n >= S2_TEXEL_PA_TAG) {
+               r->n = s->pds_others_regs + r->n - S2_TEXEL_PA_TAG;
+               continue;
+            }
+            if (r->n >= c->n_pa_inputs)
+               continue;
+            unsigned k = 0;
+
+            while (k < c->n_iters &&
+                   !(r->n >= c->iters[k].pa && r->n < c->iters[k].pa + c->iters[k].comps))
+               k++;
+            if (k == c->n_iters || (int)k == s->pds_coord_iter) {
+               sgx_fail(c, "USSE2: a merged sample's program names its coordinate's registers");
+               return false;
+            }
+            r->n = s->pds_iter_pa[k] + r->n - c->iters[k].pa;
+         }
+      }
+      return true;
+   }
    for (unsigned k = 0; k < c->n_iters; k++) {
       bool coord = false;
 
@@ -8880,14 +9093,33 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
                      "F16 return words are not known)");
          return -1;
       }
-      if (mixed) {
+      unsigned first = mixed ? 1 : 0;
+
+      if (s->pds_tex) {
+         /* a merged sample: the other iterations in list order, then the sample (its DOUTI
+          * merged into the last one's), with the dependent reads' words beside them */
+         first = 0;
+         for (unsigned k = 0; k < c->n_iters; k++) {
+            const struct sgx_iter *it = &c->iters[k];
+
+            if ((int)k == s->pds_coord_iter)
+               continue;
+            out->iters[first++] = (struct sgx_iter_info){
+               .set = it->set, .comps = it->comps, .pa = s->pds_iter_pa[k], .regs = it->comps,
+            };
+         }
+         out->dep_tex_read = s->dep_units;
+         out->dep_sa_base = s->dep_sa_base;
+         out->n_dep_sa = s->n_dep_sa;
+         memcpy(out->dep_sa, s->dep_sa, sizeof(out->dep_sa));
+         memcpy(out->dep_read_unit, s->dep_read_unit, sizeof(s->dep_read_unit));
+      } else if (mixed) {
          const struct sgx_iter *it = &c->iters[s->mixed_iter];
 
          out->iters[0] = (struct sgx_iter_info){
             .set = it->set, .comps = it->comps, .pa = 0, .regs = s->colour_regs, .f16 = it->f16,
          };
       }
-      unsigned first = mixed ? 1 : 0;
 
       out->n_pa = s2_pixel_pa_regs(s);
       out->n_iters = first + s->n_samples;
@@ -9051,6 +9283,7 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
    s.all_dep = c->opts->dep_force || s2_any_computed_coord(impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
    s.dep_pa0_ok = s2_no_input_after_tex(impl);
+   s2_plan_pds_merge(&s, impl);
    s2_plan_layouts(&s, impl);
    s2_plan_iregs(&s, impl);
    s2_emit_cf_list(&s, &impl->body);

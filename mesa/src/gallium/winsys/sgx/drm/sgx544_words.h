@@ -477,6 +477,28 @@
 #define SGX544_PDS_STATE_DATA_MASK         GENMASK(31, 27)
 #define SGX544_PDS_STATE_DATA_UNIT_WORDS   4u
 
+/* ---- a sample merged after plain iterations (sgx544_primary_merged) ------
+ *
+ * A pixel task that iterates several F32 sets and samples one texture at another set's
+ * coordinate (sm_jelly's jellyfish: four F32 varyings and the colour map; the stock list is
+ * four F32 entries, then a plain sample of four registers): the plain sets' DOUTIs as an
+ * iterating primary's (data words 3 on, their MOVS words), the last set's DOUTI the
+ * iterate-and-sample word of round 47 (its F32 form, MOVS b4-5 the set's registers less one,
+ * b6-7 the texel's), then a DOUTT of the texture's four words from data word 8 (src1 row 2,
+ * then src2 row 2: DS0 words 4, 5 and DS1 words 4, 5, as the first DOUTT reads row 1's), its
+ * b4-5 the F32 return. The texel lands in the four pa registers after every iteration's.
+ */
+#define SGX544_MERGED_PLAIN_MAX            (SGX544_PRIMARY_DOUTIS_MAX - 1u)
+#define SGX544_MERGED_TEX_WORD             8u
+#define SGX544_MERGED_DATA_WORDS           12u
+#define SGX544_MERGED_CODE_FIXED           4u  /* the DOUTU, the merged DOUTI, the DOUTT, HALT */
+#define SGX544_PRIMARY_MERGED_WORDS_MAX \
+   (SGX544_MERGED_DATA_WORDS + SGX544_MERGED_CODE_FIXED + SGX544_MERGED_PLAIN_MAX)
+#define SGX544_PDS_RAW_DOUTT_ROW2          0x07082004u /* data words 8-11 */
+#define SGX544_PDS_DOUTI_TEXEL_REGS_MASK   GENMASK(7, 6) /* the merged DOUTI: texel registers - 1 */
+#define SGX544_PDS_DOUTT_RETURN_MASK       GENMASK(5, 4)
+#define SGX544_PDS_DOUTT_RETURN_VAL_F32    3u
+
 /* ---- the pixel-event program -------------------------------------------- */
 
 /*

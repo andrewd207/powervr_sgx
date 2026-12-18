@@ -171,6 +171,9 @@ struct sgx_ctx {
    struct sgx_iter iters[16];
    unsigned n_iters;
    unsigned n_pa_inputs;
+   /* pds_sample_merge: the texture unit + 1 of the read lower_dep_wrap left to the PDS
+    * (sgx2_pds_merge_pick), 0 none */
+   unsigned pds_merge_unit;
    unsigned psize_reg, n_out_regs;
    /* vertex: user clip distances 0..n_clip-1, one fdpc each into
     * o<clip_o + p> and cp<p> */
@@ -286,6 +289,16 @@ int sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out);
 /* the USSE2 backend's liveness checks on hand-built programs (sgx2_compile_test):
  * the number that failed, the first one's description in msg */
 unsigned sgx2_liveness_selftest(char *msg, size_t n);
+/* pds_sample_merge (sgx2_compile.c): the read the PDS samples beside the other iterations, or
+ * NULL; m gets the coordinate's iteration, each other iteration's pa and their registers */
+struct sgx2_pds_merge {
+   int coord_iter;
+   unsigned others_regs;
+   uint8_t iter_pa[16];
+};
+struct nir_function_impl;
+struct nir_tex_instr *sgx2_pds_merge_pick(const struct sgx_ctx *c, struct nir_function_impl *impl,
+                                          struct sgx2_pds_merge *m);
 int sgx_finish_program(struct sgx_ctx *c, struct sgx_shader *out);
 int sgx_encode_ins(struct sgx_ctx *c, const struct sgx_ins *i, uint64_t *w);
 unsigned sgx_ins_lanes(const struct sgx_ctx *c, const struct sgx_ins *i);

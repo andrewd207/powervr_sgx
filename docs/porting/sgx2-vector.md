@@ -492,9 +492,141 @@ fmad4 changes none of them (the same words with `nofmad4`).
 - The assembler and disassembler take fmad4 (`.p<code>`); fourteen probe words
   are in `usse2.txt` with their results, and the fuzz round trip passes.
 
+## Stage 3: sa from bank 3, and chains in the internal registers
+
+The spec side answered questions 1, 5, 6, 7 and most of 9 below (usse2-isa.md
+"Internal registers i0-i3", from the reference compiler's words). Two debug
+knobs use the answers. Neither has run on the hardware, so both are off by
+default (the probes and the tablet plan are in
+`research/runs-2026-12-17/vec/iregs-plan.md`).
+
+### pairsa
+
+`SGX_COMPILER_DEBUG=pairsa` (or `pair_sa` in the options):
+
+- fma's srcb and addend, class 0x01's srcb and addend, and class 0x03's A read
+  sa straight from bank 3 (`b3_<n>`) instead of copying a uniform to r first;
+- fma's srca has no bank 3, so a factor it can't take moves to srcb;
+- a literal a pair operand needs is an sa slot the driver fills (constant
+  record format 0x11, `k` 0xffff, the value in the record), from an even
+  register, so a broadcast reads lane x of it.
+
+The vertex programs lose their matrix copies (shading-blinn's 51 words to 21).
+The pixel programs lose their limms (w 46 to 37).
+
+### iregs
+
+`SGX_COMPILER_DEBUG=iregs` (or `iregs`). Each word below is one four-lane word
+into i0-i2:
+
+- a vec4 fmul or fadd is class 0x01 with h9-11 = 7. srcb is any four lanes of a
+  run or of an internal register. The addend is one register, or an internal
+  register by its h12-15 code (0-3, 4, 9, 10);
+- a multiply-add is class 0x03 with h9-10 = 3. B and C are internal registers
+  with five-bit codes, A is a run, an internal register or one register;
+- a multiply-add can also be a class 0x01 multiply and then an add, when that
+  takes fewer words.
+
+A source a word can't read is staged into a scratch internal register first:
+
+- by movi, from r or pa;
+- otherwise by 1.0 times the value in class 0x01, whose srcb takes any lanes
+  and applies the modifiers.
+
+`s2_plan_iregs` keeps a vec4 result internal while all of these hold:
+
+- every use is such an op in the same block;
+- nothing comes between the result and its last use that might overwrite i0-i3:
+  - a texture sample;
+  - a branch;
+  - an intrinsic other than an input or register read;
+  - an ffma or dot that the pair paths stage through i0/i1;
+- at every op, the live internal values, the op's scratch and its result fit
+  in i0-i2.
+
+When a register runs short, the plan drops a value and starts over. The op
+whose result goes on to anything else writes its pairs straight from the
+internal values. With two internal sources, it works in four lanes and then
+copies the result out as 1.0 times it.
+
+The program is compiled without iregs as well, and s2_cost keeps the better
+of the two. `iregscross` keeps values across samples, which is what the
+clobber probe needs.
+
+Encoding notes:
+
+- In a pair-numbered field, i<n> is r(120 + 2n). movi still names i<n> as
+  r(124 + n).
+- Class 0x03's B register bit 1 is l29.
+
+### Counts against the reference compiler
+
+Pixel programs from `sgx_pcrepro`, each given as words/window/estimate. The
+window is temporaries plus pa, rounded to fours; the estimate is s2_cost's.
+The reference compiler's column is words/temporaries, and its time is ms per
+frame on the tablet (`stock-mini/session2`).
+
+| shader | reference | ref ms | default | pairsa | pairsa,iregs |
+|---|---|---|---|---|---|
+| r03 | 23/8 | | 43/28/43 | 35/20/35 | 29/16/29 |
+| r05 | 39/16 | 14.1 | 67/36/67 | 55/28/55 | 50/24/50 |
+| r08 | 68/32 | | 102/48/204 | 87/40/174 | 82/36/82 |
+| r10 | 77/40 | 27.0 | 122/56/244 | 107/48/214 | 103/44/206 |
+| r14 | 106/64 | 36.9 | 162/72/972 | 147/64/882 | 145/60/870 |
+| t28 | 29/20 | 11.1 | 114/36/205 | 100/36/180 | 89/32/160 |
+| t36 | 41/28 | | 145/44/1566 | 128/44/461 | 110/40/396 |
+| w | 21/0 | 8.1 | 46/32/46 | 37/16/37 | 24/8/24 |
+| w1n | 28/4 | 23.0 | 108/24/108 | 91/20/91 | 70/20/70 |
+| w4n | 43/8 | 94.1 | 250/36/1350 | 227/28/1226 | 206/28/1112 |
+
+The reference times and the cost model disagree:
+
+- The reference programs run at 0.35 to 0.39 ms a word whatever their
+  temporaries:
+  - r05 at 16 temporaries;
+  - r10 at 40;
+  - r14 at 64.
+- Our register sweep slowed to 0.72 ms a word past a window of 36.
+- So the slowdown past 36 belongs to our programs or our window setup, not to
+  the hardware. The tablet plan's A/B checks this. If it holds, the model's
+  window term goes.
+
+With dependent reads, the reference runs 0.82 ms a word (w1n) and 2.19 ms a
+word (w4n).
+
+What is still between us and the reference compiler:
+
+- **w (24 against 21).** The reference reads `t.yzwx` and `t.wxyz` by
+  renaming lanes (the pack's swizzle makes up for them). Its codes have no
+  rotate, so ours costs a 1.0-times fix or a split, about one word a step.
+- **r03-r14.** These hold more live vec4 values than i0-i2. The reference
+  keeps the rest in r and moves runs between r and the internal registers with
+  class 0x08. Ours drops those values to pairs, so every op that reads one
+  becomes two pair words.
+- **The texture shaders.** Their texel unpacking is not touched here, and it
+  is most of their words.
+
+### Checks
+
+`usse_sim.py`:
+
+- bank 3 reads sa;
+- `--compare` takes each program's constant map (`.consts` beside the code)
+  and places every uniform component and literal where that program reads it;
+- the four-lane forms: r120 + 2n in a pair field is i<n>, class 0x01's four
+  selects and h12-15, and class 0x03's four-lane codes;
+- two new self-tests, 29 in all.
+
+Every program of the regsweep, glmark2 and Weston sets was run against the
+plain build: 80 of 80 agree for each of pairsa, iregs, and pairsa,iregs.
+
+`sgx2_compile_test` has two new tests: `pair_sa_reads_literals_from_bank_3`
+and `iregs_chain_is_four_lane_words`.
+
 ## Encoding questions
 
-Each would unlock a further cut. They are written for the spec side. Answered
+Questions 1, 5, 6, 7 and 9 have spec-side answers now (stage 3 above). The
+tablet probes for them are still to run. Each would unlock a further cut. They are written for the spec side. Answered
 since the first list: class 0x01's h7-8 is a write mask and its destination
 takes bank o (the probes above; both used); the float classes have no repeat
 (the page).

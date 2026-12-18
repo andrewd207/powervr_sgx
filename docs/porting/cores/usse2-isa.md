@@ -3819,6 +3819,37 @@ from the named register works on hardware once the texel lands.
 test's solid-colour fill applies only inside its ETC1 branch, so `bias=B` cannot yet
 tell levels apart. Rerun after DN is fixed and the fill is moved.
 
+### 0x1c on hardware: the return format (C 2026-12-18)
+
+**Status: hardware, 2026-12-18, our own programs only.** `sgx_tri544 tex=rgba8888
+size=4x4 op=dep` (nearest, a computed coordinate over every texel), with the smp's h12-15
+set by `SGX_DEP_SMP_MASK` and one register past the read's destination written to o0 as
+it is (`SGX_DEP_RAW=k`). Runs: `research/runs-2026-12-18/jgap/res/p1`-`p11`.
+
+**h12-15 picks the format the texel comes back in (confirmed):**
+
+| h12-15 | registers from the destination | contents |
+|---|---|---|
+| 0 | 1 | packed U8, stored byte order (the section above) |
+| 0x4 | 1 | the same, word for word |
+| 0x8 | 2 | F16 pairs: bytes 0 and 1 in the first (low half byte 0), bytes 2 and 3 in the second |
+| 0xc | 4 | F32: byte k in register k |
+
+- The float forms hold each byte's **value 0-255**, not 0-1: texel (0,0), stored B 0xb5,
+  G 0xa5, R 0x03, A 0xb9, read back as 181.0, 165.0, 3.0, 185.0 in pa+0..pa+3 with 0xc,
+  and as halves 0x59a8 (181) and 0x5928 (165) in pa+0 with 0x8. Every texel of the 4x4
+  agreed. So a channel is its register times 1/255.
+- The order is the stored one, as with U8: for our BGRA copy of an RGBA texture the shader's
+  red is register 2.
+- T3 b31 (the PDS's F16 return) does nothing to a dependent read: with T3 0x80002000 the
+  packed register was word for word the run without it.
+- This is the stock compiler's mark (the oracle sections above: 0xc on a texel taken into
+  a general register as floats). The read takes four (or two) registers from its
+  destination, so the compiler gives each read that many pa registers.
+
+**Open:** formats other than RGBA8888 and the linear filter in the float forms (the
+driver's `op=dep` runs check them against the CPU reference); the cube's float return.
+
 ## Newer compilers (1.17)
 
 The tablet's compiler for this core is rev 115 of the 1.9 driver. TI ships a newer

@@ -78,6 +78,10 @@
 #define BENCH_REC_FIRST_CAP   256u
 /* the check's frames of each scene it runs */
 #define BENCH_CHECK_FRAMES    6u
+/* the vertex task's attribute registers the input check reads, and its FNV-1a hash */
+#define BENCH_INPUT_REGS_MAX  32u
+#define BENCH_INPUT_HASH_START 0xcbf29ce484222325ull
+#define BENCH_INPUT_HASH_PRIME 0x100000001b3ull
 
 /* ---- the fake device ---- */
 
@@ -95,6 +99,13 @@ static bool bench_rec;
 static uint64_t *rec_words;
 static unsigned rec_n, rec_cap;
 static const struct sgxws_kif fake_kif;
+/* the fake's buffers, to read the GPU's view of memory (a vertex DMA, an index read) */
+struct fake_bo_rec {
+   uint32_t va, size;
+   uint8_t *map;
+};
+static struct fake_bo_rec *fake_bos;
+static unsigned fake_n_bos, fake_bos_cap;
 
 static uint32_t
 align_up(uint32_t v, uint32_t a)
@@ -126,7 +137,23 @@ fake_bo_alloc(struct sgxws_dev *d, struct sgxws_bo *bo, enum sgx_heap heap, uint
    impl->size = sz;
    bo->va = va;
    bo->impl = impl;
+   if (fake_n_bos == fake_bos_cap) {
+      fake_bos_cap = fake_bos_cap ? fake_bos_cap * 2 : BENCH_REC_FIRST_CAP;
+      fake_bos = realloc(fake_bos, fake_bos_cap * sizeof(*fake_bos));
+   }
+   if (fake_bos)
+      fake_bos[fake_n_bos++] = (struct fake_bo_rec){va, sz, (uint8_t *)bo->map};
    return 0;
+}
+
+/* the CPU address of GPU address va, n bytes from it in one buffer; NULL past them */
+static const void *
+fake_cpu(uint32_t va, uint32_t n)
+{
+   for (unsigned i = 0; i < fake_n_bos; i++)
+      if (va >= fake_bos[i].va && (uint64_t)va + n <= (uint64_t)fake_bos[i].va + fake_bos[i].size)
+         return fake_bos[i].map + (va - fake_bos[i].va);
+   return NULL;
 }
 
 static void
@@ -135,6 +162,11 @@ fake_bo_free(struct sgxws_dev *d, struct sgxws_bo *bo)
    (void)d;
    if (!bo->impl)
       return;
+   for (unsigned i = 0; i < fake_n_bos; i++)
+      if (fake_bos[i].map == (uint8_t *)bo->map) {
+         fake_bos[i] = fake_bos[--fake_n_bos];
+         break;
+      }
    free(bo->map);
    free(bo->impl);
    bo->impl = NULL;
@@ -550,6 +582,54 @@ set_special(struct bench *bb, unsigned n)
    bb->pipe->set_constant_buffer(bb->pipe, MESA_SHADER_VERTEX, 0, &cb);
 }
 
+/* with bench_rec_inputs: each draw's vertex task inputs as the GPU would read them (its
+ * indices, then each DMA's dwords into the vertex's registers), one hash a draw; a draw
+ * whose reads leave the buffers counts in rec_bad */
+static bool bench_rec_inputs;
+static uint64_t *rec_in;
+static unsigned rec_in_n, rec_in_cap, rec_bad;
+
+static void
+rec_inputs(struct bench *bb)
+{
+   struct sgx544_vertex_stream st[SGX544_TA_STREAMS_MAX];
+   unsigned n, n_idx;
+   uint32_t idx_va;
+   uint64_t h = BENCH_INPUT_HASH_START;
+   struct sgxws_ctx *hw = sgx_context(bb->pipe)->hw;
+
+   if (!hw || !sgxws_544_last_fetch(hw, st, &n, &idx_va, &n_idx))
+      return;
+   const uint16_t *ix = fake_cpu(idx_va, n_idx * sizeof(uint16_t));
+
+   if (!ix) {
+      rec_bad++;
+      return;
+   }
+   for (unsigned i = 0; i < n_idx; i++) {
+      uint32_t regs[BENCH_INPUT_REGS_MAX] = {0};
+
+      for (unsigned k = 0; k < n; k++) {
+         const uint32_t *src = fake_cpu(st[k].va + (uint32_t)ix[i] * st[k].stride,
+                                        st[k].dwords * sizeof(uint32_t));
+
+         if (!src || st[k].reg + st[k].dwords > BENCH_INPUT_REGS_MAX) {
+            rec_bad++;
+            return;
+         }
+         memcpy(regs + st[k].reg, src, st[k].dwords * sizeof(uint32_t));
+      }
+      for (unsigned r = 0; r < BENCH_INPUT_REGS_MAX; r++)
+         h = (h ^ regs[r]) * BENCH_INPUT_HASH_PRIME;
+   }
+   if (rec_in_n == rec_in_cap) {
+      rec_in_cap = rec_in_cap ? rec_in_cap * 2 : BENCH_REC_FIRST_CAP;
+      rec_in = realloc(rec_in, rec_in_cap * sizeof(*rec_in));
+   }
+   if (rec_in)
+      rec_in[rec_in_n++] = h;
+}
+
 static void
 draw(struct bench *bb, struct pipe_resource *vb, struct pipe_resource *ib, unsigned count)
 {
@@ -571,6 +651,8 @@ draw(struct bench *bb, struct pipe_resource *vb, struct pipe_resource *ib, unsig
    hw = sgx_context(bb->pipe)->hw;
    if (hw && (hw->draws > before || (hw->draws && hw->draws < before)))
       bench_recorded++;
+   if (bench_rec_inputs)
+      rec_inputs(bb);
    if (bench_rec) {
       struct sgx_context *ctx = sgx_context(bb->pipe);
 
@@ -684,6 +766,66 @@ check_spec_patch(struct bench *bb)
    return fails;
 }
 
+/* SGX_DEBUG=vfetch against the CPU's gather: each draw's vertex task reads the same inputs
+ * through its DMAs and indices.  0 or the failures. */
+static int
+check_vfetch(struct bench *bb)
+{
+   static const enum bench_scene scenes[] = {BENCH_PULSAR, BENCH_BUILD, BENCH_SHADING};
+   uint64_t *runs[2] = {NULL, NULL};
+   unsigned n[2] = {0, 0}, zc = 0;
+   int fails = 0;
+
+   for (unsigned mode = 0; mode < 2; mode++) {
+      struct sgx_context *ctx = sgx_context(bb->pipe);
+
+      if (mode)
+         sgx_drv_debug |= SGX_DEBUG_VFETCH;
+      else
+         sgx_drv_debug &= ~SGX_DEBUG_VFETCH;
+      ctx->stats.zc_draws = 0;
+      rec_in_n = rec_bad = 0;
+      bench_rec_inputs = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(scenes); i++)
+         for (unsigned f = 0; f < BENCH_CHECK_FRAMES; f++)
+            frame(bb, scenes[i], f);
+      bench_rec_inputs = false;
+      if (rec_bad) {
+         fprintf(stderr, "sgx_drawbench: vfetch %s: %u draws read past their buffers\n",
+                 mode ? "on" : "off", rec_bad);
+         fails++;
+      }
+      runs[mode] = malloc(MAX2(rec_in_n, 1) * sizeof(*rec_in));
+      if (!runs[mode] || (rec_in_n && !rec_in))
+         return 1;
+      memcpy(runs[mode], rec_in, rec_in_n * sizeof(*rec_in));
+      n[mode] = rec_in_n;
+      if (mode)
+         zc = ctx->stats.zc_draws;
+   }
+   sgx_drv_debug &= ~SGX_DEBUG_VFETCH;
+   if (!n[0] || n[0] != n[1] || memcmp(runs[0], runs[1], n[0] * sizeof(*runs[0]))) {
+      for (unsigned i = 0; i < MIN2(n[0], n[1]); i++)
+         if (runs[0][i] != runs[1][i]) {
+            fprintf(stderr, "sgx_drawbench: vfetch: draw %u's vertex inputs differ from the "
+                            "gather's\n", i);
+            break;
+         }
+      if (n[0] != n[1])
+         fprintf(stderr, "sgx_drawbench: vfetch: %u draws against %u\n", n[1], n[0]);
+      fails++;
+   }
+   if (zc != n[1]) {
+      fprintf(stderr, "sgx_drawbench: vfetch: %u of %u draws fetched in place\n", zc, n[1]);
+      fails++;
+   }
+   printf("vfetch: %u draws' vertex inputs the same as the gather's, %u fetched in place\n",
+          n[0], zc);
+   free(runs[0]);
+   free(runs[1]);
+   return fails;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -749,7 +891,9 @@ main(int argc, char **argv)
          fails++;
       }
    }
-   if (quick)
+   if (quick) {
       fails += check_spec_patch(&bb);
+      fails += check_vfetch(&bb);
+   }
    return fails ? 1 : 0;
 }

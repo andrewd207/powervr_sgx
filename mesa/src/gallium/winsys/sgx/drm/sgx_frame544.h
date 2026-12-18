@@ -452,7 +452,8 @@ struct sgx544_ta_draw {
 struct sgx544_rgn_key {
    bool valid;
    unsigned tiles_x, tiles_y; /* the tiling follows from them */
-   uint32_t stream_off;       /* the streams' address less the request base */
+   uint32_t stream_off;       /* the streams' address less the request base (a move is
+                               * added to the kept entries' offsets) */
    bool ta;                   /* a TA stage's (its first and last marks cleared) */
    unsigned walked_tiles;     /* sgx544_region_keep's count for it */
 };
@@ -460,7 +461,8 @@ struct sgx544_rgn_key {
 struct sgx544_streams_key {
    bool valid;
    unsigned n_streams;
-   uint32_t isp_off; /* the object's ISP words' address less the request base */
+   uint32_t isp_off; /* the object's ISP words' address less the request base (a move
+                      * rewrites each stream's words) */
 };
 
 struct sgx544_frame {

@@ -1841,6 +1841,12 @@ test_reuse(void)
    reuse_check("reuse, the streams moved", &kept, &fresh, &in);
    in.object += T_MOVED_BYTES;
    reuse_check("reuse, the object moved", &kept, &fresh, &in);
+   /* the next ring slot's layout, then this one's again */
+   in.streams = T_STREAMS, in.object = T_OBJECT;
+   reuse_check("reuse, the streams and object back", &kept, &fresh, &in);
+   in.streams += T_MOVED_BYTES, in.object += T_MOVED_BYTES;
+   reuse_check("reuse, the streams and object moved together", &kept, &fresh, &in);
+   in.streams = T_STREAMS, in.object = T_OBJECT;
    in.n_kicks = 0;
    reuse_check("reuse, 3D only (the marks set)", &kept, &fresh, &in);
    in.n_kicks = T_REUSE_TA_KICKS;

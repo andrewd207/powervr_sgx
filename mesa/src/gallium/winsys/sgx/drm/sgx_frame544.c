@@ -1570,10 +1570,20 @@ sgx544_frame_3d(struct sgx544_frame *f)
    };
    struct sgx544_rgn_key *kept = &f->rgn_kept;
 
-   /* the last frame's array when its inputs were these and it walked every tile */
+   /* the last frame's array when its inputs were these and it walked every tile; with its
+    * streams elsewhere (another ring slot's layout), their offsets moved by as much */
    if (f->reuse_region && !f->keep && kept->valid && kept->tiles_x == key.tiles_x &&
-       kept->tiles_y == key.tiles_y && kept->stream_off == key.stream_off &&
-       kept->ta == key.ta) {
+       kept->tiles_y == key.tiles_y && kept->ta == key.ta) {
+      const uint32_t moved = key.stream_off - kept->stream_off;
+
+      if (moved)
+         for (unsigned i = 0; i < t->entries; i++) {
+            uint32_t *e = f->rgn + SGX544_RGN_ENTRY_WORDS * i;
+
+            if (!(e[0] & SGX544_RGN_W0_OUTSIDE_FLAG))
+               e[SGX544_RGN_W1_WORD] += moved;
+         }
+      kept->stream_off = key.stream_off;
       f->walked_tiles = kept->walked_tiles;
    } else {
       sgx544_region_array(t, f->va.streams, sgx544_req_base(f->va.bg_block), f->rgn);
@@ -1631,10 +1641,15 @@ sgx544_frame_clear_objects(struct sgx544_frame *f)
    if (!sgx544_tiling(f->width, f->height, &f->tiling))
       return -E2BIG;
    f->n_streams = f->tiling.tiles_x * f->tiling.tiles_y;
-   /* the last frame's streams when they were these */
-   if (f->reuse_streams && f->streams_kept.valid && f->streams_kept.n_streams == f->n_streams &&
-       f->streams_kept.isp_off == isp - base)
+   /* the last frame's streams when there were as many: the same, or (the object elsewhere)
+    * each one's words written again over the zeros it keeps */
+   if (f->reuse_streams && f->streams_kept.valid && f->streams_kept.n_streams == f->n_streams) {
+      if (f->streams_kept.isp_off != isp - base)
+         for (unsigned k = 0; k < f->n_streams; k++)
+            sgx544_stream(isp, base, f->streams + k * SGX544_STREAM_STRIDE_WORDS);
+      f->streams_kept.isp_off = isp - base;
       return 0;
+   }
    /* (the tiles' streams only: the array has room for the largest target, 256 KiB) */
    memset(f->streams, 0, f->n_streams * SGX544_STREAM_STRIDE_WORDS * sizeof(*f->streams));
    for (unsigned k = 0; k < f->n_streams; k++)

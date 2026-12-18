@@ -7140,12 +7140,22 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
  * 56; a program past 128 words takes 1.6 to 3 times as long a word again, whatever its window
  * (151 words at a window of 32 took 174 ms, 123 words at 28 took 44). The estimate: the words,
  * doubled past the fast window, tripled past 128.
+ *
+ * A program with dependent texture reads waits on each (smp, then wdf) while other tasks run,
+ * so how many tasks fit counts from a smaller window: glmark2's desktop blur (five reads)
+ * took 169.8 ms a frame at 269 words and a window of 24, and 278.4 and 243.6 ms at 232 and
+ * 201 words and a window of 28 (research/runs-2026-12-17/vec r5, r6, s6): about 0.63 ms a
+ * word at 24 against 1.12 at 28. Its words count nine fifths past a window of 24. One shader
+ * so far; a sweep of dependent reads over windows 20-36 is the tablet check.
  */
 #define S2_COST_FAST_WINDOW_REGS 36u
 #define S2_COST_SLOW_WINDOW_MUL  2u
 #define S2_COST_LONG_WORDS       128u
 #define S2_COST_LONG_MUL         3u
 #define S2_COST_WINDOW_ALIGN_REGS 4u /* the driver rounds the window up to fours */
+#define S2_COST_TEX_FAST_WINDOW_REGS 24u
+#define S2_COST_TEX_SLOW_NUM     9u /* nine fifths of a word past that window */
+#define S2_COST_TEX_SLOW_DEN     5u
 
 /* a pixel program's window: its temporaries and its pa, as the driver rounds it */
 static unsigned
@@ -7154,10 +7164,19 @@ s2_window_of(const struct sgx_shader *a)
    return ALIGN_POT(a->n_temps + a->n_pa, S2_COST_WINDOW_ALIGN_REGS);
 }
 
+/* the window past which a program's words cost more: smaller with dependent reads */
+static unsigned
+s2_fast_window_of(const struct sgx_shader *a)
+{
+   return a->dep_tex_read ? S2_COST_TEX_FAST_WINDOW_REGS : S2_COST_FAST_WINDOW_REGS;
+}
+
 static unsigned
 s2_cost(const struct sgx_shader *a)
 {
-   unsigned cost = a->n_code;
+   unsigned cost = a->n_code * S2_COST_TEX_SLOW_DEN;
+   if (a->dep_tex_read && s2_window_of(a) > S2_COST_TEX_FAST_WINDOW_REGS)
+      cost = a->n_code * S2_COST_TEX_SLOW_NUM;
    if (s2_window_of(a) > S2_COST_FAST_WINDOW_REGS)
       cost *= S2_COST_SLOW_WINDOW_MUL;
    if (a->n_code > S2_COST_LONG_WORDS)
@@ -7189,7 +7208,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
    const struct sgx_shader in = *out;
 
    int ret = s2_compile_try(c, out, 0);
-   if (ret || c->stage != MESA_SHADER_FRAGMENT || s2_window_of(out) <= S2_COST_FAST_WINDOW_REGS ||
+   if (ret || c->stage != MESA_SHADER_FRAGMENT || s2_window_of(out) <= s2_fast_window_of(out) ||
        sgx_debug(c, SGX_DBG_NO_LEAN))
       return ret;
    for (unsigned k = 0; k < ARRAY_SIZE(leans); k++) {

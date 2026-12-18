@@ -1418,7 +1418,8 @@ sgx544_frame_clear_objects(struct sgx544_frame *f)
    if (!sgx544_tiling(f->width, f->height, &f->tiling))
       return -E2BIG;
    f->n_streams = f->tiling.tiles_x * f->tiling.tiles_y;
-   memset(f->streams, 0, sizeof(f->streams));
+   /* (the tiles' streams only: the array has room for the largest target, 256 KiB) */
+   memset(f->streams, 0, f->n_streams * SGX544_STREAM_STRIDE_WORDS * sizeof(*f->streams));
    for (unsigned k = 0; k < f->n_streams; k++)
       sgx544_stream(isp, base, f->streams + k * SGX544_STREAM_STRIDE_WORDS);
    return 0;

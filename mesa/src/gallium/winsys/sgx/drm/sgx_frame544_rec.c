@@ -32,6 +32,7 @@
  */
 #include <errno.h>
 #include <inttypes.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1694,7 +1695,12 @@ sgxws_544_build(struct sgxws_ctx *c)
                 "(the end-of-tile task's pitch is an even number of pixels, at least the width)", c->target.stride, c->rt->w);
       return -ENOTSUP;
    }
-   memset(f, 0, sizeof(*f));
+   /* the frame afresh, but for its region array and tile streams (300 KiB for the largest
+    * target), which their builders write as far as the frame uses them (sgx544_frame_3d,
+    * sgx544_frame_clear_objects) */
+   memset(f, 0, offsetof(struct sgx544_frame, rgn));
+   memset(&f->n_streams, 0,
+          sizeof(*f) - offsetof(struct sgx544_frame, n_streams));
    f->width = c->rt->w;
    f->height = c->rt->h;
    f->clear_argb = s->argb;

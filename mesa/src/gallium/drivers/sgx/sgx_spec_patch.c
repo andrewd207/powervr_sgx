@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "util/macros.h"
+
 #include "sgx2_isa.h"
 #include "sgx_spec_patch.h"
 
@@ -84,22 +86,161 @@ static const uint32_t spec_special_bits[] = {
    SPEC_F32_POINT_SIZE_MAX_BITS,
 };
 
-/* a value the compiler may treat differently from an ordinary normal float */
-static bool
-spec_bits_special(uint32_t bits)
+/* the class of one f32 value: an exact special constant, or a category of
+ * values that compile alike (the sign is part of the class) */
+static uint8_t
+spec_value_class(uint32_t bits)
 {
-   uint32_t exp = (bits & SPEC_F32_EXP_MASK) >> SPEC_F32_EXP_SHIFT;
-
-   /* zero, denormal, infinity and NaN */
-   if (exp == SPEC_F32_EXP_ZERO || exp == SPEC_F32_EXP_INF_NAN)
-      return true;
-   /* gl_PointSize is clamped above 511.0 (s2_vertex_output) */
-   if ((bits & SPEC_F32_MAGNITUDE_MASK) > SPEC_F32_POINT_SIZE_MAX_BITS)
-      return true;
    for (unsigned i = 0; i < sizeof(spec_special_bits) / sizeof(spec_special_bits[0]); i++)
       if (bits == spec_special_bits[i])
-         return true;
-   return false;
+         return (uint8_t)(SGX_SPEC_CLASS_SPECIAL_FIRST + i);
+   uint32_t exp = (bits & SPEC_F32_EXP_MASK) >> SPEC_F32_EXP_SHIFT;
+   bool neg = (bits & SPEC_F32_SIGN_FLAG) != 0;
+
+   if (exp == SPEC_F32_EXP_ZERO)
+      return neg ? SGX_SPEC_CLASS_DENORM_NEG : SGX_SPEC_CLASS_DENORM_POS;
+   if (exp == SPEC_F32_EXP_INF_NAN)
+      return neg ? SGX_SPEC_CLASS_INF_NAN_NEG : SGX_SPEC_CLASS_INF_NAN_POS;
+   if ((bits & SPEC_F32_MAGNITUDE_MASK) > SPEC_F32_POINT_SIZE_MAX_BITS)
+      return neg ? SGX_SPEC_CLASS_OVER_MAX_NEG : SGX_SPEC_CLASS_OVER_MAX_POS;
+   return neg ? SGX_SPEC_CLASS_GENERIC_NEG : SGX_SPEC_CLASS_GENERIC_POS;
+}
+
+/* the bits of an exact special class, if it is one */
+static bool
+spec_class_exact_bits(uint8_t cls, uint32_t *bits)
+{
+   unsigned i;
+
+   if (cls < SGX_SPEC_CLASS_SPECIAL_FIRST)
+      return false;
+   i = cls - SGX_SPEC_CLASS_SPECIAL_FIRST;
+   if (i >= sizeof(spec_special_bits) / sizeof(spec_special_bits[0]))
+      return false;
+   *bits = spec_special_bits[i];
+   return true;
+}
+
+static bool
+spec_class_negative(uint8_t cls)
+{
+   uint32_t bits;
+
+   if (spec_class_exact_bits(cls, &bits))
+      return (bits & SPEC_F32_SIGN_FLAG) != 0;
+   switch (cls) {
+   case SGX_SPEC_CLASS_GENERIC_NEG:
+   case SGX_SPEC_CLASS_DENORM_NEG:
+   case SGX_SPEC_CLASS_INF_NAN_NEG:
+   case SGX_SPEC_CLASS_OVER_MAX_NEG:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static uint32_t
+spec_class_sign_bits(uint8_t cls)
+{
+   return spec_class_negative(cls) ? SPEC_F32_SIGN_FLAG : 0u;
+}
+
+/* the kind of magnitude a variable class's group takes */
+enum spec_category {
+   SPEC_CAT_GENERIC,
+   SPEC_CAT_OVER_MAX,
+   SPEC_CAT_DENORM,
+   SPEC_CAT_INF_NAN,
+   SPEC_CAT_NONE,
+};
+
+static enum spec_category
+spec_class_category(uint8_t cls)
+{
+   switch (cls) {
+   case SGX_SPEC_CLASS_GENERIC_POS:
+   case SGX_SPEC_CLASS_GENERIC_NEG:
+      return SPEC_CAT_GENERIC;
+   case SGX_SPEC_CLASS_OVER_MAX_POS:
+   case SGX_SPEC_CLASS_OVER_MAX_NEG:
+      return SPEC_CAT_OVER_MAX;
+   case SGX_SPEC_CLASS_DENORM_POS:
+   case SGX_SPEC_CLASS_DENORM_NEG:
+      return SPEC_CAT_DENORM;
+   case SGX_SPEC_CLASS_INF_NAN_POS:
+   case SGX_SPEC_CLASS_INF_NAN_NEG:
+      return SPEC_CAT_INF_NAN;
+   default:
+      return SPEC_CAT_NONE;
+   }
+}
+
+bool
+sgx_spec_signature_build(const uint32_t *values, unsigned n_values,
+                         struct sgx_spec_signature *sig)
+{
+   memset(sig, 0, sizeof(*sig));
+   if (n_values > SGX_SPEC_MAX_VALUES || (n_values && !values))
+      return false;
+   sig->n_values = n_values;
+   if (!n_values)
+      return true;
+   sig->comp = calloc(n_values, sizeof(*sig->comp));
+   if (!sig->comp) {
+      memset(sig, 0, sizeof(*sig));
+      return false;
+   }
+   unsigned n_groups = 0;
+
+   for (unsigned k = 0; k < n_values; k++) {
+      uint32_t mag = values[k] & SPEC_F32_MAGNITUDE_MASK;
+      unsigned g = n_groups;
+
+      for (unsigned j = 0; j < k; j++)
+         if ((values[j] & SPEC_F32_MAGNITUDE_MASK) == mag) {
+            g = sig->comp[j].group;
+            break;
+         }
+      if (g == n_groups)
+         n_groups++;
+      sig->comp[k].cls = spec_value_class(values[k]);
+      sig->comp[k].group = (uint16_t)g;
+   }
+   sig->n_groups = n_groups;
+   return true;
+}
+
+void
+sgx_spec_signature_free(struct sgx_spec_signature *sig)
+{
+   free(sig->comp);
+   memset(sig, 0, sizeof(*sig));
+}
+
+bool
+sgx_spec_signature_equal(const struct sgx_spec_signature *a,
+                         const struct sgx_spec_signature *b)
+{
+   if (a->n_values != b->n_values || a->n_groups != b->n_groups)
+      return false;
+   if (!a->n_values)
+      return true;
+   return memcmp(a->comp, b->comp, a->n_values * sizeof(*a->comp)) == 0;
+}
+
+static bool
+signature_copy(const struct sgx_spec_signature *src, struct sgx_spec_signature *dst)
+{
+   memset(dst, 0, sizeof(*dst));
+   dst->n_values = src->n_values;
+   dst->n_groups = src->n_groups;
+   if (!src->n_values)
+      return true;
+   dst->comp = malloc(src->n_values * sizeof(*dst->comp));
+   if (!dst->comp)
+      return false;
+   memcpy(dst->comp, src->comp, src->n_values * sizeof(*dst->comp));
+   return true;
 }
 
 /* the xorshift32 generator's shifts and its seeds, one a random probe */
@@ -110,16 +251,24 @@ spec_bits_special(uint32_t bits)
 #define SPEC_PROBE_SEED_B       0x85ebca6bu
 
 /*
- * random probe values: A's are negative and small (2^-20 to 2^-11), B's
- * positive and large (256.0 to 511.0).  Every fold (as is, negated,
- * absolute, negated absolute) has a different sign pair between the probes,
- * and the two magnitudes tell components apart; both sets avoid the values
- * the compiler treats specially, including the 511.0 gl_PointSize clamp.
+ * Probe magnitudes: A's generic values are small normal numbers (2^-20 to
+ * 2^-11), B's are large (256.0 to 511.0).  Both sets have the signature's
+ * classes and magnitude groups, with every variable group a different
+ * magnitude in each probe, so a literal's word differs between them.
  */
-#define SPEC_PROBE_A_EXP_HALF   20u
-#define SPEC_PROBE_A_EXP_SPAN   10u
-#define SPEC_PROBE_B_EXP_ADD    8u
-#define SPEC_PROBE_B_EXP_BIAS   (SPEC_F32_EXP_BIAS + SPEC_PROBE_B_EXP_ADD)
+#define SPEC_PROBE_A_EXP_HALF        20u
+#define SPEC_PROBE_A_EXP_SPAN        10u
+#define SPEC_PROBE_B_EXP_ADD         8u
+#define SPEC_PROBE_B_MANTISSA_MAX    0x007f8000u /* 511.0's mantissa */
+#define SPEC_PROBE_OVER_A_EXP_ADD    9u         /* 512.0 to 1024.0 */
+#define SPEC_PROBE_OVER_B_EXP_ADD    13u        /* 8192.0 to 16384.0 */
+#define SPEC_PROBE_DENORM_A_MIN      1u
+#define SPEC_PROBE_DENORM_SPAN       0x003fffffu
+#define SPEC_PROBE_DENORM_B_MIN      0x00400000u
+#define SPEC_PROBE_INFNAN_A_MIN      1u
+#define SPEC_PROBE_INFNAN_SPAN       0x003fffffu
+#define SPEC_PROBE_INFNAN_B_MIN      0x00400000u
+#define SPEC_PROBE_ATTEMPTS_MAX      65536u
 
 static uint32_t
 xorshift32(uint32_t *s)
@@ -132,32 +281,180 @@ xorshift32(uint32_t *s)
    return *s = x;
 }
 
-void
-sgx_spec_probe_values(unsigned p, uint32_t *values, unsigned n)
+/* a magnitude (sign clear) for category cat and probe p */
+static uint32_t
+spec_gen_magnitude(enum spec_category cat, unsigned p, uint32_t *rng)
 {
-   uint32_t s = p == SGX_SPEC_PROBE_RANDOM_A ? SPEC_PROBE_SEED_A : SPEC_PROBE_SEED_B;
+   uint32_t r = xorshift32(rng);
+   uint32_t mant;
 
-   for (unsigned k = 0; k < n; k++) {
-      uint32_t v;
-      bool bad;
+   switch (cat) {
+   case SPEC_CAT_GENERIC: {
+      uint32_t exp;
 
-      do {
-         uint32_t r = xorshift32(&s);
-         uint32_t e = p == SGX_SPEC_PROBE_RANDOM_A
-                         ? SPEC_F32_EXP_BIAS - SPEC_PROBE_A_EXP_HALF +
-                              r % SPEC_PROBE_A_EXP_SPAN
-                         : SPEC_PROBE_B_EXP_BIAS;
-
-         v = (xorshift32(&s) & SPEC_F32_MANTISSA_MASK) | e << SPEC_F32_EXP_SHIFT;
-         /* A is negative, B positive: the sign pair of every fold differs */
-         if (p == SGX_SPEC_PROBE_RANDOM_A)
-            v |= SPEC_F32_SIGN_FLAG;
-         bad = spec_bits_special(v);
-         for (unsigned j = 0; j < k && !bad; j++)
-            bad = values[j] == v;
-      } while (bad);
-      values[k] = v;
+      if (p == SGX_SPEC_PROBE_A) {
+         exp = SPEC_F32_EXP_BIAS - SPEC_PROBE_A_EXP_HALF + r % SPEC_PROBE_A_EXP_SPAN;
+         mant = xorshift32(rng) & SPEC_F32_MANTISSA_MASK;
+      } else {
+         exp = SPEC_F32_EXP_BIAS + SPEC_PROBE_B_EXP_ADD;
+         mant = xorshift32(rng) % (SPEC_PROBE_B_MANTISSA_MAX + 1u);
+      }
+      return (exp << SPEC_F32_EXP_SHIFT) | mant;
    }
+   case SPEC_CAT_OVER_MAX: {
+      uint32_t exp = SPEC_F32_EXP_BIAS +
+                     (p == SGX_SPEC_PROBE_A ? SPEC_PROBE_OVER_A_EXP_ADD
+                                            : SPEC_PROBE_OVER_B_EXP_ADD);
+
+      mant = xorshift32(rng) & SPEC_F32_MANTISSA_MASK;
+      return (exp << SPEC_F32_EXP_SHIFT) | mant;
+   }
+   case SPEC_CAT_DENORM:
+      mant = (r % SPEC_PROBE_DENORM_SPAN) +
+             (p == SGX_SPEC_PROBE_A ? SPEC_PROBE_DENORM_A_MIN : SPEC_PROBE_DENORM_B_MIN);
+      return mant;
+   case SPEC_CAT_INF_NAN:
+      mant = (r % SPEC_PROBE_INFNAN_SPAN) +
+             (p == SGX_SPEC_PROBE_A ? SPEC_PROBE_INFNAN_A_MIN : SPEC_PROBE_INFNAN_B_MIN);
+      return (SPEC_F32_EXP_INF_NAN << SPEC_F32_EXP_SHIFT) | mant;
+   default:
+      return 0;
+   }
+}
+
+struct spec_group_info {
+   bool pinned;
+   uint32_t pinned_mag;
+   enum spec_category cat;
+};
+
+bool
+sgx_spec_probe_values(const struct sgx_spec_signature *sig, unsigned p, uint32_t *values)
+{
+   unsigned n = sig->n_values;
+   struct spec_group_info *groups = NULL;
+   uint32_t *used = NULL;
+   uint32_t *mags = NULL;
+   uint32_t rng[SGX_SPEC_PROBES];
+   unsigned n_used = 0;
+   bool ok = false;
+
+   if (p >= SGX_SPEC_PROBES || (n && (!values || !sig->comp)))
+      return false;
+   if (!n)
+      return true;
+   groups = calloc(sig->n_groups, sizeof(*groups));
+   used = malloc(2u * sig->n_groups * sizeof(*used));
+   mags = malloc(SGX_SPEC_PROBES * sizeof(*mags));
+   if (!groups || !used || !mags)
+      goto out;
+   rng[SGX_SPEC_PROBE_A] = SPEC_PROBE_SEED_A;
+   rng[SGX_SPEC_PROBE_B] = SPEC_PROBE_SEED_B;
+   for (unsigned g = 0; g < sig->n_groups; g++) {
+      groups[g].cat = SPEC_CAT_NONE;
+      for (unsigned k = 0; k < n; k++) {
+         uint32_t bits;
+
+         if (sig->comp[k].group != g)
+            continue;
+         if (spec_class_exact_bits(sig->comp[k].cls, &bits)) {
+            uint32_t mag = bits & SPEC_F32_MAGNITUDE_MASK;
+
+            if (!groups[g].pinned) {
+               groups[g].pinned = true;
+               groups[g].pinned_mag = mag;
+            } else if (groups[g].pinned_mag != mag) {
+               goto out;
+            }
+         } else {
+            enum spec_category cat = spec_class_category(sig->comp[k].cls);
+
+            if (cat == SPEC_CAT_NONE)
+               goto out;
+            if (groups[g].cat == SPEC_CAT_NONE)
+               groups[g].cat = cat;
+            else if (groups[g].cat != cat)
+               goto out;
+         }
+      }
+   }
+   /* pinned magnitudes first, so variable groups avoid them */
+   for (unsigned g = 0; g < sig->n_groups; g++) {
+      if (!groups[g].pinned)
+         continue;
+      for (unsigned j = 0; j < n_used; j++)
+         if (used[j] == groups[g].pinned_mag)
+            goto out;
+      used[n_used++] = groups[g].pinned_mag;
+      for (unsigned k = 0; k < n; k++) {
+         uint32_t bits;
+
+         if (sig->comp[k].group != g)
+            continue;
+         if (spec_class_exact_bits(sig->comp[k].cls, &bits)) {
+            /* fixed special value */
+         } else {
+            bits = spec_class_sign_bits(sig->comp[k].cls) | groups[g].pinned_mag;
+            if (spec_value_class(bits) != sig->comp[k].cls)
+               goto out;
+         }
+         values[k] = bits;
+      }
+   }
+   for (unsigned g = 0; g < sig->n_groups; g++) {
+      if (groups[g].pinned)
+         continue;
+      for (unsigned pp = 0; pp < SGX_SPEC_PROBES; pp++) {
+         bool found = false;
+
+         for (unsigned attempt = 0; attempt < SPEC_PROBE_ATTEMPTS_MAX && !found; attempt++) {
+            uint32_t mag = spec_gen_magnitude(groups[g].cat, pp, &rng[pp]);
+            bool good = true;
+
+            for (unsigned j = 0; j < n_used && good; j++)
+               good = used[j] != mag;
+            for (unsigned k = 0; k < n && good; k++) {
+               uint32_t bits;
+
+               if (sig->comp[k].group != g)
+                  continue;
+               bits = spec_class_sign_bits(sig->comp[k].cls) | mag;
+               good = spec_value_class(bits) == sig->comp[k].cls;
+            }
+            if (good) {
+               mags[pp] = mag;
+               used[n_used++] = mag;
+               found = true;
+            }
+         }
+         if (!found)
+            goto out;
+      }
+      for (unsigned k = 0; k < n; k++) {
+         if (sig->comp[k].group != g)
+            continue;
+         if (p == SGX_SPEC_PROBE_A)
+            values[k] = spec_class_sign_bits(sig->comp[k].cls) | mags[SGX_SPEC_PROBE_A];
+         else
+            values[k] = spec_class_sign_bits(sig->comp[k].cls) | mags[SGX_SPEC_PROBE_B];
+      }
+   }
+   /* the generated set must have the signature it was generated for */
+   struct sgx_spec_signature check;
+
+   if (!sgx_spec_signature_build(values, n, &check))
+      goto out;
+   bool same = sgx_spec_signature_equal(&check, sig);
+
+   sgx_spec_signature_free(&check);
+   if (!same)
+      goto out;
+   ok = true;
+out:
+   free(groups);
+   free(used);
+   free(mags);
+   return ok;
 }
 
 uint32_t
@@ -239,32 +536,37 @@ place_of(const uint64_t table[SGX_SPEC_IMM_BITS], uint32_t v)
    return x;
 }
 
-bool
-sgx_spec_patch_compatible(const struct sgx_spec_patch *t, const uint32_t *values,
-                          unsigned n_values)
+void
+sgx_spec_patch_clear(struct sgx_spec_patch *t)
 {
-   if (!t->ok || n_values < t->n_values || (n_values && !values))
-      return false;
-   for (unsigned k = 0; k < n_values; k++) {
-      if (spec_bits_special(values[k]))
-         return false;
-      for (unsigned j = 0; j < k; j++)
-         if (values[j] == values[k])
-            return false;
-   }
-   return true;
+   free(t->code);
+   free(t->relocs);
+   t->code = NULL;
+   t->relocs = NULL;
+   t->n_code = 0;
+   t->n_relocs = 0;
+   t->n_values = 0;
+   t->n_out = 0;
+   t->shape = 0;
+   t->ok = false;
 }
 
 bool
 sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch *t,
                      const char **why)
 {
-   const struct sgx_spec_probe *a = &probes[SGX_SPEC_PROBE_RANDOM_A];
+   const struct sgx_spec_probe *a = &probes[SGX_SPEC_PROBE_A];
    const uint64_t *table = t->place;
-   unsigned n = a->n_code, max_k = 0;
+   unsigned n = a->n_code;
+   struct sgx_spec_signature s0, s1;
+   bool ok_sig = false;
 
-   memset(t, 0, sizeof(*t));
+   sgx_spec_patch_clear(t);
    *why = NULL;
+   if (!t->sig.comp || !t->sig.n_values) {
+      *why = "no signature to patch";
+      return false;
+   }
    if (!place_table(t->place)) {
       *why = "a limm's immediate is not a fixed scatter of its bits";
       return false;
@@ -276,14 +578,29 @@ sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch 
          return false;
       }
    }
-   t->code = malloc(n * sizeof(*t->code));
-   t->relocs = malloc(n * sizeof(*t->relocs));
+   if (a->n_values != t->sig.n_values || !a->values ||
+       !sgx_spec_signature_build(a->values, a->n_values, &s0) ||
+       !sgx_spec_signature_build(probes[SGX_SPEC_PROBE_B].values,
+                                 probes[SGX_SPEC_PROBE_B].n_values, &s1))
+      goto bad_probes;
+   ok_sig = sgx_spec_signature_equal(&s0, &t->sig) &&
+            sgx_spec_signature_equal(&s1, &t->sig) &&
+            sgx_spec_signature_equal(&s0, &s1);
+   sgx_spec_signature_free(&s0);
+   sgx_spec_signature_free(&s1);
+   if (!ok_sig) {
+      *why = "the probe values do not have the signature";
+      return false;
+   }
+   t->code = malloc(MAX2(n, 1) * sizeof(*t->code));
+   t->relocs = malloc(MAX2(n, 1) * sizeof(*t->relocs));
    if (!t->code || !t->relocs) {
-      sgx_spec_patch_free(t);
+      sgx_spec_patch_clear(t);
       *why = "no memory";
       return false;
    }
    t->n_code = n;
+   t->n_values = a->n_values;
    /* the immediate's bits in a word: a candidate's word with its value taken out must have
     * none left (the sign fold is a constant, which XOR alone would fold into the word) */
    uint64_t imm_bits = 0;
@@ -298,8 +615,12 @@ sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch 
       t->code[i] = a->code[i];
       if (same)
          continue;
-      /* the one component and fold that explain this word in every probe */
-      unsigned found = 0;
+      /* the one component and fold that explain this word in every probe, modulo candidates
+       * that give the same bits for every value set of this signature (same magnitude group,
+       * same resulting sign) */
+      bool have = false, conflict = false;
+      uint16_t cgroup = 0;
+      bool csign = false;
       struct sgx_spec_reloc r = {0};
       uint64_t base = 0;
 
@@ -311,26 +632,39 @@ sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch 
             for (unsigned p = 1; p < SGX_SPEC_PROBES && all; p++)
                all = probes[p].code[i] ==
                      (b ^ place_of(table, sgx_spec_fold_bits(f, probes[p].values[k])));
-            if (all) {
-               found++;
+            if (!all)
+               continue;
+            uint16_t g = t->sig.comp[k].group;
+            bool sign = (sgx_spec_fold_bits(f, spec_class_sign_bits(t->sig.comp[k].cls)) &
+                         SPEC_F32_SIGN_FLAG) != 0;
+
+            if (!have) {
+               have = true;
+               cgroup = g;
+               csign = sign;
                r = (struct sgx_spec_reloc){.word = i, .k = (uint16_t)k, .fold = (uint8_t)f};
                base = b;
+            } else if (g != cgroup || sign != csign) {
+               conflict = true;
             }
          }
       }
-      if (found != 1) {
-         *why = found ? "a word more than one uniform component explains"
-                      : "a word that changes with the values other than as one uniform's limm";
-         sgx_spec_patch_free(t);
+      if (!have || conflict) {
+         *why = conflict ? "a word more than one uniform component explains"
+                         : "a word that changes with the values other than as one uniform's limm";
+         sgx_spec_patch_clear(t);
          return false;
       }
       t->code[i] = base;
       t->relocs[t->n_relocs++] = r;
-      max_k = r.k + 1u > max_k ? r.k + 1u : max_k;
    }
-   t->n_values = max_k;
    t->ok = true;
    return true;
+bad_probes:
+   sgx_spec_signature_free(&s0);
+   sgx_spec_signature_free(&s1);
+   *why = "no memory";
+   return false;
 }
 
 void
@@ -347,7 +681,68 @@ sgx_spec_patch_apply(const struct sgx_spec_patch *t, const uint32_t *values, uin
 void
 sgx_spec_patch_free(struct sgx_spec_patch *t)
 {
-   free(t->code);
-   free(t->relocs);
+   sgx_spec_patch_clear(t);
+   sgx_spec_signature_free(&t->sig);
    memset(t, 0, sizeof(*t));
+}
+
+void
+sgx_spec_patch_cache_init(struct sgx_spec_patch_cache *c)
+{
+   memset(c, 0, sizeof(*c));
+}
+
+void
+sgx_spec_patch_cache_free(struct sgx_spec_patch_cache *c)
+{
+   for (unsigned i = 0; i < SGX_SPEC_MAX_TEMPLATES; i++)
+      if (c->entries[i].present)
+         sgx_spec_patch_free(&c->entries[i]);
+   memset(c, 0, sizeof(*c));
+}
+
+struct sgx_spec_patch *
+sgx_spec_patch_cache_lookup(struct sgx_spec_patch_cache *c,
+                            const struct sgx_spec_signature *sig)
+{
+   for (unsigned i = 0; i < SGX_SPEC_MAX_TEMPLATES; i++) {
+      struct sgx_spec_patch *e = &c->entries[i];
+
+      if (e->present && sgx_spec_signature_equal(&e->sig, sig)) {
+         e->last_use = ++c->use_clock;
+         return e;
+      }
+   }
+   return NULL;
+}
+
+struct sgx_spec_patch *
+sgx_spec_patch_cache_insert(struct sgx_spec_patch_cache *c,
+                            const struct sgx_spec_signature *sig)
+{
+   struct sgx_spec_patch *e = NULL;
+   uint64_t oldest = UINT64_MAX;
+
+   for (unsigned i = 0; i < SGX_SPEC_MAX_TEMPLATES; i++) {
+      if (!c->entries[i].present) {
+         e = &c->entries[i];
+         break;
+      }
+      if (c->entries[i].last_use < oldest) {
+         oldest = c->entries[i].last_use;
+         e = &c->entries[i];
+      }
+   }
+   if (!e)
+      return NULL;
+   if (e->present)
+      sgx_spec_patch_free(e);
+   memset(e, 0, sizeof(*e));
+   if (!signature_copy(sig, &e->sig)) {
+      memset(e, 0, sizeof(*e));
+      return NULL;
+   }
+   e->present = true;
+   e->last_use = ++c->use_clock;
+   return e;
 }

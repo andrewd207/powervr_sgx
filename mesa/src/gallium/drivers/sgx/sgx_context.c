@@ -213,9 +213,9 @@ sgx_stats_report(struct sgx_context *ctx)
       ctx->stats.compile_ns * ms);
    fprintf(stderr,
            "sgx stats: USSE2 programs made again for new uniform values: %u compiled (%.1f ms), "
-           "%u patched (%.1f ms), %u probe compiles\n",
+           "%u patched (%.1f ms), %u probe compiles, %u check failures\n",
            ctx->stats.spec_compiles, ctx->stats.spec_compile_ns * ms, ctx->stats.spec_patches,
-           ctx->stats.spec_patch_ns * ms, ctx->stats.spec_probes);
+           ctx->stats.spec_patch_ns * ms, ctx->stats.spec_probes, ctx->stats.spec_check_fails);
    memset(&ctx->stats, 0, sizeof(ctx->stats));
    ctx->stats.on = true;
    ctx->stats.t0 = now;

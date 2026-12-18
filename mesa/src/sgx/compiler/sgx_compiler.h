@@ -562,6 +562,9 @@ struct sgx_shader {
     * highest component (0: none), so a caller can tell which values the
     * program was made for */
    unsigned uniform_dwords_read;
+   /* uniform_immediates: a constant the program folds from uniform values (add, multiply,
+    * min, max, fma or a packed colour), so its words are not just the values' literals */
+   bool uniform_folded;
    /* the units whose texture words a dependent read took (bit n: unit n) */
    uint32_t dep_tex_read;
    /* with dep_state_sa: the words the draw's secondary program writes to sa registers

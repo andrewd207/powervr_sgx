@@ -63,6 +63,8 @@
 #define SGX_DEBUG_SPEC_PATCH         (1ull << SGX_DEBUG_SPEC_PATCH_SHIFT)
 #define SGX_DEBUG_NO_VFETCH_SHIFT    53
 #define SGX_DEBUG_NO_VFETCH          (1ull << SGX_DEBUG_NO_VFETCH_SHIFT)
+#define SGX_DEBUG_SPEC_PATCH_CHECK_SHIFT 54
+#define SGX_DEBUG_SPEC_PATCH_CHECK   (1ull << SGX_DEBUG_SPEC_PATCH_CHECK_SHIFT)
 
 extern uint64_t sgx_drv_debug;
 struct sgx_screen;

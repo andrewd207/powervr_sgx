@@ -422,6 +422,7 @@ enum s2_val_kind {
 
 struct s2_val {
    uint8_t kind;
+   bool uniform_derived; /* constant folded from uniform values (s2_fold_k_alu) */
    unsigned n, comp;
    uint32_t k[NIR_MAX_VEC_COMPONENTS];
 };
@@ -478,6 +479,8 @@ struct s2_ctx {
    unsigned n_uniforms;
    /* uniform_immediates: 1 + the highest component read */
    unsigned uniform_dwords_read;
+   /* uniform_immediates: a constant folded from uniform values (s2_fold_k_alu) */
+   bool uniform_folded;
    /* the pa registers read (vertex: the input mask) */
    uint32_t pa_read[S2_PA_MASK_WORDS];
    /* the PDS's samples (sgx544-a31.md round 45): a plain texture2D(s, varying) is
@@ -3368,6 +3371,13 @@ s2_fold_k_alu(struct s2_ctx *s, nir_alu_instr *alu)
          return false;
    }
    uint32_t k[S2_VEC4] = {0};
+   bool derived = false;
+
+   for (unsigned i = 0; i < n_src; i++) {
+      struct s2_val *sv = &s->vals[nir_legacy_chase_alu_src(&alu->src[i], true).src.ssa->index];
+
+      derived |= sv->kind == S2_VAL_U || (sv->kind == S2_VAL_K && sv->uniform_derived);
+   }
 
    for (unsigned ch = 0; ch < alu->def.num_components; ch++) {
       float x[S2_FOLD_SRCS_MAX];
@@ -3391,6 +3401,8 @@ s2_fold_k_alu(struct s2_ctx *s, nir_alu_instr *alu)
    struct s2_val *v = &s->vals[alu->def.index];
 
    v->kind = S2_VAL_K;
+   v->uniform_derived = derived;
+   s->uniform_folded |= derived;
    memcpy(v->k, k, sizeof(k));
    return true;
 }
@@ -5551,6 +5563,8 @@ s2_emit_colour(struct s2_ctx *s)
                     << (S2_COLOUR_BYTE_BITS * s2_colour_byte[k]);
       }
       if (all_k) {
+         /* (a packed word is not the uniforms' literals: specpatch cannot patch it) */
+         s->uniform_folded |= s->uniform_dwords_read > 0;
          s2_limm(s, s2_colour_dst(s), word);
          s2_colour_finish(s);
          return;
@@ -8314,6 +8328,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    out->spill_slot_bytes = s->n_spill_slots ? s->spill_slot_bytes : 0;
    out->spill_form[0] = 0;
    out->uniform_dwords_read = s->uniform_dwords_read;
+   out->uniform_folded = s->uniform_folded;
 
    /* the constant table: one f32 record per uniform component read, its
     * slot counted from the SA base (sgx544-a31.md "The constant/uniform

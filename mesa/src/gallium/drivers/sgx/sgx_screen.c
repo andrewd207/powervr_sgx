@@ -109,7 +109,10 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
     "the vertex buffers' device copies and read 16-bit indices in place"},
    {"specpatch", SGX_DEBUG_SPEC_PATCH,
     "SGX544: a program whose uniform values alone changed gets them patched into its limms "
-    "(a template found once from probe compiles), not a new compile from its NIR"},
+    "(a template per value signature from probe compiles), not a new compile from its NIR"},
+   {"specpatchcheck", SGX_DEBUG_SPEC_PATCH_CHECK,
+    "SGX544: like specpatch, and compile each patched program again for its values and "
+    "report if the patched words differ"},
    {"flushrt", SGX_DEBUG_FLUSH_RT,
     "send SGX_FLUSH_HW_RENDER_TARGET at a target's destruction (hangs a srvinit microkernel)"},
    DEBUG_NAMED_VALUE_END};

@@ -14,22 +14,32 @@
  * host instructions a program, which kept glmark2's pulsar CPU-bound.
  *
  * The values only reach the program as limm immediates, possibly with a
- * sign modifier folded in (s2_k_bits).  So the program is compiled twice with
- * probe values that are all distinct and avoid every value the compiler
- * treats specially (sgx_spec_patch_compatible has the rule), and the words
- * that differ between the two are the limms of uniform components.  Each such
- * word is matched to the one component k and the one fold (as is, negated,
- * absolute, negated absolute) that explains both probes.  A program whose
- * words differ in any other way between probes (a value that changes the
- * code's shape) gets no template, and keeps being compiled.
+ * sign modifier folded in (s2_k_bits).  The program's compiled shape depends
+ * on the values through a small set of classes: the constants the compiler
+ * treats specially (1.0 folds a multiply away, gl_PointSize is clamped above
+ * 511.0, zero and denormals, infinities and NaNs), and which values are equal
+ * or negated equal (the compiler broadcasts equal lanes and reuses copies of
+ * equal constants: s2_copy_lanes, s2_copy_find).  A value set's signature is,
+ * for each uniform component the program reads, its value class and the
+ * equality class of its magnitude.  Two value sets with the same signature
+ * compile to the same program shape with the literals in the same words.
  *
- * The compiled shape is only value-independent within the template's equality
- * class: the vector compiler broadcasts equal lanes and reuses copies of equal
- * constants, and folds a multiply by 1.0 (s2_copy_lanes, s2_copy_find,
- * s2_src_is_one), and it clamps gl_PointSize above 511.0 (s2_vertex_output).
- * So new values are patched only when they are in the same class (all
- * distinct and non-special, see sgx_spec_patch_compatible); otherwise the
- * program is compiled normally.  A false "can't patch" only costs a compile.
+ * For a new signature the program is compiled twice with two different value
+ * sets of that signature (fresh distinct non-special magnitudes for every
+ * generic class, keeping equal or negated components equal in magnitude and
+ * special components at their special value).  The words that differ between
+ * the two compiles are the limms of uniform components.  Each such word is
+ * matched to one component k and one fold (as is, negated, absolute, negated
+ * absolute), modulo components and folds that produce the same bits for every
+ * value of the signature (same magnitude class and same resulting sign).  A
+ * program whose words differ in any other way between probes (a value that
+ * changes the code's shape, or a folded expression of values) gets no
+ * template, and keeps being compiled.
+ *
+ * Templates are cached per program by signature (LRU, SGX_SPEC_MAX_TEMPLATES).
+ * A signature whose probes fail verification is cached as non-patchable and
+ * compiled normally.  SGX_DEBUG=specpatchcheck compiles the program again for
+ * the actual values of every patched program and compares its words.
  */
 
 #ifndef SGX_SPEC_PATCH_H
@@ -51,12 +61,40 @@ enum sgx_spec_fold {
    SGX_SPEC_FOLDS,
 };
 
-/* the probe value sets a template is built from: two all-distinct random sets */
-#define SGX_SPEC_PROBE_RANDOM_A 0u
-#define SGX_SPEC_PROBE_RANDOM_B 1u
-#define SGX_SPEC_PROBES         2u
+/* the probe value sets a template is built from: two value sets of one signature */
+#define SGX_SPEC_PROBE_A 0u
+#define SGX_SPEC_PROBE_B 1u
+#define SGX_SPEC_PROBES  2u
 /* the bits of a limm's immediate */
-#define SGX_SPEC_IMM_BITS       32u
+#define SGX_SPEC_IMM_BITS 32u
+/* templates kept per program (LRU) and the most uniform components a signature covers */
+#define SGX_SPEC_MAX_TEMPLATES 8u
+#define SGX_SPEC_MAX_VALUES    512u
+
+/* a uniform component's value class (see the file comment): exact special constants get their
+ * own class, from SGX_SPEC_CLASS_SPECIAL_FIRST on, in spec_special_bits[]'s order */
+#define SGX_SPEC_CLASS_GENERIC_POS      0u
+#define SGX_SPEC_CLASS_GENERIC_NEG      1u
+#define SGX_SPEC_CLASS_DENORM_POS       2u
+#define SGX_SPEC_CLASS_DENORM_NEG       3u
+#define SGX_SPEC_CLASS_INF_NAN_POS      4u
+#define SGX_SPEC_CLASS_INF_NAN_NEG      5u
+#define SGX_SPEC_CLASS_OVER_MAX_POS     6u /* positive, above the gl_PointSize clamp */
+#define SGX_SPEC_CLASS_OVER_MAX_NEG     7u
+#define SGX_SPEC_CLASS_SPECIAL_FIRST    8u
+
+/* one component of a signature: its value class and the equality class of its magnitude */
+struct sgx_spec_comp {
+   uint8_t cls;
+   uint16_t group;
+};
+
+/* the signature of a value set: n_values components' classes and magnitude groups */
+struct sgx_spec_signature {
+   unsigned n_values;
+   unsigned n_groups;
+   struct sgx_spec_comp *comp;
+};
 
 /* one patched word: instruction `word` holds component k's bits, folded */
 struct sgx_spec_reloc {
@@ -76,42 +114,67 @@ struct sgx_spec_probe {
    uint64_t shape;
 };
 
+/* a template for one signature (also a cache entry, present when it has a signature) */
 struct sgx_spec_patch {
-   bool tried; /* a template was looked for since the program was last compiled */
-   bool ok;    /* and found */
+   bool present; /* a cache entry: sig is valid (ok or marked non-patchable) */
+   bool ok;      /* a template was built and verified for sig */
+   struct sgx_spec_signature sig;
    uint64_t *code; /* the program, each patched word's immediate zero */
    unsigned n_code;
    unsigned n_out; /* a vertex program's output registers (the upload's) */
-   unsigned n_values; /* the highest component a reloc reads, plus one */
+   unsigned n_values; /* the components the signature covers */
    struct sgx_spec_reloc *relocs;
    unsigned n_relocs;
    /* the probes' program shape (the driver's hash: it patches only a program of that shape) */
    uint64_t shape;
    /* where each immediate bit lies in a limm's word (sgx_spec_limm_place) */
    uint64_t place[SGX_SPEC_IMM_BITS];
+   uint64_t last_use; /* LRU stamp within the cache */
 };
 
-/* The probe values for probe p (SGX_SPEC_PROBE_*), n of them: all distinct
- * within the set, normal, and not a value the compiler treats specially. */
-void sgx_spec_probe_values(unsigned p, uint32_t *values, unsigned n);
+/* a program's templates, by signature (SGX_SPEC_MAX_TEMPLATES, LRU) */
+struct sgx_spec_patch_cache {
+   struct sgx_spec_patch entries[SGX_SPEC_MAX_TEMPLATES];
+   uint64_t use_clock;
+};
+
+/* The signature of values[0 .. n_values) (malloc'd in *sig).  False if too
+ * many components or no memory. */
+bool sgx_spec_signature_build(const uint32_t *values, unsigned n_values,
+                              struct sgx_spec_signature *sig);
+void sgx_spec_signature_free(struct sgx_spec_signature *sig);
+bool sgx_spec_signature_equal(const struct sgx_spec_signature *a,
+                              const struct sgx_spec_signature *b);
+
+/* The probe values for probe p (SGX_SPEC_PROBE_*), sig->n_values of them,
+ * generated from the signature: every generic class gets a fresh distinct
+ * non-special magnitude, equal or negated components keep one magnitude, and
+ * special components stay at their special value.  False if the signature
+ * cannot be generated. */
+bool sgx_spec_probe_values(const struct sgx_spec_signature *sig, unsigned p, uint32_t *values);
+
+void sgx_spec_patch_cache_init(struct sgx_spec_patch_cache *c);
+void sgx_spec_patch_cache_free(struct sgx_spec_patch_cache *c);
+/* an entry for sig (updating its LRU stamp), or NULL if none is cached */
+struct sgx_spec_patch *sgx_spec_patch_cache_lookup(struct sgx_spec_patch_cache *c,
+                                                   const struct sgx_spec_signature *sig);
+/* a slot for sig (evicting the LRU entry when full), present with ok false; NULL on memory
+ * failure.  The signature is copied into the entry. */
+struct sgx_spec_patch *sgx_spec_patch_cache_insert(struct sgx_spec_patch_cache *c,
+                                                   const struct sgx_spec_signature *sig);
 
 /* A template from the probes (SGX_SPEC_PROBES of them, in SGX_SPEC_PROBE_*
- * order): true and *t filled (its arrays malloc'd), or false with the reason
- * in *why. */
+ * order) for t->sig: true and *t filled (its code and relocs malloc'd), or
+ * false with the reason in *why (t keeps its signature and is non-patchable). */
 bool sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch *t,
                           const char **why);
-
-/* Whether values[0 .. n_values) are in the template's equality class: every
- * value is non-special and no two values that the compiler could merge (a
- * uniform's lanes, or any constants considered for reuse or broadcast) are
- * equal.  n_values is the number of uniform components the program reads. */
-bool sgx_spec_patch_compatible(const struct sgx_spec_patch *t, const uint32_t *values,
-                               unsigned n_values);
 
 /* The program for values (at least t->n_values of them) into out (t->n_code
  * words). */
 void sgx_spec_patch_apply(const struct sgx_spec_patch *t, const uint32_t *values, uint64_t *out);
 
+/* Free a template's code and relocs (keeping its signature and cache place). */
+void sgx_spec_patch_clear(struct sgx_spec_patch *t);
 void sgx_spec_patch_free(struct sgx_spec_patch *t);
 
 /* bits as the fold leaves them */

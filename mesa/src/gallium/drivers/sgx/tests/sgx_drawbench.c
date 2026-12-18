@@ -415,13 +415,39 @@ make_buffer(struct pipe_screen *s, unsigned bind, const void *data, unsigned byt
    return r;
 }
 
+/* a matrix entry in [1, 2): a normal value, never 1.0, distinct per entry and angle.  The
+ * specpatch template's equality class is all-distinct non-special values (sgx_spec_patch.h) */
+#define BENCH_MATRIX_EXP_BITS       0x3f800000u
+#define BENCH_MATRIX_MANTISSA_MASK  0x007fffffu
+#define BENCH_MATRIX_MIX_A          0x9e3779b9u
+#define BENCH_MATRIX_MIX_B          0x85ebca6bu
+#define BENCH_MATRIX_MIX_BITS       16u
+
 static void
 rotation(float a, float m[BENCH_MAT4_DWORDS])
 {
-   float c = cosf(a) * 0.5f, s = sinf(a) * 0.5f;
+   uint32_t ab, seed;
 
-   memset(m, 0, BENCH_MAT4_DWORDS * sizeof(*m));
-   m[0] = c, m[1] = s, m[4] = -s, m[5] = c, m[10] = 0.5f, m[15] = 1.0f;
+   memcpy(&ab, &a, sizeof(ab));
+   seed = (ab ^ (ab >> BENCH_MATRIX_MIX_BITS)) * BENCH_MATRIX_MIX_A;
+   for (unsigned k = 0; k < BENCH_MAT4_DWORDS; k++) {
+      uint32_t mant = (seed + (k + 1u) * BENCH_MATRIX_MIX_B) & BENCH_MATRIX_MANTISSA_MASK;
+      bool dup;
+
+      do {
+         uint32_t bits;
+
+         if (!mant)
+            mant = k + 1u;
+         bits = BENCH_MATRIX_EXP_BITS | mant;
+         memcpy(&m[k], &bits, sizeof(bits));
+         dup = false;
+         for (unsigned j = 0; j < k && !dup; j++)
+            dup = m[j] == m[k];
+         if (dup)
+            mant = (mant + 1u) & BENCH_MATRIX_MANTISSA_MASK;
+      } while (dup);
+   }
 }
 
 /* the scenes' programs, made again (their specialisations and templates start afresh) */
@@ -561,8 +587,24 @@ set_matrix(struct bench *bb, float angle)
    bb->pipe->set_constant_buffer(bb->pipe, MESA_SHADER_VERTEX, 0, &cb);
 }
 
-/* the matrix of values the immediates' folds may treat apart: signed zeros, ones, halves,
- * the extremes of the exponent, a denormal; a different mix each call */
+/* the matrix of values outside the template's equality class: signed zeros, ones, halves,
+ * the extremes of the exponent, a denormal, two equal lanes, a value equal to another
+ * component; a different pattern each call */
+#define BENCH_SPECIAL_PATTERNS  6u
+#define BENCH_SPECIAL_MIX_A     7u
+#define BENCH_SPECIAL_MIX_B     5u
+#define BENCH_F32_ZERO_BITS     0x00000000u
+#define BENCH_F32_ONE_BITS      0x3f800000u
+#define BENCH_F32_NEG_ONE_BITS  0xbf800000u
+/* the patterns' positions: two lanes of the first pair, 1.0, 0.0, -1.0, two components */
+#define BENCH_SPECIAL_EQUAL_LANE_A 0u
+#define BENCH_SPECIAL_EQUAL_LANE_B 1u
+#define BENCH_SPECIAL_ONE_AT       5u
+#define BENCH_SPECIAL_ZERO_AT      10u
+#define BENCH_SPECIAL_NEG_ONE_AT   15u
+#define BENCH_SPECIAL_EQUAL_AT_A   4u
+#define BENCH_SPECIAL_EQUAL_AT_B   8u
+
 static void
 set_special(struct bench *bb, unsigned n)
 {
@@ -573,12 +615,39 @@ set_special(struct bench *bb, unsigned n)
    struct pipe_constant_buffer cb = {
       .buffer_size = sizeof(bb->mvp), .user_buffer = bb->mvp,
    };
+   uint32_t m[BENCH_MAT4_DWORDS];
 
-   for (unsigned k = 0; k < BENCH_MAT4_DWORDS; k++) {
-      uint32_t v = special[(n * 7u + k * 5u) % ARRAY_SIZE(special)];
+   if (n % BENCH_SPECIAL_PATTERNS == 0) {
+      for (unsigned k = 0; k < BENCH_MAT4_DWORDS; k++)
+         m[k] = special[(n * BENCH_SPECIAL_MIX_A + k * BENCH_SPECIAL_MIX_B) %
+                        ARRAY_SIZE(special)];
+   } else {
+      float base[BENCH_MAT4_DWORDS];
 
-      memcpy(&bb->mvp[k], &v, sizeof(v));
+      rotation(0.0f, base);
+      for (unsigned k = 0; k < BENCH_MAT4_DWORDS; k++)
+         memcpy(&m[k], &base[k], sizeof(m[k]));
+      switch (n % BENCH_SPECIAL_PATTERNS) {
+      case 1:
+         /* two lanes of one pair equal */
+         m[BENCH_SPECIAL_EQUAL_LANE_A] = m[BENCH_SPECIAL_EQUAL_LANE_B];
+         break;
+      case 2:
+         m[BENCH_SPECIAL_ONE_AT] = BENCH_F32_ONE_BITS;
+         break;
+      case 3:
+         m[BENCH_SPECIAL_ZERO_AT] = BENCH_F32_ZERO_BITS;
+         break;
+      case 4:
+         m[BENCH_SPECIAL_NEG_ONE_AT] = BENCH_F32_NEG_ONE_BITS;
+         break;
+      default:
+         /* two components of different pairs equal */
+         m[BENCH_SPECIAL_EQUAL_AT_B] = m[BENCH_SPECIAL_EQUAL_AT_A];
+         break;
+      }
    }
+   memcpy(bb->mvp, m, sizeof(m));
    bb->pipe->set_constant_buffer(bb->pipe, MESA_SHADER_VERTEX, 0, &cb);
 }
 
@@ -712,13 +781,24 @@ frame(struct bench *bb, enum bench_scene sc, unsigned f)
 }
 
 /* SGX_DEBUG=specpatch against compiling: the same draws, the same programs' words (their
- * content hashes, draw by draw), and the patch path taken.  0 or the failures. */
+ * content hashes, draw by draw), and the patch path taken.  The values scenes' matrices are
+ * outside the template's class (equal lanes, 0, 1, -1), so they must compile and still give
+ * the same words.  0 or the failures. */
+enum spec_check_scene {
+   SPEC_CHECK_PULSAR,
+   SPEC_CHECK_BUILD,
+   SPEC_CHECK_VALUES,
+   SPEC_CHECK_SCENES,
+};
+
 static int
 check_spec_patch(struct bench *bb)
 {
-   static const enum bench_scene scenes[] = {BENCH_PULSAR, BENCH_BUILD, BENCH_VALUES};
+   static const enum bench_scene scenes[SPEC_CHECK_SCENES] = {BENCH_PULSAR, BENCH_BUILD,
+                                                               BENCH_VALUES};
    uint64_t *runs[2] = {NULL, NULL};
-   unsigned n[2] = {0, 0}, patches = 0;
+   unsigned n[2] = {0, 0}, patches = 0, compiles = 0;
+   unsigned scene_patches[SPEC_CHECK_SCENES] = {0}, scene_compiles[SPEC_CHECK_SCENES] = {0};
    int fails = 0;
 
    for (unsigned mode = 0; mode < 2; mode++) {
@@ -731,19 +811,30 @@ check_spec_patch(struct bench *bb)
       if (!make_shaders(bb))
          return 1;
       ctx->stats.spec_patches = 0;
+      ctx->stats.spec_compiles = 0;
+      ctx->stats.spec_probes = 0;
       rec_n = 0;
       bench_rec = true;
-      for (unsigned i = 0; i < ARRAY_SIZE(scenes); i++)
+      for (unsigned i = 0; i < ARRAY_SIZE(scenes); i++) {
+         unsigned p0 = ctx->stats.spec_patches, c0 = ctx->stats.spec_compiles;
+
          for (unsigned f = 0; f < BENCH_CHECK_FRAMES; f++)
             frame(bb, scenes[i], f);
+         if (mode) {
+            scene_patches[i] = ctx->stats.spec_patches - p0;
+            scene_compiles[i] = ctx->stats.spec_compiles - c0;
+         }
+      }
       bench_rec = false;
       runs[mode] = malloc(MAX2(rec_n, 1) * sizeof(*rec_words));
       if (!runs[mode] || !rec_words)
          return 1;
       memcpy(runs[mode], rec_words, rec_n * sizeof(*rec_words));
       n[mode] = rec_n;
-      if (mode)
+      if (mode) {
          patches = ctx->stats.spec_patches;
+         compiles = ctx->stats.spec_compiles;
+      }
    }
    sgx_drv_debug &= ~SGX_DEBUG_SPEC_PATCH;
    if (n[0] != n[1] || memcmp(runs[0], runs[1], n[0] * sizeof(*runs[0]))) {
@@ -760,7 +851,19 @@ check_spec_patch(struct bench *bb)
       fprintf(stderr, "sgx_drawbench: specpatch: no program was patched\n");
       fails++;
    }
-   printf("specpatch: %u draws' programs the same as compiled, %u patched\n", n[0] / 2, patches);
+   if (!scene_patches[SPEC_CHECK_PULSAR] || !scene_patches[SPEC_CHECK_BUILD]) {
+      fprintf(stderr, "sgx_drawbench: specpatch: a patchable scene was not patched (%u, %u)\n",
+              scene_patches[SPEC_CHECK_PULSAR], scene_patches[SPEC_CHECK_BUILD]);
+      fails++;
+   }
+   if (scene_patches[SPEC_CHECK_VALUES] || !scene_compiles[SPEC_CHECK_VALUES]) {
+      fprintf(stderr, "sgx_drawbench: specpatch: the special values were patched (%u) or not "
+                      "compiled (%u)\n", scene_patches[SPEC_CHECK_VALUES],
+              scene_compiles[SPEC_CHECK_VALUES]);
+      fails++;
+   }
+   printf("specpatch: %u draws' programs the same as compiled, %u patched, %u compiled\n",
+          n[0] / 2, patches, compiles);
    free(runs[0]);
    free(runs[1]);
    return fails;

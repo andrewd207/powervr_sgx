@@ -39,6 +39,8 @@ constexpr unsigned REGISTER_COUNT = 128;
  * SGX_K_GROUP) */
 constexpr unsigned TEST_GROUP_K = 2044;
 
+static std::vector<std::string> vertex_movi_hazards(const std::string &text);
+
 class sgx2_compile_test : public ::testing::Test {
  protected:
    /* options a test sets before compile() */
@@ -149,7 +151,12 @@ class sgx2_compile_test : public ::testing::Test {
    void expect_text(const char *expected)
    {
       ASSERT_TRUE(compile()) << out.log;
-      EXPECT_EQ(text(), std::string(expected));
+      std::string t = text();
+      EXPECT_EQ(t, std::string(expected));
+      if (b.shader->info.stage == MESA_SHADER_VERTEX) {
+         for (const std::string &h : vertex_movi_hazards(t))
+            ADD_FAILURE() << h << "\n" << t;
+      }
    }
 
    void start_vertex()
@@ -201,6 +208,163 @@ std::string
 program(const std::string &body)
 {
    return START + body;
+}
+
+/* A word's base op from a disassembled line, or empty for a blank or comment line. */
+static std::string
+op_of(const std::string &line)
+{
+   size_t i = line.find_first_not_of(" \t");
+   if (i == std::string::npos || line[i] == '#')
+      return "";
+   if (line[i] == '(') {
+      size_t j = line.find(')', i);
+      if (j == std::string::npos)
+         return "";
+      i = line.find_first_not_of(" \t", j + 1);
+      if (i == std::string::npos)
+         return "";
+   }
+   size_t e = line.find_first_of(" \t", i);
+   std::string op = line.substr(i, e == std::string::npos ? e : e - i);
+   size_t dot = op.find('.');
+   return dot == std::string::npos ? op : op.substr(0, dot);
+}
+
+/* whether the line is a class 0x08 movi into an internal register i<n> */
+static bool
+is_movi_line(const std::string &line, unsigned *ireg)
+{
+   if (op_of(line) != "movi")
+      return false;
+   size_t p = line.find("movi") + 4;
+   while (p < line.size() && isspace((unsigned char)line[p]))
+      p++;
+   if (p >= line.size() || line[p] != 'i')
+      return false;
+   p++;
+   if (p >= line.size() || !isdigit((unsigned char)line[p]))
+      return false;
+   unsigned n = 0;
+   while (p < line.size() && isdigit((unsigned char)line[p]))
+      n = n * 10 + (line[p++] - '0');
+   *ireg = n;
+   return true;
+}
+
+/* whether the line's source operands read internal register i<n> (as i<n>, or the
+ * pair-numbered alias r(120 + 2n) of the four-lane and fmad4 forms) */
+static bool
+reads_internal(const std::string &line, unsigned n)
+{
+   std::string s = line;
+   size_t bracket = s.find('[');
+   if (bracket != std::string::npos)
+      s = s.substr(0, bracket);
+   size_t comma = s.find(',');
+   if (comma == std::string::npos)
+      return false;
+   std::string sources = s.substr(comma + 1);
+   char ibuf[16], rbuf[16];
+   snprintf(ibuf, sizeof(ibuf), "i%u", n);
+   snprintf(rbuf, sizeof(rbuf), "r%u", 120 + 2 * n);
+   auto has_token = [&](const char *tok) {
+      std::string t = tok;
+      size_t p = 0;
+      while ((p = sources.find(t, p)) != std::string::npos) {
+         bool before = p == 0 || !(isalnum((unsigned char)sources[p - 1]) || sources[p - 1] == '_');
+         size_t e = p + t.size();
+         bool after = e >= sources.size() ||
+                      !(isalnum((unsigned char)sources[e]) || sources[e] == '_');
+         if (before && after)
+            return true;
+         p = e;
+      }
+      return false;
+   };
+   return has_token(ibuf) || has_token(rbuf);
+}
+
+/*
+ * Static checker for the vertex movi hazard (usse2-isa.md "The dot products on hardware"):
+ * a class 0x08 movi into an internal register that directly follows an ALU word is unreliable
+ * on the tablet, and its reader must come right after it. A run of movis stages values for
+ * one reader (fmad4's B and C), so the reader must follow the run and read each register the
+ * run wrote. Returns one description per hazard; empty for a clean program.
+ */
+static std::vector<std::string>
+vertex_movi_hazards(const std::string &text)
+{
+   std::vector<std::string> lines;
+   for (size_t at = 0; at <= text.size();) {
+      size_t nl = text.find('\n', at);
+      lines.push_back(text.substr(at, nl == std::string::npos ? std::string::npos : nl - at));
+      if (nl == std::string::npos)
+         break;
+      at = nl + 1;
+   }
+   std::vector<std::string> hazards;
+   std::string prev_op;
+   for (size_t k = 0; k < lines.size();) {
+      std::string op = op_of(lines[k]);
+      if (op.empty()) {
+         k++;
+         continue;
+      }
+      unsigned n = 0;
+      if (!is_movi_line(lines[k], &n)) {
+         prev_op = op;
+         k++;
+         continue;
+      }
+      std::vector<unsigned> regs = {n};
+      if (!prev_op.empty() && prev_op != "nop" && prev_op != "movi" &&
+          prev_op != "br" && prev_op != "ba" && prev_op != "lapc" &&
+          prev_op != "fa440700") {
+         hazards.push_back("word " + std::to_string(k) + ": movi i" + std::to_string(n) +
+                           " directly follows " + prev_op);
+      }
+      size_t j = k + 1;
+      while (j < lines.size()) {
+         if (op_of(lines[j]).empty()) {
+            j++;
+            continue;
+         }
+         unsigned n2 = 0;
+         if (!is_movi_line(lines[j], &n2))
+            break;
+         regs.push_back(n2);
+         j++;
+      }
+      if (j >= lines.size()) {
+         for (unsigned r : regs)
+            hazards.push_back("word " + std::to_string(k) + ": movi i" + std::to_string(r) +
+                              " has no reader after it");
+      } else {
+         for (unsigned r : regs) {
+            if (!reads_internal(lines[j], r))
+               hazards.push_back("word " + std::to_string(k) + ": movi i" + std::to_string(r) +
+                                 "'s reader does not come right after it (" + lines[j] + ")");
+         }
+      }
+      prev_op = "movi";
+      k = j;
+   }
+   return hazards;
+}
+
+/* the static checker itself: clean, after an ALU word, reader not next, and a staged pair */
+TEST_F(sgx2_compile_test, vertex_movi_hazard_checker)
+{
+   EXPECT_TRUE(vertex_movi_hazards(
+      "nop\nmovi i0, r0.xyzw, r2\nfdp4 r4.x, r0.xyzw, i0.xyzw\n").empty());
+   EXPECT_FALSE(vertex_movi_hazards(
+      "fma r0, r1, r2, r3\nmovi i0, r0.xyzw, r2\nfdp4 r4.x, r0.xyzw, i0.xyzw\n").empty());
+   EXPECT_FALSE(vertex_movi_hazards(
+      "nop\nmovi i0, r0.xyzw, r2\nnop\nfdp4 r4.x, r0.xyzw, i0.xyzw\n").empty());
+   EXPECT_TRUE(vertex_movi_hazards(
+      "movi i0, r0.xyzw, r2\nmovi i1, r0.xxxx, r0\n"
+      "fmad4 r4, r0.p4, i0.p4, i1.p4\n").empty());
 }
 
 TEST_F(sgx2_compile_test, constant_colour)
@@ -3988,23 +4152,15 @@ class sgx2_invariance_test : public sgx2_compile_test {
    /* every movi starts the program or follows a nop or a movi, and its reader follows it */
    void expect_movi_gaps()
    {
-      std::vector<std::string> lines;
       std::string t = text();
+      for (const std::string &h : vertex_movi_hazards(t))
+         ADD_FAILURE() << h << "\n" << t;
+      unsigned movis = 0;
       for (size_t at = 0, nl; at < t.size(); at = nl + 1) {
          nl = t.find('\n', at);
-         lines.push_back(t.substr(at, nl - at));
-      }
-      unsigned movis = 0;
-      for (size_t k = 0; k < lines.size(); k++) {
-         if (lines[k].rfind("movi ", 0) != 0)
-            continue;
-         movis++;
-         if (k > 0)
-            EXPECT_TRUE(lines[k - 1] == "nop" || lines[k - 1].rfind("movi ", 0) == 0)
-               << "word " << k << " follows " << lines[k - 1] << "\n" << t;
-         ASSERT_LT(k + 1, lines.size());
-         EXPECT_NE(lines[k + 1].find(" i0"), std::string::npos)
-            << "word " << k + 1 << " does not read i0\n" << t;
+         std::string line = t.substr(at, nl - at);
+         if (line.rfind("movi ", 0) == 0)
+            movis++;
       }
       EXPECT_GT(movis, 0u) << t;
    }

@@ -2,10 +2,14 @@
 conversion code, run on one instance, from the disassembler's text.
 
     python3 -I tools/usc/usse_sim.py PROGRAM.code pa0=1 pa4=0x10 ... [-o o4,o5] [--pred] [--killp1]
+        [--vertex] [--strict]
 
 --pred prints the predicates after the run; --killp1 reports killed or kept from p1
 (the discard hypothesis: a false p1 kills the pixel; the hardware kill is not
-modelled, it is what the tablet probe settles).
+modelled, it is what the tablet probe settles). --vertex says the program is a vertex
+program: a class 0x08 movi directly after an ALU word, or whose reader does not come
+right after it, is then warned about, and fails the run with --strict (usse2-isa.md
+"The dot products on hardware"; the simulator cannot model the randomness).
 
 The semantics are docs/ISA.md's: what is tagged hardware there is modelled as
 measured, the rest as documented (oracle) or as the compiler assumes it
@@ -28,7 +32,12 @@ register that feeds their second source (usse2-isa.md "The dot products on
 hardware"), and a bitwise repeat (rpt=n) stepping the destination and every
 register source (usse2-isa.md "Bitwise", corpus: not measured on hardware).
 A texture read (smp) is a fixed hash of its coordinate and state registers,
-so that two programs reading the same texel agree; no texture is modelled.
+so that two programs reading the same texel agree; no texture is modelled. A
+sample overwrites the internal registers i0-i3 (sgx2-vector.md "On the tablet
+(2026-12-18)"): reading one after a sample fails until a movi or a four-lane
+word writes it again. Branches keep the internal registers (the i7a probe).
+Bank 3 in a pair-numbered slot (b3_<n>) is not sa: the model stops on it unless
+USSE_SIM_B3_AS_SA=1 (the pairsa model the tablet rejected).
 ima32's src1 is its low 16 bits zero-extended and a testmask with an integer
 or bitwise ALU writes nothing (hardware).
 Memory (docs/porting/sgx2-spilling.md, "The simulator"): `ld` and `st` in the
@@ -78,8 +87,14 @@ BITWISE_OPS = ("and", "or", "xor", "shl", "shr", "asr")
 # register a repeat (usse2-isa.md "Bitwise": h12-15 = components - 1, one instruction over
 # that many consecutive registers)
 DOT_LANES = 4  # the dot's products, and an internal register's lanes
+INTERNAL_REGS = 4  # i0-i3, the internal registers a dot and the four-lane forms use
 DOT3_LANES = 3
 LANE_NAMES = "xyzw"
+# a class 0x08 movi into an internal register (the disassembler prints it "movi iN")
+MOVI_LINE_RE = re.compile(r"^(?:\(!?p\d\)\s+)?movi\s+i(\d+)\b")
+# the instructions that are not ALU work for the vertex movi hazard: a nop, another movi,
+# a branch, or the pixel program's start word
+VERTEX_MOVI_NON_ALU_OPS = ("nop", "movi", "br", "ba", "lapc", "fa440700")
 # class 0x01 (usse2-isa.md "The vector form of class 0x01"): the write mask h7-8 with both lanes
 # on, the largest two-bit lane select, and l19 as the high bit of lane 1's select
 FALU_WMASK_BOTH = 3
@@ -100,6 +115,79 @@ FMAD_FOUR_CODES = {0: (0, 0, 0, 0), 1: (1, 1, 1, 1), 2: (2, 2, 2, 2), 3: (3, 3, 
                    4: (0, 1, 2, 3), 9: (0, 1, 3, 2), 10: (2, 0, 1, 3), 16: (1, 2, 0, 3),
                    17: (2, 3, 0, 1), 18: (0, 2, 3, 1), 27: (0, 2, 1, 3), 29: (2, 1, 0, 3)}
 FALU_ADDEND_CODE_BROADCASTS = 4  # h12-15 codes 0-3 broadcast one lane of an internal addend
+
+
+def line_op(line):
+    """the instruction's base op from a disassembled line, or None for blank or a comment"""
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return None
+    m = re.match(r"(?:\(!?p\d\)\s+)?(\S+)", s)
+    return m.group(1).split(".")[0] if m else None
+
+
+def reads_internal(line, n):
+    """whether the instruction's source operands read internal register i<n> (as i<n>, or
+    the pair-numbered alias r(120 + 2n) of the four-lane and fmad4 forms)"""
+    s = line.strip()
+    bracket = s.find("[")
+    if bracket >= 0:
+        s = s[:bracket]
+    comma = s.find(",")
+    if comma < 0:
+        return False
+    sources = s[comma + 1:]
+    return (re.search(rf"\bi{n}\b", sources) is not None or
+            re.search(rf"\br{I_PAIR_FIRST_REG + 2 * n}\b", sources) is not None)
+
+
+def vertex_movi_hazards(lines):
+    """The vertex movi hazard (usse2-isa.md "The dot products on hardware"): a class 0x08
+    movi into an internal register that directly follows an ALU word is unreliable on the
+    hardware, and the movi's reader must come right after it. Returns one message per
+    hazard. A run of movis (fmad4 stages B and C that way) is one staged group whose
+    reader must follow the run and read every internal register the run wrote."""
+    hazards = []
+    prev_op = None
+    k = 0
+    while k < len(lines):
+        line = lines[k]
+        op = line_op(line)
+        if op is None:
+            k += 1
+            continue
+        m = MOVI_LINE_RE.match(line.strip())
+        if not m:
+            prev_op = op
+            k += 1
+            continue
+        regs = [int(m.group(1))]
+        if prev_op is not None and prev_op not in VERTEX_MOVI_NON_ALU_OPS:
+            hazards.append(f"word {k}: movi i{regs[0]} directly follows {prev_op}")
+        # a run of movis stages its values for the one reader after the run
+        j = k + 1
+        while j < len(lines):
+            nxt = lines[j].strip()
+            if not nxt or nxt.startswith("#"):
+                j += 1
+                continue
+            m2 = MOVI_LINE_RE.match(nxt)
+            if not m2:
+                break
+            regs.append(int(m2.group(1)))
+            j += 1
+        if j >= len(lines):
+            for n in regs:
+                hazards.append(f"word {k}: movi i{n} has no reader after it")
+        else:
+            reader = lines[j].strip()
+            for n in regs:
+                if not reads_internal(reader, n):
+                    hazards.append(f"word {k}: movi i{n}'s reader does not come right after it "
+                                   f"(next is {reader!r})")
+        prev_op = "movi"
+        k = j
+    return hazards
 
 
 class SimError(Exception):
@@ -151,7 +239,7 @@ def s32(v):
 
 
 class Sim:
-    def __init__(self, regs):
+    def __init__(self, regs, vertex=False, strict=False):
         self.r = {}
         for bank, n in (("r", 128), ("pa", 128), ("o", 128), ("sa", 128), ("i", 4)):
             for k in range(n):
@@ -159,6 +247,9 @@ class Sim:
         self.r.update(regs)
         self.p = [False] * 4
         self.iv = {}  # internal register -> its four lanes' bits
+        self.iv_clobbered = set()  # internal registers a sample overwrote
+        self.vertex = vertex  # check the vertex movi hazard
+        self.strict = strict  # a vertex movi hazard fails instead of warning
         self.colour = []  # the colour pack's float lanes, in output order
         self.mem = {}  # byte address -> dword
         self.pending = [[] for _ in range(DRCS)]  # per DRC: (register key, value)
@@ -210,6 +301,11 @@ class Sim:
         self.r[(m.group(1), int(m.group(2)) + step)] = v & M32
 
     def run(self, lines):
+        if self.vertex:
+            for h in vertex_movi_hazards(lines):
+                if self.strict:
+                    raise SimError("vertex movi hazard: " + h)
+                print("warning: vertex movi hazard: " + h, file=sys.stderr)
         pc = 0
         n = 0
         while pc < len(lines):
@@ -616,6 +712,7 @@ class Sim:
             if k is None:
                 raise NotImplementedError("class 0x01 four lanes into " + dst)
             self.iv[k] = [v for _, v in out]
+            self.iv_clobbered.discard(k)
             return
         # a lane reading the register the other lane writes: not measured, so not allowed
         dm = re.match(r"([a-z]+)(\d+)", dst.strip())
@@ -634,12 +731,19 @@ class Sim:
             r = f(b(x * y)) + z
             self.pair_dst(dst, l, b(r), mask=True)
 
+    def clobber_iregs(self):
+        """a texture sample overwrites the internal registers i0-i3 (sgx2-vector.md
+        "On the tablet (2026-12-18)")"""
+        self.iv.clear()
+        self.iv_clobbered.update(range(INTERNAL_REGS))
+
     def smp(self, a, fl=None):
         """a texture read, for comparing two programs only: the texel is a fixed hash of
         the coordinate pair's and the state words' bits (no texture is modelled). h12-15 is the
         return format (hardware 2026-12-18): 0 or 4 the hash as one register of packed bytes,
         12 four F32 registers holding its bytes' values 0-255 (byte k in register k), 8 two
-        registers of F16 pairs of the same (bytes 0, 1 in the first)"""
+        registers of F16 pairs of the same (bytes 0, 1 in the first). A sample also overwrites
+        the internal registers i0-i3."""
         m = re.match(r"([a-z]+)(\d+)$", a[1].strip())
         s = re.match(r"([a-z]+)(\d+)$", a[2].strip())
         if not m or not s:
@@ -658,6 +762,7 @@ class Sim:
                 self.wr(a[0], h16(float(byte[2 * k])) | h16(float(byte[2 * k + 1])) << 16, k)
         else:
             self.wr(a[0], h)
+        self.clobber_iregs()
 
     def movi(self, a):
         """class 0x08's move into an internal register (usse2-isa.md "The dot products on
@@ -676,6 +781,7 @@ class Sim:
         lanes = [self.r.get((xb, xn)), self.r.get((xb, xn + 1)), self.r.get((zb, zn)),
                  self.r.get((zb, zn + 1))]
         iv = self.iv.setdefault(n, [0] * DOT_LANES)
+        self.iv_clobbered.discard(n)
         for k, ch in enumerate(swz):
             if LANE_NAMES[k] not in mask:
                 continue
@@ -693,6 +799,9 @@ class Sim:
     def iread(self, k, lane):
         iv = self.iv.get(k)
         if iv is None:
+            if k in self.iv_clobbered:
+                raise SimError(f"word {self.pc}: read of internal register i{k} after a "
+                               "sample clobbered it")
             raise KeyError(f"a read of i{k} before a write")
         return iv[lane]
 
@@ -724,6 +833,9 @@ class Sim:
             if bank == "i":
                 iv = self.iv.get(n)
                 if iv is None:
+                    if n in self.iv_clobbered:
+                        raise SimError(f"word {self.pc}: fmad4 reads i{n} after a sample "
+                                       "clobbered it")
                     raise KeyError("fmad4 reads an internal register before a move")
                 v = iv[lanes[l]]
             else:
@@ -747,6 +859,7 @@ class Sim:
             if k is None:
                 raise NotImplementedError("fmad4 four lanes into " + a[0])
             self.iv[k] = out
+            self.iv_clobbered.discard(k)
             return
         for l in range(2):
             self.pair_dst(a[0], l, out[l], mask=True)
@@ -767,8 +880,11 @@ class Sim:
         m = re.match(r"\|?i(\d+)\.([xyzw]{4})\|?$", sb)
         if not m:
             raise NotImplementedError("fdp B " + sb)
-        iv, order = self.iv.get(int(m.group(1))), m.group(2)
+        bi = int(m.group(1))
+        iv, order = self.iv.get(bi), m.group(2)
         if iv is None:
+            if bi in self.iv_clobbered:
+                raise SimError(f"word {self.pc}: fdp reads i{bi} after a sample clobbered it")
             raise KeyError("fdp reads an internal register before a move")
         total = 0.0
         for k in range(DOT_LANES if base == "fdp4" else DOT3_LANES):
@@ -954,7 +1070,22 @@ SELF_TESTS = [
     # i14a: B = i2 (2.0) from l29 (3 * 2 + 1 = 7)
     ("probe i14a: fmad4 B = i2", ["movi i2, r0.yyyy, r0", "fmad4 r4, r0.p2, i2.p0, i1.p0"],
      0x40e00000),
-]]
+]] + [
+    # a sample overwrites i0-i3 (sgx2-vector.md "On the tablet (2026-12-18)"): reading i0 after
+    # it fails until a movi writes it again
+    ("sample clobbers i0", ["limm r0, #0x3f800000", "limm r1, #0x40000000",
+                            "limm r2, #0x40400000", "limm r3, #0x40800000",
+                            "movi i0, r0.wzyx, r2", "smp r8, r2, sa0",
+                            "fdp4 r4.x, r0.xyzw, i0.xyzw", "or o0, r4, #0"], None),
+    ("sample clobber, movi rewrites i0", ["limm r0, #0x3f800000", "limm r1, #0x40000000",
+                                          "limm r2, #0x40400000", "limm r3, #0x40800000",
+                                          "movi i0, r0.wzyx, r2", "smp r8, r2, sa0",
+                                          "movi i0, r0.wzyx, r2", "fdp4 r4.x, r0.xyzw, i0.xyzw",
+                                          "or o0, r4, #0"], 0x41a00000),
+    # bank 3 in a pair-numbered slot is not sa: refused unless USSE_SIM_B3_AS_SA=1
+    ("bank 3 in a pair slot", ["limm r0, #0x3f800000", "or o0, r0, b3_10"],
+     None if not B3_AS_SA else 0x3f800000),
+]
 
 def self_test():
     bad = 0
@@ -970,6 +1101,42 @@ def self_test():
             what = f"fails: {e}"
         bad += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {what}")
+    # the vertex movi hazard (usse2-isa.md "The dot products on hardware"): a movi directly
+    # after an ALU word, or whose reader does not come right after it, is flagged; a staged
+    # run of movis with the reader after the run is allowed
+    good = ["nop", "movi i0, r0.xyzw, r2", "fdp4 r4.x, r0.xyzw, i0.xyzw"]
+    after_alu = ["fma r0, r1, r2, r3", "movi i0, r0.xyzw, r2",
+                 "fdp4 r4.x, r0.xyzw, i0.xyzw"]
+    late_reader = ["nop", "movi i0, r0.xyzw, r2", "nop",
+                   "fdp4 r4.x, r0.xyzw, i0.xyzw"]
+    staged = ["movi i0, r0.xyzw, r2", "movi i1, r0.xxxx, r0",
+              "fmad4 r4, r0.p4, i0.p4, i1.p4"]
+    for name, prog, want_hazards in (
+            ("vertex movi: clean program", good, 0),
+            ("vertex movi: follows an ALU word", after_alu, 1),
+            ("vertex movi: reader not next", late_reader, 1),
+            ("vertex movi: staged pair", staged, 0)):
+        got = len(vertex_movi_hazards(prog))
+        ok = got == want_hazards
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {got} hazard(s)")
+    try:
+        Sim({("sa", 0): 0x1000}, vertex=True, strict=True).run(after_alu)
+        ok, what = False, "ran"
+    except SimError:
+        ok, what = True, "fails"
+    bad += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} vertex movi: --strict fails: {what}")
+    # the cost model: nine fifths past a window of 36, tripled past 128 words
+    for name, got, want in (
+            ("cost fast", cost(100, 36, False), 100.0),
+            ("cost slow window", cost(100, 40, False), 180.0),
+            ("cost dependent fast", cost(100, 24, True), 100.0),
+            ("cost dependent slow", cost(100, 28, True), 180.0),
+            ("cost long", cost(129, 36, False), 387.0)):
+        ok = abs(got - want) < 1e-9
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {got:g}")
     return bad
 
 
@@ -1032,13 +1199,17 @@ def compare(code_a, code_b, disasm_tool, runs, seed, outs, consts=(None, None)):
 # The cost notes: what the tablet measured of a pixel program's time (no timing is modelled,
 # only this estimate; the compiler's s2_cost is the same model). From the register sweep
 # (research/runs-2026-12-17/vec r3/r4/s3): time follows the words, about 0.4 ms a word up to a
-# window of 36 registers and 0.72 from 40 to 56; past about 128 words a word costs 1.6 to 3
+# window of 36 registers and 0.72 from 40 to 56. The window-slope check (w1-p24-*: the same
+# program at windows 32, 36, 40 and 44 took 27.9, 24.6, 43.0 and 42.2 ms) puts the step past
+# 36, and the iregs results (r06 80 words at a window of 40, 56.6 ms against 99 words at 32,
+# 40.6 ms; r07 89 words at 44, 69.7 ms against 116 words at 36, 44.4 ms) fit a factor of nine
+# fifths (mean 0.41 ms a word fast, 0.74 slow). Past about 128 words a word costs 1.6 to 3
 # times as much again, whatever the window (an instruction fetch or cache limit, probable). A
 # program with dependent texture reads (smp then wdf) slows past a window of 24 instead: the
 # desktop blur ran 0.63 ms a word at 24 and 1.12 at 28 (r5, r6, s6). Relative units.
 COST_FAST_WINDOW_REGS = 36
 COST_TEX_FAST_WINDOW_REGS = 24
-COST_SLOW_WINDOW_MUL = 2
+COST_SLOW_WINDOW_MUL = 9 / 5
 COST_TEX_SLOW_WINDOW_MUL = 9 / 5
 COST_LONG_WORDS = 128
 COST_LONG_MUL = 3
@@ -1081,13 +1252,17 @@ def main():
     ap.add_argument("--pred", action="store_true", help="print p0-p3 after the run")
     ap.add_argument("--killp1", action="store_true",
                     help="report killed/kept from p1 (a false p1 kills: the discard hypothesis)")
+    ap.add_argument("--vertex", action="store_true",
+                    help="the program is a vertex program: check the movi hazard")
+    ap.add_argument("--strict", action="store_true",
+                    help="fail on a vertex movi hazard instead of warning")
     args = ap.parse_args()
     regs = {}
     for r in args.regs:
         k, v = r.split("=")
         m = re.match(r"([a-z]+)(\d+)$", k)
         regs[(m.group(1), int(m.group(2)))] = b(float(v[2:])) if v.startswith("f:") else int(v, 0) & M32
-    s = Sim(regs)
+    s = Sim(regs, vertex=args.vertex, strict=args.strict)
     s.run(disasm(args.code, args.disasm))
     if args.pred:
         print("p0", int(s.p[0]), "p1", int(s.p[1]), "p2", int(s.p[2]), "p3", int(s.p[3]))

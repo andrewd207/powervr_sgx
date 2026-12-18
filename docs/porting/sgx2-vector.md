@@ -364,7 +364,7 @@ What the compiler does with that (`s2_cost`, `sgx2_compile_lowered`):
 - A pixel program whose window (temporaries and pa, rounded up to four) is past
   36 is selected again holding fewer registers: copy reuse over a quarter of the
   distance, or none, with and without srcb runs across pairs.
-- The cheapest by the estimate is kept: the words, doubled past a window of 36,
+- The cheapest by the estimate is kept: the words, nine fifths past a window of 36,
   tripled past 128 words (`nolean` keeps the first selection).
 - In the shaders below it changes one program (shading-cel, 117/30 to 119/28).
   Forcing the window to 28 instead (tried first) cost r04 31 words for two

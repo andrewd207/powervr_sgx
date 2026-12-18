@@ -73,6 +73,7 @@ struct sgx544_code_heap {
 #define SGX544_CLEAR_PROGRAM_INSTS  3u
 #define SGX544_CLEAR_PROGRAM_WORDS  (2u * (SGX544_CLEAR_PROGRAM_INSTS + SGX544_CLEAR_PROGRAM_TAIL_NOPS))
 #define SGX544_NOP_TASK_WORDS       4u
+#define SGX544_END_TASK_WORDS       2u
 #define SGX544_EOT_TASK_WORDS       (2u * (1u + SGX544_EOT_REGS + 1u))
 #define SGX544_EOR_TASK_WORDS       (2u * (1u + SGX544_EOR_REGS + 1u))
 #define SGX544_SECONDARY_DATA_ROWS  1u
@@ -205,8 +206,35 @@ unsigned sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch
                          uint32_t out[SGX544_EOT_TASK_WORDS]);
 /* the end-of-render task */
 unsigned sgx544_eor_task(uint32_t out[SGX544_EOR_TASK_WORDS]);
+/* the second store task (SGX544_STORE2_*): the end-of-tile task with r4 = 1 and r5 = 0 */
+unsigned sgx544_store2_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch,
+                            uint32_t out[SGX544_EOT_TASK_WORDS]);
+/* the task that only ends: phas.i #0, #0 [end wait=7] */
+unsigned sgx544_end_task(uint32_t out[SGX544_END_TASK_WORDS]);
 /* the pixel-event program: the two tasks' DOUTU words 0 */
 unsigned sgx544_pixel_event(uint32_t eot_w0, uint32_t eor_w0, uint32_t out[SGX544_PE_WORDS]);
+/*
+ * The pixel-event program's forms (sgx544_words.h, "the render's form"), each adding to
+ * the last: the transfer's (what renders used first); word 4 the end task (T1); and word 6
+ * 0 with the third path's src2 row 1 (T2); and word 2 the second store task (T3, the stock
+ * render's).
+ */
+#define SGX544_PE_FORM_VAL_TRANSFER        0u
+#define SGX544_PE_FORM_VAL_END_TASK        1u
+#define SGX544_PE_FORM_VAL_ELSE_ROW1       2u
+#define SGX544_PE_FORM_VAL_STOCK_RENDER    3u
+/* the renders' (sgx_frame544_rec.c): the first form with which a punch-through (discard)
+ * render finishes on the tablet (2026-12-18, research/runs-2026-12-18/disc T2; T1 still timed
+ * out); an opaque render is right in each */
+#define SGX544_PE_FORM_VAL_RENDER          SGX544_PE_FORM_VAL_ELSE_ROW1
+struct sgx544_pe_tasks {
+   uint32_t eot_w0, eor_w0; /* every form's */
+   uint32_t end_w0;         /* from SGX544_PE_FORM_VAL_END_TASK on */
+   uint32_t store2_w0;      /* SGX544_PE_FORM_VAL_STOCK_RENDER's */
+};
+/* the program in a form; 0 if the form is unknown */
+unsigned sgx544_pixel_event_form(const struct sgx544_pe_tasks *t, unsigned form,
+                                 uint32_t out[SGX544_PE_WORDS]);
 /* fa440700; nop [end] */
 unsigned sgx544_nop_task(uint32_t out[SGX544_NOP_TASK_WORDS]);
 /* the clear's pixel task: fa440700; limm r0, #argb [skipinv];
@@ -376,6 +404,9 @@ struct sgx544_frame_layout {
    uint32_t bg_block, region_headers, streams, object;
    uint32_t pds_secondary, pds_primary, pds_event;
    uint32_t use_nop, use_pixel, use_eot, use_eor;
+   /* the end task and the second store task (the pixel event's render forms, the secondary's
+    * end form); 0 when not used */
+   uint32_t use_end, use_store2;
    uint32_t target;
    /* the TA stage's fixed programs: PDS (vertex heap) and code */
    uint32_t pds_ta_terminate, pds_ta_update, pds_ta_empty;
@@ -431,6 +462,10 @@ struct sgx544_frame {
    unsigned n_draws;
    /* run the TA pass (the terminate frame alone) with no draws too */
    bool ta_pass;
+   /* the pixel-event program's form (SGX544_PE_FORM_VAL_*), and the secondary's USSE task:
+    * the end task (va.use_end) when sec_end, else fa440700; nop [end] (va.use_nop) */
+   unsigned pe_form;
+   bool sec_end;
    /* a partial render: the tiles it walks (sgx544_region_keep), NULL for all; walked_tiles
     * the count, set by sgx544_frame_3d() */
    const uint32_t *keep;

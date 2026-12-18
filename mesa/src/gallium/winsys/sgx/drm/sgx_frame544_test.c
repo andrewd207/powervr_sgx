@@ -696,6 +696,45 @@ test_words(void)
    check("pixel event word 0", w[0], blit_doutu(T_USE_EOT, 8));
    check("pixel event word 2", w[2], blit_doutu(T_USE_EOR, 8));
    check("pixel event word 4", w[4], blit_doutu(T_USE_EOT, 8));
+   {
+      /* the render's forms (stock-mini session 3, section 5): word 4 the end task, then word
+       * 6 0 and the third path's src2 row 1 (code word 4, b12-17), then word 2 the second
+       * store task */
+      const struct sgx544_pe_tasks pt = {
+         .eot_w0 = blit_doutu(T_USE_EOT, 8),
+         .eor_w0 = blit_doutu(T_USE_EOR, 8),
+         .end_w0 = blit_doutu(T_USE_EOR + 0x100u, 0),
+         .store2_w0 = blit_doutu(T_USE_EOT + 0x100u, 4),
+      };
+      uint32_t f[SGX544_PE_WORDS], tw[SGX544_EOT_TASK_WORDS];
+
+      check("pe form 0 is the transfer's", sgx544_pixel_event_form(&pt, 0, f), SGX544_PE_WORDS);
+      check("pe form 0 = sgx544_pixel_event", memcmp(f, w, sizeof(f)) == 0, 1);
+      sgx544_pixel_event_form(&pt, SGX544_PE_FORM_VAL_END_TASK, f);
+      check("pe T1 word 4: the end task", f[4], pt.end_w0);
+      check("pe T1 word 6", f[6], 0x00020000u);
+      check("pe T1 word 2", f[2], pt.eor_w0);
+      check("pe T1 code 4: src2 row 0", FIELD_GET(SGX544_PDS_MOVS_SRC2_MASK, f[SGX544_PE_DATA_WORDS + 4]), 0);
+      sgx544_pixel_event_form(&pt, SGX544_PE_FORM_VAL_ELSE_ROW1, f);
+      check("pe T2 word 6", f[6], 0);
+      check("pe T2 code 4: src2 row 1", FIELD_GET(SGX544_PDS_MOVS_SRC2_MASK, f[SGX544_PE_DATA_WORDS + 4]), 1);
+      check("pe T2 code 4: the rest as T1",
+            f[SGX544_PE_DATA_WORDS + 4] & ~SGX544_PDS_MOVS_SRC2_MASK, w[SGX544_PE_DATA_WORDS + 4]);
+      sgx544_pixel_event_form(&pt, SGX544_PE_FORM_VAL_STOCK_RENDER, f);
+      check("pe T3 word 2: the second store task", f[2], pt.store2_w0);
+      check("pe T3 word 4", f[4], pt.end_w0);
+      check("pe form 4 refused", sgx544_pixel_event_form(&pt, 4, f), 0);
+      check("end task: one instruction", sgx544_end_task(tw), 2);
+      check("end task lo (phas.i #0, #0 [end wait=7])", tw[0], 0x00000000u);
+      check("end task hi", tw[1], 0xfa4c0700u);
+      sgx544_store2_task(T_TARGET, T_SIZE_PX, T_SIZE_PX, T_SIZE_PX, tw);
+      sgx544_eot_task(T_TARGET, T_SIZE_PX, T_SIZE_PX, T_SIZE_PX, w);
+      check("second store task: r0-r3 and the emit as the end-of-tile task's",
+            memcmp(tw, w, 10 * sizeof(*w)) == 0 && tw[14] == w[14] && tw[15] == w[15], 1);
+      check("second store task: r4 differs", tw[10] != w[10], 1);
+      check("second store task: r5 differs", tw[12] != w[12], 1);
+   }
+   n = sgx544_pixel_event(blit_doutu(T_USE_EOT, 8), blit_doutu(T_USE_EOR, 8), w);
 
    check("tiling, 64 x 64", sgx544_tiling(T_SIZE_PX, T_SIZE_PX, &tl), 1);
    check("tiling, 64 x 64: 64 entries", tl.entries, 64);

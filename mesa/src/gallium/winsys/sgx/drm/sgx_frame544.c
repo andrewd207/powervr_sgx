@@ -435,16 +435,20 @@ sgx544_primary_sampled(uint32_t task_w0, const struct sgx544_sample *s, unsigned
 #define PE_DOUTU_SEL2_IN0  2u
 
 unsigned
-sgx544_pixel_event(uint32_t eot_w0, uint32_t eor_w0, uint32_t out[SGX544_PE_WORDS])
+sgx544_pixel_event_form(const struct sgx544_pe_tasks *t, unsigned form,
+                        uint32_t out[SGX544_PE_WORDS])
 {
    uint32_t *c = out + SGX544_PE_DATA_WORDS;
    unsigned n = 0;
 
+   if (form > SGX544_PE_FORM_VAL_STOCK_RENDER)
+      return 0;
    memset(out, 0, SGX544_PE_WORDS * sizeof(*out));
-   out[SGX544_PE_EOT_WORD] = eot_w0;
-   out[SGX544_PE_EOR_WORD] = eor_w0;
-   out[SGX544_PE_EOT_AGAIN_WORD] = eot_w0;
-   out[SGX544_PE_W6_WORD] = SGX544_PE_W6_RAW;
+   out[SGX544_PE_EOT_WORD] = t->eot_w0;
+   out[SGX544_PE_EOR_WORD] = form >= SGX544_PE_FORM_VAL_STOCK_RENDER ? t->store2_w0 : t->eor_w0;
+   out[SGX544_PE_EOT_AGAIN_WORD] = form >= SGX544_PE_FORM_VAL_END_TASK ? t->end_w0 : t->eot_w0;
+   out[SGX544_PE_W6_WORD] = form >= SGX544_PE_FORM_VAL_ELSE_ROW1 ? SGX544_PE_W6_RAW_RENDER
+                                                              : SGX544_PE_W6_RAW;
    out[SGX544_PE_IN0_MASK_WORD] = SGX544_PE_IN0_RAW_MASK;
    out[SGX544_PE_IN1_TEST_WORD] = SGX544_PE_IN1_RAW_TEST;
    out[SGX544_PE_W9_WORD] = SGX544_PE_W9_RAW;
@@ -458,9 +462,12 @@ sgx544_pixel_event(uint32_t eot_w0, uint32_t eor_w0, uint32_t out[SGX544_PE_WORD
    c[n++] = SGX544_PDS_RAW_HALT;
    /* the second condition: to the in0 path */
    c[n++] = pds_bra(SGX544_PDS_BRA_CC_VAL_PE_B, false, PE_TO_IN0_PATH);
-   /* the end-of-render task */
-   c[n++] = pds_movs(PE_EOR_ROW, 0, false, 0, SGX544_PDS_DOUTU_SEL2_VAL, 0,
-                     SGX544_PDS_MOVS_DEST_VAL_DOUTU);
+   /* the third path: the task in word 4 (the transfer's form: the end-of-tile task again;
+    * the render's: the end task), its third word from src2 row 0 (row 1 in the render's) */
+   c[n++] = pds_movs(PE_EOR_ROW,
+                     form >= SGX544_PE_FORM_VAL_ELSE_ROW1 ? SGX544_PDS_MOVS_SRC2_VAL_ROW1
+                                                          : SGX544_PDS_MOVS_SRC2_VAL_ROW0,
+                     false, 0, SGX544_PDS_DOUTU_SEL2_VAL, 0, SGX544_PDS_MOVS_DEST_VAL_DOUTU);
    c[n++] = SGX544_PDS_RAW_HALT;
    /* the in0 path: in1's b8 into p0; word 1 = (in0 & word 7) | word 10; if
     * p0 the task word to the temporaries; DOUTU from them */
@@ -474,6 +481,14 @@ sgx544_pixel_event(uint32_t eot_w0, uint32_t eor_w0, uint32_t out[SGX544_PE_WORD
    c[n++] = SGX544_PDS_RAW_HALT;
    assert(n == SGX544_PE_CODE_WORDS);
    return SGX544_PE_WORDS;
+}
+
+unsigned
+sgx544_pixel_event(uint32_t eot_w0, uint32_t eor_w0, uint32_t out[SGX544_PE_WORDS])
+{
+   const struct sgx544_pe_tasks t = {.eot_w0 = eot_w0, .eor_w0 = eor_w0};
+
+   return sgx544_pixel_event_form(&t, SGX544_PE_FORM_VAL_TRANSFER, out);
 }
 
 /* ----------------------------------------------------------------- USSE2 */
@@ -597,6 +612,9 @@ usse2_limm(uint32_t *w, const char *fmt, unsigned reg, uint32_t imm)
 /* the other lines the tasks repeat, and the limm forms (usse2_limm) */
 #define USSE2_NOP             "nop"
 #define USSE2_NOP_END         "nop [end]"
+/* the stock render's task that only ends (its pixel-event word 4, every stock draw's
+ * secondary) */
+#define USSE2_PHAS_END        "phas.i #0, #0 [end wait=7]"
 #define USSE2_LIMM_O          "limm o%u, #0"
 #define USSE2_LIMM_R_SKIPINV  "limm r%u, #0 [skipinv]"
 
@@ -606,6 +624,12 @@ sgx544_nop_task(uint32_t out[SGX544_NOP_TASK_WORDS])
    if (!usse2_const(out, USSE2_TASK_START) || !usse2_const(out + 2, USSE2_NOP_END))
       return 0;
    return SGX544_NOP_TASK_WORDS;
+}
+
+unsigned
+sgx544_end_task(uint32_t out[SGX544_END_TASK_WORDS])
+{
+   return usse2_const(out, USSE2_PHAS_END) ? SGX544_END_TASK_WORDS : 0;
 }
 
 uint32_t
@@ -701,9 +725,10 @@ emit_task(const uint32_t *r, unsigned nr, uint32_t lo, uint32_t hi, uint32_t *ou
    return n;
 }
 
-unsigned
-sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch,
-                uint32_t out[SGX544_EOT_TASK_WORDS])
+/* the end-of-tile task, or with store2 the second store task (r4 = 1, r5 = 0) */
+static unsigned
+store_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch, bool store2,
+           uint32_t out[SGX544_EOT_TASK_WORDS])
 {
    const uint32_t r[SGX544_EOT_REGS] = {
       SGX544_EOT_R0_RAW_RENDER_LAYOUT |
@@ -711,12 +736,28 @@ sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch,
       dst_va,
       FIELD_PREP(SGX544_EOT_R2_HALF_PITCH_MASK, pitch / 2 - 1), /* in 8-byte units less one */
       0,
-      0,
-      FIELD_PREP(SGX544_EOT_R5_WIDTH_MASK, w - 1) | FIELD_PREP(SGX544_EOT_R5_HEIGHT_MASK, h - 1),
+      store2 ? SGX544_STORE2_R4_RAW : 0,
+      store2 ? SGX544_STORE2_R5_RAW
+             : FIELD_PREP(SGX544_EOT_R5_WIDTH_MASK, w - 1) |
+                  FIELD_PREP(SGX544_EOT_R5_HEIGHT_MASK, h - 1),
    };
    uint32_t lo = (SGX544_EMIT_LO_RAW_EVENT & ~(SGX544_EMIT_LO_L_MASK | SGX544_EMIT_LO_RPT_MASK)) |
                  FIELD_PREP(SGX544_EMIT_LO_L_MASK, SGX544_EMIT_LO_L_VAL_PBE);
    return emit_task(r, SGX544_EOT_REGS, lo, SGX544_EMIT_HI_RAW_PBE, out);
+}
+
+unsigned
+sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch,
+                uint32_t out[SGX544_EOT_TASK_WORDS])
+{
+   return store_task(dst_va, w, h, pitch, false, out);
+}
+
+unsigned
+sgx544_store2_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch,
+                   uint32_t out[SGX544_EOT_TASK_WORDS])
+{
+   return store_task(dst_va, w, h, pitch, true, out);
 }
 
 unsigned
@@ -1403,10 +1444,17 @@ int
 sgx544_frame_3d(struct sgx544_frame *f)
 {
    struct sgx544_tiling *t = &f->tiling;
-   uint32_t pctl;
+   uint32_t pctl, sec_w0;
+   struct sgx544_pe_tasks pe;
 
    if (!sgx544_tiling(f->width, f->height, t))
       return -E2BIG;
+   /* the forms that name the end task or the second store task need them placed */
+   if ((f->sec_end || f->pe_form >= SGX544_PE_FORM_VAL_END_TASK) && !f->va.use_end)
+      return -EINVAL;
+   if (f->pe_form >= SGX544_PE_FORM_VAL_STOCK_RENDER && !f->va.use_store2)
+      return -EINVAL;
+   sec_w0 = sgx544_doutu_w0(&f->code, f->sec_end ? f->va.use_end : f->va.use_nop, 0);
    /* the background: the secondary runs fa440700; nop [end], the primary
     * the clear's pixel task, which uses no temporaries, or the load's */
    if (!sgx544_nop_task(f->nop) ||
@@ -1425,8 +1473,7 @@ sgx544_frame_3d(struct sgx544_frame *f)
 
       f->n_secondary = sgx544_pixel_secondary(f->load_tex, SGX544_LOAD_SA_BASE,
                                               SGX544_TEX_WORDS_PER_SAMPLE,
-                                              sgx544_doutu_w0(&f->code, f->va.use_nop, 0),
-                                              f->secondary);
+                                              sec_w0, f->secondary);
       if (!f->n_secondary ||
           !sgx544_primary_iterated(sgx544_doutu_w0(&f->code, f->va.use_pixel, SGX544_LOAD_TEMPS),
                                    &pos, 1, f->primary) ||
@@ -1434,7 +1481,7 @@ sgx544_frame_3d(struct sgx544_frame *f)
          return -E2BIG;
       pctl |= SGX544_PCTL_SECONDARY_FLAG;
    } else {
-      f->n_secondary = sgx544_secondary(sgx544_doutu_w0(&f->code, f->va.use_nop, 0), f->secondary);
+      f->n_secondary = sgx544_secondary(sec_w0, f->secondary);
       sgx544_primary_untextured(sgx544_doutu_w0(&f->code, f->va.use_pixel, 0), f->primary);
       if (!sgx544_pctl(0, &pctl))
          return -E2BIG;
@@ -1443,9 +1490,16 @@ sgx544_frame_3d(struct sgx544_frame *f)
    if (f->load) /* the load's secondary is SGX544_TEX_WORDS_PER_SAMPLE DOUTA rows and the DOUTU's */
       f->bg[SGX544_BG_SECONDARY_WORD] =
          sgx544_pixel_secondary_word(f->va.pds_secondary, SGX544_TEX_WORDS_PER_SAMPLE);
-   sgx544_pixel_event(sgx544_doutu_w0(&f->code, f->va.use_eot, SGX544_EOT_TEMPS),
-                      sgx544_doutu_w0(&f->code, f->va.use_eor, SGX544_EOR_REGS),
-                      f->pixel_event);
+   pe = (struct sgx544_pe_tasks){
+      .eot_w0 = sgx544_doutu_w0(&f->code, f->va.use_eot, SGX544_EOT_TEMPS),
+      .eor_w0 = sgx544_doutu_w0(&f->code, f->va.use_eor, SGX544_EOR_REGS),
+      .end_w0 = f->va.use_end ? sgx544_doutu_w0(&f->code, f->va.use_end, 0) : 0,
+      .store2_w0 = f->va.use_store2
+                      ? sgx544_doutu_w0(&f->code, f->va.use_store2, SGX544_STORE2_TEMPS)
+                      : 0,
+   };
+   if (!sgx544_pixel_event_form(&pe, f->pe_form, f->pixel_event))
+      return -EINVAL;
    sgx544_region_array(t, f->va.streams, sgx544_req_base(f->va.bg_block), f->rgn);
    /* with a TA stage the TA writes the first and last marks (the blit's
     * arr=1 under a draw) */

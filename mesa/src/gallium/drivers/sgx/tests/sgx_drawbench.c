@@ -1150,7 +1150,7 @@ check_discard_patch(struct bench *bb)
    struct pipe_constant_buffer cb = {.buffer_size = sizeof(tint), .user_buffer = tint};
    int fails = 0;
 
-   /* the discard is off by default on the SGX544 (sgx_program.c) */
+   /* the discard is on by default on the SGX544 (sgx_program.c); set it in case the run has SGX_DISCARD=0 */
    setenv("SGX_DISCARD", "1", 1);
    for (unsigned mode = 0; mode < 2; mode++) {
       struct sgx_context *ctx = sgx_context(p);

@@ -118,6 +118,15 @@ sgx544_debug_pctl_clear(void)
 #define SGX544_REGION_KEEP_ENV "SGX_REGION_KEEP"
 /* SGX544_DRAW_ISPA=<hex>: a debug override of every draw's ISP A word */
 #define SGX544_DRAW_ISPA_ENV "SGX544_DRAW_ISPA"
+/* SGX544_PE_FORM=<0-3>: the render's pixel-event program form (SGX544_PE_FORM_VAL_*: 0 the
+ * transfer's, 3 the stock render's; by default SGX544_PE_FORM_VAL_RENDER) */
+#define SGX544_PE_FORM_ENV   "SGX544_PE_FORM"
+/* SGX544_SEC_END=1: every secondary's USSE task is the end task (phas.i #0, #0 [end wait=7]),
+ * as the stock driver's; 0, fa440700; nop [end] */
+#define SGX544_SEC_END_ENV   "SGX544_SEC_END"
+/* the second store task's key (the end-of-tile task's is 4 words) */
+#define CODE_KEY_STORE2       0x5702u
+#define CODE_KEY_STORE2_WORDS 5u
 /* the four dwords of a vertex stream's vec4 attribute */
 #define S544_ATTR_DWORDS 4u
 /*
@@ -206,6 +215,10 @@ struct s544_last_pds {
 struct sgxws_544 {
    /* fixed code */
    uint32_t use_nop, use_eor, use_ta_terminate, use_ta_empty;
+   uint32_t use_end;
+   /* the pixel event's form (SGX544_PE_FORM_VAL_*), the secondary's end form */
+   unsigned pe_form;
+   bool sec_end;
    struct code_entry cache[CODE_CACHE];
    unsigned age;
    /* the frame being recorded */
@@ -290,11 +303,24 @@ sgxws_544_init(struct sgxws_ctx *c)
    c->s544 = s;
    s->use_nop = upload(c, false, w, sgx544_nop_task(w));
    s->use_eor = upload(c, false, w, sgx544_eor_task(w));
+   s->use_end = upload(c, false, w, sgx544_end_task(w));
    s->use_ta_terminate = upload(c, true, w, sgx544_ta_terminate_task(w));
    s->use_ta_empty = upload(c, true, w, sgx544_ta_empty_task(w));
-   if (!s->use_nop || !s->use_eor || !s->use_ta_terminate || !s->use_ta_empty) {
+   if (!s->use_nop || !s->use_eor || !s->use_end || !s->use_ta_terminate || !s->use_ta_empty) {
       mesa_loge("sgx: SGX544: the frame's fixed tasks didn't assemble or load");
       return -ENOMEM;
+   }
+   {
+      const char *e = getenv(SGX544_PE_FORM_ENV);
+
+      s->pe_form = e ? (unsigned)atoi(e) : SGX544_PE_FORM_VAL_RENDER;
+      if (s->pe_form > SGX544_PE_FORM_VAL_STOCK_RENDER)
+         s->pe_form = SGX544_PE_FORM_VAL_RENDER;
+      e = getenv(SGX544_SEC_END_ENV);
+      s->sec_end = e && atoi(e) != 0;
+      if (getenv(SGX544_PE_FORM_ENV) || e)
+         mesa_logi("sgx: SGX544: pixel-event form %u, secondary task %s", s->pe_form,
+                   s->sec_end ? "phas.i [end]" : "fa440700; nop [end]");
    }
    s->code = (struct sgx544_code_heap){
       .base = c->dev->heap_base[SGX_HEAP_PIXSHADER],
@@ -585,6 +611,8 @@ fprint_frame_context(uint64_t h, const struct sgxws_ctx *c, const struct sgxws_5
    n = sgx544_pixel_event(fprint_doutu_temps(SGX544_EOT_TEMPS),
                           fprint_doutu_temps(SGX544_EOR_REGS), pe);
    h = sgx_fprint_words(h, pe, n);
+   h = sgx_fprint_u32(h, s->pe_form);
+   h = sgx_fprint_u32(h, s->sec_end);
 
    /* background programs */
    if (load) {
@@ -1232,7 +1260,10 @@ s544_draw_bytes(struct sgxws_ctx *c, const struct s544_draw *r, unsigned count,
       /* the draw's own secondary: its values into sa, then the nop task (b17 of the pixel
        * control says there is one) */
       b->n_sec = sgx544_pixel_secondary_regs(r->sa, r->sa_reg, r->n_sa,
-                                             sgx544_doutu_w0(&s->code, s->use_nop, 0), b->sec);
+                                             sgx544_doutu_w0(&s->code,
+                                                             s->sec_end ? s->use_end : s->use_nop,
+                                                             0),
+                                             b->sec);
       if (!b->n_sec) {
          mesa_loge("sgx: SGX544: a pixel secondary of %u values: not drawn", r->n_sa);
          return -EINVAL;
@@ -1759,7 +1790,7 @@ sgxws_544_build(struct sgxws_ctx *c)
    struct sgx544_frame *f = &s->f;
    uint32_t w[SGX544_LOAD_PROGRAM_WORDS > SGX544_CLEAR_PROGRAM_WORDS ? SGX544_LOAD_PROGRAM_WORDS
                                                                      : SGX544_CLEAR_PROGRAM_WORDS],
-      key[4];
+      key[CODE_KEY_STORE2_WORDS];
    uint32_t *bg_cpu, *rgn_cpu, *streams_cpu, *object_cpu, *vdm_cpu;
    struct sgx544_tiling tl;
    unsigned n;
@@ -1823,6 +1854,10 @@ sgxws_544_build(struct sgxws_ctx *c)
    f->va.target = c->target.va;
    f->va.use_nop = s->use_nop;
    f->va.use_eor = s->use_eor;
+   f->va.use_end = s->use_end;
+   f->va.use_store2 = 0;
+   f->pe_form = s->pe_form;
+   f->sec_end = s->sec_end;
    f->va.use_ta_terminate = s->use_ta_terminate;
    f->va.use_ta_empty = s->use_ta_empty;
    if (f->load) {
@@ -1837,6 +1872,14 @@ sgxws_544_build(struct sgxws_ctx *c)
    key[0] = f->va.target, key[1] = f->width, key[2] = f->height, key[3] = c->target.stride;
    n = sgx544_eot_task(f->va.target, f->width, f->height, c->target.stride, w);
    f->va.use_eot = cached_code(c, false, key, 4, w, n);
+   if (s->pe_form >= SGX544_PE_FORM_VAL_STOCK_RENDER) {
+      key[0] = CODE_KEY_STORE2, key[1] = f->va.target, key[2] = f->width, key[3] = f->height;
+      key[4] = c->target.stride;
+      n = sgx544_store2_task(f->va.target, f->width, f->height, c->target.stride, w);
+      f->va.use_store2 = cached_code(c, false, key, CODE_KEY_STORE2_WORDS, w, n);
+      if (!f->va.use_store2)
+         return s544_build_failed(c, "the frame's second store task didn't load", -ENOMEM);
+   }
    if (!f->va.use_pixel || !f->va.use_eot)
       return s544_build_failed(c, "the frame's background or end-of-tile task didn't load",
                                -ENOMEM);

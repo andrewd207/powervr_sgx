@@ -527,6 +527,8 @@ enum sgxws_host_phase {
     * (sgx_flush_frame), the waits for renders (sgx_finish, fences), maps for reading */
    SGXWS_HOST_PHASE_DRAW,
    SGXWS_HOST_PHASE_DRAW_RECORD,
+   SGXWS_HOST_PHASE_DRAW_PROGRAMS, /* of the draw: its programs for its uniform values */
+   SGXWS_HOST_PHASE_DRAW_TEXTURES, /* of it: the hoisted values and the texture words */
    SGXWS_HOST_PHASE_CLEAR,
    SGXWS_HOST_PHASE_FLUSH,
    SGXWS_HOST_PHASE_FINISH_WAIT,

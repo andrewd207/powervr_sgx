@@ -16,6 +16,7 @@
  */
 
 #include "util/format/u_format.h"
+#include "util/os_time.h"
 #include "util/u_debug.h"
 #include "util/u_dump.h"
 #include "util/u_math.h"
@@ -778,14 +779,26 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
     * SA load: per-value immediates): sgx_usse2_specialize. The vertex
     * program hands the TA clip coordinates; the TA's viewport group maps
     * them (sgx544-a31.md round 36) */
-   if (!sgx_usse2_specialize(ctx, ctx->fs) || !sgx_usse2_specialize(ctx, ctx->vs)) {
+   uint64_t ht = (sgx_drv_debug & SGX_DEBUG_HOST_TIME) ? os_time_get_nano() : 0;
+   bool made = sgx_usse2_specialize(ctx, ctx->fs) && sgx_usse2_specialize(ctx, ctx->vs);
+
+   if (ht) {
+      uint64_t now = os_time_get_nano();
+
+      sgxws_host_time_add(ctx->hw, SGXWS_HOST_PHASE_DRAW_PROGRAMS, now - ht);
+      ht = now;
+   }
+   if (!made) {
       SGX_DBG(DRAW, "SGX544: a program could not be made for this draw's values: not "
                     "drawn\n");
       return;
    }
    /* the pixel program's hoisted uniform expressions, for this draw's values */
    sgx_usse2_hoist_values(ctx, ctx->fs);
-   if (ctx->fs->prog.n_sample544 && !sample_words(ctx, ctx->fs, tex, tex_fprint))
+   made = !ctx->fs->prog.n_sample544 || sample_words(ctx, ctx->fs, tex, tex_fprint);
+   if (ht)
+      sgxws_host_time_add(ctx->hw, SGXWS_HOST_PHASE_DRAW_TEXTURES, os_time_get_nano() - ht);
+   if (!made)
       return;
    {
       unsigned n_reads = ctx->fs->prog.n_sa544 / SGXWS_544_SA_READ_WORDS;

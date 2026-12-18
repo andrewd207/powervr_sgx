@@ -2920,6 +2920,8 @@ code_sync(struct sgxws_ctx *c)
 static const char *const host_phase_names[SGXWS_HOST_PHASES] = {
    [SGXWS_HOST_PHASE_DRAW] = "draw",
    [SGXWS_HOST_PHASE_DRAW_RECORD] = "draw_record",
+   [SGXWS_HOST_PHASE_DRAW_PROGRAMS] = "draw_programs",
+   [SGXWS_HOST_PHASE_DRAW_TEXTURES] = "draw_textures",
    [SGXWS_HOST_PHASE_CLEAR] = "clear",
    [SGXWS_HOST_PHASE_FLUSH] = "flush",
    [SGXWS_HOST_PHASE_FINISH_WAIT] = "finish_wait",

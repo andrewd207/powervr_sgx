@@ -487,6 +487,50 @@ vary_set_cost(uint8_t mask)
    return ALIGN_POT(hi, 2);
 }
 
+uint8_t
+sgx_frag_input_comps_read(nir_shader *nir, nir_variable *var)
+{
+   const nir_component_mask_t all =
+      nir_component_mask(glsl_get_vector_elements(glsl_without_array(var->type)));
+   nir_component_mask_t mask = 0;
+   int loc = var->data.location;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_deref) {
+               nir_deref_instr *d = nir_instr_as_deref(instr);
+
+               /* (anything but the variable itself: an element, a cast) */
+               if (d->deref_type != nir_deref_type_var && nir_deref_instr_get_variable(d) == var)
+                  return all;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+
+            if (in->intrinsic == nir_intrinsic_load_input ||
+                in->intrinsic == nir_intrinsic_load_interpolated_input) {
+               if (nir_intrinsic_io_semantics(in).location == loc)
+                  mask |= nir_def_components_read(&in->def) << nir_intrinsic_component(in);
+               continue;
+            }
+            for (unsigned s = 0; s < nir_intrinsic_infos[in->intrinsic].num_srcs; s++) {
+               nir_deref_instr *d = nir_src_as_deref(in->src[s]);
+
+               if (!d || nir_deref_instr_get_variable(d) != var)
+                  continue;
+               if (in->intrinsic != nir_intrinsic_load_deref || d->deref_type != nir_deref_type_var)
+                  return all;
+               mask |= nir_def_components_read(&in->def);
+            }
+         }
+      }
+   }
+   return mask & all;
+}
+
 bool
 sgx_pack_varyings(struct sgx_varyings *out, bool pack_shared)
 {
@@ -2450,6 +2494,8 @@ remat_uses_pass(nir_builder *b, nir_alu_instr *a, void *data)
 {
    nir_def *d = &a->def;
    unsigned n = 0;
+   nir_instr *first_user = NULL;
+   bool other_user = false;
    bool progress = false;
 
    /* a vector scaled by a constant: the vector is live anyway (a scaled copy
@@ -2471,9 +2517,18 @@ remat_uses_pass(nir_builder *b, nir_alu_instr *a, void *data)
        * has no instruction to place a copy before */
       if (nir_src_is_if(u) || nir_src_use_instr(u)->type == nir_instr_type_phi)
          return false;
+      if (!first_user)
+         first_user = nir_src_use_instr(u);
+      else if (nir_src_use_instr(u) != first_user)
+         other_user = true;
       n++;
    }
    if (n < REMAT_USES_MIN)
+      return false;
+   /* uses all by one instruction (a square, t * t): the value is live to that
+    * instruction anyway, and a copy per operand doubles at each step of a
+    * chain of them (t = t * t + c four times was 15 fma, not 4) */
+   if (!other_user && !*(const bool *)data)
       return false;
    /* each ALU use gets a copy right before it (the original goes dead) */
    nir_foreach_use_safe (u, d) {
@@ -4827,8 +4882,9 @@ sgx_lower(struct sgx_ctx *c)
    }
    if (c->opts->usse2) {
       bool rm = false;
+      bool every_use = sgx_debug(c, SGX_DBG_REMAT_EVERY_USE);
       NIR_PASS(rm, s, nir_shader_alu_pass, remat_uses_pass,
-               nir_metadata_control_flow, NULL);
+               nir_metadata_control_flow, &every_use);
       if (rm)
          NIR_PASS(_, s, nir_opt_dce);
    }

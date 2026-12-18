@@ -1542,6 +1542,18 @@ frag_input_used(nir_shader *nir, nir_variable *var)
    return false;
 }
 
+/* SGX_VARY_TRIM=0: every fragment input keeps its declared width in the sets, as before the
+ * trim (USSE2: a varying is laid out, written and iterated only to its last read component) */
+#define SGX_VARY_TRIM_ENV "SGX_VARY_TRIM"
+
+static bool
+vary_trim_on(void)
+{
+   const char *v = getenv(SGX_VARY_TRIM_ENV);
+
+   return !v || atoi(v) != 0;
+}
+
 static void
 assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
                      bool legacy_flat, bool narrow, bool quiet, bool pack_shared)
@@ -1626,6 +1638,18 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
       if (legacy) {
          frac = 0;
          comps = 4;
+      }
+      /* USSE2: a one-row float input's width is its last read component's, so the vertex program
+       * writes and the PDS iterates no more (jellyfish's vWorld.xyz and vFresnel.r: 10 of 13
+       * components; sgx544-a31.md "Iterating fewer components"). The vertex program follows the
+       * fragment program's layout (vs_for), so both stages agree */
+      if (pack_shared && nir->info.stage == MESA_SHADER_FRAGMENT && !legacy && !frac &&
+          rows == 1 && !glsl_type_is_array(var->type) && !glsl_type_is_matrix(t) &&
+          !glsl_base_type_is_integer(glsl_get_base_type(t)) && vary_trim_on()) {
+         nir_component_mask_t read = sgx_frag_input_comps_read(nir, var);
+
+         if (read)
+            comps = MIN2(comps, (unsigned)util_last_bit(read));
       }
       set = sprite ? 1 : 0;
       for (unsigned s = 0; s < slot && s < 64; s++)

@@ -755,6 +755,13 @@ bool sgx_nir_sanitize_nan_varyings(struct nir_shader *nir);
  * pixel task's registers). False: more than 10 x 4 components */
 bool sgx_pack_varyings(struct sgx_varyings *v, bool pack_shared);
 
+/* The components of a one-row fragment input var the program reads, bit k for component k (a
+ * load_deref of the variable or a lowered load of its slot, through what reads the loaded
+ * value), or every component of the variable when some use of it is anything else (an element,
+ * an interpolateAt). 0: nothing reads it. The USSE2 layout lays a varying out only to its last
+ * read component (sgx_program.c assign_varyings_pass) */
+uint8_t sgx_frag_input_comps_read(struct nir_shader *nir, struct nir_variable *var);
+
 /* GL user clip planes per pixel: discard where any plane in ucp_enables
  * has a negative distance. The distances are the vertex shader's clip
  * distances (nir_lower_clip_vs: vec4 outputs clipdist_0 / clipdist_1 at

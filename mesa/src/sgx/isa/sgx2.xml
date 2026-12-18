@@ -1704,6 +1704,7 @@ The dot's A lane selects (one per product): x, y, z, w, 4 reads zero;
 
 <template name="FDP_OPS">{DST}{WMASK}, {NEG}{BARA}{SRCA}.{S0}{S1}{S2}{S3}{BARA}, {BARB}i{BI}.{BORD}{BARB}</template>
 <template name="FDP_UNNAMED">{C03_L29} {C03_H2_4} {C03_H9_10} {C03_H11} {C03_H12_13} {C03_H15} {C03_H16} {C03_H17_19} {C03_H23} {C03_H24_26}</template>
+<template name="FMAD_UNNAMED">{C03_H9_10} {C03_H11} {C03_H12_13} {C03_H15} {C03_H16} {C03_H17_19} {C03_H23} {C03_H24_26}</template>
 
 <bitset name="fdp" extends="#instruction">
 	<doc>
@@ -1740,6 +1741,23 @@ The dot's A lane selects (one per product): x, y, z, w, 4 reads zero;
 		<expr>{W} == 1</expr>
 		<display>
 			fdp4 {FDP_OPS} [{FDP_UNNAMED}]
+		</display>
+	</override>
+	<!--
+	The staged multiply-add (usse2-isa.md, "Class 0x03 with h20-21 = 3"; hardware, the o0
+	probes 2026-12-17): dst = A * B + C over the destination pair. A is a run from the pair
+	l0-5 (bank l30-31), B and C internal registers (l28-29, l12-13); each source has a
+	five-bit swizzle code, A's l6-10, B's l18-21 and h2, C's l14-17 and h22. Into a pair
+	a code picks the two lanes: 0-3 one lane for both, 4 (x y), 5 (y z), 11 (z w),
+	14 (x z), 20 (w y), 21 (w z), 24 (x w), 29 (z y). h5 abs A, h14 abs B, h3 abs C,
+	h4 negates C, h6 the product. A's field has a sixth bit, l11, and
+	B's register a second, l29 (both never set: open). The fields are the dot's, read
+	this way; the text is fmad4 dst, A.p<code>, i<n>.p<code>, i<n>.p<code>.
+	-->
+	<override>
+		<expr>({W} &amp; 3) == 3</expr>
+		<display>
+			fmad4 {DST}{WMASK}, {NEG}{BARA}{SRCA}.p{ASW}{BARA}, {BARB}i{BSEL}.p{BSW}{BARB}, {NEGC}{BARC}i{CSEL}.p{CSW}{BARC} [{FMAD_UNNAMED}]
 		</display>
 	</override>
 	<display>
@@ -1782,6 +1800,27 @@ The dot's A lane selects (one per product): x, y, z, w, 4 reads zero;
 	</derived>
 	<derived name="BARB" type="#pbar">
 		<expr>{ABSB}</expr>
+	</derived>
+	<derived name="ASW" type="uint">
+		<expr>{S0} | ({S1} &lt;&lt; 3)</expr>
+	</derived>
+	<derived name="BSEL" type="uint">
+		<expr>{BI} | ({C03_L29} &lt;&lt; 1)</expr>
+	</derived>
+	<derived name="BSW" type="uint">
+		<expr>{BORD} | (({C03_H2_4} &amp; 1) &lt;&lt; 4)</expr>
+	</derived>
+	<derived name="CSEL" type="uint">
+		<expr>{S2} &amp; 3</expr>
+	</derived>
+	<derived name="CSW" type="uint">
+		<expr>({S2} &gt;&gt; 2) | ({S3} &lt;&lt; 1) | (({W} &gt;&gt; 2) &lt;&lt; 4)</expr>
+	</derived>
+	<derived name="BARC" type="#pbar">
+		<expr>({C03_H2_4} &gt;&gt; 1) &amp; 1</expr>
+	</derived>
+	<derived name="NEGC" type="#pneg">
+		<expr>({C03_H2_4} &gt;&gt; 2) &amp; 1</expr>
 	</derived>
 	<encode>
 		<map name="DN">FIELD_GET(SGX2_ISA_PDST_NUM_MASK, SGX2_PDST())</map>

@@ -228,6 +228,22 @@ fdp4 o0.x, r0.xyzw, i0.xywz                    ; 0025a200 18918081 ; constructed
 fdp4 o0.x, r0.xyzw, i0.zxyw                    ; 0029a200 18918081 ; constructed: B order 10 (K3, K4)
 fdp4 o0.x, r0.xyzw, i0.xxxx                    ; 0001a200 18918081 ; constructed: B order 0 (T1)
 
+# --- usse2-isa.md: class 0x03 with h20-21 = 3, the staged multiply-add -------------
+# hw: the o0 probes (2026-12-17); r0-r3 = 1, 2, 3, 4, i0 = 1, 2, 3, 4 and i1 = 3, 4, 1, 2
+# from two movi; the destination pair's lane 0 (r4) or lane 1 (r5)
+fmad4 r4, r0.p4, i0.p4, i1.p4 [h11=1]          ; 00911100 18b18980 ; hw: r4 = 4, r5 = 8 (c0)
+fmad4 r4, r0.p3, i0.p4, i1.p4 [h11=1]          ; 009110c0 18b18980 ; hw: r4 = 7, A's w for both (c1)
+fmad4 r4, r0.p4, i0.p1, i1.p4 [h11=1]          ; 00851100 18b18980 ; hw: r4 = 5, B's y for both (c2)
+fmad4 r4, r0.p4, i0.p4, -i1.p4 [h11=1]         ; 00911100 18b18990 ; hw: r4 = -2, h4 negates C (c3)
+fmad4 r4, -r0.p4, i0.p4, i1.p4 [h11=1]         ; 00911100 18b189c0 ; hw: r4 = 2, h6 negates the product (c4)
+fmad4 o0, r0.p4, i0.p4, i1.p4 [h11=1]          ; 00111100 18b18981 ; hw: o0 = 4, the o bank (c5)
+fmad4 r4, r0.p17, i0.p4, i1.p4 [h11=1]         ; 00911440 18b18980 ; hw: r4 = 6, code 17's first lane z (c6)
+fmad4 r4, r0.p4, i1.p4, i0.p4 [h11=1]          ; 10910100 18b18980 ; hw: r5 = 10, B i1 and C i0 (c7)
+fmad4 r4, r0.p11, i0.p11, i1.p11 [h11=1]       ; 00aed2c0 18b18980 ; hw: r4 = 10, r5 = 18 (e1)
+fmad4 r4, r0.p14, i0.p4, i1.p4 [h11=1]         ; 00911380 18b18980 ; hw: r5 = 10, code 14 x z (e2)
+fmad4 r4, r0.p4, i0.p20, i1.p4 [h11=1]         ; 00911100 18b18984 ; hw: r4 = 7, B's code bit 4 in h2 (e3)
+fmad4 r4, r0.p4, i0.p4, i1.p21 [h11=1]         ; 00915100 18f18980 ; hw: r4 = 3, C's code bit 4 in h22 (e4)
+
 # --- usse2-isa.md: class 0x08, the pack and the dot's move ------------------------
 pck o0, r0.xyzw, r2                            ; 001d8002 40800c3d ; hw: o0 = 0x004080ff for r0-r3 = 1.0, 0.5, 0.25, 0.0
 pck pa0, pa0.xyzw, pa2                         ; a01d8002 40800c3e
@@ -381,7 +397,7 @@ flog2 pa0._, o2.x
 frsq r0, r0.x [l2_6=31 l13_20=255 l27_29=7 h2=1 h4_8=31 h11_22=4095 h23=0 h24_26=7]
 # class 0x03: the width codes, every field, the unnamed bits
 c03 r0, r0.xyzw, i0.xyzw [h20_22=2]
-c03 o2.y, pa4.wzyx, i1.zwzw [h20_22=7]
+fmad4 o2.y, pa4.p19, i1.p11, i1.p16
 fdp4 b3_0.y, -|o126.0567|, |i1.xyzx|
 fdp3 pa126._, b3_2.w0x5, i0.yzxz
 fdp3 r0, r0.xyzw, i0.xyzw [l29=1 h2_4=7 h9_10=3 h11=1 h12_13=3 h15=0 h16=0 h17_19=7 h23=0 h24_26=7]

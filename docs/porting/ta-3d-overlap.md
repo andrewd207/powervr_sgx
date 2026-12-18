@@ -448,6 +448,32 @@ it didn't come back in four full runs doesn't show it is gone. The default
 stays 0. 2 costs nothing measurable (Score 51 on the full list, as at 0)
 and is the first setting to try once a fault is caught at 0.
 
+**Cause found, 2026-12-18 (K, then O): a race in the driver, not the 3D
+after its done signal.** The done path read the active list under the fence
+lock, let the lock go, and only then read `dir_list0_hold`. The next job's
+run_job, waiting on that same fence lock to put its job on the active list,
+could take it at once, add the job and clear the hold in between, so the done
+path saw an empty list and no hold and wrote the idle directory under the
+running job. The job's first read through list 0 then faulted, and nothing
+raised an event: the 100 ms poll found it, as in "list 0 last went idle
+105484 us ago" (cmb4's two had 111724 and 109742). The faulting page is any
+page the job reads in its own VM (the general heap's client buffers), which
+is why it was in none of the TA objects. a31-cmb4 (module cmb7) faulted in 2
+of 3 build, pulsar, bump runs; with a debug build (a31-pfdbg) the fault came
+in 1 of 9, and the run that faulted logged the idle write with one job on the
+active list just before it.
+
+The fix (pvrsgx_job.c, `dir_list0_lock`): run_job sets the hold and writes
+the job's directory under a mutex, and clears the hold under it only after
+the job is on the active list; the done path looks at the active list and the
+hold again under it before it writes the idle directory. **O, module cmb8,
+2026-12-18** (research/runs-2026-12-18/pfdbg/): a build with the fix and a log
+line where the second look declines caught the race once in 3 runs (one job
+active, hold clear) with no fault; then cmb8 itself ran build, pulsar, bump 6
+times with no fault, the full default list windowed (Score 65, as cmb7) and
+the 42 float dEQP cases (42 passes), with no time-out, reset or fault.
+`sgx544_idle_dir` b0-b3 stay as bring-up switches.
+
 ## 9. Queue efficiency: where the GPU sits idle
 
 From the job ring of the stage 0, a and b runs (research/runs-2026-12-17/

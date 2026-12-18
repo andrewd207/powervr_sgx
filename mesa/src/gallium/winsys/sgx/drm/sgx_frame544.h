@@ -100,6 +100,8 @@ struct sgx544_code_heap {
 /* vertex attribute streams, one data row and two code words each (eight
  * ran, sgx544-a31.md round 47) */
 #define SGX544_TA_STREAMS_MAX       8u
+/* the vertex task registers an attribute takes, whatever dwords it is fetched as */
+#define SGX544_VTX_ATTR_REGS        4u
 #define SGX544_VERTEX_PDS_WORDS_MAX (SGX544_PDS_ROW_WORDS * (SGX544_TA_STREAMS_MAX + 1u) + \
                                      2u * SGX544_TA_STREAMS_MAX + 2u)
 /* the terminate frame: the empty update, three updates, the terminate, the

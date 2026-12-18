@@ -417,6 +417,10 @@ void sgxws_544_begin(struct sgxws_ctx *c);
 int sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask, bool write_depth,
                     float depth);
 int sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d);
+/* the frame's last recorded draw's vertex DMAs (*n of them) and its indices (tests): false
+ * with none */
+bool sgxws_544_last_fetch(const struct sgxws_ctx *c, struct sgx544_vertex_stream *streams,
+                          unsigned *n, uint32_t *idx_va, unsigned *n_idx);
 int sgxws_544_build(struct sgxws_ctx *c);
 
 /* the words every VDM stream ends with */

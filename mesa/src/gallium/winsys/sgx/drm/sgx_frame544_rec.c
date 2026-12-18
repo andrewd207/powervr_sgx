@@ -33,6 +33,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -119,6 +120,20 @@ sgx544_debug_pctl_clear(void)
 #define SGX544_DRAW_ISPA_ENV "SGX544_DRAW_ISPA"
 /* the four dwords of a vertex stream's vec4 attribute */
 #define S544_ATTR_DWORDS 4u
+/*
+ * The fetch buffer (a draw's DMAs from the vertex buffers, sgxws_draw.fetch): what an
+ * attribute of n < 4 components leaves out of its vec4, at n x 16 bytes (each 16-byte
+ * aligned): 0 0 1, 0 1, 1; then 0 to SGXWS_MAX_INDICES as 16-bit indices, the in-order
+ * draw's
+ */
+#define S544_FETCH_DEFAULTS_BYTES   64u
+#define S544_FETCH_DEFAULT_STEP_BYTES 16u
+#define S544_FETCH_IDENT_OFFSET     S544_FETCH_DEFAULTS_BYTES
+#define S544_FETCH_IDENT_COUNT      (SGXWS_MAX_INDICES + 1u)
+#define S544_FETCH_BO_BYTES \
+   (S544_FETCH_IDENT_OFFSET + S544_FETCH_IDENT_COUNT * SGX544_INDEX_BYTES)
+#define S544_FETCH_BO_ALIGN_BYTES   4096u
+#define S544_F32_ONE_BITS           0x3f800000u
 
 struct code_entry {
    uint32_t key[CODE_KEY_WORDS];
@@ -132,7 +147,12 @@ struct s544_draw {
    uint32_t use_vertex, use_fs;
    unsigned vs_temps, fs_temps;
    uint32_t verts_va, stride;
-   unsigned attrs; /* vec4 attributes a vertex, stream k = attribute k */
+   unsigned attrs; /* vec4 attributes a vertex, in registers 4k to 4k + 3 */
+   /* the vertex DMAs: attribute k's vec4 from the copied vertices (verts_va), or a draw's
+    * fetches and their defaults (sgxws_draw.fetch), whose addresses are known when recorded */
+   struct sgx544_vertex_stream streams[SGX544_TA_STREAMS_MAX];
+   unsigned n_streams;
+   bool fetched;
    unsigned vs_out; /* the vertex program's output dwords */
    struct sgx544_iter iters[SGXWS_544_ITERS_MAX]; /* the fragment program's */
    struct sgx544_sample samples[SGX544_PDS_SAMPLES_MAX]; /* or its samples, no iterations */
@@ -215,6 +235,8 @@ struct sgxws_544 {
    struct sgxws_rect drawn;
    bool drawn_all;
    struct sgxws_tile_mask keep;
+   /* the fetch buffer (S544_FETCH_*), made at the first draw with fetches */
+   struct sgxws_bo fetch_bo;
    bool told_target, told_split, told_split_depth, told_split_no_load;
    struct sgx544_frame f; /* the flush's */
 };
@@ -293,6 +315,7 @@ sgxws_544_fini(struct sgxws_ctx *c)
    if (c->s544) {
       free(c->s544->draws);
       free(c->s544->ta_draws);
+      sgxws_bo_free(c->dev, &c->s544->fetch_bo);
    }
    free(c->s544);
    c->s544 = NULL;
@@ -674,8 +697,17 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
    for (unsigned k = 0; k < SGX544_TA_BLOCK_VIEWPORT_WORDS; k++)
       h = sgx_fprint_f32(h, r->viewport[k]);
 
-   /* the vertex and index data the GPU is given, not where they sit */
-   h = sgx_fprint_words(h, d->verts, (unsigned)((size_t)d->count * r->stride / sizeof(uint32_t)));
+   /* the vertex and index data the GPU is given, not where they sit (fetched vertices: the
+    * DMAs' shapes, not the buffers' contents) */
+   if (r->fetched)
+      for (unsigned k = 0; k < r->n_streams; k++) {
+         h = sgx_fprint_u32(h, r->streams[k].stride);
+         h = sgx_fprint_u32(h, r->streams[k].dwords);
+         h = sgx_fprint_u32(h, r->streams[k].reg);
+      }
+   else
+      h = sgx_fprint_words(h, d->verts,
+                           (unsigned)((size_t)d->count * r->stride / sizeof(uint32_t)));
    h = sgx_fprint_u32(h, d->indices != NULL);
    for (unsigned i = 0; i < r->n_idx; i++)
       h = sgx_fprint_u32(h, d->indices ? d->indices[i] : (uint16_t)i);
@@ -885,14 +917,11 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
       unsigned rows = 0, words;
       unsigned n_state_pds;
 
-      for (unsigned k = 0; k < r->attrs && k < SGX544_TA_STREAMS_MAX; k++)
-         streams[k] = (struct sgx544_vertex_stream){
-            .va = 0,
-            .stride = r->stride,
-            .dwords = S544_ATTR_DWORDS,
-            .reg = S544_ATTR_DWORDS * k,
-         };
-      words = sgx544_vertex_pds(streams, r->attrs, fprint_doutu_temps(r->vs_temps), vpds,
+      for (unsigned k = 0; k < r->n_streams; k++) {
+         streams[k] = r->streams[k];
+         streams[k].va = 0;
+      }
+      words = sgx544_vertex_pds(streams, r->n_streams, fprint_doutu_temps(r->vs_temps), vpds,
                                 &rows);
       h = sgx_fprint_words(h, vpds, words);
       h = sgx_fprint_u32(h, rows);
@@ -1240,12 +1269,9 @@ s544_draw_bytes(struct sgxws_ctx *c, const struct s544_draw *r, unsigned count,
 
    /* the vertex PDS program's size (its words don't change it), and the vertex task's window,
     * as the TA stage refuses them (sgx544_frame_ta) */
-   for (unsigned k = 0; k < r->attrs; k++)
-      streams[k] = (struct sgx544_vertex_stream){
-         .va = 0, .stride = r->stride, .dwords = S544_ATTR_DWORDS,
-         .reg = S544_ATTR_DWORDS * k,
-      };
-   b->n_vertex_pds = sgx544_vertex_pds(streams, r->attrs, 0, vpds, &rows);
+   for (unsigned k = 0; k < r->n_streams; k++)
+      streams[k] = r->streams[k];
+   b->n_vertex_pds = sgx544_vertex_pds(streams, r->n_streams, 0, vpds, &rows);
    in = r->attrs * S544_ATTR_DWORDS +
         DIV_ROUND_UP(r->vs_temps, SGX544_DOUTU_TEMPS_PER_UNIT) * SGX544_DOUTU_TEMPS_PER_UNIT;
    if (!b->n_vertex_pds || in > SGX544_VDM_DRAW_WINDOW_REGS_MAX ||
@@ -1256,7 +1282,9 @@ s544_draw_bytes(struct sgxws_ctx *c, const struct s544_draw *r, unsigned count,
       return -E2BIG;
    }
 
-   b->gen = count * r->stride + ALIGN_DMA + r->n_idx * SGX544_INDEX_BYTES + ALIGN_DMA;
+   /* (fetched: nothing copied but the indices a draw hands over) */
+   b->gen = (r->fetched ? 0 : count * r->stride + ALIGN_DMA) +
+            (r->idx_va ? 0 : r->n_idx * SGX544_INDEX_BYTES + ALIGN_DMA);
    b->pds_pix = b->n_pri * 4 + ALIGN_PDS + (b->n_sec ? b->n_sec * 4 + ALIGN_PDS : 0);
    b->pds_vtx = SGX544_TA_DOUTU_PDS_WORDS * 4 + ALIGN_PDS + b->n_vertex_pds * 4 + ALIGN_PDS;
    return 0;
@@ -1397,6 +1425,76 @@ s544_keep(struct sgxws_ctx *c, bool load, struct sgxws_tile_mask *m)
    return true;
 }
 
+/* the fetch buffer: its defaults and its in-order indices (S544_FETCH_*), made once */
+static bool
+s544_fetch_bo(struct sgxws_ctx *c)
+{
+   struct sgxws_544 *s = c->s544;
+   uint16_t *ident;
+
+   if (s->fetch_bo.impl)
+      return true;
+   if (sgxws_bo_alloc(c->dev, &s->fetch_bo, SGXWS_MEM_VERTEX, S544_FETCH_BO_BYTES,
+                      S544_FETCH_BO_ALIGN_BYTES)) {
+      memset(&s->fetch_bo, 0, sizeof(s->fetch_bo));
+      return false;
+   }
+   memset(s->fetch_bo.map, 0, S544_FETCH_DEFAULTS_BYTES);
+   /* n components fetched: the rest (4 - n of them) from n x 16 bytes, its last one 1 */
+   for (unsigned n = 0; n < S544_ATTR_DWORDS; n++)
+      s->fetch_bo.map[(n * S544_FETCH_DEFAULT_STEP_BYTES) / sizeof(uint32_t) +
+                      (S544_ATTR_DWORDS - 1 - n)] = S544_F32_ONE_BITS;
+   ident = (uint16_t *)((uint8_t *)s->fetch_bo.map + S544_FETCH_IDENT_OFFSET);
+   for (unsigned i = 0; i < S544_FETCH_IDENT_COUNT; i++)
+      ident[i] = (uint16_t)i;
+   return true;
+}
+
+/* A draw's fetches (each a buffer's bytes in device memory) as r's vertex DMAs: a fetch of
+ * fewer than 4 components with defaults gets a second DMA of the rest from the fetch buffer.
+ * Its indices: where they are (idx_va), the draw's own (copied when placed), or the fetch
+ * buffer's in-order ones. 0 or -errno. */
+static int
+s544_fetch_streams(struct sgxws_ctx *c, const struct sgxws_draw *d, struct s544_draw *r)
+{
+   struct sgxws_544 *s = c->s544;
+   unsigned n = 0;
+
+   if (d->n_blocks || !s544_fetch_bo(c)) {
+      mesa_loge("sgx: SGX544: a draw's fetches %s: not drawn",
+                d->n_blocks ? "from copied blocks" : "without the fetch buffer");
+      return -EINVAL;
+   }
+   for (unsigned i = 0; i < d->n_fetch; i++) {
+      const struct sgxws_fetch *f = &d->fetch[i];
+      bool pad = f->defaults && f->dwords < S544_ATTR_DWORDS;
+
+      if (f->block || !f->dwords || f->dwords > S544_ATTR_DWORDS ||
+          n + 1 + pad > SGX544_TA_STREAMS_MAX) {
+         mesa_loge("sgx: SGX544: a draw of %u fetches (fetch %u: %u dwords): not drawn",
+                   d->n_fetch, i, f->dwords);
+         return -E2BIG;
+      }
+      r->streams[n++] = (struct sgx544_vertex_stream){
+         .va = f->va, .stride = f->stride, .dwords = f->dwords, .reg = f->reg,
+      };
+      if (pad)
+         r->streams[n++] = (struct sgx544_vertex_stream){
+            .va = s->fetch_bo.va + f->dwords * S544_FETCH_DEFAULT_STEP_BYTES,
+            .stride = 0,
+            .dwords = S544_ATTR_DWORDS - f->dwords,
+            .reg = f->reg + f->dwords,
+         };
+   }
+   r->n_streams = n;
+   r->fetched = true;
+   if (d->idx_va)
+      r->idx_va = d->idx_va;
+   else if (!d->indices)
+      r->idx_va = s->fetch_bo.va + S544_FETCH_IDENT_OFFSET;
+   return 0;
+}
+
 int
 sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
 {
@@ -1406,14 +1504,14 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
    unsigned attrs, n_idx;
    int e;
 
-   if (!vs || !fs || !vs->code || !fs->code || d->prim != SGXWS_TRIANGLES || !d->verts ||
-       !vs->attr_dwords || vs->attr_dwords % 4) {
+   if (!vs || !fs || !vs->code || !fs->code || d->prim != SGXWS_TRIANGLES ||
+       (!d->verts && !d->n_fetch) || !vs->attr_dwords || vs->attr_dwords % 4) {
       mesa_loge("sgx: SGX544: only triangle lists of compiled programs from vertices "
                 "in memory are drawn yet");
       return 0;
    }
    attrs = vs->attr_dwords / 4;
-   n_idx = d->indices ? d->n_indices : d->count;
+   n_idx = d->indices || d->idx_va ? d->n_indices : d->count;
    if (attrs > SGX544_TA_STREAMS_MAX || n_idx < 3 || n_idx % 3) {
       mesa_loge("sgx: SGX544: a draw of %u attributes, %u indices: not drawn", attrs, n_idx);
       return 0;
@@ -1424,6 +1522,17 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       .stride = vs->attr_dwords * 4, .attrs = attrs, .n_idx = n_idx,
       .vs_out = vs->out_dwords, .n_iters = fs->n_iter544,
    };
+   if (d->n_fetch) {
+      /* each fetch where it is, then what its vec4 leaves out (the fetch buffer's defaults) */
+      if ((e = s544_fetch_streams(c, d, r)))
+         return e;
+   } else {
+      for (unsigned k = 0; k < attrs; k++)
+         r->streams[k] = (struct sgx544_vertex_stream){
+            .stride = r->stride, .dwords = S544_ATTR_DWORDS, .reg = S544_ATTR_DWORDS * k,
+         };
+      r->n_streams = attrs;
+   }
    /* the depth test, the cull and the viewport; a draw with no state has
     * none and the target's whole viewport */
    r->ispa = sgx544_ispa(SGX544_ISPA_DCMP_VAL_ALWAYS, false);
@@ -1546,18 +1655,28 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       return -ENOMEM;
    }
 
-   /* the vertices and 16-bit indices, in this frame's general ring */
+   /* the vertices and 16-bit indices, in this frame's general ring (fetched: the vertices
+    * where they are, and the indices too when they are in device memory) */
    uint32_t *p;
 
-   r->verts_va = sgxws_frame_alloc(c, SGXWS_FRAME_GEN, d->count * r->stride, ALIGN_DMA, &p);
-   if (!r->verts_va)
-      return s544_not_drawn(c, "its vertices");
-   memcpy(p, d->verts, d->count * r->stride);
-   r->idx_va = sgxws_frame_alloc(c, SGXWS_FRAME_GEN, n_idx * SGX544_INDEX_BYTES, ALIGN_DMA, &p);
-   if (!r->idx_va)
-      return s544_not_drawn(c, "its indices");
-   for (unsigned i = 0; i < n_idx; i++)
-      ((uint16_t *)p)[i] = d->indices ? d->indices[i] : (uint16_t)i;
+   if (!r->fetched) {
+      r->verts_va = sgxws_frame_alloc(c, SGXWS_FRAME_GEN, d->count * r->stride, ALIGN_DMA, &p);
+      if (!r->verts_va)
+         return s544_not_drawn(c, "its vertices");
+      memcpy(p, d->verts, d->count * r->stride);
+      for (unsigned k = 0; k < r->n_streams; k++)
+         r->streams[k].va = r->verts_va + S544_ATTR_DWORDS * 4u * k;
+   }
+   if (!r->idx_va) {
+      r->idx_va = sgxws_frame_alloc(c, SGXWS_FRAME_GEN, n_idx * SGX544_INDEX_BYTES, ALIGN_DMA, &p);
+      if (!r->idx_va)
+         return s544_not_drawn(c, "its indices");
+      if (d->indices)
+         memcpy(p, d->indices, n_idx * SGX544_INDEX_BYTES);
+      else
+         for (unsigned i = 0; i < n_idx; i++)
+            ((uint16_t *)p)[i] = (uint16_t)i;
+   }
    /* its programs and its state */
    if (!s->fixed_placed && (e = s544_place_fixed(c)))
       return s544_not_drawn(c, "the frame's own programs");
@@ -1572,6 +1691,23 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
    s544_add_drawn(s, d->state);
    c->draws++;
    return 0;
+}
+
+bool
+sgxws_544_last_fetch(const struct sgxws_ctx *c, struct sgx544_vertex_stream *streams,
+                     unsigned *n, uint32_t *idx_va, unsigned *n_idx)
+{
+   const struct sgxws_544 *s = c->s544;
+   const struct s544_draw *r;
+
+   if (!s || !s->n_draws)
+      return false;
+   r = &s->draws[s->n_draws - 1];
+   memcpy(streams, r->streams, r->n_streams * sizeof(*streams));
+   *n = r->n_streams;
+   *idx_va = r->idx_va;
+   *n_idx = r->n_idx;
+   return true;
 }
 
 /* the words where their room was made */
@@ -1623,7 +1759,12 @@ sgxws_544_build(struct sgxws_ctx *c)
                 "(the end-of-tile task's pitch is an even number of pixels, at least the width)", c->target.stride, c->rt->w);
       return -ENOTSUP;
    }
-   memset(f, 0, sizeof(*f));
+   /* the frame afresh, but for its region array and tile streams (300 KiB for the largest
+    * target), which their builders write as far as the frame uses them (sgx544_frame_3d,
+    * sgx544_frame_clear_objects) */
+   memset(f, 0, offsetof(struct sgx544_frame, rgn));
+   memset(&f->n_streams, 0,
+          sizeof(*f) - offsetof(struct sgx544_frame, n_streams));
    f->width = c->rt->w;
    f->height = c->rt->h;
    f->clear_argb = s->argb;
@@ -1718,7 +1859,7 @@ sgxws_544_build(struct sgxws_ctx *c)
       struct sgx544_ta_draw *d = &f->draws[i];
 
       *d = (struct sgx544_ta_draw){
-         .n_streams = r->attrs,
+         .n_streams = r->n_streams,
          .idx_va = r->idx_va,
          .n_idx = r->n_idx,
          .use_vertex = r->use_vertex,
@@ -1729,11 +1870,8 @@ sgxws_544_build(struct sgxws_ctx *c)
          .pds_vertex = r->pds_vertex,
          .block_words = r->block_words,
       };
-      for (unsigned k = 0; k < r->attrs; k++)
-         d->streams[k] = (struct sgx544_vertex_stream){
-            .va = r->verts_va + S544_ATTR_DWORDS * 4u * k, .stride = r->stride,
-            .dwords = S544_ATTR_DWORDS, .reg = S544_ATTR_DWORDS * k,
-         };
+      for (unsigned k = 0; k < r->n_streams; k++)
+         d->streams[k] = r->streams[k];
    }
 
    if ((e = sgx544_frame_ta(f)) || (e = sgx544_frame_3d(f)) ||

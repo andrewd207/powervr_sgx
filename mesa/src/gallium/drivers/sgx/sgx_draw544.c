@@ -9,7 +9,9 @@
  * 3D on the GPU (sgx_frame544_rec.c). The draw gathers each vertex's
  * attributes, a vec4 each in the vertex shader's input order, from the
  * buffers in CPU memory and hands them, with 16-bit indices, to the
- * winsys. Triangle lists; triangle strips and fans become one list's
+ * winsys (SGX_DEBUG=vfetch: F32 attributes are DMAed from the vertex
+ * buffers' device copies instead, and 16-bit index buffers read in
+ * place). Triangle lists; triangle strips and fans become one list's
  * indices here, on the CPU (sgx_prim.c), and a draw past the index limit is
  * split into pieces of whole primitives (sgx_prim_split).
  */
@@ -30,6 +32,13 @@
 #include "sgx_texture.h"
 
 #define VEC4_DWORDS 4u
+/* SGX_DEBUG=vfetch: what a vertex DMA reads where it is: F32 components from 4-byte aligned
+ * bytes, a stride the PDS's 16-bit multiply takes */
+#define VFETCH_F32_BYTES    4u
+#define VFETCH_ALIGN_BYTES  4u
+#define VFETCH_STRIDE_MAX   0xffffu
+#define VFETCH_INDEX_BYTES  2u
+#define VFETCH_BITS_PER_BYTE 8u
 
 static const void *
 buffer_data(const struct pipe_vertex_buffer *vb)
@@ -59,6 +68,51 @@ fetch(const struct sgx_context *ctx, unsigned k, unsigned v, float out[VEC4_DWOR
    base += ctx->vertex_buffers[ve->vertex_buffer_index].buffer_offset + ve->src_offset +
            (ve->instance_divisor ? 0 : (size_t)v * ve->src_stride);
    util_format_unpack_rgba(ve->src_format, out, base, 1);
+}
+
+/* SGX_DEBUG=vfetch: attribute k from vertex base on, as a DMA from where its buffer's bytes
+ * are (its buffer and the bytes from vertex base to vertex last: *res, *off, *bytes); false
+ * for what the CPU gathers (a client array, a format the vertex program doesn't read as is,
+ * an instanced or missing attribute) */
+static bool
+vfetch_attr(const struct sgx_context *ctx, unsigned k, unsigned base, unsigned last,
+            struct sgxws_fetch *f, struct sgx_resource **res, uint32_t *off, uint32_t *bytes)
+{
+   const struct pipe_vertex_element *ve;
+   const struct pipe_vertex_buffer *vb;
+   const struct util_format_description *desc;
+   uint64_t start, end;
+
+   if (!ctx->velems || k >= ctx->velems->num_elements)
+      return false;
+   ve = &ctx->velems->elements[k];
+   if (ve->vertex_buffer_index >= ctx->num_vertex_buffers || ve->instance_divisor)
+      return false;
+   vb = &ctx->vertex_buffers[ve->vertex_buffer_index];
+   desc = util_format_description(ve->src_format);
+   if (vb->is_user_buffer || !vb->buffer.resource || !desc ||
+       desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       util_format_get_first_non_void_channel(ve->src_format) < 0 ||
+       !util_format_is_float(ve->src_format) ||
+       desc->block.bits != desc->nr_channels * VFETCH_F32_BYTES * VFETCH_BITS_PER_BYTE ||
+       desc->nr_channels > VEC4_DWORDS || ve->src_stride > VFETCH_STRIDE_MAX ||
+       ve->src_stride % VFETCH_ALIGN_BYTES)
+      return false;
+   for (unsigned c = 0; c < desc->nr_channels; c++)
+      if (desc->swizzle[c] != PIPE_SWIZZLE_X + c)
+         return false;
+   *res = sgx_resource(vb->buffer.resource);
+   start = (uint64_t)vb->buffer_offset + ve->src_offset + (uint64_t)base * ve->src_stride;
+   end = start + (uint64_t)(last - base) * ve->src_stride + desc->nr_channels * VFETCH_F32_BYTES;
+   if (start % VFETCH_ALIGN_BYTES || end > (*res)->base.width0 || !(*res)->data)
+      return false;
+   *off = (uint32_t)start;
+   *bytes = (uint32_t)(end - start);
+   *f = (struct sgxws_fetch){
+      .stride = ve->src_stride, .dwords = desc->nr_channels, .reg = VEC4_DWORDS * k,
+      .defaults = desc->nr_channels < VEC4_DWORDS,
+   };
+   return true;
 }
 
 static unsigned
@@ -330,9 +384,22 @@ sample_words(struct sgx_context *ctx, const struct sgx_pipe_shader *fs,
    return true;
 }
 
+/* SGX_DEBUG=vfetch: a draw's attributes DMAed from their buffers' device copies (attribute k:
+ * res[k]'s bytes from off[k], bytes[k] of them), and its 16-bit indices read in place from
+ * ib (ib_start and ib_count of them) when ib is set */
+struct draw_vfetch {
+   unsigned attrs;
+   struct sgxws_fetch f[PIPE_MAX_ATTRIBS];
+   struct sgx_resource *res[PIPE_MAX_ATTRIBS], *ib;
+   uint32_t off[PIPE_MAX_ATTRIBS], bytes[PIPE_MAX_ATTRIBS];
+   unsigned ib_start, ib_count;
+};
+
+/* A draw of gathered vertices (verts, n_verts of them, and indices), or with vf set the
+ * vertex DMAs it describes (verts NULL; indices too when vf->ib is set) */
 static void
 draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
-            const uint16_t *indices, unsigned n_indices,
+            const uint16_t *indices, unsigned n_indices, struct draw_vfetch *vf,
             const uint32_t (*tex)[SGX544_TEX_WORDS],
             const uint64_t *tex_fprint, const uint64_t *sa_fprint)
 {
@@ -358,6 +425,18 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
       ctx->stats.fl_other++;
       begun = sgx_draw_begin_frame(ctx);
    }
+   /* the buffers' device copies (a buffer mapped for writes: the draw's bytes again) */
+   for (unsigned k = 0; begun && vf && k < vf->attrs; k++) {
+      if (!sgx_buffer_vbo(ctx, vf->res[k], vf->off[k], vf->bytes[k])) {
+         begun = false;
+         break;
+      }
+      vf->f[k].va = vf->res[k]->vbo.va + vf->off[k];
+   }
+   if (begun && vf && vf->ib &&
+       !sgx_buffer_vbo(ctx, vf->ib, vf->ib_start * VFETCH_INDEX_BYTES,
+                       vf->ib_count * VFETCH_INDEX_BYTES))
+      begun = false;
    if (begun) {
       for (unsigned k = 0; k < n_shared; k++)
          sgxws_use_bo(ctx->hw, shared[k], false);
@@ -369,7 +448,10 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
          .count = n_verts,
          .verts = verts,
          .indices = indices,
-         .n_indices = n_indices,
+         .n_indices = vf && vf->ib ? vf->ib_count : n_indices,
+         .fetch = vf ? vf->f : NULL,
+         .n_fetch = vf ? vf->attrs : 0,
+         .idx_va = vf && vf->ib ? vf->ib->vbo.va + vf->ib_start * VFETCH_INDEX_BYTES : 0,
          .vs = &vs->prog,
          .fs = &fs->prog,
          /* the depth state (sgx_frame544_rec.c) */
@@ -384,9 +466,18 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
 
       if (sgx544_blend_options(ctx, &blend) && blend.enable)
          st.pass_type = SGXWS_PASS_TYPE_VAL_TRANSLUCENT;
-      if (sgxws_draw(ctx->hw, &d))
+      if (sgxws_draw(ctx->hw, &d)) {
          SGX_DBG(DRAW, "SGX544: the draw wasn't recorded\n");
-      else
+      } else {
+         /* the kick that reads the buffers' copies: stamped after the draw, which may have
+          * submitted the frame and started the next (zc_draw_resident) */
+         if (vf) {
+            for (unsigned k = 0; k < vf->attrs; k++)
+               vf->res[k]->vbo_seq = sgxws_next_seq(ctx->hw);
+            if (vf->ib)
+               vf->ib->vbo_seq = sgxws_next_seq(ctx->hw);
+            ctx->stats.zc_draws++;
+         }
          for (unsigned k = 0; k < fs->prog.n_sample544; k++) {
             struct sgx_resource *r =
                sgx_resource(ctx->views[fs->prog.sample544[k].unit]->texture);
@@ -395,6 +486,7 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
             if (r->sample544_path == SGX544_SAMPLE_PATH_COPY)
                r->shadow544_seq = sgxws_next_seq(ctx->hw);
          }
+      }
    }
    simple_mtx_unlock(&screen->lock);
 }
@@ -476,7 +568,7 @@ draw_split(struct sgx_context *ctx, const struct pipe_draw_info *info,
             for (unsigned k = 0; k < attrs; k++)
                fetch(ctx, k, dr->start + piece->list_first + v,
                      verts + (v * attrs + k) * VEC4_DWORDS);
-         draw_submit(ctx, (const uint32_t *)verts, n_verts, NULL, 0,
+         draw_submit(ctx, (const uint32_t *)verts, n_verts, NULL, 0, NULL,
                      tex, tex_fprint, sa_fprint);
          continue;
       }
@@ -502,7 +594,7 @@ draw_split(struct sgx_context *ctx, const struct pipe_draw_info *info,
                fetch(ctx, k, fv.first + v, verts + (v * attrs + k) * VEC4_DWORDS);
       }
       draw_submit(ctx, (const uint32_t *)verts, n_verts, indices, piece->list_count,
-                  tex, tex_fprint, sa_fprint);
+                  NULL, tex, tex_fprint, sa_fprint);
    }
 out:
    free(pieces);
@@ -522,7 +614,7 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
    unsigned attrs = vs->prog.attr_dwords / VEC4_DWORDS, first = dr->start, n_verts;
    const void *idx = NULL;
    uint16_t *indices = NULL;
-   float *verts;
+   float *verts = NULL;
 
    if (dr->count < 3)
       return;
@@ -553,19 +645,41 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
       draw_split(ctx, info, dr, tex, tex_fprint, sa_fprint);
       return;
    }
-   verts = malloc((size_t)n_verts * attrs * VEC4_DWORDS * sizeof(float));
-   if (info->index_size)
+   /* SGX_DEBUG=vfetch: every attribute DMAed from its buffer's device copy, and 16-bit
+    * indices in a buffer read where they are (from vertex 0, as they are) */
+   struct draw_vfetch vf = { .attrs = attrs };
+   bool vfetch = (sgx_drv_debug & SGX_DEBUG_VFETCH) && attrs <= PIPE_MAX_ATTRIBS;
+
+   if (vfetch && info->index_size == VFETCH_INDEX_BYTES && !info->has_user_indices &&
+       !dr->index_bias && !info->primitive_restart) {
+      vf.ib = sgx_resource(info->index.resource);
+      vf.ib_start = dr->start;
+      vf.ib_count = dr->count;
+   }
+   for (unsigned k = 0; vfetch && k < attrs; k++)
+      vfetch = vfetch_attr(ctx, k, vf.ib ? 0 : first, first + n_verts - 1,
+                           &vf.f[k], &vf.res[k], &vf.off[k], &vf.bytes[k]);
+   if (!vfetch)
+      vf.ib = NULL;
+
+   if (!vfetch) {
+      verts = malloc((size_t)n_verts * attrs * VEC4_DWORDS * sizeof(float));
+      if (!verts)
+         goto out;
+      for (unsigned v = 0; v < n_verts; v++)
+         for (unsigned k = 0; k < attrs; k++)
+            fetch(ctx, k, first + v, verts + (v * attrs + k) * VEC4_DWORDS);
+   }
+   if (info->index_size && !vf.ib) {
       indices = malloc(dr->count * sizeof(*indices));
-   if (!verts || (info->index_size && !indices))
-      goto out;
-   for (unsigned v = 0; v < n_verts; v++)
-      for (unsigned k = 0; k < attrs; k++)
-         fetch(ctx, k, first + v, verts + (v * attrs + k) * VEC4_DWORDS);
-   for (unsigned i = 0; indices && i < dr->count; i++)
-      indices[i] = index_at(info, idx, i) + dr->index_bias - first;
+      if (!indices)
+         goto out;
+      for (unsigned i = 0; i < dr->count; i++)
+         indices[i] = index_at(info, idx, i) + dr->index_bias - first;
+   }
 
    draw_submit(ctx, (const uint32_t *)verts, n_verts, indices,
-               indices ? dr->count : 0, tex, tex_fprint, sa_fprint);
+               indices ? dr->count : 0, vfetch ? &vf : NULL, tex, tex_fprint, sa_fprint);
 out:
    free(verts);
    free(indices);

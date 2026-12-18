@@ -1,0 +1,755 @@
+/*
+ * Copyright © 2026 Andrew Haines
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * sgx_drawbench: the CPU a draw costs in the gallium driver on an SGX544,
+ * with no GPU.  The real screen and context run over a fake device (every
+ * buffer host memory, every kick done at once), and the draws replay the
+ * shapes of glmark2's CPU-bound scenes through the pipe_context:
+ *
+ *   pulsar  five small quads a frame, each with its own matrix uniform
+ *   build   one non-indexed draw of a big mesh (position and normal), a new
+ *           matrix every frame
+ *   shading the same mesh drawn indexed, a new matrix every frame
+ *   static  the build draw with the same matrix every frame
+ *
+ *   sgx_drawbench [-f FRAMES] [-v VERTICES] [-s SCENE] [-q]
+ *
+ * Prints, per scene, the microseconds of CPU a frame and a draw.  With -q
+ * (the meson test) it runs a few frames of each scene and only checks that
+ * every draw was recorded.  Run it under callgrind for the breakdown:
+ *
+ *   valgrind --tool=callgrind sgx_drawbench -s build -f 20
+ */
+
+#include "compiler/glsl_types.h"
+#include "gallium/drivers/sgx/sgx_context.h"
+#include "gallium/drivers/sgx/sgx_program.h"
+#include "gallium/drivers/sgx/sgx_public.h"
+#include "gallium/drivers/sgx/sgx_resource.h"
+#include "gallium/drivers/sgx/sgx_screen.h"
+#include "gallium/winsys/sgx/drm/sgx_frame.h"
+#include "nir.h"
+#include "nir_builder.h"
+#include "pipe/p_context.h"
+#include "pipe/p_screen.h"
+#include "pipe/p_state.h"
+#include "sgx_core.h"
+#include "util/u_inlines.h"
+
+#include <errno.h>
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <xf86drm.h>
+
+#define BENCH_TARGET_W        800u
+#define BENCH_TARGET_H        600u
+#define BENCH_FRAMES_DEFAULT  200u
+#define BENCH_FRAMES_QUICK    4u
+/* glmark2's horse is about 21,000 vertices as a triangle list */
+#define BENCH_MESH_VERTS      21000u
+#define BENCH_PULSAR_QUADS    5u
+#define BENCH_QUAD_VERTS      6u
+#define BENCH_MAT4_DWORDS     16u
+#define BENCH_VEC4_DWORDS     4u
+#define BENCH_POS_DWORDS      3u
+#define BENCH_NORMAL_DWORDS   3u
+#define BENCH_COLOR_DWORDS    4u
+#define BENCH_TEXCOORD_DWORDS 2u
+#define BENCH_NS_PER_US       1000.0
+#define BENCH_ANGLE_STEP      0.01f
+#define BENCH_FAKE_BOS_MAX    4096u
+#define BENCH_FAKE_PAGE       0x1000u
+#define BENCH_FAKE_FD         1000
+/* the A31's SGX544MP2 as its kernel reports it */
+#define BENCH_CORE_ID         0x01191201u
+#define BENCH_CORE_REVISION   0x00010105u
+#define BENCH_WINDOW_LOG2     19u
+#define BENCH_VTX_BASE_INDEX  10u
+#define BENCH_SLOTS           2u
+#define BENCH_DRM_NAME        "powervr_sgx"
+#define BENCH_REC_FIRST_CAP   256u
+/* the check's frames of each scene it runs */
+#define BENCH_CHECK_FRAMES    6u
+
+/* ---- the fake device ---- */
+
+struct fake_dev {
+   struct sgxws_dev base;
+   uint32_t next_va[16];
+};
+
+static struct fake_dev fake;
+static unsigned fake_kicks;
+/* the draws the winsys recorded */
+static unsigned bench_recorded;
+/* with bench_rec: the content hashes of each draw's programs, vertex then pixel */
+static bool bench_rec;
+static uint64_t *rec_words;
+static unsigned rec_n, rec_cap;
+static const struct sgxws_kif fake_kif;
+
+static uint32_t
+align_up(uint32_t v, uint32_t a)
+{
+   return (v + a - 1) & ~(a - 1);
+}
+
+static int
+fake_bo_alloc(struct sgxws_dev *d, struct sgxws_bo *bo, enum sgx_heap heap, uint32_t attribs,
+              uint32_t size, uint32_t align)
+{
+   struct fake_dev *fd = (struct fake_dev *)d;
+   struct sgxws_bo_impl *impl = calloc(1, sizeof(*impl));
+   uint32_t a = align < BENCH_FAKE_PAGE ? BENCH_FAKE_PAGE : align;
+   uint32_t sz = align_up(size ? size : 4, BENCH_FAKE_PAGE);
+   uint32_t va = align_up(fd->next_va[heap], a);
+
+   (void)attribs;
+   if (!impl)
+      return -ENOMEM;
+   bo->map = aligned_alloc(BENCH_FAKE_PAGE, sz);
+   if (!bo->map) {
+      free(impl);
+      return -ENOMEM;
+   }
+   memset(bo->map, 0, sz);
+   fd->next_va[heap] = va + sz;
+   impl->kif = &fake_kif;
+   impl->size = sz;
+   bo->va = va;
+   bo->impl = impl;
+   return 0;
+}
+
+static void
+fake_bo_free(struct sgxws_dev *d, struct sgxws_bo *bo)
+{
+   (void)d;
+   if (!bo->impl)
+      return;
+   free(bo->map);
+   free(bo->impl);
+   bo->impl = NULL;
+   bo->map = NULL;
+}
+
+static int
+fake_bo_wait(const struct sgxws_bo *bo, unsigned timeout_ms)
+{
+   (void)bo;
+   (void)timeout_ms;
+   return 0;
+}
+
+static int
+fake_ctx_init(struct sgxws_ctx *c)
+{
+   (void)c;
+   return 0;
+}
+
+static void
+fake_ctx_fini(struct sgxws_ctx *c)
+{
+   (void)c;
+}
+
+static int
+fake_rt_init(struct sgxws_ctx *c, struct sgxws_rt *rt)
+{
+   (void)c;
+   (void)rt;
+   return 0;
+}
+
+static void
+fake_rt_fini(struct sgxws_ctx *c, struct sgxws_rt *rt)
+{
+   (void)c;
+   (void)rt;
+}
+
+static int
+fake_kick(struct sgxws_ctx *c, uint32_t seq)
+{
+   (void)c;
+   (void)seq;
+   fake_kicks++;
+   return 0;
+}
+
+static int
+fake_wait_seq(struct sgxws_ctx *c, uint32_t seq, unsigned timeout_ms)
+{
+   (void)c;
+   (void)seq;
+   (void)timeout_ms;
+   return 0;
+}
+
+static void
+fake_dev_destroy(struct sgxws_dev *d)
+{
+   (void)d;
+}
+
+static const struct sgxws_kif fake_kif = {
+   .name = "drawbench",
+   .dev_destroy = fake_dev_destroy,
+   .bo_alloc = fake_bo_alloc,
+   .bo_free = fake_bo_free,
+   .bo_wait = fake_bo_wait,
+   .ctx_init = fake_ctx_init,
+   .ctx_fini = fake_ctx_fini,
+   .rt_init = fake_rt_init,
+   .rt_fini = fake_rt_fini,
+   .kick = fake_kick,
+   .wait_seq = fake_wait_seq,
+};
+
+/* the backend sgxws_dev_create calls for a powervr_sgx fd: the fake device */
+int
+sgxws_powervr_sgx_dev_create(int fd, const struct sgxws_dev_options *opts, struct sgxws_dev **d)
+{
+   static const uint32_t bases[16] = {
+      [SGX_HEAP_GENERAL] = 0x30000000u,  [SGX_HEAP_TADATA] = 0x50000000u,
+      [SGX_HEAP_KDATA] = 0x58000000u,    [SGX_HEAP_PIXSHADER] = 0x37000000u,
+      [SGX_HEAP_VTXSHADER] = 0x38000000u, [SGX_HEAP_PDSPIXEL] = 0x2e000000u,
+      [SGX_HEAP_PDSVERTEX] = 0x2e800000u, [SGX_HEAP_SYNC] = 0x5c000000u,
+      [SGX_HEAP_3DPARAMS] = 0x60000000u, [SGX_HEAP_TEXTURE] = 0xf0000000u,
+   };
+
+   (void)fd;
+   memset(&fake, 0, sizeof(fake));
+   fake.base.kif = &fake_kif;
+   fake.base.info.core_id = BENCH_CORE_ID;
+   fake.base.info.core_revision = BENCH_CORE_REVISION;
+   fake.base.info.zero_copy = true;
+   fake.base.usse_window_log2 = BENCH_WINDOW_LOG2;
+   fake.base.usse_base_index[1] = BENCH_VTX_BASE_INDEX;
+   fake.base.nosubmit = opts && opts->nosubmit;
+   for (unsigned h = 0; h < 16; h++) {
+      fake.base.heap_base[h] = bases[h];
+      fake.next_va[h] = bases[h] + BENCH_FAKE_PAGE;
+   }
+   *d = &fake.base;
+   return 0;
+}
+
+/* the fd is the powervr_sgx driver's */
+drmVersionPtr
+drmGetVersion(int fd)
+{
+   drmVersionPtr v = calloc(1, sizeof(*v));
+
+   (void)fd;
+   if (v) {
+      v->name = strdup(BENCH_DRM_NAME);
+      v->name_len = strlen(BENCH_DRM_NAME);
+   }
+   return v;
+}
+
+void
+drmFreeVersion(drmVersionPtr v)
+{
+   if (!v)
+      return;
+   free(v->name);
+   free(v);
+}
+
+/* ---- the shaders, as the state tracker hands them over ---- */
+
+static nir_variable *
+in_var(nir_builder *b, const struct glsl_type *t, const char *name, unsigned slot)
+{
+   nir_variable *v = nir_variable_create(b->shader, nir_var_shader_in, t, name);
+
+   v->data.location = VERT_ATTRIB_GENERIC0 + slot;
+   v->data.driver_location = slot;
+   return v;
+}
+
+/* gl_Position = M * vec4(position, 1.0) from the vec4 slots of uniform 0;
+ * Color = the second input (a colour, or the normal as vec4(n, 1.0)) */
+static nir_shader *
+make_vs(bool normal)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  sgx_get_nir_options(false), "bench_vs");
+   nir_variable *pos = in_var(&b, glsl_vec_type(BENCH_POS_DWORDS), "position", 0);
+   nir_variable *second = in_var(&b, normal ? glsl_vec_type(BENCH_NORMAL_DWORDS) : glsl_vec4_type(),
+                                 normal ? "normal" : "vtxcolor", 1);
+   nir_variable *out_pos =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   nir_variable *out_col =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "Color");
+   nir_def *col[BENCH_VEC4_DWORDS], *p, *acc;
+
+   out_pos->data.location = VARYING_SLOT_POS;
+   out_col->data.location = VARYING_SLOT_VAR0;
+   for (unsigned i = 0; i < BENCH_VEC4_DWORDS; i++)
+      col[i] = nir_load_uniform(&b, BENCH_VEC4_DWORDS, 32, nir_imm_int(&b, 0), .base = i,
+                                .range = 1, .dest_type = nir_type_float32);
+   b.shader->num_uniforms = BENCH_VEC4_DWORDS;
+   p = nir_load_var(&b, pos);
+   acc = nir_fadd(&b, nir_fmul(&b, col[0], nir_channel(&b, p, 0)), col[3]);
+   acc = nir_fadd(&b, nir_fmul(&b, col[1], nir_channel(&b, p, 1)), acc);
+   acc = nir_fadd(&b, nir_fmul(&b, col[2], nir_channel(&b, p, 2)), acc);
+   nir_store_var(&b, out_pos, acc, 0xf);
+   if (normal)
+      nir_store_var(&b, out_col, nir_vec4(&b, nir_channel(&b, nir_load_var(&b, second), 0),
+                                          nir_channel(&b, nir_load_var(&b, second), 1),
+                                          nir_channel(&b, nir_load_var(&b, second), 2),
+                                          nir_imm_float(&b, 1.0f)),
+                    0xf);
+   else
+      nir_store_var(&b, out_col, nir_load_var(&b, second), 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static nir_shader *
+make_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  sgx_get_nir_options(false), "bench_fs");
+   nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "Color");
+   nir_variable *out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_FragColor");
+
+   in->data.location = VARYING_SLOT_VAR0;
+   in->data.interpolation = INTERP_MODE_SMOOTH;
+   in->data.precision = GLSL_PRECISION_MEDIUM;
+   out->data.location = FRAG_RESULT_COLOR;
+   nir_store_var(&b, out, nir_load_var(&b, in), 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+/* ---- the scenes ---- */
+
+enum bench_scene {
+   BENCH_PULSAR,
+   BENCH_BUILD,
+   BENCH_SHADING,
+   BENCH_STATIC,
+   BENCH_VALUES, /* pulsar's quads, their matrices of zeros, ones, signs, extremes */
+   BENCH_SCENES,
+};
+
+static const char *const scene_names[BENCH_SCENES] = {"pulsar", "build", "shading", "static",
+                                                             "values"};
+
+struct bench {
+   struct pipe_screen *screen;
+   struct pipe_context *pipe;
+   struct pipe_resource *target;
+   struct pipe_resource *qbuf, *vbuf, *ibuf;
+   void *vs, *vs_normal, *fs, *velems, *velems_normal, *rast, *dsa, *blend;
+   unsigned mesh_verts;
+   float mvp[BENCH_MAT4_DWORDS];
+};
+
+static double
+cpu_ns(void)
+{
+   struct timespec t;
+
+   clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+   return t.tv_sec * 1e9 + t.tv_nsec;
+}
+
+static struct pipe_resource *
+make_buffer(struct pipe_screen *s, unsigned bind, const void *data, unsigned bytes)
+{
+   struct pipe_resource t = {
+      .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .bind = bind,
+      .width0 = bytes, .height0 = 1, .depth0 = 1, .array_size = 1,
+   };
+   struct pipe_resource *r = s->resource_create(s, &t);
+
+   if (r)
+      memcpy(sgx_resource(r)->data, data, bytes);
+   return r;
+}
+
+static void
+rotation(float a, float m[BENCH_MAT4_DWORDS])
+{
+   float c = cosf(a) * 0.5f, s = sinf(a) * 0.5f;
+
+   memset(m, 0, BENCH_MAT4_DWORDS * sizeof(*m));
+   m[0] = c, m[1] = s, m[4] = -s, m[5] = c, m[10] = 0.5f, m[15] = 1.0f;
+}
+
+/* the scenes' programs, made again (their specialisations and templates start afresh) */
+static bool
+make_shaders(struct bench *bb)
+{
+   struct pipe_context *p = bb->pipe;
+   struct pipe_shader_state vs = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_vs(false)};
+   struct pipe_shader_state vsn = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_vs(true)};
+   struct pipe_shader_state fs = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_fs()};
+
+   if (bb->vs) {
+      p->bind_vs_state(p, NULL);
+      p->bind_fs_state(p, NULL);
+      p->delete_vs_state(p, bb->vs);
+      p->delete_vs_state(p, bb->vs_normal);
+      p->delete_fs_state(p, bb->fs);
+   }
+   bb->fs = p->create_fs_state(p, &fs);
+   p->bind_fs_state(p, bb->fs);
+   bb->vs = p->create_vs_state(p, &vs);
+   bb->vs_normal = p->create_vs_state(p, &vsn);
+   return bb->vs && bb->vs_normal && bb->fs;
+}
+
+static bool
+bench_init(struct bench *bb, unsigned mesh_verts)
+{
+   struct pipe_screen *s;
+   struct pipe_context *p;
+
+   memset(bb, 0, sizeof(*bb));
+   bb->mesh_verts = mesh_verts;
+   bb->screen = s = sgx_screen_create(BENCH_FAKE_FD, NULL, NULL);
+   if (!s)
+      return false;
+   bb->pipe = p = s->context_create(s, NULL, 0);
+   if (!p)
+      return false;
+
+   struct pipe_resource rt = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+      .width0 = BENCH_TARGET_W, .height0 = BENCH_TARGET_H, .depth0 = 1, .array_size = 1,
+   };
+   bb->target = s->resource_create(s, &rt);
+   if (!bb->target)
+      return false;
+   struct pipe_framebuffer_state fb = {
+      .width = BENCH_TARGET_W, .height = BENCH_TARGET_H, .nr_cbufs = 1, .layers = 1,
+   };
+   fb.cbufs[0].texture = bb->target;
+   fb.cbufs[0].format = rt.format;
+   p->set_framebuffer_state(p, &fb);
+   struct pipe_viewport_state vp = {
+      .scale = {BENCH_TARGET_W / 2.0f, BENCH_TARGET_H / 2.0f, 0.5f},
+      .translate = {BENCH_TARGET_W / 2.0f, BENCH_TARGET_H / 2.0f, 0.5f},
+   };
+   p->set_viewport_states(p, 0, 1, &vp);
+
+   struct pipe_rasterizer_state rs = {.half_pixel_center = 1, .depth_clip_near = 1,
+                                      .depth_clip_far = 1};
+   struct pipe_depth_stencil_alpha_state dsa = {0};
+   struct pipe_blend_state bl = {0};
+
+   bl.rt[0].colormask = PIPE_MASK_RGBA;
+   bb->rast = p->create_rasterizer_state(p, &rs);
+   bb->dsa = p->create_depth_stencil_alpha_state(p, &dsa);
+   bb->blend = p->create_blend_state(p, &bl);
+   p->bind_rasterizer_state(p, bb->rast);
+   p->bind_depth_stencil_alpha_state(p, bb->dsa);
+   p->bind_blend_state(p, bb->blend);
+
+   if (!make_shaders(bb))
+      return false;
+
+   /* pulsar: position and colour interleaved; the mesh: position and
+    * normal interleaved (glmark2's interleaved VBO) */
+   const unsigned qstride = (BENCH_POS_DWORDS + BENCH_COLOR_DWORDS) * 4;
+   const unsigned mstride = (BENCH_POS_DWORDS + BENCH_NORMAL_DWORDS) * 4;
+   struct pipe_vertex_element ve[2] = {
+      {.src_offset = 0, .src_format = PIPE_FORMAT_R32G32B32_FLOAT, .src_stride = qstride},
+      {.src_offset = BENCH_POS_DWORDS * 4, .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+       .src_stride = qstride},
+   };
+   struct pipe_vertex_element ven[2] = {
+      {.src_offset = 0, .src_format = PIPE_FORMAT_R32G32B32_FLOAT, .src_stride = mstride},
+      {.src_offset = BENCH_POS_DWORDS * 4, .src_format = PIPE_FORMAT_R32G32B32_FLOAT,
+       .src_stride = mstride},
+   };
+   bb->velems = p->create_vertex_elements_state(p, 2, ve);
+   bb->velems_normal = p->create_vertex_elements_state(p, 2, ven);
+
+   /* the quads, then the mesh (separate buffers) */
+   unsigned qbytes = BENCH_QUAD_VERTS * qstride, mbytes = mesh_verts * mstride;
+   float *q = calloc(1, qbytes), *m = calloc(1, mbytes);
+   uint16_t *ix = calloc(mesh_verts, sizeof(*ix));
+   static const float quad[BENCH_QUAD_VERTS][2] = {{-1, -1}, {1, -1}, {1, 1},
+                                                    {-1, -1}, {1, 1}, {-1, 1}};
+
+   if (!q || !m || !ix)
+      return false;
+   for (unsigned v = 0; v < BENCH_QUAD_VERTS; v++) {
+      float *o = q + v * (BENCH_POS_DWORDS + BENCH_COLOR_DWORDS);
+
+      o[0] = quad[v][0] * 0.2f, o[1] = quad[v][1] * 0.2f, o[2] = 0.5f;
+      o[3] = 1.0f, o[4] = v / 6.0f, o[5] = 0.5f, o[6] = 1.0f;
+   }
+   for (unsigned v = 0; v < mesh_verts; v++) {
+      float *o = m + v * (BENCH_POS_DWORDS + BENCH_NORMAL_DWORDS);
+      float a = v * 0.001f;
+
+      o[0] = cosf(a) * 0.8f, o[1] = sinf(a * 3.0f) * 0.8f, o[2] = 0.5f;
+      o[3] = cosf(a), o[4] = sinf(a), o[5] = 0.0f;
+      /* the indexed mesh visits the same vertices in another order */
+      ix[v] = (uint16_t)((v * 7u) % mesh_verts);
+   }
+   bb->qbuf = make_buffer(s, PIPE_BIND_VERTEX_BUFFER, q, qbytes);
+   bb->vbuf = make_buffer(s, PIPE_BIND_VERTEX_BUFFER, m, mbytes);
+   bb->ibuf = make_buffer(s, PIPE_BIND_INDEX_BUFFER, ix, mesh_verts * sizeof(*ix));
+   free(q);
+   free(m);
+   free(ix);
+   return bb->qbuf && bb->vbuf && bb->ibuf;
+}
+
+static void
+set_matrix(struct bench *bb, float angle)
+{
+   /* the constant buffer's storage outlives the call, as the state tracker's
+    * parameters do: the driver reads it at the draw */
+   struct pipe_constant_buffer cb = {
+      .buffer_size = sizeof(bb->mvp), .user_buffer = bb->mvp,
+   };
+
+   rotation(angle, bb->mvp);
+   bb->pipe->set_constant_buffer(bb->pipe, MESA_SHADER_VERTEX, 0, &cb);
+}
+
+/* the matrix of values the immediates' folds may treat apart: signed zeros, ones, halves,
+ * the extremes of the exponent, a denormal; a different mix each call */
+static void
+set_special(struct bench *bb, unsigned n)
+{
+   static const uint32_t special[] = {
+      0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x3f000000u, 0xc0000000u,
+      0x0d800000u, 0xf2000000u, 0x00000001u, 0x7f7fffffu, 0xff7fffffu, 0x40490fdbu,
+   };
+   struct pipe_constant_buffer cb = {
+      .buffer_size = sizeof(bb->mvp), .user_buffer = bb->mvp,
+   };
+
+   for (unsigned k = 0; k < BENCH_MAT4_DWORDS; k++) {
+      uint32_t v = special[(n * 7u + k * 5u) % ARRAY_SIZE(special)];
+
+      memcpy(&bb->mvp[k], &v, sizeof(v));
+   }
+   bb->pipe->set_constant_buffer(bb->pipe, MESA_SHADER_VERTEX, 0, &cb);
+}
+
+static void
+draw(struct bench *bb, struct pipe_resource *vb, struct pipe_resource *ib, unsigned count)
+{
+   struct pipe_vertex_buffer vbs = {.buffer.resource = vb};
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES, .instance_count = 1, .max_index = ~0u,
+      .index_size = ib ? 2 : 0,
+   };
+   struct pipe_draw_start_count_bias dr = {.start = 0, .count = count};
+
+   struct sgxws_ctx *hw = sgx_context(bb->pipe)->hw;
+   unsigned before = hw ? hw->draws : 0;
+
+   if (ib)
+      info.index.resource = ib;
+   bb->pipe->set_vertex_buffers(bb->pipe, 1, &vbs);
+   bb->pipe->draw_vbo(bb->pipe, &info, 0, NULL, &dr, 1);
+   /* (the frame's count starts again when a frame past its rings is split) */
+   hw = sgx_context(bb->pipe)->hw;
+   if (hw && (hw->draws > before || (hw->draws && hw->draws < before)))
+      bench_recorded++;
+   if (bench_rec) {
+      struct sgx_context *ctx = sgx_context(bb->pipe);
+
+      if (rec_n + 2 > rec_cap) {
+         rec_cap = rec_cap ? rec_cap * 2 : BENCH_REC_FIRST_CAP;
+         rec_words = realloc(rec_words, rec_cap * sizeof(*rec_words));
+      }
+      if (rec_words) {
+         rec_words[rec_n++] = ctx->vs->prog.code_fprint;
+         rec_words[rec_n++] = ctx->fs->prog.code_fprint;
+      }
+   }
+}
+
+/* one frame of a scene: its draws, then the flush that submits them */
+static unsigned
+frame(struct bench *bb, enum bench_scene sc, unsigned f)
+{
+   struct pipe_context *p = bb->pipe;
+   union pipe_color_union clear = {.f = {0, 0, 0, 1}};
+   unsigned draws = 0;
+
+   p->clear(p, PIPE_CLEAR_COLOR0, PIPE_MASK_RGBA, 0, NULL, &clear, 0, 0);
+   switch (sc) {
+   case BENCH_PULSAR:
+      p->bind_vs_state(p, bb->vs);
+      p->bind_vertex_elements_state(p, bb->velems);
+      for (unsigned i = 0; i < BENCH_PULSAR_QUADS; i++) {
+         set_matrix(bb, f * BENCH_ANGLE_STEP + i);
+         draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+         draws++;
+      }
+      break;
+   case BENCH_VALUES:
+      p->bind_vs_state(p, bb->vs);
+      p->bind_vertex_elements_state(p, bb->velems);
+      for (unsigned i = 0; i < BENCH_PULSAR_QUADS; i++) {
+         set_special(bb, f * BENCH_PULSAR_QUADS + i);
+         draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+         draws++;
+      }
+      break;
+   case BENCH_BUILD:
+   case BENCH_STATIC:
+   case BENCH_SHADING:
+      p->bind_vs_state(p, bb->vs_normal);
+      p->bind_vertex_elements_state(p, bb->velems_normal);
+      set_matrix(bb, sc == BENCH_STATIC ? 0.0f : f * BENCH_ANGLE_STEP);
+      draw(bb, bb->vbuf, sc == BENCH_SHADING ? bb->ibuf : NULL, bb->mesh_verts / 3 * 3);
+      draws++;
+      break;
+   default:
+      break;
+   }
+   p->flush(p, NULL, 0);
+   return draws;
+}
+
+/* SGX_DEBUG=specpatch against compiling: the same draws, the same programs' words (their
+ * content hashes, draw by draw), and the patch path taken.  0 or the failures. */
+static int
+check_spec_patch(struct bench *bb)
+{
+   static const enum bench_scene scenes[] = {BENCH_PULSAR, BENCH_BUILD, BENCH_VALUES};
+   uint64_t *runs[2] = {NULL, NULL};
+   unsigned n[2] = {0, 0}, patches = 0;
+   int fails = 0;
+
+   for (unsigned mode = 0; mode < 2; mode++) {
+      struct sgx_context *ctx = sgx_context(bb->pipe);
+
+      if (mode)
+         sgx_drv_debug |= SGX_DEBUG_SPEC_PATCH;
+      else
+         sgx_drv_debug &= ~SGX_DEBUG_SPEC_PATCH;
+      if (!make_shaders(bb))
+         return 1;
+      ctx->stats.spec_patches = 0;
+      rec_n = 0;
+      bench_rec = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(scenes); i++)
+         for (unsigned f = 0; f < BENCH_CHECK_FRAMES; f++)
+            frame(bb, scenes[i], f);
+      bench_rec = false;
+      runs[mode] = malloc(MAX2(rec_n, 1) * sizeof(*rec_words));
+      if (!runs[mode] || !rec_words)
+         return 1;
+      memcpy(runs[mode], rec_words, rec_n * sizeof(*rec_words));
+      n[mode] = rec_n;
+      if (mode)
+         patches = ctx->stats.spec_patches;
+   }
+   sgx_drv_debug &= ~SGX_DEBUG_SPEC_PATCH;
+   if (n[0] != n[1] || memcmp(runs[0], runs[1], n[0] * sizeof(*runs[0]))) {
+      for (unsigned i = 0; i < MIN2(n[0], n[1]); i++)
+         if (runs[0][i] != runs[1][i]) {
+            fprintf(stderr, "sgx_drawbench: specpatch: draw %u's %s program differs from its "
+                            "compile (%016" PRIx64 " against %016" PRIx64 ")\n",
+                    i / 2, i % 2 ? "pixel" : "vertex", runs[1][i], runs[0][i]);
+            break;
+         }
+      fails++;
+   }
+   if (!patches) {
+      fprintf(stderr, "sgx_drawbench: specpatch: no program was patched\n");
+      fails++;
+   }
+   printf("specpatch: %u draws' programs the same as compiled, %u patched\n", n[0] / 2, patches);
+   free(runs[0]);
+   free(runs[1]);
+   return fails;
+}
+
+int
+main(int argc, char **argv)
+{
+   unsigned frames = BENCH_FRAMES_DEFAULT, verts = BENCH_MESH_VERTS;
+   int only = -1, opt;
+   bool quick = false;
+   struct bench bb;
+
+   while ((opt = getopt(argc, argv, "f:v:s:q")) != -1) {
+      switch (opt) {
+      case 'f':
+         frames = (unsigned)atoi(optarg);
+         break;
+      case 'v':
+         verts = (unsigned)atoi(optarg);
+         break;
+      case 's':
+         for (unsigned i = 0; i < BENCH_SCENES; i++)
+            if (!strcmp(optarg, scene_names[i]))
+               only = (int)i;
+         if (only < 0) {
+            fprintf(stderr, "sgx_drawbench: no scene %s\n", optarg);
+            return 2;
+         }
+         break;
+      case 'q':
+         quick = true;
+         frames = BENCH_FRAMES_QUICK;
+         break;
+      default:
+         fprintf(stderr, "usage: sgx_drawbench [-f FRAMES] [-v VERTICES] [-s SCENE] [-q]\n");
+         return 2;
+      }
+   }
+   glsl_type_singleton_init_or_ref();
+   if (!bench_init(&bb, verts)) {
+      fprintf(stderr, "sgx_drawbench: the fake screen or its state could not be made\n");
+      return 1;
+   }
+   int fails = 0;
+
+   for (unsigned sc = 0; sc < BENCH_SCENES; sc++) {
+      if (only >= 0 && (int)sc != only)
+         continue;
+      unsigned draws = 0, recorded0;
+
+      /* one frame first: the programs' first compiles are not the steady state */
+      frame(&bb, (enum bench_scene)sc, 0);
+      recorded0 = bench_recorded;
+      double t0 = cpu_ns();
+
+      for (unsigned f = 1; f <= frames; f++)
+         draws += frame(&bb, (enum bench_scene)sc, f);
+      double dt = cpu_ns() - t0;
+      unsigned recorded = bench_recorded - recorded0;
+
+      printf("%-8s %6u frames %6u draws %9.1f us/frame %9.1f us/draw (recorded %u)\n",
+             scene_names[sc], frames, draws, dt / frames / BENCH_NS_PER_US,
+             draws ? dt / draws / BENCH_NS_PER_US : 0.0, recorded);
+      if (recorded != draws) {
+         fprintf(stderr, "sgx_drawbench: %s: %u draws, %u recorded\n", scene_names[sc], draws,
+                 recorded);
+         fails++;
+      }
+   }
+   if (quick)
+      fails += check_spec_patch(&bb);
+   return fails ? 1 : 0;
+}

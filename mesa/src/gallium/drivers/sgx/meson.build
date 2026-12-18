@@ -119,3 +119,27 @@ if with_tests
     suite : ['sgx'],
   )
 endif
+
+# The CPU a draw costs, over a fake SGX544 device: the real screen and context,
+# glmark2's CPU-bound draw shapes (tests/sgx_drawbench.c).  The test runs a
+# few frames of each and checks every draw was recorded; run it by hand for
+# the timings, or under callgrind for where they go.
+if with_tests
+  sgx_drawbench = executable(
+    'sgx_drawbench',
+    files('tests/sgx_drawbench.c',
+          '../../winsys/sgx/drm/sgx_frame.c', '../../winsys/sgx/drm/sgx_frame530.c',
+          '../../winsys/sgx/drm/sgx_frame544.c', '../../winsys/sgx/drm/sgx_frame544_rec.c',
+          '../../winsys/sgx/drm/sgx_fprint.c'),
+    include_directories : [
+      inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_gallium_drivers,
+      include_directories('../../winsys/sgx/drm', '../../../sgx/pds',
+                          '../../../sgx', '../../../sgx/common',
+                          '../../../sgx/compiler', '../../../sgx/csbgen'),
+    ],
+    dependencies : [idep_nir, idep_mesautil, dep_libdrm, dep_m, idep_sgx_pds, idep_sgx_csb,
+                    idep_sgx_core, idep_sgx_compiler, idep_sgx_isa, idep_sgx2_isa],
+    link_with : [libsgx, libsgx_compiler, libsgx_core, libgallium],
+  )
+  test('sgx_drawbench', sgx_drawbench, args : ['-q'], suite : ['sgx'])
+endif

@@ -1728,66 +1728,127 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_is_a_dependent_read)
 }
 
 /*
+ * A discarding program's two phases (sgx2_compile.c, above s2_finish; the stock driver's
+ * layout on the SGX544): phas.i naming phase 1 with the temporaries and wait 1, phase 0
+ * up to the keep test into p1, (p1) atst8 pa0, pa0 [end] on two sa words, the feedback
+ * nop, phase 1 with no end, and the closing phas.i [end wait=7]. Returns the lines.
+ */
+static std::vector<std::string>
+expect_two_phases(const struct sgx_shader &out, const std::string &t, unsigned kill_sa)
+{
+   std::vector<std::string> l;
+   for (size_t p = 0, q; (q = t.find('\n', p)) != std::string::npos; p = q + 1)
+      l.push_back(t.substr(p, q - p));
+   EXPECT_TRUE(out.discards);
+   EXPECT_EQ(out.kill_sa, kill_sa);
+   EXPECT_EQ(l.size(), out.n_code) << t;
+   EXPECT_GE(out.phase1, 3u) << t;
+   if (l.size() != out.n_code || out.phase1 < 3u || out.phase1 >= out.n_code)
+      return l;
+   char want[96];
+   snprintf(want, sizeof(want), "phas.i #%u, #%u [wait=1]", out.phase1,
+            (out.n_temps + SGX2_ISA_PHAS_TEMPS_PER_UNIT - 1) / SGX2_ISA_PHAS_TEMPS_PER_UNIT);
+   EXPECT_EQ(l[0], want) << t;
+   snprintf(want, sizeof(want), "(p1) atst8 pa0, pa0, sa%u, sa%u [end]", kill_sa, kill_sa + 1);
+   EXPECT_EQ(l[out.phase1 - 2], want) << t;
+   EXPECT_EQ(l[out.phase1 - 1], "nop") << t;
+   EXPECT_EQ(l.back(), "phas.i #0, #0 [end wait=7]") << t;
+   /* the keep test into p1 is in phase 0; nothing but the kill and the closing word ends */
+   bool test = false;
+   for (unsigned i = 1; i < out.phase1 - 2; i++)
+      test |= l[i].find("test.fsub.") == 0 && l[i].find(" p1, ") != std::string::npos;
+   EXPECT_TRUE(test) << t;
+   for (unsigned i = 0; i + 1 < l.size(); i++)
+      if (i != out.phase1 - 2)
+         EXPECT_EQ(l[i].find("end"), std::string::npos) << i << ": " << t;
+   /* phase 1 writes the colour to o0 */
+   bool colour = false;
+   for (unsigned i = out.phase1; i + 1 < l.size(); i++)
+      colour |= l[i].find(" o0, ") != std::string::npos;
+   EXPECT_TRUE(colour) << t;
+   return l;
+}
+
+/*
  * glmark2's ideas scene, ideas-logo-shadow.frag: gl_FragCoord.xy / 32 samples an RGBA
  * texture and discards alpha < 0.5. The NIR is the one the tablet log shows
  * (research/runs-2026-12-18/pfdbg/res/gw/client.log): a computed coordinate (a
- * dependent read) and a terminate_if on the texel's alpha. Without killp1 the
- * backend refuses the discard.
+ * dependent read) and a terminate_if on the texel's alpha. With
+ * SGX_COMPILER_DEBUG=nodiscard (no_discard) the backend refuses the discard.
  */
-TEST_F(sgx2_compile_test, ideas_logo_shadow_discard_refused_by_default)
+TEST_F(sgx2_compile_test, ideas_logo_shadow_discard_refused_with_nodiscard)
 {
+   extra_opts.no_discard = true;
    ideas_logo_shadow();
    EXPECT_FALSE(compile());
    ASSERT_NE(out.log, nullptr);
-   EXPECT_NE(strstr(out.log, "USSE2: discard (whether the p1 test kills the pixel is not known)"),
-             nullptr)
+   EXPECT_NE(strstr(out.log, "USSE2: discard (refused: nodiscard"), nullptr)
       << out.log;
 }
 
-/* with SGX_COMPILER_DEBUG=killp1 the discard is the stock compiler's form: the
- * keep condition (alpha >= 0.5, the inverse of alpha < 0.5) tested into p1,
- * then the feedback nop before the colour. The driver still refuses a
- * discarding program until the kill is settled on the tablet. */
-TEST_F(sgx2_compile_test, ideas_logo_shadow_discard_killp1)
+/* by default the discard is the stock form: the keep condition (alpha >= 0.5, the inverse
+ * of alpha < 0.5) tested into p1, the kill, and two phases. With the driver's dep_state_sa the
+ * dependent read's state words are sa0-sa3, so the kill's two words go after them, in sa4 and
+ * sa5; the texel is in pa, which phase 1 packs */
+TEST_F(sgx2_compile_test, ideas_logo_shadow_discard_two_phases)
 {
-   extra_opts.killp1 = true;
+   extra_opts.dep_state_sa = true;
    ideas_logo_shadow();
    ASSERT_TRUE(compile()) << out.log;
-   EXPECT_TRUE(out.discards);
    EXPECT_EQ(out.n_code1, 0u);
+   EXPECT_EQ(out.dep_sa_base, 0u);
+   EXPECT_EQ(out.n_dep_sa, 4u);
    bool feedback = false;
    for (unsigned i = 0; i < out.n_blocks; i++)
-      feedback |= out.blocks[i].kind == SGX_BLOCK_FEEDBACK;
+      feedback |= out.blocks[i].kind == SGX_BLOCK_FEEDBACK && out.blocks[i].at == out.phase1 - 1;
    EXPECT_TRUE(feedback);
    std::string t = text();
    EXPECT_NE(t.find("test.fsub.ge p1, "), std::string::npos) << t;
-   EXPECT_NE(t.find("\nnop\n"), std::string::npos) << t;
+   expect_two_phases(out, t, 4u);
 }
 
-/* the comparison only the discard reads is tested into p1 itself, its keep
- * condition inverted (v.x < 0.5 discards, so keep is v.x >= 0.5); no 1.0 / 0.0
- * comparison value is made */
-TEST_F(sgx2_compile_test, discard_killp1_inverts_the_comparison)
+/* a varying test: the comparison only the discard reads is tested into p1 itself, its keep
+ * condition inverted (v.x < 0.5 discards, so keep is v.x >= 0.5); no 1.0 / 0.0 comparison
+ * value is made. The kill reads sa3 and sa4, as stock's */
+TEST_F(sgx2_compile_test, discard_varying_test_two_phases)
 {
-   extra_opts.killp1 = true;
    nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
    nir_def *x = nir_load_var(&b, v);
    nir_discard_if(&b, nir_flt_imm(&b, nir_channel(&b, x, 0), 0.5f));
    colour(x);
    ASSERT_TRUE(compile()) << out.log;
-   EXPECT_TRUE(out.discards);
    std::string t = text();
    EXPECT_NE(t.find("test.fsub.ge p1, "), std::string::npos) << t;
-   EXPECT_NE(t.find("\nnop\n"), std::string::npos) << t;
    EXPECT_EQ(t.find("testmask"), std::string::npos) << t;
+   expect_two_phases(out, t, 3u);
+}
+
+/* a uniform test (stock's discard_const: tint.a < 0.5), the uniform an immediate */
+TEST_F(sgx2_compile_test, discard_uniform_test_two_phases)
+{
+   static const float values[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+   uint32_t bits[4];
+
+   memcpy(bits, values, sizeof(bits));
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = bits;
+   extra_opts.uniform_dwords = 4;
+   nir_variable *u = var(nir_var_uniform, glsl_vec4_type(), "tint", -1);
+   nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
+   nir_def *tint = nir_load_var(&b, u);
+   nir_discard_if(&b, nir_flt_imm(&b, nir_channel(&b, tint, 3), 0.5f));
+   colour(nir_fmul(&b, nir_load_var(&b, v), tint));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_NE(t.find("test.fsub.ge p1, "), std::string::npos) << t;
+   expect_two_phases(out, t, 3u);
 }
 
 /* a comparison with another reader: the discard's own comparison is tested
  * straight into p1 (the colour's copy of the expression is a separate NIR def,
  * made as a testmask 1.0 / 0.0 value) */
-TEST_F(sgx2_compile_test, discard_killp1_comparison_also_used_by_colour)
+TEST_F(sgx2_compile_test, discard_comparison_also_used_by_colour)
 {
-   extra_opts.killp1 = true;
    nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
    nir_def *x = nir_load_var(&b, v);
    nir_def *cmp = nir_flt_imm(&b, nir_channel(&b, x, 0), 0.5f);
@@ -1798,12 +1859,12 @@ TEST_F(sgx2_compile_test, discard_killp1_comparison_also_used_by_colour)
    std::string t = text();
    EXPECT_NE(t.find("test.fsub.ge p1, "), std::string::npos) << t;
    EXPECT_NE(t.find("testmask"), std::string::npos) << t;
+   expect_two_phases(out, t, 3u);
 }
 
 /* an unconditional discard sets the keep predicate false */
-TEST_F(sgx2_compile_test, discard_killp1_unconditional_is_always_false_keep)
+TEST_F(sgx2_compile_test, discard_unconditional_is_always_false_keep)
 {
-   extra_opts.killp1 = true;
    nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
    nir_def *x = nir_load_var(&b, v);
    nir_discard(&b);
@@ -1811,7 +1872,36 @@ TEST_F(sgx2_compile_test, discard_killp1_unconditional_is_always_false_keep)
    ASSERT_TRUE(compile()) << out.log;
    std::string t = text();
    EXPECT_NE(t.find("test.fsub.ne p1, "), std::string::npos) << t;
-   EXPECT_NE(t.find("\nnop\n"), std::string::npos) << t;
+   expect_two_phases(out, t, 3u);
+}
+
+/* a value computed before the discard into a temporary and read after it would have to
+ * survive the phase split, which is not known: the compile is refused */
+TEST_F(sgx2_compile_test, discard_temporary_across_the_split_is_refused)
+{
+   nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
+   nir_def *x = nir_load_var(&b, v);
+   nir_def *y = nir_fmul(&b, x, x);
+   nir_discard_if(&b, nir_flt_imm(&b, nir_channel(&b, y, 0), 0.25f));
+   colour(y);
+   EXPECT_FALSE(compile());
+   ASSERT_NE(out.log, nullptr);
+   EXPECT_NE(strstr(out.log, "not split into two phases: a temporary phase 0 writes is read in phase 1"),
+             nullptr)
+      << out.log;
+}
+
+/* with blending the draw would not be punch-through; its form is not known on the SGX544 */
+TEST_F(sgx2_compile_test, discard_with_blending_is_refused)
+{
+   extra_opts.blend.enable = true;
+   nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
+   nir_def *x = nir_load_var(&b, v);
+   nir_discard_if(&b, nir_flt_imm(&b, nir_channel(&b, x, 0), 0.5f));
+   colour(x);
+   EXPECT_FALSE(compile());
+   ASSERT_NE(out.log, nullptr);
+   EXPECT_NE(strstr(out.log, "discard with blending"), nullptr) << out.log;
 }
 
 /* with no words given the program is a trial (the driver compiles at creation, before any texture

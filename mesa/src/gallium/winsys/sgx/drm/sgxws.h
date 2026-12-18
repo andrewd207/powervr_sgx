@@ -289,6 +289,11 @@ struct sgxws_prog {
    /* with a slot key: each key's bytes and how many keys there can be (the scratch must hold
     * their product) */
    uint32_t spill_slot_bytes544, spill_keys544;
+   /* SGX544 fragment that discards (docs/porting/cores/usse2-isa.md "discard"): a two-phase
+    * program whose atst8 kills, drawn punch-through; the draw's secondary writes the kill's two
+    * test words to sa<kill_sa544> and sa<kill_sa544 + 1> */
+   bool kill544;
+   uint32_t kill_sa544;
    /* SGX544 vertex: each set's components (o4 on, set by set), 0 past the last */
    uint8_t set_comps544[SGXWS_544_ITERS_MAX];
    /* both: */
@@ -368,6 +373,7 @@ struct sgxws_rect {
 /* sgxws_state.pass_type values (ISPA b25-27) */
 #define SGXWS_PASS_TYPE_VAL_OPAQUE      0u
 #define SGXWS_PASS_TYPE_VAL_TRANSLUCENT 1u
+#define SGXWS_PASS_TYPE_VAL_PUNCH_THROUGH 4u /* a discarding program's (the stock driver's) */
 
 struct sgxws_state {
    uint32_t depth_func; /* 0 = depth test off */
@@ -614,10 +620,12 @@ void sgxws_rt_destroy(struct sgxws_ctx *c, struct sgxws_rt *rt);
 /* A USSE2 core's compiled program (the SGX544, sgx_frame544_rec.c): a
  * vertex program's body (writing n_out outputs) wrapped in phas.i and the
  * vertex emit, a fragment
- * program as compiled with nops after it. Its device address, 0 if it
+ * program as compiled with nops after it; phase1 > 0: a discarding fragment program whose
+ * word 0 is phas.i #phase1, the uploader adding the program's place in its code base
+ * window (usse2-isa.md "discard"). Its device address, 0 if it
  * doesn't load. */
 uint32_t sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code,
-                            unsigned n, unsigned n_out, uint64_t *fprint);
+                            unsigned n, unsigned n_out, unsigned phase1, uint64_t *fprint);
 uint32_t sgxws_upload_vs(struct sgxws_ctx *c, const uint64_t *code, unsigned n,
                          unsigned temps);
 /* A fragment program's visibility feedback (docs/ISA.md "Phases, visibility

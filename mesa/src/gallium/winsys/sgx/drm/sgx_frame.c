@@ -577,10 +577,12 @@ code_room(struct sgxws_ctx *c, struct sgxws_code *code, uint32_t size)
    return NULL;
 }
 
-/* a program's code, 0 when there is no room for it */
+/* a program's code, 0 when there is no room for it or a relocated phas.i target would be past
+ * pc_max; the targets count instructions from the start of its code base window, 1 <<
+ * window_log2 bytes (sgxws_usse_upload: the 512 KiB one) */
 uint32_t
-sgxws_usse_upload(struct sgxws_ctx *c, bool vertex, const uint32_t *w,
-                  unsigned n, const uint8_t *reloc, unsigned nreloc)
+sgxws_usse_upload_win(struct sgxws_ctx *c, bool vertex, const uint32_t *w, unsigned n,
+                      const uint8_t *reloc, unsigned nreloc, unsigned window_log2, uint32_t pc_max)
 {
    struct sgxws_code_chunk *k = code_room(c, &c->usse[vertex], n * 8);
    struct sgxws_ptr p;
@@ -593,12 +595,26 @@ sgxws_usse_upload(struct sgxws_ctx *c, bool vertex, const uint32_t *w,
    k->live++;
    p = ring_alloc(&k->r, n * 8, USSE_ALIGN);
    /* from the start of the program's code base window (doutu_w0) */
-   pc0 = (usse_heap_off(c, p.va, vertex) & USSE_WINDOW_MASK) / 8;
+   pc0 = (usse_heap_off(c, p.va, vertex) & ((1u << window_log2) - 1)) / 8;
+   for (unsigned i = 0; i < nreloc; i++) {
+      if (w[2 * reloc[i]] + pc0 > pc_max) {
+         mesa_loge("sgx: a phase's address %u is past the phase word's field", w[2 * reloc[i]] + pc0);
+         k->live--;
+         return 0;
+      }
+   }
    memcpy(p.p, w, n * 8);
    /* phas.i targets are absolute, in instructions (ISA.md) */
    for (unsigned i = 0; i < nreloc; i++)
       p.p[2 * reloc[i]] += pc0;
    return p.va;
+}
+
+uint32_t
+sgxws_usse_upload(struct sgxws_ctx *c, bool vertex, const uint32_t *w,
+                  unsigned n, const uint8_t *reloc, unsigned nreloc)
+{
+   return sgxws_usse_upload_win(c, vertex, w, n, reloc, nreloc, USSE_WINDOW_SHIFT, UINT32_MAX);
 }
 
 void

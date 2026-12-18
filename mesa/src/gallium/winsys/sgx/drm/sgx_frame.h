@@ -381,6 +381,11 @@ int sgxws_bo_alloc_heap(struct sgxws_dev *d, struct sgxws_bo *bo,
  * Returns its device address. */
 uint32_t sgxws_usse_upload(struct sgxws_ctx *c, bool vertex, const uint32_t *w,
                            unsigned n, const uint8_t *reloc, unsigned nreloc);
+/* the same, its phas.i targets counted from the start of a 1 << window_log2 byte window and
+ * none past pc_max (0 when one would be) */
+uint32_t sgxws_usse_upload_win(struct sgxws_ctx *c, bool vertex, const uint32_t *w, unsigned n,
+                               const uint8_t *reloc, unsigned nreloc, unsigned window_log2,
+                               uint32_t pc_max);
 /* bytes of the PDS pixel ring for this frame: the device address, the CPU's in *cpu */
 uint32_t sgxws_pds_pix_alloc(struct sgxws_ctx *c, uint32_t bytes, uint32_t **cpu);
 

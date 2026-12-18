@@ -284,12 +284,11 @@ struct sgx_compile_options {
     * into the internal registers i0-i2, a chain kept there. On by default (off by
     * SGX_COMPILER_DEBUG=noiregs); this forces it on over noiregs */
    bool iregs;
-   /* USSE2: compile a fragment discard into the stock form (a test writing the keep
-    * predicate p1, then a feedback nop), assuming a false p1 kills the pixel. Whether the
-    * p1 test or the driver's replacement of the nop kills is not settled on the SGX544
-    * (docs/porting/cores/usse2-isa.md "discard"); off by default, and on for a test or by
-    * SGX_COMPILER_DEBUG=killp1 */
-   bool killp1;
+   /* USSE2: refuse a fragment discard, as SGX_COMPILER_DEBUG=nodiscard does. By default one
+    * discard in a straight-line fragment program compiles into the stock form: the keep
+    * predicate tested into p1, then (p1) atst8 [end] ending phase 0 of a two-phase program
+    * (docs/porting/cores/usse2-isa.md "discard") */
+   bool no_discard;
    /* debug A/B knobs for a spilling fragment program (0: off). spill_min_pa: its pa padded
     * to at least this many with a dummy iteration of its last set (a second DOUTI);
     * spill_max_temps: it spills until its temporaries, the spill pair included, are at
@@ -557,6 +556,12 @@ struct sgx_shader {
    struct sgx_iter_info iters[16];
    unsigned colour_pa; /* fragment: packed BGRA8 colour register */
    bool discards; /* fragment: p1 = keep at the feedback nop (USP labels 4/5) */
+   /* USSE2 fragment that discards: two phases. Word 0 is phas.i naming phase 1, whose
+    * first instruction is word phase1: the uploader adds the program's place in its code
+    * base window to word 0's pc. The kill (atst8) reads its two test words from
+    * sa<kill_sa> and sa<kill_sa + 1>, which the draw loads. 0: one phase */
+   unsigned phase1;
+   unsigned kill_sa;
    /* fragment: gl_FragDepth, clamped to [0, 1], is in pa<depth_pa> at the
     * feedback nop, for a depthf there (predicated on p1 when it discards
     * too); not in the USP */

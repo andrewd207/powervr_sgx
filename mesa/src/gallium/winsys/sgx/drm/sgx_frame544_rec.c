@@ -369,7 +369,7 @@ sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask, bool write_d
 
 uint32_t
 sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code, unsigned n,
-                   unsigned n_out, uint64_t *fprint)
+                   unsigned n_out, unsigned phase1, uint64_t *fprint)
 {
    unsigned max = 2 * (n + 2 + MAX2(SGX544_CLEAR_PROGRAM_TAIL_NOPS, SGX544_TA_VERTEX_OUT_REGS)),
             words = 0;
@@ -399,7 +399,17 @@ sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code, unsig
       }
    }
    if (words) {
-      va = upload(c, vertex, w, words);
+      if (!vertex && phase1) {
+         /* a discarding program: word 0's phas.i names phase 1 from the code base window */
+         static const uint8_t reloc[] = {0};
+         unsigned win = c->dev->usse_window_log2 ? c->dev->usse_window_log2
+                                                 : SGX544_USSE_WINDOW_LOG2_DEFAULT;
+
+         va = sgxws_usse_upload_win(c, false, w, words / 2, reloc, ARRAY_SIZE(reloc), win,
+                                    SGX544_PHAS_LO_PC_MASK);
+      } else {
+         va = upload(c, vertex, w, words);
+      }
       if (fprint && va)
          *fprint = sgx_fprint_words(sgx_fprint_init(), w, words);
    }
@@ -763,7 +773,8 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
             h = sgx_fprint_u32(h, sa_norm[k]);
          }
       } else {
-         /* the spill scratch base: the form and slot size are in the
+         /* a discard's two constant test words (kill544), or the spill scratch base: the
+          * spill's form and slot size are in the
           * program words and spill fields; the address is skipped */
          sa_norm[k] = 0;
          h = sgx_fprint_u32(h, sa_norm[k]);
@@ -1600,6 +1611,21 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
    for (unsigned k = 0; k < r->n_sa; k++) {
       r->sa[k] = fs->sa544[k];
       r->sa_reg[k] = fs->sa544_base + k;
+   }
+   if (fs->kill544) {
+      /* a discarding program: its kill's two test words, the stock driver's values */
+      static const uint32_t kill_words[SGX544_KILL_SA_WORDS] = {SGX544_KILL_SA_DEPTH_RAW_STOCK,
+                                                               SGX544_KILL_SA_ALPHA_RAW_STOCK};
+
+      if (r->n_sa + SGX544_KILL_SA_WORDS > SGX544_SECONDARY_SA_MAX) {
+         mesa_loge("sgx: SGX544: a discarding program with %u sa values of its own: not drawn",
+                   r->n_sa);
+         return 0;
+      }
+      for (unsigned k = 0; k < SGX544_KILL_SA_WORDS; k++) {
+         r->sa[r->n_sa] = kill_words[k];
+         r->sa_reg[r->n_sa++] = fs->kill_sa544 + k;
+      }
    }
    if (fs->spill_dwords544) {
       /* a spilling program: the context's scratch, its address in the sa the compiler named */

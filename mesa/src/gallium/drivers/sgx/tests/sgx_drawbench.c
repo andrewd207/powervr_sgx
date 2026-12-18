@@ -1069,6 +1069,163 @@ check_spec_patch(struct bench *bb)
    free(runs[1]);
    return fails;
 }
+
+/* ---- a discarding pixel program under specpatch ---- */
+
+/* the discarding program's uniform, a vec4 tint: Color * tint, discarded where Color.x <
+ * tint.w; its values move each draw (generic positive values, tint.w about a half) */
+#define BENCH_DISC_TINT_SLOT    0u
+#define BENCH_DISC_UBO_DWORDS   BENCH_VEC4_DWORDS
+#define BENCH_DISC_TINT_R_BASE  0.7f
+#define BENCH_DISC_TINT_G_BASE  0.35f
+#define BENCH_DISC_TINT_W_BASE  0.45f
+#define BENCH_DISC_TINT_STEP    0.0001f
+/* word 0 of a discarding program: phas.i #phase1, #temps4 [wait=1] (usse2-isa.md
+ * "discard"); its high word without the temporaries, and the target's field */
+#define BENCH_PHAS_HI_TEMPS_MASK 0x000000ffu
+#define BENCH_PHAS_HI_PHASE0     0xfa440100u
+#define BENCH_PHAS_LO_PC_MASK    0x0003ffffu
+
+static nir_shader *
+make_discard_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  sgx_get_nir_options(false), "bench_disc_fs");
+   nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "Color");
+   nir_variable *out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_FragColor");
+   nir_def *tint, *c;
+
+   in->data.location = VARYING_SLOT_VAR0;
+   in->data.interpolation = INTERP_MODE_SMOOTH;
+   out->data.location = FRAG_RESULT_COLOR;
+   tint = nir_load_uniform(&b, BENCH_VEC4_DWORDS, 32, nir_imm_int(&b, 0),
+                           .base = BENCH_DISC_TINT_SLOT, .range = 1,
+                           .dest_type = nir_type_float32);
+   b.shader->num_uniforms = BENCH_DISC_UBO_DWORDS;
+   c = nir_load_var(&b, in);
+   nir_discard_if(&b, nir_flt(&b, nir_channel(&b, c, 0), nir_channel(&b, tint, 3)));
+   nir_store_var(&b, out, nir_fmul(&b, c, tint), 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+/* the bound pixel program's word 0 names its phase 1 from the start of its code base window,
+ * wherever it was uploaded (sgxws_upload_usse2): 0 or 1 failure */
+static int
+check_phase_pointer(struct bench *bb, unsigned draw)
+{
+   struct sgx_context *ctx = sgx_context(bb->pipe);
+   const struct sgx_pipe_shader *fs = ctx->fs;
+   const uint32_t *w = fs ? fake_cpu(fs->prog.code, 2 * sizeof(uint32_t)) : NULL;
+   uint32_t window = 1u << fake.base.usse_window_log2, want;
+
+   if (!w || !fs->discards544 || !fs->phase1_544) {
+      fprintf(stderr, "sgx_drawbench: discard: draw %u's pixel program is not the two-phase "
+                      "one\n", draw);
+      return 1;
+   }
+   want = ((fs->prog.code - fake.base.heap_base[SGX_HEAP_PIXSHADER]) & (window - 1)) / 8 +
+          fs->phase1_544;
+   if ((w[1] & ~BENCH_PHAS_HI_TEMPS_MASK) != BENCH_PHAS_HI_PHASE0 ||
+       (w[0] & BENCH_PHAS_LO_PC_MASK) != want || (w[0] & ~BENCH_PHAS_LO_PC_MASK)) {
+      fprintf(stderr, "sgx_drawbench: discard: draw %u's word 0 is %08x %08x, its phase 1 at "
+                      "pc %u\n", draw, w[0], w[1], want);
+      return 1;
+   }
+   return 0;
+}
+
+/* a discarding pixel program whose uniform changes every draw: compiled (nospecpatch) and
+ * patched (specpatchcheck), the same programs draw by draw, its phas.i word relocated to
+ * wherever each was uploaded.  0 or the failures. */
+static int
+check_discard_patch(struct bench *bb)
+{
+   struct pipe_context *p = bb->pipe;
+   struct pipe_shader_state fss = {.type = PIPE_SHADER_IR_NIR};
+   uint64_t *runs[2] = {NULL, NULL};
+   unsigned n[2] = {0, 0}, patches = 0, check_fails = 0;
+   float tint[BENCH_DISC_UBO_DWORDS];
+   struct pipe_constant_buffer cb = {.buffer_size = sizeof(tint), .user_buffer = tint};
+   int fails = 0;
+
+   /* the discard is off by default on the SGX544 (sgx_program.c) */
+   setenv("SGX_DISCARD", "1", 1);
+   for (unsigned mode = 0; mode < 2; mode++) {
+      struct sgx_context *ctx = sgx_context(p);
+      void *fs;
+
+      if (mode)
+         sgx_drv_debug = (sgx_drv_debug & ~SGX_DEBUG_NO_SPEC_PATCH) | SGX_DEBUG_SPEC_PATCH_CHECK;
+      else
+         sgx_drv_debug = (sgx_drv_debug & ~SGX_DEBUG_SPEC_PATCH_CHECK) | SGX_DEBUG_NO_SPEC_PATCH;
+      fss.ir.nir = make_discard_fs();
+      if (!(fs = p->create_fs_state(p, &fss)))
+         return 1;
+      p->bind_fs_state(p, fs);
+      p->bind_vs_state(p, bb->vs);
+      p->bind_vertex_elements_state(p, bb->velems);
+      ctx->stats.spec_patches = 0;
+      ctx->stats.spec_check_fails = 0;
+      rec_n = 0;
+      bench_rec = true;
+      for (unsigned f = 0; f < BENCH_CHECK_FRAMES; f++) {
+         union pipe_color_union clear = {.f = {0, 0, 0, 1}};
+
+         p->clear(p, PIPE_CLEAR_COLOR0, PIPE_MASK_RGBA, 0, NULL, &clear, 0, 0);
+         for (unsigned i = 0; i < BENCH_PULSAR_QUADS; i++) {
+            unsigned k = f * BENCH_PULSAR_QUADS + i;
+
+            set_real_matrix(bb, k, k * BENCH_ANGLE_STEP);
+            set_app_colour_time(bb, k);
+            tint[BENCH_COLOUR_R] = BENCH_DISC_TINT_R_BASE + BENCH_DISC_TINT_STEP * k;
+            tint[BENCH_COLOUR_G] = BENCH_DISC_TINT_G_BASE + BENCH_DISC_TINT_STEP * k;
+            tint[BENCH_COLOUR_B] = BENCH_DISC_TINT_G_BASE - BENCH_DISC_TINT_STEP * k;
+            tint[BENCH_COLOUR_A] = BENCH_DISC_TINT_W_BASE + BENCH_DISC_TINT_STEP * k;
+            p->set_constant_buffer(p, MESA_SHADER_FRAGMENT, 0, &cb);
+            draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+            fails += check_phase_pointer(bb, k);
+         }
+         p->flush(p, NULL, 0);
+      }
+      bench_rec = false;
+      runs[mode] = malloc(MAX2(rec_n, 1) * sizeof(*rec_words));
+      if (!runs[mode] || !rec_words)
+         return 1;
+      memcpy(runs[mode], rec_words, rec_n * sizeof(*rec_words));
+      n[mode] = rec_n;
+      if (mode) {
+         patches = ctx->stats.spec_patches;
+         check_fails = ctx->stats.spec_check_fails;
+      }
+      p->bind_fs_state(p, bb->fs);
+      p->delete_fs_state(p, fs);
+   }
+   sgx_drv_debug &= ~(SGX_DEBUG_NO_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK);
+   p->set_constant_buffer(p, MESA_SHADER_FRAGMENT, 0, NULL);
+   unsetenv("SGX_DISCARD");
+   if (n[0] != n[1] || memcmp(runs[0], runs[1], n[0] * sizeof(*runs[0]))) {
+      fprintf(stderr, "sgx_drawbench: discard: the patched programs differ from the compiled "
+                      "ones\n");
+      fails++;
+   }
+   if (check_fails) {
+      fprintf(stderr, "sgx_drawbench: discard: specpatchcheck: %u patched programs differed "
+                      "from a fresh compile\n", check_fails);
+      fails++;
+   }
+   if (!patches) {
+      fprintf(stderr, "sgx_drawbench: discard: no program was patched\n");
+      fails++;
+   }
+   printf("discard: %u draws' programs the same as compiled, %u patched, %u check failures\n",
+          n[0] / 2, patches, check_fails);
+   free(runs[0]);
+   free(runs[1]);
+   return fails;
+}
+
 /* the default vfetch against SGX_DEBUG=novfetch's CPU gather: each draw's vertex task reads
  * the same inputs through its DMAs and indices.  0 or the failures. */
 static int
@@ -1197,6 +1354,7 @@ main(int argc, char **argv)
    if (quick) {
       fails += check_spec_patch(&bb);
       fails += check_vfetch(&bb);
+      fails += check_discard_patch(&bb);
    }
    return fails ? 1 : 0;
 }

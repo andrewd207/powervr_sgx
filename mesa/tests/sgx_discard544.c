@@ -4,12 +4,12 @@
  */
 
 /*
- * sgx_discard544: the discard kill probe (docs/porting/sgx2-vector.md, "Tablet probe to settle
+ * sgx_discard544: the discard test (docs/porting/sgx2-vector.md, "Tablet probe to settle
  * the kill"). One full-target quad over a target cleared to (0, 0, 0, 0), a varying v whose x
  * runs 0..1 left to right, and one of these fragment programs:
  *
  *   base   red, no discard (P0)
- *   kill   if (v.x < 0.5) discard; red (P1-P5: the driver's SGX_KILL_* settings pick the word)
+ *   kill   if (v.x < 0.5) discard; red: the left half killed, the right half red
  *   ideas  glmark2's ideas-logo-shadow: an RGBA texture read at gl_FragCoord.xy / 32, with
  *          alpha 0.25 in the left half and 0.75 in the right, discarded where alpha < 0.5 (P6)
  *
@@ -25,7 +25,7 @@
  *   zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -O2 \
  *     -I<mesa armhf install>/usr/include mesa/tests/sgx_discard544.c \
  *     -L<mesa armhf install>/usr/lib -lEGL -lGLESv2 -o sgx_discard544
- * Run with EGL_PLATFORM=surfaceless and SGX_COMPILER_DEBUG=killp1 until the kill is the default.
+ * Run with EGL_PLATFORM=surfaceless and SGX_DISCARD=1 (the driver refuses a discard without it).
  */
 
 #include <EGL/egl.h>

@@ -809,6 +809,18 @@
 /* phas.i's [end] (high word b19): the empty update's task, alone. */
 #define SGX544_PHAS_HI_END_SHIFT           19
 #define SGX544_PHAS_HI_END_FLAG            BIT(SGX544_PHAS_HI_END_SHIFT)
+/* phas.i's next-phase pc (low word b0-17), in instructions from the task's code base window
+ * (a discarding pixel program's phase 1, sgxws_upload_usse2) */
+#define SGX544_PHAS_LO_PC_MASK             GENMASK(17, 0)
+/* the code base window when the kernel names none: 512 KiB */
+#define SGX544_USSE_WINDOW_LOG2_DEFAULT    19u
+/* the kill's two sa test words in a discarding draw (usse2-isa.md "discard"): the stock
+ * driver's values. As the SGX545's depth and alpha words they test nothing that works
+ * (always-pass would be 0xe00f and 0xee00), and every pixel with p1 true survives, so only the
+ * predicate kills (stock-mini session 3, 2026-12-18) */
+#define SGX544_KILL_SA_DEPTH_RAW_STOCK     0x0000e008u
+#define SGX544_KILL_SA_ALPHA_RAW_STOCK     0x00000000u
+#define SGX544_KILL_SA_WORDS               2u
 /* The TA emits assemble from sgx2.xml's emit form: the state task ends
  * with emit.t1 o0, #0, #0 [end f3_20], the vertex task with
  * emit.t1 r0, #0, #0 [end f12 f3_20] (sgx_frame544.c). */

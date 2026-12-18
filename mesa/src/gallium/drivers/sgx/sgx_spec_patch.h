@@ -131,6 +131,7 @@ struct sgx_spec_patch {
    uint64_t *code; /* the program, each patched word's immediate zero */
    unsigned n_code;
    unsigned n_out; /* a vertex program's output registers (the upload's) */
+   unsigned phase1; /* a discarding pixel program's phase 1 (its phas.i target, the upload's) */
    unsigned n_values; /* the components the signature covers */
    struct sgx_spec_reloc *relocs;
    unsigned n_relocs;

@@ -465,9 +465,10 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
 
       if (sgx544_blend_options(ctx, &blend) && blend.enable)
          st.pass_type = SGXWS_PASS_TYPE_VAL_TRANSLUCENT;
-      /* a discarding program: SGX_KILL_PASS=N (the kill probe) sets the pass type */
-      if (fs->discards544 && getenv("SGX_KILL_PASS"))
-         st.pass_type = (unsigned)atoi(getenv("SGX_KILL_PASS"));
+      /* a discarding program draws punch-through, as the stock driver's does (the compiler
+       * refuses a discard with blending, whose pass type is not known here) */
+      if (fs->discards544)
+         st.pass_type = SGXWS_PASS_TYPE_VAL_PUNCH_THROUGH;
       if (sgxws_draw(ctx->hw, &d)) {
          SGX_DBG(DRAW, "SGX544: the draw wasn't recorded\n");
       } else {

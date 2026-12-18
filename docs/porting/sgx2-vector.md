@@ -208,11 +208,17 @@ Run on 2026-12-17 with the kernel module of cmb6 (research/runs-2026-12-17/vec):
 | effect2d | 155 | 170 |
 | score | 56 | 59 |
 
-- desktop blur is slower (169.8 to 278.4 ms a frame) though its program is 31
-  words shorter; not explained yet (texture reads, perhaps occupancy).
+- desktop blur is slower (169.8 to 278.4 ms a frame) though its program is
+  shorter (269 to 232 words). The cause is the register window, not the words:
+  see "Dependent reads and the window" below.
 - `--validate` fails bump high-poly (black for 0xff9c9c9c) both before and
-  after, so that is older than this work; cel and effect2d validate as
-  "Unknown", the rest pass.
+  after, so that is older than this work. It is probably not the compiler: its
+  vertex program is shading blinn-phong-inf's word for word, and its pixel
+  program differs only in constants, and that scene validates. The difference
+  is the model, 48000 faces (24002 vertices), drawn in pieces of 65535 indices;
+  no draw was dropped. A parameter buffer overflow with its partial renders
+  (depth and stencil are not stored on this core) is the likeliest cause; a
+  tablet check is planned. cel and effect2d validate as "Unknown", the rest pass.
 
 ## Stage 2: class 0x01's lane selects, class 0x03's multiply-add, and registers
 
@@ -364,6 +370,57 @@ What the compiler does with that (`s2_cost`, `sgx2_compile_lowered`):
   Forcing the window to 28 instead (tried first) cost r04 31 words for two
   registers, and the sweep says that is slower.
 
+### Dependent reads and the window
+
+glmark2's desktop blur reads its texture five times, each read a dependent
+`smp` followed at once by `wdf`. Its program, compiled three ways:
+
+| build | words/temps | window | ms a frame |
+|---|---|---|---|
+| before stage 1 | 269/12 | 24 | 169.8 (r5) |
+| stage 1 | 232/18 | 28 | 278.4 (r6) |
+| stage 2 | 201/18 | 28 | 243.6 (s6) |
+| now | 234/14 | 24 | not run yet |
+
+- The smp/wdf pairs sit in the same places in all three; what changed is the
+  window. Copy reuse (`nopairreuse` off) holds the unpack constants (255,
+  2^23, the U8 scale) across the five reads: 31 fewer words, four more
+  temporaries, 24 to 28.
+- A task waiting on its read is covered by other tasks, and fewer fit in a
+  bigger window. At 24 the blur ran about 0.63 ms a word; at 28, 1.12. The
+  ALU-bound sweep showed no difference between 28, 32 and 36.
+- So a program with dependent reads now counts its words nine fifths past a
+  window of 24, and the second selection runs for it past 24 (`s2_cost`,
+  `s2_fast_window_of`). The blur goes back to a window of 24 at 234 words,
+  estimated near 147 ms. No other glmark2 or Weston program changes; all 80
+  agree in usse_sim.py with `nolean`.
+- This rests on one shader. The tablet check is a sweep of dependent reads
+  (one to eight) over windows of 20 to 36.
+
+### Program size
+
+Past about 128 words a word costs 1.6 to 3 times as much again, at any window
+(old r04/r05, new r10/r11). The shape fits an instruction cache or fetch window
+of 128 64-bit words (1 KB) that a longer straight-line program misses each task;
+that is probable, not measured. What the compiler does with it:
+
+- The estimate triples past 128 words, so a selection that holds fewer
+  registers at the price of words is not taken there unless the window gain is
+  bigger (`s2_cost`).
+- Every selection already aims at the fewest words; there is no alternative
+  that is shorter at the price of registers to try near 128.
+- Splitting a long program would not help a cache that every task runs
+  through in full: the words fetched are the same. A phase split (a second
+  program the PDS starts) would, if each half stays resident across tasks;
+  whether the PDS can chain two pixel programs, and how the scheduler orders
+  tasks across them, is not known. The tablet check: one program of 120, 136,
+  160 and 250 words, the same ALU work split in two by a branch to a second
+  block, to tell a fetch window (time follows distance) from a cache
+  (time follows size).
+- `usse_sim.py --cost CODE DISASM WINDOW` gives the same estimate.
+
+### Against the reference compiler
+
 Temporaries against the reference compiler (its counts from
 `regsweep/stock-compile.md`):
 
@@ -406,7 +463,7 @@ fmad4 changes none of them (the same words with `nofmad4`).
 | glmark2 bump-height | 109/14 | 103/14 | 65/14 | 59/14 |
 | glmark2 bump-normals | 64/14 | 64/14 | 28/8 | 27/8 |
 | glmark2 bump-poly | 35/14 | 35/14 | 53/10 | 51/10 |
-| glmark2 desktop-blur | 232/18 | 201/18 | 10/4 | 10/4 |
+| glmark2 desktop-blur | 232/18 | 201/18 (234/14 with the dependent-read window) | 10/4 | 10/4 |
 | glmark2 desktop-plain | 2/0 | 2/0 | 10/4 | 10/4 |
 | glmark2 shading-blinn | 35/14 | 35/14 | 53/10 | 51/10 |
 | glmark2 shading-cel | 117/30 | 119/28 | 79/14 | 76/14 |

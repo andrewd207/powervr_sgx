@@ -286,6 +286,98 @@ static bool dir_list0_live;
 static bool dir_list0_hold;
 
 /*
+ * The idle directory's return to list 0 when the last job finishes, against
+ * what the GPU may still do after the job's done signal (docs/porting/
+ * ta-3d-overlap.md, "Page faults with list 0 idle"): two job page faults in a
+ * full glmark2 run, requestor b8 (the region walk), with list 0 already idle.
+ * sgx544_idle_dir (default 0: as before, the idle directory at once, before the
+ * SLC write-back):
+ *  b0 restore it after the SLC write-back (0x4d2c), not before;
+ *  b1 first wait, up to sgx544_idle_dir_wait_us, for the pixel pipe's clocks
+ *     (CLKGATESTATUS ISP, ISP2, TSP, PBE) off in every bank and no BIF read
+ *     outstanding, logging what was still busy if the wait runs out;
+ *  b2 first write the 3D's walk enable (0x051c) to 0 in every bank;
+ *  b3 leave the finished job's directory in list 0 (the next job writes its own),
+ *     the idle one going back only when the GPU is idle for good (suspend,
+ *     reset) -- the finished job's VM must then outlive it (U).
+ */
+#define PVRSGX_IDLE_DIR_AFTER_SLC_FLAG		BIT(0)
+#define PVRSGX_IDLE_DIR_WAIT_FLAG		BIT(1)
+#define PVRSGX_IDLE_DIR_WALK_OFF_FLAG		BIT(2)
+#define PVRSGX_IDLE_DIR_LAZY_FLAG		BIT(3)
+static unsigned int sgx544_idle_dir;
+module_param(sgx544_idle_dir, uint, 0644);
+MODULE_PARM_DESC(sgx544_idle_dir, "SGX544: the idle directory's return to list 0 after the last job: b0 after the SLC write-back, b1 wait for the pixel pipe and BIF reads first, b2 walk enable 0x051c = 0 first, b3 not at all until suspend or reset (default 0: at once)");
+#define PVRSGX_IDLE_DIR_WAIT_US_DEFAULT		200
+static unsigned int sgx544_idle_dir_wait_us = PVRSGX_IDLE_DIR_WAIT_US_DEFAULT;
+module_param(sgx544_idle_dir_wait_us, uint, 0644);
+MODULE_PARM_DESC(sgx544_idle_dir_wait_us, "SGX544: sgx544_idle_dir b1's longest wait, in us (default 200)");
+/* CLKGATESTATUS's pixel pipe (sgx544-a31.md): ISP b0, ISP2 b1, TSP b2, PBE b8. */
+#define SGX544_CLKGATESTATUS_PIXEL_PIPE_MASK	(BIT(0) | BIT(1) | BIT(2) | BIT(8))
+#define SGX544_IDLE_DIR_POLL_US			2
+#define SGX544_CR_WALK_CTL			0x051c	/* the 3D's walk enable */
+#define SGX544_CR_WALK_CTL_OFF_VAL		0
+/* For a page fault's report: when list 0 last went idle, after which job's VM. */
+static u64 idle_dir_ns;
+static u32 idle_dir_after_pd;
+
+/* Bank 0's and each core's pixel-pipe clocks, and the BIF's outstanding reads. */
+#define SGX544_IDLE_DIR_BANKS		(1 + PVRSGX_SGX544_MAX_CORES)
+static bool sgx544_idle_dir_busy(struct pvrsgx_device *sdev, u32 clk[SGX544_IDLE_DIR_BANKS],
+				 u32 *reads)
+{
+	const struct pvrsgx_core_regs *cr = sdev->cr;
+	bool busy;
+
+	clk[0] = sgx_rd(sdev, cr->clkgatestatus) & SGX544_CLKGATESTATUS_PIXEL_PIPE_MASK;
+	busy = clk[0];
+	for (u32 c = 0; c < sdev->num_cores && c + 1 < SGX544_IDLE_DIR_BANKS; c++) {
+		clk[c + 1] = sgx_rd_core(sdev, c, cr->clkgatestatus) & SGX544_CLKGATESTATUS_PIXEL_PIPE_MASK;
+		busy |= clk[c + 1];
+	}
+	*reads = cr->bif_mem_req_stat ?
+		 sgx_rd(sdev, cr->bif_mem_req_stat) & SGX_CR_BIF_MEM_REQ_STAT_READS_MASK : 0;
+	return busy || *reads;
+}
+
+/* What sgx544_idle_dir asks for before the idle directory goes back. */
+static void sgx544_idle_dir_prepare(struct pvrsgx_device *sdev)
+{
+	unsigned int mode = READ_ONCE(sgx544_idle_dir);
+	u32 clk[SGX544_IDLE_DIR_BANKS] = {}, reads = 0, waited = 0;
+	u32 max = READ_ONCE(sgx544_idle_dir_wait_us);
+	bool busy;
+
+	if (sdev->family->core != PVRSGX_CORE_SGX544)
+		return;
+	if (mode & PVRSGX_IDLE_DIR_WALK_OFF_FLAG)
+		for (u32 c = 0; c < sdev->num_cores; c++)
+			sgx_wr_core(sdev, c, SGX544_CR_WALK_CTL, SGX544_CR_WALK_CTL_OFF_VAL);
+	if (!(mode & PVRSGX_IDLE_DIR_WAIT_FLAG))
+		return;
+	while ((busy = sgx544_idle_dir_busy(sdev, clk, &reads)) && waited < max) {
+		udelay(SGX544_IDLE_DIR_POLL_US);
+		waited += SGX544_IDLE_DIR_POLL_US;
+	}
+	if (busy)
+		dev_info_ratelimited(sdev->base.dev,
+				     "idle directory: still busy after %u us (pixel clocks bank 0 0x%03x, cores 0x%03x 0x%03x; BIF reads %u)\n",
+				     waited, clk[0], clk[1], clk[2], reads);
+	else if (waited)
+		dev_dbg_ratelimited(sdev->base.dev, "idle directory: the pixel pipe went idle after %u us\n",
+				    waited);
+}
+
+static void job_idle_dir(struct pvrsgx_device *sdev)
+{
+	idle_dir_after_pd = sgx_rd(sdev, sgx_cr_bif_dir_list_base(0));
+	sgx544_idle_dir_prepare(sdev);
+	pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
+	idle_dir_ns = ktime_get_ns();
+	WRITE_ONCE(dir_list0_live, false);
+}
+
+/*
  * Bring-up, SGX544 (default 0, off): while a transfer runs, directory list n
  * (bits 0-3, 1 up to the EDM's list less one) = the transfer's VM in every bank
  * and BIF_BANK0's 3D index = n in the cores' banks, bit 4 in bank 0's too, the
@@ -600,7 +692,7 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 {
 	struct pvrsgx_job *job, *tmp;
 	unsigned long flags;
-	bool more, reap = false, locked, held, fault = false, fault_pending = false;
+	bool more, reap = false, locked, held, fault = false, fault_pending = false, idle;
 	LIST_HEAD(finished);
 	bool cookie;
 	u64 consumed;
@@ -653,10 +745,11 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 		fault = true;
 	}
 	/* (a 3D stage waiting below goes on in this VM: the lists stay as they are) */
-	if (!more && !sdev->ovl.pending && READ_ONCE(dir_list0_live) && !READ_ONCE(dir_list0_hold) &&
-	    READ_ONCE(sdev->powered)) {
-		pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
-		WRITE_ONCE(dir_list0_live, false);
+	idle = !more && !sdev->ovl.pending && READ_ONCE(dir_list0_live) && !READ_ONCE(dir_list0_hold) &&
+	       READ_ONCE(sdev->powered) && !(READ_ONCE(sgx544_idle_dir) & PVRSGX_IDLE_DIR_LAZY_FLAG);
+	if (idle && !(READ_ONCE(sgx544_idle_dir) & PVRSGX_IDLE_DIR_AFTER_SLC_FLAG)) {
+		job_idle_dir(sdev);
+		idle = false;
 	}
 	if (!more && !sdev->ovl.pending && READ_ONCE(probe_list_3d_live) && READ_ONCE(sdev->powered)) {
 		pvrsgx_probe_list3d(sdev, READ_ONCE(probe_list_3d_live), 0, true);
@@ -668,6 +761,9 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 	/* Before the fences signal: what the jobs stored reaches memory first. */
 	if (locked && !list_empty(&finished) && READ_ONCE(slc_flush_done) && READ_ONCE(sdev->powered))
 		pvrsgx_slc_flush(sdev);
+	/* sgx544_idle_dir b0: list 0 idle only once the write-back is under way */
+	if (idle)
+		job_idle_dir(sdev);
 	/*
 	 * The 3D whose end a waiting 3D stage needed has ended (sgx544_overlap >= 2):
 	 * that stage now, before the finished jobs signal, so the scheduler, which
@@ -1247,6 +1343,10 @@ static enum drm_gpu_sched_stat pvrsgx_timedout_job(struct drm_sched_job *sched_j
 			sgx_rd(sdev, SGX_CR_BIF_FAULT) & sdev->cr->bif_fault_addr,
 			sgx_rd(sdev, SGX_CR_BIF_INT_STAT));
 		pvrsgx_bif_fault_log(sdev, pvrsgx_mmu_pd_addr(bad->ctx->vm->mmu));
+		if (idle_dir_ns)
+			drm_err(&sdev->base, "BIF: list 0 last went idle %llu us ago, after a job in directory 0x%08x\n",
+				div_u64(ktime_get_ns() - idle_dir_ns, NSEC_PER_USEC), idle_dir_after_pd);
+		pvrsgx_ta_fault_owner(sdev);
 	} else	/* the done word: did the firmware ever finish it? */
 		drm_err(&sdev->base,
 			"job timed out (ccb %llu, consumed %llu, done word 0x%x for 0x%x, events 0x%08x/0x%08x); resetting\n",

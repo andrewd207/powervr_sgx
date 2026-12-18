@@ -44,6 +44,8 @@ enum sgxws_mem {
    SGXWS_MEM_TEXTURE,       /* the texture heap (twiddled or strided texels) */
    SGXWS_MEM_VERTEX,        /* vertices and indices the VDM reads */
    SGXWS_MEM_ZLS,           /* depth and stencil a render stores and loads */
+   SGXWS_MEM_SCANOUT,       /* a render target a display may scan out: contiguous memory
+                               when the kernel has it */
 };
 
 /* GL enums the state takes */

@@ -154,6 +154,8 @@ struct psgx_bo {
    bool code;     /* a code object: map is a copy */
    bool shared;   /* imported or exported: synced through its dma-buf */
    bool seen;     /* its handle went outside the winsys: never cached */
+   bool contig;   /* asked for contiguous memory (a scanout buffer): never cached, the
+                     memory goes back to the kernel's contiguous area */
    int dmabuf_fd; /* shared: the dma-buf, for its fences; else -1 */
    unsigned refs; /* imports of the same dma-buf */
    void *map;
@@ -506,7 +508,7 @@ cache_take(struct psgx_dev *dd, enum sgx_heap heap, uint64_t bytes,
 static bool
 cache_put(struct psgx_dev *dd, struct psgx_bo *impl)
 {
-   if (impl->seen || impl->shared || impl->dmabuf_fd >= 0 || impl->code ||
+   if (impl->seen || impl->shared || impl->dmabuf_fd >= 0 || impl->code || impl->contig ||
        impl->base.size > PSGX_CACHE_BYTES / 4)
       return false;
    if (dd->n_cache == dd->max_cache) {
@@ -572,15 +574,23 @@ pds_alias_reserve(struct psgx_dev *dd)
    return true;
 }
 
+/* A buffer object; contig: its memory one contiguous range when the kernel can (a scanout
+ * buffer), else an ordinary one (a kernel before DRM_POWERVR_SGX_BO_CONTIGUOUS refuses the flag) */
 static int
-create_bo(struct psgx_dev *dd, uint64_t size, bool code, uint32_t *handle)
+create_bo(struct psgx_dev *dd, uint64_t size, bool code, bool contig, uint32_t *handle)
 {
    struct drm_powervr_sgx_ioctl_create_bo_args a = {
       .size = size,
-      .flags =
-         code ? DRM_POWERVR_SGX_BO_CODE : DRM_POWERVR_SGX_BO_ALLOW_CPU_ACCESS,
+      .flags = code     ? DRM_POWERVR_SGX_BO_CODE
+               : contig ? DRM_POWERVR_SGX_BO_ALLOW_CPU_ACCESS | DRM_POWERVR_SGX_BO_CONTIGUOUS
+                        : DRM_POWERVR_SGX_BO_ALLOW_CPU_ACCESS,
    };
    int e = xioctl(dd->fd, DRM_IOCTL_POWERVR_SGX_CREATE_BO, &a);
+
+   if (e == -EINVAL && contig) {
+      a.flags = DRM_POWERVR_SGX_BO_ALLOW_CPU_ACCESS;
+      e = xioctl(dd->fd, DRM_IOCTL_POWERVR_SGX_CREATE_BO, &a);
+   }
 
    *handle = a.handle;
    if (!e)
@@ -596,9 +606,10 @@ psgx_bo_alloc(struct sgxws_dev *d, struct sgxws_bo *bo, enum sgx_heap heap,
    struct psgx_bo *impl;
    uint64_t bytes = ((uint64_t)size + 0xfff) & ~0xfffull, va;
    bool code = heap == SGX_HEAP_PIXSHADER || heap == SGX_HEAP_VTXSHADER;
+   /* a scanout buffer: never one from the cache, whose memory isn't contiguous */
+   bool contig = !code && (attribs & SGXWS_ATTRIBS_CONTIGUOUS_FLAG);
    int e;
 
-   (void)attribs;
    /* textures go to the general heap when there is no texture heap (TEX.md:
     * convention only) */
    if (heap == SGX_HEAP_TEXTURE && !dd->has_heap[heap])
@@ -606,7 +617,7 @@ psgx_bo_alloc(struct sgxws_dev *d, struct sgxws_bo *bo, enum sgx_heap heap,
    if (heap >= 16 || !dd->has_heap[heap])
       return -EINVAL;
    d->bo_allocs++;
-   if (!code) {
+   if (!code && !contig) {
       bytes = bucket_size(bytes);
       simple_mtx_lock(&dd->lock);
       impl = cache_take(dd, heap, bytes, align > 0x1000 ? align : 0x1000);
@@ -636,16 +647,17 @@ psgx_bo_alloc(struct sgxws_dev *d, struct sgxws_bo *bo, enum sgx_heap heap,
    impl->dev = dd;
    impl->heap = heap;
    impl->code = code;
+   impl->contig = contig;
    impl->dmabuf_fd = -1;
    impl->refs = 1;
-   e = create_bo(dd, bytes, code, &impl->handle);
+   e = create_bo(dd, bytes, code, contig, &impl->handle);
    if (e && dd->n_cache) {
       /* memory pressure: the cache goes */
       simple_mtx_lock(&dd->lock);
       cache_trim(dd, 0);
       reap(dd, true);
       simple_mtx_unlock(&dd->lock);
-      e = create_bo(dd, bytes, code, &impl->handle);
+      e = create_bo(dd, bytes, code, contig, &impl->handle);
    }
    if (e) {
       mesa_loge("sgx: CREATE_BO %#llx failed: %d", (unsigned long long)bytes,
@@ -952,7 +964,7 @@ psgx_code_reset(struct sgxws_dev *d, struct sgxws_bo *bo)
    uint32_t handle;
    int e;
 
-   if ((e = create_bo(dd, impl->base.size, true, &handle)))
+   if ((e = create_bo(dd, impl->base.size, true, false, &handle)))
       return e;
    vm_unmap(dd, impl->va, impl->base.size);
    gem_close(dd, impl->handle, impl->base.size);

@@ -76,7 +76,7 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
    {"nopartial", SGX_DEBUG_NO_PARTIAL,
     "SGX544: no EGL_KHR_partial_update (pipe_screen::set_damage_region): every render of a window buffer walks all its tiles, not only the damage a compositor names"},
    {"noplanes", SGX_DEBUG_NO_PLANES,
-    "a scanout buffer exported by fd stays ours, not the display's own buffer, even when the display has overlay planes: a compositor can't put the window on one and composites it"},
+    "scanout buffers stay ordinary: one exported by fd is not the display's own buffer, and a client's is not contiguous memory, so a compositor can't put the window on a plane and composites it"},
    {"nomrt", SGX_DEBUG_NO_MRT,
     "one colour buffer, as before MRT (a draw a pass a buffer, H1: a second PBE emit hangs the GPU)"},
    {"noubo", SGX_DEBUG_NO_UBO,

@@ -202,9 +202,16 @@ sgx_resource_create(struct pipe_screen *pscreen,
       int e;
 
       res->pitch = sgx_scanout_pitch_px(templ->width0);
+      /* A scanout buffer of a screen without the display device (a Wayland client on
+       * the render node, whose compositor may put it on a plane): contiguous memory,
+       * which a display without an IOMMU imports */
+      bool contig = !screen->ro && (templ->bind & PIPE_BIND_SCANOUT) && shareable(templ) &&
+                    !(sgx_drv_debug & SGX_DEBUG_NO_PLANES);
+
       res->stride = res->pitch * util_format_get_blocksize(templ->format);
       simple_mtx_lock(&screen->lock);
-      e = sgxws_bo_alloc(screen->dev, &res->bo, SGXWS_MEM_RENDER_TARGET,
+      e = sgxws_bo_alloc(screen->dev, &res->bo,
+                         contig ? SGXWS_MEM_SCANOUT : SGXWS_MEM_RENDER_TARGET,
                          align(res->stride * templ->height0, 4096), 0x1000);
       simple_mtx_unlock(&screen->lock);
       if (e)

@@ -15,7 +15,9 @@ test/testmask with fsub/fadd and the bitwise ALU ops, and/or/xor/shl/shr/asr
 (immediates with rot, inv), ima32 (hi, src2 negate), predicates, br to an
 offset, and USSE2's float classes (fmul, fadd, fsub, fmax, fmin, ffrc, fma,
 frcp, flog2, fexp2, frsq; testmask's dword true value 1.0 at h12_15=8,
-hardware), and class 0x08's conversion move from a U8 byte or an F16 half.
+hardware), class 0x01's lane selects (srcb a four-register run: l15-16, l18, l19),
+scalar addend (h14 clear, h12 the lane), abs (h4, h6) and write mask (h7-8), all
+hardware (o0 probes, 2026-12-17), and class 0x08's conversion move from a U8 byte or an F16 half.
 USSE2's dot products (fdp3, fdp4) with the class 0x08 move into an internal
 register that feeds their second source (usse2-isa.md "The dot products on
 hardware"), and a bitwise repeat (rpt=n) stepping the destination and every
@@ -64,6 +66,11 @@ BITWISE_OPS = ("and", "or", "xor", "shl", "shr", "asr")
 DOT_LANES = 4  # the dot's products, and an internal register's lanes
 DOT3_LANES = 3
 LANE_NAMES = "xyzw"
+# class 0x01 (usse2-isa.md "The vector form of class 0x01"): the write mask h7-8 with both lanes
+# on, the largest two-bit lane select, and l19 as the high bit of lane 1's select
+FALU_WMASK_BOTH = 3
+FALU_SEL_MAX = 3
+FALU_L19_LANE1_HIGH_FLAG = 1
 
 
 class SimError(Exception):
@@ -455,15 +462,66 @@ class Sim:
             r = math.inf if x == 0 else 1.0 / math.sqrt(x) if x > 0 else float("nan")
         self.r[(dbank, dn)] = b(r)
 
+    def falu_operand(self, o):
+        """a class 0x01 operand: (bank, first register, negate, abs)"""
+        o = o.strip()
+        neg = absf = False
+        while o.startswith("-") or o.startswith("|"):
+            if o.startswith("-"):
+                neg, o = not neg, o[1:]
+            else:
+                absf, o = True, o[1:]
+        m = re.match(r"([a-z]+)(\d+)(\.x)?$", o.rstrip("|"))
+        if not m:
+            raise NotImplementedError("class 0x01 operand " + o)
+        return m.group(1), int(m.group(2)), m.group(3) is not None, neg, absf
+
+    def falu_read(self, bank, n, neg, absf):
+        v = self.r.get((bank, n))
+        if v is None:
+            raise KeyError(f"read of {bank}{n} before a write")
+        x = f(v)
+        if absf:
+            x = abs(x)
+        return -x if neg else x
+
     def falu2(self, base, a, fl, st):
+        """class 0x01 over a pair (usse2-isa.md "The vector form of class 0x01"): srcb
+        (a[2]) is a four-register run from its pair, each lane picking one of the four
+        (lane 0's select l15-16, lane 1's l18 (no .x) and l19); the addend slot (a[1])
+        reads per lane, or with h14 clear the one register h12 picks; h4 and h6 are
+        the addend's and srcb's abs, h7-8 the write mask"""
+        if base == "frcp":
+            for l in range(2):
+                x = self.pair_lane(a[1], l)
+                self.pair_dst(a[0], l, b(math.inf if x == 0 else 1.0 / x), mask=True)
+            return
         dst, sa = a[0], a[1]
         sb = a[2] if len(a) > 2 else None
+        abank, an, ax, aneg, aabs = self.falu_operand(sa)
+        aabs |= fl.get("h4", "0") == "1"
+        scalar_a = fl.get("h14", "1") == "0"
+        a_lane = int(fl.get("h12", "0"))
+        mask = int(fl.get("h7_8", str(FALU_WMASK_BOTH)))
+        if sb is not None:
+            bbank, bn, bx, bneg, babs = self.falu_operand(sb)
+            babs |= fl.get("h6", "0") == "1"
+            l15 = int(fl.get("l15_17", "0"))
+            l19 = int(fl.get("l19_21", "0"))
+            if l15 > FALU_SEL_MAX or l19 & ~FALU_L19_LANE1_HIGH_FLAG:
+                raise NotImplementedError("class 0x01 select bits beyond the pair's two lanes")
+            sel = (l15, (0 if bx else 1) | ((l19 & FALU_L19_LANE1_HIGH_FLAG) << 1))
+        out, reads = [], []
         for l in range(2):
-            x = self.pair_lane(sa, l)
-            if base == "frcp":
-                self.pair_dst(dst, l, b(math.inf if x == 0 else 1.0 / x), mask=True)
+            if not (mask >> l) & 1:
                 continue
-            y = self.pair_lane(sb, l)
+            ra = an + (a_lane if scalar_a else (0 if ax else l))
+            reads.append((l, (abank, ra)))
+            x = self.falu_read(abank, ra, aneg, aabs)
+            y = 0.0
+            if sb is not None:
+                reads.append((l, (bbank, bn + sel[l])))
+                y = self.falu_read(bbank, bn + sel[l], bneg, babs)
             if base == "fmul":
                 r = x * y
             elif base == "fadd":
@@ -476,7 +534,14 @@ class Sim:
                 r = min(x, y)
             elif base == "ffrc":
                 r = x - math.floor(x) if math.isfinite(x) else x
-            self.pair_dst(dst, l, b(r), mask=True)
+            out.append((l, b(r)))
+        # a lane reading the register the other lane writes: not measured, so not allowed
+        dm = re.match(r"([a-z]+)(\d+)", dst.strip())
+        written = {(dm.group(1), int(dm.group(2)) + l) for l, _ in out}
+        if any(rd in written and rd != (dm.group(1), int(dm.group(2)) + l) for l, rd in reads):
+            raise SimError("class 0x01 lane reads a register the other lane writes")
+        for l, v in out:
+            self.pair_dst(dst, l, v, mask=True)
 
     def fma_op(self, a, fl, st):
         dst, sa, sb, sc = a[0], a[1], a[2], a[3]
@@ -674,8 +739,19 @@ SELF_TESTS = [
                                 "limm r2, #0x40400000", "limm r3, #0x40800000",
                                 "movi i0, r0.xyzw, r2", "fdp4 r4.x, -r0.0y0w, i0.xyzw",
                                 "or o0, r4, #0"], 0xc1a00000),
-]
-
+    # class 0x01 over r0-r3 = 1, 2, 3, 4 and r4, r5 = 10, 20 (the hardware probes' values)
+] + [(name, ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
+             "limm r3, #0x40800000", "limm r4, #0x41200000", "limm r5, #0x41a00000",
+             "limm r6, #0x42c60000", "limm r7, #0x42c60000"] + op.split("; ") +
+            ["or o0, " + rd + ", #0"], want)
+     for name, op, rd, want in [
+    ("falu select w, then z", "fadd r6, r4, r0.x [l15_17=3 l19_21=1]", "r7", 0x41b80000),
+    ("falu select w, from the next pair", "fadd r6, r4, r2.x [l15_17=3]", "r6", 0x41f00000),
+    ("falu scalar addend", "fadd r6, r4, r0 [h12=1 h14=0]", "r6", 0x41a80000),
+    ("falu abs addend", "fsub r6, r0, r4; fadd r6, r6, r0 [h4=1]", "r6", 0x41200000),
+    ("falu abs srcb", "fsub r0, r0, r4; fadd r6, r4, r0.x [h6=1]", "r7", 0x41e80000),
+    ("falu mask keeps lane 1", "fadd r6, r4, r0 [h7_8=1]", "r7", 0x42c60000),
+]]
 
 def self_test():
     bad = 0

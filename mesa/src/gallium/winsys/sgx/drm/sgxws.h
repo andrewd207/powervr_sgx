@@ -282,6 +282,12 @@ struct sgxws_prog {
    /* SGX544: the sampler unit each 4-word sa544 group came from */
    uint8_t sa544_unit[SGXWS_544_SA_READS_MAX];
    uint32_t n_sa544, sa544_base;
+   /* SGX544 fragment: the program's own values its draw's secondary writes besides sa544
+    * (literals the pair classes read from bank 3 and hoisted uniform expressions,
+    * sgx_shader.sec_sa): value k to sa<xsa544_reg[k]>, n_xsa544 of them */
+   uint32_t xsa544[SGXWS_544_SA_MAX];
+   uint8_t xsa544_reg[SGXWS_544_SA_MAX];
+   uint32_t n_xsa544;
    /* SGX544 fragment: a program that spills (docs/porting/sgx2-spilling.md): the sa register
     * its scratch base goes in, and the scratch dwords one instance needs (0: no spilling). The
     * draw's secondary writes the context's scratch buffer's address there */

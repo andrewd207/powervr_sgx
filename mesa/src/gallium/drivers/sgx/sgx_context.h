@@ -303,6 +303,12 @@ struct sgx_pipe_shader {
    bool uses_front_face;      /* fragment: reads SGX_SA_FRONT */
    bool discards544;          /* fragment, SGX544: it discards: two phases, the kill in them */
    unsigned phase1_544;       /* and phase 1's index, its first word's phas.i target */
+   /* fragment, SGX544: its hoisted uniform expressions (sgx_shader.hoist), worked out each draw
+    * into the secondary's values, value k of prog.xsa544 from node xsa544_node[k] (-1: a
+    * literal, as it is) by sgx_usse2_hoist_values */
+   struct sgx_hoist_node *hoist544;
+   unsigned n_hoist544;
+   int16_t xsa544_node[SGX_SEC_SA_MAX];
    bool native_integers;      /* compiled with them: its driver constants in
                                  the SGX_K_SIZE block, raw integers */
    bool reads_pointcoord;     /* fragment: its varyings start at set 1,

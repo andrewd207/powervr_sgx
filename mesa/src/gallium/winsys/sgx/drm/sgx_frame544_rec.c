@@ -800,6 +800,10 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
          } else {
             h = sgx_fprint_u32(h, sa_norm[k]);
          }
+      } else if (k < n_dep_sa + fs->n_xsa544) {
+         /* the program's own values (its literals, hoisted uniform expressions) */
+         sa_norm[k] = r->sa[k];
+         h = sgx_fprint_u32(h, sa_norm[k]);
       } else {
          /* a discard's two constant test words (kill544), or the spill scratch base: the
           * spill's form and slot size are in the
@@ -1664,6 +1668,16 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
    for (unsigned k = 0; k < r->n_sa; k++) {
       r->sa[k] = fs->sa544[k];
       r->sa_reg[k] = fs->sa544_base + k;
+   }
+   /* the program's own values: its literals and hoisted uniform expressions */
+   if (r->n_sa + fs->n_xsa544 > SGX544_SECONDARY_SA_MAX) {
+      mesa_loge("sgx: SGX544: a pixel program with %u sa values of its own beside %u: not drawn",
+                fs->n_xsa544, r->n_sa);
+      return 0;
+   }
+   for (unsigned k = 0; k < fs->n_xsa544; k++) {
+      r->sa[r->n_sa] = fs->xsa544[k];
+      r->sa_reg[r->n_sa++] = fs->xsa544_reg[k];
    }
    if (fs->kill544) {
       /* a discarding program: its kill's two test words, the stock driver's values */

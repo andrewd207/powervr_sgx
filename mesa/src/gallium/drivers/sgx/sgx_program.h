@@ -62,6 +62,9 @@ struct sgx_pipe_shader *sgx_fs_for_ht(struct sgx_context *ctx, struct sgx_pipe_s
  * stand in for the SA load the draws do not have yet).  false if it cannot be
  * made */
 bool sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so);
+/* an SGX544 pixel program's hoisted values (sgx_pipe_shader.hoist544) for the draw's uniform values,
+ * into its secondary's values (prog.xsa544) */
+void sgx_usse2_hoist_values(struct sgx_context *ctx, struct sgx_pipe_shader *so);
 
 /* The SGX544 pixel program's blend epilogue for the bound blend state:
  * false when blending is off or ONE/ZERO with ADD (opaque pass, no

@@ -73,6 +73,13 @@ struct sgx_layout {
 /* the texture units a dependent read can name */
 #define SGX_DEP_TEX_UNITS 16u
 #define SGX_DEP_SA_MAX    16u /* state words in sa: four a read, up to four reads */
+/* the values an SGX544 pixel secondary writes to sa, all kinds together (its DOUTA rows,
+ * SGX544_SECONDARY_SA_MAX): dependent-read words, the program's own (sgx_shader.sec_sa), a
+ * discard's two kill words and a spill base */
+#define SGX_SEC_SA_MAX    16u
+/* a hoisted uniform expression (sgx_shader.hoist): its nodes, and each node's sources */
+#define SGX_HOIST_NODES_MAX 64u
+#define SGX_HOIST_SRCS_MAX  3u
 #define SGX_SPILL_KEY_PARTS_MAX 4u /* special registers a spill slot key is built from */
 
 /* A GL blend factor for the SGX544 pixel epilogue (sgx2_compile.c). */
@@ -297,6 +304,16 @@ struct sgx_compile_options {
     * four F32 varyings, then a plain sample of four registers). Off: such a read is dependent
     * beside a computed one, as before */
    bool pds_sample_merge;
+   /* USSE2 fragment program, the SGX544's: the draw's secondary writes sa values of the
+    * program's own (sgx_shader.sec_sa) besides the dependent-read words, so the pair classes
+    * read their literals from bank 3 there instead of a limm each (the pairsa forms; a uniform's
+    * own immediate stays a limm, which specpatch can patch). SGX_COMPILER_DEBUG=nosecsa: off */
+   bool sec_sa;
+   /* with sec_sa and uniform_immediates: an expression of uniforms and constants alone (or a
+    * uniform an expression of the pixel's reads) is taken out of the program, its value one of
+    * the secondary's sa values, which the driver works out once a draw from the uniform values
+    * (sgx_shader.hoist, sgx_hoist_eval). SGX_COMPILER_DEBUG=nohoist: off */
+   bool hoist_uniforms;
    /* debug A/B knobs for a spilling fragment program (0: off). spill_min_pa: its pa padded
     * to at least this many with a dummy iteration of its last set (a second DOUTI);
     * spill_max_temps: it spills until its temporaries, the spill pair included, are at
@@ -556,6 +573,26 @@ struct sgx_block {
 
 #define SGX_MAX_SAMPLES 256
 
+/* a source of a hoisted expression's node (struct sgx_hoist_node) */
+enum sgx_hoist_src_kind {
+   SGX_HOIST_SRC_CONST,   /* bits */
+   SGX_HOIST_SRC_UNIFORM, /* the uniform component index (0 past the constant buffer) */
+   SGX_HOIST_SRC_NODE,    /* the value of node index, an earlier one */
+};
+
+struct sgx_hoist_src {
+   uint8_t kind;
+   uint16_t index;
+   uint32_t bits;
+};
+
+/* one scalar operation of a hoisted expression: a NIR ALU op (nir_op) on 32-bit scalars */
+struct sgx_hoist_node {
+   uint16_t op;
+   uint8_t n_src;
+   struct sgx_hoist_src src[SGX_HOIST_SRCS_MAX];
+};
+
 struct sgx_shader {
    unsigned stage; /* MESA_SHADER_VERTEX / _FRAGMENT */
    /* what the program reads and writes */
@@ -599,6 +636,16 @@ struct sgx_shader {
    uint32_t dep_sa[SGX_DEP_SA_MAX];
    /* the sampler unit of each dependent read, in dep_sa's 4-word group order */
    uint8_t dep_read_unit[SGX_DEP_SA_MAX];
+   /* with sec_sa: the program's own values the draw's secondary writes, value k to
+    * sa<sec_sa_reg[k]>: a literal (sec_sa_node[k] < 0, its bits in sec_sa[k]), or a hoisted value,
+    * node sec_sa_node[k] of hoist[] worked out from the draw's uniform values (sec_sa[k] holds it
+    * for the values the program was made with, zeros in a trial compile) */
+   unsigned n_sec_sa;
+   uint8_t sec_sa_reg[SGX_SEC_SA_MAX];
+   uint32_t sec_sa[SGX_SEC_SA_MAX];
+   int16_t sec_sa_node[SGX_SEC_SA_MAX];
+   unsigned n_hoist;
+   struct sgx_hoist_node hoist[SGX_HOIST_NODES_MAX];
    /* vertex: user clip distances 0..n_clip-1, plane p's in o<clip_o + p>
     * through fdpc into cp<p>, after the sets; the driver enables planes
     * 0..n_clip-1 in the TA's output select (b0-7) and counts n_clip more
@@ -736,6 +783,12 @@ struct nir_def *sgx_pack_word(struct nir_builder *b, struct nir_def *v,
                               unsigned wm, unsigned kind);
 
 void sgx_shader_free(struct sgx_shader *s);
+
+/* The value of each of the n nodes of a hoisted expression (sgx_shader.hoist) for the uniform
+ * values cb[0..n_cb), in vals[0..n): node k may read nodes before it. A uniform past n_cb reads
+ * 0. False if a node is malformed (its value is then 0) */
+bool sgx_hoist_eval(const struct sgx_hoist_node *nodes, unsigned n, const uint32_t *cb,
+                    unsigned n_cb, uint32_t *vals);
 
 #ifdef __cplusplus
 }

@@ -275,6 +275,9 @@ struct s2_ref {
    /* S2_K: 1 + the uniform component whose value it is, when that value is the component's own
     * (sgx_compile_options.uniform_distinct); 0 for a literal and a shared value */
    uint16_t own;
+   /* S2_K: a uniform's immediate (uniform_immediates), which specpatch may patch in the words: never
+    * one of the secondary's literals (sec_sa) */
+   bool uni;
 };
 
 enum s2_ins_kind {
@@ -955,6 +958,21 @@ s2_lit(struct s2_ctx *s, const uint32_t *w, unsigned n)
       if (k == n)
          return s2_ref(S2_SA, s->lit_reg[j]);
    }
+   if (s->c->sec_sa) {
+      /* the draw's secondary writes them, after the hoisted values, as many as it has room for;
+       * from an even register, as a pair's lane x reads the first of a pair */
+      unsigned at = s->n_lits ? s->lit_reg[s->n_lits - 1] + 1 : s->c->sec_lit_base;
+
+      if (at % S2_LANES)
+         at++;
+      if (s->n_lits + n > s->c->sec_lit_max || at + n - 1 > S2_SA_LAST_REG)
+         return s2_ref(S2_NONE, 0);
+      for (unsigned k = 0; k < n; k++) {
+         s->lit_bits[s->n_lits] = w[k];
+         s->lit_reg[s->n_lits++] = at + k;
+      }
+      return s2_ref(S2_SA, at);
+   }
    unsigned reg = S2_SA_FIRST_UNIFORM_REG + s->n_uniforms;
    if (reg % S2_LANES)
       reg++;
@@ -983,7 +1001,8 @@ s2_pair_lit(struct s2_ctx *s, const struct s2_ref r[S2_LANES], unsigned need,
    for (unsigned l = 0; l < S2_LANES; l++) {
       if (!(need & BIT(l)))
          continue;
-      if (r[l].file != S2_K)
+      /* (a uniform's immediate stays in the words, where specpatch patches it) */
+      if (r[l].file != S2_K || (r[l].uni && s->c->sec_sa))
          return s2_ref(S2_NONE, 0);
       w[l] = r[l].n;
       if (first < 0)
@@ -1066,6 +1085,9 @@ s2_lane0_r(struct s2_ctx *s, struct s2_ref r)
 static struct s2_ref
 s2_uniform(struct s2_ctx *s, unsigned k)
 {
+   /* a hoisted value (sgx2_hoist_uniforms): the sa the draw's secondary writes it to */
+   if (k >= SGX_HOIST_K_BASE && k < SGX_HOIST_K_BASE + s->c->n_hoist_sa)
+      return s2_ref(S2_SA, s->c->hoist_reg[k - SGX_HOIST_K_BASE]);
    if (k >= SGX_MAX_CONST_K) {
       sgx_fail(s->c, "USSE2: uniform component %u (the table holds %u)", k,
                SGX_MAX_CONST_K);
@@ -1090,6 +1112,7 @@ s2_uniform(struct s2_ctx *s, unsigned k)
       /* (a value of its own is never taken for another component's or a literal's equal bits) */
       if (o->uniform_distinct && k < o->uniform_dwords && o->uniform_distinct[k])
          r.own = (uint16_t)(k + 1);
+      r.uni = true;
       return r;
    }
    if (!s->sa_of_k[k]) {
@@ -3652,6 +3675,54 @@ s2_colour_vec(struct s2_ctx *s, nir_alu_instr *alu)
    return true;
 }
 
+/*
+ * A vector only texture reads take as their coordinate (a dependent read's, built from
+ * components computed apart): its components where they are (S2_VAL_REFS), each copied once
+ * into the read's pa (s2_emit_dep_tex), not first into a vector of temporaries.
+ */
+static bool
+s2_coord_vec(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   if ((alu->op != nir_op_vec2 && alu->op != nir_op_vec3 && alu->op != nir_op_vec4) ||
+       s->c->stage != MESA_SHADER_FRAGMENT || s->n_colour_vec == S2_COLOUR_VECS_MAX ||
+       sgx_debug(s->c, SGX_DBG_NO_COORD_VEC))
+      return false;
+   nir_legacy_alu_dest ld = nir_legacy_chase_alu_dest(&alu->def);
+
+   if (!ld.dest.is_ssa || ld.fsat)
+      return false;
+   nir_foreach_use_including_if (use, &alu->def) {
+      if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_tex)
+         return false;
+      nir_tex_instr *tex = nir_instr_as_tex(nir_src_use_instr(use));
+      int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+
+      if (ci < 0 || &tex->src[ci].src != use)
+         return false;
+   }
+   unsigned n = alu->def.num_components;
+
+   for (unsigned ch = 0; ch < n; ch++) {
+      nir_legacy_alu_src ls = nir_legacy_chase_alu_src(&alu->src[ch], true);
+
+      /* (a modifier is the copy's to apply: not on a move) */
+      if (!ls.src.is_ssa || ls.fabs || ls.fneg)
+         return false;
+   }
+   unsigned e = s->n_colour_vec++;
+
+   for (unsigned ch = 0; ch < S2_VEC4; ch++) {
+      struct s2_ref x = ch < n ? s2_alu_src(s, alu, ch, 0) : s2_ref(S2_K, 0);
+
+      if (x.file == S2_K)
+         x.n = s2_k_bits(&x), x.neg = x.abs = false;
+      s->colour_vec[e][ch] = x;
+   }
+   s->vals[alu->def.index].kind = S2_VAL_REFS;
+   s->vals[alu->def.index].n = e;
+   return true;
+}
+
 static bool
 s2_texel_alpha_one(struct s2_ctx *s, nir_alu_instr *alu)
 {
@@ -3769,6 +3840,19 @@ static void
 s2_bitop_into(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref d,
               struct s2_ref a, uint32_t k)
 {
+   /* sec_sa: an and, or or xor reads the constant from sa as src1, where the bitwise classes take
+    * bank 3 (usse2-isa.md "Bitwise": `and o0, sa10, pa0`), its value written by the draw's
+    * secondary: no limm */
+   if (s->c->sec_sa && (opc == SGX2_ISA_OPC_AND || opc == SGX2_ISA_OPC_OR ||
+                        opc == SGX2_ISA_OPC_XOR) &&
+       a.file != S2_K && a.file != S2_SA && !sgx_debug(s->c, SGX_DBG_NO_SEC_SA)) {
+      struct s2_ref l = s2_lit(s, &k, 1);
+
+      if (l.file == S2_SA) {
+         s2_bitwise(s, opc, d, l, a, false);
+         return;
+      }
+   }
    s2_bitwise(s, opc, d, a, s2_limm_reg(s, k), false);
 }
 
@@ -4296,6 +4380,8 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
    if (s2_texel_alpha_one(s, alu))
       return;
    if (s2_colour_vec(s, alu))
+      return;
+   if (s2_coord_vec(s, alu))
       return;
    if (s2_fold_k_alu(s, alu))
       return;
@@ -7649,12 +7735,15 @@ s2_spill_prologue(struct s2_ctx *s)
 }
 
 static void s2_spill_loop(struct s2_ctx *s, unsigned budget);
+static unsigned s2_sa_past_used(struct s2_ctx *s);
 
 static void
 s2_spill(struct s2_ctx *s, unsigned budget)
 {
    if (!s->spill_sa) {
-      unsigned reg = S2_SA_FIRST_UNIFORM_REG + s->n_uniforms++;
+      /* (sec_sa: past the program's own values, which may reach sa10) */
+      unsigned reg = s->c->sec_sa ? MAX2(S2_SA_FIRST_UNIFORM_REG + s->n_uniforms++, s2_sa_past_used(s))
+                                  : S2_SA_FIRST_UNIFORM_REG + s->n_uniforms++;
       if (reg > S2_SA_LAST_REG) {
          sgx_fail(s->c, "USSE2: no sa register left for the scratch base");
          return;
@@ -8780,13 +8869,10 @@ s2_kill_sa_mark(BITSET_WORD *used, const struct s2_ref *r)
       BITSET_SET(used, r->n);
 }
 
-/* the first of the kill's two sa registers: sa3 when the program names neither sa3 nor sa4
- * (stock's), else the two after the highest it names; -1 when none are left */
-static int
-s2_kill_sa(struct s2_ctx *s)
+/* every sa register the program names or the draw fills for it */
+static void
+s2_sa_used(struct s2_ctx *s, BITSET_WORD *used)
 {
-   BITSET_DECLARE(used, S2_SA_REGS) = {0};
-
    list_for_each_entry (struct s2_ins, i, &s->ins, link) {
       s2_kill_sa_mark(used, &i->dst);
       for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
@@ -8800,6 +8886,28 @@ s2_kill_sa(struct s2_ctx *s)
    for (unsigned k = 0; k < SGX_MAX_CONST_K; k++)
       if (s->sa_of_k[k] && s->sa_of_k[k] - 1u < S2_SA_REGS)
          BITSET_SET(used, s->sa_of_k[k] - 1u);
+   for (unsigned j = 0; j < s->c->n_hoist_sa && s->c->hoist_reg[j] < S2_SA_REGS; j++)
+      BITSET_SET(used, s->c->hoist_reg[j]);
+}
+
+/* one past the highest sa register the program names or the draw fills for it */
+static unsigned
+s2_sa_past_used(struct s2_ctx *s)
+{
+   BITSET_DECLARE(used, S2_SA_REGS) = {0};
+
+   s2_sa_used(s, used);
+   return BITSET_LAST_BIT(used);
+}
+
+/* the first of the kill's two sa registers: sa3 when the program names neither sa3 nor sa4
+ * (stock's), else the two after the highest it names; -1 when none are left */
+static int
+s2_kill_sa(struct s2_ctx *s)
+{
+   BITSET_DECLARE(used, S2_SA_REGS) = {0};
+
+   s2_sa_used(s, used);
    if (!BITSET_TEST_RANGE(used, S2_KILL_SA_STOCK, S2_KILL_SA_STOCK + S2_KILL_SA_WORDS - 1))
       return S2_KILL_SA_STOCK;
    int last = BITSET_LAST_BIT(used); /* one past the highest */
@@ -9040,7 +9148,24 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
       };
       out->sa_slots = MAX2(out->sa_slots, slot + 1);
    }
-   for (unsigned j = 0; j < s->n_lits; j++) {
+   /* sec_sa: the hoisted values and the literals are the draw's secondary's, not the table's */
+   out->n_sec_sa = 0;
+   out->n_hoist = 0;
+   if (c->sec_sa) {
+      for (unsigned j = 0; j < c->n_hoist_sa; j++) {
+         out->sec_sa_reg[out->n_sec_sa] = c->hoist_reg[j];
+         out->sec_sa[out->n_sec_sa] = c->hoist_val[j];
+         out->sec_sa_node[out->n_sec_sa++] = c->hoist_node[j];
+      }
+      for (unsigned j = 0; j < s->n_lits && out->n_sec_sa < SGX_SEC_SA_MAX; j++) {
+         out->sec_sa_reg[out->n_sec_sa] = s->lit_reg[j];
+         out->sec_sa[out->n_sec_sa] = s->lit_bits[j];
+         out->sec_sa_node[out->n_sec_sa++] = -1;
+      }
+      out->n_hoist = c->n_hoist;
+      memcpy(out->hoist, c->hoist, c->n_hoist * sizeof(c->hoist[0]));
+   }
+   for (unsigned j = 0; j < s->n_lits && !c->sec_sa; j++) {
       unsigned slot = s->lit_reg[j] - c->sa_base;
       out->consts[out->n_consts++] = (struct sgx_const_map){
          .k = S2_CONST_K_VAL_LITERAL,
@@ -9239,7 +9364,8 @@ static int
 s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
 {
    struct s2_ctx s = {.c = c, .lean = lean};
-   s.pair_sa = c->opts->pair_sa || sgx_debug(c, SGX_DBG_PAIR_SA);
+   /* (sec_sa: the draw's secondary fills the sa the pair classes read, sgx2_compile_lowered) */
+   s.pair_sa = c->opts->pair_sa || sgx_debug(c, SGX_DBG_PAIR_SA) || c->sec_sa;
    s.iregs = s2_iregs_on(c) && !(lean & S2_LEAN_NO_IREGS_FLAG);
    s.iregs_cross = sgx_debug(c, SGX_DBG_IREGS_CROSS);
    s.discard_on = !c->opts->no_discard && !sgx_debug(c, SGX_DBG_NO_DISCARD);
@@ -9366,6 +9492,83 @@ s2_better(const struct sgx_ctx *c, const struct sgx_shader *a, const struct sgx_
    return a->n_temps < b->n_temps;
 }
 
+/* the sa register a spilling program's scratch base takes (sec_sa keeps one for it) */
+#define S2_SPILL_SA_WORDS 1u
+
+/* sec_sa: the dependent reads' state quads a program may take, at most: one for each texture unit
+ * its reads name, but a read the PDS samples (pds_sample_merge) */
+static unsigned
+s2_dep_quads_bound(struct sgx_ctx *c, nir_function_impl *impl)
+{
+   if (!c->opts->dep_state_sa)
+      return 0;
+   struct sgx2_pds_merge m = {0};
+   nir_tex_instr *pick = sgx2_pds_merge_pick(c, impl, &m);
+   BITSET_DECLARE(units, SGX_DEP_TEX_UNITS) = {0};
+   unsigned others = 0;
+
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type != nir_instr_type_tex || nir_instr_as_tex(instr) == pick)
+            continue;
+         unsigned u = nir_instr_as_tex(instr)->texture_index;
+
+         if (u < SGX_DEP_TEX_UNITS)
+            BITSET_SET(units, u);
+         else
+            others++;
+      }
+   }
+   return MIN2(__bitset_count(units, BITSET_WORDS(SGX_DEP_TEX_UNITS)) + others,
+               S2_DEP_STATE_QUADS_MAX);
+}
+
+static bool
+s2_any_discard(nir_function_impl *impl)
+{
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+
+         if (op == nir_intrinsic_terminate || op == nir_intrinsic_terminate_if ||
+             op == nir_intrinsic_demote || op == nir_intrinsic_demote_if)
+            return true;
+      }
+   }
+   return false;
+}
+
+/*
+ * sec_sa: the sa values a pixel program has of its own, which the draw's secondary writes besides
+ * the dependent reads' words (room kept for those, a discard's kill words and a spill base): the
+ * hoisted uniform expressions first (sgx2_hoist_uniforms), then the literals the pair classes read
+ * from bank 3 (s2_lit), from the sa after the dependent reads' quads.
+ */
+static void
+s2_plan_sec_sa(struct sgx_ctx *c)
+{
+   const struct sgx_compile_options *o = c->opts;
+
+   if (c->stage != MESA_SHADER_FRAGMENT || !o->sec_sa || !o->uniform_immediates ||
+       sgx_debug(c, SGX_DBG_NO_SEC_SA))
+      return;
+   nir_function_impl *impl = nir_shader_get_entrypoint(c->nir);
+   unsigned dep = S2_DEP_TEX_STATE_REGS * s2_dep_quads_bound(c, impl);
+   unsigned reserve = dep + (s2_any_discard(impl) ? S2_KILL_SA_WORDS : 0) +
+                      (o->spill ? S2_SPILL_SA_WORDS : 0);
+   unsigned budget = reserve < SGX_SEC_SA_MAX ? SGX_SEC_SA_MAX - reserve : 0;
+
+   c->sec_sa = true;
+   c->hoist_sa_base = o->dep_state_sa_base + dep;
+   c->n_hoist_sa = 0;
+   c->sec_lit_base = c->hoist_sa_base;
+   if (o->hoist_uniforms && !sgx_debug(c, SGX_DBG_NO_HOIST) && budget)
+      c->n_hoist_sa = sgx2_hoist_uniforms(c, c->hoist_sa_base, budget, &c->sec_lit_base);
+   c->sec_lit_max = budget - c->n_hoist_sa;
+}
+
 int
 sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
 {
@@ -9375,6 +9578,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
       S2_LEAN_NO_REUSE_FLAG,
       S2_LEAN_NO_REUSE_FLAG | S2_LEAN_NO_SPAN_FLAG,
    };
+   s2_plan_sec_sa(c);
    const struct sgx_shader in = *out;
    size_t log_len0 = c->log ? strlen(c->log) : 0;
 

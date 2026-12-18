@@ -5463,6 +5463,26 @@ spec_shape(const struct sgx_shader *out)
    for (unsigned k = 0; k < MIN2(out->n_dep_sa, SGX_DEP_SA_MAX); k++)
       h = shape_u32(h, k % SGX544_TEX_WORDS == SGX544_TEX_BASE_WORD ? 0 : out->dep_sa[k]);
    h = shape_bytes(h, out->dep_read_unit, sizeof(out->dep_read_unit));
+   /* the program's own sa values: its literals, and its hoisted expressions (their values are
+    * the draw's, not the program's: sgx_usse2_hoist_values) */
+   h = shape_u32(h, out->n_sec_sa);
+   for (unsigned k = 0; k < MIN2(out->n_sec_sa, SGX_SEC_SA_MAX); k++) {
+      h = shape_u32(h, out->sec_sa_reg[k]);
+      h = shape_u32(h, (uint32_t)out->sec_sa_node[k]);
+      h = shape_u32(h, out->sec_sa_node[k] < 0 ? out->sec_sa[k] : 0);
+   }
+   h = shape_u32(h, out->n_hoist);
+   for (unsigned k = 0; k < MIN2(out->n_hoist, SGX_HOIST_NODES_MAX); k++) {
+      const struct sgx_hoist_node *n = &out->hoist[k];
+
+      h = shape_u32(h, n->op);
+      h = shape_u32(h, n->n_src);
+      for (unsigned i = 0; i < MIN2(n->n_src, SGX_HOIST_SRCS_MAX); i++) {
+         h = shape_u32(h, n->src[i].kind);
+         h = shape_u32(h, n->src[i].index);
+         h = shape_u32(h, n->src[i].bits);
+      }
+   }
    h = shape_u32(h, out->spill_sa);
    h = shape_u32(h, out->spill_dwords);
    h = shape_u32(h, out->spill_slot_bytes);
@@ -5583,6 +5603,27 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          /* SGX_FS_PA_EXTRA=N (a probe): the window is sized for N more pa registers */
          if (so->prog.pa544 && getenv("SGX_FS_PA_EXTRA"))
             so->prog.pa544 += (unsigned)atoi(getenv("SGX_FS_PA_EXTRA"));
+      }
+   }
+   if (!vertex) {
+      /* the program's own sa values (its literals, hoisted uniform expressions), for the draw's
+       * secondary; the hoisted ones are worked out again each draw (sgx_usse2_hoist_values) */
+      STATIC_ASSERT(SGX_SEC_SA_MAX == SGXWS_544_SA_MAX);
+      so->prog.n_xsa544 = MIN2(out->n_sec_sa, SGXWS_544_SA_MAX);
+      for (unsigned k = 0; k < so->prog.n_xsa544; k++) {
+         so->prog.xsa544[k] = out->sec_sa[k];
+         so->prog.xsa544_reg[k] = out->sec_sa_reg[k];
+         so->xsa544_node[k] = out->sec_sa_node[k];
+      }
+      free(so->hoist544);
+      so->hoist544 = NULL;
+      so->n_hoist544 = 0;
+      if (out->n_hoist) {
+         so->hoist544 = malloc(out->n_hoist * sizeof(*so->hoist544));
+         if (!so->hoist544)
+            return false;
+         memcpy(so->hoist544, out->hoist, out->n_hoist * sizeof(*so->hoist544));
+         so->n_hoist544 = out->n_hoist;
       }
    }
    if (!vertex) { /* a spilling program's scratch base and size, for the draw's secondary */
@@ -6346,6 +6387,10 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        * DOUTI (sgx_compiler.h pds_sample_merge; sgx544_primary_merged) */
       opts.pds_sample_merge = nir->info.stage == MESA_SHADER_FRAGMENT &&
                               (!getenv(SGX_PDS_MERGE_ENV) || atoi(getenv(SGX_PDS_MERGE_ENV)) != 0);
+      /* the pixel program's literals, and its uniform-only expressions worked out once a draw,
+       * are sa values of the draw's secondary, read from bank 3 by the pair classes (sgx_compiler.h
+       * sec_sa, hoist_uniforms; SGX_COMPILER_DEBUG=nosecsa or nohoist turns them off) */
+      opts.sec_sa = opts.hoist_uniforms = nir->info.stage == MESA_SHADER_FRAGMENT;
       /* a fragment program past its window spills pairs to the context's scratch, its base
        * written by the draw's secondary (docs/porting/sgx2-spilling.md); SGX_SPILL=0: not,
        * the program refused as before. Vertex programs don't spill: their window takes far
@@ -7674,6 +7719,23 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
    return ok;
 }
 
+void
+sgx_usse2_hoist_values(struct sgx_context *ctx, struct sgx_pipe_shader *so)
+{
+   if (!so->n_hoist544)
+      return;
+   const mesa_shader_stage stage = so->nir->info.stage;
+   const uint32_t *cb = (const uint32_t *)sgx_draw_constants(ctx, stage);
+   const struct pipe_constant_buffer *cbuf = &ctx->constants[stage];
+   unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
+   uint32_t vals[SGX_HOIST_NODES_MAX];
+
+   sgx_hoist_eval(so->hoist544, so->n_hoist544, cb, avail, vals);
+   for (unsigned k = 0; k < so->prog.n_xsa544; k++)
+      if (so->xsa544_node[k] >= 0 && (unsigned)so->xsa544_node[k] < so->n_hoist544)
+         so->prog.xsa544[k] = vals[so->xsa544_node[k]];
+}
+
 static void sgx_delete_shader_state(struct pipe_context *pctx, void *hwcso);
 
 static void *
@@ -7895,6 +7957,7 @@ destroy_variant(struct sgx_context *ctx, struct sgx_pipe_shader *v)
    free(v->spec.key);
    sgx_spec_patch_cache_free(&v->spec_patch);
    free(v->code1);
+   free(v->hoist544);
    FREE(v->vary);
    FREE(v);
 }

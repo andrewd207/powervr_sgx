@@ -8533,6 +8533,12 @@ static const struct debug_named_value sgx_debug_options[] = {
     "USSE2: an opaque colour packs its constant alpha like any lane, not by an or of the alpha byte"},
    {"nocolourvec", SGX_DBG_NO_COLOUR_VEC,
     "USSE2: the vec4 the colour is made of is copied into a vector of its own before the pack"},
+   {"nosecsa", SGX_DBG_NO_SEC_SA,
+    "USSE2: no sa values of the pixel program's own in the draw's secondary: its literals are limms and nothing is hoisted"},
+   {"nohoist", SGX_DBG_NO_HOIST,
+    "USSE2: compute uniform-only expressions in the pixel program, not once a draw into the secondary's sa values"},
+   {"nocoordvec", SGX_DBG_NO_COORD_VEC,
+    "USSE2: build a dependent read's computed coordinate in temporaries before its copy into pa"},
    DEBUG_NAMED_VALUE_END,
 };
 

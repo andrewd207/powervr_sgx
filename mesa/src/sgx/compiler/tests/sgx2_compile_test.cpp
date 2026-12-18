@@ -1878,7 +1878,8 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_is_a_dependent_read)
     * the unit's four texture words, then the read and its wait */
    EXPECT_NE(t.find("fma r4, pa0, r0.x, r2.x"), std::string::npos) << t;
    EXPECT_NE(t.find("ffrc"), std::string::npos) << t;
-   EXPECT_NE(t.find("or pa2, r2, #0 [skipinv]"), std::string::npos) << t;
+   /* (each component copied once into the read's pair: s2_coord_vec) */
+   EXPECT_NE(t.find("or pa2, r0, #0 [skipinv]\nor pa3, r4, #0 [skipinv]"), std::string::npos) << t;
    EXPECT_NE(t.find("limm r0, #921088 [skipinv]"), std::string::npos) << t;
    EXPECT_NE(t.find("smp.2d pa2, pa2, r0\nwdf\nor pa0, pa2, #0 [skipinv]\nor o0, pa0, #0 [skipinv end_guess]"), std::string::npos) << t;
    EXPECT_EQ(out.dep_tex_read, 1u);
@@ -4382,6 +4383,84 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_pds_sample)
 }
 
 
+/* the values the jellyfish program takes from the draw's secondary (sec_sa): the caustics
+ * coordinate's two time terms hoisted (time / 20 and time / 40), and the literals the pair
+ * classes read from bank 3 */
+#define JELLY_HOISTED_VALUES 2u
+#define JELLY_TIME_SCALE_X 0.05f
+#define JELLY_TIME_SCALE_Y 0.025f
+/* 42 words and 10 temps with every literal a limm (2026-12-18, a31-pds); 29 and 8 with the
+ * literals and the time terms in sa and the caustics coordinate copied once (s2_coord_vec) */
+#define JELLY_FS_SEC_WORDS_MAX 29u
+#define JELLY_FS_SEC_TEMPS_MAX 8u
+
+TEST_F(sgx2_jelly_test, jellyfish_fragment_hoisted)
+{
+   extra_opts.sec_sa = true;
+   extra_opts.hoist_uniforms = true;
+   ASSERT_TRUE(compile_jellyfish(true)) << out.log;
+   std::string s = text();
+   unsigned hoisted = 0, lits = 0;
+   float want[JELLY_HOISTED_VALUES] = {JELLY_TIME * JELLY_TIME_SCALE_X,
+                                       JELLY_TIME * JELLY_TIME_SCALE_Y};
+
+   ASSERT_LE(out.n_sec_sa + out.n_dep_sa, SGX_SEC_SA_MAX);
+   for (unsigned k = 0; k < out.n_sec_sa; k++) {
+      /* (no value of the draw's own falls in the dependent read's quad) */
+      EXPECT_TRUE(out.sec_sa_reg[k] < out.dep_sa_base ||
+                  out.sec_sa_reg[k] >= out.dep_sa_base + out.n_dep_sa) << k;
+      if (out.sec_sa_node[k] < 0) {
+         lits++;
+         continue;
+      }
+      ASSERT_LT(hoisted, JELLY_HOISTED_VALUES);
+      ASSERT_LT((unsigned)out.sec_sa_node[k], out.n_hoist);
+      float v;
+      memcpy(&v, &out.sec_sa[k], sizeof(v));
+      EXPECT_FLOAT_EQ(v, want[hoisted]) << k;
+      hoisted++;
+   }
+   EXPECT_EQ(hoisted, JELLY_HOISTED_VALUES);
+   EXPECT_GT(lits, 0u);
+   /* the time is no longer read in the program: its value is not in the words */
+   EXPECT_EQ(out.uniform_dwords_read, 0u) << s;
+   EXPECT_FALSE(out.uniform_folded);
+   EXPECT_LE(out.n_code, JELLY_FS_SEC_WORDS_MAX) << s;
+   EXPECT_LE(out.n_temps, JELLY_FS_SEC_TEMPS_MAX) << s;
+   EXPECT_EQ(count_of(s, "smp.2d"), 1u) << s;
+
+   /* the driver's own evaluation gives the same values for another time */
+   static const float other_time = 7.25f;
+   uint32_t cb, vals[SGX_HOIST_NODES_MAX];
+   memcpy(&cb, &other_time, sizeof(cb));
+   ASSERT_TRUE(sgx_hoist_eval(out.hoist, out.n_hoist, &cb, 1, vals));
+   hoisted = 0;
+   for (unsigned k = 0; k < out.n_sec_sa; k++) {
+      if (out.sec_sa_node[k] < 0)
+         continue;
+      float v;
+      memcpy(&v, &vals[out.sec_sa_node[k]], sizeof(v));
+      EXPECT_FLOAT_EQ(v, other_time * (hoisted ? JELLY_TIME_SCALE_Y : JELLY_TIME_SCALE_X)) << k;
+      hoisted++;
+   }
+   if (getenv("SGX2_TEST_VERBOSE"))
+      fprintf(stderr, "%u words, %u temps, %u pa, %u sec values\n%s", out.n_code, out.n_temps,
+              out.n_pa, out.n_sec_sa, s.c_str());
+}
+
+/* the same without hoisting (hoist_uniforms off, as SGX_COMPILER_DEBUG=nohoist): the time terms
+ * stay in the program (a limm of the time, a multiply), its literals still in sa */
+TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
+{
+   extra_opts.sec_sa = true;
+   ASSERT_TRUE(compile_jellyfish(true)) << out.log;
+
+   for (unsigned k = 0; k < out.n_sec_sa; k++)
+      EXPECT_LT(out.sec_sa_node[k], 0) << k;
+   EXPECT_EQ(out.n_hoist, 0u);
+   EXPECT_EQ(out.uniform_dwords_read, 1u);
+}
+
 /* sm_jelly's gradient.frag (mediump), the background every pixel runs:
  *   gl_FragColor = vec4(mix(color1, color2, uv.x * uv.y), 1.0);
  * the colour's red and green are read where the mix leaves them and the alpha byte is set by the
@@ -4416,4 +4495,44 @@ TEST_F(sgx2_compile_test, gradient_fragment_size)
    EXPECT_NE(s.find("or o0, pa0, r"), std::string::npos) << s;
    EXPECT_LE(out.n_code, GRADIENT_FS_WORDS_MAX) << s;
    EXPECT_LE(out.n_temps, GRADIENT_FS_TEMPS_MAX) << s;
+}
+
+/* the same with the uniforms in the draw's secondary (sec_sa, hoist_uniforms): the colours are sa
+ * values (their difference, color2 - color1, worked out once a draw), no limm loads them.
+ * 13 words before (2026-12-18) */
+#define GRADIENT_FS_SEC_WORDS_MAX 7u
+
+TEST_F(sgx2_compile_test, gradient_fragment_sec)
+{
+   static const float values[8] = {0.360784314f, 0.584313725f, 1.0f, 0.0f,
+                                   0.074509804f, 0.156862745f, 0.619607843f, 0.0f};
+   uint32_t bits[8];
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *c1 = var(nir_var_uniform, glsl_vec_type(3), "color1", -1);
+   nir_variable *c2 = var(nir_var_uniform, glsl_vec_type(3), "color2", -1);
+
+   memcpy(bits, values, sizeof(bits));
+   c2->data.driver_location = 4;
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = bits;
+   extra_opts.uniform_dwords = 8;
+   extra_opts.cheap_colour = true;
+   extra_opts.sec_sa = true;
+   extra_opts.hoist_uniforms = true;
+   nir_def *u = nir_load_var(&b, uv);
+   nir_def *f = nir_fmul(&b, nir_channel(&b, u, 0), nir_channel(&b, u, 1));
+   nir_def *m = nir_flrp(&b, nir_load_var(&b, c1), nir_load_var(&b, c2), f);
+   colour(nir_vec4(&b, nir_channel(&b, m, 0), nir_channel(&b, m, 1), nir_channel(&b, m, 2),
+                   nir_imm_float(&b, 1.0f)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+
+   /* (nor the alpha byte's mask: the or reads it from sa) */
+   EXPECT_EQ(s.find("limm"), std::string::npos) << s;
+   EXPECT_EQ(out.uniform_dwords_read, 0u) << s;
+   EXPECT_GT(out.n_sec_sa, 0u);
+   EXPECT_LE(out.n_code, GRADIENT_FS_SEC_WORDS_MAX) << s;
+   if (getenv("SGX2_TEST_VERBOSE"))
+      fprintf(stderr, "%u words, %u temps, %u pa, %u sec values\n%s", out.n_code, out.n_temps,
+              out.n_pa, out.n_sec_sa, s.c_str());
 }

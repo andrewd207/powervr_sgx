@@ -783,6 +783,8 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
                     "drawn\n");
       return;
    }
+   /* the pixel program's hoisted uniform expressions, for this draw's values */
+   sgx_usse2_hoist_values(ctx, ctx->fs);
    if (ctx->fs->prog.n_sample544 && !sample_words(ctx, ctx->fs, tex, tex_fprint))
       return;
    {

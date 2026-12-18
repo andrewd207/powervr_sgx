@@ -174,6 +174,20 @@ struct sgx_ctx {
    /* pds_sample_merge: the texture unit + 1 of the read lower_dep_wrap left to the PDS
     * (sgx2_pds_merge_pick), 0 none */
    unsigned pds_merge_unit;
+   /* USSE2 sec_sa: the program's own sa values the draw's secondary writes. The hoisted ones
+    * (sgx2_hoist_uniforms) take sa<hoist_sa_base> on, value j in sa<hoist_reg[j]> (each value
+    * from an even register, its components in a row), read as the uniform component
+    * SGX_HOIST_K_BASE + j and worked out by node hoist_node[j] of hoist[] (its value for the
+    * compile's uniforms in hoist_val[j]); the literals follow from sa<sec_lit_base>, at most
+    * sec_lit_max of them */
+   bool sec_sa;
+   unsigned hoist_sa_base, n_hoist_sa;
+   uint8_t hoist_reg[SGX_SEC_SA_MAX];
+   uint32_t hoist_val[SGX_SEC_SA_MAX];
+   int16_t hoist_node[SGX_SEC_SA_MAX];
+   struct sgx_hoist_node hoist[SGX_HOIST_NODES_MAX];
+   unsigned n_hoist;
+   unsigned sec_lit_base, sec_lit_max;
    unsigned psize_reg, n_out_regs;
    /* vertex: user clip distances 0..n_clip-1, one fdpc each into
     * o<clip_o + p> and cp<p> */
@@ -300,6 +314,14 @@ struct nir_function_impl;
 struct nir_tex_instr *sgx2_pds_merge_pick(const struct sgx_ctx *c, struct nir_function_impl *impl,
                                           struct sgx2_pds_merge *m);
 int sgx_finish_program(struct sgx_ctx *c, struct sgx_shader *out);
+/* the uniform component numbers that name a hoisted value (sgx2_hoist_uniforms): value j is
+ * SGX_HOIST_K_BASE + j, past every real component */
+#define SGX_HOIST_K_BASE (SGX_MAX_CONST_MAP + 0x100u)
+/* sec_sa: hoist the program's uniform expressions into at most budget sa values from sa<base>
+ * on (c->hoist_reg); *next_reg is one past the last
+ * (sgx2_hoist.c); the number hoisted */
+unsigned sgx2_hoist_uniforms(struct sgx_ctx *c, unsigned base, unsigned budget,
+                             unsigned *next_reg);
 int sgx_encode_ins(struct sgx_ctx *c, const struct sgx_ins *i, uint64_t *w);
 unsigned sgx_ins_lanes(const struct sgx_ctx *c, const struct sgx_ins *i);
 int sgx_encode_lane(struct sgx_ctx *c, const struct sgx_ins *i, unsigned lane, uint64_t *w);
@@ -366,6 +388,9 @@ enum sgx_debug {
    SGX_DBG_NO_DEP_F32 = BITFIELD64_BIT(53),
    SGX_DBG_NO_ALPHA_OR = BITFIELD64_BIT(54),
    SGX_DBG_NO_COLOUR_VEC = BITFIELD64_BIT(55),
+   SGX_DBG_NO_SEC_SA = BITFIELD64_BIT(56),
+   SGX_DBG_NO_HOIST = BITFIELD64_BIT(57),
+   SGX_DBG_NO_COORD_VEC = BITFIELD64_BIT(58),
    SGX_DBG_NO_TEX_COLOR = BITFIELD64_BIT(16),
    SGX_DBG_NO_PACKED_COLOR = BITFIELD64_BIT(17),
 };

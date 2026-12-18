@@ -8489,6 +8489,8 @@ static const struct debug_named_value sgx_debug_options[] = {
     "USSE2: copy a swizzled or constant operand into a pair for every use, not once a block"},
    {"nopairbcast", SGX_DBG_NO_PAIR_BCAST,
     "USSE2: copy a value every lane of an operand reads into each lane, not one register read as a broadcast"},
+   {"nopairlayout", SGX_DBG_NO_PAIR_LAYOUT,
+    "USSE2: keep every vector value's components in their own registers, not in the order its readers take them"},
    {"g17colour", SGX_DBG_G17_COLOUR,
     "Write g17 (or SGX_COMPILER_GREG's g register, or =pack) as the fragment colour word or each captured vertex output"},
    {"noanyloops", SGX_DBG_NO_ANY_LOOPS,

@@ -504,6 +504,34 @@ TEST_F(sgx2_compile_test, swizzled_source_copy_is_reused)
    ));
 }
 
+/* a value read only in another order is written in that order (s2_plan_layouts): max(t1.yxwz, z)
+ * read as .yxwz is held swapped, so it reads t1 as it is and only the attribute z is copied */
+TEST_F(sgx2_compile_test, swizzled_value_is_written_in_its_readers_order)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_variable *z = varying("z", 4, VARYING_SLOT_VAR2);
+   static const unsigned swap[4] = {1, 0, 3, 2};
+   nir_def *t1 = nir_fmul(&b, nir_load_var(&b, x), nir_load_var(&b, y));
+   nir_def *t2 = nir_fmax(&b, nir_swizzle(&b, t1, swap, 4), nir_load_var(&b, z));
+   colour(nir_fmin(&b, nir_swizzle(&b, t2, swap, 4), nir_load_var(&b, z)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "fmul r0, pa0, pa4\n"
+      "fmul r2, pa2, pa6\n"
+      "or r4, pa11, #0 [skipinv]\n"
+      "or r5, pa10, #0 [skipinv]\n"
+      "fmax r6, r2, r4\n"
+      "or r2, pa9, #0 [skipinv]\n"
+      "or r3, pa8, #0 [skipinv]\n"
+      "fmax r4, r0, r2\n"
+      "fmin r0, r4, pa8\n"
+      "fmin r2, r6, pa10\n"
+      "pck pa0, r0.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
+   ));
+}
+
 TEST_F(sgx2_compile_test, dot)
 {
    nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);

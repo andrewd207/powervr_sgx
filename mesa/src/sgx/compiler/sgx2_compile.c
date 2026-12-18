@@ -273,6 +273,10 @@ struct s2_vreg {
    unsigned min_reg; /* not placed below this register (the dependent read's state probe) */
    bool spill_tmp; /* made by the spiller (a reload or a stored definition): never spilled */
    bool ssa;       /* an SSA value's: written by its one ALU instruction, then only read */
+   /* a value held out of order (s2_plan_layouts): component c in register perm[c] of the
+    * vreg, else component c in register c */
+   bool permuted;
+   uint8_t perm[S2_VEC4];
 };
 
 /*
@@ -293,6 +297,21 @@ struct s2_copy_cache {
    unsigned vreg;
    bool bcast; /* one register, read as a broadcast of the pair's lane 0 */
    unsigned used; /* s2_ctx.n_ins when an operand last read it */
+};
+
+/*
+ * The register order of an SSA vector (s2_plan_layouts). A pair operand
+ * reads two components as they are only when they sit in one pair, the
+ * first in its even register; a swizzle that crosses pairs is copied. A
+ * value whose readers all take it in one other order is written in that
+ * order instead: the writer's pairs compute those components, and the
+ * readers' swizzles become plain pairs.
+ */
+struct s2_layout {
+   /* want[a][b]: pair operands that read components a and b as one pair's two lanes */
+   uint16_t want[S2_VEC4][S2_VEC4];
+   uint8_t perm[S2_VEC4]; /* the register of each component */
+   bool set;
 };
 
 /*
@@ -475,6 +494,8 @@ struct s2_ctx {
    struct s2_copy_cache copies[S2_COPY_CACHE_MAX];
    unsigned n_copies;
    unsigned n_ins; /* instructions selected so far */
+   /* s2_plan_layouts: the register each SSA value's components go to, by def index */
+   struct s2_layout *layouts;
 };
 
 /* ------------------------------------------------------------------------
@@ -1042,8 +1063,11 @@ s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
    }
    struct s2_val *v = &s->vals[ls->ssa->index];
    switch (v->kind) {
-   case S2_VAL_V:
-      return s2_vref(v->n, v->comp + comp);
+   case S2_VAL_V: {
+      const struct s2_vreg *vr = s2_vreg(s, v->n);
+      unsigned c = v->comp + comp;
+      return s2_vref(v->n, vr->permuted && c < S2_VEC4 ? vr->perm[c] : c);
+   }
    case S2_VAL_PA:
       return s2_pa(s, v->n + comp);
    case S2_VAL_K:
@@ -1107,7 +1131,12 @@ s2_alu_dst(struct s2_ctx *s, nir_alu_instr *alu, struct s2_dst *d)
    struct s2_val *v = &s->vals[alu->def.index];
    v->kind = S2_VAL_V;
    v->n = s2_new_vreg(s, alu->def.num_components);
-   s2_vreg(s, v->n)->ssa = true;
+   struct s2_vreg *vr = s2_vreg(s, v->n);
+   vr->ssa = true;
+   if (s->layouts && s->layouts[alu->def.index].set) {
+      vr->permuted = true;
+      memcpy(vr->perm, s->layouts[alu->def.index].perm, sizeof(vr->perm));
+   }
    v->comp = 0;
    d->vreg = v->n;
    d->base = 0;
@@ -1256,20 +1285,47 @@ s2_dep_u8_channel(struct s2_ctx *s, unsigned pa, unsigned byte, int *conv)
    }
    return s2_vref((unsigned)*conv, 0);
 }
+/*
+ * The registers a write fills (a mask over registers from d->base) and the
+ * component each register gets: the same, unless the vreg holds its value
+ * out of order (s2_plan_layouts)
+ */
+static unsigned
+s2_dst_regs(struct s2_ctx *s, const struct s2_dst *d, uint8_t comp_of[S2_VEC4])
+{
+   const struct s2_vreg *vr = s2_vreg(s, d->vreg);
+   unsigned regs = 0;
+
+   for (unsigned c = 0; c < S2_VEC4; c++)
+      comp_of[c] = c;
+   if (!vr->permuted || d->base)
+      return d->mask;
+   for (unsigned c = 0; c < S2_VEC4; c++) {
+      if (!(d->mask & BIT(c)))
+         continue;
+      regs |= BIT(vr->perm[c]);
+      comp_of[vr->perm[c]] = c;
+   }
+   return regs;
+}
+
 static void
 s2_falu(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
         nir_alu_instr *alu, unsigned ia, unsigned ib, bool commutative)
 {
+   uint8_t comp_of[S2_VEC4];
+   unsigned regs = s2_dst_regs(s, d, comp_of);
+
    for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
-      unsigned lanes = s2_group_lanes(d->mask, g);
+      unsigned lanes = s2_group_lanes(regs, g);
       if (!lanes)
          continue;
       struct s2_ref a[S2_LANES] = {0}, b[S2_LANES] = {0};
       for (unsigned l = 0; l < S2_LANES; l++) {
          if (!(lanes & BIT(l)))
             continue;
-         a[l] = s2_alu_src(s, alu, ia, S2_LANES * g + l);
-         b[l] = s2_alu_src(s, alu, ib, S2_LANES * g + l);
+         a[l] = s2_alu_src(s, alu, ia, comp_of[S2_LANES * g + l]);
+         b[l] = s2_alu_src(s, alu, ib, comp_of[S2_LANES * g + l]);
       }
       s2_falu_pair(s, opc, d, d->base + S2_LANES * g, lanes, a, b, commutative);
    }
@@ -1286,8 +1342,11 @@ s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
    const struct s2_slot slot_c = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG,
                                   .neg = true, .abs = true};
 
+   uint8_t comp_of[S2_VEC4];
+   unsigned regs = s2_dst_regs(s, d, comp_of);
+
    for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
-      unsigned lanes = s2_group_lanes(d->mask, g);
+      unsigned lanes = s2_group_lanes(regs, g);
       if (!lanes)
          continue;
       struct s2_ref a[S2_LANES] = {0}, b[S2_LANES] = {0}, c[S2_LANES] = {0};
@@ -1295,9 +1354,10 @@ s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
       for (unsigned l = 0; l < S2_LANES; l++) {
          if (!(lanes & BIT(l)))
             continue;
-         a[l] = s2_alu_src(s, alu, 0, S2_LANES * g + l);
-         b[l] = s2_alu_src(s, alu, 1, S2_LANES * g + l);
-         c[l] = s2_alu_src(s, alu, 2, S2_LANES * g + l);
+         unsigned ch = comp_of[S2_LANES * g + l];
+         a[l] = s2_alu_src(s, alu, 0, ch);
+         b[l] = s2_alu_src(s, alu, 1, ch);
+         c[l] = s2_alu_src(s, alu, 2, ch);
          /* one negate for the product: (-a) * b = a * (-b) = -(a * b) */
          pneg = a[l].neg ^ b[l].neg;
          a[l].neg = b[l].neg = false;
@@ -3312,6 +3372,152 @@ s2_emit_cf_list(struct s2_ctx *s, struct exec_list *list)
       default:
          sgx_fail(s->c, "USSE2: control flow node %u", node->type);
          return;
+      }
+   }
+}
+
+/* ------------------------------------------------------------------------
+ * value layouts (struct s2_layout) */
+
+#define S2_LAYOUT_ORDERS_MAX 256u /* S2_VEC4^S2_VEC4 candidates, the orders among them */
+/* a reader's pair outweighs the writer's own operand: a copy of an operand that keeps its
+ * order (an attribute, a uniform) can serve other readers too (s2_copy_find), a copy of
+ * the value cannot */
+#define S2_LAYOUT_READER_WEIGHT 2u
+
+/* the ops whose writer computes its pairs in any register order (s2_falu, s2_fma) */
+static bool
+s2_layout_op(nir_op op)
+{
+   switch (op) {
+   case nir_op_fadd:
+   case nir_op_fsub:
+   case nir_op_fmul:
+   case nir_op_fmin:
+   case nir_op_fmax:
+   case nir_op_ffma:
+   case nir_op_fmad:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* the SSA vector an ALU op writes in an order of its own choosing, or NULL */
+static nir_def *
+s2_layout_def(nir_alu_instr *alu)
+{
+   if (!s2_layout_op(alu->op) || alu->def.bit_size != 32 || alu->def.num_components < S2_LANES ||
+       alu->def.num_components > S2_VEC4)
+      return NULL;
+   nir_legacy_alu_dest ld = nir_legacy_chase_alu_dest(&alu->def);
+   return ld.dest.is_ssa && !ld.fsat ? &alu->def : NULL;
+}
+
+static bool
+s2_layout_flexible(nir_def *def)
+{
+   nir_instr *p = nir_def_instr(def);
+   return p->type == nir_instr_type_alu && s2_layout_def(nir_instr_as_alu(p));
+}
+
+/* the pairs of an ALU op written in order perm: for each of its sources,
+ * the components each pair reads; add (want) or score them */
+static unsigned
+s2_layout_reads(struct s2_ctx *s, nir_alu_instr *alu, const uint8_t perm[S2_VEC4], bool want)
+{
+   unsigned n = alu->def.num_components, score = 0;
+   uint8_t comp_of[S2_VEC4];
+
+   for (unsigned c = 0; c < n; c++)
+      comp_of[perm[c]] = c;
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+      nir_legacy_alu_src ls = nir_legacy_chase_alu_src(&alu->src[i], true);
+      if (!ls.src.is_ssa)
+         continue;
+      nir_def *def = ls.src.ssa;
+      bool flexible = s2_layout_flexible(def);
+      bool constant = nir_def_instr(def)->type == nir_instr_type_load_const;
+      for (unsigned g = 0; S2_LANES * g + 1 < n; g++) {
+         unsigned a = ls.swizzle[comp_of[S2_LANES * g]];
+         unsigned b = ls.swizzle[comp_of[S2_LANES * g + 1]];
+         if (want && flexible && a != b)
+            s->layouts[def->index].want[a][b]++;
+         /* a value that keeps its order reads as it is: one register for both lanes, or
+          * the two of an even-numbered pair */
+         if (!want && !flexible && !constant && (a == b || (a % S2_LANES == 0 && b == a + 1)))
+            score++;
+      }
+   }
+   return score;
+}
+
+/* the order for one value: the most pair reads that need no copy, its
+ * readers' and its own operands' (the first found of the best, the
+ * components' own order first) */
+static void
+s2_layout_choose(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   struct s2_layout *L = &s->layouts[alu->def.index];
+   unsigned n = alu->def.num_components;
+   unsigned best = 0;
+   bool have = false;
+
+   /* code -1 is the components' own order, the rest every order of n in base S2_VEC4 */
+   for (int code = -1; code < (int)S2_LAYOUT_ORDERS_MAX; code++) {
+      uint8_t perm[S2_VEC4];
+      unsigned used = 0, k = code;
+      bool order = true;
+      for (unsigned c = 0; c < S2_VEC4; c++, k /= S2_VEC4) {
+         perm[c] = code < 0 || c >= n ? c : k % S2_VEC4;
+         if (code >= 0 && c >= n)
+            order &= k % S2_VEC4 == 0;
+         else
+            order &= perm[c] < MAX2(n, c + 1) && !(used & BIT(perm[c]));
+         used |= BIT(perm[c]);
+      }
+      if (!order)
+         continue;
+      unsigned score = s2_layout_reads(s, alu, perm, false);
+      for (unsigned a = 0; a < n; a++)
+         for (unsigned b = 0; b < n; b++)
+            if (perm[a] % S2_LANES == 0 && perm[b] == perm[a] + 1)
+               score += S2_LAYOUT_READER_WEIGHT * L->want[a][b];
+      if (!have || score > best) {
+         memcpy(L->perm, perm, sizeof(perm));
+         best = score;
+         have = true;
+      }
+   }
+   bool identity = true;
+   for (unsigned c = 0; c < S2_VEC4; c++)
+      identity &= L->perm[c] == c;
+   L->set = !identity;
+}
+
+/*
+ * Each SSA vector a pair op writes gets the register order its readers
+ * read it in. Readers come after the writer, so the walk goes backwards:
+ * a value's order is chosen once all its readers' are, from the pairs
+ * they read together, and its own operands' wants are counted under it.
+ */
+static void
+s2_plan_layouts(struct s2_ctx *s, nir_function_impl *impl)
+{
+   if (sgx_debug(s->c, SGX_DBG_NO_PAIR_LAYOUT))
+      return;
+   s->layouts = rzalloc_array(s->c, struct s2_layout, impl->ssa_alloc + 1);
+   nir_foreach_block_reverse (blk, impl) {
+      nir_foreach_instr_reverse (instr, blk) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (!s2_layout_def(alu))
+            continue;
+         s2_layout_choose(s, alu);
+         struct s2_layout *L = &s->layouts[alu->def.index];
+         uint8_t perm[S2_VEC4] = {0, 1, 2, 3};
+         s2_layout_reads(s, alu, L->set ? L->perm : perm, true);
       }
    }
 }
@@ -6298,6 +6504,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
    s.all_dep = c->opts->dep_force || s2_any_computed_coord(impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
    s.dep_pa0_ok = s2_no_input_after_tex(impl);
+   s2_plan_layouts(&s, impl);
    s2_emit_cf_list(&s, &impl->body);
    if (!c->failed)
       s2_emit_colour(&s);

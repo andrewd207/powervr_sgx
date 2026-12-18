@@ -4648,6 +4648,11 @@ s2_emit_discard(struct s2_ctx *s, nir_intrinsic_instr *in)
    struct s2_ins *nop = s2_add(s, SGX2_ISA_OPC_NOP);
    nop->feedback = true;
    s->discards = true;
+   /* phase 1 runs after the kill: a dependent read's channel conversion cached in a
+    * temporary before it must be recomputed from pa (which survives the phase change),
+    * not read from a temporary phase 0 wrote; the same for a copied constant or input */
+   memset(s->dep_conv, -1, sizeof(s->dep_conv));
+   s2_copy_flush(s);
 }
 
 static void

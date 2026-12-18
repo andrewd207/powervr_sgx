@@ -44,6 +44,15 @@ struct pvrsgx_bo {
 	 * no @import_map.
 	 */
 	bool import_dma_sync;
+	/**
+	 * @contig_cpu: A contiguous object's memory (%DRM_POWERVR_SGX_BO_CONTIGUOUS),
+	 * from dma_alloc_wc(): its kernel mapping, NULL for a shmem object. The
+	 * object's pages and sg table are this memory's, set at creation and held
+	 * until the free (pvrsgx_gem.c).
+	 */
+	void *contig_cpu;
+	/** @contig_dma: The contiguous memory's device address, for its free. */
+	dma_addr_t contig_dma;
 };
 
 static inline struct pvrsgx_bo *to_pvrsgx_bo(struct drm_gem_object *obj)

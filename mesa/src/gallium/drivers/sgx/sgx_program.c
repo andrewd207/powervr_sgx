@@ -5456,6 +5456,9 @@ spec_shape(const struct sgx_shader *out)
    h = shape_bytes(h, out->iters, MIN2(out->n_iters, ARRAY_SIZE(out->iters)) * sizeof(out->iters[0]));
    h = shape_bytes(h, out->set_comps, sizeof(out->set_comps));
    h = shape_u32(h, out->dep_tex_read);
+   /* the units whose clamp to edge the texture state does (their wrap is in the program's words
+    * otherwise) */
+   h = shape_u32(h, out->dep_hw_clamp);
    h = shape_u32(h, out->dep_sa_base);
    h = shape_u32(h, out->n_dep_sa);
    /* (a dependent read's T2, its texture's base, is not the program's: a new one is written to

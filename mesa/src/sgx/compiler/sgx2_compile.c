@@ -296,6 +296,7 @@ struct s2_ins {
    unsigned ip;
    bool spill_packed; /* an `l` spill's offset limm: the slot bytes go in its high half */
    bool feedback; /* a discard's feedback nop (SGX_BLOCK_FEEDBACK) */
+   bool dep_coord; /* a copy of a dependent read's coordinate into its pa (s2_coalesce_copies) */
 };
 
 struct s2_vreg {
@@ -5185,10 +5186,12 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    unsigned var = c->opts->dep_variant;
 
    for (unsigned k = 0; k < tex->coord_components; k++) {
-      if (c->opts->dep_coord_const)
+      if (c->opts->dep_coord_const) {
          s2_limm(s, s2_ref(S2_PA, pa + k), fui(c->opts->dep_coord_const_val[k]));
-      else
+      } else {
          s2_copy(s, s2_ref(S2_PA, pa + k), s2_src_comp(s, &ls, k));
+         list_last_entry(&s->ins, struct s2_ins, link)->dep_coord = true;
+      }
       if (var & SGX_DEP_VARIANT_NOSCHED)
          list_last_entry(&s->ins, struct s2_ins, link)->in.nosched = true;
    }
@@ -7927,6 +7930,283 @@ sgx2_liveness_selftest(char *msg, size_t n)
    return t.failed;
 }
 
+/* ------------------------------------------------------------------------
+ * copies written where they are read (s2_coalesce_copies)
+ *
+ * A value an ALU word makes and a copy then moves, one register at a time, into the pair that is
+ * read (`or pa20, r0, #0` into a dependent read's coordinate, `or r6, r2, #0` into a pack's
+ * source pair) is written there by the word itself: its destination becomes the copy's, its
+ * write mask the one lane, and the copy goes. A word that made its value in lane 0 writes lane 1
+ * by reading each source as a broadcast of its lane 0 (fma's and class 0x01's lane x forms, the
+ * class 0x01 addend as one register). After scheduling, so the order is the one the words run
+ * in, and before allocation, which then places fewer pairs.
+ */
+#define S2_COAL_RUN_REGS 4u /* the most registers one operand of a pair word reads: a run */
+
+/* the ALU words whose destination and write mask may move: fma and class 0x01's float ops */
+static bool
+s2_coal_writer_op(enum sgx2_isa_opc opc)
+{
+   switch (opc) {
+   case SGX2_ISA_OPC_FMA:
+   case SGX2_ISA_OPC_FADD:
+   case SGX2_ISA_OPC_FSUB:
+   case SGX2_ISA_OPC_FMUL:
+   case SGX2_ISA_OPC_FMIN:
+   case SGX2_ISA_OPC_FMAX:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* the words whose operands each name one register (or, limm, the bitwise classes) */
+static bool
+s2_coal_single_op(enum sgx2_isa_opc opc)
+{
+   switch (opc) {
+   case SGX2_ISA_OPC_OR:
+   case SGX2_ISA_OPC_AND:
+   case SGX2_ISA_OPC_XOR:
+   case SGX2_ISA_OPC_SHL:
+   case SGX2_ISA_OPC_SHR:
+   case SGX2_ISA_OPC_ASR:
+   case SGX2_ISA_OPC_LIMM:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* a copy: `or d, v, #0` of one vreg register, unpredicated (and not held in place by nosched) */
+static bool
+s2_coal_copy(const struct s2_ins *i)
+{
+   return i->kind == S2_INS_ALU && i->in.opc == SGX2_ISA_OPC_OR && !i->in.pred && !i->in.nosched &&
+          i->src[1].file == S2_V && !i->src[1].neg && !i->src[1].abs &&
+          i->src[2].file == S2_IMM && i->src[2].n == 0 && i->src[0].file == S2_NONE &&
+          (i->dst.file == S2_V || i->dst.file == S2_PA);
+}
+
+/* the register a ref names: its vreg's pair clamped as the encoder does (s2_operand) */
+static unsigned
+s2_coal_pos(struct s2_ctx *s, const struct s2_ref *r)
+{
+   if (r->file != S2_V)
+      return r->n;
+   const struct s2_vreg *v = s2_vreg(s, r->n);
+   unsigned np = DIV_ROUND_UP(v->size, S2_LANES), pair = r->comp / S2_LANES;
+
+   return MIN2(pair, np - 1) * S2_LANES + r->comp % S2_LANES;
+}
+
+/* whether ref r of word i (the destination when dst) may touch register reg of t's unit (a
+ * vreg, or a bank): a single-register word's operands are the register they name, a pair word's
+ * the run from their pair (a write the lanes of its mask) */
+static bool
+s2_coal_touches(struct s2_ctx *s, const struct s2_ins *i, const struct s2_ref *r, bool dst,
+                const struct s2_ref *t, unsigned reg)
+{
+   if (!s2_same_unit(r, t))
+      return false;
+   unsigned p = s2_coal_pos(s, r);
+
+   if (s2_coal_single_op(i->in.opc))
+      return p == reg;
+   unsigned base = p & ~1u;
+
+   if (dst && s2_coal_writer_op(i->in.opc))
+      return reg / S2_LANES == base / S2_LANES && (i->in.wmask & BIT(reg % S2_LANES));
+   return reg >= base && reg < base + S2_COAL_RUN_REGS;
+}
+
+static bool
+s2_coal_ins_touches(struct s2_ctx *s, const struct s2_ins *i, const struct s2_ref *t,
+                    unsigned reg)
+{
+   if (i->kind != S2_INS_ALU)
+      return true;
+   if (s2_coal_touches(s, i, &i->dst, true, t, reg))
+      return true;
+   for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
+      if (s2_coal_touches(s, i, &i->src[k], false, t, reg))
+         return true;
+   return false;
+}
+
+/* whether word i names pair p of vreg v (as its destination, or in any source; a dot's A run
+ * reads the pair after its own too) */
+static unsigned
+s2_coal_names_pair(struct s2_ctx *s, const struct s2_ins *i, unsigned v, unsigned p, bool *dst)
+{
+   unsigned n = 0;
+
+   *dst = false;
+   if (i->dst.file == S2_V && i->dst.n == v && s2_coal_pos(s, &i->dst) / S2_LANES == p)
+      *dst = true;
+   for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++) {
+      const struct s2_ref *r = &i->src[k];
+
+      if (r->file != S2_V || r->n != v)
+         continue;
+      unsigned q = s2_coal_pos(s, r) / S2_LANES;
+
+      n += q == p || (i->in.opc == SGX2_ISA_OPC_FDP && k == 0 && q + 1 == p);
+   }
+   return n;
+}
+
+/* the word writing lane 0's value writes lane 1 instead: each source read as a broadcast of its
+ * lane 0. False (nothing changed) for a source no such form reads */
+static bool
+s2_coal_to_lane1(struct s2_ins *w)
+{
+   if (w->in.opc == SGX2_ISA_OPC_FMA) {
+      for (unsigned k = 0; k < ARRAY_SIZE(w->src); k++)
+         if (w->in.src[k].lane != SGX2_ISA_LANE_XY && w->in.src[k].lane != SGX2_ISA_LANE_X &&
+             w->in.src[k].lane != SGX2_ISA_LANE_Y)
+            return false;
+      for (unsigned k = 0; k < ARRAY_SIZE(w->src); k++)
+         if (w->in.src[k].lane == SGX2_ISA_LANE_XY)
+            w->in.src[k].lane = SGX2_ISA_LANE_X;
+      return true;
+   }
+   /* class 0x01: srcb a pair or a broadcast (not a run), the addend per lane or one register */
+   if (w->src[0].file != S2_NONE ||
+       w->in.unnamed[SGX2_ISA_UNNAMED_C01_L15_17] != SGX2_ISA_C01_L15_17_VAL_USUAL ||
+       w->in.unnamed[SGX2_ISA_UNNAMED_C01_L19_21] != SGX2_ISA_C01_L19_21_VAL_USUAL ||
+       (w->in.src[1].lane != SGX2_ISA_LANE_XY && w->in.src[1].lane != SGX2_ISA_LANE_X))
+      return false;
+   w->in.src[1].lane = SGX2_ISA_LANE_X;
+   if (w->in.unnamed[SGX2_ISA_UNNAMED_C01_H14] ==
+       (S2_FALU_ADDEND_RUN_VAL ^ SGX2_ISA_C01_H14_VAL_USUAL)) {
+      w->in.unnamed[SGX2_ISA_UNNAMED_C01_H14] =
+         S2_FALU_ADDEND_SCALAR_VAL ^ SGX2_ISA_C01_H14_VAL_USUAL;
+      w->in.unnamed[SGX2_ISA_UNNAMED_C01_H12] = 0 ^ SGX2_ISA_C01_H12_VAL_USUAL;
+   }
+   return true;
+}
+
+/* whether copy c may go: from the pa copies of a dependent read's coordinate (pa) and the
+ * copies into temporaries (lanes) */
+static bool
+s2_coal_wanted(const struct s2_ins *c, bool pa, bool lanes)
+{
+   return s2_coal_copy(c) && (c->dst.file == S2_PA ? pa && c->dep_coord : lanes);
+}
+
+/* the copies at arr[ci] and on that read the pair of its value (v.c) made by that value's one
+ * word instead, which then writes the copies' pair: true when they are gone (their entries
+ * NULL). Every reader of the pair must be such a copy, into one pair, each lane to the same
+ * lane, or one copy of lane 0 into lane 1 */
+#define S2_COAL_READERS_MAX S2_LANES
+
+static bool
+s2_coal_one(struct s2_ctx *s, struct s2_ins **arr, unsigned n, unsigned ci, bool pa, bool lanes)
+{
+   struct s2_ins *c = arr[ci];
+   const unsigned v = c->src[1].n, p = s2_coal_pos(s, &c->src[1]) / S2_LANES;
+   unsigned rd[S2_COAL_READERS_MAX], n_rd = 0;
+   int wi = -1;
+
+   /* the value's pair: one word writes it, and only copies read it */
+   for (unsigned k = 0; k < n; k++) {
+      bool dst;
+
+      if (!arr[k])
+         continue;
+      unsigned reads = s2_coal_names_pair(s, arr[k], v, p, &dst);
+
+      if (dst) {
+         if (wi >= 0 || reads)
+            return false;
+         wi = (int)k;
+      }
+      if (!reads)
+         continue;
+      if (reads != 1 || !s2_coal_wanted(arr[k], pa, lanes) || n_rd == S2_COAL_READERS_MAX ||
+          (arr[k]->dst.file == S2_V && arr[k]->dst.n == v))
+         return false;
+      rd[n_rd++] = k;
+   }
+   if (wi < 0 || (unsigned)wi > rd[0])
+      return false;
+   struct s2_ins *w = arr[wi];
+
+   if (w->kind != S2_INS_ALU || w->in.pred || !s2_coal_writer_op(w->in.opc) ||
+       s2_coal_pos(s, &w->dst) % S2_LANES)
+      return false;
+   const bool c01 = w->in.opc != SGX2_ISA_OPC_FMA;
+
+   if (c01 && sgx_debug(s->c, SGX_DBG_NO_FALU_MASK))
+      return false;
+   /* the copies: one target pair, lanes kept (or the one lane 0 to lane 1), each lane once */
+   const struct s2_ref *t = &arr[rd[0]]->dst;
+   const unsigned tp = s2_coal_pos(s, t) / S2_LANES;
+   unsigned mask = 0;
+   bool to_lane1 = false;
+
+   for (unsigned j = 0; j < n_rd; j++) {
+      const struct s2_ins *cj = arr[rd[j]];
+      const unsigned from = s2_coal_pos(s, &cj->src[1]) % S2_LANES,
+                     to = s2_coal_pos(s, &cj->dst);
+
+      if (!s2_same_unit(&cj->dst, t) || to / S2_LANES != tp || (mask & BIT(to % S2_LANES)) ||
+          !(w->in.wmask & BIT(from)))
+         return false;
+      if (from != to % S2_LANES) {
+         if (n_rd != 1 || from != 0)
+            return false;
+         to_lane1 = true;
+      }
+      mask |= BIT(to % S2_LANES);
+      /* nothing between the word and the copy names the copy's register (the other copies
+       * write the pair's other lane) */
+      for (unsigned k = (unsigned)wi + 1; k < rd[j]; k++) {
+         bool other = false;
+
+         for (unsigned m = 0; m < n_rd; m++)
+            other |= k == rd[m];
+         if (arr[k] && !other && s2_coal_ins_touches(s, arr[k], &cj->dst, to))
+            return false;
+      }
+   }
+   if (to_lane1 && !s2_coal_to_lane1(w))
+      return false;
+   w->in.wmask = mask;
+   if (c01)
+      w->in.unnamed[SGX2_ISA_UNNAMED_C01_H7_8] = w->in.wmask ^ SGX2_ISA_C01_H7_8_VAL_USUAL;
+   w->dst = *t;
+   if (w->dst.file == S2_V)
+      w->dst.comp &= ~1u;
+   else
+      w->dst.n &= ~1u;
+   for (unsigned j = 0; j < n_rd; j++) {
+      list_del(&arr[rd[j]]->link);
+      arr[rd[j]] = NULL;
+   }
+   return true;
+}
+
+static void
+s2_coalesce_copies(struct s2_ctx *s)
+{
+   const bool pa = !sgx_debug(s->c, SGX_DBG_NO_COPY_PA),
+              lanes = !sgx_debug(s->c, SGX_DBG_NO_COPY_LANES);
+
+   if (!pa && !lanes)
+      return;
+   unsigned n = list_length(&s->ins), k = 0;
+   struct s2_ins **arr = ralloc_array(s->c, struct s2_ins *, MAX2(n, 1));
+
+   list_for_each_entry (struct s2_ins, i, &s->ins, link)
+      arr[k++] = i;
+   for (k = 0; k < n; k++)
+      if (arr[k] && s2_coal_wanted(arr[k], pa, lanes))
+         s2_coal_one(s, arr, n, k, pa, lanes);
+   ralloc_free(arr);
+}
+
 static void
 s2_allocate(struct s2_ctx *s)
 {
@@ -9234,6 +9514,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
             };
          }
          out->dep_tex_read = s->dep_units;
+         out->dep_hw_clamp = s->c->dep_hw_clamp;
          out->dep_sa_base = s->dep_sa_base;
          out->n_dep_sa = s->n_dep_sa;
          memcpy(out->dep_sa, s->dep_sa, sizeof(out->dep_sa));
@@ -9262,6 +9543,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    }
    out->n_pa = s2_pixel_pa_regs(s);
    out->dep_tex_read = s->dep_units;
+   out->dep_hw_clamp = s->c->dep_hw_clamp;
    out->dep_sa_base = s->dep_sa_base;
    out->n_dep_sa = s->n_dep_sa;
    memcpy(out->dep_sa, s->dep_sa, sizeof(out->dep_sa));
@@ -9417,6 +9699,8 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
       s2_emit_colour(&s);
    if (!c->failed)
       s2_schedule(&s);
+   if (!c->failed)
+      s2_coalesce_copies(&s);
    if (!c->failed)
       s2_allocate(&s);
    if (c->failed)

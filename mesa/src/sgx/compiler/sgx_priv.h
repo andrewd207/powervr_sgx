@@ -174,6 +174,9 @@ struct sgx_ctx {
    /* pds_sample_merge: the texture unit + 1 of the read lower_dep_wrap left to the PDS
     * (sgx2_pds_merge_pick), 0 none */
    unsigned pds_merge_unit;
+   /* the texture units whose dependent reads' clamp-to-edge lower_dep_wrap left to the texture
+    * unit (bit n: unit n, an axis of it clamping), sgx_shader.dep_hw_clamp */
+   uint32_t dep_hw_clamp;
    /* USSE2 sec_sa: the program's own sa values the draw's secondary writes. The hoisted ones
     * (sgx2_hoist_uniforms) take sa<hoist_sa_base> on, value j in sa<hoist_reg[j]> (each value
     * from an even register, its components in a row), read as the uniform component
@@ -391,6 +394,9 @@ enum sgx_debug {
    SGX_DBG_NO_SEC_SA = BITFIELD64_BIT(56),
    SGX_DBG_NO_HOIST = BITFIELD64_BIT(57),
    SGX_DBG_NO_COORD_VEC = BITFIELD64_BIT(58),
+   SGX_DBG_NO_DEP_HW_CLAMP = BITFIELD64_BIT(59),
+   SGX_DBG_NO_COPY_PA = BITFIELD64_BIT(60),
+   SGX_DBG_NO_COPY_LANES = BITFIELD64_BIT(61),
    SGX_DBG_NO_TEX_COLOR = BITFIELD64_BIT(16),
    SGX_DBG_NO_PACKED_COLOR = BITFIELD64_BIT(17),
 };

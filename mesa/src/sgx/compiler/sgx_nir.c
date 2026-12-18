@@ -729,8 +729,14 @@ lower_tex_derefs(nir_shader *s, struct sgx_ctx *c)
 }
 
 /*
- * Wrap modes of a dependent read, done in the shader: smp reads past the texture's edge fault, so
- * a computed or partial coordinate is brought into [0, 1) first. Clamp to edge: into
+ * Wrap modes of a dependent read. The texture words' own wrap applies to an smp at a computed
+ * coordinate as it does to the PDS's sample (hardware 2026-12-18, usse2-isa.md "0x1c on hardware:
+ * the texture's wrap"): sgx_tri544 op=dep with the in-shader wrap off read every pixel right for
+ * clamp to edge (nearest and linear, 64x64 and 17x13, coordinates from -100 to 100), repeat and
+ * mirror, with no fault. So a clamp-to-edge axis is left to the texture unit (dep_hw_clamp in
+ * sgx_ctx; SGX_COMPILER_DEBUG=nodephwclamp clamps in the shader as before). Repeat and mirror are
+ * still done here, as they were when smp was thought to fault past the edge: a computed or
+ * partial coordinate brought into [0, 1) first. Clamp to edge in the shader: into
  * [0.5 / size, 1 - 0.5 / size], the centres of the edge texels, where a linear tap and a nearest
  * one both read the edge texel as GL clamps. Repeat: the fraction. Mirror: the folded position,
  * 1 - |2 fract(c / 2) - 1|, held just under 1. The texture's own wrap words stay in force for the
@@ -795,6 +801,8 @@ dep_wrap_axis(nir_builder *b, nir_def *c, unsigned mode, unsigned size)
 
 struct dep_wrap_data {
    const struct sgx_compile_options *o;
+   struct sgx_ctx *c;
+   bool hw_clamp; /* a clamp-to-edge axis is the texture unit's (not SGX_COMPILER_DEBUG=nodephwclamp) */
    bool all; /* the program has a computed coordinate (or the probe): every 2D read is dependent */
    const nir_tex_instr *pds; /* the read the PDS samples (pds_sample_merge): not clamped */
 };
@@ -802,7 +810,7 @@ struct dep_wrap_data {
 static bool
 lower_dep_wrap_instr(nir_builder *b, nir_instr *instr, void *data)
 {
-   const struct dep_wrap_data *d = data;
+   struct dep_wrap_data *d = data;
    const struct sgx_compile_options *o = d->o;
 
    if (instr->type != nir_instr_type_tex)
@@ -821,13 +829,21 @@ lower_dep_wrap_instr(nir_builder *b, nir_instr *instr, void *data)
             height = (w[1] & DEP_T1_HEIGHT_MASK) + 1;
    unsigned wrap_s = (w[0] >> DEP_T0_WRAP_S_SHIFT) & DEP_T0_WRAP_MASK,
             wrap_t = (w[0] >> DEP_T0_WRAP_T_SHIFT) & DEP_T0_WRAP_MASK;
+   /* an axis that clamps to edge is the texture unit's: its coordinate goes to the read as it is */
+   const bool hw_s = d->hw_clamp && wrap_s == DEP_WRAP_VAL_CLAMP,
+              hw_t = d->hw_clamp && wrap_t == DEP_WRAP_VAL_CLAMP;
 
+   if (hw_s || hw_t)
+      d->c->dep_hw_clamp |= BITFIELD_BIT(tex->texture_index);
+   if (hw_s && hw_t)
+      return false;
    b->cursor = nir_before_instr(instr);
    nir_def *c = tex->src[ci].src.ssa;
+   nir_def *s = nir_channel(b, c, 0), *t = nir_channel(b, c, 1);
 
    nir_src_rewrite(&tex->src[ci].src,
-                   nir_vec2(b, dep_wrap_axis(b, nir_channel(b, c, 0), wrap_s, width),
-                            dep_wrap_axis(b, nir_channel(b, c, 1), wrap_t, height)));
+                   nir_vec2(b, hw_s ? s : dep_wrap_axis(b, s, wrap_s, width),
+                            hw_t ? t : dep_wrap_axis(b, t, wrap_t, height)));
    return true;
 }
 
@@ -836,7 +852,8 @@ static bool
 lower_dep_wrap(nir_shader *s, struct sgx_ctx *c)
 {
    const struct sgx_compile_options *o = c->opts;
-   struct dep_wrap_data d = {.o = o, .all = o->dep_force};
+   struct dep_wrap_data d = {.o = o, .c = c, .all = o->dep_force,
+                             .hw_clamp = !sgx_debug(c, SGX_DBG_NO_DEP_HW_CLAMP)};
    struct sgx2_pds_merge m = {0};
 
    /* the read the PDS samples keeps its coordinate as it is: the texture unit wraps it */

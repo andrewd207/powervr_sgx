@@ -123,7 +123,8 @@ TEST_F(sgx2_operator_test, int_of_float_is_floor_of_magnitude_times_sign)
    colour(nir_vec4(&b, t, nir_imm_float(&b, 0.0), nir_imm_float(&b, 0.0),
                    nir_imm_float(&b, 1.0)));
    ASSERT_TRUE(compile()) << out.log;
-   /* (the colour's own moves follow the last fmul: only the prefix is compared) */
+   /* (the colour's own moves follow the last fmul, which writes its lane of the colour's pair
+    * itself: only the prefix is compared) */
    const std::string expected = std::string(START) +
       "or r0, pa2, #0 [skipinv]\n"
       "limm r2, #2147483647 [skipinv]\n"
@@ -137,7 +138,7 @@ TEST_F(sgx2_operator_test, int_of_float_is_floor_of_magnitude_times_sign)
       "fmax r4, r6, r0.x\n"
       "limm r0, #1065353216 [skipinv]\n"
       "fmin r6, r4, r0.x\n"
-      "fmul r0, r2, r6\n";
+      "fmul r0, r2, r6 [h7_8=1]\n";
    EXPECT_EQ(text().substr(0, expected.size()), expected);
 }
 

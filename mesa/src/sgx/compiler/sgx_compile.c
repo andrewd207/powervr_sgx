@@ -8539,6 +8539,12 @@ static const struct debug_named_value sgx_debug_options[] = {
     "USSE2: compute uniform-only expressions in the pixel program, not once a draw into the secondary's sa values"},
    {"nocoordvec", SGX_DBG_NO_COORD_VEC,
     "USSE2: build a dependent read's computed coordinate in temporaries before its copy into pa"},
+   {"nodephwclamp", SGX_DBG_NO_DEP_HW_CLAMP,
+    "USSE2: clamp a dependent read's coordinate to the edge texels in the shader, not by the texture's own clamp-to-edge"},
+   {"nocopypa", SGX_DBG_NO_COPY_PA,
+    "USSE2: a value copied into pa (a dependent read's coordinate) is made in a temporary first, not written into pa by the instruction that computes it"},
+   {"nocopylanes", SGX_DBG_NO_COPY_LANES,
+    "USSE2: lanes copied into a pair of their own (a pack's or a pair operand's) are made elsewhere first, not written there by the instructions that compute them"},
    DEBUG_NAMED_VALUE_END,
 };
 
@@ -8552,7 +8558,7 @@ sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
    struct sgx_ctx *c = rzalloc(NULL, struct sgx_ctx);
    int ret = -1;
    memset(out, 0, sizeof(*out));
-   c->debug = debug_get_option_sgx_debug();
+   c->debug = debug_get_option_sgx_debug() | opts->debug;
    c->nir = nir;
    c->opts = opts;
    c->vary = vary;

@@ -27,6 +27,9 @@
 #include "nir_builder.h"
 #include "sgx2_isa.h"
 #include "sgx_compiler.h"
+extern "C" {
+#include "sgx_priv.h"
+}
 
 namespace {
 
@@ -2463,11 +2466,10 @@ TEST_F(sgx2_compile_test, texture_srgb_decode)
       "fmax r8, r14, r6.x\n"
       "fmax r10, r2, r6.x\n"
       "fmin r2, r8, r4.x\n"
-      "fmin r6, r10, r4.x\n"
+      "fmin r6, r10, r4.x [h7_8=1]\n"
       "pck r4.x, r0.yyyy, r0 [h7_8=3 h9_11=5 h16=1]\n"
-      "or r0, r6, #0 [skipinv]\n"
-      "or r1, r4, #0 [skipinv]\n"
-      "pck pa0, r2.zyxw, r0\n"
+      "or r7, r4, #0 [skipinv]\n"
+      "pck pa0, r2.zyxw, r6\n"
       "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
 }
@@ -2536,24 +2538,21 @@ TEST_F(sgx2_compile_test, texture_srgb_decode_unit_one_only)
       "fmax r8, r14, r6.x\n"
       "fmax r10, r2, r6.x\n"
       "fmin r2, r8, r4.x\n"
-      "fmin r6, r10, r4.x\n"
+      "fmin r6, r10, r4.x [h7_8=1]\n"
       "pck r4.x, r0.wwww, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "or r0, r2, #0 [skipinv]\n"
-      "or r1, r3, #0 [skipinv]\n"
-      "or r2, r6, #0 [skipinv]\n"
-      "or r3, r4, #0 [skipinv]\n"
-      "or r4, pa0, #0 [skipinv]\n"
-      "pck r6.x, r4.xxxx, r4 [h7_8=3 h9_11=0 h16=1]\n"
-      "pck r8.x, r4.yyyy, r4 [h7_8=3 h9_11=0 h16=1]\n"
-      "or r10, r6, #0 [skipinv]\n"
+      "or r7, r4, #0 [skipinv]\n"
+      "or r0, pa0, #0 [skipinv]\n"
+      "pck r4.x, r0.xxxx, r0 [h7_8=3 h9_11=0 h16=1]\n"
+      "pck r8.x, r0.yyyy, r0 [h7_8=3 h9_11=0 h16=1]\n"
+      "or r10, r4, #0 [skipinv]\n"
       "or r11, r8, #0 [skipinv]\n"
-      "fadd r6, r0, r10\n"
-      "pck r0.x, r4.zzzz, r4 [h7_8=3 h9_11=0 h16=1]\n"
-      "pck r8.x, r4.wwww, r4 [h7_8=3 h9_11=0 h16=1]\n"
-      "or r4, r0, #0 [skipinv]\n"
-      "or r5, r8, #0 [skipinv]\n"
-      "fadd r0, r2, r4\n"
-      "pck pa0, r6.zyxw, r0\n"
+      "fadd r4, r2, r10\n"
+      "pck r2.x, r0.zzzz, r0 [h7_8=3 h9_11=0 h16=1]\n"
+      "pck r8.x, r0.wwww, r0 [h7_8=3 h9_11=0 h16=1]\n"
+      "or r0, r2, #0 [skipinv]\n"
+      "or r1, r8, #0 [skipinv]\n"
+      "fadd r2, r6, r0\n"
+      "pck pa0, r4.zyxw, r2\n"
       "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
 }
@@ -2732,9 +2731,9 @@ TEST_F(sgx2_compile_test, refract_negative_k_sqrt_is_clamped)
 } /* namespace */
 
 /*
- * A dependent read's wrap modes are done in the shader, since smp faults past the texture's edge:
- * the texture words' modes (T0 b6-8 s, b3-5 t: 0 repeat, 1 mirror, 2 clamp) pick the arithmetic
- * put on the coordinate before the read.
+ * A dependent read's repeat and mirror are done in the shader (clamp to edge is the unit's: see
+ * clamp_is_the_units): the texture words' modes (T0 b6-8 s, b3-5 t: 0 repeat, 1 mirror, 2
+ * clamp) pick the arithmetic put on the coordinate before the read.
  */
 #define DEP_WRAP_T0_REPEAT 0x000e0e00u
 #define DEP_WRAP_T0_CLAMP  0x000e0e90u /* both axes clamp to edge */
@@ -2770,8 +2769,23 @@ TEST_F(sgx2_dep_wrap_test, repeat_takes_the_fraction)
    EXPECT_EQ(t.find("fmin"), std::string::npos) << t;
 }
 
+/* clamp to edge is the texture unit's on a dependent read too (usse2-isa.md "0x1c on hardware:
+ * the texture's wrap"): the coordinate goes to the read as it is */
+TEST_F(sgx2_dep_wrap_test, clamp_is_the_units)
+{
+   ASSERT_TRUE(compile_wrap(DEP_WRAP_T0_CLAMP)) << out.log;
+   std::string t = text();
+
+   EXPECT_EQ(t.find("ffrc"), std::string::npos) << t;
+   EXPECT_EQ(t.find("fmin"), std::string::npos) << t;
+   EXPECT_EQ(t.find("fmax"), std::string::npos) << t;
+   EXPECT_EQ(out.dep_hw_clamp, 1u);
+}
+
+/* with SGX_COMPILER_DEBUG=nodephwclamp the program clamps, as before */
 TEST_F(sgx2_dep_wrap_test, clamp_holds_the_coordinate_between_the_edge_texel_centres)
 {
+   extra_opts.debug = SGX_DBG_NO_DEP_HW_CLAMP;
    ASSERT_TRUE(compile_wrap(DEP_WRAP_T0_CLAMP)) << out.log;
    std::string t = text();
 
@@ -4390,9 +4404,15 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_pds_sample)
 #define JELLY_TIME_SCALE_X 0.05f
 #define JELLY_TIME_SCALE_Y 0.025f
 /* 42 words and 10 temps with every literal a limm (2026-12-18, a31-pds); 29 and 8 with the
- * literals and the time terms in sa and the caustics coordinate copied once (s2_coord_vec) */
-#define JELLY_FS_SEC_WORDS_MAX 29u
+ * literals and the time terms in sa and the caustics coordinate copied once (s2_coord_vec); 20
+ * and 8 with the coordinate written into its pa pair by its own words (nocopypa: 22), the pack's
+ * pairs by theirs (nocopylanes: 23) and the clamp left to the texture unit (nodephwclamp: 24) */
+#define JELLY_FS_SEC_WORDS_MAX 20u
 #define JELLY_FS_SEC_TEMPS_MAX 8u
+#define JELLY_FS_SEC_NOCOPYPA_WORDS 22u
+#define JELLY_FS_SEC_NOCOPYLANES_WORDS 23u
+#define JELLY_FS_SEC_NODEPHWCLAMP_WORDS 24u
+#define JELLY_CAUSTICS_UNIT 1u
 
 TEST_F(sgx2_jelly_test, jellyfish_fragment_hoisted)
 {
@@ -4428,6 +4448,9 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_hoisted)
    EXPECT_LE(out.n_code, JELLY_FS_SEC_WORDS_MAX) << s;
    EXPECT_LE(out.n_temps, JELLY_FS_SEC_TEMPS_MAX) << s;
    EXPECT_EQ(count_of(s, "smp.2d"), 1u) << s;
+   /* the caustics coordinate is made in its pa pair, and the unit clamps it */
+   EXPECT_EQ(s.find("or pa2"), std::string::npos) << s;
+   EXPECT_EQ(out.dep_hw_clamp, 1u << JELLY_CAUSTICS_UNIT);
 
    /* the driver's own evaluation gives the same values for another time */
    static const float other_time = 7.25f;
@@ -4446,6 +4469,48 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_hoisted)
    if (getenv("SGX2_TEST_VERBOSE"))
       fprintf(stderr, "%u words, %u temps, %u pa, %u sec values\n%s", out.n_code, out.n_temps,
               out.n_pa, out.n_sec_sa, s.c_str());
+}
+
+/* each of the three changes that took the hoisted program from 29 words to 20, turned off on its
+ * own (SGX_COMPILER_DEBUG=nocopypa, nocopylanes, nodephwclamp), gives back its words */
+class sgx2_jelly_switch_test : public sgx2_jelly_test {
+ protected:
+   std::string compile_off(uint64_t debug)
+   {
+      extra_opts.sec_sa = true;
+      extra_opts.hoist_uniforms = true;
+      extra_opts.debug = debug;
+      EXPECT_TRUE(compile_jellyfish(true)) << out.log;
+      std::string s = text();
+
+      EXPECT_LE(out.n_temps, JELLY_FS_SEC_TEMPS_MAX) << s;
+      return s;
+   }
+};
+
+TEST_F(sgx2_jelly_switch_test, nocopypa_copies_the_coordinate)
+{
+   std::string s = compile_off(SGX_DBG_NO_COPY_PA);
+
+   EXPECT_EQ(out.n_code, JELLY_FS_SEC_NOCOPYPA_WORDS) << s;
+   EXPECT_NE(s.find("or pa2"), std::string::npos) << s;
+}
+
+TEST_F(sgx2_jelly_switch_test, nocopylanes_copies_the_pack_pairs)
+{
+   std::string s = compile_off(SGX_DBG_NO_COPY_LANES);
+
+   EXPECT_EQ(out.n_code, JELLY_FS_SEC_NOCOPYLANES_WORDS) << s;
+   EXPECT_EQ(s.find("or pa2"), std::string::npos) << s;
+}
+
+TEST_F(sgx2_jelly_switch_test, nodephwclamp_clamps_in_the_program)
+{
+   std::string s = compile_off(SGX_DBG_NO_DEP_HW_CLAMP);
+
+   EXPECT_EQ(out.n_code, JELLY_FS_SEC_NODEPHWCLAMP_WORDS) << s;
+   EXPECT_EQ(out.dep_hw_clamp, 0u);
+   EXPECT_NE(s.find("fmin"), std::string::npos) << s;
 }
 
 /* the same without hoisting (hoist_uniforms off, as SGX_COMPILER_DEBUG=nohoist): the time terms

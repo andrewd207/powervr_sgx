@@ -126,6 +126,9 @@ struct sgx2_blend {
 
 struct sgx_compile_options {
    const struct sgx_layout *layout; /* NULL: the compiler's own numbering */
+   /* SGX_COMPILER_DEBUG flags (sgx_priv.h enum sgx_debug) added to the environment's: a test
+    * turns one change off for one compile */
+   uint64_t debug;
    /* code for the SGX530 (ISA.md "SGX530"): the float 3-source and dot
     * classes with h21 (a count) set, repeats only where every operand
     * steps, two-source min/max, sqrt and saturate lowered, and none of
@@ -630,6 +633,10 @@ struct sgx_shader {
    bool uniform_folded;
    /* the units whose texture words a dependent read took (bit n: unit n) */
    uint32_t dep_tex_read;
+   /* the units whose dependent reads leave a clamp-to-edge axis to the texture's own wrap (bit n:
+    * unit n; the in-shader clamp is not in the words): a program for other wrap words is not
+    * this one (the driver's spec key holds T0, and spec_shape this mask) */
+   uint32_t dep_hw_clamp;
    /* with dep_state_sa: the words the draw's secondary program writes to sa registers
     * dep_sa_base.., in order (zeros in a trial compile) */
    unsigned dep_sa_base, n_dep_sa;

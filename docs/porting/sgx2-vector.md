@@ -749,8 +749,10 @@ takes bank o (the probes above; both used); the float classes have no repeat
 
 ## Discard and the pixel kill (ideas-logo-shadow)
 
-**Status: PC side, compiler form and probe written; nothing here has run on the
-tablet.** The failing object is glmark2's `ideas-logo-shadow.frag`:
+**Status: probe partly run on the tablet (2026-12-18, "Tablet results" below): the p1
+test alone does not kill, nor does atst8 on p1 under the opaque pass type, and atst8 under
+pass type 4 timed the GPU out; the kill is not settled.** The failing object is glmark2's
+`ideas-logo-shadow.frag`:
 
     uniform sampler2D tex;
     void main() {
@@ -853,3 +855,41 @@ The stock compiler's test word uses aluop 2 and `h12_15 = 12`/`chan = 1`; P1
 should be run with both that word and our one-lane word, to confirm the one-lane
 form writes p1 the same way. The capture of the stock driver (capture-queue,
 a31-glsh) is the direct check of what replaces the nop.
+
+### Tablet results (2026-12-18)
+
+How it ran: `mesa/tests/sgx_discard544.c` draws the probe's quad (64x64 pbuffer, clear
+(0, 0, 0, 0), `v.x` 0..1, red) and reads the target back; the driver's kill finalizer
+(`sgx_program.c`, `usse2_kill_finalize`, reached only under `SGX_COMPILER_DEBUG=killp1`)
+puts the probe's word in, picked by `SGX_KILL_PROBE`, with `SGX_KILL_PASS` setting the
+draw's ISPA pass type. Before the atst8 it writes its two sa operands, `limm sa3,
+#0xe00f` (depth ALWAYS, no write) and `limm sa4, #0xee00` (alpha ALWAYS), the ES1 values of
+docs/STATE.md, so the word's own depth and alpha tests pass. The module was
+powervr_sgx-cmb8.ko, the libraries a31-kill's musl build
+(the project tree's `research/runs-2026-12-18/kill`: run.sh, one.sh, res/).
+
+The compiled program (11 words): `fa440700`, `or r0, pa0`, `limm r2, #0.5`,
+`test.fsub.ge p1, r0, r2 [h12_15=8]`, the feedback `nop` (word 4), the red as limms, `pck
+pa0`, and `or o0, pa0, #0 [end]` last (the colour move carries the end, there is no
+`nop [end]`).
+
+| probe | words at the feedback point | pass type | pixels (left half / right half of 2048 each) | reading |
+|---|---|---|---|---|
+| P0 | no discard | 0 | 2048 red / 2048 red | baseline, as expected |
+| P1 | `nop` (the compiled program) | 0 | 2048 red / 2048 red | **H2: the p1 test alone does not kill** (hardware) |
+| P2 | limm sa3, limm sa4, `f0000184 f9300006` (no predicate) | 0 | 2048 red / 2048 red | the control: no kill, no fault |
+| P3 | limm sa3, limm sa4, `f0000184 f9300406` (p1) | 0 | 2048 red / 2048 red | no kill under the opaque pass type |
+| P3 | the same | 4 | 2048 red / 1024 red, 1024 clear | **the job timed out on both cores and the GPU was reset**; the frame is not a result |
+
+The P3 run under pass type 4 stopped the probe (the run rule: stop on a GPU hang). The
+tablet recovered (`microkernel started again`), the module unloaded cleanly. Not run:
+P3 under pass type 1, P3 without the sa limms, P4 (the ES1 placement: the final `or o0,
+pa0 [end]` replaced by `atst8 o0, p0.nw, pa0, sa3, sa4 [end]` on p1, `f0000184 f9340405`;
+the finalizer builds it under `SGX_KILL_PROBE=p4`), P5 and P6.
+
+What this settles: the stock form's p1 test is not itself the kill (H1 and H4 are out),
+and the SGX545's atst8 word does not kill under pass type 0 here. Whether pass type 4's
+time-out comes from the word (a feedback the ISP waits for and never gets, like the
+SGX545's lines), from the missing two-phase split (P5), or from the sa operands is open.
+The stock driver capture (capture-queue, a31-glsh) is the cheaper next step than more
+blind words.

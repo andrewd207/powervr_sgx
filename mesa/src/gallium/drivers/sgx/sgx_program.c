@@ -5263,6 +5263,208 @@ lower_es2_mag(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/*
+ * The discard's kill (docs/porting/sgx2-vector.md, "Discard and the pixel kill"): the compiler
+ * leaves the keep predicate in p1 and a nop at the feedback point; the driver puts the
+ * visibility test there. atst8's fields (docs/STATE.md "Alpha test (ES1)", the SGX545's;
+ * the SGX544 keeps the special class's encoding):
+ *   low:  l0-6 and l7-13 the two sa operands (the depth word, then the alpha word), l14-20
+ *         the colour source, l21-27 the destination, l28-31 the sa bank (0xf)
+ *   high: h0-1 the destination bank, h2 the colour source in pa, h3 sel36, h6 write p0,
+ *         h9-10 the kill predicate, h18 end; the rest the opcode (not decoded)
+ *
+ * Not settled on the SGX544: only programs compiled with SGX_COMPILER_DEBUG=killp1 reach this,
+ * as the kill probe. SGX_KILL_PROBE=p1|p2|p3|p4 picks the form (enum usse2_kill_form, p3 by
+ * default), SGX_KILL_NOSA leaves out the two limms of the sa operands, SGX_KILL_SEL36 sets
+ * h3, SGX_KILL_PASS=N (sgx_draw544.c) the draw's ISPA pass type, SGX_KILL_DUMP prints the
+ * words. On the tablet (2026-12-18) p1, p2 and p3 under pass type 0 drew every pixel, and
+ * p3 under pass type 4 timed the GPU out (sgx2-vector.md, "Tablet results").
+ */
+#define USSE2_ATST8_LO_SA_B_MASK          GENMASK(6, 0)
+#define USSE2_ATST8_LO_SA_A_MASK          GENMASK(13, 7)
+#define USSE2_ATST8_LO_COLOUR_MASK        GENMASK(20, 14)
+#define USSE2_ATST8_LO_DST_MASK           GENMASK(27, 21)
+#define USSE2_ATST8_LO_SA_BANK_MASK       GENMASK(31, 28)
+#define USSE2_ATST8_LO_SA_BANK_VAL_SA     0xfu
+#define USSE2_ATST8_HI_DST_BANK_MASK      GENMASK(1, 0)
+#define USSE2_ATST8_HI_DST_BANK_VAL_O     1u
+#define USSE2_ATST8_HI_DST_BANK_VAL_PA    2u
+#define USSE2_ATST8_HI_COLOUR_PA_SHIFT    2
+#define USSE2_ATST8_HI_COLOUR_PA_FLAG     BIT(USSE2_ATST8_HI_COLOUR_PA_SHIFT)
+#define USSE2_ATST8_HI_SEL36_SHIFT        3
+#define USSE2_ATST8_HI_SEL36_FLAG         BIT(USSE2_ATST8_HI_SEL36_SHIFT)
+#define USSE2_ATST8_HI_PRED_MASK          GENMASK(10, 9)
+#define USSE2_ATST8_HI_PRED_VAL_NONE      0u
+#define USSE2_ATST8_HI_PRED_VAL_P1        2u
+#define USSE2_ATST8_HI_END_SHIFT          18
+#define USSE2_ATST8_HI_END_FLAG           BIT(USSE2_ATST8_HI_END_SHIFT)
+/* the opcode bits of the SGX545 driver's f9300406 / f9340406 without the fields above */
+#define USSE2_ATST8_HI_RAW_OPCODE         0xf9300000u
+/* the colour source and destination: pa0 (the probe plan's, the SGX545 driver's c) */
+#define USSE2_ATST8_PA                    0u
+/* the sa operands the SGX545 driver's word names: sa3 (depth), sa4 (alpha) */
+#define USSE2_ATST8_SA_DEPTH              3u
+#define USSE2_ATST8_SA_ALPHA              4u
+/* the operands' values (STATE.md "Alpha test (ES1)"): depth test ALWAYS with no write (the
+ * ISP's own test stands), alpha test ALWAYS */
+#define USSE2_ATST8_DEPTH_RAW_ALWAYS_NOWRITE 0x0000e00fu
+#define USSE2_ATST8_ALPHA_RAW_ALWAYS         0x0000ee00u
+#define USSE2_LIMM_SA_LINE                "limm sa%u, #0 [skipinv]"
+#define USSE2_NOP_LINE                    "nop"
+/* the compiled program's last word: the colour to o0 [end] */
+#define USSE2_COLOUR_END_LINE             "or o0, pa%u, #0 [skipinv end_guess]"
+/* the probe's forms (SGX_KILL_PROBE): where the kill word goes and what it is */
+enum usse2_kill_form {
+   USSE2_KILL_FORM_NOP,      /* p1: the feedback nop left as it is */
+   USSE2_KILL_FORM_NOPRED,   /* p2: atst8 with no predicate at the nop */
+   USSE2_KILL_FORM_AT_NOP,   /* p3: atst8 on p1 at the nop */
+   USSE2_KILL_FORM_AT_END,   /* p4: atst8 o0 on p1 [end] in the final colour move's place */
+};
+#define USSE2_KILL_EXTRA_WORDS 2u /* the two limms */
+
+struct usse2_kill_opts {
+   enum usse2_kill_form form;
+   bool load_sa; /* limm the two sa operands before the word */
+   bool sel36;
+};
+
+static const struct usse2_kill_opts *
+usse2_kill_opts(void)
+{
+   static struct usse2_kill_opts o;
+   static bool done;
+
+   if (!done) {
+      const char *f = getenv("SGX_KILL_PROBE");
+
+      o.form = USSE2_KILL_FORM_AT_NOP;
+      o.load_sa = true;
+      if (f && !strcmp(f, "p1"))
+         o.form = USSE2_KILL_FORM_NOP;
+      else if (f && !strcmp(f, "p2"))
+         o.form = USSE2_KILL_FORM_NOPRED;
+      else if (f && !strcmp(f, "p4"))
+         o.form = USSE2_KILL_FORM_AT_END;
+      if (getenv("SGX_KILL_NOSA"))
+         o.load_sa = false;
+      o.sel36 = getenv("SGX_KILL_SEL36") != NULL;
+      done = true;
+   }
+   return &o;
+}
+
+static bool
+usse2_line_word(const char *line, uint64_t *word)
+{
+   struct sgx2_isa_instr in;
+   char err[128];
+
+   if (!sgx2_isa_asm_line(line, &in, err, sizeof(err)))
+      return false;
+   *word = sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
+   return true;
+}
+
+static bool
+usse2_limm_sa(unsigned sa, uint32_t imm, uint64_t *word)
+{
+   struct sgx2_isa_instr in;
+   char line[64], err[128];
+
+   snprintf(line, sizeof(line), USSE2_LIMM_SA_LINE, sa);
+   if (!sgx2_isa_asm_line(line, &in, err, sizeof(err)) || in.opc != SGX2_ISA_OPC_LIMM)
+      return false;
+   in.imm = imm;
+   *word = sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
+   return true;
+}
+
+static uint64_t
+usse2_atst8(unsigned dst_bank, unsigned colour_pa, unsigned pred, bool end, bool sel36)
+{
+   uint32_t lo = FIELD_PREP(USSE2_ATST8_LO_SA_B_MASK, USSE2_ATST8_SA_ALPHA) |
+                 FIELD_PREP(USSE2_ATST8_LO_SA_A_MASK, USSE2_ATST8_SA_DEPTH) |
+                 FIELD_PREP(USSE2_ATST8_LO_COLOUR_MASK, colour_pa) |
+                 FIELD_PREP(USSE2_ATST8_LO_DST_MASK, dst_bank == USSE2_ATST8_HI_DST_BANK_VAL_PA ? colour_pa : 0) |
+                 FIELD_PREP(USSE2_ATST8_LO_SA_BANK_MASK, USSE2_ATST8_LO_SA_BANK_VAL_SA);
+   uint32_t hi = USSE2_ATST8_HI_RAW_OPCODE | FIELD_PREP(USSE2_ATST8_HI_DST_BANK_MASK, dst_bank) |
+                 USSE2_ATST8_HI_COLOUR_PA_FLAG | FIELD_PREP(USSE2_ATST8_HI_PRED_MASK, pred) |
+                 (end ? USSE2_ATST8_HI_END_FLAG : 0) | (sel36 ? USSE2_ATST8_HI_SEL36_FLAG : 0);
+
+   return (uint64_t)hi << 32 | lo;
+}
+
+/* the feedback nop's index, or -1 */
+static int
+usse2_feedback_at(const struct sgx_shader *out)
+{
+   for (unsigned i = 0; i < out->n_blocks; i++)
+      if (out->blocks[i].kind == SGX_BLOCK_FEEDBACK && out->blocks[i].at < out->n_code)
+         return out->blocks[i].at;
+   return -1;
+}
+
+/* A discarding program with its kill word in place (malloc'd, *n its words), or NULL */
+static uint64_t *
+usse2_kill_finalize(const struct sgx_shader *out, unsigned *n)
+{
+   const struct usse2_kill_opts *o = usse2_kill_opts();
+   int fb = usse2_feedback_at(out);
+   uint64_t nop, colour_end, sa[USSE2_KILL_EXTRA_WORDS], *code, kill;
+   unsigned at, k = 0, extra = o->load_sa ? USSE2_KILL_EXTRA_WORDS : 0;
+   char line[64];
+
+   if (getenv("SGX_KILL_DUMP")) {
+      fprintf(stderr, "sgx: kill: feedback at %d of %u, colour pa%u\n", fb, out->n_code,
+              out->colour_pa);
+      for (unsigned i = 0; i < out->n_code; i++)
+         fprintf(stderr, "sgx: compiled %2u: %08x %08x\n", i, (unsigned)out->code[i],
+                 (unsigned)(out->code[i] >> 32));
+   }
+   snprintf(line, sizeof(line), USSE2_COLOUR_END_LINE, out->colour_pa);
+   if (fb < 0 || !usse2_line_word(USSE2_NOP_LINE, &nop) || !usse2_line_word(line, &colour_end) ||
+       !usse2_limm_sa(USSE2_ATST8_SA_DEPTH, USSE2_ATST8_DEPTH_RAW_ALWAYS_NOWRITE, &sa[0]) ||
+       !usse2_limm_sa(USSE2_ATST8_SA_ALPHA, USSE2_ATST8_ALPHA_RAW_ALWAYS, &sa[1])) {
+      fprintf(stderr, "sgx: kill: no feedback point, or a word did not assemble\n");
+      return NULL;
+   }
+   if (out->code[fb] != nop ||
+       (o->form == USSE2_KILL_FORM_AT_END && out->code[out->n_code - 1] != colour_end)) {
+      fprintf(stderr, "sgx: kill: word %d is %016" PRIx64 " (nop %016" PRIx64 "), the last %016" PRIx64
+              " (%s %016" PRIx64 ")\n", fb, out->code[fb], nop, out->code[out->n_code - 1], line,
+              colour_end);
+      return NULL;
+   }
+   if (o->form == USSE2_KILL_FORM_NOP)
+      extra = 0;
+   code = malloc((out->n_code + extra) * sizeof(*code));
+   if (!code)
+      return NULL;
+   if (o->form == USSE2_KILL_FORM_AT_END) {
+      /* the ES1 form: the colour move to o0 [end] becomes atst8 o0, colour [end] */
+      at = out->n_code - 1;
+      kill = usse2_atst8(USSE2_ATST8_HI_DST_BANK_VAL_O, out->colour_pa, USSE2_ATST8_HI_PRED_VAL_P1,
+                         true, o->sel36);
+   } else {
+      at = fb;
+      kill = usse2_atst8(USSE2_ATST8_HI_DST_BANK_VAL_PA, USSE2_ATST8_PA,
+                         o->form == USSE2_KILL_FORM_NOPRED ? USSE2_ATST8_HI_PRED_VAL_NONE
+                                                           : USSE2_ATST8_HI_PRED_VAL_P1,
+                         false, o->sel36);
+   }
+   for (unsigned i = 0; i < out->n_code; i++) {
+      if (i == at && o->form != USSE2_KILL_FORM_NOP) {
+         for (unsigned e = 0; e < extra; e++)
+            code[k++] = sa[e];
+         code[k++] = kill;
+         continue;
+      }
+      code[k++] = out->code[i];
+   }
+   *n = k;
+   return code;
+}
+
 /* What a USSE2 program needs that the SGX544's draws don't do yet: no SA
  * load (constants read garbage), no samples, and of the varyings only F32
  * ones the PDS iterates in order (sgx544-mesa-plan.md section 4) */
@@ -5287,8 +5489,10 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
             return "it writes a one-component set: no SGX544 TA set size for that yet";
       return NULL;
    }
-   if (out->discards || out->writes_depth)
-      return "it discards or writes depth";
+   if (out->writes_depth)
+      return "it writes depth";
+   if (out->discards && usse2_feedback_at(out) < 0)
+      return "it discards with no feedback point";
    /* LOUD STUB: two sets at most (each a varying of up to 4 components, or
     * several the compiler packed into one set): the primary's data and MOVS
     * for a third DOUTI are not known (sgx544-a31.md round 34) */
@@ -5468,6 +5672,19 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       cap->shape = spec_shape(out);
       return true;
    }
+   const uint64_t *code = out->code;
+   unsigned n_code = out->n_code;
+   uint64_t *killed = NULL;
+
+   so->discards544 = !vertex && out->discards;
+   if (so->discards544) {
+      if (!(killed = usse2_kill_finalize(out, &n_code))) {
+         fprintf(stderr, "sgx: fragment shader: not drawn on this core yet: its discard's "
+                         "feedback nop or final colour move is not where the kill goes\n");
+         return false;
+      }
+      code = killed;
+   }
    so->spec.uniform_dwords = out->uniform_dwords_read;
    so->spec.uniform_folded = out->uniform_folded;
    so->spec.shape = spec_shape(out);
@@ -5475,9 +5692,14 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    memset(&so->prog, 0, sizeof(so->prog));
    simple_mtx_lock(&screen->lock);
    sgxws_code_free(ctx->hw, old_code);
-   so->prog.code = sgxws_upload_usse2(ctx->hw, vertex, out->code, out->n_code, out->n_out_regs,
+   so->prog.code = sgxws_upload_usse2(ctx->hw, vertex, code, n_code, out->n_out_regs,
                                       &so->prog.code_fprint);
    simple_mtx_unlock(&screen->lock);
+   if (killed && getenv("SGX_KILL_DUMP"))
+      for (unsigned i = 0; i < n_code; i++)
+         fprintf(stderr, "sgx: kill program %2u: %08x %08x\n", i, (unsigned)code[i],
+                 (unsigned)(code[i] >> 32));
+   free(killed);
    so->prog.vertex = vertex;
    so->prog.temps = out->n_temps;
    /* SGX_FS_TEMPS_EXTRA=N (a probe): a pixel program declares N temporaries more than it uses,

@@ -134,6 +134,12 @@ void pvrsgx_gputime_job_created(struct pvrsgx_job *job, u32 submit_type, u64 cli
 	job->gputime.submit_ns = gputime_now();
 }
 
+/* Its type's init done: for a render, the TA objects made and mapped. */
+void pvrsgx_gputime_job_inited(struct pvrsgx_job *job)
+{
+	job->gputime.init_ns = gputime_now();
+}
+
 /* Pushed to its context's scheduler queue: from here it waits for its dependencies. */
 void pvrsgx_gputime_job_queued(struct pvrsgx_job *job)
 {
@@ -210,6 +216,7 @@ static void gputime_job_end(struct pvrsgx_device *sdev, struct pvrsgx_job *job, 
 	entry.id = g->id;
 	entry.client_id = g->client_id;
 	entry.submit_ns = g->submit_ns;
+	entry.init_ns = g->init_ns;
 	entry.queued_ns = g->queued_ns;
 	entry.run_ns = g->run_ns;
 	entry.ta_start_ns = g->ta_start_ns;
@@ -238,6 +245,8 @@ static void gputime_job_end(struct pvrsgx_device *sdev, struct pvrsgx_job *job, 
 
 	spin_lock_irqsave(&ring->lock, flags);
 	ring->entries[ring->next] = entry;
+	job->gputime.slot = ring->next;
+	job->gputime.in_ring = true;
 	ring->next = (ring->next + 1) % PVRSGX_GPUTIME_RING_ENTRIES;
 	if (ring->count < PVRSGX_GPUTIME_RING_ENTRIES)
 		ring->count++;
@@ -257,6 +266,27 @@ void pvrsgx_gputime_jobs_done(struct pvrsgx_device *sdev, struct list_head *fini
 		return;
 	list_for_each_entry(job, finished, node)
 		gputime_job_end(sdev, job, ktime_get_ns());
+}
+
+/*
+ * Its hardware fence signalled (the completion path, after the SLC write-back
+ * and the import flushes): the time goes into the sample the job left, if the
+ * ring hasn't wrapped over it since.
+ */
+void pvrsgx_gputime_job_signalled(struct pvrsgx_device *sdev, struct pvrsgx_job *job, u64 now_ns)
+{
+	struct pvrsgx_gputime_ring *ring = &sdev->gputime;
+	struct pvrsgx_gputime_entry *e;
+	unsigned long flags;
+
+	if (!job->gputime.in_ring || !ring->entries)
+		return;
+	job->gputime.in_ring = false;
+	spin_lock_irqsave(&ring->lock, flags);
+	e = &ring->entries[job->gputime.slot];
+	if (e->id == job->gputime.id && e->run_ns == job->gputime.run_ns)
+		e->signal_ns = now_ns;
+	spin_unlock_irqrestore(&ring->lock, flags);
 }
 
 #if IS_ENABLED(CONFIG_DEBUG_FS)
@@ -328,11 +358,12 @@ int pvrsgx_gputime_job_times_show(struct seq_file *m, void *unused)
 	seq_puts(m, "# kind: what was submitted (render: a TA scene; render3d: no TA kick)\n");
 	seq_puts(m, "# *_ns: ktime at submit, push to the queue, run_job, TA start, TA end (0: no TA), kick, completion\n");
 	seq_puts(m, "# ticks_*: (u32)(end - start) of SGX_CR_TIMER over kick to completion; core banks only at job_timing=2\n");
-	seq_puts(m, "# id kind client cores tiles_x tiles_y ta_kicks submit_ns queued_ns run_ns ta_start_ns ta_end_ns kick_ns end_ns ticks_bank0 ticks_core0 ticks_core1\n");
+	seq_puts(m, "# init_ns: ktime when submit had made the job's objects; signal_ns: when its fence signalled (0: not seen)\n");
+	seq_puts(m, "# id kind client cores tiles_x tiles_y ta_kicks submit_ns queued_ns run_ns ta_start_ns ta_end_ns kick_ns end_ns ticks_bank0 ticks_core0 ticks_core1 init_ns signal_ns\n");
 	for (i = 0; i < count; i++) {
 		const struct pvrsgx_gputime_entry *e = &snap[i];
 
-		seq_printf(m, "%llu %s %llu %u %u %u %u %llu %llu %llu %llu %llu %llu %llu %u %u %u\n",
+		seq_printf(m, "%llu %s %llu %u %u %u %u %llu %llu %llu %llu %llu %llu %llu %u %u %u %llu %llu\n",
 			   (unsigned long long)e->id, gputime_kind_name(e->kind),
 			   (unsigned long long)e->client_id, e->cores,
 			   e->tiles_x, e->tiles_y, e->ta_kicks,
@@ -348,7 +379,9 @@ int pvrsgx_gputime_job_times_show(struct seq_file *m, void *unused)
 			   (u32)(e->end_timer[PVRSGX_GPUTIME_CORE0] -
 				 e->start_timer[PVRSGX_GPUTIME_CORE0]),
 			   (u32)(e->end_timer[PVRSGX_GPUTIME_CORE1] -
-				 e->start_timer[PVRSGX_GPUTIME_CORE1]));
+				 e->start_timer[PVRSGX_GPUTIME_CORE1]),
+			   (unsigned long long)e->init_ns,
+			   (unsigned long long)e->signal_ns);
 	}
 	kvfree(snap);
 	return 0;

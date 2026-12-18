@@ -795,8 +795,11 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 	}
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	list_for_each_entry_safe(job, tmp, &finished, node) {
+		u64 now = ktime_get_ns();
+
 		list_del_init(&job->node);
-		job_account(job, ktime_get_ns());
+		job_account(job, now);
+		pvrsgx_gputime_job_signalled(sdev, job, now);
 		trace_pvrsgx_job_done(job->type, job->hw_fence->seqno);
 		dma_fence_signal_locked(job->hw_fence);
 	}
@@ -2078,6 +2081,7 @@ static int job_create(struct drm_file *file, const struct drm_powervr_sgx_job *i
 		if (err)
 			return err;
 	}
+	pvrsgx_gputime_job_inited(job);
 
 	err = job_sync_ops(file, ja, &in->sync_ops, prev, nprev);
 	if (err)

@@ -99,6 +99,9 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
     "ES 2.0's varying limits, not ES 3.0's 16 vec4 (64 components) out of a vertex program and into a fragment one (Chromium's ES 3.0 contexts require them; the hardware's ten texture coordinate sets hold 40, and a program past them fails to link, with the reason)"},
    {"noborder", SGX_DEBUG_NO_BORDER,
     "CLAMP_TO_BORDER (and GL_CLAMP under LINEAR) clamped to the edge by the TPU, as 0.2.4 and earlier did, not the border color in the program"},
+   {"vfetch", SGX_DEBUG_VFETCH,
+    "SGX544: the vertex DMAs read F32 attributes from the vertex buffers where they are, and "
+    "16-bit indices from the index buffer, not a CPU copy of each vertex"},
    {"specpatch", SGX_DEBUG_SPEC_PATCH,
     "SGX544: a program whose uniform values alone changed gets them patched into its limms "
     "(a template found once from probe compiles), not a new compile from its NIR"},

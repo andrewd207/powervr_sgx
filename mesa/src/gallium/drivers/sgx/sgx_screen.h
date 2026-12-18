@@ -59,6 +59,8 @@
 /* (bits from 52 up, clear of the flags other branches add after 41) */
 #define SGX_DEBUG_SPEC_PATCH_SHIFT   52
 #define SGX_DEBUG_SPEC_PATCH         (1ull << SGX_DEBUG_SPEC_PATCH_SHIFT)
+#define SGX_DEBUG_VFETCH_SHIFT       53
+#define SGX_DEBUG_VFETCH             (1ull << SGX_DEBUG_VFETCH_SHIFT)
 
 extern uint64_t sgx_drv_debug;
 struct sgx_screen;

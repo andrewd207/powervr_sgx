@@ -8643,8 +8643,12 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
  * research/runs-2026-12-17/vec r3/r4: twelve chains, 1024x768, two program builds). Time grows
  * with the words, about 0.4 ms a word up to a window of 36 registers and about 0.72 from 40 to
  * 56; a program past 128 words takes 1.6 to 3 times as long a word again, whatever its window
- * (151 words at a window of 32 took 174 ms, 123 words at 28 took 44). The estimate: the words,
- * doubled past the fast window, tripled past 128.
+ * (151 words at a window of 32 took 174 ms, 123 words at 28 took 44). The window-slope check
+ * (research/runs-2026-12-17/vec w1-p24-*: the same program at windows 32, 36, 40 and 44 took
+ * 27.9, 24.6, 43.0 and 42.2 ms) puts the step past 36, and the iregs results (r06 80 words at
+ * a window of 40, 56.6 ms against 99 words at 32, 40.6 ms; r07 89 words at 44, 69.7 ms
+ * against 116 words at 36, 44.4 ms) fit a factor of nine fifths (mean 0.41 ms a word fast,
+ * 0.74 slow). The estimate: the words, nine fifths past the fast window, tripled past 128.
  *
  * A program with dependent texture reads waits on each (smp, then wdf) while other tasks run,
  * so how many tasks fit counts from a smaller window: glmark2's desktop blur (five reads)
@@ -8654,13 +8658,14 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
  * so far; a sweep of dependent reads over windows 20-36 is the tablet check.
  */
 #define S2_COST_FAST_WINDOW_REGS 36u
-#define S2_COST_SLOW_WINDOW_MUL  2u
+#define S2_COST_SLOW_NUM         9u /* nine fifths past the fast window */
+#define S2_COST_SLOW_DEN         5u
 #define S2_COST_LONG_WORDS       128u
 #define S2_COST_LONG_MUL         3u
 #define S2_COST_WINDOW_ALIGN_REGS 4u /* the driver rounds the window up to fours */
 #define S2_COST_TEX_FAST_WINDOW_REGS 24u
-#define S2_COST_TEX_SLOW_NUM     9u /* nine fifths of a word past that window */
-#define S2_COST_TEX_SLOW_DEN     5u
+#define S2_COST_TEX_SLOW_NUM     45u /* nine fifths of a word past that window, in 1/25 units */
+#define S2_COST_WORD_UNIT        25u /* a word's cost in 1/25 units */
 
 /* a pixel program's window: its temporaries and its pa, as the driver rounds it */
 static unsigned
@@ -8679,11 +8684,11 @@ s2_fast_window_of(const struct sgx_shader *a)
 static unsigned
 s2_cost(const struct sgx_shader *a)
 {
-   unsigned cost = a->n_code * S2_COST_TEX_SLOW_DEN;
+   unsigned cost = a->n_code * S2_COST_WORD_UNIT;
    if (a->dep_tex_read && s2_window_of(a) > S2_COST_TEX_FAST_WINDOW_REGS)
       cost = a->n_code * S2_COST_TEX_SLOW_NUM;
    if (s2_window_of(a) > S2_COST_FAST_WINDOW_REGS)
-      cost *= S2_COST_SLOW_WINDOW_MUL;
+      cost = cost * S2_COST_SLOW_NUM / S2_COST_SLOW_DEN;
    if (a->n_code > S2_COST_LONG_WORDS)
       cost *= S2_COST_LONG_MUL;
    return cost;

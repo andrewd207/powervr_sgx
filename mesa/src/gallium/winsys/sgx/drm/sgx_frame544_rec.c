@@ -110,9 +110,11 @@ sgx544_debug_pctl_clear(void)
 #define SGX544_NO_LOAD_ENV   "SGX_NO_LOAD"
 /* SGX_LOAD_LOG=1: each render says whether its background loads or clears */
 #define SGX544_LOAD_LOG_ENV  "SGX_LOAD_LOG"
-/* SGX_NO_REGION=1: every render walks all its tiles, not only those its draws and its
- * target's damage reach (sgx544_region_keep) */
-#define SGX544_NO_REGION_ENV "SGX_NO_REGION"
+/* SGX_REGION_KEEP=1: a render walks only the tiles its draws and its target's damage reach
+ * (sgx544_region_keep); else all of them.  Off by default: after a TA pass the 3D still loads
+ * and stores the tiles marked outside, so the marks save nothing as used (a capture of the
+ * original driver's partial render is pending) */
+#define SGX544_REGION_KEEP_ENV "SGX_REGION_KEEP"
 /* SGX544_DRAW_ISPA=<hex>: a debug override of every draw's ISP A word */
 #define SGX544_DRAW_ISPA_ENV "SGX544_DRAW_ISPA"
 /* the four dwords of a vertex stream's vec4 attribute */
@@ -1379,7 +1381,7 @@ s544_keep(struct sgxws_ctx *c, bool load, struct sgxws_tile_mask *m)
    struct sgxws_544 *s = c->s544;
    bool all = s->drawn_all || !load;
 
-   if (getenv(SGX544_NO_REGION_ENV) ||
+   if (!getenv(SGX544_REGION_KEEP_ENV) ||
        c->rt->w > SGXWS_TILE_MASK_ROW_TILES * SGXWS_TILE_MASK_TILE_PX ||
        c->rt->h > SGXWS_TILE_MASK_ROWS * SGXWS_TILE_MASK_TILE_PX || (all && !c->target.partial))
       return false;

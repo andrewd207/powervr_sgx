@@ -207,6 +207,13 @@ struct sgx_usse2_spec {
    /* the sampler view swizzles of the units, with an X format's alpha forced to 1 */
    uint16_t swz[PIPE_MAX_SAMPLERS];
    bool specialised; /* made for a draw (the words are its); false: a trial at creation */
+   /* arithmetic on uniform values is left to the program, not folded into one immediate
+    * (sgx_compile_options.no_uniform_fold): a program whose values keep changing is then
+    * patched, not compiled again (sgx_pipe_shader spec.no_uniform_fold) */
+   bool no_uniform_fold;
+   /* n_values entries: which uniform components' values are their own (not a special constant
+    * the compiler treats alike wherever it is): sgx_compile_options.uniform_distinct */
+   const uint8_t *uniform_distinct;
    uint32_t tex[SGX_SPEC_TEX_UNITS][SGX_SPEC_TEX_WORDS];
    /* the draw's blend epilogue (sgx544_blend_options); disabled when the
     * program is made without one */
@@ -316,6 +323,14 @@ struct sgx_pipe_shader {
       uint64_t shape;
       /* the compiler folded arithmetic on uniform values: its words are not just literals */
       bool uniform_folded;
+      /* its values changed alone while it was folded: it is compiled from then on with the
+       * arithmetic on them in the program (sgx_usse2_spec.no_uniform_fold), so it can be patched */
+      bool no_uniform_fold;
+      /* specpatch: the signatures it made templates for, and the patches they served; a
+       * program whose new signatures cost more probe compiles than its patches save stops
+       * looking for templates (SGX_SPEC_GIVE_UP_*) and is compiled for each value set */
+      unsigned sig_builds, sig_patches;
+      bool spec_given_up;
    } spec;
    /* USSE2, SGX_DEBUG=specpatch: templates for the program's uniform value signatures,
     * patching its limms instead of compiling it again (sgx_spec_patch.h); forgotten
@@ -643,6 +658,10 @@ struct sgx_context {
        * time), patched (SGX_DEBUG=specpatch, and the time), and the probe
        * compiles that looked for a template */
       unsigned spec_compiles, spec_patches, spec_probes, spec_check_fails;
+      /* a dependent read's new texture base written to its sa word, no compile; programs
+       * compiled from then on without folding uniform arithmetic; programs that gave up on
+       * templates (sgx_pipe_shader spec.spec_given_up) */
+      unsigned spec_rebases, spec_unfolded, spec_give_ups;
       uint64_t spec_compile_ns, spec_patch_ns;
       uint64_t zc_mapped_bytes; /* copied from buffers mapped for writes */
       unsigned blit_gpu, blit_copy, blit_cpu;

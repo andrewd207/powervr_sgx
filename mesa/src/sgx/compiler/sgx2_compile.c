@@ -270,6 +270,9 @@ struct s2_ref {
    bool neg, abs;
    unsigned n;
    unsigned comp;
+   /* S2_K: 1 + the uniform component whose value it is, when that value is the component's own
+    * (sgx_compile_options.uniform_distinct); 0 for a literal and a shared value */
+   uint16_t own;
 };
 
 enum s2_ins_kind {
@@ -780,7 +783,7 @@ static bool
 s2_ref_equal(const struct s2_ref *a, const struct s2_ref *b)
 {
    return a->file == b->file && a->n == b->n && a->comp == b->comp && a->neg == b->neg &&
-          a->abs == b->abs;
+          a->abs == b->abs && a->own == b->own;
 }
 
 /* a source nothing writes after it is read: a copy of it stays good */
@@ -1050,8 +1053,14 @@ s2_uniform(struct s2_ctx *s, unsigned k)
                   o->uniform_dwords);
          return s2_ref(S2_K, S2_F32_ZERO_BITS);
       }
-      return s2_ref(S2_K, o->uniform_values && k < o->uniform_dwords ? o->uniform_values[k]
-                                                                     : S2_F32_ZERO_BITS);
+      struct s2_ref r = s2_ref(S2_K, o->uniform_values && k < o->uniform_dwords
+                                        ? o->uniform_values[k]
+                                        : S2_F32_ZERO_BITS);
+
+      /* (a value of its own is never taken for another component's or a literal's equal bits) */
+      if (o->uniform_distinct && k < o->uniform_dwords && o->uniform_distinct[k])
+         r.own = (uint16_t)(k + 1);
+      return r;
    }
    if (!s->sa_of_k[k]) {
       unsigned reg = S2_SA_FIRST_UNIFORM_REG + s->n_uniforms++;
@@ -3378,6 +3387,9 @@ s2_fold_k_alu(struct s2_ctx *s, nir_alu_instr *alu)
 
       derived |= sv->kind == S2_VAL_U || (sv->kind == S2_VAL_K && sv->uniform_derived);
    }
+   /* (no_uniform_fold: the program computes it, each uniform value a literal of its own) */
+   if (derived && s->c->opts->no_uniform_fold)
+      return false;
 
    for (unsigned ch = 0; ch < alu->def.num_components; ch++) {
       float x[S2_FOLD_SRCS_MAX];
@@ -5548,7 +5560,9 @@ s2_emit_colour(struct s2_ctx *s)
       s2_colour_finish(s);
       return;
    }
-   if (s->colour_mask == SGX2_ISA_MOVE_WMASK_VAL_XYZW && s->c->opts->cheap_colour) {
+   /* (no_uniform_fold: a colour of uniform values is packed by the program, below) */
+   if (s->colour_mask == SGX2_ISA_MOVE_WMASK_VAL_XYZW && s->c->opts->cheap_colour &&
+       !(s->c->opts->no_uniform_fold && s->uniform_dwords_read > 0)) {
       /* a constant colour (a solid fill, its uniforms the draw's immediates): packed here, one
        * limm of the word instead of four and a pack (cheap_colour) */
       uint32_t word = 0;

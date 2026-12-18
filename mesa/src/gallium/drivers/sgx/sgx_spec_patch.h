@@ -19,10 +19,15 @@
  * treats specially (1.0 folds a multiply away, gl_PointSize is clamped above
  * 511.0, zero and denormals, infinities and NaNs), and which values are equal
  * or negated equal (the compiler broadcasts equal lanes and reuses copies of
- * equal constants: s2_copy_lanes, s2_copy_find).  A value set's signature is,
- * for each uniform component the program reads, its value class and the
- * equality class of its magnitude.  Two value sets with the same signature
- * compile to the same program shape with the literals in the same words.
+ * equal constants: s2_copy_lanes, s2_copy_find).  Only the special constants
+ * are shared that way: every other value is its component's own in the
+ * program (sgx_compile_options.uniform_distinct), so which of them happen to
+ * be equal does not change it (a rotating matrix's entries that are equal in
+ * some frames and an ulp apart in others made a new signature each time).  A
+ * value set's signature is, for each uniform component the program reads, its
+ * value class and, for a special constant, the equality class of its
+ * magnitude.  Two value sets with the same signature compile to the same
+ * program shape with the literals in the same words.
  *
  * For a new signature the program is compiled twice with two different value
  * sets of that signature (fresh distinct non-special magnitudes for every
@@ -70,6 +75,10 @@ enum sgx_spec_fold {
 /* templates kept per program (LRU) and the most uniform components a signature covers */
 #define SGX_SPEC_MAX_TEMPLATES 8u
 #define SGX_SPEC_MAX_VALUES    512u
+/* a program stops looking for templates once it has built this many and they served fewer
+ * than this many patches each (sgx_usse2_specialize) */
+#define SGX_SPEC_GIVE_UP_BUILDS            16u
+#define SGX_SPEC_GIVE_UP_PATCHES_PER_BUILD 4u
 
 /* a uniform component's value class (see the file comment): exact special constants get their
  * own class, from SGX_SPEC_CLASS_SPECIAL_FIRST on, in spec_special_bits[]'s order */
@@ -137,6 +146,11 @@ struct sgx_spec_patch_cache {
    struct sgx_spec_patch entries[SGX_SPEC_MAX_TEMPLATES];
    uint64_t use_clock;
 };
+
+/* Whether a value is one of the special constants the compiler treats alike
+ * wherever it is (a value class of its own, shared between components); every
+ * other value is its component's own (sgx_compile_options.uniform_distinct). */
+bool sgx_spec_value_exact(uint32_t bits);
 
 /* The signature of values[0 .. n_values) (malloc'd in *sig).  False if too
  * many components or no memory. */

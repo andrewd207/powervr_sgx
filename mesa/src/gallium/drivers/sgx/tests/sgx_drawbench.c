@@ -406,11 +406,12 @@ enum bench_scene {
    BENCH_VALUES, /* pulsar's quads, their matrices of zeros, ones, signs, extremes */
    BENCH_REAL,   /* pulsar's quads, a real affine rotation matrix, equal-channel colour, time */
    BENCH_MAT01,  /* pulsar's quads, matrices of zeros and ones, equal-channel colour, time */
+   BENCH_FLAP,   /* pulsar's quads, a rotation with entries equal in some draws only */
    BENCH_SCENES,
 };
 
 static const char *const scene_names[BENCH_SCENES] = {"pulsar", "build", "shading", "static",
-                                                             "values", "real", "mat01"};
+                                                             "values", "real", "mat01", "flap"};
 
 struct bench {
    struct pipe_screen *screen;
@@ -683,6 +684,33 @@ set_real_matrix(struct bench *bb, unsigned n, float angle)
    m[BENCH_MAT4_C3 + BENCH_MAT4_ROW_W] = 1.0f;
 }
 
+/* the bits of the draw number that make each flapping entry equal to the one it copies */
+#define BENCH_FLAP_ENTRIES 4u
+
+/* set_real_matrix's matrix with four entries that equal another entry's value when a bit of n
+ * is set, and are an ulp away from it when clear: 16 patterns of equal values, as a normal
+ * matrix computed through an inverse has entries that are equal in some frames only */
+static void
+set_flap_matrix(struct bench *bb, unsigned n, float angle)
+{
+   static const struct {
+      uint8_t to, from;
+   } flap[BENCH_FLAP_ENTRIES] = {
+      {BENCH_MAT4_C1 + BENCH_MAT4_ROW_Z, BENCH_MAT4_C0 + BENCH_MAT4_ROW_X},
+      {BENCH_MAT4_C2 + BENCH_MAT4_ROW_X, BENCH_MAT4_C0 + BENCH_MAT4_ROW_Y},
+      {BENCH_MAT4_C2 + BENCH_MAT4_ROW_Y, BENCH_MAT4_C1 + BENCH_MAT4_ROW_Y},
+      {BENCH_MAT4_C0 + BENCH_MAT4_ROW_Z, BENCH_MAT4_C3 + BENCH_MAT4_ROW_X},
+   };
+   float *m = bb->mvp;
+
+   set_real_matrix(bb, n, angle);
+   for (unsigned i = 0; i < BENCH_FLAP_ENTRIES; i++) {
+      float v = m[flap[i].from];
+
+      m[flap[i].to] = n & BIT(i) ? v : nextafterf(v, 0.0f);
+   }
+}
+
 /* a matrix of zeros and ones (a 90-degree swap); colour and time animate it */
 static void
 set_mat01(struct bench *bb)
@@ -887,6 +915,18 @@ frame(struct bench *bb, enum bench_scene sc, unsigned f)
          draws++;
       }
       break;
+   case BENCH_FLAP:
+      p->bind_vs_state(p, bb->vs);
+      p->bind_vertex_elements_state(p, bb->velems);
+      for (unsigned i = 0; i < BENCH_PULSAR_QUADS; i++) {
+         unsigned n = f * BENCH_PULSAR_QUADS + i;
+
+         set_flap_matrix(bb, n, n * BENCH_ANGLE_STEP);
+         set_app_colour_time(bb, n);
+         draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+         draws++;
+      }
+      break;
    case BENCH_MAT01:
       p->bind_vs_state(p, bb->vs);
       p->bind_vertex_elements_state(p, bb->velems);
@@ -928,6 +968,7 @@ enum spec_check_scene {
    SPEC_CHECK_VALUES,
    SPEC_CHECK_REAL,
    SPEC_CHECK_MAT01,
+   SPEC_CHECK_FLAP,
    SPEC_CHECK_SCENES,
 };
 
@@ -935,7 +976,7 @@ static int
 check_spec_patch(struct bench *bb)
 {
    static const enum bench_scene scenes[SPEC_CHECK_SCENES] = {
-      BENCH_PULSAR, BENCH_BUILD, BENCH_VALUES, BENCH_REAL, BENCH_MAT01,
+      BENCH_PULSAR, BENCH_BUILD, BENCH_VALUES, BENCH_REAL, BENCH_MAT01, BENCH_FLAP,
    };
    uint64_t *runs[2] = {NULL, NULL};
    unsigned n[2] = {0, 0}, patches = 0, compiles = 0;
@@ -948,10 +989,11 @@ check_spec_patch(struct bench *bb)
    for (unsigned mode = 0; mode < 2; mode++) {
       struct sgx_context *ctx = sgx_context(bb->pipe);
 
+      /* mode 0 compiles every value set (nospecpatch), mode 1 patches and checks them */
       if (mode)
-         sgx_drv_debug |= SGX_DEBUG_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK;
+         sgx_drv_debug = (sgx_drv_debug & ~SGX_DEBUG_NO_SPEC_PATCH) | SGX_DEBUG_SPEC_PATCH_CHECK;
       else
-         sgx_drv_debug &= ~(SGX_DEBUG_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK);
+         sgx_drv_debug = (sgx_drv_debug & ~SGX_DEBUG_SPEC_PATCH_CHECK) | SGX_DEBUG_NO_SPEC_PATCH;
       if (!make_shaders(bb))
          return 1;
       ctx->stats.spec_patches = 0;
@@ -985,7 +1027,7 @@ check_spec_patch(struct bench *bb)
          check_fails = ctx->stats.spec_check_fails;
       }
    }
-   sgx_drv_debug &= ~(SGX_DEBUG_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK);
+   sgx_drv_debug &= ~(SGX_DEBUG_NO_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK);
    if (n[0] != n[1] || memcmp(runs[0], runs[1], n[0] * sizeof(*runs[0]))) {
       for (unsigned i = 0; i < MIN2(n[0], n[1]); i++)
          if (runs[0][i] != runs[1][i]) {
@@ -1011,7 +1053,7 @@ check_spec_patch(struct bench *bb)
              scene_probes[i]);
    /* steady-state animated scenes: nearly every draw patched */
    static const unsigned animated[] = {SPEC_CHECK_PULSAR, SPEC_CHECK_BUILD, SPEC_CHECK_REAL,
-                                       SPEC_CHECK_MAT01};
+                                       SPEC_CHECK_MAT01, SPEC_CHECK_FLAP};
    for (unsigned j = 0; j < ARRAY_SIZE(animated); j++) {
       unsigned i = animated[j];
 

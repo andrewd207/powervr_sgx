@@ -107,12 +107,15 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
    {"novfetch", SGX_DEBUG_NO_VFETCH,
     "SGX544: gather every vertex on the CPU, as before vfetch, not DMA F32 attributes from "
     "the vertex buffers' device copies and read 16-bit indices in place"},
+   {"nospecpatch", SGX_DEBUG_NO_SPEC_PATCH,
+    "SGX544: a program whose uniform values alone changed is compiled again from its NIR, not "
+    "given them patched into its limms (a template per value signature from probe compiles), "
+    "and keeps folding arithmetic on them"},
    {"specpatch", SGX_DEBUG_SPEC_PATCH,
-    "SGX544: a program whose uniform values alone changed gets them patched into its limms "
-    "(a template per value signature from probe compiles), not a new compile from its NIR"},
+    "SGX544: the default now (patch new uniform values in); kept so older run lines parse"},
    {"specpatchcheck", SGX_DEBUG_SPEC_PATCH_CHECK,
-    "SGX544: like specpatch, and compile each patched program again for its values and "
-    "report if the patched words differ"},
+    "SGX544: patch new uniform values in (over nospecpatch), and compile each patched program "
+    "again for its values and report if the patched words differ"},
    {"flushrt", SGX_DEBUG_FLUSH_RT,
     "send SGX_FLUSH_HW_RENDER_TARGET at a target's destruction (hangs a srvinit microkernel)"},
    DEBUG_NAMED_VALUE_END};

@@ -197,6 +197,7 @@ bool sgx544_tex_view_swizzle(enum pipe_format format, const uint8_t swz[4], uint
 #define SGX544_T3_SELECT_MASK            GENMASK(30, 28)
 
 #define SGX544_TEX_WORDS                 4u /* T0, T1, T2 (the base), T3: DOUTT's order */
+#define SGX544_TEX_BASE_WORD             2u /* T2's place among them: the texture's base address */
 
 /* What a sampler asks of a texture: the words need these and the level size. */
 struct sgx544_tex_state {

@@ -176,6 +176,12 @@ spec_class_category(uint8_t cls)
 }
 
 bool
+sgx_spec_value_exact(uint32_t bits)
+{
+   return spec_value_class(bits) >= SGX_SPEC_CLASS_SPECIAL_FIRST;
+}
+
+bool
 sgx_spec_signature_build(const uint32_t *values, unsigned n_values,
                          struct sgx_spec_signature *sig)
 {
@@ -194,10 +200,14 @@ sgx_spec_signature_build(const uint32_t *values, unsigned n_values,
 
    for (unsigned k = 0; k < n_values; k++) {
       uint32_t mag = values[k] & SPEC_F32_MAGNITUDE_MASK;
+      bool exact = sgx_spec_value_exact(values[k]);
       unsigned g = n_groups;
 
-      for (unsigned j = 0; j < k; j++)
-         if ((values[j] & SPEC_F32_MAGNITUDE_MASK) == mag) {
+      /* (a value that is not a special constant is its component's own in the program,
+       * sgx_compile_options.uniform_distinct: a group of its own, whatever it equals) */
+      for (unsigned j = 0; j < k && exact; j++)
+         if (sgx_spec_value_exact(values[j]) &&
+             (values[j] & SPEC_F32_MAGNITUDE_MASK) == mag) {
             g = sig->comp[j].group;
             break;
          }

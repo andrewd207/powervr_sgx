@@ -242,6 +242,16 @@ struct sgx_compile_options {
     * reads 0), so the program is made for those values. Off: the components
     * are SA registers, which the SGX544's draws cannot load yet */
    bool uniform_immediates;
+   /* with uniform_immediates: arithmetic on uniform values stays in the program (and a constant
+    * colour made from them is packed there), not folded into one immediate, so every value is
+    * its own literal and the driver can patch new values in (uniform_folded stays false) */
+   bool no_uniform_fold;
+   /* with uniform_immediates: uniform_dwords entries; a nonzero one says that component's value
+    * is its own: the program never takes it for another component's or a literal's equal bits
+    * (no shared copy or broadcast of them), so which values happen to be equal does not change
+    * the program's words, only its literals (the driver's value signatures leave equality out
+    * for these). NULL: equal bits are shared */
+   const uint8_t *uniform_distinct;
    /* USSE2: a program past its task's register window spills pairs to per-instance
     * scratch memory instead of failing (docs/porting/sgx2-spilling.md). The driver
     * must then load sgx_shader.spill_sa with the scratch base; until it does,

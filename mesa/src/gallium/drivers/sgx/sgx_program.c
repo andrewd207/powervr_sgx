@@ -5428,7 +5428,10 @@ spec_shape(const struct sgx_shader *out)
    h = shape_u32(h, out->dep_tex_read);
    h = shape_u32(h, out->dep_sa_base);
    h = shape_u32(h, out->n_dep_sa);
-   h = shape_bytes(h, out->dep_sa, MIN2(out->n_dep_sa, SGX_DEP_SA_MAX) * sizeof(out->dep_sa[0]));
+   /* (a dependent read's T2, its texture's base, is not the program's: a new one is written to
+    * its sa word alone, sgx_usse2_specialize) */
+   for (unsigned k = 0; k < MIN2(out->n_dep_sa, SGX_DEP_SA_MAX); k++)
+      h = shape_u32(h, k % SGX544_TEX_WORDS == SGX544_TEX_BASE_WORD ? 0 : out->dep_sa[k]);
    h = shape_bytes(h, out->dep_read_unit, sizeof(out->dep_read_unit));
    h = shape_u32(h, out->spill_sa);
    h = shape_u32(h, out->spill_dwords);
@@ -6273,6 +6276,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.uniform_immediates = true;
       opts.uniform_values = ctx->usse2_spec.values;
       opts.uniform_dwords = ctx->usse2_spec.n_values;
+      opts.no_uniform_fold = ctx->usse2_spec.no_uniform_fold;
+      opts.uniform_distinct = ctx->usse2_spec.uniform_distinct;
       /* a compositor's colours the cheap way (sgx_compile_options.cheap_colour): an RGBX
        * texel ORed with the alpha byte, a solid colour packed here; SGX_CHEAP_COLOUR=0 packs
        * them in the shader as before */
@@ -7037,6 +7042,51 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    return n_key;
 }
 
+/* the key words of a unit's texture (spec_key): its mask word, then T0 to T3 */
+#define SPEC_KEY_TEX_MASK_WORDS 1u
+
+/*
+ * A dependent read's state words are in sa (dep_state_sa), written by the draw's secondary from
+ * the program's sa544 words, and the code reads only T0, T1 and T3 of them (the wrap and size
+ * lowering, lower_dep_wrap): a new texture base (T2) alone is not the program's. For each unit
+ * whose key (spec_key's, key) differs from the program's only in T2 and whose words are in sa,
+ * the new base goes to its sa words and to the program's key, so the program is kept as it is.
+ * The number of units rebased.
+ */
+static unsigned
+spec_rebase_sa_textures(struct sgx_pipe_shader *so, const uint32_t *key)
+{
+   const unsigned n_quads = MIN2(so->prog.n_sa544, SGXWS_544_SA_MAX) / SGXWS_544_SA_READ_WORDS;
+   unsigned pos = so->spec.uniform_dwords, n = 0;
+
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
+      if (!(so->spec.tex_read >> u & 1))
+         continue;
+      const unsigned words = pos + SPEC_KEY_TEX_MASK_WORDS;
+      const unsigned base = words + SGX544_TEX_BASE_WORD;
+      bool others_same = key[pos] == so->spec.key[pos];
+
+      for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
+         others_same &= w == SGX544_TEX_BASE_WORD || key[words + w] == so->spec.key[words + w];
+      pos = words + SGX_SPEC_TEX_WORDS;
+      if (!others_same || key[base] == so->spec.key[base])
+         continue;
+      bool in_sa = false;
+
+      for (unsigned q = 0; q < n_quads; q++) {
+         if (so->prog.sa544_unit[q] != u)
+            continue;
+         so->prog.sa544[q * SGXWS_544_SA_READ_WORDS + SGX544_TEX_BASE_WORD] = key[base];
+         in_sa = true;
+      }
+      if (!in_sa)
+         continue;
+      so->spec.key[base] = key[base];
+      n++;
+   }
+   return n;
+}
+
 static bool
 blend_factor544(enum pipe_blendfactor f, uint8_t *out)
 {
@@ -7326,6 +7376,74 @@ spec_patch_apply(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    return up;
 }
 
+/* SGX_SPEC_SIG_LOG=1: each new value signature a program builds a template for, against its
+ * most recently used one: the components whose class changed (a sign alone, or another class)
+ * and those whose magnitude group changed, the first few named */
+DEBUG_GET_ONCE_BOOL_OPTION(spec_sig_log, "SGX_SPEC_SIG_LOG", false)
+#define SPEC_SIG_LOG_NAMED_MAX 12u
+
+/* the first component of each component's magnitude group */
+static void
+spec_sig_group_firsts(const struct sgx_spec_signature *sig, uint16_t *first)
+{
+   for (unsigned k = 0; k < sig->n_values; k++) {
+      first[k] = (uint16_t)k;
+      for (unsigned j = 0; j < k; j++)
+         if (sig->comp[j].group == sig->comp[k].group) {
+            first[k] = (uint16_t)j;
+            break;
+         }
+   }
+}
+
+static void
+spec_sig_log_new(const struct sgx_pipe_shader *so, const struct sgx_spec_signature *sig)
+{
+   const struct sgx_spec_patch *prev = NULL;
+   char named[256] = "";
+   size_t len = 0;
+   unsigned signs = 0, classes = 0, groups = 0, logged = 0;
+
+   for (unsigned i = 0; i < SGX_SPEC_MAX_TEMPLATES; i++) {
+      const struct sgx_spec_patch *e = &so->spec_patch.entries[i];
+
+      if (e->present && e->sig.n_values == sig->n_values && (!prev || e->last_use > prev->last_use))
+         prev = e;
+   }
+   if (!prev || !sig->n_values) {
+      fprintf(stderr, "sgx: specsig: %s program: first signature, %u components, %u groups\n",
+              so->prog.vertex ? "vertex" : "pixel", sig->n_values, sig->n_groups);
+      return;
+   }
+   uint16_t *fa = malloc(2 * sig->n_values * sizeof(*fa));
+
+   if (!fa)
+      return;
+   uint16_t *fb = fa + sig->n_values;
+
+   spec_sig_group_firsts(&prev->sig, fa);
+   spec_sig_group_firsts(sig, fb);
+   for (unsigned k = 0; k < sig->n_values; k++) {
+      uint8_t ca = prev->sig.comp[k].cls, cb = sig->comp[k].cls;
+      bool sign_only = (ca == SGX_SPEC_CLASS_GENERIC_POS && cb == SGX_SPEC_CLASS_GENERIC_NEG) ||
+                       (ca == SGX_SPEC_CLASS_GENERIC_NEG && cb == SGX_SPEC_CLASS_GENERIC_POS);
+      bool group = fa[k] != fb[k];
+
+      signs += ca != cb && sign_only;
+      classes += ca != cb && !sign_only;
+      groups += group;
+      if ((ca != cb || group) && logged < SPEC_SIG_LOG_NAMED_MAX && len < sizeof(named)) {
+         len += snprintf(named + len, sizeof(named) - len, " k%u:%u>%u/g%u>%u", k, ca, cb, fa[k],
+                         fb[k]);
+         logged++;
+      }
+   }
+   free(fa);
+   fprintf(stderr, "sgx: specsig: %s program: new signature, %u components: %u sign flips, "
+                   "%u other class changes, %u group changes:%s\n",
+           so->prog.vertex ? "vertex" : "pixel", sig->n_values, signs, classes, groups, named);
+}
+
 bool
 sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
 {
@@ -7336,7 +7454,16 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
    uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * (1 + SGX_SPEC_TEX_WORDS) +
                  SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS];
    unsigned n_key = 0;
-   struct sgx_usse2_spec spec = {.values = cb, .n_values = avail, .specialised = true};
+   struct sgx_usse2_spec spec = {.values = cb, .n_values = avail, .specialised = true,
+                                 .no_uniform_fold = so->spec.no_uniform_fold};
+   /* every value but a special constant is its component's own: which of them happen to be
+    * equal does not change the program (a value signature leaves that out), and the probes'
+    * values, of the same classes, have the same marks */
+   uint8_t distinct[SGX_MAX_CONST_K];
+
+   for (unsigned k = 0; k < avail; k++)
+      distinct[k] = !sgx_spec_value_exact(cb[k]);
+   spec.uniform_distinct = cb ? distinct : NULL;
 
    if (stage == MESA_SHADER_FRAGMENT) {
       sgx544_blend_options(ctx, &spec.blend);
@@ -7379,29 +7506,52 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
                        so->vary->point_size == fs_vary->point_size);
 
    n_key = spec_key(so, &spec, cb, avail, key);
+   /* a new texture base for a dependent read whose words are in sa: written there, the
+    * program kept (its words don't hold the base) */
+   if (layout_same && so->kind == SGX_SHADER_COMPILED && so->spec.key && so->spec.n_key == n_key &&
+       so->spec.uniform_dwords <= n_key)
+      ctx->stats.spec_rebases += spec_rebase_sa_textures(so, key);
    if (layout_same && so->spec.key && so->spec.n_key == n_key &&
        !memcmp(so->spec.key, key, n_key * sizeof(*key)))
       return so->kind == SGX_SHADER_COMPILED;
 
-   /* SGX_DEBUG=specpatch: only the uniform values changed, and the program has a template
-    * (or a marked non-patchable signature) for their signature */
+   /* specpatch (the default; SGX_DEBUG=nospecpatch is off): only the uniform values changed,
+    * and the program has a template (or a marked non-patchable signature) for their signature */
    unsigned u = so->spec.uniform_dwords;
    bool values_only = layout_same && so->kind == SGX_SHADER_COMPILED && so->spec.key &&
                       so->spec.n_key == n_key && u <= n_key &&
                       !memcmp(so->spec.key + u, key + u, (n_key - u) * sizeof(*key));
-   bool patch_on = (sgx_drv_debug & (SGX_DEBUG_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK)) != 0;
+   bool patch_on = !(sgx_drv_debug & SGX_DEBUG_NO_SPEC_PATCH) ||
+                   (sgx_drv_debug & SGX_DEBUG_SPEC_PATCH_CHECK);
 
-   if (patch_on && values_only && !so->spec.uniform_folded && cb && u > 0 && u <= avail &&
-       u <= SGX_SPEC_MAX_VALUES) {
+   /* new signatures that their patches don't pay for (two probe compiles each, and a compile
+    * when the template's shape is not the program's): compiled from now on, no more probes */
+   if (patch_on && values_only && !so->spec.spec_given_up &&
+       so->spec.sig_builds >= SGX_SPEC_GIVE_UP_BUILDS &&
+       so->spec.sig_patches < so->spec.sig_builds * SGX_SPEC_GIVE_UP_PATCHES_PER_BUILD) {
+      so->spec.spec_given_up = true;
+      ctx->stats.spec_give_ups++;
+      sgx_spec_patch_cache_free(&so->spec_patch);
+      fprintf(stderr, "sgx: SGX544: a %s program is compiled again for each change of its uniform "
+                      "values: %u value signatures served %u patches\n",
+              so->prog.vertex ? "vertex" : "pixel", so->spec.sig_builds, so->spec.sig_patches);
+   }
+
+   if (patch_on && values_only && !so->spec.uniform_folded && !so->spec.spec_given_up && cb &&
+       u > 0 && u <= avail && u <= SGX_SPEC_MAX_VALUES) {
       struct sgx_spec_signature sig;
 
       if (sgx_spec_signature_build(cb, u, &sig)) {
          struct sgx_spec_patch *t = sgx_spec_patch_cache_lookup(&so->spec_patch, &sig);
 
          if (!t) {
+            if (debug_get_option_spec_sig_log())
+               spec_sig_log_new(so, &sig);
             t = sgx_spec_patch_cache_insert(&so->spec_patch, &sig);
-            if (t)
+            if (t) {
                spec_patch_build_for(ctx, so, &spec, fs_vary, t);
+               so->spec.sig_builds++;
+            }
          }
          if (t && t->ok && t->n_values <= avail && so->spec.uniform_dwords <= avail) {
             if (t->shape != so->spec.shape)
@@ -7417,12 +7567,19 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
                memcpy(so->spec.key, key, n_key * sizeof(*key));
                ctx->stats.spec_patches++;
                ctx->stats.spec_patch_ns += os_time_get_nano() - t0;
+               so->spec.sig_patches++;
                sgx_spec_signature_free(&sig);
                return true;
             }
          }
          sgx_spec_signature_free(&sig);
       }
+   }
+   /* its values changed alone, but the program folded arithmetic on them: from now on the
+    * program does that arithmetic, so its next new values can be patched in */
+   if (patch_on && values_only && so->spec.uniform_folded && !so->spec.no_uniform_fold) {
+      so->spec.no_uniform_fold = spec.no_uniform_fold = true;
+      ctx->stats.spec_unfolded++;
    }
 
    /* made again, for these values */

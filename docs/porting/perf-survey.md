@@ -157,6 +157,11 @@ cmb3 did not have the ring. a31-prof carries the a31-gputime commits
 
     id kind client cores tiles_x tiles_y ta_kicks submit_ns queued_ns run_ns
     ta_start_ns ta_end_ns kick_ns end_ns ticks_bank0 ticks_core0 ticks_core1
+    init_ns signal_ns
+
+The last two (since a31-overlap bb321ab5) are when submit had made the job's
+objects and when the completion path signalled its fence (0: not seen); see
+ta-3d-overlap.md §9.
 
 From these, for one glmark2 scene (`jt-summary.awk` in the plan's directory):
 

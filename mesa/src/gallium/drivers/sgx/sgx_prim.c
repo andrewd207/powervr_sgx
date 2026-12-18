@@ -5,11 +5,85 @@
 
 /* The primitives the hardware doesn't have as lists, drawn as lists on the
  * CPU (sgx_draw.c's expanded_count/expanded_vertex, sgx_draw544.c's
- * sgx_prim_expand: a strip or fan as one triangle list's indices). */
+ * sgx_prim_expand: a strip or fan as one triangle list's indices), and the
+ * split of a draw longer than the hardware's index limit into pieces
+ * (sgx_prim_split, sgx_prim_piece_fit). */
+
+#include <stdlib.h>
 
 #include "sgx_prim.h"
 
 #include "util/u_prim.h"
+
+/* expanded-list indices one primitive instance takes */
+#define SGX_PRIM_POINT_INDICES    1u
+#define SGX_PRIM_LINE_INDICES     2u
+#define SGX_PRIM_TRIANGLE_INDICES 3u
+#define SGX_PRIM_QUAD_INDICES     6u
+
+/* the most vertices 16-bit indices can name in a piece (0xffff values) */
+#define SGX_PRIM_FIT_MAX_VERTICES 0xffffu
+
+/* sgx_prim_piece_fit's compaction hash: slots at least twice the vertices,
+ * and a slot holds the local index + bias (0 is empty) */
+#define SGX_PRIM_FIT_HASH_MIN_SLOTS     4u
+#define SGX_PRIM_FIT_HASH_SLOTS_FACTOR  2u
+#define SGX_PRIM_FIT_HASH_MUL           2654435761u
+#define SGX_PRIM_FIT_SLOT_EMPTY         0u
+#define SGX_PRIM_FIT_SLOT_BIAS          1u
+
+/* expanded-list indices one primitive instance takes, 0 for a mode that is
+ * not drawn as lists here */
+static unsigned
+prim_list_indices(enum mesa_prim mode)
+{
+   switch (mode) {
+   case MESA_PRIM_POINTS:
+      return SGX_PRIM_POINT_INDICES;
+   case MESA_PRIM_LINES:
+   case MESA_PRIM_LINE_STRIP:
+   case MESA_PRIM_LINE_LOOP:
+      return SGX_PRIM_LINE_INDICES;
+   case MESA_PRIM_TRIANGLES:
+   case MESA_PRIM_TRIANGLE_STRIP:
+   case MESA_PRIM_TRIANGLE_FAN:
+   case MESA_PRIM_POLYGON:
+      return SGX_PRIM_TRIANGLE_INDICES;
+   case MESA_PRIM_QUADS:
+   case MESA_PRIM_QUAD_STRIP:
+      return SGX_PRIM_QUAD_INDICES;
+   default:
+      return 0;
+   }
+}
+
+/* primitive instances a trimmed draw has */
+static unsigned
+prim_instances(enum mesa_prim mode, unsigned count)
+{
+   switch (mode) {
+   case MESA_PRIM_POINTS:
+      return count;
+   case MESA_PRIM_LINES:
+      return count / SGX_PRIM_LINE_INDICES;
+   case MESA_PRIM_LINE_STRIP:
+      return count - 1u;
+   case MESA_PRIM_LINE_LOOP:
+      return count;
+   case MESA_PRIM_TRIANGLES:
+      return count / SGX_PRIM_TRIANGLE_INDICES;
+   case MESA_PRIM_TRIANGLE_STRIP:
+   case MESA_PRIM_TRIANGLE_FAN:
+   case MESA_PRIM_POLYGON:
+      return count - 2u;
+   case MESA_PRIM_QUADS:
+      return count / 4u;
+   case MESA_PRIM_QUAD_STRIP:
+      return count / 2u - 1u;
+   default:
+      return 0;
+   }
+}
 
 /* how many vertices the list has (the count already trimmed to whole
  * primitives) */
@@ -84,4 +158,101 @@ sgx_prim_expand(enum mesa_prim mode, unsigned count, uint32_t *out)
    for (unsigned i = 0; i < n; i++)
       out[i] = sgx_expanded_vertex(mode, i, n);
    return n;
+}
+
+unsigned
+sgx_prim_split(enum mesa_prim mode, unsigned count, unsigned max_indices,
+               struct sgx_prim_split_piece *out, unsigned max_pieces)
+{
+   unsigned per_prim = prim_list_indices(mode), prims, per_piece;
+   uint64_t total;
+
+   if (!per_prim || !max_indices || !u_trim_pipe_prim(mode, &count))
+      return 0;
+   prims = prim_instances(mode, count);
+   if (!prims || per_prim > max_indices || (uint64_t)prims * per_prim > UINT32_MAX)
+      return 0;
+   per_piece = max_indices / per_prim;
+   total = ((uint64_t)prims + per_piece - 1u) / per_piece;
+   if (total > UINT32_MAX)
+      return 0;
+   for (unsigned p = 0; p < (unsigned)total; p++) {
+      unsigned first = p * per_piece;
+      unsigned n = prims - first < per_piece ? prims - first : per_piece;
+
+      if (out && p < max_pieces) {
+         out[p].list_first = first * per_prim;
+         out[p].list_count = n * per_prim;
+         out[p].prim_first = first;
+         out[p].prim_count = n;
+      }
+   }
+   return (unsigned)total;
+}
+
+struct sgx_prim_piece_verts
+sgx_prim_piece_fit(const uint32_t *src, unsigned count, unsigned max_indices,
+                   uint16_t *indices, uint32_t *unique)
+{
+   struct sgx_prim_piece_verts out = {0};
+   uint32_t lo = UINT32_MAX, hi = 0;
+   uint64_t span;
+
+   if (!count || count > max_indices || count > SGX_PRIM_FIT_MAX_VERTICES)
+      return out;
+   for (unsigned i = 0; i < count; i++) {
+      if (src[i] < lo)
+         lo = src[i];
+      if (src[i] > hi)
+         hi = src[i];
+   }
+   span = (uint64_t)hi - lo + 1u;
+   if (span <= max_indices) {
+      out.first = lo;
+      out.n_verts = (unsigned)span;
+      out.compact = false;
+      for (unsigned i = 0; i < count; i++)
+         indices[i] = (uint16_t)(src[i] - lo);
+      return out;
+   }
+
+   unsigned cap = SGX_PRIM_FIT_HASH_MIN_SLOTS;
+
+   while ((uint64_t)cap < (uint64_t)count * SGX_PRIM_FIT_HASH_SLOTS_FACTOR)
+      cap *= 2u;
+   uint32_t *keys = malloc((size_t)cap * sizeof(*keys));
+   uint32_t *slots = calloc((size_t)cap, sizeof(*slots));
+   unsigned n_unique = 0;
+
+   if (!keys || !slots) {
+      free(keys);
+      free(slots);
+      return out;
+   }
+   for (unsigned i = 0; i < count; i++) {
+      uint32_t key = src[i];
+      unsigned slot = (key * SGX_PRIM_FIT_HASH_MUL) & (cap - 1u);
+
+      for (;;) {
+         if (slots[slot] == SGX_PRIM_FIT_SLOT_EMPTY) {
+            keys[slot] = key;
+            slots[slot] = n_unique + SGX_PRIM_FIT_SLOT_BIAS;
+            unique[n_unique] = key;
+            indices[i] = (uint16_t)n_unique;
+            n_unique++;
+            break;
+         }
+         if (keys[slot] == key) {
+            indices[i] = (uint16_t)(slots[slot] - SGX_PRIM_FIT_SLOT_BIAS);
+            break;
+         }
+         slot = (slot + 1u) & (cap - 1u);
+      }
+   }
+   free(keys);
+   free(slots);
+   out.first = 0;
+   out.n_verts = n_unique;
+   out.compact = true;
+   return out;
 }

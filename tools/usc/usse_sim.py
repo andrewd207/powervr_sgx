@@ -856,11 +856,46 @@ def compare(code_a, code_b, disasm_tool, runs, seed, outs):
     return 0
 
 
+# The cost notes: what the tablet measured of a pixel program's time (no timing is modelled,
+# only this estimate; the compiler's s2_cost is the same model). From the register sweep
+# (research/runs-2026-12-17/vec r3/r4/s3): time follows the words, about 0.4 ms a word up to a
+# window of 36 registers and 0.72 from 40 to 56; past about 128 words a word costs 1.6 to 3
+# times as much again, whatever the window (an instruction fetch or cache limit, probable). A
+# program with dependent texture reads (smp then wdf) slows past a window of 24 instead: the
+# desktop blur ran 0.63 ms a word at 24 and 1.12 at 28 (r5, r6, s6). Relative units.
+COST_FAST_WINDOW_REGS = 36
+COST_TEX_FAST_WINDOW_REGS = 24
+COST_SLOW_WINDOW_MUL = 2
+COST_TEX_SLOW_WINDOW_MUL = 9 / 5
+COST_LONG_WORDS = 128
+COST_LONG_MUL = 3
+
+
+def cost(words, window, dep_reads):
+    """the estimate for a pixel program of words at a window, with dependent reads or not"""
+    c = float(words)
+    if dep_reads and window > COST_TEX_FAST_WINDOW_REGS:
+        c *= COST_TEX_SLOW_WINDOW_MUL
+    if window > COST_FAST_WINDOW_REGS:
+        c *= COST_SLOW_WINDOW_MUL
+    if words > COST_LONG_WORDS:
+        c *= COST_LONG_MUL
+    return c
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()
     if sys.argv[1:] == ["--self-test"]:
         sys.exit(1 if self_test() else 0)
+    if sys.argv[1:2] == ["--cost"]:
+        # --cost A.code DISASM WINDOW: the estimate of the cost notes (smp marks dependent reads)
+        a = sys.argv[2:]
+        text = disasm(a[0], a[1])
+        words = sum(1 for l in text if l.strip() and not l.startswith("#"))
+        dep = any(l.split()[0].startswith("smp") for l in text if l.split())
+        print(f"words {words} window {a[2]} dependent reads {dep}: cost {cost(words, int(a[2]), dep):.0f}")
+        sys.exit(0)
     if sys.argv[1:2] == ["--compare"]:
         # --compare A.code B.code DISASM [RUNS]
         a = sys.argv[2:]

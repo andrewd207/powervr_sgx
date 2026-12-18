@@ -573,6 +573,8 @@ struct sgxws_dev_options {
    bool fprint;           /* SGX_DEBUG=fprint: log one sgx: fprint line per job */
    bool nosubmit;         /* SGX_DEBUG=nosubmit: build every frame, never kick it */
    bool host_time;        /* SGX_DEBUG=hosttime: time the frame's host phases */
+   bool no_region_reuse;  /* SGX_DEBUG=norgncache: an SGX544 frame builds its region array afresh */
+   bool no_streams_reuse; /* SGX_DEBUG=nostreamcache: and its tile streams */
 };
 
 /* fd: the GPU's kernel driver; opts may be NULL */

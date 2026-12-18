@@ -86,6 +86,9 @@ struct sgxws_dev {
    bool fprint;   /* SGX_DEBUG=fprint: log a fingerprint per job */
    bool nosubmit; /* SGX_DEBUG=nosubmit: build frames, never kick them */
    bool host_time; /* SGX_DEBUG=hosttime: time the frame's host phases (ctx->ns_host) */
+   /* SGX_DEBUG=norgncache, nostreamcache: an SGX544 frame like the last builds its region
+    * array, its tile streams afresh (sgx544_frame.reuse_region, reuse_streams) */
+   bool no_region_reuse, no_streams_reuse;
    unsigned ta_split; /* sgxws_dev_options */
    /* buffers allocated; of those, the backend's cache gave; and cached ones
     * of the size passed over, still in use (SGX_STATS) */

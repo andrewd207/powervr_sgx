@@ -1988,6 +1988,8 @@ sgxws_544_build(struct sgxws_ctx *c)
       /* the region array's time is sgx544_frame_3d's own count (f->ns_region) */
       f->ns_region = 0;
       f->time_region = c->dev->host_time;
+      f->reuse_region = !c->dev->no_region_reuse;
+      f->reuse_streams = !c->dev->no_streams_reuse;
       e = sgx544_frame_3d(f);
       ht = sgxws_host_lap(c, SGXWS_HOST_PHASE_BUILD_3D, ht);
       c->ns_host[SGXWS_HOST_PHASE_BUILD_3D] -= f->ns_region;

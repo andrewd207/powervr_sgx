@@ -447,6 +447,22 @@ struct sgx544_ta_draw {
    unsigned n_vertex_pds;
 };
 
+/* The inputs of a frame's region array (sgx544_frame_3d), and of its tile streams
+ * (sgx544_frame_clear_objects): a frame whose inputs are the last one's reuses its words. */
+struct sgx544_rgn_key {
+   bool valid;
+   unsigned tiles_x, tiles_y; /* the tiling follows from them */
+   uint32_t stream_off;       /* the streams' address less the request base */
+   bool ta;                   /* a TA stage's (its first and last marks cleared) */
+   unsigned walked_tiles;     /* sgx544_region_keep's count for it */
+};
+
+struct sgx544_streams_key {
+   bool valid;
+   unsigned n_streams;
+   uint32_t isp_off; /* the object's ISP words' address less the request base */
+};
+
 struct sgx544_frame {
    /* the caller's */
    unsigned width, height;
@@ -483,12 +499,19 @@ struct sgx544_frame {
    /* SGX_DEBUG=hosttime: time_region set, sgx544_frame_3d() adds its region array's ns */
    bool time_region;
    uint64_t ns_region;
+   /* SGX_DEBUG=norgncache, nostreamcache: off, the region array and the tile streams are
+    * built afresh every frame; on, a frame like the last one keeps them (rgn_kept, streams_kept) */
+   bool reuse_region, reuse_streams;
 
    /* what the stages write, for the caller to put at va */
    uint32_t bg[SGX544_BG_WORDS];
    struct sgx544_tiling tiling;
    uint32_t rgn[SGX544_RGN_WORDS_MAX];
    uint32_t streams[SGX544_RGN_ENTRIES_MAX * SGX544_STREAM_STRIDE_WORDS];
+   /* what rgn and streams hold, kept from frame to frame (the caller's reset leaves them):
+    * the inputs they were built from, valid when they hold the whole build */
+   struct sgx544_rgn_key rgn_kept;
+   struct sgx544_streams_key streams_kept;
    unsigned n_streams;
    uint32_t object[SGX544_OBJ_WORDS];
    uint32_t secondary[SGX544_BG_SECONDARY_WORDS_MAX]; /* n_secondary words of it */

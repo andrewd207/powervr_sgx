@@ -1087,6 +1087,8 @@ sgxws_dev_create(int fd, const struct sgxws_dev_options *opts)
    d->fprint = opts->fprint;
    d->nosubmit = opts->nosubmit;
    d->host_time = opts->host_time;
+   d->no_region_reuse = opts->no_region_reuse;
+   d->no_streams_reuse = opts->no_streams_reuse;
 
    drmDevicePtr dev = NULL;
    if (!drmGetDevice2(fd, 0, &dev)) {

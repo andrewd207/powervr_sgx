@@ -1,7 +1,11 @@
 """A model of the USSE instructions the open compiler emits for integer and
 conversion code, run on one instance, from the disassembler's text.
 
-    python3 -I tools/usc/usse_sim.py PROGRAM.code pa0=1 pa4=0x10 ... [-o o4,o5]
+    python3 -I tools/usc/usse_sim.py PROGRAM.code pa0=1 pa4=0x10 ... [-o o4,o5] [--pred] [--killp1]
+
+--pred prints the predicates after the run; --killp1 reports killed or kept from p1
+(the discard hypothesis: a false p1 kills the pixel; the hardware kill is not
+modelled, it is what the tablet probe settles).
 
 The semantics are docs/ISA.md's: what is tagged hardware there is modelled as
 measured, the rest as documented (oracle) or as the compiler assumes it
@@ -1036,6 +1040,9 @@ def main():
     ap.add_argument("regs", nargs="*", help="reg=value (pa0=1, sa9=0x10, pa1=f:2.5)")
     ap.add_argument("--disasm", default="sgx-disasm")
     ap.add_argument("-o", default="o4,o5,o6,o7")
+    ap.add_argument("--pred", action="store_true", help="print p0-p3 after the run")
+    ap.add_argument("--killp1", action="store_true",
+                    help="report killed/kept from p1 (a false p1 kills: the discard hypothesis)")
     args = ap.parse_args()
     regs = {}
     for r in args.regs:
@@ -1044,6 +1051,10 @@ def main():
         regs[(m.group(1), int(m.group(2)))] = b(float(v[2:])) if v.startswith("f:") else int(v, 0) & M32
     s = Sim(regs)
     s.run(disasm(args.code, args.disasm))
+    if args.pred:
+        print("p0", int(s.p[0]), "p1", int(s.p[1]), "p2", int(s.p[2]), "p3", int(s.p[3]))
+    if args.killp1:
+        print("killed" if not s.p[1] else "kept")
     for o in args.o.split(","):
         print(o, hex(s.rd(o)[0]))
 

@@ -78,6 +78,10 @@ class sgx2_compile_test : public ::testing::Test {
       nir_store_var(&b, col, v, 0xf);
    }
 
+   /* glmark2's ideas-logo-shadow.frag (the NIR the tablet log shows) */
+   void ideas_logo_shadow();
+   uint32_t ideas_xform_bits[4] = {};
+
    bool compile()
    {
       struct sgx_compile_options opts = extra_opts;
@@ -1378,6 +1382,50 @@ tex_of(nir_builder &b, nir_variable *smp, nir_def *coord)
    return nir_build_tex_struct(&b, nir_texop_tex, tb);
 }
 
+/*
+ * glmark2's ideas scene, ideas-logo-shadow.frag:
+ *   vec2 curPos = gl_FragCoord.xy / 32.0;
+ *   vec4 color = texture2D(tex, curPos);
+ *   if (color.w < 0.5) discard;
+ *   gl_FragColor = color;
+ * The NIR is the one the tablet log shows (research/runs-2026-12-18/pfdbg/res/gw/client.log):
+ * gl_FragCoord through the y-flip uniform, a computed coordinate (a dependent read), a
+ * terminate_if on the texel's alpha, and the texel as the colour.
+ */
+void
+sgx2_compile_test::ideas_logo_shadow()
+{
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+   static const float xform[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+
+   memcpy(ideas_xform_bits, xform, sizeof(ideas_xform_bits));
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = ideas_xform_bits;
+   extra_opts.uniform_dwords = 4;
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+
+   nir_variable *u = var(nir_var_uniform, glsl_vec4_type(), "gl_FbWposYTransform", 0);
+   nir_variable *fc =
+      var(nir_var_shader_in, glsl_vec4_type(), "gl_FragCoord", VARYING_SLOT_POS);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "tex", -1);
+   nir_def *x = nir_load_var(&b, u);
+   nir_def *pos = nir_load_var(&b, fc);
+   nir_def *y = nir_fadd(&b, nir_fmul(&b, nir_channel(&b, pos, 1), nir_channel(&b, x, 0)),
+                         nir_channel(&b, x, 1));
+   nir_def *p = nir_vec4(&b, nir_channel(&b, pos, 0), y, nir_channel(&b, pos, 2),
+                         nir_channel(&b, pos, 3));
+   nir_def *coord =
+      nir_fmul(&b, nir_trim_vector(&b, p, 2), nir_imm_vec2(&b, 0.03125f, 0.03125f));
+   nir_def *c = tex_of(b, smp, coord);
+   nir_discard_if(&b, nir_flt(&b, nir_channel(&b, c, 3), nir_imm_float(&b, 0.5f)));
+   colour(c);
+}
+
 TEST_F(sgx2_compile_test, texture_sample_is_colour_move)
 {
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
@@ -1677,6 +1725,93 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_is_a_dependent_read)
    EXPECT_EQ(out.iters[0].sample, 0u);
    /* the varying's two registers, then the read's pair */
    EXPECT_EQ(out.n_pa, 4u);
+}
+
+/*
+ * glmark2's ideas scene, ideas-logo-shadow.frag: gl_FragCoord.xy / 32 samples an RGBA
+ * texture and discards alpha < 0.5. The NIR is the one the tablet log shows
+ * (research/runs-2026-12-18/pfdbg/res/gw/client.log): a computed coordinate (a
+ * dependent read) and a terminate_if on the texel's alpha. Without killp1 the
+ * backend refuses the discard.
+ */
+TEST_F(sgx2_compile_test, ideas_logo_shadow_discard_refused_by_default)
+{
+   ideas_logo_shadow();
+   EXPECT_FALSE(compile());
+   ASSERT_NE(out.log, nullptr);
+   EXPECT_NE(strstr(out.log, "USSE2: discard (whether the p1 test kills the pixel is not known)"),
+             nullptr)
+      << out.log;
+}
+
+/* with SGX_COMPILER_DEBUG=killp1 the discard is the stock compiler's form: the
+ * keep condition (alpha >= 0.5, the inverse of alpha < 0.5) tested into p1,
+ * then the feedback nop before the colour. The driver still refuses a
+ * discarding program until the kill is settled on the tablet. */
+TEST_F(sgx2_compile_test, ideas_logo_shadow_discard_killp1)
+{
+   extra_opts.killp1 = true;
+   ideas_logo_shadow();
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_TRUE(out.discards);
+   EXPECT_EQ(out.n_code1, 0u);
+   bool feedback = false;
+   for (unsigned i = 0; i < out.n_blocks; i++)
+      feedback |= out.blocks[i].kind == SGX_BLOCK_FEEDBACK;
+   EXPECT_TRUE(feedback);
+   std::string t = text();
+   EXPECT_NE(t.find("test.fsub.ge p1, "), std::string::npos) << t;
+   EXPECT_NE(t.find("\nnop\n"), std::string::npos) << t;
+}
+
+/* the comparison only the discard reads is tested into p1 itself, its keep
+ * condition inverted (v.x < 0.5 discards, so keep is v.x >= 0.5); no 1.0 / 0.0
+ * comparison value is made */
+TEST_F(sgx2_compile_test, discard_killp1_inverts_the_comparison)
+{
+   extra_opts.killp1 = true;
+   nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
+   nir_def *x = nir_load_var(&b, v);
+   nir_discard_if(&b, nir_flt_imm(&b, nir_channel(&b, x, 0), 0.5f));
+   colour(x);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_TRUE(out.discards);
+   std::string t = text();
+   EXPECT_NE(t.find("test.fsub.ge p1, "), std::string::npos) << t;
+   EXPECT_NE(t.find("\nnop\n"), std::string::npos) << t;
+   EXPECT_EQ(t.find("testmask"), std::string::npos) << t;
+}
+
+/* a comparison with another reader: the discard's own comparison is tested
+ * straight into p1 (the colour's copy of the expression is a separate NIR def,
+ * made as a testmask 1.0 / 0.0 value) */
+TEST_F(sgx2_compile_test, discard_killp1_comparison_also_used_by_colour)
+{
+   extra_opts.killp1 = true;
+   nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
+   nir_def *x = nir_load_var(&b, v);
+   nir_def *cmp = nir_flt_imm(&b, nir_channel(&b, x, 0), 0.5f);
+   nir_discard_if(&b, cmp);
+   colour(nir_vec4(&b, nir_b2f32(&b, cmp), nir_channel(&b, x, 1), nir_channel(&b, x, 2),
+                   nir_channel(&b, x, 3)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_NE(t.find("test.fsub.ge p1, "), std::string::npos) << t;
+   EXPECT_NE(t.find("testmask"), std::string::npos) << t;
+}
+
+/* an unconditional discard sets the keep predicate false */
+TEST_F(sgx2_compile_test, discard_killp1_unconditional_is_always_false_keep)
+{
+   extra_opts.killp1 = true;
+   nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
+   nir_def *x = nir_load_var(&b, v);
+   nir_discard(&b);
+   colour(x);
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_NE(t.find("test.fsub.ne p1, "), std::string::npos) << t;
+   EXPECT_NE(t.find("\nnop\n"), std::string::npos) << t;
 }
 
 /* with no words given the program is a trial (the driver compiles at creation, before any texture

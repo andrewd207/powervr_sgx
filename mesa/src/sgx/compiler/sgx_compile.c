@@ -8523,6 +8523,8 @@ static const struct debug_named_value sgx_debug_options[] = {
     "Unpack a texel that is the colour instead of moving its bytes"},
    {"nopackedcolor", SGX_DBG_NO_PACKED_COLOR,
     "Pack a uniform colour in the shader, not at upload"},
+   {"killp1", SGX_DBG_KILLP1,
+    "USSE2: compile a fragment discard into a test into p1 (keep) and a feedback nop, assuming a false p1 kills the pixel"},
    DEBUG_NAMED_VALUE_END,
 };
 

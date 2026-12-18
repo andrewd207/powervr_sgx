@@ -274,6 +274,12 @@ struct sgx_compile_options {
     * into the internal registers i0-i2, a chain kept there. On by default (off by
     * SGX_COMPILER_DEBUG=noiregs); this forces it on over noiregs */
    bool iregs;
+   /* USSE2: compile a fragment discard into the stock form (a test writing the keep
+    * predicate p1, then a feedback nop), assuming a false p1 kills the pixel. Whether the
+    * p1 test or the driver's replacement of the nop kills is not settled on the SGX544
+    * (docs/porting/cores/usse2-isa.md "discard"); off by default, and on for a test or by
+    * SGX_COMPILER_DEBUG=killp1 */
+   bool killp1;
    /* debug A/B knobs for a spilling fragment program (0: off). spill_min_pa: its pa padded
     * to at least this many with a dummy iteration of its last set (a second DOUTI);
     * spill_max_temps: it spills until its temporaries, the spill pair included, are at

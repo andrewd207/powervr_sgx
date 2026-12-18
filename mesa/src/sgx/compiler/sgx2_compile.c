@@ -36,8 +36,8 @@
  * words follow one another with no nops between a write and a read.
  *
  * What is not known fails the compile with the reason in the log: the select
- * (class 0x05), indexed uniforms, textures, loops, discard and clip
- * distances. There is no fallback.
+ * (class 0x05), indexed uniforms, textures, loops, discard (unless
+ * SGX_COMPILER_DEBUG=killp1) and clip distances. There is no fallback.
  */
 
 #include <math.h>
@@ -119,6 +119,9 @@
  */
 #define S2_TEST_H12_15_VAL_LANE0 8
 #define S2_TEST_CHAN_VAL_LANE0 0
+/* the test's pdst field (#pn): p0 for branches, p1 for a discard's keep predicate */
+#define S2_TEST_PDST_VAL_P0 0u
+#define S2_TEST_PDST_VAL_P1 1u
 #define S2_TEST_H12_15_VAL_TWO_LANES 12
 #define S2_TEST_CHAN_VAL_TWO_LANES 1
 #define S2_TESTMASK_H12_15_VAL_CORPUS 8
@@ -284,6 +287,7 @@ struct s2_ins {
    struct s2_ref dst, src[3];
    unsigned ip;
    bool spill_packed; /* an `l` spill's offset limm: the slot bytes go in its high half */
+   bool feedback; /* a discard's feedback nop (SGX_BLOCK_FEEDBACK) */
 };
 
 struct s2_vreg {
@@ -553,6 +557,10 @@ struct s2_ctx {
    uint8_t *iv_internal;
    unsigned *iv_last;
    int ireg_owner[S2_IREGS_POOL];
+   /* discard: killp1 (the stock form, SGX_COMPILER_DEBUG=killp1), the program has a
+    * discard, how many the shader has, and whether its body is one block */
+   bool killp1, discards, straight;
+   unsigned n_discards;
 };
 
 /* ------------------------------------------------------------------------
@@ -3199,6 +3207,41 @@ s2_cmp_only_for_ifs(struct s2_ctx *s, nir_alu_instr *alu, bool at_alu)
    return !list_is_empty(&alu->def.uses);
 }
 
+/* a comparison whose every use is a discard's condition: the discard tests its
+ * inverse straight into p1 (the stock compiler's discard form), and the value
+ * is never made. Only SSA sources are deferred: a register variable's value
+ * would have to be read at the discard's point, after any store between. */
+static bool
+s2_cmp_only_for_discard(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   enum sgx2_isa_test_cond cond;
+   if (!s->killp1 || !s2_cmp_cond(alu->op, &cond) || alu->def.num_components != 1)
+      return false;
+   nir_legacy_alu_dest ld = nir_legacy_chase_alu_dest(&alu->def);
+   if (!ld.dest.is_ssa || ld.fsat)
+      return false;
+   for (unsigned k = 0; k < 2; k++) {
+      nir_legacy_alu_src cs = nir_legacy_chase_alu_src(&alu->src[k], true);
+
+      if (!cs.src.is_ssa)
+         return false;
+   }
+   bool any = false;
+   nir_foreach_use_including_if (u, &alu->def) {
+      if (nir_src_is_if(u))
+         return false;
+      nir_instr *ui = nir_src_use_instr(u);
+
+      if (ui->type != nir_instr_type_intrinsic)
+         return false;
+      nir_intrinsic_op op = nir_instr_as_intrinsic(ui)->intrinsic;
+      if (op != nir_intrinsic_terminate_if && op != nir_intrinsic_demote_if)
+         return false;
+      any = true;
+   }
+   return any;
+}
+
 /* how many moves and vectors deep a sample's coordinate may be built */
 #define S2_ALIAS_DEPTH_MAX 3u
 
@@ -4113,6 +4156,8 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
    }
    if (s2_cmp_only_for_ifs(s, alu, true))
       return;
+   if (s2_cmp_only_for_discard(s, alu))
+      return;
 
    if (s2_alias_pa(s, alu))
       return;
@@ -4408,6 +4453,74 @@ s2_vertex_output(struct s2_ctx *s, nir_intrinsic_instr *in)
    }
 }
 
+static void s2_test_p(struct s2_ctx *s, unsigned pdst, enum sgx2_isa_test_cond cond,
+                      struct s2_ref a, struct s2_ref b);
+
+/*
+ * A discard, with SGX_COMPILER_DEBUG=killp1: the stock compiler's form, a test
+ * writing the keep predicate p1 (the inverted condition) and a nop at the
+ * feedback point (usse2-isa.md "discard"). The SGX545's draw-time builder
+ * replaces that nop with atst8 predicated on p1 and splits the program into
+ * two phases, a false predicate killing the pixel; whether the SGX544's p1
+ * test or a replacement of the nop kills is not settled, so the default still
+ * refuses the discard. One discard in a straight-line fragment program so far.
+ */
+static void
+s2_emit_discard(struct s2_ctx *s, nir_intrinsic_instr *in)
+{
+   struct sgx_ctx *c = s->c;
+   bool cond = in->intrinsic == nir_intrinsic_terminate_if ||
+               in->intrinsic == nir_intrinsic_demote_if;
+
+   if (!s->killp1) {
+      sgx_fail(c, "USSE2: discard (whether the p1 test kills the pixel is not known)");
+      return;
+   }
+   if (!s->straight || s->n_discards != 1 || c->stage != MESA_SHADER_FRAGMENT) {
+      sgx_fail(c, "USSE2: discard with killp1: only one discard in a straight-line "
+                  "fragment program is supported");
+      return;
+   }
+   if (cond) {
+      nir_legacy_src ls = nir_legacy_chase_src(&in->src[0]);
+      nir_alu_instr *cmp = ls.is_ssa ? nir_def_as_alu_or_null(ls.ssa) : NULL;
+      enum sgx2_isa_test_cond keep;
+
+      if (cmp && s2_cmp_only_for_discard(s, cmp)) {
+         /* the keep predicate is the comparison's inverse */
+         switch (cmp->op) {
+         case nir_op_slt:
+            keep = SGX2_ISA_TEST_COND_GE;
+            break;
+         case nir_op_sge:
+            keep = SGX2_ISA_TEST_COND_LT;
+            break;
+         case nir_op_seq:
+            keep = SGX2_ISA_TEST_COND_NE;
+            break;
+         case nir_op_sne:
+            keep = SGX2_ISA_TEST_COND_EQ;
+            break;
+         default:
+            UNREACHABLE("not a comparison s2_cmp_cond takes");
+         }
+         s2_test_p(s, S2_TEST_PDST_VAL_P1, keep, s2_alu_src(s, cmp, 0, 0),
+                   s2_alu_src(s, cmp, 1, 0));
+      } else {
+         /* a 1.0 / 0.0 (or 0 / ~0) condition: keep when it is zero */
+         s2_test_p(s, S2_TEST_PDST_VAL_P1, SGX2_ISA_TEST_COND_EQ,
+                   s2_src_comp(s, &ls, 0), s2_ref(S2_K, S2_F32_ZERO_BITS));
+      }
+   } else {
+      /* always discard: keep is false (1.0 - 1.0 is zero, not nonzero) */
+      s2_test_p(s, S2_TEST_PDST_VAL_P1, SGX2_ISA_TEST_COND_NE,
+                s2_ref(S2_K, S2_F32_ONE_BITS), s2_ref(S2_K, S2_F32_ONE_BITS));
+   }
+   struct s2_ins *nop = s2_add(s, SGX2_ISA_OPC_NOP);
+   nop->feedback = true;
+   s->discards = true;
+}
+
 static void
 s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
 {
@@ -4567,7 +4680,7 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
    case nir_intrinsic_terminate_if:
    case nir_intrinsic_demote:
    case nir_intrinsic_demote_if:
-      sgx_fail(c, "USSE2: discard (whether the p1 test kills the pixel is not known)");
+      s2_emit_discard(s, in);
       return;
    default:
       sgx_fail(c, "USSE2: no selection for intrinsic %s yet",
@@ -4607,11 +4720,11 @@ s2_br(struct s2_ctx *s, unsigned l, enum sgx2_isa_pred3 pred)
    list_addtail(&i->link, &s->ins);
 }
 
-/* test.fsub.<cond> p0, a, b (the page, "Control flow on hardware": a test
- * writes p0 and a predicate must be written before it is read) */
+/* test.fsub.<cond> p<pdst>, a, b (the page, "Control flow on hardware": a test
+ * writes its predicate and a predicate must be written before it is read) */
 static void
-s2_test_p0(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref a,
-           struct s2_ref b)
+s2_test_p(struct s2_ctx *s, unsigned pdst, enum sgx2_isa_test_cond cond,
+          struct s2_ref a, struct s2_ref b)
 {
    /* (the copies into r go before the test) */
    struct s2_ref ra = s2_lane0_r(s, a);
@@ -4619,12 +4732,19 @@ s2_test_p0(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref a,
    struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_TEST);
    i->in.alu = SGX2_ISA_TEST_ALU_FSUB;
    i->in.tcond = cond;
-   i->in.pdst = 0;
+   i->in.pdst = pdst;
    i->in.skipinv = true;
    i->in.h12_15 = S2_TEST_H12_15_VAL_LANE0;
    i->in.chan = S2_TEST_CHAN_VAL_LANE0;
    i->src[1] = ra;
    i->src[2] = rb;
+}
+
+static void
+s2_test_p0(struct s2_ctx *s, enum sgx2_isa_test_cond cond, struct s2_ref a,
+           struct s2_ref b)
+{
+   s2_test_p(s, S2_TEST_PDST_VAL_P0, cond, a, b);
 }
 
 /* an integer condition (0 / ~0) tested into p0: 1.0 / 0.0 through the
@@ -8144,6 +8264,13 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          out->n_flow++;
          break;
       default:
+         if (i->feedback) {
+            run = -1;
+            s2_block(&blocks, SGX_BLOCK_FEEDBACK, 0, here, 1);
+            util_dynarray_append_typed(&code, uint64_t, s2_encode(s, i));
+            out->n_alu++;
+            break;
+         }
          if (run < 0) {
             run = util_dynarray_num_elements(&blocks, struct sgx_block);
             s2_block(&blocks, SGX_BLOCK_CODE, 0, here, 0);
@@ -8181,6 +8308,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
     * a limm writes, the whole width of a vector), so the task's window covers what it uses */
    out->n_temps = MAX2(s->n_temps, ALIGN_POT(s->r_used, S2_LANES));
    out->n_temps_used = s->r_used;
+   out->discards = s->discards;
    out->spill_dwords = s->n_spill_slots * S2_SPILL_SLOT_DWORDS;
    out->spill_sa = s->n_spill_slots ? s->spill_sa : 0;
    out->spill_slot_bytes = s->n_spill_slots ? s->spill_slot_bytes : 0;
@@ -8387,6 +8515,7 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
    s.pair_sa = c->opts->pair_sa || sgx_debug(c, SGX_DBG_PAIR_SA);
    s.iregs = s2_iregs_on(c) && !(lean & S2_LEAN_NO_IREGS_FLAG);
    s.iregs_cross = sgx_debug(c, SGX_DBG_IREGS_CROSS);
+   s.killp1 = c->opts->killp1 || sgx_debug(c, SGX_DBG_KILLP1);
    s.texel_colour = -1;
    s.dep_colour_pa = -1;
    s.dep_raw_pa = -1;
@@ -8407,10 +8536,22 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
    s.sa_of_k = rzalloc_array(c, uint16_t, SGX_MAX_CONST_K);
    util_dynarray_init(&s.vregs, c);
    list_inithead(&s.ins);
+   s.straight = exec_list_length(&impl->body) == 1;
+   if (s.straight) {
+      nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_head(&impl->body), node);
+      s.straight = node->type == nir_cf_node_block;
+   }
    nir_foreach_block (blk, impl)
-      nir_foreach_instr (instr, blk)
+      nir_foreach_instr (instr, blk) {
          if (instr->type == nir_instr_type_tex)
             s.n_tex_instrs++;
+         else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_terminate || op == nir_intrinsic_terminate_if ||
+                op == nir_intrinsic_demote || op == nir_intrinsic_demote_if)
+               s.n_discards++;
+         }
+      }
 
    s.all_dep = c->opts->dep_force || s2_any_computed_coord(impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;

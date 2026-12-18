@@ -746,3 +746,110 @@ takes bank o (the probes above; both used); the float classes have no repeat
    texture read, a branch, the end of a task's phase)? The compiler reuses a
    movi only when nothing but movi and fmad4 came between; a clear answer would
    let it keep values there.
+
+## Discard and the pixel kill (ideas-logo-shadow)
+
+**Status: PC side, compiler form and probe written; nothing here has run on the
+tablet.** The failing object is glmark2's `ideas-logo-shadow.frag`:
+
+    uniform sampler2D tex;
+    void main() {
+        vec2 curPos = gl_FragCoord.xy / 32.0;
+        vec4 color = texture2D(tex, curPos);
+        if (color.w < 0.5) discard;
+        gl_FragColor = color;
+    }
+
+The NIR the tablet log shows (`research/runs-2026-12-18/pfdbg/res/gw/client.log`)
+is a straight-line fragment program: gl_FragCoord through the y-flip uniform, a
+computed coordinate (a dependent read), `%c = slt tex.w, 0.5`,
+`@terminate_if (%c)`, and the texel as the colour. `sgx2_compile.c`'s
+`s2_emit_intrinsic` refused every `terminate`/`terminate_if`/`demote`/`demote_if`
+with `USSE2: discard (whether the p1 test kills the pixel is not known)`.
+
+What was already there:
+
+- The SGX545 (USSE1) backend in `sgx_compile.c` supports a single discard
+  (`find_discard`, `discard`, `split_phases`): a test writing the keep predicate
+  p1 (the inverted comparison), a feedback nop, and optionally two phases.
+- The USSE2 backend supported none: the four discard intrinsics failed. A
+  discard NIR folded away (an RGB texture's alpha 1 tested < 0.666) never
+  reaches the backend and compiles as opaque.
+
+What the docs say (`docs/porting/cores/usse2-isa.md`, "discard"; `docs/ISA.md`,
+"Phases, visibility feedback and discard"):
+
+- The stock SGX544 compiler emits `test.fsub.<keep> p1` (the inverted
+  condition), then a `nop` placeholder (`00000000 f8000140`) at the feedback
+  point, then the colour; no instruction in its compiled program kills a pixel.
+  The corpus words: `if (a.x > b.y) discard` is `a0008100 488cc515` (le),
+  `if (a.x < b.y) discard` is `a0008100 488cc915` (ge), `if (a.x == b.y)
+  discard` is `a0008100 488cc295` (ne), and `if (u.x > 0.5) discard` is
+  `d003828c 48898505` (le).
+- On the SGX545 the draw-time builder replaces the nop with `atst8` predicated
+  on p1 (h9-10 = 2) and splits the program into two phases (`phas.i`, `pcoeff`,
+  the depth plane iterated into pa<n>..). A false predicate kills the pixel
+  (hardware on the SGX545; the vendor assembler never sets h10, the driver's
+  word does). The SGX544 page calls the same division of labour probable; the
+  A31 driver's finalizer was not observable from the harness. The capture
+  queue's discard item (`research/runs-2026-12-17/capture-queue.md`) asks for
+  the final uploaded words, the pixel control word and the TA/ISP state.
+
+What was implemented (`SGX_COMPILER_DEBUG=killp1`, off by default; also
+`sgx_compile_options.killp1` for the test):
+
+- The default still fails with the existing error.
+- With `killp1`, one discard in a straight-line fragment program compiles to
+  the stock compiler's form: `test.fsub.<keep> p1` (a comparison used only by
+  the discard is inverted and tested directly, no 1.0/0.0 testmask value; any
+  other 1.0/0.0 or 0/~0 condition is tested `eq p1, cond, 0`; an unconditional
+  discard tests 1.0 != 1.0, false), then a feedback `nop` (`SGX_BLOCK_FEEDBACK`)
+  before the colour, and `out.discards = true`. More than one discard, a discard
+  not in a straight-line program, or a vertex-stage discard still fails with a
+  clear error. The emitted test uses the backend's one-lane form (`h12_15 = 8`,
+  `chan = 0`, the hardware-confirmed branch form), not the stock compiler's
+  `h12_15 = 12`/`chan = 1`, so lane 1 of a pair cannot join the test.
+- The driver still refuses a program with `out.discards`
+  (`sgx_program.c:usse2_unsupported`: "it discards or writes depth"), so no
+  tablet draw changes; the flag only lets the compiler produce and inspect the
+  form.
+- The compiled ideas shader under `killp1` (37 words): the dependent read, the
+  U8 alpha byte unpacked to F32, `test.fsub.ge p1, r4, r0 [skipinv h12_15=8]`
+  (`00038100 48888905`, keep = alpha >= 0.5), the feedback `nop`
+  (`00000000 f8000140`), then the colour moves to pa0 and o0.
+- The simulator (`tools/usc/usse_sim.py`) cannot run the ideas program itself:
+  its coordinate wrap is `ffrc` with h9_11 = 7, which the simulator does not
+  model. A varying-discard shader with the same emitted form
+  (`if (v.x < 0.5) discard; gl_FragColor = v;`) does run: with `pa0 = 0.25`
+  the test sets p1 = 0 (killed under the `killp1` hypothesis), with `pa0 = 0.75`
+  p1 = 1 (kept); `--pred`/`--killp1` print this.
+
+### Tablet probe to settle the kill
+
+Inputs: a 64x64 render target cleared to (0, 0, 0, 0); one full-screen quad
+(two triangles) with a vertex shader passing `v.x = 0` at the left edge to 1 at
+the right edge (or the fragment program tests `gl_FragCoord.x` against 32.0).
+Colour written: red (1, 0, 0, 1). Run each program and read back the target.
+The left half has p1 false for `test.fsub.ge p1, v.x, 0.5`; the right half p1
+true. P1 is the compiler's current `killp1` output; P2-P5 are hand-built probe
+programs (or a driver finalizer's patch) that test the kill words themselves.
+
+| program | words around the colour | expected pixels |
+|---|---|---|
+| P0 baseline | no test, red to o0 | all red |
+| P1 test p1 + nop | `test.fsub.ge p1, ...`; `nop`; red to o0 | H1 (the p1 test kills): left clear, right red; H2 (no kill): all red; H4 (p1 true kills): left red, right clear |
+| P2 atst8, no predicate | `test` p1; `atst8 pa0, p0.nw, pa0, sa3, sa4` with h9-10 = 0 (PRED2 none); red to o0 | all red (control: the word alone does not kill) |
+| P3 atst8 on p1, no end | `test` p1; `atst8 pa0, p0.nw, pa0, sa3, sa4` with h9-10 = 2 (p1), h18 clear; red to o0 | H3 (a false p1 kills): left clear, right red; if left red and right clear, the polarity is inverted; if all red, the word does not kill |
+| P4 atst8 on p1, [end] after colour | `test` p1; red to o0 (no end); `atst8 ...` h9-10 = 2, h18 set | as P3, for the one-phase end placement |
+| P5 two phases | `phas.i #phase1, #temps4 [wait=1]`; `pcoeff pa<n>, pa<n+1>, sa4` with the PDS depth plane (source 0x22, 3 components) in pa<n>..; `test` p1; `atst8 ...` h9-10 = 2 [end]; phase 1: red to o0; `phas.i #0, #0 [end wait=7]`; ISPA pass type 4 (2 with blend) | left clear, right red if phases are required |
+| P6 ideas shader under killp1 | a 32x32 target (the shader's /32 spans 0..1) and an RGBA texture with alpha 0.25 for u < 0.5 and 0.75 for u >= 0.5; `if (color.w < 0.5) discard; gl_FragColor = color;` | H1/H3: left clear, right texture colour; H2: all texture colour |
+
+The atst8 words are the SGX545 driver's (`f0000184 | c<<21 | c<<14`,
+`f9340406` with [end], `f9300406` without; h9-10 = 2 = p1), from `docs/ISA.md`
+"What a compiler must emit to discard". The SGX544 class table keeps the
+special class's SGX545 encoding, which is why they are the first candidates;
+the probe's P2/P3 controls say whether the word is atst8 on the SGX544 at all.
+The stock compiler's test word uses aluop 2 and `h12_15 = 12`/`chan = 1`; P1
+should be run with both that word and our one-lane word, to confirm the one-lane
+form writes p1 the same way. The capture of the stock driver (capture-queue,
+a31-glsh) is the direct check of what replaces the nop.

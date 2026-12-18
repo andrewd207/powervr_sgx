@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "util/log.h"
 #include "util/simple_mtx.h"
@@ -1223,16 +1224,18 @@ sgx544_region_array(const struct sgx544_tiling *t, uint32_t stream_base, uint32_
    const unsigned mt_block_entries = SGX544_MT_BLOCK_TILES * SGX544_MT_BLOCK_TILES;
    uint32_t soff = stream_base - request_base;
    int last = -1;
+   unsigned gx = 0, gy = 0;
 
    memset(out, 0, t->entries * SGX544_RGN_ENTRY_WORDS * sizeof(*out));
    for (unsigned i = 0; i < t->entries; i++) {
-      unsigned m = i / mt_entries, j = i % mt_entries, gx = 0, gy = 0;
+      unsigned m = i / mt_entries, j = i % mt_entries;
       uint32_t *e = out + SGX544_RGN_ENTRY_WORDS * i;
 
-      /* the grid cell with that number */
-      for (unsigned c = 0; c < t->grid * t->grid; c++)
-         if (sgx544_mt_number(t->grid, c % t->grid, c / t->grid) == m)
-            gx = c % t->grid, gy = c / t->grid;
+      /* the grid cell with that number, looked for at a macrotile's first entry */
+      if (!j)
+         for (unsigned c = 0; c < t->grid * t->grid; c++)
+            if (sgx544_mt_number(t->grid, c % t->grid, c / t->grid) == m)
+               gx = c % t->grid, gy = c / t->grid;
       /* within it, blocks of SGX544_MT_BLOCK_TILES a side in rows, each block in rows */
       unsigned block = j / mt_block_entries, k = j % mt_block_entries;
       unsigned x = gx * t->mt_x + block % mt_blocks_x * SGX544_MT_BLOCK_TILES +
@@ -1398,6 +1401,17 @@ sgx544_object(const uint32_t pds_words[SGX544_OBJ_PDS_WORDS], unsigned temps, ui
 
 /* -------------------------------------------------------------- a frame */
 
+/* SGX_DEBUG=hosttime: CLOCK_MONOTONIC in ns (sgx544_frame.time_region) */
+static uint64_t
+frame_now_ns(void)
+{
+   const uint64_t ns_per_s = 1000000000ull;
+   struct timespec ts;
+
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * ns_per_s + ts.tv_nsec;
+}
+
 int
 sgx544_frame_ta(struct sgx544_frame *f)
 {
@@ -1546,14 +1560,47 @@ sgx544_frame_3d(struct sgx544_frame *f)
    };
    if (!sgx544_pixel_event_form(&pe, f->pe_form, f->pixel_event))
       return -EINVAL;
-   sgx544_region_array(t, f->va.streams, sgx544_req_base(f->va.bg_block), f->rgn);
-   /* with a TA stage the TA writes the first and last marks (the blit's
-    * arr=1 under a draw) */
-   if (f->n_kicks)
-      for (unsigned i = 0; i < t->entries; i++)
-         f->rgn[SGX544_RGN_ENTRY_WORDS * i] &=
-            ~(SGX544_RGN_W0_FIRST_FLAG | SGX544_RGN_W0_B28_FLAG | SGX544_RGN_W0_B31_FLAG);
-   f->walked_tiles = sgx544_region_keep(t, f->keep, f->keep_row_tiles, f->rgn);
+   uint64_t t0 = f->time_region ? frame_now_ns() : 0;
+   const struct sgx544_rgn_key key = {
+      .valid = true,
+      .tiles_x = t->tiles_x,
+      .tiles_y = t->tiles_y,
+      .stream_off = f->va.streams - sgx544_req_base(f->va.bg_block),
+      .ta = f->n_kicks != 0,
+   };
+   struct sgx544_rgn_key *kept = &f->rgn_kept;
+
+   /* the last frame's array when its inputs were these and it walked every tile; with its
+    * streams elsewhere (another ring slot's layout), their offsets moved by as much */
+   if (f->reuse_region && !f->keep && kept->valid && kept->tiles_x == key.tiles_x &&
+       kept->tiles_y == key.tiles_y && kept->ta == key.ta) {
+      const uint32_t moved = key.stream_off - kept->stream_off;
+
+      if (moved)
+         for (unsigned i = 0; i < t->entries; i++) {
+            uint32_t *e = f->rgn + SGX544_RGN_ENTRY_WORDS * i;
+
+            if (!(e[0] & SGX544_RGN_W0_OUTSIDE_FLAG))
+               e[SGX544_RGN_W1_WORD] += moved;
+         }
+      kept->stream_off = key.stream_off;
+      f->walked_tiles = kept->walked_tiles;
+   } else {
+      sgx544_region_array(t, f->va.streams, sgx544_req_base(f->va.bg_block), f->rgn);
+      /* with a TA stage the TA writes the first and last marks (the blit's
+       * arr=1 under a draw) */
+      if (f->n_kicks)
+         for (unsigned i = 0; i < t->entries; i++)
+            f->rgn[SGX544_RGN_ENTRY_WORDS * i] &=
+               ~(SGX544_RGN_W0_FIRST_FLAG | SGX544_RGN_W0_B28_FLAG | SGX544_RGN_W0_B31_FLAG);
+      f->walked_tiles = sgx544_region_keep(t, f->keep, f->keep_row_tiles, f->rgn);
+      /* a partial render's array is its own */
+      *kept = key;
+      kept->valid = !f->keep;
+      kept->walked_tiles = f->walked_tiles;
+   }
+   if (f->time_region)
+      f->ns_region += frame_now_ns() - t0;
    /* every core's array starts as these words (the blit's rcs=) */
    f->region_cores = sgx544_region_cores(t, f->n_kicks);
    f->job = (struct sgxws_sgx544_job){
@@ -1594,9 +1641,23 @@ sgx544_frame_clear_objects(struct sgx544_frame *f)
    if (!sgx544_tiling(f->width, f->height, &f->tiling))
       return -E2BIG;
    f->n_streams = f->tiling.tiles_x * f->tiling.tiles_y;
+   /* the last frame's streams when there were as many: the same, or (the object elsewhere)
+    * each one's words written again over the zeros it keeps */
+   if (f->reuse_streams && f->streams_kept.valid && f->streams_kept.n_streams == f->n_streams) {
+      if (f->streams_kept.isp_off != isp - base)
+         for (unsigned k = 0; k < f->n_streams; k++)
+            sgx544_stream(isp, base, f->streams + k * SGX544_STREAM_STRIDE_WORDS);
+      f->streams_kept.isp_off = isp - base;
+      return 0;
+   }
    /* (the tiles' streams only: the array has room for the largest target, 256 KiB) */
    memset(f->streams, 0, f->n_streams * SGX544_STREAM_STRIDE_WORDS * sizeof(*f->streams));
    for (unsigned k = 0; k < f->n_streams; k++)
       sgx544_stream(isp, base, f->streams + k * SGX544_STREAM_STRIDE_WORDS);
+   f->streams_kept = (struct sgx544_streams_key){
+      .valid = true,
+      .n_streams = f->n_streams,
+      .isp_off = isp - base,
+   };
    return 0;
 }

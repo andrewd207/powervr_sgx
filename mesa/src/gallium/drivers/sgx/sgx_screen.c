@@ -116,6 +116,12 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
    {"specpatchcheck", SGX_DEBUG_SPEC_PATCH_CHECK,
     "SGX544: patch new uniform values in (over nospecpatch), and compile each patched program "
     "again for its values and report if the patched words differ"},
+   {"hosttime", SGX_DEBUG_HOST_TIME,
+    "time where each frame's host time goes (draws, clears, the flush, the SGX544 frame build phase by phase, the kick, the waits) and print one sgx hosttime: line of ms a frame every 50 frames"},
+   {"norgncache", SGX_DEBUG_NO_RGN_CACHE,
+    "SGX544: build every frame's region array afresh, not keep the last frame's when the target's tiles, the streams' place and the TA stage are the same"},
+   {"nostreamcache", SGX_DEBUG_NO_STREAM_CACHE,
+    "SGX544: build every frame's tile streams afresh, not keep the last frame's when their count and the object's place are the same"},
    {"flushrt", SGX_DEBUG_FLUSH_RT,
     "send SGX_FLUSH_HW_RENDER_TARGET at a target's destruction (hangs a srvinit microkernel)"},
    DEBUG_NAMED_VALUE_END};
@@ -810,6 +816,9 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config,
       .pb_pages = debug_get_option_sgx_pb_pages(),
       .fprint = (sgx_drv_debug & (SGX_DEBUG_FPRINT | SGX_DEBUG_NOSUBMIT)) != 0,
       .nosubmit = (sgx_drv_debug & SGX_DEBUG_NOSUBMIT) != 0,
+      .host_time = (sgx_drv_debug & SGX_DEBUG_HOST_TIME) != 0,
+      .no_region_reuse = (sgx_drv_debug & SGX_DEBUG_NO_RGN_CACHE) != 0,
+      .no_streams_reuse = (sgx_drv_debug & SGX_DEBUG_NO_STREAM_CACHE) != 0,
    };
 
    if (screen->dev_fd == fd && !(screen->dev = sgxws_dev_create(fd, &wsopts))) {

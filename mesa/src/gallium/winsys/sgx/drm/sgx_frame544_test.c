@@ -38,6 +38,7 @@
  * mask array), and checked apart against the blit's formula for the
  * addresses the test chose.
  */
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1742,6 +1743,123 @@ test_region_keep(void)
    keep_check("keep, 256 x 256 middle", T_SMALL_PX, T_SMALL_PX, 3, 3, 5, 5);
 }
 
+/* ---- a frame like the last keeps its region array and tile streams ---- */
+
+/* sizes past the 300-tile switch to the 4 x 4 macrotile grid and under it, the panel, a window */
+#define T_GRID_LARGE_W_PX 640u /* 20 x 15 tiles: 300, the 4 x 4 grid */
+#define T_GRID_SMALL_W_PX 608u /* 19 x 15 tiles: 285, the 2 x 2 grid */
+#define T_GRID_H_PX       480u
+#define T_REUSE_TA_KICKS  2u
+/* a second place for the streams and the object (another frame's ring layout) */
+#define T_MOVED_BYTES     0x100u
+/* the one tile a partial render keeps */
+#define T_PARTIAL_TILE_X  3u
+#define T_PARTIAL_TILE_Y  4u
+
+struct reuse_in {
+   unsigned w, h;
+   uint32_t streams, object;
+   unsigned n_kicks;
+   const uint32_t *keep;
+};
+
+/* frame f as sgxws_544_build() leaves it for a new frame: all but its region array and tile
+ * streams (and what they hold) cleared, then in's inputs */
+static void
+reuse_frame(struct sgx544_frame *f, const struct reuse_in *in, bool reuse)
+{
+   memset(f, 0, offsetof(struct sgx544_frame, rgn));
+   memset(&f->n_streams, 0, sizeof(*f) - offsetof(struct sgx544_frame, n_streams));
+   f->width = in->w;
+   f->height = in->h;
+   f->clear_argb = T_COLOUR;
+   f->code = t_code;
+   f->va = (struct sgx544_frame_layout){
+      .bg_block = T_BG_BLOCK, .region_headers = T_BLOCK, .streams = in->streams,
+      .object = in->object, .pds_secondary = T_PDS_SEC, .pds_primary = T_PDS_PRI,
+      .pds_event = T_PDS_EVENT, .use_nop = T_USE_NOP, .use_pixel = T_USE_PIXEL,
+      .use_eot = T_USE_EOT, .use_eor = T_USE_EOR, .target = T_TARGET,
+   };
+   f->n_kicks = in->n_kicks;
+   f->keep = in->keep;
+   f->keep_row_tiles = T_KEEP_ROW_TILES;
+   f->reuse_region = f->reuse_streams = reuse;
+}
+
+/* one frame of the kept one against a fresh one built from the same inputs */
+static void
+reuse_check(const char *what, struct sgx544_frame *kept, struct sgx544_frame *fresh,
+            const struct reuse_in *in)
+{
+   char line[128];
+
+   reuse_frame(kept, in, true);
+   reuse_frame(fresh, in, false);
+   fresh->rgn_kept.valid = fresh->streams_kept.valid = false;
+   if (sgx544_frame_3d(kept) || sgx544_frame_clear_objects(kept) || sgx544_frame_3d(fresh) ||
+       sgx544_frame_clear_objects(fresh)) {
+      printf("FAIL %s: a frame didn't build\n", what);
+      failures++;
+      return;
+   }
+   snprintf(line, sizeof(line), "%s: the region array", what);
+   check(line, memcmp(kept->rgn, fresh->rgn,
+                      fresh->tiling.entries * SGX544_RGN_ENTRY_WORDS * sizeof(uint32_t)), 0);
+   snprintf(line, sizeof(line), "%s: tiles walked", what);
+   check(line, kept->walked_tiles, fresh->walked_tiles);
+   snprintf(line, sizeof(line), "%s: the tile streams", what);
+   check(line, kept->n_streams == fresh->n_streams &&
+                  !memcmp(kept->streams, fresh->streams,
+                          fresh->n_streams * SGX544_STREAM_STRIDE_WORDS * sizeof(uint32_t)), 1);
+}
+
+static void
+test_reuse(void)
+{
+   static struct sgx544_frame kept, fresh;
+   static uint32_t keep[T_KEEP_ROW_TILES * T_KEEP_ROW_TILES / T_KEEP_WORD_BITS];
+   const struct reuse_in window = {T_WINDOW_W_PX, T_WINDOW_H_PX, T_STREAMS, T_OBJECT,
+                                   T_REUSE_TA_KICKS, NULL};
+   struct reuse_in in = window;
+
+   keep_set(keep, T_PARTIAL_TILE_X, T_PARTIAL_TILE_Y);
+   reuse_check("reuse, the first frame", &kept, &fresh, &in);
+   reuse_check("reuse, the same frame again", &kept, &fresh, &in);
+   check("reuse, the same frame again: kept", kept.rgn_kept.valid && kept.streams_kept.valid, 1);
+   in.w = T_PANEL_W_PX, in.h = T_PANEL_H_PX;
+   reuse_check("reuse, the target resized up", &kept, &fresh, &in);
+   in = window;
+   reuse_check("reuse, the target resized back", &kept, &fresh, &in);
+   in.w = T_WINDOW_W_PX - SGX544_TILE_PX;
+   reuse_check("reuse, a tile column fewer", &kept, &fresh, &in);
+   in.w = T_GRID_LARGE_W_PX, in.h = T_GRID_H_PX;
+   reuse_check("reuse, the 4 x 4 grid at 300 tiles", &kept, &fresh, &in);
+   in.w = T_GRID_SMALL_W_PX;
+   reuse_check("reuse, the 2 x 2 grid under it", &kept, &fresh, &in);
+   in = window;
+   in.streams += T_MOVED_BYTES;
+   reuse_check("reuse, the streams moved", &kept, &fresh, &in);
+   in.object += T_MOVED_BYTES;
+   reuse_check("reuse, the object moved", &kept, &fresh, &in);
+   /* the next ring slot's layout, then this one's again */
+   in.streams = T_STREAMS, in.object = T_OBJECT;
+   reuse_check("reuse, the streams and object back", &kept, &fresh, &in);
+   in.streams += T_MOVED_BYTES, in.object += T_MOVED_BYTES;
+   reuse_check("reuse, the streams and object moved together", &kept, &fresh, &in);
+   in.streams = T_STREAMS, in.object = T_OBJECT;
+   in.n_kicks = 0;
+   reuse_check("reuse, 3D only (the marks set)", &kept, &fresh, &in);
+   in.n_kicks = T_REUSE_TA_KICKS;
+   reuse_check("reuse, the TA stage again (the marks cleared)", &kept, &fresh, &in);
+   in.keep = keep;
+   reuse_check("reuse, a partial render", &kept, &fresh, &in);
+   check("reuse, a partial render: not kept", kept.rgn_kept.valid, 0);
+   in.keep = NULL;
+   reuse_check("reuse, every tile after the partial render", &kept, &fresh, &in);
+   /* (a 4x target is never rendered on this core: sgxws_544_build refuses it, so the
+    * sample count is no input of the array) */
+}
+
 
 /* A sample merged after plain iterations (sgx544_words.h, "a sample merged after plain
  * iterations"): jellyfish's shape, three F32 vec4 sets as round 47's group 4 iterates them
@@ -1793,6 +1911,7 @@ main(void)
    test_sizes();
    test_pctl_hangs();
    test_region_keep();
+   test_reuse();
    if (failures)
       printf("%d failed\n", failures);
    else

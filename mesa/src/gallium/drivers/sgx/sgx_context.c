@@ -48,11 +48,14 @@ sgx_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
 {
    struct sgx_screen *screen = sgx_screen(pscreen);
    bool done;
+   uint64_t t = (sgx_drv_debug & SGX_DEBUG_HOST_TIME) ? os_time_get_nano() : 0;
 
    simple_mtx_lock(&screen->lock);
    done = !screen->hw ||
           !sgxws_wait_seq(screen->hw, ((struct sgx_fence *)fence)->seq,
                           timeout ? 2000 : 0);
+   if (t && screen->hw)
+      sgxws_host_time_add(screen->hw, SGXWS_HOST_PHASE_FINISH_WAIT, os_time_get_nano() - t);
    simple_mtx_unlock(&screen->lock);
    return done;
 }
@@ -103,7 +106,7 @@ sgx_flush_frame(struct sgx_context *ctx)
 
    if (!sgx_recording(ctx))
       return;
-   t = ctx->stats.on ? os_time_get_nano() : 0;
+   t = ctx->stats.on || (sgx_drv_debug & SGX_DEBUG_HOST_TIME) ? os_time_get_nano() : 0;
    simple_mtx_lock(&screen->lock);
    /* SGX_DEBUG=serial: wait for every frame's render (as before frames
     * overlapped) */
@@ -111,6 +114,8 @@ sgx_flush_frame(struct sgx_context *ctx)
    sgx_check_reset(ctx);
    if (sgx_drv_debug & SGX_DEBUG_ZLS_DUMP)
       dump_zls(ctx);
+   if (sgx_drv_debug & SGX_DEBUG_HOST_TIME)
+      sgxws_host_time_add(ctx->hw, SGXWS_HOST_PHASE_FLUSH, os_time_get_nano() - t);
    simple_mtx_unlock(&screen->lock);
    if (ctx->stats.on) {
       ctx->stats.flush_ns += os_time_get_nano() - t;
@@ -131,11 +136,15 @@ void
 sgx_finish(struct sgx_context *ctx)
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
+   uint64_t t;
 
    sgx_flush_frame(ctx);
    simple_mtx_lock(&screen->lock);
+   t = (sgx_drv_debug & SGX_DEBUG_HOST_TIME) ? os_time_get_nano() : 0;
    if (ctx->hw && sgxws_wait_idle(ctx->hw, 2000))
       fprintf(stderr, "sgx: a render did not finish\n");
+   if (t && ctx->hw)
+      sgxws_host_time_add(ctx->hw, SGXWS_HOST_PHASE_FINISH_WAIT, os_time_get_nano() - t);
    simple_mtx_unlock(&screen->lock);
 }
 

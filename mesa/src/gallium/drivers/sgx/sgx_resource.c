@@ -1938,11 +1938,30 @@ sgx_clear_depth_stencil(struct pipe_context *pctx, struct pipe_surface *dst,
    util_clear_depth_stencil(pctx, dst, flags, depth, stencil, x, y, w, h);
 }
 
+/* SGX_DEBUG=hosttime: a map's time (its wait and readback), into the winsys's host phases */
+static void *
+sgx_transfer_map_host_timed(struct pipe_context *pctx, struct pipe_resource *prsc,
+                            unsigned level, unsigned usage, const struct pipe_box *box,
+                            struct pipe_transfer **out)
+{
+   struct sgx_context *ctx = sgx_context(pctx);
+   uint64_t t = os_time_get_nano();
+   void *p = sgx_transfer_map(pctx, prsc, level, usage, box, out);
+
+   if (ctx->hw)
+      sgxws_host_time_add(ctx->hw, SGXWS_HOST_PHASE_MAP, os_time_get_nano() - t);
+   return p;
+}
+
 void
 sgx_resource_context_init(struct sgx_context *ctx)
 {
    ctx->base.buffer_map = sgx_transfer_map;
    ctx->base.texture_map = sgx_transfer_map;
+   if (sgx_drv_debug & SGX_DEBUG_HOST_TIME) {
+      ctx->base.buffer_map = sgx_transfer_map_host_timed;
+      ctx->base.texture_map = sgx_transfer_map_host_timed;
+   }
    ctx->base.buffer_unmap = sgx_transfer_unmap;
    ctx->base.texture_unmap = sgx_transfer_unmap;
    ctx->base.transfer_flush_region = u_default_transfer_flush_region;

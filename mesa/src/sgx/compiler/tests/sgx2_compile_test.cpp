@@ -763,7 +763,9 @@ TEST_F(sgx2_compile_test, loop_carried_rotate_copies_the_overwritten_lane_aside)
    nir_jump(&b, nir_jump_break);
    nir_pop_if(&b, NULL);
    nir_def *a = nir_load_var(&b, res);
-   nir_store_var(&b, res, nir_swizzle(&b, a, (unsigned[]){1, 2, 3, 0}, 4), 0xf);
+   /* a named array: C++ takes no address of a temporary array */
+   static const unsigned yzwx[] = {1, 2, 3, 0};
+   nir_store_var(&b, res, nir_swizzle(&b, a, yzwx, 4), 0xf);
    nir_store_var(&b, i, nir_fadd_imm(&b, n, 1.0f), 1);
    nir_pop_loop(&b, NULL);
    colour(nir_load_var(&b, res));
@@ -3166,7 +3168,9 @@ TEST_F(sgx2_compile_test, native_int_vertex_loop_ignores_group_vote)
    nir_jump(&b, nir_jump_break);
    nir_pop_if(&b, NULL);
    nir_def *r = nir_load_var(&b, res);
-   nir_store_var(&b, res, nir_swizzle(&b, r, (unsigned[]){1, 2, 3, 0}, 4), 0xf);
+   /* a named array: C++ takes no address of a temporary array */
+   static const unsigned yzwx[] = {1, 2, 3, 0};
+   nir_store_var(&b, res, nir_swizzle(&b, r, yzwx, 4), 0xf);
    nir_store_var(&b, i, nir_iadd_imm(&b, iv, 1), 1);
    nir_pop_loop(&b, NULL);
    int_store(nir_channel(&b, nir_load_var(&b, res), 0));
@@ -3235,7 +3239,9 @@ TEST_F(sgx2_compile_test, native_int_loop_conditional_rotate_in_place)
    nir_pop_if(&b, NULL);
    nir_def *r = nir_load_var(&b, res);
    nir_push_if(&b, nir_ilt(&b, x, y));
-   nir_store_var(&b, res, nir_swizzle(&b, r, (unsigned[]){1, 2, 3, 0}, 4), 0xf);
+   /* a named array: C++ takes no address of a temporary array */
+   static const unsigned yzwx[] = {1, 2, 3, 0};
+   nir_store_var(&b, res, nir_swizzle(&b, r, yzwx, 4), 0xf);
    nir_pop_if(&b, NULL);
    nir_store_var(&b, i, nir_iadd_imm(&b, iv, 1), 1);
    nir_pop_loop(&b, NULL);

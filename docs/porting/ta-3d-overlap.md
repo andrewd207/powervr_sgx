@@ -388,7 +388,7 @@ the idle directory** when the fault was logged, with the faulting job's own
 directory elsewhere. The first came at the switch from glmark2's effect2d to
 pulsar (the client log's reset line opens pulsar: "a new context"); the second
 about 130 s later, also in the stretch of scene changes. No fault in this
-work's 26 stage-0/a/b runs.
+work's 21 stage-0/a/b runs.
 
 What the code does (K): when the last job on the active list finishes,
 `pvrsgx_job_process_done()` writes the idle directory to list 0 in every bank

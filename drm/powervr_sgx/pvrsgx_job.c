@@ -297,6 +297,20 @@ static bool dir_list0_live;
  * a job retiring meanwhile can't put the idle directory back under it.
  */
 static bool dir_list0_hold;
+/*
+ * Orders the writes of list 0 and the hold flag between run_job and the done path.
+ * run_job sets the hold and writes the job's directory under it, and clears the
+ * hold under it once the job is on the active list. The done path looks at the
+ * active list and the hold under it, and writes the idle directory before letting
+ * go: it either sees a job (held or active) or writes before run_job does.
+ * Without it the done path could find the active list empty, the run_job of the
+ * next job then write its directory, put the job on the list and clear the hold,
+ * and the done path, seeing no hold, put the idle directory under the running
+ * job: its first read through list 0 a page fault (glmark2's scene changes, with
+ * the scheduler's work on its high-priority queue). Taken under done_lock and
+ * reset_lock, never the other way round.
+ */
+static DEFINE_MUTEX(dir_list0_lock);
 
 /*
  * The idle directory's return to list 0 when the last job finishes, against
@@ -388,6 +402,44 @@ static void job_idle_dir(struct pvrsgx_device *sdev)
 	pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
 	idle_dir_ns = ktime_get_ns();
 	WRITE_ONCE(dir_list0_live, false);
+}
+
+/*
+ * The done path's idle directory: only with no job on the active list, none that
+ * run_job holds list 0 for and no 3D stage waiting, all looked at under
+ * dir_list0_lock. Caller holds done_lock (ovl.pending's).
+ */
+static void job_idle_dir_if_idle(struct pvrsgx_device *sdev)
+{
+	unsigned long flags;
+	bool busy;
+
+	mutex_lock(&dir_list0_lock);
+	spin_lock_irqsave(&sdev->fence_lock, flags);
+	busy = !list_empty(&sdev->active);
+	spin_unlock_irqrestore(&sdev->fence_lock, flags);
+	if (!busy && !sdev->ovl.pending && dir_list0_live && !dir_list0_hold &&
+	    READ_ONCE(sdev->powered))
+		job_idle_dir(sdev);
+	mutex_unlock(&dir_list0_lock);
+}
+
+/* run_job: list 0 on @pd, held for the job until dir_list0_release(). */
+static void dir_list0_take(struct pvrsgx_device *sdev, u32 pd)
+{
+	mutex_lock(&dir_list0_lock);
+	WRITE_ONCE(dir_list0_hold, true);
+	pvrsgx_bif_dir_list0(sdev, pd);
+	WRITE_ONCE(dir_list0_live, true);
+	mutex_unlock(&dir_list0_lock);
+}
+
+/* run_job: the job is on the active list, or never will be: the done path may idle list 0. */
+static void dir_list0_release(void)
+{
+	mutex_lock(&dir_list0_lock);
+	WRITE_ONCE(dir_list0_hold, false);
+	mutex_unlock(&dir_list0_lock);
 }
 
 /*
@@ -757,11 +809,15 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 		WRITE_ONCE(sdev->faulted, true);
 		fault = true;
 	}
-	/* (a 3D stage waiting below goes on in this VM: the lists stay as they are) */
+	/*
+	 * (a 3D stage waiting below goes on in this VM: the lists stay as they are).
+	 * A first look; the next job's run_job may start once the fence lock is let
+	 * go, so job_idle_dir_if_idle() looks again under dir_list0_lock.
+	 */
 	idle = !more && !sdev->ovl.pending && READ_ONCE(dir_list0_live) && !READ_ONCE(dir_list0_hold) &&
 	       READ_ONCE(sdev->powered) && !(READ_ONCE(sgx544_idle_dir) & PVRSGX_IDLE_DIR_LAZY_FLAG);
 	if (idle && !(READ_ONCE(sgx544_idle_dir) & PVRSGX_IDLE_DIR_AFTER_SLC_FLAG)) {
-		job_idle_dir(sdev);
+		job_idle_dir_if_idle(sdev);
 		idle = false;
 	}
 	if (!more && !sdev->ovl.pending && READ_ONCE(probe_list_3d_live) && READ_ONCE(sdev->powered)) {
@@ -780,7 +836,7 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 		pvrsgx_slc_flush(sdev);
 	/* sgx544_idle_dir b0: list 0 idle only once the write-back is under way */
 	if (idle)
-		job_idle_dir(sdev);
+		job_idle_dir_if_idle(sdev);
 	/*
 	 * The 3D whose end a waiting 3D stage needed has ended (sgx544_overlap >= 2):
 	 * that stage now, before the finished jobs signal, so the scheduler, which
@@ -1016,8 +1072,10 @@ static int job_stage_3d(struct pvrsgx_device *sdev, struct pvrsgx_job *job, bool
 	probe_xfer_regs_write(sdev, pd);
 #endif
 	/* List 0 on the job's VM again: a retiring job may have put idle back. */
+	mutex_lock(&dir_list0_lock);
 	pvrsgx_bif_dir_list0(sdev, pd);
 	WRITE_ONCE(dir_list0_live, true);
+	mutex_unlock(&dir_list0_lock);
 	if (sdev->ovl.mode >= PVRSGX_OVL_ANY_VM)
 		ovl_route_3d(sdev, pd);
 	pvrsgx_transfer_job_build(job, data);
@@ -1095,7 +1153,7 @@ static struct dma_fence *run_job_split(struct pvrsgx_job *job, struct dma_fence 
 		job_kicked(sdev, job);
 	}
 	mutex_unlock(&sdev->done_lock);
-	WRITE_ONCE(dir_list0_hold, false);
+	dir_list0_release();
 	if ((READ_ONCE(sgx544_ovl_log) & PVRSGX_OVL_LOG_COUNTS_FLAG) &&
 	    !(sdev->ovl.overlapped % PVRSGX_OVL_LOG_EVERY) && live)
 		drm_info(&sdev->base, "overlap: %llu TA stages beside a 3D, %llu 3D stages deferred, %llu jobs held\n",
@@ -1188,9 +1246,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	 * render's TA pass read and write through list 0 (sgx544-a31.md, "End of tile").
 	 */
 	if (sdev->family->core == PVRSGX_CORE_SGX544) {
-		WRITE_ONCE(dir_list0_hold, true);
-		pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
-		WRITE_ONCE(dir_list0_live, true);
+		dir_list0_take(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
 	}
 	if (job->type == DRM_POWERVR_SGX_JOB_TYPE_RENDER) {
 		mutex_lock(&sdev->kobj_lock);
@@ -1252,7 +1308,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 				list_add_tail(&job->node, &sdev->active);
 				spin_unlock_irqrestore(&sdev->fence_lock, flags);
 				drm_sched_fault(&sdev->sched);
-				WRITE_ONCE(dir_list0_hold, false);
+				dir_list0_release();
 				drm_dev_exit(idx);
 				return fence;
 			}
@@ -1293,7 +1349,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	list_add_tail(&job->node, &sdev->active);
 	spin_unlock_irqrestore(&sdev->fence_lock, flags);
-	WRITE_ONCE(dir_list0_hold, false);
+	dir_list0_release();
 	if (err) {
 		/*
 		 * Part of the render is on the GPU and the rest never will be: it
@@ -1311,7 +1367,7 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	return fence;
 
 fail_exit:
-	WRITE_ONCE(dir_list0_hold, false);
+	dir_list0_release();
 	drm_dev_exit(idx);
 fail:
 	cookie = dma_fence_begin_signalling();
@@ -1437,10 +1493,12 @@ fail:
 		wedged = true;
 	}
 	/* The restart's reset writes the idle directory to list 0 on its own; make sure. */
+	mutex_lock(&dir_list0_lock);
 	if (!wedged && READ_ONCE(dir_list0_live)) {
 		pvrsgx_bif_dir_list0(sdev, pvrsgx_mmu_pd_addr(pvrsgx_idle_mmu(sdev)));
 		WRITE_ONCE(dir_list0_live, false);
 	}
+	mutex_unlock(&dir_list0_lock);
 	WRITE_ONCE(probe_list_3d_live, 0);
 	dma_fence_end_signalling(cookie);
 	drm_dev_exit(idx);
@@ -1575,6 +1633,7 @@ static void lockdep_prime(struct pvrsgx_device *sdev)
 	might_lock(&sdev->done_lock);
 	might_lock(&sdev->ccb_lock);
 	might_lock(&sdev->kobj_lock);
+	might_lock(&dir_list0_lock);
 	fs_reclaim_release(GFP_KERNEL);
 }
 

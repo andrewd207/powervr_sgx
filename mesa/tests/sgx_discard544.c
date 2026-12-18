@@ -75,8 +75,9 @@ static const char *fs_kill =
    "   gl_FragColor = vec4(1.0, 0.0, 0.0, v.w);\n"
    "}\n";
 
-/* glmark2's ideas-logo-shadow.frag */
+/* glmark2's ideas-logo-shadow.frag (glmark2 prepends the precision line) */
 static const char *fs_ideas =
+   "precision mediump float;\n"
    "uniform sampler2D tex;\n"
    "void main() {\n"
    "   vec2 curPos = gl_FragCoord.xy / 32.0;\n"

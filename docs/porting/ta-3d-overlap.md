@@ -1,0 +1,379 @@
+# TA/3D overlap on the SGX544
+
+A31 tablet (SGX544MP2), our open stack. Goal: the TA of render N+1 runs
+while the 3D of render N runs, as on every tile-based GPU, instead of one
+after the other. Today the scheduler takes one job at a time
+(`credit_limit = 1`), and a render's run_job does the whole host-driven TA
+pass (pvrsgx_ta.c) and then sends the 3D to the microkernel; the next job's
+run_job only starts when that 3D has signalled.
+
+Measured before this work (docs/porting/perf-survey.md on a31-prof, the job
+timing ring): a scene's TA pass is about 3 ms, almost all fixed cost of the
+CPU-driven pass and its sleeping polls; the 3D is 1.4 to 2.2 ms for
+glmark2's scenes, 16 ms for Weston's 2048x1536 composite. effect2d: TA busy
+42 %, 3D busy 57 %, pipeline busy 99 %. So two things are worth doing, in
+this order:
+
+- **Stage 0**, shorten the TA pass's fixed cost (its waits spin before they
+  sleep), which helps every scene on its own; and
+- **stages a to d**, overlap what is left of the TA with the 3D before it.
+
+Everything below is behind module parameters. With every new parameter at
+its default the driver does what it did before, byte for byte in register
+traffic (the PB, the waits, the order of writes), except the code path
+names. Kept as they are: `sgx544_ta_close_flush=1`,
+`sgx544_ta_dcu_wait_cores=1`, and the TA wait helpers.
+
+Legend as in the other porting docs: **O** observed on the tablet, **K**
+known from our code or docs, **U** unknown, with how it is tested.
+
+## 1. Stage 0: the TA pass's waits
+
+A scene's pass waits about a dozen times: the free list's load (EVENT_STATUS2
+b0), the state clear (b6, b9, b20), the DCU (EVENT_STATUS2 b7), the TCU
+(b26), the first clear's done (EVENT_STATUS2 b5), each kick's TA finish
+(b13), the stores (b4, b7, b10, b19), the move and the hand-over
+(EVENT_STATUS2 b1). Each wait was `read_poll_timeout()` with a 50 us
+sleep (200 us for a TA finish): one read, then `usleep_range(13, 50)` (or
+`(51, 200)`). A handshake that answers in a few microseconds still costs a
+timer wake-up, tens to hundreds of microseconds on this CPU with its idle
+states; a TA finish costs up to 200 us after the bit sets.
+
+The change (pvrsgx_ta.c, `ta_read_poll()`): every wait first spins for
+`sgx544_ta_spin_us` microseconds, reading the register about every
+microsecond (`read_poll_timeout_atomic()`, 1 us steps), then falls back to
+the old sleeping poll over the whole timeout. The TA finish's sleep is
+`sgx544_ta_finish_poll_us` (default 200 as before). Nothing else changes:
+the same bits, the same clears, the same timeouts, the same per-core
+fallbacks.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `sgx544_ta_spin_us` (0644) | 200 | spin this long before sleeping (0: sleep from the first read) |
+| `sgx544_ta_finish_poll_us` (0644) | 20 | sleep between a TA finish's reads (200 before) |
+
+Cost: at most `sgx544_ta_spin_us` of CPU per wait that is not answered in
+time; a dozen waits a scene. Spinning reads a register every microsecond,
+which the GPU's register bus serves without the GPU's memory.
+
+Not done (yet): an interrupt for the TA's progress. The host IRQ handler
+takes only the microkernel's SW_EVENT (pvrsgx_device.c), and the
+microkernel's event program is started by the master's event enable
+(0x4a58 = 0x0804300f, which includes b13, TA finished). A host interrupt on
+b13 would race the microkernel's dispatcher for the same bit (it acks b13
+from its snapshot, docs/porting/glmark2-resets.md), so it needs the
+microkernel's b13 dispatch off first (UK_TA_FINISH_GUARD, or b13 out of
+0x4a58 for the host-driven TA). Worth it only if stage 0's spin leaves the
+TA finish wait as the large part; the timing ring will say.
+
+Test: the ring's TA column (ta_end - ta_start) at `sgx544_ta_spin_us` = 0,
+20, 100 and `sgx544_ta_finish_poll_us` = 200, 50, the same scenes.
+
+**Results (O, 2026-12-17, research/runs-2026-12-17/overlap/res/s0*)**,
+glmark2 effect2d under Weston, mean TA per scene from the ring:
+
+| spin us / finish poll us | Weston composite (64x48 tiles) TA | client (25x19) TA | FPS |
+|---|---|---|---|
+| 0 / 200 (as before) | 3215 us | 2978 us | 115 |
+| 30 / 200 | 2499 us | 1863 us | 144 |
+| 100 / 50 | 1928 us | 434 us | 157 |
+| 200 / 20 | 654 us | 415 us | 159 |
+
+sgx_quad544 (2048x1536, 64 draws): TA 3336 us at 0, 454 us at 100 for
+the small scene. No time-out, reset or fault at any setting. Picked: 200 /
+20, now the defaults. The TA is then 2 % (composite) and 7 % (client) of the window, against a
+3D of 47 % and 35 %: what overlap can still win is that 2-7 %.
+
+## 2. Mechanism of the overlap
+
+### 2.1 One scheduler, two credits
+
+- `sgx544_overlap >= 2` makes the scheduler with `credit_limit = 2`.
+- A render that **may overlap** takes 1 credit: an SGX544 render with a TA
+  scene and a 3D (`job_split()`), whose scene runs on every core
+  (`pvrsgx_ta_scene_per_core()`: no MASTER_CORE write) and whose PB has
+  halves (`sgx544_pb_halves=1`). Every other job (copies, NULL jobs, one-core
+  scenes, other cores) takes 2 credits, so it runs alone exactly as today.
+- So at most two jobs are in flight, and only as "render N's 3D on the GPU,
+  render N+1's TA stage in run_job".
+
+### 2.2 A split render's two stages
+
+`sgx544_overlap >= 1` splits a render's run_job (pvrsgx_job.c
+`run_job_split()`; pvrsgx_ta.c `pvrsgx_ta_setup_ta()` and
+`pvrsgx_ta_setup_3d()`):
+
+- **TA stage** (run_job): prime flush, the cache invalidate, list 0 on the
+  job's VM, then the scene's steps BEGIN, FIRST_CLEAR, LOAD/KICK/STORE
+  (pvrsgx_sgx544_ta_run() with a plan whose HANDOVER step only records that
+  it is due), with the close_flush store after the last kick as today.
+- **3D stage**: the hand-over (`scene_handover()`: the DPM's move to the 3D,
+  the 3D's free list loaded from the TA's live counters, EVENT_STATUS2 b1),
+  `pvrsgx_transfer_sgx544_setup()` (region arrays, 0x063c = 3, the 3D
+  registers), list 0 written again, the command built and sent
+  (CMD_RENDER_3D), then the job goes on the active list with its timing.
+
+Where the 3D stage runs: at the end of run_job, under `done_lock`, if no job
+is on the GPU (`sdev->active` empty) it runs there, at once. Otherwise the
+job is left in `sdev->ovl.pending` and run_job returns its hardware fence;
+the completion path (`pvrsgx_job_process_done()`, under `done_lock` and
+`reset_lock`) runs the stage (`job_kick_pending()`) as soon as the active
+list empties, after the SLC write-back and **before** it signals the
+finished fences.
+
+With `sgx544_overlap=1` (stage b) the split runs, but with one credit the
+GPU is always idle when the TA stage ends, so the 3D stage always runs in
+run_job: the same register traffic as today in a different code path.
+
+### 2.3 Ordering rules
+
+1. A TA stage starts only after the previous render's 3D was kicked
+   (the previous job's 3D stage is done). Why: the scheduler gives the
+   next job its credit only when a fence signals, and the completion path
+   kicks the waiting 3D before it signals anything.
+2. A 3D stage runs only when no 3D is on the GPU (active list empty, under
+   done_lock). So the microkernel never sees a second CMD_RENDER_3D while
+   one is in flight (the queued-3D kick bug of docs/UKERNEL.md §11 is never
+   reached).
+3. At a 3D stage the TA is idle: its own TA stage has finished, and the
+   next TA stage can't start (rule 1, and run_job is single-threaded).
+4. Host register traffic is one agent at a time: run_job's TA stage and the
+   completion path's 3D stage never run together (pending is set only at the
+   end of the TA stage, under done_lock). The completion path's other
+   accesses that can run beside a TA stage are the SLC write-back (0x4d2c),
+   the timer reads of the timing ring, the BIF fault read, and none else: the
+   idle list-0 write is held off by `dir_list0_hold` (set for the whole TA
+   stage) and by `ovl.pending`.
+5. Fences complete in order: N's fence signals after N+1's 3D is kicked and
+   before N+1's; N+1's TA failure faults the scheduler and resets as today.
+
+### 2.4 Same VM, any VM
+
+- `sgx544_overlap=2` (`PVRSGX_OVL_SAME_VM`): the backend's `prepare_job`
+  (called in the run_job work just before run_job, so it sees run_job's own
+  `last_fence` and `ovl.last_vm`) returns the last fence when the job before
+  is still running in another VM: then the job waits and runs alone. Same-VM
+  overlap needs no BIF change: TA N+1 and 3D N translate through the same
+  directory (list 0 for the TA as today; the microkernel's list 1 for the
+  3D, the same PD).
+- `sgx544_overlap=3` (`PVRSGX_OVL_ANY_VM`): no hold. The host routes the 3D
+  to its own list in every bank at each 3D stage
+  (`pvrsgx_probe_list3d(sdev, 1, pd, true)`: DIR_LIST_BASE1 = the 3D's PD,
+  BIF_BANK0's 3D index = 1, TA index 0, EDM index kept), and writes the same
+  again at a TA stage that starts beside a 3D (the microkernel's kick writes
+  BANK0 = 0x1010 | EDM in the bank it reaches, which points the TA at list
+  1 too). The idle path puts the reset values back as for `probe_list_3d`.
+  Weston and a client are two VMs, so only mode 3 overlaps a composite with
+  a client frame.
+
+### 2.5 Parameter buffer (stage a)
+
+Today one device-wide PB; every scene reloads the TA's free list over all of
+it (`pvrsgx_pb_freelist_reset()`), and the 3D returns pages to it
+(0x063c = 3, "the 3D's deallocate"; the microkernel commits it at the end of
+the render). If TA N+1 took pages while 3D N still read its own from the
+same pages, the 3D would read the next frame's data.
+
+`sgx544_pb_halves=1` (0444, read at the PB's creation): the PB is made twice
+the size the first context asks for, and render scenes alternate halves by
+the scene counter (`ta->half`). Each scene's load names its half's first and
+last page (0x061c, 0x0648), its thresholds computed for the half
+(`pvrsgx_pb_range()`: TA = pages + 0x10, ZLS = pages - 0x22, PDS = the
+lower - 0x100) and relinks only its half's entries
+(`pvrsgx_pb_freelist_reset_range()`), so the 3D's page returns into the
+other half's entries are left alone. Later requests are compared with the
+size asked for (`pb->req_pages`), not the doubled one. If twice the size is
+past the heap's `pb_max_pages`, one PB as before, with a warning.
+
+Memory: the default PB 0x1022 pages (16 MiB) becomes 0x2044 (32 MiB).
+
+### 2.6 Caches
+
+- Before a TA stage that starts beside a 3D: `sgx544_ovl_ta_inval=1`
+  (default) does the full `pvrsgx_cache_invalidate()` as every job does
+  (SLC 0x4d34 b4-b7, each core's PDS_INV0/1/3/CSC); 0 does the TA's side
+  alone (SLC vertex b5, each core's PDS_INV0). The scene's first clear then
+  does its own invalidates as always (DCU 0x0810, TCU 0x0808, PDS_INV0/CSC,
+  0x0a08, SLC 0x4d34 = 0x22).
+- At a deferred 3D stage: `sgx544_ovl_3d_inval=1` (default) invalidates
+  the whole set again, as the start of a serial job would just before its 3D
+  (the 3D's own invalidates ride its CCB command and the microkernel's kick
+  as always).
+
+## 3. Who touches what, when
+
+B = bank 0 (master), C = each core's bank (0x8000, 0xc000), all = both.
+
+| Register(s) | Host TA stage (run_job) | Host 3D stage | Microkernel | Note |
+|---|---|---|---|---|
+| DIR_LIST_BASE0 0xc84 | all banks, job's PD, + BIF inval | all banks again | - | idle PD put back by the completion path when nothing is left |
+| DIR_LIST_BASE1 0xc38, BIF_BANK0 0xc78 | mode 3 beside a 3D: list 1 = 3D's PD, 3D idx 1, TA idx 0, all banks | mode 3: same, new 3D's PD | at each 3D kick, in the bank its stores reach (U4) | |
+| BIF_CTRL_INVAL | with each list write | with each list write | at 3D kick (PD inval) | U4: inval under a live 3D |
+| DPM TA free list 0x0614-0x0648, 0x0664, 0x0684 | load, per half | - | - | U1 |
+| DPM 3D free list 0x0600/0x0604/0x064c/0x0660/0x0664=5/0x0680 | - | hand-over | - | U1 |
+| DPM slot/state 0x0630, 0x062c, 0x0694/0x0698, 0x024c, 0x0750, 0x0274 | first clear | move (0x065c), commit (0x06a4 when asked) | - | U2 |
+| 0x063c, 0x06a4, 0x0658, 0x4a58 b0 | - | 0x063c = 3 (`sgx544_ovl_dealloc`) | at 3D end: mask 0x4a58 b0, 0x06a4 = 1, wait b0, 0x063c = 0, 0x0658 = 0 | U5: runs while the next TA does |
+| 0x0a04, 0x0aa0, 0x0388, 0x0a74 field, 0x0c74 b9 | scene start (`sgx544_ovl_begin_late=1`: at the 3D stage instead) | - | 0x0a74 field at 3D kick | U2 |
+| TA tile/region regs 0x0218-0x0248, MT regs | scene start, kicks | - | - | TA's own |
+| MASTER_CORE 0x4000 | never for a per-core scene | never for a per-core scene | - | U7, avoided |
+| 3D regs 0x0408, 0x050c/0x0510, 0x4510/0x451c, 0x051c, 0x048c... | - | `pvrsgx_transfer_sgx544_setup()` | T3 command regs at kick | 3D's own |
+| 0x0810 DCU / EVENT_STATUS2 b7 | first clear, waits on master or every core | - | every event task: inval, wait, ack b7 in bank 0 | handled (dcu_wait_cores) |
+| 0x0808 TCU / EVENT_STATUS b26 | first clear | - | at 3D kick | U3 |
+| PDS_INV0/1/3/CSC, 0x0138/0x0140 | start of job, first clear (0x138 & 3, clear 0x140) | deferred: full set | at 3D kick (PDS_INV1; 0x138 & 5, clear 0x140) | U3 |
+| SLC 0x4d34, 0x4d10, 0x4d14 | start of job; first clear (0x22, b2, ack 4) | deferred: full set | - | U3 |
+| SLC write-back 0x4d2c | - | - | - | completion path, beside a TA stage (U6) |
+| EVENT_STATUS b13 | per-core finish wait | - | dispatcher acks it if set at a task | handled (per-core scenes) |
+| EVENT_STATUS SW_EVENT, host IRQ | - | - | at render end | host IRQ clears SW_EVENT only |
+
+## 4. Race analysis
+
+- **Microkernel event tasks during a TA stage.** The 1 kHz timer and the
+  previous 3D's end (pixel back-end 0x40000, ISP end 0x800000, DPM free 0x1)
+  run the shared dispatcher beside the host's TA. Each task does a DCU
+  invalidate and acks EVENT_STATUS2 b7 in bank 0, and acks from its
+  snapshot the bits it dispatches (0x2000, 0x40000, 0x800000, the timer).
+  ukernel/test_emu.py `test_overlap_event_acks` sets every bit the host's TA
+  polls and runs a timer task and a 3D-end task: none is acked but b13
+  (TA finished). b13 was already handled for per-core scenes (the finish
+  wait accepts every core's b13), and only per-core scenes overlap. b7 is
+  handled by `sgx544_ta_dcu_wait_cores=1`. Serial runs already have the
+  timer task beside the TA; overlap adds the 3D-end task.
+- **The end-of-render DPM commit during a TA stage (U5).** At 3D N's end the
+  microkernel masks master 0x4a58 b0, writes 0x06a4 = 1, waits EVENT_STATUS
+  b0, restores, writes 0x063c = 0 and 0x0658 = 0. TA N+1 is then mid-scene
+  on the other half. Whether the commit touches the TA's live free-list
+  state is U1/U5.
+- **The 3D's page returns (U1).** 3D N returns its half's pages through the
+  free list's entries and, unknown, maybe through the TA-side counters
+  (0x0700 head, 0x0724/0x072c taken) that TA N+1 is using and that N+1's
+  hand-over reads. With halves the entries are disjoint; the counters are
+  not known. A/B: `sgx544_ovl_dealloc=0` (no 0x063c = 3 with halves: the
+  scene's half is reloaded fresh at its next use anyway), and
+  `sgx544_ovl_load_sel` (0x0664 at an overlapped TA load: 0 = the serial
+  value; 5 = b0|b2, the "TA PB differs from the 3D PB" mask, docs/UKERNEL.md).
+- **The TA's DPM clear and slot writes (U2).** FIRST_CLEAR writes 0x0630 = 8,
+  0x0694/0x0698 = 2 (clear), 0x024c = 1, 0x0750, 0x0274 per core, and
+  master 0x4804/0x435c/0x4368 while 3D N reads the state moved for it. If
+  these clear the 3D's slot too, 3D N renders garbage or hangs. A/B: the
+  stage plan (overlap off/on, the same scenes); `sgx544_ovl_begin_late` for
+  the five scene-start writes that the 3D kick also writes.
+- **Invalidates under a live 3D (U3).** The SLC invalidate at the start of a
+  job and the first clear's SLC 0x22 could drop the 3D's lines if they
+  invalidate without writing back; PDS_INV1 and CSC are the 3D's. A/B:
+  `sgx544_ovl_ta_inval=0`.
+- **BIF (U4).** List 0's write and a directory-cache invalidate in every bank
+  while the 3D translates: mode 2 writes the same PD (the cache refill is the
+  only effect, if the 3D's bank uses list 0 at all); mode 3 moves the 3D to
+  list 1 in every bank first.
+- **SLC write-back beside a TA stage (U6).** The completion path writes
+  0x4d2c b4 and polls while TA N+1 runs; the write-back is a flush, not an
+  invalidate, so the TA's data is not lost; whether it stalls the TA is a
+  timing question only.
+- **Resets.** A TA stage that times out: the job goes on the active list
+  `ta_failed`, the scheduler is faulted, the reset fails it (as today). A
+  waiting 3D stage that fails: the same from the completion path. The
+  timeout handler and unplug fail `ovl.pending`'s fence (-ECANCELED, -ETIME
+  if it is the bad job, -ENODEV) under done_lock and fence_lock. Quiesce
+  waits for `last_fence`, which run_job sets to the waiting job's fence too;
+  the completion path keeps polling while a job waits (it reschedules the
+  poll when it couldn't take the reset lock).
+- **Locks.** New: the completion path sends a CCB command under done_lock
+  (done_lock -> ccb_lock). Nothing takes done_lock under ccb_lock. run_job
+  takes done_lock around the decision and the inline 3D stage; the timeout
+  handler stops the run_job work before it takes done_lock, as before.
+
+## 5. Unknowns, tests, and the questions for a capture
+
+| U | What | Param / A/B | Capture question |
+|---|---|---|---|
+| U1 | DPM free-list state during a 3D's page return; 0x0664 at a TA load beside a 3D | `sgx544_ovl_dealloc`, `sgx544_ovl_load_sel` | Q1, Q2 |
+| U2 | TA's clear/slot writes vs a running 3D | `sgx544_ovl_begin_late`; stage c on/off | Q3 |
+| U3 | invalidates under a live 3D | `sgx544_ovl_ta_inval`, `sgx544_ovl_3d_inval` | Q4 |
+| U4 | BIF lists and banks during overlap | mode 2 vs 3 | Q5 |
+| U5 | end-of-render commit during a TA | stage c on/off | Q6 |
+| U6 | SLC write-back beside a TA | timing only | - |
+| U7 | MASTER_CORE | avoided: per-core scenes only | - |
+
+Questions for the original driver on the A31 (one capture session; prose
+facts and field descriptions back). Scenario for all: one GLES2 process
+drawing frames back to back (e.g. a spinning cube or glmark2 build) so the
+original driver overlaps a frame's TA with the previous frame's 3D; a second
+run with two processes (two VMs) at different sizes.
+
+- **Q1 PB and free lists.** Does the original driver give the TA of frame
+  N+1 a separate PB (or a separate part of one) from the 3D of frame N, or
+  one shared PB with pages returned by the 3D? At each TA kick and each 3D
+  start: the values of 0x0614, 0x0618, 0x061c, 0x0620, 0x0624, 0x0628,
+  0x0638, 0x0648, 0x0664, 0x0684 (TA side) and 0x0600, 0x0604, 0x064c,
+  0x0660, 0x0664, 0x0680 (3D side), and whether the TA's free list is
+  reloaded every scene or only once. Does the 3D's page return (0x063c)
+  run while a TA is running, and which of 0x0700, 0x070c, 0x0710, 0x0724,
+  0x072c change during it?
+- **Q2 0x0664.** Which values are written to 0x0664 at a TA load and a 3D
+  load, in a frame where the TA of N+1 and the 3D of N overlap, and in a
+  frame where they don't?
+- **Q3 DPM slots.** The values of 0x0630, 0x062c, 0x0674, 0x0694, 0x0698,
+  0x024c at a TA kick made while a 3D runs; which slot (b1 3D, b2 TA, b0
+  first kick, per docs/UKERNEL.md) each side uses, and whether the TA's state
+  clear (0x0694/0x0698 = 2) is issued while a 3D runs. Also 0x0a04, 0x0aa0,
+  0x0388, 0x0a74, 0x0c74 at a TA kick beside a 3D: written then, or only at
+  the 3D's start?
+- **Q4 invalidates.** At a TA kick made while a 3D is running, which of
+  0x0810, 0x0808, 0x0ad0, 0x0ad4, 0x0ae0, 0x0a08, 0x4d34 (which bits) and
+  0x4d2c are written, and in which order relative to the TA kick?
+- **Q5 BIF.** At a TA kick while a 3D runs, in each bank (0x0000, 0x8000,
+  0xc000): BIF_BANK0 (0x0c78) and DIR_LIST_BASE0/1/2 (0x0c84, 0x0c38, and
+  the third) — which list the TA and the 3D use, same VM and two VMs.
+- **Q6 the render's end.** At the 3D's end while a TA is mid-scene: the
+  writes to 0x06a4, 0x063c, 0x0658, 0x4a58, and anything else the DPM gets
+  then; and whether the original driver waits for the TA before it, or not.
+
+## 6. Staged plan
+
+Each stage runs alone, its parameter switchable; each is measured with the
+job timing ring (`job_timing=1`) before the next.
+
+| Stage | Params | Expectation |
+|---|---|---|
+| 0 | `sgx544_ta_spin_us=20..100`, `sgx544_ta_finish_poll_us=50` | TA busy down, nothing else changes |
+| a | `sgx544_pb_halves=1` | identical pixels, no resets; PB 32 MiB |
+| b | `sgx544_overlap=1` (+ halves) | identical; the same register traffic through the split path |
+| c | `sgx544_overlap=2`, then `=3` (+ halves) | overlap seen in the ring (ta_start of N+1 before end of N); FPS up |
+| d | flip the defaults (spin, halves, overlap) once c passes | as c |
+
+Stages a and b (O, 2026-12-17, spin 200 / finish poll 20, 6 runs each):
+every quad drawn (one process and two at once), weston-simple-egl, the six
+glmark2 scenes under Weston (Score 74 / 75), 8 of 8 dEQP cases, glmark2-es2-drm
+off-screen (Score 42 / 42); no time-out, reset or fault. The ring shows no
+overlap, as it should. Stage b's split path adds about 25 us between the
+TA's end and the kick (the done_lock, list 0 again).
+
+Stage c's A/B order if it breaks: `sgx544_ovl_ta_inval=0`,
+`sgx544_ovl_begin_late=1`, `sgx544_ovl_dealloc=0`, `sgx544_ovl_load_sel=5`;
+then the capture.
+
+Counters: `sgx544_ovl_log=1` logs, every 256 overlapped TA stages, how many
+TA stages started beside a 3D, how many 3D stages were deferred and how
+many jobs were held back (another VM's 3D in flight, mode 2).
+
+Measuring overlap from the ring: for consecutive jobs N, N+1 (by `id`),
+overlap = max(0, min(end_N, ta_end_N+1) - max(kick_N, ta_start_N+1)).
+The stage scripts sum it over the window with the busy columns.
+
+## 7. Parameters
+
+| Parameter | Mode | Default | Stage |
+|---|---|---|---|
+| `sgx544_ta_spin_us` | 0644 | 200 | 0 |
+| `sgx544_ta_finish_poll_us` | 0644 | 20 | 0 |
+| `sgx544_pb_halves` | 0444 | 0 | a |
+| `sgx544_overlap` | 0444 | 0 | b, c |
+| `sgx544_ovl_ta_inval` | 0644 | 1 | c |
+| `sgx544_ovl_3d_inval` | 0644 | 1 | c |
+| `sgx544_ovl_load_sel` | 0644 | 0 | c |
+| `sgx544_ovl_begin_late` | 0644 | 0 | c |
+| `sgx544_ovl_dealloc` | 0644 | 1 | c |
+| `sgx544_ovl_log` | 0644 | 0 | c |
+
+No microkernel change: the render image (sgx544_ukernel-render.bin) as
+today.

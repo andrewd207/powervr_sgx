@@ -293,6 +293,68 @@ def test_dcu_inval_race(code, man):
           " the cores' bits, cleared first, stand in  OK")
 
 
+# The EVENT_STATUS and EVENT_STATUS2 bits the SGX544's host-driven TA pass
+# polls (drm/powervr_sgx/pvrsgx_ta.c): stored/loaded b4 b5, state cleared b6,
+# control stored b7, control cleared b9, TPC flushed b10, TA finished b13,
+# OTPM flushed b19, first clear b20, TCU done b26; in EVENT_STATUS2 the free
+# list loaded b0, hand-over done b1, clear done b5, DCU done b7.
+HOST_TA_EVENT_STATUS_BITS = [4, 5, 6, 7, 9, 10, 13, 19, 20, 26]
+HOST_TA_EVENT_STATUS2_BITS = [0, 1, 5, 7]
+HOST_TA_FINISHED_SHIFT = 13
+CR_EVENT_HOST_CLEAR = 0x134
+
+
+def bits(shifts):
+    v = 0
+    for b in shifts:
+        v |= 1 << b
+    return v
+
+
+def test_overlap_event_acks(code, man):
+    """docs/porting/ta-3d-overlap.md, "Microkernel events": with the TA of one
+    scene beside the 3D of the one before, the microkernel's event tasks (the
+    1 kHz timer, a 3D's end) run while the host polls the TA's done bits. Every
+    one of those bits set, a task must acknowledge none of them but the TA
+    finish (b13, which its dispatch takes and the per-core finish wait stands
+    in for) and the DCU done bit (EVENT_STATUS2, the dispatcher's own
+    invalidate's, which the DCU wait's per-core fallback covers)."""
+    import importlib
+    sys.path.insert(0, HERE)
+    core = importlib.import_module("cores." + os.environ.get("SGX_CORE", "sgx545"))
+    host = bits(HOST_TA_EVENT_STATUS_BITS) & ~(1 << HOST_TA_FINISHED_SHIFT)
+    host2 = bits(HOST_TA_EVENT_STATUS2_BITS) & ~(core.DCU_INVALID or 0)
+
+    def acked(event, extra=0, xfer=False):
+        u, mem, regs = machine(code)
+        mem.wr(HOSTCTL, 1)                          # initialised: events are dispatched
+        sgxsim.install_hw_model(regs)
+        if xfer:                                    # a transfer-form 3D in flight, as test_xfer_done
+            ctx, ccb, ccbctl = 0x30010000, 0x32020000, 0x3201e4d0
+            mem.wr(ctx + 4 * 3, ccb)
+            mem.wr(ctx + 4 * 4, ccbctl)
+            mem.wr(CTLBLK + 4 * 0x15, ctx)
+        regs.v[sgxsim.CR_EVENT_STATUS2] = host2
+        run_event(u, man, regs, event | host | extra)
+        clr = clr2 = 0
+        for (op, a, v, pc) in regs.log:
+            if op == "str" and a == CR_EVENT_HOST_CLEAR:
+                clr |= v
+            elif op == "str" and a == sgxsim.CR_EVENT_HOST_CLEAR2:
+                clr2 |= v
+        return clr, clr2
+
+    for name, ev, xfer in (("timer", core.EVENT_TIMER, False), ("3D end", EV_3D_END, True)):
+        clr, clr2 = acked(ev, xfer=xfer)
+        assert not clr & host, f"{name}: the host TA's EVENT_STATUS bits acked: {clr & host:#x}"
+        assert not clr2 & host2, f"{name}: the host TA's EVENT_STATUS2 bits acked: {clr2 & host2:#x}"
+    # the known one: a TA finish set at a timer task is taken (docs/porting/glmark2-resets.md)
+    clr, _ = acked(core.EVENT_TIMER, 1 << HOST_TA_FINISHED_SHIFT)
+    assert clr & (1 << HOST_TA_FINISHED_SHIFT), "the dispatcher is expected to take a TA finish"
+    print("  overlap: timer and 3D-end tasks leave the host TA's done bits alone"
+          " (but b13, which the per-core finish wait covers)  OK")
+
+
 def main():
     code, man = load()
     print("microkernel offline tests:")
@@ -305,6 +367,7 @@ def main():
     test_xfer_counter_32bit(code, man)
     test_vis_results(code, man)
     test_dcu_inval_race(code, man)
+    test_overlap_event_acks(code, man)
     print("all OK")
     print("(the registers a whole frame programs: ukernel/run_ours.py TRACE)")
 

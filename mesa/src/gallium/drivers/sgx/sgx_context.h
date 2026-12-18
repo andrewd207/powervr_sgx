@@ -314,11 +314,13 @@ struct sgx_pipe_shader {
       uint32_t tex_read;
       /* the compiled program's shape (spec_shape): its registers, outputs, iterations */
       uint64_t shape;
+      /* the compiler folded arithmetic on uniform values: its words are not just literals */
+      bool uniform_folded;
    } spec;
-   /* USSE2, SGX_DEBUG=specpatch: the program for new uniform values by patching its limms
-    * instead of compiling it again (sgx_spec_patch.h); looked for at the first change of
-    * values alone, forgotten when anything else makes it be compiled again */
-   struct sgx_spec_patch spec_patch;
+   /* USSE2, SGX_DEBUG=specpatch: templates for the program's uniform value signatures,
+    * patching its limms instead of compiling it again (sgx_spec_patch.h); forgotten
+    * when anything else makes it be compiled again */
+   struct sgx_spec_patch_cache spec_patch;
    /* vertex: the input formats it unpacks (sgx_compile_options.vtx_fmt; all
     * 0, f32 x 4, unless SGX_DEBUG=zerocopy picked a variant) */
    uint8_t vtx_fmt[16];
@@ -640,7 +642,7 @@ struct sgx_context {
       /* USSE2 programs made again for new uniform values: compiled (and the
        * time), patched (SGX_DEBUG=specpatch, and the time), and the probe
        * compiles that looked for a template */
-      unsigned spec_compiles, spec_patches, spec_probes;
+      unsigned spec_compiles, spec_patches, spec_probes, spec_check_fails;
       uint64_t spec_compile_ns, spec_patch_ns;
       uint64_t zc_mapped_bytes; /* copied from buffers mapped for writes */
       unsigned blit_gpu, blit_copy, blit_cpu;

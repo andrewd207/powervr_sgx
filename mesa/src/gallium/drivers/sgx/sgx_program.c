@@ -5434,6 +5434,7 @@ spec_shape(const struct sgx_shader *out)
    h = shape_u32(h, out->spill_dwords);
    h = shape_u32(h, out->spill_slot_bytes);
    h = shape_u32(h, out->uniform_dwords_read);
+   h = shape_u32(h, out->uniform_folded);
    return h;
 }
 
@@ -5465,6 +5466,7 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       return true;
    }
    so->spec.uniform_dwords = out->uniform_dwords_read;
+   so->spec.uniform_folded = out->uniform_folded;
    so->spec.shape = spec_shape(out);
    so->spec.tex_read = out->dep_tex_read;
    memset(&so->prog, 0, sizeof(so->prog));
@@ -7183,33 +7185,38 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
    *not_bgra = nb;
 }
 
-/* SGX_DEBUG=specpatch: compile the program for each set of probe values, its words captured,
- * and keep the template they agree on (sgx_spec_patch.h).  The probes are all-distinct,
- * non-special values, so the template's shape is the one the compiler makes for any value in
- * that class; the shader is left as it was. */
+/* SGX_DEBUG=specpatch: compile the program twice with probe values of t->sig, its words
+ * captured, and keep the template they agree on (sgx_spec_patch.h); the shader is left as it
+ * was.  The signature's classes and equality groups decide the probes, so every value set
+ * with that signature has the same shape with its literals in the same words. */
 static void
-spec_patch_find(struct sgx_context *ctx, struct sgx_pipe_shader *so,
-                const struct sgx_usse2_spec *spec, const struct sgx_varyings *fs_vary,
-                unsigned avail)
+spec_patch_build_for(struct sgx_context *ctx, struct sgx_pipe_shader *so,
+                     const struct sgx_usse2_spec *spec, const struct sgx_varyings *fs_vary,
+                     struct sgx_spec_patch *t)
 {
+   const unsigned n = t->sig.n_values;
    struct sgx_usse2_capture cap[SGX_SPEC_PROBES];
    struct sgx_spec_probe probes[SGX_SPEC_PROBES];
-   uint32_t *vals = malloc(SGX_SPEC_PROBES * MAX2(avail, 1) * sizeof(*vals));
+   uint32_t *vals = malloc(SGX_SPEC_PROBES * MAX2(n, 1) * sizeof(*vals));
    struct sgx_pipe_shader saved = *so;
    struct sgx_varyings saved_vary;
    const char *why = "no memory";
+   bool probes_ok = vals != NULL;
 
    memset(cap, 0, sizeof(cap));
    memset(probes, 0, sizeof(probes));
    if (so->vary)
       saved_vary = *so->vary;
    for (unsigned p = 0; vals && p < SGX_SPEC_PROBES; p++) {
-      uint32_t *v = vals + p * MAX2(avail, 1);
+      uint32_t *v = vals + p * MAX2(n, 1);
 
-      sgx_spec_probe_values(p, v, avail);
+      if (!sgx_spec_probe_values(&t->sig, p, v)) {
+         probes_ok = false;
+         break;
+      }
       ctx->usse2_spec = *spec;
       ctx->usse2_spec.values = v;
-      ctx->usse2_spec.n_values = avail;
+      ctx->usse2_spec.n_values = n;
       ctx->usse2_capture = &cap[p];
       bool ok = compile_shader(ctx, so, so->nir, fs_vary, spec->srgb, 0, spec->swz,
                                spec->not_bgra, NULL, false, 0, NULL, 0, 0, 0, 0, false, false);
@@ -7224,19 +7231,24 @@ spec_patch_find(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       if (so->vary)
          *so->vary = saved_vary;
       probes[p] = (struct sgx_spec_probe){
-         .values = v, .n_values = avail,
+         .values = v, .n_values = n,
          .code = ok && cap[p].valid ? cap[p].code : NULL, .n_code = cap[p].n_code,
          .shape = cap[p].shape,
       };
+      if (!ok || !cap[p].valid)
+         probes_ok = false;
    }
-   if (vals && sgx_spec_patch_build(probes, &so->spec_patch, &why)) {
-      so->spec_patch.n_out = cap[SGX_SPEC_PROBE_RANDOM_A].n_out;
-      so->spec_patch.shape = cap[SGX_SPEC_PROBE_RANDOM_A].shape;
+   if (probes_ok && sgx_spec_patch_build(probes, t, &why)) {
+      t->n_out = cap[SGX_SPEC_PROBE_A].n_out;
+      t->shape = cap[SGX_SPEC_PROBE_A].shape;
+   } else {
+      sgx_spec_patch_clear(t);
+      if (!probes_ok)
+         why = "a probe compile failed or its values could not be generated";
    }
-   so->spec_patch.tried = true;
    SGX_DBG(DRAW, "SGX544: %s program: %s\n", so->prog.vertex ? "vertex" : "pixel",
-           so->spec_patch.ok ? "new uniform values are patched in" : why);
-   if (!so->spec_patch.ok && !(sgx_drv_debug & SGX_DEBUG_DRAW))
+           t->ok ? "new uniform values are patched in" : why);
+   if (!t->ok && !(sgx_drv_debug & SGX_DEBUG_DRAW))
       fprintf(stderr, "sgx: SGX544: a %s program is compiled again for each change of its "
                       "uniform values: %s\n", so->prog.vertex ? "vertex" : "pixel", why);
    for (unsigned p = 0; p < SGX_SPEC_PROBES; p++)
@@ -7244,26 +7256,74 @@ spec_patch_find(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    free(vals);
 }
 
-/* the template's program for the values in cb, uploaded in place of the program */
+/* upload a program's words in place of its current program */
 static bool
-spec_patch_upload(struct sgx_context *ctx, struct sgx_pipe_shader *so, const uint32_t *cb)
+spec_patch_upload_words(struct sgx_context *ctx, struct sgx_pipe_shader *so,
+                        const uint64_t *code, unsigned n_code, unsigned n_out)
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
-   const struct sgx_spec_patch *t = &so->spec_patch;
+
+   simple_mtx_lock(&screen->lock);
+   /* (a render in flight may still run the old program: freed after it) */
+   sgxws_code_free(ctx->hw, so->prog.code);
+   so->prog.code = sgxws_upload_usse2(ctx->hw, so->prog.vertex, code, n_code, n_out,
+                                      &so->prog.code_fprint);
+   simple_mtx_unlock(&screen->lock);
+   so->kind = so->prog.code ? SGX_SHADER_COMPILED : SGX_SHADER_UNSUPPORTED;
+   return so->prog.code != 0;
+}
+
+/* the template's program for the values in cb, uploaded in place of the program; with
+ * SGX_DEBUG=specpatchcheck, compile the program again for those values and compare the words
+ * (a mismatch is reported, counted, and leaves the compile path to make the program) */
+static bool
+spec_patch_apply(struct sgx_context *ctx, struct sgx_pipe_shader *so,
+                 const struct sgx_usse2_spec *spec, const struct sgx_varyings *fs_vary,
+                 const struct sgx_spec_patch *t, const uint32_t *cb, bool check)
+{
    uint64_t *code = malloc(MAX2(t->n_code, 1) * sizeof(*code));
 
    if (!code)
       return false;
    sgx_spec_patch_apply(t, cb, code);
-   simple_mtx_lock(&screen->lock);
-   /* (a render in flight may still run the old program: freed after it) */
-   sgxws_code_free(ctx->hw, so->prog.code);
-   so->prog.code = sgxws_upload_usse2(ctx->hw, so->prog.vertex, code, t->n_code, t->n_out,
-                                      &so->prog.code_fprint);
-   simple_mtx_unlock(&screen->lock);
+   if (check) {
+      struct sgx_usse2_capture cap = {0};
+      struct sgx_pipe_shader saved = *so;
+      struct sgx_varyings saved_vary;
+      bool have_vary = so->vary != NULL;
+
+      if (have_vary)
+         saved_vary = *so->vary;
+      ctx->usse2_spec = *spec;
+      ctx->usse2_capture = &cap;
+      bool ok = compile_shader(ctx, so, so->nir, fs_vary, spec->srgb, 0, spec->swz,
+                               spec->not_bgra, NULL, false, 0, NULL, 0, 0, 0, 0, false, false);
+      ctx->usse2_capture = NULL;
+      memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
+      ctx->stats.spec_probes++;
+      if (!saved.vary && so->vary)
+         FREE(so->vary);
+      *so = saved;
+      if (so->vary)
+         *so->vary = saved_vary;
+      bool same = ok && cap.valid && cap.n_code == t->n_code && cap.shape == t->shape &&
+                  memcmp(cap.code, code, t->n_code * sizeof(*code)) == 0;
+
+      if (!same) {
+         ctx->stats.spec_check_fails++;
+         fprintf(stderr, "sgx: SGX544: specpatchcheck: a %s program's patched words differ "
+                         "from a fresh compile (%u against %u words)\n",
+                 so->prog.vertex ? "vertex" : "pixel", t->n_code, cap.n_code);
+         free(cap.code);
+         free(code);
+         return false;
+      }
+      free(cap.code);
+   }
+   bool up = spec_patch_upload_words(ctx, so, code, t->n_code, t->n_out);
+
    free(code);
-   so->kind = so->prog.code ? SGX_SHADER_COMPILED : SGX_SHADER_UNSUPPORTED;
-   return so->prog.code != 0;
+   return up;
 }
 
 bool
@@ -7323,26 +7383,45 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
        !memcmp(so->spec.key, key, n_key * sizeof(*key)))
       return so->kind == SGX_SHADER_COMPILED;
 
-   /* SGX_DEBUG=specpatch: only the uniform values changed, the program is a template's with
-    * other immediates, and the new values are in the template's equality class */
+   /* SGX_DEBUG=specpatch: only the uniform values changed, and the program has a template
+    * (or a marked non-patchable signature) for their signature */
    unsigned u = so->spec.uniform_dwords;
    bool values_only = layout_same && so->kind == SGX_SHADER_COMPILED && so->spec.key &&
                       so->spec.n_key == n_key && u <= n_key &&
                       !memcmp(so->spec.key + u, key + u, (n_key - u) * sizeof(*key));
+   bool patch_on = (sgx_drv_debug & (SGX_DEBUG_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK)) != 0;
 
-   if ((sgx_drv_debug & SGX_DEBUG_SPEC_PATCH) && values_only) {
-      uint64_t t = os_time_get_nano();
+   if (patch_on && values_only && !so->spec.uniform_folded && cb && u > 0 && u <= avail &&
+       u <= SGX_SPEC_MAX_VALUES) {
+      struct sgx_spec_signature sig;
 
-      if (!so->spec_patch.tried)
-         spec_patch_find(ctx, so, &spec, fs_vary, avail);
-      if (so->spec_patch.ok && so->spec_patch.n_values <= avail &&
-          so->spec.uniform_dwords <= avail && so->spec_patch.shape == so->spec.shape &&
-          sgx_spec_patch_compatible(&so->spec_patch, cb, so->spec.uniform_dwords) &&
-          spec_patch_upload(ctx, so, cb)) {
-         memcpy(so->spec.key, key, n_key * sizeof(*key));
-         ctx->stats.spec_patches++;
-         ctx->stats.spec_patch_ns += os_time_get_nano() - t;
-         return true;
+      if (sgx_spec_signature_build(cb, u, &sig)) {
+         struct sgx_spec_patch *t = sgx_spec_patch_cache_lookup(&so->spec_patch, &sig);
+
+         if (!t) {
+            t = sgx_spec_patch_cache_insert(&so->spec_patch, &sig);
+            if (t)
+               spec_patch_build_for(ctx, so, &spec, fs_vary, t);
+         }
+         if (t && t->ok && t->n_values <= avail && so->spec.uniform_dwords <= avail) {
+            if (t->shape != so->spec.shape)
+               SGX_DBG(DRAW, "specpatch: template shape %016" PRIx64 " against program %016" PRIx64 "\n",
+                       t->shape, so->spec.shape);
+         }
+         if (t && t->ok && t->n_values <= avail && so->spec.uniform_dwords <= avail &&
+             t->shape == so->spec.shape) {
+            uint64_t t0 = os_time_get_nano();
+            bool check = (sgx_drv_debug & SGX_DEBUG_SPEC_PATCH_CHECK) != 0;
+
+            if (spec_patch_apply(ctx, so, &spec, fs_vary, t, cb, check)) {
+               memcpy(so->spec.key, key, n_key * sizeof(*key));
+               ctx->stats.spec_patches++;
+               ctx->stats.spec_patch_ns += os_time_get_nano() - t0;
+               sgx_spec_signature_free(&sig);
+               return true;
+            }
+         }
+         sgx_spec_signature_free(&sig);
       }
    }
 
@@ -7355,10 +7434,10 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
    memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
    ctx->stats.spec_compiles++;
    ctx->stats.spec_compile_ns += os_time_get_nano() - t0;
-   /* (a template is looked for again at the next change of values alone after a compile for
+   /* (templates are looked for again at the next change of values alone after a compile for
     * other texture words, blend state or varyings) */
    if (!values_only)
-      sgx_spec_patch_free(&so->spec_patch);
+      sgx_spec_patch_cache_free(&so->spec_patch);
    /* (what it reads is known now: the key is of those; a program that failed for want of a
     * texture is tried again only when a unit it samples changes, so it keeps the key of them all) */
    if (!ok && stage == MESA_SHADER_FRAGMENT)
@@ -7592,7 +7671,7 @@ destroy_variant(struct sgx_context *ctx, struct sgx_pipe_shader *v)
    free_programs(ctx, v);
    free(v->code);
    free(v->spec.key);
-   sgx_spec_patch_free(&v->spec_patch);
+   sgx_spec_patch_cache_free(&v->spec_patch);
    free(v->code1);
    FREE(v->vary);
    FREE(v);

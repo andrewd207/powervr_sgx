@@ -63,6 +63,25 @@
 #define BENCH_NORMAL_DWORDS   3u
 #define BENCH_COLOR_DWORDS    4u
 #define BENCH_TEXCOORD_DWORDS 2u
+/* uniform slots (vec4 slots as st hands them over; rescale_uniform makes them dwords) */
+#define BENCH_UBO_MATRIX_SLOT 0u
+#define BENCH_UBO_COLOUR_SLOT 4u
+#define BENCH_UBO_TIME_SLOT   5u
+#define BENCH_UBO_COLOUR_OFFSET (BENCH_UBO_COLOUR_SLOT * BENCH_VEC4_DWORDS)
+#define BENCH_UBO_TIME_OFFSET   (BENCH_UBO_TIME_SLOT * BENCH_VEC4_DWORDS)
+#define BENCH_UBO_DWORDS        24u
+#define BENCH_COLOUR_R          0u
+#define BENCH_COLOUR_G          1u
+#define BENCH_COLOUR_B          2u
+#define BENCH_COLOUR_A          3u
+#define BENCH_MAT4_C0           0u
+#define BENCH_MAT4_C1           4u
+#define BENCH_MAT4_C2           8u
+#define BENCH_MAT4_C3           12u
+#define BENCH_MAT4_ROW_X        0u
+#define BENCH_MAT4_ROW_Y        1u
+#define BENCH_MAT4_ROW_Z        2u
+#define BENCH_MAT4_ROW_W        3u
 #define BENCH_NS_PER_US       1000.0
 #define BENCH_ANGLE_STEP      0.01f
 #define BENCH_FAKE_BOS_MAX    4096u
@@ -311,8 +330,9 @@ in_var(nir_builder *b, const struct glsl_type *t, const char *name, unsigned slo
    return v;
 }
 
-/* gl_Position = M * vec4(position, 1.0) from the vec4 slots of uniform 0;
- * Color = the second input (a colour, or the normal as vec4(n, 1.0)) */
+/* gl_Position = M * vec4(position, 1.0) from the vec4 slots of uniform 0,
+ * plus the time uniform; Color = the second input (a colour, or the normal as
+ * vec4(n, 1.0)) times the colour uniform */
 static nir_shader *
 make_vs(bool normal)
 {
@@ -325,27 +345,35 @@ make_vs(bool normal)
       nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
    nir_variable *out_col =
       nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "Color");
-   nir_def *col[BENCH_VEC4_DWORDS], *p, *acc;
+   nir_def *col[BENCH_VEC4_DWORDS], *p, *acc, *ucol, *utime, *vcol;
 
    out_pos->data.location = VARYING_SLOT_POS;
    out_col->data.location = VARYING_SLOT_VAR0;
    for (unsigned i = 0; i < BENCH_VEC4_DWORDS; i++)
-      col[i] = nir_load_uniform(&b, BENCH_VEC4_DWORDS, 32, nir_imm_int(&b, 0), .base = i,
-                                .range = 1, .dest_type = nir_type_float32);
-   b.shader->num_uniforms = BENCH_VEC4_DWORDS;
+      col[i] = nir_load_uniform(&b, BENCH_VEC4_DWORDS, 32, nir_imm_int(&b, 0),
+                                .base = BENCH_UBO_MATRIX_SLOT + i, .range = 1,
+                                .dest_type = nir_type_float32);
+   ucol = nir_load_uniform(&b, BENCH_VEC4_DWORDS, 32, nir_imm_int(&b, 0),
+                           .base = BENCH_UBO_COLOUR_SLOT, .range = 1,
+                           .dest_type = nir_type_float32);
+   utime = nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0),
+                            .base = BENCH_UBO_TIME_SLOT, .range = 1,
+                            .dest_type = nir_type_float32);
+   b.shader->num_uniforms = BENCH_UBO_DWORDS;
    p = nir_load_var(&b, pos);
    acc = nir_fadd(&b, nir_fmul(&b, col[0], nir_channel(&b, p, 0)), col[3]);
    acc = nir_fadd(&b, nir_fmul(&b, col[1], nir_channel(&b, p, 1)), acc);
    acc = nir_fadd(&b, nir_fmul(&b, col[2], nir_channel(&b, p, 2)), acc);
+   acc = nir_fadd(&b, acc, utime);
    nir_store_var(&b, out_pos, acc, 0xf);
    if (normal)
-      nir_store_var(&b, out_col, nir_vec4(&b, nir_channel(&b, nir_load_var(&b, second), 0),
-                                          nir_channel(&b, nir_load_var(&b, second), 1),
-                                          nir_channel(&b, nir_load_var(&b, second), 2),
-                                          nir_imm_float(&b, 1.0f)),
-                    0xf);
+      vcol = nir_vec4(&b, nir_channel(&b, nir_load_var(&b, second), 0),
+                      nir_channel(&b, nir_load_var(&b, second), 1),
+                      nir_channel(&b, nir_load_var(&b, second), 2),
+                      nir_imm_float(&b, 1.0f));
    else
-      nir_store_var(&b, out_col, nir_load_var(&b, second), 0xf);
+      vcol = nir_load_var(&b, second);
+   nir_store_var(&b, out_col, nir_fmul(&b, vcol, ucol), 0xf);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
 }
@@ -376,11 +404,13 @@ enum bench_scene {
    BENCH_SHADING,
    BENCH_STATIC,
    BENCH_VALUES, /* pulsar's quads, their matrices of zeros, ones, signs, extremes */
+   BENCH_REAL,   /* pulsar's quads, a real affine rotation matrix, equal-channel colour, time */
+   BENCH_MAT01,  /* pulsar's quads, matrices of zeros and ones, equal-channel colour, time */
    BENCH_SCENES,
 };
 
 static const char *const scene_names[BENCH_SCENES] = {"pulsar", "build", "shading", "static",
-                                                             "values"};
+                                                             "values", "real", "mat01"};
 
 struct bench {
    struct pipe_screen *screen;
@@ -389,7 +419,7 @@ struct bench {
    struct pipe_resource *qbuf, *vbuf, *ibuf;
    void *vs, *vs_normal, *fs, *velems, *velems_normal, *rast, *dsa, *blend;
    unsigned mesh_verts;
-   float mvp[BENCH_MAT4_DWORDS];
+   float mvp[BENCH_UBO_DWORDS];
 };
 
 static double
@@ -415,8 +445,8 @@ make_buffer(struct pipe_screen *s, unsigned bind, const void *data, unsigned byt
    return r;
 }
 
-/* a matrix entry in [1, 2): a normal value, never 1.0, distinct per entry and angle.  The
- * specpatch template's equality class is all-distinct non-special values (sgx_spec_patch.h) */
+/* a matrix entry in [1, 2): a generic positive value, never 1.0, distinct per entry and
+ * angle (the generic class of sgx_spec_patch.h) */
 #define BENCH_MATRIX_EXP_BITS       0x3f800000u
 #define BENCH_MATRIX_MANTISSA_MASK  0x007fffffu
 #define BENCH_MATRIX_MIX_A          0x9e3779b9u
@@ -575,7 +605,7 @@ bench_init(struct bench *bb, unsigned mesh_verts)
 }
 
 static void
-set_matrix(struct bench *bb, float angle)
+upload_uniforms(struct bench *bb)
 {
    /* the constant buffer's storage outlives the call, as the state tracker's
     * parameters do: the driver reads it at the draw */
@@ -583,13 +613,91 @@ set_matrix(struct bench *bb, float angle)
       .buffer_size = sizeof(bb->mvp), .user_buffer = bb->mvp,
    };
 
-   rotation(angle, bb->mvp);
    bb->pipe->set_constant_buffer(bb->pipe, MESA_SHADER_VERTEX, 0, &cb);
 }
 
-/* the matrix of values outside the template's equality class: signed zeros, ones, halves,
- * the extremes of the exponent, a denormal, two equal lanes, a value equal to another
- * component; a different pattern each call */
+/* typical app values: a colour whose green and blue channels are equal, and a time */
+#define BENCH_APP_COLOUR_R_BASE 0.3f
+#define BENCH_APP_COLOUR_G_BASE 0.6f
+#define BENCH_APP_COLOUR_STEP  0.0001f
+#define BENCH_APP_TIME_BASE     0.05f
+#define BENCH_APP_TIME_STEP     0.00005f
+#define BENCH_APP_TX_BASE       0.8f
+#define BENCH_APP_TX_STEP       0.0001f
+#define BENCH_APP_TY_BASE       (-0.1f)
+#define BENCH_APP_TY_STEP       0.0001f
+
+static void
+set_colour_time(struct bench *bb, float r, float g, float b, float a, float t)
+{
+   bb->mvp[BENCH_UBO_COLOUR_OFFSET + BENCH_COLOUR_R] = r;
+   bb->mvp[BENCH_UBO_COLOUR_OFFSET + BENCH_COLOUR_G] = g;
+   bb->mvp[BENCH_UBO_COLOUR_OFFSET + BENCH_COLOUR_B] = b;
+   bb->mvp[BENCH_UBO_COLOUR_OFFSET + BENCH_COLOUR_A] = a;
+   bb->mvp[BENCH_UBO_TIME_OFFSET] = t;
+   upload_uniforms(bb);
+}
+
+static void
+set_app_colour_time(struct bench *bb, unsigned n)
+{
+   float r = BENCH_APP_COLOUR_R_BASE + BENCH_APP_COLOUR_STEP * n;
+   float g = BENCH_APP_COLOUR_G_BASE + BENCH_APP_COLOUR_STEP * n;
+   float t = BENCH_APP_TIME_BASE + BENCH_APP_TIME_STEP * n;
+
+   set_colour_time(bb, r, g, g, 1.0f, t);
+}
+
+static void
+set_matrix(struct bench *bb, float angle)
+{
+   rotation(angle, bb->mvp);
+   upload_uniforms(bb);
+}
+
+/* a real affine rotation matrix: 0 and 1 entries, equal cosines, opposite sines, a
+ * changing translation */
+static void
+set_real_matrix(struct bench *bb, unsigned n, float angle)
+{
+   float *m = bb->mvp;
+   float c = cosf(angle), s = sinf(angle);
+   float tx = BENCH_APP_TX_BASE + BENCH_APP_TX_STEP * n;
+   float ty = BENCH_APP_TY_BASE - BENCH_APP_TY_STEP * n;
+
+   m[BENCH_MAT4_C0 + BENCH_MAT4_ROW_X] = c;
+   m[BENCH_MAT4_C0 + BENCH_MAT4_ROW_Y] = s;
+   m[BENCH_MAT4_C0 + BENCH_MAT4_ROW_Z] = 0.0f;
+   m[BENCH_MAT4_C0 + BENCH_MAT4_ROW_W] = 0.0f;
+   m[BENCH_MAT4_C1 + BENCH_MAT4_ROW_X] = -s;
+   m[BENCH_MAT4_C1 + BENCH_MAT4_ROW_Y] = c;
+   m[BENCH_MAT4_C1 + BENCH_MAT4_ROW_Z] = 0.0f;
+   m[BENCH_MAT4_C1 + BENCH_MAT4_ROW_W] = 0.0f;
+   m[BENCH_MAT4_C2 + BENCH_MAT4_ROW_X] = 0.0f;
+   m[BENCH_MAT4_C2 + BENCH_MAT4_ROW_Y] = 0.0f;
+   m[BENCH_MAT4_C2 + BENCH_MAT4_ROW_Z] = 1.0f;
+   m[BENCH_MAT4_C2 + BENCH_MAT4_ROW_W] = 0.0f;
+   m[BENCH_MAT4_C3 + BENCH_MAT4_ROW_X] = tx;
+   m[BENCH_MAT4_C3 + BENCH_MAT4_ROW_Y] = ty;
+   m[BENCH_MAT4_C3 + BENCH_MAT4_ROW_Z] = 0.0f;
+   m[BENCH_MAT4_C3 + BENCH_MAT4_ROW_W] = 1.0f;
+}
+
+/* a matrix of zeros and ones (a 90-degree swap); colour and time animate it */
+static void
+set_mat01(struct bench *bb)
+{
+   static const float mat[BENCH_MAT4_DWORDS] = {
+      0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+   };
+
+   memcpy(bb->mvp, mat, sizeof(mat));
+   upload_uniforms(bb);
+}
+
+/* the matrix of special values: signed zeros, ones, halves, the extremes of the exponent,
+ * a denormal, two equal lanes, a value equal to another component; a different pattern each
+ * call */
 #define BENCH_SPECIAL_PATTERNS  6u
 #define BENCH_SPECIAL_MIX_A     7u
 #define BENCH_SPECIAL_MIX_B     5u
@@ -611,9 +719,6 @@ set_special(struct bench *bb, unsigned n)
    static const uint32_t special[] = {
       0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x3f000000u, 0xc0000000u,
       0x0d800000u, 0xf2000000u, 0x00000001u, 0x7f7fffffu, 0xff7fffffu, 0x40490fdbu,
-   };
-   struct pipe_constant_buffer cb = {
-      .buffer_size = sizeof(bb->mvp), .user_buffer = bb->mvp,
    };
    uint32_t m[BENCH_MAT4_DWORDS];
 
@@ -648,7 +753,7 @@ set_special(struct bench *bb, unsigned n)
       }
    }
    memcpy(bb->mvp, m, sizeof(m));
-   bb->pipe->set_constant_buffer(bb->pipe, MESA_SHADER_VERTEX, 0, &cb);
+   upload_uniforms(bb);
 }
 
 /* with bench_rec_inputs: each draw's vertex task inputs as the GPU would read them (its
@@ -750,7 +855,10 @@ frame(struct bench *bb, enum bench_scene sc, unsigned f)
       p->bind_vs_state(p, bb->vs);
       p->bind_vertex_elements_state(p, bb->velems);
       for (unsigned i = 0; i < BENCH_PULSAR_QUADS; i++) {
+         unsigned n = f * BENCH_PULSAR_QUADS + i;
+
          set_matrix(bb, f * BENCH_ANGLE_STEP + i);
+         set_app_colour_time(bb, n);
          draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
          draws++;
       }
@@ -759,7 +867,34 @@ frame(struct bench *bb, enum bench_scene sc, unsigned f)
       p->bind_vs_state(p, bb->vs);
       p->bind_vertex_elements_state(p, bb->velems);
       for (unsigned i = 0; i < BENCH_PULSAR_QUADS; i++) {
-         set_special(bb, f * BENCH_PULSAR_QUADS + i);
+         unsigned n = f * BENCH_PULSAR_QUADS + i;
+
+         set_special(bb, n);
+         set_app_colour_time(bb, n);
+         draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+         draws++;
+      }
+      break;
+   case BENCH_REAL:
+      p->bind_vs_state(p, bb->vs);
+      p->bind_vertex_elements_state(p, bb->velems);
+      for (unsigned i = 0; i < BENCH_PULSAR_QUADS; i++) {
+         unsigned n = f * BENCH_PULSAR_QUADS + i;
+
+         set_real_matrix(bb, n, n * BENCH_ANGLE_STEP);
+         set_app_colour_time(bb, n);
+         draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+         draws++;
+      }
+      break;
+   case BENCH_MAT01:
+      p->bind_vs_state(p, bb->vs);
+      p->bind_vertex_elements_state(p, bb->velems);
+      for (unsigned i = 0; i < BENCH_PULSAR_QUADS; i++) {
+         unsigned n = f * BENCH_PULSAR_QUADS + i;
+
+         set_mat01(bb);
+         set_app_colour_time(bb, n);
          draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
          draws++;
       }
@@ -770,6 +905,7 @@ frame(struct bench *bb, enum bench_scene sc, unsigned f)
       p->bind_vs_state(p, bb->vs_normal);
       p->bind_vertex_elements_state(p, bb->velems_normal);
       set_matrix(bb, sc == BENCH_STATIC ? 0.0f : f * BENCH_ANGLE_STEP);
+      set_app_colour_time(bb, sc == BENCH_STATIC ? 0 : f);
       draw(bb, bb->vbuf, sc == BENCH_SHADING ? bb->ibuf : NULL, bb->mesh_verts / 3 * 3);
       draws++;
       break;
@@ -781,48 +917,60 @@ frame(struct bench *bb, enum bench_scene sc, unsigned f)
 }
 
 /* SGX_DEBUG=specpatch against compiling: the same draws, the same programs' words (their
- * content hashes, draw by draw), and the patch path taken.  The values scenes' matrices are
- * outside the template's class (equal lanes, 0, 1, -1), so they must compile and still give
- * the same words.  0 or the failures. */
+ * content hashes, draw by draw), and the patch path taken.  specpatchcheck compiles every
+ * patched program again for its values and reports if the words differ.  The value scenes
+ * cover typical app uniforms: changing rotation matrices, matrices of zeros and ones, equal
+ * colour channels and time uniforms; steady-state animated scenes patch nearly every draw.
+ * 0 or the failures. */
 enum spec_check_scene {
    SPEC_CHECK_PULSAR,
    SPEC_CHECK_BUILD,
    SPEC_CHECK_VALUES,
+   SPEC_CHECK_REAL,
+   SPEC_CHECK_MAT01,
    SPEC_CHECK_SCENES,
 };
 
 static int
 check_spec_patch(struct bench *bb)
 {
-   static const enum bench_scene scenes[SPEC_CHECK_SCENES] = {BENCH_PULSAR, BENCH_BUILD,
-                                                               BENCH_VALUES};
+   static const enum bench_scene scenes[SPEC_CHECK_SCENES] = {
+      BENCH_PULSAR, BENCH_BUILD, BENCH_VALUES, BENCH_REAL, BENCH_MAT01,
+   };
    uint64_t *runs[2] = {NULL, NULL};
    unsigned n[2] = {0, 0}, patches = 0, compiles = 0;
+   unsigned scene_draws[SPEC_CHECK_SCENES] = {0};
    unsigned scene_patches[SPEC_CHECK_SCENES] = {0}, scene_compiles[SPEC_CHECK_SCENES] = {0};
+   unsigned scene_probes[SPEC_CHECK_SCENES] = {0};
+   unsigned check_fails = 0;
    int fails = 0;
 
    for (unsigned mode = 0; mode < 2; mode++) {
       struct sgx_context *ctx = sgx_context(bb->pipe);
 
       if (mode)
-         sgx_drv_debug |= SGX_DEBUG_SPEC_PATCH;
+         sgx_drv_debug |= SGX_DEBUG_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK;
       else
-         sgx_drv_debug &= ~SGX_DEBUG_SPEC_PATCH;
+         sgx_drv_debug &= ~(SGX_DEBUG_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK);
       if (!make_shaders(bb))
          return 1;
       ctx->stats.spec_patches = 0;
       ctx->stats.spec_compiles = 0;
       ctx->stats.spec_probes = 0;
+      ctx->stats.spec_check_fails = 0;
       rec_n = 0;
       bench_rec = true;
       for (unsigned i = 0; i < ARRAY_SIZE(scenes); i++) {
          unsigned p0 = ctx->stats.spec_patches, c0 = ctx->stats.spec_compiles;
+         unsigned r0 = ctx->stats.spec_probes, d = 0;
 
          for (unsigned f = 0; f < BENCH_CHECK_FRAMES; f++)
-            frame(bb, scenes[i], f);
+            d += frame(bb, scenes[i], f);
          if (mode) {
+            scene_draws[i] = d;
             scene_patches[i] = ctx->stats.spec_patches - p0;
             scene_compiles[i] = ctx->stats.spec_compiles - c0;
+            scene_probes[i] = ctx->stats.spec_probes - r0;
          }
       }
       bench_rec = false;
@@ -834,9 +982,10 @@ check_spec_patch(struct bench *bb)
       if (mode) {
          patches = ctx->stats.spec_patches;
          compiles = ctx->stats.spec_compiles;
+         check_fails = ctx->stats.spec_check_fails;
       }
    }
-   sgx_drv_debug &= ~SGX_DEBUG_SPEC_PATCH;
+   sgx_drv_debug &= ~(SGX_DEBUG_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK);
    if (n[0] != n[1] || memcmp(runs[0], runs[1], n[0] * sizeof(*runs[0]))) {
       for (unsigned i = 0; i < MIN2(n[0], n[1]); i++)
          if (runs[0][i] != runs[1][i]) {
@@ -847,30 +996,39 @@ check_spec_patch(struct bench *bb)
          }
       fails++;
    }
+   if (check_fails) {
+      fprintf(stderr, "sgx_drawbench: specpatchcheck: %u patched programs differed from a "
+                      "fresh compile\n", check_fails);
+      fails++;
+   }
    if (!patches) {
       fprintf(stderr, "sgx_drawbench: specpatch: no program was patched\n");
       fails++;
    }
-   if (!scene_patches[SPEC_CHECK_PULSAR] || !scene_patches[SPEC_CHECK_BUILD]) {
-      fprintf(stderr, "sgx_drawbench: specpatch: a patchable scene was not patched (%u, %u)\n",
-              scene_patches[SPEC_CHECK_PULSAR], scene_patches[SPEC_CHECK_BUILD]);
-      fails++;
+   for (unsigned i = 0; i < SPEC_CHECK_SCENES; i++)
+      printf("specpatch %-8s: %4u draws, %4u patched, %3u compiled, %3u probes\n",
+             scene_names[scenes[i]], scene_draws[i], scene_patches[i], scene_compiles[i],
+             scene_probes[i]);
+   /* steady-state animated scenes: nearly every draw patched */
+   static const unsigned animated[] = {SPEC_CHECK_PULSAR, SPEC_CHECK_BUILD, SPEC_CHECK_REAL,
+                                       SPEC_CHECK_MAT01};
+   for (unsigned j = 0; j < ARRAY_SIZE(animated); j++) {
+      unsigned i = animated[j];
+
+      if (scene_patches[i] + 6u < scene_draws[i]) {
+         fprintf(stderr, "sgx_drawbench: specpatch: %s patched %u of %u draws\n",
+                 scene_names[scenes[i]], scene_patches[i], scene_draws[i]);
+         fails++;
+      }
    }
-   if (scene_patches[SPEC_CHECK_VALUES] || !scene_compiles[SPEC_CHECK_VALUES]) {
-      fprintf(stderr, "sgx_drawbench: specpatch: the special values were patched (%u) or not "
-                      "compiled (%u)\n", scene_patches[SPEC_CHECK_VALUES],
-              scene_compiles[SPEC_CHECK_VALUES]);
-      fails++;
-   }
-   printf("specpatch: %u draws' programs the same as compiled, %u patched, %u compiled\n",
-          n[0] / 2, patches, compiles);
+   printf("specpatch: %u draws' programs the same as compiled, %u patched, %u compiled, %u "
+          "check failures\n", n[0] / 2, patches, compiles, check_fails);
    free(runs[0]);
    free(runs[1]);
    return fails;
 }
-
-/* SGX_DEBUG=vfetch against the CPU's gather: each draw's vertex task reads the same inputs
- * through its DMAs and indices.  0 or the failures. */
+/* the default vfetch against SGX_DEBUG=novfetch's CPU gather: each draw's vertex task reads
+ * the same inputs through its DMAs and indices.  0 or the failures. */
 static int
 check_vfetch(struct bench *bb)
 {
@@ -883,9 +1041,9 @@ check_vfetch(struct bench *bb)
       struct sgx_context *ctx = sgx_context(bb->pipe);
 
       if (mode)
-         sgx_drv_debug |= SGX_DEBUG_VFETCH;
+         sgx_drv_debug &= ~SGX_DEBUG_NO_VFETCH;
       else
-         sgx_drv_debug &= ~SGX_DEBUG_VFETCH;
+         sgx_drv_debug |= SGX_DEBUG_NO_VFETCH;
       ctx->stats.zc_draws = 0;
       rec_in_n = rec_bad = 0;
       bench_rec_inputs = true;
@@ -906,7 +1064,7 @@ check_vfetch(struct bench *bb)
       if (mode)
          zc = ctx->stats.zc_draws;
    }
-   sgx_drv_debug &= ~SGX_DEBUG_VFETCH;
+   sgx_drv_debug &= ~SGX_DEBUG_NO_VFETCH;
    if (!n[0] || n[0] != n[1] || memcmp(runs[0], runs[1], n[0] * sizeof(*runs[0]))) {
       for (unsigned i = 0; i < MIN2(n[0], n[1]); i++)
          if (runs[0][i] != runs[1][i]) {

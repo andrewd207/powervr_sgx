@@ -6,12 +6,11 @@
 /*
  * Draws on a USSE2 core (the SGX544): the vertex and fragment programs
  * are the compiler's USSE2 output (compile_shader), run by the TA and the
- * 3D on the GPU (sgx_frame544_rec.c). The draw gathers each vertex's
- * attributes, a vec4 each in the vertex shader's input order, from the
- * buffers in CPU memory and hands them, with 16-bit indices, to the
- * winsys (SGX_DEBUG=vfetch: F32 attributes are DMAed from the vertex
- * buffers' device copies instead, and 16-bit index buffers read in
- * place). Triangle lists; triangle strips and fans become one list's
+ * 3D on the GPU (sgx_frame544_rec.c). By default F32 attributes are DMAed from
+ * the vertex buffers' device copies and 16-bit index buffers read in place;
+ * SGX_DEBUG=novfetch gathers each vertex's attributes, a vec4 each in the
+ * vertex shader's input order, from the buffers in CPU memory instead.
+ * Triangle lists; triangle strips and fans become one list's
  * indices here, on the CPU (sgx_prim.c), and a draw past the index limit is
  * split into pieces of whole primitives (sgx_prim_split).
  */
@@ -32,7 +31,7 @@
 #include "sgx_texture.h"
 
 #define VEC4_DWORDS 4u
-/* SGX_DEBUG=vfetch: what a vertex DMA reads where it is: F32 components from 4-byte aligned
+/* the default vertex DMA: what it reads where it is: F32 components from 4-byte aligned
  * bytes, a stride the PDS's 16-bit multiply takes */
 #define VFETCH_F32_BYTES    4u
 #define VFETCH_ALIGN_BYTES  4u
@@ -70,7 +69,7 @@ fetch(const struct sgx_context *ctx, unsigned k, unsigned v, float out[VEC4_DWOR
    util_format_unpack_rgba(ve->src_format, out, base, 1);
 }
 
-/* SGX_DEBUG=vfetch: attribute k from vertex base on, as a DMA from where its buffer's bytes
+/* the default vfetch: attribute k from vertex base on, as a DMA from where its buffer's bytes
  * are (its buffer and the bytes from vertex base to vertex last: *res, *off, *bytes); false
  * for what the CPU gathers (a client array, a format the vertex program doesn't read as is,
  * an instanced or missing attribute) */
@@ -384,7 +383,7 @@ sample_words(struct sgx_context *ctx, const struct sgx_pipe_shader *fs,
    return true;
 }
 
-/* SGX_DEBUG=vfetch: a draw's attributes DMAed from their buffers' device copies (attribute k:
+/* the default vfetch: a draw's attributes DMAed from their buffers' device copies (attribute k:
  * res[k]'s bytes from off[k], bytes[k] of them), and its 16-bit indices read in place from
  * ib (ib_start and ib_count of them) when ib is set */
 struct draw_vfetch {
@@ -645,10 +644,10 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
       draw_split(ctx, info, dr, tex, tex_fprint, sa_fprint);
       return;
    }
-   /* SGX_DEBUG=vfetch: every attribute DMAed from its buffer's device copy, and 16-bit
-    * indices in a buffer read where they are (from vertex 0, as they are) */
+   /* every attribute DMAed from its buffer's device copy, and 16-bit indices in a buffer
+    * read where they are (from vertex 0, as they are), unless SGX_DEBUG=novfetch */
    struct draw_vfetch vf = { .attrs = attrs };
-   bool vfetch = (sgx_drv_debug & SGX_DEBUG_VFETCH) && attrs <= PIPE_MAX_ATTRIBS;
+   bool vfetch = !(sgx_drv_debug & SGX_DEBUG_NO_VFETCH) && attrs <= PIPE_MAX_ATTRIBS;
 
    if (vfetch && info->index_size == VFETCH_INDEX_BYTES && !info->has_user_indices &&
        !dr->index_bias && !info->primitive_restart) {

@@ -7184,7 +7184,9 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
 }
 
 /* SGX_DEBUG=specpatch: compile the program for each set of probe values, its words captured,
- * and keep the template they agree on (sgx_spec_patch.h).  The shader is left as it was. */
+ * and keep the template they agree on (sgx_spec_patch.h).  The probes are all-distinct,
+ * non-special values, so the template's shape is the one the compiler makes for any value in
+ * that class; the shader is left as it was. */
 static void
 spec_patch_find(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                 const struct sgx_usse2_spec *spec, const struct sgx_varyings *fs_vary,
@@ -7321,8 +7323,8 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
        !memcmp(so->spec.key, key, n_key * sizeof(*key)))
       return so->kind == SGX_SHADER_COMPILED;
 
-   /* SGX_DEBUG=specpatch: only the uniform values changed, and the program is a template's
-    * with other immediates */
+   /* SGX_DEBUG=specpatch: only the uniform values changed, the program is a template's with
+    * other immediates, and the new values are in the template's equality class */
    unsigned u = so->spec.uniform_dwords;
    bool values_only = layout_same && so->kind == SGX_SHADER_COMPILED && so->spec.key &&
                       so->spec.n_key == n_key && u <= n_key &&
@@ -7334,7 +7336,9 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
       if (!so->spec_patch.tried)
          spec_patch_find(ctx, so, &spec, fs_vary, avail);
       if (so->spec_patch.ok && so->spec_patch.n_values <= avail &&
-          so->spec_patch.shape == so->spec.shape && spec_patch_upload(ctx, so, cb)) {
+          so->spec.uniform_dwords <= avail && so->spec_patch.shape == so->spec.shape &&
+          sgx_spec_patch_compatible(&so->spec_patch, cb, so->spec.uniform_dwords) &&
+          spec_patch_upload(ctx, so, cb)) {
          memcpy(so->spec.key, key, n_key * sizeof(*key));
          ctx->stats.spec_patches++;
          ctx->stats.spec_patch_ns += os_time_get_nano() - t;

@@ -14,14 +14,22 @@
  * host instructions a program, which kept glmark2's pulsar CPU-bound.
  *
  * The values only reach the program as limm immediates, possibly with a
- * sign modifier folded in (s2_k_bits).  So the program is compiled a few
- * times with probe values (two random sets, all zeros, all ones), and the
- * words that differ between them are the limms of uniform components.  Each
- * such word is matched to the one component k and the one fold (as is,
- * negated, absolute, negated absolute) that explains every probe.  A program
- * whose words differ in any other way between probes (a value that changes
- * the code's shape) gets no template, and keeps being compiled.  New values
- * are then a copy of the template with those immediates set.
+ * sign modifier folded in (s2_k_bits).  So the program is compiled twice with
+ * probe values that are all distinct and avoid every value the compiler
+ * treats specially (sgx_spec_patch_compatible has the rule), and the words
+ * that differ between the two are the limms of uniform components.  Each such
+ * word is matched to the one component k and the one fold (as is, negated,
+ * absolute, negated absolute) that explains both probes.  A program whose
+ * words differ in any other way between probes (a value that changes the
+ * code's shape) gets no template, and keeps being compiled.
+ *
+ * The compiled shape is only value-independent within the template's equality
+ * class: the vector compiler broadcasts equal lanes and reuses copies of equal
+ * constants, and folds a multiply by 1.0 (s2_copy_lanes, s2_copy_find,
+ * s2_src_is_one), and it clamps gl_PointSize above 511.0 (s2_vertex_output).
+ * So new values are patched only when they are in the same class (all
+ * distinct and non-special, see sgx_spec_patch_compatible); otherwise the
+ * program is compiled normally.  A false "can't patch" only costs a compile.
  */
 
 #ifndef SGX_SPEC_PATCH_H
@@ -43,12 +51,10 @@ enum sgx_spec_fold {
    SGX_SPEC_FOLDS,
 };
 
-/* the probe value sets a template is built from: two random, zeros, ones */
+/* the probe value sets a template is built from: two all-distinct random sets */
 #define SGX_SPEC_PROBE_RANDOM_A 0u
 #define SGX_SPEC_PROBE_RANDOM_B 1u
-#define SGX_SPEC_PROBE_ZEROS    2u
-#define SGX_SPEC_PROBE_ONES     3u
-#define SGX_SPEC_PROBES         4u
+#define SGX_SPEC_PROBES         2u
 /* the bits of a limm's immediate */
 #define SGX_SPEC_IMM_BITS       32u
 
@@ -76,7 +82,7 @@ struct sgx_spec_patch {
    uint64_t *code; /* the program, each patched word's immediate zero */
    unsigned n_code;
    unsigned n_out; /* a vertex program's output registers (the upload's) */
-   unsigned n_values; /* the components the patch reads: values[0 .. n_values) */
+   unsigned n_values; /* the highest component a reloc reads, plus one */
    struct sgx_spec_reloc *relocs;
    unsigned n_relocs;
    /* the probes' program shape (the driver's hash: it patches only a program of that shape) */
@@ -85,7 +91,8 @@ struct sgx_spec_patch {
    uint64_t place[SGX_SPEC_IMM_BITS];
 };
 
-/* the probe values for probe p (SGX_SPEC_PROBE_*), n of them */
+/* The probe values for probe p (SGX_SPEC_PROBE_*), n of them: all distinct
+ * within the set, normal, and not a value the compiler treats specially. */
 void sgx_spec_probe_values(unsigned p, uint32_t *values, unsigned n);
 
 /* A template from the probes (SGX_SPEC_PROBES of them, in SGX_SPEC_PROBE_*
@@ -93,6 +100,13 @@ void sgx_spec_probe_values(unsigned p, uint32_t *values, unsigned n);
  * in *why. */
 bool sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch *t,
                           const char **why);
+
+/* Whether values[0 .. n_values) are in the template's equality class: every
+ * value is non-special and no two values that the compiler could merge (a
+ * uniform's lanes, or any constants considered for reuse or broadcast) are
+ * equal.  n_values is the number of uniform components the program reads. */
+bool sgx_spec_patch_compatible(const struct sgx_spec_patch *t, const uint32_t *values,
+                               unsigned n_values);
 
 /* The program for values (at least t->n_values of them) into out (t->n_code
  * words). */

@@ -11,23 +11,115 @@
 #include "sgx2_isa.h"
 #include "sgx_spec_patch.h"
 
-/* an f32's sign bit, and its exponent and mantissa fields */
+/* an f32's sign bit, exponent and mantissa fields */
 #define SPEC_F32_SIGN_SHIFT     31u
-#define SPEC_F32_SIGN_FLAG      (1u << SPEC_F32_SIGN_SHIFT)
+#define SPEC_F32_SIGN_FLAG      BIT(SPEC_F32_SIGN_SHIFT)
 #define SPEC_F32_EXP_SHIFT      23u
-#define SPEC_F32_MANTISSA_MASK  0x007fffffu
+#define SPEC_F32_EXP_MASK       GENMASK(30, SPEC_F32_EXP_SHIFT)
+#define SPEC_F32_MANTISSA_MASK  GENMASK(SPEC_F32_EXP_SHIFT - 1, 0)
+#define SPEC_F32_MAGNITUDE_MASK GENMASK(30, 0)
 #define SPEC_F32_EXP_BIAS       127u
-#define SPEC_F32_ONE_BITS       0x3f800000u
-/* random probe values: exponents from 2^-SPEC_PROBE_EXP_HALF to 2^(SPEC_PROBE_EXP_HALF - 1),
- * so every value is a normal number, never a NaN, an infinity or a denormal */
-#define SPEC_PROBE_EXP_HALF     20u
-#define SPEC_PROBE_EXP_SPAN     (2u * SPEC_PROBE_EXP_HALF)
+/* exponent 0 is zero or denormal, 0xff infinity or NaN */
+#define SPEC_F32_EXP_ZERO       0u
+#define SPEC_F32_EXP_INF_NAN    0xffu
+
+/*
+ * f32 values the compiler or its NIR lowering treats specially: the
+ * constants in sgx2_compile.c (S2_F32_ZERO_BITS, S2_F32_ONE_BITS,
+ * S2_F32_HALF_BITS, S2_F32_2M16_BITS, S2_F32_2P16_BITS, S2_F32_NEG_2P16_BITS,
+ * S2_F32_2P23_BITS, S2_F32_NEG_ZERO_BITS, S2_POINT_SIZE_MAX_BITS), the small
+ * immediates sgx_nir.c inserts (0.75, 1.0, -1.0, 2.0, -2.0, 4.0) and a few
+ * common ones (0.25, pi).  A uniform value equal to one of these can take a
+ * different path: 1.0 folds a multiply away (s2_src_is_one), gl_PointSize is
+ * clamped at 511.0 (s2_vertex_output), and a constant equal to another
+ * constant can be broadcast or reused (s2_copy_lanes, s2_copy_find).
+ */
+#define SPEC_F32_ZERO_BITS            0x00000000u /* +0.0 */
+#define SPEC_F32_NEG_ZERO_BITS        0x80000000u /* -0.0 */
+#define SPEC_F32_ONE_BITS             0x3f800000u /* 1.0 */
+#define SPEC_F32_NEG_ONE_BITS         0xbf800000u /* -1.0 */
+#define SPEC_F32_HALF_BITS            0x3f000000u /* 0.5 */
+#define SPEC_F32_NEG_HALF_BITS        0xbf000000u /* -0.5 */
+#define SPEC_F32_TWO_BITS             0x40000000u /* 2.0 */
+#define SPEC_F32_NEG_TWO_BITS         0xc0000000u /* -2.0 */
+#define SPEC_F32_QUARTER_BITS         0x3e800000u /* 0.25 */
+#define SPEC_F32_NEG_QUARTER_BITS     0xbe800000u /* -0.25 */
+#define SPEC_F32_THREE_QUARTERS_BITS  0x3f400000u /* 0.75 */
+#define SPEC_F32_NEG_THREE_QUARTERS_BITS 0xbf400000u /* -0.75 */
+#define SPEC_F32_FOUR_BITS            0x40800000u /* 4.0 */
+#define SPEC_F32_NEG_FOUR_BITS        0xc0800000u /* -4.0 */
+#define SPEC_F32_2M16_BITS            0x37800000u /* 2^-16 */
+#define SPEC_F32_NEG_2M16_BITS        0xb7800000u /* -2^-16 */
+#define SPEC_F32_2P16_BITS            0x47800000u /* 2^16 */
+#define SPEC_F32_NEG_2P16_BITS        0xc7800000u /* -2^16 */
+#define SPEC_F32_2P23_BITS            0x4b000000u /* 2^23 */
+#define SPEC_F32_NEG_2P23_BITS        0xcb000000u /* -2^23 */
+#define SPEC_F32_PI_BITS              0x40490fdbu /* pi */
+#define SPEC_F32_NEG_PI_BITS          0xc0490fdbu /* -pi */
+#define SPEC_F32_POINT_SIZE_MAX_BITS  0x43ff8000u /* 511.0: gl_PointSize's clamp */
+
+static const uint32_t spec_special_bits[] = {
+   SPEC_F32_ZERO_BITS,
+   SPEC_F32_NEG_ZERO_BITS,
+   SPEC_F32_ONE_BITS,
+   SPEC_F32_NEG_ONE_BITS,
+   SPEC_F32_HALF_BITS,
+   SPEC_F32_NEG_HALF_BITS,
+   SPEC_F32_TWO_BITS,
+   SPEC_F32_NEG_TWO_BITS,
+   SPEC_F32_QUARTER_BITS,
+   SPEC_F32_NEG_QUARTER_BITS,
+   SPEC_F32_THREE_QUARTERS_BITS,
+   SPEC_F32_NEG_THREE_QUARTERS_BITS,
+   SPEC_F32_FOUR_BITS,
+   SPEC_F32_NEG_FOUR_BITS,
+   SPEC_F32_2M16_BITS,
+   SPEC_F32_NEG_2M16_BITS,
+   SPEC_F32_2P16_BITS,
+   SPEC_F32_NEG_2P16_BITS,
+   SPEC_F32_2P23_BITS,
+   SPEC_F32_NEG_2P23_BITS,
+   SPEC_F32_PI_BITS,
+   SPEC_F32_NEG_PI_BITS,
+   SPEC_F32_POINT_SIZE_MAX_BITS,
+};
+
+/* a value the compiler may treat differently from an ordinary normal float */
+static bool
+spec_bits_special(uint32_t bits)
+{
+   uint32_t exp = (bits & SPEC_F32_EXP_MASK) >> SPEC_F32_EXP_SHIFT;
+
+   /* zero, denormal, infinity and NaN */
+   if (exp == SPEC_F32_EXP_ZERO || exp == SPEC_F32_EXP_INF_NAN)
+      return true;
+   /* gl_PointSize is clamped above 511.0 (s2_vertex_output) */
+   if ((bits & SPEC_F32_MAGNITUDE_MASK) > SPEC_F32_POINT_SIZE_MAX_BITS)
+      return true;
+   for (unsigned i = 0; i < sizeof(spec_special_bits) / sizeof(spec_special_bits[0]); i++)
+      if (bits == spec_special_bits[i])
+         return true;
+   return false;
+}
+
 /* the xorshift32 generator's shifts and its seeds, one a random probe */
 #define SPEC_XORSHIFT_A         13u
 #define SPEC_XORSHIFT_B         17u
 #define SPEC_XORSHIFT_C         5u
 #define SPEC_PROBE_SEED_A       0x9e3779b9u
 #define SPEC_PROBE_SEED_B       0x85ebca6bu
+
+/*
+ * random probe values: A's are negative and small (2^-20 to 2^-11), B's
+ * positive and large (256.0 to 511.0).  Every fold (as is, negated,
+ * absolute, negated absolute) has a different sign pair between the probes,
+ * and the two magnitudes tell components apart; both sets avoid the values
+ * the compiler treats specially, including the 511.0 gl_PointSize clamp.
+ */
+#define SPEC_PROBE_A_EXP_HALF   20u
+#define SPEC_PROBE_A_EXP_SPAN   10u
+#define SPEC_PROBE_B_EXP_ADD    8u
+#define SPEC_PROBE_B_EXP_BIAS   (SPEC_F32_EXP_BIAS + SPEC_PROBE_B_EXP_ADD)
 
 static uint32_t
 xorshift32(uint32_t *s)
@@ -40,29 +132,31 @@ xorshift32(uint32_t *s)
    return *s = x;
 }
 
-/* The random probes' value k: B's has the other sign than A's, so that a fold that keeps or
- * clears the sign is told from one that flips or sets it */
 void
 sgx_spec_probe_values(unsigned p, uint32_t *values, unsigned n)
 {
    uint32_t s = p == SGX_SPEC_PROBE_RANDOM_A ? SPEC_PROBE_SEED_A : SPEC_PROBE_SEED_B;
-   uint32_t sa = SPEC_PROBE_SEED_A;
 
    for (unsigned k = 0; k < n; k++) {
-      if (p == SGX_SPEC_PROBE_ZEROS) {
-         values[k] = 0;
-      } else if (p == SGX_SPEC_PROBE_ONES) {
-         values[k] = SPEC_F32_ONE_BITS;
-      } else {
-         uint32_t r = xorshift32(&s);
-         uint32_t e = SPEC_F32_EXP_BIAS - SPEC_PROBE_EXP_HALF + r % SPEC_PROBE_EXP_SPAN;
+      uint32_t v;
+      bool bad;
 
-         values[k] = (xorshift32(&s) & SPEC_F32_MANTISSA_MASK) | e << SPEC_F32_EXP_SHIFT;
-         /* A's sign from its own sequence; B's the other one */
-         xorshift32(&sa);
-         if ((xorshift32(&sa) & SPEC_F32_SIGN_FLAG) != (p == SGX_SPEC_PROBE_RANDOM_A ? 0u : SPEC_F32_SIGN_FLAG))
-            values[k] |= SPEC_F32_SIGN_FLAG;
-      }
+      do {
+         uint32_t r = xorshift32(&s);
+         uint32_t e = p == SGX_SPEC_PROBE_RANDOM_A
+                         ? SPEC_F32_EXP_BIAS - SPEC_PROBE_A_EXP_HALF +
+                              r % SPEC_PROBE_A_EXP_SPAN
+                         : SPEC_PROBE_B_EXP_BIAS;
+
+         v = (xorshift32(&s) & SPEC_F32_MANTISSA_MASK) | e << SPEC_F32_EXP_SHIFT;
+         /* A is negative, B positive: the sign pair of every fold differs */
+         if (p == SGX_SPEC_PROBE_RANDOM_A)
+            v |= SPEC_F32_SIGN_FLAG;
+         bad = spec_bits_special(v);
+         for (unsigned j = 0; j < k && !bad; j++)
+            bad = values[j] == v;
+      } while (bad);
+      values[k] = v;
    }
 }
 
@@ -105,15 +199,23 @@ sgx_spec_limm_place(uint32_t imm)
    return limm_word(imm) ^ limm_word(0);
 }
 
+/* values whose immediate bits' scatter place_table checks: every bit, the sign and the
+ * lowest bit, 1.0, and a mixed pattern */
+#define SPEC_PLACE_CHECK_ALL_BITS 0xffffffffu
+#define SPEC_PLACE_CHECK_SIGN_LOW 0x80000001u
+#define SPEC_PLACE_CHECK_ONE_BITS SPEC_F32_ONE_BITS
+#define SPEC_PLACE_CHECK_MIXED    0x12345678u
+
 /* the scatter of each immediate bit, and whether it is a scatter at all
  * (every value's place the XOR of its bits' places) */
 static bool
 place_table(uint64_t table[SGX_SPEC_IMM_BITS])
 {
-   static const uint32_t checks[] = {0xffffffffu, 0x80000001u, 0x3f800000u, 0x12345678u};
+   static const uint32_t checks[] = {SPEC_PLACE_CHECK_ALL_BITS, SPEC_PLACE_CHECK_SIGN_LOW,
+                                     SPEC_PLACE_CHECK_ONE_BITS, SPEC_PLACE_CHECK_MIXED};
 
    for (unsigned b = 0; b < SGX_SPEC_IMM_BITS; b++)
-      table[b] = sgx_spec_limm_place(1u << b);
+      table[b] = sgx_spec_limm_place(BIT(b));
    for (unsigned i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
       uint64_t x = 0;
 
@@ -135,6 +237,22 @@ place_of(const uint64_t table[SGX_SPEC_IMM_BITS], uint32_t v)
       if (v & 1)
          x ^= table[b];
    return x;
+}
+
+bool
+sgx_spec_patch_compatible(const struct sgx_spec_patch *t, const uint32_t *values,
+                          unsigned n_values)
+{
+   if (!t->ok || n_values < t->n_values || (n_values && !values))
+      return false;
+   for (unsigned k = 0; k < n_values; k++) {
+      if (spec_bits_special(values[k]))
+         return false;
+      for (unsigned j = 0; j < k; j++)
+         if (values[j] == values[k])
+            return false;
+   }
+   return true;
 }
 
 bool

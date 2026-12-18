@@ -218,9 +218,10 @@ sgx_resource_create(struct pipe_screen *pscreen,
          goto fail;
       res->content_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
       res->cube0_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
-      SGX_DBG(SYNC, "render target %ux%u %s at %#x\n", templ->width0,
-              templ->height0, util_format_short_name(templ->format),
-              res->bo.va);
+      SGX_DBG(SYNC, "render target %ux%u %s at %#x: bind %#x, %s memory%s\n",
+              templ->width0, templ->height0, util_format_short_name(templ->format),
+              res->bo.va, templ->bind, contig ? "contiguous" : "ordinary",
+              screen->ro ? ", a display device's screen" : "");
       /* kmsro with a dumb-buffer display (dumb_display): ours until a KMS
        * handle is asked for (sgx_resource_get_handle), then the display's,
        * rendered into from then on.  Every DRI3 back buffer is asked for as

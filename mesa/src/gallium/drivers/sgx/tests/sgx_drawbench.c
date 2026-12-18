@@ -869,8 +869,8 @@ check_spec_patch(struct bench *bb)
    return fails;
 }
 
-/* SGX_DEBUG=vfetch against the CPU's gather: each draw's vertex task reads the same inputs
- * through its DMAs and indices.  0 or the failures. */
+* the default vfetch against SGX_DEBUG=novfetch's CPU gather: each draw's vertex task reads
+ * the same inputs through its DMAs and indices.  0 or the failures. */
 static int
 check_vfetch(struct bench *bb)
 {
@@ -883,9 +883,9 @@ check_vfetch(struct bench *bb)
       struct sgx_context *ctx = sgx_context(bb->pipe);
 
       if (mode)
-         sgx_drv_debug |= SGX_DEBUG_VFETCH;
+         sgx_drv_debug &= ~SGX_DEBUG_NO_VFETCH;
       else
-         sgx_drv_debug &= ~SGX_DEBUG_VFETCH;
+         sgx_drv_debug |= SGX_DEBUG_NO_VFETCH;
       ctx->stats.zc_draws = 0;
       rec_in_n = rec_bad = 0;
       bench_rec_inputs = true;
@@ -906,7 +906,7 @@ check_vfetch(struct bench *bb)
       if (mode)
          zc = ctx->stats.zc_draws;
    }
-   sgx_drv_debug &= ~SGX_DEBUG_VFETCH;
+   sgx_drv_debug &= ~SGX_DEBUG_NO_VFETCH;
    if (!n[0] || n[0] != n[1] || memcmp(runs[0], runs[1], n[0] * sizeof(*runs[0]))) {
       for (unsigned i = 0; i < MIN2(n[0], n[1]); i++)
          if (runs[0][i] != runs[1][i]) {

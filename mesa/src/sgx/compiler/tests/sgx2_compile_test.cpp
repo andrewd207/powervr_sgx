@@ -3884,3 +3884,109 @@ TEST_F(sgx2_spill_test, a_fitting_program_keeps_its_words)
    EXPECT_EQ(std::vector<uint64_t>(out.code, out.code + out.n_code), before);
    EXPECT_EQ(out.spill_dwords, 0u);
 }
+
+/*
+ * dEQP-GLES2's shaders.invariance.*.subexpression_precision_* pair: two vertex programs compute
+ * the same invariant gl_Position from a, through dots, a square root and fract; the first also
+ * writes that value to a varying, the second writes 0.0 there. The words that compute the
+ * position must be the same in both, and each movi must come straight after a nop or another movi
+ * (or start the program) and straight before the word that reads it (s2_movi_gaps: a vertex
+ * movi after another word gave run-to-run differences on the tablet).
+ */
+class sgx2_invariance_test : public sgx2_compile_test {
+ protected:
+   static constexpr float USED0_ADD[4] = {0.1f, 0.2f, 0.3f, 0.4f};
+   static constexpr float MULTIPLIER[4] = {10.0f, 500.0f, 200.0f, 1.0f};
+   static constexpr float FRACT_SCALE = 0.01f;
+   static constexpr float POSITION_SCALE = 0.02f;
+
+   /* compile the pair's program; unrelated: the varying gets the position's value */
+   void program(bool unrelated)
+   {
+      if (compiled) {
+         sgx_shader_free(&out);
+         compiled = false;
+      }
+      start_vertex();
+      nir_variable *in = var(nir_var_shader_in, glsl_vec4_type(), "a_input", VERT_ATTRIB_GENERIC0);
+      nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                              VARYING_SLOT_POS);
+      nir_variable *v = var(nir_var_shader_out, glsl_vec4_type(), "v_unrelated", VARYING_SLOT_VAR0);
+      nir_def *a = nir_load_var(&b, in);
+      nir_def *used0 = nir_fadd(&b, a, nir_imm_vec4(&b, USED0_ADD[0], USED0_ADD[1], USED0_ADD[2],
+                                                    USED0_ADD[3]));
+      static const unsigned xywz[4] = {0, 1, 3, 2};
+      nir_def *used1 = nir_ffma(&b, nir_imm_vec4(&b, MULTIPLIER[0], MULTIPLIER[1], MULTIPLIER[2],
+                                                 MULTIPLIER[3]),
+                                nir_swizzle(&b, used0, xywz, 4), used0);
+      nir_def *diff = nir_fsub(&b, used0, used1);
+      nir_def *dist = nir_fsqrt(&b, nir_fdot4(&b, diff, diff));
+      nir_def *d = nir_fmul(&b, nir_fdot4(&b, used0, used1), dist);
+      nir_def *f = nir_ffract(&b, nir_fmul_imm(&b, nir_fmul(&b, used1, d), FRACT_SCALE));
+      nir_def *n = nir_vec4(&b, nir_channel(&b, f, 0), nir_channel(&b, f, 1),
+                            nir_channel(&b, f, 2), nir_imm_float(&b, 0.0f));
+      nir_def *p = nir_ffma(&b, nir_imm_vec4(&b, POSITION_SCALE, POSITION_SCALE, POSITION_SCALE,
+                                             POSITION_SCALE),
+                            n, a);
+      nir_store_var(&b, pos, p, 0xf);
+      nir_store_var(&b, v, unrelated ? p : nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f), 0xf);
+      ASSERT_TRUE(compile()) << out.log;
+   }
+
+   /* the program's computing words, each without its destination: the moves and limm into
+    * outputs left out (the varying's copy or its 0.0; the position's last fma writes its output
+    * pair directly when nothing else reads the value) */
+   std::string computing_words()
+   {
+      std::string t = text(), s;
+      for (size_t at = 0, nl; at < t.size(); at = nl + 1) {
+         nl = t.find('\n', at);
+         std::string line = t.substr(at, nl - at);
+         size_t sp = line.find(' '), comma = line.find(", ");
+         if (sp == std::string::npos || comma == std::string::npos) {
+            s += line + '\n';
+            continue;
+         }
+         std::string op = line.substr(0, sp);
+         bool to_out = line[sp + 1] == 'o' && isdigit((unsigned char)line[sp + 2]);
+         if (to_out && (op == "or" || op == "limm"))
+            continue;
+         s += op + " _" + line.substr(comma) + '\n';
+      }
+      return s;
+   }
+
+   /* every movi starts the program or follows a nop or a movi, and its reader follows it */
+   void expect_movi_gaps()
+   {
+      std::vector<std::string> lines;
+      std::string t = text();
+      for (size_t at = 0, nl; at < t.size(); at = nl + 1) {
+         nl = t.find('\n', at);
+         lines.push_back(t.substr(at, nl - at));
+      }
+      unsigned movis = 0;
+      for (size_t k = 0; k < lines.size(); k++) {
+         if (lines[k].rfind("movi ", 0) != 0)
+            continue;
+         movis++;
+         if (k > 0)
+            EXPECT_TRUE(lines[k - 1] == "nop" || lines[k - 1].rfind("movi ", 0) == 0)
+               << "word " << k << " follows " << lines[k - 1] << "\n" << t;
+         ASSERT_LT(k + 1, lines.size());
+         EXPECT_NE(lines[k + 1].find(" i0"), std::string::npos)
+            << "word " << k + 1 << " does not read i0\n" << t;
+      }
+      EXPECT_GT(movis, 0u) << t;
+   }
+};
+
+TEST_F(sgx2_invariance_test, shared_position_words_are_the_same)
+{
+   program(true);
+   std::string with_unrelated = computing_words();
+   expect_movi_gaps();
+   program(false);
+   EXPECT_EQ(computing_words(), with_unrelated);
+   expect_movi_gaps();
+}

@@ -8206,6 +8206,44 @@ s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
    return true;
 }
 
+/* a movi: a move into an internal register */
+static bool
+s2_is_movi(const struct s2_ins *i)
+{
+   return i->kind == S2_INS_ALU && i->in.opc == SGX2_ISA_OPC_VMOV && i->dst.file == S2_I;
+}
+
+/*
+ * A vertex program's movi straight after another ALU word does not always fill its internal
+ * register with what it reads. On the tablet a vertex dot (movi i0, then the fdp4 that reads
+ * i0) gave different sums from run to run: the same program drawn twice over dEQP's invariance
+ * pattern, red then green, left red pixels in every draw, and the seven
+ * shaders.invariance.*.subexpression_precision_* cases failed. A nop before the movi made every
+ * run alike; a nop only where the word before writes the movi's source pair, or reads the
+ * internal register it fills, did not; a nop between the movi and the dot broke even that
+ * (research/runs-2026-12-18/inv). So a vertex movi gets a nop before it unless it starts the
+ * program or follows a nop or another movi (fmad4 stages B and C in two movi in a row, and
+ * nothing may come between those and their reader). Pixel programs are left as they are: the
+ * dot and iregs probes ran as pixel tasks with a movi right after the limm of its source and
+ * read alike on every pixel (usse2-isa.md "The dot products on hardware"). Unless
+ * SGX_COMPILER_DEBUG=nomovigap.
+ */
+static void
+s2_movi_gaps(struct s2_ctx *s)
+{
+   if (s->c->stage != MESA_SHADER_VERTEX || sgx_debug(s->c, SGX_DBG_NO_MOVI_GAP))
+      return;
+   const struct s2_ins *prev = NULL;
+   list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+      if (i->kind == S2_INS_LABEL)
+         continue;
+      if (s2_is_movi(i) && prev && prev->kind == S2_INS_ALU && !s2_is_movi(prev) &&
+          prev->in.opc != SGX2_ISA_OPC_NOP)
+         list_addtail(&s2_new_ins(s, SGX2_ISA_OPC_NOP)->link, &i->link);
+      prev = i;
+   }
+}
+
 static int
 s2_finish(struct s2_ctx *s, struct sgx_shader *out)
 {
@@ -8218,6 +8256,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
 
    if (frag && s->n_samples && !s2_sample_layout(s))
       return -1;
+   s2_movi_gaps(s);
 
    /*
     * A pixel program starts with fa440700 (the plan's "Forms the backend

@@ -8525,6 +8525,8 @@ static const struct debug_named_value sgx_debug_options[] = {
     "Pack a uniform colour in the shader, not at upload"},
    {"killp1", SGX_DBG_KILLP1,
     "USSE2: compile a fragment discard into a test into p1 (keep) and a feedback nop, assuming a false p1 kills the pixel"},
+   {"nomovigap", SGX_DBG_NO_MOVI_GAP,
+    "USSE2: no nop before a vertex movi that follows another word (on the tablet its internal register then does not always get the value)"},
    DEBUG_NAMED_VALUE_END,
 };
 

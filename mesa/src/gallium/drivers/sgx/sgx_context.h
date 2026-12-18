@@ -13,6 +13,7 @@
 #include "util/u_blitter.h"
 
 #include "sgx_compiler.h"
+#include "sgx_spec_patch.h"
 #include "sgxws.h"
 
 struct sgx_resource;
@@ -311,7 +312,13 @@ struct sgx_pipe_shader {
       unsigned n_key, uniform_dwords;
       /* the units a dependent read took (their words are in the key after the dwords) */
       uint32_t tex_read;
+      /* the compiled program's shape (spec_shape): its registers, outputs, iterations */
+      uint64_t shape;
    } spec;
+   /* USSE2, SGX_DEBUG=specpatch: the program for new uniform values by patching its limms
+    * instead of compiling it again (sgx_spec_patch.h); looked for at the first change of
+    * values alone, forgotten when anything else makes it be compiled again */
+   struct sgx_spec_patch spec_patch;
    /* vertex: the input formats it unpacks (sgx_compile_options.vtx_fmt; all
     * 0, f32 x 4, unless SGX_DEBUG=zerocopy picked a variant) */
    uint8_t vtx_fmt[16];
@@ -511,6 +518,9 @@ struct sgx_context {
    struct sgxws_prog vs_xy, vs_xyz, fs_uniform;
    /* USSE2: what compile_shader() makes the program for (sgx_usse2_specialize) */
    struct sgx_usse2_spec usse2_spec;
+   /* USSE2: set while a program is compiled for probe values (SGX_DEBUG=specpatch): the
+    * compile leaves its words here and uploads nothing (usse2_finish) */
+   struct sgx_usse2_capture *usse2_capture;
    struct sgxws_rt *rts[SGX_MAX_RTS];
    uint32_t rt_va[SGX_MAX_RTS]; /* the target each was made for */
    uint32_t rt_w[SGX_MAX_RTS], rt_h[SGX_MAX_RTS]; /* and its size */
@@ -627,6 +637,11 @@ struct sgx_context {
          fl_deferred;           /* flushes by cause */
       unsigned fl_switch_clear; /* of the switches, of a frame of clears only */
       unsigned vc_hits, vc_misses, vc_uncacheable, zc_draws;
+      /* USSE2 programs made again for new uniform values: compiled (and the
+       * time), patched (SGX_DEBUG=specpatch, and the time), and the probe
+       * compiles that looked for a template */
+      unsigned spec_compiles, spec_patches, spec_probes;
+      uint64_t spec_compile_ns, spec_patch_ns;
       uint64_t zc_mapped_bytes; /* copied from buffers mapped for writes */
       unsigned blit_gpu, blit_copy, blit_cpu;
       uint64_t blit_cpu_px, blit_cpu_ns;

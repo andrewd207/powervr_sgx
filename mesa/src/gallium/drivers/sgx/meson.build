@@ -17,6 +17,8 @@ files_sgx = files(
   'sgx_scanout.h',
   'sgx_screen.c',
   'sgx_screen.h',
+  'sgx_spec_patch.c',
+  'sgx_spec_patch.h',
   'sgx_state.c',
   'sgx_tex544.c',
   'sgx_tex544.h',

@@ -505,6 +505,33 @@ TEST_F(sgx2_compile_test, swizzled_source_copy_is_reused)
    ));
 }
 
+/* a swizzled ffma of three lanes: the second pair's word writes its lane 0 alone (the mask) */
+TEST_F(sgx2_compile_test, swizzled_ffma_of_three_lanes_masks_its_last_pair)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_variable *z = varying("z", 4, VARYING_SLOT_VAR2);
+   nir_def *s = nir_swizzle(&b, nir_load_var(&b, x), (unsigned[]){2, 0, 3}, 3);
+   nir_def *vy = nir_trim_vector(&b, nir_load_var(&b, y), 3);
+   nir_def *vz = nir_trim_vector(&b, nir_load_var(&b, z), 3);
+   nir_def *m = nir_ffma(&b, s, vy, vz);
+   colour(nir_vec4(&b, nir_channel(&b, m, 0), nir_channel(&b, m, 1), nir_channel(&b, m, 2),
+                   nir_imm_float(&b, 1.0f)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "movi i0, pa2.xzyx, pa0\n"
+      "movi i1, pa8.xyzx, pa10\n"
+      "fmad4 r0, pa4.p4, i0.p4, i1.p4 [h11=1]\n"
+      "fmad4 r2.x, pa4.p2, i0.p11, i1.p11 [h11=1]\n"
+      "or r4, r0, #0 [skipinv]\n"
+      "or r5, r1, #0 [skipinv]\n"
+      "or r0, r2, #0 [skipinv]\n"
+      "limm r1, #1065353216 [skipinv]\n"
+      "pck pa0, r4.zyxw, r0\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
+   ));
+}
+
 /* a swizzled ffma of four lanes: two movi stage the swizzled factor and the addend, two
  * class 0x03 multiply-adds; the second ffma's factor is still in i0 */
 TEST_F(sgx2_compile_test, swizzled_ffma_is_a_staged_multiply_add)

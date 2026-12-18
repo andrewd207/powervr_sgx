@@ -1573,9 +1573,13 @@ s2_fmad_run(const struct s2_ref a[S2_VEC4], unsigned regs, unsigned *e, uint8_t 
    if (hi >= *e + S2_VEC4)
       return false;
    for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
-      if (!s2_group_lanes(regs, g))
+      unsigned lanes = s2_group_lanes(regs, g);
+      if (!lanes)
          continue;
-      code[g] = s2_fmad_code(s2_pos(&a[S2_LANES * g]) - *e, s2_pos(&a[S2_LANES * g + 1]) - *e);
+      /* one lane written: a broadcast of the lane it reads */
+      unsigned l0 = lanes & 1 ? 0 : 1, l1 = lanes & 2 ? 1 : 0;
+      code[g] = s2_fmad_code(s2_pos(&a[S2_LANES * g + l0]) - *e,
+                             s2_pos(&a[S2_LANES * g + l1]) - *e);
       if (code[g] == S2_FMAD_CODE_VAL_NONE)
          return false;
    }
@@ -1752,11 +1756,14 @@ s2_fmad4_may_pay(nir_alu_instr *alu, unsigned regs, const uint8_t comp_of[S2_VEC
       if (ls.src.is_ssa && nir_def_instr(ls.src.ssa)->type == nir_instr_type_load_const)
          continue;
       for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
-         if (s2_group_lanes(regs, g) != BITFIELD_MASK(S2_LANES))
-            continue;
+         unsigned lanes = s2_group_lanes(regs, g);
          unsigned c0 = ls.swizzle[comp_of[S2_LANES * g]];
          unsigned c1 = ls.swizzle[comp_of[S2_LANES * g + 1]];
-         if (c0 == c1 ? c0 % S2_LANES != 0 : (c0 % S2_LANES != 0 || c1 != c0 + 1))
+         /* lane 1 alone reads any register of a pair (as itself or as a lane-0 broadcast) */
+         if (lanes == BIT(0) && c0 % S2_LANES != 0)
+            return true;
+         if (lanes == BITFIELD_MASK(S2_LANES) &&
+             (c0 == c1 ? c0 % S2_LANES != 0 : (c0 % S2_LANES != 0 || c1 != c0 + 1)))
             return true;
       }
    }
@@ -1764,9 +1771,9 @@ s2_fmad4_may_pay(nir_alu_instr *alu, unsigned regs, const uint8_t comp_of[S2_VEC
 }
 
 /*
- * ffma through class 0x03 when fma's copies would cost more words than the two movi: every
- * pair the destination has written whole (the form's mask is 3; a partial mask is open), A
- * (either factor) one run, one negate for the product.
+ * ffma through class 0x03 when fma's copies would cost more words than the two movi: A
+ * (either factor) one run, one negate for the product; a pair written in part takes the
+ * mask (h7-8, the o0 probes).
  */
 static bool
 s2_fmad4(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu,
@@ -1787,11 +1794,11 @@ s2_fmad4(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu,
       unsigned lanes = s2_group_lanes(regs, g);
       if (!lanes)
          continue;
-      if (lanes != BITFIELD_MASK(S2_LANES))
-         return false;
       groups++;
       for (unsigned l = 0; l < S2_LANES; l++) {
          unsigned k = S2_LANES * g + l;
+         if (!(lanes & BIT(l)))
+            continue;
          for (unsigned m = 0; m < 3; m++)
             f[m][k] = s2_alu_src(s, alu, m, comp_of[k]);
          bool n = f[0][k].neg ^ f[1][k].neg;
@@ -1842,7 +1849,7 @@ s2_fmad4(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu,
       sgx2_isa_fmad_pack(&i->in, acode[g], bc, S2_FMAD_I_C, cc, cabs, cneg);
       i->in.unnamed[SGX2_ISA_UNNAMED_C03_H11] =
          SGX2_ISA_FMAD_H11_VAL_PROBED ^ SGX2_ISA_C03_H11_VAL_USUAL;
-      i->in.wmask = BITFIELD_MASK(S2_LANES);
+      i->in.wmask = s2_group_lanes(regs, g);
       i->dst = s2_vref(d->vreg, d->base + S2_LANES * g);
       i->src[0] = pa;
       i->in.src[0].neg = pneg;

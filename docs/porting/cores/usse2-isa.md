@@ -549,6 +549,13 @@ four discard shaders and `0x00020104` in every non-discard one — bits 5 and 11
 the same two bits ISA.md records for the SGX545's compile flags (b5 = visibility
 feedback, b11 = discard). **corpus**.
 
+**On the tablet (2026-12-18, sgx2-vector.md "Tablet results").** Our compiled form (the
+one-lane `test.fsub.ge p1` and the feedback nop) drew every pixel of a quad whose left
+half has p1 false: the p1 test is **not** the kill (**hardware**). The SGX545's atst8 word
+at the nop (`f0000184 f9300406`, p1, its sa operands written by limm first) did not kill
+under ISPA pass type 0 either (**hardware**), and under pass type 4 the job timed out on
+both cores (**hardware**, one run). What kills a pixel on the SGX544 is **not known**.
+
 **usse1-fit per form.**
 
 - test (0x09): **yes** — condition, aluop and pdst decode with the SGX545 tables in all
@@ -1036,6 +1043,13 @@ here, though the A31 driver's finalizer is not observable from this harness.
 four discard shaders and `0x00020104` in every non-discard one — bits 5 and 11 (0x820),
 the same two bits ISA.md records for the SGX545's compile flags (b5 = visibility
 feedback, b11 = discard). **corpus**.
+
+**On the tablet (2026-12-18, sgx2-vector.md "Tablet results").** Our compiled form (the
+one-lane `test.fsub.ge p1` and the feedback nop) drew every pixel of a quad whose left
+half has p1 false: the p1 test is **not** the kill (**hardware**). The SGX545's atst8 word
+at the nop (`f0000184 f9300406`, p1, its sa operands written by limm first) did not kill
+under ISPA pass type 0 either (**hardware**), and under pass type 4 the job timed out on
+both cores (**hardware**, one run). What kills a pixel on the SGX544 is **not known**.
 
 **usse1-fit per form.**
 

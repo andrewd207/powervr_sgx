@@ -4,8 +4,10 @@ conversion code, run on one instance, from the disassembler's text.
     python3 -I tools/usc/usse_sim.py PROGRAM.code pa0=1 pa4=0x10 ... [-o o4,o5] [--pred] [--killp1]
 
 --pred prints the predicates after the run; --killp1 reports killed or kept from p1
-(the discard hypothesis: a false p1 kills the pixel; the hardware kill is not
-modelled, it is what the tablet probe settles).
+(a false p1 is what the kill word is to act on; the hardware kill is not modelled. On
+the SGX544 the p1 test alone does not kill: the stock form, run as compiled, drew every
+pixel (hardware, 2026-12-18, sgx2-vector.md "Tablet results"); which word kills is not
+known, so "killed" means "p1 false, to be killed by the driver's kill word").
 
 The semantics are docs/ISA.md's: what is tagged hardware there is modelled as
 measured, the rest as documented (oracle) or as the compiler assumes it
@@ -1042,7 +1044,8 @@ def main():
     ap.add_argument("-o", default="o4,o5,o6,o7")
     ap.add_argument("--pred", action="store_true", help="print p0-p3 after the run")
     ap.add_argument("--killp1", action="store_true",
-                    help="report killed/kept from p1 (a false p1 kills: the discard hypothesis)")
+                    help="report killed/kept from p1 (p1 false: killed once the driver's kill word acts on "
+                         "it; the p1 test alone does not kill, hardware)")
     args = ap.parse_args()
     regs = {}
     for r in args.regs:

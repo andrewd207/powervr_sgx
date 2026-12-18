@@ -64,6 +64,62 @@ enum sgxws_mem {
 #define SGXWS_POINTS         2
 #define SGXWS_TRIANGLE_STRIP 3
 
+/*
+ * The tiles of a render that may change (SGX544 partial renders): a bit per
+ * SGXWS_TILE_MASK_TILE_PX square, in rows of SGXWS_TILE_MASK_ROW_TILES, the
+ * top row first (the target's memory order).  A render walks only the tiles
+ * set, so the others keep what the target held (EGL_KHR_partial_update's
+ * damage, and the extent of what the frame draws).
+ */
+#define SGXWS_TILE_MASK_TILE_PX   32u
+#define SGXWS_TILE_MASK_ROW_TILES 64u /* 2048 pixels, the largest target */
+#define SGXWS_TILE_MASK_ROWS      64u
+#define SGXWS_TILE_MASK_WORD_BITS 32u
+#define SGXWS_TILE_MASK_WORDS \
+   (SGXWS_TILE_MASK_ROW_TILES * SGXWS_TILE_MASK_ROWS / SGXWS_TILE_MASK_WORD_BITS)
+
+struct sgxws_tile_mask {
+   uint32_t words[SGXWS_TILE_MASK_WORDS];
+};
+
+static inline unsigned
+sgxws_tile_mask_bit(unsigned tx, unsigned ty)
+{
+   return ty * SGXWS_TILE_MASK_ROW_TILES + tx;
+}
+
+static inline bool
+sgxws_tile_mask_test(const struct sgxws_tile_mask *m, unsigned tx, unsigned ty)
+{
+   unsigned b = sgxws_tile_mask_bit(tx, ty);
+
+   if (tx >= SGXWS_TILE_MASK_ROW_TILES || ty >= SGXWS_TILE_MASK_ROWS)
+      return false;
+   return (m->words[b / SGXWS_TILE_MASK_WORD_BITS] >> (b % SGXWS_TILE_MASK_WORD_BITS)) & 1u;
+}
+
+/* set the tiles that pixels x0 <= x < x1, y0 <= y < y1 touch (clipped to the mask) */
+static inline void
+sgxws_tile_mask_add_rect(struct sgxws_tile_mask *m, uint32_t x0, uint32_t y0, uint32_t x1,
+                         uint32_t y1)
+{
+   const uint32_t max_x = SGXWS_TILE_MASK_ROW_TILES * SGXWS_TILE_MASK_TILE_PX,
+                  max_y = SGXWS_TILE_MASK_ROWS * SGXWS_TILE_MASK_TILE_PX;
+
+   x1 = x1 < max_x ? x1 : max_x;
+   y1 = y1 < max_y ? y1 : max_y;
+   if (x0 >= x1 || y0 >= y1)
+      return;
+   for (unsigned ty = y0 / SGXWS_TILE_MASK_TILE_PX; ty <= (y1 - 1) / SGXWS_TILE_MASK_TILE_PX;
+        ty++)
+      for (unsigned tx = x0 / SGXWS_TILE_MASK_TILE_PX; tx <= (x1 - 1) / SGXWS_TILE_MASK_TILE_PX;
+           tx++) {
+         unsigned b = sgxws_tile_mask_bit(tx, ty);
+
+         m->words[b / SGXWS_TILE_MASK_WORD_BITS] |= 1u << (b % SGXWS_TILE_MASK_WORD_BITS);
+      }
+}
+
 /* where a frame's pixels go */
 struct sgxws_target {
    uint32_t va;     /* BGRA8888, top row first */
@@ -100,6 +156,11 @@ struct sgxws_target {
    /* SGX_DEBUG=fprint: the target's content hash (or GPU/imported marker),
     * folded into the job hash in place of T2 */
    uint64_t tex_fprint;
+   /* SGX544: partial: only damage's tiles may change (the buffer's
+    * EGL_KHR_partial_update region), the others keep the target's contents;
+    * false: any tile may */
+   bool partial;
+   struct sgxws_tile_mask damage;
 };
 
 /* A GPU reset since sgxws_reset_status last asked: this context's job

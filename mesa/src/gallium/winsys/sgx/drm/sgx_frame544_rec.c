@@ -30,6 +30,7 @@
  * vertex program maps its position to window pixels itself
  * (sgx_compile_options viewport): the TA takes it so.
  */
+#include <assert.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -109,6 +110,9 @@ sgx544_debug_pctl_clear(void)
 #define SGX544_NO_LOAD_ENV   "SGX_NO_LOAD"
 /* SGX_LOAD_LOG=1: each render says whether its background loads or clears */
 #define SGX544_LOAD_LOG_ENV  "SGX_LOAD_LOG"
+/* SGX_NO_REGION=1: every render walks all its tiles, not only those its draws and its
+ * target's damage reach (sgx544_region_keep) */
+#define SGX544_NO_REGION_ENV "SGX_NO_REGION"
 /* SGX544_DRAW_ISPA=<hex>: a debug override of every draw's ISP A word */
 #define SGX544_DRAW_ISPA_ENV "SGX544_DRAW_ISPA"
 /* the four dwords of a vertex stream's vec4 attribute */
@@ -204,6 +208,11 @@ struct sgxws_544 {
    bool depth_used;
    /* the code heaps the frame's DOUTU words name */
    struct sgx544_code_heap code, vcode;
+   /* the pixels the frame's draws reach (their clips), or every pixel (drawn_all: a draw with
+    * no state, or a clear); the tiles a partial render walks, the flush's */
+   struct sgxws_rect drawn;
+   bool drawn_all;
+   struct sgxws_tile_mask keep;
    bool told_target, told_split, told_split_depth, told_split_no_load;
    struct sgx544_frame f; /* the flush's */
 };
@@ -301,6 +310,8 @@ sgxws_544_begin(struct sgxws_ctx *c)
    s->fixed_placed = false;
    s->depth_used = false;
    s->last_pri.n = s->last_sec.n = 0;
+   s->drawn = (struct sgxws_rect){0, 0, 0, 0};
+   s->drawn_all = false;
 }
 
 int
@@ -327,7 +338,7 @@ sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask, bool write_d
    if (write_depth)
       s->depth = depth, s->depth_write = true;
    if (wmask || write_depth)
-      s->clear_recorded = true;
+      s->clear_recorded = s->drawn_all = true;
    return 0;
 }
 
@@ -1334,6 +1345,56 @@ s544_place_draw(struct sgxws_ctx *c, struct s544_draw *r, const struct s544_draw
    return 0;
 }
 
+/* a draw's pixels into the frame's extent: its clip (the scissor and the viewport's rectangle;
+ * GL draws nothing past them), or every pixel without its state */
+static void
+s544_add_drawn(struct sgxws_544 *s, const struct sgxws_state *st)
+{
+   struct sgxws_rect *d = &s->drawn;
+
+   if (!st) {
+      s->drawn_all = true;
+      return;
+   }
+   if (d->x1 <= d->x0 || d->y1 <= d->y0) {
+      *d = st->clip;
+      return;
+   }
+   d->x0 = MIN2(d->x0, st->clip.x0);
+   d->y0 = MIN2(d->y0, st->clip.y0);
+   d->x1 = MAX2(d->x1, st->clip.x1);
+   d->y1 = MAX2(d->y1, st->clip.y1);
+}
+
+static_assert(SGXWS_TILE_MASK_TILE_PX == SGX544_TILE_PX, "a tile mask's bit is a render tile");
+
+/*
+ * The tiles a render walks into *m: those its draws reach (all, when the frame clears or its
+ * background doesn't load the target), within the target's damage when it has one.  False
+ * when that is every tile.
+ */
+static bool
+s544_keep(struct sgxws_ctx *c, bool load, struct sgxws_tile_mask *m)
+{
+   struct sgxws_544 *s = c->s544;
+   bool all = s->drawn_all || !load;
+
+   if (getenv(SGX544_NO_REGION_ENV) ||
+       c->rt->w > SGXWS_TILE_MASK_ROW_TILES * SGXWS_TILE_MASK_TILE_PX ||
+       c->rt->h > SGXWS_TILE_MASK_ROWS * SGXWS_TILE_MASK_TILE_PX || (all && !c->target.partial))
+      return false;
+   if (all) {
+      *m = c->target.damage;
+      return true;
+   }
+   memset(m, 0, sizeof(*m));
+   sgxws_tile_mask_add_rect(m, s->drawn.x0, s->drawn.y0, s->drawn.x1, s->drawn.y1);
+   if (c->target.partial)
+      for (unsigned i = 0; i < SGXWS_TILE_MASK_WORDS; i++)
+         m->words[i] &= c->target.damage.words[i];
+   return true;
+}
+
 int
 sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
 {
@@ -1506,6 +1567,7 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
        (d->state->depth_func != SGXWS_ALWAYS || d->state->depth_write))
       s->depth_used = true;
    s->draws[s->n_draws++] = *r;
+   s544_add_drawn(s, d->state);
    c->draws++;
    return 0;
 }
@@ -1572,6 +1634,11 @@ sgxws_544_build(struct sgxws_ctx *c)
       mesa_logi("sgx: SGX544: render %ux%u at %08x: %s (colour cleared %d), T0-T3 %08x %08x %08x %08x",
                 f->width, f->height, c->target.va, f->load ? "the background loads the target" : "the background clears",
                 s->colour_cleared, f->load_tex[0], f->load_tex[1], f->load_tex[2], f->load_tex[3]);
+   /* a partial render: only the tiles its draws and the target's damage reach */
+   if (s544_keep(c, f->load, &s->keep)) {
+      f->keep = s->keep.words;
+      f->keep_row_tiles = SGXWS_TILE_MASK_ROW_TILES;
+   }
    f->clear_depth = s->depth;
    f->clear_depth_write = s->depth_write;
    f->code = s->code;
@@ -1670,6 +1737,10 @@ sgxws_544_build(struct sgxws_ctx *c)
    if ((e = sgx544_frame_ta(f)) || (e = sgx544_frame_3d(f)) ||
        (e = sgx544_frame_clear_objects(f)))
       return s544_build_failed(c, "the frame's words didn't build", e);
+   if (getenv(SGX544_LOAD_LOG_ENV))
+      mesa_logi("sgx: SGX544: render %ux%u walks %u of %u tiles (%s)", f->width, f->height,
+                f->walked_tiles, f->tiling.tiles_x * f->tiling.tiles_y,
+                !f->keep ? "all" : c->target.partial ? "draws and damage" : "draws");
 
    /* the words where they go */
    put(bg_cpu, f->bg, SGX544_BG_WORDS);

@@ -2963,6 +2963,34 @@ moves into 126); the class 0x07 word the vertex `dot(a.xy, b.xy)` uses in place 
 move; and the other class 0x03 ops (h20-22 = 2, 3 and 6 in the corpus), which also read
 l28-29.
 
+**In a vertex program a movi straight after another word is not reliable (H 2026-12-18).**
+The probes above ran as pixel tasks. In vertex programs on the tablet (our driver,
+`powervr_sgx-cmb8.ko`), a dot whose movi came straight after an ALU word gave a different
+sum on some vertices from one draw to the next. The check draws 144 triangles twice with
+the same program, red and then green, and counts the red pixels left
+(`research/runs-2026-12-18/inv`, `invt`). With a `dot` in the vertex program, 20-150 red
+pixels were left in every draw. With the same arithmetic as fmul/fma words, none were left,
+and none with no arithmetic at all. The dEQP cases that draw the same pattern with two
+programs (`shaders.invariance.*.subexpression_precision_*`) failed for the same reason, though
+the two programs computed the position with the same words.
+
+| word before the movi | red pixels per draw |
+|---|---|
+| an fma writing a pair the movi reads | 30-106 |
+| the same, with a nop put in front of every movi | 0 |
+| a nop only where the word before writes a source pair of the movi | 0 for that program; 33-120 for dEQP's, whose movi follow an fsub, an frcp, an fmul, an fma or a dot |
+| the same, and also where the word before reads the internal register the movi fills | 16-139 |
+| a nop between the movi and its dot (with or without one before the movi) | 11-140 |
+| the movi as the program's first word, reading pa | 0 |
+
+So a vertex movi needs a word that is not ALU work in front of it (a nop does), and its
+reader straight after it. Which property of the word in front matters is **open**: an
+fsub, frcp, fmul or fma in front all failed, and an ffrc in front did not fail in the one
+program tried. The compiler puts a nop before every vertex movi unless it starts the
+program or follows a nop or another movi (`s2_movi_gaps`, `SGX_COMPILER_DEBUG=nomovigap`
+turns it off). A movi straight after another movi (fmad4's B and C) was not tested on its
+own. Pixel programs are left as they are. **confirmed** for the dot in vertex programs.
+
 ### 0x07: vector moves (oracle, 2026-12-13, re-measured 2026-12-13)
 
 The compiler's vector moves are class 0x07: a write to `gl_Position`, and a write to a

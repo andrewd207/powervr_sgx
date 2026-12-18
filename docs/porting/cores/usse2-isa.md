@@ -556,6 +556,27 @@ at the nop (`f0000184 f9300406`, p1, its sa operands written by limm first) did 
 under ISPA pass type 0 either (**hardware**), and under pass type 4 the job timed out on
 both cores (**hardware**, one run). What kills a pixel on the SGX544 is **not known**.
 
+**The stock form (stock-mini session 3, 2026-12-18).** A discarding pixel program has two
+phases. It opens with `phas.i #<phase 1>, #<temps / 4> [wait=1]` (low word the next phase's
+pc in instructions from the code base window, l0-17; high word `fa440100` with the
+temporaries in h0-7, the same count as the DOUTU's); phase 0 runs up to the keep test into
+p1 and `(p1) atst8 pa0, pa0, sa3, sa4 [end]` (`f0000184 f9340406`: PRED2 h9-10 = 2, h18
+ends the phase, h3 and h6 clear); the nop stays after it, never run; phase 1 is the rest
+with no end, and `phas.i #0, #0 [end wait=7]` (`00000000 fa4c0700`) closes the program. No
+pcoeff, no depth plane. The draw's secondary loads sa3 = `0x0000e008` and sa4 = 0, and the
+ISPA pass type (b25-27) is 4 (punch-through) for the draw; the pixel control word, the PDS
+pointers and ISPB are those of an opaque draw (**corpus**, the stock driver). sgx2.xml has
+the forms (`phas.i`, `phas.i.end`, `atst8`); the compiler emits them (sgx2_compile.c,
+above `s2_finish`) and the uploader relocates word 0's target.
+
+**Our two-phase form on the tablet (2026-12-18, sgx2-vector.md "Discard on the SGX544").**
+The `kill` quad (left half p1 false) drew its middle row as expected: the left 32 pixels
+clear, the right 32 red; red is written only in phase 1, so the phase pointer, the phase
+change and the kill acted (**hardware**, one run). The whole target was not right (each
+half 1024 clear, 1024 red) and the render timed out on both cores, the GPU reset, as the
+one-phase P3 under pass type 4 did. What else a punch-through draw needs on the SGX544 is
+**open**; the driver keeps the discard off unless SGX_DISCARD=1.
+
 **usse1-fit per form.**
 
 - test (0x09): **yes** — condition, aluop and pdst decode with the SGX545 tables in all
@@ -1050,6 +1071,27 @@ half has p1 false: the p1 test is **not** the kill (**hardware**). The SGX545's 
 at the nop (`f0000184 f9300406`, p1, its sa operands written by limm first) did not kill
 under ISPA pass type 0 either (**hardware**), and under pass type 4 the job timed out on
 both cores (**hardware**, one run). What kills a pixel on the SGX544 is **not known**.
+
+**The stock form (stock-mini session 3, 2026-12-18).** A discarding pixel program has two
+phases. It opens with `phas.i #<phase 1>, #<temps / 4> [wait=1]` (low word the next phase's
+pc in instructions from the code base window, l0-17; high word `fa440100` with the
+temporaries in h0-7, the same count as the DOUTU's); phase 0 runs up to the keep test into
+p1 and `(p1) atst8 pa0, pa0, sa3, sa4 [end]` (`f0000184 f9340406`: PRED2 h9-10 = 2, h18
+ends the phase, h3 and h6 clear); the nop stays after it, never run; phase 1 is the rest
+with no end, and `phas.i #0, #0 [end wait=7]` (`00000000 fa4c0700`) closes the program. No
+pcoeff, no depth plane. The draw's secondary loads sa3 = `0x0000e008` and sa4 = 0, and the
+ISPA pass type (b25-27) is 4 (punch-through) for the draw; the pixel control word, the PDS
+pointers and ISPB are those of an opaque draw (**corpus**, the stock driver). sgx2.xml has
+the forms (`phas.i`, `phas.i.end`, `atst8`); the compiler emits them (sgx2_compile.c,
+above `s2_finish`) and the uploader relocates word 0's target.
+
+**Our two-phase form on the tablet (2026-12-18, sgx2-vector.md "Discard on the SGX544").**
+The `kill` quad (left half p1 false) drew its middle row as expected: the left 32 pixels
+clear, the right 32 red; red is written only in phase 1, so the phase pointer, the phase
+change and the kill acted (**hardware**, one run). The whole target was not right (each
+half 1024 clear, 1024 red) and the render timed out on both cores, the GPU reset, as the
+one-phase P3 under pass type 4 did. What else a punch-through draw needs on the SGX544 is
+**open**; the driver keeps the discard off unless SGX_DISCARD=1.
 
 **usse1-fit per form.**
 

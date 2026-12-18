@@ -1,13 +1,14 @@
 """A model of the USSE instructions the open compiler emits for integer and
 conversion code, run on one instance, from the disassembler's text.
 
-    python3 -I tools/usc/usse_sim.py PROGRAM.code pa0=1 pa4=0x10 ... [-o o4,o5] [--pred] [--killp1]
+    python3 -I tools/usc/usse_sim.py PROGRAM.code pa0=1 pa4=0x10 ... [-o o4,o5] [--pred] [--kill]
 
---pred prints the predicates after the run; --killp1 reports killed or kept from p1
-(a false p1 is what the kill word is to act on; the hardware kill is not modelled. On
-the SGX544 the p1 test alone does not kill: the stock form, run as compiled, drew every
-pixel (hardware, 2026-12-18, sgx2-vector.md "Tablet results"); which word kills is not
-known, so "killed" means "p1 false, to be killed by the driver's kill word").
+--pred prints the predicates after the run; --kill reports whether a discarding program's
+kill killed the pixel. A discarding pixel program (usse2-isa.md "discard", hardware
+2026-12-18) runs in two phases: phas.i #N opens phase 0, (p1) atst8 [end] kills the pixel
+where p1 is false (the draw's two sa words, the stock values, test nothing) and ends phase
+0, a kept pixel goes on at word N, and phas.i [end] closes the program. Only pa, o and sa
+are taken over the phase change: a read of an r or i register phase 0 wrote fails the run.
 
 The semantics are docs/ISA.md's: what is tagged hardware there is modelled as
 measured, the rest as documented (oracle) or as the compiler assumes it
@@ -46,7 +47,8 @@ instance cannot tell from `a` memory, so both are one dword map here.
 DISASM [RUNS]` runs two programs (a spilled one and the same shader unspilled)
 on the same random inputs and fails if their outputs differ.
 Not covered: F16/C10 operands, repeats of anything but the float classes'
-inc/moe, the bitwise ops and ld/st, efo, fdual, texture contents, phases. Nor the pixel task's register
+inc/moe, the bitwise ops and ld/st, efo, fdual, texture contents, the atst8's own depth and
+alpha tests. Nor the pixel task's register
 window and its pixel control word: a program that runs here can still hang
 the 3D with the wrong word (fragment.74 ran clean here and hung on the tablet
 at a window of 28 without b24; frag74-hang.md on a31-frag74, sgx544-a31.md
@@ -147,6 +149,14 @@ class Sim:
         self.pending = [[] for _ in range(DRCS)]  # per DRC: (register key, value)
         self.poison = {}  # register key -> the DRC its load is on
         self.pc = 0
+        # a discarding pixel program's two phases (usse2-isa.md "discard"): phase 1's word
+        # from the opening phas.i, the registers phase 0 wrote that a phase change does not
+        # keep (r and i: not known to survive it), and the kill's outcome
+        self.phase1 = None
+        self.phase_lost = set()
+        self.killed = None
+        self.ended = False
+        self.i_lost = set()
 
     def rd(self, o, step=0):
         neg = absf = False
@@ -172,6 +182,9 @@ class Sim:
             if (bank, n) in self.poison:
                 raise SimError(f"word {self.pc}: read of {bank}{n} before the wdf of its load "
                                f"(drc {self.poison[(bank, n)]})")
+            if (bank, n) in self.phase_lost:
+                raise SimError(f"word {self.pc}: read of {bank}{n}, written before the phase "
+                               f"change (not known to survive it)")
             v = self.r.get((bank, n))
             if v is None:
                 raise KeyError(f"read of {bank}{n} before a write")
@@ -190,6 +203,7 @@ class Sim:
         if key in self.poison:
             raise SimError(f"word {self.pc}: write of {key[0]}{key[1]} while a load to it is "
                            f"pending (drc {self.poison[key]})")
+        self.phase_lost.discard(key)
         self.r[(m.group(1), int(m.group(2)) + step)] = v & M32
 
     def run(self, lines):
@@ -201,6 +215,8 @@ class Sim:
                 raise RuntimeError("runaway")
             self.pc = pc
             pc = self.step(lines[pc], pc)
+            if self.ended:
+                break
         for d in range(DRCS):
             if self.pending[d]:
                 raise SimError(f"the program ends with a load pending on drc {d}")
@@ -217,10 +233,15 @@ class Sim:
         inv_p, pn, op, args, flags = m.groups()
         flags = flags or ""
         fl = dict((k, v) for k, _, v in (x.partition("=") for x in flags.split()))
-        if pn is not None and self.p[int(pn)] == bool(inv_p):
-            return pc + 1
         a = [x for x in re.split(r",\s*", args) if x] if args else []
         base = op.split(".")[0]
+        # the two phases and the kill (usse2-isa.md "discard") act whatever their predicate
+        if base == "phas":
+            return self.phas(a, flags.split(), pc)
+        if base == "atst8":
+            return self.atst8(pn, inv_p, flags.split(), pc)
+        if pn is not None and self.p[int(pn)] == bool(inv_p):
+            return pc + 1
         if base == "br":
             return pc + int(a[0].lstrip('#'), 0)
         rpt = int(fl.get("rpt", 1))
@@ -235,6 +256,38 @@ class Sim:
                         st[1 + j] = k
             self.one(op, base, a, fl, st)
         return pc + 1
+
+    def phas(self, a, flags, pc):
+        """phas.i #N, #T [wait=W]: phase 0's opening word names phase 1's word N (the
+        program's own numbering: the uploader adds where it lands); phas.i [end]: the
+        program ends (usse2-isa.md "discard")"""
+        if "end" in flags:
+            self.ended = True
+            return pc + 1
+        if pc != 0 or self.phase1 is not None:
+            raise SimError(f"word {pc}: a phas.i that does not open the program")
+        self.phase1 = int(a[0].lstrip("#"), 0)
+        return pc + 1
+
+    def atst8(self, pn, inv_p, flags, pc):
+        """(p1) atst8 pa0, pa0, saN, saN+1 [end]: the kill. With the draw's two sa words
+        (the stock values, which test nothing) a pixel survives where its predicate is
+        true and is killed where it is false (hardware, 2026-12-18). Its [end] ends phase
+        0: a killed pixel runs no further, a kept one goes on at phase 1, its r and i
+        registers not known to survive the change"""
+        keep = pn is None or self.p[int(pn)] != bool(inv_p)
+        self.killed = not keep
+        if "end" not in flags:
+            return pc + 1
+        if self.phase1 is None:
+            raise SimError(f"word {pc}: the kill ends phase 0, but no phas.i names phase 1")
+        if self.killed:
+            self.ended = True
+            return pc + 1
+        self.phase_lost = {k for k in self.r if k[0] in ("r", "i")}
+        self.i_lost = set(self.iv)
+        self.iv = {}
+        return self.phase1
 
     def one(self, op, base, a, fl, st):
         parts = op.split(".")
@@ -661,8 +714,17 @@ class Sim:
             return (n - I_PAIR_FIRST_REG) // 2
         return None
 
-    def iread(self, k, lane):
+    def ivec(self, k, who):
+        """internal register k's lanes, None before a write; a read of one phase 0 wrote,
+        after the phase change, fails"""
         iv = self.iv.get(k)
+        if iv is None and k in self.i_lost:
+            raise SimError(f"word {self.pc}: {who} reads i{k}, written before the phase change "
+                           f"(not known to survive it)")
+        return iv
+
+    def iread(self, k, lane):
+        iv = self.ivec(k, "a read")
         if iv is None:
             raise KeyError(f"a read of i{k} before a write")
         return iv[lane]
@@ -693,7 +755,7 @@ class Sim:
         def lane(src, l):
             bank, n, lanes, _, absf = src
             if bank == "i":
-                iv = self.iv.get(n)
+                iv = self.ivec(n, "fmad4")
                 if iv is None:
                     raise KeyError("fmad4 reads an internal register before a move")
                 v = iv[lanes[l]]
@@ -738,7 +800,7 @@ class Sim:
         m = re.match(r"\|?i(\d+)\.([xyzw]{4})\|?$", sb)
         if not m:
             raise NotImplementedError("fdp B " + sb)
-        iv, order = self.iv.get(int(m.group(1))), m.group(2)
+        iv, order = self.ivec(int(m.group(1)), "fdp"), m.group(2)
         if iv is None:
             raise KeyError("fdp reads an internal register before a move")
         total = 0.0
@@ -834,6 +896,9 @@ def disasm(code, disasm_tool):
     return [l for l in out.stdout.decode().splitlines() if l.strip()]
 
 
+# a self-test whose pixel the kill must kill
+KILLED = "killed"
+
 SELF_TESTS = [
     # (name, program, the value o0 must hold, or None: the run must fail)
     ("store, load, wait", ["limm r1, #0x1234", "st.l.d sa0, #2, r1", "ld.l.d r2, sa0, #2",
@@ -918,7 +983,30 @@ SELF_TESTS = [
     # i14a: B = i2 (2.0) from l29 (3 * 2 + 1 = 7)
     ("probe i14a: fmad4 B = i2", ["movi i2, r0.yyyy, r0", "fmad4 r4, r0.p2, i2.p0, i1.p0"],
      0x40e00000),
-]]
+]] + [(name, ["phas.i #6, #1 [wait=1]", "limm r0, #" + x, "limm r2, #0x3f000000",
+              "limm pa1, #0x55", "test.fsub.ge p1, r0, r2 [skipinv h12_15=8]",
+              "(p1) atst8 pa0, pa0, sa3, sa4 [end]", "nop"] + phase1 +
+       ["phas.i #0, #0 [end wait=7]", "limm o0, #0x99"], want)
+      for name, x, phase1, want in [
+    # a discarding program's two phases (usse2-isa.md "discard"): the keep test into p1, the
+    # kill, phase 1 from the opening phas.i, the closing phas.i [end] the last word run.
+    # A kept pixel runs phase 1 (the nop after the kill is not run: phase 1 is the next word)
+    ("discard: kept, phase 1 runs", "0x3f800000", ["or o0, pa1, #0"], 0x55),
+    # a killed pixel runs nothing after the kill
+    ("discard: killed", "0x3e800000", ["or o0, pa1, #0"], KILLED),
+    # pa survives the phase change; r and i are not known to: reading one fails
+    ("discard: r read across the phases", "0x3f800000", ["or o0, r2, #0"], None),
+    ("discard: r written again in phase 1", "0x3f800000", ["limm r2, #3", "or o0, r2, #0"], 3),
+]] + [
+    ("discard: kill with no phas.i", ["limm r0, #0", "test.fsub.ge p1, r0, r0",
+                                      "(p1) atst8 pa0, pa0, sa3, sa4 [end]", "nop",
+                                      "limm o0, #1"], None),
+    ("discard: i read across the phases", ["phas.i #5, #1 [wait=1]", "limm r0, #0x3f800000",
+                                           "movi i0, r0.xxxx, r0", "test.fsub.ge p1, r0, r0",
+                                           "(p1) atst8 pa0, pa0, sa3, sa4 [end]",
+                                           "fmad4 r4, r0.p2, i0.p0, i0.p0", "or o0, r4, #0",
+                                           "phas.i #0, #0 [end wait=7]"], None),
+]
 
 def self_test():
     bad = 0
@@ -927,6 +1015,11 @@ def self_test():
         try:
             s.run(prog)
             got = s.r[("o", 0)]
+            if want == KILLED:
+                ok, what = s.killed is True, "killed" if s.killed else "kept"
+                bad += not ok
+                print(f"{'ok  ' if ok else 'FAIL'} {name}: {what}")
+                continue
             ok = want is not None and got == want
             what = hex(got)
         except SimError as e:
@@ -1043,9 +1136,8 @@ def main():
     ap.add_argument("--disasm", default="sgx-disasm")
     ap.add_argument("-o", default="o4,o5,o6,o7")
     ap.add_argument("--pred", action="store_true", help="print p0-p3 after the run")
-    ap.add_argument("--killp1", action="store_true",
-                    help="report killed/kept from p1 (p1 false: killed once the driver's kill word acts on "
-                         "it; the p1 test alone does not kill, hardware)")
+    ap.add_argument("--kill", action="store_true",
+                    help="report whether the kill (atst8) killed the pixel, or that it has none")
     args = ap.parse_args()
     regs = {}
     for r in args.regs:
@@ -1056,8 +1148,10 @@ def main():
     s.run(disasm(args.code, args.disasm))
     if args.pred:
         print("p0", int(s.p[0]), "p1", int(s.p[1]), "p2", int(s.p[2]), "p3", int(s.p[3]))
-    if args.killp1:
-        print("killed" if not s.p[1] else "kept")
+    if args.kill:
+        print("no kill" if s.killed is None else "killed" if s.killed else "kept")
+    if s.killed:
+        return
     for o in args.o.split(","):
         print(o, hex(s.rd(o)[0]))
 

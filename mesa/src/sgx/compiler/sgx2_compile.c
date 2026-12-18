@@ -294,6 +294,17 @@ struct s2_vreg {
 /* a constant's copy, one register read as a broadcast, holds less for longer */
 #define S2_COPY_REUSE_WINDOW_K_INS 32u
 
+/*
+ * A pixel program whose window is past S2_COST_FAST_WINDOW_REGS is selected again holding
+ * fewer registers (sgx2_compile_lowered, which keeps the cheaper by s2_cost): copies read
+ * again over a quarter of the distance, or not at all (each operand copied where it is
+ * read), and no srcb run across two of a value's pairs (which keeps them in a row).
+ */
+#define S2_LEAN_NO_REUSE_FLAG    BITFIELD_BIT(0)
+#define S2_LEAN_NO_SPAN_FLAG     BITFIELD_BIT(1)
+#define S2_LEAN_SHORT_REUSE_FLAG BITFIELD_BIT(2)
+#define S2_LEAN_REUSE_WINDOW_DIV 4u
+
 struct s2_copy_cache {
    struct s2_ref r[2]; /* the source of each lane, file S2_NONE where none */
    unsigned vreg;
@@ -412,6 +423,7 @@ struct s2_loop {
 
 struct s2_ctx {
    struct sgx_ctx *c;
+   unsigned lean; /* S2_LEAN_*_FLAG: a selection that holds fewer registers */
    struct s2_val *vals;
    struct util_dynarray vregs; /* struct s2_vreg */
    struct list_head ins;
@@ -743,12 +755,15 @@ s2_copy_flush(struct s2_ctx *s)
 static struct s2_copy_cache *
 s2_copy_find(struct s2_ctx *s, const struct s2_ref x[S2_LANES], bool bcast)
 {
-   if (sgx_debug(s->c, SGX_DBG_NO_PAIR_REUSE))
+   if (sgx_debug(s->c, SGX_DBG_NO_PAIR_REUSE) || (s->lean & S2_LEAN_NO_REUSE_FLAG))
       return NULL;
    for (int k = s->n_copies - 1; k >= 0; k--) {
       struct s2_copy_cache *e = &s->copies[k];
       bool k = e->bcast && e->r[0].file == S2_K;
-      bool hit = s->n_ins - e->used <= (k ? S2_COPY_REUSE_WINDOW_K_INS : S2_COPY_REUSE_WINDOW_INS);
+      unsigned window = k ? S2_COPY_REUSE_WINDOW_K_INS : S2_COPY_REUSE_WINDOW_INS;
+      if (s->lean & S2_LEAN_SHORT_REUSE_FLAG)
+         window /= S2_LEAN_REUSE_WINDOW_DIV;
+      bool hit = s->n_ins - e->used <= window;
 
       if (bcast)
          hit &= s2_ref_equal(&e->r[0], &x[0]);
@@ -1252,7 +1267,7 @@ s2_falu_run(struct s2_ctx *s, const struct s2_ref r[S2_LANES], unsigned need,
    *next = (struct s2_ref){0};
    if (span) {
       if (f->file == S2_V) {
-         if (sgx_debug(s->c, SGX_DBG_NO_FALU_SPAN))
+         if (sgx_debug(s->c, SGX_DBG_NO_FALU_SPAN) || (s->lean & S2_LEAN_NO_SPAN_FLAG))
             return false;
          s2_vreg(s, f->n)->contig = true;
       }
@@ -6706,10 +6721,10 @@ s2_dump(struct s2_ctx *s, const struct sgx_shader *out)
 /* ------------------------------------------------------------------------
  * entry */
 
-int
-sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
+static int
+s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
 {
-   struct s2_ctx s = {.c = c};
+   struct s2_ctx s = {.c = c, .lean = lean};
    s.texel_colour = -1;
    s.dep_colour_pa = -1;
    s.dep_raw_pa = -1;
@@ -6751,3 +6766,85 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
    return s2_finish(&s, out);
 }
 
+/*
+ * What a pixel program costs, from the register-pressure sweep on the tablet (sgx_regpress544,
+ * research/runs-2026-12-17/vec r3/r4: twelve chains, 1024x768, two program builds). Time grows
+ * with the words, about 0.4 ms a word up to a window of 36 registers and about 0.72 from 40 to
+ * 56; a program past 128 words takes 1.6 to 3 times as long a word again, whatever its window
+ * (151 words at a window of 32 took 174 ms, 123 words at 28 took 44). The estimate: the words,
+ * doubled past the fast window, tripled past 128.
+ */
+#define S2_COST_FAST_WINDOW_REGS 36u
+#define S2_COST_SLOW_WINDOW_MUL  2u
+#define S2_COST_LONG_WORDS       128u
+#define S2_COST_LONG_MUL         3u
+#define S2_COST_WINDOW_ALIGN_REGS 4u /* the driver rounds the window up to fours */
+
+/* a pixel program's window: its temporaries and its pa, as the driver rounds it */
+static unsigned
+s2_window_of(const struct sgx_shader *a)
+{
+   return ALIGN_POT(a->n_temps + a->n_pa, S2_COST_WINDOW_ALIGN_REGS);
+}
+
+static unsigned
+s2_cost(const struct sgx_shader *a)
+{
+   unsigned cost = a->n_code;
+   if (s2_window_of(a) > S2_COST_FAST_WINDOW_REGS)
+      cost *= S2_COST_SLOW_WINDOW_MUL;
+   if (a->n_code > S2_COST_LONG_WORDS)
+      cost *= S2_COST_LONG_MUL;
+   return cost;
+}
+
+/* whether program a beats b: a pixel program by s2_cost, else in fewer words; then in fewer
+ * temporaries */
+static bool
+s2_better(const struct sgx_ctx *c, const struct sgx_shader *a, const struct sgx_shader *b)
+{
+   unsigned ca = c->stage == MESA_SHADER_FRAGMENT ? s2_cost(a) : a->n_code;
+   unsigned cb = c->stage == MESA_SHADER_FRAGMENT ? s2_cost(b) : b->n_code;
+   if (ca != cb)
+      return ca < cb;
+   return a->n_temps < b->n_temps;
+}
+
+int
+sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
+{
+   static const unsigned leans[] = {
+      S2_LEAN_SHORT_REUSE_FLAG,
+      S2_LEAN_SHORT_REUSE_FLAG | S2_LEAN_NO_SPAN_FLAG,
+      S2_LEAN_NO_REUSE_FLAG,
+      S2_LEAN_NO_REUSE_FLAG | S2_LEAN_NO_SPAN_FLAG,
+   };
+   const struct sgx_shader in = *out;
+
+   int ret = s2_compile_try(c, out, 0);
+   if (ret || c->stage != MESA_SHADER_FRAGMENT || s2_window_of(out) <= S2_COST_FAST_WINDOW_REGS ||
+       sgx_debug(c, SGX_DBG_NO_LEAN))
+      return ret;
+   for (unsigned k = 0; k < ARRAY_SIZE(leans); k++) {
+      struct sgx_shader alt = in;
+      size_t log_len = c->log ? strlen(c->log) : 0;
+      if (s2_compile_try(c, &alt, leans[k]) || c->failed) {
+         /* the first selection stands, and its log */
+         c->failed = false;
+         if (c->log)
+            c->log[log_len] = '\0';
+         free(alt.code);
+         free(alt.blocks);
+         continue;
+      }
+      if (s2_better(c, &alt, out)) {
+         free(out->code);
+         free(out->blocks);
+         *out = alt;
+      } else {
+         free(alt.code);
+         free(alt.blocks);
+      }
+   }
+   return 0;
+}

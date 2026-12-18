@@ -639,8 +639,8 @@ struct sgx_shader {
    bool uniform_folded;
    /* the units whose texture words a dependent read took (bit n: unit n) */
    uint32_t dep_tex_read;
-   /* the units whose dependent reads leave a clamp-to-edge axis to the texture's own wrap (bit n:
-    * unit n; the in-shader clamp is not in the words): a program for other wrap words is not
+   /* the units whose dependent reads leave an axis (clamp to edge, repeat or mirror) to the
+    * texture's own wrap (bit n: unit n; the in-shader wrap is not in the words): a program for other wrap words is not
     * this one (the driver's spec key holds T0, and spec_shape this mask) */
    uint32_t dep_hw_clamp;
    /* with dep_state_sa: the words the draw's secondary program writes to sa registers

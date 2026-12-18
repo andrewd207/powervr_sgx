@@ -8564,6 +8564,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: an instruction's destination never takes the pair of an operand it reads for the last time (one pair more at such a word)"},
    {"notexbudget", SGX_DBG2_NO_TEX_BUDGET,
     "USSE2: schedule a program with dependent reads for fewer temporaries only past a window of 28 less its iterated pa, not 24 less all of its pa"},
+   {"nodephwwrap", SGX_DBG2_NO_DEP_HW_WRAP,
+    "USSE2: wrap a dependent read's repeat or mirror axis in the shader (fract), not by the texture's own wrap"},
    DEBUG_NAMED_VALUE_END,
 };
 

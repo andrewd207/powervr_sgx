@@ -40,9 +40,10 @@ register source (usse2-isa.md "Bitwise", corpus: not measured on hardware).
 A texture read (smp) is a fixed hash of its coordinate and state registers,
 so that two programs reading the same texel agree; no texture is modelled. The
 texture state's wrap applies to a dependent read (usse2-isa.md "0x1c on hardware: the
-texture's wrap", hardware): a program that clamps its coordinate and one that leaves the
-clamp to the unit read the same texel, which the hash cannot show, so compare such programs
-with the clamp done the same way in both (SGX_COMPILER_DEBUG=nodephwclamp). A
+texture's wrap", hardware): a program that clamps, repeats or mirrors its coordinate and one
+that leaves the wrap to the unit read the same texel, which the hash cannot show, so compare
+such programs with the wrap done the same way in both (SGX_COMPILER_DEBUG=nodephwclamp and
+SGX_COMPILER_DEBUG2=nodephwwrap: the in-shader clamp, fraction and fold). A
 sample overwrites the internal registers i0-i3 (sgx2-vector.md "On the tablet
 (2026-12-18)"): reading one after a sample fails until a movi or a four-lane
 word writes it again. Branches keep the internal registers (the i7a probe).

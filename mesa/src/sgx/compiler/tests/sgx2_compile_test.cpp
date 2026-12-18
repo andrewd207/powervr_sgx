@@ -2029,6 +2029,7 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_is_a_dependent_read)
       {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
    };
 
+   extra_opts.debug2 = SGX_DBG2_NO_DEP_HW_WRAP; /* (the wrap in the shader, as this form was written) */
    extra_opts.tex_bgra = 1;
    extra_opts.dep_tex_mask = 1;
    extra_opts.dep_tex_words = words;
@@ -2893,9 +2894,11 @@ TEST_F(sgx2_compile_test, refract_negative_k_sqrt_is_clamped)
 } /* namespace */
 
 /*
- * A dependent read's repeat and mirror are done in the shader (clamp to edge is the unit's: see
- * clamp_is_the_units): the texture words' modes (T0 b6-8 s, b3-5 t: 0 repeat, 1 mirror, 2
- * clamp) pick the arithmetic put on the coordinate before the read.
+ * A dependent read's wrap is the texture unit's: clamp to edge, repeat and mirror alike (see
+ * clamp_is_the_units, repeat_is_the_units and mirror_is_the_units). With
+ * SGX_COMPILER_DEBUG2=nodephwwrap repeat and mirror are done in the shader as before: the texture
+ * words' modes (T0 b6-8 s, b3-5 t: 0 repeat, 1 mirror, 2 clamp) pick the arithmetic put on the
+ * coordinate before the read.
  */
 #define DEP_WRAP_T0_REPEAT 0x000e0e00u
 #define DEP_WRAP_T0_CLAMP  0x000e0e90u /* both axes clamp to edge */
@@ -2922,8 +2925,34 @@ class sgx2_dep_wrap_test : public sgx2_compile_test {
    }
 };
 
+/* repeat is the texture unit's: no fraction before the read (usse2-isa.md "0x1c on hardware: the
+ * texture's wrap", c5; glmark2 jellyfish's caustics, research/runs-2026-12-18/tex) */
+TEST_F(sgx2_dep_wrap_test, repeat_is_the_units)
+{
+   ASSERT_TRUE(compile_wrap(DEP_WRAP_T0_REPEAT)) << out.log;
+   std::string t = text();
+
+   EXPECT_EQ(t.find("ffrc"), std::string::npos) << t;
+   EXPECT_EQ(t.find("fmin"), std::string::npos) << t;
+   EXPECT_NE(t.find("smp.2d"), std::string::npos) << t;
+   EXPECT_EQ(out.dep_hw_clamp, 1u);
+}
+
+/* mirror is the texture unit's too (the same runs, c6) */
+TEST_F(sgx2_dep_wrap_test, mirror_is_the_units)
+{
+   ASSERT_TRUE(compile_wrap(DEP_WRAP_T0_MIRROR)) << out.log;
+   std::string t = text();
+
+   EXPECT_EQ(t.find("ffrc"), std::string::npos) << t;
+   EXPECT_EQ(t.find("fmin"), std::string::npos) << t;
+   EXPECT_EQ(out.dep_hw_clamp, 1u);
+}
+
+/* with SGX_COMPILER_DEBUG2=nodephwwrap the program takes the fraction, as before */
 TEST_F(sgx2_dep_wrap_test, repeat_takes_the_fraction)
 {
+   extra_opts.debug2 = SGX_DBG2_NO_DEP_HW_WRAP;
    ASSERT_TRUE(compile_wrap(DEP_WRAP_T0_REPEAT)) << out.log;
    std::string t = text();
 
@@ -2957,8 +2986,10 @@ TEST_F(sgx2_dep_wrap_test, clamp_holds_the_coordinate_between_the_edge_texel_cen
    EXPECT_NE(t.find("#1065222144"), std::string::npos) << t;
 }
 
+/* with SGX_COMPILER_DEBUG2=nodephwwrap the program folds the coordinate, as before */
 TEST_F(sgx2_dep_wrap_test, mirror_folds_the_coordinate)
 {
+   extra_opts.debug2 = SGX_DBG2_NO_DEP_HW_WRAP;
    ASSERT_TRUE(compile_wrap(DEP_WRAP_T0_MIRROR)) << out.log;
    std::string t = text();
 
@@ -2975,6 +3006,7 @@ TEST_F(sgx2_dep_wrap_test, partial_varying_is_a_dependent_read)
       glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
 
    words[0][0] = DEP_WRAP_T0_REPEAT;
+   extra_opts.debug2 = SGX_DBG2_NO_DEP_HW_WRAP; /* (the fraction shows the read is dependent) */
    extra_opts.tex_bgra = 1;
    extra_opts.dep_tex_mask = 1;
    extra_opts.dep_tex_words = words;
@@ -3029,6 +3061,7 @@ TEST_F(sgx2_dep_wrap_test, plain_sample_beside_a_computed_one_is_dependent_too)
    extra_opts.dep_state_sa = true;
    extra_opts.uniform_immediates = true;
    s1->data.binding = 1;
+   extra_opts.debug2 = SGX_DBG2_NO_DEP_HW_WRAP; /* (the fraction counts the wrapped reads) */
    extra_opts.dep_tex_mask = 3;
    extra_opts.dep_tex_words = two;
    nir_def *c = nir_load_var(&b, uv);

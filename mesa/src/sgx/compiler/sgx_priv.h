@@ -175,8 +175,8 @@ struct sgx_ctx {
    /* pds_sample_merge: the texture unit + 1 of the read lower_dep_wrap left to the PDS
     * (sgx2_pds_merge_pick), 0 none */
    unsigned pds_merge_unit;
-   /* the texture units whose dependent reads' clamp-to-edge lower_dep_wrap left to the texture
-    * unit (bit n: unit n, an axis of it clamping), sgx_shader.dep_hw_clamp */
+   /* the texture units whose dependent reads' wrap lower_dep_wrap left to the texture unit (bit
+    * n: unit n, an axis of it clamping to edge, repeating or mirroring), sgx_shader.dep_hw_clamp */
    uint32_t dep_hw_clamp;
    /* USSE2 sec_sa: the program's own sa values the draw's secondary writes. The hoisted ones
     * (sgx2_hoist_uniforms) take sa<hoist_sa_base> on, value j in sa<hoist_reg[j]> (each value
@@ -414,6 +414,9 @@ enum sgx_debug2 {
    /* USSE2: a program with dependent reads is scheduled for fewer temporaries only past the
     * window of 28 less its iterated pa, as other programs are (s2_sched_budget) */
    SGX_DBG2_NO_TEX_BUDGET = BITFIELD64_BIT(1),
+   /* USSE2: a dependent read's repeat or mirror axis is wrapped in the shader, not by the texture
+    * unit (lower_dep_wrap) */
+   SGX_DBG2_NO_DEP_HW_WRAP = BITFIELD64_BIT(2),
 };
 
 static inline bool

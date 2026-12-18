@@ -778,12 +778,14 @@ lower_tex_derefs(nir_shader *s, struct sgx_ctx *c)
  * the texture's wrap"): sgx_tri544 op=dep with the in-shader wrap off read every pixel right for
  * clamp to edge (nearest and linear, 64x64 and 17x13, coordinates from -100 to 100), repeat and
  * mirror, with no fault. So a clamp-to-edge axis is left to the texture unit (dep_hw_clamp in
- * sgx_ctx; SGX_COMPILER_DEBUG=nodephwclamp clamps in the shader as before). Repeat and mirror are
- * still done here, as they were when smp was thought to fault past the edge: a computed or
- * partial coordinate brought into [0, 1) first. Clamp to edge in the shader: into
- * [0.5 / size, 1 - 0.5 / size], the centres of the edge texels, where a linear tap and a nearest
- * one both read the edge texel as GL clamps. Repeat: the fraction. Mirror: the folded position,
- * 1 - |2 fract(c / 2) - 1|, held just under 1. The texture's own wrap words stay in force for the
+ * sgx_ctx; SGX_COMPILER_DEBUG=nodephwclamp clamps in the shader as before), and so are repeat and
+ * mirror (SGX_COMPILER_DEBUG2=nodephwwrap wraps them in the shader as before: a computed or
+ * partial coordinate brought into [0, 1) first). Left to the unit, the caustics read of glmark2's
+ * jellyfish (repeat, linear) lost its two fract words: 3D phase 63.8 to 56.3 ms at 2048x1536
+ * (research/runs-2026-12-18/tex), and its centre pixel became the stock driver's. Clamp to
+ * edge in the shader: into [0.5 / size, 1 - 0.5 / size], the centres of the edge texels, where a
+ * linear tap and a nearest one both read the edge texel as GL clamps. Repeat: the fraction.
+ * Mirror: the folded position, 1 - |2 fract(c / 2) - 1|, held just under 1. The texture's own wrap words stay in force for the
  * taps beside the edge of a repeat or mirror read. The modes and sizes come from the draw's
  * texture words (T0 b3-5 wrap t, b6-8 wrap s: 0 repeat, 1 mirror, 2 clamp; T1 b0-11 height - 1
  * and b12-23 width - 1; gallium/drivers/sgx/sgx_tex544.h). A coordinate that is the start of a
@@ -847,9 +849,18 @@ struct dep_wrap_data {
    const struct sgx_compile_options *o;
    struct sgx_ctx *c;
    bool hw_clamp; /* a clamp-to-edge axis is the texture unit's (not SGX_COMPILER_DEBUG=nodephwclamp) */
+   bool hw_wrap;  /* a repeat or mirror axis is the texture unit's (not SGX_COMPILER_DEBUG2=nodephwwrap) */
    bool all; /* the program has a computed coordinate (or the probe): every 2D read is dependent */
    const nir_tex_instr *pds; /* the read the PDS samples (pds_sample_merge): not clamped */
 };
+
+/* the texture unit wraps an axis of this mode itself (lower_dep_wrap's comment above) */
+static bool
+dep_axis_hw(const struct dep_wrap_data *d, unsigned mode)
+{
+   return mode == DEP_WRAP_VAL_CLAMP ? d->hw_clamp
+                                     : (mode == DEP_WRAP_VAL_REPEAT || mode == DEP_WRAP_VAL_MIRROR) && d->hw_wrap;
+}
 
 static bool
 lower_dep_wrap_instr(nir_builder *b, nir_instr *instr, void *data)
@@ -873,9 +884,9 @@ lower_dep_wrap_instr(nir_builder *b, nir_instr *instr, void *data)
             height = (w[1] & DEP_T1_HEIGHT_MASK) + 1;
    unsigned wrap_s = (w[0] >> DEP_T0_WRAP_S_SHIFT) & DEP_T0_WRAP_MASK,
             wrap_t = (w[0] >> DEP_T0_WRAP_T_SHIFT) & DEP_T0_WRAP_MASK;
-   /* an axis that clamps to edge is the texture unit's: its coordinate goes to the read as it is */
-   const bool hw_s = d->hw_clamp && wrap_s == DEP_WRAP_VAL_CLAMP,
-              hw_t = d->hw_clamp && wrap_t == DEP_WRAP_VAL_CLAMP;
+   /* an axis the texture unit wraps (clamp to edge; repeat and mirror): its coordinate goes to
+    * the read as it is */
+   const bool hw_s = dep_axis_hw(d, wrap_s), hw_t = dep_axis_hw(d, wrap_t);
 
    if (hw_s || hw_t)
       d->c->dep_hw_clamp |= BITFIELD_BIT(tex->texture_index);
@@ -897,7 +908,8 @@ lower_dep_wrap(nir_shader *s, struct sgx_ctx *c)
 {
    const struct sgx_compile_options *o = c->opts;
    struct dep_wrap_data d = {.o = o, .c = c, .all = o->dep_force,
-                             .hw_clamp = !sgx_debug(c, SGX_DBG_NO_DEP_HW_CLAMP)};
+                             .hw_clamp = !sgx_debug(c, SGX_DBG_NO_DEP_HW_CLAMP),
+                             .hw_wrap = !sgx_debug2(c, SGX_DBG2_NO_DEP_HW_WRAP)};
    struct sgx2_pds_merge m = {0};
 
    /* the read the PDS samples keeps its coordinate as it is: the texture unit wraps it */

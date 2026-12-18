@@ -6,6 +6,8 @@
 #include <errno.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
 
 #include "drm-uapi/drm_fourcc.h"
 #include "frontend/winsys_handle.h"
@@ -416,6 +418,10 @@ sgx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
       res->cube0_fprint = SGX_FPRINT_TEX_IMPORTED;
       return true;
    case WINSYS_HANDLE_TYPE_FD:
+      /* a scanout buffer a compositor may put on a plane: the display device's own buffer
+       * first, which it can scan out (a display without an IOMMU reads contiguous memory alone) */
+      if (res->dumb_later && screen->display_planes)
+         make_scanout(screen, res);
       simple_mtx_lock(&screen->lock);
       e = sgxws_bo_export(screen->dev, &res->bo, &fd);
       simple_mtx_unlock(&screen->lock);
@@ -1849,9 +1855,31 @@ sgx_resource_set_damage_region(struct pipe_screen *pscreen, struct pipe_resource
    simple_mtx_unlock(&screen->lock);
 }
 
+/* Planes on the display device past one primary a CRTC: overlays a compositor can put a
+ * client's buffer on.  Without the universal-planes cap only overlays are listed, with it
+ * the primaries too: either way more planes than CRTCs. */
+static bool
+display_has_planes(const struct renderonly *ro)
+{
+   drmModeResPtr res;
+   drmModePlaneResPtr planes;
+   bool more = false;
+
+   if (!ro || ro->kms_fd < 0)
+      return false;
+   res = drmModeGetResources(ro->kms_fd);
+   planes = drmModeGetPlaneResources(ro->kms_fd);
+   if (res && planes)
+      more = planes->count_planes > (uint32_t)res->count_crtcs;
+   drmModeFreePlaneResources(planes);
+   drmModeFreeResources(res);
+   return more;
+}
+
 void
 sgx_resource_screen_init(struct sgx_screen *screen)
 {
+   screen->display_planes = display_has_planes(screen->ro);
    screen->base.resource_create = sgx_resource_create;
    /* partial renders are the SGX544's (its region array's tiles) */
    if (screen->core->usse == SGX_USSE2 && !(sgx_drv_debug & SGX_DEBUG_NO_PARTIAL))

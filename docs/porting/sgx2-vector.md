@@ -749,9 +749,11 @@ takes bank o (the probes above; both used); the float classes have no repeat
 
 ## Discard and the pixel kill (ideas-logo-shadow)
 
-**Status: probe partly run on the tablet (2026-12-18, "Tablet results" below): the p1
-test alone does not kill, nor does atst8 on p1 under the opaque pass type, and atst8 under
-pass type 4 timed the GPU out; the kill is not settled.** The failing object is glmark2's
+**Status: works on the tablet (2026-12-18, "Discard on the SGX544" below): the stock
+two-phase program with the atst8 kill under pass type 4, and the render's own pixel-event
+form (data words 4 and 6, the third path's src2 row), without which the punch-through render
+timed out. Still off by default (SGX_DISCARD=1 turns it on): glmark2's ideas scene faults
+with it on.** The failing object is glmark2's
 `ideas-logo-shadow.frag`:
 
     uniform sampler2D tex;
@@ -917,11 +919,52 @@ libgallium e1681c16 with the discard on): sgx_discard544 `base` drew 2048 red in
 1024 clear and 1024 red in each half, and the render timed out on both cores (`done word
 0x0`; core events `0x24300300`/`0x04300300`), the GPU reset and recovered. The run rule
 stopped the work there: `ideas`, glmark2's ideas scene, dEQP and the float cases were not
-run. The driver keeps the discard off unless `SGX_DISCARD=1`; off, a discarding program is
-refused as before.
+run then (the discard was off unless `SGX_DISCARD=1`). The render setup below fixed it.
 
-Open: what else a punch-through draw needs on the SGX544 for the render to finish. The
-draw state the stock capture compared is the same; the render's own setup (3D registers,
-the TA's handling of punch-through objects) was not part of it. A full-target dump of the
-`kill` frame and a stock capture of the render setup for a punch-through draw are the next
-steps.
+What the render needed (2026-12-18, stock-mini session 3 README section 5: the stock render's
+setup is the same for discarding and opaque renders, and differs from ours in the
+pixel-event program's data). Our renders used the transfer's pixel-event program: data
+words 0 and 4 the end-of-tile store task, word 2 the end-of-render task, word 6
+0x00020000, and the third path's DOUTU (neither cc3 nor cc4; src1 row 1, words 4-5) taking
+its third word from src2 row 0. The stock render's has word 4 = a task that only ends
+(0 temporaries, `phas.i #0, #0 [end wait=7]`), word 6 = 0, the third path's src2 row 1, and
+word 2 = a second store task. Each is switchable (`SGX544_PE_FORM`, sgx_frame544.c
+`sgx544_pixel_event_form`), one change at a time, `base` then `kill` with SGX_DISCARD=1
+(research/runs-2026-12-18/disc, module powervr_sgx-cmb8.ko):
+
+| test | the render's pixel event | `base` (left / right) | `kill` (left / right) | render |
+|---|---|---|---|---|
+| D1 (before) | the transfer's | 2048 red / 2048 red | 1024 clear + 1024 red / 1024 clear + 1024 red | `kill` timed out on both cores, GPU reset |
+| T1 | word 4 = the end task | 2048 red / 2048 red | 1024 clear + 1024 red / 1024 clear + 1024 red | `kill` timed out as D1 (events `0x24300300`/`0x04300300`), reset, recovered |
+| T2 | T1, word 6 = 0, third path src2 row 1 | 2048 red / 2048 red | **2048 clear / 2048 red** | **both complete, no time-out** (**hardware**) |
+
+So the punch-through render finishes once the third path's DOUTU reads src2 row 1 with word
+6 = 0 on top of the end task in word 4; word 4 alone is not enough. Which of word 6 and the
+src2 row matters was not split. T3 (word 2 = the second store task) and the other
+differences (the secondary as the single `phas.i [end]`, `SGX544_SEC_END=1`; IPFMISC b8;
+the render-details words ours never writes) were not needed and not run. The renders now
+use T2 by default (`SGX544_PE_FORM_VAL_RENDER`; `SGX544_PE_FORM=0` is the transfer's form
+again); transfers keep the transfer's program (the kernel's).
+
+After T2, with the render form the default (libgallium 896231e9 musl, bfece6ea glibc):
+`base` and `kill` with no environment right; sgx_quad544 (64 quads, 800x600) PASS;
+sgx_tri544 1326 of 1326 and `full size=256` 65536 of 65536; the 42 float cases
+(research/runs-2026-12-17/vec/cases.txt) 42 Pass; sgx_discard544 `ideas` (the shader as
+glmark2 writes it, a 32x32 target) 512 clear on the left and 512 texel on the right, and
+with SGX_DISCARD=0 the program refused; dEQP-GLES2.functional.shaders.discard.* 23 of 25 Pass,
+against /root/deqp/latest.csv 8 new passes (basic, function, static_loop and
+function_static_loop, each `_dynamic` and `_texture`) and no new failure (dynamic_loop_dynamic
+and dynamic_loop_texture still fail); glmark2 build 247, pulsar 349, bump 380, shading 230,
+texture 307 FPS windowed under Weston, as the jelly runs (241-255, 348-355, 375-379, 230-232,
+306-311), no GPU error.
+
+**glmark2's ideas scene with the discard on (I1, I1b, ID): a GPU page fault and a reset in every
+run** (`job page fault at 0x00000000`, BIF fault address 0x50, requestors 0x2, type 5; "in none
+of the last 16 scenes' TA objects"; the GPU recovered each time). With SGX_DISCARD=0 (I0) the
+scene ran clean. The logo shadow program fails to compile for one uniform signature ("a
+temporary phase 0 writes is read in phase 1": the texel of glmark2's dependent read is in an
+r register across the split) and compiles for the others, and those draws (161 a run,
+triangle strips, an a8_unorm 32x32 texture, 6 temporaries and 6 pa) are the scene's only
+punch-through objects. So a punch-through object among the scene's other objects, or that
+program, makes the fault; the single-quad probes don't. Not yet split. The discard stays off
+by default until it is.

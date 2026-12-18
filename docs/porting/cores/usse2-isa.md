@@ -554,7 +554,7 @@ one-lane `test.fsub.ge p1` and the feedback nop) drew every pixel of a quad whos
 half has p1 false: the p1 test is **not** the kill (**hardware**). The SGX545's atst8 word
 at the nop (`f0000184 f9300406`, p1, its sa operands written by limm first) did not kill
 under ISPA pass type 0 either (**hardware**), and under pass type 4 the job timed out on
-both cores (**hardware**, one run). What kills a pixel on the SGX544 is **not known**.
+both cores (**hardware**, one run). What kills a pixel on the SGX544 was then **not known** (settled below).
 
 **The stock form (stock-mini session 3, 2026-12-18).** A discarding pixel program has two
 phases. It opens with `phas.i #<phase 1>, #<temps / 4> [wait=1]` (low word the next phase's
@@ -574,8 +574,15 @@ The `kill` quad (left half p1 false) drew its middle row as expected: the left 3
 clear, the right 32 red; red is written only in phase 1, so the phase pointer, the phase
 change and the kill acted (**hardware**, one run). The whole target was not right (each
 half 1024 clear, 1024 red) and the render timed out on both cores, the GPU reset, as the
-one-phase P3 under pass type 4 did. What else a punch-through draw needs on the SGX544 is
-**open**; the driver keeps the discard off unless SGX_DISCARD=1.
+one-phase P3 under pass type 4 did. The missing piece was the render's pixel-event program,
+not the shader: with the stock render's data words (word 4 a task that only ends,
+`phas.i #0, #0 [end wait=7]`; word 6 = 0; the third path's DOUTU reading src2 row 1) the same
+`kill` program draws the left half clear and the right half red (2048 / 2048) and the
+render completes on both cores (**hardware**, sgx2-vector.md "Discard on the SGX544", T2).
+So on the SGX544 **a discard is the stock two-phase form above, ISPA pass type 4, and a
+render whose pixel event names an end-only task in word 4** (hardware-confirmed). dEQP-GLES2 discard: 23 of 25. The
+driver keeps it off by default (SGX_DISCARD=1): glmark2's ideas scene takes a GPU page fault
+with it on (sgx2-vector.md).
 
 **usse1-fit per form.**
 

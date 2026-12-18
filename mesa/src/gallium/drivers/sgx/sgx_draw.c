@@ -858,6 +858,8 @@ void
 sgx_draw_build_state(struct sgx_context *ctx, struct sgxws_state *st)
 {
    build_state(ctx, st);
+   /* the pixels the draw may reach: a render walks only the tiles its draws' clips reach */
+   build_clip(ctx, &st->clip);
 }
 
 static const float *

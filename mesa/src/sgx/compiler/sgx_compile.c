@@ -8551,11 +8551,23 @@ static const struct debug_named_value sgx_debug_options[] = {
     "USSE2: in a program with dependent reads, copy an iterated pa register again at each read, as before"},
    {"rematevery", SGX_DBG_REMAT_EVERY_USE,
     "USSE2: a cheap value used twice by one instruction (a square) is computed again for each operand, as before"},
+   {"nodeptemps", SGX_DBG_NO_DEP_TEMPS,
+    "USSE2: a dependent read whose texel returns as F32 takes its coordinate and texel in pa past the iterations, as before, not in a run of four temporaries"},
    DEBUG_NAMED_VALUE_END,
 };
 
 DEBUG_GET_ONCE_FLAGS_OPTION(sgx_debug, "SGX_COMPILER_DEBUG", sgx_debug_options,
                             0)
+
+static const struct debug_named_value sgx_debug2_options[] = {
+   {"noinplace", SGX_DBG2_NO_INPLACE,
+    "USSE2: an instruction's destination never takes the pair of an operand it reads for the last time (one pair more at such a word)"},
+   {"notexbudget", SGX_DBG2_NO_TEX_BUDGET,
+    "USSE2: schedule a program with dependent reads for fewer temporaries only past a window of 28 less its iterated pa, not 24 less all of its pa"},
+   DEBUG_NAMED_VALUE_END,
+};
+
+DEBUG_GET_ONCE_FLAGS_OPTION(sgx_debug2, "SGX_COMPILER_DEBUG2", sgx_debug2_options, 0)
 
 int
 sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
@@ -8565,6 +8577,7 @@ sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
    int ret = -1;
    memset(out, 0, sizeof(*out));
    c->debug = debug_get_option_sgx_debug() | opts->debug;
+   c->debug2 = debug_get_option_sgx_debug2() | opts->debug2;
    c->nir = nir;
    c->opts = opts;
    c->vary = vary;

@@ -130,15 +130,16 @@ TEST_F(sgx2_operator_test, int_of_float_is_floor_of_magnitude_times_sign)
       "limm r2, #2147483647 [skipinv]\n"
       "and r4, r0, r2 [skipinv]\n"
       "ffrc r0, r4, r4 [h2=0 h9_11=7]\n"
-      "fsub r2, r4, r0\n"
-      "or r0, pa2, #0 [skipinv]\n"
+      /* (fsub and both fmuls write the pair of an operand they read last: s2_inplace_ok) */
+      "fsub r0, r4, r0\n"
+      "or r2, pa2, #0 [skipinv]\n"
       "limm r4, #1602224128 [skipinv]\n"
-      "fmul r6, r0, r4.x\n"
-      "limm r0, #3212836864 [skipinv]\n"
-      "fmax r4, r6, r0.x\n"
-      "limm r0, #1065353216 [skipinv]\n"
-      "fmin r6, r4, r0.x\n"
-      "fmul r0, r2, r6 [h7_8=1]\n";
+      "fmul r2, r2, r4.x\n"
+      "limm r4, #3212836864 [skipinv]\n"
+      "fmax r6, r2, r4.x\n"
+      "limm r2, #1065353216 [skipinv]\n"
+      "fmin r4, r6, r2.x\n"
+      "fmul r0, r0, r4 [h7_8=1]\n";
    EXPECT_EQ(text().substr(0, expected.size()), expected);
 }
 

@@ -5906,6 +5906,9 @@ nicheck_nir_hash(const nir_shader *nir)
    return hash;
 }
 
+/* a probe (sgx_compiler.h dep_temps_reg): the lowest register of a dependent read's temporaries */
+#define SGX_DEP_TEMPS_REG_ENV "SGX_DEP_TEMPS_REG"
+
 static bool
 compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                          nir_shader *orig, const struct sgx_varyings *fs_vary,
@@ -6476,6 +6479,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          opts.dep_variant = SGX_DEP_VARIANT_STATE_FIRST;
          if (getenv("SGX_DEP_STATE_REG"))
             opts.dep_state_reg = (unsigned)atoi(getenv("SGX_DEP_STATE_REG"));
+         if (getenv(SGX_DEP_TEMPS_REG_ENV))
+            opts.dep_temps_reg = (unsigned)atoi(getenv(SGX_DEP_TEMPS_REG_ENV));
          if (getenv("SGX_DEP_STATE_PA")) {
             opts.dep_state_in_pa = true;
             opts.dep_state_pa = (unsigned)atoi(getenv("SGX_DEP_STATE_PA"));

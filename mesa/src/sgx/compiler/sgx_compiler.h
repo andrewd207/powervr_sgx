@@ -129,6 +129,9 @@ struct sgx_compile_options {
    /* SGX_COMPILER_DEBUG flags (sgx_priv.h enum sgx_debug) added to the environment's: a test
     * turns one change off for one compile */
    uint64_t debug;
+   /* SGX_COMPILER_DEBUG2 flags (sgx_priv.h enum sgx_debug2), the same way: the second word, the
+    * first's 64 bits being taken */
+   uint64_t debug2;
    /* code for the SGX530 (ISA.md "SGX530"): the float 3-source and dot
     * classes with h21 (a count) set, repeats only where every operand
     * steps, two-source min/max, sqrt and saturate lowered, and none of
@@ -348,6 +351,9 @@ struct sgx_compile_options {
    /* probes of where the smp reads its state: temporaries from this register on (0: wherever
     * they fit), or a pa quad starting at dep_state_pa */
    unsigned dep_state_reg;
+   /* a probe (SGX_DEP_TEMPS_REG=N): a dependent read's run of four temporaries (s2_dep_temps_ok)
+    * is not placed below rN, to tell whether smp numbers an r destination by register or by pair */
+   unsigned dep_temps_reg;
    bool dep_state_in_pa;
    unsigned dep_state_pa;
    /* the state words in sa registers the driver fills per draw (a secondary program), from

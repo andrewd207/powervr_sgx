@@ -45,6 +45,11 @@ constexpr unsigned TEST_GROUP_K = 2044;
 
 static std::vector<std::string> vertex_movi_hazards(const std::string &text);
 
+/* a test whose expected text names registers for another feature keeps the allocation it was
+ * written for: no destination takes the pair of an operand its word reads last
+ * (SGX_COMPILER_DEBUG2=noinplace; floor_fract and the tests before it show that rule) */
+#define PIN_REGISTERS() (extra_opts.debug2 |= SGX_DBG2_NO_INPLACE)
+
 class sgx2_compile_test : public ::testing::Test {
  protected:
    /* options a test sets before compile() */
@@ -159,6 +164,7 @@ class sgx2_compile_test : public ::testing::Test {
 
    void expect_text(const char *expected)
    {
+      PIN_REGISTERS();
       ASSERT_TRUE(compile()) << out.log;
       std::string t = text();
       EXPECT_EQ(t, std::string(expected));
@@ -648,6 +654,7 @@ TEST_F(sgx2_compile_test, scalar_constant_is_one_broadcast_register)
    EXPECT_EQ(text(), program(
       "limm r0, #1056964608 [skipinv]\n"
       "fmul r2, pa0, r0.x\n"
+      /* (not in r0: lane 1 would read r0.x, which lane 0 writes; s2_inplace_lane_clash) */
       "fmul r4, pa2, r0.x\n"
       "pck pa0, r2.zyxw, r4\n"
       "or o0, pa0, #0 [skipinv end_guess]\n"
@@ -671,8 +678,8 @@ TEST_F(sgx2_compile_test, swizzled_source_copy_is_reused)
       "or r0, pa1, #0 [skipinv]\n"
       "or r1, pa0, #0 [skipinv]\n"
       "fma r2, r0, pa2, pa4\n"
-      "fma r4, r0, pa4, pa2\n"
-      "fmul r0, r2, r4\n"
+      "fma r0, r0, pa4, pa2\n"
+      "fmul r0, r2, r0\n"
       /* the colour's x, y are read where they are; only its constants take a pair */
       "limm r2, #0 [skipinv]\n"
       "limm r3, #1065353216 [skipinv]\n"
@@ -710,6 +717,7 @@ TEST_F(sgx2_compile_test, swizzled_ffma_of_three_lanes_masks_its_last_pair)
  * class 0x03 multiply-adds; the second ffma's factor is still in i0 */
 TEST_F(sgx2_compile_test, swizzled_ffma_is_a_staged_multiply_add)
 {
+   PIN_REGISTERS();
    nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
    nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
    nir_variable *z = varying("z", 4, VARYING_SLOT_VAR2);
@@ -786,6 +794,7 @@ TEST_F(sgx2_compile_test, iregs_chain_is_four_lane_words)
 /* class 0x01 reads a swizzle that crosses pairs through srcb's lane selects: no copy */
 TEST_F(sgx2_compile_test, swizzled_source_is_read_through_lane_selects)
 {
+   PIN_REGISTERS();
    nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
    nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
    nir_variable *z = varying("z", 4, VARYING_SLOT_VAR2);
@@ -864,6 +873,9 @@ TEST_F(sgx2_compile_test, rcp)
    EXPECT_EQ(out.code[out.n_code - 2], word(PCK_R0_R2_BGRA_LO, PCK_PA0_HI));
 }
 
+/* floor_fract's temporaries: 8 with SGX_COMPILER_DEBUG2=noinplace */
+#define FLOOR_FRACT_TEMPS 6u
+
 TEST_F(sgx2_compile_test, floor_fract)
 {
    nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
@@ -871,18 +883,19 @@ TEST_F(sgx2_compile_test, floor_fract)
    colour(nir_fadd(&b, nir_ffloor(&b, v), nir_ffract(&b, v)));
    ASSERT_TRUE(compile()) << out.log;
    EXPECT_EQ(text(), program(
+      /* each fsub and fadd writes the pair of the fraction it reads last (s2_inplace_ok) */
       "ffrc r0, pa0, pa0 [h2=0 h9_11=7]\n"
-      "fsub r2, pa0, r0\n"
-      "ffrc r0, pa0, pa0 [h2=0 h9_11=7]\n"
-      "fadd r4, r2, r0\n"
-      "ffrc r0, pa2, pa2 [h2=0 h9_11=7]\n"
-      "fsub r2, pa2, r0\n"
-      "ffrc r0, pa2, pa2 [h2=0 h9_11=7]\n"
-      "fadd r6, r2, r0\n"
-      "pck pa0, r4.zyxw, r6\n"
+      "fsub r0, pa0, r0\n"
+      "ffrc r2, pa0, pa0 [h2=0 h9_11=7]\n"
+      "fadd r0, r0, r2\n"
+      "ffrc r2, pa2, pa2 [h2=0 h9_11=7]\n"
+      "fsub r2, pa2, r2\n"
+      "ffrc r4, pa2, pa2 [h2=0 h9_11=7]\n"
+      "fadd r2, r2, r4\n"
+      "pck pa0, r0.zyxw, r2\n"
       "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
-   EXPECT_EQ(out.n_temps, 8u);
+   EXPECT_EQ(out.n_temps, FLOOR_FRACT_TEMPS);
 }
 
 TEST_F(sgx2_compile_test, compare_value)
@@ -1053,6 +1066,7 @@ TEST_F(sgx2_compile_test, loop_with_break_branches_back_to_its_head)
  */
 TEST_F(sgx2_compile_test, nested_loops)
 {
+   PIN_REGISTERS();
    nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
    nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
    nir_variable *acc = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
@@ -1266,6 +1280,7 @@ TEST_F(sgx2_compile_test, uniform_colour)
 
 TEST_F(sgx2_compile_test, uniform_times_varying)
 {
+   PIN_REGISTERS();
    nir_variable *u = var(nir_var_uniform, glsl_vec4_type(), "u", -1);
    nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
    colour(nir_fmul(&b, nir_load_var(&b, u), nir_load_var(&b, x)));
@@ -1362,6 +1377,7 @@ TEST_F(sgx2_compile_test, vertex_varying_and_vec2)
 
 TEST_F(sgx2_compile_test, vertex_mvp)
 {
+   PIN_REGISTERS();
    start_vertex();
    nir_variable *a = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
    nir_variable *m = var(nir_var_uniform, glsl_matrix_type(GLSL_TYPE_FLOAT, 4, 4), "u_mvp", -1);
@@ -1628,6 +1644,7 @@ TEST_F(sgx2_compile_test, uniform_immediates_past_the_values)
  * multiplies are by immediates */
 TEST_F(sgx2_compile_test, vertex_mvp_immediates)
 {
+   PIN_REGISTERS();
    static const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
    uint32_t bits[16];
 
@@ -2553,6 +2570,7 @@ TEST_F(sgx2_compile_test, texture_sample_times_const)
  * alpha is left as it is */
 TEST_F(sgx2_compile_test, texture_srgb_decode)
 {
+   PIN_REGISTERS();
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
    nir_variable *smp = var(nir_var_uniform,
       glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
@@ -2621,6 +2639,7 @@ TEST_F(sgx2_compile_test, texture_srgb_decode)
  * is decoded, and both texels are unpacked from packed U8 (two samples) */
 TEST_F(sgx2_compile_test, texture_srgb_decode_unit_one_only)
 {
+   PIN_REGISTERS();
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
    nir_variable *uw = varying("uw", 2, VARYING_SLOT_VAR1);
    nir_variable *s0 = var(nir_var_uniform,
@@ -3105,7 +3124,8 @@ TEST_F(sgx2_dep_wrap_test, reads_of_five_units_refused)
 }
 
 /* a dependent read writes its texel over its coordinate's first register: it does not take pa0
- * when the varying there is read after it */
+ * when the varying there is read after it: its F32 texel goes to four temporaries
+ * (s2_dep_temps_ok), or with SGX_COMPILER_DEBUG=nodeptemps to the pair past the iterations */
 TEST_F(sgx2_dep_wrap_test, pa0_kept_for_a_varying_read_after_the_read)
 {
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
@@ -3119,8 +3139,24 @@ TEST_F(sgx2_dep_wrap_test, pa0_kept_for_a_varying_read_after_the_read)
    nir_def *tx = tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0));
    colour(nir_fmul(&b, tx, nir_channel(&b, nir_load_var(&b, uv), 0)));
    ASSERT_TRUE(compile()) << out.log;
+   EXPECT_NE(text().find("smp.2d r"), std::string::npos) << text();
+   EXPECT_EQ(text().find("smp.2d pa"), std::string::npos) << text();
+   const unsigned pa_temps = out.n_pa;
+
+   sgx_shader_free(&out);
+   compiled = false;
+   ralloc_free(b.shader);
+   b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, sgx_nir_options(), "test");
+   extra_opts.debug = SGX_DBG_NO_DEP_TEMPS;
+   uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   smp = var(nir_var_uniform,
+             glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   tx = tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0));
+   colour(nir_fmul(&b, tx, nir_channel(&b, nir_load_var(&b, uv), 0)));
+   ASSERT_TRUE(compile()) << out.log;
    EXPECT_NE(text().find("smp.2d pa2, pa2"), std::string::npos) << text();
    EXPECT_EQ(text().find("smp.2d pa0"), std::string::npos) << text();
+   EXPECT_GT(out.n_pa, pa_temps) << text();
 }
 
 /*
@@ -4431,6 +4467,12 @@ TEST_F(sgx2_invariance_test, shared_position_words_are_the_same)
  * temporaries, where the U8 unpack (nodepf32) took 118 and 14 */
 #define JELLY_FS_WORDS_MAX 67u
 #define JELLY_FS_TEMPS_MAX 10u
+/* ... and with each read's coordinate and texel in four temporaries (s2_dep_temps_ok): two more
+ * temporaries for four fewer pa (22, not 26), the same window of 36 */
+#define JELLY_FS_DEP_TEMPS_MAX 12u
+#define JELLY_FS_DEP_PA 22u
+#define JELLY_FS_WINDOW_MAX 36u
+#define JELLY_DRV_WINDOW_ALIGN_REGS 4u /* the driver asks for the window in fours */
 #define JELLY_TIME 1.733f
 /* the units' state words as sm_jelly's draws have them (the textures' sizes and addresses aside) */
 #define JELLY_T0 0x07fe0090u
@@ -4500,6 +4542,21 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_size)
    EXPECT_EQ(count_of(s, "smp.2d"), 2u) << s;
    EXPECT_EQ(count_of(s, "[h12_15=12]"), 2u) << s;
    EXPECT_EQ(s.find("shr r"), std::string::npos) << s;
+   EXPECT_LE(out.n_code, JELLY_FS_WORDS_MAX) << s;
+   EXPECT_LE(out.n_temps, JELLY_FS_DEP_TEMPS_MAX) << s;
+   EXPECT_EQ(out.n_pa, JELLY_FS_DEP_PA) << s;
+   EXPECT_EQ(count_of(s, "smp.2d r"), 2u) << s;
+   EXPECT_LE(ALIGN_POT(out.n_temps + out.n_pa, JELLY_DRV_WINDOW_ALIGN_REGS), JELLY_FS_WINDOW_MAX) << s;
+}
+
+/* SGX_COMPILER_DEBUG=nodeptemps: the program as it was, its texels in pa */
+TEST_F(sgx2_jelly_test, jellyfish_fragment_size_nodeptemps)
+{
+   extra_opts.debug = SGX_DBG_NO_DEP_TEMPS;
+   ASSERT_TRUE(compile_jellyfish(false)) << out.log;
+   std::string s = text();
+
+   EXPECT_EQ(count_of(s, "smp.2d r"), 0u) << s;
    EXPECT_LE(out.n_code, JELLY_FS_WORDS_MAX) << s;
    EXPECT_LE(out.n_temps, JELLY_FS_TEMPS_MAX) << s;
 }
@@ -4618,11 +4675,12 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_hoisted)
  * own (SGX_COMPILER_DEBUG=nocopypa, nocopylanes, nodephwclamp), gives back its words */
 class sgx2_jelly_switch_test : public sgx2_jelly_test {
  protected:
+   /* (the pa form, nodeptemps, whose coordinate copies and clamps these switches undo) */
    std::string compile_off(uint64_t debug)
    {
       extra_opts.sec_sa = true;
       extra_opts.hoist_uniforms = true;
-      extra_opts.debug = debug;
+      extra_opts.debug = debug | SGX_DBG_NO_DEP_TEMPS;
       EXPECT_TRUE(compile_jellyfish(true)) << out.log;
       std::string s = text();
 
@@ -4683,9 +4741,11 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_trimmed)
 }
 
 /* wdfsink: the words that need nothing of the caustics read go between its smp and its wdf; the
- * program keeps its words, and nothing between them reads or writes the read's pa run */
+ * program keeps its words, and nothing between them reads or writes the read's pa run (the
+ * pa form, nodeptemps: a read into temporaries is not sunk) */
 TEST_F(sgx2_jelly_test, jellyfish_fragment_wdf_sink)
 {
+   extra_opts.debug = SGX_DBG_NO_DEP_TEMPS;
    ASSERT_TRUE(compile_jellyfish(true)) << out.log;
    const unsigned words = out.n_code;
    std::string plain = text();
@@ -4696,7 +4756,7 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_wdf_sink)
    ralloc_free(b.shader);
    b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, sgx_nir_options(), "test");
    extra_opts = {};
-   extra_opts.debug = SGX_DBG_WDF_SINK;
+   extra_opts.debug = SGX_DBG_WDF_SINK | SGX_DBG_NO_DEP_TEMPS;
    ASSERT_TRUE(compile_jellyfish(true)) << out.log;
    std::string s = text();
    size_t smp = s.find("smp.2d"), wdf = s.find("wdf");
@@ -4723,6 +4783,102 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
       EXPECT_LT(out.sec_sa_node[k], 0) << k;
    EXPECT_EQ(out.n_hoist, 0u);
    EXPECT_EQ(out.uniform_dwords_read, 1u);
+}
+
+/* the jellyfish program as the driver compiles it (sm_jelly's draws, 2026-12-18): the trimmed
+ * layout, colorMap the PDS's merged sample, the time terms and literals in the secondary's sa,
+ * and the pa0 form allowed (SGX_DEP_PA0's default). The caustics read takes its coordinate and
+ * texel in four temporaries (nodeptemps: four pa past the texel), the scale of each byte is
+ * written in place, words write the pair of an operand they read for the last time
+ * (noinplace), and vFresnel.r is copied once for its square (nopacopycache: once for each
+ * operand). On a31-cmb7 it was 22 words, 10 temporaries and 20 pa, a window of 32 */
+#define JELLY_DRV_WORDS_MAX 20u
+#define JELLY_DRV_TEMPS_MAX 8u
+#define JELLY_DRV_PA 16u
+#define JELLY_DRV_WINDOW_MAX 24u /* the stock's is about 20; past 24 a dependent read slows */
+#define JELLY_DRV_NODEPTEMPS_PA 20u
+#define JELLY_DRV_FRESNEL_PA ", pa3, #0"
+
+class sgx2_jelly_driver_test : public sgx2_jelly_test {
+ protected:
+   std::string compile_driver_form(uint64_t debug, uint64_t debug2)
+   {
+      vary_edit = [](struct sgx_varyings *vary) {
+         trim_varying(vary, "vWorld", TRIM_WORLD_COMPS);
+         trim_varying(vary, "vFresnel", TRIM_FRESNEL_COMPS);
+         ASSERT_TRUE(sgx_pack_varyings(vary, true));
+      };
+      extra_opts.sec_sa = true;
+      extra_opts.hoist_uniforms = true;
+      extra_opts.dep_pa0 = true;
+      extra_opts.debug = debug;
+      extra_opts.debug2 = debug2;
+      EXPECT_TRUE(compile_jellyfish(true)) << out.log;
+      std::string s = text();
+
+      if (getenv("SGX2_TEST_VERBOSE"))
+         fprintf(stderr, "%u words, %u temps, %u pa\n%s", out.n_code, out.n_temps, out.n_pa,
+                 s.c_str());
+      return s;
+   }
+   unsigned window() const
+   {
+      return ALIGN_POT(out.n_temps + out.n_pa, JELLY_DRV_WINDOW_ALIGN_REGS);
+   }
+};
+
+TEST_F(sgx2_jelly_driver_test, window_is_24)
+{
+   std::string s = compile_driver_form(0, 0);
+
+   EXPECT_EQ(count_of(s, "smp.2d r"), 1u) << s;
+   EXPECT_EQ(out.n_pa, JELLY_DRV_PA) << s;
+   EXPECT_LE(out.n_temps, JELLY_DRV_TEMPS_MAX) << s;
+   EXPECT_LE(out.n_code, JELLY_DRV_WORDS_MAX) << s;
+   EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_FRESNEL_PA), 1u) << s;
+}
+
+/* SGX_COMPILER_DEBUG=nodeptemps: the read's coordinate and texel in four pa past the texel */
+TEST_F(sgx2_jelly_driver_test, nodeptemps_reads_into_pa)
+{
+   std::string s = compile_driver_form(SGX_DBG_NO_DEP_TEMPS, 0);
+
+   EXPECT_EQ(count_of(s, "smp.2d r"), 0u) << s;
+   EXPECT_EQ(count_of(s, "smp.2d pa16, pa16"), 1u) << s;
+   EXPECT_EQ(out.n_pa, JELLY_DRV_NODEPTEMPS_PA) << s;
+   EXPECT_GT(window(), JELLY_DRV_WINDOW_MAX) << s;
+}
+
+/* SGX_COMPILER_DEBUG2=noinplace: no word writes the pair of an operand it reads last, so the
+ * program takes more temporaries for the same words */
+TEST_F(sgx2_jelly_driver_test, noinplace_takes_more_temporaries)
+{
+   std::string s = compile_driver_form(0, SGX_DBG2_NO_INPLACE);
+
+   EXPECT_GT(out.n_temps, JELLY_DRV_TEMPS_MAX) << s;
+   EXPECT_LE(out.n_code, JELLY_DRV_WORDS_MAX) << s;
+   EXPECT_GT(window(), JELLY_DRV_WINDOW_MAX) << s;
+}
+
+/* SGX_COMPILER_DEBUG2=notexbudget: the scheduler aims for a window of 28 less the iterated pa
+ * (16 temporaries here), so it keeps an order whose alpha pair lives across the texel's words */
+TEST_F(sgx2_jelly_driver_test, notexbudget_keeps_a_wider_order)
+{
+   std::string s = compile_driver_form(0, SGX_DBG2_NO_TEX_BUDGET);
+
+   EXPECT_GT(out.n_temps, JELLY_DRV_TEMPS_MAX) << s;
+   EXPECT_EQ(out.n_pa, JELLY_DRV_PA) << s;
+   EXPECT_GT(window(), JELLY_DRV_WINDOW_MAX) << s;
+}
+
+/* SGX_COMPILER_DEBUG=nopacopycache: vFresnel.r copied for each of its square's operands */
+TEST_F(sgx2_jelly_driver_test, nopacopycache_copies_twice)
+{
+   std::string s = compile_driver_form(SGX_DBG_NO_PA_COPY_CACHE, 0);
+
+   EXPECT_EQ(count_of(s, JELLY_DRV_FRESNEL_PA), 2u) << s;
+   EXPECT_GT(out.n_code, JELLY_DRV_WORDS_MAX) << s;
 }
 
 /* sm_jelly's gradient.frag (mediump), the background every pixel runs:

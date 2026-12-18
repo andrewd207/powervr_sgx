@@ -149,6 +149,7 @@ struct sgx_sample {
 
 struct sgx_ctx {
    uint64_t debug; /* enum sgx_debug */
+   uint64_t debug2; /* enum sgx_debug2 */
    struct nir_shader *nir;
    const struct sgx_compile_options *opts;
    const struct sgx_varyings *vary;
@@ -398,16 +399,33 @@ enum sgx_debug {
    SGX_DBG_NO_COPY_PA = BITFIELD64_BIT(60),
    SGX_DBG_NO_COPY_LANES = BITFIELD64_BIT(61),
    SGX_DBG_WDF_SINK = BITFIELD64_BIT(62),
+   SGX_DBG_NO_DEP_TEMPS = BITFIELD64_BIT(63),
    SGX_DBG_NO_PA_COPY_CACHE = BITFIELD64_BIT(51),
    SGX_DBG_REMAT_EVERY_USE = BITFIELD64_BIT(52),
    SGX_DBG_NO_TEX_COLOR = BITFIELD64_BIT(16),
    SGX_DBG_NO_PACKED_COLOR = BITFIELD64_BIT(17),
 };
 
+/* SGX_COMPILER_DEBUG2: the switches past the first word's 64 */
+enum sgx_debug2 {
+   /* USSE2: an instruction's destination never takes a pair one of its own operands reads for
+    * the last time (s2_place) */
+   SGX_DBG2_NO_INPLACE = BITFIELD64_BIT(0),
+   /* USSE2: a program with dependent reads is scheduled for fewer temporaries only past the
+    * window of 28 less its iterated pa, as other programs are (s2_sched_budget) */
+   SGX_DBG2_NO_TEX_BUDGET = BITFIELD64_BIT(1),
+};
+
 static inline bool
 sgx_debug(const struct sgx_ctx *c, uint64_t flag)
 {
    return (c->debug & flag) != 0;
+}
+
+static inline bool
+sgx_debug2(const struct sgx_ctx *c, uint64_t flag)
+{
+   return (c->debug2 & flag) != 0;
 }
 
 static inline unsigned

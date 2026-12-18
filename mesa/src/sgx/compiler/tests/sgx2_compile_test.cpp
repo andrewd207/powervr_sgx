@@ -762,7 +762,8 @@ TEST_F(sgx2_compile_test, select_is_arithmetic)
    EXPECT_EQ(t.find("sel "), std::string::npos) << t;
    EXPECT_NE(t.find("testmask.fsub.lt"), std::string::npos) << t;
    EXPECT_EQ(t.find("testmask.fsub.ne"), std::string::npos) << t;
-   EXPECT_NE(t.find("fma "), std::string::npos) << t;
+   /* the blend: fma words, or an fmad4 chain in the internal registers (iregs) */
+   EXPECT_TRUE(t.find("fma ") != std::string::npos || t.find("fmad4 ") != std::string::npos) << t;
 }
 
 /* an index test made from a uniform and a constant (an indexed array's

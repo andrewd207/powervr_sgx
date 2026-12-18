@@ -8088,12 +8088,23 @@ s2_dump(struct s2_ctx *s, const struct sgx_shader *out)
 /* ------------------------------------------------------------------------
  * entry */
 
+/*
+ * vec4 chains in the internal registers (iregs): on unless SGX_COMPILER_DEBUG=noiregs, since the
+ * tablet ran them (2026-12-18: the o0 probes of every form, and dEQP); opts.iregs and =iregs
+ * turn them on over noiregs
+ */
+static bool
+s2_iregs_on(struct sgx_ctx *c)
+{
+   return c->opts->iregs || sgx_debug(c, SGX_DBG_IREGS) || !sgx_debug(c, SGX_DBG_NO_IREGS);
+}
+
 static int
 s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
 {
    struct s2_ctx s = {.c = c, .lean = lean};
    s.pair_sa = c->opts->pair_sa || sgx_debug(c, SGX_DBG_PAIR_SA);
-   s.iregs = (c->opts->iregs || sgx_debug(c, SGX_DBG_IREGS)) && !(lean & S2_LEAN_NO_IREGS_FLAG);
+   s.iregs = s2_iregs_on(c) && !(lean & S2_LEAN_NO_IREGS_FLAG);
    s.iregs_cross = sgx_debug(c, SGX_DBG_IREGS_CROSS);
    s.texel_colour = -1;
    s.dep_colour_pa = -1;
@@ -8214,7 +8225,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
 
    int ret = s2_compile_try(c, out, 0);
    /* iregs: the program without them too, the better kept */
-   if (c->stage == MESA_SHADER_FRAGMENT && (c->opts->iregs || sgx_debug(c, SGX_DBG_IREGS))) {
+   if (c->stage == MESA_SHADER_FRAGMENT && s2_iregs_on(c)) {
       struct sgx_shader alt = in;
       bool failed = ret || c->failed;
       c->failed = false;

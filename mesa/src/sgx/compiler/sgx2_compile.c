@@ -36,8 +36,8 @@
  * words follow one another with no nops between a write and a read.
  *
  * What is not known fails the compile with the reason in the log: the select
- * (class 0x05), indexed uniforms, textures, loops, discard (unless
- * SGX_COMPILER_DEBUG=killp1) and clip distances. There is no fallback.
+ * (class 0x05), indexed uniforms, textures, loops, more than one discard (or one
+ * outside straight-line code) and clip distances. There is no fallback.
  */
 
 #include <math.h>
@@ -584,9 +584,9 @@ struct s2_ctx {
    uint8_t *iv_internal;
    unsigned *iv_last;
    int ireg_owner[S2_IREGS_POOL];
-   /* discard: killp1 (the stock form, SGX_COMPILER_DEBUG=killp1), the program has a
+   /* discard: compiled (not SGX_COMPILER_DEBUG=nodiscard), the program has a
     * discard, how many the shader has, and whether its body is one block */
-   bool killp1, discards, straight;
+   bool discard_on, discards, straight;
    unsigned n_discards;
 };
 
@@ -3292,7 +3292,7 @@ static bool
 s2_cmp_only_for_discard(struct s2_ctx *s, nir_alu_instr *alu)
 {
    enum sgx2_isa_test_cond cond;
-   if (!s->killp1 || !s2_cmp_cond(alu->op, &cond) || alu->def.num_components != 1)
+   if (!s->discard_on || !s2_cmp_cond(alu->op, &cond) || alu->def.num_components != 1)
       return false;
    nir_legacy_alu_dest ld = nir_legacy_chase_alu_dest(&alu->def);
    if (!ld.dest.is_ssa || ld.fsat)
@@ -4580,13 +4580,13 @@ static void s2_test_p(struct s2_ctx *s, unsigned pdst, enum sgx2_isa_test_cond c
                       struct s2_ref a, struct s2_ref b);
 
 /*
- * A discard, with SGX_COMPILER_DEBUG=killp1: the stock compiler's form, a test
- * writing the keep predicate p1 (the inverted condition) and a nop at the
- * feedback point (usse2-isa.md "discard"). The SGX545's draw-time builder
- * replaces that nop with atst8 predicated on p1 and splits the program into
- * two phases, a false predicate killing the pixel; whether the SGX544's p1
- * test or a replacement of the nop kills is not settled, so the default still
- * refuses the discard. One discard in a straight-line fragment program so far.
+ * A discard: the stock compiler's form, a test writing the keep predicate p1 (the
+ * inverted condition) and a nop at the feedback point (usse2-isa.md "discard").
+ * s2_finish puts the kill, (p1) atst8 pa0, pa0 [end], before that nop and splits the
+ * program into two phases there, as the stock driver does on the SGX544: the atst8's end
+ * ends phase 0, a false p1 kills the pixel, and phase 1 (after the nop, which never runs)
+ * is the rest. One discard in a straight-line fragment program so far;
+ * SGX_COMPILER_DEBUG=nodiscard refuses every discard.
  */
 static void
 s2_emit_discard(struct s2_ctx *s, nir_intrinsic_instr *in)
@@ -4595,13 +4595,19 @@ s2_emit_discard(struct s2_ctx *s, nir_intrinsic_instr *in)
    bool cond = in->intrinsic == nir_intrinsic_terminate_if ||
                in->intrinsic == nir_intrinsic_demote_if;
 
-   if (!s->killp1) {
-      sgx_fail(c, "USSE2: discard (whether the p1 test kills the pixel is not known)");
+   if (!s->discard_on) {
+      sgx_fail(c, "USSE2: discard (refused: nodiscard, the option or SGX_COMPILER_DEBUG)");
       return;
    }
    if (!s->straight || s->n_discards != 1 || c->stage != MESA_SHADER_FRAGMENT) {
-      sgx_fail(c, "USSE2: discard with killp1: only one discard in a straight-line "
+      sgx_fail(c, "USSE2: discard: only one discard in a straight-line "
                   "fragment program is supported");
+      return;
+   }
+   /* LOUD STUB: with the blend epilogue the draw is not punch-through (the SGX545 takes pass
+    * type 2 there); the SGX544's form was not observed */
+   if (c->opts->blend.enable) {
+      sgx_fail(c, "USSE2: discard with blending: its pass type is not known on the SGX544");
       return;
    }
    if (cond) {
@@ -8528,6 +8534,123 @@ s2_movi_gaps(struct s2_ctx *s)
    }
 }
 
+/*
+ * A discarding pixel program's layout, the stock driver's on the SGX544 (the stock-mini
+ * session 3 observation, 2026-12-18; usse2-isa.md "discard"):
+ *    phas.i #<phase 1>, #<temporaries / 4> [wait=1]
+ *    phase 0: the program up to the keep test into p1
+ *    (p1) atst8 pa0, pa0, sa<k>, sa<k + 1> [end]     h18 ends phase 0: p1 false kills
+ *    nop                                             the feedback nop, never run
+ *    phase 1: the rest, its colour move to o0 without end
+ *    phas.i #0, #0 [end wait=7]
+ * The phase-0 pc counts from the task's code base, so the compiler writes phase 1's index in
+ * the program and the uploader adds where the program lands (sgx_shader.phase1). No pcoeff and
+ * no depth plane. The atst8's colour is pa0 as its source and destination, as stock's.
+ */
+#define S2_KILL_COLOUR_PA     0u
+#define S2_KILL_PHASE0_WAIT   1u
+#define S2_KILL_END_WAIT      7u
+/* the two sa words the atst8 reads: sa3 and sa4 as stock, unless the program uses them */
+#define S2_KILL_SA_STOCK      3u
+#define S2_KILL_SA_WORDS      2u
+#define S2_SA_REGS            (S2_SA_LAST_REG + 1)
+
+static void
+s2_kill_sa_mark(BITSET_WORD *used, const struct s2_ref *r)
+{
+   if (r->file == S2_SA && r->n < S2_SA_REGS)
+      BITSET_SET(used, r->n);
+}
+
+/* the first of the kill's two sa registers: sa3 when the program names neither sa3 nor sa4
+ * (stock's), else the two after the highest it names; -1 when none are left */
+static int
+s2_kill_sa(struct s2_ctx *s)
+{
+   BITSET_DECLARE(used, S2_SA_REGS) = {0};
+
+   list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+      s2_kill_sa_mark(used, &i->dst);
+      for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
+         s2_kill_sa_mark(used, &i->src[k]);
+   }
+   for (unsigned k = 0; k < s->n_dep_sa && s->dep_sa_base + k < S2_SA_REGS; k++)
+      BITSET_SET(used, s->dep_sa_base + k);
+   for (unsigned j = 0; j < s->n_lits; j++)
+      if (s->lit_reg[j] < S2_SA_REGS)
+         BITSET_SET(used, s->lit_reg[j]);
+   for (unsigned k = 0; k < SGX_MAX_CONST_K; k++)
+      if (s->sa_of_k[k] && s->sa_of_k[k] - 1u < S2_SA_REGS)
+         BITSET_SET(used, s->sa_of_k[k] - 1u);
+   if (!BITSET_TEST_RANGE(used, S2_KILL_SA_STOCK, S2_KILL_SA_STOCK + S2_KILL_SA_WORDS - 1))
+      return S2_KILL_SA_STOCK;
+   int last = BITSET_LAST_BIT(used); /* one past the highest */
+   return last + S2_KILL_SA_WORDS <= S2_SA_REGS ? last : -1;
+}
+
+/*
+ * Whether a value phase 0 leaves in a temporary or an internal register is read in phase 1.
+ * The pa registers survive a phase (the SGX545's vertex programs pass values through them
+ * from one phase to the next; stock's discard program reads its texel's pa in phase 1), but
+ * nothing says the temporaries do: phas.i gives the next phase a temporary count of its own.
+ * Such a program is refused rather than run on a guess.
+ */
+static const char *
+s2_kill_crossing(struct s2_ctx *s, const struct s2_ins *fb)
+{
+   if (s->n_spill_slots)
+      return "it spills";
+   s2_liveness(s);
+   unsigned nv = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
+   for (unsigned v = 0; v < nv; v++) {
+      const struct s2_vreg *r = s2_vreg(s, v);
+      for (unsigned j = 0; j < DIV_ROUND_UP(r->size, S2_LANES); j++)
+         if (r->pfirst[j] >= 0 && r->pfirst[j] < (int)fb->ip && r->plast[j] > (int)fb->ip)
+            return "a temporary phase 0 writes is read in phase 1";
+   }
+   bool live[SGX2_ISA_I_REGS] = {false};
+   bool after = false;
+   list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+      if (i == fb) {
+         after = true;
+         continue;
+      }
+      for (unsigned k = 0; after && k < ARRAY_SIZE(i->src); k++)
+         if (i->src[k].file == S2_I && i->src[k].n < SGX2_ISA_I_REGS && live[i->src[k].n])
+            return "an internal register phase 0 writes is read in phase 1";
+      if (i->dst.file == S2_I && i->dst.n < SGX2_ISA_I_REGS)
+         live[i->dst.n] = !after;
+   }
+   return NULL;
+}
+
+static uint64_t
+s2_phas_word(unsigned pc, unsigned temps, unsigned wait, bool end)
+{
+   struct sgx2_isa_instr in = {
+      .opc = end ? SGX2_ISA_OPC_PHAS_I_END : SGX2_ISA_OPC_PHAS_I,
+      .target = (int32_t)pc,
+      .temps4 = (uint8_t)DIV_ROUND_UP(temps, SGX2_ISA_PHAS_TEMPS_PER_UNIT),
+      .wait = (uint8_t)wait,
+   };
+   return sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
+}
+
+static uint64_t
+s2_atst8_word(unsigned kill_sa)
+{
+   struct sgx2_isa_instr in = {
+      .opc = SGX2_ISA_OPC_ATST8,
+      .pred = SGX2_ISA_PRED2_P1,
+      .end_guess = true,
+   };
+   in.dst = (struct sgx2_isa_src){.file = SGX2_ISA_FILE_PA, .num = S2_KILL_COLOUR_PA};
+   in.src[0] = (struct sgx2_isa_src){.file = SGX2_ISA_FILE_PA, .num = S2_KILL_COLOUR_PA};
+   in.src[1] = (struct sgx2_isa_src){.file = SGX2_ISA_FILE_SA, .num = kill_sa};
+   in.src[2] = (struct sgx2_isa_src){.file = SGX2_ISA_FILE_SA, .num = kill_sa + 1};
+   return sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
+}
+
 static int
 s2_finish(struct s2_ctx *s, struct sgx_shader *out)
 {
@@ -8552,23 +8675,43 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
     * program"; sgx2.xml has no form for that emit yet). Branch targets are
     * relative, so the words around it move nothing.
     */
+   /* a discard: two phases around the kill (s2_kill_sa above) */
+   bool kill = frag && s->discards;
+   int kill_sa = -1;
+   unsigned phase1 = 0;
+
+   if (kill) {
+      const struct s2_ins *fb = NULL;
+      list_for_each_entry (struct s2_ins, i, &s->ins, link)
+         if (i->feedback)
+            fb = i;
+      const char *why = fb ? s2_kill_crossing(s, fb) : "it has no feedback point";
+      if (!why && (kill_sa = s2_kill_sa(s)) < 0)
+         why = "no two sa registers are left for the kill's test words";
+      if (why) {
+         sgx_fail(c, "USSE2: discard: not split into two phases: %s", why);
+         return -1;
+      }
+   }
    if (frag) {
+      /* (a discard's phas.i, written once phase 1's place and the temporaries are known) */
       struct sgx2_isa_instr start = {.opc = SGX2_ISA_OPC_FA440700};
       util_dynarray_append_typed(&code, uint64_t,
                                  sgx2_isa_encode(&start, SGX2_ISA_CORE_SGX544));
    }
 
-   /* where each label lands */
+   /* where each label lands (the kill is a word before the feedback nop) */
    unsigned at = util_dynarray_num_elements(&code, uint64_t);
    list_for_each_entry (struct s2_ins, i, &s->ins, link) {
       if (i->kind == S2_INS_LABEL)
          label_at[i->label] = at;
       else
-         at++;
+         at += kill && i->feedback ? 2 : 1;
    }
 
-   /* the move to o0 ends a non-blended pixel program: h18 on that word */
-   if (frag && !c->opts->blend.enable && s->colour_out)
+   /* the move to o0 ends a non-blended pixel program: h18 on that word (a discarding program
+    * ends on its closing phas.i instead) */
+   if (frag && !c->opts->blend.enable && s->colour_out && !kill)
       s->colour_out->in.end_guess = true;
 
    int run = -1;
@@ -8588,10 +8731,16 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          break;
       default:
          if (i->feedback) {
+            /* the kill ends phase 0; the nop after it never runs; phase 1 follows */
             run = -1;
-            s2_block(&blocks, SGX_BLOCK_FEEDBACK, 0, here, 1);
+            if (kill) {
+               util_dynarray_append_typed(&code, uint64_t, s2_atst8_word(kill_sa));
+               out->n_alu++;
+            }
+            s2_block(&blocks, SGX_BLOCK_FEEDBACK, 0, util_dynarray_num_elements(&code, uint64_t), 1);
             util_dynarray_append_typed(&code, uint64_t, s2_encode(s, i));
             out->n_alu++;
+            phase1 = util_dynarray_num_elements(&code, uint64_t);
             break;
          }
          if (run < 0) {
@@ -8612,11 +8761,28 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
       if (c->opts->blend.enable) {
          if (!s2_emit_blend(s, &code))
             return -1;
+      } else if (kill) {
+         util_dynarray_append_typed(&code, uint64_t, s2_phas_word(0, 0, S2_KILL_END_WAIT, true));
       } else if (!s->colour_out) {
          struct sgx2_isa_instr end = {.opc = SGX2_ISA_OPC_NOP, .end_guess = true};
          util_dynarray_append_typed(&code, uint64_t,
                                     sgx2_isa_encode(&end, SGX2_ISA_CORE_SGX544));
       }
+   }
+   /* phase 0's header: phase 1's index (relocated at upload) and the temporaries, which are
+    * the task's own (the stock program's header and DOUTU have the same count) */
+   if (kill) {
+      unsigned temps = MAX2(s->n_temps, ALIGN_POT(s->r_used, S2_LANES));
+
+      if (phase1 > SGX2_ISA_PHAS_PC_MAX ||
+          DIV_ROUND_UP(temps, SGX2_ISA_PHAS_TEMPS_PER_UNIT) > SGX2_ISA_PHAS_TEMPS4_MAX) {
+         sgx_fail(c, "USSE2: discard: phase 1 at %u or %u temporaries past phas.i's fields",
+                  phase1, temps);
+         return -1;
+      }
+      *util_dynarray_element(&code, uint64_t, 0) = s2_phas_word(phase1, temps, S2_KILL_PHASE0_WAIT, false);
+      out->phase1 = phase1;
+      out->kill_sa = kill_sa;
    }
 
    out->n_code = util_dynarray_num_elements(&code, uint64_t);
@@ -8839,7 +9005,7 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
    s.pair_sa = c->opts->pair_sa || sgx_debug(c, SGX_DBG_PAIR_SA);
    s.iregs = s2_iregs_on(c) && !(lean & S2_LEAN_NO_IREGS_FLAG);
    s.iregs_cross = sgx_debug(c, SGX_DBG_IREGS_CROSS);
-   s.killp1 = c->opts->killp1 || sgx_debug(c, SGX_DBG_KILLP1);
+   s.discard_on = !c->opts->no_discard && !sgx_debug(c, SGX_DBG_NO_DISCARD);
    s.texel_colour = -1;
    s.dep_colour_pa = -1;
    s.dep_raw_pa = -1;

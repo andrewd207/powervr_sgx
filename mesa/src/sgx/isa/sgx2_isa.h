@@ -417,6 +417,14 @@ enum sgx2_isa_fmt {
    SGX2_ISA_FMT_C10,
 };
 
+/* phas.i's fields (sgx2.xml): the pc l0-17, the temporaries in fours h0-7, the wait h8-9
+ * (h8-10 in phas.i [end]) */
+#define SGX2_ISA_PHAS_PC_MAX        GENMASK(17, 0)
+#define SGX2_ISA_PHAS_TEMPS4_MAX    GENMASK(7, 0)
+#define SGX2_ISA_PHAS_WAIT_MAX      GENMASK(1, 0)
+#define SGX2_ISA_PHAS_END_WAIT_MAX  GENMASK(2, 0)
+#define SGX2_ISA_PHAS_TEMPS_PER_UNIT 4u
+
 struct sgx2_isa_src {
    uint8_t file;   /* enum sgx2_isa_file */
    uint8_t fmt;    /* enum sgx2_isa_fmt: number bit 6 under test's fmt */
@@ -495,6 +503,8 @@ struct sgx2_isa_instr {
    bool swzf[4];   /* smlsi: the value is a swizzle */
    uint8_t lim[3]; /* smlsi */
    uint32_t imm;   /* limm, emit */
+   /* phas.i: target is the next phase's pc; its temporaries in fours and the wait */
+   uint8_t temps4, wait;
    /* emit */
    uint8_t tgt; /* the target, enum sgx2_emit_tgt (h14-15) */
    bool f10, f12, f13, f3_20;

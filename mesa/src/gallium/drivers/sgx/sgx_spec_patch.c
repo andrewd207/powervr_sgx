@@ -557,6 +557,7 @@ sgx_spec_patch_clear(struct sgx_spec_patch *t)
    t->n_relocs = 0;
    t->n_values = 0;
    t->n_out = 0;
+   t->phase1 = 0;
    t->shape = 0;
    t->ok = false;
 }

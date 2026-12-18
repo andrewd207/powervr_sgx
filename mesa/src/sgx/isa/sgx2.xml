@@ -3339,6 +3339,112 @@ complement flag ("1-x"). The enum names keep the SGX545's #ima8-* /
 	<pattern low="32" high="63">11111010010001000000011100000000</pattern>
 </bitset>
 
+<!--
+h20-22 = 4 with h18 set: phas.i, the SGX545's phase word (docs/ISA.md "Phases,
+visibility feedback and discard"). fa440700 above is phas.i #0, #0 [wait=7], a
+single-phase program's first word; it keeps its own name, so the two forms
+here leave it out: phas.i with h19 clear takes waits 0-3 only (h10 clear), and
+phas.i.end has h19 set.
+-->
+
+<bitset name="#phas-i" extends="#instruction">
+	<doc>
+		pc l0-17: the next phase's first instruction, counted in 8-byte
+		units from the task's code base (the heap's window, not the
+		program's buffer); temps4 h0-7: the next phase's temporaries in
+		fours; wait h8-10. Rate (h11-12), h13 and h14-17 are clear in every
+		word seen. Hardware (the stock discard program, the stock-mini
+		session 3 observation 2026-12-18): phase 0's word is wait 1 with
+		pc and temps4 set, the closing word phas.i #0, #0 [end wait=7].
+	</doc>
+	<field name="TARGET" low="0" high="17" type="uint"/>
+	<pattern low="18" high="31">00000000000000</pattern>
+	<field name="TEMPS4" low="32" high="39" type="uint"/>
+	<pattern low="43" high="49">0000000</pattern>
+	<pattern pos="50">1</pattern>
+	<pattern low="52" high="54">100</pattern>
+	<pattern pos="55">0</pattern>
+	<pattern low="56" high="58">010</pattern>
+	<pattern low="59" high="63">11111</pattern>
+	<encode>
+		<map name="TARGET">src->target</map>
+		<map name="TEMPS4">src->temps4</map>
+		<map name="WAIT">src->wait</map>
+	</encode>
+</bitset>
+
+<bitset name="phas.i" extends="#phas-i">
+	<doc>A phase that another follows (h19 clear), waits 0-3.</doc>
+	<display>
+		{NAME} #{TARGET}, #{TEMPS4} [wait={WAIT}]
+	</display>
+	<field name="WAIT" low="40" high="41" type="uint"/>
+	<pattern pos="42">0</pattern>
+	<pattern pos="51">0</pattern>
+</bitset>
+
+<bitset name="phas.i.end" extends="#phas-i" displayname="phas.i">
+	<doc>The program's last phase ends here (h19, end).</doc>
+	<display>
+		{NAME} #{TARGET}, #{TEMPS4} [end wait={WAIT}]
+	</display>
+	<field name="WAIT" low="40" high="42" type="uint"/>
+	<pattern pos="51">1</pattern>
+</bitset>
+
+<!--
+h20-22 = 3: atst8, the visibility test (docs/ISA.md's SGX545 table and
+"Phases, visibility feedback and discard"; STATE.md "Alpha test (ES1)").
+-->
+
+<enum name="#atst8-bank">
+	<value val="0" display="r"/>
+	<value val="1" display="o"/>
+	<value val="2" display="pa"/>
+	<value val="3" display="bank3_"/>
+</enum>
+
+<bitset name="atst8" extends="#instruction">
+	<doc>
+		The discard's kill: a pixel whose PRED2 predicate (h9-10) is false
+		is killed. The colour source (l14-20) is a pa register (h2 set) and
+		is written to the destination (l21-27, its bank h0-1); the two sa
+		operands (l7-13 and l0-6, both sa: l28-31 = 0xf) are the SGX545's
+		depth and alpha test words. h18 ends the phase (on the SGX545 the
+		program). The other bits are those of the one word known, the
+		stock driver's: h3 (sel36) and h6 (write p0) clear. Hardware (the
+		stock discard program, the stock-mini session 3 observation
+		2026-12-18): (p1) atst8 pa0, pa0, sa3, sa4 [end] in a two-phase
+		program kills the pixels with p1 false under ISPA pass type 4.
+	</doc>
+	<display>
+		{PRED}{NAME} {ADB}{ADN}, pa{ACN}, sa{ASA0}, sa{ASA1} [{END}]
+	</display>
+	<field name="ASA1" low="0" high="6" type="uint"/>
+	<field name="ASA0" low="7" high="13" type="uint"/>
+	<field name="ACN" low="14" high="20" type="uint"/>
+	<field name="ADN" low="21" high="27" type="uint"/>
+	<pattern low="28" high="31">1111</pattern>
+	<field name="ADB" low="32" high="33" type="#atst8-bank"/>
+	<pattern pos="34">1</pattern>
+	<pattern low="35" high="40">000000</pattern>
+	<field name="PRED" low="41" high="42" type="#pred2"/>
+	<pattern low="43" high="49">0000000</pattern>
+	<field name="END" pos="50" type="bool" display=" end"/>
+	<pattern pos="51">0</pattern>
+	<pattern low="52" high="54">011</pattern>
+	<pattern pos="55">0</pattern>
+	<pattern low="56" high="58">001</pattern>
+	<pattern low="59" high="63">11111</pattern>
+	<encode>
+		<map name="ASA1">src->src[2].num</map>
+		<map name="ASA0">src->src[1].num</map>
+		<map name="ACN">src->src[0].num</map>
+		<map name="ADN">src->dst.num</map>
+		<map name="ADB">src->dst.file == SGX2_ISA_FILE_PA ? 2 : src->dst.file == SGX2_ISA_FILE_O ? 1 : 0</map>
+	</encode>
+</bitset>
+
 <!-- ===================================================================== -->
 <!-- Classes usse2-isa.md doesn't describe: the raw words                   -->
 <!-- ===================================================================== -->

@@ -501,6 +501,18 @@
 #define SGX544_PE_W9_RAW                   0x00030000u /* not read by the code traced */
 #define SGX544_PE_IN0_OR_WORD              10u
 #define SGX544_PE_IN0_RAW_OR               0x00020000u /* ORed into in0's word */
+/*
+ * The render's form of the program (stock-mini session 3, its README section 5: the stock
+ * render's data against its transfer's, which ours used for both). Word 4, the third path's
+ * task (neither cc3 nor cc4), names a task that only ends (sgx544_end_task: 0 temporaries,
+ * `phas.i #0, #0 [end wait=7]`) in place of a second end-of-tile store; word 6 is 0; the
+ * third path's DOUTU takes its third word from src2 row 1, not row 0; word 2 names a second
+ * store task, the end-of-tile task with r4 = 1 and r5 = 0 and 4 temporaries
+ * (sgx544_store2_task).
+ */
+#define SGX544_PE_W6_RAW_RENDER            0x00000000u
+#define SGX544_PDS_MOVS_SRC2_VAL_ROW0      0u
+#define SGX544_PDS_MOVS_SRC2_VAL_ROW1      1u
 
 /* ---- the end-of-tile task ----------------------------------------------- */
 
@@ -557,6 +569,15 @@
 #define SGX544_EOR_REGS                    2u
 #define SGX544_EOR_EMIT_LO_RAW             0x81200000u
 #define SGX544_EOR_EMIT_HI_RAW             0xfb260000u
+
+/*
+ * The second store task (the stock render's pixel-event word 2): the end-of-tile
+ * task's words with r4 = 1 and r5 = 0, started with 4 temporaries. What r4 and r5
+ * mean here is not known.
+ */
+#define SGX544_STORE2_R4_RAW               0x00000001u
+#define SGX544_STORE2_R5_RAW               0x00000000u
+#define SGX544_STORE2_TEMPS                4u
 
 /* ---- the TA stage: the VDM stream -------------------------------------- */
 
@@ -809,6 +830,18 @@
 /* phas.i's [end] (high word b19): the empty update's task, alone. */
 #define SGX544_PHAS_HI_END_SHIFT           19
 #define SGX544_PHAS_HI_END_FLAG            BIT(SGX544_PHAS_HI_END_SHIFT)
+/* phas.i's next-phase pc (low word b0-17), in instructions from the task's code base window
+ * (a discarding pixel program's phase 1, sgxws_upload_usse2) */
+#define SGX544_PHAS_LO_PC_MASK             GENMASK(17, 0)
+/* the code base window when the kernel names none: 512 KiB */
+#define SGX544_USSE_WINDOW_LOG2_DEFAULT    19u
+/* the kill's two sa test words in a discarding draw (usse2-isa.md "discard"): the stock
+ * driver's values. As the SGX545's depth and alpha words they test nothing that works
+ * (always-pass would be 0xe00f and 0xee00), and every pixel with p1 true survives, so only the
+ * predicate kills (stock-mini session 3, 2026-12-18) */
+#define SGX544_KILL_SA_DEPTH_RAW_STOCK     0x0000e008u
+#define SGX544_KILL_SA_ALPHA_RAW_STOCK     0x00000000u
+#define SGX544_KILL_SA_WORDS               2u
 /* The TA emits assemble from sgx2.xml's emit form: the state task ends
  * with emit.t1 o0, #0, #0 [end f3_20], the vertex task with
  * emit.t1 r0, #0, #0 [end f12 f3_20] (sgx_frame544.c). */

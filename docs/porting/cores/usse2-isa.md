@@ -549,6 +549,41 @@ four discard shaders and `0x00020104` in every non-discard one — bits 5 and 11
 the same two bits ISA.md records for the SGX545's compile flags (b5 = visibility
 feedback, b11 = discard). **corpus**.
 
+**On the tablet (2026-12-18, sgx2-vector.md "Tablet results").** Our compiled form (the
+one-lane `test.fsub.ge p1` and the feedback nop) drew every pixel of a quad whose left
+half has p1 false: the p1 test is **not** the kill (**hardware**). The SGX545's atst8 word
+at the nop (`f0000184 f9300406`, p1, its sa operands written by limm first) did not kill
+under ISPA pass type 0 either (**hardware**), and under pass type 4 the job timed out on
+both cores (**hardware**, one run). What kills a pixel on the SGX544 was then **not known** (settled below).
+
+**The stock form (stock-mini session 3, 2026-12-18).** A discarding pixel program has two
+phases. It opens with `phas.i #<phase 1>, #<temps / 4> [wait=1]` (low word the next phase's
+pc in instructions from the code base window, l0-17; high word `fa440100` with the
+temporaries in h0-7, the same count as the DOUTU's); phase 0 runs up to the keep test into
+p1 and `(p1) atst8 pa0, pa0, sa3, sa4 [end]` (`f0000184 f9340406`: PRED2 h9-10 = 2, h18
+ends the phase, h3 and h6 clear); the nop stays after it, never run; phase 1 is the rest
+with no end, and `phas.i #0, #0 [end wait=7]` (`00000000 fa4c0700`) closes the program. No
+pcoeff, no depth plane. The draw's secondary loads sa3 = `0x0000e008` and sa4 = 0, and the
+ISPA pass type (b25-27) is 4 (punch-through) for the draw; the pixel control word, the PDS
+pointers and ISPB are those of an opaque draw (**corpus**, the stock driver). sgx2.xml has
+the forms (`phas.i`, `phas.i.end`, `atst8`); the compiler emits them (sgx2_compile.c,
+above `s2_finish`) and the uploader relocates word 0's target.
+
+**Our two-phase form on the tablet (2026-12-18, sgx2-vector.md "Discard on the SGX544").**
+The `kill` quad (left half p1 false) drew its middle row as expected: the left 32 pixels
+clear, the right 32 red; red is written only in phase 1, so the phase pointer, the phase
+change and the kill acted (**hardware**, one run). The whole target was not right (each
+half 1024 clear, 1024 red) and the render timed out on both cores, the GPU reset, as the
+one-phase P3 under pass type 4 did. The missing piece was the render's pixel-event program,
+not the shader: with the stock render's data words (word 4 a task that only ends,
+`phas.i #0, #0 [end wait=7]`; word 6 = 0; the third path's DOUTU reading src2 row 1) the same
+`kill` program draws the left half clear and the right half red (2048 / 2048) and the
+render completes on both cores (**hardware**, sgx2-vector.md "Discard on the SGX544", T2).
+So on the SGX544 **a discard is the stock two-phase form above, ISPA pass type 4, and a
+render whose pixel event names an end-only task in word 4** (hardware-confirmed). dEQP-GLES2 discard: 23 of 25. The
+driver keeps it off by default (SGX_DISCARD=1): glmark2's ideas scene takes a GPU page fault
+with it on (sgx2-vector.md).
+
 **usse1-fit per form.**
 
 - test (0x09): **yes** — condition, aluop and pdst decode with the SGX545 tables in all
@@ -1036,6 +1071,34 @@ here, though the A31 driver's finalizer is not observable from this harness.
 four discard shaders and `0x00020104` in every non-discard one — bits 5 and 11 (0x820),
 the same two bits ISA.md records for the SGX545's compile flags (b5 = visibility
 feedback, b11 = discard). **corpus**.
+
+**On the tablet (2026-12-18, sgx2-vector.md "Tablet results").** Our compiled form (the
+one-lane `test.fsub.ge p1` and the feedback nop) drew every pixel of a quad whose left
+half has p1 false: the p1 test is **not** the kill (**hardware**). The SGX545's atst8 word
+at the nop (`f0000184 f9300406`, p1, its sa operands written by limm first) did not kill
+under ISPA pass type 0 either (**hardware**), and under pass type 4 the job timed out on
+both cores (**hardware**, one run). What kills a pixel on the SGX544 is **not known**.
+
+**The stock form (stock-mini session 3, 2026-12-18).** A discarding pixel program has two
+phases. It opens with `phas.i #<phase 1>, #<temps / 4> [wait=1]` (low word the next phase's
+pc in instructions from the code base window, l0-17; high word `fa440100` with the
+temporaries in h0-7, the same count as the DOUTU's); phase 0 runs up to the keep test into
+p1 and `(p1) atst8 pa0, pa0, sa3, sa4 [end]` (`f0000184 f9340406`: PRED2 h9-10 = 2, h18
+ends the phase, h3 and h6 clear); the nop stays after it, never run; phase 1 is the rest
+with no end, and `phas.i #0, #0 [end wait=7]` (`00000000 fa4c0700`) closes the program. No
+pcoeff, no depth plane. The draw's secondary loads sa3 = `0x0000e008` and sa4 = 0, and the
+ISPA pass type (b25-27) is 4 (punch-through) for the draw; the pixel control word, the PDS
+pointers and ISPB are those of an opaque draw (**corpus**, the stock driver). sgx2.xml has
+the forms (`phas.i`, `phas.i.end`, `atst8`); the compiler emits them (sgx2_compile.c,
+above `s2_finish`) and the uploader relocates word 0's target.
+
+**Our two-phase form on the tablet (2026-12-18, sgx2-vector.md "Discard on the SGX544").**
+The `kill` quad (left half p1 false) drew its middle row as expected: the left 32 pixels
+clear, the right 32 red; red is written only in phase 1, so the phase pointer, the phase
+change and the kill acted (**hardware**, one run). The whole target was not right (each
+half 1024 clear, 1024 red) and the render timed out on both cores, the GPU reset, as the
+one-phase P3 under pass type 4 did. What else a punch-through draw needs on the SGX544 is
+**open**; the driver keeps the discard off unless SGX_DISCARD=1.
 
 **usse1-fit per form.**
 

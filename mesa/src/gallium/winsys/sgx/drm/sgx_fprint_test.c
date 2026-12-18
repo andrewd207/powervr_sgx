@@ -358,7 +358,7 @@ run_draw(const struct draw_params *p, unsigned variant, bool nosubmit,
    vs.temps = 4;
    vs.attr_dwords = 4;
    vs.out_dwords = 4;
-   vs.code = sgxws_upload_usse2(c, true, p->vs_code, 1, 4, &vs.code_fprint);
+   vs.code = sgxws_upload_usse2(c, true, p->vs_code, 1, 4, 0, &vs.code_fprint);
    fs.vertex = false;
    fs.temps = 4;
    if (p->spill) {
@@ -374,7 +374,7 @@ run_draw(const struct draw_params *p, unsigned variant, bool nosubmit,
       sample_fprint[0] = p->tex_fprint;
       vs.set_comps544[0] = 4;
    }
-   fs.code = sgxws_upload_usse2(c, false, p->fs_code, 2, 0, &fs.code_fprint);
+   fs.code = sgxws_upload_usse2(c, false, p->fs_code, 2, 0, 0, &fs.code_fprint);
    CHECK(vs.code && fs.code, "program upload");
 
    st.depth_func = p->depth_func;
@@ -781,9 +781,9 @@ run_many(unsigned n, bool grow, unsigned huge_verts, int *rc_first, unsigned *n_
    vs.temps = 4;
    vs.attr_dwords = MANY_ATTR_DWORDS;
    vs.out_dwords = 4;
-   vs.code = sgxws_upload_usse2(c, true, vs_code, 1, 4, &vs.code_fprint);
+   vs.code = sgxws_upload_usse2(c, true, vs_code, 1, 4, 0, &vs.code_fprint);
    fs.temps = 4;
-   fs.code = sgxws_upload_usse2(c, false, fs_code, 2, 0, &fs.code_fprint);
+   fs.code = sgxws_upload_usse2(c, false, fs_code, 2, 0, 0, &fs.code_fprint);
    CHECK(vs.code && fs.code, "program upload");
    st.depth_func = SGXWS_ALWAYS;
    st.color_mask = 0xf;

@@ -749,8 +749,12 @@ takes bank o (the probes above; both used); the float classes have no repeat
 
 ## Discard and the pixel kill (ideas-logo-shadow)
 
-**Status: PC side, compiler form and probe written; nothing here has run on the
-tablet.** The failing object is glmark2's `ideas-logo-shadow.frag`:
+**Status: works on the tablet (2026-12-18, "Discard on the SGX544" below): the stock
+two-phase program with the atst8 kill under pass type 4, and the render's own pixel-event
+form (data words 4 and 6, the third path's src2 row), without which the punch-through render
+timed out. Still off by default (SGX_DISCARD=1 turns it on): glmark2's ideas scene faults
+with it on.** The failing object is glmark2's
+`ideas-logo-shadow.frag`:
 
     uniform sampler2D tex;
     void main() {
@@ -795,34 +799,16 @@ What the docs say (`docs/porting/cores/usse2-isa.md`, "discard"; `docs/ISA.md`,
   queue's discard item (`research/runs-2026-12-17/capture-queue.md`) asks for
   the final uploaded words, the pixel control word and the TA/ISP state.
 
-What was implemented (`SGX_COMPILER_DEBUG=killp1`, off by default; also
-`sgx_compile_options.killp1` for the test):
-
-- The default still fails with the existing error.
-- With `killp1`, one discard in a straight-line fragment program compiles to
-  the stock compiler's form: `test.fsub.<keep> p1` (a comparison used only by
-  the discard is inverted and tested directly, no 1.0/0.0 testmask value; any
-  other 1.0/0.0 or 0/~0 condition is tested `eq p1, cond, 0`; an unconditional
-  discard tests 1.0 != 1.0, false), then a feedback `nop` (`SGX_BLOCK_FEEDBACK`)
-  before the colour, and `out.discards = true`. More than one discard, a discard
-  not in a straight-line program, or a vertex-stage discard still fails with a
-  clear error. The emitted test uses the backend's one-lane form (`h12_15 = 8`,
-  `chan = 0`, the hardware-confirmed branch form), not the stock compiler's
-  `h12_15 = 12`/`chan = 1`, so lane 1 of a pair cannot join the test.
-- The driver still refuses a program with `out.discards`
-  (`sgx_program.c:usse2_unsupported`: "it discards or writes depth"), so no
-  tablet draw changes; the flag only lets the compiler produce and inspect the
-  form.
-- The compiled ideas shader under `killp1` (37 words): the dependent read, the
-  U8 alpha byte unpacked to F32, `test.fsub.ge p1, r4, r0 [skipinv h12_15=8]`
-  (`00038100 48888905`, keep = alpha >= 0.5), the feedback `nop`
-  (`00000000 f8000140`), then the colour moves to pa0 and o0.
-- The simulator (`tools/usc/usse_sim.py`) cannot run the ideas program itself:
-  its coordinate wrap is `ffrc` with h9_11 = 7, which the simulator does not
-  model. A varying-discard shader with the same emitted form
-  (`if (v.x < 0.5) discard; gl_FragColor = v;`) does run: with `pa0 = 0.25`
-  the test sets p1 = 0 (killed under the `killp1` hypothesis), with `pa0 = 0.75`
-  p1 = 1 (kept); `--pred`/`--killp1` print this.
+What was implemented first (the probe, now replaced by the two-phase form below): one
+discard in a straight-line fragment program compiled to the stock compiler's test, the
+keep condition tested into p1 (a comparison used only by the discard is inverted and tested
+directly, no 1.0/0.0 testmask value; any other 1.0/0.0 or 0/~0 condition is tested `eq p1,
+cond, 0`; an unconditional discard tests 1.0 != 1.0, false), then a feedback `nop`
+(`SGX_BLOCK_FEEDBACK`) before the colour. More than one discard, a discard not in a
+straight-line program, or a vertex-stage discard fail with a clear error. The emitted test
+uses the backend's one-lane form (`h12_15 = 8`, `chan = 0`), not the stock compiler's
+`h12_15 = 12`/`chan = 1`. The compiled ideas shader's test is `test.fsub.ge p1, r4, r0
+[skipinv h12_15=8]` (keep = alpha >= 0.5).
 
 ### Tablet probe to settle the kill
 
@@ -853,3 +839,132 @@ The stock compiler's test word uses aluop 2 and `h12_15 = 12`/`chan = 1`; P1
 should be run with both that word and our one-lane word, to confirm the one-lane
 form writes p1 the same way. The capture of the stock driver (capture-queue,
 a31-glsh) is the direct check of what replaces the nop.
+
+### Tablet results (2026-12-18)
+
+How it ran: `mesa/tests/sgx_discard544.c` draws the probe's quad (64x64 pbuffer, clear
+(0, 0, 0, 0), `v.x` 0..1, red) and reads the target back; the driver's kill finalizer
+(`sgx_program.c`, `usse2_kill_finalize`, reached only under `SGX_COMPILER_DEBUG=killp1`)
+puts the probe's word in, picked by `SGX_KILL_PROBE`, with `SGX_KILL_PASS` setting the
+draw's ISPA pass type. Before the atst8 it writes its two sa operands, `limm sa3,
+#0xe00f` (depth ALWAYS, no write) and `limm sa4, #0xee00` (alpha ALWAYS), the ES1 values of
+docs/STATE.md, so the word's own depth and alpha tests pass. The module was
+powervr_sgx-cmb8.ko, the libraries a31-kill's musl build
+(the project tree's `research/runs-2026-12-18/kill`: run.sh, one.sh, res/).
+
+The compiled program (11 words): `fa440700`, `or r0, pa0`, `limm r2, #0.5`,
+`test.fsub.ge p1, r0, r2 [h12_15=8]`, the feedback `nop` (word 4), the red as limms, `pck
+pa0`, and `or o0, pa0, #0 [end]` last (the colour move carries the end, there is no
+`nop [end]`).
+
+| probe | words at the feedback point | pass type | pixels (left half / right half of 2048 each) | reading |
+|---|---|---|---|---|
+| P0 | no discard | 0 | 2048 red / 2048 red | baseline, as expected |
+| P1 | `nop` (the compiled program) | 0 | 2048 red / 2048 red | **H2: the p1 test alone does not kill** (hardware) |
+| P2 | limm sa3, limm sa4, `f0000184 f9300006` (no predicate) | 0 | 2048 red / 2048 red | the control: no kill, no fault |
+| P3 | limm sa3, limm sa4, `f0000184 f9300406` (p1) | 0 | 2048 red / 2048 red | no kill under the opaque pass type |
+| P3 | the same | 4 | 2048 red / 1024 red, 1024 clear | **the job timed out on both cores and the GPU was reset**; the frame is not a result |
+
+The P3 run under pass type 4 stopped the probe (the run rule: stop on a GPU hang). The
+tablet recovered (`microkernel started again`), the module unloaded cleanly. Not run:
+P3 under pass type 1, P3 without the sa limms, P4 (the ES1 placement: the final `or o0,
+pa0 [end]` replaced by `atst8 o0, p0.nw, pa0, sa3, sa4 [end]` on p1, `f0000184 f9340405`;
+the finalizer builds it under `SGX_KILL_PROBE=p4`), P5 and P6.
+
+What this settles: the stock form's p1 test is not itself the kill (H1 and H4 are out),
+and the SGX545's atst8 word does not kill under pass type 0 here. Whether pass type 4's
+time-out comes from the word (a feedback the ISP waits for and never gets, like the
+SGX545's lines), from the missing two-phase split (P5), or from the sa operands is open.
+The stock driver capture (capture-queue, a31-glsh) is the cheaper next step than more
+blind words.
+
+### Discard on the SGX544
+
+The stock driver's form (stock-mini session 3, its README section 3; usse2-isa.md
+"discard" has the words) settles what the probe left open: the kill is `(p1) atst8 pa0,
+pa0, sa3, sa4 [end]` right after the keep test, ending phase 0 of a two-phase program; the
+program opens with `phas.i #<phase 1>, #<temps / 4> [wait=1]` and closes with `phas.i #0,
+#0 [end wait=7]`; the draw's secondary loads sa3 = `0x0000e008` and sa4 = 0; the ISPA pass
+type is 4. P3 hung because its program had one phase, no phas and h18 clear.
+
+What is built (a31-disc):
+
+- sgx2.xml: `phas.i` (target l0-17, temporaries h0-7, wait h8-9; wait 7 without end is
+  the opaque `fa440700`, a bitset of its own), `phas.i.end` (h19 set, wait h8-10) and
+  `atst8` (PRED2 h9-10, end h18, the colour pa/o/r, src0 pa, two sa). The assembler checks
+  each field's width; the ISA test vectors have the stock words and the rejects.
+- The compiler (`s2_finish`): a fragment program with a discard gets the kill and the
+  phases. The kill's two sa are sa3/sa4 when the program does not use them, else the two
+  after the highest sa it uses (the ideas shader's dependent read has sa0-sa3, so sa4/sa5).
+  `out.phase1` is phase 1's index and `out.kill_sa` the first sa. Refused, with a clear
+  error: an r or i value live across the split (not known to survive a phase change), a
+  spilling program, and a discard with blending (its pass type is not known here).
+  `SGX_COMPILER_DEBUG=nodiscard` (or `sgx_compile_options.no_discard`) refuses any discard.
+  The tests (sgx2_compile_test, `*discard*`) check the layout for the ideas shader, a
+  varying test, a uniform test and an unconditional discard.
+- The uploader (`sgxws_upload_usse2`, `phase1`): word 0's target plus the program's place
+  in its code base window (the device's window, 8 MiB on the SGX544, not the fixed 512
+  KiB), and no upload when the result is past the 18-bit field. specpatch templates carry
+  `phase1` (and the shape hashes it and `kill_sa`), so a patched program is relocated
+  where it lands; sgx_drawbench's discard check runs a discarding program whose uniform
+  changes every draw, compiled against patched, and checks word 0 at every draw.
+- The draw: ISPA pass type 4 (`SGXWS_PASS_TYPE_VAL_PUNCH_THROUGH`), the kill's two sa
+  words appended to the secondary's values (`SGX544_KILL_SA_*`).
+- tools/usc/usse_sim.py models the phases and the kill (`--kill`, self-tests).
+
+On the tablet (2026-12-18, `research/runs-2026-12-18/disc`, module powervr_sgx-cmb8.ko,
+libgallium e1681c16 with the discard on): sgx_discard544 `base` drew 2048 red in each half.
+`kill` drew its middle row right (32 clear, then 32 red: the red is written only in phase
+1, so the phase pointer, the phase change and the kill acted), but the whole target was
+1024 clear and 1024 red in each half, and the render timed out on both cores (`done word
+0x0`; core events `0x24300300`/`0x04300300`), the GPU reset and recovered. The run rule
+stopped the work there: `ideas`, glmark2's ideas scene, dEQP and the float cases were not
+run then (the discard was off unless `SGX_DISCARD=1`). The render setup below fixed it.
+
+What the render needed (2026-12-18, stock-mini session 3 README section 5: the stock render's
+setup is the same for discarding and opaque renders, and differs from ours in the
+pixel-event program's data). Our renders used the transfer's pixel-event program: data
+words 0 and 4 the end-of-tile store task, word 2 the end-of-render task, word 6
+0x00020000, and the third path's DOUTU (neither cc3 nor cc4; src1 row 1, words 4-5) taking
+its third word from src2 row 0. The stock render's has word 4 = a task that only ends
+(0 temporaries, `phas.i #0, #0 [end wait=7]`), word 6 = 0, the third path's src2 row 1, and
+word 2 = a second store task. Each is switchable (`SGX544_PE_FORM`, sgx_frame544.c
+`sgx544_pixel_event_form`), one change at a time, `base` then `kill` with SGX_DISCARD=1
+(research/runs-2026-12-18/disc, module powervr_sgx-cmb8.ko):
+
+| test | the render's pixel event | `base` (left / right) | `kill` (left / right) | render |
+|---|---|---|---|---|
+| D1 (before) | the transfer's | 2048 red / 2048 red | 1024 clear + 1024 red / 1024 clear + 1024 red | `kill` timed out on both cores, GPU reset |
+| T1 | word 4 = the end task | 2048 red / 2048 red | 1024 clear + 1024 red / 1024 clear + 1024 red | `kill` timed out as D1 (events `0x24300300`/`0x04300300`), reset, recovered |
+| T2 | T1, word 6 = 0, third path src2 row 1 | 2048 red / 2048 red | **2048 clear / 2048 red** | **both complete, no time-out** (**hardware**) |
+
+So the punch-through render finishes once the third path's DOUTU reads src2 row 1 with word
+6 = 0 on top of the end task in word 4; word 4 alone is not enough. Which of word 6 and the
+src2 row matters was not split. T3 (word 2 = the second store task) and the other
+differences (the secondary as the single `phas.i [end]`, `SGX544_SEC_END=1`; IPFMISC b8;
+the render-details words ours never writes) were not needed and not run. The renders now
+use T2 by default (`SGX544_PE_FORM_VAL_RENDER`; `SGX544_PE_FORM=0` is the transfer's form
+again); transfers keep the transfer's program (the kernel's).
+
+After T2, with the render form the default (libgallium 896231e9 musl, bfece6ea glibc):
+`base` and `kill` with no environment right; sgx_quad544 (64 quads, 800x600) PASS;
+sgx_tri544 1326 of 1326 and `full size=256` 65536 of 65536; the 42 float cases
+(research/runs-2026-12-17/vec/cases.txt) 42 Pass; sgx_discard544 `ideas` (the shader as
+glmark2 writes it, a 32x32 target) 512 clear on the left and 512 texel on the right, and
+with SGX_DISCARD=0 the program refused; dEQP-GLES2.functional.shaders.discard.* 23 of 25 Pass,
+against /root/deqp/latest.csv 8 new passes (basic, function, static_loop and
+function_static_loop, each `_dynamic` and `_texture`) and no new failure (dynamic_loop_dynamic
+and dynamic_loop_texture still fail); glmark2 build 247, pulsar 349, bump 380, shading 230,
+texture 307 FPS windowed under Weston, as the jelly runs (241-255, 348-355, 375-379, 230-232,
+306-311), no GPU error.
+
+**glmark2's ideas scene with the discard on (I1, I1b, ID): a GPU page fault and a reset in every
+run** (`job page fault at 0x00000000`, BIF fault address 0x50, requestors 0x2, type 5; "in none
+of the last 16 scenes' TA objects"; the GPU recovered each time). With SGX_DISCARD=0 (I0) the
+scene ran clean. The logo shadow program fails to compile for one uniform signature ("a
+temporary phase 0 writes is read in phase 1": the texel of glmark2's dependent read is in an
+r register across the split) and compiles for the others, and those draws (161 a run,
+triangle strips, an a8_unorm 32x32 texture, 6 temporaries and 6 pa) are the scene's only
+punch-through objects. So a punch-through object among the scene's other objects, or that
+program, makes the fault; the single-quad probes don't. Not yet split. The discard stays off
+by default until it is.

@@ -8545,6 +8545,12 @@ static const struct debug_named_value sgx_debug_options[] = {
     "USSE2: a value copied into pa (a dependent read's coordinate) is made in a temporary first, not written into pa by the instruction that computes it"},
    {"nocopylanes", SGX_DBG_NO_COPY_LANES,
     "USSE2: lanes copied into a pair of their own (a pack's or a pair operand's) are made elsewhere first, not written there by the instructions that compute them"},
+   {"wdfsink", SGX_DBG_WDF_SINK,
+    "USSE2: move independent words after a dependent read's wdf before it (latency hiding, a measurement)"},
+   {"nopacopycache", SGX_DBG_NO_PA_COPY_CACHE,
+    "USSE2: in a program with dependent reads, copy an iterated pa register again at each read, as before"},
+   {"rematevery", SGX_DBG_REMAT_EVERY_USE,
+    "USSE2: a cheap value used twice by one instruction (a square) is computed again for each operand, as before"},
    DEBUG_NAMED_VALUE_END,
 };
 

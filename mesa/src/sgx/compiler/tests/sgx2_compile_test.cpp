@@ -15,6 +15,7 @@
  */
 
 #include <ctype.h>
+#include <functional>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,6 +49,9 @@ class sgx2_compile_test : public ::testing::Test {
  protected:
    /* options a test sets before compile() */
    struct sgx_compile_options extra_opts = {};
+   /* a change to the layout sgx_assign_varyings made, before compile() compiles to it (the
+    * driver's own layout: sgx_program.c assign_varyings_pass) */
+   std::function<void(struct sgx_varyings *)> vary_edit;
 
    sgx2_compile_test()
    {
@@ -96,6 +100,8 @@ class sgx2_compile_test : public ::testing::Test {
       opts.driver_consts = true;
       opts.verbose = getenv("SGX2_TEST_VERBOSE") != NULL;
       sgx_assign_varyings(b.shader, b.shader->info.stage == MESA_SHADER_VERTEX, &vary);
+      if (vary_edit)
+         vary_edit(&vary);
       compiled = true;
       return sgx_compile(b.shader, &opts, &vary, &out) == 0;
    }
@@ -766,11 +772,10 @@ TEST_F(sgx2_compile_test, iregs_chain_is_four_lane_words)
     * sources internal, so it is four lanes and then 1.0 times them into its pairs */
    EXPECT_EQ(text(), program(
       "fmul r120, b3_10, pa0 [h9_11=7 h14=0]\n"
-      "fmul r122, b3_10, pa0 [h9_11=7 h14=0]\n"
-      "fmad4 r124, b3_12.p0, i1.p17, i0.p4 [h9_10=3 h11=1]\n"
+      "fmad4 r122, b3_12.p0, i0.p17, i0.p4 [h9_10=3 h11=1]\n"
       "fmul r120, b3_14, pa0 [h9_11=7 h14=0]\n"
-      "fadd r122, r120, r124.x [l15_17=1 l19_21=5 h9_11=7 h18=0 h21=0]\n"
-      "fmul r120, r122, r122 [h9_11=7]\n"
+      "fadd r124, r120, r122.x [l15_17=1 l19_21=5 h9_11=7 h18=0 h21=0]\n"
+      "fmul r120, r124, r124 [h9_11=7]\n"
       "fmul r0, b3_14, r120 [h14=0]\n"
       "fmul r2, b3_14, r120 [l15_17=2 l19_21=1 h14=0]\n"
       "pck pa0, r0.zyxw, r2\n"
@@ -956,10 +961,10 @@ TEST_F(sgx2_compile_test, uniform_test_recomputed_at_each_use)
    for (size_t at = t.find("testmask"); at != std::string::npos;
         at = t.find("testmask", at + 1))
       n++;
-   /* the less-than and the made-exact test (sne) are each computed where the
-    * select reads them (twice a select: c * x and 1 - c), 4 reads of the
-    * 1.0 / 0.0; held, it would be 2 */
-   constexpr unsigned TESTS_PER_READ = 2, READS = 4;
+   /* the test is computed where each select reads it (twice a select: c * x and 1 - c), 4 reads
+    * of the 1.0 / 0.0 for the two selects; the colour's vec reads each select twice, one
+    * instruction, so the selects are not computed again for it. Held, it would be 2 */
+   constexpr unsigned TESTS_PER_READ = 1, READS = 4;
    EXPECT_EQ(n, TESTS_PER_READ * READS) << t;
 }
 
@@ -1404,6 +1409,144 @@ TEST_F(sgx2_compile_test, vertex_mvp)
    EXPECT_EQ(out.sa_base, 10u);
    expect_consts(0, 0, 16);
    EXPECT_EQ(out.in_mask[0], 0xfu);
+}
+
+/* The varying trim (sgx_program.c assign_varyings_pass): a fragment input laid out only to its
+ * last read component. jellyfish reads vWorld.xyz and vFresnel.r */
+#define TRIM_WORLD_COMPS 3u
+#define TRIM_FRESNEL_COMPS 1u
+
+/* set the layout's width of the varying called name to comps, then pack as the driver does */
+static void
+trim_varying(struct sgx_varyings *vary, const char *name, unsigned comps)
+{
+   for (unsigned i = 0; i < vary->n; i++)
+      if (!strcmp(vary->v[i].name, name))
+         vary->v[i].comps = comps;
+}
+
+/* the read mask: a whole load read through .xyz, a load read through .x, a varying nothing reads */
+TEST_F(sgx2_compile_test, frag_input_comps_read)
+{
+   nir_variable *w = varying("w", 4, VARYING_SLOT_VAR0);
+   nir_variable *f = varying("f", 3, VARYING_SLOT_VAR1);
+   nir_variable *u = varying("u", 2, VARYING_SLOT_VAR2);
+   nir_def *wv = nir_load_var(&b, w), *fv = nir_load_var(&b, f);
+
+   colour(nir_vec4(&b, nir_channel(&b, wv, 0), nir_channel(&b, wv, 1), nir_channel(&b, wv, 2),
+                   nir_channel(&b, fv, 0)));
+   EXPECT_EQ(sgx_frag_input_comps_read(b.shader, w), 0x7u);
+   EXPECT_EQ(sgx_frag_input_comps_read(b.shader, f), 0x1u);
+   EXPECT_EQ(sgx_frag_input_comps_read(b.shader, u), 0x0u);
+}
+
+/* a vec4 read as .xyz and a vec3 read as .x, trimmed to 3 and 1 components: packed into one set
+ * of four, iterated by one DOUTI (two sets of four without the trim), each component where the
+ * program reads it */
+TEST_F(sgx2_compile_test, trimmed_varyings_share_a_set)
+{
+   nir_variable *w = varying("w", 4, VARYING_SLOT_VAR0);
+   nir_variable *f = varying("f", 3, VARYING_SLOT_VAR1);
+   nir_def *wv = nir_load_var(&b, w), *fv = nir_load_var(&b, f);
+
+   colour(nir_vec4(&b, nir_channel(&b, wv, 0), nir_channel(&b, wv, 1), nir_channel(&b, wv, 2),
+                   nir_channel(&b, fv, 0)));
+   vary_edit = [](struct sgx_varyings *vary) {
+      trim_varying(vary, "w", TRIM_WORLD_COMPS);
+      trim_varying(vary, "f", TRIM_FRESNEL_COMPS);
+      ASSERT_TRUE(sgx_pack_varyings(vary, true));
+   };
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+
+   ASSERT_EQ(out.n_iters, 1u) << s;
+   EXPECT_EQ(out.iters[0].comps, 4u) << s;
+   EXPECT_EQ(out.n_pa, 4u) << s;
+   EXPECT_NE(s.find("pa2"), std::string::npos) << s;
+}
+
+/* a vec4 whose last component nothing reads, read whole: compiles with no register for w */
+TEST_F(sgx2_compile_test, trimmed_varying_read_whole)
+{
+   nir_variable *w = varying("w", 4, VARYING_SLOT_VAR0);
+   nir_def *wv = nir_load_var(&b, w);
+
+   colour(nir_vec4(&b, nir_channel(&b, wv, 0), nir_channel(&b, wv, 1), nir_channel(&b, wv, 2),
+                   nir_imm_float(&b, 1.0f)));
+   vary_edit = [](struct sgx_varyings *vary) { trim_varying(vary, "w", TRIM_WORLD_COMPS); };
+   ASSERT_TRUE(compile()) << out.log;
+   ASSERT_EQ(out.n_iters, 1u);
+   /* a set of three is iterated as two pairs (sgx544-a31.md "a DOUTI after an odd register
+    * count") */
+   EXPECT_EQ(out.iters[0].comps, 4u);
+}
+
+/* the vertex side of a trimmed vec4 in a set of its own (three components, laid out as four):
+ * the matrix product's two pairs still write o4-o7 directly, w into the set's padding dword */
+TEST_F(sgx2_compile_test, vertex_trimmed_varying_written_direct)
+{
+   start_vertex();
+   nir_variable *a = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+   nir_variable *m = var(nir_var_uniform, glsl_matrix_type(GLSL_TYPE_FLOAT, 4, 4), "u_world", -1);
+   nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                           VARYING_SLOT_POS);
+   nir_variable *w = var(nir_var_shader_out, glsl_vec4_type(), "w", VARYING_SLOT_VAR0);
+   nir_def *va = nir_load_var(&b, a);
+   nir_deref_instr *md = nir_build_deref_var(&b, m);
+   nir_def *r = nir_fmul(&b, nir_load_deref(&b, nir_build_deref_array_imm(&b, md, 0)),
+                         nir_channel(&b, va, 0));
+   for (unsigned c = 1; c < 4; c++)
+      r = nir_ffma(&b, nir_load_deref(&b, nir_build_deref_array_imm(&b, md, c)),
+                   nir_channel(&b, va, c), r);
+   nir_store_var(&b, pos, va, 0xf);
+   nir_store_var(&b, w, r, 0xf);
+   vary_edit = [](struct sgx_varyings *vary) {
+      trim_varying(vary, "w", TRIM_WORLD_COMPS);
+      vary->set_comps[0] = TRIM_WORLD_COMPS;
+   };
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+
+   EXPECT_EQ(out.n_out_regs, 8u) << s;
+   EXPECT_NE(s.find("fma o4,"), std::string::npos) << s;
+   EXPECT_NE(s.find("fma o6,"), std::string::npos) << s;
+   EXPECT_EQ(s.find("or o4,"), std::string::npos) << s;
+   EXPECT_EQ(s.find("or o6,"), std::string::npos) << s;
+}
+
+/* a trimmed component whose dword belongs to another output is not written: the pair falls back
+ * to moves (w trimmed to 3 shares its set with f at component 3) */
+TEST_F(sgx2_compile_test, vertex_trimmed_varying_beside_another)
+{
+   start_vertex();
+   nir_variable *a = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+   nir_variable *m = var(nir_var_uniform, glsl_matrix_type(GLSL_TYPE_FLOAT, 4, 4), "u_world", -1);
+   nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                           VARYING_SLOT_POS);
+   nir_variable *w = var(nir_var_shader_out, glsl_vec4_type(), "w", VARYING_SLOT_VAR0);
+   nir_variable *f = var(nir_var_shader_out, glsl_vec_type(3), "f", VARYING_SLOT_VAR1);
+   nir_def *va = nir_load_var(&b, a);
+   nir_deref_instr *md = nir_build_deref_var(&b, m);
+   nir_def *r = nir_fmul(&b, nir_load_deref(&b, nir_build_deref_array_imm(&b, md, 0)),
+                         nir_channel(&b, va, 0));
+   for (unsigned c = 1; c < 4; c++)
+      r = nir_ffma(&b, nir_load_deref(&b, nir_build_deref_array_imm(&b, md, c)),
+                   nir_channel(&b, va, c), r);
+   nir_store_var(&b, pos, va, 0xf);
+   nir_store_var(&b, w, r, 0xf);
+   nir_store_var(&b, f, nir_trim_vector(&b, va, 3), 0x7);
+   vary_edit = [](struct sgx_varyings *vary) {
+      trim_varying(vary, "w", TRIM_WORLD_COMPS);
+      trim_varying(vary, "f", TRIM_FRESNEL_COMPS);
+      ASSERT_TRUE(sgx_pack_varyings(vary, true));
+   };
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+
+   EXPECT_EQ(out.n_out_regs, 8u) << s;
+   /* f.x (a's x) is moved to o7; w's z is moved to o6, the pair not written there */
+   EXPECT_NE(s.find("or o7,"), std::string::npos) << s;
+   EXPECT_EQ(s.find("fma o6,"), std::string::npos) << s;
 }
 
 TEST_F(sgx2_compile_test, vertex_point_size)
@@ -4515,6 +4658,62 @@ TEST_F(sgx2_jelly_switch_test, nodephwclamp_clamps_in_the_program)
 
 /* the same without hoisting (hoist_uniforms off, as SGX_COMPILER_DEBUG=nohoist): the time terms
  * stay in the program (a limm of the time, a multiply), its literals still in sa */
+/* the driver's layout for jellyfish (the trim): vWorld.xyz and vFresnel.r share set 0, vDiffuse and
+ * vAmbient a set each, vTextureCoord the sample's; three plain DOUTIs of four (16 before), and
+ * vFresnel.r, at the odd pa3, copied into a pair once for both of its pow's operands */
+TEST_F(sgx2_jelly_test, jellyfish_fragment_trimmed)
+{
+   vary_edit = [](struct sgx_varyings *vary) {
+      trim_varying(vary, "vWorld", TRIM_WORLD_COMPS);
+      trim_varying(vary, "vFresnel", TRIM_FRESNEL_COMPS);
+      ASSERT_TRUE(sgx_pack_varyings(vary, true));
+   };
+   ASSERT_TRUE(compile_jellyfish(true)) << out.log;
+   std::string s = text();
+   unsigned plain = 0, regs = 0;
+
+   for (unsigned k = 0; k < out.n_iters; k++)
+      if (!out.iters[k].sample) {
+         plain++;
+         regs += out.iters[k].regs;
+      }
+   EXPECT_EQ(plain, 3u) << s;
+   EXPECT_EQ(regs, 12u) << s;
+   EXPECT_EQ(count_of(s, ", pa3, #0"), 1u) << s;
+}
+
+/* wdfsink: the words that need nothing of the caustics read go between its smp and its wdf; the
+ * program keeps its words, and nothing between them reads or writes the read's pa run */
+TEST_F(sgx2_jelly_test, jellyfish_fragment_wdf_sink)
+{
+   ASSERT_TRUE(compile_jellyfish(true)) << out.log;
+   const unsigned words = out.n_code;
+   std::string plain = text();
+   size_t plain_gap = plain.find("wdf") - plain.find("smp.2d");
+
+   sgx_shader_free(&out);
+   compiled = false;
+   ralloc_free(b.shader);
+   b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, sgx_nir_options(), "test");
+   extra_opts = {};
+   extra_opts.debug = SGX_DBG_WDF_SINK;
+   ASSERT_TRUE(compile_jellyfish(true)) << out.log;
+   std::string s = text();
+   size_t smp = s.find("smp.2d"), wdf = s.find("wdf");
+
+   EXPECT_EQ(out.n_code, words) << s;
+   ASSERT_NE(smp, std::string::npos);
+   ASSERT_NE(wdf, std::string::npos);
+   EXPECT_GT(wdf - smp, plain_gap) << s;
+   /* the read's destination run (its smp's first operand) is not named between them */
+   std::string dst = s.substr(smp + strlen("smp.2d "), s.find(',', smp) - smp - strlen("smp.2d "));
+   std::string between = s.substr(s.find('\n', smp) + 1, wdf - s.find('\n', smp) - 1);
+   unsigned base = (unsigned)atoi(dst.c_str() + strlen("pa"));
+
+   for (unsigned k = 0; k < SGX_TEXEL_F32_REGS; k++)
+      EXPECT_EQ(between.find("pa" + std::to_string(base + k) + ","), std::string::npos) << s;
+}
+
 TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
 {
    extra_opts.sec_sa = true;
@@ -4600,4 +4799,22 @@ TEST_F(sgx2_compile_test, gradient_fragment_sec)
    if (getenv("SGX2_TEST_VERBOSE"))
       fprintf(stderr, "%u words, %u temps, %u pa, %u sec values\n%s", out.n_code, out.n_temps,
               out.n_pa, out.n_sec_sa, s.c_str());
+}
+
+#define SQUARE_CHAIN_STEPS 3u
+#define SQUARE_CHAIN_ADDEND 0.11f
+
+/* a squaring chain t = t * t + c: one fma a step. A value whose uses are all one instruction's
+ * operands is not computed again for each (that doubled at each step: 7 fma for 3 here) */
+TEST_F(sgx2_compile_test, square_chain_is_one_fma_a_step)
+{
+   extra_opts.pair_sa = true;
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_def *t = nir_channel(&b, nir_load_var(&b, x), 0);
+   for (unsigned k = 0; k < SQUARE_CHAIN_STEPS; k++)
+      t = nir_ffma(&b, t, t, nir_imm_float(&b, SQUARE_CHAIN_ADDEND));
+   colour(nir_vec4(&b, t, nir_imm_float(&b, 0.3f), nir_imm_float(&b, 0.2f),
+                   nir_imm_float(&b, 0.6f)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(count_of(text(), "fma "), SQUARE_CHAIN_STEPS) << text();
 }

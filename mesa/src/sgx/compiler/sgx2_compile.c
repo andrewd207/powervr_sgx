@@ -830,8 +830,11 @@ s2_copy_cacheable(struct s2_ctx *s, const struct s2_ref *r)
    case S2_SA:
       return true;
    case S2_PA:
-      /* (a dependent read writes its coordinate and texel pairs in pa) */
-      return !s->all_dep && !s->pds_tex;
+      /* (a dependent read writes its coordinate and texel pairs in pa, past the iterated
+       * registers but for the pa0 form; the iterated ones stay as the PDS wrote them) */
+      return (!s->all_dep && !s->pds_tex) ||
+             (r->n < s->c->n_pa_inputs && !s->c->opts->dep_pa0 &&
+              !sgx_debug(s->c, SGX_DBG_NO_PA_COPY_CACHE));
    case S2_V:
       return s2_vreg(s, r->n)->ssa;
    default:
@@ -4567,6 +4570,19 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
  * and no other word may write it. Class 0x01's o bank was never probed, so
  * its words keep the move.
  */
+/* output register r is inside the vertex's outputs and no output component is laid out there (a
+ * set's padding dword) */
+static bool
+s2_out_reg_unowned(const struct sgx_ctx *c, int r)
+{
+   if (r < 0 || r >= (int)c->n_out_regs)
+      return false;
+   for (unsigned at = 0; at < ARRAY_SIZE(c->out_reg); at++)
+      if (c->out_reg[at] == r || c->out_hi[at] == r)
+         return false;
+   return true;
+}
+
 static bool
 s2_vertex_output_direct(struct s2_ctx *s, nir_intrinsic_instr *in, const nir_legacy_src *ls,
                         unsigned slot, unsigned comp0, unsigned wm)
@@ -4588,10 +4604,16 @@ s2_vertex_output_direct(struct s2_ctx *s, nir_intrinsic_instr *in, const nir_leg
       out[r] = -1;
    for (unsigned k = 0; k < ls->ssa->num_components; k++) {
       unsigned at = slot * S2_VEC4 + comp0 + k;
-      if (!(wm & BIT(comp0 + k)) || at >= ARRAY_SIZE(c->out_reg) || c->out_reg[at] < 0 ||
-          c->out_hi[at] >= 0)
+      int o = at < ARRAY_SIZE(c->out_reg) ? c->out_reg[at] : -1;
+
+      /* a component the layout trimmed (no reader): the dword after the one before it, when no
+       * output owns it (a set's padding), takes the pair's second lane */
+      if (o < 0 && k && out[vr->permuted ? vr->perm[k - 1] : k - 1] >= 0 &&
+          s2_out_reg_unowned(c, out[vr->permuted ? vr->perm[k - 1] : k - 1] + 1))
+         o = out[vr->permuted ? vr->perm[k - 1] : k - 1] + 1;
+      if (!(wm & BIT(comp0 + k)) || o < 0 || c->out_hi[at] >= 0)
          return false;
-      out[vr->permuted ? vr->perm[k] : k] = c->out_reg[at];
+      out[vr->permuted ? vr->perm[k] : k] = o;
    }
 
    unsigned words = 0;
@@ -4810,8 +4832,11 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
                       (o >= 0x10000 ? (uint32_t)uif(o) : o);
       unsigned at = slot * S2_VEC4 + nir_intrinsic_component(in);
       int r = at < ARRAY_SIZE(c->in_reg) ? c->in_reg[at] : -1;
+      /* (a component nothing reads may have no register: the layout trims a varying to its last
+       * read component, sgx_program.c assign_varyings_pass) */
+      const nir_component_mask_t read = nir_def_components_read(&in->def);
       for (unsigned j = 1; j < in->def.num_components; j++)
-         if (r >= 0 && (at + j >= ARRAY_SIZE(c->in_reg) ||
+         if (r >= 0 && (read & BITFIELD_BIT(j)) && (at + j >= ARRAY_SIZE(c->in_reg) ||
                         c->in_reg[at + j] != r + (int)j))
             r = -1;
       if (r >= 0 && (r & SGX_IN_HALF) && !(r & SGX_IN_U8) && c->in_hi[at] < 0) {
@@ -7029,6 +7054,120 @@ s2_schedule(struct s2_ctx *s)
    list_inithead(&s->ins);
    for (k = 0; k < n; k++)
       list_addtail(&e.nodes[best[k]].ins->link, &s->ins);
+}
+
+/* ------------------------------------------------------------------------
+ * A dependent read's wait, later: the words after a `wdf` that read and write nothing of the
+ * read's (its pa run, the internal registers it overwrites) and nothing a word left after the
+ * wait writes, go before it, so the read's latency runs under them (SGX_COMPILER_DEBUG=wdfsink,
+ * sgx544-a31.md "The dependent read's wait"). */
+
+/* the most words a wait is moved past (a scan's bound) */
+#define S2_WDF_SINK_SCAN_INS 64u
+
+/* two operands may name the same register: the same vreg, the same internal file, or physical
+ * registers within a four-register run of each other (a word may read a pair or a run) */
+static bool
+s2_ref_may_alias(const struct s2_ref *a, const struct s2_ref *b)
+{
+   if (a->file != b->file)
+      return false;
+   switch (a->file) {
+   case S2_V:
+      return a->n == b->n;
+   case S2_I:
+   case S2_SPILL:
+      return true;
+   case S2_PA:
+   case S2_O:
+   case S2_SA:
+   case S2_G:
+      return a->n + S2_VEC4 > b->n && b->n + S2_VEC4 > a->n;
+   default:
+      return false;
+   }
+}
+
+static bool
+s2_ins_reads(const struct s2_ins *i, const struct s2_ref *r)
+{
+   for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
+      if (s2_ref_may_alias(&i->src[k], r))
+         return true;
+   return false;
+}
+
+/* word i may run before the wait of a read whose texel is in pa run [pa, pa + regs) */
+static bool
+s2_wdf_sink_movable(const struct s2_ins *i, unsigned pa, unsigned regs)
+{
+   if (i->kind != S2_INS_ALU || i->in.nosched || i->in.pred || i->in.end_guess ||
+       i->in.opc == SGX2_ISA_OPC_SMP || i->in.opc == SGX2_ISA_OPC_WDF ||
+       i->in.opc == SGX2_ISA_OPC_NOP || i->in.opc == SGX2_ISA_OPC_TEST ||
+       i->in.opc == SGX2_ISA_OPC_TESTMASK || i->dst.file == S2_O || i->dst.file == S2_I ||
+       i->dst.file == S2_SPILL)
+      return false;
+   for (unsigned k = 0; k <= ARRAY_SIZE(i->src); k++) {
+      const struct s2_ref *r = k < ARRAY_SIZE(i->src) ? &i->src[k] : &i->dst;
+
+      if (r->file == S2_I || r->file == S2_SPILL || r->file == S2_O)
+         return false;
+      if (r->file == S2_PA && r->n + S2_VEC4 > pa && r->n < pa + regs)
+         return false;
+   }
+   return true;
+}
+
+static void
+s2_sink_wdf(struct s2_ctx *s)
+{
+   if (!sgx_debug(s->c, SGX_DBG_WDF_SINK) || s->c->stage != MESA_SHADER_FRAGMENT)
+      return;
+   unsigned pa = 0;
+   bool have_smp = false;
+
+   list_for_each_entry (struct s2_ins, w, &s->ins, link) {
+      if (w->kind != S2_INS_ALU)
+         continue;
+      if (w->in.opc == SGX2_ISA_OPC_SMP) {
+         pa = w->dst.n;
+         have_smp = w->dst.file == S2_PA;
+         continue;
+      }
+      if (w->in.opc != SGX2_ISA_OPC_WDF || !have_smp)
+         continue;
+      /* the words left after the wait, in order */
+      struct s2_ins *kept[S2_WDF_SINK_SCAN_INS];
+      unsigned n_kept = 0, scanned = 0;
+      struct s2_ins *i = list_entry(w->link.next, struct s2_ins, link);
+
+      while (&i->link != &s->ins && scanned++ < S2_WDF_SINK_SCAN_INS && n_kept < ARRAY_SIZE(kept)) {
+         struct s2_ins *next = list_entry(i->link.next, struct s2_ins, link);
+
+         if (i->kind != S2_INS_ALU || i->in.opc == SGX2_ISA_OPC_SMP ||
+             i->in.opc == SGX2_ISA_OPC_WDF)
+            break;
+         bool ok = s2_wdf_sink_movable(i, pa, S2_DEP_F32_REGS);
+
+         for (unsigned k = 0; ok && k < n_kept; k++) {
+            const struct s2_ins *x = kept[k];
+
+            /* (x writes what i reads or writes, or reads what i writes; a predicate x writes) */
+            ok = !(x->dst.file != S2_NONE && (s2_ins_reads(i, &x->dst) ||
+                                              s2_ref_may_alias(&i->dst, &x->dst))) &&
+                 !s2_ins_reads(x, &i->dst) && x->in.opc != SGX2_ISA_OPC_TEST &&
+                 x->in.opc != SGX2_ISA_OPC_TESTMASK;
+         }
+         if (ok) {
+            list_del(&i->link);
+            list_addtail(&i->link, &w->link);
+         } else {
+            kept[n_kept++] = i;
+         }
+         i = next;
+      }
+      have_smp = false;
+   }
 }
 
 /* ------------------------------------------------------------------------
@@ -9701,6 +9840,8 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
       s2_schedule(&s);
    if (!c->failed)
       s2_coalesce_copies(&s);
+   if (!c->failed)
+      s2_sink_wdf(&s);
    if (!c->failed)
       s2_allocate(&s);
    if (c->failed)

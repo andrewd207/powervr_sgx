@@ -1235,7 +1235,9 @@ def self_test():
             ("cost slow window", cost(100, 40, False), 180.0),
             ("cost dependent fast", cost(100, 24, True), 100.0),
             ("cost dependent slow", cost(100, 28, True), 180.0),
-            ("cost long", cost(129, 36, False), 387.0)):
+            ("cost long", cost(129, 36, False), 387.0),
+            ("cost three DOUTIs", cost(100, 36, False, 3), 100.0),
+            ("cost four DOUTIs", cost(100, 36, False, 4), 101.0)):
         ok = abs(got - want) < 1e-9
         bad += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {got:g}")
@@ -1309,17 +1311,24 @@ def compare(code_a, code_b, disasm_tool, runs, seed, outs, consts=(None, None)):
 # times as much again, whatever the window (an instruction fetch or cache limit, probable). A
 # program with dependent texture reads (smp then wdf) slows past a window of 24 instead: the
 # desktop blur ran 0.63 ms a word at 24 and 1.12 at 28 (r5, r6, s6). Relative units.
+# Iterating (research/runs-2026-12-18/iter, sm_jelly variants at 2048x1536): one to three DOUTIs
+# cost the same whatever their components (a vec2 and a vec4, one and three of them, all within
+# 0.1 ms), and a fourth costs about one word (1.3 ms, with a word 1.2 to 1.4 ms in that scene).
+# A component left out of a DOUTI saves nothing; one DOUTI fewer past three saves a word.
 COST_FAST_WINDOW_REGS = 36
 COST_TEX_FAST_WINDOW_REGS = 24
 COST_SLOW_WINDOW_MUL = 9 / 5
 COST_TEX_SLOW_WINDOW_MUL = 9 / 5
 COST_LONG_WORDS = 128
 COST_LONG_MUL = 3
+COST_FREE_DOUTIS = 3
+COST_DOUTI_WORDS = 1
 
 
-def cost(words, window, dep_reads):
-    """the estimate for a pixel program of words at a window, with dependent reads or not"""
-    c = float(words)
+def cost(words, window, dep_reads, doutis=0):
+    """the estimate for a pixel program of words at a window, with dependent reads or not, and
+    its primary program's DOUTIs (plain iterations)"""
+    c = float(words + COST_DOUTI_WORDS * max(0, doutis - COST_FREE_DOUTIS))
     if dep_reads and window > COST_TEX_FAST_WINDOW_REGS:
         c *= COST_TEX_SLOW_WINDOW_MUL
     if window > COST_FAST_WINDOW_REGS:

@@ -69,6 +69,21 @@ TA finish wait as the large part; the timing ring will say.
 Test: the ring's TA column (ta_end - ta_start) at `sgx544_ta_spin_us` = 0,
 20, 100 and `sgx544_ta_finish_poll_us` = 200, 50, the same scenes.
 
+**Results (O, 2026-12-17, research/runs-2026-12-17/overlap/res/s0*)**,
+glmark2 effect2d under Weston, mean TA per scene from the ring:
+
+| spin us / finish poll us | Weston composite (64x48 tiles) TA | client (25x19) TA | FPS |
+|---|---|---|---|
+| 0 / 200 (as before) | 3215 us | 2978 us | 115 |
+| 30 / 200 | 2499 us | 1863 us | 144 |
+| 100 / 50 | 1928 us | 434 us | 157 |
+| 200 / 20 | 654 us | 415 us | 159 |
+
+sgx_quad544 (2048x1536, 64 draws): TA 3336 us at 0, 454 us at 100 for
+the small scene. No time-out, reset or fault at any setting. Picked: 200 /
+20. The TA is then 2 % (composite) and 7 % (client) of the window, against a
+3D of 47 % and 35 %: what overlap can still win is that 2-7 %.
+
 ## 2. Mechanism of the overlap
 
 ### 2.1 One scheduler, two credits
@@ -325,6 +340,13 @@ job timing ring (`job_timing=1`) before the next.
 | b | `sgx544_overlap=1` (+ halves) | identical; the same register traffic through the split path |
 | c | `sgx544_overlap=2`, then `=3` (+ halves) | overlap seen in the ring (ta_start of N+1 before end of N); FPS up |
 | d | flip the defaults (spin, halves, overlap) once c passes | as c |
+
+Stages a and b (O, 2026-12-17, spin 200 / finish poll 20, 6 runs each):
+every quad drawn (one process and two at once), weston-simple-egl, the six
+glmark2 scenes under Weston (Score 74 / 75), 8 of 8 dEQP cases, glmark2-es2-drm
+off-screen (Score 42 / 42); no time-out, reset or fault. The ring shows no
+overlap, as it should. Stage b's split path adds about 25 us between the
+TA's end and the kick (the done_lock, list 0 again).
 
 Stage c's A/B order if it breaks: `sgx544_ovl_ta_inval=0`,
 `sgx544_ovl_begin_late=1`, `sgx544_ovl_dealloc=0`, `sgx544_ovl_load_sel=5`;

@@ -50,6 +50,7 @@ struct fake_dev {
    unsigned kicks, waits;
    struct fake_bo_rec bos[FAKE_BOS_MAX];
    unsigned n_bos;
+   uint32_t last_attribs; /* the last bo_alloc's attributes */
    /* called at each kick, with the frame built */
    void (*on_kick)(struct fake_dev *fd, struct sgxws_ctx *c);
 };
@@ -83,7 +84,7 @@ fake_bo_alloc(struct sgxws_dev *d, struct sgxws_bo *bo, enum sgx_heap heap,
    uint32_t sz = align_up(size ? size : 4, 0x1000);
    uint32_t va = align_up(fd->next_va[heap], a);
 
-   (void)attribs;
+   fd->last_attribs = attribs;
    if (!impl)
       return -1;
    fd->next_va[heap] = va + sz;
@@ -616,6 +617,22 @@ test_clear(void)
    printf("ok   clear job hashes\n");
 }
 
+/* a scanout buffer asks the kernel for contiguous memory; any other colour buffer doesn't */
+static void
+test_scanout_contiguous(void)
+{
+   struct fake_dev fd;
+   struct sgxws_bo rt = {0}, so = {0};
+
+   fake_dev_init(&fd, 0, false);
+   CHECK(!sgxws_bo_alloc(&fd.base, &rt, SGXWS_MEM_RENDER_TARGET, 4096, 0x1000), "render target");
+   CHECK(!(fd.last_attribs & SGXWS_ATTRIBS_CONTIGUOUS_FLAG), "a render target asked for contiguous memory");
+   CHECK(!sgxws_bo_alloc(&fd.base, &so, SGXWS_MEM_SCANOUT, 4096, 0x1000), "scanout buffer");
+   CHECK(fd.last_attribs == (SGXWS_ATTRIBS_COLOR | SGXWS_ATTRIBS_CONTIGUOUS_FLAG),
+         "a scanout buffer's attributes %#x", fd.last_attribs);
+   printf("ok   scanout buffers ask for contiguous memory\n");
+}
+
 static void
 test_nosubmit(void)
 {
@@ -885,6 +902,7 @@ main(void)
    test_texture_content();
    test_spill_hash();
    test_clear();
+   test_scanout_contiguous();
    test_nosubmit();
    test_many_draws();
    test_many_draws_split();

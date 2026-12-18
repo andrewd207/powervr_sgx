@@ -56,6 +56,8 @@
 #define SGX_DEBUG_NI_CHECK           (1ull << 39)
 #define SGX_DEBUG_FPRINT             (1ull << 40)
 #define SGX_DEBUG_NOSUBMIT           (1ull << 41)
+#define SGX_DEBUG_NO_PARTIAL         (1ull << 42)
+#define SGX_DEBUG_NO_PLANES          (1ull << 43)
 
 extern uint64_t sgx_drv_debug;
 struct sgx_screen;
@@ -159,6 +161,10 @@ struct sgx_screen {
    /* kmsro: the display device scanout buffers are allocated on */
    bool zero_copy; /* sgxws_device_info.zero_copy, unless SGX_DEBUG=nozerocopy */
    struct renderonly *ro;
+   /* the display device has planes besides each CRTC's primary, so a compositor may put a
+    * client's buffer on one as it is: a scanout buffer exported by fd is the display's own
+    * (contiguous) buffer from then on (sgx_resource_get_handle) */
+   bool display_planes;
 
    /* the core: what the kernel reports, and what its entry adds */
    const struct sgxws_device_info *info;

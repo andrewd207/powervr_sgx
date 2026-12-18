@@ -372,6 +372,9 @@ int sgxws_bo_alloc_heap(struct sgxws_dev *d, struct sgxws_bo *bo,
                         uint32_t align);
 /* the attributes of a colour buffer the GPU renders to [D] */
 #define SGXWS_ATTRIBS_COLOR 0x10000003
+/* with the attributes: the buffer's memory is one contiguous range, as a display without
+ * an IOMMU scans out (SGXWS_MEM_SCANOUT); the winsys's own bit, not the hardware's */
+#define SGXWS_ATTRIBS_CONTIGUOUS_FLAG (1u << 31)
 
 /* Upload a USSE program to the code heaps (phas.i targets in reloc[] are
  * relocated to where it lands, within its 512 KiB code base window).

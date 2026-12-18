@@ -294,6 +294,12 @@ begin_frame(struct sgx_context *ctx, bool zs_cleared)
     * samples, not only the resource's: EXT_multisampled_render_to_texture
     * renders 4x into the surface of a 1-sample texture (frame_samples) */
    t.samples = frame_samples(ctx);
+   /* a window buffer's EGL_KHR_partial_update damage: the render changes those tiles alone */
+   if (res->partial && res->damage && target_res == res && !level && !layer &&
+       t.samples <= 1 && !ctx->rt_plane) {
+      t.partial = true;
+      t.damage = *res->damage;
+   }
    rt = get_rt(ctx, rw, rh, t.va, t.samples);
    if (!rt)
       return false;
@@ -852,6 +858,8 @@ void
 sgx_draw_build_state(struct sgx_context *ctx, struct sgxws_state *st)
 {
    build_state(ctx, st);
+   /* the pixels the draw may reach: a render walks only the tiles its draws' clips reach */
+   build_clip(ctx, &st->clip);
 }
 
 static const float *

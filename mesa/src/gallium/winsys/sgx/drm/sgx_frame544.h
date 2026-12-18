@@ -164,6 +164,19 @@ unsigned sgx544_mt_number(unsigned grid, unsigned gx, unsigned gy);
  * target its stream at stream_base + k * 64, k counting in entry order */
 void sgx544_region_array(const struct sgx544_tiling *t, uint32_t stream_base,
                          uint32_t request_base, uint32_t *out);
+/*
+ * A partial render: the tiles of an array (sgx544_region_array) a render
+ * walks, the rest marked outside (b9, no stream) so the 3D neither loads nor
+ * stores them and the target keeps what it held there.  keep is a mask of
+ * tiles, a bit each, row by row, keep_row_tiles a row (bit ty *
+ * keep_row_tiles + tx of word bit / 32); NULL keeps every tile.  Each
+ * macrotile's first and last entries inside the target are always walked:
+ * the TA writes its marks there (b26, b28, the render's last b31; sgx544-a31.md
+ * round 27), and a walk whose mark lands on an outside entry stalls (RT2).
+ * Returns the tiles walked.
+ */
+unsigned sgx544_region_keep(const struct sgx544_tiling *t, const uint32_t *keep,
+                            unsigned keep_row_tiles, uint32_t *rgn);
 /* The region arrays a frame takes: SGX544_TA_CORES for a TA pass, each core's TA binning
  * its own tiles into its own array, whatever the target's size (with one array both cores'
  * 3D walk it, so every tile is shaded twice: a blend applied twice, the cores racing on the
@@ -412,6 +425,11 @@ struct sgx544_frame {
    unsigned n_draws;
    /* run the TA pass (the terminate frame alone) with no draws too */
    bool ta_pass;
+   /* a partial render: the tiles it walks (sgx544_region_keep), NULL for all; walked_tiles
+    * the count, set by sgx544_frame_3d() */
+   const uint32_t *keep;
+   unsigned keep_row_tiles;
+   unsigned walked_tiles;
 
    /* what the stages write, for the caller to put at va */
    uint32_t bg[SGX544_BG_WORDS];

@@ -6,6 +6,8 @@
 #include <errno.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
 
 #include "drm-uapi/drm_fourcc.h"
 #include "frontend/winsys_handle.h"
@@ -23,6 +25,7 @@
 #include "sgx_core.h"
 #include "sgx_fprint.h"
 #include "sgx_csb.h"
+#include "sgx_damage.h"
 #include "sgx_resource.h"
 #include "sgx_scanout.h"
 #include "sgx_screen.h"
@@ -199,18 +202,26 @@ sgx_resource_create(struct pipe_screen *pscreen,
       int e;
 
       res->pitch = sgx_scanout_pitch_px(templ->width0);
+      /* A scanout buffer of a screen without the display device (a Wayland client on
+       * the render node, whose compositor may put it on a plane): contiguous memory,
+       * which a display without an IOMMU imports */
+      bool contig = !screen->ro && (templ->bind & PIPE_BIND_SCANOUT) && shareable(templ) &&
+                    !(sgx_drv_debug & SGX_DEBUG_NO_PLANES);
+
       res->stride = res->pitch * util_format_get_blocksize(templ->format);
       simple_mtx_lock(&screen->lock);
-      e = sgxws_bo_alloc(screen->dev, &res->bo, SGXWS_MEM_RENDER_TARGET,
+      e = sgxws_bo_alloc(screen->dev, &res->bo,
+                         contig ? SGXWS_MEM_SCANOUT : SGXWS_MEM_RENDER_TARGET,
                          align(res->stride * templ->height0, 4096), 0x1000);
       simple_mtx_unlock(&screen->lock);
       if (e)
          goto fail;
       res->content_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
       res->cube0_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
-      SGX_DBG(SYNC, "render target %ux%u %s at %#x\n", templ->width0,
-              templ->height0, util_format_short_name(templ->format),
-              res->bo.va);
+      SGX_DBG(SYNC, "render target %ux%u %s at %#x: bind %#x, %s memory%s\n",
+              templ->width0, templ->height0, util_format_short_name(templ->format),
+              res->bo.va, templ->bind, contig ? "contiguous" : "ordinary",
+              screen->ro ? ", a display device's screen" : "");
       /* kmsro with a dumb-buffer display (dumb_display): ours until a KMS
        * handle is asked for (sgx_resource_get_handle), then the display's,
        * rendered into from then on.  Every DRI3 back buffer is asked for as
@@ -415,6 +426,10 @@ sgx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
       res->cube0_fprint = SGX_FPRINT_TEX_IMPORTED;
       return true;
    case WINSYS_HANDLE_TYPE_FD:
+      /* a scanout buffer a compositor may put on a plane: the display device's own buffer
+       * first, which it can scan out (a display without an IOMMU reads contiguous memory alone) */
+      if (res->dumb_later && screen->display_planes)
+         make_scanout(screen, res);
       simple_mtx_lock(&screen->lock);
       e = sgxws_bo_export(screen->dev, &res->bo, &fd);
       simple_mtx_unlock(&screen->lock);
@@ -758,6 +773,7 @@ resource_free(struct sgx_screen *screen, struct sgx_resource *res)
    pipe_resource_reference(&res->vol_rt, NULL);
    if (res->data)
       align_free(res->data);
+   FREE(res->damage);
    FREE(res);
 }
 
@@ -1824,10 +1840,59 @@ sgx_is_dmabuf_modifier_supported(struct pipe_screen *pscreen, uint64_t modifier,
    return modifier == DRM_FORMAT_MOD_LINEAR && format_shareable(format);
 }
 
+/*
+ * EGL_KHR_partial_update: the window buffer's damage for the frame about to
+ * be drawn (no rectangles: the whole buffer).  Kept as the tiles a render
+ * into the buffer may change (begin_frame), so a compositor that redraws
+ * only its damage pays for those tiles alone.  A buffer that can't take a
+ * partial render (multisampled, a volume, past the mask) keeps every tile.
+ */
+static void
+sgx_resource_set_damage_region(struct pipe_screen *pscreen, struct pipe_resource *prsc,
+                               unsigned int nrects, const struct pipe_box *rects)
+{
+   struct sgx_screen *screen = sgx_screen(pscreen);
+   struct sgx_resource *res = sgx_resource(prsc);
+   bool ok = prsc->target == PIPE_TEXTURE_2D && prsc->nr_samples <= 1 && nrects;
+
+   simple_mtx_lock(&screen->lock);
+   if (ok && !res->damage)
+      res->damage = CALLOC_STRUCT(sgxws_tile_mask);
+   res->partial = ok && res->damage &&
+                  sgx_damage_tiles(prsc->width0, prsc->height0, rects, nrects, res->damage);
+   simple_mtx_unlock(&screen->lock);
+}
+
+/* Planes on the display device past one primary a CRTC: overlays a compositor can put a
+ * client's buffer on.  Without the universal-planes cap only overlays are listed, with it
+ * the primaries too: either way more planes than CRTCs. */
+static bool
+display_has_planes(const struct renderonly *ro)
+{
+   drmModeResPtr res;
+   drmModePlaneResPtr planes;
+   bool more = false;
+
+   if (!ro || ro->kms_fd < 0)
+      return false;
+   res = drmModeGetResources(ro->kms_fd);
+   planes = drmModeGetPlaneResources(ro->kms_fd);
+   if (res && planes)
+      more = planes->count_planes > (uint32_t)res->count_crtcs;
+   drmModeFreePlaneResources(planes);
+   drmModeFreeResources(res);
+   return more;
+}
+
 void
 sgx_resource_screen_init(struct sgx_screen *screen)
 {
+   screen->display_planes =
+      !(sgx_drv_debug & SGX_DEBUG_NO_PLANES) && display_has_planes(screen->ro);
    screen->base.resource_create = sgx_resource_create;
+   /* partial renders are the SGX544's (its region array's tiles) */
+   if (screen->core->usse == SGX_USSE2 && !(sgx_drv_debug & SGX_DEBUG_NO_PARTIAL))
+      screen->base.set_damage_region = sgx_resource_set_damage_region;
    screen->base.resource_from_user_memory = sgx_resource_from_user_memory;
    screen->base.resource_destroy = sgx_resource_destroy;
    screen->vbo_slabs_ok =

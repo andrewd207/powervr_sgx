@@ -375,9 +375,23 @@ struct drm_powervr_sgx_ioctl_dev_query_args {
  * returns -EINVAL. The GPU sees it read-only. It has no CPU mapping and
  * can't be exported, so %DRM_POWERVR_SGX_BO_ALLOW_CPU_ACCESS must be clear. Its
  * contents arrive only through %DRM_IOCTL_POWERVR_SGX_UPLOAD_CODE, which
- * validates them. Bits 2..63 of the flags are reserved.
+ * validates them. 
  */
 #define DRM_POWERVR_SGX_BO_CODE _BITULL(1)
+
+/**
+ * DRM_POWERVR_SGX_BO_CONTIGUOUS - Physically contiguous memory, for a buffer a
+ * display controller may scan out.
+ *
+ * A display controller without an IOMMU (sun4i-drm on the A31) imports only a
+ * dma-buf whose memory is one contiguous range. Such an object comes from the
+ * contiguous memory area (CMA), zeroed, and is used as any other object: the
+ * GPU maps it, the CPU maps it write-combined, PRIME exports it. When the area
+ * has no room the object is ordinary shmem and the kernel log says so: the
+ * flag is a request, never a reason to fail. It can't be combined with
+ * %DRM_POWERVR_SGX_BO_CODE. Bits 3..63 of the flags are reserved.
+ */
+#define DRM_POWERVR_SGX_BO_CONTIGUOUS _BITULL(2)
 
 /**
  * struct drm_powervr_sgx_ioctl_create_bo_args - Arguments for %DRM_IOCTL_POWERVR_SGX_CREATE_BO

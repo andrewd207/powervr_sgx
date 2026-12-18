@@ -136,15 +136,18 @@ int
 sgxws_bo_alloc(struct sgxws_dev *d, struct sgxws_bo *bo, enum sgxws_mem mem,
                uint32_t size, uint32_t align)
 {
+   /* a colour buffer's attributes; a scanout one's memory contiguous */
+   const uint32_t colour = SGXWS_ATTRIBS_COLOR |
+                           (mem == SGXWS_MEM_SCANOUT ? SGXWS_ATTRIBS_CONTIGUOUS_FLAG : 0);
    int e;
 
    /* SGX_TEX_GENERAL_HEAP: sampled buffers go to the general heap (addresses from 0x3e000000), a
     * probe of the dependent read's state address, whose top nibble may not be covered */
-   if ((mem == SGXWS_MEM_TEXTURE || mem == SGXWS_MEM_RENDER_TARGET) &&
+   if ((mem == SGXWS_MEM_TEXTURE || mem == SGXWS_MEM_RENDER_TARGET || mem == SGXWS_MEM_SCANOUT) &&
        debug_get_bool_option("SGX_TEX_GENERAL_HEAP", false)) {
       e = sgxws_bo_alloc_heap(d, bo, SGX_HEAP_GENERAL,
-                              mem == SGXWS_MEM_TEXTURE ? 0x3 : SGXWS_ATTRIBS_COLOR, size, align);
-      if (!e && mem == SGXWS_MEM_RENDER_TARGET)
+                              mem == SGXWS_MEM_TEXTURE ? 0x3 : colour, size, align);
+      if (!e && mem != SGXWS_MEM_TEXTURE)
          sgxws_bo_prepare_target(d, bo);
       return e;
    }
@@ -156,18 +159,17 @@ sgxws_bo_alloc(struct sgxws_dev *d, struct sgxws_bo *bo, enum sgxws_mem mem,
     * texture heap is full. */
    switch (mem) {
    case SGXWS_MEM_RENDER_TARGET:
+   case SGXWS_MEM_SCANOUT:
       /* a core that samples anywhere puts its targets in the general heap
        * at once: the texture heap was not full, only not asked */
       e = -ENOMEM;
       if (d->core->sample_texture_heap_only) {
-         e = sgxws_bo_alloc_heap(d, bo, SGX_HEAP_TEXTURE, SGXWS_ATTRIBS_COLOR,
-                                 size, align);
+         e = sgxws_bo_alloc_heap(d, bo, SGX_HEAP_TEXTURE, colour, size, align);
          if (e)
             texture_heap_full();
       }
       if (e)
-         e = sgxws_bo_alloc_heap(d, bo, SGX_HEAP_GENERAL, SGXWS_ATTRIBS_COLOR,
-                                 size, align);
+         e = sgxws_bo_alloc_heap(d, bo, SGX_HEAP_GENERAL, colour, size, align);
       if (!e)
          sgxws_bo_prepare_target(d, bo);
       return e;

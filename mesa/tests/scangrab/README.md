@@ -14,6 +14,7 @@ drawn content sits inside each one.
 
     scangrab [-D /dev/dri/card1] [-n COUNT] [-i INTERVAL_MS] [-s SCALE] -o OUTDIR
     scangrab --selftest
+    scangrab -P [-D /dev/dri/card1] [-s SCALE] -o OUTDIR
 
 - `-D CARD` DRM card to read (default `/dev/dri/card1`).
 - `-n COUNT` number of grabs (default 1).
@@ -22,6 +23,11 @@ drawn content sits inside each one.
 - `-s SCALE` downscale factor, nearest neighbour (default 4: a 2048x1536
   frame becomes 512x384).
 - `-o OUTDIR` output directory (created if missing; its parent must exist).
+- `-P` once, every plane that has a framebuffer: `OUTDIR/planes.txt` (plane,
+  CRTC, fb, the fb's size, type 0 overlay / 1 primary / 2 cursor, zpos and the
+  CRTC rectangle) and `OUTDIR/plane_ID_fbID.ppm` each, downscaled by `-s`.
+  What the panel shows is the planes stacked by zpos at their rectangles
+  (a compositor that puts a window on an overlay plane).
 
 GEM handles (`DRM_IOCTL_MODE_GETFB2`, falling back to the legacy
 `DRM_IOCTL_MODE_GETFB`) need root or DRM master. Without it, or when the

@@ -874,7 +874,15 @@ static void ta_wr_tiling(struct pvrsgx_device *sdev, const struct pvrsgx_job *jo
  */
 static unsigned int pvrsgx_sgx544_ta_dpm_log;
 module_param_named(sgx544_ta_dpm_log, pvrsgx_sgx544_ta_dpm_log, uint, 0644);
-MODULE_PARM_DESC(sgx544_ta_dpm_log, "Bring-up (SGX544): log the DPM's list and page counters at each scene's start and after its TA (default 0: off)");
+MODULE_PARM_DESC(sgx544_ta_dpm_log, "Bring-up (SGX544): log the DPM's list and page counters at each scene's start and after its TA; b1 also when the render has ended, serial runs only (default 0: off)");
+/*
+ * b1: the same five counters once more when the completion path finds the
+ * render done, with no TA stage running (sgx544_overlap < 2). Their change
+ * from "after the hand-over" is what the 3D's page return and the end of
+ * render commit did to the TA's side (docs/porting/ta-3d-overlap.md, Q1, Q6).
+ */
+#define SGX544_TA_DPM_LOG_RENDER_END_SHIFT	1
+#define SGX544_TA_DPM_LOG_RENDER_END_FLAG	BIT(SGX544_TA_DPM_LOG_RENDER_END_SHIFT)
 
 static void ta_dpm_log(struct pvrsgx_device *sdev, const char *when)
 {
@@ -885,6 +893,15 @@ static void ta_dpm_log(struct pvrsgx_device *sdev, const char *when)
 		 when, sgx_rd(sdev, SGX544_TA_DPM_HEAD), sgx_rd(sdev, SGX544_TA_DPM_3D_HEAD),
 		 sgx_rd(sdev, SGX544_TA_DPM_PREV), sgx_rd(sdev, SGX544_TA_DPM_TAKEN),
 		 sgx_rd(sdev, SGX544_TA_DPM_TAKEN2));
+}
+
+/* From the completion path, a render found done with nothing else running. */
+void pvrsgx_ta_dpm_log_render_end(struct pvrsgx_device *sdev)
+{
+	if (sdev->family->core != PVRSGX_CORE_SGX544 ||
+	    !(READ_ONCE(pvrsgx_sgx544_ta_dpm_log) & SGX544_TA_DPM_LOG_RENDER_END_FLAG))
+		return;
+	ta_dpm_log(sdev, "after the render");
 }
 
 /*

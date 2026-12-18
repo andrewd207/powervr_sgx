@@ -63,6 +63,8 @@ struct pvrsgx_gputime_job {
 	u64 id;
 	/** @submit_ns: ktime when the submit ioctl created the job (0 with job_timing off). */
 	u64 submit_ns;
+	/** @init_ns: ktime when its type's init (an SGX544 render's TA objects) had finished. */
+	u64 init_ns;
 	/** @queued_ns: ktime when it was pushed to its scheduler queue. */
 	u64 queued_ns;
 	/** @run_ns: ktime when run_job took it. */
@@ -77,6 +79,10 @@ struct pvrsgx_gputime_job {
 	u32 start_timer[PVRSGX_GPUTIME_BANKS];
 	/** @start_perf: The perf counter block through each bank at the kick. */
 	u32 start_perf[PVRSGX_GPUTIME_BANKS][PVRSGX_GPUTIME_PERF_WORDS];
+	/** @in_ring: Its sample is in the ring at @slot, for the signal time. */
+	bool in_ring;
+	/** @slot: The ring slot of its sample. */
+	unsigned int slot;
 };
 
 /**
@@ -101,6 +107,10 @@ struct pvrsgx_gputime_entry {
 	u64 start_ns;
 	/** @end_ns: ktime when the job was found complete. */
 	u64 end_ns;
+	/** @init_ns: ktime when its type's init had finished (in submit). */
+	u64 init_ns;
+	/** @signal_ns: ktime when its hardware fence was signalled, 0 if not seen. */
+	u64 signal_ns;
 	/** @delta_ns: @end_ns - @start_ns. */
 	u64 delta_ns;
 	/** @kind: enum pvrsgx_gputime_kind. */
@@ -140,12 +150,14 @@ struct pvrsgx_gputime_ring {
 int pvrsgx_gputime_init(struct pvrsgx_device *sdev);
 void pvrsgx_gputime_fini(struct pvrsgx_device *sdev);
 void pvrsgx_gputime_job_created(struct pvrsgx_job *job, u32 submit_type, u64 client_id);
+void pvrsgx_gputime_job_inited(struct pvrsgx_job *job);
 void pvrsgx_gputime_job_queued(struct pvrsgx_job *job);
 void pvrsgx_gputime_job_run(struct pvrsgx_job *job);
 void pvrsgx_gputime_ta_start(struct pvrsgx_job *job);
 void pvrsgx_gputime_ta_end(struct pvrsgx_job *job);
 void pvrsgx_gputime_job_start(struct pvrsgx_device *sdev, struct pvrsgx_job *job);
 void pvrsgx_gputime_jobs_done(struct pvrsgx_device *sdev, struct list_head *finished);
+void pvrsgx_gputime_job_signalled(struct pvrsgx_device *sdev, struct pvrsgx_job *job, u64 now_ns);
 
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 int pvrsgx_gputime_job_times_show(struct seq_file *m, void *unused);

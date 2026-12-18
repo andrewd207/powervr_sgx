@@ -434,3 +434,155 @@ Test: the full glmark2 run (or its scene changes: effect2d, pulsar,
 desktop, buffer, ideas, jellyfish, with Weston) at `sgx544_idle_dir` = 0,
 then 2 (the wait and its log), then 3 or 7. With 0 the new report names the
 scene and the gap; with 2 the log says whether the pixel pipe was still busy.
+
+**O, 2026-12-17, module cmb6 (a31-cmb3 00a7f914), Weston, 5 runs, no
+fault** (research/runs-2026-12-17/pagefault/): the scene-change list
+(effect2d, pulsar, desktop, buffer, ideas, jellyfish, then effect2d, pulsar,
+desktop, effect2d and pulsar again) at `sgx544_idle_dir=0`; the full default
+list at 0, at 2 and at 0 again; and the full list at 0 with cmb5's TA waits
+(`sgx544_ta_spin_us=0 sgx544_ta_finish_poll_us=200`). No time-out, reset or
+fault in any of them, and at 2 not one "still busy" line: at every
+completion the pixel pipe's clocks and the BIF's reads were off within
+200 us. cmb5's two faults came in one full run, so the fault is rare; that
+it didn't come back in four full runs doesn't show it is gone. The default
+stays 0. 2 costs nothing measurable (Score 51 on the full list, as at 0)
+and is the first setting to try once a fault is caught at 0.
+
+## 9. Queue efficiency: where the GPU sits idle
+
+From the job ring of the stage 0, a and b runs (research/runs-2026-12-17/
+overlap/res/, spin 200 and finish poll 20 unless said) and a31-prof's runs
+(prof/res2/, before stage 0). The scripts are in the overlap directory:
+`gaps.awk` sorts the jobs by run_job and puts each idle gap before a job into
+one of two kinds:
+
+- **ready**: the job was queued before the previous one ended, so the gap
+  is the driver's and the scheduler's latency;
+- **starved**: it was queued later, so there was no work: the gap is the
+  clients'. Its only kernel part is queue to run_job on an idle scheduler.
+
+`client.awk` tells, per client, whether its next submit comes before its
+last job's end (it keeps the GPU fed) or after (it waited). `pairs.awk`
+counts the TA time that overlap could hide.
+
+| run | span | busy (TA, 3D) | ready gaps: share, median | starved: share, of it queue->run median | submit->queue median |
+|---|---|---|---|---|---|
+| effect2d, Weston, spin 0 (s0e0) | 7.5 s | 98.7% (41.3, 57.0) | 1.0%, 62 us | 0.3%, 30 us | 152 us |
+| effect2d, Weston (s0e200) | 5.4 s | 91.7% (8.6, 82.5) | 0.9%, 56 us | 7.5%, 39 us | 288 us |
+| six scenes, Weston, stage a (sag6) | 12.7 s | 65.7% (7.5, 57.9) | 0.4%, 120 us | 33.9%, 76 us | 364 us |
+| six scenes, Weston, stage b (sbg6) | 12.6 s | 65.6% (7.1, 58.1) | 0.4%, 121 us | 34.0%, 74 us | 360 us |
+| drm off-screen, three scenes (sad) | 29.2 s | 44.3% (4.7, 39.5) | 0 | 55.7%, 43 us | 240 us |
+| a31-prof, spin 0: pulsar / texture / build | | 77.0 / 87.9 / 57.6% | 0.4 / 0.5 / 0.1%, 111 / 90 / 165 us | | |
+
+Host set-up inside run_job is under 0.4% everywhere: 0.1-0.2% before the TA
+and 0.2-0.4% from the TA's end to the kick.
+
+**What the numbers say (O):**
+
+1. **The kernel's queue costs about 1%.** A ready gap goes from the
+   completion (the ring's `end`) through the SLC write-back, the import
+   flushes and the signal, then drm_sched's free_job work and its run_job
+   work, to the next run_job. That is 56-62 us in effect2d, and it grows
+   with the client's CPU load: 90 us in texture, 111 in pulsar, 165 in
+   build. At 162 jobs a second in effect2d it is 0.9% of the time. Queue to
+   run_job on an idle scheduler is 30-80 us, but that is latency inside a
+   gap that is idle anyway.
+2. **Submit is 150-400 us of the client's CPU per job.** That includes
+   making and mapping the TA objects every job (`pvrsgx_ta_job_init()`).
+   It counts only where a client waits for each frame (glFinish): 240 us of
+   a 21 ms frame off-screen, about 1%.
+3. **Most idle is "no work", and it comes from the clients:**
+   - *Weston's pacing.* Weston (client 34 in s0e200) submits a composite
+     16.1 ms (median) after its last one ended, every 33.5 ms, every time.
+     The composite (TA 0.65 ms, 3D 16.4 ms at 64x48 tiles) is longer than
+     the 7 ms repaint window Weston leaves before the vblank, so each frame
+     takes two vblanks. Weston then waits for the flip and for the next
+     repaint point. The composite alone is 82.5% of the GPU in effect2d. No
+     queue change helps here. A smaller composite (damage, a31-damage)
+     does, and a repaint window that fits it (`WESTON_REPAINT_WINDOW`) once
+     it is short enough.
+   - *The client's throttle.* glmark2 in effect2d keeps the GPU fed: 657 of
+     its 869 submits come before its previous job ended. Its "fence waits"
+     (1.5 s of every 2 s, Mesa's stats) are the GL frontend's one-frame
+     throttle at swap (`fence_finish` on the last swap's fence). That is
+     the right wait for a GPU-bound client. The 211 late submits (4.7 ms
+     median) are the frames that waited behind a 16 ms composite. Mesa
+     itself waits nowhere else: slot wait, sync wait and scanout latency
+     are 0. Shared buffers already carry implicit fences (dma-buf
+     export/import of sync files in `shared_wait()`/`shared_signal()`).
+     Weston logs that it runs without EGL_ANDROID_native_fence_sync, so it
+     uses implicit sync for its flips. That is not a wait in Mesa: the
+     atomic commit waits on the buffer's fence in the kernel.
+   - *Client CPU.* In build, pulsar and shading, the client's Gallium
+     vertex path keeps it at 87% of a CPU (perf-survey §6 item 3). The
+     six-scene runs are 34% idle for this reason.
+   - *glmark2-es2-drm off-screen is serial by design.* Every submit comes
+     after the previous job's end (1023 of 1023): the benchmark waits for
+     each frame. Nothing in the queue can overlap it.
+4. **What overlap can still win is small now:** `pairs.awk` on s0e200 finds
+   back-to-back pairs of the same client (mode 2) whose TA could hide under
+   the previous 3D. Together that is 4.8% of the time, plus 1.2% for pairs
+   of two clients (mode 3 only), plus the 0.9% of ready gaps, which overlap
+   also removes: about 7% in effect2d. It is 2% in the six-scene mix, where
+   few jobs come back to back. Stage 0 already took the TA from 41% to 9%.
+
+**Changes, all off by default:**
+
+- `sched_highpri` (0444): drm_sched's work goes on an ordered WQ_HIGHPRI
+  queue of the driver's own (`args.submit_wq`), so the two work hops of a
+  ready gap don't wait behind the busy client. Target: the ready gaps that
+  grow with client load, 90-165 us down toward effect2d's 56 us.
+- The job ring has two new last columns: `init_ns` (submit has made the
+  job's objects) and `signal_ns` (the completion path signalled the fence).
+  `gaps.awk` splits submit to queue into "objects" and "the rest", and
+  splits a ready gap into "completion to signal" and "signal to run_job".
+  That shows whether reusing the per-job TA objects (perf-survey item 7)
+  is worth its risk. It touches the objects' lifetime, which §8's faults
+  also touch, so it is not done blind.
+- `WESTON_REPAINT_WINDOW=N` (tools/tablet/weston-run.sh, a script deploy):
+  Weston's `[core] repaint-window`. With a composite under about 9 ms, a
+  window of 12-15 ms lets Weston make every vblank.
+- Kicking the next job's 3D straight from the completion path, and a
+  second job queued behind the running one, are what stage c does
+  (`job_kick_pending()`, credit 2): with `sgx544_overlap>=2` a back-to-back
+  job's TA stage runs during the 3D before it, and the completion path
+  kicks its 3D before it signals. Nothing in serial mode can kick from the
+  completion path, because the host must run the TA between two 3Ds.
+- No CPU wait on the TA before the 3D is queued is possible in serial mode
+  either. The TA is driven by the host, and its finish has no interrupt we
+  know of (EVENT_STATUS b13 is acked by the microkernel's dispatcher,
+  §4). In stage c the wait is hidden under the 3D before it.
+
+## 10. Stage c against the capture questions
+
+Stage c (modes 2 and 3) is built (§2). It needs no answer before its first
+run: every unknown is a parameter and the run order is in §6. What each
+question can and cannot learn from our own driver:
+
+| Q | Our driver, safely | Needs the capture |
+|---|---|---|
+| Q1 PB and free lists | Halves make the TA's and the 3D's pages disjoint (stage a passed). `sgx544_ta_dpm_log=3` (b1, new) logs the TA's five DPM counters (0x0700, 0x070c, 0x0710, 0x0724, 0x072c) after the hand-over and again once the render has ended, in serial runs. If the 3D's page return and the end commit leave them alone, TA N+1 can't be disturbed through them. `sgx544_ovl_dealloc=0` then removes the page return from overlapped renders altogether | Whether the original driver shares one PB, if halves cost too much memory or partial renders |
+| Q2 0x0664 | A/B `sgx544_ovl_load_sel` 0 against 5 in mode 2, with every quad checked. Only matters if Q1's log shows shared counters | Its meaning |
+| Q3 DPM slots, the state clear beside a 3D | Not without overlap: the first mode-2 run is the test (a broken 3D times out and resets, as in the stage runs), then `sgx544_ovl_begin_late=1` for the five scene-start writes | The slot numbers, if mode 2 fails and begin_late doesn't fix it |
+| Q4 invalidates | A/B `sgx544_ovl_ta_inval` 1 against 0, every quad checked (a dropped 3D line is a wrong pixel). 1, the full set, is the safe side | Which bits the original driver uses, only to drop work |
+| Q5 BIF lists | Mode 2 needs none: one VM, one directory. Mode 3 is A/B against mode 2 with two processes, every quad checked | Only if mode 3 fails |
+| Q6 the render's end during a TA | The Q1 log (after the hand-over against after the render) shows what the end commit writes to the TA's side in serial runs. In mode 2 it then runs beside a TA, on the other half | Whether the original driver holds the TA during it, if mode 2 fails |
+
+So the capture is needed only if a mode-2 run fails and the A/B parameters
+don't fix it. Expected gain (§9): up to about 7% in a GPU-bound scene
+(effect2d under Weston), about 2% in the six-scene mix.
+
+**Tablet plan, 6 GPU runs** (`research/runs-2026-12-17/overlap/run.sh`, with
+`KOF=overlap2`, which is `out/powervr_sgx/powervr_sgx-overlap2.ko`: a31-overlap
+0ca1b329, job_timing=1, the render microkernel, the merged Weston libs from
+`L`, then `R`):
+
+| # | part | what | answers |
+|---|---|---|---|
+| 1 | `qh` | sched_highpri=1, six scenes, Weston | ready gaps against sbg6 (121 us median); the split by the new columns |
+| 2 | `dpm` | sgx_quad544 serial, `sgx544_ta_dpm_log=3` | Q1, Q6 on our own driver |
+| 3-4 | `c2` | mode 2: quads checked, then six scenes under Weston | stage c's first run: overlap in the ring, FPS, no resets |
+| 5-6 | `c3` | mode 3: six scenes under Weston, then two processes at once | cross-VM overlap (Q5) |
+
+If run 3 fails: `sgx544_ovl_ta_inval=0`, then `sgx544_ovl_begin_late=1`,
+then `sgx544_ovl_dealloc=0` (§6), each as one more run in place of 5-6.

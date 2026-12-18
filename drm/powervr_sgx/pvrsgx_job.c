@@ -251,6 +251,17 @@ static bool pvrsgx_job_progressed(struct pvrsgx_device *sdev, struct pvrsgx_job 
 	return true;
 }
 
+/*
+ * The scheduler's work (free_job, then run_job for the next job) on an ordered
+ * high-priority queue of the driver's own instead of drm_sched's ordinary
+ * one. A completion reaches the next run_job through two work hops; on the
+ * ordinary queue each waits behind whatever the busy client's CPU runs
+ * (docs/porting/ta-3d-overlap.md, "Queue efficiency"). Read at bind.
+ */
+static bool sched_highpri;
+module_param(sched_highpri, bool, 0444);
+MODULE_PARM_DESC(sched_highpri, "Run the scheduler's work on a high-priority ordered queue (default 0: drm_sched's own queue)");
+
 static int cpu_latency_us = -1;
 module_param(cpu_latency_us, int, 0444);
 MODULE_PARM_DESC(cpu_latency_us,
@@ -758,6 +769,10 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 	/* The timing sample first, so the cache write-back below is not in it. */
 	if (locked && !list_empty(&finished))
 		pvrsgx_gputime_jobs_done(sdev, &finished);
+	/* Bring-up: the TA's DPM counters after a serial render (no TA stage beside it). */
+	if (locked && !list_empty(&finished) && !more && !sdev->ovl.pending &&
+	    sdev->ovl.mode < PVRSGX_OVL_SAME_VM && READ_ONCE(sdev->powered))
+		pvrsgx_ta_dpm_log_render_end(sdev);
 	/* Before the fences signal: what the jobs stored reaches memory first. */
 	if (locked && !list_empty(&finished) && READ_ONCE(slc_flush_done) && READ_ONCE(sdev->powered))
 		pvrsgx_slc_flush(sdev);
@@ -795,8 +810,11 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 	}
 	spin_lock_irqsave(&sdev->fence_lock, flags);
 	list_for_each_entry_safe(job, tmp, &finished, node) {
+		u64 now = ktime_get_ns();
+
 		list_del_init(&job->node);
-		job_account(job, ktime_get_ns());
+		job_account(job, now);
+		pvrsgx_gputime_job_signalled(sdev, job, now);
 		trace_pvrsgx_job_done(job->type, job->hw_fence->seqno);
 		dma_fence_signal_locked(job->hw_fence);
 	}
@@ -1600,12 +1618,25 @@ int pvrsgx_job_init(struct pvrsgx_device *sdev)
 		pvrsgx_gputime_fini(sdev);
 		return -ENOMEM;
 	}
+	if (READ_ONCE(sched_highpri)) {
+		sdev->sched_wq = alloc_ordered_workqueue("powervr_sgx_sched", WQ_MEM_RECLAIM | WQ_HIGHPRI);
+		if (!sdev->sched_wq) {
+			destroy_workqueue(sdev->free_wq);
+			destroy_workqueue(sdev->wq);
+			pvrsgx_gputime_fini(sdev);
+			return -ENOMEM;
+		}
+		args.submit_wq = sdev->sched_wq;
+	}
 	lockdep_prime(sdev);
 	pvrsgx_coredump_init(sdev);
 	sdev->fence_context = dma_fence_context_alloc(1);
 	err = drm_sched_init(&sdev->sched, &args);
 	if (err) {
 		pvrsgx_coredump_fini(sdev);
+		if (sdev->sched_wq)
+			destroy_workqueue(sdev->sched_wq);
+		sdev->sched_wq = NULL;
 		destroy_workqueue(sdev->free_wq);
 		destroy_workqueue(sdev->wq);
 		pvrsgx_gputime_fini(sdev);
@@ -1711,6 +1742,10 @@ void pvrsgx_job_unquiesce(struct pvrsgx_device *sdev)
 void pvrsgx_job_fini(struct pvrsgx_device *sdev)
 {
 	drm_sched_fini(&sdev->sched);
+	/* drm_sched_fini leaves a queue it was given alone */
+	if (sdev->sched_wq)
+		destroy_workqueue(sdev->sched_wq);
+	sdev->sched_wq = NULL;
 	cancel_delayed_work_sync(&sdev->poll_work);
 	cancel_work_sync(&sdev->reap_work);
 	/* Drains the jobs' final puts, which drm_sched_fini may have queued. */
@@ -2078,6 +2113,7 @@ static int job_create(struct drm_file *file, const struct drm_powervr_sgx_job *i
 		if (err)
 			return err;
 	}
+	pvrsgx_gputime_job_inited(job);
 
 	err = job_sync_ops(file, ja, &in->sync_ops, prev, nprev);
 	if (err)

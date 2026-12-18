@@ -477,9 +477,35 @@ TEST_F(sgx2_compile_test, scalar_constant_is_one_broadcast_register)
    ));
 }
 
-/* a swizzle that crosses pairs is copied into a pair of its own once, and a second read of the
- * same lanes reuses the copy */
+/* a swizzle that crosses pairs, read by fma (which has no lane selects), is copied into a pair
+ * of its own once, and a second read of the same lanes reuses the copy */
 TEST_F(sgx2_compile_test, swizzled_source_copy_is_reused)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_variable *z = varying("z", 4, VARYING_SLOT_VAR2);
+   nir_def *s = nir_swizzle(&b, nir_load_var(&b, x), (unsigned[]){2, 0, 3, 1}, 4);
+   nir_def *vy = nir_load_var(&b, y), *vz = nir_load_var(&b, z);
+   colour(nir_fmul(&b, nir_ffma(&b, s, vy, vz), nir_ffma(&b, s, vz, vy)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program(
+      "or r0, pa2, #0 [skipinv]\n"
+      "or r1, pa0, #0 [skipinv]\n"
+      "fma r2, r0, pa4, pa8\n"
+      "fma r4, r0, pa8, pa4\n"
+      "fmul r0, r2, r4\n"
+      "or r2, pa3, #0 [skipinv]\n"
+      "or r3, pa1, #0 [skipinv]\n"
+      "fma r4, r2, pa6, pa10\n"
+      "fma r6, r2, pa10, pa6\n"
+      "fmul r2, r4, r6\n"
+      "pck pa0, r0.zyxw, r2\n"
+      "or o0, pa0, #0 [skipinv end_guess]\n"
+   ));
+}
+
+/* class 0x01 reads a swizzle that crosses pairs through srcb's lane selects: no copy */
+TEST_F(sgx2_compile_test, swizzled_source_is_read_through_lane_selects)
 {
    nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
    nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
@@ -489,17 +515,13 @@ TEST_F(sgx2_compile_test, swizzled_source_copy_is_reused)
                    nir_fadd(&b, s, nir_load_var(&b, z))));
    ASSERT_TRUE(compile()) << out.log;
    EXPECT_EQ(text(), program(
-      "or r0, pa2, #0 [skipinv]\n"
-      "or r1, pa0, #0 [skipinv]\n"
-      "fadd r2, pa4, r0\n"
-      "fadd r4, pa8, r0\n"
-      "fmul r0, r2, r4\n"
-      "or r2, pa3, #0 [skipinv]\n"
-      "or r3, pa1, #0 [skipinv]\n"
-      "fadd r4, pa6, r2\n"
-      "fadd r6, pa10, r2\n"
-      "fmul r2, r4, r6\n"
-      "pck pa0, r0.zyxw, r2\n"
+      "fadd r0, pa4, pa0.x [l15_17=2]\n"
+      "fadd r2, pa6, pa0 [l15_17=3]\n"
+      "fadd r4, pa8, pa0.x [l15_17=2]\n"
+      "fmul r6, r0, r4\n"
+      "fadd r0, pa10, pa0 [l15_17=3]\n"
+      "fmul r4, r2, r0\n"
+      "pck pa0, r6.zyxw, r4\n"
       "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
 }
@@ -519,14 +541,10 @@ TEST_F(sgx2_compile_test, swizzled_value_is_written_in_its_readers_order)
    EXPECT_EQ(text(), program(
       "fmul r0, pa0, pa4\n"
       "fmul r2, pa2, pa6\n"
-      "or r4, pa11, #0 [skipinv]\n"
-      "or r5, pa10, #0 [skipinv]\n"
-      "fmax r6, r2, r4\n"
-      "or r2, pa9, #0 [skipinv]\n"
-      "or r3, pa8, #0 [skipinv]\n"
-      "fmax r4, r0, r2\n"
-      "fmin r0, r4, pa8\n"
-      "fmin r2, r6, pa10\n"
+      "fmax r4, r2, pa10.x [l15_17=1]\n"
+      "fmax r2, r0, pa8.x [l15_17=1]\n"
+      "fmin r0, r2, pa8\n"
+      "fmin r2, r4, pa10\n"
       "pck pa0, r0.zyxw, r2\n"
       "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
@@ -691,16 +709,16 @@ TEST_F(sgx2_compile_test, if_else_branches)
    nir_pop_if(&b, NULL);
    ASSERT_TRUE(compile()) << out.log;
    std::string t = text();
-   EXPECT_EQ(t.substr(0, t.find("or r4, pa1")),
+   EXPECT_EQ(t.substr(0, t.find("fmul")),
              START + std::string("or r0, pa4, #0 [skipinv]\n"
                                  "or r1, pa5, #0 [skipinv]\n"
                                  "or r2, pa6, #0 [skipinv]\n"
                                  "or r3, pa7, #0 [skipinv]\n"
                                  "or r4, pa0, #0 [skipinv]\n"
                                  "test.fsub.lt p0, r4, r0 [skipinv h12_15=8]\n"
-                                 "(!p0) br #426\n"));
+                                 "(!p0) br #215\n"));
    /* the branch lands on the pack, past the then-side's last write */
-   const unsigned br_at = 7, br_target = 426;
+   const unsigned br_at = 7, br_target = 215;
    EXPECT_EQ(out.n_code, br_at + br_target + 2);
    EXPECT_EQ(out.code[br_at + br_target], word(PCK_R0_R2_BGRA_LO, PCK_PA0_HI));
    EXPECT_EQ(out.n_flow, 1u);
@@ -737,10 +755,9 @@ TEST_F(sgx2_compile_test, loop_with_break_branches_back_to_its_head)
    EXPECT_EQ(text(), program("or r0, pa0, #0 [skipinv]\n"
                              "or r2, pa4, #0 [skipinv]\n"
                              "test.fsub.lt p0, r2, r0 [skipinv h12_15=8]\n"
-                             "(p0) br #4\n"
-                             "or r2, pa5, #0 [skipinv]\n"
-                             "fmul r0, r0, r2.x\n"
-                             "br #-5\n"
+                             "(p0) br #3\n"
+                             "fmul r0, r0, pa4 [l15_17=1]\n"
+                             "br #-4\n"
                              "or r2, r0, #0 [skipinv]\n"
                              "or r3, r0, #0 [skipinv]\n"
                              "or r4, r0, #0 [skipinv]\n"
@@ -800,7 +817,7 @@ TEST_F(sgx2_compile_test, nested_loops)
                              "fadd r6, r0, r2\n"
                              "or r2, r4, #0 [skipinv]\n"
                              "limm r4, #1065353216 [skipinv]\n"
-                             "fsub r10, r4, r8\n"
+                             "fsub r10, r4, r8 [h14=0]\n"
                              "fmul r4, r10, r0\n"
                              "fma r0.x, r8, r6, r4\n"
                              "br #-12\n"
@@ -1218,8 +1235,7 @@ TEST_F(sgx2_compile_test, vertex_mvp_immediates)
       "limm r1, #0 [skipinv]\n"
       "fmul r2, r0, pa0.x\n"
       "limm r4, #0 [skipinv]\n"
-      "limm r5, #0 [skipinv]\n"
-      "fmul r6, r4, pa0.x\n"
+      "fmul r6, r4, pa0.x [h14=0]\n"
       "limm r4, #0 [skipinv]\n"
       "limm r5, #1065353216 [skipinv]\n"
       "or r8, pa1, #0 [skipinv]\n"
@@ -1816,9 +1832,8 @@ TEST_F(sgx2_compile_test, texture_srgb_decode)
       "limm r4, #1025879782 [skipinv]\n"
       "testmask.fsub.ge.dword r8, r4, r6 [skipinv nosched h12_15=8]\n"
       "limm r4, #1065353216 [skipinv]\n"
-      "limm r5, #1065353216 [skipinv]\n"
-      "fsub r6, r4, r2\n"
-      "fsub r18, r4, r8\n"
+      "fsub r6, r4, r2 [h14=0]\n"
+      "fsub r18, r4, r8 [h14=0]\n"
       "fmul r20, r6, r14\n"
       "fmul r6, r18, r16\n"
       "fma r14, r2, r10, r20\n"

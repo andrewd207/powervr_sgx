@@ -1183,48 +1183,161 @@ s2_group_lanes(unsigned mask, unsigned g)
 /* ------------------------------------------------------------------------
  * float selection */
 
-/* class 0x01: d = a op b, over each pair the write mask names. The a slot
- * reads per lane with no modifier; b is a vector or a broadcast of its
- * pair's lane 0 (l18), with a negate (h5) (the page, "Ops on hardware") */
+/*
+ * Class 0x01's operands (usse2-isa.md "The vector form of class 0x01"). srcb
+ * (l6-11) names the first pair of a four-register run: each lane reads any
+ * register of the run, lane 0's select in l15-16, lane 1's low bit in l18
+ * (the "vector" bit) and its high bit in l19. The addend slot (l0-5) reads
+ * per lane, or with h14 clear the one register h12 picks. h4 and h6 are the
+ * addend's and srcb's abs, h5 srcb's negate, h7-8 the write mask.
+ */
+#define S2_FALU_RUN_REGS          4u
+#define S2_FALU_SEL1_LOW_FLAG     1u /* lane 1's select bit in l18 */
+#define S2_FALU_SEL1_HIGH_SHIFT   1u /* lane 1's select bit in l19 */
+#define S2_FALU_ADDEND_RUN_VAL    1u /* h14: the addend read per lane */
+#define S2_FALU_ADDEND_SCALAR_VAL 0u /* h14: the addend one register, h12 its lane */
+
+/*
+ * r[] (the lanes in need) as a srcb run: the run's first pair in *base, the
+ * pair after it in *next when a lane reads that far (S2_NONE otherwise), and
+ * each lane's select. A vreg read across two of its pairs keeps them in a
+ * row (contig). A lane not in need reads what a lane in need reads.
+ */
+static bool
+s2_falu_run(struct s2_ctx *s, const struct s2_ref r[S2_LANES], unsigned need,
+            struct s2_slot slot, struct s2_ref *base, struct s2_ref *next,
+            uint8_t sel[S2_LANES])
+{
+   const struct s2_ref *f = NULL;
+   unsigned lo = ~0u;
+
+   if (sgx_debug(s->c, SGX_DBG_NO_FALU_SEL))
+      return false;
+   for (unsigned l = 0; l < S2_LANES; l++) {
+      if (!(need & BIT(l)))
+         continue;
+      if (!s2_pair_file(r[l].file))
+         return false;
+      if (f && (!s2_same_unit(f, &r[l]) || f->neg != r[l].neg || f->abs != r[l].abs))
+         return false;
+      if (!f)
+         f = &r[l];
+      lo = MIN2(lo, s2_pos(&r[l]));
+   }
+   if (!f || (f->neg && !slot.neg) || (f->abs && !slot.abs))
+      return false;
+   unsigned e = lo & ~1u;
+   bool span = false;
+   int any = -1;
+   for (unsigned l = 0; l < S2_LANES; l++) {
+      if (!(need & BIT(l)))
+         continue;
+      unsigned p = s2_pos(&r[l]);
+      if (p >= e + S2_FALU_RUN_REGS)
+         return false;
+      sel[l] = p - e;
+      span |= sel[l] >= S2_LANES;
+      any = l;
+   }
+   for (unsigned l = 0; l < S2_LANES; l++)
+      if (!(need & BIT(l)))
+         sel[l] = sel[any];
+   *base = s2_pair_base(*f);
+   base->neg = f->neg;
+   base->abs = f->abs;
+   if (f->file == S2_V)
+      base->comp = e;
+   else
+      base->n = e;
+   *next = (struct s2_ref){0};
+   if (span) {
+      if (f->file == S2_V) {
+         if (sgx_debug(s->c, SGX_DBG_NO_FALU_SPAN))
+            return false;
+         s2_vreg(s, f->n)->contig = true;
+      }
+      *next = *base;
+      next->neg = next->abs = false;
+      if (f->file == S2_V)
+         next->comp += S2_LANES;
+      else
+         next->n += S2_LANES;
+   }
+   return true;
+}
+
+/* class 0x01: d = a op b, over each pair the write mask names */
 static void
 s2_falu_pair(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
              unsigned pair_comp, unsigned lanes, struct s2_ref a[S2_LANES],
              struct s2_ref b[S2_LANES], bool commutative)
 {
-   const struct s2_slot slot_a = {.forms = S2_FORM_VEC_FLAG};
+   bool sel_ok = !sgx_debug(s->c, SGX_DBG_NO_FALU_SEL);
+   const struct s2_slot slot_a = {
+      .forms = S2_FORM_VEC_FLAG | (sel_ok ? S2_FORM_X_FLAG | S2_FORM_Y_FLAG : 0),
+      .abs = sel_ok,
+   };
    const struct s2_slot slot_b = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG,
-                                  .neg = opc != SGX2_ISA_OPC_FFRC};
+                                  .neg = opc != SGX2_ISA_OPC_FFRC, .abs = sel_ok};
+   uint8_t sel[S2_LANES];
+   struct s2_ref rb, rn;
 
-   {
-      if (commutative && !s2_fits(a, lanes, slot_a) && s2_fits(b, lanes, slot_a)) {
-         struct s2_ref t[S2_LANES];
-         memcpy(t, a, sizeof(t));
-         memcpy(a, b, sizeof(t));
-         memcpy(b, t, sizeof(t));
-      }
-      uint8_t la, lb;
-      struct s2_ref pa = s2_pair_src(s, a, lanes, slot_a, &la);
-      struct s2_ref pb = s2_pair_src(s, b, lanes, slot_b, &lb);
-      enum sgx2_isa_opc op = opc;
-      /* fsub is fadd with b negated (h5) */
-      if ((opc == SGX2_ISA_OPC_FADD || opc == SGX2_ISA_OPC_FSUB) && pb.neg) {
-         op = opc == SGX2_ISA_OPC_FADD ? SGX2_ISA_OPC_FSUB : SGX2_ISA_OPC_FADD;
-         pb.neg = false;
-      }
-
-      bool direct = s2_whole_pair_direct(s, d, pair_comp, lanes);
-      unsigned t = direct ? 0 : s2_new_vreg(s, S2_LANES);
-      struct s2_ins *i = s2_add(s, op);
-      i->in.wmask = SGX2_ISA_WMASK_VAL_XY;
-      i->dst = direct ? s2_vref(d->vreg, pair_comp) : s2_vref(t, 0);
-      i->src[2] = pa;
-      i->in.src[2].lane = la;
-      i->src[1] = pb;
-      i->in.src[1].lane = lb;
-      i->in.src[1].neg = pb.neg;
-      if (!direct)
-         s2_put_lanes(s, d, pair_comp, lanes, t);
+   /* a vector in the addend slot and the swizzle or broadcast in srcb, whose forms are wider */
+   const struct s2_slot slot_vec = {.forms = S2_FORM_VEC_FLAG};
+   if (commutative && !s2_fits(a, lanes, slot_vec) && s2_fits(b, lanes, slot_vec)) {
+      struct s2_ref t[S2_LANES];
+      memcpy(t, a, sizeof(t));
+      memcpy(a, b, sizeof(t));
+      memcpy(b, t, sizeof(t));
    }
+   uint8_t la, lb = SGX2_ISA_LANE_XY;
+   struct s2_ref pa = s2_pair_src(s, a, lanes, slot_a, &la);
+   struct s2_ref pb, pn = {0};
+   bool run = !s2_fits(b, lanes, slot_b) && s2_falu_run(s, b, lanes, slot_b, &rb, &rn, sel);
+   if (run) {
+      pb = rb;
+      pn = rn;
+   } else {
+      pb = s2_pair_src(s, b, lanes, slot_b, &lb);
+   }
+   enum sgx2_isa_opc op = opc;
+   /* fsub is fadd with b negated (h5) */
+   if ((opc == SGX2_ISA_OPC_FADD || opc == SGX2_ISA_OPC_FSUB) && pb.neg) {
+      op = opc == SGX2_ISA_OPC_FADD ? SGX2_ISA_OPC_FSUB : SGX2_ISA_OPC_FADD;
+      pb.neg = false;
+   }
+
+   bool direct = s2_whole_pair_direct(s, d, pair_comp, lanes);
+   bool masked = !direct && sel_ok && !sgx_debug(s->c, SGX_DBG_NO_FALU_MASK);
+   unsigned t = direct || masked ? 0 : s2_new_vreg(s, S2_LANES);
+   struct s2_ins *i = s2_add(s, op);
+   i->in.wmask = masked ? lanes : SGX2_ISA_WMASK_VAL_XY;
+   i->in.unnamed[SGX2_ISA_UNNAMED_C01_H7_8] = i->in.wmask ^ SGX2_ISA_C01_H7_8_VAL_USUAL;
+   i->dst = direct || masked ? s2_vref(d->vreg, pair_comp) : s2_vref(t, 0);
+   i->src[2] = pa;
+   i->in.src[2].lane = SGX2_ISA_LANE_XY;
+   if (la != SGX2_ISA_LANE_XY) {
+      i->in.unnamed[SGX2_ISA_UNNAMED_C01_H14] =
+         S2_FALU_ADDEND_SCALAR_VAL ^ SGX2_ISA_C01_H14_VAL_USUAL;
+      i->in.unnamed[SGX2_ISA_UNNAMED_C01_H12] =
+         (la == SGX2_ISA_LANE_Y) ^ SGX2_ISA_C01_H12_VAL_USUAL;
+   }
+   i->in.unnamed[SGX2_ISA_UNNAMED_C01_H4] = pa.abs ^ SGX2_ISA_C01_H4_VAL_USUAL;
+   i->src[1] = pb;
+   i->in.src[1].neg = pb.neg;
+   i->in.unnamed[SGX2_ISA_UNNAMED_C01_H6] = pb.abs ^ SGX2_ISA_C01_H6_VAL_USUAL;
+   if (run) {
+      i->in.src[1].lane = sel[1] & S2_FALU_SEL1_LOW_FLAG ? SGX2_ISA_LANE_XY : SGX2_ISA_LANE_X;
+      i->in.unnamed[SGX2_ISA_UNNAMED_C01_L15_17] = sel[0] ^ SGX2_ISA_C01_L15_17_VAL_USUAL;
+      i->in.unnamed[SGX2_ISA_UNNAMED_C01_L19_21] =
+         (sel[1] >> S2_FALU_SEL1_HIGH_SHIFT) ^ SGX2_ISA_C01_L19_21_VAL_USUAL;
+      /* the run's second pair: not an operand of the word, but read by it */
+      i->src[0] = pn;
+   } else {
+      i->in.src[1].lane = lb;
+   }
+   if (!direct && !masked)
+      s2_put_lanes(s, d, pair_comp, lanes, t);
 }
 
 
@@ -6637,3 +6750,4 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
       return -1;
    return s2_finish(&s, out);
 }
+

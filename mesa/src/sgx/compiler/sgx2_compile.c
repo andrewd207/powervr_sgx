@@ -8218,8 +8218,10 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
       struct sgx_shader alt = in;
       bool failed = ret || c->failed;
       c->failed = false;
-      if (c->log && failed)
+      if (c->log && failed) {
          c->log[log_len0] = '\0';
+         c->log_len = log_len0;
+      }
       int ret2 = s2_compile_try(c, &alt, S2_LEAN_NO_IREGS_FLAG);
       if (!ret2 && !c->failed && (failed || s2_better(c, &alt, out))) {
          if (!failed) {
@@ -8245,8 +8247,10 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
       if (s2_compile_try(c, &alt, leans[k]) || c->failed) {
          /* the first selection stands, and its log */
          c->failed = false;
-         if (c->log)
+         if (c->log) {
             c->log[log_len] = '\0';
+            c->log_len = log_len;
+         }
          free(alt.code);
          free(alt.blocks);
          continue;

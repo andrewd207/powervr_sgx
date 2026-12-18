@@ -1338,6 +1338,37 @@ s2_falu(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
  * negate (h5) is written on srca; srca and srcb have an abs (h18, h6), the
  * addend a negate and an abs (h3, h4) and no lane select (the page, "fma on
  * hardware") */
+#define S2_F32_ONE_BITS      0x3f800000u /* 1.0 */
+#define S2_F32_NEG_ZERO_BITS 0x80000000u /* -0.0: x * y + -0.0 is x * y, its sign too */
+
+/* source k (0 the product's a, 1 its b, 2 the addend) of the fma that computes alu: an add or
+ * subtract is a * 1.0 + b, a multiply a * b + -0.0 */
+static struct s2_ref
+s2_fma_src(struct s2_ctx *s, nir_alu_instr *alu, unsigned k, unsigned ch)
+{
+   switch (alu->op) {
+   case nir_op_fadd:
+   case nir_op_fsub:
+      if (k == 1)
+         return s2_ref(S2_K, S2_F32_ONE_BITS);
+      if (k == 2) {
+         struct s2_ref r = s2_alu_src(s, alu, 1, ch);
+         if (alu->op == nir_op_fsub && r.file == S2_K)
+            r.n ^= S2_F32_NEG_ZERO_BITS;
+         else if (alu->op == nir_op_fsub)
+            r.neg = !r.neg;
+         return r;
+      }
+      return s2_alu_src(s, alu, 0, ch);
+   case nir_op_fmul:
+      if (k == 2)
+         return s2_ref(S2_K, S2_F32_NEG_ZERO_BITS);
+      return s2_alu_src(s, alu, k, ch);
+   default:
+      return s2_alu_src(s, alu, k, ch);
+   }
+}
+
 static void
 s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
 {
@@ -1358,9 +1389,9 @@ s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
          if (!(lanes & BIT(l)))
             continue;
          unsigned ch = comp_of[S2_LANES * g + l];
-         a[l] = s2_alu_src(s, alu, 0, ch);
-         b[l] = s2_alu_src(s, alu, 1, ch);
-         c[l] = s2_alu_src(s, alu, 2, ch);
+         a[l] = s2_fma_src(s, alu, 0, ch);
+         b[l] = s2_fma_src(s, alu, 1, ch);
+         c[l] = s2_fma_src(s, alu, 2, ch);
          /* one negate for the product: (-a) * b = a * (-b) = -(a * b) */
          pneg = a[l].neg ^ b[l].neg;
          a[l].neg = b[l].neg = false;
@@ -2373,6 +2404,22 @@ s2_emit_int_op(struct s2_ctx *s, nir_alu_instr *alu, const struct s2_dst *d)
                  s2_vref(t, d->base + ch));
 }
 
+/* a vertex program's value whose one reader is an output store: an add or multiply of it
+ * becomes an fma, which can write the output registers itself (s2_vertex_output_direct) */
+static bool
+s2_output_only(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   if (s->c->stage != MESA_SHADER_VERTEX || sgx_debug(s->c, SGX_DBG_NO_OUT_DIRECT) ||
+       !list_is_singular(&alu->def.uses))
+      return false;
+   nir_src *use = list_first_entry(&alu->def.uses, nir_src, use_link);
+   if (nir_src_is_if(use))
+      return false;
+   nir_instr *p = nir_src_use_instr(use);
+   return p->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(p)->intrinsic == nir_intrinsic_store_output;
+}
+
 static void
 s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
 {
@@ -2446,12 +2493,24 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
       return;
    }
    case nir_op_fadd:
+      if (s2_output_only(s, alu)) {
+         s2_fma(s, &d, alu);
+         return;
+      }
       s2_falu(s, SGX2_ISA_OPC_FADD, &d, alu, 0, 1, true);
       return;
    case nir_op_fsub:
+      if (s2_output_only(s, alu)) {
+         s2_fma(s, &d, alu);
+         return;
+      }
       s2_falu(s, SGX2_ISA_OPC_FSUB, &d, alu, 0, 1, false);
       return;
    case nir_op_fmul:
+      if (s2_output_only(s, alu)) {
+         s2_fma(s, &d, alu);
+         return;
+      }
       s2_falu(s, SGX2_ISA_OPC_FMUL, &d, alu, 0, 1, true);
       return;
    case nir_op_fmin:
@@ -2552,6 +2611,63 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
  * intrinsics */
 
 /*
+ * A vertex output only an fma writes: the fma words write the output
+ * registers themselves (class 0x00's destination bank 1 is o, usse2-isa.md
+ * "fma on hardware"), with no move after. Each word's pair must land on an
+ * even output register and the next, the value must have no other reader,
+ * and no other word may write it. Class 0x01's o bank was never probed, so
+ * its words keep the move.
+ */
+static bool
+s2_vertex_output_direct(struct s2_ctx *s, nir_intrinsic_instr *in, const nir_legacy_src *ls,
+                        unsigned slot, unsigned comp0, unsigned wm)
+{
+   struct sgx_ctx *c = s->c;
+
+   if (sgx_debug(c, SGX_DBG_NO_OUT_DIRECT) || !ls->is_ssa || !list_is_singular(&ls->ssa->uses))
+      return false;
+   const struct s2_val *v = &s->vals[ls->ssa->index];
+   if (v->kind != S2_VAL_V || v->comp != 0 || ls->ssa->num_components + comp0 > S2_VEC4)
+      return false;
+   const struct s2_vreg *vr = s2_vreg(s, v->n);
+   if (!vr->ssa)
+      return false;
+
+   /* the output register of each of the vreg's registers */
+   int out[S2_VEC4];
+   for (unsigned r = 0; r < S2_VEC4; r++)
+      out[r] = -1;
+   for (unsigned k = 0; k < ls->ssa->num_components; k++) {
+      unsigned at = slot * S2_VEC4 + comp0 + k;
+      if (!(wm & BIT(comp0 + k)) || at >= ARRAY_SIZE(c->out_reg) || c->out_reg[at] < 0 ||
+          c->out_hi[at] >= 0)
+         return false;
+      out[vr->permuted ? vr->perm[k] : k] = c->out_reg[at];
+   }
+
+   unsigned words = 0;
+   list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+      for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
+         if (i->src[k].file == S2_V && i->src[k].n == v->n)
+            return false;
+      if (i->dst.file != S2_V || i->dst.n != v->n)
+         continue;
+      if (i->kind != S2_INS_ALU || i->in.opc != SGX2_ISA_OPC_FMA || i->dst.comp % S2_LANES)
+         return false;
+      unsigned p = i->dst.comp;
+      if (out[p] < 0 || out[p] % S2_LANES || ((i->in.wmask & BIT(1)) && out[p + 1] != out[p] + 1))
+         return false;
+      words++;
+   }
+   if (!words)
+      return false;
+   list_for_each_entry (struct s2_ins, i, &s->ins, link)
+      if (i->dst.file == S2_V && i->dst.n == v->n)
+         i->dst = s2_ref(S2_O, out[i->dst.comp]);
+   return true;
+}
+
+/*
  * A vertex output, written where the store is: gl_Position in o0-o3, the
  * varyings' sets after it and the point size last (sgx_lower()'s
  * c->out_reg, the layout usse2-isa.md "Vertex programs from the compiler"
@@ -2592,6 +2708,8 @@ s2_vertex_output(struct s2_ctx *s, nir_intrinsic_instr *in)
       s2_copy(s, s2_ref(S2_O, r), s2_vref(d.vreg, 0));
       return;
    }
+   if (s2_vertex_output_direct(s, in, &ls, slot, comp0, wm))
+      return;
    for (unsigned k = 0; k < S2_VEC4; k++) {
       unsigned at = slot * S2_VEC4 + k;
       if (!(wm & BIT(k)) || at >= ARRAY_SIZE(c->out_reg) || c->out_reg[at] < 0)

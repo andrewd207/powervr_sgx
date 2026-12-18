@@ -1049,13 +1049,11 @@ TEST_F(sgx2_compile_test, vertex_varying_and_vec2)
    ASSERT_TRUE(compile()) << out.log;
    EXPECT_EQ(text(), std::string(
       "limm r0, #1065353216 [skipinv]\n"
-      "fadd r2, pa4, r0.x\n"
+      "fma o4, pa4, r0.x, r0.x\n"
       "or o0, pa0, #0 [skipinv]\n"
       "or o1, pa1, #0 [skipinv]\n"
       "or o2, pa2, #0 [skipinv]\n"
       "or o3, pa3, #0 [skipinv]\n"
-      "or o4, r2, #0 [skipinv]\n"
-      "or o5, r3, #0 [skipinv]\n"
    ));
    /* the second attribute in slot 1 (pa4); the count is the last live
     * register plus one */
@@ -1104,14 +1102,10 @@ TEST_F(sgx2_compile_test, vertex_mvp)
       "or r0, sa22, #0 [skipinv]\n"
       "or r1, sa23, #0 [skipinv]\n"
       "or r2, pa3, #0 [skipinv]\n"
-      "fma r8, r0, r2.x, r4\n"
+      "fma o0, r0, r2.x, r4\n"
       "or r0, sa24, #0 [skipinv]\n"
       "or r1, sa25, #0 [skipinv]\n"
-      "fma r4, r0, r2.x, r6\n"
-      "or o0, r8, #0 [skipinv]\n"
-      "or o1, r9, #0 [skipinv]\n"
-      "or o2, r4, #0 [skipinv]\n"
-      "or o3, r5, #0 [skipinv]\n"
+      "fma o2, r0, r2.x, r6\n"
    ));
    /* usse2-isa.md "What the USP says": the matrix's 16 components in
     * sa10-sa25 over a base of 10, one record each */
@@ -1234,12 +1228,8 @@ TEST_F(sgx2_compile_test, vertex_mvp_immediates)
       "fma r6, r4.x, pa2.x, r10\n"
       "fma r8, r0, pa2.x, r2\n"
       "or r0, pa3, #0 [skipinv]\n"
-      "fma r2, r4.x, r0.x, r6\n"
-      "fma r6, r4, r0.x, r8\n"
-      "or o0, r2, #0 [skipinv]\n"
-      "or o1, r3, #0 [skipinv]\n"
-      "or o2, r6, #0 [skipinv]\n"
-      "or o3, r7, #0 [skipinv]\n"
+      "fma o0, r4.x, r0.x, r6\n"
+      "fma o2, r4, r0.x, r8\n"
    ));
    EXPECT_EQ(out.n_consts, 0u);
    EXPECT_EQ(out.uniform_dwords_read, 16u);

@@ -185,9 +185,262 @@ The reuse windows are the knob for that.
   - Goldens that the new forms changed were updated, e.g. `vertex_mvp` now
     writes `fma o0`/`fma o2`.
 
+### On the tablet (stage 1)
+
+Run on 2026-12-17 with the kernel module of cmb6 (research/runs-2026-12-17/vec):
+
+- dEQP, 42 cases (the vector shapes, swizzles, the matrix and random cases):
+  42 pass, no timeouts or GPU resets.
+- glmark2 under Weston, 800x600 windowed, before (the compiler before stage 1) and
+  after:
+
+| scene | before fps | after fps |
+|---|---|---|
+| shading gouraud | 23 | 23 |
+| shading blinn-phong-inf | 27 | 27 |
+| shading phong | 26 | 26 |
+| shading cel | 26 | 26 |
+| bump high-poly | 120 | 119 |
+| bump normals | 82 | 77 |
+| bump height | 48 | 64 |
+| desktop blur | 6 | 4 |
+| desktop shadow | 65 | 64 |
+| effect2d | 155 | 170 |
+| score | 56 | 59 |
+
+- desktop blur is slower (169.8 to 278.4 ms a frame) though its program is 31
+  words shorter; not explained yet (texture reads, perhaps occupancy).
+- `--validate` fails bump high-poly (black for 0xff9c9c9c) both before and
+  after, so that is older than this work; cel and effect2d validate as
+  "Unknown", the rest pass.
+
+## Stage 2: class 0x01's lane selects, class 0x03's multiply-add, and registers
+
+### The forms, checked on the tablet
+
+The ISA page now documents class 0x01's vector form (usse2-isa.md, "The vector
+form of class 0x01"). Each field the compiler uses was checked with one-word
+probes on the copy's pixel task (the o0 probe harness, `tools/tablet/probe-run.sh`):
+`limm` r0-r3 = 1, 2, 3, 4 and r4, r5 = 10, 20, one class 0x01 word into r6/r7,
+then `or o0` from the lane under test.
+
+Every probe ran 4096 of 4096 pixels the same and faulted nothing.
+
+| word (unnamed bits as set) | lane read | result | what it shows |
+|---|---|---|---|
+| `fadd r6, r4, r0` | r6, r7 | 11, 22 | the usual vector add |
+| `fadd r6, r4, r0.x [l15_17=3 l19_21=1]` | r6, r7 | 14, 23 | lane 0 selects w, lane 1 z (l18 clear, l19 set) |
+| `fadd r6, r4, r0.x [l15_17=2]` | r6, r7 | 13, 21 | lane 0 selects z; lane 1 stays x |
+| `fmul r6, r4, r0 [l15_17=1 l19_21=1]` | r6, r7 | 20, 80 | lane 0 y, lane 1 w (l18 and l19) |
+| `fadd r6, r4, r2.x [l15_17=3]` | r6, r7 | 30, 23 | an odd pair base: the run is r2-r5 |
+| `fadd r6, r4, r0 [h14=0 h12=1]` | r6, r7 | 21, 22 | scalar addend: r5 for both lanes |
+| `fadd r6, r4, r0 [h14=0]` | r7 | 12 | scalar addend: r4 for both lanes |
+| `fadd r6, r4, r0 [h6=1]` | r6 | 11 | h6 is srcb's abs (9 without) |
+| `fadd r6, r4, r0 [h4=1]` | r6 | 11 | h4 is the addend's abs (-9 without) |
+| `fadd r6, r4, r0 [h7_8=1]` | r6, r7 | 11, 99 kept | mask: lane 0 only |
+| `fadd r6, r4, r0 [h7_8=2]` | r6, r7 | 99 kept, 22 | mask: lane 1 only |
+| `fadd o0, r4, r0.x [l15_17=3]` | o0 | 14 | destination bank o |
+| `fadd r6, r4, r0 [l15_17=4]` | r6 | 10 | l17 set with l15-16 clear: srcb's lane 0 read 0 |
+
+The last row does not fit the page's reading that there is no third select bit:
+with l17 set the lane read zero rather than r0. Not used; listed below.
+
+### Class 0x03's staged multiply-add (fmad4), checked on the tablet
+
+The page documents it in "Class 0x03 with h20-21 = 3". Probes: r0-r3 = 1, 2, 3,
+4; two movi fill i0 = 1, 2, 3, 4 and i1 = 3, 4, 1, 2; one `fmad4` into the pair
+r4/r5; then `or o0`. All 4096/4096, no faults.
+
+| word | lane read | result | what it shows |
+|---|---|---|---|
+| `fmad4 r4, r0.p4, i0.p4, i1.p4 [h11=1]` | r4, r5 | 4, 8 | identity codes; A bank r (bank 0) |
+| the same word, r6 and r7 read | r6, r7 | 99, 99 kept | it writes one pair, not four registers |
+| `fmad4 r4, r0.p3, ...` | r4 | 7 | A code 3: w for both lanes |
+| `fmad4 r4, r0.p4, i0.p1, ...` | r4 | 5 | B code 1: y for both |
+| `fmad4 r4, r0.p4, i0.p4, -i1.p4` | r4 | -2 | h4 negates C |
+| `fmad4 r4, -r0.p4, ...` | r4 | 2 | h6 negates the product |
+| `fmad4 o0, r0.p4, ...` | o0 | 4 | destination bank o |
+| `fmad4 r4, r0.p17, ...` | r4 | 6 | code 17 into a pair: its first lane, z |
+| `fmad4 r4, r0.p4, i1.p4, i0.p4` | r5 | 10 | B reads i1 (l28), C i0 (l12-13) |
+| `fmad4 r4, r0.p11, i0.p11, i1.p11` | r4, r5 | 10, 18 | code 11: lanes z, w, on all three |
+| `fmad4 r4, r0.p14, ...` | r5 | 10 | code 14: x, z |
+| `fmad4 r4, r0.p4, i0.p20, ...` | r4 | 7 | code 20 (w, y): B's bit 4 is h2 |
+| `fmad4 r4, r0.p4, i0.p4, i1.p21` | r4 | 3 | code 21 (w, z): C's bit 4 is h22 |
+| `fmad4 r4.x, r0.p4, i0.p4, i1.p4` | r4, r5 | 4, 99 kept | h7-8 = 1: lane 0 alone |
+| `fmad4 r4.y, r0.p4, i0.p4, i1.p4` | r4, r5 | 99 kept, 8 | h7-8 = 2: lane 1 alone |
+
+### What the compiler does with them
+
+`s2_falu_pair` (`nofalusel` turns all of this off):
+
+- **srcb run selects.** When srcb's lanes all come from one value within four
+  registers of a pair, the word names that pair and each lane's select picks
+  the register (`s2_falu_run`). A swizzle such as `.zxwy` or `.yx`, or a `.y`
+  broadcast, needs no copy. A run that reaches the value's next pair keeps the
+  two pairs in a row (`contig`, as the dot's operand does; `nofaluspan` turns
+  that off). The word does not name that pair, so the compiler records it as a
+  read in `src[0]` for liveness and scheduling.
+- **A scalar addend.** The addend slot reads one register of a pair for both
+  lanes (h14 clear, h12 the lane), so a scalar constant or a `.y` component in
+  the addend needs no broadcast copy.
+- **abs** on either operand (h4, h6).
+- **The write mask.** A partial write goes to the value's pair with h7-8 set
+  to the lanes, not to a temporary copied back (`nofalumask`).
+- For add, multiply, min and max, a vector goes in the addend slot and the
+  swizzled or broadcast operand in srcb, which has the wider forms.
+
+### What the compiler does with fmad4
+
+`s2_fmad4`, tried first for `ffma` (`nofmad4` turns it off):
+
+- It applies when a source reads a pair's lanes in an order fma has no form for
+  (a swizzle, or a broadcast of lane 1). That is checked in the NIR before any
+  source is read, as reading one can emit code.
+- A pair written in part takes the mask, A's code then a broadcast of the lane
+  it reads.
+- One factor that is a run of four from a pair, with codes for each pair's two
+  lanes, becomes A (either factor; the product's negate is h6). The other
+  factor and the addend are staged by movi in i0 and i1, lane k of each holding
+  what the destination's register k needs, so B and C read codes 4 and 11.
+- It is chosen only when the words are fewer than fma's: the two movi, plus
+  copies when a movi cannot read the lanes, plus one word a pair, against fma's
+  words and the copies it would need. Copies still at hand count as free.
+- A movi is left out when the internal register still holds the same lanes
+  (`nofmad4reuse`): only movi into the other register and multiply-adds that
+  write none of its pairs came between.
+- The spiller's reach for an internal register now runs to the next write of
+  that register, not of any internal register.
+
+In the shader set below no ffma meets the rules and pays: every program is the
+same word for word with `nofmad4` (80 of 80 agree in usse_sim.py). Each of their
+ffmas reads lanes fma takes or would cost as many words. Two swizzled ffmas of
+four lanes (`swizzled_ffma_is_a_staged_multiply_add`) go from 12 words to 11;
+one of three lanes is `swizzled_ffma_of_three_lanes_masks_its_last_pair`.
+
+What fmad4 does not cover yet, and why:
+
+- **mix and a*b+c*d.** NIR gives these as fmul and ffma; the ffma reads whole
+  pairs, so fma does it in one word a pair already. fmad4 would only pay if the
+  product's result were left in an internal register (C), which needs the
+  internal-register destination (h9-10 = 3, probable) and a liveness model for
+  internal registers.
+- **Values kept in internal registers**, as the reference compiler does for
+  `w` (0 temporaries). That needs every class to read i0-i3 (question 1 below).
+
+### Registers
+
+The register sweep on the tablet (`sgx_regpress544`, r03-r14, 1024x768, 200
+frames, research/runs-2026-12-17/vec r3/r4) changed what to aim for. Old code
+is the compiler before the vector stage; new code is the vector stage.
+
+| shader | old words/temps | window | ms | new words/temps | window | ms |
+|---|---|---|---|---|---|---|
+| r03 | 91/18 | 24 | 31.8 | 43/22 | 28 | 16.3 |
+| r04 | 123/24 | 28 | 43.6 | 58/26 | 32 | 27.9 |
+| r05 | 151/26 | 32 | 174.3 | 67/30 | 36 | 27.6 |
+| r06 | 183/30 | 36 | 177.7 | 80/34 | 40 | 56.7 |
+| r08 | 243/38 | 44 | 208.1 | 102/42 | 48 | 72.7 |
+| r10 | 303/46 | 52 | 231.5 | 122/50 | 56 | 91.2 |
+| r11 | 331/50 | 56 | 251.5 | 130/54 | 60 | 153.5 |
+| r14 | 423/62 | 68 | 429.9 | 162/66 | 72 | 170.1 |
+
+- The jump from 44 ms to 174 ms in the old code (r04 to r05) is not the window:
+  the new r04 and r05 run at windows 32 and 36 in 28 ms. Both jumps (old r04 to
+  r05, new r10 to r11) are where a program passes about 128 words. Past that, a
+  word costs 1.6-3 times as much.
+- Below 128 words, time follows the words: about 0.4 ms a word up to a window of
+  36, and about 0.72 ms from 40 to 56.
+- So fewer words matter more than fewer registers, except where a program can
+  move from a window above 36 to one at or below it.
+
+What the compiler does with that (`s2_cost`, `sgx2_compile_lowered`):
+
+- A pixel program whose window (temporaries and pa, rounded up to four) is past
+  36 is selected again holding fewer registers: copy reuse over a quarter of the
+  distance, or none, with and without srcb runs across pairs.
+- The cheapest by the estimate is kept: the words, doubled past a window of 36,
+  tripled past 128 words (`nolean` keeps the first selection).
+- In the shaders below it changes one program (shading-cel, 117/30 to 119/28).
+  Forcing the window to 28 instead (tried first) cost r04 31 words for two
+  registers, and the sweep says that is slower.
+
+Temporaries against the reference compiler (its counts from
+`regsweep/stock-compile.md`):
+
+| shader | reference words/temps | ours words/temps |
+|---|---|---|
+| r03 | 23/8 | 43/22 |
+| r04 | 31/12 | 58/26 |
+| r05 | 39/16 | 67/30 |
+| r06 | 48/24 | 80/34 |
+| r08 | 68/32 | 102/42 |
+| r14 | 106/64 | 162/66 |
+| t28 | 29/20 | 114/30 |
+| t36 | 41/28 | 145/38 |
+| w | 21/0 | 46/26 |
+| w1n | 28/4 | 108/18 |
+| w4n | 43/8 | 250/22 |
+
+The gap is the reference compiler's internal registers: its `w` keeps every
+value in pairs 60-62, staged by class 0x08 moves and computed by class 0x03's
+multiply-add. fmad4 is now decoded and used for swizzled ffmas, but our values
+still live in r pairs: keeping them in internal registers needs every class to
+read them and liveness for i0-i3 (questions 1 and 9 below).
+
+### Counts
+
+Words/temporaries from `sgx_pcrepro` (uniforms set). "Stage 1" is this stage off
+(`nofalusel,nolean`), "stage 2" on. The regsweep r and p shaders do not change.
+fmad4 changes none of them (the same words with `nofmad4`).
+
+| shader | fs stage 1 | fs stage 2 | vs stage 1 | vs stage 2 |
+|---|---|---|---|---|
+| t28 | 122/30 | 114/30 | 19/8 | 19/8 |
+| t36 | 153/38 | 145/38 | 19/8 | 19/8 |
+| w | 46/26 | 46/26 | 19/8 | 19/8 |
+| w1n | 116/18 | 108/18 | 19/8 | 19/8 |
+| w4n | 282/22 | 250/22 | 19/8 | 19/8 |
+| glmark2 effect2d | 11/6 | 11/6 | 10/4 | 10/4 |
+| glmark2 pulsar | 7/4 | 7/4 | 30/8 | 29/8 |
+| Weston RGBA (surface) | 15/10 | 15/10 | 25/8 | 25/8 |
+| glmark2 bump-height | 109/14 | 103/14 | 65/14 | 59/14 |
+| glmark2 bump-normals | 64/14 | 64/14 | 28/8 | 27/8 |
+| glmark2 bump-poly | 35/14 | 35/14 | 53/10 | 51/10 |
+| glmark2 desktop-blur | 232/18 | 201/18 | 10/4 | 10/4 |
+| glmark2 desktop-plain | 2/0 | 2/0 | 10/4 | 10/4 |
+| glmark2 shading-blinn | 35/14 | 35/14 | 53/10 | 51/10 |
+| glmark2 shading-cel | 117/30 | 119/28 | 79/14 | 76/14 |
+| glmark2 shading-gouraud | 7/4 | 7/4 | 69/12 | 67/12 |
+| glmark2 shading-phong | 50/18 | 50/18 | 76/10 | 73/10 |
+
+### Checks
+
+- `usse_sim.py` models class 0x01's selects (l15-16, l18, l19), the scalar
+  addend (h14, h12), abs (h4, h6) and the write mask (h7-8). It reads both
+  lanes before writing either, and fails a program where one lane reads the
+  register the other writes (not measured). Six new self-tests use the probes'
+  values.
+- Every shader in the counts was compiled with all of this off
+  (`nofalusel,nolean`) and on, and the two programs run on 30 random input sets:
+  all 80 agree.
+- `sgx2_compile_test`:
+  - `swizzled_source_copy_is_reused` is now a pair (four lanes go through
+    fmad4); `swizzled_ffma_is_a_staged_multiply_add` and
+    `swizzled_ffma_of_three_lanes_masks_its_last_pair` are new;
+  - `swizzled_source_is_read_through_lane_selects` is new;
+  - goldens with the new forms were updated.
+- `usse_sim.py` models fmad4 (the codes the page lists, the negates, abs, the
+  mask); eight self-tests use the probes' values. Every shader compiled with
+  `nofmad4` and without runs the same in it (80 of 80).
+- The assembler and disassembler take fmad4 (`.p<code>`); fourteen probe words
+  are in `usse2.txt` with their results, and the fuzz round trip passes.
+
 ## Encoding questions
 
-Each would unlock a further cut. They are written for the spec side.
+Each would unlock a further cut. They are written for the spec side. Answered
+since the first list: class 0x01's h7-8 is a write mask and its destination
+takes bank o (the probes above; both used); the float classes have no repeat
+(the page).
 
 1. **i registers as fma/class 0x01 operands.**
    - How does a pair-numbered source or destination field (6 bits, l0-5 /
@@ -199,21 +452,37 @@ Each would unlock a further cut. They are written for the spec side.
    - Does class 0x08 with h22 set (F32 vmov) and destination bank r and mask
      xyzw write four consecutive registers r(d)..r(d+3), with the four lane
      selects as in movi?
-   - The same question for pck with h9-11 = 6.
+   - The same question for pck with h9-11 = 6, and what class 0x08's h17-24
+     formats are.
    - A yes makes any swizzle one word.
 3. **fma's lane-1 broadcast.** With h21/h12/h15 clear (vector) and l18/l21 set,
    the page has lane 0 reading lane 1. Is there a form where both lanes read
    lane 1 (a .y broadcast)? With one, two scalar constants would share a pair.
-4. **Class 0x01's h7-8.** Is it a write mask like fma's? Today a partial write
-   copies the untouched lane back.
-5. **Class 0x01's destination bank o** (and its source banks). A vertex output an
-   add, min or max writes could then skip its move without becoming an fma.
-6. **A repeat count on the float classes.** Is there one, as on SGX545 (inc/moe)?
-7. **The bitwise `or` repeat on hardware.**
+4. **The bitwise `or` repeat on hardware.**
    - Is h12-15 (rpt=n) on hardware, stepping both the destination and the
      register source?
    - It would halve the remaining two-lane copies.
-8. **Immediate or constant-bank operands for fma/class 0x01.** Most remaining
+5. **Immediate or constant-bank operands for fma/class 0x01.** Most remaining
    words are `limm`.
    - Can fma or class 0x01 read sa (bank 3) as the dots do?
    - Does either have a short immediate form?
+6. **Class 0x01's l17.** The page says there is no third select bit, but with
+   l17 set and l15-16 clear, srcb's lane 0 read 0 rather than r0 (probe z1a).
+   Is l17 a "read zero" select like the dot's code 4, or something else?
+7. **fmad4 into an internal register.** The page gives h9-10 = 3 for an
+   internal destination (probable). Which destination numbers name i0-i3, and
+   can a following fmad4 read the result as B or C? With that, a*b+c*d and mix
+   stay in internal registers between their two words.
+8. **fmad4's other fields** (all probable or open on the page; the probes used
+   only the values below):
+   - B and C's selector value 3 and B's l29 (i2, i3?);
+   - A's bank 1 (with h17) and bank pa (the dot's A reads pa; not probed for
+     fmad4) and A's sixth code bit l11;
+   - the codes not in the table (6-10, 12, 13, 15-19 into a pair, 22, 23, 25-28,
+     30, 31);
+   - h11 (set in every probe; the page: read later) and h17.
+9. **Liveness of internal registers across words.** Does any class other than
+   class 0x08's movi, class 0x01's vector word and class 0x07 change i0-i3 (a
+   texture read, a branch, the end of a task's phase)? The compiler reuses a
+   movi only when nothing but movi and fmad4 came between; a clear answer would
+   let it keep values there.

@@ -396,9 +396,12 @@ struct s2_layout {
  * A dependent read (a sample at a computed coordinate), the form that ran on the hardware
  * (usse2-isa.md "smp"): the four texture words in r0-r3 by limm, the coordinate pair in pa, then
  * `smp.2d pa, pa, r` and `wdf`. The texel comes back in one register, in the source's byte order
- * as the PDS's U8 return does, over the coordinate pair's first register. A temporary as the
- * coordinate or the destination, an sa state block, a bias and two reads sharing one wait did not
- * work, so each read takes its own pair, state registers and wait.
+ * as the PDS's U8 return does, over the coordinate pair's first register. An sa state block, a
+ * bias and two reads sharing one wait did not work then, so each read takes its own pair, state
+ * registers and wait. A temporary as the coordinate or the destination failed then too, when the
+ * destination was written as a pair number; with an F32 return both now go in four temporaries
+ * (s2_dep_temps_ok, hardware 2026-12-18: usse2-isa.md "0x1c on hardware: the coordinate and
+ * texel in temporaries")
  */
 #define S2_DEP_TEX_STATE_REGS 4u /* T0 to T3 */
 #define S2_DEP_COORD_REGS     2u /* the coordinate pair, and the texel over its first register */
@@ -5170,7 +5173,7 @@ static unsigned s2_pds_merge_pa(const struct s2_ctx *s);
 
 /* whether a dependent read takes a run of four temporaries for its coordinate (the run's first
  * pair) and its F32 texel (all four), as the stock compiler's reads do (usse2-isa.md "0x1c on
- * hardware: the destination and coordinate in r"). Not for a cube, a bias or an lod (their
+ * hardware: the coordinate and texel in temporaries"). Not for a cube, a bias or an lod (their
  * other operands are pa pairs past the coordinate), nor with a discard (its second phase reads
  * the texel again from where the read left it, and temporaries do not survive the kill), nor
  * under the probes that name the read's registers in pa */

@@ -609,6 +609,14 @@ class Sim:
             x = -x
         return x
 
+    def pair_lane_reg(self, o, l):
+        """the register (bank, number) lane l of a pair operand reads, None for one not read so"""
+        m = re.match(r"[-|]*([a-z]+)(\d+)(?:\.(x|y|vy))?\|?$", o.strip())
+        if not m:
+            return None
+        n = int(m.group(2))
+        return (m.group(1), n + {"x": 0, "y": 1}.get(m.group(3), l))
+
     def pair_dst(self, o, l, v, mask=False):
         m = re.match(r"([a-z]+)(\d+)(?:\.(x|y|_))?$", o.strip())
         if not m:
@@ -786,12 +794,25 @@ class Sim:
 
     def fma_op(self, a, fl, st):
         dst, sa, sb, sc = a[0], a[1], a[2], a[3]
+        # a lane reading the register the other lane writes: not measured, so not allowed (the
+        # compiler's s2_inplace_lane_clash keeps such a word out of its in-place placement)
+        dm = re.match(r"([a-z]+)(\d+)(?:\.(x|y|_))?$", dst.strip())
+        if dm:
+            lanes = [l for l in range(2) if dm.group(3) in (None, "xy"[l])]
+            written = {(dm.group(1), int(dm.group(2)) + l) for l in lanes}
+            for l in lanes:
+                for o in (sa, sb, sc):
+                    rd = self.pair_lane_reg(o, l)
+                    if rd in written and rd != (dm.group(1), int(dm.group(2)) + l):
+                        raise SimError("fma lane reads a register the other lane writes")
+        out = []
         for l in range(2):
             x = self.pair_lane(sa, l)
             y = self.pair_lane(sb, l)
             z = self.pair_lane(sc, l)
-            r = f(b(x * y)) + z
-            self.pair_dst(dst, l, b(r), mask=True)
+            out.append((l, b(f(b(x * y)) + z)))
+        for l, v in out:
+            self.pair_dst(dst, l, v, mask=True)
 
     def clobber_iregs(self):
         """a texture sample overwrites the internal registers i0-i3 (sgx2-vector.md
@@ -1059,6 +1080,10 @@ SELF_TESTS = [
     ("smp packed", ["smp.2d pa0, pa0, sa0", "wdf", "or o0, pa0, #0"], smp_hash([0, 0, 0x1000, 0, 0, 0])),
     ("smp f32 byte 2", ["smp.2d pa0, pa0, sa0 [h12_15=12]", "wdf", "or o0, pa2, #0"],
      b(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 16 & 0xff))),
+    # the coordinate and the F32 texel in temporaries, as the stock compiler's reads have them
+    # (hardware 2026-12-18: sm_jelly's CHECK pixels with smp.2d r0, r0 and smp.2d r4, r4)
+    ("smp f32 into temporaries", ["smp.2d r4, r4, sa0 [h12_15=12]", "wdf", "or o0, r6, #0"],
+     b(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 16 & 0xff))),
     ("smp f16 bytes 2, 3", ["smp.2d pa0, pa0, sa0 [h12_15=8]", "wdf", "or o0, pa1, #0"],
      h16(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 16 & 0xff)) |
      h16(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 24)) << 16),
@@ -1080,6 +1105,12 @@ SELF_TESTS = [
     ("end with a load pending", ["ld.l.d r2, sa0, #0", "limm o0, #1"], None),
     ("store from a pending register", ["ld.l.d r2, sa0, #0", "st.l.d sa0, #1, r2",
                                        "wdf"], None),
+    # fma written over its own operands, lane by lane (2 * 2 + 2, 3 * 3 + 3); a lane reading the
+    # register the other lane writes is refused (not measured)
+    ("fma in place", ["limm r0, #0x40000000", "limm r1, #0x40400000", "fma r0, r0, r0, r0",
+                      "or o0, r1, #0"], 0x41400000),
+    ("fma lane reads the other lane's write", ["limm r0, #0x3f800000", "limm r1, #0x40000000",
+                                                "fma r0, r0.x, r0, r0", "or o0, r1, #0"], None),
     # a bitwise repeat steps the destination and the register source together
     ("or repeat", ["limm r1, #3", "limm r2, #4", "or r5, r1, #0 [rpt=2]", "or o0, r6, #0"], 4),
     ("or repeat, an immediate source stays", ["limm r1, #1", "limm r2, #2",

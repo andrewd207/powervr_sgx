@@ -3952,6 +3952,40 @@ build, so fma's write mask into pa and its x broadcast hold ahead of a dependent
 (`research/runs-2026-12-18/coal/res/j1`, `j2`). The nop before the smp is kept: the no-hazard
 rule above was measured between ALU words only, and every stock read has the nop.
 
+### 0x1c on hardware: the coordinate and texel in temporaries (C 2026-12-18)
+
+**Status: hardware, 2026-12-18, our own programs only.** The stock compiler's dependent
+reads name general registers: `smp.2d.bias r0, r0` and the chain word `e0010481` with its
+coordinate in r0. Ours named pa past the iterated registers, four of them for an F32 texel,
+which widened the task's window by four. With `s2_dep_temps_ok` the caustics read of sm_jelly's
+jellyfish program is `smp.2d r0, r0, sa0 [h12_15=12]`: its coordinate in r0-r1, written by
+the two masked `fma` words before the `nop`, and its texel back in r0-r3, scaled in place by
+`fmul r0, r0, b3_12.x` and `fmul r2, r2, b3_12.x [h7_8=1]`. sm_jelly at 800x600 and
+2048x1536 gave CHECK pixels identical to a31-coal's (`research/runs-2026-12-18/cmb7/res-t2/C1`,
+`C2`).
+
+- **The r bank works for both operands with the F32 return (confirmed).** The bank bits are
+  the ones the earlier sections name: h7 for the destination (0 r, 1 pa), h2 for the
+  coordinate (0 r).
+- **The destination field counts registers in the r bank too, and the coordinate field counts
+  pairs (confirmed).** `SGX_DEP_TEMPS_REG=4` (a probe: the run no lower than r4) moves the run to
+  r4-r7. The word is `e0808000 e001c400` (`smp.2d r4, r4, sa0 [h12_15=12]`), against
+  `e0000000 e001c400` at r0: DN 4 in l21 and up, CN 2 in l14 and up. sm_jelly's CHECK pixels at
+  both sizes were the same as at r0 (`res-t2/P1`, `P2`). That is the pa rule of "what a
+  dependent smp writes", now for r.
+- The earlier failure of a temporary destination (2026-12-16) came from writing DN as a pair
+  number, not from the bank.
+
+`SGX_COMPILER_DEBUG=nodeptemps` puts the read back in pa.
+
+**A word written over its own operands.** The allocator now lets a one-pair `fadd`, `fsub`,
+`fmul` or `fma` write the pair of an operand it reads for the last time
+(`SGX_COMPILER_DEBUG2=noinplace` turns it off). It keeps a word out of this when one of its
+lanes would read the register the other lane writes, for example `fmul r0, pa2, r0.x` with both
+lanes written. What that lane reads is not measured, and usse_sim refuses such a word for
+class 0x01 and for fma. The same-lane forms ran in the jellyfish program, in the CHECK runs
+above, and in the dEQP sets (float42, tex50p, sh50, vary50) with no new failures.
+
 ## Newer compilers (1.17)
 
 The tablet's compiler for this core is rev 115 of the 1.9 driver. TI ships a newer

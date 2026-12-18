@@ -233,6 +233,10 @@ unsigned sgx544_clear_program(uint32_t argb, uint32_t out[SGX544_CLEAR_PROGRAM_W
 #define SGX544_LOAD_PROGRAM_INSTS   10u
 #define SGX544_LOAD_PROGRAM_WORDS   (2u * (SGX544_LOAD_PROGRAM_INSTS + SGX544_CLEAR_PROGRAM_TAIL_NOPS))
 #define SGX544_LOAD_TEMPS           4u  /* r0-r3: the scale pair and the zero pair */
+#define SGX544_LOAD_SCALE_TEMPS     2u  /* r0-r1: the scale pair alone (SGX544_LOAD_FORM=fmul) */
+/* SGX544_LOAD_FORM's values: the scale as an fmul; and without the nop before the sample */
+#define SGX544_LOAD_FORM_FMUL       "fmul"
+#define SGX544_LOAD_FORM_FMUL_NONOP "fmul-nonop"
 unsigned sgx544_load_program(unsigned w, unsigned h, uint32_t out[SGX544_LOAD_PROGRAM_WORDS]);
 /* the iterated set that is the pixel's position (the compiler's gl_FragCoord set) */
 #define SGX544_LOAD_POS_SET         13u

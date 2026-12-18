@@ -649,20 +649,38 @@ sgx544_load_program(unsigned w, unsigned h, uint32_t out[SGX544_LOAD_PROGRAM_WOR
    const uint32_t r[SGX544_LOAD_TEMPS] = {f32_bits(1.0f / w), f32_bits(1.0f / h), 0, 0};
    unsigned n = 0;
 
+   const char *form = getenv("SGX544_LOAD_FORM");
+   /* SGX544_LOAD_FORM=fmul: the scale as an fmul, the zero pair and its two limms gone;
+    * =fmul-nonop drops the nop before the sample too (an fma's result has been read straight
+    * after it on the hardware, usse2-isa.md). Unset: the form that ran */
+   bool fmul = form && !strncmp(form, SGX544_LOAD_FORM_FMUL, strlen(SGX544_LOAD_FORM_FMUL));
+   bool nop = !form || strcmp(form, SGX544_LOAD_FORM_FMUL_NONOP);
+   const unsigned temps = fmul ? SGX544_LOAD_SCALE_TEMPS : SGX544_LOAD_TEMPS;
+
    if (!w || !h || !usse2_const(out + n, USSE2_TASK_START))
       return 0;
    n += 2;
-   for (unsigned i = 0; i < SGX544_LOAD_TEMPS; i++, n += 2)
+   for (unsigned i = 0; i < temps; i++, n += 2)
       if (!usse2_limm(out + n, USSE2_LIMM_R_SKIPINV, i, r[i]))
          return 0;
-   if (!usse2_const(out + n, "fma pa0, pa0, r0, r2") || !usse2_const(out + n + 2, "nop [nosched]") ||
-       !usse2_const(out + n + 4, "smp.2d pa0, pa0, sa0") || !usse2_const(out + n + 6, "wdf") ||
-       !usse2_const(out + n + 8, "or o0, pa0, #0 [skipinv end_guess]"))
+   if (!usse2_const(out + n, fmul ? "fmul pa0, pa0, r0" : "fma pa0, pa0, r0, r2"))
       return 0;
-   n += 10;
-   for (unsigned i = 0; i < SGX544_CLEAR_PROGRAM_TAIL_NOPS; i++, n += 2)
+   n += 2;
+   if (nop) {
+      if (!usse2_const(out + n, "nop [nosched]"))
+         return 0;
+      n += 2;
+   }
+   if (!usse2_const(out + n, "smp.2d pa0, pa0, sa0") || !usse2_const(out + n + 2, "wdf") ||
+       !usse2_const(out + n + 4, "or o0, pa0, #0 [skipinv end_guess]"))
+      return 0;
+   n += 6;
+   /* the clear's tail, and nops for any instruction a shorter form left out: the same size */
+   while (n < SGX544_LOAD_PROGRAM_WORDS) {
       if (!usse2_const(out + n, USSE2_NOP))
          return 0;
+      n += 2;
+   }
    return n;
 }
 
@@ -1198,10 +1216,19 @@ sgx544_region_keep(const struct sgx544_tiling *t, const uint32_t *keep, unsigned
    return walked;
 }
 
+/* SGX544_CORES's value for one core (sgx544_region_cores) */
+#define SGX544_CORES_ALONE 1
+
 unsigned
 sgx544_region_cores(const struct sgx544_tiling *t, bool ta)
 {
+   const char *cores = getenv("SGX544_CORES");
+
    (void)t;
+   /* SGX544_CORES=1: one array, the TA on core 0 alone and core 1's 3D walking an empty one
+    * (the kernel's one-array form), to time a core against both. Read each frame */
+   if (cores && atoi(cores) == SGX544_CORES_ALONE)
+      return SGX544_CORES_ALONE;
    return ta ? SGX544_TA_CORES : 1;
 }
 

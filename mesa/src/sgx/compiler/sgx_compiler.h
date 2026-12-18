@@ -159,6 +159,11 @@ struct sgx_compile_options {
     * byte 0 is blue, 2 red, the colour output's order. A texel that is the
     * colour as it is then needs no instruction; other reads unpack zyxw */
    uint32_t tex_bgra;
+   /* USSE2 fragment programs: the cheap forms of a compositor's colours. A texel with its
+    * alpha forced to one is the texel ORed with the alpha byte; arithmetic on the draw's
+    * immediates (uniform_immediates) is done here, and a constant colour packed here, one limm.
+    * The driver sets it unless SGX_CHEAP_COLOUR=0 */
+   bool cheap_colour;
    /* bit n set, texture unit n's texel is one 32-bit value in the first
     * register (a depth texture, R32F, R32UI, R32I), read as (d, 0, 0, 1),
     * an integer 1 for an integer sampler */

@@ -1397,6 +1397,99 @@ TEST_F(sgx2_compile_test, texture_sample_is_colour_move)
    EXPECT_EQ(out.n_pa, 1u);
 }
 
+/* vec4(t.rgb, 1.0) of that texel (a compositor's RGBX surface): the texel with its alpha byte
+ * ORed in, not four channels unpacked and packed again; the texel stays packed U8 in pa0 */
+TEST_F(sgx2_compile_test, texture_rgb_alpha_one_is_an_or_of_the_alpha_byte)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.cheap_colour = true;
+   extra_opts.tex_bgra = 1;
+   nir_def *t = tex_of(b, smp, nir_load_var(&b, uv));
+   colour(nir_vec4(&b, nir_channel(&b, t, 0), nir_channel(&b, t, 1), nir_channel(&b, t, 2),
+                   nir_imm_float(&b, 1.0f)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+   EXPECT_NE(s.find("limm r0, #4278190080 [skipinv]\n"), std::string::npos) << s;
+   EXPECT_NE(s.find("or pa0, pa0, r0 [skipinv]\n"), std::string::npos) << s;
+   EXPECT_NE(s.find("or o0, pa0, #0 [skipinv end_guess]\n"), std::string::npos) << s;
+   EXPECT_EQ(s.find("pck"), std::string::npos) << s;
+   ASSERT_EQ(out.n_iters, 1u);
+   EXPECT_EQ(out.iters[0].sample, 1u);
+   EXPECT_EQ(out.iters[0].regs, 1u);
+   EXPECT_EQ(out.n_pa, 1u);
+}
+
+/* the same times the view's alpha, a uniform whose immediate is 1.0 (a compositor's opaque
+ * view): the multiply is no instruction, and the alpha byte is still ORed in */
+TEST_F(sgx2_compile_test, texture_rgb_alpha_one_times_uniform_one_is_the_same_or)
+{
+   static const uint32_t vals[] = {0x3f800000u};
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   nir_variable *a = var(nir_var_uniform, glsl_float_type(), "view_alpha", 0);
+
+   extra_opts.cheap_colour = true;
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = vals;
+   extra_opts.uniform_dwords = ARRAY_SIZE(vals);
+   extra_opts.tex_bgra = 1;
+   nir_def *t = tex_of(b, smp, nir_load_var(&b, uv));
+   nir_def *rgbx = nir_vec4(&b, nir_channel(&b, t, 0), nir_channel(&b, t, 1),
+                            nir_channel(&b, t, 2), nir_imm_float(&b, 1.0f));
+   colour(nir_fmul(&b, rgbx, nir_load_var(&b, a)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+   EXPECT_NE(s.find("or pa0, pa0, r0 [skipinv]\n"), std::string::npos) << s;
+   EXPECT_EQ(s.find("pck"), std::string::npos) << s;
+   EXPECT_EQ(s.find("fmul"), std::string::npos) << s;
+   /* the 1.0 is in the program's key */
+   EXPECT_EQ(out.uniform_dwords_read, 1u);
+}
+
+/* a texel times a uniform 1.0 (an RGBA view at full alpha) is the texel's plain move */
+TEST_F(sgx2_compile_test, texture_times_uniform_one_is_colour_move)
+{
+   static const uint32_t vals[] = {0x3f800000u};
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   nir_variable *a = var(nir_var_uniform, glsl_float_type(), "view_alpha", 0);
+
+   extra_opts.cheap_colour = true;
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = vals;
+   extra_opts.uniform_dwords = ARRAY_SIZE(vals);
+   extra_opts.tex_bgra = 1;
+   colour(nir_fmul(&b, tex_of(b, smp, nir_load_var(&b, uv)), nir_load_var(&b, a)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), program("or o0, pa0, #0 [skipinv end_guess]\n"));
+}
+
+/* a constant colour from the draw's uniforms (a solid fill times its alpha): computed and
+ * packed at compile time, one limm of the colour word into pa0 */
+TEST_F(sgx2_compile_test, constant_colour_from_uniform_immediates_is_one_limm)
+{
+   /* unicolor (1, 0.5, 0, 1), then view_alpha 0.5 */
+   static const uint32_t vals[] = {0x3f800000u, 0x3f000000u, 0u, 0x3f800000u, 0x3f000000u};
+   constexpr unsigned ALPHA_DWORD = 4;
+   nir_variable *u = var(nir_var_uniform, glsl_vec4_type(), "unicolor", 0);
+   nir_variable *a = var(nir_var_uniform, glsl_float_type(), "view_alpha", ALPHA_DWORD);
+
+   extra_opts.cheap_colour = true;
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = vals;
+   extra_opts.uniform_dwords = ARRAY_SIZE(vals);
+   colour(nir_fmul(&b, nir_load_var(&b, u), nir_load_var(&b, a)));
+   ASSERT_TRUE(compile()) << out.log;
+   /* 0xAARRGGBB: a 0.5 -> 0x80, r 0.5 -> 0x80, g 0.25 -> 0x40, b 0 */
+   EXPECT_EQ(text(), program("limm pa0, #2155888640 [skipinv]\n"
+                             "or o0, pa0, #0 [skipinv end_guess]\n"));
+}
+
 /* the coordinate is the first two components of a four-component varying (in_0.xy): the PDS
  * iterates the set's leading components, so it is still the plain sample, with no copy */
 TEST_F(sgx2_compile_test, texture_coordinate_is_leading_components_of_a_larger_varying)

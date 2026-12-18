@@ -141,6 +141,16 @@
  * right colour. Lane k packs into byte k (usse2-isa.md "0x08").
  */
 static const uint8_t s2_colour_byte[4] = {2, 1, 0, 3};
+#define S2_COLOUR_BYTE_BITS 8u
+#define S2_COLOUR_ALPHA_COMP 3u /* w */
+/* the colour word's alpha byte (component w's, s2_colour_byte) */
+#define S2_COLOUR_ALPHA_MASK GENMASK(31, 24)
+/* the alpha byte set on a texel colour: the limm of the mask and the or */
+#define S2_ALPHA_OR_INS 2u
+/* a uniform's offset at or past this is a float's bits (nir_lower_int_to_float) */
+#define S2_UNIFORM_FLOAT_OFFSET_MIN 0x10000u
+/* the most sources an operation folded on constants has (ffma) */
+#define S2_FOLD_SRCS_MAX 3u
 
 /*
  * The SGX544's blend epilogue (sgx544-a31.md "Blending and colour kept
@@ -401,6 +411,9 @@ enum s2_val_kind {
    S2_VAL_F16,   /* an F16 iteration's half n (half 2p + k is channel k of the run at pa p) */
    S2_VAL_DEPTEXEL, /* a dependent read's texel: packed U8 in pa n */
    S2_VAL_I,        /* iregs: four lanes in internal register n */
+   /* a whole texel with its alpha forced to one (vec4(t.xyz, 1.0)) that only the colour
+    * reads: sample n, packed U8 (s2_texel_alpha_one) */
+   S2_VAL_TEXEL_OPAQUE,
 };
 
 struct s2_val {
@@ -483,6 +496,8 @@ struct s2_ctx {
    unsigned colour_regs; /* the mixed program's iterated registers, before the texel's */
    /* the colour is the first sample's texel as it is: its pa register, else -1 */
    int texel_colour;
+   /* and its alpha byte is forced to one: an or of the alpha mask instead of a pack */
+   bool texel_alpha_one;
    /* a texel is read arithmetically: it returns F16 pairs (SGX_TEXEL_F16_REGS registers) and each
     * channel read is converted once, to the vreg held here (-1: not yet) */
    bool texel_f16;
@@ -1212,6 +1227,10 @@ s2_src_comp(struct s2_ctx *s, const nir_legacy_src *ls, unsigned comp)
       return s2_uniform(s, v->n + comp);
    case S2_VAL_TEXEL:
       return s2_texel_channel(s, v->n, comp);
+   case S2_VAL_TEXEL_OPAQUE:
+      /* (a store of part of it: its channels after all) */
+      return comp == S2_COLOUR_ALPHA_COMP ? s2_ref(S2_K, S2_F32_ONE_BITS)
+                                          : s2_texel_channel(s, v->n, comp);
    case S2_VAL_F16:
       return s2_f16_varying(s, v->n + comp);
    case S2_VAL_DEPTEXEL:
@@ -3276,6 +3295,229 @@ s2_fold_const_vec(struct s2_ctx *s, nir_alu_instr *alu)
    return true;
 }
 
+/*
+ * Arithmetic on constants only: the draw's uniforms are immediates (uniform_immediates), so a
+ * solid fill's colour times its alpha is known here though NIR saw two uniforms. The result is
+ * the value, no instruction (a colour of constants then packs at compile time, s2_emit_colour).
+ * Only the exact operations: add, multiply, fused multiply-add, min, max (and a saturate on the
+ * destination). Only with cheap_colour.
+ */
+static bool
+s2_fold_k_alu(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   const unsigned n_src = nir_op_infos[alu->op].num_inputs;
+
+   if (alu->op != nir_op_fadd && alu->op != nir_op_fmul && alu->op != nir_op_fmin &&
+       alu->op != nir_op_fmax && alu->op != nir_op_ffma)
+      return false;
+   if (!s->c->opts->uniform_immediates || !s->c->opts->cheap_colour)
+      return false;
+   nir_legacy_alu_dest ld = nir_legacy_chase_alu_dest(&alu->def);
+
+   if (!ld.dest.is_ssa || alu->def.num_components > S2_VEC4)
+      return false;
+   /* (only values that are constants already: reading another source could emit its unpack) */
+   for (unsigned i = 0; i < n_src; i++) {
+      nir_legacy_alu_src ls = nir_legacy_chase_alu_src(&alu->src[i], true);
+
+      if (!ls.src.is_ssa || (s->vals[ls.src.ssa->index].kind != S2_VAL_K &&
+                             s->vals[ls.src.ssa->index].kind != S2_VAL_U))
+         return false;
+   }
+   uint32_t k[S2_VEC4] = {0};
+
+   for (unsigned ch = 0; ch < alu->def.num_components; ch++) {
+      float x[S2_FOLD_SRCS_MAX];
+
+      for (unsigned i = 0; i < n_src; i++) {
+         struct s2_ref r = s2_alu_src(s, alu, i, ch);
+
+         if (r.file != S2_K)
+            return false;
+         x[i] = uif(r.n);
+      }
+      float v = alu->op == nir_op_fadd ? x[0] + x[1]
+                : alu->op == nir_op_fmul ? x[0] * x[1]
+                : alu->op == nir_op_fmin ? fminf(x[0], x[1])
+                : alu->op == nir_op_fmax ? fmaxf(x[0], x[1])
+                                         : fmaf(x[0], x[1], x[2]);
+      if (ld.fsat)
+         v = SATURATE(v);
+      k[ch] = fui(v);
+   }
+   struct s2_val *v = &s->vals[alu->def.index];
+
+   v->kind = S2_VAL_K;
+   memcpy(v->k, k, sizeof(k));
+   return true;
+}
+
+/* user is the only instruction that reads def */
+static bool
+s2_def_only_used_by(nir_def *def, nir_instr *user)
+{
+   nir_foreach_use_including_if (src, def) {
+      if (nir_src_is_if(src) || nir_src_use_instr(src) != user)
+         return false;
+   }
+   return true;
+}
+
+/* every channel source j of alu reads is 1.0: a constant, or a uniform whose immediate is 1.0
+ * (uniform_immediates; reading it puts it in the program's key) */
+static bool
+s2_src_is_one(struct s2_ctx *s, nir_alu_instr *alu, unsigned j)
+{
+   nir_legacy_alu_src ls = nir_legacy_chase_alu_src(&alu->src[j], true);
+
+   if (!ls.src.is_ssa || ls.fabs || ls.fneg)
+      return false;
+   nir_instr *p = nir_def_instr(ls.src.ssa);
+
+   for (unsigned ch = 0; ch < alu->def.num_components; ch++) {
+      unsigned c = ls.swizzle[ch];
+      uint32_t bits;
+
+      if (p->type == nir_instr_type_load_const) {
+         bits = nir_instr_as_load_const(p)->value[c].u32;
+      } else if (p->type == nir_instr_type_intrinsic && s->c->opts->uniform_immediates &&
+                 s->c->opts->uniform_values) {
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(p);
+
+         if (in->intrinsic != nir_intrinsic_load_uniform || in->def.bit_size != 32 ||
+             !nir_src_is_const(in->src[0]))
+            return false;
+         /* (as the uniform's own selection: the offset may be a float) */
+         uint32_t off = nir_src_as_uint(in->src[0]);
+         if (off >= S2_UNIFORM_FLOAT_OFFSET_MIN)
+            off = (uint32_t)uif(off);
+         unsigned k = nir_intrinsic_base(in) + off + c;
+
+         if (k >= s->c->opts->uniform_dwords)
+            return false;
+         bits = s2_uniform(s, k).n;
+      } else {
+         return false;
+      }
+      if (bits != S2_F32_ONE_BITS)
+         return false;
+   }
+   return true;
+}
+
+/* a multiply by 1.0 (s2_src_is_one) of a value read whole, as it is: the other source's
+ * index, else -1 */
+static int
+s2_mul_one_other(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   if (alu->op != nir_op_fmul || !s->c->opts->cheap_colour)
+      return -1;
+   nir_legacy_alu_dest ld = nir_legacy_chase_alu_dest(&alu->def);
+
+   if (!ld.dest.is_ssa || ld.fsat)
+      return -1;
+   for (unsigned j = 0; j < nir_op_infos[alu->op].num_inputs; j++) {
+      nir_legacy_alu_src ls = nir_legacy_chase_alu_src(&alu->src[!j], true);
+      bool whole = ls.src.is_ssa && !ls.fabs && !ls.fneg &&
+                   ls.src.ssa->num_components == alu->def.num_components;
+
+      for (unsigned ch = 0; whole && ch < alu->def.num_components; ch++)
+         whole = ls.swizzle[ch] == ch;
+      if (whole && s2_src_is_one(s, alu, j))
+         return !j;
+   }
+   return -1;
+}
+
+/*
+ * A multiply by 1.0 is the other source's value itself, no instruction: a compositor's
+ * colour times its view's alpha, the draw's immediates (cheap_colour)
+ */
+static bool
+s2_fold_mul_one(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   int o = s2_mul_one_other(s, alu);
+
+   if (o < 0)
+      return false;
+   nir_def *src = nir_legacy_chase_alu_src(&alu->src[o], true).src.ssa;
+
+   if (s->vals[src->index].kind == S2_VAL_NONE)
+      return false;
+   s->vals[alu->def.index] = s->vals[src->index];
+   return true;
+}
+
+/* nothing but colour stores reads def, directly or through multiplies by 1.0 */
+static bool
+s2_def_only_colour(struct s2_ctx *s, nir_def *def)
+{
+   nir_foreach_use_including_if (src, def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *u = nir_src_use_instr(src);
+
+      if (u->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(u);
+         int o = s2_mul_one_other(s, alu);
+
+         if (o < 0 || alu->src[o].src.ssa != def || !s2_def_only_colour(s, &alu->def))
+            return false;
+         continue;
+      }
+      if (u->type != nir_instr_type_intrinsic ||
+          nir_instr_as_intrinsic(u)->intrinsic != nir_intrinsic_store_output)
+         return false;
+   }
+   return true;
+}
+
+/*
+ * vec4(t.x, t.y, t.z, 1.0) of the one PDS sample's packed-U8 texel, a unit that returns blue
+ * first, read by nothing but the colour store (a compositor's RGBX surface, an X format's
+ * swizzle): the texel's bytes are the colour's order already, so the colour is the texel with
+ * its alpha byte set, an `or` of the alpha mask, where unpacking each channel and packing them
+ * again takes eight instructions more. Only with cheap_colour.
+ */
+static bool
+s2_texel_alpha_one(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   int texel = -1;
+
+   if (alu->op != nir_op_vec4 || s->c->stage != MESA_SHADER_FRAGMENT ||
+       !s->c->opts->cheap_colour || s->n_tex_instrs != 1)
+      return false;
+   nir_legacy_alu_dest ld = nir_legacy_chase_alu_dest(&alu->def);
+
+   if (!ld.dest.is_ssa || ld.fsat || !s2_def_only_colour(s, &alu->def))
+      return false;
+   for (unsigned ch = 0; ch < S2_COLOUR_ALPHA_COMP; ch++) {
+      nir_legacy_alu_src ls = nir_legacy_chase_alu_src(&alu->src[ch], true);
+
+      if (!ls.src.is_ssa || ls.fabs || ls.fneg || ls.swizzle[0] != ch ||
+          s->vals[ls.src.ssa->index].kind != S2_VAL_TEXEL)
+         return false;
+      if (texel >= 0 && (int)ls.src.ssa->index != texel)
+         return false;
+      texel = (int)ls.src.ssa->index;
+   }
+   if (!nir_src_is_const(alu->src[S2_COLOUR_ALPHA_COMP].src))
+      return false;
+   struct s2_ref a = s2_alu_src(s, alu, S2_COLOUR_ALPHA_COMP, 0);
+
+   if (a.file != S2_K || a.n != S2_F32_ONE_BITS)
+      return false;
+   nir_def *tdef = nir_legacy_chase_alu_src(&alu->src[0], true).src.ssa;
+   unsigned n = s->vals[texel].n;
+
+   if (!s2_def_only_used_by(tdef, &alu->instr) || s->samples[n].mode != S2_SMP_U8 ||
+       !(s->c->opts->tex_bgra >> s->samples[n].unit & 1))
+      return false;
+   s->vals[alu->def.index].kind = S2_VAL_TEXEL_OPAQUE;
+   s->vals[alu->def.index].n = n;
+   return true;
+}
+
 /* ------------------------------------------------------------------------
  * 32-bit integers (native_integers): single registers, booleans 0 / ~0
  *
@@ -3876,6 +4118,12 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
       return;
    if (s2_fold_const_vec(s, alu))
       return;
+   if (s2_texel_alpha_one(s, alu))
+      return;
+   if (s2_fold_k_alu(s, alu))
+      return;
+   if (s2_fold_mul_one(s, alu))
+      return;
 
    struct s2_dst d;
    if (!s2_alu_dst(s, alu, &d))
@@ -4279,6 +4527,14 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
          s->colour_mask = wm;
          return;
       }
+      if (ls.is_ssa && s->vals[ls.ssa->index].kind == S2_VAL_TEXEL_OPAQUE &&
+          wm == SGX2_ISA_MOVE_WMASK_VAL_XYZW && !nir_intrinsic_component(in)) {
+         /* the texel with its alpha byte set (s2_texel_alpha_one) */
+         s->texel_colour = s->vals[ls.ssa->index].n;
+         s->texel_alpha_one = true;
+         s->colour_mask = wm;
+         return;
+      }
       for (unsigned k = 0; k < S2_VEC4; k++)
          if (wm & BIT(k))
             s->colour[k] = s2_src_comp(s, &ls, k - nir_intrinsic_component(in));
@@ -4298,7 +4554,7 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
       }
       /* (nir_lower_int_to_float may have made the offset a float) */
       uint32_t off = nir_src_as_uint(in->src[0]);
-      if (off >= 0x10000)
+      if (off >= S2_UNIFORM_FLOAT_OFFSET_MIN)
          off = (uint32_t)uif(off);
       v->kind = S2_VAL_U;
       v->n = nir_intrinsic_base(in) + off;
@@ -5150,11 +5406,35 @@ s2_emit_colour(struct s2_ctx *s)
          s->colour[k] = s2_texel_channel(s, s->texel_colour, k);
       s->colour_mask = SGX2_ISA_MOVE_WMASK_VAL_XYZW;
    } else if (s->texel_colour >= 0) {
-      /* the texel the PDS sampled, packed U8 in pa, moved to pa0 and then
-       * to o0 with the end flag on that move */
-      s2_colour_move(s, s2_pa(s, s->texel_colour));
+      /* the texel the PDS sampled, packed U8 in pa, moved to pa0 (its alpha byte set on the
+       * way, s2_texel_alpha_one) and then to o0 with the end flag on that move */
+      if (s->texel_alpha_one)
+         s2_bitop_into(s, SGX2_ISA_OPC_OR, s2_colour_dst(s), s2_pa(s, s->texel_colour),
+                       S2_COLOUR_ALPHA_MASK);
+      else
+         s2_colour_move(s, s2_pa(s, s->texel_colour));
       s2_colour_finish(s);
       return;
+   }
+   if (s->colour_mask == SGX2_ISA_MOVE_WMASK_VAL_XYZW && s->c->opts->cheap_colour) {
+      /* a constant colour (a solid fill, its uniforms the draw's immediates): packed here, one
+       * limm of the word instead of four and a pack (cheap_colour) */
+      uint32_t word = 0;
+      bool all_k = true;
+
+      for (unsigned k = 0; k < S2_VEC4 && all_k; k++) {
+         struct s2_ref r = s->colour[k];
+
+         all_k = r.file == S2_K;
+         if (all_k)
+            word |= (uint32_t)float_to_ubyte(uif(s2_k_bits(&r)))
+                    << (S2_COLOUR_BYTE_BITS * s2_colour_byte[k]);
+      }
+      if (all_k) {
+         s2_limm(s, s2_colour_dst(s), word);
+         s2_colour_finish(s);
+         return;
+      }
    }
    for (unsigned k = 0; k < S2_VEC4 && fits; k++) {
       if (!(s->colour_mask & BIT(k)))
@@ -7965,7 +8245,8 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          n_ins++;
       /* a plain colour from a texel is the move to o0, or with blending nothing at all: the
        * texel is in pa0, where the blend epilogue reads the colour */
-      const unsigned colour_ins = c->opts->blend.enable ? 0 : 1;
+      const unsigned colour_ins = (c->opts->blend.enable ? 0 : 1) +
+                                  (s->texel_alpha_one ? S2_ALPHA_OR_INS : 0);
 
       if (!s->texel_f16 && !s->texel_u8 && !mixed && (s->texel_colour < 0 || n_ins != colour_ins)) {
          sgx_fail(c, "USSE2: a sample's texel is the colour as it is, or read as numbers");

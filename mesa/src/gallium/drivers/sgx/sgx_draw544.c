@@ -10,7 +10,8 @@
  * attributes, a vec4 each in the vertex shader's input order, from the
  * buffers in CPU memory and hands them, with 16-bit indices, to the
  * winsys. Triangle lists; triangle strips and fans become one list's
- * indices here, on the CPU (sgx_prim.c), so each is still one draw.
+ * indices here, on the CPU (sgx_prim.c), and a draw past the index limit is
+ * split into pieces of whole primitives (sgx_prim_split).
  */
 
 #include "util/format/u_format.h"
@@ -330,55 +331,13 @@ sample_words(struct sgx_context *ctx, const struct sgx_pipe_shader *fs,
 }
 
 static void
-draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
-         const struct pipe_draw_start_count_bias *dr,
-         const uint32_t (*tex)[SGX544_TEX_WORDS],
-         const uint64_t *tex_fprint, const uint64_t *sa_fprint)
+draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
+            const uint16_t *indices, unsigned n_indices,
+            const uint32_t (*tex)[SGX544_TEX_WORDS],
+            const uint64_t *tex_fprint, const uint64_t *sa_fprint)
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
    const struct sgx_pipe_shader *vs = ctx->vs, *fs = ctx->fs;
-   unsigned attrs = vs->prog.attr_dwords / VEC4_DWORDS, first = dr->start, n_verts;
-   const void *idx = NULL;
-   uint16_t *indices = NULL;
-   float *verts;
-
-   if (dr->count < 3)
-      return;
-   if (info->index_size) {
-      unsigned lo = ~0u, hi = 0;
-
-      idx = info->has_user_indices ? info->index.user
-                                   : sgx_resource(info->index.resource)->data;
-      if (!idx)
-         return;
-      idx = (const uint8_t *)idx + (size_t)dr->start * info->index_size;
-      for (unsigned i = 0; i < dr->count; i++) {
-         unsigned x = index_at(info, idx, i) + dr->index_bias;
-
-         lo = MIN2(lo, x);
-         hi = MAX2(hi, x);
-      }
-      first = lo;
-      n_verts = hi - lo + 1;
-   } else {
-      n_verts = dr->count;
-   }
-   if (n_verts > SGXWS_MAX_INDICES || dr->count > SGXWS_MAX_INDICES) {
-      SGX_DBG(DRAW, "SGX544: a draw of %u vertices, %u indices: not drawn\n", n_verts,
-              dr->count);
-      return;
-   }
-   verts = malloc((size_t)n_verts * attrs * VEC4_DWORDS * sizeof(float));
-   if (info->index_size)
-      indices = malloc(dr->count * sizeof(*indices));
-   if (!verts || (info->index_size && !indices))
-      goto out;
-   for (unsigned v = 0; v < n_verts; v++)
-      for (unsigned k = 0; k < attrs; k++)
-         fetch(ctx, k, first + v, verts + (v * attrs + k) * VEC4_DWORDS);
-   for (unsigned i = 0; indices && i < dr->count; i++)
-      indices[i] = index_at(info, idx, i) + dr->index_bias - first;
-
    const struct sgxws_bo *shared[SGXWS_544_SAMPLES_MAX];
    unsigned n_shared = 0;
 
@@ -408,9 +367,9 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
       struct sgxws_draw d = {
          .prim = SGXWS_TRIANGLES,
          .count = n_verts,
-         .verts = (const uint32_t *)verts,
+         .verts = verts,
          .indices = indices,
-         .n_indices = indices ? dr->count : 0,
+         .n_indices = n_indices,
          .vs = &vs->prog,
          .fs = &fs->prog,
          /* the depth state (sgx_frame544_rec.c) */
@@ -438,6 +397,175 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
          }
    }
    simple_mtx_unlock(&screen->lock);
+}
+
+/* room for a split piece's gathered vertices */
+static bool
+split_verts_room(float **verts, unsigned *cap, unsigned n_verts, unsigned attrs)
+{
+   size_t bytes = (size_t)n_verts * attrs * VEC4_DWORDS * sizeof(float);
+   float *p;
+
+   if (n_verts <= *cap)
+      return true;
+   p = realloc(*verts, bytes);
+   if (!p)
+      return false;
+   *verts = p;
+   *cap = n_verts;
+   return true;
+}
+
+/* A draw past the hardware's index or vertex limit, in pieces of whole
+ * primitives (sgx_prim_split): each piece's vertices are fetched as a
+ * contiguous range or compacted to the vertices it uses, and its indices
+ * fit 16 bits (sgx_prim_piece_fit). */
+static void
+draw_split(struct sgx_context *ctx, const struct pipe_draw_info *info,
+           const struct pipe_draw_start_count_bias *dr,
+           const uint32_t (*tex)[SGX544_TEX_WORDS],
+           const uint64_t *tex_fprint, const uint64_t *sa_fprint)
+{
+   const struct sgx_pipe_shader *vs = ctx->vs;
+   unsigned attrs = vs->prog.attr_dwords / VEC4_DWORDS;
+   const void *idx = NULL;
+   struct sgx_prim_split_piece *pieces = NULL;
+   uint32_t *src = NULL, *unique = NULL;
+   uint16_t *indices = NULL;
+   float *verts = NULL;
+   unsigned n_pieces, total_list, max_list, verts_cap = 0;
+   bool identity_list;
+
+   if (info->index_size) {
+      idx = info->has_user_indices ? info->index.user
+                                   : sgx_resource(info->index.resource)->data;
+      if (!idx)
+         return;
+      idx = (const uint8_t *)idx + (size_t)dr->start * info->index_size;
+   }
+   n_pieces = sgx_prim_split(info->mode, dr->count, SGXWS_MAX_INDICES, NULL, 0);
+   if (!n_pieces) {
+      SGX_DBG(DRAW, "SGX544: a draw of %u vertices (%s): not drawn\n",
+              dr->count, u_prim_name(info->mode));
+      return;
+   }
+   pieces = malloc(n_pieces * sizeof(*pieces));
+   if (!pieces || sgx_prim_split(info->mode, dr->count, SGXWS_MAX_INDICES,
+                                 pieces, n_pieces) != n_pieces)
+      goto out;
+   total_list = pieces[n_pieces - 1].list_first + pieces[n_pieces - 1].list_count;
+   max_list = MIN2(total_list, SGXWS_MAX_INDICES);
+   src = malloc((size_t)max_list * sizeof(*src));
+   unique = malloc((size_t)max_list * sizeof(*unique));
+   indices = malloc((size_t)max_list * sizeof(*indices));
+   if (!src || !unique || !indices)
+      goto out;
+   identity_list = !info->index_size &&
+                   (info->mode == MESA_PRIM_POINTS || info->mode == MESA_PRIM_LINES ||
+                    info->mode == MESA_PRIM_TRIANGLES);
+   for (unsigned p = 0; p < n_pieces; p++) {
+      const struct sgx_prim_split_piece *piece = &pieces[p];
+      struct sgx_prim_piece_verts fv;
+      unsigned n_verts;
+
+      if (identity_list) {
+         n_verts = piece->list_count;
+         if (!split_verts_room(&verts, &verts_cap, n_verts, attrs))
+            goto out;
+         for (unsigned v = 0; v < n_verts; v++)
+            for (unsigned k = 0; k < attrs; k++)
+               fetch(ctx, k, dr->start + piece->list_first + v,
+                     verts + (v * attrs + k) * VEC4_DWORDS);
+         draw_submit(ctx, (const uint32_t *)verts, n_verts, NULL, 0,
+                     tex, tex_fprint, sa_fprint);
+         continue;
+      }
+      for (unsigned j = 0; j < piece->list_count; j++) {
+         unsigned seq = sgx_expanded_vertex(info->mode, piece->list_first + j, total_list);
+
+         src[j] = info->index_size ? index_at(info, idx, seq) + dr->index_bias
+                                   : dr->start + seq;
+      }
+      fv = sgx_prim_piece_fit(src, piece->list_count, SGXWS_MAX_INDICES, indices, unique);
+      n_verts = fv.n_verts;
+      if (!n_verts)
+         continue;
+      if (!split_verts_room(&verts, &verts_cap, n_verts, attrs))
+         goto out;
+      if (fv.compact) {
+         for (unsigned v = 0; v < n_verts; v++)
+            for (unsigned k = 0; k < attrs; k++)
+               fetch(ctx, k, unique[v], verts + (v * attrs + k) * VEC4_DWORDS);
+      } else {
+         for (unsigned v = 0; v < n_verts; v++)
+            for (unsigned k = 0; k < attrs; k++)
+               fetch(ctx, k, fv.first + v, verts + (v * attrs + k) * VEC4_DWORDS);
+      }
+      draw_submit(ctx, (const uint32_t *)verts, n_verts, indices, piece->list_count,
+                  tex, tex_fprint, sa_fprint);
+   }
+out:
+   free(pieces);
+   free(src);
+   free(unique);
+   free(indices);
+   free(verts);
+}
+
+static void
+draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
+         const struct pipe_draw_start_count_bias *dr,
+         const uint32_t (*tex)[SGX544_TEX_WORDS],
+         const uint64_t *tex_fprint, const uint64_t *sa_fprint)
+{
+   const struct sgx_pipe_shader *vs = ctx->vs;
+   unsigned attrs = vs->prog.attr_dwords / VEC4_DWORDS, first = dr->start, n_verts;
+   const void *idx = NULL;
+   uint16_t *indices = NULL;
+   float *verts;
+
+   if (dr->count < 3)
+      return;
+   if (info->index_size) {
+      unsigned lo = ~0u, hi = 0;
+
+      idx = info->has_user_indices ? info->index.user
+                                   : sgx_resource(info->index.resource)->data;
+      if (!idx)
+         return;
+      idx = (const uint8_t *)idx + (size_t)dr->start * info->index_size;
+      for (unsigned i = 0; i < dr->count; i++) {
+         unsigned x = index_at(info, idx, i) + dr->index_bias;
+
+         lo = MIN2(lo, x);
+         hi = MAX2(hi, x);
+      }
+      first = lo;
+      if ((uint64_t)hi - lo + 1u > SGXWS_MAX_INDICES) {
+         draw_split(ctx, info, dr, tex, tex_fprint, sa_fprint);
+         return;
+      }
+      n_verts = hi - lo + 1;
+   } else {
+      n_verts = dr->count;
+   }
+   if (n_verts > SGXWS_MAX_INDICES || dr->count > SGXWS_MAX_INDICES) {
+      draw_split(ctx, info, dr, tex, tex_fprint, sa_fprint);
+      return;
+   }
+   verts = malloc((size_t)n_verts * attrs * VEC4_DWORDS * sizeof(float));
+   if (info->index_size)
+      indices = malloc(dr->count * sizeof(*indices));
+   if (!verts || (info->index_size && !indices))
+      goto out;
+   for (unsigned v = 0; v < n_verts; v++)
+      for (unsigned k = 0; k < attrs; k++)
+         fetch(ctx, k, first + v, verts + (v * attrs + k) * VEC4_DWORDS);
+   for (unsigned i = 0; indices && i < dr->count; i++)
+      indices[i] = index_at(info, idx, i) + dr->index_bias - first;
+
+   draw_submit(ctx, (const uint32_t *)verts, n_verts, indices,
+               indices ? dr->count : 0, tex, tex_fprint, sa_fprint);
 out:
    free(verts);
    free(indices);
@@ -445,7 +573,8 @@ out:
 
 /* A triangle strip's or fan's draw as a triangle list's draw: one list of
  * indices (sgx_prim_expand), each entry resolved to the draw's own vertex,
- * so the whole strip or fan is one draw and the list path above draws it. */
+ * so a strip or fan that fits is one draw; a longer one is split
+ * (draw_split). */
 static void
 draw_prim(struct sgx_context *ctx, const struct pipe_draw_info *info,
           const struct pipe_draw_start_count_bias *dr,
@@ -546,9 +675,21 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
          sa_fprint[j] = sgx544_unit_fprint(ctx, ctx->fs->prog.sa544_unit[j]);
    }
    for (unsigned i = 0; i < num_draws; i++) {
-      if (info->mode == MESA_PRIM_TRIANGLE_STRIP || info->mode == MESA_PRIM_TRIANGLE_FAN)
-         draw_prim(ctx, info, &draws[i], tex, tex_fprint, sa_fprint);
-      else
-         draw_one(ctx, info, &draws[i], tex, tex_fprint, sa_fprint);
+      const struct pipe_draw_start_count_bias *dr = &draws[i];
+
+      if (info->mode == MESA_PRIM_TRIANGLE_STRIP || info->mode == MESA_PRIM_TRIANGLE_FAN) {
+         unsigned count = dr->count;
+
+         if (count > SGXWS_MAX_INDICES ||
+             (u_trim_pipe_prim(info->mode, &count) &&
+              sgx_expanded_count(info->mode, count) > SGXWS_MAX_INDICES))
+            draw_split(ctx, info, dr, tex, tex_fprint, sa_fprint);
+         else
+            draw_prim(ctx, info, dr, tex, tex_fprint, sa_fprint);
+      } else if (dr->count > SGXWS_MAX_INDICES) {
+         draw_split(ctx, info, dr, tex, tex_fprint, sa_fprint);
+      } else {
+         draw_one(ctx, info, dr, tex, tex_fprint, sa_fprint);
+      }
    }
 }

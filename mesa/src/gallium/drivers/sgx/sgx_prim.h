@@ -6,6 +6,7 @@
 #ifndef SGX_PRIM_H
 #define SGX_PRIM_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "compiler/shader_enums.h"
@@ -26,5 +27,45 @@ unsigned sgx_expanded_vertex(enum mesa_prim mode, unsigned i, unsigned out_count
  * (sgx_draw544.c).  n is 0 when there are fewer than count's three
  * vertices, so a degenerate strip or fan is skipped. */
 unsigned sgx_prim_expand(enum mesa_prim mode, unsigned count, uint32_t *out);
+
+/* A draw too long for the hardware's index limit, split into pieces of whole
+ * primitives.  A piece is a contiguous range of the draw's expanded index
+ * list (sgx_expanded_vertex, using the global index so a strip's odd
+ * triangles keep their winding): strips, fans, line strips, line loops and
+ * quad strips overlap their source vertices between pieces as needed; every
+ * primitive is in exactly one piece, in order. */
+struct sgx_prim_split_piece {
+   uint32_t list_first; /* first index in the draw's expanded list */
+   uint32_t list_count; /* indices in the piece, at most max_indices */
+   uint32_t prim_first; /* first primitive instance in the draw */
+   uint32_t prim_count; /* whole primitive instances in the piece */
+};
+
+/* Writes up to max_pieces pieces to out (when out is not NULL) and returns the
+ * number of pieces the draw needs, 0 for no primitives or when max_indices is
+ * smaller than one primitive.  count is trimmed to whole primitives as
+ * sgx_prim_expand does. */
+unsigned sgx_prim_split(enum mesa_prim mode, unsigned count, unsigned max_indices,
+                        struct sgx_prim_split_piece *out, unsigned max_pieces);
+
+/* How a piece's vertices are given to the hardware (sgx_prim_piece_fit). */
+struct sgx_prim_piece_verts {
+   uint32_t first;   /* contiguous: the first source vertex */
+   unsigned n_verts; /* vertices to fetch */
+   bool compact;     /* false: [first, first + n_verts); true: unique[0..n_verts) */
+};
+
+/* Resolve a piece's source vertex numbers (one per expanded-list index, each
+ * source vertex a draw vertex's number) to 16-bit indices and the vertices to
+ * fetch.  When the source vertices span at most max_indices values, the range
+ * is contiguous: *first is its lowest vertex, the span is returned, indices[i]
+ * is src[i] - *first, and unique is untouched.  Otherwise the distinct source
+ * vertices are compacted in first-seen order into unique[0..return), indices[i]
+ * is the position of src[i] in unique, and *first is 0.  count must be at most
+ * max_indices (and at most 0xffff, the largest 16-bit vertex set); returns
+ * n_verts 0 when count is 0 or too large or memory runs out. */
+struct sgx_prim_piece_verts
+sgx_prim_piece_fit(const uint32_t *src, unsigned count, unsigned max_indices,
+                   uint16_t *indices, uint32_t *unique);
 
 #endif

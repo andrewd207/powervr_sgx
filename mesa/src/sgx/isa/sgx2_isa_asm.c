@@ -184,6 +184,8 @@ counts_pairs(const struct sgx2_isa_instr *I, unsigned k,
  * lane selects and write mask.
  */
 #define SWIZZLE_CHARS "xyzw0567"
+/* fmad4's code suffix (p4, a pattern): the letter, then the number */
+#define FMAD_CODE_CHAR 'p'
 
 /* Register-like prefixes, longest first. */
 static const struct {
@@ -243,8 +245,10 @@ parse_operand(struct asm_ctx *c, char *s, struct sgx2_isa_src *o)
       else if (!strcmp(sfx, "_"))
          o->lane = SGX2_ISA_LANE_NONE;
       else if (!o->sfx[0] && strlen(sfx) < sizeof(o->sfx) &&
-               strspn(sfx, SWIZZLE_CHARS) == strlen(sfx))
-         /* a swizzle or a mask: the forms that take one read it */
+               (strspn(sfx, SWIZZLE_CHARS) == strlen(sfx) ||
+                (sfx[0] == FMAD_CODE_CHAR && sfx[1] &&
+                 strspn(sfx + 1, "0123456789") == strlen(sfx + 1))))
+         /* a swizzle or a mask, or fmad4's code (p4): the forms that take one read it */
          snprintf(o->sfx, sizeof(o->sfx), "%s", sfx);
       else
          return fail(c, "unknown operand suffix '%s'", sfx);
@@ -888,6 +892,7 @@ static const struct {
    {"fexp2", SGX2_ISA_OPC_FEXP2, "D1"},
    {"fdp3", SGX2_ISA_OPC_FDP, "D01"},    {"fdp4", SGX2_ISA_OPC_FDP, "D01"},
    {"c03", SGX2_ISA_OPC_FDP, "D01"},     {"pck", SGX2_ISA_OPC_PCK, "D12"},
+   {"fmad4", SGX2_ISA_OPC_FDP, "D012"},
    {"vmov", SGX2_ISA_OPC_VMOV, "D12"},   {"movi", SGX2_ISA_OPC_VMOV, "D12"},
    {"sop2", SGX2_ISA_OPC_SOP2, "D12"},   {"sopwm", SGX2_ISA_OPC_SOPWM, "D12"},
    {"sop3", SGX2_ISA_OPC_SOP3, "D012"},  {"sop3l", SGX2_ISA_OPC_SOP3L, "D012"},
@@ -1024,6 +1029,55 @@ fdp_operands(struct asm_ctx *c, struct sgx2_isa_instr *I)
    return true;
 }
 
+
+
+static bool
+fmad_code(struct asm_ctx *c, const struct sgx2_isa_src *o, const char *what, unsigned limit,
+          unsigned *code)
+{
+   int64_t v;
+   if (o->sfx[0] != FMAD_CODE_CHAR || !parse_int(o->sfx + 1, &v) || v < 0 || v >= limit)
+      return fail(c, "%s takes a code its field holds (.p4)", what);
+   *code = v;
+   return true;
+}
+
+/*
+ * fmad4 dst, A.p<n>, i<n>.p<n>, i<n>.p<n>: dst = A * B + C into a pair; A a
+ * pair source (the run of four from it) with -, | | for the product's negate
+ * and A's abs; B i0-i3 (l28 and l29; i0 and i1 seen) with | | for its abs; C
+ * i0-i3 with - and | |. A's code takes a sixth bit, l11 (never set: open).
+ */
+static bool
+fmad_operands(struct asm_ctx *c, struct sgx2_isa_instr *I)
+{
+   struct sgx2_isa_src *a = &I->src[0], *b = &I->src[1], *cc = &I->src[2];
+   unsigned acode, bcode, ccode;
+
+   if (!pair_operand(c, a, false, "A") || a->lane != SGX2_ISA_LANE_XY ||
+       !fmad_code(c, a, "A", SGX2_ISA_FMAD_A_CODES, &acode))
+      return false;
+   if (b->file != SGX2_ISA_FILE_I || b->num >= SGX2_ISA_I_REGS || b->fmt || b->neg ||
+       b->lane != SGX2_ISA_LANE_XY)
+      return fail(c, "B is i0-i3 with a code (i0.p4)%s", "");
+   if (!fmad_code(c, b, "B", SGX2_ISA_FMAD_CODES, &bcode))
+      return false;
+   if (cc->file != SGX2_ISA_FILE_I || cc->num >= SGX2_ISA_I_REGS || cc->fmt ||
+       cc->lane != SGX2_ISA_LANE_XY)
+      return fail(c, "C is i0-i3 with a code (i1.p4)%s", "");
+   if (!fmad_code(c, cc, "C", SGX2_ISA_FMAD_CODES, &ccode))
+      return false;
+   sgx2_isa_fmad_pack(I, acode, bcode, cc->num, ccode, cc->abs, cc->neg);
+   I->unnamed[SGX2_ISA_UNNAMED_C03_L29] =
+      (b->num >> SGX2_ISA_FMAD_B_REG_HIGH_SHIFT) ^ SGX2_ISA_C03_L29_VAL_USUAL;
+   b->num &= SGX2_ISA_FDP_B_VAL_MAX;
+   cc->file = SGX2_ISA_FILE_NONE;
+   cc->num = 0;
+   cc->neg = cc->abs = false;
+   a->sfx[0] = b->sfx[0] = cc->sfx[0] = '\0';
+   return true;
+}
+
 /*
  * pck / vmov dst.mask, xy.swizzle, zw; movi i<n>.mask, ...: the destination
  * is one register (r, o, pa or b3_; movi's i0-i3 is r124-r127), its suffix
@@ -1097,7 +1151,7 @@ move_operands(struct asm_ctx *c, struct sgx2_isa_instr *I, bool movi)
  * known).
  */
 static bool
-pair_operands(struct asm_ctx *c, struct sgx2_isa_instr *I, bool movi)
+pair_operands(struct asm_ctx *c, struct sgx2_isa_instr *I, bool movi, bool fmad)
 {
    static const uint8_t wmask[] = {
       [SGX2_ISA_LANE_XY] = SGX2_ISA_WMASK_VAL_XY,
@@ -1121,7 +1175,7 @@ pair_operands(struct asm_ctx *c, struct sgx2_isa_instr *I, bool movi)
 
    switch (sgx2_isa_opc_class(I->opc)) {
    case SGX2_ISA_CLASS_VAL_FDP:
-      if (!fdp_operands(c, I))
+      if (fmad ? !fmad_operands(c, I) : !fdp_operands(c, I))
          return false;
       break;
    case SGX2_ISA_CLASS_VAL_FMA:
@@ -1225,9 +1279,11 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
       I->mask = 15;
    /* class 0x03's width is the mnemonic, or c03's h20_22=n; movi is vmov
     * into i0-i3 */
-   bool c03 = !strcmp(base, "c03"), movi = !strcmp(base, "movi");
+   bool c03 = !strcmp(base, "c03"), movi = !strcmp(base, "movi"), fmad = !strcmp(base, "fmad4");
    if (!strcmp(base, "fdp4"))
       I->width = SGX2_ISA_FDP_WIDTH_VAL_DP4;
+   if (!strcmp(base, "fmad4"))
+      I->width = SGX2_ISA_FDP_WIDTH_VAL_FMAD;
 
    if (I->opc) {
       /* suffixes: bitwise .inv, integer .sgn */
@@ -1376,7 +1432,7 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
       return fail(&c, "c03 needs its h20_22=n%s", "");
 
    if (is_pair_form(I->opc)) {
-      if (!pair_operands(&c, I, movi))
+      if (!pair_operands(&c, I, movi, fmad))
          return false;
    } else {
       for (unsigned k = 0; k < 4; k++) {

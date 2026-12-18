@@ -526,6 +526,62 @@ struct sgx2_isa_instr {
    uint64_t raw;
 };
 
+/*
+ * Class 0x03 with h20-21 = 3, the staged multiply-add (fmad4; usse2-isa.md,
+ * "Class 0x03 with h20-21 = 3"; hardware, the o0 probes 2026-12-17): dst =
+ * A * B + C into a pair, A a four-register run from a pair, B and C internal
+ * registers. Each source has a five-bit code (0-3 one lane for both, 4 x y,
+ * 11 z w, ...) in the dot's fields: A's in sel[0] and sel[1]'s low two bits,
+ * C's register in sel[2]'s low two bits and its code in sel[2]'s bit 2,
+ * sel[3] and the width's bit 2 (h22), B's in border and h2 (B's register is
+ * src[1], its bit 1 l29). C's abs and negate are h3 and h4. h11 as every probe had
+ * it (SGX2_ISA_FMAD_H11_VAL_PROBED) is the caller's. The mask h7-8 is fma's (wmask):
+ * the probes wrote lane 0 alone with 1, lane 1 alone with 2.
+ */
+#define SGX2_ISA_FDP_WIDTH_VAL_FMAD     3
+#define SGX2_ISA_FMAD_WIDTH_FORM_MASK   3 /* the width's bits that make the form */
+#define SGX2_ISA_FMAD_WIDTH_C4_SHIFT    2
+#define SGX2_ISA_FMAD_CODE_BIT4_SHIFT   4
+#define SGX2_ISA_FMAD_CODE_SEL_BITS     3
+#define SGX2_ISA_FMAD_CODE_SEL_MASK     7
+#define SGX2_ISA_FMAD_CODE_BORDER_MASK  15
+#define SGX2_ISA_FMAD_C_REG_MASK        3
+#define SGX2_ISA_FMAD_C_CODE_SHIFT      2
+#define SGX2_ISA_FMAD_H2_4_B4_FLAG      1 /* h2 */
+#define SGX2_ISA_FMAD_H2_4_C_ABS_FLAG   2 /* h3 */
+#define SGX2_ISA_FMAD_H2_4_C_NEG_FLAG   4 /* h4 */
+#define SGX2_ISA_FMAD_H11_VAL_PROBED    1 /* every probe had it (read later: probable) */
+#define SGX2_ISA_FMAD_CODES             32
+#define SGX2_ISA_FMAD_A_CODES           64 /* A's field has a sixth bit, l11 (open) */
+#define SGX2_ISA_FMAD_B_REG_HIGH_SHIFT  1 /* B's register bit 1 is l29 */
+
+static inline bool
+sgx2_isa_is_fmad(const struct sgx2_isa_instr *I)
+{
+   return I->opc == SGX2_ISA_OPC_FDP &&
+          (I->width & SGX2_ISA_FMAD_WIDTH_FORM_MASK) == SGX2_ISA_FDP_WIDTH_VAL_FMAD;
+}
+
+/* the multiply-add's codes, C's register and C's modifiers into *I (A, B and the
+ * destination are its operands) */
+static inline void
+sgx2_isa_fmad_pack(struct sgx2_isa_instr *I, unsigned acode, unsigned bcode,
+                   unsigned creg, unsigned ccode, bool cabs, bool cneg)
+{
+   I->opc = SGX2_ISA_OPC_FDP;
+   I->width = SGX2_ISA_FDP_WIDTH_VAL_FMAD |
+              (ccode >> SGX2_ISA_FMAD_CODE_BIT4_SHIFT) << SGX2_ISA_FMAD_WIDTH_C4_SHIFT;
+   I->sel[0] = acode & SGX2_ISA_FMAD_CODE_SEL_MASK;
+   I->sel[1] = acode >> SGX2_ISA_FMAD_CODE_SEL_BITS;
+   I->sel[2] = (creg & SGX2_ISA_FMAD_C_REG_MASK) | (ccode & 1) << SGX2_ISA_FMAD_C_CODE_SHIFT;
+   I->sel[3] = (ccode >> 1) & SGX2_ISA_FMAD_CODE_SEL_MASK;
+   I->border = bcode & SGX2_ISA_FMAD_CODE_BORDER_MASK;
+   I->unnamed[SGX2_ISA_UNNAMED_C03_H2_4] =
+      (((bcode >> SGX2_ISA_FMAD_CODE_BIT4_SHIFT) ? SGX2_ISA_FMAD_H2_4_B4_FLAG : 0) |
+       (cabs ? SGX2_ISA_FMAD_H2_4_C_ABS_FLAG : 0) | (cneg ? SGX2_ISA_FMAD_H2_4_C_NEG_FLAG : 0)) ^
+      SGX2_ISA_C03_H2_4_VAL_USUAL;
+}
+
 /* Cores sgx2.xml describes; the value is the core's number. */
 enum sgx2_isa_core {
    SGX2_ISA_CORE_SGX544 = 544,

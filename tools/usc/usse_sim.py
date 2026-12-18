@@ -15,7 +15,16 @@ test/testmask with fsub/fadd and the bitwise ALU ops, and/or/xor/shl/shr/asr
 (immediates with rot, inv), ima32 (hi, src2 negate), predicates, br to an
 offset, and USSE2's float classes (fmul, fadd, fsub, fmax, fmin, ffrc, fma,
 frcp, flog2, fexp2, frsq; testmask's dword true value 1.0 at h12_15=8,
-hardware), and class 0x08's conversion move from a U8 byte or an F16 half.
+hardware), class 0x01's lane selects (srcb a four-register run: l15-16, l18, l19),
+scalar addend (h14 clear, h12 the lane), abs (h4, h6) and write mask (h7-8), all
+hardware (o0 probes, 2026-12-17), class 0x03's staged multiply-add (fmad4: the
+codes, negates, abs and mask, the same probes), and class 0x08's conversion move from a U8 byte or an F16 half.
+USSE2's dot products (fdp3, fdp4) with the class 0x08 move into an internal
+register that feeds their second source (usse2-isa.md "The dot products on
+hardware"), and a bitwise repeat (rpt=n) stepping the destination and every
+register source (usse2-isa.md "Bitwise", corpus: not measured on hardware).
+A texture read (smp) is a fixed hash of its coordinate and state registers,
+so that two programs reading the same texel agree; no texture is modelled.
 ima32's src1 is its low 16 bits zero-extended and a testmask with an integer
 or bitwise ALU writes nothing (hardware).
 Memory (docs/porting/sgx2-spilling.md, "The simulator"): `ld` and `st` in the
@@ -27,17 +36,18 @@ the program with a load pending fails the run (SimError). ASSUMED: an
 immediate offset counts dwords from the base (the SGX544 stores `st.a.d
 base, #0` at base + 0, sgx544-a31.md); `l` memory is per instance, which one
 instance cannot tell from `a` memory, so both are one dword map here.
-`--self-test` runs the memory model's own checks; `--compare A.code B.code
+`--self-test` runs the memory model's and the vector forms' own checks; `--compare A.code B.code
 DISASM [RUNS]` runs two programs (a spilled one and the same shader unspilled)
 on the same random inputs and fails if their outputs differ.
 Not covered: F16/C10 operands, repeats of anything but the float classes'
-inc/moe and ld/st, efo, fdual, smp, phases. Nor the pixel task's register
+inc/moe, the bitwise ops and ld/st, efo, fdual, texture contents, phases. Nor the pixel task's register
 window and its pixel control word: a program that runs here can still hang
 the 3D with the wrong word (fragment.74 ran clean here and hung on the tablet
 at a window of 28 without b24; frag74-hang.md on a31-frag74, sgx544-a31.md
 "A window of 28 needs b24" and "b25 past 28"). The observed hang rules are
 checked in sgx_frame544_test.c (pctl_known_hang()).
 """
+import os
 import math
 import re
 import struct
@@ -47,10 +57,39 @@ import sys
 M32 = 0xffffffff
 SPECIAL_REG_VALUE = 0  # the g registers (instance and slot numbers) of the one instance run
 DRCS = 2  # data return channels, each with its own wdf
+# USSE_SIM_B3_AS_SA=1: read bank 3 of a pair slot as sa (the pairsa model, which the tablet rejected)
+B3_AS_SA = os.environ.get("USSE_SIM_B3_AS_SA") == "1"
 DWORD_BYTES = 4
 RANDOM_INPUT_REGS = 128  # pa and sa registers given random floats by --compare
 RANDOM_INPUT_RANGE = 4.0
 COMPARE_OUTPUTS = 16  # o registers --compare checks
+BITWISE_OPS = ("and", "or", "xor", "shl", "shr", "asr")
+# USSE2 bitwise ops: a repeat steps the destination and every register source by one
+# register a repeat (usse2-isa.md "Bitwise": h12-15 = components - 1, one instruction over
+# that many consecutive registers)
+DOT_LANES = 4  # the dot's products, and an internal register's lanes
+DOT3_LANES = 3
+LANE_NAMES = "xyzw"
+# class 0x01 (usse2-isa.md "The vector form of class 0x01"): the write mask h7-8 with both lanes
+# on, the largest two-bit lane select, and l19 as the high bit of lane 1's select
+FALU_WMASK_BOTH = 3
+FALU_SEL_MAX = 3
+FALU_L19_LANE1_HIGH_FLAG = 1
+# class 0x03's staged multiply-add into a pair: the two lanes of a source's four each code picks
+# (usse2-isa.md, "Class 0x03 with h20-21 = 3"; 0-4, 11 and 20 checked by the o0 probes)
+FMAD_PAIR_CODES = {0: (0, 0), 1: (1, 1), 2: (2, 2), 3: (3, 3), 4: (0, 1), 5: (1, 2), 11: (2, 3),
+                   14: (0, 2), 20: (3, 1), 21: (3, 2), 24: (0, 3), 29: (2, 1)}
+# the four-lane forms (usse2-isa.md "Internal registers i0-i3"; the reference compiler's words,
+# not yet on hardware): class 0x01 with h9-11 = 3 or 7 and class 0x03 with h9-10 = 3 write all
+# four lanes of an internal register, which a pair-numbered field names as r120 + 2n; the
+# five-bit codes then pick four lanes, and class 0x01's addend reads an internal register by
+# the h12-15 code
+I_PAIR_FIRST_REG = 120
+I_FOUR_H9_11 = ("3", "7")
+FMAD_FOUR_CODES = {0: (0, 0, 0, 0), 1: (1, 1, 1, 1), 2: (2, 2, 2, 2), 3: (3, 3, 3, 3),
+                   4: (0, 1, 2, 3), 9: (0, 1, 3, 2), 10: (2, 0, 1, 3), 16: (1, 2, 0, 3),
+                   17: (2, 3, 0, 1), 18: (0, 2, 3, 1), 27: (0, 2, 1, 3), 29: (2, 1, 0, 3)}
+FALU_ADDEND_CODE_BROADCASTS = 4  # h12-15 codes 0-3 broadcast one lane of an internal addend
 
 
 class SimError(Exception):
@@ -96,6 +135,8 @@ class Sim:
                 self.r[(bank, k)] = 0
         self.r.update(regs)
         self.p = [False] * 4
+        self.iv = {}  # internal register -> its four lanes' bits
+        self.colour = []  # the colour pack's float lanes, in output order
         self.mem = {}  # byte address -> dword
         self.pending = [[] for _ in range(DRCS)]  # per DRC: (register key, value)
         self.poison = {}  # register key -> the DRC its load is on
@@ -159,6 +200,13 @@ class Sim:
                 raise SimError(f"the program ends with a load pending on drc {d}")
 
     def step(self, line, pc):
+        # bank 3 of a pair-numbered slot: the reference compiler's words read it as sa (usse2-isa.md
+        # "Banks for sa, constants and immediates"), but programs that read their literals there
+        # failed dEQP on the tablet (2026-12-18), so the model stops unless asked for that reading
+        if re.search(r"\bb3_\d", line):
+            if not B3_AS_SA:
+                raise SimError(f"bank 3 in a pair-numbered slot, not sa on the hardware: {line.strip()}")
+            line = re.sub(r"\bb3_(\d+)", r"sa\1", line)
         m = re.match(r"(?:\((!?)p(\d)\)\s+)?(\S+)\s*(.*?)\s*(?:\[(.*)\])?\s*$", line)
         inv_p, pn, op, args, flags = m.groups()
         flags = flags or ""
@@ -172,7 +220,7 @@ class Sim:
         rpt = int(fl.get("rpt", 1))
         for k in range(rpt):
             st = [0, 0, 0, 0]
-            if "moe" in fl or "rcnt" in fl:
+            if "moe" in fl or "rcnt" in fl or base in BITWISE_OPS:
                 st = [k] * 4
             else:
                 st[0] = k
@@ -224,15 +272,23 @@ class Sim:
                     self.colour_pck(a)
             else:
                 self.pck(parts[1], parts[2], a, fl)
+        elif base == "smp":
+            self.smp(a)
+        elif base == "movi":
+            self.movi(a)
+        elif base == "fmad4":
+            self.fmad4(a, fl)
+        elif base in ("fdp3", "fdp4"):
+            self.fdp(base, a)
         elif base in ("flog2", "fexp2", "frsq"):
             self.scalar_math(base, a)
         elif base in ("fmul", "fadd", "fsub", "fmax", "fmin", "ffrc", "frcp"):
             self.falu2(base, a, fl, st)
         elif base == "fma":
             self.fma_op(a, fl, st)
-        elif base in ("and", "or", "xor", "shl", "shr", "asr"):
-            x = self.rd(a[1])[0]
-            y, _, _, _, imm = self.rd(a[2])
+        elif base in BITWISE_OPS:
+            x = self.rd(a[1], st[1])[0]
+            y, _, _, _, imm = self.rd(a[2], st[2])
             if imm:
                 r = int(fl.get("rot", 0))
                 y = ((y << r) | (y >> (32 - r))) & M32 if r else y
@@ -250,7 +306,7 @@ class Sim:
                 v = x >> y if y < 32 else 0
             else:
                 v = (s32(x) >> min(y, 31)) & M32
-            self.wr(a[0], v)
+            self.wr(a[0], v, st[0])
         elif base == "ima32":
             x = self.rd(a[1])[0]
             y = self.rd(a[2])
@@ -434,15 +490,90 @@ class Sim:
             r = math.inf if x == 0 else 1.0 / math.sqrt(x) if x > 0 else float("nan")
         self.r[(dbank, dn)] = b(r)
 
+    def falu_operand(self, o):
+        """a class 0x01 operand: (bank, first register, negate, abs)"""
+        o = o.strip()
+        neg = absf = False
+        while o.startswith("-") or o.startswith("|"):
+            if o.startswith("-"):
+                neg, o = not neg, o[1:]
+            else:
+                absf, o = True, o[1:]
+        m = re.match(r"([a-z]+)(\d+)(\.x)?$", o.rstrip("|"))
+        if not m:
+            raise NotImplementedError("class 0x01 operand " + o)
+        return m.group(1), int(m.group(2)), m.group(3) is not None, neg, absf
+
+    def falu_read(self, bank, n, neg, absf):
+        v = self.r.get((bank, n))
+        if v is None:
+            raise KeyError(f"read of {bank}{n} before a write")
+        x = f(v)
+        if absf:
+            x = abs(x)
+        return -x if neg else x
+
     def falu2(self, base, a, fl, st):
+        """class 0x01 over a pair (usse2-isa.md "The vector form of class 0x01"): srcb
+        (a[2]) is a four-register run from its pair, each lane picking one of the four
+        (lane 0's select l15-16, lane 1's l18 (no .x) and l19); the addend slot (a[1])
+        reads per lane, or with h14 clear the one register h12 picks; h4 and h6 are
+        the addend's and srcb's abs, h7-8 the write mask"""
+        if base == "frcp":
+            for l in range(2):
+                x = self.pair_lane(a[1], l)
+                self.pair_dst(a[0], l, b(math.inf if x == 0 else 1.0 / x), mask=True)
+            return
         dst, sa = a[0], a[1]
         sb = a[2] if len(a) > 2 else None
-        for l in range(2):
-            x = self.pair_lane(sa, l)
-            if base == "frcp":
-                self.pair_dst(dst, l, b(math.inf if x == 0 else 1.0 / x), mask=True)
+        abank, an, ax, aneg, aabs = self.falu_operand(sa)
+        aabs |= fl.get("h4", "0") == "1"
+        scalar_a = fl.get("h14", "1") == "0"
+        a_lane = int(fl.get("h12", "0"))
+        mask = int(fl.get("h7_8", str(FALU_WMASK_BOTH)))
+        four = fl.get("h9_11") in I_FOUR_H9_11
+        acode = (int(fl.get("h12", "0")) | int(fl.get("h13", "0")) << 1 |
+                 int(fl.get("h14", "1")) << 2 | int(fl.get("h15", "0")) << 3)
+        ak = self.ireg(abank, an)
+        if sb is not None:
+            bbank, bn, bx, bneg, babs = self.falu_operand(sb)
+            babs |= fl.get("h6", "0") == "1"
+            l15 = int(fl.get("l15_17", "0"))
+            l19 = int(fl.get("l19_21", "0"))
+            if l15 > FALU_SEL_MAX or l19 & 2:
+                raise NotImplementedError("class 0x01 third select bits (l17, l20)")
+            sel = (l15, (0 if bx else 1) | ((l19 & FALU_L19_LANE1_HIGH_FLAG) << 1),
+                   (l19 >> 2) | int(fl.get("h2", "1")) << 1,
+                   int(fl.get("h18", "1")) | int(fl.get("h21", "1")) << 1)
+            bk = self.ireg(bbank, bn)
+        out, reads = [], []
+        for l in range(DOT_LANES if four else 2):
+            if not four and not (mask >> l) & 1:
                 continue
-            y = self.pair_lane(sb, l)
+            if ak is not None:
+                if acode < FALU_ADDEND_CODE_BROADCASTS:
+                    al = acode
+                elif acode in FMAD_FOUR_CODES:
+                    al = FMAD_FOUR_CODES[acode][l]
+                else:
+                    raise NotImplementedError(f"class 0x01 addend code {acode}")
+                x = f(self.iread(ak, al))
+                x = abs(x) if aabs else x
+                x = -x if aneg else x
+            else:
+                if l >= 2 and not scalar_a:
+                    raise NotImplementedError("class 0x01 four lanes from a register run addend")
+                ra = an + (a_lane if scalar_a else (0 if ax else l))
+                reads.append((l, (abank, ra)))
+                x = self.falu_read(abank, ra, aneg, aabs)
+            y = 0.0
+            if sb is not None and bk is not None:
+                y = f(self.iread(bk, sel[l]))
+                y = abs(y) if babs else y
+                y = -y if bneg else y
+            elif sb is not None:
+                reads.append((l, (bbank, bn + sel[l])))
+                y = self.falu_read(bbank, bn + sel[l], bneg, babs)
             if base == "fmul":
                 r = x * y
             elif base == "fadd":
@@ -455,7 +586,21 @@ class Sim:
                 r = min(x, y)
             elif base == "ffrc":
                 r = x - math.floor(x) if math.isfinite(x) else x
-            self.pair_dst(dst, l, b(r), mask=True)
+            out.append((l, b(r)))
+        if four:
+            m = re.match(r"r(\d+)$", dst.strip())
+            k = self.ireg("r", int(m.group(1))) if m else None
+            if k is None:
+                raise NotImplementedError("class 0x01 four lanes into " + dst)
+            self.iv[k] = [v for _, v in out]
+            return
+        # a lane reading the register the other lane writes: not measured, so not allowed
+        dm = re.match(r"([a-z]+)(\d+)", dst.strip())
+        written = {(dm.group(1), int(dm.group(2)) + l) for l, _ in out}
+        if any(rd in written and rd != (dm.group(1), int(dm.group(2)) + l) for l, rd in reads):
+            raise SimError("class 0x01 lane reads a register the other lane writes")
+        for l, v in out:
+            self.pair_dst(dst, l, v, mask=True)
 
     def fma_op(self, a, fl, st):
         dst, sa, sb, sc = a[0], a[1], a[2], a[3]
@@ -465,6 +610,145 @@ class Sim:
             z = self.pair_lane(sc, l)
             r = f(b(x * y)) + z
             self.pair_dst(dst, l, b(r), mask=True)
+
+    def smp(self, a):
+        """a texture read, for comparing two programs only: the texel is a fixed hash of
+        the coordinate pair's and the state words' bits (no texture is modelled)"""
+        m = re.match(r"([a-z]+)(\d+)$", a[1].strip())
+        s = re.match(r"([a-z]+)(\d+)$", a[2].strip())
+        if not m or not s:
+            raise NotImplementedError("smp " + ", ".join(a))
+        h = 0x811c9dc5
+        for bank, n, k in ((m.group(1), int(m.group(2)), 2), (s.group(1), int(s.group(2)), 4)):
+            for j in range(k):
+                h = ((h ^ self.r.get((bank, n + j), 0)) * 0x01000193) & M32
+        self.wr(a[0], h)
+
+    def movi(self, a):
+        """class 0x08's move into an internal register (usse2-isa.md "The dot products on
+        hardware"): lanes x, y from the first pair, z, w from the second, each output lane
+        picking one of the four by its select; the mask suffix names the lanes written."""
+        m = re.match(r"i(\d+)(?:\.([xyzw]+))?$", a[0].strip())
+        if not m:
+            raise NotImplementedError("movi dst " + a[0])
+        n, mask = int(m.group(1)), m.group(2) or LANE_NAMES
+        m = re.match(r"([a-z]+)(\d+)\.([xyzw]{4})$", a[1].strip())
+        m2 = re.match(r"([a-z]+)(\d+)$", a[2].strip())
+        if not m or not m2:
+            raise NotImplementedError("movi src " + a[1] + ", " + a[2])
+        xb, xn, swz = m.group(1), int(m.group(2)), m.group(3)
+        zb, zn = m2.group(1), int(m2.group(2))
+        lanes = [self.r.get((xb, xn)), self.r.get((xb, xn + 1)), self.r.get((zb, zn)),
+                 self.r.get((zb, zn + 1))]
+        iv = self.iv.setdefault(n, [0] * DOT_LANES)
+        for k, ch in enumerate(swz):
+            if LANE_NAMES[k] not in mask:
+                continue
+            v = lanes[LANE_NAMES.index(ch)]
+            if v is None:
+                raise KeyError("movi reads a register before a write")
+            iv[k] = v
+
+    def ireg(self, bank, n):
+        """the internal register a pair-numbered operand names (r120 + 2k is ik), else None"""
+        if bank == "r" and n >= I_PAIR_FIRST_REG:
+            return (n - I_PAIR_FIRST_REG) // 2
+        return None
+
+    def iread(self, k, lane):
+        iv = self.iv.get(k)
+        if iv is None:
+            raise KeyError(f"a read of i{k} before a write")
+        return iv[lane]
+
+    def fmad4(self, a, fl):
+        """class 0x03's staged multiply-add into a pair (usse2-isa.md, "Class 0x03 with
+        h20-21 = 3"; the o0 probes): dst = A * B + C, A a four-register run from its pair,
+        B and C internal registers, each source's code picking the two lanes
+        (FMAD_PAIR_CODES)."""
+        def operand(o):
+            o = o.strip()
+            neg = o.startswith("-")
+            o = o.lstrip("-")
+            absf = o.startswith("|")
+            m = re.match(r"\|?([a-z]+)(\d+)\.p(\d+)\|?$", o)
+            if not m:
+                raise NotImplementedError("fmad4 operand " + o)
+            code = int(m.group(3))
+            codes = FMAD_FOUR_CODES if four else FMAD_PAIR_CODES
+            if code not in codes:
+                raise NotImplementedError(f"fmad4 code {code}")
+            bank, n = m.group(1), int(m.group(2))
+            k = self.ireg(bank, n)
+            if k is not None:
+                bank, n = "i", k
+            return bank, n, codes[code], neg, absf
+
+        def lane(src, l):
+            bank, n, lanes, _, absf = src
+            if bank == "i":
+                iv = self.iv.get(n)
+                if iv is None:
+                    raise KeyError("fmad4 reads an internal register before a move")
+                v = iv[lanes[l]]
+            else:
+                v = self.r.get((bank, n + lanes[l]))
+                if v is None:
+                    raise KeyError(f"fmad4 reads {bank}{n + lanes[l]} before a write")
+            return abs(f(v)) if absf else f(v)
+
+        four = fl.get("h9_10") == "3"
+        sa, sb, sc = operand(a[1]), operand(a[2]), operand(a[3])
+        out = []
+        for l in range(DOT_LANES if four else 2):
+            p = f(b(lane(sa, l) * lane(sb, l)))
+            if sa[3]:
+                p = -p
+            c = lane(sc, l)
+            out.append(b(p + (-c if sc[3] else c)))
+        if four:
+            m = re.match(r"r(\d+)$", a[0].strip())
+            k = self.ireg("r", int(m.group(1))) if m else None
+            if k is None:
+                raise NotImplementedError("fmad4 four lanes into " + a[0])
+            self.iv[k] = out
+            return
+        for l in range(2):
+            self.pair_dst(a[0], l, out[l], mask=True)
+
+    def fdp(self, base, a):
+        """the dot products: A's four lanes are a pair and the next one, each product
+        taking A's lane by its select (0 reads zero) and the internal register's lane by
+        the order; the sum goes to the masked lanes of the destination pair."""
+        dst, sa, sb = a[0], a[1].strip(), a[2].strip()
+        neg = sa.startswith("-")
+        sa = sa.lstrip("-")
+        aabs = sa.startswith("|")
+        m = re.match(r"\|?([a-z]+)(\d+)\.([xyzw0]{4})\|?$", sa)
+        if not m:
+            raise NotImplementedError("fdp A " + sa)
+        ab, an, sel = m.group(1), int(m.group(2)), m.group(3)
+        babs = sb.startswith("|")
+        m = re.match(r"\|?i(\d+)\.([xyzw]{4})\|?$", sb)
+        if not m:
+            raise NotImplementedError("fdp B " + sb)
+        iv, order = self.iv.get(int(m.group(1))), m.group(2)
+        if iv is None:
+            raise KeyError("fdp reads an internal register before a move")
+        total = 0.0
+        for k in range(DOT_LANES if base == "fdp4" else DOT3_LANES):
+            if sel[k] == "0":
+                continue
+            v = self.r.get((ab, an + LANE_NAMES.index(sel[k])))
+            if v is None:
+                raise KeyError(f"fdp reads {ab}{an + LANE_NAMES.index(sel[k])} before a write")
+            x = abs(f(v)) if aabs else f(v)
+            y = f(iv[LANE_NAMES.index(order[k])])
+            total += x * (abs(y) if babs else y)
+        if neg:
+            total = -total
+        for l in range(2):
+            self.pair_dst(dst, l, b(total), mask=True)
 
     def colour_pck(self, a):
         dst, s1, s2 = a[0], a[1], a[2]
@@ -483,6 +767,7 @@ class Sim:
             v = lanes["xyzw".index(ch)]
             if v is None:
                 raise KeyError("colour pck uninit lane")
+            self.colour.append(v)
             x = f(v)
             if not math.isfinite(x):
                 u = 0
@@ -563,8 +848,71 @@ SELF_TESTS = [
     ("end with a load pending", ["ld.l.d r2, sa0, #0", "limm o0, #1"], None),
     ("store from a pending register", ["ld.l.d r2, sa0, #0", "st.l.d sa0, #1, r2",
                                        "wdf"], None),
-]
-
+    # a bitwise repeat steps the destination and the register source together
+    ("or repeat", ["limm r1, #3", "limm r2, #4", "or r5, r1, #0 [rpt=2]", "or o0, r6, #0"], 4),
+    ("or repeat, an immediate source stays", ["limm r1, #1", "limm r2, #2",
+                                               "or r5, r1, #8 [rpt=2]", "or o0, r6, #0"], 10),
+    # (1, 2, 3, 4) . (4, 3, 2, 1) = 20; the move's selects reverse the second vector
+    ("dot of four", ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
+                     "limm r3, #0x40800000", "movi i0, r0.wzyx, r2",
+                     "fdp4 r4.x, r0.xyzw, i0.xyzw", "or o0, r4, #0"], 0x41a00000),
+    # (1, 2, 3) . (1, 2, 3) = 14, the fourth product left out
+    ("dot of three", ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
+                      "limm r3, #0x40800000", "movi i0, r0.xyzw, r2",
+                      "fdp3 r4.x, r0.xyzw, i0.xyzw", "or o0, r4, #0"], 0x41600000),
+    # a select of 0 reads zero: 2 * 2 + 4 * 4 = 20
+    ("dot with a zero select", ["limm r0, #0x3f800000", "limm r1, #0x40000000",
+                                "limm r2, #0x40400000", "limm r3, #0x40800000",
+                                "movi i0, r0.xyzw, r2", "fdp4 r4.x, -r0.0y0w, i0.xyzw",
+                                "or o0, r4, #0"], 0xc1a00000),
+    # class 0x01 over r0-r3 = 1, 2, 3, 4 and r4, r5 = 10, 20 (the hardware probes' values)
+] + [(name, ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
+             "limm r3, #0x40800000", "limm r4, #0x41200000", "limm r5, #0x41a00000",
+             "limm r6, #0x42c60000", "limm r7, #0x42c60000"] + op.split("; ") +
+            ["or o0, " + rd + ", #0"], want)
+     for name, op, rd, want in [
+    ("falu select w, then z", "fadd r6, r4, r0.x [l15_17=3 l19_21=1]", "r7", 0x41b80000),
+    ("falu select w, from the next pair", "fadd r6, r4, r2.x [l15_17=3]", "r6", 0x41f00000),
+    ("falu scalar addend", "fadd r6, r4, r0 [h12=1 h14=0]", "r6", 0x41a80000),
+    ("falu abs addend", "fsub r6, r0, r4; fadd r6, r6, r0 [h4=1]", "r6", 0x41200000),
+    ("falu abs srcb", "fsub r0, r0, r4; fadd r6, r4, r0.x [h6=1]", "r7", 0x41e80000),
+    ("falu mask keeps lane 1", "fadd r6, r4, r0 [h7_8=1]", "r7", 0x42c60000),
+    # the four-lane forms into an internal register (r120 + 2n in a pair field): i0 = 10 * r0-r3,
+    # then 10 + its lane w; class 0x03's i1 = r0-r3 * i0 + i0, then its w + its x
+    ("falu four lanes into i0", "fmul r120, r4, r0 [h9_11=7 h14=0]; "
+     "fadd r6, r4, r120 [l15_17=3 h14=0]", "r6", 0x42480000),
+    ("fmad4 four lanes into i1", "fmul r120, r4, r0 [h9_11=7 h14=0]; "
+     "fmad4 r122, r0.p4, i0.p4, i0.p4 [h9_10=3 h11=1]; "
+     "fadd r6, r122, r122 [h12=1 h13=1 h14=0]", "r6", 0x435c0000),
+]] + [(name, ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
+             "limm r3, #0x40800000", "limm r6, #0x42c60000", "limm r7, #0x42c60000",
+             "movi i0, r0.xyzw, r2", "movi i1, r2.xyzw, r0", op, "or o0, " + rd + ", #0"], want)
+     for name, op, rd, want in [
+    # class 0x03's multiply-add over A = r0-r3 = 1, 2, 3, 4, i0 = 1, 2, 3, 4 and
+    # i1 = 3, 4, 1, 2 (the hardware probes' values)
+    ("fmad4 lane 0", "fmad4 r6, r0.p4, i0.p4, i1.p4 [h11=1]", "r6", 0x40800000),
+    ("fmad4 lane 1", "fmad4 r6, r0.p4, i0.p4, i1.p4", "r7", 0x41000000),
+    ("fmad4 A broadcast w", "fmad4 r6, r0.p3, i0.p4, i1.p4", "r6", 0x40e00000),
+    ("fmad4 negated addend", "fmad4 r6, r0.p4, i0.p4, -i1.p4", "r6", 0xc0000000),
+    ("fmad4 negated product", "fmad4 r6, -r0.p4, i0.p4, i1.p4", "r6", 0x40000000),
+    ("fmad4 B and C swapped", "fmad4 r6, r0.p4, i1.p4, i0.p4", "r7", 0x41200000),
+    ("fmad4 mask keeps lane 1", "fmad4 r6.x, r0.p4, i0.p4, i1.p4", "r7", 0x42c60000),
+    ("fmad4 mask writes lane 1", "fmad4 r6.y, r0.p4, i0.p4, i1.p4", "r7", 0x41000000),
+]] + [(name, ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
+              "limm r3, #0x40800000", "movi i0, r0.xyzw, r2", "movi i1, r0.xxxx, r0"] + ops +
+       ["or o0, r4, #0"], want)
+      for name, ops, want in [
+    # the tablet's o0 probes (2026-12-18, research/runs-2026-12-17/iprobe): i8a, an fmad4 whose
+    # destination is its own A reads all four lanes before it writes (lane z + 1 = 5)
+    ("probe i8a: fmad4 dst = A", ["fmad4 r120, r120.p4, i1.p4, i1.p4 [h9_10=3 h11=1]",
+                                  "fmad4 r4, r120.p2, i1.p0, i1.p0"], 0x40a00000),
+    # i7a: the internal registers keep their values over a branch (3 * 1 + 1 = 4)
+    ("probe i7a: i0 kept over a branch", ["br #2", "movi i0, r0.xxxx, r0",
+                                          "fmad4 r4, r120.p2, i0.p0, i0.p0"], 0x40800000),
+    # i14a: B = i2 (2.0) from l29 (3 * 2 + 1 = 7)
+    ("probe i14a: fmad4 B = i2", ["movi i2, r0.yyyy, r0", "fmad4 r4, r0.p2, i2.p0, i1.p0"],
+     0x40e00000),
+]]
 
 def self_test():
     bad = 0
@@ -583,22 +931,55 @@ def self_test():
     return bad
 
 
-def compare(code_a, code_b, disasm_tool, runs, seed, outs):
+CONST_FMT_F32 = 1  # sgx_const_map.fmt: a uniform component
+CONST_FMT_LITERAL = 0x11  # a literal: the record's value
+
+
+def read_consts(path):
+    """a program's constant map (the PC harness's .consts: "base N", then "k slot fmt value"
+    lines): its sa base and records"""
+    base, recs = 0, []
+    for line in open(path):
+        w = line.split()
+        if w[0] == "base":
+            base = int(w[1])
+        else:
+            recs.append(tuple(int(x) for x in w))
+    return base, recs
+
+
+def place_consts(regs, consts, uniform):
+    """regs with a program's sa as its constant map places them: each uniform component's
+    value (uniform[k], the same for both programs) and each literal"""
+    regs = dict(regs)
+    base, recs = consts
+    for k, slot, fmt, value in recs:
+        if fmt == CONST_FMT_F32:
+            regs[("sa", base + slot)] = uniform.setdefault(k, regs[("sa", base + slot)])
+        elif fmt == CONST_FMT_LITERAL:
+            regs[("sa", base + slot)] = value & M32
+    return regs
+
+
+def compare(code_a, code_b, disasm_tool, runs, seed, outs, consts=(None, None)):
     """run two programs (one spilled, one not) on the same random inputs; the
-    outputs must agree and neither may fail the memory model"""
+    outputs must agree and neither may fail the memory model. With the programs'
+    constant maps, each uniform component and literal is where its program reads it."""
     import random
     rnd = random.Random(seed)
     la, lb = disasm(code_a, disasm_tool), disasm(code_b, disasm_tool)
+    maps = [read_consts(c) if c else None for c in consts]
     for n in range(runs):
         regs = {}
         for bank in ("pa", "sa"):
             for k in range(RANDOM_INPUT_REGS):
                 regs[(bank, k)] = b(rnd.uniform(-RANDOM_INPUT_RANGE, RANDOM_INPUT_RANGE))
         res = []
-        for lines in (la, lb):
-            s = Sim(regs)
+        uniform = {}
+        for lines, cm in ((la, maps[0]), (lb, maps[1])):
+            s = Sim(place_consts(regs, cm, uniform) if cm else regs)
             s.run(lines)
-            res.append([s.r[("o", k)] for k in outs])
+            res.append([s.r[("o", k)] for k in outs] + s.colour)
         if res[0] != res[1]:
             print(f"run {n}: outputs differ: {[hex(v) for v in res[0]]} {[hex(v) for v in res[1]]}")
             return 1
@@ -606,16 +987,51 @@ def compare(code_a, code_b, disasm_tool, runs, seed, outs):
     return 0
 
 
+# The cost notes: what the tablet measured of a pixel program's time (no timing is modelled,
+# only this estimate; the compiler's s2_cost is the same model). From the register sweep
+# (research/runs-2026-12-17/vec r3/r4/s3): time follows the words, about 0.4 ms a word up to a
+# window of 36 registers and 0.72 from 40 to 56; past about 128 words a word costs 1.6 to 3
+# times as much again, whatever the window (an instruction fetch or cache limit, probable). A
+# program with dependent texture reads (smp then wdf) slows past a window of 24 instead: the
+# desktop blur ran 0.63 ms a word at 24 and 1.12 at 28 (r5, r6, s6). Relative units.
+COST_FAST_WINDOW_REGS = 36
+COST_TEX_FAST_WINDOW_REGS = 24
+COST_SLOW_WINDOW_MUL = 2
+COST_TEX_SLOW_WINDOW_MUL = 9 / 5
+COST_LONG_WORDS = 128
+COST_LONG_MUL = 3
+
+
+def cost(words, window, dep_reads):
+    """the estimate for a pixel program of words at a window, with dependent reads or not"""
+    c = float(words)
+    if dep_reads and window > COST_TEX_FAST_WINDOW_REGS:
+        c *= COST_TEX_SLOW_WINDOW_MUL
+    if window > COST_FAST_WINDOW_REGS:
+        c *= COST_SLOW_WINDOW_MUL
+    if words > COST_LONG_WORDS:
+        c *= COST_LONG_MUL
+    return c
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()
     if sys.argv[1:] == ["--self-test"]:
         sys.exit(1 if self_test() else 0)
+    if sys.argv[1:2] == ["--cost"]:
+        # --cost A.code DISASM WINDOW: the estimate of the cost notes (smp marks dependent reads)
+        a = sys.argv[2:]
+        text = disasm(a[0], a[1])
+        words = sum(1 for l in text if l.strip() and not l.startswith("#"))
+        dep = any(l.split()[0].startswith("smp") for l in text if l.split())
+        print(f"words {words} window {a[2]} dependent reads {dep}: cost {cost(words, int(a[2]), dep):.0f}")
+        sys.exit(0)
     if sys.argv[1:2] == ["--compare"]:
-        # --compare A.code B.code DISASM [RUNS]
+        # --compare A.code B.code DISASM [RUNS [A.consts B.consts]]
         a = sys.argv[2:]
         sys.exit(compare(a[0], a[1], a[2], int(a[3]) if len(a) > 3 else 20, 1,
-                         range(COMPARE_OUTPUTS)))
+                         range(COMPARE_OUTPUTS), (a[4], a[5]) if len(a) > 5 else (None, None)))
     ap.add_argument("code")
     ap.add_argument("regs", nargs="*", help="reg=value (pa0=1, sa9=0x10, pa1=f:2.5)")
     ap.add_argument("--disasm", default="sgx-disasm")

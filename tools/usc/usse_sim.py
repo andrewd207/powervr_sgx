@@ -16,6 +16,12 @@ test/testmask with fsub/fadd and the bitwise ALU ops, and/or/xor/shl/shr/asr
 offset, and USSE2's float classes (fmul, fadd, fsub, fmax, fmin, ffrc, fma,
 frcp, flog2, fexp2, frsq; testmask's dword true value 1.0 at h12_15=8,
 hardware), and class 0x08's conversion move from a U8 byte or an F16 half.
+USSE2's dot products (fdp3, fdp4) with the class 0x08 move into an internal
+register that feeds their second source (usse2-isa.md "The dot products on
+hardware"), and a bitwise repeat (rpt=n) stepping the destination and every
+register source (usse2-isa.md "Bitwise", corpus: not measured on hardware).
+A texture read (smp) is a fixed hash of its coordinate and state registers,
+so that two programs reading the same texel agree; no texture is modelled.
 ima32's src1 is its low 16 bits zero-extended and a testmask with an integer
 or bitwise ALU writes nothing (hardware).
 Memory (docs/porting/sgx2-spilling.md, "The simulator"): `ld` and `st` in the
@@ -27,11 +33,11 @@ the program with a load pending fails the run (SimError). ASSUMED: an
 immediate offset counts dwords from the base (the SGX544 stores `st.a.d
 base, #0` at base + 0, sgx544-a31.md); `l` memory is per instance, which one
 instance cannot tell from `a` memory, so both are one dword map here.
-`--self-test` runs the memory model's own checks; `--compare A.code B.code
+`--self-test` runs the memory model's and the vector forms' own checks; `--compare A.code B.code
 DISASM [RUNS]` runs two programs (a spilled one and the same shader unspilled)
 on the same random inputs and fails if their outputs differ.
 Not covered: F16/C10 operands, repeats of anything but the float classes'
-inc/moe and ld/st, efo, fdual, smp, phases. Nor the pixel task's register
+inc/moe, the bitwise ops and ld/st, efo, fdual, texture contents, phases. Nor the pixel task's register
 window and its pixel control word: a program that runs here can still hang
 the 3D with the wrong word (fragment.74 ran clean here and hung on the tablet
 at a window of 28 without b24; frag74-hang.md on a31-frag74, sgx544-a31.md
@@ -51,6 +57,13 @@ DWORD_BYTES = 4
 RANDOM_INPUT_REGS = 128  # pa and sa registers given random floats by --compare
 RANDOM_INPUT_RANGE = 4.0
 COMPARE_OUTPUTS = 16  # o registers --compare checks
+BITWISE_OPS = ("and", "or", "xor", "shl", "shr", "asr")
+# USSE2 bitwise ops: a repeat steps the destination and every register source by one
+# register a repeat (usse2-isa.md "Bitwise": h12-15 = components - 1, one instruction over
+# that many consecutive registers)
+DOT_LANES = 4  # the dot's products, and an internal register's lanes
+DOT3_LANES = 3
+LANE_NAMES = "xyzw"
 
 
 class SimError(Exception):
@@ -96,6 +109,8 @@ class Sim:
                 self.r[(bank, k)] = 0
         self.r.update(regs)
         self.p = [False] * 4
+        self.iv = {}  # internal register -> its four lanes' bits
+        self.colour = []  # the colour pack's float lanes, in output order
         self.mem = {}  # byte address -> dword
         self.pending = [[] for _ in range(DRCS)]  # per DRC: (register key, value)
         self.poison = {}  # register key -> the DRC its load is on
@@ -172,7 +187,7 @@ class Sim:
         rpt = int(fl.get("rpt", 1))
         for k in range(rpt):
             st = [0, 0, 0, 0]
-            if "moe" in fl or "rcnt" in fl:
+            if "moe" in fl or "rcnt" in fl or base in BITWISE_OPS:
                 st = [k] * 4
             else:
                 st[0] = k
@@ -224,15 +239,21 @@ class Sim:
                     self.colour_pck(a)
             else:
                 self.pck(parts[1], parts[2], a, fl)
+        elif base == "smp":
+            self.smp(a)
+        elif base == "movi":
+            self.movi(a)
+        elif base in ("fdp3", "fdp4"):
+            self.fdp(base, a)
         elif base in ("flog2", "fexp2", "frsq"):
             self.scalar_math(base, a)
         elif base in ("fmul", "fadd", "fsub", "fmax", "fmin", "ffrc", "frcp"):
             self.falu2(base, a, fl, st)
         elif base == "fma":
             self.fma_op(a, fl, st)
-        elif base in ("and", "or", "xor", "shl", "shr", "asr"):
-            x = self.rd(a[1])[0]
-            y, _, _, _, imm = self.rd(a[2])
+        elif base in BITWISE_OPS:
+            x = self.rd(a[1], st[1])[0]
+            y, _, _, _, imm = self.rd(a[2], st[2])
             if imm:
                 r = int(fl.get("rot", 0))
                 y = ((y << r) | (y >> (32 - r))) & M32 if r else y
@@ -250,7 +271,7 @@ class Sim:
                 v = x >> y if y < 32 else 0
             else:
                 v = (s32(x) >> min(y, 31)) & M32
-            self.wr(a[0], v)
+            self.wr(a[0], v, st[0])
         elif base == "ima32":
             x = self.rd(a[1])[0]
             y = self.rd(a[2])
@@ -466,6 +487,78 @@ class Sim:
             r = f(b(x * y)) + z
             self.pair_dst(dst, l, b(r), mask=True)
 
+    def smp(self, a):
+        """a texture read, for comparing two programs only: the texel is a fixed hash of
+        the coordinate pair's and the state words' bits (no texture is modelled)"""
+        m = re.match(r"([a-z]+)(\d+)$", a[1].strip())
+        s = re.match(r"([a-z]+)(\d+)$", a[2].strip())
+        if not m or not s:
+            raise NotImplementedError("smp " + ", ".join(a))
+        h = 0x811c9dc5
+        for bank, n, k in ((m.group(1), int(m.group(2)), 2), (s.group(1), int(s.group(2)), 4)):
+            for j in range(k):
+                h = ((h ^ self.r.get((bank, n + j), 0)) * 0x01000193) & M32
+        self.wr(a[0], h)
+
+    def movi(self, a):
+        """class 0x08's move into an internal register (usse2-isa.md "The dot products on
+        hardware"): lanes x, y from the first pair, z, w from the second, each output lane
+        picking one of the four by its select; the mask suffix names the lanes written."""
+        m = re.match(r"i(\d+)(?:\.([xyzw]+))?$", a[0].strip())
+        if not m:
+            raise NotImplementedError("movi dst " + a[0])
+        n, mask = int(m.group(1)), m.group(2) or LANE_NAMES
+        m = re.match(r"([a-z]+)(\d+)\.([xyzw]{4})$", a[1].strip())
+        m2 = re.match(r"([a-z]+)(\d+)$", a[2].strip())
+        if not m or not m2:
+            raise NotImplementedError("movi src " + a[1] + ", " + a[2])
+        xb, xn, swz = m.group(1), int(m.group(2)), m.group(3)
+        zb, zn = m2.group(1), int(m2.group(2))
+        lanes = [self.r.get((xb, xn)), self.r.get((xb, xn + 1)), self.r.get((zb, zn)),
+                 self.r.get((zb, zn + 1))]
+        iv = self.iv.setdefault(n, [0] * DOT_LANES)
+        for k, ch in enumerate(swz):
+            if LANE_NAMES[k] not in mask:
+                continue
+            v = lanes[LANE_NAMES.index(ch)]
+            if v is None:
+                raise KeyError("movi reads a register before a write")
+            iv[k] = v
+
+    def fdp(self, base, a):
+        """the dot products: A's four lanes are a pair and the next one, each product
+        taking A's lane by its select (0 reads zero) and the internal register's lane by
+        the order; the sum goes to the masked lanes of the destination pair."""
+        dst, sa, sb = a[0], a[1].strip(), a[2].strip()
+        neg = sa.startswith("-")
+        sa = sa.lstrip("-")
+        aabs = sa.startswith("|")
+        m = re.match(r"\|?([a-z]+)(\d+)\.([xyzw0]{4})\|?$", sa)
+        if not m:
+            raise NotImplementedError("fdp A " + sa)
+        ab, an, sel = m.group(1), int(m.group(2)), m.group(3)
+        babs = sb.startswith("|")
+        m = re.match(r"\|?i(\d+)\.([xyzw]{4})\|?$", sb)
+        if not m:
+            raise NotImplementedError("fdp B " + sb)
+        iv, order = self.iv.get(int(m.group(1))), m.group(2)
+        if iv is None:
+            raise KeyError("fdp reads an internal register before a move")
+        total = 0.0
+        for k in range(DOT_LANES if base == "fdp4" else DOT3_LANES):
+            if sel[k] == "0":
+                continue
+            v = self.r.get((ab, an + LANE_NAMES.index(sel[k])))
+            if v is None:
+                raise KeyError(f"fdp reads {ab}{an + LANE_NAMES.index(sel[k])} before a write")
+            x = abs(f(v)) if aabs else f(v)
+            y = f(iv[LANE_NAMES.index(order[k])])
+            total += x * (abs(y) if babs else y)
+        if neg:
+            total = -total
+        for l in range(2):
+            self.pair_dst(dst, l, b(total), mask=True)
+
     def colour_pck(self, a):
         dst, s1, s2 = a[0], a[1], a[2]
         m = re.match(r"([a-z]+)(\d+)(?:\.([xyzw]{4}))?$", s1.strip())
@@ -483,6 +576,7 @@ class Sim:
             v = lanes["xyzw".index(ch)]
             if v is None:
                 raise KeyError("colour pck uninit lane")
+            self.colour.append(v)
             x = f(v)
             if not math.isfinite(x):
                 u = 0
@@ -563,6 +657,23 @@ SELF_TESTS = [
     ("end with a load pending", ["ld.l.d r2, sa0, #0", "limm o0, #1"], None),
     ("store from a pending register", ["ld.l.d r2, sa0, #0", "st.l.d sa0, #1, r2",
                                        "wdf"], None),
+    # a bitwise repeat steps the destination and the register source together
+    ("or repeat", ["limm r1, #3", "limm r2, #4", "or r5, r1, #0 [rpt=2]", "or o0, r6, #0"], 4),
+    ("or repeat, an immediate source stays", ["limm r1, #1", "limm r2, #2",
+                                               "or r5, r1, #8 [rpt=2]", "or o0, r6, #0"], 10),
+    # (1, 2, 3, 4) . (4, 3, 2, 1) = 20; the move's selects reverse the second vector
+    ("dot of four", ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
+                     "limm r3, #0x40800000", "movi i0, r0.wzyx, r2",
+                     "fdp4 r4.x, r0.xyzw, i0.xyzw", "or o0, r4, #0"], 0x41a00000),
+    # (1, 2, 3) . (1, 2, 3) = 14, the fourth product left out
+    ("dot of three", ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
+                      "limm r3, #0x40800000", "movi i0, r0.xyzw, r2",
+                      "fdp3 r4.x, r0.xyzw, i0.xyzw", "or o0, r4, #0"], 0x41600000),
+    # a select of 0 reads zero: 2 * 2 + 4 * 4 = 20
+    ("dot with a zero select", ["limm r0, #0x3f800000", "limm r1, #0x40000000",
+                                "limm r2, #0x40400000", "limm r3, #0x40800000",
+                                "movi i0, r0.xyzw, r2", "fdp4 r4.x, -r0.0y0w, i0.xyzw",
+                                "or o0, r4, #0"], 0xc1a00000),
 ]
 
 
@@ -598,7 +709,7 @@ def compare(code_a, code_b, disasm_tool, runs, seed, outs):
         for lines in (la, lb):
             s = Sim(regs)
             s.run(lines)
-            res.append([s.r[("o", k)] for k in outs])
+            res.append([s.r[("o", k)] for k in outs] + s.colour)
         if res[0] != res[1]:
             print(f"run {n}: outputs differ: {[hex(v) for v in res[0]]} {[hex(v) for v in res[1]]}")
             return 1

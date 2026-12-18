@@ -86,7 +86,7 @@ I_FOUR_H9_11 = ("3", "7")
 FMAD_FOUR_CODES = {0: (0, 0, 0, 0), 1: (1, 1, 1, 1), 2: (2, 2, 2, 2), 3: (3, 3, 3, 3),
                    4: (0, 1, 2, 3), 9: (0, 1, 3, 2), 10: (2, 0, 1, 3), 16: (1, 2, 0, 3),
                    17: (2, 3, 0, 1), 18: (0, 2, 3, 1), 27: (0, 2, 1, 3), 29: (2, 1, 0, 3)}
-FALU_ADDEND_CODE_SCALAR_FLAG = 4  # h14: clear, the addend is one register (h12-13 its lane)
+FALU_ADDEND_CODE_BROADCASTS = 4  # h12-15 codes 0-3 broadcast one lane of an internal addend
 
 
 class SimError(Exception):
@@ -544,8 +544,8 @@ class Sim:
             if not four and not (mask >> l) & 1:
                 continue
             if ak is not None:
-                if not acode & FALU_ADDEND_CODE_SCALAR_FLAG:
-                    al = acode & 3
+                if acode < FALU_ADDEND_CODE_BROADCASTS:
+                    al = acode
                 elif acode in FMAD_FOUR_CODES:
                     al = FMAD_FOUR_CODES[acode][l]
                 else:

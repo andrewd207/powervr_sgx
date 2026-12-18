@@ -6200,6 +6200,10 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.uniform_immediates = true;
       opts.uniform_values = ctx->usse2_spec.values;
       opts.uniform_dwords = ctx->usse2_spec.n_values;
+      /* a compositor's colours the cheap way (sgx_compile_options.cheap_colour): an RGBX
+       * texel ORed with the alpha byte, a solid colour packed here; SGX_CHEAP_COLOUR=0 packs
+       * them in the shader as before */
+      opts.cheap_colour = !getenv("SGX_CHEAP_COLOUR") || atoi(getenv("SGX_CHEAP_COLOUR")) != 0;
       /* a fragment program past its window spills pairs to the context's scratch, its base
        * written by the draw's secondary (docs/porting/sgx2-spilling.md); SGX_SPILL=0: not,
        * the program refused as before. Vertex programs don't spill: their window takes far

@@ -1283,8 +1283,11 @@ sgx544_frame_ta(struct sgx544_frame *f)
                            d->vertex_pds, &rows);
       if (!d->n_vertex_pds)
          return -E2BIG;
+      /* the attributes' registers, to the last one a DMA writes, in vec4s: an attribute of
+       * fewer dwords still takes 4 (sgx544-a31.md, stock vertex fetch) */
       for (unsigned k = 0; k < d->n_streams; k++)
-         in += d->streams[k].dwords;
+         in = MAX2(in, d->streams[k].reg + d->streams[k].dwords);
+      in = DIV_ROUND_UP(in, SGX544_VTX_ATTR_REGS) * SGX544_VTX_ATTR_REGS;
       /* the window holds the attributes and the program's temporaries as
        * the DOUTU allocates them, in fours: with 8 attribute dwords and 10
        * temporaries a window of 18 left attribute dwords 6-7 stale, 20 read

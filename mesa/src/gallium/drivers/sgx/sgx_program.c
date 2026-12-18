@@ -720,7 +720,7 @@ lower_plane_handle(nir_builder *b, nir_tex_instr *tex, void *data)
  * don't fit in SA go to memory. */
 /* the varying-layout dump's switch (a probe tool, compile_shader) */
 #define SGX_VARY_DUMP_ENV "SGX_VARY_DUMP"
-/* SGX_DISCARD=0: the SGX544 refuses a fragment discard (on by default) */
+/* SGX_DISCARD=1: the SGX544 compiles a fragment discard (off by default) */
 #define SGX_DISCARD_ENV "SGX_DISCARD"
 #define SGX_STATE_ROOM 16
 
@@ -6287,11 +6287,13 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * forms and one phase */
    if (screen->core->usse == SGX_USSE2) {
       opts.usse2 = true;
-      /* a discard (the two-phase kill, usse2-isa.md "discard"): on by default since the
-       * render's pixel-event form lets a punch-through render finish (sgx544_words.h, "the
-       * render's form"; 2026-12-18, research/runs-2026-12-18/disc T2); SGX_DISCARD=0 (or
-       * SGX_COMPILER_DEBUG=nodiscard) refuses the program as before */
-      opts.no_discard = getenv(SGX_DISCARD_ENV) && atoi(getenv(SGX_DISCARD_ENV)) == 0;
+      /* a discard (the two-phase kill, usse2-isa.md "discard") only with SGX_DISCARD=1: with
+       * the render's pixel-event form a punch-through render finishes and kills right
+       * (sgx544_words.h, "the render's form"; dEQP-GLES2 discard 23 of 25), but glmark2's
+       * ideas scene, whose logo shadow then draws punch-through among other objects, takes a
+       * GPU page fault at 0x50 and a reset every run (2026-12-18, research/runs-2026-12-18/disc
+       * I1, I1b, ID; none with it off, I0). Off, the program is refused as before */
+      opts.no_discard = !getenv(SGX_DISCARD_ENV) || atoi(getenv(SGX_DISCARD_ENV)) == 0;
       /* the draw's uniform values as immediates (usse2_spec) */
       opts.uniform_immediates = true;
       opts.uniform_values = ctx->usse2_spec.values;

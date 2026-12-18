@@ -571,6 +571,19 @@ parse_item(struct asm_ctx *c, struct sgx2_isa_instr *I, char *item)
 #undef VAL
    }
 
+   /* phas.i's wait, and its end (the phas.i.end form) */
+   if ((I->opc == SGX2_ISA_OPC_PHAS_I || I->opc == SGX2_ISA_OPC_PHAS_I_END) && !strcmp(item, "wait") &&
+       eq && v >= 0)
+      return STORE(I->wait, v) || fail(c, "%s doesn't fit its field", val);
+   if ((I->opc == SGX2_ISA_OPC_PHAS_I || I->opc == SGX2_ISA_OPC_PHAS_I_END) && !strcmp(item, "end") &&
+       !eq) {
+      I->opc = SGX2_ISA_OPC_PHAS_I_END;
+      return true;
+   }
+   /* atst8's h18 ends its phase (the stock discard program) */
+   if (I->opc == SGX2_ISA_OPC_ATST8 && !strcmp(item, "end") && !eq)
+      return I->end_guess = true;
+
    /* h18 is confirmed as the end flag in nop and emit (usse2-isa.md;
     * sgx544-a31.md "TA bring-up" for the emit that ends a task) */
    if (!strcmp(item, "end") && !eq &&
@@ -848,6 +861,12 @@ parse_operands(struct asm_ctx *c, struct sgx2_isa_instr *I, const char *pat,
             I->v[vi++] = v & 0xff;
          }
          break;
+      case 'N':
+         if (!parse_hash(c, s, &v))
+            return false;
+         if (!STORE(I->temps4, v))
+            return fail(c, "%s doesn't fit its field", s);
+         break;
       case 'M':
          if (!parse_hash(c, s, &v))
             return false;
@@ -880,7 +899,7 @@ static const struct {
    {"lapc", SGX2_ISA_OPC_LAPC, ""},      {"nop", SGX2_ISA_OPC_NOP, ""},
    {"wdf", SGX2_ISA_OPC_WDF, ""},        {"limm", SGX2_ISA_OPC_LIMM, "DM"},
    {"smlsi", SGX2_ISA_OPC_SMLSI, "LLLL"},
-   {"fa440700", SGX2_ISA_OPC_FA440700, ""},
+   {"fa440700", SGX2_ISA_OPC_FA440700, ""}, {"atst8", SGX2_ISA_OPC_ATST8, "D012"},
    {"ldr", SGX2_ISA_OPC_LDR, "DM"},      {"str", SGX2_ISA_OPC_STR, "M1"},
    {"fma", SGX2_ISA_OPC_FMA, "D012"},
    {"fmul", SGX2_ISA_OPC_FMUL, "D21"},   {"fadd", SGX2_ISA_OPC_FADD, "D21"},
@@ -911,6 +930,8 @@ has_pred(enum sgx2_isa_opc opc)
    case SGX2_ISA_OPC_WDF:
    case SGX2_ISA_OPC_EMIT:
    case SGX2_ISA_OPC_FA440700:
+   case SGX2_ISA_OPC_PHAS_I:
+   case SGX2_ISA_OPC_PHAS_I_END:
    case SGX2_ISA_OPC_LDR:
    case SGX2_ISA_OPC_STR:
    case SGX2_ISA_OPC_SMLSI:
@@ -1296,6 +1317,12 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
          I->inv = is_bitwise(I->opc);
          I->sgn = is_int(I->opc);
       }
+   } else if (!strcmp(base, "phas")) {
+      /* phas.i #pc, #temps4 [wait=n], or [end wait=n] (phas.i.end) */
+      if (nparts != 2 || strcmp(parts[1], "i"))
+         return fail(&c, "bad phas '%s'", mnem);
+      I->opc = SGX2_ISA_OPC_PHAS_I;
+      pat = "TN";
    } else if (!strcmp(base, "unknown")) {
       if (nparts != 1)
          return fail(&c, "bad mnemonic '%s'", mnem);
@@ -1385,7 +1412,7 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
 
    if (*predtext && (pat[0] == 'R' || !has_pred(I->opc)))
       return fail(&c, "'%s' has no predicate field", mnem);
-   if (*predtext && !parse_pred(predtext, is_int(I->opc) || is_lowp(I->opc),
+   if (*predtext && !parse_pred(predtext, is_int(I->opc) || is_lowp(I->opc) || I->opc == SGX2_ISA_OPC_ATST8,
                                 &I->pred))
       return fail(&c, "bad predicate '%s'", predtext);
 
@@ -1536,6 +1563,18 @@ too_wide(const struct sgx2_isa_instr *I)
    }
    if (I->rpt > ((is_int(I->opc) || is_lowp(I->opc)) ? 8 : 16))
       return "rpt";
+   if ((I->opc == SGX2_ISA_OPC_PHAS_I || I->opc == SGX2_ISA_OPC_PHAS_I_END) &&
+       (I->target < 0 || I->target > (int32_t)SGX2_ISA_PHAS_PC_MAX))
+      return "the target";
+   if (I->wait > (I->opc == SGX2_ISA_OPC_PHAS_I_END ? SGX2_ISA_PHAS_END_WAIT_MAX : SGX2_ISA_PHAS_WAIT_MAX))
+      return "the wait";
+   if (I->opc == SGX2_ISA_OPC_ATST8 &&
+       (I->dst.file != SGX2_ISA_FILE_PA && I->dst.file != SGX2_ISA_FILE_O && I->dst.file != SGX2_ISA_FILE_R))
+      return "the destination";
+   if (I->opc == SGX2_ISA_OPC_ATST8 && (I->src[0].file != SGX2_ISA_FILE_PA ||
+                                       I->src[1].file != SGX2_ISA_FILE_SA ||
+                                       I->src[2].file != SGX2_ISA_FILE_SA))
+      return "an operand (the colour is pa, the test words sa)";
    if (I->opc == SGX2_ISA_OPC_BR ? I->target < -(1 << 19) || I->target >= 1 << 19
                                  : I->target < 0 || I->target >= 1 << 20)
       return "the target";
@@ -1695,6 +1734,8 @@ misfit(const struct sgx2_isa_instr *I)
    FIT(mask);
    FIT(imm);
    FIT(target);
+   FIT(temps4);
+   FIT(wait);
    FIT(f2_15);
    FIT(hi);
    FIT(cin3);

@@ -100,6 +100,14 @@ str #16383, r127
 # what it does is unknown; an event task runs it between emit and nop [end]
 fa440700                                       ; 00000000 fa440700
 
+# --- the discard's two-phase program (the stock-mini session 3 observation) ------
+# phase 0's header (pc 5, four temporaries), the kill, the closing word
+phas.i #5, #1 [wait=1]                         ; 00000005 fa440101
+(p1) atst8 pa0, pa0, sa3, sa4 [end]            ; f0000184 f9340406
+phas.i #0, #0 [end wait=7]                     ; 00000000 fa4c0700
+phas.i #262143, #255 [wait=3]                  ; 0003ffff fa4403ff
+atst8 o2, pa1, sa5, sa6                        ; f0404286 f9300005
+
 # --- usse2-isa.md: smlsi --------------------------------------------------------
 smlsi #1, #1, #1, #1                           ; 01010101 fa100000 ; page: smlsi #1, #1, #1, #1
 smlsi #1, #1, #0.xyxy, #1                      ; 01014401 fa100002
@@ -563,6 +571,16 @@ reject nop [h7]
 reject (p0) fa440700
 reject fa440700 [nosched]
 reject fa440700 r0
+# fa440700 is phas.i #0, #0 [wait=7]: phas.i without end takes waits 0-3; pc is 18 bits
+reject phas.i #0, #0 [wait=7]
+reject phas.i #262144, #0 [wait=1]
+reject phas.i #0, #256 [wait=1]
+reject (p0) phas.i #1, #0 [wait=1]
+reject phas.i #0, #0 [end wait=8]
+reject (p2) atst8 pa0, pa0, sa3, sa4 [end]
+reject atst8 pa0, r0, sa3, sa4
+reject atst8 pa0, pa0, r3, sa4
+reject atst8 pa0, pa0, sa3, sa4 [nosched]
 reject ldr r3, #8
 reject ldr pa2, #8
 reject ldr r2, #16384

@@ -88,30 +88,32 @@ static_assert(SGX544_TA_SCENE_CTL_OFF + PVRSGX_SGX544_MAX_CORES * SGX544_TA_SCEN
 /* The waits' timeouts and poll intervals. */
 #define SGX544_TA_HANDSHAKE_WAIT_US	10000	/* 10 ms: a short register handshake */
 #define SGX544_TA_HANDSHAKE_POLL_US	50	/* sleep between handshake reads */
-#define SGX544_TA_FINISH_POLL_US	200	/* sleep between a TA finish's reads */
+#define SGX544_TA_FINISH_POLL_US	20	/* sleep between a TA finish's reads */
+#define SGX544_TA_SPIN_DEFAULT_US	200	/* a wait's spin before it sleeps */
 #define SGX544_TA_MASTER_LATE_US	1000	/* the master's TA finish, after the cores' */
 #define SGX544_TA_WAIT_MS_DEFAULT	2000	/* TA finish wait: the SGX544's job timeout */
 #define SGX544_TA_ERR_TIMEOUT		-ETIMEDOUT	/* a wait that never arrived */
 #define SGX544_TA_SPIN_STEP_US		1	/* between reads while a wait spins */
 
 /*
- * SGX544 (default 0): how long each of the TA pass's waits spins, reading the
+ * SGX544 (default 200): how long each of the TA pass's waits spins, reading the
  * register about every microsecond, before it sleeps between reads. A sleep
  * costs a timer wake-up, tens to hundreds of microseconds on this CPU, and a
  * scene's pass waits a dozen times, mostly for handshakes that answer within
- * microseconds (docs/porting/ta-3d-overlap.md, stage 0).
+ * microseconds (docs/porting/ta-3d-overlap.md, stage 0: 200 took glmark2's
+ * effect2d under Weston from 115 to 159 FPS). 0 sleeps from the first read.
  */
-static unsigned int pvrsgx_sgx544_ta_spin_us;
+static unsigned int pvrsgx_sgx544_ta_spin_us = SGX544_TA_SPIN_DEFAULT_US;
 module_param_named(sgx544_ta_spin_us, pvrsgx_sgx544_ta_spin_us, uint, 0644);
-MODULE_PARM_DESC(sgx544_ta_spin_us, "SGX544: each TA pass wait spins this long, in us, before it sleeps between reads (default 0: sleeps from the first read)");
+MODULE_PARM_DESC(sgx544_ta_spin_us, "SGX544: each TA pass wait spins this long, in us, before it sleeps between reads (default 200; 0 sleeps from the first read)");
 
 /*
- * SGX544 (default 200, SGX544_TA_FINISH_POLL_US): the sleep between a TA
+ * SGX544 (default 20, SGX544_TA_FINISH_POLL_US): the sleep between a TA
  * finish wait's reads, in us, once its spin is over.
  */
 static unsigned int pvrsgx_sgx544_ta_finish_poll_us = SGX544_TA_FINISH_POLL_US;
 module_param_named(sgx544_ta_finish_poll_us, pvrsgx_sgx544_ta_finish_poll_us, uint, 0644);
-MODULE_PARM_DESC(sgx544_ta_finish_poll_us, "SGX544: sleep between a TA finish wait's reads, in us, after its spin (default 200)");
+MODULE_PARM_DESC(sgx544_ta_finish_poll_us, "SGX544: sleep between a TA finish wait's reads, in us, after its spin (default 20)");
 
 static unsigned long ta_finish_poll_us(void)
 {

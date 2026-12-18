@@ -49,8 +49,8 @@ fallbacks.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `sgx544_ta_spin_us` (0644) | 0 | spin this long before sleeping (0: as before) |
-| `sgx544_ta_finish_poll_us` (0644) | 200 | sleep between a TA finish's reads |
+| `sgx544_ta_spin_us` (0644) | 200 | spin this long before sleeping (0: sleep from the first read) |
+| `sgx544_ta_finish_poll_us` (0644) | 20 | sleep between a TA finish's reads (200 before) |
 
 Cost: at most `sgx544_ta_spin_us` of CPU per wait that is not answered in
 time; a dozen waits a scene. Spinning reads a register every microsecond,
@@ -81,7 +81,7 @@ glmark2 effect2d under Weston, mean TA per scene from the ring:
 
 sgx_quad544 (2048x1536, 64 draws): TA 3336 us at 0, 454 us at 100 for
 the small scene. No time-out, reset or fault at any setting. Picked: 200 /
-20. The TA is then 2 % (composite) and 7 % (client) of the window, against a
+20, now the defaults. The TA is then 2 % (composite) and 7 % (client) of the window, against a
 3D of 47 % and 35 %: what overlap can still win is that 2-7 %.
 
 ## 2. Mechanism of the overlap
@@ -364,8 +364,8 @@ The stage scripts sum it over the window with the busy columns.
 
 | Parameter | Mode | Default | Stage |
 |---|---|---|---|
-| `sgx544_ta_spin_us` | 0644 | 0 | 0 |
-| `sgx544_ta_finish_poll_us` | 0644 | 200 | 0 |
+| `sgx544_ta_spin_us` | 0644 | 200 | 0 |
+| `sgx544_ta_finish_poll_us` | 0644 | 20 | 0 |
 | `sgx544_pb_halves` | 0444 | 0 | a |
 | `sgx544_overlap` | 0444 | 0 | b, c |
 | `sgx544_ovl_ta_inval` | 0644 | 1 | c |

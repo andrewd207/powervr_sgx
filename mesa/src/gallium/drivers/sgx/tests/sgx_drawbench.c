@@ -869,7 +869,7 @@ check_spec_patch(struct bench *bb)
    return fails;
 }
 
-* the default vfetch against SGX_DEBUG=novfetch's CPU gather: each draw's vertex task reads
+/* the default vfetch against SGX_DEBUG=novfetch's CPU gather: each draw's vertex task reads
  * the same inputs through its DMAs and indices.  0 or the failures. */
 static int
 check_vfetch(struct bench *bb)

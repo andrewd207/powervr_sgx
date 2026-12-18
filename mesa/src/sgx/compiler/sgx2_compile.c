@@ -291,6 +291,8 @@ struct s2_vreg {
 /* a copy is read again only this many instructions after its last read: past that, copying
  * again costs less than the pair it holds all the while */
 #define S2_COPY_REUSE_WINDOW_INS 16u
+/* a constant's copy, one register read as a broadcast, holds less for longer */
+#define S2_COPY_REUSE_WINDOW_K_INS 32u
 
 struct s2_copy_cache {
    struct s2_ref r[2]; /* the source of each lane, file S2_NONE where none */
@@ -745,7 +747,8 @@ s2_copy_find(struct s2_ctx *s, const struct s2_ref x[S2_LANES], bool bcast)
       return NULL;
    for (int k = s->n_copies - 1; k >= 0; k--) {
       struct s2_copy_cache *e = &s->copies[k];
-      bool hit = s->n_ins - e->used <= S2_COPY_REUSE_WINDOW_INS;
+      bool k = e->bcast && e->r[0].file == S2_K;
+      bool hit = s->n_ins - e->used <= (k ? S2_COPY_REUSE_WINDOW_K_INS : S2_COPY_REUSE_WINDOW_INS);
 
       if (bcast)
          hit &= s2_ref_equal(&e->r[0], &x[0]);

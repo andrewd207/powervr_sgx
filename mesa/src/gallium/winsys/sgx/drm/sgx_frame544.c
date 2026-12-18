@@ -1150,6 +1150,54 @@ sgx544_region_array(const struct sgx544_tiling *t, uint32_t stream_base, uint32_
    out[SGX544_RGN_ENTRY_WORDS * last] |= SGX544_RGN_W0_B31_FLAG | SGX544_RGN_W0_B28_FLAG;
 }
 
+/* bit tx, ty of a keep mask (sgx544_region_keep) */
+static bool
+keep_tile(const uint32_t *keep, unsigned row_tiles, unsigned tx, unsigned ty)
+{
+   const unsigned word_bits = 32;
+   unsigned b = ty * row_tiles + tx;
+
+   return tx < row_tiles && (keep[b / word_bits] >> (b % word_bits)) & 1u;
+}
+
+unsigned
+sgx544_region_keep(const struct sgx544_tiling *t, const uint32_t *keep, unsigned keep_row_tiles,
+                   uint32_t *rgn)
+{
+   const unsigned coord = SGX544_TILE_PX / SGX544_RGN_COORD_PX;
+   const unsigned mt_entries = t->mt_x * t->mt_y;
+   unsigned walked = 0;
+
+   for (unsigned m = 0; m * mt_entries < t->entries; m++) {
+      uint32_t *mt = rgn + SGX544_RGN_ENTRY_WORDS * m * mt_entries;
+      int first = -1, last = -1;
+
+      /* the macrotile's first and last entries inside the target: the TA's marks */
+      for (unsigned j = 0; j < mt_entries; j++)
+         if (!(mt[SGX544_RGN_ENTRY_WORDS * j] & SGX544_RGN_W0_OUTSIDE_FLAG)) {
+            if (first < 0)
+               first = j;
+            last = j;
+         }
+      for (unsigned j = 0; j < mt_entries; j++) {
+         uint32_t *e = mt + SGX544_RGN_ENTRY_WORDS * j;
+         unsigned tx = FIELD_GET(SGX544_RGN_W0_X_MASK, e[0]) / coord,
+                  ty = FIELD_GET(SGX544_RGN_W0_Y_MASK, e[0]) / coord;
+
+         if (e[0] & SGX544_RGN_W0_OUTSIDE_FLAG)
+            continue;
+         if (!keep || (int)j == first || (int)j == last ||
+             keep_tile(keep, keep_row_tiles, tx, ty)) {
+            walked++;
+            continue;
+         }
+         e[0] |= SGX544_RGN_W0_OUTSIDE_FLAG;
+         e[SGX544_RGN_W1_WORD] = 0;
+      }
+   }
+   return walked;
+}
+
 unsigned
 sgx544_region_cores(const struct sgx544_tiling *t, bool ta)
 {
@@ -1375,6 +1423,7 @@ sgx544_frame_3d(struct sgx544_frame *f)
       for (unsigned i = 0; i < t->entries; i++)
          f->rgn[SGX544_RGN_ENTRY_WORDS * i] &=
             ~(SGX544_RGN_W0_FIRST_FLAG | SGX544_RGN_W0_B28_FLAG | SGX544_RGN_W0_B31_FLAG);
+   f->walked_tiles = sgx544_region_keep(t, f->keep, f->keep_row_tiles, f->rgn);
    /* every core's array starts as these words (the blit's rcs=) */
    f->region_cores = sgx544_region_cores(t, f->n_kicks);
    f->job = (struct sgxws_sgx544_job){

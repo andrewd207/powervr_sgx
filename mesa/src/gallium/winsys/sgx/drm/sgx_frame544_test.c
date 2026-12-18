@@ -1594,6 +1594,102 @@ test_limm_memo(void)
       printf("ok   state task limms: %u blocks match the text assembler\n", T_LIMM_BLOCKS);
 }
 
+/* ---- a partial render's region array (sgx544_region_keep) ---- */
+
+#define T_KEEP_ROW_TILES 64u /* the keep mask's row, as sgxws_tile_mask's */
+#define T_KEEP_WORD_BITS 32u
+#define T_PANEL_W_PX     2048u
+#define T_PANEL_H_PX     1536u
+#define T_WINDOW_W_PX    800u
+#define T_WINDOW_H_PX    600u
+#define T_SMALL_PX       256u
+
+static void
+keep_set(uint32_t *keep, unsigned tx, unsigned ty)
+{
+   unsigned b = ty * T_KEEP_ROW_TILES + tx;
+
+   keep[b / T_KEEP_WORD_BITS] |= 1u << (b % T_KEEP_WORD_BITS);
+}
+
+/* the entries of a macrotile walked (not outside) and, of them, the ones in keep or the pins */
+static void
+keep_check(const char *what, unsigned w, unsigned h, unsigned x0, unsigned y0, unsigned x1,
+           unsigned y1)
+{
+   static uint32_t full[SGX544_RGN_WORDS_MAX], rgn[SGX544_RGN_WORDS_MAX];
+   uint32_t keep[T_KEEP_ROW_TILES * T_KEEP_ROW_TILES / T_KEEP_WORD_BITS] = {0};
+   const unsigned coord = SGX544_TILE_PX / SGX544_RGN_COORD_PX;
+   struct sgx544_tiling tl;
+   unsigned in_rect = 0, pins_out = 0, bad = 0, walked;
+   char line[128];
+
+   sgx544_tiling(w, h, &tl);
+   sgx544_region_array(&tl, T_STREAMS, sgx544_req_base(T_BG_BLOCK), full);
+   for (unsigned ty = y0; ty < y1; ty++)
+      for (unsigned tx = x0; tx < x1; tx++)
+         keep_set(keep, tx, ty), in_rect++;
+   /* NULL: every tile, the array unchanged */
+   memcpy(rgn, full, tl.entries * SGX544_RGN_ENTRY_WORDS * 4);
+   snprintf(line, sizeof(line), "%s: no mask walks every tile", what);
+   check(line, sgx544_region_keep(&tl, NULL, 0, rgn), tl.tiles_x * tl.tiles_y);
+   snprintf(line, sizeof(line), "%s: no mask, array unchanged", what);
+   check(line, memcmp(rgn, full, tl.entries * SGX544_RGN_ENTRY_WORDS * 4), 0);
+
+   walked = sgx544_region_keep(&tl, keep, T_KEEP_ROW_TILES, rgn);
+   for (unsigned m = 0; m < tl.grid * tl.grid; m++) {
+      unsigned mt = tl.mt_x * tl.mt_y;
+      int first = -1, last = -1;
+
+      for (unsigned j = 0; j < mt; j++)
+         if (!(full[SGX544_RGN_ENTRY_WORDS * (m * mt + j)] & SGX544_RGN_W0_OUTSIDE_FLAG)) {
+            if (first < 0)
+               first = j;
+            last = j;
+         }
+      for (unsigned j = 0; j < mt; j++) {
+         const uint32_t *f = full + SGX544_RGN_ENTRY_WORDS * (m * mt + j);
+         const uint32_t *e = rgn + SGX544_RGN_ENTRY_WORDS * (m * mt + j);
+         unsigned tx = FIELD_GET(SGX544_RGN_W0_X_MASK, f[0]) / coord,
+                  ty = FIELD_GET(SGX544_RGN_W0_Y_MASK, f[0]) / coord;
+         bool inside = !(f[0] & SGX544_RGN_W0_OUTSIDE_FLAG);
+         bool kept = inside && tx >= x0 && tx < x1 && ty >= y0 && ty < y1;
+         bool pin = (int)j == first || (int)j == last;
+
+         if (pin && !kept)
+            pins_out++;
+         if (!inside || kept || pin) {
+            /* unchanged */
+            bad += memcmp(e, f, SGX544_RGN_ENTRY_WORDS * 4) != 0;
+         } else {
+            /* outside now, no stream, its coordinates and macrotile kept */
+            bad += e[0] != (f[0] | SGX544_RGN_W0_OUTSIDE_FLAG) || e[SGX544_RGN_W1_WORD] != 0 ||
+                   e[2] != f[2];
+         }
+      }
+   }
+   snprintf(line, sizeof(line), "%s: entries other than the mask's", what);
+   check(line, bad, 0);
+   snprintf(line, sizeof(line), "%s: tiles walked (%u in the rect, %u pins outside it)", what,
+            in_rect, pins_out);
+   check(line, walked, in_rect + pins_out);
+}
+
+static void
+test_region_keep(void)
+{
+   /* the panel, an 800x600 window in its middle: 25 x 19 tiles at (19,14) */
+   keep_check("keep, 2048 x 1536 window", T_PANEL_W_PX, T_PANEL_H_PX, 19, 14, 45, 34);
+   /* a cursor's two tiles */
+   keep_check("keep, 2048 x 1536 cursor", T_PANEL_W_PX, T_PANEL_H_PX, 40, 20, 42, 21);
+   /* nothing: the pins alone (16 macrotiles' first and last) */
+   keep_check("keep, 2048 x 1536 empty", T_PANEL_W_PX, T_PANEL_H_PX, 0, 0, 0, 0);
+   /* a target with outside entries (25 x 19 tiles in a 32 x 32 grid) */
+   keep_check("keep, 800 x 600 corner", T_WINDOW_W_PX, T_WINDOW_H_PX, 20, 15, 25, 19);
+   /* the 2 x 2 grid */
+   keep_check("keep, 256 x 256 middle", T_SMALL_PX, T_SMALL_PX, 3, 3, 5, 5);
+}
+
 int
 main(void)
 {
@@ -1609,6 +1705,7 @@ main(void)
    test_ta_many();
    test_sizes();
    test_pctl_hangs();
+   test_region_keep();
    if (failures)
       printf("%d failed\n", failures);
    else

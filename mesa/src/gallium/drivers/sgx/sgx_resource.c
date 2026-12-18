@@ -23,6 +23,7 @@
 #include "sgx_core.h"
 #include "sgx_fprint.h"
 #include "sgx_csb.h"
+#include "sgx_damage.h"
 #include "sgx_resource.h"
 #include "sgx_scanout.h"
 #include "sgx_screen.h"
@@ -758,6 +759,7 @@ resource_free(struct sgx_screen *screen, struct sgx_resource *res)
    pipe_resource_reference(&res->vol_rt, NULL);
    if (res->data)
       align_free(res->data);
+   FREE(res->damage);
    FREE(res);
 }
 
@@ -1824,10 +1826,36 @@ sgx_is_dmabuf_modifier_supported(struct pipe_screen *pscreen, uint64_t modifier,
    return modifier == DRM_FORMAT_MOD_LINEAR && format_shareable(format);
 }
 
+/*
+ * EGL_KHR_partial_update: the window buffer's damage for the frame about to
+ * be drawn (no rectangles: the whole buffer).  Kept as the tiles a render
+ * into the buffer may change (begin_frame), so a compositor that redraws
+ * only its damage pays for those tiles alone.  A buffer that can't take a
+ * partial render (multisampled, a volume, past the mask) keeps every tile.
+ */
+static void
+sgx_resource_set_damage_region(struct pipe_screen *pscreen, struct pipe_resource *prsc,
+                               unsigned int nrects, const struct pipe_box *rects)
+{
+   struct sgx_screen *screen = sgx_screen(pscreen);
+   struct sgx_resource *res = sgx_resource(prsc);
+   bool ok = prsc->target == PIPE_TEXTURE_2D && prsc->nr_samples <= 1 && nrects;
+
+   simple_mtx_lock(&screen->lock);
+   if (ok && !res->damage)
+      res->damage = CALLOC_STRUCT(sgxws_tile_mask);
+   res->partial = ok && res->damage &&
+                  sgx_damage_tiles(prsc->width0, prsc->height0, rects, nrects, res->damage);
+   simple_mtx_unlock(&screen->lock);
+}
+
 void
 sgx_resource_screen_init(struct sgx_screen *screen)
 {
    screen->base.resource_create = sgx_resource_create;
+   /* partial renders are the SGX544's (its region array's tiles) */
+   if (screen->core->usse == SGX_USSE2 && !(sgx_drv_debug & SGX_DEBUG_NO_PARTIAL))
+      screen->base.set_damage_region = sgx_resource_set_damage_region;
    screen->base.resource_from_user_memory = sgx_resource_from_user_memory;
    screen->base.resource_destroy = sgx_resource_destroy;
    screen->vbo_slabs_ok =

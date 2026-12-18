@@ -4,6 +4,7 @@
 files_sgx = files(
   'sgx_context.c',
   'sgx_context.h',
+  'sgx_damage.h',
   'sgx_draw.c',
   'sgx_draw530.c',
   'sgx_draw544.c',
@@ -73,6 +74,20 @@ if with_tests
       files('sgx_tex544_test.c', 'sgx_tex544.c'),
       include_directories : [inc_src, inc_include, inc_gallium, inc_gallium_aux],
       dependencies : [idep_mesautil, idep_sgx2_isa],
+    ),
+    suite : ['sgx'],
+  )
+endif
+
+# EGL_KHR_partial_update's damage as render tiles (sgx_damage.h), on the CPU alone
+if with_tests
+  test(
+    'sgx_damage',
+    executable(
+      'sgx_damage_test',
+      files('sgx_damage_test.c'),
+      include_directories : [inc_src, inc_include, inc_gallium, inc_gallium_aux],
+      dependencies : [idep_mesautil, idep_sgx_ws],
     ),
     suite : ['sgx'],
   )

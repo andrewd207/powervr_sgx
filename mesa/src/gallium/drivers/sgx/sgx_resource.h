@@ -138,6 +138,12 @@ struct sgx_resource {
     * (invalidate_resource): the next render loads neither, and the one being
     * recorded, if nothing more is drawn, doesn't store them */
    bool zls_invalid;
+
+   /* a window buffer's EGL_KHR_partial_update damage (sgx_damage_tiles), made at its
+    * first set_damage_region: partial, only damage's tiles of a render into it may
+    * change; false (or none), any tile */
+   bool partial;
+   struct sgxws_tile_mask *damage;
 };
 
 static inline struct sgx_resource *

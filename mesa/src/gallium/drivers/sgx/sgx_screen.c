@@ -73,6 +73,8 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
     "hash every SGX544 job's GPU-visible work (programs, PDS, state, vertex and index data, texture words, addresses skipped) and print one sgx: fprint <hash> line per job to stderr"},
    {"nosubmit", SGX_DEBUG_NOSUBMIT,
     "build every SGX544 job up to the kick (with fprint hashes) but never submit it; waits return at once and readbacks return zeros"},
+   {"nopartial", SGX_DEBUG_NO_PARTIAL,
+    "SGX544: no EGL_KHR_partial_update (pipe_screen::set_damage_region): every render of a window buffer walks all its tiles, not only the damage a compositor names"},
    {"nomrt", SGX_DEBUG_NO_MRT,
     "one colour buffer, as before MRT (a draw a pass a buffer, H1: a second PBE emit hangs the GPU)"},
    {"noubo", SGX_DEBUG_NO_UBO,

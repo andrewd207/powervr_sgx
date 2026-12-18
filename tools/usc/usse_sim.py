@@ -186,6 +186,9 @@ class Sim:
                 raise SimError(f"the program ends with a load pending on drc {d}")
 
     def step(self, line, pc):
+        # bank 3 of a pair-numbered slot is sa (usse2-isa.md "Banks for sa, constants and
+        # immediates", from the reference compiler's words; not yet on hardware)
+        line = re.sub(r"\bb3_(\d+)", r"sa\1", line)
         m = re.match(r"(?:\((!?)p(\d)\)\s+)?(\S+)\s*(.*?)\s*(?:\[(.*)\])?\s*$", line)
         inv_p, pn, op, args, flags = m.groups()
         flags = flags or ""
@@ -833,20 +836,53 @@ def self_test():
     return bad
 
 
-def compare(code_a, code_b, disasm_tool, runs, seed, outs):
+CONST_FMT_F32 = 1  # sgx_const_map.fmt: a uniform component
+CONST_FMT_LITERAL = 0x11  # a literal: the record's value
+
+
+def read_consts(path):
+    """a program's constant map (the PC harness's .consts: "base N", then "k slot fmt value"
+    lines): its sa base and records"""
+    base, recs = 0, []
+    for line in open(path):
+        w = line.split()
+        if w[0] == "base":
+            base = int(w[1])
+        else:
+            recs.append(tuple(int(x) for x in w))
+    return base, recs
+
+
+def place_consts(regs, consts, uniform):
+    """regs with a program's sa as its constant map places them: each uniform component's
+    value (uniform[k], the same for both programs) and each literal"""
+    regs = dict(regs)
+    base, recs = consts
+    for k, slot, fmt, value in recs:
+        if fmt == CONST_FMT_F32:
+            regs[("sa", base + slot)] = uniform.setdefault(k, regs[("sa", base + slot)])
+        elif fmt == CONST_FMT_LITERAL:
+            regs[("sa", base + slot)] = value & M32
+    return regs
+
+
+def compare(code_a, code_b, disasm_tool, runs, seed, outs, consts=(None, None)):
     """run two programs (one spilled, one not) on the same random inputs; the
-    outputs must agree and neither may fail the memory model"""
+    outputs must agree and neither may fail the memory model. With the programs'
+    constant maps, each uniform component and literal is where its program reads it."""
     import random
     rnd = random.Random(seed)
     la, lb = disasm(code_a, disasm_tool), disasm(code_b, disasm_tool)
+    maps = [read_consts(c) if c else None for c in consts]
     for n in range(runs):
         regs = {}
         for bank in ("pa", "sa"):
             for k in range(RANDOM_INPUT_REGS):
                 regs[(bank, k)] = b(rnd.uniform(-RANDOM_INPUT_RANGE, RANDOM_INPUT_RANGE))
         res = []
-        for lines in (la, lb):
-            s = Sim(regs)
+        uniform = {}
+        for lines, cm in ((la, maps[0]), (lb, maps[1])):
+            s = Sim(place_consts(regs, cm, uniform) if cm else regs)
             s.run(lines)
             res.append([s.r[("o", k)] for k in outs] + s.colour)
         if res[0] != res[1]:
@@ -897,10 +933,10 @@ def main():
         print(f"words {words} window {a[2]} dependent reads {dep}: cost {cost(words, int(a[2]), dep):.0f}")
         sys.exit(0)
     if sys.argv[1:2] == ["--compare"]:
-        # --compare A.code B.code DISASM [RUNS]
+        # --compare A.code B.code DISASM [RUNS [A.consts B.consts]]
         a = sys.argv[2:]
         sys.exit(compare(a[0], a[1], a[2], int(a[3]) if len(a) > 3 else 20, 1,
-                         range(COMPARE_OUTPUTS)))
+                         range(COMPARE_OUTPUTS), (a[4], a[5]) if len(a) > 5 else (None, None)))
     ap.add_argument("code")
     ap.add_argument("regs", nargs="*", help="reg=value (pa0=1, sa9=0x10, pa1=f:2.5)")
     ap.add_argument("--disasm", default="sgx-disasm")

@@ -451,7 +451,7 @@ and every field below that it sets is hardware.
 | program | seen in captures | open stack |
 |---|---|---|
 | **vertex fetch**: per stream `MUL16 ds1[0x32], in0/in1 . lo, stride`, then per element `MOVS.x DOUTD (addr, ctrl, ds1[0x32])`, then `MOVS.cc3 DOUTU`, HALT. Optional instance divisor (reciprocal MUL/SHR/ADD), power-of-two shift (SHR), 32-bit index/stride splits, and DOUTA of in0/in1 | yes: all vertex programs | builds the per-vertex form (no instancing) |
-| **pixel program**: DOUTU, then per iterated input a DOUTI and, for samples, a DOUTT (merging a sample into the preceding iteration when it can) | yes | builds it |
+| **pixel program**: DOUTU, then per iterated input a DOUTI and, for samples, a DOUTT (merging a sample into the preceding iteration when it can) | yes | builds it (plain iterations then a merged sample: the DOUTT reads data row 2, words 8-11; sgx544-a31.md "A sample merged after plain iterations") |
 | **secondary / state**: optional DOUTD (uniforms, state), then DOUTU | yes: 0x2e0061a0, 0x30401120 | builds it |
 | VDM type 6: DOUTA (0x2000, 0), 3 × DOUTA (x, 0x100), DOUTU | yes: 0x30400000 | builds it (TA terminate) |
 | the **pixel-event** program (0xc4 bytes) with its data words patched | yes: 0x2e006000 | builds its own (below) |

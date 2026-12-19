@@ -23,6 +23,13 @@
 #include "sgx_tex544.h"
 #include "sgx_texture.h"
 
+/* What the SGX544's draw (sgx_draw544_vbo) does of what the SGX545's caps
+ * claim: one colour buffer (its end-of-tile task stores one target, and
+ * no pass a buffer as the SGX545's), and no volume (its sampler words have
+ * only the 2D and cube layouts, sgx_tex544.c) */
+#define SGX544_RENDER_TARGETS_MAX 1u
+#define SGX544_TEX_3D_LEVELS      0u
+
 uint64_t sgx_drv_debug;
 
 static const struct debug_named_value sgx_drv_debug_options[] = {
@@ -234,6 +241,7 @@ sgx_init_shader_caps(struct pipe_screen *pscreen)
        * pass a buffer): GL 3.0's 8 */
       caps->max_outputs = s == MESA_SHADER_VERTEX
                              ? f->vs_outputs
+                          : f->usse == SGX_USSE2 ? SGX544_RENDER_TARGETS_MAX
                           : sgx_drv_debug & SGX_DEBUG_NO_MRT ? 1
                                                              : 8;
       /* Constants live in SA registers, sa9 (sa10 in a vertex program) to
@@ -477,6 +485,43 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
    /* linear render targets, over powervr_sgx */
    if (sgxws_dev_has_dmabuf(sgx_screen(pscreen)->dev))
       caps->dmabuf = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
+
+   /* The SGX544 (USSE2) draws in sgx_draw544_vbo, not in sgx_draw.c's
+    * paths the caps above describe; it reports only what that draw does,
+    * so that an application skips what it would otherwise draw nothing
+    * with (research/runs-2026-12-19/gl-plan/PLAN.md step R0) */
+   if (f->usse == SGX_USSE2) {
+      /* one colour buffer: EXT_draw_buffers reports one, and no
+       * per-buffer blend */
+      caps->max_render_targets = SGX544_RENDER_TARGETS_MAX;
+      caps->indep_blend_enable = caps->indep_blend_func = false;
+      /* no 4x render (the kernel reports one sample), so no
+       * EXT_multisampled_render_to_texture */
+      caps->surface_sample_count = false;
+      /* no volume layout in the sampler words: no OES_texture_3D */
+      caps->max_texture_3d_levels = SGX544_TEX_3D_LEVELS;
+      /* no depth format is sampled (sgx544_tex_format), so no shadow
+       * samplers either (OES_depth_texture follows the formats) */
+      caps->texture_shadow_map = false;
+      /* the border and mirrored-clamp wraps have no sampler word, and
+       * the SGX545's border in the program is not in the USSE2 compiler */
+      caps->texture_border_clamp = false;
+      /* a pixel program that writes depth is refused (usse2_unsupported) */
+      caps->frag_depth = false;
+      /* no visibility counter is known on the SGX544: no occlusion query
+       * and no conditional render on one (PLAN.md G14) */
+      caps->occlusion_query = false;
+      caps->conditional_render = caps->conditional_render_inverted = false;
+      /* clip_halfz clips z >= 0 with a clip distance, and a vertex program
+       * that writes clip distances is refused (usse2_unsupported) */
+      caps->clip_halfz = false;
+      /* one draw per instance and instanced elements fetched per instance
+       * on the CPU (sgx_draw544_vbo), but no gl_InstanceID: the USSE2
+       * programs take their uniforms as per-draw immediates from the
+       * application's constants alone, so the driver's SGX_K_INSTANCE
+       * constant is past the buffer and the program is refused */
+      caps->vs_instanceid = false;
+   }
 }
 
 /* A planar format's planes are read back as they were stored, one channel a

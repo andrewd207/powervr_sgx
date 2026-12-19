@@ -8578,6 +8578,12 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: count a four-lane internal-register word as one word, not two, in choosing between programs"},
    {"nouladder", SGX_DBG2_NO_UNIFORM_LADDER,
     "USSE2: a uniform array read at a run-time index is refused, not made a chain of selects over its elements"},
+   {"depscale", SGX_DBG2_DEP_F32_SCALE,
+    "USSE2: a dependent read's F32 texel comes back as 0-255 (T3 b31 clear) and the program scales it by 1/255, as before"},
+   {"iregskeep", SGX_DBG2_IREGS_KEEP,
+    "USSE2: keep a pixel program's internal-register form when it compiles, not the better of it and the form without (a probe)"},
+   {"c03four", SGX_DBG2_C03_FOUR,
+    "USSE2: a four-lane multiply of a run by an internal register as one class 0x03 width-6 word, not class 0x01's form (a probe)"},
    DEBUG_NAMED_VALUE_END,
 };
 

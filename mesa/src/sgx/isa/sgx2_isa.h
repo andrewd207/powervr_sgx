@@ -564,6 +564,30 @@ struct sgx2_isa_instr {
 #define SGX2_ISA_FMAD_CODES             32
 #define SGX2_ISA_FMAD_A_CODES           64 /* A's field has a sixth bit, l11 (open) */
 #define SGX2_ISA_FMAD_B_REG_HIGH_SHIFT  1 /* B's register bit 1 is l29 */
+/*
+ * Class 0x03 with h20-22 = 6, the two-source multiply (usse2-isa.md, "Class 0x03 width 6";
+ * oracle, nothing run): dst = A * B, A a run (its pair, bank and five-bit code as fmad's),
+ * B an internal register (l28-29, its code in border and h2), no C: l14-17 hold 6, C's
+ * register 0 and code 6 as fmad's fields. The mask is h7-10, x to w (wmask, then h9-10);
+ * h11 read later.
+ */
+#define SGX2_ISA_FDP_WIDTH_VAL_MUL      6
+#define SGX2_ISA_C03_MUL_C_CODE_VAL     6 /* C's register 0 and code 6: l12-17 as the form holds them */
+#define SGX2_ISA_C03_MASK_XY_BITS       2 /* the mask's x, y in wmask (h7-8), z, w in h9-10 */
+/* width 2, dst = A + C (usse2-isa.md "Class 0x03 width 2"; oracle): B's fields fixed, its code
+ * 7 in border and h2 set (23), C's code four bits (l14-17; h22 is the width's) */
+#define SGX2_ISA_FDP_WIDTH_VAL_ADD      2
+#define SGX2_ISA_C03_ADD_B_CODE_VAL     23
+#define SGX2_ISA_C03_ADD_C_CODES        16
+
+/* whether B is an internal register by l28-29: the multiply-add and the two-source multiply */
+static inline bool
+sgx2_isa_c03_b_internal(const struct sgx2_isa_instr *I)
+{
+   return I->opc == SGX2_ISA_OPC_FDP &&
+          ((I->width & SGX2_ISA_FMAD_WIDTH_FORM_MASK) == SGX2_ISA_FDP_WIDTH_VAL_FMAD ||
+           I->width == SGX2_ISA_FDP_WIDTH_VAL_MUL);
+}
 
 static inline bool
 sgx2_isa_is_fmad(const struct sgx2_isa_instr *I)

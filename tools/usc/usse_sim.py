@@ -88,6 +88,12 @@ SMP_RETURN_F16 = 0x8
 SMP_RETURN_F32 = 0xc
 SMP_HASH_SEED = 0x811c9dc5
 SMP_HASH_MUL = 0x01000193
+# T3 b31 (the state's fourth word) on an F32 read: the floats come back 0-1, a byte's value over 255
+# (hardware 2026-12-19, research/runs-2026-12-19/jg2: sgx_tri544 op=mul under SGX_DEP_FORCE, 0 of
+# 4096 pixels off with no 1/255 in the program). F16 with it has not run on a dependent read
+SMP_STATE_T3 = 3
+SMP_T3_UNORM_FLAG = 1 << 31
+U8_UNORM_MAX = 255.0
 # USSE_SIM_B3_AS_SA=1: read bank 3 of a pair slot as sa (the pairsa model, which the tablet rejected)
 B3_AS_SA = os.environ.get("USSE_SIM_B3_AS_SA") == "1"
 DWORD_BYTES = 4
@@ -127,6 +133,12 @@ FMAD_FOUR_CODES = {0: (0, 0, 0, 0), 1: (1, 1, 1, 1), 2: (2, 2, 2, 2), 3: (3, 3, 
                    4: (0, 1, 2, 3), 9: (0, 1, 3, 2), 10: (2, 0, 1, 3), 16: (1, 2, 0, 3),
                    17: (2, 3, 0, 1), 18: (0, 2, 3, 1), 27: (0, 2, 1, 3), 29: (2, 1, 0, 3)}
 FALU_ADDEND_CODE_BROADCASTS = 4  # h12-15 codes 0-3 broadcast one lane of an internal addend
+# the two-source class 0x03 forms' lane mask: x and y from the destination's lane (h7-8), z and w
+# from h9-10
+C03_LANE_MASK_X = 1
+C03_LANE_MASK_Y = 2
+C03_LANE_MASK_XY = 3
+C03_LANE_MASK_XY_BITS = 2
 
 
 def line_op(line):
@@ -458,8 +470,8 @@ class Sim:
             self.smp(a, fl)
         elif base == "movi":
             self.movi(a)
-        elif base == "fmad4":
-            self.fmad4(a, fl)
+        elif base in ("fmad4", "fmul4", "fadd4"):
+            self.fmad4(a, fl, base)
         elif base in ("fdp3", "fdp4"):
             self.fdp(base, a)
         elif base in ("flog2", "fexp2", "frsq"):
@@ -828,7 +840,8 @@ class Sim:
         the coordinate pair's and the state words' bits (no texture is modelled). h12-15 is the
         return format (hardware 2026-12-18): 0 or 4 the hash as one register of packed bytes,
         12 four F32 registers holding its bytes' values 0-255 (byte k in register k), 8 two
-        registers of F16 pairs of the same (bytes 0, 1 in the first). A sample also overwrites
+        registers of F16 pairs of the same (bytes 0, 1 in the first); F32 with T3 b31 on the
+        state (its fourth word) the values over 255, 0-1. A sample also overwrites
         the internal registers i0-i3."""
         m = re.match(r"([a-z]+)(\d+)$", a[1].strip())
         s = re.match(r"([a-z]+)(\d+)$", a[2].strip())
@@ -839,10 +852,12 @@ class Sim:
             for j in range(k):
                 h = ((h ^ self.r.get((bank, n + j), 0)) * SMP_HASH_MUL) & M32
         ret = int((fl or {}).get("h12_15", "0"), 0)
+        t3 = self.r.get((s.group(1), int(s.group(2)) + SMP_STATE_T3), 0)
+        unorm = U8_UNORM_MAX if t3 & SMP_T3_UNORM_FLAG else 1.0
         byte = [(h >> (8 * k)) & 0xff for k in range(4)]
         if ret == SMP_RETURN_F32:
             for k in range(4):
-                self.wr(a[0], b(float(byte[k])), k)
+                self.wr(a[0], b(float(byte[k]) / unorm), k)
         elif ret == SMP_RETURN_F16:
             for k in range(2):
                 self.wr(a[0], h16(float(byte[2 * k])) | h16(float(byte[2 * k + 1])) << 16, k)
@@ -900,11 +915,13 @@ class Sim:
             raise KeyError(f"a read of i{k} before a write")
         return iv[lane]
 
-    def fmad4(self, a, fl):
+    def fmad4(self, a, fl, form="fmad4"):
         """class 0x03's staged multiply-add into a pair (usse2-isa.md, "Class 0x03 with
         h20-21 = 3"; the o0 probes): dst = A * B + C, A a four-register run from its pair,
         B and C internal registers, each source's code picking the two lanes
-        (FMAD_PAIR_CODES)."""
+        (FMAD_PAIR_CODES). The two-source forms ("Class 0x03 width 2" and "width 6";
+        oracle): fmul4 is A * B (width 6), fadd4 A + C (width 2), into an internal
+        register over the lanes h7-8 and h9-10 give (C03_LANE_MASK_*)."""
         def operand(o):
             o = o.strip()
             neg = o.startswith("-")
@@ -939,7 +956,9 @@ class Sim:
                     raise KeyError(f"fmad4 reads {bank}{n + lanes[l]} before a write")
             return abs(f(v)) if absf else f(v)
 
-        four = fl.get("h9_10") == "3"
+        four = form != "fmad4" or fl.get("h9_10") == "3"
+        if form != "fmad4":
+            return self.c03_two(a, fl, form, operand, lane)
         sa, sb, sc = operand(a[1]), operand(a[2]), operand(a[3])
         out = []
         for l in range(DOT_LANES if four else 2):
@@ -958,6 +977,36 @@ class Sim:
             return
         for l in range(2):
             self.pair_dst(a[0], l, out[l], mask=True)
+
+    def c03_two(self, a, fl, form, operand, lane):
+        """fmul4 dst, A, B and fadd4 dst, A, C (fmad4's helpers read the operands): A * B
+        with A's negate the product's, or A + C with each source's own; the lanes the mask
+        names (x, y from the destination's .x/.y, z and w from h9_10) written into the
+        internal register the destination names, the others kept."""
+        sa, sx = operand(a[1]), operand(a[2])
+        dst = a[0].strip()
+        m = re.match(r"r(\d+)(?:\.([xy]))?$", dst)
+        k = self.ireg("r", int(m.group(1))) if m else None
+        if k is None:
+            raise NotImplementedError(form + " into " + dst)
+        mask = C03_LANE_MASK_XY if not m.group(2) else (
+            C03_LANE_MASK_X if m.group(2) == "x" else C03_LANE_MASK_Y)
+        mask |= int(fl.get("h9_10", "0")) << C03_LANE_MASK_XY_BITS
+        old = self.iv.get(k) or [None] * DOT_LANES
+        out = list(old)
+        for l in range(DOT_LANES):
+            if not mask & (1 << l):
+                continue
+            x = lane(sa, l)
+            if sa[3]:
+                x = -x
+            y = lane(sx, l)
+            if form == "fmul4":
+                out[l] = b(x * y)
+            else:
+                out[l] = b(x + (-y if sx[3] else y))
+        self.iv[k] = out
+        self.iv_clobbered.discard(k)
 
     def fdp(self, base, a):
         """the dot products: A's four lanes are a pair and the next one, each product
@@ -1090,6 +1139,10 @@ SELF_TESTS = [
     ("smp f16 bytes 2, 3", ["smp.2d pa0, pa0, sa0 [h12_15=8]", "wdf", "or o0, pa1, #0"],
      h16(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 16 & 0xff)) |
      h16(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 24)) << 16),
+    # T3 b31 on the state: the F32 texel normalised, 0-1 (hardware 2026-12-19)
+    ("smp f32 normalised by T3 b31", ["limm r3, #0x80000000", "smp.2d pa0, pa0, r0 [h12_15=12]",
+                                     "wdf", "or o0, pa2, #0"],
+     b(float(smp_hash([0, 0, 0, 0, 0, 0x80000000]) >> 16 & 0xff) / 255.0)),
     # fract over a pair with h9_11 = 7, the word that ran (the compiler's S2_FFRC_*): a pair, not
     # four lanes into an internal register (2026-12-19)
     ("ffrc pair h9_11=7", ["limm r0, #0x40200000", "limm r1, #0x3fc00000",
@@ -1154,6 +1207,16 @@ SELF_TESTS = [
     ("fmad4 four lanes into i1", "fmul r120, r4, r0 [h9_11=7 h14=0]; "
      "fmad4 r122, r0.p4, i0.p4, i0.p4 [h9_10=3 h11=1]; "
      "fadd r6, r122, r122 [h12=1 h13=1 h14=0]", "r6", 0x435c0000),
+    # the two-source class 0x03 forms over xyz into i1 (oracle): its z, then 10 + it
+    ("fmul4 xyz into i1", "fmul r120, r4, r0 [h9_11=7 h14=0]; "
+     "fmul4 r122, r0.p4, i0.p4 [h9_10=1 h11=1]; fadd r6, r4, r122 [l15_17=2 h14=0]", "r6",
+     0x42c80000),
+    ("fadd4 xyz into i1", "fmul r120, r4, r0 [h9_11=7 h14=0]; "
+     "fadd4 r122, r0.p4, i0.p4 [h9_10=1 h11=1]; fadd r6, r4, r122 [l15_17=2 h14=0]", "r6",
+     0x422c0000),
+    ("fadd4 negated C", "fmul r120, r4, r0 [h9_11=7 h14=0]; "
+     "fadd4 r122, r0.p4, -i0.p4 [h9_10=1 h11=1]; fadd r6, r4, r122 [l15_17=2 h14=0]", "r6",
+     0xc1880000),
 ]] + [(name, ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
              "limm r3, #0x40800000", "limm r6, #0x42c60000", "limm r7, #0x42c60000",
              "movi i0, r0.xyzw, r2", "movi i1, r2.xyzw, r0", op, "or o0, " + rd + ", #0"], want)
@@ -1361,7 +1424,11 @@ def compare(code_a, code_b, disasm_tool, runs, seed, outs, consts=(None, None)):
 # four-lane words took 55.5 ms of 3D a frame at 19 words against 48.3 ms at 19 (pair words, the
 # sums in dead pa): 1.35 ms more a four-lane word, a word there being 1.2-1.4 ms. The wait's h11
 # before such a word saved 0.4 ms (55.9 without it); the nop before the sample cost nothing
-# measurable (48.3 with, 48.8 without).
+# measurable (48.3 with, 48.8 without). Again on jg2 a5 (research/runs-2026-12-19/jg2 res-f,
+# iregskeep): three class 0x01 four-lane words at 18 words took 49.98 ms against 43.35 at 17 pair
+# words, about 1.8 ms more a four-lane word past its word (1.3 ms). The class 0x03 width 2 and 6
+# words (c03four) cost about as much (51.1 ms at 19 words, one of them class 0x01) and gave a wrong
+# colour, so no four-lane form is a single word yet.
 COST_FAST_WINDOW_REGS = 36
 COST_TEX_FAST_WINDOW_REGS = 24
 COST_SLOW_WINDOW_MUL = 9 / 5

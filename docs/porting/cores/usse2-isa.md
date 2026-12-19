@@ -4037,7 +4037,270 @@ compiler, is in the main repository's `research/runs-2026-12-19/depread/STOCK-PL
 - **No scale after an F32 read.** No stock program here multiplies an F32 texel by 1/255
   before using it, so the stock compiler expects the F32 return in 0-1. Our hardware runs read
   0-255 with our state words ("0x1c on hardware: the return format"). Which state bit or format
-  gives 0-1 is **open**.
+  gives 0-1 is **open**. The stock capture below narrows it to T3 b31.
+
+### The jellyfish program as the stock driver uploads it (oracle, 2026-12-19)
+
+**Status: oracle (O), 2026-12-19.** The stock driver ran our sm_jelly on the tablet (stock-mini,
+DDK 1.10) under pvrtrace. The uploaded programs were read from the client's copy of the pixel
+code heap. Fields and counts only. The full write-up, with timing, is the main repository's
+`research/runs-2026-12-19/stock-jelly/README.md`. **No fieldmap run** stands behind the class
+0x03 mask reading below: it is one program's words plus the depread lab's, so it is **probable**.
+A manifest would need a sweep of vec2/vec3/vec4 sums into internal registers.
+
+**The upload: phase word, compiled words, appended end.**
+- **The opener.** The driver puts the one-phase opener `phas.i #0, #0 [wait=7]` (no end) in
+  front of the compiler's 15 words.
+- **Operand renumbering only.** The driver changes four words, and only in operand numbers:
+  - the three coordinate words' constant fields (each +2);
+  - the smp's texture-state field, l7-13 (0 to 5).
+
+  The wait, its h11, the four-lane words and the pack come out as compiled.
+- **The end is a driver word.**
+  - **Blended draw:** the driver appends a class 0x10 word with **h18 set**. It is `sop2 o0,
+    pa0, o0`, c1 = src1 alpha, c2 = 1 - src1 alpha, by the SGX545 table: SRC_ALPHA,
+    ONE_MINUS_SRC_ALPHA. The pack stays as compiled, writing pa0 with h18 clear. 17 words.
+  - **Blend off:** nothing is appended. The pack's destination bank becomes o (h0-1 = 1) and
+    its **h18 is set**. 16 words.
+
+  So **h18 ends the program in class 0x10 and in the pack (class 0x08)**, as the SGX545 has
+  it. This is the form our blend epilogue already uses.
+- **The appended blend word is the same in every blended draw of the frame** (the gradient's
+  and fs_const's too).
+
+**The smp's state field counts pairs (probable).** After the upload the caustics read's state
+field l7-13 is 5. The four texture words sit ten words into the constant block that the
+secondary PDS program DMAs into sa, so pair 5 = sa10-sa13 if the block lands at sa0. This
+agrees with "the texture state, l7-13" above being a pair number, like the coordinate.
+
+**The read's return format follows the use (probable).** fs_dep's program (the caustics read
+alone, its texel straight to the output through one class 0x10 word) has h12-15 = 0, packed
+U8, one register. The jellyfish's (arithmetic on the texel) has 0xc. The rest of the smp word
+is the same in both.
+
+**The F32 return's range.** The jellyfish's smp is ours in every field but the coordinate bank
+(h2), and the program never scales the texel. The caustics' T0 and T1 match what our driver
+writes for that texture. **T3 differs:** stock 0x80002000, ours 0x00002000. "0x1c on hardware:
+the return format" tried T3 b31 with the packed return only. So **T3 b31 with h12-15 = 0xc
+giving 0-1 floats is the likely answer (G), not yet run.**
+
+**Class 0x03 widths 2 and 6: the add and the multiply, with a four-lane mask (probable).**
+- **The forms.** The stock jellyfish's four-lane words are all class 0x03, all writing the
+  internal registers (DN pair 61):
+  - vAmbient + vDiffuse and the + caustics.rgb are width (h20-22) **2**;
+  - the multiply by the colour map is width **6**.
+
+  The program's one-lane words use the same forms: the alpha's add is width 2, the pow's
+  multiply after the `flog2` is width 6. So width 2 is the add, width 6 the multiply. Neither
+  is the dot (0, 1) or our staged multiply-add (3).
+- **Four-lane against one-lane, inside one width:** h7-8 (the `WMASK` field in sgx2.xml) is 3
+  against 1, and **h9-10 (`C03_H9_10`) is 1 against 0**. Nothing else differs:
+  - h11, h15, h16 and h23 are set in both;
+  - h12-13, h17-19 (but one one-lane word's h17) and h24-26 are 0 in both.
+
+  Reading **h7-10 as a four-bit lane mask** (x = h7 to w = h10) gives x, y, z for the vec3
+  sums and x alone for the scalars.
+- **The depread lab fits the mask reading at widths 2, 6 and 7** (`k_many`'s width 7 word: mask
+  x, y, z) **and in one width 3 word** (`j_extra_after`). It does not fit `k_two`'s width 3
+  multiply-add (h7-8 = 1 with h9-10 = 3). So: probable for widths 2, 6 and 7, **open for width
+  3**. sgx2.xml's `WMASK` (h7-8) and `C03_H9_10` would merge into one mask for these widths.
+- **Repeats and selects.** No float-class word has a repeat field, and these words set no
+  select or h-bit that the one-lane form lacks.
+- **Against ours, and the open question.** Our compiler's four-lane sums are class 0x01 with
+  h9-11 = 7. On the tablet they cost about two words each (research/runs-2026-12-19/drd).
+  Whether class 0x03 width 2 or 6 over three lanes issues in one is **open**: an o0 probe of
+  each (mask x, xy, xyz, xyzw), and then the jellyfish's sums in that form, would settle it.
+
+### Class 0x03 width 2: the add's operands (oracle, 2026-12-19)
+
+**Status: oracle, 2026-12-19. Nothing here has run on the GPU.** The stock compiler's
+class 0x03 word with width (h20-22) 2 is the two-source float add it uses for three-lane
+and one-lane sums into internal registers, and for some pair-destination sums to o or pa.
+Shaders and fieldmap manifests are in the lab workspace `usse2/lab/c03w2/` (`c03w2-*`
+manifests); every manifest below ran with no `warn:`. All fields are **oracle**; hardware
+has not probed this form.
+
+**The form.** `destination = A + C`: two sources, no product. A is a four-lane run in a
+general bank; C is an internal register (i0-i3) with its own swizzle. The fields that in
+width 3 and 6 are B's (l28-29 register, l18-21 and h2 swizzle, h14 abs) are fixed in every
+width-2 word seen: l28-29 = 0, l18-21 = 7, h2 = 1, h14 = 0. Width 2 therefore reads the
+addend side of the multiply-add unit, not the multiplier. In every width-2 word seen (the
+corpus and all probes here), l11 = 0, l18-21 = 7, l28-29 = 0, h2 = 1, h12-13 = 0, h14 = 0,
+h15 = h16 = h23 = 1, h24-26 = 0; h20-22 = 2 and h27-31 = 3 are the width and class.
+
+| field | bits | meaning | status |
+|---|---|---|---|
+| A pair | l0-5 | pair number of A's four-lane run (lanes x,y from the pair, z,w from the next pair, as the dot's A); internal i0-i3 are pairs 60-63 | **confirmed** l1-2 (`an[1..2] at l1-l2` over pairs 8, 10, 12, 14); l0, l3-5 **probable** from the corpus (pairs 0-3, 60-62) |
+| A bank | l30-31 | 0 r/internal, 1 constant, 2 pa, 3 sa | **probable**: 0, 2, 3 in the probes; 1 only in corpus words (probably the constant bank, as width 6) |
+| A swizzle | l6-10 | five-bit lane/pattern code; identity 4 for a varying/pa run (the uniform example uses 5) | **confirmed** (`swz[0..4] at l6-l10` over 12 codes: 4, 8-14, 16-19); l11 is a sixth bit, never set (**open**) |
+| C register | l12-13 | internal register: 0 i0, 1 i1, 2 i2 (3 never seen) | **probable** (`creg[0] at l12` over 0, 1; l13 from corpus words with 2) |
+| C swizzle | l14-17 | four-bit lane/pattern code; identity 4, .yzx 12, .zxy 10 | **probable** (three values; the fieldmap changes l15-l17, l16 inverted because the three codes' bits 1 and 2 are complementary; the full code table is open) |
+| destination pair | l22-27 | pair number; internal i0-i3 are pairs 60-63 | **confirmed** l23-24 (`dst[1..2] at l23-l24` over o pairs 0, 2, 4, 6); l22, l25-27 **probable** from corpus internal pairs 60-62 |
+| destination bank | h0-1 | 0 r/internal, 1 o, 2 pa | **probable** (0, 1, 2 seen; 3 never; no fieldmap run isolates it) |
+| abs A | h5 | A's absolute value | **confirmed** (`mod[0] at h5`) |
+| neg A | h6 | negates A | **confirmed** (`mod[2] at h6`) |
+| abs C | h3 | C's absolute value | **confirmed** (`mod[1] at h3`) |
+| neg C | h4 | negates C | **probable**: never set in our probes; set in two floor-shader words in the corpus; matches width 3's neg-C bit |
+| lane mask | h7-10 | h7 x, h8 y, h9 z, h10 w | **probable** for x (1), xy (3), xyz (7); h10 never set in any word seen (**open**) |
+| read-later | h11 | 1 when a later word reads the internal result, 0 when writing a direct output pair | **probable** (all internal probes 1, all o/pa probes 0; matches width 6) |
+| constant-bank flag | h17 | set on 7 of the 11 corpus words whose A bank is 1, 0 on every other bank | **probable** (as width 6); h18-19 = 0 |
+
+**How the fields were established.** One thing at a time:
+- A swizzle: `(a.<perm> + b) * 2.0` with two vec3 varyings (12 permutations; five words,
+  word 2) -- only l6-10 moves, over 12 values.
+- A pair: vertex shaders r7-r10 (`sel2v.glsl`, 21 words, word 11) whose pa-pair source is
+  8, 10, 12, 14 -- only l1-2 moves.
+- C register: mixed vec2/vec3 sum shaders `x1`, `x2` (six words, word 3) -- only l12 moves
+  (0 against 1).
+- C swizzle: `(u + b.<perm>) * 2.0` with a vec3 uniform and varying (five words, word 2) --
+  `.yzx` gives l14-17 = 12, `.zxy` 10, identity 4.
+- Modifiers: `(u + b) * 2.0` with abs/neg on u (A) or b (C) (five words, word 2) -- h5 =
+  abs A, h6 = neg A, h3 = abs C.
+- Destination pair: four vertex shaders summing two computed vec4s into gl_Position or a
+  varying (nine words, word 5) -- o pairs 0, 2, 4, 6.
+- Non-internal destinations: a fragment scalar sum (`float t = a + b; float s = c + d;
+  gl_FragColor = vec4(t + s, 0.0, 0.0, 1.0)`) is a width-2 word with destination bank 2
+  (pa pair 0) and mask 1; the vertex vec4 sums above write bank 1 (o); corpus words also
+  write bank 0 r pair 0 (`regwin/sw48/v7/scal40.txt`, `spill/...`). So a sum with a
+  non-internal destination takes the same form.
+
+**The lane mask, vec2/vec3/vec4.** The h7-10 lane-mask reading holds for x (1), xy (3) and
+xyz (7): a scalar chain gives mask 1, a vec2 vertex sum gives mask 3, and vec3 sums give
+mask 7; the corpus has 1652 words at mask 1, 356 at 3 and 59 at 7. No width-2 word with
+h10 set, mask 8 or mask 15 was produced in the corpus or in any vec4 shader tried (vec4
+sums compile to two class 0x01 words, or a mask-3 width-2 word plus a class 0x01 word, as
+in the vertex `gl_Position = (p+q)+(r+s)`). So the mask is **probable for x, xy and xyz**
+and **open for w/xyzw**. The fieldmap run `c03w2-mask` (mask 1 against 7) shows h8 and h9
+following the mask, but it also changes the swizzle codes and h11, so it does not pin the
+mask alone.
+
+**Two hand-encodable examples.** Both write xyz of i0 (pair 60, bank 0) with identity
+swizzles, mask 7 and h11 = 1 (a later word reads the result; clear h11 if the add writes a
+direct o/pa pair). They use the common high word `18a18b84`: h0-1 = 0 (r/internal;
+probable), h2 = 1, h3-h6 = 0, h7-10 = 7 (xyz; probable, h10 open), h11 = 1 (probable),
+h12-13 = 0, h14 = 0, h15 = h16 = 1, h17-19 = 0, h20-22 = 2 (width), h23 = 1, h24-26 = 0,
+h27-31 = 3 (class).
+
+- **i0.xyz = i0.xyz + i1.xyz** is `0f1d113c 18a18b84` (a compiled word, m3 word 5). Low
+  word: l0-5 = 0x3c (A pair 60, i0; l1-2 confirmed, the rest probable), l6-10 = 4 (A
+  identity; confirmed), l11 = 0, l12-13 = 1 (C = i1; l12 confirmed), l14-17 = 4 (C
+  identity; probable), l18-21 = 7 (fixed), l22-27 = 0x3c (destination pair 60, i0; l23-24
+  confirmed), l28-29 = 0 (fixed), l30-31 = 0 (A bank 0, r/internal; probable).
+- **i0.xyz = pa-run.xyz + i1.xyz** with A from pa pair 2 is `8f1d1102 18a18b84`
+  (hand-built from the confirmed fields). Low word: l0-5 = 2 (A pair 2), l6-10 = 4
+  (identity), l11 = 0, l12-13 = 1 (C = i1), l14-17 = 4 (identity), l18-21 = 7, l22-27 =
+  0x3c (destination i0), l28-29 = 0, l30-31 = 2 (A bank 2 = pa). With the same pair in the
+  r bank (l30-31 = 0) the low word is `0f1d1102`. The same high word applies.
+
+**What is open.** h10/mask 15, C register 3, the full lane table of the five-bit A and
+four-bit C pattern codes, the meaning of A swizzle code 5 on the uniform examples, the
+exact neg-C bit h4 in a width-2 add, and why the compiler emits width 2 for some vec3 and
+scalar sums and class 0x01 for vec2/vec4 sums.
+
+### Class 0x03 width 6: the multiply's operands (oracle, 2026-12-19)
+
+**Status: oracle, 2026-12-19. Nothing here has run on the GPU.** The stock compiler's
+class 0x03 word with width (h20-22) 6 is the two-source float multiply it uses for
+products into internal registers and for some pair-destination products (including the
+one-lane multiply after `flog2` in `pow`). Shaders and fieldmap manifests are in the lab
+workspace `usse2/lab/c03w6/` (`c03w6-*` manifests); every manifest below ran with no
+`warn:`. All fields are **oracle**; hardware has not probed this form.
+
+**The form.** `destination = A * B`, with no addend or C operand. In every width-6 word
+seen (694 words across the corpus and these probes): l11 = 0, l12-13 = 0, l14-17 = 6,
+h3 = h4 = h24-26 = 0; h15 = h16 = 1, and h23 = 1 except in the two words of programs
+with texture waits (the skipinv habit). l14-17 = 6 is a constant of this form, meaning
+open. h22 is part of the width code here (width 6 = h20 0, h21 1, h22 1), not a C swizzle
+bit.
+
+| field | bits | meaning | status |
+|---|---|---|---|
+| A pair | l0-5 | pair number of A's four-lane run; internal i0-i3 are pairs 60-63 | **confirmed** l1-3 (`p[1..3] at l1-l3` over pairs 2,4,6,8); l0, l4, l5 probable from the corpus (pairs 0-12, 60-62) |
+| A bank | l30-31 | 0 r/internal, 1 constant, 2 pa, 3 sa | **confirmed** (`b[0..1] at l30-l31` over 0-3) |
+| A swizzle | l6-10 | five-bit lane/pattern code; bit 4 at l10 | **confirmed** l6-9 (`s[0..3] at l6-l9` over codes 0,1,4,5,7,10,11); l10 **probable** (code 20 seen in corpus) |
+| B selector | l28-29 | internal register: 0 i0, 1 i1, 2 i2 (3 never seen) | **probable** l28 (`b[0..0] at l28-l28` over 0,1; h11 moved with it); l29 probable from corpus words with selector 2 |
+| B swizzle | l18-21, h2 | five-bit lane/pattern code; bit 4 at h2 | **confirmed** (`s[0..3] at l18-l21`, `s[4..4] at h2-h2` over codes 4,5,7,10,12,19) |
+| destination pair | l22-27 | pair number; internal i0-i3 are pairs 60-63 | **confirmed** l23-25 (`d[1..3] at l23-l25` over o pairs 2,4,6,8,12); l22, l26, l27 probable from corpus internal pairs 60-62 |
+| destination bank | h0-1 | 0 r/internal, 1 o, 2 pa | **probable** (`b[0..1] at h0-h1` over 0,1,2; three values is the most seen) |
+| abs A | h5 | A's absolute value | **confirmed** (`m[0] at h5`) |
+| abs B | h14 | B's absolute value | **confirmed** (`m[1] at h14`) |
+| negate product | h6 | negates A*B (negating either factor sets it) | **confirmed** (`m[2] at h6` for negated A; B negated also sets it in corpus) |
+| lane mask | h7-10 | h7 x, h8 y, h9 z, h10 w | **confirmed** h7-9 (`m[0..2] at h7-h9` over masks 1,2,3,7); h10 never set in any word seen (**open**) |
+| read-later | h11 | set when a later word reads the result | **probable** (set on internal results, clear on direct output pairs; in the B-selector run it moved with the selector) |
+| constant-bank flag | h17 | set on words whose A bank is 1 (constant) | **probable** (corpus; l30-31 = 1 always has h17 = 1, other banks have 0) |
+
+**How the fields were established.** The shader families varied one thing at a time:
+vertex `gl_Position = (a+b)*c` with `c.<perm>` or broadcasts (A swizzle), with more live
+attributes (A pair), and with uniform/constant/internal operands (A bank); vertex
+`(a+b).<perm>*c` and `t0.<perm>*t1` with `t0 = a+b`, `t1 = c+d` (B swizzle); fragment
+`v.xyz * pow(v.w, 2.0)` with `abs`/`-` on either factor (modifiers); vertex shaders
+writing `v = (a+b)*c` to varying vec4s in different output positions (destination pair);
+and fragment/vertex shaders producing x, y, xy and xyz products (mask). A is a run with a
+bank and a five-bit pattern code; B has no bank field and is always an internal register
+i0-i3. Observed A codes include 0, 1 (broadcast x, y), 4 (identity), 5, 7, 10, 11, 13 and
+20; observed B codes include 0, 1, 2 (broadcast x, y, z), 4 (identity), 5, 7, 10, 12, 13
+and 19. Codes 0-3 broadcast a lane and 4 is identity; the others are lane selects or
+permutations (the same five-bit pattern code family as width 3).
+
+**The lane mask, vec2/vec3/vec4.** The h7-10 lane-mask reading holds for x (1), y (2),
+xy (3) and xyz (7): fieldmap prints `m[0..2] at h7-h9` over those four values. No
+width-6 word with h10 set, mask 8 or mask 15 was produced in any corpus or probe shader.
+For a vec4 product the compiler either uses one class 0x01 word (e.g.
+`v * pow(v.w, 2.0)`) or splits the product into two pair-destination width-6 words with
+mask 3 each (e.g. `gl_Position = (a+b)*c`). So the mask reading is **confirmed for x, xy
+and xyz** (and single-lane y), and **open for w/xyzw**.
+
+**Non-internal destinations.** A width-6 product takes any destination bank seen:
+internal or r temporary (bank 0; pairs 60-63 are i0-i3 and pair 0 is an ordinary r
+temporary, as in the projected-texture coordinate word), o (bank 1, e.g. gl_Position
+pairs 0 and 1 and varying outputs), and pa (bank 2, e.g. a vec2 pow product written to
+pa pair 0).
+
+**Two hand-encodable examples.** Both use the common high word and write xyz of i0
+(pair 60, bank 0); h11 is set assuming a later word reads the result (clear it if the
+product goes straight to an output pair).
+
+- **i0.xyz = i0.xyz * i1.xyz** is `1f11813c 18e18b80`. Low word: l0-5 = 0x3c (A pair
+  60, i0; bits 1-3 confirmed, 0/4/5 probable), l6-10 = 4 (A identity swizzle; l6-9
+  confirmed), l11 = 0, l12-13 = 0, l14-17 = 6 (constant), l18-21 = 4 (B identity
+  swizzle, confirmed), l22-27 = 0x3c (destination pair 60, i0; l23-25 confirmed),
+  l28-29 = 1 (B = i1; probable), l30-31 = 0 (A bank 0, internal/r; confirmed). High word:
+  h0-1 = 0 (destination bank 0, internal; probable), h2 = 0 (B swizzle bit 4), h3-h6 = 0
+  (no modifiers), h7-10 = 0x7 (xyz mask; h7-9 confirmed, h10 open), h11 = 1 (probable),
+  h12-13 = 0, h14 = 0, h15 = h16 = 1, h17 = 0, h18-19 = 0, h20-22 = 6 (width, confirmed),
+  h23 = 1, h24-26 = 0, h27-31 = 3 (class).
+- **i0.xyz = pa-run.xyz * i0.xyz** (a run from pa pair 0) is `8f118100 18e18b80`. Low
+  word: l0-5 = 0 (A pair 0; l1-3 confirmed), l6-10 = 4 (identity), l11 = 0, l12-13 = 0,
+  l14-17 = 6, l18-21 = 4 (B identity), l22-27 = 0x3c (destination i0), l28-29 = 0 (B =
+  i0; probable), l30-31 = 2 (A bank 2 = pa; confirmed). High word is the same
+  0x18e18b80 as above (xyz mask, internal destination, width 6, class 3).
+
+The one-lane multiply after `flog2` in `pow` is the same form: in the jellyfish fragment
+the multiply by the constant 2.0 has A in bank 1 (constant, with h17 set) with swizzle 0
+(broadcast x), B in i0 with swizzle 0, destination i0 and mask 1 (x). What is still open:
+h10/xyzw, B selector 3 (i3), the meaning of the constant l14-17 = 6, the role of h17, a
+direct fieldmap for l22/l26/l27, and the full lane table of the five-bit pattern codes.
+
+### Class 0x03 widths 2 and 6 on the tablet (C 2026-12-19, hardware)
+
+sm_jelly at 2048x1536 (research/runs-2026-12-19/jg2 res-f, a31-jg2 a5) with its colour sums in
+the internal registers (`SGX_COMPILER_DEBUG2=iregskeep`), then with its sum of the texel as a width-2
+word and the multiply by the colour map as a width-6 word, over xyz (`iregskeep,c03four`):
+
+| form | words | 3D ms | centre pixel |
+|---|---|---|---|
+| pair words (default) | 17 | 43.35 | 60,28,24,186 |
+| class 0x01 four-lane, three words | 18 | 49.98 | 60,28,24,186 |
+| widths 2 and 6, and one class 0x01 four-lane | 19 | 51.10 | **10,28,78,186** |
+
+The corner and quarter pixels (the background, no dependent read) matched; the centre, where
+the jellyfish is drawn, came out wrong. The words were `fadd4 r122, r4.p29, i0.p4`, `fmul4
+r120, pa12.p29, i1.p4`, each with h9_10 = 1 (xyz). Code 29 on
+A (our reading: z y x w) and the destination's lanes are the first suspects; the decode here
+is the reference compiler's words alone, so some field reading is wrong. Neither form is one
+word's cost: the class 0x01 four-lane word is about 1.8 ms past its word (1.3 ms), and the
+class 0x03 words about as much. **Open:** which field is misread; an o0 probe of one fadd4
+and one fmul4 with distinct lane values would settle it.
 
 ## Newer compilers (1.17)
 

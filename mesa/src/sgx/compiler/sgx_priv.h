@@ -432,6 +432,18 @@ enum sgx_debug2 {
    /* USSE2: a uniform read at a run-time index is left to the backend (which refuses it), not
     * made a chain of selects over the elements (uniform_ladder_instr) */
    SGX_DBG2_NO_UNIFORM_LADDER = BITFIELD64_BIT(16),
+   /* USSE2: a dependent read's F32 texel comes back as 0-255 (T3 b31 clear) and is scaled by
+    * 1/255 in the program, as before (s2_dep_unorm) */
+   SGX_DBG2_DEP_F32_SCALE = BITFIELD64_BIT(8),
+   /* USSE2: an internal-register multiply of a run by an internal register as one class 0x03
+    * word of width 6 (usse2-isa.md "Class 0x03 width 6"), not class 0x01's four-lane form
+    * (s2_v4_c03_mul, s2_v4_c03_add); a probe. On the tablet (research/runs-2026-12-19/jg2 res-f)
+    * sm_jelly's colour came out wrong with it and 3D took longer: an operand reading of the
+    * oracle decode is off, and the words are no cheaper than class 0x01's */
+   SGX_DBG2_C03_FOUR = BITFIELD64_BIT(9),
+   /* USSE2: a pixel program keeps its internal-register form when it compiles, not the better of
+    * it and the form without (sgx2_compile_lowered); a probe of the four-lane words' cost */
+   SGX_DBG2_IREGS_KEEP = BITFIELD64_BIT(10),
 };
 
 static inline bool

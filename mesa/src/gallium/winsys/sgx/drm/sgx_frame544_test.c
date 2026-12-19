@@ -505,10 +505,10 @@ test_iterated(void)
       check("pctl, vec4 + vec2", sgx544_pctl_iterated(0, 6, 2, &pctl) ? pctl : ~0u, 0x1341e000);
       check("pctl, 4 temps and a vec4",
             sgx544_pctl_iterated(4, 4, 1, &pctl) ? pctl : ~0u, 0x1001e000);
-      check("pctl, 12 temps and two vec4s (20)",
-            sgx544_pctl_iterated(12, 8, 2, &pctl) ? pctl : ~0u, 0x2b41e000);
-      check("pctl, 20 temps and two vec4s (28)",
-            sgx544_pctl_iterated(20, 8, 2, &pctl) ? pctl : ~0u, 0x3b41e000);
+      check("pctl, 12 temps and two vec4s (20): the stock jellyfish's word less b17, no b25",
+            sgx544_pctl_iterated(12, 8, 2, &pctl) ? pctl : ~0u, 0x2941e000);
+      check("pctl, 20 temps and two vec4s (28): no b25 past 8",
+            sgx544_pctl_iterated(20, 8, 2, &pctl) ? pctl : ~0u, 0x3941e000);
       check("pctl, 30 temps and two vec4s (40): the window's bits, no b25",
             sgx544_pctl_iterated(30, 8, 2, &pctl) ? pctl : ~0u, 0x50816000);
       check("pctl, 24 temps and two vec4s (32): no b25 past 28",

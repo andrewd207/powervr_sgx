@@ -1760,6 +1760,24 @@ The dot's A lane selects (one per product): x, y, z, w, 4 reads zero;
 			fmad4 {DST}{WMASK}, {NEG}{BARA}{SRCA}.p{ASW}{BARA}, {BARB}i{BSEL}.p{BSW}{BARB}, {NEGC}{BARC}i{CSEL}.p{CSW}{BARC} [{FMAD_UNNAMED}]
 		</display>
 	</override>
+	<!--
+	The two-source forms (usse2-isa.md, "Class 0x03 width 2" and "width 6"; oracle,
+	2026-12-19): width 6 is dst = A * B (no C; l14-17 hold 6), width 2 dst = A + C (B's
+	fields fixed: border 7, h2 set). A, B and C as the multiply-add's; the lane mask is
+	h7-10, x to w (wmask, then h9_10).
+	-->
+	<override>
+		<expr>{W} == 6</expr>
+		<display>
+			fmul4 {DST}{WMASK}, {NEG}{BARA}{SRCA}.p{ASW}{BARA}, {BARB}i{BSEL}.p{BSW}{BARB} [{FMAD_UNNAMED}]
+		</display>
+	</override>
+	<override>
+		<expr>{W} == 2</expr>
+		<display>
+			fadd4 {DST}{WMASK}, {NEG}{BARA}{SRCA}.p{ASW}{BARA}, {NEGC}{BARC}i{CSEL}.p{CSW}{BARC} [{FMAD_UNNAMED}]
+		</display>
+	</override>
 	<display>
 		c03 {FDP_OPS} [h20_22={W} {FDP_UNNAMED}]
 	</display>
@@ -1829,9 +1847,10 @@ The dot's A lane selects (one per product): x, y, z, w, 4 reads zero;
 		<map name="AB">FIELD_GET(SGX2_ISA_PSRC_BANK_MASK, SGX2_PSRC(0))</map>
 		<map name="S0">src->sel[0]</map>
 		<map name="S1">src->sel[1]</map>
-		<map name="S2">src->sel[2]</map>
-		<map name="S3">src->sel[3]</map>
-		<map name="BORD">src->border</map>
+		<!-- forced: fmul4's display leaves out C's fields (code 6) and fadd4's B's (code 23) -->
+		<map name="S2" force="true">src->sel[2]</map>
+		<map name="S3" force="true">src->sel[3]</map>
+		<map name="BORD" force="true">src->border</map>
 		<map name="BI">src->src[1].num</map>
 		<map name="ABSA">src->src[0].abs</map>
 		<map name="NEG">src->src[0].neg</map>

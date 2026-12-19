@@ -2760,32 +2760,72 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_of_a_unit_without_words_re
 #define DEP_TEST_SMP_RETURN_U8_ALT 0x4u
 
 /* arithmetic on a dependent read's texel: the read returns it as four F32 registers (smp h12-15
- * 0xc, hardware 2026-12-18), each holding a stored byte's value 0-255, so a channel is one multiply
- * by 1/255 (two channels of a pair in one word) and nothing is unpacked */
-TEST_F(sgx2_compile_test, texture_dependent_read_arithmetic_returns_f32)
+ * 0xc, hardware 2026-12-18), one a stored byte, and nothing is unpacked. With T3 b31 on its state
+ * the values are 0-1 (hardware 2026-12-19: sgx_tri544 op=mul under SGX_DEP_FORCE, 0 of 4096
+ * pixels off), so nothing scales them; SGX_COMPILER_DEBUG2=depscale leaves b31 clear (0-255) and
+ * scales each channel by 1/255 (two channels of a pair in one word) */
+#define DEP_TEST_U8_UNORM_SCALE_IMM ", #998277249 " /* 1/255, a word's immediate */
+#define DEP_TEST_T3_WORD            3u
+#define DEP_TEST_T3_UNORM_FLAG      0x80000000u
+#define DEP_TEST_T3_UNORM_LIMM      "#3187671040 " /* 0x3e000000 with DEP_TEST_T3_UNORM_FLAG */
+
+class sgx2_dep_arith_test : public sgx2_compile_test {
+ protected:
+   std::string compile_arith(uint64_t debug2, bool state_sa)
+   {
+      static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+         {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+      };
+      nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+      nir_variable *smp = var(nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+      extra_opts.tex_bgra = 1;
+      colour(nir_fmul_imm(&b, tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)), 0.5));
+      extra_opts.dep_tex_mask = 1;
+      extra_opts.dep_tex_words = words;
+      extra_opts.debug2 = debug2;
+      if (state_sa) {
+         extra_opts.dep_state_sa = true;
+         extra_opts.uniform_immediates = true;
+      }
+      EXPECT_TRUE(compile()) << out.log;
+      std::string t = text();
+
+      EXPECT_NE(t.find("smp.2d"), std::string::npos) << t;
+      EXPECT_NE(t.find("[h12_15=12]"), std::string::npos) << t;
+      EXPECT_EQ(t.find("shr r"), std::string::npos) << t;
+      EXPECT_EQ(t.find(", #1258291200 "), std::string::npos) << t;
+      /* the texel's four registers are pa: the window covers them */
+      EXPECT_GE(out.n_pa, 4u) << t;
+      return t;
+   }
+};
+
+TEST_F(sgx2_dep_arith_test, texture_dependent_read_arithmetic_returns_f32)
 {
-   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
-   nir_variable *smp = var(nir_var_uniform,
-      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   std::string t = compile_arith(0, false);
 
-   extra_opts.tex_bgra = 1;
-   colour(nir_fmul_imm(&b, tex_of(b, smp, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0)), 0.5));
-   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
-      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
-   };
+   EXPECT_EQ(t.find(DEP_TEST_U8_UNORM_SCALE_IMM), std::string::npos) << t;
+   EXPECT_NE(t.find(DEP_TEST_T3_UNORM_LIMM), std::string::npos) << t;
+}
 
-   extra_opts.dep_tex_mask = 1;
-   extra_opts.dep_tex_words = words;
-   ASSERT_TRUE(compile()) << out.log;
-   std::string t = text();
+TEST_F(sgx2_dep_arith_test, texture_dependent_read_state_in_sa_normalised)
+{
+   std::string t = compile_arith(0, true);
 
-   EXPECT_NE(t.find("smp.2d"), std::string::npos) << t;
-   EXPECT_NE(t.find("[h12_15=12]"), std::string::npos) << t;
-   EXPECT_EQ(t.find("shr r"), std::string::npos) << t;
-   EXPECT_EQ(t.find(", #1258291200 "), std::string::npos) << t;
-   EXPECT_NE(t.find(", #998277249 "), std::string::npos) << t;
-   /* the texel's four registers are pa: the window covers them */
-   EXPECT_GE(out.n_pa, 4u) << t;
+   EXPECT_EQ(t.find(DEP_TEST_U8_UNORM_SCALE_IMM), std::string::npos) << t;
+   ASSERT_EQ(out.n_dep_sa, 4u);
+   EXPECT_EQ(out.dep_sa[DEP_TEST_T3_WORD], 0x3e000000u | DEP_TEST_T3_UNORM_FLAG);
+}
+
+TEST_F(sgx2_dep_arith_test, depscale_scales_by_1_255)
+{
+   std::string t = compile_arith(SGX_DBG2_DEP_F32_SCALE, true);
+
+   EXPECT_NE(t.find(DEP_TEST_U8_UNORM_SCALE_IMM), std::string::npos) << t;
+   ASSERT_EQ(out.n_dep_sa, 4u);
+   EXPECT_EQ(out.dep_sa[DEP_TEST_T3_WORD], 0x3e000000u);
 }
 
 /* with the U8 return asked for (h12-15 4, which returns packed U8 like 0 on the hardware) its bytes
@@ -5034,7 +5074,8 @@ class sgx2_jelly_switch_test : public sgx2_jelly_test {
       extra_opts.debug = debug | SGX_DBG_NO_DEP_TEMPS;
       /* (the word counts as these switches were measured, before dead pa, the internal
        * registers' vec3 sums and the sample without its nop: nopareuse,nov3iregs,smpnop) */
-      extra_opts.debug2 = SGX_DBG2_NO_PA_REUSE | SGX_DBG2_NO_VEC3_IREGS | SGX_DBG2_SMP_NOP;
+      extra_opts.debug2 = SGX_DBG2_NO_PA_REUSE | SGX_DBG2_NO_VEC3_IREGS | SGX_DBG2_SMP_NOP |
+                          SGX_DBG2_DEP_F32_SCALE;
       EXPECT_TRUE(compile_jellyfish(true)) << out.log;
       std::string s = text();
 
@@ -5156,7 +5197,8 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
 #define JELLY_DRV_PA 16u
 #define JELLY_DRV_WINDOW_MAX 20u /* the stock's is about 20; past 24 a dependent read slows */
 /* the form before it (SGX_COMPILER_DEBUG2=nopareuse,nov3iregs,smpnop): 20 words, 8 temporaries */
-#define JELLY_DRV_BASE_OFF (SGX_DBG2_NO_PA_REUSE | SGX_DBG2_NO_VEC3_IREGS | SGX_DBG2_SMP_NOP)
+#define JELLY_DRV_BASE_OFF (SGX_DBG2_NO_PA_REUSE | SGX_DBG2_NO_VEC3_IREGS | SGX_DBG2_SMP_NOP | \
+                            JELLY_DRV_SCALED)
 #define JELLY_DRV_BASE_WORDS_MAX 20u
 #define JELLY_DRV_BASE_TEMPS_MAX 8u
 #define JELLY_DRV_BASE_WINDOW_MAX 24u
@@ -5168,6 +5210,12 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
 #define JELLY_DRV_SMP_NOP "nop [nosched]"
 #define JELLY_DRV_NODEPTEMPS_PA 20u
 #define JELLY_DRV_FRESNEL_PA ", pa3, #0"
+/* the counts above were taken with the caustics' F32 texel scaled by 1/255 in the program; with
+ * T3 b31 (normalised, the default since jg2, 2026-12-19) its two scale words go: 17 words in all
+ * (16 and the phase word), the stock's 15 and its phase word */
+#define JELLY_DRV_SCALED SGX_DBG2_DEP_F32_SCALE
+#define JELLY_DRV_UNORM_WORDS 17u
+#define JELLY_DRV_SCALE_BITS 0x3b808081u /* 1/255, a literal the secondary writes to sa */
 
 class sgx2_jelly_driver_test : public sgx2_jelly_test {
  protected:
@@ -5195,6 +5243,14 @@ class sgx2_jelly_driver_test : public sgx2_jelly_test {
    {
       return ALIGN_POT(out.n_temps + out.n_pa, JELLY_DRV_WINDOW_ALIGN_REGS);
    }
+   /* whether 1/255 is among the program's literals in sa */
+   bool has_scale_literal() const
+   {
+      for (unsigned k = 0; k < out.n_sec_sa; k++)
+         if (out.sec_sa_node[k] < 0 && out.sec_sa[k] == JELLY_DRV_SCALE_BITS)
+            return true;
+      return false;
+   }
 };
 
 TEST_F(sgx2_jelly_driver_test, window_is_20)
@@ -5209,6 +5265,18 @@ TEST_F(sgx2_jelly_driver_test, window_is_20)
    EXPECT_LE(out.n_code, JELLY_DRV_WORDS_MAX) << s;
    EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
    EXPECT_EQ(count_of(s, JELLY_DRV_FRESNEL_PA), 1u) << s;
+   /* the texel normalised by its state (T3 b31): no scale */
+   EXPECT_EQ(out.n_code, JELLY_DRV_UNORM_WORDS) << s;
+   EXPECT_FALSE(has_scale_literal()) << s;
+}
+
+/* SGX_COMPILER_DEBUG2=depscale: the texel 0-255 and scaled, the counts as measured before */
+TEST_F(sgx2_jelly_driver_test, depscale_scales_the_texel)
+{
+   std::string s = compile_driver_form(0, JELLY_DRV_SCALED);
+
+   EXPECT_TRUE(has_scale_literal()) << s;
+   EXPECT_EQ(out.n_code, JELLY_DRV_WORDS_MAX) << s;
 }
 
 /* SGX_COMPILER_DEBUG2=nofourcost: the internal registers' form wins on words: the coordinate in
@@ -5216,7 +5284,7 @@ TEST_F(sgx2_jelly_driver_test, window_is_20)
  * wait's h11 (no reschedule) set as the word after it writes an internal register */
 TEST_F(sgx2_jelly_driver_test, nofourcost_takes_the_internal_registers)
 {
-   std::string s = compile_driver_form(0, SGX_DBG2_NO_FOUR_COST);
+   std::string s = compile_driver_form(0, SGX_DBG2_NO_FOUR_COST | JELLY_DRV_SCALED);
 
    EXPECT_EQ(count_of(s, "smp.2d r0, pa0"), 1u) << s;
    EXPECT_EQ(count_of(s, JELLY_DRV_SMP_NOP), 0u) << s;
@@ -5224,6 +5292,28 @@ TEST_F(sgx2_jelly_driver_test, nofourcost_takes_the_internal_registers)
    EXPECT_NE(count_of(s, "r120"), 0u) << s;
    EXPECT_EQ(out.n_code, JELLY_DRV_IREGS_WORDS) << s;
    EXPECT_LE(out.n_temps, JELLY_DRV_TEMPS_MAX) << s;
+   EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
+}
+
+/* nofourcost,c03four: the two sums (a run plus an internal register) as class 0x03 words of
+ * width 2 and the multiply by the colour map (pa12's run times the sum in i0) as one of
+ * width 6, all over xyz: no class 0x01 four-lane word left, the same words */
+#define JELLY_DRV_C03_MUL "fmul4 r122, pa12."
+#define JELLY_DRV_C03_ADD "fadd4 r12"
+#define JELLY_DRV_C03_ADDS 2u
+#define JELLY_DRV_C03_LANES_XYZ "[h9_10=1 h11=1]"
+/* the one class 0x01 four-lane word left: the constant times a run, no internal source */
+#define JELLY_DRV_C01_FOUR "h9_11=7"
+#define JELLY_DRV_C01_FOURS 1u
+TEST_F(sgx2_jelly_driver_test, c03four_sums_and_multiplies_in_class_03_words)
+{
+   std::string s = compile_driver_form(0, SGX_DBG2_NO_FOUR_COST | SGX_DBG2_C03_FOUR);
+
+   EXPECT_EQ(count_of(s, JELLY_DRV_C03_MUL), 1u) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_C03_ADD), JELLY_DRV_C03_ADDS) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_C03_LANES_XYZ), JELLY_DRV_C03_ADDS + 1u) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_C01_FOUR), JELLY_DRV_C01_FOURS) << s;
+   EXPECT_EQ(out.n_code, JELLY_DRV_UNORM_WORDS) << s;
    EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
 }
 
@@ -5246,7 +5336,7 @@ TEST_F(sgx2_jelly_driver_test, base_window_is_24)
  * 4 temporaries (the window 20) in the same words */
 TEST_F(sgx2_jelly_driver_test, nov3iregs_smpnop_is_dead_pa_alone)
 {
-   std::string s = compile_driver_form(0, SGX_DBG2_NO_VEC3_IREGS | SGX_DBG2_SMP_NOP);
+   std::string s = compile_driver_form(0, SGX_DBG2_NO_VEC3_IREGS | SGX_DBG2_SMP_NOP | JELLY_DRV_SCALED);
 
    EXPECT_EQ(count_of(s, JELLY_DRV_SMP_NOP), 1u) << s;
    EXPECT_EQ(count_of(s, "r120"), 0u) << s;
@@ -5258,7 +5348,7 @@ TEST_F(sgx2_jelly_driver_test, nov3iregs_smpnop_is_dead_pa_alone)
 /* SGX_COMPILER_DEBUG2=nov3iregs: the nop before the sample goes, a word fewer */
 TEST_F(sgx2_jelly_driver_test, nov3iregs_drops_only_the_nop)
 {
-   std::string s = compile_driver_form(0, SGX_DBG2_NO_VEC3_IREGS);
+   std::string s = compile_driver_form(0, SGX_DBG2_NO_VEC3_IREGS | JELLY_DRV_SCALED);
 
    EXPECT_EQ(count_of(s, JELLY_DRV_SMP_NOP), 0u) << s;
    EXPECT_EQ(count_of(s, JELLY_DRV_WDF_NOSCHED), 0u) << s;

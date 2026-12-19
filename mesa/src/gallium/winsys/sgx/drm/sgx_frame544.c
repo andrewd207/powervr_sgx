@@ -1003,6 +1003,22 @@ sgx544_vertex_task(const uint64_t *body, unsigned n, unsigned n_out, uint32_t *o
    return words;
 }
 
+unsigned
+sgx544_visible_vertex_task(uint32_t out[SGX544_VISIBLE_VTASK_WORDS])
+{
+   uint64_t body[SGX544_VISIBLE_POS_DWORDS];
+
+   for (unsigned k = 0; k < SGX544_VISIBLE_POS_DWORDS; k++) {
+      uint32_t w[2];
+
+      if (!usse2(w, "or o%u, pa%u, #0", k, k))
+         return 0;
+      body[k] = w[0] | (uint64_t)w[1] << 32;
+   }
+   return sgx544_vertex_task(body, SGX544_VISIBLE_POS_DWORDS, SGX544_VISIBLE_POS_DWORDS, out,
+                             SGX544_VISIBLE_VTASK_WORDS);
+}
+
 /* A MOVS of the TA programs: selects (0, 0, 3, 1) */
 static uint32_t
 ta_movs(unsigned src1_row, unsigned src2_row, unsigned dest)

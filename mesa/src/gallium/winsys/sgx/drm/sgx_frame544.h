@@ -391,6 +391,10 @@ unsigned sgx544_ta_empty_task(uint32_t out[SGX544_TA_EMPTY_TASK_WORDS]);
  * emit; 0 if it doesn't fit max words */
 unsigned sgx544_vertex_task(const uint64_t *body, unsigned n, unsigned n_out, uint32_t *out,
                             unsigned max);
+/* The visible-bit objects' vertex task (SGX544_VISIBLE_POS_DWORDS): the position moved from
+ * pa0-pa3 to o0-o3, wrapped as sgx544_vertex_task; its words, 0 if it doesn't assemble */
+#define SGX544_VISIBLE_VTASK_WORDS  (2u * (SGX544_TA_VERTEX_OUT_REGS + 2u))
+unsigned sgx544_visible_vertex_task(uint32_t out[SGX544_VISIBLE_VTASK_WORDS]);
 /* the working frame's two-DOUTA program */
 unsigned sgx544_ta_wk_pds(uint32_t douta0, uint32_t douta1, uint32_t task_w0,
                           uint32_t out[SGX544_TA_WK_PDS_WORDS]);

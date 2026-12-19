@@ -290,6 +290,22 @@
 #define SGX544_ISPC_OP_VAL_INCR_WRAP       6u
 #define SGX544_ISPC_OP_VAL_DECR_WRAP       7u
 #define SGX544_ISPC_FUNC_VAL_ALWAYS        7u
+/*
+ * The visible bits (STATE.md "Scissor and partial viewports"; sgx544-a31.md "Partial
+ * viewports and the scissor"): the TA clips to the guard band, not to the viewport, so a
+ * draw reaches pixels outside a partial viewport (or the scissor) unless the ISP's visible
+ * bit there is clear. A pass-type-3 ("viewport generate") object writes the bit under it and
+ * nothing else: ISP C b25-27 (the compare field) 1 sets it, 0 resets it. Every bit is set
+ * when a render starts.
+ */
+#define SGX544_ISPA_PASS_TYPE_VAL_VIEWPORT_GENERATE 3u
+#define SGX544_ISPC_FUNC_VAL_VISIBLE_RESET 0u
+#define SGX544_ISPC_FUNC_VAL_VISIBLE_SET   1u
+/* The objects' vertex program: or o<k>, pa<k>, #0 for the position's four dwords (the clip
+ * coordinates the driver gives, through the full-target viewport), then the vertex emit */
+#define SGX544_VISIBLE_POS_DWORDS          4u
+/* each object is two triangles over its rectangle, not indexed */
+#define SGX544_VISIBLE_OBJ_VERTICES        6u
 /* The vertex format: b6 a 1/w first, the TSP word count below. */
 #define SGX544_OBJ_FMT_RHW_SHIFT           6
 #define SGX544_OBJ_FMT_RHW_FLAG            BIT(SGX544_OBJ_FMT_RHW_SHIFT)

@@ -133,6 +133,8 @@ sgx544_debug_pctl_clear(void)
 #define CODE_KEY_STORE2_WORDS 5u
 /* the four dwords of a vertex stream's vec4 attribute */
 #define S544_ATTR_DWORDS 4u
+/* s544_visible: the times its two objects are recorded when they split the frame */
+#define S544_VISIBLE_TRIES 2u
 /*
  * The fetch buffer (a draw's DMAs from the vertex buffers, sgxws_draw.fetch): what an
  * attribute of n < 4 components leaves out of its vec4, at n x 16 bytes (each 16-byte
@@ -256,6 +258,13 @@ struct sgxws_544 {
    struct sgxws_rect drawn;
    bool drawn_all;
    struct sgxws_tile_mask keep;
+   /* the visible bits (s544_visible): the rectangle they are set over in this render, or every
+    * pixel (vis_all, as a render starts); the objects' programs, made once
+    * (sgxws_544_init) */
+   struct sgxws_rect vis;
+   bool vis_all;
+   unsigned renders; /* sgxws_544_begin's count: an object or a draw that split the frame */
+   struct sgxws_prog vis_vs, vis_fs;
    /* the fetch buffer (S544_FETCH_*), made at the first draw with fetches */
    struct sgxws_bo fetch_bo;
    bool told_target, told_split, told_split_depth, told_split_no_load;
@@ -314,7 +323,24 @@ sgxws_544_init(struct sgxws_ctx *c)
    s->use_end = upload(c, false, w, sgx544_end_task(w));
    s->use_ta_terminate = upload(c, true, w, sgx544_ta_terminate_task(w));
    s->use_ta_empty = upload(c, true, w, sgx544_ta_empty_task(w));
-   if (!s->use_nop || !s->use_eor || !s->use_end || !s->use_ta_terminate || !s->use_ta_empty) {
+   {
+      /* the visible-bit objects' programs: the position as given (clip coordinates through
+       * the full target's viewport); a pixel program that writes nothing, which a
+       * pass-type-3 object doesn't run */
+      uint32_t vt[SGX544_VISIBLE_VTASK_WORDS];
+      unsigned n = sgx544_visible_vertex_task(vt);
+
+      s->vis_vs = (struct sgxws_prog){
+         .vertex = true,
+         .code = n ? upload(c, true, vt, n) : 0,
+         .out_dwords = SGX544_VISIBLE_POS_DWORDS,
+         .attr_dwords = SGX544_VISIBLE_POS_DWORDS,
+         .in_dwords = SGX544_VISIBLE_POS_DWORDS,
+      };
+      s->vis_fs = (struct sgxws_prog){.code = s->use_nop};
+   }
+   if (!s->use_nop || !s->use_eor || !s->use_end || !s->use_ta_terminate || !s->use_ta_empty ||
+       !s->vis_vs.code) {
       mesa_loge("sgx: SGX544: the frame's fixed tasks didn't assemble or load");
       return -ENOMEM;
    }
@@ -372,6 +398,8 @@ sgxws_544_begin(struct sgxws_ctx *c)
    s->last_pri.n = s->last_sec.n = 0;
    s->drawn = (struct sgxws_rect){0, 0, 0, 0};
    s->drawn_all = false;
+   s->vis_all = true;
+   s->renders++;
 }
 
 bool
@@ -1592,8 +1620,114 @@ s544_fetch_streams(struct sgxws_ctx *c, const struct sgxws_draw *d, struct s544_
    return 0;
 }
 
+static int s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object);
+
+/* the rectangle a draw of state st reaches is the whole target (no state: the whole target) */
+static bool
+s544_clip_all(const struct sgxws_ctx *c, const struct sgxws_state *st)
+{
+   return !st || (!st->clip.x0 && !st->clip.y0 && st->clip.x1 >= c->rt->w &&
+                  st->clip.y1 >= c->rt->h);
+}
+
+/* the render's visible bits are set over the pixels a draw of state st reaches, and only there */
+static bool
+s544_vis_is(const struct sgxws_ctx *c, const struct sgxws_state *st)
+{
+   const struct sgxws_544 *s = c->s544;
+
+   if (s544_clip_all(c, st))
+      return s->vis_all;
+   return !s->vis_all && !memcmp(&s->vis, &st->clip, sizeof(s->vis));
+}
+
+/*
+ * One pass-type-3 object over the target's pixels [x0, x1) x [y0, y1) (SGX544_ISPC_FUNC_VAL_
+ * VISIBLE_*: set or reset the visible bits there). Its vertices are clip coordinates through
+ * the full target's viewport, two triangles; it writes no colour, depth or stencil. The
+ * frame's extent (s544_add_drawn) takes clip, the pixels of the draw it is made for.
+ */
+static int
+s544_visible_object(struct sgxws_ctx *c, unsigned func, float x0, float y0, float x1, float y1,
+                    const struct sgxws_rect *clip)
+{
+   struct sgxws_544 *s = c->s544;
+   const float w = (float)c->rt->w, h = (float)c->rt->h;
+   /* x and y in clip coordinates: the viewport below maps them back to these pixels */
+   const float cx0 = 2.0f * x0 / w - 1.0f, cx1 = 2.0f * x1 / w - 1.0f;
+   const float cy0 = 2.0f * y0 / h - 1.0f, cy1 = 2.0f * y1 / h - 1.0f;
+   const float verts[SGX544_VISIBLE_OBJ_VERTICES][SGX544_VISIBLE_POS_DWORDS] = {
+      {cx0, cy0, 0.0f, 1.0f}, {cx1, cy0, 0.0f, 1.0f}, {cx0, cy1, 0.0f, 1.0f},
+      {cx1, cy0, 0.0f, 1.0f}, {cx1, cy1, 0.0f, 1.0f}, {cx0, cy1, 0.0f, 1.0f},
+   };
+   struct sgxws_state st = {
+      .pass_type = SGX544_ISPA_PASS_TYPE_VAL_VIEWPORT_GENERATE,
+      .vp_scale = {w / 2.0f, h / 2.0f, DEPTH_RANGE_HALF},
+      .vp_translate = {w / 2.0f, h / 2.0f, DEPTH_RANGE_HALF},
+      .clip = *clip,
+      .stencil = true,
+      .ispc = {FIELD_PREP(SGX544_ISPC_FUNC_MASK, func)},
+   };
+   struct sgxws_draw d = {
+      .prim = SGXWS_TRIANGLES,
+      .count = SGX544_VISIBLE_OBJ_VERTICES,
+      .verts = (const uint32_t *)verts,
+      .vs = &s->vis_vs,
+      .fs = &s->vis_fs,
+      .state = &st,
+   };
+
+   return s544_record(c, &d, true);
+}
+
+/*
+ * Make the render's visible bits the pixels a draw of state st reaches (STATE.md "Scissor and
+ * partial viewports"; sgx544-a31.md "Partial viewports and the scissor"): reset over the whole
+ * target, then set over the rectangle; back to the whole target, one set over it. A frame
+ * split between the objects starts a render with every bit set, so both go again there.
+ */
+static int
+s544_visible(struct sgxws_ctx *c, const struct sgxws_state *st)
+{
+   struct sgxws_544 *s = c->s544;
+   const struct sgxws_rect all = {0, 0, c->rt->w, c->rt->h};
+   const struct sgxws_rect *r = s544_clip_all(c, st) ? &all : &st->clip;
+   int e = 0;
+
+   for (unsigned tries = 0; tries < S544_VISIBLE_TRIES; tries++) {
+      unsigned renders = s->renders;
+
+      if (r != &all &&
+          (e = s544_visible_object(c, SGX544_ISPC_FUNC_VAL_VISIBLE_RESET, 0.0f, 0.0f,
+                                   (float)all.x1, (float)all.y1, r)))
+         return e;
+      if ((e = s544_visible_object(c, SGX544_ISPC_FUNC_VAL_VISIBLE_SET, (float)r->x0,
+                                   (float)r->y0, (float)r->x1, (float)r->y1, r)))
+         return e;
+      if (s->renders == renders) {
+         s->vis_all = r == &all;
+         s->vis = *r;
+         return 0;
+      }
+   }
+   mesa_loge("sgx: SGX544: the visible-bit objects split the frame again: the draw may reach "
+             "pixels outside its viewport or scissor");
+   return 0;
+}
+
 int
 sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
+{
+   int e;
+
+   if (!s544_vis_is(c, d->state) && (e = s544_visible(c, d->state)))
+      return e;
+   return s544_record(c, d, false);
+}
+
+/* a draw recorded (object: one of s544_visible's, which keeps the visible bits as they are) */
+static int
+s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
 {
    struct sgxws_544 *s = c->s544;
    const struct sgxws_prog *vs = d->vs, *fs = d->fs;
@@ -1789,6 +1923,12 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       if ((e = s544_split(c)))
          return e;
       e = s544_room(c, &b, s->n_draws + 1);
+      /* the new render's visible bits are all set: the draw's own come first again */
+      if (!e && !object && !s544_vis_is(c, d->state)) {
+         if ((e = s544_visible(c, d->state)))
+            return e;
+         e = s544_room(c, &b, s->n_draws + 1);
+      }
    }
    if (e) {
       mesa_loge("sgx: SGX544: a draw of %u vertices (%u bytes) and %u indices is past what a "

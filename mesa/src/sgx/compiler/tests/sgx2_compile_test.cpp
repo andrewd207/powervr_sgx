@@ -5002,6 +5002,8 @@ class sgx2_jelly_test : public sgx2_compile_test {
       {JELLY_T0, JELLY_T1, JELLY_T2_MAP, JELLY_T3},
    };
    uint32_t time_bits = 0;
+   bool vary_sum = false; /* vAmbient + vDiffuse read as one varying (sgx_vary_sum.c) */
+   unsigned n_vary_sums = 0;
 
    /* jellyfish.frag: caustics (unit 1) at a coordinate computed from vWorld and the time,
     * colorMap (unit 0) at vTextureCoord */
@@ -5044,6 +5046,11 @@ class sgx2_jelly_test : public sgx2_compile_test {
       nir_def *rgb = nir_fmul(&b, light, nir_trim_vector(&b, map, 3));
       colour(nir_vec4(&b, nir_channel(&b, rgb, 0), nir_channel(&b, rgb, 1), nir_channel(&b, rgb, 2),
                       alpha));
+      if (vary_sum) {
+         struct sgx_vary_sum sums[SGX_MAX_VARY_SUMS];
+
+         n_vary_sums = sgx_nir_fold_varying_sums_ex(b.shader, sums, SGX_MAX_VARY_SUMS, true);
+      }
       return compile();
    }
 };
@@ -5381,6 +5388,11 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
  * gives the copy back): 16 words. The fixture keeps the copy unless a test asks for the select */
 #define JELLY_DRV_COPY SGX_DBG2_NO_FMA_VY
 #define JELLY_DRV_VY_WORDS 16u
+/* with the varying sum: two adds fewer, vAmbient's four pa gone; the products then take a
+ * pair past the texel's (six temporaries), so the window stays 20 */
+#define JELLY_DRV_SUM_WORDS 14u
+#define JELLY_DRV_SUM_PA 12u
+#define JELLY_DRV_SUM_WINDOW 20u
 #define JELLY_DRV_FRESNEL_VY "fma r0.y, pa2, pa2, "
 
 class sgx2_jelly_driver_test : public sgx2_jelly_test {
@@ -5451,6 +5463,20 @@ TEST_F(sgx2_jelly_driver_test, fresnel_square_reads_its_odd_register)
    EXPECT_EQ(out.n_pa, JELLY_DRV_PA) << s;
    EXPECT_LE(out.n_temps, JELLY_DRV_TEMPS_MAX) << s;
    EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
+}
+
+/* vAmbient and vDiffuse are read only as their sum: the vertex program writes it to vDiffuse's
+ * slot and the fragment program reads that one varying: two adds and four pa fewer */
+TEST_F(sgx2_jelly_driver_test, ambient_and_diffuse_read_as_one_varying)
+{
+   vy = true;
+   vary_sum = true;
+   std::string s = compile_driver_form(0, 0);
+
+   EXPECT_EQ(n_vary_sums, 1u);
+   EXPECT_EQ(out.n_code, JELLY_DRV_SUM_WORDS) << s;
+   EXPECT_EQ(out.n_pa, JELLY_DRV_SUM_PA) << s;
+   EXPECT_LE(window(), JELLY_DRV_SUM_WINDOW) << s;
 }
 
 /* SGX_COMPILER_DEBUG2=depscale: the texel 0-255 and scaled, the counts as measured before */

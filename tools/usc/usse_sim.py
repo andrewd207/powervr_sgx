@@ -1424,7 +1424,11 @@ def compare(code_a, code_b, disasm_tool, runs, seed, outs, consts=(None, None)):
 # four-lane words took 55.5 ms of 3D a frame at 19 words against 48.3 ms at 19 (pair words, the
 # sums in dead pa): 1.35 ms more a four-lane word, a word there being 1.2-1.4 ms. The wait's h11
 # before such a word saved 0.4 ms (55.9 without it); the nop before the sample cost nothing
-# measurable (48.3 with, 48.8 without).
+# measurable (48.3 with, 48.8 without). Again on jg2 a5 (research/runs-2026-12-19/jg2 res-f,
+# iregskeep): three class 0x01 four-lane words at 18 words took 49.98 ms against 43.35 at 17 pair
+# words, about 1.8 ms more a four-lane word past its word (1.3 ms). The class 0x03 width 2 and 6
+# words (c03four) cost about as much (51.1 ms at 19 words, one of them class 0x01) and gave a wrong
+# colour, so no four-lane form is a single word yet.
 COST_FAST_WINDOW_REGS = 36
 COST_TEX_FAST_WINDOW_REGS = 24
 COST_SLOW_WINDOW_MUL = 9 / 5

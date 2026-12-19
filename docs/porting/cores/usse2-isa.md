@@ -4281,6 +4281,27 @@ the multiply by the constant 2.0 has A in bank 1 (constant, with h17 set) with s
 h10/xyzw, B selector 3 (i3), the meaning of the constant l14-17 = 6, the role of h17, a
 direct fieldmap for l22/l26/l27, and the full lane table of the five-bit pattern codes.
 
+### Class 0x03 widths 2 and 6 on the tablet (C 2026-12-19, hardware)
+
+sm_jelly at 2048x1536 (research/runs-2026-12-19/jg2 res-f, a31-jg2 a5) with its colour sums in
+the internal registers (`SGX_COMPILER_DEBUG2=iregskeep`), then with its sum of the texel as a width-2
+word and the multiply by the colour map as a width-6 word, over xyz (`iregskeep,c03four`):
+
+| form | words | 3D ms | centre pixel |
+|---|---|---|---|
+| pair words (default) | 17 | 43.35 | 60,28,24,186 |
+| class 0x01 four-lane, three words | 18 | 49.98 | 60,28,24,186 |
+| widths 2 and 6, and one class 0x01 four-lane | 19 | 51.10 | **10,28,78,186** |
+
+The corner and quarter pixels (the background, no dependent read) matched; the centre, where
+the jellyfish is drawn, came out wrong. The words were `fadd4 r122, r4.p29, i0.p4`, `fmul4
+r120, pa12.p29, i1.p4`, each with h9_10 = 1 (xyz). Code 29 on
+A (our reading: z y x w) and the destination's lanes are the first suspects; the decode here
+is the reference compiler's words alone, so some field reading is wrong. Neither form is one
+word's cost: the class 0x01 four-lane word is about 1.8 ms past its word (1.3 ms), and the
+class 0x03 words about as much. **Open:** which field is misread; an o0 probe of one fadd4
+and one fmul4 with distinct lane values would settle it.
+
 ## Newer compilers (1.17)
 
 The tablet's compiler for this core is rev 115 of the 1.9 driver. TI ships a newer

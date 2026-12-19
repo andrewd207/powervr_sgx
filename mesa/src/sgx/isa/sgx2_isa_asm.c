@@ -912,6 +912,7 @@ static const struct {
    {"fdp3", SGX2_ISA_OPC_FDP, "D01"},    {"fdp4", SGX2_ISA_OPC_FDP, "D01"},
    {"c03", SGX2_ISA_OPC_FDP, "D01"},     {"pck", SGX2_ISA_OPC_PCK, "D12"},
    {"fmad4", SGX2_ISA_OPC_FDP, "D012"},
+   {"fmul4", SGX2_ISA_OPC_FDP, "D01"},   {"fadd4", SGX2_ISA_OPC_FDP, "D02"},
    {"vmov", SGX2_ISA_OPC_VMOV, "D12"},   {"movi", SGX2_ISA_OPC_VMOV, "D12"},
    {"sop2", SGX2_ISA_OPC_SOP2, "D12"},   {"sopwm", SGX2_ISA_OPC_SOPWM, "D12"},
    {"sop3", SGX2_ISA_OPC_SOP3, "D012"},  {"sop3l", SGX2_ISA_OPC_SOP3L, "D012"},
@@ -1099,6 +1100,44 @@ fmad_operands(struct asm_ctx *c, struct sgx2_isa_instr *I)
    return true;
 }
 
+
+/*
+ * fmul4 dst, A.p<n>, i<n>.p<n>: dst = A * B (class 0x03 width 6); fadd4 dst, A.p<n>,
+ * i<n>.p<n>: dst = A + C (width 2), C with - and | |, its code under 16. A and B as
+ * fmad4's; the mask's z and w are h9_10.
+ */
+static bool
+c03ab_operands(struct asm_ctx *c, struct sgx2_isa_instr *I)
+{
+   const bool add = I->width == SGX2_ISA_FDP_WIDTH_VAL_ADD;
+   struct sgx2_isa_src *a = &I->src[0], *x = add ? &I->src[2] : &I->src[1];
+   const unsigned width = I->width;
+   unsigned acode, xcode;
+
+   if (!pair_operand(c, a, false, "A") || a->lane != SGX2_ISA_LANE_XY ||
+       !fmad_code(c, a, "A", SGX2_ISA_FMAD_A_CODES, &acode))
+      return false;
+   if (x->file != SGX2_ISA_FILE_I || x->num >= SGX2_ISA_I_REGS || x->fmt ||
+       x->lane != SGX2_ISA_LANE_XY || (!add && x->neg))
+      return fail(c, "the second source is i0-i3 with a code (i0.p4)%s", "");
+   if (!fmad_code(c, x, add ? "C" : "B",
+                  add ? SGX2_ISA_C03_ADD_C_CODES : SGX2_ISA_FMAD_CODES, &xcode))
+      return false;
+   if (add) {
+      sgx2_isa_fmad_pack(I, acode, SGX2_ISA_C03_ADD_B_CODE_VAL, x->num, xcode, x->abs, x->neg);
+      x->file = SGX2_ISA_FILE_NONE;
+      x->num = 0;
+      x->neg = x->abs = false;
+   } else {
+      sgx2_isa_fmad_pack(I, acode, xcode, 0, SGX2_ISA_C03_MUL_C_CODE_VAL, false, false);
+      I->unnamed[SGX2_ISA_UNNAMED_C03_L29] =
+         (x->num >> SGX2_ISA_FMAD_B_REG_HIGH_SHIFT) ^ SGX2_ISA_C03_L29_VAL_USUAL;
+      x->num &= SGX2_ISA_FDP_B_VAL_MAX;
+   }
+   I->width = width;
+   a->sfx[0] = x->sfx[0] = '\0';
+   return true;
+}
 /*
  * pck / vmov dst.mask, xy.swizzle, zw; movi i<n>.mask, ...: the destination
  * is one register (r, o, pa or b3_; movi's i0-i3 is r124-r127), its suffix
@@ -1196,7 +1235,10 @@ pair_operands(struct asm_ctx *c, struct sgx2_isa_instr *I, bool movi, bool fmad)
 
    switch (sgx2_isa_opc_class(I->opc)) {
    case SGX2_ISA_CLASS_VAL_FDP:
-      if (fmad ? !fmad_operands(c, I) : !fdp_operands(c, I))
+      if (fmad && (I->width == SGX2_ISA_FDP_WIDTH_VAL_MUL || I->width == SGX2_ISA_FDP_WIDTH_VAL_ADD)) {
+         if (!c03ab_operands(c, I))
+            return false;
+      } else if (fmad ? !fmad_operands(c, I) : !fdp_operands(c, I))
          return false;
       break;
    case SGX2_ISA_CLASS_VAL_FMA:
@@ -1303,6 +1345,11 @@ parse_line(const char *line, struct sgx2_isa_instr *I, char *err,
    bool c03 = !strcmp(base, "c03"), movi = !strcmp(base, "movi"), fmad = !strcmp(base, "fmad4");
    if (!strcmp(base, "fdp4"))
       I->width = SGX2_ISA_FDP_WIDTH_VAL_DP4;
+   fmad |= !strcmp(base, "fmul4") || !strcmp(base, "fadd4");
+   if (!strcmp(base, "fmul4"))
+      I->width = SGX2_ISA_FDP_WIDTH_VAL_MUL;
+   if (!strcmp(base, "fadd4"))
+      I->width = SGX2_ISA_FDP_WIDTH_VAL_ADD;
    if (!strcmp(base, "fmad4"))
       I->width = SGX2_ISA_FDP_WIDTH_VAL_FMAD;
 

@@ -432,6 +432,13 @@ enum sgx_debug2 {
    /* USSE2: a dependent read's F32 texel comes back as 0-255 (T3 b31 clear) and is scaled by
     * 1/255 in the program, as before (s2_dep_unorm) */
    SGX_DBG2_DEP_F32_SCALE = BITFIELD64_BIT(8),
+   /* USSE2: an internal-register multiply of a run by an internal register as one class 0x03
+    * word of width 6 (usse2-isa.md "Class 0x03 width 6"), not class 0x01's four-lane form
+    * (s2_v4_c03_ab); a probe until it has run */
+   SGX_DBG2_C03_FOUR = BITFIELD64_BIT(9),
+   /* USSE2: a pixel program keeps its internal-register form when it compiles, not the better of
+    * it and the form without (sgx2_compile_lowered); a probe of the four-lane words' cost */
+   SGX_DBG2_IREGS_KEEP = BITFIELD64_BIT(10),
 };
 
 static inline bool

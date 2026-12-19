@@ -5081,6 +5081,28 @@ TEST_F(sgx2_jelly_driver_test, nofourcost_takes_the_internal_registers)
    EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
 }
 
+/* nofourcost,c03four: the two sums (a run plus an internal register) as class 0x03 words of
+ * width 2 and the multiply by the colour map (pa12's run times the sum in i0) as one of
+ * width 6, all over xyz: no class 0x01 four-lane word left, the same words */
+#define JELLY_DRV_C03_MUL "fmul4 r122, pa12."
+#define JELLY_DRV_C03_ADD "fadd4 r12"
+#define JELLY_DRV_C03_ADDS 2u
+#define JELLY_DRV_C03_LANES_XYZ "[h9_10=1 h11=1]"
+/* the one class 0x01 four-lane word left: the constant times a run, no internal source */
+#define JELLY_DRV_C01_FOUR "h9_11=7"
+#define JELLY_DRV_C01_FOURS 1u
+TEST_F(sgx2_jelly_driver_test, c03four_sums_and_multiplies_in_class_03_words)
+{
+   std::string s = compile_driver_form(0, SGX_DBG2_NO_FOUR_COST | SGX_DBG2_C03_FOUR);
+
+   EXPECT_EQ(count_of(s, JELLY_DRV_C03_MUL), 1u) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_C03_ADD), JELLY_DRV_C03_ADDS) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_C03_LANES_XYZ), JELLY_DRV_C03_ADDS + 1u) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_C01_FOUR), JELLY_DRV_C01_FOURS) << s;
+   EXPECT_EQ(out.n_code, JELLY_DRV_UNORM_WORDS) << s;
+   EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
+}
+
 /* all three off: the form before, 20 words, 8 temporaries, a window of 24 */
 TEST_F(sgx2_jelly_driver_test, base_window_is_24)
 {

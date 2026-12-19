@@ -406,7 +406,11 @@ fexp2 b3_126.y, b3_126.y
 flog2 pa0._, o2.x
 frsq r0, r0.x [l2_6=31 l13_20=255 l27_29=7 h2=1 h4_8=31 h11_22=4095 h23=0 h24_26=7]
 # class 0x03: the width codes, every field, the unnamed bits
-c03 r0, r0.xyzw, i0.xyzw [h20_22=2]
+c03 r0, r0.xyzw, i0.xyzw [h20_22=5]
+fmul4 r120, r120.p4, i1.p4 [h9_10=1 h11=1]
+fadd4 r120, r120.p4, i1.p4 [h9_10=1 h11=1]
+fadd4 o2.y, -|pa4.p19|, -|i3.p11|
+fmul4 pa0.x, -|b3_4.p0|, |i2.p20|
 fmad4 o2.y, pa4.p19, i1.p11, i1.p16
 fdp4 b3_0.y, -|o126.0567|, |i1.xyzx|
 fdp3 pa126._, b3_2.w0x5, i0.yzxz

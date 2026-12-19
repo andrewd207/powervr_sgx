@@ -133,6 +133,12 @@ FMAD_FOUR_CODES = {0: (0, 0, 0, 0), 1: (1, 1, 1, 1), 2: (2, 2, 2, 2), 3: (3, 3, 
                    4: (0, 1, 2, 3), 9: (0, 1, 3, 2), 10: (2, 0, 1, 3), 16: (1, 2, 0, 3),
                    17: (2, 3, 0, 1), 18: (0, 2, 3, 1), 27: (0, 2, 1, 3), 29: (2, 1, 0, 3)}
 FALU_ADDEND_CODE_BROADCASTS = 4  # h12-15 codes 0-3 broadcast one lane of an internal addend
+# the two-source class 0x03 forms' lane mask: x and y from the destination's lane (h7-8), z and w
+# from h9-10
+C03_LANE_MASK_X = 1
+C03_LANE_MASK_Y = 2
+C03_LANE_MASK_XY = 3
+C03_LANE_MASK_XY_BITS = 2
 
 
 def line_op(line):
@@ -464,8 +470,8 @@ class Sim:
             self.smp(a, fl)
         elif base == "movi":
             self.movi(a)
-        elif base == "fmad4":
-            self.fmad4(a, fl)
+        elif base in ("fmad4", "fmul4", "fadd4"):
+            self.fmad4(a, fl, base)
         elif base in ("fdp3", "fdp4"):
             self.fdp(base, a)
         elif base in ("flog2", "fexp2", "frsq"):
@@ -909,11 +915,13 @@ class Sim:
             raise KeyError(f"a read of i{k} before a write")
         return iv[lane]
 
-    def fmad4(self, a, fl):
+    def fmad4(self, a, fl, form="fmad4"):
         """class 0x03's staged multiply-add into a pair (usse2-isa.md, "Class 0x03 with
         h20-21 = 3"; the o0 probes): dst = A * B + C, A a four-register run from its pair,
         B and C internal registers, each source's code picking the two lanes
-        (FMAD_PAIR_CODES)."""
+        (FMAD_PAIR_CODES). The two-source forms ("Class 0x03 width 2" and "width 6";
+        oracle): fmul4 is A * B (width 6), fadd4 A + C (width 2), into an internal
+        register over the lanes h7-8 and h9-10 give (C03_LANE_MASK_*)."""
         def operand(o):
             o = o.strip()
             neg = o.startswith("-")
@@ -948,7 +956,9 @@ class Sim:
                     raise KeyError(f"fmad4 reads {bank}{n + lanes[l]} before a write")
             return abs(f(v)) if absf else f(v)
 
-        four = fl.get("h9_10") == "3"
+        four = form != "fmad4" or fl.get("h9_10") == "3"
+        if form != "fmad4":
+            return self.c03_two(a, fl, form, operand, lane)
         sa, sb, sc = operand(a[1]), operand(a[2]), operand(a[3])
         out = []
         for l in range(DOT_LANES if four else 2):
@@ -967,6 +977,36 @@ class Sim:
             return
         for l in range(2):
             self.pair_dst(a[0], l, out[l], mask=True)
+
+    def c03_two(self, a, fl, form, operand, lane):
+        """fmul4 dst, A, B and fadd4 dst, A, C (fmad4's helpers read the operands): A * B
+        with A's negate the product's, or A + C with each source's own; the lanes the mask
+        names (x, y from the destination's .x/.y, z and w from h9_10) written into the
+        internal register the destination names, the others kept."""
+        sa, sx = operand(a[1]), operand(a[2])
+        dst = a[0].strip()
+        m = re.match(r"r(\d+)(?:\.([xy]))?$", dst)
+        k = self.ireg("r", int(m.group(1))) if m else None
+        if k is None:
+            raise NotImplementedError(form + " into " + dst)
+        mask = C03_LANE_MASK_XY if not m.group(2) else (
+            C03_LANE_MASK_X if m.group(2) == "x" else C03_LANE_MASK_Y)
+        mask |= int(fl.get("h9_10", "0")) << C03_LANE_MASK_XY_BITS
+        old = self.iv.get(k) or [None] * DOT_LANES
+        out = list(old)
+        for l in range(DOT_LANES):
+            if not mask & (1 << l):
+                continue
+            x = lane(sa, l)
+            if sa[3]:
+                x = -x
+            y = lane(sx, l)
+            if form == "fmul4":
+                out[l] = b(x * y)
+            else:
+                out[l] = b(x + (-y if sx[3] else y))
+        self.iv[k] = out
+        self.iv_clobbered.discard(k)
 
     def fdp(self, base, a):
         """the dot products: A's four lanes are a pair and the next one, each product
@@ -1167,6 +1207,16 @@ SELF_TESTS = [
     ("fmad4 four lanes into i1", "fmul r120, r4, r0 [h9_11=7 h14=0]; "
      "fmad4 r122, r0.p4, i0.p4, i0.p4 [h9_10=3 h11=1]; "
      "fadd r6, r122, r122 [h12=1 h13=1 h14=0]", "r6", 0x435c0000),
+    # the two-source class 0x03 forms over xyz into i1 (oracle): its z, then 10 + it
+    ("fmul4 xyz into i1", "fmul r120, r4, r0 [h9_11=7 h14=0]; "
+     "fmul4 r122, r0.p4, i0.p4 [h9_10=1 h11=1]; fadd r6, r4, r122 [l15_17=2 h14=0]", "r6",
+     0x42c80000),
+    ("fadd4 xyz into i1", "fmul r120, r4, r0 [h9_11=7 h14=0]; "
+     "fadd4 r122, r0.p4, i0.p4 [h9_10=1 h11=1]; fadd r6, r4, r122 [l15_17=2 h14=0]", "r6",
+     0x422c0000),
+    ("fadd4 negated C", "fmul r120, r4, r0 [h9_11=7 h14=0]; "
+     "fadd4 r122, r0.p4, -i0.p4 [h9_10=1 h11=1]; fadd r6, r4, r122 [l15_17=2 h14=0]", "r6",
+     0xc1880000),
 ]] + [(name, ["limm r0, #0x3f800000", "limm r1, #0x40000000", "limm r2, #0x40400000",
              "limm r3, #0x40800000", "limm r6, #0x42c60000", "limm r7, #0x42c60000",
              "movi i0, r0.xyzw, r2", "movi i1, r2.xyzw, r0", op, "or o0, " + rd + ", #0"], want)

@@ -617,6 +617,8 @@ struct s2_ctx {
    uint8_t *iv_internal;
    unsigned *iv_last;
    int ireg_owner[S2_IREGS_POOL];
+   /* the lanes the four-lane op being emitted writes (s2_v4_emit): a vec3's xyz, else all */
+   unsigned v4_lanes;
    /* discard: compiled (not SGX_COMPILER_DEBUG=nodiscard), the program has a
     * discard, how many the shader has, and whether its body is one block */
    bool discard_on, discards, straight;
@@ -2822,12 +2824,115 @@ s2_v4_addend_code(struct s2_ins *i, unsigned code)
       !!(code & S2_V4_CODE_H15_FLAG) ^ SGX2_ISA_C01_H15_VAL_USUAL;
 }
 
+/* the five-bit code of a swizzle whose lane w is not written (a vec3's): the first code any w
+ * gives */
+static unsigned
+s2_v4_code_xyz(const uint8_t swz[S2_VEC4])
+{
+   uint8_t t[S2_VEC4];
+
+   memcpy(t, swz, sizeof(t));
+   for (unsigned w = 0; w < S2_VEC4; w++) {
+      t[S2_V4_SPARE_LANE] = w;
+      unsigned code = s2_v4_code(t, false);
+      if (code != S2_V4_CODE_NONE)
+         return code;
+   }
+   return S2_V4_CODE_NONE;
+}
+
+/* SGX_COMPILER_DEBUG2=c03four: i<dreg> = a * b as one class 0x03 word of width 6 (usse2-isa.md
+ * "Class 0x03 width 6", oracle), a a run of r, pa or sa and b an internal register, each by
+ * its five-bit code, over the lanes the op writes (s->v4_lanes). Only xyz has been seen in the
+ * reference compiler's words (h10, lane w, is open), so a four-lane op keeps class 0x01's form.
+ * False when the form cannot read them */
+static bool
+s2_v4_c03_mul(struct s2_ctx *s, unsigned dreg, struct s2_v4_src a, struct s2_v4_src b)
+{
+   if (!sgx_debug2(s->c, SGX_DBG2_C03_FOUR) || s->v4_lanes != BITFIELD_MASK(S2_V4_VEC3_COMPS))
+      return false;
+   if (a.r.file == S2_I) {
+      struct s2_v4_src t = a;
+      a = b;
+      b = t;
+   }
+   if (a.r.file == S2_I || b.r.file != S2_I || a.r.file == S2_K)
+      return false;
+   const unsigned ac = s2_v4_code_xyz(a.sel), bc = s2_v4_code_xyz(b.sel);
+   if (ac == S2_V4_CODE_NONE || bc == S2_V4_CODE_NONE)
+      return false;
+   if (a.r.file == S2_V)
+      s2_vreg(s, a.r.n)->contig = true;
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_FDP);
+   sgx2_isa_fmad_pack(&i->in, ac, bc, 0, SGX2_ISA_C03_MUL_C_CODE_VAL, false, false);
+   i->in.width = SGX2_ISA_FDP_WIDTH_VAL_MUL;
+   i->in.unnamed[SGX2_ISA_UNNAMED_C03_H11] =
+      SGX2_ISA_FMAD_H11_VAL_PROBED ^ SGX2_ISA_C03_H11_VAL_USUAL;
+   i->in.wmask = s->v4_lanes & BITFIELD_MASK(SGX2_ISA_C03_MASK_XY_BITS);
+   i->in.unnamed[SGX2_ISA_UNNAMED_C03_H9_10] =
+      (s->v4_lanes >> SGX2_ISA_C03_MASK_XY_BITS) ^ SGX2_ISA_C03_H9_10_VAL_USUAL;
+   i->dst = s2_ref(S2_I, dreg);
+   i->src[0] = a.r;
+   i->in.src[0].neg = a.neg ^ b.neg;
+   i->in.src[0].abs = a.abs;
+   i->src[1] = b.r;
+   i->in.src[1].abs = b.abs;
+   return true;
+}
+
+/* SGX_COMPILER_DEBUG2=c03four: i<dreg> = a + b (b negated for fsub) as one class 0x03 word of
+ * width 2 (usse2-isa.md "Class 0x03 width 2", oracle), one a run and the other an internal
+ * register (C), over xyz as s2_v4_c03_mul. False when the form cannot read them */
+static bool
+s2_v4_c03_add(struct s2_ctx *s, enum sgx2_isa_opc opc, unsigned dreg, struct s2_v4_src a,
+              struct s2_v4_src b)
+{
+   if (!sgx_debug2(s->c, SGX_DBG2_C03_FOUR) || s->v4_lanes != BITFIELD_MASK(S2_V4_VEC3_COMPS))
+      return false;
+   if (opc == SGX2_ISA_OPC_FSUB)
+      b.neg = !b.neg;
+   if (a.r.file == S2_I) {
+      struct s2_v4_src t = a;
+      a = b;
+      b = t;
+   }
+   if (a.r.file == S2_I || b.r.file != S2_I || a.r.file == S2_K)
+      return false;
+   const unsigned ac = s2_v4_code_xyz(a.sel), cc = s2_v4_code_xyz(b.sel);
+   if (ac == S2_V4_CODE_NONE || cc >= SGX2_ISA_C03_ADD_C_CODES)
+      return false;
+   if (a.r.file == S2_V)
+      s2_vreg(s, a.r.n)->contig = true;
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_FDP);
+   sgx2_isa_fmad_pack(&i->in, ac, SGX2_ISA_C03_ADD_B_CODE_VAL, b.r.n, cc,
+                      b.abs, b.neg);
+   i->in.width = SGX2_ISA_FDP_WIDTH_VAL_ADD;
+   i->in.unnamed[SGX2_ISA_UNNAMED_C03_H11] =
+      SGX2_ISA_FMAD_H11_VAL_PROBED ^ SGX2_ISA_C03_H11_VAL_USUAL;
+   i->in.wmask = s->v4_lanes & BITFIELD_MASK(SGX2_ISA_C03_MASK_XY_BITS);
+   i->in.unnamed[SGX2_ISA_UNNAMED_C03_H9_10] =
+      (s->v4_lanes >> SGX2_ISA_C03_MASK_XY_BITS) ^ SGX2_ISA_C03_H9_10_VAL_USUAL;
+   i->dst = s2_ref(S2_I, dreg);
+   i->src[0] = a.r;
+   i->in.src[0].neg = a.neg;
+   i->in.src[0].abs = a.abs;
+   /* B's fields hold 0 (border 7 with h2); C's register is in the selects, named here as a
+    * read of it */
+   i->src[2] = b.r;
+   return true;
+}
+
 /* class 0x01, four lanes into i<dreg>: add op b, the addend one register (its lane the code)
  * or an internal register by its code */
 static void
 s2_v4_c01_four(struct s2_ctx *s, enum sgx2_isa_opc opc, unsigned dreg, struct s2_v4_src add,
                struct s2_v4_src b)
 {
+   if (opc == SGX2_ISA_OPC_FMUL && s2_v4_c03_mul(s, dreg, add, b))
+      return;
+   if ((opc == SGX2_ISA_OPC_FADD || opc == SGX2_ISA_OPC_FSUB) &&
+       s2_v4_c03_add(s, opc, dreg, add, b))
+      return;
    if (opc == SGX2_ISA_OPC_FMUL) {
       b.neg ^= add.neg;
       add.neg = false;
@@ -3085,6 +3190,7 @@ static void
 s2_v4_emit(struct s2_ctx *s, nir_alu_instr *alu)
 {
    unsigned index = alu->instr.index;
+   s->v4_lanes = BITFIELD_MASK(alu->def.num_components == S2_V4_VEC3_COMPS ? S2_V4_VEC3_COMPS : S2_VEC4);
    struct s2_v4_plan p;
    s2_v4_plan_of(s, alu, index, &p);
    unsigned busy = 0, dreg = 0;
@@ -6514,12 +6620,17 @@ s2_cmp_unit_first(const void *a, const void *b)
  * of their own (s2_sched_keys), when sched_iregs is on (a pixel program, not
  * SGX_COMPILER_DEBUG2=nov3iregs). Before, every such word was a barrier, so a word of other
  * work (jellyfish's alpha) stayed where the internal chain began, holding its pair across the
- * texel's. A movi, a dot and class 0x03 stay barriers (their placement rules are hardware's) */
+ * texel's. The two-source class 0x03 words into one (c03four: widths 2 and 6) are scheduled the
+ * same way. A movi, a dot and the other class 0x03 forms stay barriers (their placement rules
+ * are hardware's) */
 static bool
 s2_sched_ireg_word(const struct s2_ctx *s, const struct s2_ins *i)
 {
    if (!s->sched_iregs || i->in.pred || i->in.rpt > 1)
       return false;
+   if (i->in.opc == SGX2_ISA_OPC_FDP && i->dst.file == S2_I &&
+       (i->in.width == SGX2_ISA_FDP_WIDTH_VAL_ADD || i->in.width == SGX2_ISA_FDP_WIDTH_VAL_MUL))
+      return true;
    if (i->in.opc != SGX2_ISA_OPC_FADD && i->in.opc != SGX2_ISA_OPC_FSUB &&
        i->in.opc != SGX2_ISA_OPC_FMUL)
       return false;
@@ -7744,6 +7855,9 @@ s2_inplace_ok(const struct s2_ctx *s, const struct s2_ins *i, const struct s2_vr
 {
    if (!i || i->kind != S2_INS_ALU || sgx_debug2(s->c, SGX_DBG2_NO_INPLACE))
       return false;
+   if (i->in.opc == SGX2_ISA_OPC_FDP && i->dst.file == S2_I &&
+       (i->in.width == SGX2_ISA_FDP_WIDTH_VAL_ADD || i->in.width == SGX2_ISA_FDP_WIDTH_VAL_MUL))
+      return true;
    if (i->in.opc != SGX2_ISA_OPC_FADD && i->in.opc != SGX2_ISA_OPC_FSUB &&
        i->in.opc != SGX2_ISA_OPC_FMUL && i->in.opc != SGX2_ISA_OPC_FMA)
       return false;
@@ -9329,7 +9443,7 @@ s2_encode(struct s2_ctx *s, struct s2_ins *i)
       }
    }
    /* class 0x03's B register: bit 0 in l28, bit 1 in l29 (i2 for iregs) */
-   if (sgx2_isa_is_fmad(&in) && in.src[1].file == SGX2_ISA_FILE_I) {
+   if (sgx2_isa_c03_b_internal(&in) && in.src[1].file == SGX2_ISA_FILE_I) {
       in.unnamed[SGX2_ISA_UNNAMED_C03_L29] =
          (in.src[1].num >> SGX2_ISA_FMAD_B_REG_HIGH_SHIFT) ^ SGX2_ISA_C03_L29_VAL_USUAL;
       in.src[1].num &= SGX2_ISA_FDP_B_VAL_MAX;
@@ -10852,7 +10966,8 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
 
    int ret = s2_compile_try(c, out, 0);
    /* iregs: the program without them too, the better kept */
-   if (c->stage == MESA_SHADER_FRAGMENT && s2_iregs_on(c)) {
+   if (c->stage == MESA_SHADER_FRAGMENT && s2_iregs_on(c) &&
+       !(sgx_debug2(c, SGX_DBG2_IREGS_KEEP) && !ret && !c->failed)) {
       struct sgx_shader alt = in;
       bool failed = ret || c->failed;
       c->failed = false;

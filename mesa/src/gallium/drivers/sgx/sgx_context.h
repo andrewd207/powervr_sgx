@@ -336,6 +336,12 @@ struct sgx_pipe_shader {
       uint32_t tex_read;
       /* the compiled program's shape (spec_shape): its registers, outputs, iterations */
       uint64_t shape;
+      /* the uniform components whose values changed while the program was kept (dyn[k] for
+       * k < n_dyn, n_dyn its uniform_dwords when they were marked): their value signature's
+       * classes are SGX_SPEC_CLASS_DYN, so their signs and special constants make no new
+       * template (sgx_spec_signature_build_dyn); none with SGX_DEBUG=nospecdyn */
+      uint8_t *dyn;
+      unsigned n_dyn;
       /* the compiler folded arithmetic on uniform values: its words are not just literals */
       bool uniform_folded;
       /* its values changed alone while it was folded: it is compiled from then on with the
@@ -695,7 +701,10 @@ struct sgx_context {
       unsigned spec_rebases, spec_unfolded, spec_give_ups, spec_failed_kept;
       /* pixel program variants made for another shape (sgx_pipe_shader spec_variants) */
       unsigned spec_variants;
-      uint64_t spec_compile_ns, spec_patch_ns;
+      /* programs made for a template of moving values (spec_patch_adopt: compiled for its probe
+       * values, then patched), and the probe compiles' time */
+      unsigned spec_adopts;
+      uint64_t spec_compile_ns, spec_patch_ns, spec_probe_ns;
       uint64_t zc_mapped_bytes; /* copied from buffers mapped for writes */
       unsigned blit_gpu, blit_copy, blit_cpu;
       uint64_t blit_cpu_px, blit_cpu_ns;

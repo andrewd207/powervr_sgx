@@ -222,9 +222,11 @@ sgx_stats_report(struct sgx_context *ctx)
       ctx->stats.compile_ns * ms);
    fprintf(stderr,
            "sgx stats: USSE2 programs made again for new uniform values: %u compiled (%.1f ms), "
-           "%u patched (%.1f ms), %u probe compiles, %u check failures\n",
+           "%u patched (%.1f ms), %u probe compiles (%.1f ms), %u check failures, %u made for "
+           "a template of moving values\n",
            ctx->stats.spec_compiles, ctx->stats.spec_compile_ns * ms, ctx->stats.spec_patches,
-           ctx->stats.spec_patch_ns * ms, ctx->stats.spec_probes, ctx->stats.spec_check_fails);
+           ctx->stats.spec_patch_ns * ms, ctx->stats.spec_probes, ctx->stats.spec_probe_ns * ms,
+           ctx->stats.spec_check_fails, ctx->stats.spec_adopts);
    fprintf(stderr,
            "sgx stats: USSE2 programs kept for new values: %u texture bases written to sa, "
            "%u programs made unfolded, %u gave up on templates, %u failed programs not "

@@ -75,6 +75,8 @@
 #define SGX_DEBUG_NO_STREAM_CACHE    (1ull << SGX_DEBUG_NO_STREAM_CACHE_SHIFT)
 #define SGX_DEBUG_SAMPLE_PATHS_SHIFT 59
 #define SGX_DEBUG_SAMPLE_PATHS       (1ull << SGX_DEBUG_SAMPLE_PATHS_SHIFT)
+#define SGX_DEBUG_NO_SPEC_DYN_SHIFT  61
+#define SGX_DEBUG_NO_SPEC_DYN        (1ull << SGX_DEBUG_NO_SPEC_DYN_SHIFT)
 
 extern uint64_t sgx_drv_debug;
 struct sgx_screen;

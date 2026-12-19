@@ -41,6 +41,19 @@
  * changes the code's shape, or a folded expression of values) gets no
  * template, and keeps being compiled.
  *
+ * A component whose value has changed while the program was kept is moving
+ * (sgx_pipe_shader spec.dyn): its class in the signature is
+ * SGX_SPEC_CLASS_DYN whatever its sign and whether it is a special constant,
+ * and it is its own value to the compiler.  Its probes are positive in A and
+ * negative in B, so the template's fold for it holds for both signs; a
+ * special constant patched into its limm is a value like any other.  Without
+ * this a time uniform passing 0.25, 0.5 or 0.75 and a rotation's sines
+ * changing sign each made a new signature: two probe compiles and a compile
+ * on the draw thread, a stall of 70 to 110 ms in the frame.  When such a
+ * template's shape is not the program's (the program was made for values
+ * that folded), the program is made once for the template's probe values and
+ * patched from then on.  SGX_DEBUG=nospecdyn: every value keeps its class.
+ *
  * Templates are cached per program by signature (LRU, SGX_SPEC_MAX_TEMPLATES).
  * A signature whose probes fail verification is cached as non-patchable and
  * compiled normally.  SGX_DEBUG=specpatchcheck compiles the program again for
@@ -91,6 +104,11 @@ enum sgx_spec_fold {
 #define SGX_SPEC_CLASS_OVER_MAX_POS     6u /* positive, above the gl_PointSize clamp */
 #define SGX_SPEC_CLASS_OVER_MAX_NEG     7u
 #define SGX_SPEC_CLASS_SPECIAL_FIRST    8u
+/* a component whose value has changed since the program was made (sgx_spec_signature_build_dyn):
+ * any finite normal value or special constant of either sign, its own group.  Its probes are a
+ * positive value in probe A and a negative one in probe B, so a template for it holds for both
+ * signs, and the special constants it may take are patched in as values like any other */
+#define SGX_SPEC_CLASS_DYN              0xffu
 
 /* one component of a signature: its value class and the equality class of its magnitude */
 struct sgx_spec_comp {
@@ -157,6 +175,15 @@ bool sgx_spec_value_exact(uint32_t bits);
  * many components or no memory. */
 bool sgx_spec_signature_build(const uint32_t *values, unsigned n_values,
                               struct sgx_spec_signature *sig);
+/* The same with the components dyn[k] marks (NULL: none) in SGX_SPEC_CLASS_DYN when their value
+ * is a normal number or a special constant (above gl_PointSize's clamp too when over_max_dyn),
+ * so a value set of a program whose values move is one signature whatever their signs and
+ * whichever of them pass through a special constant (a time at 0.25 or 0.5, a sine at 0 or 1).
+ * A marked component that is a denormal, an infinity or a NaN keeps its own class. */
+bool sgx_spec_signature_build_dyn(const uint32_t *values, unsigned n_values, const uint8_t *dyn,
+                                  bool over_max_dyn, struct sgx_spec_signature *sig);
+/* whether sig has a SGX_SPEC_CLASS_DYN component */
+bool sgx_spec_signature_has_dyn(const struct sgx_spec_signature *sig);
 void sgx_spec_signature_free(struct sgx_spec_signature *sig);
 bool sgx_spec_signature_equal(const struct sgx_spec_signature *a,
                               const struct sgx_spec_signature *b);

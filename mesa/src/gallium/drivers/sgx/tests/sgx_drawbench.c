@@ -961,7 +961,11 @@ frame(struct bench *bb, enum bench_scene sc, unsigned f)
  * patched program again for its values and reports if the words differ.  The value scenes
  * cover typical app uniforms: changing rotation matrices, matrices of zeros and ones, equal
  * colour channels and time uniforms; steady-state animated scenes patch nearly every draw.
- * 0 or the failures. */
+ * With dyn (moving values in a class of their own, the default), a moving value at a special
+ * constant is patched into a program that does not fold it, so the words are not compared with
+ * the compiles': specpatchcheck compares each patched program whose moving values are none of
+ * them special, and the scenes must compile no more than without dyn (*compiles_nodyn, which a
+ * run without dyn sets).  0 or the failures. */
 enum spec_check_scene {
    SPEC_CHECK_PULSAR,
    SPEC_CHECK_BUILD,
@@ -973,7 +977,7 @@ enum spec_check_scene {
 };
 
 static int
-check_spec_patch(struct bench *bb)
+check_spec_patch(struct bench *bb, bool dyn, unsigned *compiles_nodyn)
 {
    static const enum bench_scene scenes[SPEC_CHECK_SCENES] = {
       BENCH_PULSAR, BENCH_BUILD, BENCH_VALUES, BENCH_REAL, BENCH_MAT01, BENCH_FLAP,
@@ -986,7 +990,7 @@ check_spec_patch(struct bench *bb)
    unsigned check_fails = 0;
    int fails = 0;
 
-   for (unsigned mode = 0; mode < 2; mode++) {
+   for (unsigned mode = dyn ? 1 : 0; mode < 2; mode++) {
       struct sgx_context *ctx = sgx_context(bb->pipe);
 
       /* mode 0 compiles every value set (nospecpatch), mode 1 patches and checks them */
@@ -994,6 +998,10 @@ check_spec_patch(struct bench *bb)
          sgx_drv_debug = (sgx_drv_debug & ~SGX_DEBUG_NO_SPEC_PATCH) | SGX_DEBUG_SPEC_PATCH_CHECK;
       else
          sgx_drv_debug = (sgx_drv_debug & ~SGX_DEBUG_SPEC_PATCH_CHECK) | SGX_DEBUG_NO_SPEC_PATCH;
+      if (dyn)
+         sgx_drv_debug &= ~SGX_DEBUG_NO_SPEC_DYN;
+      else
+         sgx_drv_debug |= SGX_DEBUG_NO_SPEC_DYN;
       if (!make_shaders(bb))
          return 1;
       ctx->stats.spec_patches = 0;
@@ -1027,8 +1035,8 @@ check_spec_patch(struct bench *bb)
          check_fails = ctx->stats.spec_check_fails;
       }
    }
-   sgx_drv_debug &= ~(SGX_DEBUG_NO_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK);
-   if (n[0] != n[1] || memcmp(runs[0], runs[1], n[0] * sizeof(*runs[0]))) {
+   sgx_drv_debug &= ~(SGX_DEBUG_NO_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK | SGX_DEBUG_NO_SPEC_DYN);
+   if (!dyn && (n[0] != n[1] || memcmp(runs[0], runs[1], n[0] * sizeof(*runs[0])))) {
       for (unsigned i = 0; i < MIN2(n[0], n[1]); i++)
          if (runs[0][i] != runs[1][i]) {
             fprintf(stderr, "sgx_drawbench: specpatch: draw %u's %s program differs from its "
@@ -1063,6 +1071,17 @@ check_spec_patch(struct bench *bb)
          fails++;
       }
    }
+   if (dyn && compiles > *compiles_nodyn) {
+      fprintf(stderr, "sgx_drawbench: specpatch: %u compiles with moving values in a class of "
+                      "their own, %u without\n", compiles, *compiles_nodyn);
+      fails++;
+   }
+   if (!dyn)
+      *compiles_nodyn = compiles;
+   if (dyn)
+      printf("specpatch dyn: %u draws, %u patched, %u compiled (%u without), %u check "
+             "failures\n", n[1] / 2, patches, compiles, *compiles_nodyn, check_fails);
+   else
    printf("specpatch: %u draws' programs the same as compiled, %u patched, %u compiled, %u "
           "check failures\n", n[0] / 2, patches, compiles, check_fails);
    free(runs[0]);
@@ -1156,6 +1175,9 @@ check_discard_patch(struct bench *bb)
       struct sgx_context *ctx = sgx_context(p);
       void *fs;
 
+      /* (moving values at special constants are patched unfolded: SGX_DEBUG=nospecdyn for the
+       * words to match the compiles') */
+      sgx_drv_debug |= SGX_DEBUG_NO_SPEC_DYN;
       if (mode)
          sgx_drv_debug = (sgx_drv_debug & ~SGX_DEBUG_NO_SPEC_PATCH) | SGX_DEBUG_SPEC_PATCH_CHECK;
       else
@@ -1202,7 +1224,7 @@ check_discard_patch(struct bench *bb)
       p->bind_fs_state(p, bb->fs);
       p->delete_fs_state(p, fs);
    }
-   sgx_drv_debug &= ~(SGX_DEBUG_NO_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK);
+   sgx_drv_debug &= ~(SGX_DEBUG_NO_SPEC_PATCH | SGX_DEBUG_SPEC_PATCH_CHECK | SGX_DEBUG_NO_SPEC_DYN);
    p->set_constant_buffer(p, MESA_SHADER_FRAGMENT, 0, NULL);
    unsetenv("SGX_DISCARD");
    if (n[0] != n[1] || memcmp(runs[0], runs[1], n[0] * sizeof(*runs[0]))) {
@@ -1352,7 +1374,10 @@ main(int argc, char **argv)
       }
    }
    if (quick) {
-      fails += check_spec_patch(&bb);
+      unsigned compiles_nodyn = 0;
+
+      fails += check_spec_patch(&bb, false, &compiles_nodyn);
+      fails += check_spec_patch(&bb, true, &compiles_nodyn);
       fails += check_vfetch(&bb);
       fails += check_discard_patch(&bb);
    }

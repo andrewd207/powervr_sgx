@@ -5388,11 +5388,15 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
  * gives the copy back): 16 words. The fixture keeps the copy unless a test asks for the select */
 #define JELLY_DRV_COPY SGX_DBG2_NO_FMA_VY
 #define JELLY_DRV_VY_WORDS 16u
-/* with the varying sum: two adds fewer, vAmbient's four pa gone; the products then take a
- * pair past the texel's (six temporaries), so the window stays 20 */
+/* with the varying sum: two adds fewer, vAmbient's four pa gone; the colour sums then go
+ * before alpha (s2_late_again) and the products take the texel's registers: four temporaries,
+ * the window 16. Without the second late order (nolateagain), the products take a pair past
+ * the texel's and the window stays 20 */
 #define JELLY_DRV_SUM_WORDS 14u
 #define JELLY_DRV_SUM_PA 12u
-#define JELLY_DRV_SUM_WINDOW 20u
+#define JELLY_DRV_SUM_TEMPS 4u
+#define JELLY_DRV_SUM_WINDOW 16u
+#define JELLY_DRV_SUM_NOLATE_WINDOW 20u
 #define JELLY_DRV_FRESNEL_VY "fma r0.y, pa2, pa2, "
 
 class sgx2_jelly_driver_test : public sgx2_jelly_test {
@@ -5476,7 +5480,18 @@ TEST_F(sgx2_jelly_driver_test, ambient_and_diffuse_read_as_one_varying)
    EXPECT_EQ(n_vary_sums, 1u);
    EXPECT_EQ(out.n_code, JELLY_DRV_SUM_WORDS) << s;
    EXPECT_EQ(out.n_pa, JELLY_DRV_SUM_PA) << s;
+   EXPECT_EQ(out.n_temps, JELLY_DRV_SUM_TEMPS) << s;
    EXPECT_LE(window(), JELLY_DRV_SUM_WINDOW) << s;
+}
+
+TEST_F(sgx2_jelly_driver_test, ambient_and_diffuse_nolateagain_keeps_window_20)
+{
+   vy = true;
+   vary_sum = true;
+   std::string s = compile_driver_form(0, SGX_DBG2_NO_LATE_AGAIN);
+
+   EXPECT_EQ(out.n_code, JELLY_DRV_SUM_WORDS) << s;
+   EXPECT_EQ(window(), JELLY_DRV_SUM_NOLATE_WINDOW) << s;
 }
 
 /* SGX_COMPILER_DEBUG2=depscale: the texel 0-255 and scaled, the counts as measured before */

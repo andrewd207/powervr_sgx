@@ -8594,6 +8594,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: an fma writing lane 0 copies a product operand that is a pair's second register into a pair of its own, as before, not read through the operand's lane select"},
    {"novarysum", SGX_DBG2_NO_VARY_SUM,
     "the fragment program reads two float varyings it only adds as they are, as before, not one varying the vertex program writes as their sum"},
+   {"nolateagain", SGX_DBG2_NO_LATE_AGAIN,
+    "USSE2: no second late order once the copies are coalesced, as before"},
    DEBUG_NAMED_VALUE_END,
 };
 

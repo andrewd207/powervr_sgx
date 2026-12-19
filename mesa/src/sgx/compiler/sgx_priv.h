@@ -462,6 +462,8 @@ enum sgx_debug2 {
    /* the fragment program reads two float varyings it only adds as they are, as before, not
     * one varying the vertex program writes as their sum (sgx_vary_sum.c) */
    SGX_DBG2_NO_VARY_SUM = BITFIELD64_BIT(18),
+   /* USSE2: no second late order once the copies are coalesced, as before (s2_late_again) */
+   SGX_DBG2_NO_LATE_AGAIN = BITFIELD64_BIT(19),
 };
 
 static inline bool

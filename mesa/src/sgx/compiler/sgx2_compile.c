@@ -7608,6 +7608,10 @@ static unsigned s2_place(struct s2_ctx *s, bool apply);
 
 /* a run of fewer words has no order to choose */
 #define S2_SCHED_LATE_MIN_INS 2u
+/* the orders s2_late_again tries: the late order, the texel-first order */
+#define S2_LATE_AGAIN_LATE 0u
+#define S2_LATE_AGAIN_TEXEL_FIRST 1u
+#define S2_LATE_AGAIN_ORDERS 2u
 
 static void
 s2_schedule_late(struct s2_ctx *s, struct s2_ins **arr, unsigned n)
@@ -7650,6 +7654,46 @@ s2_schedule_late(struct s2_ctx *s, struct s2_ins **arr, unsigned n)
          ralloc_free(out);
       }
       start = at + 1;
+   }
+}
+
+/* texel first: after each read, the words that read its texel move up to just after the words
+ * they depend on (not past a barrier), so the texel's registers are free for what follows
+ * (jellyfish with its varying sum: the colour sums go before alpha, and the products then take
+ * the texel's registers) */
+static void
+s2_late_texel_first(struct s2_ctx *s, struct s2_ins **arr, unsigned n)
+{
+   for (unsigned k = 0; k < n; k++) {
+      if (arr[k]->kind != S2_INS_ALU || arr[k]->in.opc != SGX2_ISA_OPC_SMP ||
+          arr[k]->dst.file != S2_V)
+         continue;
+      const unsigned texel = arr[k]->dst.n;
+
+      for (unsigned j = k + 1; j < n; j++) {
+         struct s2_ins *w = arr[j];
+         bool reads = false;
+
+         if (s2_sched_barrier(s, w, true))
+            continue;
+         for (unsigned q = 0; q < ARRAY_SIZE(w->src); q++)
+            reads |= w->src[q].file == S2_V && w->src[q].n == texel;
+         if (!reads)
+            continue;
+         struct s2_sched_node b = {.ins = w};
+         s2_sched_keys(s, &b);
+         unsigned p = j;
+         while (p > k + 1 && !s2_sched_barrier(s, arr[p - 1], true)) {
+            struct s2_sched_node a = {.ins = arr[p - 1]};
+
+            s2_sched_keys(s, &a);
+            if (s2_sched_conflict(&a, &b))
+               break;
+            p--;
+         }
+         memmove(&arr[p + 1], &arr[p], sizeof(*arr) * (j - p));
+         arr[p] = w;
+      }
    }
 }
 
@@ -7738,6 +7782,49 @@ s2_schedule(struct s2_ctx *s)
    list_inithead(&s->ins);
    for (k = 0; k < n; k++)
       list_addtail(&warr[k]->link, &s->ins);
+}
+
+/*
+ * The late order again once the copies are coalesced (a copy into a pack's pair is then the
+ * word that computes the value, writing the pair itself): the order as it is, its late order
+ * and its texel-first order (s2_late_texel_first), the one the allocator places in the fewest
+ * temporaries, dead pa counted, kept. SGX_COMPILER_DEBUG2=nolateagain: not.
+ */
+static void
+s2_late_again(struct s2_ctx *s)
+{
+   if (s->c->stage != MESA_SHADER_FRAGMENT || sgx_debug2(s->c, SGX_DBG2_NO_PA_REUSE) ||
+       sgx_debug2(s->c, SGX_DBG2_NO_LATE_AGAIN) || s->n_loops || s->discards)
+      return;
+   const unsigned n = list_length(&s->ins);
+   if (n < S2_SCHED_LATE_MIN_INS)
+      return;
+   struct s2_ins **cur = ralloc_array(s->c, struct s2_ins *, n);
+   struct s2_ins **try = ralloc_array(s->c, struct s2_ins *, n);
+   unsigned k = 0;
+
+   s2_sched_key_layout(s);
+   list_for_each_entry (struct s2_ins, i, &s->ins, link)
+      cur[k++] = i;
+   unsigned top = s2_order_top(s, cur, n);
+   for (unsigned v = 0; v < S2_LATE_AGAIN_ORDERS; v++) {
+      memcpy(try, cur, sizeof(*try) * n);
+      if (v == S2_LATE_AGAIN_TEXEL_FIRST)
+         s2_late_texel_first(s, try, n);
+      else
+         s2_schedule_late(s, try, n);
+      const unsigned t = s2_order_top(s, try, n);
+      if (t < top) {
+         top = t;
+         memcpy(cur, try, sizeof(*cur) * n);
+      }
+   }
+   /* (s2_order_top leaves s->ins in the order it last placed) */
+   list_inithead(&s->ins);
+   for (k = 0; k < n; k++)
+      list_addtail(&cur[k]->link, &s->ins);
+   ralloc_free(cur);
+   ralloc_free(try);
 }
 
 /* ------------------------------------------------------------------------
@@ -11256,6 +11343,8 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
       s2_schedule(&s);
    if (!c->failed)
       s2_coalesce_copies(&s);
+   if (!c->failed)
+      s2_late_again(&s);
    if (!c->failed)
       s2_sink_wdf(&s);
    if (!c->failed)

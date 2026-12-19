@@ -85,9 +85,15 @@
 /* b25: with a second DOUTI in the stock's window of 8 (0x1341e000 against one DOUTI's
  * 0x0801e000, whatever the sets' sizes); not in its words at 40-72. Set with two or more
  * DOUTIs to 28 only: past it two DOUTIs with b25 hung at 40, 52 and 56 and ran without it
- * (the bigwin A/B, 2026-12-17), though 32 and 36 ran with it. Copied, not understood */
+ * (the bigwin A/B, 2026-12-17), though 32 and 36 ran with it. Copied, not understood.
+ * The stock's jellyfish task (four DOUTIs, a window of 20) has none of it: 0x2943e000
+ * (stock-jelly README §1). sm_jelly without it ran its 3D in 46.0 ms against 48.3 at
+ * 2048x1536, 9.70 against 9.84 at 800x600, the same pixels (jg2, 2026-12-19). So it is set
+ * only to the one window the stock was seen setting it at (SGX544_PCTL_B25_WINDOW_REGS_MAX);
+ * SGX_FS_PCTL_B25=to28 sets it to 28 as before */
 #define SGX544_PCTL_B25_SHIFT              25
 #define SGX544_PCTL_B25_FLAG               BITFIELD_BIT(SGX544_PCTL_B25_SHIFT)
+#define SGX544_PCTL_B25_WINDOW_REGS_MAX    8u
 /* the largest window that keeps the small windows' bits with one DOUTI (b13-16 ran to 20) */
 #define SGX544_PCTL_SMALL_WINDOW_REGS      20u
 /* the largest window whose two-DOUTI word is the small windows' (0x3b41e000 at 28 ran) */

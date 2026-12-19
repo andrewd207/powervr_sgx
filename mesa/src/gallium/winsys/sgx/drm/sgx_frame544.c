@@ -122,16 +122,20 @@ sgx544_pctl_word(unsigned units, unsigned n_iters)
    bool two_iters_small = n_iters > 1 &&
                           units * SGX544_PCTL_WINDOW_REGS_PER_UNIT <= SGX544_PCTL_TWO_ITERS_WINDOW_REGS;
 
-   /* two DOUTIs to 28: the small windows' two-DOUTI word (b22 b24 b25, the word that ran);
-    * past 28 the window's own bits and no b25 (with it, two DOUTIs hung at 40-56) */
+   /* two DOUTIs to 28: the small windows' two-DOUTI word (b22 b24, the word that ran), with
+    * b25 to the stock's window of 8 only (SGX544_PCTL_B25_WINDOW_REGS_MAX); past 28 the
+    * window's own bits and no b25 (with it, two DOUTIs hung at 40-56) */
    if (two_iters_small) {
       b22_24 = SGX544_PCTL_B22_24_VAL_TWO_ITERS;
       b13_16 = SGX544_PCTL_B13_16_VAL_W24;
    }
+   bool b25 = two_iters_small &&
+              units * SGX544_PCTL_WINDOW_REGS_PER_UNIT <= SGX544_PCTL_B25_WINDOW_REGS_MAX;
+
    return FIELD_PREP(SGX544_PCTL_WINDOW_MASK, units) |
           FIELD_PREP(SGX544_PCTL_B22_24_MASK, b22_24) |
           FIELD_PREP(SGX544_PCTL_B13_16_MASK, b13_16) |
-          (two_iters_small ? SGX544_PCTL_B25_FLAG : 0);
+          (b25 ? SGX544_PCTL_B25_FLAG : 0);
 }
 
 bool

@@ -67,8 +67,9 @@ sgx544_debug_pctl_or(void)
 }
 
 /*
- * SGX_FS_PCTL_B25=auto|on|off (an A/B knob): b25 of a task with two or more DOUTIs as the
- * table has it (auto: to 28 only), always (on, as before the bigwin A/B) or never (off)
+ * SGX_FS_PCTL_B25=auto|to28|on|off (an A/B knob): b25 of a task with two or more DOUTIs as
+ * the table has it (auto: to a window of 8, SGX544_PCTL_B25_WINDOW_REGS_MAX), to 28 (to28, as
+ * before the jg2 A/B), always (on, as before the bigwin A/B) or never (off)
  */
 static uint32_t
 sgx544_debug_pctl_b25(uint32_t pctl, unsigned n_iters)
@@ -81,6 +82,9 @@ sgx544_debug_pctl_b25(uint32_t pctl, unsigned n_iters)
       return pctl | SGX544_PCTL_B25_FLAG;
    if (!strcmp(v, "off"))
       return pctl & ~SGX544_PCTL_B25_FLAG;
+   if (!strcmp(v, "to28") && FIELD_GET(SGX544_PCTL_WINDOW_MASK, pctl) *
+                             SGX544_PCTL_WINDOW_REGS_PER_UNIT <= SGX544_PCTL_TWO_ITERS_WINDOW_REGS)
+      return pctl | SGX544_PCTL_B25_FLAG;
    return pctl;
 }
 

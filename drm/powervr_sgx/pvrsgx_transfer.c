@@ -677,14 +677,38 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 #define SGX544_XFER_REG_048C			0x048c
 #define SGX544_XFER_REG_0490			0x0490
 #define SGX544_XFER_REG_04CC			0x04cc
-#define SGX544_XFER_REG_04DC			0x04dc
+/*
+ * 0x04dc, written at every render kick (O, the stock render details' +0x7c;
+ * spec-speed FINDINGS.md section 1). Meaning unknown (U): stock gives 0x400 (b10)
+ * when no pixel program of the render uses temporaries, 0x200 (b9, the reset
+ * value) otherwise, and 0x008 (b3) to the system UI's renders.
+ */
+#define SGX544_CR_04DC				0x04dc
+#define SGX544_CR_04DC_B3_SHIFT			3	/* the system UI's renders */
+#define SGX544_CR_04DC_B3_FLAG			BIT(SGX544_CR_04DC_B3_SHIFT)
+#define SGX544_CR_04DC_B9_SHIFT			9	/* reset value; temporaries in a pixel program */
+#define SGX544_CR_04DC_B9_FLAG			BIT(SGX544_CR_04DC_B9_SHIFT)
+#define SGX544_CR_04DC_B10_SHIFT		10	/* no temporaries in any pixel program */
+#define SGX544_CR_04DC_B10_FLAG			BIT(SGX544_CR_04DC_B10_SHIFT)
 /* The 3D's copies of the TA's macrotile registers (pvrsgx_sgx544_tiling()). */
 #define SGX544_XFER_MTILE_X			0x0520
 #define SGX544_XFER_MTILE_Y			0x0524
 #define SGX544_XFER_MT_TILES			0x0528
 #define SGX544_XFER_STOCK_ONE_VAL		1	/* 0x048c and 0x0490 */
 #define SGX544_XFER_STOCK_04CC_VAL		0x188
-#define SGX544_XFER_STOCK_04DC_VAL		0x400
+
+/*
+ * Bring-up (SGX544): the value 0x04dc gets at every render; 0 keeps
+ * SGX544_CR_04DC_B10_FLAG (spec-speed experiment 2). Behind
+ * DRM_POWERVR_SGX_BRINGUP_PROBES: a normal build writes the flag.
+ */
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
+static unsigned int probe_04dc;
+module_param(probe_04dc, uint, 0644);
+MODULE_PARM_DESC(probe_04dc, "Bring-up (SGX544): 0x04dc's value at every render, e.g. 0x200 or 0x008 (default 0: 0x400)");
+#else
+static const unsigned int probe_04dc;
+#endif
 
 /* A render with per-core arrays: its per-frame buffer for each core's 0x050c, else 0. */
 static u32 sgx544_frame_3d(const struct pvrsgx_job *job)
@@ -741,7 +765,7 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 	sgx_wr(sdev, SGX544_XFER_REG_048C, SGX544_XFER_STOCK_ONE_VAL);
 	sgx_wr(sdev, SGX544_XFER_REG_0490, SGX544_XFER_STOCK_ONE_VAL);
 	sgx_wr(sdev, SGX544_XFER_REG_04CC, SGX544_XFER_STOCK_04CC_VAL);
-	sgx_wr(sdev, SGX544_XFER_REG_04DC, SGX544_XFER_STOCK_04DC_VAL);
+	sgx_wr(sdev, SGX544_CR_04DC, probe_04dc ? probe_04dc : SGX544_CR_04DC_B10_FLAG);
 	sgx_wr(sdev, SGX544_XFER_MTILE_X, tiling.mtile_x);
 	sgx_wr(sdev, SGX544_XFER_MTILE_Y, tiling.mtile_y);
 	sgx_wr(sdev, SGX544_XFER_MT_TILES, tiling.mt_tiles);

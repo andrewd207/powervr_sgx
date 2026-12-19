@@ -8576,6 +8576,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: leave the wait's h11 clear, whatever the word after it writes"},
    {"nofourcost", SGX_DBG2_NO_FOUR_COST,
     "USSE2: count a four-lane internal-register word as one word, not two, in choosing between programs"},
+   {"depscale", SGX_DBG2_DEP_F32_SCALE,
+    "USSE2: a dependent read's F32 texel comes back as 0-255 (T3 b31 clear) and the program scales it by 1/255, as before"},
    DEBUG_NAMED_VALUE_END,
 };
 

@@ -427,6 +427,13 @@ struct s2_layout {
 #define S2_SMP_RETURN_F16     0x8u
 #define S2_SMP_RETURN_F32     0xcu
 #define S2_DEP_F32_REGS       4u /* a texel returned as F32: one register a stored byte */
+/* T3 b31 on an F32 read's state: the floats come back normalised, 0-1, not 0-255, so the program
+ * does not scale them (the stock driver's dependent and PDS F32 reads, stock-jelly README §3;
+ * the PDS's F32 samples already set it, sgx544_tex_t3_f16). SGX_COMPILER_DEBUG2=depscale: clear,
+ * scaled by 1/255 as before */
+#define S2_DEP_T3_WORD        3u
+#define S2_DEP_T3_UNORM_SHIFT 31
+#define S2_DEP_T3_UNORM_FLAG  BITFIELD_BIT(S2_DEP_T3_UNORM_SHIFT)
 
 enum s2_val_kind {
    S2_VAL_NONE = 0,
@@ -1623,6 +1630,13 @@ s2_falu_pair(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
 #define S2_F32_2P23_NEG       (-8388608.0f)
 #define S2_U8_UNORM_SCALE     (1.0f / 255.0f)
 
+/* whether a dependent read's F32 texel comes back normalised (S2_DEP_T3_UNORM_FLAG on its state) */
+static bool
+s2_dep_unorm(const struct s2_ctx *s)
+{
+   return !sgx_debug2(s->c, SGX_DBG2_DEP_F32_SCALE);
+}
+
 static struct s2_ref
 s2_bitop(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref a, uint32_t k)
 {
@@ -1673,6 +1687,13 @@ static struct s2_ref
 s2_dep_f32_channel(struct s2_ctx *s, unsigned read, unsigned pa, unsigned byte)
 {
    int *conv = s->dep_conv[read];
+
+   /* normalised by the texture unit (S2_DEP_T3_UNORM_FLAG): the register as the read left it */
+   if (s2_dep_unorm(s)) {
+      const int tv = s->dep_tex_vreg[read];
+
+      return tv >= 0 ? s2_vref((unsigned)tv, byte) : s2_pa(s, pa + byte);
+   }
 
    if (conv[byte] < 0) {
       unsigned first = byte & ~(S2_LANES - 1);
@@ -2308,7 +2329,9 @@ s2_v4_dep_f32(const struct s2_ctx *s, nir_instr *instr)
 {
    const struct sgx_compile_options *o = s->c->opts;
 
-   if (instr->type != nir_instr_type_tex || sgx_debug2(s->c, SGX_DBG2_NO_VEC3_IREGS))
+   /* (normalised by the texture unit, it needs no scale: an F32 value like any other) */
+   if (instr->type != nir_instr_type_tex || sgx_debug2(s->c, SGX_DBG2_NO_VEC3_IREGS) ||
+       s2_dep_unorm(s))
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
 
@@ -5384,6 +5407,8 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    const bool f32 = !cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
                     !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&
                     !s2_dep_texel_is_colour(s, tex);
+   /* its state with T3's normalise bit: the floats 0-1 (s2_dep_unorm) */
+   const bool unorm = f32 && s2_dep_unorm(s);
    const unsigned regs = MAX2(coord_regs + lod_regs, f32 ? S2_DEP_F32_REGS : 0);
    /* (the smp writes its texel over pa0, so only when no varying is read after it) */
    /* (a merged PDS sample: past its iterations and texel, s2_pds_merge_pa) */
@@ -5472,6 +5497,9 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
          s->n_dep_quads++;
          s->n_dep_sa = S2_DEP_TEX_STATE_REGS * s->n_dep_quads;
       }
+      /* an F32 read's floats normalised (a packed read of the unit is unchanged by it) */
+      if (unorm)
+         s->dep_sa[S2_DEP_TEX_STATE_REGS * q + S2_DEP_T3_WORD] |= S2_DEP_T3_UNORM_FLAG;
       state = s2_ref(S2_SA, c->opts->dep_state_sa_base + S2_DEP_TEX_STATE_REGS * q);
       s->dep_sa_base = c->opts->dep_state_sa_base;
    } else if (c->opts->dep_state_in_pa) {
@@ -5485,7 +5513,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    }
    for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !c->opts->dep_state_sa; k++) {
       s2_limm(s, c->opts->dep_state_in_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
-              words[k]);
+              words[k] | (unorm && k == S2_DEP_T3_WORD ? S2_DEP_T3_UNORM_FLAG : 0));
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
 
       l->in.nosched |= !!(var & SGX_DEP_VARIANT_NOSCHED);

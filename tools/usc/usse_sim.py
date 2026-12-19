@@ -88,6 +88,12 @@ SMP_RETURN_F16 = 0x8
 SMP_RETURN_F32 = 0xc
 SMP_HASH_SEED = 0x811c9dc5
 SMP_HASH_MUL = 0x01000193
+# T3 b31 (the state's fourth word) on an F32 read: the floats come back 0-1, a byte's value over 255
+# (hardware 2026-12-19, research/runs-2026-12-19/jg2: sgx_tri544 op=mul under SGX_DEP_FORCE, 0 of
+# 4096 pixels off with no 1/255 in the program). F16 with it has not run on a dependent read
+SMP_STATE_T3 = 3
+SMP_T3_UNORM_FLAG = 1 << 31
+U8_UNORM_MAX = 255.0
 # USSE_SIM_B3_AS_SA=1: read bank 3 of a pair slot as sa (the pairsa model, which the tablet rejected)
 B3_AS_SA = os.environ.get("USSE_SIM_B3_AS_SA") == "1"
 DWORD_BYTES = 4
@@ -828,7 +834,8 @@ class Sim:
         the coordinate pair's and the state words' bits (no texture is modelled). h12-15 is the
         return format (hardware 2026-12-18): 0 or 4 the hash as one register of packed bytes,
         12 four F32 registers holding its bytes' values 0-255 (byte k in register k), 8 two
-        registers of F16 pairs of the same (bytes 0, 1 in the first). A sample also overwrites
+        registers of F16 pairs of the same (bytes 0, 1 in the first); F32 with T3 b31 on the
+        state (its fourth word) the values over 255, 0-1. A sample also overwrites
         the internal registers i0-i3."""
         m = re.match(r"([a-z]+)(\d+)$", a[1].strip())
         s = re.match(r"([a-z]+)(\d+)$", a[2].strip())
@@ -839,10 +846,12 @@ class Sim:
             for j in range(k):
                 h = ((h ^ self.r.get((bank, n + j), 0)) * SMP_HASH_MUL) & M32
         ret = int((fl or {}).get("h12_15", "0"), 0)
+        t3 = self.r.get((s.group(1), int(s.group(2)) + SMP_STATE_T3), 0)
+        unorm = U8_UNORM_MAX if t3 & SMP_T3_UNORM_FLAG else 1.0
         byte = [(h >> (8 * k)) & 0xff for k in range(4)]
         if ret == SMP_RETURN_F32:
             for k in range(4):
-                self.wr(a[0], b(float(byte[k])), k)
+                self.wr(a[0], b(float(byte[k]) / unorm), k)
         elif ret == SMP_RETURN_F16:
             for k in range(2):
                 self.wr(a[0], h16(float(byte[2 * k])) | h16(float(byte[2 * k + 1])) << 16, k)
@@ -1090,6 +1099,10 @@ SELF_TESTS = [
     ("smp f16 bytes 2, 3", ["smp.2d pa0, pa0, sa0 [h12_15=8]", "wdf", "or o0, pa1, #0"],
      h16(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 16 & 0xff)) |
      h16(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 24)) << 16),
+    # T3 b31 on the state: the F32 texel normalised, 0-1 (hardware 2026-12-19)
+    ("smp f32 normalised by T3 b31", ["limm r3, #0x80000000", "smp.2d pa0, pa0, r0 [h12_15=12]",
+                                     "wdf", "or o0, pa2, #0"],
+     b(float(smp_hash([0, 0, 0, 0, 0, 0x80000000]) >> 16 & 0xff) / 255.0)),
     # fract over a pair with h9_11 = 7, the word that ran (the compiler's S2_FFRC_*): a pair, not
     # four lanes into an internal register (2026-12-19)
     ("ffrc pair h9_11=7", ["limm r0, #0x40200000", "limm r1, #0x3fc00000",

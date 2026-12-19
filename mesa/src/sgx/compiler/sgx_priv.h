@@ -429,6 +429,9 @@ enum sgx_debug2 {
    SGX_DBG2_NO_WDF_H11 = BITFIELD64_BIT(6),
    /* USSE2: a four-lane internal-register word costs one word in choosing a program (s2_cost) */
    SGX_DBG2_NO_FOUR_COST = BITFIELD64_BIT(7),
+   /* USSE2: a dependent read's F32 texel comes back as 0-255 (T3 b31 clear) and is scaled by
+    * 1/255 in the program, as before (s2_dep_unorm) */
+   SGX_DBG2_DEP_F32_SCALE = BITFIELD64_BIT(8),
 };
 
 static inline bool

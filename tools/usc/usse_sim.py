@@ -721,7 +721,9 @@ class Sim:
         scalar_a = fl.get("h14", "1") == "0"
         a_lane = int(fl.get("h12", "0"))
         mask = int(fl.get("h7_8", str(FALU_WMASK_BOTH)))
-        four = fl.get("h9_11") in I_FOUR_H9_11
+        # (ffrc's word that ran has h9_11 = 7 over a pair, the compiler's S2_FFRC_C01_*: not four
+        # lanes into an internal register)
+        four = fl.get("h9_11") in I_FOUR_H9_11 and base != "ffrc"
         acode = (int(fl.get("h12", "0")) | int(fl.get("h13", "0")) << 1 |
                  int(fl.get("h14", "1")) << 2 | int(fl.get("h15", "0")) << 3)
         ak = self.ireg(abank, an)
@@ -1088,6 +1090,10 @@ SELF_TESTS = [
     ("smp f16 bytes 2, 3", ["smp.2d pa0, pa0, sa0 [h12_15=8]", "wdf", "or o0, pa1, #0"],
      h16(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 16 & 0xff)) |
      h16(float(smp_hash([0, 0, 0x1000, 0, 0, 0]) >> 24)) << 16),
+    # fract over a pair with h9_11 = 7, the word that ran (the compiler's S2_FFRC_*): a pair, not
+    # four lanes into an internal register (2026-12-19)
+    ("ffrc pair h9_11=7", ["limm r0, #0x40200000", "limm r1, #0x3fc00000",
+                           "ffrc r2, r0, r0 [h2=0 h9_11=7]", "or o0, r3, #0"], b(0.5)),
     ("store, load, wait", ["limm r1, #0x1234", "st.l.d sa0, #2, r1", "ld.l.d r2, sa0, #2",
                            "wdf", "or o0, r2, #0"], 0x1234),
     ("no wait", ["limm r1, #5", "st.l.d sa0, #0, r1", "ld.l.d r2, sa0, #0",
@@ -1269,7 +1275,10 @@ def self_test():
             ("cost dependent slow", cost(100, 28, True), 180.0),
             ("cost long", cost(129, 36, False), 387.0),
             ("cost three DOUTIs", cost(100, 36, False, 3), 100.0),
-            ("cost four DOUTIs", cost(100, 36, False, 4), 101.0)):
+            ("cost four DOUTIs", cost(100, 36, False, 4), 101.0),
+            ("cost four-lane words", cost(100, 24, True, 0, 5), 105.0),
+            ("four-lane word", float(is_four_lane_word("fadd r122, r120, pa4 [h9_11=7 h18=0]")), 1.0),
+            ("ffrc pair word", float(is_four_lane_word("ffrc r0, pa0, pa0 [h2=0 h9_11=7]")), 0.0)):
         ok = abs(got - want) < 1e-9
         bad += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {got:g}")
@@ -1347,6 +1356,12 @@ def compare(code_a, code_b, disasm_tool, runs, seed, outs, consts=(None, None)):
 # cost the same whatever their components (a vec2 and a vec4, one and three of them, all within
 # 0.1 ms), and a fourth costs about one word (1.3 ms, with a word 1.2 to 1.4 ms in that scene).
 # A component left out of a DOUTI saves nothing; one DOUTI fewer past three saves a word.
+# Four lanes (research/runs-2026-12-19/drd, sm_jelly at 2048x1536): a class 0x01 word over four
+# lanes of an internal register costs about two words. The dependent read's sums as five
+# four-lane words took 55.5 ms of 3D a frame at 19 words against 48.3 ms at 19 (pair words, the
+# sums in dead pa): 1.35 ms more a four-lane word, a word there being 1.2-1.4 ms. The wait's h11
+# before such a word saved 0.4 ms (55.9 without it); the nop before the sample cost nothing
+# measurable (48.3 with, 48.8 without).
 COST_FAST_WINDOW_REGS = 36
 COST_TEX_FAST_WINDOW_REGS = 24
 COST_SLOW_WINDOW_MUL = 9 / 5
@@ -1355,12 +1370,25 @@ COST_LONG_WORDS = 128
 COST_LONG_MUL = 3
 COST_FREE_DOUTIS = 3
 COST_DOUTI_WORDS = 1
+COST_FOUR_LANE_EXTRA_WORDS = 1
 
 
-def cost(words, window, dep_reads, doutis=0):
-    """the estimate for a pixel program of words at a window, with dependent reads or not, and
-    its primary program's DOUTIs (plain iterations)"""
-    c = float(words + COST_DOUTI_WORDS * max(0, doutis - COST_FREE_DOUTIS))
+def is_four_lane_word(line):
+    """a class 0x01 word over four lanes of an internal register (h9_11 3 or 7 into r120 on;
+    ffrc's word that ran has h9_11 7 over a pair)"""
+    w = line.split()
+    if len(w) < 2 or w[0].split(".")[0] not in ("fmul", "fadd", "fsub", "fmax", "fmin"):
+        return False
+    m = re.match(r"r(\d+)", w[1])
+    fl = re.search(r"h9_11=(\d+)", line)
+    return bool(m and int(m.group(1)) >= I_PAIR_FIRST_REG and fl and fl.group(1) in I_FOUR_H9_11)
+
+
+def cost(words, window, dep_reads, doutis=0, four_lane=0):
+    """the estimate for a pixel program of words at a window, with dependent reads or not, its
+    primary program's DOUTIs (plain iterations) and its four-lane internal-register words"""
+    c = float(words + COST_DOUTI_WORDS * max(0, doutis - COST_FREE_DOUTIS) +
+              COST_FOUR_LANE_EXTRA_WORDS * four_lane)
     if dep_reads and window > COST_TEX_FAST_WINDOW_REGS:
         c *= COST_TEX_SLOW_WINDOW_MUL
     if window > COST_FAST_WINDOW_REGS:
@@ -1381,7 +1409,9 @@ def main():
         text = disasm(a[0], a[1])
         words = sum(1 for l in text if l.strip() and not l.startswith("#"))
         dep = any(l.split()[0].startswith("smp") for l in text if l.split())
-        print(f"words {words} window {a[2]} dependent reads {dep}: cost {cost(words, int(a[2]), dep):.0f}")
+        four = sum(1 for l in text if is_four_lane_word(l))
+        print(f"words {words} window {a[2]} dependent reads {dep} four-lane {four}: "
+              f"cost {cost(words, int(a[2]), dep, 0, four):.0f}")
         sys.exit(0)
     if sys.argv[1:2] == ["--compare"]:
         # --compare A.code B.code DISASM [RUNS [A.consts B.consts]]

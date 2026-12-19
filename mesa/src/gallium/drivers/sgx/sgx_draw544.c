@@ -137,6 +137,39 @@ index_at(const struct pipe_draw_info *info, const void *idx, unsigned i)
    }
 }
 
+/* The smallest and largest index of a draw (the bias added), from idx (its first index). A
+ * buffer's are kept for the next draw of the same range (sgx_resource.index_bounds) while the
+ * buffer is not written: a static mesh's indices were all read again every draw
+ * before. A buffer mapped for writes, or user indices, are read each time. */
+static void
+index_bounds(const struct pipe_draw_info *info, const struct pipe_draw_start_count_bias *dr,
+             const void *idx, unsigned *lo_out, unsigned *hi_out)
+{
+   struct sgx_resource *res = info->has_user_indices ? NULL : sgx_resource(info->index.resource);
+   struct sgx_index_bounds *c = res && !res->write_maps ? &res->index_bounds : NULL;
+   unsigned lo = ~0u, hi = 0;
+
+   if (c && c->valid && c->data == res->data && c->gen == res->gen && c->start == dr->start &&
+       c->count == dr->count && c->bias == dr->index_bias && c->index_size == info->index_size) {
+      *lo_out = c->lo;
+      *hi_out = c->hi;
+      return;
+   }
+   for (unsigned i = 0; i < dr->count; i++) {
+      unsigned x = index_at(info, idx, i) + dr->index_bias;
+
+      lo = MIN2(lo, x);
+      hi = MAX2(hi, x);
+   }
+   if (c)
+      *c = (struct sgx_index_bounds){.data = res->data, .gen = res->gen, .start = dr->start,
+                                     .count = dr->count, .bias = dr->index_bias,
+                                     .index_size = info->index_size, .lo = lo, .hi = hi,
+                                     .valid = true};
+   *lo_out = lo;
+   *hi_out = hi;
+}
+
 /* A linear 2D level-0 surface the SGX544 can sample where it lies, and its row pitch in
  * texels: a render target in the texture heap (sgx_resource_target writes rows, pitch
  * align(w, 8)), or a shared/imported buffer outside it (rows stride / 4 texels apart,
@@ -766,12 +799,7 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
       if (!idx)
          return;
       idx = (const uint8_t *)idx + (size_t)dr->start * info->index_size;
-      for (unsigned i = 0; i < dr->count; i++) {
-         unsigned x = index_at(info, idx, i) + dr->index_bias;
-
-         lo = MIN2(lo, x);
-         hi = MAX2(hi, x);
-      }
+      index_bounds(info, dr, idx, &lo, &hi);
       first = lo;
       if ((uint64_t)hi - lo + 1u > SGXWS_MAX_INDICES) {
          draw_split(ctx, info, dr, tex, tex_fprint, sa_fprint);

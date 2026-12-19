@@ -455,6 +455,21 @@ enum sgx_debug2 {
     * (vec4(t.rgb, 0.6)) returns F32 and the colour is packed from it, as before, not packed U8
     * with the constant bytes masked in (s2_dep_colour_k) */
    SGX_DBG2_NO_U8_CONST = BITFIELD64_BIT(13),
+   /* USSE2: an fma writing lane 0 alone copies a product operand held in a pair's second
+    * register into a pair of its own, as before, not read through the operand's lane select
+    * (sela l18, selb l21: lane 0 reads the pair's second register; s2_pair_form) */
+   SGX_DBG2_NO_FMA_VY = BITFIELD64_BIT(17),
+   /* the fragment program reads two float varyings it only adds as they are, as before, not
+    * one varying the vertex program writes as their sum (sgx_vary_sum.c) */
+   SGX_DBG2_NO_VARY_SUM = BITFIELD64_BIT(18),
+   /* USSE2: no second late order once the copies are coalesced, as before (s2_late_again) */
+   SGX_DBG2_NO_LATE_AGAIN = BITFIELD64_BIT(19),
+   /* only sums of two whole varyings are read as one, as before, not every linear form with
+    * constant coefficients (sgx_vary_sum.c) */
+   SGX_DBG2_NO_VARY_LIN = BITFIELD64_BIT(20),
+   /* USSE2: the packing may put a varying the program samples at as it is in a set with others,
+    * as before, not in a set of its own (sgx_pack_varyings, sgx_varying.coord) */
+   SGX_DBG2_NO_COORD_SET = BITFIELD64_BIT(21),
 };
 
 static inline bool
@@ -468,6 +483,9 @@ sgx_debug2(const struct sgx_ctx *c, uint64_t flag)
 {
    return (c->debug2 & flag) != 0;
 }
+
+/* SGX_COMPILER_DEBUG2 from the environment (sgx_compile.c), for passes before sgx_compile */
+uint64_t sgx_debug2_env(void);
 
 static inline unsigned
 sgx_const_sa(const struct sgx_ctx *c, unsigned k)

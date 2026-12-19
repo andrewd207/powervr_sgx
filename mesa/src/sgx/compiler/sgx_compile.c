@@ -8590,10 +8590,27 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: only the four-lane writes and fmad4 carry h11, not every word over an internal value's life, as before"},
    {"nou8const", SGX_DBG2_NO_U8_CONST,
     "USSE2: a dependent read whose texel is the colour with constant channels (vec4(t.rgb, 0.6)) returns F32 and the colour is packed from it, as before, not packed U8 with the constant bytes masked in"},
+   {"nofmavy", SGX_DBG2_NO_FMA_VY,
+    "USSE2: an fma writing lane 0 copies a product operand that is a pair's second register into a pair of its own, as before, not read through the operand's lane select"},
+   {"novarysum", SGX_DBG2_NO_VARY_SUM,
+    "the fragment program reads two float varyings it only adds as they are, as before, not one varying the vertex program writes as their sum"},
+   {"nolateagain", SGX_DBG2_NO_LATE_AGAIN,
+    "USSE2: no second late order once the copies are coalesced, as before"},
+   {"novarylin", SGX_DBG2_NO_VARY_LIN,
+    "only sums of two whole varyings are read as one varying, as before, not every linear form of varyings with constant coefficients"},
+   {"nocoordset", SGX_DBG2_NO_COORD_SET,
+    "USSE2: the packing may put a varying the program samples a texture at as it is in a set with others, as before, not in a set of its own"},
    DEBUG_NAMED_VALUE_END,
 };
 
 DEBUG_GET_ONCE_FLAGS_OPTION(sgx_debug2, "SGX_COMPILER_DEBUG2", sgx_debug2_options, 0)
+
+/* SGX_COMPILER_DEBUG2 as the environment gives it, for passes that run before sgx_compile */
+uint64_t
+sgx_debug2_env(void)
+{
+   return debug_get_option_sgx_debug2();
+}
 
 int
 sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,

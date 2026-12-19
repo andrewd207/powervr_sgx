@@ -251,6 +251,11 @@ enum s2_sopwm_wmask {
 #define S2_FORM_VEC_FLAG BIT(SGX2_ISA_LANE_XY)
 #define S2_FORM_X_FLAG BIT(SGX2_ISA_LANE_X)
 #define S2_FORM_Y_FLAG BIT(SGX2_ISA_LANE_Y)
+/* .vy for a word writing lane 0 alone: the vector form with the source's lane select set, so
+ * lane 0 reads the pair's second register (fma's sela l18 and selb l21, hardware: usse2-isa.md
+ * "fma on hardware" F24-F29; what lane 1 then reads differs by slot, so no word writing lane 1
+ * takes it) */
+#define S2_FORM_VY_LANE0_FLAG BIT(SGX2_ISA_LANE_VY)
 /* the slot reads bank 3 as sa too (the class 0x00 srcb and addend, the class 0x01 operands and the
  * class 0x03 A: usse2-isa.md "Banks for sa, constants and immediates", from the reference
  * compiler's words, not yet on hardware; SGX_COMPILER_DEBUG=pairsa) */
@@ -841,6 +846,10 @@ s2_pair_form(const struct s2_ref r[S2_LANES], unsigned need, unsigned forms,
       unsigned form = s2_pos(f) % S2_LANES ? SGX2_ISA_LANE_Y : SGX2_ISA_LANE_X;
       if (forms & BIT(form)) {
          *lane = form;
+         return true;
+      }
+      if (form == SGX2_ISA_LANE_Y && need == BIT(0) && (forms & S2_FORM_VY_LANE0_FLAG)) {
+         *lane = SGX2_ISA_LANE_VY;
          return true;
       }
    }
@@ -2217,8 +2226,15 @@ s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
 {
    /* srca has no bank 3 (one bank bit, h2): sa goes in srcb, the addend or class 0x03's A */
    const unsigned sa = s->pair_sa ? S2_FORM_SA_FLAG : 0;
-   const struct s2_slot slot_ab = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG, .abs = true};
-   const struct s2_slot slot_b = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa, .abs = true};
+   /* (a product operand's second register read by lane 0 through its select: no copy. Pixel
+    * programs only: in jellyfish's vertex program the same reads changed the colour the tablet
+    * drew (research/runs-2026-12-19/cc, j-ab1-novs against j-ab-none), not yet understood) */
+   const unsigned vy = sgx_debug2(s->c, SGX_DBG2_NO_FMA_VY) || s->c->stage != MESA_SHADER_FRAGMENT
+                          ? 0
+                          : S2_FORM_VY_LANE0_FLAG;
+   const struct s2_slot slot_ab = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | vy, .abs = true};
+   const struct s2_slot slot_b = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa | vy,
+                                  .abs = true};
    const struct s2_slot slot_c = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa,
                                   .neg = true, .abs = true};
    if (s2_fmad4(s, d, alu, slot_b, slot_c))
@@ -7596,6 +7612,10 @@ static unsigned s2_place(struct s2_ctx *s, bool apply);
 
 /* a run of fewer words has no order to choose */
 #define S2_SCHED_LATE_MIN_INS 2u
+/* the orders s2_late_again tries: the late order, the texel-first order */
+#define S2_LATE_AGAIN_LATE 0u
+#define S2_LATE_AGAIN_TEXEL_FIRST 1u
+#define S2_LATE_AGAIN_ORDERS 2u
 
 static void
 s2_schedule_late(struct s2_ctx *s, struct s2_ins **arr, unsigned n)
@@ -7638,6 +7658,46 @@ s2_schedule_late(struct s2_ctx *s, struct s2_ins **arr, unsigned n)
          ralloc_free(out);
       }
       start = at + 1;
+   }
+}
+
+/* texel first: after each read, the words that read its texel move up to just after the words
+ * they depend on (not past a barrier), so the texel's registers are free for what follows
+ * (jellyfish with its varying sum: the colour sums go before alpha, and the products then take
+ * the texel's registers) */
+static void
+s2_late_texel_first(struct s2_ctx *s, struct s2_ins **arr, unsigned n)
+{
+   for (unsigned k = 0; k < n; k++) {
+      if (arr[k]->kind != S2_INS_ALU || arr[k]->in.opc != SGX2_ISA_OPC_SMP ||
+          arr[k]->dst.file != S2_V)
+         continue;
+      const unsigned texel = arr[k]->dst.n;
+
+      for (unsigned j = k + 1; j < n; j++) {
+         struct s2_ins *w = arr[j];
+         bool reads = false;
+
+         if (s2_sched_barrier(s, w, true))
+            continue;
+         for (unsigned q = 0; q < ARRAY_SIZE(w->src); q++)
+            reads |= w->src[q].file == S2_V && w->src[q].n == texel;
+         if (!reads)
+            continue;
+         struct s2_sched_node b = {.ins = w};
+         s2_sched_keys(s, &b);
+         unsigned p = j;
+         while (p > k + 1 && !s2_sched_barrier(s, arr[p - 1], true)) {
+            struct s2_sched_node a = {.ins = arr[p - 1]};
+
+            s2_sched_keys(s, &a);
+            if (s2_sched_conflict(&a, &b))
+               break;
+            p--;
+         }
+         memmove(&arr[p + 1], &arr[p], sizeof(*arr) * (j - p));
+         arr[p] = w;
+      }
    }
 }
 
@@ -7726,6 +7786,49 @@ s2_schedule(struct s2_ctx *s)
    list_inithead(&s->ins);
    for (k = 0; k < n; k++)
       list_addtail(&warr[k]->link, &s->ins);
+}
+
+/*
+ * The late order again once the copies are coalesced (a copy into a pack's pair is then the
+ * word that computes the value, writing the pair itself): the order as it is, its late order
+ * and its texel-first order (s2_late_texel_first), the one the allocator places in the fewest
+ * temporaries, dead pa counted, kept. SGX_COMPILER_DEBUG2=nolateagain: not.
+ */
+static void
+s2_late_again(struct s2_ctx *s)
+{
+   if (s->c->stage != MESA_SHADER_FRAGMENT || sgx_debug2(s->c, SGX_DBG2_NO_PA_REUSE) ||
+       sgx_debug2(s->c, SGX_DBG2_NO_LATE_AGAIN) || s->n_loops || s->discards)
+      return;
+   const unsigned n = list_length(&s->ins);
+   if (n < S2_SCHED_LATE_MIN_INS)
+      return;
+   struct s2_ins **cur = ralloc_array(s->c, struct s2_ins *, n);
+   struct s2_ins **try = ralloc_array(s->c, struct s2_ins *, n);
+   unsigned k = 0;
+
+   s2_sched_key_layout(s);
+   list_for_each_entry (struct s2_ins, i, &s->ins, link)
+      cur[k++] = i;
+   unsigned top = s2_order_top(s, cur, n);
+   for (unsigned v = 0; v < S2_LATE_AGAIN_ORDERS; v++) {
+      memcpy(try, cur, sizeof(*try) * n);
+      if (v == S2_LATE_AGAIN_TEXEL_FIRST)
+         s2_late_texel_first(s, try, n);
+      else
+         s2_schedule_late(s, try, n);
+      const unsigned t = s2_order_top(s, try, n);
+      if (t < top) {
+         top = t;
+         memcpy(cur, try, sizeof(*cur) * n);
+      }
+   }
+   /* (s2_order_top leaves s->ins in the order it last placed) */
+   list_inithead(&s->ins);
+   for (k = 0; k < n; k++)
+      list_addtail(&cur[k]->link, &s->ins);
+   ralloc_free(cur);
+   ralloc_free(try);
 }
 
 /* ------------------------------------------------------------------------
@@ -8209,6 +8312,9 @@ s2_float_lane_reads(const struct s2_ins *i, unsigned k, unsigned l)
       return 0;
    case SGX2_ISA_LANE_Y:
       return 1;
+   case SGX2_ISA_LANE_VY:
+      /* (fma's sela and selb: lane 0 reads the second register; lane 1 not modelled here) */
+      return i->in.opc == SGX2_ISA_OPC_FMA && l == 0 ? 1 : S2_LANE_UNKNOWN;
    default:
       return S2_LANE_UNKNOWN;
    }
@@ -9559,11 +9665,15 @@ s2_coal_to_lane1(struct s2_ins *w)
    if (w->in.opc == SGX2_ISA_OPC_FMA) {
       for (unsigned k = 0; k < ARRAY_SIZE(w->src); k++)
          if (w->in.src[k].lane != SGX2_ISA_LANE_XY && w->in.src[k].lane != SGX2_ISA_LANE_X &&
-             w->in.src[k].lane != SGX2_ISA_LANE_Y)
+             w->in.src[k].lane != SGX2_ISA_LANE_Y && w->in.src[k].lane != SGX2_ISA_LANE_VY)
             return false;
-      for (unsigned k = 0; k < ARRAY_SIZE(w->src); k++)
+      for (unsigned k = 0; k < ARRAY_SIZE(w->src); k++) {
          if (w->in.src[k].lane == SGX2_ISA_LANE_XY)
             w->in.src[k].lane = SGX2_ISA_LANE_X;
+         /* (lane 0 read the pair's second register by its select: lane 1's own read) */
+         else if (w->in.src[k].lane == SGX2_ISA_LANE_VY)
+            w->in.src[k].lane = SGX2_ISA_LANE_XY;
+      }
       return true;
    }
    /* class 0x01: srcb a pair or a broadcast (not a run), the addend per lane or one register */
@@ -11237,6 +11347,8 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
       s2_schedule(&s);
    if (!c->failed)
       s2_coalesce_copies(&s);
+   if (!c->failed)
+      s2_late_again(&s);
    if (!c->failed)
       s2_sink_wdf(&s);
    if (!c->failed)

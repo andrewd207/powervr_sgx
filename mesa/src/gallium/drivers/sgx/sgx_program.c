@@ -1689,6 +1689,7 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
       v->location = var->data.location;
       v->bits = glsl_base_type_is_integer(glsl_get_base_type(t)) &&
                 sgx_bitcast_carrier(nir, var);
+      v->coord = nir->info.stage == MESA_SHADER_FRAGMENT && sgx_frag_input_is_coord(nir, var);
       v->precision = var->data.precision;
       v->noperspective =
          var->data.interpolation == INTERP_MODE_NOPERSPECTIVE;
@@ -1813,7 +1814,8 @@ static bool
 same_varyings(const struct sgx_varyings *a, const struct sgx_varyings *b)
 {
    if (a->n != b->n || a->colour != b->colour ||
-       memcmp(a->set_comps, b->set_comps, sizeof(a->set_comps)))
+       memcmp(a->set_comps, b->set_comps, sizeof(a->set_comps)) ||
+       a->n_sum != b->n_sum || memcmp(a->sum, b->sum, a->n_sum * sizeof(a->sum[0])))
       return false;
    for (unsigned i = 0; i < a->n; i++) {
       const struct sgx_varying *x = &a->v[i], *y = &b->v[i];
@@ -6231,6 +6233,14 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       so->vertex_id_int = vid.ints;
    }
    NIR_PASS(_, nir, nir_opt_dce);
+   /* varying sums: the fragment program decides which two varyings it reads only as their sum
+    * (sgx_vary_sum.c), and its layout carries them to the vertex program, which writes the sum */
+   struct sgx_vary_sum sums[SGX_MAX_VARY_SUMS];
+   unsigned n_sum = 0;
+   if (vertex)
+      sgx_nir_apply_varying_sums(nir, fs_vary);
+   else if (!screen->core->host_tiled && screen->core->usse == SGX_USSE2)
+      n_sum = sgx_nir_fold_varying_sums(nir, sums, ARRAY_SIZE(sums));
    if (vertex)
       so->flat_inputs = flat_only_inputs(nir, fs_vary);
    remap_legacy_varyings(nir, fs_vary);
@@ -6248,6 +6258,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    assign_varyings(nir, &vary, false, !screen->core->host_tiled,
                    screen->core->host_tiled || nir->info.separate_shader,
                    screen->core->usse == SGX_USSE2);
+   vary.n_sum = n_sum;
+   memcpy(vary.sum, sums, n_sum * sizeof(sums[0]));
    bool sprite = fs_vary && fs_vary->point_size;
    if (fs_vary) {
       bool psize = vary.point_size;

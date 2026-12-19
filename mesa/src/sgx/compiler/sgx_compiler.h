@@ -452,6 +452,10 @@ struct sgx_varying {
    bool bits;
    /* the varying slot, for the compiler to look bits up from the layout */
    unsigned location;
+   /* the fragment program samples a texture at this varying as it is (a whole 2D or cube
+    * coordinate, which the PDS can iterate and sample itself): the USSE2 packing gives it a set
+    * of its own (sgx_pack_varyings) */
+   bool coord;
 };
 
 /* noperspective: the vertex shader writes v * w (gl_Position.w) and w
@@ -460,6 +464,22 @@ struct sgx_varying {
  * layout needs this varying (high precision, one component) whenever a
  * varying is noperspective */
 #define SGX_NOPERSPECTIVE_W "sgx_w"
+
+/* a varying component the fragment program reads as a linear form of the vertex program's
+ * outputs (sgx_nir_fold_varying_sums): the vertex program writes k + the sum of coef * output
+ * component there, and the outputs the forms name are not laid out */
+#define SGX_MAX_VARY_SUMS 8
+#define SGX_MAX_VARY_SUM_TERMS 4
+struct sgx_vary_sum_term {
+   uint8_t slot, comp; /* VARYING_SLOT_*, component */
+   float coef;
+};
+struct sgx_vary_sum {
+   uint8_t slot, comp; /* the component the fragment program reads */
+   uint8_t n_terms;
+   float k;
+   struct sgx_vary_sum_term term[SGX_MAX_VARY_SUM_TERMS];
+};
 
 struct sgx_varyings {
    unsigned n;
@@ -474,6 +494,9 @@ struct sgx_varyings {
    unsigned set_comps[SGX_MAX_SETS];
    /* the varyings don't fit the ten sets of four, packed (sgx_pack_varyings) */
    bool overflow;
+   /* the fragment layout's varying sums, for the vertex program (sgx_nir_apply_varying_sums) */
+   unsigned n_sum;
+   struct sgx_vary_sum sum[SGX_MAX_VARY_SUMS];
 };
 
 /* where the driver puts what the program reads (the USP's lists, decoded) */
@@ -778,6 +801,27 @@ bool sgx_pack_varyings(struct sgx_varyings *v, bool pack_shared);
  * an interpolateAt). 0: nothing reads it. The USSE2 layout lays a varying out only to its last
  * read component (sgx_program.c assign_varyings_pass) */
 uint8_t sgx_frag_input_comps_read(struct nir_shader *nir, struct nir_variable *var);
+/* whether the fragment program samples a texture at var as it is: a 2D or cube read whose
+ * coordinate is a load of the whole variable (sgx_vary_sum.c; sgx_varying.coord) */
+bool sgx_frag_input_is_coord(struct nir_shader *nir, const struct nir_variable *var);
+
+/* Varying sums (sgx_vary_sum.c). In the fragment shader, before the layout: float varyings the
+ * program reads through linear arithmetic with constant coefficients (vAmbient + vDiffuse,
+ * vWorld.z - vWorld.y) are read as the forms instead, new varyings the vertex program writes;
+ * the varyings they name are no longer read. The forms go to sums (at most max), their count
+ * returned; none with SGX_COMPILER_DEBUG2=novarysum, only sums of two whole varyings with
+ * novarylin; the _ex form takes the mode. The vertex shader compiled to that layout writes them
+ * (sgx_nir_apply_varying_sums, before its layout): true if it changed. */
+enum sgx_vary_sum_mode {
+   SGX_VARY_SUM_OFF,
+   SGX_VARY_SUM_PAIRS,  /* a + b of two whole varyings */
+   SGX_VARY_SUM_LINEAR, /* any linear form */
+};
+unsigned sgx_nir_fold_varying_sums(struct nir_shader *fs, struct sgx_vary_sum *sums,
+                                   unsigned max);
+unsigned sgx_nir_fold_varying_sums_ex(struct nir_shader *fs, struct sgx_vary_sum *sums,
+                                      unsigned max, enum sgx_vary_sum_mode mode);
+bool sgx_nir_apply_varying_sums(struct nir_shader *vs, const struct sgx_varyings *fs_vary);
 
 /* GL user clip planes per pixel: discard where any plane in ucp_enables
  * has a negative distance. The distances are the vertex shader's clip

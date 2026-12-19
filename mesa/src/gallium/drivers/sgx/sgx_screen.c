@@ -129,6 +129,8 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
     "SGX544: build every frame's region array afresh, not keep the last frame's when the target's tiles, the streams' place and the TA stage are the same"},
    {"nostreamcache", SGX_DEBUG_NO_STREAM_CACHE,
     "SGX544: build every frame's tile streams afresh, not keep the last frame's when their count and the object's place are the same"},
+   {"samplepaths", SGX_DEBUG_SAMPLE_PATHS,
+    "SGX544: print the path each render target or linear buffer is sampled by (in place, with its layout, or through a twiddled CPU copy, and why), once a resource and path; a line to stderr on the draw path, so not by default: a write to a log on slow storage can block the frame for seconds"},
    {"flushrt", SGX_DEBUG_FLUSH_RT,
     "send SGX_FLUSH_HW_RENDER_TARGET at a target's destruction (hangs a srvinit microkernel)"},
    DEBUG_NAMED_VALUE_END};

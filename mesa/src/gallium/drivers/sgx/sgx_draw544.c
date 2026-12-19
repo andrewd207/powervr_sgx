@@ -195,11 +195,17 @@ enum sgx544_sample_path {
    SGX544_SAMPLE_PATH_OTHER,
 };
 
-/* Log once each path a linear/shared resource is sampled by (again only if the path changes). */
+/* SGX_DEBUG=samplepaths: log once each path a linear/shared resource is sampled by (again only
+ * if the path changes). Not by default: it runs on the draw path, and when stderr is a file on
+ * ext4 on the SD card, the write waits out a journal commit (do_get_write_access) whenever one is
+ * under way: 0.4 to 3.5 s with the GPU idle, once each run of the jellyfish scene, whose 32
+ * caustic textures each printed a line in the first 64 frames. */
 static void
 log_sample544(struct sgx_resource *res, const struct pipe_sampler_state *ss,
               bool in_place, unsigned layout, unsigned pitch, const char *refusal)
 {
+   if (!(sgx_drv_debug & SGX_DEBUG_SAMPLE_PATHS))
+      return;
    const struct pipe_resource *p = &res->base;
    uint8_t path = !in_place ? SGX544_SAMPLE_PATH_COPY
                   : layout == SGX544_T1_LAYOUT_VAL_LINEAR ? SGX544_SAMPLE_PATH_LINEAR

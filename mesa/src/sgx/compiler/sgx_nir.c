@@ -446,6 +446,7 @@ sgx_assign_varyings(nir_shader *nir, bool vertex, struct sgx_varyings *out)
       v->bits = glsl_base_type_is_integer(glsl_get_base_type(e)) &&
                 sgx_bitcast_carrier(nir, var);
       v->rows = len * cols;
+      v->coord = !vertex && sgx_frag_input_is_coord(nir, var);
       v->comps = glsl_get_vector_elements(e);
       v->precision = var->data.precision;
       if (glsl_base_type_is_integer(glsl_get_base_type(e)) &&
@@ -549,6 +550,9 @@ sgx_pack_varyings(struct sgx_varyings *out, bool pack_shared)
        * Deterministic in the list, so both stages agree. */
       uint8_t used[SGX_MAX_SETS] = {0};
       unsigned idx[ARRAY_SIZE(out->v)];
+      /* a set a sampled coordinate has to itself (sgx_varying.coord) */
+      bool alone[SGX_MAX_SETS] = {false};
+      const bool coord_sets = !(sgx_debug2_env() & SGX_DBG2_NO_COORD_SET);
       unsigned n = out->n;
 
       for (unsigned i = 0; i < n; i++)
@@ -590,6 +594,8 @@ sgx_pack_varyings(struct sgx_varyings *out, bool pack_shared)
                for (unsigned r = 0; r < v->rows && ok; r++) {
                   uint8_t before = used[s + r];
                   ok = !(before & (mask << c));
+                  if (coord_sets)
+                     ok &= !alone[s + r] && (!v->coord || (!before && !c));
                   delta += vary_set_cost(before | (mask << c)) -
                            vary_set_cost(before);
                }
@@ -609,8 +615,10 @@ sgx_pack_varyings(struct sgx_varyings *out, bool pack_shared)
             return false;
          v->set = (unsigned)best_s;
          v->comp = (unsigned)best_c;
-         for (unsigned r = 0; r < v->rows; r++)
+         for (unsigned r = 0; r < v->rows; r++) {
             used[v->set + r] |= mask << v->comp;
+            alone[v->set + r] |= coord_sets && v->coord;
+         }
       }
       memset(out->set_comps, 0, sizeof(out->set_comps));
       for (unsigned k = 0; k < SGX_MAX_SETS; k++) {

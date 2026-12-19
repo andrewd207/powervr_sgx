@@ -464,6 +464,12 @@ enum sgx_debug2 {
    SGX_DBG2_NO_VARY_SUM = BITFIELD64_BIT(18),
    /* USSE2: no second late order once the copies are coalesced, as before (s2_late_again) */
    SGX_DBG2_NO_LATE_AGAIN = BITFIELD64_BIT(19),
+   /* only sums of two whole varyings are read as one, as before, not every linear form with
+    * constant coefficients (sgx_vary_sum.c) */
+   SGX_DBG2_NO_VARY_LIN = BITFIELD64_BIT(20),
+   /* USSE2: the packing may put a varying the program samples at as it is in a set with others,
+    * as before, not in a set of its own (sgx_pack_varyings, sgx_varying.coord) */
+   SGX_DBG2_NO_COORD_SET = BITFIELD64_BIT(21),
 };
 
 static inline bool

@@ -1689,6 +1689,7 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
       v->location = var->data.location;
       v->bits = glsl_base_type_is_integer(glsl_get_base_type(t)) &&
                 sgx_bitcast_carrier(nir, var);
+      v->coord = nir->info.stage == MESA_SHADER_FRAGMENT && sgx_frag_input_is_coord(nir, var);
       v->precision = var->data.precision;
       v->noperspective =
          var->data.interpolation == INTERP_MODE_NOPERSPECTIVE;

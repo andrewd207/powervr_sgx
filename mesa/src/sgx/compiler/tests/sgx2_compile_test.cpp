@@ -5002,7 +5002,8 @@ class sgx2_jelly_test : public sgx2_compile_test {
       {JELLY_T0, JELLY_T1, JELLY_T2_MAP, JELLY_T3},
    };
    uint32_t time_bits = 0;
-   bool vary_sum = false; /* vAmbient + vDiffuse read as one varying (sgx_vary_sum.c) */
+   bool vary_sum = false; /* the varyings read through linear forms (sgx_vary_sum.c) */
+   enum sgx_vary_sum_mode vary_sum_mode = SGX_VARY_SUM_LINEAR;
    unsigned n_vary_sums = 0;
 
    /* jellyfish.frag: caustics (unit 1) at a coordinate computed from vWorld and the time,
@@ -5049,7 +5050,7 @@ class sgx2_jelly_test : public sgx2_compile_test {
       if (vary_sum) {
          struct sgx_vary_sum sums[SGX_MAX_VARY_SUMS];
 
-         n_vary_sums = sgx_nir_fold_varying_sums_ex(b.shader, sums, SGX_MAX_VARY_SUMS, true);
+         n_vary_sums = sgx_nir_fold_varying_sums_ex(b.shader, sums, SGX_MAX_VARY_SUMS, vary_sum_mode);
       }
       return compile();
    }
@@ -5388,15 +5389,23 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
  * gives the copy back): 16 words. The fixture keeps the copy unless a test asks for the select */
 #define JELLY_DRV_COPY SGX_DBG2_NO_FMA_VY
 #define JELLY_DRV_VY_WORDS 16u
-/* with the varying sum: two adds fewer, vAmbient's four pa gone; the colour sums then go
- * before alpha (s2_late_again) and the products take the texel's registers: four temporaries,
- * the window 16. Without the second late order (nolateagain), the products take a pair past
- * the texel's and the window stays 20 */
+/* with the sum of two varyings alone (novarylin): two adds fewer, vAmbient's four pa gone; the
+ * colour sums then go before alpha (s2_late_again) and the products take the texel's registers:
+ * four temporaries, the window 16. Without the second late order (nolateagain), the products
+ * take a pair past the texel's and the window stays 20 */
+#define JELLY_DRV_PAIR_SUMS 3u
 #define JELLY_DRV_SUM_WORDS 14u
 #define JELLY_DRV_SUM_PA 12u
 #define JELLY_DRV_SUM_TEMPS 4u
 #define JELLY_DRV_SUM_WINDOW 16u
 #define JELLY_DRV_SUM_NOLATE_WINDOW 20u
+/* with the linear forms: the sums, and the coordinate's x and z - y as one two-component
+ * varying (the fsub gone, vWorld's pa four to two): 13 words, 10 pa */
+#define JELLY_DRV_LIN_SUMS 5u
+#define JELLY_DRV_LIN_WORDS 13u
+#define JELLY_DRV_LIN_PA 10u
+#define JELLY_DRV_LIN_TEMPS 4u
+#define JELLY_DRV_LIN_WINDOW 16u
 #define JELLY_DRV_FRESNEL_VY "fma r0.y, pa2, pa2, "
 
 class sgx2_jelly_driver_test : public sgx2_jelly_test {
@@ -5475,9 +5484,10 @@ TEST_F(sgx2_jelly_driver_test, ambient_and_diffuse_read_as_one_varying)
 {
    vy = true;
    vary_sum = true;
+   vary_sum_mode = SGX_VARY_SUM_PAIRS;
    std::string s = compile_driver_form(0, 0);
 
-   EXPECT_EQ(n_vary_sums, 1u);
+   EXPECT_EQ(n_vary_sums, JELLY_DRV_PAIR_SUMS);
    EXPECT_EQ(out.n_code, JELLY_DRV_SUM_WORDS) << s;
    EXPECT_EQ(out.n_pa, JELLY_DRV_SUM_PA) << s;
    EXPECT_EQ(out.n_temps, JELLY_DRV_SUM_TEMPS) << s;
@@ -5488,10 +5498,26 @@ TEST_F(sgx2_jelly_driver_test, ambient_and_diffuse_nolateagain_keeps_window_20)
 {
    vy = true;
    vary_sum = true;
+   vary_sum_mode = SGX_VARY_SUM_PAIRS;
    std::string s = compile_driver_form(0, SGX_DBG2_NO_LATE_AGAIN);
 
    EXPECT_EQ(out.n_code, JELLY_DRV_SUM_WORDS) << s;
    EXPECT_EQ(window(), JELLY_DRV_SUM_NOLATE_WINDOW) << s;
+}
+
+/* the default: every linear form, the coordinate's too */
+TEST_F(sgx2_jelly_driver_test, linear_forms_take_the_coordinate)
+{
+   vy = true;
+   vary_sum = true;
+   std::string s = compile_driver_form(0, 0);
+
+   EXPECT_EQ(n_vary_sums, JELLY_DRV_LIN_SUMS);
+   EXPECT_EQ(count_of(s, "fsub"), 0u) << s;
+   EXPECT_EQ(out.n_code, JELLY_DRV_LIN_WORDS) << s;
+   EXPECT_EQ(out.n_pa, JELLY_DRV_LIN_PA) << s;
+   EXPECT_EQ(out.n_temps, JELLY_DRV_LIN_TEMPS) << s;
+   EXPECT_LE(window(), JELLY_DRV_LIN_WINDOW) << s;
 }
 
 /* SGX_COMPILER_DEBUG2=depscale: the texel 0-255 and scaled, the counts as measured before */

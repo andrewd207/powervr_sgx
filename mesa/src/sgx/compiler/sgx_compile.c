@@ -8596,6 +8596,10 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "the fragment program reads two float varyings it only adds as they are, as before, not one varying the vertex program writes as their sum"},
    {"nolateagain", SGX_DBG2_NO_LATE_AGAIN,
     "USSE2: no second late order once the copies are coalesced, as before"},
+   {"novarylin", SGX_DBG2_NO_VARY_LIN,
+    "only sums of two whole varyings are read as one varying, as before, not every linear form of varyings with constant coefficients"},
+   {"nocoordset", SGX_DBG2_NO_COORD_SET,
+    "USSE2: the packing may put a varying the program samples a texture at as it is in a set with others, as before, not in a set of its own"},
    DEBUG_NAMED_VALUE_END,
 };
 

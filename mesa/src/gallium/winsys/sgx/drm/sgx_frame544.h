@@ -422,6 +422,10 @@ void sgx544_vdm_state(unsigned type, uint32_t pds_va, unsigned data_dwords, uint
 void sgx544_vdm_draw(unsigned n_idx, uint32_t idx_va, uint32_t vpds_va, unsigned rows,
                      unsigned in_dwords, unsigned out_dwords,
                      uint32_t out[SGX544_VDM_DRAW_WORDS]);
+/* the same for a primitive's list (SGX544_VDM_DRAW_PRIM_VAL_*: triangles, lines, points) */
+void sgx544_vdm_draw_prim(unsigned prim, unsigned n_idx, uint32_t idx_va, uint32_t vpds_va,
+                          unsigned rows, unsigned in_dwords, unsigned out_dwords,
+                          uint32_t out[SGX544_VDM_DRAW_WORDS]);
 /* the terminate frame naming the three fixed programs */
 void sgx544_ta_terminate_frame(uint32_t empty_va, uint32_t update_va, uint32_t terminate_va,
                                uint32_t out[SGX544_TA_TERM_FRAME_WORDS]);
@@ -450,7 +454,8 @@ struct sgx544_ta_draw {
    struct sgx544_vertex_stream streams[SGX544_TA_STREAMS_MAX];
    unsigned n_streams;
    uint32_t idx_va;      /* 16-bit indices */
-   unsigned n_idx;       /* a triangle list's */
+   unsigned n_idx;       /* a triangle, line or point list's */
+   unsigned prim;        /* SGX544_VDM_DRAW_PRIM_VAL_* */
    uint32_t use_vertex;  /* sgx544_vertex_task()'s code */
    unsigned vs_temps;
    unsigned vs_out;      /* its output dwords as sets, 0 for the colour form */

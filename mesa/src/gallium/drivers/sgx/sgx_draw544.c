@@ -10,9 +10,11 @@
  * the vertex buffers' device copies and 16-bit index buffers read in place;
  * SGX_DEBUG=novfetch gathers each vertex's attributes, a vec4 each in the
  * vertex shader's input order, from the buffers in CPU memory instead.
- * Triangle lists; triangle strips and fans become one list's
- * indices here, on the CPU (sgx_prim.c), and a draw past the index limit is
- * split into pieces of whole primitives (sgx_prim_split).
+ * Triangle, line and point lists (the TA draws all three, sgx544-a31.md "Points and lines");
+ * triangle strips and fans, line strips and loops become one list's indices here, on the CPU
+ * (sgx_prim.c), and a draw past the index limit is split into pieces of whole primitives
+ * (sgx_prim_split). An indexed point list is read through its index list as the others are: the
+ * SGX545's dropped entries don't show on the SGX544 (sgx544-a31.md "Points and lines").
  */
 
 #include "util/format/u_format.h"
@@ -448,7 +450,7 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
               fs->prog.temps, MAX2(fs->prog.pa544, fs->prog.pa_dwords), fs->prog.n_sa544, fs->prog.sa544_base);
       struct sgxws_state st;
       struct sgxws_draw d = {
-         .prim = SGXWS_TRIANGLES,
+         .prim = ctx->prim544,
          .count = n_verts,
          .verts = verts,
          .indices = indices,
@@ -614,18 +616,23 @@ out:
 
 static void
 draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
-         const struct pipe_draw_start_count_bias *dr,
+         const struct pipe_draw_start_count_bias *dr_in,
          const uint32_t (*tex)[SGX544_TEX_WORDS],
          const uint64_t *tex_fprint, const uint64_t *sa_fprint)
 {
+   /* the list's whole primitives (none: nothing drawn) */
+   struct pipe_draw_start_count_bias trimmed = *dr_in;
+   const struct pipe_draw_start_count_bias *dr = &trimmed;
+
+   if (!u_trim_pipe_prim(info->mode, &trimmed.count))
+      return;
+
    const struct sgx_pipe_shader *vs = ctx->vs;
    unsigned attrs = vs->prog.attr_dwords / VEC4_DWORDS, first = dr->start, n_verts;
    const void *idx = NULL;
    uint16_t *indices = NULL;
    float *verts = NULL;
 
-   if (dr->count < 3)
-      return;
    if (info->index_size) {
       unsigned lo = ~0u, hi = 0;
 
@@ -693,10 +700,11 @@ out:
    free(indices);
 }
 
-/* A triangle strip's or fan's draw as a triangle list's draw: one list of
- * indices (sgx_prim_expand), each entry resolved to the draw's own vertex,
- * so a strip or fan that fits is one draw; a longer one is split
- * (draw_split). */
+/* A triangle strip's or fan's draw as a triangle list's draw, a line strip's or loop's as a line
+ * list's: one list of indices (sgx_prim_expand), each entry resolved to the draw's own vertex,
+ * so a strip, fan or loop that fits is one draw; a longer one is split (draw_split). The VDM
+ * has no line strip (STATE.md "Lines and points": the stock driver's own line strip draws
+ * stray lines). */
 static void
 draw_prim(struct sgx_context *ctx, const struct pipe_draw_info *info,
           const struct pipe_draw_start_count_bias *dr,
@@ -705,13 +713,13 @@ draw_prim(struct sgx_context *ctx, const struct pipe_draw_info *info,
 {
    struct pipe_draw_info list_info;
    struct pipe_draw_start_count_bias list_dr;
-   unsigned n_list;
+   unsigned n_list, count = dr->count;
    uint32_t *pos, *verts;
 
-   if (dr->count < 3)
-      return; /* a degenerate strip or fan: no triangles */
-   /* the list's indices, a whole strip or fan in one: (count - 2) * 3 */
-   pos = malloc((size_t)sgx_expanded_count(info->mode, dr->count) * sizeof(*pos));
+   if (!u_trim_pipe_prim(info->mode, &count))
+      return; /* a degenerate strip, fan or loop: no primitive */
+   /* the list's indices, a whole strip, fan or loop in one */
+   pos = malloc((size_t)sgx_expanded_count(info->mode, count) * sizeof(*pos));
    if (!pos)
       return;
    n_list = sgx_prim_expand(info->mode, dr->count, pos);
@@ -735,7 +743,7 @@ draw_prim(struct sgx_context *ctx, const struct pipe_draw_info *info,
       pos[i] = verts[pos[i]];
 
    list_info = *info;
-   list_info.mode = MESA_PRIM_TRIANGLES;
+   list_info.mode = u_reduced_prim(info->mode);
    list_info.index_size = sizeof(*pos);
    list_info.has_user_indices = true;
    list_info.index.user = pos;
@@ -768,16 +776,26 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
 
    if (indirect ||
        (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
-        info->mode != MESA_PRIM_TRIANGLE_FAN)) {
+        info->mode != MESA_PRIM_TRIANGLE_FAN && info->mode != MESA_PRIM_POINTS &&
+        info->mode != MESA_PRIM_LINES && info->mode != MESA_PRIM_LINE_STRIP &&
+        info->mode != MESA_PRIM_LINE_LOOP)) {
       if (!ctx->warned_prim)
-         fprintf(stderr, "sgx: SGX544: only direct triangle lists, strips and fans are drawn "
+         fprintf(stderr, "sgx: SGX544: only direct triangles, lines and points are drawn "
                          "yet (%s)\n", u_prim_name(info->mode));
       ctx->warned_prim = true;
       return;
    }
+   /* the list the draw becomes: triangles, lines (strips and loops expanded, draw_prim) or
+    * points */
+   enum mesa_prim reduced = u_reduced_prim(info->mode);
+
+   ctx->prim544 = reduced == MESA_PRIM_POINTS ? SGXWS_POINTS
+                  : reduced == MESA_PRIM_LINES ? SGXWS_LINES
+                                               : SGXWS_TRIANGLES;
    /* both faces culled: no triangle is drawn, and the hardware is not asked
-    * (sgx544-a31.md round 36) */
-   if (ctx->rasterizer && ctx->rasterizer->base.cull_face == PIPE_FACE_FRONT_AND_BACK)
+    * (sgx544-a31.md round 36); lines and points are not culled */
+   if (ctx->prim544 == SGXWS_TRIANGLES && ctx->rasterizer &&
+       ctx->rasterizer->base.cull_face == PIPE_FACE_FRONT_AND_BACK)
       return;
    /* the programs, made for this draw's uniform values (the draws have no
     * SA load: per-value immediates): sgx_usse2_specialize. The vertex
@@ -806,6 +824,16 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
       ctx->fs = bound_fs;
       return;
    }
+   /* a line drawn by a discarding program locked the SGX545's 3D up (STATE.md "Lines and
+    * points"), and nothing says the SGX544 is different: not drawn */
+   if (ctx->prim544 != SGXWS_TRIANGLES && ctx->fs->discards544) {
+      if (!ctx->warned_prim)
+         fprintf(stderr, "sgx: SGX544: lines or points of a discarding pixel program are "
+                         "not drawn\n");
+      ctx->warned_prim = true;
+      ctx->fs = bound_fs;
+      return;
+   }
    /* the pixel program's hoisted uniform expressions, for this draw's values */
    sgx_usse2_hoist_values(ctx, ctx->fs);
    made = !ctx->fs->prog.n_sample544 || sample_words(ctx, ctx->fs, tex, tex_fprint);
@@ -830,7 +858,8 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
       for (unsigned i = 0; i < num_draws; i++) {
          const struct pipe_draw_start_count_bias *dr = &draws[i];
 
-         if (info->mode == MESA_PRIM_TRIANGLE_STRIP || info->mode == MESA_PRIM_TRIANGLE_FAN) {
+         if (info->mode == MESA_PRIM_TRIANGLE_STRIP || info->mode == MESA_PRIM_TRIANGLE_FAN ||
+             info->mode == MESA_PRIM_LINE_STRIP || info->mode == MESA_PRIM_LINE_LOOP) {
             unsigned count = dr->count;
 
             if (count > SGXWS_MAX_INDICES ||

@@ -134,8 +134,10 @@ static const struct sgx_core sgx_cores[] = {
                                     * grid (sgx544-a31.md round 32) */
       .rt_max_height = 2048,
       .rt_max_samples = 1,
-      .line_width_max = 1,         /* [G] */
-      .point_size_max = 1,         /* [G] */
+      /* no line width field is known on the SGX544: every line is one pixel wide
+       * (sgx544-a31.md "Points and lines") */
+      .line_width_max = 1,         /* [HW] */
+      .point_size_max = 511,       /* [HW] the vertex program clamps the size to 511 */
 
       .vertex_task_dwords = 128,   /* [G] the SGX545's */
       .vertex_task_max = 16,       /* [G] */

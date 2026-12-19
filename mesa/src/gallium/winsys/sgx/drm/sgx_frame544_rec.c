@@ -122,6 +122,13 @@ sgx544_debug_pctl_clear(void)
 #define SGX544_DRAW_ISPA_ENV "SGX544_DRAW_ISPA"
 /* SGX544_DRAW_ISPB=<hex>: a debug override of every draw's ISP B word */
 #define SGX544_DRAW_ISPB_ENV "SGX544_DRAW_ISPB"
+/* Probe tools for a line or point draw (sgx544-a31.md "Points and lines"):
+ * SGX544_DRAW_OBJTYPE=<n> its ISP A object type, SGX544_DRAW_VDM_PRIM=<n> its VDM primitive,
+ * SGX544_DRAW_OUTSEL_PSIZE=<hex> the output select bits that say the point size follows */
+#define SGX544_DRAW_OBJTYPE_ENV      "SGX544_DRAW_OBJTYPE"
+#define SGX544_DRAW_VDM_PRIM_ENV     "SGX544_DRAW_VDM_PRIM"
+#define SGX544_DRAW_OUTSEL_PSIZE_ENV "SGX544_DRAW_OUTSEL_PSIZE"
+#define SGX544_DRAW_BLOCK_ENV        "SGX544_DRAW_BLOCK"
 /* SGX544_PE_FORM=<0-3>: the render's pixel-event program form (SGX544_PE_FORM_VAL_*: 0 the
  * transfer's, 3 the stock render's; by default SGX544_PE_FORM_VAL_RENDER) */
 #define SGX544_PE_FORM_ENV   "SGX544_PE_FORM"
@@ -133,6 +140,10 @@ sgx544_debug_pctl_clear(void)
 #define CODE_KEY_STORE2_WORDS 5u
 /* the four dwords of a vertex stream's vec4 attribute */
 #define S544_ATTR_DWORDS 4u
+/* a list's vertices a primitive */
+#define S544_TRIANGLE_VERTICES 3u
+#define S544_LINE_VERTICES     2u
+#define S544_POINT_VERTICES    1u
 /* s544_visible: the times its two objects are recorded when they split the frame */
 #define S544_VISIBLE_TRIES 2u
 /*
@@ -182,6 +193,10 @@ struct s544_draw {
    unsigned n_sets;
    uint32_t idx_va;
    unsigned n_idx;
+   unsigned prim; /* its list's primitive: SGX544_VDM_DRAW_PRIM_VAL_* */
+   /* a point draw's vertex program hands the TA the point size, its last output dword (the
+    * output select's PSIZE bits, s544_outsel) */
+   bool psize;
    /* the draw's TA state: the ISP A word (its depth test), the cull, the
     * viewport group */
    struct sgx544_isp isp;
@@ -520,6 +535,52 @@ s544_debug_draw(void)
       on = e && strstr(e, "draw");
    }
    return on;
+}
+
+/* an env knob's hex value, or dflt when unset */
+static uint32_t
+s544_env_hex(const char *name, uint32_t dflt)
+{
+   const char *e = getenv(name);
+
+   return e ? (uint32_t)strtoul(e, NULL, 16) : dflt;
+}
+
+/* The vertex program's outputs go to the TA as sets (sized by the set sizes word, the point
+ * size after them), not in the colour form (o0-o7, o4-o7 one packed colour): when the pixel
+ * program iterates or samples, or a point draw hands over its size */
+static bool
+s544_sets_form(const struct s544_draw *r)
+{
+   return r->n_iters || r->n_samples || r->psize;
+}
+
+/* the output select of the sets form: the dwords (the point size counted), and the PSIZE bits
+ * when the last one is the point size */
+static uint32_t
+s544_outsel(const struct s544_draw *r)
+{
+   return FIELD_PREP(SGX544_TA_BLOCK_OUTSEL_DWORDS_MASK, r->vs_out) |
+          SGX544_TA_BLOCK_OUTSEL_RAW_SETS |
+          (r->psize ? s544_env_hex(SGX544_DRAW_OUTSEL_PSIZE_ENV,
+                                   SGX544_TA_BLOCK_OUTSEL_PSIZE_FLAG)
+                    : 0);
+}
+
+/* The ISP A object type of a draw of the gallium-side primitive prim (SGXWS_*). A line is
+ * one pixel wide whatever its width: no width field is known on the SGX544 (sgx544-a31.md
+ * "Points and lines"), and the screen says so (sgx_core.c line_width_max) */
+static void
+s544_prim_isp(unsigned prim, struct sgx544_isp *isp)
+{
+   unsigned type = prim == SGXWS_LINES    ? SGX544_ISPA_OBJTYPE_VAL_LINE
+                   : prim == SGXWS_POINTS ? SGX544_ISPA_OBJTYPE_VAL_POINT
+                                          : SGX544_ISPA_OBJTYPE_VAL_TRIANGLE;
+
+   if (prim != SGXWS_TRIANGLES)
+      type = s544_env_hex(SGX544_DRAW_OBJTYPE_ENV, type);
+   isp->ispa = (isp->ispa & ~SGX544_ISPA_OBJTYPE_MASK) |
+               FIELD_PREP(SGX544_ISPA_OBJTYPE_MASK, type);
 }
 
 /* ------------------------------------------------------------ fingerprints */
@@ -997,12 +1058,10 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
       n_samples ? sgx544_pds_sized_word(0, pri_data_words) : sgx544_pds_primary_word(0);
    sgx544_ta_block(pds, r->viewport, r->cull, block);
    block[SGX544_TA_BLOCK_ISPA_WORD] = r->isp.ispa;
-   if (n_iters || n_samples) {
+   if (s544_sets_form(r)) {
       uint32_t tsp = 0;
 
-      block[SGX544_TA_BLOCK_OUTSEL_WORD] =
-         FIELD_PREP(SGX544_TA_BLOCK_OUTSEL_DWORDS_MASK, r->vs_out) |
-         SGX544_TA_BLOCK_OUTSEL_RAW_SETS;
+      block[SGX544_TA_BLOCK_OUTSEL_WORD] = s544_outsel(r);
       if (!sgx544_ta_sets(r->set_comps, r->n_sets, &tsp))
          tsp = 0;
       block[SGX544_TA_BLOCK_TSP_WORD] = tsp;
@@ -1040,7 +1099,7 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
       unsigned in = r->attrs * S544_ATTR_DWORDS +
                     (r->vs_temps + SGX544_DOUTU_TEMPS_PER_UNIT - 1) /
                        SGX544_DOUTU_TEMPS_PER_UNIT * SGX544_DOUTU_TEMPS_PER_UNIT;
-      unsigned vs_out = (n_iters || n_samples) ? r->vs_out : 0;
+      unsigned vs_out = s544_sets_form(r) ? r->vs_out : 0;
 
       sgx544_vdm_state(SGX544_VDM_TYPE_VAL_STATE, 0, dwords,
                        SGX544_VDM_STATE_RAW_TA_BLOCK, SGX544_VDM_STATE_INDEX_VAL_BLOCK,
@@ -1048,7 +1107,7 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
       h = sgx_fprint_words(h, vstate, SGX544_VDM_ENTRY_WORDS);
       h = sgx_fprint_u32(h, in);
       /* rows from the vertex PDS builder: 4 data rows per stream + the task row */
-      sgx544_vdm_draw(r->n_idx, 0, 0, r->attrs + 1, in, vs_out, vdraw);
+      sgx544_vdm_draw_prim(r->prim, r->n_idx, 0, 0, r->attrs + 1, in, vs_out, vdraw);
       h = sgx_fprint_words(h, vdraw, SGX544_VDM_DRAW_WORDS);
    }
    return h;
@@ -1381,7 +1440,7 @@ s544_draw_bytes(struct sgxws_ctx *c, const struct s544_draw *r, unsigned count,
       mesa_logi("sgx: SGX544: pixel control word 0x%08x (SGX_FS_PCTL_OR, SGX_FS_PCTL_CLEAR)",
                 b->pctl);
    }
-   if ((r->n_iters || r->n_samples) && !sgx544_ta_sets(r->set_comps, r->n_sets, &b->tsp)) {
+   if (s544_sets_form(r) && !sgx544_ta_sets(r->set_comps, r->n_sets, &b->tsp)) {
       mesa_loge("sgx: SGX544: a vertex program set size with no TA code: not drawn");
       return -EINVAL;
    }
@@ -1448,11 +1507,10 @@ s544_place_draw(struct sgxws_ctx *c, struct s544_draw *r, const struct s544_draw
                                                : sgx544_pds_primary_word(pri_va);
    sgx544_ta_block(pds, r->viewport, r->cull, block);
    block[SGX544_TA_BLOCK_ISPA_WORD] = r->isp.ispa;
-   if (r->n_iters || r->n_samples) {
-      /* the vertex program's sets go through as they are, sized by the set sizes word */
-      block[SGX544_TA_BLOCK_OUTSEL_WORD] =
-         FIELD_PREP(SGX544_TA_BLOCK_OUTSEL_DWORDS_MASK, r->vs_out) |
-         SGX544_TA_BLOCK_OUTSEL_RAW_SETS;
+   if (s544_sets_form(r)) {
+      /* the vertex program's sets go through as they are, sized by the set sizes word (and a
+       * point draw's size after them) */
+      block[SGX544_TA_BLOCK_OUTSEL_WORD] = s544_outsel(r);
       block[SGX544_TA_BLOCK_TSP_WORD] = b->tsp;
       if (getenv(SGX544_VARY_DUMP_ENV)) {
          fprintf(stderr, "sgx vary: draw %u: vs_out %u, %u sets (", i, r->vs_out, r->n_sets);
@@ -1463,6 +1521,25 @@ s544_place_draw(struct sgxws_ctx *c, struct s544_draw *r, const struct s544_draw
          for (unsigned k = 0; k < b->n_pri; k++)
             fprintf(stderr, " %08x", b->pri[k]);
          fprintf(stderr, "\n");
+      }
+   }
+   /* SGX544_DRAW_BLOCK=<word>:<hex>[,<word>+<hex>...] (a probe tool): those words of a line or
+    * point draw's block (SGX544_TA_BLOCK_* numbering) replaced (:) or ORed with the value (+) */
+   if (r->prim != SGX544_VDM_DRAW_PRIM_VAL_TRIANGLES && getenv(SGX544_DRAW_BLOCK_ENV)) {
+      const char *p = getenv(SGX544_DRAW_BLOCK_ENV);
+
+      while (p && *p) {
+         char *end;
+         unsigned w = (unsigned)strtoul(p, &end, 10);
+         char op = *end;
+
+         if (op != ':' && op != '+')
+            break;
+         uint32_t v = (uint32_t)strtoul(end + 1, &end, 16);
+
+         if (w < SGX544_TA_BLOCK_WORDS)
+            block[w] = op == '+' ? block[w] | v : v;
+         p = *end == ',' ? end + 1 : NULL;
       }
    }
    /* the block as the TA takes it: the stencil groups in (sgx544_ta_block_isp) */
@@ -1735,15 +1812,21 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
    unsigned attrs, n_idx;
    int e;
 
-   if (!vs || !fs || !vs->code || !fs->code || d->prim != SGXWS_TRIANGLES ||
+   if (!vs || !fs || !vs->code || !fs->code ||
+       (d->prim != SGXWS_TRIANGLES && d->prim != SGXWS_LINES && d->prim != SGXWS_POINTS) ||
        (!d->verts && !d->n_fetch) || !vs->attr_dwords || vs->attr_dwords % 4) {
-      mesa_loge("sgx: SGX544: only triangle lists of compiled programs from vertices "
-                "in memory are drawn yet");
+      mesa_loge("sgx: SGX544: only triangle, line and point lists of compiled programs from "
+                "vertices in memory are drawn");
       return 0;
    }
+   /* the list's vertices a primitive */
+   const unsigned per_prim = d->prim == SGXWS_TRIANGLES ? S544_TRIANGLE_VERTICES
+                             : d->prim == SGXWS_LINES   ? S544_LINE_VERTICES
+                                                        : S544_POINT_VERTICES;
+
    attrs = vs->attr_dwords / 4;
    n_idx = d->indices || d->idx_va ? d->n_indices : d->count;
-   if (attrs > SGX544_TA_STREAMS_MAX || n_idx < 3 || n_idx % 3) {
+   if (attrs > SGX544_TA_STREAMS_MAX || n_idx < per_prim || n_idx % per_prim) {
       mesa_loge("sgx: SGX544: a draw of %u attributes, %u indices: not drawn", attrs, n_idx);
       return 0;
    }
@@ -1752,7 +1835,18 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
       .vs_temps = vs->temps, .fs_temps = fs->temps,
       .stride = vs->attr_dwords * 4, .attrs = attrs, .n_idx = n_idx,
       .vs_out = vs->out_dwords, .n_iters = fs->n_iter544,
+      .prim = d->prim == SGXWS_LINES    ? SGX544_VDM_DRAW_PRIM_VAL_LINES
+              : d->prim == SGXWS_POINTS ? SGX544_VDM_DRAW_PRIM_VAL_POINTS
+                                        : SGX544_VDM_DRAW_PRIM_VAL_TRIANGLES,
+      .psize = d->prim == SGXWS_POINTS && vs->point_size,
    };
+   if (d->prim != SGXWS_TRIANGLES)
+      r->prim = s544_env_hex(SGX544_DRAW_VDM_PRIM_ENV, r->prim);
+   if (d->prim == SGXWS_POINTS && !vs->point_size) {
+      /* (st gives every point draw's vertex program a size: sgx_usse2_specialize) */
+      mesa_loge("sgx: SGX544: a point draw whose vertex program writes no point size: not drawn");
+      return 0;
+   }
    if (d->n_fetch) {
       /* each fetch where it is, then what its vec4 leaves out (the fetch buffer's defaults) */
       if ((e = s544_fetch_streams(c, d, r)))
@@ -1791,7 +1885,8 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
             r->isp.ref[f] = st->stencil_ref[f];
          }
       }
-      r->cull = mte_cull(st);
+      /* (lines and points are not culled) */
+      r->cull = d->prim == SGXWS_TRIANGLES ? mte_cull(st) : SGX544_TA_BLOCK_MTE_CULL_VAL_NONE;
       sgx544_ta_viewport(st->vp_scale, st->vp_translate, r->viewport);
    } else {
       const float scale[3] = {c->rt->w / 2.0f, c->rt->h / 2.0f, DEPTH_RANGE_HALF};
@@ -1799,6 +1894,8 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
 
       sgx544_ta_viewport(scale, translate, r->viewport);
    }
+   /* the object type (a line's or a point's) */
+   s544_prim_isp(d->prim, &r->isp);
    {
       /* SGX544_DRAW_ISPA=<hex>: a debug override of the draw's ISP A word
        * (pass type, depth compare and write) */
@@ -2170,7 +2267,8 @@ sgxws_544_build(struct sgxws_ctx *c)
          .n_idx = r->n_idx,
          .use_vertex = r->use_vertex,
          .vs_temps = r->vs_temps,
-         .vs_out = (r->n_iters || r->n_samples) ? r->vs_out : 0,
+         .vs_out = s544_sets_form(r) ? r->vs_out : 0,
+         .prim = r->prim,
          .use_state = r->use_state,
          .pds_state = r->pds_state,
          .pds_vertex = r->pds_vertex,

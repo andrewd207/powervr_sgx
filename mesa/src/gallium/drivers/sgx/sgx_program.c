@@ -5307,8 +5307,9 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
    if (out->code1 || out->n_code1)
       return "it runs in two phases";
    if (vertex) {
-      if (out->point_size || out->n_clip)
-         return "it writes a point size or clip distances";
+      /* (the point size, the last output, is the TA's for a point draw: usse2_specialize) */
+      if (out->n_clip)
+         return "it writes clip distances";
       for (unsigned k = SGXWS_544_ITERS_MAX; k < SGX_MAX_SETS; k++)
          if (out->set_comps[k])
             return "it writes more sets than the TA's state describes here";
@@ -5379,8 +5380,9 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
    for (unsigned k = 0, pa = 0; k < out->n_iters; k++) {
       const struct sgx_iter_info *it = &out->iters[k];
 
-      /* LOUD STUB: F16 (mediump packed two a register), flat and the point
-       * coordinate have no DOUTI form on this core yet */
+      /* LOUD STUB: F16 (mediump packed two a register) and flat have no DOUTI form on this core
+       * yet, and no sprite is known that writes gl_PointCoord into set 0 (the SGX545's object
+       * type 4 doesn't: sgx544-a31.md "Points and lines") */
       if (it->sample || it->f16 || it->flat || it->pointcoord || it->proj)
          return "it reads a varying as F16, flat or the point coordinate, or samples one: "
                 "no SGX544 iteration form for that yet (sgx544-mesa-plan.md section 4)";
@@ -5588,6 +5590,8 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        * then the sets in order (the winsys reads at least o0-o7) */
       so->prog.in_dwords = so->prog.attr_dwords = 4 * MAX2(so->n_attribs, 1);
       so->prog.out_dwords = out->n_out_regs;
+      /* the point size, the last output (a point draw's program: usse2_specialize's points) */
+      so->prog.point_size = out->point_size;
       for (unsigned k = 0; k < SGX_MAX_SETS && k < SGXWS_544_ITERS_MAX; k++)
          so->prog.set_comps544[k] = out->set_comps[k];
    } else {
@@ -7147,8 +7151,8 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
 #define SGX_SPEC_BLEND_WORDS 9u
-/* the per-unit texture flags a specialisation's key holds (srgb, not_bgra) */
-#define SGX_SPEC_FLAG_WORDS  2u
+/* the flags a specialisation's key holds (srgb, not_bgra, points) */
+#define SGX_SPEC_FLAG_WORDS  3u
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 
@@ -7181,6 +7185,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->blend.keep;
    key[n_key++] = spec->srgb;
    key[n_key++] = spec->not_bgra;
+   key[n_key++] = spec->points;
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
       key[n_key++] = spec->swz[u];
    return n_key;
@@ -7263,6 +7268,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->blend.keep;
    shape[n++] = spec->srgb;
    shape[n++] = spec->not_bgra;
+   shape[n++] = spec->points;
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
       shape[n++] = spec->swz[u];
    return XXH64(shape, n * sizeof(*shape), 0);
@@ -7462,7 +7468,8 @@ spec_patch_build_for(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       ctx->usse2_spec.n_values = n;
       ctx->usse2_capture = &cap[p];
       bool ok = compile_shader(ctx, so, so->nir, fs_vary, spec->srgb, 0, spec->swz,
-                               spec->not_bgra, NULL, false, 0, NULL, 0, 0, 0, 0, false, false);
+                               spec->not_bgra, NULL, spec->points, 0, NULL, 0, 0, 0, 0, false,
+                               false);
       ctx->usse2_capture = NULL;
       memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
       ctx->stats.spec_probes++;
@@ -7541,7 +7548,8 @@ spec_patch_apply(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       ctx->usse2_spec = *spec;
       ctx->usse2_capture = &cap;
       bool ok = compile_shader(ctx, so, so->nir, fs_vary, spec->srgb, 0, spec->swz,
-                               spec->not_bgra, NULL, false, 0, NULL, 0, 0, 0, 0, false, false);
+                               spec->not_bgra, NULL, spec->points, 0, NULL, 0, 0, 0, 0, false,
+                               false);
       ctx->usse2_capture = NULL;
       memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
       ctx->stats.spec_probes++;
@@ -7722,6 +7730,8 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    if (stage == MESA_SHADER_FRAGMENT) {
       sgx544_blend_options(ctx, &spec.blend);
       sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, spec.swz);
+   } else {
+      spec.points = ctx->prim544 == SGXWS_POINTS && so->writes_psize;
    }
 
    /* the texture words of the units the shader samples (a dependent read loads them as
@@ -7866,7 +7876,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 
    ctx->usse2_spec = spec;
    bool ok = compile_shader(ctx, so, so->nir, fs_vary, spec.srgb, 0, spec.swz, spec.not_bgra,
-                            NULL, false, 0, NULL, 0, 0, 0, 0, false, false);
+                            NULL, spec.points, 0, NULL, 0, 0, 0, 0, false, false);
    memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
    ctx->stats.spec_compiles++;
    ctx->stats.spec_compile_ns += os_time_get_nano() - t0;

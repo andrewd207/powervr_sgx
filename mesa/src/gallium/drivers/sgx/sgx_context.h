@@ -222,6 +222,9 @@ struct sgx_usse2_spec {
    /* the draw's blend epilogue (sgx544_blend_options); disabled when the
     * program is made without one */
    struct sgx2_blend blend;
+   /* a vertex program for a point draw: it keeps the point size st gives it, its last output
+    * (the TA's point size); elsewhere the size is dropped (compile_shader's points) */
+   bool points;
 };
 
 struct sgx_pipe_shader {
@@ -731,6 +734,9 @@ struct sgx_context {
    /* the instance this draw is (an instanced draw is one draw per instance,
     * sgx_draw_vbo): gl_InstanceID, and the draw's first instance */
    unsigned instance, base_instance;
+   /* the SGX544 draw's list primitive (SGXWS_TRIANGLES, LINES or POINTS, sgx_draw544_vbo); a
+    * point draw's vertex program hands the TA its size (sgx_usse2_specialize) */
+   uint32_t prim544;
    bool warned_shader, warned_prim, warned_blend, warned_varyings, warned_cube,
       warned_frag_depth;
 

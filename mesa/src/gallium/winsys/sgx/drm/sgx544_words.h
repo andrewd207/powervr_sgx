@@ -270,6 +270,17 @@
 #define SGX544_ISPA_NO_COLOUR_SHIFT        21
 #define SGX544_ISPA_NO_COLOUR_FLAG         BIT(SGX544_ISPA_NO_COLOUR_SHIFT)
 /*
+ * The object type, the SGX545's field (STATE.md "Lines and points"; sgx544-a31.md "Points and
+ * lines"): b15-18, 0 triangles, 1 lines, 3 points. A line list as type 0 or 3, or a point
+ * list as type 0, draws nothing. Type 4 (the SGX545's sprite) draws the points as 3 does, but
+ * no gl_PointCoord reaches set 0 (types 5-7 draw nothing); no line width field is known (ISP B
+ * at b0-7, b8-15, b16-23 and b24-31 changes nothing).
+ */
+#define SGX544_ISPA_OBJTYPE_MASK           GENMASK(18, 15)
+#define SGX544_ISPA_OBJTYPE_VAL_TRIANGLE   0u
+#define SGX544_ISPA_OBJTYPE_VAL_LINE       1u
+#define SGX544_ISPA_OBJTYPE_VAL_POINT      3u
+/*
  * The ISP C word (stencil), the SGX545's layout (STATE.md "ISPC"): b0-7 the write mask,
  * b8-15 the compare mask, b16-18 the zpass op, b19-21 the zfail op, b22-24 the sfail op,
  * b25-27 the compare in GL's order (NEVER 0 to ALWAYS 7). The ops: 0 keep, 1 zero,
@@ -720,6 +731,13 @@
 #define SGX544_VDM_DRAW_WORDS              6u
 #define SGX544_VDM_DRAW_W0_RAW_TRIANGLES   0x81c00000u
 #define SGX544_VDM_DRAW_W0_COUNT_MASK      GENMASK(21, 0)
+/* The primitive, the SGX545's INDEX_LIST0 field (STATE.md "Lines and points"): b26-27, 0 a
+ * triangle list, 1 a line list, 2 a point list (sgx544-a31.md "Points and lines"). A point
+ * list sent as prim 0 with a point's state times the GPU out */
+#define SGX544_VDM_DRAW_W0_PRIM_MASK       GENMASK(27, 26)
+#define SGX544_VDM_DRAW_PRIM_VAL_TRIANGLES 0u
+#define SGX544_VDM_DRAW_PRIM_VAL_LINES     1u
+#define SGX544_VDM_DRAW_PRIM_VAL_POINTS    2u
 #define SGX544_VDM_DRAW_W2_BATCH_MASK      GENMASK(31, 28)
 #define SGX544_VDM_DRAW_BATCH_VERTICES     8u
 #define SGX544_VDM_DRAW_W3_RAW_MAX_INDEX   0x003fffffu
@@ -810,6 +828,10 @@
  * and 12 dwords) */
 #define SGX544_TA_BLOCK_OUTSEL_DWORDS_MASK GENMASK(31, 24)
 #define SGX544_TA_BLOCK_OUTSEL_RAW_SETS    0x00001000u
+/* b8: the last output dword is the point size (f32), counted in the dwords; the SGX545's bit
+ * (sgx544-a31.md "Points and lines") */
+#define SGX544_TA_BLOCK_OUTSEL_PSIZE_SHIFT 8
+#define SGX544_TA_BLOCK_OUTSEL_PSIZE_FLAG  BIT(SGX544_TA_BLOCK_OUTSEL_PSIZE_SHIFT)
 /* the output registers that select reads, o0-o7; the blit's working vertex
  * task writes every one */
 #define SGX544_TA_VERTEX_OUT_REGS          8u

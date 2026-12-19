@@ -1174,6 +1174,15 @@ void
 sgx544_vdm_draw(unsigned n_idx, uint32_t idx_va, uint32_t vpds_va, unsigned rows,
                 unsigned in_dwords, unsigned out_dwords, uint32_t out[SGX544_VDM_DRAW_WORDS])
 {
+   sgx544_vdm_draw_prim(SGX544_VDM_DRAW_PRIM_VAL_TRIANGLES, n_idx, idx_va, vpds_va, rows,
+                        in_dwords, out_dwords, out);
+}
+
+void
+sgx544_vdm_draw_prim(unsigned prim, unsigned n_idx, uint32_t idx_va, uint32_t vpds_va,
+                     unsigned rows, unsigned in_dwords, unsigned out_dwords,
+                     uint32_t out[SGX544_VDM_DRAW_WORDS])
+{
    unsigned units = DIV_ROUND_UP(out_dwords, SGX544_VDM_DRAW_INFO_OUT_DWORDS_PER_UNIT);
    unsigned vpt = SGX544_VDM_DRAW_VERTICES_PER_TASK, out_field;
 
@@ -1185,7 +1194,8 @@ sgx544_vdm_draw(unsigned n_idx, uint32_t idx_va, uint32_t vpds_va, unsigned rows
    } else {
       out_field = SGX544_VDM_DRAW_INFO_OUT_VAL_POS_COLOUR;
    }
-   out[0] = SGX544_VDM_DRAW_W0_RAW_TRIANGLES | FIELD_PREP(SGX544_VDM_DRAW_W0_COUNT_MASK, n_idx);
+   out[0] = SGX544_VDM_DRAW_W0_RAW_TRIANGLES | FIELD_PREP(SGX544_VDM_DRAW_W0_PRIM_MASK, prim) |
+            FIELD_PREP(SGX544_VDM_DRAW_W0_COUNT_MASK, n_idx);
    out[1] = idx_va;
    out[2] = FIELD_PREP(SGX544_VDM_DRAW_W2_BATCH_MASK, SGX544_VDM_DRAW_BATCH_VERTICES - 1);
    out[3] = SGX544_VDM_DRAW_W3_RAW_MAX_INDEX;
@@ -1547,8 +1557,8 @@ sgx544_frame_ta(struct sgx544_frame *f)
                        DIV_ROUND_UP(d->block_words, SGX544_VDM_STATE_SIZE_UNIT_DWORDS),
                        f->vdm + f->n_vdm);
       f->n_vdm += SGX544_VDM_ENTRY_WORDS;
-      sgx544_vdm_draw(d->n_idx, d->idx_va, d->pds_vertex, rows, in, d->vs_out,
-                      f->vdm + f->n_vdm);
+      sgx544_vdm_draw_prim(d->prim, d->n_idx, d->idx_va, d->pds_vertex, rows, in, d->vs_out,
+                           f->vdm + f->n_vdm);
       f->n_vdm += SGX544_VDM_DRAW_WORDS;
    }
    f->kicks[f->n_kicks++] = f->va.stream;

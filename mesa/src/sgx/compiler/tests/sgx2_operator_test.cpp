@@ -20,6 +20,7 @@
 #include "nir_builder.h"
 #include "sgx2_isa.h"
 #include "sgx_compiler.h"
+#include "sgx_priv.h"
 
 namespace {
 
@@ -118,6 +119,8 @@ class sgx2_operator_test : public ::testing::Test {
  */
 TEST_F(sgx2_operator_test, int_of_float_is_floor_of_magnitude_times_sign)
 {
+   /* (the registers as written, before dead pa took values: SGX_COMPILER_DEBUG2=nopareuse) */
+   extra_opts.debug2 |= SGX_DBG2_NO_PA_REUSE;
    nir_def *x = nir_channel(&b, varying("x", VARYING_SLOT_VAR0), 2);
    nir_def *t = nir_i2f32(&b, nir_f2i32(&b, x));
    colour(nir_vec4(&b, t, nir_imm_float(&b, 0.0), nir_imm_float(&b, 0.0),

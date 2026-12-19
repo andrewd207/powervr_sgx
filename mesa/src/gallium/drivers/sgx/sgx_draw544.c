@@ -763,6 +763,15 @@ out:
    free(verts);
 }
 
+/* Desktop GL's quads, quad strips and polygons: no such VDM primitive, so each is a triangle
+ * list's draw (sgx_prim_expand: a quad's two triangles both end on its last vertex, GL's
+ * provoking vertex), as strips and fans are */
+static bool
+draw544_as_triangles(enum mesa_prim mode)
+{
+   return mode == MESA_PRIM_QUADS || mode == MESA_PRIM_QUAD_STRIP || mode == MESA_PRIM_POLYGON;
+}
+
 void
 sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
                 unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
@@ -784,7 +793,7 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
        (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
         info->mode != MESA_PRIM_TRIANGLE_FAN && info->mode != MESA_PRIM_POINTS &&
         info->mode != MESA_PRIM_LINES && info->mode != MESA_PRIM_LINE_STRIP &&
-        info->mode != MESA_PRIM_LINE_LOOP)) {
+        info->mode != MESA_PRIM_LINE_LOOP && !draw544_as_triangles(info->mode))) {
       if (!ctx->warned_prim)
          fprintf(stderr, "sgx: SGX544: only direct triangles, lines and points are drawn "
                          "yet (%s)\n", u_prim_name(info->mode));
@@ -865,7 +874,8 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
          const struct pipe_draw_start_count_bias *dr = &draws[i];
 
          if (info->mode == MESA_PRIM_TRIANGLE_STRIP || info->mode == MESA_PRIM_TRIANGLE_FAN ||
-             info->mode == MESA_PRIM_LINE_STRIP || info->mode == MESA_PRIM_LINE_LOOP) {
+             info->mode == MESA_PRIM_LINE_STRIP || info->mode == MESA_PRIM_LINE_LOOP ||
+             draw544_as_triangles(info->mode)) {
             unsigned count = dr->count;
 
             if (count > SGXWS_MAX_INDICES ||

@@ -470,6 +470,11 @@ enum sgx_debug2 {
    /* USSE2: the packing may put a varying the program samples at as it is in a set with others,
     * as before, not in a set of its own (sgx_pack_varyings, sgx_varying.coord) */
    SGX_DBG2_NO_COORD_SET = BITFIELD64_BIT(21),
+   /* USSE2, probes of the lane select in vertex programs (s2_fma: pixel programs only): a vertex
+    * program's fma reads a pair's second register through srca's select (sela, l18) or srcb's
+    * (selb, l21) too */
+   SGX_DBG2_VS_VY_A = BITFIELD64_BIT(22),
+   SGX_DBG2_VS_VY_B = BITFIELD64_BIT(23),
 };
 
 static inline bool

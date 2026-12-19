@@ -2229,11 +2229,14 @@ s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
    /* (a product operand's second register read by lane 0 through its select: no copy. Pixel
     * programs only: in jellyfish's vertex program the same reads changed the colour the tablet
     * drew (research/runs-2026-12-19/cc, j-ab1-novs against j-ab-none), not yet understood) */
-   const unsigned vy = sgx_debug2(s->c, SGX_DBG2_NO_FMA_VY) || s->c->stage != MESA_SHADER_FRAGMENT
-                          ? 0
-                          : S2_FORM_VY_LANE0_FLAG;
-   const struct s2_slot slot_ab = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | vy, .abs = true};
-   const struct s2_slot slot_b = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa | vy,
+   const bool vy_on = !sgx_debug2(s->c, SGX_DBG2_NO_FMA_VY);
+   const bool frag = s->c->stage == MESA_SHADER_FRAGMENT;
+   const unsigned vy_a =
+      vy_on && (frag || sgx_debug2(s->c, SGX_DBG2_VS_VY_A)) ? S2_FORM_VY_LANE0_FLAG : 0;
+   const unsigned vy_b =
+      vy_on && (frag || sgx_debug2(s->c, SGX_DBG2_VS_VY_B)) ? S2_FORM_VY_LANE0_FLAG : 0;
+   const struct s2_slot slot_ab = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | vy_a, .abs = true};
+   const struct s2_slot slot_b = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa | vy_b,
                                   .abs = true};
    const struct s2_slot slot_c = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa,
                                   .neg = true, .abs = true};

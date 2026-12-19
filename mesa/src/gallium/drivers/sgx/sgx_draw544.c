@@ -188,22 +188,32 @@ linear_rt_pitch(const struct pipe_resource *p, const struct sgx_resource *res)
    return res->pitch;
 }
 
+/* SGX_RT_NO_INPLACE, SGX_RT_INPLACE_ANY (linear_inplace_refusal) and SGX_RT_SAMPLE_LAYOUT
+ * (sgx544_unit_words), read once (sgx_draw_knobs) */
+void
+sgx544_rt_knobs_read(struct sgx_draw_knobs *k)
+{
+   k->rt_no_inplace = debug_get_bool_option("SGX_RT_NO_INPLACE", false);
+   k->rt_inplace_any = debug_get_bool_option("SGX_RT_INPLACE_ANY", false);
+   k->rt_sample_layout = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_LAYOUT_OVERRIDE_OFF);
+}
+
 /* Why a linear surface can't be sampled in place with this sampler and format, or NULL.
  * NEAREST and LINEAR with CLAMP are what the linear layouts read (rtsample: NEAREST and
  * CLAMP; LINEAR on linear rows is probed by sgx_tri544 dmabuf).  Repeat/mirror wrap and
  * mipmaps are not read on a linear layout: they take the twiddled copy.  SGX_RT_INPLACE_ANY
  * lifts the filter/wrap check, for a probe. */
 static const char *
-linear_inplace_refusal(const struct pipe_sampler_view *view,
+linear_inplace_refusal(const struct sgx_draw_knobs *k, const struct pipe_sampler_view *view,
                        const struct pipe_sampler_state *ss, const struct sgx544_tex_fmt *f,
                        unsigned pitch)
 {
    const struct pipe_resource *p = view->texture;
    unsigned layout;
 
-   if (debug_get_bool_option("SGX_RT_NO_INPLACE", false))
+   if (k->rt_no_inplace)
       return "SGX_RT_NO_INPLACE";
-   if (!debug_get_bool_option("SGX_RT_INPLACE_ANY", false) &&
+   if (!k->rt_inplace_any &&
        ((ss->min_img_filter != PIPE_TEX_FILTER_NEAREST &&
          ss->min_img_filter != PIPE_TEX_FILTER_LINEAR) ||
         (ss->mag_img_filter != PIPE_TEX_FILTER_NEAREST &&
@@ -359,9 +369,9 @@ sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsign
       /* the faces' stride is the chain's from level 0 (T2 is face 0's base) */
       why = "a cube view that starts above level 0 has no texture word";
    } else if (!why && pitch &&
-              (refusal = linear_inplace_refusal(view, ss, &f, pitch)) == NULL) {
+              (refusal = linear_inplace_refusal(&ctx->knobs, view, ss, &f, pitch)) == NULL) {
       unsigned w = p->width0, h = p->height0, layout;
-      int override = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_LAYOUT_OVERRIDE_OFF);
+      int override = ctx->knobs.rt_sample_layout;
 
       static bool said;
 

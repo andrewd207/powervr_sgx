@@ -503,6 +503,8 @@ sgx_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    sgx_state_init(ctx);
    sgx_draw_init(ctx);
    sgx_program_init(ctx);
+   sgx_dep_knobs_read(&ctx->knobs);
+   sgx544_rt_knobs_read(&ctx->knobs);
 
    ctx->base.stream_uploader = u_upload_create_default(&ctx->base);
    if (!ctx->base.stream_uploader) {

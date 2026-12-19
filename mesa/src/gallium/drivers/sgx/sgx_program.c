@@ -7637,42 +7637,75 @@ sgx_program_compile_nir(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 
 /* a USSE2 program's key: the constant buffer dwords it reads */
 
-#define SGX_DEP_T0_ENV "SGX_DEP_T0"
-#define SGX_DEP_T1_ENV "SGX_DEP_T1"
-#define SGX_DEP_T2_ENV "SGX_DEP_T2"
-#define SGX_DEP_T3_ENV "SGX_DEP_T3"
+#define SGX_DEP_T0_ENV     "SGX_DEP_T0"
+#define SGX_DEP_T1_ENV     "SGX_DEP_T1"
+#define SGX_DEP_T2_ENV     "SGX_DEP_T2"
+#define SGX_DEP_T3_ENV     "SGX_DEP_T3"
+#define SGX_DEP_ORDER_ENV  "SGX_DEP_ORDER"
+#define SGX_DEP_T2_SHR_ENV "SGX_DEP_T2_SHR"
+#define SGX_DEP_T2_SHL_ENV "SGX_DEP_T2_SHL"
+/* SGX_DEP_T3=t2hi's value */
+#define SGX_DEP_T3_T2HI "t2hi"
+/* the state words SGX_DEP_T3=t2hi and SGX_DEP_T2_SHR/SHL work on, and the bits of T2 that
+ * t2hi copies to T3 (its top 12) */
+#define SGX_DEP_T2_WORD 2u
+#define SGX_DEP_T3_WORD 3u
+#define SGX_DEP_T2HI_MASK GENMASK(31, 20)
 
-/* a state word replaced by the hexadecimal value of an environment variable, when it is set */
-static void
-dep_word_override(uint32_t *word, const char *env)
+/* the dependent-read probes' knobs (sgx_draw_knobs), read once */
+void
+sgx_dep_knobs_read(struct sgx_draw_knobs *k)
 {
-   const char *v = getenv(env);
+   static const char *const word_env[SGX_SPEC_TEX_WORDS] = {SGX_DEP_T0_ENV, SGX_DEP_T1_ENV,
+                                                            SGX_DEP_T2_ENV, SGX_DEP_T3_ENV};
+   const char *t3 = getenv(SGX_DEP_T3_ENV);
+   const char *o = getenv(SGX_DEP_ORDER_ENV);
+   const char *shr = getenv(SGX_DEP_T2_SHR_ENV);
+   const char *shl = getenv(SGX_DEP_T2_SHL_ENV);
 
-   if (v)
-      *word = (uint32_t)strtoul(v, NULL, 16);
+   /* a state word replaced by the hexadecimal value of its variable, when it is set (T3's
+    * unless it is t2hi) */
+   k->dep_t3_t2hi = t3 && !strcmp(t3, SGX_DEP_T3_T2HI);
+   for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++) {
+      const char *v = getenv(word_env[w]);
+
+      k->dep_word_set[w] = v && !(w == SGX_DEP_T3_WORD && k->dep_t3_t2hi);
+      k->dep_word[w] = k->dep_word_set[w] ? (uint32_t)strtoul(v, NULL, 16) : 0;
+      k->dep_any |= v != NULL;
+   }
+   k->dep_t2_shr_set = shr != NULL;
+   k->dep_t2_shr = shr ? atoi(shr) : 0;
+   k->dep_t2_shl_set = shl != NULL;
+   k->dep_t2_shl = shl ? atoi(shl) : 0;
+   k->dep_order = o && strlen(o) >= SGX_SPEC_TEX_WORDS ? o : NULL;
+   k->dep_any |= shr || shl || o;
 }
 
-/* SGX_DEP_ORDER=abcd: register k of the state quad takes word (the digit at k) of T0 to T3, to
- * find where the TPU reads each word; SGX_DEP_T3=t2hi: T3 is T2's top 12 bits */
+/* The dependent read's state words of one unit as the probes set them: SGX_DEP_T0 to
+ * SGX_DEP_T3 replace a word; SGX_DEP_T3=t2hi: T3 is T2's top 12 bits; SGX_DEP_T2_SHR and
+ * SHL=n: the address as the state word may hold it, shifted right or left by n bits;
+ * SGX_DEP_ORDER=abcd: register k of the state quad takes word (the digit at k) of T0 to T3, to
+ * find where the TPU reads each word */
 static void
-dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
+dep_words_probe(const struct sgx_draw_knobs *k, uint32_t t[SGX_SPEC_TEX_WORDS])
 {
-   const char *o = getenv("SGX_DEP_ORDER");
-   const char *t3 = getenv(SGX_DEP_T3_ENV);
    uint32_t in[SGX_SPEC_TEX_WORDS];
 
-   if (t3 && !strcmp(t3, "t2hi"))
-      t[3] = t[2] & 0xfff00000u;
-   /* the address as the state word may hold it: shifted right or left by n bits */
-   if (getenv("SGX_DEP_T2_SHR"))
-      t[2] >>= atoi(getenv("SGX_DEP_T2_SHR"));
-   if (getenv("SGX_DEP_T2_SHL"))
-      t[2] <<= atoi(getenv("SGX_DEP_T2_SHL"));
-   if (!o || strlen(o) < SGX_SPEC_TEX_WORDS)
+   for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++) {
+      if (k->dep_word_set[w])
+         t[w] = k->dep_word[w];
+   }
+   if (k->dep_t3_t2hi)
+      t[SGX_DEP_T3_WORD] = t[SGX_DEP_T2_WORD] & SGX_DEP_T2HI_MASK;
+   if (k->dep_t2_shr_set)
+      t[SGX_DEP_T2_WORD] >>= k->dep_t2_shr;
+   if (k->dep_t2_shl_set)
+      t[SGX_DEP_T2_WORD] <<= k->dep_t2_shl;
+   if (!k->dep_order)
       return;
    memcpy(in, t, sizeof(in));
-   for (unsigned k = 0; k < SGX_SPEC_TEX_WORDS; k++)
-      t[k] = in[(o[k] - '0') % SGX_SPEC_TEX_WORDS];
+   for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
+      t[w] = in[(k->dep_order[w] - '0') % SGX_SPEC_TEX_WORDS];
 }
 
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
@@ -8626,12 +8659,8 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
             /* the dependent read's state words are tried with another T0 or T3 while their
              * form is settled on the hardware (a stock program's dependent state has T3 3e000000
              * and no filter bits in T0; sgx544-a31.md "dependent reads") */
-            dep_word_override(&spec.tex[u][0], SGX_DEP_T0_ENV);
-            dep_word_override(&spec.tex[u][1], SGX_DEP_T1_ENV);
-            dep_word_override(&spec.tex[u][2], SGX_DEP_T2_ENV);
-            if (!getenv(SGX_DEP_T3_ENV) || strcmp(getenv(SGX_DEP_T3_ENV), "t2hi"))
-               dep_word_override(&spec.tex[u][3], SGX_DEP_T3_ENV);
-            dep_words_probe(spec.tex[u]);
+            if (ctx->knobs.dep_any)
+               dep_words_probe(&ctx->knobs, spec.tex[u]);
          }
       }
    }

@@ -2226,8 +2226,12 @@ s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
 {
    /* srca has no bank 3 (one bank bit, h2): sa goes in srcb, the addend or class 0x03's A */
    const unsigned sa = s->pair_sa ? S2_FORM_SA_FLAG : 0;
-   /* (a product operand's second register read by lane 0 through its select: no copy) */
-   const unsigned vy = sgx_debug2(s->c, SGX_DBG2_NO_FMA_VY) ? 0 : S2_FORM_VY_LANE0_FLAG;
+   /* (a product operand's second register read by lane 0 through its select: no copy. Pixel
+    * programs only: in jellyfish's vertex program the same reads changed the colour the tablet
+    * drew (research/runs-2026-12-19/cc, j-ab1-novs against j-ab-none), not yet understood) */
+   const unsigned vy = sgx_debug2(s->c, SGX_DBG2_NO_FMA_VY) || s->c->stage != MESA_SHADER_FRAGMENT
+                          ? 0
+                          : S2_FORM_VY_LANE0_FLAG;
    const struct s2_slot slot_ab = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | vy, .abs = true};
    const struct s2_slot slot_b = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa | vy,
                                   .abs = true};

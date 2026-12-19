@@ -3991,6 +3991,54 @@ lanes written. What that lane reads is not measured, and usse_sim refuses such a
 class 0x01 and for fma. The same-lane forms ran in the jellyfish program, in the CHECK runs
 above, and in the dEQP sets (float42, tex50p, sh50, vary50) with no new failures.
 
+### 0x1c in a program: where the read and its wait go (oracle, 2026-12-19)
+
+**Status: oracle, 2026-12-19.** The stock compiler on the PC, our own shaders: glmark2's
+jellyfish fragment shader and 24 variants of it (no dependent read, the read alone, more
+independent work before and after the read, two reads, the texel at each precision). Outputs in
+`firmware/work/usse2/lab/depread/out/` (`v.glsl`, `k.glsl`, `h.glsl`); manifests
+`wdf-nosched-ireg` and `smp-ret-prec`. The schedule in prose, and what it means for our
+compiler, is in the main repository's `research/runs-2026-12-19/depread/STOCK-PLACEMENT.md`.
+
+- **The wait follows the read directly.** In every program here the word after the smp is its
+  `wdf`. Independent arithmetic is not moved in between, even five vec3 multiply-adds that need
+  nothing from the texel (`k_lateuse`, `j_extra`): all of it runs after the wait. The only words
+  seen between the two are a MOE `smlsi` (`k_two`, `k_lateuse`) and one move of a constant into
+  pa (`j_depuse`). With two reads, the second read's coordinate words go between the reads and
+  one `wdf` (drc 0) waits for both (`j_twodep`; `smpc_two2` above). This replaces the
+  "at the first use" in the wait's list above: the wait sits at the read, and the first use can
+  come many words later (8 in jellyfish).
+- **No nop before the read.** The word that writes the coordinate's last lane comes
+  directly before the smp in all of these programs and in the `smpc_*` frames above. The
+  hardware section's "every stock read has the nop" does not hold for these programs.
+- **The wait's h11 follows the next word, not the texel (probable).** h11 (`nosched` in
+  sgx2.xml) is set on the `wdf` when the word after it writes an internal register, and clear
+  when that word writes pa. A texel taken as F32 and scaled shows both: `h_x2` (the product to
+  pa) has it clear, `h_mul` (the product to an internal register) has it set. `h_sw`, a swizzle
+  through pack words, has it clear. Run `wdf-nosched-ireg`: `ireg[0..0] at h11-h11`. So the
+  set bit in "A sampled texel as a float" and the "h19" in the wait's list above are this h11,
+  the internal-register rule, and not a return format. h19, which sgx2.xml and usse2.def
+  name `texf32`, is 0 in every `wdf` here.
+- **The return format follows the texel's precision (probable).** h12-15 is 0xc for jellyfish's
+  highp texel, 0x8 for a mediump texel from a mediump sampler (`j_mpsmp`), 0 for a lowp texel
+  from a lowp sampler (`j_lowsmp`): run `smp-ret-prec`, `ret[2..3] at h14-h15`. A
+  `precision mediump float` default with the default sampler still gives 0xc (`j_mp`, the same
+  words as highp). The F16 and U8 texels stay in the coordinate's pa pair (h7 set). The F32
+  texel goes to r0-r3 in jellyfish, and to pa when four dead pa registers are there
+  (`k_two`, `k_scalar`, `h_dot`: F32 texel in pa, temporaries 0).
+- **The coordinate is written over its own source's dead pa pair.** Jellyfish's two
+  coordinate words write pa0-pa1, the iterated vWorld registers they read last (smp h2 = 1,
+  the coordinate in pa). The coordinate's middle value (z - y) is in the float classes'
+  pair 60.
+- **The float classes' r pairs 60-62 are not temporaries (oracle).** The USP header's
+  temporaries count (u16 at 0x46) is 0 in `j_nodep`, `k_two`, `k_scalar` and `h_dot`, all of
+  which write and read pairs 60 and up. It is 4 in jellyfish, which is the F32 texel's r0-r3
+  alone. This supports reading pairs 60-62 as i0-i2 (the open question in "The cube read").
+- **No scale after an F32 read.** No stock program here multiplies an F32 texel by 1/255
+  before using it, so the stock compiler expects the F32 return in 0-1. Our hardware runs read
+  0-255 with our state words ("0x1c on hardware: the return format"). Which state bit or format
+  gives 0-1 is **open**.
+
 ## Newer compilers (1.17)
 
 The tablet's compiler for this core is rev 115 of the 1.9 driver. TI ships a newer

@@ -131,6 +131,8 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
     "SGX544: build every frame's tile streams afresh, not keep the last frame's when their count and the object's place are the same"},
    {"samplepaths", SGX_DEBUG_SAMPLE_PATHS,
     "SGX544: print the path each render target or linear buffer is sampled by (in place, with its layout, or through a twiddled CPU copy, and why), once a resource and path; a line to stderr on the draw path, so not by default: a write to a log on slow storage can block the frame for seconds"},
+   {"noexportfence", SGX_DEBUG_NO_EXPORT_FENCE,
+    "a buffer exported (a Wayland window's, at its first swap) after renders into it were submitted gets no fence of theirs on its dma-buf, as before: the compositor or the display may read it before they finish"},
    {"flushrt", SGX_DEBUG_FLUSH_RT,
     "send SGX_FLUSH_HW_RENDER_TARGET at a target's destruction (hangs a srvinit microkernel)"},
    DEBUG_NAMED_VALUE_END};
@@ -866,6 +868,7 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config,
       .host_time = (sgx_drv_debug & SGX_DEBUG_HOST_TIME) != 0,
       .no_region_reuse = (sgx_drv_debug & SGX_DEBUG_NO_RGN_CACHE) != 0,
       .no_streams_reuse = (sgx_drv_debug & SGX_DEBUG_NO_STREAM_CACHE) != 0,
+      .no_export_fence = (sgx_drv_debug & SGX_DEBUG_NO_EXPORT_FENCE) != 0,
    };
 
    if (screen->dev_fd == fd && !(screen->dev = sgxws_dev_create(fd, &wsopts))) {

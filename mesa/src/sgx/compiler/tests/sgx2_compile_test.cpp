@@ -2335,6 +2335,75 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_is_a_dependent_read)
 }
 
 /*
+ * vec4(t.rgb, 0.6) of a dependent read (sm_jelly's fs_dep; spec-speed FINDINGS.md 1B): the texel
+ * stays packed U8 in the read's pair, and the colour is it with the alpha byte masked in (0.6 is
+ * byte 153): an and of the other bytes and an or of the constant, no temporaries for the texel.
+ * SGX_COMPILER_DEBUG2=nou8const reads it as F32 and packs it again, as before.
+ */
+TEST_F(sgx2_compile_test, texture_dependent_read_colour_with_constant_alpha_stays_u8)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+   static const float ALPHA = 0.6f;
+   static const uint32_t ALPHA_BYTE_KEEP = 0x00ffffffu, ALPHA_0_6_WORD = 0x99000000u;
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.cheap_colour = true;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   nir_def *c = nir_fadd_imm(&b, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0), -0.5);
+   nir_def *t = tex_of(b, smp, c);
+   colour(nir_vec4(&b, nir_channel(&b, t, 0), nir_channel(&b, t, 1), nir_channel(&b, t, 2),
+                   nir_imm_float(&b, ALPHA)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string u8 = text();
+   char want[64];
+
+   EXPECT_EQ(out.dep_tex_read, 1u);
+   EXPECT_NE(u8.find("smp.2d pa2, pa2, "), std::string::npos) << u8;
+   snprintf(want, sizeof(want), "#%u", ALPHA_BYTE_KEEP);
+   EXPECT_NE(u8.find(want), std::string::npos) << u8;
+   snprintf(want, sizeof(want), "#%u", ALPHA_0_6_WORD);
+   EXPECT_NE(u8.find(want), std::string::npos) << u8;
+   EXPECT_NE(u8.find("and pa0, pa2, "), std::string::npos) << u8;
+   EXPECT_NE(u8.find("or o0, pa0, #0"), std::string::npos) << u8;
+   /* no F32 return and no pack of the colour */
+   EXPECT_EQ(u8.find("pck"), std::string::npos) << u8;
+   EXPECT_EQ(out.n_pa, 4u);
+}
+
+TEST_F(sgx2_compile_test, texture_dependent_read_colour_with_constant_alpha_nou8const_f32)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+   static const float ALPHA = 0.6f;
+
+   extra_opts.debug2 = SGX_DBG2_NO_U8_CONST;
+   extra_opts.tex_bgra = 1;
+   extra_opts.cheap_colour = true;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   nir_def *c = nir_fadd_imm(&b, nir_fmul_imm(&b, nir_load_var(&b, uv), 2.0), -0.5);
+   nir_def *t = tex_of(b, smp, c);
+   colour(nir_vec4(&b, nir_channel(&b, t, 0), nir_channel(&b, t, 1), nir_channel(&b, t, 2),
+                   nir_imm_float(&b, ALPHA)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string f32 = text();
+
+   /* the four F32 registers, packed again */
+   EXPECT_NE(f32.find("pck"), std::string::npos) << f32;
+   EXPECT_EQ(f32.find("and pa0, pa2, "), std::string::npos) << f32;
+}
+
+/*
  * A discarding program's two phases (sgx2_compile.c, above s2_finish; the stock driver's
  * layout on the SGX544): phas.i naming phase 1 with the temporaries and wait 1, phase 0
  * up to the keep test into p1, (p1) atst8 pa0, pa0 [end] on two sa words, the feedback

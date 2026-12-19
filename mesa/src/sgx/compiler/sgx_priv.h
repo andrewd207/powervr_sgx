@@ -451,6 +451,10 @@ enum sgx_debug2 {
    /* USSE2: only the four-lane writes and the fmad4 words carry h11, not every word over an
     * internal value's life (s2_ireg_nosched), as before */
    SGX_DBG2_NO_IREG_NOSCHED = BITFIELD64_BIT(12),
+   /* USSE2: a dependent read whose texel is the colour with some channels constant
+    * (vec4(t.rgb, 0.6)) returns F32 and the colour is packed from it, as before, not packed U8
+    * with the constant bytes masked in (s2_dep_colour_k) */
+   SGX_DBG2_NO_U8_CONST = BITFIELD64_BIT(13),
 };
 
 static inline bool

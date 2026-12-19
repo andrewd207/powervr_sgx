@@ -431,6 +431,11 @@ struct s2_layout {
 #define S2_SMP_RETURN_F16     0x8u
 #define S2_SMP_RETURN_F32     0xcu
 #define S2_DEP_F32_REGS       4u /* a texel returned as F32: one register a stored byte */
+/* a dependent read's packed U8 texel as the colour with at most this many channels constant
+ * (s2_dep_colour_k): the stock compiler's form has one (alpha); every channel but one may be */
+#define S2_DEP_U8_CONST_CHANNELS_MAX (S2_VEC4 - 1u)
+/* a colour byte's mask before it is shifted to its place */
+#define S2_COLOUR_BYTE_MASK   0xffu
 /* T3 b31 on an F32 read's state: the floats come back normalised, 0-1, not 0-255, so the program
  * does not scale them (the stock driver's dependent and PDS F32 reads, stock-jelly README §3;
  * the PDS's F32 samples already set it, sgx544_tex_t3_f16). SGX_COMPILER_DEBUG2=depscale: clear,
@@ -553,6 +558,12 @@ struct s2_ctx {
    int texel_colour;
    /* and its alpha byte is forced to one: an or of the alpha mask instead of a pack */
    bool texel_alpha_one;
+   /* the dependent texel that is the colour has constant channels (s2_dep_colour_k): the vec4
+    * that is them (its SSA index, -1 none), whether the colour store reads it, and its
+    * constant bytes, in place in the colour word, and their mask */
+   int dep_colour_k_def;
+   bool dep_colour_k_on;
+   uint32_t dep_colour_kword, dep_colour_kmask;
    /* the instructions the program had before its colour (s2_emit_colour): a texel that is the
     * colour as it is needs none (nothing else reads it) */
    unsigned ins_before_colour;
@@ -2371,6 +2382,8 @@ struct s2_v4_info {
 };
 
 static bool s2_dep_texel_is_colour(const struct s2_ctx *s, nir_tex_instr *tex);
+static bool s2_dep_colour_k_vec(const struct s2_ctx *s, const nir_alu_instr *alu,
+                                const nir_def *tdef, uint32_t *kword, uint32_t *kmask);
 
 /* whether instr is a dependent read whose texel comes back as F32 (s2_emit_dep_tex's f32), its
  * scale left to the internal path (not with SGX_COMPILER_DEBUG2=nov3iregs) */
@@ -4120,6 +4133,87 @@ s2_texel_alpha_one(struct s2_ctx *s, nir_alu_instr *alu)
    return true;
 }
 
+/*
+ * vec4 of a dependent read's texel channels in their own lanes and constants (vec4(t.rgb, 0.6)),
+ * read by nothing but the colour store, of a unit whose packed bytes are the colour's order:
+ * the texel stays packed U8 (one register, no temporaries) and the colour is it with the
+ * constant bytes masked in, an and and an or (the stock compiler's fs_dep form, spec-speed
+ * FINDINGS.md 1B), not four F32 registers packed again. Not with SGX_COMPILER_DEBUG2=nou8const.
+ * kword: the constants' bytes in place; kmask: their bytes' mask.
+ */
+static bool
+s2_dep_colour_k_vec(const struct s2_ctx *s, const nir_alu_instr *alu, const nir_def *tdef,
+                    uint32_t *kword, uint32_t *kmask)
+{
+   unsigned n_k = 0, n_t = 0;
+
+   *kword = *kmask = 0;
+   if (alu->op != nir_op_vec4 || s->c->stage != MESA_SHADER_FRAGMENT ||
+       !s->c->opts->cheap_colour || sgx_debug2(s->c, SGX_DBG2_NO_U8_CONST) ||
+       alu->def.bit_size != 32)
+      return false;
+   nir_foreach_use_including_if (src, &alu->def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *u = nir_src_use_instr(src);
+
+      if (u->type != nir_instr_type_intrinsic)
+         return false;
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(u);
+
+      if (in->intrinsic != nir_intrinsic_store_output || nir_intrinsic_component(in) ||
+          nir_intrinsic_write_mask(in) != SGX2_ISA_MOVE_WMASK_VAL_XYZW)
+         return false;
+   }
+   for (unsigned ch = 0; ch < S2_VEC4; ch++) {
+      const nir_alu_src *as = &alu->src[ch];
+
+      if (as->src.ssa == tdef) {
+         if (as->swizzle[0] != ch)
+            return false;
+         n_t++;
+         continue;
+      }
+      if (!nir_src_is_const(as->src) || as->src.ssa->bit_size != 32)
+         return false;
+      const uint32_t byte_mask = S2_COLOUR_BYTE_MASK << (S2_COLOUR_BYTE_BITS * s2_colour_byte[ch]);
+
+      *kmask |= byte_mask;
+      *kword |= (uint32_t)float_to_ubyte(nir_src_comp_as_float(as->src, as->swizzle[0]))
+                << (S2_COLOUR_BYTE_BITS * s2_colour_byte[ch]);
+      n_k++;
+   }
+   return n_t > 0 && n_k > 0 && n_k <= S2_DEP_U8_CONST_CHANNELS_MAX;
+}
+
+/* the vec4 of s2_dep_colour_k_vec, once its texel is a packed U8 dependent read: its value is
+ * the texel's (no code), its constants kept for s2_emit_colour */
+static bool
+s2_dep_colour_k(struct s2_ctx *s, nir_alu_instr *alu)
+{
+   uint32_t kword, kmask;
+
+   if (alu->op != nir_op_vec4 || s->dep_colour_k_def >= 0)
+      return false;
+   for (unsigned ch = 0; ch < S2_VEC4; ch++) {
+      nir_def *t = alu->src[ch].src.ssa;
+      const struct s2_val *v = &s->vals[t->index];
+
+      if (nir_src_is_const(alu->src[ch].src))
+         continue;
+      if (v->kind != S2_VAL_DEPTEXEL || s->dep_eager || s->dep_f32[v->k[0]] ||
+          !(s->c->opts->tex_bgra >> v->comp & 1) ||
+          !s2_dep_colour_k_vec(s, alu, t, &kword, &kmask))
+         return false;
+      s->vals[alu->def.index] = *v;
+      s->dep_colour_k_def = (int)alu->def.index;
+      s->dep_colour_kword = kword;
+      s->dep_colour_kmask = kmask;
+      return true;
+   }
+   return false;
+}
+
 /* ------------------------------------------------------------------------
  * 32-bit integers (native_integers): single registers, booleans 0 / ~0
  *
@@ -4722,6 +4816,8 @@ s2_emit_alu(struct s2_ctx *s, nir_alu_instr *alu)
                alu->def.bit_size, nir_op_infos[alu->op].name);
       return;
    }
+   if (s2_dep_colour_k(s, alu))
+      return;
    if (s2_v4_emitted(s, alu)) {
       s2_v4_emit(s, alu);
       return;
@@ -5234,6 +5330,7 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
           s->c->opts->tex_bgra >> s->vals[ls.ssa->index].comp & 1) {
          /* as a PDS texel: the packed bytes are the colour's order, so they are moved to o0 */
          s->dep_colour_pa = (int)s->vals[ls.ssa->index].n;
+         s->dep_colour_k_on = (int)ls.ssa->index == s->dep_colour_k_def;
          s->colour_mask = wm;
          return;
       }
@@ -5490,6 +5587,11 @@ s2_dep_texel_is_colour(const struct s2_ctx *s, nir_tex_instr *tex)
          return false;
       nir_instr *u = nir_src_use_instr(src);
 
+      uint32_t kword, kmask;
+
+      if (u->type == nir_instr_type_alu &&
+          s2_dep_colour_k_vec(s, nir_instr_as_alu(u), &tex->def, &kword, &kmask))
+         continue;
       if (u->type != nir_instr_type_intrinsic)
          return false;
       nir_intrinsic_instr *in = nir_instr_as_intrinsic(u);
@@ -6488,6 +6590,20 @@ s2_emit_colour(struct s2_ctx *s)
    if (!s->colour_mask)
       return;
    if (s->dep_colour_pa >= 0) {
+      if (s->dep_colour_k_on) {
+         /* its constant channels' bytes masked in: an or alone when they are all 0xff, an
+          * and alone when all 0, else both */
+         struct s2_ref t = s2_ref(S2_PA, s->dep_colour_pa);
+
+         if (s->dep_colour_kword != s->dep_colour_kmask) {
+            s2_bitop_into(s, SGX2_ISA_OPC_AND, s2_colour_dst(s), t, ~s->dep_colour_kmask);
+            t = s2_colour_dst(s);
+         }
+         if (s->dep_colour_kword)
+            s2_bitop_into(s, SGX2_ISA_OPC_OR, s2_colour_dst(s), t, s->dep_colour_kword);
+         s2_colour_finish(s);
+         return;
+      }
       s2_colour_move(s, s2_ref(S2_PA, s->dep_colour_pa));
       s2_colour_finish(s);
       return;
@@ -11072,6 +11188,7 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
    s.discard_on = !c->opts->no_discard && !sgx_debug(c, SGX_DBG_NO_DISCARD);
    s.texel_colour = -1;
    s.dep_colour_pa = -1;
+   s.dep_colour_k_def = -1;
    s.dep_raw_pa = -1;
    memset(s.texel_conv, -1, sizeof(s.texel_conv));
    memset(s.texel_hi, -1, sizeof(s.texel_hi));

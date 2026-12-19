@@ -4037,7 +4037,79 @@ compiler, is in the main repository's `research/runs-2026-12-19/depread/STOCK-PL
 - **No scale after an F32 read.** No stock program here multiplies an F32 texel by 1/255
   before using it, so the stock compiler expects the F32 return in 0-1. Our hardware runs read
   0-255 with our state words ("0x1c on hardware: the return format"). Which state bit or format
-  gives 0-1 is **open**.
+  gives 0-1 is **open**. The stock capture below narrows it to T3 b31.
+
+### The jellyfish program as the stock driver uploads it (oracle, 2026-12-19)
+
+**Status: oracle (O), 2026-12-19.** The stock driver ran our sm_jelly on the tablet (stock-mini,
+DDK 1.10) under pvrtrace. The uploaded programs were read from the client's copy of the pixel
+code heap. Fields and counts only. The full write-up, with timing, is the main repository's
+`research/runs-2026-12-19/stock-jelly/README.md`. **No fieldmap run** stands behind the class
+0x03 mask reading below: it is one program's words plus the depread lab's, so it is **probable**.
+A manifest would need a sweep of vec2/vec3/vec4 sums into internal registers.
+
+**The upload: phase word, compiled words, appended end.**
+- **The opener.** The driver puts the one-phase opener `phas.i #0, #0 [wait=7]` (no end) in
+  front of the compiler's 15 words.
+- **Operand renumbering only.** The driver changes four words, and only in operand numbers:
+  - the three coordinate words' constant fields (each +2);
+  - the smp's texture-state field, l7-13 (0 to 5).
+
+  The wait, its h11, the four-lane words and the pack come out as compiled.
+- **The end is a driver word.**
+  - **Blended draw:** the driver appends a class 0x10 word with **h18 set**. It is `sop2 o0,
+    pa0, o0`, c1 = src1 alpha, c2 = 1 - src1 alpha, by the SGX545 table: SRC_ALPHA,
+    ONE_MINUS_SRC_ALPHA. The pack stays as compiled, writing pa0 with h18 clear. 17 words.
+  - **Blend off:** nothing is appended. The pack's destination bank becomes o (h0-1 = 1) and
+    its **h18 is set**. 16 words.
+
+  So **h18 ends the program in class 0x10 and in the pack (class 0x08)**, as the SGX545 has
+  it. This is the form our blend epilogue already uses.
+- **The appended blend word is the same in every blended draw of the frame** (the gradient's
+  and fs_const's too).
+
+**The smp's state field counts pairs (probable).** After the upload the caustics read's state
+field l7-13 is 5. The four texture words sit ten words into the constant block that the
+secondary PDS program DMAs into sa, so pair 5 = sa10-sa13 if the block lands at sa0. This
+agrees with "the texture state, l7-13" above being a pair number, like the coordinate.
+
+**The read's return format follows the use (probable).** fs_dep's program (the caustics read
+alone, its texel straight to the output through one class 0x10 word) has h12-15 = 0, packed
+U8, one register. The jellyfish's (arithmetic on the texel) has 0xc. The rest of the smp word
+is the same in both.
+
+**The F32 return's range.** The jellyfish's smp is ours in every field but the coordinate bank
+(h2), and the program never scales the texel. The caustics' T0 and T1 match what our driver
+writes for that texture. **T3 differs:** stock 0x80002000, ours 0x00002000. "0x1c on hardware:
+the return format" tried T3 b31 with the packed return only. So **T3 b31 with h12-15 = 0xc
+giving 0-1 floats is the likely answer (G), not yet run.**
+
+**Class 0x03 widths 2 and 6: the add and the multiply, with a four-lane mask (probable).**
+- **The forms.** The stock jellyfish's four-lane words are all class 0x03, all writing the
+  internal registers (DN pair 61):
+  - vAmbient + vDiffuse and the + caustics.rgb are width (h20-22) **2**;
+  - the multiply by the colour map is width **6**.
+
+  The program's one-lane words use the same forms: the alpha's add is width 2, the pow's
+  multiply after the `flog2` is width 6. So width 2 is the add, width 6 the multiply. Neither
+  is the dot (0, 1) or our staged multiply-add (3).
+- **Four-lane against one-lane, inside one width:** h7-8 (the `WMASK` field in sgx2.xml) is 3
+  against 1, and **h9-10 (`C03_H9_10`) is 1 against 0**. Nothing else differs:
+  - h11, h15, h16 and h23 are set in both;
+  - h12-13, h17-19 (but one one-lane word's h17) and h24-26 are 0 in both.
+
+  Reading **h7-10 as a four-bit lane mask** (x = h7 to w = h10) gives x, y, z for the vec3
+  sums and x alone for the scalars.
+- **The depread lab fits the mask reading at widths 2, 6 and 7** (`k_many`'s width 7 word: mask
+  x, y, z) **and in one width 3 word** (`j_extra_after`). It does not fit `k_two`'s width 3
+  multiply-add (h7-8 = 1 with h9-10 = 3). So: probable for widths 2, 6 and 7, **open for width
+  3**. sgx2.xml's `WMASK` (h7-8) and `C03_H9_10` would merge into one mask for these widths.
+- **Repeats and selects.** No float-class word has a repeat field, and these words set no
+  select or h-bit that the one-lane form lacks.
+- **Against ours, and the open question.** Our compiler's four-lane sums are class 0x01 with
+  h9-11 = 7. On the tablet they cost about two words each (research/runs-2026-12-19/drd).
+  Whether class 0x03 width 2 or 6 over three lanes issues in one is **open**: an o0 probe of
+  each (mask x, xy, xyz, xyzw), and then the jellyfish's sums in that form, would settle it.
 
 ## Newer compilers (1.17)
 

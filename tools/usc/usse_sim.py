@@ -273,7 +273,7 @@ class Sim:
         self.iv = {}  # internal register -> its four lanes' bits
         self.iv_clobbered = set()  # internal registers a sample overwrote
         self.vertex = vertex  # check the vertex movi hazard
-        self.strict = strict  # a vertex movi hazard fails instead of warning
+        self.strict = strict  # a vertex movi or internal-register deschedule hazard fails
         self.colour = []  # the colour pack's float lanes, in output order
         self.mem = {}  # byte address -> dword
         self.pending = [[] for _ in range(DRCS)]  # per DRC: (register key, value)
@@ -342,6 +342,10 @@ class Sim:
                 if self.strict:
                     raise SimError("vertex movi hazard: " + h)
                 print("warning: vertex movi hazard: " + h, file=sys.stderr)
+        for h in ireg_deschedule_hazards(lines):
+            if self.strict:
+                raise SimError("internal-register deschedule hazard: " + h)
+            print("warning: internal-register deschedule hazard: " + h, file=sys.stderr)
         pc = 0
         n = 0
         while pc < len(lines):
@@ -1330,6 +1334,27 @@ def self_test():
         ok, what = True, "fails"
     bad += not ok
     print(f"{'ok  ' if ok else 'FAIL'} vertex movi: --strict fails: {what}")
+    # the internal-register deschedule hazard: every word over an internal value's life carries
+    # a nosched bit (class 0x01's h11 in h9_11, class 0x03's h11, the others' nosched); a movi
+    # run staging an fmad4 has none and is not flagged
+    held = ["fmul r120, b3_14, pa8 [h9_11=7]", "fmul r0, b3_14, r120 [h9_11=4]",
+            "or pa0, pa3, #0 [skipinv nosched]", "fmul r2, b3_14, r120",
+            "fma r0.y, pa0.x, pa0.x, pa2.x"]
+    gap_fma = ["fmul r120, b3_14, pa8 [h9_11=7]", "fma r0.y, pa0.x, pa0.x, pa2.x",
+               "fmul r2, b3_14, r120"]
+    gap_limm = ["fmad4 r122, b3_12.p0, i0.p17, i0.p4 [h9_10=3 h11=1]", "limm r4, #0x10",
+                "fadd r124, r120, r122.x [h9_11=7]"]
+    four_no_h11 = ["fmul r120, b3_14, pa8 [h9_11=3]", "fmul r2, b3_14, r120"]
+    for name, prog, want_hazards in (
+            ("ireg deschedule: every word held", held, 0),
+            ("ireg deschedule: fma in a life", gap_fma, 1),
+            ("ireg deschedule: limm in a life", gap_limm, 1),
+            ("ireg deschedule: four-lane write without h11", four_no_h11, 1),
+            ("ireg deschedule: staged movi run", staged, 0)):
+        got = len(ireg_deschedule_hazards(prog))
+        ok = got == want_hazards
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {got} hazard(s)")
     # the cost model: nine fifths past a window of 36, tripled past 128 words
     for name, got, want in (
             ("cost fast", cost(100, 36, False), 100.0),
@@ -1451,6 +1476,74 @@ def is_four_lane_word(line):
     return bool(m and int(m.group(1)) >= I_PAIR_FIRST_REG and fl and fl.group(1) in I_FOUR_H9_11)
 
 
+# The internal registers do not survive a deschedule, and the task may be descheduled after any
+# word without a nosched bit (research/runs-2026-12-19/int1, res-p1: the 11 dynamic-indexing
+# programs that held i0-i2 over limm, testmask and pair words read wrong values until every word
+# over those lives carried one). The bit: "nosched" in the classes with a field, h11 in class
+# 0x03, and h11 (h9_11's top bit) in class 0x01. A movi has none: a run of movis staging a dot or
+# fmad4 is the reference compiler's own form and is not flagged.
+I_COUNT = 4
+C01_H11_FLAG = 4  # h11 within class 0x01's h9_11
+IREG_WRITE_OPS_FOUR = ("fmad4", "fmul4", "fadd4")
+IREG_HAZARD_EXEMPT_OPS = ("movi", "fa440700")
+
+
+def writes_internal(line):
+    """the internal register a word writes (a movi's i<n>, a four-lane word's r(120 + 2n)), or
+    None"""
+    s = line.strip()
+    m = MOVI_LINE_RE.match(s)
+    if m:
+        return int(m.group(1))
+    w = s.split()
+    if len(w) < 2:
+        return None
+    m = re.match(r"r(\d+)", w[1])
+    if not m or int(m.group(1)) < I_PAIR_FIRST_REG:
+        return None
+    n = (int(m.group(1)) - I_PAIR_FIRST_REG) // 2
+    if n >= I_COUNT:
+        return None
+    if is_four_lane_word(s) or w[0].split(".")[0] in IREG_WRITE_OPS_FOUR:
+        return n
+    return None
+
+
+def has_nosched_bit(line):
+    """whether a word is marked not to be descheduled after it"""
+    s = line.strip()
+    bracket = s.find("[")
+    flags = s[bracket:] if bracket >= 0 else ""
+    if re.search(r"\bnosched\b", flags) or re.search(r"\bh11=1\b", flags):
+        return True
+    m = re.search(r"\bh9_11=(\d+)", flags)
+    return bool(m and int(m.group(1)) & C01_H11_FLAG)
+
+
+def ireg_deschedule_hazards(lines):
+    """One message per word without a nosched bit from a word writing an internal register up to
+    (not including) the last word reading that value before it is written again."""
+    words = [(k, l) for k, l in enumerate(lines) if line_op(l) is not None]
+    hazards = []
+    for a, (k, line) in enumerate(words):
+        n = writes_internal(line)
+        if n is None:
+            continue
+        last = a
+        for b2 in range(a + 1, len(words)):
+            if reads_internal(words[b2][1], n):
+                last = b2
+            if writes_internal(words[b2][1]) == n:
+                break
+        for c in range(a, last):
+            kc, lc = words[c]
+            if line_op(lc) in IREG_HAZARD_EXEMPT_OPS or has_nosched_bit(lc):
+                continue
+            hazards.append(f"word {kc}: {line_op(lc)} without nosched while i{n} (word {k}) "
+                           f"is still to be read")
+    return hazards
+
+
 def cost(words, window, dep_reads, doutis=0, four_lane=0):
     """the estimate for a pixel program of words at a window, with dependent reads or not, its
     primary program's DOUTIs (plain iterations) and its four-lane internal-register words"""
@@ -1497,7 +1590,8 @@ def main():
     ap.add_argument("--vertex", action="store_true",
                     help="the program is a vertex program: check the movi hazard")
     ap.add_argument("--strict", action="store_true",
-                    help="fail on a vertex movi hazard instead of warning")
+                    help="fail on a vertex movi or internal-register deschedule hazard "
+                         "instead of warning")
     args = ap.parse_args()
     regs = {}
     for r in args.regs:

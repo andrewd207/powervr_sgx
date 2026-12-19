@@ -1070,6 +1070,75 @@ TEST_F(sgx2_compile_test, uniform_test_recomputed_at_each_use)
    EXPECT_EQ(n, TESTS_PER_READ * READS) << t;
 }
 
+/* u[i] of a uniform vec4 array at an index known only at run time (st's load_uniform after
+ * sgx_program.c rescale_uniform: offset, base and range in components): one read of each element
+ * and a chain of selects (uniform_ladder_instr). SGX_COMPILER_DEBUG2=nouladder leaves it to the
+ * backend, which refuses it */
+constexpr unsigned LADDER_ELEMS = 4, LADDER_COMPS = 4, LADDER_INDEX_K = 16;
+
+static void
+uniform_ladder_shader(nir_builder *b, nir_variable *col)
+{
+   nir_def *i = nir_load_uniform(b, 1, 32, nir_imm_int(b, 0), .base = LADDER_INDEX_K,
+                                 .range = 1, .dest_type = nir_type_int32);
+   nir_def *u = nir_load_uniform(b, LADDER_COMPS, 32, nir_imul_imm(b, i, LADDER_COMPS),
+                                 .base = 0, .range = LADDER_ELEMS * LADDER_COMPS,
+                                 .dest_type = nir_type_float32);
+   nir_store_var(b, col, u, 0xf);
+}
+
+TEST_F(sgx2_compile_test, uniform_array_dynamic_index_ladder)
+{
+   uniform_ladder_shader(&b, var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor",
+                                 FRAG_RESULT_COLOR));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(out.log ? strstr(out.log, "indexed uniform") : nullptr, nullptr) << out.log;
+}
+
+TEST_F(sgx2_compile_test, uniform_array_dynamic_index_refused_without_ladder)
+{
+   extra_opts.debug2 |= SGX_DBG2_NO_UNIFORM_LADDER;
+   uniform_ladder_shader(&b, var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor",
+                                 FRAG_RESULT_COLOR));
+   EXPECT_FALSE(compile());
+   EXPECT_NE(strstr(out.log, "indexed uniform array"), nullptr) << out.log;
+}
+
+/* An int uniform (a loop bound, dEQP's ui_four) is not hoisted into the draw's secondary: the
+ * hoisted values are worked out from the constant buffer's words as they are (sgx_hoist_eval),
+ * where an int is its integer bits, and the program reads it as a float. A float uniform the
+ * same program reads is hoisted as before */
+constexpr unsigned HOIST_INT_K = 0, HOIST_FLOAT_K = 4;
+
+TEST_F(sgx2_compile_test, int_uniform_not_hoisted)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_def *vx = nir_load_var(&b, x);
+   nir_def *n = nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0), .base = HOIST_INT_K, .range = 1,
+                                 .dest_type = nir_type_int32);
+   nir_def *f = nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0), .base = HOIST_FLOAT_K,
+                                 .range = 1, .dest_type = nir_type_float32);
+   nir_def *a = nir_fmul(&b, nir_channel(&b, vx, 0), nir_i2f32(&b, n));
+   nir_def *m = nir_fmul(&b, nir_channel(&b, vx, 1), f);
+   colour(nir_vec4(&b, a, m, a, m));
+   const uint32_t values[] = {4u, 0, 0, 0, 0x40400000u /* 3.0 */};
+   extra_opts.sec_sa = true;
+   extra_opts.hoist_uniforms = true;
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = values;
+   extra_opts.uniform_dwords = ARRAY_SIZE(values);
+   ASSERT_TRUE(compile()) << out.log;
+   bool float_hoisted = false;
+   for (unsigned k = 0; k < out.n_hoist; k++)
+      for (unsigned i = 0; i < out.hoist[k].n_src; i++) {
+         if (out.hoist[k].src[i].kind != SGX_HOIST_SRC_UNIFORM)
+            continue;
+         EXPECT_NE(out.hoist[k].src[i].index, HOIST_INT_K) << "node " << k;
+         float_hoisted |= out.hoist[k].src[i].index == HOIST_FLOAT_K;
+      }
+   EXPECT_TRUE(float_hoisted) << text();
+}
+
 /* a then-side too long to flatten (more than peephole_select's limit of 200
  * instructions) stays a branch: test into p0, (!p0) br over it */
 constexpr unsigned LONG_BRANCH_MULS = 210;
@@ -1146,6 +1215,97 @@ TEST_F(sgx2_compile_test, loop_with_break_branches_back_to_its_head)
                              "or r5, r0, #0 [skipinv]\n"
                              "pck pa0, r2.zyxw, r4\n"
                              "or o0, pa0, #0 [skipinv end_guess]\n"));
+}
+
+/*
+ * c = c.yzwx * k in a loop NIR could not unroll (dEQP's vector_subscript dynamic-loop writes):
+ * the multiply writes the register the loop carries c in and reads it on another channel. Its
+ * pair words run one after another, so the product goes to a temporary and is copied into the
+ * register after the last word (s2_alu_dst, s2_dst_alias_flush); written in place, the second
+ * pair's w read the new x (dEQP's coords.x * 0.5 for coords.w, on the tablet). The check: in the
+ * loop body, no word reads r0 (c.x) once a word has written it
+ */
+TEST_F(sgx2_compile_test, loop_register_rotated_by_its_own_product)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_variable *c = nir_local_variable_create(b.impl, glsl_vec4_type(), "c");
+   nir_def *vx = nir_load_var(&b, x), *vy = nir_load_var(&b, y);
+   nir_store_var(&b, c, vx, 0xf);
+   nir_push_loop(&b);
+   nir_def *cv = nir_load_var(&b, c);
+   nir_push_if(&b, nir_flt(&b, nir_channel(&b, vy, 0), nir_channel(&b, cv, 0)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   static const unsigned ROTATE[] = {1, 2, 3, 0};
+   nir_store_var(&b, c, nir_fmul(&b, nir_swizzle(&b, cv, ROTATE, 4), nir_channel(&b, vy, 1)),
+                 0xf);
+   nir_pop_loop(&b, NULL);
+   colour(nir_load_var(&b, c));
+   ASSERT_TRUE(compile()) << out.log;
+   const std::string t = text();
+   /* the body: past the break's (p0) br, up to the branch back */
+   size_t at = t.find("(p0) br"), end = t.find("br #-");
+   ASSERT_NE(at, std::string::npos) << t;
+   ASSERT_NE(end, std::string::npos) << t;
+   bool written = false;
+   for (at = t.find('\n', at) + 1; at < end; at = t.find('\n', at) + 1) {
+      const std::string line = t.substr(at, t.find('\n', at) - at);
+      const size_t sp = line.find(' ');
+      const size_t comma = line.find(',');
+      ASSERT_NE(comma, std::string::npos) << line;
+      const std::string dst = line.substr(sp + 1, comma - sp - 1);
+      const std::string srcs = line.substr(comma + 1) + ",";
+      EXPECT_FALSE(written && (srcs.find(" r0,") != std::string::npos ||
+                               srcs.find(" r0 ") != std::string::npos))
+         << "r0 read after the body wrote it: " << line << "\n" << t;
+      if (dst == "r0")
+         written = true;
+   }
+}
+
+/*
+ * A vector the loop writes one channel of, with no value before the loop (dEQP's vector_subscript
+ * dynamic-loop writes: vec4 res; for (...) res[i] = ...): the channels not yet written are
+ * undefined on the first trip. They start as 0.0 (sgx_nir.c, nir_lower_undef_to_zero), so the
+ * selects that pick the written channel never meet an earlier task's NaN in the register. The
+ * check: before the loop's head, a limm loads 0 (i starts at 1.0, so only the zeroed channels
+ * load 0)
+ */
+TEST_F(sgx2_compile_test, loop_carried_undefined_starts_as_zero)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_variable *c = nir_local_variable_create(b.impl, glsl_vec4_type(), "c");
+   nir_variable *i = nir_local_variable_create(b.impl, glsl_float_type(), "i");
+   nir_def *vx = nir_load_var(&b, x), *vy = nir_load_var(&b, y);
+   nir_store_var(&b, i, nir_imm_float(&b, 1.0f), 1);
+   nir_push_loop(&b);
+   nir_def *iv = nir_load_var(&b, i);
+   nir_push_if(&b, nir_fge(&b, iv, nir_channel(&b, vy, 0)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_def *cv = nir_load_var(&b, c);
+   nir_def *at0 = nir_feq_imm(&b, iv, 1.0);
+   nir_store_var(&b, c,
+                 nir_vec4(&b, nir_bcsel(&b, at0, nir_channel(&b, vx, 0), nir_channel(&b, cv, 0)),
+                          nir_bcsel(&b, at0, nir_channel(&b, cv, 1), nir_channel(&b, vx, 1)),
+                          nir_channel(&b, cv, 2), nir_channel(&b, cv, 3)),
+                 0xf);
+   nir_store_var(&b, i, nir_fadd_imm(&b, iv, 1.0), 1);
+   nir_pop_loop(&b, NULL);
+   colour(nir_load_var(&b, c));
+   ASSERT_TRUE(compile()) << out.log;
+   const std::string t = text();
+   const size_t head = t.find("test.");
+   ASSERT_NE(head, std::string::npos) << t;
+   bool zeroed = false;
+   for (size_t at = 0; at < head; at = t.find('\n', at) + 1) {
+      const std::string line = t.substr(at, t.find('\n', at) - at);
+      if (line.rfind("limm ", 0) == 0 && line.find(", #0 ") != std::string::npos)
+         zeroed = true;
+   }
+   EXPECT_TRUE(zeroed) << t;
 }
 
 /*

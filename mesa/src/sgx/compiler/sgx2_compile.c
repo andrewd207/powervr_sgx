@@ -488,6 +488,14 @@ struct s2_ctx {
    /* the last movi into each internal register (s2_movi_held) */
    const struct s2_ins *movi_last[SGX2_ISA_I_REGS];
    struct s2_val *vals;
+   /* an ALU instruction that reads the register it writes on another channel (coords =
+    * coords.yzwx * 0.5, carried by a loop) writes a temporary instead, copied into the register
+    * after it (s2_alu_dst, s2_dst_alias_flush): the pair words of one instruction run one after
+    * another */
+   struct {
+      bool on;
+      unsigned reg, base, mask, tmp;
+   } dst_alias;
    struct util_dynarray vregs; /* struct s2_vreg */
    struct list_head ins;
    nir_block *cur_block; /* the block being emitted, for deferred if tests */
@@ -1380,6 +1388,32 @@ struct s2_dst {
    unsigned vreg, base, mask;
 };
 
+/*
+ * Whether an ALU instruction that writes register ld reads it on a channel other than the one it
+ * writes (or as a whole, a dot product's). Its pair words write the first pair before the second
+ * reads, so such a read would see the new value. A move or vector copies aside on its own
+ * (s2_emit_alu).
+ */
+static bool
+s2_alu_reads_own_reg(nir_alu_instr *alu, const nir_legacy_alu_dest *ld)
+{
+   if (alu->op == nir_op_mov || nir_op_is_vec(alu->op))
+      return false;
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      nir_legacy_alu_src ls = nir_legacy_chase_alu_src(&alu->src[i], true);
+      if (ls.src.is_ssa || ls.src.reg.handle != ld->dest.reg.handle ||
+          ls.src.reg.base_offset != ld->dest.reg.base_offset)
+         continue;
+      if (info->input_sizes[i])
+         return true;
+      for (unsigned ch = 0; ch < S2_VEC4; ch++)
+         if ((ld->write_mask & BIT(ch)) && ls.swizzle[ch] != ch)
+            return true;
+   }
+   return false;
+}
+
 static bool
 s2_alu_dst(struct s2_ctx *s, nir_alu_instr *alu, struct s2_dst *d)
 {
@@ -1397,6 +1431,16 @@ s2_alu_dst(struct s2_ctx *s, nir_alu_instr *alu, struct s2_dst *d)
       }
       d->vreg = s->vals[ld.dest.reg.handle->index].n;
       d->base = ld.dest.reg.base_offset * S2_VEC4;
+      if (s2_alu_reads_own_reg(alu, &ld)) {
+         /* into a temporary, the register written from it after the instruction */
+         s->dst_alias.on = true;
+         s->dst_alias.reg = d->vreg;
+         s->dst_alias.base = d->base;
+         s->dst_alias.mask = d->mask;
+         s->dst_alias.tmp = s2_new_vreg(s, S2_VEC4);
+         d->vreg = s->dst_alias.tmp;
+         d->base = 0;
+      }
       return true;
    }
    struct s2_val *v = &s->vals[alu->def.index];
@@ -5926,6 +5970,20 @@ s2_emit_loop(struct s2_ctx *s, nir_loop *loop)
    s2_label(s, l.exit);
 }
 
+/* the register an ALU instruction read on another channel, written from its temporary
+ * (s2_alu_dst) */
+static void
+s2_dst_alias_flush(struct s2_ctx *s)
+{
+   if (!s->dst_alias.on)
+      return;
+   s->dst_alias.on = false;
+   for (unsigned ch = 0; ch < S2_VEC4; ch++)
+      if (s->dst_alias.mask & BIT(ch))
+         s2_copy(s, s2_vref(s->dst_alias.reg, s->dst_alias.base + ch),
+                 s2_vref(s->dst_alias.tmp, ch));
+}
+
 static void
 s2_emit_block(struct s2_ctx *s, nir_block *b)
 {
@@ -5939,6 +5997,7 @@ s2_emit_block(struct s2_ctx *s, nir_block *b)
       switch (instr->type) {
       case nir_instr_type_alu:
          s2_emit_alu(s, nir_instr_as_alu(instr));
+         s2_dst_alias_flush(s);
          break;
       case nir_instr_type_intrinsic:
          s2_emit_intrinsic(s, nir_instr_as_intrinsic(instr));
@@ -7552,8 +7611,12 @@ s2_wdf_h11(struct s2_ctx *s)
 /* ------------------------------------------------------------------------
  * register allocation */
 
+/* a touch of r at ip; first_read (per pair, from the vreg's entry in pair_at, or NULL) holds the
+ * ip of a pair's first touch when that touch reads it (-1 otherwise): read before anything wrote
+ * it, as a loop-carried value with no value before its loop is on the first trip */
 static void
-s2_touch(struct s2_ctx *s, const struct s2_ref *r, unsigned ip)
+s2_touch(struct s2_ctx *s, const struct s2_ref *r, unsigned ip, int *first_read,
+         const unsigned *pair_at)
 {
    if (r->file != S2_V)
       return;
@@ -7563,8 +7626,11 @@ s2_touch(struct s2_ctx *s, const struct s2_ref *r, unsigned ip)
 
    if (pair >= np)
       pair = np - 1;
-   if (v->pfirst[pair] < 0)
+   if (v->pfirst[pair] < 0) {
       v->pfirst[pair] = ip;
+      if (first_read)
+         first_read[pair_at[r->n] + pair] = (int)ip;
+   }
    v->plast[pair] = ip;
 }
 
@@ -7585,12 +7651,22 @@ s2_liveness(struct s2_ctx *s)
          r->plast[j] = -1;
       }
    }
+   unsigned *pair_at = ralloc_array(s->c, unsigned, MAX2(nv, 1));
+   unsigned n_pairs = 0;
+   for (unsigned v = 0; v < nv; v++) {
+      pair_at[v] = n_pairs;
+      n_pairs += DIV_ROUND_UP(s2_vreg(s, v)->size, S2_LANES);
+   }
+   int *first_read = ralloc_array(s->c, int, MAX2(n_pairs, 1));
+   for (unsigned p = 0; p < n_pairs; p++)
+      first_read[p] = -1;
    unsigned ip = 0;
    list_for_each_entry (struct s2_ins, i, &s->ins, link) {
       i->ip = ip++;
-      s2_touch(s, &i->dst, i->ip);
+      /* (the operands first: a word that reads and writes a pair, x = x + y, reads it first) */
       for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
-         s2_touch(s, &i->src[k], i->ip);
+         s2_touch(s, &i->src[k], i->ip, first_read, pair_at);
+      s2_touch(s, &i->dst, i->ip, NULL, pair_at);
    }
 
    /* a vreg a loop's body reads that was written before the loop is read
@@ -7608,12 +7684,24 @@ s2_liveness(struct s2_ctx *s)
             struct s2_vreg *r = s2_vreg(s, v);
             unsigned np = DIV_ROUND_UP(r->size, S2_LANES);
 
-            for (unsigned j = 0; j < np; j++)
+            for (unsigned j = 0; j < np; j++) {
+               /* a pair the body reads before anything wrote it (a loop-carried value with no
+                * value before the loop: tmp[i] = x of a vector GLSL left undefined) holds the
+                * last trip's value on the next one: it lives over the whole loop, not from the
+                * read */
+               const int fr = first_read[pair_at[v] + j];
+               if (fr >= head && fr < exit &&
+                   (r->pfirst[j] > head || r->plast[j] < exit)) {
+                  r->pfirst[j] = MIN2(r->pfirst[j], head);
+                  r->plast[j] = MAX2(r->plast[j], exit);
+                  moved = true;
+               }
                if (r->pfirst[j] >= 0 && r->pfirst[j] < head &&
                    r->plast[j] >= head && r->plast[j] < exit) {
                   r->plast[j] = exit;
                   moved = true;
                }
+            }
          }
       }
    }
@@ -8844,6 +8932,27 @@ sgx2_liveness_selftest(char *msg, size_t n)
       S2_SELFTEST_EQ(&t, L.depth[2], 1, "loop: depth in the loop");
       S2_SELFTEST_EQ(&t, L.touches[L.first_touch[s->vreg_key_base[a]] + 1].depth, 1,
                      "loop: the read's depth");
+   }
+
+   /* a loop-carried value with nothing before the loop: loop { o0 = a + a; b = 1; a = b } (tmp
+    * of dEQP's vector_subscript dynamic-loop writes). a is read before the body writes it, so it
+    * holds the last trip's value on the next one: it lives from the head to the exit, and b,
+    * written between, takes another pair */
+   {
+      struct s2_ctx *s = s2_selftest_ctx(mem);
+      unsigned a = s2_new_vreg(s, 1), b = s2_new_vreg(s, 1);
+      struct s2_loop l = {.head = s2_new_label(s), .exit = s2_new_label(s)};
+      s->loops[s->n_loops++] = l;
+      s2_label(s, l.head);                                  /* 0 */
+      s2_selftest_op(s, out, s2_vref(a, 0), s2_vref(a, 0)); /* 1 */
+      s2_selftest_op(s, s2_vref(b, 0), none, none);         /* 2 */
+      s2_selftest_op(s, s2_vref(a, 0), s2_vref(b, 0), none); /* 3 */
+      s2_br(s, l.head, SGX2_ISA_PRED3_P0);                  /* 4 */
+      s2_label(s, l.exit);                                  /* 5 */
+      s2_liveness(s);
+      S2_SELFTEST_EQ(&t, s2_vreg(s, a)->pfirst[0], 0, "carried: a lives from the loop's head");
+      S2_SELFTEST_EQ(&t, s2_live_last(s, a, 0), 5, "carried: a lives to the loop's exit");
+      S2_SELFTEST_EQ(&t, s2_vreg(s, b)->plast[0], 3, "carried: b ends at its read");
    }
 
    /* a group: an internal register's writer and its readers stay together */

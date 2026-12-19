@@ -8576,6 +8576,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: leave the wait's h11 clear, whatever the word after it writes"},
    {"nofourcost", SGX_DBG2_NO_FOUR_COST,
     "USSE2: count a four-lane internal-register word as one word, not two, in choosing between programs"},
+   {"nouladder", SGX_DBG2_NO_UNIFORM_LADDER,
+    "USSE2: a uniform array read at a run-time index is refused, not made a chain of selects over its elements"},
    DEBUG_NAMED_VALUE_END,
 };
 

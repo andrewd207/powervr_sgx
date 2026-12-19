@@ -4691,6 +4691,63 @@ clamp_ubo_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* an undef a phi takes: a loop-carried value with no value before its loop */
+static bool
+undef_feeds_phi(nir_undef_instr *u)
+{
+   nir_foreach_use (src, &u->def)
+      if (nir_src_use_instr(src)->type == nir_instr_type_phi)
+         return true;
+   return false;
+}
+
+/* USSE2: a uniform read at an index known only at run time (u[i], s[i].m, m[i] of a matrix, and
+ * a constant array GLSL moved into uniforms): one read of each element of the range and a chain
+ * of selects on the index, the last element for an index past the end. The program's uniforms
+ * are immediates patched into its words (specpatch), not sa registers, so the indexed sa operand
+ * (usse2-isa.md "Indexed addressing") has nothing to index yet: an interim until uniforms live in
+ * sa or memory. SGX_COMPILER_DEBUG2=nouladder leaves the read to the backend (which refuses it) */
+#define USSE2_UNIFORM_SLOT_COMPS     4u  /* a load_uniform offset counts components, vec4 slots apart */
+#define USSE2_UNIFORM_LADDER_SLOTS_MAX 64u /* the most elements a ladder reads (a range past it fails) */
+
+static bool
+uniform_ladder_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_load_uniform || nir_src_is_const(in->src[0]))
+      return false;
+   /* (sgx_program.c rescale_uniform: base, range and offset in components) */
+   const unsigned slots = DIV_ROUND_UP(nir_intrinsic_range(in), USSE2_UNIFORM_SLOT_COMPS);
+   if (!slots || slots > USSE2_UNIFORM_LADDER_SLOTS_MAX)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *off = in->src[0].ssa, *res = NULL;
+   /* an offset that is an element number times the slot (rescale_uniform's imul) is compared as
+    * the element number: one product fewer at each select */
+   unsigned step = USSE2_UNIFORM_SLOT_COMPS;
+   nir_instr *p = nir_def_instr(off);
+   if (p->type == nir_instr_type_alu && nir_instr_as_alu(p)->op == nir_op_imul) {
+      nir_alu_instr *m = nir_instr_as_alu(p);
+      for (unsigned k = 0; k < 2 && step != 1; k++) {
+         if (nir_src_is_const(m->src[k].src) &&
+             nir_src_comp_as_uint(m->src[k].src, m->src[k].swizzle[0]) ==
+                USSE2_UNIFORM_SLOT_COMPS) {
+            off = nir_ssa_for_alu_src(b, m, 1 - k);
+            step = 1;
+         }
+      }
+   }
+   for (unsigned j = slots; j-- > 0;) {
+      const unsigned at = j * USSE2_UNIFORM_SLOT_COMPS;
+      nir_def *v = nir_load_uniform(b, in->def.num_components, in->def.bit_size,
+                                    nir_imm_int(b, 0), .base = nir_intrinsic_base(in) + at,
+                                    .range = in->def.num_components,
+                                    .dest_type = nir_intrinsic_dest_type(in));
+      res = res ? nir_bcsel(b, nir_ieq_imm(b, off, j * step), v, res) : v;
+   }
+   nir_def_replace(&in->def, res);
+   return true;
+}
+
 void
 sgx_lower(struct sgx_ctx *c)
 {
@@ -4754,12 +4811,21 @@ sgx_lower(struct sgx_ctx *c)
    /* indexing of temporaries that unrolling didn't remove (a loop bounded by
     * a uniform): if / else trees over the elements */
    bool ind = false;
+   if (c->opts->usse2 && !sgx_debug2(c, SGX_DBG2_NO_UNIFORM_LADDER))
+      NIR_PASS(ind, s, nir_shader_intrinsics_pass, uniform_ladder_instr,
+               nir_metadata_control_flow, NULL);
    NIR_PASS(ind, s, nir_lower_indirect_derefs_to_if_else_trees,
             nir_var_function_temp, UINT32_MAX);
    if (ind) {
       NIR_PASS(_, s, nir_lower_vars_to_ssa);
       optimize(s);
    }
+   /* USSE2: a loop-carried value GLSL left undefined (tmp[i] = x of a vector written in a loop)
+    * starts as 0.0. Out of SSA its register would hold whatever an earlier task left there, and
+    * a select made arithmetic ((1 - c) * b + c * a, usse2_fcsel_instr) turns a NaN or infinity
+    * in b into NaN whatever c picks */
+   if (c->opts->usse2)
+      NIR_PASS(_, s, nir_lower_undef_to_zero, undef_feeds_phi);
    /* (Mesa's GLSL linker hands over I/O already lowered: keep the
     * variables, they name the varyings) */
    NIR_PASS(_, s, nir_remove_dead_variables, nir_var_function_temp, NULL);

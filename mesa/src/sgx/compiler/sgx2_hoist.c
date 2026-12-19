@@ -45,6 +45,7 @@ struct hoist {
    nir_function_impl *impl;
    uint8_t *cls;  /* per def: HOIST_DEF_*_FLAG */
    int16_t *memo; /* per def component: the node computing it */
+   unsigned n_defs; /* the defs there were before any load was added (memo and cls cover them) */
    unsigned n_nodes;
    struct sgx_hoist_node nodes[SGX_HOIST_NODES_MAX];
 };
@@ -55,6 +56,12 @@ hoist_uniform_k(const nir_intrinsic_instr *in)
 {
    if (in->intrinsic != nir_intrinsic_load_uniform || in->def.bit_size != 32 ||
        !nir_src_is_const(in->src[0]))
+      return -1;
+   /* an int or bool uniform: the program reads it as a float (nir_lower_int_to_float), the
+    * draw's immediates are converted for it (int_uniform_words), but sgx_hoist_eval takes the
+    * constant buffer's words as they are: an int's bits as a float (a loop bound of 4 read as
+    * 5.6e-45) */
+   if (nir_alu_type_get_base_type(nir_intrinsic_dest_type(in)) != nir_type_float)
       return -1;
    uint32_t off = nir_src_as_uint(in->src[0]);
 
@@ -147,6 +154,16 @@ hoist_use_takes(const struct hoist *h, const nir_src *src)
           !(h->cls[nir_instr_as_alu(u)->def.index] & HOIST_DEF_U_FLAG);
 }
 
+/* the memo marks of the nodes from n0 on dropped (their nodes are). Over the defs there were
+ * at the start only: a load hoist_value adds takes a new index past the memo array */
+static void
+hoist_forget(struct hoist *h, unsigned n0)
+{
+   for (unsigned k = 0; k < (h->n_defs + 1) * NIR_MAX_VEC_COMPONENTS; k++)
+      if (h->memo[k] >= (int16_t)n0)
+         h->memo[k] = HOIST_MEMO_NONE;
+}
+
 /* the node (or constant or uniform) that computes component comp of def */
 static bool
 hoist_build(struct hoist *h, nir_def *def, unsigned comp, unsigned depth, struct sgx_hoist_src *out)
@@ -176,6 +193,8 @@ hoist_build(struct hoist *h, nir_def *def, unsigned comp, unsigned depth, struct
       return hoist_build(h, alu->src[0].src.ssa, alu->src[0].swizzle[comp], depth + 1, out);
    if (nir_op_is_vec(alu->op))
       return hoist_build(h, alu->src[comp].src.ssa, alu->src[comp].swizzle[0], depth + 1, out);
+   if (def->index >= h->n_defs)
+      return false; /* (a def added after the memo array was made) */
    int16_t *m = &h->memo[def->index * NIR_MAX_VEC_COMPONENTS + comp];
 
    if (*m != HOIST_MEMO_NONE) {
@@ -205,9 +224,7 @@ hoist_value_node(struct hoist *h, nir_def *def, unsigned comp, int16_t *node)
 
    if (!hoist_build(h, def, comp, 0, &src)) {
       /* (the nodes it made are dropped, and their memo marks) */
-      for (unsigned k = 0; k < h->impl->ssa_alloc * NIR_MAX_VEC_COMPONENTS; k++)
-         if (h->memo[k] >= (int16_t)n0)
-            h->memo[k] = HOIST_MEMO_NONE;
+      hoist_forget(h, n0);
       h->n_nodes = n0;
       return false;
    }
@@ -252,9 +269,7 @@ hoist_value(struct hoist *h, nir_def *def, unsigned first, unsigned room, unsign
       if (!(read & BITFIELD_BIT(ch)))
          continue;
       if (!hoist_value_node(h, def, ch, &nodes[packed[ch]])) {
-         for (unsigned k = 0; k < h->impl->ssa_alloc * NIR_MAX_VEC_COMPONENTS; k++)
-            if (h->memo[k] >= (int16_t)n0)
-               h->memo[k] = HOIST_MEMO_NONE;
+         hoist_forget(h, n0);
          h->n_nodes = n0;
          return 0;
       }
@@ -300,6 +315,7 @@ sgx2_hoist_uniforms(struct sgx_ctx *c, unsigned base, unsigned budget, unsigned 
    const unsigned n_defs = impl->ssa_alloc;
    h->c = c;
    h->impl = impl;
+   h->n_defs = n_defs;
    h->cls = rzalloc_array(h, uint8_t, impl->ssa_alloc + 1);
    h->memo = ralloc_array(h, int16_t, (impl->ssa_alloc + 1) * NIR_MAX_VEC_COMPONENTS);
    for (unsigned k = 0; k < (impl->ssa_alloc + 1) * NIR_MAX_VEC_COMPONENTS; k++)

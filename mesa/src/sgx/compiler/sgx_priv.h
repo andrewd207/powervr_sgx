@@ -429,6 +429,9 @@ enum sgx_debug2 {
    SGX_DBG2_NO_WDF_H11 = BITFIELD64_BIT(6),
    /* USSE2: a four-lane internal-register word costs one word in choosing a program (s2_cost) */
    SGX_DBG2_NO_FOUR_COST = BITFIELD64_BIT(7),
+   /* USSE2: a uniform read at a run-time index is left to the backend (which refuses it), not
+    * made a chain of selects over the elements (uniform_ladder_instr) */
+   SGX_DBG2_NO_UNIFORM_LADDER = BITFIELD64_BIT(16),
 };
 
 static inline bool

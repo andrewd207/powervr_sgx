@@ -693,6 +693,45 @@ its one draw has 144000 vertices, and `sgx_draw544.c` drops any draw over
 SGXWS_MAX_INDICES (0xffff) instead of splitting it. That is a driver limit, not
 the compiler.
 
+### Deschedules over an internal value's life (2026-12-19)
+
+The runs are in `research/runs-2026-12-19/int1` (`res-m1`, `res-p1`, `res-f1`). Module cmb8.
+
+Eleven dynamic-indexing cases (`lists/idx11.txt`: `tmp_array`, `mat3` and `mat4` arrays
+indexed in the pixel program) failed with the internal registers and passed without them
+(`noiregs`). With `nov3iregs` only the three vec3 cases passed. Their programs hold values in
+i0-i2 over long runs of other words: about a hundred `limm`, `testmask`, `fmax` and `fsub` pair
+words between an fmad4 into i2 and its reader. The jellyfish chains are a few words in a row.
+
+| run (SGX_COMPILER_DEBUG2) | idx11 |
+|---|---|
+| default (m1) | 0 / 11 |
+| `noiregsched`: every internal-register word a scheduling barrier again | 0 / 11 |
+| `nov3iregs` | 3 / 11 |
+| `iregs2`: chains in i0 and i1 only (a probe) | 6 / 11 |
+| `iregnogap,noiregsched`: no other word inside a life, in NIR order (a probe) | 11 / 11 |
+| `iregnosched`: every word over a life marked nosched (a probe) | 11 / 11 |
+| `noiregs` | 11 / 11 |
+
+So the internal registers are lost when the task is descheduled, and that can happen after
+any word without a nosched bit, not only at a wait or a sample. The reference compiler's
+"read later" h11 on four-lane writes and some dots is this bit.
+
+`s2_ireg_nosched` (after the scheduler and the copy passes) now marks every word from one that
+writes an internal register up to the last word reading the value. Class 0x01 gets h11 (h9-11's
+top bit), class 0x03 gets h11, and classes with a field (`#test`, `#bitwise`, `#int`, `limm`,
+`st`, `nop`, `wdf`) get nosched. A word with no such bit (`fma`, the scalar ops, `pck`, `sel`,
+`smp`) is moved out of the life when nothing between needs it in place. If it can't be moved,
+the internal-register form fails and `sgx2_compile_lowered` keeps the form without. A movi run
+staging a dot or an fmad4 stays: that is the reference compiler's own form. `noiregnosched`
+restores the old words. `usse_sim.py` warns about such a word (`ireg_deschedule_hazards`;
+`--strict` fails).
+
+On the tablet with the fix as the default (f1, `res-f1`): idx11 11 / 11; sm_jelly 3D 8.81 ms at
+800x600 and 42.78 ms at 2048x1536 (9.38 and 43.34 before), the same pixels; glmark2 jellyfish
+21 FPS and desktop blur 28 FPS (jg2: 19-21 and 24-28); a sample of 12 stencil, 12 clipping,
+12 points-and-lines and 12 indexing passes 48 / 48. No time-out, reset or fault.
+
 ## Encoding questions
 
 Questions 1, 5, 6, 7 and 9 have spec-side answers now (stage 3 above). The

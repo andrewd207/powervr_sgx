@@ -77,6 +77,8 @@ bool sgx544_tex_bgr_order(enum pipe_format format);
  * channels 0 and 2 are equal (luminance, luminance-alpha, alpha). Any other order is converted
  * channel by channel and packed. The compiler's tex_bgra bit is set for these units */
 bool sgx544_tex_raw_is_colour(enum pipe_format format);
+/* a 24-bit depth format, sampled as its four bytes and put back together in the shader */
+bool sgx544_tex_is_z24(enum pipe_format format);
 
 /* ---- layout ---- */
 

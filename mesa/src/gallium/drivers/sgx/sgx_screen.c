@@ -502,9 +502,11 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
       caps->surface_sample_count = false;
       /* no volume layout in the sampler words: no OES_texture_3D */
       caps->max_texture_3d_levels = SGX544_TEX_3D_LEVELS;
-      /* no depth format is sampled (sgx544_tex_format), so no shadow
-       * samplers either (OES_depth_texture follows the formats) */
-      caps->texture_shadow_map = false;
+      /* a 24-bit depth texture is sampled as its bytes and compared in the
+       * shader (sgx544_tex_is_z24, lower_z24_unpack): ARB_shadow, GL 1.4's
+       * gate.  It is not drawn into (no ZLS store into a texture is known),
+       * so OES_depth_texture, which needs both, stays off (is_format_supported) */
+      caps->texture_shadow_map = true;
       /* the border and mirrored-clamp wraps have no sampler word, and
        * the SGX545's border in the program is not in the USSE2 compiler */
       caps->texture_border_clamp = false;
@@ -692,6 +694,13 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
           format != PIPE_FORMAT_R32_UINT)
          return false;
    }
+   /* The SGX544's depth texture is sampled from the bytes the CPU wrote (sgx544_tex_is_z24): a
+    * render keeps its depth in the parameter buffer's tiles and stores none into a texture, so
+    * a format is either a depth buffer or a depth texture, never one texture that is both
+    * (st's choice then falls back to the sampler alone, and an FBO with it is incomplete) */
+   if (sgx_screen(pscreen)->core->usse == SGX_USSE2 && sgx544_tex_is_z24(format) &&
+       (usage & PIPE_BIND_SAMPLER_VIEW) && (usage & PIPE_BIND_DEPTH_STENCIL))
+      return false;
    /* textures: the formats with a T1 code (docs/TEX.md); render targets
     * (an imported dma-buf among them: EGLImage, glamor's screen pixmap) are
     * sampled in place through the strided layout */

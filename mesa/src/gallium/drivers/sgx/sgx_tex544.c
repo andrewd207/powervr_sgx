@@ -73,6 +73,13 @@ static const struct {
     {SGX544_T1_FORMAT_VAL_L8_A8_OTHER, SGX544_T3_SELECT_VAL_L_TO_RGB_A1, false, false, 1, 1, 1}},
    {PIPE_FORMAT_A8_UNORM,
     {SGX544_T1_FORMAT_VAL_L8_A8_OTHER, SGX544_T3_SELECT_VAL_A_ALONE, false, false, 1, 1, 1}},
+   /* a 24-bit depth texture (sampled, not drawn into): its four bytes as an 8888 texel, the
+    * depth's high byte where the colour has red, put back together and compared in the
+    * fragment program (sgx_program.c lower_z24_unpack); the sampler has no depth format */
+   {PIPE_FORMAT_Z24X8_UNORM,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
+   {PIPE_FORMAT_Z24_UNORM_S8_UINT,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
    {PIPE_FORMAT_ETC1_RGB8,
     {SGX544_T1_FORMAT_VAL_ETC1, SGX544_T3_SELECT_VAL_RGBA, true, false, 8, ETC1_BLOCK_TEXELS,
      ETC1_BLOCK_TEXELS}},
@@ -103,10 +110,19 @@ sgx544_tex_bgr_order(enum pipe_format format)
    case PIPE_FORMAT_B4G4R4A4_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_ETC1_RGB8:
+   /* (a 24-bit depth word read as B, G, R, A: the depth's bytes from low to high) */
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
       return true;
    default:
       return false;
    }
+}
+
+bool
+sgx544_tex_is_z24(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_Z24X8_UNORM || format == PIPE_FORMAT_Z24_UNORM_S8_UINT;
 }
 
 bool
@@ -417,6 +433,12 @@ sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler
       .mipmapped = view->u.tex.last_level > first,
       .cube = prsc->target == PIPE_TEXTURE_CUBE,
    };
+   /* a depth texture's bytes are not filtered: the depth is put back together from one texel */
+   if (sgx544_tex_is_z24(prsc->format)) {
+      s.min_linear = s.mag_linear = false;
+      if (s.mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
+         s.mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
+   }
    return sgx544_tex_words_raw(&f, minify(prsc->width0, first), minify(prsc->height0, first), &s,
                                base, t);
 }

@@ -3123,6 +3123,96 @@ lower_shadow_in_shader(nir_shader *nir, const uint8_t *compare,
    NIR_PASS(_, nir, nir_lower_tex_shadow, PIPE_MAX_SAMPLERS, func, sw, false);
 }
 
+/* The SGX544's 24-bit depth texture (sgx544_tex_is_z24): the sampler reads its word as an 8888
+ * texel, B, G, R, A, so the depth's bytes come back from high to low in X, Y and Z, each n / 255.
+ * The depth is their sum, each byte at its weight over the 24-bit maximum. */
+#define Z24_BYTE_MAX      255.0
+#define Z24_DEPTH_MAX     16777215.0 /* (1 << 24) - 1 */
+#define Z24_HIGH_WEIGHT   65536.0    /* the high byte's place */
+#define Z24_MID_WEIGHT    256.0
+#define Z24_LOW_WEIGHT    1.0
+#define Z24_HIGH_CHAN     0u
+#define Z24_MID_CHAN      1u
+#define Z24_LOW_CHAN      2u
+/* a view swizzle word's channels (sgx544_tex_view_swizzle): three bits each from b0 */
+#define Z24_SWZ_CHAN_BITS 3u
+#define Z24_SWZ_CHAN_MASK 7u
+
+/* lower_z24_unpack's state: the depth units, the ones sampled for a compare, and the view
+ * swizzles (sgx544_tex_view_swizzle's words, 0 for none) */
+struct z24_unpack_data {
+   uint32_t units, shadow;
+   const uint16_t *swz;
+};
+
+/* one channel of a view swizzle (a PIPE_SWIZZLE_*) of the vector v */
+static nir_def *
+z24_swizzle_chan(nir_builder *b, nir_def *v, unsigned sw)
+{
+   if (sw <= PIPE_SWIZZLE_W)
+      return nir_channel(b, v, sw);
+   return nir_imm_float(b, sw == PIPE_SWIZZLE_1 ? 1.0f : 0.0f);
+}
+
+static bool
+lower_z24_unpack(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct z24_unpack_data *zd = data;
+   const unsigned u = tex->texture_index;
+
+   if (u >= PIPE_MAX_SAMPLERS || !(zd->units >> u & 1) || nir_tex_instr_is_query(tex) ||
+       tex->def.num_components != 4 || tex->is_shadow)
+      return false;
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *t = &tex->def;
+   nir_def *d = nir_fmul_imm(b, nir_channel(b, t, Z24_HIGH_CHAN),
+                             Z24_BYTE_MAX * Z24_HIGH_WEIGHT / Z24_DEPTH_MAX);
+
+   d = nir_ffma(b, nir_channel(b, t, Z24_MID_CHAN),
+                nir_imm_float(b, Z24_BYTE_MAX * Z24_MID_WEIGHT / Z24_DEPTH_MAX), d);
+   d = nir_ffma(b, nir_channel(b, t, Z24_LOW_CHAN),
+                nir_imm_float(b, Z24_BYTE_MAX * Z24_LOW_WEIGHT / Z24_DEPTH_MAX), d);
+   /* GL's depth texture before its mode's swizzle: the depth in X, Y and Z, 1 in W */
+   nir_def *v = nir_vec4(b, d, d, d, nir_imm_float(b, 1.0f));
+
+   /* a plain sample takes the view's swizzle (the mode's: LUMINANCE X X X 1, INTENSITY
+    * X X X X, ALPHA 0 0 0 X) here, as nir_lower_tex's would go on the raw bytes; a compare's
+    * goes on the compare's result (lower_shadow_in_shader) */
+   if (zd->swz && zd->swz[u] && !(zd->shadow >> u & 1)) {
+      const uint16_t s = zd->swz[u];
+
+      v = nir_vec4(b, z24_swizzle_chan(b, v, s & Z24_SWZ_CHAN_MASK),
+                   z24_swizzle_chan(b, v, s >> Z24_SWZ_CHAN_BITS & Z24_SWZ_CHAN_MASK),
+                   z24_swizzle_chan(b, v, s >> (2 * Z24_SWZ_CHAN_BITS) & Z24_SWZ_CHAN_MASK),
+                   z24_swizzle_chan(b, v, s >> (3 * Z24_SWZ_CHAN_BITS) & Z24_SWZ_CHAN_MASK));
+   }
+   nir_def_rewrite_uses_after(t, v);
+   return true;
+}
+
+/* On the SGX544, a 24-bit depth unit's shadow samples become plain samples and compares
+ * (lower_shadow_in_shader, each unit's function from the draw's sampler: spec compare), then
+ * every sample of those units is put back together as the depth (lower_z24_unpack), which the
+ * compare reads. A fixed-point depth's reference is clamped, as GL clamps it. Before
+ * nir_lower_tex: the units' swizzles are taken here, so swz_out (the swizzles left to
+ * nir_lower_tex) has them cleared */
+static void
+lower_z24_samples(nir_shader *nir, uint32_t zunpack, const uint8_t *compare,
+                  const uint16_t *swz, uint16_t swz_out[PIPE_MAX_SAMPLERS])
+{
+   uint8_t cmp[PIPE_MAX_SAMPLERS] = {0};
+   struct z24_unpack_data zd = {.units = zunpack, .shadow = shadow_units(nir) & zunpack,
+                                .swz = swz};
+
+   for (unsigned u = 0; u < PIPE_MAX_SAMPLERS; u++)
+      swz_out[u] = swz && !(zunpack >> u & 1) ? swz[u] : 0;
+   for (unsigned u = 0; compare && u < SGX_SPEC_TEX_UNITS; u++)
+      cmp[u] = compare[u];
+   if (zd.shadow)
+      lower_shadow_in_shader(nir, cmp, swz, zunpack, false);
+   NIR_PASS(_, nir, nir_shader_tex_pass, lower_z24_unpack, nir_metadata_control_flow, &zd);
+}
+
 /* A shadow sample: the compare is the sampler's (smp .pcf, TEX.md section 15:
  * the reference is the coordinate's last component, the function the state's
  * T3 b29-31; the variant key still holds compare_func, which
@@ -7167,6 +7257,8 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 #define SGX_SPEC_FLAG_WORDS  3u
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
+/* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
+#define SGX_SPEC_DEPTH_WORDS (1u + SGX_SPEC_TEX_UNITS)
 
 /* a specialisation's key: the constant buffer dwords the program read, then, for each texture unit
  * its dependent reads took, whether the unit had words and the four of them, then the blend
@@ -7200,6 +7292,9 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->points;
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
       key[n_key++] = spec->swz[u];
+   key[n_key++] = spec->zunpack;
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
+      key[n_key++] = spec->compare[u];
    return n_key;
 }
 
@@ -7258,7 +7353,8 @@ static uint64_t
 spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec)
 {
    uint32_t shape[SGX_SPEC_TEX_UNITS * (SPEC_KEY_TEX_MASK_WORDS + SGX_SPEC_TEX_WORDS) +
-                  SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS];
+                  SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS +
+                  SGX_SPEC_DEPTH_WORDS];
    const uint32_t used = so->nir ? so->nir->info.textures_used[0] : 0;
    unsigned n = 0;
 
@@ -7283,6 +7379,9 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->points;
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
       shape[n++] = spec->swz[u];
+   shape[n++] = spec->zunpack;
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
+      shape[n++] = spec->compare[u];
    return XXH64(shape, n * sizeof(*shape), 0);
 }
 
@@ -7416,13 +7515,15 @@ sgx544_blend_options(const struct sgx_context *ctx, struct sgx2_blend *b)
  * tex_bgra bit).  The vertex stage samples nothing on the SGX544. */
 static void
 sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
-                 uint32_t *srgb, uint32_t *not_bgra, uint16_t *swz)
+                 uint32_t *srgb, uint32_t *not_bgra, uint16_t *swz,
+                 uint32_t *zunpack, uint8_t compare[SGX_SPEC_TEX_UNITS])
 {
    const nir_shader *nir = so->nir;
-   uint32_t s = 0, nb = 0;
+   uint32_t s = 0, nb = 0, z = 0;
    unsigned unit;
 
-   *srgb = *not_bgra = 0;
+   *srgb = *not_bgra = *zunpack = 0;
+   memset(compare, 0, SGX_SPEC_TEX_UNITS * sizeof(*compare));
    memset(swz, 0, PIPE_MAX_SAMPLERS * sizeof(*swz));
    if (!nir || nir->info.stage != MESA_SHADER_FRAGMENT)
       return;
@@ -7441,9 +7542,17 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
       if (!sgx544_tex_raw_is_colour(v->format))
          nb |= 1u << unit;
       sgx544_tex_view_swizzle(v->format, view_swz, &swz[unit]);
+      if (sgx544_tex_is_z24(v->format) && unit < SGX_SPEC_TEX_UNITS) {
+         const struct pipe_sampler_state *ss = ctx->samplers[unit];
+
+         z |= 1u << unit;
+         if (ss && ss->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE)
+            compare[unit] = ss->compare_func + 1;
+      }
    }
    *srgb = s;
    *not_bgra = nb;
+   *zunpack = z;
 }
 
 /* SGX_DEBUG=specpatch: compile the program twice with probe values of t->sig, its words
@@ -7726,7 +7835,8 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    const struct pipe_constant_buffer *cbuf = &ctx->constants[stage];
    unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
    uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * (1 + SGX_SPEC_TEX_WORDS) +
-                 SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS];
+                 SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS +
+                  SGX_SPEC_DEPTH_WORDS];
    unsigned n_key = 0;
    struct sgx_usse2_spec spec = {.values = cb, .n_values = avail, .specialised = true,
                                  .no_uniform_fold = so->spec.no_uniform_fold};
@@ -7741,7 +7851,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 
    if (stage == MESA_SHADER_FRAGMENT) {
       sgx544_blend_options(ctx, &spec.blend);
-      sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, spec.swz);
+      sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, spec.swz, &spec.zunpack, spec.compare);
    } else {
       spec.points = ctx->prim544 == SGXWS_POINTS && so->writes_psize;
    }

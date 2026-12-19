@@ -444,7 +444,8 @@ test_refused(void)
          !sgx544_tex_raw_is_colour(PIPE_FORMAT_R8G8B8A8_UNORM) &&
          !sgx544_tex_raw_is_colour(PIPE_FORMAT_R8G8B8X8_UNORM),
          "which formats a plain read may pass through");
-   CHECK(!sgx544_tex_format(PIPE_FORMAT_Z24_UNORM_S8_UINT, NULL), "depth is not a texture here");
+   CHECK(!sgx544_tex_format(PIPE_FORMAT_Z16_UNORM, NULL) && !sgx544_tex_format(PIPE_FORMAT_Z32_FLOAT, NULL),
+         "only 24-bit depth is a texture here");
 }
 
 /* an sRGB format has its linear twin's texture words; the shader decodes the
@@ -517,6 +518,41 @@ test_pipe_state(void)
    view.u.tex.last_level = 4;
    CHECK(sgx544_tex_words(&view, &ss, BASE_VA, t), "no words");
    CHECK(t[1] == 0x0c003003, "level 2: T1 %#x", t[1]);
+}
+
+/* a 24-bit depth texture: its word read as an 8888 texel, B, G, R, A (the depth's bytes from
+ * low to high), never filtered: LINEAR and the LINEAR mip filter become NEAREST */
+static void
+test_z24(void)
+{
+   struct pipe_resource res = {
+      .format = PIPE_FORMAT_Z24X8_UNORM, .width0 = 16, .height0 = 16, .depth0 = 1,
+      .array_size = 1, .last_level = 4, .target = PIPE_TEXTURE_2D,
+   };
+   struct pipe_sampler_view view = {.texture = &res, .format = PIPE_FORMAT_Z24X8_UNORM,
+                                    .target = PIPE_TEXTURE_2D};
+   struct pipe_sampler_state lin = {
+      .wrap_s = PIPE_TEX_WRAP_REPEAT, .wrap_t = PIPE_TEX_WRAP_REPEAT,
+      .min_img_filter = PIPE_TEX_FILTER_LINEAR, .mag_img_filter = PIPE_TEX_FILTER_LINEAR,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR,
+   };
+   struct pipe_sampler_state near = lin;
+   struct sgx544_tex_fmt f, rgba;
+   uint32_t t[SGX544_TEX_WORDS], tn[SGX544_TEX_WORDS];
+
+   CHECK(sgx544_tex_format(PIPE_FORMAT_Z24X8_UNORM, &f) &&
+         sgx544_tex_format(PIPE_FORMAT_Z24_UNORM_S8_UINT, NULL) &&
+         sgx544_tex_format(PIPE_FORMAT_B8G8R8A8_UNORM, &rgba) && !memcmp(&f, &rgba, sizeof(f)),
+         "Z24 has the 8888 words");
+   CHECK(sgx544_tex_is_z24(PIPE_FORMAT_Z24X8_UNORM) && sgx544_tex_is_z24(PIPE_FORMAT_Z24_UNORM_S8_UINT) &&
+         !sgx544_tex_is_z24(PIPE_FORMAT_B8G8R8A8_UNORM), "which formats are 24-bit depth");
+   CHECK(sgx544_tex_bgr_order(PIPE_FORMAT_Z24X8_UNORM), "Z24 reads as B, G, R, A");
+   near.min_img_filter = near.mag_img_filter = PIPE_TEX_FILTER_NEAREST;
+   near.min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
+   view.u.tex.last_level = 4;
+   CHECK(sgx544_tex_words(&view, &lin, BASE_VA, t) && sgx544_tex_words(&view, &near, BASE_VA, tn),
+         "no words");
+   CHECK(!memcmp(t, tn, sizeof(t)), "LINEAR on depth: T0 %#x, NEAREST T0 %#x", t[0], tn[0]);
 }
 
 /* the sampler view swizzle: an X8 colour format's X byte reads as alpha in the sampler, and
@@ -664,6 +700,7 @@ main(void)
    test_refused();
    test_srgb_formats();
    test_pipe_state();
+   test_z24();
    test_view_swizzle();
    test_linear_layout();
    test_imported_strided();

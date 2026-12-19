@@ -34,6 +34,7 @@
 #include "util/os_time.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
+#define XXH_INLINE_ALL
 #include "util/xxhash.h"
 
 #include "sgx_compiler.h"

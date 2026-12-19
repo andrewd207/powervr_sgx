@@ -445,8 +445,12 @@ enum sgx_debug2 {
     * it and the form without (sgx2_compile_lowered); a probe of the four-lane words' cost */
    SGX_DBG2_IREGS_KEEP = BITFIELD64_BIT(10),
    /* USSE2: every word that reads or writes an internal register a scheduling barrier again, as
-    * before a31-cmb8 (s2_sched_ireg_word); the vec3 chains kept (a probe) */
+    * before a31-cmb8 (s2_sched_ireg_word); the vec3 chains kept (a probe: the 11 dynamic-indexing
+    * cases failed with it as without, research/runs-2026-12-19/int1 res-m1) */
    SGX_DBG2_NO_IREG_SCHED = BITFIELD64_BIT(11),
+   /* USSE2: only the four-lane writes and the fmad4 words carry h11, not every word over an
+    * internal value's life (s2_ireg_nosched), as before */
+   SGX_DBG2_NO_IREG_NOSCHED = BITFIELD64_BIT(12),
 };
 
 static inline bool

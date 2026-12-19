@@ -7747,6 +7747,196 @@ s2_wdf_h11(struct s2_ctx *s)
    }
 }
 
+/* The internal registers are lost when the task is descheduled, and that is not only at a wait:
+ * on the tablet (research/runs-2026-12-19/int1 res-p1) the 11 dynamic-indexing programs whose
+ * values lived in i0-i2 over runs of other words (limm, testmask, pair words) read wrong values,
+ * and all 11 passed once every word over those lives carried nosched. The reference compiler's
+ * h11 on a four-lane word whose result a later word reads ("read later", usse2-isa.md) and on
+ * some dots is that bit. So every word from one that writes an internal register up to the last
+ * word reading that value is marked not to be descheduled after: h11 in class 0x01 (h9-11's top
+ * bit) and class 0x03, the nosched field of the classes that have one. A word with no such bit
+ * over a value's life (fma, the scalar ops, pck, sel) fails a chain program, whose form without
+ * the internal registers is then kept (sgx2_compile_lowered); a movi run staging a dot or fmad4
+ * is the reference compiler's own form and stays. SGX_COMPILER_DEBUG2=noiregnosched: as before,
+ * only the four-lane writes and the fmad4 words carry h11 */
+#define S2_C01_H11_FLAG 4u /* h11, the top bit of class 0x01's h9-11 */
+
+/* whether a word has a bit that keeps the task from being descheduled after it */
+static bool
+s2_has_nosched_bit(enum sgx2_isa_opc opc)
+{
+   switch (sgx2_isa_opc_class(opc)) {
+   case SGX2_ISA_CLASS_VAL_FALU:
+   case SGX2_ISA_CLASS_VAL_FDP:
+      return true;
+   default:
+      break;
+   }
+   switch (opc) {
+   case SGX2_ISA_OPC_TEST:
+   case SGX2_ISA_OPC_TESTMASK:
+   case SGX2_ISA_OPC_AND:
+   case SGX2_ISA_OPC_OR:
+   case SGX2_ISA_OPC_XOR:
+   case SGX2_ISA_OPC_SHL:
+   case SGX2_ISA_OPC_ROL:
+   case SGX2_ISA_OPC_SHR:
+   case SGX2_ISA_OPC_ASR:
+   case SGX2_ISA_OPC_IMA16:
+   case SGX2_ISA_OPC_IMAE:
+   case SGX2_ISA_OPC_IMA32:
+   case SGX2_ISA_OPC_SOP2:
+   case SGX2_ISA_OPC_SOPWM:
+   case SGX2_ISA_OPC_LIMM:
+   case SGX2_ISA_OPC_ST:
+   case SGX2_ISA_OPC_NOP:
+   case SGX2_ISA_OPC_WDF:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* whether two operands may name the same register: one vreg (any of its pairs), or one file
+ * other than vregs and literals (a run there may reach past its first register) */
+static bool
+s2_refs_meet(const struct s2_ref *a, const struct s2_ref *b)
+{
+   if (a->file == S2_NONE || a->file != b->file || a->file == S2_K || a->file == S2_IMM)
+      return false;
+   return a->file != S2_V || a->n == b->n;
+}
+
+/* whether two words may not change places: one writes what the other reads or writes, or both
+ * touch the predicates */
+static bool
+s2_words_meet(const struct s2_ins *a, const struct s2_ins *b)
+{
+   if (a->kind != S2_INS_ALU || b->kind != S2_INS_ALU)
+      return true;
+   const bool pa = a->in.pred || a->in.opc == SGX2_ISA_OPC_TEST;
+   const bool pb = b->in.pred || b->in.opc == SGX2_ISA_OPC_TEST;
+   if (pa && pb)
+      return true;
+   if (s2_refs_meet(&a->dst, &b->dst))
+      return true;
+   for (unsigned k = 0; k < ARRAY_SIZE(a->src); k++)
+      if (s2_refs_meet(&a->dst, &b->src[k]) || s2_refs_meet(&b->dst, &a->src[k]))
+         return true;
+   return false;
+}
+
+/* the last word in arr[first..n) that reads the value arr[first] writes to an internal register,
+ * before the next write of it (first when none) */
+static unsigned
+s2_ireg_last_read(struct s2_ins **arr, unsigned n, unsigned first)
+{
+   const struct s2_ins *w = arr[first];
+   unsigned last = first;
+   for (unsigned k = first + 1; k < n; k++) {
+      const struct s2_ins *j = arr[k];
+      if (j->kind != S2_INS_ALU)
+         break;
+      for (unsigned m = 0; m < ARRAY_SIZE(j->src); m++)
+         if (j->src[m].file == S2_I && j->src[m].n == w->dst.n)
+            last = k;
+      if (j->dst.file == S2_I && j->dst.n == w->dst.n)
+         break;
+   }
+   return last;
+}
+
+/* a word with no nosched bit at x, inside the life [w, r] of an internal value: moved before w
+ * or after r when nothing between needs it where it is (true), else left (false) */
+static bool
+s2_ireg_move_out(struct s2_ins **arr, unsigned w, unsigned x, unsigned r)
+{
+   struct s2_ins *i = arr[x];
+   /* (a sample, an end, or a word held to the next one stays: its place is the hardware's) */
+   if (i->in.opc == SGX2_ISA_OPC_SMP || i->in.nosched || i->in.end_guess)
+      return false;
+   bool up = true, down = true;
+   for (unsigned k = w; k < x && up; k++)
+      up = !s2_words_meet(i, arr[k]);
+   for (unsigned k = x + 1; k <= r && down; k++)
+      down = !s2_words_meet(i, arr[k]);
+   if (!up && !down)
+      return false;
+   list_del(&i->link);
+   if (up)
+      list_addtail(&i->link, &arr[w]->link);
+   else
+      list_add(&i->link, &arr[r]->link);
+   return true;
+}
+
+static void
+s2_ireg_nosched(struct s2_ctx *s)
+{
+   if (sgx_debug2(s->c, SGX_DBG2_NO_IREG_NOSCHED))
+      return;
+   const bool chains = s->iregs && s->c->stage == MESA_SHADER_FRAGMENT;
+   unsigned n = list_length(&s->ins), ip;
+   struct s2_ins **arr = ralloc_array(s->c, struct s2_ins *, MAX2(n, 1));
+   bool *hold = ralloc_array(s->c, bool, MAX2(n, 1));
+   /* a chain program: the words with no bit taken out of the lives first (each move puts one
+    * word outside one life, so at most n moves a life) */
+   for (unsigned moves = 0; chains && moves <= n * n;) {
+      ip = 0;
+      list_for_each_entry (struct s2_ins, i, &s->ins, link)
+         arr[ip++] = i;
+      bool moved = false;
+      for (unsigned w = 0; w < n && !moved; w++) {
+         if (arr[w]->kind != S2_INS_ALU || arr[w]->dst.file != S2_I)
+            continue;
+         const unsigned r = s2_ireg_last_read(arr, n, w);
+         for (unsigned x = w + 1; x < r && !moved; x++) {
+            const struct s2_ins *i = arr[x];
+            if (i->kind != S2_INS_ALU || s2_has_nosched_bit(i->in.opc) ||
+                i->in.opc == SGX2_ISA_OPC_VMOV)
+               continue;
+            if (!s2_ireg_move_out(arr, w, x, r)) {
+               sgx_fail(s->c, "USSE2: iregs: a word with no nosched bit stays over an internal "
+                        "register's value (s2_ireg_nosched)");
+               return;
+            }
+            moved = true;
+            moves++;
+         }
+      }
+      if (!moved)
+         break;
+   }
+   ip = 0;
+   list_for_each_entry (struct s2_ins, i, &s->ins, link)
+      arr[ip++] = i;
+   memset(hold, 0, sizeof(*hold) * n);
+   for (ip = 0; ip < n; ip++) {
+      if (arr[ip]->kind != S2_INS_ALU || arr[ip]->dst.file != S2_I)
+         continue;
+      const unsigned last = s2_ireg_last_read(arr, n, ip);
+      for (unsigned k = ip; k < last; k++)
+         hold[k] = true;
+   }
+   for (ip = 0; ip < n; ip++) {
+      struct s2_ins *i = arr[ip];
+      if (!hold[ip] || i->kind != S2_INS_ALU || !s2_has_nosched_bit(i->in.opc))
+         continue;
+      switch (sgx2_isa_opc_class(i->in.opc)) {
+      case SGX2_ISA_CLASS_VAL_FALU:
+         i->in.unnamed[SGX2_ISA_UNNAMED_C01_H9_11] |= S2_C01_H11_FLAG;
+         break;
+      case SGX2_ISA_CLASS_VAL_FDP:
+         i->in.unnamed[SGX2_ISA_UNNAMED_C03_H11] =
+            SGX2_ISA_FMAD_H11_VAL_PROBED ^ SGX2_ISA_C03_H11_VAL_USUAL;
+         break;
+      default:
+         i->in.nosched = true;
+         break;
+      }
+   }
+}
+
 /* ------------------------------------------------------------------------
  * register allocation */
 
@@ -10932,6 +11122,8 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
       s2_coalesce_copies(&s);
    if (!c->failed)
       s2_sink_wdf(&s);
+   if (!c->failed)
+      s2_ireg_nosched(&s);
    if (!c->failed)
       s2_wdf_h11(&s);
    if (!c->failed)

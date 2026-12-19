@@ -864,14 +864,15 @@ TEST_F(sgx2_compile_test, iregs_chain_is_four_lane_words)
    ASSERT_TRUE(compile()) << out.log;
    /* the multiply-add reads t.zwxy by B's code 17; t.yzwx (no code) goes in the add's srcb,
     * whose selects take any lanes, and v to the addend through 1.0 * v; t * t has both
-    * sources internal, so it is four lanes and then 1.0 times them into its pairs */
+    * sources internal, so it is four lanes and then 1.0 times them into its pairs; every word
+    * before the last read of i0 carries h11, nosched (s2_ireg_nosched) */
    EXPECT_EQ(text(), program(
       "fmul r120, b3_10, pa0 [h9_11=7 h14=0]\n"
       "fmad4 r122, b3_12.p0, i0.p17, i0.p4 [h9_10=3 h11=1]\n"
       "fmul r120, b3_14, pa0 [h9_11=7 h14=0]\n"
       "fadd r124, r120, r122.x [l15_17=1 l19_21=5 h9_11=7 h18=0 h21=0]\n"
       "fmul r120, r124, r124 [h9_11=7]\n"
-      "fmul r0, b3_14, r120 [h14=0]\n"
+      "fmul r0, b3_14, r120 [h9_11=4 h14=0]\n"
       "fmul r2, b3_14, r120 [l15_17=2 l19_21=1 h14=0]\n"
       "pck pa0, r0.zyxw, r2\n"
       "or o0, pa0, #0 [skipinv end_guess]\n"
@@ -5210,6 +5211,8 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
 #define JELLY_DRV_SMP_NOP "nop [nosched]"
 #define JELLY_DRV_NODEPTEMPS_PA 20u
 #define JELLY_DRV_FRESNEL_PA ", pa3, #0"
+#define JELLY_DRV_FRESNEL_FMA "fma r0.y"
+#define JELLY_DRV_FRESNEL_OR_NOSCHED "or pa0, pa3, #0 [skipinv nosched]"
 /* the counts above were taken with the caustics' F32 texel scaled by 1/255 in the program; with
  * T3 b31 (normalised, the default since jg2, 2026-12-19) its two scale words go: 17 words in all
  * (16 and the phase word), the stock's 15 and its phase word */
@@ -5291,6 +5294,10 @@ TEST_F(sgx2_jelly_driver_test, nofourcost_takes_the_internal_registers)
    EXPECT_EQ(count_of(s, JELLY_DRV_WDF_NOSCHED), 1u) << s;
    EXPECT_NE(count_of(s, "r120"), 0u) << s;
    EXPECT_EQ(out.n_code, JELLY_DRV_IREGS_WORDS) << s;
+   /* the words over the internal values' lives carry nosched (s2_ireg_nosched): the fma, which
+    * has no such bit, moved past the last read of i0 */
+   EXPECT_GT(s.find(JELLY_DRV_FRESNEL_FMA), s.rfind("r120")) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_FRESNEL_OR_NOSCHED), 1u) << s;
    EXPECT_LE(out.n_temps, JELLY_DRV_TEMPS_MAX) << s;
    EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
 }

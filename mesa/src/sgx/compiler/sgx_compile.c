@@ -8586,6 +8586,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: a four-lane multiply of a run by an internal register as one class 0x03 width-6 word, not class 0x01's form (a probe)"},
    {"noiregsched", SGX_DBG2_NO_IREG_SCHED,
     "USSE2: every internal-register word a scheduling barrier, as before (a probe)"},
+   {"noiregnosched", SGX_DBG2_NO_IREG_NOSCHED,
+    "USSE2: only the four-lane writes and fmad4 carry h11, not every word over an internal value's life, as before"},
    DEBUG_NAMED_VALUE_END,
 };
 

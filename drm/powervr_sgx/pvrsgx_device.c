@@ -8,6 +8,7 @@
 #endif
 
 #include <linux/bitfield.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
@@ -634,6 +635,28 @@ static irqreturn_t pvrsgx_irq_thread(int irq, void *arg)
 }
 
 /*
+ * Read the core clock's rate (struct pvrsgx_device.clock_rate_hz), which the
+ * microkernel's timer word and the GPU timer's calibration follow. At probe
+ * and before every microkernel start, so a rate changed while the GPU was off
+ * reaches the next start. Without a clock to read, or when it reads 0 or more
+ * than a u32 holds, the part's or the core's table value stands in.
+ */
+void pvrsgx_clock_read(struct pvrsgx_device *sdev)
+{
+	unsigned long rate = sdev->soc.core_clk ? clk_get_rate(sdev->soc.core_clk) : 0;
+	u32 old = sdev->clock_rate_hz;
+
+	if (!rate || rate > U32_MAX)
+		rate = 0;
+	sdev->clock_rate_hz = rate;
+	if (old && rate != old)
+		drm_info(&sdev->base, "core clock now %lu Hz (was %u Hz)\n", rate, old);
+	else if (!rate && sdev->soc.core_clk && sdev->core)
+		drm_warn_once(&sdev->base, "core clock rate unreadable; using the table's %u Hz\n",
+			      pvrsgx_clock_table_hz(sdev));
+}
+
+/*
  * Which core this is (pvrsgx_core.c). Anything else is refused before the
  * driver writes a register: its errata, clocks and microkernel are unknown.
  */
@@ -684,6 +707,7 @@ static int identify(struct pvrsgx_device *sdev)
 			sdev->family->name, sdev->core_id, sdev->core_rev);
 		return -ENODEV;
 	}
+	pvrsgx_clock_read(sdev);
 	if (sdev->part)
 		drm_info(&sdev->base, "SGX core id 0x%08x revision 0x%08x: %s (%s, %u MHz)\n",
 			 sdev->core_id, sdev->core_rev, sdev->part->name, sdev->core->name,

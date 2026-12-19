@@ -179,6 +179,11 @@ struct pvrsgx_device {
 		struct clk_bulk_data *clks;
 		/** @soc.num_clks: How many. */
 		int num_clks;
+		/**
+		 * @soc.core_clk: The core clock, whose rate the microkernel's timer
+		 * follows (pvrsgx_clock_read()), or NULL when there is none to read.
+		 */
+		struct clk *core_clk;
 		/** @soc.rst: The GPU's reset, or NULL when there is nothing to switch. */
 		struct reset_control *rst;
 		/** @soc.settle_us: Wait after the power domain is up, before the reset. */
@@ -241,6 +246,12 @@ struct pvrsgx_device {
 	bool powered;
 	/** @fw_started: The microkernel has run since load; later starts are restarts. */
 	bool fw_started;
+	/**
+	 * @clock_rate_hz: The core clock's rate as last read (probe and every
+	 * microkernel start), or 0 when it couldn't be read: the part's or the
+	 * core's table value stands in then (pvrsgx_clock_hz()).
+	 */
+	u32 clock_rate_hz;
 #if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
 	/** @probe_init_pending: probe_init_late: the bring-up init writes wait for a job. */
 	bool probe_init_pending;
@@ -636,12 +647,22 @@ u32 pvrsgx_reset_bif_value(struct pvrsgx_device *sdev, u32 i);
 int pvrsgx_poll(struct pvrsgx_device *sdev, const u32 *addr, u32 mask, u32 val,
 		unsigned int timeout_us);
 
-/* The SGX's clock: the part's when it names one, else the core entry's. */
-static inline u32 pvrsgx_clock_hz(const struct pvrsgx_device *sdev)
+/* The SGX's clock from the tables: the part's when it names one, else the core entry's. */
+static inline u32 pvrsgx_clock_table_hz(const struct pvrsgx_device *sdev)
 {
 	if (sdev->part && sdev->part->clock_hz)
 		return sdev->part->clock_hz;
 	return sdev->core->clock_hz;
 }
+
+/* The SGX's clock: the core clock's rate as last read, else the tables'. */
+static inline u32 pvrsgx_clock_hz(const struct pvrsgx_device *sdev)
+{
+	if (sdev->clock_rate_hz)
+		return sdev->clock_rate_hz;
+	return pvrsgx_clock_table_hz(sdev);
+}
+
+void pvrsgx_clock_read(struct pvrsgx_device *sdev);
 
 #endif /* PVRSGX_DEVICE_H */

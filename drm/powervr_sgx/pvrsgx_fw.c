@@ -99,6 +99,15 @@ enum ukfw_patch_value {
 #define UKERNEL_TIMER_HZ	1000
 
 /*
+ * The host control block's timer word: the event timer's period in core clocks,
+ * which the microkernel loads into SGX_CR_EVENT_TIMER when it starts.
+ */
+static u32 uk_timer_clock(const struct pvrsgx_device *sdev)
+{
+	return pvrsgx_clock_hz(sdev) / UKERNEL_TIMER_HZ;
+}
+
+/*
  * The waits of a start and a stop: the init task's, as the host hands the
  * init status to the microkernel (EDM launch); INIT_COMPLETE and
  * POWEROFF_COMPLETE, half a second; the clocks' gate after a power-off, 100
@@ -1209,7 +1218,12 @@ int pvrsgx_fw_start(struct pvrsgx_device *sdev)
 		queue_work(sdev->free_wq, &sdev->reap_work);
 	}
 	memset(hc, 0, layout[PVRSGX_FW_HOSTCTL].size);
-	hc[HOSTCTL_UK_TIMER_CLOCK] = pvrsgx_clock_hz(sdev) / UKERNEL_TIMER_HZ;
+	/* The rate now, not at probe: it may have changed while the GPU was off. */
+	pvrsgx_clock_read(sdev);
+	hc[HOSTCTL_UK_TIMER_CLOCK] = uk_timer_clock(sdev);
+	if (first)
+		drm_info(&sdev->base, "microkernel timer word %u (core clock %u Hz / %u Hz)\n",
+			 hc[HOSTCTL_UK_TIMER_CLOCK], pvrsgx_clock_hz(sdev), UKERNEL_TIMER_HZ);
 	hc[HOSTCTL_FLAGS] = HOSTCTL_FLAGS_HOST_BGBLOCK_FLAG;
 	/* The power status starts clear at every start. */
 	hc[HOSTCTL_POWER_STATUS] = 0;
@@ -1326,6 +1340,26 @@ int pvrsgx_fw_restart(struct pvrsgx_device *sdev)
 		/* The next start's reset clears the BIF's fault state. */
 		WRITE_ONCE(sdev->faulted, false);
 	}
+}
+
+/*
+ * After the core clock's rate has changed: read the new rate and rewrite the
+ * microkernel's timer word from it. Not called yet; it is the hook a rate
+ * change (a boost step) calls.
+ *
+ * Change the rate only with the GPU idle: runtime-suspended (the clocks gated)
+ * or between jobs with the queue held. The microkernel loads the word into its
+ * event timer at its start, which every runtime resume and recovery redoes, so
+ * the new period takes effect then. A start reads the rate again anyway
+ * (pvrsgx_fw_start()); this keeps the word right for whatever reads it before.
+ */
+void pvrsgx_fw_clock_changed(struct pvrsgx_device *sdev)
+{
+	u32 *hc = fw_words(sdev, PVRSGX_FW_HOSTCTL);
+
+	pvrsgx_clock_read(sdev);
+	if (hc)
+		WRITE_ONCE(hc[HOSTCTL_UK_TIMER_CLOCK], uk_timer_clock(sdev));
 }
 
 /* Ask the microkernel to power off, then hold the cores in reset. */

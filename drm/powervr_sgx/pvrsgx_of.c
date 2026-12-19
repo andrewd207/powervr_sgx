@@ -258,7 +258,11 @@ static int sun6i_dramcom_map(struct device *dev, struct pvrsgx_soc_power *p)
 	return 0;
 }
 
+/* Their places in sun6i_gpu_clks. */
+#define SUN6I_GPU_CLK_HYD			0
 #define SUN6I_GPU_CLK_CORE			1
+#define SUN6I_GPU_CLK_SYS			2
+#define SUN6I_GPU_CLK_MEM			3
 
 /*
  * The common probe, which identifies the core, resets it and sets up its BIF
@@ -293,6 +297,7 @@ static int pvrsgx_of_bringup_sun6i(struct platform_device *pdev,
 	sdev->regs = regs;
 	sdev->soc.clks = clks;
 	sdev->soc.num_clks = ARRAY_SIZE(sun6i_gpu_clks);
+	sdev->soc.core_clk = clks[SUN6I_GPU_CLK_CORE].clk;
 	sdev->soc.rst = rst;
 	sdev->soc.settle_us = SUN6I_GPU_POWER_UP_US;
 	platform_set_drvdata(pdev, sdev);
@@ -308,6 +313,11 @@ static int pvrsgx_of_bringup_sun6i(struct platform_device *pdev,
 	dev_info(dev, "SGX%u bring-up%s, %lu MHz\n", soc->core,
 		 sgx544_bringup == SGX544_BRINGUP_HW_ONLY ? "" : " with the microkernel",
 		 clk_get_rate(clks[SUN6I_GPU_CLK_CORE].clk) / PVRSGX_HZ_PER_MHZ);
+	dev_info(dev, "GPU clocks: core %lu Hz, hyd %lu Hz, mem %lu Hz, sys %lu Hz\n",
+		 clk_get_rate(clks[SUN6I_GPU_CLK_CORE].clk),
+		 clk_get_rate(clks[SUN6I_GPU_CLK_HYD].clk),
+		 clk_get_rate(clks[SUN6I_GPU_CLK_MEM].clk),
+		 clk_get_rate(clks[SUN6I_GPU_CLK_SYS].clk));
 	err = pvrsgx_probe_common(sdev);
 	if (err)
 		pvrsgx_of_power_off(sdev);

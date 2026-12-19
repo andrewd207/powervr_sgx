@@ -732,6 +732,38 @@ On the tablet with the fix as the default (f1, `res-f1`): idx11 11 / 11; sm_jell
 21 FPS and desktop blur 28 FPS (jg2: 19-21 and 24-28); a sample of 12 stencil, 12 clipping,
 12 points-and-lines and 12 indexing passes 48 / 48. No time-out, reset or fault.
 
+### A dependent texel as the colour with constant channels (2026-12-19)
+
+`gl_FragColor = vec4(texture2D(s, coord).rgb, 0.6)` after a dependent read (sm_jelly's
+`fs_dep`) read the texel as F32 into four temporaries and packed it again. When each texel
+channel the colour reads goes to its own lane and every other lane is a constant, the read now
+returns packed U8 into the coordinate's pa and the colour is that register with the constant
+bytes masked in (`s2_dep_colour_k`):
+
+```
+smp.2d pa4, pa4, sa0
+wdf
+and pa0, sa12, pa4      ; the texel's red, green and blue bytes
+or pa0, sa14, pa0       ; the alpha byte, 0.6 as 153
+```
+
+`S2_DEP_U8_CONST_CHANNELS_MAX` bounds the constant lanes. `SGX_COMPILER_DEBUG2=nou8const`
+gives back the F32 form.
+
+On the tablet (`research/runs-2026-12-19/dr`, module dr1, sm_jelly at 2048x1536, 2 runs each):
+
+| fs_dep form | window | 3D ms | CHECK |
+|---|---|---|---|
+| F32 (`nou8const`, as a31-int1) | 12 (6 temporaries, 6 pa) | 25.42, 25.39 | as before |
+| U8 with the constant alpha (default) | 8 (2 temporaries, 6 pa) | 22.86, 22.85 | the same as F32 |
+| `fs_dep_whole` (the whole texel, U8) | 8 | 21.71, 21.72 | its own |
+| `fs_const` | 4 (none) | 14.23, 14.24 | its own |
+
+The jellyfish is unchanged (42.81 and 42.76 ms, the same pixels): its texel needs float
+arithmetic. The whole-texel read still costs 7.5 ms over `fs_const`, not the 3-6 ms the
+spec-side estimate gave. Stock's form also has no temporaries and a window of 4 (the coordinate
+written over the iterated value); ours keeps 2 temporaries for the coordinate's difference.
+
 ## Encoding questions
 
 Questions 1, 5, 6, 7 and 9 have spec-side answers now (stage 3 above). The

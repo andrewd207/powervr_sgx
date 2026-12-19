@@ -34,6 +34,8 @@
 #include "util/os_time.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
+#define XXH_INLINE_ALL
+#include "util/xxhash.h"
 
 #include "sgx_compiler.h"
 #include "sgx_context.h"
@@ -7228,6 +7230,42 @@ spec_rebase_sa_textures(struct sgx_pipe_shader *so, const uint32_t *key)
    return n;
 }
 
+/*
+ * A program's shape for its specialisation's state (spec_key's, but for the uniform values and
+ * the texture bases, T2): the texture words but T2 of every unit it samples, the blend epilogue's
+ * state and the per-unit flags, the words the compiler's refusals follow, hashed. (Of every unit
+ * sampled, not only of the dependent reads' units, so the shape is not of what one compile read.)
+ */
+static uint64_t
+spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec)
+{
+   uint32_t shape[SGX_SPEC_TEX_UNITS * (SPEC_KEY_TEX_MASK_WORDS + SGX_SPEC_TEX_WORDS) +
+                  SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS];
+   const uint32_t used = so->nir ? so->nir->info.textures_used[0] : 0;
+   unsigned n = 0;
+
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
+      if (!(used >> u & 1))
+         continue;
+      shape[n++] = spec->tex_mask >> u & 1;
+      for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
+         shape[n++] = w == SGX544_TEX_BASE_WORD ? 0 : spec->tex[u][w];
+   }
+   shape[n++] = spec->blend.enable;
+   shape[n++] = spec->blend.rgb_func;
+   shape[n++] = spec->blend.alpha_func;
+   shape[n++] = spec->blend.rgb_src;
+   shape[n++] = spec->blend.rgb_dst;
+   shape[n++] = spec->blend.alpha_src;
+   shape[n++] = spec->blend.alpha_dst;
+   shape[n++] = spec->blend.colour;
+   shape[n++] = spec->srgb;
+   shape[n++] = spec->not_bgra;
+   for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
+      shape[n++] = spec->swz[u];
+   return XXH64(shape, n * sizeof(*shape), 0);
+}
+
 static bool
 blend_factor544(enum pipe_blendfactor f, uint8_t *out)
 {
@@ -7586,8 +7624,68 @@ spec_sig_log_new(const struct sgx_pipe_shader *so, const struct sgx_spec_signatu
            so->prog.vertex ? "vertex" : "pixel", sig->n_values, signs, classes, groups, named);
 }
 
-bool
-sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
+static void destroy_variant(struct sgx_context *ctx, struct sgx_pipe_shader *v);
+
+/* a pixel program's variant for another shape: the shader as it was created, with no program
+ * yet (made by its first specialisation) */
+static struct sgx_pipe_shader *
+spec_variant_new(const struct sgx_pipe_shader *so)
+{
+   struct sgx_pipe_shader *v = MALLOC_STRUCT(sgx_pipe_shader);
+
+   if (!v)
+      return NULL;
+   *v = *so;
+   v->kind = SGX_SHADER_UNSUPPORTED;
+   memset(&v->prog, 0, sizeof(v->prog));
+   v->code = v->code1 = NULL;
+   v->n_code = v->n_code1 = 0;
+   v->hoist544 = NULL;
+   v->n_hoist544 = 0;
+   v->vary = NULL;
+   v->ht_nir = NULL;
+   v->ht_dvs = NULL;
+   v->n_variants = v->next_variant = 0;
+   memset(v->variants_vs, 0, sizeof(v->variants_vs));
+   v->next_variant_vs = 0;
+   memset(v->variants_srgb, 0, sizeof(v->variants_srgb));
+   v->next_variant_srgb = 0;
+   memset(v->spec_variants, 0, sizeof(v->spec_variants));
+   v->next_spec_variant = 0;
+   memset(&v->spec, 0, sizeof(v->spec));
+   memset(&v->spec_patch, 0, sizeof(v->spec_patch));
+   return v;
+}
+
+/* the pixel program to specialise for a draw of shape shape_hash: so itself while it has no shape
+ * or has that one, else its variant of that shape, made in the next slot (the oldest one
+ * forgotten) when it has none; NULL if one can't be made */
+static struct sgx_pipe_shader *
+spec_variant_for(struct sgx_context *ctx, struct sgx_pipe_shader *so, uint64_t shape_hash)
+{
+   if (!so->spec.shape_known || so->spec.shape_hash == shape_hash)
+      return so;
+   for (unsigned k = 0; k < SGX_SPEC_SHAPE_VARIANTS_MAX; k++) {
+      struct sgx_pipe_shader *v = so->spec_variants[k];
+
+      if (v && (!v->spec.shape_known || v->spec.shape_hash == shape_hash))
+         return v;
+   }
+   struct sgx_pipe_shader **slot =
+      &so->spec_variants[so->next_spec_variant++ % SGX_SPEC_SHAPE_VARIANTS_MAX];
+
+   destroy_variant(ctx, *slot);
+   *slot = spec_variant_new(so);
+   if (*slot)
+      ctx->stats.spec_variants++;
+   return *slot;
+}
+
+/* sgx_usse2_specialize, and with chosen (a pixel program) the variant of so for the draw's shape,
+ * which it specialises, in *chosen */
+static bool
+usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
+                 struct sgx_pipe_shader **chosen)
 {
    const mesa_shader_stage stage = so->nir->info.stage;
    const uint32_t *cb = (const uint32_t *)sgx_draw_constants(ctx, stage);
@@ -7634,6 +7732,18 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
          }
       }
    }
+   /* the shape: what the program is made for besides the values (the texture words but the
+    * bases, blend state and flags); a pixel program drawn with another shape than its own takes
+    * its variant of that shape (spec_variant_for) */
+   const uint64_t shape_hash = spec_shape_hash(so, &spec);
+
+   if (chosen) {
+      so = spec_variant_for(ctx, so, shape_hash);
+      if (!so)
+         return false;
+      spec.no_uniform_fold = so->spec.no_uniform_fold;
+      *chosen = so;
+   }
    /* The vertex program is made for the bound fragment program's sets: this
     * draw path takes ctx->vs as it is, and a vertex program with a layout of
     * its own (v_in0..v_in2 in sets 0..2) feeds a fragment program that reads
@@ -7663,6 +7773,19 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
    bool values_only = layout_same && so->kind == SGX_SHADER_COMPILED && so->spec.key &&
                       so->spec.n_key == n_key && u <= n_key &&
                       !memcmp(so->spec.key + u, key + u, (n_key - u) * sizeof(*key));
+
+   /* a shape whose compile failed (its texture words but the bases, blend state and flags):
+    * not compiled again for new uniform values or after a draw of another shape (the compiler
+    * refuses a program's shape, which the values don't change; trying again was a failed
+    * compile for each draw) */
+   const unsigned n_failed = MIN2(so->spec.n_failed_shapes, SGX_SPEC_FAILED_SHAPES_MAX);
+
+   for (unsigned k = 0; layout_same && k < n_failed; k++) {
+      if (so->spec.failed_shape[k] == shape_hash) {
+         ctx->stats.spec_failed_kept++;
+         return false;
+      }
+   }
    bool patch_on = !(sgx_drv_debug & SGX_DEBUG_NO_SPEC_PATCH) ||
                    (sgx_drv_debug & SGX_DEBUG_SPEC_PATCH_CHECK);
 
@@ -7748,7 +7871,28 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
       return false;
    memcpy(so->spec.key, key, n_key * sizeof(*key));
    so->spec.n_key = n_key;
+   so->spec.shape_hash = shape_hash;
+   so->spec.shape_known = true;
+   if (!ok) {
+      so->spec.failed_shape[so->spec.n_failed_shapes++ % SGX_SPEC_FAILED_SHAPES_MAX] = shape_hash;
+      /* (its last program, of other values, is not drawn for these: the key is theirs now) */
+      so->kind = SGX_SHADER_UNSUPPORTED;
+   }
    return ok;
+}
+
+bool
+sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
+{
+   return usse2_specialize(ctx, so, NULL);
+}
+
+struct sgx_pipe_shader *
+sgx_usse2_specialize_fs(struct sgx_context *ctx, struct sgx_pipe_shader *so)
+{
+   struct sgx_pipe_shader *v = so;
+
+   return usse2_specialize(ctx, so, &v) ? v : NULL;
 }
 
 void
@@ -8004,6 +8148,8 @@ sgx_delete_shader_state(struct pipe_context *pctx, void *hwcso)
       destroy_variant(ctx, so->variants_vs[i]);
    for (unsigned i = 0; i < ARRAY_SIZE(so->variants_srgb); i++)
       destroy_variant(ctx, so->variants_srgb[i]);
+   for (unsigned i = 0; i < ARRAY_SIZE(so->spec_variants); i++)
+      destroy_variant(ctx, so->spec_variants[i]);
    sgx_draw530_shader_deleted(ctx, so);
    ralloc_free(so->nir);
    so->nir = NULL;

@@ -780,7 +780,15 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
     * program hands the TA clip coordinates; the TA's viewport group maps
     * them (sgx544-a31.md round 36) */
    uint64_t ht = (sgx_drv_debug & SGX_DEBUG_HOST_TIME) ? os_time_get_nano() : 0;
-   bool made = sgx_usse2_specialize(ctx, ctx->fs) && sgx_usse2_specialize(ctx, ctx->vs);
+   /* the pixel program is the bound one's variant for the draw's shape (its texture words but
+    * the bases, blend state and flags: sgx_usse2_specialize_fs), ctx->fs until the draw is
+    * recorded, and the vertex program is made for its varyings */
+   struct sgx_pipe_shader *bound_fs = ctx->fs;
+   struct sgx_pipe_shader *fs = sgx_usse2_specialize_fs(ctx, bound_fs);
+
+   if (fs)
+      ctx->fs = fs;
+   bool made = fs && sgx_usse2_specialize(ctx, ctx->vs);
 
    if (ht) {
       uint64_t now = os_time_get_nano();
@@ -791,6 +799,7 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
    if (!made) {
       SGX_DBG(DRAW, "SGX544: a program could not be made for this draw's values: not "
                     "drawn\n");
+      ctx->fs = bound_fs;
       return;
    }
    /* the pixel program's hoisted uniform expressions, for this draw's values */
@@ -798,8 +807,10 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
    made = !ctx->fs->prog.n_sample544 || sample_words(ctx, ctx->fs, tex, tex_fprint);
    if (ht)
       sgxws_host_time_add(ctx->hw, SGXWS_HOST_PHASE_DRAW_TEXTURES, os_time_get_nano() - ht);
-   if (!made)
+   if (!made) {
+      ctx->fs = bound_fs;
       return;
+   }
    {
       unsigned n_reads = ctx->fs->prog.n_sa544 / SGXWS_544_SA_READ_WORDS;
 
@@ -824,4 +835,5 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
          draw_one(ctx, info, dr, tex, tex_fprint, sa_fprint);
       }
    }
+   ctx->fs = bound_fs;
 }

@@ -227,8 +227,10 @@ sgx_stats_report(struct sgx_context *ctx)
            ctx->stats.spec_patch_ns * ms, ctx->stats.spec_probes, ctx->stats.spec_check_fails);
    fprintf(stderr,
            "sgx stats: USSE2 programs kept for new values: %u texture bases written to sa, "
-           "%u programs made unfolded, %u gave up on templates\n",
-           ctx->stats.spec_rebases, ctx->stats.spec_unfolded, ctx->stats.spec_give_ups);
+           "%u programs made unfolded, %u gave up on templates, %u failed programs not "
+           "compiled again, %u variants for another shape\n",
+           ctx->stats.spec_rebases, ctx->stats.spec_unfolded, ctx->stats.spec_give_ups,
+           ctx->stats.spec_failed_kept, ctx->stats.spec_variants);
    memset(&ctx->stats, 0, sizeof(ctx->stats));
    ctx->stats.on = true;
    ctx->stats.t0 = now;

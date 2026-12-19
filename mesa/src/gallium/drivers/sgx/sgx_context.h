@@ -59,6 +59,10 @@ struct sgx_const {
  * the application's 256 stay) */
 #define SGX_MAX_FS_UNIFORMS 256
 #define SGX_MAX_FS_CONST_DWORDS ((SGX_MAX_FS_UNIFORMS + 1) * 4)
+/* the failed shapes a USSE2 program remembers (sgx_pipe_shader spec.failed_shape) */
+#define SGX_SPEC_FAILED_SHAPES_MAX 4u
+/* the other shapes a USSE2 pixel program keeps a program of (sgx_pipe_shader spec_variants) */
+#define SGX_SPEC_SHAPE_VARIANTS_MAX 4u
 /* constants the driver fills: texture unit u's level-0 width and height at
  * SGX_K_TEXSIZE + 2u (st's textureSize, as its rectangle lookups scale by
  * it); past every uniform's number (a uniform is its dword in constant
@@ -339,6 +343,15 @@ struct sgx_pipe_shader {
        * looking for templates (SGX_SPEC_GIVE_UP_*) and is compiled for each value set */
       unsigned sig_builds, sig_patches;
       bool spec_given_up;
+      /* the shapes whose compile failed (spec_shape_hash: the key but for the uniform dwords and
+       * the texture bases), the last SGX_SPEC_FAILED_SHAPES_MAX of them: a draw of one is not
+       * compiled again, for new values or after a draw of another shape (a refusal is of the
+       * program's shape, not of its values) */
+      uint64_t failed_shape[SGX_SPEC_FAILED_SHAPES_MAX];
+      unsigned n_failed_shapes;
+      /* the shape (spec_shape_hash) its program was last made for, once it was */
+      uint64_t shape_hash;
+      bool shape_known;
    } spec;
    /* USSE2, SGX_DEBUG=specpatch: templates for the program's uniform value signatures,
     * patching its limms instead of compiling it again (sgx_spec_patch.h); forgotten
@@ -478,6 +491,12 @@ struct sgx_pipe_shader {
     * into all 8 doesn't compile them again every time) */
    struct sgx_pipe_shader *variants_srgb[16];
    unsigned next_variant_srgb;
+   /* USSE2 pixel program: the same made for each other shape of its specialisation it was drawn
+    * with lately (the texture words but the bases, blend state and per-unit flags), so draws that
+    * alternate between shapes, as a compositor's RGBX and RGBA views do, don't make it again
+    * each time (sgx_usse2_specialize_fs) */
+   struct sgx_pipe_shader *spec_variants[SGX_SPEC_SHAPE_VARIANTS_MAX];
+   unsigned next_spec_variant;
 };
 
 struct sgx_vertex_elements {
@@ -668,8 +687,11 @@ struct sgx_context {
       unsigned spec_compiles, spec_patches, spec_probes, spec_check_fails;
       /* a dependent read's new texture base written to its sa word, no compile; programs
        * compiled from then on without folding uniform arithmetic; programs that gave up on
-       * templates (sgx_pipe_shader spec.spec_given_up) */
-      unsigned spec_rebases, spec_unfolded, spec_give_ups;
+       * templates (sgx_pipe_shader spec.spec_given_up); draws of a shape whose compile
+       * failed, not compiled again (spec.failed_shape) */
+      unsigned spec_rebases, spec_unfolded, spec_give_ups, spec_failed_kept;
+      /* pixel program variants made for another shape (sgx_pipe_shader spec_variants) */
+      unsigned spec_variants;
       uint64_t spec_compile_ns, spec_patch_ns;
       uint64_t zc_mapped_bytes; /* copied from buffers mapped for writes */
       unsigned blit_gpu, blit_copy, blit_cpu;

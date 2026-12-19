@@ -366,8 +366,8 @@ The stage scripts sum it over the window with the busy columns.
 |---|---|---|---|
 | `sgx544_ta_spin_us` | 0644 | 200 | 0 |
 | `sgx544_ta_finish_poll_us` | 0644 | 20 | 0 |
-| `sgx544_pb_halves` | 0444 | 0 | a |
-| `sgx544_overlap` | 0444 | 0 | b, c |
+| `sgx544_pb_halves` | 0444 | 1 (0 before stage d) | a |
+| `sgx544_overlap` | 0444 | 2 (0 before stage d) | b, c |
 | `sgx544_ovl_ta_inval` | 0644 | 1 | c |
 | `sgx544_ovl_3d_inval` | 0644 | 1 | c |
 | `sgx544_ovl_load_sel` | 0644 | 0 | c |
@@ -612,3 +612,65 @@ don't fix it. Expected gain (§9): up to about 7% in a GPU-bound scene
 
 If run 3 fails: `sgx544_ovl_ta_inval=0`, then `sgx544_ovl_begin_late=1`,
 then `sgx544_ovl_dealloc=0` (§6), each as one more run in place of 5-6.
+
+## 11. Stage c and d on a31-ovl2: overlap on by default
+
+**O, 2026-12-19, a31-ovl2 (from a31-dr 8b1ba952), the render microkernel unchanged**
+(research/runs-2026-12-19/ovl2/). On a31-overlap (2026-12-17) mode 2 under Weston ended in TA
+finish time-outs (the TA pass never finished beside a 3D, `c2g6`), and every A/B of §6 failed
+the same way. On a31-dr's code, with no change to the overlap path, mode 2 runs clean. What
+changed between the two is a31-dr's own work, among it the idle-directory race of §8
+(`dir_list0_lock`, 5169f508); which change it was is not proven.
+
+sm_jelly has a `pipelined` mode for this (tools/stock-mini/bench/sm_jelly.c): `glFlush` a
+frame and no wait, so the winsys queues frames ahead (its six slots), and one `glFinish` and
+readback at the end. Its `CHECK` lines then come from the same last frame as `serialized`
+mode. The job ring's frame period (completion to completion) is the measure; the client's
+own median also shows the GPU's pace. `wall_ms` includes a client-side stall that every
+mode has (about 0.75 s near the 24th job, the client's CPU, also in serialized runs with the
+serial module).
+
+Medians from the job ring, ms:
+
+| run | frames | client | module | TA | 3D | period | TA inside the 3D before it | CHECK |
+|---|---|---|---|---|---|---|---|---|
+| 2048x1536 | 100 | serialized | serial | 3.48 | 37.82 | 43.21 | 0% | as serial |
+| 2048x1536 | 100 | pipelined | serial | 3.57 | 37.86 | 41.56 | 0% | as serial |
+| 2048x1536 | 100 | pipelined | mode 2 (default) | 4.79 | 39.67 | 39.72 | 100% | as serial |
+| 2048x1536 | 1000 | pipelined | mode 2 | 3.68 | 37.81 | 37.86 | 100% | as serial (1000 frames) |
+| 2048x1536 | 1200 | pipelined | mode 2 (default) | 4.87 | 37.29 | 37.34 | 100% | - |
+| 800x600 | 100 | serialized | serial | 2.99 | 8.04 | 12.12 | 0% | as serial |
+| 800x600 | 100 | pipelined | serial | 3.00 | 8.14 | 11.19 | 0% | as serial |
+| 800x600 | 1000 | pipelined | mode 2 | 4.08 | 9.19 | 9.24 | 98% | as serial (1000 frames) |
+| 800x600, two processes | 2x300 | pipelined | mode 2 (default) | 4.13 | 9.34 | 9.39 | 97% | as serial, both |
+
+- The TA hides under the 3D: the period comes down to the 3D's time (2048x1536: 43.2 ms with
+  a serialized client, 41.6 pipelined, 37.3-39.7 with overlap; 800x600: 12.1, 11.2, 9.2-9.5).
+- The 3D slows when a TA runs beside it: 800x600 8.0 to 9.2-9.5 ms, 2048x1536 about 0 to
+  1.9 ms. `sgx544_ovl_ta_inval=0` (the TA's own invalidates, as the original driver does,
+  overlap-spec FINDINGS.md §4.1) changes nothing (300 frames each: 3D 9.30 against 9.31 ms,
+  38.72 against 38.71 ms; same CHECK), so it is the two sharing the cores and memory, not
+  the invalidates. The TA also takes longer beside a 3D (3.0 to 4.1 ms), which it can afford.
+- A serialized client (glFinish every frame) gets nothing: it never queues a second job.
+- glmark2 under Weston (the dr Weston libs): jellyfish fullscreen 23 FPS (serial) to 25
+  (mode 2) and 24 (mode 3); desktop blur 28 to 32 (mode 2) and 25 (mode 3).
+- **Mode 3 hung one 3D** (desktop blur under Weston: "job timed out", one reset, recovered).
+  Its cross-VM routing (§2.4) differs from the original driver's list choice (FINDINGS §4.3:
+  each unit picks a list holding its directory or an empty one, never the list the other
+  unit's nibble points at). Mode 3 stays a switch; mode 2 holds a job from another VM while
+  the 3D before it runs.
+
+**Stage d (done):** `sgx544_overlap` defaults to 2 and `sgx544_pb_halves` to 1 (the PB
+32 MiB). `sgx544_overlap=0 sgx544_pb_halves=0` gives the serial path back for A/B. With the defaults
+(module ovl2b, no parameters): the dEQP lists float42 42/42, tex50p 49/50 (one not supported, as
+before), tex50m 50/50, smp48 48/48, nothing new against the baselines; glmark2 jellyfish 25 FPS
+and desktop blur 32; sm_jelly 1200 frames at 2048x1536 and two processes at 800x600; no time-out,
+reset or fault in any of them.
+
+Not done, from overlap-spec FINDINGS.md §7 (each a risky register change that today's
+working path doesn't need): one shared PB with the free list reloaded only on a PB change
+(step 2, halves stay instead), the page release moved from the 3D's start to its end
+(step 3: ours writes 0x063c = 3 at the 3D's set-up and the microkernel commits it at the
+end, which already gives the release at the end), the slot pick opposite the 3D's
+(step 4), stock's directory-list choice for mode 3 (step 6), the TPC flush at the scene's
+end (step 7) and OOM beside a 3D (step 9). Step 6 is the one that would make mode 3 safe.

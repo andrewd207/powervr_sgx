@@ -123,15 +123,16 @@ static void pvrsgx_cache_invalidate_ta(struct pvrsgx_device *sdev)
  *    3D stage then waits in the completion path for that 3D to end;
  *  3 (PVRSGX_OVL_ANY_VM): 2, and across VMs: the 3D is routed to its own
  *    directory list in every bank and the TA to list 0.
- * 2 and 3 need sgx544_pb_halves=1 (else they act as 1).
+ * 2 and 3 need sgx544_pb_halves=1 (else they act as 1). The default is 2: 3's
+ * cross-VM routing hung a 3D once under Weston (docs/porting/ta-3d-overlap.md, §11).
  */
 #define PVRSGX_OVL_OFF			0u
 #define PVRSGX_OVL_SPLIT		1u
 #define PVRSGX_OVL_SAME_VM		2u
 #define PVRSGX_OVL_ANY_VM		3u
-static unsigned int sgx544_overlap = PVRSGX_OVL_OFF;
+static unsigned int sgx544_overlap = PVRSGX_OVL_SAME_VM;
 module_param(sgx544_overlap, uint, 0444);
-MODULE_PARM_DESC(sgx544_overlap, "SGX544: TA/3D overlap: 0 off, 1 TA and 3D stages run apart but serially, 2 a render's TA beside the previous render's 3D in the same VM, 3 in any VM (default 0; 2 and 3 need sgx544_pb_halves=1)");
+MODULE_PARM_DESC(sgx544_overlap, "SGX544: TA/3D overlap: 0 off, 1 TA and 3D stages run apart but serially, 2 a render's TA beside the previous render's 3D in the same VM, 3 in any VM (default 2; 2 and 3 need sgx544_pb_halves=1, its default)");
 static unsigned int sgx544_ovl_ta_inval = 1;
 module_param(sgx544_ovl_ta_inval, uint, 0644);
 MODULE_PARM_DESC(sgx544_ovl_ta_inval, "SGX544 overlap: before a TA stage that a 3D runs beside, invalidate every cache as a serial job does (1, default) or the TA's side alone (0)");

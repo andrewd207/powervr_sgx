@@ -34,6 +34,7 @@
 #include "util/os_time.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
+#include "util/xxhash.h"
 
 #include "sgx_compiler.h"
 #include "sgx_context.h"
@@ -7228,6 +7229,42 @@ spec_rebase_sa_textures(struct sgx_pipe_shader *so, const uint32_t *key)
    return n;
 }
 
+/*
+ * A program's shape for its specialisation's state (spec_key's, but for the uniform values and
+ * the texture bases, T2): the texture words but T2 of every unit it samples, the blend epilogue's
+ * state and the per-unit flags, the words the compiler's refusals follow, hashed. (Of every unit
+ * sampled, not only of the dependent reads' units, so the shape is not of what one compile read.)
+ */
+static uint64_t
+spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec)
+{
+   uint32_t shape[SGX_SPEC_TEX_UNITS * (SPEC_KEY_TEX_MASK_WORDS + SGX_SPEC_TEX_WORDS) +
+                  SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS];
+   const uint32_t used = so->nir ? so->nir->info.textures_used[0] : 0;
+   unsigned n = 0;
+
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
+      if (!(used >> u & 1))
+         continue;
+      shape[n++] = spec->tex_mask >> u & 1;
+      for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
+         shape[n++] = w == SGX544_TEX_BASE_WORD ? 0 : spec->tex[u][w];
+   }
+   shape[n++] = spec->blend.enable;
+   shape[n++] = spec->blend.rgb_func;
+   shape[n++] = spec->blend.alpha_func;
+   shape[n++] = spec->blend.rgb_src;
+   shape[n++] = spec->blend.rgb_dst;
+   shape[n++] = spec->blend.alpha_src;
+   shape[n++] = spec->blend.alpha_dst;
+   shape[n++] = spec->blend.colour;
+   shape[n++] = spec->srgb;
+   shape[n++] = spec->not_bgra;
+   for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
+      shape[n++] = spec->swz[u];
+   return XXH64(shape, n * sizeof(*shape), 0);
+}
+
 static bool
 blend_factor544(enum pipe_blendfactor f, uint8_t *out)
 {
@@ -7663,6 +7700,20 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
    bool values_only = layout_same && so->kind == SGX_SHADER_COMPILED && so->spec.key &&
                       so->spec.n_key == n_key && u <= n_key &&
                       !memcmp(so->spec.key + u, key + u, (n_key - u) * sizeof(*key));
+
+   /* a shape whose compile failed (its texture words but the bases, blend state and flags):
+    * not compiled again for new uniform values or after a draw of another shape (the compiler
+    * refuses a program's shape, which the values don't change; trying again was a failed
+    * compile for each draw) */
+   const uint64_t shape_hash = spec_shape_hash(so, &spec);
+   const unsigned n_failed = MIN2(so->spec.n_failed_shapes, SGX_SPEC_FAILED_SHAPES_MAX);
+
+   for (unsigned k = 0; layout_same && k < n_failed; k++) {
+      if (so->spec.failed_shape[k] == shape_hash) {
+         ctx->stats.spec_failed_kept++;
+         return false;
+      }
+   }
    bool patch_on = !(sgx_drv_debug & SGX_DEBUG_NO_SPEC_PATCH) ||
                    (sgx_drv_debug & SGX_DEBUG_SPEC_PATCH_CHECK);
 
@@ -7748,6 +7799,8 @@ sgx_usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so)
       return false;
    memcpy(so->spec.key, key, n_key * sizeof(*key));
    so->spec.n_key = n_key;
+   if (!ok)
+      so->spec.failed_shape[so->spec.n_failed_shapes++ % SGX_SPEC_FAILED_SHAPES_MAX] = shape_hash;
    return ok;
 }
 

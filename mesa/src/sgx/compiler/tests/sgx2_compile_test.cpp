@@ -1795,6 +1795,36 @@ TEST_F(sgx2_compile_test, texture_rgb_alpha_one_is_an_or_of_the_alpha_byte)
    EXPECT_EQ(out.n_pa, 1u);
 }
 
+/* the same as the driver compiles it, the mask a literal the draw's secondary writes to sa
+ * (sec_sa): the or reads it there with no limm, and the texel is still the colour as it is
+ * (glmark2's desktop background, an RGBX view, was refused for want of the limm) */
+TEST_F(sgx2_compile_test, texture_rgb_alpha_one_with_sa_mask_is_one_or)
+{
+   constexpr uint32_t ALPHA_MASK = 0xff000000u;
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.cheap_colour = true;
+   extra_opts.tex_bgra = 1;
+   extra_opts.sec_sa = extra_opts.uniform_immediates = true;
+   nir_def *t = tex_of(b, smp, nir_load_var(&b, uv));
+   colour(nir_vec4(&b, nir_channel(&b, t, 0), nir_channel(&b, t, 1), nir_channel(&b, t, 2),
+                   nir_imm_float(&b, 1.0f)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+   EXPECT_EQ(s.find("limm"), std::string::npos) << s;
+   EXPECT_EQ(s.find("pck"), std::string::npos) << s;
+   EXPECT_NE(s.find("or pa0, sa"), std::string::npos) << s;
+   EXPECT_NE(s.find("or o0, pa0, #0 [skipinv end_guess]\n"), std::string::npos) << s;
+   ASSERT_EQ(out.n_sec_sa, 1u);
+   EXPECT_EQ(out.sec_sa[0], ALPHA_MASK);
+   ASSERT_EQ(out.n_iters, 1u);
+   EXPECT_EQ(out.iters[0].sample, 1u);
+   EXPECT_EQ(out.iters[0].regs, 1u);
+   EXPECT_EQ(out.n_pa, 1u);
+}
+
 /* the same times the view's alpha, a uniform whose immediate is 1.0 (a compositor's opaque
  * view): the multiply is no instruction, and the alpha byte is still ORed in */
 TEST_F(sgx2_compile_test, texture_rgb_alpha_one_times_uniform_one_is_the_same_or)

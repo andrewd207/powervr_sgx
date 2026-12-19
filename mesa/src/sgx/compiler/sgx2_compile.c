@@ -152,8 +152,6 @@ static const uint8_t s2_colour_byte[4] = {2, 1, 0, 3};
 #define S2_COLOUR_ALPHA_COMP 3u /* w */
 /* the colour word's alpha byte (component w's, s2_colour_byte) */
 #define S2_COLOUR_ALPHA_MASK GENMASK(31, 24)
-/* the alpha byte set on a texel colour: the limm of the mask and the or */
-#define S2_ALPHA_OR_INS 2u
 /* the vectors only the colour reads that a program keeps as their components (S2_VAL_REFS) */
 #define S2_COLOUR_VECS_MAX 4u
 /* a uniform's offset at or past this is a float's bits (nir_lower_int_to_float) */
@@ -536,6 +534,9 @@ struct s2_ctx {
    int texel_colour;
    /* and its alpha byte is forced to one: an or of the alpha mask instead of a pack */
    bool texel_alpha_one;
+   /* the instructions the program had before its colour (s2_emit_colour): a texel that is the
+    * colour as it is needs none (nothing else reads it) */
+   unsigned ins_before_colour;
    /* a texel is read arithmetically: it returns F16 pairs (SGX_TEXEL_F16_REGS registers) and each
     * channel read is converted once, to the vreg held here (-1: not yet) */
    bool texel_f16;
@@ -6121,6 +6122,7 @@ s2_emit_colour(struct s2_ctx *s)
    bool fits = true;
    uint8_t sel[S2_VEC4] = {0};
 
+   s->ins_before_colour = list_length(&s->ins);
    if (!s->colour_mask)
       return;
    if (s->dep_colour_pa >= 0) {
@@ -9801,21 +9803,18 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
 
    if (s->n_samples) {
       /* the PDS samples, and iterates only the varying beside the sample, if any; the program is
-       * the colour's one move for a plain colour from a texel */
-      unsigned n_ins = 0;
+       * the colour's instructions alone for a plain colour from a texel */
       bool mixed = s->colour_regs != 0;
       unsigned mode = s->samples[0].mode;
       unsigned regs = mode == S2_SMP_F32 ? SGX_TEXEL_F32_REGS
                       : s->texel_f16 || mode == S2_SMP_F16 ? SGX_TEXEL_F16_REGS : 1;
 
-      list_for_each_entry (struct s2_ins, i, &s->ins, link)
-         n_ins++;
-      /* a plain colour from a texel is the move to o0, or with blending nothing at all: the
-       * texel is in pa0, where the blend epilogue reads the colour */
-      const unsigned colour_ins = (c->opts->blend.enable ? 0 : 1) +
-                                  (s->texel_alpha_one ? S2_ALPHA_OR_INS : 0);
-
-      if (!s->texel_f16 && !s->texel_u8 && !mixed && (s->texel_colour < 0 || n_ins != colour_ins)) {
+      /* a plain colour from a texel is the colour's instructions alone: its move to o0, or with
+       * blending none (the texel is in pa0, where the blend epilogue reads the colour), and with
+       * its alpha byte set the or, after the mask's limm unless the mask is a literal the draw's
+       * secondary writes to sa (sec_sa). Nothing comes before them */
+      if (!s->texel_f16 && !s->texel_u8 && !mixed &&
+          (s->texel_colour < 0 || s->ins_before_colour != 0)) {
          sgx_fail(c, "USSE2: a sample's texel is the colour as it is, or read as numbers");
          return -1;
       }

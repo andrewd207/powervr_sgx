@@ -7146,7 +7146,7 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 }
 
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
-#define SGX_SPEC_BLEND_WORDS 8u
+#define SGX_SPEC_BLEND_WORDS 9u
 /* the per-unit texture flags a specialisation's key holds (srgb, not_bgra) */
 #define SGX_SPEC_FLAG_WORDS  2u
 /* the per-unit view swizzles a specialisation's key holds */
@@ -7178,6 +7178,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->blend.alpha_src;
    key[n_key++] = spec->blend.alpha_dst;
    key[n_key++] = spec->blend.colour;
+   key[n_key++] = spec->blend.keep;
    key[n_key++] = spec->srgb;
    key[n_key++] = spec->not_bgra;
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -7259,6 +7260,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->blend.alpha_src;
    shape[n++] = spec->blend.alpha_dst;
    shape[n++] = spec->blend.colour;
+   shape[n++] = spec->blend.keep;
    shape[n++] = spec->srgb;
    shape[n++] = spec->not_bgra;
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -7353,16 +7355,28 @@ sgx544_blend_options(const struct sgx_context *ctx, struct sgx2_blend *b)
    if (!ctx->blend || ctx->blend->base.logicop_enable)
       return false;
    const struct pipe_rt_blend_state *rt = &ctx->blend->base.rt[sgx_blend_rt(ctx->blend, 0)];
+   /* a colour mask keeping some channels: the epilogue merges the tile's into them */
+   const unsigned kept = sgx_draw_kept_channels(ctx);
 
-   if (!rt->blend_enable)
-      return false;
+   b->keep = (kept & PIPE_MASK_B ? SGX2_BLEND_KEEP_B_FLAG : 0) |
+             (kept & PIPE_MASK_G ? SGX2_BLEND_KEEP_G_FLAG : 0) |
+             (kept & PIPE_MASK_R ? SGX2_BLEND_KEEP_R_FLAG : 0) |
+             (kept & PIPE_MASK_A ? SGX2_BLEND_KEEP_A_FLAG : 0);
    /* ONE/ZERO with ADD leaves the program's colour as it is */
-   if (rt->rgb_func == PIPE_BLEND_ADD && rt->alpha_func == PIPE_BLEND_ADD &&
-       rt->rgb_src_factor == PIPE_BLENDFACTOR_ONE &&
-       rt->rgb_dst_factor == PIPE_BLENDFACTOR_ZERO &&
-       rt->alpha_src_factor == PIPE_BLENDFACTOR_ONE &&
-       rt->alpha_dst_factor == PIPE_BLENDFACTOR_ZERO)
-      return false;
+   if (!rt->blend_enable ||
+       (rt->rgb_func == PIPE_BLEND_ADD && rt->alpha_func == PIPE_BLEND_ADD &&
+        rt->rgb_src_factor == PIPE_BLENDFACTOR_ONE &&
+        rt->rgb_dst_factor == PIPE_BLENDFACTOR_ZERO &&
+        rt->alpha_src_factor == PIPE_BLENDFACTOR_ONE &&
+        rt->alpha_dst_factor == PIPE_BLENDFACTOR_ZERO)) {
+      if (!b->keep)
+         return false;
+      b->enable = true;
+      b->rgb_func = b->alpha_func = SGX2_BLEND_FUNC_ADD;
+      b->rgb_src = b->alpha_src = SGX2_BLEND_FACTOR_ONE;
+      b->rgb_dst = b->alpha_dst = SGX2_BLEND_FACTOR_ZERO;
+      return true;
+   }
    b->enable = true;
    blend_func544(rt->rgb_func, &b->rgb_func);
    blend_func544(rt->alpha_func, &b->alpha_func);

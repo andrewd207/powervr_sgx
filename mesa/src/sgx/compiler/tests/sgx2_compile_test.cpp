@@ -596,6 +596,44 @@ TEST_F(sgx2_compile_test, blend_constant_color_zero)
       "sop2 o0, r0, r1 [skipinv end_guess c1=one c2=one a1=one a2=one]\n"));
 }
 
+/* a colour mask keeping green and alpha, no blending: the products are the colour and
+ * nothing, then the kept bytes the tile and nothing */
+TEST_F(sgx2_compile_test, colour_mask_keeps_green_alpha)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ZERO,
+                                 SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ZERO);
+   extra_opts.blend.keep = SGX2_BLEND_KEEP_G_FLAG | SGX2_BLEND_KEEP_A_FLAG;
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), blend_body(
+      "sopwm r0, pa0, pa0 [skipinv c1=one c2=zero]\n"
+      "sopwm r1, pa0, o0 [skipinv c1=zero c2=zero]\n"
+      "sopwm r0, pa0, pa0 [skipinv mask=8 c1=one c2=zero]\n"
+      "sopwm r1, pa0, o0 [skipinv mask=8 c1=zero c2=zero]\n"
+      "sopwm r0, o0, o0 [skipinv mask=10 c1=one c2=zero]\n"
+      "sopwm r1, o0, o0 [skipinv mask=10 c1=zero c2=zero]\n"
+      "sop2 o0, r0, r1 [skipinv end_guess c1=one c2=one a1=one a2=one]\n"));
+}
+
+/* a colour mask keeping blue with MAX: both operands' kept byte is the tile */
+TEST_F(sgx2_compile_test, colour_mask_keeps_blue_max)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_MAX,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ONE,
+                                 SGX2_BLEND_FUNC_ADD,
+                                 SGX2_BLEND_FACTOR_ONE, SGX2_BLEND_FACTOR_ONE);
+   extra_opts.blend.keep = SGX2_BLEND_KEEP_B_FLAG;
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_NE(t.find("sopwm r0, o0, o0 [skipinv mask=1 c1=one c2=zero]\n"
+                    "sopwm r1, o0, o0 [skipinv mask=1 c1=one c2=zero]\n"
+                    "sop2 o0, r0, r1 [skipinv end_guess"),
+             std::string::npos) << t;
+}
+
 /* RGB SUBTRACT with alpha REVERSE_SUBTRACT: the products trade the alpha
  * byte between r0 and r1 (atrade) so one final sop2 subtracts both ways */
 TEST_F(sgx2_compile_test, blend_mixed_subtract_reverse)

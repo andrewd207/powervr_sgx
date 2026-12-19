@@ -849,3 +849,46 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
    ctx->instance = ctx->base_instance = 0;
    ctx->fs = bound_fs;
 }
+
+/*
+ * glClear's stencil on the SGX544. The render's background clears colour and depth, and no
+ * background stencil is known on this core, so the stencil is cleared by a quad over the
+ * target, as the SGX545's clear object does it (STATE.md "ISPC": ALWAYS, REPLACE with the
+ * value as the reference, write mask 0xff): the blitter's depth-keeping stencil clear, whose
+ * draw writes no colour (ISP A's no-colour bit) and tests no depth. The frame's background
+ * stays as it is: a later colour or depth clear doesn't start a render after it
+ * (sgxws_544_clear).
+ *
+ * A colour or depth clear after draws whose order matters ends the render (sgxws_544_clear),
+ * and a render keeps no stencil (nor depth) from the one before: with a stencil buffer the
+ * driver clears them as this quad too (clear_one), so the stencil stays.
+ */
+void
+sgx544_clear_quad(struct sgx_context *ctx, unsigned buffers, const union pipe_color_union *color,
+                  double depth, unsigned stencil)
+{
+   struct pipe_scissor_state scissor = ctx->scissor;
+
+   if (!ctx->blitter || !ctx->framebuffer.width || !ctx->framebuffer.height)
+      return;
+   util_blitter_save_vertex_buffers(ctx->blitter, ctx->vertex_buffers, ctx->num_vertex_buffers);
+   util_blitter_save_vertex_elements(ctx->blitter, ctx->velems);
+   util_blitter_save_vertex_shader(ctx->blitter, ctx->vs);
+   util_blitter_save_so_targets(ctx->blitter, 0, NULL, MESA_PRIM_UNKNOWN);
+   util_blitter_save_rasterizer(ctx->blitter, ctx->rasterizer);
+   util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
+   util_blitter_save_scissor(ctx->blitter, &scissor);
+   util_blitter_save_fragment_shader(ctx->blitter, ctx->fs);
+   util_blitter_save_blend(ctx->blitter, ctx->blend);
+   util_blitter_save_depth_stencil_alpha(ctx->blitter, ctx->dsa);
+   util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
+   util_blitter_save_sample_mask(ctx->blitter, ctx->sample_mask, 0);
+   util_blitter_save_fragment_constant_buffer_slot(ctx->blitter,
+                                                   &ctx->constants[MESA_SHADER_FRAGMENT]);
+   util_blitter_save_render_condition(ctx->blitter, (struct pipe_query *)ctx->cond_query,
+                                      ctx->cond_cond, ctx->cond_mode);
+   SGX_DBG(DRAW, "SGX544: clear %#x (depth %.3f, stencil %u) as a quad\n", buffers, depth,
+           stencil & SGX544_STENCIL_MAX);
+   util_blitter_clear(ctx->blitter, ctx->framebuffer.width, ctx->framebuffer.height, 1, buffers,
+                      color, depth, stencil & SGX544_STENCIL_MAX, false);
+}

@@ -95,7 +95,7 @@ struct sgx544_code_heap {
 #define SGX544_BG_BLOCK_BYTES       0x200u
 
 /* The TA stage's programs. */
-#define SGX544_TA_STATE_TASK_WORDS  (2u * (1u + SGX544_TA_BLOCK_WORDS + 1u))
+#define SGX544_TA_STATE_TASK_WORDS  (2u * (1u + SGX544_TA_BLOCK_WORDS_MAX + 1u))
 #define SGX544_TA_TERM_TASK_WORDS   (2u * 3u)
 #define SGX544_TA_EMPTY_TASK_WORDS  (2u * 2u)
 /* vertex attribute streams, one data row and two code words each (eight
@@ -355,13 +355,29 @@ void sgx544_ta_viewport(const float scale[3], const float translate[3],
 /* The state block's set sizes word (SGX544_TA_BLOCK_TSP_WORD) for n sets of
  * comps[k] components; false for a size with no code */
 bool sgx544_ta_sets(const uint8_t *comps, unsigned n, uint32_t *tsp);
+/* A draw's ISP state: its A and B words (the stencil fields of A apart), and with stencil
+ * on its C words and references, face 0 the block's first group and face 1 the second,
+ * which two_sided sends (sgxws_state's order) */
+struct sgx544_isp {
+   uint32_t ispa, ispb;
+   bool stencil, two_sided;
+   uint32_t ispc[2];
+   uint8_t ref[2];
+};
+/* The block as the TA takes it: block (sgx544_ta_block's words) with isp's words and
+ * groups (SGX544_TA_BLOCK_HDR_ISPC_FLAG and on); its length in words */
+unsigned sgx544_ta_block_isp(const uint32_t block[SGX544_TA_BLOCK_WORDS],
+                             const struct sgx544_isp *isp,
+                             uint32_t out[SGX544_TA_BLOCK_WORDS_MAX]);
+/* the PDS group's first word in a block of that header */
+unsigned sgx544_ta_block_pds_word(uint32_t hdr);
 /* the short block of a draw whose state but its programs is the last
- * draw's: the PDS group of the full block alone */
-void sgx544_ta_short_block(const uint32_t block[SGX544_TA_BLOCK_WORDS],
-                           uint32_t out[SGX544_TA_SHORT_BLOCK_WORDS]);
-/* true when two full blocks differ only in their PDS words */
-bool sgx544_ta_block_same_state(const uint32_t a[SGX544_TA_BLOCK_WORDS],
-                                const uint32_t b[SGX544_TA_BLOCK_WORDS]);
+ * draw's: the PDS group of the full block (sgx544_ta_block_isp's) alone */
+void sgx544_ta_short_block(const uint32_t *block, uint32_t out[SGX544_TA_SHORT_BLOCK_WORDS]);
+/* true when two full blocks (sgx544_ta_block_isp's, words long) differ only in their PDS
+ * words */
+bool sgx544_ta_block_same_state(const uint32_t *a, unsigned a_words, const uint32_t *b,
+                                unsigned b_words);
 /* phas.i; limm o0 to o<words - 1> with a block of words words (a full or a
  * short block); the state emit */
 unsigned sgx544_ta_state_task(const uint32_t *block, unsigned words,
@@ -436,8 +452,8 @@ struct sgx544_ta_draw {
    unsigned vs_out;      /* its output dwords as sets, 0 for the colour form */
    uint32_t use_state;   /* sgx544_ta_state_task()'s code */
    uint32_t pds_state, pds_vertex; /* where its PDS programs go */
-   /* its state block's words: SGX544_TA_BLOCK_WORDS, or the short block
-    * (SGX544_TA_SHORT_BLOCK_WORDS) of a draw whose other state is the last
+   /* its state block's words: SGX544_TA_BLOCK_WORDS or more (sgx544_ta_block_isp), or the
+    * short block (SGX544_TA_SHORT_BLOCK_WORDS) of a draw whose other state is the last
     * draw's */
    unsigned block_words;
 

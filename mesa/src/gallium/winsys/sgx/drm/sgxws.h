@@ -877,6 +877,9 @@ sgxws_seq_after(uint32_t a, uint32_t b)
 }
 /* objects recorded in the frame being recorded */
 unsigned sgxws_frame_objects(const struct sgxws_ctx *c);
+/* whether a colour or depth clear now ends the render and starts another, which keeps neither
+ * depth nor stencil: on the SGX544, a clear after draws whose order matters (false elsewhere) */
+bool sgxws_clear_ends_render(const struct sgxws_ctx *c);
 /* the winsys's counters; reset: start them again */
 void sgxws_get_stats(struct sgxws_ctx *c, struct sgxws_stats *s, bool reset);
 /* SGX_DEBUG=hosttime: ns more in phase p (nothing when off); whether it is on */

@@ -167,7 +167,9 @@ static const uint8_t s2_colour_byte[4] = {2, 1, 0, 3};
  * epilogue's sop2 combines pa0 with o0 into o0. A constant factor or a
  * mixed subtract/reverse-subtract equation is built with sopwm products
  * into r0 and r1, then combined by a final sop2; the blend colour is
- * loaded into r2 as an immediate.
+ * loaded into r2 as an immediate. A colour mask keeping some channels
+ * (sgx2_blend keep, blending or not) takes the product form too, the
+ * products' kept bytes rewritten from the tile by masked sopwms.
  */
 enum s2_blend_reg {
    S2_BLEND_COLOUR_PA = 0,
@@ -208,8 +210,10 @@ enum s2_sop_op {
    S2_SOP_OP_MIN = 2,
    S2_SOP_OP_MAX = 3,
 };
-/* sopwm's byte write mask: all four bytes, or the alpha byte alone */
+/* sopwm's byte write mask: all four bytes, the colour's three, or the alpha byte alone (bit n
+ * is byte n of the packed BGRA8 colour, as SGX2_BLEND_KEEP_*_FLAG) */
 enum s2_sopwm_wmask {
+   S2_SOPWM_WMASK_RGB = 7,
    S2_SOPWM_WMASK_ALPHA = 8,
    S2_SOPWM_WMASK_ALL = 15,
 };
@@ -9936,7 +9940,8 @@ s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
    bool rgb_sub = b.rgb_func == SGX2_BLEND_FUNC_SUBTRACT;
    bool alpha_sub = b.alpha_func == SGX2_BLEND_FUNC_SUBTRACT;
    bool swap = rgb_rev || alpha_rev;
-   bool single = !constant && !((rgb_rev && alpha_sub) || (alpha_rev && rgb_sub));
+   /* a colour mask merges the tile into the products (below), so it takes the product form */
+   bool single = !b.keep && !constant && !((rgb_rev && alpha_sub) || (alpha_rev && rgb_sub));
    uint8_t c1 = 0, c2 = 0, a1 = 0, a2 = 0;
    bool c1i = false, c2i = false, a1i = false, a2i = false;
 
@@ -10028,6 +10033,23 @@ s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
       .file = SGX2_ISA_FILE_R,
       .num = pswap ? S2_BLEND_SRC_PRODUCT_REG : S2_BLEND_DST_PRODUCT_REG,
    };
+
+   /* A colour mask: in the bytes it keeps, the sop2's first operand is the tile and its second
+    * nothing (an add or subtract leaves the tile), or the tile too (a min or max does). A sopwm
+    * of (tile * one) + (tile * zero) is the tile, of zero and zero nothing. */
+   if (b.keep) {
+      bool rgb_minmax = cop == S2_SOP_OP_MIN || cop == S2_SOP_OP_MAX;
+      bool alpha_minmax = aop == S2_SOP_OP_MIN || aop == S2_SOP_OP_MAX;
+      uint8_t tile_too = (rgb_minmax ? b.keep & S2_SOPWM_WMASK_RGB : 0) |
+                         (alpha_minmax ? b.keep & S2_SOPWM_WMASK_ALPHA : 0);
+      uint8_t nothing = b.keep & ~tile_too;
+
+      s2_blend_sopwm(code, s1.num, tile, tile, true, S2_SOPWM_ZERO, true, b.keep);
+      if (tile_too)
+         s2_blend_sopwm(code, s2.num, tile, tile, true, S2_SOPWM_ZERO, true, tile_too);
+      if (nothing)
+         s2_blend_sopwm(code, s2.num, tile, tile, true, S2_SOPWM_ZERO, false, nothing);
+   }
 
    s2_blend_sop2(code, s1, s2, S2_SOP2_C_ZERO, true, S2_SOP2_C_ZERO, true,
                  S2_SOP2_A_ZERO, true, S2_SOP2_A_ZERO, true, cop, aop);

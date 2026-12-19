@@ -26,7 +26,9 @@
  * targets, fragment programs of more than four varying sets, and anything
  * but triangle lists are not drawn; face culling is not applied (both faces
  * are drawn). Depth is tested within the render only: the tile's depth starts
- * at the frame's depth clear (else 1.0) and is never stored or loaded. A
+ * at the frame's depth clear (else 1.0) and is never stored or loaded. The
+ * stencil too: a stencil clear is a draw (sgx544_clear_stencil), and a render
+ * that does not clear it starts from a stencil no probe has read. A
  * vertex program maps its position to window pixels itself
  * (sgx_compile_options viewport): the TA takes it so.
  */
@@ -102,7 +104,7 @@ sgx544_debug_pctl_clear(void)
 /* Code made per frame contents (the clear's colour, the target, a state
  * block): kept by its key, the oldest freed when the cache is full. */
 #define CODE_CACHE        32u
-#define CODE_KEY_WORDS    SGX544_TA_BLOCK_WORDS
+#define CODE_KEY_WORDS    SGX544_TA_BLOCK_WORDS_MAX
 /* the load's pixel task, by the render's size: a key of its own length (the clear's is 1
  * word, the end-of-tile task's 4) */
 #define CODE_KEY_LOAD       0x10adu
@@ -118,6 +120,8 @@ sgx544_debug_pctl_clear(void)
 #define SGX544_REGION_KEEP_ENV "SGX_REGION_KEEP"
 /* SGX544_DRAW_ISPA=<hex>: a debug override of every draw's ISP A word */
 #define SGX544_DRAW_ISPA_ENV "SGX544_DRAW_ISPA"
+/* SGX544_DRAW_ISPB=<hex>: a debug override of every draw's ISP B word */
+#define SGX544_DRAW_ISPB_ENV "SGX544_DRAW_ISPB"
 /* SGX544_PE_FORM=<0-3>: the render's pixel-event program form (SGX544_PE_FORM_VAL_*: 0 the
  * transfer's, 3 the stock render's; by default SGX544_PE_FORM_VAL_RENDER) */
 #define SGX544_PE_FORM_ENV   "SGX544_PE_FORM"
@@ -178,7 +182,7 @@ struct s544_draw {
    unsigned n_idx;
    /* the draw's TA state: the ISP A word (its depth test), the cull, the
     * viewport group */
-   uint32_t ispa;
+   struct sgx544_isp isp;
    unsigned cull; /* SGX544_TA_BLOCK_MTE_CULL_VAL_* */
    float viewport[SGX544_TA_BLOCK_VIEWPORT_WORDS];
    /* SGX_DEBUG=fprint: the draw's job hash, logged when the frame is built */
@@ -237,10 +241,14 @@ struct sgxws_544 {
    struct s544_fixed_pds fixed;
    /* the last draw's state block (its first draw sends the whole block), and
     * its pixel programs */
-   uint32_t last_block[SGX544_TA_BLOCK_WORDS];
+   uint32_t last_block[SGX544_TA_BLOCK_WORDS_MAX];
+   unsigned last_block_words;
    struct s544_last_pds last_pri, last_sec;
    /* a draw of the frame tests or writes depth, which a split doesn't keep */
    bool depth_used;
+   /* a draw of the frame writes colour or tests or writes depth: a clear after it starts a
+    * render (the frame's other draws, stencil-only ones, may go after the background) */
+   bool draws_ordered;
    /* the code heaps the frame's DOUTU words name */
    struct sgx544_code_heap code, vcode;
    /* the pixels the frame's draws reach (their clips), or every pixel (drawn_all: a draw with
@@ -360,9 +368,16 @@ sgxws_544_begin(struct sgxws_ctx *c)
    s->n_draws = 0;
    s->fixed_placed = false;
    s->depth_used = false;
+   s->draws_ordered = false;
    s->last_pri.n = s->last_sec.n = 0;
    s->drawn = (struct sgxws_rect){0, 0, 0, 0};
    s->drawn_all = false;
+}
+
+bool
+sgxws_544_clear_ends_render(const struct sgxws_ctx *c)
+{
+   return c->s544 && c->s544->n_draws && c->s544->draws_ordered;
 }
 
 int
@@ -371,8 +386,9 @@ sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask, bool write_d
 {
    struct sgxws_544 *s = c->s544;
 
-   /* the clear is the frame's background: after draws, it starts a frame */
-   if (s->n_draws) {
+   /* the clear is the frame's background: after draws, it starts a frame (but after draws
+    * that only test and write stencil, as a stencil clear's, which no background changes) */
+   if (s->n_draws && s->draws_ordered) {
       struct sgxws_rt *rt = c->rt;
       struct sgxws_target t = c->target;
       int e;
@@ -730,7 +746,14 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
    h = sgx_fprint_u32(h, r->n_sets);
    for (unsigned k = 0; k < r->n_sets; k++)
       h = sgx_fprint_u32(h, r->set_comps[k]);
-   h = sgx_fprint_u32(h, r->ispa);
+   h = sgx_fprint_u32(h, r->isp.ispa);
+   h = sgx_fprint_u32(h, r->isp.ispb);
+   h = sgx_fprint_u32(h, r->isp.stencil);
+   h = sgx_fprint_u32(h, r->isp.two_sided);
+   for (unsigned f = 0; f < 2; f++) {
+      h = sgx_fprint_u32(h, r->isp.ispc[f]);
+      h = sgx_fprint_u32(h, r->isp.ref[f]);
+   }
    h = sgx_fprint_u32(h, r->cull);
    for (unsigned k = 0; k < SGX544_TA_BLOCK_VIEWPORT_WORDS; k++)
       h = sgx_fprint_f32(h, r->viewport[k]);
@@ -945,7 +968,7 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
    pds[SGX544_OBJ_PRIMARY_WORD] =
       n_samples ? sgx544_pds_sized_word(0, pri_data_words) : sgx544_pds_primary_word(0);
    sgx544_ta_block(pds, r->viewport, r->cull, block);
-   block[SGX544_TA_BLOCK_ISPA_WORD] = r->ispa;
+   block[SGX544_TA_BLOCK_ISPA_WORD] = r->isp.ispa;
    if (n_iters || n_samples) {
       uint32_t tsp = 0;
 
@@ -956,8 +979,11 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
          tsp = 0;
       block[SGX544_TA_BLOCK_TSP_WORD] = tsp;
    }
-   h = sgx_fprint_words(h, block, SGX544_TA_BLOCK_WORDS);
-   unsigned n_task = sgx544_ta_state_task(block, SGX544_TA_BLOCK_WORDS, task);
+   uint32_t isp_block[SGX544_TA_BLOCK_WORDS_MAX];
+   unsigned block_words = sgx544_ta_block_isp(block, &r->isp, isp_block);
+
+   h = sgx_fprint_words(h, isp_block, block_words);
+   unsigned n_task = sgx544_ta_state_task(isp_block, block_words, task);
 
    h = sgx_fprint_words(h, task, n_task);
 
@@ -982,7 +1008,7 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
    /* the VDM entries the TA walks (index and PDS addresses zeroed) */
    {
       unsigned dwords = SGX544_PDS_ROW_WORDS * SGX544_TA_DOUTU_PDS_DATA_ROWS;
-      unsigned size = DIV_ROUND_UP(SGX544_TA_BLOCK_WORDS, SGX544_VDM_STATE_SIZE_UNIT_DWORDS);
+      unsigned size = DIV_ROUND_UP(block_words, SGX544_VDM_STATE_SIZE_UNIT_DWORDS);
       unsigned in = r->attrs * S544_ATTR_DWORDS +
                     (r->vs_temps + SGX544_DOUTU_TEMPS_PER_UNIT - 1) /
                        SGX544_DOUTU_TEMPS_PER_UNIT * SGX544_DOUTU_TEMPS_PER_UNIT;
@@ -1393,7 +1419,7 @@ s544_place_draw(struct sgxws_ctx *c, struct s544_draw *r, const struct s544_draw
    pds[SGX544_OBJ_PRIMARY_WORD] = r->n_samples ? sgx544_pds_sized_word(pri_va, b->pri_data)
                                                : sgx544_pds_primary_word(pri_va);
    sgx544_ta_block(pds, r->viewport, r->cull, block);
-   block[SGX544_TA_BLOCK_ISPA_WORD] = r->ispa;
+   block[SGX544_TA_BLOCK_ISPA_WORD] = r->isp.ispa;
    if (r->n_iters || r->n_samples) {
       /* the vertex program's sets go through as they are, sized by the set sizes word */
       block[SGX544_TA_BLOCK_OUTSEL_WORD] =
@@ -1411,19 +1437,24 @@ s544_place_draw(struct sgxws_ctx *c, struct s544_draw *r, const struct s544_draw
          fprintf(stderr, "\n");
       }
    }
+   /* the block as the TA takes it: the stencil groups in (sgx544_ta_block_isp) */
+   uint32_t isp_block[SGX544_TA_BLOCK_WORDS_MAX];
+   unsigned isp_words = sgx544_ta_block_isp(block, &r->isp, isp_block);
+
    /* a draw whose state but its programs is the last draw's sends the PDS group alone
     * (round 34); the frame's first draw the whole block */
-   if (i && sgx544_ta_block_same_state(block, s->last_block)) {
+   if (i && sgx544_ta_block_same_state(isp_block, isp_words, s->last_block,
+                                       s->last_block_words)) {
       uint32_t short_block[SGX544_TA_SHORT_BLOCK_WORDS];
 
-      sgx544_ta_short_block(block, short_block);
+      sgx544_ta_short_block(isp_block, short_block);
       r->block_words = SGX544_TA_SHORT_BLOCK_WORDS;
       n = sgx544_ta_state_task(short_block, r->block_words, task);
       r->use_state = cached_code(c, true, short_block, r->block_words, task, n);
    } else {
-      r->block_words = SGX544_TA_BLOCK_WORDS;
-      n = sgx544_ta_state_task(block, r->block_words, task);
-      r->use_state = cached_code(c, true, block, r->block_words, task, n);
+      r->block_words = isp_words;
+      n = sgx544_ta_state_task(isp_block, r->block_words, task);
+      r->use_state = cached_code(c, true, isp_block, r->block_words, task, n);
    }
    if (!r->use_state) {
       mesa_loge("sgx: SGX544: a draw's state task didn't assemble or load: NOT DRAWN");
@@ -1436,7 +1467,8 @@ s544_place_draw(struct sgxws_ctx *c, struct s544_draw *r, const struct s544_draw
    if (!r->pds_state || !r->pds_vertex)
       return s544_not_drawn(c, "its vertex programs");
    r->n_vertex_pds = b->n_vertex_pds;
-   memcpy(s->last_block, block, sizeof(block));
+   memcpy(s->last_block, isp_block, isp_words * sizeof(*isp_block));
+   s->last_block_words = isp_words;
    return 0;
 }
 
@@ -1600,15 +1632,31 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
    }
    /* the depth test, the cull and the viewport; a draw with no state has
     * none and the target's whole viewport */
-   r->ispa = sgx544_ispa(SGX544_ISPA_DCMP_VAL_ALWAYS, false);
+   r->isp = (struct sgx544_isp){
+      .ispa = sgx544_ispa(SGX544_ISPA_DCMP_VAL_ALWAYS, false),
+      .ispb = SGX544_OBJ_ISP_RAW_B_CLEAR,
+   };
    if (d->state) {
       const struct sgxws_state *st = d->state;
 
       if (st->depth_func)
-         r->ispa = sgx544_ispa(st->depth_func - SGXWS_NEVER, st->depth_write);
+         r->isp.ispa = sgx544_ispa(st->depth_func - SGXWS_NEVER, st->depth_write);
       if (st->pass_type)
-         r->ispa = (r->ispa & ~SGX544_ISPA_PASS_TYPE_MASK) |
+         r->isp.ispa = (r->isp.ispa & ~SGX544_ISPA_PASS_TYPE_MASK) |
                    FIELD_PREP(SGX544_ISPA_PASS_TYPE_MASK, st->pass_type);
+      /* a colour mask of 0 (a stencil or depth only pass): no colour write. A partial mask
+       * is not applied yet. */
+      if (!st->color_mask)
+         r->isp.ispa |= SGX544_ISPA_NO_COLOUR_FLAG;
+      /* the stencil test (sgx_draw.c build_stencil: the words, the faces' order) */
+      if (st->stencil) {
+         r->isp.stencil = true;
+         r->isp.two_sided = st->two_sided;
+         for (unsigned f = 0; f < (st->two_sided ? 2u : 1u); f++) {
+            r->isp.ispc[f] = st->ispc[f];
+            r->isp.ref[f] = st->stencil_ref[f];
+         }
+      }
       r->cull = mte_cull(st);
       sgx544_ta_viewport(st->vp_scale, st->vp_translate, r->viewport);
    } else {
@@ -1623,7 +1671,12 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
       const char *ispa_env = getenv(SGX544_DRAW_ISPA_ENV);
 
       if (ispa_env)
-         r->ispa = (uint32_t)strtoul(ispa_env, NULL, 16);
+         r->isp.ispa = (uint32_t)strtoul(ispa_env, NULL, 16);
+      /* SGX544_DRAW_ISPB=<hex>: the same for its ISP B word (a probe tool) */
+      const char *ispb_env = getenv(SGX544_DRAW_ISPB_ENV);
+
+      if (ispb_env)
+         r->isp.ispb = (uint32_t)strtoul(ispb_env, NULL, 16);
    }
    if (fs->n_iter544 > SGXWS_544_ITERS_MAX) {
       mesa_loge("sgx: SGX544: a fragment program of %u iterations: not drawn", fs->n_iter544);
@@ -1780,6 +1833,11 @@ sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d)
    if (d->state && d->state->depth_func &&
        (d->state->depth_func != SGXWS_ALWAYS || d->state->depth_write))
       s->depth_used = true;
+   /* a draw that writes colour or tests or writes depth keeps its place before a later clear */
+   if (!(r->isp.ispa & SGX544_ISPA_NO_COLOUR_FLAG) ||
+       FIELD_GET(SGX544_ISPA_DCMP_MASK, r->isp.ispa) != SGX544_ISPA_DCMP_VAL_ALWAYS ||
+       !(r->isp.ispa & SGX544_ISPA_DWRITE_OFF_FLAG))
+      s->draws_ordered = true;
    s->draws[s->n_draws++] = *r;
    s544_add_drawn(s, d->state);
    c->draws++;

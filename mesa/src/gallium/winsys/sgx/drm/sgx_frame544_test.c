@@ -1123,11 +1123,54 @@ test_ta(void)
       sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0x21, 0x1001e000, 0x23}, t_viewport, 0, b);
       sgx544_ta_short_block(a, s);
       compare("short block", s, SGX544_TA_SHORT_BLOCK_WORDS, want, ARRAY_LEN(want), NULL);
-      check("same state, other programs", sgx544_ta_block_same_state(a, b), 1);
+      check("same state, other programs",
+            sgx544_ta_block_same_state(a, SGX544_TA_BLOCK_WORDS, b, SGX544_TA_BLOCK_WORDS), 1);
       b[SGX544_TA_BLOCK_ISPA_WORD] ^= 1;
-      check("other ISP state", sgx544_ta_block_same_state(a, b), 0);
+      check("other ISP state",
+            sgx544_ta_block_same_state(a, SGX544_TA_BLOCK_WORDS, b, SGX544_TA_BLOCK_WORDS), 0);
       n = sgx544_ta_state_task(s, SGX544_TA_SHORT_BLOCK_WORDS, w);
       check("short block's state task: words", n, 2 * (1 + SGX544_TA_SHORT_BLOCK_WORDS + 1));
+   }
+   /* the stencil groups (STATE.md section 3): one-sided, header 0xdf47 and the C word after
+    * B; two-sided, 0xdf7f and the second face's A, B, C after it; the PDS group moved down */
+   {
+      uint32_t a[SGX544_TA_BLOCK_WORDS], o[SGX544_TA_BLOCK_WORDS_MAX], o2[SGX544_TA_BLOCK_WORDS_MAX];
+      uint32_t s[SGX544_TA_SHORT_BLOCK_WORDS];
+      const uint32_t want_s[SGX544_TA_SHORT_BLOCK_WORDS] = {0x40, 0x11, 0x0801e000, 0x13};
+      struct sgx544_isp isp = {
+         .ispa = 0x01d00200, .ispb = 0xf000, .stencil = true,
+         .ispc = {0x0453f0ff, 0x0e0200ff}, .ref = {0x55, 0x5a},
+      };
+      unsigned k;
+
+      sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0x11, 0x0801e000, 0x13}, t_viewport, 0, a);
+      k = sgx544_ta_block_isp(a, &isp, o);
+      check("one-sided block: words", k, SGX544_TA_BLOCK_WORDS + 1);
+      check("one-sided block: header", o[0], 0xdf47);
+      check("one-sided block: ISP A", o[1], 0x01d00355);
+      check("one-sided block: ISP C", o[3], 0x0453f0ff);
+      check("one-sided block: PDS word", o[4], 0x11);
+      check("one-sided block: TSP word", o[k - 2], a[SGX544_TA_BLOCK_TSP_WORD]);
+      sgx544_ta_short_block(o, s);
+      compare("one-sided short block", s, SGX544_TA_SHORT_BLOCK_WORDS, want_s, ARRAY_LEN(want_s),
+              NULL);
+      isp.two_sided = true;
+      k = sgx544_ta_block_isp(a, &isp, o2);
+      check("two-sided block: words", k, SGX544_TA_BLOCK_WORDS_MAX);
+      check("two-sided block: header", o2[0], 0xdf7f);
+      check("two-sided block: face 0 A", o2[1], 0x01d00b55);
+      check("two-sided block: face 1 A", o2[4], 0x01d00b5a);
+      check("two-sided block: face 1 B", o2[5], 0xf000);
+      check("two-sided block: face 1 C", o2[6], 0x0e0200ff);
+      check("two-sided block: PDS word", o2[7], 0x11);
+      check("one- and two-sided differ",
+            sgx544_ta_block_same_state(o, SGX544_TA_BLOCK_WORDS + 1, o2, k), 0);
+      n = sgx544_ta_state_task(o2, k, w);
+      check("two-sided block's state task: words", n, 2 * (1 + SGX544_TA_BLOCK_WORDS_MAX + 1));
+      isp.stencil = false;
+      k = sgx544_ta_block_isp(a, &isp, o);
+      check("no stencil: the block as built", k, SGX544_TA_BLOCK_WORDS);
+      check("no stencil: header", o[0], SGX544_TA_BLOCK_RAW_HDR);
    }
 
    /* no draw, the TA pass kept: the terminate frame alone, both kicks at it */

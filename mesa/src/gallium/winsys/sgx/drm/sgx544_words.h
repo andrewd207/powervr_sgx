@@ -256,6 +256,40 @@
 #define SGX544_ISPA_DCMP_VAL_ALWAYS        7u
 #define SGX544_ISPA_DWRITE_OFF_SHIFT       20
 #define SGX544_ISPA_DWRITE_OFF_FLAG        BIT(SGX544_ISPA_DWRITE_OFF_SHIFT)
+/*
+ * The stencil fields, the SGX545's and the SGX530's layout (STATE.md "ISPA" and "ISPC"):
+ * b0-7 the stencil reference, b8 an ISP C word follows the B word (stencil on), b11
+ * two-sided (both faces' groups follow; set in both faces' A words). b21 no colour write
+ * (a colour mask of 0).
+ */
+#define SGX544_ISPA_SREF_MASK              GENMASK(7, 0)
+#define SGX544_ISPA_ISPC_SHIFT             8
+#define SGX544_ISPA_ISPC_FLAG              BIT(SGX544_ISPA_ISPC_SHIFT)
+#define SGX544_ISPA_TWO_SIDED_SHIFT        11
+#define SGX544_ISPA_TWO_SIDED_FLAG         BIT(SGX544_ISPA_TWO_SIDED_SHIFT)
+#define SGX544_ISPA_NO_COLOUR_SHIFT        21
+#define SGX544_ISPA_NO_COLOUR_FLAG         BIT(SGX544_ISPA_NO_COLOUR_SHIFT)
+/*
+ * The ISP C word (stencil), the SGX545's layout (STATE.md "ISPC"): b0-7 the write mask,
+ * b8-15 the compare mask, b16-18 the zpass op, b19-21 the zfail op, b22-24 the sfail op,
+ * b25-27 the compare in GL's order (NEVER 0 to ALWAYS 7). The ops: 0 keep, 1 zero,
+ * 2 replace, 3 incr, 4 decr, 5 invert, 6 incr_wrap, 7 decr_wrap.
+ */
+#define SGX544_ISPC_WMASK_MASK             GENMASK(7, 0)
+#define SGX544_ISPC_CMASK_MASK             GENMASK(15, 8)
+#define SGX544_ISPC_ZPASS_MASK             GENMASK(18, 16)
+#define SGX544_ISPC_ZFAIL_MASK             GENMASK(21, 19)
+#define SGX544_ISPC_SFAIL_MASK             GENMASK(24, 22)
+#define SGX544_ISPC_FUNC_MASK              GENMASK(27, 25)
+#define SGX544_ISPC_OP_VAL_KEEP            0u
+#define SGX544_ISPC_OP_VAL_ZERO            1u
+#define SGX544_ISPC_OP_VAL_REPLACE         2u
+#define SGX544_ISPC_OP_VAL_INCR            3u
+#define SGX544_ISPC_OP_VAL_DECR            4u
+#define SGX544_ISPC_OP_VAL_INVERT          5u
+#define SGX544_ISPC_OP_VAL_INCR_WRAP       6u
+#define SGX544_ISPC_OP_VAL_DECR_WRAP       7u
+#define SGX544_ISPC_FUNC_VAL_ALWAYS        7u
 /* The vertex format: b6 a 1/w first, the TSP word count below. */
 #define SGX544_OBJ_FMT_RHW_SHIFT           6
 #define SGX544_OBJ_FMT_RHW_FLAG            BIT(SGX544_OBJ_FMT_RHW_SHIFT)
@@ -719,6 +753,26 @@
  */
 #define SGX544_TA_BLOCK_HDR_PDS_SHIFT      6
 #define SGX544_TA_BLOCK_HDR_PDS_FLAG       BIT(SGX544_TA_BLOCK_HDR_PDS_SHIFT)
+/*
+ * The stencil groups (STATE.md section 3, the SGX545's order): b2 the ISP C word after A and
+ * B; b3-5 the second face's A, B and C words after it (two-sided stencil). With them the
+ * block grows by one word or four, and every later group moves down: the block as built
+ * (SGX544_TA_BLOCK_WORDS, the word numbers below) goes out through sgx544_ta_block_isp.
+ */
+#define SGX544_TA_BLOCK_HDR_ISPC_SHIFT     2
+#define SGX544_TA_BLOCK_HDR_ISPC_FLAG      BIT(SGX544_TA_BLOCK_HDR_ISPC_SHIFT)
+#define SGX544_TA_BLOCK_HDR_ISPA2_SHIFT    3
+#define SGX544_TA_BLOCK_HDR_ISPA2_FLAG     BIT(SGX544_TA_BLOCK_HDR_ISPA2_SHIFT)
+#define SGX544_TA_BLOCK_HDR_ISPB2_SHIFT    4
+#define SGX544_TA_BLOCK_HDR_ISPB2_FLAG     BIT(SGX544_TA_BLOCK_HDR_ISPB2_SHIFT)
+#define SGX544_TA_BLOCK_HDR_ISPC2_SHIFT    5
+#define SGX544_TA_BLOCK_HDR_ISPC2_FLAG     BIT(SGX544_TA_BLOCK_HDR_ISPC2_SHIFT)
+/* the groups before the PDS group: header b0-5 */
+#define SGX544_TA_BLOCK_HDR_ISP_MASK       GENMASK(5, 0)
+#define SGX544_TA_BLOCK_STENCIL_WORDS      1u  /* the ISP C word */
+#define SGX544_TA_BLOCK_FACE2_WORDS        3u  /* the second face's A, B and C */
+#define SGX544_TA_BLOCK_WORDS_MAX          (SGX544_TA_BLOCK_WORDS + SGX544_TA_BLOCK_STENCIL_WORDS + \
+                                            SGX544_TA_BLOCK_FACE2_WORDS)
 #define SGX544_TA_SHORT_BLOCK_WORDS        4u  /* the header, the 3 PDS words */
 #define SGX544_TA_BLOCK_ISPA_WORD          1u
 #define SGX544_TA_BLOCK_ISPB_WORD          2u

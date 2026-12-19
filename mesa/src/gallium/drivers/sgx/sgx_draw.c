@@ -560,6 +560,29 @@ clear_one(struct pipe_context *pctx, unsigned buffers,
           util_format_description(ctx->framebuffer.zsbuf.format)) ||
        (clear_stencil && stencil_clear_mask == 0xff));
 
+   /* The SGX544: a colour or depth clear after draws whose order matters ends the render, and
+    * the next keeps no stencil. With a stencil buffer the clear is a quad in the render instead
+    * (sgx544_clear_quad): a colour of a plain 8-bit target with alpha, all of it, or none. */
+   enum pipe_format cf = sgx_cbuf(ctx)->texture ? sgx_cbuf(ctx)->format : PIPE_FORMAT_NONE;
+   bool plain_colour = !wmask ||
+                       (wmask == SGX544_CLEAR_WMASK_ALL && tm == PIPE_MASK_RGBA &&
+                        cf != PIPE_FORMAT_NONE && util_format_has_alpha(cf) &&
+                        !util_format_is_srgb(cf) && !util_format_is_pure_integer(cf) &&
+                        !sgx_tex_raw32(cf));
+
+   if (screen->core->usse == SGX_USSE2 && have_depth && !scissor_state && plain_colour &&
+       util_format_has_stencil(util_format_description(ctx->framebuffer.zsbuf.format))) {
+      simple_mtx_lock(&screen->lock);
+      bool ends = ctx->hw && sgxws_clear_ends_render(ctx->hw);
+      simple_mtx_unlock(&screen->lock);
+      if (ends) {
+         sgx544_clear_quad(ctx, (wmask ? PIPE_CLEAR_COLOR0 : 0) | (buffers & PIPE_CLEAR_DEPTH) |
+                                   (clear_stencil ? PIPE_CLEAR_STENCIL : 0),
+                           color, depth, stencil);
+         return;
+      }
+   }
+
    simple_mtx_lock(&screen->lock);
    if (begin_frame(ctx, zs_cleared)) {
       static const float black[4];
@@ -625,6 +648,9 @@ clear_one(struct pipe_context *pctx, unsigned buffers,
       ctx->frame_clears += sgxws_frame_objects(ctx->hw) - n0;
    }
    simple_mtx_unlock(&screen->lock);
+   /* the SGX544's stencil clear: a quad (sgx544_clear_quad), after the background */
+   if (clear_stencil && screen->core->usse == SGX_USSE2)
+      sgx544_clear_quad(ctx, PIPE_CLEAR_STENCIL, color, 0.0, stencil);
 }
 
 /* The channels a target takes: R8 and RG8 are stored as RGBA8 with B = 0
@@ -852,6 +878,15 @@ sgx_draw_colour_epilogue(const struct sgx_context *ctx, struct sgxws_blend *epi)
    epi->wmask = (mask & PIPE_MASK_B ? 1 : 0) | (mask & PIPE_MASK_G ? 2 : 0) |
                (mask & PIPE_MASK_R ? 4 : 0) | (mask & PIPE_MASK_A ? 8 : 0);
    return epi->blend || epi->wmask != 0xf;
+}
+
+unsigned
+sgx_draw_kept_channels(const struct sgx_context *ctx)
+{
+   unsigned target = word_mask(ctx, target_mask(ctx));
+   unsigned written = word_mask(ctx, colour_mask(ctx) & target_mask(ctx));
+
+   return written ? target & ~written : 0;
 }
 
 void

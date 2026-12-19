@@ -112,6 +112,12 @@ enum sgx2_blend_func {
    SGX2_BLEND_FUNC_COUNT,
 };
 
+/* the bytes of the packed colour (BGRA8, as sgx2_blend colour) a colour mask keeps */
+#define SGX2_BLEND_KEEP_B_FLAG (1u << 0)
+#define SGX2_BLEND_KEEP_G_FLAG (1u << 1)
+#define SGX2_BLEND_KEEP_R_FLAG (1u << 2)
+#define SGX2_BLEND_KEEP_A_FLAG (1u << 3)
+
 /* The SGX544 pixel program's blend epilogue: an sop2 combining the
  * program's colour with the tile's (o0), or sopwm products followed by an
  * sop2 when a factor reads the blend colour or an equation needs them.
@@ -122,6 +128,9 @@ struct sgx2_blend {
    uint8_t rgb_src, rgb_dst;     /* enum sgx2_blend_factor */
    uint8_t alpha_src, alpha_dst; /* enum sgx2_blend_factor */
    uint32_t colour;
+   /* the bytes of the packed colour the draw leaves as the tile has them (its colour mask):
+    * SGX2_BLEND_KEEP_*_FLAG, 0 for none. With no blending the factors are ONE and ZERO. */
+   uint8_t keep;
 };
 
 struct sgx_compile_options {

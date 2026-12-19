@@ -3583,6 +3583,12 @@ sgxws_next_seq(const struct sgxws_ctx *c)
    return c->kicks + 1;
 }
 
+bool
+sgxws_clear_ends_render(const struct sgxws_ctx *c)
+{
+   return c->dev->core->usse == SGX_USSE2 && sgxws_544_clear_ends_render(c);
+}
+
 unsigned
 sgxws_frame_objects(const struct sgxws_ctx *c)
 {

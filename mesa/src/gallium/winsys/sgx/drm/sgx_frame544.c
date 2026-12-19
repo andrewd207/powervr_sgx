@@ -19,6 +19,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "util/bitscan.h"
 #include "util/log.h"
 #include "util/simple_mtx.h"
 
@@ -880,21 +881,65 @@ sgx544_ta_sets(const uint8_t *comps, unsigned n, uint32_t *tsp)
 #define USSE2_STATE_EMIT  "emit.t1 o0, #0, #0 [end f3_20]"
 #define USSE2_VERTEX_EMIT "emit.t1 r0, #0, #0 [end f12 f3_20]"
 
+unsigned
+sgx544_ta_block_pds_word(uint32_t hdr)
+{
+   /* the header word, then a word for each ISP group named */
+   return 1u + util_bitcount(hdr & SGX544_TA_BLOCK_HDR_ISP_MASK);
+}
+
+unsigned
+sgx544_ta_block_isp(const uint32_t block[SGX544_TA_BLOCK_WORDS], const struct sgx544_isp *isp,
+                    uint32_t out[SGX544_TA_BLOCK_WORDS_MAX])
+{
+   uint32_t hdr = block[SGX544_TA_BLOCK_HDR_WORD];
+   uint32_t ispa = isp->ispa & ~(SGX544_ISPA_SREF_MASK | SGX544_ISPA_ISPC_FLAG |
+                                 SGX544_ISPA_TWO_SIDED_FLAG);
+   unsigned n = 0;
+
+   if (!isp->stencil) {
+      memcpy(out, block, SGX544_TA_BLOCK_WORDS * sizeof(*out));
+      out[SGX544_TA_BLOCK_ISPA_WORD] = ispa;
+      out[SGX544_TA_BLOCK_ISPB_WORD] = isp->ispb;
+      return SGX544_TA_BLOCK_WORDS;
+   }
+   ispa |= SGX544_ISPA_ISPC_FLAG | (isp->two_sided ? SGX544_ISPA_TWO_SIDED_FLAG : 0);
+   hdr |= SGX544_TA_BLOCK_HDR_ISPC_FLAG;
+   if (isp->two_sided)
+      hdr |= SGX544_TA_BLOCK_HDR_ISPA2_FLAG | SGX544_TA_BLOCK_HDR_ISPB2_FLAG |
+             SGX544_TA_BLOCK_HDR_ISPC2_FLAG;
+   /* the groups in the header's bit order: A, B, C, then the second face's A, B, C */
+   out[n++] = hdr;
+   for (unsigned f = 0; f < (isp->two_sided ? 2u : 1u); f++) {
+      out[n++] = ispa | FIELD_PREP(SGX544_ISPA_SREF_MASK, isp->ref[f]);
+      out[n++] = isp->ispb;
+      out[n++] = isp->ispc[f];
+   }
+   assert(n == sgx544_ta_block_pds_word(hdr));
+   memcpy(out + n, block + SGX544_TA_BLOCK_PDS_WORD,
+          (SGX544_TA_BLOCK_WORDS - SGX544_TA_BLOCK_PDS_WORD) * sizeof(*out));
+   return n + SGX544_TA_BLOCK_WORDS - SGX544_TA_BLOCK_PDS_WORD;
+}
+
 void
-sgx544_ta_short_block(const uint32_t block[SGX544_TA_BLOCK_WORDS],
-                      uint32_t out[SGX544_TA_SHORT_BLOCK_WORDS])
+sgx544_ta_short_block(const uint32_t *block, uint32_t out[SGX544_TA_SHORT_BLOCK_WORDS])
 {
    out[SGX544_TA_BLOCK_HDR_WORD] = SGX544_TA_BLOCK_HDR_PDS_FLAG;
-   memcpy(out + 1, block + SGX544_TA_BLOCK_PDS_WORD, SGX544_OBJ_PDS_WORDS * sizeof(*out));
+   memcpy(out + 1, block + sgx544_ta_block_pds_word(block[SGX544_TA_BLOCK_HDR_WORD]),
+          SGX544_OBJ_PDS_WORDS * sizeof(*out));
 }
 
 bool
-sgx544_ta_block_same_state(const uint32_t a[SGX544_TA_BLOCK_WORDS],
-                           const uint32_t b[SGX544_TA_BLOCK_WORDS])
+sgx544_ta_block_same_state(const uint32_t *a, unsigned a_words, const uint32_t *b,
+                           unsigned b_words)
 {
-   for (unsigned i = 0; i < SGX544_TA_BLOCK_WORDS; i++)
-      if (a[i] != b[i] &&
-          (i < SGX544_TA_BLOCK_PDS_WORD || i >= SGX544_TA_BLOCK_PDS_WORD + SGX544_OBJ_PDS_WORDS))
+   unsigned pds;
+
+   if (a_words != b_words || a[SGX544_TA_BLOCK_HDR_WORD] != b[SGX544_TA_BLOCK_HDR_WORD])
+      return false;
+   pds = sgx544_ta_block_pds_word(a[SGX544_TA_BLOCK_HDR_WORD]);
+   for (unsigned i = 0; i < a_words; i++)
+      if (a[i] != b[i] && (i < pds || i >= pds + SGX544_OBJ_PDS_WORDS))
          return false;
    return true;
 }
@@ -905,7 +950,7 @@ sgx544_ta_state_task(const uint32_t *block, unsigned words,
 {
    unsigned n = 0;
 
-   if (words > SGX544_TA_BLOCK_WORDS || !usse2_const(out, USSE2_TASK_START))
+   if (words > SGX544_TA_BLOCK_WORDS_MAX || !usse2_const(out, USSE2_TASK_START))
       return 0;
    n += 2;
    for (unsigned i = 0; i < words; i++, n += 2)
@@ -1449,8 +1494,8 @@ sgx544_frame_ta(struct sgx544_frame *f)
       if (!d->n_idx || d->n_idx > SGX544_VDM_DRAW_W0_COUNT_MASK)
          return -EINVAL;
       /* the first draw sends the whole block */
-      if (!d->block_words || d->block_words > SGX544_TA_BLOCK_WORDS ||
-          (!i && d->block_words != SGX544_TA_BLOCK_WORDS))
+      if (!d->block_words || d->block_words > SGX544_TA_BLOCK_WORDS_MAX ||
+          (!i && d->block_words < SGX544_TA_BLOCK_WORDS))
          return -EINVAL;
       sgx544_ta_doutu_pds(sgx544_vtx_doutu_w0(&f->vcode, d->use_state, 0), d->state_pds);
       d->n_vertex_pds =

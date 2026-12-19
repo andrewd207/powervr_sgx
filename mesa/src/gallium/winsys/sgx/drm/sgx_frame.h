@@ -428,6 +428,8 @@ void sgxws_544_fini(struct sgxws_ctx *c);
 void sgxws_544_begin(struct sgxws_ctx *c);
 int sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask, bool write_depth,
                     float depth);
+/* whether a clear now ends the render and starts another (sgxws_544_clear) */
+bool sgxws_544_clear_ends_render(const struct sgxws_ctx *c);
 int sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d);
 /* the frame's last recorded draw's vertex DMAs (*n of them) and its indices (tests): false
  * with none */

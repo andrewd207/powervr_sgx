@@ -819,12 +819,23 @@ void sgx_draw_fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
  * draw's depth, stencil and mask state, as the other cores' draws take them */
 bool sgx_draw_colour_epilogue(const struct sgx_context *ctx, struct sgxws_blend *epi);
 void sgx_draw_build_state(struct sgx_context *ctx, struct sgxws_state *st);
+/* the channels of the bound colour buffer a draw's colour mask keeps as they are
+ * (PIPE_MASK_*), when it writes some of them: 0 when it writes all or none */
+unsigned sgx_draw_kept_channels(const struct sgx_context *ctx);
 /* a USSE2 core's draws (sgx_draw544.c) */
 void sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
                      unsigned drawid_offset,
                      const struct pipe_draw_indirect_info *indirect,
                      const struct pipe_draw_start_count_bias *draws,
                      unsigned num_draws);
+/* an 8-bit stencil buffer's largest value (2^8 - 1): a clear value is masked to it */
+#define SGX544_STENCIL_MAX 0xffu
+/* a clear's colour bytes, all four written (clear_one's wmask: B b0, G b1, R b2, A b3) */
+#define SGX544_CLEAR_WMASK_ALL 0xfu
+/* a USSE2 core's clear as a quad over the target (sgx_draw544.c): buffers (PIPE_CLEAR_*) of
+ * the colour buffer, depth and stencil, the stencil value masked to SGX544_STENCIL_MAX */
+void sgx544_clear_quad(struct sgx_context *ctx, unsigned buffers,
+                       const union pipe_color_union *color, double depth, unsigned stencil);
 /* a host-tiled core's draws (sgx_draw530.c) */
 void sgx_draw530_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
                      unsigned drawid_offset,

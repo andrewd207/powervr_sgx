@@ -251,6 +251,11 @@ enum s2_sopwm_wmask {
 #define S2_FORM_VEC_FLAG BIT(SGX2_ISA_LANE_XY)
 #define S2_FORM_X_FLAG BIT(SGX2_ISA_LANE_X)
 #define S2_FORM_Y_FLAG BIT(SGX2_ISA_LANE_Y)
+/* .vy for a word writing lane 0 alone: the vector form with the source's lane select set, so
+ * lane 0 reads the pair's second register (fma's sela l18 and selb l21, hardware: usse2-isa.md
+ * "fma on hardware" F24-F29; what lane 1 then reads differs by slot, so no word writing lane 1
+ * takes it) */
+#define S2_FORM_VY_LANE0_FLAG BIT(SGX2_ISA_LANE_VY)
 /* the slot reads bank 3 as sa too (the class 0x00 srcb and addend, the class 0x01 operands and the
  * class 0x03 A: usse2-isa.md "Banks for sa, constants and immediates", from the reference
  * compiler's words, not yet on hardware; SGX_COMPILER_DEBUG=pairsa) */
@@ -841,6 +846,10 @@ s2_pair_form(const struct s2_ref r[S2_LANES], unsigned need, unsigned forms,
       unsigned form = s2_pos(f) % S2_LANES ? SGX2_ISA_LANE_Y : SGX2_ISA_LANE_X;
       if (forms & BIT(form)) {
          *lane = form;
+         return true;
+      }
+      if (form == SGX2_ISA_LANE_Y && need == BIT(0) && (forms & S2_FORM_VY_LANE0_FLAG)) {
+         *lane = SGX2_ISA_LANE_VY;
          return true;
       }
    }
@@ -2217,8 +2226,11 @@ s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
 {
    /* srca has no bank 3 (one bank bit, h2): sa goes in srcb, the addend or class 0x03's A */
    const unsigned sa = s->pair_sa ? S2_FORM_SA_FLAG : 0;
-   const struct s2_slot slot_ab = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG, .abs = true};
-   const struct s2_slot slot_b = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa, .abs = true};
+   /* (a product operand's second register read by lane 0 through its select: no copy) */
+   const unsigned vy = sgx_debug2(s->c, SGX_DBG2_NO_FMA_VY) ? 0 : S2_FORM_VY_LANE0_FLAG;
+   const struct s2_slot slot_ab = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | vy, .abs = true};
+   const struct s2_slot slot_b = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa | vy,
+                                  .abs = true};
    const struct s2_slot slot_c = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa,
                                   .neg = true, .abs = true};
    if (s2_fmad4(s, d, alu, slot_b, slot_c))
@@ -8209,6 +8221,9 @@ s2_float_lane_reads(const struct s2_ins *i, unsigned k, unsigned l)
       return 0;
    case SGX2_ISA_LANE_Y:
       return 1;
+   case SGX2_ISA_LANE_VY:
+      /* (fma's sela and selb: lane 0 reads the second register; lane 1 not modelled here) */
+      return i->in.opc == SGX2_ISA_OPC_FMA && l == 0 ? 1 : S2_LANE_UNKNOWN;
    default:
       return S2_LANE_UNKNOWN;
    }
@@ -9559,11 +9574,15 @@ s2_coal_to_lane1(struct s2_ins *w)
    if (w->in.opc == SGX2_ISA_OPC_FMA) {
       for (unsigned k = 0; k < ARRAY_SIZE(w->src); k++)
          if (w->in.src[k].lane != SGX2_ISA_LANE_XY && w->in.src[k].lane != SGX2_ISA_LANE_X &&
-             w->in.src[k].lane != SGX2_ISA_LANE_Y)
+             w->in.src[k].lane != SGX2_ISA_LANE_Y && w->in.src[k].lane != SGX2_ISA_LANE_VY)
             return false;
-      for (unsigned k = 0; k < ARRAY_SIZE(w->src); k++)
+      for (unsigned k = 0; k < ARRAY_SIZE(w->src); k++) {
          if (w->in.src[k].lane == SGX2_ISA_LANE_XY)
             w->in.src[k].lane = SGX2_ISA_LANE_X;
+         /* (lane 0 read the pair's second register by its select: lane 1's own read) */
+         else if (w->in.src[k].lane == SGX2_ISA_LANE_VY)
+            w->in.src[k].lane = SGX2_ISA_LANE_XY;
+      }
       return true;
    }
    /* class 0x01: srcb a pair or a broadcast (not a run), the addend per lane or one register */

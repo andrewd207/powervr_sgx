@@ -775,9 +775,12 @@ TEST_F(sgx2_compile_test, swizzled_source_copy_is_reused)
    ));
 }
 
-/* a swizzled ffma of three lanes: the second pair's word writes its lane 0 alone (the mask) */
+/* a swizzled ffma of three lanes: the second pair's word writes its lane 0 alone (the mask).
+ * (fma's lane select makes the fma form as short, four words, and it is taken then: nofmavy keeps
+ * this form; swizzled_ffma_of_three_lanes_reads_through_the_select) */
 TEST_F(sgx2_compile_test, swizzled_ffma_of_three_lanes_masks_its_last_pair)
 {
+   extra_opts.debug2 = SGX_DBG2_NO_FMA_VY;
    nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
    nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
    nir_variable *z = varying("z", 4, VARYING_SLOT_VAR2);
@@ -798,6 +801,73 @@ TEST_F(sgx2_compile_test, swizzled_ffma_of_three_lanes_masks_its_last_pair)
       "limm r0, #4278190080 [skipinv]\n"
       "or o0, pa0, r0 [skipinv end_guess]\n"
    ));
+}
+
+static unsigned
+vy_count(const std::string &t, const char *what)
+{
+   unsigned n = 0;
+
+   for (size_t at = t.find(what); at != std::string::npos; at = t.find(what, at + 1))
+      n++;
+   return n;
+}
+
+/* the same by default: the second pair's lane 0 reads x.w (pa3, the pair's second register)
+ * through fma's lane select (.vy), with no copy; four words, as the staged form, and no internal
+ * register */
+TEST_F(sgx2_compile_test, swizzled_ffma_of_three_lanes_reads_through_the_select)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   nir_variable *z = varying("z", 4, VARYING_SLOT_VAR2);
+   nir_def *s = nir_swizzle(&b, nir_load_var(&b, x), (unsigned[]){2, 0, 3}, 3);
+   nir_def *vy = nir_trim_vector(&b, nir_load_var(&b, y), 3);
+   nir_def *vz = nir_trim_vector(&b, nir_load_var(&b, z), 3);
+   nir_def *m = nir_ffma(&b, s, vy, vz);
+   colour(nir_vec4(&b, nir_channel(&b, m, 0), nir_channel(&b, m, 1), nir_channel(&b, m, 2),
+                   nir_imm_float(&b, 1.0f)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+
+   EXPECT_EQ(vy_count(t, "pa2.vy"), 1u) << t;
+   EXPECT_EQ(vy_count(t, "movi"), 0u) << t;
+   EXPECT_EQ(vy_count(t, "or r2, pa3"), 0u) << t;
+   EXPECT_EQ(out.n_code, 8u) << t;
+}
+
+/* a scalar multiply-add of a vec4 varying's odd components (x.y * x.w + x.x): both factors are
+ * pairs' second registers, read by lane 0 through the selects (.vy) with no copy */
+#define VY_SCALAR_WORDS 8u /* (the splatted colour takes four copies for the pack) */
+TEST_F(sgx2_compile_test, scalar_ffma_of_odd_components_reads_through_the_select)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_def *v = nir_load_var(&b, x);
+   nir_def *m = nir_ffma(&b, nir_channel(&b, v, 1), nir_channel(&b, v, 3), nir_channel(&b, v, 0));
+   colour(nir_vec4(&b, m, m, m, m));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+
+   EXPECT_EQ(vy_count(t, "pa0.vy"), 1u) << t;
+   EXPECT_EQ(vy_count(t, "pa2.vy"), 1u) << t;
+   EXPECT_EQ(vy_count(t, ", pa1, #0"), 0u) << t;
+   EXPECT_EQ(vy_count(t, ", pa3, #0"), 0u) << t;
+   EXPECT_LE(out.n_code, VY_SCALAR_WORDS) << t;
+}
+
+/* SGX_COMPILER_DEBUG2=nofmavy: the odd factors copied into pairs first, as before */
+TEST_F(sgx2_compile_test, scalar_ffma_of_odd_components_nofmavy_copies)
+{
+   extra_opts.debug2 = SGX_DBG2_NO_FMA_VY;
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_def *v = nir_load_var(&b, x);
+   nir_def *m = nir_ffma(&b, nir_channel(&b, v, 1), nir_channel(&b, v, 3), nir_channel(&b, v, 0));
+   colour(nir_vec4(&b, m, m, m, m));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+
+   EXPECT_EQ(vy_count(t, ".vy"), 0u) << t;
+   EXPECT_GT(out.n_code, VY_SCALAR_WORDS) << t;
 }
 
 /* a swizzled ffma of four lanes: two movi stage the swizzled factor and the addend, two
@@ -5183,7 +5253,8 @@ TEST_F(sgx2_jelly_switch_test, nodephwclamp_clamps_in_the_program)
  * stay in the program (a limm of the time, a multiply), its literals still in sa */
 /* the driver's layout for jellyfish (the trim): vWorld.xyz and vFresnel.r share set 0, vDiffuse and
  * vAmbient a set each, vTextureCoord the sample's; three plain DOUTIs of four (16 before), and
- * vFresnel.r, at the odd pa3, copied into a pair once for both of its pow's operands */
+ * vFresnel.r, at the odd pa3, read in place by both of its pow's operands (fma's lane select; with
+ * SGX_COMPILER_DEBUG2=nofmavy copied into a pair once) */
 TEST_F(sgx2_jelly_test, jellyfish_fragment_trimmed)
 {
    vary_edit = [](struct sgx_varyings *vary) {
@@ -5202,7 +5273,24 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_trimmed)
       }
    EXPECT_EQ(plain, 3u) << s;
    EXPECT_EQ(regs, 12u) << s;
+   EXPECT_EQ(count_of(s, ", pa3, #0"), 0u) << s;
+   EXPECT_EQ(count_of(s, "pa2.vy") + count_of(s, "fma r0.y, pa2, pa2,"), 1u) << s;
+}
+
+/* SGX_COMPILER_DEBUG2=nofmavy: the copy of pa3, as before */
+TEST_F(sgx2_jelly_test, jellyfish_fragment_trimmed_nofmavy)
+{
+   vary_edit = [](struct sgx_varyings *vary) {
+      trim_varying(vary, "vWorld", TRIM_WORLD_COMPS);
+      trim_varying(vary, "vFresnel", TRIM_FRESNEL_COMPS);
+      ASSERT_TRUE(sgx_pack_varyings(vary, true));
+   };
+   extra_opts.debug2 = SGX_DBG2_NO_FMA_VY;
+   ASSERT_TRUE(compile_jellyfish(true)) << out.log;
+   std::string s = text();
+
    EXPECT_EQ(count_of(s, ", pa3, #0"), 1u) << s;
+   EXPECT_EQ(count_of(s, ".vy"), 0u) << s;
 }
 
 /* wdfsink: the words that need nothing of the caustics read go between its smp and its wdf; the
@@ -5288,9 +5376,16 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
 #define JELLY_DRV_SCALED SGX_DBG2_DEP_F32_SCALE
 #define JELLY_DRV_UNORM_WORDS 17u
 #define JELLY_DRV_SCALE_BITS 0x3b808081u /* 1/255, a literal the secondary writes to sa */
+/* the counts above were taken with vFresnel.r (pa3, a pair's second register) copied into a pair
+ * for its square; the fma now reads it through its lane select (SGX_COMPILER_DEBUG2=nofmavy
+ * gives the copy back): 16 words. The fixture keeps the copy unless a test asks for the select */
+#define JELLY_DRV_COPY SGX_DBG2_NO_FMA_VY
+#define JELLY_DRV_VY_WORDS 16u
+#define JELLY_DRV_FRESNEL_VY "fma r0.y, pa2, pa2, "
 
 class sgx2_jelly_driver_test : public sgx2_jelly_test {
  protected:
+   bool vy = false; /* the fma's lane select, not the copy (JELLY_DRV_COPY) */
    std::string compile_driver_form(uint64_t debug, uint64_t debug2)
    {
       vary_edit = [](struct sgx_varyings *vary) {
@@ -5302,7 +5397,7 @@ class sgx2_jelly_driver_test : public sgx2_jelly_test {
       extra_opts.hoist_uniforms = true;
       extra_opts.dep_pa0 = true;
       extra_opts.debug = debug;
-      extra_opts.debug2 = debug2;
+      extra_opts.debug2 = debug2 | (vy ? 0 : JELLY_DRV_COPY);
       EXPECT_TRUE(compile_jellyfish(true)) << out.log;
       std::string s = text();
 
@@ -5340,6 +5435,22 @@ TEST_F(sgx2_jelly_driver_test, window_is_20)
    /* the texel normalised by its state (T3 b31): no scale */
    EXPECT_EQ(out.n_code, JELLY_DRV_UNORM_WORDS) << s;
    EXPECT_FALSE(has_scale_literal()) << s;
+}
+
+/* the default: vFresnel.r's square reads pa3 through the fma's lane select (lane 0's .vy) and the
+ * copy goes; the word then moves to the pack's lane 1 (s2_coal_to_lane1), where the vector form
+ * reads pa3 itself. One word fewer, the same window */
+TEST_F(sgx2_jelly_driver_test, fresnel_square_reads_its_odd_register)
+{
+   vy = true;
+   std::string s = compile_driver_form(0, 0);
+
+   EXPECT_EQ(count_of(s, JELLY_DRV_FRESNEL_PA), 0u) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_FRESNEL_VY), 1u) << s;
+   EXPECT_EQ(out.n_code, JELLY_DRV_VY_WORDS) << s;
+   EXPECT_EQ(out.n_pa, JELLY_DRV_PA) << s;
+   EXPECT_LE(out.n_temps, JELLY_DRV_TEMPS_MAX) << s;
+   EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
 }
 
 /* SGX_COMPILER_DEBUG2=depscale: the texel 0-255 and scaled, the counts as measured before */

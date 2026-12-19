@@ -632,7 +632,7 @@ class Sim:
         if not m:
             return None
         n = int(m.group(2))
-        return (m.group(1), n + {"x": 0, "y": 1}.get(m.group(3), l))
+        return (m.group(1), n + {"x": 0, "y": 1, "vy": 1}.get(m.group(3), l))  # (.vy: fma's select, lane 0 reads the second)
 
     def pair_dst(self, o, l, v, mask=False):
         m = re.match(r"([a-z]+)(\d+)(?:\.(x|y|_))?$", o.strip())
@@ -824,10 +824,26 @@ class Sim:
                     rd = self.pair_lane_reg(o, l)
                     if rd in written and rd != (dm.group(1), int(dm.group(2)) + l):
                         raise SimError("fma lane reads a register the other lane writes")
+        # .vy on a product source (the vec form with its select, usse2-isa.md "fma on hardware"
+        # F24-F29, F35-F41): lane 0 reads the pair's second register; lane 1 reads zero through
+        # sela (srca) and its own register through selb (srcb). The addend has no select
+        def vy(o):
+            return re.search(r"\.vy\|?$", o.strip()) is not None
+
+        def as_y(o):
+            return re.sub(r"\.vy(\|?)$", r".y\1", o.strip())
+
+        if vy(sc):
+            raise NotImplementedError("fma addend .vy")
+        lanes_written = [l for l in range(2) if not dm or dm.group(3) in (None, "xy"[l])]
         out = []
         for l in range(2):
-            x = self.pair_lane(sa, l)
-            y = self.pair_lane(sb, l)
+            if vy(sa) and l == 1:
+                if l in lanes_written:
+                    raise SimError("fma srca .vy: lane 1 reads zero (not a compiler form)")
+                continue
+            x = self.pair_lane(as_y(sa) if vy(sa) else sa, l)
+            y = self.pair_lane(as_y(sb) if vy(sb) else sb, l)
             z = self.pair_lane(sc, l)
             out.append((l, b(f(b(x * y)) + z)))
         for l, v in out:
@@ -1169,6 +1185,14 @@ SELF_TESTS = [
     ("end with a load pending", ["ld.l.d r2, sa0, #0", "limm o0, #1"], None),
     ("store from a pending register", ["ld.l.d r2, sa0, #0", "st.l.d sa0, #1, r2",
                                        "wdf"], None),
+    # fma's selects (F24-F29): .vy on srca and srcb, lane 0 alone written, reads r1 = 3 for both
+    # (3 * 3 + 0.5); srca .vy into lane 1 reads zero, which no compiler word does
+    ("fma .vy into lane 0", ["limm r0, #0x40000000", "limm r1, #0x40400000",
+                             "limm r2, #0x3f000000", "limm r4, #0", "limm r5, #0",
+                             "fma r4.x, r0.vy, r0.vy, r2.x", "or o0, r4, #0"], 0x41180000),
+    ("fma srca .vy into lane 1", ["limm r0, #0x40000000", "limm r1, #0x40400000",
+                                  "limm r2, #0x3f000000", "fma r4, r0.vy, r0, r2.x",
+                                  "or o0, r5, #0"], None),
     # fma written over its own operands, lane by lane (2 * 2 + 2, 3 * 3 + 3); a lane reading the
     # register the other lane writes is refused (not measured)
     ("fma in place", ["limm r0, #0x40000000", "limm r1, #0x40400000", "fma r0, r0, r0, r0",

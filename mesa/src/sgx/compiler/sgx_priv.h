@@ -455,6 +455,10 @@ enum sgx_debug2 {
     * (vec4(t.rgb, 0.6)) returns F32 and the colour is packed from it, as before, not packed U8
     * with the constant bytes masked in (s2_dep_colour_k) */
    SGX_DBG2_NO_U8_CONST = BITFIELD64_BIT(13),
+   /* USSE2: an fma writing lane 0 alone copies a product operand held in a pair's second
+    * register into a pair of its own, as before, not read through the operand's lane select
+    * (sela l18, selb l21: lane 0 reads the pair's second register; s2_pair_form) */
+   SGX_DBG2_NO_FMA_VY = BITFIELD64_BIT(17),
 };
 
 static inline bool

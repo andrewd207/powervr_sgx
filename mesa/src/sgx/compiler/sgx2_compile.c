@@ -9950,6 +9950,17 @@ s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
        (!s2_blend_swap_sop2_rgb(&c1) || !s2_blend_swap_sop2_rgb(&c2) ||
         !s2_blend_swap_sop2_alpha(&a1) || !s2_blend_swap_sop2_alpha(&a2)))
       single = false;
+   /* sop2 is (s1 * c1) op (s2 * c2): with the tile in s1 and the colour in s2 the destination
+    * factor goes with c1 and the source factor with c2, not only the selectors renamed. With
+    * them left in place a reverse subtract was tile * f(src) - colour * f(dst), right only when
+    * the two factors are the same (the 90 dEQP blend.equation_src_func_dst_func
+    * reverse_subtract cases of two different non-constant factors failed) */
+   if (single && swap) {
+      SWAP(c1, c2);
+      SWAP(c1i, c2i);
+      SWAP(a1, a2);
+      SWAP(a1i, a2i);
+   }
 
    if (single) {
       struct sgx2_isa_src s1 = {0}, s2 = {0};

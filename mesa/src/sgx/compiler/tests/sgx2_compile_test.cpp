@@ -531,6 +531,22 @@ TEST_F(sgx2_compile_test, blend_reverse_subtract)
       "sop2 o0, o0, pa0 [skipinv end_guess c1=one c2=one cop=sub a1=one a2=one aop=sub]\n"));
 }
 
+/* SRC_ALPHA / ONE_MINUS_SRC_ALPHA, FUNC_REVERSE_SUBTRACT: with the operands traded the
+ * destination factor goes with the tile in s1 and the source factor with the colour in s2
+ * (o0 * (1 - pa0.a) - pa0 * pa0.a) */
+TEST_F(sgx2_compile_test, blend_reverse_subtract_two_factors)
+{
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   extra_opts.blend = blend_opts(SGX2_BLEND_FUNC_REVERSE_SUBTRACT,
+                                 SGX2_BLEND_FACTOR_SRC_ALPHA,
+                                 SGX2_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                                 SGX2_BLEND_FUNC_REVERSE_SUBTRACT,
+                                 SGX2_BLEND_FACTOR_ZERO, SGX2_BLEND_FACTOR_DST_ALPHA);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text(), blend_body(
+      "sop2 o0, o0, pa0 [skipinv end_guess c1=1-s2a c2=s2a cop=sub a1=s1a a2=zero aop=sub]\n"));
+}
+
 /* separate RGB and alpha factors */
 TEST_F(sgx2_compile_test, blend_separate_factors)
 {

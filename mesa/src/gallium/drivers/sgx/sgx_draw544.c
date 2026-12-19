@@ -48,7 +48,8 @@ buffer_data(const struct pipe_vertex_buffer *vb)
    return vb->buffer.resource ? sgx_resource(vb->buffer.resource)->data : NULL;
 }
 
-/* attribute k of vertex v as a vec4 (0, 0, 0, 1 for a missing element) */
+/* attribute k of vertex v as a vec4 (0, 0, 0, 1 for a missing element); an instanced element's
+ * value is the draw's instance's (ctx->instance from ctx->base_instance on), whatever the vertex */
 static void
 fetch(const struct sgx_context *ctx, unsigned k, unsigned v, float out[VEC4_DWORDS])
 {
@@ -66,7 +67,10 @@ fetch(const struct sgx_context *ctx, unsigned k, unsigned v, float out[VEC4_DWOR
    if (!base)
       return;
    base += ctx->vertex_buffers[ve->vertex_buffer_index].buffer_offset + ve->src_offset +
-           (ve->instance_divisor ? 0 : (size_t)v * ve->src_stride);
+           (ve->instance_divisor
+               ? (size_t)(ctx->base_instance + ctx->instance / ve->instance_divisor) *
+                    ve->src_stride
+               : (size_t)v * ve->src_stride);
    util_format_unpack_rgba(ve->src_format, out, base, 1);
 }
 
@@ -762,12 +766,12 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
    uint64_t tex_fprint[SGXWS_544_SAMPLES_MAX] = {0};
    uint64_t sa_fprint[SGXWS_544_SA_READS_MAX] = {0};
 
-   if (indirect || info->instance_count != 1 ||
+   if (indirect ||
        (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
         info->mode != MESA_PRIM_TRIANGLE_FAN)) {
       if (!ctx->warned_prim)
-         fprintf(stderr, "sgx: SGX544: only single-instance triangle lists are drawn yet "
-                         "(%s)\n", u_prim_name(info->mode));
+         fprintf(stderr, "sgx: SGX544: only direct triangle lists, strips and fans are drawn "
+                         "yet (%s)\n", u_prim_name(info->mode));
       ctx->warned_prim = true;
       return;
    }
@@ -817,23 +821,31 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
       for (unsigned j = 0; j < n_reads && j < SGXWS_544_SA_READS_MAX; j++)
          sa_fprint[j] = sgx544_unit_fprint(ctx, ctx->fs->prog.sa544_unit[j]);
    }
-   for (unsigned i = 0; i < num_draws; i++) {
-      const struct pipe_draw_start_count_bias *dr = &draws[i];
+   /* Instancing: one draw per instance, as the SGX545's (sgx_draw_vbo): its instanced elements
+    * gathered on the CPU for it (fetch), the same programs (no gl_InstanceID: caps.vs_instanceid
+    * is off on the SGX544) */
+   ctx->base_instance = info->start_instance;
+   for (unsigned inst = 0; inst < info->instance_count; inst++) {
+      ctx->instance = inst;
+      for (unsigned i = 0; i < num_draws; i++) {
+         const struct pipe_draw_start_count_bias *dr = &draws[i];
 
-      if (info->mode == MESA_PRIM_TRIANGLE_STRIP || info->mode == MESA_PRIM_TRIANGLE_FAN) {
-         unsigned count = dr->count;
+         if (info->mode == MESA_PRIM_TRIANGLE_STRIP || info->mode == MESA_PRIM_TRIANGLE_FAN) {
+            unsigned count = dr->count;
 
-         if (count > SGXWS_MAX_INDICES ||
-             (u_trim_pipe_prim(info->mode, &count) &&
-              sgx_expanded_count(info->mode, count) > SGXWS_MAX_INDICES))
+            if (count > SGXWS_MAX_INDICES ||
+                (u_trim_pipe_prim(info->mode, &count) &&
+                 sgx_expanded_count(info->mode, count) > SGXWS_MAX_INDICES))
+               draw_split(ctx, info, dr, tex, tex_fprint, sa_fprint);
+            else
+               draw_prim(ctx, info, dr, tex, tex_fprint, sa_fprint);
+         } else if (dr->count > SGXWS_MAX_INDICES) {
             draw_split(ctx, info, dr, tex, tex_fprint, sa_fprint);
-         else
-            draw_prim(ctx, info, dr, tex, tex_fprint, sa_fprint);
-      } else if (dr->count > SGXWS_MAX_INDICES) {
-         draw_split(ctx, info, dr, tex, tex_fprint, sa_fprint);
-      } else {
-         draw_one(ctx, info, dr, tex, tex_fprint, sa_fprint);
+         } else {
+            draw_one(ctx, info, dr, tex, tex_fprint, sa_fprint);
+         }
       }
    }
+   ctx->instance = ctx->base_instance = 0;
    ctx->fs = bound_fs;
 }

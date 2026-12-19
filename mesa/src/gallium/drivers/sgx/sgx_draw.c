@@ -3532,17 +3532,18 @@ sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       sgx_draw530_vbo(ctx, info, drawid_offset, indirect, draws, num_draws);
       return;
    }
-   if (sgx_screen(pctx->screen)->core->usse == SGX_USSE2) {
-      sgx_draw544_vbo(ctx, info, drawid_offset, indirect, draws, num_draws);
-      return;
-   }
    /* Primitive restart, split on the CPU: no restart index is known in the
     * VDM draw words (docs/GL3.md), and the indices are read here anyway.
-    * The split comes back here as several draws without restart. */
+    * The split comes back here as several draws without restart; the
+    * SGX544's draw too, which reads every index as a vertex's */
    if (info->primitive_restart && info->index_size && !indirect) {
       for (unsigned n = 0; n < num_draws; n++)
          util_draw_vbo_without_prim_restart(pctx, info, drawid_offset + n,
                                             NULL, &draws[n]);
+      return;
+   }
+   if (sgx_screen(pctx->screen)->core->usse == SGX_USSE2) {
+      sgx_draw544_vbo(ctx, info, drawid_offset, indirect, draws, num_draws);
       return;
    }
    /* Instancing: one draw per instance.  No instance count is known in the

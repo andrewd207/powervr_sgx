@@ -698,14 +698,22 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 #define SGX544_XFER_STOCK_04CC_VAL		0x188
 
 /*
+ * 0x04dc at every render: b9, the reset value, as stock gives a render whose pixel programs
+ * use temporaries. On the tablet (research/runs-2026-12-19/dr) sm_jelly's jellyfish took 3D
+ * 37.8-38.7 ms with it against 42.9-43.4 ms with b10 (0x400, the value before), the same
+ * pixels; b3 (0x008) was slower still.
+ */
+#define SGX544_CR_04DC_DEFAULT_VAL		SGX544_CR_04DC_B9_FLAG
+
+/*
  * Bring-up (SGX544): the value 0x04dc gets at every render; 0 keeps
- * SGX544_CR_04DC_B10_FLAG (spec-speed experiment 2). Behind
- * DRM_POWERVR_SGX_BRINGUP_PROBES: a normal build writes the flag.
+ * SGX544_CR_04DC_DEFAULT_VAL (spec-speed experiment 2). Behind
+ * DRM_POWERVR_SGX_BRINGUP_PROBES: a normal build writes the default.
  */
 #if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
 static unsigned int probe_04dc;
 module_param(probe_04dc, uint, 0644);
-MODULE_PARM_DESC(probe_04dc, "Bring-up (SGX544): 0x04dc's value at every render, e.g. 0x200 or 0x008 (default 0: 0x400)");
+MODULE_PARM_DESC(probe_04dc, "Bring-up (SGX544): 0x04dc's value at every render, e.g. 0x200 or 0x008 (default 0: 0x200; 0x400 as before)");
 #else
 static const unsigned int probe_04dc;
 #endif
@@ -765,7 +773,7 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 	sgx_wr(sdev, SGX544_XFER_REG_048C, SGX544_XFER_STOCK_ONE_VAL);
 	sgx_wr(sdev, SGX544_XFER_REG_0490, SGX544_XFER_STOCK_ONE_VAL);
 	sgx_wr(sdev, SGX544_XFER_REG_04CC, SGX544_XFER_STOCK_04CC_VAL);
-	sgx_wr(sdev, SGX544_CR_04DC, probe_04dc ? probe_04dc : SGX544_CR_04DC_B10_FLAG);
+	sgx_wr(sdev, SGX544_CR_04DC, probe_04dc ? probe_04dc : SGX544_CR_04DC_DEFAULT_VAL);
 	sgx_wr(sdev, SGX544_XFER_MTILE_X, tiling.mtile_x);
 	sgx_wr(sdev, SGX544_XFER_MTILE_Y, tiling.mtile_y);
 	sgx_wr(sdev, SGX544_XFER_MT_TILES, tiling.mt_tiles);

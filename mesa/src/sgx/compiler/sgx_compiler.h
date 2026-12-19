@@ -696,6 +696,8 @@ struct sgx_shader {
    unsigned n_alu, n_tex, n_flow; /* instruction counts */
    unsigned n_temps;
    unsigned n_temps_used; /* one past the highest temporary an instruction names */
+   /* USSE2: the class 0x01 words that write four lanes of an internal register (s2_cost) */
+   unsigned n_four_lane_words;
    unsigned n_pa; /* PA registers: inputs and colour */
    /* with sgx_compile_options.spill, a program that spilled: the dwords of scratch
     * one instance uses (0: none), and the absolute sa register the driver loads

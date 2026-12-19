@@ -8566,6 +8566,16 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: schedule a program with dependent reads for fewer temporaries only past a window of 28 less its iterated pa, not 24 less all of its pa"},
    {"nodephwwrap", SGX_DBG2_NO_DEP_HW_WRAP,
     "USSE2: wrap a dependent read's repeat or mirror axis in the shader (fract), not by the texture's own wrap"},
+   {"nopareuse", SGX_DBG2_NO_PA_REUSE,
+    "USSE2: place no temporary in a pa pair whose iterated value is dead, and keep a dependent read's coordinate in its texel's run"},
+   {"nov3iregs", SGX_DBG2_NO_VEC3_IREGS,
+    "USSE2: no vec3 chains in the internal registers, and the wait's h11 left clear"},
+   {"smpnop", SGX_DBG2_SMP_NOP,
+    "USSE2: a nop [nosched] before every dependent read's smp, as before"},
+   {"nowdfh11", SGX_DBG2_NO_WDF_H11,
+    "USSE2: leave the wait's h11 clear, whatever the word after it writes"},
+   {"nofourcost", SGX_DBG2_NO_FOUR_COST,
+    "USSE2: count a four-lane internal-register word as one word, not two, in choosing between programs"},
    DEBUG_NAMED_VALUE_END,
 };
 

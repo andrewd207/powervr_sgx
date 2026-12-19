@@ -417,6 +417,18 @@ enum sgx_debug2 {
    /* USSE2: a dependent read's repeat or mirror axis is wrapped in the shader, not by the texture
     * unit (lower_dep_wrap) */
    SGX_DBG2_NO_DEP_HW_WRAP = BITFIELD64_BIT(2),
+   /* USSE2: no vreg pair is placed in a pa pair whose iterated value is dead (s2_place), and a
+    * dependent read's coordinate shares its texel's run of temporaries as before */
+   SGX_DBG2_NO_PA_REUSE = BITFIELD64_BIT(3),
+   /* USSE2: vec3 chains stay out of the internal registers, and the wait's h11 is left clear
+    * (s2_v4_op, s2_wdf_h11) */
+   SGX_DBG2_NO_VEC3_IREGS = BITFIELD64_BIT(4),
+   /* USSE2: a nop [nosched] before every dependent read's smp, as before */
+   SGX_DBG2_SMP_NOP = BITFIELD64_BIT(5),
+   /* USSE2: the wait's h11 left clear whatever the word after it (s2_wdf_h11) */
+   SGX_DBG2_NO_WDF_H11 = BITFIELD64_BIT(6),
+   /* USSE2: a four-lane internal-register word costs one word in choosing a program (s2_cost) */
+   SGX_DBG2_NO_FOUR_COST = BITFIELD64_BIT(7),
 };
 
 static inline bool

@@ -444,6 +444,9 @@ enum sgx_debug2 {
    /* USSE2: a pixel program keeps its internal-register form when it compiles, not the better of
     * it and the form without (sgx2_compile_lowered); a probe of the four-lane words' cost */
    SGX_DBG2_IREGS_KEEP = BITFIELD64_BIT(10),
+   /* USSE2: every word that reads or writes an internal register a scheduling barrier again, as
+    * before a31-cmb8 (s2_sched_ireg_word); the vec3 chains kept (a probe) */
+   SGX_DBG2_NO_IREG_SCHED = BITFIELD64_BIT(11),
 };
 
 static inline bool

@@ -10877,7 +10877,8 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
    s.pair_sa = c->opts->pair_sa || sgx_debug(c, SGX_DBG_PAIR_SA) || c->sec_sa;
    s.iregs = s2_iregs_on(c) && !(lean & S2_LEAN_NO_IREGS_FLAG);
    s.iregs_cross = sgx_debug(c, SGX_DBG_IREGS_CROSS);
-   s.sched_iregs = c->stage == MESA_SHADER_FRAGMENT && !sgx_debug2(c, SGX_DBG2_NO_VEC3_IREGS);
+   s.sched_iregs = c->stage == MESA_SHADER_FRAGMENT && !sgx_debug2(c, SGX_DBG2_NO_VEC3_IREGS) &&
+                   !sgx_debug2(c, SGX_DBG2_NO_IREG_SCHED);
    s.discard_on = !c->opts->no_discard && !sgx_debug(c, SGX_DBG_NO_DISCARD);
    s.texel_colour = -1;
    s.dep_colour_pa = -1;

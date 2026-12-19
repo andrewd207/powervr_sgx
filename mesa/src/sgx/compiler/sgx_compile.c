@@ -8584,6 +8584,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: keep a pixel program's internal-register form when it compiles, not the better of it and the form without (a probe)"},
    {"c03four", SGX_DBG2_C03_FOUR,
     "USSE2: a four-lane multiply of a run by an internal register as one class 0x03 width-6 word, not class 0x01's form (a probe)"},
+   {"noiregsched", SGX_DBG2_NO_IREG_SCHED,
+    "USSE2: every internal-register word a scheduling barrier, as before (a probe)"},
    DEBUG_NAMED_VALUE_END,
 };
 

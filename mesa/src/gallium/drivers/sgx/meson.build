@@ -137,6 +137,27 @@ if with_tests
   )
 endif
 
+# the program cache's key and a cache on disk (tests/sgx_disk_cache_test.c), on the CPU alone
+if with_tests
+  test(
+    'sgx_disk_cache',
+    executable(
+      'sgx_disk_cache_test',
+      files('tests/sgx_disk_cache_test.c'),
+      include_directories : [
+        inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_gallium_drivers,
+        include_directories('../../winsys/sgx/drm', '../../../sgx/pds',
+                            '../../../sgx', '../../../sgx/common',
+                            '../../../sgx/compiler', '../../../sgx/csbgen'),
+      ],
+      dependencies : [driver_sgx, idep_mesautil, idep_sgx_core,
+                      idep_sgx_compiler, idep_sgx_isa],
+      link_with : [libgallium],
+    ),
+    suite : ['sgx'],
+  )
+endif
+
 # The CPU a draw costs, over a fake SGX544 device: the real screen and context,
 # glmark2's CPU-bound draw shapes (tests/sgx_drawbench.c).  The test runs a
 # few frames of each and checks every draw was recorded; run it by hand for

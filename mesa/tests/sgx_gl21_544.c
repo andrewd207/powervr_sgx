@@ -42,6 +42,11 @@
  *   pounits   prints how far a unit of glPolygonOffset moves a flat quad, in float32 steps, at four
  *             depths; never fails
  *
+ *   miplevel  the mip level a read takes, every level its own grey, as the texels a pixel grow by an
+ *             eighth of a level a step: plain, at a computed coordinate, projected, and with biases,
+ *             of a 2D texture and a cube map. Prints each read's levels; a step within a quarter of a
+ *             level of a switch may go either way
+ *
  * Prints each wrong cell and one RESULT line; exit 0 when every cell is right and no GL error
  * was raised.
  *
@@ -106,6 +111,16 @@
 #define G21_MS_EDGE_PX 9
 #define G21_MS_TOL     6
 #define G21_MS_LEVELS  7 /* the chequer's values a channel */
+/* the mip level case: the texture's side and levels, the steps tried and how many a level, the
+ * greys between two levels, and how near a switch (in levels) a step is not judged */
+#define G21_ML_SIZE       64
+#define G21_ML_LEVELS     7
+#define G21_ML_STEPS      49
+#define G21_ML_PER_LEVEL  8
+#define G21_ML_CUBE_STEPS 33 /* to level 4: past it the next pixel is on another face */
+#define G21_ML_GREY       36
+#define G21_ML_MARGIN     0.25f
+#define G21_CUBE_FACES    6
 /* the rendered depth texture: its size, and its plane's depth at the origin and rise over each side */
 #define G21_DRT_W     96
 #define G21_DRT_H     64
@@ -572,6 +587,98 @@ case_depthrt(void)
       }
    printf("depthrt: %u of %u pixels wrong\n", wrong, G21_SIZE_PX * G21_SIZE_PX);
    bad_cells += wrong != 0;
+   return 1;
+}
+
+static int
+case_miplevel(void)
+{
+   static const struct {
+      const char *name, *read;
+      int cube;
+      float bias;
+   } t[] = {
+      {"2D plain", "texture2D(s, uv)", 0, 0.0f},
+      {"2D computed", "texture2D(s, uv * one)", 0, 0.0f},
+      {"2D projected", "texture2DProj(s, vec3(uv * 1.5, 1.5 * one))", 0, 0.0f},
+      {"2D bias 0", "texture2D(s, uv, bias)", 0, 0.0f},
+      {"2D bias 1", "texture2D(s, uv, bias)", 0, 1.0f},
+      {"2D bias -1", "texture2D(s, uv, bias)", 0, -1.0f},
+      {"2D bias 2.5", "texture2D(s, uv, bias)", 0, 2.5f},
+      {"cube computed", "textureCube(c, vec3(one, uv))", 1, 0.0f},
+      {"cube bias 1", "textureCube(c, vec3(one, uv), bias)", 1, 1.0f},
+      {"cube bias -1", "textureCube(c, vec3(one, uv), bias)", 1, -1.0f},
+   };
+   static const char *vs = "#version 120\n"
+                           "attribute vec2 pos;\n"
+                           "uniform float scale;\n"
+                           "varying vec2 uv;\n"
+                           "void main() { uv = pos * scale; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+   static unsigned char grey[G21_ML_SIZE * G21_ML_SIZE * G21_CHANNELS];
+   GLuint tex[2];
+
+   p_glGenTextures(2, tex);
+   for (unsigned i = 0; i < 2; i++) {
+      const GLenum target = i ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+
+      p_glBindTexture(target, tex[i]);
+      for (unsigned l = 0; l < G21_ML_LEVELS; l++) {
+         memset(grey, G21_ML_GREY * l, sizeof(grey));
+         for (unsigned face = 0; face < (i ? G21_CUBE_FACES : 1u); face++)
+            p_glTexImage2D(i ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D, l, GL_RGBA,
+                           G21_ML_SIZE >> l, G21_ML_SIZE >> l, 0, GL_RGBA, GL_UNSIGNED_BYTE, grey);
+      }
+      p_glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+      p_glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   }
+   for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+      char fs[512], got[G21_ML_STEPS + 1];
+      GLuint p = p_glCreateProgram();
+      GLint ok = 0;
+      const unsigned steps = t[i].cube ? G21_ML_CUBE_STEPS : G21_ML_STEPS;
+      unsigned wrong = 0;
+
+      snprintf(fs, sizeof(fs), "#version 120\nuniform sampler2D s;\nuniform samplerCube c;\n"
+                               "uniform float one, bias;\nvarying vec2 uv;\n"
+                               "void main() { gl_FragColor = %s; }\n", t[i].read);
+      p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+      p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+      p_glBindAttribLocation(p, 0, "pos");
+      p_glLinkProgram(p);
+      p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+      if (!ok) {
+         printf("miplevel: %s does not link\n", t[i].name);
+         return 0;
+      }
+      p_glUseProgram(p);
+      p_glBindTexture(t[i].cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, tex[t[i].cube]);
+      p_glUniform1i(p_glGetUniformLocation(p, "s"), 0);
+      p_glUniform1i(p_glGetUniformLocation(p, "c"), 0);
+      p_glUniform1f(p_glGetUniformLocation(p, "one"), 1.0f);
+      p_glUniform1f(p_glGetUniformLocation(p, "bias"), t[i].bias);
+      for (unsigned n = 0; n < steps; n++) {
+         const float lod = (float)n / G21_ML_PER_LEVEL, at = lod + t[i].bias;
+         const float below = floorf(at + 0.5f - G21_ML_MARGIN), above = floorf(at + 0.5f + G21_ML_MARGIN);
+         unsigned char px[G21_CHANNELS];
+         int level;
+
+         /* uv runs over 2 * scale in the viewport, that is 2^lod texels a pixel; a cube's face is two
+          * wide, and only its part in reach is seen (the middle pixel, at 0) */
+         p_glUniform1f(p_glGetUniformLocation(p, "scale"),
+                       powf(2.0f, lod) * G21_SIZE_PX / G21_ML_SIZE * (t[i].cube ? 1.0f : 0.5f));
+         p_glClear(GL_COLOR_BUFFER_BIT);
+         draw_full();
+         p_glReadPixels(G21_SIZE_PX / 2, G21_SIZE_PX / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+         level = (px[0] + G21_ML_GREY / 2) / G21_ML_GREY;
+         got[n] = '0' + level;
+         wrong += abs(px[0] - level * G21_ML_GREY) > G21_TOL ||
+                  (level != (int)fminf(fmaxf(below, 0.0f), G21_ML_LEVELS - 1) &&
+                   level != (int)fminf(fmaxf(above, 0.0f), G21_ML_LEVELS - 1));
+      }
+      got[steps] = 0;
+      printf("miplevel %-13s %s%s\n", t[i].name, got, wrong ? " WRONG" : "");
+      bad_cells += wrong != 0;
+   }
    return 1;
 }
 
@@ -1802,6 +1909,8 @@ main(int argc, char **argv)
       ran = case_depthtex();
    else if (!strcmp(c, "depthrt"))
       ran = case_depthrt();
+   else if (!strcmp(c, "miplevel"))
+      ran = case_miplevel();
    else if (!strcmp(c, "shadow"))
       ran = case_shadow(GL_LEQUAL, "shadow_lequal") && case_shadow(GL_GREATER, "shadow_greater");
    else if (!strcmp(c, "flat"))
@@ -1843,7 +1952,7 @@ main(int argc, char **argv)
    else if (!strcmp(c, "pointcoord"))
       ran = case_pointcoord();
    else {
-      fprintf(stderr, "cases: version quads depthtex depthrt shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
+      fprintf(stderr, "cases: version quads depthtex depthrt miplevel shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
                       "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }

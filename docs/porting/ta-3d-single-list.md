@@ -274,8 +274,13 @@ finish wait times out once. Such a scene needs a partial render, which this does
 
 **Runs** (2026-12-20, jellyfish 800x600, 105 frames, the default buffer, `UK_HOST_EVENTS=1`): 20
 of 20 with overlap had no hang and every hash right: 8 with a 5 ms wait, 4 each with 0, 4.5
-and 5.5 ms. pass50 with overlap: 50 of 50. These runs had §12's fault. `scene_oom_wait()` has
-not run on the tablet.
+and 5.5 ms. pass50 with overlap: 50 of 50. These runs had §12's fault.
+
+**Running out, on the tablet** (after §12's fix). 200 pages asked for, every fifth frame with
+the jellyfish twice: in each of three runs (waits of 0, 3 and 5 ms) the TA ran out 21 times
+beside a 3D, waited for the pages and went on. 600 pages with it six times: no frame ran out.
+All frames were right by hash, no ownership check failed, and nothing timed out. A scene larger
+than the whole buffer wasn't tested.
 
 ## 12. Whose pages a release returns
 
@@ -317,8 +322,8 @@ and links, count and ownership were too, while the pages in use rose until the r
 next scene wait. The check now also wants no page in use but the new scene's.
 
 With that, 600, 220 and 200 pages: 105 right frames each, 105 checks, none bad, at most 168
-pages in use. 220 and 200 had hung every time. The swap inside `scene_oom_wait()` has not run:
-it stores a state whose scene may have had no store before.
+pages in use. 220 and 200 had hung every time. The swap inside `scene_oom_wait()`, which stores
+the state of a scene that is still being binned, is right as well (§11).
 *Shown wrong by:* a page of N+1 on the list; a count that doesn't fall by N's pages; a wait
 that times out; a wrong frame of N+1 (its state came back damaged).
 

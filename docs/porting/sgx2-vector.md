@@ -1099,6 +1099,45 @@ scene ran clean. The logo shadow program fails to compile for one uniform signat
 temporary phase 0 writes is read in phase 1": the texel of glmark2's dependent read is in an
 r register across the split) and compiles for the others, and those draws (161 a run,
 triangle strips, an a8_unorm 32x32 texture, 6 temporaries and 6 pa) are the scene's only
-punch-through objects. So a punch-through object among the scene's other objects, or that
-program, makes the fault; the single-quad probes don't. Not yet split. The discard stays off
-by default until it is.
+punch-through objects. Explained and closed on 2026-12-20, below.
+
+#### The page fault in ideas
+
+Read from the saved logs (`research/runs-2026-12-18/disc/res/ID`) and the driver of that day; no run
+was needed, and the cause has not been reproduced by putting the old code back. The draws ran the
+wrong program. The compile for their values failed, and the driver then drew with the trial program
+made at creation, which has no texture words: its listing loads the four words of the dependent
+read's state as 0. A texture base of 0 puts an a8 32x32 texture's texels in page 0, and the fault was
+at 0x50 there. The failure was lost in two ways: `compile_shader` returned false but left the
+program's `kind` as COMPILED, and the failed values' key was stored, so the next draw with the same
+values matched it.
+
+Three commits since then close it, each enough alone for this scene as far as the source shows:
+17e10749 (a failed compile is UNSUPPORTED), 0d051b80 (failed shapes are kept as failed) and 2187d01d
+(this program compiles). The punch-through object itself was not at fault, and the movi, coordinate,
+in-use and register-hold fixes are not needed to explain it. On the tablet the scene now runs with
+the discard on:
+ten runs of 5 s under Weston, no fault, time-out or reset, every scanned-out tile as drawn
+(`research/runs-2026-12-20/gl2`).
+
+| ideas, medians | score | draws a frame | 3D a job | frame period | CPU a frame |
+|---|---|---|---|---|---|
+| discard on (10 runs) | 29 | 344 | 2.80 ms | 28.8 ms | 39.5 ms |
+| `SGX_DISCARD=0` (4 runs) | 42 | 200 | 2.45 ms | 17.3 ms | 29.9 ms |
+
+The difference is mostly work that was left out: without the discard the logo's shadow program is
+refused and its draws, some 144 a frame, are skipped. The scene waits for the CPU (98 % of one core)
+either way. A scene with no discard pays nothing: sm_jelly at 1024 x 600 takes 10.234, 10.220 and
+10.235 ms a frame with it and 10.363, 10.218 and 10.251 with `SGX_DISCARD=0`, the same image.
+
+
+#### Several discards, loops, and a colour the kill comes after
+
+- Several discards, or one in a branch or loop, become one flag tested at the end of the program
+  (`merge_discards`), and a loop is left as soon as it is set. A single discard in straight-line code
+  is as it was.
+- A program that can't be split at its test is selected again with the kill after the colour: phase 0
+  is all of it, the packed colour waits in a pa of its own, which survives the phase change, and
+  phase 1 moves it to o0 (`s2_late_kill_keep_colour`; `SGX_COMPILER_DEBUG2=nolatekill` refuses it
+  as before).
+- With blending, or on lines and points, no kill is made: gl21.md, "Discards with blending".

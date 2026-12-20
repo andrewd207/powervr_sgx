@@ -311,8 +311,8 @@ struct sgx_compile_options {
     * into the internal registers i0-i2, a chain kept there. On by default (off by
     * SGX_COMPILER_DEBUG=noiregs); this forces it on over noiregs */
    bool iregs;
-   /* USSE2: refuse a fragment discard, as SGX_COMPILER_DEBUG=nodiscard does. By default one
-    * discard in a straight-line fragment program compiles into the stock form: the keep
+   /* USSE2: refuse a fragment discard, as SGX_COMPILER_DEBUG=nodiscard does. By default a
+    * program's discards, wherever they are, become one kill in the stock form: the keep
     * predicate tested into p1, then (p1) atst8 [end] ending phase 0 of a two-phase program
     * (docs/porting/cores/usse2-isa.md "discard") */
    bool no_discard;

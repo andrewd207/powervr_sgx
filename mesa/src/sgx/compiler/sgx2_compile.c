@@ -461,6 +461,18 @@ struct s2_layout {
 #define S2_DEP_T3_WORD        3u
 #define S2_DEP_T3_UNORM_SHIFT 31
 #define S2_DEP_T3_UNORM_FLAG  BITFIELD_BIT(S2_DEP_T3_UNORM_SHIFT)
+/* T0's filters (sgx_tex544.h SGX544_T0_*): LINEAR minified and magnified, and b17-26 of a texture
+ * with mipmaps */
+#define S2_DEP_T0_WORD            0u
+#define S2_DEP_T0_MIN_LINEAR_FLAG BITFIELD_BIT(10)
+#define S2_DEP_T0_MAG_LINEAR_SHIFT 12
+#define S2_DEP_T0_MAG_LINEAR_FLAG BITFIELD_BIT(S2_DEP_T0_MAG_LINEAR_SHIFT)
+#define S2_DEP_T0_MIPS_MASK       BITFIELD_RANGE(17, 10)
+#define S2_DEP_T0_MIPS            0x07f80000u /* 0x3fc in the field */
+/* a vertex read's level of detail under this magnifies (s2_vtx_t0): less than the sampler's level
+ * fraction resolves, a choice of ours */
+#define S2_VTX_LOD_MAG_MAX        (1.0f / 256.0f)
+#define S2_F32_SIGN_SHIFT         31
 
 enum s2_val_kind {
    S2_VAL_NONE = 0,
@@ -4460,6 +4472,34 @@ s2_fma_into(struct s2_ctx *s, struct s2_ref d, struct s2_ref a, struct s2_ref b,
    i->in.src[2].lane = SGX2_ISA_LANE_XY;
 }
 
+/*
+ * A vertex read's T0 for its level of detail. With a LINEAR magnifying filter and a nearest
+ * minifying one of mipmaps the SGX544 magnifies up to a level of detail of 0.5, not 0, as OpenGL ES
+ * 2.0 3.7.8 has it (its c); dEQP's reference, and so every conformant driver, switches at 0
+ * (texture.vertex.cube.filtering.nearest_mipmap_*_linear_*, six cases, the minified quarter at 0.19).
+ * The level of detail is the program's own here, so the LINEAR bit is set only where it magnifies.
+ */
+static bool
+s2_vtx_t0_switches(uint32_t t0)
+{
+   return (t0 & S2_DEP_T0_MAG_LINEAR_FLAG) && !(t0 & S2_DEP_T0_MIN_LINEAR_FLAG) &&
+          (t0 & S2_DEP_T0_MIPS_MASK) == S2_DEP_T0_MIPS;
+}
+
+static void
+s2_vtx_t0(struct s2_ctx *s, struct s2_ref d, struct s2_ref lod, uint32_t t0)
+{
+   struct s2_ref m = s2_vref(s2_new_vreg(s, 1), 0), bit = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref flag = s2_vref(s2_new_vreg(s, 1), 0);
+
+   /* negative where it magnifies; the sign, moved to the filter's place, is the filter */
+   s2_fma_into(s, m, lod, s2_ref(S2_K, S2_F32_ONE_BITS), s2_ref(S2_K, fui(-S2_VTX_LOD_MAG_MAX)));
+   s2_bitwise(s, SGX2_ISA_OPC_SHR, bit, m,
+              s2_ref(S2_K, S2_F32_SIGN_SHIFT - S2_DEP_T0_MAG_LINEAR_SHIFT), false);
+   s2_bitop_into(s, SGX2_ISA_OPC_AND, flag, bit, S2_DEP_T0_MAG_LINEAR_FLAG);
+   s2_bitop_into(s, SGX2_ISA_OPC_OR, d, flag, t0 & ~S2_DEP_T0_MAG_LINEAR_FLAG);
+}
+
 static struct s2_ref
 s2_fma_ref(struct s2_ctx *s, struct s2_ref a, struct s2_ref b, struct s2_ref c)
 {
@@ -5943,6 +5983,10 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       state = s2_vref(t, 0);
    }
    for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !state_sa; k++) {
+      if (vtx && lod_i >= 0 && k == S2_DEP_T0_WORD && s2_vtx_t0_switches(words[k])) {
+         s2_vtx_t0(s, s2_vref(t, k), s2_vref((unsigned)lv, 0), words[k]);
+         continue;
+      }
       s2_limm(s, state_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
               words[k] | (unorm && k == S2_DEP_T3_WORD ? S2_DEP_T3_UNORM_FLAG : 0));
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);

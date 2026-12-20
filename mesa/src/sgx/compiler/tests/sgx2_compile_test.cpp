@@ -2312,7 +2312,7 @@ TEST_F(sgx2_compile_test, vertex_mvp_immediates)
  * to o0. The varying has no iteration of its own, the sample is the set's.
  */
 nir_def *
-tex_of(nir_builder &b, nir_variable *smp, nir_def *coord)
+tex_of(nir_builder &b, nir_variable *smp, nir_def *coord, nir_def *lod = nullptr)
 {
    nir_deref_instr *sd = nir_build_deref_var(&b, smp);
    struct nir_tex_builder tb = {};
@@ -2321,8 +2321,9 @@ tex_of(nir_builder &b, nir_variable *smp, nir_def *coord)
    tb.texture_deref = sd;
    tb.sampler_deref = sd;
    tb.dim = GLSL_SAMPLER_DIM_2D;
+   tb.lod = lod;
    tb.dest_type = nir_type_float32;
-   return nir_build_tex_struct(&b, nir_texop_tex, tb);
+   return nir_build_tex_struct(&b, lod ? nir_texop_txl : nir_texop_tex, tb);
 }
 
 /*
@@ -3248,6 +3249,46 @@ TEST_F(sgx2_compile_test, texture_vertex_read_is_an_explicit_lod_read)
    EXPECT_NE(line.find("lod"), std::string::npos) << t;
    EXPECT_NE(t.find("wdf", at), std::string::npos) << t;
    EXPECT_EQ(out.dep_tex_read, 1u);
+}
+
+/* ... with a LINEAR magnifying and a nearest minifying filter of mipmaps, whose LINEAR bit the program
+ * sets for its own level of detail; and not with the other filters, or at level 0 */
+TEST_F(sgx2_compile_test, texture_vertex_read_magnifies_at_level_zero_alone)
+{
+   static const struct {
+      uint32_t t0;
+      bool lod, switches;
+   } cases[] = {
+      {0x07f81000, true, true},   /* mag LINEAR, min nearest, mipmaps */
+      {0x07f81200, true, true},   /* ... and LINEAR between levels */
+      {0x07f81400, true, false},  /* min LINEAR too */
+      {0x07f80000, true, false},  /* neither */
+      {0x07fe1000, true, false},  /* no mipmaps */
+      {0x07f81000, false, false}, /* texture2D: level 0 */
+   };
+
+   for (const auto &k : cases) {
+      uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+         {k.t0, 0xcc03f03f, 0x3e007000, 0x3e000000},
+      };
+
+      start_vertex();
+      nir_variable *in = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+      nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position", VARYING_SLOT_POS);
+      nir_variable *smp = var(nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+      nir_def *a = nir_load_var(&b, in);
+      nir_def *texel = tex_of(b, smp, nir_trim_vector(&b, a, 2),
+                              k.lod ? nir_channel(&b, a, 3) : nullptr);
+
+      extra_opts.dep_tex_mask = 1;
+      extra_opts.dep_tex_words = words;
+      nir_store_var(&b, pos, nir_fadd(&b, a, texel), 0xf);
+      ASSERT_TRUE(compile()) << out.log;
+      std::string t = text();
+
+      EXPECT_EQ(t.find("shr ") != std::string::npos, k.switches) << std::hex << k.t0 << "\n" << t;
+   }
 }
 
 /* ... and its textureCube: the coordinate's three registers in a row, whatever made them (dEQP

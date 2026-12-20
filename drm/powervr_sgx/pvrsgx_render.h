@@ -45,7 +45,7 @@ struct pvrsgx_pb {
 	u32 fw_gen;
 	/**
 	 * @req_pages: The size the first context asked for (0: the default),
-	 * which later requests are checked against. With @halves the PB holds
+	 * which later requests are checked against. With @halves or @one_list the PB holds
 	 * twice that.
 	 */
 	u32 req_pages;
@@ -56,6 +56,14 @@ struct pvrsgx_pb {
 	 * from (docs/porting/ta-3d-overlap.md).
 	 */
 	bool halves;
+	/**
+	 * @one_list: SGX544 (sgx544_ovl_one_list): a scene beside a 3D goes on with
+	 * the free list as it is, the 3D's returned pages at its end; only a scene
+	 * with the GPU idle loads it as new (docs/porting/ta-3d-single-list.md).
+	 */
+	bool one_list;
+	/** @seen: One bit a page, for sgx544_ovl_list_check, or NULL. */
+	unsigned long *seen;
 };
 
 /**
@@ -118,6 +126,15 @@ void pvrsgx_pb_freelist_reset_range(struct pvrsgx_pb *pb, const struct pvrsgx_pb
 /* The number of halves of an SGX544 PB: 2 with sgx544_pb_halves, else 1. */
 #define PVRSGX_PB_HALVES		2
 #define PVRSGX_PB_WHOLE			1
+/*
+ * The one free list (sgx544_ovl_one_list) is loaded as new once more than 1 in
+ * PVRSGX_OVL_LIST_USED_MAX_DIV of its pages are in use when a scene is handed to
+ * the 3D, so that a scene beside it finds at least the size asked for, or after this many
+ * scenes, for pages lost that the count does not show.
+ */
+#define PVRSGX_OVL_LIST_USED_MAX_DIV	2u
+#define PVRSGX_OVL_LIST_SCENES_MAX	256u
+bool pvrsgx_pb_list_due(u32 pages, u32 used, u32 scenes);
 /* The pages and thresholds of half @half of @pb (the whole PB when it has no halves). */
 void pvrsgx_pb_range(const struct pvrsgx_pb *pb, u32 half, struct pvrsgx_pb_range *r);
 

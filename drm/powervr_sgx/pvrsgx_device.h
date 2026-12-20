@@ -333,6 +333,16 @@ struct pvrsgx_device {
 		 * kicked and the last jobs found done, for pvrsgx_ta_hang_log().
 		 */
 		u64 list_load_ns, ta_kick_ns, kick_3d_ns, done_ns;
+		/**
+		 * @ovl.list_gen, @ovl.list_scenes, @ovl.list_drain: The one free list
+		 * (sgx544_ovl_one_list): the microkernel run it was loaded in, the scenes
+		 * that took pages from it since, and whether the next scene must wait for
+		 * an idle GPU and load it again.
+		 */
+		u32 list_gen, list_scenes;
+		bool list_drain;
+		/** @ovl.list_loads, @ovl.list_carried: Scenes that loaded it, that did not. */
+		u64 list_loads, list_carried;
 	} ovl;
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	/** @dbg_render: The last render submitted, for debugfs "render". */

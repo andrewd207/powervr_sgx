@@ -90,10 +90,24 @@ static void rt_test_dbg_track(struct kunit *test)
 }
 #endif
 
+/* When the one free list is loaded as new: over half its pages in use, or enough scenes. */
+static void rt_test_pb_list_due(struct kunit *test)
+{
+	const u32 pages = 0x1022, half = pages / PVRSGX_OVL_LIST_USED_MAX_DIV;
+
+	KUNIT_EXPECT_FALSE(test, pvrsgx_pb_list_due(pages, 0, 0));
+	KUNIT_EXPECT_FALSE(test, pvrsgx_pb_list_due(pages, half, PVRSGX_OVL_LIST_SCENES_MAX - 1));
+	KUNIT_EXPECT_TRUE(test, pvrsgx_pb_list_due(pages, half + 1, 1));
+	KUNIT_EXPECT_TRUE(test, pvrsgx_pb_list_due(pages, 1, PVRSGX_OVL_LIST_SCENES_MAX));
+	/* a count below 0, as 16 bits: never trusted */
+	KUNIT_EXPECT_TRUE(test, pvrsgx_pb_list_due(pages, 0xffff, 1));
+}
+
 static struct kunit_case pvrsgx_rt_test_cases[] = {
 	KUNIT_CASE(rt_test_720x480_1x),
 	KUNIT_CASE(rt_test_720x480_4x),
 	KUNIT_CASE(rt_test_sgx530_64x64),
+	KUNIT_CASE(rt_test_pb_list_due),
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	KUNIT_CASE(rt_test_dbg_track),
 #endif

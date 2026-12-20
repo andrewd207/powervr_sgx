@@ -162,6 +162,11 @@ void pvrsgx_pb_range(const struct pvrsgx_pb *pb, u32 half, struct pvrsgx_pb_rang
 	pb_thresholds(n, r);
 }
 
+bool pvrsgx_pb_list_due(u32 pages, u32 used, u32 scenes)
+{
+	return used > pages / PVRSGX_OVL_LIST_USED_MAX_DIV || scenes >= PVRSGX_OVL_LIST_SCENES_MAX;
+}
+
 /* The PB's free list and descriptor as new: at creation, and after a reset (pb_rearm). */
 static void pb_init(struct pvrsgx_pb *pb)
 {
@@ -225,6 +230,15 @@ static unsigned int pvrsgx_sgx544_pb_halves = PVRSGX_PB_HALVES_DEFAULT;
 module_param_named(sgx544_pb_halves, pvrsgx_sgx544_pb_halves, uint, 0444);
 MODULE_PARM_DESC(sgx544_pb_halves, "SGX544: the parameter buffer twice the size, in two halves that render scenes alternate between (default 0: one PB, every scene the whole of it; 1 is what sgx544_overlap 2 and 3 need, opt-in until the intermittent TA-finish hang is root-caused)");
 
+/*
+ * SGX544 overlap (default 0, read at the PB's creation; used by sgx544_overlap=2):
+ * one free list for the TA and the 3D, loaded only while the GPU is idle, in
+ * place of sgx544_pb_halves (docs/porting/ta-3d-single-list.md, "The small form").
+ */
+static unsigned int pvrsgx_sgx544_ovl_one_list;
+module_param_named(sgx544_ovl_one_list, pvrsgx_sgx544_ovl_one_list, uint, 0444);
+MODULE_PARM_DESC(sgx544_ovl_one_list, "SGX544 overlap, on trial: a TA beside a running 3D takes its pages from the live free list, which is loaded as new only when the GPU is idle; replaces sgx544_pb_halves (default 0)");
+
 static struct pvrsgx_pb *pb_create(struct pvrsgx_device *sdev, u32 req_pages)
 {
 	struct pvrsgx_pb *pb = kzalloc_obj(*pb);
@@ -236,11 +250,16 @@ static struct pvrsgx_pb *pb_create(struct pvrsgx_device *sdev, u32 req_pages)
 	kref_init(&pb->ref);
 	pb->sdev = sdev;
 	pb->req_pages = req_pages;
-	/* Two halves, each the size asked for, when the 3D-params heap has room. */
-	if (sdev->family->core == PVRSGX_CORE_SGX544 && READ_ONCE(pvrsgx_sgx544_pb_halves)) {
+	/*
+	 * Twice the size asked for, when the 3D-params heap has room: two halves, or
+	 * one list that a scene finds at least half free (pvrsgx_pb_list_due()).
+	 */
+	if (sdev->family->core == PVRSGX_CORE_SGX544 &&
+	    (pvrsgx_sgx544_ovl_one_list || READ_ONCE(pvrsgx_sgx544_pb_halves))) {
 		if (pages * PVRSGX_PB_HALVES <= pvrsgx_heaps(sdev)->pb_max_pages + PB_EXTRA_PAGES) {
 			pages *= PVRSGX_PB_HALVES;
-			pb->halves = true;
+			pb->one_list = pvrsgx_sgx544_ovl_one_list;
+			pb->halves = !pb->one_list;
 		} else {
 			drm_warn(&sdev->base, "sgx544_pb_halves: %#x pages twice is past the heap's %#x; one PB\n",
 				 pages, pvrsgx_heaps(sdev)->pb_max_pages);
@@ -267,6 +286,13 @@ static struct pvrsgx_pb *pb_create(struct pvrsgx_device *sdev, u32 req_pages)
 	if (err)
 		goto fail;
 
+	if (pb->one_list) {
+		pb->seen = bitmap_zalloc(pages, GFP_KERNEL);
+		if (!pb->seen) {
+			err = -ENOMEM;
+			goto fail;
+		}
+	}
 	pb->pages = pages;
 	pb_init(pb);
 	pb->fw_gen = sdev->fw_gen;
@@ -291,6 +317,7 @@ static void pb_release(struct kref *ref)
 	pvrsgx_kobj_drop(sdev, &pb->desc);
 	pvrsgx_kobj_drop(sdev, &pb->freelist);
 	pvrsgx_kobj_drop(sdev, &pb->buf);
+	bitmap_free(pb->seen);
 	kfree(pb);
 }
 
@@ -314,7 +341,7 @@ struct pvrsgx_pb *pvrsgx_pb_get(struct pvrsgx_device *sdev, u32 req_pages)
 		}
 		sdev->pb = pb;
 		drm_info(&sdev->base, "parameter buffer: %#x pages%s\n", pb->pages,
-			 pb->halves ? ", two halves" : "");
+			 pb->halves ? ", two halves" : pb->one_list ? ", one list" : "");
 	} else if (req_pages && req_pages != (sdev->pb->req_pages ?:
 					      pvrsgx_pb_default_pages(sdev))) {
 		/* A size the live buffer doesn't have is refused, not ignored. */

@@ -1561,6 +1561,42 @@ MODULE_PARM_DESC(sgx544_ovl_load_wait_us, "Bring-up (SGX544 overlap): microsecon
 #define SGX544_OVL_LOAD_WAIT_MAX_US	100000u
 #define SGX544_OVL_LOAD_WAIT_SLACK_US	100u
 
+/* @r's pages as a new free list, the count 0, loaded into the DPM's TA side. */
+static int scene_list_load(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta,
+			   const struct pvrsgx_pb_range *r, u32 pd)
+{
+	u32 load_sel;
+	int err;
+
+	/* the list's memory as its registers below say it is (round 39) */
+	pvrsgx_pb_freelist_reset_range(ta->pb, r);
+	/* The free list in the hardware's form (sgx544-a31.md, "Tenth round"). */
+	ta_wr(sdev, SGX544_TA_DPM_FREE_LIST, kobj_va(ta->pb->freelist));
+	ta_wr(sdev, SGX544_TA_DPM_FREE_RANGE, ta->last << SGX544_TA_PAGE_SHIFT | ta->first);
+	ta_wr(sdev, SGX544_TA_DPM_FREE_TAIL, (ta->last - 1) << SGX544_TA_PAGE_SHIFT);
+	ta_wr(sdev, SGX544_TA_DPM_FREE_NEXT, SGX544_TA_DPM_FREE_NEXT_NONE_VAL);
+	ta_wr(sdev, SGX544_TA_DPM_TA_THRESH, r->ta_pages);
+	ta_wr(sdev, SGX544_TA_DPM_ZLS_THRESH, r->zls_pages);
+	ta_wr(sdev, SGX544_TA_DPM_PDS_THRESH, r->zls_pages | SGX544_TA_DPM_THRESH_HIGH_FLAG);
+	ta_wr(sdev, SGX544_TA_DPM_CTL, r->pds_pages);
+	ta_wr(sdev, SGX544_MASTER_480C, SGX544_MASTER_480C_RAW);
+	load_sel = READ_ONCE(pvrsgx_sgx544_ta_load_sel) ?: SGX544_TA_DPM_STATE_LOAD_HW_VAL;
+	/* sgx544_ovl_load_sel: another value while a 3D on the other half runs (unknown U1) */
+	if (ta->live_3d && READ_ONCE(pvrsgx_sgx544_ovl_load_sel))
+		load_sel = READ_ONCE(pvrsgx_sgx544_ovl_load_sel);
+	ta_wr(sdev, SGX544_TA_DPM_STATE_CTL, load_sel);
+	ta_wr(sdev, SGX544_TA_DPM_FREE_CTL, SGX544_TA_DPM_FREE_LOAD_VAL);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_FREE_LOADED_FLAG,
+		      SGX544_TA_WAIT_FREE_LIST, pd);
+	if (err)
+		return err;
+	sdev->ovl.list_gen = sdev->fw_gen + 1;
+	sdev->ovl.list_scenes = 0;
+	WRITE_ONCE(sdev->ovl.list_drain, false);
+	sdev->ovl.list_loads++;
+	return 0;
+}
+
 static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 {
 	struct pvrsgx_job *job = priv;
@@ -1569,7 +1605,8 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	u32 pd = pvrsgx_mmu_pd_addr(job->ctx->vm->mmu);
 	struct sgx544_ta_scene_rec *rec;
 	struct pvrsgx_pb_range r;
-	u32 load_sel, wait_us;
+	u32 wait_us;
+	bool carry;
 	int err;
 
 	ta->sent = true;
@@ -1590,28 +1627,19 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	pvrsgx_pb_range(ta->pb, ta->half, &r);
 	ta->first = r.first;
 	ta->last = r.last;
-	/* the list's memory as its registers below say it is (round 39) */
-	pvrsgx_pb_freelist_reset_range(ta->pb, &r);
-	/* The free list in the hardware's form (sgx544-a31.md, "Tenth round"). */
-	ta_wr(sdev, SGX544_TA_DPM_FREE_LIST, kobj_va(ta->pb->freelist));
-	ta_wr(sdev, SGX544_TA_DPM_FREE_RANGE, ta->last << SGX544_TA_PAGE_SHIFT | ta->first);
-	ta_wr(sdev, SGX544_TA_DPM_FREE_TAIL, (ta->last - 1) << SGX544_TA_PAGE_SHIFT);
-	ta_wr(sdev, SGX544_TA_DPM_FREE_NEXT, SGX544_TA_DPM_FREE_NEXT_NONE_VAL);
-	ta_wr(sdev, SGX544_TA_DPM_TA_THRESH, r.ta_pages);
-	ta_wr(sdev, SGX544_TA_DPM_ZLS_THRESH, r.zls_pages);
-	ta_wr(sdev, SGX544_TA_DPM_PDS_THRESH, r.zls_pages | SGX544_TA_DPM_THRESH_HIGH_FLAG);
-	ta_wr(sdev, SGX544_TA_DPM_CTL, r.pds_pages);
-	ta_wr(sdev, SGX544_MASTER_480C, SGX544_MASTER_480C_RAW);
-	load_sel = READ_ONCE(pvrsgx_sgx544_ta_load_sel) ?: SGX544_TA_DPM_STATE_LOAD_HW_VAL;
-	/* sgx544_ovl_load_sel: another value while a 3D on the other half runs (unknown U1) */
-	if (ta->live_3d && READ_ONCE(pvrsgx_sgx544_ovl_load_sel))
-		load_sel = READ_ONCE(pvrsgx_sgx544_ovl_load_sel);
-	ta_wr(sdev, SGX544_TA_DPM_STATE_CTL, load_sel);
-	ta_wr(sdev, SGX544_TA_DPM_FREE_CTL, SGX544_TA_DPM_FREE_LOAD_VAL);
-	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_FREE_LOADED_FLAG,
-		      SGX544_TA_WAIT_FREE_LIST, pd);
-	if (err)
-		return err;
+	/*
+	 * With one list for both (sgx544_ovl_one_list), beside a 3D: the list as it is.
+	 * Every page the TA takes is at its head, every page a 3D returns goes to its
+	 * end, so a page is never in two scenes at once.
+	 */
+	carry = ta->pb->one_list && ta->live_3d && sdev->ovl.list_gen == sdev->fw_gen + 1;
+	if (carry) {
+		sdev->ovl.list_carried++;
+	} else {
+		err = scene_list_load(sdev, ta, &r, pd);
+		if (err)
+			return err;
+	}
 	if (READ_ONCE(pvrsgx_sgx544_ta_scene_pre) & SGX544_TA_SCENE_PRE_3D_LOAD_FLAG) {
 		pvrsgx_ta_handover(sdev, 0);
 		err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
@@ -2291,8 +2319,9 @@ void pvrsgx_ta_hang_log(struct pvrsgx_device *sdev)
 		ukctl_word(sdev, UKCTL_XR_FREE_AFTER_END_WORD),
 		ukctl_word(sdev, UKCTL_XR_END_LOG_WORD));
 	drm_err(&sdev->base,
-		"hang: scene %llu, overlapped %llu deferred %llu held %llu, 3D stage waiting %d; us ago: list loaded %lld, TA kicked %lld, 3D kicked %lld, last done %lld\n",
-		sgx544_ta_scene_seq, ovl->overlapped, ovl->deferred, ovl->held, !!READ_ONCE(ovl->pending),
+		"hang: scene %llu, overlapped %llu deferred %llu held %llu, list loaded %llu carried %llu, 3D stage waiting %d; us ago: list loaded %lld, TA kicked %lld, 3D kicked %lld, last done %lld\n",
+		sgx544_ta_scene_seq, ovl->overlapped, ovl->deferred, ovl->held,
+		ovl->list_loads, ovl->list_carried, !!READ_ONCE(ovl->pending),
 		hang_us_ago(now, ovl->list_load_ns), hang_us_ago(now, ovl->ta_kick_ns),
 		hang_us_ago(now, ovl->kick_3d_ns), hang_us_ago(now, ovl->done_ns));
 }
@@ -2363,6 +2392,64 @@ static int scene_dpm_commit(struct pvrsgx_device *sdev, u32 pd, bool render_0658
 	return 0;
 }
 
+/*
+ * Bring-up (sgx544_ovl_one_list): walk the free list in memory at each hand-over,
+ * where no TA and no 3D runs, from its head to its end. It must reach the end
+ * with no page twice and none outside the PB, and the pages not on it must be as
+ * many as the DPM counts in use: then no page in use is also free.
+ */
+static unsigned int pvrsgx_sgx544_ovl_list_check;
+module_param_named(sgx544_ovl_list_check, pvrsgx_sgx544_ovl_list_check, uint, 0644);
+MODULE_PARM_DESC(sgx544_ovl_list_check, "Bring-up (SGX544 overlap): check the one free list in memory at each hand-over (default 0)");
+
+static void scene_list_check(struct pvrsgx_device *sdev, struct pvrsgx_pb *pb, u32 used)
+{
+	u32 tail = sgx_rd(sdev, SGX544_TA_DPM_HEAD), page = tail & SGX544_TA_PAGE_LOW_MASK;
+	u32 total = pb->last - pb->first + 1, n = 0;
+	const u32 *fl = kobj_cpu(pb->freelist);
+	const char *bad = NULL;
+
+	tail >>= SGX544_TA_PAGE_SHIFT;
+	bitmap_zero(pb->seen, total);
+	for (;;) {
+		if (page < pb->first || page > pb->last)
+			bad = "leaves the PB";
+		else if (__test_and_set_bit(page - pb->first, pb->seen))
+			bad = "has a page twice";
+		if (bad)
+			break;
+		n++;
+		if (page == tail)
+			break;
+		page = READ_ONCE(fl[page]) & SGX544_TA_PAGE_LOW_MASK;
+	}
+	if (!bad && total - n != used)
+		bad = "and the count disagree";
+	if (bad)
+		drm_err_ratelimited(&sdev->base, "ta: the free list %s: scene %llu, at page 0x%x after %u, end 0x%x, %u of %u in use\n",
+				    bad, sgx544_ta_scene_seq, page, n, tail, used, total);
+	else
+		drm_info_once(&sdev->base, "ta: the free list checked: %u free, %u in use\n", n, used);
+}
+
+/*
+ * The one list at a hand-over, when nothing takes from it or returns to it: is
+ * it due a load as new (pvrsgx_pb_list_due())? The next scene then waits for an
+ * idle GPU (pvrsgx_prepare_job()).
+ */
+static void scene_list_look(struct pvrsgx_device *sdev, struct pvrsgx_pb *pb)
+{
+	u32 used = sgx_rd(sdev, SGX544_TA_DPM_TAKEN) >> SGX544_TA_PAGE_SHIFT;
+
+	if (!pb->one_list)
+		return;
+	sdev->ovl.list_scenes++;
+	if (pvrsgx_pb_list_due(pb->last - pb->first + 1, used, sdev->ovl.list_scenes))
+		WRITE_ONCE(sdev->ovl.list_drain, true);
+	if (READ_ONCE(pvrsgx_sgx544_ovl_list_check))
+		scene_list_check(sdev, pb, used);
+}
+
 /* The 3D's free list from the TA's live counters. */
 static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 {
@@ -2386,6 +2473,7 @@ static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 			 sgx_rd(sdev, SGX544_CORE0_3D_04C0), sgx_rd(sdev, SGX544_CORE1_3D_04C0));
 	}
 	ta_dpm_log(sdev, "after the TA");
+	scene_list_look(sdev, job->transfer.ta->pb);
 	pvrsgx_ta_handover(sdev, 0);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
 		      SGX544_TA_WAIT_HANDOVER, pd);

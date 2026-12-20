@@ -988,7 +988,8 @@ static bool job_split(const struct pvrsgx_job *job)
 static bool job_may_overlap(const struct pvrsgx_job *job)
 {
 	return job->ctx->sdev->ovl.mode >= PVRSGX_OVL_SAME_VM && job_split(job) &&
-	       pvrsgx_ta_scene_per_core(job) && job->transfer.ta->pb->halves;
+	       pvrsgx_ta_scene_per_core(job) &&
+	       (job->transfer.ta->pb->halves || job->transfer.ta->pb->one_list);
 }
 
 /* Whether a job is on the GPU now. */
@@ -1066,7 +1067,8 @@ static int job_stage_3d(struct pvrsgx_device *sdev, struct pvrsgx_job *job, bool
 	/* A deferred stage: the caches as a job's start has them (sgx544_ovl_3d_inval) */
 	if (deferred && READ_ONCE(sgx544_ovl_3d_inval))
 		pvrsgx_cache_invalidate(sdev);
-	if (!READ_ONCE(sgx544_ovl_dealloc) && job->transfer.ta->pb->halves)
+	if (!READ_ONCE(sgx544_ovl_dealloc) &&
+	    (job->transfer.ta->pb->halves || job->transfer.ta->pb->one_list))
 		job->transfer.dpm_committed = true;
 	err = pvrsgx_ta_setup_3d(job);
 	if (err) {
@@ -1217,6 +1219,10 @@ static struct dma_fence *pvrsgx_prepare_job(struct drm_sched_job *sched_job,
 		return dma_fence_get(turn);
 	if (sched_job->credits != PVRSGX_JOB_CREDITS_OVERLAP)
 		return NULL;
+	/* The one free list is due a load as new: the GPU has to be idle for it. */
+	if (READ_ONCE(sdev->ovl.list_drain) && sdev->last_fence &&
+	    !dma_fence_is_signaled(sdev->last_fence))
+		return dma_fence_get(sdev->last_fence);
 	if (!sdev->last_fence || dma_fence_is_signaled(sdev->last_fence) ||
 	    sdev->ovl.last_vm == job->ctx->vm)
 		return NULL;

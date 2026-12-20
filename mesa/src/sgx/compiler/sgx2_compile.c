@@ -5884,11 +5884,6 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       sgx_fail(c, "USSE2: more than %u dependent reads", S2_DEP_READS_MAX);
       return;
    }
-   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && unit < SGX_DEP_TEX_UNITS &&
-       c->opts->tex_float >> unit & 1) {
-      sgx_fail(c, "USSE2: a float cube map (the cube's float return has not run)");
-      return;
-   }
    /* with no words given at all the program is a trial, made again for the draw's textures
     * (the driver compiles at creation, before any texture is bound) */
    static const uint32_t no_words[SGX_DEP_TEX_WORDS];
@@ -5916,7 +5911,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    const unsigned lod_regs = lod_i >= 0 && !vtx ? S2_DEP_LOD_REGS : 0;
    /* a texel the program does arithmetic on comes back as F32, four registers from the
     * destination; a whole texel that is the colour stays packed U8 (its bytes are moved to o0).
-    * 2D reads only in a pixel program: there the cube's float return has not run */
+    * In a pixel program a cube of bytes stays packed; one of half floats has no packed return */
    const bool f32 = vtx || (c->opts->tex_float >> unit & 1) ||
                     (!cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
                             !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&

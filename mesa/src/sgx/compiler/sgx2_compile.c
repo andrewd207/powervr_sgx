@@ -8963,6 +8963,31 @@ s2_ireg_move_out(struct s2_ins **arr, unsigned w, unsigned x, unsigned r)
    return true;
 }
 
+/* the run of internal values' lives that meet [*w, *r]: a word put just before *w or just after *r
+ * that would still be inside another value's life (a write before it whose last read is after it)
+ * widens the run to that life, until none does. A GTK blend program's i0, i2 and i1 lives in a
+ * row (s2_ireg_nosched) sent its frcp from one to the next and back */
+static void
+s2_ireg_chain(struct s2_ins **arr, unsigned n, unsigned *w, unsigned *r)
+{
+   for (bool grew = true; grew;) {
+      grew = false;
+      for (unsigned k = 0; k < n; k++) {
+         if (arr[k]->kind != S2_INS_ALU || arr[k]->dst.file != S2_I)
+            continue;
+         const unsigned last = s2_ireg_last_read(arr, n, k);
+         if (k < *w && last >= *w) {
+            *w = k;
+            grew = true;
+         }
+         if (k <= *r && last > *r) {
+            *r = last;
+            grew = true;
+         }
+      }
+   }
+}
+
 /* the word is not to be descheduled after (s2_has_nosched_bit) */
 static void
 s2_hold(struct s2_ins *i)
@@ -8990,9 +9015,20 @@ s2_ireg_nosched(struct s2_ctx *s)
    unsigned n = list_length(&s->ins), ip;
    struct s2_ins **arr = ralloc_array(s->c, struct s2_ins *, MAX2(n, 1));
    bool *hold = ralloc_array(s->c, bool, MAX2(n, 1));
-   /* a chain program: the words with no bit taken out of the lives first (each move puts one
-    * word outside one life, so at most n moves a life) */
-   for (unsigned moves = 0; chains && moves <= n * n;) {
+   /* a chain program: the words with no bit taken out of the lives first, out of the whole run of
+    * lives that meets the one a word is in (s2_ireg_chain), so that each move puts one word
+    * outside every life for good: past n moves something is wrong, and the program fails (its
+    * form without the internal registers is kept) rather than keep a word over a life */
+   const bool one_life = sgx_debug2(s->c, SGX_DBG2_IREG_ONE_LIFE);
+   for (unsigned moves = 0; chains;) {
+      if (one_life ? moves > n * n : moves > n) {
+         if (!one_life) {
+            sgx_fail(s->c, "USSE2: iregs: the words with no nosched bit did not leave the "
+                     "internal registers' lives (s2_ireg_nosched)");
+            return;
+         }
+         break;
+      }
       ip = 0;
       list_for_each_entry (struct s2_ins, i, &s->ins, link)
          arr[ip++] = i;
@@ -9006,7 +9042,10 @@ s2_ireg_nosched(struct s2_ctx *s)
             if (i->kind != S2_INS_ALU || s2_has_nosched_bit(i->in.opc) ||
                 i->in.opc == SGX2_ISA_OPC_VMOV)
                continue;
-            if (!s2_ireg_move_out(arr, w, x, r)) {
+            unsigned cw = w, cr = r;
+            if (!one_life)
+               s2_ireg_chain(arr, n, &cw, &cr);
+            if (!s2_ireg_move_out(arr, cw, x, cr)) {
                sgx_fail(s->c, "USSE2: iregs: a word with no nosched bit stays over an internal "
                         "register's value (s2_ireg_nosched)");
                return;

@@ -46,6 +46,7 @@ constexpr unsigned REGISTER_COUNT = 128;
 constexpr unsigned TEST_GROUP_K = 2044;
 
 static std::vector<std::string> vertex_movi_hazards(const std::string &text);
+static std::vector<std::string> ireg_deschedule_hazards(const std::string &text);
 
 /* a test whose expected text names registers for another feature keeps the allocation it was
  * written for: no destination takes the pair of an operand its word reads last
@@ -165,6 +166,13 @@ class sgx2_compile_test : public ::testing::Test {
       const bool ok = sgx_compile(b.shader, &opts, &vary, &out) == 0;
       if (ok && !(opts.debug & SGX_DBG_NO_MOVI_GAP))
          EXPECT_EQ(line_ends().unheld, 0u) << text();
+      /* every pixel program keeps the internal values over words that are not descheduled after
+       * (s2_ireg_nosched; SGX_COMPILER_DEBUG2=noiregnosched left as it was) */
+      if (ok && b.shader->info.stage == MESA_SHADER_FRAGMENT &&
+          !((opts.debug2 | sgx_debug2_env()) & SGX_DBG2_NO_IREG_NOSCHED)) {
+         for (const std::string &h : ireg_deschedule_hazards(text()))
+            ADD_FAILURE() << "DESCHEDULE " << h << "\n" << text();
+      }
       /* SGX2_TEST_CODE=FILE: the words, "hi lo" a line, for tools/usc/usse_sim.py */
       if (ok && getenv("SGX2_TEST_CODE")) {
          FILE *f = fopen(getenv("SGX2_TEST_CODE"), "w");
@@ -466,6 +474,85 @@ vertex_movi_hazards(const std::string &text)
       }
       prev_op = "movi";
       k = j;
+   }
+   return hazards;
+}
+
+/*
+ * The deschedule hazard (tools/usc/usse_sim.py ireg_deschedule_hazards): the internal registers
+ * do not survive a deschedule, and the task may be descheduled after any word without a nosched
+ * bit, so every word from one that writes an internal register up to the last word reading that
+ * value (a movi's run excepted) must carry one: "nosched", h11 in class 0x03, h9_11's top bit in
+ * class 0x01. Returns one description per word over a life without it.
+ */
+#define IREG_PAIR_FIRST_REG 120u
+#define IREG_COUNT 4u
+#define IREG_C01_H11_FLAG 4u
+
+static bool
+ireg_has_nosched(const std::string &line)
+{
+   const size_t br = line.find('[');
+   const std::string f = br == std::string::npos ? "" : line.substr(br);
+   if (f.find("nosched") != std::string::npos || f.find("h11=1") != std::string::npos)
+      return true;
+   const size_t at = f.find("h9_11=");
+   return at != std::string::npos && (strtoul(f.c_str() + at + 6, NULL, 10) & IREG_C01_H11_FLAG);
+}
+
+/* the internal register a word writes (a movi's, a four-lane or class 0x03 word's r120 + 2n), or -1 */
+static int
+ireg_written(const std::string &line)
+{
+   unsigned n = 0;
+   if (is_movi_line(line, &n))
+      return (int)n;
+   const std::string op = op_of(line);
+   const size_t sp = line.find(' ');
+   unsigned r = 0;
+   if (sp == std::string::npos || sscanf(line.c_str() + sp, " r%u", &r) != 1 ||
+       r < IREG_PAIR_FIRST_REG || (r - IREG_PAIR_FIRST_REG) / 2 >= IREG_COUNT)
+      return -1;
+   const bool four = (op == "fmul" || op == "fadd" || op == "fsub" || op == "fmax" || op == "fmin") &&
+                     (line.find("h9_11=3") != std::string::npos ||
+                      line.find("h9_11=7") != std::string::npos);
+   if (four || op == "fmad4" || op == "fmul4" || op == "fadd4")
+      return (int)((r - IREG_PAIR_FIRST_REG) / 2);
+   return -1;
+}
+
+static std::vector<std::string>
+ireg_deschedule_hazards(const std::string &text)
+{
+   std::vector<std::string> lines;
+   for (size_t at = 0; at < text.size();) {
+      size_t nl = text.find('\n', at);
+      std::string l = text.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+      if (!op_of(l).empty())
+         lines.push_back(l);
+      if (nl == std::string::npos)
+         break;
+      at = nl + 1;
+   }
+   std::vector<std::string> hazards;
+   for (size_t a = 0; a < lines.size(); a++) {
+      const int n = ireg_written(lines[a]);
+      if (n < 0)
+         continue;
+      size_t last = a;
+      for (size_t b = a + 1; b < lines.size(); b++) {
+         if (reads_internal(lines[b], (unsigned)n))
+            last = b;
+         if (ireg_written(lines[b]) == n)
+            break;
+      }
+      for (size_t c = a; c < last; c++) {
+         const std::string op = op_of(lines[c]);
+         if (op == "movi" || op == "fa440700" || ireg_has_nosched(lines[c]))
+            continue;
+         hazards.push_back("word " + std::to_string(c) + ": " + op + " without nosched while i" +
+                           std::to_string(n) + " (word " + std::to_string(a) + ") is still to be read");
+      }
    }
    return hazards;
 }
@@ -7090,6 +7177,11 @@ TEST_F(sgx2_iregs_order_test, last_factor_any_lanes)
 #define CHAIN_OPS_MIN 2u
 #define CHAIN_OPS_SPREAD 4u
 #define CHAIN_OP_KINDS 4u
+/* and the chain's value times the reciprocal of one lane (sgx2_iregs_rcp_chain_test): a scalar word
+ * with no nosched bit among the internal values' lives */
+#define CHAIN_OP_KINDS_RCP 5u
+#define CHAIN_RCP_OPS_MIN 6u
+#define CHAIN_RCP_OPS_SPREAD 10u
 #define CHAIN_LEAF_KINDS 4u
 #define CHAIN_SWIZZLE_KINDS 3u
 /* a linear congruential step (the C standard's example rand) */
@@ -7102,6 +7194,8 @@ class sgx2_iregs_chain_test : public sgx2_compile_test,
                               public ::testing::WithParamInterface<unsigned> {
  protected:
    unsigned state = 0;
+   unsigned op_kinds = CHAIN_OP_KINDS;
+   unsigned ops_min = CHAIN_OPS_MIN, ops_spread = CHAIN_OPS_SPREAD;
 
    void chain();
 
@@ -7145,14 +7239,15 @@ void sgx2_iregs_chain_test::chain()
    nir_def *v[2] = {nir_load_var(&b, varying("a", COLOUR_COMPS, VARYING_SLOT_VAR0)),
                     nir_load_var(&b, varying("c", COLOUR_COMPS, VARYING_SLOT_VAR1))};
    nir_def *p = v[0];
-   const unsigned ops = CHAIN_OPS_MIN + pick(CHAIN_OPS_SPREAD);
+   const unsigned ops = ops_min + pick(ops_spread);
    for (unsigned i = 0; i < ops; i++) {
       nir_def *x = swizzled(p), *y = leaf(v);
-      switch (pick(CHAIN_OP_KINDS)) {
+      switch (pick(op_kinds)) {
       case 0: p = nir_fmul(&b, x, y); break;
       case 1: p = nir_fadd(&b, x, y); break;
       case 2: p = nir_fsub(&b, y, x); break;
-      default: p = pick(2) ? nir_ffma(&b, x, y, leaf(v)) : nir_ffma(&b, y, leaf(v), x); break;
+      case 3: p = pick(2) ? nir_ffma(&b, x, y, leaf(v)) : nir_ffma(&b, y, leaf(v), x); break;
+      default: p = nir_fmul(&b, x, nir_frcp(&b, nir_channel(&b, y, pick(COLOUR_COMPS)))); break;
       }
    }
    colour(p);
@@ -7172,6 +7267,22 @@ TEST_P(sgx2_iregs_chain_test, compiles_as_the_driver_does)
 }
 
 INSTANTIATE_TEST_SUITE_P(seeds, sgx2_iregs_chain_test, ::testing::Range(0u, CHAIN_SEEDS));
+
+/* the chains with reciprocals among them, as the driver compiles them: every word over an internal
+ * value's life is held (compile()'s deschedule check). A word with no nosched bit that a run of
+ * lives meets is moved out of the whole run (s2_ireg_chain) */
+class sgx2_iregs_rcp_chain_test : public sgx2_iregs_chain_test {};
+
+TEST_P(sgx2_iregs_rcp_chain_test, held_as_the_driver_compiles_it)
+{
+   op_kinds = CHAIN_OP_KINDS_RCP;
+   ops_min = CHAIN_RCP_OPS_MIN;
+   ops_spread = CHAIN_RCP_OPS_SPREAD;
+   driver_options();
+   chain();
+}
+
+INSTANTIATE_TEST_SUITE_P(seeds, sgx2_iregs_rcp_chain_test, ::testing::Range(0u, CHAIN_SEEDS));
 /* chains that end in class 0x03 pair words which can write the value in its planned order (of
  * the seeds above, those that end in them keep the value in its own) */
 INSTANTIATE_TEST_SUITE_P(fmad_order, sgx2_iregs_chain_test,

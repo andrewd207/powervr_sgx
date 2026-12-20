@@ -512,6 +512,10 @@ enum sgx_debug2 {
    /* USSE2: a copy is folded into the word that made its value even when one lane of it then reads
     * the register the other lane writes, as before (s2_coal_lane_clash), to measure that form */
    SGX_DBG2_COAL_CROSS_LANE = BITFIELD64_BIT(32),
+   /* USSE2: a word with no nosched bit is moved out of the one internal value's life it is in, as
+    * before, not out of the whole run of lives that meet it (s2_ireg_chain); a word moved into the
+    * next life of a chain then went back and forth until the move count ran out, and stayed */
+   SGX_DBG2_IREG_ONE_LIFE = BITFIELD64_BIT(35),
 };
 
 static inline bool

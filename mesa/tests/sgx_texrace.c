@@ -18,6 +18,8 @@
  *       partial  glTexSubImage2D of one of CELLS x CELLS cells a frame; each cell keeps its colour
  *       shared   as sub, the frames drawn in turns by two contexts that share the texture
  *       inframe  INFRAME_UPDATES updates a frame, a column of the target drawn after each
+ *       freed    as inframe, each update a new texture, deleted once its column is drawn: what the
+ *                frame being recorded reads must not be given to the next one
  *       cube     the six faces' level 0 of a mipmapped cube map, sampled without mipmapping
  *       vertex   as sub, the texture read by the vertex program alone (vertex texture fetch)
  *       depth    as sub, a depth texture
@@ -28,7 +30,7 @@
  *   glGenerateMipmap after each change.
  * finish: glFinish before each change, which must pass whatever the driver does: the control.
  *
- * Prints wrong frames and pixels, and the ms a frame (the change, the draw and the flush, and the
+ * Prints wrong frames and pixels, the ms a frame of the texture calls alone, and the ms a frame (the change, the draw and the flush, and the
  * wait for the last, without the read-back); exit 0 when every pixel of every frame is right.
  *
  * Build: zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -O2 -I<mesa>/include sgx_texrace.c
@@ -60,10 +62,10 @@
 #define MAX_PX            2048
 #define EXIT_SETUP        2
 
-enum mode { MODE_SUB, MODE_IMAGE, MODE_PARTIAL, MODE_SHARED, MODE_INFRAME, MODE_CUBE,
+enum mode { MODE_SUB, MODE_IMAGE, MODE_PARTIAL, MODE_SHARED, MODE_INFRAME, MODE_CUBE, MODE_FREED,
             MODE_VERTEX, MODE_DEPTH, MODE_DEPTHRT, N_MODES };
 static const char *const mode_names[N_MODES] = {"sub", "image", "partial", "shared", "inframe", "cube",
-                                                 "vertex", "depth", "depthrt"};
+                                                 "freed", "vertex", "depth", "depthrt"};
 
 static const char vs_src[] =
    "attribute vec4 a;\n"
@@ -136,6 +138,7 @@ static unsigned tex_px = TEX_PX_DEFAULT, target_px = TARGET_PX_DEFAULT;
 static unsigned frames = FRAMES_DEFAULT, flight = FLIGHT_DEFAULT, layers = LAYERS_DEFAULT;
 static bool finish_first, clamp, mips;
 static enum mode mode;
+static double upload_ms; /* in the texture calls */
 static uint8_t *texels, *pixels;
 static GLuint tex;
 static GLuint fbos[CONTEXTS_MAX][FLIGHT_MAX];
@@ -382,7 +385,7 @@ want_version(unsigned x, unsigned y, unsigned f)
 {
    if (mode == MODE_PARTIAL)
       return cell_version(y * CELLS / target_px * CELLS + x * CELLS / target_px, f);
-   if (mode == MODE_INFRAME)
+   if (mode == MODE_INFRAME || mode == MODE_FREED)
       return f * INFRAME_UPDATES + x * INFRAME_UPDATES / target_px + 1;
    return f + 1;
 }
@@ -403,6 +406,7 @@ static void
 frame_draw(unsigned f)
 {
    const unsigned c = mode == MODE_SHARED ? f % CONTEXTS_MAX : 0;
+   double t;
    GLfloat v[QUAD_VERTS][4];
 
    if (mode == MODE_SHARED) {
@@ -421,18 +425,24 @@ frame_draw(unsigned f)
    case MODE_VERTEX:
    case MODE_DEPTH:
       fill(f + 1, tex_px * tex_px);
+      t = now_ms();
       glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex_px, tex_px, tex_format(), tex_type(), texels);
+      upload_ms += now_ms() - t;
       break;
    case MODE_IMAGE:
       fill(f + 1, tex_px * tex_px);
+      t = now_ms();
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tex_px, tex_px, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+      upload_ms += now_ms() - t;
       break;
    case MODE_PARTIAL: {
       const unsigned cell = f % (CELLS * CELLS), px = tex_px / CELLS;
 
       fill(f + 1, px * px);
+      t = now_ms();
       glTexSubImage2D(GL_TEXTURE_2D, 0, cell % CELLS * px, cell / CELLS * px, px, px, GL_RGBA,
                       GL_UNSIGNED_BYTE, texels);
+      upload_ms += now_ms() - t;
       break;
    }
    case MODE_CUBE:
@@ -441,6 +451,19 @@ frame_draw(unsigned f)
          glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, 0, 0, tex_px, tex_px, GL_RGBA,
                          GL_UNSIGNED_BYTE, texels);
       break;
+   case MODE_FREED:
+      for (unsigned i = 0; i < INFRAME_UPDATES; i++) {
+         fill(f * INFRAME_UPDATES + i + 1, tex_px * tex_px);
+         glDeleteTextures(1, &tex);
+         glGenTextures(1, &tex);
+         glBindTexture(GL_TEXTURE_2D, tex);
+         texture_params();
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tex_px, tex_px, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+         quad(v, i, INFRAME_UPDATES);
+         draw(v);
+      }
+      glFlush();
+      return;
    case MODE_INFRAME:
       for (unsigned i = 0; i < INFRAME_UPDATES; i++) {
          fill(f * INFRAME_UPDATES + i + 1, tex_px * tex_px);
@@ -474,7 +497,7 @@ main(int argc, char **argv)
       if (!strcmp(argv[1], mode_names[m]))
          mode = m;
    if (mode == N_MODES) {
-      printf("usage: sgx_texrace sub|image|partial|shared|inframe|cube|vertex|depth|depthrt [tex=N] [target=N] [frames=N] "
+      printf("usage: sgx_texrace sub|image|partial|shared|inframe|cube|freed|vertex|depth|depthrt [tex=N] [target=N] [frames=N] "
              "[flight=N] [layers=N] [clamp] [mips] [finish]\n");
       return EXIT_SETUP;
    }
@@ -499,8 +522,8 @@ main(int argc, char **argv)
       return EXIT_SETUP;
    }
    if (tex_px < CELLS || tex_px > MAX_PX || target_px < INFRAME_UPDATES || target_px > MAX_PX ||
-       !frames || !flight || flight > FLIGHT_MAX || !layers || 
-       (mips && (mode == MODE_CUBE || mode == MODE_INFRAME || mode_depth()))) {
+       !frames || !flight || flight > FLIGHT_MAX || !layers ||
+       (mips && (mode == MODE_CUBE || mode == MODE_INFRAME || mode == MODE_FREED || mode_depth()))) {
       printf("a size or count out of range\n");
       return EXIT_SETUP;
    }
@@ -600,8 +623,9 @@ main(int argc, char **argv)
    const GLenum err = glGetError();
 
    printf("RESULT texrace %s tex=%u target=%u flight=%u layers=%u%s%s%s: %s: %u of %u frames wrong, %lu pixels, "
-          "%lu of them another version's (%u frames); %.2f ms/frame; gl error %#x\n",
+          "%lu of them another version's (%u frames); %.2f ms/frame; uploads %.3f ms; gl error %#x\n",
           mode_names[mode], tex_px, target_px, flight, layers, clamp ? " clamp" : "", mips ? " mips" : "", finish_first ? " finish" : "",
-          bad_frames || err ? "FAIL" : "PASS", bad_frames, frames, bad_px, other_px, other_frames, ms / frames, err);
+          bad_frames || err ? "FAIL" : "PASS", bad_frames, frames, bad_px, other_px, other_frames, ms / frames,
+          upload_ms / frames, err);
    return bad_frames || err;
 }

@@ -13,15 +13,18 @@
 struct sgx_context;
 struct sgx_screen;
 
+/* a box of one layer of a level */
+struct sgx_tex_box {
+   uint16_t level, layer, x0, y0, x1, y1;
+};
+
 /* A spare device copy of a texture: it lacks what was written since it was
  * current, the dirty boxes or everything (SGX_ALT_ALL) */
 struct sgx_tex_copy {
    struct sgxws_bo bo;
    uint32_t use_seq;
    unsigned n_dirty;
-   struct {
-      uint16_t level, layer, x0, y0, x1, y1;
-   } dirty[32];
+   struct sgx_tex_box dirty[32];
 };
 
 #define SGX_TEX_SPARES_MAX 15

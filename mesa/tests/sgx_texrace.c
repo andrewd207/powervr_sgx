@@ -24,6 +24,9 @@
  *       vertex   as sub, the texture read by the vertex program alone (vertex texture fetch)
  *       depth    as sub, a depth texture
  *       depthrt  a depth texture that a render of each frame's writes
+ *       units    UNITS textures changed a frame, one a unit, and a cell of the target for each: every unit's
+ *                reads are in the one program, the cell's weights pick its own
+ *       vunits   as units, read by the vertex program
  * flight: 1 to FLIGHT_MAX frames before the read-back (how many the driver queues: SGX_SLOTS).
  * clamp: CLAMP_TO_EDGE, not REPEAT: the SGX544 driver samples such a texture of one level in its rows,
  *   any other 2D one through a twiddled copy. mips: every level, sampled NEAREST_MIPMAP_NEAREST,
@@ -54,6 +57,8 @@
 #define LAYERS_DEFAULT    6
 #define CELLS             4
 #define INFRAME_UPDATES   8
+#define UNITS             (CELLS * CELLS)
+#define UNITS_SRC_BYTES   2048
 #define CUBE_FACES        6
 #define CONTEXTS_MAX      2
 #define QUAD_VERTS        4
@@ -63,9 +68,9 @@
 #define EXIT_SETUP        2
 
 enum mode { MODE_SUB, MODE_IMAGE, MODE_PARTIAL, MODE_SHARED, MODE_INFRAME, MODE_CUBE, MODE_FREED,
-            MODE_VERTEX, MODE_DEPTH, MODE_DEPTHRT, N_MODES };
+            MODE_VERTEX, MODE_DEPTH, MODE_DEPTHRT, MODE_UNITS, MODE_VUNITS, N_MODES };
 static const char *const mode_names[N_MODES] = {"sub", "image", "partial", "shared", "inframe", "cube",
-                                                 "freed", "vertex", "depth", "depthrt"};
+                                                 "freed", "vertex", "depth", "depthrt", "units", "vunits"};
 
 static const char vs_src[] =
    "attribute vec4 a;\n"
@@ -140,7 +145,8 @@ static bool finish_first, clamp, mips;
 static enum mode mode;
 static double upload_ms; /* in the texture calls */
 static uint8_t *texels, *pixels;
-static GLuint tex;
+static GLuint tex, unit_tex[UNITS];
+static GLint weights_loc;
 static GLuint fbos[CONTEXTS_MAX][FLIGHT_MAX];
 static GLuint prog, z_prog, z_fbo; /* (the depth texture's own render: depthrt) */
 
@@ -148,6 +154,12 @@ static bool
 mode_depth(void)
 {
    return mode == MODE_DEPTH || mode == MODE_DEPTHRT;
+}
+
+static bool
+mode_units(void)
+{
+   return mode == MODE_UNITS || mode == MODE_VUNITS;
 }
 
 static double
@@ -220,6 +232,24 @@ program(const char *vs, const char *fs)
    return p;
 }
 
+/* units: the program that reads every unit, in its fragment or its vertex shader */
+static GLuint
+units_program(void)
+{
+   const bool vertex = mode == MODE_VUNITS;
+   char src[UNITS_SRC_BYTES];
+   int n = snprintf(src, sizeof(src), "%suniform sampler2D s[%d];\nuniform vec4 w[%d];\n%s",
+                    vertex ? "attribute vec4 a;\nvarying vec4 c;\n" : "precision highp float;\nvarying vec2 v;\n",
+                    UNITS, UNITS / 4,
+                    vertex ? "void main() {\n   vec2 v = a.zw;\n   gl_Position = vec4(a.xy, 0.0, 1.0);\n   c = vec4(0.0);\n"
+                           : "void main() {\n   vec4 c = vec4(0.0);\n");
+
+   for (unsigned u = 0; u < UNITS; u++)
+      n += snprintf(src + n, sizeof(src) - n, "   c += texture2D(s[%u], v) * w[%u].%c;\n", u, u / 4, "xyzw"[u % 4]);
+   snprintf(src + n, sizeof(src) - n, vertex ? "}\n" : "   gl_FragColor = vec4(c.rgb, 1.0);\n}\n");
+   return vertex ? program(src, fs_vertex_src) : program(vs_src, src);
+}
+
 /* a context's program, state and targets (FBOs aren't shared, programs' state is set once each) */
 static void
 context_init(unsigned c)
@@ -230,9 +260,18 @@ context_init(unsigned c)
                     : mode_depth()         ? fs_depth_src
                                            : fs_whole_src;
 
-   prog = program(mode == MODE_VERTEX ? vs_fetch_src : vs_src, fs);
+   prog = mode_units() ? units_program() : program(mode == MODE_VERTEX ? vs_fetch_src : vs_src, fs);
    glUseProgram(prog);
-   glUniform1i(glGetUniformLocation(prog, "s"), 0);
+   if (mode_units()) {
+      GLint samplers[UNITS];
+
+      for (unsigned u = 0; u < UNITS; u++)
+         samplers[u] = u;
+      glUniform1iv(glGetUniformLocation(prog, "s"), UNITS, samplers);
+      weights_loc = glGetUniformLocation(prog, "w");
+   } else {
+      glUniform1i(glGetUniformLocation(prog, "s"), 0);
+   }
    glViewport(0, 0, target_px, target_px);
    glEnableVertexAttribArray(0);
    glEnable(GL_BLEND);
@@ -330,6 +369,19 @@ texture_init(void)
       glGenerateMipmap(GL_TEXTURE_2D);
 }
 
+static void
+units_init(void)
+{
+   fill(0, tex_px * tex_px);
+   glGenTextures(UNITS, unit_tex);
+   for (unsigned u = 0; u < UNITS; u++) {
+      glActiveTexture(GL_TEXTURE0 + u);
+      glBindTexture(GL_TEXTURE_2D, unit_tex[u]);
+      texture_params();
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tex_px, tex_px, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+   }
+}
+
 /* the whole target's quad, or column i of n */
 static void
 quad(GLfloat v[QUAD_VERTS][4], unsigned i, unsigned n)
@@ -385,6 +437,8 @@ want_version(unsigned x, unsigned y, unsigned f)
 {
    if (mode == MODE_PARTIAL)
       return cell_version(y * CELLS / target_px * CELLS + x * CELLS / target_px, f);
+   if (mode_units())
+      return f * UNITS + y * CELLS / target_px * CELLS + x * CELLS / target_px + 1;
    if (mode == MODE_INFRAME || mode == MODE_FREED)
       return f * INFRAME_UPDATES + x * INFRAME_UPDATES / target_px + 1;
    return f + 1;
@@ -464,6 +518,28 @@ frame_draw(unsigned f)
       }
       glFlush();
       return;
+   case MODE_UNITS:
+   case MODE_VUNITS:
+      for (unsigned u = 0; u < UNITS; u++) {
+         fill(f * UNITS + u + 1, tex_px * tex_px);
+         glActiveTexture(GL_TEXTURE0 + u);
+         t = now_ms();
+         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex_px, tex_px, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+         upload_ms += now_ms() - t;
+      }
+      for (unsigned u = 0; u < UNITS; u++) {
+         const unsigned row = u / CELLS;
+         GLfloat w[UNITS] = {0};
+
+         w[u] = 1;
+         glUniform4fv(weights_loc, UNITS / 4, w);
+         quad(v, u % CELLS, CELLS);
+         for (unsigned k = 0; k < QUAD_VERTS; k++)
+            v[k][1] = 2.0f * (row + (k >= QUAD_VERTS / 2)) / CELLS - 1.0f;
+         draw(v);
+      }
+      glFlush();
+      return;
    case MODE_INFRAME:
       for (unsigned i = 0; i < INFRAME_UPDATES; i++) {
          fill(f * INFRAME_UPDATES + i + 1, tex_px * tex_px);
@@ -497,7 +573,7 @@ main(int argc, char **argv)
       if (!strcmp(argv[1], mode_names[m]))
          mode = m;
    if (mode == N_MODES) {
-      printf("usage: sgx_texrace sub|image|partial|shared|inframe|cube|freed|vertex|depth|depthrt [tex=N] [target=N] [frames=N] "
+      printf("usage: sgx_texrace sub|image|partial|shared|inframe|cube|freed|vertex|depth|depthrt|units|vunits [tex=N] [target=N] [frames=N] "
              "[flight=N] [layers=N] [clamp] [mips] [finish]\n");
       return EXIT_SETUP;
    }
@@ -523,7 +599,7 @@ main(int argc, char **argv)
    }
    if (tex_px < CELLS || tex_px > MAX_PX || target_px < INFRAME_UPDATES || target_px > MAX_PX ||
        !frames || !flight || flight > FLIGHT_MAX || !layers ||
-       (mips && (mode == MODE_CUBE || mode == MODE_INFRAME || mode == MODE_FREED || mode_depth()))) {
+       (mips && (mode == MODE_CUBE || mode == MODE_INFRAME || mode == MODE_FREED || mode_depth() || mode_units()))) {
       printf("a size or count out of range\n");
       return EXIT_SETUP;
    }
@@ -547,22 +623,28 @@ main(int argc, char **argv)
       }
       context_init(c);
       if (!c) {
-         GLint vertex_units = 0;
+         GLint vertex_units = 0, units = 0;
 
          glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, &vertex_units);
-         if ((mode == MODE_VERTEX && !vertex_units) ||
+         glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
+         if ((mode == MODE_VERTEX && !vertex_units) || (mode == MODE_VUNITS && vertex_units < UNITS) ||
+             (mode == MODE_UNITS && units < UNITS) ||
              (mode_depth() && !strstr((const char *)glGetString(GL_EXTENSIONS), "GL_OES_depth_texture"))) {
             printf("not supported\n");
             return EXIT_SETUP;
          }
-         texture_init();
+         if (mode_units())
+            units_init();
+         else
+            texture_init();
          if (mode == MODE_DEPTHRT)
             z_init();
          glFinish();
       }
    }
    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctxs[0]);
-   glBindTexture(tex_target(), tex);
+   if (!mode_units())
+      glBindTexture(tex_target(), tex);
 
    for (unsigned f0 = 0; f0 < frames; f0 += flight) {
       const unsigned f1 = f0 + flight < frames ? f0 + flight : frames;

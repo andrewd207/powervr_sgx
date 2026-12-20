@@ -1170,22 +1170,56 @@ static struct dma_fence *run_job_split(struct pvrsgx_job *job, struct dma_fence 
 }
 
 /*
+ * The turn a held job has (@ovl.turn, its scheduled fence): what the job whose
+ * scheduled fence is @own must wait for, or NULL when there is none or it is
+ * its own. A turn that was taken, or whose job was killed, has signalled and is
+ * dropped. By context, as the scheduler ignores a wait on the entity's own jobs.
+ */
+static struct dma_fence *ovl_turn_wait(struct pvrsgx_overlap *ovl, const struct dma_fence *own)
+{
+	if (!ovl->turn)
+		return NULL;
+	if (dma_fence_is_signaled(ovl->turn)) {
+		dma_fence_put(ovl->turn);
+		ovl->turn = NULL;
+		return NULL;
+	}
+	return ovl->turn->context == own->context ? NULL : ovl->turn;
+}
+
+/*
  * PVRSGX_OVL_SAME_VM: a job that may overlap waits for the job before it when
  * that one is still running in another VM. Called in the run_job work, just
  * before run_job, so @last_fence and @ovl.last_vm are run_job's own.
+ *
+ * A job so held is the next to run (@ovl.turn): every other job, one that takes
+ * all the credits too, waits until it is scheduled. Without that the running
+ * VM's jobs kept passing it, each a new @last_fence to wait for. It can't
+ * deadlock: the scheduler calls this only once the job's own dependencies have
+ * signalled, so a held job waits for nothing but @last_fence, a job already on
+ * the GPU, which ends or is reset; the jobs that wait for the turn wait for
+ * that one job alone; and a killed job's scheduled fence signals as well.
  */
 static struct dma_fence *pvrsgx_prepare_job(struct drm_sched_job *sched_job,
 					    struct drm_sched_entity *entity)
 {
 	struct pvrsgx_job *job = to_pvrsgx_job(sched_job);
 	struct pvrsgx_device *sdev = job->ctx->sdev;
+	struct dma_fence *own = &sched_job->s_fence->scheduled, *turn;
 
-	if (sdev->ovl.mode != PVRSGX_OVL_SAME_VM || sched_job->credits != PVRSGX_JOB_CREDITS_OVERLAP)
+	if (sdev->ovl.mode != PVRSGX_OVL_SAME_VM)
+		return NULL;
+	turn = ovl_turn_wait(&sdev->ovl, own);
+	if (turn)
+		return dma_fence_get(turn);
+	if (sched_job->credits != PVRSGX_JOB_CREDITS_OVERLAP)
 		return NULL;
 	if (!sdev->last_fence || dma_fence_is_signaled(sdev->last_fence) ||
 	    sdev->ovl.last_vm == job->ctx->vm)
 		return NULL;
 	sdev->ovl.held++;
+	if (!sdev->ovl.turn)
+		sdev->ovl.turn = dma_fence_get(own);
 	return dma_fence_get(sdev->last_fence);
 }
 
@@ -1820,6 +1854,8 @@ void pvrsgx_job_fini(struct pvrsgx_device *sdev)
 	pvrsgx_coredump_fini(sdev);
 	dma_fence_put(sdev->last_fence);
 	sdev->last_fence = NULL;
+	dma_fence_put(sdev->ovl.turn);
+	sdev->ovl.turn = NULL;
 	cpu_latency_fini(&sdev->cpu_latency);
 }
 

@@ -322,6 +322,11 @@ struct pvrsgx_device {
 		 * back to run alone (another VM's 3D in flight).
 		 */
 		u64 overlapped, deferred, held;
+		/**
+		 * @ovl.turn: PVRSGX_OVL_SAME_VM: the scheduled fence of the held job
+		 * that runs next, before any other, or NULL. Of the run_job work alone.
+		 */
+		struct dma_fence *turn;
 	} ovl;
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	/** @dbg_render: The last render submitted, for debugfs "render". */

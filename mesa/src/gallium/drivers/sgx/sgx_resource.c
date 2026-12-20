@@ -1615,6 +1615,14 @@ sgx_resource_vol_store(struct sgx_context *ctx)
    ctx->vol_dirty = false;
 }
 
+/* a 24-bit depth texture of the SGX544's that renders store into too (SGX_DEPTH_RT_TEXTURE) */
+static bool
+sgx544_depth_target_sampled(const struct sgx_resource *res)
+{
+   return sgx_screen(res->base.screen)->core->usse == SGX_USSE2 && res->texture &&
+          (res->base.bind & PIPE_BIND_DEPTH_STENCIL) && sgx544_tex_is_z24(res->base.format);
+}
+
 /* A depth texture a render stored into: the depth is in its ZLS buffer
  * only, so before a draw samples it, the ZLS buffer is read into the CPU
  * copy and level 0's sampled copy is rewritten from it (fbo-depthtex), also
@@ -1623,7 +1631,8 @@ void
 sgx_resource_zls_for_sampling(struct sgx_context *ctx, struct sgx_resource *res)
 {
    if (!(res->zls_stored || res->zls_unsampled) || !res->zls.map ||
-       !res->data || !res->zls_w || !sgx_tex_depth(res->base.format) ||
+       !res->data || !res->zls_w ||
+       !(sgx_tex_depth(res->base.format) || sgx544_depth_target_sampled(res)) ||
        res->base.target != PIPE_TEXTURE_2D || res->base.array_size > 1)
       return;
    zls_sync_for_map(ctx, res);

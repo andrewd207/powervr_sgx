@@ -549,6 +549,12 @@ tex_planes_sampled(enum pipe_format format)
    return format != PIPE_FORMAT_R10G10B10A2_UNORM;
 }
 
+/* SGX_DEPTH_RT_TEXTURE=1: the SGX544's 24-bit depth textures may be rendered into (and with them
+ * OES_depth_texture): the depth a render stored is read back on the CPU and written into the
+ * sampled copy (sgx_resource_zls_for_sampling). Off until the order of the stored depth, taken to
+ * be the SGX545's (sgx_resource.c zls_index), has been read on an SGX544 (tests/sgx_zls_layout.c) */
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_depth_rt_texture, "SGX_DEPTH_RT_TEXTURE", false)
+
 static bool
 sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
                         enum pipe_texture_target target, unsigned sample_count,
@@ -709,7 +715,8 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
     * a format is either a depth buffer or a depth texture, never one texture that is both
     * (st's choice then falls back to the sampler alone, and an FBO with it is incomplete) */
    if (sgx_screen(pscreen)->core->usse == SGX_USSE2 && sgx544_tex_is_z24(format) &&
-       (usage & PIPE_BIND_SAMPLER_VIEW) && (usage & PIPE_BIND_DEPTH_STENCIL))
+       (usage & PIPE_BIND_SAMPLER_VIEW) && (usage & PIPE_BIND_DEPTH_STENCIL) &&
+       !debug_get_option_sgx_depth_rt_texture())
       return false;
    /* textures: the formats with a T1 code (docs/TEX.md); render targets
     * (an imported dma-buf among them: EGLImage, glamor's screen pixmap) are

@@ -1410,8 +1410,8 @@ check_border(struct bench *bb)
 #define BENCH_ZS_TOL     1e-6f
 
 /* a depth/stencil buffer's CPU copy and the buffer its renders load and store (sgx_resource.c
- * zls_write, zls_read): the stencil plane follows a depth plane padded to 32 rows, and a stored
- * depth comes back. 0 or the failures. */
+ * zls_write, zls_read): the stencil plane follows a depth plane padded to 32 rows, a stored depth
+ * comes back, and a depth texture's sampled copy is made again from it. 0 or the failures. */
 static int
 check_stored_depth(struct bench *bb)
 {
@@ -1461,6 +1461,13 @@ check_stored_depth(struct bench *bb)
    for (unsigned i = 0; i < plane; i++)
       ((float *)res->zls.map)[i] = BENCH_ZS_QUARTER;
    res->zls_stored = true;
+   uint32_t gen = res->write_gen544;
+
+   sgx_resource_zls_for_sampling(sgx_context(p), res);
+   if (!res->texture || res->write_gen544 == gen || res->zls_stored) {
+      fprintf(stderr, "sgx_drawbench: stored depth: the sampled copy was not made again\n");
+      fails++;
+   }
    m = p->texture_map(p, zs, 0, PIPE_MAP_READ, &box, &t);
    for (unsigned y = 0; m && y < BENCH_ZS_H; y++)
       for (unsigned x = 0; x < BENCH_ZS_W; x++) {

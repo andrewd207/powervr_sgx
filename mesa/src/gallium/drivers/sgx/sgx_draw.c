@@ -3581,6 +3581,9 @@ sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
    }
    if (sgx_screen(pctx->screen)->core->usse == SGX_USSE2) {
+      for (unsigned i = 0; i < ctx->n_views; i++)
+         if (ctx->views[i] && ctx->views[i]->texture && ctx->views[i]->target != PIPE_BUFFER)
+            sgx_resource_zls_for_sampling(ctx, sgx_resource(ctx->views[i]->texture));
       sgx_draw544_vbo(ctx, info, drawid_offset, indirect, draws, num_draws);
       return;
    }

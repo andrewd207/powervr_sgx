@@ -172,6 +172,32 @@ make_scanout(struct sgx_screen *screen, struct sgx_resource *res)
    }
 }
 
+/* what a texture's new device buffer holds before anything is written to it */
+static void
+tex_start_fill(struct sgx_resource *res)
+{
+   const struct pipe_resource *prsc = &res->base;
+
+   /* the X byte of a format without alpha is read as alpha: 1 from the
+    * start, for a texture rendered into before anything is uploaded */
+   if (!util_format_has_alpha(prsc->format) &&
+       util_format_get_blocksize(prsc->format) == 4 &&
+       !sgx_tex_word32(prsc->format))
+      memset(res->bo.map, 0xff, sgx_tex_size(prsc));
+   /* R8 and RG8 as RGBA8 (sgx_tex_bpp): (0, 0, 0, 255) until written, the
+    * B and A a render into them leaves alone */
+   if (sgx_tex_bpp(prsc->format) != util_format_get_blocksize(prsc->format) &&
+       !sgx_tex_word32(prsc->format)) {
+      /* (the size and the word once: X makes these per glyph mask, #36) */
+      size_t n = sgx_tex_size(prsc) / 4;
+      uint32_t a = util_format_is_pure_integer(prsc->format) ? 0x01000000
+                                                             : 0xff000000;
+
+      for (size_t i = 0; i < n; i++)
+         res->bo.map[i] = a;
+   }
+}
+
 static struct pipe_resource *
 sgx_resource_create(struct pipe_screen *pscreen,
                     const struct pipe_resource *templ)
@@ -280,25 +306,7 @@ sgx_resource_create(struct pipe_screen *pscreen,
                       (int64_t)align(MAX2(sgx_tex_size(prsc), 1), 4096));
       res->texture = true;
       res->tail_from = templ->last_level;
-      /* the X byte of a format without alpha is read as alpha: 1 from the
-       * start, for a texture rendered into before anything is uploaded */
-      if (!util_format_has_alpha(templ->format) &&
-          util_format_get_blocksize(templ->format) == 4 &&
-          !sgx_tex_word32(templ->format))
-         memset(res->bo.map, 0xff, sgx_tex_size(prsc));
-      /* R8 and RG8 as RGBA8 (sgx_tex_bpp): (0, 0, 0, 255) until written, the
-       * B and A a render into them leaves alone */
-      if (sgx_tex_bpp(templ->format) !=
-             util_format_get_blocksize(templ->format) &&
-          !sgx_tex_word32(templ->format)) {
-         /* (the size and the word once: X makes these per glyph mask, #36) */
-         size_t n = sgx_tex_size(prsc) / 4;
-         uint32_t a = util_format_is_pure_integer(templ->format) ? 0x01000000
-                                                                 : 0xff000000;
-
-         for (size_t i = 0; i < n; i++)
-            res->bo.map[i] = a;
-      }
+      tex_start_fill(res);
       sgx_tex_update_fprint(res);
       res->cube0_fprint = res->content_fprint;
       if (t0)
@@ -732,7 +740,8 @@ spare_in_frame(struct sgx_screen *screen, struct sgx_resource *res)
 static bool
 in_frame(struct sgx_screen *screen, struct sgx_resource *res)
 {
-   return screen->hw && sgxws_bo_valid(&res->bo) &&
+   /* (a texture's copies can be read when its own buffer isn't there) */
+   return screen->hw && (res->texture || sgxws_bo_valid(&res->bo)) &&
           (res->use_seq == sgxws_next_seq(screen->hw) ||
            res->shadow544_seq == sgxws_next_seq(screen->hw) ||
            res->cube0_seq == sgxws_next_seq(screen->hw) || spare_in_frame(screen, res));
@@ -741,7 +750,7 @@ in_frame(struct sgx_screen *screen, struct sgx_resource *res)
 static void
 resource_free(struct sgx_screen *screen, struct sgx_resource *res)
 {
-   if (sgxws_bo_valid(&res->bo)) {
+   if (res->texture || sgxws_bo_valid(&res->bo)) {
       simple_mtx_lock(&screen->lock);
       /* The frame recording into it goes now; one that samples it was
        * submitted before this (sgx_resource_destroy), or goes now at

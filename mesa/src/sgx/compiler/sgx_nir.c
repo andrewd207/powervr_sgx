@@ -4796,6 +4796,28 @@ usse2_bool_exact(nir_def *d)
    }
 }
 
+/* fabs(fneg(x)) and fabs(fabs(x)) are fabs(x): the truncation's fabs lands on a converted
+ * boolean's fneg after the last algebraic pass, and the backend reads one modifier on a source,
+ * not a modifier of a modifier */
+static bool
+usse2_abs_of_mod_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_fabs)
+      return false;
+   nir_instr *i = nir_def_instr(alu->src[0].src.ssa);
+   if (i->type != nir_instr_type_alu ||
+       (nir_instr_as_alu(i)->op != nir_op_fneg && nir_instr_as_alu(i)->op != nir_op_fabs))
+      return false;
+   nir_alu_instr *in = nir_instr_as_alu(i);
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *x = nir_ssa_for_alu_src(b, in, 0);
+   unsigned swiz[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned k = 0; k < alu->def.num_components; k++)
+      swiz[k] = alu->src[0].swizzle[k];
+   nir_def_replace(&alu->def, nir_fabs(b, nir_swizzle(b, x, swiz, alu->def.num_components)));
+   return true;
+}
+
 /* how far back usse2_may_be_inf() looks */
 #define USSE2_INF_DEPTH 6u
 
@@ -5211,6 +5233,9 @@ sgx_lower(struct sgx_ctx *c)
                nir_metadata_control_flow, NULL);
    if (c->opts->usse2)
       NIR_PASS(_, s, nir_shader_alu_pass, usse2_ftrunc_instr,
+               nir_metadata_control_flow, NULL);
+   if (c->opts->usse2)
+      NIR_PASS(_, s, nir_shader_alu_pass, usse2_abs_of_mod_instr,
                nir_metadata_control_flow, NULL);
    /* (after the bool lowering: bcsel is fcsel on a 1.0 / 0.0 float there) */
    if (c->opts->usse2)

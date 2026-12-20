@@ -2809,6 +2809,16 @@ TEST_F(sgx2_compile_test, select_of_finite_arms_is_not_clamped)
    EXPECT_EQ(s.find("fmin"), std::string::npos) << s;
 }
 
+/* float(int(b)) of a boolean: the truncation's fabs on the boolean's fneg */
+TEST_F(sgx2_compile_test, abs_of_a_negated_boolean)
+{
+   nir_def *x = nir_load_var(&b, varying("x", 4, VARYING_SLOT_VAR0));
+   nir_def *n = nir_ineg(&b, nir_b2i32(&b, nir_flt(&b, x, nir_imm_vec4(&b, 1, 2, 3, 4))));
+
+   colour(nir_i2f32(&b, nir_f2i32(&b, nir_i2f32(&b, n))));
+   ASSERT_TRUE(compile()) << out.log;
+}
+
 /* the lines from the program's first up to its dependent read that have skipinv and write pa0 */
 static unsigned
 skipped_coordinate_writes(const std::string &s)

@@ -1450,6 +1450,16 @@ sgx544_ispa(unsigned dcmp, bool depth_write)
 }
 
 uint32_t
+sgx544_ispb(int factor, int units)
+{
+   factor = CLAMP(factor, SGX544_ISPB_OFFSET_VAL_MIN, SGX544_ISPB_OFFSET_VAL_MAX);
+   units = CLAMP(units, SGX544_ISPB_OFFSET_VAL_MIN, SGX544_ISPB_OFFSET_VAL_MAX);
+   return SGX544_OBJ_ISP_RAW_B_CLEAR |
+          FIELD_PREP(SGX544_ISPB_FACTOR_MASK, (uint32_t)factor & SGX544_ISPB_OFFSET_VAL_MASK) |
+          FIELD_PREP(SGX544_ISPB_UNITS_MASK, (uint32_t)units & SGX544_ISPB_OFFSET_VAL_MASK);
+}
+
+uint32_t
 sgx544_ispa_pass(unsigned dcmp, bool depth_write, unsigned pass_type)
 {
    return (sgx544_ispa(dcmp, depth_write) & ~SGX544_ISPA_PASS_TYPE_MASK) |

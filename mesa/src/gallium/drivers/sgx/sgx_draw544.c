@@ -505,9 +505,7 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
       };
 
       sgx_draw_build_state(ctx, &st);
-      /* glPolygonOffset, per draw on this core: its whole numbers ride with the draw's state, for
-       * the depth-bias probe (sgx_frame544_rec.c SGX544_PROBE_DBIAS); the state word that applies
-       * them is not known yet, so nothing is offset */
+      /* glPolygonOffset, per draw on this core, in whole numbers (sgx544_ispb) */
       if (ctx->rasterizer) {
          int factor, units;
 

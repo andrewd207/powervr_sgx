@@ -126,10 +126,6 @@ sgx544_debug_pctl_clear(void)
 #define SGX544_DRAW_ISPA_ENV "SGX544_DRAW_ISPA"
 /* SGX544_DRAW_ISPB=<hex>: a debug override of every draw's ISP B word */
 #define SGX544_DRAW_ISPB_ENV "SGX544_DRAW_ISPB"
-/* SGX544_PROBE_DBIAS=1: the depth-bias probe: a glPolygonOffset draw (sgxws_state.depth_bias)
- * gets ISPB b23, the SGX545's per-object bias enable (sgx544-a31.md, "Spec answers", Q3), for
- * the module's probe_0424 to scale; off, no draw has it */
-#define SGX544_PROBE_DBIAS_ENV "SGX544_PROBE_DBIAS"
 /* Probe tools for a line or point draw (sgx544-a31.md "Points and lines"):
  * SGX544_DRAW_OBJTYPE=<n> its ISP A object type, SGX544_DRAW_VDM_PRIM=<n> its VDM primitive,
  * SGX544_DRAW_OUTSEL_PSIZE=<hex> the output select bits that say the point size follows */
@@ -1903,9 +1899,9 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
             r->isp.ref[f] = st->stencil_ref[f];
          }
       }
+      if (st->depth_bias)
+         r->isp.ispb = sgx544_ispb((int)st->bias_factor, st->bias_units);
       /* (lines and points are not culled) */
-      if (st->depth_bias && getenv(SGX544_PROBE_DBIAS_ENV))
-         r->isp.ispb |= SGX544_ISPB_DEPTH_BIAS_PROBE_FLAG;
       r->cull = d->prim == SGXWS_TRIANGLES ? mte_cull(st) : SGX544_TA_BLOCK_MTE_CULL_VAL_NONE;
       sgx544_ta_viewport(st->vp_scale, st->vp_translate, r->viewport);
    } else {

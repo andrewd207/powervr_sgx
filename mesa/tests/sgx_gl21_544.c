@@ -28,8 +28,7 @@
  *   tex3d     3D textures: the nearest slice, two mixed, r repeated, and s at its edge for each wrap
  *   polymode  glPolygonMode: GL_LINE draws a quad's outline with no diagonal and a triangle
  *             strip's with it, GL_POINT its corners alone, and GL_FILL again fills
- *   dbias     the depth-bias probe: prints which of two quads wins per cell and depth step
- *             (glPolygonOffset units -64, +64, factor -4, +4); never fails
+ *   polyoffset  glPolygonOffset: units and factor, each way, by how much, and off again after
  *
  * Prints each wrong cell and one RESULT line; exit 0 when every cell is right and no GL error
  * was raised.
@@ -75,11 +74,9 @@
 #define G21_ZLS_STENCIL_MASK 0xff
 /* the depth-bias probe: its rows, the base window depth, the sloped cells' depth change across
  * a cell, and the offsets (units, factor) its cells use */
-#define G21_DBIAS_ROWS   8
-#define G21_DBIAS_DEPTH  0.5f
-#define G21_DBIAS_SLOPE  0.0625f
-#define G21_DBIAS_UNITS  64.0f
-#define G21_DBIAS_FACTOR 4.0f
+#define G21_PO_DEPTH 0.5f
+#define G21_PO_SLOPE 0.0625f /* over a cell */
+#define G21_PO_STEPS 3
 /* the 3D texture case's textures, texels a side */
 #define G21_3D_SIZE 4
 /* the stipple case's pattern: its rows and columns, and the bytes of a row */
@@ -125,6 +122,7 @@
    X(void, glEnable, (GLenum))                                                                 \
    X(void, glDisable, (GLenum))                                                                \
    X(void, glDepthFunc, (GLenum))                                                              \
+   X(void, glDepthMask, (GLboolean))                                                           \
    X(void, glClearDepth, (GLdouble))                                                           \
    X(void, glClearStencil, (GLint))                                                            \
    X(void, glStencilFunc, (GLenum, GLint, GLuint))                                             \
@@ -588,81 +586,70 @@ case_zls(void)
    return 1;
 }
 
-/* the depth-bias probe's rows: row b's red quad is 2^g21_dbias_step_log2[b] farther (window depth,
- * a power of two; row 0 at the same depth) */
-static const int g21_dbias_step_log2[G21_DBIAS_ROWS] = {0, -22, -20, -18, -16, -14, -12, -10};
-/* each cell's glPolygonOffset (factor, units) for the red quads, and whether its quads slope */
-static const float g21_dbias_offset[G21_CELLS][2] = {
-   {0, -G21_DBIAS_UNITS}, {0, G21_DBIAS_UNITS}, {-G21_DBIAS_FACTOR, 0}, {G21_DBIAS_FACTOR, 0}};
-static const int g21_dbias_slope[G21_CELLS] = {0, 0, 1, 1};
-
-/* a quad over cell k and row b, window depth d0 at its left edge and d0 + slope at its right */
+/* a quad over cell k, window depth d0 at its left edge and d0 + slope at its right */
 static void
-dbias_quad(unsigned k, unsigned b, float d0, float slope)
+offset_quad(unsigned k, float d0, float slope)
 {
-   const float y0 = -1.0f + 2.0f * b / G21_DBIAS_ROWS, y1 = -1.0f + 2.0f * (b + 1) / G21_DBIAS_ROWS;
    const float z0 = 2.0f * d0 - 1.0f, z1 = 2.0f * (d0 + slope) - 1.0f;
 
    p_glBegin(GL_QUADS);
-   p_glVertex3f(cell_x(k, 0), y0, z0);
-   p_glVertex3f(cell_x(k, 1), y0, z1);
-   p_glVertex3f(cell_x(k, 1), y1, z1);
-   p_glVertex3f(cell_x(k, 0), y1, z0);
+   p_glVertex3f(cell_x(k, 0), -1, z0);
+   p_glVertex3f(cell_x(k, 1), -1, z1);
+   p_glVertex3f(cell_x(k, 1), 1, z1);
+   p_glVertex3f(cell_x(k, 0), 1, z0);
    p_glEnd();
 }
 
 /*
- * The depth-bias probe (prints, never fails): in each cell and row a green quad at window depth
- * 0.5 (sloped in cells 2 and 3), then a red one with the cell's glPolygonOffset, the row's step
- * farther, depth LESS. Red shows where the bias brought it nearer than the step. Prints a map,
- * one letter a cell per row (R red, G green, ? mixed), row 0 (no step) first.
+ * glPolygonOffset: in each cell a green quad, then a red one with the cell's offset (4 units nearer,
+ * 4 farther, a factor of 1 nearer, 1 farther; the factor's quads slope along x) and depth writes
+ * off, its own depth moved the other way by nothing, half the offset and twice it: red for the first
+ * two, green for the third. Then a blue one without an offset at the green one's depth, which must
+ * lose: a draw's offset does not stay for the next.
  */
 static int
-case_dbias(void)
+case_polyoffset(void)
 {
-   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   static const unsigned char green[3] = {0, G21_FULL, 0}, red[3] = {G21_FULL, 0, 0};
+   static const struct {
+      float factor, units;
+      GLenum func;
+   } t[G21_CELLS] = {{0, -4, GL_LESS}, {0, 4, GL_GREATER}, {-1, 0, GL_LESS}, {1, 0, GL_GREATER}};
+   static const float part[G21_PO_STEPS] = {0.0f, 0.5f, 2.0f};
 
-   p_glClearColor(0, 0, 0, 1);
-   p_glClearDepth(1.0);
-   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
    p_glEnable(GL_DEPTH_TEST);
-   p_glDepthFunc(GL_LESS);
-   for (unsigned k = 0; k < G21_CELLS; k++) {
-      const float slope = g21_dbias_slope[k] ? G21_DBIAS_SLOPE : 0.0f;
-
-      for (unsigned b = 0; b < G21_DBIAS_ROWS; b++) {
-         const float step = b ? ldexpf(1.0f, g21_dbias_step_log2[b]) : 0.0f;
-
-         p_glDisable(GL_POLYGON_OFFSET_FILL);
-         p_glColor3f(0, 1, 0);
-         dbias_quad(k, b, G21_DBIAS_DEPTH, slope);
-         p_glEnable(GL_POLYGON_OFFSET_FILL);
-         p_glPolygonOffset(g21_dbias_offset[k][0], g21_dbias_offset[k][1]);
-         p_glColor3f(1, 0, 0);
-         dbias_quad(k, b, G21_DBIAS_DEPTH + step, slope);
-      }
-   }
-   p_glDisable(GL_POLYGON_OFFSET_FILL);
-   p_glDisable(GL_DEPTH_TEST);
-   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
-   for (unsigned b = 0; b < G21_DBIAS_ROWS; b++) {
-      printf("DBIAS row %u (step 2^%d):", b, g21_dbias_step_log2[b]);
+   p_glClearColor(0, 0, 0, 1);
+   for (unsigned i = 0; i < G21_PO_STEPS; i++) {
+      p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
       for (unsigned k = 0; k < G21_CELLS; k++) {
-         unsigned red = 0, green = 0;
-         const unsigned rows = G21_SIZE_PX / G21_DBIAS_ROWS;
+         /* (a unit here is a float32's step from 0.5 up, 2^-24; the sloped quads lie above it too) */
+         const float slope = t[k].factor != 0 ? G21_PO_SLOPE : 0.0f;
+         const float moved = t[k].units * ldexpf(1.0f, -24) + t[k].factor * slope / G21_CELL_PX;
+         const float base = G21_PO_DEPTH + ldexpf(1.0f, -6);
 
-         for (unsigned y = b * rows + 1; y < (b + 1) * rows - 1; y++)
-            for (unsigned x = k * G21_CELL_PX + G21_BORDER_PX;
-                 x < (k + 1) * G21_CELL_PX - G21_BORDER_PX; x++) {
-               const unsigned char *p = px + (y * G21_SIZE_PX + x) * G21_CHANNELS;
-
-               red += p[0] > G21_FULL / 2;
-               green += p[1] > G21_FULL / 2;
-            }
-         printf(" %c(%u/%u)", !green ? 'R' : !red ? 'G' : '?', red, red + green);
+         p_glDepthFunc(GL_ALWAYS);
+         p_glColor3f(0, 1, 0);
+         offset_quad(k, base, slope);
+         p_glDepthFunc(t[k].func);
+         p_glDepthMask(GL_FALSE);
+         p_glEnable(GL_POLYGON_OFFSET_FILL);
+         p_glPolygonOffset(t[k].factor, t[k].units);
+         p_glColor3f(1, 0, 0);
+         offset_quad(k, base - part[i] * moved, slope);
+         p_glDisable(GL_POLYGON_OFFSET_FILL);
+         p_glColor3f(0, 0, 1);
+         offset_quad(k, base, slope);
+         p_glDepthMask(GL_TRUE);
       }
-      printf("\n");
+      p_glFinish();
+      for (unsigned k = 0; k < G21_CELLS; k++) {
+         char what[40];
+
+         snprintf(what, sizeof(what), "polyoffset moved back %.1f", part[i]);
+         check_cell(what, k, part[i] < 1.0f ? red : green);
+      }
    }
+   p_glDisable(GL_DEPTH_TEST);
    return 1;
 }
 
@@ -1339,8 +1326,8 @@ main(int argc, char **argv)
       ran = case_flat();
    else if (!strcmp(c, "zls"))
       ran = case_zls();
-   else if (!strcmp(c, "dbias"))
-      ran = case_dbias();
+   else if (!strcmp(c, "polyoffset"))
+      ran = case_polyoffset();
    else if (!strcmp(c, "vtf"))
       ran = case_vtf();
    else if (!strcmp(c, "facing"))
@@ -1366,7 +1353,7 @@ main(int argc, char **argv)
    else if (!strcmp(c, "pointcoord"))
       ran = case_pointcoord();
    else {
-      fprintf(stderr, "cases: version quads depthtex shadow flat zls dbias vtf facing twoside "
+      fprintf(stderr, "cases: version quads depthtex shadow flat zls polyoffset vtf facing twoside "
                       "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }

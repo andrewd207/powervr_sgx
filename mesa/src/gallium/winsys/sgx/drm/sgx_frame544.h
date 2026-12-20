@@ -194,6 +194,8 @@ void sgx544_stream(uint32_t isp_va, uint32_t request_base,
                    uint32_t out[SGX544_STREAM_WORDS]);
 /* the ISP A word for a depth compare (SGX544_ISPA_DCMP_VAL_*) and write */
 uint32_t sgx544_ispa(unsigned dcmp, bool depth_write);
+/* a draw's ISP B word: glPolygonOffset's factor and units, clamped to the fields' range */
+uint32_t sgx544_ispb(int factor, int units);
 /* the same with the pass type (SGX544_ISPA_PASS_TYPE_VAL_*) in b25-27 */
 uint32_t sgx544_ispa_pass(unsigned dcmp, bool depth_write, unsigned pass_type);
 /* one triangle, its window sized for temps; false if too many */

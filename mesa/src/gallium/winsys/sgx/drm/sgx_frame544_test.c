@@ -1401,6 +1401,27 @@ test_depth(void)
    };
 
    check("ISPA: no depth test", sgx544_ispa(SGX544_ISPA_DCMP_VAL_ALWAYS, false), 0x01d00200);
+   check("ISPB: no offset", sgx544_ispb(0, 0), 0x0000f000);
+   check("ISPB: factor 4", sgx544_ispb(4, 0), 0x0080f000);
+   check("ISPB: units 1", sgx544_ispb(0, 1), 0x0001f000);
+   check("ISPB: factor -1, units -2", sgx544_ispb(-1, -2), 0x03fef000);
+   check("ISPB: past the range", sgx544_ispb(100, -100), 0x01f0f000);
+   {
+      /* an offset draw's block, then one without: the word is in both and the second is not the
+       * short block that keeps the first's state */
+      uint32_t a[SGX544_TA_BLOCK_WORDS], o[2][SGX544_TA_BLOCK_WORDS_MAX];
+      struct sgx544_isp isp = {.ispa = 0x01d00200, .ispb = sgx544_ispb(-1, -2)};
+
+      sgx544_ta_block((const uint32_t[SGX544_OBJ_PDS_WORDS]){0x11, 0x0801e000, 0x13}, t_viewport, 0, a);
+      sgx544_ta_block_isp(a, &isp, o[0]);
+      isp.ispb = sgx544_ispb(0, 0);
+      sgx544_ta_block_isp(a, &isp, o[1]);
+      check("offset block: header names ISP B", o[0][0], 0xdf43);
+      check("offset block: ISP B", o[0][SGX544_TA_BLOCK_ISPB_WORD], 0x03fef000);
+      check("block after it: ISP B", o[1][SGX544_TA_BLOCK_ISPB_WORD], 0x0000f000);
+      check("block after it: whole",
+            sgx544_ta_block_same_state(o[0], SGX544_TA_BLOCK_WORDS, o[1], SGX544_TA_BLOCK_WORDS), 0);
+   }
    check("ISPA: LESS, write", sgx544_ispa(SGX544_ISPA_DCMP_VAL_LESS, true), 0x00400200);
    check("ISPA: LEQUAL, no write", sgx544_ispa(SGX544_ISPA_DCMP_VAL_LEQUAL, false), 0x00d00200);
    check("ISPA: always, write", sgx544_ispa(SGX544_ISPA_DCMP_VAL_ALWAYS, true), 0x01c00200);

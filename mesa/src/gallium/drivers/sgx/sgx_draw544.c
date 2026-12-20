@@ -319,6 +319,7 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
                  unit, layout, pitch, tex[0], tex[1], tex[2], tex[3]);
          log_sample544(res, ss, true, layout, pitch, NULL);
          ctx->read544[unit] = SGX544_READ_BO;
+         sgx_tex544_rows_used(res);
          *whyp = NULL;
          return true;
       }

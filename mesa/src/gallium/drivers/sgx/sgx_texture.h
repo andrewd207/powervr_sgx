@@ -47,6 +47,8 @@ uint32_t sgx_tex544_shared_shadow(struct sgx_context *ctx, struct sgx_resource *
 /* a cube map with levels, sampled without mipmapping: its level-0 faces alone (SGX544) */
 uint32_t sgx_tex544_cube0(struct sgx_context *ctx, struct sgx_resource *res, const char **why);
 struct sgx_screen;
+/* a shadowed texture's own buffer is used by a render or a sampler (SGX_DEBUG=stats) */
+void sgx_tex544_rows_used(struct sgx_resource *res);
 /* the sampled copies queued renders read after newer ones replaced them: those idle for long
  * go, or all (at teardown). Called with the screen's lock held */
 void sgx_tex544_retired_reap(struct sgx_screen *screen, bool all);

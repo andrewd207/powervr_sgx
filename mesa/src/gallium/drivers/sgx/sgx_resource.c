@@ -265,6 +265,8 @@ sgx_resource_create(struct pipe_screen *pscreen,
        templ->last_level < ARRAY_SIZE(res->level_offset) &&
        (!sgx_tex_depth(templ->format) ||
         (templ->bind & PIPE_BIND_SAMPLER_VIEW))) {
+      const bool rows544 = sgx_tex544_shadowed(prsc);
+      const uint64_t t0 = rows544 && (sgx_drv_debug & SGX_DEBUG_STATS) ? os_time_get_nano() : 0;
       int e;
 
       simple_mtx_lock(&screen->lock);
@@ -273,6 +275,9 @@ sgx_resource_create(struct pipe_screen *pscreen,
       simple_mtx_unlock(&screen->lock);
       if (e)
          goto fail;
+      if (rows544)
+         p_atomic_add(&screen->rows544_bytes,
+                      (int64_t)align(MAX2(sgx_tex_size(prsc), 1), 4096));
       res->texture = true;
       res->tail_from = templ->last_level;
       /* the X byte of a format without alpha is read as alpha: 1 from the
@@ -296,6 +301,8 @@ sgx_resource_create(struct pipe_screen *pscreen,
       }
       sgx_tex_update_fprint(res);
       res->cube0_fprint = res->content_fprint;
+      if (t0)
+         p_atomic_add(&screen->rows544_alloc_ns, os_time_get_nano() - t0);
    }
    return prsc;
 
@@ -755,6 +762,13 @@ resource_free(struct sgx_screen *screen, struct sgx_resource *res)
       sgxws_bo_free(screen->dev, &res->shadow544);
       sgxws_bo_free(screen->dev, &res->srgb16);
       simple_mtx_unlock(&screen->lock);
+      if (res->texture && sgx_tex544_shadowed(&res->base)) {
+         const int64_t bytes = align(MAX2(sgx_tex_size(&res->base), 1), 4096);
+
+         p_atomic_add(&screen->rows544_bytes, -bytes);
+         if (res->rows544_used)
+            p_atomic_add(&screen->rows544_used_bytes, -bytes);
+      }
    }
    if (sgxws_bo_valid(&res->zls)) {
       /* a depth/stencil buffer: the frame storing into it goes now, and the
@@ -992,6 +1006,7 @@ sgx_resource_target(struct sgx_screen *screen, struct sgx_resource *res,
       sgxws_bo_prepare_target(screen->dev,
                               &res->bo); /* (the caller holds the lock) */
       res->rendered |= 1u << level;
+      sgx_tex544_rows_used(res);
       spares_stale(res); /* the render isn't in the spares */
       if (!level)
          res->level0_gen++;
@@ -1746,7 +1761,10 @@ sgx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
                    ptrans->box.x + ptrans->box.width,
                    ptrans->box.y + ptrans->box.height);
       if (ctx->stats.on) {
-         ctx->stats.tex_ns += os_time_get_nano() - t;
+         t = os_time_get_nano() - t;
+         ctx->stats.tex_ns += t;
+         if (sgx_tex544_shadowed(&res->base))
+            p_atomic_add(&sgx_screen(pctx->screen)->rows544_write_ns, t);
          ctx->stats.tex_writes++;
       }
       /* the layer a framebuffer renders into: its stand-in takes the write */

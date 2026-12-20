@@ -870,8 +870,8 @@ sgx_frag_input_comps_read(nir_shader *nir, nir_variable *var)
    return mask & all;
 }
 
-bool
-sgx_pack_varyings(struct sgx_varyings *out, bool pack_shared)
+static bool
+pack_varyings_once(struct sgx_varyings *out, bool pack_shared, bool coord_sets)
 {
    bool fits = true;
    for (unsigned i = 0; i < out->n; i++)
@@ -890,7 +890,6 @@ sgx_pack_varyings(struct sgx_varyings *out, bool pack_shared)
       unsigned idx[ARRAY_SIZE(out->v)];
       /* a set a sampled coordinate has to itself (sgx_varying.coord) */
       bool alone[SGX_MAX_SETS] = {false};
-      const bool coord_sets = !(sgx_debug2_env() & SGX_DBG2_NO_COORD_SET);
       unsigned n = out->n;
 
       for (unsigned i = 0; i < n; i++)
@@ -1018,6 +1017,39 @@ sgx_pack_varyings(struct sgx_varyings *out, bool pack_shared)
       }
    }
    return true;
+}
+
+/* the sets a layout iterates */
+static unsigned
+vary_sets_used(const struct sgx_varyings *v)
+{
+   unsigned n = 0;
+
+   for (unsigned k = 0; k < SGX_MAX_SETS; k++)
+      n += v->set_comps[k] != 0;
+   return n;
+}
+
+/* A sampled coordinate gets a set of its own (sgx_varying.coord) only while the layout still fits:
+ * when it does not, or takes more sets than an SGX544 pixel task iterates, the varyings are packed
+ * again without that rule (nine vec2 coordinates, each a set, are five sets packed two to a set) */
+bool
+sgx_pack_varyings(struct sgx_varyings *out, bool pack_shared)
+{
+   const bool coord_sets = pack_shared && !(sgx_debug2_env() & SGX_DBG2_NO_COORD_SET);
+   struct sgx_varyings *in = coord_sets ? malloc(sizeof(*in)) : NULL;
+
+   if (!in)
+      return pack_varyings_once(out, pack_shared, false);
+   *in = *out;
+   bool ok = pack_varyings_once(out, true, true);
+
+   if (!ok || vary_sets_used(out) > SGX2_PIXEL_SETS_MAX) {
+      *out = *in;
+      ok = pack_varyings_once(out, true, false);
+   }
+   free(in);
+   return ok;
 }
 
 /* ------------------------------------------------------------------------
@@ -1264,6 +1296,7 @@ lower_dep_wrap(nir_shader *s, struct sgx_ctx *c)
    /* the read the PDS samples keeps its coordinate as it is: the texture unit wraps it */
    d.pds = sgx2_pds_merge_pick(c, nir_shader_get_entrypoint(s), &m);
    c->pds_merge_unit = d.pds ? d.pds->texture_index + 1 : 0;
+   c->pds_merged |= d.pds != NULL;
 
    nir_foreach_function_impl (impl, s) {
       nir_foreach_block (blk, impl) {

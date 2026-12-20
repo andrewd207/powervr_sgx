@@ -201,7 +201,7 @@ Two faults were left, both made by the 5 ms wait, and each has its own fix.
 
 **The release lands in a TA.** The first bad list is that of the scene whose kicks the release
 fell into. `UK_XR_RELEASE_BY_HOST=1` builds an image whose render form completes at the end of
-render and never returns the pages; feature bit 18 tells the driver. `scene_release()` returns
+render and never returns the pages; feature bit 9 tells the driver, and one without it refuses. `scene_release()` returns
 them (0x063c = 3, 0x06a4 = 1, a wait for EVENT_STATUS b0, 0x063c = 0):
 
 - before the next hand-over, when that scene's TA has finished and the 3D before it has ended;
@@ -254,7 +254,7 @@ Every place that acknowledges an event another party may wait for, from the code
 | event task: STATUS2 b7, data cache invalidated | the host's invalidate; the driver reads the cores instead (`sgx544_ta_dcu_wait_cores`) | yes, worked around |
 | the 3D's kick and the next scene's start: the same invalidates, the same done bits | either one's wait | no |
 
-`UK_HOST_EVENTS=1` (with `UK_XR_RELEASE_BY_HOST=1`; feature bit 19) covers the first four: the
+`UK_HOST_EVENTS=1` (with `UK_XR_RELEASE_BY_HOST=1`; feature bit 10) covers the first four: the
 dispatcher neither acknowledges nor handles b0, b1, b2, b12 and b13, and the driver takes them
 out of the master's 0x4a58. It replaces `UK_TA_FINISH_CHAIN`. For the last row a TA beside a 3D
 starts only when the microkernel has taken that 3D's kick (`ovl_kick_taken()`).

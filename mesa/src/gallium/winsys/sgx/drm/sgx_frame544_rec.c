@@ -1389,7 +1389,7 @@ s544_draw_bytes(struct sgxws_ctx *c, const struct s544_draw *r, unsigned count,
       b->n_pri = sgx544_primary_iterated(task_w0, r->iters, r->n_iters, b->pri);
       if (!b->n_pri) {
          mesa_loge("sgx: SGX544: a fragment program's %u iterations are out of range "
-                   "(at most %u sets): not drawn", r->n_iters, SGX544_PRIMARY_DOUTIS_MAX);
+                   "(at most %u sets): not drawn", r->n_iters, SGX544_PRIMARY_ITER_DOUTIS_MAX);
          return -EINVAL;
       }
    } else {

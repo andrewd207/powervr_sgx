@@ -206,8 +206,10 @@ sgxws_zls_pixels(uint32_t w, uint32_t h, bool ht)
 #define SGXWS_544_SPILL_ALIGN_BYTES   SGXWS_544_SPILL_BYTES /* to its size: a keyed base is base | offset */
 #define SGXWS_544_SA_READ_WORDS 4u /* T0-T3 of a dependent read's texture state */
 #define SGXWS_544_SA_READS_MAX (SGXWS_544_SA_MAX / SGXWS_544_SA_READ_WORDS)
-/* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_DOUTIS_MAX) */
-#define SGXWS_544_PIXEL_ITERS_MAX 4u
+/* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_ITER_DOUTIS_MAX), and the plain
+ * sets beside a sample merged after them (SGX544_PRIMARY_DOUTIS_MAX: the texture's words follow) */
+#define SGXWS_544_PIXEL_ITERS_MAX  8u
+#define SGXWS_544_MERGED_ITERS_MAX 4u
 /* the textures a pixel task samples, one DOUTI and DOUTT each (SGX544_PDS_SAMPLES_MAX) */
 #define SGXWS_544_SAMPLES_MAX 2u
 struct sgxws_sample544 {

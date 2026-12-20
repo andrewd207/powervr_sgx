@@ -275,19 +275,30 @@ sgx544_douti_word(unsigned set, unsigned comps, bool last)
           SGX544_DOUTI_B26_FLAG | SGX544_DOUTI_B27_FLAG | (last ? SGX544_DOUTI_LAST_FLAG : 0);
 }
 
+uint32_t
+sgx544_douti_movs(unsigned word)
+{
+   const unsigned row = word / SGX544_PDS_ROW_WORDS, place = word % SGX544_PDS_ROW_WORDS;
+   const unsigned next_row = place >= SGX544_PDS_ROW_DS0_WORDS ? row + 1 : row;
+
+   return FIELD_PREP(SGX544_PDS_OP_MASK, SGX544_PDS_OP_VAL_MOVS) |
+          FIELD_PREP(SGX544_PDS_CC_MASK, SGX544_PDS_CC_VAL_ALWAYS) |
+          FIELD_PREP(SGX544_PDS_DOUTI_MOVS_SRC1_ROW_MASK, next_row) |
+          FIELD_PREP(SGX544_PDS_DOUTI_MOVS_SRC2_ROW_MASK, row) |
+          FIELD_PREP(SGX544_PDS_DOUTI_MOVS_WORD_SEL_MASK, place) |
+          FIELD_PREP(SGX544_PDS_DOUTI_MOVS_NEXT_SEL_MASK, (place + 1) % SGX544_PDS_ROW_WORDS) |
+          FIELD_PREP(SGX544_PDS_DOUTI_MOVS_DEST_MASK, SGX544_PDS_DOUTI_MOVS_DEST_VAL_DOUTI);
+}
+
 unsigned
 sgx544_primary_iterated(uint32_t task_w0, const struct sgx544_iter *it, unsigned n,
                         uint32_t out[SGX544_PRIMARY_ITERATED_WORDS])
 {
-   static const uint32_t movs[SGX544_PRIMARY_DOUTIS_MAX] = {
-      SGX544_PDS_RAW_DOUTI_FIRST,
-      SGX544_PDS_RAW_DOUTI_SECOND,
-      SGX544_PDS_RAW_DOUTI_THIRD,
-      SGX544_PDS_RAW_DOUTI_FOURTH,
-   };
    unsigned c = SGX544_PRIMARY_CODE_WORD;
 
-   if (!n || n > SGX544_PRIMARY_DOUTIS_MAX)
+   STATIC_ASSERT(SGX544_PRIMARY_DOUTI_FIRST_WORD + SGX544_PRIMARY_ITER_DOUTIS_MAX <=
+                 SGX544_PDS_ROW_WORDS * SGX544_PRIMARY_DATA_ROWS);
+   if (!n || n > SGX544_PRIMARY_ITER_DOUTIS_MAX)
       return 0;
    memset(out, 0, SGX544_PRIMARY_ITERATED_WORDS * sizeof(*out));
    out[0] = task_w0;
@@ -300,7 +311,8 @@ sgx544_primary_iterated(uint32_t task_w0, const struct sgx544_iter *it, unsigned
          return 0;
       out[SGX544_PRIMARY_DOUTI_FIRST_WORD + k] = douti;
       /* each iteration's registers follow the last's in pa */
-      out[c++] = movs[k] | FIELD_PREP(SGX544_PDS_DOUTI_REGS_MASK, it[k].comps - 1);
+      out[c++] = sgx544_douti_movs(SGX544_PRIMARY_DOUTI_FIRST_WORD + k) |
+                 FIELD_PREP(SGX544_PDS_DOUTI_REGS_MASK, it[k].comps - 1);
    }
    out[c++] = SGX544_PDS_RAW_HALT;
    return c;

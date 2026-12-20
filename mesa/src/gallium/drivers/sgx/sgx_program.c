@@ -5427,7 +5427,7 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
        * texel after them (sgx544_primary_merged) */
       unsigned pa = 0;
 
-      if (out->n_iters - 1 > SGXWS_544_PIXEL_ITERS_MAX)
+      if (out->n_iters - 1 > SGXWS_544_MERGED_ITERS_MAX)
          return "it iterates more than four sets beside a sample";
       for (unsigned k = 0; k + 1 < out->n_iters; k++) {
          const struct sgx_iter_info *it = &out->iters[k];
@@ -5468,7 +5468,7 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
       return NULL;
    }
    if (out->n_iters > SGXWS_544_PIXEL_ITERS_MAX)
-      return "it reads more than four varying sets: the SGX544 pixel task iterates four so far";
+      return "it reads more than eight varying sets: the SGX544 pixel task iterates eight";
    for (unsigned k = 0, pa = 0; k < out->n_iters; k++) {
       const struct sgx_iter_info *it = &out->iters[k];
 

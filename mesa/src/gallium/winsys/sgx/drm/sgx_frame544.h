@@ -85,7 +85,7 @@ struct sgx544_code_heap {
 /* an iterating primary: the same data rows, then the DOUTU, a DOUTI a set
  * and HALT */
 #define SGX544_PRIMARY_ITERATED_WORDS (SGX544_PDS_ROW_WORDS * SGX544_PRIMARY_DATA_ROWS + \
-                                       SGX544_PRIMARY_DOUTIS_MAX + 2u)
+                                       SGX544_PRIMARY_ITER_DOUTIS_MAX + 2u)
 #define SGX544_RGN_WORDS_MAX        (SGX544_RGN_ENTRIES_MAX * SGX544_RGN_ENTRY_WORDS)
 /* The TA's background programs' rows in a render job, as the blit's
  * (RJ_PDS_ROWS); the kernel reads the programs from the block. */
@@ -286,8 +286,11 @@ struct sgx544_iter {
 /* The DOUTI word iterating comps (1-4) components of set (0-15) with no
  * sample, last for the program's last DOUTI; 0 if out of range */
 uint32_t sgx544_douti_word(unsigned set, unsigned comps, bool last);
+/* The MOVS handing the DOUTI whose word is primary data word `word` its word, without its
+ * registers field (SGX544_PDS_DOUTI_REGS_MASK) */
+uint32_t sgx544_douti_movs(unsigned word);
 /* The primary program of a task that iterates n sets (1 to
- * SGX544_PRIMARY_DOUTIS_MAX) into pa0.., each after the last: DOUTU of the
+ * SGX544_PRIMARY_ITER_DOUTIS_MAX) into pa0.., each after the last: DOUTU of the
  * task at task_w0, a DOUTI per set, HALT. Its words, 0 if out of range */
 unsigned sgx544_primary_iterated(uint32_t task_w0, const struct sgx544_iter *it, unsigned n,
                                  uint32_t out[SGX544_PRIMARY_ITERATED_WORDS]);

@@ -470,10 +470,32 @@ test_iterated(void)
    n = sgx544_primary_iterated(0x07001234,
                                (const struct sgx544_iter[]){{0, 4}, {1, 4}, {2, 4}, {3, 4}}, 4, w);
    compare("primary, four vec4s", w, n, gold4444, ARRAY_LEN(gold4444), NULL);
-   check("primary, five sets refused",
-         sgx544_primary_iterated(
-            0x07001234,
-            (const struct sgx544_iter[]){{0, 4}, {1, 4}, {2, 4}, {3, 4}, {4, 4}}, 5, w), 0);
+   /* the DOUTI MOVS rule against every DOUTI MOVS that ran: words 3-6 (round 47's four sets)
+    * and word 8 (round 47's second sample) */
+   check("douti movs, word 3", sgx544_douti_movs(3), SGX544_PDS_RAW_DOUTI_FIRST);
+   check("douti movs, word 4", sgx544_douti_movs(4), SGX544_PDS_RAW_DOUTI_SECOND);
+   check("douti movs, word 5", sgx544_douti_movs(5), SGX544_PDS_RAW_DOUTI_THIRD);
+   check("douti movs, word 6", sgx544_douti_movs(6), SGX544_PDS_RAW_DOUTI_FOURTH);
+   check("douti movs, word 8", sgx544_douti_movs(8), 0x07082102);
+   /* eight vec2 sets: data words 3-10, the MOVS by the rule */
+   {
+      static const uint32_t gold8[] = {
+         0x07001234, 0x00000006, 0x00000000, 0x0d40000f,
+         0x0d40100f, 0x0d40200f, 0x0d40300f, 0x0d40400f,
+         0x0d40500f, 0x0d40600f, 0x0f40700f, 0x00000000,
+         0x07000185, 0x07040c12, 0x07041112, 0x07041612,
+         0x07081b12, 0x07081c12, 0x07082112, 0x07082612,
+         0x070c2b12, 0xaf000000,
+      };
+      struct sgx544_iter it8[SGX544_PRIMARY_ITER_DOUTIS_MAX + 1];
+
+      for (unsigned k = 0; k <= SGX544_PRIMARY_ITER_DOUTIS_MAX; k++)
+         it8[k] = (struct sgx544_iter){k, 2};
+      n = sgx544_primary_iterated(0x07001234, it8, SGX544_PRIMARY_ITER_DOUTIS_MAX, w);
+      compare("primary, eight vec2s", w, n, gold8, ARRAY_LEN(gold8), NULL);
+      check("primary, nine sets refused",
+            sgx544_primary_iterated(0x07001234, it8, SGX544_PRIMARY_ITER_DOUTIS_MAX + 1, w), 0);
+   }
    /* eight attribute streams (round 47): a data row each, then the DOUTU's;
     * stream 7's product reuses stream 3's DS1 word; a ninth is refused */
    {

@@ -443,6 +443,24 @@
 #define SGX544_PDS_RAW_DOUTI_THIRD         0x07041602u
 #define SGX544_PDS_RAW_DOUTI_FOURTH        0x07081b02u
 #define SGX544_PDS_DOUTI_REGS_MASK         GENMASK(5, 4)
+/* The MOVS that hands a DOUTI its data word, read from the four known ones (words 3-6 above)
+ * and the second sample's DOUTI of round 47 (0x07082102, word 8): it sends a pair of data words,
+ * the DOUTI's own and the next. src2 is the row of the DOUTI's word and src1 the row its next
+ * word is in for a word in DS1 (the word's own row for one in DS0); the first select is the
+ * word's place in its row (DS0 low, DS0 high, DS1 low, DS1 high), the second the next place.
+ * b0-3 the destination, b4-5 the iteration's registers less one (SGX544_PDS_DOUTI_REGS_MASK).
+ * Words 7-10 by this rule are **probable**: dEQP cases of five to eight sets draw right with
+ * them (research/runs-2026-12-19/gl, res-v3). */
+#define SGX544_PDS_DOUTI_MOVS_SRC1_ROW_MASK   GENMASK(23, 18)
+#define SGX544_PDS_DOUTI_MOVS_SRC2_ROW_MASK   GENMASK(17, 12)
+#define SGX544_PDS_DOUTI_MOVS_WORD_SEL_MASK   GENMASK(11, 10)
+#define SGX544_PDS_DOUTI_MOVS_NEXT_SEL_MASK   GENMASK(9, 8)
+#define SGX544_PDS_DOUTI_MOVS_DEST_MASK       GENMASK(3, 0)
+#define SGX544_PDS_DOUTI_MOVS_DEST_VAL_DOUTI  2u
+#define SGX544_PDS_ROW_DS0_WORDS              2u  /* a row's first two words are DS0's */
+/* Plain iterations a primary carries: a DOUTI word each at data words 3-10 of its three rows
+ * (SGX544_PRIMARY_DOUTIS_MAX is the merged and sampled forms', whose texture words follow) */
+#define SGX544_PRIMARY_ITER_DOUTIS_MAX     8u
 /* the primary's data words: DOUTU words 0 and 1, then the DOUTI words */
 #define SGX544_PRIMARY_DOUTU_W1_WORD       1u
 #define SGX544_PRIMARY_DOUTI_FIRST_WORD    3u

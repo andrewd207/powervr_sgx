@@ -43,6 +43,7 @@
 #include "pvrsgx_vm.h"
 
 #define FREELIST_BYTES		0x40000	/* one word per page of the 256 MiB range */
+#define PB_LINK_NEXT_MASK	GENMASK(15, 0)	/* a link's next page; the one before it above */
 #define CCB_BYTES		0x10420
 /* The background object's middle PDS word, a constant. */
 #define BG_PDS_MIDDLE		0x00030001
@@ -167,6 +168,51 @@ bool pvrsgx_pb_list_due(u32 pages, u32 used, u32 scenes)
 	return used + pages / PVRSGX_OVL_LIST_RESERVE_DIV > pages || scenes >= PVRSGX_OVL_LIST_SCENES_MAX;
 }
 
+const char *pvrsgx_pb_list_check(struct pvrsgx_pb_list *l)
+{
+	u32 total = l->last - l->first + 1;
+
+	bitmap_zero(l->seen, total);
+	l->page = l->head;
+	l->pages = 0;
+	for (;;) {
+		if (l->page < l->first || l->page > l->last)
+			return "leaves the PB";
+		if (__test_and_set_bit(l->page - l->first, l->seen))
+			return "has a page twice";
+		l->pages++;
+		if (l->page == l->tail)
+			break;
+		l->page = READ_ONCE(l->links[l->page]) & PB_LINK_NEXT_MASK;
+	}
+	if (total - l->pages != l->used)
+		return "and the count disagree";
+	/* the scene took the pages up to the head */
+	for (u32 k = 0; k < l->order_pages && l->order[k] != l->head; k++) {
+		l->page = l->order[k];
+		if (test_bit(l->page - l->first, l->seen))
+			return "has a page of the scene just binned";
+	}
+	return NULL;
+}
+
+int pvrsgx_pb_release_run(const struct pvrsgx_pb_release_ops *ops, void *priv, u32 ended, u32 ta)
+{
+	int err = 0;
+
+	if (ta)
+		err = ops->store(priv, ta) ?: ops->clear(priv) ?: ops->load(priv, ended);
+	err = err ?: ops->release(priv);
+	if (ta)
+		err = err ?: ops->clear(priv) ?: ops->load(priv, ta);
+	return err;
+}
+
+u32 pvrsgx_pb_state_va(const struct pvrsgx_pb *pb)
+{
+	return kobj_va(pb->freelist) + FREELIST_BYTES - PAGE_SIZE;
+}
+
 /* The PB's free list and descriptor as new: at creation, and after a reset (pb_rearm). */
 static void pb_init(struct pvrsgx_pb *pb)
 {
@@ -288,7 +334,13 @@ static struct pvrsgx_pb *pb_create(struct pvrsgx_device *sdev, u32 req_pages)
 
 	if (sdev->family->core == PVRSGX_CORE_SGX544) {
 		pb->seen = bitmap_zalloc(pages, GFP_KERNEL);
-		if (!pb->seen) {
+		pb->order = kvcalloc(pages, sizeof(*pb->order), GFP_KERNEL);
+		/* (its last page has no links: pvrsgx_pb_state_va()) */
+		if (WARN_ON(pb->one_list && pages >= (FREELIST_BYTES - PAGE_SIZE) / sizeof(u32))) {
+			err = -E2BIG;
+			goto fail;
+		}
+		if (!pb->seen || !pb->order) {
 			err = -ENOMEM;
 			goto fail;
 		}
@@ -304,6 +356,8 @@ fail:
 	pvrsgx_kobj_free_unused(sdev, &pb->desc);
 	pvrsgx_kobj_free_unused(sdev, &pb->freelist);
 	pvrsgx_kobj_free_unused(sdev, &pb->buf);
+	bitmap_free(pb->seen);
+	kvfree(pb->order);
 	kfree(pb);
 	return ERR_PTR(err);
 }
@@ -318,6 +372,7 @@ static void pb_release(struct kref *ref)
 	pvrsgx_kobj_drop(sdev, &pb->freelist);
 	pvrsgx_kobj_drop(sdev, &pb->buf);
 	bitmap_free(pb->seen);
+	kvfree(pb->order);
 	kfree(pb);
 }
 

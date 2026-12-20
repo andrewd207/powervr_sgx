@@ -64,6 +64,9 @@ struct pvrsgx_pb {
 	bool one_list;
 	/** @seen: One bit a page, for sgx544_ovl_list_check (the SGX544's), or NULL. */
 	unsigned long *seen;
+	/** @order, @order_pages: The same check's: the free list as a scene's start found it. */
+	u16 *order;
+	u32 order_pages;
 };
 
 /**
@@ -137,6 +140,60 @@ void pvrsgx_pb_freelist_reset_range(struct pvrsgx_pb *pb, const struct pvrsgx_pb
 #define PVRSGX_OVL_LIST_RESERVE_DIV	2u
 #define PVRSGX_OVL_LIST_SCENES_MAX	256u
 bool pvrsgx_pb_list_due(u32 pages, u32 used, u32 scenes);
+
+/**
+ * struct pvrsgx_pb_list - A free list to check (pvrsgx_pb_list_check()).
+ * @links: The list in memory, by page.
+ * @first, @last: The PB's pages.
+ * @head, @tail: The list's ends, the DPM's (0x0700).
+ * @used: The pages the DPM counts in use.
+ * @order, @order_pages: The list as the scene just binned found it, or 0 pages.
+ * @seen: One bit a page, to work in.
+ * @page, @pages: Out: where the check ended, and the pages it found free.
+ */
+struct pvrsgx_pb_list {
+	const u32 *links;
+	u32 first, last, head, tail, used;
+	const u16 *order;
+	u32 order_pages;
+	unsigned long *seen;
+	u32 page, pages;
+};
+
+/*
+ * What is wrong with the list, or NULL. It must reach its end with no page twice and none outside
+ * the PB; the pages not on it must be as many as @used; and it may not have a page the scene
+ * just binned took. A release of the wrong scene's pages breaks only the last of these.
+ */
+const char *pvrsgx_pb_list_check(struct pvrsgx_pb_list *l);
+
+/**
+ * struct pvrsgx_pb_release_ops - The DPM's steps of a page release.
+ * @store: The DPM's scene state to this page.
+ * @clear: The DPM's scene state cleared.
+ * @load: The DPM's scene state from this page.
+ * @release: The pages of the scene whose state the DPM has, to the list's end.
+ */
+struct pvrsgx_pb_release_ops {
+	int (*store)(void *priv, u32 page);
+	int (*clear)(void *priv);
+	int (*load)(void *priv, u32 page);
+	int (*release)(void *priv);
+};
+
+/*
+ * Return the pages of an ended scene, whose state is in page @ended. The DPM releases the pages
+ * of the scene whose state it has. After another scene's TA that is the TA's, so it goes to page
+ * @ta and comes back after; @ta is 0 when no TA has run since.
+ */
+int pvrsgx_pb_release_run(const struct pvrsgx_pb_release_ops *ops, void *priv, u32 ended, u32 ta);
+
+/*
+ * The state page of the scene whose 3D was last set up, for its release: the free list's last
+ * page, past the links of any PB that fits the heap. It lives as long as the PB and is in every
+ * VM that has the PB; a scene's own state page may be gone by then.
+ */
+u32 pvrsgx_pb_state_va(const struct pvrsgx_pb *pb);
 /* The pages and thresholds of half @half of @pb (the whole PB when it has no halves). */
 void pvrsgx_pb_range(const struct pvrsgx_pb *pb, u32 half, struct pvrsgx_pb_range *r);
 

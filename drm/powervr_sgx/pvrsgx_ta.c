@@ -1632,30 +1632,87 @@ static void scene_half_log(struct pvrsgx_device *sdev, const struct pvrsgx_ta_ct
 		 ta->first, ta->last, when, page, n, next);
 }
 
-/*
- * With an image that leaves it to the host (PVRSGX_UKFW_FEATURES_RELEASE_BY_HOST_FLAG): return the
- * pages of the last scene's 3D to the free list. Neither a TA nor a 3D may run. The DPM still has
- * that 3D's state: the next hand-over, which replaces it, comes after. A reset drops the debt.
- */
-static int scene_release(struct pvrsgx_device *sdev, u32 pd)
+#define SGX544_TA_DPM_CLEAR_STATE_VAL		2	/* 0x0694: a clear */
+#define SGX544_TA_EVENT_CLEARED_FLAG		BIT(SGX544_TA_EVENT_STATUS_CLEARED_SHIFT)
+
+/* The DPM's steps of a page release (pvrsgx_pb_release_run()), on the slot the TA has. */
+struct scene_release_ctx {
+	struct pvrsgx_device *sdev;
+	u32 pd;
+};
+
+static int scene_dpm_state(struct scene_release_ctx *c, u32 op, u32 done)
 {
-	u32 m;
+	struct pvrsgx_device *sdev = c->sdev;
+
+	ta_wr(sdev, SGX544_CR_0C74, sgx_rd(sdev, SGX544_CR_0C74) & ~SGX544_CR_0C74_B9_FLAG);
+	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, op);
+	return ta_wait(sdev, SGX_CR_EVENT_STATUS, done, SGX544_TA_WAIT_RELEASE, c->pd);
+}
+
+static int dpm_release_store(void *priv, u32 page)
+{
+	struct scene_release_ctx *c = priv;
+
+	ta_wr(c->sdev, SGX544_TA_DPM_STATE_PAGE, page);
+	return scene_dpm_state(c, SGX544_TA_DPM_STORE_VAL, BIT(SGX544_TA_EVENT_STATUS_STORED_SHIFT));
+}
+
+static int dpm_release_clear(void *priv)
+{
+	return scene_dpm_state(priv, SGX544_TA_DPM_CLEAR_STATE_VAL, SGX544_TA_EVENT_CLEARED_FLAG);
+}
+
+static int dpm_release_load(void *priv, u32 page)
+{
+	struct scene_release_ctx *c = priv;
+
+	ta_wr(c->sdev, SGX544_TA_DPM_STATE_PAGE, page);
+	return scene_dpm_state(c, SGX544_TA_DPM_LOAD_VAL, BIT(SGX544_TA_EVENT_STATUS_LOADED_SHIFT));
+}
+
+static int dpm_release_pages(void *priv)
+{
+	struct scene_release_ctx *c = priv;
+	struct pvrsgx_device *sdev = c->sdev;
+	u32 m = sgx_rd(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE);
 	int err;
 
-	if (sdev->ovl.release_gen != sdev->fw_gen + 1)
-		return 0;
-	sdev->ovl.release_gen = 0;
 	/* (none left from before: the microkernel may leave this event alone) */
 	ta_wr(sdev, SGX_CR_EVENT_HOST_CLEAR, SGX544_TA_EVENT_STATUS_COMMIT_FLAG);
-	m = sgx_rd(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE);
 	ta_wr(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE, m & ~SGX544_CR_MASTER_EVENT_PDS_ENABLE_B0_FLAG);
 	ta_wr(sdev, SGX544_TA_DPM_063C, SGX544_TA_DPM_063C_RELEASE_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_COMMIT, SGX544_TA_DPM_COMMIT_RUN_VAL);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_COMMIT_FLAG,
-		      SGX544_TA_WAIT_RELEASE, pd);
+		      SGX544_TA_WAIT_RELEASE, c->pd);
 	ta_wr(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE, m);
 	ta_wr(sdev, SGX544_TA_DPM_063C, SGX544_TA_DPM_063C_KEEP_VAL);
 	return err;
+}
+
+static const struct pvrsgx_pb_release_ops release_ops = {
+	.store = dpm_release_store,
+	.clear = dpm_release_clear,
+	.load = dpm_release_load,
+	.release = dpm_release_pages,
+};
+
+/*
+ * With an image that leaves it to the host (PVRSGX_UKFW_FEATURES_RELEASE_BY_HOST_FLAG): return the
+ * pages of the last scene's 3D to the free list. Neither a TA nor a 3D may run. @ta: the scene
+ * whose TA has run since, whose state the DPM has now, or NULL. A reset drops the debt.
+ */
+static int scene_release(struct pvrsgx_device *sdev, const struct pvrsgx_pb *pb,
+			 const struct pvrsgx_ta_ctx *ta, u32 pd)
+{
+	struct scene_release_ctx c = { .sdev = sdev, .pd = pd };
+
+	if (sdev->ovl.release_gen != sdev->fw_gen + 1)
+		return 0;
+	sdev->ovl.release_gen = 0;
+	/* (without the one list no TA runs before the release: the state is the 3D's) */
+	return pvrsgx_pb_release_run(&release_ops, &c, pvrsgx_pb_state_va(pb),
+				     ta && pb->one_list && ta->live_3d ? kobj_va(ta->state) : 0);
 }
 
 /* @r's pages as a new free list, the count 0, loaded into the DPM's TA side. */
@@ -1695,6 +1752,22 @@ static int scene_list_load(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta,
 	return 0;
 }
 
+/* sgx544_ovl_list_check: the free list as it is before this scene takes a page, in order. */
+static void scene_list_order(struct pvrsgx_device *sdev, struct pvrsgx_pb *pb)
+{
+	u32 head = sgx_rd(sdev, SGX544_TA_DPM_HEAD), page = head & SGX544_TA_PAGE_LOW_MASK;
+	u32 tail = head >> SGX544_TA_PAGE_SHIFT, total = pb->last - pb->first + 1;
+	const u32 *fl = kobj_cpu(pb->freelist);
+
+	pb->order_pages = 0;
+	while (page >= pb->first && page <= pb->last && pb->order_pages < total) {
+		pb->order[pb->order_pages++] = page;
+		if (page == tail)
+			break;
+		page = READ_ONCE(fl[page]) & SGX544_TA_PAGE_LOW_MASK;
+	}
+}
+
 static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 {
 	struct pvrsgx_job *job = priv;
@@ -1709,7 +1782,7 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 
 	ta->sent = true;
 	if (!ta->live_3d) {
-		err = scene_release(sdev, pd);
+		err = scene_release(sdev, ta->pb, NULL, pd);
 		if (err)
 			return err;
 	}
@@ -1753,6 +1826,8 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 			 sgx_rd(sdev, SGX544_TA_DPM_3D_FREE_HEAD), sgx_rd(sdev, SGX544_TA_DPM_3D_FREE_START));
 	}
 
+	if (READ_ONCE(pvrsgx_sgx544_ovl_list_check) && ta->pb->one_list && ta->pb->order)
+		scene_list_order(sdev, ta->pb);
 	sdev->ovl.list_load_ns = ktime_get_ns();
 	wait_us = min(READ_ONCE(pvrsgx_sgx544_ovl_load_wait_us), SGX544_OVL_LOAD_WAIT_MAX_US);
 	if (ta->live_3d && wait_us)
@@ -2130,7 +2205,7 @@ MODULE_PARM_DESC(sgx544_ovl_list_stats, "sgx544_ovl_list_check's results, read o
  * live counters, and the TA goes on (the order of the microkernel's k_oom). With nothing owed
  * the scene is larger than the buffer (-ENOSPC): nobody is to wait for.
  */
-static int scene_oom_wait(struct pvrsgx_device *sdev, u32 pd)
+static int scene_oom_wait(struct pvrsgx_device *sdev, const struct pvrsgx_ta_ctx *ta, u32 pd)
 {
 	u32 head, last, reads = 0;
 	int err;
@@ -2155,7 +2230,7 @@ static int scene_oom_wait(struct pvrsgx_device *sdev, u32 pd)
 				ta_finish_timeout_us(), false, sdev);
 	if (err)
 		return err;
-	err = scene_release(sdev, pd);
+	err = scene_release(sdev, ta->pb, ta, pd);
 	if (err)
 		return err;
 	ta_wr(sdev, SGX544_TA_DPM_FREE_RANGE, sgx_rd(sdev, SGX544_TA_DPM_HEAD));
@@ -2176,7 +2251,7 @@ static int scene_oom_wait(struct pvrsgx_device *sdev, u32 pd)
  * The TA's finish wait for a per-core scene. Like ta_wait_mask()'s callers it
  * runs in pvrsgx_run_job()'s process context, so the poll sleeps between reads.
  */
-static int scene_kick_wait(struct pvrsgx_device *sdev, u32 pd)
+static int scene_kick_wait(struct pvrsgx_device *sdev, const struct pvrsgx_ta_ctx *ta, u32 pd)
 {
 	u32 oom = sdev->fw.features & PVRSGX_UKFW_FEATURES_HOST_EVENTS_FLAG ?
 			SGX544_TA_EVENT_STATUS_OOM_MASK : 0;
@@ -2190,7 +2265,7 @@ again:
 				ta_finish_poll_us(), ta_finish_timeout_us(), false,
 				sdev, SGX_CR_EVENT_STATUS);
 	if (!err && (st & oom) && !(st & SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG)) {
-		err = scene_oom_wait(sdev, pd);
+		err = scene_oom_wait(sdev, ta, pd);
 		/* (too large: the finish wait alone from here, so that one time-out ends it) */
 		if (err == -ENOSPC) {
 			oom = 0;
@@ -2257,7 +2332,7 @@ static int scene_kick(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
 	sdev->ovl.ta_kick_ns = ktime_get_ns();
 	ta_wr(sdev, SGX544_TA_KICK, SGX544_TA_KICK_RUN_VAL);
 	if (scene_per_core(s))
-		err = scene_kick_wait(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+		err = scene_kick_wait(sdev, job->transfer.ta, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
 	else
 		err = ta_wait_finish(sdev, SGX_CR_EVENT_STATUS,
 				     SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG,
@@ -2435,8 +2510,6 @@ MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): more of the render's 
 #define SGX544_TA_DPM_065C			0x065c	/* 1 while the state is moved */
 #define SGX544_TA_DPM_065C_MOVE_VAL		1
 #define SGX544_TA_DPM_065C_OFF_VAL		0
-#define SGX544_TA_DPM_CLEAR_STATE_VAL		2	/* 0x0694: a clear */
-#define SGX544_TA_EVENT_CLEARED_FLAG		BIT(SGX544_TA_EVENT_STATUS_CLEARED_SHIFT)
 #define SGX544_TA_WAIT_MOVE			"the state's move to the 3D"
 #define SGX544_TA_DPM_063C_RENDER_VAL		2
 /* EVENT_STATUS b0, "DPM 3D memory free": the commit's event (0x4a58 b0 masks it meanwhile) */
@@ -2516,7 +2589,9 @@ static int scene_dpm_move(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta, 
 	int err;
 
 	ta_wr(sdev, SGX544_TA_DPM_SLOT, slot);
-	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
+	/* (the one list's: in the PB, for this scene's release after its 3D) */
+	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE,
+	      ta->pb->one_list ? pvrsgx_pb_state_va(ta->pb) : kobj_va(ta->state));
 	/* clear, b0 toggled */
 	ta_wr(sdev, SGX544_TA_DPM_SLOT, slot ^ SGX544_TA_DPM_SLOT_RUN_FLAG);
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_STATE_VAL);
@@ -2593,42 +2668,35 @@ static int scene_dpm_commit(struct pvrsgx_device *sdev, u32 pd, bool render_0658
  * sgx544_ovl_list_check, with sgx544_ovl_one_list: walk the free list in memory at each hand-over,
  * where no TA and no 3D runs, from its head to its end. It must reach the end
  * with no page twice and none outside the PB, and the pages not on it must be as
- * many as the DPM counts in use: then no page in use is also free.
+ * many as the DPM counts in use: then no page in use is also free. Nor may it
+ * have a page this scene took (scene_list_order()): a release of the wrong scene's pages
+ * leaves the links and the count right.
  */
 
 static void scene_list_check(struct pvrsgx_device *sdev, struct pvrsgx_pb *pb, u32 used,
 			     enum list_stat stat)
 {
-	u32 tail = sgx_rd(sdev, SGX544_TA_DPM_HEAD), page = tail & SGX544_TA_PAGE_LOW_MASK;
-	u32 total = pb->last - pb->first + 1, n = 0;
-	const u32 *fl = kobj_cpu(pb->freelist);
-	const char *bad = NULL;
+	u32 ends = sgx_rd(sdev, SGX544_TA_DPM_HEAD);
+	struct pvrsgx_pb_list l = {
+		.links = kobj_cpu(pb->freelist), .first = pb->first, .last = pb->last,
+		.head = ends & SGX544_TA_PAGE_LOW_MASK, .tail = ends >> SGX544_TA_PAGE_SHIFT,
+		.used = used, .order = pb->order,
+		.order_pages = pb->one_list && stat == LIST_STAT_PEAK ? pb->order_pages : 0,
+		.seen = pb->seen,
+	};
+	const char *bad = pvrsgx_pb_list_check(&l);
 
-	tail >>= SGX544_TA_PAGE_SHIFT;
 	sgx544_ovl_list_stats[LIST_STAT_CHECKS]++;
 	sgx544_ovl_list_stats[stat] = max(sgx544_ovl_list_stats[stat], used);
-	bitmap_zero(pb->seen, total);
-	for (;;) {
-		if (page < pb->first || page > pb->last)
-			bad = "leaves the PB";
-		else if (__test_and_set_bit(page - pb->first, pb->seen))
-			bad = "has a page twice";
-		if (bad)
-			break;
-		n++;
-		if (page == tail)
-			break;
-		page = READ_ONCE(fl[page]) & SGX544_TA_PAGE_LOW_MASK;
-	}
-	if (!bad && total - n != used)
-		bad = "and the count disagree";
-	if (bad)
+	if (bad) {
 		sgx544_ovl_list_stats[LIST_STAT_BAD]++;
-	if (bad)
 		drm_err_ratelimited(&sdev->base, "ta: the free list %s: scene %llu, at page 0x%x after %u, end 0x%x, %u of %u in use\n",
-				    bad, sgx544_ta_scene_seq, page, n, tail, used, total);
-	else
-		drm_info_once(&sdev->base, "ta: the free list checked: %u free, %u in use\n", n, used);
+				    bad, sgx544_ta_scene_seq, l.page, l.pages, l.tail, used,
+				    pb->last - pb->first + 1);
+	} else {
+		drm_info_once(&sdev->base, "ta: the free list checked: %u free, %u in use\n",
+			      l.pages, used);
+	}
 }
 
 /*
@@ -2852,7 +2920,7 @@ int pvrsgx_ta_setup_3d(struct pvrsgx_job *job)
 	if (!scene_per_core(&job->transfer.scene))
 		ta_wr(sdev, SGX544_TA_MASTER_CORE, SGX544_TA_MASTER_ONE_CORE_VAL);
 	/* no TA runs, and the 3D before this one has ended */
-	err = scene_release(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+	err = scene_release(sdev, ta->pb, ta, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
 	if (err) {
 		ta_wr(sdev, SGX544_TA_MASTER_CORE, cores);
 		return err;

@@ -507,6 +507,7 @@ struct s2_loop {
 struct s2_ctx {
    struct sgx_ctx *c;
    unsigned lean; /* S2_LEAN_*_FLAG: a selection that holds fewer registers */
+   unsigned lean_matters; /* the S2_LEAN_*_FLAGs that would have changed this selection */
    /* the last movi into each internal register (s2_movi_held) */
    const struct s2_ins *movi_last[SGX2_ISA_I_REGS];
    struct s2_val *vals;
@@ -940,6 +941,9 @@ s2_copy_find(struct s2_ctx *s, const struct s2_ref x[S2_LANES], bool bcast, bool
          for (unsigned l = 0; l < S2_LANES; l++)
             hit &= x[l].file == S2_NONE || (!e->bcast && s2_ref_equal(&e->r[l], &x[l]));
       if (hit) {
+         s->lean_matters |= S2_LEAN_NO_REUSE_FLAG;
+         if (s->n_ins - e->used > window / S2_LEAN_REUSE_WINDOW_DIV)
+            s->lean_matters |= S2_LEAN_SHORT_REUSE_FLAG;
          if (touch)
             e->used = s->n_ins;
          return e;
@@ -1600,6 +1604,7 @@ s2_falu_run(struct s2_ctx *s, const struct s2_ref r[S2_LANES], unsigned need,
       if (f->file == S2_V) {
          if (sgx_debug(s->c, SGX_DBG_NO_FALU_SPAN) || (s->lean & S2_LEAN_NO_SPAN_FLAG))
             return false;
+         s->lean_matters |= S2_LEAN_NO_SPAN_FLAG;
          s2_vreg(s, f->n)->contig = true;
       }
       *next = *base;
@@ -11872,7 +11877,7 @@ s2_time(struct s2_times *times, enum s2_pass pass, int64_t *t)
 
 static int
 s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
-               struct s2_times *times)
+               struct s2_times *times, unsigned *matters)
 {
    struct s2_ctx s = {.c = c, .lean = lean};
    int64_t t = times ? os_time_get_nano() : 0;
@@ -11929,6 +11934,11 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
    s2_plan_pds_merge(&s, impl);
    s2_plan_layouts(&s, impl);
    s2_plan_iregs(&s, impl);
+   /* (with no value planned into an internal register, and no word that writes one, the program
+    * is the one without them: s2_plan_iregs and s2_ireg_nosched are all that look) */
+   bool internal = false;
+   for (unsigned k = 0; s.iv_internal && k < impl->ssa_alloc && !internal; k++)
+      internal = s.iv_internal[k];
    s2_time(times, S2_PASS_PLAN, &t);
    s2_emit_cf_list(&s, &impl->body);
    if (!c->failed)
@@ -11945,6 +11955,10 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
    s2_time(times, S2_PASS_LATE, &t);
    if (!c->failed)
       s2_sink_wdf(&s);
+   list_for_each_entry (struct s2_ins, i, &s.ins, link)
+      internal |= i->dst.file == S2_I;
+   if (internal)
+      s.lean_matters |= S2_LEAN_NO_IREGS_FLAG;
    if (!c->failed)
       s2_ireg_nosched(&s);
    if (!c->failed)
@@ -11952,6 +11966,8 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
    s2_time(times, S2_PASS_WAITS, &t);
    if (!c->failed)
       s2_allocate(&s);
+   /* (one that failed says nothing of the others) */
+   *matters = c->failed ? ~0u : s.lean_matters;
    s2_time(times, S2_PASS_ALLOCATE, &t);
    if (c->failed)
       return -1;
@@ -12113,6 +12129,41 @@ s2_plan_sec_sa(struct sgx_ctx *c)
    c->sec_lit_max = budget - c->n_hoist_sa;
 }
 
+/* the selections one compile has made, to make none twice */
+#define S2_TRIES_MAX 6u
+struct s2_tried {
+   unsigned n;
+   unsigned lean[S2_TRIES_MAX], matters[S2_TRIES_MAX];
+};
+
+/* whether a selection made gives the program lean would: lean only adds flags to it that would
+ * have changed nothing (no reuse of copies at all stands in for a short one) */
+static bool
+s2_tried_same(const struct sgx_ctx *c, const struct s2_tried *t, unsigned lean)
+{
+   if (sgx_debug2(c, SGX_DBG2_ALL_TRIES))
+      return false;
+   for (unsigned k = 0; k < t->n; k++) {
+      const unsigned implied = lean & S2_LEAN_NO_REUSE_FLAG ? S2_LEAN_SHORT_REUSE_FLAG : 0;
+
+      if (!(t->lean[k] & ~(lean | implied)) && !(lean & ~t->lean[k] & t->matters[k]))
+         return true;
+   }
+   return false;
+}
+
+static int
+s2_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean, struct s2_times *times,
+       struct s2_tried *t)
+{
+   const unsigned k = t->n++;
+
+   assert(k < S2_TRIES_MAX);
+   t->lean[k] = lean;
+   t->matters[k] = ~0u;
+   return s2_compile_try(c, out, lean, times, &t->matters[k]);
+}
+
 static int
 s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
 {
@@ -12126,10 +12177,12 @@ s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *tim
    const struct sgx_shader in = *out;
    size_t log_len0 = c->log ? strlen(c->log) : 0;
 
-   int ret = s2_compile_try(c, out, 0, times);
+   struct s2_tried tried = {0};
+   int ret = s2_try(c, out, 0, times, &tried);
    /* iregs: the program without them too, the better kept */
    if (c->stage == MESA_SHADER_FRAGMENT && s2_iregs_on(c) &&
-       !(sgx_debug2(c, SGX_DBG2_IREGS_KEEP) && !ret && !c->failed)) {
+       !(sgx_debug2(c, SGX_DBG2_IREGS_KEEP) && !ret && !c->failed) &&
+       !s2_tried_same(c, &tried, S2_LEAN_NO_IREGS_FLAG)) {
       struct sgx_shader alt = in;
       bool failed = ret || c->failed;
       c->failed = false;
@@ -12137,7 +12190,7 @@ s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *tim
          c->log[log_len0] = '\0';
          c->log_len = log_len0;
       }
-      int ret2 = s2_compile_try(c, &alt, S2_LEAN_NO_IREGS_FLAG, times);
+      int ret2 = s2_try(c, &alt, S2_LEAN_NO_IREGS_FLAG, times, &tried);
       if (!ret2 && !c->failed && (failed || s2_better(c, &alt, out))) {
          if (!failed) {
             free(out->code);
@@ -12157,9 +12210,11 @@ s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *tim
        sgx_debug(c, SGX_DBG_NO_LEAN))
       return ret;
    for (unsigned k = 0; k < ARRAY_SIZE(leans); k++) {
+      if (s2_tried_same(c, &tried, leans[k]))
+         continue;
       struct sgx_shader alt = in;
       size_t log_len = c->log ? strlen(c->log) : 0;
-      if (s2_compile_try(c, &alt, leans[k], times) || c->failed) {
+      if (s2_try(c, &alt, leans[k], times, &tried) || c->failed) {
          /* the first selection stands, and its log */
          c->failed = false;
          if (c->log) {

@@ -485,6 +485,9 @@ enum sgx_debug2 {
    /* USSE2: the relocation search places every move from scratch, and both treatments of a testmask
     * are tried without one, as before (slower, the same code: s2_fast_sched) */
    SGX_DBG2_SLOW_SCHED = BITFIELD64_BIT(26),
+   /* USSE2: a selection is made for each way of making it, as before, though an earlier one is
+    * known to give the same program (s2_tried_same) */
+   SGX_DBG2_ALL_TRIES = BITFIELD64_BIT(27),
 };
 
 static inline bool

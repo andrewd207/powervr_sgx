@@ -8611,6 +8611,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: a dependent read's coordinate may go to dead pa when its texel comes back in temporaries (slower on the tablet), not only to temporaries"},
    {"slowsched", SGX_DBG2_SLOW_SCHED,
     "USSE2: the scheduler's relocation search places every move from scratch, as before (slower, the same code)"},
+   {"alltries", SGX_DBG2_ALL_TRIES,
+    "USSE2: every way of selecting a program is run, as before, though an earlier one is known to give the same (slower, the same code)"},
    DEBUG_NAMED_VALUE_END,
 };
 

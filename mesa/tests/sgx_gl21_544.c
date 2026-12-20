@@ -113,6 +113,7 @@
 #define G21_PU_MAX_STEPS (1l << 20) /* the largest shift tried, in float32 steps at the depth */
 #define G21_PO_SLOPE 0.0625f /* over a cell */
 #define G21_PO_STEPS 3
+#define G21_PO_UNIT_LOG2 (-21) /* a unit from 0.5 up: 8 float32 steps of 2^-24 (the kernel's SGX544_DEPTH_BIAS_OURS) */
 /* the 4x case: the samples asked for, its chequer's cells a side, the pixel its edges cross and how
  * far from a quarter a pixel's value may be */
 #define G21_MS_SAMPLES 4
@@ -895,9 +896,9 @@ case_polyoffset(void)
    for (unsigned i = 0; i < G21_PO_STEPS; i++) {
       p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
       for (unsigned k = 0; k < G21_CELLS; k++) {
-         /* (a unit here is a float32's step from 0.5 up, 2^-24; the sloped quads lie above it too) */
+         /* (the sloped quads lie above 0.5 too) */
          const float slope = t[k].factor != 0 ? G21_PO_SLOPE : 0.0f;
-         const float moved = t[k].units * ldexpf(1.0f, -24) + t[k].factor * slope / G21_CELL_PX;
+         const float moved = t[k].units * ldexpf(1.0f, G21_PO_UNIT_LOG2) + t[k].factor * slope / G21_CELL_PX;
          const float base = G21_PO_DEPTH + ldexpf(1.0f, -6);
 
          p_glDepthFunc(GL_ALWAYS);

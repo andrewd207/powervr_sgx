@@ -179,6 +179,15 @@ int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *
 		e = kobj_cpu(x->empty_rgn);
 		memset(e, 0, SGX544_RGN_EMPTY_BYTES);
 		e[0] = SGX544_RGN_EMPTY_W0;
+		if (pvrsgx_transfer_sgx544_vis()) {
+			err = pvrsgx_kobj_new(sdev, &x->vis, PVRSGX_KRANGE_TADATA,
+					      PVRSGX_SGX544_VIS_PAGES * PVRSGX_SGX544_VIS_PAGE_BYTES,
+					      0, ctx->vm);
+			if (err)
+				goto fail;
+			x->vis->transfer = true;
+			memset(kobj_cpu(x->vis), 0, PVRSGX_SGX544_VIS_PAGES * PVRSGX_SGX544_VIS_PAGE_BYTES);
+		}
 	}
 
 	/* The words a transfer context needs; the rest stays zero. */
@@ -205,6 +214,8 @@ void pvrsgx_transfer_ctx_fini(struct pvrsgx_device *sdev, struct pvrsgx_context 
 	sent = READ_ONCE(x->sent);
 	if (x->empty_rgn)
 		pvrsgx_kobj_drop_sent(sdev, &x->empty_rgn, sent);
+	if (x->vis)
+		pvrsgx_kobj_drop_sent(sdev, &x->vis, sent);
 	pvrsgx_kobj_drop_sent(sdev, &x->hwctx, sent);
 	pvrsgx_kobj_drop_sent(sdev, &x->done, sent);
 	pvrsgx_kobj_drop_sent(sdev, &x->ccbctl, sent);
@@ -557,6 +568,14 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 			return -EINVAL;
 	}
 
+	/* Occlusion queries: the client's buffer, when there are results to give it. */
+	if (present & BIT_ULL(DRM_POWERVR_SGX_EXT_VIS_RESULTS)) {
+		if (!job->ctx->transfer->vis)
+			return -EOPNOTSUPP;
+		err = pvrsgx_render_vis_init(file, job);
+		if (err)
+			return err;
+	}
 	/* Depth and stencil kept (ZLS): the buffers a 1 MiB base reaches, the stride field holding
 	 * the target's tiles across */
 	if (present & BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_ZLS)) {
@@ -735,6 +754,8 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 #define   SGX544_XFER_DEALLOC_DONE_VAL		3
 #define SGX544_CR_ISP_RGN_BASE			0x0408	/* the region headers */
 #define SGX544_CR_RGN_ARRAY			0x050c	/* the region array */
+/* Each 3D core's: the occlusion-query results' device address, the same for all (sgx544-a31.md) */
+#define SGX544_CR_VIS_RESULTS_BASE		0x04c0
 #define SGX544_CR_RGN_WALK			0x0510	/* the region array the core walks */
 /*
  * Per-core region arrays (O, the hardware's two-core render; sgx544-a31.md,
@@ -845,6 +866,52 @@ static void sgx544_zls_setup(struct pvrsgx_device *sdev, const struct pvrsgx_tra
 	sgx_wr(sdev, SGX544_CR_ZLS_CTL, ctl);
 }
 
+/*
+ * SGX544 (default 1): each render's occlusion-query results, DRM_POWERVR_SGX_EXT_VIS_RESULTS. 0
+ * offers no such extension and leaves 0x04c0 alone.
+ */
+static bool pvrsgx_sgx544_vis = true;
+module_param_named(sgx544_vis, pvrsgx_sgx544_vis, bool, 0444);
+MODULE_PARM_DESC(sgx544_vis, "SGX544: occlusion-query results (default 1; 0: not offered, and their register left alone)");
+
+bool pvrsgx_transfer_sgx544_vis(void)
+{
+	return READ_ONCE(pvrsgx_sgx544_vis);
+}
+
+static u32 *sgx544_vis_page(const struct pvrsgx_job *job)
+{
+	return (u32 *)kobj_cpu(job->ctx->transfer->vis) +
+	       job->transfer.vis_page * (PVRSGX_SGX544_VIS_PAGE_BYTES / sizeof(u32));
+}
+
+/*
+ * The render's page of results, cleared, to both cores: a draw of a query (its ISP A word) writes 1
+ * to its index's word when a sample passes, and neither core writes a 0 over that. Every render has
+ * one, with a query or not, as 0x04c0 would otherwise name an earlier render's page.
+ */
+static void sgx544_vis_setup(struct pvrsgx_job *job)
+{
+	struct pvrsgx_device *sdev = job->ctx->sdev;
+	struct pvrsgx_transfer_ctx *x = job->ctx->transfer;
+	u32 va;
+
+	if (!x->vis)
+		return;
+	job->transfer.vis_page = x->vis_next++ % PVRSGX_SGX544_VIS_PAGES;
+	memset(sgx544_vis_page(job), 0, PVRSGX_SGX544_VIS_PAGE_BYTES);
+	/* Cleared in memory before the render that writes it starts. */
+	wmb();
+	va = kobj_va(x->vis) + job->transfer.vis_page * PVRSGX_SGX544_VIS_PAGE_BYTES;
+	for (u32 c = 0; c < sdev->num_cores; c++)
+		sgx_wr_core(sdev, c, SGX544_CR_VIS_RESULTS_BASE, va);
+}
+
+void pvrsgx_transfer_sgx544_vis_read(const struct pvrsgx_job *job, u32 *counts)
+{
+	memcpy(counts, sgx544_vis_page(job), PVRSGX_VIS_COUNTERS * sizeof(*counts));
+}
+
 /* A render with per-core arrays: its per-frame buffer for each core's 0x050c, else 0. */
 static u32 sgx544_frame_3d(const struct pvrsgx_job *job)
 {
@@ -868,6 +935,7 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 	/* The region headers and the array the core walks, all at the headers. */
 	rgn = (u32)job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
 
+	sgx544_vis_setup(job);
 	sgx_wr(sdev, SGX544_CR_ISP_RGN_BASE, rgn);
 	if (!sgx544_frame_3d(job)) {
 		/*

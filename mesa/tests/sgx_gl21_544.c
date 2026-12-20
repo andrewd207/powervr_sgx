@@ -32,6 +32,11 @@
  *             (a process of its own: the pbuffer's first render)
  *   polyoffset  glPolygonOffset: units and factor, each way, by how much, and off again after
  *
+ *   query     occlusion queries: drawn, hidden, half hidden, nothing drawn, over two renders, more in a
+ *             frame than the hardware has result words, and draws outside a query
+ *   pounits   prints how far a unit of glPolygonOffset moves a flat quad, in float32 steps, at four
+ *             depths; never fails
+ *
  * Prints each wrong cell and one RESULT line; exit 0 when every cell is right and no GL error
  * was raised.
  *
@@ -51,6 +56,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
+#include <unistd.h>
 
 #define G21_EGL_PLATFORM_SURFACELESS 0x31DD /* EGL_PLATFORM_SURFACELESS_MESA */
 #define G21_SIZE_PX     64
@@ -80,6 +86,9 @@
 #define G21_ZLSFLAT_MID_Z  -0.2f
 #define G21_ZLSFLAT_NEAR_Z -0.5f
 #define G21_PO_DEPTH 0.5f
+#define G21_QUERIES      20   /* in one frame: past the winsys's 8 result words, twice */
+#define G21_QUERY_POLLS  2000 /* 1 ms apart */
+#define G21_PU_MAX_STEPS 80 /* counter-shifts tried, in float32 steps at the depth */
 #define G21_PO_SLOPE 0.0625f /* over a cell */
 #define G21_PO_STEPS 3
 /* the 3D texture case's textures, texels a side */
@@ -125,6 +134,12 @@
    X(void, glVertex2f, (GLfloat, GLfloat))                                                     \
    X(void, glVertex3f, (GLfloat, GLfloat, GLfloat))                                            \
    X(void, glEnable, (GLenum))                                                                 \
+   X(void, glGenQueries, (GLsizei, GLuint *))                                                  \
+   X(void, glDeleteQueries, (GLsizei, const GLuint *))                                         \
+   X(void, glBeginQuery, (GLenum, GLuint))                                                     \
+   X(void, glEndQuery, (GLenum))                                                               \
+   X(void, glGetQueryObjectuiv, (GLuint, GLenum, GLuint *))                                    \
+   X(void, glFlush, (void))                                                                    \
    X(void, glDisable, (GLenum))                                                                \
    X(void, glDepthFunc, (GLenum))                                                              \
    X(void, glDepthMask, (GLboolean))                                                           \
@@ -693,6 +708,147 @@ case_polyoffset(void)
          check_cell(what, k, part[i] < 1.0f ? red : green);
       }
    }
+   p_glDisable(GL_DEPTH_TEST);
+   return 1;
+}
+
+/* for each count of units, at each cell's depth: the largest counter-shift, in float32 steps, at
+ * which the offset quad still wins */
+static int
+case_pounits(void)
+{
+   static const float depth[G21_CELLS] = {0.515625f, 0.265625f, 0.140625f, 0.765625f};
+   static const int ulp_log2[G21_CELLS] = {-24, -25, -26, -24};
+   static const int units[] = {-1, -2, -4, -8, -16, 4};
+   unsigned char px[G21_SIZE_PX * G21_SIZE_PX * 4];
+
+   p_glEnable(GL_DEPTH_TEST);
+   p_glClearColor(0, 0, 0, 1);
+   for (unsigned u = 0; u < sizeof(units) / sizeof(units[0]); u++) {
+      int last[G21_CELLS] = {-1, -1, -1, -1};
+
+      for (int n = 0; n <= G21_PU_MAX_STEPS; n++) {
+         p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+         for (unsigned k = 0; k < G21_CELLS; k++) {
+            const float shift = ldexpf(units[u] < 0 ? n : -n, ulp_log2[k]);
+
+            p_glDepthFunc(GL_ALWAYS);
+            p_glColor3f(0, 1, 0);
+            offset_quad(k, depth[k], 0.0f);
+            p_glDepthFunc(units[u] < 0 ? GL_LESS : GL_GREATER);
+            p_glEnable(GL_POLYGON_OFFSET_FILL);
+            p_glPolygonOffset(0.0f, units[u]);
+            p_glColor3f(1, 0, 0);
+            offset_quad(k, depth[k] + shift, 0.0f);
+            p_glDisable(GL_POLYGON_OFFSET_FILL);
+         }
+         p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+         for (unsigned k = 0; k < G21_CELLS; k++)
+            if (px[4 * (G21_SIZE_PX * G21_SIZE_PX / 2 + G21_CELL_PX * k + G21_CELL_PX / 2)] == G21_FULL)
+               last[k] = n;
+      }
+      printf("POUNITS units %d: wins up to", units[u]);
+      for (unsigned k = 0; k < G21_CELLS; k++)
+         printf(" %d steps at %g%s", last[k], depth[k], k + 1 < G21_CELLS ? "," : "\n");
+   }
+   p_glDisable(GL_DEPTH_TEST);
+   return 1;
+}
+
+static void
+check_query(const char *what, GLuint q, unsigned want)
+{
+   GLuint got = ~0u;
+
+   p_glGetQueryObjectuiv(q, GL_QUERY_RESULT, &got);
+   if ((got != 0) != want) {
+      printf("query %s: %u, want %s\n", what, got, want ? "a sample passed" : "0");
+      bad_cells++;
+   }
+}
+
+/* cells k0 to k1 - 1 at window depth d, without ending the render */
+static void
+query_quads(unsigned k0, unsigned k1, float d)
+{
+   for (unsigned k = k0; k < k1; k++)
+      offset_quad(k, d, 0.0f);
+}
+
+/*
+ * Occlusion queries over a green wall at depth 0.5 in cells 0 and 1. SAMPLES_PASSED and
+ * ANY_SAMPLES_PASSED both, as either is 0 or not 0 whatever the hardware counts.
+ */
+static int
+case_query(void)
+{
+   static const GLenum target[2] = {GL_SAMPLES_PASSED, GL_ANY_SAMPLES_PASSED};
+   GLuint q[G21_QUERIES], ready = 0;
+
+   p_glGenQueries(G21_QUERIES, q);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glClearColor(0, 0, 0, 1);
+   for (unsigned i = 0; i < 2; i++) {
+      p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      p_glColor3f(0, 1, 0);
+      query_quads(0, 2, 0.5f);
+      p_glBeginQuery(target[i], q[0]); /* hidden */
+      query_quads(0, 2, 0.75f);
+      p_glEndQuery(target[i]);
+      query_quads(2, 3, 0.75f); /* seen, in no query */
+      p_glBeginQuery(target[i], q[1]); /* in front */
+      query_quads(0, 1, 0.25f);
+      p_glEndQuery(target[i]);
+      p_glBeginQuery(target[i], q[2]); /* a hidden quad and one beside the wall */
+      query_quads(1, 2, 0.75f);
+      query_quads(3, 4, 0.75f);
+      p_glEndQuery(target[i]);
+      p_glBeginQuery(target[i], q[3]); /* nothing */
+      p_glEndQuery(target[i]);
+      /* over two renders: seen in the first alone, then hidden in both */
+      p_glBeginQuery(target[i], q[4]);
+      query_quads(1, 2, 0.4f);
+      p_glFlush();
+      query_quads(1, 2, 0.75f);
+      p_glEndQuery(target[i]);
+      p_glBeginQuery(target[i], q[5]);
+      query_quads(1, 2, 0.75f);
+      p_glFlush();
+      query_quads(1, 2, 0.75f);
+      p_glEndQuery(target[i]);
+      /* the result comes without being waited for */
+      for (unsigned n = 0; n < G21_QUERY_POLLS && !ready; n++) {
+         p_glGetQueryObjectuiv(q[5], GL_QUERY_RESULT_AVAILABLE, &ready);
+         usleep(1000);
+      }
+      if (!ready) {
+         printf("query: not available after %u ms\n", G21_QUERY_POLLS);
+         bad_cells++;
+      }
+      ready = 0;
+      check_query("hidden", q[0], 0);
+      check_query("in front", q[1], 1);
+      check_query("half hidden", q[2], 1);
+      check_query("empty", q[3], 0);
+      check_query("two renders, the first seen", q[4], 1);
+      check_query("two renders, hidden", q[5], 0);
+      /* every third one seen */
+      p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      query_quads(0, 2, 0.5f);
+      for (unsigned n = 0; n < G21_QUERIES; n++) {
+         p_glBeginQuery(target[i], q[n]);
+         query_quads(0, 1, n % 3 ? 0.75f : 0.45f - 0.01f * n);
+         p_glEndQuery(target[i]);
+      }
+      for (unsigned n = 0; n < G21_QUERIES; n++) {
+         char what[32];
+
+         snprintf(what, sizeof(what), "%u of %u", n, G21_QUERIES);
+         check_query(what, q[n], n % 3 == 0);
+      }
+   }
+   p_glDeleteQueries(G21_QUERIES, q);
    p_glDisable(GL_DEPTH_TEST);
    return 1;
 }
@@ -1372,6 +1528,10 @@ main(int argc, char **argv)
       ran = case_zls();
    else if (!strcmp(c, "zlsflat"))
       ran = case_zlsflat();
+   else if (!strcmp(c, "query"))
+      ran = case_query();
+   else if (!strcmp(c, "pounits"))
+      ran = case_pounits();
    else if (!strcmp(c, "polyoffset"))
       ran = case_polyoffset();
    else if (!strcmp(c, "vtf"))
@@ -1399,7 +1559,7 @@ main(int argc, char **argv)
    else if (!strcmp(c, "pointcoord"))
       ran = case_pointcoord();
    else {
-      fprintf(stderr, "cases: version quads depthtex shadow flat zls zlsflat polyoffset vtf facing twoside "
+      fprintf(stderr, "cases: version quads depthtex shadow flat zls zlsflat polyoffset pounits query vtf facing twoside "
                       "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }

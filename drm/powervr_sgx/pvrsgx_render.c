@@ -915,7 +915,6 @@ static void dbg_kicked(struct pvrsgx_render_dbg *d, struct pvrsgx_rt_dataset *s,
 }
 #endif
 
-static int vis_results_init(struct drm_file *file, struct pvrsgx_job *job);
 
 int pvrsgx_render_job_init(struct drm_file *file, struct pvrsgx_job *job,
 			   const struct drm_powervr_sgx_job *in)
@@ -975,7 +974,9 @@ int pvrsgx_render_job_init(struct drm_file *file, struct pvrsgx_job *job,
 		err = err ?: pvrsgx_cmd_take(sdev, kdef, &cctx, vm, &rj->kick[k], present);
 	}
 	kvfree(kicks);
-	err = err ?: vis_results_init(file, job);
+	if (!err && rj->render.vis_results.results_handle && !rj->rtds->vis)
+		err = -EOPNOTSUPP;
+	err = err ?: pvrsgx_render_vis_init(file, job);
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	if (!err)
 		pvrsgx_rtds_put(dbg_track(&sdev->dbg_render, rj->rtds));
@@ -1001,7 +1002,7 @@ void pvrsgx_render_job_fini(struct pvrsgx_job *job)
  * the buffer is mapped here, at submit, as completion runs in the fence
  * signalling path, where a mapping can't be taken.
  */
-static int vis_results_init(struct drm_file *file, struct pvrsgx_job *job)
+int pvrsgx_render_vis_init(struct drm_file *file, struct pvrsgx_job *job)
 {
 	struct pvrsgx_render_job *rj = &job->render;
 	const struct drm_powervr_sgx_ext_vis_results *v = &rj->render.vis_results;
@@ -1010,8 +1011,6 @@ static int vis_results_init(struct drm_file *file, struct pvrsgx_job *job)
 
 	if (!v->results_handle)
 		return 0;
-	if (!rj->rtds->vis)
-		return -EOPNOTSUPP;
 	obj = drm_gem_object_lookup(file, v->results_handle);
 	if (!obj)
 		return -ENOENT;
@@ -1037,11 +1036,15 @@ static int vis_results_init(struct drm_file *file, struct pvrsgx_job *job)
 void pvrsgx_render_job_done(struct pvrsgx_job *job)
 {
 	struct pvrsgx_render_job *rj = &job->render;
-	u32 counts[8];
+	u32 counts[PVRSGX_VIS_COUNTERS];
 
 	if (!rj->vis_obj)
 		return;
-	memcpy(counts, kobj_cpu(rj->rtds->vis) + 8 * rj->vis_slot, sizeof(counts));
+	/* An SGX544 render runs as a transfer, and its ISP wrote the words itself. */
+	if (job->type == DRM_POWERVR_SGX_JOB_TYPE_TRANSFER)
+		pvrsgx_transfer_sgx544_vis_read(job, counts);
+	else
+		memcpy(counts, kobj_cpu(rj->rtds->vis) + 8 * rj->vis_slot, sizeof(counts));
 	iosys_map_memcpy_to(&rj->vis_map, rj->vis_off, counts, sizeof(counts));
 	/*
 	 * The client's counters are in its buffer before a later render's

@@ -166,8 +166,9 @@ static int pvrsgx_ioctl_dev_query(struct drm_device *drm, void *data, struct drm
 			c.job_types &= ~(BIT(DRM_POWERVR_SGX_JOB_TYPE_RENDER) |
 					 BIT(DRM_POWERVR_SGX_JOB_TYPE_TRANSFER));
 		c.render_exts = render ? pvrsgx_cmd_ext_mask(render) : 0;
-		/* Occlusion-query results need a microkernel that collects them. */
-		if (!(sdev->fw.features & PVRSGX_UKFW_FEATURES_VIS_RESULTS_FLAG))
+		/* Occlusion-query results need a microkernel that collects them, or the SGX544's ISP. */
+		if (sdev->family->core == PVRSGX_CORE_SGX544 ? !pvrsgx_transfer_sgx544_vis() :
+		    !(sdev->fw.features & PVRSGX_UKFW_FEATURES_VIS_RESULTS_FLAG))
 			c.render_exts &= ~BIT_ULL(DRM_POWERVR_SGX_EXT_VIS_RESULTS);
 		if (!pvrsgx_transfer_sgx544_zls())
 			c.render_exts &= ~BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_ZLS);

@@ -839,6 +839,21 @@ static const struct pvrsgx_cmd_field sgx544_render_fields[] = {
 	},
 };
 
+static const struct pvrsgx_cmd_field sgx544_vis_results_fields[] = {
+	{
+		.name = "results_handle",
+		.offset = offsetof(struct pvrsgx_cmd_render_all, vis_results.results_handle),
+		.size = 4,
+	},
+	{
+		.name = "results_offset",
+		.offset = offsetof(struct pvrsgx_cmd_render_all, vis_results.results_offset),
+		.size = 4,
+		.check = PVRSGX_CMD_CHECK_MASK,
+		.mask = 0xffffffe0,
+	},
+};
+
 static const struct pvrsgx_cmd_field sgx544_sgx544_render_fields[] = {
 	{
 		.name = "flags",
@@ -884,7 +899,7 @@ static const struct pvrsgx_cmd_field sgx544_sgx544_zls_fields[] = {
 		.offset = offsetof(struct pvrsgx_cmd_render_all, sgx544_zls.flags),
 		.size = 4,
 		.check = PVRSGX_CMD_CHECK_MASK,
-		.mask = DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_FLAG,
+		.mask = 0x00000001,
 	},
 	{
 		.name = "_padding_14",
@@ -895,6 +910,13 @@ static const struct pvrsgx_cmd_field sgx544_sgx544_zls_fields[] = {
 };
 
 static const struct pvrsgx_cmd_ext_def sgx544_render_exts[] = {
+	{
+		.id = DRM_POWERVR_SGX_EXT_VIS_RESULTS,
+		.size = sizeof(struct drm_powervr_sgx_ext_vis_results),
+		.offset = offsetof(struct pvrsgx_cmd_render_all, vis_results),
+		.fields = sgx544_vis_results_fields,
+		.nr_fields = ARRAY_SIZE(sgx544_vis_results_fields),
+	},
 	{
 		.id = DRM_POWERVR_SGX_EXT_SGX544_RENDER,
 		.size = sizeof(struct drm_powervr_sgx_ext_sgx544_render),

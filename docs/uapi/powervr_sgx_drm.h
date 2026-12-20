@@ -851,7 +851,7 @@ struct drm_powervr_sgx_ext {
 #define DRM_POWERVR_SGX_EXT_SGX545_TA_KICK 2
 /* &struct drm_powervr_sgx_ext_sgx530_transfer, for sgx530 */
 #define DRM_POWERVR_SGX_EXT_SGX530_TRANSFER 3
-/* &struct drm_powervr_sgx_ext_vis_results, for sgx545 */
+/* &struct drm_powervr_sgx_ext_vis_results, for sgx545 and sgx544 */
 #define DRM_POWERVR_SGX_EXT_VIS_RESULTS 4
 
 /* &struct drm_powervr_sgx_ext_sgx530_zls, for sgx530 */
@@ -995,7 +995,8 @@ struct drm_powervr_sgx_ext_sgx545_render {
 /**
  * struct drm_powervr_sgx_ext_vis_results - Extension %DRM_POWERVR_SGX_EXT_VIS_RESULTS
  *
- * For &struct drm_powervr_sgx_cmd_render, on sgx545.
+ * For &struct drm_powervr_sgx_cmd_render, on sgx545 and sgx544. The SGX544
+ * counts nothing: a counter is 1 when a sample passed, else 0.
  * Absent, its fields read as zero.
  */
 struct drm_powervr_sgx_ext_vis_results {

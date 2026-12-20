@@ -30,7 +30,21 @@ struct pvrsgx_transfer_ctx {
 	 * core 0 walks the render's tiles. NULL on other cores.
 	 */
 	struct pvrsgx_kobj *empty_rgn;
+	/*
+	 * SGX544: occlusion-query results, PVRSGX_SGX544_VIS_PAGES pages in the
+	 * context's VM, a render's each in turn (@vis_next), a 32-bit word per
+	 * query index in it, or NULL (sgx544_vis=0, other cores).
+	 */
+	struct pvrsgx_kobj *vis;
+	u32 vis_next;
 };
+
+/*
+ * A render's result words are read at its completion, when the next one may have started: more
+ * pages than renders in flight. A whole page each, as the hardware's smallest alignment is not known.
+ */
+#define PVRSGX_SGX544_VIS_PAGES		8
+#define PVRSGX_SGX544_VIS_PAGE_BYTES	0x1000
 
 /*
  * An SGX544 render's TA scene (sgx544-a31-plan.md, stage 7, "The SGX544 render
@@ -204,6 +218,8 @@ struct pvrsgx_transfer_job {
 	 */
 	u64 zls_depth, zls_stencil;
 	bool zls_load;
+	/* An SGX544 render's page of the context's occlusion-query results. */
+	u32 vis_page;
 };
 
 int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx);
@@ -229,6 +245,10 @@ int pvrsgx_transfer_sgx544_from_render(const struct pvrsgx_cmd_render_all *r, u6
 				       struct pvrsgx_cmd_transfer_all *x, u64 *x_present);
 /* SGX544: the module's sgx544_zls: DRM_POWERVR_SGX_EXT_SGX544_ZLS is offered and taken. */
 bool pvrsgx_transfer_sgx544_zls(void);
+/* SGX544: the module's sgx544_vis: DRM_POWERVR_SGX_EXT_VIS_RESULTS is offered and taken. */
+bool pvrsgx_transfer_sgx544_vis(void);
+/* A finished SGX544 render's first PVRSGX_VIS_COUNTERS occlusion-query result words. */
+void pvrsgx_transfer_sgx544_vis_read(const struct pvrsgx_job *job, u32 *counts);
 /* The SGX544's own 3D registers, before a 3D-only render on that core. */
 void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job);
 void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6]);

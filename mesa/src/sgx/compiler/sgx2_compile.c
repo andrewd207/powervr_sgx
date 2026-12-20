@@ -5463,6 +5463,94 @@ s2_emit_derivative(struct s2_ctx *s, nir_intrinsic_instr *in, struct s2_val *v, 
    v->comp = 0;
 }
 
+/* ld/st's mode and size fields (usse2-isa.md "Loads, stores and fences") */
+#define S2_LDST_AM_VAL_ABSOLUTE  0u       /* a: the address as given */
+#define S2_LDST_AM_VAL_LOCAL     1u       /* l: per-instance scratch on the SGX545; on the SGX544 the
+                                             same address for every instance (A2g) */
+#define S2_LDST_SIZE_VAL_DWORD   0u
+#define S2_SPILL_DRC             0u       /* phase 2: every reload on DRC 0, waited on at once */
+#define S2_SPILL_RPT             1u       /* one dword a word: a repeat steps the base too */
+
+/* a source's component in a register of its own, as a memory word's base and value take it */
+static struct s2_ref
+s2_mem_reg(struct s2_ctx *s, const nir_src *src, unsigned comp)
+{
+   const nir_legacy_src ls = nir_legacy_chase_src((nir_src *)src);
+   const struct s2_ref r = s2_vref(s2_new_vreg(s, 1), 0);
+
+   s2_copy(s, r, s2_src_comp(s, &ls, comp));
+   return r;
+}
+
+/* a load or store of one dword at base + 4 x offset (with moe: usse2-isa.md "Loads and stores from
+ * a pixel task"), the form a vertex task ran with too (SGX_VS_PROBE, 2026-12-20) */
+static struct s2_ins *
+s2_mem_word(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref base, unsigned offset)
+{
+   struct s2_ins *i = s2_add(s, opc);
+
+   i->in.am = S2_LDST_AM_VAL_ABSOLUTE;
+   i->in.size = S2_LDST_SIZE_VAL_DWORD;
+   i->in.rpt = S2_SPILL_RPT;
+   i->in.moe = true;
+   i->src[0] = base;
+   i->src[1] = s2_ref(S2_IMM, offset);
+   return i;
+}
+
+/* global memory, 32-bit words, in a vertex program: an uncovered pixel's word would run too, and
+ * what a store does there is not known */
+static bool
+s2_mem_ok(struct s2_ctx *s, const nir_intrinsic_instr *in, unsigned bits, unsigned comps)
+{
+   if (s->c->stage == MESA_SHADER_VERTEX && bits == 32 && comps <= S2_VEC4)
+      return true;
+   sgx_fail(s->c, "USSE2: %s of %u x %u bits in this stage", nir_intrinsic_infos[in->intrinsic].name,
+            comps, bits);
+   return false;
+}
+
+static void
+s2_emit_load_global(struct s2_ctx *s, nir_intrinsic_instr *in, struct s2_val *v)
+{
+   const unsigned n = in->def.num_components;
+
+   if (!s2_mem_ok(s, in, in->def.bit_size, n))
+      return;
+   const struct s2_ref base = s2_mem_reg(s, &in->src[0], 0);
+
+   v->kind = S2_VAL_V;
+   v->n = s2_new_vreg(s, n);
+   v->comp = 0;
+   for (unsigned k = 0; k < n; k++) {
+      struct s2_ins *ld = s2_mem_word(s, SGX2_ISA_OPC_LD, base, k);
+
+      ld->in.drc = S2_SPILL_DRC;
+      ld->src[2] = s2_ref(S2_IMM, 0); /* no range: the assembler's unused source */
+      ld->dst = s2_vref(v->n, k);
+   }
+   /* (the wait orders what reads the registers after the loads: s2_sched's fences) */
+   s2_add(s, SGX2_ISA_OPC_WDF)->in.drc = S2_SPILL_DRC;
+}
+
+static void
+s2_emit_store_global(struct s2_ctx *s, nir_intrinsic_instr *in)
+{
+   const unsigned n = in->src[0].ssa->num_components;
+
+   if (!s2_mem_ok(s, in, in->src[0].ssa->bit_size, n))
+      return;
+   const struct s2_ref base = s2_mem_reg(s, &in->src[1], 0);
+
+   for (unsigned k = 0; k < n; k++) {
+      if (!(nir_intrinsic_write_mask(in) & BIT(k)))
+         continue;
+      const struct s2_ref value = s2_mem_reg(s, &in->src[0], k);
+
+      s2_mem_word(s, SGX2_ISA_OPC_ST, base, k)->src[2] = value;
+   }
+}
+
 static void
 s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
 {
@@ -5621,6 +5709,13 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
    }
    case nir_intrinsic_load_ubo:
       sgx_fail(c, "USSE2: a uniform block (no memory load in the backend yet)");
+      return;
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+      s2_emit_load_global(s, in, v);
+      return;
+   case nir_intrinsic_store_global:
+      s2_emit_store_global(s, in);
       return;
    case nir_intrinsic_load_front_face:
       s2_emit_front_face(s, v);
@@ -10008,8 +10103,6 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 #define S2_SPILL_LOOP_WEIGHT     8u       /* a touch in a loop counts this much per depth */
 #define S2_SPILL_LOOP_DEPTH_MAX  6u       /* (the weight's power stops here) */
 #define S2_SPILL_SCORE_SCALE     16u      /* fixed point for the gap per weighted touch */
-#define S2_SPILL_DRC             0u       /* phase 2: every reload on DRC 0, waited on at once */
-#define S2_SPILL_RPT             1u       /* one dword a word: a repeat steps the base too */
 #define S2_SPILL_DWORD_BYTES     4u
 #define S2_SPILL_PAIR_REGS       2u       /* the spill pair: the base, then the offset (the prologue's temporary) */
 #define S2_SPILL_BASE_REG        0u       /* S2_SPILL n: the base */
@@ -10024,11 +10117,6 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 #define S2_SPILL_LOCAL_HIGH_SHIFT     2u  /* the region key: g45 x 4 + g17 */
 #define S2_G_PIPE                     17u
 #define S2_G_SLOT_HIGH                45u
-/* ld/st's mode and size fields (usse2-isa.md "Loads, stores and fences") */
-#define S2_LDST_AM_VAL_ABSOLUTE  0u       /* a: the address as given */
-#define S2_LDST_AM_VAL_LOCAL     1u       /* l: per-instance scratch on the SGX545; on the SGX544 the
-                                             same address for every instance (A2g) */
-#define S2_LDST_SIZE_VAL_DWORD   0u
 #define S2_VS_PROBE_INS_MAX      5u /* s2_vs_probe: limm, ld, wdf, limm, st */
 
 /* a touch's weight for the spill cost: S2_SPILL_LOOP_WEIGHT ^ depth */
@@ -13032,7 +13120,9 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
    if (!c->failed)
       s2_wdf_h11(&s);
    s2_time(times, S2_PASS_WAITS, &t);
-   if (!c->failed && c->opts->vs_probe && c->stage == MESA_SHADER_VERTEX)
+   if (!c->failed && (c->opts->vs_probe == SGX_VS_PROBE_STORE ||
+                      c->opts->vs_probe == SGX_VS_PROBE_LOAD) &&
+       c->stage == MESA_SHADER_VERTEX)
       s2_vs_probe(&s);
    if (!c->failed && c->opts->o1_probe && c->stage == MESA_SHADER_FRAGMENT)
       s2_o1_probe(&s);

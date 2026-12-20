@@ -149,6 +149,7 @@ struct sgx2_blend {
 
 #define SGX_VS_PROBE_STORE 1u
 #define SGX_VS_PROBE_LOAD  2u
+#define SGX_VS_PROBE_EACH  3u /* each vertex its own dword: in NIR (sgx_program.c), nothing for the compiler */
 #define SGX_VS_PROBE_VALUE 0x5eed0544u
 
 /* what a USSE2 compile that failed was made again without (sgx_compile, sgx_shader.fallback) */

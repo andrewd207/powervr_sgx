@@ -728,7 +728,10 @@ lower_plane_handle(nir_builder *b, nir_tex_instr *tex, void *data)
 /*
  * SGX_VS_PROBE=1 (a store) or 2 (a load, then a store): every USSE2 vertex program begins with a
  * probe of memory access from a vertex task, in a buffer of the context's own: a page of guard
- * words, the page the probe uses, a page of guard words.
+ * words, the page the probe uses, a page of guard words. SGX_VS_PROBE=3: each vertex its own dword of
+ * that page (gl_VertexID's): what a vertex program with a uniform named VS_PROBE_STORE_NAME writes to
+ * its first varying is stored there too (the varyings have lost their own names by then), and an input
+ * named VS_PROBE_LOAD_NAME reads it (mesa/tests/sgx_gl21_544.c vsmem).
  */
 #define SGX_O1_PROBE_ENV    "SGX_O1_PROBE" /* hex: every pixel program also writes it to o1 */
 #define SGX_VS_PROBE_ENV    "SGX_VS_PROBE"
@@ -738,6 +741,9 @@ lower_plane_handle(nir_builder *b, nir_tex_instr *tex, void *data)
 #define VS_PROBE_SRC_BYTES  (VS_PROBE_PAGE_BYTES + VS_PROBE_PAGE_BYTES / 2u)
 #define VS_PROBE_GUARD      0xa5a5a5a5u
 #define VS_PROBE_LOADED     0x10ad5eedu /* what the CPU leaves for the load */
+#define VS_PROBE_STORE_NAME "vsp_store"
+#define VS_PROBE_LOAD_NAME  "vsp_load"
+#define VS_PROBE_VERTS      512u /* the page's first half, under VS_PROBE_SRC_BYTES: a power of two */
 
 static unsigned
 vs_probe_mode(void)
@@ -745,6 +751,56 @@ vs_probe_mode(void)
    const char *v = getenv(SGX_VS_PROBE_ENV);
 
    return v ? (unsigned)atoi(v) : 0;
+}
+
+/* the address of the vertex's dword; a vertex past VS_PROBE_VERTS wraps, inside the page */
+static nir_def *
+vs_probe_addr(nir_builder *b, uint32_t va)
+{
+   nir_def *id = nir_iand_imm(b, nir_load_vertex_id(b), VS_PROBE_VERTS - 1);
+
+   return nir_iadd_imm(b, nir_imul_imm(b, id, sizeof(uint32_t)), va);
+}
+
+/* SGX_VS_PROBE=3 (above), on the program's variables */
+static void
+vs_probe_each(nir_shader *nir, uint32_t va)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   bool stores = false;
+
+   nir_foreach_variable_with_modes (var, nir, nir_var_uniform)
+      stores |= var->name && !strcmp(var->name, VS_PROBE_STORE_NAME);
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+
+         if (in->intrinsic != nir_intrinsic_load_deref && in->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         const nir_variable *var = nir_intrinsic_get_var(in, 0);
+
+         if (!var)
+            continue;
+         if (in->intrinsic == nir_intrinsic_store_deref && var->data.mode == nir_var_shader_out &&
+             stores && var->data.location == VARYING_SLOT_VAR0) {
+            b.cursor = nir_after_instr(instr);
+            nir_store_global(&b, nir_channel(&b, in->src[1].ssa, 0), vs_probe_addr(&b, va),
+                             .align_mul = sizeof(uint32_t));
+         } else if (in->intrinsic == nir_intrinsic_load_deref &&
+                    var->data.mode == nir_var_shader_in && var->name &&
+                    !strcmp(var->name, VS_PROBE_LOAD_NAME)) {
+            b.cursor = nir_before_instr(instr);
+            /* (st's attributes are vec4s: the word in the first component) */
+            nir_def *word = nir_load_global(&b, 1, 32, vs_probe_addr(&b, va),
+                                            .align_mul = sizeof(uint32_t));
+
+            nir_def_replace(&in->def, nir_pad_vector_imm_int(&b, word, 0, in->def.num_components));
+         }
+      }
+   }
 }
 
 void
@@ -6619,6 +6675,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    struct sgx_shader out;
    struct prog_info info = {0};
    bool vertex = nir->info.stage == MESA_SHADER_VERTEX;
+   if (vertex && vs_probe_mode() == SGX_VS_PROBE_EACH && sgxws_bo_valid(&ctx->vs_probe_bo))
+      vs_probe_each(nir, ctx->vs_probe_bo.va + VS_PROBE_DST_BYTES);
    /* the other way round (SGX_DEBUG=nicheck): no diagnostics or dumps */
    bool quiet = native_ints != SGX_INTS_SCREEN;
    bool screen_ints = screen->base.shader_caps[nir->info.stage].integers != 0;

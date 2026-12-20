@@ -26,10 +26,12 @@
 
 #include "compiler/glsl_types.h"
 #include "gallium/drivers/sgx/sgx_context.h"
+#include "gallium/drivers/sgx/sgx_disk_cache.h"
 #include "gallium/drivers/sgx/sgx_program.h"
 #include "gallium/drivers/sgx/sgx_public.h"
 #include "gallium/drivers/sgx/sgx_resource.h"
 #include "gallium/drivers/sgx/sgx_screen.h"
+#include "gallium/winsys/sgx/drm/sgx_fprint.h"
 #include "gallium/winsys/sgx/drm/sgx_frame.h"
 #include "nir.h"
 #include "nir_builder.h"
@@ -39,6 +41,7 @@
 #include "sgx_core.h"
 #include "util/format/u_format.h"
 #include "util/box.h"
+#include "util/disk_cache.h"
 #include "util/u_inlines.h"
 
 #include <errno.h>
@@ -2143,6 +2146,225 @@ check_tex_bases(struct bench *bb)
    return fails;
 }
 
+#ifdef ENABLE_SHADER_CACHE
+#define BENCH_CK_DRIVER "sgx_drawbench"
+#define BENCH_CK_BUILD  "0"
+#define BENCH_CK_DIR    "/tmp/sgx_drawbench_XXXXXX"
+/* the units changed: the first (its state in sa registers in a pixel program), the last (limms) */
+#define BENCH_CK_ENDS   2u
+
+/* what a draw changes of the one before it: */
+enum bench_ck {
+   BENCH_CK_SAME,
+   BENCH_CK_ADDRESS, /* every unit another texture, all alike: the one change that is no key's */
+   BENCH_CK_WRAP_S,
+   BENCH_CK_WRAP_T,
+   BENCH_CK_MAG,
+   BENCH_CK_MIN,
+   BENCH_CK_SIZE,
+   BENCH_CK_FORMAT,
+   BENCH_CK_VALUE, /* a uniform's value */
+   BENCH_CK_CHANGES,
+};
+
+static const char *const ck_names[BENCH_CK_CHANGES] = {
+   "nothing", "addresses", "wrap s", "wrap t", "mag filter", "min filter", "size", "format",
+   "a uniform's value",
+};
+
+/* a program's words and the sa values written for it, in one number */
+static uint64_t
+program_hash(const struct sgx_pipe_shader *v)
+{
+   uint64_t h = sgx_fprint_u64(sgx_fprint_u64(0, v->prog.code_fprint), v->prog.n_sa544);
+
+   for (unsigned k = 0; k < v->prog.n_sa544; k++)
+      h = sgx_fprint_u64(h, v->prog.sa544[k]);
+   for (unsigned k = 0; k < v->prog.n_xsa544; k++)
+      h = sgx_fprint_u64(h, v->prog.xsa544[k]);
+   return h;
+}
+
+/* The disk cache's entries of programs that read 16 textures: kept without the textures' addresses,
+ * so a draw whose textures only lie elsewhere finds its program, and one with anything else of them
+ * changed does not.  Each program, stored or found, is the one compiled with no cache.  A new entry
+ * is seen by the bytes the screen holds for the cache's writer.  0 or the failures. */
+static int
+check_cache_key(struct bench *bb)
+{
+   struct pipe_context *p = bb->pipe;
+   struct sgx_context *ctx = sgx_context(p);
+   struct sgx_screen *screen = sgx_screen(bb->screen);
+   struct disk_cache *const was = screen->disk_cache;
+   const int64_t was_quiet = screen->cache_quiet_ns;
+   const uint64_t debug = sgx_drv_debug;
+   /* (texture set 0 and 1 are alike; the third is larger, the fourth of another format) */
+   enum { SET_A, SET_B, SET_LARGE, SET_FORMAT, SETS };
+   struct pipe_resource *tex[SETS][BENCH_TB_UNITS];
+   struct pipe_sampler_view *view[SETS][BENCH_TB_UNITS];
+   void *sampler[BENCH_CK_CHANGES];
+   char dir[] = BENCH_CK_DIR, rm[sizeof(dir) + 16];
+   int fails = 0;
+   unsigned checks = 0;
+
+   if (!mkdtemp(dir)) {
+      perror(dir);
+      return 1;
+   }
+   setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+   struct disk_cache *cache = disk_cache_create(BENCH_CK_DRIVER, BENCH_CK_BUILD, 0);
+
+   if (!cache) {
+      fprintf(stderr, "sgx_drawbench: cache key: no cache in %s\n", dir);
+      return 1;
+   }
+   for (unsigned set = 0; set < SETS; set++) {
+      const unsigned size = set == SET_LARGE ? 2 * BENCH_TEXTURE_SIZE : BENCH_TEXTURE_SIZE;
+      const struct pipe_resource tt = {
+         .target = PIPE_TEXTURE_2D,
+         .format = set == SET_FORMAT ? PIPE_FORMAT_B5G6R5_UNORM : PIPE_FORMAT_R8G8B8A8_UNORM,
+         .bind = PIPE_BIND_SAMPLER_VIEW, .width0 = size, .height0 = size, .depth0 = 1, .array_size = 1,
+      };
+      const struct pipe_sampler_view vt = {
+         .target = PIPE_TEXTURE_2D, .format = tt.format, .swizzle_r = PIPE_SWIZZLE_X,
+         .swizzle_g = PIPE_SWIZZLE_Y, .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+      };
+
+      for (unsigned u = 0; u < BENCH_TB_UNITS; u++) {
+         tex[set][u] = bb->screen->resource_create(bb->screen, &tt);
+         view[set][u] = tex[set][u] ? p->create_sampler_view(p, tex[set][u], &vt) : NULL;
+         if (!view[set][u]) {
+            fprintf(stderr, "sgx_drawbench: cache key: no texture\n");
+            return 1;
+         }
+      }
+   }
+   for (unsigned c = 0; c < BENCH_CK_CHANGES; c++) {
+      const struct pipe_sampler_state ss = {
+         .wrap_s = c == BENCH_CK_WRAP_S ? PIPE_TEX_WRAP_REPEAT : PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .wrap_t = c == BENCH_CK_WRAP_T ? PIPE_TEX_WRAP_MIRROR_REPEAT : PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+         .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+         .mag_img_filter = c == BENCH_CK_MAG ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
+         .min_img_filter = c == BENCH_CK_MIN ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
+      };
+
+      sampler[c] = p->create_sampler_state(p, &ss);
+   }
+   screen->cache_quiet_ns = INT64_MAX; /* (so that every entry made is held, and counted) */
+   enum { RUN_NO_CACHE, RUN_FILL, RUN_FOUND, RUN_ADDRESS_KEYS, RUNS };
+   for (unsigned s = 0; s < 2; s++) {
+      const mesa_shader_stage stage = s ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
+      const char *name = s ? "vertex" : "pixel";
+      uint64_t hash[RUNS][BENCH_CK_ENDS][BENCH_CK_CHANGES] = {0};
+
+      for (unsigned run = 0; run < RUNS; run++)
+         for (unsigned end = 0; end < BENCH_CK_ENDS; end++)
+            for (unsigned c = 0; c < BENCH_CK_CHANGES; c++) {
+               const unsigned at = end ? BENCH_TB_UNITS - 1 : 0;
+               struct pipe_shader_state so = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_units_shader(stage)};
+               struct pipe_sampler_view *views[BENCH_TB_UNITS];
+               void *samplers[BENCH_TB_UNITS], *none[BENCH_TB_UNITS] = {NULL};
+               float tint[BENCH_TB_TINT_DWORDS];
+               const struct pipe_constant_buffer cb = {.buffer_size = sizeof(tint), .user_buffer = tint};
+
+               for (unsigned u = 0; u < BENCH_TB_UNITS; u++) {
+                  views[u] = view[c == BENCH_CK_ADDRESS ? SET_B : SET_A][u];
+                  samplers[u] = sampler[BENCH_CK_SAME];
+               }
+               samplers[at] = sampler[c];
+               if (c == BENCH_CK_SIZE || c == BENCH_CK_FORMAT)
+                  views[at] = view[c == BENCH_CK_SIZE ? SET_LARGE : SET_FORMAT][at];
+               for (unsigned k = 0; k < BENCH_TB_TINT_DWORDS; k++)
+                  tint[k] = BENCH_TB_TINT_BASE + BENCH_TB_TINT_STEP * (k + (c == BENCH_CK_VALUE));
+               screen->disk_cache = run == RUN_NO_CACHE ? NULL : cache;
+               sgx_drv_debug = debug | (run == RUN_ADDRESS_KEYS ? SGX_DEBUG_NO_BASE_PATCH : 0);
+               const size_t held = screen->cache_held_bytes;
+               /* (a program of its own for each, so that none is patched from the one before) */
+               void *cso = s ? p->create_vs_state(p, &so) : p->create_fs_state(p, &so);
+
+               set_real_matrix(bb, 0, BENCH_ANGLE_STEP);
+               p->bind_vertex_elements_state(p, bb->velems);
+               p->bind_vs_state(p, s ? cso : bb->vs);
+               p->bind_fs_state(p, s ? bb->fs : cso);
+               p->bind_sampler_states(p, stage, 0, BENCH_TB_UNITS, samplers);
+               p->set_sampler_views(p, stage, 0, BENCH_TB_UNITS, 0, views);
+               p->set_constant_buffer(p, stage, 0, &cb);
+               draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+
+               const struct sgx_pipe_shader *v = s ? ctx->vs : sgx_usse2_specialize_fs(ctx, ctx->fs);
+               const bool entry = screen->cache_held_bytes != held;
+               /* a new entry: in the first run for each change but the addresses', and for the
+                * unchanged draw once; with the addresses in the keys for theirs too */
+               const bool want = run == RUN_FILL ? c != BENCH_CK_ADDRESS && !(end && (c == BENCH_CK_SAME || c == BENCH_CK_VALUE))
+                                                 : run == RUN_ADDRESS_KEYS && !(end && (c <= BENCH_CK_ADDRESS || c == BENCH_CK_VALUE));
+
+               hash[run][end][c] = v ? program_hash(v) : 0;
+               checks++;
+               if (entry != want) {
+                  fprintf(stderr, "sgx_drawbench: cache key: %s, run %u, unit %u, %s changed: %s\n", name,
+                          run, at, ck_names[c], entry ? "not found" : "another program's entry taken");
+                  fails++;
+               }
+               p->flush(p, NULL, 0);
+               p->set_sampler_views(p, stage, 0, 0, BENCH_TB_UNITS, NULL);
+               p->bind_sampler_states(p, stage, 0, BENCH_TB_UNITS, none);
+               p->set_constant_buffer(p, stage, 0, NULL);
+               p->bind_vs_state(p, bb->vs);
+               p->bind_fs_state(p, bb->fs);
+               s ? p->delete_vs_state(p, cso) : p->delete_fs_state(p, cso);
+            }
+      for (unsigned end = 0; end < BENCH_CK_ENDS; end++)
+         for (unsigned c = 0; c < BENCH_CK_CHANGES; c++) {
+            for (unsigned run = 0; run < RUNS; run++) {
+               checks++;
+               if (hash[run][end][c] && hash[run][end][c] == hash[RUN_NO_CACHE][end][c])
+                  continue;
+               fprintf(stderr, "sgx_drawbench: cache key: %s, run %u, end %u, %s changed: not the program "
+                               "compiled with no cache\n", name, run, end, ck_names[c]);
+               fails++;
+            }
+            for (unsigned d = 0; d < c; d++) {
+               checks++;
+               if (hash[RUN_NO_CACHE][end][c] != hash[RUN_NO_CACHE][end][d])
+                  continue;
+               fprintf(stderr, "sgx_drawbench: cache key: %s, end %u: %s and %s changed make one program\n",
+                       name, end, ck_names[d], ck_names[c]);
+               fails++;
+            }
+         }
+   }
+   sgx_drv_debug = debug;
+   /* (what is held goes to this cache, then it is the screen's own again) */
+   screen->disk_cache = cache;
+   screen->cache_quiet_ns = 0;
+   sgx_disk_cache_frame(screen);
+   disk_cache_destroy(cache);
+   screen->disk_cache = was;
+   screen->cache_quiet_ns = was_quiet;
+   for (unsigned set = 0; set < SETS; set++)
+      for (unsigned u = 0; u < BENCH_TB_UNITS; u++) {
+         if (p->sampler_view_release)
+            p->sampler_view_release(p, view[set][u]);
+         pipe_resource_reference(&tex[set][u], NULL);
+      }
+   for (unsigned c = 0; c < BENCH_CK_CHANGES; c++)
+      p->delete_sampler_state(p, sampler[c]);
+   /* (the directory is this run's own, of mkdtemp) */
+   snprintf(rm, sizeof(rm), "rm -rf %s", dir);
+   if (system(rm))
+      fprintf(stderr, "sgx_drawbench: %s is left behind\n", dir);
+   printf("cache key: %u checks, %d failures\n", checks, fails);
+   return fails;
+}
+#else
+static int
+check_cache_key(struct bench *bb)
+{
+   printf("cache key: no shader cache in this build\n");
+   return 0;
+}
+#endif
+
 int
 main(int argc, char **argv)
 {
@@ -2216,6 +2438,7 @@ main(int argc, char **argv)
       fails += check_vfetch(&bb);
       fails += check_index_bounds(&bb);
       fails += check_tex_bases(&bb);
+      fails += check_cache_key(&bb);
       fails += check_discard_patch(&bb);
       fails += check_polygon_mode(&bb);
       fails += check_border(&bb);

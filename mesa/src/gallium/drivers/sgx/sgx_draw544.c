@@ -139,20 +139,31 @@ index_at(const struct pipe_draw_info *info, const void *idx, unsigned i)
 
 /* The smallest and largest index of a draw (the bias added), from idx (its first index). A
  * buffer's are kept for the next draw of the same range (sgx_resource.index_bounds) while the
- * buffer is not written: a static mesh's indices were all read again every draw
- * before. A buffer mapped for writes, or user indices, are read each time. */
+ * buffer is not written: a static mesh's indices were all read again every draw before. A buffer
+ * mapped for writes, or user indices, are read each time. Contexts that share the buffer may draw
+ * from it at once, so the kept entry is copied in and out under the screen's lock; and the write
+ * count is the one from before the indices were read, so that a write in between makes the entry
+ * stale, not current. SGX_DEBUG=noindexbounds reads them every draw */
 static void
-index_bounds(const struct pipe_draw_info *info, const struct pipe_draw_start_count_bias *dr,
-             const void *idx, unsigned *lo_out, unsigned *hi_out)
+index_bounds(struct sgx_context *ctx, const struct pipe_draw_info *info,
+             const struct pipe_draw_start_count_bias *dr, const void *idx, unsigned *lo_out, unsigned *hi_out)
 {
+   struct sgx_screen *screen = sgx_screen(ctx->base.screen);
    struct sgx_resource *res = info->has_user_indices ? NULL : sgx_resource(info->index.resource);
-   struct sgx_index_bounds *c = res && !res->write_maps ? &res->index_bounds : NULL;
+   const bool keep = res && !res->write_maps && !(sgx_drv_debug & SGX_DEBUG_NO_INDEX_BOUNDS);
+   const uint32_t gen = keep ? res->gen : 0;
+   struct sgx_index_bounds c = {0};
    unsigned lo = ~0u, hi = 0;
 
-   if (c && c->valid && c->data == res->data && c->gen == res->gen && c->start == dr->start &&
-       c->count == dr->count && c->bias == dr->index_bias && c->index_size == info->index_size) {
-      *lo_out = c->lo;
-      *hi_out = c->hi;
+   if (keep) {
+      simple_mtx_lock(&screen->lock);
+      c = res->index_bounds;
+      simple_mtx_unlock(&screen->lock);
+   }
+   if (c.valid && c.gen == gen && c.start == dr->start && c.count == dr->count &&
+       c.bias == dr->index_bias && c.index_size == info->index_size) {
+      *lo_out = c.lo;
+      *hi_out = c.hi;
       return;
    }
    for (unsigned i = 0; i < dr->count; i++) {
@@ -161,11 +172,14 @@ index_bounds(const struct pipe_draw_info *info, const struct pipe_draw_start_cou
       lo = MIN2(lo, x);
       hi = MAX2(hi, x);
    }
-   if (c)
-      *c = (struct sgx_index_bounds){.data = res->data, .gen = res->gen, .start = dr->start,
-                                     .count = dr->count, .bias = dr->index_bias,
-                                     .index_size = info->index_size, .lo = lo, .hi = hi,
-                                     .valid = true};
+   if (keep) {
+      simple_mtx_lock(&screen->lock);
+      res->index_bounds = (struct sgx_index_bounds){
+         .gen = gen, .start = dr->start, .count = dr->count, .bias = dr->index_bias,
+         .index_size = info->index_size, .lo = lo, .hi = hi, .valid = true,
+      };
+      simple_mtx_unlock(&screen->lock);
+   }
    *lo_out = lo;
    *hi_out = hi;
 }
@@ -809,7 +823,7 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
       if (!idx)
          return;
       idx = (const uint8_t *)idx + (size_t)dr->start * info->index_size;
-      index_bounds(info, dr, idx, &lo, &hi);
+      index_bounds(ctx, info, dr, idx, &lo, &hi);
       first = lo;
       if ((uint64_t)hi - lo + 1u > SGXWS_MAX_INDICES) {
          draw_split(ctx, info, dr, tex, tex_fprint, sa_fprint);

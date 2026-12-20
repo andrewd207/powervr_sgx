@@ -69,9 +69,9 @@ struct sgx_resource {
    unsigned write_maps;
    uint64_t written_ns;     /* buffers: when last written */
    /* index buffers: a draw's index range and its smallest and largest index after the bias
-    * (sgx_draw544.c index_bounds), kept while gen and data are as they were */
+    * (sgx_draw544.c index_bounds), kept while gen is as it was; read and written
+    * with the screen's lock held */
    struct sgx_index_bounds {
-      const void *data;
       uint32_t gen, start, count;
       int bias;
       unsigned index_size;

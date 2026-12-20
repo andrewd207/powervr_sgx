@@ -28,6 +28,13 @@
  *   stipple   glPolygonStipple: every pixel of a full quad against a pattern with no symmetry (needs
  *             SGX_DISCARD=1)
  *   tex3d     3D textures: the nearest slice, two mixed, r repeated, and s at its edge for each wrap
+ *   tex3dmip  a mipmapped 3D texture, each level its own red and each slice its own green: every filter,
+ *             an uneven size, a base level, a bias, generated levels, against the same worked out here
+ *   derivs    dFdx, dFdy and fwidth of computed values, the same in every pixel of two triangles
+ *   linestipple  glLineStipple: along each axis both ways, at a slope, with a factor, in perspective,
+ *             blended, and each segment of a strip from its own start
+ *   discardlines  lines and points whose alpha test fails for half of them, over a clear colour, and
+ *             with a depth buffer written
  *   polymode  glPolygonMode: GL_LINE draws a quad's outline with no diagonal and a triangle
  *             strip's with it, GL_POINT its corners alone, and GL_FILL again fills
  *   zlsflat   a depth clear nothing wrote over, which no render stores: still there in the next ones
@@ -225,6 +232,10 @@
    X(void, glTexParameteri, (GLenum, GLenum, GLint))                                           \
    X(void, glTexParameterfv, (GLenum, GLenum, const GLfloat *))                                \
    X(void, glTexCoord2f, (GLfloat, GLfloat))                                                   \
+   X(void, glBlendFunc, (GLenum, GLenum)) \
+   X(void, glVertex4f, (GLfloat, GLfloat, GLfloat, GLfloat)) \
+   X(void, glLineStipple, (GLint, GLushort)) \
+   X(void, glDeleteTextures, (GLsizei, const GLuint *))                                        \
    X(void, glDeleteRenderbuffers, (GLsizei, const GLuint *))                                   \
    X(void, glDeleteFramebuffers, (GLsizei, const GLuint *))                                    \
    X(void, glGenRenderbuffers, (GLsizei, GLuint *))                                            \
@@ -1594,6 +1605,328 @@ case_tex3d(void)
    return 1;
 }
 
+/* a pixel of the last glReadPixels of the whole window */
+static unsigned char window_px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+
+static int
+px_is(int x, int y, int r, int g, int b)
+{
+   const unsigned char *p = window_px + (y * G21_SIZE_PX + x) * G21_CHANNELS;
+
+   return abs(p[0] - r) <= G21_TOL && abs(p[1] - g) <= G21_TOL && abs(p[2] - b) <= G21_TOL;
+}
+
+/* window coordinates at clip w */
+static void
+window_vertex(float x, float y, float w)
+{
+   p_glVertex4f((x * 2.0f / G21_SIZE_PX - 1.0f) * w, (y * 2.0f / G21_SIZE_PX - 1.0f) * w, 0.0f, w);
+}
+
+/* each line: its pixels one after another along its longer axis, all but the last, follow the pattern
+ * from its start; where the two axes tie on a slope the pixel may be either side */
+static int
+case_linestipple(void)
+{
+#define LS_PATTERN 0x1c47 /* no symmetry */
+   static const struct {
+      const char *name;
+      float x0, y0, x1, y1;
+      int factor;
+      float w0, w1;
+      int blend, strip;
+   } t[] = {
+      {"right", 4.5f, 10.5f, 60.5f, 10.5f, 1, 1, 1},
+      {"left", 60.5f, 20.5f, 4.5f, 20.5f, 1, 1, 1},
+      {"up", 10.5f, 4.5f, 10.5f, 60.5f, 1, 1, 1},
+      {"down", 20.5f, 60.5f, 20.5f, 4.5f, 1, 1, 1},
+      {"a factor of 3", 4.5f, 10.5f, 60.5f, 10.5f, 3, 1, 1},
+      {"a slope", 4.5f, 10.5f, 60.5f, 31.5f, 2, 1, 1},
+      {"a steep slope, down", 40.5f, 60.5f, 26.5f, 4.5f, 1, 1, 1},
+      {"in perspective", 4.5f, 10.5f, 60.5f, 10.5f, 2, 1, 4},
+      {"blended", 4.5f, 10.5f, 60.5f, 10.5f, 1, 1, 1, 1},
+      {"a strip", 4.5f, 10.5f, 34.5f, 10.5f, 1, 1, 1, 0, 1},
+   };
+
+   p_glClearColor(0, 0, 1, 1);
+   p_glEnable(GL_LINE_STIPPLE);
+   for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+      const float dx = t[i].x1 - t[i].x0, dy = t[i].y1 - t[i].y0;
+      const int n = (int)(fabsf(dx) > fabsf(dy) ? fabsf(dx) : fabsf(dy));
+      const int red = t[i].blend ? G21_FULL / 2 : G21_FULL, blue = t[i].blend ? G21_FULL / 2 : 0;
+      int wrong = 0, first = -1, lit = 0, total = 0;
+
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glLineStipple(t[i].factor, LS_PATTERN);
+      if (t[i].blend) {
+         p_glEnable(GL_BLEND);
+         p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+      }
+      p_glColor4f(1, 0, 0, t[i].blend ? 0.5f : 1.0f);
+      p_glBegin(t[i].strip ? GL_LINE_STRIP : GL_LINES);
+      window_vertex(t[i].x0, t[i].y0, t[i].w0);
+      window_vertex(t[i].x1, t[i].y1, t[i].w1);
+      if (t[i].strip)
+         window_vertex(t[i].x1, t[i].y1 + n, t[i].w1);
+      p_glEnd();
+      p_glDisable(GL_BLEND);
+      p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, window_px);
+      for (int s = 0; s < t[i].strip + 1; s++) {
+         for (int k = 0; k < n; k++) {
+            const float x = s ? t[i].x1 : t[i].x0 + dx * k / n;
+            const float y = s ? t[i].y1 + k : t[i].y0 + dy * k / n;
+            const int on = LS_PATTERN >> k / t[i].factor % 16 & 1;
+            int drawn = 0;
+
+            /* (either side of the line on the shorter axis, where it is half way) */
+            for (int side = -1; side <= 1; side += 2) {
+               const float o = side * 0.01f;
+               const int px = (int)floorf(x + (fabsf(dx) > fabsf(dy) && !s ? 0 : o));
+               const int py = (int)floorf(y + (fabsf(dx) > fabsf(dy) && !s ? o : 0));
+
+               drawn |= px_is(px, py, red, 0, blue);
+            }
+            if (drawn != on && !wrong++)
+               first = k + s * n;
+         }
+      }
+      for (int k = 0; k < G21_SIZE_PX * G21_SIZE_PX; k++)
+         lit += !px_is(k % G21_SIZE_PX, k / G21_SIZE_PX, 0, 0, G21_FULL);
+      for (int k = 0; k < n * (t[i].strip + 1); k++)
+         total += LS_PATTERN >> k % n / t[i].factor % 16 & 1;
+      printf("linestipple %s: ", t[i].name);
+      if (wrong || abs(lit - total) > 1) /* (the last pixel may be drawn) */
+         printf("WRONG at %d of %d, the first %d; %d pixels drawn, not %d\n", wrong,
+                n * (t[i].strip + 1), first, lit, total);
+      else
+         printf("%d pixels drawn of %d\n", lit, n * (t[i].strip + 1));
+      bad_cells += wrong || abs(lit - total) > 1;
+   }
+   p_glDisable(GL_LINE_STIPPLE);
+   return 1;
+#undef LS_PATTERN
+}
+
+/* alpha runs from 0 to 1 along the line, and the points have 0 or 1: the test passes above a half */
+static int
+case_discardlines(void)
+{
+   p_glEnable(GL_ALPHA_TEST);
+   p_glAlphaFunc(GL_GREATER, 0.5f);
+   p_glClearColor(0, 0, 1, 1);
+   for (int depth = 0; depth < 2; depth++) {
+      int wrong = 0;
+
+      if (depth)
+         p_glEnable(GL_DEPTH_TEST);
+      p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      p_glBegin(GL_LINES);
+      p_glColor4f(1, 0, 0, 0);
+      window_vertex(2.5f, 10.5f, 1);
+      p_glColor4f(1, 0, 0, 1);
+      window_vertex(62.5f, 10.5f, 1);
+      p_glEnd();
+      p_glBegin(GL_POINTS);
+      for (int k = 0; k < G21_SIZE_PX / 2; k++) {
+         p_glColor4f(0, 1, 0, k & 1);
+         window_vertex(2 * k + 0.5f, 30.5f, 1);
+      }
+      p_glEnd();
+      p_glDisable(GL_DEPTH_TEST);
+      p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, window_px);
+      for (int x = 3; x < 62; x++) {
+         const int at = x - 2; /* of 60 */
+
+         if (abs(at - 30) > 1)
+            wrong += at > 30 ? !px_is(x, 10, G21_FULL, 0, 0) : !px_is(x, 10, 0, 0, G21_FULL);
+      }
+      for (int x = 0; x < G21_SIZE_PX; x++)
+         wrong += x % 4 == 2 ? !px_is(x, 30, 0, G21_FULL, 0) : !px_is(x, 30, 0, 0, G21_FULL);
+      printf("discardlines%s: %d pixels wrong%s\n", depth ? ", depth written" : "", wrong,
+             wrong ? " WRONG" : "");
+      bad_cells += wrong != 0;
+   }
+   p_glDisable(GL_ALPHA_TEST);
+   return 1;
+}
+
+/* dFdx of a value that grows by an eighth a pixel, dFdy of one that falls by a quarter, and fwidth */
+static int
+case_derivs(void)
+{
+   static const unsigned char want[3] = {64, 191, G21_FULL};
+   GLuint p = program("#version 120\n"
+                      "varying vec2 uv;\n"
+                      "void main() { vec2 v = uv * vec2(8.0, -16.0);\n"
+                      "   gl_FragColor = vec4(dFdx(v.x) * 2.0, dFdy(v.y) * -3.0,\n"
+                      "                       fwidth(uv.x + uv.y) * 32.0, 1.0); }\n");
+
+   p_glUseProgram(p);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   draw_full();
+   p_glFinish();
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("derivs", k, want);
+   p_glUseProgram(0);
+   return 1;
+}
+
+/* the mipmapped 3D texture case: level l's texels have red G21_MIP3_RED * l, and slice z of d the
+ * green (2z + 1) / 2d */
+#define G21_MIP3_RED    36
+#define G21_MIP3_SIDE   16
+#define G21_MIP3_TOL    4 /* a level of detail 1/10 off, with LINEAR between levels */
+
+static int
+mip3_side(int n, int l)
+{
+   return n >> l > 1 ? n >> l : 1;
+}
+
+/* what level l has at r (GL_REPEAT): its red and green */
+static void
+mip3_level(const int size[3], int l, float r, int linear, float out[2])
+{
+   const int d = mip3_side(size[2], l);
+   const float p = (r - floorf(r)) * d - (linear ? 0.5f : 0.0f);
+   const int z = (int)floorf(p), z0 = (z + d) % d, z1 = (z0 + 1) % d;
+   const float w = linear ? p - z : 0.0f;
+
+   out[0] = G21_MIP3_RED * l;
+   out[1] = G21_FULL * ((1.0f - w) * (2 * z0 + 1) + w * (2 * z1 + 1)) / (2 * d);
+}
+
+static int
+case_tex3dmip(void)
+{
+   static const struct {
+      const char *name;
+      int size[3];
+      GLint min, mag;
+      float lod, r; /* of level 0's texels, before the bias */
+      float bias;
+      int base, generated;
+   } t[] = {
+#define CUBE {G21_MIP3_SIDE, G21_MIP3_SIDE, G21_MIP3_SIDE}
+#define UNEVEN {12, 10, 7}
+      {"nearest, level 0", CUBE, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, -0.5f, 0.3f},
+      {"nearest, 0.75", CUBE, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, 0.75f, 0.3f},
+      {"nearest, 1.25", CUBE, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, 1.25f, 0.3f},
+      {"nearest, 2", CUBE, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, 2.0f, 0.3f},
+      {"nearest, 3", CUBE, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, 3.0f, 0.3f},
+      {"nearest, past the last", CUBE, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, 5.5f, 0.3f},
+      {"linear, 1", CUBE, GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR, 1.0f, 0.3f},
+      {"linear, r at 0", CUBE, GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR, 2.0f, 0.0f},
+      {"linear, between 1 and 2", CUBE, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, 1.5f, 0.3f},
+      {"linear, 2.25", CUBE, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, 2.25f, 0.7f},
+      {"nearest between levels, 1.5", CUBE, GL_NEAREST_MIPMAP_LINEAR, GL_NEAREST, 1.5f, 0.3f},
+      {"magnified LINEAR, else nearest: 0.25", CUBE, GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR, 0.25f, 0.3f},
+      {"magnified LINEAR, else nearest: 1", CUBE, GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR, 1.0f, 0.3f},
+      {"magnified nearest, else LINEAR: -1", CUBE, GL_LINEAR_MIPMAP_LINEAR, GL_NEAREST, -1.0f, 0.3f},
+      {"magnified nearest, else LINEAR: 1.5", CUBE, GL_LINEAR_MIPMAP_LINEAR, GL_NEAREST, 1.5f, 0.3f},
+      {"no mipmap, magnified LINEAR: -1", CUBE, GL_NEAREST, GL_LINEAR, -1.0f, 0.3f},
+      {"no mipmap, minified nearest: 1", CUBE, GL_NEAREST, GL_LINEAR, 1.0f, 0.3f},
+      {"a bias of 1", CUBE, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, 1.0f, 0.3f, 1.0f},
+      {"a base level of 1", CUBE, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, 2.0f, 0.3f, 0.0f, 1},
+      {"a base level of 2, no mipmap", CUBE, GL_NEAREST, GL_NEAREST, 0.0f, 0.3f, 0.0f, 2},
+      {"12 x 10 x 7, level 1", UNEVEN, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, 1.0f, 0.5f},
+      {"12 x 10 x 7, linear, 1.5", UNEVEN, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, 1.5f, 0.4f},
+      {"generated, 2", CUBE, GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR, 2.0f, 0.5f, 0.0f, 0, 1},
+   };
+   static unsigned char texel[G21_MIP3_SIDE * G21_MIP3_SIDE * G21_MIP3_SIDE][G21_CHANNELS];
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   GLuint p = program("#version 120\n"
+                      "varying vec2 uv;\n"
+                      "uniform sampler3D t;\n"
+                      "uniform float scale, r, bias;\n"
+                      "void main() { gl_FragColor = texture3D(t, vec3(uv * scale, r), bias); }\n");
+
+   p_glUseProgram(p);
+   p_glUniform1i(p_glGetUniformLocation(p, "t"), 0);
+   p_glClearColor(0, 0, 1, 1);
+   for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+      const int *n = t[i].size;
+      const int linear_min = t[i].min == GL_LINEAR || t[i].min == GL_LINEAR_MIPMAP_NEAREST ||
+                             t[i].min == GL_LINEAR_MIPMAP_LINEAR;
+      const int mips = t[i].min != GL_NEAREST && t[i].min != GL_LINEAR;
+      const int between = t[i].min == GL_LINEAR_MIPMAP_LINEAR || t[i].min == GL_NEAREST_MIPMAP_LINEAR;
+      const int longest = n[0] > n[2] ? n[0] : n[2];
+      int levels = 1, wrong = 0, first[2] = {0, 0};
+      GLuint tex;
+
+      while (longest >> levels)
+         levels++;
+      p_glGenTextures(1, &tex);
+      p_glBindTexture(GL_TEXTURE_3D, tex);
+      p_glTexParameteri(GL_TEXTURE_3D, GL_GENERATE_MIPMAP, t[i].generated);
+      for (int l = 0; l < (t[i].generated ? 1 : levels); l++) {
+         const int w = mip3_side(n[0], l), h = mip3_side(n[1], l), d = mip3_side(n[2], l);
+
+         for (int k = 0; k < w * h * d; k++) {
+            float c[2];
+
+            mip3_level(n, l, (k / (w * h) + 0.5f) / d, 0, c);
+            texel[k][0] = (unsigned char)c[0];
+            texel[k][1] = (unsigned char)(c[1] + 0.5f);
+            texel[k][2] = 0;
+            texel[k][3] = G21_FULL;
+         }
+         p_glTexImage3D(GL_TEXTURE_3D, l, GL_RGBA, w, h, d, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+      }
+      p_glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, t[i].min);
+      p_glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, t[i].mag);
+      p_glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_BASE_LEVEL, t[i].base);
+
+      /* the wider side gives the level of detail, from the base level's texels */
+      const float lod = t[i].lod - t[i].base + t[i].bias;
+      const float c = t[i].mag == GL_LINEAR && mips && !linear_min ? 0.5f : 0.0f;
+      const int magnified = lod <= c, linear = magnified ? t[i].mag == GL_LINEAR : linear_min;
+      const float top = levels - 1 - t[i].base;
+      const float at = magnified || !mips ? 0.0f : lod < 0.0f ? 0.0f : lod > top ? top : lod;
+      const int l0 = t[i].base + (int)(between ? floorf(at) : floorf(at + 0.5f));
+      const int l1 = l0 + 1 < levels ? l0 + 1 : l0;
+      const float w = between ? at - floorf(at) : 0.0f;
+      float a[2], b[2];
+      int want[2];
+
+      mip3_level(n, l0, t[i].r, linear, a);
+      mip3_level(n, l1, t[i].r, linear, b);
+      for (int k = 0; k < 2; k++)
+         want[k] = (int)(a[k] * (1.0f - w) + b[k] * w + 0.5f);
+      if (t[i].generated)
+         want[0] = 0; /* (all made from level 0) */
+      p_glUniform1f(p_glGetUniformLocation(p, "scale"), G21_SIZE_PX * exp2f(t[i].lod) / n[0]);
+      p_glUniform1f(p_glGetUniformLocation(p, "r"), t[i].r);
+      p_glUniform1f(p_glGetUniformLocation(p, "bias"), t[i].bias);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      draw_full();
+      p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      for (int k = 0; k < G21_SIZE_PX * G21_SIZE_PX; k++) {
+         const unsigned char *q = px + k * G21_CHANNELS;
+
+         if (abs(q[0] - want[0]) > G21_MIP3_TOL || abs(q[1] - want[1]) > G21_MIP3_TOL || q[2]) {
+            if (!wrong++) {
+               first[0] = q[0];
+               first[1] = q[1];
+            }
+         }
+      }
+      printf("tex3dmip %s: ", t[i].name);
+      if (wrong)
+         printf("WRONG in %d pixels, the first %d, %d, not %d, %d\n", wrong, first[0], first[1], want[0],
+                want[1]);
+      else
+         printf("%d, %d\n", want[0], want[1]);
+      bad_cells += wrong != 0;
+      p_glDeleteTextures(1, &tex);
+   }
+   p_glUseProgram(0);
+   return 1;
+#undef CUBE
+#undef UNEVEN
+}
+
 /* fixed function, a user clip plane: x >= 0 keeps the right two cells of a full quad */
 static int
 case_clipplane(void)
@@ -2128,6 +2461,14 @@ main(int argc, char **argv)
       ran = case_stipple();
    else if (!strcmp(c, "tex3d"))
       ran = case_tex3d();
+   else if (!strcmp(c, "tex3dmip"))
+      ran = case_tex3dmip();
+   else if (!strcmp(c, "linestipple"))
+      ran = case_linestipple();
+   else if (!strcmp(c, "discardlines"))
+      ran = case_discardlines();
+   else if (!strcmp(c, "derivs"))
+      ran = case_derivs();
    else if (!strcmp(c, "polymode"))
       ran = case_polymode();
    else if (!strcmp(c, "alphatest"))

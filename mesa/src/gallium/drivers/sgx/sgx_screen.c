@@ -532,6 +532,8 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
       /* occlusion queries in the ISP's result words alone, when the kernel collects them: 0 or
        * 1, whether any sample passed, never how many (sgx_state.c query_result) */
       caps->occlusion_query = caps->occlusion_query && sgx_vis_counters(screen);
+      /* (so SAMPLES_PASSED has 0 counter bits: mesa/patches/0020) */
+      caps->occlusion_query_boolean = true;
       caps->conditional_render = caps->conditional_render_inverted = caps->occlusion_query;
       /* clip_halfz clips z >= 0 with a clip distance, and a vertex program
        * that writes clip distances is refused (usse2_unsupported) */

@@ -6350,6 +6350,59 @@ sgx2_pds_merge_pick(const struct sgx_ctx *c, nir_function_impl *impl, struct sgx
    return pick;
 }
 
+/*
+ * Whether a pixel program samples at a varying as it is beside varyings neither of the PDS's forms
+ * takes: not the one four-component set read as numbers (s2_sample_layout), nor the merged sample's
+ * (sgx2_pds_merge_pick, which a discarding program does not have): texture2D(t, uv) as the colour
+ * and a discard by a clip distance. Its reads are then all dependent.
+ */
+bool
+sgx2_sample_beside_varyings(const struct sgx_ctx *c, nir_function_impl *impl)
+{
+   struct sgx2_pds_merge m = {0};
+   unsigned samples = 0, coords = 0, others = 0;
+   bool colour = false;
+
+   if (c->stage != MESA_SHADER_FRAGMENT || c->n_iters < 2 || c->n_iters > S2_ITERS_MAX ||
+       sgx2_pds_merge_pick(c, impl, &m))
+      return false;
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+         nir_instr *def = ci < 0 ? NULL : nir_def_instr(tex->src[ci].src.ssa);
+
+         if (tex->op != nir_texop_tex || !def || !s2_is_input_load(def))
+            return false; /* (a computed coordinate: dependent already) */
+         const int pa = s2_input_pa(c, nir_instr_as_intrinsic(def));
+
+         samples++;
+         for (unsigned k = 0; k < c->n_iters; k++)
+            if (pa >= c->iters[k].pa && pa < c->iters[k].pa + c->iters[k].comps)
+               coords |= BITFIELD_BIT(k);
+         nir_foreach_use (src, &tex->def) {
+            nir_instr *use = nir_src_use_instr(src);
+
+            colour |= use->type == nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(use)->intrinsic == nir_intrinsic_store_output;
+         }
+      }
+   }
+   if (!samples)
+      return false;
+   for (unsigned k = 0; k < c->n_iters; k++) {
+      const struct sgx_iter *it = &c->iters[k];
+
+      if (coords & BITFIELD_BIT(k))
+         continue;
+      others++;
+      colour |= it->comps != S2_VEC4 || it->flat || it->pointcoord || it->colour || it->proj;
+   }
+   return others > 1 || (others && (samples > 1 || colour));
+}
+
 static void
 s2_plan_pds_merge(struct s2_ctx *s, nir_function_impl *impl)
 {
@@ -12617,7 +12670,8 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
       }
 
    s.all_dep = c->opts->dep_force || c->opts->tex_float || s2_any_computed_coord(impl) ||
-               sgx2_two_reads_in_arithmetic(c, impl) || sgx2_reads_a_cube(c, impl);
+               sgx2_two_reads_in_arithmetic(c, impl) || sgx2_reads_a_cube(c, impl) ||
+               sgx2_sample_beside_varyings(c, impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
    s.dep_pa0_ok = s2_no_input_after_tex(impl);
    s2_plan_pds_merge(&s, impl);

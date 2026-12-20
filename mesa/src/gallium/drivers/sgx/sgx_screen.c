@@ -793,7 +793,7 @@ sgx_screen_destroy(struct pipe_screen *pscreen)
    struct sgx_screen *screen = sgx_screen(pscreen);
 
    sgx_resource_screen_fini(screen);
-   disk_cache_destroy(screen->disk_cache);
+   sgx_disk_cache_fini(screen);
    /* Keep the services connection and a hardware context for the process's
     * next screen instead of tearing them down: when srvinit started the
     * microkernel, a render context's cleanup never completes (the bridge

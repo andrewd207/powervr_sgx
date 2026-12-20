@@ -6541,7 +6541,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    cache_key key;
    const bool cached = !so->spec.spec_given_up &&
                        sgx_disk_cache_key(screen->disk_cache, nir, &opts, &vary, key);
-   const bool hit = cached && sgx_disk_cache_load(screen->disk_cache, key, &out);
+   const bool hit = cached && sgx_disk_cache_load(screen, key, &out);
 
    if (!hit && sgx_compile(nir, &opts, &vary, &out)) {
       if (!quiet)
@@ -6552,7 +6552,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       return false;
    }
    if (cached && !hit)
-      sgx_disk_cache_store(screen->disk_cache, key, &out);
+      sgx_disk_cache_store(screen, key, &out);
    if (res) {
       res->ok = true;
       res->n_code = out.n_code;

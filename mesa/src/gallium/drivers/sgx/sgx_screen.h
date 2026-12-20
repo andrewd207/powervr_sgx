@@ -195,6 +195,12 @@ struct sgx_screen {
    const struct sgxws_device_info *info;
    const struct sgx_core *core; /* sgx_core.h */
    struct disk_cache *disk_cache; /* sgx_disk_cache.h; NULL: none */
+   /* the programs held back from it, the newest first, with their lock */
+   simple_mtx_t cache_lock;
+   struct sgx_cache_held *cache_held;
+   size_t cache_held_bytes;
+   int64_t cache_used_ns;  /* the last lookup or store */
+   int64_t cache_quiet_ns; /* SGX_CACHE_QUIET_MS */
    char name[48];
 };
 

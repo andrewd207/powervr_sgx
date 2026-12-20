@@ -14,6 +14,9 @@
 #include "util/build_id.h"
 #include "util/hex.h"
 #include "util/mesa-blake3.h"
+#include "util/os_time.h"
+#include "util/u_atomic.h"
+#include "util/u_debug.h"
 
 #include "sgx_compiler.h"
 #include "sgx_core.h"
@@ -21,6 +24,13 @@
 #include "sgx_screen.h"
 
 extern char **environ;
+
+/* how long no compile must have come before the programs made go to the disk; 0: at once */
+#define CACHE_QUIET_ENV        "SGX_CACHE_QUIET_MS"
+#define CACHE_QUIET_DEFAULT_MS 2000
+#define CACHE_NS_PER_MS        1000000ll
+/* the most they may take until then */
+#define CACHE_HELD_MAX_BYTES (4u << 20)
 
 /* the environment that can change a program */
 #define CACHE_ENV_SGX "SGX_"
@@ -91,6 +101,9 @@ void
 sgx_disk_cache_init(struct sgx_screen *screen)
 {
    screen->disk_cache = NULL;
+   simple_mtx_init(&screen->cache_lock, mtx_plain);
+   screen->cache_quiet_ns =
+      debug_get_num_option(CACHE_QUIET_ENV, CACHE_QUIET_DEFAULT_MS) * CACHE_NS_PER_MS;
 #if defined(ENABLE_SHADER_CACHE) && HAVE_BUILD_ID
    const struct build_id_note *note = build_id_find_nhdr_for_addr(sgx_disk_cache_init);
    blake3_hasher h;
@@ -182,14 +195,110 @@ entry_size(const struct sgx_shader *s)
           ((size_t)s->n_blocks + s->n_blocks1) * sizeof(*s->blocks);
 }
 
+/* A program made and not yet given to the cache's writer, which may wait for the disk in a mkdir
+ * or a rename: a lookup in that directory then waits behind it, and the lookup is a draw's
+ * (0.8 s on an SD card still writing). So the writer gets nothing while compiles keep coming. */
+struct sgx_cache_held {
+   struct sgx_cache_held *next;
+   cache_key key;
+   size_t size;
+   uint8_t *data;
+};
+
+/* the writer gets the held programs. Called with cache_lock held */
+static void
+release_held(struct sgx_screen *screen)
+{
+   struct sgx_cache_held *h = screen->cache_held, *next;
+
+   for (; h; h = next) {
+      next = h->next;
+      disk_cache_put(screen->disk_cache, h->key, h->data, h->size, NULL);
+      free(h->data);
+      free(h);
+   }
+   screen->cache_held = NULL;
+   screen->cache_held_bytes = 0;
+}
+
+/* data, which it takes, for key */
+static void
+hold(struct sgx_screen *screen, const cache_key key, uint8_t *data, size_t size)
+{
+   struct sgx_cache_held *h = screen->cache_quiet_ns ? malloc(sizeof(*h)) : NULL;
+
+   if (!h) {
+      disk_cache_put(screen->disk_cache, key, data, size, NULL);
+      free(data);
+      return;
+   }
+   memcpy(h->key, key, sizeof(h->key));
+   h->size = size;
+   h->data = data;
+   simple_mtx_lock(&screen->cache_lock);
+   h->next = screen->cache_held;
+   screen->cache_held = h;
+   screen->cache_held_bytes += size;
+   screen->cache_used_ns = os_time_get_nano();
+   if (screen->cache_held_bytes > CACHE_HELD_MAX_BYTES)
+      release_held(screen);
+   simple_mtx_unlock(&screen->cache_lock);
+}
+
+/* a copy of the held entry of key, or NULL */
+static uint8_t *
+held_load(struct sgx_screen *screen, const cache_key key, size_t *size)
+{
+   uint8_t *data = NULL;
+
+   simple_mtx_lock(&screen->cache_lock);
+   screen->cache_used_ns = os_time_get_nano();
+   for (const struct sgx_cache_held *h = screen->cache_held; h && !data; h = h->next) {
+      if (memcmp(h->key, key, sizeof(h->key)))
+         continue;
+      data = malloc(h->size);
+      if (!data)
+         break;
+      memcpy(data, h->data, h->size);
+      *size = h->size;
+   }
+   simple_mtx_unlock(&screen->cache_lock);
+   return data;
+}
+
+void
+sgx_disk_cache_frame(struct sgx_screen *screen)
+{
+   /* (read without the lock: a program held just now is seen at a later frame) */
+   if (!p_atomic_read(&screen->cache_held))
+      return;
+   simple_mtx_lock(&screen->cache_lock);
+   if (os_time_get_nano() - screen->cache_used_ns >= screen->cache_quiet_ns)
+      release_held(screen);
+   simple_mtx_unlock(&screen->cache_lock);
+}
+
+void
+sgx_disk_cache_fini(struct sgx_screen *screen)
+{
+   simple_mtx_lock(&screen->cache_lock);
+   release_held(screen);
+   simple_mtx_unlock(&screen->cache_lock);
+   simple_mtx_destroy(&screen->cache_lock);
+   disk_cache_destroy(screen->disk_cache); /* (waits for the writer) */
+   screen->disk_cache = NULL;
+}
+
 bool
-sgx_disk_cache_load(struct disk_cache *cache, const cache_key key, struct sgx_shader *out)
+sgx_disk_cache_load(struct sgx_screen *screen, const cache_key key, struct sgx_shader *out)
 {
    struct cache_entry e;
    size_t size = 0;
-   uint8_t *data = disk_cache_get(cache, key, &size);
+   uint8_t *data = held_load(screen, key, &size);
    bool ok = true;
 
+   if (!data)
+      data = disk_cache_get(screen->disk_cache, key, &size);
    if (!data)
       return false;
    if (size >= sizeof(e))
@@ -214,7 +323,7 @@ sgx_disk_cache_load(struct disk_cache *cache, const cache_key key, struct sgx_sh
 }
 
 void
-sgx_disk_cache_store(struct disk_cache *cache, const cache_key key, const struct sgx_shader *out)
+sgx_disk_cache_store(struct sgx_screen *screen, const cache_key key, const struct sgx_shader *out)
 {
    const size_t size = entry_size(out);
    uint8_t *data = calloc(1, size), *at = data;
@@ -246,6 +355,5 @@ sgx_disk_cache_store(struct disk_cache *cache, const cache_key key, const struct
          memcpy(at, parts[i].p, parts[i].bytes);
       at += parts[i].bytes;
    }
-   disk_cache_put(cache, key, data, size, NULL);
-   free(data);
+   hold(screen, key, data, size);
 }

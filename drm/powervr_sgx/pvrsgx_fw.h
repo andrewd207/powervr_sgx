@@ -109,6 +109,12 @@ struct seq_buf;
  */
 #define PVRSGX_UKFW_FEATURES_RENDER_3D_SHIFT	7
 #define PVRSGX_UKFW_FEATURES_RENDER_3D_FLAG	BIT(PVRSGX_UKFW_FEATURES_RENDER_3D_SHIFT)
+/*
+ * A build variant on trial (UK_XR_RELEASE_BY_HOST, sgx544_ovl_one_list): a render's 3D completes
+ * at its end and keeps its pages; pvrsgx_ta.c's scene_release() returns them.
+ */
+#define PVRSGX_UKFW_FEATURES_RELEASE_BY_HOST_SHIFT	18
+#define PVRSGX_UKFW_FEATURES_RELEASE_BY_HOST_FLAG	BIT(PVRSGX_UKFW_FEATURES_RELEASE_BY_HOST_SHIFT)
 
 int pvrsgx_fw_init(struct pvrsgx_device *sdev);
 int pvrsgx_fw_pd_slot_get(struct pvrsgx_device *sdev, u32 pd);

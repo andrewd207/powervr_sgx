@@ -23,6 +23,7 @@
 #include <uapi/drm/powervr_sgx_drm.h>
 
 #include "pvrsgx_device.h"
+#include "pvrsgx_fw.h"
 #include "pvrsgx_fwif.h"
 #include "pvrsgx_job.h"
 #include "pvrsgx_kobj.h"
@@ -515,6 +516,13 @@ MODULE_PARM_DESC(sgx544_ta_kick2_off, "Bring-up (SGX544): a second, closing TA k
 #define SGX544_TA_DPM_0660_RAW		0x10003
 #define SGX544_TA_DPM_063C		0x063c
 #define SGX544_TA_DPM_063C_RAW		3
+#define SGX544_TA_DPM_063C_KEEP_VAL	0	/* the 3D returns no page */
+#define SGX544_TA_DPM_063C_RELEASE_VAL	3	/* its scene's pages, at the commit */
+#define SGX544_TA_WAIT_RELEASE		"the pages' release"
+#define SGX544_CR_MASTER_EVENT_PDS_ENABLE_B0_FLAG	BIT(0)
+#define SGX544_TA_DPM_COMMIT			0x06a4	/* 1: commit 0x063c */
+#define SGX544_TA_DPM_COMMIT_RUN_VAL		1
+#define SGX544_TA_EVENT_STATUS_COMMIT_FLAG	BIT(0)
 #define SGX544_TA_DPM_0644		0x0644
 static unsigned int pvrsgx_sgx544_ta_kick_set;
 module_param_named(sgx544_ta_kick_set, pvrsgx_sgx544_ta_kick_set, uint, 0644);
@@ -1652,6 +1660,30 @@ static int scene_list_load(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta,
 	return 0;
 }
 
+/*
+ * With an image that leaves it to the host (PVRSGX_UKFW_FEATURES_RELEASE_BY_HOST_FLAG): return the
+ * pages of the last scene's 3D to the free list. Neither a TA nor a 3D may run. The DPM still has
+ * that 3D's state: the next hand-over, which replaces it, comes after. A reset drops the debt.
+ */
+static int scene_release(struct pvrsgx_device *sdev, u32 pd)
+{
+	u32 m;
+	int err;
+
+	if (sdev->ovl.release_gen != sdev->fw_gen + 1)
+		return 0;
+	sdev->ovl.release_gen = 0;
+	m = sgx_rd(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE);
+	ta_wr(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE, m & ~SGX544_CR_MASTER_EVENT_PDS_ENABLE_B0_FLAG);
+	ta_wr(sdev, SGX544_TA_DPM_063C, SGX544_TA_DPM_063C_RELEASE_VAL);
+	ta_wr(sdev, SGX544_TA_DPM_COMMIT, SGX544_TA_DPM_COMMIT_RUN_VAL);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, SGX544_TA_EVENT_STATUS_COMMIT_FLAG,
+		      SGX544_TA_WAIT_RELEASE, pd);
+	ta_wr(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE, m);
+	ta_wr(sdev, SGX544_TA_DPM_063C, SGX544_TA_DPM_063C_KEEP_VAL);
+	return err;
+}
+
 static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 {
 	struct pvrsgx_job *job = priv;
@@ -1665,6 +1697,11 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	int err;
 
 	ta->sent = true;
+	if (!ta->live_3d) {
+		err = scene_release(sdev, pd);
+		if (err)
+			return err;
+	}
 	/* this scene in the ring ta_fault_owner_log() searches */
 	rec = &sgx544_ta_scene_ring[++sgx544_ta_scene_seq % SGX544_TA_SCENE_RING_LEN];
 	*rec = (struct sgx544_ta_scene_rec){
@@ -2309,11 +2346,7 @@ MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): more of the render's 
 #define SGX544_TA_EVENT_CLEARED_FLAG		BIT(SGX544_TA_EVENT_STATUS_CLEARED_SHIFT)
 #define SGX544_TA_WAIT_MOVE			"the state's move to the 3D"
 #define SGX544_TA_DPM_063C_RENDER_VAL		2
-#define SGX544_TA_DPM_COMMIT			0x06a4	/* 1: commit 0x063c */
-#define SGX544_TA_DPM_COMMIT_RUN_VAL		1
-#define SGX544_CR_MASTER_EVENT_PDS_ENABLE_B0_FLAG		BIT(0)
 /* EVENT_STATUS b0, "DPM 3D memory free": the commit's event (0x4a58 b0 masks it meanwhile) */
-#define SGX544_TA_EVENT_STATUS_COMMIT_FLAG	BIT(0)
 #define SGX544_MASTER_EVENT_STATUS		0x412c	/* the master's and each core's copies */
 #define SGX544_CORE0_EVENT_STATUS		0x812c
 #define SGX544_CORE1_EVENT_STATUS		0xc12c
@@ -2625,6 +2658,8 @@ static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	}
 	else if (!err && (rd & SGX544_TA_RENDER_DPM_0658_FLAG))
 		ta_wr(sdev, SGX544_TA_DPM_0658, SGX544_TA_DPM_0658_RENDER_VAL);
+	if (!err && (sdev->fw.features & PVRSGX_UKFW_FEATURES_RELEASE_BY_HOST_FLAG))
+		sdev->ovl.release_gen = sdev->fw_gen + 1;
 	ta_dpm_log(sdev, "after the hand-over");
 	if (!err)
 		ta_dump(job);
@@ -2731,6 +2766,12 @@ int pvrsgx_ta_setup_3d(struct pvrsgx_job *job)
 	cores = sgx_rd(sdev, SGX544_TA_MASTER_CORE);
 	if (!scene_per_core(&job->transfer.scene))
 		ta_wr(sdev, SGX544_TA_MASTER_CORE, SGX544_TA_MASTER_ONE_CORE_VAL);
+	/* no TA runs, and the 3D before this one has ended */
+	err = scene_release(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
+	if (err) {
+		ta_wr(sdev, SGX544_TA_MASTER_CORE, cores);
+		return err;
+	}
 	if (ta->begin_late) {
 		ta->begin_late = false;
 		scene_begin_late(sdev);

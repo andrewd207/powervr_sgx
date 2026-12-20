@@ -343,6 +343,11 @@ struct pvrsgx_device {
 		bool list_drain;
 		/** @ovl.list_3d: The DPM's 3D side was loaded from the list since. */
 		bool list_3d;
+		/**
+		 * @ovl.release_gen: The microkernel run in which a 3D was set up whose
+		 * pages the host has still to return (scene_release()), or 0.
+		 */
+		u32 release_gen;
 		/** @ovl.list_loads, @ovl.list_carried: Scenes that loaded it, that did not. */
 		u64 list_loads, list_carried;
 	} ovl;

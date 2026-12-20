@@ -58,6 +58,13 @@
 #define SGX_DEBUG_NOSUBMIT           (1ull << 41)
 #define SGX_DEBUG_NO_PARTIAL         (1ull << 42)
 #define SGX_DEBUG_NO_PLANES          (1ull << 43)
+/* The bits left in this word are shared out so that branches don't take the same one: 44-47 to
+ * the texture copies, 48-51 to the GL work; every other one is taken. When they run out, the
+ * next flags go in a second word, sgx_drv_debug2, with a table of its own read from the same
+ * SGX_DEBUG string (debug_get_flags_option passes over names it doesn't know, so each table
+ * takes its own); SGX_DEBUG=help then has to print both, and a name in neither table should be
+ * said on stderr. A flag here turns something on or off for good; a value, or a one-off probe,
+ * is an environment variable of its own. */
 /* (bits from 52 up, clear of the flags other branches add after 41) */
 #define SGX_DEBUG_SPEC_PATCH_SHIFT   52
 #define SGX_DEBUG_SPEC_PATCH         (1ull << SGX_DEBUG_SPEC_PATCH_SHIFT)

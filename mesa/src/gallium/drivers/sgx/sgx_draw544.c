@@ -766,43 +766,6 @@ out:
    free(verts);
 }
 
-/* Desktop GL's quads, quad strips and polygons: no such VDM primitive, so each is a triangle
- * list's draw (sgx_prim_expand: a quad's two triangles both end on its last vertex, GL's
- * provoking vertex), as strips and fans are */
-static bool
-draw544_as_triangles(enum mesa_prim mode)
-{
-   return mode == MESA_PRIM_QUADS || mode == MESA_PRIM_QUAD_STRIP || mode == MESA_PRIM_POLYGON;
-}
-
-void
-sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
-                unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
-                const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
-{
-   (void)drawid_offset;
-   /* (a program that failed for this draw's values or textures keeps its key, and is made again
-    * below when they change: sgx_usse2_specialize) */
-   if (!ctx->vs || !ctx->fs || (ctx->vs->kind != SGX_SHADER_COMPILED && !ctx->vs->spec.key) ||
-       (ctx->fs->kind != SGX_SHADER_COMPILED && !ctx->fs->spec.key)) {
-      SGX_DBG(DRAW, "SGX544: a draw without both programs compiled for USSE2: not drawn\n");
-      return;
-   }
-   uint32_t tex[SGXWS_544_SAMPLES_MAX][SGX544_TEX_WORDS];
-   uint64_t tex_fprint[SGXWS_544_SAMPLES_MAX] = {0};
-   uint64_t sa_fprint[SGXWS_544_SA_READS_MAX] = {0};
-
-   if (indirect ||
-       (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
-        info->mode != MESA_PRIM_TRIANGLE_FAN && info->mode != MESA_PRIM_POINTS &&
-        info->mode != MESA_PRIM_LINES && info->mode != MESA_PRIM_LINE_STRIP &&
-        info->mode != MESA_PRIM_LINE_LOOP && !draw544_as_triangles(info->mode))) {
-      if (!ctx->warned_prim)
-         fprintf(stderr, "sgx: SGX544: only direct triangles, lines and points are drawn "
-                         "yet (%s)\n", u_prim_name(info->mode));
-      ctx->warned_prim = true;
-      return;
-   }
 /*
  * A draw whose pixel program reads a flat varying (sgx_pipe_shader.flat544): no flat DOUTI form
  * is known on the SGX544, so the set is iterated as a plain one, and the draw makes its values
@@ -866,6 +829,43 @@ draw_flat(struct sgx_context *ctx, const struct pipe_draw_info *info,
    return true;
 }
 
+/* Desktop GL's quads, quad strips and polygons: no such VDM primitive, so each is a triangle
+ * list's draw (sgx_prim_expand: a quad's two triangles both end on its last vertex, GL's
+ * provoking vertex), as strips and fans are */
+static bool
+draw544_as_triangles(enum mesa_prim mode)
+{
+   return mode == MESA_PRIM_QUADS || mode == MESA_PRIM_QUAD_STRIP || mode == MESA_PRIM_POLYGON;
+}
+
+void
+sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
+                unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
+                const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
+{
+   (void)drawid_offset;
+   /* (a program that failed for this draw's values or textures keeps its key, and is made again
+    * below when they change: sgx_usse2_specialize) */
+   if (!ctx->vs || !ctx->fs || (ctx->vs->kind != SGX_SHADER_COMPILED && !ctx->vs->spec.key) ||
+       (ctx->fs->kind != SGX_SHADER_COMPILED && !ctx->fs->spec.key)) {
+      SGX_DBG(DRAW, "SGX544: a draw without both programs compiled for USSE2: not drawn\n");
+      return;
+   }
+   uint32_t tex[SGXWS_544_SAMPLES_MAX][SGX544_TEX_WORDS];
+   uint64_t tex_fprint[SGXWS_544_SAMPLES_MAX] = {0};
+   uint64_t sa_fprint[SGXWS_544_SA_READS_MAX] = {0};
+
+   if (indirect ||
+       (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
+        info->mode != MESA_PRIM_TRIANGLE_FAN && info->mode != MESA_PRIM_POINTS &&
+        info->mode != MESA_PRIM_LINES && info->mode != MESA_PRIM_LINE_STRIP &&
+        info->mode != MESA_PRIM_LINE_LOOP && !draw544_as_triangles(info->mode))) {
+      if (!ctx->warned_prim)
+         fprintf(stderr, "sgx: SGX544: only direct triangles, lines and points are drawn "
+                         "yet (%s)\n", u_prim_name(info->mode));
+      ctx->warned_prim = true;
+      return;
+   }
    /* the list the draw becomes: triangles, lines (strips and loops expanded, draw_prim) or
     * points */
    enum mesa_prim reduced = u_reduced_prim(info->mode);
@@ -939,6 +939,8 @@ draw_flat(struct sgx_context *ctx, const struct pipe_draw_info *info,
       for (unsigned i = 0; i < num_draws; i++) {
          const struct pipe_draw_start_count_bias *dr = &draws[i];
 
+         if (draw_flat(ctx, info, dr, tex, tex_fprint, sa_fprint))
+            continue;
          if (info->mode == MESA_PRIM_TRIANGLE_STRIP || info->mode == MESA_PRIM_TRIANGLE_FAN ||
              info->mode == MESA_PRIM_LINE_STRIP || info->mode == MESA_PRIM_LINE_LOOP ||
              draw544_as_triangles(info->mode)) {
@@ -976,8 +978,6 @@ draw_flat(struct sgx_context *ctx, const struct pipe_draw_info *info,
  */
 void
 sgx544_clear_quad(struct sgx_context *ctx, unsigned buffers, const union pipe_color_union *color,
-         if (draw_flat(ctx, info, dr, tex, tex_fprint, sa_fprint))
-            continue;
                   double depth, unsigned stencil)
 {
    struct pipe_scissor_state scissor = ctx->scissor;

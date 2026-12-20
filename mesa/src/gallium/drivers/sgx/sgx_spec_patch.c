@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "c11/threads.h"
 #include "util/macros.h"
 
 #include "sgx2_isa.h"
@@ -568,15 +569,21 @@ sgx_spec_fold_bits(enum sgx_spec_fold fold, uint32_t bits)
 #define SPEC_LIMM_LINE    "limm r0, #0"
 #define SPEC_ASM_ERR_BYTES 128u
 
-static uint64_t
-limm_word(uint32_t imm)
+static bool
+limm_line(struct sgx2_isa_instr *in)
 {
-   struct sgx2_isa_instr in;
    char err[SPEC_ASM_ERR_BYTES];
 
-   memset(&in, 0, sizeof(in));
-   if (!sgx2_isa_asm_line(SPEC_LIMM_LINE, &in, err, sizeof(err)))
-      return 0;
+   memset(in, 0, sizeof(*in));
+   return sgx2_isa_asm_line(SPEC_LIMM_LINE, in, err, sizeof(err));
+}
+
+/* the line's word with imm for its immediate */
+static uint64_t
+limm_word(const struct sgx2_isa_instr *line, uint32_t imm)
+{
+   struct sgx2_isa_instr in = *line;
+
    in.imm = imm;
    return sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
 }
@@ -584,7 +591,9 @@ limm_word(uint32_t imm)
 uint64_t
 sgx_spec_limm_place(uint32_t imm)
 {
-   return limm_word(imm) ^ limm_word(0);
+   struct sgx2_isa_instr line;
+
+   return limm_line(&line) ? limm_word(&line, imm) ^ limm_word(&line, 0) : 0;
 }
 
 /* values whose immediate bits' scatter place_table checks: every bit, the sign and the
@@ -597,23 +606,49 @@ sgx_spec_limm_place(uint32_t imm)
 /* the scatter of each immediate bit, and whether it is a scatter at all
  * (every value's place the XOR of its bits' places) */
 static bool
-place_table(uint64_t table[SGX_SPEC_IMM_BITS])
+place_table_make(uint64_t table[SGX_SPEC_IMM_BITS])
 {
    static const uint32_t checks[] = {SPEC_PLACE_CHECK_ALL_BITS, SPEC_PLACE_CHECK_SIGN_LOW,
                                      SPEC_PLACE_CHECK_ONE_BITS, SPEC_PLACE_CHECK_MIXED};
+   struct sgx2_isa_instr line;
+
+   if (!limm_line(&line))
+      return false;
+
+   const uint64_t zero = limm_word(&line, 0);
 
    for (unsigned b = 0; b < SGX_SPEC_IMM_BITS; b++)
-      table[b] = sgx_spec_limm_place(BIT(b));
+      table[b] = limm_word(&line, BIT(b)) ^ zero;
    for (unsigned i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
       uint64_t x = 0;
 
       for (unsigned b = 0; b < SGX_SPEC_IMM_BITS; b++)
          if (checks[i] >> b & 1)
             x ^= table[b];
-      if (x != sgx_spec_limm_place(checks[i]))
+      if (x != (limm_word(&line, checks[i]) ^ zero))
          return false;
    }
    return true;
+}
+
+/* the same for every program, so made once: 72 lines through the assembler for each template
+ * were most of its time */
+static once_flag place_once = ONCE_FLAG_INIT;
+static uint64_t place_bits[SGX_SPEC_IMM_BITS];
+static bool place_ok;
+
+static void
+place_init(void)
+{
+   place_ok = place_table_make(place_bits);
+}
+
+static bool
+place_table(uint64_t table[SGX_SPEC_IMM_BITS])
+{
+   call_once(&place_once, place_init);
+   memcpy(table, place_bits, sizeof(place_bits));
+   return place_ok;
 }
 
 static uint64_t
@@ -690,7 +725,11 @@ sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch 
    }
    t->code = malloc(MAX2(n, 1) * sizeof(*t->code));
    t->relocs = malloc(MAX2(n, 1) * sizeof(*t->relocs));
-   if (!t->code || !t->relocs) {
+   /* each value's place by its fold and probe */
+   uint64_t *places = malloc(a->n_values * SGX_SPEC_FOLDS * SGX_SPEC_PROBES * sizeof(*places));
+
+   if (!t->code || !t->relocs || !places) {
+      free(places);
       sgx_spec_patch_clear(t);
       *why = "no memory";
       return false;
@@ -703,6 +742,11 @@ sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch 
 
    for (unsigned b = 0; b < SGX_SPEC_IMM_BITS; b++)
       imm_bits |= table[b];
+   for (unsigned k = 0; k < a->n_values; k++)
+      for (unsigned f = 0; f < SGX_SPEC_FOLDS; f++)
+         for (unsigned p = 0; p < SGX_SPEC_PROBES; p++)
+            places[(k * SGX_SPEC_FOLDS + f) * SGX_SPEC_PROBES + p] =
+               place_of(table, sgx_spec_fold_bits(f, probes[p].values[k]));
    for (unsigned i = 0; i < n; i++) {
       bool same = true;
 
@@ -722,12 +766,12 @@ sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch 
 
       for (unsigned k = 0; k < a->n_values; k++) {
          for (unsigned f = 0; f < SGX_SPEC_FOLDS; f++) {
-            uint64_t b = a->code[i] ^ place_of(table, sgx_spec_fold_bits(f, a->values[k]));
+            const uint64_t *pl = places + (k * SGX_SPEC_FOLDS + f) * SGX_SPEC_PROBES;
+            uint64_t b = a->code[i] ^ pl[SGX_SPEC_PROBE_A];
             bool all = !(b & imm_bits);
 
             for (unsigned p = 1; p < SGX_SPEC_PROBES && all; p++)
-               all = probes[p].code[i] ==
-                     (b ^ place_of(table, sgx_spec_fold_bits(f, probes[p].values[k])));
+               all = probes[p].code[i] == (b ^ pl[p]);
             if (!all)
                continue;
             uint16_t g = t->sig.comp[k].group;
@@ -753,12 +797,14 @@ sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch 
       if (!have || conflict) {
          *why = conflict ? "a word more than one uniform component explains"
                          : "a word that changes with the values other than as one uniform's limm";
+         free(places);
          sgx_spec_patch_clear(t);
          return false;
       }
       t->code[i] = base;
       t->relocs[t->n_relocs++] = r;
    }
+   free(places);
    t->ok = true;
    return true;
 bad_probes:

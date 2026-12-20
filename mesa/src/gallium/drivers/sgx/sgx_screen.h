@@ -79,6 +79,10 @@
 #define SGX_DEBUG_NO_EXPORT_FENCE    (1ull << SGX_DEBUG_NO_EXPORT_FENCE_SHIFT)
 #define SGX_DEBUG_NO_SPEC_DYN_SHIFT  61
 #define SGX_DEBUG_NO_SPEC_DYN        (1ull << SGX_DEBUG_NO_SPEC_DYN_SHIFT)
+#define SGX_DEBUG_NO_SPEC_EARLY_SHIFT 62
+#define SGX_DEBUG_NO_SPEC_EARLY      (1ull << SGX_DEBUG_NO_SPEC_EARLY_SHIFT)
+#define SGX_DEBUG_NO_DISK_CACHE_SHIFT 63
+#define SGX_DEBUG_NO_DISK_CACHE      (1ull << SGX_DEBUG_NO_DISK_CACHE_SHIFT)
 
 extern uint64_t sgx_drv_debug;
 struct sgx_screen;
@@ -190,6 +194,13 @@ struct sgx_screen {
    /* the core: what the kernel reports, and what its entry adds */
    const struct sgxws_device_info *info;
    const struct sgx_core *core; /* sgx_core.h */
+   struct disk_cache *disk_cache; /* sgx_disk_cache.h; NULL: none */
+   /* the programs held back from it, the newest first, with their lock */
+   simple_mtx_t cache_lock;
+   struct sgx_cache_held *cache_held;
+   size_t cache_held_bytes;
+   int64_t cache_used_ns;  /* the last lookup or store */
+   int64_t cache_quiet_ns; /* SGX_CACHE_QUIET_MS */
    char name[48];
 };
 

@@ -20,6 +20,7 @@
 #include "util/u_atomic.h"
 #include "sgx_context.h"
 #include "sgx_core.h"
+#include "sgx_disk_cache.h"
 #include "sgx_resource.h"
 #include "sgx_screen.h"
 
@@ -104,6 +105,7 @@ sgx_flush_frame(struct sgx_context *ctx)
 
    uint64_t t;
 
+   sgx_disk_cache_frame(screen);
    if (!sgx_recording(ctx))
       return;
    t = ctx->stats.on || (sgx_drv_debug & SGX_DEBUG_HOST_TIME) ? os_time_get_nano() : 0;

@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "util/os_time.h"
 #include "util/half_float.h"
 #include "util/hash_table.h"
 #include "util/ralloc.h"
@@ -8608,6 +8609,10 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: dead-pa reuse counts an fma's source as its whole pair, as before, not only the registers its written lanes read"},
    {"depcoordpa", SGX_DBG2_DEP_COORD_PA,
     "USSE2: a dependent read's coordinate may go to dead pa when its texel comes back in temporaries (slower on the tablet), not only to temporaries"},
+   {"slowsched", SGX_DBG2_SLOW_SCHED,
+    "USSE2: the scheduler's relocation search places every move from scratch, as before (slower, the same code)"},
+   {"alltries", SGX_DBG2_ALL_TRIES,
+    "USSE2: every way of selecting a program is run, as before, though an earlier one is known to give the same (slower, the same code)"},
    DEBUG_NAMED_VALUE_END,
 };
 
@@ -8630,6 +8635,7 @@ sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
    c->debug = debug_get_option_sgx_debug() | opts->debug;
    c->debug2 = debug_get_option_sgx_debug2() | opts->debug2;
    c->nir = nir;
+   c->start_ns = os_time_get_nano();
    c->opts = opts;
    c->vary = vary;
    /* USSE2 (the SGX544): a set of an odd number of components is laid out

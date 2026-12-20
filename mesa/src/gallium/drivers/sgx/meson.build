@@ -5,6 +5,8 @@ files_sgx = files(
   'sgx_context.c',
   'sgx_context.h',
   'sgx_damage.h',
+  'sgx_disk_cache.c',
+  'sgx_disk_cache.h',
   'sgx_draw.c',
   'sgx_draw530.c',
   'sgx_draw544.c',

@@ -151,6 +151,7 @@ struct sgx_ctx {
    uint64_t debug; /* enum sgx_debug */
    uint64_t debug2; /* enum sgx_debug2 */
    struct nir_shader *nir;
+   int64_t start_ns; /* when sgx_compile started (SGX_COMPILE_TIMES) */
    const struct sgx_compile_options *opts;
    const struct sgx_varyings *vary;
    unsigned stage;
@@ -481,6 +482,12 @@ enum sgx_debug2 {
    /* USSE2: a dependent read's coordinate may go to dead pa when its texel comes back in
     * temporaries (slower on the tablet: s2_emit_dep_tex) */
    SGX_DBG2_DEP_COORD_PA = BITFIELD64_BIT(25),
+   /* USSE2: the relocation search places every move from scratch, and both treatments of a testmask
+    * are tried without one, as before (slower, the same code: s2_fast_sched) */
+   SGX_DBG2_SLOW_SCHED = BITFIELD64_BIT(26),
+   /* USSE2: a selection is made for each way of making it, as before, though an earlier one is
+    * known to give the same program (s2_tried_same) */
+   SGX_DBG2_ALL_TRIES = BITFIELD64_BIT(27),
 };
 
 static inline bool

@@ -46,7 +46,9 @@
 
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "nir.h"
@@ -505,6 +507,7 @@ struct s2_loop {
 struct s2_ctx {
    struct sgx_ctx *c;
    unsigned lean; /* S2_LEAN_*_FLAG: a selection that holds fewer registers */
+   unsigned lean_matters; /* the S2_LEAN_*_FLAGs that would have changed this selection */
    /* the last movi into each internal register (s2_movi_held) */
    const struct s2_ins *movi_last[SGX2_ISA_I_REGS];
    struct s2_val *vals;
@@ -938,6 +941,9 @@ s2_copy_find(struct s2_ctx *s, const struct s2_ref x[S2_LANES], bool bcast, bool
          for (unsigned l = 0; l < S2_LANES; l++)
             hit &= x[l].file == S2_NONE || (!e->bcast && s2_ref_equal(&e->r[l], &x[l]));
       if (hit) {
+         s->lean_matters |= S2_LEAN_NO_REUSE_FLAG;
+         if (s->n_ins - e->used > window / S2_LEAN_REUSE_WINDOW_DIV)
+            s->lean_matters |= S2_LEAN_SHORT_REUSE_FLAG;
          if (touch)
             e->used = s->n_ins;
          return e;
@@ -1598,6 +1604,7 @@ s2_falu_run(struct s2_ctx *s, const struct s2_ref r[S2_LANES], unsigned need,
       if (f->file == S2_V) {
          if (sgx_debug(s->c, SGX_DBG_NO_FALU_SPAN) || (s->lean & S2_LEAN_NO_SPAN_FLAG))
             return false;
+         s->lean_matters |= S2_LEAN_NO_SPAN_FLAG;
          s2_vreg(s, f->n)->contig = true;
       }
       *next = *base;
@@ -7262,17 +7269,23 @@ s2_schedule_region(struct s2_ctx *s, struct s2_ins **arr, unsigned n_total,
    struct s2_ins **out = ralloc_array(s->c, struct s2_ins *, count);
    unsigned *eager_visit = ralloc_array(s->c, unsigned, count);
    memset(eager_visit, 0, sizeof(*eager_visit) * count);
+   /* the words no word left depends on (s2_sched_better is a total order: which of them is
+    * looked at first doesn't matter) */
+   unsigned *ready = ralloc_array(s->c, unsigned, count), n_ready = 0;
+   for (unsigned k = 0; k < count; k++)
+      if (!nodes[k].indeg)
+         ready[n_ready++] = k;
    for (unsigned step = 0; step < count; step++) {
       int best = -1;
-      unsigned stamp = step + 1;
+      unsigned stamp = step + 1, best_at = 0;
 
-      for (unsigned k = 0; k < count; k++) {
-         if (nodes[k].done || nodes[k].indeg)
-            continue;
+      for (unsigned r = 0; r < n_ready; r++) {
+         const unsigned k = ready[r];
+
          if (best < 0 ||
              s2_sched_better(nodes, head, &edges, rem_nonleaf, eager_visit, stamp,
                              remaining, live_out, key_live, k, (unsigned)best, mode))
-            best = (int)k;
+            best = (int)k, best_at = r;
       }
       if (best < 0) {
          /* a cycle (should not happen): keep the original order */
@@ -7281,6 +7294,7 @@ s2_schedule_region(struct s2_ctx *s, struct s2_ins **arr, unsigned n_total,
          break;
       }
       nodes[best].done = true;
+      ready[best_at] = ready[--n_ready];
       out[step] = nodes[best].ins;
       uint32_t keys[S2_SCHED_KEY_MAX];
       unsigned nt = s2_sched_touched(&nodes[best], keys);
@@ -7294,7 +7308,8 @@ s2_schedule_region(struct s2_ctx *s, struct s2_ins **arr, unsigned n_total,
       for (int e = head[best]; e >= 0;
            e = util_dynarray_element(&edges, struct s2_sched_edge, e)->next) {
          unsigned to = util_dynarray_element(&edges, struct s2_sched_edge, e)->to;
-         nodes[to].indeg--;
+         if (!--nodes[to].indeg)
+            ready[n_ready++] = to;
          nodes[to].hot = true;
          if (!nodes[best].leaf)
             rem_nonleaf[to]--;
@@ -7359,6 +7374,14 @@ s2_sched_ptr_index(const struct s2_sched_ptr *map, unsigned n, const struct s2_i
    return map[lo].idx;
 }
 
+/* the scheduler's shortcuts, which change its time and not its result; off with
+ * SGX_COMPILER_DEBUG2=slowsched */
+static bool
+s2_fast_sched(const struct s2_ctx *s)
+{
+   return !sgx_debug2(s->c, SGX_DBG2_SLOW_SCHED);
+}
+
 /* the evaluator: the allocator's liveness and placement over a given order */
 struct s2_eval {
    struct s2_ctx *s;
@@ -7367,6 +7390,52 @@ struct s2_eval {
    int *first, *last;
    int *label_at;
    struct s2_unit *units;
+   /* the relocation search's (s2_search_start), NULL without it */
+   struct s2_search *search;
+};
+
+/* what each pair of temporaries holds: whether a unit still needs it, the unit that had it last
+ * and which of its pairs that was */
+struct s2_search_state {
+   uint64_t held;
+   int16_t unit[SGX2_ISA_PSRC_NUM_MASK + 1];
+   uint8_t pair[SGX2_ISA_PSRC_NUM_MASK + 1];
+};
+static_assert(SGX2_ISA_PSRC_NUM_MASK + 1 == 64, "a bit of s2_search_state.held a pair");
+#define S2_SEARCH_UNITS_MAX INT16_MAX
+#define S2_SEARCH_SIG_BITS  64u
+
+/*
+ * What the relocation search keeps of the order it has, so that a move costs only what it
+ * changes. A move takes a block past words of its own straight run, so only the ranges of the
+ * pairs those words touch change, and only within the positions it spans: the sum of the ranges
+ * follows from them alone, and the pairs live across the gap between two words outside the span
+ * stay. Those gaps bound the temporaries from below, and most moves are refused by the bound.
+ */
+struct s2_search {
+   int *base_last;     /* per key: the last touch, a loop's extension left out */
+   int *span_first;    /* per key: its first and last position in the move's span */
+   int *span_last;
+   unsigned *stamp;    /* per key: the move that last touched it */
+   unsigned n_moves;   /* the stamps given */
+   uint32_t *keys;     /* the keys in the move's span */
+   int *save_first, *save_last; /* their ranges before it */
+   unsigned *gap_before; /* per position: the most pairs live across a gap before it */
+   unsigned *gap_after;  /* ... and across the gap after it or a later one */
+   /* the units, in the vregs' order (s2_eval.units) */
+   unsigned n_units;
+   int *unit_of_key;   /* per key: the unit that holds it, -1 an internal register's */
+   unsigned *unit_key; /* per unit: its first key */
+   int *unit_at;       /* per position: the first unit that starts there, -1 none */
+   int *unit_next;
+   /* the placement, per position (one past the last word too) */
+   struct s2_search_state *state; /* what the pairs hold before it */
+   unsigned *top_before; /* the temporaries the units before it took */
+   unsigned *top_after;  /* those the units from it on took */
+   uint64_t *ends; /* per position: the pairs held that a unit needs last there (0 between placements) */
+   /* per word: a bit of each key it touches, and of the one it writes (two words that share no
+    * bit share no key) */
+   uint64_t *touch_sig, *write_sig;
 };
 
 static bool s2_inplace_ok(const struct s2_ctx *s, const struct s2_ins *i, const struct s2_vreg *v,
@@ -7377,6 +7446,7 @@ s2_eval_init(struct s2_eval *e, struct s2_ctx *s, struct s2_ins **arr, unsigned 
 {
    e->s = s;
    e->n = n;
+   e->search = NULL;
    e->nv = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
    e->nk = s->n_keys;
    e->nodes = ralloc_array(s->c, struct s2_sched_node, n);
@@ -7516,6 +7586,16 @@ s2_eval_top(struct s2_eval *e, const unsigned *order, unsigned *area_out)
    return top;
 }
 
+/* the keys s2_eval_top counts a word as touching (its reads, then its write, perhaps twice) */
+static unsigned
+s2_search_keys(const struct s2_sched_node *n, uint32_t keys[S2_SCHED_KEY_MAX + 1])
+{
+   memcpy(keys, n->read, sizeof(*keys) * n->nread);
+   if (n->has_write)
+      keys[n->nread] = n->write;
+   return n->nread + n->has_write;
+}
+
 /* whether two words conflict on a temporary pair (one of them writes it) */
 static bool
 s2_sched_conflict(const struct s2_sched_node *a, const struct s2_sched_node *b)
@@ -7563,10 +7643,369 @@ static bool
 s2_sched_block_conflict(const struct s2_eval *e, const unsigned *order,
                         unsigned pos, unsigned len, unsigned j)
 {
+   const struct s2_search *q = e->search;
+
+   if (q) {
+      uint64_t touch = 0, write = 0;
+
+      for (unsigned k = 0; k < len; k++) {
+         touch |= q->touch_sig[order[pos + k]];
+         write |= q->write_sig[order[pos + k]];
+      }
+      if (!(touch & q->write_sig[order[j]]) && !(write & q->touch_sig[order[j]]))
+         return false;
+   }
    for (unsigned k = 0; k < len; k++)
       if (s2_sched_conflict(&e->nodes[order[pos + k]], &e->nodes[order[j]]))
          return true;
    return false;
+}
+
+/* a key's last touch with the loops' extension (s2_eval_top's, for one key) */
+static int
+s2_search_loop_last(const struct s2_eval *e, int first, int last)
+{
+   const struct s2_ctx *s = e->s;
+
+   for (bool moved = s->n_loops > 0; moved;) {
+      moved = false;
+      for (unsigned k = 0; k < s->n_loops; k++) {
+         const int head = e->label_at[s->loops[k].head], exit = e->label_at[s->loops[k].exit];
+
+         if (first >= 0 && first < head && last >= head && last < exit) {
+            last = exit;
+            moved = true;
+         }
+      }
+   }
+   return last;
+}
+
+/* unit k's range from its keys' ranges */
+static void
+s2_search_unit_range(struct s2_eval *e, unsigned k)
+{
+   struct s2_unit *u = &e->units[k];
+   const unsigned base = e->search->unit_key[k];
+
+   u->first = u->last = -1;
+   for (unsigned j = 0; j < u->np; j++) {
+      const int first = e->first[base + j], last = e->last[base + j];
+
+      if (first < 0)
+         continue;
+      u->first = u->first < 0 ? first : MIN2(u->first, first);
+      u->last = MAX2(u->last, last);
+   }
+}
+
+/* unit k among those that start at one position: in the vregs' order (as s2_eval_top's stable
+ * sort leaves them) */
+static void
+s2_search_link(struct s2_search *q, unsigned k, int first)
+{
+   int *at = &q->unit_at[first];
+
+   while (*at >= 0 && *at < (int)k)
+      at = &q->unit_next[*at];
+   q->unit_next[k] = *at;
+   *at = (int)k;
+}
+
+/* whether the pairs held before pos are those of the order recorded, by the same units */
+static bool
+s2_search_same_state(const struct s2_search_state *a, const struct s2_search_state *b)
+{
+   if (a->held != b->held)
+      return false;
+   u_foreach_bit64 (p, a->held)
+      if (a->unit[p] != b->unit[p] || a->pair[p] != b->pair[p])
+         return false;
+   return true;
+}
+
+/* s2_eval_top's placement of the units that start at lo or later, from the state before lo:
+ * the temporaries the program needs, or S2_NO_PLACEMENT as soon as they are more than limit.
+ * With record, each position's state is kept; else the placement ends where the pairs, past hi,
+ * hold what they did in the order recorded (the ranges past hi are the same) */
+static unsigned
+s2_search_place(struct s2_eval *e, const unsigned *order, unsigned lo, unsigned hi,
+                unsigned limit, bool record)
+{
+   struct s2_search *q = e->search;
+   struct s2_search_state st = q->state[lo];
+   unsigned top = q->top_before[lo], pos;
+
+   u_foreach_bit64 (p, st.held)
+      q->ends[e->units[st.unit[p]].last] |= BITFIELD64_BIT(p);
+   for (pos = lo; pos < e->n; pos++) {
+      unsigned here = 0;
+
+      if (record) {
+         q->state[pos] = st;
+         q->top_before[pos] = top;
+      } else if (pos > hi && s2_search_same_state(&st, &q->state[pos])) {
+         top = MAX2(top, q->top_after[pos]);
+         if (top > limit)
+            top = S2_NO_PLACEMENT;
+         break;
+      }
+      for (int k = q->unit_at[pos]; k >= 0; k = q->unit_next[k]) {
+         const struct s2_unit *u = &e->units[k];
+         const unsigned np = u->np;
+         uint64_t free = ~st.held;
+
+         for (unsigned j = 1; j < np; j++)
+            free &= ~st.held >> j;
+         if (np == 1)
+            u_foreach_bit64 (p, q->ends[pos] & ~BITFIELD64_MASK(u->minp)) {
+               if (free & BITFIELD64_MASK(p) & ~BITFIELD64_MASK(u->minp))
+                  break;
+               if (s2_inplace_ok(e->s, e->nodes[order[pos]].ins, u->v, u->j,
+                                 e->units[st.unit[p]].v, st.pair[p])) {
+                  free |= BITFIELD64_BIT(p);
+                  break;
+               }
+            }
+         free &= ~BITFIELD64_MASK(u->minp);
+         const unsigned p = free ? (unsigned)ffsll(free) - 1 : 0;
+
+         if (!free || (p + np) * S2_LANES > limit) {
+            top = S2_NO_PLACEMENT;
+            goto done;
+         }
+         const uint64_t pairs = BITFIELD64_MASK(np) << p;
+
+         for (unsigned j = 0; j < np; j++) {
+            st.unit[p + j] = (int16_t)k;
+            st.pair[p + j] = (uint8_t)(u->j + j);
+         }
+         st.held |= pairs;
+         q->ends[pos] &= ~pairs;
+         q->ends[u->last] |= pairs;
+         here = MAX2(here, (p + np) * S2_LANES);
+      }
+      top = MAX2(top, here);
+      if (record)
+         q->top_after[pos] = here;
+      st.held &= ~q->ends[pos];
+      q->ends[pos] = 0;
+   }
+done:
+   /* (what is still held ends later) */
+   u_foreach_bit64 (p, st.held)
+      q->ends[e->units[st.unit[p]].last] = 0;
+   if (record) {
+      q->top_after[e->n] = 0;
+      for (pos = e->n; pos-- > 0;)
+         q->top_after[pos] = MAX2(q->top_after[pos], q->top_after[pos + 1]);
+   }
+   return top;
+}
+
+/* the search's record of the order it goes on from */
+static void
+s2_search_refresh(struct s2_eval *e, const unsigned *order)
+{
+   struct s2_search *q = e->search;
+
+   for (unsigned key = 0; key < e->nk; key++)
+      e->first[key] = q->base_last[key] = -1;
+   for (unsigned pos = 0; pos < e->n; pos++) {
+      uint32_t keys[S2_SCHED_KEY_MAX + 1];
+      const unsigned nt = s2_search_keys(&e->nodes[order[pos]], keys);
+
+      for (unsigned j = 0; j < nt; j++) {
+         if (e->first[keys[j]] < 0)
+            e->first[keys[j]] = (int)pos;
+         q->base_last[keys[j]] = (int)pos;
+      }
+   }
+   for (unsigned key = 0; key < e->nk; key++)
+      e->last[key] = s2_search_loop_last(e, e->first[key], q->base_last[key]);
+
+   /* the units by where they start, and the pairs live across each gap (a unit's first word to
+    * its last) from their changes */
+   int *change = q->span_first; /* (scratch here: s2_search_start's size is enough) */
+   int live = 0;
+   unsigned most = 0;
+
+   memset(change, 0, sizeof(*change) * e->n);
+   memset(q->unit_at, -1, sizeof(*q->unit_at) * e->n);
+   for (unsigned k = q->n_units; k-- > 0;) {
+      const struct s2_unit *u = &e->units[k];
+
+      s2_search_unit_range(e, k);
+      if (u->first < 0)
+         continue;
+      s2_search_link(q, k, u->first);
+      change[u->first] += (int)u->np;
+      change[u->last] -= (int)u->np;
+   }
+   for (unsigned pos = 0; pos < e->n; pos++) {
+      q->gap_before[pos] = most;
+      live += change[pos];
+      q->gap_after[pos] = (unsigned)live;
+      most = MAX2(most, (unsigned)live);
+   }
+   for (unsigned pos = e->n - 1; pos-- > 0;)
+      q->gap_after[pos] = MAX2(q->gap_after[pos], q->gap_after[pos + 1]);
+   s2_search_place(e, order, 0, 0, S2_NO_PLACEMENT, true);
+}
+
+static void
+s2_search_start(struct s2_eval *e, const unsigned *order)
+{
+   const unsigned n = e->n, nk = e->nk, n_span = MAX2(n, nk);
+
+   if (!n || e->max_units > S2_SEARCH_UNITS_MAX)
+      return;
+   struct s2_search *q = rzalloc(e->s->c, struct s2_search);
+
+   q->base_last = ralloc_array(q, int, nk);
+   q->span_first = ralloc_array(q, int, n_span);
+   q->span_last = ralloc_array(q, int, nk);
+   q->stamp = rzalloc_array(q, unsigned, nk);
+   q->keys = ralloc_array(q, uint32_t, nk);
+   q->save_first = ralloc_array(q, int, nk);
+   q->save_last = ralloc_array(q, int, nk);
+   q->gap_before = ralloc_array(q, unsigned, n);
+   q->gap_after = ralloc_array(q, unsigned, n);
+   q->unit_of_key = ralloc_array(q, int, nk);
+   q->unit_key = ralloc_array(q, unsigned, MAX2(e->max_units, 1));
+   q->unit_at = ralloc_array(q, int, n);
+   q->unit_next = ralloc_array(q, int, MAX2(e->max_units, 1));
+   q->state = ralloc_array(q, struct s2_search_state, n + 1);
+   q->top_before = ralloc_array(q, unsigned, n + 1);
+   q->top_after = ralloc_array(q, unsigned, n + 1);
+   q->ends = rzalloc_array(q, uint64_t, n);
+   q->touch_sig = rzalloc_array(q, uint64_t, n);
+   q->write_sig = rzalloc_array(q, uint64_t, n);
+   memset(&q->state[0], 0, sizeof(q->state[0]));
+   q->top_before[0] = 0;
+   memset(q->unit_of_key, -1, sizeof(*q->unit_of_key) * nk);
+   for (unsigned v = 0; v < e->nv; v++) {
+      struct s2_vreg *r = s2_vreg(e->s, v);
+      const unsigned pairs = DIV_ROUND_UP(r->size, S2_LANES), np = r->contig ? pairs : 1;
+
+      for (unsigned j = 0; j < pairs; j += np) {
+         for (unsigned i = 0; i < np; i++)
+            q->unit_of_key[e->s->vreg_key_base[v] + j + i] = (int)q->n_units;
+         q->unit_key[q->n_units] = e->s->vreg_key_base[v] + j;
+         e->units[q->n_units++] =
+            (struct s2_unit){.v = r, .j = j, .np = np, .minp = r->min_reg / S2_LANES};
+      }
+   }
+   for (unsigned k = 0; k < n; k++) {
+      uint32_t keys[S2_SCHED_KEY_MAX + 1];
+      const unsigned nt = s2_search_keys(&e->nodes[k], keys);
+
+      for (unsigned j = 0; j < nt; j++)
+         q->touch_sig[k] |= BITFIELD64_BIT(keys[j] % S2_SEARCH_SIG_BITS);
+      if (e->nodes[k].has_write)
+         q->write_sig[k] = BITFIELD64_BIT(e->nodes[k].write % S2_SEARCH_SIG_BITS);
+   }
+   e->search = q;
+   s2_search_refresh(e, order);
+}
+
+/* the units of the move's keys where e->first and e->last now put them: every unit that starts
+ * in the span [lo, hi] is one of theirs */
+static void
+s2_search_relink(struct s2_eval *e, unsigned lo, unsigned hi, unsigned nt)
+{
+   struct s2_search *q = e->search;
+
+   memset(&q->unit_at[lo], -1, sizeof(*q->unit_at) * (hi - lo + 1));
+   for (unsigned j = 0; j < nt; j++) {
+      const int k = q->unit_of_key[q->keys[j]];
+
+      if (k < 0)
+         continue;
+      const struct s2_unit *u = &e->units[k];
+
+      s2_search_unit_range(e, (unsigned)k);
+      if (u->first < (int)lo)
+         continue;
+      /* (a unit of several keys is linked once) */
+      bool linked = false;
+      for (int i = q->unit_at[u->first]; i >= 0 && !linked; i = q->unit_next[i])
+         linked = i == k;
+      if (!linked)
+         s2_search_link(q, (unsigned)k, u->first);
+   }
+}
+
+/* the move of the len words at pos to target, taken (true, *top and *area its own) when
+ * s2_sched_score_better says so of what s2_eval_top would give; else the order is as it was */
+static bool
+s2_search_move(struct s2_eval *e, unsigned *order, unsigned pos, unsigned len, unsigned target,
+               unsigned *top, unsigned *area)
+{
+   struct s2_search *q = e->search;
+   const unsigned lo = MIN2(pos, target), hi = MAX2(pos, target) + len - 1;
+   const int block_by = (int)target - (int)pos, other_by = target > pos ? -(int)len : (int)len;
+   const unsigned stamp = ++q->n_moves;
+   unsigned nt = 0, a = *area;
+
+   for (unsigned at = lo; at <= hi; at++) {
+      const int to = (int)at + (at >= pos && at < pos + len ? block_by : other_by);
+      uint32_t keys[S2_SCHED_KEY_MAX + 1];
+      const unsigned nk = s2_search_keys(&e->nodes[order[at]], keys);
+
+      for (unsigned j = 0; j < nk; j++) {
+         const uint32_t key = keys[j];
+
+         if (q->stamp[key] != stamp) {
+            q->stamp[key] = stamp;
+            q->keys[nt++] = key;
+            q->span_first[key] = q->span_last[key] = to;
+            continue;
+         }
+         q->span_first[key] = MIN2(q->span_first[key], to);
+         q->span_last[key] = MAX2(q->span_last[key], to);
+      }
+   }
+   for (unsigned j = 0; j < nt; j++) {
+      const uint32_t key = q->keys[j];
+      const int first = e->first[key] < (int)lo ? e->first[key] : q->span_first[key];
+      const int base = q->base_last[key] > (int)hi ? q->base_last[key] : q->span_last[key];
+
+      q->span_first[key] = first;
+      q->span_last[key] = s2_search_loop_last(e, first, base);
+      a += (unsigned)((q->span_last[key] - first) - (e->last[key] - e->first[key]));
+   }
+
+   /* better: fewer temporaries, or as many and shorter ranges */
+   const unsigned limit = a < *area ? *top : *top - 1;
+
+   if (MAX2(q->gap_before[lo], q->gap_after[hi]) * S2_LANES > limit || q->top_before[lo] > limit)
+      return false;
+   for (unsigned j = 0; j < nt; j++) {
+      const uint32_t key = q->keys[j];
+
+      q->save_first[j] = e->first[key];
+      q->save_last[j] = e->last[key];
+      e->first[key] = q->span_first[key];
+      e->last[key] = q->span_last[key];
+   }
+   s2_sched_move_block(order, pos, len, target);
+   s2_search_relink(e, lo, hi, nt);
+   const unsigned t = s2_search_place(e, order, lo, hi, limit, false);
+
+   if (t == S2_NO_PLACEMENT) {
+      s2_sched_move_block(order, target, len, pos);
+      for (unsigned j = 0; j < nt; j++) {
+         e->first[q->keys[j]] = q->save_first[j];
+         e->last[q->keys[j]] = q->save_last[j];
+      }
+      s2_search_relink(e, lo, hi, nt);
+      return false;
+   }
+   *top = t;
+   *area = a;
+   s2_search_refresh(e, order);
+   return true;
 }
 
 /*
@@ -7585,6 +8024,8 @@ s2_sched_local_search(struct s2_eval *e, unsigned *order, unsigned *top_io, unsi
    unsigned n = e->n, top = *top_io, evals = 0, area = 0;
 
    s2_eval_top(e, order, &area);
+   if (s2_fast_sched(e->s))
+      s2_search_start(e, order);
    for (unsigned move = 0; move < S2_SCHED_SEARCH_MOVES_MAX && top > budget &&
                             evals < S2_SCHED_SEARCH_EVALS_MAX; move++) {
       bool improved = false;
@@ -7618,6 +8059,11 @@ s2_sched_local_search(struct s2_eval *e, unsigned *order, unsigned *top_io, unsi
                if (!crossed)
                   continue;
                unsigned target = dir == 0 ? pos + crossed : pos - crossed;
+               if (e->search) {
+                  evals++;
+                  improved = s2_search_move(e, order, pos, len, target, &top, &area);
+                  continue;
+               }
                s2_sched_move_block(order, pos, len, target);
                unsigned t, a;
                t = s2_eval_top(e, order, &a);
@@ -7820,7 +8266,14 @@ s2_schedule(struct s2_ctx *s)
       best[k] = k;
    unsigned best_top = s2_eval_top(&e, best, NULL);
 
+   /* (with no testmask in the program its two ways of treating one give the same order) */
+   bool testmasks = !s2_fast_sched(s);
+   for (k = 0; k < n && !testmasks; k++)
+      testmasks = s2_sched_barrier(s, arr[k], false) != s2_sched_barrier(s, arr[k], true);
+
    for (unsigned v = 0; v < ARRAY_SIZE(variants); v++) {
+      if (variants[v].sched_testmask && !testmasks)
+         continue;
       memcpy(warr, arr, sizeof(*arr) * n);
       s2_schedule_order(s, warr, n, variants[v].mode,
                         variants[v].sched_testmask);
@@ -11497,10 +11950,47 @@ s2_iregs_on(struct sgx_ctx *c)
    return c->opts->iregs || sgx_debug(c, SGX_DBG_IREGS) || !sgx_debug(c, SGX_DBG_NO_IREGS);
 }
 
+/*
+ * SGX_COMPILE_TIMES=1: each compile's time on stderr, the lowering, the selections it made and
+ * each of their passes, in microseconds.
+ */
+enum s2_pass {
+   S2_PASS_PLAN,
+   S2_PASS_EMIT,
+   S2_PASS_SCHEDULE,
+   S2_PASS_COALESCE,
+   S2_PASS_LATE,
+   S2_PASS_WAITS,
+   S2_PASS_ALLOCATE,
+   S2_PASS_FINISH,
+   S2_PASS_COUNT,
+};
+#define S2_NS_PER_US 1000u
+
+struct s2_times {
+   uint64_t ns[S2_PASS_COUNT];
+   unsigned tries;
+};
+
+/* the time since *t goes to a pass, and *t moves on */
+static void
+s2_time(struct s2_times *times, enum s2_pass pass, int64_t *t)
+{
+   if (!times)
+      return;
+   const int64_t now = os_time_get_nano();
+   times->ns[pass] += now - *t;
+   *t = now;
+}
+
 static int
-s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
+s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
+               struct s2_times *times, unsigned *matters)
 {
    struct s2_ctx s = {.c = c, .lean = lean};
+   int64_t t = times ? os_time_get_nano() : 0;
+   if (times)
+      times->tries++;
    /* (sec_sa: the draw's secondary fills the sa the pair classes read, sgx2_compile_lowered) */
    s.pair_sa = c->opts->pair_sa || sgx_debug(c, SGX_DBG_PAIR_SA) || c->sec_sa;
    s.iregs = s2_iregs_on(c) && !(lean & S2_LEAN_NO_IREGS_FLAG);
@@ -11552,26 +12042,46 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
    s2_plan_pds_merge(&s, impl);
    s2_plan_layouts(&s, impl);
    s2_plan_iregs(&s, impl);
+   /* (with no value planned into an internal register, and no word that writes one, the program
+    * is the one without them: s2_plan_iregs and s2_ireg_nosched are all that look) */
+   bool internal = false;
+   for (unsigned k = 0; s.iv_internal && k < impl->ssa_alloc && !internal; k++)
+      internal = s.iv_internal[k];
+   s2_time(times, S2_PASS_PLAN, &t);
    s2_emit_cf_list(&s, &impl->body);
    if (!c->failed)
       s2_emit_colour(&s);
+   s2_time(times, S2_PASS_EMIT, &t);
    if (!c->failed)
       s2_schedule(&s);
+   s2_time(times, S2_PASS_SCHEDULE, &t);
    if (!c->failed)
       s2_coalesce_copies(&s);
+   s2_time(times, S2_PASS_COALESCE, &t);
    if (!c->failed)
       s2_late_again(&s);
+   s2_time(times, S2_PASS_LATE, &t);
    if (!c->failed)
       s2_sink_wdf(&s);
+   list_for_each_entry (struct s2_ins, i, &s.ins, link)
+      internal |= i->dst.file == S2_I;
+   if (internal)
+      s.lean_matters |= S2_LEAN_NO_IREGS_FLAG;
    if (!c->failed)
       s2_ireg_nosched(&s);
    if (!c->failed)
       s2_wdf_h11(&s);
+   s2_time(times, S2_PASS_WAITS, &t);
    if (!c->failed)
       s2_allocate(&s);
+   /* (one that failed says nothing of the others) */
+   *matters = c->failed ? ~0u : s.lean_matters;
+   s2_time(times, S2_PASS_ALLOCATE, &t);
    if (c->failed)
       return -1;
-   return s2_finish(&s, out);
+   const int ret = s2_finish(&s, out);
+   s2_time(times, S2_PASS_FINISH, &t);
+   return ret;
 }
 
 /*
@@ -11727,8 +12237,43 @@ s2_plan_sec_sa(struct sgx_ctx *c)
    c->sec_lit_max = budget - c->n_hoist_sa;
 }
 
-int
-sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
+/* the selections one compile has made, to make none twice */
+#define S2_TRIES_MAX 6u
+struct s2_tried {
+   unsigned n;
+   unsigned lean[S2_TRIES_MAX], matters[S2_TRIES_MAX];
+};
+
+/* whether a selection made gives the program lean would: lean only adds flags to it that would
+ * have changed nothing (no reuse of copies at all stands in for a short one) */
+static bool
+s2_tried_same(const struct sgx_ctx *c, const struct s2_tried *t, unsigned lean)
+{
+   if (sgx_debug2(c, SGX_DBG2_ALL_TRIES))
+      return false;
+   for (unsigned k = 0; k < t->n; k++) {
+      const unsigned implied = lean & S2_LEAN_NO_REUSE_FLAG ? S2_LEAN_SHORT_REUSE_FLAG : 0;
+
+      if (!(t->lean[k] & ~(lean | implied)) && !(lean & ~t->lean[k] & t->matters[k]))
+         return true;
+   }
+   return false;
+}
+
+static int
+s2_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean, struct s2_times *times,
+       struct s2_tried *t)
+{
+   const unsigned k = t->n++;
+
+   assert(k < S2_TRIES_MAX);
+   t->lean[k] = lean;
+   t->matters[k] = ~0u;
+   return s2_compile_try(c, out, lean, times, &t->matters[k]);
+}
+
+static int
+s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
 {
    static const unsigned leans[] = {
       S2_LEAN_SHORT_REUSE_FLAG,
@@ -11740,10 +12285,12 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
    const struct sgx_shader in = *out;
    size_t log_len0 = c->log ? strlen(c->log) : 0;
 
-   int ret = s2_compile_try(c, out, 0);
+   struct s2_tried tried = {0};
+   int ret = s2_try(c, out, 0, times, &tried);
    /* iregs: the program without them too, the better kept */
    if (c->stage == MESA_SHADER_FRAGMENT && s2_iregs_on(c) &&
-       !(sgx_debug2(c, SGX_DBG2_IREGS_KEEP) && !ret && !c->failed)) {
+       !(sgx_debug2(c, SGX_DBG2_IREGS_KEEP) && !ret && !c->failed) &&
+       !s2_tried_same(c, &tried, S2_LEAN_NO_IREGS_FLAG)) {
       struct sgx_shader alt = in;
       bool failed = ret || c->failed;
       c->failed = false;
@@ -11751,7 +12298,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
          c->log[log_len0] = '\0';
          c->log_len = log_len0;
       }
-      int ret2 = s2_compile_try(c, &alt, S2_LEAN_NO_IREGS_FLAG);
+      int ret2 = s2_try(c, &alt, S2_LEAN_NO_IREGS_FLAG, times, &tried);
       if (!ret2 && !c->failed && (failed || s2_better(c, &alt, out))) {
          if (!failed) {
             free(out->code);
@@ -11771,9 +12318,11 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
        sgx_debug(c, SGX_DBG_NO_LEAN))
       return ret;
    for (unsigned k = 0; k < ARRAY_SIZE(leans); k++) {
+      if (s2_tried_same(c, &tried, leans[k]))
+         continue;
       struct sgx_shader alt = in;
       size_t log_len = c->log ? strlen(c->log) : 0;
-      if (s2_compile_try(c, &alt, leans[k]) || c->failed) {
+      if (s2_try(c, &alt, leans[k], times, &tried) || c->failed) {
          /* the first selection stands, and its log */
          c->failed = false;
          if (c->log) {
@@ -11794,4 +12343,34 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
       }
    }
    return 0;
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_compile_times, "SGX_COMPILE_TIMES", false)
+
+int
+sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
+{
+   static const char *const names[S2_PASS_COUNT] = {
+      [S2_PASS_PLAN] = "plan",   [S2_PASS_EMIT] = "emit",         [S2_PASS_SCHEDULE] = "schedule",
+      [S2_PASS_COALESCE] = "coalesce", [S2_PASS_LATE] = "late",   [S2_PASS_WAITS] = "waits",
+      [S2_PASS_ALLOCATE] = "allocate", [S2_PASS_FINISH] = "finish",
+   };
+   struct s2_times times = {0};
+
+   if (!debug_get_option_sgx_compile_times())
+      return s2_compile_tries(c, out, NULL);
+
+   const int64_t start = os_time_get_nano();
+   const int ret = s2_compile_tries(c, out, &times);
+   char line[256]; /* one write: several threads may compile */
+   int n = snprintf(line, sizeof(line), "sgx: compile %s %s: lower %u select %u us, %u tries:",
+                    c->stage == MESA_SHADER_FRAGMENT ? "fs" : "vs",
+                    c->nir->info.name ? c->nir->info.name : "-",
+                    (unsigned)((start - c->start_ns) / S2_NS_PER_US),
+                    (unsigned)((os_time_get_nano() - start) / S2_NS_PER_US), times.tries);
+   for (unsigned p = 0; p < S2_PASS_COUNT && n < (int)sizeof(line); p++)
+      n += snprintf(line + n, sizeof(line) - n, " %s %u", names[p],
+                    (unsigned)(times.ns[p] / S2_NS_PER_US));
+   fprintf(stderr, "%s, %u words\n", line, ret ? 0 : out->n_code);
+   return ret;
 }

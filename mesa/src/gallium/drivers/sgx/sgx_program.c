@@ -8393,9 +8393,9 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          spec.stipple = ctx->stipple->id;
          spec.stipple_rows = ctx->stipple->rows;
       }
-      /* a 4x target's sample coverage and alpha to coverage (not a line's, as on the other cores) */
-      if (sgx_frame_samples(ctx) > 1 && discard544_on() &&
-          (ctx->prim544 == SGXWS_TRIANGLES || ctx->prim544 == SGXWS_POINTS)) {
+      /* a 4x target's sample coverage and alpha to coverage, on triangles: a discarding program's
+       * lines and points are not drawn (sgx_draw544_vbo), so theirs stay whole */
+      if (sgx_frame_samples(ctx) > 1 && discard544_on() && ctx->prim544 == SGXWS_TRIANGLES) {
          const uint8_t mask = ctx->sample_mask & SGX_COVERAGE_MASK;
          const bool alpha = ctx->blend && ctx->blend->base.alpha_to_coverage;
 

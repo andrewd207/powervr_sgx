@@ -176,7 +176,7 @@ for arch in $ARCHES; do
 			-Dgbm=enabled -Dllvm=disabled -Dxmlconfig=disabled -Dexpat=disabled \
 			-Dzstd=disabled -Dzlib=disabled -Dshader-cache=disabled -Dvalgrind=disabled \
 			-Dlibunwind=disabled -Dlmsensors=disabled \
-			-Dallow-fallback-for=libdrm -Dlibdrm:tests=false
+			-Dallow-fallback-for=libdrm -Dlibdrm:tests=false -Dlibdrm:man-pages=disabled
 	fi
 	ninja -j${SGX_NINJA_JOBS:-4} -C "$O/build" all src/gallium/winsys/sgx/drm/sgx_frame_test src/gallium/winsys/sgx/drm/sgx_hwt
 	rm -rf "$O/install"

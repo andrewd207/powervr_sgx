@@ -789,14 +789,27 @@ emit_task(const uint32_t *r, unsigned nr, uint32_t lo, uint32_t hi, uint32_t *ou
    return n;
 }
 
+/* SGX_EOT_R0_XOR (hex): bits of the end-of-tile task's r0 flipped, to look for the field that picks
+ * the pixel's output: the SGX545's sideband has it in b6-11, itself a guess. A probe */
+#define SGX_EOT_R0_XOR_ENV "SGX_EOT_R0_XOR"
+
+static uint32_t
+eot_r0_xor(void)
+{
+   const char *v = getenv(SGX_EOT_R0_XOR_ENV);
+
+   return v ? (uint32_t)strtoul(v, NULL, 16) : 0;
+}
+
 /* the end-of-tile task, or with store2 the second store task (r4 = 1, r5 = 0) */
 static unsigned
 store_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch, bool store2, bool resolve,
            uint32_t out[SGX544_EOT_TASK_WORDS])
 {
    const uint32_t r[SGX544_EOT_REGS] = {
-      SGX544_EOT_R0_RAW_RENDER_LAYOUT |
-         FIELD_PREP(SGX544_EOT_R0_CHAN_MASK, SGX544_EOT_R0_CHAN_VAL_TARGET),
+      (SGX544_EOT_R0_RAW_RENDER_LAYOUT |
+         FIELD_PREP(SGX544_EOT_R0_CHAN_MASK, SGX544_EOT_R0_CHAN_VAL_TARGET)) ^
+         (store2 ? 0 : eot_r0_xor()),
       dst_va,
       FIELD_PREP(SGX544_EOT_R2_HALF_PITCH_MASK, pitch / 2 - 1), /* in 8-byte units less one */
       0,

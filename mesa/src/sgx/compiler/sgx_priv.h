@@ -190,6 +190,8 @@ struct sgx_ctx {
    /* USSE2 discard: a selection did not split into two phases at its test; the kill goes after
     * the colour instead */
    bool kill_split_failed, late_kill;
+   /* a dependent read's state quad started the program (state_first), and the retry without that */
+   bool state_first, state_late;
    uint8_t hoist_reg[SGX_SEC_SA_MAX];
    uint32_t hoist_val[SGX_SEC_SA_MAX];
    int16_t hoist_node[SGX_SEC_SA_MAX];
@@ -324,6 +326,7 @@ struct nir_tex_instr *sgx2_pds_merge_pick(const struct sgx_ctx *c, struct nir_fu
 /* a pixel program of several reads that computes with a texel: all dependent (sgx2_compile.c) */
 bool sgx2_two_reads_in_arithmetic(const struct sgx_ctx *c, struct nir_function_impl *impl);
 bool sgx2_reads_a_cube(const struct sgx_ctx *c, struct nir_function_impl *impl);
+bool sgx2_sample_beside_varyings(const struct sgx_ctx *c, struct nir_function_impl *impl);
 int sgx_finish_program(struct sgx_ctx *c, struct sgx_shader *out);
 /* the uniform component numbers that name a hoisted value (sgx2_hoist_uniforms): value j is
  * SGX_HOIST_K_BASE + j, past every real component */
@@ -506,6 +509,9 @@ enum sgx_debug2 {
    /* USSE2: a discard whose program does not split into two phases at its test is refused, as
     * before, not killed after its colour (s2_compile_tries) */
    SGX_DBG2_NO_LATE_KILL = BITFIELD64_BIT(31),
+   /* USSE2: a copy is folded into the word that made its value even when one lane of it then reads
+    * the register the other lane writes, as before (s2_coal_lane_clash), to measure that form */
+   SGX_DBG2_COAL_CROSS_LANE = BITFIELD64_BIT(32),
 };
 
 static inline bool

@@ -203,6 +203,26 @@ struct ht_stage;
 /* the texture coordinate inputs (gl_TexCoord[0..7]) GL_COORD_REPLACE covers */
 #define SGX_SPEC_TEXCOORDS 8u
 
+/* The debug and probe knobs a draw reads, read once when the context is made
+ * (sgx_context_create): a getenv walks the whole environment, and a draw's
+ * texture units read a dozen of them each */
+struct sgx_draw_knobs {
+   /* sgx_program.c's dependent-read probes (sgx_dep_knobs_read): SGX_DEP_T0 to SGX_DEP_T3 (a
+    * state word replaced), SGX_DEP_T3=t2hi, SGX_DEP_T2_SHR and SGX_DEP_T2_SHL, SGX_DEP_ORDER;
+    * dep_any: any of them set */
+   bool dep_any;
+   bool dep_word_set[SGX_SPEC_TEX_WORDS];
+   uint32_t dep_word[SGX_SPEC_TEX_WORDS];
+   bool dep_t3_t2hi;
+   bool dep_t2_shr_set, dep_t2_shl_set;
+   int dep_t2_shr, dep_t2_shl;
+   const char *dep_order; /* NULL: unset, or too short to use */
+   /* sgx_draw544.c's in-place sampling knobs (sgx544_rt_knobs_read): SGX_RT_NO_INPLACE,
+    * SGX_RT_INPLACE_ANY, SGX_RT_SAMPLE_LAYOUT */
+   bool rt_no_inplace, rt_inplace_any;
+   int rt_sample_layout;
+};
+
 struct sgx_usse2_spec {
    const uint32_t *values; /* constant buffer 0 */
    unsigned n_values;
@@ -273,6 +293,9 @@ struct sgx_usse2_spec {
     * through point_vp's viewport */
    uint32_t line_stipple;
    bool line_start;
+   /* a vertex program of a [0,1] clip depth draw: it writes z as a clip distance, behind which the
+    * pixel program discards (sgx_program.c add_halfz_distance) */
+   bool halfz;
    /* a pixel program that discards and blends, for a draw that writes no depth or stencil and counts
     * no samples, and one that discards on lines or points: sgx_compile_options.discard_keeps_tile */
    bool discard_keeps_tile;
@@ -654,6 +677,8 @@ struct sgx_context {
    struct sgxws_prog vs_xy, vs_xyz, fs_uniform;
    /* USSE2: what compile_shader() makes the program for (sgx_usse2_specialize) */
    struct sgx_usse2_spec usse2_spec;
+   /* the debug and probe knobs the draws read, read once */
+   struct sgx_draw_knobs knobs;
    /* USSE2: set while a program is compiled for probe values (SGX_DEBUG=specpatch): the
     * compile leaves its words here and uploads nothing (usse2_finish) */
    struct sgx_usse2_capture *usse2_capture;
@@ -677,6 +702,7 @@ struct sgx_context {
    struct sgx_query *occlusion;
    bool queries_off, query_pending;
    struct sgxws_bo query_bo;
+   struct sgxws_bo vs_probe_bo; /* SGX_VS_PROBE's guarded buffer (sgx_program.c) */
    uint32_t query_next, *query_seq, query_last;
    /* the render condition (sgx_state.c): its query (NULL when none), the
     * result that skips (inverted) and its mode */
@@ -959,6 +985,8 @@ void sgx_draw530_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
 void sgx_draw530_shader_deleted(struct sgx_context *ctx, struct sgx_pipe_shader *so);
 void sgx_draw530_fini(struct sgx_context *ctx);
 void sgx_program_init(struct sgx_context *ctx);
+void sgx_dep_knobs_read(struct sgx_draw_knobs *k);
+void sgx544_rt_knobs_read(struct sgx_draw_knobs *k);
 
 void sgx_stats_report(struct sgx_context *ctx);
 

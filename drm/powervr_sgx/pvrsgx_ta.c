@@ -267,8 +267,8 @@ static u32 pvrsgx_ta_screen(const struct drm_powervr_sgx_ext_sgx544_ta *e)
  * Bring-up (SGX544, default 0 = the device's own size): cap the TA's parameter
  * buffer at this many pages, the DPM's thresholds and the free list following
  * it. A working TA run's size can then be tried without rebuilding
- * (sgx544-a31.md, "The TA stall against the working TA"). The first context to
- * ask sets the PB's size, so a context asking for another size is refused.
+ * (sgx544-a31.md, "The TA stall against the working TA"). Every
+ * context gets that size, whatever it asks for (pvrsgx_pb_get()).
  */
 static unsigned int pvrsgx_sgx544_ta_pb_pages;
 module_param_named(sgx544_ta_pb_pages, pvrsgx_sgx544_ta_pb_pages, uint, 0444);
@@ -284,7 +284,7 @@ MODULE_PARM_DESC(sgx544_ta_pb_pages, "Bring-up (SGX544): cap the TA's parameter 
  * pages, which the request does not, and never grows past the device's own
  * size; 0 leaves the request to pvrsgx_pb_get()'s default.
  */
-static u32 pvrsgx_ta_pb_req_pages(const struct pvrsgx_device *sdev)
+u32 pvrsgx_ta_pb_req_pages(const struct pvrsgx_device *sdev)
 {
 	u32 cap = READ_ONCE(pvrsgx_sgx544_ta_pb_pages);
 	u32 req;
@@ -1026,6 +1026,19 @@ static void ta_status_log(struct pvrsgx_device *sdev, u32 pd)
 }
 
 /*
+ * Why a TA didn't finish, when the DPM ran out of pages. The bits stay for the host to read
+ * only with an image that leaves it the TA's events (PVRSGX_UKFW_FEATURES_HOST_TA_EVENTS_FLAG).
+ */
+#define SGX544_TA_EVENT_STATUS_OOM_MASK	GENMASK(2, 1)
+static void ta_oom_log(struct pvrsgx_device *sdev, u32 st)
+{
+	if (!(st & SGX544_TA_EVENT_STATUS_OOM_MASK))
+		return;
+	sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR, st & SGX544_TA_EVENT_STATUS_OOM_MASK);
+	drm_err(&sdev->base, "ta: the parameter buffer ran out of pages: the scene is too large for it\n");
+}
+
+/*
  * Wait for @mask in @reg through ta_wait_mask(). -ETIMEDOUT when the event
  * never arrives, logged once with the wait's name, the status that was read and
  * what the TA and the DPM say; @pd is the job's directory, for the fault report.
@@ -1039,6 +1052,8 @@ static int ta_wait_timeout(struct pvrsgx_device *sdev, u32 reg, u32 mask, const 
 	if ((st & mask) == mask)
 		return 0;
 	drm_err(&sdev->base, "ta: %s timed out (0x%04x & 0x%08x, read 0x%08x)\n", what, reg, mask, st);
+	if (reg == SGX_CR_EVENT_STATUS)
+		ta_oom_log(sdev, st);
 	ta_status_log(sdev, pd);
 	return SGX544_TA_ERR_TIMEOUT;
 }
@@ -1990,6 +2005,7 @@ static int scene_kick_wait(struct pvrsgx_device *sdev, u32 pd)
 	}
 	drm_err(&sdev->base, "ta: %s timed out on every core (0x%04x read 0x%08x)\n",
 		SGX544_TA_WAIT_FINISHED, SGX_CR_EVENT_STATUS, st);
+	ta_oom_log(sdev, st);
 	ta_status_log(sdev, pd);
 	return SGX544_TA_ERR_TIMEOUT;
 }

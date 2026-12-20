@@ -73,6 +73,8 @@
 #define SGX_DEBUG_LAZY_ROWS          (1ull << SGX_DEBUG_LAZY_ROWS_SHIFT)
 #define SGX_DEBUG_NO_ROWS_COPIES_SHIFT 47
 #define SGX_DEBUG_NO_ROWS_COPIES     (1ull << SGX_DEBUG_NO_ROWS_COPIES_SHIFT)
+#define SGX_DEBUG_NO_INDEX_BOUNDS_SHIFT 48
+#define SGX_DEBUG_NO_INDEX_BOUNDS    (1ull << SGX_DEBUG_NO_INDEX_BOUNDS_SHIFT)
 /* (bits from 52 up, clear of the flags other branches add after 41) */
 #define SGX_DEBUG_SPEC_PATCH_SHIFT   52
 #define SGX_DEBUG_SPEC_PATCH         (1ull << SGX_DEBUG_SPEC_PATCH_SHIFT)

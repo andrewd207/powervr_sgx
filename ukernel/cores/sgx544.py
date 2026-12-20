@@ -249,6 +249,13 @@ XFER_3D_START_KEEP = os.environ.get("UK_3D_START_KEEP") == "1"
 # image whose ta_finished ignores a finish with SC_TAFLIGHT clear (default
 # off, the image unchanged).
 TA_FINISH_GUARD = os.environ.get("UK_TA_FINISH_GUARD") == "1"
+# UK_HOST_TA_EVENTS=1: the events of the TA are the host's, which runs it: TA_FINISHED (b13),
+# out of memory (b1, b2) and TA_TERMINATE (b12). The dispatcher neither acknowledges nor handles
+# them, so that a timer task can't take one the host waits for. The driver has to keep them from
+# starting the event program (FEATURE_HOST_TA_EVENTS): one left set would start it without end.
+# Pages freed (b0) stays the microkernel's. For the host's TA only, not CMD_TA. Default off,
+# the image unchanged.
+HOST_TA_EVENTS = os.environ.get("UK_HOST_TA_EVENTS") == "1"
 # k_transfer also writes command words 43 and 44 (+0xac, +0xb0; the driver's
 # probe_xfer sets them) to registers, values to test. On the SGX545 those words
 # are the shared part (syncs), no register's, and no doc names a register for

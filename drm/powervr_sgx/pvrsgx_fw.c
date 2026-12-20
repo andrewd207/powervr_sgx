@@ -49,7 +49,8 @@
 #define UKFW_FEATURES_VAL	(PVRSGX_UKFW_FEATURES_CLEANUP_V2_FLAG | PVRSGX_UKFW_FEATURES_SECURE_FLAG | \
 				 PVRSGX_UKFW_FEATURES_DONE_SEQ_FLAG | PVRSGX_UKFW_FEATURES_SINGLE_CONTEXT_FLAG | \
 				 PVRSGX_UKFW_FEATURES_VIS_RESULTS_FLAG | PVRSGX_UKFW_FEATURES_SGX530_ZLS_FLAG | \
-				 PVRSGX_UKFW_FEATURES_DCU_INVAL_FLAG | PVRSGX_UKFW_FEATURES_RENDER_3D_FLAG)
+				 PVRSGX_UKFW_FEATURES_DCU_INVAL_FLAG | PVRSGX_UKFW_FEATURES_RENDER_3D_FLAG | \
+				 PVRSGX_UKFW_FEATURES_HOST_TA_EVENTS_FLAG)
 /* Bits 16-31: the microkernel's own build variants, nothing the host must know. */
 #define UKFW_FEATURES_PRIVATE	GENMASK(31, 16)
 #define UKFW_ALIGN_BYTES	0x10	/* a 16-byte instruction alignment, left after the PDS */
@@ -1113,8 +1114,18 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 	       et ? et->event_pds_enable :
 	       probe_530(sdev, probe_a58) ? probe_a58 : cr->event_pds_enable_all);
 	if (fam->core == PVRSGX_CORE_SGX544)
-		sgx_wr(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE, SGX544_CR_MASTER_EVENT_PDS_ENABLE_RAW);
+		sgx_wr(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE,
+		       pvrsgx_fw_master_events(sdev->fw.features));
 	return 0;
+}
+
+u32 pvrsgx_fw_master_events(u32 features)
+{
+	u32 v = SGX544_CR_MASTER_EVENT_PDS_ENABLE_RAW;
+
+	if (features & PVRSGX_UKFW_FEATURES_HOST_TA_EVENTS_FLAG)
+		v &= ~SGX544_CR_MASTER_EVENT_PDS_ENABLE_TA_MASK;
+	return v;
 }
 
 static void deinit_script(struct pvrsgx_device *sdev)

@@ -57,6 +57,7 @@ GUESSES = {}      # a USSE2 build's UK_USSE2_GUESS forms used: form -> (count, "
 FEATURE_DCU_INVAL = 1 << 6       # the image invalidates the data cache itself
 FEATURE_RENDER_3D = 1 << 7       # it runs CMD_RENDER_3D, a render job's 3D in the render form
 FEATURE_XFER_BANK_ALL = 1 << 16  # all-data-master transfer bank routing (Cedarview 1.0.13 B)
+FEATURE_HOST_TA_EVENTS = 1 << 8  # it leaves the TA's events to the host: a driver without it refuses
 
 
 def resolve():
@@ -217,6 +218,8 @@ def main():
         features |= FEATURE_RENDER_3D
     if ukernel.XFER_BANK_ALL:
         features |= FEATURE_XFER_BANK_ALL
+    if getattr(ukernel, "HOST_TA_EVENTS", False):
+        features |= FEATURE_HOST_TA_EVENTS
     build_id = os.environ.get("UK_BUILD_ID", "dev")
     version = "%d.%d" % (ukernel.UK_VERSION >> 16, ukernel.UK_VERSION & 0xffff)
     manifest = {

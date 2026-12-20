@@ -304,6 +304,10 @@ void pvrsgx_pb_put(struct pvrsgx_pb *pb)
 struct pvrsgx_pb *pvrsgx_pb_get(struct pvrsgx_device *sdev, u32 req_pages)
 {
 	struct pvrsgx_pb *pb;
+	u32 cap = sdev->family->core == PVRSGX_CORE_SGX544 ? pvrsgx_ta_pb_req_pages(sdev) : 0;
+
+	if (cap)	/* bring-up: sgx544_ta_pb_pages, for every context */
+		req_pages = cap;
 
 	mutex_lock(&sdev->pb_lock);
 	if (!sdev->pb) {

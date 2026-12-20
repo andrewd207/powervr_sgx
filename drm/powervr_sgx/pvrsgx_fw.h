@@ -109,6 +109,16 @@ struct seq_buf;
  */
 #define PVRSGX_UKFW_FEATURES_RENDER_3D_SHIFT	7
 #define PVRSGX_UKFW_FEATURES_RENDER_3D_FLAG	BIT(PVRSGX_UKFW_FEATURES_RENDER_3D_SHIFT)
+/*
+ * SGX544 (UK_HOST_TA_EVENTS): the events of the TA, which the host runs, are the host's alone:
+ * TA_FINISHED, out of memory, TA_TERMINATE. The microkernel neither handles nor acknowledges
+ * them, and the driver keeps them from starting it. A driver that didn't would have the event
+ * program started without end, so the bit is one of those an older driver refuses.
+ */
+#define PVRSGX_UKFW_FEATURES_HOST_TA_EVENTS_SHIFT	8
+#define PVRSGX_UKFW_FEATURES_HOST_TA_EVENTS_FLAG	BIT(PVRSGX_UKFW_FEATURES_HOST_TA_EVENTS_SHIFT)
+/* 0x4a58 for an SGX544 image with these features. */
+u32 pvrsgx_fw_master_events(u32 features);
 
 int pvrsgx_fw_init(struct pvrsgx_device *sdev);
 int pvrsgx_fw_pd_slot_get(struct pvrsgx_device *sdev, u32 pd);

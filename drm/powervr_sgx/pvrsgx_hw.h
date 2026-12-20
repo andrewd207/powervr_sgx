@@ -179,6 +179,8 @@
  */
 #define SGX544_CR_MASTER_EVENT_PDS_ENABLE	0x4a58
 #define   SGX544_CR_MASTER_EVENT_PDS_ENABLE_RAW	0x0804300f
+/* The TA's of them: out of memory (b1, b2), TA_TERMINATE (b12), TA_FINISHED (b13). */
+#define   SGX544_CR_MASTER_EVENT_PDS_ENABLE_TA_MASK	(GENMASK(2, 1) | GENMASK(13, 12))
 #define SGX544_CR_MASTER_BIF_CTRL		0x4c00
 /*
  * The master's system-level cache (sgx544-a31.md, "The master's bank"). Ours

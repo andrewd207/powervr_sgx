@@ -317,6 +317,8 @@ struct sgx2_pds_merge {
 struct nir_function_impl;
 struct nir_tex_instr *sgx2_pds_merge_pick(const struct sgx_ctx *c, struct nir_function_impl *impl,
                                           struct sgx2_pds_merge *m);
+/* a pixel program of several reads that computes with a texel: all dependent (sgx2_compile.c) */
+bool sgx2_two_reads_in_arithmetic(const struct sgx_ctx *c, struct nir_function_impl *impl);
 int sgx_finish_program(struct sgx_ctx *c, struct sgx_shader *out);
 /* the uniform component numbers that name a hoisted value (sgx2_hoist_uniforms): value j is
  * SGX_HOIST_K_BASE + j, past every real component */
@@ -470,6 +472,9 @@ enum sgx_debug2 {
    /* USSE2: the packing may put a varying the program samples at as it is in a set with others,
     * as before, not in a set of its own (sgx_pack_varyings, sgx_varying.coord) */
    SGX_DBG2_NO_COORD_SET = BITFIELD64_BIT(21),
+   /* USSE2: two plain reads used in arithmetic stay the PDS's, packed U8, as before, not
+    * dependent reads that return F32 (sgx2_two_reads_in_arithmetic) */
+   SGX_DBG2_NO_DEP_TWO = BITFIELD64_BIT(22),
 };
 
 static inline bool

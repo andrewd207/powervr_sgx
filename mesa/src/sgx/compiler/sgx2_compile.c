@@ -5931,6 +5931,33 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
 
 /* a 2D read's coordinate that is not a varying's first components, whole (a computed or partial one):
  * that read is dependent, and then every read is, since the PDS's samples and smp do not mix */
+/* Two reads of which one is computed with, not only moved to the colour: the PDS's second texel
+ * comes back packed U8 (its F32 return is not known), and the move that would take its bytes is
+ * wrong on the hardware (dEQP fbo.render.color.mix_*: garbage in blocks of 4 x 4). The smp returns
+ * F32, so both are dependent reads. SGX_COMPILER_DEBUG2=nodeptwo leaves them to the PDS. */
+bool
+sgx2_two_reads_in_arithmetic(const struct sgx_ctx *c, nir_function_impl *impl)
+{
+   unsigned n = 0;
+   bool arith = false;
+
+   if (c->stage != MESA_SHADER_FRAGMENT || sgx_debug2(c, SGX_DBG2_NO_DEP_TWO))
+      return false;
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         n++;
+         nir_foreach_use_including_if (src, &nir_instr_as_tex(instr)->def) {
+            nir_instr *use = nir_src_is_if(src) ? NULL : nir_src_use_instr(src);
+
+            arith |= !use || use->type == nir_instr_type_alu;
+         }
+      }
+   }
+   return n > 1 && arith;
+}
+
 static bool
 s2_any_computed_coord(nir_function_impl *impl)
 {
@@ -11529,7 +11556,8 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
          }
       }
 
-   s.all_dep = c->opts->dep_force || c->opts->tex_float || s2_any_computed_coord(impl);
+   s.all_dep = c->opts->dep_force || c->opts->tex_float || s2_any_computed_coord(impl) ||
+               sgx2_two_reads_in_arithmetic(c, impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
    s.dep_pa0_ok = s2_no_input_after_tex(impl);
    s2_plan_pds_merge(&s, impl);

@@ -3384,7 +3384,7 @@ TEST_F(sgx2_compile_test, texture_srgb_decode)
 }
 
 /* only the units the key marks sRGB are decoded: unit 0 stays linear, unit 1
- * is decoded, and both texels are unpacked from packed U8 (two samples) */
+ * is decoded, and both texels are dependent reads that return F32 (two samples in arithmetic) */
 TEST_F(sgx2_compile_test, texture_srgb_decode_unit_one_only)
 {
    PIN_REGISTERS();
@@ -3403,66 +3403,65 @@ TEST_F(sgx2_compile_test, texture_srgb_decode_unit_one_only)
    ASSERT_TRUE(nir_lower_tex(b.shader, &to));
    ASSERT_TRUE(compile()) << out.log;
    EXPECT_EQ(text(), program(
-      "or r0, pa1, #0 [skipinv]\n"
-      "pck r2.x, r0.xxxx, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "pck r4.x, r0.yyyy, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "or r6, r2, #0 [skipinv]\n"
-      "or r7, r4, #0 [skipinv]\n"
-      "limm r8, #1033798545 [skipinv]\n"
-      "fmul r10, r6, r8.x\n"
-      "pck r6.x, r0.zzzz, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "fmul r12, r6, r8.x\n"
-      "or r8, r2, #0 [skipinv]\n"
-      "or r9, r4, #0 [skipinv]\n"
-      "limm r14, #1029785518 [skipinv]\n"
-      "fadd r16, r8, r14.x\n"
-      "fadd r8, r6, r14.x\n"
-      "limm r14, #1064478575 [skipinv]\n"
-      "fmul r18, r16, r14.x\n"
-      "fmul r16, r8, r14.x\n"
-      "flog2 r8.x, r18.x\n"
-      "flog2 r8.y, r18.y\n"
-      "flog2 r14.x, r16.x\n"
-      "limm r16, #1075419546 [skipinv]\n"
-      "fmul r18, r8, r16.x\n"
-      "fmul r8, r14, r16.x\n"
-      "fexp2 r14.x, r18.x\n"
-      "fexp2 r14.y, r18.y\n"
-      "fexp2 r16.x, r8.x\n"
-      "limm r8, #1025879782 [skipinv]\n"
-      "testmask.fsub.ge.dword r18, r8, r2 [skipinv nosched h12_15=8]\n"
-      "or r2, r18, #0 [skipinv]\n"
-      "limm r8, #1025879782 [skipinv]\n"
-      "testmask.fsub.ge.dword r18, r8, r4 [skipinv nosched h12_15=8]\n"
-      "or r3, r18, #0 [skipinv]\n"
-      "limm r4, #1025879782 [skipinv]\n"
-      "testmask.fsub.ge.dword r8, r4, r6 [skipinv nosched h12_15=8]\n"
-      "limm r4, #1065353216 [skipinv]\n"
-      "fsub r6, r4, r2 [h14=0]\n"
-      "fsub r18, r4, r8 [h14=0]\n"
-      "fmul r20, r6, r14\n"
-      "fmul r6, r18, r16\n"
-      "fma r14, r2, r10, r20\n"
-      "fma r2.x, r8, r12, r6\n"
-      "limm r6, #0 [skipinv]\n"
-      "fmax r8, r14, r6.x\n"
-      "fmax r10, r2, r6.x\n"
-      "fmin r2, r8, r4.x\n"
-      "fmin r6, r10, r4.x [h7_8=1]\n"
-      "pck r4.x, r0.wwww, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "or r7, r4, #0 [skipinv]\n"
-      "or r0, pa0, #0 [skipinv]\n"
-      "pck r4.x, r0.xxxx, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "pck r8.x, r0.yyyy, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "or r10, r4, #0 [skipinv]\n"
-      "or r11, r8, #0 [skipinv]\n"
-      "fadd r4, r2, r10\n"
-      "pck r2.x, r0.zzzz, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "pck r8.x, r0.wwww, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "or r0, r2, #0 [skipinv]\n"
-      "or r1, r8, #0 [skipinv]\n"
+      "limm r2, #0 [skipinv]\n"
+      "limm r3, #2147483648 [skipinv]\n"
+      "or r4, pa0, #0 [skipinv]\n"
+      "or r5, pa1, #0 [skipinv]\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r1, #0 [skipinv]\n"
+      "smp.2d r4, r4, r0 [h12_15=12]\n"
+      "wdf\n"
+      "limm r2, #0 [skipinv]\n"
+      "limm r3, #2147483648 [skipinv]\n"
+      "or r8, pa2, #0 [skipinv]\n"
+      "or r9, pa3, #0 [skipinv]\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r1, #0 [skipinv]\n"
+      "smp.2d r8, r8, r0 [h12_15=12]\n"
+      "wdf\n"
+      "limm r0, #1029785518 [skipinv]\n"
+      "fadd r2, r8, r0.x\n"
+      "limm r12, #1064478575 [skipinv]\n"
+      "fmul r14, r2, r12.x\n"
+      "flog2 r2.x, r14.x\n"
+      "flog2 r2.y, r14.y\n"
+      "fadd r14, r10, r0.x\n"
+      "fmul r0, r14, r12.x\n"
+      "flog2 r12.x, r0.x\n"
+      "limm r0, #1075419546 [skipinv]\n"
+      "fmul r14, r2, r0.x\n"
+      "fmul r2, r12, r0.x\n"
+      "fexp2 r0.x, r2.x\n"
+      "fexp2 r2.x, r14.x\n"
+      "fexp2 r2.y, r14.y\n"
+      "limm r12, #1025879782 [skipinv]\n"
+      "testmask.fsub.ge.dword r14, r12, r8 [skipinv nosched h12_15=8]\n"
+      "or r12, r14, #0 [skipinv]\n"
+      "or r14, r9, #0 [skipinv]\n"
+      "limm r16, #1025879782 [skipinv]\n"
+      "testmask.fsub.ge.dword r18, r16, r14 [skipinv nosched h12_15=8]\n"
+      "or r13, r18, #0 [skipinv]\n"
+      "limm r14, #1065353216 [skipinv]\n"
+      "fsub r16, r14, r12 [h14=0]\n"
+      "fmul r18, r16, r2\n"
+      "limm r2, #1033798545 [skipinv]\n"
+      "fmul r16, r8, r2.x\n"
+      "fma r20, r12, r16, r18\n"
+      "fmul r12, r10, r2.x\n"
+      "limm r2, #1025879782 [skipinv]\n"
+      "testmask.fsub.ge.dword r16, r2, r10 [skipinv nosched h12_15=8]\n"
+      "fsub r2, r14, r16 [h14=0]\n"
+      "fmul r18, r2, r0\n"
+      "fma r0.x, r16, r12, r18\n"
+      "limm r2, #0 [skipinv]\n"
+      "fmax r12, r20, r2.x\n"
+      "fmax r16, r0, r2.x\n"
+      "fmin r0, r16, r14.x [h7_8=1]\n"
+      "or r1, r11, #0 [skipinv]\n"
+      "fmin r2, r12, r14.x\n"
+      "fadd r8, r4, r2\n"
       "fadd r2, r6, r0\n"
-      "pck pa0, r4.zyxw, r2\n"
+      "pck pa0, r8.zyxw, r2\n"
       "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
 }
@@ -3488,10 +3487,11 @@ TEST_F(sgx2_compile_test, texture_sample_blue_first_trades_red_and_blue)
    EXPECT_NE(t.find(".xxxx, pa0 [h7_8=3"), std::string::npos) << t; /* blue from pa0, low half */
 }
 
-/* two samples in arithmetic (the fbo mix shader): both stay packed U8, pa0 and pa1 (round 47),
- * and each channel is unpacked from its byte with the U8 source format move */
+/* two samples in arithmetic left to the PDS (nodeptwo; wrong on the hardware): both stay packed
+ * U8, pa0 and pa1 (round 47), and each channel is unpacked from its byte with the U8 source format move */
 TEST_F(sgx2_compile_test, texture_two_samples_in_arithmetic_unpack_u8)
 {
+   extra_opts.debug2 = SGX_DBG2_NO_DEP_TWO;
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
    nir_variable *uw = varying("uw", 2, VARYING_SLOT_VAR1);
    nir_variable *s0 = var(nir_var_uniform,
@@ -3511,6 +3511,36 @@ TEST_F(sgx2_compile_test, texture_two_samples_in_arithmetic_unpack_u8)
    EXPECT_NE(t.find("[h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t; /* the U8 source */
    EXPECT_EQ(t.find("h9_11=5"), std::string::npos) << t;                /* no F16 unpack */
    EXPECT_NE(t.find("or r"), std::string::npos) << t;                   /* pa1 copied to a pair */
+}
+
+/* the fbo mix shader as dEQP writes it (fbo.render.color.mix_*): both units read with the one
+ * coordinate, and half of each texel summed. Both are dependent reads that return F32, and no byte
+ * of a packed texel is unpacked */
+TEST_F(sgx2_compile_test, texture_two_samples_of_one_coordinate_half_each)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *s0 = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   nir_variable *s1 = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t2", -1);
+   nir_def *c = nir_load_var(&b, uv);
+
+   s1->data.binding = s1->data.driver_location = 1;
+   colour(nir_fadd(&b, nir_fmul_imm(&b, tex_of(b, s0, c), 0.5),
+                   nir_fmul_imm(&b, tex_of(b, s1, c), 0.5)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+
+   size_t first = t.find("smp.2d");
+
+   ASSERT_NE(first, std::string::npos) << t;
+   EXPECT_NE(t.find("smp.2d", first + 1), std::string::npos) << t;
+   EXPECT_EQ(t.find("[h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t; /* no U8 source */
+   EXPECT_EQ(out.dep_tex_read, 3u);
+   ASSERT_EQ(out.n_iters, 1u);
+   EXPECT_FALSE(out.iters[0].sample);
+   if (getenv("SGX2_TEST_VERBOSE"))
+      printf("%s\n", t.c_str());
 }
 
 /* the doc's F16 to F32 move, assembled from the text our compiler prints for it:

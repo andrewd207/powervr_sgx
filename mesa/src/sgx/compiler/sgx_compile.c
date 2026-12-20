@@ -8600,6 +8600,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "only sums of two whole varyings are read as one varying, as before, not every linear form of varyings with constant coefficients"},
    {"nocoordset", SGX_DBG2_NO_COORD_SET,
     "USSE2: the packing may put a varying the program samples a texture at as it is in a set with others, as before, not in a set of its own"},
+   {"nodeptwo", SGX_DBG2_NO_DEP_TWO,
+    "USSE2: two plain texture reads used in arithmetic stay the PDS's, packed U8, as before, not dependent reads that return F32"},
    DEBUG_NAMED_VALUE_END,
 };
 

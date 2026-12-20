@@ -258,7 +258,7 @@ sgx544_secondary(uint32_t nop_w0, uint32_t out[SGX544_SECONDARY_WORDS])
 }
 
 unsigned
-sgx544_primary_untextured(uint32_t task_w0, uint32_t out[SGX544_PRIMARY_ITERATED_WORDS])
+sgx544_primary_untextured(uint32_t task_w0, uint32_t out[SGX544_PRIMARY_WORDS])
 {
    return pds_doutu_program(task_w0, SGX544_DOUTU_W1_RAW_PIXEL, SGX544_PRIMARY_DATA_ROWS,
                             SGX544_PRIMARY_CODE_WORDS, out);

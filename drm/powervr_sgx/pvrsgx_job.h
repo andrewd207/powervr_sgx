@@ -160,4 +160,7 @@ int pvrsgx_ioctl_destroy_context(struct drm_device *drm, void *data, struct drm_
 int pvrsgx_ioctl_get_context_state(struct drm_device *drm, void *data, struct drm_file *file);
 int pvrsgx_ioctl_submit_jobs(struct drm_device *drm, void *data, struct drm_file *file);
 
+/* Whether a job is on the GPU now. */
+bool pvrsgx_job_gpu_busy(struct pvrsgx_device *sdev);
+
 #endif /* PVRSGX_JOB_H */

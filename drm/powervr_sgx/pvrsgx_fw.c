@@ -1123,7 +1123,9 @@ static int init_script_part2(struct pvrsgx_device *sdev)
 	       et ? et->event_pds_enable :
 	       probe_530(sdev, probe_a58) ? probe_a58 : cr->event_pds_enable_all);
 	if (fam->core == PVRSGX_CORE_SGX544)
-		sgx_wr(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE, SGX544_CR_MASTER_EVENT_PDS_ENABLE_RAW);
+		sgx_wr(sdev, SGX544_CR_MASTER_EVENT_PDS_ENABLE, SGX544_CR_MASTER_EVENT_PDS_ENABLE_RAW &
+		       ~(sdev->fw.features & PVRSGX_UKFW_FEATURES_HOST_EVENTS_FLAG ?
+			 SGX544_CR_MASTER_EVENT_PDS_ENABLE_HOST_MASK : 0));
 	return 0;
 }
 

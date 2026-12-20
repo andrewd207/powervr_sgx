@@ -991,8 +991,7 @@ static bool job_may_overlap(const struct pvrsgx_job *job)
 	       (job->transfer.ta->pb->halves || job->transfer.ta->pb->one_list);
 }
 
-/* Whether a job is on the GPU now. */
-static bool job_gpu_busy(struct pvrsgx_device *sdev)
+bool pvrsgx_job_gpu_busy(struct pvrsgx_device *sdev)
 {
 	unsigned long flags;
 	bool busy;
@@ -1001,6 +1000,22 @@ static bool job_gpu_busy(struct pvrsgx_device *sdev)
 	busy = !list_empty(&sdev->active);
 	spin_unlock_irqrestore(&sdev->fence_lock, flags);
 	return busy;
+}
+
+/*
+ * Before a TA beside a 3D: until the microkernel has taken that 3D's kick. Its kick and the
+ * scene's start invalidate the same caches and clear the same done bits, so one could take the
+ * other's. A kick not taken in time is the job time-out's to find.
+ */
+#define PVRSGX_OVL_KICK_TAKEN_POLL_US	5
+#define PVRSGX_OVL_KICK_TAKEN_WAIT_US	10000
+static void ovl_kick_taken(struct pvrsgx_device *sdev)
+{
+	u64 sent = READ_ONCE(sdev->ccb_issued), taken;
+
+	if (read_poll_timeout(pvrsgx_ccb_consumed, taken, taken >= sent, PVRSGX_OVL_KICK_TAKEN_POLL_US,
+			      PVRSGX_OVL_KICK_TAKEN_WAIT_US, false, sdev))
+		drm_warn_ratelimited(&sdev->base, "overlap: the 3D's kick not taken yet\n");
 }
 
 /*
@@ -1148,7 +1163,7 @@ static struct dma_fence *run_job_split(struct pvrsgx_job *job, struct dma_fence 
 	if (err) {
 		job_stage_failed(sdev, job);
 		failed = true;
-	} else if (job_gpu_busy(sdev)) {
+	} else if (pvrsgx_job_gpu_busy(sdev)) {
 		/* never signalled before its kick: the accounting of a reset starts here */
 		job->start_ns = ktime_get_ns();
 		sdev->ovl.pending = job;
@@ -1278,7 +1293,9 @@ static struct dma_fence *pvrsgx_run_job(struct drm_sched_job *sched_job)
 	 * side alone.
 	 */
 	split = job_split(job);
-	live = split && job_gpu_busy(sdev);
+	live = split && pvrsgx_job_gpu_busy(sdev);
+	if (live)
+		ovl_kick_taken(sdev);
 	if (live && !READ_ONCE(sgx544_ovl_ta_inval))
 		pvrsgx_cache_invalidate_ta(sdev);
 	else

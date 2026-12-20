@@ -115,6 +115,12 @@ struct seq_buf;
  */
 #define PVRSGX_UKFW_FEATURES_RELEASE_BY_HOST_SHIFT	18
 #define PVRSGX_UKFW_FEATURES_RELEASE_BY_HOST_FLAG	BIT(PVRSGX_UKFW_FEATURES_RELEASE_BY_HOST_SHIFT)
+/*
+ * With it (UK_HOST_EVENTS): the TA's and the DPM's events are the host's alone. The microkernel
+ * neither handles nor acknowledges them, and the driver keeps them from starting it.
+ */
+#define PVRSGX_UKFW_FEATURES_HOST_EVENTS_SHIFT	19
+#define PVRSGX_UKFW_FEATURES_HOST_EVENTS_FLAG	BIT(PVRSGX_UKFW_FEATURES_HOST_EVENTS_SHIFT)
 
 int pvrsgx_fw_init(struct pvrsgx_device *sdev);
 int pvrsgx_fw_pd_slot_get(struct pvrsgx_device *sdev, u32 pd);

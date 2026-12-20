@@ -5761,7 +5761,28 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
 
    unsigned var = c->opts->dep_variant;
 
-   for (unsigned k = 0; k < tex->coord_components; k++) {
+   /* the pa0 form writes the coordinate over the varying it may come from: each register after
+    * the last read of it (vec2(1.0, v) is written y first), a swap from temporaries */
+   struct s2_ref from[S2_VEC4];
+   bool up_clobbers = false, down_clobbers = false;
+   for (unsigned k = 0; k < tex->coord_components && !c->opts->dep_coord_const; k++) {
+      from[k] = s2_src_comp(s, &ls, k);
+      if (coord.file == S2_PA && from[k].file == S2_PA && from[k].n >= pa &&
+          from[k].n < pa + tex->coord_components) {
+         up_clobbers |= from[k].n < pa + k;
+         down_clobbers |= from[k].n > pa + k;
+      }
+   }
+   if (up_clobbers && down_clobbers) {
+      const unsigned t = s2_new_vreg(s, S2_VEC4);
+      for (unsigned k = 0; k < tex->coord_components; k++) {
+         s2_copy(s, s2_vref(t, k), from[k]);
+         from[k] = s2_vref(t, k);
+      }
+      up_clobbers = false;
+   }
+   for (unsigned j = 0; j < tex->coord_components; j++) {
+      const unsigned k = up_clobbers ? tex->coord_components - 1 - j : j;
       struct s2_ref at = cv >= 0   ? s2_vref((unsigned)cv, k)
                          : tv >= 0 ? s2_vref((unsigned)tv, k)
                                    : s2_ref(S2_PA, pa + k);
@@ -5769,7 +5790,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       if (c->opts->dep_coord_const) {
          s2_limm(s, at, fui(c->opts->dep_coord_const_val[k]));
       } else {
-         s2_copy(s, at, s2_src_comp(s, &ls, k));
+         s2_copy(s, at, from[k]);
          list_last_entry(&s->ins, struct s2_ins, link)->dep_coord = true;
       }
       if (var & SGX_DEP_VARIANT_NOSCHED)

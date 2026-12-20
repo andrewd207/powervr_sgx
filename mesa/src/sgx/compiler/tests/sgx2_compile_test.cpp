@@ -2877,6 +2877,58 @@ TEST_F(sgx2_compile_test, texture_dependent_read_pa0_probe)
    EXPECT_NE(text().find("smp.2d pa0, pa0, r0"), std::string::npos) << text();
 }
 
+/* a dependent read in the pa0 form whose coordinate has its varying in y, or both swapped: the
+ * coordinate is written over pa0-pa1, which still hold the varying (dEQP random.texture.fragment.12:
+ * vec2(1.0, v) wrote pa0 = 1.0 and then copied it to pa1, so both coordinates were 1.0) */
+class sgx2_dep_coord_order_test : public sgx2_compile_test {
+ protected:
+   uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+
+   /* the program's words before its smp, for a coordinate made from a vec<comps> varying */
+   std::string coordinate_words(unsigned comps, const std::function<nir_def *(nir_def *)> &make)
+   {
+      driver_options();
+      extra_opts.dep_state_sa = true;
+      extra_opts.dep_pa0 = true;
+      extra_opts.tex_bgra = 1;
+      extra_opts.dep_tex_mask = 1;
+      extra_opts.dep_tex_words = words;
+      nir_def *v = nir_load_var(&b, varying("v", comps, VARYING_SLOT_VAR0));
+      nir_variable *samp =
+         var(nir_var_uniform, glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+             "t", 0);
+      colour(tex_of(b, samp, make(v)));
+      EXPECT_TRUE(compile()) << out.log;
+      const std::string s = text();
+      return s.substr(0, s.find("smp"));
+   }
+};
+
+TEST_F(sgx2_dep_coord_order_test, the_varying_in_y_is_read_before_x_is_written)
+{
+   const std::string s = coordinate_words(
+      1, [this](nir_def *v) { return nir_vec2(&b, nir_imm_float(&b, 1.0f), v); });
+   const size_t y = s.find("or pa1, pa0, #0"), x = s.find("limm pa0, #1065353216");
+
+   ASSERT_NE(y, std::string::npos) << s;
+   ASSERT_NE(x, std::string::npos) << s;
+   EXPECT_LT(y, x) << s;
+}
+
+TEST_F(sgx2_dep_coord_order_test, a_swapped_varying_goes_through_temporaries)
+{
+   const std::string s = coordinate_words(
+      2, [this](nir_def *v) { return nir_vec2(&b, nir_channel(&b, v, 1), nir_channel(&b, v, 0)); });
+   const size_t write = std::min(s.find("or pa0,"), s.find("or pa1,"));
+
+   ASSERT_NE(write, std::string::npos) << s;
+   /* nothing reads the varying once either register of the coordinate is written */
+   EXPECT_EQ(s.find(", pa0", write), std::string::npos) << s;
+   EXPECT_EQ(s.find(", pa1", write), std::string::npos) << s;
+}
+
 /* the variants of the order and spacing around the smp: the state first puts its four limms
  * before the coordinate's arithmetic and keeps the quad off that arithmetic's registers */
 TEST_F(sgx2_compile_test, texture_dependent_read_state_first_variant)

@@ -418,6 +418,10 @@ struct s2_layout {
 #define S2_SMP_LOD_EXPLICIT   2u /* ... explicit lod (3 is gradients) */
 #define S2_DEP_CUBE_COORD_REGS 4u /* a cube's three coordinates, padded to a pair */
 #define S2_DEP_LOD_REGS       2u /* the bias or lod value's pair */
+/* gl_FrontFacing (s2_emit_front_face): g16 bit 0, moved to the sign bit and spread */
+#define S2_G_FACING             16u
+#define S2_FACING_TO_SIGN_SHIFT 31u
+#define S2_FACING_ALL_BITS      0xffffffffu
 /* a program's dependent reads: each is its own smp and wdf. Up to S2_DEP_PA_WINDOW_READS of them
  * each keep a pair of their own (the form that ran); a program with more unpacks every texel right
  * after its wait and takes the pairs of that window again in turn */
@@ -5239,6 +5243,43 @@ s2_emit_discard(struct s2_ctx *s, nir_intrinsic_instr *in)
    s2_copy_flush(s);
 }
 
+/*
+ * gl_FrontFacing: bit 0 of special register g16 (usse2-isa.md "gl_FrontFacing: special register
+ * g16, bit 0"; the stock compiler tests it with test.and.ne). Here the bit becomes the program's
+ * boolean: shifted to the sign and spread over the word (0 or ~0), and on the float path anded
+ * with 1.0. The bit is the triangle's winding, so the draw's front winding decides its sense
+ * (sgx_compile_options.front_face_invert).
+ */
+static void
+s2_emit_front_face(struct s2_ctx *s, struct s2_val *v)
+{
+   struct s2_ref t = s2_vref(s2_new_vreg(s, 1), 0), m = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_SHL);
+
+   i->dst = t;
+   i->src[1] = s2_ref(S2_G, S2_G_FACING);
+   i->src[2] = s2_ref(S2_IMM, S2_FACING_TO_SIGN_SHIFT);
+   i = s2_add(s, SGX2_ISA_OPC_ASR);
+   i->dst = m;
+   i->src[1] = t;
+   i->src[2] = s2_ref(S2_IMM, S2_FACING_TO_SIGN_SHIFT);
+   if (s->c->opts->front_face_invert) {
+      struct s2_ref f = s2_vref(s2_new_vreg(s, 1), 0);
+
+      s2_bitwise(s, SGX2_ISA_OPC_XOR, f, m, s2_limm_reg(s, S2_FACING_ALL_BITS), false);
+      m = f;
+   }
+   if (!s->c->opts->native_integers) {
+      struct s2_ref f = s2_vref(s2_new_vreg(s, 1), 0);
+
+      s2_bitwise(s, SGX2_ISA_OPC_AND, f, m, s2_limm_reg(s, S2_F32_ONE_BITS), false);
+      m = f;
+   }
+   v->kind = S2_VAL_V;
+   v->n = m.n;
+   v->comp = m.comp;
+}
+
 static void
 s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
 {
@@ -5397,6 +5438,9 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
    }
    case nir_intrinsic_load_ubo:
       sgx_fail(c, "USSE2: a uniform block (no memory load in the backend yet)");
+      return;
+   case nir_intrinsic_load_front_face:
+      s2_emit_front_face(s, v);
       return;
    case nir_intrinsic_terminate:
    case nir_intrinsic_terminate_if:

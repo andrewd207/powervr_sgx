@@ -6645,6 +6645,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.split_phases = false;
       if (nir->info.stage == MESA_SHADER_FRAGMENT)
          opts.blend = ctx->usse2_spec.blend;
+      opts.front_face_invert = ctx->usse2_spec.face_invert;
    }
    if (sgx_compile(nir, &opts, &vary, &out)) {
       if (!quiet)
@@ -7287,8 +7288,8 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
 #define SGX_SPEC_BLEND_WORDS 9u
-/* the flags a specialisation's key holds (srgb, not_bgra, points) */
-#define SGX_SPEC_FLAG_WORDS  3u
+/* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert) */
+#define SGX_SPEC_FLAG_WORDS  4u
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 /* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
@@ -7324,6 +7325,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->srgb;
    key[n_key++] = spec->not_bgra;
    key[n_key++] = spec->points;
+   key[n_key++] = spec->face_invert;
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
       key[n_key++] = spec->swz[u];
    key[n_key++] = spec->zunpack;
@@ -7411,6 +7413,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->srgb;
    shape[n++] = spec->not_bgra;
    shape[n++] = spec->points;
+   shape[n++] = spec->face_invert;
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
       shape[n++] = spec->swz[u];
    shape[n++] = spec->zunpack;
@@ -7885,6 +7888,9 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 
    if (stage == MESA_SHADER_FRAGMENT) {
       sgx544_blend_options(ctx, &spec.blend);
+      spec.face_invert =
+         BITSET_TEST(so->nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE) &&
+         !(ctx->rasterizer && ctx->rasterizer->base.front_ccw);
       sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, spec.swz, &spec.zunpack, spec.compare);
    } else {
       spec.points = ctx->prim544 == SGXWS_POINTS && so->writes_psize;

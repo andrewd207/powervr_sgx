@@ -230,6 +230,9 @@ struct sgx_usse2_spec {
    /* a vertex program for a point draw: it keeps the point size st gives it, its last output
     * (the TA's point size); elsewhere the size is dropped (compile_shader's points) */
    bool points;
+   /* a pixel program that reads gl_FrontFacing: the draw's front winding is clockwise
+    * (sgx_compile_options.front_face_invert); false for every other program */
+   bool face_invert;
 };
 
 struct sgx_pipe_shader {

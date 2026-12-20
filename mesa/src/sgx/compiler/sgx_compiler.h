@@ -368,6 +368,10 @@ struct sgx_compile_options {
    /* the state words in sa registers the driver fills per draw (a secondary program), from
     * sa<dep_state_sa_base> on, four a read; none are loaded by the program */
    bool dep_state_sa;
+   /* USSE2, fragment: gl_FrontFacing is true where the facing bit (g16 bit 0) is clear: the
+    * draw's front winding is clockwise (gallium's front_ccw false), as the SGX545's sa[front_sa]
+    * says it per draw */
+   bool front_face_invert;
    unsigned dep_state_sa_base;
    uint64_t dep_smp_xor;
    /* probes of a dependent read's result: dep_raw_on writes the raw bits of the register dep_raw_k past the

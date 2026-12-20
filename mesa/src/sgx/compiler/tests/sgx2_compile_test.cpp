@@ -2650,6 +2650,27 @@ TEST_F(sgx2_compile_test, discard_with_blending_is_refused)
    EXPECT_NE(strstr(out.log, "discard with blending"), nullptr) << out.log;
 }
 
+/* gl_FrontFacing (usse2-isa.md "gl_FrontFacing: special register g16, bit 0"): the bit spread to
+ * a boolean, and inverted when the draw's front faces are the clockwise ones */
+TEST_F(sgx2_compile_test, front_facing_reads_g16_and_follows_the_front_winding)
+{
+   std::string t[2];
+
+   for (unsigned invert = 0; invert < 2; invert++) {
+      ralloc_free(b.shader);
+      b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, sgx_nir_options(), "test");
+      extra_opts.front_sa = 5; /* (the driver's: the face is read, not taken as true) */
+      extra_opts.front_face_invert = invert;
+      colour(nir_bcsel(&b, nir_load_front_face(&b, 1), nir_imm_vec4(&b, 0, 1, 0, 1),
+                       nir_imm_vec4(&b, 1, 0, 0, 1)));
+      ASSERT_TRUE(compile()) << out.log;
+      t[invert] = text();
+      EXPECT_NE(t[invert].find("g16"), std::string::npos) << t[invert];
+   }
+   EXPECT_EQ(t[0].find("xor"), std::string::npos) << t[0];
+   EXPECT_NE(t[1].find("xor"), std::string::npos) << t[1];
+}
+
 /* with no words given the program is a trial (the driver compiles at creation, before any texture
  * is bound), and made again for the draw's */
 TEST_F(sgx2_compile_test, texture_dependent_read_trial_has_zero_words)

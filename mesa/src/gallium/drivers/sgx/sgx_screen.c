@@ -462,6 +462,9 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
     * vertex program writes its own) */
    caps->alpha_test = false;
    caps->two_sided_color = false;
+   /* a USSE2 core reads the face from a special register (sgx2_compile.c s2_emit_front_face): an
+    * intrinsic, not an input */
+   caps->fs_face_is_integer_sysval = f->usse == SGX_USSE2;
    /* glShadeModel(GL_FLAT): st makes the colours flat inputs, iterated flat
     * (sgx_iter_info.flat) */
    caps->flatshade = false;

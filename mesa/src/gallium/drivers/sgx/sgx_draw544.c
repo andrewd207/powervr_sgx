@@ -41,6 +41,9 @@
 #define VFETCH_STRIDE_MAX   0xffffu
 #define VFETCH_INDEX_BYTES  2u
 #define VFETCH_BITS_PER_BYTE 8u
+/* SGX_SPLIT_VFETCH=0: a draw past the index limit gathers every vertex on the CPU (draw_split), as
+ * before, not a plain list's pieces drawn as ranges of their own with the vertex DMA */
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_split_vfetch, "SGX_SPLIT_VFETCH", true)
 /* the vertices of a line and of a triangle in a flat draw's list (draw_flat) */
 #define SGX544_FLAT_LINE_VERTS     2u
 #define SGX544_FLAT_TRIANGLE_VERTS 3u
@@ -706,6 +709,11 @@ split_verts_room(float **verts, unsigned *cap, unsigned n_verts, unsigned attrs)
    return true;
 }
 
+static void draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
+                     const struct pipe_draw_start_count_bias *dr_in,
+                     const uint32_t (*tex)[SGX544_TEX_WORDS], const uint64_t *tex_fprint,
+                     const uint64_t *sa_fprint);
+
 /* A draw past the hardware's index or vertex limit, in pieces of whole
  * primitives (sgx_prim_split): each piece's vertices are fetched as a
  * contiguous range or compacted to the vertices it uses, and its indices
@@ -753,6 +761,19 @@ draw_split(struct sgx_context *ctx, const struct pipe_draw_info *info,
    identity_list = !info->index_size &&
                    (info->mode == MESA_PRIM_POINTS || info->mode == MESA_PRIM_LINES ||
                     info->mode == MESA_PRIM_TRIANGLES);
+   /* a plain list's pieces are ranges of its vertices that fit: each drawn as a draw of its own,
+    * its attributes DMAed from the vertex buffers as a small draw's are (draw_one), not gathered
+    * here (72,000 vertices took 41 ms a frame on the CPU, 36,000 4 ms) */
+   if (identity_list && debug_get_option_sgx_split_vfetch()) {
+      for (unsigned p = 0; p < n_pieces; p++) {
+         struct pipe_draw_start_count_bias piece = *dr;
+
+         piece.start = dr->start + pieces[p].list_first;
+         piece.count = pieces[p].list_count;
+         draw_one(ctx, info, &piece, tex, tex_fprint, sa_fprint);
+      }
+      goto out;
+   }
    for (unsigned p = 0; p < n_pieces; p++) {
       const struct sgx_prim_split_piece *piece = &pieces[p];
       struct sgx_prim_piece_verts fv;

@@ -58,6 +58,19 @@ static std::vector<std::string> vertex_movi_hazards(const std::string &text);
  * the late order (s2_schedule_late): SGX_COMPILER_DEBUG2=nopareuse */
 #define NO_PA_REUSE() (extra_opts.debug2 |= SGX_DBG2_NO_PA_REUSE)
 
+#define INSTR_LINE_WORDS 8u
+#define C01_H11_FIRST_DIGIT '4' /* h9_11's top bit is h11 */
+
+/* whether a line of text() keeps the task from being descheduled after it: nosched, or h11 in
+ * classes 0x01 (h9_11) and 0x03 */
+static bool
+line_is_held(const std::string &l)
+{
+   const size_t h = l.find("h9_11=");
+   return l.find("nosched") != std::string::npos || l.find("h11=1") != std::string::npos ||
+          (h != std::string::npos && l[h + strlen("h9_11=")] >= C01_H11_FIRST_DIGIT);
+}
+
 class sgx2_compile_test : public ::testing::Test {
  protected:
    /* options a test sets before compile() */
@@ -104,6 +117,37 @@ class sgx2_compile_test : public ::testing::Test {
    void ideas_logo_shadow();
    uint32_t ideas_xform_bits[4] = {};
 
+   /* the program's internal-register writes (a movi's or a four-lane word's) that are the last
+    * word of an instruction line, and those of them after a word that is not held, which the
+    * tablet loses (s2_movi_gaps). A vertex program runs after the driver's phas.i */
+   struct line_ends {
+      unsigned writes, unheld;
+   };
+
+   struct line_ends line_ends()
+   {
+      struct line_ends n = {};
+      const unsigned start = b.shader->info.stage == MESA_SHADER_VERTEX ? 1 : 0;
+      std::string before;
+      for (unsigned i = 0; i < out.n_code; i++) {
+         char t[TEXT_SIZE];
+         if (!sgx2_disasm_one(out.code[i], SGX2_ISA_CORE_SGX544, t, sizeof(t)))
+            continue;
+         const std::string l = t;
+         const size_t sp = l.find(' ');
+         if ((start + i) % INSTR_LINE_WORDS == INSTR_LINE_WORDS - 1 && sp != std::string::npos &&
+             (l.find("movi i") != std::string::npos ||
+              l.compare(sp, strlen(" r120,"), " r120,") == 0 ||
+              l.compare(sp, strlen(" r122,"), " r122,") == 0 ||
+              l.compare(sp, strlen(" r124,"), " r124,") == 0)) {
+            n.writes++;
+            n.unheld += !line_is_held(before);
+         }
+         before = l;
+      }
+      return n;
+   }
+
    bool compile()
    {
       struct sgx_compile_options opts = extra_opts;
@@ -117,6 +161,8 @@ class sgx2_compile_test : public ::testing::Test {
          vary_edit(&vary);
       compiled = true;
       const bool ok = sgx_compile(b.shader, &opts, &vary, &out) == 0;
+      if (ok && !(opts.debug & SGX_DBG_NO_MOVI_GAP))
+         EXPECT_EQ(line_ends().unheld, 0u) << text();
       /* SGX2_TEST_CODE=FILE: the words, "hi lo" a line, for tools/usc/usse_sim.py */
       if (ok && getenv("SGX2_TEST_CODE")) {
          FILE *f = fopen(getenv("SGX2_TEST_CODE"), "w");
@@ -5145,6 +5191,69 @@ TEST_F(sgx2_invariance_test, shared_position_words_are_the_same)
    expect_movi_gaps();
 }
 
+/*
+ * A dot's movi at every place of an instruction line, by the number of adds ahead of it: on the
+ * tablet the one that ends a line loses its value unless the word before it is held, a plain nop
+ * not being enough (research/runs-2026-12-19/iregfix2: the vertex invariance cases 0 of 7 there and
+ * 7 of 7 anywhere else; pixel dots without the chains wrong there too). compile() checks every
+ * program; here the unfixed form must have some to find.
+ */
+#define LINE_SWEEP_COMPS 4u
+#define LINE_SWEEP_ADDS 16u
+#define LINE_SWEEP_DOTS 3u
+
+class sgx2_line_end_test : public sgx2_compile_test {
+ protected:
+   struct line_ends sweep(mesa_shader_stage stage, uint64_t debug)
+   {
+      const bool vertex = stage == MESA_SHADER_VERTEX;
+      struct line_ends n = {};
+      for (unsigned adds = 0; adds < LINE_SWEEP_ADDS; adds++) {
+         if (compiled)
+            sgx_shader_free(&out);
+         compiled = false;
+         if (vertex)
+            start_vertex();
+         else
+            start_fragment();
+         extra_opts.debug = debug;
+         nir_def *v = nir_load_var(&b, vertex ? var(nir_var_shader_in, glsl_vec4_type(), "a",
+                                                    VERT_ATTRIB_GENERIC0)
+                                              : varying("a", LINE_SWEEP_COMPS, VARYING_SLOT_VAR0));
+         nir_def *x = nir_channel(&b, v, 0);
+         for (unsigned k = 0; k < adds; k++)
+            x = nir_fadd(&b, nir_fmul(&b, x, x), nir_channel(&b, v, k % LINE_SWEEP_COMPS));
+         nir_def *p = nir_vec4(&b, x, nir_channel(&b, v, 1), nir_channel(&b, v, 2), x);
+         for (unsigned k = 0; k < LINE_SWEEP_DOTS; k++) {
+            nir_def *d = nir_fdot4(&b, p, v);
+            p = nir_vec4(&b, d, nir_frcp(&b, d), x, nir_channel(&b, p, 0));
+         }
+         if (vertex)
+            nir_store_var(&b, var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                                  VARYING_SLOT_POS), p, 0xf);
+         else
+            colour(p);
+         EXPECT_TRUE(compile()) << out.log;
+         const struct line_ends one = line_ends();
+         n.writes += one.writes;
+         n.unheld += one.unheld;
+      }
+      return n;
+   }
+};
+
+TEST_F(sgx2_line_end_test, vertex_movi)
+{
+   EXPECT_GT(sweep(MESA_SHADER_VERTEX, SGX_DBG_NO_MOVI_GAP).unheld, 0u);
+   EXPECT_EQ(sweep(MESA_SHADER_VERTEX, 0).unheld, 0u);
+}
+
+TEST_F(sgx2_line_end_test, pixel_movi_without_the_chains)
+{
+   EXPECT_GT(sweep(MESA_SHADER_FRAGMENT, SGX_DBG_NO_IREGS | SGX_DBG_NO_MOVI_GAP).unheld, 0u);
+   EXPECT_EQ(sweep(MESA_SHADER_FRAGMENT, SGX_DBG_NO_IREGS).unheld, 0u);
+}
+
 /* sm_jelly's jellyfish.frag (highp), the draw form the tablet runs: the caustics read is computed
  * from vWorld and uCurrentTime (a dependent read), colorMap from vTextureCoord (dependent too,
  * since the PDS's samples and smp do not mix), both clamped in the program. Each texel returns
@@ -5980,18 +6089,6 @@ srcb_component(const struct sgx2_isa_instr *in, unsigned lane)
           (l19_21 & SEL_LOW_MASK) << SEL_HIGH_SHIFT;
 }
 
-#define C01_H11_FIRST_DIGIT '4' /* h9_11 4 to 7: its top bit, h11, is set */
-#define INSTR_LINE_WORDS 8u
-
-/* whether a line of text() keeps the task from being descheduled after it: nosched, or h11 in
- * classes 0x01 (h9_11) and 0x03 */
-static bool
-line_is_held(const std::string &l)
-{
-   const size_t h = l.find("h9_11=");
-   return l.find("nosched") != std::string::npos || l.find("h11=1") != std::string::npos ||
-          (h != std::string::npos && l[h + strlen("h9_11=")] >= C01_H11_FIRST_DIGIT);
-}
 
 /* the internal-register writes of text(), each of which must follow a held word (or start the
  * program). A movi has no such bit: one may come before, unless the write ends a line */

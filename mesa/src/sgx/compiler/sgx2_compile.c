@@ -8155,46 +8155,21 @@ s2_ireg_move_out(struct s2_ins **arr, unsigned w, unsigned x, unsigned r)
    return true;
 }
 
-/* A movi has no nosched bit to hold the word before a four-lane write, so where such a write would
- * end an instruction line the movi run before it starts the next line instead, after nops. (The
- * places are s2_emit's: the program start, then a word each, and the kill before the feedback
- * nop.) */
-#define S2_INSTR_LINE_WORDS 8u /* 64 bytes */
-#define S2_FRAG_START_WORDS 1u /* fa440700 */
-
-static bool
-s2_is_ireg_movi(const struct s2_ins *i)
-{
-   return i->kind == S2_INS_ALU && i->in.opc == SGX2_ISA_OPC_VMOV && i->dst.file == S2_I;
-}
-
+/* the word is not to be descheduled after (s2_has_nosched_bit) */
 static void
-s2_ireg_movi_lines(struct s2_ctx *s)
+s2_hold(struct s2_ins *i)
 {
-   unsigned at = S2_FRAG_START_WORDS, run = 0; /* run: the movis just before this word */
-   struct s2_ins *first = NULL;
-
-   list_for_each_entry_safe (struct s2_ins, i, &s->ins, link) {
-      if (i->kind == S2_INS_LABEL)
-         continue;
-      if (s2_is_ireg_movi(i)) {
-         if (!run++)
-            first = i;
-         at++;
-         continue;
-      }
-      if (run && i->kind == S2_INS_ALU && i->dst.file == S2_I &&
-          at % S2_INSTR_LINE_WORDS == S2_INSTR_LINE_WORDS - 1) {
-         for (unsigned k = 0; k <= run; k++) {
-            struct s2_ins *nop = s2_add(s, SGX2_ISA_OPC_NOP);
-            nop->in.nosched = true;
-            list_del(&nop->link);
-            list_addtail(&nop->link, &first->link);
-         }
-         at += run + 1;
-      }
-      run = 0;
-      at += i->feedback && s->discards ? 2 : 1;
+   switch (sgx2_isa_opc_class(i->in.opc)) {
+   case SGX2_ISA_CLASS_VAL_FALU:
+      i->in.unnamed[SGX2_ISA_UNNAMED_C01_H9_11] |= S2_C01_H11_FLAG;
+      break;
+   case SGX2_ISA_CLASS_VAL_FDP:
+      i->in.unnamed[SGX2_ISA_UNNAMED_C03_H11] =
+         SGX2_ISA_FMAD_H11_VAL_PROBED ^ SGX2_ISA_C03_H11_VAL_USUAL;
+      break;
+   default:
+      i->in.nosched = true;
+      break;
    }
 }
 
@@ -8267,21 +8242,8 @@ s2_ireg_nosched(struct s2_ctx *s)
       struct s2_ins *i = arr[ip];
       if (!hold[ip] || i->kind != S2_INS_ALU || !s2_has_nosched_bit(i->in.opc))
          continue;
-      switch (sgx2_isa_opc_class(i->in.opc)) {
-      case SGX2_ISA_CLASS_VAL_FALU:
-         i->in.unnamed[SGX2_ISA_UNNAMED_C01_H9_11] |= S2_C01_H11_FLAG;
-         break;
-      case SGX2_ISA_CLASS_VAL_FDP:
-         i->in.unnamed[SGX2_ISA_UNNAMED_C03_H11] =
-            SGX2_ISA_FMAD_H11_VAL_PROBED ^ SGX2_ISA_C03_H11_VAL_USUAL;
-         break;
-      default:
-         i->in.nosched = true;
-         break;
-      }
+      s2_hold(i);
    }
-   if (chains)
-      s2_ireg_movi_lines(s);
 }
 
 /* ------------------------------------------------------------------------
@@ -10918,33 +10880,96 @@ s2_is_movi(const struct s2_ins *i)
 }
 
 /*
- * A vertex program's movi straight after another ALU word does not always fill its internal
- * register with what it reads. On the tablet a vertex dot (movi i0, then the fdp4 that reads
- * i0) gave different sums from run to run: the same program drawn twice over dEQP's invariance
- * pattern, red then green, left red pixels in every draw, and the seven
- * shaders.invariance.*.subexpression_precision_* cases failed. A nop before the movi made every
- * run alike; a nop only where the word before writes the movi's source pair, or reads the
- * internal register it fills, did not; a nop between the movi and the dot broke even that
- * (research/runs-2026-12-18/inv). So a vertex movi gets a nop before it unless it starts the
- * program or follows a nop or another movi (fmad4 stages B and C in two movi in a row, and
- * nothing may come between those and their reader). Pixel programs are left as they are: the
- * dot and iregs probes ran as pixel tasks with a movi right after the limm of its source and
- * read alike on every pixel (usse2-isa.md "The dot products on hardware"). Unless
- * SGX_COMPILER_DEBUG=nomovigap.
+ * An internal register's write (a movi's or a four-lane word's) that is the last word of an
+ * eight-word instruction line (64 bytes) is lost for some of the instances when the word before it
+ * has no nosched bit (research/runs-2026-12-19/iregfix2 and movifix). On the tablet, with every movi
+ * of the program put at one place of its line:
+ *  - vertex (dEQP's seven shaders.invariance.*.subexpression_precision_* cases): 7 of 7 right at
+ *    places 0 to 6, 0 of 7 at place 7, also after a plain nop; 7 of 7 there after a held word;
+ *  - pixel (a program without the chains): some 2000 pixels of 7 x 65536 unlike the first
+ *    frame's at place 7, also after a plain nop; none at the other places, or after a held word.
+ * This is what made vertex dots differ from run to run before (research/runs-2026-12-18/inv): the
+ * nop then put in front of each vertex movi moved most of them off the line's end, not all.
+ *
+ * So here, where every word's place is known (the program start, then a word each, and the kill
+ * before the feedback nop), the word before such a write is held; a word without the bit gets a
+ * held nop after it, which also puts the write on the next line. A write in a movi run goes to
+ * the next line with the whole run, a movi having no bit. (A vertex movi keeps the nop in front of
+ * it, now a held one.) Unless SGX_COMPILER_DEBUG=nomovigap.
  */
+#define S2_INSTR_LINE_WORDS 8u
+#define S2_INSTR_LINE_LAST  (S2_INSTR_LINE_WORDS - 1)
+#define S2_START_WORDS      1u /* a pixel program's fa440700, a vertex program's phas.i */
+#define S2_KILL_WORDS       2u /* the kill and its feedback nop */
+
+static struct s2_ins *
+s2_held_nop_before(struct s2_ctx *s, struct s2_ins *i)
+{
+   struct s2_ins *nop = s2_new_ins(s, SGX2_ISA_OPC_NOP);
+
+   nop->in.nosched = true;
+   list_addtail(&nop->link, &i->link);
+   return nop;
+}
+
+static bool
+s2_is_held(const struct s2_ins *i)
+{
+   if (i->kind != S2_INS_ALU)
+      return false;
+   switch (sgx2_isa_opc_class(i->in.opc)) {
+   case SGX2_ISA_CLASS_VAL_FALU:
+      return i->in.unnamed[SGX2_ISA_UNNAMED_C01_H9_11] & S2_C01_H11_FLAG;
+   case SGX2_ISA_CLASS_VAL_FDP:
+      return i->in.unnamed[SGX2_ISA_UNNAMED_C03_H11] ==
+             (SGX2_ISA_FMAD_H11_VAL_PROBED ^ SGX2_ISA_C03_H11_VAL_USUAL);
+   default:
+      return s2_has_nosched_bit(i->in.opc) && i->in.nosched;
+   }
+}
+
 static void
 s2_movi_gaps(struct s2_ctx *s)
 {
-   if (s->c->stage != MESA_SHADER_VERTEX || sgx_debug(s->c, SGX_DBG_NO_MOVI_GAP))
+   if (sgx_debug(s->c, SGX_DBG_NO_MOVI_GAP))
       return;
-   const struct s2_ins *prev = NULL;
-   list_for_each_entry (struct s2_ins, i, &s->ins, link) {
-      if (i->kind == S2_INS_LABEL)
+   const bool vertex = s->c->stage == MESA_SHADER_VERTEX;
+   unsigned at = S2_START_WORDS;
+   struct s2_ins *prev = NULL;  /* the word before, NULL after a label, a branch or the kill */
+   struct s2_ins *first = NULL; /* the first of the movi run that ends in prev */
+   unsigned run = 0;
+
+   list_for_each_entry_safe (struct s2_ins, i, &s->ins, link) {
+      if (i->kind == S2_INS_LABEL) {
+         prev = NULL;
+         run = 0;
          continue;
-      if (s2_is_movi(i) && prev && prev->kind == S2_INS_ALU && !s2_is_movi(prev) &&
-          prev->in.opc != SGX2_ISA_OPC_NOP)
-         list_addtail(&s2_new_ins(s, SGX2_ISA_OPC_NOP)->link, &i->link);
-      prev = i;
+      }
+      const bool movi = s2_is_movi(i);
+
+      if (vertex && movi && prev && !run && prev->in.opc != SGX2_ISA_OPC_NOP) {
+         prev = s2_held_nop_before(s, i);
+         at++;
+      }
+      if (i->kind == S2_INS_ALU && i->dst.file == S2_I &&
+          at % S2_INSTR_LINE_WORDS == S2_INSTR_LINE_LAST && !(prev && s2_is_held(prev))) {
+         if (run) {
+            for (unsigned k = 0; k <= run; k++)
+               s2_held_nop_before(s, first);
+            at += run + 1;
+         } else if (prev && s2_has_nosched_bit(prev->in.opc)) {
+            s2_hold(prev);
+         } else {
+            s2_held_nop_before(s, i);
+            at++;
+         }
+      }
+      if (movi && !run++)
+         first = i;
+      if (!movi)
+         run = 0;
+      prev = i->kind == S2_INS_ALU && !i->feedback ? i : NULL;
+      at += i->feedback && s->discards ? S2_KILL_WORDS : 1;
    }
 }
 

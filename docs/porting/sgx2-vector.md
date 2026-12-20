@@ -764,13 +764,36 @@ line's end (**guess**). The other switches passed because they changed the write
 `s2_ireg_nosched` now sets the bit on the word before every internal write of a chain program,
 wherever it lands; a word with no such bit gets a `nop [nosched]` after it. A movi staging an
 operand has no bit and is not parted from its reader: where a four-lane write after a movi run
-would end a line, nops put the run at the start of the next line (`s2_ireg_movi_lines`; by the
+would end a line, nops put the run at the start of the next line (`s2_movi_gaps`; by the
 rule, not seen on the tablet). `usse_sim.py` reports such a write (`ireg_line_end_hazards`,
 `--hazards`), and `tools/usc/tests/iregs/compare.sh` fails on one. On the compiler before this
 change it flags the multi_arg_int program and 7 of the random chains.
 
-**Open**: whether a movi run staging a dot or an `fmad4` in a program without chains, or the
-vertex movi of usse2-isa.md, loses its value in the same place.
+**A movi the same (2026-12-20).** A movi that stages a dot or an `fmad4` loses its value in the same
+place, in vertex programs (usse2-isa.md "The dot products on hardware") and in pixel programs
+without chains. A full-target pixel program whose dots follow an `fma`, an `frcp`, an `fadd` and a dot,
+`noiregs`, every movi at one word of its line, frames 2 to 8 against frame 1 (256x256):
+
+| the movi's word | word before | pixels that differ |
+|---|---|---|
+| 0, 3, 6 | as compiled | 0 |
+| 7 | as compiled | 2039 |
+| 7 | a plain nop | 1948 |
+| 7 | held (the bit, or a nop with it) | 0 |
+
+Without moving anything, eight vertex programs (the same dots after 0 to 7 more adds,
+`research/runs-2026-12-19/movifix`) came out of the compiler of 8fd1cbf0 with 5 that had such a movi: those
+5 drew 873 to 4483 pixels of frames 2 to 8 unlike frame 1, the other 3 none, and with the change
+below all eight none.
+
+Twenty dEQP pixel cases passed at every place as compiled, so passing cases do not show a program is
+safe. `s2_movi_gaps` is now the one pass for line ends, in both stages and with or without chains. It
+runs last, when every word has its place, and replaces `s2_ireg_movi_lines`: the word before an
+internal write that ends a line gets the bit, or a `nop [nosched]` after it, and a write inside a movi
+run takes the run to the next line. `usse_sim.py --hazards A.code DISASM [vertex]` flags movis too, and
+every program of sgx2_compiler_test is checked. Over 694 corpus programs 7 movis in 5 were
+exposed before (glmark2's jellyfish, wireframe and bump-height vertex shaders, a lamp and a cel
+pixel shader) and none after, for one more word in all.
 
 ### A dependent texel as the colour with constant channels (2026-12-19)
 

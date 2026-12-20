@@ -21,6 +21,7 @@
  * is a buffer still being rendered that the display can't show yet. With -w, such a buffer is
  * sampled again the moment its write fences signal ("at-signal"): the first the display can
  * show, so tiles still wrong then were not written when the render was reported done.
+ * -o should be on tmpfs: 16 KiB a vblank to an SD card can block the recorder for seconds.
  *
  * check: for a client that clears the whole window to one colour a frame (glmark2's clear
  * scene), every tile of a scanned-out frame should hold the same colour. Per record: the
@@ -178,8 +179,8 @@ fb_size(int fd, uint32_t fb_id, uint32_t *w, uint32_t *h)
 
 /*
  * The fb the CRTC shows: the topmost of its planes (the highest index: the planes' default
- * order) whose fb covers the mode, as a compositor puts a fullscreen client on an overlay plane
- * and turns the primary off; else GETCRTC's (the primary's). *where: the PLANE_ fields.
+ * order) whose fb covers the mode, as a compositor may put a fullscreen client on an overlay
+ * plane; else GETCRTC's (the primary's). *where: the PLANE_ fields.
  */
 static uint32_t
 scanout_fb(int fd, uint32_t crtc_id, uint32_t *where)

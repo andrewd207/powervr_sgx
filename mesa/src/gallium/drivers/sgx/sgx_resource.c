@@ -611,6 +611,9 @@ sgx_resource_screen_fini(struct sgx_screen *screen)
    free(screen->doomed);
    screen->doomed = NULL;
    screen->n_doomed = screen->max_doomed = 0;
+   simple_mtx_lock(&screen->lock);
+   sgx_tex544_retired_reap(screen, true);
+   simple_mtx_unlock(&screen->lock);
    if (!screen->vbo_slabs_ok)
       return;
    simple_mtx_lock(&screen->lock);
@@ -732,7 +735,8 @@ in_frame(struct sgx_screen *screen, struct sgx_resource *res)
 {
    return screen->hw && sgxws_bo_valid(&res->bo) &&
           (res->use_seq == sgxws_next_seq(screen->hw) ||
-           spare_in_frame(screen, res));
+           res->shadow544_seq == sgxws_next_seq(screen->hw) ||
+           res->cube0_seq == sgxws_next_seq(screen->hw) || spare_in_frame(screen, res));
 }
 
 static void

@@ -276,6 +276,13 @@ void sgx544_tex_set_layout(uint32_t t[SGX544_TEX_WORDS], unsigned layout, unsign
 bool sgx544_tex_linear_layout(unsigned w, unsigned pitch, unsigned *layout);
 
 struct sgx_context;
+/* the buffer of a texture that its words name: its own (bo), the twiddled copy (shadow544) or the
+ * level-0 cube copy (cube0); sgx544_unit_words puts it in ctx->read544 */
+enum sgx544_read {
+   SGX544_READ_BO = 0,
+   SGX544_READ_COPY,
+   SGX544_READ_CUBE0,
+};
 /* the words of the texture and sampler bound to a unit of the context (sgx_draw544.c), or false
  * with the reason in *why */
 bool sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t t[SGX544_TEX_WORDS],

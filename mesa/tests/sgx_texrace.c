@@ -1,0 +1,474 @@
+/*
+ * Copyright © 2026 Andrew Haines
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * sgx_texrace: a texture changed while renders that sample it are still queued: every frame must
+ * show its own version. Each frame changes the texture, draws it over an FBO of its own with a
+ * heavy program (TAPS samples spread over the texture, "layers" blended draws with alpha 1, which
+ * the hardware can't drop) and flushes; after "flight" frames all of them are read back, and each
+ * pixel is compared with its frame's colour. A wrong pixel that has another frame's colour is
+ * counted apart: the texture was rewritten under the render.
+ *
+ *   sgx_texrace MODE [tex=N] [target=N] [frames=N] [flight=N] [layers=N] [clamp] [mips] [finish]
+ *
+ * MODE: sub      glTexSubImage2D of the whole texture
+ *       image    glTexImage2D
+ *       partial  glTexSubImage2D of one of CELLS x CELLS cells a frame; each cell keeps its colour
+ *       shared   as sub, the frames drawn in turns by two contexts that share the texture
+ *       inframe  INFRAME_UPDATES updates a frame, a column of the target drawn after each
+ *       cube     the six faces' level 0 of a mipmapped cube map, sampled without mipmapping
+ * flight: 1 to FLIGHT_MAX frames before the read-back (how many the driver queues: SGX_SLOTS).
+ * clamp: CLAMP_TO_EDGE, not REPEAT: the SGX544 driver samples such a texture of one level in its rows,
+ *   any other 2D one through a twiddled copy. mips: every level, sampled NEAREST_MIPMAP_NEAREST,
+ *   glGenerateMipmap after each change.
+ * finish: glFinish before each change, which must pass whatever the driver does: the control.
+ *
+ * Prints wrong frames and pixels, and the ms a frame (the change, the draw and the flush, and the
+ * wait for the last, without the read-back); exit 0 when every pixel of every frame is right.
+ *
+ * Build: zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -O2 -I<mesa>/include sgx_texrace.c
+ *   -L<lib> -lEGL -lGLESv2 -o sgx_texrace. Run with EGL_PLATFORM=surfaceless.
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
+
+#define TEX_PX_DEFAULT    512
+#define TARGET_PX_DEFAULT 1024
+#define FRAMES_DEFAULT    48
+#define FLIGHT_DEFAULT    4
+#define FLIGHT_MAX        8
+#define LAYERS_DEFAULT    6
+#define CELLS             4
+#define INFRAME_UPDATES   8
+#define CUBE_FACES        6
+#define CONTEXTS_MAX      2
+#define QUAD_VERTS        4
+#define RGBA_BYTES        4
+#define TOLERANCE         1     /* a channel's, for the average of the taps */
+#define MAX_PX            2048
+#define EXIT_SETUP        2
+
+enum mode { MODE_SUB, MODE_IMAGE, MODE_PARTIAL, MODE_SHARED, MODE_INFRAME, MODE_CUBE, N_MODES };
+static const char *const mode_names[N_MODES] = {"sub", "image", "partial", "shared", "inframe", "cube"};
+
+static const char vs_src[] =
+   "attribute vec4 a;\n"
+   "varying vec2 v;\n"
+   "void main() { gl_Position = vec4(a.xy, 0.0, 1.0); v = a.zw; }\n";
+/* the same colour from anywhere in the texture */
+static const char fs_whole_src[] =
+   "precision highp float;\n"
+   "varying vec2 v;\n"
+   "uniform sampler2D s;\n"
+   "void main() {\n"
+   "   vec4 c = texture2D(s, v) + texture2D(s, v.yx);\n"
+   "   c += texture2D(s, 1.0 - v) + texture2D(s, vec2(1.0 - v.y, v.x));\n"
+   "   gl_FragColor = vec4(c.rgb * 0.25, 1.0);\n"
+   "}\n";
+/* each cell its own: the taps at one place */
+static const char fs_cells_src[] =
+   "precision highp float;\n"
+   "varying vec2 v;\n"
+   "uniform sampler2D s;\n"
+   "void main() { gl_FragColor = vec4(texture2D(s, v).rgb, 1.0); }\n";
+static const char fs_cube_src[] =
+   "precision highp float;\n"
+   "varying vec2 v;\n"
+   "uniform samplerCube s;\n"
+   "void main() {\n"
+   "   vec2 p = v * 2.0 - 1.0;\n"
+   "   vec4 c = textureCube(s, vec3(1.0, p)) + textureCube(s, vec3(p, 1.0));\n"
+   "   c += textureCube(s, vec3(-1.0, p)) + textureCube(s, vec3(p, -1.0));\n"
+   "   gl_FragColor = vec4(c.rgb * 0.25, 1.0);\n"
+   "}\n";
+
+static EGLDisplay dpy;
+static EGLContext ctxs[CONTEXTS_MAX];
+static unsigned tex_px = TEX_PX_DEFAULT, target_px = TARGET_PX_DEFAULT;
+static unsigned frames = FRAMES_DEFAULT, flight = FLIGHT_DEFAULT, layers = LAYERS_DEFAULT;
+static bool finish_first, clamp, mips;
+static enum mode mode;
+static uint8_t *texels, *pixels;
+static GLuint tex;
+static GLuint fbos[CONTEXTS_MAX][FLIGHT_MAX];
+
+static double
+now_ms(void)
+{
+   struct timespec t;
+
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   return t.tv_sec * 1e3 + t.tv_nsec * 1e-6;
+}
+
+/* version i's colour: no two of 256 running ones alike, and neighbours far apart */
+static void
+colour(unsigned i, uint8_t c[RGBA_BYTES])
+{
+   c[0] = (uint8_t)(i * 97 + 13);
+   c[1] = (uint8_t)(i * 59 + 101);
+   c[2] = (uint8_t)(i * 31 + 200);
+   c[3] = 0xff;
+}
+
+static void
+fill(unsigned i, unsigned n)
+{
+   uint8_t c[RGBA_BYTES];
+
+   colour(i, c);
+   for (unsigned k = 0; k < n; k++)
+      memcpy(texels + k * RGBA_BYTES, c, RGBA_BYTES);
+}
+
+static GLuint
+shader(GLenum type, const char *src)
+{
+   GLuint s = glCreateShader(type);
+   GLint ok = 0;
+
+   glShaderSource(s, 1, &src, NULL);
+   glCompileShader(s);
+   glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+   if (!ok) {
+      char log[1024] = "";
+
+      glGetShaderInfoLog(s, sizeof(log), NULL, log);
+      printf("shader: %s\n", log);
+      exit(EXIT_SETUP);
+   }
+   return s;
+}
+
+/* a context's program, state and targets (FBOs aren't shared, programs' state is set once each) */
+static void
+context_init(unsigned c)
+{
+   const char *fs = mode == MODE_CUBE      ? fs_cube_src
+                    : mode == MODE_PARTIAL ? fs_cells_src
+                                           : fs_whole_src;
+   GLuint p = glCreateProgram();
+   GLint ok = 0;
+
+   glAttachShader(p, shader(GL_VERTEX_SHADER, vs_src));
+   glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   glBindAttribLocation(p, 0, "a");
+   glLinkProgram(p);
+   glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      printf("link failed\n");
+      exit(EXIT_SETUP);
+   }
+   glUseProgram(p);
+   glUniform1i(glGetUniformLocation(p, "s"), 0);
+   glViewport(0, 0, target_px, target_px);
+   glEnableVertexAttribArray(0);
+   glEnable(GL_BLEND);
+   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   glGenFramebuffers(flight, fbos[c]);
+   for (unsigned i = 0; i < flight; i++) {
+      GLuint rb;
+
+      glGenTextures(1, &rb);
+      glBindTexture(GL_TEXTURE_2D, rb);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, target_px, target_px, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      glBindFramebuffer(GL_FRAMEBUFFER, fbos[c][i]);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rb, 0);
+      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+         printf("framebuffer incomplete\n");
+         exit(EXIT_SETUP);
+      }
+   }
+}
+
+static GLenum
+tex_target(void)
+{
+   return mode == MODE_CUBE ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+}
+
+static void
+texture_params(void)
+{
+   glTexParameteri(tex_target(), GL_TEXTURE_MIN_FILTER, mips ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
+   glTexParameteri(tex_target(), GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   glTexParameteri(tex_target(), GL_TEXTURE_WRAP_S, clamp || mode == MODE_CUBE ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+   glTexParameteri(tex_target(), GL_TEXTURE_WRAP_T, clamp || mode == MODE_CUBE ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+}
+
+static void
+texture_init(void)
+{
+   fill(0, tex_px * tex_px);
+   glGenTextures(1, &tex);
+   glBindTexture(tex_target(), tex);
+   /* Mesa gives a texture a mip chain by the filter it has when its level 0 comes: set first, a 2D one
+    * has the one level it uses; set after, the cube map keeps its chain */
+   if (mode != MODE_CUBE)
+      texture_params();
+   if (mode == MODE_CUBE) {
+      for (unsigned f = 0; f < CUBE_FACES; f++)
+         for (unsigned l = 0; tex_px >> l; l++)
+            glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, l, GL_RGBA, tex_px >> l, tex_px >> l, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, texels);
+   } else {
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tex_px, tex_px, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+   }
+   if (mode == MODE_CUBE)
+      texture_params();
+   if (mips)
+      glGenerateMipmap(GL_TEXTURE_2D);
+}
+
+/* the whole target's quad, or column i of n */
+static void
+quad(GLfloat v[QUAD_VERTS][4], unsigned i, unsigned n)
+{
+   GLfloat x0 = 2.0f * i / n - 1.0f, x1 = 2.0f * (i + 1) / n - 1.0f;
+   const GLfloat q[QUAD_VERTS][4] = {{x0, -1, 0, 0}, {x1, -1, 1, 0}, {x0, 1, 0, 1}, {x1, 1, 1, 1}};
+
+   memcpy(v, q, sizeof(q));
+}
+
+static void
+draw(const GLfloat v[QUAD_VERTS][4])
+{
+   glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, v);
+   for (unsigned k = 0; k < layers; k++)
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, QUAD_VERTS);
+}
+
+/* the version cell c shows after frame f's change (frame f writes version f + 1 to cell f) */
+static unsigned
+cell_version(unsigned c, unsigned f)
+{
+   const unsigned n = CELLS * CELLS;
+
+   return f >= c ? (f - c) / n * n + c + 1 : 0;
+}
+
+/* the version pixel (x, y) of frame f must show */
+static unsigned
+want_version(unsigned x, unsigned y, unsigned f)
+{
+   if (mode == MODE_PARTIAL)
+      return cell_version(y * CELLS / target_px * CELLS + x * CELLS / target_px, f);
+   if (mode == MODE_INFRAME)
+      return f * INFRAME_UPDATES + x * INFRAME_UPDATES / target_px + 1;
+   return f + 1;
+}
+
+static bool
+same(const uint8_t *p, unsigned version)
+{
+   uint8_t c[RGBA_BYTES];
+
+   colour(version, c);
+   for (unsigned k = 0; k < 3; k++)
+      if (abs(p[k] - c[k]) > TOLERANCE)
+         return false;
+   return true;
+}
+
+static void
+frame_draw(unsigned f)
+{
+   const unsigned c = mode == MODE_SHARED ? f % CONTEXTS_MAX : 0;
+   GLfloat v[QUAD_VERTS][4];
+
+   if (mode == MODE_SHARED) {
+      eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctxs[c]);
+      glBindTexture(GL_TEXTURE_2D, tex);
+   }
+   if (finish_first)
+      glFinish();
+   glBindFramebuffer(GL_FRAMEBUFFER, fbos[c][f % flight]);
+   glClear(GL_COLOR_BUFFER_BIT);
+   switch (mode) {
+   case MODE_SUB:
+   case MODE_SHARED:
+      fill(f + 1, tex_px * tex_px);
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex_px, tex_px, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+      break;
+   case MODE_IMAGE:
+      fill(f + 1, tex_px * tex_px);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tex_px, tex_px, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+      break;
+   case MODE_PARTIAL: {
+      const unsigned cell = f % (CELLS * CELLS), px = tex_px / CELLS;
+
+      fill(f + 1, px * px);
+      glTexSubImage2D(GL_TEXTURE_2D, 0, cell % CELLS * px, cell / CELLS * px, px, px, GL_RGBA,
+                      GL_UNSIGNED_BYTE, texels);
+      break;
+   }
+   case MODE_CUBE:
+      fill(f + 1, tex_px * tex_px);
+      for (unsigned i = 0; i < CUBE_FACES; i++)
+         glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, 0, 0, tex_px, tex_px, GL_RGBA,
+                         GL_UNSIGNED_BYTE, texels);
+      break;
+   case MODE_INFRAME:
+      for (unsigned i = 0; i < INFRAME_UPDATES; i++) {
+         fill(f * INFRAME_UPDATES + i + 1, tex_px * tex_px);
+         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex_px, tex_px, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+         quad(v, i, INFRAME_UPDATES);
+         draw(v);
+      }
+      glFlush();
+      return;
+   default:
+      break;
+   }
+   if (mips)
+      glGenerateMipmap(GL_TEXTURE_2D);
+   quad(v, 0, 1);
+   draw(v);
+   glFlush();
+}
+
+int
+main(int argc, char **argv)
+{
+   unsigned bad_frames = 0, other_frames = 0;
+   unsigned long bad_px = 0, other_px = 0;
+   double ms = 0;
+   EGLConfig cfg;
+   EGLint n = 0;
+
+   mode = N_MODES;
+   for (unsigned m = 0; argc > 1 && m < N_MODES; m++)
+      if (!strcmp(argv[1], mode_names[m]))
+         mode = m;
+   if (mode == N_MODES) {
+      printf("usage: sgx_texrace sub|image|partial|shared|inframe|cube [tex=N] [target=N] [frames=N] "
+             "[flight=N] [layers=N] [clamp] [mips] [finish]\n");
+      return EXIT_SETUP;
+   }
+   for (int i = 2; i < argc; i++) {
+      if (sscanf(argv[i], "tex=%u", &tex_px) == 1 || sscanf(argv[i], "target=%u", &target_px) == 1 ||
+          sscanf(argv[i], "frames=%u", &frames) == 1 || sscanf(argv[i], "flight=%u", &flight) == 1 ||
+          sscanf(argv[i], "layers=%u", &layers) == 1)
+         continue;
+      if (!strcmp(argv[i], "finish")) {
+         finish_first = true;
+         continue;
+      }
+      if (!strcmp(argv[i], "clamp")) {
+         clamp = true;
+         continue;
+      }
+      if (!strcmp(argv[i], "mips")) {
+         mips = true;
+         continue;
+      }
+      printf("unknown argument %s\n", argv[i]);
+      return EXIT_SETUP;
+   }
+   if (tex_px < CELLS || tex_px > MAX_PX || target_px < INFRAME_UPDATES || target_px > MAX_PX ||
+       !frames || !flight || flight > FLIGHT_MAX || !layers || (mips && (mode == MODE_CUBE || mode == MODE_INFRAME))) {
+      printf("a size or count out of range\n");
+      return EXIT_SETUP;
+   }
+   texels = malloc((size_t)tex_px * tex_px * RGBA_BYTES);
+   pixels = malloc((size_t)target_px * target_px * RGBA_BYTES);
+
+   dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+   const EGLint ca[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
+   const EGLint xa[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+
+   if (!texels || !pixels || !eglInitialize(dpy, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API) ||
+       !eglChooseConfig(dpy, ca, &cfg, 1, &n) || !n) {
+      printf("no display or config\n");
+      return EXIT_SETUP;
+   }
+   for (unsigned c = 0; c < (mode == MODE_SHARED ? CONTEXTS_MAX : 1u); c++) {
+      ctxs[c] = eglCreateContext(dpy, cfg, c ? ctxs[0] : EGL_NO_CONTEXT, xa);
+      if (!ctxs[c] || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctxs[c])) {
+         printf("no context %u\n", c);
+         return EXIT_SETUP;
+      }
+      context_init(c);
+      if (!c) {
+         texture_init();
+         glFinish();
+      }
+   }
+   eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctxs[0]);
+   glBindTexture(tex_target(), tex);
+
+   for (unsigned f0 = 0; f0 < frames; f0 += flight) {
+      const unsigned f1 = f0 + flight < frames ? f0 + flight : frames;
+      double t = now_ms();
+
+      for (unsigned f = f0; f < f1; f++)
+         frame_draw(f);
+      glFinish();
+      ms += now_ms() - t;
+      for (unsigned f = f0; f < f1; f++) {
+         const unsigned c = mode == MODE_SHARED ? f % CONTEXTS_MAX : 0;
+         const unsigned last = want_version(target_px - 1, target_px - 1, f1 - 1);
+         unsigned long bad = 0, other = 0;
+         uint8_t seen[RGBA_BYTES] = {0}; /* the last wrong pixel, what it should be and the verdict */
+         unsigned seen_want = 0, good_want = ~0u;
+         uint8_t good[RGBA_BYTES] = {0};
+         bool seen_valid = false, seen_other = false;
+
+         if (mode == MODE_SHARED)
+            eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctxs[c]);
+         glBindFramebuffer(GL_FRAMEBUFFER, fbos[c][f % flight]);
+         glReadPixels(0, 0, target_px, target_px, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+         for (unsigned y = 0; y < target_px; y++)
+            for (unsigned x = 0; x < target_px; x++) {
+               const uint8_t *p = pixels + ((size_t)y * target_px + x) * RGBA_BYTES;
+               const unsigned want = want_version(x, y, f);
+
+               if (want != good_want) {
+                  colour(want, good);
+                  good_want = want;
+               }
+               if (!memcmp(p, good, RGBA_BYTES) || same(p, want))
+                  continue;
+               if (!bad && bad_frames < FLIGHT_MAX)
+                  printf("  frame %u: pixel (%u, %u) is %u %u %u\n", f, x, y, p[0], p[1], p[2]);
+               bad++;
+               if (seen_valid && seen_want == want && !memcmp(seen, p, RGBA_BYTES)) {
+                  other += seen_other;
+                  continue;
+               }
+               const unsigned from =
+                  want > FLIGHT_MAX * INFRAME_UPDATES ? want - FLIGHT_MAX * INFRAME_UPDATES : 0;
+
+               seen_other = false;
+               for (unsigned v = from; v <= last + CELLS * CELLS && !seen_other; v++)
+                  seen_other = v != want && same(p, v);
+               memcpy(seen, p, RGBA_BYTES);
+               seen_want = want;
+               seen_valid = true;
+               other += seen_other;
+            }
+         bad_px += bad;
+         other_px += other;
+         bad_frames += bad != 0;
+         other_frames += other != 0;
+      }
+   }
+   const GLenum err = glGetError();
+
+   printf("RESULT texrace %s tex=%u target=%u flight=%u layers=%u%s%s%s: %s: %u of %u frames wrong, %lu pixels, "
+          "%lu of them another version's (%u frames); %.2f ms/frame; gl error %#x\n",
+          mode_names[mode], tex_px, target_px, flight, layers, clamp ? " clamp" : "", mips ? " mips" : "", finish_first ? " finish" : "",
+          bad_frames || err ? "FAIL" : "PASS", bad_frames, frames, bad_px, other_px, other_frames, ms / frames, err);
+   return bad_frames || err;
+}

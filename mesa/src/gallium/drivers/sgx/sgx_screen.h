@@ -58,6 +58,17 @@
 #define SGX_DEBUG_NOSUBMIT           (1ull << 41)
 #define SGX_DEBUG_NO_PARTIAL         (1ull << 42)
 #define SGX_DEBUG_NO_PLANES          (1ull << 43)
+/* The bits left in this word are shared out so that branches don't take the same one: 44-47 to
+ * the texture copies, 48-51 to the GL work; every other one is taken. When they run out, the
+ * next flags go in a second word, sgx_drv_debug2, with a table of its own read from the same
+ * SGX_DEBUG string (debug_get_flags_option passes over names it doesn't know, so each table
+ * takes its own); SGX_DEBUG=help then has to print both, and a name in neither table should be
+ * said on stderr. A flag here turns something on or off for good; a value, or a one-off probe,
+ * is an environment variable of its own. */
+#define SGX_DEBUG_TEX_COPY_INPLACE_SHIFT 44
+#define SGX_DEBUG_TEX_COPY_INPLACE   (1ull << SGX_DEBUG_TEX_COPY_INPLACE_SHIFT)
+#define SGX_DEBUG_NO_DEP_MARKS_SHIFT 45
+#define SGX_DEBUG_NO_DEP_MARKS       (1ull << SGX_DEBUG_NO_DEP_MARKS_SHIFT)
 /* (bits from 52 up, clear of the flags other branches add after 41) */
 #define SGX_DEBUG_SPEC_PATCH_SHIFT   52
 #define SGX_DEBUG_SPEC_PATCH         (1ull << SGX_DEBUG_SPEC_PATCH_SHIFT)
@@ -139,6 +150,7 @@ const char *sgx_dump_code_dir(void);
    } while (0)
 
 struct sgx_core;
+struct sgx_tex544_retired;
 
 struct sgx_screen {
    struct pipe_screen base;
@@ -149,6 +161,11 @@ struct sgx_screen {
    struct sgxws_dev *dev;
    simple_mtx_t lock;
    uint64_t spare_bytes; /* textures' spare copies (p_atomic) */
+   /* SGX544: sampled copies replaced while renders could read them (copy_writable), under
+    * the lock: kept until those are done, then used for the next copy of their size */
+   struct sgx_tex544_retired *tex544_retired;
+   unsigned n_tex544_retired, max_tex544_retired;
+   uint64_t tex544_retired_bytes, tex544_retired_peak;
    /* render-target sets of all its contexts, and its contexts (p_atomic):
     * the kernel's limit on sets is the file's (sgx_draw.c) */
    int rt_sets, rt_ctxs;

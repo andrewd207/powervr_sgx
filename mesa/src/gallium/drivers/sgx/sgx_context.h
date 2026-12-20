@@ -220,6 +220,13 @@ struct sgx_usse2_spec {
     * function when it is sampled for a compare: PIPE_FUNC + 1, 0 none (lower_shadow_in_shader) */
    uint32_t zunpack;
    uint8_t compare[SGX_SPEC_TEX_UNITS];
+   /* the units with a CLAMP_TO_BORDER axis, the pixel program putting the border colour in
+    * (lower_border): bit 3 * unit + axis as sgx_pipe_shader's border, the units whose LINEAR
+    * filter mixes it in by weight, and each such unit's colour and level 0 size in texels */
+   uint64_t border;
+   uint32_t border_lin;
+   float border_color[SGX_SPEC_TEX_UNITS][4];
+   uint16_t border_size[SGX_SPEC_TEX_UNITS][2];
    /* the sampler view swizzles of the units, with an X format's alpha forced to 1 */
    uint16_t swz[PIPE_MAX_SAMPLERS];
    bool specialised; /* made for a draw (the words are its); false: a trial at creation */

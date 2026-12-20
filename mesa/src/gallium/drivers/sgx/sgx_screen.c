@@ -516,9 +516,10 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
        * gate.  It is not drawn into (no ZLS store into a texture is known),
        * so OES_depth_texture, which needs both, stays off (is_format_supported) */
       caps->texture_shadow_map = true;
-      /* the border and mirrored-clamp wraps have no sampler word, and
-       * the SGX545's border in the program is not in the USSE2 compiler */
-      caps->texture_border_clamp = false;
+      /* no sampler word is known for a border: the texture is clamped to its edge and the
+       * pixel program puts the border colour in (sgx544_border). The mirrored clamps have
+       * neither */
+      caps->texture_border_clamp = true;
       /* a pixel program that writes depth is refused (usse2_unsupported) */
       caps->frag_depth = false;
       /* no visibility counter is known on the SGX544: no occlusion query

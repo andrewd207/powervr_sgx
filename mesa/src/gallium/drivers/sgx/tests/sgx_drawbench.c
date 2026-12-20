@@ -1288,6 +1288,117 @@ check_polygon_mode(struct bench *bb)
    return fails;
 }
 
+/* the colour is texture unit 0 at the colour input's x and y */
+static nir_shader *
+make_texture_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  sgx_get_nir_options(false), "bench_texture_fs");
+   nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "Coord");
+   nir_variable *out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_FragColor");
+
+   in->data.location = VARYING_SLOT_VAR0;
+   in->data.interpolation = INTERP_MODE_SMOOTH;
+   out->data.location = FRAG_RESULT_COLOR;
+   nir_store_var(&b, out, nir_tex(&b, nir_trim_vector(&b, nir_load_var(&b, in), 2),
+                                 .dim = GLSL_SAMPLER_DIM_2D,
+                                 .dest_type = nir_type_float32), 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   BITSET_SET(b.shader->info.textures_used, 0);
+   BITSET_SET(b.shader->info.samplers_used, 0);
+   return b.shader;
+}
+
+#define BENCH_TEXTURE_SIZE 16u
+
+/* CLAMP_TO_BORDER: the pixel program follows the wrap, the border colour and the filter, every
+ * draw is recorded, and a state drawn again gets its program again (sgx_program.c sgx544_border).
+ * 0 or the failures. */
+static int
+check_border(struct bench *bb)
+{
+   static const struct {
+      unsigned wrap, filter;
+      float green;
+      int same_as; /* an earlier draw with the same state, or -1 */
+   } t[] = {
+      {PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_FILTER_LINEAR, 1.0f, -1},
+      {PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_FILTER_LINEAR, 1.0f, -1},
+      {PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_FILTER_LINEAR, 0.25f, -1},
+      {PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_FILTER_NEAREST, 0.25f, -1},
+      {PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_FILTER_LINEAR, 1.0f, 1},
+      {PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_FILTER_LINEAR, 1.0f, 0},
+   };
+   struct pipe_context *p = bb->pipe;
+   struct pipe_resource tt = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .bind = PIPE_BIND_SAMPLER_VIEW, .width0 = BENCH_TEXTURE_SIZE, .height0 = BENCH_TEXTURE_SIZE,
+      .depth0 = 1, .array_size = 1,
+   };
+   struct pipe_shader_state fss = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_texture_fs()};
+   struct pipe_resource *tex = bb->screen->resource_create(bb->screen, &tt);
+   void *fs = p->create_fs_state(p, &fss);
+   struct pipe_sampler_view vt = {
+      .target = PIPE_TEXTURE_2D, .format = tt.format, .swizzle_r = PIPE_SWIZZLE_X,
+      .swizzle_g = PIPE_SWIZZLE_Y, .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+   };
+   struct pipe_sampler_view *view = tex ? p->create_sampler_view(p, tex, &vt) : NULL;
+   uint64_t prog[ARRAY_SIZE(t)] = {0};
+   int fails = 0;
+
+   if (!fs || !view) {
+      fprintf(stderr, "sgx_drawbench: border: no texture or program\n");
+      return 1;
+   }
+   set_real_matrix(bb, 0, BENCH_ANGLE_STEP);
+   p->bind_vs_state(p, bb->vs);
+   p->bind_vertex_elements_state(p, bb->velems);
+   p->bind_fs_state(p, fs);
+   p->set_sampler_views(p, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+      struct pipe_sampler_state ss = {
+         .wrap_s = t[i].wrap, .wrap_t = t[i].wrap, .wrap_r = t[i].wrap,
+         .min_img_filter = t[i].filter, .mag_img_filter = t[i].filter,
+         .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+         .border_color.f = {0.0f, t[i].green, 0.0f, 1.0f},
+      };
+      void *sampler = p->create_sampler_state(p, &ss);
+      unsigned before = bench_recorded;
+
+      p->bind_sampler_states(p, MESA_SHADER_FRAGMENT, 0, 1, &sampler);
+      draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+      /* (the draw's variant of the program, already made: the bound one is the base) */
+      const struct sgx_pipe_shader *v =
+         sgx_usse2_specialize_fs(sgx_context(p), sgx_context(p)->fs);
+
+      prog[i] = v ? v->prog.code_fprint : 0;
+      if (bench_recorded != before + 1) {
+         fprintf(stderr, "sgx_drawbench: border: draw %u was not recorded\n", i);
+         fails++;
+      }
+      for (int j = 0; j < (int)i; j++) {
+         if ((prog[j] == prog[i]) != (j == t[i].same_as)) {
+            fprintf(stderr, "sgx_drawbench: border: draws %d and %u have %s program\n", j, i,
+                    prog[j] == prog[i] ? "the same" : "another");
+            fails++;
+         }
+      }
+      p->flush(p, NULL, 0);
+      void *none = NULL;
+
+      p->bind_sampler_states(p, MESA_SHADER_FRAGMENT, 0, 1, &none);
+      p->delete_sampler_state(p, sampler);
+   }
+   p->set_sampler_views(p, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+   p->bind_fs_state(p, bb->fs);
+   p->delete_fs_state(p, fs);
+   p->sampler_view_release ? p->sampler_view_release(p, view) : (void)0;
+   pipe_resource_reference(&tex, NULL);
+   printf("border: %d failures\n", fails);
+   return fails;
+}
+
 /* the default vfetch against SGX_DEBUG=novfetch's CPU gather: each draw's vertex task reads
  * the same inputs through its DMAs and indices.  0 or the failures. */
 static int
@@ -1418,6 +1529,7 @@ main(int argc, char **argv)
       fails += check_vfetch(&bb);
       fails += check_discard_patch(&bb);
       fails += check_polygon_mode(&bb);
+      fails += check_border(&bb);
    }
    return fails ? 1 : 0;
 }

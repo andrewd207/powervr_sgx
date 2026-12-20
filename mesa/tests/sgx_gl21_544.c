@@ -19,6 +19,8 @@
  *             colours take their provoking (last) vertex's colour in every pixel
  *   zls       depth and stencil kept across renders: a red quad behind the first render's
  *             green stays hidden, and a stencil-EQUAL blue quad lands only where it wrote
+ *   border    CLAMP_TO_BORDER: outside the texture is the border colour, inside the texture, with
+ *             NEAREST and LINEAR filters, and LINEAR is half of each on the edge
  *   polymode  glPolygonMode: GL_LINE draws a quad's outline with no diagonal and a triangle
  *             strip's with it, GL_POINT its corners alone, and GL_FILL again fills
  *   dbias     the depth-bias probe: prints which of two quads wins per cell and depth step
@@ -73,6 +75,8 @@
 #define G21_DBIAS_SLOPE  0.0625f
 #define G21_DBIAS_UNITS  64.0f
 #define G21_DBIAS_FACTOR 4.0f
+/* the border case's texture, a square */
+#define G21_BORDER_TEX 4
 /* the polygon mode case: how far inside its cell each quad is, a point's size and how near an edge
  * or a corner its pixels are */
 #define G21_PM_INSET_PX 4
@@ -137,6 +141,8 @@
    X(GLenum, glCheckFramebufferStatus, (GLenum))                                               \
    X(void, glPixelStorei, (GLenum, GLint))                                                     \
    X(void, glTexParameteri, (GLenum, GLenum, GLint))                                           \
+   X(void, glTexParameterfv, (GLenum, GLenum, const GLfloat *))                                \
+   X(void, glTexCoord2f, (GLfloat, GLfloat))                                                   \
    X(GLuint, glCreateShader, (GLenum))                                                         \
    X(void, glShaderSource, (GLuint, GLsizei, const GLchar *const *, const GLint *))            \
    X(void, glCompileShader, (GLuint))                                                          \
@@ -1042,6 +1048,61 @@ drawn_near(const unsigned char *px, int x, int y)
    return 0;
 }
 
+/* fixed function, a 4x4 red texture with a green border, a cell each: all outside it (NEAREST),
+ * all outside it (LINEAR), inside it (LINEAR), and on its left edge (LINEAR), where half of each
+ * texel is the border */
+static int
+case_border(void)
+{
+   static const struct {
+      GLint filter;
+      float s0, s1;
+      unsigned char want[3];
+   } t[G21_CELLS] = {
+      {GL_NEAREST, -0.9f, -0.5f, {0, G21_FULL, 0}},
+      {GL_LINEAR, 1.5f, 1.9f, {0, G21_FULL, 0}},
+      {GL_LINEAR, 0.3f, 0.7f, {G21_FULL, 0, 0}},
+      {GL_LINEAR, 0.0f, 0.0f, {G21_FULL / 2, G21_FULL / 2, 0}},
+   };
+   static const GLfloat green[4] = {0, 1, 0, 1};
+   unsigned char texel[G21_BORDER_TEX * G21_BORDER_TEX][G21_CHANNELS];
+   GLuint tex;
+
+   for (unsigned i = 0; i < G21_BORDER_TEX * G21_BORDER_TEX; i++) {
+      texel[i][0] = texel[i][3] = G21_FULL;
+      texel[i][1] = texel[i][2] = 0;
+   }
+   p_glGenTextures(1, &tex);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, G21_BORDER_TEX, G21_BORDER_TEX, 0, GL_RGBA,
+                  GL_UNSIGNED_BYTE, texel);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+   p_glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, green);
+   p_glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+   p_glEnable(GL_TEXTURE_2D);
+   p_glClearColor(0, 0, 1, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, t[k].filter);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, t[k].filter);
+      p_glBegin(GL_QUADS);
+      p_glTexCoord2f(t[k].s0, 0.5f);
+      p_glVertex2f(cell_x(k, 0), -1);
+      p_glTexCoord2f(t[k].s1, 0.5f);
+      p_glVertex2f(cell_x(k, 1), -1);
+      p_glTexCoord2f(t[k].s1, 0.5f);
+      p_glVertex2f(cell_x(k, 1), 1);
+      p_glTexCoord2f(t[k].s0, 0.5f);
+      p_glVertex2f(cell_x(k, 0), 1);
+      p_glEnd();
+   }
+   p_glFinish();
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("border", k, t[k].want);
+   return 1;
+}
+
 /* fixed function, glPolygonMode: a quad as lines, a two-triangle strip as lines, a quad as points
  * and a filled one, a cell each, G21_PM_INSET_PX inside it */
 static int
@@ -1134,6 +1195,8 @@ main(int argc, char **argv)
       ran = case_facing(1);
    else if (!strcmp(c, "hfloat"))
       ran = case_hfloat();
+   else if (!strcmp(c, "border"))
+      ran = case_border();
    else if (!strcmp(c, "polymode"))
       ran = case_polymode();
    else if (!strcmp(c, "alphatest"))
@@ -1144,7 +1207,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex shadow flat zls dbias vtf facing twoside "
-                      "hfloat polymode alphatest clipplane pointcoord\n");
+                      "hfloat border polymode alphatest clipplane pointcoord\n");
       return 2;
    }
    err = p_glGetError();

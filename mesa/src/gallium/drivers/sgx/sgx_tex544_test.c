@@ -426,10 +426,10 @@ test_refused(void)
 {
    struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_R8G8B8A8_UNORM);
    struct sgx544_tex_state s =
-      STATE(PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_WRAP_REPEAT, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0);
+      STATE(PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER, PIPE_TEX_WRAP_REPEAT, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0);
    uint32_t t[SGX544_TEX_WORDS];
 
-   CHECK(!sgx544_tex_words_raw(&f, 16, 16, &s, BASE_VA, t), "a border wrap has a word");
+   CHECK(!sgx544_tex_words_raw(&f, 16, 16, &s, BASE_VA, t), "a mirrored border clamp has a word");
    s.wrap_s = PIPE_TEX_WRAP_REPEAT;
    CHECK(!sgx544_tex_words_raw(&f, SGX544_T1_SIZE_MAX + 1, 16, &s, BASE_VA, t),
          "a size past T1 has a word");

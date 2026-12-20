@@ -2989,15 +2989,27 @@ lower_word32_wrap(nir_builder *b, nir_instr *instr, void *data)
  * F16 (an F32 operand keeps the whole product F32).
  * data: struct border_data. */
 struct border_data {
-   const struct sgx_pipe_shader *so;
+   uint64_t border;                  /* sgx_pipe_shader's */
+   uint32_t border_lin, border_zero;
    bool mediump;
+   /* a USSE2 program's: the colours and the sizes are immediates from it, not the driver's
+    * constants; NULL for the other cores */
+   const struct sgx_usse2_spec *spec;
 };
+
+/* a LINEAR filter's border weights of a w x h texture (lower_border's keep), as SGX_K_BORDER_W
+ * holds them: per axis -size and 0.5 + size / 2 */
+static nir_def *
+border_weight_imm(nir_builder *b, const uint16_t size[2])
+{
+   return nir_imm_vec4(b, -(float)size[0], 0.5f + (float)size[0] / 2.0f, -(float)size[1],
+                       0.5f + (float)size[1] / 2.0f);
+}
 
 static bool
 lower_border(nir_builder *b, nir_instr *instr, void *data)
 {
    const struct border_data *bd = data;
-   const struct sgx_pipe_shader *so = bd->so;
 
    if (instr->type != nir_instr_type_tex)
       return false;
@@ -3006,7 +3018,7 @@ lower_border(nir_builder *b, nir_instr *instr, void *data)
    unsigned u = tex->texture_index;
    bool rect = tex->sampler_dim == GLSL_SAMPLER_DIM_RECT;
 
-   if (u >= SGX_K_BORDER_UNITS || ci < 0 || !(so->border >> (3 * u) & 7) ||
+   if (u >= SGX_K_BORDER_UNITS || ci < 0 || !(bd->border >> (3 * u) & 7) ||
        tex->is_shadow || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
        nir_tex_instr_is_query(tex) || tex->op == nir_texop_txf ||
        tex->op == nir_texop_txf_ms || tex->op == nir_texop_tg4 ||
@@ -3024,14 +3036,15 @@ lower_border(nir_builder *b, nir_instr *instr, void *data)
    }
    unsigned axes = MIN2(tex->coord_components - tex->is_array, 3);
    nir_def *sz =
-      rect ? nir_load_uniform(b, 2, 32, nir_imm_int(b, 0),
-                              .base = SGX_K_TEXSIZE + 2 * u, .range = 2,
-                              .dest_type = nir_type_float32)
-           : NULL;
+      !rect ? NULL
+      : bd->spec ? nir_imm_vec2(b, bd->spec->border_size[u][0], bd->spec->border_size[u][1])
+                 : nir_load_uniform(b, 2, 32, nir_imm_int(b, 0),
+                                    .base = SGX_K_TEXSIZE + 2 * u, .range = 2,
+                                    .dest_type = nir_type_float32);
    nir_def *out = nir_imm_false(b);
 
    for (unsigned i = 0; i < axes; i++) {
-      if (!(so->border >> (3 * u + i) & 1))
+      if (!(bd->border >> (3 * u + i) & 1))
          continue;
       nir_def *c = nir_channel(b, coord, i);
       nir_def *hi = rect ? nir_channel(b, sz, i) : nir_imm_float(b, 1.0f);
@@ -3046,17 +3059,18 @@ lower_border(nir_builder *b, nir_instr *instr, void *data)
     * coordinate, or sat(0.5 + w / 2 - |x - w / 2|) for a rectangle */
    nir_def *keep = NULL;
 
-   if ((so->border_lin >> u & 1) &&
+   if ((bd->border_lin >> u & 1) &&
        (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
         tex->op == nir_texop_txl || tex->op == nir_texop_txd)) {
       nir_def *wk =
          rect ? NULL
-              : nir_load_uniform(b, 4, 32, nir_imm_int(b, 0),
-                                 .base = SGX_K_BORDER_W + 4 * u, .range = 4,
-                                 .dest_type = nir_type_float32);
+         : bd->spec ? border_weight_imm(b, bd->spec->border_size[u])
+                    : nir_load_uniform(b, 4, 32, nir_imm_int(b, 0),
+                                       .base = SGX_K_BORDER_W + 4 * u, .range = 4,
+                                       .dest_type = nir_type_float32);
 
       for (unsigned i = 0; i < MIN2(axes, 2); i++) {
-         if (!(so->border >> (3 * u + i) & 1))
+         if (!(bd->border >> (3 * u + i) & 1))
             continue;
          nir_def *k;
 
@@ -3083,7 +3097,7 @@ lower_border(nir_builder *b, nir_instr *instr, void *data)
    nir_alu_type t = nir_alu_type_get_base_type(tex->dest_type);
    unsigned n = tex->def.num_components, bits = tex->def.bit_size;
 
-   if (so->border_zero >> u & 1) {
+   if (bd->border_zero >> u & 1) {
       nir_def *v =
          keep ? nir_fmul(b, &tex->def,
                          nir_f2fN(b, nir_replicate(b, keep, n), bits))
@@ -3092,9 +3106,13 @@ lower_border(nir_builder *b, nir_instr *instr, void *data)
       nir_def_rewrite_uses_after(&tex->def, v);
       return true;
    }
-   nir_def *bc = nir_load_uniform(
-      b, 4, 32, nir_imm_int(b, 0), .base = SGX_K_BORDER + 4 * u, .range = 4,
-      .dest_type = t == nir_type_float ? nir_type_float32 : nir_type_int32);
+   const float *col = bd->spec ? bd->spec->border_color[u] : NULL;
+   nir_def *bc =
+      col ? nir_imm_vec4(b, col[0], col[1], col[2], col[3])
+          : nir_load_uniform(b, 4, 32, nir_imm_int(b, 0), .base = SGX_K_BORDER + 4 * u,
+                             .range = 4,
+                             .dest_type = t == nir_type_float ? nir_type_float32
+                                                              : nir_type_int32);
 
    bc = nir_trim_vector(b, bc, n);
    if (t == nir_type_float)
@@ -6352,10 +6370,17 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          lod_ctl &= ~(so->plane & ~vol_ofs & BITFIELD_MASK(SGX_K_LOD_UNITS));
          dep_mip &= ~so->plane;
       }
-      if (so->border) {
+      /* (a USSE2 program's border state is its draw's, sgx544_border) */
+      const struct sgx_usse2_spec *bspec = opts.usse2 && !vertex ? &ctx->usse2_spec : NULL;
+
+      if (bspec ? bspec->border : so->border) {
          /* (compile_shader's fs_mediump, below) */
          struct border_data bd = {
-            so, opts.f16 && !vertex && !screen->core->host_tiled &&
+            .border = bspec ? bspec->border : so->border,
+            .border_lin = bspec ? bspec->border_lin : so->border_lin,
+            .border_zero = bspec ? 0 : so->border_zero,
+            .spec = bspec,
+            .mediump = opts.f16 && !vertex && !screen->core->host_tiled &&
                    nir->info.name && !strcmp(nir->info.name, "ff-fs") &&
                    !(sgx_drv_debug & SGX_DEBUG_NO_FF_MEDIUMP)};
 
@@ -7439,6 +7464,35 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 /* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
 #define SGX_SPEC_DEPTH_WORDS (1u + SGX_SPEC_TEX_UNITS)
+/* the border state a specialisation's key holds: the axes (two words) and the units filtered, then
+ * for each unit with a border axis its colour and its size */
+#define SGX_SPEC_BORDER_COLOUR_WORDS 4u
+#define SGX_SPEC_BORDER_SIZE_WORDS   2u
+#define SGX_SPEC_BORDER_WORDS \
+   (3u + SGX_SPEC_TEX_UNITS * (SGX_SPEC_BORDER_COLOUR_WORDS + SGX_SPEC_BORDER_SIZE_WORDS))
+/* a unit's axes in the border masks (s, t, r) */
+#define SGX_BORDER_AXES 3u
+#define SGX_BORDER_AXES_VAL_ALL 7u
+
+/* the border state's words, for a key or a shape; the number of words */
+static unsigned
+spec_border_words(const struct sgx_usse2_spec *spec, uint32_t *w)
+{
+   unsigned n = 0;
+
+   w[n++] = (uint32_t)spec->border;
+   w[n++] = (uint32_t)(spec->border >> 32);
+   w[n++] = spec->border_lin;
+   for (unsigned u = 0; spec->border && u < SGX_SPEC_TEX_UNITS; u++) {
+      if (!(spec->border >> (SGX_BORDER_AXES * u) & SGX_BORDER_AXES_VAL_ALL))
+         continue;
+      for (unsigned c = 0; c < SGX_SPEC_BORDER_COLOUR_WORDS; c++)
+         w[n++] = fui(spec->border_color[u][c]);
+      for (unsigned k = 0; k < SGX_SPEC_BORDER_SIZE_WORDS; k++)
+         w[n++] = spec->border_size[u][k];
+   }
+   return n;
+}
 
 /* a specialisation's key: the constant buffer dwords the program read, then, for each texture unit
  * its dependent reads took, whether the unit had words and the four of them, then the blend
@@ -7482,6 +7536,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->zunpack;
    for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
       key[n_key++] = spec->compare[u];
+   n_key += spec_border_words(spec, key + n_key);
    return n_key;
 }
 
@@ -7541,7 +7596,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
 {
    uint32_t shape[SGX_SPEC_TEX_UNITS * (SPEC_KEY_TEX_MASK_WORDS + SGX_SPEC_TEX_WORDS) +
                   SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS +
-                  SGX_SPEC_DEPTH_WORDS];
+                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS];
    const uint32_t used = so->nir ? so->nir->info.textures_used[0] : 0;
    unsigned n = 0;
 
@@ -7576,6 +7631,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->zunpack;
    for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
       shape[n++] = spec->compare[u];
+   n += spec_border_words(spec, shape + n);
    return XXH64(shape, n * sizeof(*shape), 0);
 }
 
@@ -7755,6 +7811,47 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
    *not_bgra = nb;
    *tex_float = fl;
    *zunpack = z;
+}
+
+/* The border state of a USSE2 pixel program's draw: the units with a CLAMP_TO_BORDER axis (st/mesa
+ * lowers GL_CLAMP to it), their colours through the view's format and their sizes. The sampler words
+ * have no border wrap known, so the texture is clamped to its edge (sgx544_tex_words) and
+ * lower_border puts the colour in: one level's LINEAR filter by weight, anything else as NEAREST
+ * picks (so a mipmapped LINEAR one has a hard border edge). Not for a cube map (no border), an sRGB
+ * view (decoded after the sample) or a depth one: those keep the edge clamp. */
+static void
+sgx544_border(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
+              struct sgx_usse2_spec *spec)
+{
+   unsigned unit;
+
+   if (sgx_drv_debug & SGX_DEBUG_NO_BORDER)
+      return;
+   BITSET_FOREACH_SET (unit, so->nir->info.textures_used, SGX_SPEC_TEX_UNITS) {
+      const struct pipe_sampler_view *v = ctx->views[unit];
+      const struct pipe_sampler_state *ss = ctx->samplers[unit];
+
+      if (!v || !v->texture || !ss || v->target == PIPE_TEXTURE_CUBE ||
+          util_format_is_srgb(v->format) || util_format_is_depth_or_stencil(v->format))
+         continue;
+      const unsigned wrap[2] = {ss->wrap_s, ss->wrap_t};
+      const unsigned first = v->u.tex.first_level;
+      uint64_t axes = 0;
+
+      for (unsigned i = 0; i < ARRAY_SIZE(wrap); i++)
+         if (wrap[i] == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
+            axes |= BITFIELD64_BIT(i);
+      if (!axes)
+         continue;
+      spec->border |= axes << (SGX_BORDER_AXES * unit);
+      if (ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR &&
+          ss->min_img_filter == PIPE_TEX_FILTER_LINEAR &&
+          (ss->min_mip_filter == PIPE_TEX_MIPFILTER_NONE || first == v->u.tex.last_level))
+         spec->border_lin |= BITFIELD_BIT(unit);
+      memcpy(spec->border_color[unit], ss->border_color.f, sizeof(spec->border_color[unit]));
+      spec->border_size[unit][0] = u_minify(v->texture->width0, first);
+      spec->border_size[unit][1] = u_minify(v->texture->height0, first);
+   }
 }
 
 /* SGX_DEBUG=specpatch: compile the program twice with probe values of t->sig, its words
@@ -8038,7 +8135,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
    uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * (1 + SGX_SPEC_TEX_WORDS) +
                  SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS +
-                  SGX_SPEC_DEPTH_WORDS];
+                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS];
    unsigned n_key = 0;
    struct sgx_usse2_spec spec = {.values = cb, .n_values = avail, .specialised = true,
                                  .no_uniform_fold = so->spec.no_uniform_fold};
@@ -8067,6 +8164,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       }
       sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, &spec.tex_float, spec.swz,
                       &spec.zunpack, spec.compare);
+      sgx544_border(ctx, so, &spec);
    } else {
       spec.points = ctx->prim544 == SGXWS_POINTS && so->writes_psize;
       spec.point_coord = spec.points && ctx->fs && ctx->fs->point_coord544;

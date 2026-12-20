@@ -388,10 +388,11 @@ wrap_value(unsigned wrap, unsigned *out)
       return true;
    case PIPE_TEX_WRAP_CLAMP_TO_EDGE:
    case PIPE_TEX_WRAP_CLAMP:
+   case PIPE_TEX_WRAP_CLAMP_TO_BORDER: /* (the pixel program puts the border in: sgx544_border) */
       *out = SGX544_T0_WRAP_VAL_CLAMP;
       return true;
    default:
-      return false; /* border and the mirrored clamps: no word known */
+      return false; /* the mirrored clamps: no word known */
    }
 }
 

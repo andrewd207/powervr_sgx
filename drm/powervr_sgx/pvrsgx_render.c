@@ -212,16 +212,18 @@ static void pb_init(struct pvrsgx_pb *pb)
  * another size are refused.
  */
 /*
- * SGX544 (default 1, read at the PB's creation): the PB twice the size asked
+ * SGX544 (default 0, read at the PB's creation; 1 with sgx544_overlap 2 or 3,
+ * which are opt-in): the PB twice the size asked
  * for, its pages in two halves that render scenes take in turn, so that the
  * TA of one scene can run while the 3D of the scene before it still reads its
  * own half (docs/porting/ta-3d-overlap.md, stage a). Each scene's free-list
  * load names its half's pages and thresholds; the DPM's registers are the
  * same ones either way.
  */
-static unsigned int pvrsgx_sgx544_pb_halves = 1;
+#define PVRSGX_PB_HALVES_DEFAULT	0u	/* one PB: the overlap modes that need halves are opt-in */
+static unsigned int pvrsgx_sgx544_pb_halves = PVRSGX_PB_HALVES_DEFAULT;
 module_param_named(sgx544_pb_halves, pvrsgx_sgx544_pb_halves, uint, 0444);
-MODULE_PARM_DESC(sgx544_pb_halves, "SGX544: the parameter buffer twice the size, in two halves that render scenes alternate between (default 1, which sgx544_overlap 2 and 3 need; 0: one PB, every scene the whole of it)");
+MODULE_PARM_DESC(sgx544_pb_halves, "SGX544: the parameter buffer twice the size, in two halves that render scenes alternate between (default 0: one PB, every scene the whole of it; 1 is what sgx544_overlap 2 and 3 need, opt-in until the intermittent TA-finish hang is root-caused)");
 
 static struct pvrsgx_pb *pb_create(struct pvrsgx_device *sdev, u32 req_pages)
 {

@@ -7505,7 +7505,7 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 }
 
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
-#define SGX_SPEC_BLEND_WORDS 9u
+#define SGX_SPEC_BLEND_WORDS 10u
 /* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert, tex_float,
  * point_coord, point_replace, point_lower_left, clip_planes, point_vp) */
 #define SGX_SPEC_FLAG_WORDS  (9u + SGX_SPEC_POINT_VP_WORDS)
@@ -7570,6 +7570,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->blend.alpha_dst;
    key[n_key++] = spec->blend.colour;
    key[n_key++] = spec->blend.keep;
+   key[n_key++] = spec->blend.logicop;
    key[n_key++] = spec->srgb;
    key[n_key++] = spec->not_bgra;
    key[n_key++] = spec->points;
@@ -7666,6 +7667,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->blend.alpha_dst;
    shape[n++] = spec->blend.colour;
    shape[n++] = spec->blend.keep;
+   shape[n++] = spec->blend.logicop;
    shape[n++] = spec->srgb;
    shape[n++] = spec->not_bgra;
    shape[n++] = spec->points;
@@ -7770,7 +7772,7 @@ bool
 sgx544_blend_options(const struct sgx_context *ctx, struct sgx2_blend *b)
 {
    memset(b, 0, sizeof(*b));
-   if (!ctx->blend || ctx->blend->base.logicop_enable)
+   if (!ctx->blend)
       return false;
    const struct pipe_rt_blend_state *rt = &ctx->blend->base.rt[sgx_blend_rt(ctx->blend, 0)];
    /* a colour mask keeping some channels: the epilogue merges the tile's into them */
@@ -7780,8 +7782,16 @@ sgx544_blend_options(const struct sgx_context *ctx, struct sgx2_blend *b)
              (kept & PIPE_MASK_G ? SGX2_BLEND_KEEP_G_FLAG : 0) |
              (kept & PIPE_MASK_R ? SGX2_BLEND_KEEP_R_FLAG : 0) |
              (kept & PIPE_MASK_A ? SGX2_BLEND_KEEP_A_FLAG : 0);
+   /* a logic op takes blending's place; COPY is the program's colour as it is */
+   const bool logicop = ctx->blend->base.logicop_enable;
+
+   if (logicop && ctx->blend->base.logicop_func != PIPE_LOGICOP_COPY) {
+      b->enable = true;
+      b->logicop = ctx->blend->base.logicop_func + SGX2_LOGICOP_BIAS;
+      return true;
+   }
    /* ONE/ZERO with ADD leaves the program's colour as it is */
-   if (!rt->blend_enable ||
+   if (!rt->blend_enable || logicop ||
        (rt->rgb_func == PIPE_BLEND_ADD && rt->alpha_func == PIPE_BLEND_ADD &&
         rt->rgb_src_factor == PIPE_BLENDFACTOR_ONE &&
         rt->rgb_dst_factor == PIPE_BLENDFACTOR_ZERO &&

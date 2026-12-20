@@ -21,6 +21,8 @@
  *             green stays hidden, and a stencil-EQUAL blue quad lands only where it wrote
  *   border    CLAMP_TO_BORDER: outside the texture is the border colour, inside the texture, with
  *             NEAREST and LINEAR filters, and LINEAR is half of each on the edge
+ *   logicop   glLogicOp: all sixteen, four at a time, over a clear colour, and one with a colour
+ *             mask
  *   polymode  glPolygonMode: GL_LINE draws a quad's outline with no diagonal and a triangle
  *             strip's with it, GL_POINT its corners alone, and GL_FILL again fills
  *   dbias     the depth-bias probe: prints which of two quads wins per cell and depth step
@@ -75,6 +77,8 @@
 #define G21_DBIAS_SLOPE  0.0625f
 #define G21_DBIAS_UNITS  64.0f
 #define G21_DBIAS_FACTOR 4.0f
+/* the logic op case: how many ops there are */
+#define G21_LOP_OPS 16
 /* the border case's texture, a square */
 #define G21_BORDER_TEX 4
 /* the polygon mode case: how far inside its cell each quad is, a point's size and how near an edge
@@ -125,6 +129,8 @@
    X(void, glColor3f, (GLfloat, GLfloat, GLfloat))                                             \
    X(void, glShadeModel, (GLenum))                                                             \
    X(void, glPolygonMode, (GLenum, GLenum))                                                    \
+   X(void, glLogicOp, (GLenum))                                                                \
+   X(void, glColorMask, (GLboolean, GLboolean, GLboolean, GLboolean))                          \
    X(void, glEnableClientState, (GLenum))                                                      \
    X(void, glDisableClientState, (GLenum))                                                     \
    X(void, glVertexPointer, (GLint, GLenum, GLsizei, const void *))                            \
@@ -1048,6 +1054,48 @@ drawn_near(const unsigned char *px, int x, int y)
    return 0;
 }
 
+/* fixed function, glLogicOp: a quad a cell, every op in turn, its colour's bytes G21_LOP_SRC over a
+ * clear to G21_LOP_DST; GL_CLEAR to GL_SET are 0x1500 to 0x150f, in the order GL's table 4.2 lists
+ * them, so the wanted bits are worked out from the table. Then GL_XOR with green masked off. */
+static int
+case_logicop(void)
+{
+   /* GL's result for (source, destination) bits 00, 01, 10, 11, from GL_CLEAR on, as bits 0 to 3 */
+   static const unsigned char table[G21_LOP_OPS] = {0x0, 0x8, 0x4, 0xc, 0x2, 0xa, 0x6, 0xe,
+                                                    0x1, 0x9, 0x5, 0xd, 0x3, 0xb, 0x7, 0xf};
+   static const unsigned char src[3] = {0xcc, 0xf0, 0x33}, dst[3] = {0xaa, 0x3c, 0x0f};
+
+   p_glEnable(GL_COLOR_LOGIC_OP);
+   p_glClearColor((float)dst[0] / G21_FULL, (float)dst[1] / G21_FULL, (float)dst[2] / G21_FULL, 1);
+   p_glColor3f((float)src[0] / G21_FULL, (float)src[1] / G21_FULL, (float)src[2] / G21_FULL);
+   for (unsigned op = 0; op <= G21_LOP_OPS; op += G21_CELLS) {
+      const int masked = op == G21_LOP_OPS;
+
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glColorMask(1, !masked, 1, 1);
+      for (unsigned k = 0; k < G21_CELLS; k++) {
+         p_glLogicOp(masked ? GL_XOR : GL_CLEAR + op + k);
+         facing_quad(k, 1);
+      }
+      p_glColorMask(1, 1, 1, 1);
+      p_glFinish();
+      for (unsigned k = 0; k < G21_CELLS; k++) {
+         const unsigned char f = table[masked ? GL_XOR - GL_CLEAR : op + k];
+         unsigned char want[3] = {0, 0, 0};
+         char what[32];
+
+         for (unsigned c = 0; c < 3; c++)
+            for (unsigned bit = 0; bit < 8; bit++)
+               want[c] |= (f >> ((src[c] >> bit & 1) << 1 | (dst[c] >> bit & 1)) & 1) << bit;
+         if (masked)
+            want[1] = dst[1];
+         snprintf(what, sizeof(what), masked ? "logicop masked" : "logicop 0x%x", GL_CLEAR + op + k);
+         check_cell(what, k, want);
+      }
+   }
+   return 1;
+}
+
 /* fixed function, a 4x4 red texture with a green border, a cell each: all outside it (NEAREST),
  * all outside it (LINEAR), inside it (LINEAR), and on its left edge (LINEAR), where half of each
  * texel is the border */
@@ -1197,6 +1245,8 @@ main(int argc, char **argv)
       ran = case_hfloat();
    else if (!strcmp(c, "border"))
       ran = case_border();
+   else if (!strcmp(c, "logicop"))
+      ran = case_logicop();
    else if (!strcmp(c, "polymode"))
       ran = case_polymode();
    else if (!strcmp(c, "alphatest"))
@@ -1207,7 +1257,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex shadow flat zls dbias vtf facing twoside "
-                      "hfloat border polymode alphatest clipplane pointcoord\n");
+                      "hfloat border logicop polymode alphatest clipplane pointcoord\n");
       return 2;
    }
    err = p_glGetError();

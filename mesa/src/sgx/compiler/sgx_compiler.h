@@ -131,7 +131,11 @@ struct sgx2_blend {
    /* the bytes of the packed colour the draw leaves as the tile has them (its colour mask):
     * SGX2_BLEND_KEEP_*_FLAG, 0 for none. With no blending the factors are ONE and ZERO. */
    uint8_t keep;
+   /* glLogicOp: the op's number (enum pipe_logicop's, not GL's order) +
+    * SGX2_LOGICOP_BIAS, the functions, factors and colour then unread; 0 for none */
+   uint8_t logicop;
 };
+#define SGX2_LOGICOP_BIAS 1u
 
 struct sgx_compile_options {
    const struct sgx_layout *layout; /* NULL: the compiler's own numbering */

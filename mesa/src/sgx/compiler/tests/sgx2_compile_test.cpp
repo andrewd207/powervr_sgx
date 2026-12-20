@@ -14,6 +14,8 @@
  * run on the hardware, with the quote beside it.
  */
 
+#include <sstream>
+#include <map>
 #include <ctype.h>
 #include <functional>
 #include <stdio.h>
@@ -594,6 +596,86 @@ TEST_F(sgx2_compile_test, blend_constant_color_zero)
       "sopwm r0, pa0, pa0 [skipinv mask=8 c1=one c2=zero]\n"
       "sopwm r1, pa0, o0 [skipinv mask=8 c1=zero c2=zero]\n"
       "sop2 o0, r0, r1 [skipinv end_guess c1=one c2=one a1=one a2=one]\n"));
+}
+
+/* what a logic op's epilogue leaves in o0, its bitwise instructions run over registers that start as
+ * pa0 = colour and o0 = tile; ended says whether its last one, and no other, ends the program */
+static uint32_t
+run_logicop(const std::string &tail, uint32_t colour, uint32_t tile, bool *ended)
+{
+   std::map<std::string, uint32_t> r = {{"pa0", colour}, {"o0", tile}};
+   std::istringstream lines(tail);
+   std::string line;
+   unsigned ends = 0;
+   bool last_ends = false;
+
+   while (std::getline(lines, line)) {
+      std::string opc, d, a, b;
+      std::istringstream w(line.substr(0, line.find('[')));
+
+      w >> opc >> d >> a >> b;
+      auto value = [&](std::string o) {
+         if (!o.empty() && o.back() == ',')
+            o.pop_back();
+         if (!o.empty() && o[0] == '#')
+            return (uint32_t)std::stoll(o.substr(1), nullptr, 0);
+         EXPECT_TRUE(r.count(o)) << o << " read before it is written: " << line;
+         return r[o];
+      };
+      d.pop_back();
+      last_ends = line.find("end_guess") != std::string::npos;
+      ends += last_ends;
+      if (opc == "limm") {
+         r[d] = value(a);
+         continue;
+      }
+      const bool inv = opc.size() > 4 && opc.substr(opc.size() - 4) == ".inv";
+      const uint32_t x = value(a), y = inv ? ~value(b) : value(b);
+
+      opc = opc.substr(0, opc.find('.'));
+      EXPECT_TRUE(opc == "and" || opc == "or" || opc == "xor") << line;
+      r[d] = opc == "and" ? x & y : opc == "or" ? x | y : x ^ y;
+   }
+   *ended = last_ends && ends == 1;
+   return r["o0"];
+}
+
+/* glLogicOp: each op's number is its truth table over the colour's 1100 and the tile's 1010, and a
+ * colour mask keeps the tile's bytes */
+TEST_F(sgx2_compile_test, logicop_truth_tables)
+{
+   const uint32_t src = 0xcccccccc, dst = 0xaaaaaaaa;
+   static const struct {
+      uint8_t keep;
+      uint32_t kept;
+   } masks[] = {
+      {0, 0},
+      {SGX2_BLEND_KEEP_A_FLAG, 0xff000000},
+      {SGX2_BLEND_KEEP_B_FLAG | SGX2_BLEND_KEEP_R_FLAG, 0x00ff00ff},
+   };
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   nir_shader *base = b.shader;
+
+   for (unsigned op = 0; op < 16; op++) {
+      for (const auto &m : masks) {
+         b.shader = nir_shader_clone(NULL, base);
+         extra_opts.blend = {};
+         extra_opts.blend.enable = true;
+         extra_opts.blend.logicop = op + SGX2_LOGICOP_BIAS;
+         extra_opts.blend.keep = m.keep;
+         ASSERT_TRUE(compile()) << out.log;
+         const std::string t = text(), head = blend_body("");
+         ASSERT_EQ(t.substr(0, head.size()), head);
+         bool ended = false;
+         const uint32_t got = run_logicop(t.substr(head.size()), src, dst, &ended);
+
+         EXPECT_EQ(got, ((op * 0x11111111u) & ~m.kept) | (dst & m.kept))
+            << "op " << op << " keep " << (unsigned)m.keep << "\n" << t;
+         EXPECT_TRUE(ended) << t;
+         ralloc_free(b.shader);
+      }
+   }
+   b.shader = base;
 }
 
 /* a colour mask keeping green and alpha, no blending: the products are the colour and

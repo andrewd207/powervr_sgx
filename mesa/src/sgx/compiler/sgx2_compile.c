@@ -10664,6 +10664,100 @@ s2_blend_sop2(struct util_dynarray *code, struct sgx2_isa_src src1,
                               sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
 }
 
+/* a logic op's two operands and result, as bit patterns over (source, destination): the op's number
+ * (enum pipe_logicop's) is its own truth table, COPY the source's 1100 and NOOP
+ * the destination's 1010 */
+struct s2_logicop {
+   uint8_t opc;       /* enum sgx2_isa_opc: and, or or xor */
+   bool inv_b;        /* the second operand inverted */
+   bool tile_first;   /* the tile is the first operand, the colour the second */
+   bool same;         /* both operands are the first one */
+   bool invert;       /* the result inverted, by a second instruction */
+};
+#define S2_LOGICOP_COUNT 16u
+/* the packed colour's bytes, B to A (SGX2_BLEND_KEEP_*_FLAG's order) */
+#define S2_LOGICOP_BYTES     4u
+#define S2_LOGICOP_BYTE_BITS 8u
+#define S2_LOGICOP_BYTE_MASK 0xffu
+static const struct s2_logicop s2_logicops[S2_LOGICOP_COUNT] = {
+   {.opc = SGX2_ISA_OPC_XOR, .same = true},                         /* CLEAR */
+   {.opc = SGX2_ISA_OPC_OR, .invert = true},                        /* NOR */
+   {.opc = SGX2_ISA_OPC_AND, .inv_b = true, .tile_first = true},    /* AND_INVERTED */
+   {.opc = SGX2_ISA_OPC_OR, .same = true, .invert = true},          /* COPY_INVERTED */
+   {.opc = SGX2_ISA_OPC_AND, .inv_b = true},                        /* AND_REVERSE */
+   {.opc = SGX2_ISA_OPC_OR, .tile_first = true, .same = true, .invert = true}, /* INVERT */
+   {.opc = SGX2_ISA_OPC_XOR},                                       /* XOR */
+   {.opc = SGX2_ISA_OPC_AND, .invert = true},                       /* NAND */
+   {.opc = SGX2_ISA_OPC_AND},                                       /* AND */
+   {.opc = SGX2_ISA_OPC_XOR, .inv_b = true},                        /* EQUIV */
+   {.opc = SGX2_ISA_OPC_OR, .tile_first = true, .same = true},      /* NOOP */
+   {.opc = SGX2_ISA_OPC_OR, .inv_b = true, .tile_first = true},     /* OR_INVERTED */
+   {.opc = SGX2_ISA_OPC_OR, .same = true},                          /* COPY */
+   {.opc = SGX2_ISA_OPC_OR, .inv_b = true},                         /* OR_REVERSE */
+   {.opc = SGX2_ISA_OPC_OR},                                        /* OR */
+   {.opc = SGX2_ISA_OPC_XOR, .inv_b = true, .same = true},          /* SET */
+};
+
+/* one bitwise instruction of the epilogue: dst = a OP b, or a OP ~b */
+static void
+s2_blend_bitwise(struct util_dynarray *code, enum sgx2_isa_opc opc, bool inv_b,
+                 struct sgx2_isa_src dst, struct sgx2_isa_src a, struct sgx2_isa_src b, bool end)
+{
+   struct sgx2_isa_instr in = {.opc = opc};
+
+   in.skipinv = true;
+   in.inv = inv_b;
+   in.end_guess = end;
+   in.dst.file = dst.file;
+   in.dst.num = dst.num;
+   in.src[1] = a;
+   in.src[2] = b;
+   util_dynarray_append_typed(code, uint64_t, sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
+}
+
+/* glLogicOp: the packed colour in pa0 and the tile's in o0 combined bit by bit into o0, the bytes a
+ * colour mask keeps (keep) left as the tile has them */
+static bool
+s2_emit_logicop(struct s2_ctx *s, struct util_dynarray *code, unsigned op, uint8_t keep)
+{
+   const struct sgx2_isa_src colour = {.file = SGX2_ISA_FILE_PA, .num = S2_BLEND_COLOUR_PA};
+   const struct sgx2_isa_src tile = {.file = SGX2_ISA_FILE_O, .num = S2_COLOUR_O_REG};
+   const struct sgx2_isa_src result = {.file = SGX2_ISA_FILE_R, .num = S2_BLEND_SRC_PRODUCT_REG};
+   const struct sgx2_isa_src mask = {.file = SGX2_ISA_FILE_R, .num = S2_BLEND_DST_PRODUCT_REG};
+   const struct sgx2_isa_src zero = {.file = SGX2_ISA_FILE_IMM, .num = 0};
+
+   if (op >= S2_LOGICOP_COUNT) {
+      sgx_fail(s->c, "USSE2: logic op %u is not supported", op);
+      return false;
+   }
+   const struct s2_logicop *l = &s2_logicops[op];
+   const struct sgx2_isa_src a = l->tile_first ? tile : colour;
+   const struct sgx2_isa_src b = l->same ? a : l->tile_first ? colour : tile;
+   const struct sgx2_isa_src out = keep ? result : tile;
+
+   if (keep || l->invert)
+      s->n_temps = MAX2(s->n_temps, S2_BLEND_PRODUCT_TEMPS);
+   s2_blend_bitwise(code, l->opc, l->inv_b, l->invert ? result : out, a, b, !keep && !l->invert);
+   /* (not is xor.inv with 0: s2_invert) */
+   if (l->invert)
+      s2_blend_bitwise(code, SGX2_ISA_OPC_XOR, true, out, result, zero, !keep);
+   if (!keep)
+      return true;
+   struct sgx2_isa_instr in = {.opc = SGX2_ISA_OPC_LIMM};
+
+   in.skipinv = true;
+   in.dst.file = mask.file;
+   in.dst.num = mask.num;
+   for (unsigned k = 0; k < S2_LOGICOP_BYTES; k++)
+      if (!(keep >> k & 1))
+         in.imm |= S2_LOGICOP_BYTE_MASK << (k * S2_LOGICOP_BYTE_BITS);
+   util_dynarray_append_typed(code, uint64_t, sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
+   s2_blend_bitwise(code, SGX2_ISA_OPC_AND, false, result, result, mask, false);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_AND, true, mask, tile, mask, false);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_OR, false, tile, result, mask, true);
+   return true;
+}
+
 /* Append the blend epilogue to the pixel program: the program's colour is
  * in pa0 and the tile's in o0, and the epilogue ends in o0. */
 static bool
@@ -10671,6 +10765,8 @@ s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
 {
    struct sgx2_blend b = s->c->opts->blend;
 
+   if (b.logicop)
+      return s2_emit_logicop(s, code, b.logicop - SGX2_LOGICOP_BIAS, b.keep);
    if (b.rgb_func >= SGX2_BLEND_FUNC_COUNT ||
        b.alpha_func >= SGX2_BLEND_FUNC_COUNT ||
        b.rgb_src >= SGX2_BLEND_FACTOR_MAX ||

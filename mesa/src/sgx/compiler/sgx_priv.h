@@ -319,6 +319,7 @@ struct nir_tex_instr *sgx2_pds_merge_pick(const struct sgx_ctx *c, struct nir_fu
                                           struct sgx2_pds_merge *m);
 /* a pixel program of several reads that computes with a texel: all dependent (sgx2_compile.c) */
 bool sgx2_two_reads_in_arithmetic(const struct sgx_ctx *c, struct nir_function_impl *impl);
+bool sgx2_reads_a_cube(const struct sgx_ctx *c, struct nir_function_impl *impl);
 int sgx_finish_program(struct sgx_ctx *c, struct sgx_shader *out);
 /* the uniform component numbers that name a hoisted value (sgx2_hoist_uniforms): value j is
  * SGX_HOIST_K_BASE + j, past every real component */
@@ -489,6 +490,9 @@ enum sgx_debug2 {
    /* USSE2: the moves that make a dependent read's coordinate skip a quad's uncovered pixels, as
     * before: its level is wrong along triangle edges (s2_mark_helpers) */
    SGX_DBG2_NO_HELPERS = BITFIELD64_BIT(27),
+   /* USSE2: a cube map read at a varying is the PDS's, as before: its level is wrong along
+    * triangle edges (sgx2_reads_a_cube) */
+   SGX_DBG2_CUBE_PDS = BITFIELD64_BIT(28),
 };
 
 static inline bool

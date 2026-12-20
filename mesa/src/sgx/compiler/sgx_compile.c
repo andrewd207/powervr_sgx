@@ -8608,6 +8608,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: dead-pa reuse counts an fma's source as its whole pair, as before, not only the registers its written lanes read"},
    {"depcoordpa", SGX_DBG2_DEP_COORD_PA,
     "USSE2: a dependent read's coordinate may go to dead pa when its texel comes back in temporaries (slower on the tablet), not only to temporaries"},
+   {"cubepds", SGX_DBG2_CUBE_PDS,
+    "USSE2: a cube map read at a varying is sampled by the PDS, as before (wrong mip levels along triangle edges)"},
    {"nohelpers", SGX_DBG2_NO_HELPERS,
     "USSE2: the moves that make a dependent read's coordinate skip a quad's uncovered pixels, as before (wrong mip levels along triangle edges)"},
    {"nodeptwo", SGX_DBG2_NO_DEP_TWO,

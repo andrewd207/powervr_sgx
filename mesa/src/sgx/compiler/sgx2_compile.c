@@ -5982,6 +5982,25 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
  * comes back packed U8 (its F32 return is not known), and the move that would take its bytes is
  * wrong on the hardware (dEQP fbo.render.color.mix_*: garbage in blocks of 4 x 4). The smp returns
  * F32, so both are dependent reads. SGX_COMPILER_DEBUG2=nodeptwo leaves them to the PDS. */
+/*
+ * Whether a pixel program reads a cube map at a varying as it is. The PDS can sample one, but it
+ * takes a wrong mip level in the 2 x 2 pixels a triangle's edge crosses (hardware 2026-12-20,
+ * dEQP basic_texsubimage2d.*_cube); the smp, whose uncovered pixels have their coordinates
+ * (s2_mark_helpers), is right, so such a read is made dependent, and the others beside it.
+ */
+bool
+sgx2_reads_a_cube(const struct sgx_ctx *c, nir_function_impl *impl)
+{
+   if (c->stage != MESA_SHADER_FRAGMENT || sgx_debug2(c, SGX_DBG2_CUBE_PDS))
+      return false;
+   nir_foreach_block (blk, impl)
+      nir_foreach_instr (instr, blk)
+         if (instr->type == nir_instr_type_tex &&
+             nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+            return true;
+   return false;
+}
+
 bool
 sgx2_two_reads_in_arithmetic(const struct sgx_ctx *c, nir_function_impl *impl)
 {
@@ -11777,7 +11796,7 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
       }
 
    s.all_dep = c->opts->dep_force || c->opts->tex_float || s2_any_computed_coord(impl) ||
-               sgx2_two_reads_in_arithmetic(c, impl);
+               sgx2_two_reads_in_arithmetic(c, impl) || sgx2_reads_a_cube(c, impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
    s.dep_pa0_ok = s2_no_input_after_tex(impl);
    s2_plan_pds_merge(&s, impl);

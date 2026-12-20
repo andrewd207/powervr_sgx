@@ -2596,8 +2596,24 @@ TEST_F(sgx2_compile_test, texture_single_channel_as_colour_converts)
 
 /* textureCube(s, v) with a vec3 varying: the PDS samples the whole coordinate (round 47), the
  * program is the same single move, and the iteration is marked as a cube's */
+/* a cube map read at a varying is a dependent read, its mip level from the quad's coordinates */
+TEST_F(sgx2_compile_test, texture_cube_at_a_varying_is_a_dependent_read)
+{
+   nir_variable *v = varying("dir", 3, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_CUBE, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   colour(tex_of(b, smp, nir_load_var(&b, v)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_NE(text().find("smp.3d"), std::string::npos) << text();
+   EXPECT_EQ(out.dep_tex_read, 1u);
+   EXPECT_EQ(out.n_samples, 0u);
+}
+
 TEST_F(sgx2_compile_test, texture_cube_sample_is_colour_move)
 {
+   extra_opts.debug2 |= SGX_DBG2_CUBE_PDS;
    nir_variable *dir = varying("dir", 3, VARYING_SLOT_VAR0);
    nir_variable *smp = var(nir_var_uniform,
       glsl_sampler_type(GLSL_SAMPLER_DIM_CUBE, false, false, GLSL_TYPE_FLOAT), "t", -1);

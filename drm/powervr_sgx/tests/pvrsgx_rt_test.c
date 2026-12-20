@@ -257,6 +257,18 @@ static void rt_test_pb_release_wrong(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, own_check(d));
 }
 
+/* A release that returns nothing, as with a state that isn't whole: links and count are right. */
+static void rt_test_pb_release_none(struct kunit *test)
+{
+	struct own_dpm *d = own_new(test);
+
+	KUNIT_EXPECT_EQ(test, own_ta(d, 1), 0);
+	d->pb_state = OWN_NONE;
+	KUNIT_EXPECT_EQ(test, own_ta(d, 2), 0);
+	KUNIT_EXPECT_EQ(test, pvrsgx_pb_release_run(&own_ops, d, OWN_PB_STATE, OWN_TA_STATE), 0);
+	KUNIT_EXPECT_STREQ(test, own_check(d), "lacks pages of an ended scene");
+}
+
 /* The other faults of a list. */
 static void rt_test_pb_list_check(struct kunit *test)
 {
@@ -275,6 +287,7 @@ static void rt_test_pb_list_check(struct kunit *test)
 static struct kunit_case pvrsgx_rt_test_cases[] = {
 	KUNIT_CASE(rt_test_pb_release),
 	KUNIT_CASE(rt_test_pb_release_wrong),
+	KUNIT_CASE(rt_test_pb_release_none),
 	KUNIT_CASE(rt_test_pb_list_check),
 	KUNIT_CASE(rt_test_720x480_1x),
 	KUNIT_CASE(rt_test_720x480_4x),

@@ -306,10 +306,19 @@ b0 off; 0x063c = 3; 0x06a4 = 1; wait for EVENT_STATUS b0; 0x4a58 back; 0x063c = 
 | clear | 0x0694 = 2 | cleared |
 | load N+1's | 0x062c = N+1's page, 0x0694 = 4 | loaded |
 
-The hand-over then moves N+1's state as before, now to the buffer's own page
-(`pvrsgx_pb_state_va()`), since N's job may be freed before its pages are returned. One run so
-far, with 600 pages and N's own page: 105 right frames, no bad check, at most 168 pages in use.
-220 pages, the buffer's page and the swap inside `scene_oom_wait()` have not run.
+The hand-over then moves N+1's state as before, and the driver copies it to the buffer's own page
+(`pvrsgx_pb_state_va()`, `scene_state_keep()`), since N's job may be freed before its pages are
+returned.
+
+The move's store can't write that page itself. It writes only the first two words of the state;
+the other 24 (the last at word 33) are from the TA's stores, in the scene's own page. A build
+whose hand-over stored to the buffer's page returned two pages a scene: every frame was right
+and links, count and ownership were too, while the pages in use rose until the reserve made the
+next scene wait. The check now also wants no page in use but the new scene's.
+
+With that, 600, 220 and 200 pages: 105 right frames each, 105 checks, none bad, at most 168
+pages in use. 220 and 200 had hung every time. The swap inside `scene_oom_wait()` has not run:
+it stores a state whose scene may have had no store before.
 *Shown wrong by:* a page of N+1 on the list; a count that doesn't fall by N's pages; a wait
 that times out; a wrong frame of N+1 (its state came back damaged).
 

@@ -162,8 +162,9 @@ struct pvrsgx_pb_list {
 
 /*
  * What is wrong with the list, or NULL. It must reach its end with no page twice and none outside
- * the PB; the pages not on it must be as many as @used; and it may not have a page the scene
- * just binned took. A release of the wrong scene's pages breaks only the last of these.
+ * the PB; the pages not on it must be as many as @used; it may not have a page the scene
+ * just binned took, and no others may be in use. A release of the wrong scene's pages breaks
+ * only the third of these, one that returns too few only the last.
  */
 const char *pvrsgx_pb_list_check(struct pvrsgx_pb_list *l);
 
@@ -194,6 +195,7 @@ int pvrsgx_pb_release_run(const struct pvrsgx_pb_release_ops *ops, void *priv, u
  * VM that has the PB; a scene's own state page may be gone by then.
  */
 u32 pvrsgx_pb_state_va(const struct pvrsgx_pb *pb);
+u32 *pvrsgx_pb_state_cpu(const struct pvrsgx_pb *pb);
 /* The pages and thresholds of half @half of @pb (the whole PB when it has no halves). */
 void pvrsgx_pb_range(const struct pvrsgx_pb *pb, u32 half, struct pvrsgx_pb_range *r);
 

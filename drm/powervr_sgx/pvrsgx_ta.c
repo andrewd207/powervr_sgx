@@ -2589,9 +2589,7 @@ static int scene_dpm_move(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta, 
 	int err;
 
 	ta_wr(sdev, SGX544_TA_DPM_SLOT, slot);
-	/* (the one list's: in the PB, for this scene's release after its 3D) */
-	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE,
-	      ta->pb->one_list ? pvrsgx_pb_state_va(ta->pb) : kobj_va(ta->state));
+	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
 	/* clear, b0 toggled */
 	ta_wr(sdev, SGX544_TA_DPM_SLOT, slot ^ SGX544_TA_DPM_SLOT_RUN_FLAG);
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_STATE_VAL);
@@ -2624,6 +2622,31 @@ static int scene_dpm_move(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta, 
 	ta_wr(sdev, SGX544_TA_DPM_065C, SGX544_TA_DPM_065C_OFF_VAL);
 	drm_dbg(&sdev->base, "ta: DPM state moved to the 3D\n");
 	return 0;
+}
+
+/*
+ * The scene's DPM state, kept in the PB for its release after its 3D, when its own page may be
+ * gone. A copy by the CPU: the move's store writes the first two words alone, the others are
+ * from the TA's stores, and a release with those two returns two pages.
+ */
+#define SGX544_TA_DPM_STATE_COPY_WORDS	64u	/* every scene so far has its last at word 33 */
+static void scene_state_keep(struct pvrsgx_device *sdev, const struct pvrsgx_ta_ctx *ta)
+{
+	const u32 *from = kobj_cpu(ta->state);
+	u32 *to = pvrsgx_pb_state_cpu(ta->pb);
+
+	for (u32 i = 0; i < SGX544_TA_DPM_STATE_COPY_WORDS; i++)
+		WRITE_ONCE(to[i], READ_ONCE(from[i]));
+	wmb();	/* in memory before the DPM is told to load it */
+	if (!READ_ONCE(pvrsgx_sgx544_ovl_list_check))
+		return;
+	for (u32 i = SGX544_TA_DPM_STATE_COPY_WORDS; i < SGX544_TA_STATE_BYTES / sizeof(u32); i++) {
+		if (!READ_ONCE(from[i]))
+			continue;
+		sgx544_ovl_list_stats[LIST_STAT_BAD]++;
+		drm_err_ratelimited(&sdev->base, "ta: the DPM state has word %u, past the part kept\n", i);
+		break;
+	}
 }
 
 /* sgx544_ovl_slots: 0x0630 b1 names the slot that has this scene's state, for its 3D. */
@@ -2781,6 +2804,8 @@ static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 		if (err)
 			return err;
 	}
+	if (job->transfer.ta->pb->one_list)
+		scene_state_keep(sdev, job->transfer.ta);
 	scene_slot_3d(sdev, job->transfer.ta);
 	if (rd & SGX544_TA_RENDER_DPM_MASTER_FLAG)
 		ta_wr(sdev, SGX544_MASTER_4800, sgx_rd(sdev, SGX544_MASTER_4800) | SGX544_MASTER_4800_B31_FLAG);

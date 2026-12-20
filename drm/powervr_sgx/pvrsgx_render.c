@@ -170,7 +170,7 @@ bool pvrsgx_pb_list_due(u32 pages, u32 used, u32 scenes)
 
 const char *pvrsgx_pb_list_check(struct pvrsgx_pb_list *l)
 {
-	u32 total = l->last - l->first + 1;
+	u32 total = l->last - l->first + 1, k;
 
 	bitmap_zero(l->seen, total);
 	l->page = l->head;
@@ -188,11 +188,14 @@ const char *pvrsgx_pb_list_check(struct pvrsgx_pb_list *l)
 	if (total - l->pages != l->used)
 		return "and the count disagree";
 	/* the scene took the pages up to the head */
-	for (u32 k = 0; k < l->order_pages && l->order[k] != l->head; k++) {
+	for (k = 0; k < l->order_pages && l->order[k] != l->head; k++) {
 		l->page = l->order[k];
 		if (test_bit(l->page - l->first, l->seen))
 			return "has a page of the scene just binned";
 	}
+	/* (it can take more than the list had, when a release comes in the middle) */
+	if (k < l->order_pages && l->used != k)
+		return "lacks pages of an ended scene";
 	return NULL;
 }
 
@@ -211,6 +214,11 @@ int pvrsgx_pb_release_run(const struct pvrsgx_pb_release_ops *ops, void *priv, u
 u32 pvrsgx_pb_state_va(const struct pvrsgx_pb *pb)
 {
 	return kobj_va(pb->freelist) + FREELIST_BYTES - PAGE_SIZE;
+}
+
+u32 *pvrsgx_pb_state_cpu(const struct pvrsgx_pb *pb)
+{
+	return (u32 *)kobj_cpu(pb->freelist) + (FREELIST_BYTES - PAGE_SIZE) / sizeof(u32);
 }
 
 /* The PB's free list and descriptor as new: at creation, and after a reset (pb_rearm). */

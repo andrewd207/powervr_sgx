@@ -2783,6 +2783,32 @@ TEST_F(sgx2_fs_dep_test, coordinate_over_its_varying_pair)
    EXPECT_EQ(out.n_code, FS_DEP_WORDS) << s;
 }
 
+/* atan's select between x and 1 / x is arithmetic: the reciprocal of 0.0 is clamped to the
+ * largest float, or 0 times it is NaN (hardware 2026-12-19, dEQP random.trigonometric) */
+TEST_F(sgx2_compile_test, select_of_a_reciprocal_is_finite)
+{
+   nir_def *x = nir_load_var(&b, varying("x", 4, VARYING_SLOT_VAR0));
+
+   colour(nir_bcsel(&b, nir_flt(&b, nir_imm_vec4(&b, 1, 1, 1, 1), nir_fabs(&b, x)),
+                    nir_frcp(&b, x), x));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+   EXPECT_NE(s.find("fmin"), std::string::npos) << s;
+   EXPECT_NE(s.find("fmax"), std::string::npos) << s;
+}
+
+/* an arm no reciprocal feeds is not clamped */
+TEST_F(sgx2_compile_test, select_of_finite_arms_is_not_clamped)
+{
+   nir_def *x = nir_load_var(&b, varying("x", 4, VARYING_SLOT_VAR0));
+
+   colour(nir_bcsel(&b, nir_flt(&b, nir_imm_vec4(&b, 1, 1, 1, 1), nir_fabs(&b, x)),
+                    nir_fmul_imm(&b, x, 0.25), x));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+   EXPECT_EQ(s.find("fmin"), std::string::npos) << s;
+}
+
 /* the lines from the program's first up to its dependent read that have skipinv and write pa0 */
 static unsigned
 skipped_coordinate_writes(const std::string &s)

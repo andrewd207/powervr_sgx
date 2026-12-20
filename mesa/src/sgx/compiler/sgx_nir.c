@@ -8,6 +8,7 @@
  * the NIR lowering pipeline that runs before instruction selection.
  */
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4768,8 +4769,8 @@ usse2_ftrunc_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 /* USSE2: a select on a float boolean as arithmetic, c * a + (1 - c) * b, with
  * c made exactly 1.0 or 0.0 first (sne against zero: the testmask's 1.0 /
  * 0.0, usse2-isa.md). It is exact for finite a and b: c = 1 gives a + 0 * b,
- * c = 0 gives 0 * a + b; an infinite or NaN arm leaks into the other. The
- * backend has no select yet (the class 0x05 and 0x07 selects' writes are
+ * c = 0 gives 0 * a + b; an infinite arm is clamped (usse2_finite_arm), and a
+ * NaN leaks into the other. The backend has no select yet (the class 0x05 and 0x07 selects' writes are
  * not decoded, usse2-isa.md). */
 /* a float boolean the backend already makes exactly 1.0 or 0.0: a
  * comparison's result (testmask) */
@@ -4795,6 +4796,58 @@ usse2_bool_exact(nir_def *d)
    }
 }
 
+/* how far back usse2_may_be_inf() looks */
+#define USSE2_INF_DEPTH 6u
+
+/* whether a value may be infinite because a reciprocal, a reciprocal square root or a logarithm
+ * of 0.0 went into it. (A reciprocal of one of those is 0, and so is the exponential of the
+ * logarithm's: pow(0.0, y).) */
+static bool
+usse2_may_be_inf(nir_def *d, unsigned depth)
+{
+   nir_instr *i = nir_def_instr(d);
+
+   if (!depth || i->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *a = nir_instr_as_alu(i);
+   switch (a->op) {
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_flog2:
+      return !nir_src_is_const(a->src[0].src) &&
+             !(a->op == nir_op_frcp && usse2_may_be_inf(a->src[0].src.ssa, 1));
+   case nir_op_mov:
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+   case nir_op_fneg:
+   case nir_op_fabs:
+   case nir_op_fadd:
+   case nir_op_fsub:
+   case nir_op_fmul:
+   case nir_op_ffma:
+   case nir_op_fmad:
+   case nir_op_fmin:
+   case nir_op_fmax:
+      for (unsigned k = 0; k < nir_op_infos[a->op].num_inputs; k++)
+         if (usse2_may_be_inf(a->src[k].src.ssa, depth - 1))
+            return true;
+      return false;
+   default:
+      return false;
+   }
+}
+
+/* an arm of the arithmetic select, held to the largest finite values when it may be infinite:
+ * 0.0 times an infinity is NaN, so atan(0.0), a select between x and 1 / x, was NaN */
+static nir_def *
+usse2_finite_arm(nir_builder *b, nir_def *v)
+{
+   if (!usse2_may_be_inf(v, USSE2_INF_DEPTH))
+      return v;
+   return nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, -FLT_MAX)), nir_imm_float(b, FLT_MAX));
+}
+
 static bool
 usse2_fcsel_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
@@ -4813,8 +4866,8 @@ usse2_fcsel_instr(nir_builder *b, nir_alu_instr *alu, void *data)
    nir_def *c = usse2_bool_exact(alu->src[0].src.ssa)
                    ? c0
                    : nir_sne(b, c0, nir_imm_float(b, USSE2_BOOL_FALSE_F));
-   nir_def *x = nir_ssa_for_alu_src(b, alu, 1);
-   nir_def *y = nir_ssa_for_alu_src(b, alu, 2);
+   nir_def *x = usse2_finite_arm(b, nir_ssa_for_alu_src(b, alu, 1));
+   nir_def *y = usse2_finite_arm(b, nir_ssa_for_alu_src(b, alu, 2));
    nir_def *rest = nir_fmul(b, nir_fsub(b, nir_imm_float(b, USSE2_BOOL_TRUE_F), c), y);
    nir_def_replace(&alu->def, nir_ffma(b, c, x, rest));
    return true;

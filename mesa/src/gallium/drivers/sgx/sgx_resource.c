@@ -1028,7 +1028,12 @@ sgx_resource_target(struct sgx_screen *screen, struct sgx_resource *res,
  * (sgxws_zls_pixels(w, h) * samples * 4 bytes in); FBOs and 16-bit depth
  * (stored as float32) use the same order (TEX.md section 7, H9).  A
  * host-tiled core (ht, one sample) keeps 32 x 32 blocks, row-major over the
- * padded width, each its rows in order (sgx530-host-tiling.md). */
+ * padded width, each its rows in order (sgx530-host-tiling.md), and so does
+ * the SGX544 (read on the tablet with tests/sgx_zls_layout.c: 24- and 16-bit
+ * depth and the stencil, every pixel). Its order at 4x has not been read: a
+ * guess, the samples as one surface in the same blocks. */
+#define ZLS_HT_BLOCK 32u /* pixels a side */
+
 static uint32_t
 zls_index(bool ht, uint32_t w, uint32_t h, unsigned samples, uint32_t x,
           uint32_t y, unsigned s)
@@ -1036,13 +1041,14 @@ zls_index(bool ht, uint32_t w, uint32_t h, unsigned samples, uint32_t x,
    uint32_t X = x, Y = y, across = align(w, 32) / 32, t;
 
    (void)h;
-   if (ht)
-      return ((y >> 5) * across + (x >> 5)) * 1024 + (y & 31) * 32 + (x & 31);
    if (samples > 1) {
       X = 2 * x + (s & 1);
       Y = 2 * y + (s >> 1);
       across *= 2;
    }
+   if (ht)
+      return ((Y / ZLS_HT_BLOCK) * across + X / ZLS_HT_BLOCK) * ZLS_HT_BLOCK * ZLS_HT_BLOCK +
+             Y % ZLS_HT_BLOCK * ZLS_HT_BLOCK + X % ZLS_HT_BLOCK;
    t = ((Y >> 4) * across + (X >> 5)) * 512;
    uint32_t ix = X & 31, iy = Y & 15;
    uint32_t xlo = samples > 1 ? (ix >> 1 & 1) | (ix >> 2 & 1) << 1 |
@@ -1056,11 +1062,13 @@ zls_index(bool ht, uint32_t w, uint32_t h, unsigned samples, uint32_t x,
           (iy >> 3 & 1) << 6 | x3 << 7 | (ix >> 4 & 1) << 8;
 }
 
-/* the resource's ZLS buffer is a host-tiled core's (zls_index) */
+/* the resource's ZLS buffer has a host-tiled core's order (zls_index) */
 static bool
 zls_ht(const struct sgx_resource *res)
 {
-   return sgx_screen(res->base.screen)->core->host_tiled;
+   const struct sgx_core *core = sgx_screen(res->base.screen)->core;
+
+   return core->host_tiled || core->usse == SGX_USSE2;
 }
 
 /* the pixels of a plane of the resource's ZLS buffer for a render of w x h: the SGX544 pads its rows
@@ -1068,9 +1076,7 @@ zls_ht(const struct sgx_resource *res)
 static uint32_t
 zls_plane_pixels(const struct sgx_resource *res, uint32_t w, uint32_t h)
 {
-   const struct sgx_core *core = sgx_screen(res->base.screen)->core;
-
-   return sgxws_zls_pixels(w, h, core->host_tiled || core->usse == SGX_USSE2);
+   return sgxws_zls_pixels(w, h, zls_ht(res));
 }
 
 /* before the CPU reads the ZLS buffer, which is idle: what a render left out of it because it was

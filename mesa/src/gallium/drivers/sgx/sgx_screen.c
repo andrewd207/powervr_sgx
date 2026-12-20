@@ -552,8 +552,7 @@ tex_planes_sampled(enum pipe_format format)
 
 /* SGX_DEPTH_RT_TEXTURE=1: the SGX544's 24-bit depth textures may be rendered into (and with them
  * OES_depth_texture): the depth a render stored is read back on the CPU and written into the
- * sampled copy (sgx_resource_zls_for_sampling). Off until the order of the stored depth, taken to
- * be the SGX545's (sgx_resource.c zls_index), has been read on an SGX544 (tests/sgx_zls_layout.c) */
+ * sampled copy (sgx_resource_zls_for_sampling). Off until the dEQP cases that sample one have passed */
 DEBUG_GET_ONCE_BOOL_OPTION(sgx_depth_rt_texture, "SGX_DEPTH_RT_TEXTURE", false)
 
 static bool

@@ -635,6 +635,15 @@ main(int argc, char **argv)
          glFinish();
       }
    }
+   /* the targets' own memory is made by their first render, not in the frames timed below */
+   for (unsigned c = 0; c < (mode == MODE_SHARED ? CONTEXTS_MAX : 1u); c++) {
+      eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctxs[c]);
+      for (unsigned f = 0; f < flight; f++) {
+         glBindFramebuffer(GL_FRAMEBUFFER, fbos[c][f]);
+         glClear(GL_COLOR_BUFFER_BIT);
+      }
+      glFinish();
+   }
    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctxs[0]);
    glBindTexture(tex_target(), tex);
 

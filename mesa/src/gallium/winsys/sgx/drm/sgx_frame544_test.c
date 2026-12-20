@@ -1405,6 +1405,16 @@ test_depth(void)
    check("ISPB: factor 4", sgx544_ispb(4, 0), 0x0080f000);
    check("ISPB: units 1", sgx544_ispb(0, 1), 0x0001f000);
    check("ISPB: factor -1, units -2", sgx544_ispb(-1, -2), 0x03fef000);
+   {
+      struct sgx544_isp q = {.ispa = 0x00400200, .ispb = sgx544_ispb(-1, -2)};
+
+      sgx544_isp_vis(&q, 0);
+      check("no query: ISPA", q.ispa, 0x00400200);
+      check("no query: ISPB", q.ispb, 0x03fef000);
+      sgx544_isp_vis(&q, 8);
+      check("query 7: ISPA", q.ispa, 0x00444200);
+      check("query 7: ISPB keeps the offset", q.ispb, 0x03fef007);
+   }
    check("ISPB: past the range", sgx544_ispb(100, -100), 0x01f0f000);
    {
       /* an offset draw's block, then one without: the word is in both and the second is not the

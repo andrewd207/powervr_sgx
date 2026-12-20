@@ -249,8 +249,9 @@
 /* The ISP B word of a draw (sgx544_ispb): glPolygonOffset's units and factor, signed whole numbers
  * of 5 bits, 0 and 0 for no offset (there is no enable). The units' step is one of a float32's at
  * that depth, the factor's the slope a pixel along x. The low bits name an occlusion query's
- * counter (none yet); b12-15 are set in every draw. The TA keeps the word for the draws after it, so
+ * result word, with SGX544_ISPA_VIS_*; b12-15 are set in every draw. The TA keeps the word for the draws after it, so
  * one with no offset has to send it again (sgx544-a31.md "Spec answers", Q3) */
+#define SGX544_ISPB_VIS_INDEX_MASK         GENMASK(3, 0) /* 0-14 seen */
 #define SGX544_ISPB_UNITS_MASK             GENMASK(20, 16)
 #define SGX544_ISPB_FACTOR_MASK            GENMASK(25, 21)
 #define SGX544_ISPB_OFFSET_VAL_MASK        GENMASK(4, 0) /* a value's bits, two's complement */
@@ -278,6 +279,12 @@
  * two-sided (both faces' groups follow; set in both faces' A words). b21 no colour write
  * (a colour mask of 0).
  */
+/* A draw of an occlusion query: both set, and the query's result word's index in its ISP B word. The
+ * word gets 1 when a sample passes, never a count */
+#define SGX544_ISPA_VIS_TEST_SHIFT         14
+#define SGX544_ISPA_VIS_TEST_FLAG          BIT(SGX544_ISPA_VIS_TEST_SHIFT)
+#define SGX544_ISPA_VIS_SET_SHIFT          18
+#define SGX544_ISPA_VIS_SET_FLAG           BIT(SGX544_ISPA_VIS_SET_SHIFT)
 #define SGX544_ISPA_SREF_MASK              GENMASK(7, 0)
 #define SGX544_ISPA_ISPC_SHIFT             8
 #define SGX544_ISPA_ISPC_FLAG              BIT(SGX544_ISPA_ISPC_SHIFT)
@@ -292,7 +299,7 @@
  * no gl_PointCoord reaches set 0 (types 5-7 draw nothing); no line width field is known (ISP B
  * at b0-7, b8-15, b16-23 and b24-31 changes nothing).
  */
-#define SGX544_ISPA_OBJTYPE_MASK           GENMASK(18, 15)
+#define SGX544_ISPA_OBJTYPE_MASK           GENMASK(17, 15)
 #define SGX544_ISPA_OBJTYPE_VAL_TRIANGLE   0u
 #define SGX544_ISPA_OBJTYPE_VAL_LINE       1u
 #define SGX544_ISPA_OBJTYPE_VAL_POINT      3u

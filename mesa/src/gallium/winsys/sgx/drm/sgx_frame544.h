@@ -369,6 +369,9 @@ struct sgx544_isp {
    uint32_t ispc[2];
    uint8_t ref[2];
 };
+/* an occlusion query on a draw: isp's A and B words with the query's result word named, index vis - 1;
+ * vis 0 is no query and leaves them */
+void sgx544_isp_vis(struct sgx544_isp *isp, unsigned vis);
 /* The block as the TA takes it: block (sgx544_ta_block's words) with isp's words and
  * groups (SGX544_TA_BLOCK_HDR_ISPC_FLAG and on); its length in words */
 unsigned sgx544_ta_block_isp(const uint32_t block[SGX544_TA_BLOCK_WORDS],

@@ -641,6 +641,8 @@ sgx_texture_barrier(struct pipe_context *pctx, unsigned flags)
  * the draws the counters can't see.  A draw that doesn't discard sets it in
  * neither path: one hidden by an earlier draw would report a full
  * framebuffer.
+ * The SGX544's result words hold 0 or 1 (a sample passed), not a count:
+ * SAMPLES_PASSED is 1 there for any number, over every frame the query spans.
  * Transform feedback's queries count on the CPU (xfb_draw), from begin to
  * end; the other queries return 0.
  */
@@ -943,6 +945,8 @@ query_result(struct sgx_context *ctx, struct sgx_query *q, bool wait,
       samples = 0;
       if (!vis_result(ctx, q, wait, flush, &samples))
          return false;
+      if (sgx_screen(ctx->base.screen)->core->usse == SGX_USSE2)
+         samples = samples != 0;
       if (q->type == PIPE_QUERY_OCCLUSION_COUNTER)
          result->u64 = samples;
       else

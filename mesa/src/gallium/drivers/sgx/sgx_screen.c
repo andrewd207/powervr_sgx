@@ -524,10 +524,10 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
       caps->texture_border_clamp = true;
       /* a pixel program that writes depth is refused (usse2_unsupported) */
       caps->frag_depth = false;
-      /* no visibility counter is known on the SGX544: no occlusion query
-       * and no conditional render on one (PLAN.md G14) */
-      caps->occlusion_query = false;
-      caps->conditional_render = caps->conditional_render_inverted = false;
+      /* occlusion queries in the ISP's result words alone, when the kernel collects them: 0 or
+       * 1, whether any sample passed, never how many (sgx_state.c query_result) */
+      caps->occlusion_query = caps->occlusion_query && sgx_vis_counters(screen);
+      caps->conditional_render = caps->conditional_render_inverted = caps->occlusion_query;
       /* clip_halfz clips z >= 0 with a clip distance, and a vertex program
        * that writes clip distances is refused (usse2_unsupported) */
       caps->clip_halfz = false;

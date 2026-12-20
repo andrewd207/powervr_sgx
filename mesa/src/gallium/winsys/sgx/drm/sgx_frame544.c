@@ -1459,6 +1459,16 @@ sgx544_ispb(int factor, int units)
           FIELD_PREP(SGX544_ISPB_UNITS_MASK, (uint32_t)units & SGX544_ISPB_OFFSET_VAL_MASK);
 }
 
+void
+sgx544_isp_vis(struct sgx544_isp *isp, unsigned vis)
+{
+   if (!vis)
+      return;
+   isp->ispa |= SGX544_ISPA_VIS_TEST_FLAG | SGX544_ISPA_VIS_SET_FLAG;
+   isp->ispb = (isp->ispb & ~SGX544_ISPB_VIS_INDEX_MASK) |
+               FIELD_PREP(SGX544_ISPB_VIS_INDEX_MASK, vis - 1);
+}
+
 uint32_t
 sgx544_ispa_pass(unsigned dcmp, bool depth_write, unsigned pass_type)
 {

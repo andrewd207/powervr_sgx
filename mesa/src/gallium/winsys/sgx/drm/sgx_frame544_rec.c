@@ -1910,6 +1910,7 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
       }
       if (st->depth_bias)
          r->isp.ispb = sgx544_ispb((int)st->bias_factor, st->bias_units);
+      sgx544_isp_vis(&r->isp, st->vis);
       /* (lines and points are not culled) */
       r->cull = d->prim == SGXWS_TRIANGLES ? mte_cull(st) : SGX544_TA_BLOCK_MTE_CULL_VAL_NONE;
       sgx544_ta_viewport(st->vp_scale, st->vp_translate, r->viewport);
@@ -2102,6 +2103,9 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
       s->draws_ordered = true;
    if (!(r->isp.ispa & SGX544_ISPA_DWRITE_OFF_FLAG) || r->isp.stencil)
       s->zs_written = true;
+   /* an occlusion query's draw: the render it is in has a result slot (after any split) */
+   if (d->state && d->state->vis)
+      sgxws_vis_slot(c);
    s->draws[s->n_draws++] = *r;
    s544_add_drawn(s, d->state);
    c->draws++;

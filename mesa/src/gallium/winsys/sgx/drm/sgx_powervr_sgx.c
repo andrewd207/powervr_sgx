@@ -1572,6 +1572,17 @@ psgx_kick_sgx544(struct sgxws_ctx *c, uint32_t seq)
          c->target.zls_va + (uint64_t)sgxws_zls_pixels(c->rt->w, c->rt->h, true) * 4;
       ext.base.next = (uintptr_t)&zls;
    }
+   /* occlusion queries: the render's result words to the frame's slot */
+   struct drm_powervr_sgx_ext_vis_results vis = {
+      .base.name = DRM_POWERVR_SGX_EXT_VIS_RESULTS,
+   };
+   if (rj && c->vis_slot >= 0 && c->vis_bo.impl &&
+       (dd->render_exts & BITFIELD64_BIT(DRM_POWERVR_SGX_EXT_VIS_RESULTS))) {
+      vis.results_handle = ((struct psgx_bo *)c->vis_bo.impl)->handle;
+      vis.results_offset = 32 * c->vis_slot;
+      vis.base.next = ext.base.next;
+      ext.base.next = (uintptr_t)&vis;
+   }
    if (rj) {
       job.type = DRM_POWERVR_SGX_JOB_TYPE_RENDER;
       job.flags = 0;

@@ -244,6 +244,9 @@ struct sgx_context;
  * with the reason in *why */
 bool sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t t[SGX544_TEX_WORDS],
                        const char **why);
+/* ... of a stage's unit: the fragment units or the vertex program's (vertex texture fetch) */
+bool sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsigned unit,
+                             uint32_t t[SGX544_TEX_WORDS], const char **why);
 
 /* Whether a program of GLSL before 1.30 or GLSL ES 1.00 may be compiled with its integers as
  * floats (sgx_program.c float_ints) on this core. A USSE2 core's texture lowering (sgx_lower_tex,

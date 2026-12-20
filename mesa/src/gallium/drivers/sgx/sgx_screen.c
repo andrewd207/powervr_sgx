@@ -285,6 +285,12 @@ sgx_init_shader_caps(struct pipe_screen *pscreen)
       if (s == MESA_SHADER_VERTEX && sgx_vtf())
          caps->max_texture_samplers = caps->max_sampler_views =
             SGX_K_SIZE_UNITS;
+      /* the SGX544's: an explicit-lod smp at each read, its state words loaded by the program
+       * (sgx2_compile.c s2_emit_dep_tex, usse2-isa.md "0x1c, texture reads in a vertex
+       * program"), as many units as the pixel program's; SGX_DEBUG=novtf: none */
+      else if (s == MESA_SHADER_VERTEX && f->usse == SGX_USSE2 &&
+               !(sgx_drv_debug & SGX_DEBUG_NO_VTF))
+         caps->max_texture_samplers = caps->max_sampler_views = f->samplers;
       if (s == MESA_SHADER_FRAGMENT) {
          caps->max_texture_samplers = caps->max_sampler_views = f->samplers;
          /* mediump and lowp in 16 bits (F16 iteration, fmad16, F16/C10

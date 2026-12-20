@@ -7549,7 +7549,8 @@ sgx544_blend_options(const struct sgx_context *ctx, struct sgx2_blend *b)
 /* A USSE2 fragment program's per-unit texture flags: the units bound to an
  * sRGB view (decoded in the shader, lower_srgb), and the units whose texel is
  * not in the colour's channel order (sgx544_tex_raw_is_colour: the compiler's
- * tex_bgra bit).  The vertex stage samples nothing on the SGX544. */
+ * tex_bgra bit), of the program's stage: the fragment units or the vertex program's (vertex
+ * texture fetch). */
 static void
 sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
                  uint32_t *srgb, uint32_t *not_bgra, uint16_t *swz,
@@ -7562,11 +7563,15 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
    *srgb = *not_bgra = *zunpack = 0;
    memset(compare, 0, SGX_SPEC_TEX_UNITS * sizeof(*compare));
    memset(swz, 0, PIPE_MAX_SAMPLERS * sizeof(*swz));
-   if (!nir || nir->info.stage != MESA_SHADER_FRAGMENT)
+   if (!nir || (nir->info.stage != MESA_SHADER_FRAGMENT && nir->info.stage != MESA_SHADER_VERTEX))
       return;
+   const bool vs = nir->info.stage == MESA_SHADER_VERTEX;
+   struct pipe_sampler_view *const *views = vs ? ctx->vs_views : ctx->views;
+   struct pipe_sampler_state *const *samplers = vs ? ctx->vs_samplers : ctx->samplers;
+
    BITSET_FOREACH_SET (unit, nir->info.textures_used, PIPE_MAX_SAMPLERS) {
       const struct pipe_sampler_view *v =
-         unit < PIPE_MAX_SHADER_SAMPLER_VIEWS ? ctx->views[unit] : NULL;
+         unit < PIPE_MAX_SHADER_SAMPLER_VIEWS ? views[unit] : NULL;
       const uint8_t view_swz[4] = {v ? v->swizzle_r : PIPE_SWIZZLE_X,
                                    v ? v->swizzle_g : PIPE_SWIZZLE_Y,
                                    v ? v->swizzle_b : PIPE_SWIZZLE_Z,
@@ -7580,7 +7585,7 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
          nb |= 1u << unit;
       sgx544_tex_view_swizzle(v->format, view_swz, &swz[unit]);
       if (sgx544_tex_is_z24(v->format) && unit < SGX_SPEC_TEX_UNITS) {
-         const struct pipe_sampler_state *ss = ctx->samplers[unit];
+         const struct pipe_sampler_state *ss = samplers[unit];
 
          z |= 1u << unit;
          if (ss && ss->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE)
@@ -7894,17 +7899,19 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, spec.swz, &spec.zunpack, spec.compare);
    } else {
       spec.points = ctx->prim544 == SGXWS_POINTS && so->writes_psize;
+      sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, spec.swz,
+                      &spec.zunpack, spec.compare);
    }
 
    /* the texture words of the units the shader samples (a dependent read loads them as
     * immediates); a unit with no texture the SGX544 samples has none, and a read of it fails */
-   if (stage == MESA_SHADER_FRAGMENT) {
+   if (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_VERTEX) {
       uint32_t used = so->nir->info.textures_used[0];
 
       for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
          const char *why;
 
-         if ((used >> u & 1) && sgx544_unit_words(ctx, u, spec.tex[u], &why)) {
+         if ((used >> u & 1) && sgx544_stage_unit_words(ctx, stage, u, spec.tex[u], &why)) {
             spec.tex_mask |= 1u << u;
             /* the dependent read's state words are tried with another T0 or T3 while their
              * form is settled on the hardware (a stock program's dependent state has T3 3e000000
@@ -8048,7 +8055,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       sgx_spec_patch_cache_free(&so->spec_patch);
    /* (what it reads is known now: the key is of those; a program that failed for want of a
     * texture is tried again only when a unit it samples changes, so it keeps the key of them all) */
-   if (!ok && stage == MESA_SHADER_FRAGMENT)
+   if (!ok)
       so->spec.tex_read = so->nir->info.textures_used[0] & BITFIELD_MASK(SGX_SPEC_TEX_UNITS);
    n_key = spec_key(so, &spec, cb, avail, key);
    free(so->spec.key);

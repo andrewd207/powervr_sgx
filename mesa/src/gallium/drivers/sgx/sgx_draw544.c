@@ -263,8 +263,20 @@ bool
 sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TEX_WORDS],
                   const char **whyp)
 {
-   const struct pipe_sampler_view *view = unit < PIPE_MAX_SHADER_SAMPLER_VIEWS ? ctx->views[unit] : NULL;
-   const struct pipe_sampler_state *ss = unit < PIPE_MAX_SAMPLERS ? ctx->samplers[unit] : NULL;
+   return sgx544_stage_unit_words(ctx, MESA_SHADER_FRAGMENT, unit, tex, whyp);
+}
+
+/* sgx544_unit_words for a stage: the fragment units, or the vertex program's (vertex texture
+ * fetch, ctx->vs_views and ctx->vs_samplers) */
+bool
+sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsigned unit,
+                        uint32_t tex[SGX544_TEX_WORDS], const char **whyp)
+{
+   const bool vs = stage == MESA_SHADER_VERTEX;
+   const struct pipe_sampler_view *view =
+      unit < PIPE_MAX_SHADER_SAMPLER_VIEWS ? (vs ? ctx->vs_views : ctx->views)[unit] : NULL;
+   const struct pipe_sampler_state *ss =
+      unit < PIPE_MAX_SAMPLERS ? (vs ? ctx->vs_samplers : ctx->samplers)[unit] : NULL;
    const char *why = NULL;
    struct sgx_resource *res = NULL;
    struct pipe_resource *p = NULL;
@@ -500,6 +512,19 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
          for (unsigned k = 0; k < fs->prog.n_sample544; k++) {
             struct sgx_resource *r =
                sgx_resource(ctx->views[fs->prog.sample544[k].unit]->texture);
+
+            r->use_seq = sgxws_next_seq(ctx->hw);
+            if (r->sample544_path == SGX544_SAMPLE_PATH_COPY)
+               r->shadow544_seq = sgxws_next_seq(ctx->hw);
+         }
+         /* the vertex program's textures (vertex texture fetch): a CPU write waits for it */
+         u_foreach_bit (u, vs->spec.tex_read) {
+            const struct pipe_sampler_view *v =
+               u < PIPE_MAX_SHADER_SAMPLER_VIEWS ? ctx->vs_views[u] : NULL;
+
+            if (!v || !v->texture)
+               continue;
+            struct sgx_resource *r = sgx_resource(v->texture);
 
             r->use_seq = sgxws_next_seq(ctx->hw);
             if (r->sample544_path == SGX544_SAMPLE_PATH_COPY)

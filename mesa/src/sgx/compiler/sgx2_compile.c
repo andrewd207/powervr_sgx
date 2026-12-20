@@ -418,6 +418,9 @@ struct s2_layout {
 #define S2_SMP_LOD_EXPLICIT   2u /* ... explicit lod (3 is gradients) */
 #define S2_DEP_CUBE_COORD_REGS 4u /* a cube's three coordinates, padded to a pair */
 #define S2_DEP_LOD_REGS       2u /* the bias or lod value's pair */
+/* a vertex read's lod when the shader gives none (texture2D in a vertex program is the explicit
+ * form at level 0: usse2-isa.md "0x1c, texture reads in a vertex program") */
+#define S2_VTX_TEX_LOD_ZERO_BITS 0x00000000u
 /* gl_FrontFacing (s2_emit_front_face): g16 bit 0, moved to the sign bit and spread */
 #define S2_G_FACING             16u
 #define S2_FACING_TO_SIGN_SHIFT 31u
@@ -5707,6 +5710,10 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       return;
    }
    const uint32_t *words = trial ? no_words : c->opts->dep_tex_words[unit];
+   /* a vertex program's read (usse2-isa.md "0x1c, texture reads in a vertex program"): always
+    * the explicit-lod form, its coordinate, texel, lod and state in temporaries (the vertex pa
+    * registers are the attributes the VDM fetches), the texel F32 */
+   const bool vtx = c->stage == MESA_SHADER_VERTEX;
    /* the coordinate and the texel in pa0-pa1 when the varying that made it is all the pa there is
     * (hardware: the pa2 form is wrong on every pixel; sgx544-a31.md "dependent reads") */
    const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
@@ -5716,13 +5723,14 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    const int lod_i = tex->op == nir_texop_txb ? nir_tex_instr_src_index(tex, nir_tex_src_bias)
                                               : tex->op == nir_texop_txl
                                                    ? nir_tex_instr_src_index(tex, nir_tex_src_lod) : -1;
-   const unsigned lod_regs = lod_i >= 0 ? S2_DEP_LOD_REGS : 0;
+   const unsigned lod_regs = lod_i >= 0 && !vtx ? S2_DEP_LOD_REGS : 0;
    /* a texel the program does arithmetic on comes back as F32, four registers from the
     * destination; a whole texel that is the colour stays packed U8 (its bytes are moved to o0).
     * 2D reads only: the cube's float return has not run */
-   const bool f32 = !cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
-                    !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&
-                    !s2_dep_texel_is_colour(s, tex);
+   const bool f32 = vtx ||
+                    (!cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
+                            !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&
+                            !s2_dep_texel_is_colour(s, tex));
    /* its state with T3's normalise bit: the floats 0-1 (s2_dep_unorm) */
    const bool unorm = f32 && s2_dep_unorm(s);
    const unsigned regs = MAX2(coord_regs + lod_regs, f32 ? S2_DEP_F32_REGS : 0);
@@ -5733,8 +5741,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
                     !s->pds_tex && c->n_pa_inputs <= S2_DEP_COORD_REGS;
    /* an F32 read past the iterations: its coordinate and texel in a run of four temporaries
     * (s2_dep_temps_ok), not in pa, which would widen every task's window by four */
-   const int tv = !pa0 && s2_dep_temps_ok(s, f32, cube, lod_regs) ? (int)s2_new_vreg(s, S2_DEP_F32_REGS)
-                                                                    : -1;
+   const int tv = vtx || (!pa0 && s2_dep_temps_ok(s, f32, cube, lod_regs))
+                     ? (int)s2_new_vreg(s, S2_DEP_F32_REGS)
+                     : -1;
+   /* a vertex read's lod: a pair of temporaries, the value in its first */
+   const int lv = vtx ? (int)s2_new_vreg(s, S2_DEP_LOD_REGS) : -1;
    unsigned pa = pa0 ? 0 : MAX2(pa_base, s->dep_pa_next);
    /* past the window, a program whose texels are unpacked after their waits takes its pairs again
     * from the window's start: every earlier texel is in temporaries by now */
@@ -5774,7 +5785,16 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       if (var & SGX_DEP_VARIANT_NOSCHED)
          list_last_entry(&s->ins, struct s2_ins, link)->in.nosched = true;
    }
-   if (lod_i >= 0) {
+   if (vtx) {
+      s2_vreg(s, lv)->contig = true;
+      if (lod_i >= 0) {
+         nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
+
+         s2_copy(s, s2_vref((unsigned)lv, 0), s2_src_comp(s, &lsrc, 0));
+      } else {
+         s2_limm(s, s2_vref((unsigned)lv, 0), S2_VTX_TEX_LOD_ZERO_BITS);
+      }
+   } else if (lod_i >= 0) {
       /* the bias or lod value, in the pair after the coordinate: smp's second source */
       nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
 
@@ -5785,10 +5805,13 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
          s2_add(s, SGX2_ISA_OPC_NOP)->in.nosched = true;
    /* the state quad: temporaries (not below dep_state_reg), or a pa quad (a probe: the smp may
     * address a temporary absolutely, where a shared register is the stock form's) */
+   /* a vertex read: temporaries (the sa form is the pixel secondary's, the pa form a probe) */
+   const bool state_sa = c->opts->dep_state_sa && !vtx;
+   const bool state_pa = c->opts->dep_state_in_pa && !vtx;
    unsigned t = 0;
    struct s2_ref state;
 
-   if (c->opts->dep_state_sa) {
+   if (state_sa) {
       /* the state words are the draw's secondary program's, in sa: the smp reads them there
        * and no limm writes them (the confirmed stock form: smp.2d paN, paN, saK) */
       /* (sa also holds uniforms when they are not immediates: the quads would clash with them) */
@@ -5818,7 +5841,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
          s->dep_sa[S2_DEP_TEX_STATE_REGS * q + S2_DEP_T3_WORD] |= S2_DEP_T3_UNORM_FLAG;
       state = s2_ref(S2_SA, c->opts->dep_state_sa_base + S2_DEP_TEX_STATE_REGS * q);
       s->dep_sa_base = c->opts->dep_state_sa_base;
-   } else if (c->opts->dep_state_in_pa) {
+   } else if (state_pa) {
       state = s2_ref(S2_PA, c->opts->dep_state_pa);
       s->pa_extra = MAX2(s->pa_extra, c->opts->dep_state_pa + S2_DEP_TEX_STATE_REGS);
    } else {
@@ -5827,8 +5850,8 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       s2_vreg(s, t)->contig = true;
       state = s2_vref(t, 0);
    }
-   for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !c->opts->dep_state_sa; k++) {
-      s2_limm(s, c->opts->dep_state_in_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
+   for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !state_sa; k++) {
+      s2_limm(s, state_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
               words[k] | (unorm && k == S2_DEP_T3_WORD ? S2_DEP_T3_UNORM_FLAG : 0));
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
 
@@ -5853,9 +5876,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    i->src[1] = state;
    i->src[2] = s2_ref(S2_IMM, 0); /* no lod or bias source */
    i->in.h12_15 = f32 ? S2_SMP_RETURN_F32 : c->opts->dep_smp_mask;
-   if (lod_i >= 0) {
-      nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
-
+   if (vtx) {
+      i->in.lod = S2_SMP_LOD_EXPLICIT;
+      i->in.skipinv = true;
+      i->src[2] = s2_vref((unsigned)lv, 0);
+   } else if (lod_i >= 0) {
       i->in.lod = tex->op == nir_texop_txb ? S2_SMP_LOD_BIAS : S2_SMP_LOD_EXPLICIT;
       i->in.skipinv = tex->op == nir_texop_txl; /* h23: set for an explicit lod, clear for a bias */
       i->src[2] = s2_ref(S2_PA, pa + coord_regs);
@@ -6126,6 +6151,25 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
 
    bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
 
+   /* a vertex program's read: texture2D or texture2DLod of a 2D sampler, the explicit-lod smp
+    * (usse2-isa.md "0x1c, texture reads in a vertex program"); the cube's float return has not
+    * run, nor a shadow compare */
+   if (c->stage == MESA_SHADER_VERTEX) {
+      const bool lod = tex->op == nir_texop_txl;
+
+      if ((tex->op != nir_texop_tex && !lod) || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+          tex->is_array || tex->is_shadow || ci < 0 || tex->num_srcs != (lod ? 2u : 1u) ||
+          tex->coord_components != 2u || tex->def.num_components != S2_VEC4 ||
+          tex->def.bit_size != 32) {
+         sgx_fail(c, "USSE2: a vertex program samples only texture2D and texture2DLod of a 2D "
+                     "sampler (this read: op %u, dim %u, %u sources%s%s)",
+                  (unsigned)tex->op, (unsigned)tex->sampler_dim, tex->num_srcs,
+                  tex->is_array ? ", array" : "", tex->is_shadow ? ", shadow" : "");
+         return;
+      }
+      s2_emit_dep_tex(s, tex, ci);
+      return;
+   }
    if (c->stage == MESA_SHADER_FRAGMENT && ci >= 0 &&
        tex->op == nir_texop_txd) {
       sgx_fail(c, "USSE2: a texture read with gradients (textureGrad): lowered to an explicit lod first, so this one "
@@ -11160,6 +11204,8 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          out->set_comps[k] = c->vary->set_comps[k];
       out->point_size = c->vary->point_size;
       out->n_out_regs = c->n_out_regs;
+      /* (the units its reads take: the driver's key holds their texture words) */
+      out->dep_tex_read = s->dep_units;
       return s2_dump(s, out);
    }
 

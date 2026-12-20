@@ -291,6 +291,9 @@ struct s2_ref {
    /* S2_K: a uniform's immediate (uniform_immediates), which specpatch may patch in the words: never
     * one of the secondary's literals (sec_sa) */
    bool uni;
+   /* S2_PA: named as the register will be in the program, never moved by a merged sample's
+    * layout (s2_sample_layout): the colour's pa0 (s2_colour_pa) */
+   bool final_pa;
 };
 
 enum s2_ins_kind {
@@ -1249,8 +1252,6 @@ static const uint8_t s2_bgr_channel[S2_VEC4] = {2, 1, 0, 3};
 #define S2_SMP_F32 2u /* F32, four registers (a highp varying beside it, probable) */
 /* the texel's registers are named with this added until the pa layout is settled (s2_finish) */
 #define S2_TEXEL_PA_TAG 0x400u
-/* the pa registers the iterations may take, below the texel tag (s2_sample_layout) */
-#define S2_ITER_LAYOUT_PA_REGS (S2_ITERS_MAX * S2_VEC4)
 
 /* channel ch (0-3) of an F16 run of registers starting at reg, as F32: the run's pair taken
  * through the move, once (conv: the channel's vreg, hi: the vreg holding the run's second
@@ -6876,11 +6877,21 @@ s2_plan_layouts(struct s2_ctx *s, nir_function_impl *impl)
 /* Where a pixel program's colour goes: pa0. The blend epilogue combines it
  * with the tile in o0; without blending the move from pa0 to o0 is the
  * output instruction and ends the task. */
+/* the colour's pa0, named as it will be (s2_ref.final_pa) */
+static struct s2_ref
+s2_colour_pa(void)
+{
+   struct s2_ref r = s2_ref(S2_PA, S2_BLEND_COLOUR_PA);
+
+   r.final_pa = true;
+   return r;
+}
+
 static struct s2_ref
 s2_colour_dst(const struct s2_ctx *s)
 {
    (void)s;
-   return s2_ref(S2_PA, S2_BLEND_COLOUR_PA);
+   return s2_colour_pa();
 }
 
 static void
@@ -6910,7 +6921,7 @@ s2_colour_finish(struct s2_ctx *s)
    s2_late_discard(s);
    if (s->c->opts->blend.enable)
       return;
-   s2_copy(s, s2_ref(S2_O, S2_COLOUR_O_REG), s2_ref(S2_PA, S2_BLEND_COLOUR_PA));
+   s2_copy(s, s2_ref(S2_O, S2_COLOUR_O_REG), s2_colour_pa());
    s->colour_out = list_last_entry(&s->ins, struct s2_ins, link);
 }
 
@@ -11288,17 +11299,11 @@ s2_sample_layout(struct s2_ctx *s)
        * coordinate's registers, the texel follows them; the dependent reads' pairs are past
        * both already (s2_pds_merge_pa) */
       s->colour_regs = s->pds_others_regs;
-      /* a register under the iterations' that the program writes (the colour's pa0) is named as
-       * it will be, and so is every later read of it: only the reads of an iteration before
-       * such a write move (pa0 is the coordinate's when the PDS samples the first varying) */
-      BITSET_DECLARE(written, S2_ITER_LAYOUT_PA_REGS) = {0};
-
       list_for_each_entry (struct s2_ins, i, &s->ins, link) {
          if (i->kind != S2_INS_ALU)
             continue;
          for (unsigned j = 0; j <= ARRAY_SIZE(i->src); j++) {
-            const bool dst = j == ARRAY_SIZE(i->src);
-            struct s2_ref *r = dst ? &i->dst : &i->src[j];
+            struct s2_ref *r = j < ARRAY_SIZE(i->src) ? &i->src[j] : &i->dst;
 
             if (r->file != S2_PA)
                continue;
@@ -11308,10 +11313,11 @@ s2_sample_layout(struct s2_ctx *s)
             }
             if (r->n >= c->n_pa_inputs)
                continue;
-            if (r->n < S2_ITER_LAYOUT_PA_REGS && (dst || BITSET_TEST(written, r->n))) {
-               BITSET_SET(written, r->n);
+            /* the colour's pa0 is named as it will be (pa0 is the coordinate's when the PDS
+             * samples the first varying); a value the program puts over a dead iteration (a
+             * dependent read's coordinate) moves with that iteration */
+            if (r->final_pa)
                continue;
-            }
             unsigned k = 0;
 
             while (k < c->n_iters &&
@@ -12282,7 +12288,7 @@ s2_late_kill_keep_colour(struct s2_ctx *s)
       for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
          if (i->src[k].file == S2_PA && i->src[k].n == S2_BLEND_COLOUR_PA)
             i->src[k].n = s->kill_pa;
-   s2_copy(s, s2_ref(S2_PA, s->kill_pa), s2_ref(S2_PA, S2_BLEND_COLOUR_PA));
+   s2_copy(s, s2_ref(S2_PA, s->kill_pa), s2_colour_pa());
    struct s2_ins *keep = list_last_entry(&s->ins, struct s2_ins, link);
 
    list_del(&keep->link);

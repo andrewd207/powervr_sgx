@@ -5884,11 +5884,6 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       sgx_fail(c, "USSE2: more than %u dependent reads", S2_DEP_READS_MAX);
       return;
    }
-   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && unit < SGX_DEP_TEX_UNITS &&
-       c->opts->tex_float >> unit & 1) {
-      sgx_fail(c, "USSE2: a float cube map (the cube's float return has not run)");
-      return;
-   }
    /* with no words given at all the program is a trial, made again for the draw's textures
     * (the driver compiles at creation, before any texture is bound) */
    static const uint32_t no_words[SGX_DEP_TEX_WORDS];
@@ -5916,7 +5911,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    const unsigned lod_regs = lod_i >= 0 && !vtx ? S2_DEP_LOD_REGS : 0;
    /* a texel the program does arithmetic on comes back as F32, four registers from the
     * destination; a whole texel that is the colour stays packed U8 (its bytes are moved to o0).
-    * 2D reads only in a pixel program: there the cube's float return has not run */
+    * In a pixel program a cube of bytes stays packed; one of half floats has no packed return */
    const bool f32 = vtx || (c->opts->tex_float >> unit & 1) ||
                     (!cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
                             !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&
@@ -6081,7 +6076,8 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
 
       l->in.nosched |= !!(var & SGX_DEP_VARIANT_NOSCHED);
-      if (var & SGX_DEP_VARIANT_STATE_FIRST) {
+      if ((var & SGX_DEP_VARIANT_STATE_FIRST) && !c->state_late) {
+         c->state_first = true;
          /* the program's start: no temporary of the coordinate's arithmetic shares the quad */
          list_del(&l->link);
          list_add(&l->link, &s->ins);
@@ -6352,6 +6348,59 @@ sgx2_pds_merge_pick(const struct sgx_ctx *c, nir_function_impl *impl, struct sgx
    m->coord_iter = coord;
    m->others_regs = regs;
    return pick;
+}
+
+/*
+ * Whether a pixel program samples at a varying as it is beside varyings neither of the PDS's forms
+ * takes: not the one four-component set read as numbers (s2_sample_layout), nor the merged sample's
+ * (sgx2_pds_merge_pick, which a discarding program does not have): texture2D(t, uv) as the colour
+ * and a discard by a clip distance. Its reads are then all dependent.
+ */
+bool
+sgx2_sample_beside_varyings(const struct sgx_ctx *c, nir_function_impl *impl)
+{
+   struct sgx2_pds_merge m = {0};
+   unsigned samples = 0, coords = 0, others = 0;
+   bool colour = false;
+
+   if (c->stage != MESA_SHADER_FRAGMENT || c->n_iters < 2 || c->n_iters > S2_ITERS_MAX ||
+       sgx2_pds_merge_pick(c, impl, &m))
+      return false;
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+         nir_instr *def = ci < 0 ? NULL : nir_def_instr(tex->src[ci].src.ssa);
+
+         if (tex->op != nir_texop_tex || !def || !s2_is_input_load(def))
+            return false; /* (a computed coordinate: dependent already) */
+         const int pa = s2_input_pa(c, nir_instr_as_intrinsic(def));
+
+         samples++;
+         for (unsigned k = 0; k < c->n_iters; k++)
+            if (pa >= c->iters[k].pa && pa < c->iters[k].pa + c->iters[k].comps)
+               coords |= BITFIELD_BIT(k);
+         nir_foreach_use (src, &tex->def) {
+            nir_instr *use = nir_src_use_instr(src);
+
+            colour |= use->type == nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(use)->intrinsic == nir_intrinsic_store_output;
+         }
+      }
+   }
+   if (!samples)
+      return false;
+   for (unsigned k = 0; k < c->n_iters; k++) {
+      const struct sgx_iter *it = &c->iters[k];
+
+      if (coords & BITFIELD_BIT(k))
+         continue;
+      others++;
+      colour |= it->comps != S2_VEC4 || it->flat || it->pointcoord || it->colour || it->proj;
+   }
+   return others > 1 || (others && (samples > 1 || colour));
 }
 
 static void
@@ -9815,6 +9864,7 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 #define S2_LDST_AM_VAL_LOCAL     1u       /* l: per-instance scratch on the SGX545; on the SGX544 the
                                              same address for every instance (A2g) */
 #define S2_LDST_SIZE_VAL_DWORD   0u
+#define S2_VS_PROBE_INS_MAX      5u /* s2_vs_probe: limm, ld, wdf, limm, st */
 
 /* a touch's weight for the spill cost: S2_SPILL_LOOP_WEIGHT ^ depth */
 static unsigned
@@ -9917,6 +9967,74 @@ s2_new_ins(struct s2_ctx *s, enum sgx2_isa_opc opc)
 }
 
 static void s2_spill_describe(struct s2_ctx *s, struct sgx_shader *out);
+
+/* the second output of sgx_compile_options.o1_probe, at a pixel program's start */
+static void
+s2_o1_probe(struct s2_ctx *s)
+{
+   struct s2_ins *i = s2_new_ins(s, SGX2_ISA_OPC_LIMM);
+
+   i->in.imm = s->c->opts->o1_probe_value;
+   i->dst = s2_ref(S2_O, 1);
+   s->n_ins++;
+   list_add(&i->link, &s->ins);
+}
+
+/*
+ * The memory probe at a vertex program's start (sgx_compile_options.vs_probe): the words a pixel
+ * task's loads and stores ran with (usse2-isa.md, "Loads and stores from a pixel task"). That a
+ * vertex task takes them is a guess until it has run: nothing but the probe uses this.
+ */
+static void
+s2_vs_probe(struct s2_ctx *s)
+{
+   const struct sgx_compile_options *o = s->c->opts;
+   const bool load = o->vs_probe == SGX_VS_PROBE_LOAD;
+   const struct s2_ref value = s2_vref(s2_new_vreg(s, 1), 0);
+   const struct s2_ref base = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ins *w[S2_VS_PROBE_INS_MAX];
+   unsigned n = 0;
+
+   if (load) {
+      const struct s2_ref from = s2_vref(s2_new_vreg(s, 1), 0);
+
+      w[n] = s2_new_ins(s, SGX2_ISA_OPC_LIMM);
+      w[n]->in.imm = o->vs_probe_src_va;
+      w[n]->in.skipinv = true;
+      w[n++]->dst = from;
+      w[n] = s2_new_ins(s, SGX2_ISA_OPC_LD);
+      w[n]->in.drc = S2_SPILL_DRC;
+      w[n]->src[0] = from;
+      w[n]->src[1] = s2_ref(S2_IMM, 0);
+      w[n]->src[2] = s2_ref(S2_IMM, 0); /* no range: the assembler's unused source */
+      w[n++]->dst = value;
+      w[n] = s2_new_ins(s, SGX2_ISA_OPC_WDF);
+      w[n++]->in.drc = S2_SPILL_DRC;
+   } else {
+      w[n] = s2_new_ins(s, SGX2_ISA_OPC_LIMM);
+      w[n]->in.imm = SGX_VS_PROBE_VALUE;
+      w[n]->in.skipinv = true;
+      w[n++]->dst = value;
+   }
+   w[n] = s2_new_ins(s, SGX2_ISA_OPC_LIMM);
+   w[n]->in.imm = o->vs_probe_va;
+   w[n]->in.skipinv = true;
+   w[n++]->dst = base;
+   w[n] = s2_new_ins(s, SGX2_ISA_OPC_ST);
+   w[n]->src[0] = base;
+   w[n]->src[1] = s2_ref(S2_IMM, 0);
+   w[n++]->src[2] = value;
+   while (n-- > 0) {
+      if (w[n]->in.opc == SGX2_ISA_OPC_LD || w[n]->in.opc == SGX2_ISA_OPC_ST) {
+         w[n]->in.am = S2_LDST_AM_VAL_ABSOLUTE;
+         w[n]->in.size = S2_LDST_SIZE_VAL_DWORD;
+         w[n]->in.rpt = S2_SPILL_RPT;
+         w[n]->in.moe = true;
+      }
+      s->n_ins++;
+      list_add(&w[n]->link, &s->ins);
+   }
+}
 
 /* a spill word's mode: `l` with SGX_SPILL_MODE=l, `a` from a keyed base, else `l` (shared) */
 static unsigned
@@ -12621,7 +12739,8 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
       }
 
    s.all_dep = c->opts->dep_force || c->opts->tex_float || s2_any_computed_coord(impl) ||
-               sgx2_two_reads_in_arithmetic(c, impl) || sgx2_reads_a_cube(c, impl);
+               sgx2_two_reads_in_arithmetic(c, impl) || sgx2_reads_a_cube(c, impl) ||
+               sgx2_sample_beside_varyings(c, impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
    s.dep_pa0_ok = s2_no_input_after_tex(impl);
    s2_plan_pds_merge(&s, impl);
@@ -12657,6 +12776,10 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
    if (!c->failed)
       s2_wdf_h11(&s);
    s2_time(times, S2_PASS_WAITS, &t);
+   if (!c->failed && c->opts->vs_probe && c->stage == MESA_SHADER_VERTEX)
+      s2_vs_probe(&s);
+   if (!c->failed && c->opts->o1_probe && c->stage == MESA_SHADER_FRAGMENT)
+      s2_o1_probe(&s);
    if (!c->failed)
       s2_allocate(&s);
    /* (one that failed says nothing of the others) */
@@ -12932,7 +13055,7 @@ s2_compile_selections(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times
 /* A discard whose program does not split at its test (phase 1 reads a temporary phase 0 wrote) is
  * selected again with the kill after the colour, which crosses in pa. */
 static int
-s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
+s2_compile_kills(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
 {
    s2_plan_sec_sa(c);
    const struct sgx_shader in = *out;
@@ -12949,6 +13072,37 @@ s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *tim
    c->failed = false;
    c->late_kill = true;
    return s2_compile_selections(c, out, times);
+}
+
+/* The state words of a read that are not in sa are made at the program's start
+ * (SGX_DEP_VARIANT_STATE_FIRST) and so hold a quad each until their smp: a program of many such reads
+ * that does not compile is made again with each quad beside its smp. */
+static int
+s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
+{
+   const struct sgx_shader in = *out;
+   const size_t log_len = c->log ? strlen(c->log) : 0;
+   int ret = s2_compile_kills(c, out, times);
+
+   if (!(ret || c->failed) || !c->state_first)
+      return ret;
+   char *first = c->log ? strdup(c->log + log_len) : NULL;
+
+   *out = in;
+   c->failed = c->late_kill = c->kill_split_failed = false;
+   c->state_late = true;
+   if (c->log) {
+      c->log[log_len] = '\0';
+      c->log_len = log_len;
+   }
+   ret = s2_compile_kills(c, out, times);
+   if ((ret || c->failed) && first) {
+      /* (the first try's reason; the buffer only grows) */
+      memcpy(c->log + log_len, first, strlen(first) + 1);
+      c->log_len = log_len + strlen(first);
+   }
+   free(first);
+   return ret;
 }
 
 DEBUG_GET_ONCE_BOOL_OPTION(sgx_compile_times,"SGX_COMPILE_TIMES", false)

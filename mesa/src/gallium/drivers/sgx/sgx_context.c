@@ -19,6 +19,7 @@
 
 #include "util/u_atomic.h"
 #include "sgx_context.h"
+#include "sgx_program.h"
 #include "sgx_core.h"
 #include "sgx_disk_cache.h"
 #include "sgx_resource.h"
@@ -334,6 +335,7 @@ sgx_context_destroy(struct pipe_context *pctx)
    struct sgx_screen *screen = sgx_screen(pctx->screen);
 
    sgx_finish(ctx);
+   sgx_vs_probe_fini(ctx);
    sgx_draw_fini(ctx);
    if (ctx->blitter)
       util_blitter_destroy(ctx->blitter);
@@ -478,6 +480,7 @@ sgx_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    }
 
    ctx->base.screen = pscreen;
+   sgx_vs_probe_init(ctx);
    ctx->base.priv = priv;
    ctx->base.destroy = sgx_context_destroy;
    ctx->base.flush = sgx_flush;

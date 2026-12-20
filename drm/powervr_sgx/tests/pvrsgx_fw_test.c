@@ -102,6 +102,17 @@ static void ukfw_test_crc(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ukfw_try(test, t, T_SIZE), -EINVAL);
 }
 
+/* The master's events for the event program: all, or with the TA's left to the host none of those. */
+static void ukfw_test_master_events(struct kunit *test)
+{
+	u32 v = pvrsgx_fw_master_events(PVRSGX_UKFW_FEATURES_HOST_TA_EVENTS_FLAG);
+
+	KUNIT_EXPECT_EQ(test, pvrsgx_fw_master_events(0), SGX544_CR_MASTER_EVENT_PDS_ENABLE_RAW);
+	KUNIT_EXPECT_EQ(test, v & SGX544_CR_MASTER_EVENT_PDS_ENABLE_TA_MASK, 0);
+	/* pages freed (b0) and the render's end (b18) stay the microkernel's */
+	KUNIT_EXPECT_EQ(test, v & (BIT(0) | BIT(18)), BIT(0) | BIT(18));
+}
+
 static void ukfw_test_header(struct kunit *test)
 {
 	static const struct { u32 off, val; } bad[] = {
@@ -176,6 +187,7 @@ static struct kunit_case pvrsgx_fw_test_cases[] = {
 	KUNIT_CASE(ukfw_test_not_ours),
 	KUNIT_CASE(ukfw_test_crc),
 	KUNIT_CASE(ukfw_test_header),
+	KUNIT_CASE(ukfw_test_master_events),
 	KUNIT_CASE(ukfw_test_tables),
 	KUNIT_CASE(ukfw_test_worker),
 	{}

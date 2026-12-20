@@ -520,8 +520,8 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
       caps->max_texture_3d_levels = SGX544_TEX_3D_LEVELS;
       /* a 24-bit depth texture is sampled as its bytes and compared in the
        * shader (sgx544_tex_is_z24, lower_z24_unpack): ARB_shadow, GL 1.4's
-       * gate.  It is not drawn into (no ZLS store into a texture is known),
-       * so OES_depth_texture, which needs both, stays off (is_format_supported) */
+       * gate.  A render into one is read back on the CPU for its samples
+       * (SGX_DEPTH_RT_TEXTURE), which OES_depth_texture needs too */
       caps->texture_shadow_map = true;
       /* no sampler word is known for a border: the texture is clamped to its edge and the
        * pixel program puts the border colour in (sgx544_border). The mirrored clamps have
@@ -558,10 +558,10 @@ tex_planes_sampled(enum pipe_format format)
    return format != PIPE_FORMAT_R10G10B10A2_UNORM;
 }
 
-/* SGX_DEPTH_RT_TEXTURE=1: the SGX544's 24-bit depth textures may be rendered into (and with them
- * OES_depth_texture): the depth a render stored is read back on the CPU and written into the
- * sampled copy (sgx_resource_zls_for_sampling). Off until the dEQP cases that sample one have passed */
-DEBUG_GET_ONCE_BOOL_OPTION(sgx_depth_rt_texture, "SGX_DEPTH_RT_TEXTURE", false)
+/* The SGX544's 24-bit depth textures may be rendered into, and with that OES_depth_texture is
+ * offered: the depth a render stored is read back on the CPU and written into the sampled copy
+ * (sgx_resource_zls_for_sampling; sgx_gl21_544 depthrt). SGX_DEPTH_RT_TEXTURE=0: not, as before */
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_depth_rt_texture, "SGX_DEPTH_RT_TEXTURE", true)
 
 static bool
 sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
@@ -718,10 +718,9 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
           format != PIPE_FORMAT_R32_UINT)
          return false;
    }
-   /* The SGX544's depth texture is sampled from the bytes the CPU wrote (sgx544_tex_is_z24): a
-    * render keeps its depth in the parameter buffer's tiles and stores none into a texture, so
-    * a format is either a depth buffer or a depth texture, never one texture that is both
-    * (st's choice then falls back to the sampler alone, and an FBO with it is incomplete) */
+   /* SGX_DEPTH_RT_TEXTURE=0: a format is either a depth buffer or a depth texture, never one
+    * texture that is both (st's choice then falls back to the sampler alone, and an FBO with it
+    * is incomplete) */
    if (sgx_screen(pscreen)->core->usse == SGX_USSE2 && sgx544_tex_is_z24(format) &&
        (usage & PIPE_BIND_SAMPLER_VIEW) && (usage & PIPE_BIND_DEPTH_STENCIL) &&
        !debug_get_option_sgx_depth_rt_texture())

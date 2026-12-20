@@ -25,8 +25,8 @@
  *             NEAREST and LINEAR filters, and LINEAR is half of each on the edge
  *   logicop   glLogicOp: all sixteen, four at a time, over a clear colour, and one with a colour
  *             mask
- *   stipple   glPolygonStipple: every pixel of a full quad against a pattern with no symmetry (needs
- *             SGX_DISCARD=1)
+ *   stipple   glPolygonStipple: every pixel of a full quad against a pattern with no symmetry (not
+ *             with SGX_DISCARD=0)
  *   tex3d     3D textures: the nearest slice, two mixed, r repeated, and s at its edge for each wrap
  *   tex3dmip  a mipmapped 3D texture, each level its own red and each slice its own green: every filter,
  *             an uneven size, a base level, a bias, generated levels, against the same worked out here
@@ -1624,7 +1624,9 @@ window_vertex(float x, float y, float w)
 }
 
 /* each line: its pixels one after another along its longer axis, all but the last, follow the pattern
- * from its start; where the two axes tie on a slope the pixel may be either side */
+ * from its start; where the two axes tie on a slope the pixel may be either side. Only pixels the same
+ * line covers without a stipple count: with its ends on pixel centres the SGX544 leaves out the one
+ * at the right or lower end, whichever the line's direction */
 static int
 case_linestipple(void)
 {
@@ -1654,29 +1656,39 @@ case_linestipple(void)
       const float dx = t[i].x1 - t[i].x0, dy = t[i].y1 - t[i].y0;
       const int n = (int)(fabsf(dx) > fabsf(dy) ? fabsf(dx) : fabsf(dy));
       const int red = t[i].blend ? G21_FULL / 2 : G21_FULL, blue = t[i].blend ? G21_FULL / 2 : 0;
-      int wrong = 0, first = -1, lit = 0, total = 0;
+      static unsigned char solid[G21_SIZE_PX][G21_SIZE_PX];
+      int wrong = 0, first = -1, lit = 0, total = 0, left_out = 0;
 
-      p_glClear(GL_COLOR_BUFFER_BIT);
       p_glLineStipple(t[i].factor, LS_PATTERN);
       if (t[i].blend) {
          p_glEnable(GL_BLEND);
          p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
       }
       p_glColor4f(1, 0, 0, t[i].blend ? 0.5f : 1.0f);
-      p_glBegin(t[i].strip ? GL_LINE_STRIP : GL_LINES);
-      window_vertex(t[i].x0, t[i].y0, t[i].w0);
-      window_vertex(t[i].x1, t[i].y1, t[i].w1);
-      if (t[i].strip)
-         window_vertex(t[i].x1, t[i].y1 + n, t[i].w1);
-      p_glEnd();
+      for (int stippled = 0; stippled < 2; stippled++) {
+         if (stippled)
+            p_glEnable(GL_LINE_STIPPLE);
+         else
+            p_glDisable(GL_LINE_STIPPLE);
+         p_glClear(GL_COLOR_BUFFER_BIT);
+         p_glBegin(t[i].strip ? GL_LINE_STRIP : GL_LINES);
+         window_vertex(t[i].x0, t[i].y0, t[i].w0);
+         window_vertex(t[i].x1, t[i].y1, t[i].w1);
+         if (t[i].strip)
+            window_vertex(t[i].x1, t[i].y1 + n, t[i].w1);
+         p_glEnd();
+         p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, window_px);
+         for (int k = 0; !stippled && k < G21_SIZE_PX * G21_SIZE_PX; k++)
+            solid[k / G21_SIZE_PX][k % G21_SIZE_PX] =
+               !px_is(k % G21_SIZE_PX, k / G21_SIZE_PX, 0, 0, G21_FULL);
+      }
       p_glDisable(GL_BLEND);
-      p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, window_px);
       for (int s = 0; s < t[i].strip + 1; s++) {
          for (int k = 0; k < n; k++) {
             const float x = s ? t[i].x1 : t[i].x0 + dx * k / n;
             const float y = s ? t[i].y1 + k : t[i].y0 + dy * k / n;
             const int on = LS_PATTERN >> k / t[i].factor % 16 & 1;
-            int drawn = 0;
+            int drawn = 0, covered = 0;
 
             /* (either side of the line on the shorter axis, where it is half way) */
             for (int side = -1; side <= 1; side += 2) {
@@ -1685,8 +1697,10 @@ case_linestipple(void)
                const int py = (int)floorf(y + (fabsf(dx) > fabsf(dy) && !s ? o : 0));
 
                drawn |= px_is(px, py, red, 0, blue);
+               covered |= solid[py][px];
             }
-            if (drawn != on && !wrong++)
+            left_out += !covered;
+            if (drawn != (on && covered) && !wrong++)
                first = k + s * n;
          }
       }
@@ -1695,12 +1709,13 @@ case_linestipple(void)
       for (int k = 0; k < n * (t[i].strip + 1); k++)
          total += LS_PATTERN >> k % n / t[i].factor % 16 & 1;
       printf("linestipple %s: ", t[i].name);
-      if (wrong || abs(lit - total) > 1) /* (the last pixel may be drawn) */
+      /* (the last pixel may be drawn, and a tie's first one not) */
+      if (wrong || abs(lit - total) > 1 || left_out > 1)
          printf("WRONG at %d of %d, the first %d; %d pixels drawn, not %d\n", wrong,
                 n * (t[i].strip + 1), first, lit, total);
       else
          printf("%d pixels drawn of %d\n", lit, n * (t[i].strip + 1));
-      bad_cells += wrong || abs(lit - total) > 1;
+      bad_cells += wrong || abs(lit - total) > 1 || left_out > 1;
    }
    p_glDisable(GL_LINE_STIPPLE);
    return 1;

@@ -1,4 +1,4 @@
-the count after each of 100 renders; and the scene's terminate region against its target |<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: MIT -->
 <!-- Copyright © 2026 Andrew Haines -->
 # One page list for the TA and the 3D (SGX544): a design
 
@@ -124,7 +124,7 @@ costs nothing there.
 
 | | question | test |
 |---|---|---|
-| U1 | Are the 4 pages left after a render lost, or returned by the release at the end? | step 1 alone, serial, `sgx544_ta_dpm_log=3`: the count after each of 100 renders |
+| U1 | Are the 4 pages left after a render lost, or returned by the release at the end? | step 1 alone, serial, `sgx544_ta_dpm_log=3`: the count after each of 100 renders, and the terminate region against the target |
 | U2 | Does the release at the end work with our microkernel? It already commits a non-zero 0x063c there, but waits for a pages-freed event first, which a 3D with 0x063c = 0 may never send (every render hung with `sgx544_ovl_dealloc=0`) | needs a microkernel change: after the render's end, write 3, commit, then wait for the event |
 | U3 | Do opposite slots work, with slot 1's state page in 0x0674? | step 2, serial, scenes alternating; hashes against slot 0 |
 | U4 | What do 0x0664's three bits need to be when only one side is loaded? | the original's rule (S, §2.3) first |

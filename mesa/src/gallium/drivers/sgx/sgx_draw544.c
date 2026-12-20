@@ -293,6 +293,22 @@ sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsign
       res = sgx_resource(p);
       pitch = linear_rt_pitch(p, res);
    }
+   struct sgx_slices slices;
+
+   if (!why && view->target == PIPE_TEXTURE_3D && sgx_tex544_slices(p, &slices)) {
+      /* a 3D texture's slices, tiles of a 2D one (sgx_lower_slices_fs) */
+      if (vs)
+         why = "a vertex program does not read a 3D texture";
+      else if (view->u.tex.first_level)
+         why = "a 3D view that starts above level 0 is not sampled";
+      else if (!res->texture || !sgx544_tex_format(p->format, &f))
+         why = "it has no device copy";
+      else if (!sgx544_tex_slice_state(ss, &slices) ||
+               !sgx544_tex_slice_words(&f, &slices, ss, res->bo.va, tex))
+         why = "its size or wrap mode has no texture word";
+      *whyp = why;
+      return !why;
+   }
    if (!why && ((view->target != PIPE_TEXTURE_2D && view->target != PIPE_TEXTURE_CUBE) ||
                 view->target != p->target ||
                 (!sgx_tex544_layout(p) && !sgx_tex544_shadowed(p) && !pitch))) {

@@ -25,10 +25,11 @@
 
 /* What the SGX544's draw (sgx_draw544_vbo) does of what the SGX545's caps
  * claim: one colour buffer (its end-of-tile task stores one target, and
- * no pass a buffer as the SGX545's), and no volume (its sampler words have
- * only the 2D and cube layouts, sgx_tex544.c) */
+ * no pass a buffer as the SGX545's), and volumes up to 128 on a side (its
+ * sampler words have only the 2D and cube layouts: the slices are tiles of a
+ * 2D texture of at most 2048 x 2048, sgx544_tex_slice_grid) */
 #define SGX544_RENDER_TARGETS_MAX 1u
-#define SGX544_TEX_3D_LEVELS      0u
+#define SGX544_TEX_3D_LEVELS      8u
 
 uint64_t sgx_drv_debug;
 
@@ -509,7 +510,8 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
       /* no 4x render (the kernel reports one sample), so no
        * EXT_multisampled_render_to_texture */
       caps->surface_sample_count = false;
-      /* no volume layout in the sampler words: no OES_texture_3D */
+      /* no volume layout in the sampler words: the pixel program reads the slices as
+       * tiles (sgx_lower_slices_fs), at level 0 */
       caps->max_texture_3d_levels = SGX544_TEX_3D_LEVELS;
       /* a 24-bit depth texture is sampled as its bytes and compared in the
        * shader (sgx544_tex_is_z24, lower_z24_unpack): ARB_shadow, GL 1.4's
@@ -774,6 +776,11 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
     * attached to a framebuffer as a 2D texture anyway (rendering into a
     * volume's layer isn't done: TEX.md section 14) */
    case PIPE_TEXTURE_3D:
+      /* (the SGX544's tiles are not drawn into, and its blocks and depth texels, put together from
+       * one texel, do not go with them) */
+      if (sgx_screen(pscreen)->core->usse == SGX_USSE2)
+         return !(usage & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) &&
+                !util_format_is_compressed(format) && !sgx544_tex_is_z24(format);
       /* (the 32-bit word formats as well: one plane a channel, each plane a
        * whole volume at sgx_tex_plane_stride, T1 layout 1 and format F32;
        * a depth format's rows are a 2D layout, no volume of one) */

@@ -406,6 +406,132 @@ sgx_lower_stipple_fs(nir_shader *fs, const uint32_t rows[SGX_STIPPLE_SIZE])
    return nir_progress(true, impl, nir_metadata_none);
 }
 
+/* a wrapped coordinate in texels, 0 to size; clamped ones stay half a texel inside, so that a
+ * LINEAR filter does not reach the gutter */
+static nir_def *
+slice_wrap(nir_builder *b, nir_def *c, enum sgx_slice_wrap wrap, unsigned size)
+{
+   if (wrap == SGX_SLICE_WRAP_REPEAT)
+      return nir_fmul_imm(b, nir_ffract(b, c), size);
+   if (wrap == SGX_SLICE_WRAP_MIRROR) {
+      /* m in [0, 2), and 2 - m from 1 on */
+      nir_def *m = nir_fmul_imm(b, nir_ffract(b, nir_fmul_imm(b, c, 0.5)), 2.0);
+
+      c = nir_fmin(b, m, nir_fsub_imm(b, 2.0, m));
+   }
+   return nir_fmin(b, nir_fmax(b, nir_fmul_imm(b, c, size), nir_imm_float(b, 0.5f)),
+                   nir_imm_float(b, (float)size - 0.5f));
+}
+
+/* the tiles' normalized coordinate of texel position st of slice k (a whole number) */
+static nir_def *
+slice_tile(nir_builder *b, nir_def *const st[2], nir_def *k, const struct sgx_slices *s)
+{
+   const unsigned tile_w = s->size[0] + 2 * SGX_SLICE_GUTTER;
+   const unsigned tile_h = s->size[1] + 2 * SGX_SLICE_GUTTER;
+   /* (the half keeps the quotient off the whole numbers a rounded reciprocal would miss) */
+   nir_def *row = nir_ffloor(b, nir_fmul_imm(b, nir_fadd_imm(b, k, 0.5), 1.0 / s->cols));
+   nir_def *col = nir_fsub(b, k, nir_fmul_imm(b, row, s->cols));
+   nir_def *x = nir_fadd(b, nir_fmul_imm(b, col, tile_w), nir_fadd_imm(b, st[0], SGX_SLICE_GUTTER));
+   nir_def *y = nir_fadd(b, nir_fmul_imm(b, row, tile_h), nir_fadd_imm(b, st[1], SGX_SLICE_GUTTER));
+
+   return nir_vec2(b, nir_fmul_imm(b, x, 1.0 / (s->cols * tile_w)),
+                   nir_fmul_imm(b, y, 1.0 / (s->rows * tile_h)));
+}
+
+bool
+sgx_slice_coords(nir_builder *b, nir_def *str, const struct sgx_slices *s, nir_def *at[2],
+                 nir_def **weight)
+{
+   const unsigned depth = s->size[2];
+   nir_def *st[2], *r;
+
+   for (unsigned i = 0; i < 2; i++)
+      st[i] = slice_wrap(b, nir_channel(b, str, i), s->wrap[i], s->size[i]);
+   r = slice_wrap(b, nir_channel(b, str, 2), s->wrap[2], depth);
+   if (!s->linear || depth == 1) {
+      /* (a fraction that rounds to 1 is the last slice) */
+      at[0] = slice_tile(b, st, nir_fmin(b, nir_ffloor(b, r), nir_imm_float(b, depth - 1.0f)), s);
+      return false;
+   }
+   nir_def *p = nir_fadd_imm(b, r, -0.5), *k0 = nir_ffloor(b, p), *k1 = nir_fadd_imm(b, k0, 1.0);
+   const bool repeat = s->wrap[2] == SGX_SLICE_WRAP_REPEAT;
+
+   *weight = nir_fsub(b, p, k0);
+   if (repeat)
+      k0 = nir_bcsel(b, nir_flt_imm(b, k0, 0.0), nir_imm_float(b, depth - 1.0f), k0);
+   k1 = nir_bcsel(b, nir_fge_imm(b, k1, depth), nir_imm_float(b, repeat ? 0.0f : depth - 1.0f), k1);
+   at[0] = slice_tile(b, st, k0, s);
+   at[1] = slice_tile(b, st, k1, s);
+   return true;
+}
+
+struct slices_data {
+   const struct sgx_slices *units;
+   unsigned n;
+};
+
+/* one slice's read: the sample's texel at its 2D coordinate, at level 0 */
+static nir_def *
+slice_read(nir_builder *b, const nir_tex_instr *tex, nir_def *at)
+{
+   nir_tex_instr *t = nir_tex_instr_create(b->shader, 1);
+
+   t->op = nir_texop_tex;
+   t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t->coord_components = 2;
+   t->dest_type = tex->dest_type;
+   t->texture_index = tex->texture_index;
+   t->sampler_index = tex->sampler_index;
+   t->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, at);
+   nir_def_init(&t->instr, &t->def, tex->def.num_components, tex->def.bit_size);
+   nir_builder_instr_insert(b, &t->instr);
+   return &t->def;
+}
+
+static bool
+lower_slices(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct slices_data *sd = data;
+   static const struct sgx_slices none = {.size = {1, 1, 1}, .cols = 1, .rows = 1};
+   const unsigned u = tex->texture_index;
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int pi = nir_tex_instr_src_index(tex, nir_tex_src_projector);
+
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_3D || ci < 0 ||
+       (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl &&
+        tex->op != nir_texop_txd) ||
+       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_deref) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0)
+      return false;
+   /* (a program made before its first draw has no texture known) */
+   const struct sgx_slices *s = u < sd->n && sd->units[u].size[0] ? &sd->units[u] : &none;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *str = nir_f2f32(b, tex->src[ci].src.ssa), *at[2], *weight = NULL;
+
+   if (pi >= 0)
+      str = nir_fmul(b, str, nir_frcp(b, nir_f2f32(b, tex->src[pi].src.ssa)));
+   const bool two = sgx_slice_coords(b, str, s, at, &weight);
+   nir_def *texel = slice_read(b, tex, at[0]);
+
+   if (two)
+      texel = nir_flrp(b, texel, slice_read(b, tex, at[1]),
+                       nir_f2fN(b, nir_replicate(b, weight, texel->num_components),
+                                texel->bit_size));
+   nir_def_replace(&tex->def, texel);
+   return true;
+}
+
+bool
+sgx_lower_slices_fs(nir_shader *fs, const struct sgx_slices *units, unsigned n)
+{
+   struct slices_data sd = {units, n};
+
+   return nir_shader_tex_pass(fs, lower_slices, nir_metadata_control_flow, &sd);
+}
+
 static bool
 has_noperspective(nir_shader *nir, bool vertex)
 {

@@ -33,6 +33,9 @@ bool sgx_tex_volume(const struct pipe_resource *prsc);
 bool sgx_tex_twiddled(const struct pipe_resource *prsc, unsigned w, unsigned h);
 /* a 2D texture the SGX544 samples, laid out as sgx_tex544.h says */
 bool sgx_tex544_layout(const struct pipe_resource *prsc);
+/* a 3D texture the SGX544 samples as a 2D one of its slices: its grid (sgx_tex544.h) */
+struct sgx_slices;
+bool sgx_tex544_slices(const struct pipe_resource *prsc, struct sgx_slices *s);
 
 /* a 2D texture the SGX544 samples from a twiddled copy of its CPU data, because it is
  * also a render target (its own copy is laid out for the PBE) */

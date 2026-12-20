@@ -1272,8 +1272,10 @@ blit_dst_ok(struct pipe_screen *pscreen, const struct sgx_resource *dst,
     * refuses it, so a glCopyTexSubImage2D of an RGBA or RGB texture drew nothing right;
     * the CPU copy writes the texture through its own path. A texture already rendered into
     * is a render target and keeps the blit.) */
+   struct sgx_slices slices;
+
    if (sgx_screen(pscreen)->core->usse == SGX_USSE2 && !dst->rendered &&
-       sgx_tex544_shadowed(&dst->base))
+       (sgx_tex544_shadowed(&dst->base) || sgx_tex544_slices(&dst->base, &slices)))
       return false;
    if (sgx_drv_debug & SGX_DEBUG_NO_TEX_BLITS)
       return false;

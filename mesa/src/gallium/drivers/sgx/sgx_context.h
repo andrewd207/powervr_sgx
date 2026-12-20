@@ -258,6 +258,9 @@ struct sgx_usse2_spec {
    bool point_lower_left;
    /* a pixel program: the user clip planes it discards behind (sgx_program.c move_clip_distances) */
    uint8_t clip_planes;
+   /* a pixel program: the units with a 3D texture, their slices and wraps (sgx_lower_slices_fs);
+    * size 0 for the others */
+   struct sgx_slices slices[SGX_SPEC_TEX_UNITS];
    /* a pixel program: the polygon stipple it discards by, its rows and its number (sgx_stipple);
     * 0 and unread for none */
    uint32_t stipple;

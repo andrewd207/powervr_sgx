@@ -6445,6 +6445,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       if (!sgx_tex3d())
          NIR_PASS(_, nir, nir_shader_instructions_pass, lower_tex_3d,
                   nir_metadata_control_flow, NULL);
+      if (opts.usse2 && !vertex)
+         NIR_PASS(_, nir, sgx_lower_slices_fs, ctx->usse2_spec.slices, SGX_SPEC_TEX_UNITS);
       NIR_PASS(_, nir, nir_lower_tex, &tex);
       /* after it: the swizzle's uses of the texel become the decoded one's,
        * its 0 and 1 stay GL's */
@@ -7554,6 +7556,31 @@ spec_border_words(const struct sgx_usse2_spec *spec, uint32_t *w)
    return n;
 }
 
+/* the 3D textures' words: their units, then each one's size and state */
+#define SGX_SPEC_SLICE_WORDS  (SGX_SLICE_AXES * 2u + 1u)
+#define SGX_SPEC_SLICES_WORDS (1u + SGX_SPEC_TEX_UNITS * SGX_SPEC_SLICE_WORDS)
+
+static unsigned
+spec_slices_words(const struct sgx_usse2_spec *spec, uint32_t *w)
+{
+   unsigned n = 1;
+
+   w[0] = 0;
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
+      const struct sgx_slices *s = &spec->slices[u];
+
+      if (!s->size[0])
+         continue;
+      w[0] |= BITFIELD_BIT(u);
+      for (unsigned i = 0; i < SGX_SLICE_AXES; i++) {
+         w[n++] = s->size[i];
+         w[n++] = s->wrap[i];
+      }
+      w[n++] = s->linear; /* (the grid follows from the size) */
+   }
+   return n;
+}
+
 /* a specialisation's key: the constant buffer dwords the program read, then, for each texture unit
  * its dependent reads took, whether the unit had words and the four of them, then the blend
  * epilogue's state and colour, then the per-unit texture flags */
@@ -7600,6 +7627,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
       key[n_key++] = spec->compare[u];
    n_key += spec_border_words(spec, key + n_key);
+   n_key += spec_slices_words(spec, key + n_key);
    return n_key;
 }
 
@@ -7659,7 +7687,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
 {
    uint32_t shape[SGX_SPEC_TEX_UNITS * (SPEC_KEY_TEX_MASK_WORDS + SGX_SPEC_TEX_WORDS) +
                   SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS +
-                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS];
+                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS + SGX_SPEC_SLICES_WORDS];
    const uint32_t used = so->nir ? so->nir->info.textures_used[0] : 0;
    unsigned n = 0;
 
@@ -7698,6 +7726,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
       shape[n++] = spec->compare[u];
    n += spec_border_words(spec, shape + n);
+   n += spec_slices_words(spec, shape + n);
    return XXH64(shape, n * sizeof(*shape), 0);
 }
 
@@ -7906,7 +7935,7 @@ sgx544_border(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
       const struct pipe_sampler_state *ss = ctx->samplers[unit];
 
       if (!v || !v->texture || !ss || v->target == PIPE_TEXTURE_CUBE ||
-          util_format_is_srgb(v->format) || util_format_is_depth_or_stencil(v->format))
+          v->target == PIPE_TEXTURE_3D || util_format_is_srgb(v->format) || util_format_is_depth_or_stencil(v->format))
          continue;
       const unsigned wrap[2] = {ss->wrap_s, ss->wrap_t};
       const unsigned first = v->u.tex.first_level;
@@ -7925,6 +7954,24 @@ sgx544_border(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
       memcpy(spec->border_color[unit], ss->border_color.f, sizeof(spec->border_color[unit]));
       spec->border_size[unit][0] = u_minify(v->texture->width0, first);
       spec->border_size[unit][1] = u_minify(v->texture->height0, first);
+   }
+}
+
+/* the 3D textures of a USSE2 pixel program's draw (one that can't be sampled is left out, and the
+ * draw refused: sgx544_stage_unit_words) */
+static void
+sgx544_slices(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
+              struct sgx_usse2_spec *spec)
+{
+   unsigned unit;
+
+   BITSET_FOREACH_SET (unit, so->nir->info.textures_used, SGX_SPEC_TEX_UNITS) {
+      const struct pipe_sampler_view *v = ctx->views[unit];
+      struct sgx_slices s;
+
+      if (v && v->texture && ctx->samplers[unit] && v->target == PIPE_TEXTURE_3D &&
+          sgx_tex544_slices(v->texture, &s) && sgx544_tex_slice_state(ctx->samplers[unit], &s))
+         spec->slices[unit] = s;
    }
 }
 
@@ -8209,7 +8256,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
    uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * (1 + SGX_SPEC_TEX_WORDS) +
                  SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS +
-                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS];
+                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS + SGX_SPEC_SLICES_WORDS];
    unsigned n_key = 0;
    struct sgx_usse2_spec spec = {.values = cb, .n_values = avail, .specialised = true,
                                  .no_uniform_fold = so->spec.no_uniform_fold};
@@ -8250,6 +8297,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, &spec.tex_float, spec.swz,
                       &spec.zunpack, spec.compare);
       sgx544_border(ctx, so, &spec);
+      sgx544_slices(ctx, so, &spec);
    } else {
       spec.points = ctx->prim544 == SGXWS_POINTS && so->writes_psize;
       spec.point_coord = spec.points && ctx->fs && ctx->fs->point_coord544;

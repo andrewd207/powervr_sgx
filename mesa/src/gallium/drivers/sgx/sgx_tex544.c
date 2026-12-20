@@ -460,6 +460,122 @@ sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler
 }
 
 bool
+sgx544_tex_slice_grid(unsigned w, unsigned h, unsigned d, struct sgx_slices *s)
+{
+   const unsigned tile_w = w + 2 * SGX_SLICE_GUTTER, tile_h = h + 2 * SGX_SLICE_GUTTER;
+   size_t best = 0;
+
+   *s = (struct sgx_slices){.size = {w, h, d}};
+   if (!w || !h || !d)
+      return false;
+   for (unsigned cols = 1; cols <= d && cols * tile_w <= SGX544_T1_SIZE_MAX; cols++) {
+      const unsigned rows = DIV_ROUND_UP(d, cols);
+      const size_t texels = (size_t)sgx544_tex_pad(cols * tile_w) * sgx544_tex_pad(rows * tile_h);
+
+      if (rows * tile_h > SGX544_T1_SIZE_MAX || (best && texels >= best))
+         continue;
+      best = texels;
+      s->cols = cols;
+      s->rows = rows;
+   }
+   return best != 0;
+}
+
+unsigned
+sgx544_tex_slices_w(const struct sgx_slices *s)
+{
+   return s->cols * (s->size[0] + 2 * SGX_SLICE_GUTTER);
+}
+
+unsigned
+sgx544_tex_slices_h(const struct sgx_slices *s)
+{
+   return s->rows * (s->size[1] + 2 * SGX_SLICE_GUTTER);
+}
+
+size_t
+sgx544_tex_slices_bytes(const struct sgx544_tex_fmt *f, const struct sgx_slices *s)
+{
+   return sgx544_tex_level_bytes(f, sgx544_tex_slices_w(s), sgx544_tex_slices_h(s));
+}
+
+/* the places of texel i of n along a tile's side: its own and, at an edge, the opposite gutter's */
+static unsigned
+slice_places(unsigned i, unsigned n, unsigned at[3])
+{
+   unsigned k = 0;
+
+   at[k++] = i + SGX_SLICE_GUTTER;
+   if (i == 0)
+      at[k++] = n + SGX_SLICE_GUTTER;
+   if (i == n - 1)
+      at[k++] = 0;
+   return k;
+}
+
+void
+sgx544_tex_encode_slice(const struct sgx544_tex_fmt *f, const struct sgx_slices *s, unsigned z,
+                        uint8_t *dst, const uint8_t *src, size_t src_stride, unsigned x0,
+                        unsigned y0, unsigned x1, unsigned y1)
+{
+   const unsigned w = s->size[0], h = s->size[1];
+   const unsigned pw = sgx544_tex_pad(sgx544_tex_slices_w(s));
+   const unsigned ph = sgx544_tex_pad(sgx544_tex_slices_h(s));
+   const unsigned tx = z % s->cols * (w + 2 * SGX_SLICE_GUTTER);
+   const unsigned ty = z / s->cols * (h + 2 * SGX_SLICE_GUTTER);
+
+   if (z >= s->size[2])
+      return;
+   for (unsigned y = y0; y < MIN2(y1, h); y++) {
+      unsigned ys[3], ny = slice_places(y, h, ys);
+
+      for (unsigned x = x0; x < MIN2(x1, w); x++) {
+         unsigned xs[3], nx = slice_places(x, w, xs);
+
+         for (unsigned j = 0; j < ny; j++)
+            for (unsigned i = 0; i < nx; i++)
+               put_unit(f, dst + sgx544_tex_twiddle(tx + xs[i], ty + ys[j], pw, ph) * f->unit_bytes,
+                        src + y * src_stride + (size_t)x * f->unit_bytes);
+      }
+   }
+}
+
+bool
+sgx544_tex_slice_state(const struct pipe_sampler_state *ss, struct sgx_slices *s)
+{
+   const unsigned wrap[SGX_SLICE_AXES] = {ss->wrap_s, ss->wrap_t, ss->wrap_r};
+
+   for (unsigned i = 0; i < SGX_SLICE_AXES; i++) {
+      unsigned word;
+
+      if (!wrap_value(wrap[i], &word))
+         return false;
+      s->wrap[i] = word == SGX544_T0_WRAP_VAL_REPEAT   ? SGX_SLICE_WRAP_REPEAT
+                   : word == SGX544_T0_WRAP_VAL_MIRROR ? SGX_SLICE_WRAP_MIRROR
+                                                       : SGX_SLICE_WRAP_CLAMP;
+   }
+   /* (with a filter each way the slices are mixed for both) */
+   s->linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR ||
+               ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
+   return true;
+}
+
+bool
+sgx544_tex_slice_words(const struct sgx544_tex_fmt *f, const struct sgx_slices *s,
+                       const struct pipe_sampler_state *ss, uint32_t base, uint32_t t[4])
+{
+   const struct sgx544_tex_state st = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .min_linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR,
+      .mag_linear = ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR,
+      .mip_filter = PIPE_TEX_MIPFILTER_NONE,
+   };
+
+   return sgx544_tex_words_raw(f, sgx544_tex_slices_w(s), sgx544_tex_slices_h(s), &st, base, t);
+}
+
+bool
 sgx544_tex_view_swizzle(enum pipe_format format, const uint8_t swz[4], uint16_t *out)
 {
    unsigned sw[4] = {swz[0], swz[1], swz[2], swz[3]};

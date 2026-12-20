@@ -25,6 +25,7 @@
  *             mask
  *   stipple   glPolygonStipple: every pixel of a full quad against a pattern with no symmetry (needs
  *             SGX_DISCARD=1)
+ *   tex3d     3D textures: the nearest slice, two mixed, r repeated, and s at its edge for each wrap
  *   polymode  glPolygonMode: GL_LINE draws a quad's outline with no diagonal and a triangle
  *             strip's with it, GL_POINT its corners alone, and GL_FILL again fills
  *   dbias     the depth-bias probe: prints which of two quads wins per cell and depth step
@@ -79,6 +80,8 @@
 #define G21_DBIAS_SLOPE  0.0625f
 #define G21_DBIAS_UNITS  64.0f
 #define G21_DBIAS_FACTOR 4.0f
+/* the 3D texture case's textures, texels a side */
+#define G21_3D_SIZE 4
 /* the stipple case's pattern: its rows and columns, and the bytes of a row */
 #define G21_STIPPLE_PX  32
 #define G21_STIPPLE_ROW (G21_STIPPLE_PX / 8)
@@ -135,6 +138,8 @@
    X(void, glShadeModel, (GLenum))                                                             \
    X(void, glPolygonMode, (GLenum, GLenum))                                                    \
    X(void, glPolygonStipple, (const GLubyte *))                                                \
+   X(void, glTexCoord3f, (GLfloat, GLfloat, GLfloat))                                          \
+   X(void, glTexImage3D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *)) \
    X(void, glLogicOp, (GLenum))                                                                \
    X(void, glColorMask, (GLboolean, GLboolean, GLboolean, GLboolean))                          \
    X(void, glEnableClientState, (GLenum))                                                      \
@@ -977,6 +982,63 @@ case_stipple(void)
    return 1;
 }
 
+/* fixed function, 3D textures of G21_3D_SIZE texels a side. The first has a colour a slice (red,
+ * green, blue, white): the nearest slice, two mixed, r past 1 repeated, and the last and first slices
+ * mixed at r = 0. The second has a colour a column (red, green, green, green), read at s = 0 with a
+ * LINEAR filter: half of each edge's column when s repeats, the first one alone otherwise. */
+static int
+case_tex3d(void)
+{
+   static const struct {
+      GLint filter, wrap;
+      float s, r;
+      unsigned char want[3];
+   } t[2][G21_CELLS] = {
+      {{GL_NEAREST, GL_CLAMP_TO_EDGE, 0.5f, 0.375f, {0, G21_FULL, 0}},
+       {GL_LINEAR, GL_CLAMP_TO_EDGE, 0.5f, 0.25f, {G21_FULL / 2, G21_FULL / 2, 0}},
+       {GL_NEAREST, GL_REPEAT, 0.5f, 1.625f, {0, 0, G21_FULL}},
+       {GL_LINEAR, GL_REPEAT, 0.5f, 0.0f, {G21_FULL, G21_FULL / 2, G21_FULL / 2}}},
+      {{GL_LINEAR, GL_REPEAT, 0.0f, 0.5f, {G21_FULL / 2, G21_FULL / 2, 0}},
+       {GL_LINEAR, GL_CLAMP_TO_EDGE, 0.0f, 0.5f, {G21_FULL, 0, 0}},
+       {GL_LINEAR, GL_MIRRORED_REPEAT, 0.0f, 0.5f, {G21_FULL, 0, 0}},
+       {GL_NEAREST, GL_REPEAT, 0.375f, 0.5f, {0, G21_FULL, 0}}},
+   };
+   static const unsigned char slice[G21_3D_SIZE][3] = {
+      {G21_FULL, 0, 0}, {0, G21_FULL, 0}, {0, 0, G21_FULL}, {G21_FULL, G21_FULL, G21_FULL}};
+   unsigned char texel[G21_3D_SIZE * G21_3D_SIZE * G21_3D_SIZE][G21_CHANNELS];
+   GLuint tex[2];
+
+   p_glGenTextures(2, tex);
+   p_glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+   p_glEnable(GL_TEXTURE_3D);
+   p_glClearColor(0, 0, 0, 1);
+   for (unsigned n = 0; n < 2; n++) {
+      for (unsigned i = 0; i < G21_3D_SIZE * G21_3D_SIZE * G21_3D_SIZE; i++) {
+         const unsigned x = i % G21_3D_SIZE, z = i / (G21_3D_SIZE * G21_3D_SIZE);
+
+         memcpy(texel[i], slice[n ? x != 0 : z], sizeof(slice[0]));
+         texel[i][3] = G21_FULL;
+      }
+      p_glBindTexture(GL_TEXTURE_3D, tex[n]);
+      p_glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA, G21_3D_SIZE, G21_3D_SIZE, G21_3D_SIZE, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, texel);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      for (unsigned k = 0; k < G21_CELLS; k++) {
+         p_glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, t[n][k].filter);
+         p_glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, t[n][k].filter);
+         p_glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, t[n][k].wrap);
+         p_glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, t[n][k].wrap);
+         p_glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, t[n][k].wrap);
+         p_glTexCoord3f(t[n][k].s, 0.5f, t[n][k].r);
+         facing_quad(k, 1);
+      }
+      p_glFinish();
+      for (unsigned k = 0; k < G21_CELLS; k++)
+         check_cell(n ? "tex3d columns" : "tex3d slices", k, t[n][k].want);
+   }
+   return 1;
+}
+
 /* fixed function, a user clip plane: x >= 0 keeps the right two cells of a full quad */
 static int
 case_clipplane(void)
@@ -1293,6 +1355,8 @@ main(int argc, char **argv)
       ran = case_logicop();
    else if (!strcmp(c, "stipple"))
       ran = case_stipple();
+   else if (!strcmp(c, "tex3d"))
+      ran = case_tex3d();
    else if (!strcmp(c, "polymode"))
       ran = case_polymode();
    else if (!strcmp(c, "alphatest"))
@@ -1303,7 +1367,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex shadow flat zls dbias vtf facing twoside "
-                      "hfloat border logicop polymode alphatest clipplane stipple pointcoord\n");
+                      "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }
    err = p_glGetError();

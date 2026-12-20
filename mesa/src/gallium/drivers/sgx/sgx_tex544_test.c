@@ -687,6 +687,67 @@ test_ints_as_floats(void)
    CHECK(sgx544_ints_as_floats_ok(false), "another core refused its integers as floats");
 }
 
+#define SLICES_SIDE_MAX 128u
+#define SLICES_W 5u
+#define SLICES_H 3u
+#define SLICES_D 7u
+
+/* a 3D texture's slices as tiles: every size up to 128 on a side has a grid, the largest no more
+ * than 2048 x 2048; and each tile, its gutter too, holds its slice's texels, the gutter the
+ * opposite edge's, whether the slice is written at once or a texel at a time */
+static void
+test_slices(void)
+{
+   struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_R8G8B8A8_UNORM);
+   struct sgx_slices s;
+   uint32_t src[SLICES_H][SLICES_W];
+
+   for (unsigned w = 1; w <= SLICES_SIDE_MAX; w++)
+      for (unsigned d = 1; d <= SLICES_SIDE_MAX; d++)
+         CHECK(sgx544_tex_slice_grid(w, SLICES_SIDE_MAX, d, &s) && s.cols * s.rows >= d &&
+                  sgx544_tex_slices_w(&s) <= SGX544_T1_SIZE_MAX &&
+                  sgx544_tex_slices_h(&s) <= SGX544_T1_SIZE_MAX,
+               "no grid for %u x %u x %u", w, SLICES_SIDE_MAX, d);
+   sgx544_tex_slice_grid(SLICES_SIDE_MAX, SLICES_SIDE_MAX, SLICES_SIDE_MAX, &s);
+   CHECK(sgx544_tex_slices_bytes(&f, &s) == 2048u * 2048u * BYTES_RGBA, "128 cubed takes %zu bytes",
+         sgx544_tex_slices_bytes(&f, &s));
+   CHECK(!sgx544_tex_slice_grid(4096, 4, 4, &s), "a slice with no room for its gutter has a grid");
+   for (unsigned single = 0; single < 2; single++) {
+      CHECK(sgx544_tex_slice_grid(SLICES_W, SLICES_H, SLICES_D, &s), "no grid");
+      uint8_t *mem = calloc(1, sgx544_tex_slices_bytes(&f, &s));
+      const unsigned pw = sgx544_tex_pad(sgx544_tex_slices_w(&s));
+      const unsigned ph = sgx544_tex_pad(sgx544_tex_slices_h(&s));
+      unsigned wrong = 0;
+
+      for (unsigned z = 0; z < SLICES_D; z++) {
+         for (unsigned y = 0; y < SLICES_H; y++)
+            for (unsigned x = 0; x < SLICES_W; x++)
+               src[y][x] = 1 + x + 16 * y + 256 * z;
+         if (!single)
+            sgx544_tex_encode_slice(&f, &s, z, mem, (const uint8_t *)src, sizeof(src[0]), 0, 0, ~0u,
+                                    ~0u);
+         for (unsigned i = 0; single && i < SLICES_W * SLICES_H; i++)
+            sgx544_tex_encode_slice(&f, &s, z, mem, (const uint8_t *)src, sizeof(src[0]),
+                                    i % SLICES_W, i / SLICES_W, i % SLICES_W + 1, i / SLICES_W + 1);
+      }
+      for (unsigned z = 0; z < SLICES_D; z++) {
+         for (unsigned y = 0; y < SLICES_H + 2; y++) {
+            for (unsigned x = 0; x < SLICES_W + 2; x++) {
+               const unsigned tx = z % s.cols * (SLICES_W + 2) + x;
+               const unsigned ty = z / s.cols * (SLICES_H + 2) + y;
+               uint32_t got;
+
+               memcpy(&got, mem + sgx544_tex_twiddle(tx, ty, pw, ph) * BYTES_RGBA, sizeof(got));
+               wrong += got != 1 + (x + SLICES_W - 1) % SLICES_W +
+                                  16 * ((y + SLICES_H - 1) % SLICES_H) + 256 * z;
+            }
+         }
+      }
+      CHECK(!wrong, "%u texels of the tiles are wrong%s", wrong, single ? ", written singly" : "");
+      free(mem);
+   }
+}
+
 int
 main(void)
 {
@@ -711,6 +772,7 @@ main(void)
    test_view_swizzle();
    test_linear_layout();
    test_imported_strided();
+   test_slices();
    if (failures) {
       printf("%d failures\n", failures);
       return 1;

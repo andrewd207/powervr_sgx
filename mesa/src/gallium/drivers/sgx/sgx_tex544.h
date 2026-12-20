@@ -27,6 +27,7 @@
 #include <stdint.h>
 
 #include "sgx2_isa.h" /* BIT(), GENMASK(), FIELD_PREP(), FIELD_GET() */
+#include "sgx/compiler/sgx_compiler.h" /* struct sgx_slices */
 
 #include "pipe/p_defines.h"
 #include "util/format/u_formats.h"
@@ -143,6 +144,28 @@ void sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned 
 void sgx544_tex_decode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
                            size_t dst_stride, const uint8_t *src, unsigned x0, unsigned y0,
                            unsigned x1, unsigned y1);
+
+/* ---- 3D textures ---- */
+
+/* No volume layout is known, so a 3D texture is a 2D one of its slices (struct sgx_slices): level 0
+ * alone. The grid that pads to the fewest texels; false if none fits the sampler's size */
+bool sgx544_tex_slice_grid(unsigned w, unsigned h, unsigned d, struct sgx_slices *s);
+/* the 2D texture's size, and its bytes */
+unsigned sgx544_tex_slices_w(const struct sgx_slices *s);
+unsigned sgx544_tex_slices_h(const struct sgx_slices *s);
+size_t sgx544_tex_slices_bytes(const struct sgx544_tex_fmt *f, const struct sgx_slices *s);
+/* copy the box x0..x1, y0..y1 of slice z from its rows (src) into its tile, and what of it is at an
+ * edge into the gutter at the opposite one */
+void sgx544_tex_encode_slice(const struct sgx544_tex_fmt *f, const struct sgx_slices *s, unsigned z,
+                             uint8_t *dst, const uint8_t *src, size_t src_stride, unsigned x0,
+                             unsigned y0, unsigned x1, unsigned y1);
+/* a sampler's wraps and filter for the pixel program (s's grid is kept); false for a wrap it does
+ * not do (the mirrored clamps). A border is the edge's texel */
+bool sgx544_tex_slice_state(const struct pipe_sampler_state *ss, struct sgx_slices *s);
+/* the words of the 2D texture at base, for a program that wraps the coordinates itself */
+bool sgx544_tex_slice_words(const struct sgx544_tex_fmt *f, const struct sgx_slices *s,
+                            const struct pipe_sampler_state *ss, uint32_t base,
+                            uint32_t t[4]);
 
 /* ---- the texture words ---- */
 

@@ -711,6 +711,90 @@ TEST_F(sgx2_compile_test, stipple_bits)
    b.constant_fold_alu = false;
 }
 
+/* a wrapped texel position of c (in texels) as the GL's rules have it: the texel NEAREST reads */
+static int
+wrapped_texel(int i, int size, uint8_t wrap)
+{
+   const int period = 2 * size, m = ((i % period) + period) % period;
+
+   if (wrap == SGX_SLICE_WRAP_REPEAT)
+      return ((i % size) + size) % size;
+   if (wrap == SGX_SLICE_WRAP_MIRROR)
+      return m < size ? m : period - 1 - m;
+   return std::min(std::max(i, 0), size - 1);
+}
+
+/* the slice atlas's coordinates: at each texel's centre from one size below the texture to two past
+ * it, for each wrap and filter, the tile and the texel in it are the ones GL's wrap names, and half
+ * way between two slices each has half the weight */
+TEST_F(sgx2_compile_test, slice_coordinates)
+{
+   static const uint16_t sizes[][5] = {{5, 3, 7, 3, 3}, {4, 8, 1, 1, 1}, {16, 2, 4, 2, 2}};
+   unsigned wrong = 0;
+
+   b.constant_fold_alu = true;
+   for (const auto &z : sizes) {
+      for (uint8_t wrap = SGX_SLICE_WRAP_CLAMP; wrap <= SGX_SLICE_WRAP_MIRROR; wrap++) {
+         for (int axis = 0; axis < 3; axis++) {
+            for (int i = -z[axis]; i < 3 * z[axis]; i++) {
+               for (int mode = 0; mode < 3; mode++) {
+                  /* NEAREST, LINEAR at the centre, LINEAR half a slice on */
+                  struct sgx_slices s = {};
+                  float c[3];
+                  int want[3];
+
+                  for (int a = 0; a < 3; a++) {
+                     const int t = a == axis ? i : 0;
+
+                     s.size[a] = z[a];
+                     s.wrap[a] = wrap;
+                     c[a] = (t + 0.5f + (a == 2 && mode == 2 ? 0.5f : 0.0f)) / z[a];
+                     want[a] = wrapped_texel(t, z[a], wrap);
+                  }
+                  s.cols = z[3];
+                  s.rows = z[4];
+                  s.linear = mode != 0;
+                  nir_def *at[2] = {}, *weight = NULL;
+                  const bool two =
+                     sgx_slice_coords(&b, nir_imm_vec3(&b, c[0], c[1], c[2]), &s, at, &weight);
+
+                  EXPECT_EQ(two, s.linear && z[2] > 1);
+                  float total = 0.0f, mine = 0.0f, next = 0.0f;
+                  const int after = wrapped_texel((axis == 2 ? i : 0) + 1, z[2], wrap);
+
+                  for (int k = 0; k < (two ? 2 : 1); k++) {
+                     ASSERT_TRUE(nir_def_is_const(at[k]));
+                     const float w = !two ? 1.0f
+                                          : k ? nir_scalar_as_float(nir_get_scalar(weight, 0))
+                                              : 1.0f - nir_scalar_as_float(nir_get_scalar(weight, 0));
+                     const float x = nir_scalar_as_float(nir_get_scalar(at[k], 0)) * s.cols * (z[0] + 2);
+                     const float y = nir_scalar_as_float(nir_get_scalar(at[k], 1)) * s.rows * (z[1] + 2);
+                     const int col = (int)floorf(x / (z[0] + 2)), row = (int)floorf(y / (z[1] + 2));
+                     const int slice = row * s.cols + col;
+
+                     total += w;
+                     if (slice == want[2])
+                        mine += w;
+                     if (slice == after)
+                        next += w;
+                     wrong += fabsf(x - col * (z[0] + 2) - 1.0f - (want[0] + 0.5f)) > 1e-2f ||
+                              fabsf(y - row * (z[1] + 2) - 1.0f - (want[1] + 0.5f)) > 1e-2f ||
+                              slice < 0 || slice >= z[2];
+                  }
+                  if (mode == 2 && want[2] != after && z[2] > 1)
+                     wrong += fabsf(mine - 0.5f) > 1e-2f || fabsf(next - 0.5f) > 1e-2f;
+                  else if (mode != 2)
+                     wrong += fabsf(mine - 1.0f) > 1e-2f;
+                  wrong += fabsf(total - 1.0f) > 1e-5f;
+               }
+            }
+         }
+      }
+   }
+   b.constant_fold_alu = false;
+   EXPECT_EQ(wrong, 0u);
+}
+
 /* a colour mask keeping green and alpha, no blending: the products are the colour and
  * nothing, then the kept bytes the tile and nothing */
 TEST_F(sgx2_compile_test, colour_mask_keeps_green_alpha)

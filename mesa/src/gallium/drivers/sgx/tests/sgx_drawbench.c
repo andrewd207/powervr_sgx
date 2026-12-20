@@ -1292,7 +1292,7 @@ check_polygon_mode(struct bench *bb)
 
 /* the colour is texture unit 0 at the colour input's x and y */
 static nir_shader *
-make_texture_fs(void)
+make_texture_dim_fs(enum glsl_sampler_dim dim, unsigned coords)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                   sgx_get_nir_options(false), "bench_texture_fs");
@@ -1303,13 +1303,19 @@ make_texture_fs(void)
    in->data.location = VARYING_SLOT_VAR0;
    in->data.interpolation = INTERP_MODE_SMOOTH;
    out->data.location = FRAG_RESULT_COLOR;
-   nir_store_var(&b, out, nir_tex(&b, nir_trim_vector(&b, nir_load_var(&b, in), 2),
-                                 .dim = GLSL_SAMPLER_DIM_2D,
+   nir_store_var(&b, out, nir_tex(&b, nir_trim_vector(&b, nir_load_var(&b, in), coords),
+                                 .dim = dim,
                                  .dest_type = nir_type_float32), 0xf);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    BITSET_SET(b.shader->info.textures_used, 0);
    BITSET_SET(b.shader->info.samplers_used, 0);
    return b.shader;
+}
+
+static nir_shader *
+make_texture_fs(void)
+{
+   return make_texture_dim_fs(GLSL_SAMPLER_DIM_2D, 2);
 }
 
 #define BENCH_TEXTURE_SIZE 16u
@@ -1621,6 +1627,95 @@ check_stipple(struct bench *bb)
    return fails;
 }
 
+#define BENCH_SLICES 4u
+
+/* 3D textures: each draw is recorded, its program follows the size, wrap and filter, and a texture
+ * of the same size and state has the same one */
+static int
+check_slices(struct bench *bb)
+{
+   static const struct {
+      unsigned depth, wrap, filter;
+      int same_as;
+   } t[] = {
+      {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_NEAREST, -1},
+      {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, -1},
+      {BENCH_SLICES, PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_FILTER_LINEAR, -1},
+      {2 * BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, -1},
+      {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, 1},
+   };
+   struct pipe_context *p = bb->pipe;
+   struct pipe_shader_state fss = {.type = PIPE_SHADER_IR_NIR,
+                                   .ir.nir = make_texture_dim_fs(GLSL_SAMPLER_DIM_3D, 3)};
+   void *fs = p->create_fs_state(p, &fss);
+   uint64_t prog[ARRAY_SIZE(t)] = {0};
+   int fails = 0;
+
+   set_real_matrix(bb, 0, BENCH_ANGLE_STEP);
+   p->bind_vs_state(p, bb->vs);
+   p->bind_vertex_elements_state(p, bb->velems);
+   p->bind_fs_state(p, fs);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+      struct pipe_resource tt = {
+         .target = PIPE_TEXTURE_3D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .bind = PIPE_BIND_SAMPLER_VIEW, .width0 = BENCH_TEXTURE_SIZE,
+         .height0 = BENCH_TEXTURE_SIZE, .depth0 = t[i].depth, .array_size = 1,
+      };
+      struct pipe_sampler_state ss = {
+         .wrap_s = t[i].wrap, .wrap_t = t[i].wrap, .wrap_r = t[i].wrap,
+         .min_img_filter = t[i].filter, .mag_img_filter = t[i].filter,
+         .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+      };
+      struct pipe_sampler_view vt = {
+         .target = PIPE_TEXTURE_3D, .format = tt.format, .swizzle_r = PIPE_SWIZZLE_X,
+         .swizzle_g = PIPE_SWIZZLE_Y, .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+      };
+      struct pipe_box box = {.width = BENCH_TEXTURE_SIZE, .height = BENCH_TEXTURE_SIZE,
+                             .depth = t[i].depth};
+      struct pipe_resource *tex = bb->screen->resource_create(bb->screen, &tt);
+      struct pipe_sampler_view *view = tex ? p->create_sampler_view(p, tex, &vt) : NULL;
+      struct pipe_transfer *trans = NULL;
+      void *sampler = p->create_sampler_state(p, &ss), *none = NULL;
+      void *map = view ? p->texture_map(p, tex, 0, PIPE_MAP_WRITE, &box, &trans) : NULL;
+      unsigned before = bench_recorded;
+
+      if (!map) {
+         fprintf(stderr, "sgx_drawbench: 3D texture %u: not made\n", i);
+         return fails + 1;
+      }
+      memset(map, 0xff, (size_t)trans->layer_stride * t[i].depth);
+      p->texture_unmap(p, trans);
+      p->set_sampler_views(p, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+      p->bind_sampler_states(p, MESA_SHADER_FRAGMENT, 0, 1, &sampler);
+      draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+      const struct sgx_pipe_shader *v =
+         sgx_usse2_specialize_fs(sgx_context(p), sgx_context(p)->fs);
+
+      prog[i] = v ? v->prog.code_fprint : 0;
+      if (bench_recorded != before + 1) {
+         fprintf(stderr, "sgx_drawbench: 3D texture: draw %u was not recorded\n", i);
+         fails++;
+      }
+      for (int j = 0; j < (int)i; j++) {
+         if ((prog[j] == prog[i]) != (j == t[i].same_as)) {
+            fprintf(stderr, "sgx_drawbench: 3D texture: draws %d and %u have %s program\n", j, i,
+                    prog[j] == prog[i] ? "the same" : "another");
+            fails++;
+         }
+      }
+      p->flush(p, NULL, 0);
+      p->bind_sampler_states(p, MESA_SHADER_FRAGMENT, 0, 1, &none);
+      p->delete_sampler_state(p, sampler);
+      p->set_sampler_views(p, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+      p->sampler_view_release ? p->sampler_view_release(p, view) : (void)0;
+      pipe_resource_reference(&tex, NULL);
+   }
+   p->bind_fs_state(p, bb->fs);
+   p->delete_fs_state(p, fs);
+   printf("3D textures: %d failures\n", fails);
+   return fails;
+}
+
 /* the default vfetch against SGX_DEBUG=novfetch's CPU gather: each draw's vertex task reads
  * the same inputs through its DMAs and indices.  0 or the failures. */
 static int
@@ -1755,6 +1850,7 @@ main(int argc, char **argv)
       fails += check_stored_depth(&bb);
       fails += check_clip_planes(&bb);
       fails += check_stipple(&bb);
+      fails += check_slices(&bb);
    }
    return fails ? 1 : 0;
 }

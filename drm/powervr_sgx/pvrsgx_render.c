@@ -162,28 +162,6 @@ void pvrsgx_pb_range(const struct pvrsgx_pb *pb, u32 half, struct pvrsgx_pb_rang
 	pb_thresholds(n, r);
 }
 
-/*
- * The pages of @r a scene's TA took, from where it left the free list's head
- * (0x0700): the list is linked in page order, so it took those before @head. A
- * head outside @r is a scene that went on into pages a 3D had returned: all of
- * @r, and no more, so the number never passes the half's size.
- */
-u32 pvrsgx_pb_range_taken(const struct pvrsgx_pb_range *r, u32 head)
-{
-	return head >= r->first && head <= r->last ? head - r->first : r->last - r->first + 1;
-}
-
-/*
- * @r's thresholds for a page count that starts at @count instead of 0: each the
- * same number of pages above the start as before.
- */
-void pvrsgx_pb_range_count_from(struct pvrsgx_pb_range *r, u32 count)
-{
-	r->ta_pages += count;
-	r->zls_pages += count;
-	r->pds_pages += count;
-}
-
 /* The PB's free list and descriptor as new: at creation, and after a reset (pb_rearm). */
 static void pb_init(struct pvrsgx_pb *pb)
 {

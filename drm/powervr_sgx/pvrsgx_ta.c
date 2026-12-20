@@ -1551,25 +1551,6 @@ module_param_named(sgx544_ovl_begin_late, pvrsgx_sgx544_ovl_begin_late, uint, 06
 MODULE_PARM_DESC(sgx544_ovl_begin_late, "SGX544 overlap: a TA beside a running 3D leaves 0x0a04/0x0aa0/0x0388/0x0a74/0x0c74 to its own 3D stage (default 0: written at the scene's start as always)");
 
 /*
- * SGX544 overlap: the DPM has one count of the pages in use (0x0724, 0x072c),
- * which a scene's free-list load sets to 0x0638. With a 3D still returning the
- * scene before's pages, a count from 0 goes below 0, and the TA then waits for
- * ever for a page (docs/porting/ta-3d-overlap.md, "The hangs"). 1: such a scene's
- * count starts at the pages the scene before it took, and its thresholds are
- * that much higher, so that returns only bring it down to 0 or above. The number
- * is the scene before's own, from where its TA left the list (ovl.taken), never
- * the live count, so it can't add up over scenes: it is at most one half's
- * pages, and a scene with no 3D beside it starts from 0 again. A 3D that ends
- * before the load has nothing left to return; the count then just stays above
- * the pages in use by a number the thresholds allow for.
- */
-static unsigned int pvrsgx_sgx544_ovl_count;
-module_param_named(sgx544_ovl_count, pvrsgx_sgx544_ovl_count, uint, 0644);
-MODULE_PARM_DESC(sgx544_ovl_count, "SGX544 overlap, on trial: a TA beside a running 3D counts its pages from those the 3D may still return (1) or from 0 (default 0)");
-/* A count and its thresholds are 16-bit fields: a half far below them. */
-#define SGX544_TA_DPM_COUNT_MAX		GENMASK(15, 0)
-
-/*
  * Bring-up: a wait between the free list's load and the rest of the scene's
  * start, beside a running 3D, so that the 3D's returns come before the TA takes
  * its first page: the order the hang needs, on purpose.
@@ -1588,7 +1569,7 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	u32 pd = pvrsgx_mmu_pd_addr(job->ctx->vm->mmu);
 	struct sgx544_ta_scene_rec *rec;
 	struct pvrsgx_pb_range r;
-	u32 load_sel, count = 0, wait_us;
+	u32 load_sel, wait_us;
 	int err;
 
 	ta->sent = true;
@@ -1609,17 +1590,13 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	pvrsgx_pb_range(ta->pb, ta->half, &r);
 	ta->first = r.first;
 	ta->last = r.last;
-	if (ta->live_3d && READ_ONCE(pvrsgx_sgx544_ovl_count)) {
-		count = min(sdev->ovl.taken, SGX544_TA_DPM_COUNT_MAX - r.ta_pages);
-		pvrsgx_pb_range_count_from(&r, count);
-	}
 	/* the list's memory as its registers below say it is (round 39) */
 	pvrsgx_pb_freelist_reset_range(ta->pb, &r);
 	/* The free list in the hardware's form (sgx544-a31.md, "Tenth round"). */
 	ta_wr(sdev, SGX544_TA_DPM_FREE_LIST, kobj_va(ta->pb->freelist));
 	ta_wr(sdev, SGX544_TA_DPM_FREE_RANGE, ta->last << SGX544_TA_PAGE_SHIFT | ta->first);
 	ta_wr(sdev, SGX544_TA_DPM_FREE_TAIL, (ta->last - 1) << SGX544_TA_PAGE_SHIFT);
-	ta_wr(sdev, SGX544_TA_DPM_FREE_NEXT, count << SGX544_TA_PAGE_SHIFT | count);
+	ta_wr(sdev, SGX544_TA_DPM_FREE_NEXT, SGX544_TA_DPM_FREE_NEXT_NONE_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_TA_THRESH, r.ta_pages);
 	ta_wr(sdev, SGX544_TA_DPM_ZLS_THRESH, r.zls_pages);
 	ta_wr(sdev, SGX544_TA_DPM_PDS_THRESH, r.zls_pages | SGX544_TA_DPM_THRESH_HIGH_FLAG);
@@ -2386,18 +2363,6 @@ static int scene_dpm_commit(struct pvrsgx_device *sdev, u32 pd, bool render_0658
 	return 0;
 }
 
-/* The pages the scene's TA took, for the count of a scene that runs beside its 3D. */
-static u32 scene_pages_taken(struct pvrsgx_device *sdev, const struct pvrsgx_ta_ctx *ta)
-{
-	const struct pvrsgx_pb_range r = { .first = ta->first, .last = ta->last };
-	u32 head = sgx_rd(sdev, SGX544_TA_DPM_HEAD) & SGX544_TA_PAGE_LOW_MASK;
-
-	if (ta->live_3d && (head < r.first || head > r.last))
-		drm_warn_once(&sdev->base, "ta: a scene beside a 3D took more than its half of the parameter buffer (head 0x%x, half 0x%x-0x%x)\n",
-			      head, r.first, r.last);
-	return pvrsgx_pb_range_taken(&r, head);
-}
-
 /* The 3D's free list from the TA's live counters. */
 static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 {
@@ -2421,7 +2386,6 @@ static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 			 sgx_rd(sdev, SGX544_CORE0_3D_04C0), sgx_rd(sdev, SGX544_CORE1_3D_04C0));
 	}
 	ta_dpm_log(sdev, "after the TA");
-	sdev->ovl.taken = scene_pages_taken(sdev, job->transfer.ta);
 	pvrsgx_ta_handover(sdev, 0);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
 		      SGX544_TA_WAIT_HANDOVER, pd);

@@ -90,40 +90,10 @@ static void rt_test_dbg_track(struct kunit *test)
 }
 #endif
 
-/*
- * The overlap's page count (sgx544_ovl_count): what a scene took comes from its
- * own half's head, whatever came before it, and a raised count raises every
- * threshold alike.
- */
-static void rt_test_pb_range_count(struct kunit *test)
-{
-	struct pvrsgx_pb_range r = {
-		.first = 0x1022, .last = 0x2043,
-		.ta_pages = 0x1032, .zls_pages = 0x1000, .pds_pages = 0xf00,
-	};
-	const u32 half = 0x1022;
-
-	KUNIT_EXPECT_EQ(test, pvrsgx_pb_range_taken(&r, 0x1022), 0);
-	KUNIT_EXPECT_EQ(test, pvrsgx_pb_range_taken(&r, 0x1022 + 0x37), 0x37);
-	KUNIT_EXPECT_EQ(test, pvrsgx_pb_range_taken(&r, 0x2043), half - 1);
-	/* into the other half's returned pages, or off the list's end */
-	KUNIT_EXPECT_EQ(test, pvrsgx_pb_range_taken(&r, 0x10), half);
-	KUNIT_EXPECT_EQ(test, pvrsgx_pb_range_taken(&r, PB_FREELIST_END_VAL), half);
-
-	pvrsgx_pb_range_count_from(&r, half);
-	KUNIT_EXPECT_EQ(test, r.ta_pages, 0x1032 + half);
-	KUNIT_EXPECT_EQ(test, r.zls_pages, 0x1000 + half);
-	KUNIT_EXPECT_EQ(test, r.pds_pages, 0xf00 + half);
-	KUNIT_EXPECT_EQ(test, r.first, 0x1022);
-	KUNIT_EXPECT_EQ(test, r.last, 0x2043);
-	KUNIT_EXPECT_LE(test, r.ta_pages, 0xffff);
-}
-
 static struct kunit_case pvrsgx_rt_test_cases[] = {
 	KUNIT_CASE(rt_test_720x480_1x),
 	KUNIT_CASE(rt_test_720x480_4x),
 	KUNIT_CASE(rt_test_sgx530_64x64),
-	KUNIT_CASE(rt_test_pb_range_count),
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	KUNIT_CASE(rt_test_dbg_track),
 #endif

@@ -120,10 +120,6 @@ void pvrsgx_pb_freelist_reset_range(struct pvrsgx_pb *pb, const struct pvrsgx_pb
 #define PVRSGX_PB_WHOLE			1
 /* The pages and thresholds of half @half of @pb (the whole PB when it has no halves). */
 void pvrsgx_pb_range(const struct pvrsgx_pb *pb, u32 half, struct pvrsgx_pb_range *r);
-/* How many of @r's pages a scene took, its TA having left the free list's head at @head. */
-u32 pvrsgx_pb_range_taken(const struct pvrsgx_pb_range *r, u32 head);
-/* The thresholds of @r for a page count that starts at @count. */
-void pvrsgx_pb_range_count_from(struct pvrsgx_pb_range *r, u32 count);
 
 /* A render target's tiling numbers. */
 struct pvrsgx_rt_numbers {

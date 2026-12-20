@@ -46,6 +46,8 @@
  *             module's probe_vis_log (the results are in dmesg); never fails
  *   viscost   prints the time of a frame of 8 draws with no query, one around them all and one each,
  *             small draws and full ones; never fails
+ *   mscost    prints the time of a frame of 8 full draws at 1x and at 4x, 64, 256 and 1024 pixels a
+ *             side (sgx544_msaa=1); never fails
  *   miplevel  the mip level a read takes, every level its own grey, as the texels a pixel grow by an
  *             eighth of a level a step: plain, at a computed coordinate, projected, and with biases,
  *             of a 2D texture and a cube map. Prints each read's levels; a step within a quarter of a
@@ -223,6 +225,8 @@
    X(void, glTexParameteri, (GLenum, GLenum, GLint))                                           \
    X(void, glTexParameterfv, (GLenum, GLenum, const GLfloat *))                                \
    X(void, glTexCoord2f, (GLfloat, GLfloat))                                                   \
+   X(void, glDeleteRenderbuffers, (GLsizei, const GLuint *))                                   \
+   X(void, glDeleteFramebuffers, (GLsizei, const GLuint *))                                    \
    X(void, glGenRenderbuffers, (GLsizei, GLuint *))                                            \
    X(void, glBindRenderbuffer, (GLenum, GLuint))                                               \
    X(void, glRenderbufferStorageMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei))      \
@@ -1911,6 +1915,63 @@ ms_check(const char *what, unsigned got, unsigned want)
       bad_cells++;
 }
 
+/* the time of a frame, waited for, in microseconds: G21_VC_DRAWS full draws with depth into an n x n
+ * buffer of that many samples (0: one), or a negative number without one */
+static double
+mscost_us(unsigned n, unsigned samples)
+{
+   struct timespec a, b;
+   GLuint fbo, rb[2];
+   double us = -1.0;
+
+   p_glGenFramebuffers(1, &fbo);
+   p_glGenRenderbuffers(2, rb);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glBindRenderbuffer(GL_RENDERBUFFER, rb[0]);
+   p_glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_RGBA8, n, n);
+   p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[0]);
+   p_glBindRenderbuffer(GL_RENDERBUFFER, rb[1]);
+   p_glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, n, n);
+   p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+   if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+      p_glViewport(0, 0, n, n);
+      for (unsigned f = 0; f < G21_VC_WARMUP + G21_VC_FRAMES; f++) {
+         if (f == G21_VC_WARMUP) {
+            p_glFinish();
+            clock_gettime(CLOCK_MONOTONIC, &a);
+         }
+         p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+         for (unsigned d = 0; d < G21_VC_DRAWS; d++) {
+            p_glColor3f(d & 1, 1, 0);
+            ms_rect(n, 0, 0, n, n, 0.9f - 0.1f * d);
+         }
+         p_glFinish();
+      }
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      us = ((b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) * 1e-3) / G21_VC_FRAMES;
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteRenderbuffers(2, rb);
+   p_glDeleteFramebuffers(1, &fbo);
+   return us;
+}
+
+static int
+case_mscost(void)
+{
+   static const unsigned size[] = {64, 256, 1024};
+
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   for (unsigned i = 0; i < sizeof(size) / sizeof(size[0]); i++) {
+      const double one = mscost_us(size[i], 0), four = mscost_us(size[i], G21_MS_SAMPLES);
+
+      printf("MSCOST %u x %u: 1x %.1f us, 4x %.1f us\n", size[i], size[i], one, four);
+   }
+   p_glDisable(GL_DEPTH_TEST);
+   return 1;
+}
+
 static int
 case_msaa(unsigned n)
 {
@@ -2029,6 +2090,8 @@ main(int argc, char **argv)
       ran = case_depthrt();
    else if (!strcmp(c, "visindex"))
       ran = case_visindex();
+   else if (!strcmp(c, "mscost"))
+      ran = case_mscost();
    else if (!strcmp(c, "viscost"))
       ran = case_viscost();
    else if (!strcmp(c, "miplevel"))
@@ -2074,7 +2137,7 @@ main(int argc, char **argv)
    else if (!strcmp(c, "pointcoord"))
       ran = case_pointcoord();
    else {
-      fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
+      fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
                       "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }

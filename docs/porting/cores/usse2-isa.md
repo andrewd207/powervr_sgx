@@ -431,9 +431,11 @@ no faults.
 | Class | Source fields | Destination field |
 |---|---|---|
 | fma (0x00) | pairs | pairs ("fma on hardware") |
-| test (0x09), bank r | pairs; it compares **lane 0 only** | (writes a predicate) |
+| test (0x09), bank r, float op (fsub) | pairs; it compares **lane 0 only** | (writes a predicate) |
+| test (0x09), bank r, integer or bitwise op | **single** (2026-12-20, below) | single |
 | test (0x09), bank o | **single**: field 1 is o1 | |
-| testmask (0x0f) | pairs: field 1 read r2 | pairs: field 1 wrote r2 |
+| testmask (0x0f), float op | pairs: field 1 read r2 | pairs: field 1 wrote r2 |
+| testmask (0x0f), and | **single** (2026-12-20, below) | single |
 | ima16 (0x14), imae (0x15), ima32 (0x1a) | single | single |
 | pack (0x08, `001d8002 40800c3d` form) | pairs | **single**: field 1 wrote r1 |
 | or (0x0a), limm (0x1f) | single (every probe's readback) | single |
@@ -447,6 +449,20 @@ no faults.
   bank r. How pa, sa and the other banks number under each class is open, and so is whether
   fma's o destination counts pairs.
 - **Integer ops count single registers in all three classes**, as the SGX545 does.
+- **So do the integer and bitwise ops of test and testmask** (hardware, 2026-12-20). The probes
+  above used the float subtract alone. `UK_TEST_PROBE=1` builds a microkernel that asks the
+  question in its init task, each form with the registers set so that the two readings give
+  opposite answers, then the other way round. Three loads gave the same:
+  - and (r4, and r5, an odd one), xor with an immediate and with a register, isubu16, isub16,
+    iadd32 and shl: all eight by the single registers, none by the pairs;
+  - the destination of `test.isubu16.ne p0, r6, r4, #1` with r4 = 9: r6 = 0xffff0008, r12
+    untouched. The low half is the result, and **the upper half came back as 0xffff**: a
+    handler that uses the result as 32 bits has to mask it. isub16 wasn't measured for this;
+  - `testmask.and.ne.dword r6, r4, r4` with r4 = 1 and r8 = 0: r6 = 1, r12 untouched. The true
+    value is 1 here, not 1.0;
+  - the control, `test.fsub.lt` with fields 4 and 6, was false both ways round, which fits
+    neither reading. Why the float test behaves differently in this task isn't known. The
+    microkernel has none.
 - **Fields 124-127 are the internal registers in a pair-numbered class too.** A testmask
   with destination field 126 wrote 1.0 into the register that `limm r126` and `or o0, r126`
   address (i2). That is not r252: the pair rule doesn't apply to this range. Confirmed
@@ -1477,7 +1493,7 @@ Probes in `lab/flow/probe/`, each run on the copy's pixel task (4096 pixels).
   - **A test writes p0.** Comparing r0 with itself (2 < 2, false) gave 0x222 on all 4096 pixels.
   - **limm's predicate field gates it per pixel:** h9-11 = 1 is p0, and 5 is !p0.
   - **p0 isn't cleared between tasks.** With no test, the two limms read leftovers: 0x111 on 3967 pixels, 0x222 on 129. A program must write a predicate before reading it.
-  - **The test's source fields count register pairs: field n is r(2n), at least in bank r.** This is not the SGX545 reading.
+  - **A float test's source fields count register pairs: field n is r(2n), at least in bank r.** This is not the SGX545 reading. (An integer test's count single registers: "Register numbering by class".)
     - **Field 1 = r2:**
       - r0 = 2, r2 = 3 gave all true;
       - r0 = 3, r2 = 2 gave all false;

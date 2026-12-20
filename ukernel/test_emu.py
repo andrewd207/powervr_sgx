@@ -76,6 +76,11 @@ def test_init(code, man):
     assert mem.rd(HOSTCTL) == 1, "init must set ui32InitStatus = PVRSRV_USSE_EDM_INIT_COMPLETE"
     assert mem.rd(CTLBLK + 4 * 0x18) == 0x00010000, "init must write the advisory version word"
     print("  init (clean): ui32InitStatus = 1, version word written  OK")
+    if os.environ.get("UK_TEST_PROBE") == "1":
+        # the emulator's registers are single: every form by the named ones, none by the pairs
+        tp = [mem.rd(CTLBLK + 4 * w) for w in range(0x37, 0x3C)]
+        assert tp == [tp[2], 0, tp[2], 8, 0], "test numbering probe: " + " ".join(map(hex, tp))
+        print("  test numbering probe: " + " ".join(map(hex, tp)) + ", single as the emulator's are  OK")
 
 
 def test_recovery_init(code, man):

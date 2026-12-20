@@ -350,9 +350,14 @@ shl o5, sa6, c7
 shr r0, g17, r1
 and r0, r[idx1+2], pa2
 # test: a destination, nodst, the other spellings of a condition; without fmt
-# bank r counts pairs in test's sources and all of testmask's operands (r2 is
+# bank r counts pairs in a float test's sources and a float testmask's operands (r2 is
 # field 1), bank o single in test, the other banks the field's number
 test.isub16.ne p2, r1, r2, r4 [syncs f2_0]
+# an integer or bitwise test names single registers, odd ones too
+test.and.eq p0, r5, r5
+test.xor.ne p0, r6, r7
+test.isubu16.ne p0, r15, r15, #1
+testmask.and.ne.dword r5, r3, r7
 test.fsub.lt p0, r2, o1
 test.fsub.lt p0, r254, o127
 test.fsub.lt p0, o1, pa3
@@ -597,8 +602,8 @@ reject test.fsub.lt p0, r0, r2 [h12_15=16]
 reject test.fsub.lt p0, r1, r2
 reject test.fsub.lt p0, r2, r3
 reject test.fsub.lt p0, r256, r0
-reject testmask.and.eq.byte r1, r2, r4
-reject testmask.and.eq.byte r0, r3, r4
+reject testmask.fsub.eq.byte r1, r2, r4
+reject testmask.fsub.eq.byte r0, r3, r4
 reject ima16 r0, r1, r2, r3 [rpt=9]
 reject imae r0, r1, #128, r2
 reject (pn) imae r0, r1, r2, r3

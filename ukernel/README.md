@@ -144,6 +144,16 @@ image offline; `stores.py sgx544` prints the loads and stores each handler
 makes in one task (the fact sheet, "Ten memory operations per event task"):
 with `EVENT_EMIT` the event task makes none and the worker is not limited.
 
+**Which assembler.** The SGX544 images in use (md5 90bcc527, 8136e31a) were first built with an
+`sgx2-asm` of 2026-12-11. From f596583e (2026-12-14) on the assembler took every `test` to
+count register pairs and refused odd registers; an image built from source changed to suit it
+would have tested the wrong registers. The hardware counts pairs for the float ops alone
+(`docs/porting/cores/usse2-isa.md`, "Register numbering by class"; `UK_TEST_PROBE=1` builds the
+image that asks it). With the rule corrected the current assembler builds both images again,
+byte for byte, from this source, with
+`UK_XFER_CONST_DROP=0x63c,0x480 UK_TA_FINISH_GUARD=1 UK_USSE2_GUESS=idf`, and for 8136e31a
+`UK_HOST_TA_EVENTS=1`, packed with features 0x82 and 0x182.
+
 For the first transfers (the plan's stage 6) the SGX544 image's cache waits are
 bounded (`WAIT_BOUND`): a wait that gives up leaves its number (the `_waitN`
 label in the manifest) at control block +0xa0, a count at +0xa4 and the last

@@ -41,6 +41,14 @@ def s16(v):
     return v - 0x10000 if v & 0x8000 else v
 
 
+def bits_f32(v):
+    return struct.unpack("<f", struct.pack("<I", v))[0]
+
+
+def f32_bits(f):
+    return struct.unpack("<I", struct.pack("<f", f))[0]
+
+
 class EmuError(Exception):
     pass
 
@@ -456,6 +464,7 @@ class USSE:
         "iadd16": (lambda a, b: (a + b) & 0xFFFF, 16), "isub16": (lambda a, b: (a - b) & 0xFFFF, 16),
         "iaddu16": (lambda a, b: (a + b) & 0xFFFF, 16), "isubu16": (lambda a, b: (a - b) & 0xFFFF, 16),
         "iadd32": (lambda a, b: (a + b) & M32, 32), "iaddu32": (lambda a, b: (a + b) & M32, 32),
+        "fsub": (lambda a, b: f32_bits(bits_f32(a) - bits_f32(b)), 32),
     }
 
     def op_test(self, t, x, d, ops, pc, text):

@@ -6,7 +6,10 @@
 #ifndef SGX_SCREEN_H
 #define SGX_SCREEN_H
 
+#include <sys/types.h>
+
 #include "pipe/p_screen.h"
+#include "util/list.h"
 #include "util/simple_mtx.h"
 #include "util/pb_slab.h"
 #include "util/slab.h"
@@ -224,6 +227,8 @@ struct sgx_screen {
    const struct sgxws_device_info *info;
    const struct sgx_core *core; /* sgx_core.h */
    struct disk_cache *disk_cache; /* sgx_disk_cache.h; NULL: none */
+   struct list_head cache_link; /* among the screens with one (sgx_disk_cache.c) */
+   pid_t cache_pid;             /* the process whose thread writes it */
    /* the programs held back from it, the newest first, with their lock */
    simple_mtx_t cache_lock;
    struct sgx_cache_held *cache_held;

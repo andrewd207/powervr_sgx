@@ -25,8 +25,8 @@
  * MESA_SHADER_CACHE_DISABLE=1 or SGX_DEBUG=nodiskcache turns it off.
  *
  * A program made goes to the disk only once no compile has come for a while (SGX_CACHE_QUIET_MS), at
- * 4 MB of them, or with the screen; until then a lookup finds it in memory. A process that ends
- * sooner without destroying its screen leaves none behind.
+ * 4 MB of them, with the screen, or when the process exits (not with SGX_CACHE_EXIT=0); until then a
+ * lookup finds it in memory. A process that a signal or _exit ends sooner leaves none behind.
  */
 
 #ifndef SGX_DISK_CACHE_H
@@ -43,6 +43,10 @@ struct sgx_shader;
 struct sgx_varyings;
 
 void sgx_disk_cache_init(struct sgx_screen *screen);
+/* cache as the screen's (init's last step): what it holds is written at the process's end too */
+void sgx_disk_cache_attach(struct sgx_screen *screen, struct disk_cache *cache);
+/* (exit's handler, for the test) */
+void sgx_disk_cache_at_exit(void);
 
 /* whether the compile's program may come from the cache or go there, and its key */
 bool sgx_disk_cache_key(struct disk_cache *cache, const struct nir_shader *nir,

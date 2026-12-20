@@ -12,7 +12,7 @@
  * counted apart: the texture was rewritten under the render.
  *
  *   sgx_texrace MODE [tex=N] [target=N] [frames=N] [flight=N] [layers=N] [clamp] [mips] [finish]
- *                  [clear] [norender]
+ *                  [clear] [norender] [close]
  *
  * MODE: sub      glTexSubImage2D of the whole texture
  *       image    glTexImage2D
@@ -38,6 +38,7 @@
  * clamp: CLAMP_TO_EDGE, not REPEAT: the SGX544 driver samples such a texture of one level in its rows,
  *   any other 2D one through a twiddled copy. mips: every level, sampled NEAREST_MIPMAP_NEAREST,
  *   glGenerateMipmap after each change.
+ * close: the display is closed at the end (the context released, eglTerminate), not left to the exit.
  * finish: glFinish before each change, which must pass whatever the driver does: the control.
  *
  * Prints wrong frames and pixels, the ms a frame of the texture calls alone, and the ms a frame (the change, the draw and the flush, and the
@@ -150,7 +151,7 @@ static EGLDisplay dpy;
 static EGLContext ctxs[CONTEXTS_MAX];
 static unsigned tex_px = TEX_PX_DEFAULT, target_px = TARGET_PX_DEFAULT;
 static unsigned frames = FRAMES_DEFAULT, flight = FLIGHT_DEFAULT, layers = LAYERS_DEFAULT;
-static bool finish_first, clamp, mips, clear_first, no_render;
+static bool finish_first, clamp, mips, clear_first, no_render, close_display;
 static enum mode mode;
 static double upload_ms; /* in the texture calls */
 static uint8_t *texels, *pixels;
@@ -640,7 +641,7 @@ main(int argc, char **argv)
          mode = m;
    if (mode == N_MODES) {
       printf("usage: sgx_texrace sub|image|partial|shared|inframe|cube|freed|render|both|vertex|depth|depthrt|units|vunits "
-             "[tex=N] [target=N] [frames=N] [flight=N] [layers=N] [clamp] [mips] [finish] [clear] [norender]\n");
+             "[tex=N] [target=N] [frames=N] [flight=N] [layers=N] [clamp] [mips] [finish] [clear] [norender] [close]\n");
       return EXIT_SETUP;
    }
    for (int i = 2; i < argc; i++) {
@@ -662,6 +663,10 @@ main(int argc, char **argv)
       }
       if (!strcmp(argv[i], "clear")) {
          clear_first = true;
+         continue;
+      }
+      if (!strcmp(argv[i], "close")) {
+         close_display = true;
          continue;
       }
       if (!strcmp(argv[i], "norender")) {
@@ -793,5 +798,9 @@ main(int argc, char **argv)
           clear_first ? " clear" : "", no_render ? " norender" : "",
           bad_frames || err ? "FAIL" : "PASS", bad_frames, frames, bad_px, other_px, other_frames, ms / frames,
           upload_ms / frames, err);
+   if (close_display) {
+      eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+      eglTerminate(dpy);
+   }
    return bad_frames || err;
 }

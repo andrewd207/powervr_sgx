@@ -23,6 +23,7 @@
 #include "sgx_disk_cache.h"
 #include "sgx_resource.h"
 #include "sgx_screen.h"
+#include "sgx_texture.h"
 
 /* A fence: the renders submitted before it, up to its kick number (renders
  * finish in order).  Waiting for idle here made the swap's throttle (DRI
@@ -113,6 +114,7 @@ sgx_flush_frame(struct sgx_context *ctx)
    /* SGX_DEBUG=serial: wait for every frame's render (as before frames
     * overlapped) */
    e = sgxws_flush(ctx->hw, (sgx_drv_debug & SGX_DEBUG_SERIAL) ? 2000 : 0);
+   sgx_tex544_retired_reap(screen, false);
    sgx_check_reset(ctx);
    if (sgx_drv_debug & SGX_DEBUG_ZLS_DUMP)
       dump_zls(ctx);
@@ -222,6 +224,13 @@ sgx_stats_report(struct sgx_context *ctx)
       ctx->stats.draw_ns * ms,
       ctx->stats.flush_ns * ms, ctx->stats.tex_ns * ms, ctx->stats.tex_copy_ns * ms,
       ctx->stats.compile_ns * ms);
+   if (ctx->stats.tex_copy_fresh || ctx->stats.tex_copy_reused || ctx->stats.tex_copy_waits)
+      fprintf(stderr,
+              "sgx stats: copies queued renders read: %u replaced by new memory, %u by idle copies, "
+              "%u waited for; held %u KiB, at most %u KiB\n",
+              ctx->stats.tex_copy_fresh, ctx->stats.tex_copy_reused, ctx->stats.tex_copy_waits,
+              (unsigned)(sgx_screen(ctx->base.screen)->tex544_retired_bytes >> 10),
+              (unsigned)(sgx_screen(ctx->base.screen)->tex544_retired_peak >> 10));
    fprintf(stderr,
            "sgx stats: USSE2 programs made again for new uniform values: %u compiled (%.1f ms), "
            "%u patched (%.1f ms), %u probe compiles (%.1f ms), %u check failures, %u made for "

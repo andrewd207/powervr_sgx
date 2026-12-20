@@ -327,7 +327,7 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
       if (view->target == PIPE_TEXTURE_CUBE && p->last_level &&
           ss->min_mip_filter == PIPE_TEX_MIPFILTER_NONE) {
          /* the sampler spaces the faces by level 0 alone */
-         va = sgx_tex544_cube0(res, &why);
+         va = sgx_tex544_cube0(ctx, res, &why);
       } else if (res->texture && sgx_tex544_layout(p)) {
          va = res->bo.va;
       } else if (res->texture) {
@@ -343,7 +343,7 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
             res->rendered = 0;
             res->write_gen544++;
          }
-         va = sgx_tex544_shadow(res, &why);
+         va = sgx_tex544_shadow(ctx, res, &why);
          if (pitch)
             log_sample544(res, ss, false, 0, pitch, refusal);
       } else {
@@ -503,8 +503,10 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
                sgx_resource(ctx->views[fs->prog.sample544[k].unit]->texture);
 
             r->use_seq = sgxws_next_seq(ctx->hw);
-            if (r->sample544_path == SGX544_SAMPLE_PATH_COPY)
-               r->shadow544_seq = sgxws_next_seq(ctx->hw);
+            /* whichever of its copies the draw read: a write then leaves it alone until this
+             * kick is done (copy_writable, sgx_texture.c) */
+            r->shadow544_seq = r->use_seq;
+            r->cube0_seq = r->use_seq;
          }
       }
    }

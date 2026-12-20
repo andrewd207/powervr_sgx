@@ -28,6 +28,15 @@ struct sgx_tex_copy {
 
 struct sgx_vbo_entry;
 
+/* A sampled copy (shadow544, cube0) that a newer one replaced while queued renders could still
+ * read it: copy_writable (sgx_texture.c) */
+struct sgx_tex544_retired {
+   struct sgxws_bo bo;
+   uint32_t bytes;
+   uint32_t seq;         /* the last kick that samples it */
+   uint32_t retired_seq; /* the kick being recorded when it was replaced */
+};
+
 struct sgx_resource {
    struct pipe_resource base;
 
@@ -90,6 +99,7 @@ struct sgx_resource {
     * RGBA cube with 5 levels, 0x3000 with mipmapping).
     * level0_gen counts the writes to level 0; cube0_gen is the one cube0 has. */
    struct sgxws_bo cube0;
+   uint32_t cube0_seq; /* SGX544: the last kick that sampled cube0 */
    /* SGX544: a texture that is also a render target keeps its legacy copy (bo),
     * and is sampled from this twiddled one (sgx_tex544_shadow), made again when
     * write_gen544 has moved on from shadow544_gen.  A shared/imported buffer
@@ -97,7 +107,7 @@ struct sgx_resource {
     * made here from the mapped BO when the linear layout can't serve the sampler. */
    struct sgxws_bo shadow544;
    uint32_t shadow544_gen, write_gen544;
-   uint32_t shadow544_seq; /* the last kick that sampled shadow544 (a shared copy's) */
+   uint32_t shadow544_seq; /* the last kick that sampled shadow544 */
    uint8_t sample544_path; /* the last SGX544 sampling path logged for this resource */
    uint32_t level0_gen, cube0_gen;
 

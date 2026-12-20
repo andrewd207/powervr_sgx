@@ -686,6 +686,9 @@ struct sgx_context {
       bool on;
       uint64_t t0, cpu0, draw_ns, flush_ns, tex_ns, compile_ns, rb_ns, rb_bytes;
       uint64_t tex_copy_ns;     /* the sampled copies made of textures at draws (sgx_tex544_shadow) */
+      unsigned tex_copy_fresh, tex_copy_reused; /* of them, into new or reused memory, as renders
+                                                   read the old copy; or waited for those */
+      unsigned tex_copy_waits;
       unsigned frames, draws, verts, flushes, tex_writes, tex_flushes;
       unsigned fl_eof, fl_other, fl_switch, fl_read,
          fl_deferred;           /* flushes by cause */

@@ -267,8 +267,8 @@ static u32 pvrsgx_ta_screen(const struct drm_powervr_sgx_ext_sgx544_ta *e)
  * Bring-up (SGX544, default 0 = the device's own size): cap the TA's parameter
  * buffer at this many pages, the DPM's thresholds and the free list following
  * it. A working TA run's size can then be tried without rebuilding
- * (sgx544-a31.md, "The TA stall against the working TA"). The first context to
- * ask sets the PB's size, so a context asking for another size is refused.
+ * (sgx544-a31.md, "The TA stall against the working TA"). Every
+ * context gets that size, whatever it asks for (pvrsgx_pb_get()).
  */
 static unsigned int pvrsgx_sgx544_ta_pb_pages;
 module_param_named(sgx544_ta_pb_pages, pvrsgx_sgx544_ta_pb_pages, uint, 0444);
@@ -284,7 +284,7 @@ MODULE_PARM_DESC(sgx544_ta_pb_pages, "Bring-up (SGX544): cap the TA's parameter 
  * pages, which the request does not, and never grows past the device's own
  * size; 0 leaves the request to pvrsgx_pb_get()'s default.
  */
-static u32 pvrsgx_ta_pb_req_pages(const struct pvrsgx_device *sdev)
+u32 pvrsgx_ta_pb_req_pages(const struct pvrsgx_device *sdev)
 {
 	u32 cap = READ_ONCE(pvrsgx_sgx544_ta_pb_pages);
 	u32 req;

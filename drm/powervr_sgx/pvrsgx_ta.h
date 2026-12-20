@@ -140,6 +140,7 @@ void pvrsgx_ta_handover(struct pvrsgx_device *sdev, u32 base);
 u32 pvrsgx_ta_wait(struct pvrsgx_device *sdev, u32 reg, u32 mask);
 /* Which recent render scene's TA objects hold the BIF's fault page, logged. */
 void pvrsgx_ta_dpm_log_render_end(struct pvrsgx_device *sdev);
+u32 pvrsgx_ta_pb_req_pages(const struct pvrsgx_device *sdev);
 void pvrsgx_ta_fault_owner(struct pvrsgx_device *sdev);
 
 #endif /* PVRSGX_TA_H */

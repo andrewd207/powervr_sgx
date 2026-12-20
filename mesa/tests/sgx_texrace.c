@@ -12,6 +12,7 @@
  * counted apart: the texture was rewritten under the render.
  *
  *   sgx_texrace MODE [tex=N] [target=N] [frames=N] [flight=N] [layers=N] [clamp] [mips] [finish]
+ *                  [clear] [norender]
  *
  * MODE: sub      glTexSubImage2D of the whole texture
  *       image    glTexImage2D
@@ -21,14 +22,20 @@
  *       freed    as inframe, each update a new texture, deleted once its column is drawn: what the
  *                frame being recorded reads must not be given to the next one
  *       cube     the six faces' level 0 of a mipmapped cube map, sampled without mipmapping
+ *       render   a new texture a frame, uploaded to, then rendered into: its left half gets a colour of
+ *                its own (clear: the whole of it another one before that); the rest keeps the upload
+ *       both     as sub, the left half of the target drawn with CLAMP_TO_EDGE and the right with REPEAT:
+ *                one texture sampled in its rows and through its copy
+ * norender: in mode render, the driver was told to have no memory for what it renders into
+ *   (SGX_ROWS544_FAIL=<tex>): the renders are left out and the whole texture keeps the upload.
  * flight: 1 to FLIGHT_MAX frames before the read-back (how many the driver queues: SGX_SLOTS).
  * clamp: CLAMP_TO_EDGE, not REPEAT: the SGX544 driver samples such a texture of one level in its rows,
  *   any other 2D one through a twiddled copy. mips: every level, sampled NEAREST_MIPMAP_NEAREST,
  *   glGenerateMipmap after each change.
  * finish: glFinish before each change, which must pass whatever the driver does: the control.
  *
- * Prints wrong frames and pixels, the ms a frame of the texture calls alone, and the ms a frame (the change, the draw and the flush, and the
- * wait for the last, without the read-back); exit 0 when every pixel of every frame is right.
+ * Prints wrong frames and pixels, the ms a frame of the texture calls alone, and the ms a frame (the
+ * change, the draw and the flush, and the wait for the last, without the read-back); exit 0 when every pixel of every frame is right.
  *
  * Build: zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -O2 -I<mesa>/include sgx_texrace.c
  *   -L<lib> -lEGL -lGLESv2 -o sgx_texrace. Run with EGL_PLATFORM=surfaceless.
@@ -52,6 +59,8 @@
 #define CELLS             4
 #define INFRAME_UPDATES   8
 #define CUBE_FACES        6
+#define RENDER_VERSIONS   3     /* mode render's a frame: the upload, the clear, the left half */
+#define HALVES            2
 #define CONTEXTS_MAX      2
 #define QUAD_VERTS        4
 #define RGBA_BYTES        4
@@ -59,8 +68,10 @@
 #define MAX_PX            2048
 #define EXIT_SETUP        2
 
-enum mode { MODE_SUB, MODE_IMAGE, MODE_PARTIAL, MODE_SHARED, MODE_INFRAME, MODE_CUBE, MODE_FREED, N_MODES };
-static const char *const mode_names[N_MODES] = {"sub", "image", "partial", "shared", "inframe", "cube", "freed"};
+enum mode { MODE_SUB, MODE_IMAGE, MODE_PARTIAL, MODE_SHARED, MODE_INFRAME, MODE_CUBE, MODE_FREED,
+            MODE_RENDER, MODE_BOTH, N_MODES };
+static const char *const mode_names[N_MODES] = {"sub", "image", "partial", "shared", "inframe", "cube", "freed",
+                                                 "render", "both"};
 
 static const char vs_src[] =
    "attribute vec4 a;\n"
@@ -97,11 +108,11 @@ static EGLDisplay dpy;
 static EGLContext ctxs[CONTEXTS_MAX];
 static unsigned tex_px = TEX_PX_DEFAULT, target_px = TARGET_PX_DEFAULT;
 static unsigned frames = FRAMES_DEFAULT, flight = FLIGHT_DEFAULT, layers = LAYERS_DEFAULT;
-static bool finish_first, clamp, mips;
+static bool finish_first, clamp, mips, clear_first, no_render;
 static enum mode mode;
 static double upload_ms; /* in the texture calls */
 static uint8_t *texels, *pixels;
-static GLuint tex;
+static GLuint tex, tex_fbo;
 static GLuint fbos[CONTEXTS_MAX][FLIGHT_MAX];
 
 static double
@@ -157,7 +168,7 @@ static void
 context_init(unsigned c)
 {
    const char *fs = mode == MODE_CUBE      ? fs_cube_src
-                    : mode == MODE_PARTIAL ? fs_cells_src
+                    : mode == MODE_PARTIAL || mode == MODE_RENDER ? fs_cells_src
                                            : fs_whole_src;
    GLuint p = glCreateProgram();
    GLint ok = 0;
@@ -269,6 +280,13 @@ want_version(unsigned x, unsigned y, unsigned f)
       return cell_version(y * CELLS / target_px * CELLS + x * CELLS / target_px, f);
    if (mode == MODE_INFRAME || mode == MODE_FREED)
       return f * INFRAME_UPDATES + x * INFRAME_UPDATES / target_px + 1;
+   if (mode == MODE_RENDER) {
+      const unsigned upload = f * RENDER_VERSIONS + 1;
+
+      if (no_render)
+         return upload;
+      return x < target_px / HALVES ? upload + 2 : clear_first ? upload + 1 : upload;
+   }
    return f + 1;
 }
 
@@ -284,6 +302,44 @@ same(const uint8_t *p, unsigned version)
    return true;
 }
 
+/* the bound framebuffer cleared to version i's colour */
+static void
+clear_to(unsigned i)
+{
+   uint8_t c[RGBA_BYTES];
+
+   colour(i, c);
+   glClearColor(c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f, 1.0f);
+   glClear(GL_COLOR_BUFFER_BIT);
+}
+
+/* mode render's texture of frame f */
+static void
+render_into_new(unsigned f)
+{
+   const unsigned upload = f * RENDER_VERSIONS + 1;
+   double t;
+
+   fill(upload, tex_px * tex_px);
+   glDeleteTextures(1, &tex);
+   glGenTextures(1, &tex);
+   glBindTexture(GL_TEXTURE_2D, tex);
+   texture_params();
+   t = now_ms();
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tex_px, tex_px, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+   upload_ms += now_ms() - t;
+   if (!tex_fbo)
+      glGenFramebuffers(1, &tex_fbo);
+   glBindFramebuffer(GL_FRAMEBUFFER, tex_fbo);
+   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+   if (clear_first)
+      clear_to(upload + 1);
+   glEnable(GL_SCISSOR_TEST);
+   glScissor(0, 0, tex_px / HALVES, tex_px);
+   clear_to(upload + 2);
+   glDisable(GL_SCISSOR_TEST);
+}
+
 static void
 frame_draw(unsigned f)
 {
@@ -297,11 +353,14 @@ frame_draw(unsigned f)
    }
    if (finish_first)
       glFinish();
+   if (mode == MODE_RENDER)
+      render_into_new(f);
    glBindFramebuffer(GL_FRAMEBUFFER, fbos[c][f % flight]);
    glClear(GL_COLOR_BUFFER_BIT);
    switch (mode) {
    case MODE_SUB:
    case MODE_SHARED:
+   case MODE_BOTH:
       fill(f + 1, tex_px * tex_px);
       t = now_ms();
       glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex_px, tex_px, GL_RGBA, GL_UNSIGNED_BYTE, texels);
@@ -356,8 +415,17 @@ frame_draw(unsigned f)
    }
    if (mips)
       glGenerateMipmap(GL_TEXTURE_2D);
-   quad(v, 0, 1);
-   draw(v);
+   if (mode == MODE_BOTH) {
+      for (unsigned i = 0; i < HALVES; i++) {
+         clamp = !i;
+         texture_params();
+         quad(v, i, HALVES);
+         draw(v);
+      }
+   } else {
+      quad(v, 0, 1);
+      draw(v);
+   }
    glFlush();
 }
 
@@ -375,8 +443,8 @@ main(int argc, char **argv)
       if (!strcmp(argv[1], mode_names[m]))
          mode = m;
    if (mode == N_MODES) {
-      printf("usage: sgx_texrace sub|image|partial|shared|inframe|cube|freed [tex=N] [target=N] [frames=N] "
-             "[flight=N] [layers=N] [clamp] [mips] [finish]\n");
+      printf("usage: sgx_texrace sub|image|partial|shared|inframe|cube|freed|render|both [tex=N] "
+             "[target=N] [frames=N] [flight=N] [layers=N] [clamp] [mips] [finish] [clear] [norender]\n");
       return EXIT_SETUP;
    }
    for (int i = 2; i < argc; i++) {
@@ -396,11 +464,20 @@ main(int argc, char **argv)
          mips = true;
          continue;
       }
+      if (!strcmp(argv[i], "clear")) {
+         clear_first = true;
+         continue;
+      }
+      if (!strcmp(argv[i], "norender")) {
+         no_render = true;
+         continue;
+      }
       printf("unknown argument %s\n", argv[i]);
       return EXIT_SETUP;
    }
    if (tex_px < CELLS || tex_px > MAX_PX || target_px < INFRAME_UPDATES || target_px > MAX_PX ||
-       !frames || !flight || flight > FLIGHT_MAX || !layers || (mips && (mode == MODE_CUBE || mode == MODE_INFRAME || mode == MODE_FREED))) {
+       !frames || !flight || flight > FLIGHT_MAX || !layers || 
+       (mips && mode != MODE_SUB && mode != MODE_IMAGE && mode != MODE_PARTIAL && mode != MODE_SHARED)) {
       printf("a size or count out of range\n");
       return EXIT_SETUP;
    }
@@ -489,9 +566,10 @@ main(int argc, char **argv)
    }
    const GLenum err = glGetError();
 
-   printf("RESULT texrace %s tex=%u target=%u flight=%u layers=%u%s%s%s: %s: %u of %u frames wrong, %lu pixels, "
+   printf("RESULT texrace %s tex=%u target=%u flight=%u layers=%u%s%s%s%s%s: %s: %u of %u frames wrong, %lu pixels, "
           "%lu of them another version's (%u frames); %.2f ms/frame; uploads %.3f ms; gl error %#x\n",
           mode_names[mode], tex_px, target_px, flight, layers, clamp ? " clamp" : "", mips ? " mips" : "", finish_first ? " finish" : "",
+          clear_first ? " clear" : "", no_render ? " norender" : "",
           bad_frames || err ? "FAIL" : "PASS", bad_frames, frames, bad_px, other_px, other_frames, ms / frames,
           upload_ms / frames, err);
    return bad_frames || err;

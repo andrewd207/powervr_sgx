@@ -23,6 +23,8 @@
  *             NEAREST and LINEAR filters, and LINEAR is half of each on the edge
  *   logicop   glLogicOp: all sixteen, four at a time, over a clear colour, and one with a colour
  *             mask
+ *   stipple   glPolygonStipple: every pixel of a full quad against a pattern with no symmetry (needs
+ *             SGX_DISCARD=1)
  *   polymode  glPolygonMode: GL_LINE draws a quad's outline with no diagonal and a triangle
  *             strip's with it, GL_POINT its corners alone, and GL_FILL again fills
  *   dbias     the depth-bias probe: prints which of two quads wins per cell and depth step
@@ -77,6 +79,9 @@
 #define G21_DBIAS_SLOPE  0.0625f
 #define G21_DBIAS_UNITS  64.0f
 #define G21_DBIAS_FACTOR 4.0f
+/* the stipple case's pattern: its rows and columns, and the bytes of a row */
+#define G21_STIPPLE_PX  32
+#define G21_STIPPLE_ROW (G21_STIPPLE_PX / 8)
 /* the logic op case: how many ops there are */
 #define G21_LOP_OPS 16
 /* the border case's texture, a square */
@@ -129,6 +134,7 @@
    X(void, glColor3f, (GLfloat, GLfloat, GLfloat))                                             \
    X(void, glShadeModel, (GLenum))                                                             \
    X(void, glPolygonMode, (GLenum, GLenum))                                                    \
+   X(void, glPolygonStipple, (const GLubyte *))                                                \
    X(void, glLogicOp, (GLenum))                                                                \
    X(void, glColorMask, (GLboolean, GLboolean, GLboolean, GLboolean))                          \
    X(void, glEnableClientState, (GLenum))                                                      \
@@ -933,6 +939,44 @@ case_alphatest(void)
    return 1;
 }
 
+/* fixed function, glPolygonStipple: a green quad over red, its rows bottom up and each byte's
+ * highest bit leftmost, checked pixel by pixel */
+static int
+case_stipple(void)
+{
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   unsigned char pattern[G21_STIPPLE_PX * G21_STIPPLE_ROW];
+   unsigned wrong = 0, wx = 0, wy = 0;
+
+   for (unsigned i = 0; i < sizeof(pattern); i++)
+      pattern[i] = (unsigned char)((i + 1) * 0x9e3779b1u >> 24);
+   p_glClearColor(1, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glPolygonStipple(pattern);
+   p_glEnable(GL_POLYGON_STIPPLE);
+   p_glColor3f(0, 1, 0);
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      facing_quad(k, 1);
+   p_glFinish();
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned y = 0; y < G21_SIZE_PX; y++) {
+      for (unsigned x = 0; x < G21_SIZE_PX; x++) {
+         const unsigned char *p = px + (y * G21_SIZE_PX + x) * G21_CHANNELS;
+         const unsigned sx = x % G21_STIPPLE_PX, sy = y % G21_STIPPLE_PX;
+         const int drawn = pattern[sy * G21_STIPPLE_ROW + sx / 8] >> (7 - sx % 8) & 1;
+
+         if (p[drawn] != G21_FULL || p[!drawn] != 0) {
+            if (!wrong++)
+               wx = x, wy = y;
+         }
+      }
+   }
+   printf("stipple: %u pixels wrong", wrong);
+   printf(wrong ? ", first at %u, %u\n" : "\n", wx, wy);
+   bad_cells += wrong != 0;
+   return 1;
+}
+
 /* fixed function, a user clip plane: x >= 0 keeps the right two cells of a full quad */
 static int
 case_clipplane(void)
@@ -1247,6 +1291,8 @@ main(int argc, char **argv)
       ran = case_border();
    else if (!strcmp(c, "logicop"))
       ran = case_logicop();
+   else if (!strcmp(c, "stipple"))
+      ran = case_stipple();
    else if (!strcmp(c, "polymode"))
       ran = case_polymode();
    else if (!strcmp(c, "alphatest"))
@@ -1257,7 +1303,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex shadow flat zls dbias vtf facing twoside "
-                      "hfloat border logicop polymode alphatest clipplane pointcoord\n");
+                      "hfloat border logicop polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }
    err = p_glGetError();

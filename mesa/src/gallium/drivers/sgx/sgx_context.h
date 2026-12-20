@@ -258,7 +258,20 @@ struct sgx_usse2_spec {
    bool point_lower_left;
    /* a pixel program: the user clip planes it discards behind (sgx_program.c move_clip_distances) */
    uint8_t clip_planes;
+   /* a pixel program: the polygon stipple it discards by, its rows and its number (sgx_stipple);
+    * 0 and unread for none */
+   uint32_t stipple;
+   const uint32_t *stipple_rows;
 };
+
+/* a polygon stipple set on the context: its number, never used again for other rows, names it in a
+ * program's key */
+struct sgx_stipple {
+   uint32_t id; /* from 1; 0 for an unused entry */
+   uint32_t rows[SGX_STIPPLE_SIZE];
+};
+/* the last stipples set that keep their numbers, and so their programs */
+#define SGX_STIPPLES_MAX 16u
 
 struct sgx_pipe_shader {
    struct nir_shader *nir;
@@ -778,6 +791,10 @@ struct sgx_context {
    /* how the SGX544 draw's polygons are drawn (PIPE_POLYGON_MODE_*) while draw_unfilled draws their
     * edges or vertices; FILL, 0, for every other draw */
    unsigned unfilled544;
+   /* the stipples set, the bound one (NULL: none set yet) and how many had a number */
+   struct sgx_stipple stipples[SGX_STIPPLES_MAX];
+   const struct sgx_stipple *stipple;
+   uint32_t n_stipples;
    bool warned_shader, warned_prim, warned_blend, warned_varyings, warned_cube,
       warned_frag_depth, warned_fill;
 

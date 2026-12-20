@@ -330,6 +330,82 @@ sgx_lower_clip_fs(nir_shader *fs, unsigned ucp_enables)
    return nir_progress(true, impl, nir_metadata_none);
 }
 
+/* a stipple row is read as two halves, each a whole number a float holds exactly */
+#define STIPPLE_HALF_BITS 16u
+#define STIPPLE_HALF_MASK 0xffffu
+/* the bits of a column's number within a half */
+#define STIPPLE_HALF_COLUMN_BITS 4u
+
+/* bit k of a pixel's column or row, from its centre (n + 0.5): n's bits below k and the half never
+ * carry into it, and the product is exact, so no integer instruction is needed (a GLSL 1.20
+ * program has none on USSE2) */
+static nir_def *
+stipple_pos_bit(nir_builder *b, nir_def *at, unsigned k)
+{
+   return nir_fge_imm(b, nir_ffract(b, nir_fmul_imm(b, at, 1.0 / (2u << k))), 0.5);
+}
+
+/* the n rows' half (shift: where it starts) for y: a select on each of y's bits, none where both
+ * halves of the rows are alike (a pattern of a shorter period) */
+static nir_def *
+stipple_row(nir_builder *b, nir_def *const *y_bit, const uint32_t *rows, unsigned n, unsigned shift)
+{
+   if (n == 1)
+      return nir_imm_float(b, (float)(rows[0] >> shift & STIPPLE_HALF_MASK));
+   const unsigned half = n / 2;
+   bool alike = true;
+
+   for (unsigned i = 0; i < half; i++)
+      alike &= !((rows[i] ^ rows[half + i]) >> shift & STIPPLE_HALF_MASK);
+   nir_def *low = stipple_row(b, y_bit, rows, half, shift);
+
+   return alike ? low
+                : nir_bcsel(b, y_bit[util_logbase2(half)],
+                            stipple_row(b, y_bit, rows + half, half, shift), low);
+}
+
+nir_def *
+sgx_stipple_bit(nir_builder *b, nir_def *x, nir_def *y, const uint32_t rows[SGX_STIPPLE_SIZE])
+{
+   nir_def *y_bit[STIPPLE_HALF_COLUMN_BITS + 1];
+   bool alike = true;
+
+   for (unsigned k = 0; k < ARRAY_SIZE(y_bit); k++)
+      y_bit[k] = stipple_pos_bit(b, y, k);
+   for (unsigned i = 0; i < SGX_STIPPLE_SIZE; i++)
+      alike &= rows[i] >> STIPPLE_HALF_BITS == (rows[i] & STIPPLE_HALF_MASK);
+   /* the left half is the high one */
+   nir_def *row = stipple_row(b, y_bit, rows, SGX_STIPPLE_SIZE, STIPPLE_HALF_BITS);
+
+   if (!alike)
+      row = nir_bcsel(b, stipple_pos_bit(b, x, STIPPLE_HALF_COLUMN_BITS),
+                      stipple_row(b, y_bit, rows, SGX_STIPPLE_SIZE, 0), row);
+   /* shifted left by the column in the half, the pixel's bit is the fraction's highest */
+   row = nir_fmul_imm(b, row, 1.0 / (1u << STIPPLE_HALF_BITS));
+   for (unsigned k = 0; k < STIPPLE_HALF_COLUMN_BITS; k++)
+      row = nir_fmul(b, row, nir_bcsel(b, stipple_pos_bit(b, x, k),
+                                       nir_imm_float(b, (float)(1u << (1u << k))),
+                                       nir_imm_float(b, 1.0f)));
+   return nir_fge_imm(b, nir_ffract(b, row), 0.5);
+}
+
+bool
+sgx_lower_stipple_fs(nir_shader *fs, const uint32_t rows[SGX_STIPPLE_SIZE])
+{
+   if (fs->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   nir_variable *pos =
+      nir_get_variable_with_location(fs, nir_var_shader_in, VARYING_SLOT_POS, glsl_vec4_type());
+   nir_function_impl *impl = nir_shader_get_entrypoint(fs);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *at = nir_load_var(&b, pos);
+
+   nir_discard_if(&b, nir_inot(&b, sgx_stipple_bit(&b, nir_channel(&b, at, 0),
+                                                   nir_channel(&b, at, 1), rows)));
+   fs->info.fs.uses_discard = true;
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
 static bool
 has_noperspective(nir_shader *nir, bool vertex)
 {

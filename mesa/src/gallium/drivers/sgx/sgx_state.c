@@ -484,6 +484,21 @@ static void
 sgx_set_polygon_stipple(struct pipe_context *pctx,
                         const struct pipe_poly_stipple *stipple)
 {
+   struct sgx_context *ctx = sgx_context(pctx);
+
+   STATIC_ASSERT(sizeof(stipple->stipple) == sizeof(ctx->stipples[0].rows));
+   for (unsigned i = 0; i < SGX_STIPPLES_MAX; i++) {
+      if (ctx->stipples[i].id &&
+          !memcmp(ctx->stipples[i].rows, stipple->stipple, sizeof(stipple->stipple))) {
+         ctx->stipple = &ctx->stipples[i];
+         return;
+      }
+   }
+   struct sgx_stipple *s = &ctx->stipples[ctx->n_stipples % SGX_STIPPLES_MAX];
+
+   s->id = ++ctx->n_stipples;
+   memcpy(s->rows, stipple->stipple, sizeof(s->rows));
+   ctx->stipple = s;
 }
 
 static void

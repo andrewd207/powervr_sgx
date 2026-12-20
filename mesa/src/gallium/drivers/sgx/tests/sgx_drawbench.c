@@ -1564,6 +1564,63 @@ check_clip_planes(struct bench *bb)
    return fails;
 }
 
+/* polygon stipples: a draw with one discards when the discard is on, and is drawn whole when it is
+ * off; a pattern set again is the same program, another pattern another */
+static int
+check_stipple(struct bench *bb)
+{
+   static const struct {
+      uint32_t row; /* every row's, shifted by its number */
+      const char *discard;
+      bool enable, discards;
+      int same_as; /* the draw whose program this one has, or -1 */
+   } t[] = {
+      {0xaaaaaaaa, "1", true, true, -1},
+      {0xf00ff00f, "1", true, true, -1},
+      {0xaaaaaaaa, "1", true, true, 0},
+      {0xaaaaaaaa, "1", false, false, -1},
+      {0xaaaaaaaa, "0", true, false, 3},
+   };
+   struct pipe_context *p = bb->pipe;
+   const struct sgx_pipe_shader *made[ARRAY_SIZE(t)];
+   int fails = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+      struct pipe_rasterizer_state rs = {
+         .half_pixel_center = 1, .depth_clip_near = 1, .depth_clip_far = 1,
+         .poly_stipple_enable = t[i].enable,
+      };
+      struct pipe_poly_stipple st;
+      void *rast = p->create_rasterizer_state(p, &rs);
+      unsigned before = bench_recorded;
+
+      for (unsigned y = 0; y < ARRAY_SIZE(st.stipple); y++)
+         st.stipple[y] = t[i].row >> (y & 1);
+      setenv("SGX_DISCARD", t[i].discard, 1);
+      p->set_polygon_stipple(p, &st);
+      p->bind_rasterizer_state(p, rast);
+      draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+      made[i] = sgx_usse2_specialize_fs(sgx_context(p), sgx_context(p)->fs);
+      const bool ok = bench_recorded == before + 1 && made[i] &&
+                      made[i]->discards544 == t[i].discards &&
+                      (t[i].same_as < 0 || made[i] == made[t[i].same_as]) &&
+                      (i != 1 || made[1] != made[0]);
+
+      if (!ok) {
+         fprintf(stderr, "sgx_drawbench: stipple draw %u: %s, its program %s\n", i,
+                 bench_recorded > before ? "drawn" : "not drawn",
+                 made[i] && made[i]->discards544 ? "discards" : "does not discard");
+         fails++;
+      }
+      p->flush(p, NULL, 0);
+      p->bind_rasterizer_state(p, bb->rast);
+      p->delete_rasterizer_state(p, rast);
+   }
+   unsetenv("SGX_DISCARD");
+   printf("polygon stipple: %d failures\n", fails);
+   return fails;
+}
+
 /* the default vfetch against SGX_DEBUG=novfetch's CPU gather: each draw's vertex task reads
  * the same inputs through its DMAs and indices.  0 or the failures. */
 static int
@@ -1697,6 +1754,7 @@ main(int argc, char **argv)
       fails += check_border(&bb);
       fails += check_stored_depth(&bb);
       fails += check_clip_planes(&bb);
+      fails += check_stipple(&bb);
    }
    return fails ? 1 : 0;
 }

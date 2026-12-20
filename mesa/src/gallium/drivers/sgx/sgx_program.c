@@ -724,6 +724,15 @@ lower_plane_handle(nir_builder *b, nir_tex_instr *tex, void *data)
 #define SGX_VARY_DUMP_ENV "SGX_VARY_DUMP"
 /* SGX_DISCARD=1: the SGX544 compiles a fragment discard (off by default) */
 #define SGX_DISCARD_ENV "SGX_DISCARD"
+
+static bool
+discard544_on(void)
+{
+   const char *v = getenv(SGX_DISCARD_ENV);
+
+   return v && atoi(v) != 0;
+}
+
 /* SGX_PDS_MERGE=0: a plain texture2D(s, v) beside a dependent read (or several varyings) is a
  * dependent read too, as before pds_sample_merge (sgx_compiler.h) */
 #define SGX_PDS_MERGE_ENV "SGX_PDS_MERGE"
@@ -6567,6 +6576,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       so->point_coord544 = lower_point_coord_fs(nir, ctx->usse2_spec.point_lower_left);
       if (sgx_lower_clip_fs(nir, ctx->usse2_spec.clip_planes))
          move_clip_distances(nir, nir_var_shader_in);
+      if (ctx->usse2_spec.stipple)
+         sgx_lower_stipple_fs(nir, ctx->usse2_spec.stipple_rows);
    } else if (opts.usse2) {
       if (ctx->usse2_spec.point_coord)
          lower_point_coord_vs(nir, ctx->usse2_spec.point_vp, screen->core->point_size_max);
@@ -6761,7 +6772,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        * ideas scene, whose logo shadow then draws punch-through among other objects, takes a
        * GPU page fault at 0x50 and a reset every run (2026-12-18, research/runs-2026-12-18/disc
        * I1, I1b, ID; none with it off, I0). Off, the program is refused as before */
-      opts.no_discard = !getenv(SGX_DISCARD_ENV) || atoi(getenv(SGX_DISCARD_ENV)) == 0;
+      opts.no_discard = !discard544_on();
       /* the draw's uniform values as immediates (usse2_spec) */
       opts.uniform_immediates = true;
       opts.uniform_values = ctx->usse2_spec.values;
@@ -7507,8 +7518,8 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
 #define SGX_SPEC_BLEND_WORDS 10u
 /* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert, tex_float,
- * point_coord, point_replace, point_lower_left, clip_planes, point_vp) */
-#define SGX_SPEC_FLAG_WORDS  (9u + SGX_SPEC_POINT_VP_WORDS)
+ * point_coord, point_replace, point_lower_left, clip_planes, stipple, point_vp) */
+#define SGX_SPEC_FLAG_WORDS  (10u + SGX_SPEC_POINT_VP_WORDS)
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 /* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
@@ -7580,6 +7591,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->point_replace;
    key[n_key++] = spec->point_lower_left;
    key[n_key++] = spec->clip_planes;
+   key[n_key++] = spec->stipple;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       key[n_key++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -7677,6 +7689,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->point_replace;
    shape[n++] = spec->point_lower_left;
    shape[n++] = spec->clip_planes;
+   shape[n++] = spec->stipple;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       shape[n++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -8216,6 +8229,12 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
             if (ctx->vs->nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0 + h))
                spec.clip_planes |= ctx->rasterizer->base.clip_plane_enable &
                                    BITFIELD_RANGE(h * SGX_CLIP_SET_PLANES, SGX_CLIP_SET_PLANES);
+      /* a stipple needs the discard; without it the polygon is drawn whole */
+      if (ctx->rasterizer && ctx->rasterizer->base.poly_stipple_enable && ctx->stipple &&
+          ctx->prim544 == SGXWS_TRIANGLES && discard544_on()) {
+         spec.stipple = ctx->stipple->id;
+         spec.stipple_rows = ctx->stipple->rows;
+      }
       spec.face_invert =
          BITSET_TEST(so->nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE) &&
          !(ctx->rasterizer && ctx->rasterizer->base.front_ccw);

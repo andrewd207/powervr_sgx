@@ -843,6 +843,17 @@ bool sgx_nir_apply_varying_sums(struct nir_shader *vs, const struct sgx_varyings
  * discarding program breaks a lines draw. */
 bool sgx_lower_clip_fs(struct nir_shader *fs, unsigned ucp_enables);
 
+/* A polygon stipple (glPolygonStipple): SGX_STIPPLE_SIZE rows of as many bits, the highest bit the
+ * leftmost pixel, repeated over the target from its top left */
+#define SGX_STIPPLE_SIZE 32u
+struct nir_builder;
+struct nir_def;
+/* whether the pixel with its centre at x, y (floats, gl_FragCoord's) is drawn: its bit is set */
+struct nir_def *sgx_stipple_bit(struct nir_builder *b, struct nir_def *x, struct nir_def *y,
+                                const uint32_t rows[SGX_STIPPLE_SIZE]);
+/* discard the pixels the stipple leaves out; for triangles only, as sgx_lower_clip_fs */
+bool sgx_lower_stipple_fs(struct nir_shader *fs, const uint32_t rows[SGX_STIPPLE_SIZE]);
+
 /* GLSL 1.30's texture functions on what smp has: textureGrad as an
  * explicit LOD, the Offset variants and rectangle textures through the
  * texture's size, 1D as 2D, texelFetch as an explicit-LOD read at the

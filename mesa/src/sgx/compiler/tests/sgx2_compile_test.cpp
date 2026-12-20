@@ -678,6 +678,39 @@ TEST_F(sgx2_compile_test, logicop_truth_tables)
    b.shader = base;
 }
 
+/* the polygon stipple's bit of every pixel, past the pattern's size too: rows with no likeness, rows
+ * of period 4, and one row everywhere */
+TEST_F(sgx2_compile_test, stipple_bits)
+{
+   uint32_t rows[3][SGX_STIPPLE_SIZE];
+
+   for (unsigned y = 0; y < SGX_STIPPLE_SIZE; y++) {
+      rows[0][y] = (y + 1) * 0x9e3779b1u;
+      rows[1][y] = (y % 4 + 1) * 0x9e3779b1u;
+      rows[2][y] = 0xf0f0a5c3u;
+   }
+   b.constant_fold_alu = true;
+   for (unsigned p = 0; p < 3; p++) {
+      unsigned wrong = 0;
+
+      for (unsigned i = 0; i < 2 * SGX_STIPPLE_SIZE; i++) {
+         for (unsigned j = 0; j < 2 * SGX_STIPPLE_SIZE; j++) {
+            /* the first pixels, then the last ones of a 4096 target */
+            const unsigned y = i < SGX_STIPPLE_SIZE ? i : 4096 - 2 * SGX_STIPPLE_SIZE + i;
+            const unsigned x = j < SGX_STIPPLE_SIZE ? j : 4096 - 2 * SGX_STIPPLE_SIZE + j;
+            nir_def *bit = sgx_stipple_bit(&b, nir_imm_float(&b, x + 0.5f),
+                                           nir_imm_float(&b, y + 0.5f), rows[p]);
+
+            ASSERT_TRUE(nir_def_is_const(bit));
+            wrong += nir_scalar_as_bool(nir_get_scalar(bit, 0)) !=
+                     (bool)(rows[p][y % SGX_STIPPLE_SIZE] >> (31 - x % SGX_STIPPLE_SIZE) & 1);
+         }
+      }
+      EXPECT_EQ(wrong, 0u) << "pattern " << p;
+   }
+   b.constant_fold_alu = false;
+}
+
 /* a colour mask keeping green and alpha, no blending: the products are the colour and
  * nothing, then the kept bytes the tile and nothing */
 TEST_F(sgx2_compile_test, colour_mask_keeps_green_alpha)

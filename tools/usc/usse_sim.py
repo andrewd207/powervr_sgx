@@ -650,7 +650,10 @@ class Sim:
 
     def conv_pck(self, a, fl):
         """class 0x08's format conversion move: a U8 byte (h9_11 = 0) or an
-        F16 half (h9_11 = 5) of a pair register to one F32 lane."""
+        F16 half (h9_11 = 5) of a pair register to one F32 lane. An F16 source is the
+        first operand's pair, and the second operand's pair number's lowest bit says which of
+        its two registers; with a U8 one the selects z and w are the pair's second register,
+        and that bit picks bytes 0-1 or 2-3 (hardware, the o0 probes of 2026-12-20)."""
         m = re.match(r"([a-z]+)(\d+)(?:\.(x|y))?$", a[0].strip())
         if not m:
             raise NotImplementedError("conv pck dst " + a[0])
@@ -662,11 +665,16 @@ class Sim:
             raise NotImplementedError("conv pck src " + a[1])
         sbank, sn, swz = m.group(1), int(m.group(2)), m.group(3) or "xxxx"
         ch = "xyzw".index(swz[0])
-        v = self.r.get((sbank, sn), 0)
         fmt = fl.get("h9_11", "0")
+        m = re.match(r"[a-z]+(\d+)$", a[2].strip())
+        if not m:
+            raise NotImplementedError("conv pck second src " + a[2])
+        second = int(m.group(1)) // 2 % 2
         if fmt == "0":
-            x = ((v >> (8 * ch)) & 0xff) / 255.0
+            v = self.r.get((sbank, sn // 2 * 2 + ch // 2), 0)
+            x = ((v >> (8 * (ch % 2 + 2 * second))) & 0xff) / 255.0
         elif fmt == "5":
+            v = self.r.get((sbank, sn // 2 * 2 + second), 0)
             h = (v >> (16 * (ch % 2))) & 0xffff
             x = struct.unpack("<e", struct.pack("<H", h))[0]
         else:

@@ -2134,6 +2134,24 @@ family, and the readback has not been done. What the field's other values mean, 
 whether a lowp `texture2D` in a lowp expression (main 0, so untold here) gives U8
 lanes instead, are **open**.
 
+**Which register the conversion reads (hardware, 2026-12-20).** 39 register-only pixel programs of
+our own (`SGX_FS_WORDS`, runs-2026-12-20/gl3/probes/f16src and f16src2; every pixel the same, no
+fault) gave r0-r31 a value of its own in each half and ran the move from one of them. X is the pair
+in the field l8-13, Z the pair in the field l1-6:
+
+| source format, h9-11 | selects | what is read |
+|---|---|---|
+| 5, F16 | x, y | the low and the high half of register 2X + (Z & 1) |
+| 5, F16 | z, w | the same two halves again |
+| 0, U8 | x, y | bytes 0 and 1 of register 2X where Z is even, 2 and 3 where it is odd |
+| 0, U8 | z, w | the same of register 2X + 1 (only Z even was run) |
+
+Z's bank does not matter (a pa source with Z in r read the same). So the usual form, one pair in both
+fields, reads the register beside the one meant whenever that pair is odd: r2 reads r3 and r6 reads
+r7, while r0, r4 and r12 read themselves. Our compiler did that until this date: a texel's blue and
+alpha were wrong where their copy was in an odd pair. It also means that pa1 can be read with no copy
+(X = 0, Z = 1), which the compiler does not use yet.
+
 **The source format the compiler uses.** A class-0x08 word in these programs is either
 the pack or the compiler's scalar `movi` (its l23-27 = all ones, idst in l21-22). The
 `movi` in the `dep` family (index 3 of 6) takes the texel into the fma, and with the

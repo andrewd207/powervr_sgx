@@ -3,7 +3,7 @@
 
 # The missing-pixel glitch: geometry, causes and tablet probes
 
-Branch `a31-glitch` (worktree `/home/andrew/Programming/Projects/nextway-f9x/src/powervr_sgx-glitch`,
+Branch `a31-glitch` (worktree `<project>/src/powervr_sgx-glitch`,
 from `a31-combined`). This file is the PC-side analysis: the geometry of dEQP's
 failure, the ranked hypotheses with the evidence in our code and docs, and
 the probes for the tablet.
@@ -17,9 +17,9 @@ What changed on the branch:
   `0x07000185`) instead of 1 (`0x070001a5`). The TA's own DOUTUs are unchanged.
   No bug fix is claimed: the switch only separates a hypothesis.
 - Built: the armhf driver libs in
-  `/home/andrew/Programming/Projects/nextway-f9x/src/powervr_sgx-combined/build/m544-cmb/armhf-install/usr/lib`
+  `<project>/src/powervr_sgx-combined/build/m544-cmb/armhf-install/usr/lib`
   and the probe binary
-  `/home/andrew/Programming/Projects/nextway-f9x/src/powervr_sgx-glitch/build/m544-cmb/sgx_tri544`
+  `<project>/src/powervr_sgx-glitch/build/m544-cmb/sgx_tri544`
   (also copied to `.../powervr_sgx-combined/build/m544-cmb/sgx_tri544`; the old
   one is `sgx_tri544.before-glitch`). Native `sgx_frame544_test` passes.
 
@@ -498,7 +498,7 @@ probe and the DOUTU select switch only. Depending on the probes:
 ## 5. Tablet results and the fix (2026-12-17)
 
 The probes were run on the tablet; raw outputs are in
-`/tmp/claude-1000/s/777423564925/scratchpad/glitch/`. What they showed:
+`<scratch>/glitch/`. What they showed:
 
 - `vpx=0` was almost clean (0/1600 frames), while `vpx=37` failed 551/1600 at
   every odd `vpy`. The 16-row band bias did not reproduce.

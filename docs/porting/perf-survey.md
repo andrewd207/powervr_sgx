@@ -375,7 +375,7 @@ would need first.
 
 ## 7. Tablet plan (six GPU runs)
 
-Scripts: `/tmp/claude-1000/s/777423564925/scratchpad/prof/` (`run.sh`, the
+Scripts: `<scratch>/prof/` (`run.sh`, the
 tablet helpers `t-*.sh` installed as `/root/prof-*.sh`, `analyze.sh`,
 `cpu-diff.awk`, `jt-summary.awk`). Module
 `out/powervr_sgx/powervr_sgx-prof.ko`, md5 `baa30f7e1a466f323c8a6afb57702dc3`

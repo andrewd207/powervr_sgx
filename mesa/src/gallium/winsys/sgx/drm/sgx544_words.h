@@ -254,10 +254,11 @@
 #define SGX544_OBJ_ISP_RAW_A_CLEAR         0x01d00200u
 #define SGX544_OBJ_ISP_RAW_B_CLEAR         0x0000f000u
 /* The ISP B word of a draw (sgx544_ispb): glPolygonOffset's units and factor, signed whole numbers
- * of 5 bits, 0 and 0 for no offset (there is no enable). The units' step is one of a float32's at
- * that depth, the factor's the slope a pixel along x. The low bits name an occlusion query's
- * result word, with SGX544_ISPA_VIS_*; b12-15 are set in every draw. The TA keeps the word for the draws after it, so
- * one with no offset has to send it again (sgx544-a31.md "Spec answers", Q3) */
+ * of 5 bits, 0 and 0 for no offset (there is no enable). A unit is one
+ * step of a float32 at that depth while the kernel writes 0xe9 to the depth-bias register
+ * (SGX544_CR_DEPTH_BIAS), the factor's the slope a pixel along x. The low bits name an occlusion
+ * query's result word, with SGX544_ISPA_VIS_*; b12-15 are set in every draw. The TA keeps the
+ * word for the draws after it, so one with no offset has to send it again (sgx544-a31.md "Spec answers", Q3) */
 #define SGX544_ISPB_VIS_INDEX_MASK         GENMASK(3, 0) /* 0-14 seen */
 /* a probe's index (SGX544_PROBE_VIS_INDEX): the field with the bits above it, whose meaning is not known */
 #define SGX544_ISPB_VIS_PROBE_MASK         GENMASK(11, 0)

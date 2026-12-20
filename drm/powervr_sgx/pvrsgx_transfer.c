@@ -836,20 +836,19 @@ static const unsigned int probe_04dc;
 #endif
 
 /*
- * Bring-up (SGX544, default -1: left alone): 0x0424's value at every render, the probable
- * render-level depth-bias word (the SGX530's DBIAS; the stock writes 0xe9 from render details
- * +0x1c, b0-15 read back: sgx544-a31.md, "Spec answers", Q3), for the depth-bias probe with
- * ISPB b23 on the offset draws (Mesa's SGX544_PROBE_DBIAS). Behind
- * DRM_POWERVR_SGX_BRINGUP_PROBES: a normal build never writes it.
+ * SGX544: the size of a polygon-offset unit (ISPB b16-20 counts them), b0-15 read back. With the
+ * stock driver's 0xe9 a unit is one step of a float32 at that depth; with 0 one unit still won a
+ * depth test against a surface 2^20 steps nearer (measured 2026-12-19, sgx_gl21_544 pounits). How
+ * the value encodes the size is not known. probe_0424 (bring-up builds only) writes another.
  */
-#define SGX544_CR_0424				0x0424
-#define SGX544_PROBE_0424_OFF_VAL		(-1)
+#define SGX544_CR_DEPTH_BIAS			0x0424
+#define SGX544_DEPTH_BIAS_RAW_STOCK		0x00e9
 #if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
-static int probe_0424 = SGX544_PROBE_0424_OFF_VAL;
+static int probe_0424 = SGX544_DEPTH_BIAS_RAW_STOCK;
 module_param(probe_0424, int, 0644);
-MODULE_PARM_DESC(probe_0424, "Bring-up (SGX544): 0x0424's value at every render, the probable depth-bias word (default -1: not written)");
+MODULE_PARM_DESC(probe_0424, "Bring-up (SGX544): 0x0424's value at every render, the size of a polygon-offset unit (default 233, the stock driver's)");
 #else
-static const int probe_0424 = SGX544_PROBE_0424_OFF_VAL;
+static const int probe_0424 = SGX544_DEPTH_BIAS_RAW_STOCK;
 #endif
 
 /*
@@ -1040,8 +1039,7 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 	       ms ? SGX544_CR_04DC_4X_VAL : SGX544_CR_04DC_DEFAULT_VAL);
 	sgx_wr(sdev, SGX544_CR_SAMPLE_POS,
 	       ms ? PVRSGX_SGX544_SAMPLE_POS_4X_VAL : PVRSGX_SGX544_SAMPLE_POS_1X_VAL);
-	if (READ_ONCE(probe_0424) != SGX544_PROBE_0424_OFF_VAL)
-		sgx_wr(sdev, SGX544_CR_0424, (u32)READ_ONCE(probe_0424));
+	sgx_wr(sdev, SGX544_CR_DEPTH_BIAS, (u32)READ_ONCE(probe_0424));
 	sgx_wr(sdev, SGX544_XFER_MTILE_X, tiling.mtile_x);
 	sgx_wr(sdev, SGX544_XFER_MTILE_Y, tiling.mtile_y);
 	sgx_wr(sdev, SGX544_XFER_MT_TILES, tiling.mt_tiles);

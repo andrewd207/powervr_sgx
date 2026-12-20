@@ -5873,7 +5873,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    /* the state quad: temporaries (not below dep_state_reg), or a pa quad (a probe: the smp may
     * address a temporary absolutely, where a shared register is the stock form's) */
    /* a vertex read: temporaries (the sa form is the pixel secondary's, the pa form a probe) */
-   const bool state_sa = c->opts->dep_state_sa && !vtx;
+   bool state_sa = c->opts->dep_state_sa && !vtx;
    const bool state_pa = c->opts->dep_state_in_pa && !vtx;
    unsigned t = 0;
    struct s2_ref state;
@@ -5891,12 +5891,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
 
       while (q < s->n_dep_quads && s->dep_read_unit[q] != unit)
          q++;
-      if (q == s->n_dep_quads) {
-         if (q == S2_DEP_STATE_QUADS_MAX) {
-            sgx_fail(c, "USSE2: dependent reads of more than %u texture units (the secondary "
-                        "writes %u state words)", S2_DEP_STATE_QUADS_MAX, SGX_DEP_SA_MAX);
-            return;
-         }
+      if (q == S2_DEP_STATE_QUADS_MAX) {
+         /* the secondary has no room for more: this unit's words are limms into temporaries, as a
+          * vertex read's are */
+         state_sa = false;
+      } else if (q == s->n_dep_quads) {
          for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++)
             s->dep_sa[S2_DEP_TEX_STATE_REGS * q + k] = words[k];
          s->dep_read_unit[q] = unit;
@@ -5904,10 +5903,13 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
          s->n_dep_sa = S2_DEP_TEX_STATE_REGS * s->n_dep_quads;
       }
       /* an F32 read's floats normalised (a packed read of the unit is unchanged by it) */
-      if (unorm)
+      if (unorm && state_sa)
          s->dep_sa[S2_DEP_TEX_STATE_REGS * q + S2_DEP_T3_WORD] |= S2_DEP_T3_UNORM_FLAG;
       state = s2_ref(S2_SA, c->opts->dep_state_sa_base + S2_DEP_TEX_STATE_REGS * q);
       s->dep_sa_base = c->opts->dep_state_sa_base;
+   }
+   if (state_sa) {
+      /* placed above */
    } else if (state_pa) {
       state = s2_ref(S2_PA, c->opts->dep_state_pa);
       s->pa_extra = MAX2(s->pa_extra, c->opts->dep_state_pa + S2_DEP_TEX_STATE_REGS);

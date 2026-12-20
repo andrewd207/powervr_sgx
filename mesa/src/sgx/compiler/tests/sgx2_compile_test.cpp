@@ -4143,9 +4143,11 @@ TEST_F(sgx2_dep_wrap_test, many_reads_of_one_unit_share_a_quad_and_take_pairs_ag
 
 /* one unit more than the state quads the secondary writes */
 #define DEP_TEST_UNITS_PAST_QUADS (SGX_DEP_SA_MAX / SGX_DEP_TEX_WORDS + 1)
+#define DEP_TEST_LAST_BASE        0x3e123000u
 
-/* reads of more units than the secondary has state quads for are refused, said so */
-TEST_F(sgx2_dep_wrap_test, reads_of_five_units_refused)
+/* reads of more units than the secondary has state quads for: the last one's words are written
+ * to temporaries by the program */
+TEST_F(sgx2_dep_wrap_test, reads_of_five_units_last_state_in_temporaries)
 {
    static const unsigned units = DEP_TEST_UNITS_PAST_QUADS;
    uint32_t five[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {};
@@ -4167,9 +4169,21 @@ TEST_F(sgx2_dep_wrap_test, reads_of_five_units_refused)
    extra_opts.dep_tex_words = five;
    extra_opts.dep_state_sa = true;
    extra_opts.uniform_immediates = true;
+   /* a T2 (the base) of its own tells the last unit's words from the others' */
+   five[units - 1][2] = DEP_TEST_LAST_BASE;
    colour(sum);
-   EXPECT_FALSE(compile());
-   EXPECT_NE(std::string(out.log).find("texture units"), std::string::npos) << out.log;
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+   unsigned smp = 0, smp_sa = 0;
+
+   for (size_t at = s.find("smp.2d"); at != std::string::npos; at = s.find("smp.2d", at + 1)) {
+      smp++;
+      smp_sa += s.substr(at, s.find('\n', at) - at).find(", sa") != std::string::npos;
+   }
+   EXPECT_EQ(smp, units) << s;
+   EXPECT_EQ(smp_sa, units - 1) << s;
+   EXPECT_EQ(out.n_dep_sa, (units - 1) * SGX_DEP_TEX_WORDS);
+   EXPECT_NE(s.find("#" + std::to_string(DEP_TEST_LAST_BASE) + "\n"), std::string::npos) << s;
 }
 
 /* a dependent read writes its texel over its coordinate's first register: it does not take pa0

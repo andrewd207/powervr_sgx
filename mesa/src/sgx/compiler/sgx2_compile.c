@@ -5731,7 +5731,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    const unsigned lod_regs = lod_i >= 0 && !vtx ? S2_DEP_LOD_REGS : 0;
    /* a texel the program does arithmetic on comes back as F32, four registers from the
     * destination; a whole texel that is the colour stays packed U8 (its bytes are moved to o0).
-    * 2D reads only: the cube's float return has not run */
+    * 2D reads only in a pixel program: there the cube's float return has not run */
    const bool f32 = vtx || (c->opts->tex_float >> unit & 1) ||
                     (!cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
                             !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&
@@ -5769,9 +5769,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    /* the coordinate a pair of its own, which may go to dead pa (s2_place) as the stock compiler
     * writes it over the varying it is made from; the texel's run may then start over it at the
     * smp (s2_smp_over_coord). nopareuse: the run's first pair, as before */
-   const int cv = tv >= 0 && !sgx_debug2(c, SGX_DBG2_NO_PA_REUSE) ? (int)s2_new_vreg(s, S2_DEP_COORD_REGS)
+   const int cv = tv >= 0 && !sgx_debug2(c, SGX_DBG2_NO_PA_REUSE) ? (int)s2_new_vreg(s, coord_regs)
                                                                    : -1;
    const struct s2_ref coord = cv >= 0 ? s2_vref((unsigned)cv, 0) : run;
+   if (cv >= 0 && cube)
+      s2_vreg(s, cv)->contig = true; /* the smp reads three registers in a row */
    nir_legacy_src ls = nir_legacy_chase_src(&tex->src[ci].src);
 
    unsigned var = c->opts->dep_variant;
@@ -6157,18 +6159,19 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
 
    bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
 
-   /* a vertex program's read: texture2D or texture2DLod of a 2D sampler, the explicit-lod smp
-    * (usse2-isa.md "0x1c, texture reads in a vertex program"); the cube's float return has not
-    * run, nor a shadow compare */
+   /* a vertex program's read: texture2D, textureCube or their Lod forms, the explicit-lod smp
+    * (usse2-isa.md "0x1c, texture reads in a vertex program"); no shadow compare has run */
    if (c->stage == MESA_SHADER_VERTEX) {
       const bool lod = tex->op == nir_texop_txl;
+      const bool vcube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
 
-      if ((tex->op != nir_texop_tex && !lod) || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+      if ((tex->op != nir_texop_tex && !lod) ||
+          (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !vcube) ||
           tex->is_array || tex->is_shadow || ci < 0 || tex->num_srcs != (lod ? 2u : 1u) ||
-          tex->coord_components != 2u || tex->def.num_components != S2_VEC4 ||
+          tex->coord_components != (vcube ? 3u : 2u) || tex->def.num_components != S2_VEC4 ||
           tex->def.bit_size != 32) {
-         sgx_fail(c, "USSE2: a vertex program samples only texture2D and texture2DLod of a 2D "
-                     "sampler (this read: op %u, dim %u, %u sources%s%s)",
+         sgx_fail(c, "USSE2: a vertex program samples only 2D and cube samplers, with or "
+                     "without an lod (this read: op %u, dim %u, %u sources%s%s)",
                   (unsigned)tex->op, (unsigned)tex->sampler_dim, tex->num_srcs,
                   tex->is_array ? ", array" : "", tex->is_shadow ? ", shadow" : "");
          return;

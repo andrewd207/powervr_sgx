@@ -2682,6 +2682,40 @@ TEST_F(sgx2_compile_test, texture_vertex_read_is_an_explicit_lod_read)
    EXPECT_EQ(out.dep_tex_read, 1u);
 }
 
+/* ... and its textureCube: the coordinate's three registers in a row, whatever made them (dEQP
+ * texture.vertex.cube on the tablet: wrong faces when the third was elsewhere) */
+TEST_F(sgx2_compile_test, texture_vertex_cube_coordinate_is_one_run)
+{
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+
+   start_vertex();
+   nir_variable *in = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+   nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position", VARYING_SLOT_POS);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_CUBE, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   nir_def *a = nir_load_var(&b, in);
+
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   nir_store_var(&b, pos, nir_fadd(&b, a, tex_of(b, smp, nir_trim_vector(&b, a, 3))), 0xf);
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   size_t at = t.find("smp.3d"), r;
+
+   ASSERT_NE(at, std::string::npos) << t;
+   std::string line = t.substr(at, t.find('\n', at) - at), before = t.substr(0, at);
+   EXPECT_NE(line.find("lod"), std::string::npos) << t;
+   /* the second operand, the first source: its register and the two after it are each written */
+   r = line.find(", r");
+   ASSERT_NE(r, std::string::npos) << t;
+   unsigned first = (unsigned)atoi(line.c_str() + r + 3);
+   for (unsigned k = 0; k < 3; k++)
+      EXPECT_NE(before.find(" r" + std::to_string(first + k) + ","), std::string::npos) << t;
+   EXPECT_EQ(out.dep_tex_read, 1u);
+}
+
 /* gl_FrontFacing (usse2-isa.md "gl_FrontFacing: special register g16, bit 0"): the bit spread to
  * a boolean, and inverted when the draw's front faces are the clockwise ones */
 TEST_F(sgx2_compile_test, front_facing_reads_g16_and_follows_the_front_winding)

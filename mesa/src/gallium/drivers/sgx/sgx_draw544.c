@@ -524,6 +524,8 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
        * refuses a discard with blending, whose pass type is not known here) */
       if (fs->discards544)
          st.pass_type = SGXWS_PASS_TYPE_VAL_PUNCH_THROUGH;
+      /* an occlusion query's draw: its result word (sgx_state.c) */
+      st.vis = sgx_vis_draw(ctx, fs->discards544);
       if (sgxws_draw(ctx->hw, &d)) {
          SGX_DBG(DRAW, "SGX544: the draw wasn't recorded\n");
       } else {

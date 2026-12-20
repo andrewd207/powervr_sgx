@@ -55,7 +55,8 @@ int
 main(int argc, char **argv)
 {
    static const EGLint ctx_attr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-   static const EGLint cfg_attr[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
+   static const EGLint cfg_attr[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_SURFACE_TYPE,
+                                     EGL_PBUFFER_BIT, EGL_NONE};
    static uint8_t pixels[TARGET_PX * TARGET_PX * 4];
    unsigned verts, frames = FRAMES_DEFAULT;
    EGLConfig cfg;

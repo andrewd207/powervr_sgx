@@ -118,7 +118,7 @@ static void ukfw_test_header(struct kunit *test)
 	static const struct { u32 off, val; } bad[] = {
 		{ offsetof(struct ukfw_header, interface), 2 << 16 },	/* unknown major */
 		{ offsetof(struct ukfw_header, features),
-		  BIT(PVRSGX_UKFW_FEATURES_RENDER_3D_SHIFT + 1) },	/* past the known features */
+		  BIT(PVRSGX_UKFW_FEATURES_HOST_TA_EVENTS_SHIFT + 1) },	/* past the known features */
 		{ offsetof(struct ukfw_header, header_size), 0x58 },	/* below the minimum */
 		{ offsetof(struct ukfw_header, header_size), 0x84 },	/* not 8-aligned */
 		{ offsetof(struct ukfw_header, image_size), 0 },

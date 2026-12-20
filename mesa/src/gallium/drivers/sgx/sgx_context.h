@@ -273,6 +273,9 @@ struct sgx_usse2_spec {
     * through point_vp's viewport */
    uint32_t line_stipple;
    bool line_start;
+   /* a vertex program of a [0,1] clip depth draw: it writes z as a clip distance, behind which the
+    * pixel program discards (sgx_program.c add_halfz_distance) */
+   bool halfz;
    /* a pixel program that discards and blends, for a draw that writes no depth or stencil and counts
     * no samples, and one that discards on lines or points: sgx_compile_options.discard_keeps_tile */
    bool discard_keeps_tile;

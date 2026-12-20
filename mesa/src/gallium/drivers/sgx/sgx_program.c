@@ -726,8 +726,8 @@ lower_plane_handle(nir_builder *b, nir_tex_instr *tex, void *data)
 /* SGX_DISCARD=0: the SGX544 compiles no fragment discard */
 #define SGX_DISCARD_ENV "SGX_DISCARD"
 
-static bool
-discard544_on(void)
+bool
+sgx_usse2_discard_on(void)
 {
    const char *v = getenv(SGX_DISCARD_ENV);
 
@@ -1847,6 +1847,52 @@ move_clip_distances(nir_shader *nir, nir_variable_mode mode)
    }
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    return true;
+}
+
+/*
+ * GL_EXT_clip_control's [0,1] clip depth on a USSE2 core: the TA clips z to [-w, w], so the pixel
+ * program of such a draw discards where z is below 0. The vertex program writes z as a user clip
+ * plane of the driver's own, the first of the second set (move_clip_distances). An application that
+ * has planes there itself keeps them, and its draw is not clipped at z = 0.
+ */
+#define SGX_HALFZ_CLIP_SET  1u
+#define SGX_HALFZ_CLIP_FLAG BITFIELD_BIT(SGX_HALFZ_CLIP_SET * SGX_CLIP_SET_PLANES)
+
+static void
+add_halfz_distance(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_variable *clip = NULL;
+
+   if (nir_find_variable_with_location(nir, nir_var_shader_out,
+                                       VARYING_SLOT_CLIP_DIST0 + SGX_HALFZ_CLIP_SET))
+      return;
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+
+         if (in->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
+
+         if (!var || var->data.mode != nir_var_shader_out ||
+             var->data.location != VARYING_SLOT_POS)
+            continue;
+         if (!clip) {
+            clip = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "sgx_halfz");
+            clip->data.location = VARYING_SLOT_CLIP_DIST0 + SGX_HALFZ_CLIP_SET;
+         }
+         nir_builder b = nir_builder_at(nir_after_instr(instr));
+         nir_def *zero = nir_imm_float(&b, 0.0f);
+
+         nir_store_var(&b, clip,
+                       nir_vec4(&b, nir_channel(&b, in->src[1].ssa, 2), zero, zero, zero),
+                       nir_component_mask(SGX_CLIP_SET_PLANES));
+      }
+   }
+   nir_progress(clip != NULL, impl, nir_metadata_control_flow);
 }
 
 /* SGX_VARY_TRIM=0: every fragment input keeps its declared width in the sets, as before the
@@ -6731,6 +6777,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          lower_point_coord_vs(nir, ctx->usse2_spec.point_vp, screen->core->point_size_max);
       so->line_start_slot544 =
          ctx->usse2_spec.line_start ? lower_line_start_vs(nir, ctx->usse2_spec.point_vp) : 0;
+      if (ctx->usse2_spec.halfz)
+         add_halfz_distance(nir);
       /* (left as they are, they are refused: usse2_unsupported) */
       move_clip_distances(nir, nir_var_shader_out);
    }
@@ -6922,7 +6970,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        * is refused. (It was off at first for a GPU page fault at 0x40 or 0x50 in glmark2's ideas
        * scene. That was the driver's: a program whose compile for the draw failed was drawn at the
        * next draw as it was first compiled, with texture state words of 0. usse2_specialize) */
-      opts.no_discard = !discard544_on();
+      opts.no_discard = !sgx_usse2_discard_on();
       /* the draw's uniform values as immediates (usse2_spec) */
       opts.uniform_immediates = true;
       opts.uniform_values = ctx->usse2_spec.values;
@@ -7679,8 +7727,8 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 #define SGX_SPEC_BLEND_WORDS 10u
 /* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert, tex_float,
  * point_coord, point_replace, point_lower_left, clip_planes, stipple, coverage,
- * discard_keeps_tile, line_stipple, line_start, point_vp) */
-#define SGX_SPEC_FLAG_WORDS  (14u + SGX_SPEC_POINT_VP_WORDS)
+ * discard_keeps_tile, line_stipple, line_start, halfz, point_vp) */
+#define SGX_SPEC_FLAG_WORDS  (15u + SGX_SPEC_POINT_VP_WORDS)
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 /* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
@@ -7791,6 +7839,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->discard_keeps_tile;
    key[n_key++] = spec->line_stipple;
    key[n_key++] = spec->line_start;
+   key[n_key++] = spec->halfz;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       key[n_key++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -7894,6 +7943,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->discard_keeps_tile;
    shape[n++] = spec->line_stipple;
    shape[n++] = spec->line_start;
+   shape[n++] = spec->halfz;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       shape[n++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -8513,6 +8563,16 @@ draw544_writes_zs(const struct sgx_context *ctx)
            ctx->dsa->base.depth_writemask);
 }
 
+/* whether the draw is clipped at z = 0 by its pixel program (add_halfz_distance) */
+static bool
+draw544_halfz(const struct sgx_context *ctx)
+{
+   return sgx_usse2_discard_on() && ctx->rasterizer && ctx->rasterizer->base.clip_halfz &&
+          ctx->rasterizer->base.depth_clip_near && ctx->vs && ctx->vs->nir &&
+          !(ctx->vs->nir->info.outputs_written &
+            BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0 + SGX_HALFZ_CLIP_SET));
+}
+
 /* sgx_usse2_specialize, and with chosen (a pixel program) the variant of so for the draw's shape,
  * which it specialises, in *chosen */
 static bool
@@ -8545,15 +8605,17 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
             if (ctx->vs->nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0 + h))
                spec.clip_planes |= ctx->rasterizer->base.clip_plane_enable &
                                    BITFIELD_RANGE(h * SGX_CLIP_SET_PLANES, SGX_CLIP_SET_PLANES);
+      if (draw544_halfz(ctx))
+         spec.clip_planes |= SGX_HALFZ_CLIP_FLAG;
       /* a stipple needs the discard; without it the polygon is drawn whole */
       if (ctx->rasterizer && ctx->rasterizer->base.poly_stipple_enable && ctx->stipple &&
-          ctx->prim544 == SGXWS_TRIANGLES && discard544_on()) {
+          ctx->prim544 == SGXWS_TRIANGLES && sgx_usse2_discard_on()) {
          spec.stipple = ctx->stipple->id;
          spec.stipple_rows = ctx->stipple->rows;
       }
       /* a 4x target's sample coverage and alpha to coverage, on triangles: a discarding program's
        * lines and points are not drawn (sgx_draw544_vbo), so theirs stay whole */
-      if (sgx_frame_samples(ctx) > 1 && discard544_on() && ctx->prim544 == SGXWS_TRIANGLES) {
+      if (sgx_frame_samples(ctx) > 1 && sgx_usse2_discard_on() && ctx->prim544 == SGXWS_TRIANGLES) {
          const uint8_t mask = ctx->sample_mask & SGX_COVERAGE_MASK;
          const bool alpha = ctx->blend && ctx->blend->base.alpha_to_coverage;
 
@@ -8561,7 +8623,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
             spec.coverage = SGX_COVERAGE_ON_FLAG | mask | (alpha ? SGX_COVERAGE_ALPHA_FLAG : 0);
       }
       if (ctx->prim544 == SGXWS_LINES && ctx->rasterizer &&
-          ctx->rasterizer->base.line_stipple_enable && discard544_on()) {
+          ctx->rasterizer->base.line_stipple_enable && sgx_usse2_discard_on()) {
          const struct pipe_rasterizer_state *rs = &ctx->rasterizer->base;
 
          if (rs->line_stipple_pattern != SGX_LINE_STIPPLE_PATTERN_MASK)
@@ -8574,7 +8636,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       if (ctx->prim544 == SGXWS_TRIANGLES) {
          spec.discard_keeps_tile = spec.blend.enable && discards && !draw544_writes_zs(ctx) &&
                                    !(ctx->occlusion && !ctx->queries_off);
-      } else if (discards && discard544_on() && !draw544_writes_stencil(ctx)) {
+      } else if (discards && sgx_usse2_discard_on() && !draw544_writes_stencil(ctx)) {
          /* no discarding program draws lines or points (sgx_draw544_vbo): theirs put the tile's
           * colour back, through a blend epilogue that otherwise replaces it */
          spec.discard_keeps_tile = true;
@@ -8604,6 +8666,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    } else {
       spec.points = ctx->prim544 == SGXWS_POINTS && so->writes_psize;
       spec.point_coord = spec.points && ctx->fs && ctx->fs->point_coord544;
+      spec.halfz = draw544_halfz(ctx);
       spec.line_start = ctx->prim544 == SGXWS_LINES && ctx->fs && ctx->fs->line_stipple544;
       for (unsigned k = 0; (spec.point_coord || spec.line_start) && k < 2; k++) {
          spec.point_vp[k] = ctx->viewport.scale[k];

@@ -55,50 +55,29 @@
 /* the draw's varying words to stderr (a probe tool, SGX_VARY_DUMP set) */
 #define SGX544_VARY_DUMP_ENV "SGX_VARY_DUMP"
 
-/*
- * SGX_FS_PCTL_OR=0x... (a probe tool): bits ORed into every fragment program's pixel control
+/* SGX_FS_PCTL_OR=0x... (a probe tool): bits ORed into every fragment program's pixel control
  * word, e.g. b22/b24 (0x01400000) or b25 on a one-DOUTI program (sgx2-spilling.md, "Tenth
- * round"), to try a window's bits before they go in the table (sgx_frame544.c)
- */
-static uint32_t
-sgx544_debug_pctl_or(void)
-{
-   const char *v = getenv("SGX_FS_PCTL_OR");
-
-   return v ? (uint32_t)strtoul(v, NULL, 0) : 0;
-}
-
-/*
- * SGX_FS_PCTL_B25=auto|to28|on|off (an A/B knob): b25 of a task with two or more DOUTIs as
- * the table has it (auto: to a window of 8, SGX544_PCTL_B25_WINDOW_REGS_MAX), to 28 (to28, as
- * before the jg2 A/B), always (on, as before the bigwin A/B) or never (off)
- */
-static uint32_t
-sgx544_debug_pctl_b25(uint32_t pctl, unsigned n_iters)
-{
-   const char *v = getenv("SGX_FS_PCTL_B25");
-
-   if (!v || n_iters < 2 || !strcmp(v, "auto"))
-      return pctl;
-   if (!strcmp(v, "on"))
-      return pctl | SGX544_PCTL_B25_FLAG;
-   if (!strcmp(v, "off"))
-      return pctl & ~SGX544_PCTL_B25_FLAG;
-   if (!strcmp(v, "to28") && FIELD_GET(SGX544_PCTL_WINDOW_MASK, pctl) *
-                             SGX544_PCTL_WINDOW_REGS_PER_UNIT <= SGX544_PCTL_TWO_ITERS_WINDOW_REGS)
-      return pctl | SGX544_PCTL_B25_FLAG;
-   return pctl;
-}
-
+ * round"), to try a window's bits before they go in the table (sgx_frame544.c) */
+#define SGX544_PCTL_OR_ENV    "SGX_FS_PCTL_OR"
+/* SGX_FS_PCTL_B25=auto|to28|on|off (an A/B knob): b25 of a task with two or more DOUTIs as the
+ * table has it (auto: to a window of 8, SGX544_PCTL_B25_WINDOW_REGS_MAX), to 28 (to28, as
+ * before the jg2 A/B), always (on, as before the bigwin A/B) or never (off) */
+#define SGX544_PCTL_B25_ENV   "SGX_FS_PCTL_B25"
 /* SGX_FS_PCTL_CLEAR=0x... (a probe tool): bits cleared from it first, e.g. b25 (0x02000000)
  * on a two-DOUTI program past 28, where the table's b25 is a guess */
-static uint32_t
-sgx544_debug_pctl_clear(void)
-{
-   const char *v = getenv("SGX_FS_PCTL_CLEAR");
-
-   return v ? (uint32_t)strtoul(v, NULL, 0) : 0;
-}
+#define SGX544_PCTL_CLEAR_ENV "SGX_FS_PCTL_CLEAR"
+/* SGX_FS_DOUTU_TEMPS_EXTRA=N and SGX_FS_WINDOW_EXTRA=N (probes): the DOUTU word's temporaries
+ * count, or the pctl window, gets N registers more than the program needs, to show which of
+ * the two the hardware allocates by */
+#define SGX544_DOUTU_TEMPS_EXTRA_ENV "SGX_FS_DOUTU_TEMPS_EXTRA"
+#define SGX544_WINDOW_EXTRA_ENV      "SGX_FS_WINDOW_EXTRA"
+/* SGX_FS_PCTL_B25's settings */
+enum s544_pctl_b25_mode {
+   S544_PCTL_B25_MODE_TABLE,  /* auto, unset or any other value */
+   S544_PCTL_B25_MODE_TO28,   /* to28 */
+   S544_PCTL_B25_MODE_ALWAYS, /* on */
+   S544_PCTL_B25_MODE_NEVER,  /* off */
+};
 
 /* sgxws_target.pbe_format of a BGRA8888 target (sgx_resource_target): the
  * one the SGX544's frames store, the programs' word as it is
@@ -139,6 +118,88 @@ sgx544_debug_pctl_clear(void)
 /* SGX544_SEC_END=1: every secondary's USSE task is the end task (phas.i #0, #0 [end wait=7]),
  * as the stock driver's; 0, fa440700; nop [end] */
 #define SGX544_SEC_END_ENV   "SGX544_SEC_END"
+
+/* The debug and probe knobs a draw or a frame reads (the *_ENV variables above), read once when
+ * the context's SGX544 state is made (sgxws_544_init): a getenv walks the whole environment,
+ * and a draw read a dozen of them */
+struct s544_knobs {
+   uint32_t pctl_or, pctl_clear;   /* SGX_FS_PCTL_OR, SGX_FS_PCTL_CLEAR (0: unset) */
+   enum s544_pctl_b25_mode pctl_b25;
+   unsigned doutu_temps_extra;     /* SGX_FS_DOUTU_TEMPS_EXTRA (0: unset) */
+   bool window_extra_set;          /* SGX_FS_WINDOW_EXTRA set, and its value */
+   unsigned window_extra;
+   bool vary_dump;                 /* SGX_VARY_DUMP set */
+   bool no_load;                   /* SGX_NO_LOAD set */
+   bool load_log;                  /* SGX_LOAD_LOG set */
+   bool region_keep;               /* SGX_REGION_KEEP set */
+   bool ispa_set, ispb_set;        /* SGX544_DRAW_ISPA, SGX544_DRAW_ISPB set, and their values */
+   uint32_t ispa, ispb;
+   /* SGX544_DRAW_OBJTYPE, SGX544_DRAW_VDM_PRIM, SGX544_DRAW_OUTSEL_PSIZE set, and their values */
+   bool objtype_set, vdm_prim_set, outsel_psize_set;
+   uint32_t objtype, vdm_prim, outsel_psize;
+   const char *draw_block;         /* SGX544_DRAW_BLOCK's text, parsed by each line or point draw */
+};
+
+/* an env knob's hex value, and whether it is set */
+static bool
+s544_env_hex_read(const char *name, uint32_t *v)
+{
+   const char *e = getenv(name);
+
+   *v = e ? (uint32_t)strtoul(e, NULL, 16) : 0;
+   return e != NULL;
+}
+
+static void
+s544_knobs_read(struct s544_knobs *k)
+{
+   const char *e = getenv(SGX544_PCTL_OR_ENV);
+
+   k->pctl_or = e ? (uint32_t)strtoul(e, NULL, 0) : 0;
+   e = getenv(SGX544_PCTL_CLEAR_ENV);
+   k->pctl_clear = e ? (uint32_t)strtoul(e, NULL, 0) : 0;
+   e = getenv(SGX544_PCTL_B25_ENV);
+   k->pctl_b25 = e && !strcmp(e, "on")     ? S544_PCTL_B25_MODE_ALWAYS
+                 : e && !strcmp(e, "off")  ? S544_PCTL_B25_MODE_NEVER
+                 : e && !strcmp(e, "to28") ? S544_PCTL_B25_MODE_TO28
+                                           : S544_PCTL_B25_MODE_TABLE;
+   e = getenv(SGX544_DOUTU_TEMPS_EXTRA_ENV);
+   k->doutu_temps_extra = e ? (unsigned)atoi(e) : 0;
+   e = getenv(SGX544_WINDOW_EXTRA_ENV);
+   k->window_extra_set = e != NULL;
+   k->window_extra = e ? (unsigned)atoi(e) : 0;
+   k->vary_dump = getenv(SGX544_VARY_DUMP_ENV) != NULL;
+   k->no_load = getenv(SGX544_NO_LOAD_ENV) != NULL;
+   k->load_log = getenv(SGX544_LOAD_LOG_ENV) != NULL;
+   k->region_keep = getenv(SGX544_REGION_KEEP_ENV) != NULL;
+   k->ispa_set = s544_env_hex_read(SGX544_DRAW_ISPA_ENV, &k->ispa);
+   k->ispb_set = s544_env_hex_read(SGX544_DRAW_ISPB_ENV, &k->ispb);
+   k->objtype_set = s544_env_hex_read(SGX544_DRAW_OBJTYPE_ENV, &k->objtype);
+   k->vdm_prim_set = s544_env_hex_read(SGX544_DRAW_VDM_PRIM_ENV, &k->vdm_prim);
+   k->outsel_psize_set = s544_env_hex_read(SGX544_DRAW_OUTSEL_PSIZE_ENV, &k->outsel_psize);
+   k->draw_block = getenv(SGX544_DRAW_BLOCK_ENV);
+}
+
+/* SGX_FS_PCTL_B25 on the pixel control word of a task of n_iters DOUTIs */
+static uint32_t
+s544_pctl_b25(const struct s544_knobs *k, uint32_t pctl, unsigned n_iters)
+{
+   if (n_iters < 2)
+      return pctl;
+   switch (k->pctl_b25) {
+   case S544_PCTL_B25_MODE_ALWAYS:
+      return pctl | SGX544_PCTL_B25_FLAG;
+   case S544_PCTL_B25_MODE_NEVER:
+      return pctl & ~SGX544_PCTL_B25_FLAG;
+   case S544_PCTL_B25_MODE_TO28:
+      return FIELD_GET(SGX544_PCTL_WINDOW_MASK, pctl) * SGX544_PCTL_WINDOW_REGS_PER_UNIT <=
+                   SGX544_PCTL_TWO_ITERS_WINDOW_REGS
+                ? pctl | SGX544_PCTL_B25_FLAG
+                : pctl;
+   default:
+      return pctl;
+   }
+}
 /* the second store task's key (the end-of-tile task's is 4 words) */
 #define CODE_KEY_STORE2       0x5702u
 #define CODE_KEY_STORE2_WORDS 5u
@@ -246,6 +307,8 @@ struct sgxws_544 {
    /* the pixel event's form (SGX544_PE_FORM_VAL_*), the secondary's end form */
    unsigned pe_form;
    bool sec_end;
+   /* the debug and probe knobs, read once */
+   struct s544_knobs knobs;
    struct code_entry cache[CODE_CACHE];
    unsigned age;
    /* the frame being recorded */
@@ -341,6 +404,7 @@ sgxws_544_init(struct sgxws_ctx *c)
    if (!s)
       return -ENOMEM;
    c->s544 = s;
+   s544_knobs_read(&s->knobs);
    s->use_nop = upload(c, false, w, sgx544_nop_task(w));
    s->use_eor = upload(c, false, w, sgx544_eor_task(w));
    s->use_end = upload(c, false, w, sgx544_end_task(w));
@@ -556,13 +620,11 @@ s544_debug_draw(void)
    return on;
 }
 
-/* an env knob's hex value, or dflt when unset */
+/* a hex knob's value when it is set (s544_knobs), or dflt */
 static uint32_t
-s544_env_hex(const char *name, uint32_t dflt)
+s544_knob_hex(bool set, uint32_t v, uint32_t dflt)
 {
-   const char *e = getenv(name);
-
-   return e ? (uint32_t)strtoul(e, NULL, 16) : dflt;
+   return set ? v : dflt;
 }
 
 /* The vertex program's outputs go to the TA as sets (sized by the set sizes word, the point
@@ -577,12 +639,12 @@ s544_sets_form(const struct s544_draw *r)
 /* the output select of the sets form: the dwords (the point size counted), and the PSIZE bits
  * when the last one is the point size */
 static uint32_t
-s544_outsel(const struct s544_draw *r)
+s544_outsel(const struct s544_knobs *k, const struct s544_draw *r)
 {
    return FIELD_PREP(SGX544_TA_BLOCK_OUTSEL_DWORDS_MASK, r->vs_out) |
           SGX544_TA_BLOCK_OUTSEL_RAW_SETS |
-          (r->psize ? s544_env_hex(SGX544_DRAW_OUTSEL_PSIZE_ENV,
-                                   SGX544_TA_BLOCK_OUTSEL_PSIZE_FLAG)
+          (r->psize ? s544_knob_hex(k->outsel_psize_set, k->outsel_psize,
+                                    SGX544_TA_BLOCK_OUTSEL_PSIZE_FLAG)
                     : 0);
 }
 
@@ -590,14 +652,14 @@ s544_outsel(const struct s544_draw *r)
  * one pixel wide whatever its width: no width field is known on the SGX544 (sgx544-a31.md
  * "Points and lines"), and the screen says so (sgx_core.c line_width_max) */
 static void
-s544_prim_isp(unsigned prim, struct sgx544_isp *isp)
+s544_prim_isp(const struct s544_knobs *k, unsigned prim, struct sgx544_isp *isp)
 {
    unsigned type = prim == SGXWS_LINES    ? SGX544_ISPA_OBJTYPE_VAL_LINE
                    : prim == SGXWS_POINTS ? SGX544_ISPA_OBJTYPE_VAL_POINT
                                           : SGX544_ISPA_OBJTYPE_VAL_TRIANGLE;
 
    if (prim != SGXWS_TRIANGLES)
-      type = s544_env_hex(SGX544_DRAW_OBJTYPE_ENV, type);
+      type = s544_knob_hex(k->objtype_set, k->objtype, type);
    isp->ispa = (isp->ispa & ~SGX544_ISPA_OBJTYPE_MASK) |
                FIELD_PREP(SGX544_ISPA_OBJTYPE_MASK, type);
 }
@@ -691,7 +753,7 @@ fprint_frame_context(uint64_t h, const struct sgxws_ctx *c, const struct sgxws_5
    uint32_t tt[SGX544_TA_TERM_TASK_WORDS], te[SGX544_TA_EMPTY_TASK_WORDS];
    uint32_t tframe[SGX544_TA_TERM_FRAME_WORDS];
    bool load = !s->colour_cleared && t->tex544[SGX544_TEX_T2_INDEX] &&
-               !getenv(SGX544_NO_LOAD_ENV);
+               !s->knobs.no_load;
    uint32_t pctl = 0, bound, n;
 
    h = sgx_fprint_u32(h, rt->w);
@@ -1016,9 +1078,7 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
    if (n_samples)
       pa_regs = MAX2(sample_regs, r->pa_used);
    unsigned fs_temps = r->fs_temps;
-   const char *doutu_extra = getenv("SGX_FS_DOUTU_TEMPS_EXTRA");
-   const char *window_extra = getenv("SGX_FS_WINDOW_EXTRA");
-   unsigned task_temps = fs_temps + (doutu_extra ? (unsigned)atoi(doutu_extra) : 0);
+   unsigned task_temps = fs_temps + s->knobs.doutu_temps_extra;
    uint32_t task_w0 = fprint_doutu_temps(task_temps);
 
    if (n_samples && n_iters > 1) {
@@ -1050,11 +1110,11 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
    }
    unsigned win_temps = fs_temps;
 
-   if (window_extra) {
+   if (s->knobs.window_extra_set) {
       unsigned room = SGX544_PCTL_WINDOW_UNITS_MAX * SGX544_PCTL_WINDOW_REGS_PER_UNIT;
       unsigned used = fs_temps + MAX2(pa_regs, SGX544_PIXEL_TASK_PA_REGS);
 
-      win_temps += MIN2((unsigned)atoi(window_extra), room > used ? room - used : 0);
+      win_temps += MIN2(s->knobs.window_extra, room > used ? room - used : 0);
    }
    unsigned pctl_iters = n_samples && n_iters > 1 ? n_iters + 1
                          : n_samples ? (samples[0].iterate && !samples[0].iter_f16 ? 2 : 1)
@@ -1063,10 +1123,10 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
    if (!sgx544_pctl_iterated(win_temps, pa_regs, pctl_iters, &pctl))
       pctl = 0;
    else
-      pctl = sgx544_debug_pctl_b25(pctl, pctl_iters);
+      pctl = s544_pctl_b25(&s->knobs, pctl, pctl_iters);
    if (r->n_sa)
       pctl |= SGX544_PCTL_SECONDARY_FLAG;
-   pctl = (pctl & ~sgx544_debug_pctl_clear()) | sgx544_debug_pctl_or();
+   pctl = (pctl & ~s->knobs.pctl_clear) | s->knobs.pctl_or;
    h = sgx_fprint_u32(h, pctl);
 
    /* the draw's TA state block and state task, addresses zeroed */
@@ -1080,7 +1140,7 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
    if (s544_sets_form(r)) {
       uint32_t tsp = 0;
 
-      block[SGX544_TA_BLOCK_OUTSEL_WORD] = s544_outsel(r);
+      block[SGX544_TA_BLOCK_OUTSEL_WORD] = s544_outsel(&s->knobs, r);
       if (!sgx544_ta_sets(r->set_comps, r->n_sets, &tsp))
          tsp = 0;
       block[SGX544_TA_BLOCK_TSP_WORD] = tsp;
@@ -1289,7 +1349,7 @@ s544_split(struct sgxws_ctx *c)
       mesa_loge("sgx: SGX544: a split frame's depth is NOT KEPT: the draws after the split are "
                 "tested against the depth clear alone");
    s->told_split_depth |= !keeps_depth && s->depth_used;
-   if ((!t.tex544[SGX544_TEX_T2_INDEX] || getenv(SGX544_NO_LOAD_ENV)) && !s->told_split_no_load) {
+   if ((!t.tex544[SGX544_TEX_T2_INDEX] || s->knobs.no_load) && !s->told_split_no_load) {
       mesa_loge("sgx: SGX544: a split frame's target can't be loaded back: the draws before the "
                 "split are NOT KEPT");
       s->told_split_no_load = true;
@@ -1367,13 +1427,8 @@ s544_draw_bytes(struct sgxws_ctx *c, const struct s544_draw *r, unsigned count,
 {
    struct sgxws_544 *s = c->s544;
    const unsigned i = s->n_draws; /* the draw's number, for the logs */
-   /* SGX_FS_DOUTU_TEMPS_EXTRA=N and SGX_FS_WINDOW_EXTRA=N (probes): the DOUTU word's temporaries
-    * count, or the pctl window, gets N registers more than the program needs, to show which
-    * of the two the hardware allocates by */
-   const char *doutu_extra = getenv("SGX_FS_DOUTU_TEMPS_EXTRA");
-   const char *window_extra = getenv("SGX_FS_WINDOW_EXTRA");
    uint32_t task_w0 = sgx544_doutu_w0(&s->code, r->use_fs,
-                                      r->fs_temps + (doutu_extra ? (unsigned)atoi(doutu_extra) : 0));
+                                      r->fs_temps + s->knobs.doutu_temps_extra);
    struct sgx544_vertex_stream streams[SGX544_TA_STREAMS_MAX];
    uint32_t vpds[SGX544_VERTEX_PDS_WORDS_MAX];
    unsigned pa_regs = 0, rows, in;
@@ -1432,12 +1487,12 @@ s544_draw_bytes(struct sgxws_ctx *c, const struct s544_draw *r, unsigned count,
 
    unsigned win_temps = r->fs_temps;
 
-   if (window_extra) {
+   if (s->knobs.window_extra_set) {
       unsigned room = SGX544_PCTL_WINDOW_UNITS_MAX * SGX544_PCTL_WINDOW_REGS_PER_UNIT;
       unsigned used = r->fs_temps + MAX2(pa_regs, SGX544_PIXEL_TASK_PA_REGS);
 
       /* never past the window the field reaches */
-      win_temps += MIN2((unsigned)atoi(window_extra), room > used ? room - used : 0);
+      win_temps += MIN2(s->knobs.window_extra, room > used ? room - used : 0);
    }
    unsigned pctl_iters = r->n_samples && r->n_iters > 1 ? r->n_iters + 1
                          : r->n_samples ? (r->samples[0].iterate && !r->samples[0].iter_f16 ? 2 : 1)
@@ -1448,7 +1503,7 @@ s544_draw_bytes(struct sgxws_ctx *c, const struct s544_draw *r, unsigned count,
                 "registers is past the pixel task's window: not drawn", r->fs_temps, pa_regs);
       return -E2BIG;
    }
-   b->pctl = sgx544_debug_pctl_b25(b->pctl, pctl_iters);
+   b->pctl = s544_pctl_b25(&s->knobs, b->pctl, pctl_iters);
    if (r->n_sa)
       b->pctl |= SGX544_PCTL_SECONDARY_FLAG;
    if (s544_debug_draw())
@@ -1460,8 +1515,8 @@ s544_draw_bytes(struct sgxws_ctx *c, const struct s544_draw *r, unsigned count,
                 r->fs_temps, pa_regs, pctl_iters, b->pctl,
                 sgx544_pctl_window_provisional(win_temps, pa_regs, pctl_iters) ? " (provisional)"
                                                                                : "");
-   if (sgx544_debug_pctl_or() || sgx544_debug_pctl_clear()) {
-      b->pctl = (b->pctl & ~sgx544_debug_pctl_clear()) | sgx544_debug_pctl_or();
+   if (s->knobs.pctl_or || s->knobs.pctl_clear) {
+      b->pctl = (b->pctl & ~s->knobs.pctl_clear) | s->knobs.pctl_or;
       mesa_logi("sgx: SGX544: pixel control word 0x%08x (SGX_FS_PCTL_OR, SGX_FS_PCTL_CLEAR)",
                 b->pctl);
    }
@@ -1535,9 +1590,9 @@ s544_place_draw(struct sgxws_ctx *c, struct s544_draw *r, const struct s544_draw
    if (s544_sets_form(r)) {
       /* the vertex program's sets go through as they are, sized by the set sizes word (and a
        * point draw's size after them) */
-      block[SGX544_TA_BLOCK_OUTSEL_WORD] = s544_outsel(r);
+      block[SGX544_TA_BLOCK_OUTSEL_WORD] = s544_outsel(&s->knobs, r);
       block[SGX544_TA_BLOCK_TSP_WORD] = b->tsp;
-      if (getenv(SGX544_VARY_DUMP_ENV)) {
+      if (s->knobs.vary_dump) {
          fprintf(stderr, "sgx vary: draw %u: vs_out %u, %u sets (", i, r->vs_out, r->n_sets);
          for (unsigned k = 0; k < r->n_sets; k++)
             fprintf(stderr, " %u", r->set_comps[k]);
@@ -1550,8 +1605,8 @@ s544_place_draw(struct sgxws_ctx *c, struct s544_draw *r, const struct s544_draw
    }
    /* SGX544_DRAW_BLOCK=<word>:<hex>[,<word>+<hex>...] (a probe tool): those words of a line or
     * point draw's block (SGX544_TA_BLOCK_* numbering) replaced (:) or ORed with the value (+) */
-   if (r->prim != SGX544_VDM_DRAW_PRIM_VAL_TRIANGLES && getenv(SGX544_DRAW_BLOCK_ENV)) {
-      const char *p = getenv(SGX544_DRAW_BLOCK_ENV);
+   if (r->prim != SGX544_VDM_DRAW_PRIM_VAL_TRIANGLES && s->knobs.draw_block) {
+      const char *p = s->knobs.draw_block;
 
       while (p && *p) {
          char *end;
@@ -1637,7 +1692,7 @@ s544_keep(struct sgxws_ctx *c, bool load, struct sgxws_tile_mask *m)
    struct sgxws_544 *s = c->s544;
    bool all = s->drawn_all || !load;
 
-   if (!getenv(SGX544_REGION_KEEP_ENV) ||
+   if (!s->knobs.region_keep ||
        c->rt->w > SGXWS_TILE_MASK_ROW_TILES * SGXWS_TILE_MASK_TILE_PX ||
        c->rt->h > SGXWS_TILE_MASK_ROWS * SGXWS_TILE_MASK_TILE_PX || (all && !c->target.partial))
       return false;
@@ -1867,7 +1922,7 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
       .psize = d->prim == SGXWS_POINTS && vs->point_size,
    };
    if (d->prim != SGXWS_TRIANGLES)
-      r->prim = s544_env_hex(SGX544_DRAW_VDM_PRIM_ENV, r->prim);
+      r->prim = s544_knob_hex(s->knobs.vdm_prim_set, s->knobs.vdm_prim, r->prim);
    if (d->prim == SGXWS_POINTS && !vs->point_size) {
       /* (st gives every point draw's vertex program a size: sgx_usse2_specialize) */
       mesa_loge("sgx: SGX544: a point draw whose vertex program writes no point size: not drawn");
@@ -1924,20 +1979,13 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
       sgx544_ta_viewport(scale, translate, r->viewport);
    }
    /* the object type (a line's or a point's) */
-   s544_prim_isp(d->prim, &r->isp);
-   {
-      /* SGX544_DRAW_ISPA=<hex>: a debug override of the draw's ISP A word
-       * (pass type, depth compare and write) */
-      const char *ispa_env = getenv(SGX544_DRAW_ISPA_ENV);
-
-      if (ispa_env)
-         r->isp.ispa = (uint32_t)strtoul(ispa_env, NULL, 16);
-      /* SGX544_DRAW_ISPB=<hex>: the same for its ISP B word (a probe tool) */
-      const char *ispb_env = getenv(SGX544_DRAW_ISPB_ENV);
-
-      if (ispb_env)
-         r->isp.ispb = (uint32_t)strtoul(ispb_env, NULL, 16);
-   }
+   s544_prim_isp(&s->knobs, d->prim, &r->isp);
+   /* SGX544_DRAW_ISPA, SGX544_DRAW_ISPB: debug overrides of the draw's ISP A word (pass type,
+    * depth compare and write) and its ISP B word (a probe tool) */
+   if (s->knobs.ispa_set)
+      r->isp.ispa = s->knobs.ispa;
+   if (s->knobs.ispb_set)
+      r->isp.ispb = s->knobs.ispb;
    if (fs->n_iter544 > SGXWS_544_ITERS_MAX) {
       mesa_loge("sgx: SGX544: a fragment program of %u iterations: not drawn", fs->n_iter544);
       return 0;
@@ -2195,9 +2243,9 @@ sgxws_544_build(struct sgxws_ctx *c)
    /* a render that keeps the target's colour loads it as its background (SGX_NO_LOAD=1: the
     * clear to colour 0 instead, as before the load) */
    f->load = !s->colour_cleared && c->target.tex544[SGX544_TEX_T2_INDEX] &&
-             !getenv(SGX544_NO_LOAD_ENV);
+             !s->knobs.no_load;
    memcpy(f->load_tex, c->target.tex544, sizeof(f->load_tex));
-   if (getenv(SGX544_LOAD_LOG_ENV))
+   if (s->knobs.load_log)
       mesa_logi("sgx: SGX544: render %ux%u at %08x: %s (colour cleared %d), T0-T3 %08x %08x %08x %08x",
                 f->width, f->height, c->target.va, f->load ? "the background loads the target" : "the background clears",
                 s->colour_cleared, f->load_tex[0], f->load_tex[1], f->load_tex[2], f->load_tex[3]);
@@ -2342,7 +2390,7 @@ sgxws_544_build(struct sgxws_ctx *c)
    }
    if (e)
       return s544_build_failed(c, "the frame's words didn't build", e);
-   if (getenv(SGX544_LOAD_LOG_ENV))
+   if (s->knobs.load_log)
       mesa_logi("sgx: SGX544: render %ux%u walks %u of %u tiles (%s)", f->width, f->height,
                 f->walked_tiles, f->tiling.tiles_x * f->tiling.tiles_y,
                 !f->keep ? "all" : c->target.partial ? "draws and damage" : "draws");

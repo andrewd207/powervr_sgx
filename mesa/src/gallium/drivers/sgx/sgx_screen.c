@@ -144,6 +144,8 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
     "SGX544: a changed texture's sampled copy is rewritten in place, as before, though queued renders may still read it (wrong pictures), not given fresh memory while they do"},
    {"nodepmarks", SGX_DEBUG_NO_DEP_MARKS,
     "SGX544: a draw marks only the textures its iterated samples read as in use, as before, not those its dependent reads do: one written or freed under such a render shows its new contents (wrong pictures)"},
+   {"noindexbounds", SGX_DEBUG_NO_INDEX_BOUNDS,
+    "SGX544: every indexed draw reads all its indices for the smallest and largest, as before, not only once the buffer is written"},
    {"samplepaths", SGX_DEBUG_SAMPLE_PATHS,
     "SGX544: print the path each render target or linear buffer is sampled by (in place, with its layout, or through a twiddled CPU copy, and why), once a resource and path; a line to stderr on the draw path, so not by default: a write to a log on slow storage can block the frame for seconds"},
    {"noexportfence", SGX_DEBUG_NO_EXPORT_FENCE,

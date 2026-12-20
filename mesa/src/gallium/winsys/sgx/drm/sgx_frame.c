@@ -36,6 +36,8 @@
  * untested] */
 #define PDS_ALIGN  0x40
 #define USSE_ALIGN 0x80
+/* a USSE instruction: two 32-bit words */
+#define USSE_INSN_BYTES 8u
 #define DMA_ALIGN  0x20
 
 #define H_GENERAL   SGX_HEAP_GENERAL
@@ -604,6 +606,8 @@ sgxws_usse_upload_win(struct sgxws_ctx *c, bool vertex, const uint32_t *w, unsig
       }
    }
    memcpy(p.p, w, n * 8);
+   c->usse_uploads[vertex]++;
+   c->usse_upload_bytes[vertex] += n * USSE_INSN_BYTES;
    /* phas.i targets are absolute, in instructions (ISA.md) */
    for (unsigned i = 0; i < nreloc; i++)
       p.p[2 * reloc[i]] += pc0;
@@ -3614,6 +3618,8 @@ sgxws_get_stats(struct sgxws_ctx *c, struct sgxws_stats *st, bool reset)
    st->gpu_verts = c->gpu_verts;
    st->state_sent = c->state_sent;
    st->state_skipped = c->state_skipped;
+   memcpy(st->usse_uploads, c->usse_uploads, sizeof(st->usse_uploads));
+   memcpy(st->usse_upload_bytes, c->usse_upload_bytes, sizeof(st->usse_upload_bytes));
    st->bo_allocs = c->dev->bo_allocs;
    st->bo_cached = c->dev->bo_cached;
    st->bo_busy = c->dev->bo_busy;
@@ -3630,6 +3636,8 @@ sgxws_get_stats(struct sgxws_ctx *c, struct sgxws_stats *st, bool reset)
       c->dev->bo_allocs = c->dev->bo_cached = c->dev->bo_busy = 0;
       c->dev->gem_made = c->dev->gem_closed = c->dev->code_resets = 0;
       c->state_sent = c->state_skipped = 0;
+      memset(c->usse_uploads, 0, sizeof(c->usse_uploads));
+      memset(c->usse_upload_bytes, 0, sizeof(c->usse_upload_bytes));
       c->ns_flush = c->ns_cmd = c->ns_kick = c->ns_target_wait =
          c->ns_slot_wait = 0;
       c->ns_sync_wait = c->ns_fence_wait = c->ns_latency =

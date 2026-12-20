@@ -524,6 +524,9 @@ struct sgxws_stats {
    uint64_t gpu_indices, gpu_verts; /* what the VDM was given: indices, and the
                                        vertices they index */
    unsigned state_sent, state_skipped; /* draws' TA state blocks */
+   /* USSE programs copied into the code heaps, and their bytes ([0] pixel, [1] vertex) */
+   unsigned usse_uploads[2];
+   uint64_t usse_upload_bytes[2];
    unsigned bo_allocs, bo_cached, bo_busy; /* buffers allocated; from the
                                               cache; cached ones still in use */
    unsigned gem_live, gem_made, gem_closed, code_resets; /* GEM objects: live;

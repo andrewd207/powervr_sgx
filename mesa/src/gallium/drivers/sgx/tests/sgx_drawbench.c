@@ -1804,6 +1804,167 @@ check_vfetch(struct bench *bb)
    return fails;
 }
 
+/* The ways an index buffer's contents, or the part of it a draw reads, change between two draws */
+enum bench_ib_change {
+   BENCH_IB_SAME,         /* not at all: the kept bounds are used */
+   BENCH_IB_SUBDATA,      /* glBufferSubData */
+   BENCH_IB_MAP,          /* a map for writes */
+   BENCH_IB_MAP_DISCARD,  /* one that discards the old contents */
+   BENCH_IB_MAPPED,       /* a persistent map, written and drawn from while it stays mapped */
+   BENCH_IB_MAPPED_AGAIN, /* the same map written again */
+   BENCH_IB_UNMAPPED,     /* written, then unmapped */
+   BENCH_IB_INVALIDATE,   /* invalidated, then written */
+   BENCH_IB_COPY,         /* a copy from another buffer */
+   BENCH_IB_CONTEXT,      /* a write by another context */
+   BENCH_IB_FEEDBACK,     /* written outside a map, as transform feedback's capture is */
+   BENCH_IB_START,        /* another first index */
+   BENCH_IB_COUNT,        /* another count */
+   BENCH_IB_BIAS,         /* another bias */
+   BENCH_IB_CHANGES,
+};
+#define BENCH_IB_INDICES 12u /* in the buffer: two draws' worth */
+#define BENCH_IB_DRAW    6u
+#define BENCH_IB_STEP    5u  /* between two indices; each change starts higher than the last */
+
+/* the n indices of change k: further up the mesh each time, so that older bounds leave them out */
+static void
+ib_indices(uint16_t ix[BENCH_IB_INDICES], unsigned k)
+{
+   for (unsigned i = 0; i < BENCH_IB_INDICES; i++)
+      ix[i] = (uint16_t)((k * BENCH_IB_INDICES + i) * BENCH_IB_STEP);
+}
+
+/* An index buffer's kept smallest and largest index (sgx_draw544.c index_bounds): after every way
+ * of changing the buffer or the draw's part of it, each draw gathers the same vertices as with
+ * SGX_DEBUG=noindexbounds. With novfetch, whose gather covers only the bounds. 0 or the failures. */
+static int
+check_index_bounds(struct bench *bb)
+{
+   struct pipe_context *p = bb->pipe, *other = bb->pipe->screen->context_create(bb->pipe->screen, NULL, 0);
+   const uint64_t debug = sgx_drv_debug;
+   uint64_t seen[2][BENCH_IB_CHANGES] = {0};
+   unsigned n[2] = {0, 0};
+   int fails = 0;
+
+   if (!other)
+      return 1;
+   for (unsigned kept = 0; kept < 2; kept++) {
+      union pipe_color_union clear = {.f = {0, 0, 0, 1}};
+      struct pipe_vertex_buffer vbs = {.buffer.resource = bb->vbuf};
+      struct pipe_draw_info info = {
+         .mode = MESA_PRIM_TRIANGLES, .instance_count = 1, .max_index = ~0u, .index_size = 2,
+      };
+      struct pipe_draw_start_count_bias dr = {.count = BENCH_IB_DRAW};
+      struct pipe_transfer *map = NULL;
+      struct pipe_box box;
+      uint16_t ix[BENCH_IB_INDICES], *mapped = NULL;
+
+      sgx_drv_debug = debug | SGX_DEBUG_NO_VFETCH | (kept ? 0 : SGX_DEBUG_NO_INDEX_BOUNDS);
+      ib_indices(ix, 0);
+      info.index.resource = make_buffer(p->screen, PIPE_BIND_INDEX_BUFFER, ix, sizeof(ix));
+      if (!info.index.resource)
+         return 1;
+      struct sgx_resource *res = sgx_resource(info.index.resource);
+
+      u_box_1d(0, sizeof(ix), &box);
+      p->bind_vs_state(p, bb->vs_normal);
+      p->bind_fs_state(p, bb->fs);
+      p->bind_vertex_elements_state(p, bb->velems_normal);
+      p->set_vertex_buffers(p, 1, &vbs);
+      p->clear(p, PIPE_CLEAR_COLOR0, PIPE_MASK_RGBA, 0, NULL, &clear, 0, 0);
+      p->draw_vbo(p, &info, 0, NULL, &dr, 1);
+      rec_in_n = rec_bad = 0;
+      bench_rec_inputs = true;
+      for (unsigned k = 0; k < BENCH_IB_CHANGES; k++) {
+         ib_indices(ix, k);
+         switch ((enum bench_ib_change)k) {
+         case BENCH_IB_SUBDATA:
+            p->buffer_subdata(p, info.index.resource, PIPE_MAP_WRITE, 0, sizeof(ix), ix);
+            break;
+         case BENCH_IB_MAP:
+         case BENCH_IB_MAP_DISCARD:
+            mapped = p->buffer_map(p, info.index.resource, 0,
+                                   PIPE_MAP_WRITE | (k == BENCH_IB_MAP ? 0 : PIPE_MAP_DISCARD_WHOLE_RESOURCE),
+                                   &box, &map);
+            memcpy(mapped, ix, sizeof(ix));
+            p->buffer_unmap(p, map);
+            break;
+         case BENCH_IB_MAPPED:
+            mapped = p->buffer_map(p, info.index.resource, 0,
+                                   PIPE_MAP_WRITE | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT, &box, &map);
+            memcpy(mapped, ix, sizeof(ix));
+            break;
+         case BENCH_IB_MAPPED_AGAIN:
+            memcpy(mapped, ix, sizeof(ix));
+            break;
+         case BENCH_IB_UNMAPPED:
+            memcpy(mapped, ix, sizeof(ix));
+            p->buffer_unmap(p, map);
+            break;
+         case BENCH_IB_INVALIDATE:
+            p->invalidate_resource(p, info.index.resource);
+            p->buffer_subdata(p, info.index.resource, PIPE_MAP_WRITE, 0, sizeof(ix), ix);
+            break;
+         case BENCH_IB_COPY: {
+            struct pipe_resource *from = make_buffer(p->screen, PIPE_BIND_INDEX_BUFFER, ix, sizeof(ix));
+
+            p->resource_copy_region(p, info.index.resource, 0, 0, 0, 0, from, 0, &box);
+            pipe_resource_reference(&from, NULL);
+            break;
+         }
+         case BENCH_IB_CONTEXT:
+            other->buffer_subdata(other, info.index.resource, PIPE_MAP_WRITE, 0, sizeof(ix), ix);
+            break;
+         case BENCH_IB_FEEDBACK:
+            memcpy(res->data, ix, sizeof(ix));
+            sgx_buffer_written(sgx_context(p), res);
+            break;
+         case BENCH_IB_START:
+            dr.start = BENCH_IB_DRAW;
+            break;
+         case BENCH_IB_COUNT:
+            dr.start = 0, dr.count = BENCH_IB_INDICES;
+            break;
+         case BENCH_IB_BIAS:
+            dr.index_bias = BENCH_IB_STEP * BENCH_IB_INDICES;
+            break;
+         default:
+            break;
+         }
+         const unsigned before = rec_in_n;
+
+         p->draw_vbo(p, &info, 0, NULL, &dr, 1);
+         rec_inputs(bb);
+         if (rec_in_n == before + 1 && rec_in)
+            seen[kept][n[kept]++] = rec_in[before];
+      }
+      bench_rec_inputs = false;
+      fails += rec_bad;
+      if (kept && (!res->index_bounds.valid || res->index_bounds.count != BENCH_IB_INDICES)) {
+         fprintf(stderr, "sgx_drawbench: index bounds: none kept\n");
+         fails++;
+      }
+      p->flush(p, NULL, 0);
+      pipe_resource_reference(&info.index.resource, NULL);
+   }
+   sgx_drv_debug = debug;
+   other->destroy(other);
+   for (unsigned k = 0; k < BENCH_IB_CHANGES; k++) {
+      if (seen[0][k] == seen[1][k])
+         continue;
+      fprintf(stderr, "sgx_drawbench: index bounds: change %u: the draw's vertices differ from "
+                      "those with the indices read again\n", k);
+      fails++;
+   }
+   if (n[0] != BENCH_IB_CHANGES || n[1] != BENCH_IB_CHANGES) {
+      fprintf(stderr, "sgx_drawbench: index bounds: %u and %u of %u draws recorded\n", n[0], n[1],
+              BENCH_IB_CHANGES);
+      fails++;
+   }
+   printf("index bounds: %u changes, %d failures\n", BENCH_IB_CHANGES, fails);
+   return fails;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1875,6 +2036,7 @@ main(int argc, char **argv)
       fails += check_spec_patch(&bb, false, &compiles_nodyn);
       fails += check_spec_patch(&bb, true, &compiles_nodyn);
       fails += check_vfetch(&bb);
+      fails += check_index_bounds(&bb);
       fails += check_discard_patch(&bb);
       fails += check_polygon_mode(&bb);
       fails += check_border(&bb);

@@ -10598,6 +10598,39 @@ s2_coal_to_lane1(struct s2_ins *w)
    return true;
 }
 
+/* whether word w, writing the lanes of mask in pair tp of t's unit, would read in one lane the
+ * register its other lane writes there. What that lane reads is not measured, so the allocator
+ * makes no such word (s2_inplace_lane_clash); folding a copy into the word that made its value must
+ * not either: c = k - c.yzwx in a loop, whose second pair reads c.w for lane 0 and writes it */
+static bool
+s2_coal_lane_clash(struct s2_ctx *s, const struct s2_ins *w, const struct s2_ref *t, unsigned tp,
+                   unsigned mask)
+{
+   const bool c01 = w->in.opc != SGX2_ISA_OPC_FMA;
+
+   if (util_bitcount(mask) < S2_LANES)
+      return false;
+   for (unsigned l = 0; l < S2_LANES; l++) {
+      for (unsigned k = c01 ? 1 : 0; k < ARRAY_SIZE(w->src); k++) {
+         const struct s2_ref *r = &w->src[k];
+         int off = s2_float_lane_reads(w, k, l);
+
+         /* (a class 0x01 run's third and fourth registers are its next pair, src[0]) */
+         if (c01 && k == 1 && off >= (int)S2_LANES) {
+            r = &w->src[0];
+            off -= S2_LANES;
+         }
+         if (!s2_same_unit(r, t))
+            continue;
+         const unsigned at = s2_coal_pos(s, r);
+
+         if (at / S2_LANES == tp && (off == S2_LANE_UNKNOWN || (at + (unsigned)off) % S2_LANES != l))
+            return true;
+      }
+   }
+   return false;
+}
+
 /* whether copy c may go: from the pa copies of a dependent read's coordinate (pa) and the
  * copies into temporaries (lanes) */
 static bool
@@ -10682,6 +10715,8 @@ s2_coal_one(struct s2_ctx *s, struct s2_ins **arr, unsigned n, unsigned ci, bool
             return false;
       }
    }
+   if (!sgx_debug2(s->c, SGX_DBG2_COAL_CROSS_LANE) && s2_coal_lane_clash(s, w, t, tp, mask))
+      return false;
    if (to_lane1 && !s2_coal_to_lane1(w))
       return false;
    w->in.wmask = mask;

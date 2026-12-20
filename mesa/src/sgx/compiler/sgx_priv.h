@@ -506,6 +506,9 @@ enum sgx_debug2 {
    /* USSE2: a discard whose program does not split into two phases at its test is refused, as
     * before, not killed after its colour (s2_compile_tries) */
    SGX_DBG2_NO_LATE_KILL = BITFIELD64_BIT(31),
+   /* USSE2: a copy is folded into the word that made its value even when one lane of it then reads
+    * the register the other lane writes, as before (s2_coal_lane_clash), to measure that form */
+   SGX_DBG2_COAL_CROSS_LANE = BITFIELD64_BIT(32),
 };
 
 static inline bool

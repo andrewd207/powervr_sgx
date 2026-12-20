@@ -697,9 +697,9 @@ pages. The halves (§2.5) keep the pages apart, but there is one count.
 the load and the kick, so that the 3D's returns come first. With 15 ms the first overlapped
 scene hangs, its count at -148 to -151 and no page taken.
 
-**The 3D hang.** The 3D's job never completes. Caught once, with the one list below and a 5 ms
-wait: the microkernel still waited for the render's end, one pages-freed event had come, and
-the list in memory was broken. Whether `clear` hangs the same way is open.
+**The 3D hang.** The 3D's job never completes. The render has ended, but the microkernel lost
+its end event, which came together with the next scene's TA_FINISHED (ta-3d-single-list.md §10).
+Whether `clear` hangs the same way is open.
 
 `pvrsgx_ta_hang_log()` logs at either time-out: the free lists, thresholds, counts and slots;
 which of the render's two events the microkernel waits for, and how many pages-freed events
@@ -724,6 +724,6 @@ the list walked in memory at the hand-overs (`sgx544_ovl_list_check`):
 | 15 ms: the 3D has returned its pages | 0 | 0 | right |
 | 5 ms: in the middle of the returns | 1 (the 3D) | 6 | the end marker in the middle, the count climbing |
 
-So the TA may not take pages while the 3D returns them. The original driver never lets the
-two meet for a whole render: its 3D returns its pages after its end. That is the next step
-(ta-3d-single-list.md §9).
+So the TA may not take pages while the 3D returns them. Returning them all at the render's end
+isn't enough either, when that falls in the next scene's kicks. They are returned between the
+TA and the next 3D instead (ta-3d-single-list.md §9 and §10).

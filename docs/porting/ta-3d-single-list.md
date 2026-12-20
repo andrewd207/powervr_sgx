@@ -190,3 +190,45 @@ with `UK_XFER_CONST_DROP=0x63c,0x480 UK_TA_FINISH_GUARD=1 UK_USSE2_GUESS=idf`, p
 features 0x82 (the build's own 0xc2 also names the cache invalidate), and the sgx2-asm of
 2026-12-11. Later assemblers refuse register-pair tests with an odd register, which the
 microkernel's source has.
+
+**It isn't enough beside a TA.** Serial and unforced overlap are right, and so are forced waits
+of 1, 2, 3, 4, 6, 7, 8, 10, 12 and 15 ms (one run each). With 5 ms the release lands in the
+next scene's kicks, and every run broke the list (§10).
+
+## 10. The release between the TA and the 3D, and the lost end
+
+Two faults were left, both made by the 5 ms wait, and each has its own fix.
+
+**The release lands in a TA.** The first bad list is that of the scene whose kicks the release
+fell into. `UK_XR_RELEASE_BY_HOST=1` builds an image whose render form completes at the end of
+render and never returns the pages; feature bit 18 tells the driver. `scene_release()` returns
+them (0x063c = 3, 0x06a4 = 1, a wait for EVENT_STATUS b0, 0x063c = 0):
+
+- before the next hand-over, when that scene's TA has finished and the 3D before it has ended;
+- at the start of a scene on an idle GPU, before the list's load;
+- not at all after a reset, which loads the list as new.
+
+So neither a TA nor a 3D runs while pages come back. The pages of two scenes are in use at
+once, until the second scene's hand-over.
+
+**The render's end gets lost.** With that image every list was right, and the 3D still hung.
+The GPU was idle (CLKGATESTATUS 0) and both cores had the end of render (EVENT_STATUS b18),
+but the microkernel waited for it. Its dispatcher acknowledges TA_FINISHED (b13) and the
+render's end from one snapshot and then branches to one handler, TA_FINISHED first. For a TA
+that the host ran, `UK_TA_FINISH_GUARD` ended the task there. A render's end that came with
+it was acknowledged and never handled. `UK_TA_FINISH_CHAIN=1` goes on to the snapshot's other
+events. With overlap off no TA runs beside a 3D, so the two can't come together.
+
+jellyfish, 800x600, 105 frames a run, the one list, a 5 ms wait. A run is right with no hang,
+every frame's hash as with overlap off, and every list right:
+
+| image | right runs | what went wrong |
+|---|---|---|
+| release at the end (§9) | 0 of 5 | hangs, broken lists |
+| the same, 0x0664 = 0 after the hand-over (`sgx544_ovl_one_pb=1`) | 0 of 4 | the same |
+| the same, 0x0630 b1 for slot 1 (`sgx544_ovl_slots=1`) | 0 of 1 | 3 hangs of the 3D, pages not returned |
+| release by the host | 0 of 2 | one hang of the 3D each, every list right |
+| release by the host, and the end kept | 8 of 8 | - |
+
+**Slots (U3).** 0x0674 reads 0 after a write on this chip, the GPU idle or not. Slot 1 then
+used page 0, so opposite slots could not be tried. They are not needed for the above.

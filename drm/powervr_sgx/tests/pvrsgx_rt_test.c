@@ -90,17 +90,20 @@ static void rt_test_dbg_track(struct kunit *test)
 }
 #endif
 
-/* When the one free list is loaded as new: over half its pages in use, or enough scenes. */
+/* When the one free list is loaded as new: the pages in use and the reserve don't fit, or enough scenes. */
 static void rt_test_pb_list_due(struct kunit *test)
 {
-	const u32 pages = 0x1022, half = pages / PVRSGX_OVL_LIST_USED_MAX_DIV;
+	const u32 pages = 0x1022, room = pages - pages / PVRSGX_OVL_LIST_RESERVE_DIV;
 
 	KUNIT_EXPECT_FALSE(test, pvrsgx_pb_list_due(pages, 0, 0));
-	KUNIT_EXPECT_FALSE(test, pvrsgx_pb_list_due(pages, half, PVRSGX_OVL_LIST_SCENES_MAX - 1));
-	KUNIT_EXPECT_TRUE(test, pvrsgx_pb_list_due(pages, half + 1, 1));
+	KUNIT_EXPECT_FALSE(test, pvrsgx_pb_list_due(pages, room, PVRSGX_OVL_LIST_SCENES_MAX - 1));
+	KUNIT_EXPECT_TRUE(test, pvrsgx_pb_list_due(pages, room + 1, 1));
 	KUNIT_EXPECT_TRUE(test, pvrsgx_pb_list_due(pages, 1, PVRSGX_OVL_LIST_SCENES_MAX));
 	/* a count below 0, as 16 bits: never trusted */
 	KUNIT_EXPECT_TRUE(test, pvrsgx_pb_list_due(pages, 0xffff, 1));
+	/* the smallest buffer the tests use: 400 pages, 200 of them the reserve */
+	KUNIT_EXPECT_FALSE(test, pvrsgx_pb_list_due(400, 200, 1));
+	KUNIT_EXPECT_TRUE(test, pvrsgx_pb_list_due(400, 201, 1));
 }
 
 static struct kunit_case pvrsgx_rt_test_cases[] = {

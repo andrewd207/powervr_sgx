@@ -164,7 +164,7 @@ void pvrsgx_pb_range(const struct pvrsgx_pb *pb, u32 half, struct pvrsgx_pb_rang
 
 bool pvrsgx_pb_list_due(u32 pages, u32 used, u32 scenes)
 {
-	return used > pages / PVRSGX_OVL_LIST_USED_MAX_DIV || scenes >= PVRSGX_OVL_LIST_SCENES_MAX;
+	return used + pages / PVRSGX_OVL_LIST_RESERVE_DIV > pages || scenes >= PVRSGX_OVL_LIST_SCENES_MAX;
 }
 
 /* The PB's free list and descriptor as new: at creation, and after a reset (pb_rearm). */

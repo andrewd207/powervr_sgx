@@ -2112,13 +2112,14 @@ static int scene_store_wait(struct pvrsgx_device *sdev, u32 pd)
 enum list_stat { LIST_STAT_CHECKS, LIST_STAT_BAD, LIST_STAT_PEAK, LIST_STAT_LEFT, LIST_STAT_OOM, LIST_STAT_COUNT };
 static unsigned int sgx544_ovl_list_stats[LIST_STAT_COUNT];
 module_param_array(sgx544_ovl_list_stats, uint, NULL, 0444);
-MODULE_PARM_DESC(sgx544_ovl_list_stats, "sgx544_ovl_list_check's results, read only: checks, lists found wrong, the most pages in use at a hand-over, the most left in use after a serial render");
+MODULE_PARM_DESC(sgx544_ovl_list_stats, "sgx544_ovl_list_check's results, read only: checks, lists found wrong, the most pages in use at a hand-over, the most left in use after a serial render, how often a TA waited for a 3D's pages");
 
 #define SGX544_TA_EVENT_STATUS_OOM_MASK	GENMASK(2, 1)	/* DPM out of memory, MT and global */
 #define SGX544_CR_0A74_TA_PAUSE_FLAG	BIT(0)
 #define SGX544_TA_DPM_RESUME		0x069c
 #define SGX544_TA_DPM_RESUME_RUN_VAL	1
 #define SGX544_TA_SETTLE_US		50	/* the DPM's head unchanged this long: the TA is paused */
+#define SGX544_TA_SETTLE_READS		200	/* at most so many reads */
 #define SGX544_TA_OOM_POLL_US		100
 #define SGX544_TA_WAIT_OOM_LOAD		"free list load after out of memory"
 
@@ -2127,18 +2128,18 @@ MODULE_PARM_DESC(sgx544_ovl_list_stats, "sgx544_ovl_list_check's results, read o
  * shows them here). Beside a 3D, or with a 3D's pages still owed, some are to come: the TA is
  * paused, the 3D waited for, its pages returned, the TA's side of the list loaded again from the
  * live counters, and the TA goes on (the order of the microkernel's k_oom). With nothing owed
- * the scene is larger than the buffer; the finish wait then times out, as without this.
+ * the scene is larger than the buffer (-ENOSPC): nobody is to wait for.
  */
 static int scene_oom_wait(struct pvrsgx_device *sdev, u32 pd)
 {
-	u32 head, last;
+	u32 head, last, reads = 0;
 	int err;
 	bool busy;
 
 	sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR, SGX544_TA_EVENT_STATUS_OOM_MASK);
 	if (sdev->ovl.release_gen != sdev->fw_gen + 1) {
 		drm_err_ratelimited(&sdev->base, "ta: the scene needs more pages than the buffer has\n");
-		return 0;
+		return -ENOSPC;
 	}
 	sgx544_ovl_list_stats[LIST_STAT_OOM]++;
 	ta_wr(sdev, SGX544_CR_0A74, sgx_rd(sdev, SGX544_CR_0A74) | SGX544_CR_0A74_TA_PAUSE_FLAG);
@@ -2147,7 +2148,9 @@ static int scene_oom_wait(struct pvrsgx_device *sdev, u32 pd)
 		last = head;
 		udelay(SGX544_TA_SETTLE_US);
 		head = sgx_rd(sdev, SGX544_TA_DPM_HEAD);
-	} while (head != last);
+	} while (head != last && ++reads < SGX544_TA_SETTLE_READS);
+	if (head != last)
+		return -ETIMEDOUT;
 	err = read_poll_timeout(pvrsgx_job_gpu_busy, busy, !busy, SGX544_TA_OOM_POLL_US,
 				ta_finish_timeout_us(), false, sdev);
 	if (err)
@@ -2175,7 +2178,7 @@ static int scene_oom_wait(struct pvrsgx_device *sdev, u32 pd)
  */
 static int scene_kick_wait(struct pvrsgx_device *sdev, u32 pd)
 {
-	const u32 oom = sdev->fw.features & PVRSGX_UKFW_FEATURES_HOST_EVENTS_FLAG ?
+	u32 oom = sdev->fw.features & PVRSGX_UKFW_FEATURES_HOST_EVENTS_FLAG ?
 			SGX544_TA_EVENT_STATUS_OOM_MASK : 0;
 	u32 st;
 	int err;
@@ -2188,6 +2191,11 @@ again:
 				sdev, SGX_CR_EVENT_STATUS);
 	if (!err && (st & oom) && !(st & SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG)) {
 		err = scene_oom_wait(sdev, pd);
+		/* (too large: the finish wait alone from here, so that one time-out ends it) */
+		if (err == -ENOSPC) {
+			oom = 0;
+			err = 0;
+		}
 		if (!err)
 			goto again;
 	}

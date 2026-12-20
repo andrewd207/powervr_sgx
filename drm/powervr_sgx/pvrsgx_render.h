@@ -127,12 +127,14 @@ void pvrsgx_pb_freelist_reset_range(struct pvrsgx_pb *pb, const struct pvrsgx_pb
 #define PVRSGX_PB_HALVES		2
 #define PVRSGX_PB_WHOLE			1
 /*
- * The one free list (sgx544_ovl_one_list) is loaded as new once more than 1 in
- * PVRSGX_OVL_LIST_USED_MAX_DIV of its pages are in use when a scene is handed to
- * the 3D, so that a scene beside it finds at least the size asked for, or after this many
- * scenes, for pages lost that the count does not show.
+ * A scene may start beside a 3D on the one free list (sgx544_ovl_one_list) only while the pages in
+ * use at the last hand-over and a reserve for the new scene, 1 in PVRSGX_OVL_LIST_RESERVE_DIV of
+ * the list (the size asked for: the list is twice that), fit in the list. Else it waits for an
+ * idle GPU, and the list is loaded as new; so too after PVRSGX_OVL_LIST_SCENES_MAX scenes, for
+ * pages lost that the count does not show. A scene that outgrows the reserve waits for the 3D's
+ * pages (scene_oom_wait()).
  */
-#define PVRSGX_OVL_LIST_USED_MAX_DIV	2u
+#define PVRSGX_OVL_LIST_RESERVE_DIV	2u
 #define PVRSGX_OVL_LIST_SCENES_MAX	256u
 bool pvrsgx_pb_list_due(u32 pages, u32 used, u32 scenes);
 /* The pages and thresholds of half @half of @pb (the whole PB when it has no halves). */

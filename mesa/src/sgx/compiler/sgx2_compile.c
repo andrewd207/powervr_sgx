@@ -2229,15 +2229,18 @@ s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
 {
    /* srca has no bank 3 (one bank bit, h2): sa goes in srcb, the addend or class 0x03's A */
    const unsigned sa = s->pair_sa ? S2_FORM_SA_FLAG : 0;
-   /* (a product operand's second register read by lane 0 through its select: no copy. Pixel
-    * programs only: in jellyfish's vertex program the same reads changed the colour the tablet
-    * drew (research/runs-2026-12-19/cc, j-ab1-novs against j-ab-none), not yet understood) */
+   /* (a product operand's second register read by lane 0 through its select: no copy. In a
+    * vertex program srcb's select only: jellyfish's vertex program drew right with srcb's
+    * select on a temporary pair (r14.vy), and the wrong colour with srca's on its first input
+    * pair (pa0.vy for pa1, in place of a copy of pa1), though the simulator has the two the same
+    * (research/runs-2026-12-19/cc2, va and vb; sgx544-a31.md "The fma lane select in vertex
+    * programs"). vsvya: srca's too, a probe; novsvyb: srcb's not either) */
    const bool vy_on = !sgx_debug2(s->c, SGX_DBG2_NO_FMA_VY);
    const bool frag = s->c->stage == MESA_SHADER_FRAGMENT;
    const unsigned vy_a =
       vy_on && (frag || sgx_debug2(s->c, SGX_DBG2_VS_VY_A)) ? S2_FORM_VY_LANE0_FLAG : 0;
    const unsigned vy_b =
-      vy_on && (frag || sgx_debug2(s->c, SGX_DBG2_VS_VY_B)) ? S2_FORM_VY_LANE0_FLAG : 0;
+      vy_on && (frag || !sgx_debug2(s->c, SGX_DBG2_NO_VS_VY_B)) ? S2_FORM_VY_LANE0_FLAG : 0;
    const struct s2_slot slot_ab = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | vy_a, .abs = true};
    const struct s2_slot slot_b = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa | vy_b,
                                   .abs = true};

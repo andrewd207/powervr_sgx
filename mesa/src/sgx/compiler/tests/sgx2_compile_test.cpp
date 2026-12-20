@@ -870,6 +870,37 @@ TEST_F(sgx2_compile_test, scalar_ffma_of_odd_components_nofmavy_copies)
    EXPECT_GT(out.n_code, VY_SCALAR_WORDS) << t;
 }
 
+#define VS_VY_B_WORDS 11u
+
+/* a vertex program's multiply-add of a computed value's odd component (a.x * t.y + a.z, t = a * c):
+ * t.y is its pair's second register, read by lane 0 through srcb's lane select (r.vy) with no copy.
+ * srca's select is not used on the input pair (wrong on the tablet: s2_fma); novsvyb: no select,
+ * a copy as before */
+
+TEST_F(sgx2_compile_test, vertex_ffma_reads_a_temporary_odd_register_through_srcb_select)
+{
+   for (unsigned off = 0; off < 2; off++) {
+      SCOPED_TRACE(off ? "novsvyb" : "default");
+      start_vertex();
+      extra_opts.debug2 = off ? SGX_DBG2_NO_VS_VY_B : 0;
+      nir_variable *ia = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+      nir_variable *ic = var(nir_var_shader_in, glsl_vec4_type(), "c", VERT_ATTRIB_GENERIC1);
+      nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                              VARYING_SLOT_POS);
+      nir_def *a = nir_load_var(&b, ia);
+      nir_def *tv = nir_fmul(&b, a, nir_load_var(&b, ic));
+      nir_def *m = nir_ffma(&b, nir_channel(&b, a, 0), nir_channel(&b, tv, 1), nir_channel(&b, a, 2));
+      nir_store_var(&b, pos, nir_vec4(&b, m, nir_channel(&b, tv, 3), nir_channel(&b, tv, 0), m), 0xf);
+      ASSERT_TRUE(compile()) << out.log;
+      std::string s = text();
+
+      EXPECT_EQ(vy_count(s, "pa0.vy") + vy_count(s, "pa2.vy") + vy_count(s, "pa4.vy") +
+                vy_count(s, "pa6.vy"), 0u) << s;
+      EXPECT_EQ(vy_count(s, ".vy"), off ? 0u : 1u) << s;
+      EXPECT_EQ(out.n_code, VS_VY_B_WORDS + off) << s; /* (the copy) */
+   }
+}
+
 /* a swizzled ffma of four lanes: two movi stage the swizzled factor and the addend, two
  * class 0x03 multiply-adds; the second ffma's factor is still in i0 */
 TEST_F(sgx2_compile_test, swizzled_ffma_is_a_staged_multiply_add)

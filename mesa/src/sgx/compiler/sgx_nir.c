@@ -8,6 +8,7 @@
  * the NIR lowering pipeline that runs before instruction selection.
  */
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -328,6 +329,208 @@ sgx_lower_clip_fs(nir_shader *fs, unsigned ucp_enables)
    nir_discard_if(&b, out);
    fs->info.fs.uses_discard = true;
    return nir_progress(true, impl, nir_metadata_none);
+}
+
+/* a stipple row is read as two halves, each a whole number a float holds exactly */
+#define STIPPLE_HALF_BITS 16u
+#define STIPPLE_HALF_MASK 0xffffu
+/* the bits of a column's number within a half */
+#define STIPPLE_HALF_COLUMN_BITS 4u
+
+/* bit k of a pixel's column or row, from its centre (n + 0.5): n's bits below k and the half never
+ * carry into it, and the product is exact, so no integer instruction is needed (a GLSL 1.20
+ * program has none on USSE2) */
+static nir_def *
+stipple_pos_bit(nir_builder *b, nir_def *at, unsigned k)
+{
+   return nir_fge_imm(b, nir_ffract(b, nir_fmul_imm(b, at, 1.0 / (2u << k))), 0.5);
+}
+
+/* the n rows' half (shift: where it starts) for y: a select on each of y's bits, none where both
+ * halves of the rows are alike (a pattern of a shorter period) */
+static nir_def *
+stipple_row(nir_builder *b, nir_def *const *y_bit, const uint32_t *rows, unsigned n, unsigned shift)
+{
+   if (n == 1)
+      return nir_imm_float(b, (float)(rows[0] >> shift & STIPPLE_HALF_MASK));
+   const unsigned half = n / 2;
+   bool alike = true;
+
+   for (unsigned i = 0; i < half; i++)
+      alike &= !((rows[i] ^ rows[half + i]) >> shift & STIPPLE_HALF_MASK);
+   nir_def *low = stipple_row(b, y_bit, rows, half, shift);
+
+   return alike ? low
+                : nir_bcsel(b, y_bit[util_logbase2(half)],
+                            stipple_row(b, y_bit, rows + half, half, shift), low);
+}
+
+nir_def *
+sgx_stipple_bit(nir_builder *b, nir_def *x, nir_def *y, const uint32_t rows[SGX_STIPPLE_SIZE])
+{
+   nir_def *y_bit[STIPPLE_HALF_COLUMN_BITS + 1];
+   bool alike = true;
+
+   for (unsigned k = 0; k < ARRAY_SIZE(y_bit); k++)
+      y_bit[k] = stipple_pos_bit(b, y, k);
+   for (unsigned i = 0; i < SGX_STIPPLE_SIZE; i++)
+      alike &= rows[i] >> STIPPLE_HALF_BITS == (rows[i] & STIPPLE_HALF_MASK);
+   /* the left half is the high one */
+   nir_def *row = stipple_row(b, y_bit, rows, SGX_STIPPLE_SIZE, STIPPLE_HALF_BITS);
+
+   if (!alike)
+      row = nir_bcsel(b, stipple_pos_bit(b, x, STIPPLE_HALF_COLUMN_BITS),
+                      stipple_row(b, y_bit, rows, SGX_STIPPLE_SIZE, 0), row);
+   /* shifted left by the column in the half, the pixel's bit is the fraction's highest */
+   row = nir_fmul_imm(b, row, 1.0 / (1u << STIPPLE_HALF_BITS));
+   for (unsigned k = 0; k < STIPPLE_HALF_COLUMN_BITS; k++)
+      row = nir_fmul(b, row, nir_bcsel(b, stipple_pos_bit(b, x, k),
+                                       nir_imm_float(b, (float)(1u << (1u << k))),
+                                       nir_imm_float(b, 1.0f)));
+   return nir_fge_imm(b, nir_ffract(b, row), 0.5);
+}
+
+bool
+sgx_lower_stipple_fs(nir_shader *fs, const uint32_t rows[SGX_STIPPLE_SIZE])
+{
+   if (fs->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   nir_variable *pos =
+      nir_get_variable_with_location(fs, nir_var_shader_in, VARYING_SLOT_POS, glsl_vec4_type());
+   nir_function_impl *impl = nir_shader_get_entrypoint(fs);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *at = nir_load_var(&b, pos);
+
+   nir_discard_if(&b, nir_inot(&b, sgx_stipple_bit(&b, nir_channel(&b, at, 0),
+                                                   nir_channel(&b, at, 1), rows)));
+   fs->info.fs.uses_discard = true;
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
+/* a wrapped coordinate in texels, 0 to size; clamped ones stay half a texel inside, so that a
+ * LINEAR filter does not reach the gutter */
+static nir_def *
+slice_wrap(nir_builder *b, nir_def *c, enum sgx_slice_wrap wrap, unsigned size)
+{
+   if (wrap == SGX_SLICE_WRAP_REPEAT)
+      return nir_fmul_imm(b, nir_ffract(b, c), size);
+   if (wrap == SGX_SLICE_WRAP_MIRROR) {
+      /* m in [0, 2), and 2 - m from 1 on */
+      nir_def *m = nir_fmul_imm(b, nir_ffract(b, nir_fmul_imm(b, c, 0.5)), 2.0);
+
+      c = nir_fmin(b, m, nir_fsub_imm(b, 2.0, m));
+   }
+   return nir_fmin(b, nir_fmax(b, nir_fmul_imm(b, c, size), nir_imm_float(b, 0.5f)),
+                   nir_imm_float(b, (float)size - 0.5f));
+}
+
+/* the tiles' normalized coordinate of texel position st of slice k (a whole number) */
+static nir_def *
+slice_tile(nir_builder *b, nir_def *const st[2], nir_def *k, const struct sgx_slices *s)
+{
+   const unsigned tile_w = s->size[0] + 2 * SGX_SLICE_GUTTER;
+   const unsigned tile_h = s->size[1] + 2 * SGX_SLICE_GUTTER;
+   /* (the half keeps the quotient off the whole numbers a rounded reciprocal would miss) */
+   nir_def *row = nir_ffloor(b, nir_fmul_imm(b, nir_fadd_imm(b, k, 0.5), 1.0 / s->cols));
+   nir_def *col = nir_fsub(b, k, nir_fmul_imm(b, row, s->cols));
+   nir_def *x = nir_fadd(b, nir_fmul_imm(b, col, tile_w), nir_fadd_imm(b, st[0], SGX_SLICE_GUTTER));
+   nir_def *y = nir_fadd(b, nir_fmul_imm(b, row, tile_h), nir_fadd_imm(b, st[1], SGX_SLICE_GUTTER));
+
+   return nir_vec2(b, nir_fmul_imm(b, x, 1.0 / (s->cols * tile_w)),
+                   nir_fmul_imm(b, y, 1.0 / (s->rows * tile_h)));
+}
+
+bool
+sgx_slice_coords(nir_builder *b, nir_def *str, const struct sgx_slices *s, nir_def *at[2],
+                 nir_def **weight)
+{
+   const unsigned depth = s->size[2];
+   nir_def *st[2], *r;
+
+   for (unsigned i = 0; i < 2; i++)
+      st[i] = slice_wrap(b, nir_channel(b, str, i), s->wrap[i], s->size[i]);
+   r = slice_wrap(b, nir_channel(b, str, 2), s->wrap[2], depth);
+   if (!s->linear || depth == 1) {
+      /* (a fraction that rounds to 1 is the last slice) */
+      at[0] = slice_tile(b, st, nir_fmin(b, nir_ffloor(b, r), nir_imm_float(b, depth - 1.0f)), s);
+      return false;
+   }
+   nir_def *p = nir_fadd_imm(b, r, -0.5), *k0 = nir_ffloor(b, p), *k1 = nir_fadd_imm(b, k0, 1.0);
+   const bool repeat = s->wrap[2] == SGX_SLICE_WRAP_REPEAT;
+
+   *weight = nir_fsub(b, p, k0);
+   if (repeat)
+      k0 = nir_bcsel(b, nir_flt_imm(b, k0, 0.0), nir_imm_float(b, depth - 1.0f), k0);
+   k1 = nir_bcsel(b, nir_fge_imm(b, k1, depth), nir_imm_float(b, repeat ? 0.0f : depth - 1.0f), k1);
+   at[0] = slice_tile(b, st, k0, s);
+   at[1] = slice_tile(b, st, k1, s);
+   return true;
+}
+
+struct slices_data {
+   const struct sgx_slices *units;
+   unsigned n;
+};
+
+/* one slice's read: the sample's texel at its 2D coordinate, at level 0 */
+static nir_def *
+slice_read(nir_builder *b, const nir_tex_instr *tex, nir_def *at)
+{
+   nir_tex_instr *t = nir_tex_instr_create(b->shader, 1);
+
+   t->op = nir_texop_tex;
+   t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t->coord_components = 2;
+   t->dest_type = tex->dest_type;
+   t->texture_index = tex->texture_index;
+   t->sampler_index = tex->sampler_index;
+   t->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, at);
+   nir_def_init(&t->instr, &t->def, tex->def.num_components, tex->def.bit_size);
+   nir_builder_instr_insert(b, &t->instr);
+   return &t->def;
+}
+
+static bool
+lower_slices(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct slices_data *sd = data;
+   static const struct sgx_slices none = {.size = {1, 1, 1}, .cols = 1, .rows = 1};
+   const unsigned u = tex->texture_index;
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int pi = nir_tex_instr_src_index(tex, nir_tex_src_projector);
+
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_3D || ci < 0 ||
+       (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl &&
+        tex->op != nir_texop_txd) ||
+       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_deref) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0)
+      return false;
+   /* (a program made before its first draw has no texture known) */
+   const struct sgx_slices *s = u < sd->n && sd->units[u].size[0] ? &sd->units[u] : &none;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *str = nir_f2f32(b, tex->src[ci].src.ssa), *at[2], *weight = NULL;
+
+   if (pi >= 0)
+      str = nir_fmul(b, str, nir_frcp(b, nir_f2f32(b, tex->src[pi].src.ssa)));
+   const bool two = sgx_slice_coords(b, str, s, at, &weight);
+   nir_def *texel = slice_read(b, tex, at[0]);
+
+   if (two)
+      texel = nir_flrp(b, texel, slice_read(b, tex, at[1]),
+                       nir_f2fN(b, nir_replicate(b, weight, texel->num_components),
+                                texel->bit_size));
+   nir_def_replace(&tex->def, texel);
+   return true;
+}
+
+bool
+sgx_lower_slices_fs(nir_shader *fs, const struct sgx_slices *units, unsigned n)
+{
+   struct slices_data sd = {units, n};
+
+   return nir_shader_tex_pass(fs, lower_slices, nir_metadata_control_flow, &sd);
 }
 
 static bool
@@ -915,7 +1118,9 @@ static bool
 lower_dep_wrap(nir_shader *s, struct sgx_ctx *c)
 {
    const struct sgx_compile_options *o = c->opts;
-   struct dep_wrap_data d = {.o = o, .c = c, .all = o->dep_force,
+   struct dep_wrap_data d = {.o = o, .c = c, .all = o->dep_force || o->tex_float ||
+                                    sgx2_two_reads_in_arithmetic(c, nir_shader_get_entrypoint(s)) ||
+                                    sgx2_reads_a_cube(c, nir_shader_get_entrypoint(s)),
                              .hw_clamp = !sgx_debug(c, SGX_DBG_NO_DEP_HW_CLAMP),
                              .hw_wrap = !sgx_debug2(c, SGX_DBG2_NO_DEP_HW_WRAP)};
    struct sgx2_pds_merge m = {0};
@@ -4565,8 +4770,8 @@ usse2_ftrunc_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 /* USSE2: a select on a float boolean as arithmetic, c * a + (1 - c) * b, with
  * c made exactly 1.0 or 0.0 first (sne against zero: the testmask's 1.0 /
  * 0.0, usse2-isa.md). It is exact for finite a and b: c = 1 gives a + 0 * b,
- * c = 0 gives 0 * a + b; an infinite or NaN arm leaks into the other. The
- * backend has no select yet (the class 0x05 and 0x07 selects' writes are
+ * c = 0 gives 0 * a + b; an infinite arm is clamped (usse2_finite_arm), and a
+ * NaN leaks into the other. The backend has no select yet (the class 0x05 and 0x07 selects' writes are
  * not decoded, usse2-isa.md). */
 /* a float boolean the backend already makes exactly 1.0 or 0.0: a
  * comparison's result (testmask) */
@@ -4592,6 +4797,80 @@ usse2_bool_exact(nir_def *d)
    }
 }
 
+/* fabs(fneg(x)) and fabs(fabs(x)) are fabs(x): the truncation's fabs lands on a converted
+ * boolean's fneg after the last algebraic pass, and the backend reads one modifier on a source,
+ * not a modifier of a modifier */
+static bool
+usse2_abs_of_mod_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_fabs)
+      return false;
+   nir_instr *i = nir_def_instr(alu->src[0].src.ssa);
+   if (i->type != nir_instr_type_alu ||
+       (nir_instr_as_alu(i)->op != nir_op_fneg && nir_instr_as_alu(i)->op != nir_op_fabs))
+      return false;
+   nir_alu_instr *in = nir_instr_as_alu(i);
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *x = nir_ssa_for_alu_src(b, in, 0);
+   unsigned swiz[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned k = 0; k < alu->def.num_components; k++)
+      swiz[k] = alu->src[0].swizzle[k];
+   nir_def_replace(&alu->def, nir_fabs(b, nir_swizzle(b, x, swiz, alu->def.num_components)));
+   return true;
+}
+
+/* how far back usse2_may_be_inf() looks */
+#define USSE2_INF_DEPTH 6u
+
+/* whether a value may be infinite because a reciprocal, a reciprocal square root or a logarithm
+ * of 0.0 went into it. (A reciprocal of one of those is 0, and so is the exponential of the
+ * logarithm's: pow(0.0, y).) */
+static bool
+usse2_may_be_inf(nir_def *d, unsigned depth)
+{
+   nir_instr *i = nir_def_instr(d);
+
+   if (!depth || i->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *a = nir_instr_as_alu(i);
+   switch (a->op) {
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_flog2:
+      return !nir_src_is_const(a->src[0].src) &&
+             !(a->op == nir_op_frcp && usse2_may_be_inf(a->src[0].src.ssa, 1));
+   case nir_op_mov:
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+   case nir_op_fneg:
+   case nir_op_fabs:
+   case nir_op_fadd:
+   case nir_op_fsub:
+   case nir_op_fmul:
+   case nir_op_ffma:
+   case nir_op_fmad:
+   case nir_op_fmin:
+   case nir_op_fmax:
+      for (unsigned k = 0; k < nir_op_infos[a->op].num_inputs; k++)
+         if (usse2_may_be_inf(a->src[k].src.ssa, depth - 1))
+            return true;
+      return false;
+   default:
+      return false;
+   }
+}
+
+/* an arm of the arithmetic select, held to the largest finite values when it may be infinite:
+ * 0.0 times an infinity is NaN, so atan(0.0), a select between x and 1 / x, was NaN */
+static nir_def *
+usse2_finite_arm(nir_builder *b, nir_def *v)
+{
+   if (!usse2_may_be_inf(v, USSE2_INF_DEPTH))
+      return v;
+   return nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, -FLT_MAX)), nir_imm_float(b, FLT_MAX));
+}
+
 static bool
 usse2_fcsel_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
@@ -4610,8 +4889,8 @@ usse2_fcsel_instr(nir_builder *b, nir_alu_instr *alu, void *data)
    nir_def *c = usse2_bool_exact(alu->src[0].src.ssa)
                    ? c0
                    : nir_sne(b, c0, nir_imm_float(b, USSE2_BOOL_FALSE_F));
-   nir_def *x = nir_ssa_for_alu_src(b, alu, 1);
-   nir_def *y = nir_ssa_for_alu_src(b, alu, 2);
+   nir_def *x = usse2_finite_arm(b, nir_ssa_for_alu_src(b, alu, 1));
+   nir_def *y = usse2_finite_arm(b, nir_ssa_for_alu_src(b, alu, 2));
    nir_def *rest = nir_fmul(b, nir_fsub(b, nir_imm_float(b, USSE2_BOOL_TRUE_F), c), y);
    nir_def_replace(&alu->def, nir_ffma(b, c, x, rest));
    return true;
@@ -4955,6 +5234,9 @@ sgx_lower(struct sgx_ctx *c)
                nir_metadata_control_flow, NULL);
    if (c->opts->usse2)
       NIR_PASS(_, s, nir_shader_alu_pass, usse2_ftrunc_instr,
+               nir_metadata_control_flow, NULL);
+   if (c->opts->usse2)
+      NIR_PASS(_, s, nir_shader_alu_pass, usse2_abs_of_mod_instr,
                nir_metadata_control_flow, NULL);
    /* (after the bool lowering: bcsel is fcsel on a 1.0 / 0.0 float there) */
    if (c->opts->usse2)

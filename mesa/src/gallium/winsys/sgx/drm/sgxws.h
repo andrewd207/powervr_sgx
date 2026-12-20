@@ -123,6 +123,14 @@ sgxws_tile_mask_add_rect(struct sgxws_tile_mask *m, uint32_t x0, uint32_t y0, ui
 }
 
 /* where a frame's pixels go */
+/* A depth/stencil buffer that holds one depth all over and stencil 0, which no render stored into
+ * its memory (on): the SGX544's render whose draws wrote neither sets it instead of storing, and
+ * one that would load the buffer starts at that depth instead. */
+struct sgxws_zls_flat {
+   bool on;
+   float depth;
+};
+
 struct sgxws_target {
    uint32_t va;     /* BGRA8888, top row first */
    uint32_t stride; /* in pixels; even, or 1 */
@@ -146,6 +154,8 @@ struct sgxws_target {
    /* no ZLS load (zls_load false) and no store: depth and stencil live only
     * within the render (sgxws_zls_nostore) */
    bool zls_nostore;
+   /* the zls_va buffer's, kept by the winsys across its renders, or NULL: always stored */
+   struct sgxws_zls_flat *zls_flat;
    /* 4: the render target is 4x multisampled (its rt made with 4 samples):
     * the PBE resolves each pixel's 2x2 samples (PBE word 2 downscale), and
     * zls_va is then required, a buffer of 4x the bytes, a depth and a
@@ -206,8 +216,10 @@ sgxws_zls_pixels(uint32_t w, uint32_t h, bool ht)
 #define SGXWS_544_SPILL_ALIGN_BYTES   SGXWS_544_SPILL_BYTES /* to its size: a keyed base is base | offset */
 #define SGXWS_544_SA_READ_WORDS 4u /* T0-T3 of a dependent read's texture state */
 #define SGXWS_544_SA_READS_MAX (SGXWS_544_SA_MAX / SGXWS_544_SA_READ_WORDS)
-/* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_DOUTIS_MAX) */
-#define SGXWS_544_PIXEL_ITERS_MAX 4u
+/* the sets a pixel task iterates, one DOUTI each (SGX544_PRIMARY_ITER_DOUTIS_MAX), and the plain
+ * sets beside a sample merged after them (SGX544_PRIMARY_DOUTIS_MAX: the texture's words follow) */
+#define SGXWS_544_PIXEL_ITERS_MAX  8u
+#define SGXWS_544_MERGED_ITERS_MAX 4u
 /* the textures a pixel task samples, one DOUTI and DOUTT each (SGX544_PDS_SAMPLES_MAX) */
 #define SGXWS_544_SAMPLES_MAX 2u
 struct sgxws_sample544 {
@@ -405,14 +417,15 @@ struct sgxws_state {
    uint32_t ispc[2];
    uint8_t stencil_ref[2];
    /* glPolygonOffset (STATE.md "polyoff"): on per object (ISPB b23), its
-    * units and factor the render's, so a draw with others ends the render */
+    * units and factor the render's, so a draw with others ends the render; on the
+    * SGX544 whole numbers of the draw's own (sgx544_ispb) */
    bool depth_bias;
    int32_t bias_units;
    float bias_factor;
    /* occlusion queries: 0, or 1 + the ISP visibility register (0-7) the
     * draw's visible samples are counted in (ISPB VISTEST and VISREG); the
     * frame's counters reach sgxws_vis_counts(sgxws_vis_slot()) */
-   uint8_t vis;
+   uint16_t vis;
 };
 
 #define SGXWS_MAX_INDICES 0xffff
@@ -645,6 +658,8 @@ void sgxws_ctx_destroy(struct sgxws_ctx *c);
 
 enum sgxws_reset sgxws_reset_status(struct sgxws_ctx *c);
 struct sgxws_rt *sgxws_rt_create(struct sgxws_ctx *c, uint32_t w, uint32_t h);
+/* the largest side of an SGX544's 4x target (sgx544_words.h, SGX544_TARGET_PX_MAX_4X) */
+#define SGXWS_SGX544_4X_PX_MAX 1024u
 /* the same with samples 1 or 4, up to sgxws_dev_info's rt_max_samples */
 struct sgxws_rt *sgxws_rt_create_samples(struct sgxws_ctx *c, uint32_t w,
                                          uint32_t h, unsigned samples);

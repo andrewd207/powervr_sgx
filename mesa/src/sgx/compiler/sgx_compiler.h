@@ -131,7 +131,11 @@ struct sgx2_blend {
    /* the bytes of the packed colour the draw leaves as the tile has them (its colour mask):
     * SGX2_BLEND_KEEP_*_FLAG, 0 for none. With no blending the factors are ONE and ZERO. */
    uint8_t keep;
+   /* glLogicOp: the op's number (enum pipe_logicop's, not GL's order) +
+    * SGX2_LOGICOP_BIAS, the functions, factors and colour then unread; 0 for none */
+   uint8_t logicop;
 };
+#define SGX2_LOGICOP_BIAS 1u
 
 struct sgx_compile_options {
    const struct sgx_layout *layout; /* NULL: the compiler's own numbering */
@@ -368,6 +372,13 @@ struct sgx_compile_options {
    /* the state words in sa registers the driver fills per draw (a secondary program), from
     * sa<dep_state_sa_base> on, four a read; none are loaded by the program */
    bool dep_state_sa;
+   /* USSE2, fragment: gl_FrontFacing is true where the facing bit (g16 bit 0) is clear: the
+    * draw's front winding is clockwise (gallium's front_ccw false), as the SGX545's sa[front_sa]
+    * says it per draw */
+   bool front_face_invert;
+   /* USSE2: the units holding half-float texels (one bit a unit): every read of the program is
+    * then a dependent one, and these units' return F32, never the packed bytes */
+   uint32_t tex_float;
    unsigned dep_state_sa_base;
    uint64_t dep_smp_xor;
    /* probes of a dependent read's result: dep_raw_on writes the raw bits of the register dep_raw_k past the
@@ -831,6 +842,41 @@ bool sgx_nir_apply_varying_sums(struct nir_shader *vs, const struct sgx_varyings
  * Call on the fragment shader before sgx_compile. Not for lines: a
  * discarding program breaks a lines draw. */
 bool sgx_lower_clip_fs(struct nir_shader *fs, unsigned ucp_enables);
+
+/* A polygon stipple (glPolygonStipple): SGX_STIPPLE_SIZE rows of as many bits, the highest bit the
+ * leftmost pixel, repeated over the target from its top left */
+#define SGX_STIPPLE_SIZE 32u
+struct nir_builder;
+struct nir_def;
+/* whether the pixel with its centre at x, y (floats, gl_FragCoord's) is drawn: its bit is set */
+struct nir_def *sgx_stipple_bit(struct nir_builder *b, struct nir_def *x, struct nir_def *y,
+                                const uint32_t rows[SGX_STIPPLE_SIZE]);
+/* discard the pixels the stipple leaves out; for triangles only, as sgx_lower_clip_fs */
+bool sgx_lower_stipple_fs(struct nir_shader *fs, const uint32_t rows[SGX_STIPPLE_SIZE]);
+
+/* A 3D texture on a core whose sampler has no volume layout (the SGX544): its slices as tiles of one
+ * 2D texture, cols of them to a row, each with a gutter of SGX_SLICE_GUTTER texels around it that
+ * repeats the slice's opposite edge */
+#define SGX_SLICE_GUTTER 1u
+#define SGX_SLICE_AXES   3u
+enum sgx_slice_wrap {
+   SGX_SLICE_WRAP_CLAMP, /* to the edge */
+   SGX_SLICE_WRAP_REPEAT,
+   SGX_SLICE_WRAP_MIRROR,
+};
+struct sgx_slices {
+   uint16_t size[SGX_SLICE_AXES]; /* texels; 0 for a unit with no 3D texture */
+   uint16_t cols, rows;
+   uint8_t wrap[SGX_SLICE_AXES]; /* enum sgx_slice_wrap */
+   bool linear;                  /* two slices mixed by r, else the nearest one */
+};
+/* where str (normalized, three floats) reads the tiles: the coordinates of the slice and, with a
+ * LINEAR filter, of the next one and its weight; the return says whether there is a next one */
+bool sgx_slice_coords(struct nir_builder *b, struct nir_def *str, const struct sgx_slices *s,
+                      struct nir_def *at[2], struct nir_def **weight);
+/* a fragment program's 3D samples as samples of the tiles, units[u] (n of them) unit u's; level 0
+ * alone is read. Before nir_lower_tex */
+bool sgx_lower_slices_fs(struct nir_shader *fs, const struct sgx_slices *units, unsigned n);
 
 /* GLSL 1.30's texture functions on what smp has: textureGrad as an
  * explicit LOD, the Offset variants and rectangle textures through the

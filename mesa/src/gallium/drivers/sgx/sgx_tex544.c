@@ -82,6 +82,21 @@ static const struct {
     {SGX544_T1_FORMAT_VAL_L8_A8_OTHER, SGX544_T3_SELECT_VAL_L_TO_RGB_A1, false, false, 1, 1, 1}},
    {PIPE_FORMAT_A8_UNORM,
     {SGX544_T1_FORMAT_VAL_L8_A8_OTHER, SGX544_T3_SELECT_VAL_A_ALONE, false, false, 1, 1, 1}},
+   /* a 24-bit depth texture (sampled, not drawn into): its four bytes as an 8888 texel, the
+    * depth's high byte where the colour has red, put back together and compared in the
+    * fragment program (sgx_program.c lower_z24_unpack); the sampler has no depth format */
+   {PIPE_FORMAT_Z24X8_UNORM,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
+   {PIPE_FORMAT_Z24_UNORM_S8_UINT,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
+   {PIPE_FORMAT_R16G16B16A16_FLOAT,
+    {SGX544_T1_FORMAT_VAL_F16X4, SGX544_T3_SELECT_VAL_RGBA, false, false, 8, 1, 1}},
+   {PIPE_FORMAT_L16A16_FLOAT,
+    {SGX544_T1_FORMAT_VAL_F16F16, SGX544_T3_SELECT_VAL_L_TO_RGB_A, false, false, 4, 1, 1}},
+   {PIPE_FORMAT_L16_FLOAT,
+    {SGX544_T1_FORMAT_VAL_F16, SGX544_T3_SELECT_VAL_L_TO_RGB_A1, false, false, 2, 1, 1}},
+   {PIPE_FORMAT_A16_FLOAT,
+    {SGX544_T1_FORMAT_VAL_F16, SGX544_T3_SELECT_VAL_A_ALONE, false, false, 2, 1, 1}},
    {PIPE_FORMAT_ETC1_RGB8,
     {SGX544_T1_FORMAT_VAL_ETC1, SGX544_T3_SELECT_VAL_RGBA, true, false, 8, ETC1_BLOCK_TEXELS,
      ETC1_BLOCK_TEXELS}},
@@ -112,10 +127,26 @@ sgx544_tex_bgr_order(enum pipe_format format)
    case PIPE_FORMAT_B4G4R4A4_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_ETC1_RGB8:
+   /* (a 24-bit depth word read as B, G, R, A: the depth's bytes from low to high) */
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
       return true;
    default:
       return false;
    }
+}
+
+bool
+sgx544_tex_is_z24(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_Z24X8_UNORM || format == PIPE_FORMAT_Z24_UNORM_S8_UINT;
+}
+
+bool
+sgx544_tex_is_float(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_R16G16B16A16_FLOAT || format == PIPE_FORMAT_L16A16_FLOAT ||
+          format == PIPE_FORMAT_L16_FLOAT || format == PIPE_FORMAT_A16_FLOAT;
 }
 
 bool
@@ -543,10 +574,11 @@ wrap_value(unsigned wrap, unsigned *out)
       return true;
    case PIPE_TEX_WRAP_CLAMP_TO_EDGE:
    case PIPE_TEX_WRAP_CLAMP:
+   case PIPE_TEX_WRAP_CLAMP_TO_BORDER: /* (the pixel program puts the border in: sgx544_border) */
       *out = SGX544_T0_WRAP_VAL_CLAMP;
       return true;
    default:
-      return false; /* border and the mirrored clamps: no word known */
+      return false; /* the mirrored clamps: no word known */
    }
 }
 
@@ -603,8 +635,130 @@ sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler
       .mipmapped = view->u.tex.last_level > first,
       .cube = prsc->target == PIPE_TEXTURE_CUBE,
    };
+   /* a depth texture's bytes are not filtered: the depth is put back together from one texel */
+   if (sgx544_tex_is_z24(prsc->format)) {
+      s.min_linear = s.mag_linear = false;
+      if (s.mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
+         s.mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
+   }
    return sgx544_tex_words_raw(&f, minify(prsc->width0, first), minify(prsc->height0, first), &s,
                                base, t);
+}
+
+bool
+sgx544_tex_slice_grid(unsigned w, unsigned h, unsigned d, struct sgx_slices *s)
+{
+   const unsigned tile_w = w + 2 * SGX_SLICE_GUTTER, tile_h = h + 2 * SGX_SLICE_GUTTER;
+   size_t best = 0;
+
+   *s = (struct sgx_slices){.size = {w, h, d}};
+   if (!w || !h || !d)
+      return false;
+   for (unsigned cols = 1; cols <= d && cols * tile_w <= SGX544_T1_SIZE_MAX; cols++) {
+      const unsigned rows = DIV_ROUND_UP(d, cols);
+      const size_t texels = (size_t)sgx544_tex_pad(cols * tile_w) * sgx544_tex_pad(rows * tile_h);
+
+      if (rows * tile_h > SGX544_T1_SIZE_MAX || (best && texels >= best))
+         continue;
+      best = texels;
+      s->cols = cols;
+      s->rows = rows;
+   }
+   return best != 0;
+}
+
+unsigned
+sgx544_tex_slices_w(const struct sgx_slices *s)
+{
+   return s->cols * (s->size[0] + 2 * SGX_SLICE_GUTTER);
+}
+
+unsigned
+sgx544_tex_slices_h(const struct sgx_slices *s)
+{
+   return s->rows * (s->size[1] + 2 * SGX_SLICE_GUTTER);
+}
+
+size_t
+sgx544_tex_slices_bytes(const struct sgx544_tex_fmt *f, const struct sgx_slices *s)
+{
+   return sgx544_tex_level_bytes(f, sgx544_tex_slices_w(s), sgx544_tex_slices_h(s));
+}
+
+/* the places of texel i of n along a tile's side: its own and, at an edge, the opposite gutter's */
+static unsigned
+slice_places(unsigned i, unsigned n, unsigned at[3])
+{
+   unsigned k = 0;
+
+   at[k++] = i + SGX_SLICE_GUTTER;
+   if (i == 0)
+      at[k++] = n + SGX_SLICE_GUTTER;
+   if (i == n - 1)
+      at[k++] = 0;
+   return k;
+}
+
+void
+sgx544_tex_encode_slice(const struct sgx544_tex_fmt *f, const struct sgx_slices *s, unsigned z,
+                        uint8_t *dst, const uint8_t *src, size_t src_stride, unsigned x0,
+                        unsigned y0, unsigned x1, unsigned y1)
+{
+   const unsigned w = s->size[0], h = s->size[1];
+   const unsigned pw = sgx544_tex_pad(sgx544_tex_slices_w(s));
+   const unsigned ph = sgx544_tex_pad(sgx544_tex_slices_h(s));
+   const unsigned tx = z % s->cols * (w + 2 * SGX_SLICE_GUTTER);
+   const unsigned ty = z / s->cols * (h + 2 * SGX_SLICE_GUTTER);
+
+   if (z >= s->size[2])
+      return;
+   for (unsigned y = y0; y < MIN2(y1, h); y++) {
+      unsigned ys[3], ny = slice_places(y, h, ys);
+
+      for (unsigned x = x0; x < MIN2(x1, w); x++) {
+         unsigned xs[3], nx = slice_places(x, w, xs);
+
+         for (unsigned j = 0; j < ny; j++)
+            for (unsigned i = 0; i < nx; i++)
+               put_unit(f, dst + sgx544_tex_twiddle(tx + xs[i], ty + ys[j], pw, ph) * f->unit_bytes,
+                        src + y * src_stride + (size_t)x * f->unit_bytes);
+      }
+   }
+}
+
+bool
+sgx544_tex_slice_state(const struct pipe_sampler_state *ss, struct sgx_slices *s)
+{
+   const unsigned wrap[SGX_SLICE_AXES] = {ss->wrap_s, ss->wrap_t, ss->wrap_r};
+
+   for (unsigned i = 0; i < SGX_SLICE_AXES; i++) {
+      unsigned word;
+
+      if (!wrap_value(wrap[i], &word))
+         return false;
+      s->wrap[i] = word == SGX544_T0_WRAP_VAL_REPEAT   ? SGX_SLICE_WRAP_REPEAT
+                   : word == SGX544_T0_WRAP_VAL_MIRROR ? SGX_SLICE_WRAP_MIRROR
+                                                       : SGX_SLICE_WRAP_CLAMP;
+   }
+   /* (with a filter each way the slices are mixed for both) */
+   s->linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR ||
+               ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
+   return true;
+}
+
+bool
+sgx544_tex_slice_words(const struct sgx544_tex_fmt *f, const struct sgx_slices *s,
+                       const struct pipe_sampler_state *ss, uint32_t base, uint32_t t[4])
+{
+   const struct sgx544_tex_state st = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .min_linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR,
+      .mag_linear = ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR,
+      .mip_filter = PIPE_TEX_MIPFILTER_NONE,
+   };
+
+   return sgx544_tex_words_raw(f, sgx544_tex_slices_w(s), sgx544_tex_slices_h(s), &st, base, t);
 }
 
 bool

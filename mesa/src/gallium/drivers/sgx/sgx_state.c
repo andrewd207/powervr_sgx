@@ -484,6 +484,21 @@ static void
 sgx_set_polygon_stipple(struct pipe_context *pctx,
                         const struct pipe_poly_stipple *stipple)
 {
+   struct sgx_context *ctx = sgx_context(pctx);
+
+   STATIC_ASSERT(sizeof(stipple->stipple) == sizeof(ctx->stipples[0].rows));
+   for (unsigned i = 0; i < SGX_STIPPLES_MAX; i++) {
+      if (ctx->stipples[i].id &&
+          !memcmp(ctx->stipples[i].rows, stipple->stipple, sizeof(stipple->stipple))) {
+         ctx->stipple = &ctx->stipples[i];
+         return;
+      }
+   }
+   struct sgx_stipple *s = &ctx->stipples[ctx->n_stipples % SGX_STIPPLES_MAX];
+
+   s->id = ++ctx->n_stipples;
+   memcpy(s->rows, stipple->stipple, sizeof(s->rows));
+   ctx->stipple = s;
 }
 
 static void
@@ -626,10 +641,14 @@ sgx_texture_barrier(struct pipe_context *pctx, unsigned flags)
  * the draws the counters can't see.  A draw that doesn't discard sets it in
  * neither path: one hidden by an earlier draw would report a full
  * framebuffer.
+ * The SGX544's result words hold 0 or 1 (a sample passed), not a count:
+ * SAMPLES_PASSED is 1 there for any number, over every frame the query spans.
  * Transform feedback's queries count on the CPU (xfb_draw), from begin to
  * end; the other queries return 0.
  */
 #define SGX_QUERY_SLOTS 4096
+
+#define SGX544_PROBE_VIS_INDEX_MAX 4095u
 
 struct sgx_query {
    unsigned type;
@@ -637,6 +656,7 @@ struct sgx_query {
     * whether one of its draws discarded (the ISP counts none of those) and
     * what those draws covered (the floor it then reports) */
    unsigned reg;
+   int probe_index; /* the result word its draws name instead, or -1 (probe_vis_index) */
    uint32_t seq_lo, seq_hi;
    bool vis, active, discards;
    uint64_t discarded_samples;
@@ -731,6 +751,30 @@ vis_reg(struct sgx_context *ctx)
    return 0;
 }
 
+/* Bring-up, SGX544: SGX544_PROBE_VIS_INDEX=N,N,...: the process's queries, in the order they begin,
+ * name these result words instead (their own results then mean nothing): how many indices the
+ * hardware takes, with the module's probe_vis_log. -1: the query's own register */
+static int
+probe_vis_index(const struct sgx_screen *screen)
+{
+   static const char *next;
+   static bool begun;
+   char *end;
+   long v;
+
+   if (screen->core->usse != SGX_USSE2)
+      return -1;
+   if (!begun) {
+      next = debug_get_option("SGX544_PROBE_VIS_INDEX", NULL);
+      begun = true;
+   }
+   if (!next || !*next)
+      return -1;
+   v = strtol(next, &end, 0);
+   next = *end == ',' ? end + 1 : "";
+   return v >= 0 && v <= (long)SGX544_PROBE_VIS_INDEX_MAX ? (int)v : -1;
+}
+
 static bool
 sgx_begin_query(struct pipe_context *pctx, struct pipe_query *pq)
 {
@@ -746,7 +790,9 @@ sgx_begin_query(struct pipe_context *pctx, struct pipe_query *pq)
    q->discards = false;
    q->discarded_samples = 0;
    q->vis = sgx_vis_counters(screen);
+   q->probe_index = -1;
    if (q->vis) {
+      q->probe_index = probe_vis_index(screen);
       q->reg = vis_reg(ctx);
       q->seq_lo = q->seq_hi = sgxws_next_seq(ctx->hw);
       q->active = true;
@@ -801,7 +847,7 @@ sgx_end_query(struct pipe_context *pctx, struct pipe_query *pq)
    return true;
 }
 
-uint8_t
+uint16_t
 sgx_vis_draw(struct sgx_context *ctx, bool discards)
 {
    struct sgx_query *q = ctx->occlusion;
@@ -821,7 +867,7 @@ sgx_vis_draw(struct sgx_context *ctx, bool discards)
                                         MAX2(fb->height, 1) *
                                         MAX2(fb->samples, 1));
    }
-   return 1 + q->reg;
+   return 1 + (q->probe_index >= 0 ? (unsigned)q->probe_index : q->reg);
 }
 
 uint32_t
@@ -928,6 +974,8 @@ query_result(struct sgx_context *ctx, struct sgx_query *q, bool wait,
       samples = 0;
       if (!vis_result(ctx, q, wait, flush, &samples))
          return false;
+      if (sgx_screen(ctx->base.screen)->core->usse == SGX_USSE2)
+         samples = samples != 0;
       if (q->type == PIPE_QUERY_OCCLUSION_COUNTER)
          result->u64 = samples;
       else
@@ -1257,8 +1305,10 @@ blit_dst_ok(struct pipe_screen *pscreen, const struct sgx_resource *dst,
     * refuses it, so a glCopyTexSubImage2D of an RGBA or RGB texture drew nothing right;
     * the CPU copy writes the texture through its own path. A texture already rendered into
     * is a render target and keeps the blit.) */
+   struct sgx_slices slices;
+
    if (sgx_screen(pscreen)->core->usse == SGX_USSE2 && !dst->rendered &&
-       sgx_tex544_shadowed(&dst->base))
+       (sgx_tex544_shadowed(&dst->base) || sgx_tex544_slices(&dst->base, &slices)))
       return false;
    if (sgx_drv_debug & SGX_DEBUG_NO_TEX_BLITS)
       return false;

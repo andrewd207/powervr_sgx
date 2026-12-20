@@ -410,9 +410,9 @@ from the start of the struct. One column per core: an address must be below
 | `ext_sgx530_transfer` (32 B, id 3, sgx530) | 0x00 | head | |  |  |  |
 | | 0x10 | `flags` | u32 | - | mask `0x00000001` | - |
 | | 0x18 | `region_headers_addr` | u64 | - | address, align 16, 0 = none, 12 per tile of the tile range mapped | - |
-| `ext_vis_results` (24 B, id 4, sgx545) | 0x00 | head | |  |  |  |
-| | 0x10 | `results_handle` | u32 | none | - | - |
-| | 0x14 | `results_offset` | u32 | mask `0xffffffe0` | - | - |
+| `ext_vis_results` (24 B, id 4, sgx545 sgx544) | 0x00 | head | |  |  |  |
+| | 0x10 | `results_handle` | u32 | none | - | none |
+| | 0x14 | `results_offset` | u32 | mask `0xffffffe0` | - | mask `0xffffffe0` |
 | `ext_sgx530_zls` (40 B, id 5, sgx530) | 0x00 | head | |  |  |  |
 | | 0x10 | `flags` | u32 | - | mask `0x00000001` | - |
 | | 0x18 | `depth_addr` | u64 | - | address, align 16, 0 = none, 4096 per 2x2 tiles from tile 0 to the last mapped | - |
@@ -430,6 +430,8 @@ from the start of the struct. One column per core: an address must be below
 | | 0x14 | `region_headers_core_stride` | u32 | - | - | 0..0x40000 |
 | | 0x18 | `bg_block_addr` | u64 | - | - | address, align 16, 0x200 mapped |
 | | 0x20 | `region_headers_addr` | u64 | - | - | address, align 16, 12 mapped |
+| `ext_sgx544_zls` (24 B, id 9, sgx544) | 0x00 | head | |  |  |  |
+| | 0x10 | `flags` | u32 | - | - | mask `0x00000001` |
 
 | core | va_bits | pds_row_bytes | max_samples | commands offered |
 |---|---|---|---|---|

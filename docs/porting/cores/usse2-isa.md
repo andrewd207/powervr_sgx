@@ -218,6 +218,66 @@ SGX545's condition (**corpus**):
   mask with `chan` in h4-6). What it means on USSE2, given the bitwise classes' repeat
   count, is **unknown**; the compiler's branch tests use 8 or 12.
 
+### gl_FrontFacing: special register g16, bit 0 (oracle, 2026-12-19)
+
+**Status: spec side. Nothing here has run on the GPU.** Twelve fragment shaders in
+`gen.py`'s `facing` family (`lab/facing/genout/`): `gl_FrontFacing` in a `?:`, an
+`if/else`, `!`, `== false`, `== true`, `&&` with a uniform compare, and `if (...)
+discard`, with varying, uniform and literal arms and mediump/highp, plus the same
+shaders without it. Everything below is **oracle** (the compiler's words); the meaning
+of g16 is the SGX545 **capture** in [ISA.md](../../ISA.md) "Fragment shaders".
+
+**The bit comes from special register g16, bit 0, tested by the program's first
+word.** Every shader that uses `gl_FrontFacing` starts with the same class-0x09 test,
+`test.and.ne p0, g16, #1` (`600c2801 488b0281`); none of the same shaders without it
+has it. With the test layout above the word is bitwise AND (ALU group 0x30), condition
+nonzero/AND (ne), src1 the special register g16 (number 0x50 on the c/g bank), src2
+immediate #1 and destination p0; h12-15 = 0 and h4-6 = 0. The word is byte-identical
+in all eight 10-word forms (`facing-head`: 8 variants, 8 distinct values, every bit
+const, no `warn:`) and the 1.17 compiler emits it too (h22 nosched set). **The source
+is not an iterated input and no per-draw value is in the test**: the USP list A and
+the PA count are the same with and without `gl_FrontFacing` (a varying keeps its
+`[4,0,1,4,2,2]` entry and PA count 2; a varying-free shader keeps `[12,0,11,4,4,1]`
+and PA count 1), and the test has no sa operand, unlike the SGX545's captured DDK
+(which XORed g16 with a per-draw sa9). That g16 bit 0 is the facing bit on the SGX544
+as on the SGX545 is **probable** until hardware; the compiler's use of the word is
+**confirmed** over the family.
+
+**The compiler materializes the bool and tests it a second time.** After the g16 test
+the stock compiler emits a six-word sequence (classes 0x07, 0x0f, 0x01, 0x0a) that
+selects between two SA values into internal register i0 (r124) with p0, writing i1
+(r125) as well. The two SAs are not the shader's uniforms or literals: their numbers
+move with the shader's own constants (sa14/sa12, sa16/sa14 and sa18/sa16 in three
+shaders), and the secondary update program writes those same pair numbers to pa (its
+first two words in `ff_only`, `ff_sel` and `ff_sel2` write pairs 7/6, 8/7 and 9/8),
+which are the main program's sa (**probable**, three shaders; the secondary program's
+pa->sa mapping is the hardware finding in [ISA.md](../../ISA.md)). A second class-0x09 test then compares
+i0 with a hardware constant and writes the predicate the if-converted store uses:
+`test.fsub.ne p0, r124, c0` for the positive form, `eq` against c0 for `== false`,
+`eq` against c2 for `== true`; `!gl_FrontFacing` swaps the two source operands
+(`ne c2, r124`). Fieldmap over that word, `facing-test` with labels `eq` (0 ne, 1 eq)
+and `c` (the constant number), prints `eq[0..0] at h8-h8`, `eq[0..0] at h9-h9
+(inverted)` and `c[1..1] at l1-l1` (no `warn:`, two values each, **probable**): the
+zero-test field h8-h9 takes 1 for eq and 2 for ne as in the compare table, and l1 is
+bit 1 of the src2 number. So the compiler treats c0 as 0.0 and c2 as 1.0 on USSE2
+(highp `u.x > 0.0`, `u.x > 1.0` and `u.x > 2.0` name c0, c2 and c4; the SGX545 table
+puts 1.0 at c3). `facing-inv` shows the `!` form's operand swap and `facing-disc`
+prints `pd[0..0] at h2-h2`: `if (gl_FrontFacing) discard` writes the keep predicate
+to p1 with the eq condition, the same test as `== false` writing p0 otherwise.
+
+**What the driver and PDS must provide.** Nothing for the facing bit itself: g16 is an
+internal special register and the test uses an immediate mask, so no iterated input,
+PDS value or per-draw constant is needed. The program does need the compiler's bool
+materialization: its two SA slots are written by the secondary update program (the
+driver must run it and let its pa outputs feed the main's sa, as for any secondary
+update), and the main uses internal i0 and i1 and one temporary (r0 or a pa register).
+A shader whose result depends only on `gl_FrontFacing` and constants (`gl_FragColor =
+vec4(gl_FrontFacing ? 2.0 : 3.0)`) is split differently: the compiler moves the select
+into the secondary update program and the main is one `or pa0, saN, #0` with no g16
+test; the 1.17 compiler makes it identical to a uniform-bool select. Whether the
+hardware re-runs the secondary update program per primitive or once per draw decides
+whether that split is right for a two-sided draw (**open**; hardware test).
+
 ### Branches: br, call, lapc
 
 Flow-control group (h20-22 = 0), as the SGX545 (**usse1-fit**): op h6-8 (0 ba, 1 br,
@@ -1970,6 +2030,13 @@ h17 come with a constant addend, where the compiler materialises the constant in
 and the number fields move with it, and l19-20 was never varied. h23 is set in every fma word
 and never cleared, so it stays unnamed. The probes `ctl_base.txt` and `l1920.txt` bound the
 last two. **open**, hardware pending.
+
+**h23 is skipinv here too (hardware, tablet, 2026-12-20).** It is 1 in every word of the float
+classes (0x00, 0x01, 0x03, 0x06, 0x07, 0x08), as skipinv nearly always is in the others. A
+dependent read whose coordinate came from moves with skipinv clear took the right mip level along
+triangle edges; one whose coordinate came from `frcp` and `fmul`, h23 set, did not (dEQP
+texture_functions, biased against projected). The backend clears both on what feeds a read
+(`s2_mark_helpers`). The classes 0x00, 0x03, 0x07 and 0x08 follow by the pattern, not by a run.
 
 ### USSE1 to USSE2 float op map (C 2026-12-14)
 
@@ -4316,6 +4383,163 @@ word's cost: the class 0x01 four-lane word is about 1.8 ms past its word (1.3 ms
 class 0x03 words about as much. **Open:** which field is misread; an o0 probe of one fadd4
 and one fmul4 with distinct lane values would settle it.
 
+### 0x1c, texture reads in a vertex program (oracle, 2026-12-19)
+
+**Status: spec side, 2026-12-19. Nothing here has run on the GPU.** The question:
+how the stock compiler encodes a texture read in a vertex program, and what it
+needs that the fragment read does not. All facts are the stock compiler's output
+on the PC (**oracle**): our own GLSL ES 1.00 vertex shaders in
+`firmware/work/usse2/lab/vtex/` (`explore.glsl`, `lit.glsl`, `coord.glsl`,
+`coord2.glsl`, `coord3.glsl`, `lodpair.glsl`, `lodpair2.glsl`, `lodunif.glsl`,
+`matrix.glsl`, `two.glsl`, `samestate.glsl`, `lodcalc.glsl`, `bank5.glsl`,
+`swap.glsl`, `bias.glsl`; outputs in the `*out` folders beside them), compared
+with fragment shaders in the same folder and `lab/smp/geno`. The manifests
+`vtex-coord`, `vtex-lodsrc` and `vtex-lodbank` are in `tools/usse2/manifests/`
+with OUTDIR `lab/vtex`; all three print no `warn:` line.
+
+**The instruction.** Every vertex texture read is one class-0x1c `smp` word.
+`texture2D(s, coord)` and `texture2DLod(s, coord, lod)` compile to the same main
+word; a plain `texture2D` in the vertex stage is lowered to the explicit-LOD
+form. The base 2D read for `gl_Position = p; o0 = texture2DLod(s, q.xy, 0.0)` is
+`f0008005 e080c684`: class 0x1c, coordinate pair 2 in pa, texture state sa pair
+0, LOD source sa pair 5, destination pa pair 0, dim 1 (2D), lod mode 2, mask
+0xc and skipinv set. The fields sit where the fragment word's fields sit:
+
+- **coordinate**: src0, pair number l14-20 with bank h2 and extension h18. In
+  every 2D vertex word here it is the pa bank (h2 = 1, h18 = 0) and the number
+  counts register pairs. `vtex-coord` over four 4-word frames with the sample
+  first or last and q.xy or q.zw moves the pair through 0, 1, 2 and 3 and prints
+  `coord[0..1] at l14-l15` (**confirmed** over four values; the upper bits
+  l16-20 were not reached).
+- **LOD source**: src2, pair number l0-6 with bank l28-29 and extension h16.
+  Every vertex read has lod mode 2, so this source is always live; the unused
+  `#0` pattern of a fragment lod-0 read does not appear (h16 = 0 in every vertex
+  word). `vtex-lodsrc` over five 4-word frames whose LOD is an attribute pair
+  moves the pair through 1, 2, 3, 4 and 5 and prints `lod[0..2] at l0-l2`
+  (**confirmed**; h7 is a confounder from one word's destination bank).
+  `vtex-lodbank` holds the pair at 5 and compares an attribute (pa) with a
+  literal (sa); it prints `bank[0..0] at l28-l28` over two values (**probable**;
+  the high bank bit l29 is 1 in both). A computed LOD (`q.x * r.x`) names the r
+  bank at number 124 (the internal register i0/r124) in the word.
+- **texture state**: src1, pair number l7-13 with bank l30-31 and extension
+  h17. It is the sa (constant) bank in every vertex word (l30-31 = 3, h17 = 0),
+  and it holds a **relative** pair: 0 for the first distinct sampler, 2 for the
+  second and 4 for the third (one-, two- and three-sampler shaders). It is not
+  the sampler number and not the absolute state address; the driver rewrites it
+  (state paragraph below). **probable** from the words; the field position is
+  the fragment section's, and the three-read program changes the coordinate and
+  destination with the state pair, so no clean fieldmap run isolates it.
+- **destination**: l21-27 with bank h7 (1 = pa, 0 = r). It is pair 0 in the
+  simple 4-word read and pairs 4 and 8 in multi-read frames; the ordinary word
+  has h7 = 1, and the LOD-from-p.z shape (`vl2_1`) has h7 = 0 with pair 0. The
+  pair numbers are the compiler's pair numbers (the hardware section's note that
+  the core reads DN as a register number applies to the vertex word too).
+  **probable** from the words.
+- **lod mode**: h8-9 = 2 (explicit replace) and skipinv h23 = 1 in every vertex
+  read compiled; lod modes 0, 1 and 3 never appear. The vertex
+  `texture2D(s, coord, bias)` overload does not compile ("no matching overloaded
+  function"), so a vertex bias read has no compiler form. **confirmed** (all
+  vertex shaders; the overload error).
+- **mask** h12-15 = 0xc in every single-read vertex word, whether the texel
+  goes only to a varying or to gl_Position, or is used in a float add. The
+  fragment compiler writes 0 for an output-only read and 0xc for an arithmetic
+  use; the vertex compiler always writes 0xc. **probable** that this is the
+  same field, the vertex compiler treating the texel as a general-register value
+  because the output is a class-0x07 move rather than a pack.
+- **drc** h0 is 0 on a first read and 1 on a dependent or second read; see the
+  wait paragraph. h1, h4-6 and h19-22 are 0 in every ordinary vertex word;
+  h19-22 is 4 only on the merged same-sampler read below. **probable**.
+
+**The LOD value never reaches the word.** Thirteen literal LOD values (0, 0.25,
+0.5, 1, 2, 4, 8, 16, and 0.75, 1.5, 3, 3.25, 5) and a single uniform component
+all give the same main smp word; only the words outside the main program change.
+For a uniform, the list C constant record names the component and slot. For a
+literal, the compiler either emits a one-word secondary update program (a
+class-0x07 move whose destination slot tracks the LOD source pair and whose
+source bits change with the literal) or adds a list C kind-1 constant record.
+The smp word only names the LOD source pair and bank. **confirmed** for the main
+word being unchanged over the literal sweep; the encoding of the literal in the
+secondary word and the split between the two literal routes are **open**.
+
+**One, two and three samplers; where the state words come from.** The sampler
+name never reaches the word: reading `s` or `t` alone gives byte-identical
+programs, and swapping `s` and `t` in a two-sampler shader leaves the main
+program and the USP byte-identical. What changes with the number of distinct
+samplers is the state pair and the constant-slot numbering:
+
+- the first distinct sampler's smp word names sa pair 0, the second pair 2 and
+  the third pair 4. The fragment two-sampler words (`smpc_two2`) name pairs 0
+  and 2 as well, so the earlier note that a second sampler's read also names
+  sa0 is corrected here: a second *distinct* sampler gets pair 2; only a second
+  read of the same sampler reuses pair 0;
+- the uniform table (USP list C) shifts every uniform's slot by four per
+  distinct sampler: vertex base 10 has slot 0 without a sampler, 4 with one and
+  8 with two (fragment base 9 has 1, 5 and 9). The compiler's own SA operands
+  name pairs from 5 (sa10-11) upward regardless of the shift: the first
+  uniform's pair is 5, a second uniform's first pair is 7, and the literal LOD
+  constant after them is at the next free pair (7 with one uniform, 9 with
+  two). So the list C slot is four higher per sampler than the SA the
+  instructions name (**probable**; one- and two-sampler vertex and fragment
+  shaders agree);
+- the four state words are not emitted by the compiler. They are draw-time
+  constants in the sa bank: the driver supplies them and patches the smp state
+  operand to the pair it uses (the pixel capture's choice was pair 5, sa10-13,
+  when no other constant occupied it). In a vertex program the LOD source is
+  always live; when it is a constant (a literal or uniform LOD, pair 5 for the
+  simplest read), the driver must put the state words at a free pair after the
+  program's constants (or move the LOD constant) and patch the operand; the
+  compiler's four-slot shift per sampler is its reservation in the constant
+  numbering, not a state write. The vertex secondary update program emits only
+  the literal-LOD move; it does not write the state words;
+- two reads of the *same* sampler in a vertex program are merged into one smp
+  word with mask h12-15 = 0xd and h19-22 = 4 (h21 set), bracketed by two smlsi
+  (class 0x1f) words and followed by one `wdf`; the fragment compiler emits two
+  separate smp words for the same pair. The meaning of 0xd, h21 and the smlsi
+  pair is **open** (the fragment corpus never sets h21).
+
+**Wait and dependency handling.** Every vertex smp word with a use is followed
+by a `wdf` (class 0x1f; `f9200000` for drc 0 and `f9200001` for drc 1) before
+the texel is consumed; the texel then reaches the output by a class-0x07 move
+when it is the whole varying, or by the float instruction that writes the
+output when it is used arithmetically. The drc bit h0 of the read matches the
+wait's drc field (l0-2).
+Two reads with independent coordinates share one wait with drc 0 (the two-read
+vertex shader and its fragment counterpart). A chain whose coordinate is the
+previous read's texel waits between the reads: first read (drc 0), its wait,
+second read (drc 1, coordinate pair 0), its wait drc 1. Two reads of different
+samplers that reuse one coordinate, or write the second result to r, get drc 1
+on the second read and separate waits. The vertex wait's h19 is 0 in every
+word, even when the texel feeds a float add (mask 0xc); the fragment compiler
+sets h19 (`f9200800`) on an arithmetic use. The hardware section above records
+that the wait's float bit does nothing in the dependent-read probe, so the
+vertex difference may be harmless, but the compiler's words differ.
+**confirmed** from the words; the drc field's position is the fragment run's
+(our two-read chain fieldmap is confounded by the coordinate and state pairs).
+
+**Uniform coordinate.** `texture2DLod(s, u.xy, 0.0)` with a uniform coordinate
+puts the smp word in the secondary update program (three secondary words: a
+class-0x07 move, the smp and a `wdf`) with its operands in the pa bank
+(coordinate pa pair 5, state pa pair 0, LOD source pa pair 6, destination pa
+pair 10), while the main program has only the output moves. This is the same
+anomaly the fragment uniform-coordinate section records; how the secondary
+window numbers its registers is still **open**.
+
+**Against the fragment read.** The vertex read uses the same class, field
+positions, pair numbering and wait machinery as the fragment dependent read.
+The differences are: (1) every vertex read is the explicit-LOD form (lod mode 2
+with a live LOD source; plain `texture2D` is lowered to it), while the fragment
+plain dependent read is lod mode 0 with the unused source; (2) the vertex bias
+form does not compile; (3) the vertex mask is always 0xc (the fragment compiler
+writes 0 for output-only and 0xc for arithmetic use); (4) the vertex wait's h19
+stays 0 (the fragment compiler sets it on a float use); (5) two same-sampler
+reads are merged into one smp word with mask 0xd and h21, while the fragment
+emits two words; and (6) when the LOD is a literal or uniform, the vertex
+constant window carries the LOD source, so the driver must place the four
+texture-state words at a free SA pair and patch the state operand, whereas in
+the fragment dependent read with no other constant the stock capture put them
+at pair 5 (sa10-13). The two-sampler state-pair allocation (0 and 2) and the
+list C four-slot shift are the same in both stages.
+
 ## Newer compilers (1.17)
 
 The tablet's compiler for this core is rev 115 of the 1.9 driver. TI ships a newer
@@ -4697,3 +4921,150 @@ four values, no field printed, the forms' own fields being the float classes'),
 in the other; what flags 5 and 6 mean; what 0x14 counts; and which PDS DOUTI source
 each iterator maps to (the list gives the order, not the PDS's number).
 
+### Point sprites: gl_PointCoord and gl_PointSize (oracle, 2026-12-19)
+
+**Status: spec side. Nothing here has run on the GPU.** Shaders are in
+`firmware/work/usse2/lab/pointcoord/` (`corpus.glsl` for the manifests, and the `v*/`,
+`f*/`, `t*/`, `p*/` groups, one property changed per shader), compiled with the stock
+compiler. The USP list A was read as u16s as in the varyings section; the instruction
+fields below come from `tools/usse2/fieldmap.sh` over the `pointcoord-*` manifests
+(OUTDIR `lab/pointcoord/mf_out`), and no run quoted printed a `warn:` line. All
+**oracle** unless marked.
+
+**gl_PointCoord arrives as an iterated input in list A, like a varying.** Every
+fragment shader that reads gl_PointCoord gets a normal 12-byte list A entry for it
+(the six u16 fields in file order: flags, sampler, iterator, components, format,
+registers; docs/ISA.md "Lists and blocks"). Nothing in the entry distinguishes it
+from a varying: flags 4 (plain iteration), sampler 0. The fields vary as follows:
+
+- `gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0)`, under a highp, mediump or lowp
+  precision statement (all three give the same words): iterator 1, components 2,
+  format 1 (F32), registers 2; header PA count 2. The main program reads pa pair 0:
+  its float word (class 0x01) has source bank pa at pair 0, and the colour pack then
+  reads the internal register that word wrote. The same shader with
+  `gl_PointCoord.x` or `.y` gives iterator 1 and one register; `gl_PointCoord * 2.0`,
+  a lowp local, or `vec4(gl_PointCoord, vec2(0.5))` gives components 2, format 2
+  (F16), registers 1 and the class 0x02 F16 words, still reading pa pair 0.
+- Component swizzles: `vec4(gl_PointCoord.x)`, `.y`, `.xy`, `.yx` and `.yxxy`
+  (`pointcoord-swz`) each compile to one class 0x08 pack word from the same pa pair.
+  The manifest prints `sw[0..0] at l0-l0`, `sw[4..4] at l14-l14`, `sw[2..2] at
+  l16-l16` and `sw[6..6] at l19-l19` (the pack's four lane selects, five values, no
+  warn): the point coordinate's lanes are read with the pack's ordinary swizzle.
+  **confirmed**.
+- With declared varyings, the varying entries take iterators 1, 2 ... and
+  gl_PointCoord takes the next one: a highp vec4 varying plus gl_PointCoord gives
+  iterator 1 for the varying (4 components, F32, 4 registers) and iterator 2 for the
+  point coordinate; two varyings give 1, 2 and 3. The point coordinate can come first
+  in PA order (`vec4(a.xy + gl_PointCoord, 0.0, 1.0)` puts it at pa0-pa1 and the
+  varying at pa2-pa3) while the iterators stay varying 1, point coordinate 2: the
+  iterator is the compiler's coordinate-set number, not the PA order. The header PA
+  count is the sum of the entries' registers (5 for a highp vec4 varying plus an F16
+  point coordinate, 4 for a highp vec2 varying plus an F32 point coordinate).
+  **confirmed** (iterators 1, 2 and 3, and both PA orders).
+- Precision: gl_PointCoord's built-in precision behaves as mediump: arithmetic on it
+  (`gl_PointCoord * 2.0`, `gl_PointCoord + vec2(0.5)`) is F16 (format 2, one
+  register), while passing it to the output through
+  `vec4(gl_PointCoord, 0.0, 1.0)` gives F32 (format 1, two registers), and mixing
+  with a highp varying can give either (adding the vec2 directly stays F32; adding a
+  vec4 built from it is F16). The format and register count follow the precision the
+  compiler chooses for the use, as a varying's do; the entry carries no point-sprite
+  marker. **confirmed** for the observed entries (both formats, one and two
+  registers).
+- Used only as a texture coordinate (`texture2D(s, gl_PointCoord)`): the main
+  program is empty (0 words) and list A holds only the sample entry (flags 0, sampler
+  0, iterator 1, components 0, format 0, registers 1), the same bytes as
+  `texture2D(s, a)` with a varying vec2 or vec4 `a` (also 0 main words and that
+  entry). When the sample is combined with a varying read, the sample entry's
+  iterator is the point coordinate's set (2 after one varying, 3 after two) and its
+  register field follows the sample rendering the varyings section leaves open; the
+  shader words never name gl_PointCoord specially. **confirmed** (identical entries
+  for the point coordinate and a varying coordinate).
+
+**The vertex program and gl_PointSize: output slot.** Writing gl_PointSize makes the
+compiler reserve a two-register output set at o4-o5 that the shader never writes:
+without gl_PointSize a float or vec2 varying starts at o4 (a vec3's extra register at
+o6, a swizzled vec4 pair at o4), and with gl_PointSize the same varyings move up by
+two (o6, o8). The point size is the last output dword, at the first register after
+the varyings: o6 with no varying (pair 3, lane 0), o8 after a float or vec2 varying
+(pair 4, lane 0), o9 after a vec3 varying (pair 4, lane 1), o10 after a vec4 varying
+or two vec2 or vec2+float varyings (pair 5, lane 0), o12 after two vec3, vec2+vec4
+or three vec2 varyings (pair 6, lane 0), o14 after two vec4 varyings (pair 7, lane
+0). The reserved set matches the SGX545 compiler's guess (ISA.md) that o4-o5 is
+where the point-sprite coordinate is placed; that reading is **inference**, the
+shift and the slots are **confirmed** (the same varying at o4 without and o6 with
+the size; seven layouts).
+
+- The class 0x01 clamp's destination pair (l22-27, bank h0-1 = o) follows the
+  layout: `pointcoord-slot` over four six-word programs with pair 3 (no varying), 4
+  (vec2), 6 (vec2+vec4) and 7 (two vec4) prints `pair[0..2] at l22-l24` (class 0x01,
+  no warn; the confounders l8-11 l31 are the differing source operands).
+  **confirmed** (four values).
+- The lane inside the pair is the class 0x01 write mask h7-8: `pointcoord-dst` over
+  three five-word programs whose size lands on o9, o10 and o12 prints `reg[1..2] at
+  l22-l23`, `reg[0..0] at h7-l7 (inverted)` and `reg[0..0] at h8-h8` (**probable**,
+  three values): pair number in l22-27, lane 0 or 1 in h7/h8, as the class 0x01 mask
+  section says.
+- The class 0x0a `or` that writes a constant size has the same layout with its
+  single-register destination in l21-27: `pointcoord-or` over four five-word
+  programs with destinations o6, o10, o12 and o14 prints `dst[1..3] at l22-l24` (l21
+  is 0 for these even registers), class 0x0a, no warn and no confounder.
+  **confirmed** (four values).
+
+**How the point size is written, and its format.**
+
+- Attribute or computed size (`gl_PointSize = a.x`, `= a.x + b.x`): a class 0x01 min
+  (sub-op 5, the clamp against the driver's limit in sa, the same fmin the SGX545
+  corpus shows) writes the destination lane in bank o; the attribute source is read
+  as a pa pair (pair 0 for `a`, pair 2 for `b` in these shaders). `pointcoord-lane`
+  over `b.x`, `b.y`, `b.z` and `b.w` prints `comp[1..1] at l6-l6` (the pair's low
+  bit) and `comp[0..0] at l15-l15`, `l18-l18`, `l21-l21`, `h18-h18` (the class 0x01
+  per-output-lane selects; l18 is the hardware-confirmed lane bit), four values, no
+  warn, **confirmed** for those fields following the component. A computed size
+  (`a.x + b.x`) is one class 0x01 add into a temporary pair followed by the same
+  clamp.
+- Constant or uniform size (`gl_PointSize = 1.0`, `= k.x`): the secondary update
+  program computes the clamp into its pa pair 5, which is the main program's
+  sa10,sa11 (class 0x01 min, destination bank pa), from the two kind-2 list C records
+  the compiler adds; the main program copies it with the class 0x0a move
+  `or d, sa10, #0` (one component, h12-15 = 0) to the slot above. The attribute case
+  is the mirror image: the secondary program puts the limit at its pa12 (main
+  sa12,sa13, read as sa pair 6 by the clamp). With an odd slot (a vec3 or other odd
+  component count before it) the compiler merges a constant size into a two-lane
+  class 0x08 move with the preceding varying's last component instead of an `or`;
+  the attribute clamp in the same place sets only lane 1 (h8) of its pair.
+- Format: the size is F32, one dword. The attribute form is the class 0x01 F32 min;
+  the constant form copies the F32 sa10 bits; the secondary min writes F32 whatever
+  format its F16 source pair had. No precision qualifier or varying precision
+  changes the words (highp, mediump and lowp locals, a mediump varying, and
+  lowp/mediump/highp swizzled vec4 varyings all give the same words). The vertex
+  USP has no output format field, so the F32 reading is **probable** (the classes
+  and the SGX545 capture), and the driver's TA/output select, not the program,
+  counts the last output dword as the size.
+- Header changes with gl_PointSize: list C records at 0x50 become 2 (constant or
+  attribute size) or 3 (with a uniform's record), and 0x80 becomes 1, 2 or 3 for a
+  constant, uniform or attribute/computed size (0 without gl_PointSize); the PA
+  count and input mask are unchanged by the size. **confirmed** for the observed
+  header values (the vertex section's unnamed 0x80 field is not decoded further).
+
+**What the hardware and PDS probably need (inference, not tested on the A31).** The
+compiler's reserved o4-o5 set is the output slot the ISP fills with the point
+coordinate, and the driver's state must enable it: ISPA object type 4 (point
+sprite; on the SGX545, type 3 draws the same points but gl_PointCoord reads 0,
+hardware), output select with b8 (0x100) for the point size and the coordinate set
+counted in the output dwords (4 position + 2 coordinate + varyings + 1 size), and
+the TSP set for the 2-component coordinate set. On the fragment side the driver must
+build the DOUTI for the list A entry that is gl_PointCoord with word 1 bit 4 (0x10)
+set (the sprite's point coordinate; SGX545 capture) and its iterate source from the
+coordinate set; the SGX545 capture iterates tc0 with that bit, while the SGX544
+compiler numbers the point coordinate after the shader's varyings (iterator n+1),
+so whether the driver gives it tc0 or the list A iterator's slot is **open**. The
+list A entry itself carries no point-sprite flag; the only marker is in the driver's
+PDS.
+
+Manifests: `pointcoord-swz`, `pointcoord-lane`, `pointcoord-slot`, `pointcoord-dst`,
+`pointcoord-or` (all from `lab/pointcoord/corpus.glsl`, compiled into
+`lab/pointcoord/mf_out`; the shader sources are ours). **Open:** which coordinate
+slot the driver gives the point coordinate when the shader has varyings; what header
+0x80 counts; the F32/F16 choice for `vec4(gl_PointCoord, 0.0, 1.0)` against a vec4
+add; and whether the four lane-select bits of the class 0x01 scalar min are all
+needed for one lane.

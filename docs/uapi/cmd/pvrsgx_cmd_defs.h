@@ -25,6 +25,7 @@ struct pvrsgx_cmd_render_all {
 	struct drm_powervr_sgx_ext_sgx545_render sgx545_render;
 	struct drm_powervr_sgx_ext_vis_results vis_results;
 	struct drm_powervr_sgx_ext_sgx544_render sgx544_render;
+	struct drm_powervr_sgx_ext_sgx544_zls sgx544_zls;
 };
 
 struct pvrsgx_cmd_ta_kick_all {

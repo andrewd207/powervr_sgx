@@ -41,6 +41,9 @@
 #define VFETCH_STRIDE_MAX   0xffffu
 #define VFETCH_INDEX_BYTES  2u
 #define VFETCH_BITS_PER_BYTE 8u
+/* the vertices of a line and of a triangle in a flat draw's list (draw_flat) */
+#define SGX544_FLAT_LINE_VERTS     2u
+#define SGX544_FLAT_TRIANGLE_VERTS 3u
 
 static const void *
 buffer_data(const struct pipe_vertex_buffer *vb)
@@ -260,8 +263,20 @@ bool
 sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TEX_WORDS],
                   const char **whyp)
 {
-   const struct pipe_sampler_view *view = unit < PIPE_MAX_SHADER_SAMPLER_VIEWS ? ctx->views[unit] : NULL;
-   const struct pipe_sampler_state *ss = unit < PIPE_MAX_SAMPLERS ? ctx->samplers[unit] : NULL;
+   return sgx544_stage_unit_words(ctx, MESA_SHADER_FRAGMENT, unit, tex, whyp);
+}
+
+/* sgx544_unit_words for a stage: the fragment units, or the vertex program's (vertex texture
+ * fetch, ctx->vs_views and ctx->vs_samplers) */
+bool
+sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsigned unit,
+                        uint32_t tex[SGX544_TEX_WORDS], const char **whyp)
+{
+   const bool vs = stage == MESA_SHADER_VERTEX;
+   const struct pipe_sampler_view *view =
+      unit < PIPE_MAX_SHADER_SAMPLER_VIEWS ? (vs ? ctx->vs_views : ctx->views)[unit] : NULL;
+   const struct pipe_sampler_state *ss =
+      unit < PIPE_MAX_SAMPLERS ? (vs ? ctx->vs_samplers : ctx->samplers)[unit] : NULL;
    const char *why = NULL;
    struct sgx_resource *res = NULL;
    struct pipe_resource *p = NULL;
@@ -277,6 +292,22 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
       p = view->texture;
       res = sgx_resource(p);
       pitch = linear_rt_pitch(p, res);
+   }
+   struct sgx_slices slices;
+
+   if (!why && view->target == PIPE_TEXTURE_3D && sgx_tex544_slices(p, &slices)) {
+      /* a 3D texture's slices, tiles of a 2D one (sgx_lower_slices_fs) */
+      if (vs)
+         why = "a vertex program does not read a 3D texture";
+      else if (view->u.tex.first_level)
+         why = "a 3D view that starts above level 0 is not sampled";
+      else if (!res->texture || !sgx544_tex_format(p->format, &f))
+         why = "it has no device copy";
+      else if (!sgx544_tex_slice_state(ss, &slices) ||
+               !sgx544_tex_slice_words(&f, &slices, ss, res->bo.va, tex))
+         why = "its size or wrap mode has no texture word";
+      *whyp = why;
+      return !why;
    }
    if (!why && ((view->target != PIPE_TEXTURE_2D && view->target != PIPE_TEXTURE_CUBE) ||
                 view->target != p->target ||
@@ -478,6 +509,17 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
       };
 
       sgx_draw_build_state(ctx, &st);
+      /* glPolygonOffset, per draw on this core, in whole numbers (sgx544_ispb) */
+      if (ctx->rasterizer) {
+         int factor, units;
+
+         st.depth_bias = sgx544_polygon_offset(
+            &ctx->rasterizer->base,
+            ctx->prim544 == SGXWS_TRIANGLES || ctx->unfilled544 != PIPE_POLYGON_MODE_FILL,
+            ctx->unfilled544, &factor, &units);
+         st.bias_units = units;
+         st.bias_factor = factor;
+      }
       struct sgx2_blend blend;
 
       if (sgx544_blend_options(ctx, &blend) && blend.enable)
@@ -486,6 +528,8 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
        * refuses a discard with blending, whose pass type is not known here) */
       if (fs->discards544)
          st.pass_type = SGXWS_PASS_TYPE_VAL_PUNCH_THROUGH;
+      /* an occlusion query's draw: its result word (sgx_state.c) */
+      st.vis = sgx_vis_draw(ctx, fs->discards544);
       if (sgxws_draw(ctx->hw, &d)) {
          SGX_DBG(DRAW, "SGX544: the draw wasn't recorded\n");
       } else {
@@ -501,6 +545,19 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
          for (unsigned k = 0; k < fs->prog.n_sample544; k++) {
             struct sgx_resource *r =
                sgx_resource(ctx->views[fs->prog.sample544[k].unit]->texture);
+
+            r->use_seq = sgxws_next_seq(ctx->hw);
+            if (r->sample544_path == SGX544_SAMPLE_PATH_COPY)
+               r->shadow544_seq = sgxws_next_seq(ctx->hw);
+         }
+         /* the vertex program's textures (vertex texture fetch): a CPU write waits for it */
+         u_foreach_bit (u, vs->spec.tex_read) {
+            const struct pipe_sampler_view *v =
+               u < PIPE_MAX_SHADER_SAMPLER_VIEWS ? ctx->vs_views[u] : NULL;
+
+            if (!v || !v->texture)
+               continue;
+            struct sgx_resource *r = sgx_resource(v->texture);
 
             r->use_seq = sgxws_next_seq(ctx->hw);
             if (r->sample544_path == SGX544_SAMPLE_PATH_COPY)
@@ -767,12 +824,155 @@ out:
    free(verts);
 }
 
+/*
+ * A draw whose pixel program reads a flat varying (sgx_pipe_shader.flat544): no flat DOUTI form
+ * is known on the SGX544, so the set is iterated as a plain one, and the draw makes its values
+ * equal over each primitive instead, as the SGX545's flat_draw does: the primitives become a
+ * list of their own vertices, each fetched on its own, its inputs that only flat outputs read
+ * (sgx_pipe_shader.flat_inputs) from its primitive's provoking vertex (the last, or the first
+ * with flatshade_first). A flat output computed from other inputs too (lighting) stays
+ * interpolated. Lines and triangles; false when the draw is not one for this path.
+ */
+static bool
+draw_flat(struct sgx_context *ctx, const struct pipe_draw_info *info,
+          const struct pipe_draw_start_count_bias *dr,
+          const uint32_t (*tex)[SGX544_TEX_WORDS],
+          const uint64_t *tex_fprint, const uint64_t *sa_fprint)
+{
+   const struct sgx_pipe_shader *vs = ctx->vs;
+   const uint32_t flat = vs->flat_inputs;
+   const unsigned per = ctx->prim544 == SGXWS_LINES ? SGX544_FLAT_LINE_VERTS
+                                                    : SGX544_FLAT_TRIANGLE_VERTS;
+   const bool first = ctx->rasterizer && ctx->rasterizer->base.flatshade_first;
+   unsigned attrs = vs->prog.attr_dwords / VEC4_DWORDS, count = dr->count, n_list, chunk;
+   const void *idx = NULL;
+   float *verts = NULL;
+
+   if (!ctx->fs->flat544 || !flat || ctx->prim544 == SGXWS_POINTS)
+      return false;
+   if (!u_trim_pipe_prim(info->mode, &count))
+      return true; /* no primitive */
+   n_list = sgx_expanded_count(info->mode, count);
+   if (info->index_size) {
+      idx = info->has_user_indices ? info->index.user
+                                   : sgx_resource(info->index.resource)->data;
+      if (!idx)
+         return true;
+      idx = (const uint8_t *)idx + (size_t)dr->start * info->index_size;
+   }
+   /* whole primitives a piece, within the hardware's vertex limit */
+   chunk = SGXWS_MAX_INDICES / per * per;
+   verts = malloc((size_t)MIN2(n_list, chunk) * attrs * VEC4_DWORDS * sizeof(float));
+   if (!verts)
+      return true;
+   for (unsigned base = 0; base < n_list; base += chunk) {
+      const unsigned n = MIN2(chunk, n_list - base);
+
+      for (unsigned i = 0; i < n; i++) {
+         const unsigned li = base + i;
+         const unsigned prov = li - li % per + (first ? 0 : per - 1);
+         const unsigned seq = sgx_expanded_vertex(info->mode, li, n_list);
+         const unsigned pseq = sgx_expanded_vertex(info->mode, prov, n_list);
+         const unsigned v = info->index_size ? index_at(info, idx, seq) + dr->index_bias
+                                             : dr->start + seq;
+         const unsigned pv = info->index_size ? index_at(info, idx, pseq) + dr->index_bias
+                                              : dr->start + pseq;
+
+         for (unsigned k = 0; k < attrs; k++)
+            fetch(ctx, k, flat >> k & 1 ? pv : v, verts + (i * attrs + k) * VEC4_DWORDS);
+      }
+      draw_submit(ctx, (const uint32_t *)verts, n, NULL, 0, NULL, tex, tex_fprint, sa_fprint);
+   }
+   free(verts);
+   return true;
+}
+
+/* Desktop GL's quads, quad strips and polygons: no such VDM primitive, so each is a triangle
+ * list's draw (sgx_prim_expand: a quad's two triangles both end on its last vertex, GL's
+ * provoking vertex), as strips and fans are */
+static bool
+draw544_as_triangles(enum mesa_prim mode)
+{
+   return mode == MESA_PRIM_QUADS || mode == MESA_PRIM_QUAD_STRIP || mode == MESA_PRIM_POLYGON;
+}
+
+/* glPolygonMode: how this draw's polygons are drawn, PIPE_POLYGON_MODE_FILL when they are filled (or
+ * it draws none). The hardware has no such mode known, so a line or point mode is a draw of the
+ * edges or the vertices (draw_unfilled). The mode is the visible face's: with both faces visible
+ * and modes of their own the facing would be needed on the CPU, and the draw is filled. */
+static unsigned
+draw544_polygon_mode(struct sgx_context *ctx, enum mesa_prim mode)
+{
+   const struct pipe_rasterizer_state *rs = ctx->rasterizer ? &ctx->rasterizer->base : NULL;
+
+   if (!rs || u_reduced_prim(mode) != MESA_PRIM_TRIANGLES ||
+       (rs->fill_front == PIPE_POLYGON_MODE_FILL && rs->fill_back == PIPE_POLYGON_MODE_FILL))
+      return PIPE_POLYGON_MODE_FILL;
+   if (rs->cull_face != PIPE_FACE_NONE && !ctx->warned_fill)
+      fprintf(stderr, "sgx: SGX544: glPolygonMode with culling: the culled faces' edges or "
+                      "vertices are drawn too\n");
+   else if (rs->cull_face == PIPE_FACE_NONE && rs->fill_front != rs->fill_back && !ctx->warned_fill)
+      fprintf(stderr, "sgx: SGX544: glPolygonMode with a mode a face: drawn filled\n");
+   if (rs->cull_face != PIPE_FACE_NONE || rs->fill_front != rs->fill_back)
+      ctx->warned_fill = true;
+   if (rs->cull_face == PIPE_FACE_FRONT)
+      return rs->fill_back;
+   if (rs->cull_face == PIPE_FACE_BACK)
+      return rs->fill_front;
+   return rs->fill_front == rs->fill_back ? rs->fill_front : PIPE_POLYGON_MODE_FILL;
+}
+
+/* a filled draw in a line or point mode: a line list of its polygons' edges (sgx_prim_edges), or
+ * its vertices as points, drawn as any such list */
+static void
+draw_unfilled(struct sgx_context *ctx, const struct pipe_draw_info *info, unsigned drawid_offset,
+              const struct pipe_draw_start_count_bias *draws, unsigned num_draws, unsigned fill)
+{
+   for (unsigned i = 0; i < num_draws; i++) {
+      struct pipe_draw_info list_info = *info;
+      struct pipe_draw_start_count_bias dr = draws[i];
+      uint32_t *list = NULL;
+
+      if (!u_trim_pipe_prim(info->mode, &dr.count))
+         continue;
+      if (fill == PIPE_POLYGON_MODE_LINE) {
+         const void *idx = NULL;
+         unsigned n = sgx_prim_edges(info->mode, dr.count, NULL);
+
+         if (info->index_size) {
+            idx = info->has_user_indices ? info->index.user
+                                         : sgx_resource(info->index.resource)->data;
+            if (!idx)
+               continue;
+            idx = (const uint8_t *)idx + (size_t)dr.start * info->index_size;
+         }
+         list = n ? malloc((size_t)n * sizeof(*list)) : NULL;
+         if (!list)
+            continue;
+         sgx_prim_edges(info->mode, dr.count, list);
+         for (unsigned k = 0; k < n; k++)
+            list[k] = info->index_size ? index_at(info, idx, list[k]) + dr.index_bias
+                                       : dr.start + list[k];
+         list_info.mode = MESA_PRIM_LINES;
+         list_info.index_size = sizeof(*list);
+         list_info.has_user_indices = true;
+         list_info.index.user = list;
+         dr = (struct pipe_draw_start_count_bias){.start = 0, .count = n};
+      } else {
+         list_info.mode = MESA_PRIM_POINTS;
+      }
+      ctx->unfilled544 = fill;
+      sgx_draw544_vbo(ctx, &list_info, drawid_offset + i, NULL, &dr, 1);
+      ctx->unfilled544 = PIPE_POLYGON_MODE_FILL;
+      free(list);
+   }
+}
+
 void
 sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
                 unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
                 const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
 {
-   (void)drawid_offset;
    /* (a program that failed for this draw's values or textures keeps its key, and is made again
     * below when they change: sgx_usse2_specialize) */
    if (!ctx->vs || !ctx->fs || (ctx->vs->kind != SGX_SHADER_COMPILED && !ctx->vs->spec.key) ||
@@ -788,7 +988,7 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
        (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
         info->mode != MESA_PRIM_TRIANGLE_FAN && info->mode != MESA_PRIM_POINTS &&
         info->mode != MESA_PRIM_LINES && info->mode != MESA_PRIM_LINE_STRIP &&
-        info->mode != MESA_PRIM_LINE_LOOP)) {
+        info->mode != MESA_PRIM_LINE_LOOP && !draw544_as_triangles(info->mode))) {
       if (!ctx->warned_prim)
          fprintf(stderr, "sgx: SGX544: only direct triangles, lines and points are drawn "
                          "yet (%s)\n", u_prim_name(info->mode));
@@ -807,6 +1007,12 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
    if (ctx->prim544 == SGXWS_TRIANGLES && ctx->rasterizer &&
        ctx->rasterizer->base.cull_face == PIPE_FACE_FRONT_AND_BACK)
       return;
+   const unsigned fill = draw544_polygon_mode(ctx, info->mode);
+
+   if (fill != PIPE_POLYGON_MODE_FILL) {
+      draw_unfilled(ctx, info, drawid_offset, draws, num_draws, fill);
+      return;
+   }
    /* the programs, made for this draw's uniform values (the draws have no
     * SA load: per-value immediates): sgx_usse2_specialize. The vertex
     * program hands the TA clip coordinates; the TA's viewport group maps
@@ -868,8 +1074,11 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
       for (unsigned i = 0; i < num_draws; i++) {
          const struct pipe_draw_start_count_bias *dr = &draws[i];
 
+         if (draw_flat(ctx, info, dr, tex, tex_fprint, sa_fprint))
+            continue;
          if (info->mode == MESA_PRIM_TRIANGLE_STRIP || info->mode == MESA_PRIM_TRIANGLE_FAN ||
-             info->mode == MESA_PRIM_LINE_STRIP || info->mode == MESA_PRIM_LINE_LOOP) {
+             info->mode == MESA_PRIM_LINE_STRIP || info->mode == MESA_PRIM_LINE_LOOP ||
+             draw544_as_triangles(info->mode)) {
             unsigned count = dr->count;
 
             if (count > SGXWS_MAX_INDICES ||

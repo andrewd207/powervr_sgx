@@ -760,6 +760,14 @@ sgx_tex544_layout(const struct pipe_resource *prsc)
           sgx544_tex_format(prsc->format, NULL);
 }
 
+bool
+sgx_tex544_slices(const struct pipe_resource *prsc, struct sgx_slices *s)
+{
+   return sgx_screen(prsc->screen)->core->usse == SGX_USSE2 && prsc->target == PIPE_TEXTURE_3D &&
+          sgx544_tex_format(prsc->format, NULL) &&
+          sgx544_tex_slice_grid(prsc->width0, prsc->height0, prsc->depth0, s);
+}
+
 
 bool
 sgx_tex544_shadowed(const struct pipe_resource *prsc)
@@ -789,7 +797,9 @@ static bool
 tex_fprint_is_gpu(const struct sgx_resource *res)
 {
    return res->shared || res->wrapped || res->targeted ||
-          (res->base.bind & PIPE_BIND_RENDER_TARGET);
+          (res->base.bind & PIPE_BIND_RENDER_TARGET) ||
+          /* (its slices are written one by one: the whole is not hashed for each) */
+          res->base.target == PIPE_TEXTURE_3D;
 }
 
 void
@@ -992,7 +1002,10 @@ size_t
 sgx_tex_offset(const struct pipe_resource *prsc, unsigned level, unsigned layer)
 {
    struct sgx544_tex_fmt f544;
+   struct sgx_slices s544;
 
+   if (sgx_tex544_slices(prsc, &s544))
+      return 0; /* (tiles of one image: sgx_tex_encode_box) */
    if (sgx_tex544_layout(prsc) && sgx544_tex_format(prsc->format, &f544))
       return layer * sgx544_tex_face_stride(&f544, prsc->width0, prsc->height0, prsc->last_level) +
              sgx544_tex_level_offset(&f544, prsc->width0, prsc->height0, level);
@@ -1051,7 +1064,10 @@ size_t
 sgx_tex_size(const struct pipe_resource *prsc)
 {
    struct sgx544_tex_fmt f544;
+   struct sgx_slices s544;
 
+   if (sgx_tex544_slices(prsc, &s544) && sgx544_tex_format(prsc->format, &f544))
+      return sgx544_tex_slices_bytes(&f544, &s544);
    if (sgx_tex544_layout(prsc) && sgx544_tex_format(prsc->format, &f544))
       return (prsc->target == PIPE_TEXTURE_CUBE ? SGX544_CUBE_FACES : 1) *
              sgx544_tex_face_stride(&f544, prsc->width0, prsc->height0, prsc->last_level);
@@ -1523,7 +1539,19 @@ sgx_tex_encode_box(struct sgx_resource *res, unsigned level, unsigned layer,
                    unsigned x0, unsigned y0, unsigned x1, unsigned y1)
 {
    struct sgx544_tex_fmt f544;
+   struct sgx_slices s544;
 
+   if (sgx_tex544_slices(&res->base, &s544) && sgx544_tex_format(res->base.format, &f544)) {
+      const size_t stride = util_format_get_stride(res->base.format, res->base.width0);
+
+      /* (level 0 alone is sampled) */
+      if (!level)
+         sgx544_tex_encode_slice(&f544, &s544, layer, (uint8_t *)res->bo.map,
+                                 (const uint8_t *)res->data + res->level_offset[0] +
+                                    (size_t)layer * stride * res->base.height0,
+                                 stride, x0, y0, x1, y1);
+      return;
+   }
    if (sgx_tex544_layout(&res->base) && sgx544_tex_format(res->base.format, &f544)) {
       unsigned w = u_minify(res->base.width0, level), h = u_minify(res->base.height0, level);
 
@@ -1559,8 +1587,10 @@ sgx_tex_set_tail(struct sgx_resource *res, unsigned l)
 {
    unsigned old = res->tail_from;
 
+   struct sgx_slices s544;
+
    /* (the SGX544's chain is read as it is: no tail) */
-   if (sgx_tex544_layout(&res->base))
+   if (sgx_tex544_layout(&res->base) || sgx_tex544_slices(&res->base, &s544))
       return;
 
    res->tail_from = l;
@@ -1666,7 +1696,10 @@ sgx_tex_decode_box(struct sgx_resource *res, unsigned level, unsigned layer,
    unsigned w = u_minify(prsc->width0, level),
             h = u_minify(prsc->height0, level);
    struct sgx544_tex_fmt f544;
+   struct sgx_slices s544;
 
+   if (sgx_tex544_slices(prsc, &s544))
+      return; /* (the CPU copy is current) */
    if (sgx_tex544_layout(prsc) && sgx544_tex_format(prsc->format, &f544)) {
       sgx544_tex_decode_box(&f544, w, h,
                             (uint8_t *)res->data + res->level_offset[level] +

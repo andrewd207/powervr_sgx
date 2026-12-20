@@ -138,6 +138,8 @@ struct sgx_resource {
     * (invalidate_resource): the next render loads neither, and the one being
     * recorded, if nothing more is drawn, doesn't store them */
    bool zls_invalid;
+   /* it holds one depth and stencil 0, not in zls's memory (sgx_resource_zls_unflatten) */
+   struct sgxws_zls_flat zls_flat;
 
    /* a window buffer's EGL_KHR_partial_update damage (sgx_damage_tiles), made at its
     * first set_damage_region: partial, only damage's tiles of a render into it may
@@ -197,6 +199,7 @@ void sgx_resource_vol_store(struct sgx_context *ctx);
 
 /* the ZLS buffer laid out from one sample count to another (1 <-> 4), with
  * the buffer idle; a render at the new count then loads what was stored */
+void sgx_resource_zls_unflatten(struct sgx_resource *res);
 bool sgx_resource_zls_recount(struct sgx_resource *res, unsigned from,
                               unsigned to, uint32_t w, uint32_t h);
 

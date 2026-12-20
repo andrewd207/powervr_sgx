@@ -84,6 +84,7 @@ dump_zls(struct sgx_context *ctx)
    if (!zs || !sgxws_bo_valid(&zs->zls) || !zs->zls.map)
       return;
    sgxws_wait_idle(ctx->hw, 2000);
+   sgx_resource_zls_unflatten(zs);
    snprintf(name, sizeof(name), "/tmp/sgx-zls-%03u-%ux%u-%s-s%u.bin", n++,
             zs->zls_w, zs->zls_h, util_format_short_name(zs->base.format),
             zs->zls_samples ? zs->zls_samples

@@ -56,7 +56,7 @@ Rules (rev3-commands.md section 3):
   <!-- In bring-up: transfers, and renders through the SGX544_RENDER extension,
        which the kernel runs as the transfer with SGX544_TRANSFER_REGIONS and
        SGX544_TA (docs/porting/cores/sgx544-a31-plan.md, stage 7). -->
-  <core name="sgx544" va_bits="32" pds_row_bytes="16" max_samples="unknown"/>
+  <core name="sgx544" va_bits="32" pds_row_bytes="16" max_samples="4"/>
 
   <!-- The 3D part of a render job (drm_powervr_sgx_job.cmd). -->
   <command name="render" job_type="RENDER">
@@ -146,8 +146,9 @@ Rules (rev3-commands.md section 3):
   <!-- Occlusion queries: the ISP's eight visibility counters, summed over the
        render (its partial renders too), written into a buffer object at the
        render's completion. Only with a microkernel that collects them
-       (PVRSGX_UKFW_VIS_RESULTS); the kernel then lists the extension. -->
-  <extension name="VIS_RESULTS" id="4" command="render" cores="sgx545">
+       (PVRSGX_UKFW_VIS_RESULTS); the kernel then lists the extension. On the SGX544
+       the ISP itself writes them, 0 or 1 (a sample passed), and no count. -->
+  <extension name="VIS_RESULTS" id="4" command="render" cores="sgx545 sgx544">
     <field name="results_handle" type="u32" check="none"
            doc="GEM handle of the buffer the eight 32-bit counters go to, or 0 for none"/>
     <field name="results_offset" type="u32" check="mask" mask="0xffffffe0"
@@ -228,4 +229,14 @@ Rules (rev3-commands.md section 3):
            doc="Region headers the TA marks and the 3D walks, 12 bytes per 32-pixel tile (the first core's)"/>
   </extension>
 
+  <!-- Depth and stencil kept across renders: the render stores both at its end to
+       the command's depth_addr (a float per pixel of the 32 x 32-tile padded target)
+       and stencil_addr (a byte per pixel), both required, and loads them first when
+       asked. The order of the pixels in the buffers is the core's. -->
+  <extension name="SGX544_ZLS" id="9" command="render" cores="sgx544">
+    <field name="flags" type="u32" check="mask" mask="0x00000001"
+           doc="Bit 0: load depth and stencil before the tiles render, else start from the background object's"/>
+  </extension>
+
 </powervr_sgx_cmd>
+

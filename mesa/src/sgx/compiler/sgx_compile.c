@@ -8613,6 +8613,12 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: the scheduler's relocation search places every move from scratch, as before (slower, the same code)"},
    {"alltries", SGX_DBG2_ALL_TRIES,
     "USSE2: every way of selecting a program is run, as before, though an earlier one is known to give the same (slower, the same code)"},
+   {"cubepds", SGX_DBG2_CUBE_PDS,
+    "USSE2: a cube map read at a varying is sampled by the PDS, as before (wrong mip levels along triangle edges)"},
+   {"nohelpers", SGX_DBG2_NO_HELPERS,
+    "USSE2: the moves that make a dependent read's coordinate skip a quad's uncovered pixels, as before (wrong mip levels along triangle edges)"},
+   {"nodeptwo", SGX_DBG2_NO_DEP_TWO,
+    "USSE2: two plain texture reads used in arithmetic stay the PDS's, packed U8, as before, not dependent reads that return F32"},
    DEBUG_NAMED_VALUE_END,
 };
 

@@ -29,6 +29,52 @@
 #include "pvrsgx_vm.h"
 
 /*
+ * Depth and stencil kept across renders (ZLS) on the SGX544 (sgx544-a31.md, "Spec answers", Q1;
+ * probable: the SGX545's registers and fields, the stock render kick's words). The host writes
+ * them before each render's 3D, as 0x048c and 0x0490: the render form's microkernel writes none
+ * of them, and a copy transfer writes 0x0480 = 0. The planes' addresses are offsets from
+ * BIF_ZLS_REQ_BASE, 1 MiB aligned; the stencil words keep b0, as the stock's always do.
+ */
+#define SGX544_CR_ZLS_CTL			0x0480
+#define SGX544_CR_ZLS_DEPTH_LOAD		0x0484
+#define SGX544_CR_ZLS_DEPTH_STORE		0x0488
+#define SGX544_CR_ZLS_STENCIL_LOAD		0x048c
+#define SGX544_CR_ZLS_STENCIL_STORE		0x0490
+#define SGX544_ZLS_BASE_MASK			GENMASK(31, 20)
+#define SGX544_ZLS_STENCIL_B0_SHIFT		0	/* in every stock stencil word; meaning unknown */
+#define SGX544_ZLS_STENCIL_B0_FLAG		BIT(SGX544_ZLS_STENCIL_B0_SHIFT)
+#define SGX544_ZLS_CTL_FORCE_LOAD_SHIFT		1
+#define SGX544_ZLS_CTL_FORCE_LOAD_FLAG		BIT(SGX544_ZLS_CTL_FORCE_LOAD_SHIFT)
+#define SGX544_ZLS_CTL_FORCE_STORE_SHIFT	2
+#define SGX544_ZLS_CTL_FORCE_STORE_FLAG		BIT(SGX544_ZLS_CTL_FORCE_STORE_SHIFT)
+#define SGX544_ZLS_CTL_STRIDE_MASK		GENMASK(8, 3)	/* 32-pixel tiles across, less one */
+#define SGX544_ZLS_CTL_TILED_A_SHIFT		12
+#define SGX544_ZLS_CTL_TILED_A_FLAG		BIT(SGX544_ZLS_CTL_TILED_A_SHIFT)
+#define SGX544_ZLS_CTL_STENCIL_LOAD_SHIFT	13
+#define SGX544_ZLS_CTL_STENCIL_LOAD_FLAG	BIT(SGX544_ZLS_CTL_STENCIL_LOAD_SHIFT)
+#define SGX544_ZLS_CTL_DEPTH_LOAD_SHIFT		14
+#define SGX544_ZLS_CTL_DEPTH_LOAD_FLAG		BIT(SGX544_ZLS_CTL_DEPTH_LOAD_SHIFT)
+#define SGX544_ZLS_CTL_TILED_B_SHIFT		16
+#define SGX544_ZLS_CTL_TILED_B_FLAG		BIT(SGX544_ZLS_CTL_TILED_B_SHIFT)
+#define SGX544_ZLS_CTL_STENCIL_STORE_SHIFT	17
+#define SGX544_ZLS_CTL_STENCIL_STORE_FLAG	BIT(SGX544_ZLS_CTL_STENCIL_STORE_SHIFT)
+#define SGX544_ZLS_CTL_DEPTH_STORE_SHIFT	18
+#define SGX544_ZLS_CTL_DEPTH_STORE_FLAG		BIT(SGX544_ZLS_CTL_DEPTH_STORE_SHIFT)
+#define SGX544_ZLS_CTL_B20_SHIFT		20	/* in every stock word; meaning unknown */
+#define SGX544_ZLS_CTL_B20_FLAG			BIT(SGX544_ZLS_CTL_B20_SHIFT)
+/* No ZLS: control 0 (as a copy transfer writes it), the stencil words the stock's 1. */
+#define SGX544_ZLS_CTL_OFF_VAL			0
+#define SGX544_ZLS_CTL_FIXED_MASK		(SGX544_ZLS_CTL_TILED_A_FLAG | \
+						 SGX544_ZLS_CTL_TILED_B_FLAG | \
+						 SGX544_ZLS_CTL_B20_FLAG)
+#define SGX544_ZLS_CTL_STORE_MASK		(SGX544_ZLS_CTL_FORCE_STORE_FLAG | \
+						 SGX544_ZLS_CTL_STENCIL_STORE_FLAG | \
+						 SGX544_ZLS_CTL_DEPTH_STORE_FLAG)
+#define SGX544_ZLS_CTL_LOAD_MASK		(SGX544_ZLS_CTL_FORCE_LOAD_FLAG | \
+						 SGX544_ZLS_CTL_STENCIL_LOAD_FLAG | \
+						 SGX544_ZLS_CTL_DEPTH_LOAD_FLAG)
+
+/*
  * A transfer is a 3D-only render: the background object covers the
  * destination, its pixel program samples the source and its end-of-tile
  * program writes the destination, all client memory. The
@@ -133,6 +179,15 @@ int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *
 		e = kobj_cpu(x->empty_rgn);
 		memset(e, 0, SGX544_RGN_EMPTY_BYTES);
 		e[0] = SGX544_RGN_EMPTY_W0;
+		if (pvrsgx_transfer_sgx544_vis()) {
+			err = pvrsgx_kobj_new(sdev, &x->vis, PVRSGX_KRANGE_TADATA,
+					      PVRSGX_SGX544_VIS_PAGES * PVRSGX_SGX544_VIS_PAGE_BYTES,
+					      0, ctx->vm);
+			if (err)
+				goto fail;
+			x->vis->transfer = true;
+			memset(kobj_cpu(x->vis), 0, PVRSGX_SGX544_VIS_PAGES * PVRSGX_SGX544_VIS_PAGE_BYTES);
+		}
 	}
 
 	/* The words a transfer context needs; the rest stays zero. */
@@ -159,6 +214,8 @@ void pvrsgx_transfer_ctx_fini(struct pvrsgx_device *sdev, struct pvrsgx_context 
 	sent = READ_ONCE(x->sent);
 	if (x->empty_rgn)
 		pvrsgx_kobj_drop_sent(sdev, &x->empty_rgn, sent);
+	if (x->vis)
+		pvrsgx_kobj_drop_sent(sdev, &x->vis, sent);
 	pvrsgx_kobj_drop_sent(sdev, &x->hwctx, sent);
 	pvrsgx_kobj_drop_sent(sdev, &x->done, sent);
 	pvrsgx_kobj_drop_sent(sdev, &x->ccbctl, sent);
@@ -230,9 +287,9 @@ static void ta_step(struct pvrsgx_sgx544_ta_scene *s, enum pvrsgx_sgx544_ta_step
 }
 
 /* A macrotile's side in tiles, for @tiles in a grid of @grid. */
-static u32 sgx544_mt_side(u32 tiles, u32 grid)
+static u32 sgx544_mt_side(u32 tiles, u32 grid, u32 align)
 {
-	return round_up(DIV_ROUND_UP(tiles, grid), PVRSGX_SGX544_MT_SIDE_ALIGN);
+	return round_up(DIV_ROUND_UP(tiles, grid), align);
 }
 
 /* A boundary register: the 2 x 2 grid's one boundary three times, or the 4 x 4's three. */
@@ -246,13 +303,16 @@ static u32 sgx544_mtile(u32 side, u32 grid)
 	       FIELD_PREP(PVRSGX_SGX544_MTILE_THIRD_MASK, third);
 }
 
-void pvrsgx_sgx544_tiling(u32 tiles_x, u32 tiles_y, struct pvrsgx_sgx544_tiling *t)
+void pvrsgx_sgx544_tiling(u32 tiles_x, u32 tiles_y, u32 samples, struct pvrsgx_sgx544_tiling *t)
 {
+	u32 align = samples > 1 ? PVRSGX_SGX544_MT_SIDE_ALIGN_MS : PVRSGX_SGX544_MT_SIDE_ALIGN;
+
+	t->split = samples > 1 ? PVRSGX_SGX544_MS_SPLIT : 1;
 	t->grid = tiles_x * tiles_y >= PVRSGX_SGX544_MT_GRID_LARGE_MIN_TILES ?
 		  PVRSGX_SGX544_MT_GRID_LARGE : PVRSGX_SGX544_MT_GRID_SMALL;
-	t->mt_x = sgx544_mt_side(tiles_x, t->grid);
-	t->mt_y = sgx544_mt_side(tiles_y, t->grid);
-	t->entries = t->grid * t->mt_x * t->grid * t->mt_y;
+	t->mt_x = sgx544_mt_side(tiles_x, t->grid, align);
+	t->mt_y = sgx544_mt_side(tiles_y, t->grid, align);
+	t->entries = t->grid * t->mt_x * t->split * t->grid * t->mt_y * t->split;
 	t->mtile_x = sgx544_mtile(t->mt_x, t->grid) |
 		     (t->grid == PVRSGX_SGX544_MT_GRID_LARGE ? PVRSGX_SGX544_MTILE_GRID_LARGE_FLAG : 0);
 	t->mtile_y = sgx544_mtile(t->mt_y, t->grid);
@@ -260,12 +320,12 @@ void pvrsgx_sgx544_tiling(u32 tiles_x, u32 tiles_y, struct pvrsgx_sgx544_tiling 
 }
 
 int pvrsgx_sgx544_ta_plan(struct pvrsgx_sgx544_ta_scene *s, const u64 *vdm, u32 nkicks,
-			  u64 region_headers, u32 core_stride, u32 tiles_x, u32 tiles_y)
+			  u64 region_headers, u32 core_stride, u32 tiles_x, u32 tiles_y, u32 samples)
 {
 	memset(s, 0, sizeof(*s));
 	if (!nkicks || nkicks > PVRSGX_SGX544_MAX_TA_KICKS || !tiles_x || !tiles_y)
 		return -EINVAL;
-	pvrsgx_sgx544_tiling(tiles_x, tiles_y, &s->tiling);
+	pvrsgx_sgx544_tiling(tiles_x, tiles_y, samples, &s->tiling);
 	/*
 	 * Each core's array apart from the last's, every tile of the macrotile
 	 * grid in each (sgx544-a31.md, "Twenty-seventh round", round 32).
@@ -347,10 +407,19 @@ int pvrsgx_transfer_sgx544_from_render(const struct pvrsgx_cmd_render_all *r, u6
 
 	if (!(r_present & BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_RENDER)) || !width || !height)
 		return -EINVAL;
-	/* No ZLS and no depth bias are programmed on this core yet. */
-	if (r->base.depth_addr || r->base.stencil_addr || r->base.depth_bias_units ||
-	    r->base.depth_bias_factor_f32)
+	/* No depth bias is programmed on this core yet. */
+	if (r->base.depth_bias_units || r->base.depth_bias_factor_f32)
 		return -EOPNOTSUPP;
+	/*
+	 * Depth and stencil only with the ZLS extension, and then both: its stencil words must point
+	 * into a buffer before any ZLS bit is set (sgx544-a31.md, "Spec answers", Q1).
+	 */
+	if (!(r_present & BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_ZLS)) &&
+	    (r->base.depth_addr || r->base.stencil_addr))
+		return -EOPNOTSUPP;
+	if ((r_present & BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_ZLS)) &&
+	    (!r->base.depth_addr || !r->base.stencil_addr))
+		return -EINVAL;
 
 	memset(x, 0, sizeof(*x));
 	x->base.head.size = sizeof(x->base);
@@ -375,9 +444,22 @@ int pvrsgx_transfer_sgx544_from_render(const struct pvrsgx_cmd_render_all *r, u6
 	return 0;
 }
 
-/* The RT dataset's size: all an SGX544 render takes from it. */
+/*
+ * SGX544 (default 0 until it has run on the tablet): 4x multisampled renders. 0 reports one sample
+ * a pixel, and a 4x RT dataset is refused.
+ */
+static bool pvrsgx_sgx544_msaa;
+module_param_named(sgx544_msaa, pvrsgx_sgx544_msaa, bool, 0444);
+MODULE_PARM_DESC(sgx544_msaa, "SGX544: 4x multisampled renders (default 0: one sample a pixel)");
+
+u32 pvrsgx_transfer_sgx544_max_samples(void)
+{
+	return READ_ONCE(pvrsgx_sgx544_msaa) ? PVRSGX_SGX544_MS_SAMPLES : 1;
+}
+
+/* The RT dataset's size and samples: all an SGX544 render takes from it. */
 static int sgx544_render_rtds_size(struct drm_file *file, struct pvrsgx_job *job, u32 handle,
-				   u32 *width, u32 *height)
+				   u32 *width, u32 *height, u32 *samples)
 {
 	struct xarray *xa = &to_pvrsgx_file(file)->rtds;
 	struct pvrsgx_rt_dataset *s;
@@ -390,11 +472,12 @@ static int sgx544_render_rtds_size(struct drm_file *file, struct pvrsgx_job *job
 		err = -ENOENT;
 	else if (s->ctx != job->ctx)
 		err = -EINVAL;
-	else if (s->samples > 1)
+	else if (s->samples > pvrsgx_transfer_sgx544_max_samples())
 		err = -EOPNOTSUPP;
 	if (!err) {
 		*width = s->w;
 		*height = s->h;
+		*samples = s->samples;
 	}
 	xa_unlock(xa);
 	return err;
@@ -436,7 +519,8 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 		return -EINVAL;
 	if (!rdef || !kdef || !tdef)
 		return -EOPNOTSUPP;
-	err = sgx544_render_rtds_size(file, job, in->rt_dataset_handle, &width, &height);
+	err = sgx544_render_rtds_size(file, job, in->rt_dataset_handle, &width, &height,
+				      &tj->samples);
 	if (err)
 		return err;
 
@@ -447,6 +531,7 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 	cctx.limits[PVRSGX_CMD_LIMIT_TILES_Y] = XFER_TILES_Y_MAX;
 	cctx.rt_pad_width = round_up(width, BIT(SGX544_RENDER_TILE_LOG2));
 	cctx.rt_pad_height = round_up(height, BIT(SGX544_RENDER_TILE_LOG2));
+	cctx.rt_samples = tj->samples;
 	cctx.mapped = pvrsgx_cmd_mapped;
 	cctx.priv = vm;
 
@@ -473,7 +558,8 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 					    rj->render.sgx544_render.region_headers_addr,
 					    rj->render.sgx544_render.region_headers_core_stride,
 					    DIV_ROUND_UP(width, BIT(SGX544_RENDER_TILE_LOG2)),
-					    DIV_ROUND_UP(height, BIT(SGX544_RENDER_TILE_LOG2)));
+					    DIV_ROUND_UP(height, BIT(SGX544_RENDER_TILE_LOG2)),
+					    tj->samples);
 		if (err)
 			return err;
 		/*
@@ -496,12 +582,37 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 		struct pvrsgx_sgx544_tiling t;
 
 		pvrsgx_sgx544_tiling(DIV_ROUND_UP(width, BIT(SGX544_RENDER_TILE_LOG2)),
-				     DIV_ROUND_UP(height, BIT(SGX544_RENDER_TILE_LOG2)), &t);
+				     DIV_ROUND_UP(height, BIT(SGX544_RENDER_TILE_LOG2)),
+				     tj->samples, &t);
 		if (!pvrsgx_cmd_mapped(vm, rj->render.sgx544_render.region_headers_addr,
 				       (u64)PVRSGX_SGX544_REGION_ENTRY_BYTES * t.entries))
 			return -EINVAL;
 	}
 
+	/* Occlusion queries: the client's buffer, when there are results to give it. */
+	if (present & BIT_ULL(DRM_POWERVR_SGX_EXT_VIS_RESULTS)) {
+		if (!job->ctx->transfer->vis)
+			return -EOPNOTSUPP;
+		err = pvrsgx_render_vis_init(file, job);
+		if (err)
+			return err;
+	}
+	/* Depth and stencil kept (ZLS): the buffers a 1 MiB base reaches, the stride field holding
+	 * the target's tiles across; a 4x buffer is twice as wide and high */
+	if (present & BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_ZLS)) {
+		if (!pvrsgx_transfer_sgx544_zls())
+			return -EOPNOTSUPP;
+		if (!FIELD_FIT(SGX544_ZLS_CTL_STRIDE_MASK,
+			       DIV_ROUND_UP(width, BIT(SGX544_RENDER_TILE_LOG2)) *
+			       (tj->samples > 1 ? PVRSGX_SGX544_MS_SPLIT : 1) - 1))
+			return -EINVAL;
+		err = pvrsgx_check_render(sdev->family->cmds, &rj->render, 1);
+		if (err)
+			return err;
+		tj->zls_depth = rj->render.base.depth_addr;
+		tj->zls_stencil = rj->render.base.stencil_addr;
+		tj->zls_load = rj->render.sgx544_zls.flags & DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_FLAG;
+	}
 	/* The transfer the blit sends, checked by the transfer's own tables. */
 	err = pvrsgx_transfer_sgx544_from_render(&rj->render, present,
 						 rj->nkicks ? &rj->kick[0].base : NULL,
@@ -665,6 +776,8 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 #define   SGX544_XFER_DEALLOC_DONE_VAL		3
 #define SGX544_CR_ISP_RGN_BASE			0x0408	/* the region headers */
 #define SGX544_CR_RGN_ARRAY			0x050c	/* the region array */
+/* Each 3D core's: the occlusion-query results' device address, the same for all (sgx544-a31.md) */
+#define SGX544_CR_VIS_RESULTS_BASE		0x04c0
 #define SGX544_CR_RGN_WALK			0x0510	/* the region array the core walks */
 /*
  * Per-core region arrays (O, the hardware's two-core render; sgx544-a31.md,
@@ -674,8 +787,6 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
  */
 #define SGX544_MASTER_RGN_CORE1			0x4510
 #define SGX544_MASTER_RGN_STRIDE		0x451c
-#define SGX544_XFER_REG_048C			0x048c
-#define SGX544_XFER_REG_0490			0x0490
 #define SGX544_XFER_REG_04CC			0x04cc
 /*
  * 0x04dc, written at every render kick (O, the stock render details' +0x7c;
@@ -690,6 +801,12 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 #define SGX544_CR_04DC_B9_FLAG			BIT(SGX544_CR_04DC_B9_SHIFT)
 #define SGX544_CR_04DC_B10_SHIFT		10	/* no temporaries in any pixel program */
 #define SGX544_CR_04DC_B10_FLAG			BIT(SGX544_CR_04DC_B10_SHIFT)
+#define SGX544_CR_04DC_4X_VAL			SGX544_CR_04DC_B3_FLAG	/* every 4x render seen */
+/* The render's sample positions (PVRSGX_SGX544_SAMPLE_POS_*) */
+#define SGX544_CR_SAMPLE_POS			0x04c8
+/* 0x042c, which the microkernel writes from the command's word 7 (rt_ctl): b1 for a 4x render */
+#define SGX544_CR_042C_4X_SHIFT			1
+#define SGX544_CR_042C_4X_FLAG			BIT(SGX544_CR_042C_4X_SHIFT)
 /* The 3D's copies of the TA's macrotile registers (pvrsgx_sgx544_tiling()). */
 #define SGX544_XFER_MTILE_X			0x0520
 #define SGX544_XFER_MTILE_Y			0x0524
@@ -718,6 +835,154 @@ MODULE_PARM_DESC(probe_04dc, "Bring-up (SGX544): 0x04dc's value at every render,
 static const unsigned int probe_04dc;
 #endif
 
+/*
+ * SGX544: the size of a polygon-offset unit (ISPB b16-20 counts them), a power of two in a signed
+ * byte, relative to the depth's own: a unit is 2^(value + 23) float32 steps at that depth. 0xe9
+ * (-23, the stock driver's), 0xea, 0xeb and 0xf1 gave 1, 2, 4 and 256 steps (tablet 2026-12-20,
+ * sgx_gl21_544 pounits). Ours is 8 steps, a 24-bit buffer's step down to a depth of 1/16: dEQP's
+ * polygon_offset.*_displacement_with_units fail at 1 and 2 steps and pass at 4 and 8. probe_0424
+ * (bring-up builds only) writes another.
+ */
+#define SGX544_CR_DEPTH_BIAS			0x0424
+#define SGX544_DEPTH_BIAS_LOG2_MASK		GENMASK(7, 0)
+#define SGX544_DEPTH_BIAS_LOG2_VAL_STEP		(-23)	/* one float32 step */
+#define SGX544_DEPTH_BIAS_LOG2_VAL_OURS		(SGX544_DEPTH_BIAS_LOG2_VAL_STEP + 3)
+#define SGX544_DEPTH_BIAS_OURS			(SGX544_DEPTH_BIAS_LOG2_VAL_OURS & SGX544_DEPTH_BIAS_LOG2_MASK)
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
+static int probe_0424 = SGX544_DEPTH_BIAS_OURS;
+module_param(probe_0424, int, 0644);
+MODULE_PARM_DESC(probe_0424, "Bring-up (SGX544): 0x0424's value at every render, the size of a polygon-offset unit (default 236, 8 float32 steps; each 1 more doubles it)");
+#else
+static const int probe_0424 = SGX544_DEPTH_BIAS_OURS;
+#endif
+
+/*
+ * SGX544 (default 1): a render's depth and stencil kept across renders
+ * (DRM_POWERVR_SGX_EXT_SGX544_ZLS). 0 offers no such extension, and a
+ * render that sends it is refused.
+ */
+static bool pvrsgx_sgx544_zls = true;
+module_param_named(sgx544_zls, pvrsgx_sgx544_zls, bool, 0444);
+MODULE_PARM_DESC(sgx544_zls, "SGX544: depth and stencil kept across renders (ZLS, default 1; 0: not offered)");
+
+bool pvrsgx_transfer_sgx544_zls(void)
+{
+	return READ_ONCE(pvrsgx_sgx544_zls);
+}
+
+/* The ZLS registers for the render (pvrsgx_transfer_job.zls_depth), or ZLS off. */
+static void sgx544_zls_setup(struct pvrsgx_device *sdev, const struct pvrsgx_transfer_job *tj,
+			     u32 tiles_x)
+{
+	u32 base, ctl;
+
+	if (!tj->zls_depth) {
+		sgx_wr(sdev, SGX544_CR_ZLS_CTL, SGX544_ZLS_CTL_OFF_VAL);
+		sgx_wr(sdev, SGX544_CR_ZLS_STENCIL_LOAD, SGX544_XFER_STOCK_ONE_VAL);
+		sgx_wr(sdev, SGX544_CR_ZLS_STENCIL_STORE, SGX544_XFER_STOCK_ONE_VAL);
+		return;
+	}
+	base = (u32)min(tj->zls_depth, tj->zls_stencil) & SGX544_ZLS_BASE_MASK;
+	ctl = SGX544_ZLS_CTL_FIXED_MASK | SGX544_ZLS_CTL_STORE_MASK |
+	      FIELD_PREP(SGX544_ZLS_CTL_STRIDE_MASK, tiles_x - 1);
+	if (tj->zls_load)
+		ctl |= SGX544_ZLS_CTL_LOAD_MASK;
+	/* the addresses first, the stencil words inside the buffer, then the control */
+	sgx_wr(sdev, SGX_CR_BIF_ZLS_REQ_BASE, base);
+	sgx_wr(sdev, SGX544_CR_ZLS_DEPTH_LOAD, (u32)tj->zls_depth - base);
+	sgx_wr(sdev, SGX544_CR_ZLS_DEPTH_STORE, (u32)tj->zls_depth - base);
+	sgx_wr(sdev, SGX544_CR_ZLS_STENCIL_LOAD,
+	       ((u32)tj->zls_stencil - base) | SGX544_ZLS_STENCIL_B0_FLAG);
+	sgx_wr(sdev, SGX544_CR_ZLS_STENCIL_STORE,
+	       ((u32)tj->zls_stencil - base) | SGX544_ZLS_STENCIL_B0_FLAG);
+	sgx_wr(sdev, SGX544_CR_ZLS_CTL, ctl);
+}
+
+/*
+ * SGX544 (default 1): each render's occlusion-query results, DRM_POWERVR_SGX_EXT_VIS_RESULTS. 0
+ * offers no such extension and leaves 0x04c0 alone.
+ */
+static bool pvrsgx_sgx544_vis = true;
+module_param_named(sgx544_vis, pvrsgx_sgx544_vis, bool, 0444);
+MODULE_PARM_DESC(sgx544_vis, "SGX544: occlusion-query results (default 1; 0: not offered, and their register left alone)");
+
+bool pvrsgx_transfer_sgx544_vis(void)
+{
+	return READ_ONCE(pvrsgx_sgx544_vis);
+}
+
+/*
+ * Bring-up (SGX544): with probe_vis_log every render takes all of the context's result pages as one
+ * buffer, filled with a guard pattern, and the words that changed are logged after it, for a draw
+ * that names an index past the ones seen (Mesa's SGX544_PROBE_VIS_INDEX). The clients' results
+ * mean nothing then. One render at a time (sgx544_overlap=0).
+ */
+#define SGX544_VIS_PROBE_WORDS	(PVRSGX_SGX544_VIS_PAGES * PVRSGX_SGX544_VIS_PAGE_BYTES / sizeof(u32))
+#define SGX544_VIS_PROBE_GUARD_VAL	0xa5a5a5a5u
+#define SGX544_VIS_PROBE_LOG_WORDS	16u
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
+static bool probe_vis_log;
+module_param(probe_vis_log, bool, 0444);
+MODULE_PARM_DESC(probe_vis_log, "Bring-up (SGX544): fill the occlusion-query results with a guard pattern before each render and log the words it changed (default 0)");
+#else
+static const bool probe_vis_log;
+#endif
+
+static void sgx544_vis_probe_log(const struct pvrsgx_job *job)
+{
+	const u32 *w = kobj_cpu(job->ctx->transfer->vis);
+	u32 changed = 0;
+
+	for (u32 i = 0; i < SGX544_VIS_PROBE_WORDS; i++) {
+		if (w[i] == SGX544_VIS_PROBE_GUARD_VAL)
+			continue;
+		if (changed++ < SGX544_VIS_PROBE_LOG_WORDS)
+			drm_info(&job->ctx->sdev->base, "vis probe: word %u = 0x%08x\n", i, w[i]);
+	}
+	drm_info(&job->ctx->sdev->base, "vis probe: %u of %u words changed\n", changed,
+		 (u32)SGX544_VIS_PROBE_WORDS);
+}
+
+static u32 *sgx544_vis_page(const struct pvrsgx_job *job)
+{
+	return (u32 *)kobj_cpu(job->ctx->transfer->vis) +
+	       job->transfer.vis_page * (PVRSGX_SGX544_VIS_PAGE_BYTES / sizeof(u32));
+}
+
+/*
+ * The render's page of results, cleared, to both cores: a draw of a query (its ISP A word) writes 1
+ * to its index's word when a sample passes, and neither core writes a 0 over that. Every render has
+ * one, with a query or not, as 0x04c0 would otherwise name an earlier render's page.
+ */
+static void sgx544_vis_setup(struct pvrsgx_job *job)
+{
+	struct pvrsgx_device *sdev = job->ctx->sdev;
+	struct pvrsgx_transfer_ctx *x = job->ctx->transfer;
+	u32 va;
+
+	if (!x->vis)
+		return;
+	if (probe_vis_log) {
+		job->transfer.vis_page = 0;
+		memset32(kobj_cpu(x->vis), SGX544_VIS_PROBE_GUARD_VAL, SGX544_VIS_PROBE_WORDS);
+	} else {
+		job->transfer.vis_page = x->vis_next++ % PVRSGX_SGX544_VIS_PAGES;
+		memset(sgx544_vis_page(job), 0, PVRSGX_SGX544_VIS_PAGE_BYTES);
+	}
+	/* Cleared in memory before the render that writes it starts. */
+	wmb();
+	va = kobj_va(x->vis) + job->transfer.vis_page * PVRSGX_SGX544_VIS_PAGE_BYTES;
+	for (u32 c = 0; c < sdev->num_cores; c++)
+		sgx_wr_core(sdev, c, SGX544_CR_VIS_RESULTS_BASE, va);
+}
+
+void pvrsgx_transfer_sgx544_vis_read(const struct pvrsgx_job *job, u32 *counts)
+{
+	if (probe_vis_log)
+		sgx544_vis_probe_log(job);
+	memcpy(counts, sgx544_vis_page(job), PVRSGX_VIS_COUNTERS * sizeof(*counts));
+}
+
 /* A render with per-core arrays: its per-frame buffer for each core's 0x050c, else 0. */
 static u32 sgx544_frame_3d(const struct pvrsgx_job *job)
 {
@@ -732,15 +997,17 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 	struct pvrsgx_device *sdev = job->ctx->sdev;
 	const struct drm_powervr_sgx_cmd_transfer *t = &job->transfer.xfer.base;
 	struct pvrsgx_sgx544_tiling tiling;
+	bool ms = job->transfer.samples > 1;
 	u32 rgn;
 
 	if (!pvrsgx_transfer_sgx544_render(job))
 		return;
 	pvrsgx_sgx544_tiling(t->last_tile_x - t->first_tile_x + 1, t->last_tile_y - t->first_tile_y + 1,
-			     &tiling);
+			     job->transfer.samples, &tiling);
 	/* The region headers and the array the core walks, all at the headers. */
 	rgn = (u32)job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
 
+	sgx544_vis_setup(job);
 	sgx_wr(sdev, SGX544_CR_ISP_RGN_BASE, rgn);
 	if (!sgx544_frame_3d(job)) {
 		/*
@@ -770,10 +1037,14 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 	}
 	if (!job->transfer.dpm_committed)
 		sgx_wr(sdev, SGX544_XFER_DEALLOC_3D, SGX544_XFER_DEALLOC_DONE_VAL);
-	sgx_wr(sdev, SGX544_XFER_REG_048C, SGX544_XFER_STOCK_ONE_VAL);
-	sgx_wr(sdev, SGX544_XFER_REG_0490, SGX544_XFER_STOCK_ONE_VAL);
+	sgx544_zls_setup(sdev, &job->transfer,
+			 (t->last_tile_x - t->first_tile_x + 1) * tiling.split);
 	sgx_wr(sdev, SGX544_XFER_REG_04CC, SGX544_XFER_STOCK_04CC_VAL);
-	sgx_wr(sdev, SGX544_CR_04DC, probe_04dc ? probe_04dc : SGX544_CR_04DC_DEFAULT_VAL);
+	sgx_wr(sdev, SGX544_CR_04DC, probe_04dc ? probe_04dc :
+	       ms ? SGX544_CR_04DC_4X_VAL : SGX544_CR_04DC_DEFAULT_VAL);
+	sgx_wr(sdev, SGX544_CR_SAMPLE_POS,
+	       ms ? PVRSGX_SGX544_SAMPLE_POS_4X_VAL : PVRSGX_SGX544_SAMPLE_POS_1X_VAL);
+	sgx_wr(sdev, SGX544_CR_DEPTH_BIAS, (u32)READ_ONCE(probe_0424));
 	sgx_wr(sdev, SGX544_XFER_MTILE_X, tiling.mtile_x);
 	sgx_wr(sdev, SGX544_XFER_MTILE_Y, tiling.mtile_y);
 	sgx_wr(sdev, SGX544_XFER_MT_TILES, tiling.mt_tiles);
@@ -834,7 +1105,11 @@ void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6])
 		 */
 		cmd->ipfmisc = XFER_IPFMISC_PASS15_VAL | XFER_IPFMISC_PROCESS_EMPTY_FLAG;
 		cmd->rgn_base = job->transfer.xfer.sgx544_transfer_regions.region_headers_addr;
-		cmd->rt_ctl = 0;		/* word 7: no bit 31 */
+		/* word 7, 0x042c: no bit 31 */
+		cmd->rt_ctl = job->transfer.samples > 1 ? SGX544_CR_042C_4X_FLAG : 0;
+		/* word 8, 0x88 at 1x: the sample positions, as 0x04c8 (inferred) */
+		if (job->transfer.samples > 1)
+			cmd->rt_flags = PVRSGX_SGX544_SAMPLE_POS_4X_VAL;
 		cmd->first_tile = 0;		/* word 12: tile range (0,0) */
 		cmd->last_tile = 0;		/* word 13: tile range (0,0) */
 		cmd->frame_3d = sgx544_frame_3d(job);

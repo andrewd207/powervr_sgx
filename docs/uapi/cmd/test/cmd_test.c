@@ -400,11 +400,13 @@ static void test_sgx544(void)
 	u64 present;
 
 	EXPECT_EQ(c->va_bits, 32, "the SGX544's address bits");
-	EXPECT_EQ(c->max_samples, 1, "the SGX544's samples are unknown: 1");
+	EXPECT_EQ(c->max_samples, 4, "the SGX544 renders 4x");
 	EXPECT_EQ(c->cmds[PVRSGX_CMD_RENDER]->supported, 1, "the SGX544 render");
 	EXPECT_EQ(c->cmds[PVRSGX_CMD_TA_KICK]->supported, 1, "the SGX544 TA kick");
 	EXPECT_EQ(pvrsgx_cmd_ext_mask(c->cmds[PVRSGX_CMD_RENDER]),
-		  BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_RENDER), "the SGX544 render extension");
+		  BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_RENDER) |
+		  BIT_ULL(DRM_POWERVR_SGX_EXT_VIS_RESULTS) |
+		  BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_ZLS), "the SGX544 render extensions");
 	EXPECT_EQ(pvrsgx_cmd_ext_mask(c->cmds[PVRSGX_CMD_TA_KICK]), 0, "no SGX544 kick extension");
 	EXPECT_EQ(def->supported, 1, "the SGX544 transfer");
 	EXPECT_EQ(pvrsgx_cmd_ext_mask(def),
@@ -426,6 +428,10 @@ static void test_sgx544_render(void)
 		.base.name = DRM_POWERVR_SGX_EXT_SGX544_RENDER,
 		.bg_block_addr = 0x3e000200,
 		.region_headers_addr = 0x3e001000,
+	};
+	struct drm_powervr_sgx_ext_sgx544_zls z = {
+		.base.name = DRM_POWERVR_SGX_EXT_SGX544_ZLS,
+		.flags = DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_FLAG,
 	};
 	struct drm_powervr_sgx_cmd_ta_kick k = { .head.size = sizeof(k), .vdm_base = 0x3e002000 };
 	struct pvrsgx_cmd_render_all all;
@@ -453,6 +459,15 @@ static void test_sgx544_render(void)
 	e.bg_block_addr = 0x3e000200;
 	e.region_headers_addr = 0;
 	EXPECT_EQ(submit_render(c, def, &r, &all), -EINVAL, "no region headers");
+	e.region_headers_addr = 0x3e001000;
+	e.base.next = UPTR(&z);
+	EXPECT_EQ(submit_render(c, def, &r, &all), 0, "depth and stencil kept");
+	EXPECT_EQ(all.sgx544_zls.flags, DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_FLAG, "and loaded");
+	z.flags = DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_FLAG << 1;
+	EXPECT_EQ(submit_render(c, def, &r, &all), -EINVAL, "an unknown ZLS flag");
+	z.flags = 0;
+	z._padding_14 = 1;
+	EXPECT_EQ(submit_render(c, def, &r, &all), -EINVAL, "ZLS padding in use");
 
 	EXPECT_EQ(pvrsgx_cmd_copy(kdef, UPTR(&k), &kall, &present), 0, "an SGX544 TA kick copies");
 	EXPECT_EQ(pvrsgx_cmd_check(c, kdef, &x, &kall, present), 0, "its checks");

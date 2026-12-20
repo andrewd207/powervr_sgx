@@ -20,8 +20,10 @@
 #include "util/u_atomic.h"
 #include "sgx_context.h"
 #include "sgx_core.h"
+#include "sgx_disk_cache.h"
 #include "sgx_resource.h"
 #include "sgx_screen.h"
+#include "sgx_texture.h"
 
 /* A fence: the renders submitted before it, up to its kick number (renders
  * finish in order).  Waiting for idle here made the swap's throttle (DRI
@@ -83,6 +85,7 @@ dump_zls(struct sgx_context *ctx)
    if (!zs || !sgxws_bo_valid(&zs->zls) || !zs->zls.map)
       return;
    sgxws_wait_idle(ctx->hw, 2000);
+   sgx_resource_zls_unflatten(zs);
    snprintf(name, sizeof(name), "/tmp/sgx-zls-%03u-%ux%u-%s-s%u.bin", n++,
             zs->zls_w, zs->zls_h, util_format_short_name(zs->base.format),
             zs->zls_samples ? zs->zls_samples
@@ -104,6 +107,7 @@ sgx_flush_frame(struct sgx_context *ctx)
 
    uint64_t t;
 
+   sgx_disk_cache_frame(screen);
    if (!sgx_recording(ctx))
       return;
    t = ctx->stats.on || (sgx_drv_debug & SGX_DEBUG_HOST_TIME) ? os_time_get_nano() : 0;
@@ -111,6 +115,7 @@ sgx_flush_frame(struct sgx_context *ctx)
    /* SGX_DEBUG=serial: wait for every frame's render (as before frames
     * overlapped) */
    e = sgxws_flush(ctx->hw, (sgx_drv_debug & SGX_DEBUG_SERIAL) ? 2000 : 0);
+   sgx_tex544_retired_reap(screen, false);
    sgx_check_reset(ctx);
    if (sgx_drv_debug & SGX_DEBUG_ZLS_DUMP)
       dump_zls(ctx);
@@ -212,14 +217,21 @@ sgx_stats_report(struct sgx_context *ctx)
    fprintf(
       stderr,
       "sgx stats %.1f s: %.1f FPS, %u flushes (%u for texture writes, %u rings full), %u draws, "
-      "%u vertices, %u texture writes (spare copies %llu KiB); ms: draw %.0f, flush+wait %.0f, texture %.0f, compile %.0f\n",
+      "%u vertices, %u texture writes (spare copies %llu KiB); ms: draw %.0f, flush+wait %.0f, texture %.0f, sampled copies %.0f, compile %.0f\n",
       dt * 1e-9, ctx->stats.frames / (dt * 1e-9), ctx->stats.flushes,
       ctx->stats.tex_flushes, ws.room_flushes, ctx->stats.draws,
       ctx->stats.verts, ctx->stats.tex_writes,
       (unsigned long long)(p_atomic_read(&sgx_screen(ctx->base.screen)->spare_bytes) >> 10),
       ctx->stats.draw_ns * ms,
-      ctx->stats.flush_ns * ms, ctx->stats.tex_ns * ms,
+      ctx->stats.flush_ns * ms, ctx->stats.tex_ns * ms, ctx->stats.tex_copy_ns * ms,
       ctx->stats.compile_ns * ms);
+   if (ctx->stats.tex_copy_fresh || ctx->stats.tex_copy_reused || ctx->stats.tex_copy_waits)
+      fprintf(stderr,
+              "sgx stats: copies queued renders read: %u replaced by new memory, %u by idle copies, "
+              "%u waited for; held %u KiB, at most %u KiB\n",
+              ctx->stats.tex_copy_fresh, ctx->stats.tex_copy_reused, ctx->stats.tex_copy_waits,
+              (unsigned)(sgx_screen(ctx->base.screen)->tex544_retired_bytes >> 10),
+              (unsigned)(sgx_screen(ctx->base.screen)->tex544_retired_peak >> 10));
    fprintf(stderr,
            "sgx stats: USSE2 programs made again for new uniform values: %u compiled (%.1f ms), "
            "%u patched (%.1f ms), %u probe compiles (%.1f ms), %u check failures, %u made for "

@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "util/u_math.h"
+
 #include "sgx_tex544.h"
 
 static int failures;
@@ -426,10 +428,10 @@ test_refused(void)
 {
    struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_R8G8B8A8_UNORM);
    struct sgx544_tex_state s =
-      STATE(PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_WRAP_REPEAT, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0);
+      STATE(PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER, PIPE_TEX_WRAP_REPEAT, 0, 0, PIPE_TEX_MIPFILTER_NONE, 0);
    uint32_t t[SGX544_TEX_WORDS];
 
-   CHECK(!sgx544_tex_words_raw(&f, 16, 16, &s, BASE_VA, t), "a border wrap has a word");
+   CHECK(!sgx544_tex_words_raw(&f, 16, 16, &s, BASE_VA, t), "a mirrored border clamp has a word");
    s.wrap_s = PIPE_TEX_WRAP_REPEAT;
    CHECK(!sgx544_tex_words_raw(&f, SGX544_T1_SIZE_MAX + 1, 16, &s, BASE_VA, t),
          "a size past T1 has a word");
@@ -444,7 +446,8 @@ test_refused(void)
          !sgx544_tex_raw_is_colour(PIPE_FORMAT_R8G8B8A8_UNORM) &&
          !sgx544_tex_raw_is_colour(PIPE_FORMAT_R8G8B8X8_UNORM),
          "which formats a plain read may pass through");
-   CHECK(!sgx544_tex_format(PIPE_FORMAT_Z24_UNORM_S8_UINT, NULL), "depth is not a texture here");
+   CHECK(!sgx544_tex_format(PIPE_FORMAT_Z16_UNORM, NULL) && !sgx544_tex_format(PIPE_FORMAT_Z32_FLOAT, NULL),
+         "only 24-bit depth is a texture here");
 }
 
 /* an sRGB format has its linear twin's texture words; the shader decodes the
@@ -517,6 +520,48 @@ test_pipe_state(void)
    view.u.tex.last_level = 4;
    CHECK(sgx544_tex_words(&view, &ss, BASE_VA, t), "no words");
    CHECK(t[1] == 0x0c003003, "level 2: T1 %#x", t[1]);
+}
+
+/* a 24-bit depth texture: its word read as an 8888 texel, B, G, R, A (the depth's bytes from
+ * low to high), never filtered: LINEAR and the LINEAR mip filter become NEAREST */
+static void
+test_z24(void)
+{
+   struct pipe_resource res = {
+      .format = PIPE_FORMAT_Z24X8_UNORM, .width0 = 16, .height0 = 16, .depth0 = 1,
+      .array_size = 1, .last_level = 4, .target = PIPE_TEXTURE_2D,
+   };
+   struct pipe_sampler_view view = {.texture = &res, .format = PIPE_FORMAT_Z24X8_UNORM,
+                                    .target = PIPE_TEXTURE_2D};
+   struct pipe_sampler_state lin = {
+      .wrap_s = PIPE_TEX_WRAP_REPEAT, .wrap_t = PIPE_TEX_WRAP_REPEAT,
+      .min_img_filter = PIPE_TEX_FILTER_LINEAR, .mag_img_filter = PIPE_TEX_FILTER_LINEAR,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR,
+   };
+   struct pipe_sampler_state near = lin;
+   struct sgx544_tex_fmt f, rgba;
+   uint32_t t[SGX544_TEX_WORDS], tn[SGX544_TEX_WORDS];
+
+   CHECK(sgx544_tex_format(PIPE_FORMAT_Z24X8_UNORM, &f) &&
+         sgx544_tex_format(PIPE_FORMAT_Z24_UNORM_S8_UINT, NULL) &&
+         sgx544_tex_format(PIPE_FORMAT_B8G8R8A8_UNORM, &rgba) && !memcmp(&f, &rgba, sizeof(f)),
+         "Z24 has the 8888 words");
+   CHECK(sgx544_tex_is_z24(PIPE_FORMAT_Z24X8_UNORM) && sgx544_tex_is_z24(PIPE_FORMAT_Z24_UNORM_S8_UINT) &&
+         !sgx544_tex_is_z24(PIPE_FORMAT_B8G8R8A8_UNORM), "which formats are 24-bit depth");
+   CHECK(sgx544_tex_bgr_order(PIPE_FORMAT_Z24X8_UNORM), "Z24 reads as B, G, R, A");
+   CHECK(sgx544_tex_format(PIPE_FORMAT_R16G16B16A16_FLOAT, &f) && f.unit_bytes == 8 &&
+         sgx544_tex_format(PIPE_FORMAT_L16A16_FLOAT, &f) && f.unit_bytes == 4 &&
+         sgx544_tex_format(PIPE_FORMAT_L16_FLOAT, &f) && f.unit_bytes == 2 &&
+         sgx544_tex_format(PIPE_FORMAT_A16_FLOAT, &f) && f.unit_bytes == 2,
+         "the half-float texel sizes");
+   CHECK(sgx544_tex_is_float(PIPE_FORMAT_R16G16B16A16_FLOAT) &&
+         !sgx544_tex_is_float(PIPE_FORMAT_B8G8R8A8_UNORM), "which formats are half floats");
+   near.min_img_filter = near.mag_img_filter = PIPE_TEX_FILTER_NEAREST;
+   near.min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
+   view.u.tex.last_level = 4;
+   CHECK(sgx544_tex_words(&view, &lin, BASE_VA, t) && sgx544_tex_words(&view, &near, BASE_VA, tn),
+         "no words");
+   CHECK(!memcmp(t, tn, sizeof(t)), "LINEAR on depth: T0 %#x, NEAREST T0 %#x", t[0], tn[0]);
 }
 
 /* the sampler view swizzle: an X8 colour format's X byte reads as alpha in the sampler, and
@@ -644,6 +689,276 @@ test_ints_as_floats(void)
    CHECK(sgx544_ints_as_floats_ok(false), "another core refused its integers as floats");
 }
 
+/* ---- the block encoder against the texel-by-texel one ---- */
+
+#define RAND_SEED          0x2545f491u
+#define SMALL_SIZE_MAX     20u  /* whole levels of every size up to here */
+#define SMALL_BOX_SIZE_MAX 10u  /* every box of every size up to here */
+#define STRIDE_EXTRA_BYTES 5u   /* source rows further apart than the level is wide */
+#define GUARD_BYTES        64u  /* after the level: no write may reach them */
+#define LARGE_BOXES        40u
+
+static uint32_t rand_state = RAND_SEED;
+
+static uint32_t
+rnd(void)
+{
+   rand_state ^= rand_state << 13;
+   rand_state ^= rand_state >> 17;
+   rand_state ^= rand_state << 5;
+   return rand_state;
+}
+
+static void
+rnd_fill(uint8_t *p, size_t n)
+{
+   for (size_t i = 0; i < n; i++)
+      p[i] = (uint8_t)(rnd() >> 11);
+}
+
+static unsigned long n_encodes;
+
+/* the box by both encoders into the same random memory: every byte must agree, those outside the
+ * box and after the level too */
+static bool
+same_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, const uint8_t *lin, size_t stride,
+         const uint8_t *before, uint8_t *a, uint8_t *b, unsigned x0, unsigned y0, unsigned x1,
+         unsigned y1)
+{
+   size_t bytes = sgx544_tex_level_bytes(f, w, h) + GUARD_BYTES;
+
+   memcpy(a, before, bytes);
+   memcpy(b, before, bytes);
+   sgx544_tex_encode_box_ref(f, w, h, a, lin, stride, x0, y0, x1, y1);
+   sgx544_tex_encode_box(f, w, h, b, lin, stride, x0, y0, x1, y1);
+   n_encodes++;
+   return !memcmp(a, b, bytes);
+}
+
+/* a level of w x h: the whole of it, and all its boxes or n_boxes random ones */
+static void
+compare_level(enum pipe_format format, unsigned w, unsigned h, bool every_box, unsigned n_boxes)
+{
+   struct sgx544_tex_fmt f = fmt(format);
+   size_t stride = (size_t)sgx544_tex_units_w(&f, w) * f.unit_bytes + STRIDE_EXTRA_BYTES;
+   size_t lin_bytes = stride * sgx544_tex_units_h(&f, h);
+   size_t bytes = sgx544_tex_level_bytes(&f, w, h) + GUARD_BYTES;
+   uint8_t *lin = malloc(lin_bytes), *before = malloc(bytes), *a = malloc(bytes), *b = malloc(bytes);
+
+   rnd_fill(lin, lin_bytes);
+   rnd_fill(before, bytes);
+   CHECK(same_box(&f, w, h, lin, stride, before, a, b, 0, 0, ~0u, ~0u), "format %d %ux%u", format, w, h);
+   for (unsigned x0 = 0; every_box && x0 < w; x0++)
+      for (unsigned y0 = 0; y0 < h; y0++)
+         for (unsigned x1 = x0 + 1; x1 <= w; x1++)
+            for (unsigned y1 = y0 + 1; y1 <= h; y1++)
+               CHECK(same_box(&f, w, h, lin, stride, before, a, b, x0, y0, x1, y1),
+                     "format %d %ux%u box %u,%u to %u,%u", format, w, h, x0, y0, x1, y1);
+   for (unsigned i = 0; i < n_boxes; i++) {
+      unsigned x0 = rnd() % w, y0 = rnd() % h;
+      unsigned x1 = x0 + 1 + rnd() % (w - x0), y1 = y0 + 1 + rnd() % (h - y0);
+
+      CHECK(same_box(&f, w, h, lin, stride, before, a, b, x0, y0, x1, y1),
+            "format %d %ux%u box %u,%u to %u,%u", format, w, h, x0, y0, x1, y1);
+   }
+   /* a box of nothing writes nothing (the reference writes the padding again from itself) */
+   memcpy(b, before, bytes);
+   sgx544_tex_encode_box(&f, w, h, b, lin, stride, ALIGN_POT(w, f.block_w), 0, w, h);
+   sgx544_tex_encode_box(&f, w, h, b, lin, stride, 0, ALIGN_POT(h, f.block_h), w, h);
+   CHECK(!memcmp(b, before, bytes), "format %d %ux%u: an empty box wrote", format, w, h);
+   free(lin);
+   free(before);
+   free(a);
+   free(b);
+}
+
+/* the mip chains of a texture's faces, each level at its offset, by both encoders */
+static void
+compare_chains(enum pipe_format format, unsigned w0, unsigned h0, unsigned faces)
+{
+   struct sgx544_tex_fmt f = fmt(format);
+   unsigned last = 0;
+
+   while ((w0 >> last) > 1 || (h0 >> last) > 1)
+      last++;
+
+   size_t face_stride = sgx544_tex_face_stride(&f, w0, h0, last), bytes = faces * face_stride;
+   uint8_t *a = malloc(bytes), *b = malloc(bytes);
+
+   rnd_fill(a, bytes);
+   memcpy(b, a, bytes);
+   for (unsigned face = 0; face < faces; face++)
+      for (unsigned l = 0; l <= last; l++) {
+         unsigned w = (w0 >> l) ? w0 >> l : 1, h = (h0 >> l) ? h0 >> l : 1;
+         size_t stride = (size_t)sgx544_tex_units_w(&f, w) * f.unit_bytes;
+         size_t off = face * face_stride + sgx544_tex_level_offset(&f, w0, h0, l);
+         uint8_t *lin = malloc(stride * sgx544_tex_units_h(&f, h));
+
+         rnd_fill(lin, stride * sgx544_tex_units_h(&f, h));
+         sgx544_tex_encode_box_ref(&f, w, h, a + off, lin, stride, 0, 0, ~0u, ~0u);
+         sgx544_tex_encode_box(&f, w, h, b + off, lin, stride, 0, 0, ~0u, ~0u);
+         n_encodes++;
+         free(lin);
+      }
+   CHECK(!memcmp(a, b, bytes), "format %d %ux%u, %u faces, %u levels", format, w0, h0, faces, last + 1);
+   free(a);
+   free(b);
+}
+
+static void
+test_encoders_agree(void)
+{
+   static const struct {
+      unsigned w, h;
+   } large[] = {{64, 64},   {256, 256}, {100, 30}, {30, 100},  {257, 129}, {129, 257}, {1024, 8},
+                {8, 1024}, {4096, 1},  {1, 4096}, {4096, 3},  {2, 2048},  {333, 77},  {4095, 5}};
+   unsigned n_formats = 0;
+
+   for (unsigned fo = 0; fo < PIPE_FORMAT_COUNT; fo++) {
+      if (!sgx544_tex_format(fo, NULL))
+         continue;
+      n_formats++;
+      for (unsigned w = 1; w <= SMALL_SIZE_MAX; w++)
+         for (unsigned h = 1; h <= SMALL_SIZE_MAX; h++)
+            compare_level(fo, w, h, w <= SMALL_BOX_SIZE_MAX && h <= SMALL_BOX_SIZE_MAX,
+                          LARGE_BOXES);
+      for (unsigned i = 0; i < ARRAY_LEN(large); i++)
+         compare_level(fo, large[i].w, large[i].h, false, LARGE_BOXES);
+      compare_chains(fo, 64, 64, SGX544_CUBE_FACES);
+      compare_chains(fo, 16, 16, SGX544_CUBE_FACES);
+      compare_chains(fo, 37, 37, SGX544_CUBE_FACES);
+      compare_chains(fo, 256, 256, 1);
+      compare_chains(fo, 100, 30, 1);
+      compare_chains(fo, 5, 300, 1);
+   }
+   /* (the half floats and the depth formats are in the table this walks) */
+   static const enum pipe_format named[] = {
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_L16A16_FLOAT, PIPE_FORMAT_L16_FLOAT,
+      PIPE_FORMAT_A16_FLOAT,          PIPE_FORMAT_Z24X8_UNORM,  PIPE_FORMAT_Z24_UNORM_S8_UINT,
+   };
+   for (unsigned i = 0; i < ARRAY_LEN(named); i++)
+      CHECK(sgx544_tex_format(named[i], NULL), "format %d has no word", named[i]);
+   CHECK(n_formats >= 23, "%u formats", n_formats);
+   printf("block encoder: %lu encodes of %u formats compared\n", n_encodes, n_formats);
+}
+
+#define SLICES_SIDE_MAX 128u
+#define SLICES_W 5u
+#define SLICES_H 3u
+#define SLICES_D 7u
+
+/* a 3D texture's slices as tiles: every size up to 128 on a side has a grid, the largest no more
+ * than 2048 x 2048; and each tile, its gutter too, holds its slice's texels, the gutter the
+ * opposite edge's, whether the slice is written at once or a texel at a time */
+static void
+test_slices(void)
+{
+   struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_R8G8B8A8_UNORM);
+   struct sgx_slices s;
+   uint32_t src[SLICES_H][SLICES_W];
+
+   for (unsigned w = 1; w <= SLICES_SIDE_MAX; w++)
+      for (unsigned d = 1; d <= SLICES_SIDE_MAX; d++)
+         CHECK(sgx544_tex_slice_grid(w, SLICES_SIDE_MAX, d, &s) && s.cols * s.rows >= d &&
+                  sgx544_tex_slices_w(&s) <= SGX544_T1_SIZE_MAX &&
+                  sgx544_tex_slices_h(&s) <= SGX544_T1_SIZE_MAX,
+               "no grid for %u x %u x %u", w, SLICES_SIDE_MAX, d);
+   sgx544_tex_slice_grid(SLICES_SIDE_MAX, SLICES_SIDE_MAX, SLICES_SIDE_MAX, &s);
+   CHECK(sgx544_tex_slices_bytes(&f, &s) == 2048u * 2048u * BYTES_RGBA, "128 cubed takes %zu bytes",
+         sgx544_tex_slices_bytes(&f, &s));
+   CHECK(!sgx544_tex_slice_grid(4096, 4, 4, &s), "a slice with no room for its gutter has a grid");
+   for (unsigned single = 0; single < 2; single++) {
+      CHECK(sgx544_tex_slice_grid(SLICES_W, SLICES_H, SLICES_D, &s), "no grid");
+      uint8_t *mem = calloc(1, sgx544_tex_slices_bytes(&f, &s));
+      const unsigned pw = sgx544_tex_pad(sgx544_tex_slices_w(&s));
+      const unsigned ph = sgx544_tex_pad(sgx544_tex_slices_h(&s));
+      unsigned wrong = 0;
+
+      for (unsigned z = 0; z < SLICES_D; z++) {
+         for (unsigned y = 0; y < SLICES_H; y++)
+            for (unsigned x = 0; x < SLICES_W; x++)
+               src[y][x] = 1 + x + 16 * y + 256 * z;
+         if (!single)
+            sgx544_tex_encode_slice(&f, &s, z, mem, (const uint8_t *)src, sizeof(src[0]), 0, 0, ~0u,
+                                    ~0u);
+         for (unsigned i = 0; single && i < SLICES_W * SLICES_H; i++)
+            sgx544_tex_encode_slice(&f, &s, z, mem, (const uint8_t *)src, sizeof(src[0]),
+                                    i % SLICES_W, i / SLICES_W, i % SLICES_W + 1, i / SLICES_W + 1);
+      }
+      for (unsigned z = 0; z < SLICES_D; z++) {
+         for (unsigned y = 0; y < SLICES_H + 2; y++) {
+            for (unsigned x = 0; x < SLICES_W + 2; x++) {
+               const unsigned tx = z % s.cols * (SLICES_W + 2) + x;
+               const unsigned ty = z / s.cols * (SLICES_H + 2) + y;
+               uint32_t got;
+
+               memcpy(&got, mem + sgx544_tex_twiddle(tx, ty, pw, ph) * BYTES_RGBA, sizeof(got));
+               wrong += got != 1 + (x + SLICES_W - 1) % SLICES_W +
+                                  16 * ((y + SLICES_H - 1) % SLICES_H) + 256 * z;
+            }
+         }
+      }
+      CHECK(!wrong, "%u texels of the tiles are wrong%s", wrong, single ? ", written singly" : "");
+      free(mem);
+   }
+}
+
+/* a 3D texture's tiles as sgx544_tex_encode_slice writes them, against the block encoder given the
+ * same tiles, gutters and all, as one flat image: every tile's bytes agree, in every format */
+static void
+test_slices_agree(void)
+{
+   unsigned n_formats = 0;
+
+   for (unsigned fo = 0; fo < PIPE_FORMAT_COUNT; fo++) {
+      struct sgx544_tex_fmt f;
+      struct sgx_slices s;
+
+      if (!sgx544_tex_format(fo, &f) || f.etc1)
+         continue;
+      n_formats++;
+      CHECK(sgx544_tex_slice_grid(SLICES_W, SLICES_H, SLICES_D, &s), "no grid");
+
+      const unsigned aw = sgx544_tex_slices_w(&s), ah = sgx544_tex_slices_h(&s);
+      const unsigned tw = SLICES_W + 2 * SGX_SLICE_GUTTER, th = SLICES_H + 2 * SGX_SLICE_GUTTER;
+      const size_t ub = f.unit_bytes, row = SLICES_W * ub, slice = row * SLICES_H;
+      const size_t bytes = sgx544_tex_slices_bytes(&f, &s);
+      uint8_t *src = malloc(slice * SLICES_D), *flat = calloc(ah, aw * ub);
+      uint8_t *a = calloc(1, bytes), *b = calloc(1, bytes);
+      unsigned wrong = 0;
+
+      rnd_fill(src, slice * SLICES_D);
+      for (unsigned z = 0; z < SLICES_D; z++) {
+         const uint8_t *from = src + z * slice;
+         uint8_t *to = flat + (z / s.cols * th * aw + z % s.cols * tw) * ub;
+
+         sgx544_tex_encode_slice(&f, &s, z, a, from, row, 0, 0, ~0u, ~0u);
+         for (unsigned y = 0; y < th; y++)
+            for (unsigned x = 0; x < tw; x++)
+               memcpy(to + (y * aw + x) * ub,
+                      from + (y + SLICES_H - SGX_SLICE_GUTTER) % SLICES_H * row +
+                         (x + SLICES_W - SGX_SLICE_GUTTER) % SLICES_W * ub,
+                      ub);
+      }
+      sgx544_tex_encode_box(&f, aw, ah, b, flat, aw * ub, 0, 0, ~0u, ~0u);
+      for (unsigned y = 0; y < ah; y++)
+         for (unsigned x = 0; x < aw; x++) {
+            const size_t at =
+               sgx544_tex_twiddle(x, y, sgx544_tex_pad(aw), sgx544_tex_pad(ah)) * ub;
+
+            /* (a place past the last slice is nobody's: encode_slice leaves it) */
+            if (y / th * s.cols + x / tw < SLICES_D)
+               wrong += memcmp(a + at, b + at, ub) != 0;
+         }
+      CHECK(!wrong, "format %u: %u texels of the slices differ from the block encoder's", fo, wrong);
+      free(src);
+      free(flat);
+      free(a);
+      free(b);
+   }
+   CHECK(n_formats >= 22, "%u formats", n_formats);
+}
+
 int
 main(void)
 {
@@ -655,6 +970,7 @@ main(void)
    test_twiddle_64x64();
    test_mip_offsets();
    test_round_trip();
+   test_encoders_agree();
    test_rgbx();
    test_pad_edge();
    test_pad_edge();
@@ -664,9 +980,12 @@ main(void)
    test_refused();
    test_srgb_formats();
    test_pipe_state();
+   test_z24();
    test_view_swizzle();
    test_linear_layout();
    test_imported_strided();
+   test_slices();
+   test_slices_agree();
    if (failures) {
       printf("%d failures\n", failures);
       return 1;

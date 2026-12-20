@@ -13,6 +13,7 @@
 
 #include "sgx_prim.h"
 
+#include "pipe/p_defines.h"
 #include "util/u_prim.h"
 
 /* expanded-list indices one primitive instance takes */
@@ -20,6 +21,10 @@
 #define SGX_PRIM_LINE_INDICES     2u
 #define SGX_PRIM_TRIANGLE_INDICES 3u
 #define SGX_PRIM_QUAD_INDICES     6u
+
+/* a quad's vertices, and how far apart a quad strip's quads start */
+#define SGX_PRIM_QUAD_VERTICES    4u
+#define SGX_PRIM_QUAD_STRIP_STEP  2u
 
 /* the most vertices 16-bit indices can name in a piece (0xffff values) */
 #define SGX_PRIM_FIT_MAX_VERTICES 0xffffu
@@ -255,4 +260,85 @@ sgx_prim_piece_fit(const uint32_t *src, unsigned count, unsigned max_indices,
    out.n_verts = n_unique;
    out.compact = true;
    return out;
+}
+/* the outline of the n vertices around, v[0] to v[n - 1], as n lines */
+static unsigned
+prim_outline(const uint32_t *v, unsigned n, uint32_t *out, unsigned at)
+{
+   for (unsigned k = 0; k < n; k++) {
+      if (out) {
+         out[at] = v[k];
+         out[at + 1] = v[(k + 1) % n];
+      }
+      at += SGX_PRIM_LINE_INDICES;
+   }
+   return at;
+}
+
+unsigned
+sgx_prim_edges(enum mesa_prim mode, unsigned count, uint32_t *out)
+{
+   unsigned n = 0;
+
+   if (u_reduced_prim(mode) != MESA_PRIM_TRIANGLES || !prim_list_indices(mode) ||
+       !u_trim_pipe_prim(mode, &count))
+      return 0;
+   const unsigned n_prims = prim_instances(mode, count);
+
+   switch (mode) {
+   case MESA_PRIM_POLYGON:
+      /* one outline through every vertex */
+      for (unsigned k = 0; k < count; k++) {
+         if (out) {
+            out[n] = k;
+            out[n + 1] = (k + 1) % count;
+         }
+         n += SGX_PRIM_LINE_INDICES;
+      }
+      return n;
+   case MESA_PRIM_QUADS:
+   case MESA_PRIM_QUAD_STRIP:
+      for (unsigned p = 0; p < n_prims; p++) {
+         const bool strip = mode == MESA_PRIM_QUAD_STRIP;
+         const uint32_t f = p * (strip ? SGX_PRIM_QUAD_STRIP_STEP : SGX_PRIM_QUAD_VERTICES);
+         /* a strip's quad is 2q, 2q+1, 2q+3, 2q+2 around */
+         const uint32_t v[SGX_PRIM_QUAD_VERTICES] = {f, f + 1, strip ? f + 3 : f + 2,
+                                                     strip ? f + 2 : f + 3};
+
+         n = prim_outline(v, SGX_PRIM_QUAD_VERTICES, out, n);
+      }
+      return n;
+   default:
+      for (unsigned p = 0; p < n_prims; p++) {
+         uint32_t v[SGX_PRIM_TRIANGLE_INDICES];
+
+         for (unsigned k = 0; k < SGX_PRIM_TRIANGLE_INDICES; k++)
+            v[k] = sgx_expanded_vertex(mode, p * SGX_PRIM_TRIANGLE_INDICES + k,
+                                       n_prims * SGX_PRIM_TRIANGLE_INDICES);
+         n = prim_outline(v, SGX_PRIM_TRIANGLE_INDICES, out, n);
+      }
+      return n;
+   }
+}
+
+static int
+offset544_val(float v)
+{
+   /* (written so that a NaN takes the minimum: its conversion is undefined) */
+   if (!(v > SGX544_OFFSET_VAL_MIN))
+      return SGX544_OFFSET_VAL_MIN;
+   return v < SGX544_OFFSET_VAL_MAX ? (int)v : SGX544_OFFSET_VAL_MAX;
+}
+
+bool
+sgx544_polygon_offset(const struct pipe_rasterizer_state *rs, bool polygon, unsigned fill,
+                      int *factor, int *units)
+{
+   const bool on = polygon && (fill == PIPE_POLYGON_MODE_LINE    ? rs->offset_line
+                               : fill == PIPE_POLYGON_MODE_POINT ? rs->offset_point
+                                                                 : rs->offset_tri);
+
+   *factor = on ? offset544_val(rs->offset_scale) : 0;
+   *units = on ? offset544_val(rs->offset_units) : 0;
+   return *factor || *units;
 }

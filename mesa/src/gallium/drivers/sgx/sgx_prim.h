@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "compiler/shader_enums.h"
+#include "pipe/p_state.h"
 
 /* The primitives the hardware doesn't have as lists (fans, quads, quad
  * strips, polygons, line strips and loops), drawn as lists here on the CPU:
@@ -27,6 +28,23 @@ unsigned sgx_expanded_vertex(enum mesa_prim mode, unsigned i, unsigned out_count
  * (sgx_draw544.c).  n is 0 when there are fewer than count's three
  * vertices, so a degenerate strip or fan is skipped. */
 unsigned sgx_prim_expand(enum mesa_prim mode, unsigned count, uint32_t *out);
+
+/* glPolygonMode(GL_LINE): the edges of a filled draw's polygons as a line list's indices, each entry
+ * a vertex of the draw's own count: three lines a triangle (a strip's and a fan's shared edges
+ * too), a quad's or a polygon's outline without the diagonals its triangles have. count is trimmed
+ * to whole primitives. Returns the entries the list has, 0 for a mode that is not filled; out may
+ * be NULL, to count them. */
+unsigned sgx_prim_edges(enum mesa_prim mode, unsigned count, uint32_t *out);
+
+/* The SGX544's glPolygonOffset, per draw: the factor and the units are whole numbers of this range */
+#define SGX544_OFFSET_VAL_MIN (-16)
+#define SGX544_OFFSET_VAL_MAX 15
+
+/* A draw's glPolygonOffset as the SGX544 takes it: each value's fraction dropped, then clamped.
+ * polygon says the draw's source primitives are polygons, fill (PIPE_POLYGON_MODE_*) how they are
+ * drawn: lines and points of their own have no offset. False, and zeros, when nothing is offset. */
+bool sgx544_polygon_offset(const struct pipe_rasterizer_state *rs, bool polygon, unsigned fill,
+                           int *factor, int *units);
 
 /* A draw too long for the hardware's index limit, split into pieces of whole
  * primitives.  A piece is a contiguous range of the draw's expanded index

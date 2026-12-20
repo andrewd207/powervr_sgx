@@ -34,6 +34,13 @@
 #define TILE 16u
 /* how long a sampled copy waits for a submitted render that sampled the old one */
 #define SGX_TEX544_COPY_WAIT_MS 2000u
+/* the most memory kept in sampled copies that newer ones replaced, a process: past it a write
+ * waits for the renders (at 4 frames in flight, 1024x1024 RGBA changed each frame keeps 16 MiB) */
+#define SGX_TEX544_RETIRED_MAX_BYTES (32u << 20)
+/* kicks after its replacement that an idle copy is kept for the next write's use */
+#define SGX_TEX544_RETIRED_KEEP_KICKS 16u
+#define SGX_TEX544_RETIRED_FIRST 16u /* entries the list starts with */
+#define SGX_TEX544_COPY_ALIGN 4096u
 
 bool
 sgx_tbo_format(enum pipe_format format)
@@ -760,6 +767,14 @@ sgx_tex544_layout(const struct pipe_resource *prsc)
           sgx544_tex_format(prsc->format, NULL);
 }
 
+bool
+sgx_tex544_slices(const struct pipe_resource *prsc, struct sgx_slices *s)
+{
+   return sgx_screen(prsc->screen)->core->usse == SGX_USSE2 && prsc->target == PIPE_TEXTURE_3D &&
+          sgx544_tex_format(prsc->format, NULL) &&
+          sgx544_tex_slice_grid(prsc->width0, prsc->height0, prsc->depth0, s);
+}
+
 
 bool
 sgx_tex544_shadowed(const struct pipe_resource *prsc)
@@ -773,13 +788,25 @@ sgx_tex544_shadowed(const struct pipe_resource *prsc)
           sgx544_tex_format(prsc->format, NULL);
 }
 
+/* the hash of a device copy's bytes, for SGX_DEBUG=fprint and nosubmit, which alone read it: it is
+ * a multiplication a byte, from a write-combined mapping, at every write to the texture */
+static uint64_t
+tex_fprint_bytes(const struct sgxws_bo *bo, size_t bytes)
+{
+   if (!bo->map || !(sgx_drv_debug & (SGX_DEBUG_FPRINT | SGX_DEBUG_NOSUBMIT)))
+      return 0;
+   return sgx_fprint_bytes(sgx_fprint_init(), bo->map, bytes);
+}
+
 /* SGX_DEBUG=fprint: a texture the GPU or another device writes gets a marker
  * in the draw hash, not a hash of its bytes */
 static bool
 tex_fprint_is_gpu(const struct sgx_resource *res)
 {
    return res->shared || res->wrapped || res->targeted ||
-          (res->base.bind & PIPE_BIND_RENDER_TARGET);
+          (res->base.bind & PIPE_BIND_RENDER_TARGET) ||
+          /* (its slices are written one by one: the whole is not hashed for each) */
+          res->base.target == PIPE_TEXTURE_3D;
 }
 
 void
@@ -792,10 +819,7 @@ sgx_tex_update_fprint(struct sgx_resource *res)
    else if (tex_fprint_is_gpu(res) || res->content_fprint == SGX_FPRINT_TEX_GPU_WRITTEN)
       res->content_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
    else
-      res->content_fprint = res->bo.map
-                               ? sgx_fprint_bytes(sgx_fprint_init(), res->bo.map,
-                                                  sgx_tex_size(&res->base))
-                               : 0;
+      res->content_fprint = tex_fprint_bytes(&res->bo, sgx_tex_size(&res->base));
 }
 
 void
@@ -806,9 +830,7 @@ sgx_tex_update_cube0_fprint(struct sgx_resource *res, size_t bytes)
    else if (tex_fprint_is_gpu(res) || res->cube0_fprint == SGX_FPRINT_TEX_GPU_WRITTEN)
       res->cube0_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
    else
-      res->cube0_fprint = res->cube0.map
-                             ? sgx_fprint_bytes(sgx_fprint_init(), res->cube0.map, bytes)
-                             : 0;
+      res->cube0_fprint = tex_fprint_bytes(&res->cube0, bytes);
 }
 
 void
@@ -821,8 +843,134 @@ sgx_tex_fprint_inherit(struct sgx_resource *dst, const struct sgx_resource *src)
    dst->cube0_fprint = src->content_fprint;
 }
 
+static void
+retired_drop(struct sgx_screen *screen, unsigned i)
+{
+   screen->tex544_retired_bytes -= screen->tex544_retired[i].bytes;
+   screen->tex544_retired[i] = screen->tex544_retired[--screen->n_tex544_retired];
+}
+
+void
+sgx_tex544_retired_reap(struct sgx_screen *screen, bool all)
+{
+   if (!screen->n_tex544_retired)
+      return;
+   const uint32_t next = screen->hw ? sgxws_next_seq(screen->hw) : 0;
+
+   for (unsigned i = 0; i < screen->n_tex544_retired;) {
+      struct sgx_tex544_retired *r = &screen->tex544_retired[i];
+
+      if (all || !screen->hw ||
+          (next - r->retired_seq > SGX_TEX544_RETIRED_KEEP_KICKS &&
+           sgxws_seq_done(screen->hw, r->seq))) {
+         sgxws_bo_free(screen->dev, &r->bo);
+         retired_drop(screen, i);
+      } else {
+         i++;
+      }
+   }
+   if (all) {
+      free(screen->tex544_retired);
+      screen->tex544_retired = NULL;
+      screen->max_tex544_retired = 0;
+   }
+}
+
+/* room in the list for a copy of bytes: idle ones go first when the limit is in the way */
+static bool
+retired_room(struct sgx_screen *screen, uint32_t bytes)
+{
+   for (unsigned i = 0; i < screen->n_tex544_retired &&
+                        screen->tex544_retired_bytes + bytes > SGX_TEX544_RETIRED_MAX_BYTES;) {
+      struct sgx_tex544_retired *r = &screen->tex544_retired[i];
+
+      if (sgxws_seq_done(screen->hw, r->seq)) {
+         sgxws_bo_free(screen->dev, &r->bo);
+         retired_drop(screen, i);
+      } else {
+         i++;
+      }
+   }
+   if (screen->tex544_retired_bytes + bytes > SGX_TEX544_RETIRED_MAX_BYTES)
+      return false;
+   if (screen->n_tex544_retired == screen->max_tex544_retired) {
+      unsigned max = MAX2(2 * screen->max_tex544_retired, SGX_TEX544_RETIRED_FIRST);
+      struct sgx_tex544_retired *list = realloc(screen->tex544_retired, max * sizeof(*list));
+
+      if (!list)
+         return false;
+      screen->tex544_retired = list;
+      screen->max_tex544_retired = max;
+   }
+   return true;
+}
+
+/* A sampled copy (bo, bytes of it, last read by kick *seq) is about to be written again from
+ * the texture's new contents. Renders queued, or the one being recorded, that read the old ones
+ * keep them: the copy goes to the screen's list, and an idle one from there or new memory takes
+ * its place, so that nothing waits. Only past SGX_TEX544_RETIRED_MAX_BYTES (or without memory)
+ * are the renders waited for, and the copy written in place. */
+static void
+copy_writable(struct sgx_context *ctx, struct sgxws_bo *bo, uint32_t bytes, uint32_t *seq)
+{
+   struct sgx_screen *screen = sgx_screen(ctx->base.screen);
+   struct sgxws_bo fresh = {0};
+   bool idle;
+
+   if (!ctx->hw || !*seq || (sgx_drv_debug & SGX_DEBUG_TEX_COPY_INPLACE))
+      return;
+   simple_mtx_lock(&screen->lock);
+   /* (seq is in the frame being recorded until that has been submitted) */
+   idle = *seq != sgxws_next_seq(ctx->hw) && sgxws_seq_done(ctx->hw, *seq);
+   if (!idle) {
+      for (unsigned i = 0; i < screen->n_tex544_retired; i++) {
+         struct sgx_tex544_retired *r = &screen->tex544_retired[i];
+
+         if (r->bytes == bytes && r->seq != sgxws_next_seq(ctx->hw) &&
+             sgxws_seq_done(ctx->hw, r->seq)) {
+            fresh = r->bo;
+            retired_drop(screen, i);
+            ctx->stats.tex_copy_reused++;
+            break;
+         }
+      }
+      if (!retired_room(screen, bytes)) {
+         if (sgxws_bo_valid(&fresh))
+            sgxws_bo_free(screen->dev, &fresh);
+         memset(&fresh, 0, sizeof(fresh));
+      } else if (!sgxws_bo_valid(&fresh)) {
+         if (sgxws_bo_alloc(screen->dev, &fresh, SGXWS_MEM_TEXTURE, bytes, SGX_TEX544_COPY_ALIGN))
+            memset(&fresh, 0, sizeof(fresh));
+         else
+            ctx->stats.tex_copy_fresh++;
+      }
+      if (sgxws_bo_valid(&fresh)) {
+         screen->tex544_retired[screen->n_tex544_retired++] = (struct sgx_tex544_retired){
+            .bo = *bo, .bytes = bytes, .seq = *seq, .retired_seq = sgxws_next_seq(ctx->hw)};
+         screen->tex544_retired_bytes += bytes;
+         screen->tex544_retired_peak =
+            MAX2(screen->tex544_retired_peak, screen->tex544_retired_bytes);
+         *bo = fresh;
+         idle = true;
+      }
+   }
+   simple_mtx_unlock(&screen->lock);
+   if (!idle) {
+      ctx->stats.tex_copy_waits++;
+      /* (a frame another context recorded goes too: sgxws_flush is the process's) */
+      sgx_flush_frame(ctx);
+      simple_mtx_lock(&screen->lock);
+      if (*seq == sgxws_next_seq(ctx->hw))
+         sgxws_flush(ctx->hw, 0);
+      if (sgxws_wait_seq(ctx->hw, *seq, SGX_TEX544_COPY_WAIT_MS))
+         fprintf(stderr, "sgx: a render sampling a texture's copy did not finish\n");
+      simple_mtx_unlock(&screen->lock);
+   }
+   *seq = 0;
+}
+
 uint32_t
-sgx_tex544_shadow(struct sgx_resource *res, const char **why)
+sgx_tex544_shadow(struct sgx_context *ctx, struct sgx_resource *res, const char **why)
 {
    struct sgx_screen *screen = sgx_screen(res->base.screen);
    struct sgx544_tex_fmt f;
@@ -855,6 +1003,8 @@ sgx_tex544_shadow(struct sgx_resource *res, const char **why)
       res->shadow544_gen = res->write_gen544 - 1;
    }
    if (res->shadow544_gen != res->write_gen544) {
+      copy_writable(ctx, &res->shadow544, align(MAX2(bytes, 1), SGX_TEX544_COPY_ALIGN),
+                    &res->shadow544_seq);
       for (unsigned face = 0; face < faces; face++) {
          for (unsigned l = 0; l <= res->base.last_level; l++) {
             unsigned w = u_minify(res->base.width0, l), h = u_minify(res->base.height0, l);
@@ -910,11 +1060,12 @@ sgx_tex544_shared_shadow(struct sgx_context *ctx, struct sgx_resource *res, cons
          return 0;
       }
    }
-   /* a submitted render may still sample the old copy */
-   if (ctx->hw && res->shadow544_seq && res->shadow544_seq != sgxws_next_seq(ctx->hw) &&
-       sgxws_seq_after(res->shadow544_seq, sgxws_done_seq(ctx->hw)) &&
-       sgxws_wait_seq(ctx->hw, res->shadow544_seq, SGX_TEX544_COPY_WAIT_MS))
-      fprintf(stderr, "sgx: a render sampling a copied buffer did not finish\n");
+   /* a submitted render may still sample the old copy. One made for the frame being recorded is
+    * written again in place: the buffer's contents are the same, unless another device or process
+    * writes it meanwhile, and a copy a draw would be many */
+   if (ctx->hw && res->shadow544_seq != sgxws_next_seq(ctx->hw))
+      copy_writable(ctx, &res->shadow544, align(MAX2(bytes, 1), SGX_TEX544_COPY_ALIGN),
+                    &res->shadow544_seq);
    {
       struct pipe_box box = {.width = w, .height = h, .depth = 1};
       struct pipe_transfer *trans = NULL;
@@ -938,7 +1089,7 @@ sgx_tex544_shared_shadow(struct sgx_context *ctx, struct sgx_resource *res, cons
  * keeps, there in its own layout). Made again when level 0 has been written. 0 and a reason if
  * it cannot be made. */
 uint32_t
-sgx_tex544_cube0(struct sgx_resource *res, const char **why)
+sgx_tex544_cube0(struct sgx_context *ctx, struct sgx_resource *res, const char **why)
 {
    struct sgx_screen *screen = sgx_screen(res->base.screen);
    struct sgx544_tex_fmt f;
@@ -970,6 +1121,9 @@ sgx_tex544_cube0(struct sgx_resource *res, const char **why)
    if (res->cube0_gen != res->level0_gen) {
       size_t stride = util_format_get_stride(res->base.format, res->base.width0);
 
+      copy_writable(ctx, &res->cube0,
+                    align(MAX2(SGX544_CUBE_FACES * face_stride, 1), SGX_TEX544_COPY_ALIGN),
+                    &res->cube0_seq);
       for (unsigned face = 0; face < SGX544_CUBE_FACES; face++)
          sgx544_tex_encode_box(&f, res->base.width0, res->base.height0,
                                (uint8_t *)res->cube0.map + face * face_stride,
@@ -987,7 +1141,10 @@ size_t
 sgx_tex_offset(const struct pipe_resource *prsc, unsigned level, unsigned layer)
 {
    struct sgx544_tex_fmt f544;
+   struct sgx_slices s544;
 
+   if (sgx_tex544_slices(prsc, &s544))
+      return 0; /* (tiles of one image: sgx_tex_encode_box) */
    if (sgx_tex544_layout(prsc) && sgx544_tex_format(prsc->format, &f544))
       return layer * sgx544_tex_face_stride(&f544, prsc->width0, prsc->height0, prsc->last_level) +
              sgx544_tex_level_offset(&f544, prsc->width0, prsc->height0, level);
@@ -1046,7 +1203,10 @@ size_t
 sgx_tex_size(const struct pipe_resource *prsc)
 {
    struct sgx544_tex_fmt f544;
+   struct sgx_slices s544;
 
+   if (sgx_tex544_slices(prsc, &s544) && sgx544_tex_format(prsc->format, &f544))
+      return sgx544_tex_slices_bytes(&f544, &s544);
    if (sgx_tex544_layout(prsc) && sgx544_tex_format(prsc->format, &f544))
       return (prsc->target == PIPE_TEXTURE_CUBE ? SGX544_CUBE_FACES : 1) *
              sgx544_tex_face_stride(&f544, prsc->width0, prsc->height0, prsc->last_level);
@@ -1518,7 +1678,19 @@ sgx_tex_encode_box(struct sgx_resource *res, unsigned level, unsigned layer,
                    unsigned x0, unsigned y0, unsigned x1, unsigned y1)
 {
    struct sgx544_tex_fmt f544;
+   struct sgx_slices s544;
 
+   if (sgx_tex544_slices(&res->base, &s544) && sgx544_tex_format(res->base.format, &f544)) {
+      const size_t stride = util_format_get_stride(res->base.format, res->base.width0);
+
+      /* (level 0 alone is sampled) */
+      if (!level)
+         sgx544_tex_encode_slice(&f544, &s544, layer, (uint8_t *)res->bo.map,
+                                 (const uint8_t *)res->data + res->level_offset[0] +
+                                    (size_t)layer * stride * res->base.height0,
+                                 stride, x0, y0, x1, y1);
+      return;
+   }
    if (sgx_tex544_layout(&res->base) && sgx544_tex_format(res->base.format, &f544)) {
       unsigned w = u_minify(res->base.width0, level), h = u_minify(res->base.height0, level);
 
@@ -1554,8 +1726,10 @@ sgx_tex_set_tail(struct sgx_resource *res, unsigned l)
 {
    unsigned old = res->tail_from;
 
+   struct sgx_slices s544;
+
    /* (the SGX544's chain is read as it is: no tail) */
-   if (sgx_tex544_layout(&res->base))
+   if (sgx_tex544_layout(&res->base) || sgx_tex544_slices(&res->base, &s544))
       return;
 
    res->tail_from = l;
@@ -1661,7 +1835,10 @@ sgx_tex_decode_box(struct sgx_resource *res, unsigned level, unsigned layer,
    unsigned w = u_minify(prsc->width0, level),
             h = u_minify(prsc->height0, level);
    struct sgx544_tex_fmt f544;
+   struct sgx_slices s544;
 
+   if (sgx_tex544_slices(prsc, &s544))
+      return; /* (the CPU copy is current) */
    if (sgx_tex544_layout(prsc) && sgx544_tex_format(prsc->format, &f544)) {
       sgx544_tex_decode_box(&f544, w, h,
                             (uint8_t *)res->data + res->level_offset[level] +

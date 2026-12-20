@@ -5,6 +5,8 @@ files_sgx = files(
   'sgx_context.c',
   'sgx_context.h',
   'sgx_damage.h',
+  'sgx_disk_cache.c',
+  'sgx_disk_cache.h',
   'sgx_draw.c',
   'sgx_draw530.c',
   'sgx_draw544.c',
@@ -121,6 +123,27 @@ if with_tests
     executable(
       'sgx_native_loops',
       files('tests/sgx_native_loops.c'),
+      include_directories : [
+        inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_gallium_drivers,
+        include_directories('../../winsys/sgx/drm', '../../../sgx/pds',
+                            '../../../sgx', '../../../sgx/common',
+                            '../../../sgx/compiler', '../../../sgx/csbgen'),
+      ],
+      dependencies : [driver_sgx, idep_mesautil, idep_sgx_core,
+                      idep_sgx_compiler, idep_sgx_isa],
+      link_with : [libgallium],
+    ),
+    suite : ['sgx'],
+  )
+endif
+
+# the program cache's key and a cache on disk (tests/sgx_disk_cache_test.c), on the CPU alone
+if with_tests
+  test(
+    'sgx_disk_cache',
+    executable(
+      'sgx_disk_cache_test',
+      files('tests/sgx_disk_cache_test.c'),
       include_directories : [
         inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_gallium_drivers,
         include_directories('../../winsys/sgx/drm', '../../../sgx/pds',

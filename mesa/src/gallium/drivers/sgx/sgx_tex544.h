@@ -27,6 +27,7 @@
 #include <stdint.h>
 
 #include "sgx2_isa.h" /* BIT(), GENMASK(), FIELD_PREP(), FIELD_GET() */
+#include "sgx/compiler/sgx_compiler.h" /* struct sgx_slices */
 
 #include "pipe/p_defines.h"
 #include "util/format/u_formats.h"
@@ -54,6 +55,11 @@ struct sgx544_tex_fmt {
 #define SGX544_T1_FORMAT_VAL_RGB565      0x05u
 #define SGX544_T1_FORMAT_VAL_LA88        0x07u
 #define SGX544_T1_FORMAT_VAL_RGBA8888    0x0cu
+/* half floats (probable: sgx544-a31.md "Spec answers", Q2): one, two or four halves a texel. Read
+ * by a dependent read that returns F32 (the PDS's packed texel has no room for them), NEAREST only */
+#define SGX544_T1_FORMAT_VAL_F16         0x0bu
+#define SGX544_T1_FORMAT_VAL_F16F16      0x11u
+#define SGX544_T1_FORMAT_VAL_F16X4       0x1bu
 
 /* T3 b28-30: what the channels become (the reading is probable; the values
  * are what the sampler was given) */
@@ -77,6 +83,10 @@ bool sgx544_tex_bgr_order(enum pipe_format format);
  * channels 0 and 2 are equal (luminance, luminance-alpha, alpha). Any other order is converted
  * channel by channel and packed. The compiler's tex_bgra bit is set for these units */
 bool sgx544_tex_raw_is_colour(enum pipe_format format);
+/* a 24-bit depth format, sampled as its four bytes and put back together in the shader */
+bool sgx544_tex_is_z24(enum pipe_format format);
+/* whether the format is a half-float one, whose texels a program must read as F32 */
+bool sgx544_tex_is_float(enum pipe_format format);
 
 /* ---- layout ---- */
 
@@ -130,10 +140,38 @@ void sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned 
                            const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
                            unsigned x1, unsigned y1);
 
+/* the same texel by texel, as it was first written: what the block encoder is tested against, and
+ * in its place with SGX_TEX_ENCODE_REF=1 */
+void sgx544_tex_encode_box_ref(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
+                               const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
+                               unsigned x1, unsigned y1);
+
 /* and back, from the level's memory into the linear copy */
 void sgx544_tex_decode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
                            size_t dst_stride, const uint8_t *src, unsigned x0, unsigned y0,
                            unsigned x1, unsigned y1);
+
+/* ---- 3D textures ---- */
+
+/* No volume layout is known, so a 3D texture is a 2D one of its slices (struct sgx_slices): level 0
+ * alone. The grid that pads to the fewest texels; false if none fits the sampler's size */
+bool sgx544_tex_slice_grid(unsigned w, unsigned h, unsigned d, struct sgx_slices *s);
+/* the 2D texture's size, and its bytes */
+unsigned sgx544_tex_slices_w(const struct sgx_slices *s);
+unsigned sgx544_tex_slices_h(const struct sgx_slices *s);
+size_t sgx544_tex_slices_bytes(const struct sgx544_tex_fmt *f, const struct sgx_slices *s);
+/* copy the box x0..x1, y0..y1 of slice z from its rows (src) into its tile, and what of it is at an
+ * edge into the gutter at the opposite one */
+void sgx544_tex_encode_slice(const struct sgx544_tex_fmt *f, const struct sgx_slices *s, unsigned z,
+                             uint8_t *dst, const uint8_t *src, size_t src_stride, unsigned x0,
+                             unsigned y0, unsigned x1, unsigned y1);
+/* a sampler's wraps and filter for the pixel program (s's grid is kept); false for a wrap it does
+ * not do (the mirrored clamps). A border is the edge's texel */
+bool sgx544_tex_slice_state(const struct pipe_sampler_state *ss, struct sgx_slices *s);
+/* the words of the 2D texture at base, for a program that wraps the coordinates itself */
+bool sgx544_tex_slice_words(const struct sgx544_tex_fmt *f, const struct sgx_slices *s,
+                            const struct pipe_sampler_state *ss, uint32_t base,
+                            uint32_t t[4]);
 
 /* ---- the texture words ---- */
 
@@ -238,10 +276,20 @@ void sgx544_tex_set_layout(uint32_t t[SGX544_TEX_WORDS], unsigned layout, unsign
 bool sgx544_tex_linear_layout(unsigned w, unsigned pitch, unsigned *layout);
 
 struct sgx_context;
+/* the buffer of a texture that its words name: its own (bo), the twiddled copy (shadow544) or the
+ * level-0 cube copy (cube0); sgx544_unit_words puts it in ctx->read544 */
+enum sgx544_read {
+   SGX544_READ_BO = 0,
+   SGX544_READ_COPY,
+   SGX544_READ_CUBE0,
+};
 /* the words of the texture and sampler bound to a unit of the context (sgx_draw544.c), or false
  * with the reason in *why */
 bool sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t t[SGX544_TEX_WORDS],
                        const char **why);
+/* ... of a stage's unit: the fragment units or the vertex program's (vertex texture fetch) */
+bool sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsigned unit,
+                             uint32_t t[SGX544_TEX_WORDS], const char **why);
 
 /* Whether a program of GLSL before 1.30 or GLSL ES 1.00 may be compiled with its integers as
  * floats (sgx_program.c float_ints) on this core. A USSE2 core's texture lowering (sgx_lower_tex,

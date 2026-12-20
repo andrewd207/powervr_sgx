@@ -174,7 +174,7 @@ for arch in $ARCHES; do
 			-Dgallium-drivers=sgx -Dvulkan-drivers= \
 			$api -Dgles1=enabled -Dgles2=enabled -Degl=enabled \
 			-Dgbm=enabled -Dllvm=disabled -Dxmlconfig=disabled -Dexpat=disabled \
-			-Dzstd=disabled -Dzlib=disabled -Dshader-cache=disabled -Dvalgrind=disabled \
+			-Dzstd=disabled -Dzlib=enabled -Dzlib:default_library=static -Dshader-cache=enabled -Dvalgrind=disabled \
 			-Dlibunwind=disabled -Dlmsensors=disabled \
 			-Dallow-fallback-for=libdrm -Dlibdrm:tests=false -Dlibdrm:man-pages=disabled
 	fi

@@ -151,6 +151,7 @@ struct sgx_ctx {
    uint64_t debug; /* enum sgx_debug */
    uint64_t debug2; /* enum sgx_debug2 */
    struct nir_shader *nir;
+   int64_t start_ns; /* when sgx_compile started (SGX_COMPILE_TIMES) */
    const struct sgx_compile_options *opts;
    const struct sgx_varyings *vary;
    unsigned stage;
@@ -317,6 +318,9 @@ struct sgx2_pds_merge {
 struct nir_function_impl;
 struct nir_tex_instr *sgx2_pds_merge_pick(const struct sgx_ctx *c, struct nir_function_impl *impl,
                                           struct sgx2_pds_merge *m);
+/* a pixel program of several reads that computes with a texel: all dependent (sgx2_compile.c) */
+bool sgx2_two_reads_in_arithmetic(const struct sgx_ctx *c, struct nir_function_impl *impl);
+bool sgx2_reads_a_cube(const struct sgx_ctx *c, struct nir_function_impl *impl);
 int sgx_finish_program(struct sgx_ctx *c, struct sgx_shader *out);
 /* the uniform component numbers that name a hoisted value (sgx2_hoist_uniforms): value j is
  * SGX_HOIST_K_BASE + j, past every real component */
@@ -481,6 +485,21 @@ enum sgx_debug2 {
    /* USSE2: a dependent read's coordinate may go to dead pa when its texel comes back in
     * temporaries (slower on the tablet: s2_emit_dep_tex) */
    SGX_DBG2_DEP_COORD_PA = BITFIELD64_BIT(25),
+   /* USSE2: the relocation search places every move from scratch, and both treatments of a testmask
+    * are tried without one, as before (slower, the same code: s2_fast_sched) */
+   SGX_DBG2_SLOW_SCHED = BITFIELD64_BIT(26),
+   /* USSE2: a selection is made for each way of making it, as before, though an earlier one is
+    * known to give the same program (s2_tried_same) */
+   SGX_DBG2_ALL_TRIES = BITFIELD64_BIT(27),
+   /* USSE2: two plain reads used in arithmetic stay the PDS's, packed U8, as before, not
+    * dependent reads that return F32 (sgx2_two_reads_in_arithmetic) */
+   SGX_DBG2_NO_DEP_TWO = BITFIELD64_BIT(28),
+   /* USSE2: the moves that make a dependent read's coordinate skip a quad's uncovered pixels, as
+    * before: its level is wrong along triangle edges (s2_mark_helpers) */
+   SGX_DBG2_NO_HELPERS = BITFIELD64_BIT(29),
+   /* USSE2: a cube map read at a varying is the PDS's, as before: its level is wrong along
+    * triangle edges (sgx2_reads_a_cube) */
+   SGX_DBG2_CUBE_PDS = BITFIELD64_BIT(30),
 };
 
 static inline bool

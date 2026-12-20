@@ -198,6 +198,11 @@ struct ht_stage;
 #define SGX_SPEC_TEX_UNITS 16u
 #define SGX_SPEC_TEX_WORDS 4u
 
+/* the viewport words a point draw's vertex program takes: the x and y scale, then translate */
+#define SGX_SPEC_POINT_VP_WORDS 4u
+/* the texture coordinate inputs (gl_TexCoord[0..7]) GL_COORD_REPLACE covers */
+#define SGX_SPEC_TEXCOORDS 8u
+
 struct sgx_usse2_spec {
    const uint32_t *values; /* constant buffer 0 */
    unsigned n_values;
@@ -208,6 +213,20 @@ struct sgx_usse2_spec {
     * (nir_lower_tex's lower_srgb), and the units whose texel's channel order is
     * not the colour's (sgx544_tex_raw_is_colour: the compiler's tex_bgra bit) */
    uint32_t srgb, not_bgra;
+   /* the units bound to a half-float texture: read as F32 (sgx_compile_options.tex_float) */
+   uint32_t tex_float;
+   /* the units bound to a 24-bit depth texture, sampled as its four bytes (sgx544_tex_format) and
+    * turned back into the depth in the shader (lower_z24_unpack), and each such unit's compare
+    * function when it is sampled for a compare: PIPE_FUNC + 1, 0 none (lower_shadow_in_shader) */
+   uint32_t zunpack;
+   uint8_t compare[SGX_SPEC_TEX_UNITS];
+   /* the units with a CLAMP_TO_BORDER axis, the pixel program putting the border colour in
+    * (lower_border): bit 3 * unit + axis as sgx_pipe_shader's border, the units whose LINEAR
+    * filter mixes it in by weight, and each such unit's colour and level 0 size in texels */
+   uint64_t border;
+   uint32_t border_lin;
+   float border_color[SGX_SPEC_TEX_UNITS][4];
+   uint16_t border_size[SGX_SPEC_TEX_UNITS][2];
    /* the sampler view swizzles of the units, with an X format's alpha forced to 1 */
    uint16_t swz[PIPE_MAX_SAMPLERS];
    bool specialised; /* made for a draw (the words are its); false: a trial at creation */
@@ -225,7 +244,37 @@ struct sgx_usse2_spec {
    /* a vertex program for a point draw: it keeps the point size st gives it, its last output
     * (the TA's point size); elsewhere the size is dropped (compile_shader's points) */
    bool points;
+   /* a pixel program that reads gl_FrontFacing: the draw's front winding is clockwise
+    * (sgx_compile_options.front_face_invert); false for every other program */
+   bool face_invert;
+   /* a vertex program for a point draw whose pixel program reads gl_PointCoord: it writes the
+    * point's window centre and size for it, through this viewport (sgx_program.c
+    * lower_point_coord_vs) */
+   bool point_coord;
+   float point_vp[SGX_SPEC_POINT_VP_WORDS];
+   /* a point draw's pixel program: the texture coordinate inputs the point coordinate replaces
+    * (GL_COORD_REPLACE), and whether its t grows up the window (sprite_coord_mode) */
+   uint32_t point_replace;
+   bool point_lower_left;
+   /* a pixel program: the user clip planes it discards behind (sgx_program.c move_clip_distances) */
+   uint8_t clip_planes;
+   /* a pixel program: the units with a 3D texture, their slices and wraps (sgx_lower_slices_fs);
+    * size 0 for the others */
+   struct sgx_slices slices[SGX_SPEC_TEX_UNITS];
+   /* a pixel program: the polygon stipple it discards by, its rows and its number (sgx_stipple);
+    * 0 and unread for none */
+   uint32_t stipple;
+   const uint32_t *stipple_rows;
 };
+
+/* a polygon stipple set on the context: its number, never used again for other rows, names it in a
+ * program's key */
+struct sgx_stipple {
+   uint32_t id; /* from 1; 0 for an unused entry */
+   uint32_t rows[SGX_STIPPLE_SIZE];
+};
+/* the last stipples set that keep their numbers, and so their programs */
+#define SGX_STIPPLES_MAX 16u
 
 struct sgx_pipe_shader {
    struct nir_shader *nir;
@@ -310,6 +359,9 @@ struct sgx_pipe_shader {
    bool uses_front_face;      /* fragment: reads SGX_SA_FRONT */
    bool discards544;          /* fragment, SGX544: it discards: two phases, the kill in them */
    unsigned phase1_544;       /* and phase 1's index, its first word's phas.i target */
+   /* fragment, SGX544: it reads a flat varying, iterated as a plain one: the draw gives every
+    * vertex of a primitive its provoking vertex's flat-only inputs (sgx_draw544.c draw_flat) */
+   bool flat544;
    /* fragment, SGX544: its hoisted uniform expressions (sgx_shader.hoist), worked out each draw
     * into the secondary's values, value k of prog.xsa544 from node xsa544_node[k] (-1: a
     * literal, as it is) by sgx_usse2_hoist_values */
@@ -318,6 +370,8 @@ struct sgx_pipe_shader {
    int16_t xsa544_node[SGX_SEC_SA_MAX];
    bool native_integers;      /* compiled with them: its driver constants in
                                  the SGX_K_SIZE block, raw integers */
+   bool point_coord544;       /* fragment, USSE2: it computes gl_PointCoord from a varying the point
+                                draw's vertex program writes (lower_point_coord_fs) */
    bool reads_pointcoord;     /* fragment: its varyings start at set 1,
                                  gl_PointCoord is set 0 */
    struct sgx_varyings *vary; /* compiled: the varyings' sets (a variant's: its
@@ -674,9 +728,12 @@ struct sgx_context {
    bool tbo_failed;
    struct pipe_sampler_state *samplers[PIPE_MAX_SAMPLERS]; /* fragment */
    struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS]; /* fragment */
+   uint8_t read544[PIPE_MAX_SHADER_SAMPLER_VIEWS]; /* SGX544: which of its texture's buffers a
+                                                      unit's words name (enum sgx544_read) */
    /* the vertex stage's (sgx_vtf) */
    struct pipe_sampler_state *vs_samplers[PIPE_MAX_SAMPLERS];
    struct pipe_sampler_view *vs_views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   uint8_t vs_read544[PIPE_MAX_SHADER_SAMPLER_VIEWS]; /* (read544 for these) */
 
    /* SGX_STATS=1: where the time goes, printed every 2 s */
    /* objects the frame being recorded has from clears (the stats tell a frame
@@ -685,6 +742,10 @@ struct sgx_context {
    struct {
       bool on;
       uint64_t t0, cpu0, draw_ns, flush_ns, tex_ns, compile_ns, rb_ns, rb_bytes;
+      uint64_t tex_copy_ns;     /* the sampled copies made of textures at draws (sgx_tex544_shadow) */
+      unsigned tex_copy_fresh, tex_copy_reused; /* of them, into new or reused memory, as renders
+                                                   read the old copy; or waited for those */
+      unsigned tex_copy_waits;
       unsigned frames, draws, verts, flushes, tex_writes, tex_flushes;
       unsigned fl_eof, fl_other, fl_switch, fl_read,
          fl_deferred;           /* flushes by cause */
@@ -746,8 +807,15 @@ struct sgx_context {
    /* the SGX544 draw's list primitive (SGXWS_TRIANGLES, LINES or POINTS, sgx_draw544_vbo); a
     * point draw's vertex program hands the TA its size (sgx_usse2_specialize) */
    uint32_t prim544;
+   /* how the SGX544 draw's polygons are drawn (PIPE_POLYGON_MODE_*) while draw_unfilled draws their
+    * edges or vertices; FILL, 0, for every other draw */
+   unsigned unfilled544;
+   /* the stipples set, the bound one (NULL: none set yet) and how many had a number */
+   struct sgx_stipple stipples[SGX_STIPPLES_MAX];
+   const struct sgx_stipple *stipple;
+   uint32_t n_stipples;
    bool warned_shader, warned_prim, warned_blend, warned_varyings, warned_cube,
-      warned_frag_depth;
+      warned_frag_depth, warned_fill;
 
    /* transform feedback (sgx_xfb): the bound buffers */
    struct pipe_stream_output_target *so_targets[PIPE_MAX_SO_BUFFERS];
@@ -793,7 +861,7 @@ sgx_so_target(struct pipe_stream_output_target *t)
 struct sgx_query;
 /* the active occlusion query's register for a draw (sgxws_state.vis), and
  * whether its fragment program discards (the ISP doesn't count those) */
-uint8_t sgx_vis_draw(struct sgx_context *ctx, bool discards);
+uint16_t sgx_vis_draw(struct sgx_context *ctx, bool discards);
 
 /* the blend state's render target for the pass being drawn (rt_index) */
 static inline unsigned

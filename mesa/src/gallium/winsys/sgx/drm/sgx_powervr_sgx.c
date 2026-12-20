@@ -1604,6 +1604,31 @@ psgx_kick_sgx544(struct sgxws_ctx *c, uint32_t seq)
       .cache_ranges = {.stride = sizeof(ranges[0]), .count = n_ranges,
                        .array = (uintptr_t)ranges},
    };
+   /* depth and stencil kept across renders (ZLS): the target's buffer, depth then stencil over
+    * the 32 x 32-tile padded size (at 4x four samples a pixel), stored at the render's end and loaded with zls_load */
+   struct drm_powervr_sgx_ext_sgx544_zls zls = {
+      .base.name = DRM_POWERVR_SGX_EXT_SGX544_ZLS,
+      .flags = c->target.zls_load ? DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_FLAG : 0,
+   };
+   if (rj && c->target.zls_va && !c->target.zls_nostore &&
+       (dd->render_exts & BITFIELD64_BIT(DRM_POWERVR_SGX_EXT_SGX544_ZLS))) {
+      render.depth_addr = c->target.zls_va;
+      render.stencil_addr =
+         c->target.zls_va + (uint64_t)sgxws_zls_pixels(c->rt->w, c->rt->h, true) *
+                               MAX2(c->target.samples, 1) * sizeof(float);
+      ext.base.next = (uintptr_t)&zls;
+   }
+   /* occlusion queries: the render's result words to the frame's slot */
+   struct drm_powervr_sgx_ext_vis_results vis = {
+      .base.name = DRM_POWERVR_SGX_EXT_VIS_RESULTS,
+   };
+   if (rj && c->vis_slot >= 0 && c->vis_bo.impl &&
+       (dd->render_exts & BITFIELD64_BIT(DRM_POWERVR_SGX_EXT_VIS_RESULTS))) {
+      vis.results_handle = ((struct psgx_bo *)c->vis_bo.impl)->handle;
+      vis.results_offset = 32 * c->vis_slot;
+      vis.base.next = ext.base.next;
+      ext.base.next = (uintptr_t)&vis;
+   }
    if (rj) {
       job.type = DRM_POWERVR_SGX_JOB_TYPE_RENDER;
       job.flags = 0;
@@ -2041,8 +2066,9 @@ sgxws_powervr_sgx_dev_create(int fd, const struct sgxws_dev_options *opts,
    }
    dd->render_exts = cq.render_exts;
    dd->transfer_exts = cq.transfer_exts;
-   if (!(dd->render_exts & BITFIELD64_BIT(DRM_POWERVR_SGX_EXT_SGX545_RENDER)))
-      mesa_logw("sgx: no SGX545 render extension: depth and stencil aren't stored");
+   if (!(dd->render_exts & (BITFIELD64_BIT(DRM_POWERVR_SGX_EXT_SGX545_RENDER) |
+                            BITFIELD64_BIT(DRM_POWERVR_SGX_EXT_SGX544_ZLS))))
+      mesa_logw("sgx: no SGX545 render or SGX544 ZLS extension: depth and stencil aren't stored");
    d->info.core_id = gi.core_id;
    d->info.core_revision = gi.core_revision;
    d->info.zero_copy = true;

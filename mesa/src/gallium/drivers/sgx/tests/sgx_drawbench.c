@@ -37,6 +37,8 @@
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "sgx_core.h"
+#include "util/format/u_format.h"
+#include "util/box.h"
 #include "util/u_inlines.h"
 
 #include <errno.h>
@@ -1248,6 +1250,494 @@ check_discard_patch(struct bench *bb)
    return fails;
 }
 
+/* the scenes' vertex program with a point size, which st adds to every GL program */
+static nir_shader *
+make_point_vs(void)
+{
+   nir_shader *nir = make_vs(false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_variable *size = nir_variable_create(nir, nir_var_shader_out, glsl_float_type(), "gl_PointSize");
+
+   size->data.location = VARYING_SLOT_PSIZ;
+   nir_store_var(&b, size, nir_imm_float(&b, 1.0f), 0x1);
+   nir_shader_gather_info(nir, impl);
+   return nir;
+}
+
+/* glPolygonMode: two triangles in the line and point modes reach the winsys as a draw of lines
+ * and of points, and filled as one of triangles (sgx_draw544.c draw_unfilled). 0 or the failures. */
+static int
+check_polygon_mode(struct bench *bb)
+{
+   static const struct {
+      unsigned fill;
+      int prim;
+   } t[] = {
+      {PIPE_POLYGON_MODE_LINE, SGXWS_LINES},
+      {PIPE_POLYGON_MODE_POINT, SGXWS_POINTS},
+      {PIPE_POLYGON_MODE_FILL, SGXWS_TRIANGLES},
+   };
+   struct pipe_shader_state vss = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_point_vs()};
+   struct pipe_context *p = bb->pipe;
+   int fails = 0;
+
+   set_real_matrix(bb, 0, BENCH_ANGLE_STEP);
+   void *vs = p->create_vs_state(p, &vss);
+
+   p->bind_vs_state(p, vs);
+   p->bind_vertex_elements_state(p, bb->velems);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+      struct pipe_rasterizer_state rs = {
+         .half_pixel_center = 1, .depth_clip_near = 1, .depth_clip_far = 1,
+         .fill_front = t[i].fill, .fill_back = t[i].fill, .line_width = 1.0f, .point_size = 1.0f,
+      };
+      void *rast = p->create_rasterizer_state(p, &rs);
+      unsigned before = bench_recorded;
+
+      p->bind_rasterizer_state(p, rast);
+      draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+      if (bench_recorded != before + 1 || (int)sgx_context(p)->prim544 != t[i].prim) {
+         fprintf(stderr, "sgx_drawbench: polygon mode %u: %u draws recorded, of primitive %d\n",
+                 t[i].fill, bench_recorded - before, (int)sgx_context(p)->prim544);
+         fails++;
+      }
+      p->flush(p, NULL, 0);
+      p->bind_rasterizer_state(p, bb->rast);
+      p->delete_rasterizer_state(p, rast);
+   }
+   p->bind_vs_state(p, bb->vs);
+   p->delete_vs_state(p, vs);
+   printf("polygon mode: %d failures\n", fails);
+   return fails;
+}
+
+/* the colour is texture unit 0 at the colour input's x and y */
+static nir_shader *
+make_texture_dim_fs(enum glsl_sampler_dim dim, unsigned coords)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  sgx_get_nir_options(false), "bench_texture_fs");
+   nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "Coord");
+   nir_variable *out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_FragColor");
+
+   in->data.location = VARYING_SLOT_VAR0;
+   in->data.interpolation = INTERP_MODE_SMOOTH;
+   out->data.location = FRAG_RESULT_COLOR;
+   nir_store_var(&b, out, nir_tex(&b, nir_trim_vector(&b, nir_load_var(&b, in), coords),
+                                 .dim = dim,
+                                 .dest_type = nir_type_float32), 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   BITSET_SET(b.shader->info.textures_used, 0);
+   BITSET_SET(b.shader->info.samplers_used, 0);
+   return b.shader;
+}
+
+static nir_shader *
+make_texture_fs(void)
+{
+   return make_texture_dim_fs(GLSL_SAMPLER_DIM_2D, 2);
+}
+
+#define BENCH_TEXTURE_SIZE 16u
+
+/* CLAMP_TO_BORDER: the pixel program follows the wrap, the border colour and the filter, every
+ * draw is recorded, and a state drawn again gets its program again (sgx_program.c sgx544_border).
+ * 0 or the failures. */
+static int
+check_border(struct bench *bb)
+{
+   static const struct {
+      unsigned wrap, filter;
+      float green;
+      int same_as; /* an earlier draw with the same state, or -1 */
+   } t[] = {
+      {PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_FILTER_LINEAR, 1.0f, -1},
+      {PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_FILTER_LINEAR, 1.0f, -1},
+      {PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_FILTER_LINEAR, 0.25f, -1},
+      {PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_FILTER_NEAREST, 0.25f, -1},
+      {PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_FILTER_LINEAR, 1.0f, 1},
+      {PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_FILTER_LINEAR, 1.0f, 0},
+   };
+   struct pipe_context *p = bb->pipe;
+   struct pipe_resource tt = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .bind = PIPE_BIND_SAMPLER_VIEW, .width0 = BENCH_TEXTURE_SIZE, .height0 = BENCH_TEXTURE_SIZE,
+      .depth0 = 1, .array_size = 1,
+   };
+   struct pipe_shader_state fss = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_texture_fs()};
+   struct pipe_resource *tex = bb->screen->resource_create(bb->screen, &tt);
+   void *fs = p->create_fs_state(p, &fss);
+   struct pipe_sampler_view vt = {
+      .target = PIPE_TEXTURE_2D, .format = tt.format, .swizzle_r = PIPE_SWIZZLE_X,
+      .swizzle_g = PIPE_SWIZZLE_Y, .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+   };
+   struct pipe_sampler_view *view = tex ? p->create_sampler_view(p, tex, &vt) : NULL;
+   uint64_t prog[ARRAY_SIZE(t)] = {0};
+   int fails = 0;
+
+   if (!fs || !view) {
+      fprintf(stderr, "sgx_drawbench: border: no texture or program\n");
+      return 1;
+   }
+   set_real_matrix(bb, 0, BENCH_ANGLE_STEP);
+   p->bind_vs_state(p, bb->vs);
+   p->bind_vertex_elements_state(p, bb->velems);
+   p->bind_fs_state(p, fs);
+   p->set_sampler_views(p, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+      struct pipe_sampler_state ss = {
+         .wrap_s = t[i].wrap, .wrap_t = t[i].wrap, .wrap_r = t[i].wrap,
+         .min_img_filter = t[i].filter, .mag_img_filter = t[i].filter,
+         .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+         .border_color.f = {0.0f, t[i].green, 0.0f, 1.0f},
+      };
+      void *sampler = p->create_sampler_state(p, &ss);
+      unsigned before = bench_recorded;
+
+      p->bind_sampler_states(p, MESA_SHADER_FRAGMENT, 0, 1, &sampler);
+      draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+      /* (the draw's variant of the program, already made: the bound one is the base) */
+      const struct sgx_pipe_shader *v =
+         sgx_usse2_specialize_fs(sgx_context(p), sgx_context(p)->fs);
+
+      prog[i] = v ? v->prog.code_fprint : 0;
+      if (bench_recorded != before + 1) {
+         fprintf(stderr, "sgx_drawbench: border: draw %u was not recorded\n", i);
+         fails++;
+      }
+      for (int j = 0; j < (int)i; j++) {
+         if ((prog[j] == prog[i]) != (j == t[i].same_as)) {
+            fprintf(stderr, "sgx_drawbench: border: draws %d and %u have %s program\n", j, i,
+                    prog[j] == prog[i] ? "the same" : "another");
+            fails++;
+         }
+      }
+      p->flush(p, NULL, 0);
+      void *none = NULL;
+
+      p->bind_sampler_states(p, MESA_SHADER_FRAGMENT, 0, 1, &none);
+      p->delete_sampler_state(p, sampler);
+   }
+   p->set_sampler_views(p, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+   p->bind_fs_state(p, bb->fs);
+   p->delete_fs_state(p, fs);
+   p->sampler_view_release ? p->sampler_view_release(p, view) : (void)0;
+   pipe_resource_reference(&tex, NULL);
+   printf("border: %d failures\n", fails);
+   return fails;
+}
+
+#define BENCH_ZS_W       64u
+#define BENCH_ZS_H       40u /* padded to 64 rows on the SGX544, 48 on the SGX545 */
+#define BENCH_ZS_ROWS    64u
+#define BENCH_ZS_STENCIL 0x5au
+#define BENCH_ZS_HALF    0.5f
+#define BENCH_ZS_QUARTER 0.25f
+#define BENCH_ZS_TOL     1e-6f
+
+/* a depth/stencil buffer's CPU copy and the buffer its renders load and store (sgx_resource.c
+ * zls_write, zls_read): the stencil plane follows a depth plane padded to 32 rows, a stored depth
+ * comes back, and a depth texture's sampled copy is made again from it. 0 or the failures. */
+static int
+check_stored_depth(struct bench *bb)
+{
+   struct pipe_context *p = bb->pipe;
+   struct pipe_resource zt = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_Z24_UNORM_S8_UINT,
+      .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+      .width0 = BENCH_ZS_W, .height0 = BENCH_ZS_H, .depth0 = 1, .array_size = 1,
+   };
+   struct pipe_resource *zs = bb->screen->resource_create(bb->screen, &zt);
+   struct sgx_resource *res = zs ? sgx_resource(zs) : NULL;
+   const unsigned plane = BENCH_ZS_W * BENCH_ZS_ROWS;
+   const float far = BENCH_ZS_HALF;
+   const uint8_t sten = BENCH_ZS_STENCIL;
+   struct pipe_transfer *t = NULL;
+   struct pipe_box box;
+   unsigned n_st = 0, n_back = 0;
+   int fails = 0;
+
+   if (!res) {
+      fprintf(stderr, "sgx_drawbench: stored depth: no buffer\n");
+      return 1;
+   }
+   u_box_2d(0, 0, BENCH_ZS_W, BENCH_ZS_H, &box);
+   uint8_t *m = p->texture_map(p, zs, 0, PIPE_MAP_WRITE, &box, &t);
+
+   for (unsigned y = 0; m && y < BENCH_ZS_H; y++)
+      for (unsigned x = 0; x < BENCH_ZS_W; x++) {
+         util_format_pack_z_float(zt.format, m + y * t->stride + x * 4, &far, 1);
+         util_format_pack_s_8uint(zt.format, m + y * t->stride + x * 4, &sten, 1);
+      }
+   if (m)
+      p->texture_unmap(p, t);
+   if (!m || !res->zls.map || res->zls_bytes < plane * 5) {
+      fprintf(stderr, "sgx_drawbench: stored depth: no buffer of two padded planes\n");
+      pipe_resource_reference(&zs, NULL);
+      return 1;
+   }
+   for (unsigned i = 0; i < plane; i++)
+      n_st += ((const uint8_t *)res->zls.map)[plane * 4 + i] == BENCH_ZS_STENCIL;
+   if (n_st != BENCH_ZS_W * BENCH_ZS_H) {
+      fprintf(stderr, "sgx_drawbench: stored depth: %u stencils after the padded depths, not %u\n",
+              n_st, BENCH_ZS_W * BENCH_ZS_H);
+      fails++;
+   }
+   /* a render's store: every depth another value */
+   for (unsigned i = 0; i < plane; i++)
+      ((float *)res->zls.map)[i] = BENCH_ZS_QUARTER;
+   res->zls_stored = true;
+   uint32_t gen = res->write_gen544;
+
+   sgx_resource_zls_for_sampling(sgx_context(p), res);
+   if (!res->texture || res->write_gen544 == gen || res->zls_stored) {
+      fprintf(stderr, "sgx_drawbench: stored depth: the sampled copy was not made again\n");
+      fails++;
+   }
+   m = p->texture_map(p, zs, 0, PIPE_MAP_READ, &box, &t);
+   for (unsigned y = 0; m && y < BENCH_ZS_H; y++)
+      for (unsigned x = 0; x < BENCH_ZS_W; x++) {
+         float z;
+         uint8_t s;
+
+         util_format_unpack_z_float(zt.format, &z, m + y * t->stride + x * 4, 1);
+         util_format_unpack_s_8uint(zt.format, &s, m + y * t->stride + x * 4, 1);
+         n_back += fabsf(z - BENCH_ZS_QUARTER) < BENCH_ZS_TOL && s == BENCH_ZS_STENCIL;
+      }
+   if (m)
+      p->texture_unmap(p, t);
+   if (n_back != BENCH_ZS_W * BENCH_ZS_H) {
+      fprintf(stderr, "sgx_drawbench: stored depth: %u pixels came back, not %u\n", n_back,
+              BENCH_ZS_W * BENCH_ZS_H);
+      fails++;
+   }
+   pipe_resource_reference(&zs, NULL);
+   printf("stored depth: %d failures\n", fails);
+   return fails;
+}
+
+/* the scenes' vertex program writing four clip distances, as st lowers the user clip planes */
+static nir_shader *
+make_clip_vs(void)
+{
+   nir_shader *nir = make_vs(false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_variable *dist = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "clipdist_0");
+
+   dist->data.location = VARYING_SLOT_CLIP_DIST0;
+   nir_store_var(&b, dist, nir_imm_vec4(&b, 0.5f, -0.5f, 0.0f, 0.0f), 0xf);
+   nir_shader_gather_info(nir, impl);
+   return nir;
+}
+
+/* user clip planes: with one enabled the pixel program discards, with none it does not, and both
+ * draws are recorded; with the discard off the clipped draw is refused. 0 or the failures. */
+static int
+check_clip_planes(struct bench *bb)
+{
+   static const struct {
+      unsigned planes;
+      const char *discard;
+      bool drawn, discards;
+   } t[] = {
+      {0x1, "1", true, true},
+      {0x0, "1", true, false},
+      {0x3, "1", true, true},
+      {0x5, "0", false, false},
+   };
+   struct pipe_context *p = bb->pipe;
+   struct pipe_shader_state vss = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_clip_vs()};
+   struct pipe_shader_state fss = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_fs()};
+   void *vs = p->create_vs_state(p, &vss), *fs = p->create_fs_state(p, &fss);
+   int fails = 0;
+
+   set_real_matrix(bb, 0, BENCH_ANGLE_STEP);
+   p->bind_vs_state(p, vs);
+   p->bind_fs_state(p, fs);
+   p->bind_vertex_elements_state(p, bb->velems);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+      struct pipe_rasterizer_state rs = {
+         .half_pixel_center = 1, .depth_clip_near = 1, .depth_clip_far = 1,
+         .clip_plane_enable = t[i].planes,
+      };
+      void *rast = p->create_rasterizer_state(p, &rs);
+      unsigned before = bench_recorded;
+
+      setenv("SGX_DISCARD", t[i].discard, 1);
+      p->bind_rasterizer_state(p, rast);
+      draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+      const struct sgx_pipe_shader *v =
+         sgx_usse2_specialize_fs(sgx_context(p), sgx_context(p)->fs);
+      const bool discards = t[i].drawn && v && v->discards544;
+
+      if ((bench_recorded == before + 1) != t[i].drawn || discards != t[i].discards) {
+         fprintf(stderr, "sgx_drawbench: clip planes %#x, discard %s: %s, its program %s\n",
+                 t[i].planes, t[i].discard, bench_recorded > before ? "drawn" : "not drawn",
+                 discards ? "discards" : "does not discard");
+         fails++;
+      }
+      p->flush(p, NULL, 0);
+      p->bind_rasterizer_state(p, bb->rast);
+      p->delete_rasterizer_state(p, rast);
+   }
+   unsetenv("SGX_DISCARD");
+   p->bind_vs_state(p, bb->vs);
+   p->bind_fs_state(p, bb->fs);
+   p->delete_vs_state(p, vs);
+   p->delete_fs_state(p, fs);
+   printf("clip planes: %d failures\n", fails);
+   return fails;
+}
+
+/* polygon stipples: a draw with one discards when the discard is on, and is drawn whole when it is
+ * off; a pattern set again is the same program, another pattern another */
+static int
+check_stipple(struct bench *bb)
+{
+   static const struct {
+      uint32_t row; /* every row's, shifted by its number */
+      const char *discard;
+      bool enable, discards;
+      int same_as; /* the draw whose program this one has, or -1 */
+   } t[] = {
+      {0xaaaaaaaa, "1", true, true, -1},
+      {0xf00ff00f, "1", true, true, -1},
+      {0xaaaaaaaa, "1", true, true, 0},
+      {0xaaaaaaaa, "1", false, false, -1},
+      {0xaaaaaaaa, "0", true, false, 3},
+   };
+   struct pipe_context *p = bb->pipe;
+   const struct sgx_pipe_shader *made[ARRAY_SIZE(t)];
+   int fails = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+      struct pipe_rasterizer_state rs = {
+         .half_pixel_center = 1, .depth_clip_near = 1, .depth_clip_far = 1,
+         .poly_stipple_enable = t[i].enable,
+      };
+      struct pipe_poly_stipple st;
+      void *rast = p->create_rasterizer_state(p, &rs);
+      unsigned before = bench_recorded;
+
+      for (unsigned y = 0; y < ARRAY_SIZE(st.stipple); y++)
+         st.stipple[y] = t[i].row >> (y & 1);
+      setenv("SGX_DISCARD", t[i].discard, 1);
+      p->set_polygon_stipple(p, &st);
+      p->bind_rasterizer_state(p, rast);
+      draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+      made[i] = sgx_usse2_specialize_fs(sgx_context(p), sgx_context(p)->fs);
+      const bool ok = bench_recorded == before + 1 && made[i] &&
+                      made[i]->discards544 == t[i].discards &&
+                      (t[i].same_as < 0 || made[i] == made[t[i].same_as]) &&
+                      (i != 1 || made[1] != made[0]);
+
+      if (!ok) {
+         fprintf(stderr, "sgx_drawbench: stipple draw %u: %s, its program %s\n", i,
+                 bench_recorded > before ? "drawn" : "not drawn",
+                 made[i] && made[i]->discards544 ? "discards" : "does not discard");
+         fails++;
+      }
+      p->flush(p, NULL, 0);
+      p->bind_rasterizer_state(p, bb->rast);
+      p->delete_rasterizer_state(p, rast);
+   }
+   unsetenv("SGX_DISCARD");
+   printf("polygon stipple: %d failures\n", fails);
+   return fails;
+}
+
+#define BENCH_SLICES 4u
+
+/* 3D textures: each draw is recorded, its program follows the size, wrap and filter, and a texture
+ * of the same size and state has the same one */
+static int
+check_slices(struct bench *bb)
+{
+   static const struct {
+      unsigned depth, wrap, filter;
+      int same_as;
+   } t[] = {
+      {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_NEAREST, -1},
+      {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, -1},
+      {BENCH_SLICES, PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_FILTER_LINEAR, -1},
+      {2 * BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, -1},
+      {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, 1},
+   };
+   struct pipe_context *p = bb->pipe;
+   struct pipe_shader_state fss = {.type = PIPE_SHADER_IR_NIR,
+                                   .ir.nir = make_texture_dim_fs(GLSL_SAMPLER_DIM_3D, 3)};
+   void *fs = p->create_fs_state(p, &fss);
+   uint64_t prog[ARRAY_SIZE(t)] = {0};
+   int fails = 0;
+
+   set_real_matrix(bb, 0, BENCH_ANGLE_STEP);
+   p->bind_vs_state(p, bb->vs);
+   p->bind_vertex_elements_state(p, bb->velems);
+   p->bind_fs_state(p, fs);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+      struct pipe_resource tt = {
+         .target = PIPE_TEXTURE_3D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .bind = PIPE_BIND_SAMPLER_VIEW, .width0 = BENCH_TEXTURE_SIZE,
+         .height0 = BENCH_TEXTURE_SIZE, .depth0 = t[i].depth, .array_size = 1,
+      };
+      struct pipe_sampler_state ss = {
+         .wrap_s = t[i].wrap, .wrap_t = t[i].wrap, .wrap_r = t[i].wrap,
+         .min_img_filter = t[i].filter, .mag_img_filter = t[i].filter,
+         .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+      };
+      struct pipe_sampler_view vt = {
+         .target = PIPE_TEXTURE_3D, .format = tt.format, .swizzle_r = PIPE_SWIZZLE_X,
+         .swizzle_g = PIPE_SWIZZLE_Y, .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+      };
+      struct pipe_box box = {.width = BENCH_TEXTURE_SIZE, .height = BENCH_TEXTURE_SIZE,
+                             .depth = t[i].depth};
+      struct pipe_resource *tex = bb->screen->resource_create(bb->screen, &tt);
+      struct pipe_sampler_view *view = tex ? p->create_sampler_view(p, tex, &vt) : NULL;
+      struct pipe_transfer *trans = NULL;
+      void *sampler = p->create_sampler_state(p, &ss), *none = NULL;
+      void *map = view ? p->texture_map(p, tex, 0, PIPE_MAP_WRITE, &box, &trans) : NULL;
+      unsigned before = bench_recorded;
+
+      if (!map) {
+         fprintf(stderr, "sgx_drawbench: 3D texture %u: not made\n", i);
+         return fails + 1;
+      }
+      memset(map, 0xff, (size_t)trans->layer_stride * t[i].depth);
+      p->texture_unmap(p, trans);
+      p->set_sampler_views(p, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+      p->bind_sampler_states(p, MESA_SHADER_FRAGMENT, 0, 1, &sampler);
+      draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+      const struct sgx_pipe_shader *v =
+         sgx_usse2_specialize_fs(sgx_context(p), sgx_context(p)->fs);
+
+      prog[i] = v ? v->prog.code_fprint : 0;
+      if (bench_recorded != before + 1) {
+         fprintf(stderr, "sgx_drawbench: 3D texture: draw %u was not recorded\n", i);
+         fails++;
+      }
+      for (int j = 0; j < (int)i; j++) {
+         if ((prog[j] == prog[i]) != (j == t[i].same_as)) {
+            fprintf(stderr, "sgx_drawbench: 3D texture: draws %d and %u have %s program\n", j, i,
+                    prog[j] == prog[i] ? "the same" : "another");
+            fails++;
+         }
+      }
+      p->flush(p, NULL, 0);
+      p->bind_sampler_states(p, MESA_SHADER_FRAGMENT, 0, 1, &none);
+      p->delete_sampler_state(p, sampler);
+      p->set_sampler_views(p, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+      p->sampler_view_release ? p->sampler_view_release(p, view) : (void)0;
+      pipe_resource_reference(&tex, NULL);
+   }
+   p->bind_fs_state(p, bb->fs);
+   p->delete_fs_state(p, fs);
+   printf("3D textures: %d failures\n", fails);
+   return fails;
+}
+
 /* the default vfetch against SGX_DEBUG=novfetch's CPU gather: each draw's vertex task reads
  * the same inputs through its DMAs and indices.  0 or the failures. */
 static int
@@ -1380,6 +1870,12 @@ main(int argc, char **argv)
       fails += check_spec_patch(&bb, true, &compiles_nodyn);
       fails += check_vfetch(&bb);
       fails += check_discard_patch(&bb);
+      fails += check_polygon_mode(&bb);
+      fails += check_border(&bb);
+      fails += check_stored_depth(&bb);
+      fails += check_clip_planes(&bb);
+      fails += check_stipple(&bb);
+      fails += check_slices(&bb);
    }
    return fails ? 1 : 0;
 }

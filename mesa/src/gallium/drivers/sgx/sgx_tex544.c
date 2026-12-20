@@ -11,9 +11,18 @@
 #include <string.h>
 
 #include "util/format/u_format.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 
 #include "sgx_tex544.h"
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+/* the texel-by-texel encoder in place of the block one */
+#define TEX_ENCODE_REF_ENV "SGX_TEX_ENCODE_REF"
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_tex_encode_ref, TEX_ENCODE_REF_ENV, false)
 
 /* the twiddle's interleave: each coordinate bit takes two index bits, y the
  * lower one (round 45, "Q3") */
@@ -73,6 +82,21 @@ static const struct {
     {SGX544_T1_FORMAT_VAL_L8_A8_OTHER, SGX544_T3_SELECT_VAL_L_TO_RGB_A1, false, false, 1, 1, 1}},
    {PIPE_FORMAT_A8_UNORM,
     {SGX544_T1_FORMAT_VAL_L8_A8_OTHER, SGX544_T3_SELECT_VAL_A_ALONE, false, false, 1, 1, 1}},
+   /* a 24-bit depth texture (sampled, not drawn into): its four bytes as an 8888 texel, the
+    * depth's high byte where the colour has red, put back together and compared in the
+    * fragment program (sgx_program.c lower_z24_unpack); the sampler has no depth format */
+   {PIPE_FORMAT_Z24X8_UNORM,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
+   {PIPE_FORMAT_Z24_UNORM_S8_UINT,
+    {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
+   {PIPE_FORMAT_R16G16B16A16_FLOAT,
+    {SGX544_T1_FORMAT_VAL_F16X4, SGX544_T3_SELECT_VAL_RGBA, false, false, 8, 1, 1}},
+   {PIPE_FORMAT_L16A16_FLOAT,
+    {SGX544_T1_FORMAT_VAL_F16F16, SGX544_T3_SELECT_VAL_L_TO_RGB_A, false, false, 4, 1, 1}},
+   {PIPE_FORMAT_L16_FLOAT,
+    {SGX544_T1_FORMAT_VAL_F16, SGX544_T3_SELECT_VAL_L_TO_RGB_A1, false, false, 2, 1, 1}},
+   {PIPE_FORMAT_A16_FLOAT,
+    {SGX544_T1_FORMAT_VAL_F16, SGX544_T3_SELECT_VAL_A_ALONE, false, false, 2, 1, 1}},
    {PIPE_FORMAT_ETC1_RGB8,
     {SGX544_T1_FORMAT_VAL_ETC1, SGX544_T3_SELECT_VAL_RGBA, true, false, 8, ETC1_BLOCK_TEXELS,
      ETC1_BLOCK_TEXELS}},
@@ -103,10 +127,26 @@ sgx544_tex_bgr_order(enum pipe_format format)
    case PIPE_FORMAT_B4G4R4A4_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_ETC1_RGB8:
+   /* (a 24-bit depth word read as B, G, R, A: the depth's bytes from low to high) */
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
       return true;
    default:
       return false;
    }
+}
+
+bool
+sgx544_tex_is_z24(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_Z24X8_UNORM || format == PIPE_FORMAT_Z24_UNORM_S8_UINT;
+}
+
+bool
+sgx544_tex_is_float(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_R16G16B16A16_FLOAT || format == PIPE_FORMAT_L16A16_FLOAT ||
+          format == PIPE_FORMAT_L16_FLOAT || format == PIPE_FORMAT_A16_FLOAT;
 }
 
 bool
@@ -300,9 +340,9 @@ unit_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, unsigned x0, un
 }
 
 void
-sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
-                      const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
-                      unsigned x1, unsigned y1)
+sgx544_tex_encode_box_ref(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
+                          const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
+                          unsigned x1, unsigned y1)
 {
    struct unit_box b;
 
@@ -327,6 +367,187 @@ sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, ui
             memcpy(dst + sgx544_tex_twiddle(x, y, b.pw, b.ph) * f->unit_bytes,
                    dst + sgx544_tex_twiddle(x, b.uy - 1, b.pw, b.ph) * f->unit_bytes,
                    f->unit_bytes);
+}
+
+/* ---- the encoder ----
+ *
+ * A unit's twiddled index is the sum of a part from x alone and a part from y alone, each in
+ * index bits of its own, so stepping a coordinate is an addition that carries through the other's
+ * bits. In a padded image of 4 units or more a side, each aligned 4 x 4 block of units is 16 units
+ * in a row (y0 x0 y1 x1 from the lowest bit), so whole blocks are written in order: the device
+ * mapping is write-combined, and nothing is read from it. */
+#define BLOCK_UNITS            4u
+#define BLOCK_AREA             (BLOCK_UNITS * BLOCK_UNITS)
+#define RGBA_OPAQUE_MASK       0xff000000u /* RGBA_ALPHA_BYTE of a little-endian texel */
+
+/* the index bits x takes in a padded pw x ph image; y has the others */
+static uint32_t
+twiddle_x_mask(unsigned pw, unsigned ph)
+{
+   return (uint32_t)sgx544_tex_twiddle(pw - 1, 0, pw, ph);
+}
+
+/* the next value of the part in mask's bits; past the last it wraps to 0 */
+static inline uint32_t
+twiddle_step(uint32_t part, uint32_t mask)
+{
+   return ((part | ~mask) + 1) & mask;
+}
+
+/* put_unit with the sizes known when compiled */
+static ALWAYS_INLINE void
+put_unit_fixed(uint8_t *to, const uint8_t *from, unsigned unit_bytes, bool force_alpha, bool etc1)
+{
+   if (etc1) {
+      const struct sgx544_tex_fmt f = {.etc1 = true, .unit_bytes = unit_bytes};
+
+      put_unit(&f, to, from);
+   } else if (force_alpha) {
+      uint32_t v;
+
+      memcpy(&v, from, sizeof(v));
+      v |= RGBA_OPAQUE_MASK;
+      memcpy(to, &v, sizeof(v));
+   } else {
+      memcpy(to, from, unit_bytes);
+   }
+}
+
+/* the aligned block of 16 units whose first is at from, to its place */
+static ALWAYS_INLINE void
+put_block(uint8_t *to, const uint8_t *from, size_t stride, unsigned unit_bytes, bool force_alpha,
+          bool etc1)
+{
+#if defined(__ARM_NEON)
+   if (unit_bytes == 4) {
+      /* rows 0 and 1 interleaved, then rows 2 and 3: y0 is the lowest bit, x0 the next */
+      uint32x4x2_t a = vzipq_u32(vreinterpretq_u32_u8(vld1q_u8(from)),
+                                 vreinterpretq_u32_u8(vld1q_u8(from + stride)));
+      uint32x4x2_t b = vzipq_u32(vreinterpretq_u32_u8(vld1q_u8(from + 2 * stride)),
+                                 vreinterpretq_u32_u8(vld1q_u8(from + 3 * stride)));
+      uint32x4_t alpha = vdupq_n_u32(force_alpha ? RGBA_OPAQUE_MASK : 0);
+
+      vst1q_u8(to, vreinterpretq_u8_u32(vorrq_u32(a.val[0], alpha)));
+      vst1q_u8(to + 16, vreinterpretq_u8_u32(vorrq_u32(b.val[0], alpha)));
+      vst1q_u8(to + 32, vreinterpretq_u8_u32(vorrq_u32(a.val[1], alpha)));
+      vst1q_u8(to + 48, vreinterpretq_u8_u32(vorrq_u32(b.val[1], alpha)));
+      return;
+   }
+   if (unit_bytes == 2) {
+      uint16x4x2_t a = vzip_u16(vreinterpret_u16_u8(vld1_u8(from)),
+                                vreinterpret_u16_u8(vld1_u8(from + stride)));
+      uint16x4x2_t b = vzip_u16(vreinterpret_u16_u8(vld1_u8(from + 2 * stride)),
+                                vreinterpret_u16_u8(vld1_u8(from + 3 * stride)));
+
+      vst1_u8(to, vreinterpret_u8_u16(a.val[0]));
+      vst1_u8(to + 8, vreinterpret_u8_u16(b.val[0]));
+      vst1_u8(to + 16, vreinterpret_u8_u16(a.val[1]));
+      vst1_u8(to + 24, vreinterpret_u8_u16(b.val[1]));
+      return;
+   }
+#endif
+   for (unsigned x = 0; x < BLOCK_UNITS; x += 2)
+      for (unsigned y = 0; y < BLOCK_UNITS; y += 2) {
+         const uint8_t *row0 = from + y * stride + x * unit_bytes, *row1 = row0 + stride;
+         uint8_t *quad = to + (2 * x + y) * 2 * unit_bytes;
+
+         put_unit_fixed(quad, row0, unit_bytes, force_alpha, etc1);
+         put_unit_fixed(quad + unit_bytes, row1, unit_bytes, force_alpha, etc1);
+         put_unit_fixed(quad + 2 * unit_bytes, row0 + unit_bytes, unit_bytes, force_alpha, etc1);
+         put_unit_fixed(quad + 3 * unit_bytes, row1 + unit_bytes, unit_bytes, force_alpha, etc1);
+      }
+}
+
+/* the units x0..x1, y0..y1 one at a time. Past the level's ux x uy units (its padding) they are
+ * the last column's and row's */
+static ALWAYS_INLINE void
+encode_units(uint8_t *dst, const uint8_t *src, size_t stride, const struct unit_box *b, unsigned x0,
+             unsigned y0, unsigned x1, unsigned y1, unsigned unit_bytes, bool force_alpha,
+             bool etc1)
+{
+   const uint32_t xm = twiddle_x_mask(b->pw, b->ph), ym = b->pw * b->ph - 1 - xm;
+   uint32_t xi0, yi;
+
+   if (x0 >= x1 || y0 >= y1)
+      return;
+   xi0 = (uint32_t)sgx544_tex_twiddle(x0, 0, b->pw, b->ph);
+   yi = (uint32_t)sgx544_tex_twiddle(0, y0, b->pw, b->ph);
+   for (unsigned y = y0; y < y1; y++, yi = twiddle_step(yi, ym)) {
+      const uint8_t *row = src + (size_t)MIN2(y, b->uy - 1) * stride;
+      uint32_t xi = xi0;
+
+      for (unsigned x = x0; x < x1; x++, xi = twiddle_step(xi, xm))
+         put_unit_fixed(dst + (size_t)(xi + yi) * unit_bytes,
+                        row + (size_t)MIN2(x, b->ux - 1) * unit_bytes, unit_bytes, force_alpha,
+                        etc1);
+   }
+}
+
+static ALWAYS_INLINE void
+encode_box(uint8_t *dst, const uint8_t *src, size_t stride, const struct unit_box *b,
+           unsigned unit_bytes, bool force_alpha, bool etc1)
+{
+   /* the last column and row go on into the padding (see the reference encoder) */
+   const unsigned x1 = b->ux1 == b->ux ? b->pw : b->ux1, y1 = b->uy1 == b->uy ? b->ph : b->uy1;
+   /* the whole aligned blocks of the box, none of them of padding */
+   const unsigned bx0 = ALIGN_POT(b->ux0, BLOCK_UNITS), by0 = ALIGN_POT(b->uy0, BLOCK_UNITS);
+   const unsigned bx1 = ROUND_DOWN_TO(b->ux1, BLOCK_UNITS), by1 = ROUND_DOWN_TO(b->uy1, BLOCK_UNITS);
+
+   if (b->pw < BLOCK_UNITS || b->ph < BLOCK_UNITS || bx0 >= bx1 || by0 >= by1) {
+      encode_units(dst, src, stride, b, b->ux0, b->uy0, x1, y1, unit_bytes, force_alpha, etc1);
+      return;
+   }
+
+   /* a block's place steps as a unit's, its two low bits a side left out */
+   const uint32_t xm = twiddle_x_mask(b->pw, b->ph) / BLOCK_AREA;
+   const uint32_t ym = b->pw * b->ph / BLOCK_AREA - 1 - xm;
+   const uint32_t xi0 = (uint32_t)sgx544_tex_twiddle(bx0, 0, b->pw, b->ph) / BLOCK_AREA;
+   uint32_t yi = (uint32_t)sgx544_tex_twiddle(0, by0, b->pw, b->ph) / BLOCK_AREA;
+
+   for (unsigned y = by0; y < by1; y += BLOCK_UNITS, yi = twiddle_step(yi, ym)) {
+      const uint8_t *row = src + (size_t)y * stride;
+      uint32_t xi = xi0;
+
+      for (unsigned x = bx0; x < bx1; x += BLOCK_UNITS, xi = twiddle_step(xi, xm))
+         put_block(dst + (size_t)(xi + yi) * BLOCK_AREA * unit_bytes, row + (size_t)x * unit_bytes,
+                   stride, unit_bytes, force_alpha, etc1);
+   }
+   /* what is left above, below, and on the two sides */
+   encode_units(dst, src, stride, b, b->ux0, b->uy0, x1, by0, unit_bytes, force_alpha, etc1);
+   encode_units(dst, src, stride, b, b->ux0, by1, x1, y1, unit_bytes, force_alpha, etc1);
+   encode_units(dst, src, stride, b, b->ux0, by0, bx0, by1, unit_bytes, force_alpha, etc1);
+   encode_units(dst, src, stride, b, bx1, by0, x1, by1, unit_bytes, force_alpha, etc1);
+}
+
+void
+sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
+                      const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
+                      unsigned x1, unsigned y1)
+{
+   struct unit_box b;
+
+   if (debug_get_option_sgx_tex_encode_ref()) {
+      sgx544_tex_encode_box_ref(f, w, h, dst, src, src_stride, x0, y0, x1, y1);
+      return;
+   }
+   unit_box(f, w, h, x0, y0, x1, y1, &b);
+   if (b.ux0 >= b.ux1 || b.uy0 >= b.uy1)
+      return;
+   /* a copy of the loops for each unit, so that a unit is a load and a store */
+   if (f->etc1)
+      encode_box(dst, src, src_stride, &b, 8, false, true);
+   else if (f->unit_bytes == 8) /* (RGBA half floats) */
+      encode_box(dst, src, src_stride, &b, 8, false, false);
+   else if (f->unit_bytes == 4 && f->force_alpha)
+      encode_box(dst, src, src_stride, &b, 4, true, false);
+   else if (f->unit_bytes == 4)
+      encode_box(dst, src, src_stride, &b, 4, false, false);
+   else if (f->unit_bytes == 2)
+      encode_box(dst, src, src_stride, &b, 2, false, false);
+   else if (f->unit_bytes == 1)
+      encode_box(dst, src, src_stride, &b, 1, false, false);
+   else
+      sgx544_tex_encode_box_ref(f, w, h, dst, src, src_stride, x0, y0, x1, y1);
 }
 
 void
@@ -357,10 +578,11 @@ wrap_value(unsigned wrap, unsigned *out)
       return true;
    case PIPE_TEX_WRAP_CLAMP_TO_EDGE:
    case PIPE_TEX_WRAP_CLAMP:
+   case PIPE_TEX_WRAP_CLAMP_TO_BORDER: /* (the pixel program puts the border in: sgx544_border) */
       *out = SGX544_T0_WRAP_VAL_CLAMP;
       return true;
    default:
-      return false; /* border and the mirrored clamps: no word known */
+      return false; /* the mirrored clamps: no word known */
    }
 }
 
@@ -417,8 +639,130 @@ sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler
       .mipmapped = view->u.tex.last_level > first,
       .cube = prsc->target == PIPE_TEXTURE_CUBE,
    };
+   /* a depth texture's bytes are not filtered: the depth is put back together from one texel */
+   if (sgx544_tex_is_z24(prsc->format)) {
+      s.min_linear = s.mag_linear = false;
+      if (s.mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
+         s.mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
+   }
    return sgx544_tex_words_raw(&f, minify(prsc->width0, first), minify(prsc->height0, first), &s,
                                base, t);
+}
+
+bool
+sgx544_tex_slice_grid(unsigned w, unsigned h, unsigned d, struct sgx_slices *s)
+{
+   const unsigned tile_w = w + 2 * SGX_SLICE_GUTTER, tile_h = h + 2 * SGX_SLICE_GUTTER;
+   size_t best = 0;
+
+   *s = (struct sgx_slices){.size = {w, h, d}};
+   if (!w || !h || !d)
+      return false;
+   for (unsigned cols = 1; cols <= d && cols * tile_w <= SGX544_T1_SIZE_MAX; cols++) {
+      const unsigned rows = DIV_ROUND_UP(d, cols);
+      const size_t texels = (size_t)sgx544_tex_pad(cols * tile_w) * sgx544_tex_pad(rows * tile_h);
+
+      if (rows * tile_h > SGX544_T1_SIZE_MAX || (best && texels >= best))
+         continue;
+      best = texels;
+      s->cols = cols;
+      s->rows = rows;
+   }
+   return best != 0;
+}
+
+unsigned
+sgx544_tex_slices_w(const struct sgx_slices *s)
+{
+   return s->cols * (s->size[0] + 2 * SGX_SLICE_GUTTER);
+}
+
+unsigned
+sgx544_tex_slices_h(const struct sgx_slices *s)
+{
+   return s->rows * (s->size[1] + 2 * SGX_SLICE_GUTTER);
+}
+
+size_t
+sgx544_tex_slices_bytes(const struct sgx544_tex_fmt *f, const struct sgx_slices *s)
+{
+   return sgx544_tex_level_bytes(f, sgx544_tex_slices_w(s), sgx544_tex_slices_h(s));
+}
+
+/* the places of texel i of n along a tile's side: its own and, at an edge, the opposite gutter's */
+static unsigned
+slice_places(unsigned i, unsigned n, unsigned at[3])
+{
+   unsigned k = 0;
+
+   at[k++] = i + SGX_SLICE_GUTTER;
+   if (i == 0)
+      at[k++] = n + SGX_SLICE_GUTTER;
+   if (i == n - 1)
+      at[k++] = 0;
+   return k;
+}
+
+void
+sgx544_tex_encode_slice(const struct sgx544_tex_fmt *f, const struct sgx_slices *s, unsigned z,
+                        uint8_t *dst, const uint8_t *src, size_t src_stride, unsigned x0,
+                        unsigned y0, unsigned x1, unsigned y1)
+{
+   const unsigned w = s->size[0], h = s->size[1];
+   const unsigned pw = sgx544_tex_pad(sgx544_tex_slices_w(s));
+   const unsigned ph = sgx544_tex_pad(sgx544_tex_slices_h(s));
+   const unsigned tx = z % s->cols * (w + 2 * SGX_SLICE_GUTTER);
+   const unsigned ty = z / s->cols * (h + 2 * SGX_SLICE_GUTTER);
+
+   if (z >= s->size[2])
+      return;
+   for (unsigned y = y0; y < MIN2(y1, h); y++) {
+      unsigned ys[3], ny = slice_places(y, h, ys);
+
+      for (unsigned x = x0; x < MIN2(x1, w); x++) {
+         unsigned xs[3], nx = slice_places(x, w, xs);
+
+         for (unsigned j = 0; j < ny; j++)
+            for (unsigned i = 0; i < nx; i++)
+               put_unit(f, dst + sgx544_tex_twiddle(tx + xs[i], ty + ys[j], pw, ph) * f->unit_bytes,
+                        src + y * src_stride + (size_t)x * f->unit_bytes);
+      }
+   }
+}
+
+bool
+sgx544_tex_slice_state(const struct pipe_sampler_state *ss, struct sgx_slices *s)
+{
+   const unsigned wrap[SGX_SLICE_AXES] = {ss->wrap_s, ss->wrap_t, ss->wrap_r};
+
+   for (unsigned i = 0; i < SGX_SLICE_AXES; i++) {
+      unsigned word;
+
+      if (!wrap_value(wrap[i], &word))
+         return false;
+      s->wrap[i] = word == SGX544_T0_WRAP_VAL_REPEAT   ? SGX_SLICE_WRAP_REPEAT
+                   : word == SGX544_T0_WRAP_VAL_MIRROR ? SGX_SLICE_WRAP_MIRROR
+                                                       : SGX_SLICE_WRAP_CLAMP;
+   }
+   /* (with a filter each way the slices are mixed for both) */
+   s->linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR ||
+               ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
+   return true;
+}
+
+bool
+sgx544_tex_slice_words(const struct sgx544_tex_fmt *f, const struct sgx_slices *s,
+                       const struct pipe_sampler_state *ss, uint32_t base, uint32_t t[4])
+{
+   const struct sgx544_tex_state st = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .min_linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR,
+      .mag_linear = ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR,
+      .mip_filter = PIPE_TEX_MIPFILTER_NONE,
+   };
+
+   return sgx544_tex_words_raw(f, sgx544_tex_slices_w(s), sgx544_tex_slices_h(s), &st, base, t);
 }
 
 bool

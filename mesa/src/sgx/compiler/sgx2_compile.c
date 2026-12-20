@@ -46,7 +46,9 @@
 
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "nir.h"
@@ -308,6 +310,7 @@ struct s2_ins {
    bool spill_packed; /* an `l` spill's offset limm: the slot bytes go in its high half */
    bool feedback; /* a discard's feedback nop (SGX_BLOCK_FEEDBACK) */
    bool dep_coord; /* a copy of a dependent read's coordinate into its pa (s2_coalesce_copies) */
+   bool helper;    /* runs on a quad's uncovered pixels too (s2_mark_helpers) */
 };
 
 struct s2_vreg {
@@ -421,6 +424,13 @@ struct s2_layout {
 #define S2_SMP_LOD_EXPLICIT   2u /* ... explicit lod (3 is gradients) */
 #define S2_DEP_CUBE_COORD_REGS 4u /* a cube's three coordinates, padded to a pair */
 #define S2_DEP_LOD_REGS       2u /* the bias or lod value's pair */
+/* a vertex read's lod when the shader gives none (texture2D in a vertex program is the explicit
+ * form at level 0: usse2-isa.md "0x1c, texture reads in a vertex program") */
+#define S2_VTX_TEX_LOD_ZERO_BITS 0x00000000u
+/* gl_FrontFacing (s2_emit_front_face): g16 bit 0, moved to the sign bit and spread */
+#define S2_G_FACING             16u
+#define S2_FACING_TO_SIGN_SHIFT 31u
+#define S2_FACING_ALL_BITS      0xffffffffu
 /* a program's dependent reads: each is its own smp and wdf. Up to S2_DEP_PA_WINDOW_READS of them
  * each keep a pair of their own (the form that ran); a program with more unpacks every texel right
  * after its wait and takes the pairs of that window again in turn */
@@ -505,6 +515,7 @@ struct s2_loop {
 struct s2_ctx {
    struct sgx_ctx *c;
    unsigned lean; /* S2_LEAN_*_FLAG: a selection that holds fewer registers */
+   unsigned lean_matters; /* the S2_LEAN_*_FLAGs that would have changed this selection */
    /* the last movi into each internal register (s2_movi_held) */
    const struct s2_ins *movi_last[SGX2_ISA_I_REGS];
    struct s2_val *vals;
@@ -623,6 +634,7 @@ struct s2_ctx {
    /* spilling: the sa register holding the scratch base (0 none), slots used */
    unsigned spill_sa;
    unsigned n_spill_slots;
+   bool helpers; /* the program has a read that uncovered pixels take part in (s2_mark_helpers) */
    /* with a slot key: the pa register holding this instance's base (and the next, a
     * temporary of the prologue), 0 none; the slot bytes */
    bool spill_keyed;
@@ -938,6 +950,9 @@ s2_copy_find(struct s2_ctx *s, const struct s2_ref x[S2_LANES], bool bcast, bool
          for (unsigned l = 0; l < S2_LANES; l++)
             hit &= x[l].file == S2_NONE || (!e->bcast && s2_ref_equal(&e->r[l], &x[l]));
       if (hit) {
+         s->lean_matters |= S2_LEAN_NO_REUSE_FLAG;
+         if (s->n_ins - e->used > window / S2_LEAN_REUSE_WINDOW_DIV)
+            s->lean_matters |= S2_LEAN_SHORT_REUSE_FLAG;
          if (touch)
             e->used = s->n_ins;
          return e;
@@ -1598,6 +1613,7 @@ s2_falu_run(struct s2_ctx *s, const struct s2_ref r[S2_LANES], unsigned need,
       if (f->file == S2_V) {
          if (sgx_debug(s->c, SGX_DBG_NO_FALU_SPAN) || (s->lean & S2_LEAN_NO_SPAN_FLAG))
             return false;
+         s->lean_matters |= S2_LEAN_NO_SPAN_FLAG;
          s2_vreg(s, f->n)->contig = true;
       }
       *next = *base;
@@ -5277,6 +5293,43 @@ s2_emit_discard(struct s2_ctx *s, nir_intrinsic_instr *in)
    s2_copy_flush(s);
 }
 
+/*
+ * gl_FrontFacing: bit 0 of special register g16 (usse2-isa.md "gl_FrontFacing: special register
+ * g16, bit 0"; the stock compiler tests it with test.and.ne). Here the bit becomes the program's
+ * boolean: shifted to the sign and spread over the word (0 or ~0), and on the float path anded
+ * with 1.0. The bit is the triangle's winding, so the draw's front winding decides its sense
+ * (sgx_compile_options.front_face_invert).
+ */
+static void
+s2_emit_front_face(struct s2_ctx *s, struct s2_val *v)
+{
+   struct s2_ref t = s2_vref(s2_new_vreg(s, 1), 0), m = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_SHL);
+
+   i->dst = t;
+   i->src[1] = s2_ref(S2_G, S2_G_FACING);
+   i->src[2] = s2_ref(S2_IMM, S2_FACING_TO_SIGN_SHIFT);
+   i = s2_add(s, SGX2_ISA_OPC_ASR);
+   i->dst = m;
+   i->src[1] = t;
+   i->src[2] = s2_ref(S2_IMM, S2_FACING_TO_SIGN_SHIFT);
+   if (s->c->opts->front_face_invert) {
+      struct s2_ref f = s2_vref(s2_new_vreg(s, 1), 0);
+
+      s2_bitwise(s, SGX2_ISA_OPC_XOR, f, m, s2_limm_reg(s, S2_FACING_ALL_BITS), false);
+      m = f;
+   }
+   if (!s->c->opts->native_integers) {
+      struct s2_ref f = s2_vref(s2_new_vreg(s, 1), 0);
+
+      s2_bitwise(s, SGX2_ISA_OPC_AND, f, m, s2_limm_reg(s, S2_F32_ONE_BITS), false);
+      m = f;
+   }
+   v->kind = S2_VAL_V;
+   v->n = m.n;
+   v->comp = m.comp;
+}
+
 static void
 s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
 {
@@ -5435,6 +5488,9 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
    }
    case nir_intrinsic_load_ubo:
       sgx_fail(c, "USSE2: a uniform block (no memory load in the backend yet)");
+      return;
+   case nir_intrinsic_load_front_face:
+      s2_emit_front_face(s, v);
       return;
    case nir_intrinsic_terminate:
    case nir_intrinsic_terminate_if:
@@ -5690,6 +5746,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       sgx_fail(c, "USSE2: more than %u dependent reads", S2_DEP_READS_MAX);
       return;
    }
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && unit < SGX_DEP_TEX_UNITS &&
+       c->opts->tex_float >> unit & 1) {
+      sgx_fail(c, "USSE2: a float cube map (the cube's float return has not run)");
+      return;
+   }
    /* with no words given at all the program is a trial, made again for the draw's textures
     * (the driver compiles at creation, before any texture is bound) */
    static const uint32_t no_words[SGX_DEP_TEX_WORDS];
@@ -5701,6 +5762,10 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       return;
    }
    const uint32_t *words = trial ? no_words : c->opts->dep_tex_words[unit];
+   /* a vertex program's read (usse2-isa.md "0x1c, texture reads in a vertex program"): always
+    * the explicit-lod form, its coordinate, texel, lod and state in temporaries (the vertex pa
+    * registers are the attributes the VDM fetches), the texel F32 */
+   const bool vtx = c->stage == MESA_SHADER_VERTEX;
    /* the coordinate and the texel in pa0-pa1 when the varying that made it is all the pa there is
     * (hardware: the pa2 form is wrong on every pixel; sgx544-a31.md "dependent reads") */
    const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
@@ -5710,13 +5775,14 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    const int lod_i = tex->op == nir_texop_txb ? nir_tex_instr_src_index(tex, nir_tex_src_bias)
                                               : tex->op == nir_texop_txl
                                                    ? nir_tex_instr_src_index(tex, nir_tex_src_lod) : -1;
-   const unsigned lod_regs = lod_i >= 0 ? S2_DEP_LOD_REGS : 0;
+   const unsigned lod_regs = lod_i >= 0 && !vtx ? S2_DEP_LOD_REGS : 0;
    /* a texel the program does arithmetic on comes back as F32, four registers from the
     * destination; a whole texel that is the colour stays packed U8 (its bytes are moved to o0).
-    * 2D reads only: the cube's float return has not run */
-   const bool f32 = !cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
-                    !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&
-                    !s2_dep_texel_is_colour(s, tex);
+    * 2D reads only in a pixel program: there the cube's float return has not run */
+   const bool f32 = vtx || (c->opts->tex_float >> unit & 1) ||
+                    (!cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
+                            !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&
+                            !s2_dep_texel_is_colour(s, tex));
    /* its state with T3's normalise bit: the floats 0-1 (s2_dep_unorm) */
    const bool unorm = f32 && s2_dep_unorm(s);
    const unsigned regs = MAX2(coord_regs + lod_regs, f32 ? S2_DEP_F32_REGS : 0);
@@ -5727,8 +5793,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
                     !s->pds_tex && c->n_pa_inputs <= S2_DEP_COORD_REGS;
    /* an F32 read past the iterations: its coordinate and texel in a run of four temporaries
     * (s2_dep_temps_ok), not in pa, which would widen every task's window by four */
-   const int tv = !pa0 && s2_dep_temps_ok(s, f32, cube, lod_regs) ? (int)s2_new_vreg(s, S2_DEP_F32_REGS)
-                                                                    : -1;
+   const int tv = vtx || (!pa0 && s2_dep_temps_ok(s, f32, cube, lod_regs))
+                     ? (int)s2_new_vreg(s, S2_DEP_F32_REGS)
+                     : -1;
+   /* a vertex read's lod: a pair of temporaries, the value in its first */
+   const int lv = vtx ? (int)s2_new_vreg(s, S2_DEP_LOD_REGS) : -1;
    unsigned pa = pa0 ? 0 : MAX2(pa_base, s->dep_pa_next);
    /* past the window, a program whose texels are unpacked after their waits takes its pairs again
     * from the window's start: every earlier texel is in temporaries by now */
@@ -5747,7 +5816,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    /* the coordinate a pair of its own, which may go to dead pa (s2_place) as the stock compiler
     * writes it over the varying it is made from; the texel's run may then start over it at the
     * smp (s2_smp_over_coord). nopareuse: the run's first pair, as before */
-   const int cv = tv >= 0 && !sgx_debug2(c, SGX_DBG2_NO_PA_REUSE) ? (int)s2_new_vreg(s, S2_DEP_COORD_REGS)
+   const int cv = tv >= 0 && !sgx_debug2(c, SGX_DBG2_NO_PA_REUSE) ? (int)s2_new_vreg(s, coord_regs)
                                                                    : -1;
    /* its coordinate in the texel's bank: on the tablet jellyfish's caustics read took 1.85 ms
     * more a frame (3D, 2048x1536) with its coordinate over vWorld's dead pa and its texel in r0-r3
@@ -5757,6 +5826,8 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    if (cv >= 0 && !sgx_debug2(c, SGX_DBG2_DEP_COORD_PA))
       s2_vreg(s, cv)->no_pa_reuse = true;
    const struct s2_ref coord = cv >= 0 ? s2_vref((unsigned)cv, 0) : run;
+   if (cv >= 0 && cube)
+      s2_vreg(s, cv)->contig = true; /* the smp reads three registers in a row */
    nir_legacy_src ls = nir_legacy_chase_src(&tex->src[ci].src);
 
    unsigned var = c->opts->dep_variant;
@@ -5796,7 +5867,16 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       if (var & SGX_DEP_VARIANT_NOSCHED)
          list_last_entry(&s->ins, struct s2_ins, link)->in.nosched = true;
    }
-   if (lod_i >= 0) {
+   if (vtx) {
+      s2_vreg(s, lv)->contig = true;
+      if (lod_i >= 0) {
+         nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
+
+         s2_copy(s, s2_vref((unsigned)lv, 0), s2_src_comp(s, &lsrc, 0));
+      } else {
+         s2_limm(s, s2_vref((unsigned)lv, 0), S2_VTX_TEX_LOD_ZERO_BITS);
+      }
+   } else if (lod_i >= 0) {
       /* the bias or lod value, in the pair after the coordinate: smp's second source */
       nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
 
@@ -5807,10 +5887,13 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
          s2_add(s, SGX2_ISA_OPC_NOP)->in.nosched = true;
    /* the state quad: temporaries (not below dep_state_reg), or a pa quad (a probe: the smp may
     * address a temporary absolutely, where a shared register is the stock form's) */
+   /* a vertex read: temporaries (the sa form is the pixel secondary's, the pa form a probe) */
+   bool state_sa = c->opts->dep_state_sa && !vtx;
+   const bool state_pa = c->opts->dep_state_in_pa && !vtx;
    unsigned t = 0;
    struct s2_ref state;
 
-   if (c->opts->dep_state_sa) {
+   if (state_sa) {
       /* the state words are the draw's secondary program's, in sa: the smp reads them there
        * and no limm writes them (the confirmed stock form: smp.2d paN, paN, saK) */
       /* (sa also holds uniforms when they are not immediates: the quads would clash with them) */
@@ -5823,12 +5906,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
 
       while (q < s->n_dep_quads && s->dep_read_unit[q] != unit)
          q++;
-      if (q == s->n_dep_quads) {
-         if (q == S2_DEP_STATE_QUADS_MAX) {
-            sgx_fail(c, "USSE2: dependent reads of more than %u texture units (the secondary "
-                        "writes %u state words)", S2_DEP_STATE_QUADS_MAX, SGX_DEP_SA_MAX);
-            return;
-         }
+      if (q == S2_DEP_STATE_QUADS_MAX) {
+         /* the secondary has no room for more: this unit's words are limms into temporaries, as a
+          * vertex read's are */
+         state_sa = false;
+      } else if (q == s->n_dep_quads) {
          for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++)
             s->dep_sa[S2_DEP_TEX_STATE_REGS * q + k] = words[k];
          s->dep_read_unit[q] = unit;
@@ -5836,11 +5918,14 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
          s->n_dep_sa = S2_DEP_TEX_STATE_REGS * s->n_dep_quads;
       }
       /* an F32 read's floats normalised (a packed read of the unit is unchanged by it) */
-      if (unorm)
+      if (unorm && state_sa)
          s->dep_sa[S2_DEP_TEX_STATE_REGS * q + S2_DEP_T3_WORD] |= S2_DEP_T3_UNORM_FLAG;
       state = s2_ref(S2_SA, c->opts->dep_state_sa_base + S2_DEP_TEX_STATE_REGS * q);
       s->dep_sa_base = c->opts->dep_state_sa_base;
-   } else if (c->opts->dep_state_in_pa) {
+   }
+   if (state_sa) {
+      /* placed above */
+   } else if (state_pa) {
       state = s2_ref(S2_PA, c->opts->dep_state_pa);
       s->pa_extra = MAX2(s->pa_extra, c->opts->dep_state_pa + S2_DEP_TEX_STATE_REGS);
    } else {
@@ -5849,8 +5934,8 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       s2_vreg(s, t)->contig = true;
       state = s2_vref(t, 0);
    }
-   for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !c->opts->dep_state_sa; k++) {
-      s2_limm(s, c->opts->dep_state_in_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
+   for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !state_sa; k++) {
+      s2_limm(s, state_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
               words[k] | (unorm && k == S2_DEP_T3_WORD ? S2_DEP_T3_UNORM_FLAG : 0));
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
 
@@ -5875,9 +5960,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    i->src[1] = state;
    i->src[2] = s2_ref(S2_IMM, 0); /* no lod or bias source */
    i->in.h12_15 = f32 ? S2_SMP_RETURN_F32 : c->opts->dep_smp_mask;
-   if (lod_i >= 0) {
-      nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
-
+   if (vtx) {
+      i->in.lod = S2_SMP_LOD_EXPLICIT;
+      i->in.skipinv = true;
+      i->src[2] = s2_vref((unsigned)lv, 0);
+   } else if (lod_i >= 0) {
       i->in.lod = tex->op == nir_texop_txb ? S2_SMP_LOD_BIAS : S2_SMP_LOD_EXPLICIT;
       i->in.skipinv = tex->op == nir_texop_txl; /* h23: set for an explicit lod, clear for a bias */
       i->src[2] = s2_ref(S2_PA, pa + coord_regs);
@@ -5921,6 +6008,52 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
 
 /* a 2D read's coordinate that is not a varying's first components, whole (a computed or partial one):
  * that read is dependent, and then every read is, since the PDS's samples and smp do not mix */
+/* Two reads of which one is computed with, not only moved to the colour: the PDS's second texel
+ * comes back packed U8 (its F32 return is not known), and the move that would take its bytes is
+ * wrong on the hardware (dEQP fbo.render.color.mix_*: garbage in blocks of 4 x 4). The smp returns
+ * F32, so both are dependent reads. SGX_COMPILER_DEBUG2=nodeptwo leaves them to the PDS. */
+/*
+ * Whether a pixel program reads a cube map at a varying as it is. The PDS can sample one, but it
+ * takes a wrong mip level in the 2 x 2 pixels a triangle's edge crosses (hardware 2026-12-20,
+ * dEQP basic_texsubimage2d.*_cube); the smp, whose uncovered pixels have their coordinates
+ * (s2_mark_helpers), is right, so such a read is made dependent, and the others beside it.
+ */
+bool
+sgx2_reads_a_cube(const struct sgx_ctx *c, nir_function_impl *impl)
+{
+   if (c->stage != MESA_SHADER_FRAGMENT || sgx_debug2(c, SGX_DBG2_CUBE_PDS))
+      return false;
+   nir_foreach_block (blk, impl)
+      nir_foreach_instr (instr, blk)
+         if (instr->type == nir_instr_type_tex &&
+             nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+            return true;
+   return false;
+}
+
+bool
+sgx2_two_reads_in_arithmetic(const struct sgx_ctx *c, nir_function_impl *impl)
+{
+   unsigned n = 0;
+   bool arith = false;
+
+   if (c->stage != MESA_SHADER_FRAGMENT || sgx_debug2(c, SGX_DBG2_NO_DEP_TWO))
+      return false;
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         n++;
+         nir_foreach_use_including_if (src, &nir_instr_as_tex(instr)->def) {
+            nir_instr *use = nir_src_is_if(src) ? NULL : nir_src_use_instr(src);
+
+            arith |= !use || use->type == nir_instr_type_alu;
+         }
+      }
+   }
+   return n > 1 && arith;
+}
+
 static bool
 s2_any_computed_coord(nir_function_impl *impl)
 {
@@ -5997,6 +6130,7 @@ sgx2_pds_merge_pick(const struct sgx_ctx *c, nir_function_impl *impl, struct sgx
    int coord = -1;
 
    if (!c->opts->pds_sample_merge || c->stage != MESA_SHADER_FRAGMENT || c->opts->dep_force ||
+       c->opts->tex_float ||
        c->n_iters < 2 || c->n_iters > S2_ITERS_MAX)
       return NULL;
    nir_foreach_block (blk, impl) {
@@ -6148,6 +6282,26 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
 
    bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
 
+   /* a vertex program's read: texture2D, textureCube or their Lod forms, the explicit-lod smp
+    * (usse2-isa.md "0x1c, texture reads in a vertex program"); no shadow compare has run */
+   if (c->stage == MESA_SHADER_VERTEX) {
+      const bool lod = tex->op == nir_texop_txl;
+      const bool vcube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+
+      if ((tex->op != nir_texop_tex && !lod) ||
+          (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !vcube) ||
+          tex->is_array || tex->is_shadow || ci < 0 || tex->num_srcs != (lod ? 2u : 1u) ||
+          tex->coord_components != (vcube ? 3u : 2u) || tex->def.num_components != S2_VEC4 ||
+          tex->def.bit_size != 32) {
+         sgx_fail(c, "USSE2: a vertex program samples only 2D and cube samplers, with or "
+                     "without an lod (this read: op %u, dim %u, %u sources%s%s)",
+                  (unsigned)tex->op, (unsigned)tex->sampler_dim, tex->num_srcs,
+                  tex->is_array ? ", array" : "", tex->is_shadow ? ", shadow" : "");
+         return;
+      }
+      s2_emit_dep_tex(s, tex, ci);
+      return;
+   }
    if (c->stage == MESA_SHADER_FRAGMENT && ci >= 0 &&
        tex->op == nir_texop_txd) {
       sgx_fail(c, "USSE2: a texture read with gradients (textureGrad): lowered to an explicit lod first, so this one "
@@ -7262,17 +7416,23 @@ s2_schedule_region(struct s2_ctx *s, struct s2_ins **arr, unsigned n_total,
    struct s2_ins **out = ralloc_array(s->c, struct s2_ins *, count);
    unsigned *eager_visit = ralloc_array(s->c, unsigned, count);
    memset(eager_visit, 0, sizeof(*eager_visit) * count);
+   /* the words no word left depends on (s2_sched_better is a total order: which of them is
+    * looked at first doesn't matter) */
+   unsigned *ready = ralloc_array(s->c, unsigned, count), n_ready = 0;
+   for (unsigned k = 0; k < count; k++)
+      if (!nodes[k].indeg)
+         ready[n_ready++] = k;
    for (unsigned step = 0; step < count; step++) {
       int best = -1;
-      unsigned stamp = step + 1;
+      unsigned stamp = step + 1, best_at = 0;
 
-      for (unsigned k = 0; k < count; k++) {
-         if (nodes[k].done || nodes[k].indeg)
-            continue;
+      for (unsigned r = 0; r < n_ready; r++) {
+         const unsigned k = ready[r];
+
          if (best < 0 ||
              s2_sched_better(nodes, head, &edges, rem_nonleaf, eager_visit, stamp,
                              remaining, live_out, key_live, k, (unsigned)best, mode))
-            best = (int)k;
+            best = (int)k, best_at = r;
       }
       if (best < 0) {
          /* a cycle (should not happen): keep the original order */
@@ -7281,6 +7441,7 @@ s2_schedule_region(struct s2_ctx *s, struct s2_ins **arr, unsigned n_total,
          break;
       }
       nodes[best].done = true;
+      ready[best_at] = ready[--n_ready];
       out[step] = nodes[best].ins;
       uint32_t keys[S2_SCHED_KEY_MAX];
       unsigned nt = s2_sched_touched(&nodes[best], keys);
@@ -7294,7 +7455,8 @@ s2_schedule_region(struct s2_ctx *s, struct s2_ins **arr, unsigned n_total,
       for (int e = head[best]; e >= 0;
            e = util_dynarray_element(&edges, struct s2_sched_edge, e)->next) {
          unsigned to = util_dynarray_element(&edges, struct s2_sched_edge, e)->to;
-         nodes[to].indeg--;
+         if (!--nodes[to].indeg)
+            ready[n_ready++] = to;
          nodes[to].hot = true;
          if (!nodes[best].leaf)
             rem_nonleaf[to]--;
@@ -7359,6 +7521,14 @@ s2_sched_ptr_index(const struct s2_sched_ptr *map, unsigned n, const struct s2_i
    return map[lo].idx;
 }
 
+/* the scheduler's shortcuts, which change its time and not its result; off with
+ * SGX_COMPILER_DEBUG2=slowsched */
+static bool
+s2_fast_sched(const struct s2_ctx *s)
+{
+   return !sgx_debug2(s->c, SGX_DBG2_SLOW_SCHED);
+}
+
 /* the evaluator: the allocator's liveness and placement over a given order */
 struct s2_eval {
    struct s2_ctx *s;
@@ -7367,6 +7537,52 @@ struct s2_eval {
    int *first, *last;
    int *label_at;
    struct s2_unit *units;
+   /* the relocation search's (s2_search_start), NULL without it */
+   struct s2_search *search;
+};
+
+/* what each pair of temporaries holds: whether a unit still needs it, the unit that had it last
+ * and which of its pairs that was */
+struct s2_search_state {
+   uint64_t held;
+   int16_t unit[SGX2_ISA_PSRC_NUM_MASK + 1];
+   uint8_t pair[SGX2_ISA_PSRC_NUM_MASK + 1];
+};
+static_assert(SGX2_ISA_PSRC_NUM_MASK + 1 == 64, "a bit of s2_search_state.held a pair");
+#define S2_SEARCH_UNITS_MAX INT16_MAX
+#define S2_SEARCH_SIG_BITS  64u
+
+/*
+ * What the relocation search keeps of the order it has, so that a move costs only what it
+ * changes. A move takes a block past words of its own straight run, so only the ranges of the
+ * pairs those words touch change, and only within the positions it spans: the sum of the ranges
+ * follows from them alone, and the pairs live across the gap between two words outside the span
+ * stay. Those gaps bound the temporaries from below, and most moves are refused by the bound.
+ */
+struct s2_search {
+   int *base_last;     /* per key: the last touch, a loop's extension left out */
+   int *span_first;    /* per key: its first and last position in the move's span */
+   int *span_last;
+   unsigned *stamp;    /* per key: the move that last touched it */
+   unsigned n_moves;   /* the stamps given */
+   uint32_t *keys;     /* the keys in the move's span */
+   int *save_first, *save_last; /* their ranges before it */
+   unsigned *gap_before; /* per position: the most pairs live across a gap before it */
+   unsigned *gap_after;  /* ... and across the gap after it or a later one */
+   /* the units, in the vregs' order (s2_eval.units) */
+   unsigned n_units;
+   int *unit_of_key;   /* per key: the unit that holds it, -1 an internal register's */
+   unsigned *unit_key; /* per unit: its first key */
+   int *unit_at;       /* per position: the first unit that starts there, -1 none */
+   int *unit_next;
+   /* the placement, per position (one past the last word too) */
+   struct s2_search_state *state; /* what the pairs hold before it */
+   unsigned *top_before; /* the temporaries the units before it took */
+   unsigned *top_after;  /* those the units from it on took */
+   uint64_t *ends; /* per position: the pairs held that a unit needs last there (0 between placements) */
+   /* per word: a bit of each key it touches, and of the one it writes (two words that share no
+    * bit share no key) */
+   uint64_t *touch_sig, *write_sig;
 };
 
 static bool s2_inplace_ok(const struct s2_ctx *s, const struct s2_ins *i, const struct s2_vreg *v,
@@ -7377,6 +7593,7 @@ s2_eval_init(struct s2_eval *e, struct s2_ctx *s, struct s2_ins **arr, unsigned 
 {
    e->s = s;
    e->n = n;
+   e->search = NULL;
    e->nv = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
    e->nk = s->n_keys;
    e->nodes = ralloc_array(s->c, struct s2_sched_node, n);
@@ -7516,6 +7733,16 @@ s2_eval_top(struct s2_eval *e, const unsigned *order, unsigned *area_out)
    return top;
 }
 
+/* the keys s2_eval_top counts a word as touching (its reads, then its write, perhaps twice) */
+static unsigned
+s2_search_keys(const struct s2_sched_node *n, uint32_t keys[S2_SCHED_KEY_MAX + 1])
+{
+   memcpy(keys, n->read, sizeof(*keys) * n->nread);
+   if (n->has_write)
+      keys[n->nread] = n->write;
+   return n->nread + n->has_write;
+}
+
 /* whether two words conflict on a temporary pair (one of them writes it) */
 static bool
 s2_sched_conflict(const struct s2_sched_node *a, const struct s2_sched_node *b)
@@ -7563,10 +7790,369 @@ static bool
 s2_sched_block_conflict(const struct s2_eval *e, const unsigned *order,
                         unsigned pos, unsigned len, unsigned j)
 {
+   const struct s2_search *q = e->search;
+
+   if (q) {
+      uint64_t touch = 0, write = 0;
+
+      for (unsigned k = 0; k < len; k++) {
+         touch |= q->touch_sig[order[pos + k]];
+         write |= q->write_sig[order[pos + k]];
+      }
+      if (!(touch & q->write_sig[order[j]]) && !(write & q->touch_sig[order[j]]))
+         return false;
+   }
    for (unsigned k = 0; k < len; k++)
       if (s2_sched_conflict(&e->nodes[order[pos + k]], &e->nodes[order[j]]))
          return true;
    return false;
+}
+
+/* a key's last touch with the loops' extension (s2_eval_top's, for one key) */
+static int
+s2_search_loop_last(const struct s2_eval *e, int first, int last)
+{
+   const struct s2_ctx *s = e->s;
+
+   for (bool moved = s->n_loops > 0; moved;) {
+      moved = false;
+      for (unsigned k = 0; k < s->n_loops; k++) {
+         const int head = e->label_at[s->loops[k].head], exit = e->label_at[s->loops[k].exit];
+
+         if (first >= 0 && first < head && last >= head && last < exit) {
+            last = exit;
+            moved = true;
+         }
+      }
+   }
+   return last;
+}
+
+/* unit k's range from its keys' ranges */
+static void
+s2_search_unit_range(struct s2_eval *e, unsigned k)
+{
+   struct s2_unit *u = &e->units[k];
+   const unsigned base = e->search->unit_key[k];
+
+   u->first = u->last = -1;
+   for (unsigned j = 0; j < u->np; j++) {
+      const int first = e->first[base + j], last = e->last[base + j];
+
+      if (first < 0)
+         continue;
+      u->first = u->first < 0 ? first : MIN2(u->first, first);
+      u->last = MAX2(u->last, last);
+   }
+}
+
+/* unit k among those that start at one position: in the vregs' order (as s2_eval_top's stable
+ * sort leaves them) */
+static void
+s2_search_link(struct s2_search *q, unsigned k, int first)
+{
+   int *at = &q->unit_at[first];
+
+   while (*at >= 0 && *at < (int)k)
+      at = &q->unit_next[*at];
+   q->unit_next[k] = *at;
+   *at = (int)k;
+}
+
+/* whether the pairs held before pos are those of the order recorded, by the same units */
+static bool
+s2_search_same_state(const struct s2_search_state *a, const struct s2_search_state *b)
+{
+   if (a->held != b->held)
+      return false;
+   u_foreach_bit64 (p, a->held)
+      if (a->unit[p] != b->unit[p] || a->pair[p] != b->pair[p])
+         return false;
+   return true;
+}
+
+/* s2_eval_top's placement of the units that start at lo or later, from the state before lo:
+ * the temporaries the program needs, or S2_NO_PLACEMENT as soon as they are more than limit.
+ * With record, each position's state is kept; else the placement ends where the pairs, past hi,
+ * hold what they did in the order recorded (the ranges past hi are the same) */
+static unsigned
+s2_search_place(struct s2_eval *e, const unsigned *order, unsigned lo, unsigned hi,
+                unsigned limit, bool record)
+{
+   struct s2_search *q = e->search;
+   struct s2_search_state st = q->state[lo];
+   unsigned top = q->top_before[lo], pos;
+
+   u_foreach_bit64 (p, st.held)
+      q->ends[e->units[st.unit[p]].last] |= BITFIELD64_BIT(p);
+   for (pos = lo; pos < e->n; pos++) {
+      unsigned here = 0;
+
+      if (record) {
+         q->state[pos] = st;
+         q->top_before[pos] = top;
+      } else if (pos > hi && s2_search_same_state(&st, &q->state[pos])) {
+         top = MAX2(top, q->top_after[pos]);
+         if (top > limit)
+            top = S2_NO_PLACEMENT;
+         break;
+      }
+      for (int k = q->unit_at[pos]; k >= 0; k = q->unit_next[k]) {
+         const struct s2_unit *u = &e->units[k];
+         const unsigned np = u->np;
+         uint64_t free = ~st.held;
+
+         for (unsigned j = 1; j < np; j++)
+            free &= ~st.held >> j;
+         if (np == 1)
+            u_foreach_bit64 (p, q->ends[pos] & ~BITFIELD64_MASK(u->minp)) {
+               if (free & BITFIELD64_MASK(p) & ~BITFIELD64_MASK(u->minp))
+                  break;
+               if (s2_inplace_ok(e->s, e->nodes[order[pos]].ins, u->v, u->j,
+                                 e->units[st.unit[p]].v, st.pair[p])) {
+                  free |= BITFIELD64_BIT(p);
+                  break;
+               }
+            }
+         free &= ~BITFIELD64_MASK(u->minp);
+         const unsigned p = free ? (unsigned)ffsll(free) - 1 : 0;
+
+         if (!free || (p + np) * S2_LANES > limit) {
+            top = S2_NO_PLACEMENT;
+            goto done;
+         }
+         const uint64_t pairs = BITFIELD64_MASK(np) << p;
+
+         for (unsigned j = 0; j < np; j++) {
+            st.unit[p + j] = (int16_t)k;
+            st.pair[p + j] = (uint8_t)(u->j + j);
+         }
+         st.held |= pairs;
+         q->ends[pos] &= ~pairs;
+         q->ends[u->last] |= pairs;
+         here = MAX2(here, (p + np) * S2_LANES);
+      }
+      top = MAX2(top, here);
+      if (record)
+         q->top_after[pos] = here;
+      st.held &= ~q->ends[pos];
+      q->ends[pos] = 0;
+   }
+done:
+   /* (what is still held ends later) */
+   u_foreach_bit64 (p, st.held)
+      q->ends[e->units[st.unit[p]].last] = 0;
+   if (record) {
+      q->top_after[e->n] = 0;
+      for (pos = e->n; pos-- > 0;)
+         q->top_after[pos] = MAX2(q->top_after[pos], q->top_after[pos + 1]);
+   }
+   return top;
+}
+
+/* the search's record of the order it goes on from */
+static void
+s2_search_refresh(struct s2_eval *e, const unsigned *order)
+{
+   struct s2_search *q = e->search;
+
+   for (unsigned key = 0; key < e->nk; key++)
+      e->first[key] = q->base_last[key] = -1;
+   for (unsigned pos = 0; pos < e->n; pos++) {
+      uint32_t keys[S2_SCHED_KEY_MAX + 1];
+      const unsigned nt = s2_search_keys(&e->nodes[order[pos]], keys);
+
+      for (unsigned j = 0; j < nt; j++) {
+         if (e->first[keys[j]] < 0)
+            e->first[keys[j]] = (int)pos;
+         q->base_last[keys[j]] = (int)pos;
+      }
+   }
+   for (unsigned key = 0; key < e->nk; key++)
+      e->last[key] = s2_search_loop_last(e, e->first[key], q->base_last[key]);
+
+   /* the units by where they start, and the pairs live across each gap (a unit's first word to
+    * its last) from their changes */
+   int *change = q->span_first; /* (scratch here: s2_search_start's size is enough) */
+   int live = 0;
+   unsigned most = 0;
+
+   memset(change, 0, sizeof(*change) * e->n);
+   memset(q->unit_at, -1, sizeof(*q->unit_at) * e->n);
+   for (unsigned k = q->n_units; k-- > 0;) {
+      const struct s2_unit *u = &e->units[k];
+
+      s2_search_unit_range(e, k);
+      if (u->first < 0)
+         continue;
+      s2_search_link(q, k, u->first);
+      change[u->first] += (int)u->np;
+      change[u->last] -= (int)u->np;
+   }
+   for (unsigned pos = 0; pos < e->n; pos++) {
+      q->gap_before[pos] = most;
+      live += change[pos];
+      q->gap_after[pos] = (unsigned)live;
+      most = MAX2(most, (unsigned)live);
+   }
+   for (unsigned pos = e->n - 1; pos-- > 0;)
+      q->gap_after[pos] = MAX2(q->gap_after[pos], q->gap_after[pos + 1]);
+   s2_search_place(e, order, 0, 0, S2_NO_PLACEMENT, true);
+}
+
+static void
+s2_search_start(struct s2_eval *e, const unsigned *order)
+{
+   const unsigned n = e->n, nk = e->nk, n_span = MAX2(n, nk);
+
+   if (!n || e->max_units > S2_SEARCH_UNITS_MAX)
+      return;
+   struct s2_search *q = rzalloc(e->s->c, struct s2_search);
+
+   q->base_last = ralloc_array(q, int, nk);
+   q->span_first = ralloc_array(q, int, n_span);
+   q->span_last = ralloc_array(q, int, nk);
+   q->stamp = rzalloc_array(q, unsigned, nk);
+   q->keys = ralloc_array(q, uint32_t, nk);
+   q->save_first = ralloc_array(q, int, nk);
+   q->save_last = ralloc_array(q, int, nk);
+   q->gap_before = ralloc_array(q, unsigned, n);
+   q->gap_after = ralloc_array(q, unsigned, n);
+   q->unit_of_key = ralloc_array(q, int, nk);
+   q->unit_key = ralloc_array(q, unsigned, MAX2(e->max_units, 1));
+   q->unit_at = ralloc_array(q, int, n);
+   q->unit_next = ralloc_array(q, int, MAX2(e->max_units, 1));
+   q->state = ralloc_array(q, struct s2_search_state, n + 1);
+   q->top_before = ralloc_array(q, unsigned, n + 1);
+   q->top_after = ralloc_array(q, unsigned, n + 1);
+   q->ends = rzalloc_array(q, uint64_t, n);
+   q->touch_sig = rzalloc_array(q, uint64_t, n);
+   q->write_sig = rzalloc_array(q, uint64_t, n);
+   memset(&q->state[0], 0, sizeof(q->state[0]));
+   q->top_before[0] = 0;
+   memset(q->unit_of_key, -1, sizeof(*q->unit_of_key) * nk);
+   for (unsigned v = 0; v < e->nv; v++) {
+      struct s2_vreg *r = s2_vreg(e->s, v);
+      const unsigned pairs = DIV_ROUND_UP(r->size, S2_LANES), np = r->contig ? pairs : 1;
+
+      for (unsigned j = 0; j < pairs; j += np) {
+         for (unsigned i = 0; i < np; i++)
+            q->unit_of_key[e->s->vreg_key_base[v] + j + i] = (int)q->n_units;
+         q->unit_key[q->n_units] = e->s->vreg_key_base[v] + j;
+         e->units[q->n_units++] =
+            (struct s2_unit){.v = r, .j = j, .np = np, .minp = r->min_reg / S2_LANES};
+      }
+   }
+   for (unsigned k = 0; k < n; k++) {
+      uint32_t keys[S2_SCHED_KEY_MAX + 1];
+      const unsigned nt = s2_search_keys(&e->nodes[k], keys);
+
+      for (unsigned j = 0; j < nt; j++)
+         q->touch_sig[k] |= BITFIELD64_BIT(keys[j] % S2_SEARCH_SIG_BITS);
+      if (e->nodes[k].has_write)
+         q->write_sig[k] = BITFIELD64_BIT(e->nodes[k].write % S2_SEARCH_SIG_BITS);
+   }
+   e->search = q;
+   s2_search_refresh(e, order);
+}
+
+/* the units of the move's keys where e->first and e->last now put them: every unit that starts
+ * in the span [lo, hi] is one of theirs */
+static void
+s2_search_relink(struct s2_eval *e, unsigned lo, unsigned hi, unsigned nt)
+{
+   struct s2_search *q = e->search;
+
+   memset(&q->unit_at[lo], -1, sizeof(*q->unit_at) * (hi - lo + 1));
+   for (unsigned j = 0; j < nt; j++) {
+      const int k = q->unit_of_key[q->keys[j]];
+
+      if (k < 0)
+         continue;
+      const struct s2_unit *u = &e->units[k];
+
+      s2_search_unit_range(e, (unsigned)k);
+      if (u->first < (int)lo)
+         continue;
+      /* (a unit of several keys is linked once) */
+      bool linked = false;
+      for (int i = q->unit_at[u->first]; i >= 0 && !linked; i = q->unit_next[i])
+         linked = i == k;
+      if (!linked)
+         s2_search_link(q, (unsigned)k, u->first);
+   }
+}
+
+/* the move of the len words at pos to target, taken (true, *top and *area its own) when
+ * s2_sched_score_better says so of what s2_eval_top would give; else the order is as it was */
+static bool
+s2_search_move(struct s2_eval *e, unsigned *order, unsigned pos, unsigned len, unsigned target,
+               unsigned *top, unsigned *area)
+{
+   struct s2_search *q = e->search;
+   const unsigned lo = MIN2(pos, target), hi = MAX2(pos, target) + len - 1;
+   const int block_by = (int)target - (int)pos, other_by = target > pos ? -(int)len : (int)len;
+   const unsigned stamp = ++q->n_moves;
+   unsigned nt = 0, a = *area;
+
+   for (unsigned at = lo; at <= hi; at++) {
+      const int to = (int)at + (at >= pos && at < pos + len ? block_by : other_by);
+      uint32_t keys[S2_SCHED_KEY_MAX + 1];
+      const unsigned nk = s2_search_keys(&e->nodes[order[at]], keys);
+
+      for (unsigned j = 0; j < nk; j++) {
+         const uint32_t key = keys[j];
+
+         if (q->stamp[key] != stamp) {
+            q->stamp[key] = stamp;
+            q->keys[nt++] = key;
+            q->span_first[key] = q->span_last[key] = to;
+            continue;
+         }
+         q->span_first[key] = MIN2(q->span_first[key], to);
+         q->span_last[key] = MAX2(q->span_last[key], to);
+      }
+   }
+   for (unsigned j = 0; j < nt; j++) {
+      const uint32_t key = q->keys[j];
+      const int first = e->first[key] < (int)lo ? e->first[key] : q->span_first[key];
+      const int base = q->base_last[key] > (int)hi ? q->base_last[key] : q->span_last[key];
+
+      q->span_first[key] = first;
+      q->span_last[key] = s2_search_loop_last(e, first, base);
+      a += (unsigned)((q->span_last[key] - first) - (e->last[key] - e->first[key]));
+   }
+
+   /* better: fewer temporaries, or as many and shorter ranges */
+   const unsigned limit = a < *area ? *top : *top - 1;
+
+   if (MAX2(q->gap_before[lo], q->gap_after[hi]) * S2_LANES > limit || q->top_before[lo] > limit)
+      return false;
+   for (unsigned j = 0; j < nt; j++) {
+      const uint32_t key = q->keys[j];
+
+      q->save_first[j] = e->first[key];
+      q->save_last[j] = e->last[key];
+      e->first[key] = q->span_first[key];
+      e->last[key] = q->span_last[key];
+   }
+   s2_sched_move_block(order, pos, len, target);
+   s2_search_relink(e, lo, hi, nt);
+   const unsigned t = s2_search_place(e, order, lo, hi, limit, false);
+
+   if (t == S2_NO_PLACEMENT) {
+      s2_sched_move_block(order, target, len, pos);
+      for (unsigned j = 0; j < nt; j++) {
+         e->first[q->keys[j]] = q->save_first[j];
+         e->last[q->keys[j]] = q->save_last[j];
+      }
+      s2_search_relink(e, lo, hi, nt);
+      return false;
+   }
+   *top = t;
+   *area = a;
+   s2_search_refresh(e, order);
+   return true;
 }
 
 /*
@@ -7585,6 +8171,8 @@ s2_sched_local_search(struct s2_eval *e, unsigned *order, unsigned *top_io, unsi
    unsigned n = e->n, top = *top_io, evals = 0, area = 0;
 
    s2_eval_top(e, order, &area);
+   if (s2_fast_sched(e->s))
+      s2_search_start(e, order);
    for (unsigned move = 0; move < S2_SCHED_SEARCH_MOVES_MAX && top > budget &&
                             evals < S2_SCHED_SEARCH_EVALS_MAX; move++) {
       bool improved = false;
@@ -7618,6 +8206,11 @@ s2_sched_local_search(struct s2_eval *e, unsigned *order, unsigned *top_io, unsi
                if (!crossed)
                   continue;
                unsigned target = dir == 0 ? pos + crossed : pos - crossed;
+               if (e->search) {
+                  evals++;
+                  improved = s2_search_move(e, order, pos, len, target, &top, &area);
+                  continue;
+               }
                s2_sched_move_block(order, pos, len, target);
                unsigned t, a;
                t = s2_eval_top(e, order, &a);
@@ -7820,7 +8413,14 @@ s2_schedule(struct s2_ctx *s)
       best[k] = k;
    unsigned best_top = s2_eval_top(&e, best, NULL);
 
+   /* (with no testmask in the program its two ways of treating one give the same order) */
+   bool testmasks = !s2_fast_sched(s);
+   for (k = 0; k < n && !testmasks; k++)
+      testmasks = s2_sched_barrier(s, arr[k], false) != s2_sched_barrier(s, arr[k], true);
+
    for (unsigned v = 0; v < ARRAY_SIZE(variants); v++) {
+      if (variants[v].sched_testmask && !testmasks)
+         continue;
       memcpy(warr, arr, sizeof(*arr) * n);
       s2_schedule_order(s, warr, n, variants[v].mode,
                         variants[v].sched_testmask);
@@ -9230,7 +9830,7 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
 
    for (unsigned k = 0; k < nt;) {
       unsigned g0 = group_start[t[k].ip], g1 = group_end[t[k].ip];
-      bool load = false, store = false, skipinv = false;
+      bool load = false, store = false, skipinv = false, helper = false;
       unsigned nv = s2_new_vreg(s, S2_SPILL_SLOT_DWORDS);
       s2_vreg(s, nv)->spill_tmp = true;
       r = s2_vreg(s, v); /* (the array may have moved) */
@@ -9250,6 +9850,7 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
          struct s2_ins *i = L->ins[ip];
          struct s2_ref *refs[] = {&i->dst, &i->src[0], &i->src[1], &i->src[2]};
          skipinv |= i->in.skipinv;
+         helper |= i->helper;
          for (unsigned m = 0; m < ARRAY_SIZE(refs); m++)
             if (refs[m]->file == S2_V && refs[m]->n == v &&
                 MIN2(refs[m]->comp / S2_LANES, np - 1) == pair) {
@@ -9262,6 +9863,8 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
        * base + 4 x (offset + 1)), and no repeat: a repeat with moe steps every operand,
        * the base register too (usse2-isa.md, "Loads and stores from a pixel task").
        */
+      /* (a value an uncovered pixel needs is stored and reloaded there too) */
+      skipinv &= !helper;
       if (load) {
          for (unsigned d = 0; d < dwords; d++) {
             struct s2_ins *ld = s2_new_ins(s, SGX2_ISA_OPC_LD);
@@ -9961,9 +10564,120 @@ s2_coalesce_copies(struct s2_ctx *s)
    ralloc_free(arr);
 }
 
+/* ------------------------------------------------------------------------
+ * helper pixels
+ *
+ * A dependent read with no lod of its own takes its mip level from the coordinates of its 2 x 2
+ * pixels, so whatever feeds it runs on the ones outside the triangle too: skipinv clear, as the
+ * SGX545's mark_helpers() has it. With it set on the coordinate's moves every read along a
+ * triangle's edges took a wrong level (hardware 2026-12-19, dEQP texture.mipmap.*.bias). Flow
+ * insensitive: every writer of a needed register is needed, up to the last such read (in a
+ * program with a loop, anywhere). An input's pa is not written by the program, and the
+ * iterations fill it on every pixel. */
+
+/* the pa pairs tracked: more than any window has */
+#define S2_HELPER_PA_PAIRS 64u
+
+struct s2_helper_need {
+   bool *vreg;
+   bool pa[S2_HELPER_PA_PAIRS];
+   bool ireg, pred;
+};
+
+/* marks, or with mark false only tests, pairs pairs of registers from r */
+static bool
+s2_helper_ref(struct s2_helper_need *nd, const struct s2_ref *r, unsigned pairs, bool mark)
+{
+   bool any = false;
+
+   switch (r->file) {
+   case S2_V: /* (the whole value) */
+      any = nd->vreg[r->n];
+      nd->vreg[r->n] |= mark;
+      return any;
+   case S2_I:
+      any = nd->ireg;
+      nd->ireg |= mark;
+      return any;
+   case S2_PA:
+      for (unsigned p = r->n / S2_LANES; p < MIN2(r->n / S2_LANES + pairs, S2_HELPER_PA_PAIRS); p++) {
+         any |= nd->pa[p];
+         nd->pa[p] |= mark;
+      }
+      return any;
+   default:
+      return false;
+   }
+}
+
+static void
+s2_helper_ins(struct s2_helper_need *nd, struct s2_ins *i)
+{
+   const bool smp = i->in.opc == SGX2_ISA_OPC_SMP;
+
+   /* the float classes' h23, 1 in every word otherwise, is the same flag: with it set, a
+    * coordinate made by a float word left dEQP's projected reads wrong along every triangle edge
+    * where one made by moves was right (hardware 2026-12-20) */
+   static const enum sgx2_isa_unnamed float_skipinv[] = {
+      SGX2_ISA_UNNAMED_C00_H23, SGX2_ISA_UNNAMED_C01_H23, SGX2_ISA_UNNAMED_C03_H23,
+      SGX2_ISA_UNNAMED_C06_H23, SGX2_ISA_UNNAMED_C07_H23, SGX2_ISA_UNNAMED_C08_H23,
+   };
+
+   i->helper = true;
+   i->in.skipinv = false;
+   for (unsigned k = 0; k < ARRAY_SIZE(float_skipinv); k++)
+      i->in.unnamed[float_skipinv[k]] = sgx2_isa_unnamed_fields[float_skipinv[k]].usual; /* to 0 */
+   for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
+      s2_helper_ref(nd, &i->src[k],
+                    smp ? S2_DEP_CUBE_COORD_REGS / S2_LANES : MAX2(i->in.rpt, 1), true);
+   nd->pred |= i->in.pred != 0;
+}
+
+static void
+s2_mark_helpers(struct s2_ctx *s)
+{
+   const unsigned nv = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
+   struct s2_helper_need nd = {0};
+   const struct s2_ins *last = NULL;
+   bool branches = false;
+
+   if (s->c->stage != MESA_SHADER_FRAGMENT || sgx_debug2(s->c, SGX_DBG2_NO_HELPERS))
+      return;
+   nd.vreg = rzalloc_array(s->c, bool, MAX2(nv, 1));
+   list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+      branches |= i->kind == S2_INS_BR && i->in.pred;
+      if (i->kind == S2_INS_ALU && i->in.opc == SGX2_ISA_OPC_SMP &&
+          i->in.lod != S2_SMP_LOD_EXPLICIT) {
+         s2_helper_ins(&nd, i);
+         s->helpers = true;
+         last = i;
+      }
+   }
+   /* (an uncovered pixel goes the way its own predicate says) */
+   nd.pred |= branches;
+   for (bool progress = s->helpers; progress;) {
+      progress = false;
+      list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+         if (i == last && !s->n_loops)
+            break;
+         const bool smp = i->in.opc == SGX2_ISA_OPC_SMP;
+         const unsigned pairs = smp ? S2_DEP_F32_REGS / S2_LANES : MAX2(i->in.rpt, 1);
+
+         if (i->kind != S2_INS_ALU || i->helper ||
+             !(s2_helper_ref(&nd, &i->dst, pairs, false) ||
+               (i->in.opc == SGX2_ISA_OPC_TEST && nd.pred)))
+            continue;
+         s2_helper_ins(&nd, i);
+         progress = true;
+      }
+   }
+   ralloc_free(nd.vreg);
+}
+
 static void
 s2_allocate(struct s2_ctx *s)
 {
+   s2_mark_helpers(s);
    if (s->c->opts->spill) {
       s2_liveness(s);
       unsigned need = s2_place(s, false), budget = s2_window_budget(s);
@@ -10716,6 +11430,100 @@ s2_blend_sop2(struct util_dynarray *code, struct sgx2_isa_src src1,
                               sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
 }
 
+/* a logic op's two operands and result, as bit patterns over (source, destination): the op's number
+ * (enum pipe_logicop's) is its own truth table, COPY the source's 1100 and NOOP
+ * the destination's 1010 */
+struct s2_logicop {
+   uint8_t opc;       /* enum sgx2_isa_opc: and, or or xor */
+   bool inv_b;        /* the second operand inverted */
+   bool tile_first;   /* the tile is the first operand, the colour the second */
+   bool same;         /* both operands are the first one */
+   bool invert;       /* the result inverted, by a second instruction */
+};
+#define S2_LOGICOP_COUNT 16u
+/* the packed colour's bytes, B to A (SGX2_BLEND_KEEP_*_FLAG's order) */
+#define S2_LOGICOP_BYTES     4u
+#define S2_LOGICOP_BYTE_BITS 8u
+#define S2_LOGICOP_BYTE_MASK 0xffu
+static const struct s2_logicop s2_logicops[S2_LOGICOP_COUNT] = {
+   {.opc = SGX2_ISA_OPC_XOR, .same = true},                         /* CLEAR */
+   {.opc = SGX2_ISA_OPC_OR, .invert = true},                        /* NOR */
+   {.opc = SGX2_ISA_OPC_AND, .inv_b = true, .tile_first = true},    /* AND_INVERTED */
+   {.opc = SGX2_ISA_OPC_OR, .same = true, .invert = true},          /* COPY_INVERTED */
+   {.opc = SGX2_ISA_OPC_AND, .inv_b = true},                        /* AND_REVERSE */
+   {.opc = SGX2_ISA_OPC_OR, .tile_first = true, .same = true, .invert = true}, /* INVERT */
+   {.opc = SGX2_ISA_OPC_XOR},                                       /* XOR */
+   {.opc = SGX2_ISA_OPC_AND, .invert = true},                       /* NAND */
+   {.opc = SGX2_ISA_OPC_AND},                                       /* AND */
+   {.opc = SGX2_ISA_OPC_XOR, .inv_b = true},                        /* EQUIV */
+   {.opc = SGX2_ISA_OPC_OR, .tile_first = true, .same = true},      /* NOOP */
+   {.opc = SGX2_ISA_OPC_OR, .inv_b = true, .tile_first = true},     /* OR_INVERTED */
+   {.opc = SGX2_ISA_OPC_OR, .same = true},                          /* COPY */
+   {.opc = SGX2_ISA_OPC_OR, .inv_b = true},                         /* OR_REVERSE */
+   {.opc = SGX2_ISA_OPC_OR},                                        /* OR */
+   {.opc = SGX2_ISA_OPC_XOR, .inv_b = true, .same = true},          /* SET */
+};
+
+/* one bitwise instruction of the epilogue: dst = a OP b, or a OP ~b */
+static void
+s2_blend_bitwise(struct util_dynarray *code, enum sgx2_isa_opc opc, bool inv_b,
+                 struct sgx2_isa_src dst, struct sgx2_isa_src a, struct sgx2_isa_src b, bool end)
+{
+   struct sgx2_isa_instr in = {.opc = opc};
+
+   in.skipinv = true;
+   in.inv = inv_b;
+   in.end_guess = end;
+   in.dst.file = dst.file;
+   in.dst.num = dst.num;
+   in.src[1] = a;
+   in.src[2] = b;
+   util_dynarray_append_typed(code, uint64_t, sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
+}
+
+/* glLogicOp: the packed colour in pa0 and the tile's in o0 combined bit by bit into o0, the bytes a
+ * colour mask keeps (keep) left as the tile has them */
+static bool
+s2_emit_logicop(struct s2_ctx *s, struct util_dynarray *code, unsigned op, uint8_t keep)
+{
+   const struct sgx2_isa_src colour = {.file = SGX2_ISA_FILE_PA, .num = S2_BLEND_COLOUR_PA};
+   const struct sgx2_isa_src tile = {.file = SGX2_ISA_FILE_O, .num = S2_COLOUR_O_REG};
+   const struct sgx2_isa_src result = {.file = SGX2_ISA_FILE_R, .num = S2_BLEND_SRC_PRODUCT_REG};
+   const struct sgx2_isa_src mask = {.file = SGX2_ISA_FILE_R, .num = S2_BLEND_DST_PRODUCT_REG};
+   const struct sgx2_isa_src zero = {.file = SGX2_ISA_FILE_IMM, .num = 0};
+
+   if (op >= S2_LOGICOP_COUNT) {
+      sgx_fail(s->c, "USSE2: logic op %u is not supported", op);
+      return false;
+   }
+   const struct s2_logicop *l = &s2_logicops[op];
+   const struct sgx2_isa_src a = l->tile_first ? tile : colour;
+   const struct sgx2_isa_src b = l->same ? a : l->tile_first ? colour : tile;
+   const struct sgx2_isa_src out = keep ? result : tile;
+
+   if (keep || l->invert)
+      s->n_temps = MAX2(s->n_temps, S2_BLEND_PRODUCT_TEMPS);
+   s2_blend_bitwise(code, l->opc, l->inv_b, l->invert ? result : out, a, b, !keep && !l->invert);
+   /* (not is xor.inv with 0: s2_invert) */
+   if (l->invert)
+      s2_blend_bitwise(code, SGX2_ISA_OPC_XOR, true, out, result, zero, !keep);
+   if (!keep)
+      return true;
+   struct sgx2_isa_instr in = {.opc = SGX2_ISA_OPC_LIMM};
+
+   in.skipinv = true;
+   in.dst.file = mask.file;
+   in.dst.num = mask.num;
+   for (unsigned k = 0; k < S2_LOGICOP_BYTES; k++)
+      if (!(keep >> k & 1))
+         in.imm |= S2_LOGICOP_BYTE_MASK << (k * S2_LOGICOP_BYTE_BITS);
+   util_dynarray_append_typed(code, uint64_t, sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
+   s2_blend_bitwise(code, SGX2_ISA_OPC_AND, false, result, result, mask, false);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_AND, true, mask, tile, mask, false);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_OR, false, tile, result, mask, true);
+   return true;
+}
+
 /* Append the blend epilogue to the pixel program: the program's colour is
  * in pa0 and the tile's in o0, and the epilogue ends in o0. */
 static bool
@@ -10723,6 +11531,8 @@ s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
 {
    struct sgx2_blend b = s->c->opts->blend;
 
+   if (b.logicop)
+      return s2_emit_logicop(s, code, b.logicop - SGX2_LOGICOP_BIAS, b.keep);
    if (b.rgb_func >= SGX2_BLEND_FUNC_COUNT ||
        b.alpha_func >= SGX2_BLEND_FUNC_COUNT ||
        b.rgb_src >= SGX2_BLEND_FACTOR_MAX ||
@@ -11328,6 +12138,8 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          out->set_comps[k] = c->vary->set_comps[k];
       out->point_size = c->vary->point_size;
       out->n_out_regs = c->n_out_regs;
+      /* (the units its reads take: the driver's key holds their texture words) */
+      out->dep_tex_read = s->dep_units;
       return s2_dump(s, out);
    }
 
@@ -11497,10 +12309,47 @@ s2_iregs_on(struct sgx_ctx *c)
    return c->opts->iregs || sgx_debug(c, SGX_DBG_IREGS) || !sgx_debug(c, SGX_DBG_NO_IREGS);
 }
 
+/*
+ * SGX_COMPILE_TIMES=1: each compile's time on stderr, the lowering, the selections it made and
+ * each of their passes, in microseconds.
+ */
+enum s2_pass {
+   S2_PASS_PLAN,
+   S2_PASS_EMIT,
+   S2_PASS_SCHEDULE,
+   S2_PASS_COALESCE,
+   S2_PASS_LATE,
+   S2_PASS_WAITS,
+   S2_PASS_ALLOCATE,
+   S2_PASS_FINISH,
+   S2_PASS_COUNT,
+};
+#define S2_NS_PER_US 1000u
+
+struct s2_times {
+   uint64_t ns[S2_PASS_COUNT];
+   unsigned tries;
+};
+
+/* the time since *t goes to a pass, and *t moves on */
+static void
+s2_time(struct s2_times *times, enum s2_pass pass, int64_t *t)
+{
+   if (!times)
+      return;
+   const int64_t now = os_time_get_nano();
+   times->ns[pass] += now - *t;
+   *t = now;
+}
+
 static int
-s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
+s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
+               struct s2_times *times, unsigned *matters)
 {
    struct s2_ctx s = {.c = c, .lean = lean};
+   int64_t t = times ? os_time_get_nano() : 0;
+   if (times)
+      times->tries++;
    /* (sec_sa: the draw's secondary fills the sa the pair classes read, sgx2_compile_lowered) */
    s.pair_sa = c->opts->pair_sa || sgx_debug(c, SGX_DBG_PAIR_SA) || c->sec_sa;
    s.iregs = s2_iregs_on(c) && !(lean & S2_LEAN_NO_IREGS_FLAG);
@@ -11546,32 +12395,53 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
          }
       }
 
-   s.all_dep = c->opts->dep_force || s2_any_computed_coord(impl);
+   s.all_dep = c->opts->dep_force || c->opts->tex_float || s2_any_computed_coord(impl) ||
+               sgx2_two_reads_in_arithmetic(c, impl) || sgx2_reads_a_cube(c, impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
    s.dep_pa0_ok = s2_no_input_after_tex(impl);
    s2_plan_pds_merge(&s, impl);
    s2_plan_layouts(&s, impl);
    s2_plan_iregs(&s, impl);
+   /* (with no value planned into an internal register, and no word that writes one, the program
+    * is the one without them: s2_plan_iregs and s2_ireg_nosched are all that look) */
+   bool internal = false;
+   for (unsigned k = 0; s.iv_internal && k < impl->ssa_alloc && !internal; k++)
+      internal = s.iv_internal[k];
+   s2_time(times, S2_PASS_PLAN, &t);
    s2_emit_cf_list(&s, &impl->body);
    if (!c->failed)
       s2_emit_colour(&s);
+   s2_time(times, S2_PASS_EMIT, &t);
    if (!c->failed)
       s2_schedule(&s);
+   s2_time(times, S2_PASS_SCHEDULE, &t);
    if (!c->failed)
       s2_coalesce_copies(&s);
+   s2_time(times, S2_PASS_COALESCE, &t);
    if (!c->failed)
       s2_late_again(&s);
+   s2_time(times, S2_PASS_LATE, &t);
    if (!c->failed)
       s2_sink_wdf(&s);
+   list_for_each_entry (struct s2_ins, i, &s.ins, link)
+      internal |= i->dst.file == S2_I;
+   if (internal)
+      s.lean_matters |= S2_LEAN_NO_IREGS_FLAG;
    if (!c->failed)
       s2_ireg_nosched(&s);
    if (!c->failed)
       s2_wdf_h11(&s);
+   s2_time(times, S2_PASS_WAITS, &t);
    if (!c->failed)
       s2_allocate(&s);
+   /* (one that failed says nothing of the others) */
+   *matters = c->failed ? ~0u : s.lean_matters;
+   s2_time(times, S2_PASS_ALLOCATE, &t);
    if (c->failed)
       return -1;
-   return s2_finish(&s, out);
+   const int ret = s2_finish(&s, out);
+   s2_time(times, S2_PASS_FINISH, &t);
+   return ret;
 }
 
 /*
@@ -11727,8 +12597,43 @@ s2_plan_sec_sa(struct sgx_ctx *c)
    c->sec_lit_max = budget - c->n_hoist_sa;
 }
 
-int
-sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
+/* the selections one compile has made, to make none twice */
+#define S2_TRIES_MAX 6u
+struct s2_tried {
+   unsigned n;
+   unsigned lean[S2_TRIES_MAX], matters[S2_TRIES_MAX];
+};
+
+/* whether a selection made gives the program lean would: lean only adds flags to it that would
+ * have changed nothing (no reuse of copies at all stands in for a short one) */
+static bool
+s2_tried_same(const struct sgx_ctx *c, const struct s2_tried *t, unsigned lean)
+{
+   if (sgx_debug2(c, SGX_DBG2_ALL_TRIES))
+      return false;
+   for (unsigned k = 0; k < t->n; k++) {
+      const unsigned implied = lean & S2_LEAN_NO_REUSE_FLAG ? S2_LEAN_SHORT_REUSE_FLAG : 0;
+
+      if (!(t->lean[k] & ~(lean | implied)) && !(lean & ~t->lean[k] & t->matters[k]))
+         return true;
+   }
+   return false;
+}
+
+static int
+s2_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean, struct s2_times *times,
+       struct s2_tried *t)
+{
+   const unsigned k = t->n++;
+
+   assert(k < S2_TRIES_MAX);
+   t->lean[k] = lean;
+   t->matters[k] = ~0u;
+   return s2_compile_try(c, out, lean, times, &t->matters[k]);
+}
+
+static int
+s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
 {
    static const unsigned leans[] = {
       S2_LEAN_SHORT_REUSE_FLAG,
@@ -11740,10 +12645,12 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
    const struct sgx_shader in = *out;
    size_t log_len0 = c->log ? strlen(c->log) : 0;
 
-   int ret = s2_compile_try(c, out, 0);
+   struct s2_tried tried = {0};
+   int ret = s2_try(c, out, 0, times, &tried);
    /* iregs: the program without them too, the better kept */
    if (c->stage == MESA_SHADER_FRAGMENT && s2_iregs_on(c) &&
-       !(sgx_debug2(c, SGX_DBG2_IREGS_KEEP) && !ret && !c->failed)) {
+       !(sgx_debug2(c, SGX_DBG2_IREGS_KEEP) && !ret && !c->failed) &&
+       !s2_tried_same(c, &tried, S2_LEAN_NO_IREGS_FLAG)) {
       struct sgx_shader alt = in;
       bool failed = ret || c->failed;
       c->failed = false;
@@ -11751,7 +12658,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
          c->log[log_len0] = '\0';
          c->log_len = log_len0;
       }
-      int ret2 = s2_compile_try(c, &alt, S2_LEAN_NO_IREGS_FLAG);
+      int ret2 = s2_try(c, &alt, S2_LEAN_NO_IREGS_FLAG, times, &tried);
       if (!ret2 && !c->failed && (failed || s2_better(c, &alt, out))) {
          if (!failed) {
             free(out->code);
@@ -11771,9 +12678,11 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
        sgx_debug(c, SGX_DBG_NO_LEAN))
       return ret;
    for (unsigned k = 0; k < ARRAY_SIZE(leans); k++) {
+      if (s2_tried_same(c, &tried, leans[k]))
+         continue;
       struct sgx_shader alt = in;
       size_t log_len = c->log ? strlen(c->log) : 0;
-      if (s2_compile_try(c, &alt, leans[k]) || c->failed) {
+      if (s2_try(c, &alt, leans[k], times, &tried) || c->failed) {
          /* the first selection stands, and its log */
          c->failed = false;
          if (c->log) {
@@ -11794,4 +12703,34 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
       }
    }
    return 0;
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_compile_times, "SGX_COMPILE_TIMES", false)
+
+int
+sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
+{
+   static const char *const names[S2_PASS_COUNT] = {
+      [S2_PASS_PLAN] = "plan",   [S2_PASS_EMIT] = "emit",         [S2_PASS_SCHEDULE] = "schedule",
+      [S2_PASS_COALESCE] = "coalesce", [S2_PASS_LATE] = "late",   [S2_PASS_WAITS] = "waits",
+      [S2_PASS_ALLOCATE] = "allocate", [S2_PASS_FINISH] = "finish",
+   };
+   struct s2_times times = {0};
+
+   if (!debug_get_option_sgx_compile_times())
+      return s2_compile_tries(c, out, NULL);
+
+   const int64_t start = os_time_get_nano();
+   const int ret = s2_compile_tries(c, out, &times);
+   char line[256]; /* one write: several threads may compile */
+   int n = snprintf(line, sizeof(line), "sgx: compile %s %s: lower %u select %u us, %u tries:",
+                    c->stage == MESA_SHADER_FRAGMENT ? "fs" : "vs",
+                    c->nir->info.name ? c->nir->info.name : "-",
+                    (unsigned)((start - c->start_ns) / S2_NS_PER_US),
+                    (unsigned)((os_time_get_nano() - start) / S2_NS_PER_US), times.tries);
+   for (unsigned p = 0; p < S2_PASS_COUNT && n < (int)sizeof(line); p++)
+      n += snprintf(line + n, sizeof(line) - n, " %s %u", names[p],
+                    (unsigned)(times.ns[p] / S2_NS_PER_US));
+   fprintf(stderr, "%s, %u words\n", line, ret ? 0 : out->n_code);
+   return ret;
 }

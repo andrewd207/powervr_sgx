@@ -13,6 +13,8 @@
  *             and a glDrawArrays of GL_QUADS from a client array: each fills its cell
  *   depthtex  a GL_DEPTH_COMPONENT24 texture of four depths sampled by a GLSL 1.20 program as a
  *             sampler2D (DEPTH_TEXTURE_MODE LUMINANCE: the depth in R, G and B)
+ *   depthrt   a depth texture rendered into, a plane sloped both ways over several blocks of the
+ *             stored depth, then sampled: each pixel's depth (needs SGX_DEPTH_RT_TEXTURE=1)
  *   shadow    the same texture through sampler2DShadow / shadow2D with GL_COMPARE_R_TO_TEXTURE,
  *             LEQUAL and GREATER: 1 where the reference passes, 0 where it fails
  *   flat      glShadeModel(GL_FLAT): triangles and a quad whose vertices have different
@@ -69,6 +71,9 @@
 #define G21_BORDER_PX   2                     /* cell edges not checked */
 #define G21_TOL         2                     /* per channel, of 255 */
 #define G21_FULL        0xff
+/* a LINEAR filter's mix of two texels: its weight to a 64th (read on the tablet: 131 and 124 for a
+ * half of 255 each) */
+#define G21_FILTER_TOL  4
 #define G21_WANT_MAJOR  2
 #define G21_WANT_MINOR  1
 #define G21_WANT_GLSL_MAJOR 1
@@ -91,7 +96,7 @@
 #define G21_PO_DEPTH 0.5f
 #define G21_QUERIES      20   /* in one frame: past the winsys's 8 result words, twice */
 #define G21_QUERY_POLLS  2000 /* 1 ms apart */
-#define G21_PU_MAX_STEPS 80 /* counter-shifts tried, in float32 steps at the depth */
+#define G21_PU_MAX_STEPS (1l << 20) /* the largest shift tried, in float32 steps at the depth */
 #define G21_PO_SLOPE 0.0625f /* over a cell */
 #define G21_PO_STEPS 3
 /* the 4x case: the samples asked for, its chequer's cells a side, the pixel its edges cross and how
@@ -101,6 +106,11 @@
 #define G21_MS_EDGE_PX 9
 #define G21_MS_TOL     6
 #define G21_MS_LEVELS  7 /* the chequer's values a channel */
+/* the rendered depth texture: its size, and its plane's depth at the origin and rise over each side */
+#define G21_DRT_W     96
+#define G21_DRT_H     64
+#define G21_DRT_BASE  0.1f
+#define G21_DRT_RISE  0.4f
 /* the 3D texture case's textures, texels a side */
 #define G21_3D_SIZE 4
 /* the stipple case's pattern: its rows and columns, and the bytes of a row */
@@ -217,6 +227,7 @@
 G21_FUNCS(G21_DECL)
 
 static int bad_cells;
+static int cell_tol = G21_TOL; /* check_cell's */
 
 static void
 load_funcs(void)
@@ -263,7 +274,7 @@ context(int es2)
    return 1;
 }
 
-/* every pixel of cell k (away from its edges) is want (R, G, B), within G21_TOL */
+/* every pixel of cell k (away from its edges) is want (R, G, B), within cell_tol */
 static void
 check_cell(const char *what, unsigned k, const unsigned char want[3])
 {
@@ -277,7 +288,7 @@ check_cell(const char *what, unsigned k, const unsigned char want[3])
          const unsigned char *p = px + (y * G21_SIZE_PX + x) * G21_CHANNELS;
 
          for (unsigned c = 0; c < 3; c++) {
-            if (abs((int)p[c] - (int)want[c]) > G21_TOL) {
+            if (abs((int)p[c] - (int)want[c]) > cell_tol) {
                if (!wrong++)
                   first = (unsigned)p[0] | (unsigned)p[1] << 8 | (unsigned)p[2] << 16;
                break;
@@ -491,6 +502,76 @@ case_depthtex(void)
 
       check_cell("depthtex", k, want);
    }
+   return 1;
+}
+
+/* the plane's window depth at (u, v) of the target, both 0 to 1 */
+static float
+drt_depth(float u, float v)
+{
+   return G21_DRT_BASE + G21_DRT_RISE * (u + v);
+}
+
+static int
+case_depthrt(void)
+{
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   static const float corner[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+   GLuint p = program("#version 120\n"
+                      "uniform sampler2D s;\n"
+                      "varying vec2 uv;\n"
+                      "void main() { gl_FragColor = vec4(texture2D(s, uv).rgb, 1.0); }\n");
+   GLuint fbo, t[2];
+   unsigned wrong = 0;
+
+   if (!p)
+      return 0;
+   p_glGenTextures(2, t);
+   for (unsigned i = 0; i < 2; i++) {
+      p_glBindTexture(GL_TEXTURE_2D, t[i]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, i ? GL_DEPTH_COMPONENT24 : GL_RGBA, G21_DRT_W, G21_DRT_H, 0,
+                     i ? GL_DEPTH_COMPONENT : GL_RGBA, i ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE, NULL);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   }
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t[0], 0);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, t[1], 0);
+   if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      printf("depthrt: no framebuffer with a depth texture\n");
+      return 0;
+   }
+   p_glViewport(0, 0, G21_DRT_W, G21_DRT_H);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glBegin(GL_QUADS);
+   for (unsigned i = 0; i < 4; i++)
+      p_glVertex3f(2.0f * corner[i][0] - 1.0f, 2.0f * corner[i][1] - 1.0f,
+                   2.0f * drt_depth(corner[i][0], corner[i][1]) - 1.0f);
+   p_glEnd();
+   p_glDisable(GL_DEPTH_TEST);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, G21_SIZE_PX, G21_SIZE_PX);
+   p_glUseProgram(p);
+   p_glUniform1i(p_glGetUniformLocation(p, "s"), 0);
+   draw_full();
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned y = 0; y < G21_SIZE_PX; y++)
+      for (unsigned x = 0; x < G21_SIZE_PX; x++) {
+         const unsigned tx = (2 * x + 1) * G21_DRT_W / (2 * G21_SIZE_PX);
+         const unsigned ty = (2 * y + 1) * G21_DRT_H / (2 * G21_SIZE_PX);
+         const float d = drt_depth((tx + 0.5f) / G21_DRT_W, (ty + 0.5f) / G21_DRT_H);
+         const int want = (int)(d * G21_FULL + 0.5f);
+         const int got = px[(y * G21_SIZE_PX + x) * G21_CHANNELS];
+
+         if (abs(got - want) > G21_TOL && !wrong++)
+            printf("depthrt: first wrong pixel %u, %u (texel %u, %u): %d, want %d\n", x, y, tx, ty,
+                   got, want);
+      }
+   printf("depthrt: %u of %u pixels wrong\n", wrong, G21_SIZE_PX * G21_SIZE_PX);
+   bad_cells += wrong != 0;
    return 1;
 }
 
@@ -729,44 +810,81 @@ case_polyoffset(void)
    return 1;
 }
 
-/* for each count of units, at each cell's depth: the largest counter-shift, in float32 steps, at
- * which the offset quad still wins */
+/* the cells of pounits: each one's window depth, and a float32's step there as a power of two */
+static const struct {
+   float depth;
+   int ulp_log2;
+} pu_cell[G21_CELLS] = {{0.515625f, -24}, {0.265625f, -25}, {0.140625f, -26}, {0.765625f, -24}};
+
+/* in each cell a red quad with that many units, moved by steps[k] float32 steps, over a green one,
+ * depth LESS: the cells red wins, a bit each */
+static unsigned
+pounits_win(int units, const long steps[G21_CELLS])
+{
+   unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   unsigned win = 0;
+
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      p_glDepthFunc(GL_ALWAYS);
+      p_glColor3f(0, 1, 0);
+      offset_quad(k, pu_cell[k].depth, 0.0f);
+      p_glDepthFunc(GL_LESS);
+      if (units)
+         p_glEnable(GL_POLYGON_OFFSET_FILL);
+      p_glPolygonOffset(0.0f, units);
+      p_glColor3f(1, 0, 0);
+      offset_quad(k, pu_cell[k].depth + ldexpf(steps[k], pu_cell[k].ulp_log2), 0.0f);
+      p_glDisable(GL_POLYGON_OFFSET_FILL);
+   }
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      const unsigned x = G21_CELL_PX * k + G21_CELL_PX / 2;
+
+      win |= (px[(G21_SIZE_PX / 2 * G21_SIZE_PX + x) * G21_CHANNELS] == G21_FULL) << k;
+   }
+   return win;
+}
+
+/* by bisection in each cell. Units 0, the control: the fewest steps nearer that win, which is the
+ * smallest difference the depth test sees. Fewer units: the most steps farther that still win */
 static int
 case_pounits(void)
 {
-   static const float depth[G21_CELLS] = {0.515625f, 0.265625f, 0.140625f, 0.765625f};
-   static const int ulp_log2[G21_CELLS] = {-24, -25, -26, -24};
-   static const int units[] = {-1, -2, -4, -8, -16, 4};
-   unsigned char px[G21_SIZE_PX * G21_SIZE_PX * 4];
+   static const int units[] = {0, -1, -2, -4, -8, -16};
 
    p_glEnable(GL_DEPTH_TEST);
    p_glClearColor(0, 0, 0, 1);
    for (unsigned u = 0; u < sizeof(units) / sizeof(units[0]); u++) {
-      int last[G21_CELLS] = {-1, -1, -1, -1};
+      const long sign = units[u] ? 1 : -1;
+      /* lo wins and hi loses, or for the control the other way */
+      long lo[G21_CELLS] = {0}, hi[G21_CELLS], at[G21_CELLS];
+      unsigned first, end;
 
-      for (int n = 0; n <= G21_PU_MAX_STEPS; n++) {
-         p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-         for (unsigned k = 0; k < G21_CELLS; k++) {
-            const float shift = ldexpf(units[u] < 0 ? n : -n, ulp_log2[k]);
-
-            p_glDepthFunc(GL_ALWAYS);
-            p_glColor3f(0, 1, 0);
-            offset_quad(k, depth[k], 0.0f);
-            p_glDepthFunc(units[u] < 0 ? GL_LESS : GL_GREATER);
-            p_glEnable(GL_POLYGON_OFFSET_FILL);
-            p_glPolygonOffset(0.0f, units[u]);
-            p_glColor3f(1, 0, 0);
-            offset_quad(k, depth[k] + shift, 0.0f);
-            p_glDisable(GL_POLYGON_OFFSET_FILL);
-         }
-         p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
-         for (unsigned k = 0; k < G21_CELLS; k++)
-            if (px[4 * (G21_SIZE_PX * G21_SIZE_PX / 2 + G21_CELL_PX * k + G21_CELL_PX / 2)] == G21_FULL)
-               last[k] = n;
-      }
-      printf("POUNITS units %d: wins up to", units[u]);
       for (unsigned k = 0; k < G21_CELLS; k++)
-         printf(" %d steps at %g%s", last[k], depth[k], k + 1 < G21_CELLS ? "," : "\n");
+         at[k] = 0, hi[k] = G21_PU_MAX_STEPS;
+      first = pounits_win(units[u], at);
+      for (unsigned k = 0; k < G21_CELLS; k++)
+         at[k] = sign * hi[k];
+      end = pounits_win(units[u], at);
+      for (long span = G21_PU_MAX_STEPS; span > 1; span /= 2) {
+         unsigned win;
+
+         for (unsigned k = 0; k < G21_CELLS; k++)
+            at[k] = sign * ((lo[k] + hi[k]) / 2);
+         win = pounits_win(units[u], at);
+         for (unsigned k = 0; k < G21_CELLS; k++) {
+            if ((win >> k & 1) == (units[u] != 0))
+               lo[k] = (lo[k] + hi[k]) / 2;
+            else
+               hi[k] = (lo[k] + hi[k]) / 2;
+         }
+      }
+      printf("POUNITS units %d (unmoved wins 0x%x, moved most 0x%x): %s", units[u], first, end,
+             units[u] ? "wins up to" : "fewest steps nearer that win");
+      for (unsigned k = 0; k < G21_CELLS; k++)
+         printf(" %ld at %g%s", units[u] ? lo[k] : hi[k], pu_cell[k].depth,
+                k + 1 < G21_CELLS ? "," : "\n");
    }
    p_glDisable(GL_DEPTH_TEST);
    return 1;
@@ -802,11 +920,12 @@ case_query(void)
    static const GLenum target[2] = {GL_SAMPLES_PASSED, GL_ANY_SAMPLES_PASSED};
    GLuint q[G21_QUERIES], ready = 0;
 
-   p_glGenQueries(G21_QUERIES, q);
    p_glEnable(GL_DEPTH_TEST);
    p_glDepthFunc(GL_LESS);
    p_glClearColor(0, 0, 0, 1);
    for (unsigned i = 0; i < 2; i++) {
+      /* (a query object keeps the target it was first begun with) */
+      p_glGenQueries(G21_QUERIES, q);
       p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
       p_glColor3f(0, 1, 0);
       query_quads(0, 2, 0.5f);
@@ -864,8 +983,8 @@ case_query(void)
          snprintf(what, sizeof(what), "%u of %u", n, G21_QUERIES);
          check_query(what, q[n], n % 3 == 0);
       }
+      p_glDeleteQueries(G21_QUERIES, q);
    }
-   p_glDeleteQueries(G21_QUERIES, q);
    p_glDisable(GL_DEPTH_TEST);
    return 1;
 }
@@ -1237,8 +1356,11 @@ case_tex3d(void)
          facing_quad(k, 1);
       }
       p_glFinish();
-      for (unsigned k = 0; k < G21_CELLS; k++)
+      for (unsigned k = 0; k < G21_CELLS; k++) {
+         cell_tol = t[n][k].filter == GL_LINEAR ? G21_FILTER_TOL : G21_TOL;
          check_cell(n ? "tex3d columns" : "tex3d slices", k, t[n][k].want);
+      }
+      cell_tol = G21_TOL;
    }
    return 1;
 }
@@ -1678,6 +1800,8 @@ main(int argc, char **argv)
       ran = case_quads();
    else if (!strcmp(c, "depthtex"))
       ran = case_depthtex();
+   else if (!strcmp(c, "depthrt"))
+      ran = case_depthrt();
    else if (!strcmp(c, "shadow"))
       ran = case_shadow(GL_LEQUAL, "shadow_lequal") && case_shadow(GL_GREATER, "shadow_greater");
    else if (!strcmp(c, "flat"))
@@ -1719,7 +1843,7 @@ main(int argc, char **argv)
    else if (!strcmp(c, "pointcoord"))
       ran = case_pointcoord();
    else {
-      fprintf(stderr, "cases: version quads depthtex shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
+      fprintf(stderr, "cases: version quads depthtex depthrt shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
                       "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }

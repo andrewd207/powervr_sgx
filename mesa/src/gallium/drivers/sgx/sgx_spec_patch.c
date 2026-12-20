@@ -145,6 +145,27 @@ spec_class_sign_bits(uint8_t cls)
    return spec_class_negative(cls) ? SPEC_F32_SIGN_FLAG : 0u;
 }
 
+/* a probe value's sign for a component of class cls: a moving component (SGX_SPEC_CLASS_DYN) is
+ * positive in probe A and negative in probe B, so one template serves both of its signs */
+static uint32_t
+spec_probe_sign_bits(uint8_t cls, unsigned p)
+{
+   if (cls == SGX_SPEC_CLASS_DYN)
+      return p == SGX_SPEC_PROBE_B ? SPEC_F32_SIGN_FLAG : 0u;
+   return spec_class_sign_bits(cls);
+}
+
+/* whether a probe value of bits has class cls (a moving component's: any normal number) */
+static bool
+spec_probe_class_ok(uint32_t bits, uint8_t cls)
+{
+   uint8_t c = spec_value_class(bits);
+
+   if (cls == SGX_SPEC_CLASS_DYN)
+      return c == SGX_SPEC_CLASS_GENERIC_POS || c == SGX_SPEC_CLASS_GENERIC_NEG;
+   return c == cls;
+}
+
 /* the kind of magnitude a variable class's group takes */
 enum spec_category {
    SPEC_CAT_GENERIC,
@@ -160,6 +181,7 @@ spec_class_category(uint8_t cls)
    switch (cls) {
    case SGX_SPEC_CLASS_GENERIC_POS:
    case SGX_SPEC_CLASS_GENERIC_NEG:
+   case SGX_SPEC_CLASS_DYN:
       return SPEC_CAT_GENERIC;
    case SGX_SPEC_CLASS_OVER_MAX_POS:
    case SGX_SPEC_CLASS_OVER_MAX_NEG:
@@ -181,9 +203,27 @@ sgx_spec_value_exact(uint32_t bits)
    return spec_value_class(bits) >= SGX_SPEC_CLASS_SPECIAL_FIRST;
 }
 
+/* whether a marked component with class cls is SGX_SPEC_CLASS_DYN (sgx_spec_signature_build_dyn) */
+static bool
+spec_class_dyn_ok(uint8_t cls, bool over_max_dyn)
+{
+   if (cls >= SGX_SPEC_CLASS_SPECIAL_FIRST)
+      return true;
+   switch (cls) {
+   case SGX_SPEC_CLASS_GENERIC_POS:
+   case SGX_SPEC_CLASS_GENERIC_NEG:
+      return true;
+   case SGX_SPEC_CLASS_OVER_MAX_POS:
+   case SGX_SPEC_CLASS_OVER_MAX_NEG:
+      return over_max_dyn;
+   default:
+      return false;
+   }
+}
+
 bool
-sgx_spec_signature_build(const uint32_t *values, unsigned n_values,
-                         struct sgx_spec_signature *sig)
+sgx_spec_signature_build_dyn(const uint32_t *values, unsigned n_values, const uint8_t *dyn,
+                             bool over_max_dyn, struct sgx_spec_signature *sig)
 {
    memset(sig, 0, sizeof(*sig));
    if (n_values > SGX_SPEC_MAX_VALUES || (n_values && !values))
@@ -200,24 +240,65 @@ sgx_spec_signature_build(const uint32_t *values, unsigned n_values,
 
    for (unsigned k = 0; k < n_values; k++) {
       uint32_t mag = values[k] & SPEC_F32_MAGNITUDE_MASK;
-      bool exact = sgx_spec_value_exact(values[k]);
+      uint8_t cls = spec_value_class(values[k]);
+      bool is_dyn = dyn && dyn[k] && spec_class_dyn_ok(cls, over_max_dyn);
+      bool exact = !is_dyn && cls >= SGX_SPEC_CLASS_SPECIAL_FIRST;
       unsigned g = n_groups;
 
       /* (a value that is not a special constant is its component's own in the program,
-       * sgx_compile_options.uniform_distinct: a group of its own, whatever it equals) */
+       * sgx_compile_options.uniform_distinct: a group of its own, whatever it equals; so is a
+       * moving one) */
       for (unsigned j = 0; j < k && exact; j++)
-         if (sgx_spec_value_exact(values[j]) &&
+         if (sig->comp[j].cls >= SGX_SPEC_CLASS_SPECIAL_FIRST &&
+             sig->comp[j].cls != SGX_SPEC_CLASS_DYN &&
              (values[j] & SPEC_F32_MAGNITUDE_MASK) == mag) {
             g = sig->comp[j].group;
             break;
          }
       if (g == n_groups)
          n_groups++;
-      sig->comp[k].cls = spec_value_class(values[k]);
+      sig->comp[k].cls = is_dyn ? SGX_SPEC_CLASS_DYN : cls;
       sig->comp[k].group = (uint16_t)g;
    }
    sig->n_groups = n_groups;
    return true;
+}
+
+bool
+sgx_spec_signature_build(const uint32_t *values, unsigned n_values,
+                         struct sgx_spec_signature *sig)
+{
+   return sgx_spec_signature_build_dyn(values, n_values, NULL, false, sig);
+}
+
+bool
+sgx_spec_signature_has_dyn(const struct sgx_spec_signature *sig)
+{
+   for (unsigned k = 0; k < sig->n_values; k++)
+      if (sig->comp[k].cls == SGX_SPEC_CLASS_DYN)
+         return true;
+   return false;
+}
+
+/* the signature of a probe's values for the signature ref: its moving components marked as
+ * ref's are (a probe's are generic values, so each is SGX_SPEC_CLASS_DYN again) */
+static bool
+spec_signature_build_like(const uint32_t *values, unsigned n_values,
+                          const struct sgx_spec_signature *ref, struct sgx_spec_signature *sig)
+{
+   uint8_t *dyn = NULL;
+   bool ok;
+
+   if (ref->n_values == n_values && n_values && sgx_spec_signature_has_dyn(ref)) {
+      dyn = malloc(n_values);
+      if (!dyn)
+         return false;
+      for (unsigned k = 0; k < n_values; k++)
+         dyn[k] = ref->comp[k].cls == SGX_SPEC_CLASS_DYN;
+   }
+   ok = sgx_spec_signature_build_dyn(values, n_values, dyn, false, sig);
+   free(dyn);
+   return ok;
 }
 
 void
@@ -428,8 +509,8 @@ sgx_spec_probe_values(const struct sgx_spec_signature *sig, unsigned p, uint32_t
 
                if (sig->comp[k].group != g)
                   continue;
-               bits = spec_class_sign_bits(sig->comp[k].cls) | mag;
-               good = spec_value_class(bits) == sig->comp[k].cls;
+               bits = spec_probe_sign_bits(sig->comp[k].cls, pp) | mag;
+               good = spec_probe_class_ok(bits, sig->comp[k].cls);
             }
             if (good) {
                mags[pp] = mag;
@@ -444,15 +525,15 @@ sgx_spec_probe_values(const struct sgx_spec_signature *sig, unsigned p, uint32_t
          if (sig->comp[k].group != g)
             continue;
          if (p == SGX_SPEC_PROBE_A)
-            values[k] = spec_class_sign_bits(sig->comp[k].cls) | mags[SGX_SPEC_PROBE_A];
+            values[k] = spec_probe_sign_bits(sig->comp[k].cls, SGX_SPEC_PROBE_A) | mags[SGX_SPEC_PROBE_A];
          else
-            values[k] = spec_class_sign_bits(sig->comp[k].cls) | mags[SGX_SPEC_PROBE_B];
+            values[k] = spec_probe_sign_bits(sig->comp[k].cls, SGX_SPEC_PROBE_B) | mags[SGX_SPEC_PROBE_B];
       }
    }
    /* the generated set must have the signature it was generated for */
    struct sgx_spec_signature check;
 
-   if (!sgx_spec_signature_build(values, n, &check))
+   if (!spec_signature_build_like(values, n, sig, &check))
       goto out;
    bool same = sgx_spec_signature_equal(&check, sig);
 
@@ -562,6 +643,10 @@ sgx_spec_patch_clear(struct sgx_spec_patch *t)
    t->ok = false;
 }
 
+/* a candidate word's meaning in sgx_spec_patch_build: 0 or 1, the sign its bits take, or from
+ * here on a moving component's fold */
+#define SPEC_RELOC_HOW_FOLD_FIRST 2u
+
 bool
 sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch *t,
                      const char **why)
@@ -590,9 +675,9 @@ sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch 
       }
    }
    if (a->n_values != t->sig.n_values || !a->values ||
-       !sgx_spec_signature_build(a->values, a->n_values, &s0) ||
-       !sgx_spec_signature_build(probes[SGX_SPEC_PROBE_B].values,
-                                 probes[SGX_SPEC_PROBE_B].n_values, &s1))
+       !spec_signature_build_like(a->values, a->n_values, &t->sig, &s0) ||
+       !spec_signature_build_like(probes[SGX_SPEC_PROBE_B].values,
+                                 probes[SGX_SPEC_PROBE_B].n_values, &t->sig, &s1))
       goto bad_probes;
    ok_sig = sgx_spec_signature_equal(&s0, &t->sig) &&
             sgx_spec_signature_equal(&s1, &t->sig) &&
@@ -631,7 +716,7 @@ sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch 
        * same resulting sign) */
       bool have = false, conflict = false;
       uint16_t cgroup = 0;
-      bool csign = false;
+      unsigned csign = 0;
       struct sgx_spec_reloc r = {0};
       uint64_t base = 0;
 
@@ -646,8 +731,13 @@ sgx_spec_patch_build(const struct sgx_spec_probe *probes, struct sgx_spec_patch 
             if (!all)
                continue;
             uint16_t g = t->sig.comp[k].group;
-            bool sign = (sgx_spec_fold_bits(f, spec_class_sign_bits(t->sig.comp[k].cls)) &
-                         SPEC_F32_SIGN_FLAG) != 0;
+            /* (a moving component's sign is not the signature's: its fold alone says what
+             * the word holds for each value) */
+            unsigned sign =
+               t->sig.comp[k].cls == SGX_SPEC_CLASS_DYN
+                  ? SPEC_RELOC_HOW_FOLD_FIRST + f
+                  : (sgx_spec_fold_bits(f, spec_class_sign_bits(t->sig.comp[k].cls)) &
+                     SPEC_F32_SIGN_FLAG) != 0;
 
             if (!have) {
                have = true;

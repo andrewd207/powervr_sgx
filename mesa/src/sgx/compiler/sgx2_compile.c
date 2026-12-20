@@ -317,6 +317,9 @@ struct s2_vreg {
    bool contig;   /* its pairs must be in a row (a four-register run) */
    unsigned min_reg; /* not placed below this register (the dependent read's state probe) */
    bool spill_tmp; /* made by the spiller (a reload or a stored definition): never spilled */
+   /* not placed in dead pa (s2_pa_reuse_scan): a dependent read's coordinate whose texel comes back
+    * in temporaries (s2_emit_dep_tex) */
+   bool no_pa_reuse;
    bool ssa;       /* an SSA value's: written by its one ALU instruction, then only read */
    /* a value held out of order (s2_plan_layouts): component c in register perm[c] of the
     * vreg, else component c in register c */
@@ -2233,14 +2236,20 @@ s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
 {
    /* srca has no bank 3 (one bank bit, h2): sa goes in srcb, the addend or class 0x03's A */
    const unsigned sa = s->pair_sa ? S2_FORM_SA_FLAG : 0;
-   /* (a product operand's second register read by lane 0 through its select: no copy. Pixel
-    * programs only: in jellyfish's vertex program the same reads changed the colour the tablet
-    * drew (research/runs-2026-12-19/cc, j-ab1-novs against j-ab-none), not yet understood) */
-   const unsigned vy = sgx_debug2(s->c, SGX_DBG2_NO_FMA_VY) || s->c->stage != MESA_SHADER_FRAGMENT
-                          ? 0
-                          : S2_FORM_VY_LANE0_FLAG;
-   const struct s2_slot slot_ab = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | vy, .abs = true};
-   const struct s2_slot slot_b = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa | vy,
+   /* (a product operand's second register read by lane 0 through its select: no copy. In a
+    * vertex program srcb's select only: jellyfish's vertex program drew right with srcb's
+    * select on a temporary pair (r14.vy), and the wrong colour with srca's on its first input
+    * pair (pa0.vy for pa1, in place of a copy of pa1), though the simulator has the two the same
+    * (research/runs-2026-12-19/cc2, va and vb; sgx544-a31.md "A dependent read's coordinate
+    * bank, and the fma lane select in vertex programs"). vsvya: srca's too, a probe; novsvyb: srcb's not either) */
+   const bool vy_on = !sgx_debug2(s->c, SGX_DBG2_NO_FMA_VY);
+   const bool frag = s->c->stage == MESA_SHADER_FRAGMENT;
+   const unsigned vy_a =
+      vy_on && (frag || sgx_debug2(s->c, SGX_DBG2_VS_VY_A)) ? S2_FORM_VY_LANE0_FLAG : 0;
+   const unsigned vy_b =
+      vy_on && (frag || !sgx_debug2(s->c, SGX_DBG2_NO_VS_VY_B)) ? S2_FORM_VY_LANE0_FLAG : 0;
+   const struct s2_slot slot_ab = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | vy_a, .abs = true};
+   const struct s2_slot slot_b = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa | vy_b,
                                   .abs = true};
    const struct s2_slot slot_c = {.forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | sa,
                                   .neg = true, .abs = true};
@@ -3134,7 +3143,8 @@ s2_v4_stage(struct s2_ctx *s, nir_alu_instr *alu, unsigned m, unsigned *busy)
    return s2_v4_fix(s, &v, busy);
 }
 
-/* class 0x01 into pairs of d from internal source b (srcb, its selects) and pair source x */
+/* class 0x01 into pairs of d from internal source b (srcb, its selects) and pair source x, both
+ * by component: each register gets the component d's vreg holds there (s2_dst_regs) */
 static void
 s2_v4_c01_pairs(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
                 const struct s2_ref x[S2_VEC4], struct s2_v4_src b)
@@ -3149,9 +3159,13 @@ s2_v4_c01_pairs(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
       op = SGX2_ISA_OPC_FSUB;
       b.neg = false;
    }
+   uint8_t comp_of[S2_VEC4];
+   s2_dst_regs(s, d, comp_of);
    for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
+      const uint8_t *comp = &comp_of[S2_LANES * g];
+      const struct s2_ref xg[S2_LANES] = {x[comp[0]], x[comp[1]]};
       uint8_t la;
-      struct s2_ref pa = s2_pair_src(s, &x[S2_LANES * g], BITFIELD_MASK(S2_LANES), slot_a, &la);
+      struct s2_ref pa = s2_pair_src(s, xg, BITFIELD_MASK(S2_LANES), slot_a, &la);
       struct s2_ins *i = s2_add(s, op);
       i->in.wmask = SGX2_ISA_WMASK_VAL_XY;
       i->dst = s2_vref(d->vreg, d->base + S2_LANES * g);
@@ -3167,7 +3181,7 @@ s2_v4_c01_pairs(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
       i->src[1] = b.r;
       i->in.src[1].neg = b.neg;
       i->in.unnamed[SGX2_ISA_UNNAMED_C01_H6] = b.abs ^ SGX2_ISA_C01_H6_VAL_USUAL;
-      uint8_t sel[S2_VEC4] = {b.sel[S2_LANES * g], b.sel[S2_LANES * g + 1], 2, 3};
+      uint8_t sel[S2_VEC4] = {b.sel[comp[0]], b.sel[comp[1]], 2, 3};
       s2_v4_srcb_sel(i, sel);
    }
 }
@@ -3211,6 +3225,25 @@ s2_v4_c03(struct s2_ctx *s, bool four, unsigned dreg, const struct s2_dst *d, st
       a = (struct s2_v4_src){.r = s2_vref(t, 0), .sel = {0, 1, 2, 3}};
       acode = S2_V4_CODE_IDENT;
    }
+   struct s2_v4_src bo = *b, co = *c;
+   if (!four && s2_vreg(s, d->vreg)->permuted) {
+      /* d is held out of order (s2_plan_layouts): each register's component, where the pair
+       * codes read those lanes; else the value keeps its own order (nothing has read it yet) */
+      uint8_t comp_of[S2_VEC4], as[S2_VEC4];
+      s2_dst_regs(s, d, comp_of);
+      for (unsigned k = 0; k < S2_VEC4; k++) {
+         as[k] = a.sel[comp_of[k]];
+         bo.sel[k] = b->sel[comp_of[k]];
+         co.sel[k] = c->sel[comp_of[k]];
+      }
+      if (s2_v4_pair_codes(as) && s2_v4_pair_codes(bo.sel) && s2_v4_pair_codes(co.sel)) {
+         memcpy(a.sel, as, sizeof(a.sel));
+         b = &bo;
+         c = &co;
+      } else {
+         s2_vreg(s, d->vreg)->permuted = false;
+      }
+   }
    if (a.r.file == S2_V)
       s2_vreg(s, a.r.n)->contig = true;
    for (unsigned g = 0; g < (four ? 1 : S2_VEC4 / S2_LANES); g++) {
@@ -3244,18 +3277,23 @@ s2_v4_c03(struct s2_ctx *s, bool four, unsigned dreg, const struct s2_dst *d, st
    }
 }
 
-/* whether the four lanes x read as two pair addends with no copy (s2_v4_c01_pairs's slot) */
+/* whether the four lanes x read as d's two pair addends with no copy (s2_v4_c01_pairs's slot) */
 static bool
-s2_v4_pairs_fit(const struct s2_ctx *s, const struct s2_ref x[S2_VEC4])
+s2_v4_pairs_fit(struct s2_ctx *s, const struct s2_dst *d, const struct s2_ref x[S2_VEC4])
 {
    const struct s2_slot slot_a = {
       .forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | S2_FORM_Y_FLAG |
                (s->pair_sa ? S2_FORM_SA_FLAG : 0),
       .abs = true,
    };
-   for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++)
-      if (!s2_fits(&x[S2_LANES * g], BITFIELD_MASK(S2_LANES), slot_a))
+   uint8_t comp_of[S2_VEC4];
+   s2_dst_regs(s, d, comp_of);
+   for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
+      const struct s2_ref xg[S2_LANES] = {x[comp_of[S2_LANES * g]],
+                                          x[comp_of[S2_LANES * g + 1]]};
+      if (!s2_fits(xg, BITFIELD_MASK(S2_LANES), slot_a))
          return false;
+   }
    return true;
 }
 
@@ -3293,7 +3331,7 @@ s2_v4_emit(struct s2_ctx *s, nir_alu_instr *alu)
          /* an addend whose lanes no pair form reads (a swizzle across pairs, as a blue-first
           * texel's rgb) would be copied pair by pair: the four lanes into a scratch register
           * with it as srcb's run instead, then the pairs (one word fewer for the two copies) */
-         if (!sgx_debug2(s->c, SGX_DBG2_NO_VEC3_IREGS) && !s2_v4_pairs_fit(s, x) &&
+         if (!sgx_debug2(s->c, SGX_DBG2_NO_VEC3_IREGS) && !s2_v4_pairs_fit(s, &d, x) &&
              s2_v4_code(b.sel, true) != S2_V4_CODE_NONE && (opc == SGX2_ISA_OPC_FMUL || !b.neg) &&
              s2_v4_free(s, busy)) {
             struct s2_v4_src run;
@@ -5771,6 +5809,13 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
     * smp (s2_smp_over_coord). nopareuse: the run's first pair, as before */
    const int cv = tv >= 0 && !sgx_debug2(c, SGX_DBG2_NO_PA_REUSE) ? (int)s2_new_vreg(s, coord_regs)
                                                                    : -1;
+   /* its coordinate in the texel's bank: on the tablet jellyfish's caustics read took 1.85 ms
+    * more a frame (3D, 2048x1536) with its coordinate over vWorld's dead pa and its texel in r0-r3
+    * than with both in r, the words otherwise the same (research/runs-2026-12-19/cc2, j0 and j1);
+    * fs_dep's, both in pa, is the fastest form of its read. SGX_COMPILER_DEBUG2=depcoordpa: the
+    * coordinate may go to dead pa all the same */
+   if (cv >= 0 && !sgx_debug2(c, SGX_DBG2_DEP_COORD_PA))
+      s2_vreg(s, cv)->no_pa_reuse = true;
    const struct s2_ref coord = cv >= 0 ? s2_vref((unsigned)cv, 0) : run;
    if (cv >= 0 && cube)
       s2_vreg(s, cv)->contig = true; /* the smp reads three registers in a row */
@@ -8552,7 +8597,8 @@ s2_pa_reuse_slot(const struct s2_ins *i, bool dst, unsigned k)
 /* the registers [*lo, *lo + *n) of pa or of a vreg that source k (k < 0: the destination) of i
  * touches; a generous count where the word's extent is not modelled */
 static void
-s2_pa_reuse_extent(const struct s2_ins *i, int k, unsigned pos, unsigned *lo, unsigned *n)
+s2_pa_reuse_extent(const struct s2_ins *i, int k, unsigned pos, unsigned *lo, unsigned *n,
+                   uint64_t debug2)
 {
    const unsigned pair = ROUND_DOWN_TO(pos, S2_LANES);
 
@@ -8597,6 +8643,33 @@ s2_pa_reuse_extent(const struct s2_ins *i, int k, unsigned pos, unsigned *lo, un
          *lo = pair + (lanes == BIT(1));
          *n = util_bitcount(lanes);
          return;
+      }
+      /* an fma's source: the registers its written lanes read (a lane it doesn't write reads
+       * nothing the program needs; fs_dep's coordinate words each read one register of the
+       * varying's pair, so the coordinate can take that pair); SGX_COMPILER_DEBUG2=nofmalanes:
+       * the pair */
+      if (i->in.opc == SGX2_ISA_OPC_FMA && k >= 0 && i->dst.file != S2_I &&
+          !(i->in.wmask & ~BITFIELD_MASK(S2_LANES)) && !(debug2 & SGX_DBG2_NO_FMA_LANES)) {
+         const unsigned lanes = i->in.wmask ? i->in.wmask : SGX2_ISA_WMASK_VAL_XY;
+         unsigned lo_off = S2_LANES, hi_off = 0;
+
+         for (unsigned l = 0; l < S2_LANES; l++) {
+            if (!(lanes & BIT(l)))
+               continue;
+            const int off = s2_float_lane_reads(i, (unsigned)k, l);
+
+            if (off < 0 || off >= (int)S2_LANES) {
+               lo_off = S2_LANES;
+               break;
+            }
+            lo_off = MIN2(lo_off, (unsigned)off);
+            hi_off = MAX2(hi_off, (unsigned)off + 1);
+         }
+         if (hi_off > lo_off) {
+            *lo = pair + lo_off;
+            *n = hi_off - lo_off;
+            return;
+         }
       }
       *n = S2_LANES;
       return;
@@ -8662,7 +8735,7 @@ s2_pa_reuse_scan(struct s2_ctx *s, const struct s2_ins **by_ip, unsigned n_ins)
    for (unsigned v = 0; v < nv; v++) {
       const struct s2_vreg *r = s2_vreg(s, v);
 
-      L->ok[v] = !r->min_reg && !r->spill_tmp;
+      L->ok[v] = !r->min_reg && !r->spill_tmp && !r->no_pa_reuse;
       L->reg_base[v] = regs;
       regs += DIV_ROUND_UP(r->size, S2_LANES) * S2_LANES;
    }
@@ -8684,7 +8757,7 @@ s2_pa_reuse_scan(struct s2_ctx *s, const struct s2_ins **by_ip, unsigned n_ins)
 
       if (f < 0)
          return NULL;
-      s2_pa_reuse_extent(i, -1, (unsigned)f, &lo, &n);
+      s2_pa_reuse_extent(i, -1, (unsigned)f, &lo, &n, c->debug2);
       for (unsigned p = lo; p < MIN2(lo + n, S2_PA_REUSE_REGS); p++)
          L->first_write[p] = MIN2(L->first_write[p], (int)ip);
    }
@@ -8700,7 +8773,7 @@ s2_pa_reuse_scan(struct s2_ctx *s, const struct s2_ins **by_ip, unsigned n_ins)
 
             if (f < 0)
                return NULL;
-            s2_pa_reuse_extent(i, k, (unsigned)f, &lo, &n);
+            s2_pa_reuse_extent(i, k, (unsigned)f, &lo, &n, c->debug2);
             for (unsigned p = lo; p < MIN2(lo + n, S2_PA_REUSE_REGS); p++)
                if ((int)ip < L->first_write[p])
                   L->last_read[p] = MAX2(L->last_read[p], (int)ip);
@@ -8712,7 +8785,7 @@ s2_pa_reuse_scan(struct s2_ctx *s, const struct s2_ins **by_ip, unsigned n_ins)
 
          if (!s2_pa_reuse_slot(i, k < 0, (unsigned)MAX2(k, 0)))
             L->ok[r->n] = false;
-         s2_pa_reuse_extent(i, k, r->comp, &lo, &n);
+         s2_pa_reuse_extent(i, k, r->comp, &lo, &n, c->debug2);
          for (unsigned x = lo; x < lo + n; x++) {
             int *t = &L->first_touch[L->reg_base[r->n] + s2_pa_reuse_vreg_reg(v, x)];
 
@@ -9745,6 +9818,37 @@ s2_coal_touches(struct s2_ctx *s, const struct s2_ins *i, const struct s2_ref *r
    return reg >= base && reg < base + S2_COAL_RUN_REGS;
 }
 
+/* s2_coal_touches for source k of i: an fma's the registers its written lanes read (a lane it
+ * doesn't write reads nothing the program needs: fs_dep's coordinate words each read one register of
+ * the varying's pair, so the one written first may write the read's pair in place);
+ * SGX_COMPILER_DEBUG2=nofmalanes: the run from its pair, as for other words */
+static bool
+s2_coal_fma_src_touches(struct s2_ctx *s, const struct s2_ins *i, unsigned k,
+                        const struct s2_ref *t, unsigned reg)
+{
+   const struct s2_ref *r = &i->src[k];
+
+   if (i->in.opc != SGX2_ISA_OPC_FMA || i->in.rpt > 1 || i->dst.file == S2_I ||
+       (i->in.wmask & ~BITFIELD_MASK(S2_LANES)) || sgx_debug2(s->c, SGX_DBG2_NO_FMA_LANES))
+      return s2_coal_touches(s, i, r, false, t, reg);
+   if (!s2_same_unit(r, t))
+      return false;
+   const unsigned base = s2_coal_pos(s, r) & ~1u;
+   const unsigned lanes = i->in.wmask ? i->in.wmask : SGX2_ISA_WMASK_VAL_XY;
+
+   for (unsigned l = 0; l < S2_LANES; l++) {
+      if (!(lanes & BIT(l)))
+         continue;
+      const int off = s2_float_lane_reads(i, k, l);
+
+      if (off < 0 || off >= (int)S2_LANES)
+         return s2_coal_touches(s, i, r, false, t, reg);
+      if (base + (unsigned)off == reg)
+         return true;
+   }
+   return false;
+}
+
 static bool
 s2_coal_ins_touches(struct s2_ctx *s, const struct s2_ins *i, const struct s2_ref *t,
                     unsigned reg)
@@ -9754,7 +9858,7 @@ s2_coal_ins_touches(struct s2_ctx *s, const struct s2_ins *i, const struct s2_re
    if (s2_coal_touches(s, i, &i->dst, true, t, reg))
       return true;
    for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
-      if (s2_coal_touches(s, i, &i->src[k], false, t, reg))
+      if (s2_coal_fma_src_touches(s, i, k, t, reg))
          return true;
    return false;
 }

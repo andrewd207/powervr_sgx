@@ -208,6 +208,28 @@ class sgx2_compile_test : public ::testing::Test {
       }
    }
 
+   /* the options the gallium driver compiles a pixel program for the SGX544 with: literals and
+    * uniform-only values in the draw's secondary, a solid colour packed here */
+   void driver_options()
+   {
+      extra_opts.uniform_immediates = true;
+      extra_opts.cheap_colour = true;
+      extra_opts.pds_sample_merge = true;
+      extra_opts.sec_sa = extra_opts.hoist_uniforms = true;
+      extra_opts.spill = true;
+   }
+
+   /* a new pixel program, the last one freed (a test that compiles several) */
+   void start_fragment()
+   {
+      if (compiled)
+         sgx_shader_free(&out);
+      compiled = false;
+      out = {};
+      ralloc_free(b.shader);
+      b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, sgx_nir_options(), "test");
+   }
+
    void start_vertex()
    {
       ralloc_free(b.shader);
@@ -1067,6 +1089,37 @@ TEST_F(sgx2_compile_test, scalar_ffma_of_odd_components_nofmavy_copies)
 
    EXPECT_EQ(vy_count(t, ".vy"), 0u) << t;
    EXPECT_GT(out.n_code, VY_SCALAR_WORDS) << t;
+}
+
+#define VS_VY_B_WORDS 11u
+
+/* a vertex program's multiply-add of a computed value's odd component (a.x * t.y + a.z, t = a * c):
+ * t.y is its pair's second register, read by lane 0 through srcb's lane select (r.vy) with no copy.
+ * srca's select is not used on the input pair (wrong on the tablet: s2_fma); novsvyb: no select,
+ * a copy as before */
+
+TEST_F(sgx2_compile_test, vertex_ffma_reads_a_temporary_odd_register_through_srcb_select)
+{
+   for (unsigned off = 0; off < 2; off++) {
+      SCOPED_TRACE(off ? "novsvyb" : "default");
+      start_vertex();
+      extra_opts.debug2 = off ? SGX_DBG2_NO_VS_VY_B : 0;
+      nir_variable *ia = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+      nir_variable *ic = var(nir_var_shader_in, glsl_vec4_type(), "c", VERT_ATTRIB_GENERIC1);
+      nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                              VARYING_SLOT_POS);
+      nir_def *a = nir_load_var(&b, ia);
+      nir_def *tv = nir_fmul(&b, a, nir_load_var(&b, ic));
+      nir_def *m = nir_ffma(&b, nir_channel(&b, a, 0), nir_channel(&b, tv, 1), nir_channel(&b, a, 2));
+      nir_store_var(&b, pos, nir_vec4(&b, m, nir_channel(&b, tv, 3), nir_channel(&b, tv, 0), m), 0xf);
+      ASSERT_TRUE(compile()) << out.log;
+      std::string s = text();
+
+      EXPECT_EQ(vy_count(s, "pa0.vy") + vy_count(s, "pa2.vy") + vy_count(s, "pa4.vy") +
+                vy_count(s, "pa6.vy"), 0u) << s;
+      EXPECT_EQ(vy_count(s, ".vy"), off ? 0u : 1u) << s;
+      EXPECT_EQ(out.n_code, VS_VY_B_WORDS + off) << s; /* (the copy) */
+   }
 }
 
 /* a swizzled ffma of four lanes: two movi stage the swizzled factor and the addend, two
@@ -2670,6 +2723,72 @@ TEST_F(sgx2_compile_test, texture_dependent_read_colour_with_constant_alpha_nou8
    /* the four F32 registers, packed again */
    EXPECT_NE(f32.find("pck"), std::string::npos) << f32;
    EXPECT_EQ(f32.find("and pa0, pa2, "), std::string::npos) << f32;
+}
+
+/*
+ * fs_dep's coordinate (sm_jelly's caustics read alone, after the varying forms): each component a
+ * multiply-add of its own register of the varying pair, one masked fma a lane. Each fma reads only
+ * the register its written lane reads (s2_pa_reuse_extent), so the coordinate takes the varying's
+ * dead pa pair in place and the smp reads it there: no copy into the read's pair.
+ * SGX_COMPILER_DEBUG2=nofmalanes counts each fma as reading the whole pair: x goes past the pair
+ * and is copied back under y, a word more.
+ */
+#define FS_DEP_SCALE_X   (1.0f / 24.0f)
+#define FS_DEP_SCALE_Y   (1.0f / 48.0f)
+#define FS_DEP_OFFSET_X  0.3f
+#define FS_DEP_OFFSET_Y  0.7f
+#define FS_DEP_ALPHA     0.6f
+#define FS_DEP_WORDS     8u /* the phase word, the two fmas, smp, wdf, the alpha's and and or, o0 */
+
+class sgx2_fs_dep_test : public sgx2_compile_test {
+ protected:
+   std::string build(uint64_t debug2)
+   {
+      static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+         {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+      };
+      nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+      nir_variable *smp = var(nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+      extra_opts.debug2 = debug2;
+      extra_opts.tex_bgra = 1;
+      extra_opts.cheap_colour = true;
+      extra_opts.sec_sa = true;
+      extra_opts.hoist_uniforms = true;
+      extra_opts.dep_state_sa = true;
+      extra_opts.dep_pa0 = true;
+      extra_opts.uniform_immediates = true;
+      extra_opts.dep_tex_mask = 1;
+      extra_opts.dep_tex_words = words;
+      nir_def *v = nir_load_var(&b, uv);
+      nir_def *cx = nir_ffma(&b, nir_channel(&b, v, 0), nir_imm_float(&b, FS_DEP_SCALE_X),
+                             nir_imm_float(&b, FS_DEP_OFFSET_X));
+      nir_def *cy = nir_ffma(&b, nir_channel(&b, v, 1), nir_imm_float(&b, FS_DEP_SCALE_Y),
+                             nir_imm_float(&b, FS_DEP_OFFSET_Y));
+      nir_def *t = tex_of(b, smp, nir_vec2(&b, cx, cy));
+      colour(nir_vec4(&b, nir_channel(&b, t, 0), nir_channel(&b, t, 1), nir_channel(&b, t, 2),
+                      nir_imm_float(&b, FS_DEP_ALPHA)));
+      EXPECT_TRUE(compile()) << out.log;
+      return text();
+   }
+};
+
+TEST_F(sgx2_fs_dep_test, coordinate_over_its_varying_pair)
+{
+   std::string s = build(0);
+
+   EXPECT_NE(s.find("smp.2d pa0, pa0, "), std::string::npos) << s;
+   EXPECT_EQ(s.find("or pa0, pa2"), std::string::npos) << s;
+   EXPECT_EQ(out.n_code, FS_DEP_WORDS) << s;
+}
+
+TEST_F(sgx2_fs_dep_test, nofmalanes_copies_the_coordinate)
+{
+   std::string s = build(SGX_DBG2_NO_FMA_LANES);
+
+   EXPECT_NE(s.find("or pa0, pa2"), std::string::npos) << s;
+   EXPECT_EQ(out.n_code, FS_DEP_WORDS + 1) << s;
 }
 
 /*
@@ -5690,6 +5809,11 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
 #define JELLY_DRV_NO_NOP_WORDS 19u
 #define JELLY_DRV_WDF_NOSCHED "wdf [nosched]"
 #define JELLY_DRV_SMP_NOP "nop [nosched]"
+/* the caustics read: its coordinate in r0-r1 under its F32 texel, in the texel's bank (slower on the
+ * tablet over vWorld's dead pa, s2_emit_dep_tex); with depcoordpa over that pa pair, written by the
+ * two masked fmas that read it (each reads one register of the pair, s2_pa_reuse_extent) */
+#define JELLY_DRV_SMP "smp.2d r0, r0"
+#define JELLY_DRV_SMP_DEP_COORD_PA "smp.2d r0, pa0"
 #define JELLY_DRV_NODEPTEMPS_PA 20u
 #define JELLY_DRV_FRESNEL_PA ", pa3, #0"
 #define JELLY_DRV_FRESNEL_FMA "fma r0.y"
@@ -5765,7 +5889,7 @@ TEST_F(sgx2_jelly_driver_test, window_is_20)
 {
    std::string s = compile_driver_form(0, 0);
 
-   EXPECT_EQ(count_of(s, "smp.2d r0, r0"), 1u) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_SMP), 1u) << s;
    EXPECT_EQ(count_of(s, JELLY_DRV_SMP_NOP), 0u) << s;
    EXPECT_EQ(count_of(s, "r120"), 0u) << s;
    EXPECT_EQ(out.n_pa, JELLY_DRV_PA) << s;
@@ -5776,6 +5900,30 @@ TEST_F(sgx2_jelly_driver_test, window_is_20)
    /* the texel normalised by its state (T3 b31): no scale */
    EXPECT_EQ(out.n_code, JELLY_DRV_UNORM_WORDS) << s;
    EXPECT_FALSE(has_scale_literal()) << s;
+}
+
+/* depcoordpa: the coordinate words read one register each of vWorld's pa pair, so the coordinate
+ * may go over it; the same window and words (slower on the tablet). With nofmalanes as well, each
+ * reads the whole pair and the coordinate stays under the texel */
+TEST_F(sgx2_jelly_driver_test, depcoordpa_coordinate_over_vworld)
+{
+   std::string s = compile_driver_form(0, SGX_DBG2_DEP_COORD_PA);
+
+   EXPECT_EQ(count_of(s, JELLY_DRV_SMP_DEP_COORD_PA), 1u) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_SMP), 0u) << s;
+   EXPECT_EQ(out.n_pa, JELLY_DRV_PA) << s;
+   EXPECT_EQ(out.n_code, JELLY_DRV_UNORM_WORDS) << s;
+   EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
+}
+
+TEST_F(sgx2_jelly_driver_test, depcoordpa_nofmalanes_coordinate_under_the_texel)
+{
+   std::string s = compile_driver_form(0, SGX_DBG2_DEP_COORD_PA | SGX_DBG2_NO_FMA_LANES);
+
+   EXPECT_EQ(count_of(s, JELLY_DRV_SMP), 1u) << s;
+   EXPECT_EQ(out.n_pa, JELLY_DRV_PA) << s;
+   EXPECT_EQ(out.n_code, JELLY_DRV_UNORM_WORDS) << s;
+   EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
 }
 
 /* the default: vFresnel.r's square reads pa3 through the fma's lane select (lane 0's .vy) and the
@@ -5847,10 +5995,11 @@ TEST_F(sgx2_jelly_driver_test, depscale_scales_the_texel)
 
 /* SGX_COMPILER_DEBUG2=nofourcost: the internal registers' form wins on words: the coordinate in
  * pa0-1 (vWorld's, dead by then), the texel into r0-r3, the sums four-lane in i0-i2 and the
- * wait's h11 (no reschedule) set as the word after it writes an internal register */
+ * wait's h11 (no reschedule) set as the word after it writes an internal register
+ * (depcoordpa: the coordinate over vWorld's pa, as this form was written) */
 TEST_F(sgx2_jelly_driver_test, nofourcost_takes_the_internal_registers)
 {
-   std::string s = compile_driver_form(0, SGX_DBG2_NO_FOUR_COST | JELLY_DRV_SCALED);
+   std::string s = compile_driver_form(0, SGX_DBG2_NO_FOUR_COST | JELLY_DRV_SCALED | SGX_DBG2_DEP_COORD_PA);
 
    EXPECT_EQ(count_of(s, "smp.2d r0, pa0"), 1u) << s;
    EXPECT_EQ(count_of(s, JELLY_DRV_SMP_NOP), 0u) << s;
@@ -6059,4 +6208,290 @@ TEST_F(sgx2_compile_test, square_chain_is_one_fma_a_step)
                    nir_imm_float(&b, 0.6f)));
    ASSERT_TRUE(compile()) << out.log;
    EXPECT_EQ(count_of(text(), "fma "), SQUARE_CHAIN_STEPS) << text();
+}
+
+/*
+ * The internal registers' vec4 ops and the register order of their results (s2_plan_layouts).
+ * A vec4 whose operands cross pairs is held out of order, and its readers take each component
+ * from where the order puts it; the pair words the internal path ends in wrote x, y, z, w in a
+ * row whatever the order, so a colour's bytes came out shuffled (2026-12-19). Each test follows
+ * a colour byte back: the pack's select to a register, the srcb lane the word that wrote it
+ * reads, the internal register's component.
+ */
+#define COLOUR_COMPS 4u
+/* byte k of the BGRA8888 word holds this component */
+static const uint8_t COLOUR_BYTE_COMP[COLOUR_COMPS] = {2, 1, 0, 3};
+#define PAIR_REGS 2u
+#define SEL_LOW_MASK 1u
+#define SEL_HIGH_SHIFT 1u
+#define L19_21_LANE2_SHIFT 2u
+
+/* a factor: four values, the lanes in vary_mask read from the varying instead */
+struct chain_factor {
+   float k[COLOUR_COMPS];
+   unsigned vary_mask;
+};
+
+/* the component of its internal register that lane (0, 1) of a class 0x01 pair word reads */
+static unsigned
+srcb_component(const struct sgx2_isa_instr *in, unsigned lane)
+{
+   if (lane == 0)
+      return in->unnamed[SGX2_ISA_UNNAMED_C01_L15_17] ^ SGX2_ISA_C01_L15_17_VAL_USUAL;
+   const unsigned l19_21 =
+      in->unnamed[SGX2_ISA_UNNAMED_C01_L19_21] ^ SGX2_ISA_C01_L19_21_VAL_USUAL;
+   return (in->src[1].lane == SGX2_ISA_LANE_XY ? SEL_LOW_MASK : 0) |
+          (l19_21 & SEL_LOW_MASK) << SEL_HIGH_SHIFT;
+}
+
+class sgx2_iregs_order_test : public sgx2_compile_test {
+ protected:
+   nir_def *factor(const struct chain_factor *f, nir_def *v)
+   {
+      nir_def *c[COLOUR_COMPS];
+      for (unsigned k = 0; k < COLOUR_COMPS; k++)
+         c[k] = f->vary_mask & BITFIELD_BIT(k) ? v : nir_imm_float(&b, f->k[k]);
+      return nir_vec(&b, c, COLOUR_COMPS);
+   }
+
+   /* the product of the factors, left to right, as the colour, with the internal registers
+    * kept whatever they cost; whether its last pair words read an internal register */
+   void product(const std::vector<struct chain_factor> &f)
+   {
+      extra_opts.debug2 |= SGX_DBG2_IREGS_KEEP;
+      nir_def *v = nir_load_var(&b, varying("b", 1, VARYING_SLOT_VAR0));
+      nir_def *p = factor(&f[0], v);
+      for (unsigned i = 1; i < f.size(); i++)
+         p = nir_fmul(&b, p, factor(&f[i], v));
+      colour(p);
+      ASSERT_TRUE(compile()) << out.log;
+   }
+
+   /* every colour byte comes from its own component; internal: the pack's pairs are written
+    * from an internal register (else the program has none to check) */
+   void expect_order(bool internal = true)
+   {
+      const std::string s = text();
+      struct sgx2_isa_instr pair[REGISTER_COUNT / PAIR_REGS] = {};
+      bool from_i[REGISTER_COUNT / PAIR_REGS] = {};
+      unsigned packs = 0;
+      size_t at = 0;
+
+      while (at < s.size()) {
+         const size_t end = s.find('\n', at);
+         const std::string line = s.substr(at, end - at);
+         char err[ERR_SIZE] = "";
+         struct sgx2_isa_instr in = {};
+         at = end + 1;
+         ASSERT_TRUE(sgx2_isa_asm_line(line.c_str(), &in, err, sizeof(err))) << line;
+         if (in.opc == SGX2_ISA_OPC_PCK) {
+            packs++;
+            for (unsigned byte = 0; byte < COLOUR_COMPS; byte++) {
+               const struct sgx2_isa_src *src = &in.src[1 + in.sel[byte] / PAIR_REGS];
+               ASSERT_EQ(src->file, SGX2_ISA_FILE_R) << s;
+               const unsigned p = src->num / PAIR_REGS;
+               EXPECT_EQ(from_i[p], internal) << s;
+               if (from_i[p])
+                  EXPECT_EQ(srcb_component(&pair[p], in.sel[byte] % PAIR_REGS),
+                            COLOUR_BYTE_COMP[byte])
+                     << "byte " << byte << "\n" << s;
+            }
+         } else if (in.dst.file == SGX2_ISA_FILE_R) {
+            const unsigned p = in.dst.num / PAIR_REGS;
+            pair[p] = in;
+            from_i[p] = (in.opc == SGX2_ISA_OPC_FMUL || in.opc == SGX2_ISA_OPC_FADD) &&
+                        line.find(", r12") != std::string::npos;
+         }
+      }
+      EXPECT_EQ(packs, 1u) << s;
+   }
+};
+
+#define VARY_Z BITFIELD_BIT(2)
+#define VARY_W BITFIELD_BIT(3)
+#define VARY_ALL BITFIELD_MASK(COLOUR_COMPS)
+#define ORDER_BASE {{0.1f, 0.2f, 0.4f, 0.8f}, 0}
+
+TEST_F(sgx2_iregs_order_test, three_factors_four_values)
+{
+   product({ORDER_BASE, {{0.5f, 0.6f, 0.7f}, VARY_W}, {{1.0f, 1.0f, 0, 1.0f}, VARY_Z}});
+   expect_order();
+}
+
+TEST_F(sgx2_iregs_order_test, three_factors_repeated_value)
+{
+   product({ORDER_BASE, {{0.5f, 0.6f, 0.6f}, VARY_W}, {{1.0f, 1.0f, 0, 1.0f}, VARY_Z}});
+   expect_order();
+}
+
+TEST_F(sgx2_iregs_order_test, broadcast_last_factor)
+{
+   product({ORDER_BASE, {{0.5f, 0.6f, 0.6f}, VARY_W}, {{0}, VARY_ALL}});
+   expect_order();
+}
+
+TEST_F(sgx2_iregs_order_test, outer_lanes_vary)
+{
+   product({ORDER_BASE, {{0.5f, 0.6f, 0.7f}, VARY_W}, {{0, 1.0f, 1.0f}, VARY_W | BITFIELD_BIT(0)}});
+   expect_order();
+}
+
+/* two factors: one op, nothing internal */
+TEST_F(sgx2_iregs_order_test, two_factors_repeated_value)
+{
+   product({ORDER_BASE, {{0.5f, 0.6f, 0.6f}, VARY_W}});
+   expect_order(false);
+}
+
+TEST_F(sgx2_iregs_order_test, two_factors_four_values)
+{
+   product({ORDER_BASE, {{0.5f, 0.6f, 0.7f}, VARY_W}});
+   expect_order(false);
+}
+
+TEST_F(sgx2_iregs_order_test, zeros_first)
+{
+   product({ORDER_BASE, {{0}, VARY_Z}, {{0.5f, 0.6f, 0.6f}, VARY_W}});
+   expect_order();
+}
+
+TEST_F(sgx2_iregs_order_test, zeros_last)
+{
+   product({ORDER_BASE, {{0.5f, 0.6f, 0.6f}, VARY_W}, {{0}, VARY_Z}});
+   expect_order();
+}
+
+/* four and five factors, the varying in a different lane of each */
+TEST_F(sgx2_iregs_order_test, four_factors_differing_lanes)
+{
+   product({ORDER_BASE, {{0.5f, 0.6f, 0.7f}, VARY_W}, {{0.9f, 1.0f, 0, 1.0f}, VARY_Z},
+            {{1.0f, 0, 0.8f, 1.0f}, BITFIELD_BIT(1)}});
+   expect_order();
+}
+
+TEST_F(sgx2_iregs_order_test, five_factors_differing_lanes)
+{
+   product({ORDER_BASE, {{0.5f, 0.6f, 0.7f}, VARY_W}, {{0.9f, 1.0f, 0, 1.0f}, VARY_Z},
+            {{1.0f, 0, 0.8f, 1.0f}, BITFIELD_BIT(1)},
+            {{0, 0.3f, 1.0f, 0.9f}, BITFIELD_BIT(0)}});
+   expect_order();
+}
+
+/* every mask of varying lanes in the last factor */
+TEST_F(sgx2_iregs_order_test, last_factor_any_lanes)
+{
+   for (unsigned mask = 1; mask <= VARY_ALL; mask++) {
+      SCOPED_TRACE(mask);
+      start_fragment();
+      product({ORDER_BASE, {{0.5f, 0.6f, 0.7f}, VARY_W}, {{1.0f, 0.9f, 0.8f, 1.0f}, mask}});
+      expect_order();
+   }
+}
+
+/*
+ * Chains of vec4 ops picked by a seed: fmul, fadd, fsub and ffma over the chain's last value, two
+ * varyings and constants, through any swizzle. They only have to compile here; their values are
+ * compared, the internal registers kept against none, by tools/usc/tests/iregs/compare.sh.
+ */
+#define CHAIN_SEEDS 160u
+#define CHAIN_OPS_MIN 2u
+#define CHAIN_OPS_SPREAD 4u
+#define CHAIN_OP_KINDS 4u
+#define CHAIN_LEAF_KINDS 4u
+#define CHAIN_SWIZZLE_KINDS 3u
+/* a linear congruential step (the C standard's example rand) */
+#define LCG_MUL 1103515245u
+#define LCG_ADD 12345u
+#define LCG_OUT_SHIFT 16u
+#define LCG_OUT_MASK 0x7fffu
+
+class sgx2_iregs_chain_test : public sgx2_compile_test,
+                              public ::testing::WithParamInterface<unsigned> {
+ protected:
+   unsigned state = 0;
+
+   void chain();
+
+   unsigned pick(unsigned n)
+   {
+      state = state * LCG_MUL + LCG_ADD;
+      return (state >> LCG_OUT_SHIFT & LCG_OUT_MASK) % n;
+   }
+
+   /* v as it is (one time in three), or through any swizzle */
+   nir_def *swizzled(nir_def *v)
+   {
+      unsigned swz[COLOUR_COMPS];
+      if (pick(CHAIN_SWIZZLE_KINDS) == 0)
+         return v;
+      for (unsigned k = 0; k < COLOUR_COMPS; k++)
+         swz[k] = pick(COLOUR_COMPS);
+      return nir_swizzle(&b, v, swz, COLOUR_COMPS);
+   }
+
+   nir_def *leaf(nir_def *const v[2])
+   {
+      static const float values[] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f, -0.5f, 2.0f};
+      nir_def *c[COLOUR_COMPS];
+      const unsigned kind = pick(CHAIN_LEAF_KINDS);
+      if (kind < 2)
+         return swizzled(v[kind]);
+      /* constants, or constants with one lane a varying's */
+      for (unsigned k = 0; k < COLOUR_COMPS; k++)
+         c[k] = nir_imm_float(&b, values[pick(ARRAY_SIZE(values))]);
+      if (kind == 2)
+         c[pick(COLOUR_COMPS)] = nir_channel(&b, v[0], pick(COLOUR_COMPS));
+      return nir_vec(&b, c, COLOUR_COMPS);
+   }
+};
+
+void sgx2_iregs_chain_test::chain()
+{
+   state = GetParam();
+   extra_opts.debug2 |= SGX_DBG2_IREGS_KEEP;
+   nir_def *v[2] = {nir_load_var(&b, varying("a", COLOUR_COMPS, VARYING_SLOT_VAR0)),
+                    nir_load_var(&b, varying("c", COLOUR_COMPS, VARYING_SLOT_VAR1))};
+   nir_def *p = v[0];
+   const unsigned ops = CHAIN_OPS_MIN + pick(CHAIN_OPS_SPREAD);
+   for (unsigned i = 0; i < ops; i++) {
+      nir_def *x = swizzled(p), *y = leaf(v);
+      switch (pick(CHAIN_OP_KINDS)) {
+      case 0: p = nir_fmul(&b, x, y); break;
+      case 1: p = nir_fadd(&b, x, y); break;
+      case 2: p = nir_fsub(&b, y, x); break;
+      default: p = pick(2) ? nir_ffma(&b, x, y, leaf(v)) : nir_ffma(&b, y, leaf(v), x); break;
+      }
+   }
+   colour(p);
+   ASSERT_TRUE(compile()) << out.log;
+   text();
+}
+
+TEST_P(sgx2_iregs_chain_test, compiles)
+{
+   chain();
+}
+
+TEST_P(sgx2_iregs_chain_test, compiles_as_the_driver_does)
+{
+   driver_options();
+   chain();
+}
+
+INSTANTIATE_TEST_SUITE_P(seeds, sgx2_iregs_chain_test, ::testing::Range(0u, CHAIN_SEEDS));
+/* chains that end in class 0x03 pair words which can write the value in its planned order (of
+ * the seeds above, those that end in them keep the value in its own) */
+INSTANTIATE_TEST_SUITE_P(fmad_order, sgx2_iregs_chain_test,
+                         ::testing::Values(360u, 653u, 693u, 801u, 1359u));
+
+/* vec4(-1.0, 5.25, 1.0, 0.5) * vec4(-1.0, -0.25, -0.25, b) * vec4(0.0, 0.0, b, 0.0), dEQP-GLES2's
+ * shaders.random.scalar_conversion.fragment.96, with the driver's options. (By cost
+ * the compiler keeps the pair words here: the internal form is forced, as in the tests above.) */
+TEST_F(sgx2_iregs_order_test, scalar_conversion_as_the_driver_compiles_it)
+{
+   const std::vector<struct chain_factor> f = {
+      {{-1.0f, 5.25f, 1.0f, 0.5f}, 0}, {{-1.0f, -0.25f, -0.25f}, VARY_W}, {{0}, VARY_Z}};
+   driver_options();
+   product(f);
+   expect_order();
 }

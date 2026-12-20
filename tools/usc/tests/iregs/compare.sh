@@ -1,0 +1,45 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright © 2026 Andrew Haines
+# compare.sh BUILD OUTDIR [RUNS]: the internal registers' forms against the pair forms, by value.
+# The compiler makes a pixel program both ways and keeps the cheaper (s2_better), so an ordinary
+# run hides a wrong internal form wherever the pair form wins. Here every sgx2_compiler_test
+# program of the Mesa build BUILD is made with them kept (SGX_COMPILER_DEBUG2=iregskeep) and
+# without (SGX_COMPILER_DEBUG=noiregs), and usse_sim.py runs both on RUNS random input sets.
+# Prints each program that disagrees or that the simulator can't run; fails if any disagrees, or
+# if none at all was compared. FILTER picks the tests, as --gtest_filter does (all of them); JOBS
+# sets how many run at once (4).
+BUILD=${1:?Mesa build directory}
+OUT=${2:?output directory}
+RUNS=${3:-30}
+TOOLS=$(cd "$(dirname "$0")/../.." && pwd)
+TEST=$BUILD/src/sgx/compiler/sgx2_compiler_test
+DISASM=$BUILD/src/sgx/isa/sgx2-disasm
+[ -x "$TEST" ] && [ -x "$DISASM" ] || { echo "compare.sh: no $TEST or $DISASM" >&2; exit 2; }
+mkdir -p "$OUT/keep" "$OUT/none" || exit 2
+
+one() {
+	f=${1//\//_}
+	k=$OUT/keep/$f.code n=$OUT/none/$f.code
+	rm -f "$k" "$n" "$k.consts" "$n.consts"
+	SGX_COMPILER_DEBUG2=iregskeep SGX2_TEST_CODE=$k "$TEST" --gtest_filter="$1" > /dev/null 2>&1
+	SGX_COMPILER_DEBUG=noiregs SGX2_TEST_CODE=$n "$TEST" --gtest_filter="$1" > /dev/null 2>&1
+	[ -s "$k" ] && [ -s "$n" ] || { echo "nocode $1"; return; }
+	cmp -s "$k" "$n" && { echo "same $1"; return; }
+	r=$(USSE_SIM_B3_AS_SA=1 python3 -I "$TOOLS/usse_sim.py" --compare "$n" "$k" "$DISASM" \
+		"$RUNS" "$n.consts" "$k.consts" 2>&1 | tail -1)
+	case "$r" in
+	*"runs agree"*) echo "agree $1" ;;
+	*"outputs differ"*) echo "DISAGREE $1: $r" ;;
+	*) echo "notrun $1: $r" ;;
+	esac
+}
+export -f one
+export OUT RUNS TOOLS TEST DISASM
+"$TEST" --gtest_list_tests --gtest_filter="${FILTER:-*}" | awk '/^[^ ]/ { s = $1 } /^  / { print s $1 }' |
+	xargs -P "${JOBS:-4}" -I{} bash -c 'one "$1"' _ {} | sort > "$OUT/result.txt"
+grep -E "^(DISAGREE|notrun) " "$OUT/result.txt"
+awk '{ n[$1]++ } END {
+	printf "same %d, agree %d, not run %d, no code %d, DISAGREE %d\n",
+		n["same"], n["agree"], n["notrun"], n["nocode"], n["DISAGREE"]
+	exit n["DISAGREE"] > 0 || n["agree"] == 0 }' "$OUT/result.txt"

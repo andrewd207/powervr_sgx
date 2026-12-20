@@ -8595,6 +8595,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: every internal-register word a scheduling barrier, as before (a probe)"},
    {"noiregnosched", SGX_DBG2_NO_IREG_NOSCHED,
     "USSE2: only the four-lane writes and fmad4 carry h11, not every word over an internal value's life, as before"},
+   {"iregonelife", SGX_DBG2_IREG_ONE_LIFE,
+    "USSE2: a word with no nosched bit is moved out of the one internal value's life it is in, as before, not out of the whole run of lives that meet it"},
    {"nou8const", SGX_DBG2_NO_U8_CONST,
     "USSE2: a dependent read whose texel is the colour with constant channels (vec4(t.rgb, 0.6)) returns F32 and the colour is packed from it, as before, not packed U8 with the constant bytes masked in"},
    {"nofmavy", SGX_DBG2_NO_FMA_VY,

@@ -521,6 +521,10 @@ enum sgx_debug2 {
    /* USSE2, for the tests: a program planned with a merged PDS sample fails its layout, as one
     * whose merge cannot keep its rule would (s2_sample_layout; the fallback's test) */
    SGX_DBG2_FAIL_MERGED = BITFIELD64_BIT(34),
+   /* USSE2: a word with no nosched bit is moved out of the one internal value's life it is in, as
+    * before, not out of the whole run of lives that meet it (s2_ireg_chain); a word moved into the
+    * next life of a chain then went back and forth until the move count ran out, and stayed */
+   SGX_DBG2_IREG_ONE_LIFE = BITFIELD64_BIT(35),
 };
 
 static inline bool

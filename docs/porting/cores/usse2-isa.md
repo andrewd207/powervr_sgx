@@ -3992,11 +3992,12 @@ it is (`SGX_DEP_RAW=k`). Runs: `research/runs-2026-12-18/jgap/res/p1`-`p11`.
 
 - **A cube's F32 return** (**hardware**, 2026-12-20) is right for half-float cubes in a pixel
   program: 21 of 21 dEQP-GLES2 cases.
-- **A cube's small levels with REPEAT and LINEAR are not ES2's** (**hardware**, 2026-12-20):
-  dEQP-GLES2 vertex.texturecubelod (REPEAT) is right at the large levels and wrong at the smallest,
-  an image difference of 51.6; with the T0 wrap fields forced to clamp (`SGX_DEP_T0=07f81490`) it is
-  6.7, still over the case's 0.07. So the wrap fields do reach a cube's filter. That REPEAT filters
-  into the neighbouring faces (what ES3 asks for) is a **guess**, not tested.
+- **The wrap fields choose how a cube filters across its edges** (**hardware**, 2026-12-20, the
+  pictures of dEQP-GLES2 vertex.texturecubelod, LINEAR): with REPEAT the neighbouring faces' colours
+  are blended in, so the filter is seamless, as ES3 asks; with clamp (`SGX_DEP_T0=07f81490`) it stays
+  within the face. ES2 without seamless cubes repeats within the face, which neither does, and at the
+  smallest levels, all edge, the case fails for it: a difference of 51.6 with REPEAT and 6.7 with
+  clamp, where 0.07 is allowed.
 
 **Open:** formats other than RGBA8888 and the linear filter in the float forms (the
 driver's `op=dep` runs check them against the CPU reference).

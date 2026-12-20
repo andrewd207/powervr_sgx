@@ -161,7 +161,8 @@ zls_target(struct sgx_context *ctx, struct sgx_resource *zs, uint32_t w,
                              5 * samples,
                           4096);
 
-   if (!zs && samples > 1) {
+   /* (the SGX544 stores depth only when there is a buffer to keep) */
+   if (!zs && samples > 1 && screen->core->usse != SGX_USSE2) {
       if (sgxws_bo_valid(&ctx->ms_zls) && ctx->ms_zls_bytes < bytes) {
          sgxws_flush(ctx->hw, 0);
          ctx->recording = NULL;

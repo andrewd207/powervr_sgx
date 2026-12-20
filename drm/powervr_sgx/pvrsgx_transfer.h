@@ -102,12 +102,28 @@ struct pvrsgx_transfer_ctx {
 #define PVRSGX_SGX544_MTILE_GRID_LARGE_SHIFT	31
 #define PVRSGX_SGX544_MTILE_GRID_LARGE_FLAG	BIT(PVRSGX_SGX544_MTILE_GRID_LARGE_SHIFT)
 
+/*
+ * 4x (sgx544-a31.md, "Multisampling (4x)"): a tile covers 16 x 16 pixels, so each 32-pixel unit
+ * has PVRSGX_SGX544_MS_SPLIT region entries a side. The registers stay in 32-pixel units, where a
+ * macrotile's side is then a multiple of 2. Seen at 64 x 64 and 256 x 256. Not seen, a guess: that
+ * the 4 x 4 grid starts at the same target size as at 1x.
+ */
+#define PVRSGX_SGX544_MS_SAMPLES		4
+#define PVRSGX_SGX544_MS_SPLIT			2
+#define PVRSGX_SGX544_MT_SIDE_ALIGN_MS		2
+
+/* The sample positions, a byte a sample (x b0-3, y b4-7, sixteenths of a pixel): 0x0250, 0x04c8 */
+#define PVRSGX_SGX544_SAMPLE_POS_1X_VAL		0x88
+#define PVRSGX_SGX544_SAMPLE_POS_4X_VAL		0xeaa26e26
+
 struct pvrsgx_sgx544_tiling {
 	/** @grid: Macrotiles a side, 2 or 4. */
 	u32 grid;
-	/** @mt_x: A macrotile's tiles across. */
+	/** @split: Region entries a side for each 32-pixel unit: 1, or 2 at 4x. */
+	u32 split;
+	/** @mt_x: A macrotile's 32-pixel units across. */
 	u32 mt_x;
-	/** @mt_y: A macrotile's tiles down. */
+	/** @mt_y: A macrotile's 32-pixel units down. */
 	u32 mt_y;
 	/** @entries: The region array's, one a tile of the grid. */
 	u32 entries;
@@ -115,12 +131,12 @@ struct pvrsgx_sgx544_tiling {
 	u32 mtile_x;
 	/** @mtile_y: 0x020c and 0x0524. */
 	u32 mtile_y;
-	/** @mt_tiles: 0x0214 and 0x0528, the tiles of a macrotile. */
+	/** @mt_tiles: 0x0214 and 0x0528, the 32-pixel units of a macrotile. */
 	u32 mt_tiles;
 };
 
-/* The tiling of a target of @tiles_x x @tiles_y tiles, both at least 1. */
-void pvrsgx_sgx544_tiling(u32 tiles_x, u32 tiles_y, struct pvrsgx_sgx544_tiling *t);
+/* The tiling of a target of @tiles_x x @tiles_y 32-pixel units, both at least 1. */
+void pvrsgx_sgx544_tiling(u32 tiles_x, u32 tiles_y, u32 samples, struct pvrsgx_sgx544_tiling *t);
 
 /* A scene's steps, in the order pvrsgx_sgx544_ta_run() takes them. */
 enum pvrsgx_sgx544_ta_step_op {
@@ -195,7 +211,7 @@ struct pvrsgx_sgx544_ta_ops {
  * -EINVAL for no kick or too many, or a stride that is misaligned or overlaps.
  */
 int pvrsgx_sgx544_ta_plan(struct pvrsgx_sgx544_ta_scene *s, const u64 *vdm, u32 nkicks,
-			  u64 region_headers, u32 core_stride, u32 tiles_x, u32 tiles_y);
+			  u64 region_headers, u32 core_stride, u32 tiles_x, u32 tiles_y, u32 samples);
 /* Run @s's steps through @ops in order, stopping at the first that fails. */
 int pvrsgx_sgx544_ta_run(const struct pvrsgx_sgx544_ta_scene *s,
 			 const struct pvrsgx_sgx544_ta_ops *ops, void *priv);
@@ -218,6 +234,8 @@ struct pvrsgx_transfer_job {
 	 */
 	u64 zls_depth, zls_stencil;
 	bool zls_load;
+	/* An SGX544 render's samples a pixel, 1 or 4; 0 for a transfer. */
+	u32 samples;
 	/* An SGX544 render's page of the context's occlusion-query results. */
 	u32 vis_page;
 };
@@ -245,6 +263,8 @@ int pvrsgx_transfer_sgx544_from_render(const struct pvrsgx_cmd_render_all *r, u6
 				       struct pvrsgx_cmd_transfer_all *x, u64 *x_present);
 /* SGX544: the module's sgx544_zls: DRM_POWERVR_SGX_EXT_SGX544_ZLS is offered and taken. */
 bool pvrsgx_transfer_sgx544_zls(void);
+/* SGX544: the most samples a render may have: 4 with the module's sgx544_msaa, else 1. */
+u32 pvrsgx_transfer_sgx544_max_samples(void);
 /* SGX544: the module's sgx544_vis: DRM_POWERVR_SGX_EXT_VIS_RESULTS is offered and taken. */
 bool pvrsgx_transfer_sgx544_vis(void);
 /* A finished SGX544 render's first PVRSGX_VIS_COUNTERS occlusion-query result words. */

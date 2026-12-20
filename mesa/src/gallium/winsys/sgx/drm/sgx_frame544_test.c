@@ -595,7 +595,7 @@ test_tiling_large(uint32_t *w)
    check("macrotile number, 2 x 2: (1, 0)", sgx544_mt_number(SGX544_MT_GRID_SMALL, 1, 0), 2);
    check("macrotile number, 4 x 4: (1, 2)", sgx544_mt_number(SGX544_MT_GRID_LARGE, 1, 2), 6);
 
-   check("tiling, 512 x 512", sgx544_tiling(512, 512, &tl), 1);
+   check("tiling, 512 x 512", sgx544_tiling(512, 512, 1, &tl), 1);
    check("tiling, 512 x 512: grid", tl.grid, SGX544_MT_GRID_SMALL);
    check("tiling, 512 x 512: macrotile side", tl.mt_x, 8);
    check("tiling, 512 x 512: entries", tl.entries, 256);
@@ -604,12 +604,26 @@ test_tiling_large(uint32_t *w)
       check("region entry, 512 x 512",
             w[SGX544_RGN_ENTRY_WORDS * gold_512[k].entry] & T_RGN_W0_PLACE, gold_512[k].w0);
 
-   check("tiling, 640 x 480", sgx544_tiling(640, 480, &tl), 1);
+   check("tiling, 640 x 480", sgx544_tiling(640, 480, 1, &tl), 1);
    check("tiling, 640 x 480: the large grid from 300 tiles", tl.grid, SGX544_MT_GRID_LARGE);
    check("tiling, 640 x 480: macrotile across", tl.mt_x, 8);
    check("tiling, 640 x 480: macrotile down", tl.mt_y, 4);
 
-   check("tiling, 2048 x 1536", sgx544_tiling(2048, 1536, &tl), 1);
+   /* 4x: 16-pixel tiles, the array's coordinates a step of 1 */
+   check("tiling, 64 x 64 at 4x", sgx544_tiling(64, 64, 4, &tl), 1);
+   check("tiling, 64 x 64 at 4x: macrotile side", tl.mt_x, 4);
+   check("tiling, 64 x 64 at 4x: entries", tl.entries, 64);
+   sgx544_region_array(&tl, T_STREAMS, T_STREAMS, w);
+   check("region entry 1, 64 x 64 at 4x", w[SGX544_RGN_ENTRY_WORDS] & T_RGN_W0_PLACE, 0x00010000);
+   check("region entry 15, 64 x 64 at 4x", w[SGX544_RGN_ENTRY_WORDS * 15] & T_RGN_W0_PLACE,
+         0x00030003);
+   check("tiling, 256 x 256 at 4x", sgx544_tiling(256, 256, 4, &tl), 1);
+   check("tiling, 256 x 256 at 4x: macrotile side", tl.mt_x, 8);
+   check("tiling, 256 x 256 at 4x: entries", tl.entries, 256);
+   check("tiling, 1024 x 1024 at 4x", sgx544_tiling(1024, 1024, 4, &tl), 1);
+   check("tiling, 1025 x 4 at 4x is refused", sgx544_tiling(1025, 4, 4, &tl), 0);
+
+   check("tiling, 2048 x 1536", sgx544_tiling(2048, 1536, 1, &tl), 1);
    check("tiling, 2048 x 1536: grid", tl.grid, SGX544_MT_GRID_LARGE);
    check("tiling, 2048 x 1536: macrotile across", tl.mt_x, 16);
    check("tiling, 2048 x 1536: macrotile down", tl.mt_y, 12);
@@ -696,19 +710,31 @@ test_words(void)
    check("clear program limm r0 blue, low", w[2], T_BLUE_BGRA & 0x1fffffu);
    check("clear program limm r0 blue, high", w[3], 0xfca3f180u);
 
-   n = sgx544_eot_task(T_TARGET, T_SIZE_PX, T_SIZE_PX, T_SIZE_PX, w);
+   n = sgx544_eot_task(T_TARGET, T_SIZE_PX, T_SIZE_PX, T_SIZE_PX, 1, w);
    compare("end-of-tile task", w, n, gold_eot, ARRAY_LEN(gold_eot), skip_eot);
    /* sgxtex_usse2_limm(r1, dst) | skipinv */
    check("end-of-tile r1 low", w[4], (T_TARGET & 0x1fffff) | 1u << 21);
    check("end-of-tile r1 high",
          w[5], 0xfca00000u | ((T_TARGET >> 21) & 0x1f) << 4 | (T_TARGET >> 26) << 12);
+   /* 4x: the same but for the emit's resolve bit */
+   {
+      uint32_t w4[SGX544_EOT_TASK_WORDS];
+      unsigned n4 = sgx544_eot_task(T_TARGET, T_SIZE_PX, T_SIZE_PX, T_SIZE_PX, 4, w4), diff = 0,
+               bits = 0;
+
+      for (unsigned i = 0; i < n; i++)
+         diff += w[i] != w4[i], bits |= w[i] ^ w4[i];
+      check("end-of-tile task at 4x: its words", n4, n);
+      check("end-of-tile task at 4x: words that differ", diff, 1);
+      check("end-of-tile task at 4x: the bit", bits, SGX544_EMIT_LO_RESOLVE_FLAG);
+   }
    /* a 128-pixel target: r2 0x3f (blit r2a=p, round 15), limm r2 low word */
-   sgx544_eot_task(T_TARGET, 2 * T_SIZE_PX, 2 * T_SIZE_PX, 2 * T_SIZE_PX, w);
+   sgx544_eot_task(T_TARGET, 2 * T_SIZE_PX, 2 * T_SIZE_PX, 2 * T_SIZE_PX, 1, w);
    check("end-of-tile r2 for 128 (0x3f)", w[6], 0x3fu | 2u << 21);
    /* a 111-wide render into rows of 112 (an NPOT target's stride): r2 from the pitch, r5 the extents */
-   sgx544_eot_task(T_TARGET, 111, 99, 112, w);
+   sgx544_eot_task(T_TARGET, 111, 99, 112, 1, w);
    check("end-of-tile r2 for pitch 112 (0x37)", w[6], 0x37u | 2u << 21);
-   sgx544_eot_task(T_TARGET, 99, 99, 104, w);
+   sgx544_eot_task(T_TARGET, 99, 99, 104, 1, w);
    check("end-of-tile r2 for pitch 104 (0x33)", w[6], 0x33u | 2u << 21);
    n = sgx544_eor_task(w);
    compare("end-of-render task", w, n, gold_eor, ARRAY_LEN(gold_eor), NULL);
@@ -751,7 +777,7 @@ test_words(void)
       check("end task lo (phas.i #0, #0 [end wait=7])", tw[0], 0x00000000u);
       check("end task hi", tw[1], 0xfa4c0700u);
       sgx544_store2_task(T_TARGET, T_SIZE_PX, T_SIZE_PX, T_SIZE_PX, tw);
-      sgx544_eot_task(T_TARGET, T_SIZE_PX, T_SIZE_PX, T_SIZE_PX, w);
+      sgx544_eot_task(T_TARGET, T_SIZE_PX, T_SIZE_PX, T_SIZE_PX, 1, w);
       check("second store task: r0-r3 and the emit as the end-of-tile task's",
             memcmp(tw, w, 10 * sizeof(*w)) == 0 && tw[14] == w[14] && tw[15] == w[15], 1);
       check("second store task: r4 differs", tw[10] != w[10], 1);
@@ -759,7 +785,7 @@ test_words(void)
    }
    n = sgx544_pixel_event(blit_doutu(T_USE_EOT, 8), blit_doutu(T_USE_EOR, 8), w);
 
-   check("tiling, 64 x 64", sgx544_tiling(T_SIZE_PX, T_SIZE_PX, &tl), 1);
+   check("tiling, 64 x 64", sgx544_tiling(T_SIZE_PX, T_SIZE_PX, 1, &tl), 1);
    check("tiling, 64 x 64: 64 entries", tl.entries, 64);
    sgx544_region_array(&tl, T_STREAMS, base, w);
    compare("region array", w, T_RGN_WORDS_64, gold_rgn, ARRAY_LEN(gold_rgn), skip_rgn);
@@ -767,7 +793,7 @@ test_words(void)
       check("region entry's stream (block + 0x3800 + 64k - base)",
             w[SGX544_RGN_ENTRY_WORDS * rgn_inside[k] + 1], T_STREAMS + 64 * k - base);
    check("tiling, past the largest target refused",
-         sgx544_tiling(SGX544_TARGET_PX_MAX + 1, 1, &tl), 0);
+         sgx544_tiling(SGX544_TARGET_PX_MAX + 1, 1, 1, &tl), 0);
    test_tiling_large(w);
 
    sgx544_stream(T_OBJECT + SGX544_OBJ_ISP_FIRST_WORD * 4, base, w);
@@ -1773,7 +1799,7 @@ keep_check(const char *what, unsigned w, unsigned h, unsigned x0, unsigned y0, u
    unsigned in_rect = 0, pins_out = 0, bad = 0, walked;
    char line[128];
 
-   sgx544_tiling(w, h, &tl);
+   sgx544_tiling(w, h, 1, &tl);
    sgx544_region_array(&tl, T_STREAMS, sgx544_req_base(T_BG_BLOCK), full);
    for (unsigned ty = y0; ty < y1; ty++)
       for (unsigned tx = x0; tx < x1; tx++)

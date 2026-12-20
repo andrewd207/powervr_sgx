@@ -791,7 +791,7 @@ emit_task(const uint32_t *r, unsigned nr, uint32_t lo, uint32_t hi, uint32_t *ou
 
 /* the end-of-tile task, or with store2 the second store task (r4 = 1, r5 = 0) */
 static unsigned
-store_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch, bool store2,
+store_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch, bool store2, bool resolve,
            uint32_t out[SGX544_EOT_TASK_WORDS])
 {
    const uint32_t r[SGX544_EOT_REGS] = {
@@ -806,22 +806,23 @@ store_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch, bool store2,
                   FIELD_PREP(SGX544_EOT_R5_HEIGHT_MASK, h - 1),
    };
    uint32_t lo = (SGX544_EMIT_LO_RAW_EVENT & ~(SGX544_EMIT_LO_L_MASK | SGX544_EMIT_LO_RPT_MASK)) |
-                 FIELD_PREP(SGX544_EMIT_LO_L_MASK, SGX544_EMIT_LO_L_VAL_PBE);
+                 FIELD_PREP(SGX544_EMIT_LO_L_MASK, SGX544_EMIT_LO_L_VAL_PBE) |
+                 (resolve ? SGX544_EMIT_LO_RESOLVE_FLAG : 0);
    return emit_task(r, SGX544_EOT_REGS, lo, SGX544_EMIT_HI_RAW_PBE, out);
 }
 
 unsigned
-sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch,
+sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch, unsigned samples,
                 uint32_t out[SGX544_EOT_TASK_WORDS])
 {
-   return store_task(dst_va, w, h, pitch, false, out);
+   return store_task(dst_va, w, h, pitch, false, samples > 1, out);
 }
 
 unsigned
 sgx544_store2_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch,
                    uint32_t out[SGX544_EOT_TASK_WORDS])
 {
-   return store_task(dst_va, w, h, pitch, true, out);
+   return store_task(dst_va, w, h, pitch, true, false, out);
 }
 
 unsigned
@@ -1277,14 +1278,19 @@ mt_side(unsigned tiles, unsigned grid)
 }
 
 bool
-sgx544_tiling(unsigned w, unsigned h, struct sgx544_tiling *t)
+sgx544_tiling(unsigned w, unsigned h, unsigned samples, struct sgx544_tiling *t)
 {
-   if (!w || !h || w > SGX544_TARGET_PX_MAX || h > SGX544_TARGET_PX_MAX)
+   const unsigned px_max = samples > 1 ? SGX544_TARGET_PX_MAX_4X : SGX544_TARGET_PX_MAX;
+
+   if (!w || !h || w > px_max || h > px_max)
       return false;
+   t->split = samples > 1 ? SGX544_MS_TILE_SPLIT : 1;
    t->tiles_x = (w + SGX544_TILE_PX - 1) / SGX544_TILE_PX;
    t->tiles_y = (h + SGX544_TILE_PX - 1) / SGX544_TILE_PX;
    t->grid = t->tiles_x * t->tiles_y >= SGX544_MT_GRID_LARGE_MIN_TILES ? SGX544_MT_GRID_LARGE
                                                                       : SGX544_MT_GRID_SMALL;
+   t->tiles_x *= t->split;
+   t->tiles_y *= t->split;
    t->mt_x = mt_side(t->tiles_x, t->grid);
    t->mt_y = mt_side(t->tiles_y, t->grid);
    t->pad_x = t->grid * t->mt_x;
@@ -1305,7 +1311,7 @@ void
 sgx544_region_array(const struct sgx544_tiling *t, uint32_t stream_base, uint32_t request_base,
                     uint32_t *out)
 {
-   const unsigned coord = SGX544_TILE_PX / SGX544_RGN_COORD_PX;
+   const unsigned coord = SGX544_TILE_PX / t->split / SGX544_RGN_COORD_PX;
    const unsigned mt_entries = t->mt_x * t->mt_y;
    const unsigned mt_blocks_x = t->mt_x / SGX544_MT_BLOCK_TILES;
    const unsigned mt_block_entries = SGX544_MT_BLOCK_TILES * SGX544_MT_BLOCK_TILES;
@@ -1359,7 +1365,7 @@ unsigned
 sgx544_region_keep(const struct sgx544_tiling *t, const uint32_t *keep, unsigned keep_row_tiles,
                    uint32_t *rgn)
 {
-   const unsigned coord = SGX544_TILE_PX / SGX544_RGN_COORD_PX;
+   const unsigned coord = SGX544_TILE_PX / t->split / SGX544_RGN_COORD_PX;
    const unsigned mt_entries = t->mt_x * t->mt_y;
    unsigned walked = 0;
 
@@ -1533,9 +1539,10 @@ sgx544_frame_ta(struct sgx544_frame *f)
    if (!f->vdm || f->vdm_words_max < SGX544_TA_STREAM_WORDS(f->n_draws) ||
        (f->n_draws && !f->draws))
       return -E2BIG;
-   if (!sgx544_tiling(f->width, f->height, &t))
+   if (!sgx544_tiling(f->width, f->height, f->samples, &t))
       return -E2BIG;
-   tx = t.tiles_x, ty = t.tiles_y;
+   /* (32-pixel units at 4x too, as the TA's last-tile register: a guess for this one) */
+   tx = t.tiles_x / t.split, ty = t.tiles_y / t.split;
 
    /* the terminate frame's programs: the terminate (pa1 the region bound),
     * the state update, both running the terminate task, and the empty
@@ -1614,7 +1621,7 @@ sgx544_frame_3d(struct sgx544_frame *f)
    uint32_t pctl, sec_w0;
    struct sgx544_pe_tasks pe;
 
-   if (!sgx544_tiling(f->width, f->height, t))
+   if (!sgx544_tiling(f->width, f->height, f->samples, t))
       return -E2BIG;
    /* the forms that name the end task or the second store task need them placed */
    if ((f->sec_end || f->pe_form >= SGX544_PE_FORM_VAL_END_TASK) && !f->va.use_end)
@@ -1627,7 +1634,7 @@ sgx544_frame_3d(struct sgx544_frame *f)
    if (!sgx544_nop_task(f->nop) ||
        !(f->load ? sgx544_load_program(f->width, f->height, f->pixel)
                  : sgx544_clear_program(f->clear_argb, f->pixel)) ||
-       !sgx544_eot_task(f->va.target, f->width, f->height, f->width, f->eot) ||
+       !sgx544_eot_task(f->va.target, f->width, f->height, f->width, f->samples, f->eot) ||
        !sgx544_eor_task(f->eor))
       return -EINVAL;
    static_assert(SGX544_PRIMARY_ITERATED_WORDS >= SGX544_PRIMARY_WORDS,
@@ -1670,6 +1677,7 @@ sgx544_frame_3d(struct sgx544_frame *f)
    uint64_t t0 = f->time_region ? frame_now_ns() : 0;
    const struct sgx544_rgn_key key = {
       .valid = true,
+      .split = t->split,
       .tiles_x = t->tiles_x,
       .tiles_y = t->tiles_y,
       .stream_off = f->va.streams - sgx544_req_base(f->va.bg_block),
@@ -1679,7 +1687,8 @@ sgx544_frame_3d(struct sgx544_frame *f)
 
    /* the last frame's array when its inputs were these and it walked every tile; with its
     * streams elsewhere (another ring slot's layout), their offsets moved by as much */
-   if (f->reuse_region && !f->keep && kept->valid && kept->tiles_x == key.tiles_x &&
+   if (f->reuse_region && !f->keep && kept->valid && kept->split == key.split &&
+       kept->tiles_x == key.tiles_x &&
        kept->tiles_y == key.tiles_y && kept->ta == key.ta) {
       const uint32_t moved = key.stream_off - kept->stream_off;
 
@@ -1718,8 +1727,8 @@ sgx544_frame_3d(struct sgx544_frame *f)
       .pixel_event_rows = SGX544_PE_ROWS,
       .region_headers = f->va.region_headers,
       .region_core_stride = sgx544_region_core_stride(t, f->region_cores),
-      .last_tile_x = t->tiles_x - 1,
-      .last_tile_y = t->tiles_y - 1,
+      .last_tile_x = t->tiles_x / t->split - 1,
+      .last_tile_y = t->tiles_y / t->split - 1,
       /* a depth clear is the render's background depth (round 35) */
       .bg_depth = f->clear_depth_write ? f->clear_depth : SGX544_BG_DEPTH,
       .n_kicks = f->n_kicks,
@@ -1745,7 +1754,7 @@ sgx544_frame_clear_objects(struct sgx544_frame *f)
     * block's, its window sized for the clear's task */
    if (!sgx544_object(f->bg, 0, f->clear_argb, tri, f->object))
       return -E2BIG;
-   if (!sgx544_tiling(f->width, f->height, &f->tiling))
+   if (!sgx544_tiling(f->width, f->height, f->samples, &f->tiling))
       return -E2BIG;
    f->n_streams = f->tiling.tiles_x * f->tiling.tiles_y;
    /* the last frame's streams when there were as many: the same, or (the object elsewhere)

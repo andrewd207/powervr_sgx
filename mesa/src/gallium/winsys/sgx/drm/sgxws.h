@@ -656,6 +656,8 @@ void sgxws_ctx_destroy(struct sgxws_ctx *c);
 
 enum sgxws_reset sgxws_reset_status(struct sgxws_ctx *c);
 struct sgxws_rt *sgxws_rt_create(struct sgxws_ctx *c, uint32_t w, uint32_t h);
+/* the largest side of an SGX544's 4x target (sgx544_words.h, SGX544_TARGET_PX_MAX_4X) */
+#define SGXWS_SGX544_4X_PX_MAX 1024u
 /* the same with samples 1 or 4, up to sgxws_dev_info's rt_max_samples */
 struct sgxws_rt *sgxws_rt_create_samples(struct sgxws_ctx *c, uint32_t w,
                                          uint32_t h, unsigned samples);

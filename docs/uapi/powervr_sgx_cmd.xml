@@ -56,7 +56,7 @@ Rules (rev3-commands.md section 3):
   <!-- In bring-up: transfers, and renders through the SGX544_RENDER extension,
        which the kernel runs as the transfer with SGX544_TRANSFER_REGIONS and
        SGX544_TA (docs/porting/cores/sgx544-a31-plan.md, stage 7). -->
-  <core name="sgx544" va_bits="32" pds_row_bytes="16" max_samples="unknown"/>
+  <core name="sgx544" va_bits="32" pds_row_bytes="16" max_samples="4"/>
 
   <!-- The 3D part of a render job (drm_powervr_sgx_job.cmd). -->
   <command name="render" job_type="RENDER">

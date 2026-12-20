@@ -115,7 +115,7 @@ static int pvrsgx_ioctl_dev_query(struct drm_device *drm, void *data, struct drm
 		struct drm_powervr_sgx_dev_query_limits lim = {
 			.rt_max_width = PVRSGX_RT_MAX_DIM,
 			.rt_max_height = PVRSGX_RT_MAX_DIM,
-			.rt_max_samples = sdev->family->cmds->max_samples,
+			.rt_max_samples = pvrsgx_rt_max_samples(sdev),
 			.pb_min_pages = PVRSGX_PB_MIN_PAGES,
 			.pb_default_pages = pvrsgx_pb_default_pages(sdev),
 			.pb_max_pages = pvrsgx_heaps(sdev)->pb_max_pages,

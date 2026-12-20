@@ -34,6 +34,9 @@
  *
  *   query     occlusion queries: drawn, hidden, half hidden, nothing drawn, over two renders, more in a
  *             frame than the hardware has result words, and draws outside a query
+ *   msaa64, msaa256, msaa1024  a 4x renderbuffer of that size resolved by glBlitFramebuffer: a
+ *             chequer of 16 x 16 colours over all of it, edges a quarter of a pixel apart on both
+ *             axes, and depth kept over renders. Prints the edges' pixels
  *   pounits   prints how far a unit of glPolygonOffset moves a flat quad, in float32 steps, at four
  *             depths; never fails
  *
@@ -91,6 +94,13 @@
 #define G21_PU_MAX_STEPS 80 /* counter-shifts tried, in float32 steps at the depth */
 #define G21_PO_SLOPE 0.0625f /* over a cell */
 #define G21_PO_STEPS 3
+/* the 4x case: the samples asked for, its chequer's cells a side, the pixel its edges cross and how
+ * far from a quarter a pixel's value may be */
+#define G21_MS_SAMPLES 4
+#define G21_MS_CELLS   16
+#define G21_MS_EDGE_PX 9
+#define G21_MS_TOL     6
+#define G21_MS_LEVELS  7 /* the chequer's values a channel */
 /* the 3D texture case's textures, texels a side */
 #define G21_3D_SIZE 4
 /* the stipple case's pattern: its rows and columns, and the bytes of a row */
@@ -178,6 +188,13 @@
    X(void, glTexParameteri, (GLenum, GLenum, GLint))                                           \
    X(void, glTexParameterfv, (GLenum, GLenum, const GLfloat *))                                \
    X(void, glTexCoord2f, (GLfloat, GLfloat))                                                   \
+   X(void, glGenRenderbuffers, (GLsizei, GLuint *))                                            \
+   X(void, glBindRenderbuffer, (GLenum, GLuint))                                               \
+   X(void, glRenderbufferStorageMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei))      \
+   X(void, glGetRenderbufferParameteriv, (GLenum, GLenum, GLint *))                            \
+   X(void, glFramebufferRenderbuffer, (GLenum, GLenum, GLenum, GLuint))                        \
+   X(void, glBlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum)) \
+   X(void, glGetIntegerv, (GLenum, GLint *))                                                   \
    X(GLuint, glCreateShader, (GLenum))                                                         \
    X(void, glShaderSource, (GLuint, GLsizei, const GLchar *const *, const GLint *))            \
    X(void, glCompileShader, (GLuint))                                                          \
@@ -1505,6 +1522,147 @@ case_polymode(void)
    return 1;
 }
 
+/* a rectangle in pixels of an n x n target, at window depth d */
+static void
+ms_rect(unsigned n, float x0, float y0, float x1, float y1, float d)
+{
+   const float s = 2.0f / n, z = 2.0f * d - 1.0f;
+
+   p_glBegin(GL_QUADS);
+   p_glVertex3f(x0 * s - 1.0f, y0 * s - 1.0f, z);
+   p_glVertex3f(x1 * s - 1.0f, y0 * s - 1.0f, z);
+   p_glVertex3f(x1 * s - 1.0f, y1 * s - 1.0f, z);
+   p_glVertex3f(x0 * s - 1.0f, y1 * s - 1.0f, z);
+   p_glEnd();
+}
+
+/* the 4x framebuffer fbo[0] resolved into fbo[1] and read */
+static void
+ms_read(const GLuint fbo[2], unsigned n, unsigned char *px)
+{
+   p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[0]);
+   p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo[1]);
+   p_glBlitFramebuffer(0, 0, n, n, 0, 0, n, n, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+   p_glReadPixels(0, 0, n, n, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+}
+
+static void
+ms_colour(unsigned i, unsigned j, unsigned char c[3])
+{
+   c[0] = i * G21_FULL / (G21_MS_CELLS - 1);
+   c[1] = j * G21_FULL / (G21_MS_CELLS - 1);
+   c[2] = (i + j) % G21_MS_LEVELS * G21_FULL / (G21_MS_LEVELS - 1);
+}
+
+static void
+ms_check(const char *what, unsigned got, unsigned want)
+{
+   printf("msaa %s: %u, want %u\n", what, got, want);
+   if (abs((int)got - (int)want) > G21_MS_TOL)
+      bad_cells++;
+}
+
+static int
+case_msaa(unsigned n)
+{
+   unsigned char *px = malloc((size_t)n * n * G21_CHANNELS);
+   const unsigned cell = n / G21_MS_CELLS;
+   unsigned wrong = 0;
+   GLuint fbo[2], rb[3];
+   GLint max = 0, got = 0;
+
+   if (!px)
+      return 0;
+   p_glGetIntegerv(GL_MAX_SAMPLES, &max);
+   p_glGenFramebuffers(2, fbo);
+   p_glGenRenderbuffers(3, rb);
+   for (unsigned i = 0; i < 2; i++) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+      p_glBindRenderbuffer(GL_RENDERBUFFER, rb[i]);
+      p_glRenderbufferStorageMultisample(GL_RENDERBUFFER, i ? 0 : G21_MS_SAMPLES, GL_RGBA8, n, n);
+      p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[i]);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+   p_glBindRenderbuffer(GL_RENDERBUFFER, rb[2]);
+   p_glRenderbufferStorageMultisample(GL_RENDERBUFFER, G21_MS_SAMPLES, GL_DEPTH24_STENCIL8, n, n);
+   p_glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &got);
+   p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb[2]);
+   printf("msaa %u x %u: GL_MAX_SAMPLES %d, the buffer's samples %d\n", n, n, max, got);
+   if (got != G21_MS_SAMPLES ||
+       p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      printf("no complete 4x framebuffer\n");
+      free(px);
+      return 0;
+   }
+   p_glViewport(0, 0, n, n);
+
+   /* every tile in its place: a chequer */
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+   for (unsigned j = 0; j < G21_MS_CELLS; j++)
+      for (unsigned i = 0; i < G21_MS_CELLS; i++) {
+         unsigned char c[3];
+
+         ms_colour(i, j, c);
+         p_glColor3f(c[0] / (float)G21_FULL, c[1] / (float)G21_FULL, c[2] / (float)G21_FULL);
+         ms_rect(n, i * cell, j * cell, (i + 1) * cell, (j + 1) * cell, 0.5f);
+      }
+   ms_read(fbo, n, px);
+   for (unsigned y = 0; y < n; y++)
+      for (unsigned x = 0; x < n; x++) {
+         const unsigned char *p = px + (y * n + x) * G21_CHANNELS;
+         unsigned char c[3];
+
+         ms_colour(x / cell, y / cell, c);
+         for (unsigned k = 0; k < 3; k++)
+            if (abs((int)p[k] - (int)c[k]) > G21_TOL) {
+               if (!wrong++)
+                  printf("msaa chequer: first wrong pixel %u, %u: %u %u %u, want %u %u %u\n", x, y,
+                         p[0], p[1], p[2], c[0], c[1], c[2]);
+               break;
+            }
+      }
+   printf("msaa chequer: %u of %u pixels wrong\n", wrong, n * n);
+   bad_cells += wrong != 0;
+
+   /* an edge q quarters into a pixel leaves 4 - q of its samples covered, on each axis */
+   for (unsigned axis = 0; axis < 2; axis++)
+      for (unsigned q = 0; q < G21_MS_SAMPLES; q++) {
+         const float e = G21_MS_EDGE_PX + q / (float)G21_MS_SAMPLES;
+         const unsigned x = axis ? n / 2 : G21_MS_EDGE_PX, y = axis ? G21_MS_EDGE_PX : n / 2;
+         char what[32];
+
+         p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+         p_glColor3f(1, 1, 1);
+         ms_rect(n, axis ? 0 : e, axis ? e : 0, n, n, 0.5f);
+         ms_read(fbo, n, px);
+         snprintf(what, sizeof(what), "edge %c + %u/4", axis ? 'y' : 'x', q);
+         ms_check(what, px[(y * n + x) * G21_CHANNELS], (G21_MS_SAMPLES - q) * G21_FULL / G21_MS_SAMPLES);
+      }
+
+   /* depth kept: near red in the left half, read (which ends the render), then far green over all */
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+   p_glColor3f(1, 0, 0);
+   ms_rect(n, 0, 0, n / 2, n, 0.25f);
+   ms_read(fbo, n, px);
+   p_glColor3f(0, 1, 0);
+   ms_rect(n, 0, 0, n, n, 0.75f);
+   ms_read(fbo, n, px);
+   p_glDisable(GL_DEPTH_TEST);
+   wrong = 0;
+   for (unsigned y = 0; y < n; y++)
+      for (unsigned x = 0; x < n; x++)
+         wrong += (px[(y * n + x) * G21_CHANNELS + (x >= n / 2)] != G21_FULL);
+   printf("msaa depth over two renders: %u of %u pixels wrong\n", wrong, n * n);
+   bad_cells += wrong != 0;
+   free(px);
+   return 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1530,6 +1688,8 @@ main(int argc, char **argv)
       ran = case_zlsflat();
    else if (!strcmp(c, "query"))
       ran = case_query();
+   else if (!strncmp(c, "msaa", strlen("msaa")) && atoi(c + strlen("msaa")) >= G21_SIZE_PX)
+      ran = case_msaa(atoi(c + strlen("msaa")));
    else if (!strcmp(c, "pounits"))
       ran = case_pounits();
    else if (!strcmp(c, "polyoffset"))
@@ -1559,7 +1719,7 @@ main(int argc, char **argv)
    else if (!strcmp(c, "pointcoord"))
       ran = case_pointcoord();
    else {
-      fprintf(stderr, "cases: version quads depthtex shadow flat zls zlsflat polyoffset pounits query vtf facing twoside "
+      fprintf(stderr, "cases: version quads depthtex shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
                       "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }

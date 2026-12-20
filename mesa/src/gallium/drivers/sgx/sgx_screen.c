@@ -507,9 +507,8 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
        * per-buffer blend */
       caps->max_render_targets = SGX544_RENDER_TARGETS_MAX;
       caps->indep_blend_enable = caps->indep_blend_func = false;
-      /* no 4x render (the kernel reports one sample), so no
-       * EXT_multisampled_render_to_texture */
-      caps->surface_sample_count = false;
+      /* EXT_multisampled_render_to_texture, when the kernel renders 4x */
+      caps->surface_sample_count = screen->info->rt_max_samples > 1;
       /* no volume layout in the sampler words: the pixel program reads the slices as
        * tiles (sgx_lower_slices_fs), at level 0 */
       caps->max_texture_3d_levels = SGX544_TEX_3D_LEVELS;

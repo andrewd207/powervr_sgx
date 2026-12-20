@@ -198,6 +198,11 @@ sgx_resource_create(struct pipe_screen *pscreen,
       return prsc;
    }
 
+   /* the SGX544's 4x render has been built for a smaller target than its 1x one */
+   if (templ->nr_samples > 1 && screen->core->usse == SGX_USSE2 &&
+       MAX2(templ->width0, templ->height0) > SGXWS_SGX544_4X_PX_MAX)
+      goto fail;
+
    if (is_render_target(templ)) {
       int e;
 

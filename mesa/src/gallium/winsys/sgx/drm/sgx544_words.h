@@ -154,12 +154,19 @@
 #define SGX544_MT_GRID_SMALL               2u  /* macrotiles a side */
 #define SGX544_MT_GRID_LARGE               4u
 #define SGX544_MT_SIDE_ALIGN               4u  /* a macrotile's side, in tiles */
+/* At 4x a tile covers 16 x 16 pixels: this many a side for each 32-pixel unit (sgx544-a31.md,
+ * "Multisampling (4x)"). The same rules then give the array in tiles; the registers and the
+ * region bound stay in 32-pixel units. Not seen, guesses: the order of the entries in a macrotile
+ * of more than 4 x 4 tiles, and that the 4 x 4 grid starts at the target size it does at 1x */
+#define SGX544_MS_TILE_SPLIT               2u
 /* a macrotile's tiles go in blocks of this many a side (round 32) */
 #define SGX544_MT_BLOCK_TILES              SGX544_MT_SIDE_ALIGN
 /* The 4 x 4 grid from this many target tiles (640 x 480 pixels and up) */
 #define SGX544_MT_GRID_LARGE_MIN_TILES     300u
 /* The largest target tried (round 32): the panel's 2048 pixels a side */
 #define SGX544_TARGET_PX_MAX               2048u
+/* The same at 4x: its array of 1024 x 1024 is the largest one of 1x */
+#define SGX544_TARGET_PX_MAX_4X            1024u
 #define SGX544_TARGET_TILES_MAX            (SGX544_TARGET_PX_MAX / SGX544_TILE_PX)
 /* The array's entries at most: the largest grid at the largest target */
 #define SGX544_RGN_MT_SIDE_MAX \
@@ -679,6 +686,9 @@
 #define SGX544_EMIT_HI_RAW_EVENT           0xfb20b108u
 #define SGX544_EMIT_LO_L_MASK              GENMASK(25, 21)
 #define SGX544_EMIT_LO_L_VAL_PBE           25u
+/* b22, in that field: the store averages each pixel's four samples */
+#define SGX544_EMIT_LO_RESOLVE_SHIFT       22
+#define SGX544_EMIT_LO_RESOLVE_FLAG        BIT(SGX544_EMIT_LO_RESOLVE_SHIFT)
 #define SGX544_EMIT_LO_RPT_MASK            GENMASK(20, 16)
 /* The end-of-tile emit's high word: 0xfb240000, the copy's per-tile
  * emit and every working TA render of the blit (hia=0xfb240000). The

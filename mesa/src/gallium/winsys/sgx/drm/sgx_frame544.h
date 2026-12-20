@@ -153,14 +153,15 @@ void sgx544_bg_block(uint32_t secondary_va, uint32_t pctl, uint32_t primary_va,
                      unsigned w, unsigned h, uint32_t out[SGX544_BG_WORDS]);
 /* The tiling of a w x h target (sgx544_words.h, the region array) */
 struct sgx544_tiling {
-   unsigned tiles_x, tiles_y; /* the target's tiles */
+   unsigned split;            /* tiles a side for each 32-pixel unit: 1, or 2 at 4x */
+   unsigned tiles_x, tiles_y; /* the target's tiles, whole units */
    unsigned grid;             /* macrotiles a side: 2 or 4 */
    unsigned mt_x, mt_y;       /* a macrotile's tiles a side */
    unsigned pad_x, pad_y;     /* the grid's tiles a side: grid * mt */
    unsigned entries;          /* the array's: pad_x * pad_y */
 };
-/* false for an empty target or one past SGX544_TARGET_PX_MAX */
-bool sgx544_tiling(unsigned w, unsigned h, struct sgx544_tiling *t);
+/* false for an empty target or one past SGX544_TARGET_PX_MAX (at 4x, _4X) */
+bool sgx544_tiling(unsigned w, unsigned h, unsigned samples, struct sgx544_tiling *t);
 /* the number of the macrotile in grid column gx and row gy */
 unsigned sgx544_mt_number(unsigned grid, unsigned gx, unsigned gy);
 /* the region array of a tiling, t->entries of them: each tile inside the
@@ -203,8 +204,9 @@ bool sgx544_object(const uint32_t pds_words[SGX544_OBJ_PDS_WORDS], unsigned temp
                    uint32_t colour, const struct sgx544_vertex v[SGX544_OBJ_VERTICES],
                    uint32_t out[SGX544_OBJ_WORDS]);
 /* the end-of-tile task (render form) writing a w x h target at dst_va, its rows pitch pixels apart
- * (a multiple of 2: the field counts 8-byte units; w for a target whose rows are as wide as it) */
-unsigned sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch,
+ * (a multiple of 2: the field counts 8-byte units; w for a target whose rows are as wide as it);
+ * with 4 samples each pixel's are averaged */
+unsigned sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch, unsigned samples,
                          uint32_t out[SGX544_EOT_TASK_WORDS]);
 /* the end-of-render task */
 unsigned sgx544_eor_task(uint32_t out[SGX544_EOR_TASK_WORDS]);
@@ -484,7 +486,7 @@ struct sgx544_ta_draw {
  * (sgx544_frame_clear_objects): a frame whose inputs are the last one's reuses its words. */
 struct sgx544_rgn_key {
    bool valid;
-   unsigned tiles_x, tiles_y; /* the tiling follows from them */
+   unsigned split, tiles_x, tiles_y; /* the tiling follows from them */
    uint32_t stream_off;       /* the streams' address less the request base (a move is
                                * added to the kept entries' offsets) */
    bool ta;                   /* a TA stage's (its first and last marks cleared) */
@@ -501,6 +503,7 @@ struct sgx544_streams_key {
 struct sgx544_frame {
    /* the caller's */
    unsigned width, height;
+   unsigned samples; /* a pixel: 4, or 1 (0 too) */
    /* the region arrays (sgx544_region_cores), core k's at region_headers +
     * k * the stride; set by sgx544_frame_3d() */
    unsigned region_cores;

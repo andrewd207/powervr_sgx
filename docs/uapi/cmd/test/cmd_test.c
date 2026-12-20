@@ -400,7 +400,7 @@ static void test_sgx544(void)
 	u64 present;
 
 	EXPECT_EQ(c->va_bits, 32, "the SGX544's address bits");
-	EXPECT_EQ(c->max_samples, 1, "the SGX544's samples are unknown: 1");
+	EXPECT_EQ(c->max_samples, 4, "the SGX544 renders 4x");
 	EXPECT_EQ(c->cmds[PVRSGX_CMD_RENDER]->supported, 1, "the SGX544 render");
 	EXPECT_EQ(c->cmds[PVRSGX_CMD_TA_KICK]->supported, 1, "the SGX544 TA kick");
 	EXPECT_EQ(pvrsgx_cmd_ext_mask(c->cmds[PVRSGX_CMD_RENDER]),

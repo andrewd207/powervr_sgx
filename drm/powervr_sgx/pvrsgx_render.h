@@ -213,6 +213,8 @@ void pvrsgx_render_job_done(struct pvrsgx_job *job);
  * the command names one; pvrsgx_render_job_fini() lets it go.
  */
 int pvrsgx_render_vis_init(struct drm_file *file, struct pvrsgx_job *job);
+/* The most samples a pixel an RT dataset may have on this device. */
+u32 pvrsgx_rt_max_samples(const struct pvrsgx_device *sdev);
 
 int pvrsgx_render_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx, u32 pb_pages);
 void pvrsgx_render_ctx_fini(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx);

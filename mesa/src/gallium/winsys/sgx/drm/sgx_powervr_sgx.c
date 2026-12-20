@@ -1560,7 +1560,7 @@ psgx_kick_sgx544(struct sgxws_ctx *c, uint32_t seq)
                        .array = (uintptr_t)ranges},
    };
    /* depth and stencil kept across renders (ZLS): the target's buffer, depth then stencil over
-    * the 32 x 32-tile padded size, stored at the render's end and loaded with zls_load */
+    * the 32 x 32-tile padded size (at 4x four samples a pixel), stored at the render's end and loaded with zls_load */
    struct drm_powervr_sgx_ext_sgx544_zls zls = {
       .base.name = DRM_POWERVR_SGX_EXT_SGX544_ZLS,
       .flags = c->target.zls_load ? DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_FLAG : 0,
@@ -1569,7 +1569,8 @@ psgx_kick_sgx544(struct sgxws_ctx *c, uint32_t seq)
        (dd->render_exts & BITFIELD64_BIT(DRM_POWERVR_SGX_EXT_SGX544_ZLS))) {
       render.depth_addr = c->target.zls_va;
       render.stencil_addr =
-         c->target.zls_va + (uint64_t)sgxws_zls_pixels(c->rt->w, c->rt->h, true) * 4;
+         c->target.zls_va + (uint64_t)sgxws_zls_pixels(c->rt->w, c->rt->h, true) *
+                               MAX2(c->target.samples, 1) * sizeof(float);
       ext.base.next = (uintptr_t)&zls;
    }
    /* occlusion queries: the render's result words to the frame's slot */

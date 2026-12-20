@@ -5,9 +5,7 @@
 
 /*
  * The SGX544's frames in the winsys (sgx_frame544.h): what sgx_frame.c's
- * entry points record /* SGX_FS_PCTL_B25=auto|to28|on|off (an A/B knob): b25 of a task with two or more DOUTIs as
- * the table has it (auto: to a window of 8, SGX544_PCTL_B25_WINDOW_REGS_MAX), to 28 (to28, as
- * before the jg2 A/B), always (on, as before the bigwin A/B) or never (off) */ this core, and the frame the flush builds from
+ * entry points record on this core, and the frame the flush builds from
  * it. A frame is the clear's colour and any number of triangle-list draws
  * of compiled USSE2 programs, all in one draw kick's VDM stream. Each draw
  * places its vertices, indices and PDS programs in the frame rings as it is
@@ -61,8 +59,9 @@
  * word, e.g. b22/b24 (0x01400000) or b25 on a one-DOUTI program (sgx2-spilling.md, "Tenth
  * round"), to try a window's bits before they go in the table (sgx_frame544.c) */
 #define SGX544_PCTL_OR_ENV    "SGX_FS_PCTL_OR"
-/* SGX_FS_PCTL_B25=auto|on|off (an A/B knob): b25 of a task with two or more DOUTIs as the
- * table has it (auto: to 28 only), always (on, as before the bigwin A/B) or never (off) */
+/* SGX_FS_PCTL_B25=auto|to28|on|off (an A/B knob): b25 of a task with two or more DOUTIs as the
+ * table has it (auto: to a window of 8, SGX544_PCTL_B25_WINDOW_REGS_MAX), to 28 (to28, as
+ * before the jg2 A/B), always (on, as before the bigwin A/B) or never (off) */
 #define SGX544_PCTL_B25_ENV   "SGX_FS_PCTL_B25"
 /* SGX_FS_PCTL_CLEAR=0x... (a probe tool): bits cleared from it first, e.g. b25 (0x02000000)
  * on a two-DOUTI program past 28, where the table's b25 is a guess */

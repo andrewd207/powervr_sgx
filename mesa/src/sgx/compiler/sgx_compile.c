@@ -8563,6 +8563,10 @@ DEBUG_GET_ONCE_FLAGS_OPTION(sgx_debug, "SGX_COMPILER_DEBUG", sgx_debug_options,
 static const struct debug_named_value sgx_debug2_options[] = {
    {"coalcrosslane", SGX_DBG2_COAL_CROSS_LANE,
     "USSE2: fold a copy into the instruction that made its value even when one of its lanes then reads the register the other writes, as before (not measured on hardware)"},
+   {"nofallback", SGX_DBG2_NO_FALLBACK,
+    "USSE2: a program whose compile fails is not made again without the merged PDS sample and the internal registers: the failure stands, as before"},
+   {"failmerged", SGX_DBG2_FAIL_MERGED,
+    "USSE2, for the tests: a program planned with a merged PDS sample fails its layout (the fallback's test)"},
    {"noinplace", SGX_DBG2_NO_INPLACE,
     "USSE2: an instruction's destination never takes the pair of an operand it reads for the last time (one pair more at such a word)"},
    {"notexbudget", SGX_DBG2_NO_TEX_BUDGET,
@@ -8635,9 +8639,9 @@ sgx_debug2_env(void)
    return debug_get_option_sgx_debug2();
 }
 
-int
-sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
-            const struct sgx_varyings *vary, struct sgx_shader *out)
+static int
+sgx_compile_once(nir_shader *nir, const struct sgx_compile_options *opts,
+                 const struct sgx_varyings *vary, struct sgx_shader *out, bool *merged)
 {
    struct sgx_ctx *c = rzalloc(NULL, struct sgx_ctx);
    int ret = -1;
@@ -8680,6 +8684,7 @@ sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
       out->stage = c->stage;
       out->log = c->log;
       c->log = NULL;
+      *merged = c->pds_merged;
       ralloc_free(c);
       return -1;
    }
@@ -8691,6 +8696,7 @@ sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
       out->stage = c->stage;
       out->log = c->log;
       c->log = NULL;
+      *merged = c->pds_merged;
       ralloc_free(c);
       return ret;
    }
@@ -8803,4 +8809,61 @@ sgx_shader_free(struct sgx_shader *s)
    free(s->code1);
    free(s->log);
    memset(s, 0, sizeof(*s));
+}
+
+/*
+ * An optimisation never turns a shader that compiles into one that does not. A USSE2 compile that
+ * fails is made again without the optional passes that can fail: first without the merged PDS
+ * sample, if the program was planned with one (pds_sample_merge), then also without the
+ * internal registers (s2_plan_iregs), if they were on. The lowering changes the NIR, so each
+ * later compile is of a copy made first. The first compile's log is kept when every one fails.
+ * SGX_COMPILER_DEBUG2=nofallback: the first failure stands, as before.
+ */
+int
+sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
+            const struct sgx_varyings *vary, struct sgx_shader *out)
+{
+   const uint64_t debug = debug_get_option_sgx_debug() | opts->debug;
+   const bool iregs = opts->iregs || (debug & SGX_DBG_IREGS) || !(debug & SGX_DBG_NO_IREGS);
+   const bool may_fall_back = opts->usse2 &&
+                              !((debug_get_option_sgx_debug2() | opts->debug2) & SGX_DBG2_NO_FALLBACK);
+   nir_shader *copy = may_fall_back ? nir_shader_clone(NULL, nir) : NULL;
+   bool merged = false;
+   int ret = sgx_compile_once(nir, opts, vary, out, &merged);
+
+   if (!ret || !copy) {
+      ralloc_free(copy);
+      return ret;
+   }
+   struct sgx_compile_options plain = *opts;
+   enum sgx_fallback steps[] = {SGX_FALLBACK_NO_MERGE, SGX_FALLBACK_NO_IREGS};
+
+   for (unsigned k = 0; k < ARRAY_SIZE(steps); k++) {
+      if (steps[k] == SGX_FALLBACK_NO_MERGE && !merged)
+         continue;
+      if (steps[k] == SGX_FALLBACK_NO_IREGS && !iregs)
+         continue;
+      plain.pds_sample_merge = false;
+      if (steps[k] == SGX_FALLBACK_NO_IREGS) {
+         plain.iregs = false;
+         plain.debug = (opts->debug | SGX_DBG_NO_IREGS) & ~(uint64_t)SGX_DBG_IREGS;
+      }
+      /* (the copy is spent by a compile: the next one needs a copy of its own) */
+      nir_shader *again_nir = nir_shader_clone(NULL, copy);
+      struct sgx_shader again;
+      bool merged_again = false;
+
+      if (!sgx_compile_once(again_nir, &plain, vary, &again, &merged_again)) {
+         ralloc_free(again_nir);
+         ralloc_free(copy);
+         sgx_shader_free(out);
+         *out = again;
+         out->fallback = steps[k];
+         return 0;
+      }
+      ralloc_free(again_nir);
+      sgx_shader_free(&again);
+   }
+   ralloc_free(copy);
+   return ret;
 }

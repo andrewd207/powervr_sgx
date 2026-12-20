@@ -1249,6 +1249,8 @@ static const uint8_t s2_bgr_channel[S2_VEC4] = {2, 1, 0, 3};
 #define S2_SMP_F32 2u /* F32, four registers (a highp varying beside it, probable) */
 /* the texel's registers are named with this added until the pa layout is settled (s2_finish) */
 #define S2_TEXEL_PA_TAG 0x400u
+/* the pa registers the iterations may take, below the texel tag (s2_sample_layout) */
+#define S2_ITER_LAYOUT_PA_REGS (S2_ITERS_MAX * S2_VEC4)
 
 /* channel ch (0-3) of an F16 run of registers starting at reg, as F32: the run's pair taken
  * through the move, once (conv: the channel's vreg, hi: the vreg holding the run's second
@@ -6414,6 +6416,7 @@ s2_plan_pds_merge(struct s2_ctx *s, nir_function_impl *impl)
    struct sgx2_pds_merge m = {0};
 
    s->pds_tex = sgx2_pds_merge_pick(s->c, impl, &m);
+   s->c->pds_merged |= s->pds_tex != NULL;
    s->pds_coord_iter = s->pds_tex ? m.coord_iter : -1;
    s->pds_others_regs = m.others_regs;
    memcpy(s->pds_iter_pa, m.iter_pa, sizeof(s->pds_iter_pa));
@@ -11276,16 +11279,26 @@ s2_sample_layout(struct s2_ctx *s)
    struct sgx_ctx *c = s->c;
    unsigned others = 0, colour_start = 0, colour_regs = 0;
 
+   if (s->pds_tex && sgx_debug2(c, SGX_DBG2_FAIL_MERGED)) {
+      sgx_fail(c, "USSE2: a merged sample's layout failed (SGX_COMPILER_DEBUG2=failmerged)");
+      return false;
+   }
    if (s->pds_tex) {
       /* a merged sample (s2_plan_pds_merge): the other iterations move down over the
        * coordinate's registers, the texel follows them; the dependent reads' pairs are past
        * both already (s2_pds_merge_pa) */
       s->colour_regs = s->pds_others_regs;
+      /* a register under the iterations' that the program writes (the colour's pa0) is named as
+       * it will be, and so is every later read of it: only the reads of an iteration before
+       * such a write move (pa0 is the coordinate's when the PDS samples the first varying) */
+      BITSET_DECLARE(written, S2_ITER_LAYOUT_PA_REGS) = {0};
+
       list_for_each_entry (struct s2_ins, i, &s->ins, link) {
          if (i->kind != S2_INS_ALU)
             continue;
          for (unsigned j = 0; j <= ARRAY_SIZE(i->src); j++) {
-            struct s2_ref *r = j < ARRAY_SIZE(i->src) ? &i->src[j] : &i->dst;
+            const bool dst = j == ARRAY_SIZE(i->src);
+            struct s2_ref *r = dst ? &i->dst : &i->src[j];
 
             if (r->file != S2_PA)
                continue;
@@ -11295,6 +11308,10 @@ s2_sample_layout(struct s2_ctx *s)
             }
             if (r->n >= c->n_pa_inputs)
                continue;
+            if (r->n < S2_ITER_LAYOUT_PA_REGS && (dst || BITSET_TEST(written, r->n))) {
+               BITSET_SET(written, r->n);
+               continue;
+            }
             unsigned k = 0;
 
             while (k < c->n_iters &&

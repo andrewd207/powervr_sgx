@@ -176,6 +176,9 @@ struct sgx_ctx {
    /* pds_sample_merge: the texture unit + 1 of the read lower_dep_wrap left to the PDS
     * (sgx2_pds_merge_pick), 0 none */
    unsigned pds_merge_unit;
+   /* the program was planned with a merged PDS sample (pds_sample_merge): a compile that fails
+    * is made again without it (sgx_compile) */
+   bool pds_merged;
    /* the texture units whose dependent reads' wrap lower_dep_wrap left to the texture unit (bit
     * n: unit n, an axis of it clamping to edge, repeating or mirroring), sgx_shader.dep_hw_clamp */
    uint32_t dep_hw_clamp;
@@ -512,6 +515,12 @@ enum sgx_debug2 {
    /* USSE2: a copy is folded into the word that made its value even when one lane of it then reads
     * the register the other lane writes, as before (s2_coal_lane_clash), to measure that form */
    SGX_DBG2_COAL_CROSS_LANE = BITFIELD64_BIT(32),
+   /* USSE2: a program whose compile fails is not made again without the merged PDS sample and the
+    * internal registers: the failure stands, as before (sgx_compile) */
+   SGX_DBG2_NO_FALLBACK = BITFIELD64_BIT(33),
+   /* USSE2, for the tests: a program planned with a merged PDS sample fails its layout, as one
+    * whose merge cannot keep its rule would (s2_sample_layout; the fallback's test) */
+   SGX_DBG2_FAIL_MERGED = BITFIELD64_BIT(34),
 };
 
 static inline bool

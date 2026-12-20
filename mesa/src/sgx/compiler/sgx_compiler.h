@@ -41,6 +41,8 @@ struct nir_builder;
 struct nir_def;
 
 #define SGX_MAX_SETS 10
+/* the sets an SGX544 pixel task iterates (its primary's DOUTIs; the winsys's SGXWS_544_PIXEL_ITERS_MAX) */
+#define SGX2_PIXEL_SETS_MAX 8u
 
 enum sgx_layout_kind {
    SGX_LAYOUT_UNIFORM, /* -> first constant number (rows/elements at +4 each) */
@@ -147,6 +149,13 @@ struct sgx2_blend {
 #define SGX_VS_PROBE_STORE 1u
 #define SGX_VS_PROBE_LOAD  2u
 #define SGX_VS_PROBE_VALUE 0x5eed0544u
+
+/* what a USSE2 compile that failed was made again without (sgx_compile, sgx_shader.fallback) */
+enum sgx_fallback {
+   SGX_FALLBACK_NONE = 0,
+   SGX_FALLBACK_NO_MERGE,  /* the merged PDS sample (pds_sample_merge) */
+   SGX_FALLBACK_NO_IREGS,  /* and the internal registers (s2_plan_iregs) */
+};
 
 struct sgx_compile_options {
    const struct sgx_layout *layout; /* NULL: the compiler's own numbering */
@@ -780,6 +789,9 @@ struct sgx_shader {
    unsigned spill_slot_bytes;
    /* the spill form, in words, and its first spill word's disassembly (SGX_DEBUG=draw) */
    char spill_form[256];
+   /* USSE2: the optional pass the program was made again without, its first compile having
+    * failed (sgx_compile) */
+   enum sgx_fallback fallback;
    char *log;     /* listing / errors (malloc'd) */
 };
 

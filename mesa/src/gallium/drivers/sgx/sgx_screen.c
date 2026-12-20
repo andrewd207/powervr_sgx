@@ -549,9 +549,8 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
       /* (so SAMPLES_PASSED has 0 counter bits: mesa/patches/0020) */
       caps->occlusion_query_boolean = true;
       caps->conditional_render = caps->conditional_render_inverted = caps->occlusion_query;
-      /* clip_halfz clips z >= 0 with a clip distance, and a vertex program
-       * that writes clip distances is refused (usse2_unsupported) */
-      caps->clip_halfz = false;
+      /* the pixel program discards what is below z = 0 (sgx_program.c add_halfz_distance) */
+      caps->clip_halfz = sgx_usse2_discard_on();
       /* one draw per instance and instanced elements fetched per instance
        * on the CPU (sgx_draw544_vbo), but no gl_InstanceID: the USSE2
        * programs take their uniforms as per-draw immediates from the

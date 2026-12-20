@@ -4697,6 +4697,63 @@ TEST_F(sgx2_dep_lod_test, cube_bias_is_smp_3d_bias)
    EXPECT_NE(t.find("smp.3d.bias pa"), std::string::npos) << t;
 }
 
+/* the texture as the colour and a discard by a varying of fewer than four components (a clip
+ * distance): neither of the PDS's sample forms, so the read is dependent */
+TEST_F(sgx2_dep_lod_test, a_sample_as_the_colour_beside_a_clip_distance_is_dependent)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *clip = varying("clip", 2, VARYING_SLOT_VAR1);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   extra_opts.dep_state_sa = true;
+   extra_opts.uniform_immediates = true;
+   nir_discard_if(&b, nir_flt_imm(&b, nir_channel(&b, nir_load_var(&b, clip), 0), 0.0f));
+   colour(tex_with(smp, nir_load_var(&b, uv), nir_texop_tex, NULL, false));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_TRUE(out.discards);
+   EXPECT_EQ(out.dep_tex_read, 1u);
+   EXPECT_NE(text().find("smp.2d"), std::string::npos) << text();
+}
+
+/* state quads in temporaries at the program's start, one a read, and more reads than the window
+ * has room for: made again with each quad beside its smp (s2_compile_tries) */
+TEST_F(sgx2_dep_lod_test, many_reads_with_their_state_in_temporaries_fit)
+{
+   static const unsigned units = SGX_DEP_TEX_UNITS, reads = 2 * units;
+   static uint32_t many[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS];
+   nir_variable *smp[units];
+   nir_variable *uv = varying("uv", 4, VARYING_SLOT_VAR0);
+   nir_def *v = nir_load_var(&b, uv), *sum = NULL;
+
+   extra_opts.dep_tex_mask = BITFIELD_MASK(units);
+   extra_opts.dep_tex_words = many;
+   extra_opts.dep_variant = SGX_DEP_VARIANT_STATE_FIRST;
+   extra_opts.uniform_immediates = true;
+   for (unsigned k = 0; k < units; k++) {
+      char name[8];
+
+      snprintf(name, sizeof(name), "t%u", k);
+      smp[k] = var(nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), name, -1);
+      smp[k]->data.binding = k;
+      for (unsigned w = 0; w < SGX_DEP_TEX_WORDS; w++)
+         many[k][w] = 0x1000u * (k + 1) + w;
+   }
+   for (unsigned k = 0; k < reads; k++) {
+      nir_def *d = nir_fmul_imm(&b, tex_with(smp[k % units], nir_fmul_imm(&b, nir_trim_vector(&b, v, 2), k + 2.0),
+                                             nir_texop_tex, NULL, false), 0.0625);
+
+      sum = sum ? nir_fadd(&b, sum, d) : d;
+   }
+   colour(sum);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_LT(out.n_temps_used, reads * SGX_DEP_TEX_WORDS) << text();
+}
+
 /* SGX_DEP_RAW: the register k past the read's base goes to o0 as it is, with no unpack or pack (and
  * SGX_DEP_RAW_WDF is ORed into the wait's word: not in a golden, the disassembler cannot read it back) */
 TEST_F(sgx2_dep_lod_test, raw_probe_moves_the_result_register_to_o0)

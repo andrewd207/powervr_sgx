@@ -3990,8 +3990,17 @@ it is (`SGX_DEP_RAW=k`). Runs: `research/runs-2026-12-18/jgap/res/p1`-`p11`.
   a general register as floats). The read takes four (or two) registers from its
   destination, so the compiler gives each read that many pa registers.
 
+- **A cube's F32 return** (**hardware**, 2026-12-20) is right for half-float cubes in a pixel
+  program: 21 of 21 dEQP-GLES2 cases.
+- **The wrap fields choose how a cube filters across its edges** (**hardware**, 2026-12-20, the
+  pictures of dEQP-GLES2 vertex.texturecubelod, LINEAR): with REPEAT the neighbouring faces' colours
+  are blended in, so the filter is seamless, as ES3 asks; with clamp (`SGX_DEP_T0=07f81490`) it stays
+  within the face. ES2 without seamless cubes repeats within the face, which neither does, and at the
+  smallest levels, all edge, the case fails for it: a difference of 51.6 with REPEAT and 6.7 with
+  clamp, where 0.07 is allowed.
+
 **Open:** formats other than RGBA8888 and the linear filter in the float forms (the
-driver's `op=dep` runs check them against the CPU reference); the cube's float return.
+driver's `op=dep` runs check them against the CPU reference).
 
 ### 0x1c on hardware: the texture's wrap (C 2026-12-18)
 

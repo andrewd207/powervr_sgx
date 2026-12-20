@@ -293,6 +293,9 @@ struct sgx_usse2_spec {
     * through point_vp's viewport */
    uint32_t line_stipple;
    bool line_start;
+   /* a vertex program of a [0,1] clip depth draw: it writes z as a clip distance, behind which the
+    * pixel program discards (sgx_program.c add_halfz_distance) */
+   bool halfz;
    /* a pixel program that discards and blends, for a draw that writes no depth or stencil and counts
     * no samples, and one that discards on lines or points: sgx_compile_options.discard_keeps_tile */
    bool discard_keeps_tile;
@@ -699,6 +702,7 @@ struct sgx_context {
    struct sgx_query *occlusion;
    bool queries_off, query_pending;
    struct sgxws_bo query_bo;
+   struct sgxws_bo vs_probe_bo; /* SGX_VS_PROBE's guarded buffer (sgx_program.c) */
    uint32_t query_next, *query_seq, query_last;
    /* the render condition (sgx_state.c): its query (NULL when none), the
     * result that skips (inverted) and its mode */

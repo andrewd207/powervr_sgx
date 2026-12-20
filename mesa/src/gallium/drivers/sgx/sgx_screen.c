@@ -17,6 +17,7 @@
 
 #include "sgx_context.h"
 #include "sgx_core.h"
+#include "sgx_disk_cache.h"
 #include "sgx_program.h"
 #include "sgx_resource.h"
 #include "sgx_screen.h"
@@ -127,6 +128,8 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
     "SGX544: a uniform component whose value moves keeps its value class in the program's value "
     "signature (its sign, and each special constant it passes through such as 0.25 or 1.0, a "
     "new template of two probe compiles and a compile), not one class for all of them"},
+   {"nodiskcache", SGX_DEBUG_NO_DISK_CACHE,
+    "SGX544: no on-disk cache of compiled programs"},
    {"nospecearly", SGX_DEBUG_NO_SPEC_EARLY,
     "SGX544: a program that folded arithmetic on values that change is made again without the "
     "folding at their first change and its template at the next, as before, not both at the first"},
@@ -790,6 +793,7 @@ sgx_screen_destroy(struct pipe_screen *pscreen)
    struct sgx_screen *screen = sgx_screen(pscreen);
 
    sgx_resource_screen_fini(screen);
+   disk_cache_destroy(screen->disk_cache);
    /* Keep the services connection and a hardware context for the process's
     * next screen instead of tearing them down: when srvinit started the
     * microkernel, a render context's cleanup never completes (the bridge
@@ -930,5 +934,6 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config,
    sgx_fence_screen_init(screen);
    sgx_init_shader_caps(&screen->base);
    sgx_init_screen_caps(&screen->base);
+   sgx_disk_cache_init(screen);
    return &screen->base;
 }

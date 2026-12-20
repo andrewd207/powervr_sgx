@@ -41,6 +41,7 @@
 #include "sgx_context.h"
 #include "sgx_core.h"
 #include "sgx_csb.h"
+#include "sgx_disk_cache.h"
 #include "sgx_program.h"
 #include "sgx_screen.h"
 #include "sgx_tex544.h"
@@ -6536,7 +6537,13 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       if (nir->info.stage == MESA_SHADER_FRAGMENT)
          opts.blend = ctx->usse2_spec.blend;
    }
-   if (sgx_compile(nir, &opts, &vary, &out)) {
+   /* (not for a program compiled again for each change of its values: a new entry each) */
+   cache_key key;
+   const bool cached = !so->spec.spec_given_up &&
+                       sgx_disk_cache_key(screen->disk_cache, nir, &opts, &vary, key);
+   const bool hit = cached && sgx_disk_cache_load(screen->disk_cache, key, &out);
+
+   if (!hit && sgx_compile(nir, &opts, &vary, &out)) {
       if (!quiet)
          fprintf(stderr, "sgx: %s shader did not compile:\n%s\n",
                  vertex ? "vertex" : "fragment", out.log ? out.log : "");
@@ -6544,6 +6551,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       ralloc_free(nir);
       return false;
    }
+   if (cached && !hit)
+      sgx_disk_cache_store(screen->disk_cache, key, &out);
    if (res) {
       res->ok = true;
       res->n_code = out.n_code;

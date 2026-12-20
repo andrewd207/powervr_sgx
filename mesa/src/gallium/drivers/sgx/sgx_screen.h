@@ -81,6 +81,8 @@
 #define SGX_DEBUG_NO_SPEC_DYN        (1ull << SGX_DEBUG_NO_SPEC_DYN_SHIFT)
 #define SGX_DEBUG_NO_SPEC_EARLY_SHIFT 62
 #define SGX_DEBUG_NO_SPEC_EARLY      (1ull << SGX_DEBUG_NO_SPEC_EARLY_SHIFT)
+#define SGX_DEBUG_NO_DISK_CACHE_SHIFT 63
+#define SGX_DEBUG_NO_DISK_CACHE      (1ull << SGX_DEBUG_NO_DISK_CACHE_SHIFT)
 
 extern uint64_t sgx_drv_debug;
 struct sgx_screen;
@@ -192,6 +194,7 @@ struct sgx_screen {
    /* the core: what the kernel reports, and what its entry adds */
    const struct sgxws_device_info *info;
    const struct sgx_core *core; /* sgx_core.h */
+   struct disk_cache *disk_cache; /* sgx_disk_cache.h; NULL: none */
    char name[48];
 };
 

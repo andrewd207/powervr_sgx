@@ -489,6 +489,18 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
       };
 
       sgx_draw_build_state(ctx, &st);
+      /* glPolygonOffset on for this draw: marked for the depth-bias probe (sgx_frame544_rec.c
+       * SGX544_PROBE_DBIAS); no bias is applied on this core yet */
+      if (ctx->rasterizer) {
+         const struct pipe_rasterizer_state *rs = &ctx->rasterizer->base;
+
+         st.depth_bias = (ctx->prim544 == SGXWS_TRIANGLES ? rs->offset_tri
+                          : ctx->prim544 == SGXWS_LINES   ? rs->offset_line
+                                                          : rs->offset_point) &&
+                         (rs->offset_units != 0.0f || rs->offset_scale != 0.0f);
+         st.bias_units = lrintf(rs->offset_units);
+         st.bias_factor = rs->offset_scale;
+      }
       struct sgx2_blend blend;
 
       if (sgx544_blend_options(ctx, &blend) && blend.enable)

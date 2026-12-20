@@ -718,6 +718,23 @@ MODULE_PARM_DESC(probe_04dc, "Bring-up (SGX544): 0x04dc's value at every render,
 static const unsigned int probe_04dc;
 #endif
 
+/*
+ * Bring-up (SGX544, default -1: left alone): 0x0424's value at every render, the probable
+ * render-level depth-bias word (the SGX530's DBIAS; the stock writes 0xe9 from render details
+ * +0x1c, b0-15 read back: sgx544-a31.md, "Spec answers", Q3), for the depth-bias probe with
+ * ISPB b23 on the offset draws (Mesa's SGX544_PROBE_DBIAS). Behind
+ * DRM_POWERVR_SGX_BRINGUP_PROBES: a normal build never writes it.
+ */
+#define SGX544_CR_0424				0x0424
+#define SGX544_PROBE_0424_OFF_VAL		(-1)
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
+static int probe_0424 = SGX544_PROBE_0424_OFF_VAL;
+module_param(probe_0424, int, 0644);
+MODULE_PARM_DESC(probe_0424, "Bring-up (SGX544): 0x0424's value at every render, the probable depth-bias word (default -1: not written)");
+#else
+static const int probe_0424 = SGX544_PROBE_0424_OFF_VAL;
+#endif
+
 /* A render with per-core arrays: its per-frame buffer for each core's 0x050c, else 0. */
 static u32 sgx544_frame_3d(const struct pvrsgx_job *job)
 {
@@ -774,6 +791,8 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 	sgx_wr(sdev, SGX544_XFER_REG_0490, SGX544_XFER_STOCK_ONE_VAL);
 	sgx_wr(sdev, SGX544_XFER_REG_04CC, SGX544_XFER_STOCK_04CC_VAL);
 	sgx_wr(sdev, SGX544_CR_04DC, probe_04dc ? probe_04dc : SGX544_CR_04DC_DEFAULT_VAL);
+	if (READ_ONCE(probe_0424) != SGX544_PROBE_0424_OFF_VAL)
+		sgx_wr(sdev, SGX544_CR_0424, (u32)READ_ONCE(probe_0424));
 	sgx_wr(sdev, SGX544_XFER_MTILE_X, tiling.mtile_x);
 	sgx_wr(sdev, SGX544_XFER_MTILE_Y, tiling.mtile_y);
 	sgx_wr(sdev, SGX544_XFER_MT_TILES, tiling.mt_tiles);

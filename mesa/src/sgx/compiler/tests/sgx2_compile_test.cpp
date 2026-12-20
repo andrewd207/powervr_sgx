@@ -60,6 +60,19 @@ static std::vector<std::string> vertex_movi_hazards(const std::string &text);
  * the late order (s2_schedule_late): SGX_COMPILER_DEBUG2=nopareuse */
 #define NO_PA_REUSE() (extra_opts.debug2 |= SGX_DBG2_NO_PA_REUSE)
 
+#define INSTR_LINE_WORDS 8u
+#define C01_H11_FIRST_DIGIT '4' /* h9_11's top bit is h11 */
+
+/* whether a line of text() keeps the task from being descheduled after it: nosched, or h11 in
+ * classes 0x01 (h9_11) and 0x03 */
+static bool
+line_is_held(const std::string &l)
+{
+   const size_t h = l.find("h9_11=");
+   return l.find("nosched") != std::string::npos || l.find("h11=1") != std::string::npos ||
+          (h != std::string::npos && l[h + strlen("h9_11=")] >= C01_H11_FIRST_DIGIT);
+}
+
 class sgx2_compile_test : public ::testing::Test {
  protected:
    /* options a test sets before compile() */
@@ -106,6 +119,37 @@ class sgx2_compile_test : public ::testing::Test {
    void ideas_logo_shadow();
    uint32_t ideas_xform_bits[4] = {};
 
+   /* the program's internal-register writes (a movi's or a four-lane word's) that are the last
+    * word of an instruction line, and those of them after a word that is not held, which the
+    * tablet loses (s2_movi_gaps). A vertex program runs after the driver's phas.i */
+   struct line_ends {
+      unsigned writes, unheld;
+   };
+
+   struct line_ends line_ends()
+   {
+      struct line_ends n = {};
+      const unsigned start = b.shader->info.stage == MESA_SHADER_VERTEX ? 1 : 0;
+      std::string before;
+      for (unsigned i = 0; i < out.n_code; i++) {
+         char t[TEXT_SIZE];
+         if (!sgx2_disasm_one(out.code[i], SGX2_ISA_CORE_SGX544, t, sizeof(t)))
+            continue;
+         const std::string l = t;
+         const size_t sp = l.find(' ');
+         if ((start + i) % INSTR_LINE_WORDS == INSTR_LINE_WORDS - 1 && sp != std::string::npos &&
+             (l.find("movi i") != std::string::npos ||
+              l.compare(sp, strlen(" r120,"), " r120,") == 0 ||
+              l.compare(sp, strlen(" r122,"), " r122,") == 0 ||
+              l.compare(sp, strlen(" r124,"), " r124,") == 0)) {
+            n.writes++;
+            n.unheld += !line_is_held(before);
+         }
+         before = l;
+      }
+      return n;
+   }
+
    bool compile()
    {
       struct sgx_compile_options opts = extra_opts;
@@ -119,6 +163,8 @@ class sgx2_compile_test : public ::testing::Test {
          vary_edit(&vary);
       compiled = true;
       const bool ok = sgx_compile(b.shader, &opts, &vary, &out) == 0;
+      if (ok && !(opts.debug & SGX_DBG_NO_MOVI_GAP))
+         EXPECT_EQ(line_ends().unheld, 0u) << text();
       /* SGX2_TEST_CODE=FILE: the words, "hi lo" a line, for tools/usc/usse_sim.py */
       if (ok && getenv("SGX2_TEST_CODE")) {
          FILE *f = fopen(getenv("SGX2_TEST_CODE"), "w");
@@ -3281,6 +3327,58 @@ TEST_F(sgx2_compile_test, texture_dependent_read_pa0_probe)
    EXPECT_NE(text().find("smp.2d pa0, pa0, r0"), std::string::npos) << text();
 }
 
+/* a dependent read in the pa0 form whose coordinate has its varying in y, or both swapped: the
+ * coordinate is written over pa0-pa1, which still hold the varying (dEQP random.texture.fragment.12:
+ * vec2(1.0, v) wrote pa0 = 1.0 and then copied it to pa1, so both coordinates were 1.0) */
+class sgx2_dep_coord_order_test : public sgx2_compile_test {
+ protected:
+   uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+
+   /* the program's words before its smp, for a coordinate made from a vec<comps> varying */
+   std::string coordinate_words(unsigned comps, const std::function<nir_def *(nir_def *)> &make)
+   {
+      driver_options();
+      extra_opts.dep_state_sa = true;
+      extra_opts.dep_pa0 = true;
+      extra_opts.tex_bgra = 1;
+      extra_opts.dep_tex_mask = 1;
+      extra_opts.dep_tex_words = words;
+      nir_def *v = nir_load_var(&b, varying("v", comps, VARYING_SLOT_VAR0));
+      nir_variable *samp =
+         var(nir_var_uniform, glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+             "t", 0);
+      colour(tex_of(b, samp, make(v)));
+      EXPECT_TRUE(compile()) << out.log;
+      const std::string s = text();
+      return s.substr(0, s.find("smp"));
+   }
+};
+
+TEST_F(sgx2_dep_coord_order_test, the_varying_in_y_is_read_before_x_is_written)
+{
+   const std::string s = coordinate_words(
+      1, [this](nir_def *v) { return nir_vec2(&b, nir_imm_float(&b, 1.0f), v); });
+   const size_t y = s.find("or pa1, pa0, #0"), x = s.find("limm pa0, #1065353216");
+
+   ASSERT_NE(y, std::string::npos) << s;
+   ASSERT_NE(x, std::string::npos) << s;
+   EXPECT_LT(y, x) << s;
+}
+
+TEST_F(sgx2_dep_coord_order_test, a_swapped_varying_goes_through_temporaries)
+{
+   const std::string s = coordinate_words(
+      2, [this](nir_def *v) { return nir_vec2(&b, nir_channel(&b, v, 1), nir_channel(&b, v, 0)); });
+   const size_t write = std::min(s.find("or pa0,"), s.find("or pa1,"));
+
+   ASSERT_NE(write, std::string::npos) << s;
+   /* nothing reads the varying once either register of the coordinate is written */
+   EXPECT_EQ(s.find(", pa0", write), std::string::npos) << s;
+   EXPECT_EQ(s.find(", pa1", write), std::string::npos) << s;
+}
+
 /* the variants of the order and spacing around the smp: the state first puts its four limms
  * before the coordinate's arithmetic and keeps the quad off that arithmetic's registers */
 TEST_F(sgx2_compile_test, texture_dependent_read_state_first_variant)
@@ -5542,6 +5640,69 @@ TEST_F(sgx2_invariance_test, shared_position_words_are_the_same)
    expect_movi_gaps();
 }
 
+/*
+ * A dot's movi at every place of an instruction line, by the number of adds ahead of it: on the
+ * tablet the one that ends a line loses its value unless the word before it is held, a plain nop
+ * not being enough (research/runs-2026-12-19/iregfix2: the vertex invariance cases 0 of 7 there and
+ * 7 of 7 anywhere else; pixel dots without the chains wrong there too). compile() checks every
+ * program; here the unfixed form must have some to find.
+ */
+#define LINE_SWEEP_COMPS 4u
+#define LINE_SWEEP_ADDS 16u
+#define LINE_SWEEP_DOTS 3u
+
+class sgx2_line_end_test : public sgx2_compile_test {
+ protected:
+   struct line_ends sweep(mesa_shader_stage stage, uint64_t debug)
+   {
+      const bool vertex = stage == MESA_SHADER_VERTEX;
+      struct line_ends n = {};
+      for (unsigned adds = 0; adds < LINE_SWEEP_ADDS; adds++) {
+         if (compiled)
+            sgx_shader_free(&out);
+         compiled = false;
+         if (vertex)
+            start_vertex();
+         else
+            start_fragment();
+         extra_opts.debug = debug;
+         nir_def *v = nir_load_var(&b, vertex ? var(nir_var_shader_in, glsl_vec4_type(), "a",
+                                                    VERT_ATTRIB_GENERIC0)
+                                              : varying("a", LINE_SWEEP_COMPS, VARYING_SLOT_VAR0));
+         nir_def *x = nir_channel(&b, v, 0);
+         for (unsigned k = 0; k < adds; k++)
+            x = nir_fadd(&b, nir_fmul(&b, x, x), nir_channel(&b, v, k % LINE_SWEEP_COMPS));
+         nir_def *p = nir_vec4(&b, x, nir_channel(&b, v, 1), nir_channel(&b, v, 2), x);
+         for (unsigned k = 0; k < LINE_SWEEP_DOTS; k++) {
+            nir_def *d = nir_fdot4(&b, p, v);
+            p = nir_vec4(&b, d, nir_frcp(&b, d), x, nir_channel(&b, p, 0));
+         }
+         if (vertex)
+            nir_store_var(&b, var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                                  VARYING_SLOT_POS), p, 0xf);
+         else
+            colour(p);
+         EXPECT_TRUE(compile()) << out.log;
+         const struct line_ends one = line_ends();
+         n.writes += one.writes;
+         n.unheld += one.unheld;
+      }
+      return n;
+   }
+};
+
+TEST_F(sgx2_line_end_test, vertex_movi)
+{
+   EXPECT_GT(sweep(MESA_SHADER_VERTEX, SGX_DBG_NO_MOVI_GAP).unheld, 0u);
+   EXPECT_EQ(sweep(MESA_SHADER_VERTEX, 0).unheld, 0u);
+}
+
+TEST_F(sgx2_line_end_test, pixel_movi_without_the_chains)
+{
+   EXPECT_GT(sweep(MESA_SHADER_FRAGMENT, SGX_DBG_NO_IREGS | SGX_DBG_NO_MOVI_GAP).unheld, 0u);
+   EXPECT_EQ(sweep(MESA_SHADER_FRAGMENT, SGX_DBG_NO_IREGS).unheld, 0u);
+}
+
 /* sm_jelly's jellyfish.frag (highp), the draw form the tablet runs: the caustics read is computed
  * from vWorld and uCurrentTime (a dependent read), colorMap from vTextureCoord (dependent too,
  * since the PDS's samples and smp do not mix), both clamped in the program. Each texel returns
@@ -6377,6 +6538,34 @@ srcb_component(const struct sgx2_isa_instr *in, unsigned lane)
           (l19_21 & SEL_LOW_MASK) << SEL_HIGH_SHIFT;
 }
 
+
+/* the internal-register writes of text(), each of which must follow a held word (or start the
+ * program). A movi has no such bit: one may come before, unless the write ends a line */
+static unsigned
+internal_writes_held(const std::string &s)
+{
+   std::string before;
+   unsigned writes = 0, word = 0;
+   for (size_t at = 0; at < s.size();) {
+      const size_t end = s.find('\n', at);
+      const std::string l = s.substr(at, end - at);
+      const size_t sp = l.find(' ');
+      at = end + 1;
+      if (sp != std::string::npos && (l.compare(sp, strlen(" r120"), " r120") == 0 ||
+                                      l.compare(sp, strlen(" r122"), " r122") == 0 ||
+                                      l.compare(sp, strlen(" r124"), " r124") == 0)) {
+         const bool ends_line = word % INSTR_LINE_WORDS == INSTR_LINE_WORDS - 1;
+         writes++;
+         EXPECT_TRUE(before.empty() || before.find("fa440700") == 0 || line_is_held(before) ||
+                     (before.find("movi") == 0 && !ends_line))
+            << before << "\n" << l << "\nin\n" << s;
+      }
+      before = l;
+      word++;
+   }
+   return writes;
+}
+
 class sgx2_iregs_order_test : public sgx2_compile_test {
  protected:
    nir_def *factor(const struct chain_factor *f, nir_def *v)
@@ -6597,7 +6786,7 @@ void sgx2_iregs_chain_test::chain()
    }
    colour(p);
    ASSERT_TRUE(compile()) << out.log;
-   text();
+   internal_writes_held(text());
 }
 
 TEST_P(sgx2_iregs_chain_test, compiles)
@@ -6627,4 +6816,30 @@ TEST_F(sgx2_iregs_order_test, scalar_conversion_as_the_driver_compiles_it)
    driver_options();
    product(f);
    expect_order();
+}
+
+/* dEQP-GLES2 shaders.functions.misc.multi_arg_int_fragment as the driver compiles it: the
+ * uniform it compares with is specialised, an immediate. Its first internal write followed a
+ * pair word without nosched and was the last of an eight-word line: wrong on the tablet */
+#define MULTI_ARG_SCALE 1.0025f
+#define MULTI_ARG_REF -3
+TEST_F(sgx2_iregs_order_test, the_word_before_an_internal_write_is_held)
+{
+   extra_opts.debug2 |= SGX_DBG2_IREGS_KEEP;
+   driver_options();
+   nir_def *v = nir_load_var(&b, varying("v", COLOUR_COMPS, VARYING_SLOT_VAR0));
+   nir_def *i = nir_f2i32(&b, nir_fmul_imm(&b, v, MULTI_ARG_SCALE));
+   nir_def *two = nir_iadd(&b, nir_swizzle(&b, i, (unsigned[]){1, 0, 2, 3}, COLOUR_COMPS),
+                           nir_swizzle(&b, i, (unsigned[]){3, 2, 1, 0}, COLOUR_COMPS));
+   nir_def *sums[2];
+   for (unsigned k = 0; k < ARRAY_SIZE(sums); k++) {
+      nir_def *x = k ? i : two;
+      sums[k] = nir_iadd(&b, nir_iadd(&b, nir_channel(&b, x, 0), nir_channel(&b, x, 1)),
+                         nir_iadd(&b, nir_channel(&b, x, 2), nir_channel(&b, x, 3)));
+   }
+   nir_def *same = nir_b2f32(&b, nir_ieq_imm(&b, nir_isub(&b, sums[1], sums[0]), MULTI_ARG_REF));
+   colour(nir_vec4(&b, same, same, same, nir_imm_float(&b, 1.0f)));
+   ASSERT_TRUE(compile()) << out.log;
+   const std::string s = text();
+   EXPECT_GT(internal_writes_held(s), 0u) << s;
 }

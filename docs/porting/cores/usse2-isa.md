@@ -3113,13 +3113,27 @@ the two programs computed the position with the same words.
 | a nop between the movi and its dot (with or without one before the movi) | 11-140 |
 | the movi as the program's first word, reading pa | 0 |
 
-So a vertex movi needs a word that is not ALU work in front of it (a nop does), and its
-reader straight after it. Which property of the word in front matters is **open**: an
-fsub, frcp, fmul or fma in front all failed, and an ffrc in front did not fail in the one
-program tried. The compiler puts a nop before every vertex movi unless it starts the
-program or follows a nop or another movi (`s2_movi_gaps`, `SGX_COMPILER_DEBUG=nomovigap`
-turns it off). A movi straight after another movi (fmad4's B and C) was not tested on its
-own. Pixel programs are left as they are. **confirmed** for the dot in vertex programs.
+So a vertex movi needed a word that is not ALU work in front of it, it seemed. **Cause
+(H 2026-12-20, `research/runs-2026-12-19/iregfix2`):** the movi's place. With every movi of the
+program put at one word of its eight-word line (64 bytes, the driver's phas.i counted), dEQP's
+seven `shaders.invariance.*.subexpression_precision_*` cases gave:
+
+| the movi's word of its line | word before | cases right |
+|---|---|---|
+| 0 to 6 | as compiled: fdp4, fma, fmul, frcp, fsub, no nosched | 7 of 7 |
+| 7 | the same | 0 of 7 |
+| 7 | a plain nop | 0 of 7 |
+| 7 | a nop with nosched | 7 of 7 |
+| 7 | the bit on the word before, or after a word with no such bit a nop with it | 7 of 7 |
+
+It is the loss sgx2-vector.md "The word before an internal write at a line end" describes, and a
+pixel program's movi has it too. The nops of the table above moved the movis along the line, so
+what they showed about the word in front was an accident of place. The plain nop left a movi that
+landed on word 7 wrong. The compiler now holds the word before any internal write that ends a line
+(`s2_movi_gaps`, `SGX_COMPILER_DEBUG=nomovigap` turns it off) and keeps the nop before a vertex
+movi, now with nosched. By the table the nop is not needed at the other places; it is kept because
+only these programs were run without it. Whether a movi's reader must come straight after it, as the
+row with a nop between suggested, is **open** again for the same reason.
 
 ### 0x07: vector moves (oracle, 2026-12-13, re-measured 2026-12-13)
 

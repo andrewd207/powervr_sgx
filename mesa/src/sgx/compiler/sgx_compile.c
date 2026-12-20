@@ -8526,7 +8526,7 @@ static const struct debug_named_value sgx_debug_options[] = {
    {"nodiscard", SGX_DBG_NO_DISCARD,
     "USSE2: refuse a fragment discard (by default the keep test into p1 and the atst8 kill, two phases)"},
    {"nomovigap", SGX_DBG_NO_MOVI_GAP,
-    "USSE2: no nop before a vertex movi that follows another word (on the tablet its internal register then does not always get the value)"},
+    "USSE2: no nop before a vertex movi, and no held word before an internal write that ends an instruction line (the tablet then loses its value)"},
    {"nodepf32", SGX_DBG_NO_DEP_F32,
     "USSE2: a dependent read returns packed U8 that the program unpacks, not four F32 registers"},
    {"noalphaor", SGX_DBG_NO_ALPHA_OR,

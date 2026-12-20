@@ -342,7 +342,7 @@ class Sim:
                 if self.strict:
                     raise SimError("vertex movi hazard: " + h)
                 print("warning: vertex movi hazard: " + h, file=sys.stderr)
-        for h in ireg_deschedule_hazards(lines):
+        for h in ireg_deschedule_hazards(lines) + ireg_line_end_hazards(lines, self.vertex):
             if self.strict:
                 raise SimError("internal-register deschedule hazard: " + h)
             print("warning: internal-register deschedule hazard: " + h, file=sys.stderr)
@@ -1379,6 +1379,26 @@ def self_test():
         ok = got == want_hazards
         bad += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {got} hazard(s)")
+    # the line-end hazard: multi_arg_int_fragment as the tablet ran it wrong, one word on, and with
+    # h11 on the word before the write
+    filler = ["limm r4, #0x10"] * (INSTR_LINE_WORDS - 2)
+    write = ["fmul r120, b3_0, pa0 [h9_11=7 h14=0]", "fmul pa0, b3_4, r120 [h9_11=4 h14=0]"]
+    movi = ["movi i0, r0.xyzw, r2", "fdp4 r4.x, r0.xyzw, i0.xyzw"]
+    for name, prog, want_hazards in (
+            ("ireg line end: write ends a line", filler + ["fsub r2, r6, r2"] + write, 1),
+            ("ireg line end: one word on", filler + ["nop", "fsub r2, r6, r2"] + write, 0),
+            ("ireg line end: word before held",
+             filler + ["fsub r2, r6, r2 [h9_11=4]"] + write, 0),
+            ("ireg line end: movi after a plain nop", filler + ["nop"] + movi, 1),
+            ("ireg line end: movi after a held nop", filler + ["nop [nosched]"] + movi, 0),
+            ("ireg line end: movi one word on", filler + ["nop"] * 2 + movi, 0)):
+        got = len(ireg_line_end_hazards(prog))
+        ok = got == want_hazards
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {got} hazard(s)")
+    got = len(ireg_line_end_hazards(filler[1:] + ["nop"] + movi, vertex=True))
+    bad += got != 1
+    print(f"{'ok  ' if got == 1 else 'FAIL'} ireg line end: vertex movi, after the phas.i: {got} hazard(s)")
     # the cost model: nine fifths past a window of 36, tripled past 128 words
     for name, got, want in (
             ("cost fast", cost(100, 36, False), 100.0),
@@ -1433,6 +1453,7 @@ def compare(code_a, code_b, disasm_tool, runs, seed, outs, consts=(None, None)):
     constant maps, each uniform component and literal is where its program reads it."""
     import random
     rnd = random.Random(seed)
+    seen = set()
     la, lb = disasm(code_a, disasm_tool), disasm(code_b, disasm_tool)
     maps = [read_consts(c) if c else None for c in consts]
     for n in range(runs):
@@ -1446,10 +1467,12 @@ def compare(code_a, code_b, disasm_tool, runs, seed, outs, consts=(None, None)):
             s = Sim(place_consts(regs, cm, uniform) if cm else regs)
             s.run(lines)
             res.append([s.r[("o", k)] for k in outs] + s.colour)
+        seen.add(tuple(res[0]))
         if res[0] != res[1]:
             print(f"run {n}: outputs differ: {[hex(v) for v in res[0]]} {[hex(v) for v in res[1]]}")
             return 1
-    print(f"{runs} runs agree")
+    # (an equality test of random values: one output whatever the programs do)
+    print(f"{runs} runs agree" + (", one output" if len(seen) == 1 else ""))
     return 0
 
 
@@ -1544,6 +1567,32 @@ def has_nosched_bit(line):
     return bool(m and int(m.group(1)) & C01_H11_FLAG)
 
 
+# An internal register's write (a four-lane word's or a movi's) in the last word of an instruction
+# line is lost unless the word before it has a nosched bit too, whatever the write itself carries
+# (research/runs-2026-12-19/iregfix2: the write at words 15, 23 and 31 wrong, at 16, 17, 19 and 30
+# right, and right at 15 and 31 with h11 on the word before; a movi the same, in vertex programs and
+# in pixel ones, a plain nop before it not being enough). The place counts from the start of the
+# program, which is line aligned; a vertex program's words come after the driver's phas.i.
+INSTR_LINE_WORDS = 8  # 64 bytes
+VERTEX_START_WORDS = 1  # phas.i
+
+
+def ireg_line_end_hazards(lines, vertex=False):
+    """one message per internal write that ends an instruction line after a word without a
+    nosched bit"""
+    words = [l for l in lines if line_op(l) is not None]
+    hazards = []
+    start = VERTEX_START_WORDS if vertex else 0
+    for k in range(INSTR_LINE_WORDS - 1 - start, len(words), INSTR_LINE_WORDS):
+        n = writes_internal(words[k])
+        if n is None:
+            continue
+        if not has_nosched_bit(words[k - 1]):
+            hazards.append(f"word {k - 1}: {line_op(words[k - 1])} without nosched before the "
+                           f"write of i{n} that ends an instruction line (word {k})")
+    return hazards
+
+
 def ireg_deschedule_hazards(lines):
     """One message per word without a nosched bit from a word writing an internal register up to
     (not including) the last word reading that value before it is written again."""
@@ -1597,6 +1646,15 @@ def main():
         print(f"words {words} window {a[2]} dependent reads {dep} four-lane {four}: "
               f"cost {cost(words, int(a[2]), dep, 0, four):.0f}")
         sys.exit(0)
+    if sys.argv[1:2] == ["--hazards"]:
+        # --hazards A.code DISASM [vertex]: the internal-register hazards of a program, a line each
+        text = disasm(sys.argv[2], sys.argv[3])
+        vertex = sys.argv[4:5] == ["vertex"]
+        found = ireg_line_end_hazards(text, vertex)
+        found += vertex_movi_hazards(text) if vertex else ireg_deschedule_hazards(text)
+        for h in found:
+            print(h)
+        sys.exit(1 if found else 0)
     if sys.argv[1:2] == ["--compare"]:
         # --compare A.code B.code DISASM [RUNS [A.consts B.consts]]
         a = sys.argv[2:]

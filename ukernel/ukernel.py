@@ -878,6 +878,8 @@ def build(a):
     a.i("and r3, r2, r3")                          # ack only what the snapshot saw
     a.i(f"str #{CR_EVENT_HOST_CLEAR // 4}, r3")
     a.dispatch(0x2000, "ta_finished")              # a TA finished
+    if globals().get("TA_FINISH_CHAIN"):
+        a.label("events_after_ta")                 # from ta_finished, the TA not ours
     a.dispatch(0x40000, "pixel_done")              # pixel back-end: rendezvous half 1 (3D writeout)
     a.dispatch(0x800000, "pixel_done")             # ISP end of tile (same handler)
     a.dispatch(0x1, "free_done")                   # DPM 3D memory free: rendezvous half 2
@@ -2141,7 +2143,15 @@ def build(a):
         a.i(f"ld.a.d r4, r17, #{SC_TAFLIGHT} [moe]")
         a.i("wdf")
         a.i("test.and.eq p0, r4, r4")
-        a.i("(p0) ba kick_end")
+        if globals().get("TA_FINISH_CHAIN"):
+            a.i("(!p0) ba ta_finished_ours")
+            a.i(f"limm r4, #{EV_AFTER_TA:#x}")       # the snapshot's other events (r2)
+            a.i("test.and.ne p0, r2, r4")
+            a.i("(p0) ba events_after_ta")
+            a.i("ba kick_end")
+            a.label("ta_finished_ours")
+        else:
+            a.i("(p0) ba kick_end")
     if FRAMEPROF:
         a.i(f"ld.a.d r4, r17, #{FP_TICK} [moe]"); a.i("wdf"); a.st_sa(SA_SELF, FP_TA_FIN, 4)  # frameprof: TA finished
         a.i(f"ld.a.d r5, r17, #{FP_TA_KICK} [moe]"); a.i("wdf")

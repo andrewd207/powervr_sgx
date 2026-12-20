@@ -306,6 +306,12 @@ XR_FREE_AFTER_END = os.environ.get("UK_XR_FREE_AFTER_END") == "1"
 # sets 0x063c to 0, the render form waits for b18 alone, and then writes 0x063c = 3 and
 # commits it, which returns the pages all at once, the order the hardware's own
 # microkernel has (O). Declared as a build variant (FEATURE_XR_RELEASE_AT_END).
+# UK_TA_FINISH_CHAIN=1, with UK_TA_FINISH_GUARD=1: a TA_FINISHED of the host's own TA doesn't end
+# the event task when the same snapshot has another event. The dispatcher has acknowledged a
+# render's end with it, which was lost: with TA/3D overlap the two can come together, and the
+# 3D then never completed.
+TA_FINISH_CHAIN = os.environ.get("UK_TA_FINISH_CHAIN") == "1"
+EV_AFTER_TA = 0x40000 | 0x800000 | 0x1 | 0x6 | 0x1000   # what the dispatcher tests after TA_FINISHED
 XR_RELEASE_AT_END = os.environ.get("UK_XR_RELEASE_AT_END") == "1"
 # UK_XR_RELEASE_BY_HOST=1: as above, but the microkernel never returns them: the kernel
 # driver does, before its next hand-over, with neither a TA nor a 3D running. The driver

@@ -828,8 +828,10 @@ void pvrsgx_job_process_done(struct pvrsgx_device *sdev)
 		WRITE_ONCE(probe_list_3d_live, 0);
 	}
 	/* The timing sample first, so the cache write-back below is not in it. */
-	if (locked && !list_empty(&finished))
+	if (locked && !list_empty(&finished)) {
+		sdev->ovl.done_ns = ktime_get_ns();
 		pvrsgx_gputime_jobs_done(sdev, &finished);
+	}
 	/* Bring-up: the TA's DPM counters after a serial render (no TA stage beside it). */
 	if (locked && !list_empty(&finished) && !more && !sdev->ovl.pending &&
 	    sdev->ovl.mode < PVRSGX_OVL_SAME_VM && READ_ONCE(sdev->powered))
@@ -1019,6 +1021,7 @@ static void job_kicked(struct pvrsgx_device *sdev, struct pvrsgx_job *job)
 	unsigned long flags;
 
 	job->start_ns = ktime_get_ns();
+	sdev->ovl.kick_3d_ns = job->start_ns;
 	pvrsgx_gputime_job_start(sdev, job);
 	/* After the send, so every no-op ahead of it counts; one just after only delays it. */
 	job->noops_before = READ_ONCE(sdev->noops_sent);
@@ -1472,6 +1475,9 @@ static enum drm_gpu_sched_stat pvrsgx_timedout_job(struct drm_sched_job *sched_j
 			drm_err(&sdev->base, "job timed out: core %u events 0x%08x/0x%08x\n", c,
 				sgx_rd_core(sdev, c, SGX_CR_EVENT_STATUS),
 				sgx_rd_core(sdev, c, SGX_CR_EVENT_STATUS2));
+	/* (a TA pass that stopped logged it as it did) */
+	if (!fault && !bad->ta_failed)
+		pvrsgx_ta_hang_log(sdev);
 	WRITE_ONCE(bad->ctx->state, DRM_POWERVR_SGX_CONTEXT_STATE_GUILTY);
 	/* Counted before any fence says so: a client woken by one sees the reset. */
 	WRITE_ONCE(sdev->reset_count, sdev->reset_count + 1);

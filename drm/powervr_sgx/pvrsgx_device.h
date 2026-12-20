@@ -327,6 +327,12 @@ struct pvrsgx_device {
 		 * that runs next, before any other, or NULL. Of the run_job work alone.
 		 */
 		struct dma_fence *turn;
+		/**
+		 * @ovl.list_load_ns, @ovl.ta_kick_ns, @ovl.kick_3d_ns, @ovl.done_ns: When
+		 * the last scene's free list was loaded, its TA last kicked, the last 3D
+		 * kicked and the last jobs found done, for pvrsgx_ta_hang_log().
+		 */
+		u64 list_load_ns, ta_kick_ns, kick_3d_ns, done_ns;
 	} ovl;
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	/** @dbg_render: The last render submitted, for debugfs "render". */

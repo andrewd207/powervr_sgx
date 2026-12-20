@@ -121,6 +121,8 @@ int pvrsgx_ta_setup(struct pvrsgx_job *job);
  * other 3D and no TA running. A job without a render scene runs its whole pass
  * in the TA stage and nothing in the 3D stage. Same errors as pvrsgx_ta_setup().
  */
+/* At a time-out: the DPM, the microkernel's render state and the last scenes' times (SGX544). */
+void pvrsgx_ta_hang_log(struct pvrsgx_device *sdev);
 int pvrsgx_ta_setup_ta(struct pvrsgx_job *job);
 int pvrsgx_ta_setup_3d(struct pvrsgx_job *job);
 /* Whether the job's TA runs a render scene on every core (no MASTER_CORE write). */

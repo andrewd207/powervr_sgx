@@ -1013,6 +1013,7 @@ static void ta_status_log(struct pvrsgx_device *sdev, u32 pd)
 		drm_err(&sdev->base, "ta: core %u: EVENT_STATUS 0x%08x, EVENT_STATUS2 0x%08x, CLKGATESTATUS 0x%08x\n",
 			c, sgx_rd_core(sdev, c, SGX_CR_EVENT_STATUS), sgx_rd_core(sdev, c, SGX_CR_EVENT_STATUS2),
 			sgx_rd_core(sdev, c, sdev->cr->clkgatestatus));
+	pvrsgx_ta_hang_log(sdev);
 	pvrsgx_bif_fault_log(sdev, pd);
 	ta_fault_owner_log(sdev);
 }
@@ -1610,6 +1611,7 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 			 sgx_rd(sdev, SGX544_TA_DPM_3D_FREE_HEAD), sgx_rd(sdev, SGX544_TA_DPM_3D_FREE_START));
 	}
 
+	sdev->ovl.list_load_ns = ktime_get_ns();
 	ta_dpm_log(sdev, "loaded");
 	ta_wr(sdev, SGX544_TA_DPM_SLOT, SGX544_TA_DPM_SLOT_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
@@ -2022,6 +2024,7 @@ static int scene_kick(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
 	/* (the master's too: a bit that came late would end the next wait at once) */
 	if (scene_per_core(s))
 		sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR, SGX544_TA_EVENT_STATUS_TA_FINISHED_FLAG);
+	sdev->ovl.ta_kick_ns = ktime_get_ns();
 	ta_wr(sdev, SGX544_TA_KICK, SGX544_TA_KICK_RUN_VAL);
 	if (scene_per_core(s))
 		err = scene_kick_wait(sdev, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
@@ -2218,6 +2221,67 @@ MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): more of the render's 
 #define SGX544_TA_DPM_0658			0x0658	/* 1 for a render, 0 for a transfer */
 #define SGX544_TA_DPM_0658_RENDER_VAL		1
 #define SGX544_MASTER_4800_B31_FLAG		BIT(31)
+
+/*
+ * A hang's state, read once nothing moves any more (docs/porting/ta-3d-overlap.md,
+ * "The hangs"): which phase stopped, and whether the page count, the DPM's slots
+ * or the microkernel's own count of events is what it waits on.
+ */
+#define SGX544_TA_DPM_STATE_PAGE1	0x0674	/* slot 1's state page (0x062c is slot 0's) */
+/* The microkernel's control block, words (ukernel/cores/sgx544.py, sgx545.py). */
+#define UKCTL_XFER_WORD			0x15	/* the context of the 3D in flight, or 0 */
+#define UKCTL_XR_WAIT_WORD		0x2b	/* b0 the end of the render still to come, b1 the pages freed */
+#define UKCTL_XR_FREE_ACKS_WORD		0x2c	/* pages-freed events since the kick */
+#define UKCTL_XR_FREE_AFTER_END_WORD	0x2d	/* those of them after the render's end */
+#define UKCTL_XR_END_LOG_WORD		0x3c	/* 0x063c as the render's end found it, low half */
+static_assert((UKCTL_XR_END_LOG_WORD + 1) * sizeof(u32) <= sizeof(struct pvrsgx_fw_ta3d_ctl));
+
+static u32 ukctl_word(struct pvrsgx_device *sdev, u32 word)
+{
+	return READ_ONCE(((const u32 *)sdev->fw.cpu[PVRSGX_FW_TA3DCTL])[word]);
+}
+
+/* @then, in us before @now; -1 when it never happened. */
+static s64 hang_us_ago(u64 now, u64 then)
+{
+	return then ? div_s64((s64)(now - then), NSEC_PER_USEC) : -1;
+}
+
+void pvrsgx_ta_hang_log(struct pvrsgx_device *sdev)
+{
+	static const u16 regs[] = {
+		SGX544_TA_DPM_SLOT, SGX544_TA_DPM_STATE_PAGE, SGX544_TA_DPM_STATE_PAGE1,
+		SGX544_TA_DPM_063C, SGX544_TA_DPM_0658, SGX544_TA_DPM_065C,
+		SGX544_TA_DPM_FREE_RANGE, SGX544_TA_DPM_FREE_TAIL, SGX544_TA_DPM_FREE_NEXT,
+		SGX544_TA_DPM_TA_THRESH, SGX544_TA_DPM_ZLS_THRESH, SGX544_TA_DPM_PDS_THRESH,
+		SGX544_TA_DPM_3D_FREE_HEAD, SGX544_TA_DPM_3D_FREE_PREV, SGX544_TA_DPM_3D_FREE_START,
+		SGX544_TA_DPM_3D_FREE_CTL, SGX544_TA_DPM_HEAD, SGX544_TA_DPM_3D_HEAD,
+		SGX544_TA_DPM_PREV, SGX544_TA_DPM_TAKEN, SGX544_TA_DPM_TAKEN2,
+		SGX544_CR_0A74, SGX544_MASTER_EVENT_STATUS,
+	};
+	const struct pvrsgx_overlap *ovl = &sdev->ovl;
+	u64 now = ktime_get_ns();
+	char line[ARRAY_SIZE(regs) * sizeof(" 0000=00000000")];
+	int n = 0;
+
+	if (sdev->family->core != PVRSGX_CORE_SGX544)
+		return;
+	for (u32 i = 0; i < ARRAY_SIZE(regs); i++)
+		n += scnprintf(line + n, sizeof(line) - n, " %04x=%08x", regs[i],
+			       sgx_rd(sdev, regs[i]));
+	drm_err(&sdev->base, "hang: regs%s\n", line);
+	drm_err(&sdev->base,
+		"hang: microkernel 3D context 0x%08x waits 0x%x, pages-freed events %u (%u after the end), end found 0x%08x\n",
+		ukctl_word(sdev, UKCTL_XFER_WORD), ukctl_word(sdev, UKCTL_XR_WAIT_WORD),
+		ukctl_word(sdev, UKCTL_XR_FREE_ACKS_WORD),
+		ukctl_word(sdev, UKCTL_XR_FREE_AFTER_END_WORD),
+		ukctl_word(sdev, UKCTL_XR_END_LOG_WORD));
+	drm_err(&sdev->base,
+		"hang: scene %llu, overlapped %llu deferred %llu held %llu, 3D stage waiting %d; us ago: list loaded %lld, TA kicked %lld, 3D kicked %lld, last done %lld\n",
+		sgx544_ta_scene_seq, ovl->overlapped, ovl->deferred, ovl->held, !!READ_ONCE(ovl->pending),
+		hang_us_ago(now, ovl->list_load_ns), hang_us_ago(now, ovl->ta_kick_ns),
+		hang_us_ago(now, ovl->kick_3d_ns), hang_us_ago(now, ovl->done_ns));
+}
 
 /* b0's steps: the scene's DPM state over to the 3D's context. */
 static int scene_dpm_move(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta, u32 pd)

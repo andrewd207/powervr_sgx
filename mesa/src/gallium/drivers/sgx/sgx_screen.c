@@ -736,7 +736,8 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
     * binary bytes, sgx_tex_snorm): with the native integers (sgx_glsl130) */
    if ((usage & PIPE_BIND_SAMPLER_VIEW) &&
        (sgx_tex_float_planes(format) || sgx_tex_snorm(format)) &&
-       format != PIPE_FORMAT_R32_FLOAT && !sgx_glsl130())
+       format != PIPE_FORMAT_R32_FLOAT && !sgx_glsl130() &&
+       !(sgx_screen(pscreen)->core->usse == SGX_USSE2 && sgx544_tex_is_float(format)))
       return false;
    /* 16- and 10-bit integers widened to words: with the native integers,
     * one sample */
@@ -747,7 +748,8 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    /* RG32 and RGBA32: a read a plane (the compiler's tex_r32x2 / x4), with
     * the native integers */
    if ((usage & PIPE_BIND_SAMPLER_VIEW) && sgx_tex_raw32(format) > 1 &&
-       !sgx_glsl130())
+       !sgx_glsl130() &&
+       !(sgx_screen(pscreen)->core->usse == SGX_USSE2 && sgx544_tex_is_float(format)))
       return false;
    switch (target) {
    case PIPE_BUFFER:

@@ -80,6 +80,14 @@ static const struct {
     {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
    {PIPE_FORMAT_Z24_UNORM_S8_UINT,
     {SGX544_T1_FORMAT_VAL_RGBA8888, SGX544_T3_SELECT_VAL_RGBA, false, false, 4, 1, 1}},
+   {PIPE_FORMAT_R16G16B16A16_FLOAT,
+    {SGX544_T1_FORMAT_VAL_F16X4, SGX544_T3_SELECT_VAL_RGBA, false, false, 8, 1, 1}},
+   {PIPE_FORMAT_L16A16_FLOAT,
+    {SGX544_T1_FORMAT_VAL_F16F16, SGX544_T3_SELECT_VAL_L_TO_RGB_A, false, false, 4, 1, 1}},
+   {PIPE_FORMAT_L16_FLOAT,
+    {SGX544_T1_FORMAT_VAL_F16, SGX544_T3_SELECT_VAL_L_TO_RGB_A1, false, false, 2, 1, 1}},
+   {PIPE_FORMAT_A16_FLOAT,
+    {SGX544_T1_FORMAT_VAL_F16, SGX544_T3_SELECT_VAL_A_ALONE, false, false, 2, 1, 1}},
    {PIPE_FORMAT_ETC1_RGB8,
     {SGX544_T1_FORMAT_VAL_ETC1, SGX544_T3_SELECT_VAL_RGBA, true, false, 8, ETC1_BLOCK_TEXELS,
      ETC1_BLOCK_TEXELS}},
@@ -123,6 +131,13 @@ bool
 sgx544_tex_is_z24(enum pipe_format format)
 {
    return format == PIPE_FORMAT_Z24X8_UNORM || format == PIPE_FORMAT_Z24_UNORM_S8_UINT;
+}
+
+bool
+sgx544_tex_is_float(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_R16G16B16A16_FLOAT || format == PIPE_FORMAT_L16A16_FLOAT ||
+          format == PIPE_FORMAT_L16_FLOAT || format == PIPE_FORMAT_A16_FLOAT;
 }
 
 bool

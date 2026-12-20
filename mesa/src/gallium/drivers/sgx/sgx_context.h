@@ -208,6 +208,8 @@ struct sgx_usse2_spec {
     * (nir_lower_tex's lower_srgb), and the units whose texel's channel order is
     * not the colour's (sgx544_tex_raw_is_colour: the compiler's tex_bgra bit) */
    uint32_t srgb, not_bgra;
+   /* the units bound to a half-float texture: read as F32 (sgx_compile_options.tex_float) */
+   uint32_t tex_float;
    /* the units bound to a 24-bit depth texture, sampled as its four bytes (sgx544_tex_format) and
     * turned back into the depth in the shader (lower_z24_unpack), and each such unit's compare
     * function when it is sampled for a compare: PIPE_FUNC + 1, 0 none (lower_shadow_in_shader) */

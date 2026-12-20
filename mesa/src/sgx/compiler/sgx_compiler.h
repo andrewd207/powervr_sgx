@@ -372,6 +372,9 @@ struct sgx_compile_options {
     * draw's front winding is clockwise (gallium's front_ccw false), as the SGX545's sa[front_sa]
     * says it per draw */
    bool front_face_invert;
+   /* USSE2: the units holding half-float texels (one bit a unit): every read of the program is
+    * then a dependent one, and these units' return F32, never the packed bytes */
+   uint32_t tex_float;
    unsigned dep_state_sa_base;
    uint64_t dep_smp_xor;
    /* probes of a dependent read's result: dep_raw_on writes the raw bits of the register dep_raw_k past the

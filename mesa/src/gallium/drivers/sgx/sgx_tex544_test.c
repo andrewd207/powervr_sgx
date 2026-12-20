@@ -547,6 +547,13 @@ test_z24(void)
    CHECK(sgx544_tex_is_z24(PIPE_FORMAT_Z24X8_UNORM) && sgx544_tex_is_z24(PIPE_FORMAT_Z24_UNORM_S8_UINT) &&
          !sgx544_tex_is_z24(PIPE_FORMAT_B8G8R8A8_UNORM), "which formats are 24-bit depth");
    CHECK(sgx544_tex_bgr_order(PIPE_FORMAT_Z24X8_UNORM), "Z24 reads as B, G, R, A");
+   CHECK(sgx544_tex_format(PIPE_FORMAT_R16G16B16A16_FLOAT, &f) && f.unit_bytes == 8 &&
+         sgx544_tex_format(PIPE_FORMAT_L16A16_FLOAT, &f) && f.unit_bytes == 4 &&
+         sgx544_tex_format(PIPE_FORMAT_L16_FLOAT, &f) && f.unit_bytes == 2 &&
+         sgx544_tex_format(PIPE_FORMAT_A16_FLOAT, &f) && f.unit_bytes == 2,
+         "the half-float texel sizes");
+   CHECK(sgx544_tex_is_float(PIPE_FORMAT_R16G16B16A16_FLOAT) &&
+         !sgx544_tex_is_float(PIPE_FORMAT_B8G8R8A8_UNORM), "which formats are half floats");
    near.min_img_filter = near.mag_img_filter = PIPE_TEX_FILTER_NEAREST;
    near.min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
    view.u.tex.last_level = 4;

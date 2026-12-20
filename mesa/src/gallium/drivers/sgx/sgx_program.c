@@ -6645,6 +6645,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.split_phases = false;
       if (nir->info.stage == MESA_SHADER_FRAGMENT)
          opts.blend = ctx->usse2_spec.blend;
+      opts.tex_float = ctx->usse2_spec.tex_float;
       opts.front_face_invert = ctx->usse2_spec.face_invert;
    }
    if (sgx_compile(nir, &opts, &vary, &out)) {
@@ -7288,8 +7289,8 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
 #define SGX_SPEC_BLEND_WORDS 9u
-/* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert) */
-#define SGX_SPEC_FLAG_WORDS  4u
+/* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert, tex_float) */
+#define SGX_SPEC_FLAG_WORDS  5u
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 /* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
@@ -7326,6 +7327,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->not_bgra;
    key[n_key++] = spec->points;
    key[n_key++] = spec->face_invert;
+   key[n_key++] = spec->tex_float;
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
       key[n_key++] = spec->swz[u];
    key[n_key++] = spec->zunpack;
@@ -7414,6 +7416,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->not_bgra;
    shape[n++] = spec->points;
    shape[n++] = spec->face_invert;
+   shape[n++] = spec->tex_float;
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
       shape[n++] = spec->swz[u];
    shape[n++] = spec->zunpack;
@@ -7553,14 +7556,14 @@ sgx544_blend_options(const struct sgx_context *ctx, struct sgx2_blend *b)
  * texture fetch). */
 static void
 sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
-                 uint32_t *srgb, uint32_t *not_bgra, uint16_t *swz,
+                 uint32_t *srgb, uint32_t *not_bgra, uint32_t *tex_float, uint16_t *swz,
                  uint32_t *zunpack, uint8_t compare[SGX_SPEC_TEX_UNITS])
 {
    const nir_shader *nir = so->nir;
-   uint32_t s = 0, nb = 0, z = 0;
+   uint32_t s = 0, nb = 0, z = 0, fl = 0;
    unsigned unit;
 
-   *srgb = *not_bgra = *zunpack = 0;
+   *srgb = *not_bgra = *zunpack = *tex_float = 0;
    memset(compare, 0, SGX_SPEC_TEX_UNITS * sizeof(*compare));
    memset(swz, 0, PIPE_MAX_SAMPLERS * sizeof(*swz));
    if (!nir || (nir->info.stage != MESA_SHADER_FRAGMENT && nir->info.stage != MESA_SHADER_VERTEX))
@@ -7581,6 +7584,8 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
          continue;
       if (util_format_is_srgb(v->format))
          s |= 1u << unit;
+      if (sgx544_tex_is_float(v->format))
+         fl |= 1u << unit;
       if (!sgx544_tex_raw_is_colour(v->format))
          nb |= 1u << unit;
       sgx544_tex_view_swizzle(v->format, view_swz, &swz[unit]);
@@ -7594,6 +7599,7 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
    }
    *srgb = s;
    *not_bgra = nb;
+   *tex_float = fl;
    *zunpack = z;
 }
 
@@ -7896,10 +7902,11 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       spec.face_invert =
          BITSET_TEST(so->nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE) &&
          !(ctx->rasterizer && ctx->rasterizer->base.front_ccw);
-      sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, spec.swz, &spec.zunpack, spec.compare);
+      sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, &spec.tex_float, spec.swz,
+                      &spec.zunpack, spec.compare);
    } else {
       spec.points = ctx->prim544 == SGXWS_POINTS && so->writes_psize;
-      sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, spec.swz,
+      sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, &spec.tex_float, spec.swz,
                       &spec.zunpack, spec.compare);
    }
 

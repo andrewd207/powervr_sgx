@@ -5699,6 +5699,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       sgx_fail(c, "USSE2: more than %u dependent reads", S2_DEP_READS_MAX);
       return;
    }
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && unit < SGX_DEP_TEX_UNITS &&
+       c->opts->tex_float >> unit & 1) {
+      sgx_fail(c, "USSE2: a float cube map (the cube's float return has not run)");
+      return;
+   }
    /* with no words given at all the program is a trial, made again for the draw's textures
     * (the driver compiles at creation, before any texture is bound) */
    static const uint32_t no_words[SGX_DEP_TEX_WORDS];
@@ -5727,7 +5732,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    /* a texel the program does arithmetic on comes back as F32, four registers from the
     * destination; a whole texel that is the colour stays packed U8 (its bytes are moved to o0).
     * 2D reads only: the cube's float return has not run */
-   const bool f32 = vtx ||
+   const bool f32 = vtx || (c->opts->tex_float >> unit & 1) ||
                     (!cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
                             !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&
                             !s2_dep_texel_is_colour(s, tex));
@@ -6000,6 +6005,7 @@ sgx2_pds_merge_pick(const struct sgx_ctx *c, nir_function_impl *impl, struct sgx
    int coord = -1;
 
    if (!c->opts->pds_sample_merge || c->stage != MESA_SHADER_FRAGMENT || c->opts->dep_force ||
+       c->opts->tex_float ||
        c->n_iters < 2 || c->n_iters > S2_ITERS_MAX)
       return NULL;
    nir_foreach_block (blk, impl) {
@@ -11424,7 +11430,7 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
          }
       }
 
-   s.all_dep = c->opts->dep_force || s2_any_computed_coord(impl);
+   s.all_dep = c->opts->dep_force || c->opts->tex_float || s2_any_computed_coord(impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
    s.dep_pa0_ok = s2_no_input_after_tex(impl);
    s2_plan_pds_merge(&s, impl);

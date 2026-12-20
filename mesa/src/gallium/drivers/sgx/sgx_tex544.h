@@ -54,6 +54,11 @@ struct sgx544_tex_fmt {
 #define SGX544_T1_FORMAT_VAL_RGB565      0x05u
 #define SGX544_T1_FORMAT_VAL_LA88        0x07u
 #define SGX544_T1_FORMAT_VAL_RGBA8888    0x0cu
+/* half floats (probable: sgx544-a31.md "Spec answers", Q2): one, two or four halves a texel. Read
+ * by a dependent read that returns F32 (the PDS's packed texel has no room for them), NEAREST only */
+#define SGX544_T1_FORMAT_VAL_F16         0x0bu
+#define SGX544_T1_FORMAT_VAL_F16F16      0x11u
+#define SGX544_T1_FORMAT_VAL_F16X4       0x1bu
 
 /* T3 b28-30: what the channels become (the reading is probable; the values
  * are what the sampler was given) */
@@ -79,6 +84,8 @@ bool sgx544_tex_bgr_order(enum pipe_format format);
 bool sgx544_tex_raw_is_colour(enum pipe_format format);
 /* a 24-bit depth format, sampled as its four bytes and put back together in the shader */
 bool sgx544_tex_is_z24(enum pipe_format format);
+/* whether the format is a half-float one, whose texels a program must read as F32 */
+bool sgx544_tex_is_float(enum pipe_format format);
 
 /* ---- layout ---- */
 

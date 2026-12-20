@@ -1561,6 +1561,34 @@ MODULE_PARM_DESC(sgx544_ovl_load_wait_us, "Bring-up (SGX544 overlap): microsecon
 #define SGX544_OVL_LOAD_WAIT_MAX_US	100000u
 #define SGX544_OVL_LOAD_WAIT_SLACK_US	100u
 
+/* Bring-up: check the free list in memory (scene_list_check(), scene_half_log()). */
+static unsigned int pvrsgx_sgx544_ovl_list_check;
+module_param_named(sgx544_ovl_list_check, pvrsgx_sgx544_ovl_list_check, uint, 0644);
+MODULE_PARM_DESC(sgx544_ovl_list_check, "Bring-up (SGX544 overlap): check the one free list in memory at each hand-over, or with sgx544_pb_halves log where a half's list leaves it (default 0)");
+
+/*
+ * sgx544_pb_halves: follow the links of @ta's half in memory from its first page.
+ * A list as it was loaded has every page of the half, the last one's link the
+ * end marker; a link to the other half is one a 3D's return wrote.
+ */
+static void scene_half_log(struct pvrsgx_device *sdev, const struct pvrsgx_ta_ctx *ta,
+			   const char *when)
+{
+	const u32 *fl = kobj_cpu(ta->pb->freelist);
+	u32 page = ta->first, next = page, n, pages = ta->last - ta->first + 1;
+
+	if (!ta->pb->halves || !READ_ONCE(pvrsgx_sgx544_ovl_list_check))
+		return;
+	for (n = 0; n < pages; n++) {
+		page = next;
+		next = READ_ONCE(fl[page]) & SGX544_TA_PAGE_LOW_MASK;
+		if (next < ta->first || next > ta->last)
+			break;
+	}
+	drm_info(&sdev->base, "ta: half 0x%x-0x%x %s: page 0x%x, %u after the first, links to 0x%x\n",
+		 ta->first, ta->last, when, page, n, next);
+}
+
 /* @r's pages as a new free list, the count 0, loaded into the DPM's TA side. */
 static int scene_list_load(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta,
 			   const struct pvrsgx_pb_range *r, u32 pd)
@@ -1655,6 +1683,7 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	if (ta->live_3d && wait_us)
 		usleep_range(wait_us, wait_us + SGX544_OVL_LOAD_WAIT_SLACK_US);
 	ta_dpm_log(sdev, "loaded");
+	scene_half_log(sdev, ta, "loaded");
 	ta_wr(sdev, SGX544_TA_DPM_SLOT, SGX544_TA_DPM_SLOT_RENDER_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
 	/* The scene's own store and load areas before anything uses them (see above). */
@@ -2393,15 +2422,11 @@ static int scene_dpm_commit(struct pvrsgx_device *sdev, u32 pd, bool render_0658
 }
 
 /*
- * Bring-up (sgx544_ovl_one_list): walk the free list in memory at each hand-over,
+ * sgx544_ovl_list_check, with sgx544_ovl_one_list: walk the free list in memory at each hand-over,
  * where no TA and no 3D runs, from its head to its end. It must reach the end
  * with no page twice and none outside the PB, and the pages not on it must be as
  * many as the DPM counts in use: then no page in use is also free.
  */
-static unsigned int pvrsgx_sgx544_ovl_list_check;
-module_param_named(sgx544_ovl_list_check, pvrsgx_sgx544_ovl_list_check, uint, 0644);
-MODULE_PARM_DESC(sgx544_ovl_list_check, "Bring-up (SGX544 overlap): check the one free list in memory at each hand-over (default 0)");
-
 static void scene_list_check(struct pvrsgx_device *sdev, struct pvrsgx_pb *pb, u32 used)
 {
 	u32 tail = sgx_rd(sdev, SGX544_TA_DPM_HEAD), page = tail & SGX544_TA_PAGE_LOW_MASK;
@@ -2473,6 +2498,7 @@ static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 			 sgx_rd(sdev, SGX544_CORE0_3D_04C0), sgx_rd(sdev, SGX544_CORE1_3D_04C0));
 	}
 	ta_dpm_log(sdev, "after the TA");
+	scene_half_log(sdev, job->transfer.ta, "after the TA");
 	scene_list_look(sdev, job->transfer.ta->pb);
 	pvrsgx_ta_handover(sdev, 0);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,

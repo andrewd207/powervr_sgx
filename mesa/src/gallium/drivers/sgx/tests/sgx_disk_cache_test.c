@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "compiler/glsl_types.h"
@@ -268,7 +269,8 @@ open_screen(struct sgx_screen *screen)
 {
    memset(screen, 0, sizeof(*screen));
    simple_mtx_init(&screen->cache_lock, mtx_plain);
-   screen->disk_cache = disk_cache_create(CACHE_DRIVER, CACHE_BUILD, 0);
+   screen->cache_quiet_ns = INT64_MAX; /* (what is stored stays held) */
+   sgx_disk_cache_attach(screen, disk_cache_create(CACHE_DRIVER, CACHE_BUILD, 0));
 }
 
 /* a cache filled in one process is read in the next: the program comes back for the same options,
@@ -321,6 +323,90 @@ test_filled(const nir_shader *nir)
    sgx_disk_cache_fini(&screen);
    cache = NULL;
 }
+
+/* how a process that stored a program ends */
+enum ending {
+   END_EXIT,         /* exit(), its screen still there */
+   END_FINI,         /* its screen destroyed, then exit() */
+   END_FORKED_CHILD, /* exit(), after a child it forked did so too */
+   END_NOW,          /* _exit(): nothing can be written */
+   ENDINGS,
+};
+
+static const char *const ending_names[ENDINGS] = {
+   "exit", "screen destroyed", "exit after a forked child's", "_exit",
+};
+
+#define CHILD_LIMIT_S 20u
+
+static void
+store_and_end(enum ending ending, const nir_shader *nir)
+{
+   static struct sgx_screen screen;
+   uint64_t code[] = {ending + 1};
+   const struct sgx_shader in = {.n_code = ARRAY_SIZE(code), .code = code};
+   cache_key key;
+
+   alarm(CHILD_LIMIT_S);
+   open_screen(&screen);
+   cache = screen.disk_cache;
+   opts.debug2 = ending + 1; /* (a key of its own) */
+   key_of(nir, key);
+   sgx_disk_cache_store(&screen, key, &in);
+   if (ending == END_FINI)
+      sgx_disk_cache_fini(&screen);
+   if (ending == END_FORKED_CHILD) {
+      const pid_t pid = fork();
+
+      if (!pid) {
+         alarm(CHILD_LIMIT_S);
+         sgx_disk_cache_at_exit();
+         _exit(0);
+      }
+      int status;
+
+      if (waitpid(pid, &status, 0) != pid || status)
+         _exit(1);
+   }
+   if (ending == END_NOW)
+      _exit(0);
+   exit(0);
+}
+
+/* a program is found in the next process however the first ended, but by _exit */
+static void
+test_endings(const nir_shader *nir)
+{
+   for (unsigned e = 0; e < ENDINGS; e++) {
+      static struct sgx_screen screen;
+      struct sgx_shader out;
+      cache_key key;
+      int status = 0;
+
+      fflush(NULL);
+      const pid_t pid = fork();
+
+      if (!pid)
+         store_and_end((enum ending)e, nir);
+      CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && !status, "%s: the process failed (%#x)",
+            ending_names[e], status);
+      open_screen(&screen);
+      cache = screen.disk_cache;
+      opts.debug2 = e + 1;
+      key_of(nir, key);
+      opts.debug2 = 0;
+      memset(&out, 0, sizeof(out));
+
+      const bool found = sgx_disk_cache_load(&screen, key, &out);
+
+      CHECK(found == (e != END_NOW) && (!found || out.code[0] == e + 1), "%s: the program was %s",
+            ending_names[e], found ? "found" : "lost");
+      if (found)
+         sgx_shader_free(&out);
+      sgx_disk_cache_fini(&screen);
+      cache = NULL;
+   }
+}
 #endif
 
 int
@@ -353,6 +439,8 @@ main(void)
    test_environment(nir);
    test_lowerings(nir);
    disk_cache_destroy(cache);
+   /* (first: a fork's child has none of the threads made later) */
+   test_endings(nir);
    test_filled(nir);
    ralloc_free(nir);
    glsl_type_singleton_decref();

@@ -7,14 +7,17 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_serialize.h"
 #include "util/blob.h"
 #include "util/build_id.h"
 #include "util/hex.h"
+#include "util/list.h"
 #include "util/mesa-blake3.h"
 #include "util/os_time.h"
+#include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 
@@ -97,6 +100,52 @@ serializable(const struct nir_shader *nir)
    return true;
 }
 
+/* the screens with a cache, for the process's end */
+static struct list_head cache_screens = {&cache_screens, &cache_screens};
+static simple_mtx_t cache_screens_lock = SIMPLE_MTX_INITIALIZER;
+static bool at_exit_set;
+/* SGX_CACHE_EXIT=0: a process that exits loses what its screens hold, as before */
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_cache_exit, "SGX_CACHE_EXIT", true)
+
+static void release_held(struct sgx_screen *screen);
+
+/* The process ends by exit() or a return from main, and its screens are still there: what they hold
+ * goes to the disk first. (Not the screens a fork's child has of its parent: their writer is the
+ * parent's thread) */
+void
+sgx_disk_cache_at_exit(void)
+{
+   simple_mtx_lock(&cache_screens_lock);
+   list_for_each_entry(struct sgx_screen, screen, &cache_screens, cache_link) {
+      if (screen->cache_pid != getpid())
+         continue;
+      simple_mtx_lock(&screen->cache_lock);
+      const bool held = screen->cache_held != NULL;
+
+      release_held(screen);
+      simple_mtx_unlock(&screen->cache_lock);
+      if (held)
+         disk_cache_wait_for_idle(screen->disk_cache);
+   }
+   simple_mtx_unlock(&cache_screens_lock);
+}
+
+/* (after disk_cache_create, whose queue registers a handler that ends its thread with the writes it has
+ * not begun: the last registered runs first) */
+void
+sgx_disk_cache_attach(struct sgx_screen *screen, struct disk_cache *cache)
+{
+   screen->disk_cache = cache;
+   if (!cache)
+      return;
+   screen->cache_pid = getpid();
+   simple_mtx_lock(&cache_screens_lock);
+   list_addtail(&screen->cache_link, &cache_screens);
+   if (!at_exit_set && debug_get_option_sgx_cache_exit())
+      at_exit_set = !atexit(sgx_disk_cache_at_exit);
+   simple_mtx_unlock(&cache_screens_lock);
+}
+
 void
 sgx_disk_cache_init(struct sgx_screen *screen)
 {
@@ -116,7 +165,7 @@ sgx_disk_cache_init(struct sgx_screen *screen)
    _mesa_blake3_update(&h, build_id_data(note), build_id_length(note));
    _mesa_blake3_final(&h, hash);
    _mesa_blake3_format(id, hash);
-   screen->disk_cache = disk_cache_create(screen->name, id, sgx_drv_debug);
+   sgx_disk_cache_attach(screen, disk_cache_create(screen->name, id, sgx_drv_debug));
 #endif
 }
 
@@ -281,6 +330,11 @@ sgx_disk_cache_frame(struct sgx_screen *screen)
 void
 sgx_disk_cache_fini(struct sgx_screen *screen)
 {
+   if (screen->disk_cache) {
+      simple_mtx_lock(&cache_screens_lock);
+      list_del(&screen->cache_link);
+      simple_mtx_unlock(&cache_screens_lock);
+   }
    simple_mtx_lock(&screen->cache_lock);
    release_held(screen);
    simple_mtx_unlock(&screen->cache_lock);

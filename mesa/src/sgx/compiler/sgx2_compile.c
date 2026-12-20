@@ -5483,7 +5483,9 @@ s2_mem_reg(struct s2_ctx *s, const nir_src *src, unsigned comp)
 }
 
 /* a load or store of one dword at base + 4 x offset (with moe: usse2-isa.md "Loads and stores from
- * a pixel task"), the form a vertex task ran with too (SGX_VS_PROBE, 2026-12-20) */
+ * a pixel task"), the form a vertex task ran with too (SGX_VS_PROBE, 2026-12-20). Not in an
+ * invalid instance: vertices run four at a time, and in the places a draw's last group leaves empty the
+ * address is whatever the registers held; a capture of 369 vertices stopped the TA there */
 static struct s2_ins *
 s2_mem_word(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref base, unsigned offset)
 {
@@ -5493,6 +5495,7 @@ s2_mem_word(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref base, unsigne
    i->in.size = S2_LDST_SIZE_VAL_DWORD;
    i->in.rpt = S2_SPILL_RPT;
    i->in.moe = true;
+   i->in.skipinv = true;
    i->src[0] = base;
    i->src[1] = s2_ref(S2_IMM, offset);
    return i;
@@ -5530,7 +5533,10 @@ s2_emit_load_global(struct s2_ctx *s, nir_intrinsic_instr *in, struct s2_val *v)
       ld->dst = s2_vref(v->n, k);
    }
    /* (the wait orders what reads the registers after the loads: s2_sched's fences) */
-   s2_add(s, SGX2_ISA_OPC_WDF)->in.drc = S2_SPILL_DRC;
+   struct s2_ins *w = s2_add(s, SGX2_ISA_OPC_WDF);
+
+   w->in.drc = S2_SPILL_DRC;
+   w->in.skipinv = true;
 }
 
 static void

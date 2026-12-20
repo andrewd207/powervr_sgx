@@ -2474,6 +2474,72 @@ TEST_F(sgx2_compile_test, texture_dependent_read_colour_with_constant_alpha_nou8
 }
 
 /*
+ * fs_dep's coordinate (sm_jelly's caustics read alone, after the varying forms): each component a
+ * multiply-add of its own register of the varying pair, one masked fma a lane. Each fma reads only
+ * the register its written lane reads (s2_pa_reuse_extent), so the coordinate takes the varying's
+ * dead pa pair in place and the smp reads it there: no copy into the read's pair.
+ * SGX_COMPILER_DEBUG2=nofmalanes counts each fma as reading the whole pair: x goes past the pair
+ * and is copied back under y, a word more.
+ */
+#define FS_DEP_SCALE_X   (1.0f / 24.0f)
+#define FS_DEP_SCALE_Y   (1.0f / 48.0f)
+#define FS_DEP_OFFSET_X  0.3f
+#define FS_DEP_OFFSET_Y  0.7f
+#define FS_DEP_ALPHA     0.6f
+#define FS_DEP_WORDS     8u /* the phase word, the two fmas, smp, wdf, the alpha's and and or, o0 */
+
+class sgx2_fs_dep_test : public sgx2_compile_test {
+ protected:
+   std::string build(uint64_t debug2)
+   {
+      static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+         {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+      };
+      nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+      nir_variable *smp = var(nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+      extra_opts.debug2 = debug2;
+      extra_opts.tex_bgra = 1;
+      extra_opts.cheap_colour = true;
+      extra_opts.sec_sa = true;
+      extra_opts.hoist_uniforms = true;
+      extra_opts.dep_state_sa = true;
+      extra_opts.dep_pa0 = true;
+      extra_opts.uniform_immediates = true;
+      extra_opts.dep_tex_mask = 1;
+      extra_opts.dep_tex_words = words;
+      nir_def *v = nir_load_var(&b, uv);
+      nir_def *cx = nir_ffma(&b, nir_channel(&b, v, 0), nir_imm_float(&b, FS_DEP_SCALE_X),
+                             nir_imm_float(&b, FS_DEP_OFFSET_X));
+      nir_def *cy = nir_ffma(&b, nir_channel(&b, v, 1), nir_imm_float(&b, FS_DEP_SCALE_Y),
+                             nir_imm_float(&b, FS_DEP_OFFSET_Y));
+      nir_def *t = tex_of(b, smp, nir_vec2(&b, cx, cy));
+      colour(nir_vec4(&b, nir_channel(&b, t, 0), nir_channel(&b, t, 1), nir_channel(&b, t, 2),
+                      nir_imm_float(&b, FS_DEP_ALPHA)));
+      EXPECT_TRUE(compile()) << out.log;
+      return text();
+   }
+};
+
+TEST_F(sgx2_fs_dep_test, coordinate_over_its_varying_pair)
+{
+   std::string s = build(0);
+
+   EXPECT_NE(s.find("smp.2d pa0, pa0, "), std::string::npos) << s;
+   EXPECT_EQ(s.find("or pa0, pa2"), std::string::npos) << s;
+   EXPECT_EQ(out.n_code, FS_DEP_WORDS) << s;
+}
+
+TEST_F(sgx2_fs_dep_test, nofmalanes_copies_the_coordinate)
+{
+   std::string s = build(SGX_DBG2_NO_FMA_LANES);
+
+   EXPECT_NE(s.find("or pa0, pa2"), std::string::npos) << s;
+   EXPECT_EQ(out.n_code, FS_DEP_WORDS + 1) << s;
+}
+
+/*
  * A discarding program's two phases (sgx2_compile.c, above s2_finish; the stock driver's
  * layout on the SGX544): phas.i naming phase 1 with the temporaries and wait 1, phase 0
  * up to the keep test into p1, (p1) atst8 pa0, pa0 [end] on two sa words, the feedback
@@ -5374,6 +5440,11 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
 #define JELLY_DRV_NO_NOP_WORDS 19u
 #define JELLY_DRV_WDF_NOSCHED "wdf [nosched]"
 #define JELLY_DRV_SMP_NOP "nop [nosched]"
+/* the caustics read: its coordinate in r0-r1 under its F32 texel, in the texel's bank (slower on the
+ * tablet over vWorld's dead pa, s2_emit_dep_tex); with depcoordpa over that pa pair, written by the
+ * two masked fmas that read it (each reads one register of the pair, s2_pa_reuse_extent) */
+#define JELLY_DRV_SMP "smp.2d r0, r0"
+#define JELLY_DRV_SMP_DEP_COORD_PA "smp.2d r0, pa0"
 #define JELLY_DRV_NODEPTEMPS_PA 20u
 #define JELLY_DRV_FRESNEL_PA ", pa3, #0"
 #define JELLY_DRV_FRESNEL_FMA "fma r0.y"
@@ -5449,7 +5520,7 @@ TEST_F(sgx2_jelly_driver_test, window_is_20)
 {
    std::string s = compile_driver_form(0, 0);
 
-   EXPECT_EQ(count_of(s, "smp.2d r0, r0"), 1u) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_SMP), 1u) << s;
    EXPECT_EQ(count_of(s, JELLY_DRV_SMP_NOP), 0u) << s;
    EXPECT_EQ(count_of(s, "r120"), 0u) << s;
    EXPECT_EQ(out.n_pa, JELLY_DRV_PA) << s;
@@ -5460,6 +5531,30 @@ TEST_F(sgx2_jelly_driver_test, window_is_20)
    /* the texel normalised by its state (T3 b31): no scale */
    EXPECT_EQ(out.n_code, JELLY_DRV_UNORM_WORDS) << s;
    EXPECT_FALSE(has_scale_literal()) << s;
+}
+
+/* depcoordpa: the coordinate words read one register each of vWorld's pa pair, so the coordinate
+ * may go over it; the same window and words (slower on the tablet). With nofmalanes as well, each
+ * reads the whole pair and the coordinate stays under the texel */
+TEST_F(sgx2_jelly_driver_test, depcoordpa_coordinate_over_vworld)
+{
+   std::string s = compile_driver_form(0, SGX_DBG2_DEP_COORD_PA);
+
+   EXPECT_EQ(count_of(s, JELLY_DRV_SMP_DEP_COORD_PA), 1u) << s;
+   EXPECT_EQ(count_of(s, JELLY_DRV_SMP), 0u) << s;
+   EXPECT_EQ(out.n_pa, JELLY_DRV_PA) << s;
+   EXPECT_EQ(out.n_code, JELLY_DRV_UNORM_WORDS) << s;
+   EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
+}
+
+TEST_F(sgx2_jelly_driver_test, depcoordpa_nofmalanes_coordinate_under_the_texel)
+{
+   std::string s = compile_driver_form(0, SGX_DBG2_DEP_COORD_PA | SGX_DBG2_NO_FMA_LANES);
+
+   EXPECT_EQ(count_of(s, JELLY_DRV_SMP), 1u) << s;
+   EXPECT_EQ(out.n_pa, JELLY_DRV_PA) << s;
+   EXPECT_EQ(out.n_code, JELLY_DRV_UNORM_WORDS) << s;
+   EXPECT_LE(window(), JELLY_DRV_WINDOW_MAX) << s;
 }
 
 /* the default: vFresnel.r's square reads pa3 through the fma's lane select (lane 0's .vy) and the
@@ -5531,10 +5626,11 @@ TEST_F(sgx2_jelly_driver_test, depscale_scales_the_texel)
 
 /* SGX_COMPILER_DEBUG2=nofourcost: the internal registers' form wins on words: the coordinate in
  * pa0-1 (vWorld's, dead by then), the texel into r0-r3, the sums four-lane in i0-i2 and the
- * wait's h11 (no reschedule) set as the word after it writes an internal register */
+ * wait's h11 (no reschedule) set as the word after it writes an internal register
+ * (depcoordpa: the coordinate over vWorld's pa, as this form was written) */
 TEST_F(sgx2_jelly_driver_test, nofourcost_takes_the_internal_registers)
 {
-   std::string s = compile_driver_form(0, SGX_DBG2_NO_FOUR_COST | JELLY_DRV_SCALED);
+   std::string s = compile_driver_form(0, SGX_DBG2_NO_FOUR_COST | JELLY_DRV_SCALED | SGX_DBG2_DEP_COORD_PA);
 
    EXPECT_EQ(count_of(s, "smp.2d r0, pa0"), 1u) << s;
    EXPECT_EQ(count_of(s, JELLY_DRV_SMP_NOP), 0u) << s;

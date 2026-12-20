@@ -475,6 +475,12 @@ enum sgx_debug2 {
     * (selb, l21) too */
    SGX_DBG2_VS_VY_A = BITFIELD64_BIT(22),
    SGX_DBG2_VS_VY_B = BITFIELD64_BIT(23),
+   /* USSE2: dead-pa reuse counts an fma's source as its whole pair, as before, not the registers
+    * its written lanes read (s2_pa_reuse_extent) */
+   SGX_DBG2_NO_FMA_LANES = BITFIELD64_BIT(24),
+   /* USSE2: a dependent read's coordinate may go to dead pa when its texel comes back in
+    * temporaries (slower on the tablet: s2_emit_dep_tex) */
+   SGX_DBG2_DEP_COORD_PA = BITFIELD64_BIT(25),
 };
 
 static inline bool

@@ -8604,6 +8604,10 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: a vertex program's fma reads a pair's second register through srca's lane select too (a probe; pixel programs only by default)"},
    {"vsvyb", SGX_DBG2_VS_VY_B,
     "USSE2: a vertex program's fma reads a pair's second register through srcb's lane select too (a probe; pixel programs only by default)"},
+   {"nofmalanes", SGX_DBG2_NO_FMA_LANES,
+    "USSE2: dead-pa reuse counts an fma's source as its whole pair, as before, not only the registers its written lanes read"},
+   {"depcoordpa", SGX_DBG2_DEP_COORD_PA,
+    "USSE2: a dependent read's coordinate may go to dead pa when its texel comes back in temporaries (slower on the tablet), not only to temporaries"},
    DEBUG_NAMED_VALUE_END,
 };
 

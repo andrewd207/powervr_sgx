@@ -7129,3 +7129,202 @@ TEST_F(sgx2_iregs_order_test, the_word_before_an_internal_write_is_held)
    const std::string s = text();
    EXPECT_GT(internal_writes_held(s), 0u) << s;
 }
+
+/* does the line read register reg in its source operands (after the first
+ * comma; a pair operand names its base register)? */
+static bool
+line_reads_reg(const std::string &line, unsigned reg)
+{
+   size_t at = line.find(',');
+   if (at == std::string::npos)
+      return false;
+   for (at++; at < line.size(); at++) {
+      if (line[at] != 'r' || at + 1 >= line.size() ||
+          !isdigit((unsigned char)line[at + 1]))
+         continue;
+      char *end;
+      unsigned long n = strtoul(line.c_str() + at + 1, &end, 10);
+      if (n == reg)
+         return true;
+      at = (size_t)(end - line.c_str()) - 1;
+   }
+   return false;
+}
+
+/* dEQP dynamic loop subscript write: tmp[i] = coords.x in a loop with a
+ * uniform bound, coords rotating each trip. A loop-carried value read before
+ * it is written must live across the back branch, so no constant inside the
+ * loop may overwrite its register; and the in-place swizzled multiply must
+ * copy the source component it overwrites aside before writing that pair. */
+TEST_F(sgx2_compile_test, dynamic_loop_vector_write)
+{
+   nir_variable *vc = varying("v_coords", 4, VARYING_SLOT_VAR0);
+   nir_variable *ui_four = var(nir_var_uniform, glsl_int_type(), "ui_four", -1);
+   nir_variable *coords = nir_local_variable_create(b.impl, glsl_vec4_type(), "coords");
+   nir_variable *tmp = nir_local_variable_create(b.impl, glsl_vec4_type(), "tmp");
+   nir_variable *i = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+   nir_variable *res = nir_local_variable_create(b.impl, glsl_float_type(), "res");
+   nir_store_var(&b, coords, nir_load_var(&b, vc), 0xf);
+   nir_store_var(&b, i, nir_imm_int(&b, 0), 1);
+   nir_push_loop(&b);
+   nir_def *n = nir_load_var(&b, i);
+   nir_push_if(&b, nir_ige(&b, n, nir_load_var(&b, ui_four)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_def *c = nir_load_var(&b, coords);
+   nir_def *ins = nir_vector_insert(&b, nir_load_var(&b, tmp), nir_channel(&b, c, 0), n);
+   nir_store_var(&b, tmp, ins, 0xf);
+   nir_store_var(&b, coords, nir_fmul(&b, nir_swizzle(&b, c, (unsigned[]){1, 2, 3, 0}, 4),
+                                      nir_imm_float(&b, 0.5f)), 0xf);
+   nir_store_var(&b, i, nir_iadd_imm(&b, n, 1), 1);
+   nir_pop_loop(&b, NULL);
+   nir_def *t = nir_load_var(&b, tmp);
+   nir_def *r = nir_imm_float(&b, 0.0f);
+   for (unsigned k = 0; k < 4; k++)
+      r = nir_fadd(&b, r, nir_channel(&b, t, k));
+   nir_store_var(&b, res, r, 1);
+   nir_def *rr = nir_load_var(&b, res);
+   colour(nir_vec4(&b, rr, rr, rr, nir_imm_float(&b, 1.0f)));
+   ASSERT_TRUE(compile()) << out.log;
+
+   std::string txt = text();
+   std::vector<std::string> lines = text_lines(txt);
+   int br = -1, off = 0;
+   for (unsigned k = 0; k < lines.size(); k++)
+      if (sscanf(lines[k].c_str(), "br #%d", &off) == 1 && off < 0) {
+         br = (int)k;
+         break;
+      }
+   ASSERT_GE(br, 0) << txt;
+   int head = br + 1 + off;
+   ASSERT_GE(head, 0) << txt;
+   ASSERT_LT(head, br) << txt;
+
+   /* no constant inside the loop overwrites the loop-carried tmp register
+    * pair that the select chain's fma writes */
+   bool tmp_reg[REGISTER_COUNT] = {0}, limm_reg[REGISTER_COUNT] = {0};
+   for (int k = head; k <= br; k++) {
+      unsigned d;
+      if (sscanf(lines[k].c_str(), "fma r%u", &d) == 1 && d < REGISTER_COUNT) {
+         tmp_reg[d] = true;
+         if (d + 1 < REGISTER_COUNT)
+            tmp_reg[d + 1] = true;
+      }
+      if (sscanf(lines[k].c_str(), "limm r%u", &d) == 1 && d < REGISTER_COUNT)
+         limm_reg[d] = true;
+   }
+   bool overlap = false;
+   for (unsigned k = 0; k < REGISTER_COUNT; k++)
+      overlap |= tmp_reg[k] && limm_reg[k];
+   EXPECT_FALSE(overlap) << txt;
+
+   /* the coords registers are the pa copies before the loop; the first
+    * multiply writing one of them in the loop is the rotate, and no later
+    * instruction in the loop body may read the pair it has just written */
+   bool coords_reg[REGISTER_COUNT] = {0};
+   bool any_coords = false;
+   for (int k = 0; k < head; k++) {
+      unsigned d, p;
+      if (sscanf(lines[k].c_str(), "or r%u, pa%u, #0", &d, &p) == 2 &&
+          d < REGISTER_COUNT) {
+         coords_reg[d] = true;
+         any_coords = true;
+      }
+   }
+   ASSERT_TRUE(any_coords) << txt;
+   unsigned rot = 0;
+   int rot_at = -1;
+   for (int k = head; k <= br; k++) {
+      unsigned d;
+      if (sscanf(lines[k].c_str(), "fmul r%u,", &d) == 1 && d < REGISTER_COUNT &&
+          coords_reg[d]) {
+         rot = d;
+         rot_at = k;
+         break;
+      }
+   }
+   ASSERT_GE(rot_at, 0) << txt;
+   bool hazard = false;
+   for (int k = rot_at + 1; k <= br; k++)
+      hazard |= line_reads_reg(lines[k], rot) || line_reads_reg(lines[k], rot + 1);
+   EXPECT_FALSE(hazard) << txt;
+}
+
+/* in the body of a program's one loop (past its break, up to the branch back) no word reads r0, the
+ * x of the vector the loop carries, once a word has written it */
+static void
+expect_x_not_read_after_write(const std::string &t)
+{
+   size_t at = t.find("(p0) br"), end = t.find("br #-");
+   ASSERT_NE(at, std::string::npos) << t;
+   ASSERT_NE(end, std::string::npos) << t;
+   bool written = false;
+   for (at = t.find('\n', at) + 1; at < end; at = t.find('\n', at) + 1) {
+      const std::string line = t.substr(at, t.find('\n', at) - at);
+      const size_t sp = line.find(' '), comma = line.find(',');
+      if (sp == std::string::npos || comma == std::string::npos)
+         continue;
+      const std::string srcs = line.substr(comma + 1) + " ";
+      for (size_t r = srcs.find(" r0"); r != std::string::npos; r = srcs.find(" r0", r + 1))
+         EXPECT_FALSE(written && !isdigit((unsigned char)srcs[r + 3]))
+            << "r0 read after the body wrote it: " << line << "\n" << t;
+      if (line.substr(sp + 1, 2) == "r0" && !isdigit((unsigned char)line[sp + 3]))
+         written = true;
+   }
+   EXPECT_TRUE(written) << "c is not in r0\n" << t;
+}
+
+/*
+ * c = op(c.yzwx) in a loop NIR could not unroll, for each kind of word the selection makes a vector
+ * of: the pair arithmetic, the multiply-add, the one-channel functions and floor. c stays in the
+ * register the loop carries, so the channel a word wrote must not be read by a later one
+ * (s2_alu_reads_own_reg). The check: in the loop's body no word reads r0 (c.x) once a word has
+ * written it. (The counter runs to y.x trips, so usse_sim.py can run one or more of them.)
+ */
+#define ROTATE_LOOP_TEST(NAME, SWIZZLE, VALUE)                                                     \
+   TEST_F(sgx2_compile_test, loop_register_rotated_by_##NAME)                                      \
+   {                                                                                               \
+      nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);                                        \
+      nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);                                        \
+      nir_variable *cv = nir_local_variable_create(b.impl, glsl_vec4_type(), "c");                 \
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_float_type(), "i");                \
+      nir_def *vx = nir_load_var(&b, x), *vy = nir_load_var(&b, y);                                \
+      nir_store_var(&b, cv, vx, 0xf);                                                              \
+      nir_store_var(&b, iv, nir_imm_float(&b, 0.0f), 1);                                           \
+      nir_push_loop(&b);                                                                           \
+      nir_def *i = nir_load_var(&b, iv);                                                           \
+      nir_push_if(&b, nir_fge(&b, i, nir_channel(&b, vy, 0)));                                     \
+      nir_jump(&b, nir_jump_break);                                                                \
+      nir_pop_if(&b, NULL);                                                                        \
+      static const unsigned rotate[] = SWIZZLE;                                                    \
+      nir_def *c = nir_load_var(&b, cv);                                                           \
+      nir_def *r = nir_swizzle(&b, c, rotate, 4);                                                  \
+      nir_def *k = nir_channel(&b, vy, 1), *m = nir_channel(&b, vy, 2);                            \
+      (void)k, (void)m, (void)c;                                                                   \
+      nir_store_var(&b, cv, VALUE, 0xf);                                                           \
+      nir_store_var(&b, iv, nir_fadd_imm(&b, i, 1.0), 1);                                          \
+      nir_pop_loop(&b, NULL);                                                                      \
+      colour(nir_load_var(&b, cv));                                                                \
+      ASSERT_TRUE(compile()) << out.log;                                                           \
+      expect_x_not_read_after_write(text());                                                       \
+   }
+
+#define YZWX {1, 2, 3, 0}
+#define WXYZ {3, 0, 1, 2}
+#define YXWZ {1, 0, 3, 2}
+ROTATE_LOOP_TEST(add, YZWX, nir_fadd(&b, r, k))
+ROTATE_LOOP_TEST(sub, YZWX, nir_fsub(&b, k, r))
+ROTATE_LOOP_TEST(min, YZWX, nir_fmin(&b, r, k))
+ROTATE_LOOP_TEST(max, YZWX, nir_fmax(&b, r, k))
+ROTATE_LOOP_TEST(multiply_add, YZWX, nir_ffma(&b, r, nir_replicate(&b, k, 4), nir_replicate(&b, m, 4)))
+ROTATE_LOOP_TEST(addend, YZWX, nir_ffma(&b, nir_replicate(&b, k, 4), nir_replicate(&b, m, 4), r))
+ROTATE_LOOP_TEST(reciprocal, YZWX, nir_frcp(&b, r))
+ROTATE_LOOP_TEST(reciprocal_in_pair, YXWZ, nir_frcp(&b, r))
+ROTATE_LOOP_TEST(exponent, WXYZ, nir_fexp2(&b, nir_fneg(&b, r)))
+ROTATE_LOOP_TEST(floor, YZWX, nir_ffloor(&b, r))
+ROTATE_LOOP_TEST(fraction, YZWX, nir_ffract(&b, r))
+ROTATE_LOOP_TEST(itself_and_itself, YZWX, nir_fmul(&b, r, c))
+#undef ROTATE_LOOP_TEST
+#undef YZWX
+#undef WXYZ
+#undef YXWZ

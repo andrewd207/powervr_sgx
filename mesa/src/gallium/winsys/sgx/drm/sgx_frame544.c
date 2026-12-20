@@ -412,7 +412,11 @@ sgx544_primary_sampled(uint32_t task_w0, const struct sgx544_sample *s, unsigned
          douti_movs = SGX544_PDS_RAW_DOUTI_SAMPLE_FIRST_F16;
          doutt_movs = SGX544_PDS_RAW_DOUTT_FIRST_F16;
       } else if (f32) {
-         douti_movs = SGX544_PDS_RAW_DOUTI_SAMPLE_FIRST_F32;
+         /* the varying's registers in b4-5, as the merged DOUTI's (round 47's word has the four of
+          * a vec4): a vec2 beside the sample takes two, its texel after them where the program
+          * reads it (the sweep's two-texture dependent program read it two registers early) */
+         douti_movs = (SGX544_PDS_RAW_DOUTI_SAMPLE_FIRST_F32 & ~SGX544_PDS_DOUTI_REGS_MASK) |
+                      FIELD_PREP(SGX544_PDS_DOUTI_REGS_MASK, s[k].iter_comps - 1);
          doutt_movs = SGX544_PDS_RAW_DOUTT_FIRST_F32;
       }
       if (s[k].iterate)

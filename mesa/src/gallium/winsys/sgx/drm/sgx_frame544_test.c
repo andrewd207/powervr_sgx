@@ -1608,6 +1608,10 @@ test_sampled(void)
          check("highp T3 in place", o[7], 0x80002000);
          check("highp DOUTI MOVS", o[9], 0x07040cf2);
          check("highp DOUTT MOVS", o[10], 0x07041034);
+         /* a highp vec2 beside the sample: two registers in the MOVS's b4-5, the texel after them */
+         hp.iter_comps = 2;
+         check("highp vec2 primary words", sgx544_primary_sampled(0, &hp, 1, o, &dw), 12);
+         check("highp vec2 DOUTI MOVS", o[9], 0x07040cd2);
          check("highp data words", dw, 8);
       }
       {

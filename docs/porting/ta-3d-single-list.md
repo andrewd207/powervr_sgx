@@ -209,7 +209,8 @@ them (0x063c = 3, 0x06a4 = 1, a wait for EVENT_STATUS b0, 0x063c = 0):
 - not at all after a reset, which loads the list as new.
 
 So neither a TA nor a 3D runs while pages come back. The pages of two scenes are in use at
-once, until the second scene's hand-over.
+once, until the second scene's hand-over. (As built here, the release before a hand-over
+returned the wrong scene's pages: §12. The list checks of this section could not see it.)
 
 **The render's end gets lost.** With that image every list was right, and the 3D still hung.
 The GPU was idle (CLKGATESTATUS 0) and both cores had the end of render (EVENT_STATUS b18),
@@ -220,7 +221,8 @@ it was acknowledged and never handled. `UK_TA_FINISH_CHAIN=1` goes on to the sna
 events. With overlap off no TA runs beside a 3D, so the two can't come together.
 
 jellyfish, 800x600, 105 frames a run, the one list, a 5 ms wait. A run is right with no hang,
-every frame's hash as with overlap off, and every list right:
+every frame's hash as with overlap off, and every list right in its links and count (not in
+whose pages it had, §12; the large buffer hid that):
 
 | image | right runs | what went wrong |
 |---|---|---|
@@ -232,3 +234,113 @@ every frame's hash as with overlap off, and every list right:
 
 **Slots (U3).** 0x0674 reads 0 after a write on this chip, the GPU idle or not. Slot 1 then
 used page 0, so opposite slots could not be tried. They are not needed for the above.
+
+## 11. Whose event it is: the audit, and running out beside a 3D
+
+On the base with a31-int2 merged, a 5 ms wait hung once more. The host had returned the pages
+and the count showed them back, but EVENT_STATUS b0, which `scene_release()` waits for, was
+clear. `scene_release()` only keeps b0 from starting the event program. A task started by the
+1 kHz timer still reads the whole status, and acknowledges what it finds. That is the probable
+cause: no trace caught it in the act.
+
+Every place that acknowledges an event another party may wait for, from the code:
+
+| where | what is lost | with overlap off |
+|---|---|---|
+| dispatcher: TA_FINISHED and the render's end in one snapshot | the render's end (§10) | no: no TA beside a 3D |
+| dispatcher: b0, pages freed | the host's release | no: only the host's release waits for it |
+| dispatcher: TA_FINISHED of a TA the host runs | the master's bit. A per-core scene reads the cores' bits and then waits up to 1 ms for the master's; a one-core scene has only the master's, and could time out | yes |
+| `k_oom`, `k_oom_terminate`: b1, b2, b12 of a TA the host runs | the reason: the scene then times out | yes |
+| event task: STATUS2 b7, data cache invalidated | the host's invalidate; the driver reads the cores instead (`sgx544_ta_dcu_wait_cores`) | yes, worked around |
+| the 3D's kick and the next scene's start: the same invalidates, the same done bits | either one's wait | no |
+
+`UK_HOST_EVENTS=1` (with `UK_XR_RELEASE_BY_HOST=1`; feature bit 19) covers the first four: the
+dispatcher neither acknowledges nor handles b0, b1, b2, b12 and b13, and the driver takes them
+out of the master's 0x4a58. It replaces `UK_TA_FINISH_CHAIN`. For the last row a TA beside a 3D
+starts only when the microkernel has taken that 3D's kick (`ovl_kick_taken()`).
+
+**Room for the next scene.** A scene starts beside a 3D only while the pages in use and a
+reserve of 1/`PVRSGX_OVL_LIST_RESERVE_DIV` of the list fit in it (`pvrsgx_pb_list_due()`). Else
+it waits for an idle GPU. The size of a scene isn't known before its TA has run, so one may
+outgrow the reserve. The DPM then raises b1 or b2, and `scene_oom_wait()`:
+
+1. pauses the TA (0x0a74 b0) and waits for the DPM's head to settle;
+2. waits for the 3D to end, and returns its pages;
+3. loads the TA's side of the list again from the live counters;
+4. lets the TA go on (0x069c = 1).
+
+With no pages to come, the scene is larger than the whole buffer: the log says so, and the
+finish wait times out once. Such a scene needs a partial render, which this doesn't do.
+
+**Runs** (2026-12-20, jellyfish 800x600, 105 frames, the default buffer, `UK_HOST_EVENTS=1`): 20
+of 20 with overlap had no hang and every hash right: 8 with a 5 ms wait, 4 each with 0, 4.5
+and 5.5 ms. pass50 with overlap: 50 of 50. These runs had §12's fault. `scene_oom_wait()` has
+not run on the tablet.
+
+## 12. Whose pages a release returns
+
+With 220 or 200 pages asked for (440 and 400 in the list), overlap hung with page faults at
+addresses that are floats: something followed a page that had been written again while in use.
+With 256, 320 and 600 pages every frame was right. A scene takes up to 168 pages, so only in
+the small lists does it reach pages returned just before.
+
+A check of ownership gave the reason. At a scene's start the list's order is noted, so the
+pages its TA takes are known. At its hand-over none of them may be free. With 600 pages, 102
+of 105 checks found the list with pages of the scene about to be drawn. The DPM releases the
+pages of the scene whose state it has, and after the next scene's TA that is the next scene's.
+
+### Ways to release the ended scene's
+
+All run between the TA's end and the hand-over, with no TA and no 3D running. N is the ended
+scene, N+1 the one whose TA has just finished. "Release" is: EVENT_STATUS b0 cleared; 0x4a58
+b0 off; 0x063c = 3; 0x06a4 = 1; wait for EVENT_STATUS b0; 0x4a58 back; 0x063c = 0.
+
+**A. Swap the state (chosen).** N's state is in a page of its own since its hand-over.
+
+| step | writes | wait |
+|---|---|---|
+| store N+1's | 0x062c = N+1's page, 0x0c74 b9 off, 0x0694 = 1 | EVENT_STATUS, stored |
+| clear | 0x0694 = 2 | EVENT_STATUS, cleared |
+| load N's | 0x062c = N's page, 0x0694 = 4 | EVENT_STATUS, loaded |
+| release | as above | b0 |
+| clear | 0x0694 = 2 | cleared |
+| load N+1's | 0x062c = N+1's page, 0x0694 = 4 | loaded |
+
+The hand-over then moves N+1's state as before, now to the buffer's own page
+(`pvrsgx_pb_state_va()`), since N's job may be freed before its pages are returned. One run so
+far, with 600 pages and N's own page: 105 right frames, no bad check, at most 168 pages in use.
+220 pages, the buffer's page and the swap inside `scene_oom_wait()` have not run.
+*Shown wrong by:* a page of N+1 on the list; a count that doesn't fall by N's pages; a wait
+that times out; a wrong frame of N+1 (its state came back damaged).
+
+**B. Name slot 1.** 0x0630 b1 set around the release, as the move loads with b0 toggled. With
+600 and 220 pages the frames were right and no check failed, but up to 749 pages stayed in
+use: about five scenes. So it probably returns nothing, and the reload of a half-full list
+hides it. Dropped.
+
+**C. Opposite slots, the release at the 3D's end with a TA running.** The order of the working
+driver. It needs slot 1's state page (0x0674), which reads 0 after a write on this chip (§10).
+
+**D. The driver appends the pages itself.** The fallback, with no release by the hardware:
+
+1. At N's start: the list's order. At its end: the head, which says what it took, and by how
+   much the high halves of 0x0724 and 0x072c rose.
+2. Read 0x0700 (tail and head), 0x0710, 0x0724, 0x072c.
+3. In memory: the tail's link to N's first page, N's pages linked in order, the last one's
+   link the end marker; a write barrier.
+4. Load the TA's side from that, as after out of memory: 0x061c = N's last page and the old
+   head; 0x0648 = the page before N's last; 0x0638 = the two counts less N's shares;
+   0x0684 = 1; wait for EVENT_STATUS2 b0.
+5. The hand-over loads the 3D's side from the TA's live counters, as always. 0x063c stays 0.
+
+Not known: whether a load in the middle of the list's life keeps N+1's state valid, and what
+0x072c counts (its share is measured, not understood). A list with no free page has no tail
+to link to, so that case needs the list loaded as new.
+*Shown wrong by:* 0x0700 or the counts not as loaded; then as for A.
+
+### On the PC
+
+`pvrsgx_pb_list_check()` and `pvrsgx_pb_release_run()` are free of the hardware. KUnit runs
+them against a DPM that knows the owner of each page, with room for two scenes and not three.
+The order of A keeps every page right over 15 scenes. The old order fails with "has a page of
+the scene just binned", and passes when only the links and the count are looked at.

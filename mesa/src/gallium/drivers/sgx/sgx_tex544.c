@@ -536,14 +536,18 @@ sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, ui
    /* a copy of the loops for each unit, so that a unit is a load and a store */
    if (f->etc1)
       encode_box(dst, src, src_stride, &b, 8, false, true);
+   else if (f->unit_bytes == 8) /* (RGBA half floats) */
+      encode_box(dst, src, src_stride, &b, 8, false, false);
    else if (f->unit_bytes == 4 && f->force_alpha)
       encode_box(dst, src, src_stride, &b, 4, true, false);
    else if (f->unit_bytes == 4)
       encode_box(dst, src, src_stride, &b, 4, false, false);
    else if (f->unit_bytes == 2)
       encode_box(dst, src, src_stride, &b, 2, false, false);
-   else
+   else if (f->unit_bytes == 1)
       encode_box(dst, src, src_stride, &b, 1, false, false);
+   else
+      sgx544_tex_encode_box_ref(f, w, h, dst, src, src_stride, x0, y0, x1, y1);
 }
 
 void

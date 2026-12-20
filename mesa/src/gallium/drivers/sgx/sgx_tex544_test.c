@@ -831,7 +831,14 @@ test_encoders_agree(void)
       compare_chains(fo, 100, 30, 1);
       compare_chains(fo, 5, 300, 1);
    }
-   CHECK(n_formats >= 17, "%u formats", n_formats);
+   /* (the half floats and the depth formats are in the table this walks) */
+   static const enum pipe_format named[] = {
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_L16A16_FLOAT, PIPE_FORMAT_L16_FLOAT,
+      PIPE_FORMAT_A16_FLOAT,          PIPE_FORMAT_Z24X8_UNORM,  PIPE_FORMAT_Z24_UNORM_S8_UINT,
+   };
+   for (unsigned i = 0; i < ARRAY_LEN(named); i++)
+      CHECK(sgx544_tex_format(named[i], NULL), "format %d has no word", named[i]);
+   CHECK(n_formats >= 23, "%u formats", n_formats);
    printf("block encoder: %lu encodes of %u formats compared\n", n_encodes, n_formats);
 }
 
@@ -896,6 +903,62 @@ test_slices(void)
    }
 }
 
+/* a 3D texture's tiles as sgx544_tex_encode_slice writes them, against the block encoder given the
+ * same tiles, gutters and all, as one flat image: every tile's bytes agree, in every format */
+static void
+test_slices_agree(void)
+{
+   unsigned n_formats = 0;
+
+   for (unsigned fo = 0; fo < PIPE_FORMAT_COUNT; fo++) {
+      struct sgx544_tex_fmt f;
+      struct sgx_slices s;
+
+      if (!sgx544_tex_format(fo, &f) || f.etc1)
+         continue;
+      n_formats++;
+      CHECK(sgx544_tex_slice_grid(SLICES_W, SLICES_H, SLICES_D, &s), "no grid");
+
+      const unsigned aw = sgx544_tex_slices_w(&s), ah = sgx544_tex_slices_h(&s);
+      const unsigned tw = SLICES_W + 2 * SGX_SLICE_GUTTER, th = SLICES_H + 2 * SGX_SLICE_GUTTER;
+      const size_t ub = f.unit_bytes, row = SLICES_W * ub, slice = row * SLICES_H;
+      const size_t bytes = sgx544_tex_slices_bytes(&f, &s);
+      uint8_t *src = malloc(slice * SLICES_D), *flat = calloc(ah, aw * ub);
+      uint8_t *a = calloc(1, bytes), *b = calloc(1, bytes);
+      unsigned wrong = 0;
+
+      rnd_fill(src, slice * SLICES_D);
+      for (unsigned z = 0; z < SLICES_D; z++) {
+         const uint8_t *from = src + z * slice;
+         uint8_t *to = flat + (z / s.cols * th * aw + z % s.cols * tw) * ub;
+
+         sgx544_tex_encode_slice(&f, &s, z, a, from, row, 0, 0, ~0u, ~0u);
+         for (unsigned y = 0; y < th; y++)
+            for (unsigned x = 0; x < tw; x++)
+               memcpy(to + (y * aw + x) * ub,
+                      from + (y + SLICES_H - SGX_SLICE_GUTTER) % SLICES_H * row +
+                         (x + SLICES_W - SGX_SLICE_GUTTER) % SLICES_W * ub,
+                      ub);
+      }
+      sgx544_tex_encode_box(&f, aw, ah, b, flat, aw * ub, 0, 0, ~0u, ~0u);
+      for (unsigned y = 0; y < ah; y++)
+         for (unsigned x = 0; x < aw; x++) {
+            const size_t at =
+               sgx544_tex_twiddle(x, y, sgx544_tex_pad(aw), sgx544_tex_pad(ah)) * ub;
+
+            /* (a place past the last slice is nobody's: encode_slice leaves it) */
+            if (y / th * s.cols + x / tw < SLICES_D)
+               wrong += memcmp(a + at, b + at, ub) != 0;
+         }
+      CHECK(!wrong, "format %u: %u texels of the slices differ from the block encoder's", fo, wrong);
+      free(src);
+      free(flat);
+      free(a);
+      free(b);
+   }
+   CHECK(n_formats >= 22, "%u formats", n_formats);
+}
+
 int
 main(void)
 {
@@ -922,6 +985,7 @@ main(void)
    test_linear_layout();
    test_imported_strided();
    test_slices();
+   test_slices_agree();
    if (failures) {
       printf("%d failures\n", failures);
       return 1;

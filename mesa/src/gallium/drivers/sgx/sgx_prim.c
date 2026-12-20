@@ -13,6 +13,7 @@
 
 #include "sgx_prim.h"
 
+#include "pipe/p_defines.h"
 #include "util/u_prim.h"
 
 /* expanded-list indices one primitive instance takes */
@@ -318,4 +319,26 @@ sgx_prim_edges(enum mesa_prim mode, unsigned count, uint32_t *out)
       }
       return n;
    }
+}
+
+static int
+offset544_val(float v)
+{
+   /* (written so that a NaN takes the minimum: its conversion is undefined) */
+   if (!(v > SGX544_OFFSET_VAL_MIN))
+      return SGX544_OFFSET_VAL_MIN;
+   return v < SGX544_OFFSET_VAL_MAX ? (int)v : SGX544_OFFSET_VAL_MAX;
+}
+
+bool
+sgx544_polygon_offset(const struct pipe_rasterizer_state *rs, bool polygon, unsigned fill,
+                      int *factor, int *units)
+{
+   const bool on = polygon && (fill == PIPE_POLYGON_MODE_LINE    ? rs->offset_line
+                               : fill == PIPE_POLYGON_MODE_POINT ? rs->offset_point
+                                                                 : rs->offset_tri);
+
+   *factor = on ? offset544_val(rs->offset_scale) : 0;
+   *units = on ? offset544_val(rs->offset_units) : 0;
+   return *factor || *units;
 }

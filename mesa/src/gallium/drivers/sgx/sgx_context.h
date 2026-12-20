@@ -775,6 +775,9 @@ struct sgx_context {
    /* the SGX544 draw's list primitive (SGXWS_TRIANGLES, LINES or POINTS, sgx_draw544_vbo); a
     * point draw's vertex program hands the TA its size (sgx_usse2_specialize) */
    uint32_t prim544;
+   /* how the SGX544 draw's polygons are drawn (PIPE_POLYGON_MODE_*) while draw_unfilled draws their
+    * edges or vertices; FILL, 0, for every other draw */
+   unsigned unfilled544;
    bool warned_shader, warned_prim, warned_blend, warned_varyings, warned_cube,
       warned_frag_depth, warned_fill;
 

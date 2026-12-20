@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "pipe/p_defines.h"
 #include "util/u_prim.h"
 
 #include "sgx_prim.h"
@@ -485,6 +486,38 @@ test_edges(void)
    check_edges("lines", MESA_PRIM_LINES, 4, tri, 0);
 }
 
+static void
+check_offset(const char *name, float factor, float units, bool polygon, unsigned fill, bool want,
+             int want_factor, int want_units)
+{
+   /* on for filled polygons and their edges, off for their vertices */
+   const struct pipe_rasterizer_state rs = {
+      .offset_tri = 1, .offset_line = 1, .offset_scale = factor, .offset_units = units};
+   int f, u;
+   const bool on = sgx544_polygon_offset(&rs, polygon, fill, &f, &u);
+
+   if (on != want || f != want_factor || u != want_units) {
+      printf("FAIL offset, %s: %d, factor %d, units %d (want %d, %d, %d)\n", name, on, f, u, want,
+             want_factor, want_units);
+      failures++;
+   }
+}
+
+static void
+test_offset(void)
+{
+   const unsigned fill = PIPE_POLYGON_MODE_FILL, line = PIPE_POLYGON_MODE_LINE;
+
+   check_offset("whole numbers", 1, -2, true, fill, true, 1, -2);
+   check_offset("the range's ends", -16, 15, true, fill, true, -16, 15);
+   check_offset("past the range", 1000, -1e30f, true, fill, true, 15, -16);
+   check_offset("a fraction dropped", 0.5f, 1.5f, true, fill, true, 0, 1);
+   check_offset("nothing left", 0.5f, 0, true, fill, false, 0, 0);
+   check_offset("a polygon's edges", 1, 1, true, line, true, 1, 1);
+   check_offset("a polygon's vertices, off", 1, 1, true, PIPE_POLYGON_MODE_POINT, false, 0, 0);
+   check_offset("a line of its own", 1, 1, false, fill, false, 0, 0);
+}
+
 int
 main(void)
 {
@@ -500,6 +533,7 @@ main(void)
    test_split();
    test_fit();
    test_edges();
+   test_offset();
    if (failures)
       printf("%d failed\n", failures);
    else

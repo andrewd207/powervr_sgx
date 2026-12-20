@@ -489,17 +489,18 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
       };
 
       sgx_draw_build_state(ctx, &st);
-      /* glPolygonOffset on for this draw: marked for the depth-bias probe (sgx_frame544_rec.c
-       * SGX544_PROBE_DBIAS); no bias is applied on this core yet */
+      /* glPolygonOffset, per draw on this core: its whole numbers ride with the draw's state, for
+       * the depth-bias probe (sgx_frame544_rec.c SGX544_PROBE_DBIAS); the state word that applies
+       * them is not known yet, so nothing is offset */
       if (ctx->rasterizer) {
-         const struct pipe_rasterizer_state *rs = &ctx->rasterizer->base;
+         int factor, units;
 
-         st.depth_bias = (ctx->prim544 == SGXWS_TRIANGLES ? rs->offset_tri
-                          : ctx->prim544 == SGXWS_LINES   ? rs->offset_line
-                                                          : rs->offset_point) &&
-                         (rs->offset_units != 0.0f || rs->offset_scale != 0.0f);
-         st.bias_units = lrintf(rs->offset_units);
-         st.bias_factor = rs->offset_scale;
+         st.depth_bias = sgx544_polygon_offset(
+            &ctx->rasterizer->base,
+            ctx->prim544 == SGXWS_TRIANGLES || ctx->unfilled544 != PIPE_POLYGON_MODE_FILL,
+            ctx->unfilled544, &factor, &units);
+         st.bias_units = units;
+         st.bias_factor = factor;
       }
       struct sgx2_blend blend;
 
@@ -940,7 +941,9 @@ draw_unfilled(struct sgx_context *ctx, const struct pipe_draw_info *info, unsign
       } else {
          list_info.mode = MESA_PRIM_POINTS;
       }
+      ctx->unfilled544 = fill;
       sgx_draw544_vbo(ctx, &list_info, drawid_offset + i, NULL, &dr, 1);
+      ctx->unfilled544 = PIPE_POLYGON_MODE_FILL;
       free(list);
    }
 }

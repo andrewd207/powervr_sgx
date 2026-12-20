@@ -3934,6 +3934,34 @@ TEST_F(sgx2_compile_test, texture_sample_times_const)
    EXPECT_EQ(t.find(".wwww"), std::string::npos) << t;
 }
 
+/* an F16 source is the first field's pair and the second field's lowest bit: a texel's second
+ * register, copied to a temporary other than r0, is read with r0 in the second field */
+TEST_F(sgx2_compile_test, texture_f16_unpack_source_number)
+{
+   PIN_REGISTERS();
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   nir_def *t = tex_of(b, smp, nir_load_var(&b, uv));
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+
+   /* red stays live past alpha's unpack, so alpha's copy isn't in red's r0 */
+   colour(nir_vec4(&b, nir_fmul(&b, nir_channel(&b, t, 0), nir_channel(&b, t, 3)), zero, zero,
+                   nir_imm_float(&b, 1.0f)));
+   ASSERT_TRUE(compile()) << out.log;
+   const std::string s = text();
+   unsigned copy = 0, source = 0, second = ~0u;
+   const size_t at = s.find(", pa1, #0"), sel = s.find(".yyyy, r");
+
+   ASSERT_NE(at, std::string::npos) << s;
+   ASSERT_NE(sel, std::string::npos) << s;
+   ASSERT_EQ(sscanf(s.c_str() + s.rfind("or r", at), "or r%u", &copy), 1) << s;
+   ASSERT_EQ(sscanf(s.c_str() + s.rfind(", r", sel), ", r%u.yyyy, r%u", &source, &second), 2) << s;
+   EXPECT_NE(copy, 0u) << s; /* r0 proves nothing */
+   EXPECT_EQ(source, copy) << s;
+   EXPECT_EQ(second, 0u) << s;
+}
+
 /* an sRGB sample: the lowering (nir_lower_tex's lower_srgb, as the driver asks
  * for an sRGB view) decodes the RGB channels with the standard curve; the
  * alpha is left as it is */

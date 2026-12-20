@@ -5529,6 +5529,11 @@ spec_shape(const struct sgx_shader *out)
    return h;
 }
 
+/* a pixel task's window: its temporaries, then at least the pa pair at its top, in fours
+ * (sgx544_pctl_iterated) */
+#define SGX_WINDOW_PA_PAIR_REGS 2u
+#define SGX_WINDOW_ALIGN_REGS   4u
+
 static bool
 usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
              const struct sgx_shader *out, bool vertex)
@@ -5584,10 +5589,10 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    if (!vertex) {
       /* the window the draw asks for: the temporaries, then the attributes (at least two, the
        * pa pair at the window's top), in fours (sgx544_pctl_iterated) */
-      unsigned pa = MAX2(MAX2(out->n_pa, 2u), 0u);
+      unsigned pa = MAX2(out->n_pa, SGX_WINDOW_PA_PAIR_REGS);
 
       SGX_DBG(DRAW, "pixel program (%s): highest temporary named r%d, %u declared (allocator %u), %u pa, window %u registers%s\n",
-              ctx->usse2_spec.specialised ? "specialised for the draw" : "trial, no texture words", (int)out->n_temps_used - 1, so->prog.temps, out->n_temps, out->n_pa, ALIGN_POT(so->prog.temps + pa, 4u),
+              ctx->usse2_spec.specialised ? "specialised for the draw" : "trial, no texture words", (int)out->n_temps_used - 1, so->prog.temps, out->n_temps, out->n_pa, ALIGN_POT(so->prog.temps + pa, SGX_WINDOW_ALIGN_REGS),
               out->dep_tex_read ? ", with dependent reads" : "");
    }
    if (vertex) {
@@ -5682,9 +5687,15 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       for (unsigned k = 0; k < out->n_code; k++)
          SGX_DBG(DRAW, "dependent read program %03u: %08x %08x\n", k, (uint32_t)out->code[k],
                  (uint32_t)(out->code[k] >> 32));
+   /* (a pixel program's pa and window too, as the draw asks for them: the stats of a real
+    * application's programs without SGX_DEBUG=draw's line per draw) */
    if (sgx_drv_debug & SGX_DEBUG_NIR)
-      fprintf(stderr, "sgx: compiled %s shader for USSE2: %u instructions, %u temps\n",
-              vertex ? "vertex" : "fragment", out->n_code, out->n_temps);
+      fprintf(stderr, "sgx: compiled %s shader for USSE2: %u instructions, %u temps, %u pa, "
+                      "window %u%s\n",
+              vertex ? "vertex" : "fragment", out->n_code, out->n_temps, out->n_pa,
+              vertex ? 0 : ALIGN_POT(so->prog.temps + MAX2(out->n_pa, SGX_WINDOW_PA_PAIR_REGS),
+                                     SGX_WINDOW_ALIGN_REGS),
+              out->dep_tex_read ? ", dependent reads" : "");
    so->kind = so->prog.code ? SGX_SHADER_COMPILED : SGX_SHADER_UNSUPPORTED;
    return so->kind == SGX_SHADER_COMPILED;
 }

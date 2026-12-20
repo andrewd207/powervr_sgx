@@ -17,6 +17,10 @@
  *             LEQUAL and GREATER: 1 where the reference passes, 0 where it fails
  *   flat      glShadeModel(GL_FLAT): triangles and a quad whose vertices have different
  *             colours take their provoking (last) vertex's colour in every pixel
+ *   zls       depth and stencil kept across renders: a red quad behind the first render's
+ *             green stays hidden, and a stencil-EQUAL blue quad lands only where it wrote
+ *   dbias     the depth-bias probe: prints which of two quads wins per cell and depth step
+ *             (glPolygonOffset units -64, +64, factor -4, +4); never fails
  *
  * Prints each wrong cell and one RESULT line; exit 0 when every cell is right and no GL error
  * was raised.
@@ -35,6 +39,7 @@
 #include <GL/glext.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 
 #define G21_EGL_PLATFORM_SURFACELESS 0x31DD /* EGL_PLATFORM_SURFACELESS_MESA */
@@ -54,6 +59,32 @@
 #define G21_DEPTH_MAX_U32 0xffffffffu         /* GL_UNSIGNED_INT's 1.0 */
 /* the shadow case's reference, between the second and third texel's depths */
 #define G21_SHADOW_REF  0.5f
+/* the ZLS case: its two depths (clip z; window 0.5 and 0.75) and its stencil reference */
+#define G21_ZLS_NEAR_Z  0.0f
+#define G21_ZLS_FAR_Z   0.5f
+#define G21_ZLS_STENCIL_REF  1
+#define G21_ZLS_STENCIL_MASK 0xff
+/* the depth-bias probe: its rows, the base window depth, the sloped cells' depth change across
+ * a cell, and the offsets (units, factor) its cells use */
+#define G21_DBIAS_ROWS   8
+#define G21_DBIAS_DEPTH  0.5f
+#define G21_DBIAS_SLOPE  0.0625f
+#define G21_DBIAS_UNITS  64.0f
+#define G21_DBIAS_FACTOR 4.0f
+/* the alpha test case's reference */
+#define G21_ALPHA_REF 0.5f
+/* the point coordinate case's point */
+#define G21_POINT_PX 32
+/* the half-float case: a texel value v is drawn as v * scale + bias; its type; a channel not stored */
+#define G21_HF_SCALE 0.25f
+#define G21_HF_BIAS  0.5f
+#define G21_HF_ZERO  (-1)
+#define G21_HF_ONE   (-2)
+#define G21_HALF_FLOAT_OES 0x8D61 /* GL_HALF_FLOAT_OES */
+/* an IEEE half */
+#define G21_HALF_SIGN_SHIFT 15
+#define G21_HALF_EXP_SHIFT  10
+#define G21_HALF_EXP_BIAS   15
 
 /* the GL entry points, from eglGetProcAddress (no libGL in an EGL-only build) */
 #define G21_FUNCS(X)                                                                           \
@@ -67,6 +98,19 @@
    X(void, glBegin, (GLenum))                                                                  \
    X(void, glEnd, (void))                                                                      \
    X(void, glVertex2f, (GLfloat, GLfloat))                                                     \
+   X(void, glVertex3f, (GLfloat, GLfloat, GLfloat))                                            \
+   X(void, glEnable, (GLenum))                                                                 \
+   X(void, glDisable, (GLenum))                                                                \
+   X(void, glDepthFunc, (GLenum))                                                              \
+   X(void, glClearDepth, (GLdouble))                                                           \
+   X(void, glClearStencil, (GLint))                                                            \
+   X(void, glStencilFunc, (GLenum, GLint, GLuint))                                             \
+   X(void, glStencilOp, (GLenum, GLenum, GLenum))                                              \
+   X(void, glPolygonOffset, (GLfloat, GLfloat))                                                \
+   X(void, glFrontFace, (GLenum))                                                              \
+   X(void, glColor4f, (GLfloat, GLfloat, GLfloat, GLfloat))                                    \
+   X(void, glAlphaFunc, (GLenum, GLfloat))                                                     \
+   X(void, glClipPlane, (GLenum, const GLdouble *))                                            \
    X(void, glColor3f, (GLfloat, GLfloat, GLfloat))                                             \
    X(void, glShadeModel, (GLenum))                                                             \
    X(void, glEnableClientState, (GLenum))                                                      \
@@ -77,6 +121,13 @@
    X(void, glBindTexture, (GLenum, GLuint))                                                    \
    X(void, glTexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,       \
                           const void *))                                                       \
+   X(void, glPointSize, (GLfloat))                                                             \
+   X(void, glTexEnvi, (GLenum, GLenum, GLint))                                                 \
+   X(void, glGenFramebuffers, (GLsizei, GLuint *))                                             \
+   X(void, glBindFramebuffer, (GLenum, GLuint))                                                \
+   X(void, glFramebufferTexture2D, (GLenum, GLenum, GLenum, GLuint, GLint))                    \
+   X(GLenum, glCheckFramebufferStatus, (GLenum))                                               \
+   X(void, glPixelStorei, (GLenum, GLint))                                                     \
    X(void, glTexParameteri, (GLenum, GLenum, GLint))                                           \
    X(GLuint, glCreateShader, (GLenum))                                                         \
    X(void, glShaderSource, (GLuint, GLsizei, const GLchar *const *, const GLint *))            \
@@ -114,29 +165,31 @@ load_funcs(void)
 }
 
 static int
-context(void)
+context(int es2)
 {
    PFNEGLGETPLATFORMDISPLAYEXTPROC gpd =
       (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
    EGLDisplay dpy = gpd ? gpd(G21_EGL_PLATFORM_SURFACELESS, EGL_DEFAULT_DISPLAY, NULL)
                         : EGL_NO_DISPLAY;
    const EGLint cfg_attr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
-                              EGL_OPENGL_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
-                              EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+                              es2 ? EGL_OPENGL_ES2_BIT : EGL_OPENGL_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                              EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 24,
+                              EGL_STENCIL_SIZE, 8, EGL_NONE};
    const EGLint pb_attr[] = {EGL_WIDTH, G21_SIZE_PX, EGL_HEIGHT, G21_SIZE_PX, EGL_NONE};
+   const EGLint es2_attr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
    EGLConfig cfg;
    EGLint n = 0;
 
    if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, NULL, NULL) ||
-       !eglBindAPI(EGL_OPENGL_API) || !eglChooseConfig(dpy, cfg_attr, &cfg, 1, &n) || !n) {
-      fprintf(stderr, "no surfaceless desktop GL config\n");
+       !eglBindAPI(es2 ? EGL_OPENGL_ES_API : EGL_OPENGL_API) || !eglChooseConfig(dpy, cfg_attr, &cfg, 1, &n) || !n) {
+      fprintf(stderr, "no surfaceless config\n");
       return 0;
    }
    EGLSurface s = eglCreatePbufferSurface(dpy, cfg, pb_attr);
-   EGLContext c = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
+   EGLContext c = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, es2 ? es2_attr : NULL);
 
    if (s == EGL_NO_SURFACE || c == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, s, s, c)) {
-      fprintf(stderr, "no desktop GL context (0x%x)\n", eglGetError());
+      fprintf(stderr, "no GL context (0x%x)\n", eglGetError());
       return 0;
    }
    load_funcs();
@@ -452,6 +505,523 @@ case_flat(void)
    return 1;
 }
 
+/* a quad over cells [k0, k1) at depth z (window depth (z + 1) / 2), in colour c */
+static void
+zls_quad(unsigned k0, unsigned k1, float z, const float c[3])
+{
+   p_glColor3f(c[0], c[1], c[2]);
+   p_glBegin(GL_QUADS);
+   p_glVertex3f(cell_x(k0, 0), -1, z);
+   p_glVertex3f(cell_x(k1 - 1, 1), -1, z);
+   p_glVertex3f(cell_x(k1 - 1, 1), 1, z);
+   p_glVertex3f(cell_x(k0, 0), 1, z);
+   p_glEnd();
+}
+
+/*
+ * Depth and stencil kept across renders (ZLS): each readback ends a render. Render 1 draws
+ * green at depth 0.5 everywhere, writing stencil 1 in cells 0 and 1; render 2 draws red at 0.75
+ * with LESS, which the loaded depth rejects; render 3 draws blue with stencil EQUAL 1 and no
+ * depth test, which the loaded stencil passes in cells 0 and 1 only. Without the load, render 2
+ * is red everywhere and render 3 draws nothing.
+ */
+static int
+case_zls(void)
+{
+   static const float green_f[3] = {0, 1, 0}, red_f[3] = {1, 0, 0}, blue_f[3] = {0, 0, 1};
+   static const unsigned char green[3] = {0, G21_FULL, 0}, blue[3] = {0, 0, G21_FULL};
+
+   p_glClearColor(0, 0, 0, 1);
+   p_glClearDepth(1.0);
+   p_glClearStencil(0);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glEnable(GL_STENCIL_TEST);
+   p_glStencilFunc(GL_ALWAYS, G21_ZLS_STENCIL_REF, G21_ZLS_STENCIL_MASK);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+   zls_quad(0, G21_CELLS / 2, G21_ZLS_NEAR_Z, green_f);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   zls_quad(G21_CELLS / 2, G21_CELLS, G21_ZLS_NEAR_Z, green_f);
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("zls_render1", k, green);
+   zls_quad(0, G21_CELLS, G21_ZLS_FAR_Z, red_f);
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("zls_depth_loaded", k, green);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glStencilFunc(GL_EQUAL, G21_ZLS_STENCIL_REF, G21_ZLS_STENCIL_MASK);
+   zls_quad(0, G21_CELLS, G21_ZLS_FAR_Z, blue_f);
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("zls_stencil_loaded", k, k < G21_CELLS / 2 ? blue : green);
+   p_glDisable(GL_STENCIL_TEST);
+   return 1;
+}
+
+/* the depth-bias probe's rows: row b's red quad is 2^g21_dbias_step_log2[b] farther (window depth,
+ * a power of two; row 0 at the same depth) */
+static const int g21_dbias_step_log2[G21_DBIAS_ROWS] = {0, -22, -20, -18, -16, -14, -12, -10};
+/* each cell's glPolygonOffset (factor, units) for the red quads, and whether its quads slope */
+static const float g21_dbias_offset[G21_CELLS][2] = {
+   {0, -G21_DBIAS_UNITS}, {0, G21_DBIAS_UNITS}, {-G21_DBIAS_FACTOR, 0}, {G21_DBIAS_FACTOR, 0}};
+static const int g21_dbias_slope[G21_CELLS] = {0, 0, 1, 1};
+
+/* a quad over cell k and row b, window depth d0 at its left edge and d0 + slope at its right */
+static void
+dbias_quad(unsigned k, unsigned b, float d0, float slope)
+{
+   const float y0 = -1.0f + 2.0f * b / G21_DBIAS_ROWS, y1 = -1.0f + 2.0f * (b + 1) / G21_DBIAS_ROWS;
+   const float z0 = 2.0f * d0 - 1.0f, z1 = 2.0f * (d0 + slope) - 1.0f;
+
+   p_glBegin(GL_QUADS);
+   p_glVertex3f(cell_x(k, 0), y0, z0);
+   p_glVertex3f(cell_x(k, 1), y0, z1);
+   p_glVertex3f(cell_x(k, 1), y1, z1);
+   p_glVertex3f(cell_x(k, 0), y1, z0);
+   p_glEnd();
+}
+
+/*
+ * The depth-bias probe (prints, never fails): in each cell and row a green quad at window depth
+ * 0.5 (sloped in cells 2 and 3), then a red one with the cell's glPolygonOffset, the row's step
+ * farther, depth LESS. Red shows where the bias brought it nearer than the step. Prints a map,
+ * one letter a cell per row (R red, G green, ? mixed), row 0 (no step) first.
+ */
+static int
+case_dbias(void)
+{
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+
+   p_glClearColor(0, 0, 0, 1);
+   p_glClearDepth(1.0);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      const float slope = g21_dbias_slope[k] ? G21_DBIAS_SLOPE : 0.0f;
+
+      for (unsigned b = 0; b < G21_DBIAS_ROWS; b++) {
+         const float step = b ? ldexpf(1.0f, g21_dbias_step_log2[b]) : 0.0f;
+
+         p_glDisable(GL_POLYGON_OFFSET_FILL);
+         p_glColor3f(0, 1, 0);
+         dbias_quad(k, b, G21_DBIAS_DEPTH, slope);
+         p_glEnable(GL_POLYGON_OFFSET_FILL);
+         p_glPolygonOffset(g21_dbias_offset[k][0], g21_dbias_offset[k][1]);
+         p_glColor3f(1, 0, 0);
+         dbias_quad(k, b, G21_DBIAS_DEPTH + step, slope);
+      }
+   }
+   p_glDisable(GL_POLYGON_OFFSET_FILL);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned b = 0; b < G21_DBIAS_ROWS; b++) {
+      printf("DBIAS row %u (step 2^%d):", b, g21_dbias_step_log2[b]);
+      for (unsigned k = 0; k < G21_CELLS; k++) {
+         unsigned red = 0, green = 0;
+         const unsigned rows = G21_SIZE_PX / G21_DBIAS_ROWS;
+
+         for (unsigned y = b * rows + 1; y < (b + 1) * rows - 1; y++)
+            for (unsigned x = k * G21_CELL_PX + G21_BORDER_PX;
+                 x < (k + 1) * G21_CELL_PX - G21_BORDER_PX; x++) {
+               const unsigned char *p = px + (y * G21_SIZE_PX + x) * G21_CHANNELS;
+
+               red += p[0] > G21_FULL / 2;
+               green += p[1] > G21_FULL / 2;
+            }
+         printf(" %c(%u/%u)", !green ? 'R' : !red ? 'G' : '?', red, red + green);
+      }
+      printf("\n");
+   }
+   return 1;
+}
+
+/* vertex texture fetch: a 4 x 1 RGBA texture of red, green, blue and white, read in the vertex
+ * program at each cell's texel (texture2DLod in cells 0-1, texture2D in cells 2-3) and passed on
+ * as the colour */
+static const unsigned char vtf_texels[G21_CELLS][G21_CHANNELS] = {
+   {G21_FULL, 0, 0, G21_FULL}, {0, G21_FULL, 0, G21_FULL},
+   {0, 0, G21_FULL, G21_FULL}, {G21_FULL, G21_FULL, G21_FULL, G21_FULL}};
+/* ... and the same in another order, for the second texture */
+static const unsigned char vtf_swapped[G21_CELLS][G21_CHANNELS] = {
+   {0, 0, G21_FULL, G21_FULL}, {G21_FULL, G21_FULL, G21_FULL, G21_FULL},
+   {G21_FULL, 0, 0, G21_FULL}, {0, G21_FULL, 0, G21_FULL}};
+
+static int
+case_vtf(void)
+{
+   static const char *vs[2] = {
+      "#version 120\n"
+      "attribute vec2 pos;\n"
+      "uniform sampler2D s;\n"
+      "uniform float u;\n"
+      "varying vec4 col;\n"
+      "void main() { col = texture2DLod(s, vec2(u, 0.5), 0.0); gl_Position = vec4(pos, 0.0, 1.0); }\n",
+      "#version 120\n"
+      "attribute vec2 pos;\n"
+      "uniform sampler2D s;\n"
+      "uniform float u;\n"
+      "varying vec4 col;\n"
+      "void main() { col = texture2D(s, vec2(u, 0.5)); gl_Position = vec4(pos, 0.0, 1.0); }\n"};
+   static const char *fs = "#version 120\n"
+                           "varying vec4 col;\n"
+                           "void main() { gl_FragColor = col; }\n";
+   GLuint t, t2, p[2];
+
+   for (unsigned v = 0; v < 2; v++) {
+      GLint ok = 0;
+      char log[512];
+
+      p[v] = p_glCreateProgram();
+      p_glAttachShader(p[v], shader(GL_VERTEX_SHADER, vs[v]));
+      p_glAttachShader(p[v], shader(GL_FRAGMENT_SHADER, fs));
+      p_glBindAttribLocation(p[v], 0, "pos");
+      p_glLinkProgram(p[v]);
+      p_glGetProgramiv(p[v], GL_LINK_STATUS, &ok);
+      if (!ok) {
+         p_glGetProgramInfoLog(p[v], sizeof(log), NULL, log);
+         printf("link: %s\n", log);
+         return 0;
+      }
+   }
+   p_glGenTextures(1, &t);
+   p_glBindTexture(GL_TEXTURE_2D, t);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, G21_CELLS, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, vtf_texels);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      const GLuint pk = p[k >= G21_CELLS / 2];
+      const float q[8] = {cell_x(k, 0), -1, cell_x(k, 1), -1, cell_x(k, 0), 1, cell_x(k, 1), 1};
+
+      p_glUseProgram(pk);
+      p_glUniform1i(p_glGetUniformLocation(pk, "s"), 0);
+      p_glUniform1f(p_glGetUniformLocation(pk, "u"), ((float)k + 0.5f) / G21_CELLS);
+      p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, q);
+      p_glEnableVertexAttribArray(0);
+      p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+   }
+   p_glFinish();
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell(k < G21_CELLS / 2 ? "vtf_lod" : "vtf", k, vtf_texels[k]);
+   /* the same program and uniforms with another texture a draw: texel 0 of the first, red, and of
+    * the second, which holds blue there */
+   p_glGenTextures(1, &t2);
+   p_glBindTexture(GL_TEXTURE_2D, t2);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, G21_CELLS, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                  vtf_swapped);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glUseProgram(p[0]);
+   p_glUniform1f(p_glGetUniformLocation(p[0], "u"), 0.5f / G21_CELLS);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      const float q[8] = {cell_x(k, 0), -1, cell_x(k, 1), -1, cell_x(k, 0), 1, cell_x(k, 1), 1};
+
+      p_glBindTexture(GL_TEXTURE_2D, k & 1 ? t2 : t);
+      p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, q);
+      p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+   }
+   p_glFinish();
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("vtf_rebind", k, k & 1 ? vtf_swapped[0] : vtf_texels[0]);
+   return 1;
+}
+
+/* cell k as a quad wound counter-clockwise, or clockwise */
+static void
+facing_quad(unsigned k, int ccw)
+{
+   p_glBegin(GL_QUADS);
+   p_glVertex2f(cell_x(k, 0), -1);
+   p_glVertex2f(cell_x(k, ccw ? 1 : 0), ccw ? -1.0f : 1.0f);
+   p_glVertex2f(cell_x(k, 1), 1);
+   p_glVertex2f(cell_x(k, ccw ? 0 : 1), ccw ? 1.0f : -1.0f);
+   p_glEnd();
+}
+
+/* counter-clockwise and clockwise quads with glFrontFace(GL_CCW), cells 0-1, then GL_CW, cells
+ * 2-3: the front colour (green) in cells 0 and 3, the back colour (red) in cells 1 and 2.
+ * two_side: the colours are gl_FrontColor and gl_BackColor with GL_VERTEX_PROGRAM_TWO_SIDE, else
+ * the pixel program selects on gl_FrontFacing */
+static int
+case_facing(int two_side)
+{
+   static const unsigned char green[3] = {0, G21_FULL, 0}, red[3] = {G21_FULL, 0, 0};
+   static const char *vs_face = "#version 120\n"
+                                "void main() { gl_Position = gl_Vertex; }\n";
+   static const char *fs_face = "#version 120\n"
+                                "void main() { gl_FragColor = gl_FrontFacing ?\n"
+                                "   vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0, 0.0, 0.0, 1.0); }\n";
+   static const char *vs_side = "#version 120\n"
+                                "void main() { gl_Position = gl_Vertex;\n"
+                                "   gl_FrontColor = vec4(0.0, 1.0, 0.0, 1.0);\n"
+                                "   gl_BackColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+   static const char *fs_side = "#version 120\n"
+                                "void main() { gl_FragColor = gl_Color; }\n";
+   GLuint p = p_glCreateProgram();
+   GLint ok = 0;
+
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, two_side ? vs_side : vs_face));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, two_side ? fs_side : fs_face));
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      printf("link failed\n");
+      return 0;
+   }
+   p_glUseProgram(p);
+   if (two_side)
+      p_glEnable(GL_VERTEX_PROGRAM_TWO_SIDE);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      p_glFrontFace(k < G21_CELLS / 2 ? GL_CCW : GL_CW);
+      facing_quad(k, !(k & 1));
+   }
+   p_glFinish();
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell(two_side ? "two_side" : "facing", k, k == 0 || k == 3 ? green : red);
+   return 1;
+}
+
+/* a value a half holds exactly (zero, or normal with at most ten mantissa bits) as its bits */
+static unsigned short
+half(float v)
+{
+   int e;
+   float m = frexpf(fabsf(v), &e); /* 0.5 <= m < 1 */
+
+   if (v == 0.0f)
+      return 0;
+   return (unsigned short)((v < 0.0f) << G21_HALF_SIGN_SHIFT |
+                           (e - 1 + G21_HALF_EXP_BIAS) << G21_HALF_EXP_SHIFT |
+                           (int)((m * 2.0f - 1.0f) * (1 << G21_HALF_EXP_SHIFT)));
+}
+
+/* a half-float texture of each GL_OES_texture_half_float format (an ES 2 context): four texels,
+ * one a cell, with values past 1.0 and below 0, drawn as value * G21_HF_SCALE + G21_HF_BIAS */
+static int
+case_hfloat(void)
+{
+   static const char *vs = "attribute vec2 pos;\n"
+                           "varying vec2 tc;\n"
+                           "void main() { tc = pos * 0.5 + 0.5; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+   static const char *fs = "precision highp float;\n"
+                           "uniform sampler2D s;\n"
+                           "uniform float alpha;\n"
+                           "varying vec2 tc;\n"
+                           "void main() { vec4 t = texture2D(s, tc) * 0.25 + 0.5;\n"
+                           "   gl_FragColor = vec4(mix(t.rgb, t.aaa, alpha), 1.0); }\n";
+   static const float value[G21_CELLS][G21_CHANNELS] = {
+      {2.0f, -2.0f, 0.0f, 1.0f}, {-1.0f, 1.5f, 1.0f, -2.0f},
+      {0.5f, 2.0f, -1.5f, 2.0f}, {-2.0f, 0.0f, 2.0f, -0.5f}};
+   static const struct {
+      const char *name;
+      GLenum format;
+      unsigned n;
+      int from[G21_CHANNELS]; /* the stored channel each of R, G, B, A reads, or G21_HF_ZERO/ONE */
+   } fmt[] = {
+      {"rgba16f", GL_RGBA, 4, {0, 1, 2, 3}},
+      {"rgb16f", GL_RGB, 3, {0, 1, 2, G21_HF_ONE}},
+      {"la16f", GL_LUMINANCE_ALPHA, 2, {0, 0, 0, 1}},
+      {"l16f", GL_LUMINANCE, 1, {0, 0, 0, G21_HF_ONE}},
+      {"a16f", GL_ALPHA, 1, {G21_HF_ZERO, G21_HF_ZERO, G21_HF_ZERO, 0}},
+   };
+   static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+   const char *ext = (const char *)p_glGetString(GL_EXTENSIONS);
+   GLuint p = p_glCreateProgram(), t;
+   GLint ok = 0;
+
+   if (!ext || !strstr(ext, "GL_OES_texture_half_float")) {
+      printf("no GL_OES_texture_half_float\n");
+      return 0;
+   }
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   p_glBindAttribLocation(p, 0, "pos");
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      printf("link failed\n");
+      return 0;
+   }
+   p_glUseProgram(p);
+   p_glUniform1i(p_glGetUniformLocation(p, "s"), 0);
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+   p_glEnableVertexAttribArray(0);
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   p_glGenTextures(1, &t);
+   p_glBindTexture(GL_TEXTURE_2D, t);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   for (unsigned f = 0; f < sizeof(fmt) / sizeof(fmt[0]); f++) {
+      unsigned short h[G21_CELLS * G21_CHANNELS];
+
+      for (unsigned k = 0; k < G21_CELLS; k++)
+         for (unsigned c = 0; c < fmt[f].n; c++)
+            h[k * fmt[f].n + c] = half(value[k][c]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, (GLint)fmt[f].format, G21_CELLS, 1, 0, fmt[f].format,
+                     G21_HALF_FLOAT_OES, h);
+      for (unsigned alpha = 0; alpha < 2; alpha++) {
+         p_glUniform1f(p_glGetUniformLocation(p, "alpha"), (float)alpha);
+         p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+         p_glFinish();
+         for (unsigned k = 0; k < G21_CELLS; k++) {
+            unsigned char want[3];
+            char what[32];
+
+            for (unsigned c = 0; c < 3; c++) {
+               int from = fmt[f].from[alpha ? 3 : c];
+               float v = from == G21_HF_ZERO ? 0.0f : from == G21_HF_ONE ? 1.0f : value[k][from];
+
+               want[c] = (unsigned char)lrintf((v * G21_HF_SCALE + G21_HF_BIAS) * G21_FULL);
+            }
+            snprintf(what, sizeof(what), "%s%s", fmt[f].name, alpha ? ".a" : "");
+            check_cell(what, k, want);
+         }
+      }
+   }
+   return 1;
+}
+
+/* fixed function, the alpha test: four green quads whose alpha is below, at and above the
+ * reference, over a red clear; GL_GREATER passes the last two cells only */
+static int
+case_alphatest(void)
+{
+   static const float alpha[G21_CELLS] = {0.0f, 0.25f, 0.75f, 1.0f};
+   static const unsigned char green[3] = {0, G21_FULL, 0}, red[3] = {G21_FULL, 0, 0};
+
+   p_glClearColor(1, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glEnable(GL_ALPHA_TEST);
+   p_glAlphaFunc(GL_GREATER, G21_ALPHA_REF);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      p_glColor4f(0, 1, 0, alpha[k]);
+      facing_quad(k, 1);
+   }
+   p_glFinish();
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("alphatest", k, alpha[k] > G21_ALPHA_REF ? green : red);
+   return 1;
+}
+
+/* fixed function, a user clip plane: x >= 0 keeps the right two cells of a full quad */
+static int
+case_clipplane(void)
+{
+   static const GLdouble plane[4] = {1, 0, 0, 0};
+   static const unsigned char green[3] = {0, G21_FULL, 0}, red[3] = {G21_FULL, 0, 0};
+
+   p_glClearColor(1, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glClipPlane(GL_CLIP_PLANE0, plane);
+   p_glEnable(GL_CLIP_PLANE0);
+   p_glColor3f(0, 1, 0);
+   p_glBegin(GL_QUADS);
+   p_glVertex2f(-1, -1);
+   p_glVertex2f(1, -1);
+   p_glVertex2f(1, 1);
+   p_glVertex2f(-1, 1);
+   p_glEnd();
+   p_glFinish();
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("clipplane", k, k >= G21_CELLS / 2 ? green : red);
+   return 1;
+}
+
+/* one point of G21_POINT_PX at the target's centre, coloured (s, t, 0) from gl_PointCoord or from
+ * a replaced gl_TexCoord[0]; t is 0 at the point's top edge (GL_UPPER_LEFT), in the window and
+ * in a framebuffer object (whose rows gallium holds the other way up) */
+static void
+check_point(const char *what)
+{
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   const int lo = (G21_SIZE_PX - G21_POINT_PX) / 2;
+   unsigned wrong = 0;
+   int bad[4] = {0};
+
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (int y = 0; y < G21_SIZE_PX; y++) {
+      for (int x = 0; x < G21_SIZE_PX; x++) {
+         const unsigned char *p = px + (y * G21_SIZE_PX + x) * G21_CHANNELS;
+         int in = x >= lo && x < lo + G21_POINT_PX && y >= lo && y < lo + G21_POINT_PX;
+         int s = in ? (int)lrintf((x - lo + 0.5f) / G21_POINT_PX * G21_FULL) : 0;
+         int t = in ? (int)lrintf((1.0f - (y - lo + 0.5f) / G21_POINT_PX) * G21_FULL) : 0;
+
+         if ((abs(p[0] - s) > G21_TOL || abs(p[1] - t) > G21_TOL) && !wrong++) {
+            bad[0] = x;
+            bad[1] = y;
+            bad[2] = p[0] | p[1] << 8;
+            bad[3] = s | t << 8;
+         }
+      }
+   }
+   if (wrong) {
+      printf("%s: %u pixels wrong, first (%d, %d) 0x%04x, want 0x%04x (t, s)\n", what, wrong,
+             bad[0], bad[1], bad[2], bad[3]);
+      bad_cells++;
+   }
+}
+
+static int
+case_pointcoord(void)
+{
+   static const char *vs = "#version 120\n"
+                           "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = vec4(0.25); }\n";
+   static const char *fs[2] = {
+      "#version 120\n"
+      "void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }\n",
+      "#version 120\n"
+      "void main() { gl_FragColor = vec4(gl_TexCoord[0].st, 0.0, 1.0); }\n"};
+   static const char *name[2][2] = {{"pointcoord", "coord_replace"},
+                                    {"pointcoord.fbo", "coord_replace.fbo"}};
+   GLuint fbo, t;
+
+   p_glGenTextures(1, &t);
+   p_glBindTexture(GL_TEXTURE_2D, t);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, G21_SIZE_PX, G21_SIZE_PX, 0, GL_RGBA,
+                  GL_UNSIGNED_BYTE, NULL);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glGenFramebuffers(1, &fbo);
+   p_glPointSize(G21_POINT_PX);
+   p_glEnable(GL_POINT_SPRITE);
+   p_glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
+   p_glClearColor(0, 0, 0, 1);
+   for (unsigned f = 0; f < 2; f++) {
+      if (f) {
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+         if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            printf("framebuffer incomplete\n");
+            return 0;
+         }
+      }
+      for (unsigned k = 0; k < 2; k++) {
+         GLuint p = p_glCreateProgram();
+
+         p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+         p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs[k]));
+         p_glLinkProgram(p);
+         p_glUseProgram(p);
+         p_glClear(GL_COLOR_BUFFER_BIT);
+         p_glBegin(GL_POINTS);
+         p_glVertex2f(0, 0);
+         p_glEnd();
+         p_glFinish();
+         check_point(name[f][k]);
+      }
+   }
+   return 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -459,7 +1029,7 @@ main(int argc, char **argv)
    int ran;
    GLenum err;
 
-   if (!context())
+   if (!context(!strcmp(c, "hfloat")))
       return 2;
    if (!strcmp(c, "version"))
       ran = case_version();
@@ -471,8 +1041,27 @@ main(int argc, char **argv)
       ran = case_shadow(GL_LEQUAL, "shadow_lequal") && case_shadow(GL_GREATER, "shadow_greater");
    else if (!strcmp(c, "flat"))
       ran = case_flat();
+   else if (!strcmp(c, "zls"))
+      ran = case_zls();
+   else if (!strcmp(c, "dbias"))
+      ran = case_dbias();
+   else if (!strcmp(c, "vtf"))
+      ran = case_vtf();
+   else if (!strcmp(c, "facing"))
+      ran = case_facing(0);
+   else if (!strcmp(c, "twoside"))
+      ran = case_facing(1);
+   else if (!strcmp(c, "hfloat"))
+      ran = case_hfloat();
+   else if (!strcmp(c, "alphatest"))
+      ran = case_alphatest();
+   else if (!strcmp(c, "clipplane"))
+      ran = case_clipplane();
+   else if (!strcmp(c, "pointcoord"))
+      ran = case_pointcoord();
    else {
-      fprintf(stderr, "cases: version quads depthtex shadow flat\n");
+      fprintf(stderr, "cases: version quads depthtex shadow flat zls dbias vtf facing twoside "
+                      "hfloat alphatest clipplane pointcoord\n");
       return 2;
    }
    err = p_glGetError();

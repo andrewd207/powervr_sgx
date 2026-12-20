@@ -650,23 +650,26 @@ sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler
 }
 
 bool
-sgx544_tex_slice_grid(unsigned w, unsigned h, unsigned d, struct sgx_slices *s)
+sgx544_tex_slice_grid(unsigned w, unsigned h, unsigned d, unsigned levels, struct sgx_slices *s)
 {
-   const unsigned tile_w = w + 2 * SGX_SLICE_GUTTER, tile_h = h + 2 * SGX_SLICE_GUTTER;
+   const unsigned tile_w = w + 2 * SGX_SLICE_GUTTER;
    size_t best = 0;
 
-   *s = (struct sgx_slices){.size = {w, h, d}};
-   if (!w || !h || !d)
+   *s = (struct sgx_slices){.size = {w, h, d}, .levels = levels};
+   if (!w || !h || !d || levels > SGX_SLICE_LEVELS_MAX)
       return false;
    for (unsigned cols = 1; cols <= d && cols * tile_w <= SGX544_T1_SIZE_MAX; cols++) {
-      const unsigned rows = DIV_ROUND_UP(d, cols);
-      const size_t texels = (size_t)sgx544_tex_pad(cols * tile_w) * sgx544_tex_pad(rows * tile_h);
+      struct sgx_slices at = *s;
 
-      if (rows * tile_h > SGX544_T1_SIZE_MAX || (best && texels >= best))
+      at.cols = cols;
+      at.rows = DIV_ROUND_UP(d, cols);
+      const unsigned tiles_h = sgx544_tex_slices_h(&at);
+      const size_t texels = (size_t)sgx544_tex_pad(cols * tile_w) * sgx544_tex_pad(tiles_h);
+
+      if (tiles_h > SGX544_T1_SIZE_MAX || (best && texels >= best))
          continue;
       best = texels;
-      s->cols = cols;
-      s->rows = rows;
+      *s = at;
    }
    return best != 0;
 }
@@ -680,7 +683,7 @@ sgx544_tex_slices_w(const struct sgx_slices *s)
 unsigned
 sgx544_tex_slices_h(const struct sgx_slices *s)
 {
-   return s->rows * (s->size[1] + 2 * SGX_SLICE_GUTTER);
+   return sgx_slices_level_y(s, MAX2(s->levels, 1));
 }
 
 size_t
@@ -704,17 +707,17 @@ slice_places(unsigned i, unsigned n, unsigned at[3])
 }
 
 void
-sgx544_tex_encode_slice(const struct sgx544_tex_fmt *f, const struct sgx_slices *s, unsigned z,
-                        uint8_t *dst, const uint8_t *src, size_t src_stride, unsigned x0,
+sgx544_tex_encode_slice(const struct sgx544_tex_fmt *f, const struct sgx_slices *s, unsigned level,
+                        unsigned z, uint8_t *dst, const uint8_t *src, size_t src_stride, unsigned x0,
                         unsigned y0, unsigned x1, unsigned y1)
 {
-   const unsigned w = s->size[0], h = s->size[1];
+   const unsigned w = u_minify(s->size[0], level), h = u_minify(s->size[1], level);
    const unsigned pw = sgx544_tex_pad(sgx544_tex_slices_w(s));
    const unsigned ph = sgx544_tex_pad(sgx544_tex_slices_h(s));
    const unsigned tx = z % s->cols * (w + 2 * SGX_SLICE_GUTTER);
-   const unsigned ty = z / s->cols * (h + 2 * SGX_SLICE_GUTTER);
+   const unsigned ty = sgx_slices_level_y(s, level) + z / s->cols * (h + 2 * SGX_SLICE_GUTTER);
 
-   if (z >= s->size[2])
+   if (level >= MAX2(s->levels, 1) || z >= u_minify(s->size[2], level))
       return;
    for (unsigned y = y0; y < MIN2(y1, h); y++) {
       unsigned ys[3], ny = slice_places(y, h, ys);
@@ -731,8 +734,11 @@ sgx544_tex_encode_slice(const struct sgx544_tex_fmt *f, const struct sgx_slices 
 }
 
 bool
-sgx544_tex_slice_state(const struct pipe_sampler_state *ss, struct sgx_slices *s)
+sgx544_tex_slice_state(const struct pipe_sampler_state *ss, unsigned first, unsigned last,
+                       struct sgx_slices *s)
 {
+   const bool min_linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR;
+   const bool mag_linear = ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
    const unsigned wrap[SGX_SLICE_AXES] = {ss->wrap_s, ss->wrap_t, ss->wrap_r};
 
    for (unsigned i = 0; i < SGX_SLICE_AXES; i++) {
@@ -744,21 +750,37 @@ sgx544_tex_slice_state(const struct pipe_sampler_state *ss, struct sgx_slices *s
                    : word == SGX544_T0_WRAP_VAL_MIRROR ? SGX_SLICE_WRAP_MIRROR
                                                        : SGX_SLICE_WRAP_CLAMP;
    }
-   /* (with a filter each way the slices are mixed for both) */
-   s->linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR ||
-               ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
+   /* (with a filter each way the slices are mixed for both, and the NEAREST one rounds) */
+   s->linear = min_linear || mag_linear;
+   s->snap = min_linear == mag_linear ? SGX_SLICE_SNAP_NONE
+             : mag_linear             ? SGX_SLICE_SNAP_MIN
+                                      : SGX_SLICE_SNAP_MAG;
+   s->first = first;
+   s->sampled = 1;
+   if (ss->min_mip_filter != PIPE_TEX_MIPFILTER_NONE && last > first) {
+      s->sampled = last - first + 1;
+      s->mip = ss->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR ? SGX_SLICE_MIP_LINEAR
+                                                               : SGX_SLICE_MIP_NEAREST;
+   }
+   /* (OpenGL 2.1 3.8.9) */
+   s->mag_half = s->snap == SGX_SLICE_SNAP_MIN && ss->min_mip_filter != PIPE_TEX_MIPFILTER_NONE;
+   if (s->mip || s->snap) {
+      s->bias = ss->lod_bias;
+      s->min_lod = MAX2(ss->min_lod, 0.0f);
+      s->max_lod = MIN2(ss->max_lod, (float)SGX_SLICE_LEVELS_MAX);
+   }
    return true;
 }
 
 bool
 sgx544_tex_slice_words(const struct sgx544_tex_fmt *f, const struct sgx_slices *s,
-                       const struct pipe_sampler_state *ss, uint32_t base, uint32_t t[4])
+                       uint32_t base, uint32_t t[4])
 {
    const struct sgx544_tex_state st = {
       .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
       .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
-      .min_linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR,
-      .mag_linear = ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR,
+      .min_linear = s->linear,
+      .mag_linear = s->linear,
       .mip_filter = PIPE_TEX_MIPFILTER_NONE,
    };
 

@@ -225,8 +225,8 @@ zls_target(struct sgx_context *ctx, struct sgx_resource *zs, uint32_t w,
  * surface's and the resource's: EXT_multisampled_render_to_texture asks a
  * 1-sample texture for a 4-sample render (the surface) and the PBE resolves
  * each tile into the texture, while a 4x renderbuffer's resource holds 4 */
-static unsigned
-frame_samples(const struct sgx_context *ctx)
+unsigned
+sgx_frame_samples(const struct sgx_context *ctx)
 {
    const struct pipe_surface *cbuf = sgx_cbuf(ctx);
    const struct pipe_resource *res = cbuf->texture;
@@ -298,7 +298,7 @@ begin_frame(struct sgx_context *ctx, bool zs_cleared)
     * stored, so the colour buffer holds the resolved pixels.  The surface's
     * samples, not only the resource's: EXT_multisampled_render_to_texture
     * renders 4x into the surface of a 1-sample texture (frame_samples) */
-   t.samples = frame_samples(ctx);
+   t.samples = sgx_frame_samples(ctx);
    /* a window buffer's EGL_KHR_partial_update damage: the render changes those tiles alone */
    if (res->partial && res->damage && target_res == res && !level && !layer &&
        t.samples <= 1 && !ctx->rt_plane) {
@@ -1471,7 +1471,7 @@ fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
         /* the sample coverage's emulated mask, a float a bit of the 2x2 lattice
          * (sgx_program.c lower_coverage), and whether alpha is to coverage */
         if (k->k >= SGX_K_COVERAGE && k->k < SGX_K_COVERAGE + 4) {
-           unsigned n = frame_samples(ctx), all = (1u << n) - 1;
+           unsigned n = sgx_frame_samples(ctx), all = (1u << n) - 1;
 
            v = (ctx->sample_mask & all) >> (k->k - SGX_K_COVERAGE) & 1 ? 1.0f
                                                                       : 0.0f;
@@ -2770,7 +2770,7 @@ sgx_draw_vbo_impl(struct pipe_context *pctx, const struct pipe_draw_info *info,
     /* GL_SAMPLE_COVERAGE or GL_SAMPLE_ALPHA_TO_COVERAGE on a 4x target: the
      * fragment program emulates the coverage (lower_coverage) */
     {
-       unsigned n = frame_samples(ctx), all = (1u << n) - 1;
+       unsigned n = sgx_frame_samples(ctx), all = (1u << n) - 1;
 
        ctx->cov_need = n > 1 &&
                        ((ctx->sample_mask & all) != all ||
@@ -3013,7 +3013,7 @@ sgx_draw_vbo_impl(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (fs->kind == SGX_SHADER_COMPILED) {
       /* a 4x target: a discard's depth plane comes after the sample
        * positions word, one more register (sgxws_fs_feedback) */
-      bool ms4 = fs->discard_pa >= 0 && frame_samples(ctx) > 1;
+      bool ms4 = fs->discard_pa >= 0 && sgx_frame_samples(ctx) > 1;
 
       fsp = fs->prog;
       if (blend || ms4) {

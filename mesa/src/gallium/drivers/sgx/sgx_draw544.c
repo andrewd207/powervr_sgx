@@ -301,12 +301,11 @@ sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsign
       /* a 3D texture's slices, tiles of a 2D one (sgx_lower_slices_fs) */
       if (vs)
          why = "a vertex program does not read a 3D texture";
-      else if (view->u.tex.first_level)
-         why = "a 3D view that starts above level 0 is not sampled";
       else if (!res->texture || !sgx544_tex_format(p->format, &f))
          why = "it has no device copy";
-      else if (!sgx544_tex_slice_state(ss, &slices) ||
-               !sgx544_tex_slice_words(&f, &slices, ss, res->bo.va, tex))
+      else if (!sgx544_tex_slice_state(ss, view->u.tex.first_level, view->u.tex.last_level,
+                                       &slices) ||
+               !sgx544_tex_slice_words(&f, &slices, res->bo.va, tex))
          why = "its size or wrap mode has no texture word";
       *read = SGX544_READ_BO;
       *whyp = why;
@@ -600,12 +599,16 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
       }
       struct sgx2_blend blend;
 
-      if (sgx544_blend_options(ctx, &blend) && blend.enable)
+      if ((sgx544_blend_options(ctx, &blend) && blend.enable) || fs->keeps_tile544)
          st.pass_type = SGXWS_PASS_TYPE_VAL_TRANSLUCENT;
       /* a discarding program draws punch-through, as the stock driver's does (the compiler
        * refuses a discard with blending, whose pass type is not known here) */
       if (fs->discards544)
          st.pass_type = SGXWS_PASS_TYPE_VAL_PUNCH_THROUGH;
+      /* a line or point whose discards keep the tile's colour writes no depth: the gaps would too
+       * (a triangle's program keeps it only where none is written: sgx_usse2_specialize_for) */
+      if (fs->keeps_tile544)
+         st.depth_write = false;
       /* an occlusion query's draw: its result word (sgx_state.c) */
       st.vis = sgx_vis_draw(ctx, fs->discards544);
       if (sgxws_draw(ctx->hw, &d)) {
@@ -893,6 +896,9 @@ out:
  * (sgx_pipe_shader.flat_inputs) from its primitive's provoking vertex (the last, or the first
  * with flatshade_first). A flat output computed from other inputs too (lighting) stays
  * interpolated. Lines and triangles; false when the draw is not one for this path.
+ *
+ * A stippled line's vertices are made here too: each has an input of its own that says which end of
+ * the line it is (sgx_pipe_shader.line_start_slot544).
  */
 static bool
 draw_flat(struct sgx_context *ctx, const struct pipe_draw_info *info,
@@ -901,7 +907,7 @@ draw_flat(struct sgx_context *ctx, const struct pipe_draw_info *info,
           const uint64_t *tex_fprint, const uint64_t *sa_fprint)
 {
    const struct sgx_pipe_shader *vs = ctx->vs;
-   const uint32_t flat = vs->flat_inputs;
+   const uint32_t flat = ctx->fs->flat544 ? vs->flat_inputs : 0;
    const unsigned per = ctx->prim544 == SGXWS_LINES ? SGX544_FLAT_LINE_VERTS
                                                     : SGX544_FLAT_TRIANGLE_VERTS;
    const bool first = ctx->rasterizer && ctx->rasterizer->base.flatshade_first;
@@ -909,7 +915,7 @@ draw_flat(struct sgx_context *ctx, const struct pipe_draw_info *info,
    const void *idx = NULL;
    float *verts = NULL;
 
-   if (!ctx->fs->flat544 || !flat || ctx->prim544 == SGXWS_POINTS)
+   if ((!flat && !vs->line_start_slot544) || ctx->prim544 == SGXWS_POINTS)
       return false;
    if (!u_trim_pipe_prim(info->mode, &count))
       return true; /* no primitive */
@@ -941,6 +947,8 @@ draw_flat(struct sgx_context *ctx, const struct pipe_draw_info *info,
 
          for (unsigned k = 0; k < attrs; k++)
             fetch(ctx, k, flat >> k & 1 ? pv : v, verts + (i * attrs + k) * VEC4_DWORDS);
+         if (vs->line_start_slot544)
+            verts[(i * attrs + vs->line_start_slot544 - 1) * VEC4_DWORDS] = li % per == 0;
       }
       draw_submit(ctx, (const uint32_t *)verts, n, NULL, 0, NULL, tex, tex_fprint, sa_fprint);
    }
@@ -1102,7 +1110,8 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
       return;
    }
    /* a line drawn by a discarding program locked the SGX545's 3D up (STATE.md "Lines and
-    * points"), and nothing says the SGX544 is different: not drawn */
+    * points"), and nothing says the SGX544 is different: not drawn. (Most keep the tile's colour
+    * instead and don't come here; those that write stencil do) */
    if (ctx->prim544 != SGXWS_TRIANGLES && ctx->fs->discards544) {
       if (!ctx->warned_prim)
          fprintf(stderr, "sgx: SGX544: lines or points of a discarding pixel program are "

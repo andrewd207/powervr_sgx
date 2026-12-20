@@ -723,7 +723,7 @@ lower_plane_handle(nir_builder *b, nir_tex_instr *tex, void *data)
  * don't fit in SA go to memory. */
 /* the varying-layout dump's switch (a probe tool, compile_shader) */
 #define SGX_VARY_DUMP_ENV "SGX_VARY_DUMP"
-/* SGX_DISCARD=1: the SGX544 compiles a fragment discard (off by default) */
+/* SGX_DISCARD=0: the SGX544 compiles no fragment discard */
 #define SGX_DISCARD_ENV "SGX_DISCARD"
 
 static bool
@@ -731,7 +731,7 @@ discard544_on(void)
 {
    const char *v = getenv(SGX_DISCARD_ENV);
 
-   return v && atoi(v) != 0;
+   return !v || atoi(v) != 0;
 }
 
 /* SGX_PDS_MERGE=0: a plain texture2D(s, v) beside a dependent read (or several varyings) is a
@@ -1110,6 +1110,27 @@ flat_only_inputs(nir_shader *nir, const struct sgx_varyings *fs_vary)
  * the indices it gathers, but an extra vertex input the draw fills with the
  * vertex's own index into the buffers, the base vertex included
  * (sgx_draw.c fetch_vertex), in the attribute slot after the shader's own */
+/* a vertex input the draw fills, in the attribute slot after the shader's own */
+static nir_variable *
+add_vertex_input(nir_shader *nir, const struct glsl_type *type, const char *name)
+{
+   unsigned loc = VERT_ATTRIB_GENERIC0, slot = 0;
+
+   nir_foreach_shader_in_variable (var, nir) {
+      const unsigned slots = glsl_count_attribute_slots(var->type, true);
+
+      loc = MAX2(loc, var->data.location + slots);
+      if (var->name)
+         slot = MAX2(slot, var->data.driver_location + slots);
+   }
+   nir_variable *v = nir_variable_create(nir, nir_var_shader_in, type, name);
+
+   v->data.location = loc;
+   v->data.driver_location = slot;
+   nir->info.inputs_read |= BITFIELD64_BIT(loc);
+   return v;
+}
+
 struct vertex_id_data {
    nir_variable *var;
    bool ints;
@@ -1123,21 +1144,8 @@ lower_vertex_id(nir_builder *b, nir_intrinsic_instr *in, void *data)
    if (in->intrinsic != nir_intrinsic_load_vertex_id)
       return false;
    if (!d->var) {
-      unsigned loc = VERT_ATTRIB_GENERIC0, slot = 0;
-
-      nir_foreach_shader_in_variable (var, b->shader) {
-         loc = MAX2(loc, var->data.location +
-                            glsl_count_attribute_slots(var->type, true));
-         if (var->name)
-            slot = MAX2(slot, var->data.driver_location +
-                                 glsl_count_attribute_slots(var->type, true));
-      }
-      d->var = nir_variable_create(b->shader, nir_var_shader_in,
-                                   d->ints ? glsl_int_type() : glsl_float_type(),
-                                   "sgx_vertex_id");
-      d->var->data.location = loc;
-      d->var->data.driver_location = slot;
-      b->shader->info.inputs_read |= BITFIELD64_BIT(loc);
+      d->var = add_vertex_input(b->shader, d->ints ? glsl_int_type() : glsl_float_type(),
+                                "sgx_vertex_id");
    }
    b->cursor = nir_before_instr(&in->instr);
    nir_def *v = nir_load_var(b, d->var);
@@ -1687,6 +1695,115 @@ lower_point_coord_vs(nir_shader *nir, const float vp[SGX_SPEC_POINT_VP_WORDS], f
    nir_store_var(&b, point, nir_vec3(&b, c[0], c[1], nir_frcp(&b, s)),
                  nir_component_mask(SGX_POINT_VARYING_COMPS));
    nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+/*
+ * glLineStipple on a USSE2 core. A discarding program's lines are not drawn (sgx_draw544_vbo), so the
+ * gaps put the tile's colour back (discard_keeps_tile). The pixel program counts the pixels from the
+ * line's start along its longer axis: the vertex program writes (w x, w y, w) of the window position
+ * at the start and zero at the end, and the varying is that of the start at every pixel but for a
+ * factor, whatever the perspective, which the division by its w takes out.
+ *
+ * The count starts again at each segment of a strip or loop (OpenGL 2.1 3.4.2 goes on), as no vertex
+ * has the length of the ones before it.
+ */
+#define SGX_LINE_VARYING_NAME  "sgx_line_start"
+#define SGX_LINE_VARYING_SLOT  VARYING_SLOT_VAR28
+#define SGX_LINE_VARYING_COMPS 3u
+/* the first pixel's centre is 0 to 1 past the start: half the room for an inexact division each way */
+#define SGX_LINE_COUNT_BIAS    0.125f
+
+static nir_variable *
+add_line_varying(nir_shader *nir, nir_variable_mode mode)
+{
+   nir_foreach_variable_with_modes (var, nir, mode) {
+      if (var->data.location == SGX_LINE_VARYING_SLOT)
+         return NULL;
+   }
+   nir_variable *v = nir_variable_create(nir, mode, glsl_vec_type(SGX_LINE_VARYING_COMPS),
+                                         SGX_LINE_VARYING_NAME);
+
+   v->data.location = SGX_LINE_VARYING_SLOT;
+   v->data.precision = GLSL_PRECISION_HIGH;
+   return v;
+}
+
+/* whether the program reads the varying now */
+static bool
+lower_line_stipple_fs(nir_shader *nir, uint32_t stipple)
+{
+   const uint32_t pattern = FIELD_GET(SGX_LINE_STIPPLE_PATTERN_MASK, stipple);
+   const unsigned factor = FIELD_GET(SGX_LINE_STIPPLE_FACTOR_MASK, stipple);
+   nir_variable *start = add_line_varying(nir, nir_var_shader_in);
+   uint32_t rows[SGX_STIPPLE_SIZE], row = 0;
+
+   if (!start)
+      return false;
+   /* a polygon stipple of one row, its first pixel the highest bit */
+   for (unsigned k = 0; k < SGX_STIPPLE_SIZE; k++)
+      row = row << 1 | (pattern >> k % SGX_LINE_STIPPLE_BITS & 1);
+   for (unsigned k = 0; k < SGX_STIPPLE_SIZE; k++)
+      rows[k] = row;
+
+   nir_variable *pos = nir_get_variable_with_location(nir, nir_var_shader_in, VARYING_SLOT_POS,
+                                                      glsl_vec4_type());
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *s = nir_load_var(&b, start);
+   nir_def *from = nir_fmul(&b, nir_trim_vector(&b, s, 2), nir_frcp(&b, nir_channel(&b, s, 2)));
+   nir_def *d = nir_fabs(&b, nir_fsub(&b, nir_trim_vector(&b, nir_load_var(&b, pos), 2), from));
+   nir_def *n = nir_ffloor(&b, nir_fadd_imm(&b, nir_fmax(&b, nir_channel(&b, d, 0),
+                                                         nir_channel(&b, d, 1)),
+                                            SGX_LINE_COUNT_BIAS));
+
+   if (factor > 1) /* (the half as in slice_tile) */
+      n = nir_ffloor(&b, nir_fmul_imm(&b, nir_fadd_imm(&b, n, 0.5), 1.0 / factor));
+   nir_discard_if(&b, nir_inot(&b, sgx_stipple_bit(&b, n, nir_imm_float(&b, 0.0f), rows)));
+   nir->info.fs.uses_discard = true;
+   nir_progress(true, impl, nir_metadata_none);
+   return true;
+}
+
+/* the lines' vertex program: the varying above; the slot of the input the draw gives 1 at a line's
+ * start, plus 1, or 0 */
+static unsigned
+lower_line_start_vs(nir_shader *nir, const float vp[SGX_SPEC_POINT_VP_WORDS])
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_intrinsic_instr *pos = NULL;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+
+         if (in->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
+
+         if (var && var->data.mode == nir_var_shader_out && var->data.location == VARYING_SLOT_POS)
+            pos = in;
+      }
+   }
+   nir_variable *line = pos ? add_line_varying(nir, nir_var_shader_out) : NULL;
+
+   if (!line) {
+      fprintf(stderr, "sgx: glLineStipple: the vertex program has no room for the line's start, the "
+                      "pattern is undefined\n");
+      return 0;
+   }
+   nir_variable *at_start = add_vertex_input(nir, glsl_float_type(), "sgx_line_at_start");
+   nir_builder b = nir_builder_at(nir_after_instr(&pos->instr));
+   nir_def *p = pos->src[1].ssa, *w = nir_channel(&b, p, 3), *on = nir_load_var(&b, at_start);
+   nir_def *c[2];
+
+   for (unsigned k = 0; k < 2; k++)
+      c[k] = nir_fadd(&b, nir_fmul_imm(&b, nir_channel(&b, p, k), vp[k]), nir_fmul_imm(&b, w, vp[2 + k]));
+   nir_store_var(&b, line, nir_fmul(&b, nir_vec3(&b, c[0], c[1], w), on),
+                 nir_component_mask(SGX_LINE_VARYING_COMPS));
+   nir_progress(true, impl, nir_metadata_control_flow);
+   return at_start->data.driver_location + 1;
 }
 
 /*
@@ -4084,6 +4201,7 @@ drop_discards(nir_shader *nir)
  * (sgx_fs_for). */
 struct coverage_state {
    bool done;
+   uint8_t spec; /* coverage_k */
 };
 
 /* one of the coverage emulation's floats (sgx_draw.c fill_consts) */
@@ -4094,7 +4212,19 @@ load_k(nir_builder *b, unsigned k)
                            .dest_type = nir_type_float32);
 }
 
-static void emit_coverage_discard(nir_builder *b, nir_def *color);
+/* ... or, on a USSE2 core, whose programs are made for the draw, its value (spec, the draw's
+ * sgx_usse2_spec.coverage; 0 for the other cores) */
+static nir_def *
+coverage_k(nir_builder *b, unsigned i, uint8_t spec)
+{
+   if (!spec)
+      return load_k(b, SGX_K_COVERAGE + i);
+   const bool on = i < SGX_COVERAGE_SAMPLES ? spec & BITFIELD_BIT(i) : spec & SGX_COVERAGE_ALPHA_FLAG;
+
+   return nir_imm_float(b, on ? 1.0f : 0.0f);
+}
+
+static void emit_coverage_discard(nir_builder *b, nir_def *color, uint8_t spec);
 
 static bool
 add_coverage_discard(nir_builder *b, nir_intrinsic_instr *in, void *data)
@@ -4124,14 +4254,14 @@ add_coverage_discard(nir_builder *b, nir_intrinsic_instr *in, void *data)
       return false;
    st->done = true;
    b->cursor = nir_before_instr(&in->instr);
-   emit_coverage_discard(b, color);
+   emit_coverage_discard(b, color, st->spec);
    return true;
 }
 
 /* the discard itself, at b's cursor; color is the fragment's final color
  * (its alpha is alpha to coverage's) */
 static void
-emit_coverage_discard(nir_builder *b, nir_def *color)
+emit_coverage_discard(nir_builder *b, nir_def *color, uint8_t spec)
 {
    /* the pixel's position: list A iterator 14 is source 0 of the PDS
     * (docs/PDS.md); an ES 2.0 fragment shader has no gl_FragCoord, so the
@@ -4160,16 +4290,14 @@ emit_coverage_discard(nir_builder *b, nir_def *color)
    nir_def *py = nir_fge_imm(b, nir_ffract(b, nir_fmul_imm(
                                         b, nir_channel(b, p, 1), 0.5f)),
                              0.5f);
-   nir_def *band = load_k(b, SGX_K_COVERAGE + 4);
+   nir_def *band = coverage_k(b, SGX_COVERAGE_SAMPLES, spec);
    nir_def *keep;
    nir_def *m01, *m23, *m;
    nir_def *fx = nir_b2f32(b, px), *fy = nir_b2f32(b, py);
 
    /* the lattice's bit: the mask's four bits, picked by (x & 1, y & 1) */
-   m01 = nir_bcsel(b, px, load_k(b, SGX_K_COVERAGE + 1),
-                   load_k(b, SGX_K_COVERAGE + 0));
-   m23 = nir_bcsel(b, px, load_k(b, SGX_K_COVERAGE + 3),
-                   load_k(b, SGX_K_COVERAGE + 2));
+   m01 = nir_bcsel(b, px, coverage_k(b, 1, spec), coverage_k(b, 0, spec));
+   m23 = nir_bcsel(b, px, coverage_k(b, 3, spec), coverage_k(b, 2, spec));
    m = nir_bcsel(b, py, m23, m01);
    /* alpha to coverage: the bit's quarter against the fragment's alpha */
    nir_def *a = color->num_components > 3 ? nir_channel(b, color, 3)
@@ -4188,9 +4316,9 @@ emit_coverage_discard(nir_builder *b, nir_def *color)
 }
 
 static void
-lower_coverage(nir_shader *nir)
+lower_coverage(nir_shader *nir, uint8_t spec)
 {
-   struct coverage_state st = {false};
+   struct coverage_state st = {.spec = spec};
 
    /* one store of the color, at the program's end (colour_output): the
     * discard before it covers every path, and alpha to coverage reads the
@@ -4205,7 +4333,7 @@ lower_coverage(nir_shader *nir)
       nir_function_impl *impl = nir_shader_get_entrypoint(nir);
       nir_builder b = nir_builder_at(nir_after_impl(impl));
 
-      emit_coverage_discard(&b, nir_imm_float(&b, 1.0f));
+      emit_coverage_discard(&b, nir_imm_float(&b, 1.0f), spec);
       nir_progress(true, impl, nir_metadata_none);
    }
 }
@@ -5866,6 +5994,7 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    /* a discard: the compiler's two-phase program, the kill in it; the draw is punch-through
     * and loads the kill's two sa words (sgx_draw544.c, sgx_frame544_rec.c) */
    so->discards544 = !vertex && out->discards;
+   so->keeps_tile544 = !vertex && ctx->usse2_spec.discard_keeps_tile;
    so->phase1_544 = so->discards544 ? out->phase1 : 0;
    so->flat544 = false;
    for (unsigned k = 0; !vertex && k < out->n_iters; k++)
@@ -6595,9 +6724,13 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          move_clip_distances(nir, nir_var_shader_in);
       if (ctx->usse2_spec.stipple)
          sgx_lower_stipple_fs(nir, ctx->usse2_spec.stipple_rows);
+      so->line_stipple544 = ctx->usse2_spec.line_stipple &&
+                            lower_line_stipple_fs(nir, ctx->usse2_spec.line_stipple);
    } else if (opts.usse2) {
       if (ctx->usse2_spec.point_coord)
          lower_point_coord_vs(nir, ctx->usse2_spec.point_vp, screen->core->point_size_max);
+      so->line_start_slot544 =
+         ctx->usse2_spec.line_start ? lower_line_start_vs(nir, ctx->usse2_spec.point_vp) : 0;
       /* (left as they are, they are refused: usse2_unsupported) */
       move_clip_distances(nir, nir_var_shader_out);
    }
@@ -6732,7 +6865,9 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       drop_discards(nir);
    /* the sample coverage's dither (lower_coverage), this variant's */
    if (!vertex && cov)
-      lower_coverage(nir);
+      lower_coverage(nir, 0);
+   else if (!vertex && opts.usse2 && ctx->usse2_spec.coverage)
+      lower_coverage(nir, ctx->usse2_spec.coverage);
    /* an integer colour buffer: output 0 packed for it, as one word */
    if (!vertex && so->rt_int) {
       unsigned kind = so->rt_int;
@@ -6783,12 +6918,10 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * forms and one phase */
    if (screen->core->usse == SGX_USSE2) {
       opts.usse2 = true;
-      /* a discard (the two-phase kill, usse2-isa.md "discard") only with SGX_DISCARD=1: with
-       * the render's pixel-event form a punch-through render finishes and kills right
-       * (sgx544_words.h, "the render's form"; dEQP-GLES2 discard 23 of 25), but glmark2's
-       * ideas scene, whose logo shadow then draws punch-through among other objects, takes a
-       * GPU page fault at 0x50 and a reset every run (2026-12-18, research/runs-2026-12-18/disc
-       * I1, I1b, ID; none with it off, I0). Off, the program is refused as before */
+      /* a discard is the two-phase kill (usse2-isa.md "discard"); with SGX_DISCARD=0 its program
+       * is refused. (It was off at first for a GPU page fault at 0x40 or 0x50 in glmark2's ideas
+       * scene. That was the driver's: a program whose compile for the draw failed was drawn at the
+       * next draw as it was first compiled, with texture state words of 0. usse2_specialize) */
       opts.no_discard = !discard544_on();
       /* the draw's uniform values as immediates (usse2_spec) */
       opts.uniform_immediates = true;
@@ -6888,8 +7021,10 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.f16_samples = opts.dep_f16_samples = false;
       opts.pds_samples_alone = false;
       opts.split_phases = false;
-      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
          opts.blend = ctx->usse2_spec.blend;
+         opts.discard_keeps_tile = ctx->usse2_spec.discard_keeps_tile;
+      }
       opts.tex_float = ctx->usse2_spec.tex_float;
       opts.front_face_invert = ctx->usse2_spec.face_invert;
    }
@@ -7543,8 +7678,9 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
 #define SGX_SPEC_BLEND_WORDS 10u
 /* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert, tex_float,
- * point_coord, point_replace, point_lower_left, clip_planes, stipple, point_vp) */
-#define SGX_SPEC_FLAG_WORDS  (10u + SGX_SPEC_POINT_VP_WORDS)
+ * point_coord, point_replace, point_lower_left, clip_planes, stipple, coverage,
+ * discard_keeps_tile, line_stipple, line_start, point_vp) */
+#define SGX_SPEC_FLAG_WORDS  (14u + SGX_SPEC_POINT_VP_WORDS)
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 /* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
@@ -7580,7 +7716,7 @@ spec_border_words(const struct sgx_usse2_spec *spec, uint32_t *w)
 }
 
 /* the 3D textures' words: their units, then each one's size and state */
-#define SGX_SPEC_SLICE_WORDS  (SGX_SLICE_AXES * 2u + 1u)
+#define SGX_SPEC_SLICE_WORDS  (SGX_SLICE_AXES * 2u + 10u)
 #define SGX_SPEC_SLICES_WORDS (1u + SGX_SPEC_TEX_UNITS * SGX_SPEC_SLICE_WORDS)
 
 static unsigned
@@ -7599,7 +7735,16 @@ spec_slices_words(const struct sgx_usse2_spec *spec, uint32_t *w)
          w[n++] = s->size[i];
          w[n++] = s->wrap[i];
       }
-      w[n++] = s->linear; /* (the grid follows from the size) */
+      w[n++] = s->linear; /* (the grid follows from the size and the levels) */
+      w[n++] = s->levels;
+      w[n++] = s->first;
+      w[n++] = s->sampled;
+      w[n++] = s->mip;
+      w[n++] = s->snap;
+      w[n++] = s->mag_half;
+      w[n++] = fui(s->bias);
+      w[n++] = fui(s->min_lod);
+      w[n++] = fui(s->max_lod);
    }
    return n;
 }
@@ -7642,6 +7787,10 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->point_lower_left;
    key[n_key++] = spec->clip_planes;
    key[n_key++] = spec->stipple;
+   key[n_key++] = spec->coverage;
+   key[n_key++] = spec->discard_keeps_tile;
+   key[n_key++] = spec->line_stipple;
+   key[n_key++] = spec->line_start;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       key[n_key++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -7741,6 +7890,10 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->point_lower_left;
    shape[n++] = spec->clip_planes;
    shape[n++] = spec->stipple;
+   shape[n++] = spec->coverage;
+   shape[n++] = spec->discard_keeps_tile;
+   shape[n++] = spec->line_stipple;
+   shape[n++] = spec->line_start;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       shape[n++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -7993,7 +8146,8 @@ sgx544_slices(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
       struct sgx_slices s;
 
       if (v && v->texture && ctx->samplers[unit] && v->target == PIPE_TEXTURE_3D &&
-          sgx_tex544_slices(v->texture, &s) && sgx544_tex_slice_state(ctx->samplers[unit], &s))
+          sgx_tex544_slices(v->texture, &s) &&
+          sgx544_tex_slice_state(ctx->samplers[unit], v->u.tex.first_level, v->u.tex.last_level, &s))
          spec->slices[unit] = s;
    }
 }
@@ -8342,6 +8496,23 @@ spec_variant_for(struct sgx_context *ctx, struct sgx_pipe_shader *so, uint64_t s
    return *slot;
 }
 
+/* whether the draw may write the stencil buffer, and that or the depth buffer */
+static bool
+draw544_writes_stencil(const struct sgx_context *ctx)
+{
+   const struct pipe_stencil_state *s = ctx->dsa ? ctx->dsa->base.stencil : NULL;
+
+   return ctx->framebuffer.zsbuf.texture && s && s[0].enabled && (s[0].writemask || s[1].writemask);
+}
+
+static bool
+draw544_writes_zs(const struct sgx_context *ctx)
+{
+   return draw544_writes_stencil(ctx) ||
+          (ctx->framebuffer.zsbuf.texture && ctx->dsa && ctx->dsa->base.depth_enabled &&
+           ctx->dsa->base.depth_writemask);
+}
+
 /* sgx_usse2_specialize, and with chosen (a pixel program) the variant of so for the draw's shape,
  * which it specialises, in *chosen */
 static bool
@@ -8380,6 +8551,40 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          spec.stipple = ctx->stipple->id;
          spec.stipple_rows = ctx->stipple->rows;
       }
+      /* a 4x target's sample coverage and alpha to coverage, on triangles: a discarding program's
+       * lines and points are not drawn (sgx_draw544_vbo), so theirs stay whole */
+      if (sgx_frame_samples(ctx) > 1 && discard544_on() && ctx->prim544 == SGXWS_TRIANGLES) {
+         const uint8_t mask = ctx->sample_mask & SGX_COVERAGE_MASK;
+         const bool alpha = ctx->blend && ctx->blend->base.alpha_to_coverage;
+
+         if (mask != SGX_COVERAGE_MASK || alpha)
+            spec.coverage = SGX_COVERAGE_ON_FLAG | mask | (alpha ? SGX_COVERAGE_ALPHA_FLAG : 0);
+      }
+      if (ctx->prim544 == SGXWS_LINES && ctx->rasterizer &&
+          ctx->rasterizer->base.line_stipple_enable && discard544_on()) {
+         const struct pipe_rasterizer_state *rs = &ctx->rasterizer->base;
+
+         if (rs->line_stipple_pattern != SGX_LINE_STIPPLE_PATTERN_MASK)
+            spec.line_stipple = FIELD_PREP(SGX_LINE_STIPPLE_PATTERN_MASK, rs->line_stipple_pattern) |
+                                FIELD_PREP(SGX_LINE_STIPPLE_FACTOR_MASK, rs->line_stipple_factor + 1);
+      }
+      const bool discards = so->nir->info.fs.uses_discard || spec.clip_planes || spec.stipple ||
+                            spec.coverage || spec.line_stipple;
+
+      if (ctx->prim544 == SGXWS_TRIANGLES) {
+         spec.discard_keeps_tile = spec.blend.enable && discards && !draw544_writes_zs(ctx) &&
+                                   !(ctx->occlusion && !ctx->queries_off);
+      } else if (discards && discard544_on() && !draw544_writes_stencil(ctx)) {
+         /* no discarding program draws lines or points (sgx_draw544_vbo): theirs put the tile's
+          * colour back, through a blend epilogue that otherwise replaces it */
+         spec.discard_keeps_tile = true;
+         if (!spec.blend.enable) {
+            spec.blend.enable = true;
+            spec.blend.rgb_func = spec.blend.alpha_func = SGX2_BLEND_FUNC_ADD;
+            spec.blend.rgb_src = spec.blend.alpha_src = SGX2_BLEND_FACTOR_ONE;
+            spec.blend.rgb_dst = spec.blend.alpha_dst = SGX2_BLEND_FACTOR_ZERO;
+         }
+      }
       spec.face_invert =
          BITSET_TEST(so->nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE) &&
          !(ctx->rasterizer && ctx->rasterizer->base.front_ccw);
@@ -8399,7 +8604,8 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    } else {
       spec.points = ctx->prim544 == SGXWS_POINTS && so->writes_psize;
       spec.point_coord = spec.points && ctx->fs && ctx->fs->point_coord544;
-      for (unsigned k = 0; spec.point_coord && k < 2; k++) {
+      spec.line_start = ctx->prim544 == SGXWS_LINES && ctx->fs && ctx->fs->line_stipple544;
+      for (unsigned k = 0; (spec.point_coord || spec.line_start) && k < 2; k++) {
          spec.point_vp[k] = ctx->viewport.scale[k];
          spec.point_vp[2 + k] = ctx->viewport.translate[k];
       }

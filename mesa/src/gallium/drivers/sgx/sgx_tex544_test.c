@@ -859,16 +859,16 @@ test_slices(void)
 
    for (unsigned w = 1; w <= SLICES_SIDE_MAX; w++)
       for (unsigned d = 1; d <= SLICES_SIDE_MAX; d++)
-         CHECK(sgx544_tex_slice_grid(w, SLICES_SIDE_MAX, d, &s) && s.cols * s.rows >= d &&
+         CHECK(sgx544_tex_slice_grid(w, SLICES_SIDE_MAX, d, SGX_SLICE_LEVELS_MAX, &s) && s.cols * s.rows >= d &&
                   sgx544_tex_slices_w(&s) <= SGX544_T1_SIZE_MAX &&
                   sgx544_tex_slices_h(&s) <= SGX544_T1_SIZE_MAX,
                "no grid for %u x %u x %u", w, SLICES_SIDE_MAX, d);
-   sgx544_tex_slice_grid(SLICES_SIDE_MAX, SLICES_SIDE_MAX, SLICES_SIDE_MAX, &s);
+   sgx544_tex_slice_grid(SLICES_SIDE_MAX, SLICES_SIDE_MAX, SLICES_SIDE_MAX, SGX_SLICE_LEVELS_MAX, &s);
    CHECK(sgx544_tex_slices_bytes(&f, &s) == 2048u * 2048u * BYTES_RGBA, "128 cubed takes %zu bytes",
          sgx544_tex_slices_bytes(&f, &s));
-   CHECK(!sgx544_tex_slice_grid(4096, 4, 4, &s), "a slice with no room for its gutter has a grid");
+   CHECK(!sgx544_tex_slice_grid(4096, 4, 4, 1, &s), "a slice with no room for its gutter has a grid");
    for (unsigned single = 0; single < 2; single++) {
-      CHECK(sgx544_tex_slice_grid(SLICES_W, SLICES_H, SLICES_D, &s), "no grid");
+      CHECK(sgx544_tex_slice_grid(SLICES_W, SLICES_H, SLICES_D, 1, &s), "no grid");
       uint8_t *mem = calloc(1, sgx544_tex_slices_bytes(&f, &s));
       const unsigned pw = sgx544_tex_pad(sgx544_tex_slices_w(&s));
       const unsigned ph = sgx544_tex_pad(sgx544_tex_slices_h(&s));
@@ -879,10 +879,10 @@ test_slices(void)
             for (unsigned x = 0; x < SLICES_W; x++)
                src[y][x] = 1 + x + 16 * y + 256 * z;
          if (!single)
-            sgx544_tex_encode_slice(&f, &s, z, mem, (const uint8_t *)src, sizeof(src[0]), 0, 0, ~0u,
+            sgx544_tex_encode_slice(&f, &s, 0, z, mem, (const uint8_t *)src, sizeof(src[0]), 0, 0, ~0u,
                                     ~0u);
          for (unsigned i = 0; single && i < SLICES_W * SLICES_H; i++)
-            sgx544_tex_encode_slice(&f, &s, z, mem, (const uint8_t *)src, sizeof(src[0]),
+            sgx544_tex_encode_slice(&f, &s, 0, z, mem, (const uint8_t *)src, sizeof(src[0]),
                                     i % SLICES_W, i / SLICES_W, i % SLICES_W + 1, i / SLICES_W + 1);
       }
       for (unsigned z = 0; z < SLICES_D; z++) {
@@ -903,6 +903,60 @@ test_slices(void)
    }
 }
 
+/* a mipmap's levels: every texel and gutter of every slice of every level is at its own place, where
+ * the level's tiles are, and nothing else is written */
+static void
+test_slices_levels(void)
+{
+   const struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_R8G8B8A8_UNORM);
+   static const unsigned sizes[][SGX_SLICE_AXES] = {{16, 16, 16}, {5, 3, 7}, {32, 4, 1}, {1, 8, 30}};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+      const unsigned *n = sizes[i];
+      const unsigned levels = util_logbase2(MAX3(n[0], n[1], n[2])) + 1;
+      struct sgx_slices s;
+
+      CHECK(sgx544_tex_slice_grid(n[0], n[1], n[2], levels, &s), "no grid");
+      const unsigned aw = sgx544_tex_slices_w(&s), ah = sgx544_tex_slices_h(&s);
+      const unsigned pw = sgx544_tex_pad(aw), ph = sgx544_tex_pad(ah);
+      const size_t texels = sgx544_tex_slices_bytes(&f, &s) / BYTES_RGBA;
+      uint32_t *mem = calloc(texels, BYTES_RGBA), *src = malloc(n[0] * n[1] * BYTES_RGBA);
+      unsigned wrong = 0, written = 0, places = 0;
+
+      for (unsigned l = 0; l < levels; l++) {
+         const unsigned w = u_minify(n[0], l), h = u_minify(n[1], l);
+
+         for (unsigned z = 0; z < u_minify(n[2], l); z++) {
+            for (unsigned t = 0; t < w * h; t++)
+               src[t] = 1 + t + 4096 * z + 1048576 * l;
+            sgx544_tex_encode_slice(&f, &s, l, z, (uint8_t *)mem, (const uint8_t *)src,
+                                    w * BYTES_RGBA, 0, 0, ~0u, ~0u);
+         }
+      }
+      for (unsigned l = 0; l < levels; l++) {
+         const unsigned w = u_minify(n[0], l), h = u_minify(n[1], l);
+
+         for (unsigned z = 0; z < u_minify(n[2], l); z++)
+            for (unsigned y = 0; y < h + 2; y++)
+               for (unsigned x = 0; x < w + 2; x++) {
+                  const unsigned tx = z % s.cols * (w + 2) + x;
+                  const unsigned ty = sgx_slices_level_y(&s, l) + z / s.cols * (h + 2) + y;
+
+                  places++;
+                  wrong += tx >= aw || ty >= ah ||
+                           mem[sgx544_tex_twiddle(tx, ty, pw, ph)] !=
+                              1 + (y + h - 1) % h * w + (x + w - 1) % w + 4096 * z + 1048576 * l;
+               }
+      }
+      for (size_t t = 0; t < texels; t++)
+         written += mem[t] != 0;
+      CHECK(!wrong && written == places, "size %u: %u texels wrong, %u written of %u", i, wrong,
+            written, places);
+      free(mem);
+      free(src);
+   }
+}
+
 /* a 3D texture's tiles as sgx544_tex_encode_slice writes them, against the block encoder given the
  * same tiles, gutters and all, as one flat image: every tile's bytes agree, in every format */
 static void
@@ -917,7 +971,7 @@ test_slices_agree(void)
       if (!sgx544_tex_format(fo, &f) || f.etc1)
          continue;
       n_formats++;
-      CHECK(sgx544_tex_slice_grid(SLICES_W, SLICES_H, SLICES_D, &s), "no grid");
+      CHECK(sgx544_tex_slice_grid(SLICES_W, SLICES_H, SLICES_D, 1, &s), "no grid");
 
       const unsigned aw = sgx544_tex_slices_w(&s), ah = sgx544_tex_slices_h(&s);
       const unsigned tw = SLICES_W + 2 * SGX_SLICE_GUTTER, th = SLICES_H + 2 * SGX_SLICE_GUTTER;
@@ -932,7 +986,7 @@ test_slices_agree(void)
          const uint8_t *from = src + z * slice;
          uint8_t *to = flat + (z / s.cols * th * aw + z % s.cols * tw) * ub;
 
-         sgx544_tex_encode_slice(&f, &s, z, a, from, row, 0, 0, ~0u, ~0u);
+         sgx544_tex_encode_slice(&f, &s, 0, z, a, from, row, 0, 0, ~0u, ~0u);
          for (unsigned y = 0; y < th; y++)
             for (unsigned x = 0; x < tw; x++)
                memcpy(to + (y * aw + x) * ub,
@@ -985,6 +1039,7 @@ main(void)
    test_linear_layout();
    test_imported_strided();
    test_slices();
+   test_slices_levels();
    test_slices_agree();
    if (failures) {
       printf("%d failures\n", failures);

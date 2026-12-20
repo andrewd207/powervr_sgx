@@ -6076,7 +6076,8 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
 
       l->in.nosched |= !!(var & SGX_DEP_VARIANT_NOSCHED);
-      if (var & SGX_DEP_VARIANT_STATE_FIRST) {
+      if ((var & SGX_DEP_VARIANT_STATE_FIRST) && !c->state_late) {
+         c->state_first = true;
          /* the program's start: no temporary of the coordinate's arithmetic shares the quad */
          list_del(&l->link);
          list_add(&l->link, &s->ins);
@@ -12927,7 +12928,7 @@ s2_compile_selections(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times
 /* A discard whose program does not split at its test (phase 1 reads a temporary phase 0 wrote) is
  * selected again with the kill after the colour, which crosses in pa. */
 static int
-s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
+s2_compile_kills(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
 {
    s2_plan_sec_sa(c);
    const struct sgx_shader in = *out;
@@ -12944,6 +12945,37 @@ s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *tim
    c->failed = false;
    c->late_kill = true;
    return s2_compile_selections(c, out, times);
+}
+
+/* The state words of a read that are not in sa are made at the program's start
+ * (SGX_DEP_VARIANT_STATE_FIRST) and so hold a quad each until their smp: a program of many such reads
+ * that does not compile is made again with each quad beside its smp. */
+static int
+s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
+{
+   const struct sgx_shader in = *out;
+   const size_t log_len = c->log ? strlen(c->log) : 0;
+   int ret = s2_compile_kills(c, out, times);
+
+   if (!(ret || c->failed) || !c->state_first)
+      return ret;
+   char *first = c->log ? strdup(c->log + log_len) : NULL;
+
+   *out = in;
+   c->failed = c->late_kill = c->kill_split_failed = false;
+   c->state_late = true;
+   if (c->log) {
+      c->log[log_len] = '\0';
+      c->log_len = log_len;
+   }
+   ret = s2_compile_kills(c, out, times);
+   if ((ret || c->failed) && first) {
+      /* (the first try's reason; the buffer only grows) */
+      memcpy(c->log + log_len, first, strlen(first) + 1);
+      c->log_len = log_len + strlen(first);
+   }
+   free(first);
+   return ret;
 }
 
 DEBUG_GET_ONCE_BOOL_OPTION(sgx_compile_times,"SGX_COMPILE_TIMES", false)

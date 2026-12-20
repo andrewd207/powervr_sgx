@@ -190,6 +190,8 @@ struct sgx_ctx {
    /* USSE2 discard: a selection did not split into two phases at its test; the kill goes after
     * the colour instead */
    bool kill_split_failed, late_kill;
+   /* a dependent read's state quad started the program (state_first), and the retry without that */
+   bool state_first, state_late;
    uint8_t hoist_reg[SGX_SEC_SA_MAX];
    uint32_t hoist_val[SGX_SEC_SA_MAX];
    int16_t hoist_node[SGX_SEC_SA_MAX];

@@ -6012,6 +6012,26 @@ shape_u32(uint64_t h, uint32_t v)
    return shape_bytes(h, &v, sizeof(v));
 }
 
+/* a program compiled for textures at address 0 (compile_shader's), made the one for the addresses of
+ * tex: in its limms and its sa words. False if an address a read takes has no place listed */
+static bool
+tex_bases_fill(struct sgx_shader *out, const uint32_t (*tex)[SGX_DEP_TEX_WORDS])
+{
+   uint32_t placed = out->tex_base_units;
+
+   for (unsigned k = 0; k < out->n_tex_base; k++)
+      if (!sgx_spec_limm_rewrite(&out->code[out->tex_base[k].word], 0,
+                                 tex[out->tex_base[k].unit][SGX544_TEX_BASE_WORD]))
+         return false;
+   for (unsigned q = 0; q < MIN2(out->n_dep_sa, SGX_DEP_SA_MAX) / SGX544_TEX_WORDS; q++) {
+      const unsigned unit = out->dep_read_unit[q];
+
+      out->dep_sa[q * SGX544_TEX_WORDS + SGX544_TEX_BASE_WORD] = tex[unit][SGX544_TEX_BASE_WORD];
+      placed |= BITFIELD_BIT(unit);
+   }
+   return !(out->dep_tex_read & ~placed);
+}
+
 /* a new program's words, kept if it has texture addresses in them (sgx_pipe_shader.words544) */
 static void
 tex_bases_keep(struct sgx_pipe_shader *so, const struct sgx_shader *out)
@@ -7181,6 +7201,20 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.tex_float = ctx->usse2_spec.tex_float;
       opts.front_face_invert = ctx->usse2_spec.face_invert;
    }
+   /* a texture's address is not the program's: it is compiled, and kept on disk, for textures at
+    * address 0, and the draw's are written in below. (A program of the disk cache is then found
+    * wherever the textures lie this time) */
+   uint32_t tex_at_0[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS];
+   const uint32_t(*tex_words)[SGX_DEP_TEX_WORDS] = opts.dep_tex_words;
+   const bool fill_bases = opts.usse2 && tex_words && !(sgx_drv_debug & SGX_DEBUG_NO_BASE_PATCH);
+
+   if (fill_bases) {
+      STATIC_ASSERT(sizeof(tex_at_0) == sizeof(ctx->usse2_spec.tex));
+      memcpy(tex_at_0, tex_words, sizeof(tex_at_0));
+      for (unsigned u = 0; u < SGX_DEP_TEX_UNITS; u++)
+         tex_at_0[u][SGX544_TEX_BASE_WORD] = 0;
+      opts.dep_tex_words = (const uint32_t(*)[SGX_DEP_TEX_WORDS])tex_at_0;
+   }
    /* (not for a program compiled again for each change of its values: a new entry each) */
    cache_key key;
    const bool cached = !so->spec.spec_given_up &&
@@ -7197,6 +7231,14 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    }
    if (cached && !hit)
       sgx_disk_cache_store(screen, key, &out);
+   if (fill_bases && !tex_bases_fill(&out, tex_words)) {
+      if (!quiet)
+         fprintf(stderr, "sgx: %s shader: a texture's address has no known place in its program\n",
+                 vertex ? "vertex" : "fragment");
+      sgx_shader_free(&out);
+      ralloc_free(nir);
+      return false;
+   }
    if (res) {
       res->ok = true;
       res->n_code = out.n_code;

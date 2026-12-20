@@ -1965,6 +1965,184 @@ check_index_bounds(struct bench *bb)
    return fails;
 }
 
+#define BENCH_TB_UNITS       16u
+#define BENCH_TB_DRAWS       12u /* of a phase: the addresses alone change, then the tint too */
+#define BENCH_TB_TINT_BASE   0.3f
+#define BENCH_TB_TINT_STEP   0.01f
+#define BENCH_TB_TINT_DWORDS 4u
+/* the most compiles a stage's program may take over both phases: its first, one more when the
+ * tint first changes, and their probes' program */
+#define BENCH_TB_COMPILES_MAX 4u
+
+/* all the units' texels added up: at the colour input (fragment, then tinted), or at the position,
+ * level 0, added to it (vertex) */
+static nir_shader *
+make_units_shader(mesa_shader_stage stage)
+{
+   const bool vertex = stage == MESA_SHADER_VERTEX;
+   nir_builder b = nir_builder_init_simple_shader(stage, sgx_get_nir_options(false), "bench_units");
+   nir_variable *in, *out;
+   nir_def *sum = nir_imm_vec4(&b, 0, 0, 0, 0), *at;
+
+   if (vertex) {
+      in = in_var(&b, glsl_vec_type(BENCH_POS_DWORDS), "position", 0);
+      out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+      out->data.location = VARYING_SLOT_POS;
+   } else {
+      in = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "Coord");
+      in->data.location = VARYING_SLOT_VAR0;
+      in->data.interpolation = INTERP_MODE_SMOOTH;
+      out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_FragColor");
+      out->data.location = FRAG_RESULT_COLOR;
+   }
+   at = nir_load_var(&b, in);
+   for (unsigned u = 0; u < BENCH_TB_UNITS; u++) {
+      /* (a coordinate of its own for each, so that no two reads are one) */
+      nir_def *co = nir_fadd_imm(&b, nir_trim_vector(&b, at, 2), u / (double)BENCH_TB_UNITS);
+      nir_def *t = vertex ? nir_tex(&b, co, .lod = nir_imm_float(&b, 0.0f), .texture_index = u, .sampler_index = u,
+                                    .dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32)
+                          : nir_tex(&b, co, .texture_index = u, .sampler_index = u,
+                                    .dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+
+      sum = nir_fadd(&b, sum, t);
+   }
+   b.shader->num_uniforms = BENCH_TB_TINT_DWORDS;
+   sum = nir_fmul(&b, sum, nir_load_uniform(&b, BENCH_TB_TINT_DWORDS, 32, nir_imm_int(&b, 0), .base = 0,
+                                            .range = 1, .dest_type = nir_type_float32));
+   if (vertex) {
+      nir_variable *col = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "Color");
+
+      col->data.location = VARYING_SLOT_VAR0;
+      nir_store_var(&b, col, sum, 0xf);
+      sum = nir_fadd(&b, sum, nir_vec4(&b, nir_channel(&b, at, 0), nir_channel(&b, at, 1),
+                                       nir_channel(&b, at, 2), nir_imm_float(&b, 1.0f)));
+   }
+   nir_store_var(&b, out, sum, 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   for (unsigned u = 0; u < BENCH_TB_UNITS; u++) {
+      BITSET_SET(b.shader->info.textures_used, u);
+      BITSET_SET(b.shader->info.samplers_used, u);
+   }
+   return b.shader;
+}
+
+/* A program that reads 16 textures, each unit another one at every draw (sgx_usse2_specialize's
+ * texture addresses in the words): the programs are the ones compiled for those textures
+ * (SGX_DEBUG=nobasepatch, and specpatchcheck's compile of each), but not compiled. 0 or the failures. */
+static int
+check_tex_bases(struct bench *bb)
+{
+   struct pipe_context *p = bb->pipe;
+   struct sgx_context *ctx = sgx_context(p);
+   const uint64_t debug = sgx_drv_debug;
+   struct pipe_resource tt = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .bind = PIPE_BIND_SAMPLER_VIEW, .width0 = BENCH_TEXTURE_SIZE, .height0 = BENCH_TEXTURE_SIZE,
+      .depth0 = 1, .array_size = 1,
+   };
+   struct pipe_sampler_view vt = {
+      .target = PIPE_TEXTURE_2D, .format = tt.format, .swizzle_r = PIPE_SWIZZLE_X,
+      .swizzle_g = PIPE_SWIZZLE_Y, .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+   };
+   const struct pipe_sampler_state ss = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+   };
+   struct pipe_resource *tex[BENCH_TB_UNITS];
+   struct pipe_sampler_view *view[BENCH_TB_UNITS];
+   void *sampler = p->create_sampler_state(p, &ss), *samplers[BENCH_TB_UNITS], *none[BENCH_TB_UNITS] = {NULL};
+   int fails = 0;
+
+   for (unsigned u = 0; u < BENCH_TB_UNITS; u++) {
+      tex[u] = bb->screen->resource_create(bb->screen, &tt);
+      view[u] = tex[u] ? p->create_sampler_view(p, tex[u], &vt) : NULL;
+      samplers[u] = sampler;
+      if (!view[u]) {
+         fprintf(stderr, "sgx_drawbench: texture bases: no texture\n");
+         return 1;
+      }
+   }
+   for (unsigned s = 0; s < 2; s++) {
+      const mesa_shader_stage stage = s ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
+      const char *name = s ? "vertex" : "pixel";
+      uint64_t prog[2][BENCH_TB_DRAWS] = {0};
+      unsigned compiles[2] = {0}, patched = 0, check_fails = 0;
+
+      for (unsigned on = 0; on < 2; on++) {
+         struct pipe_shader_state so = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_units_shader(stage)};
+         void *cso = s ? p->create_vs_state(p, &so) : p->create_fs_state(p, &so);
+
+         sgx_drv_debug = debug | (on ? SGX_DEBUG_SPEC_PATCH_CHECK : SGX_DEBUG_NO_BASE_PATCH);
+         set_real_matrix(bb, 0, BENCH_ANGLE_STEP);
+         p->bind_vertex_elements_state(p, bb->velems);
+         p->bind_vs_state(p, s ? cso : bb->vs);
+         p->bind_fs_state(p, s ? bb->fs : cso);
+         p->bind_sampler_states(p, stage, 0, BENCH_TB_UNITS, samplers);
+         const unsigned c0 = ctx->stats.spec_compiles, b0 = ctx->stats.base_patches;
+         const unsigned v0 = ctx->stats.spec_patches, f0 = ctx->stats.spec_check_fails;
+
+         for (unsigned k = 0; k < 2 * BENCH_TB_DRAWS; k++) {
+            struct pipe_sampler_view *views[BENCH_TB_UNITS];
+            float tint[BENCH_TB_TINT_DWORDS];
+            const struct pipe_constant_buffer cb = {.buffer_size = sizeof(tint), .user_buffer = tint};
+            const unsigned before = bench_recorded;
+
+            for (unsigned u = 0; u < BENCH_TB_UNITS; u++)
+               views[u] = view[(u + k) % BENCH_TB_UNITS];
+            for (unsigned c = 0; c < BENCH_TB_TINT_DWORDS; c++)
+               tint[c] = BENCH_TB_TINT_BASE + BENCH_TB_TINT_STEP *
+                         (c + (k >= BENCH_TB_DRAWS ? (k - BENCH_TB_DRAWS + 1) * BENCH_TB_TINT_DWORDS : 0));
+            p->set_sampler_views(p, stage, 0, BENCH_TB_UNITS, 0, views);
+            p->set_constant_buffer(p, stage, 0, &cb);
+            draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+            if (bench_recorded != before + 1) {
+               fprintf(stderr, "sgx_drawbench: texture bases: %s draw %u was not recorded\n", name, k);
+               fails++;
+            }
+            if (k < BENCH_TB_DRAWS) {
+               const struct sgx_pipe_shader *v = s ? ctx->vs : sgx_usse2_specialize_fs(ctx, ctx->fs);
+
+               prog[on][k] = v ? v->prog.code_fprint : 0;
+            }
+            p->flush(p, NULL, 0);
+         }
+         compiles[on] = ctx->stats.spec_compiles - c0;
+         if (on) {
+            patched = ctx->stats.base_patches - b0 + ctx->stats.spec_patches - v0;
+            check_fails = ctx->stats.spec_check_fails - f0;
+         }
+         p->set_sampler_views(p, stage, 0, 0, BENCH_TB_UNITS, NULL);
+         p->bind_sampler_states(p, stage, 0, BENCH_TB_UNITS, none);
+         p->set_constant_buffer(p, stage, 0, NULL);
+         p->bind_vs_state(p, bb->vs);
+         p->bind_fs_state(p, bb->fs);
+         s ? p->delete_vs_state(p, cso) : p->delete_fs_state(p, cso);
+      }
+      for (unsigned k = 0; k < BENCH_TB_DRAWS; k++) {
+         if (prog[0][k] && prog[0][k] == prog[1][k] && (!k || prog[1][k] != prog[1][k - 1]))
+            continue;
+         fprintf(stderr, "sgx_drawbench: texture bases: %s draw %u's program is not its textures'\n", name, k);
+         fails++;
+      }
+      if (check_fails || compiles[1] > BENCH_TB_COMPILES_MAX || compiles[0] < 2 * BENCH_TB_DRAWS) {
+         fprintf(stderr, "sgx_drawbench: texture bases: %s: %u check failures, %u compiles (%u without)\n",
+                 name, check_fails, compiles[1], compiles[0]);
+         fails++;
+      }
+      printf("texture bases: %s: %u draws, %u patched, %u compiled (%u without)\n", name, 2 * BENCH_TB_DRAWS,
+             patched, compiles[1], compiles[0]);
+   }
+   sgx_drv_debug = debug;
+   for (unsigned u = 0; u < BENCH_TB_UNITS; u++) {
+      if (p->sampler_view_release)
+         p->sampler_view_release(p, view[u]);
+      pipe_resource_reference(&tex[u], NULL);
+   }
+   p->delete_sampler_state(p, sampler);
+   printf("texture bases: %d failures\n", fails);
+   return fails;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2037,6 +2215,7 @@ main(int argc, char **argv)
       fails += check_spec_patch(&bb, true, &compiles_nodyn);
       fails += check_vfetch(&bb);
       fails += check_index_bounds(&bb);
+      fails += check_tex_bases(&bb);
       fails += check_discard_patch(&bb);
       fails += check_polygon_mode(&bb);
       fails += check_border(&bb);

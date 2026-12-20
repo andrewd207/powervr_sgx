@@ -101,6 +101,10 @@ struct sgx544_code_heap {
 /* vertex attribute streams, one data row and two code words each (eight
  * ran, sgx544-a31.md round 47) */
 #define SGX544_TA_STREAMS_MAX       8u
+/* the vec4 attributes one stream of copied vertices can fetch (SGX544_PDS_DOUTD_DWORDS_MAX), and so
+ * the most a draw has */
+#define SGX544_TA_STREAM_ATTRS_MAX  4u
+#define SGX544_TA_ATTRS_MAX         (SGX544_TA_STREAMS_MAX * SGX544_TA_STREAM_ATTRS_MAX)
 /* the vertex task registers an attribute takes, whatever dwords it is fetched as */
 #define SGX544_VTX_ATTR_REGS        4u
 #define SGX544_VERTEX_PDS_WORDS_MAX (SGX544_PDS_ROW_WORDS * (SGX544_TA_STREAMS_MAX + 1u) + \

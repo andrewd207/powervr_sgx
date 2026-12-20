@@ -867,7 +867,7 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
    /* every attribute DMAed from its buffer's device copy, and 16-bit indices in a buffer
     * read where they are (from vertex 0, as they are), unless SGX_DEBUG=novfetch */
    struct draw_vfetch vf = { .attrs = attrs };
-   bool vfetch = !(sgx_drv_debug & SGX_DEBUG_NO_VFETCH) && attrs <= PIPE_MAX_ATTRIBS;
+   bool vfetch = !(sgx_drv_debug & SGX_DEBUG_NO_VFETCH) && attrs <= SGXWS_544_FETCHES_MAX;
 
    if (vfetch && info->index_size == VFETCH_INDEX_BYTES && !info->has_user_indices &&
        !dr->index_bias && !info->primitive_restart) {

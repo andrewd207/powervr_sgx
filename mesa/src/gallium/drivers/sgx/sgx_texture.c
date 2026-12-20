@@ -773,6 +773,16 @@ sgx_tex544_shadowed(const struct pipe_resource *prsc)
           sgx544_tex_format(prsc->format, NULL);
 }
 
+/* the hash of a device copy's bytes, for SGX_DEBUG=fprint and nosubmit, which alone read it: it is
+ * a multiplication a byte, from a write-combined mapping, at every write to the texture */
+static uint64_t
+tex_fprint_bytes(const struct sgxws_bo *bo, size_t bytes)
+{
+   if (!bo->map || !(sgx_drv_debug & (SGX_DEBUG_FPRINT | SGX_DEBUG_NOSUBMIT)))
+      return 0;
+   return sgx_fprint_bytes(sgx_fprint_init(), bo->map, bytes);
+}
+
 /* SGX_DEBUG=fprint: a texture the GPU or another device writes gets a marker
  * in the draw hash, not a hash of its bytes */
 static bool
@@ -792,10 +802,7 @@ sgx_tex_update_fprint(struct sgx_resource *res)
    else if (tex_fprint_is_gpu(res) || res->content_fprint == SGX_FPRINT_TEX_GPU_WRITTEN)
       res->content_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
    else
-      res->content_fprint = res->bo.map
-                               ? sgx_fprint_bytes(sgx_fprint_init(), res->bo.map,
-                                                  sgx_tex_size(&res->base))
-                               : 0;
+      res->content_fprint = tex_fprint_bytes(&res->bo, sgx_tex_size(&res->base));
 }
 
 void
@@ -806,9 +813,7 @@ sgx_tex_update_cube0_fprint(struct sgx_resource *res, size_t bytes)
    else if (tex_fprint_is_gpu(res) || res->cube0_fprint == SGX_FPRINT_TEX_GPU_WRITTEN)
       res->cube0_fprint = SGX_FPRINT_TEX_GPU_WRITTEN;
    else
-      res->cube0_fprint = res->cube0.map
-                             ? sgx_fprint_bytes(sgx_fprint_init(), res->cube0.map, bytes)
-                             : 0;
+      res->cube0_fprint = tex_fprint_bytes(&res->cube0, bytes);
 }
 
 void

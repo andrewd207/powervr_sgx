@@ -130,6 +130,12 @@ void sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned 
                            const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
                            unsigned x1, unsigned y1);
 
+/* the same texel by texel, as it was first written: what the block encoder is tested against, and
+ * in its place with SGX_TEX_ENCODE_REF=1 */
+void sgx544_tex_encode_box_ref(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
+                               const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
+                               unsigned x1, unsigned y1);
+
 /* and back, from the level's memory into the linear copy */
 void sgx544_tex_decode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
                            size_t dst_stride, const uint8_t *src, unsigned x0, unsigned y0,

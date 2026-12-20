@@ -7927,7 +7927,20 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
               so->prog.vertex ? "vertex" : "pixel", so->spec.sig_builds, so->spec.sig_patches);
    }
 
-   if (patch_on && values_only && !so->spec.uniform_folded && !so->spec.spec_given_up && cb &&
+   /* the program folded arithmetic on values that now change: the template is made at once, of
+    * probes that keep that arithmetic, and probe A is the program (moving values: spec_patch_build_for),
+    * not first a program that keeps it and at the next change the two probes. If it can't be, the
+    * program is made again below. SGX_DEBUG=nospecearly: as before */
+   const uint32_t tex_read = so->spec.tex_read;
+   const bool early = patch_on && values_only && so->spec.uniform_folded &&
+                      !so->spec.no_uniform_fold && !so->spec.spec_given_up &&
+                      !(sgx_drv_debug & (SGX_DEBUG_NO_SPEC_DYN | SGX_DEBUG_NO_SPEC_EARLY));
+
+   if (early) {
+      so->spec.no_uniform_fold = spec.no_uniform_fold = true;
+      ctx->stats.spec_unfolded++;
+   }
+   if (patch_on && values_only && (early || !so->spec.uniform_folded) && !so->spec.spec_given_up && cb &&
        u > 0 && u <= avail && u <= SGX_SPEC_MAX_VALUES) {
       struct sgx_spec_signature sig;
       const bool dyn_on = !(sgx_drv_debug & SGX_DEBUG_NO_SPEC_DYN);
@@ -7958,7 +7971,10 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
              t->shape != so->spec.shape && sgx_spec_signature_has_dyn(&t->sig))
             spec_patch_adopt(ctx, so, &spec, fs_vary, t);
          if (t && t->ok && t->n_values <= avail && so->spec.uniform_dwords <= avail &&
-             t->shape == so->spec.shape) {
+             t->shape == so->spec.shape &&
+             /* (early: the key is of what the folded program read) */
+             (!early || (!so->spec.uniform_folded && so->spec.uniform_dwords == u &&
+                         so->spec.tex_read == tex_read))) {
             uint64_t t0 = os_time_get_nano();
             bool check = (sgx_drv_debug & SGX_DEBUG_SPEC_PATCH_CHECK) != 0;
 

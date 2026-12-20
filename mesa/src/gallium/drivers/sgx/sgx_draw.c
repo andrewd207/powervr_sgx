@@ -155,8 +155,11 @@ zls_target(struct sgx_context *ctx, struct sgx_resource *zs, uint32_t w,
            uint32_t h, bool zs_cleared, unsigned samples, struct sgxws_target *t)
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
-   uint32_t bytes =
-      align(sgxws_zls_pixels(w, h, screen->core->host_tiled) * 5 * samples, 4096);
+   /* the SGX544's planes are padded to its 32 x 32 tiles (the winsys's stencil address) */
+   uint32_t bytes = align(sgxws_zls_pixels(w, h, screen->core->host_tiled ||
+                                                    screen->core->usse == SGX_USSE2) *
+                             5 * samples,
+                          4096);
 
    if (!zs && samples > 1) {
       if (sgxws_bo_valid(&ctx->ms_zls) && ctx->ms_zls_bytes < bytes) {

@@ -77,6 +77,9 @@ static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_render, flags) == 16);
 static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_render, region_headers_core_stride) == 20);
 static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_render, bg_block_addr) == 24);
 static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_render, region_headers_addr) == 32);
+static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_zls) == 24);
+static_assert(sizeof(struct drm_powervr_sgx_ext_sgx544_zls) % 8 == 0);
+static_assert(offsetof(struct drm_powervr_sgx_ext_sgx544_zls, flags) == 16);
 
 const u8 pvrsgx_cmd_ext_owner[64] = {
 	[DRM_POWERVR_SGX_EXT_SGX545_RENDER] = 1 + PVRSGX_CMD_RENDER,
@@ -87,6 +90,7 @@ const u8 pvrsgx_cmd_ext_owner[64] = {
 	[DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS] = 1 + PVRSGX_CMD_TRANSFER,
 	[DRM_POWERVR_SGX_EXT_SGX544_TA] = 1 + PVRSGX_CMD_TRANSFER,
 	[DRM_POWERVR_SGX_EXT_SGX544_RENDER] = 1 + PVRSGX_CMD_RENDER,
+	[DRM_POWERVR_SGX_EXT_SGX544_ZLS] = 1 + PVRSGX_CMD_RENDER,
 };
 
 static const struct pvrsgx_cmd_field sgx545_render_fields[] = {
@@ -874,6 +878,22 @@ static const struct pvrsgx_cmd_field sgx544_sgx544_render_fields[] = {
 	},
 };
 
+static const struct pvrsgx_cmd_field sgx544_sgx544_zls_fields[] = {
+	{
+		.name = "flags",
+		.offset = offsetof(struct pvrsgx_cmd_render_all, sgx544_zls.flags),
+		.size = 4,
+		.check = PVRSGX_CMD_CHECK_MASK,
+		.mask = DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_FLAG,
+	},
+	{
+		.name = "_padding_14",
+		.offset = offsetof(struct pvrsgx_cmd_render_all, sgx544_zls._padding_14),
+		.size = 4,
+		.check = PVRSGX_CMD_CHECK_ZERO,
+	},
+};
+
 static const struct pvrsgx_cmd_ext_def sgx544_render_exts[] = {
 	{
 		.id = DRM_POWERVR_SGX_EXT_SGX544_RENDER,
@@ -881,6 +901,13 @@ static const struct pvrsgx_cmd_ext_def sgx544_render_exts[] = {
 		.offset = offsetof(struct pvrsgx_cmd_render_all, sgx544_render),
 		.fields = sgx544_sgx544_render_fields,
 		.nr_fields = ARRAY_SIZE(sgx544_sgx544_render_fields),
+	},
+	{
+		.id = DRM_POWERVR_SGX_EXT_SGX544_ZLS,
+		.size = sizeof(struct drm_powervr_sgx_ext_sgx544_zls),
+		.offset = offsetof(struct pvrsgx_cmd_render_all, sgx544_zls),
+		.fields = sgx544_sgx544_zls_fields,
+		.nr_fields = ARRAY_SIZE(sgx544_sgx544_zls_fields),
 	},
 };
 

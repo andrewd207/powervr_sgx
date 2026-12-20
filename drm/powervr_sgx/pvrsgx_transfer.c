@@ -29,6 +29,52 @@
 #include "pvrsgx_vm.h"
 
 /*
+ * Depth and stencil kept across renders (ZLS) on the SGX544 (sgx544-a31.md, "Spec answers", Q1;
+ * probable: the SGX545's registers and fields, the stock render kick's words). The host writes
+ * them before each render's 3D, as 0x048c and 0x0490: the render form's microkernel writes none
+ * of them, and a copy transfer writes 0x0480 = 0. The planes' addresses are offsets from
+ * BIF_ZLS_REQ_BASE, 1 MiB aligned; the stencil words keep b0, as the stock's always do.
+ */
+#define SGX544_CR_ZLS_CTL			0x0480
+#define SGX544_CR_ZLS_DEPTH_LOAD		0x0484
+#define SGX544_CR_ZLS_DEPTH_STORE		0x0488
+#define SGX544_CR_ZLS_STENCIL_LOAD		0x048c
+#define SGX544_CR_ZLS_STENCIL_STORE		0x0490
+#define SGX544_ZLS_BASE_MASK			GENMASK(31, 20)
+#define SGX544_ZLS_STENCIL_B0_SHIFT		0	/* in every stock stencil word; meaning unknown */
+#define SGX544_ZLS_STENCIL_B0_FLAG		BIT(SGX544_ZLS_STENCIL_B0_SHIFT)
+#define SGX544_ZLS_CTL_FORCE_LOAD_SHIFT		1
+#define SGX544_ZLS_CTL_FORCE_LOAD_FLAG		BIT(SGX544_ZLS_CTL_FORCE_LOAD_SHIFT)
+#define SGX544_ZLS_CTL_FORCE_STORE_SHIFT	2
+#define SGX544_ZLS_CTL_FORCE_STORE_FLAG		BIT(SGX544_ZLS_CTL_FORCE_STORE_SHIFT)
+#define SGX544_ZLS_CTL_STRIDE_MASK		GENMASK(8, 3)	/* 32-pixel tiles across, less one */
+#define SGX544_ZLS_CTL_TILED_A_SHIFT		12
+#define SGX544_ZLS_CTL_TILED_A_FLAG		BIT(SGX544_ZLS_CTL_TILED_A_SHIFT)
+#define SGX544_ZLS_CTL_STENCIL_LOAD_SHIFT	13
+#define SGX544_ZLS_CTL_STENCIL_LOAD_FLAG	BIT(SGX544_ZLS_CTL_STENCIL_LOAD_SHIFT)
+#define SGX544_ZLS_CTL_DEPTH_LOAD_SHIFT		14
+#define SGX544_ZLS_CTL_DEPTH_LOAD_FLAG		BIT(SGX544_ZLS_CTL_DEPTH_LOAD_SHIFT)
+#define SGX544_ZLS_CTL_TILED_B_SHIFT		16
+#define SGX544_ZLS_CTL_TILED_B_FLAG		BIT(SGX544_ZLS_CTL_TILED_B_SHIFT)
+#define SGX544_ZLS_CTL_STENCIL_STORE_SHIFT	17
+#define SGX544_ZLS_CTL_STENCIL_STORE_FLAG	BIT(SGX544_ZLS_CTL_STENCIL_STORE_SHIFT)
+#define SGX544_ZLS_CTL_DEPTH_STORE_SHIFT	18
+#define SGX544_ZLS_CTL_DEPTH_STORE_FLAG		BIT(SGX544_ZLS_CTL_DEPTH_STORE_SHIFT)
+#define SGX544_ZLS_CTL_B20_SHIFT		20	/* in every stock word; meaning unknown */
+#define SGX544_ZLS_CTL_B20_FLAG			BIT(SGX544_ZLS_CTL_B20_SHIFT)
+/* No ZLS: control 0 (as a copy transfer writes it), the stencil words the stock's 1. */
+#define SGX544_ZLS_CTL_OFF_VAL			0
+#define SGX544_ZLS_CTL_FIXED_MASK		(SGX544_ZLS_CTL_TILED_A_FLAG | \
+						 SGX544_ZLS_CTL_TILED_B_FLAG | \
+						 SGX544_ZLS_CTL_B20_FLAG)
+#define SGX544_ZLS_CTL_STORE_MASK		(SGX544_ZLS_CTL_FORCE_STORE_FLAG | \
+						 SGX544_ZLS_CTL_STENCIL_STORE_FLAG | \
+						 SGX544_ZLS_CTL_DEPTH_STORE_FLAG)
+#define SGX544_ZLS_CTL_LOAD_MASK		(SGX544_ZLS_CTL_FORCE_LOAD_FLAG | \
+						 SGX544_ZLS_CTL_STENCIL_LOAD_FLAG | \
+						 SGX544_ZLS_CTL_DEPTH_LOAD_FLAG)
+
+/*
  * A transfer is a 3D-only render: the background object covers the
  * destination, its pixel program samples the source and its end-of-tile
  * program writes the destination, all client memory. The
@@ -347,10 +393,19 @@ int pvrsgx_transfer_sgx544_from_render(const struct pvrsgx_cmd_render_all *r, u6
 
 	if (!(r_present & BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_RENDER)) || !width || !height)
 		return -EINVAL;
-	/* No ZLS and no depth bias are programmed on this core yet. */
-	if (r->base.depth_addr || r->base.stencil_addr || r->base.depth_bias_units ||
-	    r->base.depth_bias_factor_f32)
+	/* No depth bias is programmed on this core yet. */
+	if (r->base.depth_bias_units || r->base.depth_bias_factor_f32)
 		return -EOPNOTSUPP;
+	/*
+	 * Depth and stencil only with the ZLS extension, and then both: its stencil words must point
+	 * into a buffer before any ZLS bit is set (sgx544-a31.md, "Spec answers", Q1).
+	 */
+	if (!(r_present & BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_ZLS)) &&
+	    (r->base.depth_addr || r->base.stencil_addr))
+		return -EOPNOTSUPP;
+	if ((r_present & BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_ZLS)) &&
+	    (!r->base.depth_addr || !r->base.stencil_addr))
+		return -EINVAL;
 
 	memset(x, 0, sizeof(*x));
 	x->base.head.size = sizeof(x->base);
@@ -502,6 +557,21 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 			return -EINVAL;
 	}
 
+	/* Depth and stencil kept (ZLS): the buffers a 1 MiB base reaches, the stride field holding
+	 * the target's tiles across */
+	if (present & BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_ZLS)) {
+		if (!pvrsgx_transfer_sgx544_zls())
+			return -EOPNOTSUPP;
+		if (!FIELD_FIT(SGX544_ZLS_CTL_STRIDE_MASK,
+			       DIV_ROUND_UP(width, BIT(SGX544_RENDER_TILE_LOG2)) - 1))
+			return -EINVAL;
+		err = pvrsgx_check_render(sdev->family->cmds, &rj->render, 1);
+		if (err)
+			return err;
+		tj->zls_depth = rj->render.base.depth_addr;
+		tj->zls_stencil = rj->render.base.stencil_addr;
+		tj->zls_load = rj->render.sgx544_zls.flags & DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_FLAG;
+	}
 	/* The transfer the blit sends, checked by the transfer's own tables. */
 	err = pvrsgx_transfer_sgx544_from_render(&rj->render, present,
 						 rj->nkicks ? &rj->kick[0].base : NULL,
@@ -674,8 +744,6 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
  */
 #define SGX544_MASTER_RGN_CORE1			0x4510
 #define SGX544_MASTER_RGN_STRIDE		0x451c
-#define SGX544_XFER_REG_048C			0x048c
-#define SGX544_XFER_REG_0490			0x0490
 #define SGX544_XFER_REG_04CC			0x04cc
 /*
  * 0x04dc, written at every render kick (O, the stock render details' +0x7c;
@@ -735,6 +803,48 @@ MODULE_PARM_DESC(probe_0424, "Bring-up (SGX544): 0x0424's value at every render,
 static const int probe_0424 = SGX544_PROBE_0424_OFF_VAL;
 #endif
 
+/*
+ * SGX544 (default 1): a render's depth and stencil kept across renders
+ * (DRM_POWERVR_SGX_EXT_SGX544_ZLS). 0 offers no such extension, and a
+ * render that sends it is refused.
+ */
+static bool pvrsgx_sgx544_zls = true;
+module_param_named(sgx544_zls, pvrsgx_sgx544_zls, bool, 0444);
+MODULE_PARM_DESC(sgx544_zls, "SGX544: depth and stencil kept across renders (ZLS, default 1; 0: not offered)");
+
+bool pvrsgx_transfer_sgx544_zls(void)
+{
+	return READ_ONCE(pvrsgx_sgx544_zls);
+}
+
+/* The ZLS registers for the render (pvrsgx_transfer_job.zls_depth), or ZLS off. */
+static void sgx544_zls_setup(struct pvrsgx_device *sdev, const struct pvrsgx_transfer_job *tj,
+			     u32 tiles_x)
+{
+	u32 base, ctl;
+
+	if (!tj->zls_depth) {
+		sgx_wr(sdev, SGX544_CR_ZLS_CTL, SGX544_ZLS_CTL_OFF_VAL);
+		sgx_wr(sdev, SGX544_CR_ZLS_STENCIL_LOAD, SGX544_XFER_STOCK_ONE_VAL);
+		sgx_wr(sdev, SGX544_CR_ZLS_STENCIL_STORE, SGX544_XFER_STOCK_ONE_VAL);
+		return;
+	}
+	base = (u32)min(tj->zls_depth, tj->zls_stencil) & SGX544_ZLS_BASE_MASK;
+	ctl = SGX544_ZLS_CTL_FIXED_MASK | SGX544_ZLS_CTL_STORE_MASK |
+	      FIELD_PREP(SGX544_ZLS_CTL_STRIDE_MASK, tiles_x - 1);
+	if (tj->zls_load)
+		ctl |= SGX544_ZLS_CTL_LOAD_MASK;
+	/* the addresses first, the stencil words inside the buffer, then the control */
+	sgx_wr(sdev, SGX_CR_BIF_ZLS_REQ_BASE, base);
+	sgx_wr(sdev, SGX544_CR_ZLS_DEPTH_LOAD, (u32)tj->zls_depth - base);
+	sgx_wr(sdev, SGX544_CR_ZLS_DEPTH_STORE, (u32)tj->zls_depth - base);
+	sgx_wr(sdev, SGX544_CR_ZLS_STENCIL_LOAD,
+	       ((u32)tj->zls_stencil - base) | SGX544_ZLS_STENCIL_B0_FLAG);
+	sgx_wr(sdev, SGX544_CR_ZLS_STENCIL_STORE,
+	       ((u32)tj->zls_stencil - base) | SGX544_ZLS_STENCIL_B0_FLAG);
+	sgx_wr(sdev, SGX544_CR_ZLS_CTL, ctl);
+}
+
 /* A render with per-core arrays: its per-frame buffer for each core's 0x050c, else 0. */
 static u32 sgx544_frame_3d(const struct pvrsgx_job *job)
 {
@@ -787,8 +897,7 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 	}
 	if (!job->transfer.dpm_committed)
 		sgx_wr(sdev, SGX544_XFER_DEALLOC_3D, SGX544_XFER_DEALLOC_DONE_VAL);
-	sgx_wr(sdev, SGX544_XFER_REG_048C, SGX544_XFER_STOCK_ONE_VAL);
-	sgx_wr(sdev, SGX544_XFER_REG_0490, SGX544_XFER_STOCK_ONE_VAL);
+	sgx544_zls_setup(sdev, &job->transfer, t->last_tile_x - t->first_tile_x + 1);
 	sgx_wr(sdev, SGX544_XFER_REG_04CC, SGX544_XFER_STOCK_04CC_VAL);
 	sgx_wr(sdev, SGX544_CR_04DC, probe_04dc ? probe_04dc : SGX544_CR_04DC_DEFAULT_VAL);
 	if (READ_ONCE(probe_0424) != SGX544_PROBE_0424_OFF_VAL)

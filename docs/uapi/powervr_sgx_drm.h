@@ -866,12 +866,16 @@ struct drm_powervr_sgx_ext {
 /* &struct drm_powervr_sgx_ext_sgx544_render, for sgx544 */
 #define DRM_POWERVR_SGX_EXT_SGX544_RENDER 8
 
+/* &struct drm_powervr_sgx_ext_sgx544_zls, for sgx544 */
+#define DRM_POWERVR_SGX_EXT_SGX544_ZLS 9
+
 /**
  * struct drm_powervr_sgx_cmd_render - A render command
  *
  * Extensions: &struct drm_powervr_sgx_ext_sgx545_render,
  * &struct drm_powervr_sgx_ext_vis_results,
- * &struct drm_powervr_sgx_ext_sgx544_render.
+ * &struct drm_powervr_sgx_ext_sgx544_render,
+ * &struct drm_powervr_sgx_ext_sgx544_zls.
  */
 struct drm_powervr_sgx_cmd_render {
 	/** @head: The common head. */
@@ -1167,6 +1171,33 @@ struct drm_powervr_sgx_ext_sgx544_render {
 	 * 12 bytes per 32-pixel tile (the first core's).
 	 */
 	__u64 region_headers_addr;
+};
+
+/*
+ * &drm_powervr_sgx_ext_sgx544_zls.flags: load depth and stencil from the
+ * buffers before the tiles render, else start from the background object's.
+ */
+#define DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_SHIFT 0
+#define DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_FLAG (1U << DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_SHIFT)
+
+/**
+ * struct drm_powervr_sgx_ext_sgx544_zls - Extension %DRM_POWERVR_SGX_EXT_SGX544_ZLS
+ *
+ * For &struct drm_powervr_sgx_cmd_render, on sgx544. Present, the render
+ * stores depth and stencil at its end to the command's @depth_addr (a float
+ * per pixel of the 32x32-tile padded target) and @stencil_addr (a byte per
+ * pixel), both required, and with %DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_FLAG
+ * loads them first. The order of the pixels in the buffers is the core's.
+ */
+struct drm_powervr_sgx_ext_sgx544_zls {
+	/** @base: The common head. */
+	struct drm_powervr_sgx_ext base;
+
+	/** @flags: %DRM_POWERVR_SGX_EXT_SGX544_ZLS_LOAD_FLAG or 0. */
+	__u32 flags;
+
+	/** @_padding_14: Reserved. This field must be zero. */
+	__u32 _padding_14;
 };
 
 /* END commands */

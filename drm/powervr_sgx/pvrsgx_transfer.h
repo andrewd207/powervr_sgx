@@ -198,6 +198,12 @@ struct pvrsgx_transfer_job {
 	bool render_3d;
 	/* The TA pass committed 0x063c = 2 for the render: the 3D set-up leaves it alone. */
 	bool dpm_committed;
+	/*
+	 * An SGX544 render's depth and stencil buffers (DRM_POWERVR_SGX_EXT_SGX544_ZLS), stored at its
+	 * end and, with zls_load, loaded first; zls_depth 0: none (pvrsgx_transfer_sgx544_setup()).
+	 */
+	u64 zls_depth, zls_stencil;
+	bool zls_load;
 };
 
 int pvrsgx_transfer_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx);
@@ -214,12 +220,15 @@ int pvrsgx_transfer_sgx544_render_init(struct drm_file *file, struct pvrsgx_job 
 /*
  * That transfer from the render command (@r_present its extensions), its TA
  * kick or NULL, and the RT dataset's size. -EINVAL without the SGX544 render
- * extension, -EOPNOTSUPP for depth, stencil or a depth bias.
+ * extension, or for depth or stencil without the other with the ZLS extension;
+ * -EOPNOTSUPP for depth or stencil without the ZLS extension, or a depth bias.
  */
 int pvrsgx_transfer_sgx544_from_render(const struct pvrsgx_cmd_render_all *r, u64 r_present,
 				       const struct drm_powervr_sgx_cmd_ta_kick *kick,
 				       u32 width, u32 height,
 				       struct pvrsgx_cmd_transfer_all *x, u64 *x_present);
+/* SGX544: the module's sgx544_zls: DRM_POWERVR_SGX_EXT_SGX544_ZLS is offered and taken. */
+bool pvrsgx_transfer_sgx544_zls(void);
 /* The SGX544's own 3D registers, before a 3D-only render on that core. */
 void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job);
 void pvrsgx_transfer_job_build(struct pvrsgx_job *job, u32 data[6]);

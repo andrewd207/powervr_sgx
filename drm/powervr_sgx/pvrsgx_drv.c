@@ -31,6 +31,7 @@
 #include "pvrsgx_kobj.h"
 #include "pvrsgx_prime.h"
 #include "pvrsgx_render.h"
+#include "pvrsgx_transfer.h"
 #include "pvrsgx_validate.h"
 #include "pvrsgx_vm.h"
 
@@ -168,6 +169,8 @@ static int pvrsgx_ioctl_dev_query(struct drm_device *drm, void *data, struct drm
 		/* Occlusion-query results need a microkernel that collects them. */
 		if (!(sdev->fw.features & PVRSGX_UKFW_FEATURES_VIS_RESULTS_FLAG))
 			c.render_exts &= ~BIT_ULL(DRM_POWERVR_SGX_EXT_VIS_RESULTS);
+		if (!pvrsgx_transfer_sgx544_zls())
+			c.render_exts &= ~BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_ZLS);
 		c.ta_kick_exts = kick ? pvrsgx_cmd_ext_mask(kick) : 0;
 		c.transfer_exts = xfer ? pvrsgx_cmd_ext_mask(xfer) : 0;
 		if (!sdev->family->unisolated)	/* bring-up only, as the submit refuses it */

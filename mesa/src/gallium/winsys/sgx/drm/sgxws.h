@@ -577,6 +577,8 @@ struct sgxws_dev_options {
    bool host_time;        /* SGX_DEBUG=hosttime: time the frame's host phases */
    bool no_region_reuse;  /* SGX_DEBUG=norgncache: an SGX544 frame builds its region array afresh */
    bool no_streams_reuse; /* SGX_DEBUG=nostreamcache: and its tile streams */
+   bool no_export_fence;  /* SGX_DEBUG=noexportfence: no fence of earlier renders on a buffer's dma-buf
+                             at its export (powervr_sgx) */
 };
 
 /* fd: the GPU's kernel driver; opts may be NULL */

@@ -2,8 +2,8 @@
 <!-- Copyright © 2026 Andrew Haines -->
 # One page list for the TA and the 3D (SGX544): a design
 
-**Not built.** It is the larger alternative to `sgx544_ovl_count` (ta-3d-overlap.md §12),
-for when that trial isn't enough. Labels: **S**, the original driver does it (prose in
+**Built in parts:** the kernel's small form (§8) and the microkernel's late release (§9), both
+off by default. Labels: **S**, the original driver does it (prose in
 research/runs-2026-12-19/overlap-spec/FINDINGS.md); **O**, seen on our hardware; **U**,
 unknown, with the test that would settle it.
 
@@ -137,6 +137,56 @@ About 200 lines in the kernel (the marker, the slots, the two moved writes), 20 
 microkernel, and KUnit tests for the marker and the slot pick. The riskiest part is U2, since
 each mistake there hangs every render.
 
-`sgx544_ovl_count` removes the negative count with two dozen lines and no change to serial
-mode. The single list is worth building if that trial still hangs, if the 16 MiB matter, or
-when out-of-memory handling is taken up, since that needs the same pieces.
+A start count for each scene was tried first and isn't enough (ta-3d-overlap.md §12).
+
+## 8. The small form: one list, loaded when idle
+
+`sgx544_ovl_one_list=1` (default 0, for `sgx544_overlap=2`) is the part of this design that
+needs no microkernel change:
+
+- A scene beside a running 3D writes nothing to the free list's registers or memory. It goes
+  on at the live head, with the live count.
+- A scene that finds the GPU idle loads the whole list as new, as serial mode always does.
+- The 3D returns its pages as today, from its start (0x063c = 3), to the end of the same list.
+
+**Pages of two scenes stay apart** because a page has one place: the TA takes at the head,
+the 3D returns at the end, and the list is never relinked while either is in flight. So the
+TA reaches a page of the 3D beside it only after that 3D has returned it.
+`sgx544_ovl_list_check=1` tests this at every hand-over, when neither phase runs: from the head
+to the end, no page twice, none outside the buffer, and as many missing as the count says.
+
+**Limits**
+
+| case | what happens |
+|---|---|
+| Near the buffer's end | Over half the pages in use at a hand-over: the next scene waits for an idle GPU and loads. The buffer has twice the size asked for (32 MiB by default, as with the halves), so a scene beside a 3D finds at least the size asked for, the same promise as serial mode |
+| One scene larger than that | As in serial mode: no partial render, the finish wait times out |
+| Two busy clients, never idle | After 256 scenes on one load the next scene waits for an idle GPU. This also brings back pages that were lost without the count showing it |
+| Reset | The microkernel run is remembered with the load; after a new one the next scene loads |
+| Runtime power-off | The GPU was idle, so the next scene loads |
+| Not enough room for twice the size | Neither halves nor one list: no overlap |
+
+The wait is for the last job sent, which is on the GPU and ends or is reset, so it can't
+deadlock. Other scenes that come meanwhile wait for the same.
+
+**Result:** the pages of two scenes do stay apart, but the DPM can't take from a list while the
+3D returns pages to it (ta-3d-overlap.md §12). The small form needs the late release below.
+
+## 9. The late release: the microkernel's part
+
+`UK_XR_RELEASE_AT_END=1` builds an SGX544 image whose render form keeps the 3D's pages until
+the render has ended (step 1 of §2, unknown U2):
+
+- **Kick:** 0x063c = 0, so the 3D returns nothing, and only the end of render is waited for.
+- **End:** both cores' ISP idle, then 0x063c = 3 and its commit (0x06a4 = 1), a wait for
+  EVENT_STATUS b0, 0x063c = 0, then the job completes as before.
+
+The kernel needs no change: it doesn't write 0x063c between the kick and the end. The image
+declares build variant bit 17, which the driver ignores. `sgx544_fw_name` loads it under its
+own name.
+
+**The baseline.** The installed image (md5 90bcc527) was rebuilt byte for byte: today's source
+with `UK_XFER_CONST_DROP=0x63c,0x480 UK_TA_FINISH_GUARD=1 UK_USSE2_GUESS=idf`, packed with
+features 0x82 (the build's own 0xc2 also names the cache invalidate), and the sgx2-asm of
+2026-12-11. Later assemblers refuse register-pair tests with an odd register, which the
+microkernel's source has.

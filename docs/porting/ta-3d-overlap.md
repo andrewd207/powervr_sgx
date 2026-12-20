@@ -366,14 +366,17 @@ The stage scripts sum it over the window with the busy columns.
 |---|---|---|---|
 | `sgx544_ta_spin_us` | 0644 | 200 | 0 |
 | `sgx544_ta_finish_poll_us` | 0644 | 20 | 0 |
-| `sgx544_pb_halves` | 0444 | 1 (0 before stage d) | a |
-| `sgx544_overlap` | 0444 | 2 (0 before stage d) | b, c |
+| `sgx544_pb_halves` | 0444 | 0 | a |
+| `sgx544_overlap` | 0444 | 0 | b, c |
 | `sgx544_ovl_ta_inval` | 0644 | 1 | c |
 | `sgx544_ovl_3d_inval` | 0644 | 1 | c |
 | `sgx544_ovl_load_sel` | 0644 | 0 | c |
 | `sgx544_ovl_begin_late` | 0644 | 0 | c |
 | `sgx544_ovl_dealloc` | 0644 | 1 | c |
 | `sgx544_ovl_log` | 0644 | 0 | c |
+| `sgx544_ovl_one_list` | 0444 | 0 | §12 |
+| `sgx544_ovl_list_check` | 0644 | 0 | §12 |
+| `sgx544_ovl_load_wait_us` | 0644 | 0 | §12 |
 
 No microkernel change: the render image (sgx544_ukernel-render.bin) as
 today.
@@ -674,3 +677,53 @@ working path doesn't need): one shared PB with the free list reloaded only on a 
 end, which already gives the release at the end), the slot pick opposite the 3D's
 (step 4), stock's directory-list choice for mode 3 (step 6), the TPC flush at the scene's
 end (step 7) and OOM beside a 3D (step 9). Step 6 is the one that would make mode 3 safe.
+
+## 12. The hangs of mode 2, the held job's turn and the page count
+
+**The held job.** A job held for another VM's 3D (§2.4) waited for the last job sent, and by
+the time that ended the running VM had sent the next, so a compositor's frame waited up to
+2.4 s. The held job's scheduled fence is now the turn (`ovl.turn`): every other job waits for
+it, one that takes all the credits too. It can't deadlock. The scheduler calls `prepare_job`
+only when a job's own dependencies have signalled, so the held job waits for the job on the
+GPU alone; the others wait for the held one alone; a killed job's scheduled fence signals too.
+
+**The geometry hang.** The TA stage beside a 3D never finishes. In the logs of 2026-12-17 and
+2026-12-19, 21 of the 23 first hangs after a start have a live page count (0x0724's high half)
+below 0, with the free list's head still at the half's first page: the TA has not had one
+page. The scene's load had set the count to 0 while the 3D still returned the last scene's
+pages. The halves (§2.5) keep the pages apart, but there is one count.
+
+**It can be made on purpose.** `sgx544_ovl_load_wait_us` (bring-up, default 0) waits between
+the load and the kick, so that the 3D's returns come first. With 15 ms the first overlapped
+scene hangs, its count at -148 to -151 and no page taken.
+
+**The 3D hang.** The 3D's job never completes. Caught once, with the one list below and a 5 ms
+wait: the microkernel still waited for the render's end, one pages-freed event had come, and
+the list in memory was broken. Whether `clear` hangs the same way is open.
+
+`pvrsgx_ta_hang_log()` logs at either time-out: the free lists, thresholds, counts and slots;
+which of the render's two events the microkernel waits for, and how many pages-freed events
+it had; and how long ago the last scene was loaded and kicked and the last job ended.
+
+### What was tried
+
+**A start count for each scene** (the pages the scene before took; removed again). The first
+hang then had a positive count, but the scenes still hung, so the count isn't the only
+trouble. A scene was seen to end in the other half. A return linked into the half just
+relinked would explain that, but no such link has been seen: in the two runs that logged the
+links, the count hung every pair first.
+
+**One list, loaded only when the GPU is idle** (`sgx544_ovl_one_list`, default 0;
+ta-3d-single-list.md §8). jellyfish, 800x600, 65 frames, each frame's hash against overlap off,
+the list walked in memory at the hand-overs (`sgx544_ovl_list_check`):
+
+| wait before the TA | hangs | wrong frames | the list |
+|---|---|---|---|
+| none | 0 | 0 | about 149 pages gone from it every second scene, the count right |
+| none, counters logged (slower) | 0 | 0 | list and count agree, but both lose pages: 152 to 299 in use |
+| 15 ms: the 3D has returned its pages | 0 | 0 | right |
+| 5 ms: in the middle of the returns | 1 (the 3D) | 6 | the end marker in the middle, the count climbing |
+
+So the TA may not take pages while the 3D returns them. The original driver never lets the
+two meet for a whole render: its 3D returns its pages after its end. That is the next step
+(ta-3d-single-list.md §9).

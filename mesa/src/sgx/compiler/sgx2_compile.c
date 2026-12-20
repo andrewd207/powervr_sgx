@@ -5419,6 +5419,42 @@ s2_emit_front_face(struct s2_ctx *s, struct s2_val *v)
    v->comp = m.comp;
 }
 
+/*
+ * dFdx and dFdy: class 0x01's sub-ops 3 and 4 with the value in both sources (sgx544-a31.md: exact on
+ * a gradient, positive rightwards and downwards). What makes the value runs on the uncovered pixels of
+ * the 2 x 2 too (s2_mark_helpers)
+ */
+static void
+s2_emit_derivative(struct s2_ctx *s, nir_intrinsic_instr *in, struct s2_val *v, bool y)
+{
+   const unsigned n = in->def.num_components;
+   nir_legacy_src ls = nir_legacy_chase_src(&in->src[0]);
+
+   if (in->def.bit_size != 32) {
+      sgx_fail(s->c, "USSE2: a %u-bit derivative (no F16 forms yet)", in->def.bit_size);
+      return;
+   }
+   const struct s2_dst d = {
+      .vreg = s2_new_vreg(s, ALIGN_POT(n, S2_LANES)),
+      .mask = BITFIELD_MASK(n),
+   };
+
+   for (unsigned g = 0; g < DIV_ROUND_UP(n, S2_LANES); g++) {
+      const unsigned lanes = s2_group_lanes(d.mask, g), t = s2_new_vreg(s, S2_LANES);
+      struct s2_ref a[S2_LANES], b[S2_LANES];
+
+      for (unsigned l = 0; l < S2_LANES; l++) {
+         a[l] = b[l] = s2_vref(t, lanes & BIT(l) ? l : 0);
+         if (lanes & BIT(l))
+            s2_copy(s, a[l], s2_src_comp(s, &ls, S2_LANES * g + l));
+      }
+      s2_falu_pair(s, y ? SGX2_ISA_OPC_FDSY : SGX2_ISA_OPC_FDSX, &d, S2_LANES * g, lanes, a, b, false);
+   }
+   v->kind = S2_VAL_V;
+   v->n = d.vreg;
+   v->comp = 0;
+}
+
 static void
 s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
 {
@@ -5580,6 +5616,16 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
       return;
    case nir_intrinsic_load_front_face:
       s2_emit_front_face(s, v);
+      return;
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddx_fine:
+   case nir_intrinsic_ddx_coarse:
+      s2_emit_derivative(s, in, v, false);
+      return;
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddy_fine:
+   case nir_intrinsic_ddy_coarse:
+      s2_emit_derivative(s, in, v, true);
       return;
    case nir_intrinsic_terminate:
    case nir_intrinsic_terminate_if:
@@ -10676,7 +10722,7 @@ s2_coalesce_copies(struct s2_ctx *s)
  * helper pixels
  *
  * A dependent read with no lod of its own takes its mip level from the coordinates of its 2 x 2
- * pixels, so whatever feeds it runs on the ones outside the triangle too: skipinv clear, as the
+ * pixels, and a derivative is their difference, so whatever feeds it runs on the ones outside the triangle too: skipinv clear, as the
  * SGX545's mark_helpers() has it. With it set on the coordinate's moves every read along a
  * triangle's edges took a wrong level (hardware 2026-12-19, dEQP texture.mipmap.*.bias). Flow
  * insensitive: every writer of a needed register is needed, up to the last such read (in a
@@ -10754,8 +10800,9 @@ s2_mark_helpers(struct s2_ctx *s)
    nd.vreg = rzalloc_array(s->c, bool, MAX2(nv, 1));
    list_for_each_entry (struct s2_ins, i, &s->ins, link) {
       branches |= i->kind == S2_INS_BR && i->in.pred;
-      if (i->kind == S2_INS_ALU && i->in.opc == SGX2_ISA_OPC_SMP &&
-          i->in.lod != S2_SMP_LOD_EXPLICIT) {
+      if (i->kind == S2_INS_ALU &&
+          (i->in.opc == SGX2_ISA_OPC_FDSX || i->in.opc == SGX2_ISA_OPC_FDSY ||
+           (i->in.opc == SGX2_ISA_OPC_SMP && i->in.lod != S2_SMP_LOD_EXPLICIT))) {
          s2_helper_ins(&nd, i);
          s->helpers = true;
          last = i;
@@ -10908,6 +10955,8 @@ s2_pair_slot(const struct sgx2_isa_instr *in, unsigned k)
    case SGX2_ISA_OPC_FMIN:
    case SGX2_ISA_OPC_FMAX:
    case SGX2_ISA_OPC_FFRC:
+   case SGX2_ISA_OPC_FDSX:
+   case SGX2_ISA_OPC_FDSY:
       return k > 0;
    case SGX2_ISA_OPC_FDP:
       return k == 0;

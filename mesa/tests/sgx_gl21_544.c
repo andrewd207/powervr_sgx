@@ -76,9 +76,10 @@
 #define G21_BORDER_PX   2                     /* cell edges not checked */
 #define G21_TOL         2                     /* per channel, of 255 */
 #define G21_FULL        0xff
-/* a LINEAR filter's mix of two texels: its weight to a 64th (read on the tablet: 131 and 124 for a
- * half of 255 each) */
-#define G21_FILTER_TOL  4
+/* the texture unit's LINEAR weight is 6 bits of a position a hair low (sgx544-a31.md "NPOT linear
+ * filtering is a fixed-point lerp"): halfway between two texels it is 32 or 31 */
+#define G21_FILTER_ONE  64
+#define G21_FILTER_HALF 32
 #define G21_WANT_MAJOR  2
 #define G21_WANT_MINOR  1
 #define G21_WANT_GLSL_MAJOR 1
@@ -242,7 +243,6 @@
 G21_FUNCS(G21_DECL)
 
 static int bad_cells;
-static int cell_tol = G21_TOL; /* check_cell's */
 
 static void
 load_funcs(void)
@@ -289,7 +289,7 @@ context(int es2)
    return 1;
 }
 
-/* every pixel of cell k (away from its edges) is want (R, G, B), within cell_tol */
+/* every pixel of cell k (away from its edges) is want (R, G, B), within G21_TOL */
 static void
 check_cell(const char *what, unsigned k, const unsigned char want[3])
 {
@@ -303,7 +303,7 @@ check_cell(const char *what, unsigned k, const unsigned char want[3])
          const unsigned char *p = px + (y * G21_SIZE_PX + x) * G21_CHANNELS;
 
          for (unsigned c = 0; c < 3; c++) {
-            if (abs((int)p[c] - (int)want[c]) > cell_tol) {
+            if (abs((int)p[c] - (int)want[c]) > G21_TOL) {
                if (!wrong++)
                   first = (unsigned)p[0] | (unsigned)p[1] << 8 | (unsigned)p[2] << 16;
                break;
@@ -1416,6 +1416,28 @@ case_stipple(void)
  * green, blue, white): the nearest slice, two mixed, r past 1 repeated, and the last and first slices
  * mixed at r = 0. The second has a colour a column (red, green, green, green), read at s = 0 with a
  * LINEAR filter: half of each edge's column when s repeats, the first one alone otherwise. */
+/* the unit's mix of a and b with weight w of b */
+static int
+unit_lerp(int a, int b, int w)
+{
+   return (a * (G21_FILTER_ONE - w) + b * w + G21_FILTER_HALF) / G21_FILTER_ONE;
+}
+
+/* the colour at cell k's middle is halfway between red and green as the unit mixes them */
+static void
+check_half(const char *what, unsigned k)
+{
+   unsigned char px[G21_CHANNELS];
+   int ok = 0;
+
+   p_glReadPixels(G21_CELL_PX * k + G21_CELL_PX / 2, G21_SIZE_PX / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (int w = G21_FILTER_HALF - 1; w <= G21_FILTER_HALF; w++)
+      ok |= (abs(px[0] - unit_lerp(G21_FULL, 0, w)) <= 1 && abs(px[1] - unit_lerp(0, G21_FULL, w)) <= 1) ||
+            (abs(px[0] - unit_lerp(0, G21_FULL, w)) <= 1 && abs(px[1] - unit_lerp(G21_FULL, 0, w)) <= 1);
+   printf("%s: %u, %u, %u%s\n", what, px[0], px[1], px[2], ok && px[2] <= 1 ? "" : " WRONG");
+   bad_cells += !ok || px[2] > 1;
+}
+
 static int
 case_tex3d(void)
 {
@@ -1436,9 +1458,10 @@ case_tex3d(void)
    static const unsigned char slice[G21_3D_SIZE][3] = {
       {G21_FULL, 0, 0}, {0, G21_FULL, 0}, {0, 0, G21_FULL}, {G21_FULL, G21_FULL, G21_FULL}};
    unsigned char texel[G21_3D_SIZE * G21_3D_SIZE * G21_3D_SIZE][G21_CHANNELS];
-   GLuint tex[2];
+   GLuint tex[2], control;
 
    p_glGenTextures(2, tex);
+   p_glGenTextures(1, &control);
    p_glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
    p_glEnable(GL_TEXTURE_3D);
    p_glClearColor(0, 0, 0, 1);
@@ -1464,11 +1487,24 @@ case_tex3d(void)
       }
       p_glFinish();
       for (unsigned k = 0; k < G21_CELLS; k++) {
-         cell_tol = t[n][k].filter == GL_LINEAR ? G21_FILTER_TOL : G21_TOL;
-         check_cell(n ? "tex3d columns" : "tex3d slices", k, t[n][k].want);
+         /* the columns' half is the texture unit's mix, the slices' the pixel program's */
+         if (n && !k)
+            check_half("tex3d columns, halfway", k);
+         else
+            check_cell(n ? "tex3d columns" : "tex3d slices", k, t[n][k].want);
       }
-      cell_tol = G21_TOL;
    }
+   /* the same lookup of the same columns in a 2D texture, the control */
+   p_glDisable(GL_TEXTURE_3D);
+   p_glEnable(GL_TEXTURE_2D);
+   p_glBindTexture(GL_TEXTURE_2D, control);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, G21_3D_SIZE, G21_3D_SIZE, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+   p_glTexCoord2f(0.0f, 0.5f);
+   facing_quad(0, 1);
+   check_half("tex3d 2D control, halfway", 0);
+   p_glDisable(GL_TEXTURE_2D);
    return 1;
 }
 

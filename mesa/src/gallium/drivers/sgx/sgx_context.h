@@ -767,7 +767,7 @@ struct sgx_context {
     * point draw's vertex program hands the TA its size (sgx_usse2_specialize) */
    uint32_t prim544;
    bool warned_shader, warned_prim, warned_blend, warned_varyings, warned_cube,
-      warned_frag_depth;
+      warned_frag_depth, warned_fill;
 
    /* transform feedback (sgx_xfb): the bound buffers */
    struct pipe_stream_output_target *so_targets[PIPE_MAX_SO_BUFFERS];

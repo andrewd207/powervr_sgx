@@ -875,12 +875,81 @@ draw544_as_triangles(enum mesa_prim mode)
    return mode == MESA_PRIM_QUADS || mode == MESA_PRIM_QUAD_STRIP || mode == MESA_PRIM_POLYGON;
 }
 
+/* glPolygonMode: how this draw's polygons are drawn, PIPE_POLYGON_MODE_FILL when they are filled (or
+ * it draws none). The hardware has no such mode known, so a line or point mode is a draw of the
+ * edges or the vertices (draw_unfilled). The mode is the visible face's: with both faces visible
+ * and modes of their own the facing would be needed on the CPU, and the draw is filled. */
+static unsigned
+draw544_polygon_mode(struct sgx_context *ctx, enum mesa_prim mode)
+{
+   const struct pipe_rasterizer_state *rs = ctx->rasterizer ? &ctx->rasterizer->base : NULL;
+
+   if (!rs || u_reduced_prim(mode) != MESA_PRIM_TRIANGLES ||
+       (rs->fill_front == PIPE_POLYGON_MODE_FILL && rs->fill_back == PIPE_POLYGON_MODE_FILL))
+      return PIPE_POLYGON_MODE_FILL;
+   if (rs->cull_face != PIPE_FACE_NONE && !ctx->warned_fill)
+      fprintf(stderr, "sgx: SGX544: glPolygonMode with culling: the culled faces' edges or "
+                      "vertices are drawn too\n");
+   else if (rs->cull_face == PIPE_FACE_NONE && rs->fill_front != rs->fill_back && !ctx->warned_fill)
+      fprintf(stderr, "sgx: SGX544: glPolygonMode with a mode a face: drawn filled\n");
+   if (rs->cull_face != PIPE_FACE_NONE || rs->fill_front != rs->fill_back)
+      ctx->warned_fill = true;
+   if (rs->cull_face == PIPE_FACE_FRONT)
+      return rs->fill_back;
+   if (rs->cull_face == PIPE_FACE_BACK)
+      return rs->fill_front;
+   return rs->fill_front == rs->fill_back ? rs->fill_front : PIPE_POLYGON_MODE_FILL;
+}
+
+/* a filled draw in a line or point mode: a line list of its polygons' edges (sgx_prim_edges), or
+ * its vertices as points, drawn as any such list */
+static void
+draw_unfilled(struct sgx_context *ctx, const struct pipe_draw_info *info, unsigned drawid_offset,
+              const struct pipe_draw_start_count_bias *draws, unsigned num_draws, unsigned fill)
+{
+   for (unsigned i = 0; i < num_draws; i++) {
+      struct pipe_draw_info list_info = *info;
+      struct pipe_draw_start_count_bias dr = draws[i];
+      uint32_t *list = NULL;
+
+      if (!u_trim_pipe_prim(info->mode, &dr.count))
+         continue;
+      if (fill == PIPE_POLYGON_MODE_LINE) {
+         const void *idx = NULL;
+         unsigned n = sgx_prim_edges(info->mode, dr.count, NULL);
+
+         if (info->index_size) {
+            idx = info->has_user_indices ? info->index.user
+                                         : sgx_resource(info->index.resource)->data;
+            if (!idx)
+               continue;
+            idx = (const uint8_t *)idx + (size_t)dr.start * info->index_size;
+         }
+         list = n ? malloc((size_t)n * sizeof(*list)) : NULL;
+         if (!list)
+            continue;
+         sgx_prim_edges(info->mode, dr.count, list);
+         for (unsigned k = 0; k < n; k++)
+            list[k] = info->index_size ? index_at(info, idx, list[k]) + dr.index_bias
+                                       : dr.start + list[k];
+         list_info.mode = MESA_PRIM_LINES;
+         list_info.index_size = sizeof(*list);
+         list_info.has_user_indices = true;
+         list_info.index.user = list;
+         dr = (struct pipe_draw_start_count_bias){.start = 0, .count = n};
+      } else {
+         list_info.mode = MESA_PRIM_POINTS;
+      }
+      sgx_draw544_vbo(ctx, &list_info, drawid_offset + i, NULL, &dr, 1);
+      free(list);
+   }
+}
+
 void
 sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
                 unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
                 const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
 {
-   (void)drawid_offset;
    /* (a program that failed for this draw's values or textures keeps its key, and is made again
     * below when they change: sgx_usse2_specialize) */
    if (!ctx->vs || !ctx->fs || (ctx->vs->kind != SGX_SHADER_COMPILED && !ctx->vs->spec.key) ||
@@ -915,6 +984,12 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
    if (ctx->prim544 == SGXWS_TRIANGLES && ctx->rasterizer &&
        ctx->rasterizer->base.cull_face == PIPE_FACE_FRONT_AND_BACK)
       return;
+   const unsigned fill = draw544_polygon_mode(ctx, info->mode);
+
+   if (fill != PIPE_POLYGON_MODE_FILL) {
+      draw_unfilled(ctx, info, drawid_offset, draws, num_draws, fill);
+      return;
+   }
    /* the programs, made for this draw's uniform values (the draws have no
     * SA load: per-value immediates): sgx_usse2_specialize. The vertex
     * program hands the TA clip coordinates; the TA's viewport group maps

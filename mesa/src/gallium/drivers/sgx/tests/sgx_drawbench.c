@@ -1226,6 +1226,68 @@ check_discard_patch(struct bench *bb)
    return fails;
 }
 
+/* the scenes' vertex program with a point size, which st adds to every GL program */
+static nir_shader *
+make_point_vs(void)
+{
+   nir_shader *nir = make_vs(false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_variable *size = nir_variable_create(nir, nir_var_shader_out, glsl_float_type(), "gl_PointSize");
+
+   size->data.location = VARYING_SLOT_PSIZ;
+   nir_store_var(&b, size, nir_imm_float(&b, 1.0f), 0x1);
+   nir_shader_gather_info(nir, impl);
+   return nir;
+}
+
+/* glPolygonMode: two triangles in the line and point modes reach the winsys as a draw of lines
+ * and of points, and filled as one of triangles (sgx_draw544.c draw_unfilled). 0 or the failures. */
+static int
+check_polygon_mode(struct bench *bb)
+{
+   static const struct {
+      unsigned fill;
+      int prim;
+   } t[] = {
+      {PIPE_POLYGON_MODE_LINE, SGXWS_LINES},
+      {PIPE_POLYGON_MODE_POINT, SGXWS_POINTS},
+      {PIPE_POLYGON_MODE_FILL, SGXWS_TRIANGLES},
+   };
+   struct pipe_shader_state vss = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_point_vs()};
+   struct pipe_context *p = bb->pipe;
+   int fails = 0;
+
+   set_real_matrix(bb, 0, BENCH_ANGLE_STEP);
+   void *vs = p->create_vs_state(p, &vss);
+
+   p->bind_vs_state(p, vs);
+   p->bind_vertex_elements_state(p, bb->velems);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+      struct pipe_rasterizer_state rs = {
+         .half_pixel_center = 1, .depth_clip_near = 1, .depth_clip_far = 1,
+         .fill_front = t[i].fill, .fill_back = t[i].fill, .line_width = 1.0f, .point_size = 1.0f,
+      };
+      void *rast = p->create_rasterizer_state(p, &rs);
+      unsigned before = bench_recorded;
+
+      p->bind_rasterizer_state(p, rast);
+      draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+      if (bench_recorded != before + 1 || (int)sgx_context(p)->prim544 != t[i].prim) {
+         fprintf(stderr, "sgx_drawbench: polygon mode %u: %u draws recorded, of primitive %d\n",
+                 t[i].fill, bench_recorded - before, (int)sgx_context(p)->prim544);
+         fails++;
+      }
+      p->flush(p, NULL, 0);
+      p->bind_rasterizer_state(p, bb->rast);
+      p->delete_rasterizer_state(p, rast);
+   }
+   p->bind_vs_state(p, bb->vs);
+   p->delete_vs_state(p, vs);
+   printf("polygon mode: %d failures\n", fails);
+   return fails;
+}
+
 /* the default vfetch against SGX_DEBUG=novfetch's CPU gather: each draw's vertex task reads
  * the same inputs through its DMAs and indices.  0 or the failures. */
 static int
@@ -1355,6 +1417,7 @@ main(int argc, char **argv)
       fails += check_spec_patch(&bb);
       fails += check_vfetch(&bb);
       fails += check_discard_patch(&bb);
+      fails += check_polygon_mode(&bb);
    }
    return fails ? 1 : 0;
 }

@@ -28,6 +28,13 @@ unsigned sgx_expanded_vertex(enum mesa_prim mode, unsigned i, unsigned out_count
  * vertices, so a degenerate strip or fan is skipped. */
 unsigned sgx_prim_expand(enum mesa_prim mode, unsigned count, uint32_t *out);
 
+/* glPolygonMode(GL_LINE): the edges of a filled draw's polygons as a line list's indices, each entry
+ * a vertex of the draw's own count: three lines a triangle (a strip's and a fan's shared edges
+ * too), a quad's or a polygon's outline without the diagonals its triangles have. count is trimmed
+ * to whole primitives. Returns the entries the list has, 0 for a mode that is not filled; out may
+ * be NULL, to count them. */
+unsigned sgx_prim_edges(enum mesa_prim mode, unsigned count, uint32_t *out);
+
 /* A draw too long for the hardware's index limit, split into pieces of whole
  * primitives.  A piece is a contiguous range of the draw's expanded index
  * list (sgx_expanded_vertex, using the global index so a strip's odd

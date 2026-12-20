@@ -19,6 +19,8 @@
  *             colours take their provoking (last) vertex's colour in every pixel
  *   zls       depth and stencil kept across renders: a red quad behind the first render's
  *             green stays hidden, and a stencil-EQUAL blue quad lands only where it wrote
+ *   polymode  glPolygonMode: GL_LINE draws a quad's outline with no diagonal and a triangle
+ *             strip's with it, GL_POINT its corners alone, and GL_FILL again fills
  *   dbias     the depth-bias probe: prints which of two quads wins per cell and depth step
  *             (glPolygonOffset units -64, +64, factor -4, +4); never fails
  *
@@ -71,6 +73,11 @@
 #define G21_DBIAS_SLOPE  0.0625f
 #define G21_DBIAS_UNITS  64.0f
 #define G21_DBIAS_FACTOR 4.0f
+/* the polygon mode case: how far inside its cell each quad is, a point's size and how near an edge
+ * or a corner its pixels are */
+#define G21_PM_INSET_PX 4
+#define G21_PM_POINT_PX 3.0f
+#define G21_PM_NEAR_PX  2
 /* the alpha test case's reference */
 #define G21_ALPHA_REF 0.5f
 /* the point coordinate case's point */
@@ -113,6 +120,7 @@
    X(void, glClipPlane, (GLenum, const GLdouble *))                                            \
    X(void, glColor3f, (GLfloat, GLfloat, GLfloat))                                             \
    X(void, glShadeModel, (GLenum))                                                             \
+   X(void, glPolygonMode, (GLenum, GLenum))                                                    \
    X(void, glEnableClientState, (GLenum))                                                      \
    X(void, glDisableClientState, (GLenum))                                                     \
    X(void, glVertexPointer, (GLint, GLenum, GLsizei, const void *))                            \
@@ -1022,6 +1030,79 @@ case_pointcoord(void)
    return 1;
 }
 
+/* whether a pixel within G21_PM_NEAR_PX of (x, y) was drawn (the clear is black) */
+static int
+drawn_near(const unsigned char *px, int x, int y)
+{
+   for (int j = y - G21_PM_NEAR_PX; j <= y + G21_PM_NEAR_PX; j++)
+      for (int i = x - G21_PM_NEAR_PX; i <= x + G21_PM_NEAR_PX; i++)
+         if (i >= 0 && j >= 0 && i < G21_SIZE_PX && j < G21_SIZE_PX &&
+             px[(j * G21_SIZE_PX + i) * G21_CHANNELS + 1] > G21_FULL / 2)
+            return 1;
+   return 0;
+}
+
+/* fixed function, glPolygonMode: a quad as lines, a two-triangle strip as lines, a quad as points
+ * and a filled one, a cell each, G21_PM_INSET_PX inside it */
+static int
+case_polymode(void)
+{
+   static const struct {
+      const char *what;
+      GLenum mode, prim;
+      int sides, middle, corners;
+   } t[G21_CELLS] = {
+      {"line quad", GL_LINE, GL_QUADS, 1, 0, 1},
+      {"line strip", GL_LINE, GL_TRIANGLE_STRIP, 1, 1, 1},
+      {"point quad", GL_POINT, GL_QUADS, 0, 0, 1},
+      {"filled quad", GL_FILL, GL_QUADS, 1, 1, 1},
+   };
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   const int y0 = G21_PM_INSET_PX, y1 = G21_SIZE_PX - G21_PM_INSET_PX;
+   const float ny0 = -1.0f + 2.0f * (float)y0 / G21_SIZE_PX, ny1 = -ny0;
+
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glColor3f(0, 1, 0);
+   p_glPointSize(G21_PM_POINT_PX);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      const float inset = 2.0f * (float)G21_PM_INSET_PX / G21_SIZE_PX;
+      const float x0 = cell_x(k, 0) + inset, x1 = cell_x(k, 1) - inset;
+      const int strip = t[k].prim == GL_TRIANGLE_STRIP;
+
+      p_glPolygonMode(GL_FRONT_AND_BACK, t[k].mode);
+      p_glBegin(t[k].prim);
+      p_glVertex2f(x0, ny0);
+      p_glVertex2f(x1, ny0);
+      p_glVertex2f(strip ? x0 : x1, ny1);
+      p_glVertex2f(strip ? x1 : x0, ny1);
+      p_glEnd();
+   }
+   p_glFinish();
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      const int x0 = (int)(k * G21_CELL_PX) + G21_PM_INSET_PX;
+      const int x1 = (int)((k + 1) * G21_CELL_PX) - G21_PM_INSET_PX;
+      const int xm = (x0 + x1) / 2, ym = (y0 + y1) / 2, yq = (y0 + ym) / 2;
+      /* (the sides away from the corners and from the strip's diagonal) */
+      const int sides = drawn_near(px, x0, yq) + drawn_near(px, x1, ym + ym - yq);
+      const int corners = drawn_near(px, x0, y0) + drawn_near(px, x1, y0) +
+                          drawn_near(px, x0, y1) + drawn_near(px, x1, y1);
+      const int centre = (ym * G21_SIZE_PX + xm) * G21_CHANNELS + 1;
+      int middle = 0;
+
+      /* the middle column and those beside it, the height of the cell but its ends */
+      for (int y = y0 + G21_PM_INSET_PX; y < y1 - G21_PM_INSET_PX; y++)
+         middle += px[(y * G21_SIZE_PX + xm) * G21_CHANNELS + 1] > G21_FULL / 2;
+      if (sides != 2 * t[k].sides || corners != 4 * t[k].corners || !!middle != t[k].middle) {
+         printf("polymode %s: %d of 2 sides, %d of 4 corners, %d middle pixels (centre %u)\n",
+                t[k].what, sides, corners, middle, px[centre]);
+         bad_cells++;
+      }
+   }
+   return 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1053,6 +1134,8 @@ main(int argc, char **argv)
       ran = case_facing(1);
    else if (!strcmp(c, "hfloat"))
       ran = case_hfloat();
+   else if (!strcmp(c, "polymode"))
+      ran = case_polymode();
    else if (!strcmp(c, "alphatest"))
       ran = case_alphatest();
    else if (!strcmp(c, "clipplane"))
@@ -1061,7 +1144,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex shadow flat zls dbias vtf facing twoside "
-                      "hfloat alphatest clipplane pointcoord\n");
+                      "hfloat polymode alphatest clipplane pointcoord\n");
       return 2;
    }
    err = p_glGetError();

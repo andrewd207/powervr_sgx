@@ -723,7 +723,7 @@ lower_plane_handle(nir_builder *b, nir_tex_instr *tex, void *data)
  * don't fit in SA go to memory. */
 /* the varying-layout dump's switch (a probe tool, compile_shader) */
 #define SGX_VARY_DUMP_ENV "SGX_VARY_DUMP"
-/* SGX_DISCARD=1: the SGX544 compiles a fragment discard (off by default) */
+/* SGX_DISCARD=0: the SGX544 compiles no fragment discard */
 #define SGX_DISCARD_ENV "SGX_DISCARD"
 
 static bool
@@ -731,7 +731,7 @@ discard544_on(void)
 {
    const char *v = getenv(SGX_DISCARD_ENV);
 
-   return v && atoi(v) != 0;
+   return !v || atoi(v) != 0;
 }
 
 /* SGX_PDS_MERGE=0: a plain texture2D(s, v) beside a dependent read (or several varyings) is a
@@ -4084,6 +4084,7 @@ drop_discards(nir_shader *nir)
  * (sgx_fs_for). */
 struct coverage_state {
    bool done;
+   uint8_t spec; /* coverage_k */
 };
 
 /* one of the coverage emulation's floats (sgx_draw.c fill_consts) */
@@ -4094,7 +4095,19 @@ load_k(nir_builder *b, unsigned k)
                            .dest_type = nir_type_float32);
 }
 
-static void emit_coverage_discard(nir_builder *b, nir_def *color);
+/* ... or, on a USSE2 core, whose programs are made for the draw, its value (spec, the draw's
+ * sgx_usse2_spec.coverage; 0 for the other cores) */
+static nir_def *
+coverage_k(nir_builder *b, unsigned i, uint8_t spec)
+{
+   if (!spec)
+      return load_k(b, SGX_K_COVERAGE + i);
+   const bool on = i < SGX_COVERAGE_SAMPLES ? spec & BITFIELD_BIT(i) : spec & SGX_COVERAGE_ALPHA_FLAG;
+
+   return nir_imm_float(b, on ? 1.0f : 0.0f);
+}
+
+static void emit_coverage_discard(nir_builder *b, nir_def *color, uint8_t spec);
 
 static bool
 add_coverage_discard(nir_builder *b, nir_intrinsic_instr *in, void *data)
@@ -4124,14 +4137,14 @@ add_coverage_discard(nir_builder *b, nir_intrinsic_instr *in, void *data)
       return false;
    st->done = true;
    b->cursor = nir_before_instr(&in->instr);
-   emit_coverage_discard(b, color);
+   emit_coverage_discard(b, color, st->spec);
    return true;
 }
 
 /* the discard itself, at b's cursor; color is the fragment's final color
  * (its alpha is alpha to coverage's) */
 static void
-emit_coverage_discard(nir_builder *b, nir_def *color)
+emit_coverage_discard(nir_builder *b, nir_def *color, uint8_t spec)
 {
    /* the pixel's position: list A iterator 14 is source 0 of the PDS
     * (docs/PDS.md); an ES 2.0 fragment shader has no gl_FragCoord, so the
@@ -4160,16 +4173,14 @@ emit_coverage_discard(nir_builder *b, nir_def *color)
    nir_def *py = nir_fge_imm(b, nir_ffract(b, nir_fmul_imm(
                                         b, nir_channel(b, p, 1), 0.5f)),
                              0.5f);
-   nir_def *band = load_k(b, SGX_K_COVERAGE + 4);
+   nir_def *band = coverage_k(b, SGX_COVERAGE_SAMPLES, spec);
    nir_def *keep;
    nir_def *m01, *m23, *m;
    nir_def *fx = nir_b2f32(b, px), *fy = nir_b2f32(b, py);
 
    /* the lattice's bit: the mask's four bits, picked by (x & 1, y & 1) */
-   m01 = nir_bcsel(b, px, load_k(b, SGX_K_COVERAGE + 1),
-                   load_k(b, SGX_K_COVERAGE + 0));
-   m23 = nir_bcsel(b, px, load_k(b, SGX_K_COVERAGE + 3),
-                   load_k(b, SGX_K_COVERAGE + 2));
+   m01 = nir_bcsel(b, px, coverage_k(b, 1, spec), coverage_k(b, 0, spec));
+   m23 = nir_bcsel(b, px, coverage_k(b, 3, spec), coverage_k(b, 2, spec));
    m = nir_bcsel(b, py, m23, m01);
    /* alpha to coverage: the bit's quarter against the fragment's alpha */
    nir_def *a = color->num_components > 3 ? nir_channel(b, color, 3)
@@ -4188,9 +4199,9 @@ emit_coverage_discard(nir_builder *b, nir_def *color)
 }
 
 static void
-lower_coverage(nir_shader *nir)
+lower_coverage(nir_shader *nir, uint8_t spec)
 {
-   struct coverage_state st = {false};
+   struct coverage_state st = {.spec = spec};
 
    /* one store of the color, at the program's end (colour_output): the
     * discard before it covers every path, and alpha to coverage reads the
@@ -4205,7 +4216,7 @@ lower_coverage(nir_shader *nir)
       nir_function_impl *impl = nir_shader_get_entrypoint(nir);
       nir_builder b = nir_builder_at(nir_after_impl(impl));
 
-      emit_coverage_discard(&b, nir_imm_float(&b, 1.0f));
+      emit_coverage_discard(&b, nir_imm_float(&b, 1.0f), spec);
       nir_progress(true, impl, nir_metadata_none);
    }
 }
@@ -6732,7 +6743,9 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       drop_discards(nir);
    /* the sample coverage's dither (lower_coverage), this variant's */
    if (!vertex && cov)
-      lower_coverage(nir);
+      lower_coverage(nir, 0);
+   else if (!vertex && opts.usse2 && ctx->usse2_spec.coverage)
+      lower_coverage(nir, ctx->usse2_spec.coverage);
    /* an integer colour buffer: output 0 packed for it, as one word */
    if (!vertex && so->rt_int) {
       unsigned kind = so->rt_int;
@@ -6783,12 +6796,10 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * forms and one phase */
    if (screen->core->usse == SGX_USSE2) {
       opts.usse2 = true;
-      /* a discard (the two-phase kill, usse2-isa.md "discard") only with SGX_DISCARD=1: with
-       * the render's pixel-event form a punch-through render finishes and kills right
-       * (sgx544_words.h, "the render's form"; dEQP-GLES2 discard 23 of 25), but glmark2's
-       * ideas scene, whose logo shadow then draws punch-through among other objects, takes a
-       * GPU page fault at 0x50 and a reset every run (2026-12-18, research/runs-2026-12-18/disc
-       * I1, I1b, ID; none with it off, I0). Off, the program is refused as before */
+      /* a discard is the two-phase kill (usse2-isa.md "discard"); with SGX_DISCARD=0 its program
+       * is refused. (It was off at first for a GPU page fault at 0x40 or 0x50 in glmark2's ideas
+       * scene. That was the driver's: a program whose compile for the draw failed was drawn at the
+       * next draw as it was first compiled, with texture state words of 0. usse2_specialize) */
       opts.no_discard = !discard544_on();
       /* the draw's uniform values as immediates (usse2_spec) */
       opts.uniform_immediates = true;
@@ -7543,8 +7554,8 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
 #define SGX_SPEC_BLEND_WORDS 10u
 /* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert, tex_float,
- * point_coord, point_replace, point_lower_left, clip_planes, stipple, point_vp) */
-#define SGX_SPEC_FLAG_WORDS  (10u + SGX_SPEC_POINT_VP_WORDS)
+ * point_coord, point_replace, point_lower_left, clip_planes, stipple, coverage, point_vp) */
+#define SGX_SPEC_FLAG_WORDS  (11u + SGX_SPEC_POINT_VP_WORDS)
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 /* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
@@ -7642,6 +7653,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->point_lower_left;
    key[n_key++] = spec->clip_planes;
    key[n_key++] = spec->stipple;
+   key[n_key++] = spec->coverage;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       key[n_key++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -7741,6 +7753,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->point_lower_left;
    shape[n++] = spec->clip_planes;
    shape[n++] = spec->stipple;
+   shape[n++] = spec->coverage;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       shape[n++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -8379,6 +8392,15 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
           ctx->prim544 == SGXWS_TRIANGLES && discard544_on()) {
          spec.stipple = ctx->stipple->id;
          spec.stipple_rows = ctx->stipple->rows;
+      }
+      /* a 4x target's sample coverage and alpha to coverage (not a line's, as on the other cores) */
+      if (sgx_frame_samples(ctx) > 1 && discard544_on() &&
+          (ctx->prim544 == SGXWS_TRIANGLES || ctx->prim544 == SGXWS_POINTS)) {
+         const uint8_t mask = ctx->sample_mask & SGX_COVERAGE_MASK;
+         const bool alpha = ctx->blend && ctx->blend->base.alpha_to_coverage;
+
+         if (mask != SGX_COVERAGE_MASK || alpha)
+            spec.coverage = SGX_COVERAGE_ON_FLAG | mask | (alpha ? SGX_COVERAGE_ALPHA_FLAG : 0);
       }
       spec.face_invert =
          BITSET_TEST(so->nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE) &&

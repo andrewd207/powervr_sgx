@@ -265,7 +265,17 @@ struct sgx_usse2_spec {
     * 0 and unread for none */
    uint32_t stipple;
    const uint32_t *stipple_rows;
+   /* a pixel program on a 4x target: GL_SAMPLE_COVERAGE's mask and alpha to coverage, emulated with
+    * a discard (sgx_program.c lower_coverage); 0 for neither */
+   uint8_t coverage;
 };
+
+/* sgx_usse2_spec.coverage: st's mask of the four samples, whether alpha takes samples away, and that
+ * the program has the emulation */
+#define SGX_COVERAGE_SAMPLES    4u
+#define SGX_COVERAGE_MASK       BITFIELD_MASK(SGX_COVERAGE_SAMPLES)
+#define SGX_COVERAGE_ALPHA_FLAG BITFIELD_BIT(4)
+#define SGX_COVERAGE_ON_FLAG    BITFIELD_BIT(5)
 
 /* a polygon stipple set on the context: its number, never used again for other rows, names it in a
  * program's key */
@@ -895,6 +905,8 @@ void sgx_draw_fini(struct sgx_context *ctx);
 bool sgx_draw_begin_frame(struct sgx_context *ctx);
 /* a stage's constant buffer 0, or NULL */
 const void *sgx_draw_constants(struct sgx_context *ctx, mesa_shader_stage stage);
+/* the samples a pixel of the bound framebuffer has, 1 or 4 */
+unsigned sgx_frame_samples(const struct sgx_context *ctx);
 /* a compiled shader's SA image: block[base + slot] its constants' words */
 void sgx_draw_fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
                           const struct sgx_pipe_shader *so, uint32_t *block, unsigned base);

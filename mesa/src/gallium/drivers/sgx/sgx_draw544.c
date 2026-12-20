@@ -322,6 +322,8 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
          return true;
       }
    } else if (!why) {
+      uint64_t t_copy = ctx->stats.on ? os_time_get_nano() : 0;
+
       if (view->target == PIPE_TEXTURE_CUBE && p->last_level &&
           ss->min_mip_filter == PIPE_TEX_MIPFILTER_NONE) {
          /* the sampler spaces the faces by level 0 alone */
@@ -351,6 +353,8 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
          if (pitch)
             log_sample544(res, ss, false, 0, pitch, refusal);
       }
+      if (ctx->stats.on)
+         ctx->stats.tex_copy_ns += os_time_get_nano() - t_copy;
       if (!why) {
          SGX_DBG(DRAW, "SGX544: unit %u samples a texture through its %s%s (target bit %u, levels rendered before the catch-up %#x), format %s %ux%u\n",
                  unit, res->texture ? "twiddled copy" : "own storage", va ? "" : " (none made)",

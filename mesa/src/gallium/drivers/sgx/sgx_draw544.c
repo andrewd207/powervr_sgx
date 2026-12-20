@@ -472,13 +472,12 @@ sampled_units(const struct sgx_context *ctx, const struct sgx_pipe_shader *fs)
 static uint32_t
 vertex_sampled_units(const struct sgx_context *ctx, const struct sgx_pipe_shader *vs)
 {
-   uint32_t units, bound = 0;
+   uint32_t bound = 0;
 
-   if (!vs->nir || (sgx_drv_debug & SGX_DEBUG_NO_DEP_MARKS))
+   if (sgx_drv_debug & SGX_DEBUG_NO_DEP_MARKS)
       return 0;
-   units = vs->nir->info.textures_used[0];
-   u_foreach_bit (u, units)
-      if (u < PIPE_MAX_SHADER_SAMPLER_VIEWS && ctx->vs_views[u] && ctx->vs_views[u]->texture)
+   u_foreach_bit (u, sgx_fs_textures_used(vs))
+      if (ctx->vs_views[u] && ctx->vs_views[u]->texture)
          bound |= 1u << u;
    return bound;
 }

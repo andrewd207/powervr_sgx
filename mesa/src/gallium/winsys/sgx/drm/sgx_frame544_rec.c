@@ -444,6 +444,10 @@ sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask, bool write_d
       struct sgxws_target t = c->target;
       int e;
 
+      /* the next render starts from the depth this one stores, unless the clear replaces it:
+       * the first may have started with a clear of its own and loaded nothing (dEQP's
+       * fbo.render.recreate_colorbuffer.no_rebind_*_depth_component16) */
+      t.zls_load = t.zls_va != 0 && !write_depth;
       if ((e = sgxws_flush(c, 0)) || (e = sgxws_begin(c, rt, &t)))
          return e;
    }
@@ -1271,10 +1275,13 @@ s544_split(struct sgxws_ctx *c)
                 "draws so far rendered and the rest in a render that loads the target's colour",
                 s->n_draws);
    s->told_split = true;
-   if (s->depth_used && !s->told_split_depth)
+   /* the depth so far is stored and loaded back, where the target has a buffer for it */
+   const bool keeps_depth = t.zls_va != 0;
+
+   if (!keeps_depth && s->depth_used && !s->told_split_depth)
       mesa_loge("sgx: SGX544: a split frame's depth is NOT KEPT: the draws after the split are "
                 "tested against the depth clear alone");
-   s->told_split_depth |= s->depth_used;
+   s->told_split_depth |= !keeps_depth && s->depth_used;
    if ((!t.tex544[SGX544_TEX_T2_INDEX] || getenv(SGX544_NO_LOAD_ENV)) && !s->told_split_no_load) {
       mesa_loge("sgx: SGX544: a split frame's target can't be loaded back: the draws before the "
                 "split are NOT KEPT");
@@ -1282,12 +1289,15 @@ s544_split(struct sgxws_ctx *c)
    }
    c->room_flushes++;
    memcpy(use, c->use, sizeof(use));
+   t.zls_load = keeps_depth;
    if ((e = sgxws_flush(c, 0)) || (e = sgxws_begin(c, rt, &t)))
       return e;
    memcpy(c->use, use, sizeof(use));
    c->n_use = n_use;
-   s->depth = depth;
-   s->depth_write = depth_write;
+   if (!keeps_depth) {
+      s->depth = depth;
+      s->depth_write = depth_write;
+   }
    return 0;
 }
 

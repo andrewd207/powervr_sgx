@@ -333,6 +333,11 @@ struct pvrsgx_device {
 		 * kicked and the last jobs found done, for pvrsgx_ta_hang_log().
 		 */
 		u64 list_load_ns, ta_kick_ns, kick_3d_ns, done_ns;
+		/**
+		 * @ovl.taken: The pages the last scene handed to a 3D took, which that
+		 * 3D returns: where the count of a scene beside it starts (sgx544_ovl_count).
+		 */
+		u32 taken;
 	} ovl;
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	/** @dbg_render: The last render submitted, for debugfs "render". */

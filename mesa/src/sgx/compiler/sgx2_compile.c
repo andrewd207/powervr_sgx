@@ -397,6 +397,7 @@ struct s2_layout {
 #define S2_C08_SRC_FMT_VAL_F16           5u /* F16: sel x the register's low half, y its high */
 #define S2_C08_SRC_FMT_VAL_F32           6u /* an F32 copy */
 #define S2_C08_SRC_FMT_VAL_C10           7u /* probably C10 */
+#define S2_C08_U8_SELECTS                2u /* the bytes of a U8 source the selects x and y name */
 #define S2_TEXEL_CVT_C08_H9_11_VAL       S2_C08_SRC_FMT_VAL_F16
 #define S2_TEXEL_CHANNELS_PER_REG        2u /* an F16 register holds two channels */
 #define S2_TEXEL_CVT_C08_H16_VAL         1u /* the broadcast select flag the stock word carries */
@@ -1289,7 +1290,7 @@ s2_f16_channel(struct s2_ctx *s, unsigned reg, unsigned ch, int *conv, int *hi)
  * source format (h9-11 = 0, o0 sweep: 4096 of 4096), its source select taking the byte. The
  * move's source names a pair, so the texel's register is copied to a pair-aligned temporary
  * first. Two samples in arithmetic come this way (round 47: both stay packed U8, pa0 and
- * pa1); the byte select is PROBABLE, nothing has run on the hardware. */
+ * pa1); s2_encode names the byte (hardware, the o0 probes of 2026-12-20). */
 static struct s2_ref
 s2_u8_channel(struct s2_ctx *s, unsigned pa, unsigned ch, int *conv, int *copy)
 {
@@ -11118,6 +11119,14 @@ s2_pair_slot(const struct sgx2_isa_instr *in, unsigned k)
    }
 }
 
+/* whether a word is the class-0x08 move with a source of format fmt (S2_C08_SRC_FMT_VAL_*) */
+static bool
+s2_move_from(const struct sgx2_isa_instr *in, unsigned fmt)
+{
+   return in->opc == SGX2_ISA_OPC_PCK &&
+          in->unnamed[SGX2_ISA_UNNAMED_C08_H9_11] == (fmt ^ SGX2_ISA_C08_H9_11_VAL_USUAL);
+}
+
 static uint64_t
 s2_encode(struct s2_ctx *s, struct s2_ins *i)
 {
@@ -11126,6 +11135,26 @@ s2_encode(struct s2_ctx *s, struct s2_ins *i)
    s2_operand(s, &i->dst, &in.dst);
    for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
       s2_operand(s, &i->src[k], &in.src[k]);
+   /* An F16 source is one register of the first field's pair, and the second field's lowest bit says
+    * which: its number is a pair's, so pair 1 there (r2) names the second register (hardware, the
+    * o0 probes of 2026-12-20: with r2 in both fields the move reads r3) */
+   if (s2_move_from(&in, S2_C08_SRC_FMT_VAL_F16)) {
+      const unsigned second = in.src[1].num % SGX2_ISA_REGS_PER_PAIR;
+
+      in.src[1].num -= second;
+      in.src[2].file = in.src[1].file;
+      in.src[2].num = second * SGX2_ISA_REGS_PER_PAIR;
+   }
+   /* A U8 source is the pair's first register for the selects x and y, and the second field's lowest
+    * bit says which two of its bytes they are (the same probes; z and w are the next register's) */
+   if (s2_move_from(&in, S2_C08_SRC_FMT_VAL_U8)) {
+      const unsigned upper = in.sel[0] / S2_C08_U8_SELECTS;
+
+      for (unsigned k = 0; k < S2_VEC4; k++)
+         in.sel[k] %= S2_C08_U8_SELECTS;
+      in.src[2].file = in.src[1].file;
+      in.src[2].num = upper * SGX2_ISA_REGS_PER_PAIR;
+   }
    /* sa in a pair-numbered slot is bank 3 (pairsa; s2_pair_file_in) */
    for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
       if (in.src[k].file == SGX2_ISA_FILE_SA && s2_pair_slot(&in, k))

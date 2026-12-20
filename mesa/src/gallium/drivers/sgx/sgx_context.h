@@ -256,6 +256,8 @@ struct sgx_usse2_spec {
     * (GL_COORD_REPLACE), and whether its t grows up the window (sprite_coord_mode) */
    uint32_t point_replace;
    bool point_lower_left;
+   /* a pixel program: the user clip planes it discards behind (sgx_program.c move_clip_distances) */
+   uint8_t clip_planes;
 };
 
 struct sgx_pipe_shader {

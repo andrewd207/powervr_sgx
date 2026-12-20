@@ -1679,6 +1679,49 @@ lower_point_coord_vs(nir_shader *nir, const float vp[SGX_SPEC_POINT_VP_WORDS], f
    nir_progress(true, impl, nir_metadata_control_flow);
 }
 
+/*
+ * User clip planes on a USSE2 core: no state is known that makes the TA clip to them, so the pixel
+ * program does. The vertex program's distances (st lowers the planes to CLIP_DIST0 and 1) go into two
+ * varyings of the driver's own, and the pixel program of a draw with planes enabled discards where
+ * one of those is negative. It needs the discard (SGX_DISCARD_ENV).
+ */
+#define SGX_CLIP_VARYING_SLOT  VARYING_SLOT_VAR29 /* planes 0-3, then 4-7 in the next slot */
+#define SGX_CLIP_SETS          2u
+#define SGX_CLIP_SET_PLANES    4u
+
+/* the clip distances of one stage as the driver's varyings; false if the program has one of its own
+ * in a slot, or distances that are not a vec4 a set */
+static bool
+move_clip_distances(nir_shader *nir, nir_variable_mode mode)
+{
+   nir_variable *clip[SGX_CLIP_SETS];
+   bool any = false;
+
+   for (unsigned h = 0; h < SGX_CLIP_SETS; h++) {
+      clip[h] = nir_find_variable_with_location(nir, mode, VARYING_SLOT_CLIP_DIST0 + h);
+      any |= clip[h] != NULL;
+      if (clip[h] && clip[h]->type != glsl_vec4_type())
+         return false;
+   }
+   if (!any)
+      return true;
+   nir_foreach_variable_with_modes (var, nir, mode) {
+      const int end = var->data.location + (int)glsl_count_vec4_slots(var->type, false, false);
+
+      if (var->data.location < (int)(SGX_CLIP_VARYING_SLOT + SGX_CLIP_SETS) &&
+          end > (int)SGX_CLIP_VARYING_SLOT)
+         return false;
+   }
+   for (unsigned h = 0; h < SGX_CLIP_SETS; h++) {
+      if (!clip[h])
+         continue;
+      clip[h]->data.location = SGX_CLIP_VARYING_SLOT + h;
+      clip[h]->data.precision = GLSL_PRECISION_HIGH;
+   }
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   return true;
+}
+
 /* SGX_VARY_TRIM=0: every fragment input keeps its declared width in the sets, as before the
  * trim (USSE2: a varying is laid out, written and iterated only to its last read component) */
 #define SGX_VARY_TRIM_ENV "SGX_VARY_TRIM"
@@ -6522,8 +6565,14 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          NIR_PASS(_, nir, nir_opt_dce);
       }
       so->point_coord544 = lower_point_coord_fs(nir, ctx->usse2_spec.point_lower_left);
-   } else if (opts.usse2 && ctx->usse2_spec.point_coord)
-      lower_point_coord_vs(nir, ctx->usse2_spec.point_vp, screen->core->point_size_max);
+      if (sgx_lower_clip_fs(nir, ctx->usse2_spec.clip_planes))
+         move_clip_distances(nir, nir_var_shader_in);
+   } else if (opts.usse2) {
+      if (ctx->usse2_spec.point_coord)
+         lower_point_coord_vs(nir, ctx->usse2_spec.point_vp, screen->core->point_size_max);
+      /* (left as they are, they are refused: usse2_unsupported) */
+      move_clip_distances(nir, nir_var_shader_out);
+   }
    /* varying sums: the fragment program decides which two varyings it reads only as their sum
     * (sgx_vary_sum.c), and its layout carries them to the vertex program, which writes the sum */
    struct sgx_vary_sum sums[SGX_MAX_VARY_SUMS];
@@ -7458,8 +7507,8 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
 #define SGX_SPEC_BLEND_WORDS 9u
 /* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert, tex_float,
- * point_coord, point_replace, point_lower_left, point_vp) */
-#define SGX_SPEC_FLAG_WORDS  (8u + SGX_SPEC_POINT_VP_WORDS)
+ * point_coord, point_replace, point_lower_left, clip_planes, point_vp) */
+#define SGX_SPEC_FLAG_WORDS  (9u + SGX_SPEC_POINT_VP_WORDS)
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 /* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
@@ -7529,6 +7578,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->point_coord;
    key[n_key++] = spec->point_replace;
    key[n_key++] = spec->point_lower_left;
+   key[n_key++] = spec->clip_planes;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       key[n_key++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -7624,6 +7674,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->point_coord;
    shape[n++] = spec->point_replace;
    shape[n++] = spec->point_lower_left;
+   shape[n++] = spec->clip_planes;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       shape[n++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -8150,6 +8201,11 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 
    if (stage == MESA_SHADER_FRAGMENT) {
       sgx544_blend_options(ctx, &spec.blend);
+      if (ctx->rasterizer && ctx->vs && ctx->vs->nir)
+         for (unsigned h = 0; h < SGX_CLIP_SETS; h++)
+            if (ctx->vs->nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0 + h))
+               spec.clip_planes |= ctx->rasterizer->base.clip_plane_enable &
+                                   BITFIELD_RANGE(h * SGX_CLIP_SET_PLANES, SGX_CLIP_SET_PLANES);
       spec.face_invert =
          BITSET_TEST(so->nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE) &&
          !(ctx->rasterizer && ctx->rasterizer->base.front_ccw);

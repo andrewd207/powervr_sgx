@@ -1490,6 +1490,80 @@ check_stored_depth(struct bench *bb)
    return fails;
 }
 
+/* the scenes' vertex program writing four clip distances, as st lowers the user clip planes */
+static nir_shader *
+make_clip_vs(void)
+{
+   nir_shader *nir = make_vs(false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_variable *dist = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "clipdist_0");
+
+   dist->data.location = VARYING_SLOT_CLIP_DIST0;
+   nir_store_var(&b, dist, nir_imm_vec4(&b, 0.5f, -0.5f, 0.0f, 0.0f), 0xf);
+   nir_shader_gather_info(nir, impl);
+   return nir;
+}
+
+/* user clip planes: with one enabled the pixel program discards, with none it does not, and both
+ * draws are recorded; with the discard off the clipped draw is refused. 0 or the failures. */
+static int
+check_clip_planes(struct bench *bb)
+{
+   static const struct {
+      unsigned planes;
+      const char *discard;
+      bool drawn, discards;
+   } t[] = {
+      {0x1, "1", true, true},
+      {0x0, "1", true, false},
+      {0x3, "1", true, true},
+      {0x5, "0", false, false},
+   };
+   struct pipe_context *p = bb->pipe;
+   struct pipe_shader_state vss = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_clip_vs()};
+   struct pipe_shader_state fss = {.type = PIPE_SHADER_IR_NIR, .ir.nir = make_fs()};
+   void *vs = p->create_vs_state(p, &vss), *fs = p->create_fs_state(p, &fss);
+   int fails = 0;
+
+   set_real_matrix(bb, 0, BENCH_ANGLE_STEP);
+   p->bind_vs_state(p, vs);
+   p->bind_fs_state(p, fs);
+   p->bind_vertex_elements_state(p, bb->velems);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+      struct pipe_rasterizer_state rs = {
+         .half_pixel_center = 1, .depth_clip_near = 1, .depth_clip_far = 1,
+         .clip_plane_enable = t[i].planes,
+      };
+      void *rast = p->create_rasterizer_state(p, &rs);
+      unsigned before = bench_recorded;
+
+      setenv("SGX_DISCARD", t[i].discard, 1);
+      p->bind_rasterizer_state(p, rast);
+      draw(bb, bb->qbuf, NULL, BENCH_QUAD_VERTS);
+      const struct sgx_pipe_shader *v =
+         sgx_usse2_specialize_fs(sgx_context(p), sgx_context(p)->fs);
+      const bool discards = t[i].drawn && v && v->discards544;
+
+      if ((bench_recorded == before + 1) != t[i].drawn || discards != t[i].discards) {
+         fprintf(stderr, "sgx_drawbench: clip planes %#x, discard %s: %s, its program %s\n",
+                 t[i].planes, t[i].discard, bench_recorded > before ? "drawn" : "not drawn",
+                 discards ? "discards" : "does not discard");
+         fails++;
+      }
+      p->flush(p, NULL, 0);
+      p->bind_rasterizer_state(p, bb->rast);
+      p->delete_rasterizer_state(p, rast);
+   }
+   unsetenv("SGX_DISCARD");
+   p->bind_vs_state(p, bb->vs);
+   p->bind_fs_state(p, bb->fs);
+   p->delete_vs_state(p, vs);
+   p->delete_fs_state(p, fs);
+   printf("clip planes: %d failures\n", fails);
+   return fails;
+}
+
 /* the default vfetch against SGX_DEBUG=novfetch's CPU gather: each draw's vertex task reads
  * the same inputs through its DMAs and indices.  0 or the failures. */
 static int
@@ -1622,6 +1696,7 @@ main(int argc, char **argv)
       fails += check_polygon_mode(&bb);
       fails += check_border(&bb);
       fails += check_stored_depth(&bb);
+      fails += check_clip_planes(&bb);
    }
    return fails ? 1 : 0;
 }

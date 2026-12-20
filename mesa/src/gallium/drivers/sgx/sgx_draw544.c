@@ -192,7 +192,7 @@ static unsigned
 linear_rt_pitch(const struct pipe_resource *p, const struct sgx_resource *res)
 {
    if (p->target != PIPE_TEXTURE_2D || p->array_size != 1 || p->nr_samples > 1 ||
-       p->last_level != 0 || res->plane_format || !res->bo.va || !p->width0 || !p->height0)
+       p->last_level != 0 || res->plane_format || (!res->texture && !res->bo.va) || !p->width0 || !p->height0)
       return 0;
    if (res->texture)
       return (p->bind & PIPE_BIND_RENDER_TARGET) &&
@@ -383,7 +383,9 @@ sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsign
       /* the faces' stride is the chain's from level 0 (T2 is face 0's base) */
       why = "a cube view that starts above level 0 has no texture word";
    } else if (!why && pitch &&
-              (refusal = linear_inplace_refusal(&ctx->knobs, view, ss, &f, pitch)) == NULL) {
+              (refusal = linear_inplace_refusal(&ctx->knobs, view, ss, &f, pitch)) == NULL &&
+              (sgx_tex544_rows_need(sgx_screen(ctx->base.screen), res) ||
+               !(refusal = "no memory for its rows"))) {
       unsigned w = p->width0, h = p->height0, layout;
       int override = ctx->knobs.rt_sample_layout;
 
@@ -409,6 +411,7 @@ sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsign
                  unit, layout, pitch, tex[0], tex[1], tex[2], tex[3]);
          log_sample544(res, ss, true, layout, pitch, NULL);
          *read = SGX544_READ_BO;
+         sgx_tex544_rows_used(res);
          *whyp = NULL;
          return true;
       }
@@ -590,6 +593,9 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
       if (tres->shared)
          shared[n_shared++] = &tres->bo;
    }
+   /* (without memory for the target's buffer no frame begins, and the draw is left out) */
+   if (sgx_cbuf(ctx)->texture)
+      sgx_tex544_rows_need(screen, sgx_resource(sgx_cbuf(ctx)->texture));
    simple_mtx_lock(&screen->lock);
    bool begun = sgx_draw_begin_frame(ctx);
 

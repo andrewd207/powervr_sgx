@@ -92,6 +92,35 @@ WAIT_LOG = os.environ.get("UK_WAITLOG") == "1"
 # words, which are separate build flags.) ~1 ms resolution; a free-running GPU counter would give sub-ms if one
 # proves readable.
 FRAMEPROF = os.environ.get("UK_FRAMEPROF") == "1"
+# How a `test` numbers its source registers (USSE2: usse2-isa.md "Register numbering by class"):
+# UK_TEST_PROBE=1 runs test_numbering_probe() once in init and leaves its answers in the control
+# block, words TP_WORD_*. Registers only. Off by default, the image then unchanged.
+TEST_PROBE = os.environ.get("UK_TEST_PROBE") == "1"
+TP_WORD_SINGLE = 0x37       # a bit per TP_FORMS entry: what single numbering would give
+TP_WORD_PAIR = 0x38         # the same: what pair numbering would give
+TP_WORD_ALL = 0x39          # the bits both words together should hold
+TP_WORD_DST = 0x3a          # r6 after `test.isubu16.ne p0, r6, r4, #1`: see TP_DST_*
+TP_WORD_DST_PAIR = 0x3b     # r12 after it
+TP_WORD_MASK = 0x35         # USSE2: r6 after `testmask.and.ne.dword r6, r4, r4`, TP_MASK_UNSET before it
+TP_WORD_MASK_PAIR = 0x36    # r12 after it
+TP_MASK_UNSET = 0x55        # (r4 is 1 and r8 is 0, so the value written says which was read)
+# (text, the registers named and their values, the values the pair reading would find at r(2n));
+# each form is true by the named registers and false by the others, then the other way round.
+TP_FSUB = "test.fsub.lt p0, r4, r6"         # fields 4 and 6
+TP_FSUB_PAIRS = "test.fsub.lt p0, r8, r12"
+TP_FORMS = (
+    ("test.and.ne p0, r4, r4", {4: 1}, {8: 0}),
+    ("test.and.ne p0, r5, r5", {5: 1}, {10: 0}),
+    ("test.xor.ne p0, r4, #2", {4: 1}, {8: 2}),
+    ("test.xor.ne p0, r4, r6", {4: 1, 6: 2}, {8: 3, 12: 3}),
+    ("test.isubu16.ne p0, r4, #1", {4: 5}, {8: 1}),
+    ("test.isub16.neg p0, r4, r6", {4: 1, 6: 2}, {8: 2, 12: 1}),
+    ("test.iadd32.ne p0, r4, r6", {4: 1, 6: 2}, {8: 0, 12: 0}),
+    ("test.shl.neg p0, r4, #23", {4: 0x100}, {8: 0}),
+    (TP_FSUB, {4: 0x3F800000, 6: 0x40000000}, {8: 0x40000000, 12: 0x3F800000}),
+)
+TP_DST_SRC = 9              # r4 for the destination's form
+TP_DST_SRC_PAIR = 20        # r8
 # the ISP's eight visibility counters, EUR_CR_ISP_VISTEST_VISIBLE0..7 (0x498-0x4b4); the 3D
 # start clears them (D3_CONST's 0x494 = 0xff)
 CR_ISP_VISTEST_VISIBLE0 = 0x498
@@ -552,7 +581,7 @@ def build(a):
         a.i(f"limm r0, #{EMIT_CTRL:#x}")
         a.patch(2, "emitpds")
         a.i("limm r4, #0")
-        a.i("emit")
+        a.i("emit.t2 r0, r1, r2 [f12 f13 imm=2115]")
         a.i("fa440700")
         a.end()
         # The worker: the event entry of a core that runs it in the event task.
@@ -1039,6 +1068,8 @@ def build(a):
         a.i(f"ldr r4, #{0xb20 // 4}"); a.i("wdf")
         a.i("xor r3, r3, r4")
         a.st_sa(SA_SELF, 0x39, 3)                 # 0xb14 ^ 0xb20 at init
+    if TEST_PROBE:
+        test_numbering_probe(a)
     a.i(f"limm r0, #{UK_VERSION}")
     a.i(f"st.a.d r17, #{SC_VERSION}, r0 [moe]")   # advisory version word
     a.i(f"limm r0, #{EDM_INIT_COMPLETE}")
@@ -3222,6 +3253,46 @@ def render_3d_kick(a):
     a.i("limm r5, #1")
     a.i(f"str #{CR_3D_KICK // 4}, r5")              # start the 3D
     a.i("ba kick_adv")
+
+
+def test_numbering_probe(a):
+    """Which registers a `test`'s source fields name, for each ALU op the handlers use and the
+    float subtract the shader compiler uses. r9 and r11 collect the answers; r0-r12 are lost."""
+    a.i("limm r9, #0")
+    a.i("limm r11, #0")
+    for k, (text, named, paired) in enumerate(TP_FORMS):
+        if globals().get("ISA") == "usse2" and text == TP_FSUB:
+            text = TP_FSUB_PAIRS    # the same word: sgx2-asm names a float test's pairs
+        # true by the named registers alone, then true by the paired ones alone
+        for out, regs in ((9, {**named, **paired}),
+                          (11, {**{r // 2: v for r, v in paired.items()},
+                                **{r * 2: v for r, v in named.items()}})):
+            for r, v in regs.items():
+                a.i(f"limm r{r}, #{v}")
+            a.i(text)
+            a.i(f"(!p0) ba tp_{out}_{k}")
+            a.i(f"or r{out}, r{out}, #{1 << k}")
+            a.label(f"tp_{out}_{k}")
+    a.st_sa(SA_SELF, TP_WORD_SINGLE, 9)
+    a.st_sa(SA_SELF, TP_WORD_PAIR, 11)
+    a.i(f"limm r0, #{(1 << len(TP_FORMS)) - 1}")
+    a.st_sa(SA_SELF, TP_WORD_ALL, 0)
+    a.i(f"limm r4, #{TP_DST_SRC}")
+    a.i(f"limm r8, #{TP_DST_SRC_PAIR}")
+    a.i("limm r6, #0")
+    a.i("limm r12, #0")
+    a.i("test.isubu16.ne p0, r6, r4, #1")
+    a.st_sa(SA_SELF, TP_WORD_DST, 6)
+    a.st_sa(SA_SELF, TP_WORD_DST_PAIR, 12)
+    if globals().get("ISA") == "usse2":     # (the emulator has no testmask)
+        a.i("limm r4, #1")
+        a.i("limm r8, #0")
+        a.i(f"limm r6, #{TP_MASK_UNSET}")
+        a.i(f"limm r12, #{TP_MASK_UNSET}")
+        a.i("testmask.and.ne.dword r6, r4, r4")
+        a.st_sa(SA_SELF, TP_WORD_MASK, 6)
+        a.st_sa(SA_SELF, TP_WORD_MASK_PAIR, 12)
+    a.i("wdf")
 
 
 def render_3d_done(a):

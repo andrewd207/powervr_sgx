@@ -662,6 +662,16 @@ place_of(const uint64_t table[SGX_SPEC_IMM_BITS], uint32_t v)
    return x;
 }
 
+bool
+sgx_spec_limm_rewrite(uint64_t *word, uint32_t old, uint32_t new_bits)
+{
+   call_once(&place_once, place_init);
+   if (!place_ok)
+      return false;
+   *word ^= place_of(place_bits, old ^ new_bits);
+   return true;
+}
+
 void
 sgx_spec_patch_clear(struct sgx_spec_patch *t)
 {

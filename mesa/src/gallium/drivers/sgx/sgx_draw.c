@@ -588,6 +588,8 @@ clear_one(struct pipe_context *pctx, unsigned buffers,
       }
    }
 
+   if (sgx_cbuf(ctx)->texture)
+      sgx_tex544_rows_need(screen, sgx_resource(sgx_cbuf(ctx)->texture));
    simple_mtx_lock(&screen->lock);
    if (begin_frame(ctx, zs_cleared)) {
       static const float black[4];

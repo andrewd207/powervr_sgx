@@ -51,7 +51,7 @@ Operands as sgx.xml: a slot's number, bank and extension bits joined as
 NUM | BANK << 7 | EXT << 9 and decoded by an operand hierarchy whose
 leaves are the bank codes. MODE: 0 plain, 1 format select F16, 2 format
 select C10 (test's h18 fmt), 3 plain with bank r counting register pairs:
-field n is r(2n) (test's sources and testmask's operands, without fmt;
+field n is r(2n) (a float test's sources and a float testmask's operands, without fmt;
 usse2-isa.md "Register numbering by class"), 4 plain with every register
 bank counting register pairs (smp's slots; usse2-isa.md "0x1c: texture
 reads"). The other banks keep the field's number under MODE 3: test's
@@ -2169,11 +2169,14 @@ The dot's A lane selects (one per product): x, y, z, w, 4 reads zero;
 
 <!--
 fmt (h18) numbers operands as F16 halves, or as C10 for the group-2 ALU
-ops. Without it, bank r counts register pairs in test's sources and in
-testmask's sources and destination (MODE 3, hardware); test's own
-destination keeps plain numbering (its numbering is not known).
+ops. Without it, the ALU op decides (hardware): with a float op (0-15; fsub was
+measured, in pixel tasks) bank r counts register pairs in test's sources
+and in testmask's sources and destination (MODE 3); with an integer or
+bitwise op all of them, and test's destination, name single registers (and,
+xor, shl, iadd32, isub16 and isubu16 measured, in an event task's worker).
+How ops 32-47 (8-bit) count is not known: taken as single.
 -->
-<expr name="#test-mode">{FMT} ? ((({ALU} &gt;&gt; 4) == 2) ? 2 : 1) : 3</expr>
+<expr name="#test-mode">{FMT} ? ((({ALU} &gt;&gt; 4) == 2) ? 2 : 1) : (({ALU} &lt; 16) ? 3 : 0)</expr>
 <expr name="#test-dmode">{FMT} ? ((({ALU} &gt;&gt; 4) == 2) ? 2 : 1) : 0</expr>
 
 <bitset name="#test" extends="#instruction">
@@ -2187,8 +2190,9 @@ destination keeps plain numbering (its numbering is not known).
 
 		Numbering (hardware, usse2-isa.md "Register numbering by class"):
 		without fmt, a bank r field counts register pairs, field n naming
-		r(2n), in test's two sources and in testmask's sources and
-		destination; test compares lane 0, r(2n), only. Bank o counts
+		r(2n), in a float test's two sources and a float testmask's
+		sources and destination; test compares lane 0, r(2n), only. An integer or
+		bitwise test or testmask names single registers. Bank o counts
 		single registers in test (field 1 is o1). The other banks print
 		the field's number: how they count here is not known.
 	</doc>

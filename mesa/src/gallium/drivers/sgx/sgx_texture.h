@@ -53,6 +53,11 @@ struct sgx_screen;
 /* res->bo made safe to write though renders read it (copy_writable): true if it is now another
  * buffer, whose contents are not the texture's yet */
 bool sgx_tex544_bo_writable(struct sgx_context *ctx, struct sgx_resource *res);
+/* a texture's own buffer, made now from the CPU copy if it was left out (not with SGX_DEBUG=nolazyrows);
+ * false without memory. Not with screen->lock held */
+bool sgx_tex544_rows_need(struct sgx_screen *screen, struct sgx_resource *res);
+/* a shadowed texture's own buffer is used by a render or a sampler (SGX_DEBUG=stats) */
+void sgx_tex544_rows_used(struct sgx_resource *res);
 /* the sampled copies queued renders read after newer ones replaced them: those idle for long
  * go, or all (at teardown). Called with the screen's lock held */
 void sgx_tex544_retired_reap(struct sgx_screen *screen, bool all);

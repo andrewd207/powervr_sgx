@@ -69,10 +69,14 @@
 #define SGX_DEBUG_TEX_COPY_INPLACE   (1ull << SGX_DEBUG_TEX_COPY_INPLACE_SHIFT)
 #define SGX_DEBUG_NO_DEP_MARKS_SHIFT 45
 #define SGX_DEBUG_NO_DEP_MARKS       (1ull << SGX_DEBUG_NO_DEP_MARKS_SHIFT)
+#define SGX_DEBUG_NO_LAZY_ROWS_SHIFT 46
+#define SGX_DEBUG_NO_LAZY_ROWS       (1ull << SGX_DEBUG_NO_LAZY_ROWS_SHIFT)
 #define SGX_DEBUG_NO_ROWS_COPIES_SHIFT 47
 #define SGX_DEBUG_NO_ROWS_COPIES     (1ull << SGX_DEBUG_NO_ROWS_COPIES_SHIFT)
 #define SGX_DEBUG_NO_INDEX_BOUNDS_SHIFT 48
 #define SGX_DEBUG_NO_INDEX_BOUNDS    (1ull << SGX_DEBUG_NO_INDEX_BOUNDS_SHIFT)
+#define SGX_DEBUG_NO_BASE_PATCH_SHIFT 49
+#define SGX_DEBUG_NO_BASE_PATCH      (1ull << SGX_DEBUG_NO_BASE_PATCH_SHIFT)
 /* (bits from 52 up, clear of the flags other branches add after 41) */
 #define SGX_DEBUG_SPEC_PATCH_SHIFT   52
 #define SGX_DEBUG_SPEC_PATCH         (1ull << SGX_DEBUG_SPEC_PATCH_SHIFT)
@@ -165,6 +169,10 @@ struct sgx_screen {
    struct sgxws_dev *dev;
    simple_mtx_t lock;
    uint64_t spare_bytes; /* textures' spare copies (p_atomic) */
+   /* SGX544, SGX_DEBUG=stats (p_atomic): the own buffers (rows) of textures that are sampled
+    * from a copy: their bytes, of them those a render or a sampler has used, and the time
+    * spent allocating and filling them */
+   uint64_t rows544_bytes, rows544_used_bytes, rows544_alloc_ns, rows544_write_ns;
    /* SGX544: sampled copies replaced while renders could read them (copy_writable), under
     * the lock: kept until those are done, then used for the next copy of their size */
    struct sgx_tex544_retired *tex544_retired;

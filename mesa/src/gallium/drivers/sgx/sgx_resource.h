@@ -112,6 +112,7 @@ struct sgx_resource {
     * RGBA cube with 5 levels, 0x3000 with mipmapping).
     * level0_gen counts the writes to level 0; cube0_gen is the one cube0 has. */
    struct sgxws_bo cube0;
+   bool rows544_used; /* SGX544: bo was rendered into or sampled (rows544_used_bytes) */
    uint32_t cube0_seq; /* SGX544: the last kick that sampled cube0 */
    /* SGX544: a texture that is also a render target keeps its legacy copy (bo),
     * and is sampled from this twiddled one (sgx_tex544_shadow), made again when

@@ -172,6 +172,79 @@ make_scanout(struct sgx_screen *screen, struct sgx_resource *res)
    }
 }
 
+/* what a texture's new device buffer holds before anything is written to it */
+static void
+tex_start_fill(struct sgx_resource *res)
+{
+   const struct pipe_resource *prsc = &res->base;
+
+   /* the X byte of a format without alpha is read as alpha: 1 from the
+    * start, for a texture rendered into before anything is uploaded */
+   if (!util_format_has_alpha(prsc->format) &&
+       util_format_get_blocksize(prsc->format) == 4 &&
+       !sgx_tex_word32(prsc->format))
+      memset(res->bo.map, 0xff, sgx_tex_size(prsc));
+   /* R8 and RG8 as RGBA8 (sgx_tex_bpp): (0, 0, 0, 255) until written, the
+    * B and A a render into them leaves alone */
+   if (sgx_tex_bpp(prsc->format) != util_format_get_blocksize(prsc->format) &&
+       !sgx_tex_word32(prsc->format)) {
+      /* (the size and the word once: X makes these per glyph mask, #36) */
+      size_t n = sgx_tex_size(prsc) / 4;
+      uint32_t a = util_format_is_pure_integer(prsc->format) ? 0x01000000
+                                                             : 0xff000000;
+
+      for (size_t i = 0; i < n; i++)
+         res->bo.map[i] = a;
+   }
+}
+
+/* a texture's own device buffer, as it is before anything is written to it */
+static bool
+tex_bo_make(struct sgx_screen *screen, struct sgx_resource *res)
+{
+   const uint32_t bytes = align(MAX2(sgx_tex_size(&res->base), 1), 4096);
+   const bool rows544 = sgx_tex544_shadowed(&res->base);
+   const uint64_t t0 = rows544 && (sgx_drv_debug & SGX_DEBUG_STATS) ? os_time_get_nano() : 0;
+   int e;
+
+   simple_mtx_lock(&screen->lock);
+   e = sgxws_bo_alloc(screen->dev, &res->bo, SGXWS_MEM_TEXTURE, bytes, 0x1000);
+   simple_mtx_unlock(&screen->lock);
+   if (e) {
+      memset(&res->bo, 0, sizeof(res->bo));
+      return false;
+   }
+   tex_start_fill(res);
+   if (rows544)
+      p_atomic_add(&screen->rows544_bytes, (int64_t)bytes);
+   if (t0)
+      p_atomic_add(&screen->rows544_alloc_ns, os_time_get_nano() - t0);
+   return true;
+}
+
+bool
+sgx_tex544_rows_need(struct sgx_screen *screen, struct sgx_resource *res)
+{
+   static bool said;
+
+   if (!res->texture || sgxws_bo_valid(&res->bo))
+      return true;
+   /* (SGX_ROWS544_FAIL: a test's lack of memory, for textures of that width) */
+   if (debug_get_num_option("SGX_ROWS544_FAIL", 0) == (int64_t)res->base.width0 ||
+        !tex_bo_make(screen, res)) {
+      if (!said)
+         fprintf(stderr, "sgx: no memory for the own buffer of a %ux%u texture\n",
+                 res->base.width0, res->base.height0);
+      said = true;
+      return false;
+   }
+   /* (nothing written yet: the CPU copy holds nothing either) */
+   if (res->write_gen544)
+      for (unsigned l = 0; l <= res->base.last_level; l++)
+         sgx_tex_encode_level(res, l);
+   return true;
+}
+
 static struct pipe_resource *
 sgx_resource_create(struct pipe_screen *pscreen,
                     const struct pipe_resource *templ)
@@ -273,34 +346,12 @@ sgx_resource_create(struct pipe_screen *pscreen,
        templ->last_level < ARRAY_SIZE(res->level_offset) &&
        (!sgx_tex_depth(templ->format) ||
         (templ->bind & PIPE_BIND_SAMPLER_VIEW))) {
-      int e;
-
-      simple_mtx_lock(&screen->lock);
-      e = sgxws_bo_alloc(screen->dev, &res->bo, SGXWS_MEM_TEXTURE,
-                         align(MAX2(sgx_tex_size(prsc), 1), 4096), 0x1000);
-      simple_mtx_unlock(&screen->lock);
-      if (e)
-         goto fail;
       res->texture = true;
       res->tail_from = templ->last_level;
-      /* the X byte of a format without alpha is read as alpha: 1 from the
-       * start, for a texture rendered into before anything is uploaded */
-      if (!util_format_has_alpha(templ->format) &&
-          util_format_get_blocksize(templ->format) == 4 &&
-          !sgx_tex_word32(templ->format))
-         memset(res->bo.map, 0xff, sgx_tex_size(prsc));
-      /* R8 and RG8 as RGBA8 (sgx_tex_bpp): (0, 0, 0, 255) until written, the
-       * B and A a render into them leaves alone */
-      if (sgx_tex_bpp(templ->format) !=
-             util_format_get_blocksize(templ->format) &&
-          !sgx_tex_word32(templ->format)) {
-         /* (the size and the word once: X makes these per glyph mask, #36) */
-         size_t n = sgx_tex_size(prsc) / 4;
-         uint32_t a = util_format_is_pure_integer(templ->format) ? 0x01000000
-                                                                 : 0xff000000;
-
-         for (size_t i = 0; i < n; i++)
-            res->bo.map[i] = a;
+      if (((sgx_drv_debug & SGX_DEBUG_NO_LAZY_ROWS) || !sgx_tex544_shadowed(prsc)) &&
+          !tex_bo_make(screen, res)) {
+         align_free(res->data);
+         goto fail;
       }
       sgx_tex_update_fprint(res);
       res->cube0_fprint = res->content_fprint;
@@ -733,7 +784,8 @@ spare_in_frame(struct sgx_screen *screen, struct sgx_resource *res)
 static bool
 in_frame(struct sgx_screen *screen, struct sgx_resource *res)
 {
-   return screen->hw && sgxws_bo_valid(&res->bo) &&
+   /* (a texture's copies can be read when its own buffer isn't there) */
+   return screen->hw && (res->texture || sgxws_bo_valid(&res->bo)) &&
           (res->use_seq == sgxws_next_seq(screen->hw) ||
            res->shadow544_seq == sgxws_next_seq(screen->hw) ||
            res->cube0_seq == sgxws_next_seq(screen->hw) || spare_in_frame(screen, res));
@@ -742,7 +794,9 @@ in_frame(struct sgx_screen *screen, struct sgx_resource *res)
 static void
 resource_free(struct sgx_screen *screen, struct sgx_resource *res)
 {
-   if (sgxws_bo_valid(&res->bo)) {
+   const bool had_bo = sgxws_bo_valid(&res->bo);
+
+   if (res->texture || had_bo) {
       simple_mtx_lock(&screen->lock);
       /* The frame recording into it goes now; one that samples it was
        * submitted before this (sgx_resource_destroy), or goes now at
@@ -763,6 +817,13 @@ resource_free(struct sgx_screen *screen, struct sgx_resource *res)
       sgxws_bo_free(screen->dev, &res->shadow544);
       sgxws_bo_free(screen->dev, &res->srgb16);
       simple_mtx_unlock(&screen->lock);
+      if (had_bo && res->texture && sgx_tex544_shadowed(&res->base)) {
+         const int64_t bytes = align(MAX2(sgx_tex_size(&res->base), 1), 4096);
+
+         p_atomic_add(&screen->rows544_bytes, -bytes);
+         if (res->rows544_used)
+            p_atomic_add(&screen->rows544_used_bytes, -bytes);
+      }
    }
    if (sgxws_bo_valid(&res->zls)) {
       /* a depth/stencil buffer: the frame storing into it goes now, and the
@@ -969,6 +1030,8 @@ sgx_resource_target(struct sgx_screen *screen, struct sgx_resource *res,
    }
    /* (its samples leave the decoded copy for good: sgx_tex_srgb16) */
    res->targeted = true;
+   if (res->texture && !sgxws_bo_valid(&res->bo))
+      return false; /* no memory for it (sgx_tex544_rows_need) */
    if (res->texture) {
       unsigned w = u_minify(res->base.width0, level),
                h = u_minify(res->base.height0, level);
@@ -1000,6 +1063,7 @@ sgx_resource_target(struct sgx_screen *screen, struct sgx_resource *res,
       sgxws_bo_prepare_target(screen->dev,
                               &res->bo); /* (the caller holds the lock) */
       res->rendered |= 1u << level;
+      sgx_tex544_rows_used(res);
       spares_stale(res); /* the render isn't in the spares */
       if (!level)
          res->level0_gen++;
@@ -1545,6 +1609,14 @@ tex_write(struct sgx_context *ctx, struct sgx_resource *res, unsigned level,
                        !(sgx_drv_debug & (SGX_DEBUG_NO_ROWS_COPIES | SGX_DEBUG_TEX_COPY_INPLACE));
    const bool whole = listed && box_is_texture(res, x0, y0, x1, y1);
 
+   if (!sgxws_bo_valid(&res->bo)) {
+      /* its own buffer is made when it is needed (sgx_tex544_rows_need) */
+      res->write_gen544++;
+      if (!level)
+         res->level0_gen++;
+      return;
+   }
+
    if (ctx->hw && sgxws_seq_after(res->use_seq, done)) {
       struct sgx_tex_copy *sp = spare_get(ctx, res, done);
 
@@ -1633,7 +1705,7 @@ sgx_resource_vol_prepare(struct sgx_context *ctx, struct pipe_resource *prsc,
          return;
    }
    rt = sgx_resource(res->vol_rt);
-   if (!rt->texture || !rt->data)
+   if (!rt->texture || !rt->data || !sgx_tex544_rows_need(sgx_screen(pscreen), rt))
       return;
    /* the render into it for an earlier layer was stored (vol_store waits
     * for it): the stand-in is idle, and takes this layer as the tiles'
@@ -1807,6 +1879,10 @@ sgx_resource_tail(struct sgx_context *ctx, struct sgx_resource *res,
    }
    if (ctx->hw && !sgxws_seq_done(ctx->hw, res->use_seq))
       sgx_finish(ctx);
+   if (!sgxws_bo_valid(&res->bo)) {
+      res->tail_from = last;
+      return;
+   }
    sgx_tex_set_tail(res, last);
    sgx_tex_update_fprint(res);
    spares_stale(res); /* the spares have the old tail */
@@ -1828,7 +1904,10 @@ sgx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
                    ptrans->box.x + ptrans->box.width,
                    ptrans->box.y + ptrans->box.height);
       if (ctx->stats.on) {
-         ctx->stats.tex_ns += os_time_get_nano() - t;
+         t = os_time_get_nano() - t;
+         ctx->stats.tex_ns += t;
+         if (sgx_tex544_shadowed(&res->base))
+            p_atomic_add(&sgx_screen(pctx->screen)->rows544_write_ns, t);
          ctx->stats.tex_writes++;
       }
       /* the layer a framebuffer renders into: its stand-in takes the write */

@@ -137,16 +137,20 @@ parse_int(const char *s, int64_t *v)
 /* Store a parsed number; true if the member holds it unchanged. */
 #define STORE(lv, v) ((lv) = (v), (int64_t)(lv) == (v))
 
+/* The last of test's float ALU ops (#test-alu 0-15). */
+#define TEST_ALU_FLOAT_MAX 15
+
 /*
  * Whether a slot's bank r field counts register pairs (field n is r(2n)):
- * test's sources and testmask's sources and destination, without format
- * select (usse2-isa.md "Register numbering by class"). k is 0 for the
- * destination, else src[k - 1].
+ * with a float ALU op, test's sources and testmask's sources and destination,
+ * without format select (usse2-isa.md "Register numbering by class"); the
+ * integer and bitwise ops count single registers. k is 0 for the destination,
+ * else src[k - 1].
  */
 static bool
 pairs_r(const struct sgx2_isa_instr *I, unsigned k)
 {
-   if (I->fmt)
+   if (I->fmt || I->alu > TEST_ALU_FLOAT_MAX)
       return false;
    if (I->opc == SGX2_ISA_OPC_TESTMASK)
       return k != 1;

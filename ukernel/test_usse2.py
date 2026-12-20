@@ -132,7 +132,7 @@ def main():
         ev, wk = man["entries"]["event"] // 8, man["entries"]["worker"] // 8
         epds = man["patches"]["emitpds"] // 8
         lo, hi = w[epds]
-        check(text[ev:wk] == ["limm r0, #8390912", text[epds], "limm r4, #0", "emit",
+        check(text[ev:wk] == ["limm r0, #8390912", text[epds], "limm r4, #0", "emit.t2 r0, r1, r2 [f12 f13 imm=2115]",
                               "fa440700", "nop [end]"] and epds == ev + 1
               and w[ev + 3] == (0x00c00082, 0xfb20b108) and w[ev + 4] == (0, 0xfa440700)
               and text[epds].startswith("limm r2") and (lo & 0x1fffff) == 0xdbeef

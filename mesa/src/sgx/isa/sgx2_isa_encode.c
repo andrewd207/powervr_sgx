@@ -359,8 +359,8 @@ sgx2_isa_rpt(const struct sgx2_isa_instr *instr)
 /* A named <expr> of the #instruction hierarchy: SGX2_EXPR(__test_mode). */
 #define SGX2_EXPR(n) __instruction_expr_##n(s, p, src)
 /*
- * test's destination numbers plainly; testmask's counts bank r in pairs, as
- * the two classes' sources do (sgx2.xml's #test-mode and #test-dmode).
+ * test's destination numbers plainly; testmask's as the two classes' sources
+ * do (sgx2.xml's #test-mode and #test-dmode).
  */
 #define SGX2_TEST_DMODE()                                                      \
    (src->opc == SGX2_ISA_OPC_TEST ? SGX2_EXPR(__test_dmode)                    \

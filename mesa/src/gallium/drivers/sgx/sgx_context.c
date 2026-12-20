@@ -226,6 +226,17 @@ sgx_stats_report(struct sgx_context *ctx)
       ctx->stats.draw_ns * ms,
       ctx->stats.flush_ns * ms, ctx->stats.tex_ns * ms, ctx->stats.tex_copy_ns * ms,
       ctx->stats.compile_ns * ms);
+   if (p_atomic_read(&sgx_screen(ctx->base.screen)->rows544_bytes)) {
+      struct sgx_screen *screen = sgx_screen(ctx->base.screen);
+
+      fprintf(stderr,
+              "sgx stats: own buffers of textures sampled from copies: %llu KiB, %llu KiB of them used "
+              "by a render or sampler; so far %.1f ms allocating, %.1f ms writing\n",
+              (unsigned long long)(p_atomic_read(&screen->rows544_bytes) >> 10),
+              (unsigned long long)(p_atomic_read(&screen->rows544_used_bytes) >> 10),
+              p_atomic_read(&screen->rows544_alloc_ns) * ms,
+              p_atomic_read(&screen->rows544_write_ns) * ms);
+   }
    if (ctx->stats.tex_copy_fresh || ctx->stats.tex_copy_reused || ctx->stats.tex_copy_waits)
       fprintf(stderr,
               "sgx stats: copies queued renders read: %u replaced by new memory, %u by idle copies, "
@@ -243,9 +254,10 @@ sgx_stats_report(struct sgx_context *ctx)
    fprintf(stderr,
            "sgx stats: USSE2 programs kept for new values: %u texture bases written to sa, "
            "%u programs made unfolded, %u gave up on templates, %u failed programs not "
-           "compiled again, %u variants for another shape\n",
+           "compiled again, %u variants for another shape, %u patched for new texture addresses (%.1f ms)\n",
            ctx->stats.spec_rebases, ctx->stats.spec_unfolded, ctx->stats.spec_give_ups,
-           ctx->stats.spec_failed_kept, ctx->stats.spec_variants);
+           ctx->stats.spec_failed_kept, ctx->stats.spec_variants, ctx->stats.base_patches,
+           ctx->stats.base_patch_ns * ms);
    fprintf(stderr,
            "sgx stats: USSE programs copied to the code heaps: %u pixel (%llu KiB), %u vertex "
            "(%llu KiB); %.1f / %.1f a frame\n",

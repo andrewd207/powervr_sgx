@@ -311,6 +311,7 @@ struct s2_ins {
    bool feedback; /* a discard's feedback nop (SGX_BLOCK_FEEDBACK) */
    bool dep_coord; /* a copy of a dependent read's coordinate into its pa (s2_coalesce_copies) */
    bool helper;    /* runs on a quad's uncovered pixels too (s2_mark_helpers) */
+   uint8_t tex_base; /* a limm of a texture's address: its unit + 1 (sgx_shader.tex_base) */
 };
 
 struct s2_vreg {
@@ -465,6 +466,7 @@ struct s2_layout {
 /* T0's filters (sgx_tex544.h SGX544_T0_*): LINEAR minified and magnified, and b17-26 of a texture
  * with mipmaps */
 #define S2_DEP_T0_WORD            0u
+#define S2_DEP_T2_WORD            2u /* the texture's address */
 #define S2_DEP_T0_MIN_LINEAR_FLAG BITFIELD_BIT(10)
 #define S2_DEP_T0_MAG_LINEAR_FLAG BITFIELD_BIT(12)
 #define S2_DEP_T0_MIPS_MASK       BITFIELD_RANGE(17, 10)
@@ -6077,6 +6079,8 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
 
       l->in.nosched |= !!(var & SGX_DEP_VARIANT_NOSCHED);
+      if (k == S2_DEP_T2_WORD)
+         l->tex_base = unit + 1;
       if ((var & SGX_DEP_VARIANT_STATE_FIRST) && !c->state_late) {
          c->state_first = true;
          /* the program's start: no temporary of the coordinate's arithmetic shares the quad */
@@ -12388,6 +12392,10 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    if (frag && !c->opts->blend.enable && s->colour_out && !kill)
       s->colour_out->in.end_guess = true;
 
+   uint32_t unlisted_bases = 0;
+
+   out->n_tex_base = 0;
+   out->tex_base_units = 0;
    int run = -1;
    list_for_each_entry (struct s2_ins, i, &s->ins, link) {
       unsigned here = util_dynarray_num_elements(&code, uint64_t);
@@ -12422,11 +12430,22 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
             s2_block(&blocks, SGX_BLOCK_CODE, 0, here, 0);
          }
          util_dynarray_element(&blocks, struct sgx_block, run)->n++;
+         if (i->tex_base) {
+            const uint8_t unit = i->tex_base - 1;
+
+            if (out->n_tex_base < SGX_TEX_BASES_MAX)
+               out->tex_base[out->n_tex_base++] = (struct sgx_tex_base){.word = here, .unit = unit};
+            else
+               unlisted_bases |= BIT(unit);
+            out->tex_base_units |= BIT(unit);
+         }
          util_dynarray_append_typed(&code, uint64_t, s2_encode(s, i));
          out->n_alu++;
          break;
       }
    }
+
+   out->tex_base_units &= ~unlisted_bases;
 
    /* The blend epilogue ends the program when blending is on. Otherwise the
     * move to o0 ends it (h18 on the output instruction); a program with no

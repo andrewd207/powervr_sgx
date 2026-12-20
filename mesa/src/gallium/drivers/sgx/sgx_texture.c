@@ -17,6 +17,7 @@
 
 #include "util/format/u_format.h"
 #include "util/format_srgb.h"
+#include "util/u_atomic.h"
 #include "util/u_call_once.h"
 #include "util/u_debug.h"
 #include "util/u_math.h"
@@ -841,6 +842,16 @@ sgx_tex_fprint_inherit(struct sgx_resource *dst, const struct sgx_resource *src)
       return;
    dst->content_fprint = src->content_fprint;
    dst->cube0_fprint = src->content_fprint;
+}
+
+void
+sgx_tex544_rows_used(struct sgx_resource *res)
+{
+   if (res->rows544_used || !res->texture || !sgx_tex544_shadowed(&res->base))
+      return;
+   res->rows544_used = true;
+   p_atomic_add(&sgx_screen(res->base.screen)->rows544_used_bytes,
+                (int64_t)align(MAX2(sgx_tex_size(&res->base), 1), 4096));
 }
 
 static void

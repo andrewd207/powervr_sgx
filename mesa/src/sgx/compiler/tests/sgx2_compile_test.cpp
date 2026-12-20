@@ -2842,6 +2842,15 @@ TEST_F(sgx2_fs_dep_test, uncovered_pixels_compute_the_coordinate)
    EXPECT_EQ(skipped_coordinate_writes(s), 0u) << s;
 }
 
+/* and where a float word makes it: the class's unnamed h23 is the same flag */
+TEST_F(sgx2_fs_dep_test, uncovered_pixels_run_the_coordinates_float_words)
+{
+   std::string s = build(0);
+
+   EXPECT_NE(s.substr(0, s.find("smp.2d")).find("h23=0"), std::string::npos) << s;
+   EXPECT_EQ(s.substr(s.find("smp.2d")).find("h23=0"), std::string::npos) << s;
+}
+
 TEST_F(sgx2_fs_dep_test, nohelpers_skips_uncovered_pixels)
 {
    std::string s = build(SGX_DBG2_NO_FMA_LANES | SGX_DBG2_NO_HELPERS);

@@ -10096,8 +10096,18 @@ s2_helper_ins(struct s2_helper_need *nd, struct s2_ins *i)
 {
    const bool smp = i->in.opc == SGX2_ISA_OPC_SMP;
 
+   /* the float classes' h23, 1 in every word otherwise, is the same flag: with it set, a
+    * coordinate made by a float word left dEQP's projected reads wrong along every triangle edge
+    * where one made by moves was right (hardware 2026-12-20) */
+   static const enum sgx2_isa_unnamed float_skipinv[] = {
+      SGX2_ISA_UNNAMED_C00_H23, SGX2_ISA_UNNAMED_C01_H23, SGX2_ISA_UNNAMED_C03_H23,
+      SGX2_ISA_UNNAMED_C06_H23, SGX2_ISA_UNNAMED_C07_H23, SGX2_ISA_UNNAMED_C08_H23,
+   };
+
    i->helper = true;
    i->in.skipinv = false;
+   for (unsigned k = 0; k < ARRAY_SIZE(float_skipinv); k++)
+      i->in.unnamed[float_skipinv[k]] = sgx2_isa_unnamed_fields[float_skipinv[k]].usual; /* to 0 */
    for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
       s2_helper_ref(nd, &i->src[k],
                     smp ? S2_DEP_CUBE_COORD_REGS / S2_LANES : MAX2(i->in.rpt, 1), true);

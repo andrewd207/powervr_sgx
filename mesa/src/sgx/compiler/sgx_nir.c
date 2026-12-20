@@ -3500,6 +3500,79 @@ optimize_late(nir_shader *s)
    } while (progress);
 }
 
+static bool
+is_discard(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/*
+ * USSE2: the kill is one word that ends the first of two phases, so a program has one discard, past
+ * its branches and loops. Several, or one inside an if or a loop, become a boolean that each sets
+ * and one discard of it in the last block. A discard also leaves its loop (which may have no other
+ * exit); elsewhere the pixel runs on to the kill.
+ */
+static bool
+merge_discards(nir_shader *s)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_block *last = nir_impl_last_block(impl);
+   unsigned n = 0, n_last = 0;
+
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         n += is_discard(instr);
+         n_last += blk == last && is_discard(instr);
+      }
+   }
+   if (!n || (n == 1 && n_last == 1))
+      return nir_no_progress(impl);
+
+   bool moved;
+
+   do {
+      moved = false;
+      NIR_PASS(moved, s, nir_lower_discard_if, nir_move_terminate_out_of_loops);
+   } while (moved);
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_variable *killed = nir_local_variable_create(impl, glsl_bool_type(), "killed");
+   nir_instr *last_store = NULL;
+
+   nir_store_var(&b, killed, nir_imm_false(&b), 1);
+   last = nir_impl_last_block(impl);
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr_safe (instr, blk) {
+         if (!is_discard(instr))
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         const bool cond = nir_intrinsic_infos[in->intrinsic].num_srcs > 0;
+
+         b.cursor = nir_before_instr(instr);
+         nir_store_var(&b, killed,
+                       cond ? nir_ior(&b, nir_load_var(&b, killed), in->src[0].ssa)
+                            : nir_imm_true(&b),
+                       1);
+         if (blk == last)
+            last_store = nir_instr_prev(instr);
+         nir_instr_remove(instr);
+      }
+   }
+   b.cursor = last_store ? nir_after_instr(last_store) : nir_after_phis(last);
+   nir_terminate_if(&b, nir_load_var(&b, killed));
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
 /* the varyings a (possibly linker-packed) variable holds: "packed:a,b" */
 static unsigned
 var_names(nir_variable *var, char names[][64], unsigned max)
@@ -5106,6 +5179,13 @@ sgx_lower(struct sgx_ctx *c)
    if (ind) {
       NIR_PASS(_, s, nir_lower_vars_to_ssa);
       optimize(s);
+   }
+   if (c->opts->usse2 && !c->opts->no_discard && s->info.stage == MESA_SHADER_FRAGMENT) {
+      bool merged = false;
+
+      NIR_PASS(merged, s, merge_discards);
+      if (merged)
+         optimize(s);
    }
    /* USSE2: a loop-carried value GLSL left undefined (tmp[i] = x of a vector written in a loop)
     * starts as 0.0. Out of SSA its register would hold whatever an earlier task left there, and

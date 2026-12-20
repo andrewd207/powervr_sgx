@@ -617,6 +617,7 @@ struct s2_ctx {
    int dep_colour_pa;
    int dep_raw_pa; /* the register a raw-bits probe writes to o0 (SGX_DEP_RAW), -1 none */
    unsigned pa_extra; /* pa registers past the iterations and the coordinate pairs the program uses */
+   int kill_pa; /* late_kill: the pa the colour crosses the kill in, -1 none */
    unsigned dep_pa_next; /* the first pa register past the dependent reads' coordinates, texels and lod values */
    unsigned dep_sa_base, n_dep_sa; /* the sa words a dependent read's state is (dep_state_sa) */
    uint32_t dep_sa[SGX_DEP_SA_MAX];
@@ -665,6 +666,8 @@ struct s2_ctx {
    /* discard: compiled (not SGX_COMPILER_DEBUG=nodiscard), the program has a
     * discard, how many the shader has, and whether its body is one block */
    bool discard_on, discards, straight;
+   /* the kill after the colour (sgx_ctx.late_kill): the discard, kept until the colour is made */
+   nir_intrinsic_instr *late_discard;
    unsigned n_discards;
 };
 
@@ -5223,7 +5226,7 @@ static void s2_test_p(struct s2_ctx *s, unsigned pdst, enum sgx2_isa_test_cond c
  * s2_finish puts the kill, (p1) atst8 pa0, pa0 [end], before that nop and splits the
  * program into two phases there, as the stock driver does on the SGX544: the atst8's end
  * ends phase 0, a false p1 kills the pixel, and phase 1 (after the nop, which never runs)
- * is the rest. One discard in a straight-line fragment program so far;
+ * is the rest. One discard, in the program's last block (merge_discards makes it so);
  * SGX_COMPILER_DEBUG=nodiscard refuses every discard.
  */
 static void
@@ -5237,9 +5240,11 @@ s2_emit_discard(struct s2_ctx *s, nir_intrinsic_instr *in)
       sgx_fail(c, "USSE2: discard (refused: nodiscard, the option or SGX_COMPILER_DEBUG)");
       return;
    }
-   if (!s->straight || s->n_discards != 1 || c->stage != MESA_SHADER_FRAGMENT) {
-      sgx_fail(c, "USSE2: discard: only one discard in a straight-line "
-                  "fragment program is supported");
+   /* (sgx_nir.c, merge_discards: one, after every branch and loop) */
+   if (in->instr.block != nir_impl_last_block(nir_shader_get_entrypoint(c->nir)) ||
+       s->n_discards != 1 || c->stage != MESA_SHADER_FRAGMENT) {
+      sgx_fail(c, "USSE2: discard: only one discard, past the branches and loops of a "
+                  "fragment program, is supported");
       return;
    }
    /* LOUD STUB: with the blend epilogue the draw is not punch-through (the SGX545 takes pass
@@ -5496,7 +5501,10 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
    case nir_intrinsic_terminate_if:
    case nir_intrinsic_demote:
    case nir_intrinsic_demote_if:
-      s2_emit_discard(s, in);
+      if (s->c->late_kill && s->discard_on && !s->late_discard)
+         s->late_discard = in;
+      else
+         s2_emit_discard(s, in);
       return;
    default:
       sgx_fail(c, "USSE2: no selection for intrinsic %s yet",
@@ -6698,11 +6706,20 @@ s2_colour_move(struct s2_ctx *s, struct s2_ref r)
 /* Without blending, the move from pa0 to o0 is the output write and ends the
  * task: the clear program's bug (a separate nop [end] after the output loses
  * partially covered blocks) does not apply to the shaders either. */
+/* late_kill: the colour is in pa0, and the discard comes here, before the move to o0 */
+static void
+s2_late_discard(struct s2_ctx *s)
+{
+   if (s->late_discard)
+      s2_emit_discard(s, s->late_discard);
+}
+
 static void
 s2_colour_finish(struct s2_ctx *s)
 {
    if (s->c->opts->blend.enable)
       return;
+   s2_late_discard(s);
    s2_copy(s, s2_ref(S2_O, S2_COLOUR_O_REG), s2_ref(S2_PA, S2_BLEND_COLOUR_PA));
    s->colour_out = list_last_entry(&s->ins, struct s2_ins, link);
 }
@@ -6823,8 +6840,10 @@ s2_emit_colour(struct s2_ctx *s)
    uint8_t sel[S2_VEC4] = {0};
 
    s->ins_before_colour = list_length(&s->ins);
-   if (!s->colour_mask)
+   if (!s->colour_mask) {
+      s2_late_discard(s);
       return;
+   }
    if (s->dep_colour_pa >= 0) {
       if (s->dep_colour_k_on) {
          /* its constant channels' bytes masked in: an or alone when they are all 0xff, an
@@ -6958,6 +6977,7 @@ s2_emit_colour(struct s2_ctx *s)
       s2_bitop_into(s, SGX2_ISA_OPC_OR, s2_colour_dst(s), s2_colour_dst(s), S2_COLOUR_ALPHA_MASK);
       return;
    }
+   s2_late_discard(s);
    s2_bitop_into(s, SGX2_ISA_OPC_OR, s2_ref(S2_O, S2_COLOUR_O_REG), s2_colour_dst(s),
                  S2_COLOUR_ALPHA_MASK);
    s->colour_out = list_last_entry(&s->ins, struct s2_ins, link);
@@ -10889,6 +10909,8 @@ s2_pixel_pa_regs(struct s2_ctx *s)
     * gets a dummy second iteration (s2_spill_padded_pa) */
    if (s2_spill_pads_pa(s))
       n = MAX2(n, s2_spill_padded_pa(s));
+   if (s->kill_pa >= 0)
+      n = MAX2(n, (unsigned)s->kill_pa + 1);
    return n;
 }
 
@@ -11892,6 +11914,37 @@ s2_kill_crossing(struct s2_ctx *s, const struct s2_ins *fb)
    return NULL;
 }
 
+/*
+ * late_kill: phase 0 is the whole program and its colour, packed in pa0, and phase 1 moves the
+ * colour to o0. The atst8 names pa0 as its destination, so the colour crosses in a pa of its own,
+ * after every other one the task has.
+ */
+static void
+s2_late_kill_keep_colour(struct s2_ctx *s)
+{
+   struct s2_ins *fb = NULL;
+   bool read = false;
+
+   list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+      if (i->feedback)
+         fb = i;
+      for (unsigned k = 0; fb && i != fb && k < ARRAY_SIZE(i->src); k++)
+         read |= i->src[k].file == S2_PA && i->src[k].n == S2_BLEND_COLOUR_PA;
+   }
+   if (!read)
+      return;
+   s->kill_pa = s2_pixel_pa_regs(s);
+   list_for_each_entry_from (struct s2_ins, i, &fb->link, &s->ins, link)
+      for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
+         if (i->src[k].file == S2_PA && i->src[k].n == S2_BLEND_COLOUR_PA)
+            i->src[k].n = s->kill_pa;
+   s2_copy(s, s2_ref(S2_PA, s->kill_pa), s2_ref(S2_PA, S2_BLEND_COLOUR_PA));
+   struct s2_ins *keep = list_last_entry(&s->ins, struct s2_ins, link);
+
+   list_del(&keep->link);
+   list_addtail(&keep->link, &fb->link);
+}
+
 static uint64_t
 s2_phas_word(unsigned pc, unsigned temps, unsigned wait, bool end)
 {
@@ -11931,6 +11984,8 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
 
    if (frag && s->n_samples && !s2_sample_layout(s))
       return -1;
+   if (frag && s->late_discard)
+      s2_late_kill_keep_colour(s);
    s2_movi_gaps(s);
 
    /*
@@ -11957,6 +12012,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
       if (!why && (kill_sa = s2_kill_sa(s)) < 0)
          why = "no two sa registers are left for the kill's test words";
       if (why) {
+         c->kill_split_failed = true;
          sgx_fail(c, "USSE2: discard: not split into two phases: %s", why);
          return -1;
       }
@@ -12357,6 +12413,7 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
    s.sched_iregs = c->stage == MESA_SHADER_FRAGMENT && !sgx_debug2(c, SGX_DBG2_NO_VEC3_IREGS) &&
                    !sgx_debug2(c, SGX_DBG2_NO_IREG_SCHED);
    s.discard_on = !c->opts->no_discard && !sgx_debug(c, SGX_DBG_NO_DISCARD);
+   s.kill_pa = -1;
    s.texel_colour = -1;
    s.dep_colour_pa = -1;
    s.dep_colour_k_def = -1;
@@ -12633,7 +12690,7 @@ s2_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean, struct s2_times
 }
 
 static int
-s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
+s2_compile_selections(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
 {
    static const unsigned leans[] = {
       S2_LEAN_SHORT_REUSE_FLAG,
@@ -12641,7 +12698,6 @@ s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *tim
       S2_LEAN_NO_REUSE_FLAG,
       S2_LEAN_NO_REUSE_FLAG | S2_LEAN_NO_SPAN_FLAG,
    };
-   s2_plan_sec_sa(c);
    const struct sgx_shader in = *out;
    size_t log_len0 = c->log ? strlen(c->log) : 0;
 
@@ -12705,7 +12761,29 @@ s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *tim
    return 0;
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(sgx_compile_times, "SGX_COMPILE_TIMES", false)
+/* A discard whose program does not split at its test (phase 1 reads a temporary phase 0 wrote) is
+ * selected again with the kill after the colour, which crosses in pa. */
+static int
+s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
+{
+   s2_plan_sec_sa(c);
+   const struct sgx_shader in = *out;
+   const size_t log_len = c->log ? strlen(c->log) : 0;
+   int ret = s2_compile_selections(c, out, times);
+
+   if (!(ret || c->failed) || !c->kill_split_failed || sgx_debug2(c, SGX_DBG2_NO_LATE_KILL))
+      return ret;
+   if (c->log) {
+      c->log[log_len] = '\0';
+      c->log_len = log_len;
+   }
+   *out = in;
+   c->failed = false;
+   c->late_kill = true;
+   return s2_compile_selections(c, out, times);
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_compile_times,"SGX_COMPILE_TIMES", false)
 
 int
 sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)

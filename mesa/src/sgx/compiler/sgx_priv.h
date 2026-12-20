@@ -187,6 +187,9 @@ struct sgx_ctx {
     * sec_lit_max of them */
    bool sec_sa;
    unsigned hoist_sa_base, n_hoist_sa;
+   /* USSE2 discard: a selection did not split into two phases at its test; the kill goes after
+    * the colour instead */
+   bool kill_split_failed, late_kill;
    uint8_t hoist_reg[SGX_SEC_SA_MAX];
    uint32_t hoist_val[SGX_SEC_SA_MAX];
    int16_t hoist_node[SGX_SEC_SA_MAX];
@@ -500,6 +503,9 @@ enum sgx_debug2 {
    /* USSE2: a cube map read at a varying is the PDS's, as before: its level is wrong along
     * triangle edges (sgx2_reads_a_cube) */
    SGX_DBG2_CUBE_PDS = BITFIELD64_BIT(30),
+   /* USSE2: a discard whose program does not split into two phases at its test is refused, as
+    * before, not killed after its colour (s2_compile_tries) */
+   SGX_DBG2_NO_LATE_KILL = BITFIELD64_BIT(31),
 };
 
 static inline bool

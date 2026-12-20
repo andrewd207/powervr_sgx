@@ -3104,9 +3104,10 @@ TEST_F(sgx2_compile_test, discard_unconditional_is_always_false_keep)
 }
 
 /* a value computed before the discard into a temporary and read after it would have to
- * survive the phase split, which is not known: the compile is refused */
-TEST_F(sgx2_compile_test, discard_temporary_across_the_split_is_refused)
+ * survive the phase split, which is not known: refused without the kill after the colour */
+TEST_F(sgx2_compile_test, discard_temporary_across_the_split_is_refused_with_nolatekill)
 {
+   extra_opts.debug2 = SGX_DBG2_NO_LATE_KILL;
    nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
    nir_def *x = nir_load_var(&b, v);
    nir_def *y = nir_fmul(&b, x, x);
@@ -3117,6 +3118,91 @@ TEST_F(sgx2_compile_test, discard_temporary_across_the_split_is_refused)
    EXPECT_NE(strstr(out.log, "not split into two phases: a temporary phase 0 writes is read in phase 1"),
              nullptr)
       << out.log;
+}
+
+/* the kill after the colour: phase 0 keeps the colour in a pa of its own, past the task's others,
+ * and phase 1 moves it to o0 and reads nothing else phase 0 made */
+static void
+expect_late_kill(const struct sgx_shader &out, const std::string &t)
+{
+   std::vector<std::string> l = expect_two_phases(out, t, 3u);
+   char keep[32], move[32];
+
+   ASSERT_EQ(l.size(), out.n_code) << t;
+   snprintf(keep, sizeof(keep), "or pa%u, pa0, #0", out.n_pa - 1);
+   snprintf(move, sizeof(move), "or o0, pa%u, ", out.n_pa - 1);
+   EXPECT_EQ(l[out.phase1 - 3].rfind(keep, 0), 0u) << t;
+   EXPECT_NE(t.find(move), std::string::npos) << t;
+   for (unsigned i = out.phase1; i < l.size(); i++)
+      EXPECT_EQ(l[i].find(" pa0"), std::string::npos) << t;
+}
+
+TEST_F(sgx2_compile_test, discard_temporary_across_the_split_kills_after_the_colour)
+{
+   nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
+   nir_def *x = nir_load_var(&b, v);
+   nir_def *y = nir_fmul(&b, x, x);
+   nir_discard_if(&b, nir_flt_imm(&b, nir_channel(&b, y, 0), 0.25f));
+   colour(y);
+   ASSERT_TRUE(compile()) << out.log;
+   expect_late_kill(out, text());
+   EXPECT_EQ(out.n_pa, 5u);
+}
+
+/* two discards are one kill */
+TEST_F(sgx2_compile_test, two_discards_are_one_kill)
+{
+   nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
+   nir_def *x = nir_load_var(&b, v);
+   nir_discard_if(&b, nir_flt_imm(&b, nir_channel(&b, x, 0), 0.25f));
+   nir_discard_if(&b, nir_flt_imm(&b, nir_channel(&b, x, 1), 0.75f));
+   colour(x);
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   EXPECT_EQ(t.find("atst8"), t.rfind("atst8")) << t;
+   expect_two_phases(out, t, 3u);
+}
+
+/* dEQP's dynamic_loop_dynamic: a discard in a loop bounded by a uniform leaves the loop, and the
+ * kill is past it */
+TEST_F(sgx2_compile_test, discard_in_a_loop_is_killed_past_it)
+{
+   nir_variable *n = var(nir_var_uniform, glsl_float_type(), "n", -1);
+   nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
+   nir_variable *i = nir_local_variable_create(b.impl, glsl_float_type(), "i");
+   nir_def *x = nir_load_var(&b, v);
+
+   nir_store_var(&b, i, nir_imm_float(&b, 0.0f), 1);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *k = nir_load_var(&b, i);
+   nir_break_if(&b, nir_fge(&b, k, nir_load_var(&b, n)));
+   nir_discard_if(&b, nir_iand(&b, nir_flt_imm(&b, nir_fneg(&b, k), 0.0f),
+                               nir_flt_imm(&b, nir_channel(&b, x, 0), 0.5f)));
+   nir_store_var(&b, i, nir_fadd_imm(&b, k, 1.0f), 1);
+   nir_pop_loop(&b, loop);
+   colour(x);
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   size_t kill = t.find("atst8"), branch = t.rfind("br");
+   ASSERT_NE(branch, std::string::npos) << t;
+   EXPECT_LT(branch, kill) << t;
+   EXPECT_EQ(kill, t.rfind("atst8")) << t;
+   expect_two_phases(out, t, 3u);
+}
+
+/* a discard in a branch on a uniform */
+TEST_F(sgx2_compile_test, discard_in_a_branch_is_killed_past_it)
+{
+   nir_variable *n = var(nir_var_uniform, glsl_float_type(), "n", -1);
+   nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
+   nir_def *x = nir_load_var(&b, v);
+
+   nir_push_if(&b, nir_flt_imm(&b, nir_load_var(&b, n), 0.5f));
+   nir_discard_if(&b, nir_flt_imm(&b, nir_channel(&b, x, 0), 0.5f));
+   nir_pop_if(&b, NULL);
+   colour(nir_fmul(&b, x, x));
+   ASSERT_TRUE(compile()) << out.log;
+   expect_two_phases(out, text(), 3u);
 }
 
 /* with blending the draw would not be punch-through; its form is not known on the SGX544 */

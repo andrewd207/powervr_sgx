@@ -2233,8 +2233,8 @@ s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
     * vertex program srcb's select only: jellyfish's vertex program drew right with srcb's
     * select on a temporary pair (r14.vy), and the wrong colour with srca's on its first input
     * pair (pa0.vy for pa1, in place of a copy of pa1), though the simulator has the two the same
-    * (research/runs-2026-12-19/cc2, va and vb; sgx544-a31.md "The fma lane select in vertex
-    * programs"). vsvya: srca's too, a probe; novsvyb: srcb's not either) */
+    * (research/runs-2026-12-19/cc2, va and vb; sgx544-a31.md "A dependent read's coordinate
+    * bank, and the fma lane select in vertex programs"). vsvya: srca's too, a probe; novsvyb: srcb's not either) */
    const bool vy_on = !sgx_debug2(s->c, SGX_DBG2_NO_FMA_VY);
    const bool frag = s->c->stage == MESA_SHADER_FRAGMENT;
    const unsigned vy_a =

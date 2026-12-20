@@ -315,6 +315,9 @@ struct sgx_pipe_shader {
    bool uses_front_face;      /* fragment: reads SGX_SA_FRONT */
    bool discards544;          /* fragment, SGX544: it discards: two phases, the kill in them */
    unsigned phase1_544;       /* and phase 1's index, its first word's phas.i target */
+   /* fragment, SGX544: it reads a flat varying, iterated as a plain one: the draw gives every
+    * vertex of a primitive its provoking vertex's flat-only inputs (sgx_draw544.c draw_flat) */
+   bool flat544;
    /* fragment, SGX544: its hoisted uniform expressions (sgx_shader.hoist), worked out each draw
     * into the secondary's values, value k of prog.xsa544 from node xsa544_node[k] (-1: a
     * literal, as it is) by sgx_usse2_hoist_values */

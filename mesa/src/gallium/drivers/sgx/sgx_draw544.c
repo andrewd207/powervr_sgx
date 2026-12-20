@@ -41,6 +41,9 @@
 #define VFETCH_STRIDE_MAX   0xffffu
 #define VFETCH_INDEX_BYTES  2u
 #define VFETCH_BITS_PER_BYTE 8u
+/* the vertices of a line and of a triangle in a flat draw's list (draw_flat) */
+#define SGX544_FLAT_LINE_VERTS     2u
+#define SGX544_FLAT_TRIANGLE_VERTS 3u
 
 static const void *
 buffer_data(const struct pipe_vertex_buffer *vb)
@@ -800,6 +803,69 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
       ctx->warned_prim = true;
       return;
    }
+/*
+ * A draw whose pixel program reads a flat varying (sgx_pipe_shader.flat544): no flat DOUTI form
+ * is known on the SGX544, so the set is iterated as a plain one, and the draw makes its values
+ * equal over each primitive instead, as the SGX545's flat_draw does: the primitives become a
+ * list of their own vertices, each fetched on its own, its inputs that only flat outputs read
+ * (sgx_pipe_shader.flat_inputs) from its primitive's provoking vertex (the last, or the first
+ * with flatshade_first). A flat output computed from other inputs too (lighting) stays
+ * interpolated. Lines and triangles; false when the draw is not one for this path.
+ */
+static bool
+draw_flat(struct sgx_context *ctx, const struct pipe_draw_info *info,
+          const struct pipe_draw_start_count_bias *dr,
+          const uint32_t (*tex)[SGX544_TEX_WORDS],
+          const uint64_t *tex_fprint, const uint64_t *sa_fprint)
+{
+   const struct sgx_pipe_shader *vs = ctx->vs;
+   const uint32_t flat = vs->flat_inputs;
+   const unsigned per = ctx->prim544 == SGXWS_LINES ? SGX544_FLAT_LINE_VERTS
+                                                    : SGX544_FLAT_TRIANGLE_VERTS;
+   const bool first = ctx->rasterizer && ctx->rasterizer->base.flatshade_first;
+   unsigned attrs = vs->prog.attr_dwords / VEC4_DWORDS, count = dr->count, n_list, chunk;
+   const void *idx = NULL;
+   float *verts = NULL;
+
+   if (!ctx->fs->flat544 || !flat || ctx->prim544 == SGXWS_POINTS)
+      return false;
+   if (!u_trim_pipe_prim(info->mode, &count))
+      return true; /* no primitive */
+   n_list = sgx_expanded_count(info->mode, count);
+   if (info->index_size) {
+      idx = info->has_user_indices ? info->index.user
+                                   : sgx_resource(info->index.resource)->data;
+      if (!idx)
+         return true;
+      idx = (const uint8_t *)idx + (size_t)dr->start * info->index_size;
+   }
+   /* whole primitives a piece, within the hardware's vertex limit */
+   chunk = SGXWS_MAX_INDICES / per * per;
+   verts = malloc((size_t)MIN2(n_list, chunk) * attrs * VEC4_DWORDS * sizeof(float));
+   if (!verts)
+      return true;
+   for (unsigned base = 0; base < n_list; base += chunk) {
+      const unsigned n = MIN2(chunk, n_list - base);
+
+      for (unsigned i = 0; i < n; i++) {
+         const unsigned li = base + i;
+         const unsigned prov = li - li % per + (first ? 0 : per - 1);
+         const unsigned seq = sgx_expanded_vertex(info->mode, li, n_list);
+         const unsigned pseq = sgx_expanded_vertex(info->mode, prov, n_list);
+         const unsigned v = info->index_size ? index_at(info, idx, seq) + dr->index_bias
+                                             : dr->start + seq;
+         const unsigned pv = info->index_size ? index_at(info, idx, pseq) + dr->index_bias
+                                              : dr->start + pseq;
+
+         for (unsigned k = 0; k < attrs; k++)
+            fetch(ctx, k, flat >> k & 1 ? pv : v, verts + (i * attrs + k) * VEC4_DWORDS);
+      }
+      draw_submit(ctx, (const uint32_t *)verts, n, NULL, 0, NULL, tex, tex_fprint, sa_fprint);
+   }
+   free(verts);
+   return true;
+}
+
    /* the list the draw becomes: triangles, lines (strips and loops expanded, draw_prim) or
     * points */
    enum mesa_prim reduced = u_reduced_prim(info->mode);
@@ -910,6 +976,8 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
  */
 void
 sgx544_clear_quad(struct sgx_context *ctx, unsigned buffers, const union pipe_color_union *color,
+         if (draw_flat(ctx, info, dr, tex, tex_fprint, sa_fprint))
+            continue;
                   double depth, unsigned stencil)
 {
    struct pipe_scissor_state scissor = ctx->scissor;

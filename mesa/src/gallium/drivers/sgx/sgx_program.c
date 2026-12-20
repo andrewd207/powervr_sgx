@@ -1508,9 +1508,12 @@ split_integer(const nir_variable *var, bool narrow)
  * coordinate into set 0 (STATE.md "Lines and points"), so everything else
  * moves up one set.  legacy_flat: a flat built-in is flat (flat_only_inputs
  * fetches it from the provoking vertex); not on the SGX530, whose draw
- * module handles flat shading itself.  narrow: lowp/mediump integers take
- * one F32 dword (sgx_split_integer_varying_narrowing), a packed slot of them
- * too; otherwise every integer keeps its two exact rows.  quiet: no overflow
+ * module handles flat shading itself.  colour_set: a flat primary colour
+ * goes to set 0, which the PDS iterates flat (not on the SGX544: no flat or
+ * colour DOUTI form is known, and the draw makes the set flat, sgx_draw544.c).
+ * narrow: lowp/mediump integers take one F32 dword
+ * (sgx_split_integer_varying_narrowing), a packed slot of them too;
+ * otherwise every integer keeps its two exact rows.  quiet: no overflow
  * warning (a narrow pass follows). */
 /* a fragment input the lowered program loads: its loads name the slot, not
  * the variable, so the variable's uses are the loads in its slots */
@@ -1558,7 +1561,8 @@ vary_trim_on(void)
 
 static void
 assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
-                     bool legacy_flat, bool narrow, bool quiet, bool pack_shared)
+                     bool legacy_flat, bool narrow, bool quiet, bool pack_shared,
+                     bool colour_set)
 {
    nir_variable_mode mode = nir->info.stage == MESA_SHADER_VERTEX
                                ? nir_var_shader_out
@@ -1734,7 +1738,7 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
     * input) goes to set 0 as the TA's vertex colour, the one source the PDS
     * iterates flat; the sets before it move up one.  Not with a sprite's
     * coordinate in set 0. */
-   for (unsigned i = 0; nir->info.stage == MESA_SHADER_FRAGMENT && !sprite &&
+   for (unsigned i = 0; nir->info.stage == MESA_SHADER_FRAGMENT && !sprite && colour_set &&
                         i < n && i < vary->n;
         i++) {
       struct sgx_varying *c = &vary->v[i];
@@ -1777,7 +1781,8 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
  * relied on to choose alike). */
 static void
 assign_varyings(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
-                bool legacy_flat, bool full_width, bool pack_shared)
+                bool legacy_flat, bool full_width, bool pack_shared,
+                bool colour_set)
 {
    nir_variable_mode mode = nir->info.stage == MESA_SHADER_VERTEX
                                ? nir_var_shader_out
@@ -1798,7 +1803,7 @@ assign_varyings(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
       n++;
    }
    assign_varyings_pass(nir, vary, sprite, legacy_flat, false, !full_width,
-                        pack_shared);
+                        pack_shared, colour_set);
    if (!vary->overflow || full_width)
       return;
    for (unsigned i = 0; i < n; i++) {
@@ -1806,7 +1811,7 @@ assign_varyings(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
       saved[i].var->data.precision = saved[i].precision;
    }
    assign_varyings_pass(nir, vary, sprite, legacy_flat, true, false,
-                        pack_shared);
+                        pack_shared, colour_set);
 }
 
 /* the same sets for the same varyings (the stages' precisions may differ) */
@@ -5472,11 +5477,13 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
    for (unsigned k = 0, pa = 0; k < out->n_iters; k++) {
       const struct sgx_iter_info *it = &out->iters[k];
 
-      /* LOUD STUB: F16 (mediump packed two a register) and flat have no DOUTI form on this core
-       * yet, and no sprite is known that writes gl_PointCoord into set 0 (the SGX545's object
-       * type 4 doesn't: sgx544-a31.md "Points and lines") */
-      if (it->sample || it->f16 || it->flat || it->pointcoord || it->proj)
-         return "it reads a varying as F16, flat or the point coordinate, or samples one: "
+      /* LOUD STUB: F16 (mediump packed two a register) has no DOUTI form on this core yet, and no
+       * sprite is known that writes gl_PointCoord into set 0 (the SGX545's object type 4
+       * doesn't: sgx544-a31.md "Points and lines"). A flat set is iterated as a plain one
+       * (no flat DOUTI form is known), its values made equal over each primitive by the draw
+       * (sgx_draw544.c draw_flat) */
+      if (it->sample || it->f16 || it->pointcoord || it->proj)
+         return "it reads a varying as F16 or the point coordinate, or samples one: "
                 "no SGX544 iteration form for that yet (sgx544-mesa-plan.md section 4)";
       if (it->pa != pa || it->regs != it->comps)
          return "its iterations are not in pa order";
@@ -5649,6 +5656,9 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * and loads the kill's two sa words (sgx_draw544.c, sgx_frame544_rec.c) */
    so->discards544 = !vertex && out->discards;
    so->phase1_544 = so->discards544 ? out->phase1 : 0;
+   so->flat544 = false;
+   for (unsigned k = 0; !vertex && k < out->n_iters; k++)
+      so->flat544 |= out->iters[k].flat;
    so->spec.uniform_dwords = out->uniform_dwords_read;
    so->spec.uniform_folded = out->uniform_folded;
    so->spec.shape = spec_shape(out);

@@ -6236,6 +6236,104 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_pds_sample)
 }
 
 
+/* the four plain reads of a benchmark's pixel program (the sum of four texture2D reads at four
+ * vec2 varyings): the PDS samples the first, whose coordinate is the first iteration, pa0-1, where
+ * the colour is written too. The colour's pa0 and its later reads keep their names in the merged
+ * layout (s2_sample_layout); before, the program failed ("names its coordinate's registers") */
+#define FOUR_READS 4u
+#define FOUR_READS_SMP (FOUR_READS - 1u)
+
+class sgx2_four_reads_test : public sgx2_jelly_test {
+ protected:
+   bool compile_four_reads()
+   {
+      const glsl_type *s2d = glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT);
+      static const char *const names[FOUR_READS] = {"v0", "v1", "v2", "v3"};
+      static const char *const samplers[FOUR_READS] = {"s0", "s1", "s2", "s3"};
+      nir_def *sum = NULL;
+
+      for (unsigned k = 0; k < FOUR_READS; k++) {
+         memcpy(four[k], two[1], sizeof(four[k]));
+         nir_variable *v = varying(names[k], 2, VARYING_SLOT_VAR0 + k);
+         nir_variable *smp = var(nir_var_uniform, s2d, samplers[k], -1);
+
+         smp->data.binding = k;
+         nir_def *t = tex_of(b, smp, nir_load_var(&b, v));
+         sum = sum ? nir_fadd(&b, sum, t) : t;
+      }
+      colour(sum);
+      driver_options();
+      extra_opts.tex_bgra = BITFIELD_MASK(FOUR_READS);
+      extra_opts.dep_state_sa = true;
+      extra_opts.dep_tex_mask = BITFIELD_MASK(FOUR_READS);
+      extra_opts.dep_tex_words = four;
+      return compile();
+   }
+
+   uint32_t four[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {};
+};
+
+TEST_F(sgx2_four_reads_test, merged_first_coordinate)
+{
+   extra_opts.debug2 = SGX_DBG2_NO_FALLBACK;
+   ASSERT_TRUE(compile_four_reads()) << out.log;
+   std::string s = text();
+
+   EXPECT_EQ(out.fallback, SGX_FALLBACK_NONE);
+   EXPECT_EQ(count_of(s, "smp.2d"), FOUR_READS_SMP) << s;
+   ASSERT_GE(out.n_iters, 1u);
+   EXPECT_TRUE(out.iters[out.n_iters - 1].sample) << s;
+}
+
+/* a program whose merged layout fails (SGX_COMPILER_DEBUG2=failmerged) is made again without the
+ * merge: four smp reads, no PDS sample (sgx_compile) */
+TEST_F(sgx2_four_reads_test, merge_fallback)
+{
+   extra_opts.debug2 = SGX_DBG2_FAIL_MERGED;
+   ASSERT_TRUE(compile_four_reads()) << out.log;
+   std::string s = text();
+
+   EXPECT_EQ(out.fallback, SGX_FALLBACK_NO_MERGE);
+   EXPECT_EQ(count_of(s, "smp.2d"), FOUR_READS) << s;
+   for (unsigned k = 0; k < out.n_iters; k++)
+      EXPECT_FALSE(out.iters[k].sample) << k;
+}
+
+/* with SGX_COMPILER_DEBUG2=nofallback the failure stands, as before */
+TEST_F(sgx2_four_reads_test, merge_fallback_off)
+{
+   extra_opts.debug2 = SGX_DBG2_FAIL_MERGED | SGX_DBG2_NO_FALLBACK;
+   EXPECT_FALSE(compile_four_reads());
+   EXPECT_NE(std::string(out.log ? out.log : "").find("failmerged"), std::string::npos);
+}
+
+/* nine vec2 coordinates, each a set of its own (sgx_varying.coord), would take nine sets, past
+ * the eight a pixel task iterates: they are packed again two to a set (sgx_pack_varyings) */
+#define NINE_COORDS 9u
+#define NINE_COORDS_SETS 5u
+
+TEST(sgx2_pack_test, coordinate_sets_past_the_pixel_task)
+{
+   struct sgx_varyings *vary = (struct sgx_varyings *)calloc(1, sizeof(*vary));
+
+   ASSERT_NE(vary, nullptr);
+   vary->n = NINE_COORDS;
+   for (unsigned k = 0; k < NINE_COORDS; k++) {
+      snprintf(vary->v[k].name, sizeof(vary->v[k].name), "v%u", k);
+      vary->v[k].rows = 1;
+      vary->v[k].comps = 2;
+      vary->v[k].coord = true;
+   }
+   ASSERT_TRUE(sgx_pack_varyings(vary, true));
+   unsigned sets = 0;
+
+   for (unsigned k = 0; k < SGX_MAX_SETS; k++)
+      sets += vary->set_comps[k] != 0;
+   EXPECT_EQ(sets, NINE_COORDS_SETS);
+   EXPECT_LE(sets, SGX2_PIXEL_SETS_MAX);
+   free(vary);
+}
+
 /* the values the jellyfish program takes from the draw's secondary (sec_sa): the caustics
  * coordinate's two time terms hoisted (time / 20 and time / 40), and the literals the pair
  * classes read from bank 3 */

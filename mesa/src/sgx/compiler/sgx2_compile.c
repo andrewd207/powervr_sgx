@@ -291,6 +291,9 @@ struct s2_ref {
    /* S2_K: a uniform's immediate (uniform_immediates), which specpatch may patch in the words: never
     * one of the secondary's literals (sec_sa) */
    bool uni;
+   /* S2_PA: named as the register will be in the program, never moved by a merged sample's
+    * layout (s2_sample_layout): the colour's pa0 (s2_colour_pa) */
+   bool final_pa;
 };
 
 enum s2_ins_kind {
@@ -6414,6 +6417,7 @@ s2_plan_pds_merge(struct s2_ctx *s, nir_function_impl *impl)
    struct sgx2_pds_merge m = {0};
 
    s->pds_tex = sgx2_pds_merge_pick(s->c, impl, &m);
+   s->c->pds_merged |= s->pds_tex != NULL;
    s->pds_coord_iter = s->pds_tex ? m.coord_iter : -1;
    s->pds_others_regs = m.others_regs;
    memcpy(s->pds_iter_pa, m.iter_pa, sizeof(s->pds_iter_pa));
@@ -6873,11 +6877,21 @@ s2_plan_layouts(struct s2_ctx *s, nir_function_impl *impl)
 /* Where a pixel program's colour goes: pa0. The blend epilogue combines it
  * with the tile in o0; without blending the move from pa0 to o0 is the
  * output instruction and ends the task. */
+/* the colour's pa0, named as it will be (s2_ref.final_pa) */
+static struct s2_ref
+s2_colour_pa(void)
+{
+   struct s2_ref r = s2_ref(S2_PA, S2_BLEND_COLOUR_PA);
+
+   r.final_pa = true;
+   return r;
+}
+
 static struct s2_ref
 s2_colour_dst(const struct s2_ctx *s)
 {
    (void)s;
-   return s2_ref(S2_PA, S2_BLEND_COLOUR_PA);
+   return s2_colour_pa();
 }
 
 static void
@@ -6907,7 +6921,7 @@ s2_colour_finish(struct s2_ctx *s)
    s2_late_discard(s);
    if (s->c->opts->blend.enable)
       return;
-   s2_copy(s, s2_ref(S2_O, S2_COLOUR_O_REG), s2_ref(S2_PA, S2_BLEND_COLOUR_PA));
+   s2_copy(s, s2_ref(S2_O, S2_COLOUR_O_REG), s2_colour_pa());
    s->colour_out = list_last_entry(&s->ins, struct s2_ins, link);
 }
 
@@ -11276,6 +11290,10 @@ s2_sample_layout(struct s2_ctx *s)
    struct sgx_ctx *c = s->c;
    unsigned others = 0, colour_start = 0, colour_regs = 0;
 
+   if (s->pds_tex && sgx_debug2(c, SGX_DBG2_FAIL_MERGED)) {
+      sgx_fail(c, "USSE2: a merged sample's layout failed (SGX_COMPILER_DEBUG2=failmerged)");
+      return false;
+   }
    if (s->pds_tex) {
       /* a merged sample (s2_plan_pds_merge): the other iterations move down over the
        * coordinate's registers, the texel follows them; the dependent reads' pairs are past
@@ -11294,6 +11312,11 @@ s2_sample_layout(struct s2_ctx *s)
                continue;
             }
             if (r->n >= c->n_pa_inputs)
+               continue;
+            /* the colour's pa0 is named as it will be (pa0 is the coordinate's when the PDS
+             * samples the first varying); a value the program puts over a dead iteration (a
+             * dependent read's coordinate) moves with that iteration */
+            if (r->final_pa)
                continue;
             unsigned k = 0;
 
@@ -12265,7 +12288,7 @@ s2_late_kill_keep_colour(struct s2_ctx *s)
       for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
          if (i->src[k].file == S2_PA && i->src[k].n == S2_BLEND_COLOUR_PA)
             i->src[k].n = s->kill_pa;
-   s2_copy(s, s2_ref(S2_PA, s->kill_pa), s2_ref(S2_PA, S2_BLEND_COLOUR_PA));
+   s2_copy(s, s2_ref(S2_PA, s->kill_pa), s2_colour_pa());
    struct s2_ins *keep = list_last_entry(&s->ins, struct s2_ins, link);
 
    list_del(&keep->link);

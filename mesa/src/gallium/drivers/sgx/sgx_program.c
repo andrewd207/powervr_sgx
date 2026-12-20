@@ -5916,6 +5916,7 @@ usse2_unsupported(const struct sgx_shader *out, bool vertex)
       }
       return NULL;
    }
+   STATIC_ASSERT(SGX2_PIXEL_SETS_MAX == SGXWS_544_PIXEL_ITERS_MAX);
    if (out->n_iters > SGXWS_544_PIXEL_ITERS_MAX)
       return "it reads more than eight varying sets: the SGX544 pixel task iterates eight";
    for (unsigned k = 0, pa = 0; k < out->n_iters; k++) {
@@ -6283,11 +6284,14 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * application's programs without SGX_DEBUG=draw's line per draw) */
    if (sgx_drv_debug & SGX_DEBUG_NIR)
       fprintf(stderr, "sgx: compiled %s shader for USSE2: %u instructions, %u temps, %u pa, "
-                      "window %u%s\n",
+                      "window %u%s%s\n",
               vertex ? "vertex" : "fragment", out->n_code, out->n_temps, out->n_pa,
               vertex ? 0 : ALIGN_POT(so->prog.temps + MAX2(out->n_pa, SGX_WINDOW_PA_PAIR_REGS),
                                      SGX_WINDOW_ALIGN_REGS),
-              out->dep_tex_read ? ", dependent reads" : "");
+              out->dep_tex_read ? ", dependent reads" : "",
+              out->fallback == SGX_FALLBACK_NO_MERGE   ? ", made again without the merged sample"
+              : out->fallback == SGX_FALLBACK_NO_IREGS ? ", made again without the merged sample and internal registers"
+                                                       : "");
    if (so->prog.code)
       tex_bases_keep(so, out);
    so->kind = so->prog.code ? SGX_SHADER_COMPILED : SGX_SHADER_UNSUPPORTED;

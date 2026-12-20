@@ -28,6 +28,8 @@
  *   tex3d     3D textures: the nearest slice, two mixed, r repeated, and s at its edge for each wrap
  *   polymode  glPolygonMode: GL_LINE draws a quad's outline with no diagonal and a triangle
  *             strip's with it, GL_POINT its corners alone, and GL_FILL again fills
+ *   zlsflat   a depth clear nothing wrote over, which no render stores: still there in the next ones
+ *             (a process of its own: the pbuffer's first render)
  *   polyoffset  glPolygonOffset: units and factor, each way, by how much, and off again after
  *
  * Prints each wrong cell and one RESULT line; exit 0 when every cell is right and no GL error
@@ -74,6 +76,9 @@
 #define G21_ZLS_STENCIL_MASK 0xff
 /* the depth-bias probe: its rows, the base window depth, the sloped cells' depth change across
  * a cell, and the offsets (units, factor) its cells use */
+#define G21_ZLSFLAT_FAR_Z  0.5f /* eye z: window depths 0.75, 0.4 and 0.25 */
+#define G21_ZLSFLAT_MID_Z  -0.2f
+#define G21_ZLSFLAT_NEAR_Z -0.5f
 #define G21_PO_DEPTH 0.5f
 #define G21_PO_SLOPE 0.0625f /* over a cell */
 #define G21_PO_STEPS 3
@@ -583,6 +588,45 @@ case_zls(void)
    for (unsigned k = 0; k < G21_CELLS; k++)
       check_cell("zls_stencil_loaded", k, k < G21_CELLS / 2 ? blue : green);
    p_glDisable(GL_STENCIL_TEST);
+   return 1;
+}
+
+/*
+ * A depth buffer that only a clear wrote (sgxws_zls_flat): render 1 clears depth to 0.5 and draws
+ * nothing; render 2 draws red at 0.75 with LESS, rejected by that depth; render 3 draws green at
+ * 0.25 where the stencil is 0, as it is where nothing wrote it, in cells 0 and 1, and writes its
+ * depth; render 4 draws blue at 0.4, rejected there and not in cells 2 and 3.
+ */
+static int
+case_zlsflat(void)
+{
+   static const float green_f[3] = {0, 1, 0}, red_f[3] = {1, 0, 0}, blue_f[3] = {0, 0, 1};
+   static const unsigned char black[3] = {0, 0, 0}, green[3] = {0, G21_FULL, 0},
+                              blue[3] = {0, 0, G21_FULL};
+
+   p_glClearColor(0, 0, 0, 1);
+   p_glClearDepth(0.5);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("zlsflat_cleared", k, black);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glDepthMask(GL_FALSE);
+   zls_quad(0, G21_CELLS, G21_ZLSFLAT_FAR_Z, red_f);
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("zlsflat_kept", k, black);
+   p_glDepthMask(GL_TRUE);
+   p_glEnable(GL_STENCIL_TEST);
+   p_glStencilFunc(GL_EQUAL, 0, G21_ZLS_STENCIL_MASK);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   zls_quad(0, G21_CELLS / 2, G21_ZLSFLAT_NEAR_Z, green_f);
+   p_glDisable(GL_STENCIL_TEST);
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("zlsflat_stencil", k, k < G21_CELLS / 2 ? green : black);
+   zls_quad(0, G21_CELLS, G21_ZLSFLAT_MID_Z, blue_f);
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("zlsflat_stored", k, k < G21_CELLS / 2 ? green : blue);
+   p_glDisable(GL_DEPTH_TEST);
    return 1;
 }
 
@@ -1326,6 +1370,8 @@ main(int argc, char **argv)
       ran = case_flat();
    else if (!strcmp(c, "zls"))
       ran = case_zls();
+   else if (!strcmp(c, "zlsflat"))
+      ran = case_zlsflat();
    else if (!strcmp(c, "polyoffset"))
       ran = case_polyoffset();
    else if (!strcmp(c, "vtf"))
@@ -1353,7 +1399,7 @@ main(int argc, char **argv)
    else if (!strcmp(c, "pointcoord"))
       ran = case_pointcoord();
    else {
-      fprintf(stderr, "cases: version quads depthtex shadow flat zls polyoffset vtf facing twoside "
+      fprintf(stderr, "cases: version quads depthtex shadow flat zls zlsflat polyoffset vtf facing twoside "
                       "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }

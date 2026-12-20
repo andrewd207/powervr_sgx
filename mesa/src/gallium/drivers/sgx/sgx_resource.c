@@ -1068,6 +1068,22 @@ zls_plane_pixels(const struct sgx_resource *res, uint32_t w, uint32_t h)
    return sgxws_zls_pixels(w, h, core->host_tiled || core->usse == SGX_USSE2);
 }
 
+/* before the CPU reads the ZLS buffer, which is idle: what a render left out of it because it was
+ * one value all over (sgxws_zls_flat) */
+void
+sgx_resource_zls_unflatten(struct sgx_resource *res)
+{
+   size_t n = (size_t)zls_plane_pixels(res, res->zls_w, res->zls_h) * MAX2(res->zls_samples, 1);
+   float *depth = (float *)res->zls.map;
+
+   if (!res->zls_flat.on || !depth)
+      return;
+   for (size_t i = 0; i < n; i++)
+      depth[i] = res->zls_flat.depth;
+   memset(depth + n, 0, n);
+   res->zls_flat.on = false;
+}
+
 /* the CPU copy of level 0 from the ZLS buffer, sample 0 (a 4x buffer's
  * resolve: GL lets a depth/stencil resolve take any one sample) */
 static void
@@ -1089,6 +1105,7 @@ zls_read(struct sgx_resource *res)
    float *zr = malloc(sizeof(float) * w);
    uint8_t *sr = malloc(w);
 
+   sgx_resource_zls_unflatten(res);
    for (uint32_t y = 0; y < h && zr && sr; y++) {
       uint8_t *row = (uint8_t *)res->data + y * res->stride;
 
@@ -1169,6 +1186,7 @@ zls_write(struct sgx_context *ctx, struct sgx_resource *res)
    res->zls_h = h;
    res->zls_samples = samples;
    res->zls_stored = false;
+   res->zls_flat.on = false;
    return 0;
 }
 
@@ -1193,6 +1211,7 @@ sgx_resource_zls_recount(struct sgx_resource *res, unsigned from, unsigned to,
       return false;
    if (!(buf = malloc(bytes)))
       return false;
+   sgx_resource_zls_unflatten(res);
    for (uint32_t i = 0; i < px * to; i++)
       ((float *)buf)[i] = 1.0f; /* the padding: far */
    memset(buf + (size_t)px * to * 4, 0, (size_t)px * to);

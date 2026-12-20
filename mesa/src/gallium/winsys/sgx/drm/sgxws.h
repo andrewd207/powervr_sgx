@@ -123,6 +123,14 @@ sgxws_tile_mask_add_rect(struct sgxws_tile_mask *m, uint32_t x0, uint32_t y0, ui
 }
 
 /* where a frame's pixels go */
+/* A depth/stencil buffer that holds one depth all over and stencil 0, which no render stored into
+ * its memory (on): the SGX544's render whose draws wrote neither sets it instead of storing, and
+ * one that would load the buffer starts at that depth instead. */
+struct sgxws_zls_flat {
+   bool on;
+   float depth;
+};
+
 struct sgxws_target {
    uint32_t va;     /* BGRA8888, top row first */
    uint32_t stride; /* in pixels; even, or 1 */
@@ -146,6 +154,8 @@ struct sgxws_target {
    /* no ZLS load (zls_load false) and no store: depth and stencil live only
     * within the render (sgxws_zls_nostore) */
    bool zls_nostore;
+   /* the zls_va buffer's, kept by the winsys across its renders, or NULL: always stored */
+   struct sgxws_zls_flat *zls_flat;
    /* 4: the render target is 4x multisampled (its rt made with 4 samples):
     * the PBE resolves each pixel's 2x2 samples (PBE word 2 downscale), and
     * zls_va is then required, a buffer of 4x the bytes, a depth and a

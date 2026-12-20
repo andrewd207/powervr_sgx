@@ -270,6 +270,8 @@ struct sgxws_544 {
    /* a draw of the frame writes colour or tests or writes depth: a clear after it starts a
     * render (the frame's other draws, stencil-only ones, may go after the background) */
    bool draws_ordered;
+   /* a draw of the frame may write depth or stencil: the target's buffer is stored into */
+   bool zs_written;
    /* the code heaps the frame's DOUTU words name */
    struct sgx544_code_heap code, vcode;
    /* the pixels the frame's draws reach (their clips), or every pixel (drawn_all: a draw with
@@ -414,6 +416,13 @@ sgxws_544_begin(struct sgxws_ctx *c)
    s->fixed_placed = false;
    s->depth_used = false;
    s->draws_ordered = false;
+   s->zs_written = false;
+   /* a buffer of one depth and stencil 0 starts the render without a load */
+   if (c->target.zls_load && c->target.zls_flat && c->target.zls_flat->on) {
+      c->target.zls_load = false;
+      s->depth = c->target.zls_flat->depth;
+      s->depth_write = true;
+   }
    s->last_pri.n = s->last_sec.n = 0;
    s->drawn = (struct sgxws_rect){0, 0, 0, 0};
    s->drawn_all = false;
@@ -2091,6 +2100,8 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
        FIELD_GET(SGX544_ISPA_DCMP_MASK, r->isp.ispa) != SGX544_ISPA_DCMP_VAL_ALWAYS ||
        !(r->isp.ispa & SGX544_ISPA_DWRITE_OFF_FLAG))
       s->draws_ordered = true;
+   if (!(r->isp.ispa & SGX544_ISPA_DWRITE_OFF_FLAG) || r->isp.stencil)
+      s->zs_written = true;
    s->draws[s->n_draws++] = *r;
    s544_add_drawn(s, d->state);
    c->draws++;
@@ -2189,6 +2200,14 @@ sgxws_544_build(struct sgxws_ctx *c)
    }
    f->clear_depth = s->depth;
    f->clear_depth_write = s->depth_write;
+   /* depth and stencil as the render started, at one value without a load: noted, not stored */
+   if (c->target.zls_va && c->target.zls_flat && !c->target.zls_nostore) {
+      struct sgxws_zls_flat *flat = c->target.zls_flat;
+
+      flat->on = !c->target.zls_load && !s->zs_written;
+      flat->depth = s->depth_write ? s->depth : SGX544_BG_DEPTH;
+      c->target.zls_nostore = flat->on;
+   }
    f->code = s->code;
    f->vcode = s->vcode;
    if (!sgx544_tiling(f->width, f->height, &tl)) {

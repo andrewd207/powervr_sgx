@@ -196,6 +196,7 @@ zls_target(struct sgx_context *ctx, struct sgx_resource *zs, uint32_t w,
       zs->zls_bytes = bytes;
    }
    t->zls_va = zs->zls.va;
+   t->zls_flat = screen->core->usse == SGX_USSE2 && samples <= 1 ? &zs->zls_flat : NULL;
    /* The buffer holds the last render's samples (the depth's store doesn't
     * resolve, TEX.md section 7): a render at another count over the same size
     * rewrites it on the CPU first, so its load reads what was stored.  4 -> 1

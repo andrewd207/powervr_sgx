@@ -12,8 +12,12 @@
  *   kill   if (v.x < 0.5) discard; red: the left half killed, the right half red
  *   ideas  glmark2's ideas-logo-shadow: an RGBA texture read at gl_FragCoord.xy / 32, with
  *          alpha 0.25 in the left half and 0.75 in the right, discarded where alpha < 0.5 (P6)
+ *   late   a computed value tested and then used in the colour: the kill after the colour
+ *   two    two discards, a quarter of the target each, which make the left half
+ *   loop   the discard in a loop bounded by a uniform
+ *   branch the discard in a branch on a uniform, and the colour computed before it
  *
- *   sgx_discard544 base|kill|ideas
+ *   sgx_discard544 base|kill|ideas|late|two|loop|branch
  *
  * The target is 64x64 (32x32 for ideas, so the shader's / 32 spans 0..1). Prints one row
  * across the middle of the target, a character a pixel ('R' red, 'T' the texture's right
@@ -25,7 +29,7 @@
  *   zig cc -target arm-linux-musleabihf -mcpu=cortex_a8 -O2 \
  *     -I<mesa armhf install>/usr/include mesa/tests/sgx_discard544.c \
  *     -L<mesa armhf install>/usr/lib -lEGL -lGLESv2 -o sgx_discard544
- * Run with EGL_PLATFORM=surfaceless and SGX_DISCARD=1 (the driver refuses a discard without it).
+ * Run with EGL_PLATFORM=surfaceless. (SGX_DISCARD=0: the driver refuses a discard.)
  */
 
 #include <EGL/egl.h>
@@ -50,6 +54,7 @@
 #define PROBE_TEX_RIGHT_BLUE                255u
 #define PROBE_FULL                          255u
 #define PROBE_POS_ATTRIB                    0
+#define PROBE_LOOPS                         2 /* loop's and branch's uniform */
 
 enum probe_px { PX_CLEAR, PX_RED, PX_TEX, PX_OTHER, PX_KINDS };
 static const char px_char[PX_KINDS] = {'.', 'R', 'T', '?'};
@@ -86,6 +91,50 @@ static const char *fs_ideas =
    "   gl_FragColor = color;\n"
    "}\n";
 
+/* y is in both the test and the colour, and every kept pixel's red saturates */
+static const char *fs_late =
+   "varying highp vec4 v;\n"
+   "void main() {\n"
+   "   highp vec4 y = v * v * 4.0;\n"
+   "   if (y.x < 1.0) discard;\n"
+   "   gl_FragColor = vec4(y.x, y.z, 0.0, y.w);\n"
+   "}\n";
+
+static const char *fs_two =
+   "varying highp vec4 v;\n"
+   "void main() {\n"
+   "   if (v.x < 0.25) discard;\n"
+   "   if (v.x >= 0.25 && v.x < 0.5) discard;\n"
+   "   gl_FragColor = vec4(1.0, 0.0, 0.0, v.w);\n"
+   "}\n";
+
+static const char *fs_loop =
+   "varying highp vec4 v;\n"
+   "uniform int n;\n"
+   "void main() {\n"
+   "   for (int i = 0; i < n; i++)\n"
+   "      if (i > 0 && v.x < 0.5) discard;\n"
+   "   gl_FragColor = vec4(1.0, 0.0, 0.0, v.w);\n"
+   "}\n";
+
+static const char *fs_branch =
+   "varying highp vec4 v;\n"
+   "uniform int n;\n"
+   "void main() {\n"
+   "   highp vec4 y = v * v * 4.0;\n"
+   "   if (n > 1) {\n"
+   "      if (y.x < 1.0) discard;\n"
+   "   }\n"
+   "   gl_FragColor = vec4(y.x, y.z, 0.0, y.w);\n"
+   "}\n";
+
+static const struct {
+   const char *name, *const *src;
+} forms[] = {
+   {"base", &fs_base}, {"kill", &fs_kill}, {"ideas", &fs_ideas}, {"late", &fs_late},
+   {"two", &fs_two},   {"loop", &fs_loop}, {"branch", &fs_branch},
+};
+
 static GLuint
 shader(GLenum type, const char *src)
 {
@@ -120,7 +169,15 @@ main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "kill";
    bool ideas = !strcmp(mode, "ideas");
-   const char *fs_src = ideas ? fs_ideas : !strcmp(mode, "base") ? fs_base : fs_kill;
+   const char *fs_src = NULL;
+
+   for (unsigned k = 0; k < sizeof(forms) / sizeof(forms[0]); k++)
+      if (!strcmp(mode, forms[k].name))
+         fs_src = *forms[k].src;
+   if (!fs_src) {
+      fprintf(stderr, "sgx_discard544: no form %s\n", mode);
+      return 1;
+   }
    unsigned size = ideas ? PROBE_IDEAS_TARGET_PX : PROBE_TARGET_PX;
    static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
    PFNEGLGETPLATFORMDISPLAYEXTPROC gpd =
@@ -166,6 +223,7 @@ main(int argc, char **argv)
       return 1;
    }
    glUseProgram(prog);
+   glUniform1i(glGetUniformLocation(prog, "n"), PROBE_LOOPS); /* (-1, which is ignored, if unused) */
    if (ideas) {
       uint8_t texels[PROBE_TEX_PX * PROBE_TEX_PX * PROBE_CHANNELS];
 

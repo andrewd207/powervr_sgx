@@ -1659,12 +1659,17 @@ check_slices(struct bench *bb)
    static const struct {
       unsigned depth, wrap, filter;
       int same_as;
+      unsigned last, mip;
    } t[] = {
       {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_NEAREST, -1},
       {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, -1},
       {BENCH_SLICES, PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_FILTER_LINEAR, -1},
       {2 * BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, -1},
       {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, 1},
+      {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, -1, 2, PIPE_TEX_MIPFILTER_NEAREST},
+      {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, -1, 2, PIPE_TEX_MIPFILTER_LINEAR},
+      {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_NEAREST, -1, 2, PIPE_TEX_MIPFILTER_LINEAR},
+      {BENCH_SLICES, PIPE_TEX_WRAP_REPEAT, PIPE_TEX_FILTER_LINEAR, 6, 2, PIPE_TEX_MIPFILTER_LINEAR},
    };
    struct pipe_context *p = bb->pipe;
    struct pipe_shader_state fss = {.type = PIPE_SHADER_IR_NIR,
@@ -1682,14 +1687,15 @@ check_slices(struct bench *bb)
          .target = PIPE_TEXTURE_3D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
          .bind = PIPE_BIND_SAMPLER_VIEW, .width0 = BENCH_TEXTURE_SIZE,
          .height0 = BENCH_TEXTURE_SIZE, .depth0 = t[i].depth, .array_size = 1,
+         .last_level = t[i].last,
       };
       struct pipe_sampler_state ss = {
          .wrap_s = t[i].wrap, .wrap_t = t[i].wrap, .wrap_r = t[i].wrap,
          .min_img_filter = t[i].filter, .mag_img_filter = t[i].filter,
-         .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+         .min_mip_filter = t[i].last ? t[i].mip : PIPE_TEX_MIPFILTER_NONE, .max_lod = 1000.0f,
       };
       struct pipe_sampler_view vt = {
-         .target = PIPE_TEXTURE_3D, .format = tt.format, .swizzle_r = PIPE_SWIZZLE_X,
+         .target = PIPE_TEXTURE_3D, .format = tt.format, .u.tex.last_level = t[i].last, .swizzle_r = PIPE_SWIZZLE_X,
          .swizzle_g = PIPE_SWIZZLE_Y, .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
       };
       struct pipe_box box = {.width = BENCH_TEXTURE_SIZE, .height = BENCH_TEXTURE_SIZE,

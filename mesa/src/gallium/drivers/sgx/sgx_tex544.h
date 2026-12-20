@@ -153,25 +153,25 @@ void sgx544_tex_decode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned 
 
 /* ---- 3D textures ---- */
 
-/* No volume layout is known, so a 3D texture is a 2D one of its slices (struct sgx_slices): level 0
- * alone. The grid that pads to the fewest texels; false if none fits the sampler's size */
-bool sgx544_tex_slice_grid(unsigned w, unsigned h, unsigned d, struct sgx_slices *s);
+/* No volume layout is known, so a 3D texture is a 2D one of its levels' slices (struct
+ * sgx_slices). The grid that pads to the fewest texels; false if none fits the sampler's size */
+bool sgx544_tex_slice_grid(unsigned w, unsigned h, unsigned d, unsigned levels, struct sgx_slices *s);
 /* the 2D texture's size, and its bytes */
 unsigned sgx544_tex_slices_w(const struct sgx_slices *s);
 unsigned sgx544_tex_slices_h(const struct sgx_slices *s);
 size_t sgx544_tex_slices_bytes(const struct sgx544_tex_fmt *f, const struct sgx_slices *s);
-/* copy the box x0..x1, y0..y1 of slice z from its rows (src) into its tile, and what of it is at an
+/* copy the box x0..x1, y0..y1 of level's slice z from its rows (src) into its tile, and what of it is at an
  * edge into the gutter at the opposite one */
-void sgx544_tex_encode_slice(const struct sgx544_tex_fmt *f, const struct sgx_slices *s, unsigned z,
-                             uint8_t *dst, const uint8_t *src, size_t src_stride, unsigned x0,
+void sgx544_tex_encode_slice(const struct sgx544_tex_fmt *f, const struct sgx_slices *s, unsigned level,
+                             unsigned z, uint8_t *dst, const uint8_t *src, size_t src_stride, unsigned x0,
                              unsigned y0, unsigned x1, unsigned y1);
-/* a sampler's wraps and filter for the pixel program (s's grid is kept); false for a wrap it does
+/* a sampler's wraps and filters for the pixel program, over a view's levels (s's grid is kept); false for a wrap it does
  * not do (the mirrored clamps). A border is the edge's texel */
-bool sgx544_tex_slice_state(const struct pipe_sampler_state *ss, struct sgx_slices *s);
-/* the words of the 2D texture at base, for a program that wraps the coordinates itself */
+bool sgx544_tex_slice_state(const struct pipe_sampler_state *ss, unsigned first, unsigned last,
+                            struct sgx_slices *s);
+/* the words of the 2D texture at base (after sgx544_tex_slice_state), for a program that wraps the coordinates itself */
 bool sgx544_tex_slice_words(const struct sgx544_tex_fmt *f, const struct sgx_slices *s,
-                            const struct pipe_sampler_state *ss, uint32_t base,
-                            uint32_t t[4]);
+                            uint32_t base, uint32_t t[4]);
 
 /* ---- the texture words ---- */
 

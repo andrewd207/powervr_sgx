@@ -265,7 +265,31 @@ struct sgx_usse2_spec {
     * 0 and unread for none */
    uint32_t stipple;
    const uint32_t *stipple_rows;
+   /* a pixel program on a 4x target: GL_SAMPLE_COVERAGE's mask and alpha to coverage, emulated with
+    * a discard (sgx_program.c lower_coverage); 0 for neither */
+   uint8_t coverage;
+   /* a line draw's pixel program: the glLineStipple it follows (SGX_LINE_STIPPLE_*), 0 for none; and
+    * its vertex program, which writes the lines' starts for it (sgx_program.c lower_line_start_vs),
+    * through point_vp's viewport */
+   uint32_t line_stipple;
+   bool line_start;
+   /* a pixel program that discards and blends, for a draw that writes no depth or stencil and counts
+    * no samples, and one that discards on lines or points: sgx_compile_options.discard_keeps_tile */
+   bool discard_keeps_tile;
 };
+
+/* sgx_usse2_spec.line_stipple: the pattern, its first pixel's bit lowest, and how many pixels a bit
+ * is (1 to 256) */
+#define SGX_LINE_STIPPLE_PATTERN_MASK GENMASK(15, 0)
+#define SGX_LINE_STIPPLE_FACTOR_MASK  GENMASK(24, 16)
+#define SGX_LINE_STIPPLE_BITS         16u
+
+/* sgx_usse2_spec.coverage: st's mask of the four samples, whether alpha takes samples away, and that
+ * the program has the emulation */
+#define SGX_COVERAGE_SAMPLES    4u
+#define SGX_COVERAGE_MASK       BITFIELD_MASK(SGX_COVERAGE_SAMPLES)
+#define SGX_COVERAGE_ALPHA_FLAG BITFIELD_BIT(4)
+#define SGX_COVERAGE_ON_FLAG    BITFIELD_BIT(5)
 
 /* a polygon stipple set on the context: its number, never used again for other rows, names it in a
  * program's key */
@@ -372,6 +396,11 @@ struct sgx_pipe_shader {
                                  the SGX_K_SIZE block, raw integers */
    bool point_coord544;       /* fragment, USSE2: it computes gl_PointCoord from a varying the point
                                 draw's vertex program writes (lower_point_coord_fs) */
+   bool line_stipple544; /* a pixel program that reads the lines' starts (lower_line_stipple_fs) */
+   bool keeps_tile544;   /* a pixel program whose discards keep the tile's colour: no kill */
+   /* a vertex program for such lines: the attribute slot + 1 the draw gives 1 at a line's start and 0
+    * at its end (0: none) */
+   unsigned line_start_slot544;
    bool reads_pointcoord;     /* fragment: its varyings start at set 1,
                                  gl_PointCoord is set 0 */
    struct sgx_varyings *vary; /* compiled: the varyings' sets (a variant's: its
@@ -895,6 +924,8 @@ void sgx_draw_fini(struct sgx_context *ctx);
 bool sgx_draw_begin_frame(struct sgx_context *ctx);
 /* a stage's constant buffer 0, or NULL */
 const void *sgx_draw_constants(struct sgx_context *ctx, mesa_shader_stage stage);
+/* the samples a pixel of the bound framebuffer has, 1 or 4 */
+unsigned sgx_frame_samples(const struct sgx_context *ctx);
 /* a compiled shader's SA image: block[base + slot] its constants' words */
 void sgx_draw_fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
                           const struct sgx_pipe_shader *so, uint32_t *block, unsigned base);

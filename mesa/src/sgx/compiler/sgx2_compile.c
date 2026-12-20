@@ -461,6 +461,16 @@ struct s2_layout {
 #define S2_DEP_T3_WORD        3u
 #define S2_DEP_T3_UNORM_SHIFT 31
 #define S2_DEP_T3_UNORM_FLAG  BITFIELD_BIT(S2_DEP_T3_UNORM_SHIFT)
+/* T0's filters (sgx_tex544.h SGX544_T0_*): LINEAR minified and magnified, and b17-26 of a texture
+ * with mipmaps */
+#define S2_DEP_T0_WORD            0u
+#define S2_DEP_T0_MIN_LINEAR_FLAG BITFIELD_BIT(10)
+#define S2_DEP_T0_MAG_LINEAR_FLAG BITFIELD_BIT(12)
+#define S2_DEP_T0_MIPS_MASK       BITFIELD_RANGE(17, 10)
+#define S2_DEP_T0_MIPS            0x07f80000u /* 0x3fc in the field */
+/* with those filters a level of detail up to this magnifies (OpenGL ES 2.0 3.7.8's c) */
+#define S2_VTX_LOD_MAG_MAX        0.5f
+#define S2_F32_SIGN_SHIFT         31u
 
 enum s2_val_kind {
    S2_VAL_NONE = 0,
@@ -617,6 +627,7 @@ struct s2_ctx {
    int dep_colour_pa;
    int dep_raw_pa; /* the register a raw-bits probe writes to o0 (SGX_DEP_RAW), -1 none */
    unsigned pa_extra; /* pa registers past the iterations and the coordinate pairs the program uses */
+   int kill_pa; /* late_kill: the pa the colour crosses the kill in, -1 none */
    unsigned dep_pa_next; /* the first pa register past the dependent reads' coordinates, texels and lod values */
    unsigned dep_sa_base, n_dep_sa; /* the sa words a dependent read's state is (dep_state_sa) */
    uint32_t dep_sa[SGX_DEP_SA_MAX];
@@ -665,6 +676,11 @@ struct s2_ctx {
    /* discard: compiled (not SGX_COMPILER_DEBUG=nodiscard), the program has a
     * discard, how many the shader has, and whether its body is one block */
    bool discard_on, discards, straight;
+   /* the kill after the colour (sgx_ctx.late_kill): the discard, kept until the colour is made */
+   nir_intrinsic_instr *late_discard;
+   /* a discard that keeps the tile's colour (discard_keeps_tile): the word that writes its mask, all
+    * ones where the pixel is discarded, to a pa */
+   struct s2_ins *tile_mask;
    unsigned n_discards;
 };
 
@@ -3757,6 +3773,13 @@ s2_cmp_only_for_ifs(struct s2_ctx *s, nir_alu_instr *alu, bool at_alu)
    return !list_is_empty(&alu->def.uses);
 }
 
+/* a blended draw's discard that puts the tile's colour back, instead of a kill */
+static bool
+s2_discard_keeps_tile(const struct s2_ctx *s)
+{
+   return s->c->opts->blend.enable && s->c->opts->discard_keeps_tile;
+}
+
 /* a comparison whose every use is a discard's condition: the discard tests its
  * inverse straight into p1 (the stock compiler's discard form), and the value
  * is never made. Only SSA sources are deferred: a register variable's value
@@ -3765,7 +3788,7 @@ static bool
 s2_cmp_only_for_discard(struct s2_ctx *s, nir_alu_instr *alu)
 {
    enum sgx2_isa_test_cond cond;
-   if (!s->discard_on || !s2_cmp_cond(alu->op, &cond) || alu->def.num_components != 1)
+   if (!s->discard_on || s2_discard_keeps_tile(s) || !s2_cmp_cond(alu->op, &cond) || alu->def.num_components != 1)
       return false;
    nir_legacy_alu_dest ld = nir_legacy_chase_alu_dest(&alu->def);
    if (!ld.dest.is_ssa || ld.fsat)
@@ -4455,6 +4478,35 @@ s2_fma_into(struct s2_ctx *s, struct s2_ref d, struct s2_ref a, struct s2_ref b,
    i->in.src[1].lane = SGX2_ISA_LANE_XY;
    i->src[2] = pc;
    i->in.src[2].lane = SGX2_ISA_LANE_XY;
+}
+
+/*
+ * With a LINEAR magnifying filter and a nearest minifying one of mipmaps, OpenGL ES 2.0 3.7.8
+ * magnifies up to a level of detail of 0.5, and the SGX544 up to 0 (dEQP
+ * texture.vertex.cube.filtering.nearest_mipmap_*_linear_*, the quarter at 0.19: nearest texels where
+ * the reference has LINEAR ones). A vertex program's level of detail is its own, so one up to 0.5
+ * is read as 0, which magnifies.
+ */
+static bool
+s2_vtx_lod_magnifies_past_0(uint32_t t0)
+{
+   return (t0 & S2_DEP_T0_MAG_LINEAR_FLAG) && !(t0 & S2_DEP_T0_MIN_LINEAR_FLAG) &&
+          (t0 & S2_DEP_T0_MIPS_MASK) == S2_DEP_T0_MIPS;
+}
+
+static void
+s2_vtx_lod(struct s2_ctx *s, struct s2_ref d, struct s2_ref lod)
+{
+   struct s2_ref past = s2_vref(s2_new_vreg(s, 1), 0), mask = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ins *i;
+
+   /* negative past 0.5; its sign over the word keeps the level of detail, or makes it 0 */
+   s2_fma_into(s, past, lod, s2_ref(S2_K, fui(-1.0f)), s2_ref(S2_K, fui(S2_VTX_LOD_MAG_MAX)));
+   i = s2_add(s, SGX2_ISA_OPC_ASR);
+   i->dst = mask;
+   i->src[1] = past;
+   i->src[2] = s2_ref(S2_IMM, S2_F32_SIGN_SHIFT);
+   s2_bitwise(s, SGX2_ISA_OPC_AND, d, lod, mask, false);
 }
 
 static struct s2_ref
@@ -5218,12 +5270,43 @@ static void s2_test_p(struct s2_ctx *s, unsigned pdst, enum sgx2_isa_test_cond c
                       struct s2_ref a, struct s2_ref b);
 
 /*
+ * discard_keeps_tile: the condition (1.0 or ~0, else 0) as a mask over the whole word, written to a pa
+ * after the colour (s2_late_discard) and read by the blend epilogue (s2_emit_blend). The pa is
+ * settled in s2_finish; until then it is one no other word names.
+ */
+#define S2_TILE_MASK_TRUE_SHIFT 2u /* 1.0's highest set bit, 29, and ~0's to the sign */
+#define S2_TILE_MASK_SIGN_SHIFT 31u
+static unsigned s2_pixel_pa_regs(struct s2_ctx *s);
+
+static void
+s2_emit_tile_mask(struct s2_ctx *s, nir_intrinsic_instr *in, bool cond)
+{
+   const struct s2_ref d = s2_ref(S2_PA, s2_pixel_pa_regs(s));
+
+   if (cond) {
+      nir_legacy_src ls = nir_legacy_chase_src(&in->src[0]);
+      struct s2_ref top = s2_vref(s2_new_vreg(s, 1), 0);
+      struct s2_ins *i;
+
+      s2_bitwise(s, SGX2_ISA_OPC_SHL, top, s2_src_comp(s, &ls, 0),
+                 s2_ref(S2_K, S2_TILE_MASK_TRUE_SHIFT), false);
+      i = s2_add(s, SGX2_ISA_OPC_ASR);
+      i->dst = d;
+      i->src[1] = top;
+      i->src[2] = s2_ref(S2_IMM, S2_TILE_MASK_SIGN_SHIFT);
+   } else {
+      s2_limm(s, d, ~0u);
+   }
+   s->tile_mask = list_last_entry(&s->ins, struct s2_ins, link);
+}
+
+/*
  * A discard: the stock compiler's form, a test writing the keep predicate p1 (the
  * inverted condition) and a nop at the feedback point (usse2-isa.md "discard").
  * s2_finish puts the kill, (p1) atst8 pa0, pa0 [end], before that nop and splits the
  * program into two phases there, as the stock driver does on the SGX544: the atst8's end
  * ends phase 0, a false p1 kills the pixel, and phase 1 (after the nop, which never runs)
- * is the rest. One discard in a straight-line fragment program so far;
+ * is the rest. One discard, in the program's last block (merge_discards makes it so);
  * SGX_COMPILER_DEBUG=nodiscard refuses every discard.
  */
 static void
@@ -5237,9 +5320,15 @@ s2_emit_discard(struct s2_ctx *s, nir_intrinsic_instr *in)
       sgx_fail(c, "USSE2: discard (refused: nodiscard, the option or SGX_COMPILER_DEBUG)");
       return;
    }
-   if (!s->straight || s->n_discards != 1 || c->stage != MESA_SHADER_FRAGMENT) {
-      sgx_fail(c, "USSE2: discard: only one discard in a straight-line "
-                  "fragment program is supported");
+   /* (sgx_nir.c, merge_discards: one, after every branch and loop) */
+   if (in->instr.block != nir_impl_last_block(nir_shader_get_entrypoint(c->nir)) ||
+       s->n_discards != 1 || c->stage != MESA_SHADER_FRAGMENT) {
+      sgx_fail(c, "USSE2: discard: only one discard, past the branches and loops of a "
+                  "fragment program, is supported");
+      return;
+   }
+   if (s2_discard_keeps_tile(s)) {
+      s2_emit_tile_mask(s, in, cond);
       return;
    }
    /* LOUD STUB: with the blend epilogue the draw is not punch-through (the SGX545 takes pass
@@ -5328,6 +5417,42 @@ s2_emit_front_face(struct s2_ctx *s, struct s2_val *v)
    v->kind = S2_VAL_V;
    v->n = m.n;
    v->comp = m.comp;
+}
+
+/*
+ * dFdx and dFdy: class 0x01's sub-ops 3 and 4 with the value in both sources (sgx544-a31.md: exact on
+ * a gradient, positive rightwards and downwards). What makes the value runs on the uncovered pixels of
+ * the 2 x 2 too (s2_mark_helpers)
+ */
+static void
+s2_emit_derivative(struct s2_ctx *s, nir_intrinsic_instr *in, struct s2_val *v, bool y)
+{
+   const unsigned n = in->def.num_components;
+   nir_legacy_src ls = nir_legacy_chase_src(&in->src[0]);
+
+   if (in->def.bit_size != 32) {
+      sgx_fail(s->c, "USSE2: a %u-bit derivative (no F16 forms yet)", in->def.bit_size);
+      return;
+   }
+   const struct s2_dst d = {
+      .vreg = s2_new_vreg(s, ALIGN_POT(n, S2_LANES)),
+      .mask = BITFIELD_MASK(n),
+   };
+
+   for (unsigned g = 0; g < DIV_ROUND_UP(n, S2_LANES); g++) {
+      const unsigned lanes = s2_group_lanes(d.mask, g), t = s2_new_vreg(s, S2_LANES);
+      struct s2_ref a[S2_LANES], b[S2_LANES];
+
+      for (unsigned l = 0; l < S2_LANES; l++) {
+         a[l] = b[l] = s2_vref(t, lanes & BIT(l) ? l : 0);
+         if (lanes & BIT(l))
+            s2_copy(s, a[l], s2_src_comp(s, &ls, S2_LANES * g + l));
+      }
+      s2_falu_pair(s, y ? SGX2_ISA_OPC_FDSY : SGX2_ISA_OPC_FDSX, &d, S2_LANES * g, lanes, a, b, false);
+   }
+   v->kind = S2_VAL_V;
+   v->n = d.vreg;
+   v->comp = 0;
 }
 
 static void
@@ -5492,11 +5617,24 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
    case nir_intrinsic_load_front_face:
       s2_emit_front_face(s, v);
       return;
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddx_fine:
+   case nir_intrinsic_ddx_coarse:
+      s2_emit_derivative(s, in, v, false);
+      return;
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddy_fine:
+   case nir_intrinsic_ddy_coarse:
+      s2_emit_derivative(s, in, v, true);
+      return;
    case nir_intrinsic_terminate:
    case nir_intrinsic_terminate_if:
    case nir_intrinsic_demote:
    case nir_intrinsic_demote_if:
-      s2_emit_discard(s, in);
+      if ((s->c->late_kill || s2_discard_keeps_tile(s)) && s->discard_on && !s->late_discard)
+         s->late_discard = in;
+      else
+         s2_emit_discard(s, in);
       return;
    default:
       sgx_fail(c, "USSE2: no selection for intrinsic %s yet",
@@ -5872,7 +6010,10 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       if (lod_i >= 0) {
          nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
 
-         s2_copy(s, s2_vref((unsigned)lv, 0), s2_src_comp(s, &lsrc, 0));
+         if (s2_vtx_lod_magnifies_past_0(words[S2_DEP_T0_WORD]))
+            s2_vtx_lod(s, s2_vref((unsigned)lv, 0), s2_src_comp(s, &lsrc, 0));
+         else
+            s2_copy(s, s2_vref((unsigned)lv, 0), s2_src_comp(s, &lsrc, 0));
       } else {
          s2_limm(s, s2_vref((unsigned)lv, 0), S2_VTX_TEX_LOD_ZERO_BITS);
       }
@@ -6698,9 +6839,18 @@ s2_colour_move(struct s2_ctx *s, struct s2_ref r)
 /* Without blending, the move from pa0 to o0 is the output write and ends the
  * task: the clear program's bug (a separate nop [end] after the output loses
  * partially covered blocks) does not apply to the shaders either. */
+/* late_kill: the colour is in pa0, and the discard comes here, before the move to o0 */
+static void
+s2_late_discard(struct s2_ctx *s)
+{
+   if (s->late_discard)
+      s2_emit_discard(s, s->late_discard);
+}
+
 static void
 s2_colour_finish(struct s2_ctx *s)
 {
+   s2_late_discard(s);
    if (s->c->opts->blend.enable)
       return;
    s2_copy(s, s2_ref(S2_O, S2_COLOUR_O_REG), s2_ref(S2_PA, S2_BLEND_COLOUR_PA));
@@ -6823,8 +6973,10 @@ s2_emit_colour(struct s2_ctx *s)
    uint8_t sel[S2_VEC4] = {0};
 
    s->ins_before_colour = list_length(&s->ins);
-   if (!s->colour_mask)
+   if (!s->colour_mask) {
+      s2_late_discard(s);
       return;
+   }
    if (s->dep_colour_pa >= 0) {
       if (s->dep_colour_k_on) {
          /* its constant channels' bytes masked in: an or alone when they are all 0xff, an
@@ -6956,8 +7108,10 @@ s2_emit_colour(struct s2_ctx *s)
    }
    if (s->c->opts->blend.enable) {
       s2_bitop_into(s, SGX2_ISA_OPC_OR, s2_colour_dst(s), s2_colour_dst(s), S2_COLOUR_ALPHA_MASK);
+      s2_late_discard(s);
       return;
    }
+   s2_late_discard(s);
    s2_bitop_into(s, SGX2_ISA_OPC_OR, s2_ref(S2_O, S2_COLOUR_O_REG), s2_colour_dst(s),
                  S2_COLOUR_ALPHA_MASK);
    s->colour_out = list_last_entry(&s->ins, struct s2_ins, link);
@@ -10568,7 +10722,7 @@ s2_coalesce_copies(struct s2_ctx *s)
  * helper pixels
  *
  * A dependent read with no lod of its own takes its mip level from the coordinates of its 2 x 2
- * pixels, so whatever feeds it runs on the ones outside the triangle too: skipinv clear, as the
+ * pixels, and a derivative is their difference, so whatever feeds it runs on the ones outside the triangle too: skipinv clear, as the
  * SGX545's mark_helpers() has it. With it set on the coordinate's moves every read along a
  * triangle's edges took a wrong level (hardware 2026-12-19, dEQP texture.mipmap.*.bias). Flow
  * insensitive: every writer of a needed register is needed, up to the last such read (in a
@@ -10646,8 +10800,9 @@ s2_mark_helpers(struct s2_ctx *s)
    nd.vreg = rzalloc_array(s->c, bool, MAX2(nv, 1));
    list_for_each_entry (struct s2_ins, i, &s->ins, link) {
       branches |= i->kind == S2_INS_BR && i->in.pred;
-      if (i->kind == S2_INS_ALU && i->in.opc == SGX2_ISA_OPC_SMP &&
-          i->in.lod != S2_SMP_LOD_EXPLICIT) {
+      if (i->kind == S2_INS_ALU &&
+          (i->in.opc == SGX2_ISA_OPC_FDSX || i->in.opc == SGX2_ISA_OPC_FDSY ||
+           (i->in.opc == SGX2_ISA_OPC_SMP && i->in.lod != S2_SMP_LOD_EXPLICIT))) {
          s2_helper_ins(&nd, i);
          s->helpers = true;
          last = i;
@@ -10800,6 +10955,8 @@ s2_pair_slot(const struct sgx2_isa_instr *in, unsigned k)
    case SGX2_ISA_OPC_FMIN:
    case SGX2_ISA_OPC_FMAX:
    case SGX2_ISA_OPC_FFRC:
+   case SGX2_ISA_OPC_FDSX:
+   case SGX2_ISA_OPC_FDSY:
       return k > 0;
    case SGX2_ISA_OPC_FDP:
       return k == 0;
@@ -10889,6 +11046,8 @@ s2_pixel_pa_regs(struct s2_ctx *s)
     * gets a dummy second iteration (s2_spill_padded_pa) */
    if (s2_spill_pads_pa(s))
       n = MAX2(n, s2_spill_padded_pa(s));
+   if (s->kill_pa >= 0)
+      n = MAX2(n, (unsigned)s->kill_pa + 1);
    return n;
 }
 
@@ -11401,9 +11560,9 @@ s2_blend_sopwm(struct util_dynarray *code, uint8_t dst_reg,
                               sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
 }
 
-/* the epilogue's sop2, ending the program */
+/* the epilogue's sop2 into out, ending the program if that is o0 */
 static void
-s2_blend_sop2(struct util_dynarray *code, struct sgx2_isa_src src1,
+s2_blend_sop2(struct util_dynarray *code, struct sgx2_isa_src out, struct sgx2_isa_src src1,
               struct sgx2_isa_src src2, uint8_t c1, bool c1i, uint8_t c2,
               bool c2i, uint8_t a1, bool a1i, uint8_t a2, bool a2i,
               uint8_t cop, uint8_t aop)
@@ -11411,9 +11570,9 @@ s2_blend_sop2(struct util_dynarray *code, struct sgx2_isa_src src1,
    struct sgx2_isa_instr in = {.opc = SGX2_ISA_OPC_SOP2};
 
    in.skipinv = true;
-   in.end_guess = true;
-   in.dst.file = SGX2_ISA_FILE_O;
-   in.dst.num = S2_COLOUR_O_REG;
+   in.end_guess = out.file == SGX2_ISA_FILE_O;
+   in.dst.file = out.file;
+   in.dst.num = out.num;
    in.src[1] = src1;
    in.src[2] = src2;
    in.c1 = c1;
@@ -11484,7 +11643,8 @@ s2_blend_bitwise(struct util_dynarray *code, enum sgx2_isa_opc opc, bool inv_b,
 /* glLogicOp: the packed colour in pa0 and the tile's in o0 combined bit by bit into o0, the bytes a
  * colour mask keeps (keep) left as the tile has them */
 static bool
-s2_emit_logicop(struct s2_ctx *s, struct util_dynarray *code, unsigned op, uint8_t keep)
+s2_emit_logicop(struct s2_ctx *s, struct util_dynarray *code, unsigned op, uint8_t keep,
+                struct sgx2_isa_src to)
 {
    const struct sgx2_isa_src colour = {.file = SGX2_ISA_FILE_PA, .num = S2_BLEND_COLOUR_PA};
    const struct sgx2_isa_src tile = {.file = SGX2_ISA_FILE_O, .num = S2_COLOUR_O_REG};
@@ -11499,14 +11659,16 @@ s2_emit_logicop(struct s2_ctx *s, struct util_dynarray *code, unsigned op, uint8
    const struct s2_logicop *l = &s2_logicops[op];
    const struct sgx2_isa_src a = l->tile_first ? tile : colour;
    const struct sgx2_isa_src b = l->same ? a : l->tile_first ? colour : tile;
-   const struct sgx2_isa_src out = keep ? result : tile;
+   const struct sgx2_isa_src out = keep ? result : to;
+   const bool end = to.file == SGX2_ISA_FILE_O;
 
    if (keep || l->invert)
       s->n_temps = MAX2(s->n_temps, S2_BLEND_PRODUCT_TEMPS);
-   s2_blend_bitwise(code, l->opc, l->inv_b, l->invert ? result : out, a, b, !keep && !l->invert);
+   s2_blend_bitwise(code, l->opc, l->inv_b, l->invert ? result : out, a, b,
+                    end && !keep && !l->invert);
    /* (not is xor.inv with 0: s2_invert) */
    if (l->invert)
-      s2_blend_bitwise(code, SGX2_ISA_OPC_XOR, true, out, result, zero, !keep);
+      s2_blend_bitwise(code, SGX2_ISA_OPC_XOR, true, out, result, zero, end && !keep);
    if (!keep)
       return true;
    struct sgx2_isa_instr in = {.opc = SGX2_ISA_OPC_LIMM};
@@ -11520,19 +11682,20 @@ s2_emit_logicop(struct s2_ctx *s, struct util_dynarray *code, unsigned op, uint8
    util_dynarray_append_typed(code, uint64_t, sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
    s2_blend_bitwise(code, SGX2_ISA_OPC_AND, false, result, result, mask, false);
    s2_blend_bitwise(code, SGX2_ISA_OPC_AND, true, mask, tile, mask, false);
-   s2_blend_bitwise(code, SGX2_ISA_OPC_OR, false, tile, result, mask, true);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_OR, false, to, result, mask, end);
    return true;
 }
 
 /* Append the blend epilogue to the pixel program: the program's colour is
- * in pa0 and the tile's in o0, and the epilogue ends in o0. */
+ * in pa0 and the tile's in o0, and the epilogue ends in out: o0, the program's
+ * end, or a pa. */
 static bool
-s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
+s2_emit_blend_into(struct s2_ctx *s, struct util_dynarray *code, struct sgx2_isa_src out)
 {
    struct sgx2_blend b = s->c->opts->blend;
 
    if (b.logicop)
-      return s2_emit_logicop(s, code, b.logicop - SGX2_LOGICOP_BIAS, b.keep);
+      return s2_emit_logicop(s, code, b.logicop - SGX2_LOGICOP_BIAS, b.keep, out);
    if (b.rgb_func >= SGX2_BLEND_FUNC_COUNT ||
        b.alpha_func >= SGX2_BLEND_FUNC_COUNT ||
        b.rgb_src >= SGX2_BLEND_FACTOR_MAX ||
@@ -11607,7 +11770,7 @@ s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
          s2.file = SGX2_ISA_FILE_O;
          s2.num = S2_COLOUR_O_REG;
       }
-      s2_blend_sop2(code, s1, s2, c1, c1i, c2, c2i, a1, a1i, a2, a2i, cop, aop);
+      s2_blend_sop2(code, out, s1, s2, c1, c1i, c2, c2i, a1, a1i, a2, a2i, cop, aop);
       return true;
    }
 
@@ -11677,7 +11840,7 @@ s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
          s2_blend_sopwm(code, s2.num, tile, tile, true, S2_SOPWM_ZERO, false, nothing);
    }
 
-   s2_blend_sop2(code, s1, s2, S2_SOP2_C_ZERO, true, S2_SOP2_C_ZERO, true,
+   s2_blend_sop2(code, out, s1, s2, S2_SOP2_C_ZERO, true, S2_SOP2_C_ZERO, true,
                  S2_SOP2_A_ZERO, true, S2_SOP2_A_ZERO, true, cop, aop);
    return true;
 }
@@ -11892,6 +12055,37 @@ s2_kill_crossing(struct s2_ctx *s, const struct s2_ins *fb)
    return NULL;
 }
 
+/*
+ * late_kill: phase 0 is the whole program and its colour, packed in pa0, and phase 1 moves the
+ * colour to o0. The atst8 names pa0 as its destination, so the colour crosses in a pa of its own,
+ * after every other one the task has.
+ */
+static void
+s2_late_kill_keep_colour(struct s2_ctx *s)
+{
+   struct s2_ins *fb = NULL;
+   bool read = false;
+
+   list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+      if (i->feedback)
+         fb = i;
+      for (unsigned k = 0; fb && i != fb && k < ARRAY_SIZE(i->src); k++)
+         read |= i->src[k].file == S2_PA && i->src[k].n == S2_BLEND_COLOUR_PA;
+   }
+   if (!read)
+      return;
+   s->kill_pa = s2_pixel_pa_regs(s);
+   list_for_each_entry_from (struct s2_ins, i, &fb->link, &s->ins, link)
+      for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
+         if (i->src[k].file == S2_PA && i->src[k].n == S2_BLEND_COLOUR_PA)
+            i->src[k].n = s->kill_pa;
+   s2_copy(s, s2_ref(S2_PA, s->kill_pa), s2_ref(S2_PA, S2_BLEND_COLOUR_PA));
+   struct s2_ins *keep = list_last_entry(&s->ins, struct s2_ins, link);
+
+   list_del(&keep->link);
+   list_addtail(&keep->link, &fb->link);
+}
+
 static uint64_t
 s2_phas_word(unsigned pc, unsigned temps, unsigned wait, bool end)
 {
@@ -11919,6 +12113,28 @@ s2_atst8_word(unsigned kill_sa)
    return sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
 }
 
+/* ... and where the discard's mask is set, the tile's colour as it was (discard_keeps_tile) */
+static bool
+s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
+{
+   const struct sgx2_isa_src tile = {.file = SGX2_ISA_FILE_O, .num = S2_COLOUR_O_REG};
+
+   if (!s->tile_mask)
+      return s2_emit_blend_into(s, code, tile);
+   const struct sgx2_isa_src mask = {.file = SGX2_ISA_FILE_PA, .num = s->tile_mask->dst.n};
+   const struct sgx2_isa_src blended = {.file = SGX2_ISA_FILE_PA, .num = s->kill_pa};
+   const struct sgx2_isa_src kept = {.file = SGX2_ISA_FILE_R, .num = S2_BLEND_SRC_PRODUCT_REG};
+   const struct sgx2_isa_src back = {.file = SGX2_ISA_FILE_R, .num = S2_BLEND_DST_PRODUCT_REG};
+
+   if (!s2_emit_blend_into(s, code, blended))
+      return false;
+   s->n_temps = MAX2(s->n_temps, S2_BLEND_PRODUCT_TEMPS);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_AND, true, kept, blended, mask, false);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_AND, false, back, tile, mask, false);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_OR, false, tile, kept, back, true);
+   return true;
+}
+
 static int
 s2_finish(struct s2_ctx *s, struct sgx_shader *out)
 {
@@ -11931,6 +12147,13 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
 
    if (frag && s->n_samples && !s2_sample_layout(s))
       return -1;
+   if (frag && s->tile_mask) {
+      /* the mask's pa and the blended colour's, past the others */
+      s->tile_mask->dst.n = s2_pixel_pa_regs(s);
+      s->kill_pa = s->tile_mask->dst.n + 1;
+   } else if (frag && s->late_discard) {
+      s2_late_kill_keep_colour(s);
+   }
    s2_movi_gaps(s);
 
    /*
@@ -11957,6 +12180,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
       if (!why && (kill_sa = s2_kill_sa(s)) < 0)
          why = "no two sa registers are left for the kill's test words";
       if (why) {
+         c->kill_split_failed = true;
          sgx_fail(c, "USSE2: discard: not split into two phases: %s", why);
          return -1;
       }
@@ -12357,6 +12581,7 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
    s.sched_iregs = c->stage == MESA_SHADER_FRAGMENT && !sgx_debug2(c, SGX_DBG2_NO_VEC3_IREGS) &&
                    !sgx_debug2(c, SGX_DBG2_NO_IREG_SCHED);
    s.discard_on = !c->opts->no_discard && !sgx_debug(c, SGX_DBG_NO_DISCARD);
+   s.kill_pa = -1;
    s.texel_colour = -1;
    s.dep_colour_pa = -1;
    s.dep_colour_k_def = -1;
@@ -12633,7 +12858,7 @@ s2_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean, struct s2_times
 }
 
 static int
-s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
+s2_compile_selections(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
 {
    static const unsigned leans[] = {
       S2_LEAN_SHORT_REUSE_FLAG,
@@ -12641,7 +12866,6 @@ s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *tim
       S2_LEAN_NO_REUSE_FLAG,
       S2_LEAN_NO_REUSE_FLAG | S2_LEAN_NO_SPAN_FLAG,
    };
-   s2_plan_sec_sa(c);
    const struct sgx_shader in = *out;
    size_t log_len0 = c->log ? strlen(c->log) : 0;
 
@@ -12705,7 +12929,29 @@ s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *tim
    return 0;
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(sgx_compile_times, "SGX_COMPILE_TIMES", false)
+/* A discard whose program does not split at its test (phase 1 reads a temporary phase 0 wrote) is
+ * selected again with the kill after the colour, which crosses in pa. */
+static int
+s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
+{
+   s2_plan_sec_sa(c);
+   const struct sgx_shader in = *out;
+   const size_t log_len = c->log ? strlen(c->log) : 0;
+   int ret = s2_compile_selections(c, out, times);
+
+   if (!(ret || c->failed) || !c->kill_split_failed || sgx_debug2(c, SGX_DBG2_NO_LATE_KILL))
+      return ret;
+   if (c->log) {
+      c->log[log_len] = '\0';
+      c->log_len = log_len;
+   }
+   *out = in;
+   c->failed = false;
+   c->late_kill = true;
+   return s2_compile_selections(c, out, times);
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_compile_times,"SGX_COMPILE_TIMES", false)
 
 int
 sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)

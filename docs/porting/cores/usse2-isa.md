@@ -640,9 +640,8 @@ not the shader: with the stock render's data words (word 4 a task that only ends
 `kill` program draws the left half clear and the right half red (2048 / 2048) and the
 render completes on both cores (**hardware**, sgx2-vector.md "Discard on the SGX544", T2).
 So on the SGX544 **a discard is the stock two-phase form above, ISPA pass type 4, and a
-render whose pixel event names an end-only task in word 4** (hardware-confirmed). dEQP-GLES2 discard: 23 of 25. The
-driver keeps it off by default (SGX_DISCARD=1): glmark2's ideas scene takes a GPU page fault
-with it on (sgx2-vector.md).
+render whose pixel event names an end-only task in word 4** (hardware-confirmed). dEQP-GLES2 discard: 25 of 25
+(2026-12-20), and the driver has it on (SGX_DISCARD=0: off).
 
 **usse1-fit per form.**
 
@@ -1157,8 +1156,8 @@ The `kill` quad (left half p1 false) drew its middle row as expected: the left 3
 clear, the right 32 red; red is written only in phase 1, so the phase pointer, the phase
 change and the kill acted (**hardware**, one run). The whole target was not right (each
 half 1024 clear, 1024 red) and the render timed out on both cores, the GPU reset, as the
-one-phase P3 under pass type 4 did. What else a punch-through draw needs on the SGX544 is
-**open**; the driver keeps the discard off unless SGX_DISCARD=1.
+one-phase P3 under pass type 4 did. The missing piece was the render's pixel-event
+program (the section of the same name above).
 
 **usse1-fit per form.**
 

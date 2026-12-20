@@ -3127,7 +3127,8 @@ s2_v4_stage(struct s2_ctx *s, nir_alu_instr *alu, unsigned m, unsigned *busy)
    return s2_v4_fix(s, &v, busy);
 }
 
-/* class 0x01 into pairs of d from internal source b (srcb, its selects) and pair source x */
+/* class 0x01 into pairs of d from internal source b (srcb, its selects) and pair source x, both
+ * by component: each register gets the component d's vreg holds there (s2_dst_regs) */
 static void
 s2_v4_c01_pairs(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
                 const struct s2_ref x[S2_VEC4], struct s2_v4_src b)
@@ -3142,9 +3143,13 @@ s2_v4_c01_pairs(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
       op = SGX2_ISA_OPC_FSUB;
       b.neg = false;
    }
+   uint8_t comp_of[S2_VEC4];
+   s2_dst_regs(s, d, comp_of);
    for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
+      const uint8_t *comp = &comp_of[S2_LANES * g];
+      const struct s2_ref xg[S2_LANES] = {x[comp[0]], x[comp[1]]};
       uint8_t la;
-      struct s2_ref pa = s2_pair_src(s, &x[S2_LANES * g], BITFIELD_MASK(S2_LANES), slot_a, &la);
+      struct s2_ref pa = s2_pair_src(s, xg, BITFIELD_MASK(S2_LANES), slot_a, &la);
       struct s2_ins *i = s2_add(s, op);
       i->in.wmask = SGX2_ISA_WMASK_VAL_XY;
       i->dst = s2_vref(d->vreg, d->base + S2_LANES * g);
@@ -3160,7 +3165,7 @@ s2_v4_c01_pairs(struct s2_ctx *s, enum sgx2_isa_opc opc, const struct s2_dst *d,
       i->src[1] = b.r;
       i->in.src[1].neg = b.neg;
       i->in.unnamed[SGX2_ISA_UNNAMED_C01_H6] = b.abs ^ SGX2_ISA_C01_H6_VAL_USUAL;
-      uint8_t sel[S2_VEC4] = {b.sel[S2_LANES * g], b.sel[S2_LANES * g + 1], 2, 3};
+      uint8_t sel[S2_VEC4] = {b.sel[comp[0]], b.sel[comp[1]], 2, 3};
       s2_v4_srcb_sel(i, sel);
    }
 }
@@ -3204,6 +3209,25 @@ s2_v4_c03(struct s2_ctx *s, bool four, unsigned dreg, const struct s2_dst *d, st
       a = (struct s2_v4_src){.r = s2_vref(t, 0), .sel = {0, 1, 2, 3}};
       acode = S2_V4_CODE_IDENT;
    }
+   struct s2_v4_src bo = *b, co = *c;
+   if (!four && s2_vreg(s, d->vreg)->permuted) {
+      /* d is held out of order (s2_plan_layouts): each register's component, where the pair
+       * codes read those lanes; else the value keeps its own order (nothing has read it yet) */
+      uint8_t comp_of[S2_VEC4], as[S2_VEC4];
+      s2_dst_regs(s, d, comp_of);
+      for (unsigned k = 0; k < S2_VEC4; k++) {
+         as[k] = a.sel[comp_of[k]];
+         bo.sel[k] = b->sel[comp_of[k]];
+         co.sel[k] = c->sel[comp_of[k]];
+      }
+      if (s2_v4_pair_codes(as) && s2_v4_pair_codes(bo.sel) && s2_v4_pair_codes(co.sel)) {
+         memcpy(a.sel, as, sizeof(a.sel));
+         b = &bo;
+         c = &co;
+      } else {
+         s2_vreg(s, d->vreg)->permuted = false;
+      }
+   }
    if (a.r.file == S2_V)
       s2_vreg(s, a.r.n)->contig = true;
    for (unsigned g = 0; g < (four ? 1 : S2_VEC4 / S2_LANES); g++) {
@@ -3237,18 +3261,23 @@ s2_v4_c03(struct s2_ctx *s, bool four, unsigned dreg, const struct s2_dst *d, st
    }
 }
 
-/* whether the four lanes x read as two pair addends with no copy (s2_v4_c01_pairs's slot) */
+/* whether the four lanes x read as d's two pair addends with no copy (s2_v4_c01_pairs's slot) */
 static bool
-s2_v4_pairs_fit(const struct s2_ctx *s, const struct s2_ref x[S2_VEC4])
+s2_v4_pairs_fit(struct s2_ctx *s, const struct s2_dst *d, const struct s2_ref x[S2_VEC4])
 {
    const struct s2_slot slot_a = {
       .forms = S2_FORM_VEC_FLAG | S2_FORM_X_FLAG | S2_FORM_Y_FLAG |
                (s->pair_sa ? S2_FORM_SA_FLAG : 0),
       .abs = true,
    };
-   for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++)
-      if (!s2_fits(&x[S2_LANES * g], BITFIELD_MASK(S2_LANES), slot_a))
+   uint8_t comp_of[S2_VEC4];
+   s2_dst_regs(s, d, comp_of);
+   for (unsigned g = 0; g < S2_VEC4 / S2_LANES; g++) {
+      const struct s2_ref xg[S2_LANES] = {x[comp_of[S2_LANES * g]],
+                                          x[comp_of[S2_LANES * g + 1]]};
+      if (!s2_fits(xg, BITFIELD_MASK(S2_LANES), slot_a))
          return false;
+   }
    return true;
 }
 
@@ -3286,7 +3315,7 @@ s2_v4_emit(struct s2_ctx *s, nir_alu_instr *alu)
          /* an addend whose lanes no pair form reads (a swizzle across pairs, as a blue-first
           * texel's rgb) would be copied pair by pair: the four lanes into a scratch register
           * with it as srcb's run instead, then the pairs (one word fewer for the two copies) */
-         if (!sgx_debug2(s->c, SGX_DBG2_NO_VEC3_IREGS) && !s2_v4_pairs_fit(s, x) &&
+         if (!sgx_debug2(s->c, SGX_DBG2_NO_VEC3_IREGS) && !s2_v4_pairs_fit(s, &d, x) &&
              s2_v4_code(b.sel, true) != S2_V4_CODE_NONE && (opc == SGX2_ISA_OPC_FMUL || !b.neg) &&
              s2_v4_free(s, busy)) {
             struct s2_v4_src run;

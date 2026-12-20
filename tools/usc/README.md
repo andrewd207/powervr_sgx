@@ -24,6 +24,7 @@ programs for the A/B harness; the compiler itself doesn't know the container.
 | `glmark2_corpus.py` | glmark2's shaders as a corpus file (generated from a glmark2 checkout, not committed) |
 | `hw/glt.c`, `hw/uspsub.c`, `hw/hwcmp.py`, `hw/calib.py` | CE5300 board: draw with the DDK's driver running our USPs, against the DDK's own |
 | `tests/gl4es/` | gl4es's Minecraft 1.7.10 shaders (`fpegen.c` runs gl4es's generator) and `mc_run.py` |
+| `tests/iregs/compare.sh` | SGX544: every `sgx2_compiler_test` program with the internal registers forced against none, by value in `usse_sim.py` (the compiler keeps the cheaper, so its own choice hides a wrong internal form). Run it with the `sgx` test suite |
 
 ## Building
 

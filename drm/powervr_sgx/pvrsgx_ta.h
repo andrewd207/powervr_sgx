@@ -65,6 +65,8 @@ struct pvrsgx_ta_ctx {
 	 * began (docs/porting/ta-3d-overlap.md); set by run_job.
 	 */
 	bool live_3d;
+	/** @slot: The DPM state slot its TA runs on is slot 1 (sgx544_ovl_slots 2). */
+	bool slot;
 	/**
 	 * @handover_pending: The TA stage ran (pvrsgx_ta_setup_ta()) and the
 	 * hand-over to the 3D is still to come (pvrsgx_ta_setup_3d()).

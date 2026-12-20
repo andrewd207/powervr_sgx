@@ -1552,6 +1552,41 @@ MODULE_PARM_DESC(sgx544_ovl_load_wait_us, "Bring-up (SGX544 overlap): microsecon
 #define SGX544_OVL_LOAD_WAIT_MAX_US	100000u
 #define SGX544_OVL_LOAD_WAIT_SLACK_US	100u
 
+/*
+ * SGX544 overlap: the DPM's two state slots (ta-3d-single-list.md, section 10). 0x0630's b0
+ * is the slot of the scene being started, b1 the 3D's, b2 the TA's; 0x062c and 0x0674 are
+ * the slots' state pages.
+ * 0 (default): the TA on slot 0, its state moved to slot 1 at the hand-over, b1 left at 0.
+ * 1: the same, and b1 and 0x0674 name slot 1 for the 3D.
+ * 2: the TA on the slot the 3D does not have, no move: the 3D goes on with the TA's slot.
+ */
+static unsigned int pvrsgx_sgx544_ovl_slots;
+module_param_named(sgx544_ovl_slots, pvrsgx_sgx544_ovl_slots, uint, 0444);
+MODULE_PARM_DESC(sgx544_ovl_slots, "SGX544 overlap, on trial: the DPM state slots of the TA and the 3D (default 0: 0x0630 names slot 0 for both; 1: the 3D's is slot 1, where the hand-over moves the state; 2: opposite slots by turns, no move)");
+#define SGX544_OVL_SLOTS_MOVED_VAL	1u
+#define SGX544_OVL_SLOTS_TURNS_VAL	2u
+#define SGX544_TA_DPM_SLOT_3D_FLAG	BIT(1)
+#define SGX544_TA_DPM_SLOT_TA_FLAG	BIT(2)
+#define SGX544_TA_DPM_STATE_PAGE1	0x0674	/* slot 1's state page (0x062c is slot 0's) */
+
+/* 0x0630 at a scene's start: its slot for the TA, the 3D's left as it is. */
+static u32 scene_slot_word(struct pvrsgx_device *sdev, const struct pvrsgx_ta_ctx *ta)
+{
+	u32 v = SGX544_TA_DPM_SLOT_RENDER_VAL;
+
+	if (pvrsgx_sgx544_ovl_slots)
+		v |= sgx_rd(sdev, SGX544_TA_DPM_SLOT) & SGX544_TA_DPM_SLOT_3D_FLAG;
+	if (ta->slot)
+		v |= SGX544_TA_DPM_SLOT_RUN_FLAG | SGX544_TA_DPM_SLOT_TA_FLAG;
+	return v;
+}
+
+static void scene_state_page(struct pvrsgx_device *sdev, const struct pvrsgx_ta_ctx *ta)
+{
+	ta_wr(sdev, ta->slot ? SGX544_TA_DPM_STATE_PAGE1 : SGX544_TA_DPM_STATE_PAGE,
+	      kobj_va(ta->state));
+}
+
 /* Bring-up: check the free list in memory (scene_list_check(), scene_half_log()). */
 static unsigned int pvrsgx_sgx544_ovl_list_check;
 module_param_named(sgx544_ovl_list_check, pvrsgx_sgx544_ovl_list_check, uint, 0644);
@@ -1675,8 +1710,10 @@ static int scene_begin(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 		usleep_range(wait_us, wait_us + SGX544_OVL_LOAD_WAIT_SLACK_US);
 	ta_dpm_log(sdev, "loaded");
 	scene_half_log(sdev, ta, "loaded");
-	ta_wr(sdev, SGX544_TA_DPM_SLOT, SGX544_TA_DPM_SLOT_RENDER_VAL);
-	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
+	ta->slot = pvrsgx_sgx544_ovl_slots == SGX544_OVL_SLOTS_TURNS_VAL &&
+		   !(sgx_rd(sdev, SGX544_TA_DPM_SLOT) & SGX544_TA_DPM_SLOT_3D_FLAG);
+	ta_wr(sdev, SGX544_TA_DPM_SLOT, scene_slot_word(sdev, ta));
+	scene_state_page(sdev, ta);
 	/* The scene's own store and load areas before anything uses them (see above). */
 	scene_area_log(sdev, job, ta);
 	if (READ_ONCE(pvrsgx_sgx544_ta_areas_begin)) {
@@ -1921,7 +1958,7 @@ static int scene_first_clear(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	ta_wr(sdev, SGX544_TA_RGN_REQUESTER, SGX544_TA_RGN_REQUESTER_RUN_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_SLOT,
 	      (sgx_rd(sdev, SGX544_TA_DPM_SLOT) & ~SGX544_TA_DPM_SLOT_RUN_FLAG) |
-	      SGX544_TA_DPM_SLOT_RENDER_VAL);
+	      scene_slot_word(sdev, ta));
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_CLEAR_RUN_VAL);
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_B, SGX544_TA_DPM_CLEAR_RUN_VAL);
 	ta_wr(sdev, SGX544_TA_CLEAR_KICK, SGX544_TA_CLEAR_KICK_CLEAR_VAL);
@@ -2140,7 +2177,7 @@ static int scene_store(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k
 		sgx_wr(sdev, SGX_CR_EVENT_HOST_CLEAR, SGX544_TA_EVENT_STATUS_STORE_DONE_VAL);
 		scene_cores_clear_mask(sdev, SGX544_TA_EVENT_STATUS_STORE_DONE_VAL);
 	}
-	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
+	scene_state_page(sdev, ta);
 	/* sgx544_ta_store_area_early: 0x0634 is this scene's before the state store */
 	if (READ_ONCE(pvrsgx_sgx544_ta_store_area_early)) {
 		ta_wr(sdev, SGX544_TA_DPM_STATE_STORE, scene_area(ta, SGX544_TA_SCENE_DPM_OFF,
@@ -2211,7 +2248,7 @@ static int scene_load(void *priv, const struct pvrsgx_sgx544_ta_scene *s, u32 k)
 	struct pvrsgx_ta_ctx *ta = job->transfer.ta;
 	int err;
 
-	ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE, kobj_va(ta->state));
+	scene_state_page(sdev, ta);
 	ta_wr(sdev, SGX544_TA_DPM_CLEAR_A, SGX544_TA_DPM_LOAD_VAL);
 	err = ta_wait(sdev, SGX_CR_EVENT_STATUS, BIT(SGX544_TA_EVENT_STATUS_LOADED_SHIFT),
 		      SGX544_TA_WAIT_LOAD, pvrsgx_mmu_pd_addr(job->ctx->vm->mmu));
@@ -2289,7 +2326,6 @@ MODULE_PARM_DESC(sgx544_ta_render_dpm, "Bring-up (SGX544): more of the render's 
  * "The hangs"): which phase stopped, and whether the page count, the DPM's slots
  * or the microkernel's own count of events is what it waits on.
  */
-#define SGX544_TA_DPM_STATE_PAGE1	0x0674	/* slot 1's state page (0x062c is slot 0's) */
 /* The microkernel's control block, words (ukernel/cores/sgx544.py, sgx545.py). */
 #define UKCTL_XFER_WORD			0x15	/* the context of the 3D in flight, or 0 */
 #define UKCTL_XR_WAIT_WORD		0x2b	/* b0 the end of the render still to come, b1 the pages freed */
@@ -2386,6 +2422,20 @@ static int scene_dpm_move(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta, 
 	ta_wr(sdev, SGX544_TA_DPM_065C, SGX544_TA_DPM_065C_OFF_VAL);
 	drm_dbg(&sdev->base, "ta: DPM state moved to the 3D\n");
 	return 0;
+}
+
+/* sgx544_ovl_slots: 0x0630 b1 names the slot that has this scene's state, for its 3D. */
+static void scene_slot_3d(struct pvrsgx_device *sdev, const struct pvrsgx_ta_ctx *ta)
+{
+	bool slot1 = ta->slot || pvrsgx_sgx544_ovl_slots == SGX544_OVL_SLOTS_MOVED_VAL;
+	u32 v = sgx_rd(sdev, SGX544_TA_DPM_SLOT);
+
+	if (!pvrsgx_sgx544_ovl_slots)
+		return;
+	if (slot1)
+		ta_wr(sdev, SGX544_TA_DPM_STATE_PAGE1, kobj_va(ta->state));
+	ta_wr(sdev, SGX544_TA_DPM_SLOT, slot1 ? v | SGX544_TA_DPM_SLOT_3D_FLAG :
+						v & ~SGX544_TA_DPM_SLOT_3D_FLAG);
 }
 
 /* b1's steps: 0x063c = 2, committed, and 0x0658 = 1 (with @render_0658). */
@@ -2506,9 +2556,12 @@ static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	u32 rd = READ_ONCE(pvrsgx_sgx544_ta_render_dpm);
 	int err;
 
-	err = scene_dpm_move(sdev, job->transfer.ta, pd);
-	if (err)
-		return err;
+	if (pvrsgx_sgx544_ovl_slots != SGX544_OVL_SLOTS_TURNS_VAL) {
+		err = scene_dpm_move(sdev, job->transfer.ta, pd);
+		if (err)
+			return err;
+	}
+	scene_slot_3d(sdev, job->transfer.ta);
 	if (rd & SGX544_TA_RENDER_DPM_MASTER_FLAG)
 		ta_wr(sdev, SGX544_MASTER_4800, sgx_rd(sdev, SGX544_MASTER_4800) | SGX544_MASTER_4800_B31_FLAG);
 	if (job->transfer.ta->buf_04c0) {

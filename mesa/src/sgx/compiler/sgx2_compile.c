@@ -9864,6 +9864,7 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 #define S2_LDST_AM_VAL_LOCAL     1u       /* l: per-instance scratch on the SGX545; on the SGX544 the
                                              same address for every instance (A2g) */
 #define S2_LDST_SIZE_VAL_DWORD   0u
+#define S2_VS_PROBE_INS_MAX      5u /* s2_vs_probe: limm, ld, wdf, limm, st */
 
 /* a touch's weight for the spill cost: S2_SPILL_LOOP_WEIGHT ^ depth */
 static unsigned
@@ -9966,6 +9967,74 @@ s2_new_ins(struct s2_ctx *s, enum sgx2_isa_opc opc)
 }
 
 static void s2_spill_describe(struct s2_ctx *s, struct sgx_shader *out);
+
+/* the second output of sgx_compile_options.o1_probe, at a pixel program's start */
+static void
+s2_o1_probe(struct s2_ctx *s)
+{
+   struct s2_ins *i = s2_new_ins(s, SGX2_ISA_OPC_LIMM);
+
+   i->in.imm = s->c->opts->o1_probe_value;
+   i->dst = s2_ref(S2_O, 1);
+   s->n_ins++;
+   list_add(&i->link, &s->ins);
+}
+
+/*
+ * The memory probe at a vertex program's start (sgx_compile_options.vs_probe): the words a pixel
+ * task's loads and stores ran with (usse2-isa.md, "Loads and stores from a pixel task"). That a
+ * vertex task takes them is a guess until it has run: nothing but the probe uses this.
+ */
+static void
+s2_vs_probe(struct s2_ctx *s)
+{
+   const struct sgx_compile_options *o = s->c->opts;
+   const bool load = o->vs_probe == SGX_VS_PROBE_LOAD;
+   const struct s2_ref value = s2_vref(s2_new_vreg(s, 1), 0);
+   const struct s2_ref base = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ins *w[S2_VS_PROBE_INS_MAX];
+   unsigned n = 0;
+
+   if (load) {
+      const struct s2_ref from = s2_vref(s2_new_vreg(s, 1), 0);
+
+      w[n] = s2_new_ins(s, SGX2_ISA_OPC_LIMM);
+      w[n]->in.imm = o->vs_probe_src_va;
+      w[n]->in.skipinv = true;
+      w[n++]->dst = from;
+      w[n] = s2_new_ins(s, SGX2_ISA_OPC_LD);
+      w[n]->in.drc = S2_SPILL_DRC;
+      w[n]->src[0] = from;
+      w[n]->src[1] = s2_ref(S2_IMM, 0);
+      w[n]->src[2] = s2_ref(S2_IMM, 0); /* no range: the assembler's unused source */
+      w[n++]->dst = value;
+      w[n] = s2_new_ins(s, SGX2_ISA_OPC_WDF);
+      w[n++]->in.drc = S2_SPILL_DRC;
+   } else {
+      w[n] = s2_new_ins(s, SGX2_ISA_OPC_LIMM);
+      w[n]->in.imm = SGX_VS_PROBE_VALUE;
+      w[n]->in.skipinv = true;
+      w[n++]->dst = value;
+   }
+   w[n] = s2_new_ins(s, SGX2_ISA_OPC_LIMM);
+   w[n]->in.imm = o->vs_probe_va;
+   w[n]->in.skipinv = true;
+   w[n++]->dst = base;
+   w[n] = s2_new_ins(s, SGX2_ISA_OPC_ST);
+   w[n]->src[0] = base;
+   w[n]->src[1] = s2_ref(S2_IMM, 0);
+   w[n++]->src[2] = value;
+   while (n-- > 0) {
+      if (w[n]->in.opc == SGX2_ISA_OPC_LD || w[n]->in.opc == SGX2_ISA_OPC_ST) {
+         w[n]->in.am = S2_LDST_AM_VAL_ABSOLUTE;
+         w[n]->in.size = S2_LDST_SIZE_VAL_DWORD;
+         w[n]->in.rpt = S2_SPILL_RPT;
+         w[n]->in.moe = true;
+      }
+      s->n_ins++;
+      list_add(&w[n]->link, &s->ins);
+   }
+}
 
 /* a spill word's mode: `l` with SGX_SPILL_MODE=l, `a` from a keyed base, else `l` (shared) */
 static unsigned
@@ -12707,6 +12776,10 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
    if (!c->failed)
       s2_wdf_h11(&s);
    s2_time(times, S2_PASS_WAITS, &t);
+   if (!c->failed && c->opts->vs_probe && c->stage == MESA_SHADER_VERTEX)
+      s2_vs_probe(&s);
+   if (!c->failed && c->opts->o1_probe && c->stage == MESA_SHADER_FRAGMENT)
+      s2_o1_probe(&s);
    if (!c->failed)
       s2_allocate(&s);
    /* (one that failed says nothing of the others) */

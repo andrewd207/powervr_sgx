@@ -680,6 +680,7 @@ struct sgx_context {
    struct sgx_query *occlusion;
    bool queries_off, query_pending;
    struct sgxws_bo query_bo;
+   struct sgxws_bo vs_probe_bo; /* SGX_VS_PROBE's guarded buffer (sgx_program.c) */
    uint32_t query_next, *query_seq, query_last;
    /* the render condition (sgx_state.c): its query (NULL when none), the
     * result that skips (inverted) and its mode */

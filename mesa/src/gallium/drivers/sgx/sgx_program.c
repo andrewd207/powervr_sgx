@@ -723,6 +723,73 @@ lower_plane_handle(nir_builder *b, nir_tex_instr *tex, void *data)
  * don't fit in SA go to memory. */
 /* the varying-layout dump's switch (a probe tool, compile_shader) */
 #define SGX_VARY_DUMP_ENV "SGX_VARY_DUMP"
+/*
+ * SGX_VS_PROBE=1 (a store) or 2 (a load, then a store): every USSE2 vertex program begins with a
+ * probe of memory access from a vertex task, in a buffer of the context's own: a page of guard
+ * words, the page the probe uses, a page of guard words.
+ */
+#define SGX_O1_PROBE_ENV    "SGX_O1_PROBE" /* hex: every pixel program also writes it to o1 */
+#define SGX_VS_PROBE_ENV    "SGX_VS_PROBE"
+#define VS_PROBE_PAGE_BYTES 0x1000u
+#define VS_PROBE_BYTES      (3u * VS_PROBE_PAGE_BYTES)
+#define VS_PROBE_DST_BYTES  VS_PROBE_PAGE_BYTES
+#define VS_PROBE_SRC_BYTES  (VS_PROBE_PAGE_BYTES + VS_PROBE_PAGE_BYTES / 2u)
+#define VS_PROBE_GUARD      0xa5a5a5a5u
+#define VS_PROBE_LOADED     0x10ad5eedu /* what the CPU leaves for the load */
+
+static unsigned
+vs_probe_mode(void)
+{
+   const char *v = getenv(SGX_VS_PROBE_ENV);
+
+   return v ? (unsigned)atoi(v) : 0;
+}
+
+void
+sgx_vs_probe_init(struct sgx_context *ctx)
+{
+   struct sgx_screen *screen = sgx_screen(ctx->base.screen);
+
+   if (!vs_probe_mode())
+      return;
+   simple_mtx_lock(&screen->lock);
+   int e = sgxws_bo_alloc(screen->dev, &ctx->vs_probe_bo, SGXWS_MEM_VERTEX, VS_PROBE_BYTES,
+                          VS_PROBE_PAGE_BYTES);
+   simple_mtx_unlock(&screen->lock);
+   if (e) {
+      fprintf(stderr, SGX_VS_PROBE_ENV ": no buffer (%d)\n", e);
+      return;
+   }
+   for (unsigned k = 0; k < VS_PROBE_BYTES / 4; k++)
+      ctx->vs_probe_bo.map[k] = VS_PROBE_GUARD;
+   ctx->vs_probe_bo.map[VS_PROBE_SRC_BYTES / 4] = VS_PROBE_LOADED;
+   fprintf(stderr, SGX_VS_PROBE_ENV "=%u: buffer at 0x%08x\n", vs_probe_mode(), ctx->vs_probe_bo.va);
+}
+
+void
+sgx_vs_probe_fini(struct sgx_context *ctx)
+{
+   struct sgx_screen *screen = sgx_screen(ctx->base.screen);
+   unsigned changed = 0;
+
+   if (!sgxws_bo_valid(&ctx->vs_probe_bo))
+      return;
+   for (unsigned k = 0; k < VS_PROBE_BYTES / 4; k++) {
+      const uint32_t was = k == VS_PROBE_SRC_BYTES / 4 ? VS_PROBE_LOADED : VS_PROBE_GUARD;
+      const uint32_t now = ctx->vs_probe_bo.map[k];
+
+      if (now != was) {
+         fprintf(stderr, SGX_VS_PROBE_ENV ": +0x%04x 0x%08x -> 0x%08x%s\n", k * 4, was, now,
+                 k * 4 == VS_PROBE_DST_BYTES ? " (the store's dword)" : "");
+         changed++;
+      }
+   }
+   fprintf(stderr, SGX_VS_PROBE_ENV ": %u dwords changed\n", changed);
+   simple_mtx_lock(&screen->lock);
+   sgxws_bo_free(screen->dev, &ctx->vs_probe_bo);
+   simple_mtx_unlock(&screen->lock);
+}
+
 /* SGX_DISCARD=0: the SGX544 compiles no fragment discard */
 #define SGX_DISCARD_ENV "SGX_DISCARD"
 
@@ -6971,6 +7038,15 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        * scene. That was the driver's: a program whose compile for the draw failed was drawn at the
        * next draw as it was first compiled, with texture state words of 0. usse2_specialize) */
       opts.no_discard = !sgx_usse2_discard_on();
+      if (getenv(SGX_O1_PROBE_ENV)) {
+         opts.o1_probe = true;
+         opts.o1_probe_value = (uint32_t)strtoul(getenv(SGX_O1_PROBE_ENV), NULL, 16);
+      }
+      if (sgxws_bo_valid(&ctx->vs_probe_bo)) {
+         opts.vs_probe = vs_probe_mode();
+         opts.vs_probe_va = ctx->vs_probe_bo.va + VS_PROBE_DST_BYTES;
+         opts.vs_probe_src_va = ctx->vs_probe_bo.va + VS_PROBE_SRC_BYTES;
+      }
       /* the draw's uniform values as immediates (usse2_spec) */
       opts.uniform_immediates = true;
       opts.uniform_values = ctx->usse2_spec.values;

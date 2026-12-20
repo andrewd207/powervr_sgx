@@ -144,15 +144,15 @@ image offline; `stores.py sgx544` prints the loads and stores each handler
 makes in one task (the fact sheet, "Ten memory operations per event task"):
 with `EVENT_EMIT` the event task makes none and the worker is not limited.
 
-**Which assembler.** The SGX544 images in use (md5 90bcc527, 8136e31a) are built with an
-`sgx2-asm` of 2026-12-11. One from f596583e (2026-12-14) or later refuses today's source, with
-"this field counts register pairs: r5 is odd" for `test.and.eq p0, r5, r5` and many like it.
-The sources of `test` in bank r are pair numbers, field n for r(2n)
-(`docs/porting/cores/usse2-isa.md`). The older assembler writes the register's own number into the
-field, so by that reading its `test` of r5 looks at r10, and its `test` of an even register at
-the wrong one too, without a message. What that means for the branches of the images in use
-hasn't been checked. To build with a later assembler, every register a `test` reads has to be
-even. That changes the image, so it needs the board tests again.
+**Which assembler.** The SGX544 images in use (md5 90bcc527, 8136e31a) were first built with an
+`sgx2-asm` of 2026-12-11. From f596583e (2026-12-14) on the assembler took every `test` to
+count register pairs and refused odd registers; an image built from source changed to suit it
+would have tested the wrong registers. The hardware counts pairs for the float ops alone
+(`docs/porting/cores/usse2-isa.md`, "Register numbering by class"; `UK_TEST_PROBE=1` builds the
+image that asks it). With the rule corrected the current assembler builds both images again,
+byte for byte, from this source, with
+`UK_XFER_CONST_DROP=0x63c,0x480 UK_TA_FINISH_GUARD=1 UK_USSE2_GUESS=idf`, and for 8136e31a
+`UK_HOST_TA_EVENTS=1`, packed with features 0x82 and 0x182.
 
 For the first transfers (the plan's stage 6) the SGX544 image's cache waits are
 bounded (`WAIT_BOUND`): a wait that gives up leaves its number (the `_waitN`

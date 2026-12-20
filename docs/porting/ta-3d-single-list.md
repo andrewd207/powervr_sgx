@@ -188,8 +188,8 @@ own name.
 **The baseline.** The installed image (md5 90bcc527) was rebuilt byte for byte: today's source
 with `UK_XFER_CONST_DROP=0x63c,0x480 UK_TA_FINISH_GUARD=1 UK_USSE2_GUESS=idf`, packed with
 features 0x82 (the build's own 0xc2 also names the cache invalidate), and the sgx2-asm of
-2026-12-11. Later assemblers refuse register-pair tests with an odd register, which the
-microkernel's source has.
+2026-12-11. The assemblers from 2026-12-14 to the fix of 2026-12-20 refuse the integer tests of odd registers that the
+microkernel's source has (ukernel/README.md, "Which assembler").
 
 **It isn't enough beside a TA.** Serial and unforced overlap are right, and so are forced waits
 of 1, 2, 3, 4, 6, 7, 8, 10, 12 and 15 ms (one run each). With 5 ms the release lands in the

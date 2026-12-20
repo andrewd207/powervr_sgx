@@ -5980,6 +5980,46 @@ srcb_component(const struct sgx2_isa_instr *in, unsigned lane)
           (l19_21 & SEL_LOW_MASK) << SEL_HIGH_SHIFT;
 }
 
+#define C01_H11_FIRST_DIGIT '4' /* h9_11 4 to 7: its top bit, h11, is set */
+#define INSTR_LINE_WORDS 8u
+
+/* whether a line of text() keeps the task from being descheduled after it: nosched, or h11 in
+ * classes 0x01 (h9_11) and 0x03 */
+static bool
+line_is_held(const std::string &l)
+{
+   const size_t h = l.find("h9_11=");
+   return l.find("nosched") != std::string::npos || l.find("h11=1") != std::string::npos ||
+          (h != std::string::npos && l[h + strlen("h9_11=")] >= C01_H11_FIRST_DIGIT);
+}
+
+/* the internal-register writes of text(), each of which must follow a held word (or start the
+ * program). A movi has no such bit: one may come before, unless the write ends a line */
+static unsigned
+internal_writes_held(const std::string &s)
+{
+   std::string before;
+   unsigned writes = 0, word = 0;
+   for (size_t at = 0; at < s.size();) {
+      const size_t end = s.find('\n', at);
+      const std::string l = s.substr(at, end - at);
+      const size_t sp = l.find(' ');
+      at = end + 1;
+      if (sp != std::string::npos && (l.compare(sp, strlen(" r120"), " r120") == 0 ||
+                                      l.compare(sp, strlen(" r122"), " r122") == 0 ||
+                                      l.compare(sp, strlen(" r124"), " r124") == 0)) {
+         const bool ends_line = word % INSTR_LINE_WORDS == INSTR_LINE_WORDS - 1;
+         writes++;
+         EXPECT_TRUE(before.empty() || before.find("fa440700") == 0 || line_is_held(before) ||
+                     (before.find("movi") == 0 && !ends_line))
+            << before << "\n" << l << "\nin\n" << s;
+      }
+      before = l;
+      word++;
+   }
+   return writes;
+}
+
 class sgx2_iregs_order_test : public sgx2_compile_test {
  protected:
    nir_def *factor(const struct chain_factor *f, nir_def *v)
@@ -6200,7 +6240,7 @@ void sgx2_iregs_chain_test::chain()
    }
    colour(p);
    ASSERT_TRUE(compile()) << out.log;
-   text();
+   internal_writes_held(text());
 }
 
 TEST_P(sgx2_iregs_chain_test, compiles)
@@ -6230,4 +6270,30 @@ TEST_F(sgx2_iregs_order_test, scalar_conversion_as_the_driver_compiles_it)
    driver_options();
    product(f);
    expect_order();
+}
+
+/* dEQP-GLES2 shaders.functions.misc.multi_arg_int_fragment as the driver compiles it: the
+ * uniform it compares with is specialised, an immediate. Its first internal write followed a
+ * pair word without nosched and was the last of an eight-word line: wrong on the tablet */
+#define MULTI_ARG_SCALE 1.0025f
+#define MULTI_ARG_REF -3
+TEST_F(sgx2_iregs_order_test, the_word_before_an_internal_write_is_held)
+{
+   extra_opts.debug2 |= SGX_DBG2_IREGS_KEEP;
+   driver_options();
+   nir_def *v = nir_load_var(&b, varying("v", COLOUR_COMPS, VARYING_SLOT_VAR0));
+   nir_def *i = nir_f2i32(&b, nir_fmul_imm(&b, v, MULTI_ARG_SCALE));
+   nir_def *two = nir_iadd(&b, nir_swizzle(&b, i, (unsigned[]){1, 0, 2, 3}, COLOUR_COMPS),
+                           nir_swizzle(&b, i, (unsigned[]){3, 2, 1, 0}, COLOUR_COMPS));
+   nir_def *sums[2];
+   for (unsigned k = 0; k < ARRAY_SIZE(sums); k++) {
+      nir_def *x = k ? i : two;
+      sums[k] = nir_iadd(&b, nir_iadd(&b, nir_channel(&b, x, 0), nir_channel(&b, x, 1)),
+                         nir_iadd(&b, nir_channel(&b, x, 2), nir_channel(&b, x, 3)));
+   }
+   nir_def *same = nir_b2f32(&b, nir_ieq_imm(&b, nir_isub(&b, sums[1], sums[0]), MULTI_ARG_REF));
+   colour(nir_vec4(&b, same, same, same, nir_imm_float(&b, 1.0f)));
+   ASSERT_TRUE(compile()) << out.log;
+   const std::string s = text();
+   EXPECT_GT(internal_writes_held(s), 0u) << s;
 }

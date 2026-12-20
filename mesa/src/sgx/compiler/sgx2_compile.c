@@ -8155,6 +8155,49 @@ s2_ireg_move_out(struct s2_ins **arr, unsigned w, unsigned x, unsigned r)
    return true;
 }
 
+/* A movi has no nosched bit to hold the word before a four-lane write, so where such a write would
+ * end an instruction line the movi run before it starts the next line instead, after nops. (The
+ * places are s2_emit's: the program start, then a word each, and the kill before the feedback
+ * nop.) */
+#define S2_INSTR_LINE_WORDS 8u /* 64 bytes */
+#define S2_FRAG_START_WORDS 1u /* fa440700 */
+
+static bool
+s2_is_ireg_movi(const struct s2_ins *i)
+{
+   return i->kind == S2_INS_ALU && i->in.opc == SGX2_ISA_OPC_VMOV && i->dst.file == S2_I;
+}
+
+static void
+s2_ireg_movi_lines(struct s2_ctx *s)
+{
+   unsigned at = S2_FRAG_START_WORDS, run = 0; /* run: the movis just before this word */
+   struct s2_ins *first = NULL;
+
+   list_for_each_entry_safe (struct s2_ins, i, &s->ins, link) {
+      if (i->kind == S2_INS_LABEL)
+         continue;
+      if (s2_is_ireg_movi(i)) {
+         if (!run++)
+            first = i;
+         at++;
+         continue;
+      }
+      if (run && i->kind == S2_INS_ALU && i->dst.file == S2_I &&
+          at % S2_INSTR_LINE_WORDS == S2_INSTR_LINE_WORDS - 1) {
+         for (unsigned k = 0; k <= run; k++) {
+            struct s2_ins *nop = s2_add(s, SGX2_ISA_OPC_NOP);
+            nop->in.nosched = true;
+            list_del(&nop->link);
+            list_addtail(&nop->link, &first->link);
+         }
+         at += run + 1;
+      }
+      run = 0;
+      at += i->feedback && s->discards ? 2 : 1;
+   }
+}
+
 static void
 s2_ireg_nosched(struct s2_ctx *s)
 {
@@ -8203,6 +8246,23 @@ s2_ireg_nosched(struct s2_ctx *s)
       for (unsigned k = ip; k < last; k++)
          hold[k] = true;
    }
+   /* and the word in front of a write. The tablet (research/runs-2026-12-19/iregfix2) lost the
+    * value of a write that was the last word of an eight-word line (64 bytes) though the write
+    * itself carried h11, when the word before it had no nosched; the same words one place on,
+    * or with h11 on the word before, were right. The bit costs nothing, so it is set wherever
+    * the write lands; a word with no such bit gets a nop that has it */
+   for (ip = 1; chains && ip < n; ip++) {
+      if (arr[ip]->kind != S2_INS_ALU || arr[ip]->dst.file != S2_I || hold[ip - 1])
+         continue;
+      if (arr[ip - 1]->kind == S2_INS_ALU && s2_has_nosched_bit(arr[ip - 1]->in.opc)) {
+         hold[ip - 1] = true;
+         continue;
+      }
+      struct s2_ins *nop = s2_add(s, SGX2_ISA_OPC_NOP);
+      nop->in.nosched = true;
+      list_del(&nop->link);
+      list_addtail(&nop->link, &arr[ip]->link);
+   }
    for (ip = 0; ip < n; ip++) {
       struct s2_ins *i = arr[ip];
       if (!hold[ip] || i->kind != S2_INS_ALU || !s2_has_nosched_bit(i->in.opc))
@@ -8220,6 +8280,8 @@ s2_ireg_nosched(struct s2_ctx *s)
          break;
       }
    }
+   if (chains)
+      s2_ireg_movi_lines(s);
 }
 
 /* ------------------------------------------------------------------------

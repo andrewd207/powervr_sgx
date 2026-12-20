@@ -732,6 +732,46 @@ On the tablet with the fix as the default (f1, `res-f1`): idx11 11 / 11; sm_jell
 21 FPS and desktop blur 28 FPS (jg2: 19-21 and 24-28); a sample of 12 stencil, 12 clipping,
 12 points-and-lines and 12 indexing passes 48 / 48. No time-out, reset or fault.
 
+### The word before an internal write at a line end (2026-12-20)
+
+dEQP-GLES2 `shaders.functions.misc.multi_arg_int_fragment` still failed with the rule above, and
+passed with `noiregs`, `nosecsa` or `nopairlayout`. The simulator gives the right value for the
+tablet's exact words, so the fault is one of scheduling. The words at fault:
+
+    fsub r2, r6, r2                          no nosched
+    fmul r120, b3_0, pa0 [h9_11=7 h14=0]     the first internal write, h11 set
+
+The program with the first internal write moved by nops, or the word before it changed
+(`research/runs-2026-12-19/iregfix2`, the internal form forced):
+
+| the write's word | word before | result |
+|---|---|---|
+| 15 | `fsub`, no nosched | wrong |
+| 15 | `fsub` with h11 | right |
+| 16, 17, 19 | `fsub`, no nosched | right |
+| 16 | a nop, a move or an `fma` put between | right |
+| 23 | `fsub`, no nosched | wrong |
+| 30 | `fsub`, no nosched | right |
+| 31 | `fsub`, no nosched | wrong |
+| 31 | an `fma` (no such bit) | wrong |
+| 31 | `fsub` with h11 | right |
+
+So the value is lost when the write is the last of an eight-word line (64 bytes, counted from the
+program's start) and the word before it has no nosched, though the write has it. One reading is
+that the bit takes effect a word late, so that the word before is what holds the task over the
+line's end (**guess**). The other switches passed because they changed the write's place.
+
+`s2_ireg_nosched` now sets the bit on the word before every internal write of a chain program,
+wherever it lands; a word with no such bit gets a `nop [nosched]` after it. A movi staging an
+operand has no bit and is not parted from its reader: where a four-lane write after a movi run
+would end a line, nops put the run at the start of the next line (`s2_ireg_movi_lines`; by the
+rule, not seen on the tablet). `usse_sim.py` reports such a write (`ireg_line_end_hazards`,
+`--hazards`), and `tools/usc/tests/iregs/compare.sh` fails on one. On the compiler before this
+change it flags the multi_arg_int program and 7 of the random chains.
+
+**Open**: whether a movi run staging a dot or an `fmad4` in a program without chains, or the
+vertex movi of usse2-isa.md, loses its value in the same place.
+
 ### A dependent texel as the colour with constant channels (2026-12-19)
 
 `gl_FragColor = vec4(texture2D(s, coord).rgb, 0.6)` after a dependent read (sm_jelly's

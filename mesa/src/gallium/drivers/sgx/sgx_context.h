@@ -854,7 +854,7 @@ sgx_so_target(struct pipe_stream_output_target *t)
 struct sgx_query;
 /* the active occlusion query's register for a draw (sgxws_state.vis), and
  * whether its fragment program discards (the ISP doesn't count those) */
-uint8_t sgx_vis_draw(struct sgx_context *ctx, bool discards);
+uint16_t sgx_vis_draw(struct sgx_context *ctx, bool discards);
 
 /* the blend state's render target for the pass being drawn (rt_index) */
 static inline unsigned

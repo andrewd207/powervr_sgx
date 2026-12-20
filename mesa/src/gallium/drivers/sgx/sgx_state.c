@@ -648,12 +648,15 @@ sgx_texture_barrier(struct pipe_context *pctx, unsigned flags)
  */
 #define SGX_QUERY_SLOTS 4096
 
+#define SGX544_PROBE_VIS_INDEX_MAX 4095u
+
 struct sgx_query {
    unsigned type;
    /* the counters: its visibility register, its first and last frame,
     * whether one of its draws discarded (the ISP counts none of those) and
     * what those draws covered (the floor it then reports) */
    unsigned reg;
+   int probe_index; /* the result word its draws name instead, or -1 (probe_vis_index) */
    uint32_t seq_lo, seq_hi;
    bool vis, active, discards;
    uint64_t discarded_samples;
@@ -748,6 +751,30 @@ vis_reg(struct sgx_context *ctx)
    return 0;
 }
 
+/* Bring-up, SGX544: SGX544_PROBE_VIS_INDEX=N,N,...: the process's queries, in the order they begin,
+ * name these result words instead (their own results then mean nothing): how many indices the
+ * hardware takes, with the module's probe_vis_log. -1: the query's own register */
+static int
+probe_vis_index(const struct sgx_screen *screen)
+{
+   static const char *next;
+   static bool begun;
+   char *end;
+   long v;
+
+   if (screen->core->usse != SGX_USSE2)
+      return -1;
+   if (!begun) {
+      next = debug_get_option("SGX544_PROBE_VIS_INDEX", NULL);
+      begun = true;
+   }
+   if (!next || !*next)
+      return -1;
+   v = strtol(next, &end, 0);
+   next = *end == ',' ? end + 1 : "";
+   return v >= 0 && v <= (long)SGX544_PROBE_VIS_INDEX_MAX ? (int)v : -1;
+}
+
 static bool
 sgx_begin_query(struct pipe_context *pctx, struct pipe_query *pq)
 {
@@ -763,7 +790,9 @@ sgx_begin_query(struct pipe_context *pctx, struct pipe_query *pq)
    q->discards = false;
    q->discarded_samples = 0;
    q->vis = sgx_vis_counters(screen);
+   q->probe_index = -1;
    if (q->vis) {
+      q->probe_index = probe_vis_index(screen);
       q->reg = vis_reg(ctx);
       q->seq_lo = q->seq_hi = sgxws_next_seq(ctx->hw);
       q->active = true;
@@ -818,7 +847,7 @@ sgx_end_query(struct pipe_context *pctx, struct pipe_query *pq)
    return true;
 }
 
-uint8_t
+uint16_t
 sgx_vis_draw(struct sgx_context *ctx, bool discards)
 {
    struct sgx_query *q = ctx->occlusion;
@@ -838,7 +867,7 @@ sgx_vis_draw(struct sgx_context *ctx, bool discards)
                                         MAX2(fb->height, 1) *
                                         MAX2(fb->samples, 1));
    }
-   return 1 + q->reg;
+   return 1 + (q->probe_index >= 0 ? (unsigned)q->probe_index : q->reg);
 }
 
 uint32_t

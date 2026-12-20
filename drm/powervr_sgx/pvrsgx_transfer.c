@@ -907,6 +907,38 @@ bool pvrsgx_transfer_sgx544_vis(void)
 	return READ_ONCE(pvrsgx_sgx544_vis);
 }
 
+/*
+ * Bring-up (SGX544): with probe_vis_log every render takes all of the context's result pages as one
+ * buffer, filled with a guard pattern, and the words that changed are logged after it, for a draw
+ * that names an index past the ones seen (Mesa's SGX544_PROBE_VIS_INDEX). The clients' results
+ * mean nothing then. One render at a time (sgx544_overlap=0).
+ */
+#define SGX544_VIS_PROBE_WORDS	(PVRSGX_SGX544_VIS_PAGES * PVRSGX_SGX544_VIS_PAGE_BYTES / sizeof(u32))
+#define SGX544_VIS_PROBE_GUARD_VAL	0xa5a5a5a5u
+#define SGX544_VIS_PROBE_LOG_WORDS	16u
+#if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
+static bool probe_vis_log;
+module_param(probe_vis_log, bool, 0444);
+MODULE_PARM_DESC(probe_vis_log, "Bring-up (SGX544): fill the occlusion-query results with a guard pattern before each render and log the words it changed (default 0)");
+#else
+static const bool probe_vis_log;
+#endif
+
+static void sgx544_vis_probe_log(const struct pvrsgx_job *job)
+{
+	const u32 *w = kobj_cpu(job->ctx->transfer->vis);
+	u32 changed = 0;
+
+	for (u32 i = 0; i < SGX544_VIS_PROBE_WORDS; i++) {
+		if (w[i] == SGX544_VIS_PROBE_GUARD_VAL)
+			continue;
+		if (changed++ < SGX544_VIS_PROBE_LOG_WORDS)
+			drm_info(&job->ctx->sdev->base, "vis probe: word %u = 0x%08x\n", i, w[i]);
+	}
+	drm_info(&job->ctx->sdev->base, "vis probe: %u of %u words changed\n", changed,
+		 (u32)SGX544_VIS_PROBE_WORDS);
+}
+
 static u32 *sgx544_vis_page(const struct pvrsgx_job *job)
 {
 	return (u32 *)kobj_cpu(job->ctx->transfer->vis) +
@@ -926,8 +958,13 @@ static void sgx544_vis_setup(struct pvrsgx_job *job)
 
 	if (!x->vis)
 		return;
-	job->transfer.vis_page = x->vis_next++ % PVRSGX_SGX544_VIS_PAGES;
-	memset(sgx544_vis_page(job), 0, PVRSGX_SGX544_VIS_PAGE_BYTES);
+	if (probe_vis_log) {
+		job->transfer.vis_page = 0;
+		memset32(kobj_cpu(x->vis), SGX544_VIS_PROBE_GUARD_VAL, SGX544_VIS_PROBE_WORDS);
+	} else {
+		job->transfer.vis_page = x->vis_next++ % PVRSGX_SGX544_VIS_PAGES;
+		memset(sgx544_vis_page(job), 0, PVRSGX_SGX544_VIS_PAGE_BYTES);
+	}
 	/* Cleared in memory before the render that writes it starts. */
 	wmb();
 	va = kobj_va(x->vis) + job->transfer.vis_page * PVRSGX_SGX544_VIS_PAGE_BYTES;
@@ -937,6 +974,8 @@ static void sgx544_vis_setup(struct pvrsgx_job *job)
 
 void pvrsgx_transfer_sgx544_vis_read(const struct pvrsgx_job *job, u32 *counts)
 {
+	if (probe_vis_log)
+		sgx544_vis_probe_log(job);
 	memcpy(counts, sgx544_vis_page(job), PVRSGX_VIS_COUNTERS * sizeof(*counts));
 }
 

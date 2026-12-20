@@ -42,6 +42,10 @@
  *   pounits   prints how far a unit of glPolygonOffset moves a flat quad, in float32 steps, at four
  *             depths; never fails
  *
+ *   visindex  one visible quad in a query of its own, a render each, for SGX544_PROBE_VIS_INDEX and the
+ *             module's probe_vis_log (the results are in dmesg); never fails
+ *   viscost   prints the time of a frame of 8 draws with no query, one around them all and one each,
+ *             small draws and full ones; never fails
  *   miplevel  the mip level a read takes, every level its own grey, as the texels a pixel grow by an
  *             eighth of a level a step: plain, at a computed coordinate, projected, and with biases,
  *             of a 2D texture and a cube map. Prints each read's levels; a step within a quarter of a
@@ -66,6 +70,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define G21_EGL_PLATFORM_SURFACELESS 0x31DD /* EGL_PLATFORM_SURFACELESS_MESA */
@@ -101,6 +106,9 @@
 #define G21_ZLSFLAT_NEAR_Z -0.5f
 #define G21_PO_DEPTH 0.5f
 #define G21_QUERIES      20   /* in one frame: past the winsys's 8 result words, twice */
+#define G21_VC_DRAWS     8u   /* the cost case: a query each is the winsys's 8 result words */
+#define G21_VC_WARMUP    20
+#define G21_VC_FRAMES    200
 #define G21_QUERY_POLLS  2000 /* 1 ms apart */
 #define G21_PU_MAX_STEPS (1l << 20) /* the largest shift tried, in float32 steps at the depth */
 #define G21_PO_SLOPE 0.0625f /* over a cell */
@@ -235,6 +243,7 @@
    X(void, glUseProgram, (GLuint))                                                             \
    X(GLint, glGetUniformLocation, (GLuint, const GLchar *))                                    \
    X(void, glUniform1i, (GLint, GLint))                                                        \
+   X(void, glGetQueryiv, (GLenum, GLenum, GLint *))                                            \
    X(void, glUniform1f, (GLint, GLfloat))                                                      \
    X(void, glVertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *))   \
    X(void, glEnableVertexAttribArray, (GLuint))
@@ -1026,7 +1035,15 @@ case_query(void)
 {
    static const GLenum target[2] = {GL_SAMPLES_PASSED, GL_ANY_SAMPLES_PASSED};
    GLuint q[G21_QUERIES], ready = 0;
+   GLint bits[2] = {-1, -1};
 
+   /* the hardware does not count: no bits for a count, and one for whether any passed */
+   p_glGetQueryiv(GL_SAMPLES_PASSED, GL_QUERY_COUNTER_BITS, &bits[0]);
+   p_glGetQueryiv(GL_ANY_SAMPLES_PASSED, GL_QUERY_COUNTER_BITS, &bits[1]);
+   if (bits[0] != 0 || bits[1] != 1) {
+      printf("query: %d and %d counter bits, want 0 and 1\n", bits[0], bits[1]);
+      bad_cells++;
+   }
    p_glEnable(GL_DEPTH_TEST);
    p_glDepthFunc(GL_LESS);
    p_glClearColor(0, 0, 0, 1);
@@ -1092,6 +1109,70 @@ case_query(void)
       }
       p_glDeleteQueries(G21_QUERIES, q);
    }
+   p_glDisable(GL_DEPTH_TEST);
+   return 1;
+}
+
+static int
+case_visindex(void)
+{
+   GLuint q[G21_QUERIES];
+
+   p_glGenQueries(G21_QUERIES, q);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   for (unsigned n = 0; n < G21_QUERIES; n++) {
+      p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      p_glBeginQuery(GL_ANY_SAMPLES_PASSED, q[n]);
+      query_quads(0, 1, 0.5f);
+      p_glEndQuery(GL_ANY_SAMPLES_PASSED);
+      p_glFinish();
+   }
+   p_glDisable(GL_DEPTH_TEST);
+   return 1;
+}
+
+/* the time of a frame, waited for, in microseconds: G21_VC_DRAWS draws of cells k0 to k1 - 1, with a
+ * query around every per_query of them (0: none) */
+static double
+viscost_us(unsigned k0, unsigned k1, unsigned per_query, const GLuint *q)
+{
+   struct timespec a, b;
+
+   for (unsigned f = 0; f < G21_VC_WARMUP + G21_VC_FRAMES; f++) {
+      if (f == G21_VC_WARMUP)
+         clock_gettime(CLOCK_MONOTONIC, &a);
+      p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      for (unsigned n = 0; n < G21_VC_DRAWS; n++) {
+         if (per_query && n % per_query == 0)
+            p_glBeginQuery(GL_ANY_SAMPLES_PASSED, q[n / per_query]);
+         query_quads(k0, k1, 0.9f - 0.1f * n);
+         if (per_query && n % per_query == per_query - 1)
+            p_glEndQuery(GL_ANY_SAMPLES_PASSED);
+      }
+      p_glFinish();
+   }
+   clock_gettime(CLOCK_MONOTONIC, &b);
+   return ((b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) * 1e-3) / G21_VC_FRAMES;
+}
+
+static int
+case_viscost(void)
+{
+   GLuint q[G21_VC_DRAWS];
+
+   p_glGenQueries(G21_VC_DRAWS, q);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   /* each set twice, so that the spread shows */
+   for (unsigned pass = 0; pass < 2; pass++)
+      for (unsigned full = 0; full < 2; full++) {
+         const unsigned k1 = full ? G21_CELLS : 1;
+
+         printf("VISCOST %s: no query %.1f us, one %.1f us, %u %.1f us\n", full ? "full draws" : "quarter draws",
+                viscost_us(0, k1, 0, q), viscost_us(0, k1, G21_VC_DRAWS, q), G21_VC_DRAWS,
+                viscost_us(0, k1, 1, q));
+      }
    p_glDisable(GL_DEPTH_TEST);
    return 1;
 }
@@ -1945,6 +2026,10 @@ main(int argc, char **argv)
       ran = case_depthtex();
    else if (!strcmp(c, "depthrt"))
       ran = case_depthrt();
+   else if (!strcmp(c, "visindex"))
+      ran = case_visindex();
+   else if (!strcmp(c, "viscost"))
+      ran = case_viscost();
    else if (!strcmp(c, "miplevel"))
       ran = case_miplevel();
    else if (!strcmp(c, "shadow"))
@@ -1988,7 +2073,7 @@ main(int argc, char **argv)
    else if (!strcmp(c, "pointcoord"))
       ran = case_pointcoord();
    else {
-      fprintf(stderr, "cases: version quads depthtex depthrt miplevel shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
+      fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
                       "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }

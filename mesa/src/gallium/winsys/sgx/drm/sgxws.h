@@ -425,7 +425,7 @@ struct sgxws_state {
    /* occlusion queries: 0, or 1 + the ISP visibility register (0-7) the
     * draw's visible samples are counted in (ISPB VISTEST and VISREG); the
     * frame's counters reach sgxws_vis_counts(sgxws_vis_slot()) */
-   uint8_t vis;
+   uint16_t vis;
 };
 
 #define SGXWS_MAX_INDICES 0xffff

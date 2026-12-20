@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "util/os_time.h"
 #include "util/half_float.h"
 #include "util/hash_table.h"
 #include "util/ralloc.h"
@@ -8630,6 +8631,7 @@ sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
    c->debug = debug_get_option_sgx_debug() | opts->debug;
    c->debug2 = debug_get_option_sgx_debug2() | opts->debug2;
    c->nir = nir;
+   c->start_ns = os_time_get_nano();
    c->opts = opts;
    c->vary = vary;
    /* USSE2 (the SGX544): a set of an odd number of components is laid out

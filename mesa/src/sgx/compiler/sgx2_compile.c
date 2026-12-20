@@ -46,7 +46,9 @@
 
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "nir.h"
@@ -11389,10 +11391,47 @@ s2_iregs_on(struct sgx_ctx *c)
    return c->opts->iregs || sgx_debug(c, SGX_DBG_IREGS) || !sgx_debug(c, SGX_DBG_NO_IREGS);
 }
 
+/*
+ * SGX_COMPILE_TIMES=1: each compile's time on stderr, the lowering, the selections it made and
+ * each of their passes, in microseconds.
+ */
+enum s2_pass {
+   S2_PASS_PLAN,
+   S2_PASS_EMIT,
+   S2_PASS_SCHEDULE,
+   S2_PASS_COALESCE,
+   S2_PASS_LATE,
+   S2_PASS_WAITS,
+   S2_PASS_ALLOCATE,
+   S2_PASS_FINISH,
+   S2_PASS_COUNT,
+};
+#define S2_NS_PER_US 1000u
+
+struct s2_times {
+   uint64_t ns[S2_PASS_COUNT];
+   unsigned tries;
+};
+
+/* the time since *t goes to a pass, and *t moves on */
+static void
+s2_time(struct s2_times *times, enum s2_pass pass, int64_t *t)
+{
+   if (!times)
+      return;
+   const int64_t now = os_time_get_nano();
+   times->ns[pass] += now - *t;
+   *t = now;
+}
+
 static int
-s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
+s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
+               struct s2_times *times)
 {
    struct s2_ctx s = {.c = c, .lean = lean};
+   int64_t t = times ? os_time_get_nano() : 0;
+   if (times)
+      times->tries++;
    /* (sec_sa: the draw's secondary fills the sa the pair classes read, sgx2_compile_lowered) */
    s.pair_sa = c->opts->pair_sa || sgx_debug(c, SGX_DBG_PAIR_SA) || c->sec_sa;
    s.iregs = s2_iregs_on(c) && !(lean & S2_LEAN_NO_IREGS_FLAG);
@@ -11444,26 +11483,35 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean)
    s2_plan_pds_merge(&s, impl);
    s2_plan_layouts(&s, impl);
    s2_plan_iregs(&s, impl);
+   s2_time(times, S2_PASS_PLAN, &t);
    s2_emit_cf_list(&s, &impl->body);
    if (!c->failed)
       s2_emit_colour(&s);
+   s2_time(times, S2_PASS_EMIT, &t);
    if (!c->failed)
       s2_schedule(&s);
+   s2_time(times, S2_PASS_SCHEDULE, &t);
    if (!c->failed)
       s2_coalesce_copies(&s);
+   s2_time(times, S2_PASS_COALESCE, &t);
    if (!c->failed)
       s2_late_again(&s);
+   s2_time(times, S2_PASS_LATE, &t);
    if (!c->failed)
       s2_sink_wdf(&s);
    if (!c->failed)
       s2_ireg_nosched(&s);
    if (!c->failed)
       s2_wdf_h11(&s);
+   s2_time(times, S2_PASS_WAITS, &t);
    if (!c->failed)
       s2_allocate(&s);
+   s2_time(times, S2_PASS_ALLOCATE, &t);
    if (c->failed)
       return -1;
-   return s2_finish(&s, out);
+   const int ret = s2_finish(&s, out);
+   s2_time(times, S2_PASS_FINISH, &t);
+   return ret;
 }
 
 /*
@@ -11619,8 +11667,8 @@ s2_plan_sec_sa(struct sgx_ctx *c)
    c->sec_lit_max = budget - c->n_hoist_sa;
 }
 
-int
-sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
+static int
+s2_compile_tries(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times *times)
 {
    static const unsigned leans[] = {
       S2_LEAN_SHORT_REUSE_FLAG,
@@ -11632,7 +11680,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
    const struct sgx_shader in = *out;
    size_t log_len0 = c->log ? strlen(c->log) : 0;
 
-   int ret = s2_compile_try(c, out, 0);
+   int ret = s2_compile_try(c, out, 0, times);
    /* iregs: the program without them too, the better kept */
    if (c->stage == MESA_SHADER_FRAGMENT && s2_iregs_on(c) &&
        !(sgx_debug2(c, SGX_DBG2_IREGS_KEEP) && !ret && !c->failed)) {
@@ -11643,7 +11691,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
          c->log[log_len0] = '\0';
          c->log_len = log_len0;
       }
-      int ret2 = s2_compile_try(c, &alt, S2_LEAN_NO_IREGS_FLAG);
+      int ret2 = s2_compile_try(c, &alt, S2_LEAN_NO_IREGS_FLAG, times);
       if (!ret2 && !c->failed && (failed || s2_better(c, &alt, out))) {
          if (!failed) {
             free(out->code);
@@ -11665,7 +11713,7 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
    for (unsigned k = 0; k < ARRAY_SIZE(leans); k++) {
       struct sgx_shader alt = in;
       size_t log_len = c->log ? strlen(c->log) : 0;
-      if (s2_compile_try(c, &alt, leans[k]) || c->failed) {
+      if (s2_compile_try(c, &alt, leans[k], times) || c->failed) {
          /* the first selection stands, and its log */
          c->failed = false;
          if (c->log) {
@@ -11686,4 +11734,34 @@ sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
       }
    }
    return 0;
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_compile_times, "SGX_COMPILE_TIMES", false)
+
+int
+sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out)
+{
+   static const char *const names[S2_PASS_COUNT] = {
+      [S2_PASS_PLAN] = "plan",   [S2_PASS_EMIT] = "emit",         [S2_PASS_SCHEDULE] = "schedule",
+      [S2_PASS_COALESCE] = "coalesce", [S2_PASS_LATE] = "late",   [S2_PASS_WAITS] = "waits",
+      [S2_PASS_ALLOCATE] = "allocate", [S2_PASS_FINISH] = "finish",
+   };
+   struct s2_times times = {0};
+
+   if (!debug_get_option_sgx_compile_times())
+      return s2_compile_tries(c, out, NULL);
+
+   const int64_t start = os_time_get_nano();
+   const int ret = s2_compile_tries(c, out, &times);
+   char line[256]; /* one write: several threads may compile */
+   int n = snprintf(line, sizeof(line), "sgx: compile %s %s: lower %u select %u us, %u tries:",
+                    c->stage == MESA_SHADER_FRAGMENT ? "fs" : "vs",
+                    c->nir->info.name ? c->nir->info.name : "-",
+                    (unsigned)((start - c->start_ns) / S2_NS_PER_US),
+                    (unsigned)((os_time_get_nano() - start) / S2_NS_PER_US), times.tries);
+   for (unsigned p = 0; p < S2_PASS_COUNT && n < (int)sizeof(line); p++)
+      n += snprintf(line + n, sizeof(line) - n, " %s %u", names[p],
+                    (unsigned)(times.ns[p] / S2_NS_PER_US));
+   fprintf(stderr, "%s, %u words\n", line, ret ? 0 : out->n_code);
+   return ret;
 }

@@ -151,6 +151,7 @@ struct sgx_ctx {
    uint64_t debug; /* enum sgx_debug */
    uint64_t debug2; /* enum sgx_debug2 */
    struct nir_shader *nir;
+   int64_t start_ns; /* when sgx_compile started (SGX_COMPILE_TIMES) */
    const struct sgx_compile_options *opts;
    const struct sgx_varyings *vary;
    unsigned stage;

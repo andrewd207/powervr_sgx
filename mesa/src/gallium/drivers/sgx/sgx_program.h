@@ -44,7 +44,7 @@ struct sgx_pipe_shader *sgx_vs_for(struct sgx_context *ctx,
                                    const uint8_t *vtx_fmt, bool points,
                                     bool clip_halfz, bool poly_off);
 
-/* the texture units a fragment shader samples (all, when it isn't known) */
+/* the texture units a shader, of either stage, samples (all, when it isn't known) */
 uint32_t sgx_fs_textures_used(const struct sgx_pipe_shader *fs);
 
 /* the bound fragment shader as the draw samples its textures: itself, or a

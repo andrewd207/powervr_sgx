@@ -26,10 +26,11 @@
 
 /* What the SGX544's draw (sgx_draw544_vbo) does of what the SGX545's caps
  * claim: one colour buffer (its end-of-tile task stores one target, and
- * no pass a buffer as the SGX545's), and no volume (its sampler words have
- * only the 2D and cube layouts, sgx_tex544.c) */
+ * no pass a buffer as the SGX545's), and volumes up to 128 on a side (its
+ * sampler words have only the 2D and cube layouts: the slices are tiles of a
+ * 2D texture of at most 2048 x 2048, sgx544_tex_slice_grid) */
 #define SGX544_RENDER_TARGETS_MAX 1u
-#define SGX544_TEX_3D_LEVELS      0u
+#define SGX544_TEX_3D_LEVELS      8u
 
 uint64_t sgx_drv_debug;
 
@@ -305,6 +306,12 @@ sgx_init_shader_caps(struct pipe_screen *pscreen)
       if (s == MESA_SHADER_VERTEX && sgx_vtf())
          caps->max_texture_samplers = caps->max_sampler_views =
             SGX_K_SIZE_UNITS;
+      /* the SGX544's: an explicit-lod smp at each read, its state words loaded by the program
+       * (sgx2_compile.c s2_emit_dep_tex, usse2-isa.md "0x1c, texture reads in a vertex
+       * program"), as many units as the pixel program's; SGX_DEBUG=novtf: none */
+      else if (s == MESA_SHADER_VERTEX && f->usse == SGX_USSE2 &&
+               !(sgx_drv_debug & SGX_DEBUG_NO_VTF))
+         caps->max_texture_samplers = caps->max_sampler_views = f->samplers;
       if (s == MESA_SHADER_FRAGMENT) {
          caps->max_texture_samplers = caps->max_sampler_views = f->samplers;
          /* mediump and lowp in 16 bits (F16 iteration, fmad16, F16/C10
@@ -482,6 +489,9 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
     * vertex program writes its own) */
    caps->alpha_test = false;
    caps->two_sided_color = false;
+   /* a USSE2 core reads the face from a special register (sgx2_compile.c s2_emit_front_face): an
+    * intrinsic, not an input */
+   caps->fs_face_is_integer_sysval = f->usse == SGX_USSE2;
    /* glShadeModel(GL_FLAT): st makes the colours flat inputs, iterated flat
     * (sgx_iter_info.flat) */
    caps->flatshade = false;
@@ -517,23 +527,28 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
        * per-buffer blend */
       caps->max_render_targets = SGX544_RENDER_TARGETS_MAX;
       caps->indep_blend_enable = caps->indep_blend_func = false;
-      /* no 4x render (the kernel reports one sample), so no
-       * EXT_multisampled_render_to_texture */
-      caps->surface_sample_count = false;
-      /* no volume layout in the sampler words: no OES_texture_3D */
+      /* EXT_multisampled_render_to_texture, when the kernel renders 4x */
+      caps->surface_sample_count = screen->info->rt_max_samples > 1;
+      /* no volume layout in the sampler words: the pixel program reads the slices as
+       * tiles (sgx_lower_slices_fs), at level 0 */
       caps->max_texture_3d_levels = SGX544_TEX_3D_LEVELS;
-      /* no depth format is sampled (sgx544_tex_format), so no shadow
-       * samplers either (OES_depth_texture follows the formats) */
-      caps->texture_shadow_map = false;
-      /* the border and mirrored-clamp wraps have no sampler word, and
-       * the SGX545's border in the program is not in the USSE2 compiler */
-      caps->texture_border_clamp = false;
+      /* a 24-bit depth texture is sampled as its bytes and compared in the
+       * shader (sgx544_tex_is_z24, lower_z24_unpack): ARB_shadow, GL 1.4's
+       * gate.  A render into one is read back on the CPU for its samples
+       * (SGX_DEPTH_RT_TEXTURE), which OES_depth_texture needs too */
+      caps->texture_shadow_map = true;
+      /* no sampler word is known for a border: the texture is clamped to its edge and the
+       * pixel program puts the border colour in (sgx544_border). The mirrored clamps have
+       * neither */
+      caps->texture_border_clamp = true;
       /* a pixel program that writes depth is refused (usse2_unsupported) */
       caps->frag_depth = false;
-      /* no visibility counter is known on the SGX544: no occlusion query
-       * and no conditional render on one (PLAN.md G14) */
-      caps->occlusion_query = false;
-      caps->conditional_render = caps->conditional_render_inverted = false;
+      /* occlusion queries in the ISP's result words alone, when the kernel collects them: 0 or
+       * 1, whether any sample passed, never how many (sgx_state.c query_result) */
+      caps->occlusion_query = caps->occlusion_query && sgx_vis_counters(screen);
+      /* (so SAMPLES_PASSED has 0 counter bits: mesa/patches/0020) */
+      caps->occlusion_query_boolean = true;
+      caps->conditional_render = caps->conditional_render_inverted = caps->occlusion_query;
       /* clip_halfz clips z >= 0 with a clip distance, and a vertex program
        * that writes clip distances is refused (usse2_unsupported) */
       caps->clip_halfz = false;
@@ -556,6 +571,11 @@ tex_planes_sampled(enum pipe_format format)
 {
    return format != PIPE_FORMAT_R10G10B10A2_UNORM;
 }
+
+/* The SGX544's 24-bit depth textures may be rendered into, and with that OES_depth_texture is
+ * offered: the depth a render stored is read back on the CPU and written into the sampled copy
+ * (sgx_resource_zls_for_sampling; sgx_gl21_544 depthrt). SGX_DEPTH_RT_TEXTURE=0: not, as before */
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_depth_rt_texture, "SGX_DEPTH_RT_TEXTURE", true)
 
 static bool
 sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
@@ -712,6 +732,13 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
           format != PIPE_FORMAT_R32_UINT)
          return false;
    }
+   /* SGX_DEPTH_RT_TEXTURE=0: a format is either a depth buffer or a depth texture, never one
+    * texture that is both (st's choice then falls back to the sampler alone, and an FBO with it
+    * is incomplete) */
+   if (sgx_screen(pscreen)->core->usse == SGX_USSE2 && sgx544_tex_is_z24(format) &&
+       (usage & PIPE_BIND_SAMPLER_VIEW) && (usage & PIPE_BIND_DEPTH_STENCIL) &&
+       !debug_get_option_sgx_depth_rt_texture())
+      return false;
    /* textures: the formats with a T1 code (docs/TEX.md); render targets
     * (an imported dma-buf among them: EGLImage, glamor's screen pixmap) are
     * sampled in place through the strided layout */
@@ -738,7 +765,8 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
     * binary bytes, sgx_tex_snorm): with the native integers (sgx_glsl130) */
    if ((usage & PIPE_BIND_SAMPLER_VIEW) &&
        (sgx_tex_float_planes(format) || sgx_tex_snorm(format)) &&
-       format != PIPE_FORMAT_R32_FLOAT && !sgx_glsl130())
+       format != PIPE_FORMAT_R32_FLOAT && !sgx_glsl130() &&
+       !(sgx_screen(pscreen)->core->usse == SGX_USSE2 && sgx544_tex_is_float(format)))
       return false;
    /* 16- and 10-bit integers widened to words: with the native integers,
     * one sample */
@@ -749,7 +777,8 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    /* RG32 and RGBA32: a read a plane (the compiler's tex_r32x2 / x4), with
     * the native integers */
    if ((usage & PIPE_BIND_SAMPLER_VIEW) && sgx_tex_raw32(format) > 1 &&
-       !sgx_glsl130())
+       !sgx_glsl130() &&
+       !(sgx_screen(pscreen)->core->usse == SGX_USSE2 && sgx544_tex_is_float(format)))
       return false;
    switch (target) {
    case PIPE_BUFFER:
@@ -766,6 +795,11 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
     * attached to a framebuffer as a 2D texture anyway (rendering into a
     * volume's layer isn't done: TEX.md section 14) */
    case PIPE_TEXTURE_3D:
+      /* (the SGX544's tiles are not drawn into, and its blocks and depth texels, put together from
+       * one texel, do not go with them) */
+      if (sgx_screen(pscreen)->core->usse == SGX_USSE2)
+         return !(usage & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) &&
+                !util_format_is_compressed(format) && !sgx544_tex_is_z24(format);
       /* (the 32-bit word formats as well: one plane a channel, each plane a
        * whole volume at sgx_tex_plane_stride, T1 layout 1 and format F32;
        * a depth format's rows are a 2D layout, no volume of one) */

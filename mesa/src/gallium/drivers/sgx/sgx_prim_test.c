@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "pipe/p_defines.h"
 #include "util/u_prim.h"
 
 #include "sgx_prim.h"
@@ -449,6 +450,74 @@ out:
    free(uniq);
 }
 
+/* sgx_prim_edges: the lines of a filled draw */
+static void
+check_edges(const char *name, enum mesa_prim mode, unsigned count, const uint32_t *want, unsigned n)
+{
+   uint32_t got[LIST_MAX];
+   unsigned counted = sgx_prim_edges(mode, count, NULL);
+   unsigned made = counted <= LIST_MAX ? sgx_prim_edges(mode, count, got) : 0;
+   bool ok = counted == n && made == n;
+
+   for (unsigned i = 0; ok && i < n; i++)
+      ok = got[i] == want[i];
+   printf("%s edges of %s\n", ok ? "ok  " : "FAIL", name);
+   failures += !ok;
+}
+
+static void
+test_edges(void)
+{
+   static const uint32_t tri[] = {0, 1, 1, 2, 2, 0, 3, 4, 4, 5, 5, 3};
+   static const uint32_t strip[] = {0, 1, 1, 2, 2, 0, 2, 1, 1, 3, 3, 2};
+   static const uint32_t fan[] = {0, 1, 1, 2, 2, 0, 0, 2, 2, 3, 3, 0};
+   static const uint32_t quads[] = {0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4};
+   static const uint32_t quad_strip[] = {0, 1, 1, 3, 3, 2, 2, 0, 2, 3, 3, 5, 5, 4, 4, 2};
+   static const uint32_t polygon[] = {0, 1, 1, 2, 2, 3, 3, 4, 4, 0};
+
+   check_edges("two triangles", MESA_PRIM_TRIANGLES, 6, tri, 12);
+   check_edges("two triangles and a vertex", MESA_PRIM_TRIANGLES, 7, tri, 12);
+   check_edges("a strip of 4", MESA_PRIM_TRIANGLE_STRIP, 4, strip, 12);
+   check_edges("a fan of 4", MESA_PRIM_TRIANGLE_FAN, 4, fan, 12);
+   check_edges("two quads", MESA_PRIM_QUADS, 8, quads, 16);
+   check_edges("a quad strip of 6", MESA_PRIM_QUAD_STRIP, 6, quad_strip, 16);
+   check_edges("a polygon of 5", MESA_PRIM_POLYGON, 5, polygon, 10);
+   check_edges("a strip of 2", MESA_PRIM_TRIANGLE_STRIP, 2, strip, 0);
+   check_edges("lines", MESA_PRIM_LINES, 4, tri, 0);
+}
+
+static void
+check_offset(const char *name, float factor, float units, bool polygon, unsigned fill, bool want,
+             int want_factor, int want_units)
+{
+   /* on for filled polygons and their edges, off for their vertices */
+   const struct pipe_rasterizer_state rs = {
+      .offset_tri = 1, .offset_line = 1, .offset_scale = factor, .offset_units = units};
+   int f, u;
+   const bool on = sgx544_polygon_offset(&rs, polygon, fill, &f, &u);
+
+   if (on != want || f != want_factor || u != want_units) {
+      printf("FAIL offset, %s: %d, factor %d, units %d (want %d, %d, %d)\n", name, on, f, u, want,
+             want_factor, want_units);
+      failures++;
+   }
+}
+
+static void
+test_offset(void)
+{
+   const unsigned fill = PIPE_POLYGON_MODE_FILL, line = PIPE_POLYGON_MODE_LINE;
+
+   check_offset("whole numbers", 1, -2, true, fill, true, 1, -2);
+   check_offset("the range's ends", -16, 15, true, fill, true, -16, 15);
+   check_offset("past the range", 1000, -1e30f, true, fill, true, 15, -16);
+   check_offset("a fraction dropped", 0.5f, 1.5f, true, fill, true, 0, 1);
+   check_offset("nothing left", 0.5f, 0, true, fill, false, 0, 0);
+   check_offset("a polygon's edges", 1, 1, true, line, true, 1, 1);
+   check_offset("a polygon's vertices, off", 1, 1, true, PIPE_POLYGON_MODE_POINT, false, 0, 0);
+   check_offset("a line of its own", 1, 1, false, fill, false, 0, 0);
+}
+
 int
 main(void)
 {
@@ -463,6 +532,8 @@ main(void)
    check("a fan of 2", MESA_PRIM_TRIANGLE_FAN, 2, fan3, 0);
    test_split();
    test_fit();
+   test_edges();
+   test_offset();
    if (failures)
       printf("%d failed\n", failures);
    else

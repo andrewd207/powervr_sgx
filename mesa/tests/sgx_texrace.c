@@ -26,6 +26,9 @@
  *                its own (clear: the whole of it another one before that); the rest keeps the upload
  *       both     as sub, the left half of the target drawn with CLAMP_TO_EDGE and the right with REPEAT:
  *                one texture sampled in its rows and through its copy
+ *       vertex   as sub, the texture read by the vertex program alone (vertex texture fetch)
+ *       depth    as sub, a depth texture
+ *       depthrt  a depth texture that a render of each frame's writes
  * norender: in mode render, the driver was told to have no memory for what it renders into
  *   (SGX_ROWS544_FAIL=<tex>): the renders are left out and the whole texture keeps the upload.
  * flight: 1 to FLIGHT_MAX frames before the read-back (how many the driver queues: SGX_SLOTS).
@@ -69,9 +72,9 @@
 #define EXIT_SETUP        2
 
 enum mode { MODE_SUB, MODE_IMAGE, MODE_PARTIAL, MODE_SHARED, MODE_INFRAME, MODE_CUBE, MODE_FREED,
-            MODE_RENDER, MODE_BOTH, N_MODES };
+            MODE_RENDER, MODE_BOTH, MODE_VERTEX, MODE_DEPTH, MODE_DEPTHRT, N_MODES };
 static const char *const mode_names[N_MODES] = {"sub", "image", "partial", "shared", "inframe", "cube", "freed",
-                                                 "render", "both"};
+                                                 "render", "both", "vertex", "depth", "depthrt"};
 
 static const char vs_src[] =
    "attribute vec4 a;\n"
@@ -104,6 +107,40 @@ static const char fs_cube_src[] =
    "   gl_FragColor = vec4(c.rgb * 0.25, 1.0);\n"
    "}\n";
 
+/* the same four taps in the vertex program */
+static const char vs_fetch_src[] =
+   "attribute vec4 a;\n"
+   "uniform sampler2D s;\n"
+   "varying vec4 c;\n"
+   "void main() {\n"
+   "   vec2 v = a.zw;\n"
+   "   gl_Position = vec4(a.xy, 0.0, 1.0);\n"
+   "   c = texture2D(s, v) + texture2D(s, v.yx);\n"
+   "   c += texture2D(s, 1.0 - v) + texture2D(s, vec2(1.0 - v.y, v.x));\n"
+   "   c *= 0.25;\n"
+   "}\n";
+static const char fs_vertex_src[] =
+   "precision highp float;\n"
+   "varying vec4 c;\n"
+   "void main() { gl_FragColor = vec4(c.rgb, 1.0); }\n";
+/* a depth texture: its depth as a grey */
+static const char fs_depth_src[] =
+   "precision highp float;\n"
+   "varying vec2 v;\n"
+   "uniform sampler2D s;\n"
+   "void main() {\n"
+   "   float d = texture2D(s, v).r + texture2D(s, v.yx).r;\n"
+   "   d += texture2D(s, 1.0 - v).r + texture2D(s, vec2(1.0 - v.y, v.x)).r;\n"
+   "   gl_FragColor = vec4(vec3(d * 0.25), 1.0);\n"
+   "}\n";
+/* what writes it (depthrt): the quad at the depth in a.z */
+static const char vs_z_src[] =
+   "attribute vec4 a;\n"
+   "void main() { gl_Position = vec4(a.xyz, 1.0); }\n";
+static const char fs_z_src[] =
+   "precision mediump float;\n"
+   "void main() { gl_FragColor = vec4(1.0); }\n";
+
 static EGLDisplay dpy;
 static EGLContext ctxs[CONTEXTS_MAX];
 static unsigned tex_px = TEX_PX_DEFAULT, target_px = TARGET_PX_DEFAULT;
@@ -114,6 +151,13 @@ static double upload_ms; /* in the texture calls */
 static uint8_t *texels, *pixels;
 static GLuint tex, tex_fbo;
 static GLuint fbos[CONTEXTS_MAX][FLIGHT_MAX];
+static GLuint prog, z_prog, z_fbo; /* (the depth texture's own render: depthrt) */
+
+static bool
+mode_depth(void)
+{
+   return mode == MODE_DEPTH || mode == MODE_DEPTHRT;
+}
 
 static double
 now_ms(void)
@@ -131,6 +175,8 @@ colour(unsigned i, uint8_t c[RGBA_BYTES])
    c[0] = (uint8_t)(i * 97 + 13);
    c[1] = (uint8_t)(i * 59 + 101);
    c[2] = (uint8_t)(i * 31 + 200);
+   if (mode_depth())
+      c[1] = c[2] = c[0]; /* a grey */
    c[3] = 0xff;
 }
 
@@ -140,6 +186,8 @@ fill(unsigned i, unsigned n)
    uint8_t c[RGBA_BYTES];
 
    colour(i, c);
+   if (mode_depth())
+      c[3] = c[0]; /* a GL_UNSIGNED_INT depth of c[0] / 255 */
    for (unsigned k = 0; k < n; k++)
       memcpy(texels + k * RGBA_BYTES, c, RGBA_BYTES);
 }
@@ -163,17 +211,13 @@ shader(GLenum type, const char *src)
    return s;
 }
 
-/* a context's program, state and targets (FBOs aren't shared, programs' state is set once each) */
-static void
-context_init(unsigned c)
+static GLuint
+program(const char *vs, const char *fs)
 {
-   const char *fs = mode == MODE_CUBE      ? fs_cube_src
-                    : mode == MODE_PARTIAL || mode == MODE_RENDER ? fs_cells_src
-                                           : fs_whole_src;
    GLuint p = glCreateProgram();
    GLint ok = 0;
 
-   glAttachShader(p, shader(GL_VERTEX_SHADER, vs_src));
+   glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
    glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
    glBindAttribLocation(p, 0, "a");
    glLinkProgram(p);
@@ -182,8 +226,22 @@ context_init(unsigned c)
       printf("link failed\n");
       exit(EXIT_SETUP);
    }
-   glUseProgram(p);
-   glUniform1i(glGetUniformLocation(p, "s"), 0);
+   return p;
+}
+
+/* a context's program, state and targets (FBOs aren't shared, programs' state is set once each) */
+static void
+context_init(unsigned c)
+{
+   const char *fs = mode == MODE_CUBE      ? fs_cube_src
+                    : mode == MODE_PARTIAL || mode == MODE_RENDER ? fs_cells_src
+                    : mode == MODE_VERTEX  ? fs_vertex_src
+                    : mode_depth()         ? fs_depth_src
+                                           : fs_whole_src;
+
+   prog = program(mode == MODE_VERTEX ? vs_fetch_src : vs_src, fs);
+   glUseProgram(prog);
+   glUniform1i(glGetUniformLocation(prog, "s"), 0);
    glViewport(0, 0, target_px, target_px);
    glEnableVertexAttribArray(0);
    glEnable(GL_BLEND);
@@ -221,6 +279,42 @@ texture_params(void)
    glTexParameteri(tex_target(), GL_TEXTURE_WRAP_T, clamp || mode == MODE_CUBE ? GL_CLAMP_TO_EDGE : GL_REPEAT);
 }
 
+/* the upload's format and type */
+static GLenum
+tex_format(void)
+{
+   return mode_depth() ? GL_DEPTH_COMPONENT : GL_RGBA;
+}
+
+static GLenum
+tex_type(void)
+{
+   return mode_depth() ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE;
+}
+
+/* depthrt: the depth texture's framebuffer, with a colour buffer of its own */
+static void
+z_init(void)
+{
+   GLuint col;
+
+   z_prog = program(vs_z_src, fs_z_src);
+   glUseProgram(prog);
+   glGenTextures(1, &col);
+   glBindTexture(GL_TEXTURE_2D, col);
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tex_px, tex_px, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   glGenFramebuffers(1, &z_fbo);
+   glBindFramebuffer(GL_FRAMEBUFFER, z_fbo);
+   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, col, 0);
+   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 0);
+   if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      printf("depth framebuffer incomplete\n");
+      exit(EXIT_SETUP);
+   }
+   glDepthFunc(GL_ALWAYS);
+}
+
 static void
 texture_init(void)
 {
@@ -237,7 +331,7 @@ texture_init(void)
             glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, l, GL_RGBA, tex_px >> l, tex_px >> l, 0,
                          GL_RGBA, GL_UNSIGNED_BYTE, texels);
    } else {
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tex_px, tex_px, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+      glTexImage2D(GL_TEXTURE_2D, 0, tex_format(), tex_px, tex_px, 0, tex_format(), tex_type(), texels);
    }
    if (mode == MODE_CUBE)
       texture_params();
@@ -261,6 +355,28 @@ draw(const GLfloat v[QUAD_VERTS][4])
    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, v);
    for (unsigned k = 0; k < layers; k++)
       glDrawArrays(GL_TRIANGLE_STRIP, 0, QUAD_VERTS);
+}
+
+/* version i's depth over the whole depth texture */
+static void
+z_draw(unsigned i)
+{
+   uint8_t c[RGBA_BYTES];
+   GLfloat v[QUAD_VERTS][4];
+
+   colour(i, c);
+   quad(v, 0, 1);
+   for (unsigned k = 0; k < QUAD_VERTS; k++)
+      v[k][2] = c[0] * 2.0f / 255.0f - 1.0f;
+   glBindFramebuffer(GL_FRAMEBUFFER, z_fbo);
+   glViewport(0, 0, tex_px, tex_px);
+   glEnable(GL_DEPTH_TEST);
+   glUseProgram(z_prog);
+   glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, v);
+   glDrawArrays(GL_TRIANGLE_STRIP, 0, QUAD_VERTS);
+   glUseProgram(prog);
+   glDisable(GL_DEPTH_TEST);
+   glViewport(0, 0, target_px, target_px);
 }
 
 /* the version cell c shows after frame f's change (frame f writes version f + 1 to cell f) */
@@ -355,15 +471,19 @@ frame_draw(unsigned f)
       glFinish();
    if (mode == MODE_RENDER)
       render_into_new(f);
+   if (mode == MODE_DEPTHRT)
+      z_draw(f + 1);
    glBindFramebuffer(GL_FRAMEBUFFER, fbos[c][f % flight]);
    glClear(GL_COLOR_BUFFER_BIT);
    switch (mode) {
    case MODE_SUB:
    case MODE_SHARED:
    case MODE_BOTH:
+   case MODE_VERTEX:
+   case MODE_DEPTH:
       fill(f + 1, tex_px * tex_px);
       t = now_ms();
-      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex_px, tex_px, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex_px, tex_px, tex_format(), tex_type(), texels);
       upload_ms += now_ms() - t;
       break;
    case MODE_IMAGE:
@@ -443,8 +563,8 @@ main(int argc, char **argv)
       if (!strcmp(argv[1], mode_names[m]))
          mode = m;
    if (mode == N_MODES) {
-      printf("usage: sgx_texrace sub|image|partial|shared|inframe|cube|freed|render|both [tex=N] "
-             "[target=N] [frames=N] [flight=N] [layers=N] [clamp] [mips] [finish] [clear] [norender]\n");
+      printf("usage: sgx_texrace sub|image|partial|shared|inframe|cube|freed|render|both|vertex|depth|depthrt "
+             "[tex=N] [target=N] [frames=N] [flight=N] [layers=N] [clamp] [mips] [finish] [clear] [norender]\n");
       return EXIT_SETUP;
    }
    for (int i = 2; i < argc; i++) {
@@ -501,7 +621,17 @@ main(int argc, char **argv)
       }
       context_init(c);
       if (!c) {
+         GLint vertex_units = 0;
+
+         glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, &vertex_units);
+         if ((mode == MODE_VERTEX && !vertex_units) ||
+             (mode_depth() && !strstr((const char *)glGetString(GL_EXTENSIONS), "GL_OES_depth_texture"))) {
+            printf("not supported\n");
+            return EXIT_SETUP;
+         }
          texture_init();
+         if (mode == MODE_DEPTHRT)
+            z_init();
          glFinish();
       }
    }

@@ -310,6 +310,7 @@ struct s2_ins {
    bool spill_packed; /* an `l` spill's offset limm: the slot bytes go in its high half */
    bool feedback; /* a discard's feedback nop (SGX_BLOCK_FEEDBACK) */
    bool dep_coord; /* a copy of a dependent read's coordinate into its pa (s2_coalesce_copies) */
+   bool helper;    /* runs on a quad's uncovered pixels too (s2_mark_helpers) */
 };
 
 struct s2_vreg {
@@ -423,6 +424,13 @@ struct s2_layout {
 #define S2_SMP_LOD_EXPLICIT   2u /* ... explicit lod (3 is gradients) */
 #define S2_DEP_CUBE_COORD_REGS 4u /* a cube's three coordinates, padded to a pair */
 #define S2_DEP_LOD_REGS       2u /* the bias or lod value's pair */
+/* a vertex read's lod when the shader gives none (texture2D in a vertex program is the explicit
+ * form at level 0: usse2-isa.md "0x1c, texture reads in a vertex program") */
+#define S2_VTX_TEX_LOD_ZERO_BITS 0x00000000u
+/* gl_FrontFacing (s2_emit_front_face): g16 bit 0, moved to the sign bit and spread */
+#define S2_G_FACING             16u
+#define S2_FACING_TO_SIGN_SHIFT 31u
+#define S2_FACING_ALL_BITS      0xffffffffu
 /* a program's dependent reads: each is its own smp and wdf. Up to S2_DEP_PA_WINDOW_READS of them
  * each keep a pair of their own (the form that ran); a program with more unpacks every texel right
  * after its wait and takes the pairs of that window again in turn */
@@ -626,6 +634,7 @@ struct s2_ctx {
    /* spilling: the sa register holding the scratch base (0 none), slots used */
    unsigned spill_sa;
    unsigned n_spill_slots;
+   bool helpers; /* the program has a read that uncovered pixels take part in (s2_mark_helpers) */
    /* with a slot key: the pa register holding this instance's base (and the next, a
     * temporary of the prologue), 0 none; the slot bytes */
    bool spill_keyed;
@@ -5284,6 +5293,43 @@ s2_emit_discard(struct s2_ctx *s, nir_intrinsic_instr *in)
    s2_copy_flush(s);
 }
 
+/*
+ * gl_FrontFacing: bit 0 of special register g16 (usse2-isa.md "gl_FrontFacing: special register
+ * g16, bit 0"; the stock compiler tests it with test.and.ne). Here the bit becomes the program's
+ * boolean: shifted to the sign and spread over the word (0 or ~0), and on the float path anded
+ * with 1.0. The bit is the triangle's winding, so the draw's front winding decides its sense
+ * (sgx_compile_options.front_face_invert).
+ */
+static void
+s2_emit_front_face(struct s2_ctx *s, struct s2_val *v)
+{
+   struct s2_ref t = s2_vref(s2_new_vreg(s, 1), 0), m = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ins *i = s2_add(s, SGX2_ISA_OPC_SHL);
+
+   i->dst = t;
+   i->src[1] = s2_ref(S2_G, S2_G_FACING);
+   i->src[2] = s2_ref(S2_IMM, S2_FACING_TO_SIGN_SHIFT);
+   i = s2_add(s, SGX2_ISA_OPC_ASR);
+   i->dst = m;
+   i->src[1] = t;
+   i->src[2] = s2_ref(S2_IMM, S2_FACING_TO_SIGN_SHIFT);
+   if (s->c->opts->front_face_invert) {
+      struct s2_ref f = s2_vref(s2_new_vreg(s, 1), 0);
+
+      s2_bitwise(s, SGX2_ISA_OPC_XOR, f, m, s2_limm_reg(s, S2_FACING_ALL_BITS), false);
+      m = f;
+   }
+   if (!s->c->opts->native_integers) {
+      struct s2_ref f = s2_vref(s2_new_vreg(s, 1), 0);
+
+      s2_bitwise(s, SGX2_ISA_OPC_AND, f, m, s2_limm_reg(s, S2_F32_ONE_BITS), false);
+      m = f;
+   }
+   v->kind = S2_VAL_V;
+   v->n = m.n;
+   v->comp = m.comp;
+}
+
 static void
 s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
 {
@@ -5442,6 +5488,9 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
    }
    case nir_intrinsic_load_ubo:
       sgx_fail(c, "USSE2: a uniform block (no memory load in the backend yet)");
+      return;
+   case nir_intrinsic_load_front_face:
+      s2_emit_front_face(s, v);
       return;
    case nir_intrinsic_terminate:
    case nir_intrinsic_terminate_if:
@@ -5697,6 +5746,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       sgx_fail(c, "USSE2: more than %u dependent reads", S2_DEP_READS_MAX);
       return;
    }
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && unit < SGX_DEP_TEX_UNITS &&
+       c->opts->tex_float >> unit & 1) {
+      sgx_fail(c, "USSE2: a float cube map (the cube's float return has not run)");
+      return;
+   }
    /* with no words given at all the program is a trial, made again for the draw's textures
     * (the driver compiles at creation, before any texture is bound) */
    static const uint32_t no_words[SGX_DEP_TEX_WORDS];
@@ -5708,6 +5762,10 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       return;
    }
    const uint32_t *words = trial ? no_words : c->opts->dep_tex_words[unit];
+   /* a vertex program's read (usse2-isa.md "0x1c, texture reads in a vertex program"): always
+    * the explicit-lod form, its coordinate, texel, lod and state in temporaries (the vertex pa
+    * registers are the attributes the VDM fetches), the texel F32 */
+   const bool vtx = c->stage == MESA_SHADER_VERTEX;
    /* the coordinate and the texel in pa0-pa1 when the varying that made it is all the pa there is
     * (hardware: the pa2 form is wrong on every pixel; sgx544-a31.md "dependent reads") */
    const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
@@ -5717,13 +5775,14 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    const int lod_i = tex->op == nir_texop_txb ? nir_tex_instr_src_index(tex, nir_tex_src_bias)
                                               : tex->op == nir_texop_txl
                                                    ? nir_tex_instr_src_index(tex, nir_tex_src_lod) : -1;
-   const unsigned lod_regs = lod_i >= 0 ? S2_DEP_LOD_REGS : 0;
+   const unsigned lod_regs = lod_i >= 0 && !vtx ? S2_DEP_LOD_REGS : 0;
    /* a texel the program does arithmetic on comes back as F32, four registers from the
     * destination; a whole texel that is the colour stays packed U8 (its bytes are moved to o0).
-    * 2D reads only: the cube's float return has not run */
-   const bool f32 = !cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
-                    !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&
-                    !s2_dep_texel_is_colour(s, tex);
+    * 2D reads only in a pixel program: there the cube's float return has not run */
+   const bool f32 = vtx || (c->opts->tex_float >> unit & 1) ||
+                    (!cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
+                            !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&
+                            !s2_dep_texel_is_colour(s, tex));
    /* its state with T3's normalise bit: the floats 0-1 (s2_dep_unorm) */
    const bool unorm = f32 && s2_dep_unorm(s);
    const unsigned regs = MAX2(coord_regs + lod_regs, f32 ? S2_DEP_F32_REGS : 0);
@@ -5734,8 +5793,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
                     !s->pds_tex && c->n_pa_inputs <= S2_DEP_COORD_REGS;
    /* an F32 read past the iterations: its coordinate and texel in a run of four temporaries
     * (s2_dep_temps_ok), not in pa, which would widen every task's window by four */
-   const int tv = !pa0 && s2_dep_temps_ok(s, f32, cube, lod_regs) ? (int)s2_new_vreg(s, S2_DEP_F32_REGS)
-                                                                    : -1;
+   const int tv = vtx || (!pa0 && s2_dep_temps_ok(s, f32, cube, lod_regs))
+                     ? (int)s2_new_vreg(s, S2_DEP_F32_REGS)
+                     : -1;
+   /* a vertex read's lod: a pair of temporaries, the value in its first */
+   const int lv = vtx ? (int)s2_new_vreg(s, S2_DEP_LOD_REGS) : -1;
    unsigned pa = pa0 ? 0 : MAX2(pa_base, s->dep_pa_next);
    /* past the window, a program whose texels are unpacked after their waits takes its pairs again
     * from the window's start: every earlier texel is in temporaries by now */
@@ -5754,7 +5816,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    /* the coordinate a pair of its own, which may go to dead pa (s2_place) as the stock compiler
     * writes it over the varying it is made from; the texel's run may then start over it at the
     * smp (s2_smp_over_coord). nopareuse: the run's first pair, as before */
-   const int cv = tv >= 0 && !sgx_debug2(c, SGX_DBG2_NO_PA_REUSE) ? (int)s2_new_vreg(s, S2_DEP_COORD_REGS)
+   const int cv = tv >= 0 && !sgx_debug2(c, SGX_DBG2_NO_PA_REUSE) ? (int)s2_new_vreg(s, coord_regs)
                                                                    : -1;
    /* its coordinate in the texel's bank: on the tablet jellyfish's caustics read took 1.85 ms
     * more a frame (3D, 2048x1536) with its coordinate over vWorld's dead pa and its texel in r0-r3
@@ -5764,11 +5826,34 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    if (cv >= 0 && !sgx_debug2(c, SGX_DBG2_DEP_COORD_PA))
       s2_vreg(s, cv)->no_pa_reuse = true;
    const struct s2_ref coord = cv >= 0 ? s2_vref((unsigned)cv, 0) : run;
+   if (cv >= 0 && cube)
+      s2_vreg(s, cv)->contig = true; /* the smp reads three registers in a row */
    nir_legacy_src ls = nir_legacy_chase_src(&tex->src[ci].src);
 
    unsigned var = c->opts->dep_variant;
 
-   for (unsigned k = 0; k < tex->coord_components; k++) {
+   /* the pa0 form writes the coordinate over the varying it may come from: each register after
+    * the last read of it (vec2(1.0, v) is written y first), a swap from temporaries */
+   struct s2_ref from[S2_VEC4];
+   bool up_clobbers = false, down_clobbers = false;
+   for (unsigned k = 0; k < tex->coord_components && !c->opts->dep_coord_const; k++) {
+      from[k] = s2_src_comp(s, &ls, k);
+      if (coord.file == S2_PA && from[k].file == S2_PA && from[k].n >= pa &&
+          from[k].n < pa + tex->coord_components) {
+         up_clobbers |= from[k].n < pa + k;
+         down_clobbers |= from[k].n > pa + k;
+      }
+   }
+   if (up_clobbers && down_clobbers) {
+      const unsigned t = s2_new_vreg(s, S2_VEC4);
+      for (unsigned k = 0; k < tex->coord_components; k++) {
+         s2_copy(s, s2_vref(t, k), from[k]);
+         from[k] = s2_vref(t, k);
+      }
+      up_clobbers = false;
+   }
+   for (unsigned j = 0; j < tex->coord_components; j++) {
+      const unsigned k = up_clobbers ? tex->coord_components - 1 - j : j;
       struct s2_ref at = cv >= 0   ? s2_vref((unsigned)cv, k)
                          : tv >= 0 ? s2_vref((unsigned)tv, k)
                                    : s2_ref(S2_PA, pa + k);
@@ -5776,13 +5861,22 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       if (c->opts->dep_coord_const) {
          s2_limm(s, at, fui(c->opts->dep_coord_const_val[k]));
       } else {
-         s2_copy(s, at, s2_src_comp(s, &ls, k));
+         s2_copy(s, at, from[k]);
          list_last_entry(&s->ins, struct s2_ins, link)->dep_coord = true;
       }
       if (var & SGX_DEP_VARIANT_NOSCHED)
          list_last_entry(&s->ins, struct s2_ins, link)->in.nosched = true;
    }
-   if (lod_i >= 0) {
+   if (vtx) {
+      s2_vreg(s, lv)->contig = true;
+      if (lod_i >= 0) {
+         nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
+
+         s2_copy(s, s2_vref((unsigned)lv, 0), s2_src_comp(s, &lsrc, 0));
+      } else {
+         s2_limm(s, s2_vref((unsigned)lv, 0), S2_VTX_TEX_LOD_ZERO_BITS);
+      }
+   } else if (lod_i >= 0) {
       /* the bias or lod value, in the pair after the coordinate: smp's second source */
       nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
 
@@ -5793,10 +5887,13 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
          s2_add(s, SGX2_ISA_OPC_NOP)->in.nosched = true;
    /* the state quad: temporaries (not below dep_state_reg), or a pa quad (a probe: the smp may
     * address a temporary absolutely, where a shared register is the stock form's) */
+   /* a vertex read: temporaries (the sa form is the pixel secondary's, the pa form a probe) */
+   bool state_sa = c->opts->dep_state_sa && !vtx;
+   const bool state_pa = c->opts->dep_state_in_pa && !vtx;
    unsigned t = 0;
    struct s2_ref state;
 
-   if (c->opts->dep_state_sa) {
+   if (state_sa) {
       /* the state words are the draw's secondary program's, in sa: the smp reads them there
        * and no limm writes them (the confirmed stock form: smp.2d paN, paN, saK) */
       /* (sa also holds uniforms when they are not immediates: the quads would clash with them) */
@@ -5809,12 +5906,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
 
       while (q < s->n_dep_quads && s->dep_read_unit[q] != unit)
          q++;
-      if (q == s->n_dep_quads) {
-         if (q == S2_DEP_STATE_QUADS_MAX) {
-            sgx_fail(c, "USSE2: dependent reads of more than %u texture units (the secondary "
-                        "writes %u state words)", S2_DEP_STATE_QUADS_MAX, SGX_DEP_SA_MAX);
-            return;
-         }
+      if (q == S2_DEP_STATE_QUADS_MAX) {
+         /* the secondary has no room for more: this unit's words are limms into temporaries, as a
+          * vertex read's are */
+         state_sa = false;
+      } else if (q == s->n_dep_quads) {
          for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS; k++)
             s->dep_sa[S2_DEP_TEX_STATE_REGS * q + k] = words[k];
          s->dep_read_unit[q] = unit;
@@ -5822,11 +5918,14 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
          s->n_dep_sa = S2_DEP_TEX_STATE_REGS * s->n_dep_quads;
       }
       /* an F32 read's floats normalised (a packed read of the unit is unchanged by it) */
-      if (unorm)
+      if (unorm && state_sa)
          s->dep_sa[S2_DEP_TEX_STATE_REGS * q + S2_DEP_T3_WORD] |= S2_DEP_T3_UNORM_FLAG;
       state = s2_ref(S2_SA, c->opts->dep_state_sa_base + S2_DEP_TEX_STATE_REGS * q);
       s->dep_sa_base = c->opts->dep_state_sa_base;
-   } else if (c->opts->dep_state_in_pa) {
+   }
+   if (state_sa) {
+      /* placed above */
+   } else if (state_pa) {
       state = s2_ref(S2_PA, c->opts->dep_state_pa);
       s->pa_extra = MAX2(s->pa_extra, c->opts->dep_state_pa + S2_DEP_TEX_STATE_REGS);
    } else {
@@ -5835,8 +5934,8 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       s2_vreg(s, t)->contig = true;
       state = s2_vref(t, 0);
    }
-   for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !c->opts->dep_state_sa; k++) {
-      s2_limm(s, c->opts->dep_state_in_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
+   for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !state_sa; k++) {
+      s2_limm(s, state_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
               words[k] | (unorm && k == S2_DEP_T3_WORD ? S2_DEP_T3_UNORM_FLAG : 0));
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
 
@@ -5861,9 +5960,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    i->src[1] = state;
    i->src[2] = s2_ref(S2_IMM, 0); /* no lod or bias source */
    i->in.h12_15 = f32 ? S2_SMP_RETURN_F32 : c->opts->dep_smp_mask;
-   if (lod_i >= 0) {
-      nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
-
+   if (vtx) {
+      i->in.lod = S2_SMP_LOD_EXPLICIT;
+      i->in.skipinv = true;
+      i->src[2] = s2_vref((unsigned)lv, 0);
+   } else if (lod_i >= 0) {
       i->in.lod = tex->op == nir_texop_txb ? S2_SMP_LOD_BIAS : S2_SMP_LOD_EXPLICIT;
       i->in.skipinv = tex->op == nir_texop_txl; /* h23: set for an explicit lod, clear for a bias */
       i->src[2] = s2_ref(S2_PA, pa + coord_regs);
@@ -5907,6 +6008,52 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
 
 /* a 2D read's coordinate that is not a varying's first components, whole (a computed or partial one):
  * that read is dependent, and then every read is, since the PDS's samples and smp do not mix */
+/* Two reads of which one is computed with, not only moved to the colour: the PDS's second texel
+ * comes back packed U8 (its F32 return is not known), and the move that would take its bytes is
+ * wrong on the hardware (dEQP fbo.render.color.mix_*: garbage in blocks of 4 x 4). The smp returns
+ * F32, so both are dependent reads. SGX_COMPILER_DEBUG2=nodeptwo leaves them to the PDS. */
+/*
+ * Whether a pixel program reads a cube map at a varying as it is. The PDS can sample one, but it
+ * takes a wrong mip level in the 2 x 2 pixels a triangle's edge crosses (hardware 2026-12-20,
+ * dEQP basic_texsubimage2d.*_cube); the smp, whose uncovered pixels have their coordinates
+ * (s2_mark_helpers), is right, so such a read is made dependent, and the others beside it.
+ */
+bool
+sgx2_reads_a_cube(const struct sgx_ctx *c, nir_function_impl *impl)
+{
+   if (c->stage != MESA_SHADER_FRAGMENT || sgx_debug2(c, SGX_DBG2_CUBE_PDS))
+      return false;
+   nir_foreach_block (blk, impl)
+      nir_foreach_instr (instr, blk)
+         if (instr->type == nir_instr_type_tex &&
+             nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+            return true;
+   return false;
+}
+
+bool
+sgx2_two_reads_in_arithmetic(const struct sgx_ctx *c, nir_function_impl *impl)
+{
+   unsigned n = 0;
+   bool arith = false;
+
+   if (c->stage != MESA_SHADER_FRAGMENT || sgx_debug2(c, SGX_DBG2_NO_DEP_TWO))
+      return false;
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         n++;
+         nir_foreach_use_including_if (src, &nir_instr_as_tex(instr)->def) {
+            nir_instr *use = nir_src_is_if(src) ? NULL : nir_src_use_instr(src);
+
+            arith |= !use || use->type == nir_instr_type_alu;
+         }
+      }
+   }
+   return n > 1 && arith;
+}
+
 static bool
 s2_any_computed_coord(nir_function_impl *impl)
 {
@@ -5983,6 +6130,7 @@ sgx2_pds_merge_pick(const struct sgx_ctx *c, nir_function_impl *impl, struct sgx
    int coord = -1;
 
    if (!c->opts->pds_sample_merge || c->stage != MESA_SHADER_FRAGMENT || c->opts->dep_force ||
+       c->opts->tex_float ||
        c->n_iters < 2 || c->n_iters > S2_ITERS_MAX)
       return NULL;
    nir_foreach_block (blk, impl) {
@@ -6134,6 +6282,26 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
 
    bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
 
+   /* a vertex program's read: texture2D, textureCube or their Lod forms, the explicit-lod smp
+    * (usse2-isa.md "0x1c, texture reads in a vertex program"); no shadow compare has run */
+   if (c->stage == MESA_SHADER_VERTEX) {
+      const bool lod = tex->op == nir_texop_txl;
+      const bool vcube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+
+      if ((tex->op != nir_texop_tex && !lod) ||
+          (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !vcube) ||
+          tex->is_array || tex->is_shadow || ci < 0 || tex->num_srcs != (lod ? 2u : 1u) ||
+          tex->coord_components != (vcube ? 3u : 2u) || tex->def.num_components != S2_VEC4 ||
+          tex->def.bit_size != 32) {
+         sgx_fail(c, "USSE2: a vertex program samples only 2D and cube samplers, with or "
+                     "without an lod (this read: op %u, dim %u, %u sources%s%s)",
+                  (unsigned)tex->op, (unsigned)tex->sampler_dim, tex->num_srcs,
+                  tex->is_array ? ", array" : "", tex->is_shadow ? ", shadow" : "");
+         return;
+      }
+      s2_emit_dep_tex(s, tex, ci);
+      return;
+   }
    if (c->stage == MESA_SHADER_FRAGMENT && ci >= 0 &&
        tex->op == nir_texop_txd) {
       sgx_fail(c, "USSE2: a texture read with gradients (textureGrad): lowered to an explicit lod first, so this one "
@@ -8587,6 +8755,24 @@ s2_ireg_move_out(struct s2_ins **arr, unsigned w, unsigned x, unsigned r)
    return true;
 }
 
+/* the word is not to be descheduled after (s2_has_nosched_bit) */
+static void
+s2_hold(struct s2_ins *i)
+{
+   switch (sgx2_isa_opc_class(i->in.opc)) {
+   case SGX2_ISA_CLASS_VAL_FALU:
+      i->in.unnamed[SGX2_ISA_UNNAMED_C01_H9_11] |= S2_C01_H11_FLAG;
+      break;
+   case SGX2_ISA_CLASS_VAL_FDP:
+      i->in.unnamed[SGX2_ISA_UNNAMED_C03_H11] =
+         SGX2_ISA_FMAD_H11_VAL_PROBED ^ SGX2_ISA_C03_H11_VAL_USUAL;
+      break;
+   default:
+      i->in.nosched = true;
+      break;
+   }
+}
+
 static void
 s2_ireg_nosched(struct s2_ctx *s)
 {
@@ -8635,22 +8821,28 @@ s2_ireg_nosched(struct s2_ctx *s)
       for (unsigned k = ip; k < last; k++)
          hold[k] = true;
    }
+   /* and the word in front of a write. The tablet (research/runs-2026-12-19/iregfix2) lost the
+    * value of a write that was the last word of an eight-word line (64 bytes) though the write
+    * itself carried h11, when the word before it had no nosched; the same words one place on,
+    * or with h11 on the word before, were right. The bit costs nothing, so it is set wherever
+    * the write lands; a word with no such bit gets a nop that has it */
+   for (ip = 1; chains && ip < n; ip++) {
+      if (arr[ip]->kind != S2_INS_ALU || arr[ip]->dst.file != S2_I || hold[ip - 1])
+         continue;
+      if (arr[ip - 1]->kind == S2_INS_ALU && s2_has_nosched_bit(arr[ip - 1]->in.opc)) {
+         hold[ip - 1] = true;
+         continue;
+      }
+      struct s2_ins *nop = s2_add(s, SGX2_ISA_OPC_NOP);
+      nop->in.nosched = true;
+      list_del(&nop->link);
+      list_addtail(&nop->link, &arr[ip]->link);
+   }
    for (ip = 0; ip < n; ip++) {
       struct s2_ins *i = arr[ip];
       if (!hold[ip] || i->kind != S2_INS_ALU || !s2_has_nosched_bit(i->in.opc))
          continue;
-      switch (sgx2_isa_opc_class(i->in.opc)) {
-      case SGX2_ISA_CLASS_VAL_FALU:
-         i->in.unnamed[SGX2_ISA_UNNAMED_C01_H9_11] |= S2_C01_H11_FLAG;
-         break;
-      case SGX2_ISA_CLASS_VAL_FDP:
-         i->in.unnamed[SGX2_ISA_UNNAMED_C03_H11] =
-            SGX2_ISA_FMAD_H11_VAL_PROBED ^ SGX2_ISA_C03_H11_VAL_USUAL;
-         break;
-      default:
-         i->in.nosched = true;
-         break;
-      }
+      s2_hold(i);
    }
 }
 
@@ -9638,7 +9830,7 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
 
    for (unsigned k = 0; k < nt;) {
       unsigned g0 = group_start[t[k].ip], g1 = group_end[t[k].ip];
-      bool load = false, store = false, skipinv = false;
+      bool load = false, store = false, skipinv = false, helper = false;
       unsigned nv = s2_new_vreg(s, S2_SPILL_SLOT_DWORDS);
       s2_vreg(s, nv)->spill_tmp = true;
       r = s2_vreg(s, v); /* (the array may have moved) */
@@ -9658,6 +9850,7 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
          struct s2_ins *i = L->ins[ip];
          struct s2_ref *refs[] = {&i->dst, &i->src[0], &i->src[1], &i->src[2]};
          skipinv |= i->in.skipinv;
+         helper |= i->helper;
          for (unsigned m = 0; m < ARRAY_SIZE(refs); m++)
             if (refs[m]->file == S2_V && refs[m]->n == v &&
                 MIN2(refs[m]->comp / S2_LANES, np - 1) == pair) {
@@ -9670,6 +9863,8 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
        * base + 4 x (offset + 1)), and no repeat: a repeat with moe steps every operand,
        * the base register too (usse2-isa.md, "Loads and stores from a pixel task").
        */
+      /* (a value an uncovered pixel needs is stored and reloaded there too) */
+      skipinv &= !helper;
       if (load) {
          for (unsigned d = 0; d < dwords; d++) {
             struct s2_ins *ld = s2_new_ins(s, SGX2_ISA_OPC_LD);
@@ -10369,9 +10564,120 @@ s2_coalesce_copies(struct s2_ctx *s)
    ralloc_free(arr);
 }
 
+/* ------------------------------------------------------------------------
+ * helper pixels
+ *
+ * A dependent read with no lod of its own takes its mip level from the coordinates of its 2 x 2
+ * pixels, so whatever feeds it runs on the ones outside the triangle too: skipinv clear, as the
+ * SGX545's mark_helpers() has it. With it set on the coordinate's moves every read along a
+ * triangle's edges took a wrong level (hardware 2026-12-19, dEQP texture.mipmap.*.bias). Flow
+ * insensitive: every writer of a needed register is needed, up to the last such read (in a
+ * program with a loop, anywhere). An input's pa is not written by the program, and the
+ * iterations fill it on every pixel. */
+
+/* the pa pairs tracked: more than any window has */
+#define S2_HELPER_PA_PAIRS 64u
+
+struct s2_helper_need {
+   bool *vreg;
+   bool pa[S2_HELPER_PA_PAIRS];
+   bool ireg, pred;
+};
+
+/* marks, or with mark false only tests, pairs pairs of registers from r */
+static bool
+s2_helper_ref(struct s2_helper_need *nd, const struct s2_ref *r, unsigned pairs, bool mark)
+{
+   bool any = false;
+
+   switch (r->file) {
+   case S2_V: /* (the whole value) */
+      any = nd->vreg[r->n];
+      nd->vreg[r->n] |= mark;
+      return any;
+   case S2_I:
+      any = nd->ireg;
+      nd->ireg |= mark;
+      return any;
+   case S2_PA:
+      for (unsigned p = r->n / S2_LANES; p < MIN2(r->n / S2_LANES + pairs, S2_HELPER_PA_PAIRS); p++) {
+         any |= nd->pa[p];
+         nd->pa[p] |= mark;
+      }
+      return any;
+   default:
+      return false;
+   }
+}
+
+static void
+s2_helper_ins(struct s2_helper_need *nd, struct s2_ins *i)
+{
+   const bool smp = i->in.opc == SGX2_ISA_OPC_SMP;
+
+   /* the float classes' h23, 1 in every word otherwise, is the same flag: with it set, a
+    * coordinate made by a float word left dEQP's projected reads wrong along every triangle edge
+    * where one made by moves was right (hardware 2026-12-20) */
+   static const enum sgx2_isa_unnamed float_skipinv[] = {
+      SGX2_ISA_UNNAMED_C00_H23, SGX2_ISA_UNNAMED_C01_H23, SGX2_ISA_UNNAMED_C03_H23,
+      SGX2_ISA_UNNAMED_C06_H23, SGX2_ISA_UNNAMED_C07_H23, SGX2_ISA_UNNAMED_C08_H23,
+   };
+
+   i->helper = true;
+   i->in.skipinv = false;
+   for (unsigned k = 0; k < ARRAY_SIZE(float_skipinv); k++)
+      i->in.unnamed[float_skipinv[k]] = sgx2_isa_unnamed_fields[float_skipinv[k]].usual; /* to 0 */
+   for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
+      s2_helper_ref(nd, &i->src[k],
+                    smp ? S2_DEP_CUBE_COORD_REGS / S2_LANES : MAX2(i->in.rpt, 1), true);
+   nd->pred |= i->in.pred != 0;
+}
+
+static void
+s2_mark_helpers(struct s2_ctx *s)
+{
+   const unsigned nv = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
+   struct s2_helper_need nd = {0};
+   const struct s2_ins *last = NULL;
+   bool branches = false;
+
+   if (s->c->stage != MESA_SHADER_FRAGMENT || sgx_debug2(s->c, SGX_DBG2_NO_HELPERS))
+      return;
+   nd.vreg = rzalloc_array(s->c, bool, MAX2(nv, 1));
+   list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+      branches |= i->kind == S2_INS_BR && i->in.pred;
+      if (i->kind == S2_INS_ALU && i->in.opc == SGX2_ISA_OPC_SMP &&
+          i->in.lod != S2_SMP_LOD_EXPLICIT) {
+         s2_helper_ins(&nd, i);
+         s->helpers = true;
+         last = i;
+      }
+   }
+   /* (an uncovered pixel goes the way its own predicate says) */
+   nd.pred |= branches;
+   for (bool progress = s->helpers; progress;) {
+      progress = false;
+      list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+         if (i == last && !s->n_loops)
+            break;
+         const bool smp = i->in.opc == SGX2_ISA_OPC_SMP;
+         const unsigned pairs = smp ? S2_DEP_F32_REGS / S2_LANES : MAX2(i->in.rpt, 1);
+
+         if (i->kind != S2_INS_ALU || i->helper ||
+             !(s2_helper_ref(&nd, &i->dst, pairs, false) ||
+               (i->in.opc == SGX2_ISA_OPC_TEST && nd.pred)))
+            continue;
+         s2_helper_ins(&nd, i);
+         progress = true;
+      }
+   }
+   ralloc_free(nd.vreg);
+}
+
 static void
 s2_allocate(struct s2_ctx *s)
 {
+   s2_mark_helpers(s);
    if (s->c->opts->spill) {
       s2_liveness(s);
       unsigned need = s2_place(s, false), budget = s2_window_budget(s);
@@ -11124,6 +11430,100 @@ s2_blend_sop2(struct util_dynarray *code, struct sgx2_isa_src src1,
                               sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
 }
 
+/* a logic op's two operands and result, as bit patterns over (source, destination): the op's number
+ * (enum pipe_logicop's) is its own truth table, COPY the source's 1100 and NOOP
+ * the destination's 1010 */
+struct s2_logicop {
+   uint8_t opc;       /* enum sgx2_isa_opc: and, or or xor */
+   bool inv_b;        /* the second operand inverted */
+   bool tile_first;   /* the tile is the first operand, the colour the second */
+   bool same;         /* both operands are the first one */
+   bool invert;       /* the result inverted, by a second instruction */
+};
+#define S2_LOGICOP_COUNT 16u
+/* the packed colour's bytes, B to A (SGX2_BLEND_KEEP_*_FLAG's order) */
+#define S2_LOGICOP_BYTES     4u
+#define S2_LOGICOP_BYTE_BITS 8u
+#define S2_LOGICOP_BYTE_MASK 0xffu
+static const struct s2_logicop s2_logicops[S2_LOGICOP_COUNT] = {
+   {.opc = SGX2_ISA_OPC_XOR, .same = true},                         /* CLEAR */
+   {.opc = SGX2_ISA_OPC_OR, .invert = true},                        /* NOR */
+   {.opc = SGX2_ISA_OPC_AND, .inv_b = true, .tile_first = true},    /* AND_INVERTED */
+   {.opc = SGX2_ISA_OPC_OR, .same = true, .invert = true},          /* COPY_INVERTED */
+   {.opc = SGX2_ISA_OPC_AND, .inv_b = true},                        /* AND_REVERSE */
+   {.opc = SGX2_ISA_OPC_OR, .tile_first = true, .same = true, .invert = true}, /* INVERT */
+   {.opc = SGX2_ISA_OPC_XOR},                                       /* XOR */
+   {.opc = SGX2_ISA_OPC_AND, .invert = true},                       /* NAND */
+   {.opc = SGX2_ISA_OPC_AND},                                       /* AND */
+   {.opc = SGX2_ISA_OPC_XOR, .inv_b = true},                        /* EQUIV */
+   {.opc = SGX2_ISA_OPC_OR, .tile_first = true, .same = true},      /* NOOP */
+   {.opc = SGX2_ISA_OPC_OR, .inv_b = true, .tile_first = true},     /* OR_INVERTED */
+   {.opc = SGX2_ISA_OPC_OR, .same = true},                          /* COPY */
+   {.opc = SGX2_ISA_OPC_OR, .inv_b = true},                         /* OR_REVERSE */
+   {.opc = SGX2_ISA_OPC_OR},                                        /* OR */
+   {.opc = SGX2_ISA_OPC_XOR, .inv_b = true, .same = true},          /* SET */
+};
+
+/* one bitwise instruction of the epilogue: dst = a OP b, or a OP ~b */
+static void
+s2_blend_bitwise(struct util_dynarray *code, enum sgx2_isa_opc opc, bool inv_b,
+                 struct sgx2_isa_src dst, struct sgx2_isa_src a, struct sgx2_isa_src b, bool end)
+{
+   struct sgx2_isa_instr in = {.opc = opc};
+
+   in.skipinv = true;
+   in.inv = inv_b;
+   in.end_guess = end;
+   in.dst.file = dst.file;
+   in.dst.num = dst.num;
+   in.src[1] = a;
+   in.src[2] = b;
+   util_dynarray_append_typed(code, uint64_t, sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
+}
+
+/* glLogicOp: the packed colour in pa0 and the tile's in o0 combined bit by bit into o0, the bytes a
+ * colour mask keeps (keep) left as the tile has them */
+static bool
+s2_emit_logicop(struct s2_ctx *s, struct util_dynarray *code, unsigned op, uint8_t keep)
+{
+   const struct sgx2_isa_src colour = {.file = SGX2_ISA_FILE_PA, .num = S2_BLEND_COLOUR_PA};
+   const struct sgx2_isa_src tile = {.file = SGX2_ISA_FILE_O, .num = S2_COLOUR_O_REG};
+   const struct sgx2_isa_src result = {.file = SGX2_ISA_FILE_R, .num = S2_BLEND_SRC_PRODUCT_REG};
+   const struct sgx2_isa_src mask = {.file = SGX2_ISA_FILE_R, .num = S2_BLEND_DST_PRODUCT_REG};
+   const struct sgx2_isa_src zero = {.file = SGX2_ISA_FILE_IMM, .num = 0};
+
+   if (op >= S2_LOGICOP_COUNT) {
+      sgx_fail(s->c, "USSE2: logic op %u is not supported", op);
+      return false;
+   }
+   const struct s2_logicop *l = &s2_logicops[op];
+   const struct sgx2_isa_src a = l->tile_first ? tile : colour;
+   const struct sgx2_isa_src b = l->same ? a : l->tile_first ? colour : tile;
+   const struct sgx2_isa_src out = keep ? result : tile;
+
+   if (keep || l->invert)
+      s->n_temps = MAX2(s->n_temps, S2_BLEND_PRODUCT_TEMPS);
+   s2_blend_bitwise(code, l->opc, l->inv_b, l->invert ? result : out, a, b, !keep && !l->invert);
+   /* (not is xor.inv with 0: s2_invert) */
+   if (l->invert)
+      s2_blend_bitwise(code, SGX2_ISA_OPC_XOR, true, out, result, zero, !keep);
+   if (!keep)
+      return true;
+   struct sgx2_isa_instr in = {.opc = SGX2_ISA_OPC_LIMM};
+
+   in.skipinv = true;
+   in.dst.file = mask.file;
+   in.dst.num = mask.num;
+   for (unsigned k = 0; k < S2_LOGICOP_BYTES; k++)
+      if (!(keep >> k & 1))
+         in.imm |= S2_LOGICOP_BYTE_MASK << (k * S2_LOGICOP_BYTE_BITS);
+   util_dynarray_append_typed(code, uint64_t, sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
+   s2_blend_bitwise(code, SGX2_ISA_OPC_AND, false, result, result, mask, false);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_AND, true, mask, tile, mask, false);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_OR, false, tile, result, mask, true);
+   return true;
+}
+
 /* Append the blend epilogue to the pixel program: the program's colour is
  * in pa0 and the tile's in o0, and the epilogue ends in o0. */
 static bool
@@ -11131,6 +11531,8 @@ s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
 {
    struct sgx2_blend b = s->c->opts->blend;
 
+   if (b.logicop)
+      return s2_emit_logicop(s, code, b.logicop - SGX2_LOGICOP_BIAS, b.keep);
    if (b.rgb_func >= SGX2_BLEND_FUNC_COUNT ||
        b.alpha_func >= SGX2_BLEND_FUNC_COUNT ||
        b.rgb_src >= SGX2_BLEND_FACTOR_MAX ||
@@ -11288,33 +11690,96 @@ s2_is_movi(const struct s2_ins *i)
 }
 
 /*
- * A vertex program's movi straight after another ALU word does not always fill its internal
- * register with what it reads. On the tablet a vertex dot (movi i0, then the fdp4 that reads
- * i0) gave different sums from run to run: the same program drawn twice over dEQP's invariance
- * pattern, red then green, left red pixels in every draw, and the seven
- * shaders.invariance.*.subexpression_precision_* cases failed. A nop before the movi made every
- * run alike; a nop only where the word before writes the movi's source pair, or reads the
- * internal register it fills, did not; a nop between the movi and the dot broke even that
- * (research/runs-2026-12-18/inv). So a vertex movi gets a nop before it unless it starts the
- * program or follows a nop or another movi (fmad4 stages B and C in two movi in a row, and
- * nothing may come between those and their reader). Pixel programs are left as they are: the
- * dot and iregs probes ran as pixel tasks with a movi right after the limm of its source and
- * read alike on every pixel (usse2-isa.md "The dot products on hardware"). Unless
- * SGX_COMPILER_DEBUG=nomovigap.
+ * An internal register's write (a movi's or a four-lane word's) that is the last word of an
+ * eight-word instruction line (64 bytes) is lost for some of the instances when the word before it
+ * has no nosched bit (research/runs-2026-12-19/iregfix2 and movifix). On the tablet, with every movi
+ * of the program put at one place of its line:
+ *  - vertex (dEQP's seven shaders.invariance.*.subexpression_precision_* cases): 7 of 7 right at
+ *    places 0 to 6, 0 of 7 at place 7, also after a plain nop; 7 of 7 there after a held word;
+ *  - pixel (a program without the chains): some 2000 pixels of 7 x 65536 unlike the first
+ *    frame's at place 7, also after a plain nop; none at the other places, or after a held word.
+ * This is what made vertex dots differ from run to run before (research/runs-2026-12-18/inv): the
+ * nop then put in front of each vertex movi moved most of them off the line's end, not all.
+ *
+ * So here, where every word's place is known (the program start, then a word each, and the kill
+ * before the feedback nop), the word before such a write is held; a word without the bit gets a
+ * held nop after it, which also puts the write on the next line. A write in a movi run goes to
+ * the next line with the whole run, a movi having no bit. (A vertex movi keeps the nop in front of
+ * it, now a held one.) Unless SGX_COMPILER_DEBUG=nomovigap.
  */
+#define S2_INSTR_LINE_WORDS 8u
+#define S2_INSTR_LINE_LAST  (S2_INSTR_LINE_WORDS - 1)
+#define S2_START_WORDS      1u /* a pixel program's fa440700, a vertex program's phas.i */
+#define S2_KILL_WORDS       2u /* the kill and its feedback nop */
+
+static struct s2_ins *
+s2_held_nop_before(struct s2_ctx *s, struct s2_ins *i)
+{
+   struct s2_ins *nop = s2_new_ins(s, SGX2_ISA_OPC_NOP);
+
+   nop->in.nosched = true;
+   list_addtail(&nop->link, &i->link);
+   return nop;
+}
+
+static bool
+s2_is_held(const struct s2_ins *i)
+{
+   if (i->kind != S2_INS_ALU)
+      return false;
+   switch (sgx2_isa_opc_class(i->in.opc)) {
+   case SGX2_ISA_CLASS_VAL_FALU:
+      return i->in.unnamed[SGX2_ISA_UNNAMED_C01_H9_11] & S2_C01_H11_FLAG;
+   case SGX2_ISA_CLASS_VAL_FDP:
+      return i->in.unnamed[SGX2_ISA_UNNAMED_C03_H11] ==
+             (SGX2_ISA_FMAD_H11_VAL_PROBED ^ SGX2_ISA_C03_H11_VAL_USUAL);
+   default:
+      return s2_has_nosched_bit(i->in.opc) && i->in.nosched;
+   }
+}
+
 static void
 s2_movi_gaps(struct s2_ctx *s)
 {
-   if (s->c->stage != MESA_SHADER_VERTEX || sgx_debug(s->c, SGX_DBG_NO_MOVI_GAP))
+   if (sgx_debug(s->c, SGX_DBG_NO_MOVI_GAP))
       return;
-   const struct s2_ins *prev = NULL;
-   list_for_each_entry (struct s2_ins, i, &s->ins, link) {
-      if (i->kind == S2_INS_LABEL)
+   const bool vertex = s->c->stage == MESA_SHADER_VERTEX;
+   unsigned at = S2_START_WORDS;
+   struct s2_ins *prev = NULL;  /* the word before, NULL after a label, a branch or the kill */
+   struct s2_ins *first = NULL; /* the first of the movi run that ends in prev */
+   unsigned run = 0;
+
+   list_for_each_entry_safe (struct s2_ins, i, &s->ins, link) {
+      if (i->kind == S2_INS_LABEL) {
+         prev = NULL;
+         run = 0;
          continue;
-      if (s2_is_movi(i) && prev && prev->kind == S2_INS_ALU && !s2_is_movi(prev) &&
-          prev->in.opc != SGX2_ISA_OPC_NOP)
-         list_addtail(&s2_new_ins(s, SGX2_ISA_OPC_NOP)->link, &i->link);
-      prev = i;
+      }
+      const bool movi = s2_is_movi(i);
+
+      if (vertex && movi && prev && !run && prev->in.opc != SGX2_ISA_OPC_NOP) {
+         prev = s2_held_nop_before(s, i);
+         at++;
+      }
+      if (i->kind == S2_INS_ALU && i->dst.file == S2_I &&
+          at % S2_INSTR_LINE_WORDS == S2_INSTR_LINE_LAST && !(prev && s2_is_held(prev))) {
+         if (run) {
+            for (unsigned k = 0; k <= run; k++)
+               s2_held_nop_before(s, first);
+            at += run + 1;
+         } else if (prev && s2_has_nosched_bit(prev->in.opc)) {
+            s2_hold(prev);
+         } else {
+            s2_held_nop_before(s, i);
+            at++;
+         }
+      }
+      if (movi && !run++)
+         first = i;
+      if (!movi)
+         run = 0;
+      prev = i->kind == S2_INS_ALU && !i->feedback ? i : NULL;
+      at += i->feedback && s->discards ? S2_KILL_WORDS : 1;
    }
 }
 
@@ -11673,6 +12138,8 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
          out->set_comps[k] = c->vary->set_comps[k];
       out->point_size = c->vary->point_size;
       out->n_out_regs = c->n_out_regs;
+      /* (the units its reads take: the driver's key holds their texture words) */
+      out->dep_tex_read = s->dep_units;
       return s2_dump(s, out);
    }
 
@@ -11928,7 +12395,8 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
          }
       }
 
-   s.all_dep = c->opts->dep_force || s2_any_computed_coord(impl);
+   s.all_dep = c->opts->dep_force || c->opts->tex_float || s2_any_computed_coord(impl) ||
+               sgx2_two_reads_in_arithmetic(c, impl) || sgx2_reads_a_cube(c, impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
    s.dep_pa0_ok = s2_no_input_after_tex(impl);
    s2_plan_pds_merge(&s, impl);

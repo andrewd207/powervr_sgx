@@ -14,6 +14,8 @@
  * run on the hardware, with the quote beside it.
  */
 
+#include <sstream>
+#include <map>
 #include <ctype.h>
 #include <functional>
 #include <stdio.h>
@@ -57,6 +59,19 @@ static std::vector<std::string> vertex_movi_hazards(const std::string &text);
 /* the same for a test written before dead primary attributes took values (s2_pa_reuse_scan) and
  * the late order (s2_schedule_late): SGX_COMPILER_DEBUG2=nopareuse */
 #define NO_PA_REUSE() (extra_opts.debug2 |= SGX_DBG2_NO_PA_REUSE)
+
+#define INSTR_LINE_WORDS 8u
+#define C01_H11_FIRST_DIGIT '4' /* h9_11's top bit is h11 */
+
+/* whether a line of text() keeps the task from being descheduled after it: nosched, or h11 in
+ * classes 0x01 (h9_11) and 0x03 */
+static bool
+line_is_held(const std::string &l)
+{
+   const size_t h = l.find("h9_11=");
+   return l.find("nosched") != std::string::npos || l.find("h11=1") != std::string::npos ||
+          (h != std::string::npos && l[h + strlen("h9_11=")] >= C01_H11_FIRST_DIGIT);
+}
 
 class sgx2_compile_test : public ::testing::Test {
  protected:
@@ -104,6 +119,37 @@ class sgx2_compile_test : public ::testing::Test {
    void ideas_logo_shadow();
    uint32_t ideas_xform_bits[4] = {};
 
+   /* the program's internal-register writes (a movi's or a four-lane word's) that are the last
+    * word of an instruction line, and those of them after a word that is not held, which the
+    * tablet loses (s2_movi_gaps). A vertex program runs after the driver's phas.i */
+   struct line_ends {
+      unsigned writes, unheld;
+   };
+
+   struct line_ends line_ends()
+   {
+      struct line_ends n = {};
+      const unsigned start = b.shader->info.stage == MESA_SHADER_VERTEX ? 1 : 0;
+      std::string before;
+      for (unsigned i = 0; i < out.n_code; i++) {
+         char t[TEXT_SIZE];
+         if (!sgx2_disasm_one(out.code[i], SGX2_ISA_CORE_SGX544, t, sizeof(t)))
+            continue;
+         const std::string l = t;
+         const size_t sp = l.find(' ');
+         if ((start + i) % INSTR_LINE_WORDS == INSTR_LINE_WORDS - 1 && sp != std::string::npos &&
+             (l.find("movi i") != std::string::npos ||
+              l.compare(sp, strlen(" r120,"), " r120,") == 0 ||
+              l.compare(sp, strlen(" r122,"), " r122,") == 0 ||
+              l.compare(sp, strlen(" r124,"), " r124,") == 0)) {
+            n.writes++;
+            n.unheld += !line_is_held(before);
+         }
+         before = l;
+      }
+      return n;
+   }
+
    bool compile()
    {
       struct sgx_compile_options opts = extra_opts;
@@ -117,6 +163,8 @@ class sgx2_compile_test : public ::testing::Test {
          vary_edit(&vary);
       compiled = true;
       const bool ok = sgx_compile(b.shader, &opts, &vary, &out) == 0;
+      if (ok && !(opts.debug & SGX_DBG_NO_MOVI_GAP))
+         EXPECT_EQ(line_ends().unheld, 0u) << text();
       /* SGX2_TEST_CODE=FILE: the words, "hi lo" a line, for tools/usc/usse_sim.py */
       if (ok && getenv("SGX2_TEST_CODE")) {
          FILE *f = fopen(getenv("SGX2_TEST_CODE"), "w");
@@ -616,6 +664,203 @@ TEST_F(sgx2_compile_test, blend_constant_color_zero)
       "sopwm r0, pa0, pa0 [skipinv mask=8 c1=one c2=zero]\n"
       "sopwm r1, pa0, o0 [skipinv mask=8 c1=zero c2=zero]\n"
       "sop2 o0, r0, r1 [skipinv end_guess c1=one c2=one a1=one a2=one]\n"));
+}
+
+/* what a logic op's epilogue leaves in o0, its bitwise instructions run over registers that start as
+ * pa0 = colour and o0 = tile; ended says whether its last one, and no other, ends the program */
+static uint32_t
+run_logicop(const std::string &tail, uint32_t colour, uint32_t tile, bool *ended)
+{
+   std::map<std::string, uint32_t> r = {{"pa0", colour}, {"o0", tile}};
+   std::istringstream lines(tail);
+   std::string line;
+   unsigned ends = 0;
+   bool last_ends = false;
+
+   while (std::getline(lines, line)) {
+      std::string opc, d, a, b;
+      std::istringstream w(line.substr(0, line.find('[')));
+
+      w >> opc >> d >> a >> b;
+      auto value = [&](std::string o) {
+         if (!o.empty() && o.back() == ',')
+            o.pop_back();
+         if (!o.empty() && o[0] == '#')
+            return (uint32_t)std::stoll(o.substr(1), nullptr, 0);
+         EXPECT_TRUE(r.count(o)) << o << " read before it is written: " << line;
+         return r[o];
+      };
+      d.pop_back();
+      last_ends = line.find("end_guess") != std::string::npos;
+      ends += last_ends;
+      if (opc == "limm") {
+         r[d] = value(a);
+         continue;
+      }
+      const bool inv = opc.size() > 4 && opc.substr(opc.size() - 4) == ".inv";
+      const uint32_t x = value(a), y = inv ? ~value(b) : value(b);
+
+      opc = opc.substr(0, opc.find('.'));
+      EXPECT_TRUE(opc == "and" || opc == "or" || opc == "xor") << line;
+      r[d] = opc == "and" ? x & y : opc == "or" ? x | y : x ^ y;
+   }
+   *ended = last_ends && ends == 1;
+   return r["o0"];
+}
+
+/* glLogicOp: each op's number is its truth table over the colour's 1100 and the tile's 1010, and a
+ * colour mask keeps the tile's bytes */
+TEST_F(sgx2_compile_test, logicop_truth_tables)
+{
+   const uint32_t src = 0xcccccccc, dst = 0xaaaaaaaa;
+   static const struct {
+      uint8_t keep;
+      uint32_t kept;
+   } masks[] = {
+      {0, 0},
+      {SGX2_BLEND_KEEP_A_FLAG, 0xff000000},
+      {SGX2_BLEND_KEEP_B_FLAG | SGX2_BLEND_KEEP_R_FLAG, 0x00ff00ff},
+   };
+   colour(nir_imm_vec4(&b, 1.0, 0.5, 0.25, 1.0));
+   nir_shader *base = b.shader;
+
+   for (unsigned op = 0; op < 16; op++) {
+      for (const auto &m : masks) {
+         b.shader = nir_shader_clone(NULL, base);
+         extra_opts.blend = {};
+         extra_opts.blend.enable = true;
+         extra_opts.blend.logicop = op + SGX2_LOGICOP_BIAS;
+         extra_opts.blend.keep = m.keep;
+         ASSERT_TRUE(compile()) << out.log;
+         const std::string t = text(), head = blend_body("");
+         ASSERT_EQ(t.substr(0, head.size()), head);
+         bool ended = false;
+         const uint32_t got = run_logicop(t.substr(head.size()), src, dst, &ended);
+
+         EXPECT_EQ(got, ((op * 0x11111111u) & ~m.kept) | (dst & m.kept))
+            << "op " << op << " keep " << (unsigned)m.keep << "\n" << t;
+         EXPECT_TRUE(ended) << t;
+         ralloc_free(b.shader);
+      }
+   }
+   b.shader = base;
+}
+
+/* the polygon stipple's bit of every pixel, past the pattern's size too: rows with no likeness, rows
+ * of period 4, and one row everywhere */
+TEST_F(sgx2_compile_test, stipple_bits)
+{
+   uint32_t rows[3][SGX_STIPPLE_SIZE];
+
+   for (unsigned y = 0; y < SGX_STIPPLE_SIZE; y++) {
+      rows[0][y] = (y + 1) * 0x9e3779b1u;
+      rows[1][y] = (y % 4 + 1) * 0x9e3779b1u;
+      rows[2][y] = 0xf0f0a5c3u;
+   }
+   b.constant_fold_alu = true;
+   for (unsigned p = 0; p < 3; p++) {
+      unsigned wrong = 0;
+
+      for (unsigned i = 0; i < 2 * SGX_STIPPLE_SIZE; i++) {
+         for (unsigned j = 0; j < 2 * SGX_STIPPLE_SIZE; j++) {
+            /* the first pixels, then the last ones of a 4096 target */
+            const unsigned y = i < SGX_STIPPLE_SIZE ? i : 4096 - 2 * SGX_STIPPLE_SIZE + i;
+            const unsigned x = j < SGX_STIPPLE_SIZE ? j : 4096 - 2 * SGX_STIPPLE_SIZE + j;
+            nir_def *bit = sgx_stipple_bit(&b, nir_imm_float(&b, x + 0.5f),
+                                           nir_imm_float(&b, y + 0.5f), rows[p]);
+
+            ASSERT_TRUE(nir_def_is_const(bit));
+            wrong += nir_scalar_as_bool(nir_get_scalar(bit, 0)) !=
+                     (bool)(rows[p][y % SGX_STIPPLE_SIZE] >> (31 - x % SGX_STIPPLE_SIZE) & 1);
+         }
+      }
+      EXPECT_EQ(wrong, 0u) << "pattern " << p;
+   }
+   b.constant_fold_alu = false;
+}
+
+/* a wrapped texel position of c (in texels) as the GL's rules have it: the texel NEAREST reads */
+static int
+wrapped_texel(int i, int size, uint8_t wrap)
+{
+   const int period = 2 * size, m = ((i % period) + period) % period;
+
+   if (wrap == SGX_SLICE_WRAP_REPEAT)
+      return ((i % size) + size) % size;
+   if (wrap == SGX_SLICE_WRAP_MIRROR)
+      return m < size ? m : period - 1 - m;
+   return std::min(std::max(i, 0), size - 1);
+}
+
+/* the slice atlas's coordinates: at each texel's centre from one size below the texture to two past
+ * it, for each wrap and filter, the tile and the texel in it are the ones GL's wrap names, and half
+ * way between two slices each has half the weight */
+TEST_F(sgx2_compile_test, slice_coordinates)
+{
+   static const uint16_t sizes[][5] = {{5, 3, 7, 3, 3}, {4, 8, 1, 1, 1}, {16, 2, 4, 2, 2}};
+   unsigned wrong = 0;
+
+   b.constant_fold_alu = true;
+   for (const auto &z : sizes) {
+      for (uint8_t wrap = SGX_SLICE_WRAP_CLAMP; wrap <= SGX_SLICE_WRAP_MIRROR; wrap++) {
+         for (int axis = 0; axis < 3; axis++) {
+            for (int i = -z[axis]; i < 3 * z[axis]; i++) {
+               for (int mode = 0; mode < 3; mode++) {
+                  /* NEAREST, LINEAR at the centre, LINEAR half a slice on */
+                  struct sgx_slices s = {};
+                  float c[3];
+                  int want[3];
+
+                  for (int a = 0; a < 3; a++) {
+                     const int t = a == axis ? i : 0;
+
+                     s.size[a] = z[a];
+                     s.wrap[a] = wrap;
+                     c[a] = (t + 0.5f + (a == 2 && mode == 2 ? 0.5f : 0.0f)) / z[a];
+                     want[a] = wrapped_texel(t, z[a], wrap);
+                  }
+                  s.cols = z[3];
+                  s.rows = z[4];
+                  s.linear = mode != 0;
+                  nir_def *at[2] = {}, *weight = NULL;
+                  const bool two =
+                     sgx_slice_coords(&b, nir_imm_vec3(&b, c[0], c[1], c[2]), &s, at, &weight);
+
+                  EXPECT_EQ(two, s.linear && z[2] > 1);
+                  float total = 0.0f, mine = 0.0f, next = 0.0f;
+                  const int after = wrapped_texel((axis == 2 ? i : 0) + 1, z[2], wrap);
+
+                  for (int k = 0; k < (two ? 2 : 1); k++) {
+                     ASSERT_TRUE(nir_def_is_const(at[k]));
+                     const float w = !two ? 1.0f
+                                          : k ? nir_scalar_as_float(nir_get_scalar(weight, 0))
+                                              : 1.0f - nir_scalar_as_float(nir_get_scalar(weight, 0));
+                     const float x = nir_scalar_as_float(nir_get_scalar(at[k], 0)) * s.cols * (z[0] + 2);
+                     const float y = nir_scalar_as_float(nir_get_scalar(at[k], 1)) * s.rows * (z[1] + 2);
+                     const int col = (int)floorf(x / (z[0] + 2)), row = (int)floorf(y / (z[1] + 2));
+                     const int slice = row * s.cols + col;
+
+                     total += w;
+                     if (slice == want[2])
+                        mine += w;
+                     if (slice == after)
+                        next += w;
+                     wrong += fabsf(x - col * (z[0] + 2) - 1.0f - (want[0] + 0.5f)) > 1e-2f ||
+                              fabsf(y - row * (z[1] + 2) - 1.0f - (want[1] + 0.5f)) > 1e-2f ||
+                              slice < 0 || slice >= z[2];
+                  }
+                  if (mode == 2 && want[2] != after && z[2] > 1)
+                     wrong += fabsf(mine - 0.5f) > 1e-2f || fabsf(next - 0.5f) > 1e-2f;
+                  else if (mode != 2)
+                     wrong += fabsf(mine - 1.0f) > 1e-2f;
+                  wrong += fabsf(total - 1.0f) > 1e-5f;
+               }
+            }
+         }
+      }
+   }
+   b.constant_fold_alu = false;
+   EXPECT_EQ(wrong, 0u);
 }
 
 /* a colour mask keeping green and alpha, no blending: the products are the colour and
@@ -2397,8 +2642,24 @@ TEST_F(sgx2_compile_test, texture_single_channel_as_colour_converts)
 
 /* textureCube(s, v) with a vec3 varying: the PDS samples the whole coordinate (round 47), the
  * program is the same single move, and the iteration is marked as a cube's */
+/* a cube map read at a varying is a dependent read, its mip level from the quad's coordinates */
+TEST_F(sgx2_compile_test, texture_cube_at_a_varying_is_a_dependent_read)
+{
+   nir_variable *v = varying("dir", 3, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_CUBE, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   colour(tex_of(b, smp, nir_load_var(&b, v)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_NE(text().find("smp.3d"), std::string::npos) << text();
+   EXPECT_EQ(out.dep_tex_read, 1u);
+   EXPECT_EQ(out.n_samples, 0u);
+}
+
 TEST_F(sgx2_compile_test, texture_cube_sample_is_colour_move)
 {
+   extra_opts.debug2 |= SGX_DBG2_CUBE_PDS;
    nir_variable *dir = varying("dir", 3, VARYING_SLOT_VAR0);
    nir_variable *smp = var(nir_var_uniform,
       glsl_sampler_type(GLSL_SAMPLER_DIM_CUBE, false, false, GLSL_TYPE_FLOAT), "t", -1);
@@ -2446,8 +2707,8 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_is_a_dependent_read)
    EXPECT_NE(t.find("fma r4, pa0, r0.x, r2.x"), std::string::npos) << t;
    EXPECT_NE(t.find("ffrc"), std::string::npos) << t;
    /* (each component copied once into the read's pair: s2_coord_vec) */
-   EXPECT_NE(t.find("or pa2, r0, #0 [skipinv]\nor pa3, r4, #0 [skipinv]"), std::string::npos) << t;
-   EXPECT_NE(t.find("limm r0, #921088 [skipinv]"), std::string::npos) << t;
+   EXPECT_NE(t.find("or pa2, r0, #0\nor pa3, r4, #0\n"), std::string::npos) << t;
+   EXPECT_NE(t.find("limm r0, #921088\n"), std::string::npos) << t;
    EXPECT_NE(t.find("smp.2d pa2, pa2, r0\nwdf\nor pa0, pa2, #0 [skipinv]\nor o0, pa0, #0 [skipinv end_guess]"), std::string::npos) << t;
    EXPECT_EQ(out.dep_tex_read, 1u);
    EXPECT_EQ(out.n_samples, 0u);
@@ -2582,6 +2843,108 @@ TEST_F(sgx2_fs_dep_test, coordinate_over_its_varying_pair)
    EXPECT_NE(s.find("smp.2d pa0, pa0, "), std::string::npos) << s;
    EXPECT_EQ(s.find("or pa0, pa2"), std::string::npos) << s;
    EXPECT_EQ(out.n_code, FS_DEP_WORDS) << s;
+}
+
+/* atan's select between x and 1 / x is arithmetic: the reciprocal of 0.0 is clamped to the
+ * largest float, or 0 times it is NaN (hardware 2026-12-19, dEQP random.trigonometric) */
+TEST_F(sgx2_compile_test, select_of_a_reciprocal_is_finite)
+{
+   nir_def *x = nir_load_var(&b, varying("x", 4, VARYING_SLOT_VAR0));
+
+   colour(nir_bcsel(&b, nir_flt(&b, nir_imm_vec4(&b, 1, 1, 1, 1), nir_fabs(&b, x)),
+                    nir_frcp(&b, x), x));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+   EXPECT_NE(s.find("fmin"), std::string::npos) << s;
+   EXPECT_NE(s.find("fmax"), std::string::npos) << s;
+}
+
+/* an arm no reciprocal feeds is not clamped */
+TEST_F(sgx2_compile_test, select_of_finite_arms_is_not_clamped)
+{
+   nir_def *x = nir_load_var(&b, varying("x", 4, VARYING_SLOT_VAR0));
+
+   colour(nir_bcsel(&b, nir_flt(&b, nir_imm_vec4(&b, 1, 1, 1, 1), nir_fabs(&b, x)),
+                    nir_fmul_imm(&b, x, 0.25), x));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+   EXPECT_EQ(s.find("fmin"), std::string::npos) << s;
+}
+
+/* float(int(b)) of a boolean: the truncation's fabs on the boolean's fneg */
+TEST_F(sgx2_compile_test, abs_of_a_negated_boolean)
+{
+   nir_def *x = nir_load_var(&b, varying("x", 4, VARYING_SLOT_VAR0));
+   nir_def *n = nir_ineg(&b, nir_b2i32(&b, nir_flt(&b, x, nir_imm_vec4(&b, 1, 2, 3, 4))));
+
+   colour(nir_i2f32(&b, nir_f2i32(&b, nir_i2f32(&b, n))));
+   ASSERT_TRUE(compile()) << out.log;
+}
+
+/* the lines from the program's first up to its dependent read that have skipinv and write pa0 */
+static unsigned
+skipped_coordinate_writes(const std::string &s)
+{
+   std::istringstream in(s.substr(0, s.find("smp.2d")));
+   std::string line;
+   unsigned n = 0;
+
+   while (std::getline(in, line))
+      n += line.find(" pa0, ") != std::string::npos && line.find("skipinv") != std::string::npos;
+   return n;
+}
+
+/* the read's mip level comes from its 2 x 2 pixels' coordinates: those outside the triangle
+ * compute theirs too (s2_mark_helpers) */
+TEST_F(sgx2_fs_dep_test, uncovered_pixels_compute_the_coordinate)
+{
+   std::string s = build(SGX_DBG2_NO_FMA_LANES);
+
+   ASSERT_NE(s.find("smp.2d"), std::string::npos) << s;
+   EXPECT_EQ(skipped_coordinate_writes(s), 0u) << s;
+}
+
+/* vec2(1.0, b) with b in pa0, the coordinate over pa0 and pa1: b is read before 1.0 takes its
+ * register (hardware 2026-12-19, dEQP random.texture.fragment.12: one flat colour) */
+TEST_F(sgx2_compile_test, coordinate_over_the_varying_it_reads)
+{
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+   nir_variable *v = varying("b", 1, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_state_sa = true;
+   extra_opts.dep_pa0 = true;
+   extra_opts.uniform_immediates = true;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   colour(tex_of(b, smp, nir_vec2(&b, nir_imm_float(&b, 1.0f), nir_load_var(&b, v))));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+   ASSERT_NE(s.find("smp.2d pa0, pa0, "), std::string::npos) << s;
+   ASSERT_NE(s.find("limm pa0, #1065353216"), std::string::npos) << s;
+   /* pa0 is read once, before the limm that writes it */
+   EXPECT_NE(s.find(", pa0, #0"), std::string::npos) << s;
+   EXPECT_LT(s.find(", pa0, #0"), s.find("limm pa0, #1065353216")) << s;
+}
+
+/* and where a float word makes it: the class's unnamed h23 is the same flag */
+TEST_F(sgx2_fs_dep_test, uncovered_pixels_run_the_coordinates_float_words)
+{
+   std::string s = build(0);
+
+   EXPECT_NE(s.substr(0, s.find("smp.2d")).find("h23=0"), std::string::npos) << s;
+   EXPECT_EQ(s.substr(s.find("smp.2d")).find("h23=0"), std::string::npos) << s;
+}
+
+TEST_F(sgx2_fs_dep_test, nohelpers_skips_uncovered_pixels)
+{
+   std::string s = build(SGX_DBG2_NO_FMA_LANES | SGX_DBG2_NO_HELPERS);
+
+   EXPECT_GT(skipped_coordinate_writes(s), 0u) << s;
 }
 
 TEST_F(sgx2_fs_dep_test, nofmalanes_copies_the_coordinate)
@@ -2769,6 +3132,93 @@ TEST_F(sgx2_compile_test, discard_with_blending_is_refused)
    EXPECT_NE(strstr(out.log, "discard with blending"), nullptr) << out.log;
 }
 
+/* A vertex program's texture2D (usse2-isa.md "0x1c, texture reads in a vertex program"): the
+ * explicit-lod smp at level 0, its coordinate, lod, state and texel in temporaries, as pa holds
+ * the attributes */
+TEST_F(sgx2_compile_test, texture_vertex_read_is_an_explicit_lod_read)
+{
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+
+   start_vertex();
+   nir_variable *in = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+   nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position", VARYING_SLOT_POS);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   nir_def *a = nir_load_var(&b, in);
+
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   nir_store_var(&b, pos, nir_fadd(&b, a, tex_of(b, smp, nir_trim_vector(&b, a, 2))), 0xf);
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   size_t at = t.find("smp.2d");
+
+   ASSERT_NE(at, std::string::npos) << t;
+   std::string line = t.substr(at, t.find('\n', at) - at);
+   EXPECT_EQ(line.find("pa"), std::string::npos) << t;
+   EXPECT_EQ(line.find("sa"), std::string::npos) << t;
+   EXPECT_NE(line.find("lod"), std::string::npos) << t;
+   EXPECT_NE(t.find("wdf", at), std::string::npos) << t;
+   EXPECT_EQ(out.dep_tex_read, 1u);
+}
+
+/* ... and its textureCube: the coordinate's three registers in a row, whatever made them (dEQP
+ * texture.vertex.cube on the tablet: wrong faces when the third was elsewhere) */
+TEST_F(sgx2_compile_test, texture_vertex_cube_coordinate_is_one_run)
+{
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+
+   start_vertex();
+   nir_variable *in = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
+   nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position", VARYING_SLOT_POS);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_CUBE, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   nir_def *a = nir_load_var(&b, in);
+
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   nir_store_var(&b, pos, nir_fadd(&b, a, tex_of(b, smp, nir_trim_vector(&b, a, 3))), 0xf);
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+   size_t at = t.find("smp.3d"), r;
+
+   ASSERT_NE(at, std::string::npos) << t;
+   std::string line = t.substr(at, t.find('\n', at) - at), before = t.substr(0, at);
+   EXPECT_NE(line.find("lod"), std::string::npos) << t;
+   /* the second operand, the first source: its register and the two after it are each written */
+   r = line.find(", r");
+   ASSERT_NE(r, std::string::npos) << t;
+   unsigned first = (unsigned)atoi(line.c_str() + r + 3);
+   for (unsigned k = 0; k < 3; k++)
+      EXPECT_NE(before.find(" r" + std::to_string(first + k) + ","), std::string::npos) << t;
+   EXPECT_EQ(out.dep_tex_read, 1u);
+}
+
+/* gl_FrontFacing (usse2-isa.md "gl_FrontFacing: special register g16, bit 0"): the bit spread to
+ * a boolean, and inverted when the draw's front faces are the clockwise ones */
+TEST_F(sgx2_compile_test, front_facing_reads_g16_and_follows_the_front_winding)
+{
+   std::string t[2];
+
+   for (unsigned invert = 0; invert < 2; invert++) {
+      ralloc_free(b.shader);
+      b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, sgx_nir_options(), "test");
+      extra_opts.front_sa = 5; /* (the driver's: the face is read, not taken as true) */
+      extra_opts.front_face_invert = invert;
+      colour(nir_bcsel(&b, nir_load_front_face(&b, 1), nir_imm_vec4(&b, 0, 1, 0, 1),
+                       nir_imm_vec4(&b, 1, 0, 0, 1)));
+      ASSERT_TRUE(compile()) << out.log;
+      t[invert] = text();
+      EXPECT_NE(t[invert].find("g16"), std::string::npos) << t[invert];
+   }
+   EXPECT_EQ(t[0].find("xor"), std::string::npos) << t[0];
+   EXPECT_NE(t[1].find("xor"), std::string::npos) << t[1];
+}
+
 /* with no words given the program is a trial (the driver compiles at creation, before any texture
  * is bound), and made again for the draw's */
 TEST_F(sgx2_compile_test, texture_dependent_read_trial_has_zero_words)
@@ -2808,8 +3258,8 @@ TEST_F(sgx2_compile_test, texture_dependent_read_trial_then_draw_with_words)
       (pass ? draw : trial) = text();
    }
    EXPECT_NE(trial, draw);
-   EXPECT_NE(trial.find("limm r0, #0 [skipinv]\nlimm r1, #0"), std::string::npos) << trial;
-   EXPECT_NE(draw.find("limm r0, #921088 [skipinv]"), std::string::npos) << draw;
+   EXPECT_NE(trial.find("limm r0, #0\nlimm r1, #0"), std::string::npos) << trial;
+   EXPECT_NE(draw.find("limm r0, #921088\n"), std::string::npos) << draw;
 }
 
 /* The words of the program that ran on the hardware (usse2/lab/smp vr.s: T0 to T3 of a 64 x 64
@@ -2819,8 +3269,8 @@ TEST_F(sgx2_compile_test, texture_dependent_read_trial_then_draw_with_words)
  * destination are the pair pa0. */
 TEST_F(sgx2_compile_test, texture_dependent_read_matches_the_hardware_probe_words)
 {
-   /* (the probe's nop before the sample: SGX_COMPILER_DEBUG2=smpnop) */
-   extra_opts.debug2 |= SGX_DBG2_SMP_NOP;
+   /* (the probe's nop before the sample: SGX_COMPILER_DEBUG2=smpnop; its limms had skipinv) */
+   extra_opts.debug2 |= SGX_DBG2_SMP_NOP | SGX_DBG2_NO_HELPERS;
    nir_variable *smp = var(nir_var_uniform,
       glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
    static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
@@ -2875,6 +3325,58 @@ TEST_F(sgx2_compile_test, texture_dependent_read_pa0_probe)
       found |= out.code[i] == smp_pa0;
    EXPECT_TRUE(found) << text();
    EXPECT_NE(text().find("smp.2d pa0, pa0, r0"), std::string::npos) << text();
+}
+
+/* a dependent read in the pa0 form whose coordinate has its varying in y, or both swapped: the
+ * coordinate is written over pa0-pa1, which still hold the varying (dEQP random.texture.fragment.12:
+ * vec2(1.0, v) wrote pa0 = 1.0 and then copied it to pa1, so both coordinates were 1.0) */
+class sgx2_dep_coord_order_test : public sgx2_compile_test {
+ protected:
+   uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+
+   /* the program's words before its smp, for a coordinate made from a vec<comps> varying */
+   std::string coordinate_words(unsigned comps, const std::function<nir_def *(nir_def *)> &make)
+   {
+      driver_options();
+      extra_opts.dep_state_sa = true;
+      extra_opts.dep_pa0 = true;
+      extra_opts.tex_bgra = 1;
+      extra_opts.dep_tex_mask = 1;
+      extra_opts.dep_tex_words = words;
+      nir_def *v = nir_load_var(&b, varying("v", comps, VARYING_SLOT_VAR0));
+      nir_variable *samp =
+         var(nir_var_uniform, glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+             "t", 0);
+      colour(tex_of(b, samp, make(v)));
+      EXPECT_TRUE(compile()) << out.log;
+      const std::string s = text();
+      return s.substr(0, s.find("smp"));
+   }
+};
+
+TEST_F(sgx2_dep_coord_order_test, the_varying_in_y_is_read_before_x_is_written)
+{
+   const std::string s = coordinate_words(
+      1, [this](nir_def *v) { return nir_vec2(&b, nir_imm_float(&b, 1.0f), v); });
+   const size_t y = s.find("or pa1, pa0, #0"), x = s.find("limm pa0, #1065353216");
+
+   ASSERT_NE(y, std::string::npos) << s;
+   ASSERT_NE(x, std::string::npos) << s;
+   EXPECT_LT(y, x) << s;
+}
+
+TEST_F(sgx2_dep_coord_order_test, a_swapped_varying_goes_through_temporaries)
+{
+   const std::string s = coordinate_words(
+      2, [this](nir_def *v) { return nir_vec2(&b, nir_channel(&b, v, 1), nir_channel(&b, v, 0)); });
+   const size_t write = std::min(s.find("or pa0,"), s.find("or pa1,"));
+
+   ASSERT_NE(write, std::string::npos) << s;
+   /* nothing reads the varying once either register of the coordinate is written */
+   EXPECT_EQ(s.find(", pa0", write), std::string::npos) << s;
+   EXPECT_EQ(s.find(", pa1", write), std::string::npos) << s;
 }
 
 /* the variants of the order and spacing around the smp: the state first puts its four limms
@@ -3026,7 +3528,7 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_of_a_unit_without_words_re
 #define DEP_TEST_U8_UNORM_SCALE_IMM ", #998277249 " /* 1/255, a word's immediate */
 #define DEP_TEST_T3_WORD            3u
 #define DEP_TEST_T3_UNORM_FLAG      0x80000000u
-#define DEP_TEST_T3_UNORM_LIMM      "#3187671040 " /* 0x3e000000 with DEP_TEST_T3_UNORM_FLAG */
+#define DEP_TEST_T3_UNORM_LIMM      "#3187671040" /* 0x3e000000 with DEP_TEST_T3_UNORM_FLAG */
 
 class sgx2_dep_arith_test : public sgx2_compile_test {
  protected:
@@ -3217,9 +3719,10 @@ TEST_F(sgx2_compile_test, texture_srgb_decode)
 }
 
 /* only the units the key marks sRGB are decoded: unit 0 stays linear, unit 1
- * is decoded, and both texels are unpacked from packed U8 (two samples) */
+ * is decoded, and both texels are dependent reads that return F32 (two samples in arithmetic) */
 TEST_F(sgx2_compile_test, texture_srgb_decode_unit_one_only)
 {
+   extra_opts.debug2 |= SGX_DBG2_NO_HELPERS; /* (the words below have skipinv throughout) */
    PIN_REGISTERS();
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
    nir_variable *uw = varying("uw", 2, VARYING_SLOT_VAR1);
@@ -3236,66 +3739,65 @@ TEST_F(sgx2_compile_test, texture_srgb_decode_unit_one_only)
    ASSERT_TRUE(nir_lower_tex(b.shader, &to));
    ASSERT_TRUE(compile()) << out.log;
    EXPECT_EQ(text(), program(
-      "or r0, pa1, #0 [skipinv]\n"
-      "pck r2.x, r0.xxxx, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "pck r4.x, r0.yyyy, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "or r6, r2, #0 [skipinv]\n"
-      "or r7, r4, #0 [skipinv]\n"
-      "limm r8, #1033798545 [skipinv]\n"
-      "fmul r10, r6, r8.x\n"
-      "pck r6.x, r0.zzzz, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "fmul r12, r6, r8.x\n"
-      "or r8, r2, #0 [skipinv]\n"
-      "or r9, r4, #0 [skipinv]\n"
-      "limm r14, #1029785518 [skipinv]\n"
-      "fadd r16, r8, r14.x\n"
-      "fadd r8, r6, r14.x\n"
-      "limm r14, #1064478575 [skipinv]\n"
-      "fmul r18, r16, r14.x\n"
-      "fmul r16, r8, r14.x\n"
-      "flog2 r8.x, r18.x\n"
-      "flog2 r8.y, r18.y\n"
-      "flog2 r14.x, r16.x\n"
-      "limm r16, #1075419546 [skipinv]\n"
-      "fmul r18, r8, r16.x\n"
-      "fmul r8, r14, r16.x\n"
-      "fexp2 r14.x, r18.x\n"
-      "fexp2 r14.y, r18.y\n"
-      "fexp2 r16.x, r8.x\n"
-      "limm r8, #1025879782 [skipinv]\n"
-      "testmask.fsub.ge.dword r18, r8, r2 [skipinv nosched h12_15=8]\n"
-      "or r2, r18, #0 [skipinv]\n"
-      "limm r8, #1025879782 [skipinv]\n"
-      "testmask.fsub.ge.dword r18, r8, r4 [skipinv nosched h12_15=8]\n"
-      "or r3, r18, #0 [skipinv]\n"
-      "limm r4, #1025879782 [skipinv]\n"
-      "testmask.fsub.ge.dword r8, r4, r6 [skipinv nosched h12_15=8]\n"
-      "limm r4, #1065353216 [skipinv]\n"
-      "fsub r6, r4, r2 [h14=0]\n"
-      "fsub r18, r4, r8 [h14=0]\n"
-      "fmul r20, r6, r14\n"
-      "fmul r6, r18, r16\n"
-      "fma r14, r2, r10, r20\n"
-      "fma r2.x, r8, r12, r6\n"
-      "limm r6, #0 [skipinv]\n"
-      "fmax r8, r14, r6.x\n"
-      "fmax r10, r2, r6.x\n"
-      "fmin r2, r8, r4.x\n"
-      "fmin r6, r10, r4.x [h7_8=1]\n"
-      "pck r4.x, r0.wwww, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "or r7, r4, #0 [skipinv]\n"
-      "or r0, pa0, #0 [skipinv]\n"
-      "pck r4.x, r0.xxxx, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "pck r8.x, r0.yyyy, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "or r10, r4, #0 [skipinv]\n"
-      "or r11, r8, #0 [skipinv]\n"
-      "fadd r4, r2, r10\n"
-      "pck r2.x, r0.zzzz, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "pck r8.x, r0.wwww, r0 [h7_8=3 h9_11=0 h16=1]\n"
-      "or r0, r2, #0 [skipinv]\n"
-      "or r1, r8, #0 [skipinv]\n"
+      "limm r2, #0 [skipinv]\n"
+      "limm r3, #2147483648 [skipinv]\n"
+      "or r4, pa0, #0 [skipinv]\n"
+      "or r5, pa1, #0 [skipinv]\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r1, #0 [skipinv]\n"
+      "smp.2d r4, r4, r0 [h12_15=12]\n"
+      "wdf\n"
+      "limm r2, #0 [skipinv]\n"
+      "limm r3, #2147483648 [skipinv]\n"
+      "or r8, pa2, #0 [skipinv]\n"
+      "or r9, pa3, #0 [skipinv]\n"
+      "limm r0, #0 [skipinv]\n"
+      "limm r1, #0 [skipinv]\n"
+      "smp.2d r8, r8, r0 [h12_15=12]\n"
+      "wdf\n"
+      "limm r0, #1029785518 [skipinv]\n"
+      "fadd r2, r8, r0.x\n"
+      "limm r12, #1064478575 [skipinv]\n"
+      "fmul r14, r2, r12.x\n"
+      "flog2 r2.x, r14.x\n"
+      "flog2 r2.y, r14.y\n"
+      "fadd r14, r10, r0.x\n"
+      "fmul r0, r14, r12.x\n"
+      "flog2 r12.x, r0.x\n"
+      "limm r0, #1075419546 [skipinv]\n"
+      "fmul r14, r2, r0.x\n"
+      "fmul r2, r12, r0.x\n"
+      "fexp2 r0.x, r2.x\n"
+      "fexp2 r2.x, r14.x\n"
+      "fexp2 r2.y, r14.y\n"
+      "limm r12, #1025879782 [skipinv]\n"
+      "testmask.fsub.ge.dword r14, r12, r8 [skipinv nosched h12_15=8]\n"
+      "or r12, r14, #0 [skipinv]\n"
+      "or r14, r9, #0 [skipinv]\n"
+      "limm r16, #1025879782 [skipinv]\n"
+      "testmask.fsub.ge.dword r18, r16, r14 [skipinv nosched h12_15=8]\n"
+      "or r13, r18, #0 [skipinv]\n"
+      "limm r14, #1065353216 [skipinv]\n"
+      "fsub r16, r14, r12 [h14=0]\n"
+      "fmul r18, r16, r2\n"
+      "limm r2, #1033798545 [skipinv]\n"
+      "fmul r16, r8, r2.x\n"
+      "fma r20, r12, r16, r18\n"
+      "fmul r12, r10, r2.x\n"
+      "limm r2, #1025879782 [skipinv]\n"
+      "testmask.fsub.ge.dword r16, r2, r10 [skipinv nosched h12_15=8]\n"
+      "fsub r2, r14, r16 [h14=0]\n"
+      "fmul r18, r2, r0\n"
+      "fma r0.x, r16, r12, r18\n"
+      "limm r2, #0 [skipinv]\n"
+      "fmax r12, r20, r2.x\n"
+      "fmax r16, r0, r2.x\n"
+      "fmin r0, r16, r14.x [h7_8=1]\n"
+      "or r1, r11, #0 [skipinv]\n"
+      "fmin r2, r12, r14.x\n"
+      "fadd r8, r4, r2\n"
       "fadd r2, r6, r0\n"
-      "pck pa0, r4.zyxw, r2\n"
+      "pck pa0, r8.zyxw, r2\n"
       "or o0, pa0, #0 [skipinv end_guess]\n"
    ));
 }
@@ -3321,10 +3823,11 @@ TEST_F(sgx2_compile_test, texture_sample_blue_first_trades_red_and_blue)
    EXPECT_NE(t.find(".xxxx, pa0 [h7_8=3"), std::string::npos) << t; /* blue from pa0, low half */
 }
 
-/* two samples in arithmetic (the fbo mix shader): both stay packed U8, pa0 and pa1 (round 47),
- * and each channel is unpacked from its byte with the U8 source format move */
+/* two samples in arithmetic left to the PDS (nodeptwo; wrong on the hardware): both stay packed
+ * U8, pa0 and pa1 (round 47), and each channel is unpacked from its byte with the U8 source format move */
 TEST_F(sgx2_compile_test, texture_two_samples_in_arithmetic_unpack_u8)
 {
+   extra_opts.debug2 = SGX_DBG2_NO_DEP_TWO;
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
    nir_variable *uw = varying("uw", 2, VARYING_SLOT_VAR1);
    nir_variable *s0 = var(nir_var_uniform,
@@ -3344,6 +3847,36 @@ TEST_F(sgx2_compile_test, texture_two_samples_in_arithmetic_unpack_u8)
    EXPECT_NE(t.find("[h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t; /* the U8 source */
    EXPECT_EQ(t.find("h9_11=5"), std::string::npos) << t;                /* no F16 unpack */
    EXPECT_NE(t.find("or r"), std::string::npos) << t;                   /* pa1 copied to a pair */
+}
+
+/* the fbo mix shader as dEQP writes it (fbo.render.color.mix_*): both units read with the one
+ * coordinate, and half of each texel summed. Both are dependent reads that return F32, and no byte
+ * of a packed texel is unpacked */
+TEST_F(sgx2_compile_test, texture_two_samples_of_one_coordinate_half_each)
+{
+   nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+   nir_variable *s0 = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+   nir_variable *s1 = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t2", -1);
+   nir_def *c = nir_load_var(&b, uv);
+
+   s1->data.binding = s1->data.driver_location = 1;
+   colour(nir_fadd(&b, nir_fmul_imm(&b, tex_of(b, s0, c), 0.5),
+                   nir_fmul_imm(&b, tex_of(b, s1, c), 0.5)));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string t = text();
+
+   size_t first = t.find("smp.2d");
+
+   ASSERT_NE(first, std::string::npos) << t;
+   EXPECT_NE(t.find("smp.2d", first + 1), std::string::npos) << t;
+   EXPECT_EQ(t.find("[h7_8=3 h9_11=0 h16=1]"), std::string::npos) << t; /* no U8 source */
+   EXPECT_EQ(out.dep_tex_read, 3u);
+   ASSERT_EQ(out.n_iters, 1u);
+   EXPECT_FALSE(out.iters[0].sample);
+   if (getenv("SGX2_TEST_VERBOSE"))
+      printf("%s\n", t.c_str());
 }
 
 /* the doc's F16 to F32 move, assembled from the text our compiler prints for it:
@@ -3708,9 +4241,11 @@ TEST_F(sgx2_dep_wrap_test, many_reads_of_one_unit_share_a_quad_and_take_pairs_ag
 
 /* one unit more than the state quads the secondary writes */
 #define DEP_TEST_UNITS_PAST_QUADS (SGX_DEP_SA_MAX / SGX_DEP_TEX_WORDS + 1)
+#define DEP_TEST_LAST_BASE        0x3e123000u
 
-/* reads of more units than the secondary has state quads for are refused, said so */
-TEST_F(sgx2_dep_wrap_test, reads_of_five_units_refused)
+/* reads of more units than the secondary has state quads for: the last one's words are written
+ * to temporaries by the program */
+TEST_F(sgx2_dep_wrap_test, reads_of_five_units_last_state_in_temporaries)
 {
    static const unsigned units = DEP_TEST_UNITS_PAST_QUADS;
    uint32_t five[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {};
@@ -3732,9 +4267,21 @@ TEST_F(sgx2_dep_wrap_test, reads_of_five_units_refused)
    extra_opts.dep_tex_words = five;
    extra_opts.dep_state_sa = true;
    extra_opts.uniform_immediates = true;
+   /* a T2 (the base) of its own tells the last unit's words from the others' */
+   five[units - 1][2] = DEP_TEST_LAST_BASE;
    colour(sum);
-   EXPECT_FALSE(compile());
-   EXPECT_NE(std::string(out.log).find("texture units"), std::string::npos) << out.log;
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+   unsigned smp = 0, smp_sa = 0;
+
+   for (size_t at = s.find("smp.2d"); at != std::string::npos; at = s.find("smp.2d", at + 1)) {
+      smp++;
+      smp_sa += s.substr(at, s.find('\n', at) - at).find(", sa") != std::string::npos;
+   }
+   EXPECT_EQ(smp, units) << s;
+   EXPECT_EQ(smp_sa, units - 1) << s;
+   EXPECT_EQ(out.n_dep_sa, (units - 1) * SGX_DEP_TEX_WORDS);
+   EXPECT_NE(s.find("#" + std::to_string(DEP_TEST_LAST_BASE) + "\n"), std::string::npos) << s;
 }
 
 /* a dependent read writes its texel over its coordinate's first register: it does not take pa0
@@ -5093,6 +5640,69 @@ TEST_F(sgx2_invariance_test, shared_position_words_are_the_same)
    expect_movi_gaps();
 }
 
+/*
+ * A dot's movi at every place of an instruction line, by the number of adds ahead of it: on the
+ * tablet the one that ends a line loses its value unless the word before it is held, a plain nop
+ * not being enough (research/runs-2026-12-19/iregfix2: the vertex invariance cases 0 of 7 there and
+ * 7 of 7 anywhere else; pixel dots without the chains wrong there too). compile() checks every
+ * program; here the unfixed form must have some to find.
+ */
+#define LINE_SWEEP_COMPS 4u
+#define LINE_SWEEP_ADDS 16u
+#define LINE_SWEEP_DOTS 3u
+
+class sgx2_line_end_test : public sgx2_compile_test {
+ protected:
+   struct line_ends sweep(mesa_shader_stage stage, uint64_t debug)
+   {
+      const bool vertex = stage == MESA_SHADER_VERTEX;
+      struct line_ends n = {};
+      for (unsigned adds = 0; adds < LINE_SWEEP_ADDS; adds++) {
+         if (compiled)
+            sgx_shader_free(&out);
+         compiled = false;
+         if (vertex)
+            start_vertex();
+         else
+            start_fragment();
+         extra_opts.debug = debug;
+         nir_def *v = nir_load_var(&b, vertex ? var(nir_var_shader_in, glsl_vec4_type(), "a",
+                                                    VERT_ATTRIB_GENERIC0)
+                                              : varying("a", LINE_SWEEP_COMPS, VARYING_SLOT_VAR0));
+         nir_def *x = nir_channel(&b, v, 0);
+         for (unsigned k = 0; k < adds; k++)
+            x = nir_fadd(&b, nir_fmul(&b, x, x), nir_channel(&b, v, k % LINE_SWEEP_COMPS));
+         nir_def *p = nir_vec4(&b, x, nir_channel(&b, v, 1), nir_channel(&b, v, 2), x);
+         for (unsigned k = 0; k < LINE_SWEEP_DOTS; k++) {
+            nir_def *d = nir_fdot4(&b, p, v);
+            p = nir_vec4(&b, d, nir_frcp(&b, d), x, nir_channel(&b, p, 0));
+         }
+         if (vertex)
+            nir_store_var(&b, var(nir_var_shader_out, glsl_vec4_type(), "gl_Position",
+                                  VARYING_SLOT_POS), p, 0xf);
+         else
+            colour(p);
+         EXPECT_TRUE(compile()) << out.log;
+         const struct line_ends one = line_ends();
+         n.writes += one.writes;
+         n.unheld += one.unheld;
+      }
+      return n;
+   }
+};
+
+TEST_F(sgx2_line_end_test, vertex_movi)
+{
+   EXPECT_GT(sweep(MESA_SHADER_VERTEX, SGX_DBG_NO_MOVI_GAP).unheld, 0u);
+   EXPECT_EQ(sweep(MESA_SHADER_VERTEX, 0).unheld, 0u);
+}
+
+TEST_F(sgx2_line_end_test, pixel_movi_without_the_chains)
+{
+   EXPECT_GT(sweep(MESA_SHADER_FRAGMENT, SGX_DBG_NO_IREGS | SGX_DBG_NO_MOVI_GAP).unheld, 0u);
+   EXPECT_EQ(sweep(MESA_SHADER_FRAGMENT, SGX_DBG_NO_IREGS).unheld, 0u);
+}
+
 /* sm_jelly's jellyfish.frag (highp), the draw form the tablet runs: the caustics read is computed
  * from vWorld and uCurrentTime (a dependent read), colorMap from vTextureCoord (dependent too,
  * since the PDS's samples and smp do not mix), both clamped in the program. Each texel returns
@@ -5928,6 +6538,34 @@ srcb_component(const struct sgx2_isa_instr *in, unsigned lane)
           (l19_21 & SEL_LOW_MASK) << SEL_HIGH_SHIFT;
 }
 
+
+/* the internal-register writes of text(), each of which must follow a held word (or start the
+ * program). A movi has no such bit: one may come before, unless the write ends a line */
+static unsigned
+internal_writes_held(const std::string &s)
+{
+   std::string before;
+   unsigned writes = 0, word = 0;
+   for (size_t at = 0; at < s.size();) {
+      const size_t end = s.find('\n', at);
+      const std::string l = s.substr(at, end - at);
+      const size_t sp = l.find(' ');
+      at = end + 1;
+      if (sp != std::string::npos && (l.compare(sp, strlen(" r120"), " r120") == 0 ||
+                                      l.compare(sp, strlen(" r122"), " r122") == 0 ||
+                                      l.compare(sp, strlen(" r124"), " r124") == 0)) {
+         const bool ends_line = word % INSTR_LINE_WORDS == INSTR_LINE_WORDS - 1;
+         writes++;
+         EXPECT_TRUE(before.empty() || before.find("fa440700") == 0 || line_is_held(before) ||
+                     (before.find("movi") == 0 && !ends_line))
+            << before << "\n" << l << "\nin\n" << s;
+      }
+      before = l;
+      word++;
+   }
+   return writes;
+}
+
 class sgx2_iregs_order_test : public sgx2_compile_test {
  protected:
    nir_def *factor(const struct chain_factor *f, nir_def *v)
@@ -6148,7 +6786,7 @@ void sgx2_iregs_chain_test::chain()
    }
    colour(p);
    ASSERT_TRUE(compile()) << out.log;
-   text();
+   internal_writes_held(text());
 }
 
 TEST_P(sgx2_iregs_chain_test, compiles)
@@ -6178,4 +6816,30 @@ TEST_F(sgx2_iregs_order_test, scalar_conversion_as_the_driver_compiles_it)
    driver_options();
    product(f);
    expect_order();
+}
+
+/* dEQP-GLES2 shaders.functions.misc.multi_arg_int_fragment as the driver compiles it: the
+ * uniform it compares with is specialised, an immediate. Its first internal write followed a
+ * pair word without nosched and was the last of an eight-word line: wrong on the tablet */
+#define MULTI_ARG_SCALE 1.0025f
+#define MULTI_ARG_REF -3
+TEST_F(sgx2_iregs_order_test, the_word_before_an_internal_write_is_held)
+{
+   extra_opts.debug2 |= SGX_DBG2_IREGS_KEEP;
+   driver_options();
+   nir_def *v = nir_load_var(&b, varying("v", COLOUR_COMPS, VARYING_SLOT_VAR0));
+   nir_def *i = nir_f2i32(&b, nir_fmul_imm(&b, v, MULTI_ARG_SCALE));
+   nir_def *two = nir_iadd(&b, nir_swizzle(&b, i, (unsigned[]){1, 0, 2, 3}, COLOUR_COMPS),
+                           nir_swizzle(&b, i, (unsigned[]){3, 2, 1, 0}, COLOUR_COMPS));
+   nir_def *sums[2];
+   for (unsigned k = 0; k < ARRAY_SIZE(sums); k++) {
+      nir_def *x = k ? i : two;
+      sums[k] = nir_iadd(&b, nir_iadd(&b, nir_channel(&b, x, 0), nir_channel(&b, x, 1)),
+                         nir_iadd(&b, nir_channel(&b, x, 2), nir_channel(&b, x, 3)));
+   }
+   nir_def *same = nir_b2f32(&b, nir_ieq_imm(&b, nir_isub(&b, sums[1], sums[0]), MULTI_ARG_REF));
+   colour(nir_vec4(&b, same, same, same, nir_imm_float(&b, 1.0f)));
+   ASSERT_TRUE(compile()) << out.log;
+   const std::string s = text();
+   EXPECT_GT(internal_writes_held(s), 0u) << s;
 }

@@ -161,7 +161,7 @@ static void transfer_test_scene_plan(struct kunit *test)
 
 	/* A closing kick alone: the clear, then the kick, no store or load. */
 	KUNIT_ASSERT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, 0, T_TILES_X,
-						    T_TILES_Y), 0);
+						    T_TILES_Y, 1), 0);
 	t_plan_steps(s, steps);
 	KUNIT_EXPECT_STREQ(test, steps, "B0C0K0H0");
 	KUNIT_EXPECT_EQ(test, s->kick[0].ta_flags, T_TA_FLAGS_CLOSE);
@@ -172,7 +172,7 @@ static void transfer_test_scene_plan(struct kunit *test)
 
 	/* The working scene: a draw kick, its store, the load, the closing kick. */
 	KUNIT_ASSERT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 2, T_REGIONS, 0, T_TILES_X,
-						    T_TILES_Y), 0);
+						    T_TILES_Y, 1), 0);
 	t_plan_steps(s, steps);
 	KUNIT_EXPECT_STREQ(test, steps, "B0C0K0S0L1K1H0");
 	KUNIT_EXPECT_EQ(test, s->kick[0].ta_flags, T_TA_FLAGS_DRAW);
@@ -181,7 +181,7 @@ static void transfer_test_scene_plan(struct kunit *test)
 
 	/* The most: three draws, each stored and loaded back, then the close. */
 	KUNIT_ASSERT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, PVRSGX_SGX544_MAX_TA_KICKS, T_REGIONS,
-						    0, T_TILES_X, T_TILES_Y), 0);
+						    0, T_TILES_X, T_TILES_Y, 1), 0);
 	t_plan_steps(s, steps);
 	KUNIT_EXPECT_STREQ(test, steps, "B0C0K0S0L1K1S1L2K2S2L3K3H0");
 	for (u32 k = 0; k + 1 < PVRSGX_SGX544_MAX_TA_KICKS; k++)
@@ -190,25 +190,25 @@ static void transfer_test_scene_plan(struct kunit *test)
 
 	/* Per-core arrays: every core's, a stride apart. */
 	KUNIT_ASSERT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, T_CORE_STRIDE,
-						    T_TILES_X, T_TILES_Y), 0);
+						    T_TILES_X, T_TILES_Y, 1), 0);
 	KUNIT_EXPECT_EQ(test, s->ncores, PVRSGX_SGX544_MAX_CORES);
 	KUNIT_EXPECT_EQ(test, s->region_headers[0], (u32)T_REGIONS);
 	KUNIT_EXPECT_EQ(test, s->region_headers[1], (u32)(T_REGIONS + T_CORE_STRIDE));
 
 	/* No kick, too many, an empty target, a stride misaligned or overlapping. */
 	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 0, T_REGIONS, 0, T_TILES_X,
-						    T_TILES_Y), -EINVAL);
+						    T_TILES_Y, 1), -EINVAL);
 	KUNIT_EXPECT_EQ(test, s->nsteps, 0);
 	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, PVRSGX_SGX544_MAX_TA_KICKS + 1,
-						    T_REGIONS, 0, T_TILES_X, T_TILES_Y), -EINVAL);
-	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, 0, 0, T_TILES_Y),
+						    T_REGIONS, 0, T_TILES_X, T_TILES_Y, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, 0, 0, T_TILES_Y, 1),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, T_CORE_STRIDE_MISALIGNED,
-						    T_TILES_X, T_TILES_Y), -EINVAL);
+						    T_TILES_X, T_TILES_Y, 1), -EINVAL);
 	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, T_CORE_STRIDE_OVERLAP,
-						    T_TILES_X, T_TILES_Y), -EINVAL);
+						    T_TILES_X, T_TILES_Y, 1), -EINVAL);
 	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 1, T_REGIONS, T_CORE_STRIDE_UNPADDED,
-						    T_TILES_X, T_TILES_Y), -EINVAL);
+						    T_TILES_X, T_TILES_Y, 1), -EINVAL);
 }
 
 /*
@@ -219,19 +219,22 @@ static void transfer_test_scene_plan(struct kunit *test)
 static void transfer_test_tiling(struct kunit *test)
 {
 	static const struct {
-		u32 tiles_x, tiles_y, grid, mt_x, mt_y, entries, mtile_x, mtile_y;
+		u32 tiles_x, tiles_y, grid, mt_x, mt_y, entries, mtile_x, mtile_y, samples;
 	} cases[] = {
-		{ 2, 2, 2, 4, 4, 64, 0x01004004, 0x01004004 },
-		{ 8, 8, 2, 4, 4, 64, 0x01004004, 0x01004004 },
-		{ 16, 16, 2, 8, 8, 256, 0x02008008, 0x02008008 },
-		{ 16, 8, 2, 8, 4, 128, 0x02008008, 0x01004004 },
-		{ 20, 15, 4, 8, 4, 512, 0x82010018, 0x0100800c },
-		{ 64, 48, 4, 16, 12, 3072, 0x84020030, 0x03018024 },
+		{ 2, 2, 2, 4, 4, 64, 0x01004004, 0x01004004, 1 },
+		{ 8, 8, 2, 4, 4, 64, 0x01004004, 0x01004004, 1 },
+		{ 16, 16, 2, 8, 8, 256, 0x02008008, 0x02008008, 1 },
+		{ 16, 8, 2, 8, 4, 128, 0x02008008, 0x01004004, 1 },
+		{ 20, 15, 4, 8, 4, 512, 0x82010018, 0x0100800c, 1 },
+		{ 64, 48, 4, 16, 12, 3072, 0x84020030, 0x03018024, 1 },
+		/* 4x: a side of 2 units at 64 x 64; 256 entries at 256 x 256 */
+		{ 2, 2, 2, 2, 2, 64, 0x00802002, 0x00802002, PVRSGX_SGX544_MS_SAMPLES },
+		{ 8, 8, 2, 4, 4, 256, 0x01004004, 0x01004004, PVRSGX_SGX544_MS_SAMPLES },
 	};
 	struct pvrsgx_sgx544_tiling t;
 
 	for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
-		pvrsgx_sgx544_tiling(cases[i].tiles_x, cases[i].tiles_y, &t);
+		pvrsgx_sgx544_tiling(cases[i].tiles_x, cases[i].tiles_y, cases[i].samples, &t);
 		KUNIT_EXPECT_EQ(test, t.grid, cases[i].grid);
 		KUNIT_EXPECT_EQ(test, t.mt_x, cases[i].mt_x);
 		KUNIT_EXPECT_EQ(test, t.mt_y, cases[i].mt_y);
@@ -309,7 +312,7 @@ static void transfer_test_scene_run(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, r);
 	t_vdms(vdm);
 	KUNIT_ASSERT_EQ(test, pvrsgx_sgx544_ta_plan(s, vdm, 3, T_REGIONS, 0, T_TILES_X,
-						    T_TILES_Y), 0);
+						    T_TILES_Y, 1), 0);
 	KUNIT_EXPECT_EQ(test, pvrsgx_sgx544_ta_run(s, &t_ops, r), 0);
 	KUNIT_EXPECT_STREQ(test, r->log, "B0C0K0S0L1K1S1L2K2H0");
 

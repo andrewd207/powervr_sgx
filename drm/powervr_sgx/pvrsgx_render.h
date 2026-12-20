@@ -204,8 +204,17 @@ struct pvrsgx_render_job {
 };
 
 #define PVRSGX_VIS_SLOTS	16
+/* The counters a render has, 32-bit each (DRM_POWERVR_SGX_EXT_VIS_RESULTS). */
+#define PVRSGX_VIS_COUNTERS	8
 
 void pvrsgx_render_job_done(struct pvrsgx_job *job);
+/*
+ * The job's occlusion-query results buffer (DRM_POWERVR_SGX_EXT_VIS_RESULTS), taken and mapped, if
+ * the command names one; pvrsgx_render_job_fini() lets it go.
+ */
+int pvrsgx_render_vis_init(struct drm_file *file, struct pvrsgx_job *job);
+/* The most samples a pixel an RT dataset may have on this device. */
+u32 pvrsgx_rt_max_samples(const struct pvrsgx_device *sdev);
 
 int pvrsgx_render_ctx_init(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx, u32 pb_pages);
 void pvrsgx_render_ctx_fini(struct pvrsgx_device *sdev, struct pvrsgx_context *ctx);

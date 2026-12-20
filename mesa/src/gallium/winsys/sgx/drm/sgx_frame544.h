@@ -85,7 +85,7 @@ struct sgx544_code_heap {
 /* an iterating primary: the same data rows, then the DOUTU, a DOUTI a set
  * and HALT */
 #define SGX544_PRIMARY_ITERATED_WORDS (SGX544_PDS_ROW_WORDS * SGX544_PRIMARY_DATA_ROWS + \
-                                       SGX544_PRIMARY_DOUTIS_MAX + 2u)
+                                       SGX544_PRIMARY_ITER_DOUTIS_MAX + 2u)
 #define SGX544_RGN_WORDS_MAX        (SGX544_RGN_ENTRIES_MAX * SGX544_RGN_ENTRY_WORDS)
 /* The TA's background programs' rows in a render job, as the blit's
  * (RJ_PDS_ROWS); the kernel reads the programs from the block. */
@@ -153,14 +153,15 @@ void sgx544_bg_block(uint32_t secondary_va, uint32_t pctl, uint32_t primary_va,
                      unsigned w, unsigned h, uint32_t out[SGX544_BG_WORDS]);
 /* The tiling of a w x h target (sgx544_words.h, the region array) */
 struct sgx544_tiling {
-   unsigned tiles_x, tiles_y; /* the target's tiles */
+   unsigned split;            /* tiles a side for each 32-pixel unit: 1, or 2 at 4x */
+   unsigned tiles_x, tiles_y; /* the target's tiles, whole units */
    unsigned grid;             /* macrotiles a side: 2 or 4 */
    unsigned mt_x, mt_y;       /* a macrotile's tiles a side */
    unsigned pad_x, pad_y;     /* the grid's tiles a side: grid * mt */
    unsigned entries;          /* the array's: pad_x * pad_y */
 };
-/* false for an empty target or one past SGX544_TARGET_PX_MAX */
-bool sgx544_tiling(unsigned w, unsigned h, struct sgx544_tiling *t);
+/* false for an empty target or one past SGX544_TARGET_PX_MAX (at 4x, _4X) */
+bool sgx544_tiling(unsigned w, unsigned h, unsigned samples, struct sgx544_tiling *t);
 /* the number of the macrotile in grid column gx and row gy */
 unsigned sgx544_mt_number(unsigned grid, unsigned gx, unsigned gy);
 /* the region array of a tiling, t->entries of them: each tile inside the
@@ -194,6 +195,8 @@ void sgx544_stream(uint32_t isp_va, uint32_t request_base,
                    uint32_t out[SGX544_STREAM_WORDS]);
 /* the ISP A word for a depth compare (SGX544_ISPA_DCMP_VAL_*) and write */
 uint32_t sgx544_ispa(unsigned dcmp, bool depth_write);
+/* a draw's ISP B word: glPolygonOffset's factor and units, clamped to the fields' range */
+uint32_t sgx544_ispb(int factor, int units);
 /* the same with the pass type (SGX544_ISPA_PASS_TYPE_VAL_*) in b25-27 */
 uint32_t sgx544_ispa_pass(unsigned dcmp, bool depth_write, unsigned pass_type);
 /* one triangle, its window sized for temps; false if too many */
@@ -201,8 +204,9 @@ bool sgx544_object(const uint32_t pds_words[SGX544_OBJ_PDS_WORDS], unsigned temp
                    uint32_t colour, const struct sgx544_vertex v[SGX544_OBJ_VERTICES],
                    uint32_t out[SGX544_OBJ_WORDS]);
 /* the end-of-tile task (render form) writing a w x h target at dst_va, its rows pitch pixels apart
- * (a multiple of 2: the field counts 8-byte units; w for a target whose rows are as wide as it) */
-unsigned sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch,
+ * (a multiple of 2: the field counts 8-byte units; w for a target whose rows are as wide as it);
+ * with 4 samples each pixel's are averaged */
+unsigned sgx544_eot_task(uint32_t dst_va, unsigned w, unsigned h, unsigned pitch, unsigned samples,
                          uint32_t out[SGX544_EOT_TASK_WORDS]);
 /* the end-of-render task */
 unsigned sgx544_eor_task(uint32_t out[SGX544_EOR_TASK_WORDS]);
@@ -286,8 +290,11 @@ struct sgx544_iter {
 /* The DOUTI word iterating comps (1-4) components of set (0-15) with no
  * sample, last for the program's last DOUTI; 0 if out of range */
 uint32_t sgx544_douti_word(unsigned set, unsigned comps, bool last);
+/* The MOVS handing the DOUTI whose word is primary data word `word` its word, without its
+ * registers field (SGX544_PDS_DOUTI_REGS_MASK) */
+uint32_t sgx544_douti_movs(unsigned word);
 /* The primary program of a task that iterates n sets (1 to
- * SGX544_PRIMARY_DOUTIS_MAX) into pa0.., each after the last: DOUTU of the
+ * SGX544_PRIMARY_ITER_DOUTIS_MAX) into pa0.., each after the last: DOUTU of the
  * task at task_w0, a DOUTI per set, HALT. Its words, 0 if out of range */
 unsigned sgx544_primary_iterated(uint32_t task_w0, const struct sgx544_iter *it, unsigned n,
                                  uint32_t out[SGX544_PRIMARY_ITERATED_WORDS]);
@@ -364,6 +371,9 @@ struct sgx544_isp {
    uint32_t ispc[2];
    uint8_t ref[2];
 };
+/* an occlusion query on a draw: isp's A and B words with the query's result word named, index vis - 1;
+ * vis 0 is no query and leaves them */
+void sgx544_isp_vis(struct sgx544_isp *isp, unsigned vis);
 /* The block as the TA takes it: block (sgx544_ta_block's words) with isp's words and
  * groups (SGX544_TA_BLOCK_HDR_ISPC_FLAG and on); its length in words */
 unsigned sgx544_ta_block_isp(const uint32_t block[SGX544_TA_BLOCK_WORDS],
@@ -476,7 +486,7 @@ struct sgx544_ta_draw {
  * (sgx544_frame_clear_objects): a frame whose inputs are the last one's reuses its words. */
 struct sgx544_rgn_key {
    bool valid;
-   unsigned tiles_x, tiles_y; /* the tiling follows from them */
+   unsigned split, tiles_x, tiles_y; /* the tiling follows from them */
    uint32_t stream_off;       /* the streams' address less the request base (a move is
                                * added to the kept entries' offsets) */
    bool ta;                   /* a TA stage's (its first and last marks cleared) */
@@ -493,6 +503,7 @@ struct sgx544_streams_key {
 struct sgx544_frame {
    /* the caller's */
    unsigned width, height;
+   unsigned samples; /* a pixel: 4, or 1 (0 too) */
    /* the region arrays (sgx544_region_cores), core k's at region_headers +
     * k * the stride; set by sgx544_frame_3d() */
    unsigned region_cores;

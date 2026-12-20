@@ -154,12 +154,20 @@
 #define SGX544_MT_GRID_SMALL               2u  /* macrotiles a side */
 #define SGX544_MT_GRID_LARGE               4u
 #define SGX544_MT_SIDE_ALIGN               4u  /* a macrotile's side, in tiles */
+/* At 4x a tile covers 16 x 16 pixels: this many a side for each 32-pixel unit (sgx544-a31.md,
+ * "Multisampling (4x)"). The same rules then give the array in tiles; the registers and the
+ * region bound stay in 32-pixel units. The order of the entries in a macrotile of more than 4 x 4
+ * tiles and the 4 x 4 grid's start are 1x's (renders of 64, 256 and 1024 pixels a side are right in
+ * every pixel, tablet 2026-12-19, sgx_gl21_544 msaa64 to msaa1024) */
+#define SGX544_MS_TILE_SPLIT               2u
 /* a macrotile's tiles go in blocks of this many a side (round 32) */
 #define SGX544_MT_BLOCK_TILES              SGX544_MT_SIDE_ALIGN
 /* The 4 x 4 grid from this many target tiles (640 x 480 pixels and up) */
 #define SGX544_MT_GRID_LARGE_MIN_TILES     300u
 /* The largest target tried (round 32): the panel's 2048 pixels a side */
 #define SGX544_TARGET_PX_MAX               2048u
+/* The same at 4x: its array of 1024 x 1024 is the largest one of 1x */
+#define SGX544_TARGET_PX_MAX_4X            1024u
 #define SGX544_TARGET_TILES_MAX            (SGX544_TARGET_PX_MAX / SGX544_TILE_PX)
 /* The array's entries at most: the largest grid at the largest target */
 #define SGX544_RGN_MT_SIDE_MAX \
@@ -246,6 +254,20 @@
 /* The clear's ISP words: the only depth and stencil state known. */
 #define SGX544_OBJ_ISP_RAW_A_CLEAR         0x01d00200u
 #define SGX544_OBJ_ISP_RAW_B_CLEAR         0x0000f000u
+/* The ISP B word of a draw (sgx544_ispb): glPolygonOffset's units and factor, signed whole numbers
+ * of 5 bits, 0 and 0 for no offset (there is no enable). A unit is one
+ * step of a float32 at that depth while the kernel writes 0xe9 to the depth-bias register
+ * (SGX544_CR_DEPTH_BIAS), the factor's the slope a pixel along x. The low bits name an occlusion
+ * query's result word, with SGX544_ISPA_VIS_*; b12-15 are set in every draw. The TA keeps the
+ * word for the draws after it, so one with no offset has to send it again (sgx544-a31.md "Spec answers", Q3) */
+/* 8 to 4095 each wrote their own word of the results and no other (tablet 2026-12-20,
+ * sgx_gl21_544 visindex with the module's probe_vis_log) */
+#define SGX544_ISPB_VIS_INDEX_MASK         GENMASK(11, 0)
+#define SGX544_ISPB_UNITS_MASK             GENMASK(20, 16)
+#define SGX544_ISPB_FACTOR_MASK            GENMASK(25, 21)
+#define SGX544_ISPB_OFFSET_VAL_MASK        GENMASK(4, 0) /* a value's bits, two's complement */
+#define SGX544_ISPB_OFFSET_VAL_MIN         (-16)
+#define SGX544_ISPB_OFFSET_VAL_MAX         15
 #define SGX544_OBJ_ISP_RAW_C_CLEAR         0x4a304a30u
 /*
  * The ISP A word's depth fields (STATE.md "ISPA"; sgx544-a31.md round 34):
@@ -268,6 +290,12 @@
  * two-sided (both faces' groups follow; set in both faces' A words). b21 no colour write
  * (a colour mask of 0).
  */
+/* A draw of an occlusion query: both set, and the query's result word's index in its ISP B word. The
+ * word gets 1 when a sample passes, never a count */
+#define SGX544_ISPA_VIS_TEST_SHIFT         14
+#define SGX544_ISPA_VIS_TEST_FLAG          BIT(SGX544_ISPA_VIS_TEST_SHIFT)
+#define SGX544_ISPA_VIS_SET_SHIFT          18
+#define SGX544_ISPA_VIS_SET_FLAG           BIT(SGX544_ISPA_VIS_SET_SHIFT)
 #define SGX544_ISPA_SREF_MASK              GENMASK(7, 0)
 #define SGX544_ISPA_ISPC_SHIFT             8
 #define SGX544_ISPA_ISPC_FLAG              BIT(SGX544_ISPA_ISPC_SHIFT)
@@ -282,7 +310,7 @@
  * no gl_PointCoord reaches set 0 (types 5-7 draw nothing); no line width field is known (ISP B
  * at b0-7, b8-15, b16-23 and b24-31 changes nothing).
  */
-#define SGX544_ISPA_OBJTYPE_MASK           GENMASK(18, 15)
+#define SGX544_ISPA_OBJTYPE_MASK           GENMASK(17, 15)
 #define SGX544_ISPA_OBJTYPE_VAL_TRIANGLE   0u
 #define SGX544_ISPA_OBJTYPE_VAL_LINE       1u
 #define SGX544_ISPA_OBJTYPE_VAL_POINT      3u
@@ -443,6 +471,24 @@
 #define SGX544_PDS_RAW_DOUTI_THIRD         0x07041602u
 #define SGX544_PDS_RAW_DOUTI_FOURTH        0x07081b02u
 #define SGX544_PDS_DOUTI_REGS_MASK         GENMASK(5, 4)
+/* The MOVS that hands a DOUTI its data word, read from the four known ones (words 3-6 above)
+ * and the second sample's DOUTI of round 47 (0x07082102, word 8): it sends a pair of data words,
+ * the DOUTI's own and the next. src2 is the row of the DOUTI's word and src1 the row its next
+ * word is in for a word in DS1 (the word's own row for one in DS0); the first select is the
+ * word's place in its row (DS0 low, DS0 high, DS1 low, DS1 high), the second the next place.
+ * b0-3 the destination, b4-5 the iteration's registers less one (SGX544_PDS_DOUTI_REGS_MASK).
+ * Words 7-10 by this rule are **probable**: dEQP cases of five to eight sets draw right with
+ * them (research/runs-2026-12-19/gl, res-v3). */
+#define SGX544_PDS_DOUTI_MOVS_SRC1_ROW_MASK   GENMASK(23, 18)
+#define SGX544_PDS_DOUTI_MOVS_SRC2_ROW_MASK   GENMASK(17, 12)
+#define SGX544_PDS_DOUTI_MOVS_WORD_SEL_MASK   GENMASK(11, 10)
+#define SGX544_PDS_DOUTI_MOVS_NEXT_SEL_MASK   GENMASK(9, 8)
+#define SGX544_PDS_DOUTI_MOVS_DEST_MASK       GENMASK(3, 0)
+#define SGX544_PDS_DOUTI_MOVS_DEST_VAL_DOUTI  2u
+#define SGX544_PDS_ROW_DS0_WORDS              2u  /* a row's first two words are DS0's */
+/* Plain iterations a primary carries: a DOUTI word each at data words 3-10 of its three rows
+ * (SGX544_PRIMARY_DOUTIS_MAX is the merged and sampled forms', whose texture words follow) */
+#define SGX544_PRIMARY_ITER_DOUTIS_MAX     8u
 /* the primary's data words: DOUTU words 0 and 1, then the DOUTI words */
 #define SGX544_PRIMARY_DOUTU_W1_WORD       1u
 #define SGX544_PRIMARY_DOUTI_FIRST_WORD    3u
@@ -644,6 +690,9 @@
 #define SGX544_EMIT_HI_RAW_EVENT           0xfb20b108u
 #define SGX544_EMIT_LO_L_MASK              GENMASK(25, 21)
 #define SGX544_EMIT_LO_L_VAL_PBE           25u
+/* b22, in that field: the store averages each pixel's four samples */
+#define SGX544_EMIT_LO_RESOLVE_SHIFT       22
+#define SGX544_EMIT_LO_RESOLVE_FLAG        BIT(SGX544_EMIT_LO_RESOLVE_SHIFT)
 #define SGX544_EMIT_LO_RPT_MASK            GENMASK(20, 16)
 /* The end-of-tile emit's high word: 0xfb240000, the copy's per-tile
  * emit and every working TA render of the blit (hia=0xfb240000). The

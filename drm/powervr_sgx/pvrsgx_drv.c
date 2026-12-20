@@ -31,6 +31,7 @@
 #include "pvrsgx_kobj.h"
 #include "pvrsgx_prime.h"
 #include "pvrsgx_render.h"
+#include "pvrsgx_transfer.h"
 #include "pvrsgx_validate.h"
 #include "pvrsgx_vm.h"
 
@@ -114,7 +115,7 @@ static int pvrsgx_ioctl_dev_query(struct drm_device *drm, void *data, struct drm
 		struct drm_powervr_sgx_dev_query_limits lim = {
 			.rt_max_width = PVRSGX_RT_MAX_DIM,
 			.rt_max_height = PVRSGX_RT_MAX_DIM,
-			.rt_max_samples = sdev->family->cmds->max_samples,
+			.rt_max_samples = pvrsgx_rt_max_samples(sdev),
 			.pb_min_pages = PVRSGX_PB_MIN_PAGES,
 			.pb_default_pages = pvrsgx_pb_default_pages(sdev),
 			.pb_max_pages = pvrsgx_heaps(sdev)->pb_max_pages,
@@ -165,9 +166,12 @@ static int pvrsgx_ioctl_dev_query(struct drm_device *drm, void *data, struct drm
 			c.job_types &= ~(BIT(DRM_POWERVR_SGX_JOB_TYPE_RENDER) |
 					 BIT(DRM_POWERVR_SGX_JOB_TYPE_TRANSFER));
 		c.render_exts = render ? pvrsgx_cmd_ext_mask(render) : 0;
-		/* Occlusion-query results need a microkernel that collects them. */
-		if (!(sdev->fw.features & PVRSGX_UKFW_FEATURES_VIS_RESULTS_FLAG))
+		/* Occlusion-query results need a microkernel that collects them, or the SGX544's ISP. */
+		if (sdev->family->core == PVRSGX_CORE_SGX544 ? !pvrsgx_transfer_sgx544_vis() :
+		    !(sdev->fw.features & PVRSGX_UKFW_FEATURES_VIS_RESULTS_FLAG))
 			c.render_exts &= ~BIT_ULL(DRM_POWERVR_SGX_EXT_VIS_RESULTS);
+		if (!pvrsgx_transfer_sgx544_zls())
+			c.render_exts &= ~BIT_ULL(DRM_POWERVR_SGX_EXT_SGX544_ZLS);
 		c.ta_kick_exts = kick ? pvrsgx_cmd_ext_mask(kick) : 0;
 		c.transfer_exts = xfer ? pvrsgx_cmd_ext_mask(xfer) : 0;
 		if (!sdev->family->unisolated)	/* bring-up only, as the submit refuses it */

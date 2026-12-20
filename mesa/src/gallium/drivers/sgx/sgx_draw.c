@@ -155,10 +155,14 @@ zls_target(struct sgx_context *ctx, struct sgx_resource *zs, uint32_t w,
            uint32_t h, bool zs_cleared, unsigned samples, struct sgxws_target *t)
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
-   uint32_t bytes =
-      align(sgxws_zls_pixels(w, h, screen->core->host_tiled) * 5 * samples, 4096);
+   /* the SGX544's planes are padded to its 32 x 32 tiles (the winsys's stencil address) */
+   uint32_t bytes = align(sgxws_zls_pixels(w, h, screen->core->host_tiled ||
+                                                    screen->core->usse == SGX_USSE2) *
+                             5 * samples,
+                          4096);
 
-   if (!zs && samples > 1) {
+   /* (the SGX544 stores depth only when there is a buffer to keep) */
+   if (!zs && samples > 1 && screen->core->usse != SGX_USSE2) {
       if (sgxws_bo_valid(&ctx->ms_zls) && ctx->ms_zls_bytes < bytes) {
          sgxws_flush(ctx->hw, 0);
          ctx->recording = NULL;
@@ -193,6 +197,7 @@ zls_target(struct sgx_context *ctx, struct sgx_resource *zs, uint32_t w,
       zs->zls_bytes = bytes;
    }
    t->zls_va = zs->zls.va;
+   t->zls_flat = screen->core->usse == SGX_USSE2 && samples <= 1 ? &zs->zls_flat : NULL;
    /* The buffer holds the last render's samples (the depth's store doesn't
     * resolve, TEX.md section 7): a render at another count over the same size
     * rewrites it on the CPU first, so its load reads what was stored.  4 -> 1
@@ -3580,6 +3585,9 @@ sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
    }
    if (sgx_screen(pctx->screen)->core->usse == SGX_USSE2) {
+      for (unsigned i = 0; i < ctx->n_views; i++)
+         if (ctx->views[i] && ctx->views[i]->texture && ctx->views[i]->target != PIPE_BUFFER)
+            sgx_resource_zls_for_sampling(ctx, sgx_resource(ctx->views[i]->texture));
       sgx_draw544_vbo(ctx, info, drawid_offset, indirect, draws, num_draws);
       return;
    }

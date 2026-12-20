@@ -142,6 +142,8 @@ sgx544_debug_pctl_clear(void)
 /* the second store task's key (the end-of-tile task's is 4 words) */
 #define CODE_KEY_STORE2       0x5702u
 #define CODE_KEY_STORE2_WORDS 5u
+/* the end-of-tile task's: its target's address (no CODE_KEY_*), size and stride, and the samples */
+#define CODE_KEY_EOT_WORDS    5u
 /* the four dwords of a vertex stream's vec4 attribute */
 #define S544_ATTR_DWORDS 4u
 /* a list's vertices a primitive */
@@ -270,6 +272,8 @@ struct sgxws_544 {
    /* a draw of the frame writes colour or tests or writes depth: a clear after it starts a
     * render (the frame's other draws, stencil-only ones, may go after the background) */
    bool draws_ordered;
+   /* a draw of the frame may write depth or stencil: the target's buffer is stored into */
+   bool zs_written;
    /* the code heaps the frame's DOUTU words name */
    struct sgx544_code_heap code, vcode;
    /* the pixels the frame's draws reach (their clips), or every pixel (drawn_all: a draw with
@@ -414,6 +418,13 @@ sgxws_544_begin(struct sgxws_ctx *c)
    s->fixed_placed = false;
    s->depth_used = false;
    s->draws_ordered = false;
+   s->zs_written = false;
+   /* a buffer of one depth and stencil 0 starts the render without a load */
+   if (c->target.zls_load && c->target.zls_flat && c->target.zls_flat->on) {
+      c->target.zls_load = false;
+      s->depth = c->target.zls_flat->depth;
+      s->depth_write = true;
+   }
    s->last_pri.n = s->last_sec.n = 0;
    s->drawn = (struct sgxws_rect){0, 0, 0, 0};
    s->drawn_all = false;
@@ -440,6 +451,10 @@ sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask, bool write_d
       struct sgxws_target t = c->target;
       int e;
 
+      /* the next render starts from the depth this one stores, unless the clear replaces it:
+       * the first may have started with a clear of its own and loaded nothing (dEQP's
+       * fbo.render.recreate_colorbuffer.no_rebind_*_depth_component16) */
+      t.zls_load = t.zls_va != 0 && !write_depth;
       if ((e = sgxws_flush(c, 0)) || (e = sgxws_begin(c, rt, &t)))
          return e;
    }
@@ -697,7 +712,7 @@ fprint_frame_context(uint64_t h, const struct sgxws_ctx *c, const struct sgxws_5
    h = fprint_tex_words(h, t->tex544, t->tex_fprint);
    h = sgx_fprint_u32(h, ta_pass);
 
-   if (!sgx544_tiling(rt->w, rt->h, &tl)) {
+   if (!sgx544_tiling(rt->w, rt->h, t->samples, &tl)) {
       h = sgx_fprint_u32(h, 0);
       return h;
    }
@@ -715,7 +730,7 @@ fprint_frame_context(uint64_t h, const struct sgxws_ctx *c, const struct sgxws_5
    h = sgx_fprint_words(h, nop, n);
    n = sgx544_eor_task(eor);
    h = sgx_fprint_words(h, eor, n);
-   n = sgx544_eot_task(0, rt->w, rt->h, rt->w, eot);
+   n = sgx544_eot_task(0, rt->w, rt->h, rt->w, t->samples, eot);
    h = sgx_fprint_words(h, eot, n);
    n = sgx544_pixel_event(fprint_doutu_temps(SGX544_EOT_TEMPS),
                           fprint_doutu_temps(SGX544_EOR_REGS), pe);
@@ -781,8 +796,8 @@ fprint_frame_context(uint64_t h, const struct sgxws_ctx *c, const struct sgxws_5
    h = sgx_fprint_words(h, rgn, tl.entries * SGX544_RGN_ENTRY_WORDS);
 
    /* the TA's fixed programs (DOUTU code addresses masked) */
-   bound = FIELD_PREP(SGX544_TA_BOUND_X_MASK, tl.tiles_x - 1) |
-           FIELD_PREP(SGX544_TA_BOUND_Y_MASK, tl.tiles_y - 1);
+   bound = FIELD_PREP(SGX544_TA_BOUND_X_MASK, tl.tiles_x / tl.split - 1) |
+           FIELD_PREP(SGX544_TA_BOUND_Y_MASK, tl.tiles_y / tl.split - 1);
    n = sgx544_ta_wk_pds(SGX544_TA_TERM_RAW_PA0, bound, fprint_doutu_temps(0), ta_term);
    h = sgx_fprint_words(h, ta_term, n);
    n = sgx544_ta_wk_pds(SGX544_TA_UPDATE_RAW_PA0, 0, fprint_doutu_temps(0), ta_update);
@@ -1231,7 +1246,7 @@ s544_room(struct sgxws_ctx *c, const struct s544_draw_bytes *b, unsigned n_draws
    uint32_t vdm = SGX544_TA_STREAM_WORDS(n_draws) * 4 + ALIGN_BLOCK;
 
    /* (a target past the tiling is refused, loudly, by the flush) */
-   if (sgx544_tiling(c->rt->w, c->rt->h, &tl))
+   if (sgx544_tiling(c->rt->w, c->rt->h, c->target.samples, &tl))
       gen += s544_gen_fixed_bytes(&tl);
    if (!s->fixed_placed) {
       pix += S544_FIXED_PDS_PIX_BYTES;
@@ -1267,10 +1282,13 @@ s544_split(struct sgxws_ctx *c)
                 "draws so far rendered and the rest in a render that loads the target's colour",
                 s->n_draws);
    s->told_split = true;
-   if (s->depth_used && !s->told_split_depth)
+   /* the depth so far is stored and loaded back, where the target has a buffer for it */
+   const bool keeps_depth = t.zls_va != 0;
+
+   if (!keeps_depth && s->depth_used && !s->told_split_depth)
       mesa_loge("sgx: SGX544: a split frame's depth is NOT KEPT: the draws after the split are "
                 "tested against the depth clear alone");
-   s->told_split_depth |= s->depth_used;
+   s->told_split_depth |= !keeps_depth && s->depth_used;
    if ((!t.tex544[SGX544_TEX_T2_INDEX] || getenv(SGX544_NO_LOAD_ENV)) && !s->told_split_no_load) {
       mesa_loge("sgx: SGX544: a split frame's target can't be loaded back: the draws before the "
                 "split are NOT KEPT");
@@ -1278,12 +1296,15 @@ s544_split(struct sgxws_ctx *c)
    }
    c->room_flushes++;
    memcpy(use, c->use, sizeof(use));
+   t.zls_load = keeps_depth;
    if ((e = sgxws_flush(c, 0)) || (e = sgxws_begin(c, rt, &t)))
       return e;
    memcpy(c->use, use, sizeof(use));
    c->n_use = n_use;
-   s->depth = depth;
-   s->depth_write = depth_write;
+   if (!keeps_depth) {
+      s->depth = depth;
+      s->depth_write = depth_write;
+   }
    return 0;
 }
 
@@ -1389,7 +1410,7 @@ s544_draw_bytes(struct sgxws_ctx *c, const struct s544_draw *r, unsigned count,
       b->n_pri = sgx544_primary_iterated(task_w0, r->iters, r->n_iters, b->pri);
       if (!b->n_pri) {
          mesa_loge("sgx: SGX544: a fragment program's %u iterations are out of range "
-                   "(at most %u sets): not drawn", r->n_iters, SGX544_PRIMARY_DOUTIS_MAX);
+                   "(at most %u sets): not drawn", r->n_iters, SGX544_PRIMARY_ITER_DOUTIS_MAX);
          return -EINVAL;
       }
    } else {
@@ -1602,6 +1623,7 @@ s544_add_drawn(struct sgxws_544 *s, const struct sgxws_state *st)
    d->y1 = MAX2(d->y1, st->clip.y1);
 }
 
+static_assert(SGXWS_SGX544_4X_PX_MAX == SGX544_TARGET_PX_MAX_4X, "the driver refuses what the tiling does");
 static_assert(SGXWS_TILE_MASK_TILE_PX == SGX544_TILE_PX, "a tile mask's bit is a render tile");
 
 /*
@@ -1889,6 +1911,9 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
             r->isp.ref[f] = st->stencil_ref[f];
          }
       }
+      if (st->depth_bias)
+         r->isp.ispb = sgx544_ispb((int)st->bias_factor, st->bias_units);
+      sgx544_isp_vis(&r->isp, st->vis);
       /* (lines and points are not culled) */
       r->cull = d->prim == SGXWS_TRIANGLES ? mte_cull(st) : SGX544_TA_BLOCK_MTE_CULL_VAL_NONE;
       sgx544_ta_viewport(st->vp_scale, st->vp_translate, r->viewport);
@@ -2079,6 +2104,11 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
        FIELD_GET(SGX544_ISPA_DCMP_MASK, r->isp.ispa) != SGX544_ISPA_DCMP_VAL_ALWAYS ||
        !(r->isp.ispa & SGX544_ISPA_DWRITE_OFF_FLAG))
       s->draws_ordered = true;
+   if (!(r->isp.ispa & SGX544_ISPA_DWRITE_OFF_FLAG) || r->isp.stencil)
+      s->zs_written = true;
+   /* an occlusion query's draw: the render it is in has a result slot (after any split) */
+   if (d->state && d->state->vis)
+      sgxws_vis_slot(c);
    s->draws[s->n_draws++] = *r;
    s544_add_drawn(s, d->state);
    c->draws++;
@@ -2132,10 +2162,10 @@ sgxws_544_build(struct sgxws_ctx *c)
    int e;
    uint64_t ht = sgxws_host_t0(c);
 
-   if (sgxws_target_twiddled(&c->target) || c->target.samples > 1) {
+   if (sgxws_target_twiddled(&c->target)) {
       if (!s->told_target)
-         mesa_loge("sgx: SGX544: the end-of-tile task writes rows of one sample: a "
-                   "twiddled or 4x target is not rendered");
+         mesa_loge("sgx: SGX544: the end-of-tile task writes rows: a twiddled target is not "
+                   "rendered");
       s->told_target = true;
       return -ENOTSUP;
    }
@@ -2160,6 +2190,7 @@ sgxws_544_build(struct sgxws_ctx *c)
           sizeof(*f) - offsetof(struct sgx544_frame, n_streams));
    f->width = c->rt->w;
    f->height = c->rt->h;
+   f->samples = MAX2(c->target.samples, 1);
    f->clear_argb = s->argb;
    /* a render that keeps the target's colour loads it as its background (SGX_NO_LOAD=1: the
     * clear to colour 0 instead, as before the load) */
@@ -2171,17 +2202,26 @@ sgxws_544_build(struct sgxws_ctx *c)
                 f->width, f->height, c->target.va, f->load ? "the background loads the target" : "the background clears",
                 s->colour_cleared, f->load_tex[0], f->load_tex[1], f->load_tex[2], f->load_tex[3]);
    /* a partial render: only the tiles its draws and the target's damage reach */
-   if (s544_keep(c, f->load, &s->keep)) {
+   if (f->samples == 1 && s544_keep(c, f->load, &s->keep)) {
       f->keep = s->keep.words;
       f->keep_row_tiles = SGXWS_TILE_MASK_ROW_TILES;
    }
    f->clear_depth = s->depth;
    f->clear_depth_write = s->depth_write;
+   /* depth and stencil as the render started, at one value without a load: noted, not stored */
+   if (c->target.zls_va && c->target.zls_flat && !c->target.zls_nostore) {
+      struct sgxws_zls_flat *flat = c->target.zls_flat;
+
+      flat->on = !c->target.zls_load && !s->zs_written;
+      flat->depth = s->depth_write ? s->depth : SGX544_BG_DEPTH;
+      c->target.zls_nostore = flat->on;
+   }
    f->code = s->code;
    f->vcode = s->vcode;
-   if (!sgx544_tiling(f->width, f->height, &tl)) {
-      mesa_loge("sgx: SGX544: a %ux%u target is past the %u pixels a side run",
-                f->width, f->height, SGX544_TARGET_PX_MAX);
+   if (!sgx544_tiling(f->width, f->height, f->samples, &tl)) {
+      mesa_loge("sgx: SGX544: a %ux%u target of %u samples is past the %u pixels a side run",
+                f->width, f->height, f->samples,
+                f->samples > 1 ? SGX544_TARGET_PX_MAX_4X : SGX544_TARGET_PX_MAX);
       return s544_build_failed(c, "the target is too large", -E2BIG);
    }
 
@@ -2206,8 +2246,9 @@ sgxws_544_build(struct sgxws_ctx *c)
       f->va.use_pixel = cached_code(c, false, key, 1, w, n);
    }
    key[0] = f->va.target, key[1] = f->width, key[2] = f->height, key[3] = c->target.stride;
-   n = sgx544_eot_task(f->va.target, f->width, f->height, c->target.stride, w);
-   f->va.use_eot = cached_code(c, false, key, 4, w, n);
+   key[4] = f->samples;
+   n = sgx544_eot_task(f->va.target, f->width, f->height, c->target.stride, f->samples, w);
+   f->va.use_eot = cached_code(c, false, key, CODE_KEY_EOT_WORDS, w, n);
    if (s->pe_form >= SGX544_PE_FORM_VAL_STOCK_RENDER) {
       key[0] = CODE_KEY_STORE2, key[1] = f->va.target, key[2] = f->width, key[3] = f->height;
       key[4] = c->target.stride;

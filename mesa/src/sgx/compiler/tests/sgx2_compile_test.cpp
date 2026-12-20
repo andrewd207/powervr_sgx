@@ -3206,6 +3206,46 @@ TEST_F(sgx2_compile_test, discard_in_a_branch_is_killed_past_it)
    expect_two_phases(out, text(), 3u);
 }
 
+/* with blending and no depth or stencil written (discard_keeps_tile): no kill. The blended colour is
+ * in a pa, and o0 is written once, by the last word, from it or from the tile under the mask */
+#define TEST_LOGICOP_XOR 6 /* enum pipe_logicop's */
+TEST_F(sgx2_compile_test, discard_with_blending_keeps_the_tile)
+{
+   for (unsigned form = 0; form < 4; form++) {
+      const bool always = form == 1;
+
+      start_fragment();
+      extra_opts.blend = {};
+      extra_opts.blend.enable = true;
+      extra_opts.discard_keeps_tile = true;
+      extra_opts.blend.rgb_src = extra_opts.blend.alpha_src = SGX2_BLEND_FACTOR_ONE;
+      extra_opts.blend.rgb_dst = extra_opts.blend.alpha_dst = SGX2_BLEND_FACTOR_ONE;
+      if (form == 2) /* the product form */
+         extra_opts.blend.keep = SGX2_BLEND_KEEP_A_FLAG;
+      if (form == 3)
+         extra_opts.blend.logicop = TEST_LOGICOP_XOR + SGX2_LOGICOP_BIAS;
+      nir_variable *v = varying("v", 4, VARYING_SLOT_VAR0);
+      nir_def *x = nir_load_var(&b, v);
+      if (always)
+         nir_discard(&b);
+      else
+         nir_discard_if(&b, nir_flt_imm(&b, nir_channel(&b, x, 0), 0.5f));
+      colour(x);
+      ASSERT_TRUE(compile()) << out.log;
+      EXPECT_FALSE(out.discards);
+      EXPECT_EQ(out.phase1, 0u);
+      EXPECT_EQ(out.n_pa, 6u); /* the varying's four, the mask, the blended colour */
+      std::string t = text();
+
+      EXPECT_EQ(t.find("atst8"), std::string::npos) << t;
+      size_t o0 = t.find("or o0, "), end = t.find("end");
+      ASSERT_NE(o0, std::string::npos) << t;
+      EXPECT_GT(end, o0) << t;
+      EXPECT_EQ(t.find(" o0, ", o0 + 5), std::string::npos) << t;
+      EXPECT_NE(t.find("and r1, o0, pa4"), std::string::npos) << t;
+   }
+}
+
 /* with blending the draw would not be punch-through; its form is not known on the SGX544 */
 TEST_F(sgx2_compile_test, discard_with_blending_is_refused)
 {
@@ -3251,9 +3291,9 @@ TEST_F(sgx2_compile_test, texture_vertex_read_is_an_explicit_lod_read)
    EXPECT_EQ(out.dep_tex_read, 1u);
 }
 
-/* ... with a LINEAR magnifying and a nearest minifying filter of mipmaps, whose LINEAR bit the program
- * sets for its own level of detail; and not with the other filters, or at level 0 */
-TEST_F(sgx2_compile_test, texture_vertex_read_magnifies_at_level_zero_alone)
+/* ... with a LINEAR magnifying and a nearest minifying filter of mipmaps: a level of detail up to 0.5 is
+ * read as 0, which magnifies; as it is with the other filters, or without one */
+TEST_F(sgx2_compile_test, texture_vertex_read_magnifies_up_to_level_half)
 {
    static const struct {
       uint32_t t0;
@@ -3272,6 +3312,7 @@ TEST_F(sgx2_compile_test, texture_vertex_read_magnifies_at_level_zero_alone)
          {k.t0, 0xcc03f03f, 0x3e007000, 0x3e000000},
       };
 
+      start_fragment(); /* (frees the last) */
       start_vertex();
       nir_variable *in = var(nir_var_shader_in, glsl_vec4_type(), "a", VERT_ATTRIB_GENERIC0);
       nir_variable *pos = var(nir_var_shader_out, glsl_vec4_type(), "gl_Position", VARYING_SLOT_POS);
@@ -3287,7 +3328,7 @@ TEST_F(sgx2_compile_test, texture_vertex_read_magnifies_at_level_zero_alone)
       ASSERT_TRUE(compile()) << out.log;
       std::string t = text();
 
-      EXPECT_EQ(t.find("shr ") != std::string::npos, k.switches) << std::hex << k.t0 << "\n" << t;
+      EXPECT_EQ(t.find("asr ") != std::string::npos, k.switches) << std::hex << k.t0 << "\n" << t;
    }
 }
 

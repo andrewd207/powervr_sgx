@@ -465,14 +465,12 @@ struct s2_layout {
  * with mipmaps */
 #define S2_DEP_T0_WORD            0u
 #define S2_DEP_T0_MIN_LINEAR_FLAG BITFIELD_BIT(10)
-#define S2_DEP_T0_MAG_LINEAR_SHIFT 12
-#define S2_DEP_T0_MAG_LINEAR_FLAG BITFIELD_BIT(S2_DEP_T0_MAG_LINEAR_SHIFT)
+#define S2_DEP_T0_MAG_LINEAR_FLAG BITFIELD_BIT(12)
 #define S2_DEP_T0_MIPS_MASK       BITFIELD_RANGE(17, 10)
 #define S2_DEP_T0_MIPS            0x07f80000u /* 0x3fc in the field */
-/* a vertex read's level of detail under this magnifies (s2_vtx_t0): less than the sampler's level
- * fraction resolves, a choice of ours */
-#define S2_VTX_LOD_MAG_MAX        (1.0f / 256.0f)
-#define S2_F32_SIGN_SHIFT         31
+/* with those filters a level of detail up to this magnifies (OpenGL ES 2.0 3.7.8's c) */
+#define S2_VTX_LOD_MAG_MAX        0.5f
+#define S2_F32_SIGN_SHIFT         31u
 
 enum s2_val_kind {
    S2_VAL_NONE = 0,
@@ -680,6 +678,9 @@ struct s2_ctx {
    bool discard_on, discards, straight;
    /* the kill after the colour (sgx_ctx.late_kill): the discard, kept until the colour is made */
    nir_intrinsic_instr *late_discard;
+   /* a discard that keeps the tile's colour (discard_keeps_tile): the word that writes its mask, all
+    * ones where the pixel is discarded, to a pa */
+   struct s2_ins *tile_mask;
    unsigned n_discards;
 };
 
@@ -3772,6 +3773,13 @@ s2_cmp_only_for_ifs(struct s2_ctx *s, nir_alu_instr *alu, bool at_alu)
    return !list_is_empty(&alu->def.uses);
 }
 
+/* a blended draw's discard that puts the tile's colour back, instead of a kill */
+static bool
+s2_discard_keeps_tile(const struct s2_ctx *s)
+{
+   return s->c->opts->blend.enable && s->c->opts->discard_keeps_tile;
+}
+
 /* a comparison whose every use is a discard's condition: the discard tests its
  * inverse straight into p1 (the stock compiler's discard form), and the value
  * is never made. Only SSA sources are deferred: a register variable's value
@@ -3780,7 +3788,7 @@ static bool
 s2_cmp_only_for_discard(struct s2_ctx *s, nir_alu_instr *alu)
 {
    enum sgx2_isa_test_cond cond;
-   if (!s->discard_on || !s2_cmp_cond(alu->op, &cond) || alu->def.num_components != 1)
+   if (!s->discard_on || s2_discard_keeps_tile(s) || !s2_cmp_cond(alu->op, &cond) || alu->def.num_components != 1)
       return false;
    nir_legacy_alu_dest ld = nir_legacy_chase_alu_dest(&alu->def);
    if (!ld.dest.is_ssa || ld.fsat)
@@ -4473,31 +4481,32 @@ s2_fma_into(struct s2_ctx *s, struct s2_ref d, struct s2_ref a, struct s2_ref b,
 }
 
 /*
- * A vertex read's T0 for its level of detail. With a LINEAR magnifying filter and a nearest
- * minifying one of mipmaps the SGX544 magnifies up to a level of detail of 0.5, not 0, as OpenGL ES
- * 2.0 3.7.8 has it (its c); dEQP's reference, and so every conformant driver, switches at 0
- * (texture.vertex.cube.filtering.nearest_mipmap_*_linear_*, six cases, the minified quarter at 0.19).
- * The level of detail is the program's own here, so the LINEAR bit is set only where it magnifies.
+ * With a LINEAR magnifying filter and a nearest minifying one of mipmaps, OpenGL ES 2.0 3.7.8
+ * magnifies up to a level of detail of 0.5, and the SGX544 up to 0 (dEQP
+ * texture.vertex.cube.filtering.nearest_mipmap_*_linear_*, the quarter at 0.19: nearest texels where
+ * the reference has LINEAR ones). A vertex program's level of detail is its own, so one up to 0.5
+ * is read as 0, which magnifies.
  */
 static bool
-s2_vtx_t0_switches(uint32_t t0)
+s2_vtx_lod_magnifies_past_0(uint32_t t0)
 {
    return (t0 & S2_DEP_T0_MAG_LINEAR_FLAG) && !(t0 & S2_DEP_T0_MIN_LINEAR_FLAG) &&
           (t0 & S2_DEP_T0_MIPS_MASK) == S2_DEP_T0_MIPS;
 }
 
 static void
-s2_vtx_t0(struct s2_ctx *s, struct s2_ref d, struct s2_ref lod, uint32_t t0)
+s2_vtx_lod(struct s2_ctx *s, struct s2_ref d, struct s2_ref lod)
 {
-   struct s2_ref m = s2_vref(s2_new_vreg(s, 1), 0), bit = s2_vref(s2_new_vreg(s, 1), 0);
-   struct s2_ref flag = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ref past = s2_vref(s2_new_vreg(s, 1), 0), mask = s2_vref(s2_new_vreg(s, 1), 0);
+   struct s2_ins *i;
 
-   /* negative where it magnifies; the sign, moved to the filter's place, is the filter */
-   s2_fma_into(s, m, lod, s2_ref(S2_K, S2_F32_ONE_BITS), s2_ref(S2_K, fui(-S2_VTX_LOD_MAG_MAX)));
-   s2_bitwise(s, SGX2_ISA_OPC_SHR, bit, m,
-              s2_ref(S2_K, S2_F32_SIGN_SHIFT - S2_DEP_T0_MAG_LINEAR_SHIFT), false);
-   s2_bitop_into(s, SGX2_ISA_OPC_AND, flag, bit, S2_DEP_T0_MAG_LINEAR_FLAG);
-   s2_bitop_into(s, SGX2_ISA_OPC_OR, d, flag, t0 & ~S2_DEP_T0_MAG_LINEAR_FLAG);
+   /* negative past 0.5; its sign over the word keeps the level of detail, or makes it 0 */
+   s2_fma_into(s, past, lod, s2_ref(S2_K, fui(-1.0f)), s2_ref(S2_K, fui(S2_VTX_LOD_MAG_MAX)));
+   i = s2_add(s, SGX2_ISA_OPC_ASR);
+   i->dst = mask;
+   i->src[1] = past;
+   i->src[2] = s2_ref(S2_IMM, S2_F32_SIGN_SHIFT);
+   s2_bitwise(s, SGX2_ISA_OPC_AND, d, lod, mask, false);
 }
 
 static struct s2_ref
@@ -5261,6 +5270,37 @@ static void s2_test_p(struct s2_ctx *s, unsigned pdst, enum sgx2_isa_test_cond c
                       struct s2_ref a, struct s2_ref b);
 
 /*
+ * discard_keeps_tile: the condition (1.0 or ~0, else 0) as a mask over the whole word, written to a pa
+ * after the colour (s2_late_discard) and read by the blend epilogue (s2_emit_blend). The pa is
+ * settled in s2_finish; until then it is one no other word names.
+ */
+#define S2_TILE_MASK_TRUE_SHIFT 2u /* 1.0's highest set bit, 29, and ~0's to the sign */
+#define S2_TILE_MASK_SIGN_SHIFT 31u
+static unsigned s2_pixel_pa_regs(struct s2_ctx *s);
+
+static void
+s2_emit_tile_mask(struct s2_ctx *s, nir_intrinsic_instr *in, bool cond)
+{
+   const struct s2_ref d = s2_ref(S2_PA, s2_pixel_pa_regs(s));
+
+   if (cond) {
+      nir_legacy_src ls = nir_legacy_chase_src(&in->src[0]);
+      struct s2_ref top = s2_vref(s2_new_vreg(s, 1), 0);
+      struct s2_ins *i;
+
+      s2_bitwise(s, SGX2_ISA_OPC_SHL, top, s2_src_comp(s, &ls, 0),
+                 s2_ref(S2_K, S2_TILE_MASK_TRUE_SHIFT), false);
+      i = s2_add(s, SGX2_ISA_OPC_ASR);
+      i->dst = d;
+      i->src[1] = top;
+      i->src[2] = s2_ref(S2_IMM, S2_TILE_MASK_SIGN_SHIFT);
+   } else {
+      s2_limm(s, d, ~0u);
+   }
+   s->tile_mask = list_last_entry(&s->ins, struct s2_ins, link);
+}
+
+/*
  * A discard: the stock compiler's form, a test writing the keep predicate p1 (the
  * inverted condition) and a nop at the feedback point (usse2-isa.md "discard").
  * s2_finish puts the kill, (p1) atst8 pa0, pa0 [end], before that nop and splits the
@@ -5285,6 +5325,10 @@ s2_emit_discard(struct s2_ctx *s, nir_intrinsic_instr *in)
        s->n_discards != 1 || c->stage != MESA_SHADER_FRAGMENT) {
       sgx_fail(c, "USSE2: discard: only one discard, past the branches and loops of a "
                   "fragment program, is supported");
+      return;
+   }
+   if (s2_discard_keeps_tile(s)) {
+      s2_emit_tile_mask(s, in, cond);
       return;
    }
    /* LOUD STUB: with the blend epilogue the draw is not punch-through (the SGX545 takes pass
@@ -5541,7 +5585,7 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
    case nir_intrinsic_terminate_if:
    case nir_intrinsic_demote:
    case nir_intrinsic_demote_if:
-      if (s->c->late_kill && s->discard_on && !s->late_discard)
+      if ((s->c->late_kill || s2_discard_keeps_tile(s)) && s->discard_on && !s->late_discard)
          s->late_discard = in;
       else
          s2_emit_discard(s, in);
@@ -5920,7 +5964,10 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       if (lod_i >= 0) {
          nir_legacy_src lsrc = nir_legacy_chase_src(&tex->src[lod_i].src);
 
-         s2_copy(s, s2_vref((unsigned)lv, 0), s2_src_comp(s, &lsrc, 0));
+         if (s2_vtx_lod_magnifies_past_0(words[S2_DEP_T0_WORD]))
+            s2_vtx_lod(s, s2_vref((unsigned)lv, 0), s2_src_comp(s, &lsrc, 0));
+         else
+            s2_copy(s, s2_vref((unsigned)lv, 0), s2_src_comp(s, &lsrc, 0));
       } else {
          s2_limm(s, s2_vref((unsigned)lv, 0), S2_VTX_TEX_LOD_ZERO_BITS);
       }
@@ -5983,10 +6030,6 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       state = s2_vref(t, 0);
    }
    for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !state_sa; k++) {
-      if (vtx && lod_i >= 0 && k == S2_DEP_T0_WORD && s2_vtx_t0_switches(words[k])) {
-         s2_vtx_t0(s, s2_vref(t, k), s2_vref((unsigned)lv, 0), words[k]);
-         continue;
-      }
       s2_limm(s, state_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
               words[k] | (unorm && k == S2_DEP_T3_WORD ? S2_DEP_T3_UNORM_FLAG : 0));
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
@@ -6761,9 +6804,9 @@ s2_late_discard(struct s2_ctx *s)
 static void
 s2_colour_finish(struct s2_ctx *s)
 {
+   s2_late_discard(s);
    if (s->c->opts->blend.enable)
       return;
-   s2_late_discard(s);
    s2_copy(s, s2_ref(S2_O, S2_COLOUR_O_REG), s2_ref(S2_PA, S2_BLEND_COLOUR_PA));
    s->colour_out = list_last_entry(&s->ins, struct s2_ins, link);
 }
@@ -7019,6 +7062,7 @@ s2_emit_colour(struct s2_ctx *s)
    }
    if (s->c->opts->blend.enable) {
       s2_bitop_into(s, SGX2_ISA_OPC_OR, s2_colour_dst(s), s2_colour_dst(s), S2_COLOUR_ALPHA_MASK);
+      s2_late_discard(s);
       return;
    }
    s2_late_discard(s);
@@ -11467,9 +11511,9 @@ s2_blend_sopwm(struct util_dynarray *code, uint8_t dst_reg,
                               sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
 }
 
-/* the epilogue's sop2, ending the program */
+/* the epilogue's sop2 into out, ending the program if that is o0 */
 static void
-s2_blend_sop2(struct util_dynarray *code, struct sgx2_isa_src src1,
+s2_blend_sop2(struct util_dynarray *code, struct sgx2_isa_src out, struct sgx2_isa_src src1,
               struct sgx2_isa_src src2, uint8_t c1, bool c1i, uint8_t c2,
               bool c2i, uint8_t a1, bool a1i, uint8_t a2, bool a2i,
               uint8_t cop, uint8_t aop)
@@ -11477,9 +11521,9 @@ s2_blend_sop2(struct util_dynarray *code, struct sgx2_isa_src src1,
    struct sgx2_isa_instr in = {.opc = SGX2_ISA_OPC_SOP2};
 
    in.skipinv = true;
-   in.end_guess = true;
-   in.dst.file = SGX2_ISA_FILE_O;
-   in.dst.num = S2_COLOUR_O_REG;
+   in.end_guess = out.file == SGX2_ISA_FILE_O;
+   in.dst.file = out.file;
+   in.dst.num = out.num;
    in.src[1] = src1;
    in.src[2] = src2;
    in.c1 = c1;
@@ -11550,7 +11594,8 @@ s2_blend_bitwise(struct util_dynarray *code, enum sgx2_isa_opc opc, bool inv_b,
 /* glLogicOp: the packed colour in pa0 and the tile's in o0 combined bit by bit into o0, the bytes a
  * colour mask keeps (keep) left as the tile has them */
 static bool
-s2_emit_logicop(struct s2_ctx *s, struct util_dynarray *code, unsigned op, uint8_t keep)
+s2_emit_logicop(struct s2_ctx *s, struct util_dynarray *code, unsigned op, uint8_t keep,
+                struct sgx2_isa_src to)
 {
    const struct sgx2_isa_src colour = {.file = SGX2_ISA_FILE_PA, .num = S2_BLEND_COLOUR_PA};
    const struct sgx2_isa_src tile = {.file = SGX2_ISA_FILE_O, .num = S2_COLOUR_O_REG};
@@ -11565,14 +11610,16 @@ s2_emit_logicop(struct s2_ctx *s, struct util_dynarray *code, unsigned op, uint8
    const struct s2_logicop *l = &s2_logicops[op];
    const struct sgx2_isa_src a = l->tile_first ? tile : colour;
    const struct sgx2_isa_src b = l->same ? a : l->tile_first ? colour : tile;
-   const struct sgx2_isa_src out = keep ? result : tile;
+   const struct sgx2_isa_src out = keep ? result : to;
+   const bool end = to.file == SGX2_ISA_FILE_O;
 
    if (keep || l->invert)
       s->n_temps = MAX2(s->n_temps, S2_BLEND_PRODUCT_TEMPS);
-   s2_blend_bitwise(code, l->opc, l->inv_b, l->invert ? result : out, a, b, !keep && !l->invert);
+   s2_blend_bitwise(code, l->opc, l->inv_b, l->invert ? result : out, a, b,
+                    end && !keep && !l->invert);
    /* (not is xor.inv with 0: s2_invert) */
    if (l->invert)
-      s2_blend_bitwise(code, SGX2_ISA_OPC_XOR, true, out, result, zero, !keep);
+      s2_blend_bitwise(code, SGX2_ISA_OPC_XOR, true, out, result, zero, end && !keep);
    if (!keep)
       return true;
    struct sgx2_isa_instr in = {.opc = SGX2_ISA_OPC_LIMM};
@@ -11586,19 +11633,20 @@ s2_emit_logicop(struct s2_ctx *s, struct util_dynarray *code, unsigned op, uint8
    util_dynarray_append_typed(code, uint64_t, sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544));
    s2_blend_bitwise(code, SGX2_ISA_OPC_AND, false, result, result, mask, false);
    s2_blend_bitwise(code, SGX2_ISA_OPC_AND, true, mask, tile, mask, false);
-   s2_blend_bitwise(code, SGX2_ISA_OPC_OR, false, tile, result, mask, true);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_OR, false, to, result, mask, end);
    return true;
 }
 
 /* Append the blend epilogue to the pixel program: the program's colour is
- * in pa0 and the tile's in o0, and the epilogue ends in o0. */
+ * in pa0 and the tile's in o0, and the epilogue ends in out: o0, the program's
+ * end, or a pa. */
 static bool
-s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
+s2_emit_blend_into(struct s2_ctx *s, struct util_dynarray *code, struct sgx2_isa_src out)
 {
    struct sgx2_blend b = s->c->opts->blend;
 
    if (b.logicop)
-      return s2_emit_logicop(s, code, b.logicop - SGX2_LOGICOP_BIAS, b.keep);
+      return s2_emit_logicop(s, code, b.logicop - SGX2_LOGICOP_BIAS, b.keep, out);
    if (b.rgb_func >= SGX2_BLEND_FUNC_COUNT ||
        b.alpha_func >= SGX2_BLEND_FUNC_COUNT ||
        b.rgb_src >= SGX2_BLEND_FACTOR_MAX ||
@@ -11673,7 +11721,7 @@ s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
          s2.file = SGX2_ISA_FILE_O;
          s2.num = S2_COLOUR_O_REG;
       }
-      s2_blend_sop2(code, s1, s2, c1, c1i, c2, c2i, a1, a1i, a2, a2i, cop, aop);
+      s2_blend_sop2(code, out, s1, s2, c1, c1i, c2, c2i, a1, a1i, a2, a2i, cop, aop);
       return true;
    }
 
@@ -11743,7 +11791,7 @@ s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
          s2_blend_sopwm(code, s2.num, tile, tile, true, S2_SOPWM_ZERO, false, nothing);
    }
 
-   s2_blend_sop2(code, s1, s2, S2_SOP2_C_ZERO, true, S2_SOP2_C_ZERO, true,
+   s2_blend_sop2(code, out, s1, s2, S2_SOP2_C_ZERO, true, S2_SOP2_C_ZERO, true,
                  S2_SOP2_A_ZERO, true, S2_SOP2_A_ZERO, true, cop, aop);
    return true;
 }
@@ -12016,6 +12064,28 @@ s2_atst8_word(unsigned kill_sa)
    return sgx2_isa_encode(&in, SGX2_ISA_CORE_SGX544);
 }
 
+/* ... and where the discard's mask is set, the tile's colour as it was (discard_keeps_tile) */
+static bool
+s2_emit_blend(struct s2_ctx *s, struct util_dynarray *code)
+{
+   const struct sgx2_isa_src tile = {.file = SGX2_ISA_FILE_O, .num = S2_COLOUR_O_REG};
+
+   if (!s->tile_mask)
+      return s2_emit_blend_into(s, code, tile);
+   const struct sgx2_isa_src mask = {.file = SGX2_ISA_FILE_PA, .num = s->tile_mask->dst.n};
+   const struct sgx2_isa_src blended = {.file = SGX2_ISA_FILE_PA, .num = s->kill_pa};
+   const struct sgx2_isa_src kept = {.file = SGX2_ISA_FILE_R, .num = S2_BLEND_SRC_PRODUCT_REG};
+   const struct sgx2_isa_src back = {.file = SGX2_ISA_FILE_R, .num = S2_BLEND_DST_PRODUCT_REG};
+
+   if (!s2_emit_blend_into(s, code, blended))
+      return false;
+   s->n_temps = MAX2(s->n_temps, S2_BLEND_PRODUCT_TEMPS);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_AND, true, kept, blended, mask, false);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_AND, false, back, tile, mask, false);
+   s2_blend_bitwise(code, SGX2_ISA_OPC_OR, false, tile, kept, back, true);
+   return true;
+}
+
 static int
 s2_finish(struct s2_ctx *s, struct sgx_shader *out)
 {
@@ -12028,8 +12098,13 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
 
    if (frag && s->n_samples && !s2_sample_layout(s))
       return -1;
-   if (frag && s->late_discard)
+   if (frag && s->tile_mask) {
+      /* the mask's pa and the blended colour's, past the others */
+      s->tile_mask->dst.n = s2_pixel_pa_regs(s);
+      s->kill_pa = s->tile_mask->dst.n + 1;
+   } else if (frag && s->late_discard) {
       s2_late_kill_keep_colour(s);
+   }
    s2_movi_gaps(s);
 
    /*

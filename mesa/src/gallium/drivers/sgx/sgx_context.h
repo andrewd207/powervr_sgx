@@ -268,6 +268,9 @@ struct sgx_usse2_spec {
    /* a pixel program on a 4x target: GL_SAMPLE_COVERAGE's mask and alpha to coverage, emulated with
     * a discard (sgx_program.c lower_coverage); 0 for neither */
    uint8_t coverage;
+   /* a pixel program that discards and blends, for a draw that writes no depth or stencil and counts
+    * no samples: sgx_compile_options.discard_keeps_tile */
+   bool discard_keeps_tile;
 };
 
 /* sgx_usse2_spec.coverage: st's mask of the four samples, whether alpha takes samples away, and that

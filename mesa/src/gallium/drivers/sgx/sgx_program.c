@@ -6899,8 +6899,10 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.f16_samples = opts.dep_f16_samples = false;
       opts.pds_samples_alone = false;
       opts.split_phases = false;
-      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
          opts.blend = ctx->usse2_spec.blend;
+         opts.discard_keeps_tile = ctx->usse2_spec.discard_keeps_tile;
+      }
       opts.tex_float = ctx->usse2_spec.tex_float;
       opts.front_face_invert = ctx->usse2_spec.face_invert;
    }
@@ -7554,8 +7556,9 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
 #define SGX_SPEC_BLEND_WORDS 10u
 /* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert, tex_float,
- * point_coord, point_replace, point_lower_left, clip_planes, stipple, coverage, point_vp) */
-#define SGX_SPEC_FLAG_WORDS  (11u + SGX_SPEC_POINT_VP_WORDS)
+ * point_coord, point_replace, point_lower_left, clip_planes, stipple, coverage,
+ * discard_keeps_tile, point_vp) */
+#define SGX_SPEC_FLAG_WORDS  (12u + SGX_SPEC_POINT_VP_WORDS)
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 /* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
@@ -7654,6 +7657,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->clip_planes;
    key[n_key++] = spec->stipple;
    key[n_key++] = spec->coverage;
+   key[n_key++] = spec->discard_keeps_tile;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       key[n_key++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -7754,6 +7758,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->clip_planes;
    shape[n++] = spec->stipple;
    shape[n++] = spec->coverage;
+   shape[n++] = spec->discard_keeps_tile;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       shape[n++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -8355,6 +8360,18 @@ spec_variant_for(struct sgx_context *ctx, struct sgx_pipe_shader *so, uint64_t s
    return *slot;
 }
 
+/* whether the draw may write the depth or the stencil buffer */
+static bool
+draw544_writes_zs(const struct sgx_context *ctx)
+{
+   if (!ctx->framebuffer.zsbuf.texture || !ctx->dsa)
+      return false;
+   const struct pipe_depth_stencil_alpha_state *d = &ctx->dsa->base;
+
+   return (d->depth_enabled && d->depth_writemask) ||
+          (d->stencil[0].enabled && (d->stencil[0].writemask || d->stencil[1].writemask));
+}
+
 /* sgx_usse2_specialize, and with chosen (a pixel program) the variant of so for the draw's shape,
  * which it specialises, in *chosen */
 static bool
@@ -8402,6 +8419,10 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          if (mask != SGX_COVERAGE_MASK || alpha)
             spec.coverage = SGX_COVERAGE_ON_FLAG | mask | (alpha ? SGX_COVERAGE_ALPHA_FLAG : 0);
       }
+      spec.discard_keeps_tile =
+         spec.blend.enable &&
+         (so->nir->info.fs.uses_discard || spec.clip_planes || spec.stipple || spec.coverage) &&
+         !draw544_writes_zs(ctx) && !(ctx->occlusion && !ctx->queries_off);
       spec.face_invert =
          BITSET_TEST(so->nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE) &&
          !(ctx->rasterizer && ctx->rasterizer->base.front_ccw);

@@ -315,6 +315,10 @@ struct sgx_compile_options {
     * predicate tested into p1, then (p1) atst8 [end] ending phase 0 of a two-phase program
     * (docs/porting/cores/usse2-isa.md "discard") */
    bool no_discard;
+   /* USSE2 with blending: a discarded pixel is the tile's colour again, not killed (the pass type of
+    * a draw that blends and kills is not known). Right for a draw that writes no depth or stencil
+    * and counts no samples */
+   bool discard_keeps_tile;
    /* USSE2 fragment program: the PDS samples one plain texture2D(s, v) (v a vec2 varying that
     * nothing else reads) beside up to SGX2_PDS_MERGE_ITERS_MAX other F32 iterations and the
     * program's dependent reads. Its DOUTI is merged into the last iteration's (the round-47

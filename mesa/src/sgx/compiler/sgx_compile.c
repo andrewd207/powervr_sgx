@@ -8561,6 +8561,8 @@ DEBUG_GET_ONCE_FLAGS_OPTION(sgx_debug, "SGX_COMPILER_DEBUG", sgx_debug_options,
                             0)
 
 static const struct debug_named_value sgx_debug2_options[] = {
+   {"coalcrosslane", SGX_DBG2_COAL_CROSS_LANE,
+    "USSE2: fold a copy into the instruction that made its value even when one of its lanes then reads the register the other writes, as before (not measured on hardware)"},
    {"noinplace", SGX_DBG2_NO_INPLACE,
     "USSE2: an instruction's destination never takes the pair of an operand it reads for the last time (one pair more at such a word)"},
    {"notexbudget", SGX_DBG2_NO_TEX_BUDGET,

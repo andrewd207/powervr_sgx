@@ -7328,3 +7328,47 @@ ROTATE_LOOP_TEST(itself_and_itself, YZWX, nir_fmul(&b, r, c))
 #undef YZWX
 #undef WXYZ
 #undef YXWZ
+
+/*
+ * c = k - c.yzwx in a loop: the second pair's word reads c.w in lane 0 and c.x in lane 1. Folded
+ * with the copies that put its value in c, it would write c.w in lane 1 while lane 0 reads it, a
+ * form not measured (s2_coal_lane_clash): the copies into r2 and r3 stay. coalcrosslane folds it
+ */
+static nir_def *
+rotated_difference(nir_builder *b, nir_def *vx, nir_def *vy)
+{
+   nir_variable *cv = nir_local_variable_create(b->impl, glsl_vec4_type(), "c");
+   nir_variable *iv = nir_local_variable_create(b->impl, glsl_float_type(), "i");
+   static const unsigned yzwx[] = {1, 2, 3, 0};
+   nir_store_var(b, cv, vx, 0xf);
+   nir_store_var(b, iv, nir_imm_float(b, 0.0f), 1);
+   nir_push_loop(b);
+   nir_def *i = nir_load_var(b, iv);
+   nir_push_if(b, nir_fge(b, i, nir_channel(b, vy, 0)));
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, NULL);
+   nir_store_var(b, cv, nir_fsub(b, nir_channel(b, vy, 1), nir_swizzle(b, nir_load_var(b, cv), yzwx, 4)),
+                 0xf);
+   nir_store_var(b, iv, nir_fadd_imm(b, i, 1.0), 1);
+   nir_pop_loop(b, NULL);
+   return nir_load_var(b, cv);
+}
+
+TEST_F(sgx2_compile_test, fold_keeps_a_lane_from_the_register_the_other_writes)
+{
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   colour(rotated_difference(&b, nir_load_var(&b, x), nir_load_var(&b, y)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(text().find("fsub r2, "), std::string::npos) << text();
+}
+
+TEST_F(sgx2_compile_test, fold_across_lanes_when_asked)
+{
+   extra_opts.debug2 |= SGX_DBG2_COAL_CROSS_LANE;
+   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   colour(rotated_difference(&b, nir_load_var(&b, x), nir_load_var(&b, y)));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_NE(text().find("fsub r2, "), std::string::npos) << text();
+}

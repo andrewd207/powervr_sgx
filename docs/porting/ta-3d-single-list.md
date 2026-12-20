@@ -1,0 +1,142 @@
+the count after each of 100 renders; and the scene's terminate region against its target |<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright © 2026 Andrew Haines -->
+# One page list for the TA and the 3D (SGX544): a design
+
+**Not built.** It is the larger alternative to `sgx544_ovl_count` (ta-3d-overlap.md §12),
+for when that trial isn't enough. Labels: **S**, the original driver does it (prose in
+research/runs-2026-12-19/overlap-spec/FINDINGS.md); **O**, seen on our hardware; **U**,
+unknown, with the test that would settle it.
+
+## 1. The idea
+
+The hardware's page manager (DPM) has one free list and one count of pages in use. The TA
+takes pages from the list's head, and the 3D returns them at its tail.
+
+- **Today** every scene's start rebuilds the list in memory, loads it and sets the count to
+  0. That is right only if nothing is in flight. With overlap the 3D before it still
+  returns pages into the list and count just reset.
+- **The single list** loads the list once and then leaves it alone. Takes and returns
+  balance by themselves, over any number of scenes, so there is nothing to reset and no
+  moment at which a reset can go wrong. This is what the original driver does (S, §2.3).
+
+## 2. What changes
+
+| step | today | single list |
+|---|---|---|
+| PB | two halves, scenes alternate | one range, any scene takes any free page |
+| list in memory | relinked by the CPU for each scene | written by the CPU at the load alone; then the DPM's |
+| TA side load (0x0618, 0x061c, 0x0648, 0x0638, thresholds, 0x0684 = 1) | every scene | the first scene after the PB's creation, a microkernel start, or a power-up |
+| 3D side load (0x0600, 0x0604, 0x064c, 0x0660, 0x0680 = 1) | every hand-over | the first hand-over after a TA side load |
+| 0x063c = 3 (page release) | at the 3D's set-up | 0 at the set-up; 3 and the commit at the render's end (S, §1.5) |
+| DPM slot (0x0630) | 8 for every scene: TA and 3D both on slot 0 | the TA on the slot the 3D isn't using, by read-modify-write (S, §2.1) |
+| slot 1's state page (0x0674) | never written | the scene's state page, when it is on slot 1 |
+
+A marker in the kernel (`pb->loaded_gen`, the microkernel generation the list was loaded
+in) decides whether a scene loads. One marker is enough: the device has a single PB, shared
+by every client (`pvrsgx_pb_get()`). The original needs three because each process has its own.
+
+**The kernel must stop writing the list.** `pvrsgx_pb_freelist_reset_range()` in
+`scene_begin()` goes: after the load the entries belong to the hardware, and a relink would
+put pages that the 3D still reads back into the TA's hands.
+
+### Order of work
+
+Each step is a commit of its own, behind a switch, and is tested alone, serial first:
+
+1. the release at the render's end, in serial mode with today's reload;
+2. the opposite slots, in serial mode: scenes alternate 0 and 1;
+3. the list loaded once, in serial mode;
+4. the three together in mode 2, and `sgx544_pb_halves` no longer needed.
+
+Step 3 can't come before step 1 in mode 2: with the release on from the start (0x063c = 3),
+the 3D's returns and the TA's takes interleave freely. Whether the DPM allows that on one
+list is U; the original never does it outside the release.
+
+## 3. Memory
+
+| | pages | size |
+|---|---|---|
+| one PB (the default, overlap off) | 0x1022 | 16 MiB |
+| two halves (overlap today) | 0x2044 | 32 MiB |
+| single list | 0x1022 | 16 MiB, or any size up to 0x8000 pages |
+
+The single list saves 16 MiB and is also more flexible: one large scene may use all that
+the small one beside it leaves, where a half is a hard limit for each.
+
+**The size needed** is the two largest neighbouring scenes together. Scenes measured so
+far are small: 0x37 pages for a test scene (O, dpmq), and 153 for a 2048x1200 scene on
+another board (docs/STATE.md), against 4130. 16 MiB is enough for both until a heavy GL 2.1 client shows
+otherwise; `pvrsgx_ta_hang_log()` gives the count when it does.
+
+## 4. Running out of pages, and partial renders
+
+The SGX544 path has no out-of-memory handling today, serial or not: the TA waits, the
+finish wait times out, and the GPU is reset. The single list neither needs nor gives a fix,
+but it changes what can happen:
+
+- **A shortage can now come from the neighbour.** The TA may run dry only because the 3D
+  beside it hasn't released its pages yet. That is not an error: the pages come back when
+  the 3D ends.
+- **So the first step of handling is to wait** (S, §3): pause the TA (0x0a74 b0), let the 3D
+  end and release, reload the TA side from the live counters, resume (0x069c = 1). In our
+  driver the TA stage polls for its finish, so it can see EVENT_STATUS b1 or b2 there.
+- **If no 3D is running**, the scene alone is larger than the PB. The original then grows
+  the thresholds once, and after that renders what it has (a partial render: 0x063c = 2, the
+  TA's state moved to the other slot, colour and depth stored and loaded back).
+- **Proposed first version:** the wait, then a clean failure with its own message. A partial
+  render is a project of its own: it also needs the depth and stencil store and load
+  mid-scene. Until then a scene over the limit fails as it does today, only with the cause
+  named.
+- **Reload from the live counters** (0x061c from 0x0700, 0x0648 from 0x0710, 0x0638 from the
+  high halves of 0x0724 and 0x072c) is the one place where live values are right: the TA is
+  paused and the 3D is idle, so nothing moves.
+
+## 5. Recovery after a reset
+
+A reset loses the hardware's list and count, and with them which pages were in use. Nothing
+in flight survives a reset either, so every page is free again:
+
+1. the microkernel restarts and `sdev->fw_gen` goes up (already so);
+2. the next scene sees that `pb->loaded_gen` isn't `fw_gen`, relinks the whole list in memory
+   and loads both sides, the count 0;
+3. slots and their owners are cleared; slot 0 is taken first.
+
+This is `pb_rearm()`'s rule for the render path, extended to the marker. Two more cases
+need the same treatment:
+
+- **Runtime power-off.** The DPM's registers are lost. The GPU is idle then, so a reload
+  from scratch is safe and simpler than the original's save and restore (S, §2.3).
+- **A TA stage that failed without a hang of the 3D beside it.** Today's path resets the
+  whole GPU, so it is covered by the rule above.
+
+**A leak is the new risk.** Today a lost page is back at the next scene's reload. With one
+load for good it is gone until a reset. Serial runs already show pages that stay counted
+after a render: 4 of 0x37 for the test scene (O). On another board the same sign, 82 of 153,
+came from a terminate region smaller than the target, and was 0 once that was right
+(docs/STATE.md). The reload hides them now. If they are really lost, 4130 pages last about 1000 small scenes, which is
+under a minute. **This must be settled first** (U1 below).
+
+A backstop either way: when the GPU is idle at a scene's start, a list whose count isn't
+near 0 is simply reloaded. An idle moment comes often enough on a desktop, and the load
+costs nothing there.
+
+## 6. Unknowns, and the test for each
+
+| | question | test |
+|---|---|---|
+| U1 | Are the 4 pages left after a render lost, or returned by the release at the end? | step 1 alone, serial, `sgx544_ta_dpm_log=3`: the count after each of 100 renders |
+| U2 | Does the release at the end work with our microkernel? It already commits a non-zero 0x063c there, but waits for a pages-freed event first, which a 3D with 0x063c = 0 may never send (every render hung with `sgx544_ovl_dealloc=0`) | needs a microkernel change: after the render's end, write 3, commit, then wait for the event |
+| U3 | Do opposite slots work, with slot 1's state page in 0x0674? | step 2, serial, scenes alternating; hashes against slot 0 |
+| U4 | What do 0x0664's three bits need to be when only one side is loaded? | the original's rule (S, §2.3) first |
+
+U2 means a new microkernel image, the only part of this that isn't kernel work alone.
+
+## 7. Size and recommendation
+
+About 200 lines in the kernel (the marker, the slots, the two moved writes), 20 to 30 in the
+microkernel, and KUnit tests for the marker and the slot pick. The riskiest part is U2, since
+each mistake there hangs every render.
+
+`sgx544_ovl_count` removes the negative count with two dozen lines and no change to serial
+mode. The single list is worth building if that trial still hangs, if the 16 MiB matter, or
+when out-of-memory handling is taken up, since that needs the same pieces.

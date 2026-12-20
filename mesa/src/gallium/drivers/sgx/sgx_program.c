@@ -6012,6 +6012,27 @@ shape_u32(uint64_t h, uint32_t v)
    return shape_bytes(h, &v, sizeof(v));
 }
 
+/* a new program's words, kept if it has texture addresses in them (sgx_pipe_shader.words544) */
+static void
+tex_bases_keep(struct sgx_pipe_shader *so, const struct sgx_shader *out)
+{
+   free(so->words544);
+   so->words544 = NULL;
+   so->words_stale = false;
+   so->n_tex_base = out->n_tex_base;
+   so->tex_base_units = 0;
+   if (!out->n_tex_base || (sgx_drv_debug & SGX_DEBUG_NO_BASE_PATCH))
+      return;
+   so->words544 = malloc(out->n_code * sizeof(*so->words544));
+   if (!so->words544)
+      return;
+   memcpy(so->words544, out->code, out->n_code * sizeof(*so->words544));
+   so->n_words544 = out->n_code;
+   so->words_n_out = out->n_out_regs;
+   so->tex_base_units = out->tex_base_units;
+   memcpy(so->tex_base, out->tex_base, out->n_tex_base * sizeof(so->tex_base[0]));
+}
+
 /* everything usse2_finish keeps of a program but its words: two compiles of
  * one shader for different uniform values that differ here are not one
  * program with other immediates */
@@ -6039,6 +6060,12 @@ spec_shape(const struct sgx_shader *out)
    for (unsigned k = 0; k < MIN2(out->n_dep_sa, SGX_DEP_SA_MAX); k++)
       h = shape_u32(h, k % SGX544_TEX_WORDS == SGX544_TEX_BASE_WORD ? 0 : out->dep_sa[k]);
    h = shape_bytes(h, out->dep_read_unit, sizeof(out->dep_read_unit));
+   /* where the addresses of the others are in the words (spec_patch_apply writes them there) */
+   h = shape_u32(h, out->tex_base_units);
+   for (unsigned k = 0; k < out->n_tex_base; k++) {
+      h = shape_u32(h, out->tex_base[k].word);
+      h = shape_u32(h, out->tex_base[k].unit);
+   }
    /* the program's own sa values: its literals, and its hoisted expressions (their values are
     * the draw's, not the program's: sgx_usse2_hoist_values) */
    h = shape_u32(h, out->n_sec_sa);
@@ -6241,6 +6268,8 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
               vertex ? 0 : ALIGN_POT(so->prog.temps + MAX2(out->n_pa, SGX_WINDOW_PA_PAIR_REGS),
                                      SGX_WINDOW_ALIGN_REGS),
               out->dep_tex_read ? ", dependent reads" : "");
+   if (so->prog.code)
+      tex_bases_keep(so, out);
    so->kind = so->prog.code ? SGX_SHADER_COMPILED : SGX_SHADER_UNSUPPORTED;
    return so->kind == SGX_SHADER_COMPILED;
 }
@@ -7970,10 +7999,12 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
  * lowering, lower_dep_wrap): a new texture base (T2) alone is not the program's. For each unit
  * whose key (spec_key's, key) differs from the program's only in T2 and whose words are in sa,
  * the new base goes to its sa words and to the program's key, so the program is kept as it is.
- * The number of units rebased.
+ * The units past the sa registers' room, and a vertex program's, have T2 in a limm: the new base is
+ * written there, in the kept words (words544), which the caller uploads (words_stale).
+ * The number of units rebased in sa.
  */
 static unsigned
-spec_rebase_sa_textures(struct sgx_pipe_shader *so, const uint32_t *key)
+spec_rebase_textures(struct sgx_pipe_shader *so, const uint32_t *key)
 {
    const unsigned n_quads = MIN2(so->prog.n_sa544, SGXWS_544_SA_MAX) / SGXWS_544_SA_READ_WORDS;
    unsigned pos = so->spec.uniform_dwords, n = 0;
@@ -7998,10 +8029,17 @@ spec_rebase_sa_textures(struct sgx_pipe_shader *so, const uint32_t *key)
          so->prog.sa544[q * SGXWS_544_SA_READ_WORDS + SGX544_TEX_BASE_WORD] = key[base];
          in_sa = true;
       }
-      if (!in_sa)
+      bool in_words = so->words544 && (so->tex_base_units >> u & 1);
+
+      for (unsigned k = 0; in_words && k < so->n_tex_base; k++)
+         if (so->tex_base[k].unit == u)
+            in_words = sgx_spec_limm_rewrite(&so->words544[so->tex_base[k].word],
+                                             so->spec.key[base], key[base]);
+      so->words_stale |= in_words;
+      if (!in_sa && !in_words)
          continue;
       so->spec.key[base] = key[base];
-      n++;
+      n += in_sa;
    }
    return n;
 }
@@ -8412,7 +8450,66 @@ spec_patch_upload_words(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                                       &so->prog.code_fprint);
    simple_mtx_unlock(&screen->lock);
    so->kind = so->prog.code ? SGX_SHADER_COMPILED : SGX_SHADER_UNSUPPORTED;
+   so->words_stale = false;
    return so->prog.code != 0;
+}
+
+/* SGX_DEBUG=specpatchcheck: the program compiled again for spec, its words compared with the patched
+ * ones (n_code of them at code, of the program shape shape). False, reported and counted: they differ */
+static bool
+spec_patch_check(struct sgx_context *ctx, struct sgx_pipe_shader *so,
+                 const struct sgx_usse2_spec *spec, const struct sgx_varyings *fs_vary,
+                 const uint64_t *code, unsigned n_code, uint64_t shape)
+{
+   struct sgx_usse2_capture cap = {0};
+   struct sgx_pipe_shader saved = *so;
+   struct sgx_varyings saved_vary;
+   bool have_vary = so->vary != NULL;
+
+   if (have_vary)
+      saved_vary = *so->vary;
+   ctx->usse2_spec = *spec;
+   ctx->usse2_capture = &cap;
+   bool ok = compile_shader(ctx, so, so->nir, fs_vary, spec->srgb, 0, spec->swz, spec->not_bgra,
+                            NULL, spec->points, 0, NULL, 0, 0, 0, 0, false, false);
+   ctx->usse2_capture = NULL;
+   memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
+   ctx->stats.spec_probes++;
+   if (!saved.vary && so->vary)
+      FREE(so->vary);
+   *so = saved;
+   if (so->vary)
+      *so->vary = saved_vary;
+   bool same = ok && cap.valid && cap.n_code == n_code && cap.shape == shape &&
+               memcmp(cap.code, code, n_code * sizeof(*code)) == 0;
+
+   if (!same) {
+      ctx->stats.spec_check_fails++;
+      fprintf(stderr, "sgx: SGX544: specpatchcheck: a %s program's patched words differ "
+                      "from a fresh compile (%u against %u words)\n",
+              so->prog.vertex ? "vertex" : "pixel", n_code, cap.n_code);
+   }
+   free(cap.code);
+   return same;
+}
+
+/* the program's kept words, new texture addresses written in them (spec_rebase_textures), uploaded
+ * in place of the program */
+static bool
+tex_bases_upload(struct sgx_context *ctx, struct sgx_pipe_shader *so,
+                 const struct sgx_usse2_spec *spec, const struct sgx_varyings *fs_vary)
+{
+   const uint64_t t0 = os_time_get_nano();
+
+   if ((sgx_drv_debug & SGX_DEBUG_SPEC_PATCH_CHECK) &&
+       !spec_patch_check(ctx, so, spec, fs_vary, so->words544, so->n_words544, so->spec.shape))
+      return false;
+   if (!spec_patch_upload_words(ctx, so, so->words544, so->n_words544, so->words_n_out,
+                                so->phase1_544))
+      return false;
+   ctx->stats.base_patches++;
+   ctx->stats.base_patch_ns += os_time_get_nano() - t0;
+   return true;
 }
 
 /* the template's program for the values in cb, uploaded in place of the program; with
@@ -8428,46 +8525,22 @@ spec_patch_apply(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    if (!code)
       return false;
    sgx_spec_patch_apply(t, cb, code);
+   /* the texture addresses: the template's are those of the draw it was made for, the program's kept
+    * words have this draw's (one shape: the same words hold them) */
+   for (unsigned k = 0; so->words544 && k < so->n_tex_base; k++)
+      code[so->tex_base[k].word] = so->words544[so->tex_base[k].word];
    /* (a moving component at a special constant: a compile for the values folds it, and its
     * words are not the template's, which are right for it as for any other value) */
    for (unsigned k = 0; check && k < t->sig.n_values; k++)
       check = t->sig.comp[k].cls != SGX_SPEC_CLASS_DYN || !sgx_spec_value_exact(cb[k]);
-   if (check) {
-      struct sgx_usse2_capture cap = {0};
-      struct sgx_pipe_shader saved = *so;
-      struct sgx_varyings saved_vary;
-      bool have_vary = so->vary != NULL;
-
-      if (have_vary)
-         saved_vary = *so->vary;
-      ctx->usse2_spec = *spec;
-      ctx->usse2_capture = &cap;
-      bool ok = compile_shader(ctx, so, so->nir, fs_vary, spec->srgb, 0, spec->swz,
-                               spec->not_bgra, NULL, spec->points, 0, NULL, 0, 0, 0, 0, false,
-                               false);
-      ctx->usse2_capture = NULL;
-      memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
-      ctx->stats.spec_probes++;
-      if (!saved.vary && so->vary)
-         FREE(so->vary);
-      *so = saved;
-      if (so->vary)
-         *so->vary = saved_vary;
-      bool same = ok && cap.valid && cap.n_code == t->n_code && cap.shape == t->shape &&
-                  memcmp(cap.code, code, t->n_code * sizeof(*code)) == 0;
-
-      if (!same) {
-         ctx->stats.spec_check_fails++;
-         fprintf(stderr, "sgx: SGX544: specpatchcheck: a %s program's patched words differ "
-                         "from a fresh compile (%u against %u words)\n",
-                 so->prog.vertex ? "vertex" : "pixel", t->n_code, cap.n_code);
-         free(cap.code);
-         free(code);
-         return false;
-      }
-      free(cap.code);
+   if (check && !spec_patch_check(ctx, so, spec, fs_vary, code, t->n_code, t->shape)) {
+      free(code);
+      return false;
    }
    bool up = spec_patch_upload_words(ctx, so, code, t->n_code, t->n_out, t->phase1);
+
+   if (up && so->words544)
+      memcpy(so->words544, code, t->n_code * sizeof(*code));
 
    free(code);
    return up;
@@ -8616,6 +8689,10 @@ spec_variant_new(const struct sgx_pipe_shader *so)
    v->n_code = v->n_code1 = 0;
    v->hoist544 = NULL;
    v->n_hoist544 = 0;
+   v->words544 = NULL;
+   v->words_stale = false;
+   v->tex_base_units = 0;
+   v->n_tex_base = 0;
    v->vary = NULL;
    v->ht_nir = NULL;
    v->ht_dvs = NULL;
@@ -8833,9 +8910,11 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * program kept (its words don't hold the base) */
    if (layout_same && so->kind == SGX_SHADER_COMPILED && so->spec.key && so->spec.n_key == n_key &&
        so->spec.uniform_dwords <= n_key)
-      ctx->stats.spec_rebases += spec_rebase_sa_textures(so, key);
+      ctx->stats.spec_rebases += spec_rebase_textures(so, key);
    if (layout_same && so->spec.key && so->spec.n_key == n_key &&
-       !memcmp(so->spec.key, key, n_key * sizeof(*key)))
+       !memcmp(so->spec.key, key, n_key * sizeof(*key)) &&
+       (!so->words_stale || so->kind != SGX_SHADER_COMPILED ||
+        tex_bases_upload(ctx, so, &spec, fs_vary)))
       return so->kind == SGX_SHADER_COMPILED;
 
    /* specpatch (the default; SGX_DEBUG=nospecpatch is off): only the uniform values changed,
@@ -9231,6 +9310,7 @@ destroy_variant(struct sgx_context *ctx, struct sgx_pipe_shader *v)
    sgx_spec_patch_cache_free(&v->spec_patch);
    free(v->code1);
    free(v->hoist544);
+   free(v->words544);
    FREE(v->vary);
    FREE(v);
 }

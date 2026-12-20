@@ -225,6 +225,9 @@ uint32_t sgx_spec_fold_bits(enum sgx_spec_fold fold, uint32_t bits);
  * every other field zero (the immediate's fields are a fixed scatter, so
  * word ^ place(old) ^ place(new) moves a limm from old to new) */
 uint64_t sgx_spec_limm_place(uint32_t imm);
+/* the limm *word's immediate, from old to new; false (the word as it was) if a limm's immediate is
+ * not a fixed scatter of its bits */
+bool sgx_spec_limm_rewrite(uint64_t *word, uint32_t old, uint32_t new_bits);
 
 #ifdef __cplusplus
 }

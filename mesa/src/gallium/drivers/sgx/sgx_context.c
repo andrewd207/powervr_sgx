@@ -243,9 +243,10 @@ sgx_stats_report(struct sgx_context *ctx)
    fprintf(stderr,
            "sgx stats: USSE2 programs kept for new values: %u texture bases written to sa, "
            "%u programs made unfolded, %u gave up on templates, %u failed programs not "
-           "compiled again, %u variants for another shape\n",
+           "compiled again, %u variants for another shape, %u patched for new texture addresses (%.1f ms)\n",
            ctx->stats.spec_rebases, ctx->stats.spec_unfolded, ctx->stats.spec_give_ups,
-           ctx->stats.spec_failed_kept, ctx->stats.spec_variants);
+           ctx->stats.spec_failed_kept, ctx->stats.spec_variants, ctx->stats.base_patches,
+           ctx->stats.base_patch_ns * ms);
    fprintf(stderr,
            "sgx stats: USSE programs copied to the code heaps: %u pixel (%llu KiB), %u vertex "
            "(%llu KiB); %.1f / %.1f a frame\n",

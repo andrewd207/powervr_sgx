@@ -414,6 +414,15 @@ struct sgx_pipe_shader {
     * literal, as it is) by sgx_usse2_hoist_values */
    struct sgx_hoist_node *hoist544;
    unsigned n_hoist544;
+   /* USSE2: a program with texture addresses in its words (sgx_shader.tex_base): where they are, and
+    * its words as they were last uploaded, for a new address; words_stale: an address was written
+    * since. words544 NULL: none, or no memory for them (then it is compiled again) */
+   uint64_t *words544;
+   unsigned n_words544, words_n_out;
+   uint32_t tex_base_units;
+   unsigned n_tex_base;
+   struct sgx_tex_base tex_base[SGX_TEX_BASES_MAX];
+   bool words_stale;
    int16_t xsa544_node[SGX_SEC_SA_MAX];
    bool native_integers;      /* compiled with them: its driver constants in
                                  the SGX_K_SIZE block, raw integers */
@@ -814,13 +823,14 @@ struct sgx_context {
        * compiled from then on without folding uniform arithmetic; programs that gave up on
        * templates (sgx_pipe_shader spec.spec_given_up); draws of a shape whose compile
        * failed, not compiled again (spec.failed_shape) */
+      unsigned base_patches; /* programs uploaded again for new texture addresses alone */
       unsigned spec_rebases, spec_unfolded, spec_give_ups, spec_failed_kept;
       /* pixel program variants made for another shape (sgx_pipe_shader spec_variants) */
       unsigned spec_variants;
       /* programs made for a template of moving values (spec_patch_adopt: compiled for its probe
        * values, then patched), and the probe compiles' time */
       unsigned spec_adopts;
-      uint64_t spec_compile_ns, spec_patch_ns, spec_probe_ns;
+      uint64_t spec_compile_ns, spec_patch_ns, spec_probe_ns, base_patch_ns;
       uint64_t zc_mapped_bytes; /* copied from buffers mapped for writes */
       unsigned blit_gpu, blit_copy, blit_cpu;
       uint64_t blit_cpu_px, blit_cpu_ns;

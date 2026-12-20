@@ -78,6 +78,12 @@ struct sgx_layout {
  * SGX544_SECONDARY_SA_MAX): dependent-read words, the program's own (sgx_shader.sec_sa), a
  * discard's two kill words and a spill base */
 #define SGX_SEC_SA_MAX    16u
+/* the words of a program that hold a texture's address (sgx_shader.tex_base), the most listed */
+#define SGX_TEX_BASES_MAX 64u
+struct sgx_tex_base {
+   uint32_t word; /* the instruction, a limm: its immediate is the address */
+   uint8_t unit;
+};
 /* a hoisted uniform expression (sgx_shader.hoist): its nodes, and each node's sources */
 #define SGX_HOIST_NODES_MAX 64u
 #define SGX_HOIST_SRCS_MAX  3u
@@ -709,6 +715,12 @@ struct sgx_shader {
    uint32_t dep_sa[SGX_DEP_SA_MAX];
    /* the sampler unit of each dependent read, in dep_sa's 4-word group order */
    uint8_t dep_read_unit[SGX_DEP_SA_MAX];
+   /* USSE2: the limms that hold a dependent read's texture address (T2), for the units whose words
+    * are not in sa; tex_base_units: the units all of whose such limms are listed (the driver writes
+    * a new address there, sgx_usse2_specialize) */
+   uint32_t tex_base_units;
+   unsigned n_tex_base;
+   struct sgx_tex_base tex_base[SGX_TEX_BASES_MAX];
    /* with sec_sa: the program's own values the draw's secondary writes, value k to
     * sa<sec_sa_reg[k]>: a literal (sec_sa_node[k] < 0, its bits in sec_sa[k]), or a hoisted value,
     * node sec_sa_node[k] of hoist[] worked out from the draw's uniform values (sec_sa[k] holds it

@@ -2031,6 +2031,13 @@ and the number fields move with it, and l19-20 was never varied. h23 is set in e
 and never cleared, so it stays unnamed. The probes `ctl_base.txt` and `l1920.txt` bound the
 last two. **open**, hardware pending.
 
+**h23 is skipinv here too (hardware, tablet, 2026-12-20).** It is 1 in every word of the float
+classes (0x00, 0x01, 0x03, 0x06, 0x07, 0x08), as skipinv nearly always is in the others. A
+dependent read whose coordinate came from moves with skipinv clear took the right mip level along
+triangle edges; one whose coordinate came from `frcp` and `fmul`, h23 set, did not (dEQP
+texture_functions, biased against projected). The backend clears both on what feeds a read
+(`s2_mark_helpers`). The classes 0x00, 0x03, 0x07 and 0x08 follow by the pattern, not by a run.
+
 ### USSE1 to USSE2 float op map (C 2026-12-14)
 
 The question this answers: USSE1 (the SGX545) gives the float operations five classes --

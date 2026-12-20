@@ -308,6 +308,7 @@ struct s2_ins {
    bool spill_packed; /* an `l` spill's offset limm: the slot bytes go in its high half */
    bool feedback; /* a discard's feedback nop (SGX_BLOCK_FEEDBACK) */
    bool dep_coord; /* a copy of a dependent read's coordinate into its pa (s2_coalesce_copies) */
+   bool helper;    /* runs on a quad's uncovered pixels too (s2_mark_helpers) */
 };
 
 struct s2_vreg {
@@ -630,6 +631,7 @@ struct s2_ctx {
    /* spilling: the sa register holding the scratch base (0 none), slots used */
    unsigned spill_sa;
    unsigned n_spill_slots;
+   bool helpers; /* the program has a read that uncovered pixels take part in (s2_mark_helpers) */
    /* with a slot key: the pa register holding this instance's base (and the next, a
     * temporary of the prologue), 0 none; the slot bytes */
    bool spill_keyed;
@@ -9309,7 +9311,7 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
 
    for (unsigned k = 0; k < nt;) {
       unsigned g0 = group_start[t[k].ip], g1 = group_end[t[k].ip];
-      bool load = false, store = false, skipinv = false;
+      bool load = false, store = false, skipinv = false, helper = false;
       unsigned nv = s2_new_vreg(s, S2_SPILL_SLOT_DWORDS);
       s2_vreg(s, nv)->spill_tmp = true;
       r = s2_vreg(s, v); /* (the array may have moved) */
@@ -9329,6 +9331,7 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
          struct s2_ins *i = L->ins[ip];
          struct s2_ref *refs[] = {&i->dst, &i->src[0], &i->src[1], &i->src[2]};
          skipinv |= i->in.skipinv;
+         helper |= i->helper;
          for (unsigned m = 0; m < ARRAY_SIZE(refs); m++)
             if (refs[m]->file == S2_V && refs[m]->n == v &&
                 MIN2(refs[m]->comp / S2_LANES, np - 1) == pair) {
@@ -9341,6 +9344,8 @@ s2_spill_pair(struct s2_ctx *s, const struct s2_live *L, const unsigned *group_s
        * base + 4 x (offset + 1)), and no repeat: a repeat with moe steps every operand,
        * the base register too (usse2-isa.md, "Loads and stores from a pixel task").
        */
+      /* (a value an uncovered pixel needs is stored and reloaded there too) */
+      skipinv &= !helper;
       if (load) {
          for (unsigned d = 0; d < dwords; d++) {
             struct s2_ins *ld = s2_new_ins(s, SGX2_ISA_OPC_LD);
@@ -10040,9 +10045,110 @@ s2_coalesce_copies(struct s2_ctx *s)
    ralloc_free(arr);
 }
 
+/* ------------------------------------------------------------------------
+ * helper pixels
+ *
+ * A dependent read with no lod of its own takes its mip level from the coordinates of its 2 x 2
+ * pixels, so whatever feeds it runs on the ones outside the triangle too: skipinv clear, as the
+ * SGX545's mark_helpers() has it. With it set on the coordinate's moves every read along a
+ * triangle's edges took a wrong level (hardware 2026-12-19, dEQP texture.mipmap.*.bias). Flow
+ * insensitive: every writer of a needed register is needed, up to the last such read (in a
+ * program with a loop, anywhere). An input's pa is not written by the program, and the
+ * iterations fill it on every pixel. */
+
+/* the pa pairs tracked: more than any window has */
+#define S2_HELPER_PA_PAIRS 64u
+
+struct s2_helper_need {
+   bool *vreg;
+   bool pa[S2_HELPER_PA_PAIRS];
+   bool ireg, pred;
+};
+
+/* marks, or with mark false only tests, pairs pairs of registers from r */
+static bool
+s2_helper_ref(struct s2_helper_need *nd, const struct s2_ref *r, unsigned pairs, bool mark)
+{
+   bool any = false;
+
+   switch (r->file) {
+   case S2_V: /* (the whole value) */
+      any = nd->vreg[r->n];
+      nd->vreg[r->n] |= mark;
+      return any;
+   case S2_I:
+      any = nd->ireg;
+      nd->ireg |= mark;
+      return any;
+   case S2_PA:
+      for (unsigned p = r->n / S2_LANES; p < MIN2(r->n / S2_LANES + pairs, S2_HELPER_PA_PAIRS); p++) {
+         any |= nd->pa[p];
+         nd->pa[p] |= mark;
+      }
+      return any;
+   default:
+      return false;
+   }
+}
+
+static void
+s2_helper_ins(struct s2_helper_need *nd, struct s2_ins *i)
+{
+   const bool smp = i->in.opc == SGX2_ISA_OPC_SMP;
+
+   i->helper = true;
+   i->in.skipinv = false;
+   for (unsigned k = 0; k < ARRAY_SIZE(i->src); k++)
+      s2_helper_ref(nd, &i->src[k],
+                    smp ? S2_DEP_CUBE_COORD_REGS / S2_LANES : MAX2(i->in.rpt, 1), true);
+   nd->pred |= i->in.pred != 0;
+}
+
+static void
+s2_mark_helpers(struct s2_ctx *s)
+{
+   const unsigned nv = util_dynarray_num_elements(&s->vregs, struct s2_vreg);
+   struct s2_helper_need nd = {0};
+   const struct s2_ins *last = NULL;
+   bool branches = false;
+
+   if (s->c->stage != MESA_SHADER_FRAGMENT || sgx_debug2(s->c, SGX_DBG2_NO_HELPERS))
+      return;
+   nd.vreg = rzalloc_array(s->c, bool, MAX2(nv, 1));
+   list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+      branches |= i->kind == S2_INS_BR && i->in.pred;
+      if (i->kind == S2_INS_ALU && i->in.opc == SGX2_ISA_OPC_SMP &&
+          i->in.lod != S2_SMP_LOD_EXPLICIT) {
+         s2_helper_ins(&nd, i);
+         s->helpers = true;
+         last = i;
+      }
+   }
+   /* (an uncovered pixel goes the way its own predicate says) */
+   nd.pred |= branches;
+   for (bool progress = s->helpers; progress;) {
+      progress = false;
+      list_for_each_entry (struct s2_ins, i, &s->ins, link) {
+         if (i == last && !s->n_loops)
+            break;
+         const bool smp = i->in.opc == SGX2_ISA_OPC_SMP;
+         const unsigned pairs = smp ? S2_DEP_F32_REGS / S2_LANES : MAX2(i->in.rpt, 1);
+
+         if (i->kind != S2_INS_ALU || i->helper ||
+             !(s2_helper_ref(&nd, &i->dst, pairs, false) ||
+               (i->in.opc == SGX2_ISA_OPC_TEST && nd.pred)))
+            continue;
+         s2_helper_ins(&nd, i);
+         progress = true;
+      }
+   }
+   ralloc_free(nd.vreg);
+}
+
 static void
 s2_allocate(struct s2_ctx *s)
 {
+   s2_mark_helpers(s);
    if (s->c->opts->spill) {
       s2_liveness(s);
       unsigned need = s2_place(s, false), budget = s2_window_budget(s);

@@ -486,6 +486,9 @@ enum sgx_debug2 {
    /* USSE2: two plain reads used in arithmetic stay the PDS's, packed U8, as before, not
     * dependent reads that return F32 (sgx2_two_reads_in_arithmetic) */
    SGX_DBG2_NO_DEP_TWO = BITFIELD64_BIT(26),
+   /* USSE2: the moves that make a dependent read's coordinate skip a quad's uncovered pixels, as
+    * before: its level is wrong along triangle edges (s2_mark_helpers) */
+   SGX_DBG2_NO_HELPERS = BITFIELD64_BIT(27),
 };
 
 static inline bool

@@ -2645,8 +2645,8 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_is_a_dependent_read)
    EXPECT_NE(t.find("fma r4, pa0, r0.x, r2.x"), std::string::npos) << t;
    EXPECT_NE(t.find("ffrc"), std::string::npos) << t;
    /* (each component copied once into the read's pair: s2_coord_vec) */
-   EXPECT_NE(t.find("or pa2, r0, #0 [skipinv]\nor pa3, r4, #0 [skipinv]"), std::string::npos) << t;
-   EXPECT_NE(t.find("limm r0, #921088 [skipinv]"), std::string::npos) << t;
+   EXPECT_NE(t.find("or pa2, r0, #0\nor pa3, r4, #0\n"), std::string::npos) << t;
+   EXPECT_NE(t.find("limm r0, #921088\n"), std::string::npos) << t;
    EXPECT_NE(t.find("smp.2d pa2, pa2, r0\nwdf\nor pa0, pa2, #0 [skipinv]\nor o0, pa0, #0 [skipinv end_guess]"), std::string::npos) << t;
    EXPECT_EQ(out.dep_tex_read, 1u);
    EXPECT_EQ(out.n_samples, 0u);
@@ -2781,6 +2781,36 @@ TEST_F(sgx2_fs_dep_test, coordinate_over_its_varying_pair)
    EXPECT_NE(s.find("smp.2d pa0, pa0, "), std::string::npos) << s;
    EXPECT_EQ(s.find("or pa0, pa2"), std::string::npos) << s;
    EXPECT_EQ(out.n_code, FS_DEP_WORDS) << s;
+}
+
+/* the lines from the program's first up to its dependent read that have skipinv and write pa0 */
+static unsigned
+skipped_coordinate_writes(const std::string &s)
+{
+   std::istringstream in(s.substr(0, s.find("smp.2d")));
+   std::string line;
+   unsigned n = 0;
+
+   while (std::getline(in, line))
+      n += line.find(" pa0, ") != std::string::npos && line.find("skipinv") != std::string::npos;
+   return n;
+}
+
+/* the read's mip level comes from its 2 x 2 pixels' coordinates: those outside the triangle
+ * compute theirs too (s2_mark_helpers) */
+TEST_F(sgx2_fs_dep_test, uncovered_pixels_compute_the_coordinate)
+{
+   std::string s = build(SGX_DBG2_NO_FMA_LANES);
+
+   ASSERT_NE(s.find("smp.2d"), std::string::npos) << s;
+   EXPECT_EQ(skipped_coordinate_writes(s), 0u) << s;
+}
+
+TEST_F(sgx2_fs_dep_test, nohelpers_skips_uncovered_pixels)
+{
+   std::string s = build(SGX_DBG2_NO_FMA_LANES | SGX_DBG2_NO_HELPERS);
+
+   EXPECT_GT(skipped_coordinate_writes(s), 0u) << s;
 }
 
 TEST_F(sgx2_fs_dep_test, nofmalanes_copies_the_coordinate)
@@ -3094,8 +3124,8 @@ TEST_F(sgx2_compile_test, texture_dependent_read_trial_then_draw_with_words)
       (pass ? draw : trial) = text();
    }
    EXPECT_NE(trial, draw);
-   EXPECT_NE(trial.find("limm r0, #0 [skipinv]\nlimm r1, #0"), std::string::npos) << trial;
-   EXPECT_NE(draw.find("limm r0, #921088 [skipinv]"), std::string::npos) << draw;
+   EXPECT_NE(trial.find("limm r0, #0\nlimm r1, #0"), std::string::npos) << trial;
+   EXPECT_NE(draw.find("limm r0, #921088\n"), std::string::npos) << draw;
 }
 
 /* The words of the program that ran on the hardware (usse2/lab/smp vr.s: T0 to T3 of a 64 x 64
@@ -3105,8 +3135,8 @@ TEST_F(sgx2_compile_test, texture_dependent_read_trial_then_draw_with_words)
  * destination are the pair pa0. */
 TEST_F(sgx2_compile_test, texture_dependent_read_matches_the_hardware_probe_words)
 {
-   /* (the probe's nop before the sample: SGX_COMPILER_DEBUG2=smpnop) */
-   extra_opts.debug2 |= SGX_DBG2_SMP_NOP;
+   /* (the probe's nop before the sample: SGX_COMPILER_DEBUG2=smpnop; its limms had skipinv) */
+   extra_opts.debug2 |= SGX_DBG2_SMP_NOP | SGX_DBG2_NO_HELPERS;
    nir_variable *smp = var(nir_var_uniform,
       glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
    static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
@@ -3312,7 +3342,7 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_of_a_unit_without_words_re
 #define DEP_TEST_U8_UNORM_SCALE_IMM ", #998277249 " /* 1/255, a word's immediate */
 #define DEP_TEST_T3_WORD            3u
 #define DEP_TEST_T3_UNORM_FLAG      0x80000000u
-#define DEP_TEST_T3_UNORM_LIMM      "#3187671040 " /* 0x3e000000 with DEP_TEST_T3_UNORM_FLAG */
+#define DEP_TEST_T3_UNORM_LIMM      "#3187671040" /* 0x3e000000 with DEP_TEST_T3_UNORM_FLAG */
 
 class sgx2_dep_arith_test : public sgx2_compile_test {
  protected:
@@ -3506,6 +3536,7 @@ TEST_F(sgx2_compile_test, texture_srgb_decode)
  * is decoded, and both texels are dependent reads that return F32 (two samples in arithmetic) */
 TEST_F(sgx2_compile_test, texture_srgb_decode_unit_one_only)
 {
+   extra_opts.debug2 |= SGX_DBG2_NO_HELPERS; /* (the words below have skipinv throughout) */
    PIN_REGISTERS();
    nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
    nir_variable *uw = varying("uw", 2, VARYING_SLOT_VAR1);

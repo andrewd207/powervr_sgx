@@ -1055,6 +1055,16 @@ zls_ht(const struct sgx_resource *res)
    return sgx_screen(res->base.screen)->core->host_tiled;
 }
 
+/* the pixels of a plane of the resource's ZLS buffer for a render of w x h: the SGX544 pads its rows
+ * to 32 as a host-tiled core does (zls_target, sgx544_zls_setup), the SGX545 to 16 */
+static uint32_t
+zls_plane_pixels(const struct sgx_resource *res, uint32_t w, uint32_t h)
+{
+   const struct sgx_core *core = sgx_screen(res->base.screen)->core;
+
+   return sgxws_zls_pixels(w, h, core->host_tiled || core->usse == SGX_USSE2);
+}
+
 /* the CPU copy of level 0 from the ZLS buffer, sample 0 (a 4x buffer's
  * resolve: GL lets a depth/stencil resolve take any one sample) */
 static void
@@ -1072,7 +1082,7 @@ zls_read(struct sgx_resource *res)
             h = MIN2(res->zls_h, res->base.height0);
    const float *depth = (const float *)res->zls.map;
    const uint8_t *st = (const uint8_t *)res->zls.map +
-                       sgxws_zls_pixels(res->zls_w, res->zls_h, ht) * samples * 4;
+                       zls_plane_pixels(res, res->zls_w, res->zls_h) * samples * 4;
    float *zr = malloc(sizeof(float) * w);
    uint8_t *sr = malloc(w);
 
@@ -1105,7 +1115,7 @@ zls_write(struct sgx_context *ctx, struct sgx_resource *res)
    unsigned samples = MAX2(res->base.nr_samples, 1);
    uint32_t w = res->base.width0, h = res->base.height0;
    bool ht = zls_ht(res);
-   uint32_t bytes = align(sgxws_zls_pixels(w, h, ht) * 5 * samples, 4096);
+   uint32_t bytes = align(zls_plane_pixels(res, w, h) * 5 * samples, 4096);
 
    simple_mtx_lock(&screen->lock);
    /* the renders that load or store it are done first */
@@ -1126,7 +1136,7 @@ zls_write(struct sgx_context *ctx, struct sgx_resource *res)
    simple_mtx_unlock(&screen->lock);
 
    float *depth = (float *)res->zls.map;
-   uint8_t *st = (uint8_t *)res->zls.map + sgxws_zls_pixels(w, h, ht) * samples * 4;
+   uint8_t *st = (uint8_t *)res->zls.map + zls_plane_pixels(res, w, h) * samples * 4;
    float *zr = malloc(sizeof(float) * w);
    uint8_t *sr = malloc(w);
 
@@ -1170,7 +1180,7 @@ sgx_resource_zls_recount(struct sgx_resource *res, unsigned from, unsigned to,
                          uint32_t w, uint32_t h)
 {
    bool ht = zls_ht(res);
-   uint32_t px = sgxws_zls_pixels(w, h, ht);
+   uint32_t px = zls_plane_pixels(res, w, h);
    size_t bytes = (size_t)px * 5 * to;
    const float *depth = (const float *)res->zls.map;
    const uint8_t *st = (const uint8_t *)res->zls.map + (size_t)px * from * 4;

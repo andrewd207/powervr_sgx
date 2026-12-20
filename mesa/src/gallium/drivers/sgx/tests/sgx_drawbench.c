@@ -37,6 +37,8 @@
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "sgx_core.h"
+#include "util/format/u_format.h"
+#include "util/box.h"
 #include "util/u_inlines.h"
 
 #include <errno.h>
@@ -1399,6 +1401,88 @@ check_border(struct bench *bb)
    return fails;
 }
 
+#define BENCH_ZS_W       64u
+#define BENCH_ZS_H       40u /* padded to 64 rows on the SGX544, 48 on the SGX545 */
+#define BENCH_ZS_ROWS    64u
+#define BENCH_ZS_STENCIL 0x5au
+#define BENCH_ZS_HALF    0.5f
+#define BENCH_ZS_QUARTER 0.25f
+#define BENCH_ZS_TOL     1e-6f
+
+/* a depth/stencil buffer's CPU copy and the buffer its renders load and store (sgx_resource.c
+ * zls_write, zls_read): the stencil plane follows a depth plane padded to 32 rows, and a stored
+ * depth comes back. 0 or the failures. */
+static int
+check_stored_depth(struct bench *bb)
+{
+   struct pipe_context *p = bb->pipe;
+   struct pipe_resource zt = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_Z24_UNORM_S8_UINT,
+      .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+      .width0 = BENCH_ZS_W, .height0 = BENCH_ZS_H, .depth0 = 1, .array_size = 1,
+   };
+   struct pipe_resource *zs = bb->screen->resource_create(bb->screen, &zt);
+   struct sgx_resource *res = zs ? sgx_resource(zs) : NULL;
+   const unsigned plane = BENCH_ZS_W * BENCH_ZS_ROWS;
+   const float far = BENCH_ZS_HALF;
+   const uint8_t sten = BENCH_ZS_STENCIL;
+   struct pipe_transfer *t = NULL;
+   struct pipe_box box;
+   unsigned n_st = 0, n_back = 0;
+   int fails = 0;
+
+   if (!res) {
+      fprintf(stderr, "sgx_drawbench: stored depth: no buffer\n");
+      return 1;
+   }
+   u_box_2d(0, 0, BENCH_ZS_W, BENCH_ZS_H, &box);
+   uint8_t *m = p->texture_map(p, zs, 0, PIPE_MAP_WRITE, &box, &t);
+
+   for (unsigned y = 0; m && y < BENCH_ZS_H; y++)
+      for (unsigned x = 0; x < BENCH_ZS_W; x++) {
+         util_format_pack_z_float(zt.format, m + y * t->stride + x * 4, &far, 1);
+         util_format_pack_s_8uint(zt.format, m + y * t->stride + x * 4, &sten, 1);
+      }
+   if (m)
+      p->texture_unmap(p, t);
+   if (!m || !res->zls.map || res->zls_bytes < plane * 5) {
+      fprintf(stderr, "sgx_drawbench: stored depth: no buffer of two padded planes\n");
+      pipe_resource_reference(&zs, NULL);
+      return 1;
+   }
+   for (unsigned i = 0; i < plane; i++)
+      n_st += ((const uint8_t *)res->zls.map)[plane * 4 + i] == BENCH_ZS_STENCIL;
+   if (n_st != BENCH_ZS_W * BENCH_ZS_H) {
+      fprintf(stderr, "sgx_drawbench: stored depth: %u stencils after the padded depths, not %u\n",
+              n_st, BENCH_ZS_W * BENCH_ZS_H);
+      fails++;
+   }
+   /* a render's store: every depth another value */
+   for (unsigned i = 0; i < plane; i++)
+      ((float *)res->zls.map)[i] = BENCH_ZS_QUARTER;
+   res->zls_stored = true;
+   m = p->texture_map(p, zs, 0, PIPE_MAP_READ, &box, &t);
+   for (unsigned y = 0; m && y < BENCH_ZS_H; y++)
+      for (unsigned x = 0; x < BENCH_ZS_W; x++) {
+         float z;
+         uint8_t s;
+
+         util_format_unpack_z_float(zt.format, &z, m + y * t->stride + x * 4, 1);
+         util_format_unpack_s_8uint(zt.format, &s, m + y * t->stride + x * 4, 1);
+         n_back += fabsf(z - BENCH_ZS_QUARTER) < BENCH_ZS_TOL && s == BENCH_ZS_STENCIL;
+      }
+   if (m)
+      p->texture_unmap(p, t);
+   if (n_back != BENCH_ZS_W * BENCH_ZS_H) {
+      fprintf(stderr, "sgx_drawbench: stored depth: %u pixels came back, not %u\n", n_back,
+              BENCH_ZS_W * BENCH_ZS_H);
+      fails++;
+   }
+   pipe_resource_reference(&zs, NULL);
+   printf("stored depth: %d failures\n", fails);
+   return fails;
+}
+
 /* the default vfetch against SGX_DEBUG=novfetch's CPU gather: each draw's vertex task reads
  * the same inputs through its DMAs and indices.  0 or the failures. */
 static int
@@ -1530,6 +1614,7 @@ main(int argc, char **argv)
       fails += check_discard_patch(&bb);
       fails += check_polygon_mode(&bb);
       fails += check_border(&bb);
+      fails += check_stored_depth(&bb);
    }
    return fails ? 1 : 0;
 }

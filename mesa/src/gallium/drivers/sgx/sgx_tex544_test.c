@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "util/u_math.h"
+
 #include "sgx_tex544.h"
 
 static int failures;
@@ -644,6 +646,152 @@ test_ints_as_floats(void)
    CHECK(sgx544_ints_as_floats_ok(false), "another core refused its integers as floats");
 }
 
+/* ---- the block encoder against the texel-by-texel one ---- */
+
+#define RAND_SEED          0x2545f491u
+#define SMALL_SIZE_MAX     20u  /* whole levels of every size up to here */
+#define SMALL_BOX_SIZE_MAX 10u  /* every box of every size up to here */
+#define STRIDE_EXTRA_BYTES 5u   /* source rows further apart than the level is wide */
+#define GUARD_BYTES        64u  /* after the level: no write may reach them */
+#define LARGE_BOXES        40u
+
+static uint32_t rand_state = RAND_SEED;
+
+static uint32_t
+rnd(void)
+{
+   rand_state ^= rand_state << 13;
+   rand_state ^= rand_state >> 17;
+   rand_state ^= rand_state << 5;
+   return rand_state;
+}
+
+static void
+rnd_fill(uint8_t *p, size_t n)
+{
+   for (size_t i = 0; i < n; i++)
+      p[i] = (uint8_t)(rnd() >> 11);
+}
+
+static unsigned long n_encodes;
+
+/* the box by both encoders into the same random memory: every byte must agree, those outside the
+ * box and after the level too */
+static bool
+same_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, const uint8_t *lin, size_t stride,
+         const uint8_t *before, uint8_t *a, uint8_t *b, unsigned x0, unsigned y0, unsigned x1,
+         unsigned y1)
+{
+   size_t bytes = sgx544_tex_level_bytes(f, w, h) + GUARD_BYTES;
+
+   memcpy(a, before, bytes);
+   memcpy(b, before, bytes);
+   sgx544_tex_encode_box_ref(f, w, h, a, lin, stride, x0, y0, x1, y1);
+   sgx544_tex_encode_box(f, w, h, b, lin, stride, x0, y0, x1, y1);
+   n_encodes++;
+   return !memcmp(a, b, bytes);
+}
+
+/* a level of w x h: the whole of it, and all its boxes or n_boxes random ones */
+static void
+compare_level(enum pipe_format format, unsigned w, unsigned h, bool every_box, unsigned n_boxes)
+{
+   struct sgx544_tex_fmt f = fmt(format);
+   size_t stride = (size_t)sgx544_tex_units_w(&f, w) * f.unit_bytes + STRIDE_EXTRA_BYTES;
+   size_t lin_bytes = stride * sgx544_tex_units_h(&f, h);
+   size_t bytes = sgx544_tex_level_bytes(&f, w, h) + GUARD_BYTES;
+   uint8_t *lin = malloc(lin_bytes), *before = malloc(bytes), *a = malloc(bytes), *b = malloc(bytes);
+
+   rnd_fill(lin, lin_bytes);
+   rnd_fill(before, bytes);
+   CHECK(same_box(&f, w, h, lin, stride, before, a, b, 0, 0, ~0u, ~0u), "format %d %ux%u", format, w, h);
+   for (unsigned x0 = 0; every_box && x0 < w; x0++)
+      for (unsigned y0 = 0; y0 < h; y0++)
+         for (unsigned x1 = x0 + 1; x1 <= w; x1++)
+            for (unsigned y1 = y0 + 1; y1 <= h; y1++)
+               CHECK(same_box(&f, w, h, lin, stride, before, a, b, x0, y0, x1, y1),
+                     "format %d %ux%u box %u,%u to %u,%u", format, w, h, x0, y0, x1, y1);
+   for (unsigned i = 0; i < n_boxes; i++) {
+      unsigned x0 = rnd() % w, y0 = rnd() % h;
+      unsigned x1 = x0 + 1 + rnd() % (w - x0), y1 = y0 + 1 + rnd() % (h - y0);
+
+      CHECK(same_box(&f, w, h, lin, stride, before, a, b, x0, y0, x1, y1),
+            "format %d %ux%u box %u,%u to %u,%u", format, w, h, x0, y0, x1, y1);
+   }
+   /* a box of nothing writes nothing (the reference writes the padding again from itself) */
+   memcpy(b, before, bytes);
+   sgx544_tex_encode_box(&f, w, h, b, lin, stride, ALIGN_POT(w, f.block_w), 0, w, h);
+   sgx544_tex_encode_box(&f, w, h, b, lin, stride, 0, ALIGN_POT(h, f.block_h), w, h);
+   CHECK(!memcmp(b, before, bytes), "format %d %ux%u: an empty box wrote", format, w, h);
+   free(lin);
+   free(before);
+   free(a);
+   free(b);
+}
+
+/* the mip chains of a texture's faces, each level at its offset, by both encoders */
+static void
+compare_chains(enum pipe_format format, unsigned w0, unsigned h0, unsigned faces)
+{
+   struct sgx544_tex_fmt f = fmt(format);
+   unsigned last = 0;
+
+   while ((w0 >> last) > 1 || (h0 >> last) > 1)
+      last++;
+
+   size_t face_stride = sgx544_tex_face_stride(&f, w0, h0, last), bytes = faces * face_stride;
+   uint8_t *a = malloc(bytes), *b = malloc(bytes);
+
+   rnd_fill(a, bytes);
+   memcpy(b, a, bytes);
+   for (unsigned face = 0; face < faces; face++)
+      for (unsigned l = 0; l <= last; l++) {
+         unsigned w = (w0 >> l) ? w0 >> l : 1, h = (h0 >> l) ? h0 >> l : 1;
+         size_t stride = (size_t)sgx544_tex_units_w(&f, w) * f.unit_bytes;
+         size_t off = face * face_stride + sgx544_tex_level_offset(&f, w0, h0, l);
+         uint8_t *lin = malloc(stride * sgx544_tex_units_h(&f, h));
+
+         rnd_fill(lin, stride * sgx544_tex_units_h(&f, h));
+         sgx544_tex_encode_box_ref(&f, w, h, a + off, lin, stride, 0, 0, ~0u, ~0u);
+         sgx544_tex_encode_box(&f, w, h, b + off, lin, stride, 0, 0, ~0u, ~0u);
+         n_encodes++;
+         free(lin);
+      }
+   CHECK(!memcmp(a, b, bytes), "format %d %ux%u, %u faces, %u levels", format, w0, h0, faces, last + 1);
+   free(a);
+   free(b);
+}
+
+static void
+test_encoders_agree(void)
+{
+   static const struct {
+      unsigned w, h;
+   } large[] = {{64, 64},   {256, 256}, {100, 30}, {30, 100},  {257, 129}, {129, 257}, {1024, 8},
+                {8, 1024}, {4096, 1},  {1, 4096}, {4096, 3},  {2, 2048},  {333, 77},  {4095, 5}};
+   unsigned n_formats = 0;
+
+   for (unsigned fo = 0; fo < PIPE_FORMAT_COUNT; fo++) {
+      if (!sgx544_tex_format(fo, NULL))
+         continue;
+      n_formats++;
+      for (unsigned w = 1; w <= SMALL_SIZE_MAX; w++)
+         for (unsigned h = 1; h <= SMALL_SIZE_MAX; h++)
+            compare_level(fo, w, h, w <= SMALL_BOX_SIZE_MAX && h <= SMALL_BOX_SIZE_MAX,
+                          LARGE_BOXES);
+      for (unsigned i = 0; i < ARRAY_LEN(large); i++)
+         compare_level(fo, large[i].w, large[i].h, false, LARGE_BOXES);
+      compare_chains(fo, 64, 64, SGX544_CUBE_FACES);
+      compare_chains(fo, 16, 16, SGX544_CUBE_FACES);
+      compare_chains(fo, 37, 37, SGX544_CUBE_FACES);
+      compare_chains(fo, 256, 256, 1);
+      compare_chains(fo, 100, 30, 1);
+      compare_chains(fo, 5, 300, 1);
+   }
+   CHECK(n_formats >= 17, "%u formats", n_formats);
+   printf("block encoder: %lu encodes of %u formats compared\n", n_encodes, n_formats);
+}
+
 int
 main(void)
 {
@@ -655,6 +803,7 @@ main(void)
    test_twiddle_64x64();
    test_mip_offsets();
    test_round_trip();
+   test_encoders_agree();
    test_rgbx();
    test_pad_edge();
    test_pad_edge();

@@ -11,9 +11,18 @@
 #include <string.h>
 
 #include "util/format/u_format.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 
 #include "sgx_tex544.h"
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+/* the texel-by-texel encoder in place of the block one */
+#define TEX_ENCODE_REF_ENV "SGX_TEX_ENCODE_REF"
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_tex_encode_ref, TEX_ENCODE_REF_ENV, false)
 
 /* the twiddle's interleave: each coordinate bit takes two index bits, y the
  * lower one (round 45, "Q3") */
@@ -300,9 +309,9 @@ unit_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, unsigned x0, un
 }
 
 void
-sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
-                      const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
-                      unsigned x1, unsigned y1)
+sgx544_tex_encode_box_ref(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
+                          const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
+                          unsigned x1, unsigned y1)
 {
    struct unit_box b;
 
@@ -327,6 +336,183 @@ sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, ui
             memcpy(dst + sgx544_tex_twiddle(x, y, b.pw, b.ph) * f->unit_bytes,
                    dst + sgx544_tex_twiddle(x, b.uy - 1, b.pw, b.ph) * f->unit_bytes,
                    f->unit_bytes);
+}
+
+/* ---- the encoder ----
+ *
+ * A unit's twiddled index is the sum of a part from x alone and a part from y alone, each in
+ * index bits of its own, so stepping a coordinate is an addition that carries through the other's
+ * bits. In a padded image of 4 units or more a side, each aligned 4 x 4 block of units is 16 units
+ * in a row (y0 x0 y1 x1 from the lowest bit), so whole blocks are written in order: the device
+ * mapping is write-combined, and nothing is read from it. */
+#define BLOCK_UNITS            4u
+#define BLOCK_AREA             (BLOCK_UNITS * BLOCK_UNITS)
+#define RGBA_OPAQUE_MASK       0xff000000u /* RGBA_ALPHA_BYTE of a little-endian texel */
+
+/* the index bits x takes in a padded pw x ph image; y has the others */
+static uint32_t
+twiddle_x_mask(unsigned pw, unsigned ph)
+{
+   return (uint32_t)sgx544_tex_twiddle(pw - 1, 0, pw, ph);
+}
+
+/* the next value of the part in mask's bits; past the last it wraps to 0 */
+static inline uint32_t
+twiddle_step(uint32_t part, uint32_t mask)
+{
+   return ((part | ~mask) + 1) & mask;
+}
+
+/* put_unit with the sizes known when compiled */
+static ALWAYS_INLINE void
+put_unit_fixed(uint8_t *to, const uint8_t *from, unsigned unit_bytes, bool force_alpha, bool etc1)
+{
+   if (etc1) {
+      const struct sgx544_tex_fmt f = {.etc1 = true, .unit_bytes = unit_bytes};
+
+      put_unit(&f, to, from);
+   } else if (force_alpha) {
+      uint32_t v;
+
+      memcpy(&v, from, sizeof(v));
+      v |= RGBA_OPAQUE_MASK;
+      memcpy(to, &v, sizeof(v));
+   } else {
+      memcpy(to, from, unit_bytes);
+   }
+}
+
+/* the aligned block of 16 units whose first is at from, to its place */
+static ALWAYS_INLINE void
+put_block(uint8_t *to, const uint8_t *from, size_t stride, unsigned unit_bytes, bool force_alpha,
+          bool etc1)
+{
+#if defined(__ARM_NEON)
+   if (unit_bytes == 4) {
+      /* rows 0 and 1 interleaved, then rows 2 and 3: y0 is the lowest bit, x0 the next */
+      uint32x4x2_t a = vzipq_u32(vreinterpretq_u32_u8(vld1q_u8(from)),
+                                 vreinterpretq_u32_u8(vld1q_u8(from + stride)));
+      uint32x4x2_t b = vzipq_u32(vreinterpretq_u32_u8(vld1q_u8(from + 2 * stride)),
+                                 vreinterpretq_u32_u8(vld1q_u8(from + 3 * stride)));
+      uint32x4_t alpha = vdupq_n_u32(force_alpha ? RGBA_OPAQUE_MASK : 0);
+
+      vst1q_u8(to, vreinterpretq_u8_u32(vorrq_u32(a.val[0], alpha)));
+      vst1q_u8(to + 16, vreinterpretq_u8_u32(vorrq_u32(b.val[0], alpha)));
+      vst1q_u8(to + 32, vreinterpretq_u8_u32(vorrq_u32(a.val[1], alpha)));
+      vst1q_u8(to + 48, vreinterpretq_u8_u32(vorrq_u32(b.val[1], alpha)));
+      return;
+   }
+   if (unit_bytes == 2) {
+      uint16x4x2_t a = vzip_u16(vreinterpret_u16_u8(vld1_u8(from)),
+                                vreinterpret_u16_u8(vld1_u8(from + stride)));
+      uint16x4x2_t b = vzip_u16(vreinterpret_u16_u8(vld1_u8(from + 2 * stride)),
+                                vreinterpret_u16_u8(vld1_u8(from + 3 * stride)));
+
+      vst1_u8(to, vreinterpret_u8_u16(a.val[0]));
+      vst1_u8(to + 8, vreinterpret_u8_u16(b.val[0]));
+      vst1_u8(to + 16, vreinterpret_u8_u16(a.val[1]));
+      vst1_u8(to + 24, vreinterpret_u8_u16(b.val[1]));
+      return;
+   }
+#endif
+   for (unsigned x = 0; x < BLOCK_UNITS; x += 2)
+      for (unsigned y = 0; y < BLOCK_UNITS; y += 2) {
+         const uint8_t *row0 = from + y * stride + x * unit_bytes, *row1 = row0 + stride;
+         uint8_t *quad = to + (2 * x + y) * 2 * unit_bytes;
+
+         put_unit_fixed(quad, row0, unit_bytes, force_alpha, etc1);
+         put_unit_fixed(quad + unit_bytes, row1, unit_bytes, force_alpha, etc1);
+         put_unit_fixed(quad + 2 * unit_bytes, row0 + unit_bytes, unit_bytes, force_alpha, etc1);
+         put_unit_fixed(quad + 3 * unit_bytes, row1 + unit_bytes, unit_bytes, force_alpha, etc1);
+      }
+}
+
+/* the units x0..x1, y0..y1 one at a time. Past the level's ux x uy units (its padding) they are
+ * the last column's and row's */
+static ALWAYS_INLINE void
+encode_units(uint8_t *dst, const uint8_t *src, size_t stride, const struct unit_box *b, unsigned x0,
+             unsigned y0, unsigned x1, unsigned y1, unsigned unit_bytes, bool force_alpha,
+             bool etc1)
+{
+   const uint32_t xm = twiddle_x_mask(b->pw, b->ph), ym = b->pw * b->ph - 1 - xm;
+   uint32_t xi0, yi;
+
+   if (x0 >= x1 || y0 >= y1)
+      return;
+   xi0 = (uint32_t)sgx544_tex_twiddle(x0, 0, b->pw, b->ph);
+   yi = (uint32_t)sgx544_tex_twiddle(0, y0, b->pw, b->ph);
+   for (unsigned y = y0; y < y1; y++, yi = twiddle_step(yi, ym)) {
+      const uint8_t *row = src + (size_t)MIN2(y, b->uy - 1) * stride;
+      uint32_t xi = xi0;
+
+      for (unsigned x = x0; x < x1; x++, xi = twiddle_step(xi, xm))
+         put_unit_fixed(dst + (size_t)(xi + yi) * unit_bytes,
+                        row + (size_t)MIN2(x, b->ux - 1) * unit_bytes, unit_bytes, force_alpha,
+                        etc1);
+   }
+}
+
+static ALWAYS_INLINE void
+encode_box(uint8_t *dst, const uint8_t *src, size_t stride, const struct unit_box *b,
+           unsigned unit_bytes, bool force_alpha, bool etc1)
+{
+   /* the last column and row go on into the padding (see the reference encoder) */
+   const unsigned x1 = b->ux1 == b->ux ? b->pw : b->ux1, y1 = b->uy1 == b->uy ? b->ph : b->uy1;
+   /* the whole aligned blocks of the box, none of them of padding */
+   const unsigned bx0 = ALIGN_POT(b->ux0, BLOCK_UNITS), by0 = ALIGN_POT(b->uy0, BLOCK_UNITS);
+   const unsigned bx1 = ROUND_DOWN_TO(b->ux1, BLOCK_UNITS), by1 = ROUND_DOWN_TO(b->uy1, BLOCK_UNITS);
+
+   if (b->pw < BLOCK_UNITS || b->ph < BLOCK_UNITS || bx0 >= bx1 || by0 >= by1) {
+      encode_units(dst, src, stride, b, b->ux0, b->uy0, x1, y1, unit_bytes, force_alpha, etc1);
+      return;
+   }
+
+   /* a block's place steps as a unit's, its two low bits a side left out */
+   const uint32_t xm = twiddle_x_mask(b->pw, b->ph) / BLOCK_AREA;
+   const uint32_t ym = b->pw * b->ph / BLOCK_AREA - 1 - xm;
+   const uint32_t xi0 = (uint32_t)sgx544_tex_twiddle(bx0, 0, b->pw, b->ph) / BLOCK_AREA;
+   uint32_t yi = (uint32_t)sgx544_tex_twiddle(0, by0, b->pw, b->ph) / BLOCK_AREA;
+
+   for (unsigned y = by0; y < by1; y += BLOCK_UNITS, yi = twiddle_step(yi, ym)) {
+      const uint8_t *row = src + (size_t)y * stride;
+      uint32_t xi = xi0;
+
+      for (unsigned x = bx0; x < bx1; x += BLOCK_UNITS, xi = twiddle_step(xi, xm))
+         put_block(dst + (size_t)(xi + yi) * BLOCK_AREA * unit_bytes, row + (size_t)x * unit_bytes,
+                   stride, unit_bytes, force_alpha, etc1);
+   }
+   /* what is left above, below, and on the two sides */
+   encode_units(dst, src, stride, b, b->ux0, b->uy0, x1, by0, unit_bytes, force_alpha, etc1);
+   encode_units(dst, src, stride, b, b->ux0, by1, x1, y1, unit_bytes, force_alpha, etc1);
+   encode_units(dst, src, stride, b, b->ux0, by0, bx0, by1, unit_bytes, force_alpha, etc1);
+   encode_units(dst, src, stride, b, bx1, by0, x1, by1, unit_bytes, force_alpha, etc1);
+}
+
+void
+sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
+                      const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
+                      unsigned x1, unsigned y1)
+{
+   struct unit_box b;
+
+   if (debug_get_option_sgx_tex_encode_ref()) {
+      sgx544_tex_encode_box_ref(f, w, h, dst, src, src_stride, x0, y0, x1, y1);
+      return;
+   }
+   unit_box(f, w, h, x0, y0, x1, y1, &b);
+   if (b.ux0 >= b.ux1 || b.uy0 >= b.uy1)
+      return;
+   /* a copy of the loops for each unit, so that a unit is a load and a store */
+   if (f->etc1)
+      encode_box(dst, src, src_stride, &b, 8, false, true);
+   else if (f->unit_bytes == 4 && f->force_alpha)
+      encode_box(dst, src, src_stride, &b, 4, true, false);
+   else if (f->unit_bytes == 4)
+      encode_box(dst, src, src_stride, &b, 4, false, false);
+   else if (f->unit_bytes == 2)
+      encode_box(dst, src, src_stride, &b, 2, false, false);
+   else
+      encode_box(dst, src, src_stride, &b, 1, false, false);
 }
 
 void

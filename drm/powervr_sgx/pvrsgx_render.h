@@ -62,7 +62,7 @@ struct pvrsgx_pb {
 	 * with the GPU idle loads it as new (docs/porting/ta-3d-single-list.md).
 	 */
 	bool one_list;
-	/** @seen: One bit a page, for sgx544_ovl_list_check, or NULL. */
+	/** @seen: One bit a page, for sgx544_ovl_list_check (the SGX544's), or NULL. */
 	unsigned long *seen;
 };
 

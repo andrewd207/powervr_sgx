@@ -895,15 +895,6 @@ static void ta_dpm_log(struct pvrsgx_device *sdev, const char *when)
 		 sgx_rd(sdev, SGX544_TA_DPM_TAKEN2));
 }
 
-/* From the completion path, a render found done with nothing else running. */
-void pvrsgx_ta_dpm_log_render_end(struct pvrsgx_device *sdev)
-{
-	if (sdev->family->core != PVRSGX_CORE_SGX544 ||
-	    !(READ_ONCE(pvrsgx_sgx544_ta_dpm_log) & SGX544_TA_DPM_LOG_RENDER_END_FLAG))
-		return;
-	ta_dpm_log(sdev, "after the render");
-}
-
 /*
  * The last render scenes' TA-data objects, to name the owner of a fault page
  * (docs/porting/glmark2-resets.md, §11): which scene's state page, tail
@@ -2427,7 +2418,17 @@ static int scene_dpm_commit(struct pvrsgx_device *sdev, u32 pd, bool render_0658
  * with no page twice and none outside the PB, and the pages not on it must be as
  * many as the DPM counts in use: then no page in use is also free.
  */
-static void scene_list_check(struct pvrsgx_device *sdev, struct pvrsgx_pb *pb, u32 used)
+/*
+ * What the checks found, for the test scripts: how many, how many found the list wrong,
+ * the most pages in use at a hand-over, and the most still in use after a serial render.
+ */
+enum list_stat { LIST_STAT_CHECKS, LIST_STAT_BAD, LIST_STAT_PEAK, LIST_STAT_LEFT, LIST_STAT_COUNT };
+static unsigned int sgx544_ovl_list_stats[LIST_STAT_COUNT];
+module_param_array(sgx544_ovl_list_stats, uint, NULL, 0444);
+MODULE_PARM_DESC(sgx544_ovl_list_stats, "sgx544_ovl_list_check's results, read only: checks, lists found wrong, the most pages in use at a hand-over, the most left in use after a serial render");
+
+static void scene_list_check(struct pvrsgx_device *sdev, struct pvrsgx_pb *pb, u32 used,
+			     enum list_stat stat)
 {
 	u32 tail = sgx_rd(sdev, SGX544_TA_DPM_HEAD), page = tail & SGX544_TA_PAGE_LOW_MASK;
 	u32 total = pb->last - pb->first + 1, n = 0;
@@ -2435,6 +2436,8 @@ static void scene_list_check(struct pvrsgx_device *sdev, struct pvrsgx_pb *pb, u
 	const char *bad = NULL;
 
 	tail >>= SGX544_TA_PAGE_SHIFT;
+	sgx544_ovl_list_stats[LIST_STAT_CHECKS]++;
+	sgx544_ovl_list_stats[stat] = max(sgx544_ovl_list_stats[stat], used);
 	bitmap_zero(pb->seen, total);
 	for (;;) {
 		if (page < pb->first || page > pb->last)
@@ -2451,6 +2454,8 @@ static void scene_list_check(struct pvrsgx_device *sdev, struct pvrsgx_pb *pb, u
 	if (!bad && total - n != used)
 		bad = "and the count disagree";
 	if (bad)
+		sgx544_ovl_list_stats[LIST_STAT_BAD]++;
+	if (bad)
 		drm_err_ratelimited(&sdev->base, "ta: the free list %s: scene %llu, at page 0x%x after %u, end 0x%x, %u of %u in use\n",
 				    bad, sgx544_ta_scene_seq, page, n, tail, used, total);
 	else
@@ -2466,13 +2471,30 @@ static void scene_list_look(struct pvrsgx_device *sdev, struct pvrsgx_pb *pb)
 {
 	u32 used = sgx_rd(sdev, SGX544_TA_DPM_TAKEN) >> SGX544_TA_PAGE_SHIFT;
 
+	if (READ_ONCE(pvrsgx_sgx544_ovl_list_check) && !pb->halves)
+		scene_list_check(sdev, pb, used, LIST_STAT_PEAK);
 	if (!pb->one_list)
 		return;
 	sdev->ovl.list_scenes++;
 	if (pvrsgx_pb_list_due(pb->last - pb->first + 1, used, sdev->ovl.list_scenes))
 		WRITE_ONCE(sdev->ovl.list_drain, true);
-	if (READ_ONCE(pvrsgx_sgx544_ovl_list_check))
-		scene_list_check(sdev, pb, used);
+}
+
+/*
+ * From the completion path, a serial render found done with nothing else running: its
+ * counters logged, the list checked. Every page should be back.
+ */
+void pvrsgx_ta_render_end(struct pvrsgx_device *sdev)
+{
+	struct pvrsgx_pb *pb = READ_ONCE(sdev->pb);
+
+	if (sdev->family->core != PVRSGX_CORE_SGX544)
+		return;
+	if (READ_ONCE(pvrsgx_sgx544_ta_dpm_log) & SGX544_TA_DPM_LOG_RENDER_END_FLAG)
+		ta_dpm_log(sdev, "after the render");
+	if (READ_ONCE(pvrsgx_sgx544_ovl_list_check) && pb && !pb->halves)
+		scene_list_check(sdev, pb, sgx_rd(sdev, SGX544_TA_DPM_TAKEN) >> SGX544_TA_PAGE_SHIFT,
+				 LIST_STAT_LEFT);
 }
 
 /* The 3D's free list from the TA's live counters. */

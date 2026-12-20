@@ -286,7 +286,7 @@ static struct pvrsgx_pb *pb_create(struct pvrsgx_device *sdev, u32 req_pages)
 	if (err)
 		goto fail;
 
-	if (pb->one_list) {
+	if (sdev->family->core == PVRSGX_CORE_SGX544) {
 		pb->seen = bitmap_zalloc(pages, GFP_KERNEL);
 		if (!pb->seen) {
 			err = -ENOMEM;

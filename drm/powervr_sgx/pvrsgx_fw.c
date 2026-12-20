@@ -926,6 +926,14 @@ static int fw_arenas(struct pvrsgx_device *sdev)
 	return fw_build(sdev, f->image);
 }
 
+/*
+ * Bring-up (SGX544): another microkernel image, so that a test never overwrites the
+ * default's file. The path request_firmware() takes, below /lib/firmware.
+ */
+static char *pvrsgx_sgx544_fw_name;
+module_param_named(sgx544_fw_name, pvrsgx_sgx544_fw_name, charp, 0444);
+MODULE_PARM_DESC(sgx544_fw_name, "Bring-up (SGX544): load this microkernel image in place of the default (default: none)");
+
 int pvrsgx_fw_init(struct pvrsgx_device *sdev)
 {
 	struct pvrsgx_fw *f = &sdev->fw;
@@ -934,6 +942,8 @@ int pvrsgx_fw_init(struct pvrsgx_device *sdev)
 
 	ida_init(&f->pd_slots);
 	f->name = sdev->core->fw_name;
+	if (sdev->family->core == PVRSGX_CORE_SGX544 && pvrsgx_sgx544_fw_name && *pvrsgx_sgx544_fw_name)
+		f->name = pvrsgx_sgx544_fw_name;
 	err = request_firmware(&fw, f->name, sdev->base.dev);
 	if (err) {
 		drm_err(&sdev->base, "no microkernel: %s (%d)\n", f->name, err);

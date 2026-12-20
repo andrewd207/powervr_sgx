@@ -1472,8 +1472,8 @@ sgx544_isp_vis(struct sgx544_isp *isp, unsigned vis)
       return;
    isp->ispa |= SGX544_ISPA_VIS_TEST_FLAG | SGX544_ISPA_VIS_SET_FLAG;
    /* (wider than the known field for a probe's index alone: the driver's own are below 8) */
-   isp->ispb = (isp->ispb & ~SGX544_ISPB_VIS_PROBE_MASK) |
-               FIELD_PREP(SGX544_ISPB_VIS_PROBE_MASK, vis - 1);
+   isp->ispb = (isp->ispb & ~SGX544_ISPB_VIS_INDEX_MASK) |
+               FIELD_PREP(SGX544_ISPB_VIS_INDEX_MASK, vis - 1);
 }
 
 uint32_t

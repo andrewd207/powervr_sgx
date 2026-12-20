@@ -260,9 +260,9 @@
  * (SGX544_CR_DEPTH_BIAS), the factor's the slope a pixel along x. The low bits name an occlusion
  * query's result word, with SGX544_ISPA_VIS_*; b12-15 are set in every draw. The TA keeps the
  * word for the draws after it, so one with no offset has to send it again (sgx544-a31.md "Spec answers", Q3) */
-#define SGX544_ISPB_VIS_INDEX_MASK         GENMASK(3, 0) /* 0-14 seen */
-/* a probe's index (SGX544_PROBE_VIS_INDEX): the field with the bits above it, whose meaning is not known */
-#define SGX544_ISPB_VIS_PROBE_MASK         GENMASK(11, 0)
+/* 8 to 4095 each wrote their own word of the results and no other (tablet 2026-12-20,
+ * sgx_gl21_544 visindex with the module's probe_vis_log) */
+#define SGX544_ISPB_VIS_INDEX_MASK         GENMASK(11, 0)
 #define SGX544_ISPB_UNITS_MASK             GENMASK(20, 16)
 #define SGX544_ISPB_FACTOR_MASK            GENMASK(25, 21)
 #define SGX544_ISPB_OFFSET_VAL_MASK        GENMASK(4, 0) /* a value's bits, two's complement */

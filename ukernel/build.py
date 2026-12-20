@@ -57,6 +57,7 @@ GUESSES = {}      # a USSE2 build's UK_USSE2_GUESS forms used: form -> (count, "
 FEATURE_DCU_INVAL = 1 << 6       # the image invalidates the data cache itself
 FEATURE_RENDER_3D = 1 << 7       # it runs CMD_RENDER_3D, a render job's 3D in the render form
 FEATURE_XFER_BANK_ALL = 1 << 16  # all-data-master transfer bank routing (Cedarview 1.0.13 B)
+FEATURE_XR_RELEASE_AT_END = 1 << 17  # the render form returns the 3D's pages after its end
 
 
 def resolve():
@@ -215,6 +216,8 @@ def main():
         features |= FEATURE_DCU_INVAL
     if getattr(ukernel, "RENDER_3D_FORM", False):
         features |= FEATURE_RENDER_3D
+    if getattr(ukernel, "XR_RELEASE_AT_END", False):
+        features |= FEATURE_XR_RELEASE_AT_END
     if ukernel.XFER_BANK_ALL:
         features |= FEATURE_XFER_BANK_ALL
     build_id = os.environ.get("UK_BUILD_ID", "dev")

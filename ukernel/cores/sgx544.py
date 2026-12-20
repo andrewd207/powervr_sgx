@@ -302,6 +302,13 @@ XR_END_LOG_COUNT_SHIFT = 16
 # UK_XR_FREE_AFTER_END=1: the render form completes only on a b0 that comes
 # after b18 (b18 re-arms the wait for b0), not on both halves in either order.
 XR_FREE_AFTER_END = os.environ.get("UK_XR_FREE_AFTER_END") == "1"
+# UK_XR_RELEASE_AT_END=1: the 3D keeps its pages until the render has ended. The kick
+# sets 0x063c to 0, the render form waits for b18 alone, and then writes 0x063c = 3 and
+# commits it, which returns the pages all at once, the order the hardware's own
+# microkernel has (O). Declared as a build variant (FEATURE_XR_RELEASE_AT_END).
+XR_RELEASE_AT_END = os.environ.get("UK_XR_RELEASE_AT_END") == "1"
+DPM_063C_KEEP = 0            # the 3D returns no page
+DPM_063C_RELEASE = 3         # it returns them: at the commit, with no 3D running
 EV_RENDER_END = 0x40000      # EVENT_STATUS b18, the end of a render
 EV_DPM_3D_FREE = 0x1         # EVENT_STATUS b0, the DPM's 3D memory freed
 CR_DPM_063C = 0x63c          # the render's DPM mode, committed through 0x06a4

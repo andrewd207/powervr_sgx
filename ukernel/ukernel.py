@@ -3169,8 +3169,13 @@ def render_3d_kick(a):
     # never the DPM's 0x063c and 0x0480, nor 0x043c, which the handshake writes
     a.consts([t for t in T3_CONST if t[0] not in (CR_DPM_063C, 0x480, CR_3D_HANDSHAKE)])
     a.st_sa(SA_SELF, SC_XFER, 16)                   # the context in flight
-    a.i(f"limm r5, #{XR_WAIT_BOTH}")
-    a.st_sa(SA_SELF, SC_XFER_RENDER, 5)             # both halves to come
+    if XR_RELEASE_AT_END:
+        a.i(f"limm r5, #{DPM_063C_KEEP}")
+        a.i(f"str #{CR_DPM_063C // 4}, r5")         # no page back while it runs
+        a.i(f"limm r5, #{XR_WAIT_END}")             # so only the end to come
+    else:
+        a.i(f"limm r5, #{XR_WAIT_BOTH}")
+    a.st_sa(SA_SELF, SC_XFER_RENDER, 5)             # the halves to come
     a.i("limm r5, #0")
     a.st_sa(SA_SELF, SC_XR_FREE_ACKS, 5)            # no b0 yet
     a.st_sa(SA_SELF, SC_XR_FREE_AFTER_END, 5)
@@ -3270,15 +3275,19 @@ def render_3d_done(a):
     a.end()
     a.label("xr_complete")
     # the end-of-render commit: if 0x063c is set, commit it and clear it
-    a.i(f"ldr r5, #{CR_DPM_063C // 4}")
-    a.i("wdf")
-    a.i("test.and.eq p0, r5, r5")
-    a.i("(p0) ba xr_committed")
+    if not XR_RELEASE_AT_END:
+        a.i(f"ldr r5, #{CR_DPM_063C // 4}")
+        a.i("wdf")
+        a.i("test.and.eq p0, r5, r5")
+        a.i("(p0) ba xr_committed")
     a.i(f"ldr r7, #{CR_MASTER_EVENT_PDS_ENABLE // 4}")   # b0 masked during the commit
     a.i("wdf")
     a.i(f"limm r5, #{~MASTER_EVENT_PDS_ENABLE_B0 & 0xffffffff:#x}")
     a.i("and r5, r7, r5")
     a.i(f"str #{CR_MASTER_EVENT_PDS_ENABLE // 4}, r5")
+    if XR_RELEASE_AT_END:
+        a.i(f"limm r5, #{DPM_063C_RELEASE}")        # the pages back, now that the 3D has ended
+        a.i(f"str #{CR_DPM_063C // 4}, r5")
     a.i(f"limm r5, #{DPM_COMMIT_RUN}")
     a.i(f"str #{CR_DPM_COMMIT // 4}, r5")
     a.wait(CR_EVENT_STATUS, EV_DPM_3D_FREE, CR_EVENT_HOST_CLEAR)

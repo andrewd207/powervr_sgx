@@ -312,12 +312,19 @@ XR_FREE_AFTER_END = os.environ.get("UK_XR_FREE_AFTER_END") == "1"
 # 3D then never completed.
 TA_FINISH_CHAIN = os.environ.get("UK_TA_FINISH_CHAIN") == "1"
 EV_AFTER_TA = 0x40000 | 0x800000 | 0x1 | 0x6 | 0x1000   # what the dispatcher tests after TA_FINISHED
+# UK_HOST_EVENTS=1, with UK_XR_RELEASE_BY_HOST=1: the TA's and the DPM's events are the host's,
+# which runs the TA and returns the 3D's pages: TA_FINISHED, pages freed (b0), out of memory
+# (b1, b2), TA_TERMINATE (b12). The dispatcher neither acknowledges nor handles them; a timer
+# task did, so that the host's wait for one never ended. The driver doesn't let them start the
+# event program either (FEATURE_HOST_EVENTS).
+HOST_EVENTS = os.environ.get("UK_HOST_EVENTS") == "1"
 XR_RELEASE_AT_END = os.environ.get("UK_XR_RELEASE_AT_END") == "1"
 # UK_XR_RELEASE_BY_HOST=1: as above, but the microkernel never returns them: the kernel
 # driver does, before its next hand-over, with neither a TA nor a 3D running. The driver
 # has to know it (FEATURE_XR_RELEASE_BY_HOST).
 XR_RELEASE_BY_HOST = os.environ.get("UK_XR_RELEASE_BY_HOST") == "1"
 assert not (XR_RELEASE_AT_END and XR_RELEASE_BY_HOST), "one release of the 3D's pages"
+assert XR_RELEASE_BY_HOST or not HOST_EVENTS, "UK_HOST_EVENTS needs UK_XR_RELEASE_BY_HOST"
 DPM_063C_KEEP = 0            # the 3D returns no page
 DPM_063C_RELEASE = 3         # it returns them: at the commit, with no 3D running
 EV_RENDER_END = 0x40000      # EVENT_STATUS b18, the end of a render

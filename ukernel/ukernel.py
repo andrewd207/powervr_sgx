@@ -874,17 +874,20 @@ def build(a):
     # as WAIT_FREE is still set); leaving 0x1 un-acked lets it re-raise so free_done still
     # runs and completes (else the render would never complete and a deferred cleanup
     # would stick).
-    a.i(f"limm r3, #{0x2000 | 0x40000 | 0x800000 | EVENT_TIMER}")
+    host_events = globals().get("HOST_EVENTS")     # the TA's and the DPM's are not ours
+    a.i(f"limm r3, #{(0 if host_events else 0x2000) | 0x40000 | 0x800000 | EVENT_TIMER}")
     a.i("and r3, r2, r3")                          # ack only what the snapshot saw
     a.i(f"str #{CR_EVENT_HOST_CLEAR // 4}, r3")
-    a.dispatch(0x2000, "ta_finished")              # a TA finished
+    if not host_events:
+        a.dispatch(0x2000, "ta_finished")              # a TA finished
     if globals().get("TA_FINISH_CHAIN"):
         a.label("events_after_ta")                 # from ta_finished, the TA not ours
     a.dispatch(0x40000, "pixel_done")              # pixel back-end: rendezvous half 1 (3D writeout)
     a.dispatch(0x800000, "pixel_done")             # ISP end of tile (same handler)
-    a.dispatch(0x1, "free_done")                   # DPM 3D memory free: rendezvous half 2
-    a.dispatch(0x6, "k_oom")                        # DPM out of memory (MT 0x2 | GBL 0x4): pause + terminate
-    a.dispatch(0x1000, "k_oom_terminate")           # TA_TERMINATE after an OOM pause: the partial render
+    if not host_events:
+        a.dispatch(0x1, "free_done")                   # DPM 3D memory free: rendezvous half 2
+        a.dispatch(0x6, "k_oom")                        # DPM out of memory (MT 0x2 | GBL 0x4): pause + terminate
+        a.dispatch(0x1000, "k_oom_terminate")           # TA_TERMINATE after an OOM pause: the partial render
     # 0x6 before 0x1000 (the proven order): k_oom always acks 0x6 and queues an overlap in
     # SC_OOM_PENDING, so a 2nd OOM is deferred by flag, never left pending to re-enter the partial render.
     # A timer-only event (bit 29 set, no TA/3D bit above) must NOT scan the kernel

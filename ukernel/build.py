@@ -59,6 +59,7 @@ FEATURE_RENDER_3D = 1 << 7       # it runs CMD_RENDER_3D, a render job's 3D in t
 FEATURE_XFER_BANK_ALL = 1 << 16  # all-data-master transfer bank routing (Cedarview 1.0.13 B)
 FEATURE_XR_RELEASE_AT_END = 1 << 17  # the render form returns the 3D's pages after its end
 FEATURE_XR_RELEASE_BY_HOST = 1 << 18  # the render form leaves the 3D's pages for the host to return
+FEATURE_HOST_EVENTS = 1 << 19  # it leaves the TA's and the DPM's events to the host
 
 
 def resolve():
@@ -221,6 +222,8 @@ def main():
         features |= FEATURE_XR_RELEASE_AT_END
     if getattr(ukernel, "XR_RELEASE_BY_HOST", False):
         features |= FEATURE_XR_RELEASE_BY_HOST
+    if getattr(ukernel, "HOST_EVENTS", False):
+        features |= FEATURE_HOST_EVENTS
     if ukernel.XFER_BANK_ALL:
         features |= FEATURE_XFER_BANK_ALL
     build_id = os.environ.get("UK_BUILD_ID", "dev")

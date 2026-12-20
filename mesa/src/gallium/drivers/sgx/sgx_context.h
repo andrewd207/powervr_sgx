@@ -198,6 +198,11 @@ struct ht_stage;
 #define SGX_SPEC_TEX_UNITS 16u
 #define SGX_SPEC_TEX_WORDS 4u
 
+/* the viewport words a point draw's vertex program takes: the x and y scale, then translate */
+#define SGX_SPEC_POINT_VP_WORDS 4u
+/* the texture coordinate inputs (gl_TexCoord[0..7]) GL_COORD_REPLACE covers */
+#define SGX_SPEC_TEXCOORDS 8u
+
 struct sgx_usse2_spec {
    const uint32_t *values; /* constant buffer 0 */
    unsigned n_values;
@@ -235,6 +240,15 @@ struct sgx_usse2_spec {
    /* a pixel program that reads gl_FrontFacing: the draw's front winding is clockwise
     * (sgx_compile_options.front_face_invert); false for every other program */
    bool face_invert;
+   /* a vertex program for a point draw whose pixel program reads gl_PointCoord: it writes the
+    * point's window centre and size for it, through this viewport (sgx_program.c
+    * lower_point_coord_vs) */
+   bool point_coord;
+   float point_vp[SGX_SPEC_POINT_VP_WORDS];
+   /* a point draw's pixel program: the texture coordinate inputs the point coordinate replaces
+    * (GL_COORD_REPLACE), and whether its t grows up the window (sprite_coord_mode) */
+   uint32_t point_replace;
+   bool point_lower_left;
 };
 
 struct sgx_pipe_shader {
@@ -331,6 +345,8 @@ struct sgx_pipe_shader {
    int16_t xsa544_node[SGX_SEC_SA_MAX];
    bool native_integers;      /* compiled with them: its driver constants in
                                  the SGX_K_SIZE block, raw integers */
+   bool point_coord544;       /* fragment, USSE2: it computes gl_PointCoord from a varying the point
+                                draw's vertex program writes (lower_point_coord_fs) */
    bool reads_pointcoord;     /* fragment: its varyings start at set 1,
                                  gl_PointCoord is set 0 */
    struct sgx_varyings *vary; /* compiled: the varyings' sets (a variant's: its

@@ -1547,6 +1547,138 @@ frag_input_used(nir_shader *nir, nir_variable *var)
    return false;
 }
 
+/*
+ * gl_PointCoord on a USSE2 core: no state is known that makes the hardware generate it
+ * (sgx544-a31.md "Points and lines"), so the pixel program computes it. The point draw's vertex
+ * program writes the point's window centre and the reciprocal of its size into a varying of the
+ * driver's own, the same at all of the point's pixels, and the pixel program takes
+ * (gl_FragCoord.xy - centre) / size + 0.5.
+ */
+#define SGX_POINT_VARYING_NAME  "sgx_point"
+#define SGX_POINT_VARYING_SLOT  VARYING_SLOT_VAR31 /* the same in both stages: they are matched by slot */
+#define SGX_POINT_VARYING_COMPS 3u
+#define SGX_POINT_INV_SIZE_COMP 2u
+#define SGX_POINT_COORD_CENTRE  0.5f
+#define SGX_POINT_SIZE_MIN      1.0f
+
+/* the point varying; NULL if the program has one of its own in the slot */
+static nir_variable *
+add_point_varying(nir_shader *nir, nir_variable_mode mode)
+{
+   nir_foreach_variable_with_modes (var, nir, mode) {
+      if (var->data.location + (int)glsl_count_vec4_slots(var->type, false, false) >
+          SGX_POINT_VARYING_SLOT)
+         return NULL;
+   }
+   nir_variable *v = nir_variable_create(nir, mode, glsl_vec_type(SGX_POINT_VARYING_COMPS),
+                                         SGX_POINT_VARYING_NAME);
+
+   v->data.location = SGX_POINT_VARYING_SLOT;
+   v->data.precision = GLSL_PRECISION_HIGH;
+   return v;
+}
+
+/* a pixel program: every load of gl_PointCoord becomes the computed coordinate; lower_left: t grows
+ * up the window (gallium's sprite_coord_mode), not down. Whether it reads the point varying */
+static bool
+lower_point_coord_fs(nir_shader *nir, bool lower_left)
+{
+   nir_variable *pntc = nir_find_variable_with_location(nir, nir_var_shader_in, VARYING_SLOT_PNTC);
+
+   if (!pntc || !frag_input_used(nir, pntc))
+      return false;
+   nir_variable *point = add_point_varying(nir, nir_var_shader_in);
+
+   if (!point)
+      return false; /* (refused later: a point coordinate iteration) */
+   nir_variable *pos = nir_get_variable_with_location(nir, nir_var_shader_in, VARYING_SLOT_POS,
+                                                      glsl_vec4_type());
+   nir_variable *coord = nir_variable_create(nir, nir_var_shader_temp, pntc->type, "sgx_pointcoord");
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *pt = nir_load_var(&b, point);
+   nir_def *at = nir_fsub(&b, nir_trim_vector(&b, nir_load_var(&b, pos), 2),
+                          nir_trim_vector(&b, pt, 2));
+   nir_def *pc = nir_fadd_imm(&b, nir_fmul(&b, at, nir_channel(&b, pt, SGX_POINT_INV_SIZE_COMP)),
+                              SGX_POINT_COORD_CENTRE);
+
+   if (lower_left)
+      pc = nir_vec2(&b, nir_channel(&b, pc, 0), nir_fsub_imm(&b, 1.0, nir_channel(&b, pc, 1)));
+   nir_store_var(&b, coord, pc, nir_component_mask(2));
+   nir_foreach_function_impl (f, nir) {
+      nir_foreach_block (block, f) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+
+            if (d->deref_type == nir_deref_type_var && d->var == pntc)
+               d->var = coord;
+         }
+      }
+      nir_progress(true, f, nir_metadata_control_flow);
+   }
+   exec_node_remove(&pntc->node);
+   nir_fixup_deref_modes(nir);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_dce);
+   return true;
+}
+
+/* the point draw's vertex program: the varying above, from the position and size st stores once
+ * each at the program's end, and the draw's viewport (vp: x and y scale, then translate) */
+static void
+lower_point_coord_vs(nir_shader *nir, const float vp[SGX_SPEC_POINT_VP_WORDS], float size_max)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_intrinsic_instr *pos = NULL, *size = NULL;
+   nir_instr *last = NULL;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+
+         if (in->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
+
+         if (!var || var->data.mode != nir_var_shader_out)
+            continue;
+         if (var->data.location == VARYING_SLOT_POS)
+            pos = in;
+         else if (var->data.location == VARYING_SLOT_PSIZ)
+            size = in;
+         else
+            continue;
+         last = instr;
+      }
+   }
+   nir_variable *point = pos && size && pos->instr.block == size->instr.block
+                            ? add_point_varying(nir, nir_var_shader_out)
+                            : NULL;
+
+   if (!point) {
+      fprintf(stderr, "sgx: gl_PointCoord: the vertex program's position and size are not stored "
+                      "together, the coordinate is undefined\n");
+      return;
+   }
+   nir_builder b = nir_builder_at(nir_after_instr(last));
+   nir_def *p = pos->src[1].ssa, *rw = nir_frcp(&b, nir_channel(&b, p, 3));
+   nir_def *s = nir_fmin(&b, nir_fmax(&b, nir_channel(&b, size->src[1].ssa, 0),
+                                      nir_imm_float(&b, SGX_POINT_SIZE_MIN)),
+                         nir_imm_float(&b, size_max));
+   nir_def *c[2];
+
+   for (unsigned k = 0; k < 2; k++)
+      c[k] = nir_fadd_imm(&b, nir_fmul_imm(&b, nir_fmul(&b, nir_channel(&b, p, k), rw), vp[k]),
+                          vp[2 + k]);
+   nir_store_var(&b, point, nir_vec3(&b, c[0], c[1], nir_frcp(&b, s)),
+                 nir_component_mask(SGX_POINT_VARYING_COMPS));
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 /* SGX_VARY_TRIM=0: every fragment input keeps its declared width in the sets, as before the
  * trim (USSE2: a varying is laid out, written and iterated only to its last read component) */
 #define SGX_VARY_TRIM_ENV "SGX_VARY_TRIM"
@@ -6356,6 +6488,17 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       so->vertex_id_int = vid.ints;
    }
    NIR_PASS(_, nir, nir_opt_dce);
+   if (opts.usse2 && !vertex) {
+      /* GL_COORD_REPLACE: the texture coordinate sets the point coordinate stands in for */
+      if (ctx->usse2_spec.point_replace) {
+         NIR_PASS(_, nir, nir_lower_texcoord_replace, ctx->usse2_spec.point_replace, false, false);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_algebraic);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      so->point_coord544 = lower_point_coord_fs(nir, ctx->usse2_spec.point_lower_left);
+   } else if (opts.usse2 && ctx->usse2_spec.point_coord)
+      lower_point_coord_vs(nir, ctx->usse2_spec.point_vp, screen->core->point_size_max);
    /* varying sums: the fragment program decides which two varyings it reads only as their sum
     * (sgx_vary_sum.c), and its layout carries them to the vertex program, which writes the sum */
    struct sgx_vary_sum sums[SGX_MAX_VARY_SUMS];
@@ -7289,8 +7432,9 @@ dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
 
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
 #define SGX_SPEC_BLEND_WORDS 9u
-/* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert, tex_float) */
-#define SGX_SPEC_FLAG_WORDS  5u
+/* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert, tex_float,
+ * point_coord, point_replace, point_lower_left, point_vp) */
+#define SGX_SPEC_FLAG_WORDS  (8u + SGX_SPEC_POINT_VP_WORDS)
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 /* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
@@ -7328,6 +7472,11 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->points;
    key[n_key++] = spec->face_invert;
    key[n_key++] = spec->tex_float;
+   key[n_key++] = spec->point_coord;
+   key[n_key++] = spec->point_replace;
+   key[n_key++] = spec->point_lower_left;
+   for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
+      key[n_key++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
       key[n_key++] = spec->swz[u];
    key[n_key++] = spec->zunpack;
@@ -7417,6 +7566,11 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->points;
    shape[n++] = spec->face_invert;
    shape[n++] = spec->tex_float;
+   shape[n++] = spec->point_coord;
+   shape[n++] = spec->point_replace;
+   shape[n++] = spec->point_lower_left;
+   for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
+      shape[n++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
       shape[n++] = spec->swz[u];
    shape[n++] = spec->zunpack;
@@ -7902,10 +8056,24 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       spec.face_invert =
          BITSET_TEST(so->nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE) &&
          !(ctx->rasterizer && ctx->rasterizer->base.front_ccw);
+      if (ctx->prim544 == SGXWS_POINTS && ctx->rasterizer) {
+         const struct pipe_rasterizer_state *rs = &ctx->rasterizer->base;
+         const uint64_t in = so->nir->info.inputs_read;
+         const uint32_t tex_in = (in >> VARYING_SLOT_TEX0) & BITFIELD_MASK(SGX_SPEC_TEXCOORDS);
+
+         spec.point_replace = rs->sprite_coord_enable & tex_in;
+         spec.point_lower_left = (spec.point_replace || (in & VARYING_BIT_PNTC)) &&
+                                 rs->sprite_coord_mode == PIPE_SPRITE_COORD_LOWER_LEFT;
+      }
       sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, &spec.tex_float, spec.swz,
                       &spec.zunpack, spec.compare);
    } else {
       spec.points = ctx->prim544 == SGXWS_POINTS && so->writes_psize;
+      spec.point_coord = spec.points && ctx->fs && ctx->fs->point_coord544;
+      for (unsigned k = 0; spec.point_coord && k < 2; k++) {
+         spec.point_vp[k] = ctx->viewport.scale[k];
+         spec.point_vp[2 + k] = ctx->viewport.translate[k];
+      }
       sgx544_tex_flags(ctx, so, &spec.srgb, &spec.not_bgra, &spec.tex_float, spec.swz,
                       &spec.zunpack, spec.compare);
    }

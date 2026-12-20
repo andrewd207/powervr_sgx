@@ -67,6 +67,8 @@
  * is an environment variable of its own. */
 #define SGX_DEBUG_TEX_COPY_INPLACE_SHIFT 44
 #define SGX_DEBUG_TEX_COPY_INPLACE   (1ull << SGX_DEBUG_TEX_COPY_INPLACE_SHIFT)
+#define SGX_DEBUG_NO_DEP_MARKS_SHIFT 45
+#define SGX_DEBUG_NO_DEP_MARKS       (1ull << SGX_DEBUG_NO_DEP_MARKS_SHIFT)
 /* (bits from 52 up, clear of the flags other branches add after 41) */
 #define SGX_DEBUG_SPEC_PATCH_SHIFT   52
 #define SGX_DEBUG_SPEC_PATCH         (1ull << SGX_DEBUG_SPEC_PATCH_SHIFT)

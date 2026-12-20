@@ -318,6 +318,7 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
                        "T0 %08x T1 %08x T2 %08x T3 %08x\n",
                  unit, layout, pitch, tex[0], tex[1], tex[2], tex[3]);
          log_sample544(res, ss, true, layout, pitch, NULL);
+         ctx->read544[unit] = SGX544_READ_BO;
          *whyp = NULL;
          return true;
       }
@@ -328,8 +329,10 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
           ss->min_mip_filter == PIPE_TEX_MIPFILTER_NONE) {
          /* the sampler spaces the faces by level 0 alone */
          va = sgx_tex544_cube0(ctx, res, &why);
+         ctx->read544[unit] = SGX544_READ_CUBE0;
       } else if (res->texture && sgx_tex544_layout(p)) {
          va = res->bo.va;
+         ctx->read544[unit] = SGX544_READ_BO;
       } else if (res->texture) {
          /* a texture the GPU rendered into and the sampler does not read in place: the CPU copy
           * catches up first (as for a map), and the twiddled copy is made from it */
@@ -344,12 +347,14 @@ sgx544_unit_words(struct sgx_context *ctx, unsigned unit, uint32_t tex[SGX544_TE
             res->write_gen544++;
          }
          va = sgx_tex544_shadow(ctx, res, &why);
+         ctx->read544[unit] = SGX544_READ_COPY;
          if (pitch)
             log_sample544(res, ss, false, 0, pitch, refusal);
       } else {
          /* a shared/imported linear buffer the linear layout can't serve (repeat wrap, a pitch
           * it can't carry, ...): a twiddled copy from its mapped dma-buf */
          va = sgx_tex544_shared_shadow(ctx, res, &why);
+         ctx->read544[unit] = SGX544_READ_COPY;
          if (pitch)
             log_sample544(res, ss, false, 0, pitch, refusal);
       }
@@ -411,6 +416,49 @@ struct draw_vfetch {
    unsigned ib_start, ib_count;
 };
 
+/* the units whose textures a draw with fs reads: those of its iterated samples (sample544) and of
+ * its dependent reads, which the program's words or sa name and sample544 doesn't */
+static uint32_t
+sampled_units(const struct sgx_context *ctx, const struct sgx_pipe_shader *fs)
+{
+   uint32_t units = 0, bound = 0;
+
+   for (unsigned k = 0; k < fs->prog.n_sample544; k++)
+      units |= 1u << fs->prog.sample544[k].unit;
+   if (sgx_drv_debug & SGX_DEBUG_NO_DEP_MARKS)
+      return units;
+   units |= sgx_fs_textures_used(fs);
+   u_foreach_bit (u, units)
+      if (ctx->views[u] && ctx->views[u]->texture)
+         bound |= 1u << u;
+   return bound;
+}
+
+/* unit u's texture is read by the frame being recorded: a write to the buffer the draw reads
+ * leaves it alone until that kick is done (tex_write; copy_writable, sgx_texture.c), and the
+ * texture isn't freed before it is submitted (in_frame, sgx_resource.c) */
+static void
+mark_sampled(struct sgx_context *ctx, unsigned u)
+{
+   struct sgx_resource *r = sgx_resource(ctx->views[u]->texture);
+   const uint32_t seq = sgxws_next_seq(ctx->hw);
+
+   switch (ctx->read544[u]) {
+   case SGX544_READ_COPY:
+      r->shadow544_seq = seq;
+      break;
+   case SGX544_READ_CUBE0:
+      r->cube0_seq = seq;
+      break;
+   default:
+      r->use_seq = seq;
+      break;
+   }
+   /* as before: every sample marked the texture's own buffer */
+   if (sgx_drv_debug & SGX_DEBUG_NO_DEP_MARKS)
+      r->use_seq = seq;
+}
+
 /* A draw of gathered vertices (verts, n_verts of them, and indices), or with vf set the
  * vertex DMAs it describes (verts NULL; indices too when vf->ib is set) */
 static void
@@ -421,12 +469,12 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
    const struct sgx_pipe_shader *vs = ctx->vs, *fs = ctx->fs;
-   const struct sgxws_bo *shared[SGXWS_544_SAMPLES_MAX];
+   const struct sgxws_bo *shared[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   const uint32_t units = sampled_units(ctx, fs);
    unsigned n_shared = 0;
 
-   for (unsigned k = 0; k < fs->prog.n_sample544; k++) {
-      struct sgx_resource *tres =
-         sgx_resource(ctx->views[fs->prog.sample544[k].unit]->texture);
+   u_foreach_bit (u, units) {
+      struct sgx_resource *tres = sgx_resource(ctx->views[u]->texture);
 
       if (tres->shared)
          shared[n_shared++] = &tres->bo;
@@ -498,16 +546,8 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
                vf->ib->vbo_seq = sgxws_next_seq(ctx->hw);
             ctx->stats.zc_draws++;
          }
-         for (unsigned k = 0; k < fs->prog.n_sample544; k++) {
-            struct sgx_resource *r =
-               sgx_resource(ctx->views[fs->prog.sample544[k].unit]->texture);
-
-            r->use_seq = sgxws_next_seq(ctx->hw);
-            /* whichever of its copies the draw read: a write then leaves it alone until this
-             * kick is done (copy_writable, sgx_texture.c) */
-            r->shadow544_seq = r->use_seq;
-            r->cube0_seq = r->use_seq;
-         }
+         u_foreach_bit (u, units)
+            mark_sampled(ctx, u);
       }
    }
    simple_mtx_unlock(&screen->lock);

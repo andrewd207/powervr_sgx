@@ -341,6 +341,8 @@ struct pvrsgx_device {
 		 */
 		u32 list_gen, list_scenes;
 		bool list_drain;
+		/** @ovl.list_3d: The DPM's 3D side was loaded from the list since. */
+		bool list_3d;
 		/** @ovl.list_loads, @ovl.list_carried: Scenes that loaded it, that did not. */
 		u64 list_loads, list_carried;
 	} ovl;

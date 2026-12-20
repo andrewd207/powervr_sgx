@@ -1646,6 +1646,7 @@ static int scene_list_load(struct pvrsgx_device *sdev, struct pvrsgx_ta_ctx *ta,
 		return err;
 	sdev->ovl.list_gen = sdev->fw_gen + 1;
 	sdev->ovl.list_scenes = 0;
+	sdev->ovl.list_3d = false;
 	WRITE_ONCE(sdev->ovl.list_drain, false);
 	sdev->ovl.list_loads++;
 	return 0;
@@ -2548,6 +2549,39 @@ void pvrsgx_ta_render_end(struct pvrsgx_device *sdev)
 }
 
 /* The 3D's free list from the TA's live counters. */
+/*
+ * SGX544 overlap with the one free list (sgx544_ovl_one_list): 0x0664 is the mask of which of the
+ * host's, the TA's and the 3D's parameter buffers differ. The hand-over writes 5 (the TA's and
+ * the 3D's differ) and loads the 3D's side again for every scene, as with a list per scene.
+ * b0: 0x0664 = 0 after the hand-over's load, as both sides have the one list then.
+ * b1: the 3D's side is loaded once for each load of the list, not at every hand-over.
+ */
+static unsigned int pvrsgx_sgx544_ovl_one_pb;
+module_param_named(sgx544_ovl_one_pb, pvrsgx_sgx544_ovl_one_pb, uint, 0444);
+MODULE_PARM_DESC(sgx544_ovl_one_pb, "SGX544 overlap, on trial: with sgx544_ovl_one_list, b0: 0x0664 names one buffer for the TA and the 3D after the hand-over; b1: the 3D's side loaded once for each list load (default 0)");
+#define SGX544_OVL_ONE_PB_SAME_FLAG	BIT(0)
+#define SGX544_OVL_ONE_PB_ONCE_FLAG	BIT(1)
+#define SGX544_TA_DPM_3D_FREE_CTL_SAME_VAL	0
+
+/* The hand-over's load of the 3D's side, or with the one list none when it has it. */
+static int scene_load_3d_side(struct pvrsgx_device *sdev, const struct pvrsgx_pb *pb, u32 pd)
+{
+	u32 one = pb->one_list ? pvrsgx_sgx544_ovl_one_pb : 0;
+	int err;
+
+	if ((one & SGX544_OVL_ONE_PB_ONCE_FLAG) && sdev->ovl.list_3d)
+		return 0;
+	pvrsgx_ta_handover(sdev, 0);
+	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
+		      SGX544_TA_WAIT_HANDOVER, pd);
+	if (err)
+		return err;
+	sdev->ovl.list_3d = true;
+	if (one & SGX544_OVL_ONE_PB_SAME_FLAG)
+		ta_wr(sdev, SGX544_TA_DPM_3D_FREE_CTL, SGX544_TA_DPM_3D_FREE_CTL_SAME_VAL);
+	return 0;
+}
+
 static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 {
 	struct pvrsgx_job *job = priv;
@@ -2575,9 +2609,7 @@ static int scene_handover(void *priv, const struct pvrsgx_sgx544_ta_scene *s)
 	ta_dpm_log(sdev, "after the TA");
 	scene_half_log(sdev, job->transfer.ta, "after the TA");
 	scene_list_look(sdev, job->transfer.ta->pb);
-	pvrsgx_ta_handover(sdev, 0);
-	err = ta_wait(sdev, SGX_CR_EVENT_STATUS2, SGX544_TA_EVENT_STATUS2_HANDOVER_DONE_FLAG,
-		      SGX544_TA_WAIT_HANDOVER, pd);
+	err = scene_load_3d_side(sdev, job->transfer.ta->pb, pd);
 	/* Between the TA and the 3D: what may start the event program, or the host's IRQ, on b0. */
 	drm_dbg(&sdev->base,
 		 "ta: event enables: master 0x4a58 0x%08x, cores 0x%08x 0x%08x; 0x0130 0x%08x 0x%08x 0x%08x\n",

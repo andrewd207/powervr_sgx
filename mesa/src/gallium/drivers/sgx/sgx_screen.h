@@ -77,6 +77,8 @@
 #define SGX_DEBUG_SAMPLE_PATHS       (1ull << SGX_DEBUG_SAMPLE_PATHS_SHIFT)
 #define SGX_DEBUG_NO_EXPORT_FENCE_SHIFT 60
 #define SGX_DEBUG_NO_EXPORT_FENCE    (1ull << SGX_DEBUG_NO_EXPORT_FENCE_SHIFT)
+#define SGX_DEBUG_NO_SPEC_DYN_SHIFT  61
+#define SGX_DEBUG_NO_SPEC_DYN        (1ull << SGX_DEBUG_NO_SPEC_DYN_SHIFT)
 
 extern uint64_t sgx_drv_debug;
 struct sgx_screen;

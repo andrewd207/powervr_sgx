@@ -123,6 +123,10 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
    {"specpatchcheck", SGX_DEBUG_SPEC_PATCH_CHECK,
     "SGX544: patch new uniform values in (over nospecpatch), and compile each patched program "
     "again for its values and report if the patched words differ"},
+   {"nospecdyn", SGX_DEBUG_NO_SPEC_DYN,
+    "SGX544: a uniform component whose value moves keeps its value class in the program's value "
+    "signature (its sign, and each special constant it passes through such as 0.25 or 1.0, a "
+    "new template of two probe compiles and a compile), not one class for all of them"},
    {"hosttime", SGX_DEBUG_HOST_TIME,
     "time where each frame's host time goes (draws, clears, the flush, the SGX544 frame build phase by phase, the kick, the waits) and print one sgx hosttime: line of ms a frame every 50 frames"},
    {"norgncache", SGX_DEBUG_NO_RGN_CACHE,

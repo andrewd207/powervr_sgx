@@ -8600,6 +8600,14 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "only sums of two whole varyings are read as one varying, as before, not every linear form of varyings with constant coefficients"},
    {"nocoordset", SGX_DBG2_NO_COORD_SET,
     "USSE2: the packing may put a varying the program samples a texture at as it is in a set with others, as before, not in a set of its own"},
+   {"vsvya", SGX_DBG2_VS_VY_A,
+    "USSE2: a vertex program's fma reads a pair's second register through srca's lane select too (a probe: wrong on the tablet on an input pa pair)"},
+   {"novsvyb", SGX_DBG2_NO_VS_VY_B,
+    "USSE2: a vertex program's fma reads no pair's second register through srcb's lane select, as before (pixel programs still do)"},
+   {"nofmalanes", SGX_DBG2_NO_FMA_LANES,
+    "USSE2: dead-pa reuse counts an fma's source as its whole pair, as before, not only the registers its written lanes read"},
+   {"depcoordpa", SGX_DBG2_DEP_COORD_PA,
+    "USSE2: a dependent read's coordinate may go to dead pa when its texel comes back in temporaries (slower on the tablet), not only to temporaries"},
    DEBUG_NAMED_VALUE_END,
 };
 

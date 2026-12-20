@@ -156,8 +156,9 @@
 #define SGX544_MT_SIDE_ALIGN               4u  /* a macrotile's side, in tiles */
 /* At 4x a tile covers 16 x 16 pixels: this many a side for each 32-pixel unit (sgx544-a31.md,
  * "Multisampling (4x)"). The same rules then give the array in tiles; the registers and the
- * region bound stay in 32-pixel units. Not seen, guesses: the order of the entries in a macrotile
- * of more than 4 x 4 tiles, and that the 4 x 4 grid starts at the target size it does at 1x */
+ * region bound stay in 32-pixel units. The order of the entries in a macrotile of more than 4 x 4
+ * tiles and the 4 x 4 grid's start are 1x's (renders of 64, 256 and 1024 pixels a side are right in
+ * every pixel, tablet 2026-12-19, sgx_gl21_544 msaa64 to msaa1024) */
 #define SGX544_MS_TILE_SPLIT               2u
 /* a macrotile's tiles go in blocks of this many a side (round 32) */
 #define SGX544_MT_BLOCK_TILES              SGX544_MT_SIDE_ALIGN

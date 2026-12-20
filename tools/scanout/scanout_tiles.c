@@ -3,8 +3,8 @@
 /*
  * scanout_tiles: what the display really scans out, tile by tile.
  *
- *   scanout_tiles grab [-D CARD] [-c CRTC_INDEX] [-t SECONDS] -o FILE
- *   scanout_tiles check [-r TOLERANCE] [-k RGB] [-v] FILE
+ *   scanout_tiles grab [-D CARD] [-c CRTC_INDEX] [-t SECONDS] [-w] -o FILE
+ *   scanout_tiles check [-r TOLERANCE] [-k RGB] [-a] [-v] FILE
  *   scanout_tiles thumbs FILE DIR
  *
  * grab: at every vblank of the CRTC, the framebuffer on its primary plane (GETCRTC's fb,
@@ -15,6 +15,13 @@
  * becomes master. Run as root (GETFB2 hands out handles to CAP_SYS_ADMIN). Nothing is written
  * to the display device.
  *
+ * GETCRTC names the fb of the last commit, not the one being scanned out: a nonblocking commit
+ * swaps the plane's state at once, then waits for the fb's write fences before the display
+ * takes it. So each record also holds the fb's fence state when sampled; a "write-busy" record
+ * is a buffer still being rendered that the display can't show yet. With -w, such a buffer is
+ * sampled again the moment its write fences signal ("at-signal"): the first the display can
+ * show, so tiles still wrong then were not written when the render was reported done.
+ *
  * check: for a client that clears the whole window to one colour a frame (glmark2's clear
  * scene), every tile of a scanned-out frame should hold the same colour. Per record: the
  * tiles that differ from the frame's most common colour by more than TOLERANCE in any
@@ -22,7 +29,8 @@
  * wrong tiles are instead those within TOLERANCE of that colour: -k 000000 counts the black of
  * a buffer's pages never rendered, for any client that draws no pure black. Key mode counts from the
  * first frame with no tile of the key colour (the compositor's black start before it), up to the first
- * frame wholly of it (the client gone). A summary line at
+ * frame wholly of it (the client gone). Write-busy records are left out of the counts (only
+ * "pending" in the summary) unless -a. A summary line at
  * the end. Records with no fb (before the compositor's first flip) are skipped.
  *
  * thumbs: each distinct frame's samples as a 64 x 48 PPM, DIR/NNNN.ppm, for looking at.
@@ -37,6 +45,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
@@ -66,11 +75,33 @@ struct record {
 	uint32_t vbl_seq;
 	uint16_t w, h;		/* the fb's size in px */
 	uint16_t tiles_x, tiles_y;
-	uint32_t map_kind;	/* 0 none, 1 dumb, 2 dma-buf, 3 failed */
+	uint32_t map_kind;	/* MAP_KIND_MASK: 0 none, 1 dumb, 2 dma-buf, 3 failed; and the FENCE_ flags */
 	uint32_t px[TILES_Y_MAX * TILES_X_MAX];
 };
 
 enum { MAP_NONE, MAP_DUMB, MAP_DMABUF, MAP_FAILED_KIND };
+
+/* map_kind: the kind, and the fb's dma-buf fences when sampled (poll: POLLIN waits for its write
+ * fences, POLLOUT for all of them) */
+#define MAP_KIND_MASK	0xffu
+#define FENCE_WRITE_BUSY_SHIFT	8
+#define FENCE_WRITE_BUSY_FLAG	(1u << FENCE_WRITE_BUSY_SHIFT)
+#define FENCE_ANY_BUSY_SHIFT	9
+#define FENCE_ANY_BUSY_FLAG	(1u << FENCE_ANY_BUSY_SHIFT)
+#define FENCE_UNKNOWN_SHIFT	10
+#define FENCE_UNKNOWN_FLAG	(1u << FENCE_UNKNOWN_SHIFT)
+#define FENCE_AT_SIGNAL_SHIFT	11
+#define FENCE_AT_SIGNAL_FLAG	(1u << FENCE_AT_SIGNAL_SHIFT)	/* sampled the moment its write fences signalled (grab -w) */
+#define FENCE_WAIT_MS_MAX	500	/* grab -w: the longest wait for a write fence */
+/* map_kind: the plane sampled (its index in GETPLANERESOURCES; PLANE_INDEX_VAL_CRTC: GETCRTC's
+ * fb, no plane covered the mode) and how many of the CRTC's planes had an fb */
+#define PLANE_INDEX_SHIFT	16
+#define PLANE_INDEX_MASK	0xffu
+#define PLANE_INDEX_VAL_CRTC	0xffu
+#define PLANES_ON_SHIFT		24
+#define PLANES_ON_MASK		0xfu
+#define PLANES_MAX		32u
+#define FB_PLANES_MAX		4u	/* drm_mode_fb_cmd2's handles */
 
 static uint64_t
 now_ns(void)
@@ -129,14 +160,104 @@ map_fb(int fd, uint32_t handle, size_t bytes, uint32_t *kind)
 	return NULL;
 }
 
+/* the fb's size, 0 when it has none */
+static int
+fb_size(int fd, uint32_t fb_id, uint32_t *w, uint32_t *h)
+{
+	struct drm_mode_fb_cmd2 f = { .fb_id = fb_id };
+
+	if (!fb_id || xioctl(fd, DRM_IOCTL_MODE_GETFB2, &f))
+		return 0;
+	for (unsigned i = 0; i < FB_PLANES_MAX; i++)
+		if (f.handles[i] && (i == 0 || f.handles[i] != f.handles[0]))
+			gem_close(fd, f.handles[i]);
+	*w = f.width;
+	*h = f.height;
+	return 1;
+}
+
+/*
+ * The fb the CRTC shows: the topmost of its planes (the highest index: the planes' default
+ * order) whose fb covers the mode, as a compositor puts a fullscreen client on an overlay plane
+ * and turns the primary off; else GETCRTC's (the primary's). *where: the PLANE_ fields.
+ */
 static uint32_t
-crtc_fb(int fd, uint32_t crtc_id)
+scanout_fb(int fd, uint32_t crtc_id, uint32_t *where)
 {
 	struct drm_mode_crtc c = { .crtc_id = crtc_id };
+	uint32_t planes[PLANES_MAX], fb = 0, on = 0, idx = PLANE_INDEX_VAL_CRTC;
+	struct drm_mode_get_plane_res pr = { 0 };
 
 	if (xioctl(fd, DRM_IOCTL_MODE_GETCRTC, &c))
 		return 0;
-	return c.fb_id;
+	if (!xioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) && pr.count_planes) {
+		if (pr.count_planes > PLANES_MAX)
+			pr.count_planes = PLANES_MAX;
+		pr.plane_id_ptr = (uintptr_t)planes;
+		if (xioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr))
+			pr.count_planes = 0;
+		for (unsigned i = 0; i < pr.count_planes && i < PLANES_MAX; i++) {
+			struct drm_mode_get_plane p = { .plane_id = planes[i] };
+			uint32_t w, h;
+
+			if (xioctl(fd, DRM_IOCTL_MODE_GETPLANE, &p) || p.crtc_id != crtc_id ||
+			    !p.fb_id)
+				continue;
+			on++;
+			if (c.mode_valid && fb_size(fd, p.fb_id, &w, &h) &&
+			    w >= c.mode.hdisplay && h >= c.mode.vdisplay) {
+				fb = p.fb_id;
+				idx = i;
+			}
+		}
+	}
+	if (!fb)
+		fb = c.fb_id;
+	if (on > PLANES_ON_MASK)
+		on = PLANES_ON_MASK;
+	*where = (idx & PLANE_INDEX_MASK) << PLANE_INDEX_SHIFT | on << PLANES_ON_SHIFT;
+	return fb;
+}
+
+/* the fences on the buffer's dma-buf now: FENCE_ flags */
+static uint32_t
+fence_state(int fd, uint32_t handle)
+{
+	struct drm_prime_handle ph = { .handle = handle, .flags = DRM_CLOEXEC, .fd = -1 };
+	uint32_t s = 0;
+
+	if (xioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph))
+		return FENCE_UNKNOWN_FLAG;
+	struct pollfd pin = { .fd = ph.fd, .events = POLLIN };
+	struct pollfd pout = { .fd = ph.fd, .events = POLLOUT };
+
+	if (poll(&pin, 1, 0) == 0)
+		s |= FENCE_WRITE_BUSY_FLAG;
+	if (poll(&pout, 1, 0) == 0)
+		s |= FENCE_ANY_BUSY_FLAG;
+	close(ph.fd);
+	return s;
+}
+
+/* until the fb's write fences signal (at most FENCE_WAIT_MS_MAX): 1 when they did */
+static int
+wait_write_fences(int fd, uint32_t fb_id)
+{
+	struct drm_mode_fb_cmd2 f = { .fb_id = fb_id };
+	int done = 0;
+
+	if (!fb_id || xioctl(fd, DRM_IOCTL_MODE_GETFB2, &f) || !f.handles[0])
+		return 0;
+	struct drm_prime_handle ph = { .handle = f.handles[0], .flags = DRM_CLOEXEC, .fd = -1 };
+
+	if (!xioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph)) {
+		struct pollfd pin = { .fd = ph.fd, .events = POLLIN };
+
+		done = poll(&pin, 1, FENCE_WAIT_MS_MAX) > 0;
+		close(ph.fd);
+	}
+	gem_close(fd, f.handles[0]);
+	return done;
 }
 
 static void
@@ -148,11 +269,13 @@ sample(int fd, uint32_t fb_id, struct record *r)
 	r->map_kind = MAP_NONE;
 	if (!fb_id || xioctl(fd, DRM_IOCTL_MODE_GETFB2, &f) || !f.handles[0])
 		return;
+	uint32_t fences = fence_state(fd, f.handles[0]);
 	size_t bytes = (size_t)f.pitches[0] * f.height + f.offsets[0];
 	uint32_t kind;
 	const uint8_t *p = map_fb(fd, f.handles[0], bytes, &kind);
 
 	r->map_kind = kind;
+	r->map_kind |= fences;
 	r->w = (uint16_t)f.width;
 	r->h = (uint16_t)f.height;
 	r->tiles_x = (uint16_t)((f.width + TILE_PX - 1) / TILE_PX);
@@ -183,7 +306,7 @@ sample(int fd, uint32_t fb_id, struct record *r)
 }
 
 static int
-grab(const char *card, unsigned crtc_index, unsigned seconds, const char *out)
+grab(const char *card, unsigned crtc_index, unsigned seconds, const char *out, int wait_signal)
 {
 	int fd = open(card, O_RDWR | O_CLOEXEC);
 
@@ -193,6 +316,11 @@ grab(const char *card, unsigned crtc_index, unsigned seconds, const char *out)
 	}
 	/* never master: the compositor is */
 	xioctl(fd, DRM_IOCTL_DROP_MASTER, NULL);
+	/* every plane, the primary too, so a client on an overlay plane is seen */
+	struct drm_set_client_cap cap = { .capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1 };
+
+	if (xioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap))
+		perror("UNIVERSAL_PLANES");
 
 	FILE *o = fopen(out, "wb");
 
@@ -218,7 +346,7 @@ grab(const char *card, unsigned crtc_index, unsigned seconds, const char *out)
 	uint32_t crtc_id = crtcs[crtc_index];
 	uint64_t end = now_ns() + (uint64_t)seconds * NS_PER_S;
 	struct record *r = calloc(1, sizeof(*r));
-	unsigned n = 0, vbl_fail = 0;
+	unsigned n = 0, vbl_fail = 0, at_signal = 0;
 
 	if (!r)
 		return 1;
@@ -243,15 +371,41 @@ grab(const char *card, unsigned crtc_index, unsigned seconds, const char *out)
 		r->magic = RECORD_MAGIC;
 		r->t_ns = now_ns();
 		r->vbl_seq = seq;
-		sample(fd, crtc_fb(fd, crtc_id), r);
+		uint32_t where = 0;
+
+		sample(fd, scanout_fb(fd, crtc_id, &where), r);
+		r->map_kind |= where;
 		if (fwrite(r, sizeof(*r), 1, o) != 1) {
 			perror("write");
 			return 1;
 		}
 		n++;
+		/* -w: a buffer committed before its render finished (GETCRTC gives the
+		 * committed fb at once; the display takes it only once its write fences
+		 * signal): sampled again the moment they do, what the display can show
+		 * first */
+		uint32_t fb_id = r->fb_id;
+
+		if (wait_signal && (r->map_kind & FENCE_WRITE_BUSY_FLAG) &&
+		    wait_write_fences(fd, fb_id)) {
+			memset(r, 0, sizeof(*r));
+			r->magic = RECORD_MAGIC;
+			r->t_ns = now_ns();
+			r->vbl_seq = seq;
+			sample(fd, fb_id, r);
+			r->map_kind |= where;
+			r->map_kind |= FENCE_AT_SIGNAL_FLAG;
+			if (fwrite(r, sizeof(*r), 1, o) != 1) {
+				perror("write");
+				return 1;
+			}
+			n++;
+			at_signal++;
+		}
 	}
 	fclose(o);
-	fprintf(stderr, "scanout_tiles: %u records, %u vblank waits failed\n", n, vbl_fail);
+	fprintf(stderr, "scanout_tiles: %u records (%u at a write fence's signal), %u vblank waits failed\n", n,
+		at_signal, vbl_fail);
 	return 0;
 }
 
@@ -269,6 +423,21 @@ chan_diff(uint32_t a, uint32_t b)
 			m = (unsigned)d;
 	}
 	return m;
+}
+
+/* the FENCE_ flags of a record's map_kind, as a word */
+static const char *
+fence_name(uint32_t k)
+{
+	if (k & FENCE_AT_SIGNAL_FLAG)
+		return "at-signal";
+	if (k & FENCE_UNKNOWN_FLAG)
+		return "unknown";
+	if (k & FENCE_WRITE_BUSY_FLAG)
+		return "write-busy";
+	if (k & FENCE_ANY_BUSY_FLAG)
+		return "read-busy";
+	return "idle";
 }
 
 /* wrong: unlike the frame's colour m, or with a key colour (-k), like it */
@@ -308,17 +477,20 @@ majority(const struct record *r)
 }
 
 static int
-check(const char *in, unsigned tol, int verbose, int use_key, uint32_t key)
+check(const char *in, unsigned tol, int verbose, int use_key, uint32_t key, int all)
 {
 	FILE *f = fopen(in, "rb");
 	struct record *r = calloc(1, sizeof(*r));
 	unsigned n = 0, with_fb = 0, bad_frames = 0, max_wrong = 0, total_wrong = 0;
+	unsigned pending = 0, pending_wrong = 0, at_signal = 0, late_frames = 0, late_tiles = 0;
+	struct record *prev = calloc(1, sizeof(*prev));
+	int prev_ok = 0;
 	uint64_t t0 = 0;
 	uint32_t last_fb = 0;
 	unsigned flips = 0;
 	int armed = 0;
 
-	if (!f || !r) {
+	if (!f || !r || !prev) {
 		perror(in);
 		return 1;
 	}
@@ -328,7 +500,8 @@ check(const char *in, unsigned tol, int verbose, int use_key, uint32_t key)
 			return 1;
 		}
 		n++;
-		if (!r->fb_id || r->map_kind == MAP_NONE || r->map_kind == MAP_FAILED_KIND) {
+		if (!r->fb_id || (r->map_kind & MAP_KIND_MASK) == MAP_NONE ||
+		    (r->map_kind & MAP_KIND_MASK) == MAP_FAILED_KIND) {
 			if (r->fb_id && verbose)
 				printf("rec %u fb %u: not mapped (%u)\n", n - 1, r->fb_id,
 				       r->map_kind);
@@ -353,6 +526,37 @@ check(const char *in, unsigned tol, int verbose, int use_key, uint32_t key)
 					x1 = tx > x1 ? tx : x1;
 					y1 = ty > y1 ? ty : y1;
 				}
+		/* late writes: a displayed buffer is not rendered into, so a tile that changes between
+		 * two displayable samples of the same fb, one after the other, was written after the
+		 * display took it (stale tiles of any colour, shown until then) */
+		if (!(r->map_kind & FENCE_WRITE_BUSY_FLAG)) {
+			if (prev_ok && prev->fb_id == r->fb_id) {
+				unsigned late = 0, lx0 = TILES_X_MAX, ly0 = TILES_Y_MAX, lx1 = 0, ly1 = 0;
+
+				for (unsigned ty = 0; ty < r->tiles_y; ty++)
+					for (unsigned tx = 0; tx < r->tiles_x; tx++)
+						if (chan_diff(r->px[ty * TILES_X_MAX + tx],
+							      prev->px[ty * TILES_X_MAX + tx]) > tol) {
+							late++;
+							lx0 = tx < lx0 ? tx : lx0;
+							ly0 = ty < ly0 ? ty : ly0;
+							lx1 = tx > lx1 ? tx : lx1;
+							ly1 = ty > ly1 ? ty : ly1;
+						}
+				if (late) {
+					late_frames++;
+					late_tiles += late;
+					printf("late: rec %u t %.1f ms mono %llu fb %u fences %s: %u tiles changed while displayed, x %u-%u y %u-%u\n",
+					       n - 1, (double)(r->t_ns - t0) / NS_PER_MS,
+					       (unsigned long long)r->t_ns, r->fb_id, fence_name(r->map_kind),
+					       late, lx0, lx1, ly0, ly1);
+				}
+			}
+			memcpy(prev, r, sizeof(*r));
+			prev_ok = 1;
+		} else {
+			prev_ok = 0;
+		}
 		/* key mode: from the first frame without the key colour (the client's first frame whole) */
 		if (use_key && !armed) {
 			armed = !wrong;
@@ -363,14 +567,27 @@ check(const char *in, unsigned tol, int verbose, int use_key, uint32_t key)
 			printf("rec %u: all key colour: the client is gone; stop\n", n - 1);
 			break;
 		}
+		if (r->map_kind & FENCE_AT_SIGNAL_FLAG)
+			at_signal++;
+		/* committed, its render still running: GETCRTC already names it, but the display
+		 * takes it only once its write fences signal, so not what the panel shows (-a: counted) */
+		if ((r->map_kind & FENCE_WRITE_BUSY_FLAG) && !all) {
+			pending++;
+			pending_wrong += !!wrong;
+			if (verbose)
+				printf("rec %u t %.1f ms mono %llu seq %u fb %u fences %s: %u wrong tiles, pending: not counted\n",
+				       n - 1, (double)(r->t_ns - t0) / NS_PER_MS, (unsigned long long)r->t_ns,
+				       r->vbl_seq, r->fb_id, fence_name(r->map_kind), wrong);
+			continue;
+		}
 		total_wrong += wrong;
 		if (wrong > max_wrong)
 			max_wrong = wrong;
 		if (wrong) {
 			bad_frames++;
-			printf("rec %u t %.1f ms seq %u fb %u %ux%u map %u: %s %06x, %u wrong tiles, x %u-%u y %u-%u\n",
-			       n - 1, (double)(r->t_ns - t0) / NS_PER_MS, r->vbl_seq, r->fb_id,
-			       r->w, r->h, r->map_kind, use_key ? "key" : "majority", m, wrong, x0, x1, y0, y1);
+			printf("rec %u t %.1f ms mono %llu seq %u fb %u %ux%u map %u fences %s: %s %06x, %u wrong tiles, x %u-%u y %u-%u\n",
+			       n - 1, (double)(r->t_ns - t0) / NS_PER_MS, (unsigned long long)r->t_ns, r->vbl_seq, r->fb_id,
+			       r->w, r->h, r->map_kind & MAP_KIND_MASK, fence_name(r->map_kind), use_key ? "key" : "majority", m, wrong, x0, x1, y0, y1);
 			if (verbose)
 				for (unsigned ty = 0; ty < r->tiles_y; ty++) {
 					putchar(' ');
@@ -380,13 +597,14 @@ check(const char *in, unsigned tol, int verbose, int use_key, uint32_t key)
 					putchar('\n');
 				}
 		} else if (verbose) {
-			printf("rec %u t %.1f ms seq %u fb %u: %s %06x, 0 wrong\n", n - 1,
-			       (double)(r->t_ns - t0) / NS_PER_MS, r->vbl_seq, r->fb_id,
+			printf("rec %u t %.1f ms mono %llu seq %u fb %u fences %s: %s %06x, 0 wrong\n", n - 1,
+			       (double)(r->t_ns - t0) / NS_PER_MS, (unsigned long long)r->t_ns, r->vbl_seq, r->fb_id, fence_name(r->map_kind),
 			       use_key ? "key" : "majority", m);
 		}
 	}
-	printf("SUMMARY records %u with_fb %u fb_changes %u frames_with_wrong %u max_wrong_tiles %u total_wrong_tiles %u\n",
-	       n, with_fb, flips, bad_frames, max_wrong, total_wrong);
+	printf("SUMMARY records %u with_fb %u fb_changes %u frames_with_wrong %u max_wrong_tiles %u total_wrong_tiles %u pending %u pending_with_wrong %u at_signal %u late_frames %u late_tiles %u\n",
+	       n, with_fb, flips, bad_frames, max_wrong, total_wrong, pending, pending_wrong, at_signal,
+	       late_frames, late_tiles);
 	fclose(f);
 	return 0;
 }
@@ -406,7 +624,8 @@ thumbs(const char *in, const char *dir)
 		uint32_t sum = r->fb_id;
 
 		n++;
-		if (!r->fb_id || r->map_kind == MAP_NONE || r->map_kind == MAP_FAILED_KIND)
+		if (!r->fb_id || (r->map_kind & MAP_KIND_MASK) == MAP_NONE ||
+		    (r->map_kind & MAP_KIND_MASK) == MAP_FAILED_KIND)
 			continue;
 		for (unsigned i = 0; i < TILES_X_MAX * TILES_Y_MAX; i++)
 			sum = sum * 31u + r->px[i];
@@ -442,7 +661,7 @@ main(int argc, char **argv)
 {
 	const char *card = DEFAULT_CARD, *out = NULL;
 	unsigned crtc = 0, seconds = DEFAULT_SECONDS, tol = 0;
-	int verbose = 0, use_key = 0, opt;
+	int verbose = 0, use_key = 0, wait_signal = 0, all = 0, opt;
 	uint32_t key = 0;
 
 	if (argc < 2) {
@@ -452,7 +671,7 @@ main(int argc, char **argv)
 	const char *cmd = argv[1];
 
 	optind = 2;
-	while ((opt = getopt(argc, argv, "D:c:t:o:r:k:v")) != -1) {
+	while ((opt = getopt(argc, argv, "D:c:t:o:r:k:vwa")) != -1) {
 		switch (opt) {
 		case 'D': card = optarg; break;
 		case 'c': crtc = (unsigned)atoi(optarg); break;
@@ -460,17 +679,19 @@ main(int argc, char **argv)
 		case 'o': out = optarg; break;
 		case 'r': tol = (unsigned)atoi(optarg); break;
 		case 'v': verbose = 1; break;
+		case 'w': wait_signal = 1; break;
+		case 'a': all = 1; break;
 		case 'k': use_key = 1; key = (uint32_t)strtoul(optarg, NULL, 16) & XRGB_RGB_MASK; break;
 		default: return 2;
 		}
 	}
 	if (!strcmp(cmd, "grab") && out)
-		return grab(card, crtc, seconds, out);
+		return grab(card, crtc, seconds, out, wait_signal);
 	if (!strcmp(cmd, "check") && optind < argc)
-		return check(argv[optind], tol, verbose, use_key, key);
+		return check(argv[optind], tol, verbose, use_key, key, all);
 	if (!strcmp(cmd, "thumbs") && optind + 1 < argc)
 		return thumbs(argv[optind], argv[optind + 1]);
-	fprintf(stderr, "usage: %s grab [-D card] [-c crtc] [-t s] -o FILE | check [-r tol] [-k rgb] [-v] FILE | thumbs FILE DIR\n",
+	fprintf(stderr, "usage: %s grab [-D card] [-c crtc] [-t s] [-w] -o FILE | check [-r tol] [-k rgb] [-a] [-v] FILE | thumbs FILE DIR\n",
 		argv[0]);
 	return 2;
 }

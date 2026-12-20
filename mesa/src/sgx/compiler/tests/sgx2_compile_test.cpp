@@ -2858,6 +2858,33 @@ TEST_F(sgx2_fs_dep_test, uncovered_pixels_compute_the_coordinate)
    EXPECT_EQ(skipped_coordinate_writes(s), 0u) << s;
 }
 
+/* vec2(1.0, b) with b in pa0, the coordinate over pa0 and pa1: b is read before 1.0 takes its
+ * register (hardware 2026-12-19, dEQP random.texture.fragment.12: one flat colour) */
+TEST_F(sgx2_compile_test, coordinate_over_the_varying_it_reads)
+{
+   static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+      {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+   };
+   nir_variable *v = varying("b", 1, VARYING_SLOT_VAR0);
+   nir_variable *smp = var(nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+   extra_opts.tex_bgra = 1;
+   extra_opts.dep_state_sa = true;
+   extra_opts.dep_pa0 = true;
+   extra_opts.uniform_immediates = true;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = words;
+   colour(tex_of(b, smp, nir_vec2(&b, nir_imm_float(&b, 1.0f), nir_load_var(&b, v))));
+   ASSERT_TRUE(compile()) << out.log;
+   std::string s = text();
+   ASSERT_NE(s.find("smp.2d pa0, pa0, "), std::string::npos) << s;
+   ASSERT_NE(s.find("limm pa0, #1065353216"), std::string::npos) << s;
+   /* pa0 is read once, before the limm that writes it */
+   EXPECT_NE(s.find(", pa0, #0"), std::string::npos) << s;
+   EXPECT_LT(s.find(", pa0, #0"), s.find("limm pa0, #1065353216")) << s;
+}
+
 /* and where a float word makes it: the class's unnamed h23 is the same flag */
 TEST_F(sgx2_fs_dep_test, uncovered_pixels_run_the_coordinates_float_words)
 {

@@ -5825,6 +5825,19 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
 
    unsigned var = c->opts->dep_variant;
 
+   /* the components, each read before any is written: over the varyings' pa a later one may be a
+    * register an earlier one takes (vec2(1.0, b) with b in pa0), so it is copied away first */
+   struct s2_ref comp[S2_DEP_CUBE_COORD_REGS];
+   for (unsigned k = 0; k < tex->coord_components; k++)
+      comp[k] = c->opts->dep_coord_const ? s2_ref(S2_NONE, 0) : s2_src_comp(s, &ls, k);
+   for (unsigned k = 1; k < tex->coord_components; k++) {
+      if (cv >= 0 || tv >= 0 || comp[k].file != S2_PA || comp[k].n < pa || comp[k].n >= pa + k)
+         continue;
+      struct s2_ref away = s2_vref(s2_new_vreg(s, 1), 0);
+
+      s2_copy(s, away, comp[k]);
+      comp[k] = away;
+   }
    for (unsigned k = 0; k < tex->coord_components; k++) {
       struct s2_ref at = cv >= 0   ? s2_vref((unsigned)cv, k)
                          : tv >= 0 ? s2_vref((unsigned)tv, k)
@@ -5833,7 +5846,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       if (c->opts->dep_coord_const) {
          s2_limm(s, at, fui(c->opts->dep_coord_const_val[k]));
       } else {
-         s2_copy(s, at, s2_src_comp(s, &ls, k));
+         s2_copy(s, at, comp[k]);
          list_last_entry(&s->ins, struct s2_ins, link)->dep_coord = true;
       }
       if (var & SGX_DEP_VARIANT_NOSCHED)

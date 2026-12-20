@@ -6088,6 +6088,29 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * and piglit unchanged with it and F16 samples (CE5310 board, 2026-11-10) */
    /* the units sampling 8888 texels get them B, G, R, A ordered
     * (sgx_tex_format): all of them unless the variant says otherwise */
+   /* the SGX544's 24-bit depth units: sampled as bytes, put back together and compared here,
+    * the draw's (ctx->usse2_spec, set while a USSE2 program is made for a draw) */
+   uint16_t z24_swz[PIPE_MAX_SAMPLERS];
+
+   if (opts.usse2 && !vertex && ctx->usse2_spec.zunpack) {
+      lower_z24_samples(nir, ctx->usse2_spec.zunpack, ctx->usse2_spec.compare, swz, z24_swz);
+      swz = z24_swz;
+   } else if (opts.usse2 && !vertex && !ctx->usse2_spec.specialised) {
+      /* the program before its first draw (no views known): a compare unit's texture can
+       * only be Z24 here, so it is unpacked and compared LEQUAL; the draw's variant has the
+       * unit's own function (sgx544_tex_flags) */
+      const uint32_t cmp_units = shadow_units(nir);
+      uint8_t cmp[SGX_SPEC_TEX_UNITS] = {0};
+
+      for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
+         if (cmp_units >> u & 1)
+            cmp[u] = PIPE_FUNC_LEQUAL + 1;
+      if (cmp_units & BITFIELD_MASK(SGX_SPEC_TEX_UNITS)) {
+         lower_z24_samples(nir, cmp_units & BITFIELD_MASK(SGX_SPEC_TEX_UNITS), cmp, swz,
+                           z24_swz);
+         swz = z24_swz;
+      }
+   }
    /* a unit sampled for a compare holds a depth texture */
    uint32_t shadow = shadow_units(nir);
    /* (a vertex program's samples too, sgx_vtf: its units' variant from

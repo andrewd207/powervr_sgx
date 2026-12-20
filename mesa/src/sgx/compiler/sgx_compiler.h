@@ -27,6 +27,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "util/u_math.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -860,26 +861,59 @@ bool sgx_lower_stipple_fs(struct nir_shader *fs, const uint32_t rows[SGX_STIPPLE
 
 /* A 3D texture on a core whose sampler has no volume layout (the SGX544): its slices as tiles of one
  * 2D texture, cols of them to a row, each with a gutter of SGX_SLICE_GUTTER texels around it that
- * repeats the slice's opposite edge */
+ * repeats the slice's opposite edge. A mipmap's levels are below one another, each with as many tiles
+ * to a row and its own tiles' size */
 #define SGX_SLICE_GUTTER 1u
 #define SGX_SLICE_AXES   3u
+#define SGX_SLICE_LEVELS_MAX 8u /* 128 texels a side */
+#define SGX_SLICE_RHO2_MIN   0x1p-64f /* texels squared: a level of detail of -32 */
 enum sgx_slice_wrap {
    SGX_SLICE_WRAP_CLAMP, /* to the edge */
    SGX_SLICE_WRAP_REPEAT,
    SGX_SLICE_WRAP_MIRROR,
 };
+enum sgx_slice_mip {
+   SGX_SLICE_MIP_NONE,
+   SGX_SLICE_MIP_NEAREST,
+   SGX_SLICE_MIP_LINEAR,
+};
+/* with one filter NEAREST and the other LINEAR, the one the program makes by rounding to a texel's
+ * middle */
+enum sgx_slice_snap {
+   SGX_SLICE_SNAP_NONE,
+   SGX_SLICE_SNAP_MIN,
+   SGX_SLICE_SNAP_MAG,
+};
 struct sgx_slices {
-   uint16_t size[SGX_SLICE_AXES]; /* texels; 0 for a unit with no 3D texture */
-   uint16_t cols, rows;
+   uint16_t size[SGX_SLICE_AXES]; /* level 0's texels; 0 for a unit with no 3D texture */
+   uint16_t cols, rows;           /* (level 0's) */
+   uint8_t levels;                /* in the tiles; 0 is one */
+   uint8_t first, sampled;        /* the levels a sample reads: from first, sampled of them; 0 is one */
+   uint8_t mip, snap;             /* enum sgx_slice_mip, sgx_slice_snap */
+   bool mag_half;                 /* a level of detail up to 0.5, not 0, magnifies */
+   float bias, min_lod, max_lod;  /* the sampler's (with mip or snap alone) */
    uint8_t wrap[SGX_SLICE_AXES]; /* enum sgx_slice_wrap */
    bool linear;                  /* two slices mixed by r, else the nearest one */
 };
-/* where str (normalized, three floats) reads the tiles: the coordinates of the slice and, with a
- * LINEAR filter, of the next one and its weight; the return says whether there is a next one */
+/* the row of the tiles' image where level's begin; level == the count: its height */
+static inline unsigned
+sgx_slices_level_y(const struct sgx_slices *s, unsigned level)
+{
+   unsigned y = 0;
+
+   for (unsigned l = 0; l < level; l++)
+      y += DIV_ROUND_UP(u_minify(s->size[2], l), s->cols) *
+           (u_minify(s->size[1], l) + 2 * SGX_SLICE_GUTTER);
+   return y;
+}
+/* where str (normalized, three floats) reads the tiles of level (a whole number from 0; NULL: of
+ * s->first): the coordinates of the slice and, with a LINEAR filter, of the next one and its weight;
+ * the return says whether there is a next one. snap (or NULL): whether to read a texel's middle */
 bool sgx_slice_coords(struct nir_builder *b, struct nir_def *str, const struct sgx_slices *s,
-                      struct nir_def *at[2], struct nir_def **weight);
-/* a fragment program's 3D samples as samples of the tiles, units[u] (n of them) unit u's; level 0
- * alone is read. Before nir_lower_tex */
+                      struct nir_def *level, struct nir_def *snap, struct nir_def *at[2],
+                      struct nir_def **weight);
+/* a fragment program's 3D samples as samples of the tiles, units[u] (n of them) unit u's. Before
+ * nir_lower_tex */
 bool sgx_lower_slices_fs(struct nir_shader *fs, const struct sgx_slices *units, unsigned n);
 
 /* GLSL 1.30's texture functions on what smp has: textureGrad as an

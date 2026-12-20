@@ -229,7 +229,7 @@ test_lowerings(const nir_shader *plain)
    }
 
    const struct sgx_slices s = {.size = {4, 8, 6}, .cols = 2, .rows = 3};
-   struct sgx_slices other[] = {s, s, s, s, s, s, s};
+   struct sgx_slices other[] = {s, s, s, s, s, s, s, s, s, s, s, s};
 
    slices = s;
    key_lowered(LOWER_SLICES, base);
@@ -240,10 +240,25 @@ test_lowerings(const nir_shader *plain)
    other[3].linear = true;
    for (unsigned axis = 0; axis < SGX_SLICE_AXES; axis++)
       other[4 + axis].wrap[axis] = SGX_SLICE_WRAP_REPEAT;
+   for (unsigned i = 7; i < ARRAY_SIZE(other); i++) {
+      other[i].levels = other[i].sampled = i == 7 ? 2 : 3;
+      other[i].mip = i == 8 ? SGX_SLICE_MIP_LINEAR : SGX_SLICE_MIP_NEAREST;
+      other[i].max_lod = SGX_SLICE_LEVELS_MAX;
+   }
+   other[9].bias = 1.0f;
+   other[10].snap = SGX_SLICE_SNAP_MIN;
+   other[11].max_lod = 1.0f;
    for (unsigned i = 0; i < ARRAY_SIZE(other); i++) {
       slices = other[i];
       key_lowered(LOWER_SLICES, key);
       CHECK(!same(base, key), "change %u of the slices is not in the key", i);
+      for (unsigned j = 0; j < i; j++) {
+         cache_key earlier;
+
+         slices = other[j];
+         key_lowered(LOWER_SLICES, earlier);
+         CHECK(!same(earlier, key), "changes %u and %u of the slices have one key", j, i);
+      }
    }
 }
 

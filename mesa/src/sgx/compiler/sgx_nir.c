@@ -407,63 +407,117 @@ sgx_lower_stipple_fs(nir_shader *fs, const uint32_t rows[SGX_STIPPLE_SIZE])
    return nir_progress(true, impl, nir_metadata_none);
 }
 
+/* one level's tiles, as floats */
+struct slice_level {
+   nir_def *size[SGX_SLICE_AXES];
+   nir_def *y; /* the row of the image where they begin */
+};
+
+/* what levels from s->first on have of a value, v[l] level l's, picked by level (a whole number) */
+static nir_def *
+slice_pick(nir_builder *b, const struct sgx_slices *s, nir_def *level, const float *v)
+{
+   nir_def *r = nir_imm_float(b, v[s->first]);
+
+   for (unsigned l = s->first + 1; l < (unsigned)s->first + s->sampled; l++)
+      r = nir_bcsel(b, nir_fge_imm(b, level, l - 0.5), nir_imm_float(b, v[l]), r);
+   return r;
+}
+
+static struct slice_level
+slice_level(nir_builder *b, const struct sgx_slices *s, nir_def *level)
+{
+   struct slice_level r;
+
+   if (!level || s->sampled <= 1) {
+      for (unsigned i = 0; i < SGX_SLICE_AXES; i++)
+         r.size[i] = nir_imm_float(b, u_minify(s->size[i], s->first));
+      r.y = nir_imm_float(b, sgx_slices_level_y(s, s->first));
+      return r;
+   }
+   float part[SGX_SLICE_LEVELS_MAX], y[SGX_SLICE_LEVELS_MAX];
+
+   assert(s->first + s->sampled <= SGX_SLICE_LEVELS_MAX);
+   for (unsigned l = 0; l < SGX_SLICE_LEVELS_MAX; l++) {
+      part[l] = 1.0f / (float)BITFIELD_BIT(l);
+      y[l] = sgx_slices_level_y(s, l);
+   }
+   nir_def *of = slice_pick(b, s, level, part);
+
+   for (unsigned i = 0; i < SGX_SLICE_AXES; i++) {
+      r.size[i] = nir_fmul_imm(b, of, s->size[i]);
+      if (!util_is_power_of_two_nonzero(s->size[i]))
+         r.size[i] = nir_ffloor(b, r.size[i]);
+      if (s->size[i] >> (s->first + s->sampled - 1) == 0)
+         r.size[i] = nir_fmax(b, r.size[i], nir_imm_float(b, 1.0f));
+   }
+   r.y = slice_pick(b, s, level, y);
+   return r;
+}
+
 /* a wrapped coordinate in texels, 0 to size; clamped ones stay half a texel inside, so that a
  * LINEAR filter does not reach the gutter */
 static nir_def *
-slice_wrap(nir_builder *b, nir_def *c, enum sgx_slice_wrap wrap, unsigned size)
+slice_wrap(nir_builder *b, nir_def *c, enum sgx_slice_wrap wrap, nir_def *size)
 {
    if (wrap == SGX_SLICE_WRAP_REPEAT)
-      return nir_fmul_imm(b, nir_ffract(b, c), size);
+      return nir_fmul(b, nir_ffract(b, c), size);
    if (wrap == SGX_SLICE_WRAP_MIRROR) {
       /* m in [0, 2), and 2 - m from 1 on */
       nir_def *m = nir_fmul_imm(b, nir_ffract(b, nir_fmul_imm(b, c, 0.5)), 2.0);
 
       c = nir_fmin(b, m, nir_fsub_imm(b, 2.0, m));
    }
-   return nir_fmin(b, nir_fmax(b, nir_fmul_imm(b, c, size), nir_imm_float(b, 0.5f)),
-                   nir_imm_float(b, (float)size - 0.5f));
+   return nir_fmin(b, nir_fmax(b, nir_fmul(b, c, size), nir_imm_float(b, 0.5f)),
+                   nir_fadd_imm(b, size, -0.5));
 }
 
-/* the tiles' normalized coordinate of texel position st of slice k (a whole number) */
+/* the tiles' normalized coordinate of texel position st of slice k (a whole number) of level l */
 static nir_def *
-slice_tile(nir_builder *b, nir_def *const st[2], nir_def *k, const struct sgx_slices *s)
+slice_tile(nir_builder *b, nir_def *const st[2], nir_def *k, const struct sgx_slices *s,
+           const struct slice_level *l)
 {
-   const unsigned tile_w = s->size[0] + 2 * SGX_SLICE_GUTTER;
-   const unsigned tile_h = s->size[1] + 2 * SGX_SLICE_GUTTER;
+   nir_def *tile_w = nir_fadd_imm(b, l->size[0], 2 * SGX_SLICE_GUTTER);
+   nir_def *tile_h = nir_fadd_imm(b, l->size[1], 2 * SGX_SLICE_GUTTER);
+   const unsigned w = s->cols * (s->size[0] + 2 * SGX_SLICE_GUTTER);
+   const unsigned h = sgx_slices_level_y(s, MAX2(s->levels, 1));
    /* (the half keeps the quotient off the whole numbers a rounded reciprocal would miss) */
    nir_def *row = nir_ffloor(b, nir_fmul_imm(b, nir_fadd_imm(b, k, 0.5), 1.0 / s->cols));
    nir_def *col = nir_fsub(b, k, nir_fmul_imm(b, row, s->cols));
-   nir_def *x = nir_fadd(b, nir_fmul_imm(b, col, tile_w), nir_fadd_imm(b, st[0], SGX_SLICE_GUTTER));
-   nir_def *y = nir_fadd(b, nir_fmul_imm(b, row, tile_h), nir_fadd_imm(b, st[1], SGX_SLICE_GUTTER));
+   nir_def *x = nir_fadd(b, nir_fmul(b, col, tile_w), nir_fadd_imm(b, st[0], SGX_SLICE_GUTTER));
+   nir_def *y = nir_fadd(b, nir_fmul(b, row, tile_h), nir_fadd_imm(b, st[1], SGX_SLICE_GUTTER));
 
-   return nir_vec2(b, nir_fmul_imm(b, x, 1.0 / (s->cols * tile_w)),
-                   nir_fmul_imm(b, y, 1.0 / (s->rows * tile_h)));
+   return nir_vec2(b, nir_fmul_imm(b, x, 1.0 / w), nir_fmul_imm(b, nir_fadd(b, y, l->y), 1.0 / h));
 }
 
 bool
-sgx_slice_coords(nir_builder *b, nir_def *str, const struct sgx_slices *s, nir_def *at[2],
-                 nir_def **weight)
+sgx_slice_coords(nir_builder *b, nir_def *str, const struct sgx_slices *s, nir_def *level,
+                 nir_def *snap, nir_def *at[2], nir_def **weight)
 {
-   const unsigned depth = s->size[2];
-   nir_def *st[2], *r;
+   const struct slice_level l = slice_level(b, s, level);
+   nir_def *last = nir_fadd_imm(b, l.size[2], -1.0), *c[SGX_SLICE_AXES];
 
-   for (unsigned i = 0; i < 2; i++)
-      st[i] = slice_wrap(b, nir_channel(b, str, i), s->wrap[i], s->size[i]);
-   r = slice_wrap(b, nir_channel(b, str, 2), s->wrap[2], depth);
-   if (!s->linear || depth == 1) {
+   for (unsigned i = 0; i < SGX_SLICE_AXES; i++) {
+      c[i] = slice_wrap(b, nir_channel(b, str, i), s->wrap[i], l.size[i]);
+      if (snap)
+         c[i] = nir_bcsel(b, snap, nir_fadd_imm(b, nir_ffloor(b, c[i]), 0.5), c[i]);
+   }
+   if (!s->linear || u_minify(s->size[2], s->first) == 1) {
       /* (a fraction that rounds to 1 is the last slice) */
-      at[0] = slice_tile(b, st, nir_fmin(b, nir_ffloor(b, r), nir_imm_float(b, depth - 1.0f)), s);
+      at[0] = slice_tile(b, c, nir_fmin(b, nir_ffloor(b, c[2]), last), s, &l);
       return false;
    }
-   nir_def *p = nir_fadd_imm(b, r, -0.5), *k0 = nir_ffloor(b, p), *k1 = nir_fadd_imm(b, k0, 1.0);
+   nir_def *p = nir_fadd_imm(b, c[2], -0.5), *k0 = nir_ffloor(b, p), *k1 = nir_fadd_imm(b, k0, 1.0);
    const bool repeat = s->wrap[2] == SGX_SLICE_WRAP_REPEAT;
 
    *weight = nir_fsub(b, p, k0);
    if (repeat)
-      k0 = nir_bcsel(b, nir_flt_imm(b, k0, 0.0), nir_imm_float(b, depth - 1.0f), k0);
-   k1 = nir_bcsel(b, nir_fge_imm(b, k1, depth), nir_imm_float(b, repeat ? 0.0f : depth - 1.0f), k1);
-   at[0] = slice_tile(b, st, k0, s);
-   at[1] = slice_tile(b, st, k1, s);
+      k0 = nir_bcsel(b, nir_flt_imm(b, k0, 0.0), last, k0);
+   if (snap) /* (as above) */
+      k0 = nir_fmin(b, k0, last);
+   k1 = nir_bcsel(b, nir_fge(b, k1, l.size[2]), repeat ? nir_imm_float(b, 0.0f) : last, k1);
+   at[0] = slice_tile(b, c, k0, s, &l);
+   at[1] = slice_tile(b, c, k1, s, &l);
    return true;
 }
 
@@ -472,7 +526,7 @@ struct slices_data {
    unsigned n;
 };
 
-/* one slice's read: the sample's texel at its 2D coordinate, at level 0 */
+/* one slice's read: the sample's texel at its 2D coordinate */
 static nir_def *
 slice_read(nir_builder *b, const nir_tex_instr *tex, nir_def *at)
 {
@@ -488,6 +542,63 @@ slice_read(nir_builder *b, const nir_tex_instr *tex, nir_def *at)
    nir_def_init(&t->instr, &t->def, tex->def.num_components, tex->def.bit_size);
    nir_builder_instr_insert(b, &t->instr);
    return &t->def;
+}
+
+/* the sample's level of detail from s->first: its own, or of the coordinate's derivatives
+ * (OpenGL 2.1 3.8.8, the longer of the two in texels), with the biases and the sampler's limits */
+static nir_def *
+slice_lod(nir_builder *b, const nir_tex_instr *tex, nir_def *str, const struct sgx_slices *s)
+{
+   const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   const int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+   nir_def *lod;
+
+   if (li >= 0) {
+      lod = nir_f2f32(b, tex->src[li].src.ssa);
+   } else {
+      const int xi = nir_tex_instr_src_index(tex, nir_tex_src_ddx);
+      const int yi = nir_tex_instr_src_index(tex, nir_tex_src_ddy);
+      nir_def *d[2] = {
+         xi >= 0 ? nir_f2f32(b, tex->src[xi].src.ssa) : nir_ddx(b, str),
+         yi >= 0 ? nir_f2f32(b, tex->src[yi].src.ssa) : nir_ddy(b, str),
+      };
+      nir_def *size = nir_imm_vec3(b, u_minify(s->size[0], s->first), u_minify(s->size[1], s->first),
+                                   u_minify(s->size[2], s->first));
+
+      for (unsigned i = 0; i < ARRAY_SIZE(d); i++) {
+         d[i] = nir_fmul(b, d[i], size);
+         d[i] = nir_fdot(b, d[i], d[i]);
+      }
+      /* (the smallest keeps the logarithm of a constant coordinate finite) */
+      lod = nir_fmul_imm(b, nir_flog2(b, nir_fmax(b, nir_fmax(b, d[0], d[1]),
+                                                  nir_imm_float(b, SGX_SLICE_RHO2_MIN))), 0.5);
+   }
+   if (bi >= 0)
+      lod = nir_fadd(b, lod, nir_f2f32(b, tex->src[bi].src.ssa));
+   if (s->bias != 0.0f)
+      lod = nir_fadd_imm(b, lod, s->bias);
+   /* (below 0 is no more than magnified, and past the last level is the last) */
+   if (s->min_lod > 0.0f)
+      lod = nir_fmax(b, lod, nir_imm_float(b, s->min_lod));
+   if (s->max_lod < SGX_SLICE_LEVELS_MAX)
+      lod = nir_fmin(b, lod, nir_imm_float(b, s->max_lod));
+   return lod;
+}
+
+/* a level's texel: a slice, or two mixed */
+static nir_def *
+slice_sample(nir_builder *b, const nir_tex_instr *tex, nir_def *str, const struct sgx_slices *s,
+             nir_def *level, nir_def *snap)
+{
+   nir_def *at[2], *weight = NULL;
+   const bool two = sgx_slice_coords(b, str, s, level, snap, at, &weight);
+   nir_def *texel = slice_read(b, tex, at[0]);
+
+   if (two)
+      texel = nir_flrp(b, texel, slice_read(b, tex, at[1]),
+                       nir_f2fN(b, nir_replicate(b, weight, texel->num_components),
+                                texel->bit_size));
+   return texel;
 }
 
 static bool
@@ -510,17 +621,41 @@ lower_slices(nir_builder *b, nir_tex_instr *tex, void *data)
    const struct sgx_slices *s = u < sd->n && sd->units[u].size[0] ? &sd->units[u] : &none;
 
    b->cursor = nir_before_instr(&tex->instr);
-   nir_def *str = nir_f2f32(b, tex->src[ci].src.ssa), *at[2], *weight = NULL;
+   nir_def *str = nir_f2f32(b, tex->src[ci].src.ssa), *texel, *level = NULL, *snap = NULL;
 
    if (pi >= 0)
       str = nir_fmul(b, str, nir_frcp(b, nir_f2f32(b, tex->src[pi].src.ssa)));
-   const bool two = sgx_slice_coords(b, str, s, at, &weight);
-   nir_def *texel = slice_read(b, tex, at[0]);
+   const bool mips = s->mip != SGX_SLICE_MIP_NONE && s->sampled > 1;
+   nir_def *lod = mips || s->snap ? slice_lod(b, tex, str, s) : NULL;
+   const float magnified = s->mag_half ? 0.5f : 0.0f;
 
-   if (two)
-      texel = nir_flrp(b, texel, slice_read(b, tex, at[1]),
-                       nir_f2fN(b, nir_replicate(b, weight, texel->num_components),
-                                texel->bit_size));
+   if (s->snap == SGX_SLICE_SNAP_MIN)
+      snap = nir_fgt_imm(b, lod, magnified);
+   else if (s->snap)
+      snap = nir_fle_imm(b, lod, magnified);
+   if (!mips) {
+      nir_def_replace(&tex->def, slice_sample(b, tex, str, s, NULL, snap));
+      return true;
+   }
+   const float top = s->sampled - 1.0f;
+
+   lod = nir_fmin(b, nir_fmax(b, lod, nir_imm_float(b, 0.0f)), nir_imm_float(b, top));
+   if (s->mip == SGX_SLICE_MIP_NEAREST) {
+      level = nir_ffloor(b, nir_fadd_imm(b, lod, 0.5));
+      texel = slice_sample(b, tex, str, s, nir_fadd_imm(b, level, s->first), snap);
+   } else {
+      /* (magnified up to 0.5: level 0 alone) */
+      if (s->mag_half)
+         lod = nir_bcsel(b, nir_fgt_imm(b, lod, magnified), lod, nir_imm_float(b, 0.0f));
+      level = nir_ffloor(b, lod);
+      nir_def *next = nir_fmin(b, nir_fadd_imm(b, level, 1.0), nir_imm_float(b, top));
+      nir_def *near = slice_sample(b, tex, str, s, nir_fadd_imm(b, level, s->first), snap);
+      nir_def *far = slice_sample(b, tex, str, s, nir_fadd_imm(b, next, s->first), snap);
+
+      texel = nir_flrp(b, near, far,
+                       nir_f2fN(b, nir_replicate(b, nir_fsub(b, lod, level), near->num_components),
+                                near->bit_size));
+   }
    nir_def_replace(&tex->def, texel);
    return true;
 }

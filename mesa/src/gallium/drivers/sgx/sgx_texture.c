@@ -772,7 +772,7 @@ sgx_tex544_slices(const struct pipe_resource *prsc, struct sgx_slices *s)
 {
    return sgx_screen(prsc->screen)->core->usse == SGX_USSE2 && prsc->target == PIPE_TEXTURE_3D &&
           sgx544_tex_format(prsc->format, NULL) &&
-          sgx544_tex_slice_grid(prsc->width0, prsc->height0, prsc->depth0, s);
+          sgx544_tex_slice_grid(prsc->width0, prsc->height0, prsc->depth0, prsc->last_level + 1, s);
 }
 
 
@@ -1681,14 +1681,13 @@ sgx_tex_encode_box(struct sgx_resource *res, unsigned level, unsigned layer,
    struct sgx_slices s544;
 
    if (sgx_tex544_slices(&res->base, &s544) && sgx544_tex_format(res->base.format, &f544)) {
-      const size_t stride = util_format_get_stride(res->base.format, res->base.width0);
+      const size_t stride =
+         util_format_get_stride(res->base.format, u_minify(res->base.width0, level));
 
-      /* (level 0 alone is sampled) */
-      if (!level)
-         sgx544_tex_encode_slice(&f544, &s544, layer, (uint8_t *)res->bo.map,
-                                 (const uint8_t *)res->data + res->level_offset[0] +
-                                    (size_t)layer * stride * res->base.height0,
-                                 stride, x0, y0, x1, y1);
+      sgx544_tex_encode_slice(&f544, &s544, level, layer, (uint8_t *)res->bo.map,
+                              (const uint8_t *)res->data + res->level_offset[level] +
+                                 (size_t)layer * stride * u_minify(res->base.height0, level),
+                              stride, x0, y0, x1, y1);
       return;
    }
    if (sgx_tex544_layout(&res->base) && sgx544_tex_format(res->base.format, &f544)) {

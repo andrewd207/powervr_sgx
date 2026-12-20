@@ -7594,7 +7594,7 @@ spec_border_words(const struct sgx_usse2_spec *spec, uint32_t *w)
 }
 
 /* the 3D textures' words: their units, then each one's size and state */
-#define SGX_SPEC_SLICE_WORDS  (SGX_SLICE_AXES * 2u + 1u)
+#define SGX_SPEC_SLICE_WORDS  (SGX_SLICE_AXES * 2u + 10u)
 #define SGX_SPEC_SLICES_WORDS (1u + SGX_SPEC_TEX_UNITS * SGX_SPEC_SLICE_WORDS)
 
 static unsigned
@@ -7613,7 +7613,16 @@ spec_slices_words(const struct sgx_usse2_spec *spec, uint32_t *w)
          w[n++] = s->size[i];
          w[n++] = s->wrap[i];
       }
-      w[n++] = s->linear; /* (the grid follows from the size) */
+      w[n++] = s->linear; /* (the grid follows from the size and the levels) */
+      w[n++] = s->levels;
+      w[n++] = s->first;
+      w[n++] = s->sampled;
+      w[n++] = s->mip;
+      w[n++] = s->snap;
+      w[n++] = s->mag_half;
+      w[n++] = fui(s->bias);
+      w[n++] = fui(s->min_lod);
+      w[n++] = fui(s->max_lod);
    }
    return n;
 }
@@ -8011,7 +8020,8 @@ sgx544_slices(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
       struct sgx_slices s;
 
       if (v && v->texture && ctx->samplers[unit] && v->target == PIPE_TEXTURE_3D &&
-          sgx_tex544_slices(v->texture, &s) && sgx544_tex_slice_state(ctx->samplers[unit], &s))
+          sgx_tex544_slices(v->texture, &s) &&
+          sgx544_tex_slice_state(ctx->samplers[unit], v->u.tex.first_level, v->u.tex.last_level, &s))
          spec->slices[unit] = s;
    }
 }

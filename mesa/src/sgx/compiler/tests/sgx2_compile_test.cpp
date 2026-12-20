@@ -824,7 +824,8 @@ TEST_F(sgx2_compile_test, slice_coordinates)
                   s.linear = mode != 0;
                   nir_def *at[2] = {}, *weight = NULL;
                   const bool two =
-                     sgx_slice_coords(&b, nir_imm_vec3(&b, c[0], c[1], c[2]), &s, at, &weight);
+                     sgx_slice_coords(&b, nir_imm_vec3(&b, c[0], c[1], c[2]), &s, NULL, NULL, at,
+                                      &weight);
 
                   EXPECT_EQ(two, s.linear && z[2] > 1);
                   float total = 0.0f, mine = 0.0f, next = 0.0f;
@@ -861,6 +862,101 @@ TEST_F(sgx2_compile_test, slice_coordinates)
    }
    b.constant_fold_alu = false;
    EXPECT_EQ(wrong, 0u);
+}
+
+/* ... and on each level of a mipmap, its number known or picked by the program: the tile and texel of
+ * that level's slice, and a texel's middle with snap */
+TEST_F(sgx2_compile_test, slice_coordinates_of_levels)
+{
+   static const uint16_t sizes[][4] = {{16, 8, 4, 2}, {5, 12, 7, 3}, {1, 2, 8, 1}};
+   unsigned wrong = 0, reads = 0;
+
+   b.constant_fold_alu = true;
+   for (const auto &z : sizes) {
+      const unsigned levels = util_logbase2(std::max({z[0], z[1], z[2]})) + 1;
+
+      for (unsigned l = 0; l < levels; l++) {
+         const unsigned w = u_minify(z[0], l), h = u_minify(z[1], l), d = u_minify(z[2], l);
+
+         for (unsigned form = 0; form < 4; form++) {
+            const bool picked = form & 1, snap = form & 2;
+
+            for (unsigned i = 0; i < w * h * d; i++) {
+               const unsigned x = i % w, y = i / w % h, k = i / (w * h);
+               const float off = snap ? 0.2f : 0.5f;
+               struct sgx_slices s = {.size = {z[0], z[1], z[2]}, .cols = z[3]};
+
+               s.levels = levels;
+               s.first = picked ? 0 : l;
+               s.sampled = picked ? levels : 1;
+               s.linear = true;
+               nir_def *at[2] = {}, *weight = NULL;
+               nir_def *str = nir_imm_vec3(&b, (x + off) / w, (y + off) / h, (k + off) / d);
+
+               const bool two = sgx_slice_coords(&b, str, &s, picked ? nir_imm_float(&b, l) : NULL,
+                                                 snap ? nir_imm_true(&b) : NULL, at, &weight);
+               const float part = two ? nir_scalar_as_float(nir_get_scalar(weight, 0)) : 0.0f;
+               nir_def *r = part > 0.5f ? at[1] : at[0];
+               const float image_w = s.cols * (z[0] + 2.0f), image_h = sgx_slices_level_y(&s, levels);
+               const float want_x = k % s.cols * (w + 2) + 1 + x + 0.5f;
+               const float want_y = sgx_slices_level_y(&s, l) + k / s.cols * (h + 2) + 1 + y + 0.5f;
+
+               reads++;
+               wrong += fabsf(part > 0.5f ? part - 1.0f : part) > 1e-3f ||
+                        fabsf(nir_scalar_as_float(nir_get_scalar(r, 0)) * image_w - want_x) > 1e-2f ||
+                        fabsf(nir_scalar_as_float(nir_get_scalar(r, 1)) * image_h - want_y) > 1e-2f;
+            }
+         }
+      }
+   }
+   b.constant_fold_alu = false;
+   EXPECT_GT(reads, 1000u);
+   EXPECT_EQ(wrong, 0u);
+}
+
+/* a mipmapped 3D read compiles with each filter: two slices of two levels are four reads, and the
+ * level comes from the derivatives, or from the program's own */
+TEST_F(sgx2_compile_test, slices_of_a_mipmap)
+{
+   for (unsigned form = 0; form < 5; form++) {
+      const bool own = form == 4;
+      struct sgx_slices s = {.size = {16, 16, 16}, .cols = 4, .rows = 4};
+
+      start_fragment();
+      driver_options();
+      s.levels = s.sampled = 5;
+      s.max_lod = SGX_SLICE_LEVELS_MAX;
+      s.linear = form != 0;
+      s.mip = form < 2 ? SGX_SLICE_MIP_NEAREST : SGX_SLICE_MIP_LINEAR;
+      if (form == 3) {
+         s.snap = SGX_SLICE_SNAP_MIN;
+         s.mag_half = true;
+      }
+      nir_def *v = nir_load_var(&b, varying("v", 4, VARYING_SLOT_VAR0));
+      nir_def *at = nir_trim_vector(&b, v, 3);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, own ? 2 : 1);
+
+      tex->op = own ? nir_texop_txl : nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
+      tex->coord_components = 3;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, at);
+      if (own)
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, v, 3));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      colour(&tex->def);
+      ASSERT_TRUE(sgx_lower_slices_fs(b.shader, &s, 1));
+      ASSERT_TRUE(compile()) << "form " << form << ": " << out.log;
+      std::string t = text();
+      unsigned reads = 0;
+
+      for (size_t p = 0; (p = t.find("smp.2d", p)) != std::string::npos; p++)
+         reads++;
+      EXPECT_EQ(reads, form == 0 ? 1u : form == 1 ? 2u : 4u) << t;
+      EXPECT_EQ(t.find("fdsx") == std::string::npos, own) << t;
+   }
 }
 
 /* a colour mask keeping green and alpha, no blending: the products are the colour and
@@ -3204,6 +3300,28 @@ TEST_F(sgx2_compile_test, discard_in_a_branch_is_killed_past_it)
    colour(nir_fmul(&b, x, x));
    ASSERT_TRUE(compile()) << out.log;
    expect_two_phases(out, text(), 3u);
+}
+
+/* dFdx and dFdy of a computed value: the two words, and what feeds them runs on the uncovered pixels */
+TEST_F(sgx2_compile_test, derivatives)
+{
+   for (unsigned n = 1; n <= 4; n++) {
+      start_fragment();
+      nir_def *x = nir_load_var(&b, varying("v", 4, VARYING_SLOT_VAR0));
+      nir_def *c = nir_fmul_imm(&b, nir_trim_vector(&b, nir_fmul(&b, x, x), n), 3.0);
+      nir_def *sum = nir_fadd(&b, nir_fabs(&b, nir_ddx(&b, c)), nir_fabs(&b, nir_ddy(&b, c)));
+
+      colour(nir_pad_vector_imm_int(&b, sum, 0, 4));
+      ASSERT_TRUE(compile()) << out.log;
+      std::string t = text();
+      size_t words[2] = {0, 0};
+
+      for (unsigned y = 0; y < 2; y++)
+         for (size_t at = 0; (at = t.find(y ? "fdsy " : "fdsx ", at)) != std::string::npos; at++)
+            words[y]++;
+      EXPECT_EQ(words[0], (n + 1) / 2) << t;
+      EXPECT_EQ(words[1], (n + 1) / 2) << t;
+   }
 }
 
 /* with blending and no depth or stencil written (discard_keeps_tile): no kill. The blended colour is

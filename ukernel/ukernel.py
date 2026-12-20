@@ -3169,7 +3169,7 @@ def render_3d_kick(a):
     # never the DPM's 0x063c and 0x0480, nor 0x043c, which the handshake writes
     a.consts([t for t in T3_CONST if t[0] not in (CR_DPM_063C, 0x480, CR_3D_HANDSHAKE)])
     a.st_sa(SA_SELF, SC_XFER, 16)                   # the context in flight
-    if XR_RELEASE_AT_END:
+    if XR_RELEASE_AT_END or XR_RELEASE_BY_HOST:
         a.i(f"limm r5, #{DPM_063C_KEEP}")
         a.i(f"str #{CR_DPM_063C // 4}, r5")         # no page back while it runs
         a.i(f"limm r5, #{XR_WAIT_END}")             # so only the end to come
@@ -3275,6 +3275,8 @@ def render_3d_done(a):
     a.end()
     a.label("xr_complete")
     # the end-of-render commit: if 0x063c is set, commit it and clear it
+    if XR_RELEASE_BY_HOST:                          # the host returns the pages
+        a.i("ba xr_committed")
     if not XR_RELEASE_AT_END:
         a.i(f"ldr r5, #{CR_DPM_063C // 4}")
         a.i("wdf")

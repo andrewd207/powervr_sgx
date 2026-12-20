@@ -307,6 +307,11 @@ XR_FREE_AFTER_END = os.environ.get("UK_XR_FREE_AFTER_END") == "1"
 # commits it, which returns the pages all at once, the order the hardware's own
 # microkernel has (O). Declared as a build variant (FEATURE_XR_RELEASE_AT_END).
 XR_RELEASE_AT_END = os.environ.get("UK_XR_RELEASE_AT_END") == "1"
+# UK_XR_RELEASE_BY_HOST=1: as above, but the microkernel never returns them: the kernel
+# driver does, before its next hand-over, with neither a TA nor a 3D running. The driver
+# has to know it (FEATURE_XR_RELEASE_BY_HOST).
+XR_RELEASE_BY_HOST = os.environ.get("UK_XR_RELEASE_BY_HOST") == "1"
+assert not (XR_RELEASE_AT_END and XR_RELEASE_BY_HOST), "one release of the 3D's pages"
 DPM_063C_KEEP = 0            # the 3D returns no page
 DPM_063C_RELEASE = 3         # it returns them: at the commit, with no 3D running
 EV_RENDER_END = 0x40000      # EVENT_STATUS b18, the end of a render

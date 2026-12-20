@@ -836,19 +836,24 @@ static const unsigned int probe_04dc;
 #endif
 
 /*
- * SGX544: the size of a polygon-offset unit (ISPB b16-20 counts them), b0-15 read back. With the
- * stock driver's 0xe9 a unit is one step of a float32 at that depth; with 0 one unit still won a
- * depth test against a surface 2^20 steps nearer (measured 2026-12-19, sgx_gl21_544 pounits). How
- * the value encodes the size is not known. probe_0424 (bring-up builds only) writes another.
+ * SGX544: the size of a polygon-offset unit (ISPB b16-20 counts them), a power of two in a signed
+ * byte, relative to the depth's own: a unit is 2^(value + 23) float32 steps at that depth. 0xe9
+ * (-23, the stock driver's), 0xea, 0xeb and 0xf1 gave 1, 2, 4 and 256 steps (tablet 2026-12-20,
+ * sgx_gl21_544 pounits). Ours is 8 steps, a 24-bit buffer's step down to a depth of 1/16: dEQP's
+ * polygon_offset.*_displacement_with_units fail at 1 and 2 steps and pass at 4 and 8. probe_0424
+ * (bring-up builds only) writes another.
  */
 #define SGX544_CR_DEPTH_BIAS			0x0424
-#define SGX544_DEPTH_BIAS_RAW_STOCK		0x00e9
+#define SGX544_DEPTH_BIAS_LOG2_MASK		GENMASK(7, 0)
+#define SGX544_DEPTH_BIAS_LOG2_VAL_STEP		(-23)	/* one float32 step */
+#define SGX544_DEPTH_BIAS_LOG2_VAL_OURS		(SGX544_DEPTH_BIAS_LOG2_VAL_STEP + 3)
+#define SGX544_DEPTH_BIAS_OURS			(SGX544_DEPTH_BIAS_LOG2_VAL_OURS & SGX544_DEPTH_BIAS_LOG2_MASK)
 #if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
-static int probe_0424 = SGX544_DEPTH_BIAS_RAW_STOCK;
+static int probe_0424 = SGX544_DEPTH_BIAS_OURS;
 module_param(probe_0424, int, 0644);
-MODULE_PARM_DESC(probe_0424, "Bring-up (SGX544): 0x0424's value at every render, the size of a polygon-offset unit (default 233, the stock driver's)");
+MODULE_PARM_DESC(probe_0424, "Bring-up (SGX544): 0x0424's value at every render, the size of a polygon-offset unit (default 236, 8 float32 steps; each 1 more doubles it)");
 #else
-static const int probe_0424 = SGX544_DEPTH_BIAS_RAW_STOCK;
+static const int probe_0424 = SGX544_DEPTH_BIAS_OURS;
 #endif
 
 /*

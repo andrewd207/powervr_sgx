@@ -482,6 +482,9 @@ enum sgx_debug2 {
    /* USSE2: a dependent read's coordinate may go to dead pa when its texel comes back in
     * temporaries (slower on the tablet: s2_emit_dep_tex) */
    SGX_DBG2_DEP_COORD_PA = BITFIELD64_BIT(25),
+   /* USSE2: the relocation search places every move from scratch, and both treatments of a testmask
+    * are tried without one, as before (slower, the same code: s2_fast_sched) */
+   SGX_DBG2_SLOW_SCHED = BITFIELD64_BIT(26),
 };
 
 static inline bool

@@ -142,8 +142,12 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
     "SGX544: build every frame's tile streams afresh, not keep the last frame's when their count and the object's place are the same"},
    {"texcopyinplace", SGX_DEBUG_TEX_COPY_INPLACE,
     "SGX544: a changed texture's sampled copy is rewritten in place, as before, though queued renders may still read it (wrong pictures), not given fresh memory while they do"},
+   {"norowscopies", SGX_DEBUG_NO_ROWS_COPIES,
+    "SGX544: a write to a texture all of whose own buffers renders read waits for them, and a spare is brought up to date where the write goes too"},
    {"nodepmarks", SGX_DEBUG_NO_DEP_MARKS,
     "SGX544: a draw marks only the textures its iterated samples read as in use, as before, not those its dependent reads do: one written or freed under such a render shows its new contents (wrong pictures)"},
+   {"noindexbounds", SGX_DEBUG_NO_INDEX_BOUNDS,
+    "SGX544: every indexed draw reads all its indices for the smallest and largest, as before, not only once the buffer is written"},
    {"samplepaths", SGX_DEBUG_SAMPLE_PATHS,
     "SGX544: print the path each render target or linear buffer is sampled by (in place, with its layout, or through a twiddled CPU copy, and why), once a resource and path; a line to stderr on the draw path, so not by default: a write to a log on slow storage can block the frame for seconds"},
    {"noexportfence", SGX_DEBUG_NO_EXPORT_FENCE,
@@ -545,9 +549,8 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
       /* (so SAMPLES_PASSED has 0 counter bits: mesa/patches/0020) */
       caps->occlusion_query_boolean = true;
       caps->conditional_render = caps->conditional_render_inverted = caps->occlusion_query;
-      /* clip_halfz clips z >= 0 with a clip distance, and a vertex program
-       * that writes clip distances is refused (usse2_unsupported) */
-      caps->clip_halfz = false;
+      /* the pixel program discards what is below z = 0 (sgx_program.c add_halfz_distance) */
+      caps->clip_halfz = sgx_usse2_discard_on();
       /* one draw per instance and instanced elements fetched per instance
        * on the CPU (sgx_draw544_vbo), but no gl_InstanceID: the USSE2
        * programs take their uniforms as per-draw immediates from the

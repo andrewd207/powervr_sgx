@@ -303,6 +303,9 @@ struct sgxws_ctx {
    uint64_t gpu_indices,
       gpu_verts; /* stats: the VDM's indices and the vertices behind them */
    unsigned state_sent, state_skipped; /* stats: draws' TA state blocks */
+   /* stats: USSE programs copied into the code heaps, and their bytes ([0] pixel, [1] vertex) */
+   unsigned usse_uploads[2];
+   uint64_t usse_upload_bytes[2];
    /* occlusion-query results: SGXWS_VIS_SLOTS of 32 bytes the kernel writes
     * a frame's counters to; the recording frame's slot (-1: none) */
    struct sgxws_bo vis_bo;

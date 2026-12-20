@@ -19,6 +19,7 @@
 
 #include "util/u_atomic.h"
 #include "sgx_context.h"
+#include "sgx_program.h"
 #include "sgx_core.h"
 #include "sgx_disk_cache.h"
 #include "sgx_resource.h"
@@ -245,6 +246,13 @@ sgx_stats_report(struct sgx_context *ctx)
            "compiled again, %u variants for another shape\n",
            ctx->stats.spec_rebases, ctx->stats.spec_unfolded, ctx->stats.spec_give_ups,
            ctx->stats.spec_failed_kept, ctx->stats.spec_variants);
+   fprintf(stderr,
+           "sgx stats: USSE programs copied to the code heaps: %u pixel (%llu KiB), %u vertex "
+           "(%llu KiB); %.1f / %.1f a frame\n",
+           ws.usse_uploads[0], (unsigned long long)(ws.usse_upload_bytes[0] >> 10),
+           ws.usse_uploads[1], (unsigned long long)(ws.usse_upload_bytes[1] >> 10),
+           ctx->stats.frames ? (double)ws.usse_uploads[0] / ctx->stats.frames : 0.0,
+           ctx->stats.frames ? (double)ws.usse_uploads[1] / ctx->stats.frames : 0.0);
    memset(&ctx->stats, 0, sizeof(ctx->stats));
    ctx->stats.on = true;
    ctx->stats.t0 = now;
@@ -334,6 +342,7 @@ sgx_context_destroy(struct pipe_context *pctx)
    struct sgx_screen *screen = sgx_screen(pctx->screen);
 
    sgx_finish(ctx);
+   sgx_vs_probe_fini(ctx);
    sgx_draw_fini(ctx);
    if (ctx->blitter)
       util_blitter_destroy(ctx->blitter);
@@ -478,6 +487,7 @@ sgx_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    }
 
    ctx->base.screen = pscreen;
+   sgx_vs_probe_init(ctx);
    ctx->base.priv = priv;
    ctx->base.destroy = sgx_context_destroy;
    ctx->base.flush = sgx_flush;
@@ -496,6 +506,8 @@ sgx_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    sgx_state_init(ctx);
    sgx_draw_init(ctx);
    sgx_program_init(ctx);
+   sgx_dep_knobs_read(&ctx->knobs);
+   sgx544_rt_knobs_read(&ctx->knobs);
 
    ctx->base.stream_uploader = u_upload_create_default(&ctx->base);
    if (!ctx->base.stream_uploader) {

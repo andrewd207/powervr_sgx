@@ -117,7 +117,7 @@ static const struct sgx_core sgx_cores[] = {
       .max_texture_size = 2048,    /* [HW] the 2048x2048 target run (a texture
                                     * is a target: the FBO tests; round 32) */
       .max_cube_levels = 12,       /* [HW] 32 x 32 cubes ran (round 47); the PDS samples the vec3 */
-      .samplers = 8,               /* GLES2's minimum: the PDS samples one, further units are dependent reads (smp) */
+      .samplers = 16,              /* the PDS samples one, further units are dependent reads (smp) */
       .vs_inputs = 16,             /* [G] */
       .vs_outputs = 2,             /* [G] position + one set */
       .fs_inputs = 1,              /* [HW] one iterated set */

@@ -875,10 +875,11 @@ def build(a):
     # runs and completes (else the render would never complete and a deferred cleanup
     # would stick).
     host_events = globals().get("HOST_EVENTS")     # the TA's and the DPM's are not ours
-    a.i(f"limm r3, #{(0 if host_events else 0x2000) | 0x40000 | 0x800000 | EVENT_TIMER}")
+    host_ta = host_events or globals().get("HOST_TA_EVENTS")  # the TA's alone are not ours
+    a.i(f"limm r3, #{(0 if host_ta else 0x2000) | 0x40000 | 0x800000 | EVENT_TIMER}")
     a.i("and r3, r2, r3")                          # ack only what the snapshot saw
     a.i(f"str #{CR_EVENT_HOST_CLEAR // 4}, r3")
-    if not host_events:
+    if not host_ta:
         a.dispatch(0x2000, "ta_finished")              # a TA finished
     if globals().get("TA_FINISH_CHAIN"):
         a.label("events_after_ta")                 # from ta_finished, the TA not ours
@@ -886,6 +887,7 @@ def build(a):
     a.dispatch(0x800000, "pixel_done")             # ISP end of tile (same handler)
     if not host_events:
         a.dispatch(0x1, "free_done")                   # DPM 3D memory free: rendezvous half 2
+    if not host_ta:
         a.dispatch(0x6, "k_oom")                        # DPM out of memory (MT 0x2 | GBL 0x4): pause + terminate
         a.dispatch(0x1000, "k_oom_terminate")           # TA_TERMINATE after an OOM pause: the partial render
     # 0x6 before 0x1000 (the proven order): k_oom always acks 0x6 and queues an overlap in

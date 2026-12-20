@@ -3990,8 +3990,17 @@ it is (`SGX_DEP_RAW=k`). Runs: `research/runs-2026-12-18/jgap/res/p1`-`p11`.
   a general register as floats). The read takes four (or two) registers from its
   destination, so the compiler gives each read that many pa registers.
 
+- **A cube's F32 return** (**hardware**, 2026-12-20) is right for half-float cubes in a pixel
+  program: 21 of 21 dEQP-GLES2 cases.
+- **The wrap fields choose how a cube filters across its edges** (**hardware**, 2026-12-20, the
+  pictures of dEQP-GLES2 vertex.texturecubelod, LINEAR): with REPEAT the neighbouring faces' colours
+  are blended in, so the filter is seamless, as ES3 asks; with clamp (`SGX_DEP_T0=07f81490`) it stays
+  within the face. ES2 without seamless cubes repeats within the face, which neither does, and at the
+  smallest levels, all edge, the case fails for it: a difference of 51.6 with REPEAT and 6.7 with
+  clamp, where 0.07 is allowed.
+
 **Open:** formats other than RGBA8888 and the linear filter in the float forms (the
-driver's `op=dep` runs check them against the CPU reference); the cube's float return.
+driver's `op=dep` runs check them against the CPU reference).
 
 ### 0x1c on hardware: the texture's wrap (C 2026-12-18)
 
@@ -4067,9 +4076,32 @@ the two masked `fma` words before the `nop`, and its texel back in r0-r3, scaled
 `fmul` or `fma` write the pair of an operand it reads for the last time
 (`SGX_COMPILER_DEBUG2=noinplace` turns it off). It keeps a word out of this when one of its
 lanes would read the register the other lane writes, for example `fmul r0, pa2, r0.x` with both
-lanes written. What that lane reads is not measured, and usse_sim refuses such a word for
-class 0x01 and for fma. The same-lane forms ran in the jellyfish program, in the CHECK runs
+lanes written. What that lane reads was not measured then (it is now, below); usse_sim refuses
+such a word for class 0x01 and for fma. The same-lane forms ran in the jellyfish program, in the CHECK runs
 above, and in the dEQP sets (float42, tex50p, sh50, vary50) with no new failures.
+
+**What such a lane reads: the register as it was before the word (C 2026-12-20, confirmed for the
+forms below).** `lane_probe` (`research/runs-2026-12-20/onecopy/lane_probe.c`) runs loops
+`c = op(c, swizzled)`, whose copy back into c `SGX_COMPILER_DEBUG2=coalcrosslane` folds into the
+word that makes it, so that the word writes the pair it reads. Each op ran with 0 to 4 more vec4s
+kept through the loop, 1 to 4 trips, three sets of values, 12 runs a program. The pixels were
+compared with three rules: both lanes read the old values; lane 1 reads what lane 0 just wrote;
+lane 0 reads what lane 1 just wrote. All 80 programs gave the old values, with the switch and
+without; 55 of them had such a word with it (`res-lane/lane-on.out`, `lane-off.out`).
+
+| word | the lane that reads the other's register | pairs measured (r) | the rule the pixels exclude |
+|---|---|---|---|
+| `fsub`, `fmul`, offset 3 for lane 0 (`.yzwx`) | 0 | r2, r12, r16, r20, r22 | lane 1 written first |
+| `fsub`, `fmul`, `.wxyz` | 1 | r2, r12, r16, r20, r22 | lane 0 written first |
+| `fsub`, lanes swapped (`.yxwz`) | both | r0, r2, r8 to r22 | either order |
+| `fsub`, `fmul`, `.yyww` | 0 | r0, r2, r8 to r22 | lane 1 written first |
+| `fsub`, `fmul`, `.xxzz` | 1 | r0, r2, r8 to r22 | lane 0 written first |
+| `fma`, srca `.x` for both lanes (`.xxzz`) | 1 | r0, r2, r8 to r22 | lane 0 written first |
+
+Not measured: `fma` with lane 0 reading lane 1's register (the compiler made no such word here),
+the cross-lane read through srcb or the addend of an `fma`, `fadd`, `fmin` and `fmax` (the probe's
+swapped `fadd` and `fmin` were built through copies), the pa bank, predicated words and repeats.
+The compiler and usse_sim still refuse every such word; both could now allow the measured forms.
 
 ### 0x1c in a program: where the read and its wait go (oracle, 2026-12-19)
 

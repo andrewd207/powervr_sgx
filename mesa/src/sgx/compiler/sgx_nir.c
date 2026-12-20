@@ -1255,7 +1255,8 @@ lower_dep_wrap(nir_shader *s, struct sgx_ctx *c)
    const struct sgx_compile_options *o = c->opts;
    struct dep_wrap_data d = {.o = o, .c = c, .all = o->dep_force || o->tex_float ||
                                     sgx2_two_reads_in_arithmetic(c, nir_shader_get_entrypoint(s)) ||
-                                    sgx2_reads_a_cube(c, nir_shader_get_entrypoint(s)),
+                                    sgx2_reads_a_cube(c, nir_shader_get_entrypoint(s)) ||
+                                    sgx2_sample_beside_varyings(c, nir_shader_get_entrypoint(s)),
                              .hw_clamp = !sgx_debug(c, SGX_DBG_NO_DEP_HW_CLAMP),
                              .hw_wrap = !sgx_debug2(c, SGX_DBG2_NO_DEP_HW_WRAP)};
    struct sgx2_pds_merge m = {0};

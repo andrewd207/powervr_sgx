@@ -13,15 +13,18 @@
 struct sgx_context;
 struct sgx_screen;
 
+/* a box of one layer of a level */
+struct sgx_tex_box {
+   uint16_t level, layer, x0, y0, x1, y1;
+};
+
 /* A spare device copy of a texture: it lacks what was written since it was
  * current, the dirty boxes or everything (SGX_ALT_ALL) */
 struct sgx_tex_copy {
    struct sgxws_bo bo;
    uint32_t use_seq;
    unsigned n_dirty;
-   struct {
-      uint16_t level, layer, x0, y0, x1, y1;
-   } dirty[32];
+   struct sgx_tex_box dirty[32];
 };
 
 #define SGX_TEX_SPARES_MAX 15
@@ -68,6 +71,16 @@ struct sgx_resource {
     * writes more into it: sgx_buffer_vbo) */
    unsigned write_maps;
    uint64_t written_ns;     /* buffers: when last written */
+   /* index buffers: a draw's index range and its smallest and largest index after the bias
+    * (sgx_draw544.c index_bounds), kept while gen is as it was; read and written
+    * with the screen's lock held */
+   struct sgx_index_bounds {
+      uint32_t gen, start, count;
+      int bias;
+      unsigned index_size;
+      unsigned lo, hi;
+      bool valid;
+   } index_bounds;
    uint32_t stride;         /* bytes per row of level 0 */
    size_t level_offset[16]; /* each level in the linear CPU copy */
    bool texture;      /* data is the CPU copy of bo (texture heap, laid out by

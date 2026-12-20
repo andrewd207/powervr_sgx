@@ -23,8 +23,9 @@ HEADER = struct.Struct("<2I10I4I32s")
 VALUES = {"ta3dctl": 1, "hostctl": 2, "ccbctl": 3, "ccb": 4, "misc": 5, "pdtable": 6,
           "emitpds": 7}
 WORKER = 5  # entry program 5: the worker the SGX544's event task emits
-FEATURES = 0x6ff  # CLEANUP_V2 | SECURE | DONE_SEQ | SINGLE_CONTEXT | VIS_RESULTS | SGX530_ZLS |
-                  # DCU_INVAL | RENDER_3D | RELEASE_BY_HOST | HOST_EVENTS, the driver's UKFW_FEATURES
+FEATURES = 0x7ff  # CLEANUP_V2 | SECURE | DONE_SEQ | SINGLE_CONTEXT | VIS_RESULTS | SGX530_ZLS |
+                  # DCU_INVAL | RENDER_3D | HOST_TA_EVENTS | RELEASE_BY_HOST | HOST_EVENTS, the
+                  # driver's UKFW_FEATURES
 SINGLE_CONTEXT = 0x8  # feature bit 3; such an image must carry a pdtable patch
 PRIVATE = 0xffff0000  # the microkernel's own build variants, as the driver's UKFW_FEATURES_PRIVATE
 MAX_IMAGE = 0xE000 - 0x200 - 0x10

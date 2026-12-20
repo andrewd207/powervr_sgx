@@ -44,6 +44,14 @@ struct sgx_pipe_shader *sgx_vs_for(struct sgx_context *ctx,
                                    const uint8_t *vtx_fmt, bool points,
                                     bool clip_halfz, bool poly_off);
 
+/* SGX_VS_PROBE=1 or 2: the vertex programs' memory probe, its buffer made and, at the context's end,
+ * checked and printed */
+void sgx_vs_probe_init(struct sgx_context *ctx);
+void sgx_vs_probe_fini(struct sgx_context *ctx);
+
+/* whether a USSE2 pixel program may discard (SGX_DISCARD) */
+bool sgx_usse2_discard_on(void);
+
 /* the texture units a shader, of either stage, samples (all, when it isn't known) */
 uint32_t sgx_fs_textures_used(const struct sgx_pipe_shader *fs);
 

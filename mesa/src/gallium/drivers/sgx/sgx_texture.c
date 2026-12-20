@@ -969,6 +969,16 @@ copy_writable(struct sgx_context *ctx, struct sgxws_bo *bo, uint32_t bytes, uint
    *seq = 0;
 }
 
+bool
+sgx_tex544_bo_writable(struct sgx_context *ctx, struct sgx_resource *res)
+{
+   const uint32_t va = res->bo.va;
+
+   copy_writable(ctx, &res->bo, align(MAX2(sgx_tex_size(&res->base), 1), SGX_TEX544_COPY_ALIGN),
+                 &res->use_seq);
+   return res->bo.va != va;
+}
+
 uint32_t
 sgx_tex544_shadow(struct sgx_context *ctx, struct sgx_resource *res, const char **why)
 {

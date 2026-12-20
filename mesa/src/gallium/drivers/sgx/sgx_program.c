@@ -723,11 +723,78 @@ lower_plane_handle(nir_builder *b, nir_tex_instr *tex, void *data)
  * don't fit in SA go to memory. */
 /* the varying-layout dump's switch (a probe tool, compile_shader) */
 #define SGX_VARY_DUMP_ENV "SGX_VARY_DUMP"
+/*
+ * SGX_VS_PROBE=1 (a store) or 2 (a load, then a store): every USSE2 vertex program begins with a
+ * probe of memory access from a vertex task, in a buffer of the context's own: a page of guard
+ * words, the page the probe uses, a page of guard words.
+ */
+#define SGX_O1_PROBE_ENV    "SGX_O1_PROBE" /* hex: every pixel program also writes it to o1 */
+#define SGX_VS_PROBE_ENV    "SGX_VS_PROBE"
+#define VS_PROBE_PAGE_BYTES 0x1000u
+#define VS_PROBE_BYTES      (3u * VS_PROBE_PAGE_BYTES)
+#define VS_PROBE_DST_BYTES  VS_PROBE_PAGE_BYTES
+#define VS_PROBE_SRC_BYTES  (VS_PROBE_PAGE_BYTES + VS_PROBE_PAGE_BYTES / 2u)
+#define VS_PROBE_GUARD      0xa5a5a5a5u
+#define VS_PROBE_LOADED     0x10ad5eedu /* what the CPU leaves for the load */
+
+static unsigned
+vs_probe_mode(void)
+{
+   const char *v = getenv(SGX_VS_PROBE_ENV);
+
+   return v ? (unsigned)atoi(v) : 0;
+}
+
+void
+sgx_vs_probe_init(struct sgx_context *ctx)
+{
+   struct sgx_screen *screen = sgx_screen(ctx->base.screen);
+
+   if (!vs_probe_mode())
+      return;
+   simple_mtx_lock(&screen->lock);
+   int e = sgxws_bo_alloc(screen->dev, &ctx->vs_probe_bo, SGXWS_MEM_VERTEX, VS_PROBE_BYTES,
+                          VS_PROBE_PAGE_BYTES);
+   simple_mtx_unlock(&screen->lock);
+   if (e) {
+      fprintf(stderr, SGX_VS_PROBE_ENV ": no buffer (%d)\n", e);
+      return;
+   }
+   for (unsigned k = 0; k < VS_PROBE_BYTES / 4; k++)
+      ctx->vs_probe_bo.map[k] = VS_PROBE_GUARD;
+   ctx->vs_probe_bo.map[VS_PROBE_SRC_BYTES / 4] = VS_PROBE_LOADED;
+   fprintf(stderr, SGX_VS_PROBE_ENV "=%u: buffer at 0x%08x\n", vs_probe_mode(), ctx->vs_probe_bo.va);
+}
+
+void
+sgx_vs_probe_fini(struct sgx_context *ctx)
+{
+   struct sgx_screen *screen = sgx_screen(ctx->base.screen);
+   unsigned changed = 0;
+
+   if (!sgxws_bo_valid(&ctx->vs_probe_bo))
+      return;
+   for (unsigned k = 0; k < VS_PROBE_BYTES / 4; k++) {
+      const uint32_t was = k == VS_PROBE_SRC_BYTES / 4 ? VS_PROBE_LOADED : VS_PROBE_GUARD;
+      const uint32_t now = ctx->vs_probe_bo.map[k];
+
+      if (now != was) {
+         fprintf(stderr, SGX_VS_PROBE_ENV ": +0x%04x 0x%08x -> 0x%08x%s\n", k * 4, was, now,
+                 k * 4 == VS_PROBE_DST_BYTES ? " (the store's dword)" : "");
+         changed++;
+      }
+   }
+   fprintf(stderr, SGX_VS_PROBE_ENV ": %u dwords changed\n", changed);
+   simple_mtx_lock(&screen->lock);
+   sgxws_bo_free(screen->dev, &ctx->vs_probe_bo);
+   simple_mtx_unlock(&screen->lock);
+}
+
 /* SGX_DISCARD=0: the SGX544 compiles no fragment discard */
 #define SGX_DISCARD_ENV "SGX_DISCARD"
 
-static bool
-discard544_on(void)
+bool
+sgx_usse2_discard_on(void)
 {
    const char *v = getenv(SGX_DISCARD_ENV);
 
@@ -1847,6 +1914,52 @@ move_clip_distances(nir_shader *nir, nir_variable_mode mode)
    }
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    return true;
+}
+
+/*
+ * GL_EXT_clip_control's [0,1] clip depth on a USSE2 core: the TA clips z to [-w, w], so the pixel
+ * program of such a draw discards where z is below 0. The vertex program writes z as a user clip
+ * plane of the driver's own, the first of the second set (move_clip_distances). An application that
+ * has planes there itself keeps them, and its draw is not clipped at z = 0.
+ */
+#define SGX_HALFZ_CLIP_SET  1u
+#define SGX_HALFZ_CLIP_FLAG BITFIELD_BIT(SGX_HALFZ_CLIP_SET * SGX_CLIP_SET_PLANES)
+
+static void
+add_halfz_distance(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_variable *clip = NULL;
+
+   if (nir_find_variable_with_location(nir, nir_var_shader_out,
+                                       VARYING_SLOT_CLIP_DIST0 + SGX_HALFZ_CLIP_SET))
+      return;
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+
+         if (in->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
+
+         if (!var || var->data.mode != nir_var_shader_out ||
+             var->data.location != VARYING_SLOT_POS)
+            continue;
+         if (!clip) {
+            clip = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "sgx_halfz");
+            clip->data.location = VARYING_SLOT_CLIP_DIST0 + SGX_HALFZ_CLIP_SET;
+         }
+         nir_builder b = nir_builder_at(nir_after_instr(instr));
+         nir_def *zero = nir_imm_float(&b, 0.0f);
+
+         nir_store_var(&b, clip,
+                       nir_vec4(&b, nir_channel(&b, in->src[1].ssa, 2), zero, zero, zero),
+                       nir_component_mask(SGX_CLIP_SET_PLANES));
+      }
+   }
+   nir_progress(clip != NULL, impl, nir_metadata_control_flow);
 }
 
 /* SGX_VARY_TRIM=0: every fragment input keeps its declared width in the sets, as before the
@@ -6731,6 +6844,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          lower_point_coord_vs(nir, ctx->usse2_spec.point_vp, screen->core->point_size_max);
       so->line_start_slot544 =
          ctx->usse2_spec.line_start ? lower_line_start_vs(nir, ctx->usse2_spec.point_vp) : 0;
+      if (ctx->usse2_spec.halfz)
+         add_halfz_distance(nir);
       /* (left as they are, they are refused: usse2_unsupported) */
       move_clip_distances(nir, nir_var_shader_out);
    }
@@ -6922,7 +7037,16 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        * is refused. (It was off at first for a GPU page fault at 0x40 or 0x50 in glmark2's ideas
        * scene. That was the driver's: a program whose compile for the draw failed was drawn at the
        * next draw as it was first compiled, with texture state words of 0. usse2_specialize) */
-      opts.no_discard = !discard544_on();
+      opts.no_discard = !sgx_usse2_discard_on();
+      if (getenv(SGX_O1_PROBE_ENV)) {
+         opts.o1_probe = true;
+         opts.o1_probe_value = (uint32_t)strtoul(getenv(SGX_O1_PROBE_ENV), NULL, 16);
+      }
+      if (sgxws_bo_valid(&ctx->vs_probe_bo)) {
+         opts.vs_probe = vs_probe_mode();
+         opts.vs_probe_va = ctx->vs_probe_bo.va + VS_PROBE_DST_BYTES;
+         opts.vs_probe_src_va = ctx->vs_probe_bo.va + VS_PROBE_SRC_BYTES;
+      }
       /* the draw's uniform values as immediates (usse2_spec) */
       opts.uniform_immediates = true;
       opts.uniform_values = ctx->usse2_spec.values;
@@ -7637,50 +7761,83 @@ sgx_program_compile_nir(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 
 /* a USSE2 program's key: the constant buffer dwords it reads */
 
-#define SGX_DEP_T0_ENV "SGX_DEP_T0"
-#define SGX_DEP_T1_ENV "SGX_DEP_T1"
-#define SGX_DEP_T2_ENV "SGX_DEP_T2"
-#define SGX_DEP_T3_ENV "SGX_DEP_T3"
+#define SGX_DEP_T0_ENV     "SGX_DEP_T0"
+#define SGX_DEP_T1_ENV     "SGX_DEP_T1"
+#define SGX_DEP_T2_ENV     "SGX_DEP_T2"
+#define SGX_DEP_T3_ENV     "SGX_DEP_T3"
+#define SGX_DEP_ORDER_ENV  "SGX_DEP_ORDER"
+#define SGX_DEP_T2_SHR_ENV "SGX_DEP_T2_SHR"
+#define SGX_DEP_T2_SHL_ENV "SGX_DEP_T2_SHL"
+/* SGX_DEP_T3=t2hi's value */
+#define SGX_DEP_T3_T2HI "t2hi"
+/* the state words SGX_DEP_T3=t2hi and SGX_DEP_T2_SHR/SHL work on, and the bits of T2 that
+ * t2hi copies to T3 (its top 12) */
+#define SGX_DEP_T2_WORD 2u
+#define SGX_DEP_T3_WORD 3u
+#define SGX_DEP_T2HI_MASK GENMASK(31, 20)
 
-/* a state word replaced by the hexadecimal value of an environment variable, when it is set */
-static void
-dep_word_override(uint32_t *word, const char *env)
+/* the dependent-read probes' knobs (sgx_draw_knobs), read once */
+void
+sgx_dep_knobs_read(struct sgx_draw_knobs *k)
 {
-   const char *v = getenv(env);
+   static const char *const word_env[SGX_SPEC_TEX_WORDS] = {SGX_DEP_T0_ENV, SGX_DEP_T1_ENV,
+                                                            SGX_DEP_T2_ENV, SGX_DEP_T3_ENV};
+   const char *t3 = getenv(SGX_DEP_T3_ENV);
+   const char *o = getenv(SGX_DEP_ORDER_ENV);
+   const char *shr = getenv(SGX_DEP_T2_SHR_ENV);
+   const char *shl = getenv(SGX_DEP_T2_SHL_ENV);
 
-   if (v)
-      *word = (uint32_t)strtoul(v, NULL, 16);
+   /* a state word replaced by the hexadecimal value of its variable, when it is set (T3's
+    * unless it is t2hi) */
+   k->dep_t3_t2hi = t3 && !strcmp(t3, SGX_DEP_T3_T2HI);
+   for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++) {
+      const char *v = getenv(word_env[w]);
+
+      k->dep_word_set[w] = v && !(w == SGX_DEP_T3_WORD && k->dep_t3_t2hi);
+      k->dep_word[w] = k->dep_word_set[w] ? (uint32_t)strtoul(v, NULL, 16) : 0;
+      k->dep_any |= v != NULL;
+   }
+   k->dep_t2_shr_set = shr != NULL;
+   k->dep_t2_shr = shr ? atoi(shr) : 0;
+   k->dep_t2_shl_set = shl != NULL;
+   k->dep_t2_shl = shl ? atoi(shl) : 0;
+   k->dep_order = o && strlen(o) >= SGX_SPEC_TEX_WORDS ? o : NULL;
+   k->dep_any |= shr || shl || o;
 }
 
-/* SGX_DEP_ORDER=abcd: register k of the state quad takes word (the digit at k) of T0 to T3, to
- * find where the TPU reads each word; SGX_DEP_T3=t2hi: T3 is T2's top 12 bits */
+/* The dependent read's state words of one unit as the probes set them: SGX_DEP_T0 to
+ * SGX_DEP_T3 replace a word; SGX_DEP_T3=t2hi: T3 is T2's top 12 bits; SGX_DEP_T2_SHR and
+ * SHL=n: the address as the state word may hold it, shifted right or left by n bits;
+ * SGX_DEP_ORDER=abcd: register k of the state quad takes word (the digit at k) of T0 to T3, to
+ * find where the TPU reads each word */
 static void
-dep_words_probe(uint32_t t[SGX_SPEC_TEX_WORDS])
+dep_words_probe(const struct sgx_draw_knobs *k, uint32_t t[SGX_SPEC_TEX_WORDS])
 {
-   const char *o = getenv("SGX_DEP_ORDER");
-   const char *t3 = getenv(SGX_DEP_T3_ENV);
    uint32_t in[SGX_SPEC_TEX_WORDS];
 
-   if (t3 && !strcmp(t3, "t2hi"))
-      t[3] = t[2] & 0xfff00000u;
-   /* the address as the state word may hold it: shifted right or left by n bits */
-   if (getenv("SGX_DEP_T2_SHR"))
-      t[2] >>= atoi(getenv("SGX_DEP_T2_SHR"));
-   if (getenv("SGX_DEP_T2_SHL"))
-      t[2] <<= atoi(getenv("SGX_DEP_T2_SHL"));
-   if (!o || strlen(o) < SGX_SPEC_TEX_WORDS)
+   for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++) {
+      if (k->dep_word_set[w])
+         t[w] = k->dep_word[w];
+   }
+   if (k->dep_t3_t2hi)
+      t[SGX_DEP_T3_WORD] = t[SGX_DEP_T2_WORD] & SGX_DEP_T2HI_MASK;
+   if (k->dep_t2_shr_set)
+      t[SGX_DEP_T2_WORD] >>= k->dep_t2_shr;
+   if (k->dep_t2_shl_set)
+      t[SGX_DEP_T2_WORD] <<= k->dep_t2_shl;
+   if (!k->dep_order)
       return;
    memcpy(in, t, sizeof(in));
-   for (unsigned k = 0; k < SGX_SPEC_TEX_WORDS; k++)
-      t[k] = in[(o[k] - '0') % SGX_SPEC_TEX_WORDS];
+   for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
+      t[w] = in[(k->dep_order[w] - '0') % SGX_SPEC_TEX_WORDS];
 }
 
 /* the blend words a specialisation's key holds (sgx2_blend's fields) */
 #define SGX_SPEC_BLEND_WORDS 10u
 /* the flags a specialisation's key holds (srgb, not_bgra, points, face_invert, tex_float,
  * point_coord, point_replace, point_lower_left, clip_planes, stipple, coverage,
- * discard_keeps_tile, line_stipple, line_start, point_vp) */
-#define SGX_SPEC_FLAG_WORDS  (14u + SGX_SPEC_POINT_VP_WORDS)
+ * discard_keeps_tile, line_stipple, line_start, halfz, point_vp) */
+#define SGX_SPEC_FLAG_WORDS  (15u + SGX_SPEC_POINT_VP_WORDS)
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
 /* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
@@ -7791,6 +7948,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->discard_keeps_tile;
    key[n_key++] = spec->line_stipple;
    key[n_key++] = spec->line_start;
+   key[n_key++] = spec->halfz;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       key[n_key++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -7894,6 +8052,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->discard_keeps_tile;
    shape[n++] = spec->line_stipple;
    shape[n++] = spec->line_start;
+   shape[n++] = spec->halfz;
    for (unsigned k = 0; k < SGX_SPEC_POINT_VP_WORDS; k++)
       shape[n++] = fui(spec->point_vp[k]);
    for (unsigned u = 0; u < SGX_SPEC_SWZ_WORDS; u++)
@@ -8513,6 +8672,16 @@ draw544_writes_zs(const struct sgx_context *ctx)
            ctx->dsa->base.depth_writemask);
 }
 
+/* whether the draw is clipped at z = 0 by its pixel program (add_halfz_distance) */
+static bool
+draw544_halfz(const struct sgx_context *ctx)
+{
+   return sgx_usse2_discard_on() && ctx->rasterizer && ctx->rasterizer->base.clip_halfz &&
+          ctx->rasterizer->base.depth_clip_near && ctx->vs && ctx->vs->nir &&
+          !(ctx->vs->nir->info.outputs_written &
+            BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0 + SGX_HALFZ_CLIP_SET));
+}
+
 /* sgx_usse2_specialize, and with chosen (a pixel program) the variant of so for the draw's shape,
  * which it specialises, in *chosen */
 static bool
@@ -8545,15 +8714,17 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
             if (ctx->vs->nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0 + h))
                spec.clip_planes |= ctx->rasterizer->base.clip_plane_enable &
                                    BITFIELD_RANGE(h * SGX_CLIP_SET_PLANES, SGX_CLIP_SET_PLANES);
+      if (draw544_halfz(ctx))
+         spec.clip_planes |= SGX_HALFZ_CLIP_FLAG;
       /* a stipple needs the discard; without it the polygon is drawn whole */
       if (ctx->rasterizer && ctx->rasterizer->base.poly_stipple_enable && ctx->stipple &&
-          ctx->prim544 == SGXWS_TRIANGLES && discard544_on()) {
+          ctx->prim544 == SGXWS_TRIANGLES && sgx_usse2_discard_on()) {
          spec.stipple = ctx->stipple->id;
          spec.stipple_rows = ctx->stipple->rows;
       }
       /* a 4x target's sample coverage and alpha to coverage, on triangles: a discarding program's
        * lines and points are not drawn (sgx_draw544_vbo), so theirs stay whole */
-      if (sgx_frame_samples(ctx) > 1 && discard544_on() && ctx->prim544 == SGXWS_TRIANGLES) {
+      if (sgx_frame_samples(ctx) > 1 && sgx_usse2_discard_on() && ctx->prim544 == SGXWS_TRIANGLES) {
          const uint8_t mask = ctx->sample_mask & SGX_COVERAGE_MASK;
          const bool alpha = ctx->blend && ctx->blend->base.alpha_to_coverage;
 
@@ -8561,7 +8732,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
             spec.coverage = SGX_COVERAGE_ON_FLAG | mask | (alpha ? SGX_COVERAGE_ALPHA_FLAG : 0);
       }
       if (ctx->prim544 == SGXWS_LINES && ctx->rasterizer &&
-          ctx->rasterizer->base.line_stipple_enable && discard544_on()) {
+          ctx->rasterizer->base.line_stipple_enable && sgx_usse2_discard_on()) {
          const struct pipe_rasterizer_state *rs = &ctx->rasterizer->base;
 
          if (rs->line_stipple_pattern != SGX_LINE_STIPPLE_PATTERN_MASK)
@@ -8574,7 +8745,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       if (ctx->prim544 == SGXWS_TRIANGLES) {
          spec.discard_keeps_tile = spec.blend.enable && discards && !draw544_writes_zs(ctx) &&
                                    !(ctx->occlusion && !ctx->queries_off);
-      } else if (discards && discard544_on() && !draw544_writes_stencil(ctx)) {
+      } else if (discards && sgx_usse2_discard_on() && !draw544_writes_stencil(ctx)) {
          /* no discarding program draws lines or points (sgx_draw544_vbo): theirs put the tile's
           * colour back, through a blend epilogue that otherwise replaces it */
          spec.discard_keeps_tile = true;
@@ -8604,6 +8775,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    } else {
       spec.points = ctx->prim544 == SGXWS_POINTS && so->writes_psize;
       spec.point_coord = spec.points && ctx->fs && ctx->fs->point_coord544;
+      spec.halfz = draw544_halfz(ctx);
       spec.line_start = ctx->prim544 == SGXWS_LINES && ctx->fs && ctx->fs->line_stipple544;
       for (unsigned k = 0; (spec.point_coord || spec.line_start) && k < 2; k++) {
          spec.point_vp[k] = ctx->viewport.scale[k];
@@ -8626,12 +8798,8 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
             /* the dependent read's state words are tried with another T0 or T3 while their
              * form is settled on the hardware (a stock program's dependent state has T3 3e000000
              * and no filter bits in T0; sgx544-a31.md "dependent reads") */
-            dep_word_override(&spec.tex[u][0], SGX_DEP_T0_ENV);
-            dep_word_override(&spec.tex[u][1], SGX_DEP_T1_ENV);
-            dep_word_override(&spec.tex[u][2], SGX_DEP_T2_ENV);
-            if (!getenv(SGX_DEP_T3_ENV) || strcmp(getenv(SGX_DEP_T3_ENV), "t2hi"))
-               dep_word_override(&spec.tex[u][3], SGX_DEP_T3_ENV);
-            dep_words_probe(spec.tex[u]);
+            if (ctx->knobs.dep_any)
+               dep_words_probe(&ctx->knobs, spec.tex[u]);
          }
       }
    }

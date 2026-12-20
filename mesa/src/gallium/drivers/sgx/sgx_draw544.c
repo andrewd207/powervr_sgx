@@ -137,6 +137,53 @@ index_at(const struct pipe_draw_info *info, const void *idx, unsigned i)
    }
 }
 
+/* The smallest and largest index of a draw (the bias added), from idx (its first index). A
+ * buffer's are kept for the next draw of the same range (sgx_resource.index_bounds) while the
+ * buffer is not written: a static mesh's indices were all read again every draw before. A buffer
+ * mapped for writes, or user indices, are read each time. Contexts that share the buffer may draw
+ * from it at once, so the kept entry is copied in and out under the screen's lock; and the write
+ * count is the one from before the indices were read, so that a write in between makes the entry
+ * stale, not current. SGX_DEBUG=noindexbounds reads them every draw */
+static void
+index_bounds(struct sgx_context *ctx, const struct pipe_draw_info *info,
+             const struct pipe_draw_start_count_bias *dr, const void *idx, unsigned *lo_out, unsigned *hi_out)
+{
+   struct sgx_screen *screen = sgx_screen(ctx->base.screen);
+   struct sgx_resource *res = info->has_user_indices ? NULL : sgx_resource(info->index.resource);
+   const bool keep = res && !res->write_maps && !(sgx_drv_debug & SGX_DEBUG_NO_INDEX_BOUNDS);
+   const uint32_t gen = keep ? res->gen : 0;
+   struct sgx_index_bounds c = {0};
+   unsigned lo = ~0u, hi = 0;
+
+   if (keep) {
+      simple_mtx_lock(&screen->lock);
+      c = res->index_bounds;
+      simple_mtx_unlock(&screen->lock);
+   }
+   if (c.valid && c.gen == gen && c.start == dr->start && c.count == dr->count &&
+       c.bias == dr->index_bias && c.index_size == info->index_size) {
+      *lo_out = c.lo;
+      *hi_out = c.hi;
+      return;
+   }
+   for (unsigned i = 0; i < dr->count; i++) {
+      unsigned x = index_at(info, idx, i) + dr->index_bias;
+
+      lo = MIN2(lo, x);
+      hi = MAX2(hi, x);
+   }
+   if (keep) {
+      simple_mtx_lock(&screen->lock);
+      res->index_bounds = (struct sgx_index_bounds){
+         .gen = gen, .start = dr->start, .count = dr->count, .bias = dr->index_bias,
+         .index_size = info->index_size, .lo = lo, .hi = hi, .valid = true,
+      };
+      simple_mtx_unlock(&screen->lock);
+   }
+   *lo_out = lo;
+   *hi_out = hi;
+}
+
 /* A linear 2D level-0 surface the SGX544 can sample where it lies, and its row pitch in
  * texels: a render target in the texture heap (sgx_resource_target writes rows, pitch
  * align(w, 8)), or a shared/imported buffer outside it (rows stride / 4 texels apart,
@@ -155,22 +202,32 @@ linear_rt_pitch(const struct pipe_resource *p, const struct sgx_resource *res)
    return res->pitch;
 }
 
+/* SGX_RT_NO_INPLACE, SGX_RT_INPLACE_ANY (linear_inplace_refusal) and SGX_RT_SAMPLE_LAYOUT
+ * (sgx544_unit_words), read once (sgx_draw_knobs) */
+void
+sgx544_rt_knobs_read(struct sgx_draw_knobs *k)
+{
+   k->rt_no_inplace = debug_get_bool_option("SGX_RT_NO_INPLACE", false);
+   k->rt_inplace_any = debug_get_bool_option("SGX_RT_INPLACE_ANY", false);
+   k->rt_sample_layout = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_LAYOUT_OVERRIDE_OFF);
+}
+
 /* Why a linear surface can't be sampled in place with this sampler and format, or NULL.
  * NEAREST and LINEAR with CLAMP are what the linear layouts read (rtsample: NEAREST and
  * CLAMP; LINEAR on linear rows is probed by sgx_tri544 dmabuf).  Repeat/mirror wrap and
  * mipmaps are not read on a linear layout: they take the twiddled copy.  SGX_RT_INPLACE_ANY
  * lifts the filter/wrap check, for a probe. */
 static const char *
-linear_inplace_refusal(const struct pipe_sampler_view *view,
+linear_inplace_refusal(const struct sgx_draw_knobs *k, const struct pipe_sampler_view *view,
                        const struct pipe_sampler_state *ss, const struct sgx544_tex_fmt *f,
                        unsigned pitch)
 {
    const struct pipe_resource *p = view->texture;
    unsigned layout;
 
-   if (debug_get_bool_option("SGX_RT_NO_INPLACE", false))
+   if (k->rt_no_inplace)
       return "SGX_RT_NO_INPLACE";
-   if (!debug_get_bool_option("SGX_RT_INPLACE_ANY", false) &&
+   if (!k->rt_inplace_any &&
        ((ss->min_img_filter != PIPE_TEX_FILTER_NEAREST &&
          ss->min_img_filter != PIPE_TEX_FILTER_LINEAR) ||
         (ss->mag_img_filter != PIPE_TEX_FILTER_NEAREST &&
@@ -326,9 +383,9 @@ sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsign
       /* the faces' stride is the chain's from level 0 (T2 is face 0's base) */
       why = "a cube view that starts above level 0 has no texture word";
    } else if (!why && pitch &&
-              (refusal = linear_inplace_refusal(view, ss, &f, pitch)) == NULL) {
+              (refusal = linear_inplace_refusal(&ctx->knobs, view, ss, &f, pitch)) == NULL) {
       unsigned w = p->width0, h = p->height0, layout;
-      int override = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_LAYOUT_OVERRIDE_OFF);
+      int override = ctx->knobs.rt_sample_layout;
 
       static bool said;
 
@@ -766,12 +823,7 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
       if (!idx)
          return;
       idx = (const uint8_t *)idx + (size_t)dr->start * info->index_size;
-      for (unsigned i = 0; i < dr->count; i++) {
-         unsigned x = index_at(info, idx, i) + dr->index_bias;
-
-         lo = MIN2(lo, x);
-         hi = MAX2(hi, x);
-      }
+      index_bounds(ctx, info, dr, idx, &lo, &hi);
       first = lo;
       if ((uint64_t)hi - lo + 1u > SGXWS_MAX_INDICES) {
          draw_split(ctx, info, dr, tex, tex_fprint, sa_fprint);

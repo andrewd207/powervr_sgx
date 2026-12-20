@@ -1505,6 +1505,25 @@ spare_get(struct sgx_context *ctx, struct sgx_resource *res, uint32_t done)
    return sp;
 }
 
+/* the box x0..x1, y0..y1 of a level and layer holds all of the dirty box d */
+static bool
+box_covers(const struct sgx_tex_box *d, unsigned level, unsigned layer, unsigned x0, unsigned y0,
+           unsigned x1, unsigned y1)
+{
+   return d->level == level && d->layer == layer && x0 <= d->x0 && y0 <= d->y0 &&
+          x1 >= d->x1 && y1 >= d->y1;
+}
+
+/* the box is all there is of the texture */
+static bool
+box_is_texture(const struct sgx_resource *res, unsigned x0, unsigned y0, unsigned x1, unsigned y1)
+{
+   const struct pipe_resource *prsc = &res->base;
+
+   return !prsc->last_level && prsc->target == PIPE_TEXTURE_2D && prsc->depth0 == 1 &&
+          prsc->array_size == 1 && !x0 && !y0 && x1 >= prsc->width0 && y1 >= prsc->height0;
+}
+
 /*
  * A write to a texture's level box (already in the CPU copy) onto the device
  * copy.  An application that animates sprites of a texture atlas updates it
@@ -1514,13 +1533,17 @@ spare_get(struct sgx_context *ctx, struct sgx_resource *res, uint32_t done)
  * every update threw the CPU/GPU overlap away.  So a busy copy is left to
  * its renders and an idle spare takes over, brought up to date from the CPU
  * copy first; only with every copy busy and no room for another does the
- * write wait.
+ * write wait; on the SGX544 the list of copies renders read (copy_writable)
+ * has another, encoded whole.
  */
 static void
 tex_write(struct sgx_context *ctx, struct sgx_resource *res, unsigned level,
           unsigned layer, unsigned x0, unsigned y0, unsigned x1, unsigned y1)
 {
    uint32_t done = ctx->hw ? sgxws_done_seq(ctx->hw) : 0;
+   const bool listed = sgx_screen(ctx->base.screen)->core->usse == SGX_USSE2 &&
+                       !(sgx_drv_debug & (SGX_DEBUG_NO_ROWS_COPIES | SGX_DEBUG_TEX_COPY_INPLACE));
+   const bool whole = listed && box_is_texture(res, x0, y0, x1, y1);
 
    if (ctx->hw && sgxws_seq_after(res->use_seq, done)) {
       struct sgx_tex_copy *sp = spare_get(ctx, res, done);
@@ -1528,7 +1551,11 @@ tex_write(struct sgx_context *ctx, struct sgx_resource *res, unsigned level,
       /* a render may sample the decoded copy: the next draw rebuilds it */
       res->srgb16_ok = false;
 
-      if (!sp) {
+      if (!sp && listed && !res->shared && !res->rendered && sgx_recording(ctx) != res) {
+         if (sgx_tex544_bo_writable(ctx, res) && !whole)
+            for (unsigned l = 0; l <= res->base.last_level; l++)
+               sgx_tex_encode_level(res, l);
+      } else if (!sp) {
          /* every copy busy: wait for the renders, then write in place */
          ctx->stats.tex_flushes += ctx->stats.on;
          sgx_finish(ctx);
@@ -1538,12 +1565,15 @@ tex_write(struct sgx_context *ctx, struct sgx_resource *res, unsigned level,
          uint32_t u = res->use_seq;
 
          res->bo = sp->bo, res->use_seq = sp->use_seq;
-         if (sp->n_dirty == SGX_ALT_ALL) {
+         if (whole) {
+            /* (all of it is written below) */
+         } else if (sp->n_dirty == SGX_ALT_ALL) {
             for (unsigned l = 0; l <= res->base.last_level; l++)
                sgx_tex_encode_level(res, l);
          } else {
             for (unsigned i = 0; i < sp->n_dirty; i++)
-               sgx_tex_encode_box(res, sp->dirty[i].level, sp->dirty[i].layer,
+               if (!listed || !box_covers(&sp->dirty[i], level, layer, x0, y0, x1, y1))
+                  sgx_tex_encode_box(res, sp->dirty[i].level, sp->dirty[i].layer,
                                   sp->dirty[i].x0, sp->dirty[i].y0,
                                   sp->dirty[i].x1, sp->dirty[i].y1);
          }

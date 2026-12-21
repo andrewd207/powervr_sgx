@@ -38,6 +38,7 @@
  *   rtkeep    every level and face uploaded, drawn into at one pixel and read back: the rest unchanged
  *   varyings  programs of one to eight varying vec4s, as quads and as points of the default size
  *   arbtemps  an ARB fragment program of 16 temporaries
+ *   attribs   a program of 12 vertex attributes
  *   depthonly a framebuffer of a depth texture alone (a shadow map), then sampled
  *   manydraws eight frames of 12000 draws, each with its own texture state and constant
  *   edgeflag  glEdgeFlag: an outline without the edge that is flagged off (not done by the driver)
@@ -1826,6 +1827,67 @@ case_derivs(void)
    return 1;
 }
 
+/* A program of 12 vertex attributes, each from an array of its own (a vertex task holds 64 registers,
+ * four an attribute, its temporaries too: 16 don.t fit with any): the colour is the sum of the 11 after the position, a cell's own value in each */
+#define G21_ATTRIBS       12
+#define G21_ATTRIB_STEP   4 /* attribute i of cell k holds (k + 1) times this many 255ths of red */
+#define G21_ATTRIB_SOURCE 2048
+
+static int
+case_attribs(void)
+{
+   static float v[G21_ATTRIBS][4][4];
+   char vs[G21_ATTRIB_SOURCE] = "#version 120\nattribute vec4 a0;\n", sum[G21_ATTRIB_SOURCE / 4] = "";
+   GLuint p = p_glCreateProgram();
+   GLint ok = 0;
+
+   for (unsigned i = 1; i < G21_ATTRIBS; i++) {
+      sprintf(vs + strlen(vs), "attribute vec4 a%u;\n", i);
+      sprintf(sum + strlen(sum), "%sa%u", i > 1 ? " + " : "", i);
+   }
+   sprintf(vs + strlen(vs), "varying vec4 c;\nvoid main() { c = %s; gl_Position = a0; }\n", sum);
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, "#version 120\nvarying vec4 c;\n"
+                                                  "void main() { gl_FragColor = c; }\n"));
+   for (unsigned i = 0; i < G21_ATTRIBS; i++) {
+      char name[8];
+
+      sprintf(name, "a%u", i);
+      p_glBindAttribLocation(p, i, name);
+      p_glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, 0, v[i]);
+      p_glEnableVertexAttribArray(i);
+   }
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      printf("link: a program of %u attributes\n", G21_ATTRIBS);
+      return 0;
+   }
+   p_glUseProgram(p);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      for (unsigned n = 0; n < 4; n++) {
+         v[0][n][0] = cell_x(k, n & 1);
+         v[0][n][1] = n < 2 ? -1 : 1;
+         v[0][n][3] = 1;
+         for (unsigned i = 1; i < G21_ATTRIBS; i++) {
+            v[i][n][0] = (float)((k + 1) * G21_ATTRIB_STEP) / G21_FULL;
+            v[i][n][2] = i == G21_ATTRIBS - 1; /* blue is the last one's alone */
+         }
+      }
+      p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+   }
+   p_glFinish();
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      const unsigned char want[3] = {(k + 1) * G21_ATTRIB_STEP * (G21_ATTRIBS - 1), 0, G21_FULL};
+
+      check_cell("attribs", k, want);
+   }
+   p_glUseProgram(0);
+   return 1;
+}
+
 /* An ARB fragment program that uses the 16 temporaries the extension promises, each a sixteenth of the
  * colour (GL_MAX_PROGRAM_TEMPORARIES_ARB may be no less), and how many are reported */
 #define G21_ARB_TEMPS   16
@@ -3485,6 +3547,8 @@ main(int argc, char **argv)
       ran = case_varyings();
    else if (!strcmp(c, "arbtemps"))
       ran = case_arbtemps();
+   else if (!strcmp(c, "attribs"))
+      ran = case_attribs();
    else if (!strcmp(c, "depthonly"))
       ran = case_depthonly();
    else if (!strcmp(c, "manydraws"))
@@ -3513,7 +3577,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
-                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps depthonly manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord\n");
+                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps attribs depthonly manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }
    err = p_glGetError();

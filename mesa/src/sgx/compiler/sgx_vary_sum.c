@@ -737,6 +737,25 @@ sgx_nir_fold_varying_sums_ex(nir_shader *fs, struct sgx_vary_sum *sums, unsigned
             .coef = rt->form.t[j].coef};
       }
    }
+   /* a root of a constant (vec3(v * 2.0, 2.0).z) is left as it is, and its vector still reads the
+    * varying for channels nothing takes: every channel that is taken had a root above. Those reads are of
+    * a variable the shader no longer has */
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         const nir_variable *var = in->intrinsic == nir_intrinsic_load_deref ? nir_intrinsic_get_var(in, 0) : NULL;
+
+         for (unsigned i = 0; var && i < c->n; i++) {
+            if (c->v[i].var != var || !c->v[i].touched)
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_def_replace(&in->def, nir_imm_zero(&b, in->def.num_components, in->def.bit_size));
+            break;
+         }
+      }
+   }
    nir_opt_dce(fs);
    nir_progress(true, impl, nir_metadata_control_flow);
 out:

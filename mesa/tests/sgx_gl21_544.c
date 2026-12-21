@@ -49,6 +49,8 @@
  *   pounits   prints how far a unit of glPolygonOffset moves a flat quad, in float32 steps, at four
  *             depths; never fails
  *
+ *   npotseam  a 63 x 57 mipmapped texture read across the wrap with every filter and level, against the
+ *             filter worked out here (SGX_LEVEL_READS=0: the mipmaps left to the sampler)
  *   visindex  one visible quad in a query of its own, a render each, for SGX544_PROBE_VIS_INDEX and the
  *             module's probe_vis_log (the results are in dmesg); never fails
  *   viscost   prints the time of a frame of 8 draws with no query, one around them all and one each,
@@ -261,6 +263,7 @@
    X(void, glUniform1i, (GLint, GLint))                                                        \
    X(void, glGetQueryiv, (GLenum, GLenum, GLint *))                                            \
    X(void, glUniform1f, (GLint, GLfloat))                                                      \
+   X(void, glUniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))                           \
    X(void, glVertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *))   \
    X(void, glEnableVertexAttribArray, (GLuint))
 
@@ -2419,6 +2422,164 @@ case_msaa(unsigned n)
    return 1;
 }
 
+/* an NPOT chain: 63 x 57 (levels 31 x 28, 15 x 14, 7 x 7, ...) */
+#define NPOTMIP_W          63u
+#define NPOTMIP_H          57u
+#define NPOTMIP_LEVEL_STEP 40u /* blue, a level */
+
+/* npotseam: LINEAR and NEAREST reads of the same NPOT chain across the wrap, along s and along t, with
+ * every mip filter, pair of filters and level, against the filter worked out here. The end texels are
+ * the darkest and the brightest, so a tap that is not wrapped shows. SGX_LEVEL_READS=0 leaves
+ * the mipmaps to the sampler. OpenGL ES 2.0 has no lookup with a LOD here, so a uniform bias picks it */
+#define NPOTSEAM_TEXELS     3.0f  /* the coordinates' span, the wrap in its middle */
+#define NPOTSEAM_TOLERANCE  7.0f  /* of 255: the sampler's weights are in 64ths */
+#define NPOTSEAM_EDGE       0.06f /* of a texel: a NEAREST read this near a texel's edge is not judged */
+#define NPOTSEAM_MAG_LOD    (-1.0f)
+#define NPOTSEAM_MIN0_LOD   0.75f /* past both magnification limits: level 0's and 1's share, or level 1 */
+#define NPOTSEAM_LEVEL_MAX  5u
+#define NPOTSEAM_SIZE(n, l) ((n) >> (l) ? (n) >> (l) : 1u)
+
+static float
+npotseam_value(unsigned i, unsigned n)
+{
+   return n > 1 ? (float)(i * G21_FULL / (n - 1)) : 0.0f;
+}
+
+/* texel position c (in periods) of an axis of n texels, REPEAT */
+static float
+npotseam_read(float c, unsigned n, int linear, int *near_edge)
+{
+   const float p = (c - floorf(c)) * n;
+
+   if (!linear) {
+      const float part = p - floorf(p);
+
+      *near_edge |= n > 1 && (part < NPOTSEAM_EDGE || part > 1.0f - NPOTSEAM_EDGE);
+      return npotseam_value((unsigned)p % n, n);
+   }
+   const int k = (int)floorf(p - 0.5f);
+   const float w = p - 0.5f - k;
+
+   return npotseam_value((k + (int)n) % (int)n, n) * (1.0f - w) + npotseam_value((k + 1) % (int)n, n) * w;
+}
+
+static int
+case_npotseam(void)
+{
+   static const char *vs = "attribute vec2 pos;\n"
+                           "uniform vec4 span;\n" /* s and t at x = 0, and their growth to x = 1 */
+                           "varying highp vec2 uv;\n"
+                           "void main() { uv = span.xy + span.zw * (pos.x * 0.5 + 0.5); "
+                           "gl_Position = vec4(pos, 0.0, 1.0); }\n";
+   static const char *fs = "precision highp float;\n"
+                           "uniform highp sampler2D s;\n"
+                           "uniform float bias;\n"
+                           "varying highp vec2 uv;\n"
+                           "void main() { gl_FragColor = texture2D(s, uv, bias); }\n";
+   static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+   static const char *const mip_names[] = {"no mipmap", "nearest mip", "linear mip"};
+   static const GLenum mins[3][2] = {{GL_NEAREST, GL_LINEAR},
+                                     {GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR_MIPMAP_NEAREST},
+                                     {GL_NEAREST_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_LINEAR}};
+   static const float lods[] = {NPOTSEAM_MAG_LOD, NPOTSEAM_MIN0_LOD, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f};
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   unsigned char *texels = malloc(NPOTMIP_W * NPOTMIP_H * G21_CHANNELS);
+   GLuint p = p_glCreateProgram(), tex;
+   GLint ok = 0;
+
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   p_glBindAttribLocation(p, 0, "pos");
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok || !texels) {
+      printf("npotseam: link failed\n");
+      return 0;
+   }
+   p_glUseProgram(p);
+   p_glEnableVertexAttribArray(0);
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+   p_glViewport(0, 0, G21_SIZE_PX, G21_SIZE_PX);
+   p_glGenTextures(1, &tex);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   for (unsigned l = 0; l <= NPOTSEAM_LEVEL_MAX; l++) {
+      const unsigned w = NPOTSEAM_SIZE(NPOTMIP_W, l), h = NPOTSEAM_SIZE(NPOTMIP_H, l);
+
+      for (unsigned i = 0; i < w * h; i++) {
+         unsigned char *c = texels + i * G21_CHANNELS;
+
+         c[0] = (unsigned char)npotseam_value(i % w, w);
+         c[1] = (unsigned char)npotseam_value(i / w, h);
+         c[2] = l * NPOTMIP_LEVEL_STEP;
+         c[3] = G21_FULL;
+      }
+      p_glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+   }
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+   for (unsigned k = 0; k < 3 * 4; k++) {
+      const unsigned mip = k / 4, min_linear = k & 1, mag_linear = k >> 1 & 1;
+
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mins[mip][min_linear]);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_linear ? GL_LINEAR : GL_NEAREST);
+      for (unsigned i = 0; i < (mip ? sizeof(lods) / sizeof(lods[0]) : 2); i++) {
+         const int linear = lods[i] > 0.0f ? min_linear : mag_linear;
+         const float lod = mip && lods[i] > 0.0f ? lods[i] : 0.0f;
+         const unsigned l0 = mip == 2 ? (unsigned)lod : (unsigned)(lod + 0.5f);
+         const float part = mip == 2 ? lod - l0 : 0.0f;
+         const unsigned l1 = part > 0.0f ? l0 + 1 : l0;
+
+         for (unsigned axis = 0; axis < 2; axis++) {
+            const unsigned size = axis ? NPOTMIP_H : NPOTMIP_W, other = axis ? NPOTMIP_W : NPOTMIP_H;
+            const unsigned n0 = NPOTSEAM_SIZE(size, l0), n1 = NPOTSEAM_SIZE(size, l1);
+            const float span = NPOTSEAM_TEXELS / n0, from = 1.0f - span / 2;
+            const float still = 0.5f / NPOTSEAM_SIZE(other, l0);
+            unsigned judged = 0, wrong = 0, last = 0, first_x = 0, first_got = 0;
+            float first_want = 0.0f;
+
+            p_glUniform4f(p_glGetUniformLocation(p, "span"), axis ? still : from, axis ? from : still,
+                          axis ? 0.0f : span, axis ? span : 0.0f);
+            /* (the coordinates' own LOD is that of their growth over a pixel) */
+            p_glUniform1f(p_glGetUniformLocation(p, "bias"), lods[i] - log2f(span * size / G21_SIZE_PX));
+            p_glClear(GL_COLOR_BUFFER_BIT);
+            p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            for (unsigned x = 0; x < G21_SIZE_PX; x++) {
+               const unsigned char *c = px + (G21_SIZE_PX / 2 * G21_SIZE_PX + x) * G21_CHANNELS;
+               const float at = from + span * (x + 0.5f) / G21_SIZE_PX;
+               int near_edge = 0;
+               const float a = npotseam_read(at, n0, linear, &near_edge);
+               const float b = l1 != l0 ? npotseam_read(at, n1, linear, &near_edge) : a;
+               const float want = a + (b - a) * part, level = (l0 + part) * NPOTMIP_LEVEL_STEP;
+               const float pos = (at - floorf(at)) * n0;
+
+               if (near_edge)
+                  continue;
+               judged++;
+               if (fabsf(c[axis] - want) <= NPOTSEAM_TOLERANCE && fabsf(c[2] - level) <= NPOTSEAM_TOLERANCE)
+                  continue;
+               if (!wrong++) {
+                  first_x = x;
+                  first_got = c[axis];
+                  first_want = want;
+               }
+               last += pos >= n0 - 0.5f;
+            }
+            printf("npotseam %s, min %s mag %s, lod %5.2f, %c: %u of %u wrong", mip_names[mip],
+                   min_linear ? "linear" : "nearest", mag_linear ? "linear" : "nearest", lods[i],
+                   axis ? 't' : 's', wrong, judged);
+            if (wrong)
+               printf(" (%u in the last half texel), first at %u: %u for %.0f", last, first_x, first_got,
+                      first_want);
+            printf("\n");
+            bad_cells += wrong != 0;
+         }
+      }
+   }
+   free(texels);
+   return 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2426,7 +2587,7 @@ main(int argc, char **argv)
    int ran;
    GLenum err;
 
-   if (!context(!strcmp(c, "hfloat")))
+   if (!context(!strcmp(c, "hfloat") || !strcmp(c, "npotseam")))
       return 2;
    if (!strcmp(c, "version"))
       ran = case_version();
@@ -2468,6 +2629,8 @@ main(int argc, char **argv)
       ran = case_facing(1);
    else if (!strcmp(c, "hfloat"))
       ran = case_hfloat();
+   else if (!strcmp(c, "npotseam"))
+      ran = case_npotseam();
    else if (!strcmp(c, "border"))
       ran = case_border();
    else if (!strcmp(c, "logicop"))

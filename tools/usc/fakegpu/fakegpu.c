@@ -277,6 +277,7 @@ fake_query(struct drm_powervr_sgx_ioctl_dev_query_args *q)
             .job_types = 1u << DRM_POWERVR_SGX_JOB_TYPE_RENDER |
                          1u << DRM_POWERVR_SGX_JOB_TYPE_TRANSFER,
             .render_exts = 1ull << DRM_POWERVR_SGX_EXT_SGX544_RENDER |
+                           1ull << DRM_POWERVR_SGX_EXT_SGX544_ZLS |
                            1ull << DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS,
             .ta_kick_exts = 1ull << DRM_POWERVR_SGX_EXT_SGX544_TA,
             .transfer_exts = 1ull << DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS |

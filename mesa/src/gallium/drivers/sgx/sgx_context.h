@@ -222,7 +222,8 @@ struct sgx_draw_knobs {
     * SGX_RT_INPLACE_ANY, SGX_RT_SAMPLE_LAYOUT */
    bool rt_no_inplace, rt_inplace_any;
    int rt_sample_layout;
-   /* SGX_LEVEL_READS=0: every mipmap is the sampler's, the wrapped edge as it reads it (a control) */
+   /* every mipmap is the sampler's, its wrapped edge as it reads it: SGX_LEVEL_READS=1 clears it, for
+    * tests (the reads a level at a time have the same edge, and more wrong) */
    bool no_level_reads;
 };
 

@@ -72,7 +72,7 @@
  *             depths; never fails
  *
  *   npotseam  a 63 x 57 mipmapped texture read across the wrap with every filter and level, against the
- *             filter worked out here (SGX_LEVEL_READS=0: the mipmaps left to the sampler)
+ *             filter worked out here (SGX_LEVEL_READS=1: the mipmaps read a level at a time)
  *   npotkept, npotcycle, npotnew, npotrespec, npotfill  the time of a frame drawing with such a texture:
  *             one kept, eight in turn, a new one or new images each frame, one over 1024 x 1024; never fails
  *   visindex  one visible quad in a query of its own, a render each, for SGX544_PROBE_VIS_INDEX and the
@@ -3142,8 +3142,8 @@ case_msaa(unsigned n)
 
 /* npotseam: LINEAR and NEAREST reads of the same NPOT chain across the wrap, along s and along t, with
  * every mip filter, pair of filters and level, against the filter worked out here. The end texels are
- * the darkest and the brightest, so a tap that is not wrapped shows. SGX_LEVEL_READS=0 leaves
- * the mipmaps to the sampler. OpenGL ES 2.0 has no lookup with a LOD here, so a uniform bias picks it */
+ * the darkest and the brightest, so a tap that is not wrapped shows. SGX_LEVEL_READS=1 has
+ * the mipmaps read a level at a time. OpenGL ES 2.0 has no lookup with a LOD here, so a uniform bias picks it */
 #define NPOTSEAM_TEXELS     3.0f  /* the coordinates' span, the wrap in its middle */
 #define NPOTSEAM_TOLERANCE  7.0f  /* of 255: the sampler's weights are in 64ths */
 #define NPOTSEAM_EDGE       0.06f /* of a texel: a NEAREST read this near a texel's edge is not judged */
@@ -3295,7 +3295,7 @@ case_npotseam(void)
 
 /* npotkept, npotcycle, npotnew, npotrespec: the time of a frame that draws with a repeated NPOT mipmap,
  * whose address the program holds (sgx544_tex_level_reads): one texture kept, NPOTCOST_TEXTURES taken in
- * turn, one made anew and one given its images again each frame. Against SGX_LEVEL_READS=0, where the
+ * turn, one made anew and one given its images again each frame. With SGX_LEVEL_READS=1; without it the
  * sampler has the address; the compiles are in SGX_DEBUG=stats. npotfill: one texture kept, drawn over
  * NPOTCOST_FILL_PX squared, for what the longer program costs a pixel */
 #define NPOTCOST_TEXTURES 8u

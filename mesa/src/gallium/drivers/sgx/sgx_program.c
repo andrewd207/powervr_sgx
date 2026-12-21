@@ -6748,7 +6748,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
    nir_shader *nir = nir_shader_clone(NULL, orig);
    struct sgx_compile_options opts = {0};
-   struct sgx_varyings vary;
+   struct sgx_varyings vary = {0}; /* (whole: its bytes are in the disk cache's key) */
    struct sgx_shader out;
    struct prog_info info = {0};
    bool vertex = nir->info.stage == MESA_SHADER_VERTEX;

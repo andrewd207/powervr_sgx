@@ -6123,6 +6123,10 @@ spec_shape(const struct sgx_shader *out)
 #define SGX_WINDOW_PA_PAIR_REGS 2u
 #define SGX_WINDOW_ALIGN_REGS   4u
 
+/* SGX_DUMP_CODE's constant maps: a literal's k and format, as usse_sim.py reads them */
+#define DUMP_LITERAL_K   0xffffu
+#define DUMP_FMT_LITERAL 0x11u
+
 static bool
 usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
              const struct sgx_shader *out, bool vertex)
@@ -6284,14 +6288,15 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * application's programs without SGX_DEBUG=draw's line per draw) */
    if (sgx_drv_debug & SGX_DEBUG_NIR)
       fprintf(stderr, "sgx: compiled %s shader for USSE2: %u instructions, %u temps, %u pa, "
-                      "window %u%s%s\n",
+                      "window %u%s%s%s\n",
               vertex ? "vertex" : "fragment", out->n_code, out->n_temps, out->n_pa,
               vertex ? 0 : ALIGN_POT(so->prog.temps + MAX2(out->n_pa, SGX_WINDOW_PA_PAIR_REGS),
                                      SGX_WINDOW_ALIGN_REGS),
               out->dep_tex_read ? ", dependent reads" : "",
               out->fallback == SGX_FALLBACK_NO_MERGE   ? ", made again without the merged sample"
               : out->fallback == SGX_FALLBACK_NO_IREGS ? ", made again without the merged sample and internal registers"
-                                                       : "");
+                                                       : "",
+              out->remat == SGX_REMAT_USES ? ", cheap values computed again at each use" : "");
    if (so->prog.code)
       tex_bases_keep(so, out);
    so->kind = so->prog.code ? SGX_SHADER_COMPILED : SGX_SHADER_UNSUPPORTED;
@@ -7106,6 +7111,9 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.uniform_dwords = ctx->usse2_spec.n_values;
       opts.no_uniform_fold = ctx->usse2_spec.no_uniform_fold;
       opts.uniform_distinct = ctx->usse2_spec.uniform_distinct;
+      /* (made again for other values: what the first such compile chose, not the choice again) */
+      if (opts.uniform_values)
+         opts.remat = so->spec.remat[opts.no_uniform_fold];
       /* a compositor's colours the cheap way (sgx_compile_options.cheap_colour): an RGBX
        * texel ORed with the alpha byte, a solid colour packed here; SGX_CHEAP_COLOUR=0 packs
        * them in the shader as before */
@@ -7235,6 +7243,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    }
    if (cached && !hit)
       sgx_disk_cache_store(screen, key, &out);
+   if (opts.usse2 && opts.uniform_values)
+      so->spec.remat[opts.no_uniform_fold] = out.remat;
    if (fill_bases && !tex_bases_fill(&out, tex_words)) {
       if (!quiet)
          fprintf(stderr, "sgx: %s shader: a texture's address has no known place in its program\n",
@@ -7294,6 +7304,21 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          for (unsigned i = 0; i < out.n_code1; i++)
             fprintf(fp, "%08x %08x\n", (unsigned)(out.code1[i] >> 32),
                     (unsigned)out.code1[i]);
+         fclose(fp);
+      }
+      /* a USSE2 program's constant map, for tools/usc/usse_sim.py --compare: its sa base, then
+       * "k sa format value" a constant, the secondary's own values as literals */
+      snprintf(path, sizeof(path), "%s/%s-%u.code.consts", sgx_dump_code_dir(),
+               vertex ? "vs" : "fs", seq);
+      if (opts.usse2 && (fp = fopen(path, "w"))) {
+         fprintf(fp, "base 0\n");
+         for (unsigned i = 0; i < out.n_consts; i++)
+            if (out.consts[i].slot != SGX_SLOT_NONE)
+               fprintf(fp, "%u %u %u %u\n", out.consts[i].k, out.sa_base + out.consts[i].slot,
+                       out.consts[i].fmt, out.consts[i].value);
+         for (unsigned i = 0; i < out.n_sec_sa; i++)
+            fprintf(fp, "%u %u %u %u\n", DUMP_LITERAL_K, out.sec_sa_reg[i], DUMP_FMT_LITERAL,
+                    out.sec_sa[i]);
          fclose(fp);
       }
       seq++;

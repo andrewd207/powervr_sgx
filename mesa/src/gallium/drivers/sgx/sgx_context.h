@@ -462,6 +462,9 @@ struct sgx_pipe_shader {
       /* its values changed alone while it was folded: it is compiled from then on with the
        * arithmetic on them in the program (sgx_usse2_spec.no_uniform_fold), so it can be patched */
       bool no_uniform_fold;
+      /* what its compiles for values chose for the cheap values read more than once
+       * (sgx_shader.remat), with no_uniform_fold off and on: the next ones make that program */
+      enum sgx_remat remat[2];
       /* specpatch: the signatures it made templates for, and the patches they served; a
        * program whose new signatures cost more probe compiles than its patches save stops
        * looking for templates (SGX_SPEC_GIVE_UP_*) and is compiled for each value set */

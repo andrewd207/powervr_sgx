@@ -8595,6 +8595,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: every internal-register word a scheduling barrier, as before (a probe)"},
    {"noiregnosched", SGX_DBG2_NO_IREG_NOSCHED,
     "USSE2: only the four-lane writes and fmad4 carry h11, not every word over an internal value's life, as before"},
+   {"rematalways", SGX_DBG2_REMAT_ALWAYS,
+    "USSE2: a cheap value read more than once is computed again at each use, as before, also where the registers do not run short"},
    {"iregonelife", SGX_DBG2_IREG_ONE_LIFE,
     "USSE2: a word with no nosched bit is moved out of the one internal value's life it is in, as before, not out of the whole run of lives that meet it"},
    {"nou8const", SGX_DBG2_NO_U8_CONST,
@@ -8641,9 +8643,16 @@ sgx_debug2_env(void)
    return debug_get_option_sgx_debug2();
 }
 
+/* what a compile says of its program besides the program */
+struct sgx_compile_facts {
+   bool merged;    /* planned with a merged PDS sample (sgx_ctx.pds_merged) */
+   bool kept_uses; /* a cheap value read more than once was kept (sgx_ctx.kept_uses) */
+};
+
 static int
 sgx_compile_once(nir_shader *nir, const struct sgx_compile_options *opts,
-                 const struct sgx_varyings *vary, struct sgx_shader *out, bool *merged)
+                 const struct sgx_varyings *vary, bool keep_uses, struct sgx_shader *out,
+                 struct sgx_compile_facts *facts)
 {
    struct sgx_ctx *c = rzalloc(NULL, struct sgx_ctx);
    int ret = -1;
@@ -8651,6 +8660,7 @@ sgx_compile_once(nir_shader *nir, const struct sgx_compile_options *opts,
    c->debug = debug_get_option_sgx_debug() | opts->debug;
    c->debug2 = debug_get_option_sgx_debug2() | opts->debug2;
    c->nir = nir;
+   c->keep_uses = keep_uses;
    c->start_ns = os_time_get_nano();
    c->opts = opts;
    c->vary = vary;
@@ -8686,7 +8696,7 @@ sgx_compile_once(nir_shader *nir, const struct sgx_compile_options *opts,
       out->stage = c->stage;
       out->log = c->log;
       c->log = NULL;
-      *merged = c->pds_merged;
+      *facts = (struct sgx_compile_facts){c->pds_merged, c->kept_uses};
       ralloc_free(c);
       return -1;
    }
@@ -8698,7 +8708,7 @@ sgx_compile_once(nir_shader *nir, const struct sgx_compile_options *opts,
       out->stage = c->stage;
       out->log = c->log;
       c->log = NULL;
-      *merged = c->pds_merged;
+      *facts = (struct sgx_compile_facts){c->pds_merged, c->kept_uses};
       ralloc_free(c);
       return ret;
    }
@@ -8814,6 +8824,53 @@ sgx_shader_free(struct sgx_shader *s)
 }
 
 /*
+ * A cheap value (a comparison of uniforms or inputs, a scaled vector) read more than once is
+ * computed once and kept, or computed again at each use (remat_uses_pass): fewer words, or fewer
+ * registers. Fewer words are better while the registers do not run short, so the program that
+ * keeps them is made first. Only if it fails, or is a pixel program whose window is past the one
+ * where a word starts to cost more (S2_COST_FAST_WINDOW_REGS, with dependent reads
+ * S2_COST_TEX_FAST_WINDOW_REGS, both measured on the tablet), is the other made too, and the one
+ * that costs less by s2_cost kept. A program that discards is always the other (sgx_lower). A caller
+ * that makes a program again for other values says what was chosen (sgx_compile_options.remat).
+ * SGX_COMPILER_DEBUG2=rematalways: computed again at every use, as before.
+ */
+static int
+sgx_compile_remat(nir_shader *nir, const struct sgx_compile_options *opts,
+                  const struct sgx_varyings *vary, struct sgx_shader *out, bool *merged)
+{
+   const uint64_t debug2 = debug_get_option_sgx_debug2() | opts->debug2;
+   const bool choose = opts->usse2 && !(debug2 & SGX_DBG2_REMAT_ALWAYS);
+   const bool keep = choose && opts->remat != SGX_REMAT_USES;
+   /* (the lowering changes the NIR) */
+   nir_shader *copy = choose ? nir_shader_clone(NULL, nir) : NULL;
+   struct sgx_compile_facts facts = {0};
+   int ret = sgx_compile_once(nir, opts, vary, keep, out, &facts);
+
+   *merged = facts.merged;
+   if (choose)
+      out->remat = opts->remat;
+   if (choose && (keep ? facts.kept_uses : ret != 0) &&
+       (ret || (opts->remat == SGX_REMAT_NONE && out->stage == MESA_SHADER_FRAGMENT &&
+                sgx2_past_fast_window(out)))) {
+      struct sgx_shader again;
+      const int ret2 = sgx_compile_once(copy, opts, vary, !keep, &again, &facts);
+
+      if (ret || (!ret2 && sgx2_better(debug2, &again, out))) {
+         sgx_shader_free(out);
+         *out = again;
+         out->remat = keep ? SGX_REMAT_USES : SGX_REMAT_KEEPS;
+         *merged = facts.merged;
+         ret = ret2;
+      } else {
+         sgx_shader_free(&again);
+         out->remat = SGX_REMAT_KEEPS;
+      }
+   }
+   ralloc_free(copy);
+   return ret;
+}
+
+/*
  * An optimisation never turns a shader that compiles into one that does not. A USSE2 compile that
  * fails is made again without the optional passes that can fail: first without the merged PDS
  * sample, if the program was planned with one (pds_sample_merge), then also without the
@@ -8831,7 +8888,7 @@ sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
                               !((debug_get_option_sgx_debug2() | opts->debug2) & SGX_DBG2_NO_FALLBACK);
    nir_shader *copy = may_fall_back ? nir_shader_clone(NULL, nir) : NULL;
    bool merged = false;
-   int ret = sgx_compile_once(nir, opts, vary, out, &merged);
+   int ret = sgx_compile_remat(nir, opts, vary, out, &merged);
 
    if (!ret || !copy) {
       ralloc_free(copy);
@@ -8855,7 +8912,7 @@ sgx_compile(nir_shader *nir, const struct sgx_compile_options *opts,
       struct sgx_shader again;
       bool merged_again = false;
 
-      if (!sgx_compile_once(again_nir, &plain, vary, &again, &merged_again)) {
+      if (!sgx_compile_remat(again_nir, &plain, vary, &again, &merged_again)) {
          ralloc_free(again_nir);
          ralloc_free(copy);
          sgx_shader_free(out);

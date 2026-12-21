@@ -12987,9 +12987,9 @@ s2_fast_window_of(const struct sgx_shader *a)
 }
 
 static unsigned
-s2_cost(const struct sgx_ctx *c, const struct sgx_shader *a)
+s2_cost(uint64_t debug2, const struct sgx_shader *a)
 {
-   const unsigned words = a->n_code + (sgx_debug2(c, SGX_DBG2_NO_FOUR_COST) ? 0 :
+   const unsigned words = a->n_code + (debug2 & SGX_DBG2_NO_FOUR_COST ? 0 :
                           a->n_four_lane_words * S2_COST_FOUR_LANE_EXTRA_WORDS);
    unsigned cost = words * S2_COST_WORD_UNIT;
    if (a->dep_tex_read && s2_window_of(a) > S2_COST_TEX_FAST_WINDOW_REGS)
@@ -13006,11 +13006,26 @@ s2_cost(const struct sgx_ctx *c, const struct sgx_shader *a)
 static bool
 s2_better(const struct sgx_ctx *c, const struct sgx_shader *a, const struct sgx_shader *b)
 {
-   unsigned ca = c->stage == MESA_SHADER_FRAGMENT ? s2_cost(c, a) : a->n_code;
-   unsigned cb = c->stage == MESA_SHADER_FRAGMENT ? s2_cost(c, b) : b->n_code;
+   unsigned ca = c->stage == MESA_SHADER_FRAGMENT ? s2_cost(c->debug2, a) : a->n_code;
+   unsigned cb = c->stage == MESA_SHADER_FRAGMENT ? s2_cost(c->debug2, b) : b->n_code;
    if (ca != cb)
       return ca < cb;
    return a->n_temps < b->n_temps;
+}
+
+bool
+sgx2_past_fast_window(const struct sgx_shader *a)
+{
+   return s2_window_of(a) > s2_fast_window_of(a);
+}
+
+/* (a spill's cost is not in s2_cost: a program that spills less is the better one) */
+bool
+sgx2_better(uint64_t debug2, const struct sgx_shader *a, const struct sgx_shader *b)
+{
+   if (a->spill_dwords != b->spill_dwords)
+      return a->spill_dwords < b->spill_dwords;
+   return s2_cost(debug2, a) < s2_cost(debug2, b);
 }
 
 /* the sa register a spilling program's scratch base takes (sec_sa keeps one for it) */
@@ -13044,8 +13059,8 @@ s2_dep_quads_bound(struct sgx_ctx *c, nir_function_impl *impl)
                S2_DEP_STATE_QUADS_MAX);
 }
 
-static bool
-s2_any_discard(nir_function_impl *impl)
+bool
+sgx2_any_discard(nir_function_impl *impl)
 {
    nir_foreach_block (blk, impl) {
       nir_foreach_instr (instr, blk) {
@@ -13077,7 +13092,7 @@ s2_plan_sec_sa(struct sgx_ctx *c)
       return;
    nir_function_impl *impl = nir_shader_get_entrypoint(c->nir);
    unsigned dep = S2_DEP_TEX_STATE_REGS * s2_dep_quads_bound(c, impl);
-   unsigned reserve = dep + (s2_any_discard(impl) ? S2_KILL_SA_WORDS : 0) +
+   unsigned reserve = dep + (sgx2_any_discard(impl) ? S2_KILL_SA_WORDS : 0) +
                       (o->spill ? S2_SPILL_SA_WORDS : 0);
    unsigned budget = reserve < SGX_SEC_SA_MAX ? SGX_SEC_SA_MAX - reserve : 0;
 
@@ -13166,8 +13181,10 @@ s2_compile_selections(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times
             return ret ? ret : -1;
       }
    }
+   /* (kept_uses: past the fast window the program that computes the kept values again is made
+    * next, which gives registers back too; each selection takes as long as a compile) */
    if (ret || c->stage != MESA_SHADER_FRAGMENT || s2_window_of(out) <= s2_fast_window_of(out) ||
-       sgx_debug(c, SGX_DBG_NO_LEAN))
+       c->kept_uses || sgx_debug(c, SGX_DBG_NO_LEAN))
       return ret;
    for (unsigned k = 0; k < ARRAY_SIZE(leans); k++) {
       if (s2_tried_same(c, &tried, leans[k]))

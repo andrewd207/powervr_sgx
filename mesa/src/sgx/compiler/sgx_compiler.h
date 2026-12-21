@@ -157,6 +157,13 @@ enum sgx_fallback {
    SGX_FALLBACK_NO_IREGS,  /* and the internal registers (s2_plan_iregs) */
 };
 
+/* what a USSE2 program does with a cheap value read more than once (sgx_compile_remat) */
+enum sgx_remat {
+   SGX_REMAT_NONE = 0, /* keeps it, or has none: no other program was made */
+   SGX_REMAT_KEEPS,    /* keeps it: computing it again at each use costs more */
+   SGX_REMAT_USES,     /* computes it again at each use: keeping it failed or costs more */
+};
+
 struct sgx_compile_options {
    const struct sgx_layout *layout; /* NULL: the compiler's own numbering */
    /* SGX_COMPILER_DEBUG flags (sgx_priv.h enum sgx_debug) added to the environment's: a test
@@ -292,6 +299,9 @@ struct sgx_compile_options {
     * colour made from them is packed there), not folded into one immediate, so every value is
     * its own literal and the driver can patch new values in (uniform_folded stays false) */
    bool no_uniform_fold;
+   /* what an earlier compile of the program chose (sgx_shader.remat), for one with other values:
+    * only that program is made, unless it fails. SGX_REMAT_NONE: the compiler chooses */
+   enum sgx_remat remat;
    /* with uniform_immediates: uniform_dwords entries; a nonzero one says that component's value
     * is its own: the program never takes it for another component's or a literal's equal bits
     * (no shared copy or broadcast of them), so which values happen to be equal does not change
@@ -792,6 +802,8 @@ struct sgx_shader {
    /* USSE2: the optional pass the program was made again without, its first compile having
     * failed (sgx_compile) */
    enum sgx_fallback fallback;
+   /* USSE2: what it does with its cheap values read more than once (sgx_compile_remat) */
+   enum sgx_remat remat;
    char *log;     /* listing / errors (malloc'd) */
 };
 

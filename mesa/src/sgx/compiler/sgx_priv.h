@@ -179,6 +179,10 @@ struct sgx_ctx {
    /* the program was planned with a merged PDS sample (pds_sample_merge): a compile that fails
     * is made again without it (sgx_compile) */
    bool pds_merged;
+   /* USSE2: a cheap value read more than once is computed once and kept (sgx_compile_remat), and
+    * whether the program has one, so that computing it again at each use gives another program */
+   bool keep_uses;
+   bool kept_uses;
    /* the texture units whose dependent reads' wrap lower_dep_wrap left to the texture unit (bit
     * n: unit n, an axis of it clamping to edge, repeating or mirroring), sgx_shader.dep_hw_clamp */
    uint32_t dep_hw_clamp;
@@ -313,6 +317,11 @@ void sgx_logf(struct sgx_ctx *c, const char *fmt, ...);
 void sgx_fail(struct sgx_ctx *c, const char *fmt, ...);
 /* the USSE2 backend (sgx2_compile.c), over sgx_lower()'s NIR */
 int sgx2_compile_lowered(struct sgx_ctx *c, struct sgx_shader *out);
+bool sgx2_any_discard(struct nir_function_impl *impl);
+/* whether a program's window is past the fast one, and whether program a costs less than b
+ * (s2_cost); debug2: SGX_COMPILER_DEBUG2's flags */
+bool sgx2_past_fast_window(const struct sgx_shader *a);
+bool sgx2_better(uint64_t debug2, const struct sgx_shader *a, const struct sgx_shader *b);
 /* the USSE2 backend's liveness checks on hand-built programs (sgx2_compile_test):
  * the number that failed, the first one's description in msg */
 unsigned sgx2_liveness_selftest(char *msg, size_t n);
@@ -525,6 +534,9 @@ enum sgx_debug2 {
     * before, not out of the whole run of lives that meet it (s2_ireg_chain); a word moved into the
     * next life of a chain then went back and forth until the move count ran out, and stayed */
    SGX_DBG2_IREG_ONE_LIFE = BITFIELD64_BIT(35),
+   /* USSE2: a cheap value read more than once is computed again at each use, as before, also where
+    * the registers do not run short (sgx_compile_remat) */
+   SGX_DBG2_REMAT_ALWAYS = BITFIELD64_BIT(36),
 };
 
 static inline bool

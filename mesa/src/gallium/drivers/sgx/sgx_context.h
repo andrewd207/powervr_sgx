@@ -965,6 +965,7 @@ bool sgx_draw_begin_frame(struct sgx_context *ctx);
 const void *sgx_draw_constants(struct sgx_context *ctx, mesa_shader_stage stage);
 /* the samples a pixel of the bound framebuffer has, 1 or 4 */
 unsigned sgx_frame_samples(const struct sgx_context *ctx);
+void sgx_frame_rows_need(struct sgx_context *ctx);
 /* a compiled shader's SA image: block[base + slot] its constants' words */
 void sgx_draw_fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
                           const struct sgx_pipe_shader *so, uint32_t *block, unsigned base);

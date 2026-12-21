@@ -597,8 +597,7 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
          shared[n_shared++] = &tres->bo;
    }
    /* (without memory for the target's buffer no frame begins, and the draw is left out) */
-   if (sgx_cbuf(ctx)->texture)
-      sgx_tex544_rows_need(screen, sgx_resource(sgx_cbuf(ctx)->texture));
+   sgx_frame_rows_need(ctx);
    simple_mtx_lock(&screen->lock);
    bool begun = sgx_draw_begin_frame(ctx);
 

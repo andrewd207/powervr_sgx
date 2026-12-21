@@ -236,6 +236,20 @@ sgx_frame_samples(const struct sgx_context *ctx)
    return MAX3(res ? res->nr_samples : 1, cbuf->nr_samples, 1);
 }
 
+/* the buffer the next frame renders into, made now if it was left out (sgx_tex544_rows_need): the
+ * colour buffer's, or with a depth buffer alone the context's own one's (begin_frame). Without memory
+ * for it no frame begins, and the draw or clear is left out. Not with the screen's lock held. */
+void
+sgx_frame_rows_need(struct sgx_context *ctx)
+{
+   struct pipe_resource *res = sgx_cbuf(ctx)->texture;
+
+   if (!res && ctx->framebuffer.zsbuf.texture)
+      res = ctx->dummy_cb;
+   if (res)
+      sgx_tex544_rows_need(sgx_screen(ctx->base.screen), sgx_resource(res));
+}
+
 /* start (or continue) the frame into colour buffer 0; called with the lock
  * held.  zs_cleared: the caller clears all of the depth/stencil buffer, so a
  * render that starts here needn't load it. */
@@ -588,8 +602,7 @@ clear_one(struct pipe_context *pctx, unsigned buffers,
       }
    }
 
-   if (sgx_cbuf(ctx)->texture)
-      sgx_tex544_rows_need(screen, sgx_resource(sgx_cbuf(ctx)->texture));
+   sgx_frame_rows_need(ctx);
    simple_mtx_lock(&screen->lock);
    if (begin_frame(ctx, zs_cleared)) {
       static const float black[4];

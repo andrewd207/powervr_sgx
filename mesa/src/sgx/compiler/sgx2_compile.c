@@ -469,6 +469,7 @@ struct s2_layout {
 /* T0's filters (sgx_tex544.h SGX544_T0_*): LINEAR minified and magnified, and b17-26 of a texture
  * with mipmaps */
 #define S2_DEP_T0_WORD            0u
+#define S2_DEP_T1_WORD            1u /* its size and format */
 #define S2_DEP_T2_WORD            2u /* the texture's address */
 #define S2_DEP_T0_MIN_LINEAR_FLAG BITFIELD_BIT(10)
 #define S2_DEP_T0_MAG_LINEAR_FLAG BITFIELD_BIT(12)
@@ -5876,6 +5877,54 @@ s2_dep_temps_ok(const struct s2_ctx *s, bool f32, bool cube, unsigned lod_regs)
           !o->dep_raw_on && !o->dep_texf32 && !o->dep_state_in_pa;
 }
 
+/* a < b (or a <= b, with le) of two floats, as 0 / ~0 */
+static struct s2_ref
+s2_flt_mask(struct s2_ctx *s, struct s2_ref a, struct s2_ref b, bool le)
+{
+   const struct s2_ref t = s2_vref(s2_new_vreg(s, 1), 0), d = s2_vref(s2_new_vreg(s, 1), 0);
+
+   s2_testmask(s, SGX2_ISA_TEST_ALU_FSUB, le ? SGX2_ISA_TEST_COND_GE : SGX2_ISA_TEST_COND_LT, t,
+               s2_lane0_r(s, le ? b : a), s2_lane0_r(s, le ? a : b));
+   s2_mask_from_fbool(s, d, t);
+   return d;
+}
+
+/* the state of the level a SGX_TEX_LEVEL_STATE read picks: T0, T1 and the address from the unit's */
+static void
+s2_level_state(struct s2_ctx *s, const nir_tex_instr *tex, struct s2_ref st[S2_DEP_T2_WORD + 1])
+{
+   const struct sgx_level_reads *r = &s->c->opts->level_reads[tex->texture_index];
+   const bool reached = tex->backend_flags & SGX_TEX_LEVEL_FLOOR;
+   const float from = !reached ? -0.5f : tex->backend_flags & SGX_TEX_LEVEL_NEXT ? -1.0f : 0.0f;
+   nir_legacy_src ls =
+      nir_legacy_chase_src(&tex->src[nir_tex_instr_src_index(tex, nir_tex_src_min_lod)].src);
+   struct s2_ref lod = s2_vref(s2_new_vreg(s, S2_LANES), 0);
+
+   s2_copy(s, lod, s2_src_comp(s, &ls, 0));
+   st[S2_DEP_T0_WORD] = s2_limm_reg(s, r->t0_min);
+   if (r->t0_mag != r->t0_min) {
+      const struct s2_ref d = s2_vref(s2_new_vreg(s, 1), 0);
+      const struct s2_ref limit = s2_limm_reg(s, fui(r->mag_half ? SGX_LEVEL_MAG_HALF : 0.0f));
+
+      s2_select_mask(s, d, st[S2_DEP_T0_WORD], s2_limm_reg(s, r->t0_mag), s2_flt_mask(s, limit, lod, false));
+      st[S2_DEP_T0_WORD] = d;
+   }
+   st[S2_DEP_T1_WORD] = s2_limm_reg(s, r->t1[0]);
+   st[S2_DEP_T2_WORD] = s2_limm_reg(s, r->at[0]);
+   /* level l from the LOD l + from on (past it, for the nearest) */
+   for (unsigned l = 1; l < r->levels; l++) {
+      const struct s2_ref mask = s2_flt_mask(s, s2_limm_reg(s, fui(l + from)), lod, reached);
+      const struct s2_ref t1 = s2_vref(s2_new_vreg(s, 1), 0), at = s2_vref(s2_new_vreg(s, 1), 0);
+
+      if (r->t1[l] != r->t1[l - 1]) {
+         s2_select_mask(s, t1, s2_limm_reg(s, r->t1[l]), st[S2_DEP_T1_WORD], mask);
+         st[S2_DEP_T1_WORD] = t1;
+      }
+      s2_select_mask(s, at, s2_limm_reg(s, r->at[l]), st[S2_DEP_T2_WORD], mask);
+      st[S2_DEP_T2_WORD] = at;
+   }
+}
+
 static void
 s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
 {
@@ -6034,8 +6083,17 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    /* a read whose state the program makes (an array's layer, a mipmap's level: T0 to T2 of it; T3
     * is the unit's) has it in temporaries, too */
    const int base_i = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
-   bool state_sa = c->opts->dep_state_sa && !vtx && base_i < 0;
-   const bool state_pa = c->opts->dep_state_in_pa && !vtx && base_i < 0;
+   const bool by_level = tex->backend_flags & SGX_TEX_LEVEL_STATE;
+   struct s2_ref level[S2_DEP_T2_WORD + 1];
+
+   if (by_level && (!c->opts->level_reads || !c->opts->level_reads[unit].levels)) {
+      sgx_fail(c, "USSE2: a read of one level of texture unit %u, whose levels are not known", unit);
+      return;
+   }
+   if (by_level)
+      s2_level_state(s, tex, level);
+   bool state_sa = c->opts->dep_state_sa && !vtx && base_i < 0 && !by_level;
+   const bool state_pa = c->opts->dep_state_in_pa && !vtx && base_i < 0 && !by_level;
    unsigned t = 0;
    struct s2_ref state;
 
@@ -6081,11 +6139,32 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       state = s2_vref(t, 0);
    }
    for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !state_sa; k++) {
+      if (by_level && k < S2_DEP_T2_WORD) {
+         s2_copy(s, s2_vref(t, k), level[k]);
+         continue;
+      }
+      if (by_level && k == S2_DEP_T2_WORD) {
+         struct s2_ref base = s2_vref(t, k);
+
+         if (base_i >= 0) {
+            nir_legacy_src bs = nir_legacy_chase_src(&tex->src[base_i].src);
+
+            base = s2_src_comp(s, &bs, k);
+            s->dep_own_units |= BIT(unit);
+         } else {
+            /* (in the state's own register: no other value may stand for the address) */
+            s2_limm(s, base, words[k]);
+            list_last_entry(&s->ins, struct s2_ins, link)->tex_base = unit + 1;
+         }
+         s2_ima32(s, s2_vref(t, k), level[k], s2_limm_reg(s, S2_INT_ONE), base, false);
+         continue;
+      }
       if (base_i >= 0 && k <= S2_DEP_T2_WORD) {
          nir_legacy_src bs = nir_legacy_chase_src(&tex->src[base_i].src);
 
          s2_copy(s, s2_vref(t, k), s2_src_comp(s, &bs, k));
-         s->dep_own_units |= BIT(unit);
+         if (k == S2_DEP_T2_WORD)
+            s->dep_own_units |= BIT(unit);
          continue;
       }
       s2_limm(s, state_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
@@ -6188,14 +6267,15 @@ sgx2_reads_a_cube(const struct sgx_ctx *c, nir_function_impl *impl)
 }
 
 /* Whether a program gives a read its own texture state (nir_tex_src_texture_handle, a 2D array's
- * layer): smp's state operand takes it, and the PDS's samples, whose words are the draw's, do not */
+ * layer, or
+ * SGX_TEX_LEVEL_STATE, a mipmap's level): smp's state operand takes it, and the PDS's samples, whose words are the draw's, do not */
 bool
 sgx2_reads_by_state(nir_function_impl *impl)
 {
    nir_foreach_block (blk, impl)
       nir_foreach_instr (instr, blk)
          if (instr->type == nir_instr_type_tex &&
-             nir_tex_instr_src_index(nir_instr_as_tex(instr), nir_tex_src_texture_handle) >= 0)
+             sgx_tex_own_state(nir_instr_as_tex(instr)))
             return true;
    return false;
 }
@@ -6505,7 +6585,8 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
 
    bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
    /* (a state of its own, a 2D array's layer, is one source more) */
-   const unsigned state_srcs = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0;
+   const unsigned state_srcs = (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0) +
+                               !!(tex->backend_flags & SGX_TEX_LEVEL_STATE);
 
    /* a vertex program's read: texture2D, textureCube or their Lod forms, the explicit-lod smp
     * (usse2-isa.md "0x1c, texture reads in a vertex program"); no shadow compare has run */

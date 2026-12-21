@@ -383,6 +383,8 @@ struct sgx_compile_options {
     * cannot be read this way */
    uint32_t dep_tex_mask;
    const uint32_t (*dep_tex_words)[SGX_DEP_TEX_WORDS];
+   /* the units a program reads a level at a time (SGX_TEX_LEVEL_STATE), of SGX_DEP_TEX_UNITS, or NULL */
+   const struct sgx_level_reads *level_reads;
    /* a probe: every dependent read takes this constant coordinate (loaded by limm into its pa
     * pair, the form that ran) instead of the computed one, to tell the state words from the
     * coordinate copy when a read faults */
@@ -470,6 +472,16 @@ struct sgx_compile_options {
  * picks (sgx_lower_level_reads), and one of those whose LOD is a level's whole number */
 #define SGX_TEX_LEVEL_READ 64
 #define SGX_TEX_WHOLE_LOD  128
+/* a read of one level of its unit (sgx_compile_options.level_reads), the one its min_lod source, a
+ * float, picks: the nearest, the one that LOD has reached (FLOOR), or the next one (FLOOR and NEXT).
+ * The compiler makes the state's words, as bits: NIR's select of them is a float's where the program has
+ * no integers. A texture_handle source's T2 is the address the level's is counted from, else it is the
+ * unit's, in a limm the driver can write again (sgx_shader.tex_base) */
+#define SGX_TEX_LEVEL_STATE 256
+#define SGX_TEX_LEVEL_FLOOR 512
+#define SGX_TEX_LEVEL_NEXT  1024
+/* the greatest LOD that still magnifies, of a unit with mag_half (OpenGL 2.1 3.8.9) */
+#define SGX_LEVEL_MAG_HALF 0.5f
 
 /* a vertex attribute's raw format in PA, unpacked by the shader. Components
  * a format doesn't hold read as 0, 0, 1 (y, z, w) */
@@ -984,18 +996,9 @@ struct sgx_level_reads {
    uint32_t t1[SGX_LEVEL_READS_MAX];  /* its size */
    uint32_t at[SGX_LEVEL_READS_MAX];  /* its bytes from the first level's */
 };
-/* T0, T1 and the byte offset of a level, as raw words */
-struct sgx_level_state {
-   struct nir_def *t0, *t1, *at;
-};
-/* the state of the level that lod (from 0 to the last level, a float) reads, or with a LINEAR mip
- * filter of both: then true, and the second one's weight. whole: lod is a level's number */
-bool sgx_level_pick(struct nir_builder *b, struct nir_def *lod, const struct sgx_level_reads *r,
-                    bool whole, struct sgx_level_state st[2], struct nir_def **weight);
-/* the SGX_TEX_LEVEL_READ samples of 2D textures as reads of single levels, units[u] and words[u] (T0
- * to T3) unit u's. A sample with a state of its own (a 2D array's layer) keeps its T2 as the base */
-bool sgx_lower_level_reads(struct nir_shader *s, const struct sgx_level_reads *units,
-                           const uint32_t (*words)[SGX_DEP_TEX_WORDS], unsigned n);
+/* the SGX_TEX_LEVEL_READ samples of 2D textures as reads of single levels, units[u] unit u's.
+ * A sample with a state of its own (a 2D array's layer) keeps its T2 as the base */
+bool sgx_lower_level_reads(struct nir_shader *s, const struct sgx_level_reads *units, unsigned n);
 
 /* GLSL 1.30's texture functions on what smp has: textureGrad as an
  * explicit LOD, the Offset variants and rectangle textures through the

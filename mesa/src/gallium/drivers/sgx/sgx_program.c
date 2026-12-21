@@ -6900,8 +6900,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       NIR_PASS(_, nir, lower_tex_state_room);
    }
    if (opts.usse2)
-      NIR_PASS(_, nir, sgx_lower_level_reads, ctx->usse2_spec.level_reads, ctx->usse2_spec.tex,
-               SGX_SPEC_TEX_UNITS);
+      NIR_PASS(_, nir, sgx_lower_level_reads, ctx->usse2_spec.level_reads, SGX_SPEC_TEX_UNITS);
    /* a shadow compare is the sampler's: the sample marked SGX_TEX_PCF (the
     * compiler's .pcf), its reference clamped where GL clamps it, the view's
     * swizzle on the result; then a LINEAR sampler's four taps.  After
@@ -7260,6 +7259,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          }
          opts.dep_tex_mask = ctx->usse2_spec.tex_mask;
          opts.dep_tex_words = (const uint32_t(*)[SGX_DEP_TEX_WORDS])ctx->usse2_spec.tex;
+         opts.level_reads = ctx->usse2_spec.level_reads;
       }
       opts.f16 = opts.fs_mediump = false;
       opts.f16_samples = opts.dep_f16_samples = false;

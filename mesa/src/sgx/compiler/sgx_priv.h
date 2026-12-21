@@ -339,6 +339,13 @@ struct nir_tex_instr *sgx2_pds_merge_pick(const struct sgx_ctx *c, struct nir_fu
 bool sgx2_two_reads_in_arithmetic(const struct sgx_ctx *c, struct nir_function_impl *impl);
 bool sgx2_reads_a_cube(const struct sgx_ctx *c, struct nir_function_impl *impl);
 bool sgx2_reads_by_state(struct nir_function_impl *impl);
+/* a read whose texture state is the program's, not the draw's */
+static inline bool
+sgx_tex_own_state(const nir_tex_instr *tex)
+{
+   return nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+          (tex->backend_flags & SGX_TEX_LEVEL_STATE);
+}
 bool sgx2_sample_beside_varyings(const struct sgx_ctx *c, struct nir_function_impl *impl);
 int sgx_finish_program(struct sgx_ctx *c, struct sgx_shader *out);
 /* the uniform component numbers that name a hoisted value (sgx2_hoist_uniforms): value j is

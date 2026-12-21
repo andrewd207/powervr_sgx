@@ -4295,7 +4295,7 @@ sample_only_load(struct sgx_ctx *c, nir_intrinsic_instr *ld, unsigned comps)
       if (t->op != nir_texop_tex ||
           (t->backend_flags & (SGX_TEX_PLANAR | SGX_TEX_PCF | SGX_TEX_DERIV)) ||
           nir_tex_instr_src_index(t, nir_tex_src_comparator) >= 0 ||
-          nir_tex_instr_src_index(t, nir_tex_src_texture_handle) >= 0 ||
+          sgx_tex_own_state(t) ||
           ci < 0 || u != &t->src[ci].src ||
           nir_tex_instr_src_index(t, nir_tex_src_bias) >= 0 ||
           nir_tex_instr_src_index(t, nir_tex_src_projector) >= 0 ||

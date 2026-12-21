@@ -668,62 +668,16 @@ sgx_lower_slices_fs(nir_shader *fs, const struct sgx_slices *units, unsigned n)
    return nir_shader_tex_pass(fs, lower_slices, nir_metadata_control_flow, &sd);
 }
 
-/* v[l] of the greatest level l whose first LOD, l + from, lod has reached (past: has passed), v[0]
- * below them all */
-static nir_def *
-level_word(nir_builder *b, nir_def *lod, const uint32_t *v, unsigned levels, float from, bool past)
-{
-   nir_def *r = nir_imm_int(b, v[0]);
-
-   for (unsigned l = 1; l < levels; l++) {
-      if (v[l] == v[l - 1])
-         continue;
-      nir_def *at = nir_imm_float(b, l + from);
-
-      r = nir_bcsel(b, past ? nir_flt(b, at, lod) : nir_fge(b, lod, at), nir_imm_int(b, v[l]), r);
-   }
-   return r;
-}
-
-bool
-sgx_level_pick(nir_builder *b, nir_def *lod, const struct sgx_level_reads *r, bool whole,
-               struct sgx_level_state st[2], nir_def **weight)
-{
-   const bool two = r->mip_linear && !whole && r->levels > 1;
-   nir_def *magnified = nir_imm_float(b, r->mag_half ? 0.5f : 0.0f);
-   nir_def *t0 = r->t0_mag == r->t0_min
-                    ? nir_imm_int(b, r->t0_min)
-                    : nir_bcsel(b, nir_flt(b, magnified, lod), nir_imm_int(b, r->t0_min),
-                                nir_imm_int(b, r->t0_mag));
-
-   assert(r->levels && r->levels <= SGX_LEVEL_READS_MAX);
-   /* (magnified up to 0.5: level 0 alone) */
-   if (two && r->mag_half)
-      lod = nir_bcsel(b, nir_flt(b, magnified, lod), lod, nir_imm_float(b, 0.0f));
-   for (unsigned k = 0; k < (two ? 2 : 1); k++) {
-      /* the level the LOD has reached, and the next one; or the nearest, level l past l - 0.5 */
-      const float from = two ? 0.0f - k : -0.5f;
-
-      st[k].t0 = t0;
-      st[k].t1 = level_word(b, lod, r->t1, r->levels, from, !two);
-      st[k].at = level_word(b, lod, r->at, r->levels, from, !two);
-   }
-   if (two)
-      *weight = nir_ffract(b, lod);
-   return two;
-}
-
 struct level_reads_data {
    const struct sgx_level_reads *units;
-   const uint32_t (*words)[SGX_DEP_TEX_WORDS];
    unsigned n;
 };
 
-/* the texel of the level whose state is st, with no LOD: the texture has that one level */
+/* the texel of the level lod picks (SGX_TEX_LEVEL_STATE and how), or of a layer's at st */
 static nir_def *
-level_texel(nir_builder *b, const nir_tex_instr *tex, const struct sgx_level_state *st)
+level_texel(nir_builder *b, const nir_tex_instr *tex, nir_def *lod, uint32_t how, nir_def *st)
 {
-   nir_tex_instr *t = nir_tex_instr_create(b->shader, 2);
+   nir_tex_instr *t = nir_tex_instr_create(b->shader, st ? 3 : 2);
 
    t->op = nir_texop_tex;
    t->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -731,11 +685,12 @@ level_texel(nir_builder *b, const nir_tex_instr *tex, const struct sgx_level_sta
    t->dest_type = tex->dest_type;
    t->texture_index = tex->texture_index;
    t->sampler_index = tex->sampler_index;
+   t->backend_flags = SGX_TEX_LEVEL_STATE | how;
    t->src[0] = nir_tex_src_for_ssa(
       nir_tex_src_coord, tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa);
-   /* (T3 is the unit's, which the compiler takes from its words) */
-   t->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
-                                   nir_vec4(b, st->t0, st->t1, st->at, nir_imm_int(b, 0)));
+   t->src[1] = nir_tex_src_for_ssa(nir_tex_src_min_lod, lod);
+   if (st)
+      t->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, st);
    nir_def_init(&t->instr, &t->def, tex->def.num_components, tex->def.bit_size);
    nir_builder_instr_insert(b, &t->instr);
    return &t->def;
@@ -753,34 +708,31 @@ lower_level_read(nir_builder *b, nir_tex_instr *tex, void *data)
        !d->units[u].levels || tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
        tex->is_shadow || tex->coord_components != 2 || li < 0 || tex->num_srcs != (si < 0 ? 2 : 3))
       return false;
-   struct sgx_level_reads r = d->units[u];
-   struct sgx_level_state st[2];
-   nir_def *weight = NULL;
+   const struct sgx_level_reads *r = &d->units[u];
+   const bool two = r->mip_linear && !(tex->backend_flags & SGX_TEX_WHOLE_LOD) && r->levels > 1;
+   nir_def *st = si < 0 ? NULL : tex->src[si].src.ssa;
 
    b->cursor = nir_before_instr(&tex->instr);
-   /* the levels' addresses; an array's layer's is known to the program alone, and added there */
-   for (unsigned l = 0; si < 0 && l < r.levels; l++)
-      r.at[l] += d->words[u][SGX_DEP_TEX_BASE_WORD];
-   const bool two = sgx_level_pick(b, nir_f2f32(b, tex->src[li].src.ssa), &r,
-                                   tex->backend_flags & SGX_TEX_WHOLE_LOD, st, &weight);
+   nir_def *lod = nir_f2f32(b, tex->src[li].src.ssa);
 
-   for (unsigned k = 0; si >= 0 && k < (two ? 2 : 1); k++)
-      st[k].at = nir_iadd(b, nir_channel(b, tex->src[si].src.ssa, SGX_DEP_TEX_BASE_WORD), st[k].at);
-   nir_def *texel = level_texel(b, tex, &st[0]);
+   /* (magnified up to 0.5: level 0 alone) */
+   if (two && r->mag_half)
+      lod = nir_bcsel(b, nir_flt(b, nir_imm_float(b, SGX_LEVEL_MAG_HALF), lod), lod,
+                      nir_imm_float(b, 0.0f));
+   nir_def *texel = level_texel(b, tex, lod, two ? SGX_TEX_LEVEL_FLOOR : 0, st);
 
    if (two)
-      texel = nir_flrp(b, texel, level_texel(b, tex, &st[1]),
-                       nir_f2fN(b, nir_replicate(b, weight, texel->num_components),
+      texel = nir_flrp(b, texel, level_texel(b, tex, lod, SGX_TEX_LEVEL_FLOOR | SGX_TEX_LEVEL_NEXT, st),
+                       nir_f2fN(b, nir_replicate(b, nir_ffract(b, lod), texel->num_components),
                                 texel->bit_size));
    nir_def_replace(&tex->def, texel);
    return true;
 }
 
 bool
-sgx_lower_level_reads(nir_shader *s, const struct sgx_level_reads *units,
-                      const uint32_t (*words)[SGX_DEP_TEX_WORDS], unsigned n)
+sgx_lower_level_reads(nir_shader *s, const struct sgx_level_reads *units, unsigned n)
 {
-   struct level_reads_data d = {units, words, n};
+   struct level_reads_data d = {units, n};
 
    return nir_shader_tex_pass(s, lower_level_read, nir_metadata_control_flow, &d);
 }

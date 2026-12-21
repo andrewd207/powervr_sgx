@@ -273,6 +273,8 @@ class sgx2_compile_test : public ::testing::Test {
       extra_opts.spill = true;
    }
 
+   void level_read(bool mip_linear, bool mag_half);
+
    /* a new pixel program, the last one freed (a test that compiles several) */
    void start_fragment()
    {
@@ -1046,103 +1048,83 @@ TEST_F(sgx2_compile_test, slices_of_a_mipmap)
    }
 }
 
-/* a mipmap read a level at a time: the level and the weight against OpenGL's (ES 3.0 3.8.10), the
- * filter against the magnification's limit */
-TEST_F(sgx2_compile_test, level_reads_pick_the_level)
+/* A read of one level of a mipmap (sgx_lower_level_reads, SGX_TEX_LEVEL_STATE), by its LOD in the
+ * varying's z. tools/usc/tests/levels/check.sh runs the words in the simulator and compares the state
+ * each smp gets with this table, so it holds the patterns a select made of float arithmetic breaks:
+ * denormals and NaNs */
+static const uint32_t level_words[1][SGX_DEP_TEX_WORDS] = {{0x07f80400, 0x0c03e038, 0x10000, 0x2000}};
+static const struct sgx_level_reads level_table = {
+   .levels = 6,
+   .t0_mag = 0xffc00001,
+   .t0_min = 0x07fe1400,
+   .t1 = {0x0c03e038, 0x0c01e01b, 0x0c00e00d, 0x0c006006, 0x7f900001, 0x00000001},
+   .at = {0, 0x4000, 0x5000, 0x5400, 0x7fc00040, 0x5550},
+};
+
+void
+sgx2_compile_test::level_read(bool mip_linear, bool mag_half)
 {
-   unsigned wrong = 0, picks = 0;
+   static struct sgx_level_reads r;
+   const unsigned want = mip_linear ? 2 : 1;
 
-   b.constant_fold_alu = true;
-   for (unsigned form = 0; form < 8; form++) {
-      struct sgx_level_reads r = {};
+   driver_options();
+   r = level_table;
+   r.mip_linear = mip_linear;
+   r.mag_half = mag_half;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = level_words;
+   extra_opts.level_reads = &r;
+   nir_def *v = nir_load_var(&b, varying("v", 3, VARYING_SLOT_VAR0));
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
 
-      r.levels = 6;
-      r.mip_linear = form & 1;
-      r.mag_half = form & 2;
-      r.t0_mag = 1;
-      r.t0_min = 2;
-      for (unsigned l = 0; l < r.levels; l++) {
-         r.t1[l] = 0x0c00000cu + l;
-         r.at[l] = 0x4000 * l;
-      }
-      for (int i = 0; i <= 80; i++) {
-         const float lod = i / 16.0f;
-         const bool whole = form & 4, two = r.mip_linear && !whole;
-         struct sgx_level_state st[2] = {};
-         nir_def *weight = NULL;
-         const float limit = r.mag_half ? 0.5f : 0.0f;
-         const float used = two && lod <= limit ? 0.0f : lod;
-         const unsigned near = two ? (unsigned)floorf(used)
-                                   : lod <= 0.5f ? 0 : (unsigned)ceilf(lod + 0.5f) - 1;
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, v, 2));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, v, 2));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   colour(&tex->def);
+   /* (a sample without the mark is left) */
+   ASSERT_FALSE(sgx_lower_level_reads(b.shader, &r, 1));
+   tex->backend_flags = SGX_TEX_LEVEL_READ;
+   ASSERT_TRUE(sgx_lower_level_reads(b.shader, &r, 1));
+   ASSERT_TRUE(compile()) << out.log;
+   const std::string t = text();
+   unsigned reads = 0, bases = 0;
 
-         EXPECT_EQ(sgx_level_pick(&b, nir_imm_float(&b, lod), &r, whole, st, &weight), two);
-         ASSERT_TRUE(nir_def_is_const(st[0].t1) && nir_def_is_const(st[0].at) && nir_def_is_const(st[0].t0));
-         picks++;
-         wrong += nir_scalar_as_uint(nir_get_scalar(st[0].t0, 0)) != (lod > limit ? r.t0_min : r.t0_mag) ||
-                  nir_scalar_as_uint(nir_get_scalar(st[0].t1, 0)) != r.t1[near] ||
-                  nir_scalar_as_uint(nir_get_scalar(st[0].at, 0)) != r.at[near];
-         if (!two)
-            continue;
-         const unsigned next = MIN2(near + 1, r.levels - 1u);
-
-         wrong += nir_scalar_as_uint(nir_get_scalar(st[1].t1, 0)) != r.t1[next] ||
-                  nir_scalar_as_uint(nir_get_scalar(st[1].at, 0)) != r.at[next] ||
-                  nir_scalar_as_float(nir_get_scalar(weight, 0)) != used - floorf(used);
-      }
-   }
-   b.constant_fold_alu = false;
-   EXPECT_EQ(picks, 8u * 81u);
-   EXPECT_EQ(wrong, 0u);
+   for (size_t p = 0; (p = t.find("smp.2d", p)) != std::string::npos; p++)
+      reads++;
+   for (size_t p = 0; (p = t.find("#65536\n", p)) != std::string::npos; p++)
+      bases++;
+   EXPECT_EQ(reads, want) << t;
+   /* each read has the unit's address in a limm the driver can write again, and nowhere else */
+   EXPECT_EQ(out.dep_tex_read, 1u);
+   EXPECT_EQ(out.tex_own_units, 0u);
+   EXPECT_EQ(out.tex_base_units, 1u);
+   EXPECT_EQ(out.n_tex_base, want);
+   EXPECT_EQ(bases, want) << t;
 }
 
-/* ... and the program: one read of the nearest level, or two mixed, with the state in temporaries,
- * no LOD, and the unit's address its own; a sample without the mark is left */
-TEST_F(sgx2_compile_test, level_reads_compile)
+TEST_F(sgx2_compile_test, level_read_nearest)
 {
-   static const uint32_t words[1][SGX_DEP_TEX_WORDS] = {{0x07f80400, 0x0c03e038, 0x10000, 0x2000}};
+   level_read(false, false);
+}
 
-   for (unsigned form = 0; form < 3; form++) {
-      struct sgx_level_reads r = {};
+TEST_F(sgx2_compile_test, level_read_nearest_half)
+{
+   level_read(false, true);
+}
 
-      start_fragment();
-      driver_options();
-      extra_opts.dep_tex_mask = 1;
-      extra_opts.dep_tex_words = words;
-      r.levels = 6;
-      r.mip_linear = form == 1;
-      r.t0_mag = 0x07fe0000;
-      r.t0_min = 0x07fe1400;
-      for (unsigned l = 0; l < r.levels; l++) {
-         r.t1[l] = 0x0c000000u + l;
-         r.at[l] = 0x4000 * l;
-      }
-      nir_def *v = nir_load_var(&b, varying("v", 3, VARYING_SLOT_VAR0));
-      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+TEST_F(sgx2_compile_test, level_read_linear)
+{
+   level_read(true, false);
+}
 
-      tex->op = nir_texop_txl;
-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-      tex->coord_components = 2;
-      tex->dest_type = nir_type_float32;
-      tex->backend_flags = form == 2 ? 0 : SGX_TEX_LEVEL_READ;
-      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, v, 2));
-      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, v, 2));
-      nir_def_init(&tex->instr, &tex->def, 4, 32);
-      nir_builder_instr_insert(&b, &tex->instr);
-      colour(&tex->def);
-      ASSERT_EQ(sgx_lower_level_reads(b.shader, &r, words, 1), form != 2);
-      if (form == 2)
-         continue;
-      ASSERT_TRUE(compile()) << "form " << form << ": " << out.log;
-      std::string t = text();
-      unsigned reads = 0;
-
-      for (size_t p = 0; (p = t.find("smp.2d", p)) != std::string::npos; p++)
-         reads++;
-      EXPECT_EQ(reads, form ? 2u : 1u) << t;
-      EXPECT_EQ(out.dep_tex_read, 1u);
-      EXPECT_EQ(out.tex_own_units, 1u);
-      EXPECT_EQ(out.tex_base_units, 0u);
-   }
+TEST_F(sgx2_compile_test, level_read_linear_half)
+{
+   level_read(true, true);
 }
 
 /* a colour mask keeping green and alpha, no blending: the products are the colour and

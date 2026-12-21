@@ -50,6 +50,8 @@
  *             indices out of the array; uarrdraws: 600 draws a frame with new values each
  *   skinN     ms a frame of 6144 vertices, each moved by four of N bones (rigidN: by one)
  *   depthonly a framebuffer of a depth texture alone (a shadow map), then sampled
+ *   fborows   framebuffers of depth and stencil alone, and targets first written by an upload, a copy or a
+ *             blit: what a render writes into them, and what it leaves
  *   manydraws eight frames of 12000 draws, each with its own texture state and constant
  *   edgeflag  glEdgeFlag: an outline without the edge that is flagged off (not done by the driver)
  *   derivs    dFdx, dFdy and fwidth of computed values, the same in every pixel of two triangles
@@ -234,6 +236,12 @@
    X(void, glGetQueryObjectuiv, (GLuint, GLenum, GLuint *))                                    \
    X(void, glFlush, (void))                                                                    \
    X(void, glDisable, (GLenum))                                                                \
+   X(void, glCopyTexSubImage2D, (GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei))  \
+   X(void, glDrawBuffer, (GLenum))                                                              \
+   X(void, glGenerateMipmap, (GLenum))                                                          \
+   X(void, glReadBuffer, (GLenum))                                                              \
+   X(void, glRenderbufferStorage, (GLenum, GLenum, GLsizei, GLsizei))                           \
+   X(void, glScissor, (GLint, GLint, GLsizei, GLsizei))                                         \
    X(void, glDepthFunc, (GLenum))                                                              \
    X(void, glDepthMask, (GLboolean))                                                           \
    X(void, glClearDepth, (GLdouble))                                                           \
@@ -4364,6 +4372,213 @@ case_skin(const char *what, unsigned bones, int weights)
    return 1;
 }
 
+/* Framebuffers and textures whose rows, which a render writes, are made when something needs them:
+ * depth or stencil alone, and targets first written by an upload, a copy or a blit. Each step leaves
+ * one colour in the left half and another in the right, or says which it is not. */
+#define G21_ROWS_LARGE 128
+#define G21_ROWS_REF   1
+#define G21_ROWS_MASK  0xff
+
+enum { ROWS_RED, ROWS_GREEN, ROWS_BLUE, ROWS_YELLOW };
+static const unsigned char rows_colour[][G21_CHANNELS] = {
+   {G21_FULL, 0, 0, G21_FULL}, {0, G21_FULL, 0, G21_FULL}, {0, 0, G21_FULL, G21_FULL},
+   {G21_FULL, G21_FULL, 0, G21_FULL}};
+
+static void
+rows_expect(const char *step, unsigned size, unsigned left, unsigned right)
+{
+   static unsigned char px[G21_ROWS_LARGE * G21_ROWS_LARGE][G21_CHANNELS];
+   unsigned wrong[2] = {0, 0};
+
+   p_glReadPixels(0, 0, size, size, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned i = 0; i < size * size; i++) {
+      const unsigned half = i % size >= size / 2;
+
+      wrong[half] += memcmp(px[i], rows_colour[half ? right : left], 3) != 0;
+   }
+   if (wrong[0] || wrong[1]) {
+      printf("fborows %s: %u pixels wrong at the left, %u at the right (of %u)\n", step, wrong[0],
+             wrong[1], size * size / 2);
+      bad_cells++;
+   }
+}
+
+static void
+rows_quad(unsigned colour, float z, float right)
+{
+   const unsigned char *c = rows_colour[colour];
+
+   p_glColor3f(c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f);
+   p_glBegin(GL_QUADS);
+   p_glVertex3f(-1, -1, z), p_glVertex3f(right, -1, z), p_glVertex3f(right, 1, z), p_glVertex3f(-1, 1, z);
+   p_glEnd();
+}
+
+static void
+rows_clear_right(unsigned size, unsigned colour)
+{
+   const unsigned char *c = rows_colour[colour];
+
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(size / 2, 0, size / 2, size);
+   p_glClearColor(c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDisable(GL_SCISSOR_TEST);
+}
+
+/* a texture of one colour, or of nothing yet (colour negative) */
+static GLuint
+rows_texture(unsigned size, int colour)
+{
+   static unsigned char t[G21_ROWS_LARGE * G21_ROWS_LARGE][G21_CHANNELS];
+   GLuint tex;
+
+   for (unsigned i = 0; colour >= 0 && i < size * size; i++)
+      memcpy(t[i], rows_colour[colour], G21_CHANNELS);
+   p_glGenTextures(1, &tex);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                  colour >= 0 ? t : NULL);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   return tex;
+}
+
+/* a framebuffer of a colour texture (0: none) and a depth and stencil buffer (0: none) */
+static int
+rows_fbo(unsigned size, GLuint tex, GLuint zs)
+{
+   GLuint fbo;
+
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   if (tex)
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+   if (zs) {
+      p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, zs);
+      p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, zs);
+   }
+   p_glDrawBuffer(tex ? GL_COLOR_ATTACHMENT0 : GL_NONE);
+   p_glReadBuffer(tex ? GL_COLOR_ATTACHMENT0 : GL_NONE);
+   p_glViewport(0, 0, size, size);
+   if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      printf("fborows: no framebuffer of %s%s\n", tex ? "colour " : "", zs ? "depth and stencil" : "");
+      return 0;
+   }
+   return 1;
+}
+
+static int
+case_fborows(void)
+{
+   GLuint tex;
+
+   /* what is drawn into depth and stencil alone counts in a later framebuffer with a colour; the
+    * second size makes the private colour buffer again */
+   for (unsigned size = G21_SIZE_PX; size <= G21_ROWS_LARGE; size *= 2) {
+      GLuint zs, q[2], passed[2] = {0, 0};
+
+      p_glGenRenderbuffers(1, &zs);
+      p_glBindRenderbuffer(GL_RENDERBUFFER, zs);
+      p_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, size, size);
+      if (!rows_fbo(size, 0, zs))
+         return 0;
+      p_glClearDepth(1);
+      p_glClearStencil(0);
+      p_glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+      p_glEnable(GL_STENCIL_TEST);
+      p_glStencilFunc(GL_ALWAYS, G21_ROWS_REF, G21_ROWS_MASK);
+      p_glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+      rows_quad(ROWS_RED, 0.5f, 0);
+      p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+      if (!rows_fbo(size, rows_texture(size, ROWS_BLUE), zs))
+         return 0;
+      p_glStencilFunc(GL_EQUAL, G21_ROWS_REF, G21_ROWS_MASK);
+      rows_quad(ROWS_GREEN, 0, 1);
+      p_glDisable(GL_STENCIL_TEST);
+      rows_expect("stencil alone", size, ROWS_GREEN, ROWS_BLUE);
+
+      if (!rows_fbo(size, 0, zs))
+         return 0;
+      p_glClear(GL_DEPTH_BUFFER_BIT);
+      p_glEnable(GL_DEPTH_TEST);
+      p_glDepthFunc(GL_LESS);
+      p_glGenQueries(2, q);
+      p_glBeginQuery(GL_SAMPLES_PASSED, q[0]);
+      rows_quad(ROWS_RED, -0.5f, 0);
+      p_glEndQuery(GL_SAMPLES_PASSED);
+      p_glBeginQuery(GL_SAMPLES_PASSED, q[1]);
+      rows_quad(ROWS_RED, 0, 0);
+      p_glEndQuery(GL_SAMPLES_PASSED);
+      if (!rows_fbo(size, rows_texture(size, ROWS_BLUE), zs))
+         return 0;
+      rows_quad(ROWS_YELLOW, 0, 1);
+      p_glDisable(GL_DEPTH_TEST);
+      rows_expect("depth alone", size, ROWS_BLUE, ROWS_YELLOW);
+      for (unsigned i = 0; i < 2; i++)
+         p_glGetQueryObjectuiv(q[i], GL_QUERY_RESULT, &passed[i]);
+      if (!passed[0] || passed[1]) {
+         printf("fborows depth alone: queries of a visible and a hidden quad gave %u and %u\n",
+                passed[0], passed[1]);
+         bad_cells++;
+      }
+   }
+
+   /* attached and read, never drawn into; then drawn into in part */
+   if (!rows_fbo(G21_SIZE_PX, rows_texture(G21_SIZE_PX, ROWS_RED), 0))
+      return 0;
+   rows_expect("uploaded, never drawn", G21_SIZE_PX, ROWS_RED, ROWS_RED);
+   rows_clear_right(G21_SIZE_PX, ROWS_GREEN);
+   rows_expect("uploaded, then drawn", G21_SIZE_PX, ROWS_RED, ROWS_GREEN);
+
+   /* that one copied, by a texture copy and by a blit, into textures nothing was drawn into: their
+    * own rows are not there yet. Then a part drawn into each */
+   for (unsigned blit = 0; blit < 2; blit++) {
+      GLint from = 0;
+
+      if (!rows_fbo(G21_SIZE_PX, rows_texture(G21_SIZE_PX, ROWS_RED), 0))
+         return 0;
+      rows_clear_right(G21_SIZE_PX, ROWS_GREEN);
+      p_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &from);
+      tex = rows_texture(G21_SIZE_PX, -1);
+      if (!blit)
+         p_glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, G21_SIZE_PX, G21_SIZE_PX);
+      if (!rows_fbo(G21_SIZE_PX, tex, 0))
+         return 0;
+      if (blit) {
+         p_glBindFramebuffer(GL_READ_FRAMEBUFFER, from);
+         p_glBlitFramebuffer(0, 0, G21_SIZE_PX, G21_SIZE_PX, 0, 0, G21_SIZE_PX, G21_SIZE_PX,
+                             GL_COLOR_BUFFER_BIT, GL_NEAREST);
+         p_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &from);
+         p_glBindFramebuffer(GL_READ_FRAMEBUFFER, from);
+      }
+      rows_expect(blit ? "blitted to" : "copied to", G21_SIZE_PX, ROWS_RED, ROWS_GREEN);
+      rows_clear_right(G21_SIZE_PX, ROWS_YELLOW);
+      rows_expect(blit ? "blitted to, then drawn" : "copied to, then drawn", G21_SIZE_PX, ROWS_RED,
+                  ROWS_YELLOW);
+   }
+
+   /* mipmaps generated from an upload, sampled at level 1 */
+   tex = rows_texture(G21_SIZE_PX, ROWS_YELLOW);
+   p_glGenerateMipmap(GL_TEXTURE_2D);
+   if (!rows_fbo(G21_SIZE_PX, rows_texture(G21_SIZE_PX, ROWS_BLUE), 0))
+      return 0;
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glEnable(GL_TEXTURE_2D);
+   p_glColor3f(1, 1, 1);
+   p_glBegin(GL_QUADS);
+   p_glTexCoord2f(0, 0), p_glVertex2f(-1, -1), p_glTexCoord2f(1, 0), p_glVertex2f(0, -1);
+   p_glTexCoord2f(1, 2), p_glVertex2f(0, 1), p_glTexCoord2f(0, 2), p_glVertex2f(-1, 1);
+   p_glEnd();
+   p_glDisable(GL_TEXTURE_2D);
+   rows_expect("mipmaps of an upload", G21_SIZE_PX, ROWS_YELLOW, ROWS_BLUE);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, G21_SIZE_PX, G21_SIZE_PX);
+   return 1;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -4403,6 +4618,10 @@ main(int argc, char **argv)
       ran = case_msaa(atoi(c + strlen("msaa")));
    else if (!strcmp(c, "pounits"))
       ran = case_pounits();
+   else if (!strcmp(c, "depthonly"))
+      ran = case_depthonly();
+   else if (!strcmp(c, "fborows"))
+      ran = case_fborows();
    else if (!strcmp(c, "polyoffset"))
       ran = case_polyoffset();
    else if (!strcmp(c, "vtf"))
@@ -4465,8 +4684,6 @@ main(int argc, char **argv)
       ran = case_skin(c, atoi(c + 5), 0);
    else if (!strcmp(c, "attribs"))
       ran = case_attribs();
-   else if (!strcmp(c, "depthonly"))
-      ran = case_depthonly();
    else if (!strcmp(c, "manydraws"))
       ran = case_manydraws();
    else if (!strcmp(c, "edgeflag"))
@@ -4493,7 +4710,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
-                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps attribs uarr21 uarrfs21 uarrmany uarrwild65 uarrdraws skin21 rigid21 depthonly manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord\n");
+                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps attribs uarr21 uarrfs21 uarrmany uarrwild65 uarrdraws skin21 rigid21 depthonly fborows manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }
    err = p_glGetError();

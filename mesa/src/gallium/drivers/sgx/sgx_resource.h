@@ -158,6 +158,11 @@ struct sgx_resource {
    /* a depth texture's CPU copy brought up from zls by a map, which its
     * sampled copy doesn't have yet (sgx_resource_zls_for_sampling) */
    bool zls_unsampled;
+   /* its sampled copy was made straight from zls (SGX_DEPTH_COPY): it has what the CPU copy, as long as
+    * zls_stored is set, doesn't */
+   bool zls_sampled;
+   /* the kick that stores into zls (use_seq is also that of one that only reads it) */
+   uint32_t zls_seq;
    /* its depth and stencil are undefined since the last render into it
     * (invalidate_resource): the next render loads neither, and the one being
     * recorded, if nothing more is drawn, doesn't store them */
@@ -231,6 +236,24 @@ bool sgx_resource_zls_recount(struct sgx_resource *res, unsigned from,
  * sampled copy */
 void sgx_resource_zls_for_sampling(struct sgx_context *ctx,
                                    struct sgx_resource *res);
+
+/* SGX_DEPTH_RAW, a probe: the ZLS buffer of a depth texture as the linear 8888 image it is, for a
+ * program that works the address of a pixel's depth out itself. A block of 32 x 32 pixels is 1024
+ * words in a row, so the image is 1024 or 2048 texels wide (SGX_DEPTH_RAW's value). False with the
+ * switch off, or for a texture that has no such buffer. */
+struct sgx_zls_image {
+   uint32_t va;
+   unsigned w, h; /* texels; the rows follow each other without a gap */
+};
+bool sgx_resource_zls_image(const struct sgx_resource *res, struct sgx_zls_image *img);
+
+/* whether the depth res holds is newest in its ZLS buffer, and its image can be read: *d but for the
+ * wraps, *va; *flat: it is one value all over, at *va. The render that stores it is submitted. */
+bool sgx_resource_depth_inplace(struct sgx_context *ctx, struct sgx_resource *res,
+                                struct sgx_depth_inplace *d, uint32_t *va, bool *flat);
+/* SGX_DEPTH_PCF: a LINEAR depth texture is filtered, a compared one as four compares (sgx_program.c
+ * lower_depth_taps) */
+bool sgx_depth_taps_on(void);
 
 /* brings res->cube0 up to date with level 0 (sgx_tex_words samples it) */
 bool sgx_resource_cube0(struct sgx_context *ctx, struct sgx_resource *res);

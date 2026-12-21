@@ -52,6 +52,10 @@ void sgx_vs_probe_fini(struct sgx_context *ctx);
 /* whether a USSE2 pixel program may discard (SGX_DISCARD) */
 bool sgx_usse2_discard_on(void);
 
+/* whether the draw with pixel program so reads unit's texture, a rendered depth one, where it was rendered:
+ * ctx->inplace[unit] and its address (sgx_resource_depth_inplace). Its render is submitted */
+bool sgx_depth_unit_inplace(struct sgx_context *ctx, struct sgx_pipe_shader *so, unsigned unit);
+
 /* the texture units a shader, of either stage, samples (all, when it isn't known) */
 uint32_t sgx_fs_textures_used(const struct sgx_pipe_shader *fs);
 

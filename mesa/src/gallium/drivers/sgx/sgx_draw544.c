@@ -355,6 +355,39 @@ sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsign
       res = sgx_resource(p);
       pitch = linear_rt_pitch(p, res);
    }
+   struct sgx_zls_image img;
+
+   if (!why && view->target == PIPE_TEXTURE_2D && sgx_resource_zls_image(res, &img)) {
+      static bool logged;
+
+      if (!sgx544_tex_target_words(PIPE_FORMAT_B8G8R8A8_UNORM, img.w, img.h, img.va, img.w, tex)) {
+         *whyp = "its stored depth has no texture word";
+         return false;
+      }
+      if (!logged)
+         fprintf(stderr, "sgx: SGX544: %ux%u %s: its stored depth sampled as a %ux%u image (SGX_DEPTH_RAW): "
+                         "T0 %08x T1 %08x T2 %08x T3 %08x\n",
+                 p->width0, p->height0, util_format_short_name(p->format), img.w, img.h, tex[0], tex[1],
+                 tex[2], tex[3]);
+      logged = true;
+      *read = SGX544_READ_BO;
+      *whyp = NULL;
+      return true;
+   }
+   if (!why && !vs && unit < SGX_SPEC_TEX_UNITS && (ctx->inplace_units >> unit & 1)) {
+      /* its stored depth, submitted before this draw: the program works the address out */
+      const bool flat = ctx->inplace_flat >> unit & 1;
+      const unsigned iw = flat ? SGX_DEPTH_FLAT_SIDE : ctx->inplace[unit].image[0];
+      const unsigned ih = flat ? SGX_DEPTH_FLAT_SIDE : ctx->inplace[unit].image[1];
+
+      if (!sgx544_tex_target_words(PIPE_FORMAT_B8G8R8A8_UNORM, iw, ih, ctx->inplace_va[unit], iw, tex)) {
+         *whyp = "its stored depth has no texture word";
+         return false;
+      }
+      *read = SGX544_READ_BO;
+      *whyp = NULL;
+      return true;
+   }
    struct sgx_slices slices;
 
    if (!why && view->target == PIPE_TEXTURE_3D && sgx_tex544_slices(p, &slices)) {
@@ -1165,6 +1198,15 @@ sgx_draw544_vbo(struct sgx_context *ctx, const struct pipe_draw_info *info,
    struct sgx_pipe_shader *bound_fs = ctx->fs;
    struct sgx_pipe_shader *fs = sgx_usse2_specialize_fs(ctx, bound_fs);
 
+   if (!fs && ctx->inplace_units && bound_fs->nir) {
+      /* a program too large with the addresses worked out in it: from the sampled copies, as before */
+      uint32_t units = ctx->inplace_units;
+
+      ctx->inplace_units = 0;
+      u_foreach_bit (u, units)
+         sgx_resource_zls_for_sampling(ctx, sgx_resource(ctx->views[u]->texture));
+      fs = sgx_usse2_specialize_fs(ctx, bound_fs);
+   }
    if (fs)
       ctx->fs = fs;
    bool made = fs && sgx_usse2_specialize(ctx, ctx->vs);

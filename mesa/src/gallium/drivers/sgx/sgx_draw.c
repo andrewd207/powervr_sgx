@@ -371,8 +371,9 @@ begin_frame(struct sgx_context *ctx, bool zs_cleared)
     * waits (sgx_resource_destroy).  After sgxws_begin, which may have
     * flushed another target's frame: the next kick is this render's. */
    if (zs && sgxws_bo_valid(&zs->zls) && t.zls_va == zs->zls.va) {
-      zs->use_seq = sgxws_next_seq(ctx->hw);
+      zs->use_seq = zs->zls_seq = sgxws_next_seq(ctx->hw);
       zs->zls_stored = true;
+      zs->zls_sampled = false;
    }
    /* a write to the texture waits for this render, as for one that samples it */
    if (target_res->texture)
@@ -3540,7 +3541,7 @@ sgx_draw_vbo_impl(struct pipe_context *pctx, const struct pipe_draw_info *info,
          ctx->recording->use_seq = seq;
       if (ctx->recording_zs && ctx->recording_zs->zls_stored &&
           sgxws_bo_valid(&ctx->recording_zs->zls))
-         ctx->recording_zs->use_seq = seq;
+         ctx->recording_zs->use_seq = ctx->recording_zs->zls_seq = seq;
    }
 out:
    simple_mtx_unlock(&screen->lock);
@@ -3561,6 +3562,35 @@ out:
                 (const uint8_t *)so->bo.map + xfb_from[b],
                 xfb_to[b] - xfb_from[b]);
          sgx_buffer_written(ctx, res);
+      }
+   }
+}
+
+/* the depth textures the program reads, of those bound to its stage, ready to be sampled
+ * (sgx_resource_zls_for_sampling). Only those: st/mesa leaves the views of the program before bound
+ * under one that samples nothing, so a shadow map is still bound while the next one is drawn into it.
+ * Taking it for a texture the draw reads ended the render its clear had begun, copied the clear and
+ * loaded it back. The pixel program's are read where they were rendered if they can be
+ * (ctx->inplace_units, which the draw's program and texture words follow). */
+static void
+zls_for_used_views(struct sgx_context *ctx, struct sgx_pipe_shader *so,
+                   struct pipe_sampler_view *const *views, unsigned n_views)
+{
+   const uint32_t used = so ? sgx_fs_textures_used(so) : 0;
+   const bool fragment = views == ctx->views;
+
+   if (fragment)
+      ctx->inplace_units = ctx->inplace_flat = 0;
+   for (unsigned i = 0; i < n_views; i++) {
+      if ((i < PIPE_MAX_SAMPLERS && !(used >> i & 1)) || !views[i] || !views[i]->texture ||
+          views[i]->target == PIPE_BUFFER)
+         continue;
+      if (fragment && i < SGX_SPEC_TEX_UNITS && sgx_depth_unit_inplace(ctx, so, i)) {
+         ctx->inplace_units |= BITFIELD_BIT(i);
+         ctx->stats.zinplace++;
+         ctx->stats.zinplace_flat += ctx->inplace_flat >> i & 1;
+      } else {
+         sgx_resource_zls_for_sampling(ctx, sgx_resource(views[i]->texture));
       }
    }
 }
@@ -3598,9 +3628,8 @@ sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
    }
    if (sgx_screen(pctx->screen)->core->usse == SGX_USSE2) {
-      for (unsigned i = 0; i < ctx->n_views; i++)
-         if (ctx->views[i] && ctx->views[i]->texture && ctx->views[i]->target != PIPE_BUFFER)
-            sgx_resource_zls_for_sampling(ctx, sgx_resource(ctx->views[i]->texture));
+      zls_for_used_views(ctx, ctx->fs, ctx->views, ctx->n_views);
+      zls_for_used_views(ctx, ctx->vs, ctx->vs_views, ctx->n_vs_views);
       sgx_draw544_vbo(ctx, info, drawid_offset, indirect, draws, num_draws);
       return;
    }

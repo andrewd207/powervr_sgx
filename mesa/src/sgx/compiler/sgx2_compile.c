@@ -2461,7 +2461,7 @@ s2_v4_dep_f32(const struct s2_ctx *s, nir_instr *instr)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
 
-   return s->all_dep && tex != s->pds_tex && !s->dep_eager &&
+   return s->all_dep && tex != s->pds_tex && !s->dep_eager && !(tex->backend_flags & SGX_TEX_WORD) &&
           tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE && !sgx_debug(s->c, SGX_DBG_NO_DEP_F32) &&
           !o->dep_raw_on && !o->dep_texf32 && !o->dep_smp_mask && !s2_dep_texel_is_colour(s, tex);
 }
@@ -5918,8 +5918,14 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    /* a texel the program does arithmetic on comes back as F32, four registers from the
     * destination; a whole texel that is the colour stays packed U8 (its bytes are moved to o0).
     * In a pixel program a cube of bytes stays packed; one of half floats has no packed return */
+   const bool word = tex->backend_flags & SGX_TEX_WORD;
+
+   if (word && (vtx || cube)) {
+      sgx_fail(c, "USSE2: a texel read as its word in a vertex program or of a cube map");
+      return;
+   }
    const bool f32 = vtx || (c->opts->tex_float >> unit & 1) ||
-                    (!cube && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
+                    (!cube && !word && !sgx_debug(c, SGX_DBG_NO_DEP_F32) && !c->opts->dep_raw_on &&
                             !c->opts->dep_texf32 && !c->opts->dep_smp_mask &&
                             !s2_dep_texel_is_colour(s, tex));
    /* its state with T3's normalise bit: the floats 0-1 (s2_dep_unorm) */
@@ -6140,6 +6146,20 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    }
    s->dep_units |= BIT(unit);
    s->n_dep++;
+   if (word) {
+      /* the packed texel's register is the word. Its pair may be taken again in a program with more
+       * reads than the window, which then keeps a copy */
+      s->vals[tex->def.index].kind = S2_VAL_PA;
+      if (s->dep_eager) {
+         const unsigned v = s2_new_vreg(s, 1);
+
+         s2_copy(s, s2_vref(v, 0), s2_pa(s, pa));
+         s->vals[tex->def.index].kind = S2_VAL_V;
+         s->vals[tex->def.index].n = v;
+         s->vals[tex->def.index].comp = 0;
+      }
+      return;
+   }
    /* a program with more reads than the window: the channels the shader reads are unpacked
     * here, in the read's own block, so a later read may take its pair again */
    if (s->dep_eager && s->vals[tex->def.index].kind == S2_VAL_DEPTEXEL) {

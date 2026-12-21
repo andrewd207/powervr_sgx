@@ -379,6 +379,15 @@ sgx544_tex_encode_box_ref(const struct sgx544_tex_fmt *f, unsigned w, unsigned h
 #define BLOCK_UNITS            4u
 #define BLOCK_AREA             (BLOCK_UNITS * BLOCK_UNITS)
 #define RGBA_OPAQUE_MASK       0xff000000u /* RGBA_ALPHA_BYTE of a little-endian texel */
+/* a float32 depth's fields; its value is the mantissa * 2^(exponent - F32_UNIT_EXPONENT) */
+#define F32_MANTISSA_MASK      0x007fffffu
+#define F32_MANTISSA_ONE       0x00800000u
+#define F32_EXPONENT_SHIFT     23
+#define F32_UNIT_EXPONENT      150
+#define Z24_BITS               24
+#define U64_SHIFT_MAX          63
+#define WC_BURST_WORDS         16u /* 64 bytes */
+#define DEPTH_BLOCK_SQUARES    (SGX544_DEPTH_BLOCK * SGX544_DEPTH_BLOCK / BLOCK_AREA)
 
 /* the index bits x takes in a padded pw x ph image; y has the others */
 static uint32_t
@@ -548,6 +557,163 @@ sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, ui
       encode_box(dst, src, src_stride, &b, 1, false, false);
    else
       sgx544_tex_encode_box_ref(f, w, h, dst, src, src_stride, x0, y0, x1, y1);
+}
+
+/* ---- the sampled copy of a rendered depth buffer ----
+ *
+ * A render at 1 sample stores its depth as float32 in blocks of 32 x 32 pixels, each block's rows in
+ * order (docs/TEX.md section 7), in write-combined memory: every load there is a trip to the DRAM, so
+ * it is read in bursts of a row of a block. */
+
+/* n words of a write-combined mapping, n a multiple of 16 and both sides aligned to 4 bytes */
+static ALWAYS_INLINE void
+burst_read(uint32_t *to, const uint32_t *from, unsigned n)
+{
+#if defined(__ARM_NEON) && !defined(__aarch64__)
+   for (; n; n -= WC_BURST_WORDS)
+      __asm__ volatile("vldmia %0!, {d0-d7}\n\t"
+                       "vstmia %1!, {d0-d7}\n\t"
+                       : "+r"(from), "+r"(to)
+                       :
+                       : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "memory");
+#else
+   memcpy(to, from, n * sizeof(*to));
+#endif
+}
+
+/* a depth of 0 to 1 as 24 bits: depth * 0xffffff cut off, as util_format packs it, in integers. The
+ * product of the mantissa and 0xffffff has 48 bits at most, so nothing is lost before the cut */
+static ALWAYS_INLINE uint32_t
+z24_from_f32_bits(uint32_t bits)
+{
+   const uint64_t m = (bits & F32_MANTISSA_MASK) | F32_MANTISSA_ONE;
+   const unsigned shift = F32_UNIT_EXPONENT - (bits >> F32_EXPONENT_SHIFT);
+
+   return (uint32_t)(((m << Z24_BITS) - m) >> MIN2(shift, U64_SHIFT_MAX));
+}
+
+void
+sgx544_z24_from_f32(uint32_t *z24, const uint32_t *f32, unsigned n)
+{
+   unsigned i = 0;
+
+#if defined(__ARM_NEON)
+   for (; i + 4 <= n; i += 4) {
+      const uint32x4_t b = vld1q_u32(f32 + i);
+      const uint32x4_t m = vorrq_u32(vandq_u32(b, vdupq_n_u32(F32_MANTISSA_MASK)),
+                                     vdupq_n_u32(F32_MANTISSA_ONE));
+      /* (a negative count shifts right) */
+      const int32x4_t s = vmaxq_s32(vsubq_s32(vreinterpretq_s32_u32(vshrq_n_u32(b, F32_EXPONENT_SHIFT)),
+                                              vdupq_n_s32(F32_UNIT_EXPONENT)),
+                                    vdupq_n_s32(-U64_SHIFT_MAX));
+      const uint64x2_t lo = vsubw_u32(vshll_n_u32(vget_low_u32(m), Z24_BITS), vget_low_u32(m));
+      const uint64x2_t hi = vsubw_u32(vshll_n_u32(vget_high_u32(m), Z24_BITS), vget_high_u32(m));
+
+      vst1q_u32(z24 + i, vcombine_u32(vmovn_u64(vshlq_u64(lo, vmovl_s32(vget_low_s32(s)))),
+                                      vmovn_u64(vshlq_u64(hi, vmovl_s32(vget_high_s32(s))))));
+   }
+#endif
+   for (; i < n; i++)
+      z24[i] = z24_from_f32_bits(f32[i]);
+}
+
+void
+sgx544_depth_row(const uint32_t *depth, const uint8_t *stencil, unsigned stored_w, unsigned y,
+                 unsigned w, uint32_t *f32, uint8_t *s8)
+{
+   const unsigned across = ALIGN_POT(stored_w, SGX544_DEPTH_BLOCK) / SGX544_DEPTH_BLOCK;
+   size_t at = ((size_t)(y / SGX544_DEPTH_BLOCK) * across * SGX544_DEPTH_BLOCK +
+                y % SGX544_DEPTH_BLOCK) * SGX544_DEPTH_BLOCK;
+
+   for (unsigned x = 0; x < w; x += SGX544_DEPTH_BLOCK, at += SGX544_DEPTH_BLOCK * SGX544_DEPTH_BLOCK) {
+      uint32_t run[SGX544_DEPTH_BLOCK];
+      const unsigned n = MIN2(w - x, SGX544_DEPTH_BLOCK);
+
+      burst_read(run, depth + at, SGX544_DEPTH_BLOCK);
+      memcpy(f32 + x, run, n * sizeof(*run));
+      if (stencil) {
+         /* (32 bytes: half a burst, as words) */
+         memcpy(run, __builtin_assume_aligned(stencil + at, sizeof(uint64_t)), SGX544_DEPTH_BLOCK);
+         memcpy(s8 + x, run, n);
+      }
+   }
+}
+
+bool
+sgx544_tex_encode_depth(uint8_t *dst, unsigned w, unsigned h, const uint32_t *depth, unsigned stored_w,
+                        uint32_t flat)
+{
+   const unsigned pw = sgx544_tex_pad(w), ph = sgx544_tex_pad(h);
+   const unsigned across = ALIGN_POT(stored_w, SGX544_DEPTH_BLOCK) / SGX544_DEPTH_BLOCK;
+   const size_t stride = SGX544_DEPTH_BLOCK * sizeof(uint32_t);
+   uint32_t block[SGX544_DEPTH_BLOCK * SGX544_DEPTH_BLOCK], *last_row = NULL;
+   uint8_t place[DEPTH_BLOCK_SQUARES][2];
+
+   /* (in a smaller image a block is not a run of the twiddled order) */
+   if (pw < SGX544_DEPTH_BLOCK || ph < SGX544_DEPTH_BLOCK)
+      return false;
+   if (!depth) {
+      sgx544_z24_from_f32(block, &flat, 1);
+      for (unsigned i = 1; i < ARRAY_SIZE(block); i++)
+         block[i] = block[0];
+      for (size_t at = 0; at < (size_t)pw * ph; at += ARRAY_SIZE(block))
+         memcpy(dst + at * sizeof(*block), block, sizeof(block));
+      return true;
+   }
+   if (ph > h && !(last_row = malloc(pw * sizeof(*last_row))))
+      return false;
+   for (unsigned i = 0; i < DEPTH_BLOCK_SQUARES; i++) {
+      unsigned x, y;
+
+      sgx544_tex_untwiddle(i, SGX544_DEPTH_BLOCK / BLOCK_UNITS, SGX544_DEPTH_BLOCK / BLOCK_UNITS, &x, &y);
+      place[i][0] = x * BLOCK_UNITS;
+      place[i][1] = y * BLOCK_UNITS;
+   }
+   for (unsigned y = 0; y < ph; y += SGX544_DEPTH_BLOCK) {
+      const unsigned rows = y < h ? MIN2(h - y, SGX544_DEPTH_BLOCK) : 0;
+      uint32_t last_col[SGX544_DEPTH_BLOCK];
+
+      for (unsigned x = 0; x < pw; x += SGX544_DEPTH_BLOCK) {
+         const unsigned cols = x < w ? MIN2(w - x, SGX544_DEPTH_BLOCK) : 0;
+         uint8_t *to = dst + sgx544_tex_twiddle(x, y, pw, ph) * sizeof(uint32_t);
+
+         /* the last column and row go on into the padding (see the reference encoder) */
+         if (rows && cols) {
+            const uint32_t *from = depth + ((size_t)(y / SGX544_DEPTH_BLOCK) * across +
+                                            x / SGX544_DEPTH_BLOCK) * ARRAY_SIZE(block);
+
+            burst_read(block, from, rows * SGX544_DEPTH_BLOCK);
+            sgx544_z24_from_f32(block, block, rows * SGX544_DEPTH_BLOCK);
+            for (unsigned r = 0; r < rows; r++) {
+               uint32_t *row = block + r * SGX544_DEPTH_BLOCK;
+
+               for (unsigned c = cols; c < SGX544_DEPTH_BLOCK; c++)
+                  row[c] = row[cols - 1];
+               last_col[r] = row[SGX544_DEPTH_BLOCK - 1];
+            }
+         } else if (rows) {
+            for (unsigned r = 0; r < rows; r++)
+               for (unsigned c = 0; c < SGX544_DEPTH_BLOCK; c++)
+                  block[r * SGX544_DEPTH_BLOCK + c] = last_col[r];
+         } else {
+            for (unsigned r = 0; r < SGX544_DEPTH_BLOCK; r++)
+               memcpy(block + r * SGX544_DEPTH_BLOCK, last_row + x, stride);
+         }
+         if (rows && y + rows == h && last_row) {
+            const uint32_t *row = block + (rows - 1) * SGX544_DEPTH_BLOCK;
+
+            for (unsigned r = rows; r < SGX544_DEPTH_BLOCK; r++)
+               memcpy(block + r * SGX544_DEPTH_BLOCK, row, stride);
+            memcpy(last_row + x, row, stride);
+         }
+         for (unsigned i = 0; i < DEPTH_BLOCK_SQUARES; i++)
+            put_block(to + i * BLOCK_AREA * sizeof(uint32_t),
+                      (const uint8_t *)(block + place[i][1] * SGX544_DEPTH_BLOCK + place[i][0]), stride,
+                      sizeof(uint32_t), false, false);
+      }
+   }
+   free(last_row);
+   return true;
 }
 
 void
@@ -734,6 +900,19 @@ sgx544_tex_encode_slice(const struct sgx544_tex_fmt *f, const struct sgx_slices 
 }
 
 bool
+sgx544_tex_wrap(unsigned wrap, unsigned *out)
+{
+   unsigned word;
+
+   if (!wrap_value(wrap, &word))
+      return false;
+   *out = word == SGX544_T0_WRAP_VAL_REPEAT   ? SGX_SLICE_WRAP_REPEAT
+          : word == SGX544_T0_WRAP_VAL_MIRROR ? SGX_SLICE_WRAP_MIRROR
+                                              : SGX_SLICE_WRAP_CLAMP;
+   return true;
+}
+
+bool
 sgx544_tex_slice_state(const struct pipe_sampler_state *ss, unsigned first, unsigned last,
                        struct sgx_slices *s)
 {
@@ -742,13 +921,11 @@ sgx544_tex_slice_state(const struct pipe_sampler_state *ss, unsigned first, unsi
    const unsigned wrap[SGX_SLICE_AXES] = {ss->wrap_s, ss->wrap_t, ss->wrap_r};
 
    for (unsigned i = 0; i < SGX_SLICE_AXES; i++) {
-      unsigned word;
+      unsigned w;
 
-      if (!wrap_value(wrap[i], &word))
+      if (!sgx544_tex_wrap(wrap[i], &w))
          return false;
-      s->wrap[i] = word == SGX544_T0_WRAP_VAL_REPEAT   ? SGX_SLICE_WRAP_REPEAT
-                   : word == SGX544_T0_WRAP_VAL_MIRROR ? SGX_SLICE_WRAP_MIRROR
-                                                       : SGX_SLICE_WRAP_CLAMP;
+      s->wrap[i] = w;
    }
    /* (with a filter each way the slices are mixed for both, and the NEAREST one rounds) */
    s->linear = min_linear || mag_linear;

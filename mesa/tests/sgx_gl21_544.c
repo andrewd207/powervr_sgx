@@ -1828,7 +1828,8 @@ case_derivs(void)
 }
 
 /* A program of 12 vertex attributes, each from an array of its own (a vertex task holds 64 registers,
- * four an attribute, its temporaries too: 16 don.t fit with any): the colour is the sum of the 11 after the position, a cell's own value in each */
+ * four an attribute, its temporaries too: with 16 attributes none is
+ * left): the colour is the sum of the 11 after the position, a cell's own value in each */
 #define G21_ATTRIBS       12
 #define G21_ATTRIB_STEP   4 /* attribute i of cell k holds (k + 1) times this many 255ths of red */
 #define G21_ATTRIB_SOURCE 2048

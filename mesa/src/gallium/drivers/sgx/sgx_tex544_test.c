@@ -438,7 +438,8 @@ test_refused(void)
          "a size past T1 has a word");
    CHECK(sgx544_tex_words_raw(&f, SGX544_T1_SIZE_MAX, 16, &s, BASE_VA, t), "4096 wide has none");
    CHECK(sgx544_tex_format(PIPE_FORMAT_B8G8R8A8_UNORM, NULL), "BGRA8 is read as its bytes are");
-   CHECK(sgx544_tex_bgr_order(PIPE_FORMAT_B8G8R8A8_UNORM) && sgx544_tex_bgr_order(PIPE_FORMAT_B5G6R5_UNORM) &&
+   CHECK(sgx544_tex_bgr_order(PIPE_FORMAT_B8G8R8A8_UNORM) && !sgx544_tex_bgr_order(PIPE_FORMAT_B5G6R5_UNORM) &&
+         !sgx544_tex_bgr_order(PIPE_FORMAT_B5G5R5A1_UNORM) && !sgx544_tex_bgr_order(PIPE_FORMAT_B4G4R4A4_UNORM) &&
          sgx544_tex_bgr_order(PIPE_FORMAT_ETC1_RGB8) && !sgx544_tex_bgr_order(PIPE_FORMAT_L8A8_UNORM) &&
          !sgx544_tex_bgr_order(PIPE_FORMAT_A8_UNORM) && !sgx544_tex_bgr_order(PIPE_FORMAT_R8G8B8A8_UNORM),
          "which formats return blue first");

@@ -3958,7 +3958,12 @@ rows of every row pair:
 - rgba8888: the stored bytes, byte 0 B, byte 1 G, byte 2 R, byte 3 A (the texture's
   BGRA copy), e.g. texel (1,2) `d5d5a272` read back as uploaded;
 - 565: widened to 8888 by bit replication in the same order, A = 0xff (texel (1,2),
-  stored 0x74a4, reads R 0x73 G 0x96 B 0x21 A 0xff);
+  stored 0x74a4, reads R 0x73 G 0x96 B 0x21 A 0xff). **Corrected 2026-12-21:** this was most
+  likely an 8888 texture, widened by Mesa before the upload: the present driver stores 565, 5551 and
+  4444 that way for 2D textures and cube maps. Real 16-bit texels (T1 0x05 and 0x04, T3 select 1) were
+  first read in a volume (`sgx_gl21_544 packed3d`), and come back with **red in byte 0** and blue in
+  byte 2, packed (5551) and as F32 (565), as round 47 has the PDS's F16 return of 565. Stock's plain reads agree: 565, 4444, 5551 and an
+  8888 texture of R, G, B, A bytes all go to the output with the same move;
 - L8: L in bytes 0-2, A = 0xff (`c3c3c3ff` for 0xc3).
 
 The read writes **only** that register. k=1 is the coordinate's v, untouched (0.625

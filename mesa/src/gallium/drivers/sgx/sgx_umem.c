@@ -23,7 +23,7 @@
 #define UMEM_SLOT_WORDS 4u
 #define UMEM_SLOT_BYTES 16u
 
-DEBUG_GET_ONCE_NUM_OPTION(sgx_uniform_mem, "SGX_UNIFORM_MEM", SGX_UMEM_WHEN_NEEDED)
+DEBUG_GET_ONCE_NUM_OPTION(sgx_uniform_mem, "SGX_UNIFORM_MEM", SGX_UMEM_DEFAULT)
 /* for a test: how many chunks a context has at most */
 DEBUG_GET_ONCE_NUM_OPTION(sgx_umem_chunks, "SGX_UMEM_CHUNKS", SGX_UMEM_CHUNKS_MAX)
 

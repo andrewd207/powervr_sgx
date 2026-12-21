@@ -9442,46 +9442,43 @@ sgx_usse2_hoist_values(struct sgx_context *ctx, struct sgx_pipe_shader *so)
          so->prog.xsa544[k] = vals[so->xsa544_node[k]];
 }
 
-/* A USSE2 shader's first compile. One that has no program with its uniforms as immediates is tried
- * with the arrays it reads at an index in memory (sgx_umem.h): those the compiler's chain of selects
- * doesn't take, then every one. SGX_UNIFORM_MEM says otherwise */
+/* A USSE2 shader's first compile. The arrays it reads at an index are in memory (sgx_umem.h) when they
+ * are larger than a few selects are worth. A shader that has no program that way is tried with other
+ * sizes of them there, and with none. SGX_UNIFORM_MEM says otherwise */
 static bool
 compile_with_arrays(struct sgx_context *ctx, struct sgx_pipe_shader *so)
 {
+   static const int by_size[] = {SGX_UMEM_SLOTS_KEPT, SGX_UNIFORM_LADDER_SLOTS_MAX, 0, SGX_UMEM_NEVER};
+   static const int when_needed[] = {SGX_UMEM_NEVER, SGX_UNIFORM_LADDER_SLOTS_MAX, 0};
    const int mode = sgx_umem_mode();
-   const unsigned limits[] = {SGX_UNIFORM_LADDER_SLOTS_MAX, 0};
-   nir_shader *st = NULL;
-   bool ok;
+   const int *limit = mode == SGX_UMEM_DEFAULT ? by_size : mode == SGX_UMEM_WHEN_NEEDED ? when_needed : &mode;
+   const unsigned n = mode == SGX_UMEM_DEFAULT       ? ARRAY_SIZE(by_size)
+                      : mode == SGX_UMEM_WHEN_NEEDED ? ARRAY_SIZE(when_needed)
+                                                     : 1;
+   const bool again = n > 1 && sgx_umem_indexed(so);
+   nir_shader *st = again ? nir_shader_clone(NULL, so->nir) : NULL;
+   bool ok = false, kept = false; /* kept: tried with no array in memory */
 
-   if (mode >= 0)
-      sgx_umem_move(so, mode);
-   so->umem_may_help = mode == SGX_UMEM_WHEN_NEEDED && sgx_umem_indexed(so);
-   const bool retry = so->umem_may_help;
-
-   ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0, 0, 0,
-                       false, false);
-   for (unsigned k = 0; !ok && retry && k < ARRAY_SIZE(limits); k++) {
-      nir_shader *was = so->nir;
-      struct sgx_umem *was_umem = so->umem;
-
-      if (!st)
-         st = nir_shader_clone(NULL, was);
-      so->nir = nir_shader_clone(NULL, st);
-      so->umem = NULL;
-      if (sgx_umem_move(so, limits[k])) {
-         ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0, 0,
-                             0, false, false);
-         ralloc_free(was);
-      } else {
+   so->umem_may_help = again;
+   for (unsigned k = 0; !ok && k < (again ? n : 1); k++) {
+      if (k) {
+         /* (the copies' bookkeeping, so->umem, is the shader's child) */
          ralloc_free(so->nir);
-         so->nir = was;
-         so->umem = was_umem;
+         so->nir = nir_shader_clone(NULL, st);
+         so->umem = NULL;
       }
+      if (limit[k] < 0 || !sgx_umem_move(so, limit[k])) {
+         if (kept)
+            continue;
+         kept = true;
+      }
+      ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0, 0, 0,
+                          false, false);
    }
    ralloc_free(st);
    so->umem_may_help = false;
    /* (once more for the messages kept back) */
-   if (!ok && retry)
+   if (!ok && again)
       ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0, 0, 0,
                           false, false);
    return ok;

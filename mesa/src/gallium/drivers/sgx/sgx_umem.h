@@ -72,11 +72,16 @@ bool sgx_umem_indexed(const struct sgx_pipe_shader *so);
 /* Moves the arrays that shader reads at an index and that have more than max_slots vec4s; false when
  * there is none, or no way */
 bool sgx_umem_move(struct sgx_pipe_shader *so, unsigned max_slots);
-/* SGX_UNIFORM_MEM=N: the arrays of more than N vec4s are moved to memory from the start; without it
- * (SGX_UMEM_WHEN_NEEDED) only those of a program that has no form with them as immediates; -1
- * never */
+/* SGX_UNIFORM_MEM=N: the arrays of more than N vec4s are moved to memory from the start; -1: never; -2:
+ * only those of a program that has no form with them as immediates. Without it (SGX_UMEM_DEFAULT) those
+ * of more than SGX_UMEM_SLOTS_KEPT, and other sizes for a program that has no form that way */
+#define SGX_UMEM_DEFAULT     (-3)
 #define SGX_UMEM_WHEN_NEEDED (-2)
 #define SGX_UMEM_NEVER       (-1)
+/* The selects of a read of n vec4s are 11 words an element. A read from memory is some 27 words
+ * whatever n is, and a wait of at most some 33 words' time (skin7 against rigid7 on the tablet), so
+ * the two cost the same at five or six elements. Four are kept: the columns of a mat4 */
+#define SGX_UMEM_SLOTS_KEPT 4
 int sgx_umem_mode(void);
 
 /* the draw's constants for the shader and how many words there are: st's, or, with arrays in memory, those

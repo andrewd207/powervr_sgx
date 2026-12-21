@@ -8,7 +8,8 @@
  * PC: the real EGL, GLSL compiler, state tracker, driver and shader compiler
  * over a powervr_sgx device whose jobs are done as soon as they are
  * submitted.  It is for what the CPU does (shader compiles, above all): no
- * pixel is drawn, a read of the render target gives zeros.
+ * pixel is drawn, a read of the render target gives zeros.  With FAKEGPU_LAZY=1
+ * a job is done only once something waits for it, the latest a job can be.
  *
  *   cc -O2 -Wall -shared -fPIC $(pkg-config --cflags libdrm) -I UAPI_DIR \
  *      fakegpu.c -o libfakegpu.so
@@ -51,19 +52,20 @@
 #define FAKE_TIMELINE_DONE (UINT64_MAX / 2)
 
 #define FAKE_HEAP(b, s) {.base = (b), .size = (s), .page_size_log2 = FAKE_PAGE_LOG2}
+/* the kernel's (sgx544_heaps, drm/powervr_sgx/pvrsgx_core.c) */
 static const struct drm_powervr_sgx_heap fake_heaps[DRM_POWERVR_SGX_HEAP_COUNT] = {
    /* (it holds the PDS heaps' alias, 0x80000000 above them) */
-   [DRM_POWERVR_SGX_HEAP_GENERAL] = FAKE_HEAP(0x40000000u, 0x80000000u),
-   [DRM_POWERVR_SGX_HEAP_PDS_PIXEL] = FAKE_HEAP(0x2e000000u, 0x00800000u),
-   [DRM_POWERVR_SGX_HEAP_PDS_VERTEX] = FAKE_HEAP(0x2e800000u, 0x00800000u),
+   [DRM_POWERVR_SGX_HEAP_GENERAL] = FAKE_HEAP(0x3e000000u, 0xb2000000u),
+   [DRM_POWERVR_SGX_HEAP_PDS_PIXEL] = FAKE_HEAP(0x2e000000u, 0x02000000u),
+   [DRM_POWERVR_SGX_HEAP_PDS_VERTEX] = FAKE_HEAP(0x30400000u, 0x01c00000u),
    [DRM_POWERVR_SGX_HEAP_USSE_PIXEL] = {.base = 0x37000000u, .size = 0x00500000u,
                                         .page_size_log2 = FAKE_PAGE_LOG2,
                                         .usse_window_log2 = FAKE_WINDOW_LOG2},
-   [DRM_POWERVR_SGX_HEAP_USSE_VERTEX] = {.base = 0x38000000u, .size = 0x00300000u,
+   [DRM_POWERVR_SGX_HEAP_USSE_VERTEX] = {.base = 0x3c000000u, .size = 0x00200000u,
                                          .page_size_log2 = FAKE_PAGE_LOG2,
                                          .usse_base_index = FAKE_VTX_BASE,
                                          .usse_window_log2 = FAKE_WINDOW_LOG2},
-   [DRM_POWERVR_SGX_HEAP_TEXTURE] = FAKE_HEAP(0xf0000000u, 0x0f000000u),
+   [DRM_POWERVR_SGX_HEAP_TEXTURE] = FAKE_HEAP(0xf0000000u, 0x10000000u),
 };
 
 static int fake_fd = -1;
@@ -180,7 +182,22 @@ drmGetCap(int fd, uint64_t capability, uint64_t *value)
    return 0;
 }
 
-/* ---- fences: every one is done ---- */
+/* ---- fences: every one is done, or with FAKEGPU_LAZY=1 those up to the last one waited for ---- */
+
+static uint64_t fake_waited;
+
+static int
+fake_lazy(void)
+{
+   static int lazy = -1;
+
+   if (lazy < 0) {
+      const char *e = getenv("FAKEGPU_LAZY");
+
+      lazy = e && atoi(e) != 0;
+   }
+   return lazy;
+}
 
 int
 drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
@@ -205,10 +222,14 @@ drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned num
 {
    (void)fd;
    (void)handles;
-   (void)points;
-   (void)num_handles;
-   (void)timeout_nsec;
    (void)flags;
+   for (unsigned i = 0; fake_lazy() && i < num_handles; i++) {
+      if (points[i] <= fake_waited)
+         continue;
+      if (!timeout_nsec)
+         return -ETIME;
+      fake_waited = points[i];
+   }
    if (first_signaled)
       *first_signaled = 0;
    return 0;
@@ -231,7 +252,7 @@ drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points, uint32_t handle_cou
    (void)fd;
    (void)handles;
    for (uint32_t i = 0; i < handle_count; i++)
-      points[i] = FAKE_TIMELINE_DONE;
+      points[i] = fake_lazy() ? fake_waited : FAKE_TIMELINE_DONE;
    return 0;
 }
 

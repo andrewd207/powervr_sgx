@@ -528,6 +528,8 @@ code_chunk_reset(struct sgxws_ctx *c, struct sgxws_code_chunk *k)
  * of two up to a window: aligned to its size it stays in one, and a chunk a
  * long-lived program keeps (one is reused only once all its programs are
  * freed) holds little.  0 when need doesn't fit in a window. */
+#define CODE_CHUNK_START_BYTES 0x100u /* a chunk's first program (code_chunk_reset) */
+#define CODE_PAGE_BYTES        0x1000u
 static uint32_t
 code_chunk_size(const struct sgxws_dev *d, uint32_t need)
 {
@@ -536,8 +538,11 @@ code_chunk_size(const struct sgxws_dev *d, uint32_t need)
 
       return size <= 1u << d->usse_window_log2 ? size : 0;
    }
-   return MAX2(SGXWS_CODE_CHUNK, align(need, 0x1000));
+   return MAX2(SGXWS_CODE_CHUNK, align(need + CODE_CHUNK_START_BYTES, CODE_PAGE_BYTES));
 }
+
+/* a wait for a kick whose code's place is needed */
+#define CODE_WAIT_MS 2000
 
 /* room for size bytes of code: the current chunk, an emptied one, a new one,
  * or one waited for; NULL when the heap is full of live programs */
@@ -558,11 +563,15 @@ code_room(struct sgxws_ctx *c, struct sgxws_code *code, uint32_t size)
          k = code->chunk[i];
          if (k->live || k->r.size - 0x100 < need)
             continue;
-         if (sgxws_seq_after(k->free_seq, c->done_seq)) {
+         uint32_t seq = k->free_seq;
+
+         /* freed with no draw in the frame yet: the kick before is the last that runs it */
+         if (seq == sgxws_next_seq(c) && c->s544 && !sgxws_544_has_draws(c))
+            seq = c->kicks;
+         if (sgxws_seq_after(seq, c->done_seq)) {
             /* the second pass waits, the heap being full, for a kick that
              * was made (not the frame being recorded) */
-            if (!pass || k->free_seq == sgxws_next_seq(c) ||
-                sgxws_wait_seq(c, k->free_seq, 2000))
+            if (!pass || seq == sgxws_next_seq(c) || sgxws_wait_seq(c, seq, CODE_WAIT_MS))
                continue;
          }
          code_chunk_reset(c, k);
@@ -588,6 +597,12 @@ code_room(struct sgxws_ctx *c, struct sgxws_code *code, uint32_t size)
       free(k);
    }
    return NULL;
+}
+
+bool
+sgxws_code_ready(struct sgxws_ctx *c, bool vertex, uint32_t bytes)
+{
+   return code_room(c, &c->usse[vertex], bytes) != NULL;
 }
 
 /* a program's code, 0 when there is no room for it or a relocated phas.i target would be past

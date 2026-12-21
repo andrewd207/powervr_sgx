@@ -809,6 +809,9 @@ struct sgx_context {
    struct {
       bool on;
       uint64_t t0, cpu0, draw_ns, flush_ns, tex_ns, compile_ns, rb_ns, rb_bytes;
+      /* depth textures brought up from what a render stored: the copying alone, no wait */
+      uint64_t zcopy_ns, zcopy_px;
+      unsigned zcopies, zcopies_direct;
       uint64_t tex_copy_ns;     /* the sampled copies made of textures at draws (sgx_tex544_shadow) */
       unsigned tex_copy_fresh, tex_copy_reused; /* of them, into new or reused memory, as renders
                                                    read the old copy; or waited for those */

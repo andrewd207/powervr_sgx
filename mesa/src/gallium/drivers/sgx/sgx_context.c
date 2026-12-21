@@ -258,6 +258,11 @@ sgx_stats_report(struct sgx_context *ctx)
            ctx->stats.spec_rebases, ctx->stats.spec_unfolded, ctx->stats.spec_give_ups,
            ctx->stats.spec_failed_kept, ctx->stats.spec_variants, ctx->stats.base_patches,
            ctx->stats.base_patch_ns * ms);
+   if (ctx->stats.zcopies)
+      fprintf(stderr,
+              "sgx stats: rendered depth textures copied to be sampled: %u (%u straight), %llu Kpixels, %.1f ms each\n",
+              ctx->stats.zcopies, ctx->stats.zcopies_direct,
+              (unsigned long long)(ctx->stats.zcopy_px >> 10), ctx->stats.zcopy_ns * ms / ctx->stats.zcopies);
    fprintf(stderr,
            "sgx stats: USSE programs copied to the code heaps: %u pixel (%llu KiB), %u vertex "
            "(%llu KiB); %.1f / %.1f a frame\n",

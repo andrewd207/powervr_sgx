@@ -1013,6 +1013,133 @@ test_slices_agree(void)
    CHECK(n_formats >= 22, "%u formats", n_formats);
 }
 
+/* ---- the sampled copy of a rendered depth buffer ---- */
+
+#define DEPTH_SEED         0x2545f491u
+#define DEPTH_EXTRA_STORED 40u /* a render wider and higher than the texture */
+#define DEPTH_F32_ONE      0x3f800000u
+#define DEPTH_GUARD        0xa5a5a5a5u
+#define DEPTH_S8_MASK      0xff000000u
+
+static uint32_t
+depth_random(uint32_t *s)
+{
+   *s ^= *s << 13;
+   *s ^= *s >> 17;
+   *s ^= *s << 5;
+   return *s;
+}
+
+/* a depth from 0 to 1, the ends and the values next to them often */
+static uint32_t
+depth_bits(uint32_t *s)
+{
+   static const uint32_t edge[] = {0, 1, DEPTH_F32_ONE, DEPTH_F32_ONE - 1, DEPTH_F32_ONE / 2, 0x33800000u,
+                                   0x337fffffu, 0x3effffffu};
+   const uint32_t r = depth_random(s);
+   float f = (float)(r >> 8) / (float)(1u << 24);
+   uint32_t b;
+
+   if (!(r & 0xf))
+      return edge[r >> 4 & 7];
+   if ((r & 0xf) == 1)
+      return depth_random(s) % (DEPTH_F32_ONE + 1); /* any float of the range, denormals too */
+   memcpy(&b, &f, sizeof(b));
+   return b;
+}
+
+/* where a render of width w keeps pixel (x, y), as sgx_resource.c zls_index has it */
+static size_t
+depth_index(unsigned w, unsigned x, unsigned y)
+{
+   return ((size_t)(y / 32) * ((w + 31) / 32) + x / 32) * 1024 + y % 32 * 32 + x % 32;
+}
+
+/* the burst and the straight copy against the pixel by pixel one: read by index, packed by
+ * util_format, encoded by the reference encoder */
+static void
+test_depth_copies(void)
+{
+   static const unsigned size[][2] = {{32, 32}, {33, 32}, {32, 33}, {64, 64}, {100, 75}, {130, 33}, {45, 300},
+                                      {1000, 37}, {63, 65}, {256, 200}, {800, 600}, {31, 64}, {5, 3}};
+   static const enum pipe_format format[] = {PIPE_FORMAT_Z16_UNORM, PIPE_FORMAT_Z24X8_UNORM,
+                                             PIPE_FORMAT_Z24_UNORM_S8_UINT};
+   uint32_t seed = DEPTH_SEED;
+
+   for (unsigned n = 0; n < ARRAY_SIZE(size) * 2; n++) {
+      const unsigned w = size[n / 2][0], h = size[n / 2][1];
+      const unsigned sw = w + (n & 1) * DEPTH_EXTRA_STORED, sh = h + (n & 1) * DEPTH_EXTRA_STORED;
+      const size_t plane = (size_t)ALIGN_POT(sw, 32) * ALIGN_POT(sh, 32);
+      uint32_t *zls = malloc(plane * 5);
+      uint8_t *st = (uint8_t *)(zls + plane);
+      float *z = malloc(w * sizeof(*z));
+      uint32_t *f32 = malloc(w * sizeof(*f32));
+      uint8_t *s = malloc(w), *s8 = malloc(w);
+
+      for (size_t i = 0; i < plane; i++) {
+         zls[i] = depth_bits(&seed);
+         st[i] = (uint8_t)depth_random(&seed);
+      }
+      for (unsigned k = 0; k < ARRAY_SIZE(format); k++) {
+         const unsigned bpp = util_format_get_blocksize(format[k]);
+         const bool has_s = util_format_has_stencil(util_format_description(format[k]));
+         uint8_t *was = calloc((size_t)w * h, bpp), *now = calloc((size_t)w * h, bpp);
+         struct sgx544_tex_fmt f;
+
+         for (unsigned y = 0; y < h; y++) {
+            for (unsigned x = 0; x < w; x++) {
+               memcpy(&z[x], &zls[depth_index(sw, x, y)], sizeof(z[x]));
+               s[x] = st[depth_index(sw, x, y)];
+            }
+            util_format_pack_z_float(format[k], was + (size_t)y * w * bpp, z, w);
+            sgx544_depth_row(zls, has_s ? st : NULL, sw, y, w, f32, s8);
+            if (sgx544_tex_is_z24(format[k]))
+               sgx544_z24_from_f32((uint32_t *)now + (size_t)y * w, f32, w);
+            else
+               util_format_pack_z_float(format[k], now + (size_t)y * w * bpp, (const float *)f32, w);
+            if (has_s) {
+               util_format_pack_s_8uint(format[k], was + (size_t)y * w * bpp, s, w);
+               util_format_pack_s_8uint(format[k], now + (size_t)y * w * bpp, s8, w);
+            }
+         }
+         CHECK(!memcmp(was, now, (size_t)w * h * bpp), "%ux%u of %ux%u, format %u: rows differ", w, h, sw, sh, k);
+
+         if (sgx544_tex_format(format[k], &f)) {
+            const size_t words = sgx544_tex_level_bytes(&f, w, h) / sizeof(uint32_t);
+            uint32_t *ref = malloc((words + 1) * sizeof(*ref)), *dst = malloc((words + 1) * sizeof(*dst));
+            const uint32_t flat = depth_bits(&seed);
+            uint32_t flat24;
+            size_t wrong = 0;
+            float ff;
+
+            for (size_t i = 0; i <= words; i++)
+               ref[i] = dst[i] = DEPTH_GUARD;
+            sgx544_tex_encode_box_ref(&f, w, h, (uint8_t *)ref, was, (size_t)w * bpp, 0, 0, w, h);
+            if (sgx544_tex_encode_depth((uint8_t *)dst, w, h, zls, sw, 0)) {
+               for (size_t i = 0; i < words; i++)
+                  wrong += (ref[i] & ~DEPTH_S8_MASK) != dst[i] || (!has_s && ref[i] != dst[i]);
+               CHECK(!wrong && dst[words] == DEPTH_GUARD, "%ux%u of %ux%u, format %u: straight: %zu words wrong",
+                     w, h, sw, sh, k, wrong);
+               memcpy(&ff, &flat, sizeof(ff));
+               util_format_pack_z_float(PIPE_FORMAT_Z24X8_UNORM, &flat24, &ff, 1);
+               sgx544_tex_encode_depth((uint8_t *)dst, w, h, NULL, sw, flat);
+               for (size_t i = 0; i < words; i++)
+                  wrong += dst[i] != flat24;
+               CHECK(!wrong && dst[words] == DEPTH_GUARD, "%ux%u: one value: %zu words wrong", w, h, wrong);
+            } else {
+               CHECK(w < 17 || h < 17, "%ux%u refused", w, h);
+               CHECK(dst[0] == DEPTH_GUARD, "%ux%u refused but written", w, h);
+            }
+            free(ref);
+            free(dst);
+         }
+         free(was);
+         free(now);
+      }
+      free(zls), free(z), free(f32), free(s), free(s8);
+   }
+}
+
 int
 main(void)
 {
@@ -1035,6 +1162,7 @@ main(void)
    test_srgb_formats();
    test_pipe_state();
    test_z24();
+   test_depth_copies();
    test_view_swizzle();
    test_linear_layout();
    test_imported_strided();

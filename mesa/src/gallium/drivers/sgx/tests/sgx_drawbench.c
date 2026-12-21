@@ -39,6 +39,7 @@
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "sgx_core.h"
+#include "sgx_tex544.h"
 #include "util/format/u_format.h"
 #include "util/box.h"
 #include "util/disk_cache.h"
@@ -1495,7 +1496,7 @@ check_stored_depth(struct bench *bb)
    uint32_t gen = res->write_gen544;
 
    sgx_resource_zls_for_sampling(sgx_context(p), res);
-   if (!res->texture || res->write_gen544 == gen || res->zls_stored) {
+   if (!res->texture || res->write_gen544 == gen || (res->zls_stored && !res->zls_sampled)) {
       fprintf(stderr, "sgx_drawbench: stored depth: the sampled copy was not made again\n");
       fails++;
    }
@@ -1518,6 +1519,118 @@ check_stored_depth(struct bench *bb)
    }
    pipe_resource_reference(&zs, NULL);
    printf("stored depth: %d failures\n", fails);
+   return fails;
+}
+
+#define BENCH_ZC_STEP    0x9e3779b1u /* the pattern: a pixel's number times it */
+#define BENCH_ZC_BLOCK   32u
+#define BENCH_ZC_NO_S    0x00ffffffu
+
+/* a rendered depth texture brought to its sampled copy and to its CPU copy, whichever way SGX_DEPTH_COPY
+ * chooses, against a pattern written into the ZLS buffer where a render keeps each pixel: sizes with
+ * padding, with and without stencil, a buffer of one value, sampled and then mapped, mapped and then
+ * sampled, and a render after that. 0 or the failures. */
+static int
+check_depth_copies(struct bench *bb)
+{
+   static const struct {
+      enum pipe_format format;
+      unsigned w, h;
+   } t[] = {
+      {PIPE_FORMAT_Z24X8_UNORM, 100, 75}, {PIPE_FORMAT_Z24_UNORM_S8_UINT, 100, 75},
+      {PIPE_FORMAT_Z24X8_UNORM, 33, 130}, {PIPE_FORMAT_Z24_UNORM_S8_UINT, 64, 40},
+      {PIPE_FORMAT_Z24X8_UNORM, 20, 20},
+   };
+   struct pipe_context *p = bb->pipe;
+   int fails = 0;
+
+   for (unsigned n = 0; n < ARRAY_SIZE(t) * 4; n++) {
+      const enum pipe_format f = t[n / 4].format;
+      const unsigned w = t[n / 4].w, h = t[n / 4].h;
+      const bool map_first = n & 1, flat = n & 2, has_s = f == PIPE_FORMAT_Z24_UNORM_S8_UINT;
+      const unsigned across = align(w, BENCH_ZC_BLOCK) / BENCH_ZC_BLOCK;
+      const size_t plane = (size_t)across * BENCH_ZC_BLOCK * align(h, BENCH_ZC_BLOCK);
+      struct pipe_resource zt = {
+         .target = PIPE_TEXTURE_2D, .format = f, .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+         .width0 = w, .height0 = h, .depth0 = 1, .array_size = 1,
+      };
+      struct pipe_resource *zs = bb->screen->resource_create(bb->screen, &zt);
+      struct sgx_resource *res = zs ? sgx_resource(zs) : NULL;
+      struct pipe_transfer *x = NULL;
+      struct pipe_box box;
+      struct sgx544_tex_fmt fmt;
+      uint32_t *want = calloc((size_t)w * h, sizeof(*want));
+
+      u_box_2d(0, 0, w, h, &box);
+      void *m = res ? p->texture_map(p, zs, 0, PIPE_MAP_WRITE, &box, &x) : NULL;
+
+      if (m) {
+         memset(m, 0, (size_t)x->stride * h);
+         p->texture_unmap(p, x);
+      }
+      if (!m || !res->zls.map || !res->bo.map || !sgx544_tex_format(f, &fmt)) {
+         fprintf(stderr, "sgx_drawbench: depth copies: no buffers\n");
+         free(want);
+         pipe_resource_reference(&zs, NULL);
+         return fails + 1;
+      }
+      const size_t bytes = sgx544_tex_level_bytes(&fmt, w, h);
+      uint8_t *twiddled = malloc(bytes);
+
+      for (unsigned pass = 0; pass < 2; pass++) { /* (the second: a render after both copies are made) */
+         unsigned bad_sampled = 0, bad_mapped = 0;
+
+         for (unsigned y = 0; y < h; y++)
+            for (unsigned xx = 0; xx < w; xx++) {
+               const size_t at = ((size_t)(y / BENCH_ZC_BLOCK) * across + xx / BENCH_ZC_BLOCK) *
+                                 BENCH_ZC_BLOCK * BENCH_ZC_BLOCK + y % BENCH_ZC_BLOCK * BENCH_ZC_BLOCK +
+                                 xx % BENCH_ZC_BLOCK;
+               const uint32_t r = (y * w + xx + pass) * BENCH_ZC_STEP;
+               const float z = flat ? BENCH_ZS_QUARTER * (pass + 1) : (float)(r >> 8) / (float)(1u << 24);
+               const uint8_t s = flat ? 0 : (uint8_t)r;
+
+               /* (one value: what lies in the buffer's memory is not it) */
+               ((float *)res->zls.map)[at] = flat ? BENCH_ZS_HALF : z;
+               ((uint8_t *)res->zls.map)[plane * sizeof(float) + at] = flat ? BENCH_ZS_STENCIL : s;
+               util_format_pack_z_float(f, &want[y * w + xx], &z, 1);
+               if (has_s)
+                  util_format_pack_s_8uint(f, &want[y * w + xx], &s, 1);
+            }
+         res->zls_flat.on = flat;
+         res->zls_flat.depth = BENCH_ZS_QUARTER * (pass + 1);
+         res->zls_samples = 1;
+         res->zls_stored = true; /* as begin_frame leaves them */
+         res->zls_sampled = false;
+         if (!map_first)
+            sgx_resource_zls_for_sampling(sgx_context(p), res);
+         m = p->texture_map(p, zs, 0, PIPE_MAP_READ, &box, &x);
+         for (unsigned y = 0; m && y < h; y++)
+            bad_mapped += !!memcmp((uint8_t *)m + (size_t)y * x->stride, want + y * w, w * sizeof(*want));
+         if (m)
+            p->texture_unmap(p, x);
+         else
+            bad_mapped = h;
+         if (map_first)
+            sgx_resource_zls_for_sampling(sgx_context(p), res);
+         sgx544_tex_encode_box_ref(&fmt, w, h, twiddled, (const uint8_t *)want, w * sizeof(*want), 0, 0, w, h);
+         for (size_t i = 0; i < bytes / sizeof(uint32_t); i++) {
+            const uint32_t got = ((const uint32_t *)res->bo.map)[i];
+
+            /* (the sampled copy's stencil byte is not looked at: made straight, it is 0) */
+            bad_sampled += (got ^ ((const uint32_t *)twiddled)[i]) & BENCH_ZC_NO_S ? 1 : 0;
+         }
+         if (bad_sampled || bad_mapped || res->zls_unsampled) {
+            fprintf(stderr, "sgx_drawbench: depth copies: %s %ux%u%s%s, render %u: %u sampled words, %u mapped rows wrong\n",
+                    util_format_short_name(f), w, h, flat ? ", one value" : "", map_first ? ", mapped first" : "",
+                    pass, bad_sampled, bad_mapped);
+            fails++;
+         }
+      }
+      free(twiddled);
+      free(want);
+      pipe_resource_reference(&zs, NULL);
+   }
+   printf("depth copies: %d failures\n", fails);
    return fails;
 }
 
@@ -2443,6 +2556,7 @@ main(int argc, char **argv)
       fails += check_polygon_mode(&bb);
       fails += check_border(&bb);
       fails += check_stored_depth(&bb);
+      fails += check_depth_copies(&bb);
       fails += check_clip_planes(&bb);
       fails += check_stipple(&bb);
       fails += check_slices(&bb);

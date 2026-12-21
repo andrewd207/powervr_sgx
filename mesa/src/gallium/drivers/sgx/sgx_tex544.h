@@ -140,6 +140,21 @@ void sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned 
                            const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
                            unsigned x1, unsigned y1);
 
+/* pixels a side of a block of stored depth (one sample), its rows in order */
+#define SGX544_DEPTH_BLOCK 32u
+
+/* n depths, the bits of a float32 from 0 to 1 each, as 24 bits (in place too) */
+void sgx544_z24_from_f32(uint32_t *z24, const uint32_t *f32, unsigned n);
+/* the first w pixels of row y of a stored depth buffer stored_w wide: the depths' bits, and the
+ * stencil when stencil (its plane) is not NULL */
+void sgx544_depth_row(const uint32_t *depth, const uint8_t *stencil, unsigned stored_w, unsigned y,
+                      unsigned w, uint32_t *f32, uint8_t *s8);
+/* the whole w x h level, padding included, of a 24-bit depth texture straight from a stored depth
+ * buffer stored_w wide, which is as large or larger; its stencil byte is 0. depth NULL: every pixel is
+ * flat (a float32's bits). false: too small for it (or no memory), and nothing is written */
+bool sgx544_tex_encode_depth(uint8_t *dst, unsigned w, unsigned h, const uint32_t *depth,
+                             unsigned stored_w, uint32_t flat);
+
 /* the same texel by texel, as it was first written: what the block encoder is tested against, and
  * in its place with SGX_TEX_ENCODE_REF=1 */
 void sgx544_tex_encode_box_ref(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,

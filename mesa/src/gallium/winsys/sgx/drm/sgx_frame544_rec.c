@@ -394,6 +394,55 @@ cached_code(struct sgxws_ctx *c, bool vertex, const uint32_t *key, unsigned n_ke
    return old->va;
 }
 
+/* the cached tasks of a heap freed: each keeps its chunk of the heap from being emptied */
+static void
+cached_code_drop(struct sgxws_ctx *c, bool vertex)
+{
+   struct sgxws_544 *s = c->s544;
+
+   for (unsigned i = 0; i < CODE_CACHE; i++) {
+      if (s->cache[i].va && s->cache[i].vertex == vertex) {
+         sgxws_code_free(c, s->cache[i].va);
+         memset(&s->cache[i], 0, sizeof(s->cache[i]));
+      }
+   }
+}
+
+bool
+sgxws_544_has_draws(const struct sgxws_ctx *c)
+{
+   return c->s544->n_draws != 0;
+}
+
+static int s544_split(struct sgxws_ctx *c);
+
+/* the pixel code a flush uploads for the frame itself (sgxws_544_build): the load or clear program, the
+ * end-of-tile task and the second store, none longer than the first, each starting on USSE_ALIGN */
+#define S544_FLUSH_CODE_PROGRAMS 3u
+#define S544_FLUSH_CODE_BYTES                                                                         \
+   (S544_FLUSH_CODE_PROGRAMS *                                                                        \
+    (USSE_ALIGN + ALIGN_POT(MAX2(SGX544_LOAD_PROGRAM_WORDS, SGX544_CLEAR_PROGRAM_WORDS) *              \
+                               (uint32_t)sizeof(uint32_t), USSE_ALIGN)))
+
+/*
+ * Room for a program of bytes that the driver uploads between two draws. The heaps are small (2 MiB
+ * for vertex code) and a frame's own code stays until its render is done, so when waiting for the frames
+ * before it isn't enough, the frame so far is rendered. A pixel program leaves room for what that flush
+ * uploads.
+ */
+static void
+s544_code_room(struct sgxws_ctx *c, bool vertex, uint32_t bytes)
+{
+   if (!vertex)
+      bytes += S544_FLUSH_CODE_BYTES;
+   if (sgxws_code_ready(c, vertex, bytes))
+      return;
+   if (sgxws_recording(c) && c->s544->n_draws && (s544_split(c) || sgxws_code_ready(c, vertex, bytes)))
+      return;
+   cached_code_drop(c, vertex);
+   sgxws_code_ready(c, vertex, bytes);
+}
+
 int
 sgxws_544_init(struct sgxws_ctx *c)
 {
@@ -567,6 +616,7 @@ sgxws_upload_usse2(struct sgxws_ctx *c, bool vertex, const uint64_t *code, unsig
       }
    }
    if (words) {
+      s544_code_room(c, vertex, words * sizeof(*w));
       if (!vertex && phase1) {
          /* a discarding program: word 0's phas.i names phase 1 from the code base window */
          static const uint8_t reloc[] = {0};
@@ -1338,8 +1388,9 @@ s544_split(struct sgxws_ctx *c)
    int e;
 
    if (!s->told_split)
-      mesa_logw("sgx: SGX544: a frame of %u draws is past what its rings hold: it is split, the "
-                "draws so far rendered and the rest in a render that loads the target's colour",
+      mesa_logw("sgx: SGX544: a frame of %u draws is past what its rings or the code heaps hold: it "
+                "is split, the draws so far rendered and the rest in a render that loads the target's "
+                "colour",
                 s->n_draws);
    s->told_split = true;
    /* the depth so far is stored and loaded back, where the target has a buffer for it */
@@ -1355,6 +1406,8 @@ s544_split(struct sgxws_ctx *c)
       s->told_split_no_load = true;
    }
    c->room_flushes++;
+   /* (freed now, their places are free once this render is done) */
+   cached_code_drop(c, true);
    memcpy(use, c->use, sizeof(use));
    t.zls_load = keeps_depth;
    if ((e = sgxws_flush(c, 0)) || (e = sgxws_begin(c, rt, &t)))
@@ -2093,7 +2146,15 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
 
    if ((e = s544_draw_bytes(c, r, d->count, &b)))
       return e;
-   if ((e = s544_room(c, &b, s->n_draws + 1)) && s->n_draws) {
+   e = s544_room(c, &b, s->n_draws + 1);
+   /* and for its state task's code; after a split, or in a frame of no draws, the upload waits for it */
+   if (!e && !sgxws_code_ready(c, true, SGX544_TA_STATE_TASK_WORDS * sizeof(uint32_t))) {
+      if (s->n_draws)
+         e = -ENOSPC;
+      else
+         cached_code_drop(c, true);
+   }
+   if (e && s->n_draws) {
       if ((e = s544_split(c)))
          return e;
       e = s544_room(c, &b, s->n_draws + 1);

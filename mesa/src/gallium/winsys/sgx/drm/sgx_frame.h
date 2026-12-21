@@ -150,6 +150,8 @@ struct sgxws_ring {
  * as it is uploaded), emptied for reuse once every program in it is freed and
  * no render can run it.  Fixed programs keep the first chunk. */
 #define SGXWS_CODE_CHUNK 0x10000u
+/* where a program starts in one */
+#define USSE_ALIGN 0x80
 struct sgxws_code_chunk {
    struct sgxws_ring r;
    unsigned live;     /* programs in it not freed */
@@ -396,6 +398,9 @@ uint32_t sgxws_usse_upload(struct sgxws_ctx *c, bool vertex, const uint32_t *w,
 uint32_t sgxws_usse_upload_win(struct sgxws_ctx *c, bool vertex, const uint32_t *w, unsigned n,
                                const uint8_t *reloc, unsigned nreloc, unsigned window_log2,
                                uint32_t pc_max);
+/* room for bytes more of code, waiting for the frames before this one if it has to; false: the
+ * heap is full of programs in use or of this frame's own, which its submission frees */
+bool sgxws_code_ready(struct sgxws_ctx *c, bool vertex, uint32_t bytes);
 /* bytes of the PDS pixel ring for this frame: the device address, the CPU's in *cpu */
 uint32_t sgxws_pds_pix_alloc(struct sgxws_ctx *c, uint32_t bytes, uint32_t **cpu);
 
@@ -434,6 +439,8 @@ int sgxws_544_clear(struct sgxws_ctx *c, uint32_t argb, unsigned wmask, bool wri
 /* whether a clear now ends the render and starts another (sgxws_544_clear) */
 bool sgxws_544_clear_ends_render(const struct sgxws_ctx *c);
 int sgxws_544_draw(struct sgxws_ctx *c, const struct sgxws_draw *d);
+/* whether the frame being recorded has a draw, whose programs its kick will run */
+bool sgxws_544_has_draws(const struct sgxws_ctx *c);
 /* the frame's last recorded draw's vertex DMAs (*n of them) and its indices (tests): false
  * with none */
 bool sgxws_544_last_fetch(const struct sgxws_ctx *c, struct sgx544_vertex_stream *streams,

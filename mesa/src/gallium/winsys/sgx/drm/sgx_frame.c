@@ -35,7 +35,6 @@
  * 32 [D: captured PDS programs start on 32; G: what the hardware needs is
  * untested] */
 #define PDS_ALIGN  0x40
-#define USSE_ALIGN 0x80
 /* a USSE instruction: two 32-bit words */
 #define USSE_INSN_BYTES 8u
 #define DMA_ALIGN  0x20
@@ -344,7 +343,19 @@ ring_slot_reset(struct sgxws_ctx *c, struct sgxws_ring *r)
       sgxws_bo_free(c->dev, &s->bo[i]);
    s->n = 0;
    s->bytes = 0;
-   return ring_chunk(c, r, r->want);
+   /* the other slots at the size a large frame grew to may leave the heap without room for this one
+    * at it: a smaller one then, for the slots after it too, and a frame past it takes more chunks or
+    * is split */
+   int e;
+
+   while ((e = ring_chunk(c, r, r->want)) && r->want > RING_CHUNK_ALIGN)
+      r->want = MAX2(r->want / 2, RING_CHUNK_ALIGN);
+   if (e) {
+      /* (the freed chunk is not written again) */
+      memset(&r->bo, 0, sizeof(r->bo));
+      r->size = r->hi = r->used = 0;
+   }
+   return e;
 }
 
 /* room for one more object in a chunk of its own, the frame's so far

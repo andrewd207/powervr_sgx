@@ -150,6 +150,8 @@ struct sgxws_ring {
  * as it is uploaded), emptied for reuse once every program in it is freed and
  * no render can run it.  Fixed programs keep the first chunk. */
 #define SGXWS_CODE_CHUNK 0x10000u
+/* where a program starts in one */
+#define USSE_ALIGN 0x80
 struct sgxws_code_chunk {
    struct sgxws_ring r;
    unsigned live;     /* programs in it not freed */

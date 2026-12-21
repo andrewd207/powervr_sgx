@@ -349,6 +349,7 @@ struct sgxws_544 {
     * (sgxws_544_init) */
    struct sgxws_rect vis;
    bool vis_all;
+   uint32_t frame_code; /* bytes of vertex code uploaded for this frame's draws (cached_code) */
    unsigned renders; /* sgxws_544_begin's count: an object or a draw that split the frame */
    struct sgxws_prog vis_vs, vis_fs;
    /* the fetch buffer (S544_FETCH_*), made at the first draw with fetches */
@@ -387,6 +388,8 @@ cached_code(struct sgxws_ctx *c, bool vertex, const uint32_t *key, unsigned n_ke
    old->va = upload(c, vertex, w, words);
    if (!old->va)
       return 0;
+   if (vertex)
+      s->frame_code += ALIGN_POT(words * sizeof(*w), USSE_ALIGN);
    memcpy(old->key, key, n_key * sizeof(*key));
    old->n_key = n_key;
    old->vertex = vertex;
@@ -493,6 +496,7 @@ sgxws_544_begin(struct sgxws_ctx *c)
    s->drawn = (struct sgxws_rect){0, 0, 0, 0};
    s->drawn_all = false;
    s->vis_all = true;
+   s->frame_code = 0;
    s->renders++;
 }
 
@@ -1290,6 +1294,12 @@ struct s544_draw_bytes {
    unsigned n_vertex_pds;
 };
 
+/* The vertex code a frame's draws may upload: the state task of a draw with constants or a state of
+ * its own is new code, which no other frame takes over before this one is done. The heap holds 3 MiB
+ * for the frames in flight and the vertex programs: past this the frame is split, as when a ring is
+ * full; without a split the draws past the heap were left out. */
+#define S544_FRAME_VERTEX_CODE_MAX (2u << 20)
+
 /*
  * Room in the frame rings for what a draw places (b; NULL for the flush's
  * own) and for everything the flush places after the draws: the frame's own
@@ -1312,6 +1322,8 @@ s544_room(struct sgxws_ctx *c, const struct s544_draw_bytes *b, unsigned n_draws
       pix += S544_FIXED_PDS_PIX_BYTES;
       vtx += S544_FIXED_PDS_VTX_BYTES;
    }
+   if (b && s->frame_code > S544_FRAME_VERTEX_CODE_MAX)
+      return -ENOSPC;
    if (sgxws_frame_room(c, SGXWS_FRAME_GEN, gen) || sgxws_frame_room(c, SGXWS_FRAME_PDS_PIX, pix) ||
        sgxws_frame_room(c, SGXWS_FRAME_PDS_VTX, vtx) || sgxws_frame_room(c, SGXWS_FRAME_VDM, vdm))
       return -ENOSPC;

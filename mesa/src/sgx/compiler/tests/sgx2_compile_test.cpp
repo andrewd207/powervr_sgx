@@ -1593,28 +1593,78 @@ TEST_F(sgx2_compile_test, select_is_arithmetic)
    EXPECT_TRUE(t.find("fma ") != std::string::npos || t.find("fmad4 ") != std::string::npos) << t;
 }
 
-/* an index test made from a uniform and a constant (an indexed array's
- * select chain) is computed again at each use, not held in a register pair
- * from the first use to the last */
-TEST_F(sgx2_compile_test, uniform_test_recomputed_at_each_use)
+static unsigned
+testmasks(const std::string &t)
 {
-   nir_variable *x = varying("x", 4, VARYING_SLOT_VAR0);
-   nir_variable *y = varying("y", 4, VARYING_SLOT_VAR1);
+   unsigned n = 0;
+   for (size_t at = t.find("testmask"); at != std::string::npos; at = t.find("testmask", at + 1))
+      n++;
+   return n;
+}
+
+/* two selects by one test of a uniform and a constant (an indexed array's select chain) */
+static void
+two_selects_shader(nir_builder *b, nir_variable *x, nir_variable *y, nir_variable *col)
+{
+   nir_def *vx = nir_load_var(b, x), *vy = nir_load_var(b, y);
+   nir_def *u = nir_load_uniform(b, 1, 32, nir_imm_int(b, 0), .base = 0,
+                                 .range = 1, .dest_type = nir_type_float32);
+   nir_def *c = nir_flt(b, u, nir_imm_float(b, 2.0f));
+   nir_def *s0 = nir_bcsel(b, c, nir_channel(b, vx, 0), nir_channel(b, vy, 0));
+   nir_def *s1 = nir_bcsel(b, c, nir_channel(b, vx, 1), nir_channel(b, vy, 1));
+   nir_store_var(b, col, nir_vec4(b, s0, s1, s0, s1), 0xf);
+}
+
+/* where the registers do not run short the test is computed once for each of its forms (c and
+ * 1 - c) and kept (sgx_compile_remat) */
+TEST_F(sgx2_compile_test, uniform_test_kept_while_registers_last)
+{
+   constexpr unsigned TEST_FORMS = 2;
+
+   two_selects_shader(&b, varying("x", 4, VARYING_SLOT_VAR0), varying("y", 4, VARYING_SLOT_VAR1),
+                      var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor", FRAG_RESULT_COLOR));
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_FALSE(out.remat_uses);
+   EXPECT_LE(testmasks(text()), TEST_FORMS) << text();
+}
+
+/* tests each read by a select at the program's start and by one at its end, in the other order:
+ * kept, they take more registers than the fast window has, so each is computed again */
+TEST_F(sgx2_compile_test, uniform_tests_recomputed_when_registers_run_short)
+{
+   constexpr unsigned TESTS = 24, COMPS = 4;
+   nir_variable *x = varying("x", COMPS, VARYING_SLOT_VAR0);
+   nir_variable *y = varying("y", COMPS, VARYING_SLOT_VAR1);
    nir_variable *col =
       var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor", FRAG_RESULT_COLOR);
-   nir_def *vx = nir_load_var(&b, x), *vy = nir_load_var(&b, y);
-   nir_def *u = nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0), .base = 0,
-                                 .range = 1, .dest_type = nir_type_float32);
-   nir_def *c = nir_flt(&b, u, nir_imm_float(&b, 2.0f));
-   nir_def *s0 = nir_bcsel(&b, c, nir_channel(&b, vx, 0), nir_channel(&b, vy, 0));
-   nir_def *s1 = nir_bcsel(&b, c, nir_channel(&b, vx, 1), nir_channel(&b, vy, 1));
-   nir_store_var(&b, col, nir_vec4(&b, s0, s1, s0, s1), 0xf);
+   nir_def *vx = nir_load_var(&b, x), *vy = nir_load_var(&b, y), *c[TESTS];
+   nir_def *sum = nir_channel(&b, vx, 0);
+
+   for (unsigned k = 0; k < TESTS; k++) {
+      nir_def *u = nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0), .base = (int)k, .range = 1,
+                                    .dest_type = nir_type_float32);
+      c[k] = nir_flt(&b, u, nir_channel(&b, vy, k % COMPS));
+   }
+   for (unsigned k = 0; k < 2 * TESTS; k++) {
+      nir_def *test = c[k < TESTS ? k : 2 * TESTS - 1 - k];
+
+      sum = nir_fmul(&b, sum, nir_bcsel(&b, test, nir_channel(&b, vx, k % COMPS), sum));
+   }
+   nir_store_var(&b, col, nir_vec4(&b, sum, sum, sum, sum), 0xf);
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_TRUE(out.remat_uses) << out.n_code << " words, " << out.n_temps << " temporaries";
+}
+
+/* SGX_COMPILER_DEBUG2=rematalways: the test is computed again at each use, not held in a register
+ * pair from the first use to the last, as before */
+TEST_F(sgx2_compile_test, uniform_test_recomputed_at_each_use)
+{
+   two_selects_shader(&b, varying("x", 4, VARYING_SLOT_VAR0), varying("y", 4, VARYING_SLOT_VAR1),
+                      var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor", FRAG_RESULT_COLOR));
+   extra_opts.debug2 = SGX_DBG2_REMAT_ALWAYS;
    ASSERT_TRUE(compile()) << out.log;
    std::string t = text();
-   unsigned n = 0;
-   for (size_t at = t.find("testmask"); at != std::string::npos;
-        at = t.find("testmask", at + 1))
-      n++;
+   unsigned n = testmasks(t);
    /* the test is computed where each select reads it (twice a select: c * x and 1 - c), 4 reads
     * of the 1.0 / 0.0 for the two selects; the colour's vec reads each select twice, one
     * instruction, so the selects are not computed again for it. Held, it would be 2 */
@@ -7405,7 +7455,8 @@ TEST_F(sgx2_iregs_order_test, scalar_conversion_as_the_driver_compiles_it)
 #define MULTI_ARG_REF -3
 TEST_F(sgx2_iregs_order_test, the_word_before_an_internal_write_is_held)
 {
-   extra_opts.debug2 |= SGX_DBG2_IREGS_KEEP;
+   /* (the absolute values computed at each use: that program has the write at a line's end) */
+   extra_opts.debug2 |= SGX_DBG2_IREGS_KEEP | SGX_DBG2_REMAT_ALWAYS;
    driver_options();
    nir_def *v = nir_load_var(&b, varying("v", COLOUR_COMPS, VARYING_SLOT_VAR0));
    nir_def *i = nir_f2i32(&b, nir_fmul_imm(&b, v, MULTI_ARG_SCALE));

@@ -6284,14 +6284,15 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * application's programs without SGX_DEBUG=draw's line per draw) */
    if (sgx_drv_debug & SGX_DEBUG_NIR)
       fprintf(stderr, "sgx: compiled %s shader for USSE2: %u instructions, %u temps, %u pa, "
-                      "window %u%s%s\n",
+                      "window %u%s%s%s\n",
               vertex ? "vertex" : "fragment", out->n_code, out->n_temps, out->n_pa,
               vertex ? 0 : ALIGN_POT(so->prog.temps + MAX2(out->n_pa, SGX_WINDOW_PA_PAIR_REGS),
                                      SGX_WINDOW_ALIGN_REGS),
               out->dep_tex_read ? ", dependent reads" : "",
               out->fallback == SGX_FALLBACK_NO_MERGE   ? ", made again without the merged sample"
               : out->fallback == SGX_FALLBACK_NO_IREGS ? ", made again without the merged sample and internal registers"
-                                                       : "");
+                                                       : "",
+              out->remat_uses ? ", cheap values computed again at each use" : "");
    if (so->prog.code)
       tex_bases_keep(so, out);
    so->kind = so->prog.code ? SGX_SHADER_COMPILED : SGX_SHADER_UNSUPPORTED;

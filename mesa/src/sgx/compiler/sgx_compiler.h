@@ -792,6 +792,9 @@ struct sgx_shader {
    /* USSE2: the optional pass the program was made again without, its first compile having
     * failed (sgx_compile) */
    enum sgx_fallback fallback;
+   /* USSE2: its cheap values read more than once are computed again at each use, the program that
+    * keeps them having failed or cost more (sgx_compile_remat) */
+   bool remat_uses;
    char *log;     /* listing / errors (malloc'd) */
 };
 

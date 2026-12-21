@@ -2883,9 +2883,16 @@ remat_vec_op(nir_op op)
    }
 }
 
+struct remat_uses {
+   bool every_use; /* SGX_DBG_REMAT_EVERY_USE */
+   bool keep;      /* make no copies, only find out whether there would be any */
+   bool found;
+};
+
 static bool
 remat_uses_pass(nir_builder *b, nir_alu_instr *a, void *data)
 {
+   struct remat_uses *o = data;
    nir_def *d = &a->def;
    unsigned n = 0;
    nir_instr *first_user = NULL;
@@ -2922,7 +2929,10 @@ remat_uses_pass(nir_builder *b, nir_alu_instr *a, void *data)
    /* uses all by one instruction (a square, t * t): the value is live to that
     * instruction anyway, and a copy per operand doubles at each step of a
     * chain of them (t = t * t + c four times was 15 fma, not 4) */
-   if (!other_user && !*(const bool *)data)
+   if (!other_user && !o->every_use)
+      return false;
+   o->found = true;
+   if (o->keep)
       return false;
    /* each ALU use gets a copy right before it (the original goes dead) */
    nir_foreach_use_safe (u, d) {
@@ -5499,9 +5509,15 @@ sgx_lower(struct sgx_ctx *c)
    }
    if (c->opts->usse2) {
       bool rm = false;
-      bool every_use = sgx_debug(c, SGX_DBG_REMAT_EVERY_USE);
+      struct remat_uses o = {
+         .every_use = sgx_debug(c, SGX_DBG_REMAT_EVERY_USE),
+         /* (a test the discard and the colour share, kept, crosses from the kill's phase to the
+          * colour's: the kill then has to come after the colour) */
+         .keep = c->keep_uses && !sgx2_any_discard(nir_shader_get_entrypoint(s)),
+      };
       NIR_PASS(rm, s, nir_shader_alu_pass, remat_uses_pass,
-               nir_metadata_control_flow, &every_use);
+               nir_metadata_control_flow, &o);
+      c->kept_uses = o.keep && o.found;
       if (rm)
          NIR_PASS(_, s, nir_opt_dce);
    }

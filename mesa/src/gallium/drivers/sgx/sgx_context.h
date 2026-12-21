@@ -196,6 +196,24 @@ struct ht_stage;
  * uniform_values): set around compile_shader() by sgx_usse2_specialize() */
 /* the texture units a specialisation names words for, and the words of each (T0 to T3) */
 #define SGX_SPEC_TEX_UNITS 16u
+
+/* A rendered depth texture of the SGX544 read where the render stored it (SGX_DEPTH_INPLACE): the
+ * program works out where a texel's word is in the linear 8888 image that
+ * buffer is (sgx_zls_image), reads it and has the depth, a float.
+ * size: the texture's, 0 for a unit that is not read so. */
+struct sgx_depth_inplace {
+   uint16_t size[2];
+   uint16_t across;   /* the blocks of 32 x 32 pixels in a row of them */
+   uint16_t image[2]; /* the image's width (1024 or 2048) and height */
+   uint8_t wrap[2];   /* SGX_SLICE_WRAP_* */
+};
+
+/* A depth buffer of one value all over, which no render stores (sgxws_zls_flat), read in place: the same
+ * program, whose coordinate is in 0..1 of the image, over an image of 32 x 32 of that value. A context has
+ * one of 0 and one of 1 (flat_depth). */
+#define SGX_DEPTH_FLAT_SIDE  32u
+#define SGX_DEPTH_FLAT_WORDS (SGX_DEPTH_FLAT_SIDE * SGX_DEPTH_FLAT_SIDE)
+
 #define SGX_SPEC_TEX_WORDS 4u
 
 /* the viewport words a point draw's vertex program takes: the x and y scale, then translate */
@@ -240,6 +258,11 @@ struct sgx_usse2_spec {
     * function when it is sampled for a compare: PIPE_FUNC + 1, 0 none (lower_shadow_in_shader) */
    uint32_t zunpack;
    uint8_t compare[SGX_SPEC_TEX_UNITS];
+   /* a pixel program: the units whose depth texture is read where it was rendered (size 0 for the
+    * others; zunpack has only units read from their sampled copy) */
+   struct sgx_depth_inplace inplace[SGX_SPEC_TEX_UNITS];
+   /* SGX_DEPTH_PCF: the size of each depth unit whose LINEAR filter the program does; 0 for the rest */
+   uint16_t depth_taps[SGX_SPEC_TEX_UNITS][2];
    /* the units with a CLAMP_TO_BORDER axis, the pixel program putting the border colour in
     * (lower_border): bit 3 * unit + axis as sgx_pipe_shader's border, the units whose LINEAR
     * filter mixes it in by weight, and each such unit's colour and level 0 size in texels */
@@ -426,6 +449,10 @@ struct sgx_pipe_shader {
    int16_t xsa544_node[SGX_SEC_SA_MAX];
    bool native_integers;      /* compiled with them: its driver constants in
                                  the SGX_K_SIZE block, raw integers */
+   /* fragment, USSE2: the units it reads in a way the read in place has no form for (an offset, a texel
+    * fetch, a gather: sgx_depth_unit_inplace), once depth_unfit_known */
+   uint32_t depth_unfit;
+   bool depth_unfit_known;
    bool point_coord544;       /* fragment, USSE2: it computes gl_PointCoord from a varying the point
                                 draw's vertex program writes (lower_point_coord_fs) */
    bool line_stipple544; /* a pixel program that reads the lines' starts (lower_line_stipple_fs) */
@@ -701,6 +728,7 @@ struct sgx_context {
    /* the depth and stencil of a 4x target with no depth buffer bound: a 4x
     * render needs a ZLS buffer, one per sample (sgx_draw.c zls_target) */
    struct sgxws_bo ms_zls;
+   struct sgxws_bo flat_depth; /* SGX_DEPTH_FLAT_WORDS of depth 0, then of 1, made at the first need */
    uint32_t ms_zls_bytes;
    /* the colour buffer of a framebuffer with none (depth only): renders
     * need a target, so they write this one, which nothing reads.  Sized in
@@ -795,6 +823,12 @@ struct sgx_context {
    bool tbo_failed;
    struct pipe_sampler_state *samplers[PIPE_MAX_SAMPLERS]; /* fragment */
    struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS]; /* fragment */
+   /* SGX544: the fragment units whose depth texture the draw reads where it was rendered, how and at
+    * what address (zls_for_used_views, for each draw) */
+   uint32_t inplace_units;
+   struct sgx_depth_inplace inplace[SGX_SPEC_TEX_UNITS];
+   uint32_t inplace_va[SGX_SPEC_TEX_UNITS];
+   uint32_t inplace_flat; /* those of one value: their address is in flat_depth */
    uint8_t read544[PIPE_MAX_SHADER_SAMPLER_VIEWS]; /* SGX544: which of its texture's buffers a
                                                       unit's words name (enum sgx544_read) */
    /* the vertex stage's (sgx_vtf) */
@@ -812,6 +846,10 @@ struct sgx_context {
       /* depth textures brought up from what a render stored: the copying alone, no wait */
       uint64_t zcopy_ns, zcopy_px;
       unsigned zcopies, zcopies_direct;
+      /* depth textures read where they were rendered: the units of the draws that do, those of one
+       * value all over among them, and the programs made for it */
+      unsigned zinplace, zinplace_flat, zinplace_programs;
+      uint64_t zinplace_program_ns;
       uint64_t tex_copy_ns;     /* the sampled copies made of textures at draws (sgx_tex544_shadow) */
       unsigned tex_copy_fresh, tex_copy_reused; /* of them, into new or reused memory, as renders
                                                    read the old copy; or waited for those */

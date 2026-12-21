@@ -34,6 +34,11 @@
  *   zlsread1600x1200, zlstime1600x1200  (any size) a rendered depth texture's stored words read in place
  *             (SGX_DEPTH_RAW), each against the CPU's view of them; and the time of such a read. Without
  *             the switch: the same on a texture of its own, and the time over the sampled copy
+ *   depthin, depthin1600x1200  (any size) a rendered depth texture read with every wrap, filter and compare,
+ *             plain and projected, against glReadPixels' depths. In place (SGX_DEPTH_INPLACE=1, the default)
+ *             and from the sampled copy (0) must both pass. G21_DEPTHIN="S T F C P" draws one of them
+ *   depthinsteady  60 frames that render a shadow map, some of them empty, and read it in three draws: right
+ *             in every frame, and after the first ones no program is made (the driver's statistics)
  *   keptcoord  a read at a varying's own s or t beside a worked out one, for a compiler fault it had
  *   fborows   framebuffers of depth and stencil alone, and targets first written by an upload, a copy or a
  *             blit: what a render writes into them, and what it leaves
@@ -3070,7 +3075,7 @@ case_zlsread(unsigned w, unsigned h)
 static int
 case_zlstime(unsigned w, unsigned h)
 {
-   const char *raw = getenv("SGX_DEPTH_RAW");
+   const char *raw = getenv("SGX_DEPTH_RAW"), *in = getenv("SGX_DEPTH_INPLACE");
    const struct zr_size z = zr_size(w, h, raw ? atoi(raw) : G21_ZR_BLOCK_TEXELS);
    const struct {
       const char *name;
@@ -3109,9 +3114,296 @@ case_zlstime(unsigned w, unsigned h)
          p_glFinish();
       }
       clock_gettime(CLOCK_MONOTONIC, &b);
-      printf("zlstime %s %ux%u: %s: %.2f ms a frame\n", raw ? raw : "copy", w, h, t[i].name,
+      printf("zlstime %s %ux%u: %s: %.2f ms a frame\n", raw ? raw : in && !atoi(in) ? "copy" : "in place", w, h, t[i].name,
              ((b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) * 1e-6) / G21_ZR_FRAMES);
    }
+   return 1;
+}
+
+/* depthin and depthinWxH: a rendered depth texture sampled with every wrap, filter and compare, against the
+ * depth read back and wrapped here. SGX_DEPTH_INPLACE picks how the driver reads it (in place, or a sampled
+ * copy at 0); with SGX_DEPTH_PCF=1 a LINEAR one is expected filtered, else its nearest texel. G21_DEPTHIN="S T
+ * F C P" (numbers of the tables below, C -1 for none) draws that one alone, for the simulator.
+ * depthinsteady: frames that render the depth and read it, some without anything in it: the programs are made
+ * in the first of them (SGX_DEBUG=stats counts them). */
+#define G21_DI_OUT_PX     128u
+#define G21_DI_SPAN       4.0f   /* the coordinate runs from -1.5 to 2.5 */
+#define G21_DI_START      -1.5f
+#define G21_DI_EDGE       (1.0f / 128.0f) /* texels: nearer to a texel's edge either one is right */
+#define G21_DI_REF        0.5f
+#define G21_DI_REF_NEAR   1e-5f
+#define G21_DI_FINE       256.0f /* the second channel's scale */
+#define G21_DI_TOL        3.0f   /* of 255 */
+#define G21_DI_PCF_TOL    6.0f
+#define G21_DI_FRAMES     60u
+
+static const struct {
+   const char *name;
+   GLenum e;
+} di_wrap[] = {{"clamp", GL_CLAMP_TO_EDGE}, {"repeat", GL_REPEAT}, {"mirror", GL_MIRRORED_REPEAT}},
+  di_filter[] = {{"nearest", GL_NEAREST}, {"linear", GL_LINEAR}},
+  di_func[] = {{"never", GL_NEVER}, {"less", GL_LESS}, {"equal", GL_EQUAL}, {"lequal", GL_LEQUAL},
+               {"greater", GL_GREATER}, {"notequal", GL_NOTEQUAL}, {"gequal", GL_GEQUAL}, {"always", GL_ALWAYS}};
+
+#define G21_DI_WRAPS (sizeof(di_wrap) / sizeof(di_wrap[0]))
+#define G21_DI_FUNCS (int)(sizeof(di_func) / sizeof(di_func[0]))
+
+static unsigned
+di_texel(int i, unsigned n, unsigned wrap)
+{
+   const int p = 2 * (int)n;
+
+   if (wrap == 0)
+      return i < 0 ? 0 : i >= (int)n ? n - 1 : (unsigned)i;
+   if (wrap == 1)
+      return ((i % (int)n) + n) % n;
+   i = ((i % p) + p) % p;
+   return i < (int)n ? i : p - 1 - i;
+}
+
+static float
+di_compare(int f, float ref, float d)
+{
+   switch (di_func[f].e) {
+   case GL_NEVER: return 0.0f;
+   case GL_LESS: return ref < d;
+   case GL_EQUAL: return ref == d;
+   case GL_LEQUAL: return ref <= d;
+   case GL_GREATER: return ref > d;
+   case GL_NOTEQUAL: return ref != d;
+   case GL_GEQUAL: return ref >= d;
+   default: return 1.0f;
+   }
+}
+
+/* one draw's pixels against the reference: the wrong ones */
+static unsigned
+di_check(const unsigned char *px, const float *depth, unsigned w, unsigned h, const int s[5], int pcf)
+{
+   const unsigned size[2] = {w, h};
+   unsigned bad = 0;
+
+   for (unsigned i = 0; i < G21_DI_OUT_PX * G21_DI_OUT_PX; i++) {
+      const unsigned at[2] = {i % G21_DI_OUT_PX, i / G21_DI_OUT_PX};
+      const float red = px[i * G21_CHANNELS], green = px[i * G21_CHANNELS + 1];
+      float c[2];
+      int ok = 0;
+
+      for (unsigned a = 0; a < 2; a++)
+         c[a] = ((at[a] + 0.5f) / G21_DI_OUT_PX * G21_DI_SPAN + G21_DI_START) * size[a];
+      if (pcf && s[2]) {
+         const float bx = floorf(c[0] - 0.5f), by = floorf(c[1] - 0.5f);
+         const float f[2] = {c[0] - 0.5f - bx, c[1] - 0.5f - by};
+         float sum = 0.0f;
+         int near = 0;
+
+         for (unsigned k = 0; k < 4; k++) {
+            const float d = depth[di_texel((int)by + (k >> 1), h, s[1]) * w + di_texel((int)bx + (k & 1), w, s[0])];
+
+            near |= fabsf(d - G21_DI_REF) < G21_DI_REF_NEAR;
+            sum += (s[3] < 0 ? d : di_compare(s[3], G21_DI_REF, d)) * (k & 1 ? f[0] : 1 - f[0]) *
+                   (k >> 1 ? f[1] : 1 - f[1]);
+         }
+         ok = (near && s[3] >= 0) || fabsf(red - sum * 255.0f) <= G21_DI_PCF_TOL;
+      } else {
+         for (unsigned k = 0; k < 4 && !ok; k++) {
+            const int x = (int)floorf(c[0] + (k & 1 ? G21_DI_EDGE : -G21_DI_EDGE));
+            const int y = (int)floorf(c[1] + (k >> 1 ? G21_DI_EDGE : -G21_DI_EDGE));
+            const float d = depth[di_texel(y, h, s[1]) * w + di_texel(x, w, s[0])];
+            const float fine = (d * G21_DI_FINE - floorf(d * G21_DI_FINE)) * 255.0f;
+
+            if (s[3] >= 0)
+               ok = fabsf(d - G21_DI_REF) < G21_DI_REF_NEAR ||
+                    fabsf(red - 255.0f * di_compare(s[3], G21_DI_REF, d)) <= 1.0f;
+            else
+               ok = fabsf(red - d * 255.0f) <= G21_DI_TOL &&
+                    (fabsf(green - fine) <= G21_DI_TOL || fabsf(green - fine) >= 255.0f - G21_DI_TOL);
+         }
+      }
+      if (!ok && !bad++)
+         printf("depthin: first wrong pixel %u, %u (texels %.3f, %.3f): %g %g\n", at[0], at[1], c[0], c[1], red, green);
+   }
+   return bad;
+}
+
+static void
+di_state(GLuint depth, const int s[5])
+{
+   p_glBindTexture(GL_TEXTURE_2D, depth);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, di_wrap[s[0]].e);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, di_wrap[s[1]].e);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, di_filter[s[2]].e);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, di_filter[s[2]].e);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, s[3] < 0 ? GL_NONE : GL_COMPARE_R_TO_TEXTURE);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, s[3] < 0 ? GL_LEQUAL : di_func[s[3]].e);
+}
+
+/* the programs: plain and projected, without a compare and with one */
+static int
+di_programs(GLuint p[2][2])
+{
+   static const char *const read[2][2] = {
+      {"float d = texture2D(s, st).r;", "float d = shadow2D(s, vec3(st, 0.5)).r;"},
+      {"float d = texture2DProj(s, vec3(st, 1.0) * 2.0).r;",
+       "float d = shadow2DProj(s, vec4(st, 0.5, 1.0) * 2.0).r;"},
+   };
+
+   for (unsigned i = 0; i < 4; i++) {
+      char fs[512];
+
+      snprintf(fs, sizeof(fs),
+               "#version 120\nuniform sampler2D%s s;\nvarying vec2 uv;\n"
+               "void main() {\n   vec2 st = uv * 4.0 - 1.5;\n   %s\n"
+               "   gl_FragColor = vec4(d, fract(d * 256.0), 0.0, 1.0);\n}\n", i & 1 ? "Shadow" : "", read[i >> 1][i & 1]);
+      if (!(p[i >> 1][i & 1] = program(fs)))
+         return 0;
+   }
+   return 1;
+}
+
+static int
+case_depthin(unsigned w, unsigned h)
+{
+   const char *one = getenv("G21_DEPTHIN"), *e = getenv("SGX_DEPTH_PCF");
+   const int pcf = e && atoi(e);
+   const struct zr_size z = zr_size(w, h, G21_ZR_BLOCK_TEXELS);
+   GLuint p[2][2], depth = zr_texture(GL_DEPTH_COMPONENT24, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+   GLuint dfbo = zr_framebuffer(depth, 1);
+   GLuint ofbo = zr_framebuffer(zr_texture(GL_RGBA, G21_DI_OUT_PX, G21_DI_OUT_PX, GL_RGBA, GL_UNSIGNED_BYTE, NULL), 0);
+   unsigned char *px = malloc(G21_DI_OUT_PX * G21_DI_OUT_PX * G21_CHANNELS);
+   unsigned *u = malloc(w * h * sizeof(*u)), draws = 0, wrong = 0;
+   float *d = malloc(w * h * sizeof(*d));
+   int s[5];
+
+   if (!dfbo || !ofbo || !px || !u || !d || !di_programs(p))
+      return 0;
+   /* what the texture holds, from a render of its own (a read-back changes where the driver has it) */
+   p_glBindTexture(GL_TEXTURE_2D, depth);
+   zr_plane(dfbo, &z, 0);
+   p_glReadPixels(0, 0, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, u);
+   for (unsigned i = 0; i < w * h; i++)
+      d[i] = (u[i] >> G21_ZR_Z24_UNUSED_SHIFT) / G21_ZR_Z24_MAX;
+   zr_plane(dfbo, &z, 0);
+   for (unsigned i = 0; i < G21_DI_WRAPS * G21_DI_WRAPS * 2 * (G21_DI_FUNCS + 1) * 2; i++) {
+      s[0] = i % G21_DI_WRAPS;
+      s[1] = i / G21_DI_WRAPS % G21_DI_WRAPS;
+      s[2] = i / (G21_DI_WRAPS * G21_DI_WRAPS) % 2;
+      s[4] = i / (G21_DI_WRAPS * G21_DI_WRAPS * 2) % 2;
+      s[3] = (int)(i / (G21_DI_WRAPS * G21_DI_WRAPS * 4)) - 1;
+      /* (every pair of wraps without a compare and with <=, the other compares and the projected reads
+       * with one wrap both ways) */
+      if (s[0] != s[1] && (s[4] || (s[3] >= 0 && di_func[s[3]].e != GL_LEQUAL)))
+         continue;
+      if (one && (sscanf(one, "%d %d %d %d %d", &s[0], &s[1], &s[2], &s[3], &s[4]) != 5 || i))
+         break;
+      di_state(depth, s);
+      zr_draw(ofbo, G21_DI_OUT_PX, G21_DI_OUT_PX, p[s[4]][s[3] >= 0]);
+      p_glReadPixels(0, 0, G21_DI_OUT_PX, G21_DI_OUT_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      draws++;
+      const unsigned bad = di_check(px, d, w, h, s, pcf);
+
+      if (bad) {
+         printf("depthin %ux%u %s/%s %s %s%s: %u pixels wrong\n", w, h, di_wrap[s[0]].name, di_wrap[s[1]].name,
+                di_filter[s[2]].name, s[3] < 0 ? "no compare" : di_func[s[3]].name, s[4] ? " projected" : "", bad);
+         wrong++;
+      }
+   }
+   printf("depthin %ux%u: %u of %u draws wrong\n", w, h, wrong, draws);
+   bad_cells += wrong;
+   free(px), free(u), free(d);
+   return 1;
+}
+
+/* the mean of the first channel over the output, 0 to 1 */
+static float
+di_mean(void)
+{
+   static unsigned char px[G21_DI_OUT_PX * G21_DI_OUT_PX * G21_CHANNELS];
+   unsigned sum = 0;
+
+   p_glReadPixels(0, 0, G21_DI_OUT_PX, G21_DI_OUT_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned i = 0; i < G21_DI_OUT_PX * G21_DI_OUT_PX; i++)
+      sum += px[i * G21_CHANNELS];
+   return sum / 255.0f / (G21_DI_OUT_PX * G21_DI_OUT_PX);
+}
+
+static int
+case_depthinsteady(void)
+{
+   static const int state[5] = {0, 0, 1, 3, 0}; /* a shadow map's: clamped, LINEAR, <= */
+   static const int plain[5] = {0, 0, 0, -1, 0};
+   static const float flat[] = {1.0f, 0.0f, 0.25f};
+   const struct zr_size z = zr_size(256, 256, G21_ZR_BLOCK_TEXELS);
+   GLuint p[2][2], depth = zr_texture(GL_DEPTH_COMPONENT24, z.w, z.h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+   GLuint dfbo = zr_framebuffer(depth, 1);
+   GLuint out = zr_texture(GL_RGBA, G21_DI_OUT_PX, G21_DI_OUT_PX, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   GLuint ofbo = zr_framebuffer(out, 0), both;
+   float first = 0.0f, got;
+
+   if (!dfbo || !ofbo || !di_programs(p))
+      return 0;
+   for (unsigned f = 0; f < G21_DI_FRAMES; f++) {
+      const int empty = f % 5 == 4;
+
+      di_state(depth, state);
+      if (empty) {
+         p_glBindFramebuffer(GL_FRAMEBUFFER, dfbo);
+         p_glClear(GL_DEPTH_BUFFER_BIT);
+      } else {
+         zr_plane(dfbo, &z, 0);
+      }
+      /* (three draws that read it in one frame) */
+      for (unsigned k = 0; k < 3; k++)
+         zr_draw(ofbo, G21_DI_OUT_PX, G21_DI_OUT_PX, p[0][1]);
+      got = di_mean();
+      if (!f)
+         first = got;
+      if (empty ? got != 1.0f : got != first) {
+         printf("depthinsteady: frame %u: lit %.4f, want %.4f\n", f, got, empty ? 1.0f : first);
+         bad_cells++;
+      }
+   }
+   /* the clamped plane's part that is past 0.5 is lit, and it is neither none nor all of it */
+   if (first < 0.1f || first > 0.9f) {
+      printf("depthinsteady: %.4f of the picture is lit\n", first);
+      bad_cells++;
+   }
+   di_state(depth, plain);
+   for (unsigned i = 0; i < sizeof(flat) / sizeof(flat[0]); i++) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, dfbo);
+      p_glClearDepth(flat[i]);
+      p_glClear(GL_DEPTH_BUFFER_BIT);
+      zr_draw(ofbo, G21_DI_OUT_PX, G21_DI_OUT_PX, p[0][0]);
+      got = di_mean();
+      if (fabsf(got - flat[i]) > 1.0f / 255.0f) {
+         printf("depthinsteady: cleared to %.2f reads %.4f\n", flat[i], got);
+         bad_cells++;
+      }
+   }
+   p_glClearDepth(1.0);
+   /* sampled while it is the depth buffer of the same framebuffer, its test off: what was there before */
+   zr_plane(dfbo, &z, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, dfbo);
+   p_glReadPixels(z.w / 2, z.h / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &first);
+   zr_plane(dfbo, &z, 0);
+   out = zr_texture(GL_RGBA, z.w, z.h, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   both = zr_framebuffer(out, 0);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glBindTexture(GL_TEXTURE_2D, depth);
+   p_glDepthMask(GL_FALSE);
+   zr_draw(both, z.w, z.h, p[0][0]);
+   {
+      /* (uv * 4 - 1.5 is 0.5 in the middle) */
+      unsigned char c[G21_CHANNELS];
+
+      p_glReadPixels(z.w / 2, z.h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c);
+      if (fabsf(c[0] / 255.0f - first) > 3.0f / 255.0f) {
+         printf("depthinsteady: read beside its own depth buffer: %.4f, want %.4f\n", c[0] / 255.0f, first);
+         bad_cells++;
+      }
+   }
+   p_glDepthMask(GL_TRUE);
    return 1;
 }
 
@@ -3161,6 +3453,12 @@ main(int argc, char **argv)
       ran = case_zlsread(w, h);
    else if (sscanf(c, "zlstime%ux%u", &w, &h) == 2 && w && h)
       ran = case_zlstime(w, h);
+   else if (sscanf(c, "depthin%ux%u", &w, &h) == 2 && w && h)
+      ran = case_depthin(w, h);
+   else if (!strcmp(c, "depthin"))
+      ran = case_depthin(100, 60) && case_depthin(64, 64) && case_depthin(33, 97);
+   else if (!strcmp(c, "depthinsteady"))
+      ran = case_depthinsteady();
    else if (!strcmp(c, "keptcoord"))
       ran = case_keptcoord();
    else if (!strcmp(c, "fborows"))
@@ -3201,7 +3499,8 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
-                      "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord depthonly fborows keptcoord zlsread800x600 zlstime800x600\n");
+                      "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord depthonly fborows keptcoord zlsread800x600 zlstime800x600 "
+                      "depthin depthin100x60 depthinsteady\n");
       return 2;
    }
    err = p_glGetError();

@@ -161,6 +161,8 @@ struct sgx_resource {
    /* its sampled copy was made straight from zls (SGX_DEPTH_COPY): it has what the CPU copy, as long as
     * zls_stored is set, doesn't */
    bool zls_sampled;
+   /* the kick that stores into zls (use_seq is also that of one that only reads it) */
+   uint32_t zls_seq;
    /* its depth and stencil are undefined since the last render into it
     * (invalidate_resource): the next render loads neither, and the one being
     * recorded, if nothing more is drawn, doesn't store them */
@@ -244,6 +246,14 @@ struct sgx_zls_image {
    unsigned w, h; /* texels; the rows follow each other without a gap */
 };
 bool sgx_resource_zls_image(const struct sgx_resource *res, struct sgx_zls_image *img);
+
+/* whether the depth res holds is newest in its ZLS buffer, and its image can be read: *d but for the
+ * wraps, *va; *flat: it is one value all over, at *va. The render that stores it is submitted. */
+bool sgx_resource_depth_inplace(struct sgx_context *ctx, struct sgx_resource *res,
+                                struct sgx_depth_inplace *d, uint32_t *va, bool *flat);
+/* SGX_DEPTH_PCF: a LINEAR depth texture is filtered, a compared one as four compares (sgx_program.c
+ * lower_depth_taps) */
+bool sgx_depth_taps_on(void);
 
 /* brings res->cube0 up to date with level 0 (sgx_tex_words samples it) */
 bool sgx_resource_cube0(struct sgx_context *ctx, struct sgx_resource *res);

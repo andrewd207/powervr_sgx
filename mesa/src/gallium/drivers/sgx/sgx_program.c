@@ -3582,7 +3582,87 @@ lower_shadow_in_shader(nir_shader *nir, const uint8_t *compare,
 struct z24_unpack_data {
    uint32_t units, shadow;
    const uint16_t *swz;
+   const struct sgx_depth_inplace *inplace; /* the units read where they were rendered: size not 0 */
 };
+
+/* the stored depth's image (sgx_zls_image): the pixels a side of a block and the words of one */
+#define ZLS_BLOCK_PIXELS 32.0
+#define ZLS_BLOCK_WORDS  1024.0
+
+/* a coordinate's texel along axes of size n, a whole number, as the sampler wraps and picks the nearest */
+static nir_def *
+depth_texel(nir_builder *b, nir_def *c, unsigned wrap, nir_def *n)
+{
+   if (wrap == SGX_SLICE_WRAP_REPEAT) {
+      c = nir_ffract(b, c);
+   } else if (wrap == SGX_SLICE_WRAP_MIRROR) {
+      c = nir_fmul_imm(b, nir_ffract(b, nir_fmul_imm(b, c, 0.5)), 2.0);
+      c = nir_fmin(b, c, nir_fsub_imm(b, 2.0, c));
+   }
+   c = nir_fmul(b, c, n);
+   if (wrap == SGX_SLICE_WRAP_CLAMP)
+      c = nir_fmax(b, c, nir_imm_zero(b, c->num_components, 32));
+   return nir_ffloor(b, nir_fmin(b, c, nir_fadd_imm(b, n, -1.0)));
+}
+
+/*
+ * The depth of a read of a texture in its ZLS buffer: blocks of 32 x 32 pixels, across of them in a row,
+ * each 1024 words with its rows in order. As a linear image 1024 texels wide a row is a block, and 2048
+ * wide two of them. Pixel (32 bx + px, 32 by + py) is word 32 py + px of block across by + bx. All of it
+ * is exact in F32 but the row's division by the height, which is far within half a texel. The word is the
+ * depth, F32: no byte is put back together.
+ */
+static nir_def *
+depth_read_inplace(nir_builder *b, nir_tex_instr *tex, const struct sgx_depth_inplace *d)
+{
+   nir_def *st = nir_f2f32(b, tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa);
+   const int pi = nir_tex_instr_src_index(tex, nir_tex_src_projector);
+   const unsigned per_row = d->image[0] / (unsigned)ZLS_BLOCK_WORDS;
+   const double rows = d->image[1];
+
+   if (pi >= 0)
+      st = nir_fmul(b, st, nir_frcp(b, nir_f2f32(b, tex->src[pi].src.ssa)));
+   nir_def *size = nir_imm_vec2(b, d->size[0], d->size[1]), *at;
+
+   st = nir_trim_vector(b, st, 2);
+   if (d->wrap[0] == d->wrap[1])
+      at = depth_texel(b, st, d->wrap[0], size);
+   else
+      at = nir_vec2(b, depth_texel(b, nir_channel(b, st, 0), d->wrap[0], nir_channel(b, size, 0)),
+                    depth_texel(b, nir_channel(b, st, 1), d->wrap[1], nir_channel(b, size, 1)));
+   at = nir_fmul_imm(b, at, 1.0 / ZLS_BLOCK_PIXELS);
+   nir_def *px = nir_ffract(b, at), *blk = nir_fsub(b, at, px); /* pixels / 32, and the blocks */
+   nir_def *in[2] = {nir_channel(b, px, 0), nir_channel(b, px, 1)};
+   nir_def *block[2] = {nir_channel(b, blk, 0), nir_channel(b, blk, 1)};
+   /* (a row of pixels, 32 words, is 1/32 of the block's: in[1] as it is) */
+   nir_def *u = nir_ffma(b, in[0], nir_imm_float(b, 1.0 / ZLS_BLOCK_PIXELS),
+                         nir_fadd_imm(b, in[1], 0.5 / ZLS_BLOCK_WORDS));
+   nir_def *v;
+
+   if (per_row == 1) {
+      v = nir_ffma(b, block[1], nir_imm_float(b, d->across / rows),
+                   nir_ffma(b, block[0], nir_imm_float(b, 1.0 / rows), nir_imm_float(b, 0.5 / rows)));
+   } else {
+      nir_def *n = nir_ffma(b, block[1], nir_imm_float(b, d->across), block[0]);
+      nir_def *row = nir_ffloor(b, nir_fmul_imm(b, n, 1.0 / per_row));
+
+      u = nir_fmul_imm(b, nir_fadd(b, u, nir_fsub(b, n, nir_fmul_imm(b, row, per_row))), 1.0 / per_row);
+      v = nir_ffma(b, row, nir_imm_float(b, 1.0 / rows), nir_imm_float(b, 0.5 / rows));
+   }
+   nir_tex_instr *t = nir_tex_instr_create(b->shader, 1);
+
+   t->op = nir_texop_tex;
+   t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t->coord_components = 2;
+   t->dest_type = nir_type_float32;
+   t->texture_index = tex->texture_index;
+   t->sampler_index = tex->sampler_index;
+   t->backend_flags = SGX_TEX_WORD;
+   t->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(b, u, v));
+   nir_def_init(&t->instr, &t->def, 4, 32);
+   nir_builder_instr_insert(b, &t->instr);
+   return nir_channel(b, &t->def, 0);
+}
 
 /* one channel of a view swizzle (a PIPE_SWIZZLE_*) of the vector v */
 static nir_def *
@@ -3600,17 +3680,22 @@ lower_z24_unpack(nir_builder *b, nir_tex_instr *tex, void *data)
    const unsigned u = tex->texture_index;
 
    if (u >= PIPE_MAX_SAMPLERS || !(zd->units >> u & 1) || nir_tex_instr_is_query(tex) ||
-       tex->def.num_components != 4 || tex->is_shadow)
+       tex->def.num_components != 4 || tex->is_shadow || (tex->backend_flags & SGX_TEX_WORD))
       return false;
-   b->cursor = nir_after_instr(&tex->instr);
-   nir_def *t = &tex->def;
-   nir_def *d = nir_fmul_imm(b, nir_channel(b, t, Z24_HIGH_CHAN),
-                             Z24_BYTE_MAX * Z24_HIGH_WEIGHT / Z24_DEPTH_MAX);
+   const bool inplace = zd->inplace && u < SGX_SPEC_TEX_UNITS && zd->inplace[u].size[0];
+   nir_def *t = &tex->def, *d;
 
-   d = nir_ffma(b, nir_channel(b, t, Z24_MID_CHAN),
-                nir_imm_float(b, Z24_BYTE_MAX * Z24_MID_WEIGHT / Z24_DEPTH_MAX), d);
-   d = nir_ffma(b, nir_channel(b, t, Z24_LOW_CHAN),
-                nir_imm_float(b, Z24_BYTE_MAX * Z24_LOW_WEIGHT / Z24_DEPTH_MAX), d);
+   b->cursor = inplace ? nir_before_instr(&tex->instr) : nir_after_instr(&tex->instr);
+   if (inplace) {
+      d = depth_read_inplace(b, tex, &zd->inplace[u]);
+   } else {
+      d = nir_fmul_imm(b, nir_channel(b, t, Z24_HIGH_CHAN),
+                       Z24_BYTE_MAX * Z24_HIGH_WEIGHT / Z24_DEPTH_MAX);
+      d = nir_ffma(b, nir_channel(b, t, Z24_MID_CHAN),
+                   nir_imm_float(b, Z24_BYTE_MAX * Z24_MID_WEIGHT / Z24_DEPTH_MAX), d);
+      d = nir_ffma(b, nir_channel(b, t, Z24_LOW_CHAN),
+                   nir_imm_float(b, Z24_BYTE_MAX * Z24_LOW_WEIGHT / Z24_DEPTH_MAX), d);
+   }
    /* GL's depth texture before its mode's swizzle: the depth in X, Y and Z, 1 in W */
    nir_def *v = nir_vec4(b, d, d, d, nir_imm_float(b, 1.0f));
 
@@ -3625,23 +3710,74 @@ lower_z24_unpack(nir_builder *b, nir_tex_instr *tex, void *data)
                    z24_swizzle_chan(b, v, s >> (2 * Z24_SWZ_CHAN_BITS) & Z24_SWZ_CHAN_MASK),
                    z24_swizzle_chan(b, v, s >> (3 * Z24_SWZ_CHAN_BITS) & Z24_SWZ_CHAN_MASK));
    }
-   nir_def_rewrite_uses_after(t, v);
+   if (inplace)
+      nir_def_replace(t, v);
+   else
+      nir_def_rewrite_uses_after(t, v);
+   return true;
+}
+
+/* SGX_DEPTH_PCF: a sample of a LINEAR depth texture (data: the sizes, usse2_spec depth_taps) as the four
+ * texels of the bilinear filter, each at its centre, mixed with the filter's weights; of a compared
+ * texture the four compares. Before the compares are made and the texels read, either way. */
+static bool
+lower_depth_taps(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const uint16_t(*size)[2] = data;
+   const unsigned u = tex->texture_index;
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int mi = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+
+   if (u >= SGX_SPEC_TEX_UNITS || !size[u][0] || ci < 0 || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+       tex->is_array || (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl))
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *q = nir_steal_tex_src(tex, nir_tex_src_projector);
+
+   if (q) {
+      nir_def *inv = nir_frcp(b, q);
+      const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      const int m = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+
+      nir_src_rewrite(&tex->src[c].src, nir_fmul(b, tex->src[c].src.ssa, inv));
+      if (mi >= 0)
+         nir_src_rewrite(&tex->src[m].src, nir_fmul(b, tex->src[m].src.ssa, inv));
+   }
+   const int at = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   nir_def *st = nir_trim_vector(b, tex->src[at].src.ssa, 2);
+   nir_def *p = nir_fadd_imm(b, nir_fmul(b, st, nir_imm_vec2(b, size[u][0], size[u][1])), -0.5);
+   nir_def *i0 = nir_ffloor(b, p), *f = nir_fsub(b, p, i0), *t[4];
+
+   for (unsigned k = 0; k < ARRAY_SIZE(t); k++) {
+      nir_tex_instr *tap = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      nir_def *c = nir_fmul(b, nir_fadd(b, i0, nir_imm_vec2(b, (k & 1) + 0.5f, (k >> 1) + 0.5f)),
+                            nir_imm_vec2(b, 1.0f / size[u][0], 1.0f / size[u][1]));
+
+      nir_builder_instr_insert(b, &tap->instr);
+      nir_src_rewrite(&tap->src[at].src, c);
+      t[k] = &tap->def;
+   }
+   const unsigned n = tex->def.num_components;
+   nir_def *fx = nir_replicate(b, nir_channel(b, f, 0), n), *fy = nir_replicate(b, nir_channel(b, f, 1), n);
+
+   nir_def_replace(&tex->def, nir_flrp(b, nir_flrp(b, t[0], t[1], fx), nir_flrp(b, t[2], t[3], fx), fy));
    return true;
 }
 
 /* On the SGX544, a 24-bit depth unit's shadow samples become plain samples and compares
  * (lower_shadow_in_shader, each unit's function from the draw's sampler: spec compare), then
  * every sample of those units is put back together as the depth (lower_z24_unpack), which the
- * compare reads. A fixed-point depth's reference is clamped, as GL clamps it. Before
+ * compare reads. (A unit read where it was rendered, inplace: its depth is a word of the ZLS buffer, the
+ * rest is the same.) A fixed-point depth's reference is clamped, as GL clamps it. Before
  * nir_lower_tex: the units' swizzles are taken here, so swz_out (the swizzles left to
  * nir_lower_tex) has them cleared */
 static void
-lower_z24_samples(nir_shader *nir, uint32_t zunpack, const uint8_t *compare,
-                  const uint16_t *swz, uint16_t swz_out[PIPE_MAX_SAMPLERS])
+lower_z24_samples(nir_shader *nir, uint32_t zunpack, const struct sgx_depth_inplace *inplace,
+                  const uint8_t *compare, const uint16_t *swz, uint16_t swz_out[PIPE_MAX_SAMPLERS])
 {
    uint8_t cmp[PIPE_MAX_SAMPLERS] = {0};
    struct z24_unpack_data zd = {.units = zunpack, .shadow = shadow_units(nir) & zunpack,
-                                .swz = swz};
+                                .swz = swz, .inplace = inplace};
 
    for (unsigned u = 0; u < PIPE_MAX_SAMPLERS; u++)
       swz_out[u] = swz && !(zunpack >> u & 1) ? swz[u] : 0;
@@ -6620,8 +6756,15 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
     * the draw's (ctx->usse2_spec, set while a USSE2 program is made for a draw) */
    uint16_t z24_swz[PIPE_MAX_SAMPLERS];
 
-   if (opts.usse2 && !vertex && ctx->usse2_spec.zunpack) {
-      lower_z24_samples(nir, ctx->usse2_spec.zunpack, ctx->usse2_spec.compare, swz, z24_swz);
+   uint32_t depth_units = ctx->usse2_spec.zunpack;
+
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
+      if (ctx->usse2_spec.inplace[u].size[0])
+         depth_units |= BITFIELD_BIT(u);
+   if (opts.usse2 && !vertex && depth_units) {
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_depth_taps, nir_metadata_control_flow,
+               ctx->usse2_spec.depth_taps);
+      lower_z24_samples(nir, depth_units, ctx->usse2_spec.inplace, ctx->usse2_spec.compare, swz, z24_swz);
       swz = z24_swz;
    } else if (opts.usse2 && !vertex && !ctx->usse2_spec.specialised) {
       /* the program before its first draw (no views known): a compare unit's texture can
@@ -6634,7 +6777,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          if (cmp_units >> u & 1)
             cmp[u] = PIPE_FUNC_LEQUAL + 1;
       if (cmp_units & BITFIELD_MASK(SGX_SPEC_TEX_UNITS)) {
-         lower_z24_samples(nir, cmp_units & BITFIELD_MASK(SGX_SPEC_TEX_UNITS), cmp, swz,
+         lower_z24_samples(nir, cmp_units & BITFIELD_MASK(SGX_SPEC_TEX_UNITS), NULL, cmp, swz,
                            z24_swz);
          swz = z24_swz;
       }
@@ -7941,8 +8084,14 @@ dep_words_probe(const struct sgx_draw_knobs *k, uint32_t t[SGX_SPEC_TEX_WORDS])
 #define SGX_SPEC_FLAG_WORDS  (15u + SGX_SPEC_POINT_VP_WORDS)
 /* the per-unit view swizzles a specialisation's key holds */
 #define SGX_SPEC_SWZ_WORDS   PIPE_MAX_SAMPLERS
-/* the depth units and their compare functions a specialisation's key holds (zunpack, compare) */
-#define SGX_SPEC_DEPTH_WORDS (1u + SGX_SPEC_TEX_UNITS)
+/* the depth units and their compare functions a specialisation's key holds (zunpack, compare), then the
+ * units read where they were rendered and those with four taps, each one's words after them (inplace: sizes,
+ * image, across and wraps; depth_taps: the size) */
+#define SGX_SPEC_INPLACE_WORDS 3u
+#define SGX_SPEC_WRAP_S_SHIFT  16
+#define SGX_SPEC_WRAP_T_SHIFT  24
+#define SGX_SPEC_DEPTH_WORDS (3u + SGX_SPEC_TEX_UNITS * (1u + SGX_SPEC_INPLACE_WORDS + 1u))
+#define SGX_SPEC_PAIR_SHIFT  16 /* the second of two 16-bit values in a word */
 /* the border state a specialisation's key holds: the axes (two words) and the units filtered, then
  * for each unit with a border axis its colour and its size */
 #define SGX_SPEC_BORDER_COLOUR_WORDS 4u
@@ -7969,6 +8118,31 @@ spec_border_words(const struct sgx_usse2_spec *spec, uint32_t *w)
          w[n++] = fui(spec->border_color[u][c]);
       for (unsigned k = 0; k < SGX_SPEC_BORDER_SIZE_WORDS; k++)
          w[n++] = spec->border_size[u][k];
+   }
+   return n;
+}
+
+static unsigned
+spec_depth_words(const struct sgx_usse2_spec *spec, uint32_t *w)
+{
+   uint32_t *inplace = &w[0], *taps = &w[1];
+   unsigned n = 2;
+
+   *inplace = *taps = 0;
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
+      const struct sgx_depth_inplace *d = &spec->inplace[u];
+
+      if (d->size[0]) {
+         *inplace |= BITFIELD_BIT(u);
+         w[n++] = d->size[0] | (uint32_t)d->size[1] << SGX_SPEC_PAIR_SHIFT;
+         w[n++] = d->image[0] | (uint32_t)d->image[1] << SGX_SPEC_PAIR_SHIFT;
+         w[n++] = d->across | (uint32_t)d->wrap[0] << SGX_SPEC_WRAP_S_SHIFT |
+                  (uint32_t)d->wrap[1] << SGX_SPEC_WRAP_T_SHIFT;
+      }
+      if (spec->depth_taps[u][0]) {
+         *taps |= BITFIELD_BIT(u);
+         w[n++] = spec->depth_taps[u][0] | (uint32_t)spec->depth_taps[u][1] << SGX_SPEC_PAIR_SHIFT;
+      }
    }
    return n;
 }
@@ -8057,6 +8231,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    key[n_key++] = spec->zunpack;
    for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
       key[n_key++] = spec->compare[u];
+   n_key += spec_depth_words(spec, key + n_key);
    n_key += spec_border_words(spec, key + n_key);
    n_key += spec_slices_words(spec, key + n_key);
    return n_key;
@@ -8170,6 +8345,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    shape[n++] = spec->zunpack;
    for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
       shape[n++] = spec->compare[u];
+   n += spec_depth_words(spec, shape + n);
    n += spec_border_words(spec, shape + n);
    n += spec_slices_words(spec, shape + n);
    return XXH64(shape, n * sizeof(*shape), 0);
@@ -8355,7 +8531,8 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
       if (sgx544_tex_is_z24(v->format) && unit < SGX_SPEC_TEX_UNITS) {
          const struct pipe_sampler_state *ss = samplers[unit];
 
-         z |= 1u << unit;
+         if (vs || !(ctx->inplace_units >> unit & 1))
+            z |= 1u << unit;
          if (ss && ss->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE)
             compare[unit] = ss->compare_func + 1;
       }
@@ -8364,6 +8541,88 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
    *not_bgra = nb;
    *tex_float = fl;
    *zunpack = z;
+}
+
+/* a program's reads of unit are all of the kinds a read in place has a form for: a 2D texture at a coordinate,
+ * without an offset (the level is of no account, with one) */
+static uint32_t
+depth_unfit_units(nir_shader *nir)
+{
+   uint32_t unfit = 0;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            const unsigned u = tex->texture_index;
+
+            if (nir_tex_instr_src_index(tex, nir_tex_src_texture_deref) >= 0 ||
+                nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
+                nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0)
+               return ~0u; /* (which unit is not known here) */
+            if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels || u >= SGX_SPEC_TEX_UNITS)
+               continue;
+            if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl &&
+                 tex->op != nir_texop_txd) ||
+                tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
+                nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0)
+               unfit |= BITFIELD_BIT(u);
+         }
+      }
+   }
+   return unfit;
+}
+
+bool
+sgx_depth_unit_inplace(struct sgx_context *ctx, struct sgx_pipe_shader *so, unsigned unit)
+{
+   const struct pipe_sampler_view *v = ctx->views[unit];
+   const struct pipe_sampler_state *ss = ctx->samplers[unit];
+   struct sgx_depth_inplace *d = &ctx->inplace[unit];
+   unsigned wrap[2];
+   bool flat;
+
+   if (!so || !so->nir || !ss || ss->unnormalized_coords || v->target != PIPE_TEXTURE_2D ||
+       v->u.tex.first_level || !sgx544_tex_is_z24(v->format) || !sgx544_tex_wrap(ss->wrap_s, &wrap[0]) ||
+       !sgx544_tex_wrap(ss->wrap_t, &wrap[1]))
+      return false;
+   if (!so->depth_unfit_known) {
+      so->depth_unfit = depth_unfit_units(so->nir);
+      so->depth_unfit_known = true;
+   }
+   if ((so->depth_unfit >> unit & 1) ||
+       !sgx_resource_depth_inplace(ctx, sgx_resource(v->texture), d, &ctx->inplace_va[unit], &flat))
+      return false;
+   ctx->inplace_flat |= flat ? BITFIELD_BIT(unit) : 0;
+   d->wrap[0] = wrap[0];
+   d->wrap[1] = wrap[1];
+   return true;
+}
+
+/* the depth units of a USSE2 pixel program's draw that are read where they were rendered, and with
+ * SGX_DEPTH_PCF those of either kind that are filtered LINEAR both ways, at one level */
+static void
+sgx544_depth_reads(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
+                   struct sgx_usse2_spec *spec)
+{
+   unsigned unit;
+
+   BITSET_FOREACH_SET (unit, so->nir->info.textures_used, SGX_SPEC_TEX_UNITS) {
+      const struct pipe_sampler_view *v = ctx->views[unit];
+      const struct pipe_sampler_state *ss = ctx->samplers[unit];
+
+      if (ctx->inplace_units >> unit & 1)
+         spec->inplace[unit] = ctx->inplace[unit];
+      if (sgx_depth_taps_on() && v && v->texture && ss && sgx544_tex_is_z24(v->format) &&
+          v->target == PIPE_TEXTURE_2D && ss->min_img_filter == PIPE_TEX_FILTER_LINEAR &&
+          ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR &&
+          (ss->min_mip_filter == PIPE_TEX_MIPFILTER_NONE || v->u.tex.first_level == v->u.tex.last_level)) {
+         spec->depth_taps[unit][0] = u_minify(v->texture->width0, v->u.tex.first_level);
+         spec->depth_taps[unit][1] = u_minify(v->texture->height0, v->u.tex.first_level);
+      }
+   }
 }
 
 /* The border state of a USSE2 pixel program's draw: the units with a CLAMP_TO_BORDER axis (st/mesa
@@ -8926,6 +9185,7 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                       &spec.zunpack, spec.compare);
       sgx544_border(ctx, so, &spec);
       sgx544_slices(ctx, so, &spec);
+      sgx544_depth_reads(ctx, so, &spec);
    } else {
       spec.points = ctx->prim544 == SGXWS_POINTS && so->writes_psize;
       spec.point_coord = spec.points && ctx->fs && ctx->fs->point_coord544;
@@ -9108,6 +9368,10 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    memset(&ctx->usse2_spec, 0, sizeof(ctx->usse2_spec));
    ctx->stats.spec_compiles++;
    ctx->stats.spec_compile_ns += os_time_get_nano() - t0;
+   if (stage == MESA_SHADER_FRAGMENT && (so->nir->info.textures_used[0] & ctx->inplace_units)) {
+      ctx->stats.zinplace_programs++;
+      ctx->stats.zinplace_program_ns += os_time_get_nano() - t0;
+   }
    /* (templates are looked for again at the next change of values alone after a compile for
     * other texture words, blend state or varyings) */
    if (!values_only)

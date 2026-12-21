@@ -263,6 +263,11 @@ sgx_stats_report(struct sgx_context *ctx)
               "sgx stats: rendered depth textures copied to be sampled: %u (%u straight), %llu Kpixels, %.1f ms each\n",
               ctx->stats.zcopies, ctx->stats.zcopies_direct,
               (unsigned long long)(ctx->stats.zcopy_px >> 10), ctx->stats.zcopy_ns * ms / ctx->stats.zcopies);
+   if (ctx->stats.zinplace)
+      fprintf(stderr,
+              "sgx stats: rendered depth textures read in place: %u by a draw (%u of one value), %u programs made for it (%.1f ms)\n",
+              ctx->stats.zinplace, ctx->stats.zinplace_flat, ctx->stats.zinplace_programs,
+              ctx->stats.zinplace_program_ns * ms);
    fprintf(stderr,
            "sgx stats: USSE programs copied to the code heaps: %u pixel (%llu KiB), %u vertex "
            "(%llu KiB); %.1f / %.1f a frame\n",
@@ -396,10 +401,12 @@ sgx_context_destroy(struct pipe_context *pctx)
       for (unsigned i = 0; i < ctx->num_rts; i++)
          sgxws_rt_destroy(ctx->hw,
                           ctx->rts[i]); /* flushes this context's frame */
-      if (sgxws_bo_valid(&ctx->ms_zls)) {
+      if (sgxws_bo_valid(&ctx->ms_zls) || sgxws_bo_valid(&ctx->flat_depth))
          sgxws_wait_idle(ctx->hw, 2000);
+      if (sgxws_bo_valid(&ctx->ms_zls))
          sgxws_bo_free(screen->dev, &ctx->ms_zls);
-      }
+      if (sgxws_bo_valid(&ctx->flat_depth))
+         sgxws_bo_free(screen->dev, &ctx->flat_depth);
    }
    simple_mtx_unlock(&screen->lock);
 

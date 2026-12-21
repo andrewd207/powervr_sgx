@@ -900,6 +900,19 @@ sgx544_tex_encode_slice(const struct sgx544_tex_fmt *f, const struct sgx_slices 
 }
 
 bool
+sgx544_tex_wrap(unsigned wrap, unsigned *out)
+{
+   unsigned word;
+
+   if (!wrap_value(wrap, &word))
+      return false;
+   *out = word == SGX544_T0_WRAP_VAL_REPEAT   ? SGX_SLICE_WRAP_REPEAT
+          : word == SGX544_T0_WRAP_VAL_MIRROR ? SGX_SLICE_WRAP_MIRROR
+                                              : SGX_SLICE_WRAP_CLAMP;
+   return true;
+}
+
+bool
 sgx544_tex_slice_state(const struct pipe_sampler_state *ss, unsigned first, unsigned last,
                        struct sgx_slices *s)
 {
@@ -908,13 +921,11 @@ sgx544_tex_slice_state(const struct pipe_sampler_state *ss, unsigned first, unsi
    const unsigned wrap[SGX_SLICE_AXES] = {ss->wrap_s, ss->wrap_t, ss->wrap_r};
 
    for (unsigned i = 0; i < SGX_SLICE_AXES; i++) {
-      unsigned word;
+      unsigned w;
 
-      if (!wrap_value(wrap[i], &word))
+      if (!sgx544_tex_wrap(wrap[i], &w))
          return false;
-      s->wrap[i] = word == SGX544_T0_WRAP_VAL_REPEAT   ? SGX_SLICE_WRAP_REPEAT
-                   : word == SGX544_T0_WRAP_VAL_MIRROR ? SGX_SLICE_WRAP_MIRROR
-                                                       : SGX_SLICE_WRAP_CLAMP;
+      s->wrap[i] = w;
    }
    /* (with a filter each way the slices are mixed for both, and the NEAREST one rounds) */
    s->linear = min_linear || mag_linear;

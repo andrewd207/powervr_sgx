@@ -1388,6 +1388,21 @@ sgx_resource_zls_image(const struct sgx_resource *res, struct sgx_zls_image *img
    return true;
 }
 
+/* SGX_DEPTH_INPLACE: a pixel program reads a rendered depth texture where the render stored it */
+#define DEPTH_INPLACE_VAL_OFF 0 /* from the sampled copy (SGX_DEPTH_COPY), as before */
+#define DEPTH_INPLACE_VAL_ON  1
+#define DEPTH_INPLACE_VAL_TWO 2 /* a test's: the image two blocks a row whatever its height */
+DEBUG_GET_ONCE_NUM_OPTION(sgx_depth_inplace, "SGX_DEPTH_INPLACE", DEPTH_INPLACE_VAL_ON)
+/* SGX_DEPTH_PCF=1: LINEAR depth textures are filtered. Off, a LINEAR one gives its nearest texel, as the
+ * sampled copy's bytes always did */
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_depth_pcf, "SGX_DEPTH_PCF", false)
+
+bool
+sgx_depth_taps_on(void)
+{
+   return debug_get_option_sgx_depth_pcf();
+}
+
 static void
 zls_image_dump(struct sgx_resource *res)
 {
@@ -1413,9 +1428,68 @@ zls_kick(struct sgx_context *ctx, struct sgx_resource *res)
    if (ctx->recording_zs == res && sgx_recording(ctx))
       sgx_flush_frame(ctx);
    simple_mtx_lock(&screen->lock);
-   if (screen->hw && res->use_seq == sgxws_next_seq(screen->hw))
+   /* (not use_seq: a frame that only reads the buffer goes on) */
+   if (screen->hw && res->zls_seq == sgxws_next_seq(screen->hw))
       sgxws_flush(screen->hw, 0);
    simple_mtx_unlock(&screen->lock);
+}
+
+/* the address of an image that is depth 0 or 1 all over (SGX_DEPTH_FLAT_SIDE), 0 without memory for it */
+static uint32_t
+flat_depth_va(struct sgx_context *ctx, bool far)
+{
+   struct sgx_screen *screen = sgx_screen(ctx->base.screen);
+   const uint32_t bytes = SGX_DEPTH_FLAT_WORDS * sizeof(float);
+
+   if (!sgxws_bo_valid(&ctx->flat_depth)) {
+      simple_mtx_lock(&screen->lock);
+      const int e = sgxws_bo_alloc(screen->dev, &ctx->flat_depth, SGXWS_MEM_TEXTURE, 2 * bytes, 0x1000);
+
+      simple_mtx_unlock(&screen->lock);
+      if (e || !ctx->flat_depth.map) {
+         memset(&ctx->flat_depth, 0, sizeof(ctx->flat_depth));
+         return 0;
+      }
+      for (unsigned i = 0; i < 2 * SGX_DEPTH_FLAT_WORDS; i++)
+         ((float *)ctx->flat_depth.map)[i] = i < SGX_DEPTH_FLAT_WORDS ? 0.0f : 1.0f;
+   }
+   return ctx->flat_depth.va + (far ? bytes : 0);
+}
+
+/* Not in place, but from the sampled copy: a texture whose copy has the newest depth already (an uploaded
+ * one), a 4x render's samples, levels, a depth buffer that the framebuffer drawn into writes (its tiles are
+ * stored while others are still shaded), and one value all over that is neither 0 nor 1. */
+bool
+sgx_resource_depth_inplace(struct sgx_context *ctx, struct sgx_resource *res, struct sgx_depth_inplace *d,
+                           uint32_t *va, bool *flat)
+{
+   const long on = debug_get_option_sgx_depth_inplace();
+   const uint32_t w = res->base.width0, h = res->base.height0;
+   unsigned width = on == DEPTH_INPLACE_VAL_TWO ? DEPTH_RAW_WIDTH_TWO : DEPTH_RAW_WIDTH_ONE_BLOCK;
+
+   if (on == DEPTH_INPLACE_VAL_OFF || debug_get_option_sgx_depth_raw() != DEPTH_RAW_VAL_OFF ||
+       !sgx544_depth_target_sampled(res) || !sgxws_bo_valid(&res->zls) || res->zls_w < w || res->zls_h < h ||
+       res->zls_samples > 1 || res->base.target != PIPE_TEXTURE_2D || res->base.array_size > 1 ||
+       res->base.last_level || ctx->framebuffer.zsbuf.texture == &res->base ||
+       !((res->zls_stored && !res->zls_sampled) || res->zls_unsampled))
+      return false;
+   const uint32_t pixels = zls_plane_pixels(res, res->zls_w, res->zls_h);
+
+   if (DIV_ROUND_UP(pixels, width) > SGX544_T1_SIZE_MAX)
+      width = DEPTH_RAW_WIDTH_TWO;
+   if (DIV_ROUND_UP(pixels, width) > SGX544_T1_SIZE_MAX)
+      return false;
+   zls_kick(ctx, res);
+   *d = (struct sgx_depth_inplace){
+      .size = {w, h},
+      .across = DIV_ROUND_UP(res->zls_w, ZLS_HT_BLOCK),
+      .image = {width, DIV_ROUND_UP(pixels, width)},
+   };
+   *flat = res->zls_flat.on; /* (known once the render is submitted) */
+   if (*flat && res->zls_flat.depth != 0.0f && res->zls_flat.depth != 1.0f)
+      return false;
+   *va = *flat ? flat_depth_va(ctx, res->zls_flat.depth != 0.0f) : res->zls.va;
+   return *va != 0;
 }
 
 /* the renders that store into the ZLS buffer are done */

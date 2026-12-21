@@ -244,6 +244,10 @@ bool sgx544_tex_slice_words(const struct sgx544_tex_fmt *f, const struct sgx_sli
  * X byte is replaced by PIPE_SWIZZLE_1. */
 bool sgx544_tex_view_swizzle(enum pipe_format format, const uint8_t swz[4], uint16_t *out);
 
+/* a PIPE_TEX_WRAP_* as the sampler has it, for a program that wraps the coordinate itself
+ * (SGX_SLICE_WRAP_*); false for the wraps the sampler has no word for */
+bool sgx544_tex_wrap(unsigned wrap, unsigned *out);
+
 /* T3 */
 #define SGX544_T3_B13_SHIFT              13 /* set in every scene seen */
 #define SGX544_T3_B13_FLAG               BIT(SGX544_T3_B13_SHIFT)

@@ -674,6 +674,8 @@ draw_submit(struct sgx_context *ctx, const uint32_t *verts, unsigned n_verts,
       if (sgxws_draw(ctx->hw, &d)) {
          SGX_DBG(DRAW, "SGX544: the draw wasn't recorded\n");
       } else {
+         sgx_umem_drawn(ctx, vs);
+         sgx_umem_drawn(ctx, fs);
          /* the kick that reads the buffers' copies: stamped after the draw, which may have
           * submitted the frame and started the next (zc_draw_resident) */
          if (vf) {

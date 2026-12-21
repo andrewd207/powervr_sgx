@@ -6258,8 +6258,9 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    uint32_t old_code = so->prog.code;
 
    if (why) {
-      fprintf(stderr, "sgx: %s shader: not drawn on this core yet: %s\n",
-              vertex ? "vertex" : "fragment", why);
+      if (!so->umem_may_help)
+         fprintf(stderr, "sgx: %s shader: not drawn on this core yet: %s\n",
+                 vertex ? "vertex" : "fragment", why);
       return false;
    }
    if (ctx->usse2_capture) {
@@ -6731,6 +6732,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    /* uniform block n's address in constant SGX_K_UBO + n (fill_consts) */
    if (nir->info.num_ubos)
       opts.ubo_base_k = SGX_K_UBO;
+   if (so->umem)
+      opts.ubo_base_k = so->umem->k;
    if (vtx_fmt) {
       memcpy(opts.vtx_fmt, vtx_fmt, sizeof(opts.vtx_fmt));
       memcpy(so->vtx_fmt, vtx_fmt, sizeof(so->vtx_fmt));
@@ -7384,7 +7387,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    const bool hit = cached && sgx_disk_cache_load(screen, key, &out);
 
    if (!hit && sgx_compile(nir, &opts, &vary, &out)) {
-      if (!quiet)
+      if (!quiet && !so->umem_may_help)
          fprintf(stderr, "sgx: %s shader did not compile:\n%s\n",
                  vertex ? "vertex" : "fragment", out.log ? out.log : "");
       sgx_shader_free(&out);
@@ -9035,9 +9038,13 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                  struct sgx_pipe_shader **chosen)
 {
    const mesa_shader_stage stage = so->nir->info.stage;
-   const uint32_t *cb = (const uint32_t *)sgx_draw_constants(ctx, stage);
-   const struct pipe_constant_buffer *cbuf = &ctx->constants[stage];
-   unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
+   unsigned avail;
+   const uint32_t *cb = sgx_umem_constants(ctx, so, &avail);
+
+   if (so->umem && !cb) {
+      SGX_DBG(DRAW, "SGX544: no memory for a program's uniform arrays\n");
+      return false;
+   }
    uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * (1 + SGX_SPEC_TEX_WORDS) +
                  SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS +
                   SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS + SGX_SPEC_SLICES_WORDS +
@@ -9349,16 +9356,59 @@ sgx_usse2_hoist_values(struct sgx_context *ctx, struct sgx_pipe_shader *so)
 {
    if (!so->n_hoist544)
       return;
-   const mesa_shader_stage stage = so->nir->info.stage;
-   const uint32_t *cb = (const uint32_t *)sgx_draw_constants(ctx, stage);
-   const struct pipe_constant_buffer *cbuf = &ctx->constants[stage];
-   unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
+   unsigned avail;
+   const uint32_t *cb = sgx_umem_values(ctx, so, &avail);
    uint32_t vals[SGX_HOIST_NODES_MAX];
 
    sgx_hoist_eval(so->hoist544, so->n_hoist544, cb, avail, vals);
    for (unsigned k = 0; k < so->prog.n_xsa544; k++)
       if (so->xsa544_node[k] >= 0 && (unsigned)so->xsa544_node[k] < so->n_hoist544)
          so->prog.xsa544[k] = vals[so->xsa544_node[k]];
+}
+
+/* A USSE2 shader's first compile. One that has no program with its uniforms as immediates is tried
+ * with the arrays it reads at an index in memory (sgx_umem.h): those the compiler's chain of selects
+ * doesn't take, then every one. SGX_UNIFORM_MEM says otherwise */
+static bool
+compile_with_arrays(struct sgx_context *ctx, struct sgx_pipe_shader *so)
+{
+   const int mode = sgx_umem_mode();
+   const unsigned limits[] = {SGX_UNIFORM_LADDER_SLOTS_MAX, 0};
+   nir_shader *st = NULL;
+   bool ok;
+
+   if (mode >= 0)
+      sgx_umem_move(so, mode);
+   so->umem_may_help = mode == SGX_UMEM_WHEN_NEEDED && sgx_umem_indexed(so);
+   const bool retry = so->umem_may_help;
+
+   ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0, 0, 0,
+                       false, false);
+   for (unsigned k = 0; !ok && retry && k < ARRAY_SIZE(limits); k++) {
+      nir_shader *was = so->nir;
+      struct sgx_umem *was_umem = so->umem;
+
+      if (!st)
+         st = nir_shader_clone(NULL, was);
+      so->nir = nir_shader_clone(NULL, st);
+      so->umem = NULL;
+      if (sgx_umem_move(so, limits[k])) {
+         ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0, 0,
+                             0, false, false);
+         ralloc_free(was);
+      } else {
+         ralloc_free(so->nir);
+         so->nir = was;
+         so->umem = was_umem;
+      }
+   }
+   ralloc_free(st);
+   so->umem_may_help = false;
+   /* (once more for the messages kept back) */
+   if (!ok && retry)
+      ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0, 0, 0,
+                          false, false);
+   return ok;
 }
 
 static void sgx_delete_shader_state(struct pipe_context *pctx, void *hwcso);
@@ -9386,6 +9436,7 @@ sgx_create_shader_state(struct pipe_context *pctx,
    /* a host-tiled core: the draw module runs the vertex shader on the CPU,
     * and the pixel program is a fixed one (sgx_draw530.c) */
    bool host_tiled = sgx_screen(pctx->screen)->core->host_tiled;
+   const bool usse2 = sgx_screen(pctx->screen)->core->usse == SGX_USSE2;
 
    if (host_tiled && nir->info.stage == MESA_SHADER_VERTEX) {
       so->ht_nir = nir_shader_clone(NULL, nir);
@@ -9426,8 +9477,12 @@ sgx_create_shader_state(struct pipe_context *pctx,
          sgx_delete_shader_state(pctx, so);
          return NULL;
       }
-      bool ok = compile_shader(ctx, so, nir, NULL, 0, 0, NULL, 0, NULL, false,
-                               0, NULL, 0, 0, 0, 0, false, false);
+      bool ok = usse2 && sgx_umem_mode() != SGX_UMEM_NEVER
+                   ? compile_with_arrays(ctx, so)
+                   : compile_shader(ctx, so, nir, NULL, 0, 0, NULL, 0, NULL, false,
+                                    0, NULL, 0, 0, 0, 0, false, false);
+
+      nir = so->nir;
 
       /* more inputs than the pixel program's DOUTIs: the samples dependent
        * (the program samples them; no DOUTI each), the variants too */

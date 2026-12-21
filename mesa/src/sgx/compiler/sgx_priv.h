@@ -545,6 +545,8 @@ enum sgx_debug2 {
    /* USSE2: a cheap value read more than once is computed again at each use, as before, also where
     * the registers do not run short (sgx_compile_remat) */
    SGX_DBG2_REMAT_ALWAYS = BITFIELD64_BIT(36),
+   /* one wait after a run of uniform array reads (load_global_constant_offset), not one after each */
+   SGX_DBG2_MEM_BATCH = BITFIELD64_BIT(37),
 };
 
 static inline bool
@@ -561,6 +563,15 @@ sgx_debug2(const struct sgx_ctx *c, uint64_t flag)
 
 /* SGX_COMPILER_DEBUG2 from the environment (sgx_compile.c), for passes before sgx_compile */
 uint64_t sgx_debug2_env(void);
+
+/* the driver's copy of a uniform array (sgx_nir.c uniform_mem_instr): read only, and the address inside
+ * the copy whatever the index, so a pixel program reads it too, also for a pixel that is not covered */
+static inline bool
+sgx_is_uniform_mem(nir_instr *instr)
+{
+   return instr && instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global_constant_offset;
+}
 
 static inline unsigned
 sgx_const_sa(const struct sgx_ctx *c, unsigned k)

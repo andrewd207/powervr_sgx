@@ -22,6 +22,8 @@ files_sgx = files(
   'sgx_screen.h',
   'sgx_spec_patch.c',
   'sgx_spec_patch.h',
+  'sgx_umem.c',
+  'sgx_umem.h',
   'sgx_state.c',
   'sgx_tex544.c',
   'sgx_tex544.h',

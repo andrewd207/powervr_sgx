@@ -39,6 +39,10 @@
  *   varyings  programs of one to eight varying vec4s, as quads and as points of the default size
  *   arbtemps  an ARB fragment program of 16 temporaries
  *   attribs   a program of 12 vertex attributes
+ *   uarrN     a uniform array of N vec4s read at an index of the vertex's, every element, new values between
+ *             two draws of a frame; uarrfsN: by the pixel program; uarrmany: several arrays; uarrwildN:
+ *             indices out of the array; uarrdraws: 600 draws a frame with new values each
+ *   skinN     ms a frame of 6144 vertices, each moved by four of N bones (rigidN: by one)
  *   depthonly a framebuffer of a depth texture alone (a shadow map), then sampled
  *   manydraws eight frames of 12000 draws, each with its own texture state and constant
  *   edgeflag  glEdgeFlag: an outline without the edge that is flagged off (not done by the driver)
@@ -297,6 +301,10 @@
    X(void, glGetProgramInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *))                        \
    X(void, glUseProgram, (GLuint))                                                             \
    X(GLint, glGetUniformLocation, (GLuint, const GLchar *))                                    \
+   X(void, glDrawElements, (GLenum, GLsizei, GLenum, const void *))                             \
+   X(void, glUniform1fv, (GLint, GLsizei, const GLfloat *))                                     \
+   X(void, glUniform4fv, (GLint, GLsizei, const GLfloat *))                                     \
+   X(void, glUniformMatrix4fv, (GLint, GLsizei, GLboolean, const GLfloat *))                    \
    X(void, glUniform1i, (GLint, GLint))                                                        \
    X(void, glGetQueryiv, (GLenum, GLenum, GLint *))                                            \
    X(void, glUniform1f, (GLint, GLfloat))                                                      \
@@ -3475,6 +3483,396 @@ case_edgeflag(void)
    return 1;
 }
 
+/*
+ * Uniform arrays read at an index known only at run time. The picture is a grid of UARR_CELLS cells, cell
+ * i drawn by an index of its own; an element's red and green say which it is, blue which upload.
+ */
+#define UARR_GRID       16u /* cells a side */
+#define UARR_CELLS      (UARR_GRID * UARR_GRID)
+#define UARR_CELL_PX    (G21_SIZE_PX / UARR_GRID)
+#define UARR_VERTS      6u  /* a cell's */
+#define UARR_LEVEL(k)   ((k) * 16u + 8u)
+#define UARR_UPLOADS    4u
+#define UARR_UPLOAD_LEVEL(u) (40u + 50u * (u))
+#define UARR_TOLERANCE  1
+#define UARR_SOURCE     1600
+#define UARR_FLOATS_MAX (UARR_CELLS * 4)
+#define UARR_MANY_VEC4  70u /* uarrmany's arrays */
+#define UARR_MANY_FLOAT 90u
+#define UARR_MANY_MAT4  20u
+#define UARR_DRAWS      600u /* uarrdraws: draws a frame, each with an upload of its own */
+#define UARR_DRAWS_SIZE 65u
+
+struct uarr_vertex {
+   float pos[2], index;
+};
+
+static GLuint
+uarr_program(const char *what, const char *vs, const char *fs)
+{
+   GLuint p = p_glCreateProgram();
+   GLint ok = 0;
+   char log[512];
+
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   p_glBindAttribLocation(p, 0, "pos");
+   p_glBindAttribLocation(p, 1, "index");
+   p_glBindAttribLocation(p, 2, "bone");
+   p_glBindAttribLocation(p, 3, "weight");
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      p_glGetProgramInfoLog(p, sizeof(log), NULL, log);
+      printf("%s: link: %s\n", what, log);
+      return 0;
+   }
+   p_glUseProgram(p);
+   return p;
+}
+
+/* the cells' vertices, cell i with index at(i) */
+static void
+uarr_grid(struct uarr_vertex v[UARR_CELLS * UARR_VERTS], const float index[UARR_CELLS])
+{
+   static const unsigned char corner[UARR_VERTS][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+
+   for (unsigned i = 0; i < UARR_CELLS * UARR_VERTS; i++) {
+      const unsigned c = i / UARR_VERTS;
+
+      v[i].pos[0] = 2.0f * (c % UARR_GRID + corner[i % UARR_VERTS][0]) / UARR_GRID - 1.0f;
+      v[i].pos[1] = 2.0f * (c / UARR_GRID + corner[i % UARR_VERTS][1]) / UARR_GRID - 1.0f;
+      v[i].index = index[c];
+   }
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(*v), v[0].pos);
+   p_glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, sizeof(*v), &v[0].index);
+   p_glEnableVertexAttribArray(0);
+   p_glEnableVertexAttribArray(1);
+}
+
+static void
+uarr_values(float *e, unsigned n, unsigned upload)
+{
+   for (unsigned i = 0; i < n; i++) {
+      e[4 * i] = UARR_LEVEL(i % UARR_GRID) / 255.0f;
+      e[4 * i + 1] = UARR_LEVEL(i / UARR_GRID) / 255.0f;
+      e[4 * i + 2] = UARR_UPLOAD_LEVEL(upload) / 255.0f;
+      e[4 * i + 3] = 1.0f;
+   }
+}
+
+/* cell c's pixels against want; prints the first few that are wrong */
+static int
+uarr_cell(const char *what, const unsigned char *px, unsigned c, const unsigned want[3], unsigned *wrong)
+{
+   for (unsigned i = 0; i < UARR_CELL_PX * UARR_CELL_PX; i++) {
+      const unsigned x = c % UARR_GRID * UARR_CELL_PX + i % UARR_CELL_PX;
+      const unsigned y = c / UARR_GRID * UARR_CELL_PX + i / UARR_CELL_PX;
+      const unsigned char *g = px + (y * G21_SIZE_PX + x) * G21_CHANNELS;
+
+      if (abs(g[0] - (int)want[0]) <= UARR_TOLERANCE && abs(g[1] - (int)want[1]) <= UARR_TOLERANCE &&
+          abs(g[2] - (int)want[2]) <= UARR_TOLERANCE)
+         continue;
+      if ((*wrong)++ < 4)
+         printf("%s: cell %u: %u %u %u, not %u %u %u\n", what, c, g[0], g[1], g[2], want[0], want[1],
+                want[2]);
+      return 0;
+   }
+   return 1;
+}
+
+/* uarrN, uarrfsN: an array of N vec4s read by the vertex or the pixel program, every element; the even
+ * cells' draw and the odd ones' in one frame, with new values between them, over two frames */
+static int
+case_uarr(const char *what, unsigned n, int fragment)
+{
+   static struct uarr_vertex v[UARR_CELLS * UARR_VERTS];
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   static float e[UARR_FLOATS_MAX], index[UARR_CELLS];
+   static uint16_t half[2][UARR_CELLS / 2 * UARR_VERTS];
+   char vs[UARR_SOURCE], fs[UARR_SOURCE];
+   unsigned wrong = 0, n_half[2] = {0, 0};
+
+   if (!n || n > UARR_CELLS)
+      return 0;
+   snprintf(vs, sizeof(vs), "#version 120\nattribute vec2 pos;\nattribute float index;\nvarying vec4 c;\n"
+                            "%s"
+                            "void main() { gl_Position = vec4(pos, 0.0, 1.0); c = %s; }\n",
+            fragment ? "" : "uniform vec4 e[SIZE];\n", fragment ? "vec4(index)" : "e[int(index)]");
+   snprintf(fs, sizeof(fs), "#version 120\nvarying vec4 c;\n%s"
+                            "void main() { gl_FragColor = %s; }\n",
+            fragment ? "uniform vec4 e[SIZE];\n" : "", fragment ? "e[int(c.x + 0.5)]" : "c");
+   char *at = strstr(fragment ? fs : vs, "SIZE"), rest[UARR_SOURCE];
+
+   strcpy(rest, at + strlen("SIZE"));
+   snprintf(at, UARR_SOURCE - (at - (fragment ? fs : vs)), "%u%s", n, rest);
+   GLuint p = uarr_program(what, vs, fs);
+
+   if (!p)
+      return 0;
+   for (unsigned c = 0; c < UARR_CELLS; c++) {
+      index[c] = c % n;
+      for (unsigned k = 0; k < UARR_VERTS; k++)
+         half[c & 1][n_half[c & 1]++] = c * UARR_VERTS + k;
+   }
+   uarr_grid(v, index);
+   for (unsigned frame = 0; frame < UARR_UPLOADS / 2; frame++) {
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      for (unsigned k = 0; k < 2; k++) {
+         uarr_values(e, n, 2 * frame + k);
+         p_glUniform4fv(p_glGetUniformLocation(p, "e"), n, e);
+         p_glDrawElements(GL_TRIANGLES, n_half[k], GL_UNSIGNED_SHORT, half[k]);
+      }
+      p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      for (unsigned c = 0; c < UARR_CELLS; c++) {
+         const unsigned i = c % n;
+         const unsigned want[3] = {UARR_LEVEL(i % UARR_GRID), UARR_LEVEL(i / UARR_GRID),
+                                   UARR_UPLOAD_LEVEL(2 * frame + (c & 1))};
+
+         uarr_cell(what, px, c, want, &wrong);
+      }
+   }
+   printf("%s: %u of %u cells wrong\n", what, wrong, UARR_CELLS * UARR_UPLOADS / 2);
+   bad_cells += wrong != 0;
+   return 1;
+}
+
+/* uarrmany: arrays of vec4s, floats and matrices in one program, with uniforms of other kinds between them,
+ * one also read at constant indices */
+static int
+case_uarrmany(void)
+{
+   static const char *vs =
+      "#version 120\n"
+      "attribute vec2 pos;\nattribute float index;\nvarying vec4 c;\n"
+      "uniform vec4 first;\nuniform vec4 a[70];\nuniform vec4 middle;\nuniform float f[90];\n"
+      "uniform mat4 m[20];\nuniform vec4 last;\n"
+      "void main() {\n"
+      "   int i = int(index);\n"
+      "   int k = i - i / 20 * 20;\n"
+      "   gl_Position = vec4(pos, 0.0, 1.0);\n"
+      "   c = vec4(a[i - i / 70 * 70].x * first.x, f[i - i / 90 * 90] * middle.y, m[k][2].z * last.z, 1.0);\n"
+      "   c.x += a[0].y + a[69].z;\n"
+      "}\n";
+   static struct uarr_vertex v[UARR_CELLS * UARR_VERTS];
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   static float a[UARR_MANY_VEC4 * 4], f[UARR_MANY_FLOAT], m[UARR_MANY_MAT4 * 16], index[UARR_CELLS];
+   const GLuint p = uarr_program("uarrmany", vs, "#version 120\nvarying vec4 c;\n"
+                                                 "void main() { gl_FragColor = c; }\n");
+   unsigned wrong = 0;
+
+   if (!p)
+      return 0;
+   for (unsigned i = 0; i < UARR_MANY_VEC4; i++)
+      a[4 * i] = (100 + i) / 255.0f / 2;
+   a[1] = 20 / 255.0f;
+   a[4 * (UARR_MANY_VEC4 - 1) + 2] = 10 / 255.0f;
+   for (unsigned i = 0; i < UARR_MANY_FLOAT; i++)
+      f[i] = (50 + 2 * i) / 255.0f / 4;
+   for (unsigned i = 0; i < UARR_MANY_MAT4; i++)
+      m[16 * i + 10] = (30 + 11 * i) / 255.0f / 8;
+   p_glUniform4f(p_glGetUniformLocation(p, "first"), 2, 0, 0, 0);
+   p_glUniform4f(p_glGetUniformLocation(p, "middle"), 0, 4, 0, 0);
+   p_glUniform4f(p_glGetUniformLocation(p, "last"), 0, 0, 8, 0);
+   p_glUniform4fv(p_glGetUniformLocation(p, "a"), UARR_MANY_VEC4, a);
+   p_glUniform1fv(p_glGetUniformLocation(p, "f"), UARR_MANY_FLOAT, f);
+   p_glUniformMatrix4fv(p_glGetUniformLocation(p, "m"), UARR_MANY_MAT4, GL_FALSE, m);
+   for (unsigned c = 0; c < UARR_CELLS; c++)
+      index[c] = c;
+   uarr_grid(v, index);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, UARR_CELLS * UARR_VERTS);
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned c = 0; c < UARR_CELLS; c++) {
+      const unsigned want[3] = {130 + c % UARR_MANY_VEC4, 50 + 2 * (c % UARR_MANY_FLOAT),
+                                30 + 11 * (c % UARR_MANY_MAT4)};
+
+      uarr_cell("uarrmany", px, c, want, &wrong);
+   }
+   printf("uarrmany: %u of %u cells wrong\n", wrong, UARR_CELLS);
+   bad_cells += wrong != 0;
+   return 1;
+}
+
+/* uarrwildN: indices out of the array in the first cells. Their colours are nobody's promise, and are
+ * printed (one past the end reads the last element here), but the other cells must be right */
+static int
+case_uarrwild(const char *what, unsigned n)
+{
+   static const float wild[] = {-1.0f, -100.0f, -1e6f, -3e9f, 1e6f, 3e9f, 1e30f, -1e30f, 16384.0f, 4194304.0f};
+   const unsigned n_wild = sizeof(wild) / sizeof(wild[0]) + 3;
+   static struct uarr_vertex v[UARR_CELLS * UARR_VERTS];
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   static float e[UARR_FLOATS_MAX], index[UARR_CELLS];
+   char vs[UARR_SOURCE];
+   unsigned wrong = 0;
+
+   if (!n || n > UARR_CELLS)
+      return 0;
+   snprintf(vs, sizeof(vs), "#version 120\nattribute vec2 pos;\nattribute float index;\nvarying vec4 c;\n"
+                            "uniform vec4 e[%u];\n"
+                            "void main() { gl_Position = vec4(pos, 0.0, 1.0); c = e[int(index)]; }\n", n);
+   const GLuint p = uarr_program(what, vs, "#version 120\nvarying vec4 c;\n"
+                                           "void main() { gl_FragColor = c; }\n");
+
+   if (!p)
+      return 0;
+   for (unsigned c = 0; c < UARR_CELLS; c++)
+      index[c] = c < n_wild - 3 ? wild[c] : c == n_wild - 3 ? n : c == n_wild - 2 ? n + 1.0f
+                 : c == n_wild - 1 ? NAN : (float)(c % n);
+   uarr_grid(v, index);
+   uarr_values(e, n, 0);
+   p_glUniform4fv(p_glGetUniformLocation(p, "e"), n, e);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, UARR_CELLS * UARR_VERTS);
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned c = 0; c < UARR_CELLS; c++) {
+      const unsigned i = c % n;
+      const unsigned want[3] = {UARR_LEVEL(i % UARR_GRID), UARR_LEVEL(i / UARR_GRID), UARR_UPLOAD_LEVEL(0)};
+
+      if (c < n_wild) {
+         const unsigned char *g = px + c * UARR_CELL_PX * G21_CHANNELS;
+
+         printf("%s: index %g reads %u %u %u\n", what, index[c], g[0], g[1], g[2]);
+      } else {
+         uarr_cell(what, px, c, want, &wrong);
+      }
+   }
+   printf("%s: %u of the %u cells with an index in the array wrong\n", what, wrong, UARR_CELLS - n_wild);
+   bad_cells += wrong != 0;
+   return 1;
+}
+
+/* uarrdraws: UARR_DRAWS draws a frame, each of a cell and with values of its own (SGX_UMEM_CHUNKS=2: more than
+ * the driver's memory for them, which is then taken again while the frame goes on) */
+static int
+case_uarrdraws(void)
+{
+   static struct uarr_vertex v[UARR_CELLS * UARR_VERTS];
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   static float e[UARR_DRAWS_SIZE * 4], index[UARR_CELLS];
+   const GLuint p = uarr_program("uarrdraws",
+                                 "#version 120\nattribute vec2 pos;\nattribute float index;\nvarying vec4 c;\n"
+                                 "uniform vec4 e[65];\n"
+                                 "void main() { gl_Position = vec4(pos, 0.0, 1.0); c = e[int(index)]; }\n",
+                                 "#version 120\nvarying vec4 c;\nvoid main() { gl_FragColor = c; }\n");
+   unsigned wrong = 0;
+
+   if (!p)
+      return 0;
+   for (unsigned c = 0; c < UARR_CELLS; c++)
+      index[c] = c % UARR_DRAWS_SIZE;
+   uarr_grid(v, index);
+   for (unsigned frame = 0; frame < 3; frame++) {
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      for (unsigned d = 0; d < UARR_DRAWS; d++) {
+         for (unsigned i = 0; i < UARR_DRAWS_SIZE; i++) {
+            e[4 * i] = ((d + 7 * i) & 0xff) / 255.0f;
+            e[4 * i + 1] = (d >> 2) / 255.0f;
+            e[4 * i + 2] = (100 + frame) / 255.0f;
+         }
+         p_glUniform4fv(p_glGetUniformLocation(p, "e"), UARR_DRAWS_SIZE, e);
+         p_glDrawArrays(GL_TRIANGLES, d % UARR_CELLS * UARR_VERTS, UARR_VERTS);
+      }
+   }
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned c = 0; c < UARR_CELLS; c++) {
+      /* (the last draw of the cell) */
+      const unsigned d = (UARR_DRAWS - 1 - c) / UARR_CELLS * UARR_CELLS + c;
+      const unsigned want[3] = {(d + 7 * (c % UARR_DRAWS_SIZE)) & 0xff, d >> 2, 102};
+
+      uarr_cell("uarrdraws", px, c, want, &wrong);
+   }
+   printf("uarrdraws: %u of %u cells wrong\n", wrong, UARR_CELLS);
+   bad_cells += wrong != 0;
+   return 1;
+}
+
+/* skinN, rigidN: the time of a frame of SKIN_VERTS vertices moved by N bones of three rows each, four
+ * weighted bones a vertex or one, the bones new in each frame. Every bone moves its vertices to where they
+ * were, by a row of its own size, so the picture is one colour when all of it is right */
+#define SKIN_GRID       32u /* quads a side */
+#define SKIN_VERTS      (SKIN_GRID * SKIN_GRID * UARR_VERTS)
+#define SKIN_BONES_MAX  85u
+#define SKIN_WARMUP     8u
+#define SKIN_US         4e6
+#define SKIN_ROWS       3u
+
+static int
+case_skin(const char *what, unsigned bones, int weights)
+{
+   static const unsigned char corner[UARR_VERTS][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+   static float pos[SKIN_VERTS][3], bone[SKIN_VERTS][4], weight[SKIN_VERTS][4];
+   static float rows[SKIN_BONES_MAX * SKIN_ROWS][4];
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   char vs[UARR_SOURCE];
+   struct timespec a, b;
+   double us = 0.0;
+   unsigned f, wrong = 0;
+
+   if (!bones || bones > SKIN_BONES_MAX)
+      return 0;
+   snprintf(vs, sizeof(vs),
+            "#version 120\n"
+            "attribute vec3 pos;\nattribute vec4 bone;\nattribute vec4 weight;\nuniform vec4 rows[%u];\n"
+            "vec3 moved(float n) { int i = int(n) * 3; vec4 p = vec4(pos, 1.0);\n"
+            "   return vec3(dot(rows[i], p), dot(rows[i + 1], p), dot(rows[i + 2], p)); }\n"
+            "void main() { gl_Position = vec4(%s, 1.0); }\n",
+            bones * SKIN_ROWS,
+            weights ? "moved(bone.x) * weight.x + moved(bone.y) * weight.y + "
+                      "moved(bone.z) * weight.z + moved(bone.w) * weight.w"
+                    : "moved(bone.x)");
+   const GLuint p =
+      uarr_program(what, vs, "#version 120\nvoid main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n");
+
+   if (!p)
+      return 0;
+   for (unsigned i = 0; i < SKIN_VERTS; i++) {
+      const unsigned q = i / UARR_VERTS;
+
+      pos[i][0] = 2.0f * (q % SKIN_GRID + corner[i % UARR_VERTS][0]) / SKIN_GRID - 1.0f;
+      pos[i][1] = 2.0f * (q / SKIN_GRID + corner[i % UARR_VERTS][1]) / SKIN_GRID - 1.0f;
+      for (unsigned k = 0; k < 4; k++) {
+         bone[i][k] = (q * 7 + k * 5) % bones;
+         weight[i][k] = 0.1f + 0.1f * k;
+      }
+   }
+   p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, pos);
+   p_glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 0, bone);
+   p_glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, 0, weight);
+   p_glEnableVertexAttribArray(0);
+   p_glEnableVertexAttribArray(2);
+   if (weights)
+      p_glEnableVertexAttribArray(3);
+   p_glClearColor(1, 0, 0, 1);
+   for (f = 0; us < SKIN_US; f++) {
+      if (f == SKIN_WARMUP) {
+         p_glFinish();
+         clock_gettime(CLOCK_MONOTONIC, &a);
+      }
+      /* (z is 0 in every vertex: its column may change from frame to frame) */
+      for (unsigned i = 0; i < bones * SKIN_ROWS; i++)
+         for (unsigned k = 0; k < 4; k++)
+            rows[i][k] = k == 2 ? (float)(f * 13 + i) : k == i % SKIN_ROWS;
+      p_glUniform4fv(p_glGetUniformLocation(p, "rows"), bones * SKIN_ROWS, rows[0]);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(GL_TRIANGLES, 0, SKIN_VERTS);
+      p_glFinish();
+      if (f < SKIN_WARMUP)
+         continue;
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      us = (b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) / 1e3;
+   }
+   printf("%s: %.3f ms a frame of %u vertices over %u frames\n", what, us / 1e3 / (f - SKIN_WARMUP),
+          SKIN_VERTS, f - SKIN_WARMUP);
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned i = 0; i < G21_SIZE_PX * G21_SIZE_PX; i++)
+      wrong += px[i * G21_CHANNELS] != 0 || px[i * G21_CHANNELS + 1] != G21_FULL;
+   printf("%s: %u of %u pixels wrong\n", what, wrong, G21_SIZE_PX * G21_SIZE_PX);
+   bad_cells += wrong != 0;
+   return 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3548,6 +3946,20 @@ main(int argc, char **argv)
       ran = case_varyings();
    else if (!strcmp(c, "arbtemps"))
       ran = case_arbtemps();
+   else if (!strcmp(c, "uarrmany"))
+      ran = case_uarrmany();
+   else if (!strcmp(c, "uarrdraws"))
+      ran = case_uarrdraws();
+   else if (!strncmp(c, "uarrwild", 8))
+      ran = case_uarrwild(c, atoi(c + 8));
+   else if (!strncmp(c, "uarrfs", 6))
+      ran = case_uarr(c, atoi(c + 6), 1);
+   else if (!strncmp(c, "uarr", 4))
+      ran = case_uarr(c, atoi(c + 4), 0);
+   else if (!strncmp(c, "skin", 4))
+      ran = case_skin(c, atoi(c + 4), 1);
+   else if (!strncmp(c, "rigid", 5))
+      ran = case_skin(c, atoi(c + 5), 0);
    else if (!strcmp(c, "attribs"))
       ran = case_attribs();
    else if (!strcmp(c, "depthonly"))
@@ -3578,7 +3990,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
-                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps attribs depthonly manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord\n");
+                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps attribs uarr21 uarrfs21 uarrmany uarrwild65 uarrdraws skin21 rigid21 depthonly manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }
    err = p_glGetError();

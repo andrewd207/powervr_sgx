@@ -5470,6 +5470,8 @@ s2_emit_derivative(struct s2_ctx *s, nir_intrinsic_instr *in, struct s2_val *v, 
 #define S2_LDST_SIZE_VAL_DWORD   0u
 #define S2_SPILL_DRC             0u       /* phase 2: every reload on DRC 0, waited on at once */
 #define S2_SPILL_RPT             1u       /* one dword a word: a repeat steps the base too */
+#define S2_SPILL_OFFSET_MAX      127u     /* ld/st's 7-bit immediate offset, in dwords */
+#define S2_SPILL_DWORD_BYTES     4u
 
 /* a source's component in a register of its own, as a memory word's base and value take it */
 static struct s2_ref
@@ -5517,21 +5519,42 @@ static void
 s2_emit_load_global(struct s2_ctx *s, nir_intrinsic_instr *in, struct s2_val *v)
 {
    const unsigned n = in->def.num_components;
+   const bool uniform_mem = sgx_is_uniform_mem(&in->instr);
+   unsigned first = 0; /* dwords past the address */
 
-   if (!s2_mem_ok(s, in, in->def.bit_size, n))
+   if (uniform_mem ? in->def.bit_size != 32 || n > S2_VEC4 : !s2_mem_ok(s, in, in->def.bit_size, n)) {
+      if (uniform_mem)
+         sgx_fail(s->c, "USSE2: a uniform array of %u-bit values in memory", in->def.bit_size);
       return;
-   const struct s2_ref base = s2_mem_reg(s, &in->src[0], 0);
+   }
+   if (uniform_mem)
+      first = nir_src_as_uint(in->src[1]) / S2_SPILL_DWORD_BYTES;
+   if (first + n - 1 > S2_SPILL_OFFSET_MAX) {
+      sgx_fail(s->c, "USSE2: a load %u dwords past its address", first);
+      return;
+   }
+   const nir_legacy_src from = nir_legacy_chase_src(&in->src[0]);
+   struct s2_ref base = s2_src_comp(s, &from, 0);
+
+   /* (an address several loads share is not copied for each) */
+   if (!uniform_mem || base.file != S2_V || base.neg || base.abs)
+      base = s2_mem_reg(s, &in->src[0], 0);
 
    v->kind = S2_VAL_V;
    v->n = s2_new_vreg(s, n);
    v->comp = 0;
-   for (unsigned k = 0; k < n; k++) {
-      struct s2_ins *ld = s2_mem_word(s, SGX2_ISA_OPC_LD, base, k);
+   /* (a component nothing reads has no register of its own until the wait: another of these loads
+    * could have it) */
+   u_foreach_bit (k, nir_def_components_read(&in->def)) {
+      struct s2_ins *ld = s2_mem_word(s, SGX2_ISA_OPC_LD, base, first + k);
 
       ld->in.drc = S2_SPILL_DRC;
       ld->src[2] = s2_ref(S2_IMM, 0); /* no range: the assembler's unused source */
       ld->dst = s2_vref(v->n, k);
    }
+   /* (membatch: one wait for a run of them) */
+   if (uniform_mem && sgx_debug2(s->c, SGX_DBG2_MEM_BATCH) && sgx_is_uniform_mem(nir_instr_next(&in->instr)))
+      return;
    /* (the wait orders what reads the registers after the loads: s2_sched's fences) */
    struct s2_ins *w = s2_add(s, SGX2_ISA_OPC_WDF);
 
@@ -5718,6 +5741,7 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
       return;
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_global_constant_offset:
       s2_emit_load_global(s, in, v);
       return;
    case nir_intrinsic_store_global:
@@ -10104,12 +10128,10 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 
 /* spilling's limits and weights */
 #define S2_SPILL_SLOT_DWORDS     S2_LANES /* a pair */
-#define S2_SPILL_OFFSET_MAX      127u     /* ld/st's 7-bit immediate offset, in dwords */
 #define S2_SPILL_SLOTS_MAX       ((S2_SPILL_OFFSET_MAX + 1) / S2_SPILL_SLOT_DWORDS)
 #define S2_SPILL_LOOP_WEIGHT     8u       /* a touch in a loop counts this much per depth */
 #define S2_SPILL_LOOP_DEPTH_MAX  6u       /* (the weight's power stops here) */
 #define S2_SPILL_SCORE_SCALE     16u      /* fixed point for the gap per weighted touch */
-#define S2_SPILL_DWORD_BYTES     4u
 #define S2_SPILL_PAIR_REGS       2u       /* the spill pair: the base, then the offset (the prologue's temporary) */
 #define S2_SPILL_BASE_REG        0u       /* S2_SPILL n: the base */
 #define S2_SPILL_OFFSET_REG      1u       /* S2_SPILL n: the offset */

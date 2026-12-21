@@ -14,6 +14,7 @@
 
 #include "sgx_compiler.h"
 #include "sgx_spec_patch.h"
+#include "sgx_umem.h"
 #include "sgxws.h"
 
 struct sgx_resource;
@@ -434,6 +435,8 @@ struct sgx_pipe_shader {
    struct sgx_tex_base tex_base[SGX_TEX_BASES_MAX];
    bool words_stale;
    int16_t xsa544_node[SGX_SEC_SA_MAX];
+   struct sgx_umem *umem; /* USSE2: its uniform arrays in memory, NULL for none (freed with nir) */
+   bool umem_may_help; /* a compile that another with arrays in memory follows: no messages */
    bool native_integers;      /* compiled with them: its driver constants in
                                  the SGX_K_SIZE block, raw integers */
    bool point_coord544;       /* fragment, USSE2: it computes gl_PointCoord from a varying the point
@@ -726,6 +729,7 @@ struct sgx_context {
    bool queries_off, query_pending;
    struct sgxws_bo query_bo;
    struct sgxws_bo vs_probe_bo; /* SGX_VS_PROBE's guarded buffer (sgx_program.c) */
+   struct sgx_umem_chunks umem; /* its programs' uniform arrays */
    uint32_t query_next, *query_seq, query_last;
    /* the render condition (sgx_state.c): its query (NULL when none), the
     * result that skips (inverted) and its mode */
@@ -844,6 +848,9 @@ struct sgx_context {
       /* programs made for a template of moving values (spec_patch_adopt: compiled for its probe
        * values, then patched), and the probe compiles' time */
       unsigned spec_adopts;
+      /* uniform arrays copied to memory, and waits for room there (sgx_umem.c) */
+      unsigned umem_copies, umem_waits;
+      uint64_t umem_bytes;
       uint64_t spec_compile_ns, spec_patch_ns, spec_probe_ns, base_patch_ns;
       uint64_t zc_mapped_bytes; /* copied from buffers mapped for writes */
       unsigned blit_gpu, blit_copy, blit_cpu;

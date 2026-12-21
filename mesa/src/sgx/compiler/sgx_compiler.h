@@ -166,6 +166,16 @@ enum sgx_remat {
    SGX_REMAT_USES,     /* computes it again at each use: keeping it failed or costs more */
 };
 
+/* what a read of a uniform array in memory may reach past the array's end, whatever its index: an
+ * element's stride at most (sgx_nir.c uniform_mem_split) */
+#define SGX_UNIFORM_MEM_PAD_BYTES 512u
+/* and at a wild index: what is readable from the array's address on, a power of two past every constant a
+ * program can name, and the padding more */
+#define SGX_UNIFORM_MEM_WINDOW_BYTES 0x4000u
+/* USSE2: the most vec4s of a uniform array that is read at a run-time index by a chain of selects over its
+ * elements (sgx_nir.c uniform_ladder_instr); a larger one is refused */
+#define SGX_UNIFORM_LADDER_SLOTS_MAX 64u
+
 struct sgx_compile_options {
    const struct sgx_layout *layout; /* NULL: the compiler's own numbering */
    /* SGX_COMPILER_DEBUG flags (sgx_priv.h enum sgx_debug) added to the environment's: a test
@@ -269,7 +279,9 @@ struct sgx_compile_options {
    bool int_uniform_words;
    /* the constant number whose word the driver loads with uniform block
     * 0's GPU address; block n's is constant ubo_base_k + n (raw 32 bits).
-    * 0: the program has no uniform blocks */
+    * 0: the program has no uniform blocks. USSE2: the uniform arrays the driver keeps in memory
+    * (sgx_umem.h), each a load_ubo's block with its range, and
+    * SGX_UNIFORM_MEM_WINDOW_BYTES + SGX_UNIFORM_MEM_PAD_BYTES readable from its address on */
    unsigned ubo_base_k;
    /* fragment: bit i, output i (FRAG_RESULT_DATA0 + i) arrives as one 32-bit
     * word already packed for its render target's format (the driver's

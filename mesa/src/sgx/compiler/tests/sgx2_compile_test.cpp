@@ -4768,6 +4768,55 @@ count_of(const std::string &t, const char *what)
    return n;
 }
 
+/* A uniform array in the driver's copy (sgx_umem.h; opts.ubo_base_k): its address is a constant, an index
+ * is bounded and added to it, and the elements are loaded. Two rows of one element share the address, a
+ * component nothing reads is not loaded (its register could be another load's before the wait), and
+ * a read at a constant index needs no arithmetic */
+constexpr unsigned UMEM_K = 4, UMEM_SLOTS = 65, UMEM_SLOT_BYTES = 16;
+constexpr uint32_t UMEM_VALUES[] = {0, 0, 0, 0, 0x40100000u};
+
+static nir_def *
+umem_read(nir_builder *b, nir_def *at)
+{
+   return nir_load_ubo(b, 4, 32, nir_imm_int(b, 0), at, .align_mul = UMEM_SLOT_BYTES, .range_base = 0,
+                       .range = UMEM_SLOTS * UMEM_SLOT_BYTES);
+}
+
+TEST_F(sgx2_compile_test, uniform_array_in_memory)
+{
+   nir_def *x = nir_load_var(&b, varying("x", 1, VARYING_SLOT_VAR0));
+   nir_def *at = nir_imul_imm(&b, nir_imul_imm(&b, nir_f2i32(&b, x), 3), UMEM_SLOT_BYTES);
+   nir_def *row0 = umem_read(&b, at), *row1 = umem_read(&b, nir_iadd_imm(&b, at, UMEM_SLOT_BYTES));
+   nir_def *last = umem_read(&b, nir_imm_int(&b, 5 * UMEM_SLOT_BYTES));
+
+   colour(nir_vec4(&b, nir_channel(&b, row0, 0), nir_channel(&b, row0, 2), nir_channel(&b, row1, 3),
+                   nir_channel(&b, last, 1)));
+   extra_opts.ubo_base_k = UMEM_K;
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = UMEM_VALUES;
+   extra_opts.uniform_dwords = ARRAY_SIZE(UMEM_VALUES);
+   ASSERT_TRUE(compile()) << out.log;
+   const std::string t = text();
+
+   EXPECT_EQ(count_of(t, "ld.a.d"), 4u) << t;
+   EXPECT_EQ(count_of(t, "ima32"), 1u) << t; /* one address for both rows */
+   EXPECT_NE(t.find(", #0 "), std::string::npos) << t;
+   EXPECT_NE(t.find(", #2 "), std::string::npos) << t;
+   EXPECT_NE(t.find(", #7 "), std::string::npos) << t;
+   EXPECT_NE(t.find(", #21 "), std::string::npos) << t;
+}
+
+/* without a copy of the driver's the ladder is what there is, and it stops at 64 vec4s */
+TEST_F(sgx2_compile_test, uniform_array_past_the_ladder_refused)
+{
+   nir_def *x = nir_load_var(&b, varying("x", 1, VARYING_SLOT_VAR0));
+
+   colour(nir_load_uniform(&b, 4, 32, nir_imul_imm(&b, nir_f2i32(&b, x), LADDER_COMPS), .base = 0,
+                           .range = UMEM_SLOTS * LADDER_COMPS, .dest_type = nir_type_float32));
+   EXPECT_FALSE(compile());
+   EXPECT_NE(strstr(out.log, "indexed uniform array"), nullptr) << out.log;
+}
+
 /* a blur's taps: more reads than the pa window. Every read of the unit names the one state quad,
  * each texel is unpacked after its wait, and the reads take the window's pairs again in turn */
 TEST_F(sgx2_dep_wrap_test, many_reads_of_one_unit_share_a_quad_and_take_pairs_again)

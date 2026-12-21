@@ -258,6 +258,10 @@ sgx_stats_report(struct sgx_context *ctx)
            ctx->stats.spec_rebases, ctx->stats.spec_unfolded, ctx->stats.spec_give_ups,
            ctx->stats.spec_failed_kept, ctx->stats.spec_variants, ctx->stats.base_patches,
            ctx->stats.base_patch_ns * ms);
+   if (ctx->stats.umem_copies)
+      fprintf(stderr, "sgx stats: uniform arrays copied to memory: %u (%llu KiB), %u waits for room\n",
+              ctx->stats.umem_copies, (unsigned long long)(ctx->stats.umem_bytes >> 10),
+              ctx->stats.umem_waits);
    fprintf(stderr,
            "sgx stats: USSE programs copied to the code heaps: %u pixel (%llu KiB), %u vertex "
            "(%llu KiB); %.1f / %.1f a frame\n",
@@ -355,6 +359,7 @@ sgx_context_destroy(struct pipe_context *pctx)
 
    sgx_finish(ctx);
    sgx_vs_probe_fini(ctx);
+   sgx_umem_fini(ctx);
    sgx_draw_fini(ctx);
    if (ctx->blitter)
       util_blitter_destroy(ctx->blitter);

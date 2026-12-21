@@ -959,6 +959,7 @@ pack_varyings_once(struct sgx_varyings *out, bool pack_shared, bool coord_sets)
       unsigned idx[ARRAY_SIZE(out->v)];
       /* a set a sampled coordinate has to itself (sgx_varying.coord) */
       bool alone[SGX_MAX_SETS] = {false};
+      uint8_t kind[SGX_MAX_SETS] = {0}; /* sgx_varying.kind of what is in the set */
       unsigned n = out->n;
 
       for (unsigned i = 0; i < n; i++)
@@ -1000,6 +1001,7 @@ pack_varyings_once(struct sgx_varyings *out, bool pack_shared, bool coord_sets)
                for (unsigned r = 0; r < v->rows && ok; r++) {
                   uint8_t before = used[s + r];
                   ok = !(before & (mask << c));
+                  ok &= !v->kind || !kind[s + r] || kind[s + r] == v->kind;
                   if (coord_sets)
                      ok &= !alone[s + r] && (!v->coord || (!before && !c));
                   delta += vary_set_cost(before | (mask << c)) -
@@ -1024,6 +1026,7 @@ pack_varyings_once(struct sgx_varyings *out, bool pack_shared, bool coord_sets)
          for (unsigned r = 0; r < v->rows; r++) {
             used[v->set + r] |= mask << v->comp;
             alone[v->set + r] |= coord_sets && v->coord;
+            kind[v->set + r] = v->kind ? v->kind : kind[v->set + r];
          }
       }
       memset(out->set_comps, 0, sizeof(out->set_comps));
@@ -1088,9 +1091,8 @@ pack_varyings_once(struct sgx_varyings *out, bool pack_shared, bool coord_sets)
    return true;
 }
 
-/* the sets a layout iterates */
-static unsigned
-vary_sets_used(const struct sgx_varyings *v)
+unsigned
+sgx_varying_sets_used(const struct sgx_varyings *v)
 {
    unsigned n = 0;
 
@@ -1113,7 +1115,7 @@ sgx_pack_varyings(struct sgx_varyings *out, bool pack_shared)
    *in = *out;
    bool ok = pack_varyings_once(out, true, true);
 
-   if (!ok || vary_sets_used(out) > SGX2_PIXEL_SETS_MAX) {
+   if (!ok || sgx_varying_sets_used(out) > SGX2_PIXEL_SETS_MAX) {
       *out = *in;
       ok = pack_varyings_once(out, true, false);
    }

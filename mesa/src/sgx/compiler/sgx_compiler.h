@@ -539,6 +539,8 @@ struct sgx_varying {
     * coordinate, which the PDS can iterate and sample itself): the USSE2 packing gives it a set
     * of its own (sgx_pack_varyings) */
    bool coord;
+   /* 0, or how it is interpolated: varyings of different kinds don't share a set */
+   uint8_t kind;
 };
 
 /* noperspective: the vertex shader writes v * w (gl_Position.w) and w
@@ -891,6 +893,8 @@ bool sgx_nir_sanitize_nan_varyings(struct nir_shader *nir);
  * is unless pack_shared (USSE2: pack scalars into shared sets to save the
  * pixel task's registers). False: more than 10 x 4 components */
 bool sgx_pack_varyings(struct sgx_varyings *v, bool pack_shared);
+/* the sets a layout iterates */
+unsigned sgx_varying_sets_used(const struct sgx_varyings *v);
 
 /* The components of a one-row fragment input var the program reads, bit k for component k (a
  * load_deref of the variable or a lowered load of its slot, through what reads the loaded

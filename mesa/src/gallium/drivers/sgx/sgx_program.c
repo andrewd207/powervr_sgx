@@ -2032,10 +2032,32 @@ vary_trim_on(void)
    return !v || atoi(v) != 0;
 }
 
+/* what a varying's set may be shared with (sgx_varying.kind). A pixel task iterates them all alike (a flat one is
+ * equal at a primitive's vertices, a noperspective one is divided by its w), so this only keeps the
+ * layout ready for a form of the iterator that doesn't */
+#define VARY_KIND_ANY                0u
+#define VARY_KIND_VAL_SMOOTH         1u
+#define VARY_KIND_VAL_FLAT           2u
+#define VARY_KIND_VAL_NOPERSPECTIVE  3u
+#define VARY_KIND_CENTROID_FLAG      0x4u
+
+static uint8_t
+varying_kind(const nir_variable *var)
+{
+   const uint8_t kind = var->data.interpolation == INTERP_MODE_FLAT ? VARY_KIND_VAL_FLAT
+                        : var->data.interpolation == INTERP_MODE_NOPERSPECTIVE
+                           ? VARY_KIND_VAL_NOPERSPECTIVE
+                           : VARY_KIND_VAL_SMOOTH;
+
+   return var->data.centroid && kind != VARY_KIND_VAL_FLAT ? kind | VARY_KIND_CENTROID_FLAG : kind;
+}
+
+/* fit: the layout that fits a program past the pixel task's sets: the built-ins are as wide as what the
+ * pixel program reads of them, not four components each */
 static void
 assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
                      bool legacy_flat, bool narrow, bool quiet, bool pack_shared,
-                     bool colour_set)
+                     bool colour_set, bool fit)
 {
    nir_variable_mode mode = nir->info.stage == MESA_SHADER_VERTEX
                                ? nir_var_shader_out
@@ -2122,7 +2144,7 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
        * writes and the PDS iterates no more (jellyfish's vWorld.xyz and vFresnel.r: 10 of 13
        * components; sgx544-a31.md "Iterating fewer components"). The vertex program follows the
        * fragment program's layout (vs_for), so both stages agree */
-      if (pack_shared && nir->info.stage == MESA_SHADER_FRAGMENT && !legacy && !frac &&
+      if (pack_shared && nir->info.stage == MESA_SHADER_FRAGMENT && (!legacy || fit) && !frac &&
           rows == 1 && !glsl_type_is_array(var->type) && !glsl_type_is_matrix(t) &&
           !glsl_base_type_is_integer(glsl_get_base_type(t)) && vary_trim_on()) {
          nir_component_mask_t read = sgx_frag_input_comps_read(nir, var);
@@ -2170,6 +2192,7 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
       v->precision = var->data.precision;
       v->noperspective =
          var->data.interpolation == INTERP_MODE_NOPERSPECTIVE;
+      v->kind = fit ? varying_kind(var) : VARY_KIND_ANY;
       v->flat = (!legacy || legacy_flat) &&
                 nir->info.stage == MESA_SHADER_FRAGMENT &&
                 var->data.interpolation == INTERP_MODE_FLAT;
@@ -2204,6 +2227,7 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
       v->rows = 1;
       v->comps = 1;
       v->precision = GLSL_PRECISION_HIGH;
+      v->kind = fit ? VARY_KIND_VAL_NOPERSPECTIVE : VARY_KIND_ANY;
       if (set < SGX_MAX_SETS)
          vary->set_comps[set] = MAX2(vary->set_comps[set], 1);
    }
@@ -2247,6 +2271,29 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
    vary->point_size = sprite || psize;
 }
 
+/* more than an SGX544 pixel task iterates, gl_FragCoord (frag_coord) one of its iterations */
+static bool
+past_pixel_sets(const struct sgx_varyings *vary, bool frag_coord)
+{
+   return vary->overflow || sgx_varying_sets_used(vary) + frag_coord > SGX2_PIXEL_SETS_MAX;
+}
+
+/* A USSE2 vertex program on its own: its draws' programs are made for the pixel program's layout, of what that
+ * reads. The one made at first only has to compile, so it leaves out the last varyings past the sets */
+static void
+drop_varyings(struct sgx_varyings *vary)
+{
+   while (past_pixel_sets(vary, false) && vary->n) {
+      unsigned k = vary->n - 1;
+
+      if (k && !strcmp(vary->v[k].name, SGX_NOPERSPECTIVE_W))
+         k--;
+      memmove(&vary->v[k], &vary->v[k + 1], (vary->n - k - 1) * sizeof(vary->v[0]));
+      vary->n--;
+      vary->overflow = !sgx_pack_varyings(vary, true);
+   }
+}
+
 /* Integers at full width first; only if that layout runs past the ten sets
  * do ES lowp/mediump integers narrow to one F32 dword each (ES allows it: a
  * program that would not link otherwise).  full_width: never narrow (a
@@ -2275,16 +2322,45 @@ assign_varyings(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
       saved[n].precision = var->data.precision;
       n++;
    }
-   assign_varyings_pass(nir, vary, sprite, legacy_flat, false, !full_width,
-                        pack_shared, colour_set);
-   if (!vary->overflow || full_width)
+   const bool own_vertex = pack_shared && nir->info.stage == MESA_SHADER_VERTEX;
+   const bool may_fit = pack_shared && nir->info.stage == MESA_SHADER_FRAGMENT;
+   nir_variable *pos = may_fit ? nir_find_variable_with_location(nir, mode, VARYING_SLOT_POS) : NULL;
+   const bool frag_coord = pos && frag_input_used(nir, pos);
+
+   assign_varyings_pass(nir, vary, sprite, legacy_flat, false, !full_width || pack_shared,
+                        pack_shared, colour_set, false);
+   if (own_vertex)
+      drop_varyings(vary);
+   if (may_fit ? !past_pixel_sets(vary, frag_coord) : !vary->overflow || full_width)
       return;
-   for (unsigned i = 0; i < n; i++) {
-      saved[i].var->name = saved[i].name;
-      saved[i].var->data.precision = saved[i].precision;
+   if (may_fit) {
+      /* (a two-sided colour is chosen as a vec4, whatever is read of the result) */
+      bool progress;
+
+      do {
+         progress = false;
+         NIR_PASS(progress, nir, nir_opt_shrink_vectors, true);
+         NIR_PASS(progress, nir, nir_opt_dce);
+      } while (progress);
    }
-   assign_varyings_pass(nir, vary, sprite, legacy_flat, true, false,
-                        pack_shared, colour_set);
+   for (unsigned narrow = may_fit ? 0 : 1; narrow < 2; narrow++) {
+      if (narrow && full_width)
+         break;
+      for (unsigned i = 0; i < n; i++) {
+         saved[i].var->name = saved[i].name;
+         saved[i].var->data.precision = saved[i].precision;
+      }
+      assign_varyings_pass(nir, vary, sprite, legacy_flat, narrow, !narrow && !full_width, pack_shared,
+                           colour_set, may_fit);
+      /* (sgx_pack_varyings lets sampled coordinates share a set past eight, not past seven) */
+      if (may_fit && !vary->overflow && past_pixel_sets(vary, frag_coord)) {
+         for (unsigned i = 0; i < vary->n; i++)
+            vary->v[i].coord = false;
+         vary->overflow = !sgx_pack_varyings(vary, true);
+      }
+      if (!vary->overflow)
+         return;
+   }
 }
 
 /* the same sets for the same varyings (the stages' precisions may differ) */
@@ -9511,6 +9587,23 @@ sgx_create_shader_state(struct pipe_context *pctx,
                   "them out (a full-width integer's take two), where its ten texture "
                   "coordinate sets hold 40", comps);
          /* (st frees it) */
+         ((struct pipe_shader_state *)cso)->error_message = strdup(msg);
+         sgx_delete_shader_state(pctx, so);
+         return NULL;
+      }
+      /* USSE2: a program the linker let through for its built-ins (SGX_BUILTIN_VARYING_SLOTS) that needs
+       * more sets than there are */
+      const unsigned slots = util_bitcount64(nir->info.inputs_read &
+                                             ~(VARYING_BIT_POS | VARYING_BIT_FACE | VARYING_BIT_PNTC));
+      if (!ok && usse2 && nir->info.stage == MESA_SHADER_FRAGMENT && slots > SGX2_PIXEL_SETS_MAX &&
+          so->vary && cso->report_compile_error &&
+          past_pixel_sets(so->vary, nir->info.inputs_read & VARYING_BIT_POS)) {
+         char msg[160];
+
+         snprintf(msg, sizeof(msg),
+                  "too many varyings for the SGX544: %u sets of four components as it lays them out, "
+                  "where its pixel program iterates %u, gl_FragCoord's among them",
+                  sgx_varying_sets_used(so->vary), SGX2_PIXEL_SETS_MAX);
          ((struct pipe_shader_state *)cso)->error_message = strdup(msg);
          sgx_delete_shader_state(pctx, so);
          return NULL;

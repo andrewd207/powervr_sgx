@@ -37,6 +37,7 @@
  *   rtcube    every face of a cube map rendered into, read back and sampled, with mipmaps and without
  *   rtkeep    every level and face uploaded, drawn into at one pixel and read back: the rest unchanged
  *   varyings  programs of one to eight varying vec4s, as quads and as points of the default size
+ *   arbtemps  an ARB fragment program of 16 temporaries
  *   depthonly a framebuffer of a depth texture alone (a shadow map), then sampled
  *   manydraws eight frames of 12000 draws, each with its own texture state and constant
  *   edgeflag  glEdgeFlag: an outline without the edge that is flagged off (not done by the driver)
@@ -239,6 +240,10 @@
    X(void, glPolygonStipple, (const GLubyte *))                                                \
    X(void, glTexImage1D, (GLenum, GLint, GLint, GLsizei, GLint, GLenum, GLenum, const void *))  \
    X(void, glVertexAttrib4f, (GLuint, GLfloat, GLfloat, GLfloat, GLfloat))                     \
+   X(void, glGetProgramivARB, (GLenum, GLenum, GLint *))                                       \
+   X(void, glGenProgramsARB, (GLsizei, GLuint *))                                              \
+   X(void, glBindProgramARB, (GLenum, GLuint))                                                 \
+   X(void, glProgramStringARB, (GLenum, GLenum, GLsizei, const void *))                        \
    X(void, glScissor, (GLint, GLint, GLsizei, GLsizei))                                        \
    X(void, glEdgeFlag, (GLboolean))                                                            \
    X(void, glDrawBuffer, (GLenum))                                                             \
@@ -1818,6 +1823,51 @@ case_derivs(void)
    for (unsigned k = 0; k < G21_CELLS; k++)
       check_cell("derivs", k, want);
    p_glUseProgram(0);
+   return 1;
+}
+
+/* An ARB fragment program that uses the 16 temporaries the extension promises, each a sixteenth of the
+ * colour (GL_MAX_PROGRAM_TEMPORARIES_ARB may be no less), and how many are reported */
+#define G21_ARB_TEMPS   16
+#define G21_ARB_SOURCE  2048
+#define G21_ARB_WANT    240
+
+static int
+case_arbtemps(void)
+{
+   const unsigned char want[3] = {G21_ARB_WANT, 0, G21_ARB_WANT};
+   char s[G21_ARB_SOURCE] = "!!ARBfp1.0\nTEMP c;\nPARAM k = {0.0625, 0.0625, 0.0625, 1.0};\n";
+   GLint most = 0, at = -1;
+   GLuint p;
+
+   /* c is one of them */
+   for (unsigned i = 0; i < G21_ARB_TEMPS - 1; i++)
+      sprintf(s + strlen(s), "TEMP t%u;\nMUL t%u, fragment.color, k;\n", i, i);
+   sprintf(s + strlen(s), "MUL c, fragment.color, k;\n");
+   for (unsigned i = 0; i < G21_ARB_TEMPS - 1; i++)
+      sprintf(s + strlen(s), "ADD c, c, t%u;\n", i);
+   sprintf(s + strlen(s), "MOV result.color, c;\nEND\n");
+   p_glGetProgramivARB(GL_FRAGMENT_PROGRAM_ARB, GL_MAX_PROGRAM_TEMPORARIES_ARB, &most);
+   p_glGenProgramsARB(1, &p);
+   p_glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, p);
+   p_glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(s), s);
+   p_glGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB, &at);
+   if (at != -1) {
+      printf("compile: %s at character %d (%d temporaries reported)\n",
+             (const char *)p_glGetString(GL_PROGRAM_ERROR_STRING_ARB), at, most);
+      return 0;
+   }
+   p_glEnable(GL_FRAGMENT_PROGRAM_ARB);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glColor3f((float)G21_ARB_WANT / G21_FULL, 0, (float)G21_ARB_WANT / G21_FULL);
+   p_glBegin(GL_QUADS);
+   p_glVertex2f(-1, -1), p_glVertex2f(1, -1), p_glVertex2f(1, 1), p_glVertex2f(-1, 1);
+   p_glEnd();
+   p_glFinish();
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("arbtemps", k, want);
+   p_glDisable(GL_FRAGMENT_PROGRAM_ARB);
    return 1;
 }
 
@@ -3433,6 +3483,8 @@ main(int argc, char **argv)
       ran = case_rtkeep();
    else if (!strcmp(c, "varyings"))
       ran = case_varyings();
+   else if (!strcmp(c, "arbtemps"))
+      ran = case_arbtemps();
    else if (!strcmp(c, "depthonly"))
       ran = case_depthonly();
    else if (!strcmp(c, "manydraws"))
@@ -3461,7 +3513,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
-                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings depthonly manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord\n");
+                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps depthonly manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }
    err = p_glGetError();

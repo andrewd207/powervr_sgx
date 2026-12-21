@@ -877,9 +877,15 @@ draw_one(struct sgx_context *ctx, const struct pipe_draw_info *info,
       vf.ib_start = dr->start;
       vf.ib_count = dr->count;
    }
-   for (unsigned k = 0; vfetch && k < attrs; k++)
+   /* (an attribute of fewer than four components has a second DMA, of the rest: a draw past the DMAs there
+    * are is copied) */
+   unsigned dmas = 0;
+   for (unsigned k = 0; vfetch && k < attrs; k++) {
       vfetch = vfetch_attr(ctx, k, vf.ib ? 0 : first, first + n_verts - 1,
                            &vf.f[k], &vf.res[k], &vf.off[k], &vf.bytes[k]);
+      dmas += vfetch ? 1 + (vf.f[k].defaults && vf.f[k].dwords < VEC4_DWORDS) : 0;
+      vfetch = vfetch && dmas <= SGXWS_544_FETCHES_MAX;
+   }
    if (!vfetch)
       vf.ib = NULL;
 

@@ -123,14 +123,14 @@ sgx544_tex_bgr_order(enum pipe_format format)
    case PIPE_FORMAT_B8G8R8A8_SRGB:
    case PIPE_FORMAT_B8G8R8X8_UNORM:
    case PIPE_FORMAT_B8G8R8X8_SRGB:
-   case PIPE_FORMAT_B5G6R5_UNORM:
-   case PIPE_FORMAT_B4G4R4A4_UNORM:
-   case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_ETC1_RGB8:
    /* (a 24-bit depth word read as B, G, R, A: the depth's bytes from low to high) */
    case PIPE_FORMAT_Z24X8_UNORM:
    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
       return true;
+   /* (565, 4444 and 5551 come back R, G, B, A, though blue is in their low bits: the tablet,
+    * packed and as F32, sgx_gl21_544 packed3d, 2026-12-21. Only volumes have such texels, st keeps
+    * 2D textures and cube maps of these formats as 8888) */
    default:
       return false;
    }

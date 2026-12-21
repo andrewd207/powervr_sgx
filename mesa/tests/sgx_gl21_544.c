@@ -31,6 +31,7 @@
  *   tex3dmip  a mipmapped 3D texture, each level its own red and each slice its own green: every filter,
  *             an uneven size, a base level, a bias, generated levels, against the same worked out here
  *   depthonly a framebuffer of a depth texture alone (a shadow map), then sampled
+ *   keptcoord  a read at a varying's own s or t beside a worked out one, for a compiler fault it had
  *   fborows   framebuffers of depth and stencil alone, and targets first written by an upload, a copy or a
  *             blit: what a render writes into them, and what it leaves
  *   derivs    dFdx, dFdy and fwidth of computed values, the same in every pixel of two triangles
@@ -2690,6 +2691,75 @@ case_fborows(void)
 }
 
 
+/* A texel that is the colour, at a coordinate that keeps one component of its varying and works the other
+ * out: the compiler once gave the kept one's register to that arithmetic, and s was wrong (sgx2_compile.c
+ * s2_pa_reuse_scan). Red is the texel's column and green its row. */
+#define KEPT_SCALE 4u /* of 255 a texel: 64 columns and rows */
+
+static int
+case_keptcoord(void)
+{
+   static const struct {
+      const char *name, *coord;
+   } t[] = {
+      {"s kept, a sine of it added to t", "uv + vec2(0.0, sin(uv.x * 3.0) * 0.25)"},
+      {"s kept, its root", "vec2(uv.x, sqrt(uv.x * 0.5 + 0.25))"},
+      {"s kept, a product's root", "vec2(uv.x, sqrt(uv.x * uv.y * 0.5 + 0.25))"},
+      {"t kept, its root", "vec2(sqrt(uv.y * 0.5 + 0.25), uv.y)"}, /* (right before the fix too) */
+   };
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   GLuint tex;
+
+   for (unsigned i = 0; i < G21_SIZE_PX * G21_SIZE_PX; i++) {
+      px[i * G21_CHANNELS] = (unsigned char)(i % G21_SIZE_PX * KEPT_SCALE);
+      px[i * G21_CHANNELS + 1] = (unsigned char)(i / G21_SIZE_PX * KEPT_SCALE);
+      px[i * G21_CHANNELS + 2] = 0;
+      px[i * G21_CHANNELS + 3] = G21_FULL;
+   }
+   p_glGenTextures(1, &tex);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, G21_SIZE_PX, G21_SIZE_PX, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   for (unsigned n = 0; n < sizeof(t) / sizeof(t[0]); n++) {
+      char fs[512];
+      unsigned wrong[2] = {0, 0};
+
+      snprintf(fs, sizeof(fs), "#version 120\nuniform sampler2D s;\nvarying vec2 uv;\n"
+                               "void main() { gl_FragColor = texture2D(s, %s); }\n", t[n].coord);
+      const GLuint p = program(fs);
+
+      if (!p)
+         return 0;
+      p_glUseProgram(p);
+      p_glUniform1i(p_glGetUniformLocation(p, "s"), 0);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      draw_full();
+      p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      for (unsigned i = 0; i < G21_SIZE_PX * G21_SIZE_PX; i++) {
+         const float u = (i % G21_SIZE_PX + 0.5f) / G21_SIZE_PX, v = (i / G21_SIZE_PX + 0.5f) / G21_SIZE_PX;
+         const float at[2] = {n == 3 ? sqrtf(v * 0.5f + 0.25f) : u,
+                              n == 0   ? v + sinf(u * 3.0f) * 0.25f
+                              : n == 1 ? sqrtf(u * 0.5f + 0.25f)
+                              : n == 2 ? sqrtf(u * v * 0.5f + 0.25f) : v};
+
+         /* (a texel's step beside: the worked out one may fall on a texel's edge) */
+         for (unsigned c = 0; c < 2; c++) {
+            const int off = abs((int)px[i * G21_CHANNELS + c] / (int)KEPT_SCALE -
+                                (int)(at[c] * G21_SIZE_PX) % G21_SIZE_PX);
+
+            wrong[c] += off > 1 && off < G21_SIZE_PX - 1;
+         }
+      }
+      if (wrong[0] || wrong[1]) {
+         printf("keptcoord %s: of %u pixels, s wrong in %u, t in %u\n", t[n].name, G21_SIZE_PX * G21_SIZE_PX,
+                wrong[0], wrong[1]);
+         bad_cells++;
+      }
+   }
+   return 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2731,6 +2801,8 @@ main(int argc, char **argv)
       ran = case_pounits();
    else if (!strcmp(c, "depthonly"))
       ran = case_depthonly();
+   else if (!strcmp(c, "keptcoord"))
+      ran = case_keptcoord();
    else if (!strcmp(c, "fborows"))
       ran = case_fborows();
    else if (!strcmp(c, "polyoffset"))
@@ -2769,7 +2841,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
-                      "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord depthonly fborows\n");
+                      "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord depthonly fborows keptcoord\n");
       return 2;
    }
    err = p_glGetError();

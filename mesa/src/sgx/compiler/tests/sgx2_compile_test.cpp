@@ -3115,6 +3115,91 @@ TEST_F(sgx2_fs_dep_test, coordinate_over_its_varying_pair)
    EXPECT_EQ(out.n_code, FS_DEP_WORDS) << s;
 }
 
+/*
+ * A read whose texel is the colour, at a coordinate that keeps a varying's component where it was
+ * iterated: "or pa0, pa0" is that component's last read and pa0's first write, and pa0 is not free
+ * before it. Taken for free, the other component's arithmetic went there and the read got its value
+ * for s. tools/usc/tests/pareuse/check.sh runs these programs by value against
+ * SGX_COMPILER_DEBUG2=nopareuse; here only the register is looked at.
+ */
+#define KEPT_OFFSET 0.25f
+#define KEPT_SCALE  3.0f
+
+enum kept_arith { KEPT_FLIP, KEPT_SINE, KEPT_ROOT, KEPT_BOTH };
+
+class sgx2_kept_coord_test : public sgx2_fs_dep_test {
+ protected:
+   void check(enum kept_arith form, unsigned kept)
+   {
+      static const uint32_t words[SGX_DEP_TEX_UNITS][SGX_DEP_TEX_WORDS] = {
+         {0x000e0e00, 0xcc03f03f, 0x3e007000, 0x3e000000},
+      };
+      nir_variable *uv = varying("uv", 2, VARYING_SLOT_VAR0);
+      nir_variable *smp = var(nir_var_uniform,
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "t", -1);
+
+      extra_opts.tex_bgra = 1;
+      extra_opts.cheap_colour = true;
+      extra_opts.sec_sa = true;
+      extra_opts.hoist_uniforms = true;
+      extra_opts.dep_state_sa = true;
+      extra_opts.dep_pa0 = true;
+      extra_opts.uniform_immediates = true;
+      extra_opts.dep_tex_mask = 1;
+      extra_opts.dep_tex_words = words;
+      nir_def *v = nir_load_var(&b, uv);
+      nir_def *k = nir_channel(&b, v, kept), *a = nir_channel(&b, v, !kept);
+
+      switch (form) {
+      case KEPT_FLIP:
+         a = nir_fsub_imm(&b, 1.0, a);
+         break;
+      case KEPT_SINE:
+         a = nir_fadd_imm(&b, nir_fmul_imm(&b, nir_fsin(&b, nir_fmul_imm(&b, a, KEPT_SCALE)), KEPT_OFFSET),
+                          KEPT_OFFSET);
+         break;
+      case KEPT_ROOT:
+         a = nir_fsqrt(&b, nir_fadd_imm(&b, nir_fmul(&b, a, a), KEPT_OFFSET));
+         break;
+      default: /* of both components: the kept one is read before, too */
+         a = nir_fsqrt(&b, nir_fadd_imm(&b, nir_fmul(&b, a, k), KEPT_OFFSET));
+         break;
+      }
+      colour(tex_of(b, smp, kept ? nir_vec2(&b, a, k) : nir_vec2(&b, k, a)));
+      ASSERT_TRUE(compile()) << out.log;
+
+      /* nothing writes the kept register before the word that moves it onto itself, or the smp */
+      /* (a pair word names pa0 and its lanes: .x, .y or both) */
+      const std::string s = text(), reg = kept ? "pa1" : "pa0", lane = kept ? "pa0.y" : "pa0.x";
+
+      for (size_t at = 0, nl; at < s.size(); at = nl + 1) {
+         nl = s.find('\n', at);
+         if (nl == std::string::npos)
+            nl = s.size();
+         const std::string l = s.substr(at, nl - at), op = op_of(l);
+
+         if (op == "smp.2d" || op == "smp" || l.find("or " + reg + ", " + reg + ",") != std::string::npos)
+            break;
+         const size_t sp = l.find(' ');
+
+         if (sp == std::string::npos)
+            continue;
+         const std::string dst = l.substr(sp + 1, l.find(',') - sp - 1);
+
+         EXPECT_TRUE(dst != reg && dst != lane && dst.compare(0, 6, "pa0.xy") != 0) << s;
+      }
+   }
+};
+
+TEST_F(sgx2_kept_coord_test, s_kept_t_flipped) { check(KEPT_FLIP, 0); }
+TEST_F(sgx2_kept_coord_test, t_kept_s_flipped) { check(KEPT_FLIP, 1); }
+TEST_F(sgx2_kept_coord_test, s_kept_beside_a_sine) { check(KEPT_SINE, 0); }
+TEST_F(sgx2_kept_coord_test, t_kept_beside_a_sine) { check(KEPT_SINE, 1); }
+TEST_F(sgx2_kept_coord_test, s_kept_beside_a_root) { check(KEPT_ROOT, 0); }
+TEST_F(sgx2_kept_coord_test, t_kept_beside_a_root) { check(KEPT_ROOT, 1); }
+TEST_F(sgx2_kept_coord_test, s_kept_beside_a_product) { check(KEPT_BOTH, 0); }
+TEST_F(sgx2_kept_coord_test, t_kept_beside_a_product) { check(KEPT_BOTH, 1); }
+
 /* atan's select between x and 1 / x is arithmetic: the reciprocal of 0.0 is clamped to the
  * largest float, or 0 times it is NaN (hardware 2026-12-19, dEQP random.trigonometric) */
 TEST_F(sgx2_compile_test, select_of_a_reciprocal_is_finite)

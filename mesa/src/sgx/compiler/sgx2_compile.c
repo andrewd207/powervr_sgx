@@ -9462,7 +9462,9 @@ s2_pa_reuse_extent(const struct s2_ins *i, int k, unsigned pos, unsigned *lo, un
    case SGX2_ISA_OPC_SMP:
       /* the coordinate pair (a cube's three), the texel's run */
       *lo = pos;
-      *n = k < 0 ? S2_DEP_F32_REGS : S2_DEP_F32_REGS - 1;
+      *n = k < 0                                   ? S2_DEP_F32_REGS
+           : k == 0 && i->in.dim == S2_SMP_DIM_2D ? S2_DEP_COORD_REGS
+                                                  : S2_DEP_F32_REGS - 1;
       return;
    default:
       return;
@@ -9528,7 +9530,9 @@ s2_pa_reuse_scan(struct s2_ctx *s, const struct s2_ins **by_ip, unsigned n_ins)
       L->last_read[p] = -1;
       L->first_write[p] = S2_PA_NEVER;
    }
-   /* the program's own writes first: a read after one is of the program's value */
+   /* the program's own writes first: a read after one is of the program's value. A
+    * read in the very word that first writes is still of the iterated one: "or pa0, pa0" (a coordinate
+    * kept where it was iterated) and a smp that puts its texel over its coordinate */
    for (unsigned ip = 0; ip < n_ins; ip++) {
       const struct s2_ins *i = by_ip[ip];
       unsigned lo, n;
@@ -9557,7 +9561,7 @@ s2_pa_reuse_scan(struct s2_ctx *s, const struct s2_ins **by_ip, unsigned n_ins)
                return NULL;
             s2_pa_reuse_extent(i, k, (unsigned)f, &lo, &n, c->debug2);
             for (unsigned p = lo; p < MIN2(lo + n, S2_PA_REUSE_REGS); p++)
-               if ((int)ip < L->first_write[p])
+               if ((int)ip <= L->first_write[p])
                   L->last_read[p] = MAX2(L->last_read[p], (int)ip);
             continue;
          }

@@ -6123,6 +6123,10 @@ spec_shape(const struct sgx_shader *out)
 #define SGX_WINDOW_PA_PAIR_REGS 2u
 #define SGX_WINDOW_ALIGN_REGS   4u
 
+/* SGX_DUMP_CODE's constant maps: a literal's k and format, as usse_sim.py reads them */
+#define DUMP_LITERAL_K   0xffffu
+#define DUMP_FMT_LITERAL 0x11u
+
 static bool
 usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
              const struct sgx_shader *out, bool vertex)
@@ -7295,6 +7299,21 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          for (unsigned i = 0; i < out.n_code1; i++)
             fprintf(fp, "%08x %08x\n", (unsigned)(out.code1[i] >> 32),
                     (unsigned)out.code1[i]);
+         fclose(fp);
+      }
+      /* a USSE2 program's constant map, for tools/usc/usse_sim.py --compare: its sa base, then
+       * "k sa format value" a constant, the secondary's own values as literals */
+      snprintf(path, sizeof(path), "%s/%s-%u.code.consts", sgx_dump_code_dir(),
+               vertex ? "vs" : "fs", seq);
+      if (opts.usse2 && (fp = fopen(path, "w"))) {
+         fprintf(fp, "base 0\n");
+         for (unsigned i = 0; i < out.n_consts; i++)
+            if (out.consts[i].slot != SGX_SLOT_NONE)
+               fprintf(fp, "%u %u %u %u\n", out.consts[i].k, out.sa_base + out.consts[i].slot,
+                       out.consts[i].fmt, out.consts[i].value);
+         for (unsigned i = 0; i < out.n_sec_sa; i++)
+            fprintf(fp, "%u %u %u %u\n", DUMP_LITERAL_K, out.sec_sa_reg[i], DUMP_FMT_LITERAL,
+                    out.sec_sa[i]);
          fclose(fp);
       }
       seq++;

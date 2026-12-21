@@ -355,6 +355,25 @@ sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsign
       res = sgx_resource(p);
       pitch = linear_rt_pitch(p, res);
    }
+   struct sgx_zls_image img;
+
+   if (!why && view->target == PIPE_TEXTURE_2D && sgx_resource_zls_image(res, &img)) {
+      static bool logged;
+
+      if (!sgx544_tex_target_words(PIPE_FORMAT_B8G8R8A8_UNORM, img.w, img.h, img.va, img.w, tex)) {
+         *whyp = "its stored depth has no texture word";
+         return false;
+      }
+      if (!logged)
+         fprintf(stderr, "sgx: SGX544: %ux%u %s: its stored depth sampled as a %ux%u image (SGX_DEPTH_RAW): "
+                         "T0 %08x T1 %08x T2 %08x T3 %08x\n",
+                 p->width0, p->height0, util_format_short_name(p->format), img.w, img.h, tex[0], tex[1],
+                 tex[2], tex[3]);
+      logged = true;
+      *read = SGX544_READ_BO;
+      *whyp = NULL;
+      return true;
+   }
    struct sgx_slices slices;
 
    if (!why && view->target == PIPE_TEXTURE_3D && sgx_tex544_slices(p, &slices)) {

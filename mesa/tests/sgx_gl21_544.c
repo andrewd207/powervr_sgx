@@ -31,6 +31,9 @@
  *   tex3dmip  a mipmapped 3D texture, each level its own red and each slice its own green: every filter,
  *             an uneven size, a base level, a bias, generated levels, against the same worked out here
  *   depthonly a framebuffer of a depth texture alone (a shadow map), then sampled
+ *   zlsread1600x1200, zlstime1600x1200  (any size) a rendered depth texture's stored words read in place
+ *             (SGX_DEPTH_RAW), each against the CPU's view of them; and the time of such a read. Without
+ *             the switch: the same on a texture of its own, and the time over the sampled copy
  *   keptcoord  a read at a varying's own s or t beside a worked out one, for a compiler fault it had
  *   fborows   framebuffers of depth and stencil alone, and targets first written by an upload, a copy or a
  *             blit: what a render writes into them, and what it leaves
@@ -272,6 +275,7 @@
    X(void, glGetQueryiv, (GLenum, GLenum, GLint *))                                            \
    X(void, glUniform1f, (GLint, GLfloat))                                                      \
    X(void, glVertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *))   \
+   X(void, glDisableVertexAttribArray, (GLuint))                                               \
    X(void, glEnableVertexAttribArray, (GLuint))
 
 #define G21_DECL(ret, name, args) static ret(*p_##name) args;
@@ -2760,11 +2764,363 @@ case_keptcoord(void)
    return 1;
 }
 
+/* zlsreadWxH and zlstimeWxH: a rendered depth texture read where the render stored it. With SGX_DEPTH_RAW=1024
+ * or 2048 (the image's width) the driver binds the stored depth as a linear 8888 image, a block of 32 x 32
+ * pixels in 1024 texels of a row; SGX_DEPTH_RAW_DUMP names the file the driver writes its own view of the
+ * same words to when the depth is read back. Without the switch zlsread runs on a texture of its own, made of words
+ * that use every bit: the control, of this program and of an uploaded texture. */
+#define G21_ZR_BLOCK          32u
+#define G21_ZR_BLOCK_TEXELS   (G21_ZR_BLOCK * G21_ZR_BLOCK)
+#define G21_ZR_ROUNDS         6u
+#define G21_ZR_FRAMES         60u
+#define G21_ZR_WARMUP         5u
+#define G21_ZR_TIME_W         800u
+#define G21_ZR_TIME_H         600u
+#define G21_ZR_BASE           0.1f
+#define G21_ZR_RISE_S         0.517f
+#define G21_ZR_RISE_T         0.283f
+#define G21_ZR_ROUND_STEP     0.013f
+#define G21_ZR_HASH           2654435761u /* 2^32 over the golden ratio, to spread the control's words */
+#define G21_ZR_HASH_FOLD_SHIFT 15
+#define G21_ZR_Z24_MAX        16777215.0
+#define G21_ZR_Z24_UNUSED_SHIFT 8         /* GL_UNSIGNED_INT's bits below a 24-bit depth's */
+#define G21_ZR_Z24_TOL        1
+#define G21_ZR_BYTES          4u
+
+struct zr_size {
+   unsigned w, h;          /* the depth texture */
+   unsigned across;        /* its blocks in a row */
+   unsigned iw, ih, per;   /* the image, and the blocks in a row of it */
+};
+
+static struct zr_size
+zr_size(unsigned w, unsigned h, unsigned iw)
+{
+   struct zr_size z = {.w = w, .h = h, .iw = iw};
+   const unsigned down = (h + G21_ZR_BLOCK - 1) / G21_ZR_BLOCK;
+
+   z.across = (w + G21_ZR_BLOCK - 1) / G21_ZR_BLOCK;
+   z.per = iw / G21_ZR_BLOCK_TEXELS;
+   z.ih = (z.across * down + z.per - 1) / z.per;
+   return z;
+}
+
+/* the word of the image that has pixel (x, y)'s depth */
+static unsigned
+zr_word(const struct zr_size *z, unsigned x, unsigned y)
+{
+   return (y / G21_ZR_BLOCK * z->across + x / G21_ZR_BLOCK) * G21_ZR_BLOCK_TEXELS +
+          y % G21_ZR_BLOCK * G21_ZR_BLOCK + x % G21_ZR_BLOCK;
+}
+
+/* the same worked out in a program, the texel as the colour */
+static GLuint
+zr_address_program(const struct zr_size *z)
+{
+   char fs[1024];
+
+   snprintf(fs, sizeof(fs),
+            "#version 120\n"
+            "uniform sampler2D s;\n"
+            "varying vec2 uv;\n"
+            "void main() {\n"
+            "   vec2 p = floor(uv * vec2(%u.0, %u.0));\n"
+            "   vec2 b = floor(p * (1.0 / %u.0));\n"
+            "   vec2 q = p - b * %u.0;\n"
+            "   float k = b.y * %u.0 + b.x;\n"
+            "   float row = floor(k * (1.0 / %u.0));\n"
+            "   gl_FragColor = texture2D(s, vec2(((k - row * %u.0) * %u.0 + q.y * %u.0 + q.x + 0.5) * (1.0 / %u.0),\n"
+            "                                    (row + 0.5) * (1.0 / %u.0)));\n"
+            "}\n",
+            z->w, z->h, G21_ZR_BLOCK, G21_ZR_BLOCK, z->across, z->per, z->per, G21_ZR_BLOCK_TEXELS,
+            G21_ZR_BLOCK, z->iw, z->ih);
+   return program(fs);
+}
+
+static GLuint
+zr_texture(GLint internal, unsigned w, unsigned h, GLenum format, GLenum type, const void *data)
+{
+   GLuint t;
+
+   p_glGenTextures(1, &t);
+   p_glBindTexture(GL_TEXTURE_2D, t);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, internal, w, h, 0, format, type, data);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   return t;
+}
+
+/* a framebuffer of one texture, of colour or of depth alone */
+static GLuint
+zr_framebuffer(GLuint t, int depth)
+{
+   GLuint f;
+
+   p_glGenFramebuffers(1, &f);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, f);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, depth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0,
+                            GL_TEXTURE_2D, t, 0);
+   if (depth) {
+      p_glDrawBuffer(GL_NONE);
+      p_glReadBuffer(GL_NONE);
+   }
+   if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      printf("zls: no framebuffer of a %s texture\n", depth ? "depth" : "colour");
+      return 0;
+   }
+   return f;
+}
+
+/* a plane sloped both ways over the whole depth texture, a little further each round, submitted by
+ * what comes after it and not waited for */
+static void
+zr_plane(GLuint fbo, const struct zr_size *z, unsigned round)
+{
+   static const float corner[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glViewport(0, 0, z->w, z->h);
+   p_glUseProgram(0);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glBegin(GL_QUADS);
+   for (unsigned i = 0; i < 4; i++)
+      p_glVertex3f(2.0f * corner[i][0] - 1.0f, 2.0f * corner[i][1] - 1.0f,
+                   2.0f * (G21_ZR_BASE + G21_ZR_RISE_S * corner[i][0] + G21_ZR_RISE_T * corner[i][1] +
+                           G21_ZR_ROUND_STEP * round) - 1.0f);
+   p_glEnd();
+   p_glDisable(GL_DEPTH_TEST);
+}
+
+/* a full quad into the framebuffer, not waited for */
+static void
+zr_draw(GLuint fbo, unsigned w, unsigned h, GLuint p)
+{
+   static const float q[8] = {-1, -1, 1, -1, -1, 1, 1, 1};
+
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glViewport(0, 0, w, h);
+   p_glUseProgram(p);
+   p_glUniform1i(p_glGetUniformLocation(p, "s"), 0);
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, q);
+   p_glEnableVertexAttribArray(0);
+   p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+   p_glDisableVertexAttribArray(0);
+}
+
+/* the driver's own view of the words, written when the depth is read back */
+static int
+zr_dump(GLuint fbo, const char *name, unsigned *words, unsigned n)
+{
+   unsigned one;
+   size_t got = 0;
+   FILE *f;
+
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glReadPixels(0, 0, 1, 1, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, &one);
+   if ((f = fopen(name, "rb"))) {
+      got = fread(words, sizeof(*words), n, f);
+      fclose(f);
+   }
+   remove(name); /* (a dump that is not written again is noticed) */
+   if (got != n)
+      printf("zlsread: %u of the %u words are in %s\n", (unsigned)got, n, name);
+   return got == n;
+}
+
+/* which of the word's bytes each channel has, from the pixels alone: "b0 b1 b2 b3" for the driver's blue first */
+static void
+zr_order(const unsigned *got, const unsigned *want, unsigned n)
+{
+   printf("zlsread: bytes 0 to 3 of a word come back in");
+   for (unsigned b = 0; b < G21_ZR_BYTES; b++) {
+      static const char *name[G21_ZR_BYTES] = {"blue", "green", "red", "alpha"};
+      const char *is = "none";
+
+      for (unsigned c = 0; c < G21_ZR_BYTES; c++) {
+         unsigned same = 0;
+
+         for (unsigned i = 0; i < n; i++)
+            same += ((const unsigned char *)&got[i])[c] == ((const unsigned char *)&want[i])[b];
+         if (same == n)
+            is = name[c];
+      }
+      printf(" %s", is);
+   }
+   printf("\n");
+}
+
+static int
+case_zlsread(unsigned w, unsigned h)
+{
+   const char *raw = getenv("SGX_DEPTH_RAW"), *dump = getenv("SGX_DEPTH_RAW_DUMP");
+   const unsigned width = raw ? atoi(raw) : 0;
+   const struct zr_size z = zr_size(w, h, width ? width : G21_ZR_BLOCK_TEXELS);
+   const unsigned n = z.iw * z.ih, m = w * h;
+   unsigned *got = malloc(n * sizeof(*got)), *want = malloc(n * sizeof(*want));
+   unsigned *before = malloc(n * sizeof(*before)), *px = malloc(m * sizeof(*px));
+   GLuint copy = program("#version 120\n"
+                         "uniform sampler2D s;\n"
+                         "varying vec2 uv;\n"
+                         "void main() { gl_FragColor = texture2D(s, uv); }\n");
+   GLuint addr = zr_address_program(&z), depth = 0, dfbo = 0, ofbo, afbo;
+   unsigned bits = 0, wrong = 0, off = 0;
+
+   if (!got || !want || !before || !px || !copy || !addr || (width && !dump)) {
+      printf("zlsread: no memory, program or SGX_DEPTH_RAW_DUMP\n");
+      return 0;
+   }
+   printf("zlsread: %u x %u depth, %u blocks a row, as %u x %u%s\n", w, h, z.across, z.iw, z.ih,
+          width ? "" : " (the control: an uploaded texture)");
+   ofbo = zr_framebuffer(zr_texture(GL_RGBA, z.iw, z.ih, GL_BGRA, GL_UNSIGNED_BYTE, NULL), 0);
+   afbo = zr_framebuffer(zr_texture(GL_RGBA, w, h, GL_BGRA, GL_UNSIGNED_BYTE, NULL), 0);
+   if (width) {
+      depth = zr_texture(GL_DEPTH_COMPONENT24, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+      dfbo = zr_framebuffer(depth, 1);
+   }
+   if (!ofbo || !afbo || (width && !dfbo))
+      return 0;
+   /* every word of the image, the round's plane read by the render after it with nothing in between */
+   for (unsigned r = 0; r < G21_ZR_ROUNDS; r++) {
+      unsigned bad = 0, stale = 0, moved = 0, first = 0;
+
+      if (width) {
+         p_glBindTexture(GL_TEXTURE_2D, depth);
+         zr_plane(dfbo, &z, r);
+      } else {
+         for (unsigned i = 0; i < n; i++) {
+            want[i] = (i + r * n) * G21_ZR_HASH;
+            want[i] ^= want[i] >> G21_ZR_HASH_FOLD_SHIFT;
+         }
+         depth = zr_texture(GL_RGBA, z.iw, z.ih, GL_BGRA, GL_UNSIGNED_BYTE, want);
+      }
+      zr_draw(ofbo, z.iw, z.ih, copy);
+      p_glReadPixels(0, 0, z.iw, z.ih, GL_BGRA, GL_UNSIGNED_BYTE, got);
+      if (width && !zr_dump(dfbo, dump, want, n))
+         return 0;
+      for (unsigned i = 0; i < n; i++) {
+         bits |= want[i];
+         moved += !r || want[i] != before[i];
+         if (got[i] == want[i])
+            continue;
+         if (!bad++)
+            first = i;
+         stale += r && got[i] == before[i];
+      }
+      if (!r)
+         zr_order(got, want, n);
+      printf("zlsread: round %u: %u of %u words wrong, %u of them the round's before\n", r, bad, n, stale);
+      if (bad)
+         printf("zlsread: first at texel %u, %u: %08x, want %08x\n", first % z.iw, first / z.iw, got[first],
+                want[first]);
+      /* (the words of a plane that did not reach the buffer would agree too) */
+      if (moved < m || !bits) {
+         printf("zlsread: only %u words changed: nothing was stored\n", moved);
+         wrong++;
+      }
+      wrong += bad;
+      memcpy(before, want, n * sizeof(*want));
+      if (!width && r + 1 < G21_ZR_ROUNDS)
+         p_glDeleteTextures(1, &depth);
+   }
+   printf("zlsread: bits seen set: %08x\n", bits);
+   /* the pixels in their own order: the address worked out in the program */
+   p_glBindTexture(GL_TEXTURE_2D, depth);
+   if (width)
+      zr_plane(dfbo, &z, G21_ZR_ROUNDS);
+   zr_draw(afbo, w, h, addr);
+   p_glReadPixels(0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, px);
+   if (width && !zr_dump(dfbo, dump, want, n))
+      return 0;
+   {
+      unsigned bad = 0, first = 0;
+
+      for (unsigned i = 0; i < m; i++)
+         if (px[i] != want[zr_word(&z, i % w, i / w)] && !bad++)
+            first = i;
+      printf("zlsread: by address: %u of %u pixels wrong\n", bad, m);
+      if (bad)
+         printf("zlsread: first at pixel %u, %u: %08x, want %08x\n", first % w, first / w, px[first],
+                want[zr_word(&z, first % w, first / w)]);
+      wrong += bad;
+   }
+   /* and those words are the depths GL reads back, 24 bits of them */
+   if (width) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, dfbo);
+      p_glReadPixels(0, 0, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, got);
+      for (unsigned i = 0; i < m; i++) {
+         float d;
+
+         memcpy(&d, &px[i], sizeof(d));
+         off += !(fabs(d * G21_ZR_Z24_MAX - (got[i] >> G21_ZR_Z24_UNUSED_SHIFT)) <= G21_ZR_Z24_TOL);
+      }
+      printf("zlsread: against glReadPixels: %u of %u depths wrong\n", off, m);
+   }
+   bad_cells += wrong || off;
+   free(got), free(want), free(before), free(px);
+   return 1;
+}
+
+/* the time of a full 800 x 600 draw, waited for, of four programs over a depth texture rendered once:
+ * no read, a read at a varying, one at a computed coordinate, and one at the image's address. What
+ * they draw means nothing; run with SGX_DEPTH_RAW and without. Never fails */
+static int
+case_zlstime(unsigned w, unsigned h)
+{
+   const char *raw = getenv("SGX_DEPTH_RAW");
+   const struct zr_size z = zr_size(w, h, raw ? atoi(raw) : G21_ZR_BLOCK_TEXELS);
+   const struct {
+      const char *name;
+      GLuint p;
+   } t[] = {
+      {"no read", program("#version 120\n"
+                          "varying vec2 uv;\n"
+                          "void main() { gl_FragColor = vec4(uv, uv); }\n")},
+      {"varying", program("#version 120\n"
+                          "uniform sampler2D s;\n"
+                          "varying vec2 uv;\n"
+                          "void main() { gl_FragColor = texture2D(s, uv); }\n")},
+      {"computed", program("#version 120\n"
+                           "uniform sampler2D s;\n"
+                           "varying vec2 uv;\n"
+                           "void main() { gl_FragColor = texture2D(s, uv * uv.yx); }\n")},
+      {"address", zr_address_program(&z)},
+   };
+   GLuint depth = zr_texture(GL_DEPTH_COMPONENT24, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+   GLuint dfbo = zr_framebuffer(depth, 1);
+   GLuint ofbo = zr_framebuffer(zr_texture(GL_RGBA, G21_ZR_TIME_W, G21_ZR_TIME_H, GL_BGRA, GL_UNSIGNED_BYTE, NULL), 0);
+
+   if (!dfbo || !ofbo)
+      return 0;
+   p_glBindTexture(GL_TEXTURE_2D, depth);
+   zr_plane(dfbo, &z, 0);
+   for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+      struct timespec a, b;
+
+      if (!t[i].p)
+         return 0;
+      for (unsigned f = 0; f < G21_ZR_WARMUP + G21_ZR_FRAMES; f++) {
+         if (f == G21_ZR_WARMUP)
+            clock_gettime(CLOCK_MONOTONIC, &a);
+         zr_draw(ofbo, G21_ZR_TIME_W, G21_ZR_TIME_H, t[i].p);
+         p_glFinish();
+      }
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      printf("zlstime %s %ux%u: %s: %.2f ms a frame\n", raw ? raw : "copy", w, h, t[i].name,
+             ((b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) * 1e-6) / G21_ZR_FRAMES);
+   }
+   return 1;
+}
+
 int
 main(int argc, char **argv)
 {
    const char *c = argc > 1 ? argv[1] : "version";
    int ran;
+   unsigned w, h;
    GLenum err;
 
    if (!context(!strcmp(c, "hfloat")))
@@ -2801,6 +3157,10 @@ main(int argc, char **argv)
       ran = case_pounits();
    else if (!strcmp(c, "depthonly"))
       ran = case_depthonly();
+   else if (sscanf(c, "zlsread%ux%u", &w, &h) == 2 && w && h)
+      ran = case_zlsread(w, h);
+   else if (sscanf(c, "zlstime%ux%u", &w, &h) == 2 && w && h)
+      ran = case_zlstime(w, h);
    else if (!strcmp(c, "keptcoord"))
       ran = case_keptcoord();
    else if (!strcmp(c, "fborows"))
@@ -2841,7 +3201,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
-                      "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord depthonly fborows keptcoord\n");
+                      "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord depthonly fborows keptcoord zlsread800x600 zlstime800x600\n");
       return 2;
    }
    err = p_glGetError();

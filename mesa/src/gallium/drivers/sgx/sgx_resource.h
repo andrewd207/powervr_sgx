@@ -235,6 +235,16 @@ bool sgx_resource_zls_recount(struct sgx_resource *res, unsigned from,
 void sgx_resource_zls_for_sampling(struct sgx_context *ctx,
                                    struct sgx_resource *res);
 
+/* SGX_DEPTH_RAW, a probe: the ZLS buffer of a depth texture as the linear 8888 image it is, for a
+ * program that works the address of a pixel's depth out itself. A block of 32 x 32 pixels is 1024
+ * words in a row, so the image is 1024 or 2048 texels wide (SGX_DEPTH_RAW's value). False with the
+ * switch off, or for a texture that has no such buffer. */
+struct sgx_zls_image {
+   uint32_t va;
+   unsigned w, h; /* texels; the rows follow each other without a gap */
+};
+bool sgx_resource_zls_image(const struct sgx_resource *res, struct sgx_zls_image *img);
+
 /* brings res->cube0 up to date with level 0 (sgx_tex_words samples it) */
 bool sgx_resource_cube0(struct sgx_context *ctx, struct sgx_resource *res);
 bool sgx_resource_srgb16(struct sgx_context *ctx, struct sgx_resource *res);

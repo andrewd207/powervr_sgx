@@ -43,6 +43,7 @@
 #include "sgx_csb.h"
 #include "sgx_disk_cache.h"
 #include "sgx_program.h"
+#include "sgx_resource.h"
 #include "sgx_screen.h"
 #include "sgx_tex544.h"
 #include "sgx_texture.h"
@@ -8338,6 +8339,11 @@ sgx544_tex_flags(const struct sgx_context *ctx, const struct sgx_pipe_shader *so
                                    v ? v->swizzle_a : PIPE_SWIZZLE_W};
 
       if (!v || !v->texture)
+         continue;
+      /* sampled as the words of its ZLS buffer, blue first (SGX_DEPTH_RAW): nothing to put right */
+      struct sgx_zls_image img;
+
+      if (sgx544_tex_is_z24(v->format) && sgx_resource_zls_image(sgx_resource(v->texture), &img))
          continue;
       if (util_format_is_srgb(v->format))
          s |= 1u << unit;

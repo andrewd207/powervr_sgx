@@ -1356,6 +1356,68 @@ sgx_resource_zls_recount(struct sgx_resource *res, unsigned from, unsigned to,
    return true;
 }
 
+/* a 24-bit depth texture of the SGX544's that renders store into too (SGX_DEPTH_RT_TEXTURE) */
+static bool
+sgx544_depth_target_sampled(const struct sgx_resource *res)
+{
+   return sgx_screen(res->base.screen)->core->usse == SGX_USSE2 && res->texture &&
+          (res->base.bind & PIPE_BIND_DEPTH_STENCIL) && sgx544_tex_is_z24(res->base.format);
+}
+
+/* SGX_DEPTH_RAW: 0 off, or the width in texels of the image a depth texture's ZLS buffer is sampled as */
+#define DEPTH_RAW_VAL_OFF         0
+#define DEPTH_RAW_WIDTH_ONE_BLOCK 1024u /* a block of 32 x 32 a row */
+#define DEPTH_RAW_WIDTH_TWO       2048u /* two of them */
+DEBUG_GET_ONCE_NUM_OPTION(sgx_depth_raw, "SGX_DEPTH_RAW", DEPTH_RAW_VAL_OFF)
+/* SGX_DEPTH_RAW_DUMP: a file the CPU's view of that image is written to when a map reads the depth */
+DEBUG_GET_ONCE_OPTION(sgx_depth_raw_dump, "SGX_DEPTH_RAW_DUMP", NULL)
+
+bool
+sgx_resource_zls_image(const struct sgx_resource *res, struct sgx_zls_image *img)
+{
+   const unsigned width = debug_get_option_sgx_depth_raw();
+
+   if (width != DEPTH_RAW_WIDTH_ONE_BLOCK && width != DEPTH_RAW_WIDTH_TWO)
+      return false;
+   if (!sgx544_depth_target_sampled(res) || !sgxws_bo_valid(&res->zls) || !res->zls_w ||
+       res->zls_samples > 1 || res->base.target != PIPE_TEXTURE_2D || res->base.array_size > 1)
+      return false;
+   img->va = res->zls.va;
+   img->w = width;
+   img->h = DIV_ROUND_UP(zls_plane_pixels(res, res->zls_w, res->zls_h), width);
+   return true;
+}
+
+static void
+zls_image_dump(struct sgx_resource *res)
+{
+   const char *name = debug_get_option_sgx_depth_raw_dump();
+   struct sgx_zls_image img;
+   FILE *f;
+
+   if (!name || !sgx_resource_zls_image(res, &img))
+      return;
+   sgx_resource_zls_unflatten(res);
+   if (!(f = fopen(name, "wb")))
+      return;
+   fwrite(res->zls.map, sizeof(uint32_t), (size_t)img.w * img.h, f);
+   fclose(f);
+}
+
+/* the frame that stores into the ZLS buffer is submitted */
+static void
+zls_kick(struct sgx_context *ctx, struct sgx_resource *res)
+{
+   struct sgx_screen *screen = sgx_screen(ctx->base.screen);
+
+   if (ctx->recording_zs == res && sgx_recording(ctx))
+      sgx_flush_frame(ctx);
+   simple_mtx_lock(&screen->lock);
+   if (screen->hw && res->use_seq == sgxws_next_seq(screen->hw))
+      sgxws_flush(screen->hw, 0);
+   simple_mtx_unlock(&screen->lock);
+}
+
 /* the renders that store into the ZLS buffer are done */
 static void
 zls_settle(struct sgx_context *ctx, struct sgx_resource *res)
@@ -1380,6 +1442,7 @@ zls_sync_for_map(struct sgx_context *ctx, struct sgx_resource *res)
    if (!res->zls_stored || !res->zls.map || !res->data || !res->zls_w)
       return;
    zls_settle(ctx, res);
+   zls_image_dump(res);
    zls_read(res);
    res->zls_stored = false;
    res->zls_unsampled = res->texture && !res->zls_sampled;
@@ -1846,14 +1909,6 @@ sgx_resource_vol_store(struct sgx_context *ctx)
    ctx->vol_dirty = false;
 }
 
-/* a 24-bit depth texture of the SGX544's that renders store into too (SGX_DEPTH_RT_TEXTURE) */
-static bool
-sgx544_depth_target_sampled(const struct sgx_resource *res)
-{
-   return sgx_screen(res->base.screen)->core->usse == SGX_USSE2 && res->texture &&
-          (res->base.bind & PIPE_BIND_DEPTH_STENCIL) && sgx544_tex_is_z24(res->base.format);
-}
-
 /* A depth texture a render stored into: the depth is in its ZLS buffer
  * only, so before a draw samples it, the ZLS buffer is read into the CPU
  * copy and level 0's sampled copy is rewritten from it (fbo-depthtex), also
@@ -1861,6 +1916,17 @@ sgx544_depth_target_sampled(const struct sgx_resource *res)
 void
 sgx_resource_zls_for_sampling(struct sgx_context *ctx, struct sgx_resource *res)
 {
+   struct sgx_zls_image img;
+
+   /* sampled where it lies: submitted, not waited for, as a render target sampled in place is */
+   if (sgx_resource_zls_image(res, &img)) {
+      zls_kick(ctx, res);
+      if (res->zls_flat.on) {
+         zls_settle(ctx, res);
+         sgx_resource_zls_unflatten(res);
+      }
+      return;
+   }
    if (!(res->zls_stored || res->zls_unsampled) || !res->zls.map ||
        !res->data || !res->zls_w ||
        !(sgx_tex_depth(res->base.format) || sgx544_depth_target_sampled(res)) ||

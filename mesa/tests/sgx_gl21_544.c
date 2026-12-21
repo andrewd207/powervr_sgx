@@ -36,6 +36,7 @@
  *   rtmip     every level of a mipmapped texture rendered into, read back and sampled
  *   rtcube    every face of a cube map rendered into, read back and sampled, with mipmaps and without
  *   rtkeep    every level and face uploaded, drawn into at one pixel and read back: the rest unchanged
+ *   varyings  programs of one to eight varying vec4s, as quads and as points of glPointSize
  *   depthonly a framebuffer of a depth texture alone (a shadow map), then sampled
  *   manydraws eight frames of 12000 draws, each with its own texture state and constant
  *   edgeflag  glEdgeFlag: an outline without the edge that is flagged off (not done by the driver)
@@ -1819,6 +1820,77 @@ case_derivs(void)
    return 1;
 }
 
+/* Programs of one to eight varying vec4s, all read, which desktop GL links by the core's own limits
+ * (OpenGL ES has a minimum): a quad a cell, then a point a cell, whose size glPointSize alone gives */
+#define G21_VARY_SOURCE  1024
+#define G21_VARY_STEP    31 /* cell k is k + 1 varyings of this many 255ths */
+#define G21_VARY_PROGRAMS 8
+#define G21_VARY_POINTS  8 /* down a cell, each as wide as it */
+
+static int
+case_varyings(void)
+{
+   GLuint p[G21_VARY_PROGRAMS];
+
+   for (unsigned k = 0; k < G21_VARY_PROGRAMS; k++) {
+      char decl[G21_VARY_SOURCE / 4] = "", set[G21_VARY_SOURCE / 2] = "", sum[G21_VARY_SOURCE / 4] = "";
+      char vs[G21_VARY_SOURCE], fs[G21_VARY_SOURCE], log[512];
+      GLint ok = 0;
+
+      for (unsigned i = 0; i <= k; i++) {
+         sprintf(decl + strlen(decl), "varying vec4 v%u;\n", i);
+         sprintf(set + strlen(set), "v%u = vec4(%u.0 / 255.0, pos.x * 0.0, %u.0 / 255.0, 1.0);", i,
+                 G21_VARY_STEP, i == k ? G21_FULL : 0);
+         sprintf(sum + strlen(sum), "%sv%u", i ? " + " : "", i);
+      }
+      snprintf(vs, sizeof(vs), "#version 120\nattribute vec2 pos;\n%svoid main() { %s "
+               "gl_Position = vec4(pos, 0.0, 1.0); }\n", decl, set);
+      snprintf(fs, sizeof(fs), "#version 120\n%svoid main() { gl_FragColor = vec4((%s).rgb, 1.0); }\n",
+               decl, sum);
+      p[k] = p_glCreateProgram();
+      p_glAttachShader(p[k], shader(GL_VERTEX_SHADER, vs));
+      p_glAttachShader(p[k], shader(GL_FRAGMENT_SHADER, fs));
+      p_glBindAttribLocation(p[k], 0, "pos");
+      p_glLinkProgram(p[k]);
+      p_glGetProgramiv(p[k], GL_LINK_STATUS, &ok);
+      if (!ok) {
+         p_glGetProgramInfoLog(p[k], sizeof(log), NULL, log);
+         printf("varyings: %u of them do not link: %s\n", k + 1, log);
+         return 0;
+      }
+   }
+   p_glPointSize(G21_CELL_PX);
+   p_glClearColor(0, 0, 0, 1);
+   p_glEnableVertexAttribArray(0);
+   for (unsigned pass = 0; pass < 2 * G21_VARY_PROGRAMS / G21_CELLS; pass++) {
+      const unsigned points = pass & 1;
+      const unsigned first = pass / 2 * G21_CELLS;
+
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      for (unsigned k = 0; k < G21_CELLS; k++) {
+         const float q[8] = {cell_x(k, 0), -1, cell_x(k, 1), -1, cell_x(k, 0), 1, cell_x(k, 1), 1};
+         float at[G21_VARY_POINTS][2];
+
+         for (unsigned i = 0; i < G21_VARY_POINTS; i++) {
+            at[i][0] = (cell_x(k, 0) + cell_x(k, 1)) / 2;
+            at[i][1] = -1.0f + (2.0f * i + 1.0f) / G21_VARY_POINTS;
+         }
+         p_glUseProgram(p[first + k]);
+         p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, points ? at[0] : q);
+         p_glDrawArrays(points ? GL_POINTS : GL_TRIANGLE_STRIP, 0, points ? G21_VARY_POINTS : 4);
+      }
+      p_glFinish();
+      for (unsigned k = 0; k < G21_CELLS; k++) {
+         const unsigned char want[3] = {(first + k + 1) * G21_VARY_STEP, 0, G21_FULL};
+
+         check_cell(points ? "varypoint" : "varyings", k, want);
+      }
+   }
+   p_glPointSize(1);
+   p_glUseProgram(0);
+   return 1;
+}
+
 /* the mipmapped 3D texture case: level l's texels have red G21_MIP3_RED * l, and slice z of d the
  * green (2z + 1) / 2d */
 #define G21_MIP3_RED    36
@@ -3359,6 +3431,8 @@ main(int argc, char **argv)
       ran = case_rtcube();
    else if (!strcmp(c, "rtkeep"))
       ran = case_rtkeep();
+   else if (!strcmp(c, "varyings"))
+      ran = case_varyings();
    else if (!strcmp(c, "depthonly"))
       ran = case_depthonly();
    else if (!strcmp(c, "manydraws"))
@@ -3387,7 +3461,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
-                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep depthonly manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord\n");
+                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings depthonly manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord\n");
       return 2;
    }
    err = p_glGetError();

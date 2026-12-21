@@ -227,6 +227,13 @@ bool sgx544_tex_slice_words(const struct sgx544_tex_fmt *f, const struct sgx_sli
  * shaders use (0x8000 | r | g<<3 | b<<6 | a<<9), or false for XYZW.  An X8 colour format
  * (4 bytes, no alpha, channel 3 void) reads its X byte as alpha, which GL reads as 1: the
  * X byte is replaced by PIPE_SWIZZLE_1. */
+/* a target held and sampled as a 2D texture: a rectangle, or a 1D one, which is a texel high */
+static inline bool
+sgx544_tex_is_2d(enum pipe_texture_target target)
+{
+   return target == PIPE_TEXTURE_2D || target == PIPE_TEXTURE_RECT || target == PIPE_TEXTURE_1D;
+}
+
 bool sgx544_tex_view_swizzle(enum pipe_format format, const uint8_t swz[4], uint16_t *out);
 
 /* T3 */
@@ -235,6 +242,7 @@ bool sgx544_tex_view_swizzle(enum pipe_format format, const uint8_t swz[4], uint
 #define SGX544_T3_SELECT_MASK            GENMASK(30, 28)
 
 #define SGX544_TEX_WORDS                 4u /* T0, T1, T2 (the base), T3: DOUTT's order */
+#define SGX544_TEX_SIZE_WORD             1u /* T1's: its first level's size */
 #define SGX544_TEX_BASE_WORD             2u /* T2's place among them: the texture's base address */
 /* the least alignment a level of a mipmap is addressed with as a texture of its own. A GUESS: the
  * stock driver gives a texture no base off its own start, and no test has read such a level yet */

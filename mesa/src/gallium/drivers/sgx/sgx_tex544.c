@@ -678,7 +678,7 @@ sgx544_tex_level_reads(const struct pipe_sampler_view *view, const struct pipe_s
    struct sgx544_tex_fmt f;
 
    *r = (struct sgx_level_reads){0};
-   if ((view->target != PIPE_TEXTURE_2D && view->target != PIPE_TEXTURE_2D_ARRAY) || levels < 2 ||
+   if ((!sgx544_tex_is_2d(view->target) && view->target != PIPE_TEXTURE_2D_ARRAY) || levels < 2 ||
        levels > SGX_LEVEL_READS_MAX || ss->min_mip_filter == PIPE_TEX_MIPFILTER_NONE ||
        (!min_linear && !mag_linear) || (!seam_axis(ss->wrap_s, w) && !seam_axis(ss->wrap_t, h)) ||
        sgx544_tex_is_z24(prsc->format) || !sgx544_tex_format(prsc->format, &f))

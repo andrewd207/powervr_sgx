@@ -194,7 +194,7 @@ index_bounds(struct sgx_context *ctx, const struct pipe_draw_info *info,
 static unsigned
 linear_rt_pitch(const struct pipe_resource *p, const struct sgx_resource *res)
 {
-   if (p->target != PIPE_TEXTURE_2D || p->array_size != 1 || p->nr_samples > 1 ||
+   if (!sgx544_tex_is_2d(p->target) || p->array_size != 1 || p->nr_samples > 1 ||
        p->last_level != 0 || res->plane_format || (!res->texture && !res->bo.va) || !p->width0 || !p->height0)
       return 0;
    if (res->texture)
@@ -239,7 +239,7 @@ linear_inplace_refusal(const struct sgx_draw_knobs *k, const struct pipe_sampler
         (ss->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE && ss->wrap_s != PIPE_TEX_WRAP_CLAMP) ||
         (ss->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE && ss->wrap_t != PIPE_TEX_WRAP_CLAMP)))
       return "filter or wrap the linear layout can't serve";
-   if (view->target != PIPE_TEXTURE_2D || view->u.tex.first_level || view->u.tex.last_level)
+   if (!sgx544_tex_is_2d(view->target) || view->u.tex.first_level || view->u.tex.last_level)
       return "a view level above 0";
    if (f->etc1 || f->unit_bytes != 4 || sgx_tex_bpp(p->format) != 4)
       return "a format the linear layout can't sample";
@@ -372,8 +372,8 @@ sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsign
       *whyp = why;
       return !why;
    }
-   if (!why && ((view->target != PIPE_TEXTURE_2D && view->target != PIPE_TEXTURE_CUBE) ||
-                view->target != p->target ||
+   if (!why && ((!sgx544_tex_is_2d(view->target) && view->target != PIPE_TEXTURE_CUBE) ||
+                sgx544_tex_is_2d(view->target) != sgx544_tex_is_2d(p->target) ||
                 (!sgx_tex544_layout(p) && !sgx_tex544_shadowed(p) && !pitch))) {
       if (!ctx->warned_prim)
          fprintf(stderr, "sgx: SGX544: texture unit %u: view target %s, texture target %s, format %s, bind %#x\n",

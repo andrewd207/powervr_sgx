@@ -761,7 +761,7 @@ bool
 sgx_tex544_layout(const struct pipe_resource *prsc)
 {
    return sgx_screen(prsc->screen)->core->usse == SGX_USSE2 &&
-          ((prsc->target == PIPE_TEXTURE_2D && prsc->array_size == 1) ||
+          ((sgx544_tex_is_2d(prsc->target) && prsc->array_size == 1) ||
            (prsc->target == PIPE_TEXTURE_CUBE && prsc->array_size == SGX544_CUBE_FACES)) &&
           !(prsc->bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET |
                           PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) &&
@@ -781,7 +781,7 @@ bool
 sgx_tex544_shadowed(const struct pipe_resource *prsc)
 {
    return sgx_screen(prsc->screen)->core->usse == SGX_USSE2 &&
-          ((prsc->target == PIPE_TEXTURE_2D && prsc->array_size == 1) ||
+          ((sgx544_tex_is_2d(prsc->target) && prsc->array_size == 1) ||
            (prsc->target == PIPE_TEXTURE_CUBE && prsc->array_size == SGX544_CUBE_FACES)) &&
           prsc->nr_samples <= 1 &&
           (prsc->bind & PIPE_BIND_RENDER_TARGET) &&
@@ -1061,7 +1061,7 @@ sgx_tex544_shared_shadow(struct sgx_context *ctx, struct sgx_resource *res, cons
    size_t bytes;
 
    if (!sgx544_tex_format(p->format, &f) || f.etc1 || f.unit_bytes != 4 ||
-       p->target != PIPE_TEXTURE_2D || p->array_size != 1 || p->last_level ||
+       !sgx544_tex_is_2d(p->target) || p->array_size != 1 || p->last_level ||
        p->nr_samples > 1 || res->plane_format || !res->bo.map || !res->bo.va ||
        !res->pitch || w > SGX544_T1_SIZE_MAX || h > SGX544_T1_SIZE_MAX) {
       *why = "its format or size has no twiddled sampled copy";

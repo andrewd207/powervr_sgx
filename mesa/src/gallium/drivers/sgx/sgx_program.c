@@ -329,9 +329,11 @@ rewrite_int_as_float(nir_builder *b, nir_def *def, nir_def *f)
 
          for (unsigned c = 0; c < alu->def.num_components; c++)
             swz[c] = alu->src[0].swizzle[c];
-         b->cursor = nir_after_instr(u);
+         b->cursor = nir_before_instr(u);
          nir_def_rewrite_uses(&alu->def,
                               nir_swizzle(b, f, swz, alu->def.num_components));
+         /* (left for DCE: a pass over the instructions may be about to visit it) */
+         nir_src_rewrite(use, nir_undef(b, def->num_components, def->bit_size));
       } else {
          if (!i) {
             b->cursor = nir_after_instr(nir_def_instr(f));
@@ -5379,11 +5381,13 @@ lower_lod_ctl(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
-/* A USSE2 program has no driver constants: the ones lower_lod_ctl reads for the units read a level at a
- * time (SGX_K_TEXSIZE, the first level's size, and SGX_K_LOD, the sampler's bias and clamps) are the
- * draw's, as immediates */
+/* A USSE2 program has no driver constants. Those of its textures are the draw's, as immediates: the
+ * first level's size (SGX_K_TEXSIZE: a rectangle texture's coordinates are divided by it, and a
+ * gradient's level of detail follows from it), from the T1 word that is in the program's key, and the
+ * sampler's bias and clamps (SGX_K_LOD) of the units read a level at a time. (A program tried at its
+ * creation has no textures yet: a size of 1) */
 static bool
-fold_lod_consts(nir_builder *b, nir_intrinsic_instr *in, void *data)
+fold_tex_consts(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
    const struct sgx_usse2_spec *spec = data;
    nir_def *v[NIR_MAX_VEC_COMPONENTS];
@@ -5396,14 +5400,15 @@ fold_lod_consts(nir_builder *b, nir_intrinsic_instr *in, void *data)
    const bool lod = k >= SGX_K_LOD && k < SGX_K_LOD + SGX_SPEC_LOD_WORDS * SGX_K_LOD_UNITS;
    const unsigned first = size ? (k - SGX_K_TEXSIZE) / 2 : (k - SGX_K_LOD) / SGX_SPEC_LOD_WORDS;
 
-   if ((!size && !lod) || !spec->level_reads[first].levels)
+   if ((!size && !lod) || (lod && !spec->level_reads[first].levels) ||
+       (size && spec->specialised && !(spec->tex_mask >> first & 1)))
       return false;
    b->cursor = nir_before_instr(&in->instr);
    for (unsigned c = 0; c < in->def.num_components; c++) {
       const unsigned i = k + c - (size ? SGX_K_TEXSIZE : SGX_K_LOD);
 
       if (size) {
-         const uint32_t t1 = spec->tex[i / 2][1];
+         const uint32_t t1 = spec->tex[i / 2][SGX544_TEX_SIZE_WORD];
 
          v[c] = nir_imm_float(b, (i % 2 ? FIELD_GET(SGX544_T1_HEIGHT_MASK, t1)
                                         : FIELD_GET(SGX544_T1_WIDTH_MASK, t1)) + 1.0f);
@@ -6829,8 +6834,6 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       if (lcd.lod_ctl) {
          nir_divergence_analysis(nir);
          NIR_PASS(_, nir, nir_shader_tex_pass, lower_lod_ctl, nir_metadata_control_flow, &lcd);
-         NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_lod_consts, nir_metadata_control_flow,
-                  (void *)&ctx->usse2_spec);
       }
    } else if (lod_ctl) {
       struct lod_ctl_data lcd = {lod_ctl, so, NULL};
@@ -6929,6 +6932,9 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    /* (a vertex program's sizes from its own units, fill_consts) */
    NIR_PASS(_, nir, nir_shader_instructions_pass, lower_txs,
             nir_metadata_control_flow, &opts.native_integers);
+   if (opts.usse2)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_tex_consts, nir_metadata_control_flow,
+               (void *)&ctx->usse2_spec);
    if (vertex) {
       struct vertex_id_data vid = {.ints = opts.native_integers};
 

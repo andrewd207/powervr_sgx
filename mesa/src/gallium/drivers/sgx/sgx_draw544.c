@@ -422,6 +422,18 @@ sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsign
    } else if (!why) {
       uint64_t t_copy = ctx->stats.on ? os_time_get_nano() : 0;
 
+      /* a texture the GPU rendered into and the sampler does not read in place: the CPU copy catches
+       * up first (as for a map), and what is sampled is made from it */
+      was_rendered = res->texture ? res->rendered : 0;
+      if (was_rendered) {
+         sgx_flush_resource_writes(ctx, res);
+         if (sgxws_bo_wait(&res->bo, 2000))
+            fprintf(stderr, "sgx: a render into a sampled texture did not finish\n");
+         u_foreach_bit (l, was_rendered)
+            sgx_tex_decode_level(res, l);
+         res->rendered = 0;
+         res->write_gen544++;
+      }
       if (view->target == PIPE_TEXTURE_CUBE && p->last_level &&
           ss->min_mip_filter == PIPE_TEX_MIPFILTER_NONE) {
          /* the sampler spaces the faces by level 0 alone */
@@ -431,18 +443,6 @@ sgx544_stage_unit_words(struct sgx_context *ctx, mesa_shader_stage stage, unsign
          va = res->bo.va;
          *read = SGX544_READ_BO;
       } else if (res->texture) {
-         /* a texture the GPU rendered into and the sampler does not read in place: the CPU copy
-          * catches up first (as for a map), and the twiddled copy is made from it */
-         was_rendered = res->rendered;
-         if (res->rendered) {
-            sgx_flush_resource_writes(ctx, res);
-            if (sgxws_bo_wait(&res->bo, 2000))
-               fprintf(stderr, "sgx: a render into a sampled texture did not finish\n");
-            u_foreach_bit (l, res->rendered)
-               sgx_tex_decode_level(res, l);
-            res->rendered = 0;
-            res->write_gen544++;
-         }
          va = sgx_tex544_shadow(ctx, res, &why);
          *read = SGX544_READ_COPY;
          if (pitch)

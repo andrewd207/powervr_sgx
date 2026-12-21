@@ -358,6 +358,14 @@ sgx_tex_npot_cube(const struct pipe_resource *prsc)
           prsc->height0 * 6 <= 2048;
 }
 
+/* a texture the SGX544 may render into */
+static bool
+rows544(const struct pipe_resource *prsc)
+{
+   return (prsc->bind & PIPE_BIND_RENDER_TARGET) &&
+          sgx_screen(prsc->screen)->core->usse == SGX_USSE2;
+}
+
 /* Power-of-two levels are twiddled, except in a texture something may render
  * into whose level 0 is under a 16x16 tile on a side and more than a row: the
  * sampler's tiles are min(w, h) square, but the PBE twiddles a destination in
@@ -379,13 +387,15 @@ sgx_tex_twiddled(const struct pipe_resource *prsc, unsigned w, unsigned h)
        (!util_is_power_of_two_nonzero(prsc->width0) ||
         !util_is_power_of_two_nonzero(prsc->height0)))
       return false;
-   /* a host-tiled core's PBE writes rows only (sgx_frame530.c), and so
-    * does the SGX544's end-of-tile task (sgx_frame544.c); a cube map
+   /* the SGX544's end-of-tile task writes rows only (sgx_frame544.c): every level of every face of
+    * what it may render into is rows. The sampler reads the twiddled copy (sgx_tex544_shadow) */
+   if (rows544(prsc))
+      return false;
+   /* a host-tiled core's PBE writes rows only (sgx_frame530.c); a cube map
     * has no linear form, so it stays twiddled and isn't rendered to, and so
     * does a mipmapped 2D texture, whose chain the sampler reads twiddled */
    if ((prsc->bind & PIPE_BIND_RENDER_TARGET) && prsc->target != PIPE_TEXTURE_CUBE &&
-       (sgx_screen(prsc->screen)->core->host_tiled ||
-        sgx_screen(prsc->screen)->core->usse == SGX_USSE2))
+       sgx_screen(prsc->screen)->core->host_tiled)
       return prsc->target == PIPE_TEXTURE_2D && prsc->last_level;
    /* (a 2D array's layers are rendered into as 2D textures) */
    return !((prsc->target == PIPE_TEXTURE_2D ||
@@ -531,6 +541,9 @@ level_bytes(const struct pipe_resource *prsc, unsigned w, unsigned h,
 /* An NPOT texture's levels, which the sampler never walks as a chain: each
  * is sampled alone (npot_levels), and starts on 64 bytes */
 #define LEVEL_ALIGN 64
+/* where the levels and the faces of a texture the SGX544 may render into start: every render on the
+ * tablet stored to a whole page. A finer grid may do; none has been tried */
+#define ROWS544_ALIGN 4096
 
 static bool
 npot_base(const struct pipe_resource *prsc)
@@ -555,7 +568,9 @@ chain_offset(const struct pipe_resource *prsc, unsigned level)
       off += word32 && !sgx_tex_word_chain(prsc)
                 ? (size_t)depth_pitch(dev_width(prsc->format, w)) * h * 4
                 : level_bytes(prsc, w, h, bpp);
-      if (apart)
+      if (rows544(prsc))
+         off = align64(off, ROWS544_ALIGN);
+      else if (apart)
          off = align64(off, LEVEL_ALIGN);
    }
    return off;
@@ -590,6 +605,8 @@ face_stride_levels(const struct pipe_resource *prsc, unsigned levels)
     * (0x555).  dEQP-GLES2 texture.size.cube.16x16_l8_mipmap read five of its
     * six faces black on the 0x800 grid and read the wrong texels at level 1
     * on the chain. */
+   if (rows544(prsc))
+      return align64(chain, ROWS544_ALIGN);
    if (prsc->target == PIPE_TEXTURE_CUBE && levels > 1 && chain < 0x200)
       return align64(chain, 4);
    if (prsc->width0 < TILE)

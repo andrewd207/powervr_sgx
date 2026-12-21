@@ -2613,6 +2613,25 @@ layout_first_free(void *data, enum sgx_layout_kind kind)
    return next;
 }
 
+/* A rectangle texture's read with gradients: its coordinate, and so its gradients, count texels, which
+ * nir_lower_tex's lower_txd would multiply by the size again. Its one level leaves the lod to choose
+ * the filter alone. */
+static bool
+lower_rect_txd(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->op != nir_texop_txd || tex->sampler_dim != GLSL_SAMPLER_DIM_RECT)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *dx = nir_steal_tex_src(tex, nir_tex_src_ddx);
+   nir_def *dy = nir_steal_tex_src(tex, nir_tex_src_ddy);
+   nir_def *rho2 = nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy));
+
+   /* log2(sqrt(rho2)) */
+   nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_fmul_imm(b, nir_flog2(b, rho2), 0.5));
+   tex->op = nir_texop_txl;
+   return true;
+}
+
 /* A projected sample on a unit the shader filters or wraps itself
  * (lower_srgb_filter, lower_word32_wrap): divided by its projector here, as
  * nir_lower_tex's lower_txp does, so those passes see the coordinate GL
@@ -6722,6 +6741,14 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, rescale_uniform,
             nir_metadata_control_flow, NULL);
    {
+      /* a read with gradients (GL_ARB_shader_texture_lod): a USSE2 smp has no known form for one, so
+       * its lod is worked out from them, before the passes below ask for the lod */
+      if (opts.usse2) {
+         const nir_lower_tex_options txd = {.lower_txd = true};
+
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_rect_txd, nir_metadata_control_flow, NULL);
+         NIR_PASS(_, nir, nir_lower_tex, &txd);
+      }
       /* a 1D texture is a 2D one a texel high (sgx_resource): its samples
        * become 2D ones on that row, dependent, so a projected one is divided
        * here and takes its LOD from lower_dep_lod; a rectangle texture's

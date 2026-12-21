@@ -2004,7 +2004,7 @@ sgx_resource_zls_for_sampling(struct sgx_context *ctx, struct sgx_resource *res)
    if (!(res->zls_stored || res->zls_unsampled) || !res->zls.map ||
        !res->data || !res->zls_w ||
        !(sgx_tex_depth(res->base.format) || sgx544_depth_target_sampled(res)) ||
-       res->base.target != PIPE_TEXTURE_2D || res->base.array_size > 1)
+       !sgx544_tex_is_2d(res->base.target) || res->base.array_size > 1)
       return;
    /* (and that copy is current: only the CPU copy isn't) */
    if (res->zls_stored && res->zls_sampled)

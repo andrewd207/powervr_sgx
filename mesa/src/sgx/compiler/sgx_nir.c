@@ -668,6 +668,75 @@ sgx_lower_slices_fs(nir_shader *fs, const struct sgx_slices *units, unsigned n)
    return nir_shader_tex_pass(fs, lower_slices, nir_metadata_control_flow, &sd);
 }
 
+struct level_reads_data {
+   const struct sgx_level_reads *units;
+   unsigned n;
+};
+
+/* the texel of the level lod picks (SGX_TEX_LEVEL_STATE and how), or of a layer's at st */
+static nir_def *
+level_texel(nir_builder *b, const nir_tex_instr *tex, nir_def *lod, uint32_t how, nir_def *st)
+{
+   nir_tex_instr *t = nir_tex_instr_create(b->shader, st ? 3 : 2);
+
+   t->op = nir_texop_tex;
+   t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t->coord_components = 2;
+   t->dest_type = tex->dest_type;
+   t->texture_index = tex->texture_index;
+   t->sampler_index = tex->sampler_index;
+   t->backend_flags = SGX_TEX_LEVEL_STATE | how;
+   t->src[0] = nir_tex_src_for_ssa(
+      nir_tex_src_coord, tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa);
+   t->src[1] = nir_tex_src_for_ssa(nir_tex_src_min_lod, lod);
+   if (st)
+      t->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, st);
+   nir_def_init(&t->instr, &t->def, tex->def.num_components, tex->def.bit_size);
+   nir_builder_instr_insert(b, &t->instr);
+   return &t->def;
+}
+
+static bool
+lower_level_read(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct level_reads_data *d = data;
+   const unsigned u = tex->texture_index;
+   const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   const int si = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+
+   if (!(tex->backend_flags & SGX_TEX_LEVEL_READ) || tex->op != nir_texop_txl || u >= d->n ||
+       !d->units[u].levels || tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
+       tex->is_shadow || tex->coord_components != 2 || li < 0 || tex->num_srcs != (si < 0 ? 2 : 3))
+      return false;
+   const struct sgx_level_reads *r = &d->units[u];
+   const bool two = r->mip_linear && !(tex->backend_flags & SGX_TEX_WHOLE_LOD) && r->levels > 1;
+   nir_def *st = si < 0 ? NULL : tex->src[si].src.ssa;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *lod = nir_f2f32(b, tex->src[li].src.ssa);
+
+   /* (magnified up to 0.5: level 0 alone) */
+   if (two && r->mag_half)
+      lod = nir_bcsel(b, nir_flt(b, nir_imm_float(b, SGX_LEVEL_MAG_HALF), lod), lod,
+                      nir_imm_float(b, 0.0f));
+   nir_def *texel = level_texel(b, tex, lod, two ? SGX_TEX_LEVEL_FLOOR : 0, st);
+
+   if (two)
+      texel = nir_flrp(b, texel, level_texel(b, tex, lod, SGX_TEX_LEVEL_FLOOR | SGX_TEX_LEVEL_NEXT, st),
+                       nir_f2fN(b, nir_replicate(b, nir_ffract(b, lod), texel->num_components),
+                                texel->bit_size));
+   nir_def_replace(&tex->def, texel);
+   return true;
+}
+
+bool
+sgx_lower_level_reads(nir_shader *s, const struct sgx_level_reads *units, unsigned n)
+{
+   struct level_reads_data d = {units, n};
+
+   return nir_shader_tex_pass(s, lower_level_read, nir_metadata_control_flow, &d);
+}
+
 static bool
 has_noperspective(nir_shader *nir, bool vertex)
 {
@@ -890,6 +959,7 @@ pack_varyings_once(struct sgx_varyings *out, bool pack_shared, bool coord_sets)
       unsigned idx[ARRAY_SIZE(out->v)];
       /* a set a sampled coordinate has to itself (sgx_varying.coord) */
       bool alone[SGX_MAX_SETS] = {false};
+      uint8_t kind[SGX_MAX_SETS] = {0}; /* sgx_varying.kind of what is in the set */
       unsigned n = out->n;
 
       for (unsigned i = 0; i < n; i++)
@@ -931,6 +1001,7 @@ pack_varyings_once(struct sgx_varyings *out, bool pack_shared, bool coord_sets)
                for (unsigned r = 0; r < v->rows && ok; r++) {
                   uint8_t before = used[s + r];
                   ok = !(before & (mask << c));
+                  ok &= !v->kind || !kind[s + r] || kind[s + r] == v->kind;
                   if (coord_sets)
                      ok &= !alone[s + r] && (!v->coord || (!before && !c));
                   delta += vary_set_cost(before | (mask << c)) -
@@ -955,6 +1026,7 @@ pack_varyings_once(struct sgx_varyings *out, bool pack_shared, bool coord_sets)
          for (unsigned r = 0; r < v->rows; r++) {
             used[v->set + r] |= mask << v->comp;
             alone[v->set + r] |= coord_sets && v->coord;
+            kind[v->set + r] = v->kind ? v->kind : kind[v->set + r];
          }
       }
       memset(out->set_comps, 0, sizeof(out->set_comps));
@@ -1019,9 +1091,8 @@ pack_varyings_once(struct sgx_varyings *out, bool pack_shared, bool coord_sets)
    return true;
 }
 
-/* the sets a layout iterates */
-static unsigned
-vary_sets_used(const struct sgx_varyings *v)
+unsigned
+sgx_varying_sets_used(const struct sgx_varyings *v)
 {
    unsigned n = 0;
 
@@ -1044,7 +1115,7 @@ sgx_pack_varyings(struct sgx_varyings *out, bool pack_shared)
    *in = *out;
    bool ok = pack_varyings_once(out, true, true);
 
-   if (!ok || vary_sets_used(out) > SGX2_PIXEL_SETS_MAX) {
+   if (!ok || sgx_varying_sets_used(out) > SGX2_PIXEL_SETS_MAX) {
       *out = *in;
       ok = pack_varyings_once(out, true, false);
    }
@@ -1288,6 +1359,7 @@ lower_dep_wrap(nir_shader *s, struct sgx_ctx *c)
    struct dep_wrap_data d = {.o = o, .c = c, .all = o->dep_force || o->tex_float ||
                                     sgx2_two_reads_in_arithmetic(c, nir_shader_get_entrypoint(s)) ||
                                     sgx2_reads_a_cube(c, nir_shader_get_entrypoint(s)) ||
+                                    sgx2_reads_by_state(nir_shader_get_entrypoint(s)) ||
                                     sgx2_sample_beside_varyings(c, nir_shader_get_entrypoint(s)),
                              .hw_clamp = !sgx_debug(c, SGX_DBG_NO_DEP_HW_CLAMP),
                              .hw_wrap = !sgx_debug2(c, SGX_DBG2_NO_DEP_HW_WRAP)};
@@ -5247,7 +5319,6 @@ undef_feeds_phi(nir_undef_instr *u)
  * (usse2-isa.md "Indexed addressing") has nothing to index yet: an interim until uniforms live in
  * sa or memory. SGX_COMPILER_DEBUG2=nouladder leaves the read to the backend (which refuses it) */
 #define USSE2_UNIFORM_SLOT_COMPS     4u  /* a load_uniform offset counts components, vec4 slots apart */
-#define USSE2_UNIFORM_LADDER_SLOTS_MAX 64u /* the most elements a ladder reads (a range past it fails) */
 
 static bool
 uniform_ladder_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
@@ -5256,7 +5327,7 @@ uniform_ladder_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
       return false;
    /* (sgx_program.c rescale_uniform: base, range and offset in components) */
    const unsigned slots = DIV_ROUND_UP(nir_intrinsic_range(in), USSE2_UNIFORM_SLOT_COMPS);
-   if (!slots || slots > USSE2_UNIFORM_LADDER_SLOTS_MAX)
+   if (!slots || slots > SGX_UNIFORM_LADDER_SLOTS_MAX)
       return false;
    b->cursor = nir_before_instr(&in->instr);
    nir_def *off = in->src[0].ssa, *res = NULL;
@@ -5285,6 +5356,152 @@ uniform_ladder_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
    }
    nir_def_replace(&in->def, res);
    return true;
+}
+
+/* USSE2: uniform arrays the driver keeps in memory (sgx_umem.h): load_ubo of block n reads the array whose
+ * address is constant ubo_base_k + n, at an offset in bytes. The addressing is made in two steps. While
+ * the offset is still arithmetic on integers, uniform_mem_split takes the elements' stride out of it: of
+ * i * stride + k the k goes into range_base, so that the rows of an element share an address and each load
+ * has its own k. After the lowering of integers to floats uniform_mem_instr makes the address: the offset
+ * bounded, plus the constant. An index past the array reads its last element. One below 0 reads
+ * something of the driver's window (SGX_UNIFORM_MEM_WINDOW_BYTES). A split offset is bounded by the last
+ * whole stride, so a row of the last element can be past the array by less than a stride: the driver's
+ * copy has SGX_UNIFORM_MEM_PAD_BYTES more */
+#define USSE2_MEM_SLOT_BYTES   16u
+#define USSE2_MEM_ALIGN_BYTES  4u
+/* a load's immediate has 7 bits of dwords; a vec4 at this offset has its last in reach */
+#define USSE2_MEM_IMM_BYTES_MAX 496u
+#define USSE2_MEM_FLOAT_INT_BIAS 8388608.0 /* 2^23 */
+/* a constant offset at or past this is a float's bits (nir_lower_int_to_float) */
+#define USSE2_MEM_FLOAT_OFFSET_MIN 0x10000u
+
+/* the constant x is a multiple of, by its last operation; 0 for none */
+static uint32_t
+uniform_mem_stride(nir_scalar x)
+{
+   const nir_op op = nir_scalar_is_alu(x) ? nir_scalar_alu_op(x) : nir_op_mov;
+
+   for (unsigned j = op == nir_op_ishl; (op == nir_op_ishl || op == nir_op_imul) && j < 2; j++) {
+      const nir_scalar f = nir_scalar_chase_alu_src(x, j);
+
+      if (nir_scalar_is_const(f))
+         return op == nir_op_imul ? nir_scalar_as_uint(f) : BITFIELD_BIT(nir_scalar_as_uint(f) % 32);
+   }
+   return 0;
+}
+
+static bool
+uniform_mem_split(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_load_ubo || nir_src_is_const(in->src[1]))
+      return false;
+   nir_scalar x = nir_scalar_resolved(in->src[1].ssa, 0);
+   uint32_t rest = 0;
+
+   for (unsigned k = 0; k < 2 && !rest && nir_scalar_is_alu(x) && nir_scalar_alu_op(x) == nir_op_iadd;
+        k++) {
+      const nir_scalar f = nir_scalar_chase_alu_src(x, k);
+
+      if (nir_scalar_is_const(f)) {
+         rest = nir_scalar_as_uint(f);
+         x = nir_scalar_chase_alu_src(x, 1 - k);
+      }
+   }
+   const uint32_t stride = uniform_mem_stride(x);
+
+   if (rest >= stride || stride > SGX_UNIFORM_MEM_PAD_BYTES || nir_intrinsic_range(in) < stride)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_src_rewrite(&in->src[1], nir_channel(b, x.def, x.comp));
+   nir_intrinsic_set_range_base(in, nir_intrinsic_range_base(in) + rest);
+   /* (the largest offset left is range less a slot) */
+   nir_intrinsic_set_range(in, (nir_intrinsic_range(in) - 1) / stride * stride + USSE2_MEM_SLOT_BYTES);
+   return true;
+}
+
+static bool
+uniform_mem_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const struct sgx_ctx *c = data;
+
+   if (in->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(in->src[0]))
+      return false;
+   uint32_t block = nir_src_as_uint(in->src[0]);
+   const uint32_t last = nir_intrinsic_range(in) - USSE2_MEM_SLOT_BYTES;
+
+   if (!c->opts->native_integers && block >= USSE2_MEM_FLOAT_OFFSET_MIN)
+      block = (uint32_t)uif(block);
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *off = NULL;
+   uint32_t at_byte = nir_intrinsic_range_base(in);
+
+   if (nir_src_is_const(in->src[1])) {
+      uint32_t at = nir_src_as_uint(in->src[1]);
+
+      if (!c->opts->native_integers && at >= USSE2_MEM_FLOAT_OFFSET_MIN) {
+         const float f = uif(at);
+
+         at = f >= 0.0f && f <= (float)last ? (uint32_t)f : last;
+      }
+      at_byte += MIN2(at, last);
+      if (at_byte > USSE2_MEM_IMM_BYTES_MAX) {
+         off = nir_imm_int(b, at_byte);
+         at_byte = 0;
+      }
+   } else {
+      off = in->src[1].ssa;
+      if (c->opts->native_integers) {
+         off = nir_umin(b, off, nir_imm_int(b, last));
+      } else {
+         /* a whole number under 2^23 plus 2^23 has the number in its low bits. Those the mask leaves
+          * are inside the window the driver's copy is at the start of, whatever the index was, one
+          * below 0 or not a number too */
+         off = nir_fadd_imm(b, nir_fmin(b, off, nir_imm_float(b, last)), USSE2_MEM_FLOAT_INT_BIAS);
+         off = nir_iand_imm(b, off, SGX_UNIFORM_MEM_WINDOW_BYTES - USSE2_MEM_SLOT_BYTES);
+      }
+   }
+   nir_def *va = nir_load_uniform(b, 1, 32, nir_imm_int(b, 0), .base = c->opts->ubo_base_k + block,
+                                  .range = 1, .dest_type = nir_type_uint32);
+
+   nir_def_replace(&in->def,
+                   nir_load_global_constant_offset(b, in->def.num_components, in->def.bit_size,
+                                                   off ? nir_iadd(b, off, va) : va,
+                                                   nir_imm_int(b, at_byte),
+                                                   .access = ACCESS_CAN_REORDER,
+                                                   .align_mul = USSE2_MEM_ALIGN_BYTES));
+   return true;
+}
+
+/* SGX_COMPILER_DEBUG2=membatch: the loads of a block from one address next to each other, so that one wait
+ * serves them (sgx2_compile.c s2_emit_load_global) */
+static bool
+uniform_mem_group(nir_function_impl *impl)
+{
+   bool progress = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_instr *last = instr;
+
+         if (!sgx_is_uniform_mem(instr))
+            continue;
+         for (nir_instr *i = nir_instr_next(instr), *next; i; i = next) {
+            next = nir_instr_next(i);
+            if (!sgx_is_uniform_mem(i) ||
+                nir_instr_as_intrinsic(i)->src[0].ssa != nir_instr_as_intrinsic(instr)->src[0].ssa)
+               continue;
+            /* (its constant offset, made again where it dominates) */
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_src *offset = &nir_instr_as_intrinsic(i)->src[1];
+
+            nir_src_rewrite(offset, nir_imm_int(&b, nir_src_as_uint(*offset)));
+            nir_instr_move(nir_after_instr(last), i);
+            last = i;
+            progress = true;
+         }
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
 void
@@ -5322,7 +5539,7 @@ sgx_lower(struct sgx_ctx *c)
       NIR_PASS(_, s, nir_opt_copy_prop);
       NIR_PASS(_, s, keep_uniform_ifs);
    }
-   if (!sgx_debug(c, SGX_DBG_NO_UBO_CLAMP))
+   if (!c->opts->usse2 && !sgx_debug(c, SGX_DBG_NO_UBO_CLAMP))
       NIR_PASS(_, s, nir_shader_intrinsics_pass, clamp_ubo_instr,
                nir_metadata_control_flow, NULL);
    NIR_PASS(_, s, uniform_derivatives);
@@ -5352,6 +5569,9 @@ sgx_lower(struct sgx_ctx *c)
    bool ind = false;
    if (c->opts->usse2 && !sgx_debug2(c, SGX_DBG2_NO_UNIFORM_LADDER))
       NIR_PASS(ind, s, nir_shader_intrinsics_pass, uniform_ladder_instr,
+               nir_metadata_control_flow, NULL);
+   if (c->opts->usse2 && c->opts->ubo_base_k)
+      NIR_PASS(_, s, nir_shader_intrinsics_pass, uniform_mem_split,
                nir_metadata_control_flow, NULL);
    NIR_PASS(ind, s, nir_lower_indirect_derefs_to_if_else_trees,
             nir_var_function_temp, UINT32_MAX);
@@ -5482,10 +5702,16 @@ sgx_lower(struct sgx_ctx *c)
                nir_metadata_control_flow, NULL);
       NIR_PASS(_, s, nir_lower_bool_to_float, true);
    }
+   if (c->opts->usse2 && c->opts->ubo_base_k)
+      NIR_PASS(_, s, nir_shader_intrinsics_pass, uniform_mem_instr,
+               nir_metadata_control_flow, c);
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_constant_folding);
    NIR_PASS(_, s, nir_opt_cse);
    NIR_PASS(_, s, nir_opt_dce);
+   if (c->opts->ubo_base_k && sgx_debug2(c, SGX_DBG2_MEM_BATCH))
+      nir_foreach_function_impl(impl, s)
+         uniform_mem_group(impl);
 
    /* the USSE2 backend has no clamp or sqrt form yet either */
    if (c->opts->sgx530 || c->opts->usse2)

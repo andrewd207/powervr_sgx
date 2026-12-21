@@ -4295,7 +4295,7 @@ sample_only_load(struct sgx_ctx *c, nir_intrinsic_instr *ld, unsigned comps)
       if (t->op != nir_texop_tex ||
           (t->backend_flags & (SGX_TEX_PLANAR | SGX_TEX_PCF | SGX_TEX_DERIV)) ||
           nir_tex_instr_src_index(t, nir_tex_src_comparator) >= 0 ||
-          nir_tex_instr_src_index(t, nir_tex_src_texture_handle) >= 0 ||
+          sgx_tex_own_state(t) ||
           ci < 0 || u != &t->src[ci].src ||
           nir_tex_instr_src_index(t, nir_tex_src_bias) >= 0 ||
           nir_tex_instr_src_index(t, nir_tex_src_projector) >= 0 ||
@@ -8597,6 +8597,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: only the four-lane writes and fmad4 carry h11, not every word over an internal value's life, as before"},
    {"rematalways", SGX_DBG2_REMAT_ALWAYS,
     "USSE2: a cheap value read more than once is computed again at each use, as before, also where the registers do not run short"},
+   {"membatch", SGX_DBG2_MEM_BATCH,
+    "USSE2: the uniform array reads of a block that share an address are next to each other, with one wait, not one after each vec4 (a probe)"},
    {"iregonelife", SGX_DBG2_IREG_ONE_LIFE,
     "USSE2: a word with no nosched bit is moved out of the one internal value's life it is in, as before, not out of the whole run of lives that meet it"},
    {"nou8const", SGX_DBG2_NO_U8_CONST,

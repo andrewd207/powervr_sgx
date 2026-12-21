@@ -469,6 +469,7 @@ struct s2_layout {
 /* T0's filters (sgx_tex544.h SGX544_T0_*): LINEAR minified and magnified, and b17-26 of a texture
  * with mipmaps */
 #define S2_DEP_T0_WORD            0u
+#define S2_DEP_T1_WORD            1u /* its size and format */
 #define S2_DEP_T2_WORD            2u /* the texture's address */
 #define S2_DEP_T0_MIN_LINEAR_FLAG BITFIELD_BIT(10)
 #define S2_DEP_T0_MAG_LINEAR_FLAG BITFIELD_BIT(12)
@@ -630,6 +631,7 @@ struct s2_ctx {
     * the colour is as it is (-1: none) */
    unsigned n_dep;
    uint32_t dep_units;
+   uint32_t dep_own_units; /* those with a T2 of the program's (sgx_shader.tex_own_units) */
    int dep_colour_pa;
    int dep_raw_pa; /* the register a raw-bits probe writes to o0 (SGX_DEP_RAW), -1 none */
    unsigned pa_extra; /* pa registers past the iterations and the coordinate pairs the program uses */
@@ -5461,6 +5463,123 @@ s2_emit_derivative(struct s2_ctx *s, nir_intrinsic_instr *in, struct s2_val *v, 
    v->comp = 0;
 }
 
+/* ld/st's mode and size fields (usse2-isa.md "Loads, stores and fences") */
+#define S2_LDST_AM_VAL_ABSOLUTE  0u       /* a: the address as given */
+#define S2_LDST_AM_VAL_LOCAL     1u       /* l: per-instance scratch on the SGX545; on the SGX544 the
+                                             same address for every instance (A2g) */
+#define S2_LDST_SIZE_VAL_DWORD   0u
+#define S2_SPILL_DRC             0u       /* phase 2: every reload on DRC 0, waited on at once */
+#define S2_SPILL_RPT             1u       /* one dword a word: a repeat steps the base too */
+#define S2_SPILL_OFFSET_MAX      127u     /* ld/st's 7-bit immediate offset, in dwords */
+#define S2_SPILL_DWORD_BYTES     4u
+
+/* a source's component in a register of its own, as a memory word's base and value take it */
+static struct s2_ref
+s2_mem_reg(struct s2_ctx *s, const nir_src *src, unsigned comp)
+{
+   const nir_legacy_src ls = nir_legacy_chase_src((nir_src *)src);
+   const struct s2_ref r = s2_vref(s2_new_vreg(s, 1), 0);
+
+   s2_copy(s, r, s2_src_comp(s, &ls, comp));
+   return r;
+}
+
+/* a load or store of one dword at base + 4 x offset (with moe: usse2-isa.md "Loads and stores from
+ * a pixel task"), the form a vertex task ran with too (SGX_VS_PROBE, 2026-12-20). Not in an
+ * invalid instance: vertices run four at a time, and in the places a draw's last group leaves empty the
+ * address is whatever the registers held; a capture of 369 vertices stopped the TA there */
+static struct s2_ins *
+s2_mem_word(struct s2_ctx *s, enum sgx2_isa_opc opc, struct s2_ref base, unsigned offset)
+{
+   struct s2_ins *i = s2_add(s, opc);
+
+   i->in.am = S2_LDST_AM_VAL_ABSOLUTE;
+   i->in.size = S2_LDST_SIZE_VAL_DWORD;
+   i->in.rpt = S2_SPILL_RPT;
+   i->in.moe = true;
+   i->in.skipinv = true;
+   i->src[0] = base;
+   i->src[1] = s2_ref(S2_IMM, offset);
+   return i;
+}
+
+/* global memory, 32-bit words, in a vertex program: an uncovered pixel's word would run too, and
+ * what a store does there is not known */
+static bool
+s2_mem_ok(struct s2_ctx *s, const nir_intrinsic_instr *in, unsigned bits, unsigned comps)
+{
+   if (s->c->stage == MESA_SHADER_VERTEX && bits == 32 && comps <= S2_VEC4)
+      return true;
+   sgx_fail(s->c, "USSE2: %s of %u x %u bits in this stage", nir_intrinsic_infos[in->intrinsic].name,
+            comps, bits);
+   return false;
+}
+
+static void
+s2_emit_load_global(struct s2_ctx *s, nir_intrinsic_instr *in, struct s2_val *v)
+{
+   const unsigned n = in->def.num_components;
+   const bool uniform_mem = sgx_is_uniform_mem(&in->instr);
+   unsigned first = 0; /* dwords past the address */
+
+   if (uniform_mem ? in->def.bit_size != 32 || n > S2_VEC4 : !s2_mem_ok(s, in, in->def.bit_size, n)) {
+      if (uniform_mem)
+         sgx_fail(s->c, "USSE2: a uniform array of %u-bit values in memory", in->def.bit_size);
+      return;
+   }
+   if (uniform_mem)
+      first = nir_src_as_uint(in->src[1]) / S2_SPILL_DWORD_BYTES;
+   if (first + n - 1 > S2_SPILL_OFFSET_MAX) {
+      sgx_fail(s->c, "USSE2: a load %u dwords past its address", first);
+      return;
+   }
+   const nir_legacy_src from = nir_legacy_chase_src(&in->src[0]);
+   struct s2_ref base = s2_src_comp(s, &from, 0);
+
+   /* (an address several loads share is not copied for each) */
+   if (!uniform_mem || base.file != S2_V || base.neg || base.abs)
+      base = s2_mem_reg(s, &in->src[0], 0);
+
+   v->kind = S2_VAL_V;
+   v->n = s2_new_vreg(s, n);
+   v->comp = 0;
+   /* (a component nothing reads has no register of its own until the wait: another of these loads
+    * could have it) */
+   u_foreach_bit (k, nir_def_components_read(&in->def)) {
+      struct s2_ins *ld = s2_mem_word(s, SGX2_ISA_OPC_LD, base, first + k);
+
+      ld->in.drc = S2_SPILL_DRC;
+      ld->src[2] = s2_ref(S2_IMM, 0); /* no range: the assembler's unused source */
+      ld->dst = s2_vref(v->n, k);
+   }
+   /* (membatch: one wait for a run of them) */
+   if (uniform_mem && sgx_debug2(s->c, SGX_DBG2_MEM_BATCH) && sgx_is_uniform_mem(nir_instr_next(&in->instr)))
+      return;
+   /* (the wait orders what reads the registers after the loads: s2_sched's fences) */
+   struct s2_ins *w = s2_add(s, SGX2_ISA_OPC_WDF);
+
+   w->in.drc = S2_SPILL_DRC;
+   w->in.skipinv = true;
+}
+
+static void
+s2_emit_store_global(struct s2_ctx *s, nir_intrinsic_instr *in)
+{
+   const unsigned n = in->src[0].ssa->num_components;
+
+   if (!s2_mem_ok(s, in, in->src[0].ssa->bit_size, n))
+      return;
+   const struct s2_ref base = s2_mem_reg(s, &in->src[1], 0);
+
+   for (unsigned k = 0; k < n; k++) {
+      if (!(nir_intrinsic_write_mask(in) & BIT(k)))
+         continue;
+      const struct s2_ref value = s2_mem_reg(s, &in->src[0], k);
+
+      s2_mem_word(s, SGX2_ISA_OPC_ST, base, k)->src[2] = value;
+   }
+}
+
 static void
 s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
 {
@@ -5619,6 +5738,14 @@ s2_emit_intrinsic(struct s2_ctx *s, nir_intrinsic_instr *in)
    }
    case nir_intrinsic_load_ubo:
       sgx_fail(c, "USSE2: a uniform block (no memory load in the backend yet)");
+      return;
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_global_constant_offset:
+      s2_emit_load_global(s, in, v);
+      return;
+   case nir_intrinsic_store_global:
+      s2_emit_store_global(s, in);
       return;
    case nir_intrinsic_load_front_face:
       s2_emit_front_face(s, v);
@@ -5875,6 +6002,54 @@ s2_dep_temps_ok(const struct s2_ctx *s, bool f32, bool cube, unsigned lod_regs)
           !o->dep_raw_on && !o->dep_texf32 && !o->dep_state_in_pa;
 }
 
+/* a < b (or a <= b, with le) of two floats, as 0 / ~0 */
+static struct s2_ref
+s2_flt_mask(struct s2_ctx *s, struct s2_ref a, struct s2_ref b, bool le)
+{
+   const struct s2_ref t = s2_vref(s2_new_vreg(s, 1), 0), d = s2_vref(s2_new_vreg(s, 1), 0);
+
+   s2_testmask(s, SGX2_ISA_TEST_ALU_FSUB, le ? SGX2_ISA_TEST_COND_GE : SGX2_ISA_TEST_COND_LT, t,
+               s2_lane0_r(s, le ? b : a), s2_lane0_r(s, le ? a : b));
+   s2_mask_from_fbool(s, d, t);
+   return d;
+}
+
+/* the state of the level a SGX_TEX_LEVEL_STATE read picks: T0, T1 and the address from the unit's */
+static void
+s2_level_state(struct s2_ctx *s, const nir_tex_instr *tex, struct s2_ref st[S2_DEP_T2_WORD + 1])
+{
+   const struct sgx_level_reads *r = &s->c->opts->level_reads[tex->texture_index];
+   const bool reached = tex->backend_flags & SGX_TEX_LEVEL_FLOOR;
+   const float from = !reached ? -0.5f : tex->backend_flags & SGX_TEX_LEVEL_NEXT ? -1.0f : 0.0f;
+   nir_legacy_src ls =
+      nir_legacy_chase_src(&tex->src[nir_tex_instr_src_index(tex, nir_tex_src_min_lod)].src);
+   struct s2_ref lod = s2_vref(s2_new_vreg(s, S2_LANES), 0);
+
+   s2_copy(s, lod, s2_src_comp(s, &ls, 0));
+   st[S2_DEP_T0_WORD] = s2_limm_reg(s, r->t0_min);
+   if (r->t0_mag != r->t0_min) {
+      const struct s2_ref d = s2_vref(s2_new_vreg(s, 1), 0);
+      const struct s2_ref limit = s2_limm_reg(s, fui(r->mag_half ? SGX_LEVEL_MAG_HALF : 0.0f));
+
+      s2_select_mask(s, d, st[S2_DEP_T0_WORD], s2_limm_reg(s, r->t0_mag), s2_flt_mask(s, limit, lod, false));
+      st[S2_DEP_T0_WORD] = d;
+   }
+   st[S2_DEP_T1_WORD] = s2_limm_reg(s, r->t1[0]);
+   st[S2_DEP_T2_WORD] = s2_limm_reg(s, r->at[0]);
+   /* level l from the LOD l + from on (past it, for the nearest) */
+   for (unsigned l = 1; l < r->levels; l++) {
+      const struct s2_ref mask = s2_flt_mask(s, s2_limm_reg(s, fui(l + from)), lod, reached);
+      const struct s2_ref t1 = s2_vref(s2_new_vreg(s, 1), 0), at = s2_vref(s2_new_vreg(s, 1), 0);
+
+      if (r->t1[l] != r->t1[l - 1]) {
+         s2_select_mask(s, t1, s2_limm_reg(s, r->t1[l]), st[S2_DEP_T1_WORD], mask);
+         st[S2_DEP_T1_WORD] = t1;
+      }
+      s2_select_mask(s, at, s2_limm_reg(s, r->at[l]), st[S2_DEP_T2_WORD], mask);
+      st[S2_DEP_T2_WORD] = at;
+   }
+}
+
 static void
 s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
 {
@@ -6036,8 +6211,20 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    /* the state quad: temporaries (not below dep_state_reg), or a pa quad (a probe: the smp may
     * address a temporary absolutely, where a shared register is the stock form's) */
    /* a vertex read: temporaries (the sa form is the pixel secondary's, the pa form a probe) */
-   bool state_sa = c->opts->dep_state_sa && !vtx;
-   const bool state_pa = c->opts->dep_state_in_pa && !vtx;
+   /* a read whose state the program makes (an array's layer, a mipmap's level: T0 to T2 of it; T3
+    * is the unit's) has it in temporaries, too */
+   const int base_i = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   const bool by_level = tex->backend_flags & SGX_TEX_LEVEL_STATE;
+   struct s2_ref level[S2_DEP_T2_WORD + 1];
+
+   if (by_level && (!c->opts->level_reads || !c->opts->level_reads[unit].levels)) {
+      sgx_fail(c, "USSE2: a read of one level of texture unit %u, whose levels are not known", unit);
+      return;
+   }
+   if (by_level)
+      s2_level_state(s, tex, level);
+   bool state_sa = c->opts->dep_state_sa && !vtx && base_i < 0 && !by_level;
+   const bool state_pa = c->opts->dep_state_in_pa && !vtx && base_i < 0 && !by_level;
    unsigned t = 0;
    struct s2_ref state;
 
@@ -6083,6 +6270,34 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       state = s2_vref(t, 0);
    }
    for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !state_sa; k++) {
+      if (by_level && k < S2_DEP_T2_WORD) {
+         s2_copy(s, s2_vref(t, k), level[k]);
+         continue;
+      }
+      if (by_level && k == S2_DEP_T2_WORD) {
+         struct s2_ref base = s2_vref(t, k);
+
+         if (base_i >= 0) {
+            nir_legacy_src bs = nir_legacy_chase_src(&tex->src[base_i].src);
+
+            base = s2_src_comp(s, &bs, k);
+            s->dep_own_units |= BIT(unit);
+         } else {
+            /* (in the state's own register: no other value may stand for the address) */
+            s2_limm(s, base, words[k]);
+            list_last_entry(&s->ins, struct s2_ins, link)->tex_base = unit + 1;
+         }
+         s2_ima32(s, s2_vref(t, k), level[k], s2_limm_reg(s, S2_INT_ONE), base, false);
+         continue;
+      }
+      if (base_i >= 0 && k <= S2_DEP_T2_WORD) {
+         nir_legacy_src bs = nir_legacy_chase_src(&tex->src[base_i].src);
+
+         s2_copy(s, s2_vref(t, k), s2_src_comp(s, &bs, k));
+         if (k == S2_DEP_T2_WORD)
+            s->dep_own_units |= BIT(unit);
+         continue;
+      }
       s2_limm(s, state_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
               words[k] | (unorm && k == S2_DEP_T3_WORD ? S2_DEP_T3_UNORM_FLAG : 0));
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
@@ -6090,7 +6305,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       l->in.nosched |= !!(var & SGX_DEP_VARIANT_NOSCHED);
       if (k == S2_DEP_T2_WORD)
          l->tex_base = unit + 1;
-      if ((var & SGX_DEP_VARIANT_STATE_FIRST) && !c->state_late) {
+      if ((var & SGX_DEP_VARIANT_STATE_FIRST) && !c->state_late && base_i < 0) {
          c->state_first = true;
          /* the program's start: no temporary of the coordinate's arithmetic shares the quad */
          list_del(&l->link);
@@ -6192,6 +6407,20 @@ sgx2_reads_a_cube(const struct sgx_ctx *c, nir_function_impl *impl)
       nir_foreach_instr (instr, blk)
          if (instr->type == nir_instr_type_tex &&
              nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+            return true;
+   return false;
+}
+
+/* Whether a program gives a read its own texture state (nir_tex_src_texture_handle, a 2D array's
+ * layer, or
+ * SGX_TEX_LEVEL_STATE, a mipmap's level): smp's state operand takes it, and the PDS's samples, whose words are the draw's, do not */
+bool
+sgx2_reads_by_state(nir_function_impl *impl)
+{
+   nir_foreach_block (blk, impl)
+      nir_foreach_instr (instr, blk)
+         if (instr->type == nir_instr_type_tex &&
+             sgx_tex_own_state(nir_instr_as_tex(instr)))
             return true;
    return false;
 }
@@ -6500,6 +6729,9 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
    int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
 
    bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   /* (a state of its own, a 2D array's layer, is one source more) */
+   const unsigned state_srcs = (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0) +
+                               !!(tex->backend_flags & SGX_TEX_LEVEL_STATE);
 
    /* a vertex program's read: texture2D, textureCube or their Lod forms, the explicit-lod smp
     * (usse2-isa.md "0x1c, texture reads in a vertex program"); no shadow compare has run */
@@ -6509,7 +6741,7 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
 
       if ((tex->op != nir_texop_tex && !lod) ||
           (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !vcube) ||
-          tex->is_array || tex->is_shadow || ci < 0 || tex->num_srcs != (lod ? 2u : 1u) ||
+          tex->is_array || tex->is_shadow || ci < 0 || tex->num_srcs != (lod ? 2u : 1u) + state_srcs ||
           tex->coord_components != (vcube ? 3u : 2u) || tex->def.num_components != S2_VEC4 ||
           tex->def.bit_size != 32) {
          sgx_fail(c, "USSE2: a vertex program samples only 2D and cube samplers, with or "
@@ -6533,7 +6765,7 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
 
    if (c->stage != MESA_SHADER_FRAGMENT || (tex->op != nir_texop_tex && !lodded) ||
        (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !cube) || tex->is_array || tex->is_shadow ||
-       ci < 0 || tex->num_srcs != (lodded ? 2u : 1u) || tex->coord_components != (cube ? 3u : 2u) ||
+       ci < 0 || tex->num_srcs != (lodded ? 2u : 1u) + state_srcs || tex->coord_components != (cube ? 3u : 2u) ||
        tex->def.num_components != S2_VEC4 || tex->def.bit_size != 32) {
       sgx_fail(c, "USSE2: only texture2D(sampler2D, varying) and textureCube(samplerCube, varying) "
                   "are sampled; a computed coordinate is a dependent read. Bias, lod, other "
@@ -9920,14 +10152,10 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 
 /* spilling's limits and weights */
 #define S2_SPILL_SLOT_DWORDS     S2_LANES /* a pair */
-#define S2_SPILL_OFFSET_MAX      127u     /* ld/st's 7-bit immediate offset, in dwords */
 #define S2_SPILL_SLOTS_MAX       ((S2_SPILL_OFFSET_MAX + 1) / S2_SPILL_SLOT_DWORDS)
 #define S2_SPILL_LOOP_WEIGHT     8u       /* a touch in a loop counts this much per depth */
 #define S2_SPILL_LOOP_DEPTH_MAX  6u       /* (the weight's power stops here) */
 #define S2_SPILL_SCORE_SCALE     16u      /* fixed point for the gap per weighted touch */
-#define S2_SPILL_DRC             0u       /* phase 2: every reload on DRC 0, waited on at once */
-#define S2_SPILL_RPT             1u       /* one dword a word: a repeat steps the base too */
-#define S2_SPILL_DWORD_BYTES     4u
 #define S2_SPILL_PAIR_REGS       2u       /* the spill pair: the base, then the offset (the prologue's temporary) */
 #define S2_SPILL_BASE_REG        0u       /* S2_SPILL n: the base */
 #define S2_SPILL_OFFSET_REG      1u       /* S2_SPILL n: the offset */
@@ -9941,11 +10169,6 @@ s2_live_last(struct s2_ctx *s, unsigned v, unsigned pair)
 #define S2_SPILL_LOCAL_HIGH_SHIFT     2u  /* the region key: g45 x 4 + g17 */
 #define S2_G_PIPE                     17u
 #define S2_G_SLOT_HIGH                45u
-/* ld/st's mode and size fields (usse2-isa.md "Loads, stores and fences") */
-#define S2_LDST_AM_VAL_ABSOLUTE  0u       /* a: the address as given */
-#define S2_LDST_AM_VAL_LOCAL     1u       /* l: per-instance scratch on the SGX545; on the SGX544 the
-                                             same address for every instance (A2g) */
-#define S2_LDST_SIZE_VAL_DWORD   0u
 #define S2_VS_PROBE_INS_MAX      5u /* s2_vs_probe: limm, ld, wdf, limm, st */
 
 /* a touch's weight for the spill cost: S2_SPILL_LOOP_WEIGHT ^ depth */
@@ -12651,6 +12874,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
       out->n_out_regs = c->n_out_regs;
       /* (the units its reads take: the driver's key holds their texture words) */
       out->dep_tex_read = s->dep_units;
+      out->tex_own_units = s->dep_own_units;
       return s2_dump(s, out);
    }
 
@@ -12692,6 +12916,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
             };
          }
          out->dep_tex_read = s->dep_units;
+         out->tex_own_units = s->dep_own_units;
          out->dep_hw_clamp = s->c->dep_hw_clamp;
          out->dep_sa_base = s->dep_sa_base;
          out->n_dep_sa = s->n_dep_sa;
@@ -12721,6 +12946,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    }
    out->n_pa = s2_pixel_pa_regs(s);
    out->dep_tex_read = s->dep_units;
+   out->tex_own_units = s->dep_own_units;
    out->dep_hw_clamp = s->c->dep_hw_clamp;
    out->dep_sa_base = s->dep_sa_base;
    out->n_dep_sa = s->n_dep_sa;
@@ -12909,6 +13135,7 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
 
    s.all_dep = c->opts->dep_force || c->opts->tex_float || s2_any_computed_coord(impl) ||
                sgx2_two_reads_in_arithmetic(c, impl) || sgx2_reads_a_cube(c, impl) ||
+               sgx2_reads_by_state(impl) ||
                sgx2_sample_beside_varyings(c, impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
    s.dep_pa0_ok = s2_no_input_after_tex(impl);
@@ -12945,7 +13172,9 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
    if (!c->failed)
       s2_wdf_h11(&s);
    s2_time(times, S2_PASS_WAITS, &t);
-   if (!c->failed && c->opts->vs_probe && c->stage == MESA_SHADER_VERTEX)
+   if (!c->failed && (c->opts->vs_probe == SGX_VS_PROBE_STORE ||
+                      c->opts->vs_probe == SGX_VS_PROBE_LOAD) &&
+       c->stage == MESA_SHADER_VERTEX)
       s2_vs_probe(&s);
    if (!c->failed && c->opts->o1_probe && c->stage == MESA_SHADER_FRAGMENT)
       s2_o1_probe(&s);

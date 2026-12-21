@@ -241,6 +241,13 @@ bool sgx544_tex_slice_words(const struct sgx544_tex_fmt *f, const struct sgx_sli
  * shaders use (0x8000 | r | g<<3 | b<<6 | a<<9), or false for XYZW.  An X8 colour format
  * (4 bytes, no alpha, channel 3 void) reads its X byte as alpha, which GL reads as 1: the
  * X byte is replaced by PIPE_SWIZZLE_1. */
+/* a target held and sampled as a 2D texture: a rectangle, or a 1D one, which is a texel high */
+static inline bool
+sgx544_tex_is_2d(enum pipe_texture_target target)
+{
+   return target == PIPE_TEXTURE_2D || target == PIPE_TEXTURE_RECT || target == PIPE_TEXTURE_1D;
+}
+
 bool sgx544_tex_view_swizzle(enum pipe_format format, const uint8_t swz[4], uint16_t *out);
 
 /* a PIPE_TEX_WRAP_* as the sampler has it, for a program that wraps the coordinate itself
@@ -253,7 +260,11 @@ bool sgx544_tex_wrap(unsigned wrap, unsigned *out);
 #define SGX544_T3_SELECT_MASK            GENMASK(30, 28)
 
 #define SGX544_TEX_WORDS                 4u /* T0, T1, T2 (the base), T3: DOUTT's order */
+#define SGX544_TEX_SIZE_WORD             1u /* T1's: its first level's size */
 #define SGX544_TEX_BASE_WORD             2u /* T2's place among them: the texture's base address */
+/* the least alignment a level of a mipmap is addressed with as a texture of its own. A GUESS: the
+ * stock driver gives a texture no base off its own start, and no test has read such a level yet */
+#define SGX544_TEX_LEVEL_ALIGN           4u
 
 /* What a sampler asks of a texture: the words need these and the level size. */
 struct sgx544_tex_state {
@@ -274,6 +285,17 @@ bool sgx544_tex_words_raw(const struct sgx544_tex_fmt *f, unsigned w, unsigned h
  * sampler. base is the device address of the view's first level. */
 bool sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
                       uint32_t base, uint32_t t[SGX544_TEX_WORDS]);
+
+/* The levels of a mipmap the sampler wraps wrongly, for the program to read one at a time (struct
+ * sgx_level_reads); false, and 0 levels, for a view and sampler it reads right by itself.
+ * Measured (dEQP-GLES3 texture.filtering 2d and 2d_array combinations, 2026-12-20): with REPEAT on
+ * an axis whose size is no power of two, a mipmap's LINEAR filter takes the last texel again in
+ * place of the first one past the edge, at every level. The same size without mipmaps wraps right
+ * (sgx_tri544's 17x13 images), so each level is read as a texture of its own. (Those images had one
+ * filter both ways, the failing reads a NEAREST one to magnify: that the mipmap and not the two
+ * filters is what matters is a guess.) */
+bool sgx544_tex_level_reads(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
+                            struct sgx_level_reads *r);
 
 /* The words a render's background load samples its own target with (sgx_frame544.h
  * sgx544_load_program): the w x h image of format at va, rows pitch texels apart, nearest and

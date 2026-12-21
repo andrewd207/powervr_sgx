@@ -263,11 +263,17 @@ sgx_init_shader_caps(struct pipe_screen *pscreen)
       caps->max_control_flow_depth = 32;
       /* ISA.md: 16 attributes, 10 texture coordinate sets on the SGX545 */
       caps->max_inputs = s == MESA_SHADER_VERTEX ? f->vs_inputs : f->fs_inputs;
+      /* The linker counts a whole vec4 for each built-in varying, but the SGX544's sets take only what is
+       * read of them (sgx_program.c assign_varyings): eight coordinates of two components, two colours
+       * and fog are seven sets. Each colour, back colour and fog counts beside the eight then, and a
+       * program that really needs more sets fails at link (sgx_create_shader_state) */
+      if (f->usse == SGX_USSE2 && s == MESA_SHADER_FRAGMENT)
+         caps->max_inputs += SGX_BUILTIN_VARYING_SLOTS;
       /* (sgx_bigvary's ES 3.0 counts: st's max_varyings_es) */
       /* fragment: one output a pass, so as many as colour buffers (MRT a
        * pass a buffer): GL 3.0's 8 */
       caps->max_outputs = s == MESA_SHADER_VERTEX
-                             ? f->vs_outputs
+                             ? f->vs_outputs + (f->usse == SGX_USSE2 ? SGX_BUILTIN_VARYING_SLOTS : 0)
                           : f->usse == SGX_USSE2 ? SGX544_RENDER_TARGETS_MAX
                           : sgx_drv_debug & SGX_DEBUG_NO_MRT ? 1
                                                              : 8;

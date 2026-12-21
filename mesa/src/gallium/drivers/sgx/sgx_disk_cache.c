@@ -198,10 +198,12 @@ sgx_disk_cache_key(struct disk_cache *cache, const struct nir_shader *nir,
    o.uniform_values = NULL;
    o.uniform_distinct = NULL;
    o.dep_tex_words = NULL;
+   o.level_reads = NULL;
    _mesa_blake3_update(&h, &o, sizeof(o));
 
    const uint8_t set[] = {opts->layout != NULL, opts->uniform_values != NULL,
                           opts->uniform_distinct != NULL, opts->dep_tex_words != NULL,
+                          opts->level_reads != NULL,
                           vary != NULL};
 
    _mesa_blake3_update(&h, set, sizeof(set));
@@ -213,6 +215,8 @@ sgx_disk_cache_key(struct disk_cache *cache, const struct nir_shader *nir,
                           opts->uniform_dwords * sizeof(*opts->uniform_distinct));
    u_foreach_bit (u, opts->dep_tex_words ? opts->dep_tex_mask : 0)
       _mesa_blake3_update(&h, opts->dep_tex_words[u], sizeof(opts->dep_tex_words[u]));
+   u_foreach_bit (u, opts->level_reads ? opts->dep_tex_mask : 0)
+      _mesa_blake3_update(&h, &opts->level_reads[u], sizeof(opts->level_reads[u]));
    if (vary)
       _mesa_blake3_update(&h, vary, sizeof(*vary));
    _mesa_blake3_update(&h, blob.data, blob.size);

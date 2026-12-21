@@ -815,6 +815,66 @@ sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler
                                base, t);
 }
 
+/* whether the magnification of a LINEAR filter beside a NEAREST_MIPMAP one goes up to a level of
+ * detail of 0.5 (OpenGL 2.1 3.8.9, ES 2.0 3.7.8), not to 0 (OpenGL ES 3.0 3.8.10, whose contexts the
+ * state tracker marks by their seamless cube maps) */
+static bool
+magnifies_to_half(const struct pipe_sampler_state *ss)
+{
+   return ss->min_mip_filter != PIPE_TEX_MIPFILTER_NONE && !ss->seamless_cube_map;
+}
+
+/* a size of the wrap's axis the sampler reads its LINEAR taps wrongly over, in a mipmap */
+static bool
+seam_axis(enum pipe_tex_wrap wrap, unsigned n)
+{
+   return wrap == PIPE_TEX_WRAP_REPEAT && !util_is_power_of_two_nonzero(n);
+}
+
+bool
+sgx544_tex_level_reads(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
+                       struct sgx_level_reads *r)
+{
+   const struct pipe_resource *prsc = view->texture;
+   const unsigned first = view->u.tex.first_level;
+   const unsigned levels = view->u.tex.last_level - first + 1;
+   const bool min_linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR;
+   const bool mag_linear = ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
+   const unsigned w = minify(prsc->width0, first), h = minify(prsc->height0, first);
+   struct sgx544_tex_fmt f;
+
+   *r = (struct sgx_level_reads){0};
+   if ((!sgx544_tex_is_2d(view->target) && view->target != PIPE_TEXTURE_2D_ARRAY) || levels < 2 ||
+       levels > SGX_LEVEL_READS_MAX || ss->min_mip_filter == PIPE_TEX_MIPFILTER_NONE ||
+       (!min_linear && !mag_linear) || (!seam_axis(ss->wrap_s, w) && !seam_axis(ss->wrap_t, h)) ||
+       sgx544_tex_is_z24(prsc->format) || !sgx544_tex_format(prsc->format, &f))
+      return false;
+   struct sgx544_tex_state s = {.wrap_s = ss->wrap_s,
+                                .wrap_t = ss->wrap_t,
+                                .mip_filter = PIPE_TEX_MIPFILTER_NONE};
+
+   for (unsigned l = 0; l < levels; l++) {
+      const size_t at = sgx544_tex_level_offset(&f, w, h, l);
+      uint32_t t[SGX544_TEX_WORDS];
+
+      /* (one filter for both ways: the program knows which one the LOD asks for) */
+      s.min_linear = s.mag_linear = min_linear;
+      if (at % SGX544_TEX_LEVEL_ALIGN || !sgx544_tex_words_raw(&f, minify(w, l), minify(h, l), &s, 0, t))
+         return false;
+      r->t0_min = t[0];
+      r->t1[l] = t[1];
+      r->at[l] = at;
+      s.min_linear = s.mag_linear = mag_linear;
+      if (!sgx544_tex_words_raw(&f, minify(w, l), minify(h, l), &s, 0, t))
+         return false;
+      r->t0_mag = t[0];
+   }
+   r->levels = levels;
+   r->mip_linear = ss->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR;
+   r->mag_half = mag_linear && !min_linear && magnifies_to_half(ss);
+   return true;
+}
+
 bool
 sgx544_tex_slice_grid(unsigned w, unsigned h, unsigned d, unsigned levels, struct sgx_slices *s)
 {

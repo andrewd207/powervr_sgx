@@ -14,6 +14,7 @@
 
 #include "sgx_compiler.h"
 #include "sgx_spec_patch.h"
+#include "sgx_umem.h"
 #include "sgxws.h"
 
 struct sgx_resource;
@@ -239,7 +240,13 @@ struct sgx_draw_knobs {
     * SGX_RT_INPLACE_ANY, SGX_RT_SAMPLE_LAYOUT */
    bool rt_no_inplace, rt_inplace_any;
    int rt_sample_layout;
+   /* every mipmap is the sampler's, its wrapped edge as it reads it: SGX_LEVEL_READS=1 clears it, for
+    * tests (the reads a level at a time have the same edge, and more wrong) */
+   bool no_level_reads;
 };
+
+/* a unit's words of its sampler's LOD: bias, least, most (SGX_K_LOD's three) */
+#define SGX_SPEC_LOD_WORDS 3u
 
 struct sgx_usse2_spec {
    const uint32_t *values; /* constant buffer 0 */
@@ -304,6 +311,11 @@ struct sgx_usse2_spec {
    /* a pixel program: the units with a 3D texture, their slices and wraps (sgx_lower_slices_fs);
     * size 0 for the others */
    struct sgx_slices slices[SGX_SPEC_TEX_UNITS];
+   /* the units whose mipmap the program reads a level at a time (sgx544_tex_level_reads,
+    * sgx_lower_level_reads), 0 levels for the others; and the bias and clamps of the LOD the program
+    * works out for them (lower_lod_ctl) */
+   struct sgx_level_reads level_reads[SGX_SPEC_TEX_UNITS];
+   float lod[SGX_SPEC_TEX_UNITS][SGX_SPEC_LOD_WORDS];
    /* a pixel program: the polygon stipple it discards by, its rows and its number (sgx_stipple);
     * 0 and unread for none */
    uint32_t stipple;
@@ -447,6 +459,8 @@ struct sgx_pipe_shader {
    struct sgx_tex_base tex_base[SGX_TEX_BASES_MAX];
    bool words_stale;
    int16_t xsa544_node[SGX_SEC_SA_MAX];
+   struct sgx_umem *umem; /* USSE2: its uniform arrays in memory, NULL for none (freed with nir) */
+   bool umem_may_help; /* a compile that another with arrays in memory follows: no messages */
    bool native_integers;      /* compiled with them: its driver constants in
                                  the SGX_K_SIZE block, raw integers */
    /* fragment, USSE2: the units it reads in a way the read in place has no form for (an offset, a texel
@@ -476,6 +490,7 @@ struct sgx_pipe_shader {
       unsigned n_key, uniform_dwords;
       /* the units a dependent read took (their words are in the key after the dwords) */
       uint32_t tex_read;
+      uint32_t tex_own; /* of those, the ones whose address the program makes (sgx_shader.tex_own_units) */
       /* the compiled program's shape (spec_shape): its registers, outputs, iterations */
       uint64_t shape;
       /* the uniform components whose values changed while the program was kept (dyn[k] for
@@ -743,6 +758,7 @@ struct sgx_context {
    bool queries_off, query_pending;
    struct sgxws_bo query_bo;
    struct sgxws_bo vs_probe_bo; /* SGX_VS_PROBE's guarded buffer (sgx_program.c) */
+   struct sgx_umem_chunks umem; /* its programs' uniform arrays */
    uint32_t query_next, *query_seq, query_last;
    /* the render condition (sgx_state.c): its query (NULL when none), the
     * result that skips (inverted) and its mode */
@@ -874,6 +890,9 @@ struct sgx_context {
       /* programs made for a template of moving values (spec_patch_adopt: compiled for its probe
        * values, then patched), and the probe compiles' time */
       unsigned spec_adopts;
+      /* uniform arrays copied to memory, and waits for room there (sgx_umem.c) */
+      unsigned umem_copies, umem_waits;
+      uint64_t umem_bytes;
       uint64_t spec_compile_ns, spec_patch_ns, spec_probe_ns, base_patch_ns;
       uint64_t zc_mapped_bytes; /* copied from buffers mapped for writes */
       unsigned blit_gpu, blit_copy, blit_cpu;

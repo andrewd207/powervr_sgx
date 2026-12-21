@@ -4828,6 +4828,40 @@ Why the extra unit without moe (a default pre-increment, as the SGX545 docs desc
 increment modes) is a **guess**; the microkernel can write every access with `[moe]` and
 base + 4·i.
 
+### Loads and stores from a vertex program (hardware, 2026-12-20)
+
+`ld.a.d`, `st.a.d` and `wdf` work in a vertex program as in a pixel task. Three runs, with
+`SGX_VS_PROBE`, into a page of our own with guard words; no fault, time-out or reset in any
+(runs-2026-12-20/gl3/res: vsp1, vsp2, vsm0, vsm3):
+
+| probe | what it did | result |
+|---|---|---|
+| 1 | one store to a fixed address | one dword changed, the one asked |
+| 2 | a load of a word the CPU wrote, then its store | the CPU's value arrived, one dword changed |
+| 3 | 2048 vertices, each a store to its own dword; the next draw's vertices load them | 2048 of 2048 right, with the GPU finished in between and with both draws in one frame |
+
+The control, the same program with the probe off, read 0 of 2048. Not tried: overlap on, indexed
+draws (where a vertex may run twice or out of order), and a store from a pixel that is not covered,
+for which reason the compiler refuses pixel programs.
+
+**A vertex program's store needs `skipinv` (h23).** Up to 14 stores a vertex (transform feedback,
+`sgx_gl21_544 xfblong`), one module load a row (runs-2026-12-20/gl3/res):
+
+| run | vertices | `skipinv` on the store | result |
+|---|---|---|---|
+| xfb2 | draws of 1536, 320, 300 and 3072 | clear | every word right |
+| xfb2 | draws of 65535 and 4466 in one render | clear | **the TA never finished**, no fault |
+| xl1 | 65535, no store, five times | - | finished |
+| xl2 | 17 renders of 4096, then one of 369 | clear | the 17 right, **the 369 never finished** |
+| xs1 | 369, fifty times | set | every word right |
+| xs2 | draws of 7, 4367 in all, twenty times | set | every word right |
+| xs3 | 65535 then 4466, twenty times | set | every word right |
+
+Every draw that worked without it has a multiple of 4 vertices, and neither render that stopped has.
+So the likely reason (**probable**, the address was not looked at) is that vertices run in groups of
+four, and in the places a draw's last group leaves empty a store without `skipinv` runs with whatever
+its address register holds. A reload of the module brought the GPU back both times.
+
 ### Loads and stores from a pixel task (C 2026-12-17, hardware)
 
 Run as o0 probes of the `--copy` round's pixel task (blit a31-spill, `--probe-page-reg`:

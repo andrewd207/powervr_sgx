@@ -68,6 +68,7 @@ struct sgx_layout {
 
 /* a texture's state words as the SGX544's smp reads them (T0 to T3) */
 #define SGX_DEP_TEX_WORDS 4u
+#define SGX_DEP_TEX_BASE_WORD 2u /* T2: the texture's address */
 /* the dependent read's variants (sgx_compile_options.dep_variant) */
 #define SGX_DEP_VARIANT_STATE_FIRST 0x1u /* the four state limms start the program, the quad living on to the smp */
 #define SGX_DEP_VARIANT_PAD         0x2u /* nops after the coordinate copy and after the state limms */
@@ -148,6 +149,7 @@ struct sgx2_blend {
 
 #define SGX_VS_PROBE_STORE 1u
 #define SGX_VS_PROBE_LOAD  2u
+#define SGX_VS_PROBE_EACH  3u /* each vertex its own dword: in NIR (sgx_program.c), nothing for the compiler */
 #define SGX_VS_PROBE_VALUE 0x5eed0544u
 
 /* what a USSE2 compile that failed was made again without (sgx_compile, sgx_shader.fallback) */
@@ -163,6 +165,16 @@ enum sgx_remat {
    SGX_REMAT_KEEPS,    /* keeps it: computing it again at each use costs more */
    SGX_REMAT_USES,     /* computes it again at each use: keeping it failed or costs more */
 };
+
+/* what a read of a uniform array in memory may reach past the array's end, whatever its index: an
+ * element's stride at most (sgx_nir.c uniform_mem_split) */
+#define SGX_UNIFORM_MEM_PAD_BYTES 512u
+/* and at a wild index: what is readable from the array's address on, a power of two past every constant a
+ * program can name, and the padding more */
+#define SGX_UNIFORM_MEM_WINDOW_BYTES 0x4000u
+/* USSE2: the most vec4s of a uniform array that is read at a run-time index by a chain of selects over its
+ * elements (sgx_nir.c uniform_ladder_instr); a larger one is refused */
+#define SGX_UNIFORM_LADDER_SLOTS_MAX 64u
 
 struct sgx_compile_options {
    const struct sgx_layout *layout; /* NULL: the compiler's own numbering */
@@ -267,7 +279,9 @@ struct sgx_compile_options {
    bool int_uniform_words;
    /* the constant number whose word the driver loads with uniform block
     * 0's GPU address; block n's is constant ubo_base_k + n (raw 32 bits).
-    * 0: the program has no uniform blocks */
+    * 0: the program has no uniform blocks. USSE2: the uniform arrays the driver keeps in memory
+    * (sgx_umem.h), each a load_ubo's block with its range, and
+    * SGX_UNIFORM_MEM_WINDOW_BYTES + SGX_UNIFORM_MEM_PAD_BYTES readable from its address on */
    unsigned ubo_base_k;
    /* fragment: bit i, output i (FRAG_RESULT_DATA0 + i) arrives as one 32-bit
     * word already packed for its render target's format (the driver's
@@ -382,6 +396,8 @@ struct sgx_compile_options {
     * cannot be read this way */
    uint32_t dep_tex_mask;
    const uint32_t (*dep_tex_words)[SGX_DEP_TEX_WORDS];
+   /* the units a program reads a level at a time (SGX_TEX_LEVEL_STATE), of SGX_DEP_TEX_UNITS, or NULL */
+   const struct sgx_level_reads *level_reads;
    /* a probe: every dependent read takes this constant coordinate (loaded by limm into its pa
     * pair, the form that ran) instead of the computed one, to tell the state words from the
     * coordinate copy when a read faults */
@@ -465,6 +481,20 @@ struct sgx_compile_options {
  * T3 and the texel's first channel is the compare's result (bit 5: bits 2-3
  * are the plane, bit 4 is the derivative mark) */
 #define SGX_TEX_PCF 32
+/* a txl whose LOD is the same in a quad's four pixels, to be read through the state of the levels it
+ * picks (sgx_lower_level_reads), and one of those whose LOD is a level's whole number */
+#define SGX_TEX_LEVEL_READ 64
+#define SGX_TEX_WHOLE_LOD  128
+/* a read of one level of its unit (sgx_compile_options.level_reads), the one its min_lod source, a
+ * float, picks: the nearest, the one that LOD has reached (FLOOR), or the next one (FLOOR and NEXT).
+ * The compiler makes the state's words, as bits: NIR's select of them is a float's where the program has
+ * no integers. A texture_handle source's T2 is the address the level's is counted from, else it is the
+ * unit's, in a limm the driver can write again (sgx_shader.tex_base) */
+#define SGX_TEX_LEVEL_STATE 256
+#define SGX_TEX_LEVEL_FLOOR 512
+#define SGX_TEX_LEVEL_NEXT  1024
+/* the greatest LOD that still magnifies, of a unit with mag_half (OpenGL 2.1 3.8.9) */
+#define SGX_LEVEL_MAG_HALF 0.5f
 
 /* USSE2: a texel of four bytes read as the 32-bit word it is stored as: channel 0 is that word (a
  * float's bits, for a depth buffer's), the others are nothing. Every read of a unit has the mark or
@@ -514,6 +544,8 @@ struct sgx_varying {
     * coordinate, which the PDS can iterate and sample itself): the USSE2 packing gives it a set
     * of its own (sgx_pack_varyings) */
    bool coord;
+   /* 0, or how it is interpolated: varyings of different kinds don't share a set */
+   uint8_t kind;
 };
 
 /* noperspective: the vertex shader writes v * w (gl_Position.w) and w
@@ -743,6 +775,9 @@ struct sgx_shader {
     * are not in sa; tex_base_units: the units all of whose such limms are listed (the driver writes
     * a new address there, sgx_usse2_specialize) */
    uint32_t tex_base_units;
+   /* USSE2: the units with a read whose address the program makes from its texture state source (a 2D
+    * array's layer): the address is in its arithmetic, so a new one is a new program */
+   uint32_t tex_own_units;
    unsigned n_tex_base;
    struct sgx_tex_base tex_base[SGX_TEX_BASES_MAX];
    /* with sec_sa: the program's own values the draw's secondary writes, value k to
@@ -863,6 +898,8 @@ bool sgx_nir_sanitize_nan_varyings(struct nir_shader *nir);
  * is unless pack_shared (USSE2: pack scalars into shared sets to save the
  * pixel task's registers). False: more than 10 x 4 components */
 bool sgx_pack_varyings(struct sgx_varyings *v, bool pack_shared);
+/* the sets a layout iterates */
+unsigned sgx_varying_sets_used(const struct sgx_varyings *v);
 
 /* The components of a one-row fragment input var the program reads, bit k for component k (a
  * load_deref of the variable or a lowered load of its slot, through what reads the loaded
@@ -968,6 +1005,22 @@ bool sgx_slice_coords(struct nir_builder *b, struct nir_def *str, const struct s
 /* a fragment program's 3D samples as samples of the tiles, units[u] (n of them) unit u's. Before
  * nir_lower_tex */
 bool sgx_lower_slices_fs(struct nir_shader *fs, const struct sgx_slices *units, unsigned n);
+
+/* A mipmapped texture whose levels the program reads one at a time, each as a texture of its own
+ * without mipmaps (the SGX544's sampler doesn't wrap a LINEAR filter's farther texel past the edge
+ * of a mipmapped texture whose size is no power of two): its levels' words */
+#define SGX_LEVEL_READS_MAX 13u /* 4096 texels a side */
+struct sgx_level_reads {
+   uint8_t levels;  /* 0 for a unit the sampler reads by itself */
+   bool mip_linear; /* two levels mixed, else the nearest one */
+   bool mag_half;   /* a level of detail up to 0.5, not 0, magnifies */
+   uint32_t t0_mag, t0_min;           /* a level's T0 when it is magnified, and when minified */
+   uint32_t t1[SGX_LEVEL_READS_MAX];  /* its size */
+   uint32_t at[SGX_LEVEL_READS_MAX];  /* its bytes from the first level's */
+};
+/* the SGX_TEX_LEVEL_READ samples of 2D textures as reads of single levels, units[u] unit u's.
+ * A sample with a state of its own (a 2D array's layer) keeps its T2 as the base */
+bool sgx_lower_level_reads(struct nir_shader *s, const struct sgx_level_reads *units, unsigned n);
 
 /* GLSL 1.30's texture functions on what smp has: textureGrad as an
  * explicit LOD, the Offset variants and rectangle textures through the

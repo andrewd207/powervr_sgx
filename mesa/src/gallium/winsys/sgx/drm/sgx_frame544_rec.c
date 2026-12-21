@@ -1236,7 +1236,7 @@ fprint_draw(struct sgxws_ctx *c, const struct sgxws_544 *s, const struct sgxws_d
       h = sgx_fprint_words(h, vstate, SGX544_VDM_ENTRY_WORDS);
       h = sgx_fprint_u32(h, in);
       /* rows from the vertex PDS builder: 4 data rows per stream + the task row */
-      sgx544_vdm_draw_prim(r->prim, r->n_idx, 0, 0, r->attrs + 1, in, vs_out, vdraw);
+      sgx544_vdm_draw_prim(r->prim, r->n_idx, 0, 0, r->n_streams + 1, in, vs_out, vdraw);
       h = sgx_fprint_words(h, vdraw, SGX544_VDM_DRAW_WORDS);
    }
    return h;
@@ -1960,7 +1960,7 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
 
    attrs = vs->attr_dwords / 4;
    n_idx = d->indices || d->idx_va ? d->n_indices : d->count;
-   if (attrs > SGX544_TA_STREAMS_MAX || n_idx < per_prim || n_idx % per_prim) {
+   if (attrs > SGX544_TA_ATTRS_MAX || n_idx < per_prim || n_idx % per_prim) {
       mesa_loge("sgx: SGX544: a draw of %u attributes, %u indices: not drawn", attrs, n_idx);
       return 0;
    }
@@ -1986,11 +1986,16 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
       if ((e = s544_fetch_streams(c, d, r)))
          return e;
    } else {
-      for (unsigned k = 0; k < attrs; k++)
-         r->streams[k] = (struct sgx544_vertex_stream){
-            .stride = r->stride, .dwords = S544_ATTR_DWORDS, .reg = S544_ATTR_DWORDS * k,
+      /* an attribute a stream; more attributes than streams: their vertices are copied side by
+       * side, so each stream fetches as many as it takes */
+      const unsigned per = DIV_ROUND_UP(attrs, SGX544_TA_STREAMS_MAX);
+
+      for (unsigned k = 0; k < attrs; k += per)
+         r->streams[r->n_streams++] = (struct sgx544_vertex_stream){
+            .stride = r->stride,
+            .dwords = S544_ATTR_DWORDS * MIN2(per, attrs - k),
+            .reg = S544_ATTR_DWORDS * k,
          };
-      r->n_streams = attrs;
    }
    /* the depth test, the cull and the viewport; a draw with no state has
     * none and the target's whole viewport */
@@ -2186,7 +2191,7 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
          return s544_not_drawn(c, "its vertices");
       memcpy(p, d->verts, d->count * r->stride);
       for (unsigned k = 0; k < r->n_streams; k++)
-         r->streams[k].va = r->verts_va + S544_ATTR_DWORDS * 4u * k;
+         r->streams[k].va = r->verts_va + r->streams[k].reg * sizeof(uint32_t);
    }
    if (!r->idx_va) {
       r->idx_va = sgxws_frame_alloc(c, SGXWS_FRAME_GEN, n_idx * SGX544_INDEX_BYTES, ALIGN_DMA, &p);

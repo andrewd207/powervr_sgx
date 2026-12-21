@@ -442,6 +442,8 @@ struct sgxws_fetch {
 
 /* the DMAs a draw may have, its defaults counted */
 #define SGXWS_MAX_FETCH 30
+/* and on the SGX544 (its vertex streams), a fetch of fewer than 4 dwords with defaults taking two */
+#define SGXWS_544_FETCHES_MAX 8
 
 /* CPU memory the draw copies into its frame as is (a client array's bytes) */
 struct sgxws_block {

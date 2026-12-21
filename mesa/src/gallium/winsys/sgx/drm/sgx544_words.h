@@ -987,7 +987,7 @@
 /* The DMA control: dwords - 1, the first PA register (widths inferred). */
 #define SGX544_PDS_DOUTD_CTL_DWORDS_MASK   GENMASK(7, 0)
 #define SGX544_PDS_DOUTD_CTL_REG_MASK      GENMASK(15, 8)
-#define SGX544_PDS_DOUTD_DWORDS_MAX        16u /* 4 run */
+#define SGX544_PDS_DOUTD_DWORDS_MAX        16u /* 4 and 8 run */
 
 /* A vertex-side DOUTU word 0: the code offset in 8-byte units, b4-23 (the
  * pixel side's is in bytes). */

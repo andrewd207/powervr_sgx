@@ -338,6 +338,14 @@ struct nir_tex_instr *sgx2_pds_merge_pick(const struct sgx_ctx *c, struct nir_fu
 /* a pixel program of several reads that computes with a texel: all dependent (sgx2_compile.c) */
 bool sgx2_two_reads_in_arithmetic(const struct sgx_ctx *c, struct nir_function_impl *impl);
 bool sgx2_reads_a_cube(const struct sgx_ctx *c, struct nir_function_impl *impl);
+bool sgx2_reads_by_state(struct nir_function_impl *impl);
+/* a read whose texture state is the program's, not the draw's */
+static inline bool
+sgx_tex_own_state(const nir_tex_instr *tex)
+{
+   return nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+          (tex->backend_flags & SGX_TEX_LEVEL_STATE);
+}
 bool sgx2_sample_beside_varyings(const struct sgx_ctx *c, struct nir_function_impl *impl);
 int sgx_finish_program(struct sgx_ctx *c, struct sgx_shader *out);
 /* the uniform component numbers that name a hoisted value (sgx2_hoist_uniforms): value j is
@@ -537,6 +545,8 @@ enum sgx_debug2 {
    /* USSE2: a cheap value read more than once is computed again at each use, as before, also where
     * the registers do not run short (sgx_compile_remat) */
    SGX_DBG2_REMAT_ALWAYS = BITFIELD64_BIT(36),
+   /* one wait after a run of uniform array reads (load_global_constant_offset), not one after each */
+   SGX_DBG2_MEM_BATCH = BITFIELD64_BIT(37),
 };
 
 static inline bool
@@ -553,6 +563,15 @@ sgx_debug2(const struct sgx_ctx *c, uint64_t flag)
 
 /* SGX_COMPILER_DEBUG2 from the environment (sgx_compile.c), for passes before sgx_compile */
 uint64_t sgx_debug2_env(void);
+
+/* the driver's copy of a uniform array (sgx_nir.c uniform_mem_instr): read only, and the address inside
+ * the copy whatever the index, so a pixel program reads it too, also for a pixel that is not covered */
+static inline bool
+sgx_is_uniform_mem(nir_instr *instr)
+{
+   return instr && instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global_constant_offset;
+}
 
 static inline unsigned
 sgx_const_sa(const struct sgx_ctx *c, unsigned k)

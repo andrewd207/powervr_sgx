@@ -11,6 +11,12 @@
  *             extensions their gates need are there (ARB_shadow, EXT_texture_sRGB, ...)
  *   quads     glBegin(GL_QUADS), GL_QUAD_STRIP and GL_POLYGON with fixed-function colours,
  *             and a glDrawArrays of GL_QUADS from a client array: each fills its cell
+ *   varyfit   the built-in varyings past eight vec4s: eight coordinates of two components, both colours
+ *             and fog, each component shown by itself, for every vertex stage (fixed function, GLSL,
+ *             ARB program) with every pixel stage, one of them swapped at a time
+ *   varyfitback, varyfitinterp, varyfitsprite
+ *             the same two-sided; interpolated in perspective, smooth and flat; with each coordinate
+ *             replaced by a point sprite's
  *   depthtex  a GL_DEPTH_COMPONENT24 texture of four depths sampled by a GLSL 1.20 program as a
  *             sampler2D (DEPTH_TEXTURE_MODE LUMINANCE: the depth in R, G and B)
  *   depthrt   a depth texture rendered into, a plane sloped both ways over several blocks of the
@@ -30,6 +36,19 @@
  *   tex3d     3D textures: the nearest slice, two mixed, r repeated, and s at its edge for each wrap
  *   tex3dmip  a mipmapped 3D texture, each level its own red and each slice its own green: every filter,
  *             an uneven size, a base level, a bias, generated levels, against the same worked out here
+ *   rect, tex1d  a rectangle texture and a 1D one, by the fixed function and by GLSL
+ *   grad      texture2DGradARB, textureCubeGradARB and texture2DRectGradARB: the level a gradient asks for
+ *   packed3d  3D textures of the packed types (8_8_8_8, 4_4_4_4, 5_5_5_1, 5_6_5)
+ *   rtmip     every level of a mipmapped texture rendered into, read back and sampled
+ *   rtcube    every face of a cube map rendered into, read back and sampled, with mipmaps and without
+ *   rtkeep    every level and face uploaded, drawn into at one pixel and read back: the rest unchanged
+ *   varyings  programs of one to eight varying vec4s, as quads and as points of the default size
+ *   arbtemps  an ARB fragment program of 16 temporaries
+ *   attribs   a program of 12 vertex attributes
+ *   uarrN     a uniform array of N vec4s read at an index of the vertex's, every element, new values between
+ *             two draws of a frame; uarrfsN: by the pixel program; uarrmany: several arrays; uarrwildN:
+ *             indices out of the array; uarrdraws: 600 draws a frame with new values each
+ *   skinN     ms a frame of 6144 vertices, each moved by four of N bones (rigidN: by one)
  *   depthonly a framebuffer of a depth texture alone (a shadow map), then sampled
  *   zlsread1600x1200, zlstime1600x1200  (any size) a rendered depth texture's stored words read in place
  *             (SGX_DEPTH_RAW), each against the CPU's view of them; and the time of such a read. Without
@@ -42,6 +61,8 @@
  *   keptcoord  a read at a varying's own s or t beside a worked out one, for a compiler fault it had
  *   fborows   framebuffers of depth and stencil alone, and targets first written by an upload, a copy or a
  *             blit: what a render writes into them, and what it leaves
+ *   manydraws eight frames of 12000 draws, each with its own texture state and constant
+ *   edgeflag  glEdgeFlag: an outline without the edge that is flagged off (not done by the driver)
  *   derivs    dFdx, dFdy and fwidth of computed values, the same in every pixel of two triangles
  *   linestipple  glLineStipple: along each axis both ways, at a slope, with a factor, in perspective,
  *             blended, and each segment of a strip from its own start
@@ -61,6 +82,10 @@
  *   pounits   prints how far a unit of glPolygonOffset moves a flat quad, in float32 steps, at four
  *             depths; never fails
  *
+ *   npotseam  a 63 x 57 mipmapped texture read across the wrap with every filter and level, against the
+ *             filter worked out here (SGX_LEVEL_READS=1: the mipmaps read a level at a time)
+ *   npotkept, npotcycle, npotnew, npotrespec, npotfill  the time of a frame drawing with such a texture:
+ *             one kept, eight in turn, a new one or new images each frame, one over 1024 x 1024; never fails
  *   visindex  one visible quad in a query of its own, a render each, for SGX544_PROBE_VIS_INDEX and the
  *             module's probe_vis_log (the results are in dmesg); never fails
  *   viscost   prints the time of a frame of 8 draws with no query, one around them all and one each,
@@ -159,6 +184,19 @@
 #define G21_DRT_RISE  0.4f
 /* the 3D texture case's textures, texels a side */
 #define G21_3D_SIZE 4
+/* the rectangle texture's rows; the gradient case's texture and the render target cases' */
+#define G21_RECT_ROWS   2
+#define G21_GRAD_SIZE   16
+#define G21_GRAD_LEVELS 5
+#define G21_RT_SIZE     64
+#define G21_RT_LEVELS   7
+/* the many draws case: a frame's, past the 10,909 one held (2026-12-21), and enough frames for each of
+ * the winsys's slots to have grown */
+#define G21_MANY_DRAWS  12000
+#define G21_MANY_FRAMES 8
+/* the edge flag case's quads: from their cell's sides, and up and down from the middle */
+#define G21_EDGE_INSET  0.125f
+#define G21_EDGE_Y      0.515625f /* (a pixel's centre) */
 /* the stipple case's pattern: its rows and columns, and the bytes of a row */
 #define G21_STIPPLE_PX  32
 #define G21_STIPPLE_ROW (G21_STIPPLE_PX / 8)
@@ -228,6 +266,16 @@
    X(void, glShadeModel, (GLenum))                                                             \
    X(void, glPolygonMode, (GLenum, GLenum))                                                    \
    X(void, glPolygonStipple, (const GLubyte *))                                                \
+   X(void, glTexImage1D, (GLenum, GLint, GLint, GLsizei, GLint, GLenum, GLenum, const void *))  \
+   X(void, glVertexAttrib4f, (GLuint, GLfloat, GLfloat, GLfloat, GLfloat))                     \
+   X(void, glGetProgramivARB, (GLenum, GLenum, GLint *))                                       \
+   X(void, glGenProgramsARB, (GLsizei, GLuint *))                                              \
+   X(void, glBindProgramARB, (GLenum, GLuint))                                                 \
+   X(void, glProgramStringARB, (GLenum, GLenum, GLsizei, const void *))                        \
+   X(void, glScissor, (GLint, GLint, GLsizei, GLsizei))                                        \
+   X(void, glEdgeFlag, (GLboolean))                                                            \
+   X(void, glDrawBuffer, (GLenum))                                                             \
+   X(void, glReadBuffer, (GLenum))                                                             \
    X(void, glTexCoord3f, (GLfloat, GLfloat, GLfloat))                                          \
    X(void, glTexImage3D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *)) \
    X(void, glLogicOp, (GLenum))                                                                \
@@ -276,9 +324,21 @@
    X(void, glGetProgramInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *))                        \
    X(void, glUseProgram, (GLuint))                                                             \
    X(GLint, glGetUniformLocation, (GLuint, const GLchar *))                                    \
+   X(void, glDrawElements, (GLenum, GLsizei, GLenum, const void *))                             \
+   X(void, glUniform1fv, (GLint, GLsizei, const GLfloat *))                                     \
+   X(void, glUniform4fv, (GLint, GLsizei, const GLfloat *))                                     \
+   X(void, glUniformMatrix4fv, (GLint, GLsizei, GLboolean, const GLfloat *))                    \
    X(void, glUniform1i, (GLint, GLint))                                                        \
+   X(void, glActiveTexture, (GLenum)) \
+   X(void, glMultiTexCoord2f, (GLenum, GLfloat, GLfloat)) \
+   X(void, glSecondaryColor3f, (GLfloat, GLfloat, GLfloat)) \
+   X(void, glFogCoordf, (GLfloat)) \
+   X(void, glFogf, (GLenum, GLfloat)) \
+   X(void, glFogi, (GLenum, GLint)) \
+   X(void, glProgramLocalParameter4fARB, (GLenum, GLuint, GLfloat, GLfloat, GLfloat, GLfloat)) \
    X(void, glGetQueryiv, (GLenum, GLenum, GLint *))                                            \
    X(void, glUniform1f, (GLint, GLfloat))                                                      \
+   X(void, glUniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))                           \
    X(void, glVertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *))   \
    X(void, glDisableVertexAttribArray, (GLuint))                                               \
    X(void, glEnableVertexAttribArray, (GLuint))
@@ -1806,6 +1866,661 @@ case_derivs(void)
    return 1;
 }
 
+/* A program of 12 vertex attributes, each from an array of its own (a vertex task holds 64 registers,
+ * four an attribute, its temporaries too: with 16 attributes none is
+ * left): the colour is the sum of the 11 after the position, a cell's own value in each */
+#define G21_ATTRIBS       12
+#define G21_ATTRIB_STEP   4 /* attribute i of cell k holds (k + 1) times this many 255ths of red */
+#define G21_ATTRIB_SOURCE 2048
+
+static int
+case_attribs(void)
+{
+   static float v[G21_ATTRIBS][4][4];
+   char vs[G21_ATTRIB_SOURCE] = "#version 120\nattribute vec4 a0;\n", sum[G21_ATTRIB_SOURCE / 4] = "";
+   GLuint p = p_glCreateProgram();
+   GLint ok = 0;
+
+   for (unsigned i = 1; i < G21_ATTRIBS; i++) {
+      sprintf(vs + strlen(vs), "attribute vec4 a%u;\n", i);
+      sprintf(sum + strlen(sum), "%sa%u", i > 1 ? " + " : "", i);
+   }
+   sprintf(vs + strlen(vs), "varying vec4 c;\nvoid main() { c = %s; gl_Position = a0; }\n", sum);
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, "#version 120\nvarying vec4 c;\n"
+                                                  "void main() { gl_FragColor = c; }\n"));
+   for (unsigned i = 0; i < G21_ATTRIBS; i++) {
+      char name[8];
+
+      sprintf(name, "a%u", i);
+      p_glBindAttribLocation(p, i, name);
+      p_glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, 0, v[i]);
+      p_glEnableVertexAttribArray(i);
+   }
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      printf("link: a program of %u attributes\n", G21_ATTRIBS);
+      return 0;
+   }
+   p_glUseProgram(p);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      for (unsigned n = 0; n < 4; n++) {
+         v[0][n][0] = cell_x(k, n & 1);
+         v[0][n][1] = n < 2 ? -1 : 1;
+         v[0][n][3] = 1;
+         for (unsigned i = 1; i < G21_ATTRIBS; i++) {
+            v[i][n][0] = (float)((k + 1) * G21_ATTRIB_STEP) / G21_FULL;
+            v[i][n][2] = i == G21_ATTRIBS - 1; /* blue is the last one's alone */
+         }
+      }
+      p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+   }
+   p_glFinish();
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      const unsigned char want[3] = {(k + 1) * G21_ATTRIB_STEP * (G21_ATTRIBS - 1), 0, G21_FULL};
+
+      check_cell("attribs", k, want);
+   }
+   p_glUseProgram(0);
+   return 1;
+}
+
+/* An ARB fragment program that uses the 16 temporaries the extension promises, each a sixteenth of the
+ * colour (GL_MAX_PROGRAM_TEMPORARIES_ARB may be no less), and how many are reported */
+#define G21_ARB_TEMPS   16
+#define G21_ARB_SOURCE  2048
+#define G21_ARB_WANT    240
+
+static int
+case_arbtemps(void)
+{
+   const unsigned char want[3] = {G21_ARB_WANT, 0, G21_ARB_WANT};
+   char s[G21_ARB_SOURCE] = "!!ARBfp1.0\nTEMP c;\nPARAM k = {0.0625, 0.0625, 0.0625, 1.0};\n";
+   GLint most = 0, at = -1;
+   GLuint p;
+
+   /* c is one of them */
+   for (unsigned i = 0; i < G21_ARB_TEMPS - 1; i++)
+      sprintf(s + strlen(s), "TEMP t%u;\nMUL t%u, fragment.color, k;\n", i, i);
+   sprintf(s + strlen(s), "MUL c, fragment.color, k;\n");
+   for (unsigned i = 0; i < G21_ARB_TEMPS - 1; i++)
+      sprintf(s + strlen(s), "ADD c, c, t%u;\n", i);
+   sprintf(s + strlen(s), "MOV result.color, c;\nEND\n");
+   p_glGetProgramivARB(GL_FRAGMENT_PROGRAM_ARB, GL_MAX_PROGRAM_TEMPORARIES_ARB, &most);
+   p_glGenProgramsARB(1, &p);
+   p_glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, p);
+   p_glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(s), s);
+   p_glGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB, &at);
+   if (at != -1) {
+      printf("compile: %s at character %d (%d temporaries reported)\n",
+             (const char *)p_glGetString(GL_PROGRAM_ERROR_STRING_ARB), at, most);
+      return 0;
+   }
+   p_glEnable(GL_FRAGMENT_PROGRAM_ARB);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glColor3f((float)G21_ARB_WANT / G21_FULL, 0, (float)G21_ARB_WANT / G21_FULL);
+   p_glBegin(GL_QUADS);
+   p_glVertex2f(-1, -1), p_glVertex2f(1, -1), p_glVertex2f(1, 1), p_glVertex2f(-1, 1);
+   p_glEnd();
+   p_glFinish();
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell("arbtemps", k, want);
+   p_glDisable(GL_FRAGMENT_PROGRAM_ARB);
+   return 1;
+}
+
+/* Programs of one to eight varying vec4s, all read, of the program's own names or gl_TexCoord's, which
+ * desktop GL links by the core's own limits (OpenGL ES has a minimum). The colour is the largest of
+ * them, which no compiler can work out before the varyings. A quad a cell; then points of the default
+ * size, which nothing sets, on each of its pixels. */
+#define G21_VARY_SOURCE   1024
+#define G21_VARY_STEP     31 /* varying i holds i + 1 times this many 255ths of red */
+#define G21_VARY_VALUE    1  /* the attribute they come from (a constant would not stay a varying) */
+#define G21_VARY_PROGRAMS 8
+
+static int
+case_varyings(void)
+{
+   static float at[G21_CELL_PX * G21_SIZE_PX][2];
+
+   p_glVertexAttrib4f(G21_VARY_VALUE, (float)G21_VARY_STEP / G21_FULL, 0, 1, 1);
+   p_glClearColor(0, 0, 0, 1);
+   p_glEnableVertexAttribArray(0);
+   for (unsigned n = 1; n <= 2 * G21_VARY_PROGRAMS; n++) {
+      const unsigned sets = (n - 1) % G21_VARY_PROGRAMS + 1, k = (n - 1) % G21_CELLS;
+      const unsigned builtin = n > G21_VARY_PROGRAMS;
+      const unsigned char want[3] = {sets * G21_VARY_STEP, 0, G21_FULL};
+      const float q[8] = {cell_x(k, 0), -1, cell_x(k, 1), -1, cell_x(k, 0), 1, cell_x(k, 1), 1};
+      char decl[G21_VARY_SOURCE / 4] = "", set[G21_VARY_SOURCE / 2] = "", most[G21_VARY_SOURCE / 2] = "";
+      char vs[G21_VARY_SOURCE], fs[G21_VARY_SOURCE], log[512];
+      GLuint p = p_glCreateProgram();
+      GLint ok = 0;
+
+      for (unsigned i = 0; i < sets; i++) {
+         char v[32];
+
+         sprintf(v, builtin ? "gl_TexCoord[%u]" : "v%u", i);
+         if (!builtin)
+            sprintf(decl + strlen(decl), "varying vec4 %s;\n", v);
+         sprintf(set + strlen(set), "%s = value * %u.0; ", v, i + 1);
+         sprintf(most + strlen(most), "c = max(c, %s); ", v);
+      }
+      snprintf(vs, sizeof(vs), "#version 120\nattribute vec2 pos;\nattribute vec4 value;\n%s"
+               "void main() { %sgl_Position = vec4(pos, 0.0, 1.0); }\n", decl, set);
+      snprintf(fs, sizeof(fs), "#version 120\n%svoid main() { vec4 c = vec4(0.0); %s"
+               "gl_FragColor = c; }\n", decl, most);
+      p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+      p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+      p_glBindAttribLocation(p, 0, "pos");
+      p_glBindAttribLocation(p, G21_VARY_VALUE, "value");
+      p_glLinkProgram(p);
+      p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+      if (!ok) {
+         p_glGetProgramInfoLog(p, sizeof(log), NULL, log);
+         printf("link: %u varyings%s: %s\n", sets, builtin ? " of gl_TexCoord" : "", log);
+         bad_cells++;
+         continue;
+      }
+      for (unsigned i = 0; i < G21_CELL_PX * G21_SIZE_PX; i++) {
+         at[i][0] = -1.0f + (2.0f * (k * G21_CELL_PX + i % G21_CELL_PX) + 1.0f) / G21_SIZE_PX;
+         at[i][1] = -1.0f + (2.0f * (i / G21_CELL_PX) + 1.0f) / G21_SIZE_PX;
+      }
+      p_glUseProgram(p);
+      for (unsigned points = 0; points < 2; points++) {
+         p_glClear(GL_COLOR_BUFFER_BIT);
+         p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, points ? at[0] : q);
+         p_glDrawArrays(points ? GL_POINTS : GL_TRIANGLE_STRIP, 0,
+                        points ? G21_CELL_PX * G21_SIZE_PX : 4);
+         p_glFinish();
+         check_cell(points ? "varypoint" : "varyings", k, want);
+      }
+   }
+   p_glUseProgram(0);
+   return 1;
+}
+/* Built-in varyings past eight vec4s. Every component a program reads has a value of its own, and uniform
+ * weights show one of them a cell, so a component from the wrong place is a wrong colour. The inputs:
+ * eight coordinates, the two colours and fog */
+#define G21_FIT_COORDS   8u
+#define G21_FIT_COLOUR   8u
+#define G21_FIT_SECOND   9u
+#define G21_FIT_FOG      10u
+#define G21_FIT_INPUTS   11u
+#define G21_FIT_ALL_MASK ((1u << G21_FIT_INPUTS) - 1)
+#define G21_FIT_STEP     10u                   /* of 255: value k is (k + 1) steps */
+#define G21_FIT_SOURCE   4096
+#define G21_FIT_WEIGHT   100u                  /* a single draw's weights: from this up, by one */
+#define G21_FIT_RAMP     256                   /* the fixed-function units' texture: texel i is i */
+#define G21_FIT_FOG_END  4.0f
+/* an indexed array's coordinates, and the two that a small program reads */
+#define G21_FIT_INDEXED_MASK 0xfu
+#define G21_FIT_FEW_MASK     (1u << 1 | 1u << 5 | 1u << G21_FIT_COLOUR)
+
+enum fit_stage {
+   FIT_FIXED,
+   FIT_GLSL,
+   FIT_ARB,
+   FIT_STAGES,
+};
+
+static const char *const fit_name[FIT_STAGES] = {"fixed", "glsl", "arb"};
+
+/* components read of an input, and where its values start */
+static unsigned
+fit_comps(unsigned i)
+{
+   return i < G21_FIT_COORDS ? 2 : i == G21_FIT_COLOUR ? 4 : i == G21_FIT_SECOND ? 3 : 1;
+}
+
+static float
+fit_value(unsigned i, unsigned c)
+{
+   unsigned at = c;
+
+   for (unsigned k = 0; k < i; k++)
+      at += fit_comps(k);
+   return (float)((at + 1) * G21_FIT_STEP) / G21_FULL;
+}
+
+static void
+fit_attribs(void)
+{
+   for (unsigned i = 0; i < G21_FIT_COORDS; i++)
+      p_glMultiTexCoord2f(GL_TEXTURE0 + i, fit_value(i, 0), fit_value(i, 1));
+   p_glColor4f(fit_value(G21_FIT_COLOUR, 0), fit_value(G21_FIT_COLOUR, 1), fit_value(G21_FIT_COLOUR, 2),
+               fit_value(G21_FIT_COLOUR, 3));
+   p_glSecondaryColor3f(fit_value(G21_FIT_SECOND, 0), fit_value(G21_FIT_SECOND, 1),
+                        fit_value(G21_FIT_SECOND, 2));
+   p_glFogCoordf(fit_value(G21_FIT_FOG, 0));
+}
+
+static void
+fit_cell(unsigned k)
+{
+   p_glBegin(GL_QUADS);
+   p_glVertex2f(cell_x(k, 0), -1), p_glVertex2f(cell_x(k, 1), -1);
+   p_glVertex2f(cell_x(k, 1), 1), p_glVertex2f(cell_x(k, 0), 1);
+   p_glEnd();
+}
+
+static const char fit_vs[] =
+   "#version 120\n"
+   "void main() { gl_Position = gl_Vertex; gl_FrontColor = gl_Color;\n"
+   " gl_FrontSecondaryColor = gl_SecondaryColor; gl_FogFragCoord = gl_FogCoord;\n"
+   " gl_TexCoord[0] = gl_MultiTexCoord0; gl_TexCoord[1] = gl_MultiTexCoord1;\n"
+   " gl_TexCoord[2] = gl_MultiTexCoord2; gl_TexCoord[3] = gl_MultiTexCoord3;\n"
+   " gl_TexCoord[4] = gl_MultiTexCoord4; gl_TexCoord[5] = gl_MultiTexCoord5;\n"
+   " gl_TexCoord[6] = gl_MultiTexCoord6; gl_TexCoord[7] = gl_MultiTexCoord7; }\n";
+
+/* a program of either stage, or both (NULL for none) */
+static GLuint
+fit_link(const char *vs, const char *fs)
+{
+   GLuint p = p_glCreateProgram();
+   GLint ok = 0;
+   char log[512];
+
+   if (vs)
+      p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   if (fs)
+      p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (ok)
+      return p;
+   p_glGetProgramInfoLog(p, sizeof(log), NULL, log);
+   printf("link: %s\n", log);
+   return 0;
+}
+
+static void
+fit_glsl_fs(char *s, unsigned mask, int indexed)
+{
+   strcpy(s, "#version 120\nuniform vec4 w[11];\nuniform int from;\n");
+   if (indexed)
+      strcat(s, "varying vec4 gl_TexCoord[4];\n");
+   strcat(s, "void main() { float c = 0.0;\n");
+   if (indexed)
+      strcat(s, "for (int i = 0; i < 4; i++) c += dot(gl_TexCoord[i + from].xy, w[i].xy);\n");
+   for (unsigned i = 0; i < G21_FIT_INPUTS; i++) {
+      if (!(mask & 1u << i) || (indexed && i < G21_FIT_COORDS))
+         continue;
+      if (i < G21_FIT_COORDS)
+         sprintf(s + strlen(s), "c += dot(gl_TexCoord[%u].xy, w[%u].xy);\n", i, i);
+      else if (i == G21_FIT_COLOUR)
+         sprintf(s + strlen(s), "c += dot(gl_Color, w[%u]);\n", i);
+      else if (i == G21_FIT_SECOND)
+         sprintf(s + strlen(s), "c += dot(gl_SecondaryColor.rgb, w[%u].rgb);\n", i);
+      else
+         sprintf(s + strlen(s), "c += gl_FogFragCoord * w[%u].x;\n", i);
+   }
+   strcat(s, "gl_FragColor = vec4(c, 1.0 - c, 0.0, 1.0); }\n");
+}
+
+static int
+fit_arb(GLenum target, const char *s)
+{
+   GLint at;
+   GLuint p;
+
+   p_glGenProgramsARB(1, &p);
+   p_glBindProgramARB(target, p);
+   p_glProgramStringARB(target, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(s), s);
+   p_glGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB, &at);
+   if (at == -1)
+      return 1;
+   printf("compile: %s at character %d\n", (const char *)p_glGetString(GL_PROGRAM_ERROR_STRING_ARB), at);
+   return 0;
+}
+
+static int
+fit_arb_vs(void)
+{
+   char s[G21_FIT_SOURCE] = "!!ARBvp1.0\nMOV result.position, vertex.position;\n"
+                            "MOV result.color, vertex.color;\n"
+                            "MOV result.color.secondary, vertex.color.secondary;\n"
+                            "MOV result.fogcoord, vertex.fogcoord;\n";
+
+   for (unsigned i = 0; i < G21_FIT_COORDS; i++)
+      sprintf(s + strlen(s), "MOV result.texcoord[%u], vertex.texcoord[%u];\n", i, i);
+   strcat(s, "END\n");
+   return fit_arb(GL_VERTEX_PROGRAM_ARB, s);
+}
+
+static int
+fit_arb_fs(unsigned mask)
+{
+   char s[G21_FIT_SOURCE] = "!!ARBfp1.0\nTEMP c;\nMOV c, 0.0;\n";
+
+   for (unsigned i = 0; i < G21_FIT_INPUTS; i++) {
+      char in[32];
+
+      if (!(mask & 1u << i))
+         continue;
+      sprintf(in, i < G21_FIT_COORDS ? "texcoord[%u]" : i == G21_FIT_COLOUR ? "color"
+                  : i == G21_FIT_SECOND ? "color.secondary" : "fogcoord", i);
+      for (unsigned c = 0; c < fit_comps(i); c++)
+         sprintf(s + strlen(s), "MAD c.x, fragment.%s.%c, program.local[%u].%c, c.x;\n", in, "xyzw"[c], i,
+                 "xyzw"[c]);
+   }
+   strcat(s, "SUB c.y, 1.0, c.x;\nMOV c.w, 1.0;\nMOV result.color, c;\nEND\n");
+   return fit_arb(GL_FRAGMENT_PROGRAM_ARB, s);
+}
+
+/* the pixel program shows each component of each input; back: the colours are the back face's */
+static void
+fit_check(const char *what, GLuint p, unsigned mask, int back, int once)
+{
+   if (once) {
+      /* each component's weight is its own, so that the program's constants tell them apart */
+      float w[G21_FIT_INPUTS][4] = {{0}};
+      unsigned at = 0;
+
+      for (unsigned i = 0; i < G21_FIT_INPUTS; i++) {
+         for (unsigned c = 0; c < 4; c++)
+            w[i][c] = c < fit_comps(i) ? (float)(G21_FIT_WEIGHT + at++) : 0;
+      }
+      if (p) {
+         p_glUniform4fv(p_glGetUniformLocation(p, "w"), G21_FIT_INPUTS, w[0]);
+      } else {
+         for (unsigned n = 0; n < G21_FIT_INPUTS; n++)
+            p_glProgramLocalParameter4fARB(GL_FRAGMENT_PROGRAM_ARB, n, w[n][0], w[n][1], w[n][2], w[n][3]);
+      }
+      fit_attribs();
+      fit_cell(0);
+      p_glFinish();
+      return;
+   }
+   unsigned k = 0;
+
+   for (unsigned i = 0; i < G21_FIT_INPUTS; i++) {
+      for (unsigned c = 0; c < fit_comps(i); c++) {
+         float w[G21_FIT_INPUTS][4] = {{0}};
+         const unsigned from = back && (i == G21_FIT_COLOUR || i == G21_FIT_SECOND) ? fit_comps(i) - 1 - c : c;
+         const float v = mask & 1u << i ? fit_value(i, from) : 0;
+         const unsigned char want[3] = {(unsigned char)(v * G21_FULL + 0.5f),
+                                        (unsigned char)((1 - v) * G21_FULL + 0.5f), 0};
+         char name[96];
+
+         w[i][c] = 1;
+         if (p) {
+            p_glUniform4fv(p_glGetUniformLocation(p, "w"), G21_FIT_INPUTS, w[0]);
+         } else {
+            for (unsigned n = 0; n < G21_FIT_INPUTS; n++)
+               p_glProgramLocalParameter4fARB(GL_FRAGMENT_PROGRAM_ARB, n, w[n][0], w[n][1], w[n][2], w[n][3]);
+         }
+         p_glClear(GL_COLOR_BUFFER_BIT);
+         fit_attribs();
+         fit_cell(k);
+         p_glFinish();
+         snprintf(name, sizeof(name), "%s input %u.%c", what, i, "xyzw"[c]);
+         check_cell(name, k, want);
+         k = (k + 1) % G21_CELLS;
+      }
+   }
+}
+
+/* the fixed-function pixel stage: units 0 to the cell's, added, then the second colour's and fog */
+static void
+fit_check_fixed(const char *what)
+{
+   /* (no sum of them passes one, before fog) */
+   static const float first[3] = {0.1f, 0.2f, 0.3f}, second[3] = {0.1f, 0.3f, 0.2f};
+   static unsigned char ramp[G21_FIT_RAMP][4];
+   GLuint t;
+
+   for (unsigned i = 0; i < G21_FIT_RAMP; i++)
+      ramp[i][0] = (unsigned char)i, ramp[i][3] = G21_FULL;
+   p_glGenTextures(1, &t);
+   p_glEnable(GL_COLOR_SUM);
+   p_glEnable(GL_FOG);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   fit_attribs();
+   p_glColor4f(first[0], first[1], first[2], 1);
+   p_glSecondaryColor3f(second[0], second[1], second[2]);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      const float fog = 1 - fit_value(G21_FIT_FOG, 0) / G21_FIT_FOG_END;
+      unsigned char want[3];
+      float ramps = 0;
+
+      p_glActiveTexture(GL_TEXTURE0 + k);
+      p_glBindTexture(GL_TEXTURE_2D, t);
+      if (!k)
+         p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, G21_FIT_RAMP, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, ramp);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      p_glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_ADD);
+      p_glEnable(GL_TEXTURE_2D);
+      for (unsigned u = 0; u <= k; u++)
+         ramps += floorf(fit_value(u, 0) * G21_FIT_RAMP) / G21_FULL;
+      for (unsigned c = 0; c < 3; c++)
+         want[c] = (unsigned char)((first[c] + (c ? 0 : ramps) + second[c]) * fog * G21_FULL + 0.5f);
+      fit_cell(k);
+      p_glFinish();
+      check_cell(what, k, want);
+   }
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      p_glActiveTexture(GL_TEXTURE0 + k);
+      p_glDisable(GL_TEXTURE_2D);
+   }
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glDisable(GL_COLOR_SUM);
+   p_glDisable(GL_FOG);
+}
+
+/* every vertex stage with every pixel stage, in an order that swaps one of them at a time; only: the
+ * pair of that number alone, drawn once (varyfit0 and up, for tools/usc/tests/varyfit) */
+static int
+case_varyfit(int only)
+{
+   static const struct {
+      const char *name;
+      enum fit_stage stage;
+      unsigned mask;
+      int indexed;
+   } fs[] = {
+      {"all", FIT_GLSL, G21_FIT_ALL_MASK, 0},
+      {"few", FIT_GLSL, G21_FIT_FEW_MASK, 0},
+      {"indexed", FIT_GLSL, G21_FIT_INDEXED_MASK | 1u << G21_FIT_COLOUR, 1},
+      {"all", FIT_ARB, G21_FIT_ALL_MASK, 0},
+      {"few", FIT_ARB, G21_FIT_FEW_MASK, 0},
+      {"fixed", FIT_FIXED, 0, 0},
+   };
+
+   p_glClearColor(0, 0, 0, 1);
+   p_glFogi(GL_FOG_COORD_SRC, GL_FOG_COORD);
+   p_glFogi(GL_FOG_MODE, GL_LINEAR);
+   p_glFogf(GL_FOG_START, 0);
+   p_glFogf(GL_FOG_END, G21_FIT_FOG_END);
+   for (unsigned f = 0; f < sizeof(fs) / sizeof(fs[0]); f++) {
+      if (only >= 0 && f != (unsigned)only / FIT_STAGES)
+         continue;
+      char src[G21_FIT_SOURCE];
+
+      fit_glsl_fs(src, fs[f].mask, fs[f].indexed);
+      if (fs[f].stage == FIT_ARB && !fit_arb_fs(fs[f].mask))
+         return 0;
+      for (unsigned v = 0; v < FIT_STAGES; v++) {
+         const int glsl_fs = fs[f].stage == FIT_GLSL, glsl_vs = v == FIT_GLSL;
+         GLuint p = 0;
+         char what[64];
+
+         if (only >= 0 && v != (unsigned)only % FIT_STAGES)
+            continue;
+         snprintf(what, sizeof(what), "varyfit: %s vertex, %s %s pixel", fit_name[v], fit_name[fs[f].stage],
+                  fs[f].name);
+         if (v == FIT_ARB && !fit_arb_vs())
+            return 0;
+         if (glsl_vs || glsl_fs) {
+            p = fit_link(glsl_vs ? fit_vs : NULL, glsl_fs ? src : NULL);
+            if (!p) {
+               printf("%s: no program\n", what);
+               bad_cells++;
+               continue;
+            }
+         }
+         p_glUseProgram(p);
+         if (v == FIT_ARB)
+            p_glEnable(GL_VERTEX_PROGRAM_ARB);
+         if (fs[f].stage == FIT_ARB)
+            p_glEnable(GL_FRAGMENT_PROGRAM_ARB);
+         if (fs[f].stage == FIT_FIXED)
+            fit_check_fixed(what);
+         else
+            fit_check(what, glsl_fs ? p : 0, fs[f].mask, 0, only >= 0);
+         p_glDisable(GL_VERTEX_PROGRAM_ARB);
+         p_glDisable(GL_FRAGMENT_PROGRAM_ARB);
+         p_glUseProgram(0);
+      }
+   }
+   return 1;
+}
+
+/* the same, two-sided: the back face's colours, then the front's */
+static int
+case_varyfit_twoside(int once)
+{
+   /* (the vertex task's 64 registers don't hold twelve attributes and what this program works with, so
+    * the coordinates come from the first: two steps apart) */
+   static const char vs[] =
+      "#version 120\n"
+      "void main() { gl_Position = gl_Vertex; gl_FrontColor = gl_Color;\n"
+      " gl_FrontSecondaryColor = gl_SecondaryColor; gl_FogFragCoord = gl_FogCoord;\n"
+      " gl_BackColor = gl_Color.wzyx; gl_BackSecondaryColor = gl_SecondaryColor.zyxw;\n"
+      " vec4 t = gl_MultiTexCoord0; float s = 20.0 / 255.0;\n"
+      " gl_TexCoord[0] = t; gl_TexCoord[1] = t + s; gl_TexCoord[2] = t + s * 2.0; gl_TexCoord[3] = t + s * 3.0;\n"
+      " gl_TexCoord[4] = t + s * 4.0; gl_TexCoord[5] = t + s * 5.0; gl_TexCoord[6] = t + s * 6.0;\n"
+      " gl_TexCoord[7] = t + s * 7.0; }\n";
+   char src[G21_FIT_SOURCE];
+   GLuint p;
+
+   fit_glsl_fs(src, G21_FIT_ALL_MASK, 0);
+   p = fit_link(vs, src);
+   if (!p)
+      return 0;
+   p_glClearColor(0, 0, 0, 1);
+   p_glUseProgram(p);
+   p_glEnable(GL_VERTEX_PROGRAM_TWO_SIDE);
+   p_glFrontFace(GL_CW);
+   fit_check("varyfit: back face", p, G21_FIT_ALL_MASK, 1, once);
+   p_glFrontFace(GL_CCW);
+   if (!once)
+      fit_check("varyfit: front face", p, G21_FIT_ALL_MASK, 0, 0);
+   p_glDisable(GL_VERTEX_PROGRAM_TWO_SIDE);
+   p_glUseProgram(0);
+   return 1;
+}
+
+/* Interpolated in perspective: coordinate i is (i + 1) * (clip x, clip w), so its ratio is the pixel's place;
+ * with the flat shade model the colours are the last vertex's, and the coordinates stay as they were. A wrong
+ * pixel is red */
+static int
+case_varyfit_interp(void)
+{
+   static const char vs[] =
+      "#version 120\n"
+      "void main() { gl_Position = gl_Vertex; gl_FrontColor = gl_Color; gl_FrontSecondaryColor = gl_SecondaryColor;\n"
+      " vec4 v = vec4(gl_Vertex.x, gl_Vertex.w, 0.0, 1.0);\n"
+      " gl_TexCoord[0] = v; gl_TexCoord[1] = v * 2.0; gl_TexCoord[2] = v * 3.0; gl_TexCoord[3] = v * 4.0;\n"
+      " gl_TexCoord[4] = v * 5.0; gl_TexCoord[5] = v * 6.0; gl_TexCoord[6] = v * 7.0; gl_TexCoord[7] = v * 8.0; }\n";
+   static const float at[6][2] = {{0, -1}, {1, -1}, {1, 1}, {1, 1}, {0, 1}, {0, -1}};
+   char fs[G21_FIT_SOURCE] = "#version 120\nvoid main() { float x = gl_FragCoord.x / 32.0 - 1.0, d = 0.0;\n"
+                             " float w = gl_TexCoord[0].y;\n";
+   const unsigned char want[3] = {G21_FULL / 5, G21_FULL * 3 / 5, G21_FULL};
+   GLuint p;
+
+   for (unsigned i = 0; i < G21_FIT_COORDS; i++)
+      sprintf(fs + strlen(fs), " d = max(d, abs(gl_TexCoord[%u].x - x * gl_TexCoord[%u].y));\n"
+              " d = max(d, abs(gl_TexCoord[%u].y - w * %u.0));\n", i, i, i, i + 1);
+   strcat(fs, " gl_FragColor = d < 0.05 ? vec4(gl_Color.rg, gl_SecondaryColor.b, 1.0) : vec4(1.0, 0.0, 0.0, 1.0); }\n");
+   p = fit_link(vs, fs);
+   if (!p)
+      return 0;
+   p_glClearColor(0, 0, 0, 1);
+   p_glUseProgram(p);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      const int flat = k & 1;
+
+      p_glShadeModel(flat ? GL_FLAT : GL_SMOOTH);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glBegin(GL_TRIANGLES);
+      for (unsigned v = 0; v < 6; v++) {
+         const float w = at[v][0] > 0 ? 3.0f : 1.0f;
+         const int last = !flat || v % 3 == 2;
+
+         p_glColor3f(last ? 0.2f : 1, last ? 0.6f : 0, 0);
+         p_glSecondaryColor3f(0, 0, last ? 1 : 0);
+         p_glVertex4f(cell_x(k, at[v][0] > 0) * w, at[v][1] * w, 0, w);
+      }
+      p_glEnd();
+      p_glFinish();
+      check_cell(flat ? "varyfit: flat" : "varyfit: perspective", k, want);
+   }
+   p_glShadeModel(GL_SMOOTH);
+   p_glUseProgram(0);
+   return 1;
+}
+
+/* A point sprite over the whole target: unit k's coordinate is the point's, the others the vertex's */
+static int
+case_varyfit_sprite(void)
+{
+   GLint most[2] = {0};
+
+   p_glGetIntegerv(GL_ALIASED_POINT_SIZE_RANGE, most);
+   if (most[1] < G21_SIZE_PX) {
+      printf("points of at most %d pixels\n", most[1]);
+      return 0;
+   }
+   p_glClearColor(0, 0, 0, 1);
+   p_glPointSize(G21_SIZE_PX);
+   p_glEnable(GL_POINT_SPRITE);
+   for (unsigned k = 0; k < G21_FIT_COORDS; k++) {
+      static const unsigned char want[3] = {0, G21_FULL, 0};
+      char fs[G21_FIT_SOURCE] = "#version 120\nvoid main() { vec2 at = gl_FragCoord.xy / 64.0; float d = 0.0;\n"
+                                " at.y = 1.0 - at.y;\n";
+      char what[64];
+      GLuint p;
+
+      for (unsigned i = 0; i < G21_FIT_COORDS; i++) {
+         if (i == k)
+            sprintf(fs + strlen(fs), " d = max(d, distance(gl_TexCoord[%u].xy, at));\n", i);
+         else
+            sprintf(fs + strlen(fs), " d = max(d, distance(gl_TexCoord[%u].xy, vec2(%f, %f)));\n", i,
+                    fit_value(i, 0), fit_value(i, 1));
+      }
+      sprintf(fs + strlen(fs), " d = max(d, abs(gl_Color.r - %f)); d = max(d, abs(gl_FogFragCoord - %f));\n",
+              fit_value(G21_FIT_COLOUR, 0), fit_value(G21_FIT_FOG, 0));
+      strcat(fs, " gl_FragColor = d < 0.02 ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0, 0.0, d, 1.0); }\n");
+      p = fit_link(fit_vs, fs);
+      if (!p)
+         return 0;
+      p_glUseProgram(p);
+      p_glActiveTexture(GL_TEXTURE0 + k);
+      p_glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      fit_attribs();
+      p_glBegin(GL_POINTS);
+      p_glVertex2f(0, 0);
+      p_glEnd();
+      p_glFinish();
+      p_glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_FALSE);
+      snprintf(what, sizeof(what), "varyfit: sprite coordinate %u", k);
+      for (unsigned c = 0; c < G21_CELLS; c++)
+         check_cell(what, c, want);
+   }
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glDisable(GL_POINT_SPRITE);
+   p_glPointSize(1);
+   p_glUseProgram(0);
+   return 1;
+}
+
+
 /* the mipmapped 3D texture case: level l's texels have red G21_MIP3_RED * l, and slice z of d the
  * green (2z + 1) / 2d */
 #define G21_MIP3_RED    36
@@ -2438,6 +3153,709 @@ case_msaa(unsigned n)
    return 1;
 }
 
+/* an NPOT chain: 63 x 57 (levels 31 x 28, 15 x 14, 7 x 7, ...) */
+#define NPOTMIP_W          63u
+#define NPOTMIP_H          57u
+#define NPOTMIP_LEVEL_STEP 40u /* blue, a level */
+
+/* npotseam: LINEAR and NEAREST reads of the same NPOT chain across the wrap, along s and along t, with
+ * every mip filter, pair of filters and level, against the filter worked out here. The end texels are
+ * the darkest and the brightest, so a tap that is not wrapped shows. SGX_LEVEL_READS=1 has
+ * the mipmaps read a level at a time. OpenGL ES 2.0 has no lookup with a LOD here, so a uniform bias picks it */
+#define NPOTSEAM_TEXELS     3.0f  /* the coordinates' span, the wrap in its middle */
+#define NPOTSEAM_TOLERANCE  7.0f  /* of 255: the sampler's weights are in 64ths */
+#define NPOTSEAM_EDGE       0.06f /* of a texel: a NEAREST read this near a texel's edge is not judged */
+#define NPOTSEAM_MAG_LOD    (-1.0f)
+#define NPOTSEAM_MIN0_LOD   0.75f /* past both magnification limits: level 0's and 1's share, or level 1 */
+#define NPOTSEAM_LEVEL_MAX  5u
+#define NPOTSEAM_SIZE(n, l) ((n) >> (l) ? (n) >> (l) : 1u)
+
+static float
+npotseam_value(unsigned i, unsigned n)
+{
+   return n > 1 ? (float)(i * G21_FULL / (n - 1)) : 0.0f;
+}
+
+/* texel position c (in periods) of an axis of n texels, REPEAT */
+static float
+npotseam_read(float c, unsigned n, int linear, int *near_edge)
+{
+   const float p = (c - floorf(c)) * n;
+
+   if (!linear) {
+      const float part = p - floorf(p);
+
+      *near_edge |= n > 1 && (part < NPOTSEAM_EDGE || part > 1.0f - NPOTSEAM_EDGE);
+      return npotseam_value((unsigned)p % n, n);
+   }
+   const int k = (int)floorf(p - 0.5f);
+   const float w = p - 0.5f - k;
+
+   return npotseam_value((k + (int)n) % (int)n, n) * (1.0f - w) + npotseam_value((k + 1) % (int)n, n) * w;
+}
+
+static int
+case_npotseam(void)
+{
+   static const char *vs = "attribute vec2 pos;\n"
+                           "uniform vec4 span;\n" /* s and t at x = 0, and their growth to x = 1 */
+                           "varying highp vec2 uv;\n"
+                           "void main() { uv = span.xy + span.zw * (pos.x * 0.5 + 0.5); "
+                           "gl_Position = vec4(pos, 0.0, 1.0); }\n";
+   static const char *fs = "precision highp float;\n"
+                           "uniform highp sampler2D s;\n"
+                           "uniform float bias;\n"
+                           "varying highp vec2 uv;\n"
+                           "void main() { gl_FragColor = texture2D(s, uv, bias); }\n";
+   static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+   static const char *const mip_names[] = {"no mipmap", "nearest mip", "linear mip"};
+   static const GLenum mins[3][2] = {{GL_NEAREST, GL_LINEAR},
+                                     {GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR_MIPMAP_NEAREST},
+                                     {GL_NEAREST_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_LINEAR}};
+   static const float lods[] = {NPOTSEAM_MAG_LOD, NPOTSEAM_MIN0_LOD, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f};
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   unsigned char *texels = malloc(NPOTMIP_W * NPOTMIP_H * G21_CHANNELS);
+   GLuint p = p_glCreateProgram(), tex;
+   GLint ok = 0;
+
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   p_glBindAttribLocation(p, 0, "pos");
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok || !texels) {
+      printf("npotseam: link failed\n");
+      return 0;
+   }
+   p_glUseProgram(p);
+   p_glEnableVertexAttribArray(0);
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+   p_glViewport(0, 0, G21_SIZE_PX, G21_SIZE_PX);
+   p_glGenTextures(1, &tex);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   for (unsigned l = 0; l <= NPOTSEAM_LEVEL_MAX; l++) {
+      const unsigned w = NPOTSEAM_SIZE(NPOTMIP_W, l), h = NPOTSEAM_SIZE(NPOTMIP_H, l);
+
+      for (unsigned i = 0; i < w * h; i++) {
+         unsigned char *c = texels + i * G21_CHANNELS;
+
+         c[0] = (unsigned char)npotseam_value(i % w, w);
+         c[1] = (unsigned char)npotseam_value(i / w, h);
+         c[2] = l * NPOTMIP_LEVEL_STEP;
+         c[3] = G21_FULL;
+      }
+      p_glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+   }
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+   for (unsigned k = 0; k < 3 * 4; k++) {
+      const unsigned mip = k / 4, min_linear = k & 1, mag_linear = k >> 1 & 1;
+
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mins[mip][min_linear]);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_linear ? GL_LINEAR : GL_NEAREST);
+      for (unsigned i = 0; i < (mip ? sizeof(lods) / sizeof(lods[0]) : 2); i++) {
+         const int linear = lods[i] > 0.0f ? min_linear : mag_linear;
+         const float lod = mip && lods[i] > 0.0f ? lods[i] : 0.0f;
+         const unsigned l0 = mip == 2 ? (unsigned)lod : (unsigned)(lod + 0.5f);
+         const float part = mip == 2 ? lod - l0 : 0.0f;
+         const unsigned l1 = part > 0.0f ? l0 + 1 : l0;
+
+         for (unsigned axis = 0; axis < 2; axis++) {
+            const unsigned size = axis ? NPOTMIP_H : NPOTMIP_W, other = axis ? NPOTMIP_W : NPOTMIP_H;
+            const unsigned n0 = NPOTSEAM_SIZE(size, l0), n1 = NPOTSEAM_SIZE(size, l1);
+            const float span = NPOTSEAM_TEXELS / n0, from = 1.0f - span / 2;
+            const float still = 0.5f / NPOTSEAM_SIZE(other, l0);
+            unsigned judged = 0, wrong = 0, last = 0, first_x = 0, first_got = 0;
+            float first_want = 0.0f;
+
+            p_glUniform4f(p_glGetUniformLocation(p, "span"), axis ? still : from, axis ? from : still,
+                          axis ? 0.0f : span, axis ? span : 0.0f);
+            /* (the coordinates' own LOD is that of their growth over a pixel) */
+            p_glUniform1f(p_glGetUniformLocation(p, "bias"), lods[i] - log2f(span * size / G21_SIZE_PX));
+            p_glClear(GL_COLOR_BUFFER_BIT);
+            p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            for (unsigned x = 0; x < G21_SIZE_PX; x++) {
+               const unsigned char *c = px + (G21_SIZE_PX / 2 * G21_SIZE_PX + x) * G21_CHANNELS;
+               const float at = from + span * (x + 0.5f) / G21_SIZE_PX;
+               int near_edge = 0;
+               const float a = npotseam_read(at, n0, linear, &near_edge);
+               const float b = l1 != l0 ? npotseam_read(at, n1, linear, &near_edge) : a;
+               const float want = a + (b - a) * part, level = (l0 + part) * NPOTMIP_LEVEL_STEP;
+               const float pos = (at - floorf(at)) * n0;
+
+               if (near_edge)
+                  continue;
+               judged++;
+               if (fabsf(c[axis] - want) <= NPOTSEAM_TOLERANCE && fabsf(c[2] - level) <= NPOTSEAM_TOLERANCE)
+                  continue;
+               if (!wrong++) {
+                  first_x = x;
+                  first_got = c[axis];
+                  first_want = want;
+               }
+               last += pos >= n0 - 0.5f;
+            }
+            printf("npotseam %s, min %s mag %s, lod %5.2f, %c: %u of %u wrong", mip_names[mip],
+                   min_linear ? "linear" : "nearest", mag_linear ? "linear" : "nearest", lods[i],
+                   axis ? 't' : 's', wrong, judged);
+            if (wrong)
+               printf(" (%u in the last half texel), first at %u: %u for %.0f", last, first_x, first_got,
+                      first_want);
+            printf("\n");
+            bad_cells += wrong != 0;
+         }
+      }
+   }
+   free(texels);
+   return 1;
+}
+
+/* npotkept, npotcycle, npotnew, npotrespec: the time of a frame that draws with a repeated NPOT mipmap,
+ * whose address the program holds (sgx544_tex_level_reads): one texture kept, NPOTCOST_TEXTURES taken in
+ * turn, one made anew and one given its images again each frame. With SGX_LEVEL_READS=1; without it the
+ * sampler has the address; the compiles are in SGX_DEBUG=stats. npotfill: one texture kept, drawn over
+ * NPOTCOST_FILL_PX squared, for what the longer program costs a pixel */
+#define NPOTCOST_TEXTURES 8u
+#define NPOTCOST_WARMUP   16u
+#define NPOTCOST_FILL_PX  1024u /* npotfill's target, a side */
+#define NPOTCOST_US       5e6 /* long enough for SGX_DEBUG=stats, printed every 2 s */
+
+static void
+npotcost_images(const unsigned char *texels)
+{
+   for (unsigned l = 0; l <= NPOTSEAM_LEVEL_MAX; l++)
+      p_glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, NPOTSEAM_SIZE(NPOTMIP_W, l), NPOTSEAM_SIZE(NPOTMIP_H, l), 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, texels);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+}
+
+static int
+case_npotcost(const char *which)
+{
+   static const char *vs = "attribute vec2 pos;\n"
+                           "varying highp vec2 uv;\n"
+                           "void main() { uv = pos * 2.0; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+   static const char *fs = "precision highp float;\n"
+                           "uniform highp sampler2D s;\n"
+                           "varying highp vec2 uv;\n"
+                           "void main() { gl_FragColor = texture2D(s, uv); }\n";
+   static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+   const int cycle = !strcmp(which, "npotcycle"), anew = !strcmp(which, "npotnew");
+   const int respec = !strcmp(which, "npotrespec");
+   const int fill = !strcmp(which, "npotfill");
+   const unsigned n = cycle ? NPOTCOST_TEXTURES : 1;
+   unsigned char *texels = malloc(NPOTMIP_W * NPOTMIP_H * G21_CHANNELS);
+   GLuint p = p_glCreateProgram(), tex[NPOTCOST_TEXTURES];
+   struct timespec a, b;
+   double us = 0.0;
+   unsigned f;
+   GLint ok = 0;
+
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   p_glBindAttribLocation(p, 0, "pos");
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok || !texels) {
+      printf("%s: link failed\n", which);
+      free(texels);
+      return 0;
+   }
+   memset(texels, G21_FULL / 2, NPOTMIP_W * NPOTMIP_H * G21_CHANNELS);
+   p_glUseProgram(p);
+   p_glEnableVertexAttribArray(0);
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+   p_glViewport(0, 0, G21_SIZE_PX, G21_SIZE_PX);
+   if (fill) {
+      GLuint rt, fbo;
+
+      p_glGenTextures(1, &rt);
+      p_glBindTexture(GL_TEXTURE_2D, rt);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, NPOTCOST_FILL_PX, NPOTCOST_FILL_PX, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, NULL);
+      p_glGenFramebuffers(1, &fbo);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt, 0);
+      if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+         printf("%s: no framebuffer\n", which);
+         free(texels);
+         return 0;
+      }
+      p_glViewport(0, 0, NPOTCOST_FILL_PX, NPOTCOST_FILL_PX);
+   }
+   p_glGenTextures(n, tex);
+   for (unsigned i = 0; i < n; i++) {
+      p_glBindTexture(GL_TEXTURE_2D, tex[i]);
+      npotcost_images(texels);
+   }
+   for (f = 0; us < NPOTCOST_US; f++) {
+      if (f == NPOTCOST_WARMUP) {
+         p_glFinish();
+         clock_gettime(CLOCK_MONOTONIC, &a);
+      }
+      if (anew) {
+         p_glDeleteTextures(1, tex);
+         p_glGenTextures(1, tex);
+      }
+      p_glBindTexture(GL_TEXTURE_2D, tex[f % n]);
+      if (anew || respec)
+         npotcost_images(texels);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      p_glFinish();
+      if (f < NPOTCOST_WARMUP)
+         continue;
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      us = (b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) * 1e-3;
+   }
+   printf("NPOTCOST %s: %.1f us a frame, %u frames\n", which, us / (f - NPOTCOST_WARMUP), f - NPOTCOST_WARMUP);
+   p_glDeleteTextures(n, tex);
+   free(texels);
+   return 1;
+}
+
+/* ------------------------------------------------------------------ the desktop texture targets */
+
+/* one colour a cell */
+static const unsigned char cell_colour[G21_CELLS][3] = {
+   {G21_FULL, 0, 0}, {0, G21_FULL, 0}, {0, 0, G21_FULL}, {G21_FULL, G21_FULL, 0}};
+
+static void
+check_cell_colours(const char *what)
+{
+   p_glFinish();
+   for (unsigned k = 0; k < G21_CELLS; k++)
+      check_cell(what, k, cell_colour[k]);
+}
+
+/* the four colours as n texels each */
+static void
+colour_texels(unsigned char (*t)[G21_CHANNELS], unsigned n)
+{
+   for (unsigned i = 0; i < G21_CELLS * n; i++) {
+      memcpy(t[i], cell_colour[i / n], sizeof(cell_colour[0]));
+      t[i][3] = G21_FULL;
+   }
+}
+
+/* A rectangle texture of 4 x 2 texels, the lower row black, read at its upper one: coordinates count
+ * texels. From the fixed function and from GLSL; and a 1D texture the same two ways. */
+static int
+case_rect(int one_d)
+{
+   const GLenum target = one_d ? GL_TEXTURE_1D : GL_TEXTURE_RECTANGLE_ARB;
+   const char *name = one_d ? "tex1d" : "rect";
+   const float across = one_d ? 1.0f : G21_CELLS, up = G21_RECT_ROWS - 0.5f;
+   unsigned char t[G21_RECT_ROWS * G21_CELLS][G21_CHANNELS] = {{0}};
+   GLuint tex, p;
+   char what[32];
+
+   colour_texels(one_d ? t : t + G21_CELLS, 1);
+   p_glGenTextures(1, &tex);
+   p_glBindTexture(target, tex);
+   if (one_d)
+      p_glTexImage1D(target, 0, GL_RGBA, G21_CELLS, 0, GL_RGBA, GL_UNSIGNED_BYTE, t);
+   else
+      p_glTexImage2D(target, 0, GL_RGBA, G21_CELLS, G21_RECT_ROWS, 0, GL_RGBA, GL_UNSIGNED_BYTE, t);
+   p_glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+   p_glClearColor(1, 1, 1, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glEnable(target);
+   p_glBegin(GL_QUADS);
+   p_glTexCoord2f(0, up), p_glVertex2f(-1, -1);
+   p_glTexCoord2f(across, up), p_glVertex2f(1, -1);
+   p_glTexCoord2f(across, up), p_glVertex2f(1, 1);
+   p_glTexCoord2f(0, up), p_glVertex2f(-1, 1);
+   p_glEnd();
+   p_glDisable(target);
+   snprintf(what, sizeof(what), "%s, fixed function", name);
+   check_cell_colours(what);
+   p = program(one_d ? "#version 120\n"
+                       "uniform sampler1D s;\n"
+                       "varying vec2 uv;\n"
+                       "void main() { gl_FragColor = texture1D(s, uv.x); }\n"
+                     : "#version 120\n"
+                       "#extension GL_ARB_texture_rectangle : require\n"
+                       "uniform sampler2DRect s;\n"
+                       "varying vec2 uv;\n"
+                       "void main() { gl_FragColor = texture2DRect(s, vec2(uv.x * 4.0, 1.5)); }\n");
+   if (!p)
+      return 0;
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glUseProgram(p);
+   p_glUniform1i(p_glGetUniformLocation(p, "s"), 0);
+   draw_full();
+   p_glUseProgram(0);
+   snprintf(what, sizeof(what), "%s, GLSL", name);
+   check_cell_colours(what);
+   return 1;
+}
+
+/* a mipmapped image a level a colour: level l is cell_colour[l % 4] */
+static void
+level_images(GLenum target, unsigned size, unsigned levels)
+{
+   static unsigned char t[G21_GRAD_SIZE * G21_GRAD_SIZE][G21_CHANNELS];
+
+   for (unsigned l = 0; l < levels; l++) {
+      const unsigned s = size >> l;
+
+      for (unsigned i = 0; i < s * s; i++) {
+         memcpy(t[i], cell_colour[l % G21_CELLS], sizeof(cell_colour[0]));
+         t[i][3] = G21_FULL;
+      }
+      p_glTexImage2D(target, l, GL_RGBA, s, s, 0, GL_RGBA, GL_UNSIGNED_BYTE, t);
+   }
+}
+
+/* GL_ARB_shader_texture_lod's reads with gradients: cell k's gradient crosses 2^k texels a pixel, so
+ * it shows level k: of a 2D texture along x and along y, and of a cube map's +X face. And a
+ * rectangle texture's, whose gradient counts texels and which has one level. */
+static int
+case_grad(void)
+{
+   static const char *fs[] = {
+      "#version 120\n#extension GL_ARB_shader_texture_lod : require\n"
+      "uniform sampler2D s; uniform float g; varying vec2 uv;\n"
+      "void main() { gl_FragColor = texture2DGradARB(s, uv, vec2(g, 0.0), vec2(0.0)); }\n",
+      "#version 120\n#extension GL_ARB_shader_texture_lod : require\n"
+      "uniform sampler2D s; uniform float g; varying vec2 uv;\n"
+      "void main() { gl_FragColor = texture2DGradARB(s, uv, vec2(0.0), vec2(0.0, g)); }\n",
+      /* (a face's coordinate is half of the direction's over its major axis) */
+      "#version 120\n#extension GL_ARB_shader_texture_lod : require\n"
+      "uniform samplerCube s; uniform float g; varying vec2 uv;\n"
+      "void main() { gl_FragColor = textureCubeGradARB(s, vec3(1.0, uv.y * 0.5, 0.25),\n"
+      "                                                vec3(0.0, 2.0 * g, 0.0), vec3(0.0)); }\n",
+      "#version 120\n#extension GL_ARB_shader_texture_lod : require\n"
+      "#extension GL_ARB_texture_rectangle : require\n"
+      "uniform sampler2DRect s; uniform float g; varying vec2 uv;\n"
+      "void main() { gl_FragColor = texture2DRectGradARB(s, vec2(uv.x * 4.0, 0.5), vec2(g, 0.0), vec2(0.0)); }\n"};
+   static const char *name[] = {"grad 2D along x", "grad 2D along y", "grad cube", "grad rectangle"};
+   static const GLenum target[] = {GL_TEXTURE_2D, GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP,
+                                   GL_TEXTURE_RECTANGLE_ARB};
+   unsigned char t[G21_CELLS][G21_CHANNELS];
+
+   for (unsigned n = 0; n < sizeof(fs) / sizeof(fs[0]); n++) {
+      const int rect = target[n] == GL_TEXTURE_RECTANGLE_ARB;
+      GLuint p = program(fs[n]), tex;
+
+      if (!p)
+         return 0;
+      p_glGenTextures(1, &tex);
+      p_glBindTexture(target[n], tex);
+      if (rect) {
+         colour_texels(t, 1);
+         p_glTexImage2D(target[n], 0, GL_RGBA, G21_CELLS, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, t);
+      } else if (target[n] == GL_TEXTURE_CUBE_MAP) {
+         for (unsigned f = 0; f < G21_CUBE_FACES; f++)
+            level_images(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, G21_GRAD_SIZE, G21_GRAD_LEVELS);
+      } else {
+         level_images(target[n], G21_GRAD_SIZE, G21_GRAD_LEVELS);
+      }
+      p_glTexParameteri(target[n], GL_TEXTURE_MIN_FILTER, rect ? GL_NEAREST : GL_NEAREST_MIPMAP_NEAREST);
+      p_glTexParameteri(target[n], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      p_glClearColor(1, 1, 1, 1);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glUseProgram(p);
+      p_glUniform1i(p_glGetUniformLocation(p, "s"), 0);
+      for (unsigned k = 0; k < G21_CELLS; k++) {
+         p_glUniform1f(p_glGetUniformLocation(p, "g"),
+                       (float)(1 << k) / (rect ? 1.0f : (float)G21_GRAD_SIZE));
+         p_glViewport(k * G21_CELL_PX, 0, G21_CELL_PX, G21_SIZE_PX);
+         if (rect) /* (a cell of the window, the whole of uv: one texel a cell needs the window) */
+            p_glViewport(0, 0, G21_SIZE_PX, G21_SIZE_PX);
+         draw_full();
+      }
+      p_glViewport(0, 0, G21_SIZE_PX, G21_SIZE_PX);
+      p_glUseProgram(0);
+      check_cell_colours(name[n]);
+   }
+   return 1;
+}
+
+/* GL_RGBA and GL_RGB 3D textures of the packed types, a type a cell, each one colour */
+static int
+case_packed3d(void)
+{
+   static const struct {
+      GLenum format, type;
+      unsigned bytes, texel; /* the cell's colour, alpha 1 */
+   } t[G21_CELLS] = {{GL_RGBA, GL_UNSIGNED_INT_8_8_8_8, 4, 0xff0000ff},
+                     {GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, 2, 0x0f0f},
+                     {GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, 2, 0x003f},
+                     {GL_RGB, GL_UNSIGNED_SHORT_5_6_5, 2, 0xffe0}};
+   unsigned char texels[G21_3D_SIZE * G21_3D_SIZE * G21_3D_SIZE * sizeof(unsigned)];
+   GLuint tex[G21_CELLS];
+
+   p_glGenTextures(G21_CELLS, tex);
+   p_glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   p_glClearColor(1, 1, 1, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glEnable(GL_TEXTURE_3D);
+   p_glTexCoord3f(0.375f, 0.375f, 0.375f);
+   for (unsigned k = 0; k < G21_CELLS; k++) {
+      const unsigned short half = (unsigned short)t[k].texel;
+
+      for (unsigned i = 0; i < G21_3D_SIZE * G21_3D_SIZE * G21_3D_SIZE; i++)
+         memcpy(texels + i * t[k].bytes, t[k].bytes == 4 ? (const void *)&t[k].texel : &half, t[k].bytes);
+      p_glBindTexture(GL_TEXTURE_3D, tex[k]);
+      p_glTexImage3D(GL_TEXTURE_3D, 0, t[k].format, G21_3D_SIZE, G21_3D_SIZE, G21_3D_SIZE, 0, t[k].format,
+                     t[k].type, texels);
+      p_glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      facing_quad(k, 1);
+   }
+   p_glDisable(GL_TEXTURE_3D);
+   check_cell_colours("packed3d");
+   return 1;
+}
+
+/* ------------------------------------------------------------------ rendering into textures */
+
+/* the bound framebuffer, size x size, all one colour but for its lower left quarter in another: drawn,
+ * not cleared alone. The quarter shows a row or a pitch gone wrong */
+static void
+paint_quarter(unsigned size, const unsigned char *rest, const unsigned char *quarter)
+{
+   p_glViewport(0, 0, size, size);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   for (unsigned q = 0; q < 2; q++) {
+      const unsigned char *c = q ? quarter : rest;
+      const float to = q ? 0.0f : 1.0f;
+
+      p_glColor3f(c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f);
+      p_glBegin(GL_QUADS);
+      p_glVertex2f(-1, -1), p_glVertex2f(to, -1), p_glVertex2f(to, to), p_glVertex2f(-1, to);
+      p_glEnd();
+   }
+}
+
+/* what paint_quarter made, read back; at one texel the quarter's edge is on its centre: not checked */
+static void
+check_quarter(const char *what, unsigned n, unsigned size, const unsigned char *rest,
+              const unsigned char *quarter)
+{
+   static unsigned char px[G21_RT_SIZE * G21_RT_SIZE * G21_CHANNELS];
+   unsigned wrong = 0;
+
+   if (size < 2)
+      return;
+   p_glReadPixels(0, 0, size, size, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned i = 0; i < size * size; i++) {
+      const unsigned char *want = i % size < size / 2 && i / size < size / 2 ? quarter : rest;
+
+      for (unsigned c = 0; c < 3; c++)
+         if (abs((int)px[i * G21_CHANNELS + c] - (int)want[c]) > G21_TOL) {
+            wrong++;
+            break;
+         }
+   }
+   if (wrong) {
+      printf("%s %u (%u x %u): %u pixels wrong\n", what, n, size, size, wrong);
+      bad_cells++;
+   }
+}
+
+/* Each level of a mipmapped texture rendered into, read back, and then sampled by minification: cell
+ * k reads at one texel of level k a pixel. The levels past the fourth in a second picture. */
+static int
+case_rtmip(void)
+{
+   static const unsigned char black[3] = {0, 0, 0};
+   GLuint tex, fbo;
+
+   p_glGenTextures(1, &tex);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   for (unsigned l = 0; l < G21_RT_LEVELS; l++)
+      p_glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, G21_RT_SIZE >> l, G21_RT_SIZE >> l, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, NULL);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   for (unsigned pass = 0; pass < 2; pass++) {
+      /* first with a quarter in black, to look at the rows; then whole, to be sampled */
+      for (unsigned l = 0; l < G21_RT_LEVELS; l++) {
+         const unsigned char *c = cell_colour[l % G21_CELLS];
+
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, l);
+         if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            printf("rtmip: level %u is not a render target\n", l);
+            return 0;
+         }
+         paint_quarter(G21_RT_SIZE >> l, c, pass ? c : black);
+         if (!pass)
+            check_quarter("rtmip level", l, G21_RT_SIZE >> l, c, black);
+      }
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, G21_SIZE_PX, G21_SIZE_PX);
+   p_glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+   p_glEnable(GL_TEXTURE_2D);
+   for (unsigned first = 0; first < G21_RT_LEVELS; first += G21_CELLS) {
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glBegin(GL_QUADS);
+      for (unsigned k = 0; k < G21_CELLS; k++) {
+         const float texels = (float)(1u << (first + k)) / G21_RT_SIZE; /* a pixel, of the texture */
+
+         p_glTexCoord2f(0, 0), p_glVertex2f(cell_x(k, 0), -1);
+         p_glTexCoord2f(texels * G21_CELL_PX, 0), p_glVertex2f(cell_x(k, 1), -1);
+         p_glTexCoord2f(texels * G21_CELL_PX, texels * G21_SIZE_PX), p_glVertex2f(cell_x(k, 1), 1);
+         p_glTexCoord2f(0, texels * G21_SIZE_PX), p_glVertex2f(cell_x(k, 0), 1);
+      }
+      p_glEnd();
+      p_glFinish();
+      for (unsigned k = 0; k < G21_CELLS; k++) {
+         const unsigned l = first + k < G21_RT_LEVELS ? first + k : G21_RT_LEVELS - 1;
+
+         check_cell(first ? "rtmip sampled, levels 4 on" : "rtmip sampled", k, cell_colour[l % G21_CELLS]);
+      }
+   }
+   p_glDisable(GL_TEXTURE_2D);
+   return 1;
+}
+
+/* Each face of a cube map rendered into, read back, and then sampled along its axis; without mipmaps,
+ * and with them but a filter that uses level 0 alone. */
+static int
+case_rtcube(void)
+{
+   static const unsigned char black[3] = {0, 0, 0};
+   static const float dir[G21_CUBE_FACES][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0},
+                                                {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+   GLuint p = program("#version 120\n"
+                      "uniform samplerCube s;\n"
+                      "uniform vec4 dir;\n"
+                      "void main() { gl_FragColor = textureCube(s, dir.xyz); }\n");
+   GLuint tex[2], fbo;
+
+   if (!p)
+      return 0;
+   p_glGenTextures(2, tex);
+   p_glGenFramebuffers(1, &fbo);
+   for (unsigned mips = 0; mips < 2; mips++) {
+      p_glBindTexture(GL_TEXTURE_CUBE_MAP, tex[mips]);
+      for (unsigned f = 0; f < G21_CUBE_FACES; f++)
+         for (unsigned l = 0; l < (mips ? G21_RT_LEVELS : 1); l++)
+            p_glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, l, GL_RGBA, G21_RT_SIZE >> l,
+                           G21_RT_SIZE >> l, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+      p_glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      for (unsigned f = 0; f < G21_CUBE_FACES; f++) {
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                  GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, tex[mips], 0);
+         if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            printf("rtcube: face %u is not a render target\n", f);
+            return 0;
+         }
+         /* (a face's middle, which is sampled, is the rest's corner) */
+         paint_quarter(G21_RT_SIZE, cell_colour[f % G21_CELLS], black);
+         check_quarter(mips ? "rtcube mipmapped, face" : "rtcube face", f, G21_RT_SIZE,
+                       cell_colour[f % G21_CELLS], black);
+         paint_quarter(G21_RT_SIZE, cell_colour[f % G21_CELLS], cell_colour[f % G21_CELLS]);
+      }
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      p_glUseProgram(p);
+      p_glUniform1i(p_glGetUniformLocation(p, "s"), 0);
+      for (unsigned first = 0; first < G21_CUBE_FACES; first += G21_CELLS) {
+         for (unsigned k = 0; k < G21_CELLS && first + k < G21_CUBE_FACES; k++) {
+            const float *d = dir[first + k];
+
+            p_glUniform4f(p_glGetUniformLocation(p, "dir"), d[0], d[1], d[2], 0.0f);
+            p_glViewport(k * G21_CELL_PX, 0, G21_CELL_PX, G21_SIZE_PX);
+            draw_full();
+         }
+         for (unsigned k = 0; k < G21_CELLS && first + k < G21_CUBE_FACES; k++)
+            check_cell(mips ? "rtcube mipmapped, sampled" : "rtcube sampled", k,
+                       cell_colour[(first + k) % G21_CELLS]);
+      }
+      p_glUseProgram(0);
+      p_glViewport(0, 0, G21_SIZE_PX, G21_SIZE_PX);
+   }
+   return 1;
+}
+
+/* Every level of a mipmapped texture and of a cube map's faces uploaded, each texel its own colour,
+ * then drawn into with one point's worth at the origin and read back: the rest is as uploaded. (Over
+ * a GPU that draws nothing this still checks where the levels and faces lie.) */
+static unsigned char
+keep_channel(unsigned f, unsigned l, unsigned x, unsigned y, unsigned c)
+{
+   return (unsigned char)(c == 0 ? x * 4 + l : c == 1 ? y * 4 + f * 3 : (f * 7 + l) * 5 + x + y);
+}
+
+static int
+case_rtkeep(void)
+{
+   static const struct {
+      const char *name;
+      unsigned w, h, levels, faces;
+   } t[] = {{"64 x 64", 64, 64, 7, 1}, {"48 x 20", 48, 20, 6, 1}, {"cube", 32, 32, 6, G21_CUBE_FACES}};
+   static unsigned char up[G21_RT_SIZE * G21_RT_SIZE * G21_CHANNELS], px[sizeof(up)];
+   GLuint fbo;
+
+   p_glGenFramebuffers(1, &fbo);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glColor3f(1, 1, 1);
+   for (unsigned n = 0; n < sizeof(t) / sizeof(t[0]); n++) {
+      const GLenum bind = t[n].faces > 1 ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+      GLuint tex;
+
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      p_glGenTextures(1, &tex);
+      p_glBindTexture(bind, tex);
+      for (unsigned read = 0; read < 2; read++) {
+         for (unsigned i = 0; i < t[n].faces * t[n].levels; i++) {
+            const unsigned f = i / t[n].levels, l = i % t[n].levels;
+            const unsigned w = t[n].w >> l ? t[n].w >> l : 1, h = t[n].h >> l ? t[n].h >> l : 1;
+            const GLenum target = t[n].faces > 1 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : GL_TEXTURE_2D;
+            unsigned wrong = 0;
+
+            for (unsigned k = 0; k < w * h * G21_CHANNELS; k++)
+               up[k] = k % G21_CHANNELS == 3 ? G21_FULL
+                          : keep_channel(f, l, k / G21_CHANNELS % w, k / G21_CHANNELS / w, k % G21_CHANNELS);
+            if (!read) {
+               p_glTexImage2D(target, l, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, up);
+               continue;
+            }
+            p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, tex, l);
+            if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+               printf("rtkeep %s: level %u of face %u is not a render target\n", t[n].name, l, f);
+               return 0;
+            }
+            p_glViewport(0, 0, w, h);
+            p_glScissor(0, 0, 1, 1);
+            p_glBegin(GL_QUADS);
+            p_glVertex2f(-1, -1), p_glVertex2f(1, -1), p_glVertex2f(1, 1), p_glVertex2f(-1, 1);
+            p_glEnd();
+            p_glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            for (unsigned k = 1; k < w * h; k++)
+               wrong += memcmp(px + k * G21_CHANNELS, up + k * G21_CHANNELS, 3) != 0;
+            if (wrong) {
+               printf("rtkeep %s: level %u of face %u: %u of %u texels changed\n", t[n].name, l, f, wrong,
+                      w * h);
+               bad_cells++;
+            }
+         }
+      }
+   }
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, G21_SIZE_PX, G21_SIZE_PX);
+   return 1;
+}
+
 /* A framebuffer of a depth texture alone, as a shadow map is made: a quad a cell at its own depth, the
  * last cell the clear's, then sampled as depthtex does. */
 static int
@@ -2490,6 +3908,477 @@ case_depthonly(void)
 
       check_cell("depthonly", k, want);
    }
+   return 1;
+}
+
+/* Frames of more draws than a frame's memory holds, each with a texture state and a constant of its
+ * own; the last picture is the last frame's. */
+static int
+case_manydraws(void)
+{
+   GLuint p = program("#version 120\n"
+                      "uniform sampler2D s;\n"
+                      "uniform vec4 c;\n"
+                      "varying vec2 uv;\n"
+                      "void main() { gl_FragColor = texture2D(s, uv) * c; }\n");
+   static const float q[8] = {-1, -1, 1, -1, -1, 1, 1, 1};
+   const unsigned char white[G21_CHANNELS] = {G21_FULL, G21_FULL, G21_FULL, G21_FULL};
+   GLuint tex;
+
+   if (!p)
+      return 0;
+   p_glGenTextures(1, &tex);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glUseProgram(p);
+   p_glUniform1i(p_glGetUniformLocation(p, "s"), 0);
+   const GLint loc = p_glGetUniformLocation(p, "c");
+
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, q);
+   p_glEnableVertexAttribArray(0);
+   for (unsigned f = 0; f < G21_MANY_FRAMES; f++) {
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      for (unsigned i = 0; i < G21_MANY_DRAWS; i++) {
+         const unsigned k = i % G21_CELLS;
+         const unsigned char *c = cell_colour[(k + G21_MANY_FRAMES - 1 - f) % G21_CELLS];
+
+         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, i & 1 ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+         p_glUniform4f(loc, c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f, (float)i / G21_MANY_DRAWS);
+         p_glViewport(k * G21_CELL_PX, 0, G21_CELL_PX, G21_SIZE_PX);
+         p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      }
+      p_glFlush();
+   }
+   p_glViewport(0, 0, G21_SIZE_PX, G21_SIZE_PX);
+   p_glUseProgram(0);
+   check_cell_colours("manydraws");
+   return 1;
+}
+
+/* glEdgeFlag: an outline drawn by glPolygonMode leaves out the edges whose first vertex says so. Cell
+ * 1's quad has no bottom edge; cell 2's, beside it, has all four. */
+static int
+case_edgeflag(void)
+{
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glColor3f(1, 1, 1);
+   p_glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+   p_glBegin(GL_QUADS);
+   for (unsigned k = 1; k < G21_CELLS - 1; k++) {
+      const float l = cell_x(k, 0) + G21_EDGE_INSET, r = cell_x(k, 1) - G21_EDGE_INSET;
+
+      p_glEdgeFlag(k == 1 ? GL_FALSE : GL_TRUE);
+      p_glVertex2f(l, -G21_EDGE_Y);
+      p_glEdgeFlag(GL_TRUE);
+      p_glVertex2f(r, -G21_EDGE_Y), p_glVertex2f(r, G21_EDGE_Y), p_glVertex2f(l, G21_EDGE_Y);
+   }
+   p_glEnd();
+   p_glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+   p_glFinish();
+   for (unsigned k = 1; k < G21_CELLS - 1; k++) {
+      unsigned char px[G21_SIZE_PX][G21_CHANNELS];
+      unsigned lit[2] = {0, 0};
+
+      p_glReadPixels(k * G21_CELL_PX + G21_CELL_PX / 2, 0, 1, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      for (unsigned y = 0; y < G21_SIZE_PX; y++)
+         lit[y >= G21_SIZE_PX / 2] += px[y][0] > G21_FULL / 2;
+      if (lit[0] != (k == 1 ? 0u : 1u) || lit[1] != 1) {
+         printf("edgeflag cell %u: %u pixels of the bottom edge and %u of the top one\n", k, lit[0], lit[1]);
+         bad_cells++;
+      }
+   }
+   return 1;
+}
+
+/*
+ * Uniform arrays read at an index known only at run time. The picture is a grid of UARR_CELLS cells, cell
+ * i drawn by an index of its own; an element's red and green say which it is, blue which upload.
+ */
+#define UARR_GRID       16u /* cells a side */
+#define UARR_CELLS      (UARR_GRID * UARR_GRID)
+#define UARR_CELL_PX    (G21_SIZE_PX / UARR_GRID)
+#define UARR_VERTS      6u  /* a cell's */
+#define UARR_LEVEL(k)   ((k) * 16u + 8u)
+#define UARR_UPLOADS    4u
+#define UARR_UPLOAD_LEVEL(u) (40u + 50u * (u))
+#define UARR_TOLERANCE  1
+#define UARR_SOURCE     1600
+#define UARR_FLOATS_MAX (UARR_CELLS * 4)
+#define UARR_MANY_VEC4  70u /* uarrmany's arrays */
+#define UARR_MANY_FLOAT 90u
+#define UARR_MANY_MAT4  20u
+#define UARR_DRAWS      600u /* uarrdraws: draws a frame, each with an upload of its own */
+#define UARR_DRAWS_SIZE 65u
+
+struct uarr_vertex {
+   float pos[2], index;
+};
+
+static GLuint
+uarr_program(const char *what, const char *vs, const char *fs)
+{
+   GLuint p = p_glCreateProgram();
+   GLint ok = 0;
+   char log[512];
+
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   p_glBindAttribLocation(p, 0, "pos");
+   p_glBindAttribLocation(p, 1, "index");
+   p_glBindAttribLocation(p, 2, "bone");
+   p_glBindAttribLocation(p, 3, "weight");
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      p_glGetProgramInfoLog(p, sizeof(log), NULL, log);
+      printf("%s: link: %s\n", what, log);
+      return 0;
+   }
+   p_glUseProgram(p);
+   return p;
+}
+
+/* the cells' vertices, cell i with index at(i) */
+static void
+uarr_grid(struct uarr_vertex v[UARR_CELLS * UARR_VERTS], const float index[UARR_CELLS])
+{
+   static const unsigned char corner[UARR_VERTS][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+
+   for (unsigned i = 0; i < UARR_CELLS * UARR_VERTS; i++) {
+      const unsigned c = i / UARR_VERTS;
+
+      v[i].pos[0] = 2.0f * (c % UARR_GRID + corner[i % UARR_VERTS][0]) / UARR_GRID - 1.0f;
+      v[i].pos[1] = 2.0f * (c / UARR_GRID + corner[i % UARR_VERTS][1]) / UARR_GRID - 1.0f;
+      v[i].index = index[c];
+   }
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(*v), v[0].pos);
+   p_glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, sizeof(*v), &v[0].index);
+   p_glEnableVertexAttribArray(0);
+   p_glEnableVertexAttribArray(1);
+}
+
+static void
+uarr_values(float *e, unsigned n, unsigned upload)
+{
+   for (unsigned i = 0; i < n; i++) {
+      e[4 * i] = UARR_LEVEL(i % UARR_GRID) / 255.0f;
+      e[4 * i + 1] = UARR_LEVEL(i / UARR_GRID) / 255.0f;
+      e[4 * i + 2] = UARR_UPLOAD_LEVEL(upload) / 255.0f;
+      e[4 * i + 3] = 1.0f;
+   }
+}
+
+/* cell c's pixels against want; prints the first few that are wrong */
+static int
+uarr_cell(const char *what, const unsigned char *px, unsigned c, const unsigned want[3], unsigned *wrong)
+{
+   for (unsigned i = 0; i < UARR_CELL_PX * UARR_CELL_PX; i++) {
+      const unsigned x = c % UARR_GRID * UARR_CELL_PX + i % UARR_CELL_PX;
+      const unsigned y = c / UARR_GRID * UARR_CELL_PX + i / UARR_CELL_PX;
+      const unsigned char *g = px + (y * G21_SIZE_PX + x) * G21_CHANNELS;
+
+      if (abs(g[0] - (int)want[0]) <= UARR_TOLERANCE && abs(g[1] - (int)want[1]) <= UARR_TOLERANCE &&
+          abs(g[2] - (int)want[2]) <= UARR_TOLERANCE)
+         continue;
+      if ((*wrong)++ < 4)
+         printf("%s: cell %u: %u %u %u, not %u %u %u\n", what, c, g[0], g[1], g[2], want[0], want[1],
+                want[2]);
+      return 0;
+   }
+   return 1;
+}
+
+/* uarrN, uarrfsN: an array of N vec4s read by the vertex or the pixel program, every element; the even
+ * cells' draw and the odd ones' in one frame, with new values between them, over two frames */
+static int
+case_uarr(const char *what, unsigned n, int fragment)
+{
+   static struct uarr_vertex v[UARR_CELLS * UARR_VERTS];
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   static float e[UARR_FLOATS_MAX], index[UARR_CELLS];
+   static uint16_t half[2][UARR_CELLS / 2 * UARR_VERTS];
+   char vs[UARR_SOURCE], fs[UARR_SOURCE];
+   unsigned wrong = 0, n_half[2] = {0, 0};
+
+   if (!n || n > UARR_CELLS)
+      return 0;
+   snprintf(vs, sizeof(vs), "#version 120\nattribute vec2 pos;\nattribute float index;\nvarying vec4 c;\n"
+                            "%s"
+                            "void main() { gl_Position = vec4(pos, 0.0, 1.0); c = %s; }\n",
+            fragment ? "" : "uniform vec4 e[SIZE];\n", fragment ? "vec4(index)" : "e[int(index)]");
+   snprintf(fs, sizeof(fs), "#version 120\nvarying vec4 c;\n%s"
+                            "void main() { gl_FragColor = %s; }\n",
+            fragment ? "uniform vec4 e[SIZE];\n" : "", fragment ? "e[int(c.x + 0.5)]" : "c");
+   char *at = strstr(fragment ? fs : vs, "SIZE"), rest[UARR_SOURCE];
+
+   strcpy(rest, at + strlen("SIZE"));
+   snprintf(at, UARR_SOURCE - (at - (fragment ? fs : vs)), "%u%s", n, rest);
+   GLuint p = uarr_program(what, vs, fs);
+
+   if (!p)
+      return 0;
+   for (unsigned c = 0; c < UARR_CELLS; c++) {
+      index[c] = c % n;
+      for (unsigned k = 0; k < UARR_VERTS; k++)
+         half[c & 1][n_half[c & 1]++] = c * UARR_VERTS + k;
+   }
+   uarr_grid(v, index);
+   for (unsigned frame = 0; frame < UARR_UPLOADS / 2; frame++) {
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      for (unsigned k = 0; k < 2; k++) {
+         uarr_values(e, n, 2 * frame + k);
+         p_glUniform4fv(p_glGetUniformLocation(p, "e"), n, e);
+         p_glDrawElements(GL_TRIANGLES, n_half[k], GL_UNSIGNED_SHORT, half[k]);
+      }
+      p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      for (unsigned c = 0; c < UARR_CELLS; c++) {
+         const unsigned i = c % n;
+         const unsigned want[3] = {UARR_LEVEL(i % UARR_GRID), UARR_LEVEL(i / UARR_GRID),
+                                   UARR_UPLOAD_LEVEL(2 * frame + (c & 1))};
+
+         uarr_cell(what, px, c, want, &wrong);
+      }
+   }
+   printf("%s: %u of %u cells wrong\n", what, wrong, UARR_CELLS * UARR_UPLOADS / 2);
+   bad_cells += wrong != 0;
+   return 1;
+}
+
+/* uarrmany: arrays of vec4s, floats and matrices in one program, with uniforms of other kinds between them,
+ * one also read at constant indices */
+static int
+case_uarrmany(void)
+{
+   static const char *vs =
+      "#version 120\n"
+      "attribute vec2 pos;\nattribute float index;\nvarying vec4 c;\n"
+      "uniform vec4 first;\nuniform vec4 a[70];\nuniform vec4 middle;\nuniform float f[90];\n"
+      "uniform mat4 m[20];\nuniform vec4 last;\n"
+      "void main() {\n"
+      "   int i = int(index);\n"
+      "   int k = i - i / 20 * 20;\n"
+      "   gl_Position = vec4(pos, 0.0, 1.0);\n"
+      "   c = vec4(a[i - i / 70 * 70].x * first.x, f[i - i / 90 * 90] * middle.y, m[k][2].z * last.z, 1.0);\n"
+      "   c.x += a[0].y + a[69].z;\n"
+      "}\n";
+   static struct uarr_vertex v[UARR_CELLS * UARR_VERTS];
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   static float a[UARR_MANY_VEC4 * 4], f[UARR_MANY_FLOAT], m[UARR_MANY_MAT4 * 16], index[UARR_CELLS];
+   const GLuint p = uarr_program("uarrmany", vs, "#version 120\nvarying vec4 c;\n"
+                                                 "void main() { gl_FragColor = c; }\n");
+   unsigned wrong = 0;
+
+   if (!p)
+      return 0;
+   for (unsigned i = 0; i < UARR_MANY_VEC4; i++)
+      a[4 * i] = (100 + i) / 255.0f / 2;
+   a[1] = 20 / 255.0f;
+   a[4 * (UARR_MANY_VEC4 - 1) + 2] = 10 / 255.0f;
+   for (unsigned i = 0; i < UARR_MANY_FLOAT; i++)
+      f[i] = (50 + 2 * i) / 255.0f / 4;
+   for (unsigned i = 0; i < UARR_MANY_MAT4; i++)
+      m[16 * i + 10] = (30 + 11 * i) / 255.0f / 8;
+   p_glUniform4f(p_glGetUniformLocation(p, "first"), 2, 0, 0, 0);
+   p_glUniform4f(p_glGetUniformLocation(p, "middle"), 0, 4, 0, 0);
+   p_glUniform4f(p_glGetUniformLocation(p, "last"), 0, 0, 8, 0);
+   p_glUniform4fv(p_glGetUniformLocation(p, "a"), UARR_MANY_VEC4, a);
+   p_glUniform1fv(p_glGetUniformLocation(p, "f"), UARR_MANY_FLOAT, f);
+   p_glUniformMatrix4fv(p_glGetUniformLocation(p, "m"), UARR_MANY_MAT4, GL_FALSE, m);
+   for (unsigned c = 0; c < UARR_CELLS; c++)
+      index[c] = c;
+   uarr_grid(v, index);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, UARR_CELLS * UARR_VERTS);
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned c = 0; c < UARR_CELLS; c++) {
+      const unsigned want[3] = {130 + c % UARR_MANY_VEC4, 50 + 2 * (c % UARR_MANY_FLOAT),
+                                30 + 11 * (c % UARR_MANY_MAT4)};
+
+      uarr_cell("uarrmany", px, c, want, &wrong);
+   }
+   printf("uarrmany: %u of %u cells wrong\n", wrong, UARR_CELLS);
+   bad_cells += wrong != 0;
+   return 1;
+}
+
+/* uarrwildN: indices out of the array in the first cells. Their colours are nobody's promise, and are
+ * printed (one past the end reads the last element here), but the other cells must be right */
+static int
+case_uarrwild(const char *what, unsigned n)
+{
+   static const float wild[] = {-1.0f, -100.0f, -1e6f, -3e9f, 1e6f, 3e9f, 1e30f, -1e30f, 16384.0f, 4194304.0f};
+   const unsigned n_wild = sizeof(wild) / sizeof(wild[0]) + 3;
+   static struct uarr_vertex v[UARR_CELLS * UARR_VERTS];
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   static float e[UARR_FLOATS_MAX], index[UARR_CELLS];
+   char vs[UARR_SOURCE];
+   unsigned wrong = 0;
+
+   if (!n || n > UARR_CELLS)
+      return 0;
+   snprintf(vs, sizeof(vs), "#version 120\nattribute vec2 pos;\nattribute float index;\nvarying vec4 c;\n"
+                            "uniform vec4 e[%u];\n"
+                            "void main() { gl_Position = vec4(pos, 0.0, 1.0); c = e[int(index)]; }\n", n);
+   const GLuint p = uarr_program(what, vs, "#version 120\nvarying vec4 c;\n"
+                                           "void main() { gl_FragColor = c; }\n");
+
+   if (!p)
+      return 0;
+   for (unsigned c = 0; c < UARR_CELLS; c++)
+      index[c] = c < n_wild - 3 ? wild[c] : c == n_wild - 3 ? n : c == n_wild - 2 ? n + 1.0f
+                 : c == n_wild - 1 ? NAN : (float)(c % n);
+   uarr_grid(v, index);
+   uarr_values(e, n, 0);
+   p_glUniform4fv(p_glGetUniformLocation(p, "e"), n, e);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, UARR_CELLS * UARR_VERTS);
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned c = 0; c < UARR_CELLS; c++) {
+      const unsigned i = c % n;
+      const unsigned want[3] = {UARR_LEVEL(i % UARR_GRID), UARR_LEVEL(i / UARR_GRID), UARR_UPLOAD_LEVEL(0)};
+
+      if (c < n_wild) {
+         const unsigned char *g = px + c * UARR_CELL_PX * G21_CHANNELS;
+
+         printf("%s: index %g reads %u %u %u\n", what, index[c], g[0], g[1], g[2]);
+      } else {
+         uarr_cell(what, px, c, want, &wrong);
+      }
+   }
+   printf("%s: %u of the %u cells with an index in the array wrong\n", what, wrong, UARR_CELLS - n_wild);
+   bad_cells += wrong != 0;
+   return 1;
+}
+
+/* uarrdraws: UARR_DRAWS draws a frame, each of a cell and with values of its own (SGX_UMEM_CHUNKS=2: more than
+ * the driver's memory for them, which is then taken again while the frame goes on) */
+static int
+case_uarrdraws(void)
+{
+   static struct uarr_vertex v[UARR_CELLS * UARR_VERTS];
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   static float e[UARR_DRAWS_SIZE * 4], index[UARR_CELLS];
+   const GLuint p = uarr_program("uarrdraws",
+                                 "#version 120\nattribute vec2 pos;\nattribute float index;\nvarying vec4 c;\n"
+                                 "uniform vec4 e[65];\n"
+                                 "void main() { gl_Position = vec4(pos, 0.0, 1.0); c = e[int(index)]; }\n",
+                                 "#version 120\nvarying vec4 c;\nvoid main() { gl_FragColor = c; }\n");
+   unsigned wrong = 0;
+
+   if (!p)
+      return 0;
+   for (unsigned c = 0; c < UARR_CELLS; c++)
+      index[c] = c % UARR_DRAWS_SIZE;
+   uarr_grid(v, index);
+   for (unsigned frame = 0; frame < 3; frame++) {
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      for (unsigned d = 0; d < UARR_DRAWS; d++) {
+         for (unsigned i = 0; i < UARR_DRAWS_SIZE; i++) {
+            e[4 * i] = ((d + 7 * i) & 0xff) / 255.0f;
+            e[4 * i + 1] = (d >> 2) / 255.0f;
+            e[4 * i + 2] = (100 + frame) / 255.0f;
+         }
+         p_glUniform4fv(p_glGetUniformLocation(p, "e"), UARR_DRAWS_SIZE, e);
+         p_glDrawArrays(GL_TRIANGLES, d % UARR_CELLS * UARR_VERTS, UARR_VERTS);
+      }
+   }
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned c = 0; c < UARR_CELLS; c++) {
+      /* (the last draw of the cell) */
+      const unsigned d = (UARR_DRAWS - 1 - c) / UARR_CELLS * UARR_CELLS + c;
+      const unsigned want[3] = {(d + 7 * (c % UARR_DRAWS_SIZE)) & 0xff, d >> 2, 102};
+
+      uarr_cell("uarrdraws", px, c, want, &wrong);
+   }
+   printf("uarrdraws: %u of %u cells wrong\n", wrong, UARR_CELLS);
+   bad_cells += wrong != 0;
+   return 1;
+}
+
+/* skinN, rigidN: the time of a frame of SKIN_VERTS vertices moved by N bones of three rows each, four
+ * weighted bones a vertex or one, the bones new in each frame. Every bone moves its vertices to where they
+ * were, by a row of its own size, so the picture is one colour when all of it is right */
+#define SKIN_GRID       32u /* quads a side */
+#define SKIN_VERTS      (SKIN_GRID * SKIN_GRID * UARR_VERTS)
+#define SKIN_BONES_MAX  85u
+#define SKIN_WARMUP     8u
+#define SKIN_US         4e6
+#define SKIN_ROWS       3u
+
+static int
+case_skin(const char *what, unsigned bones, int weights)
+{
+   static const unsigned char corner[UARR_VERTS][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+   static float pos[SKIN_VERTS][3], bone[SKIN_VERTS][4], weight[SKIN_VERTS][4];
+   static float rows[SKIN_BONES_MAX * SKIN_ROWS][4];
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   char vs[UARR_SOURCE];
+   struct timespec a, b;
+   double us = 0.0;
+   unsigned f, wrong = 0;
+
+   if (!bones || bones > SKIN_BONES_MAX)
+      return 0;
+   snprintf(vs, sizeof(vs),
+            "#version 120\n"
+            "attribute vec3 pos;\nattribute vec4 bone;\nattribute vec4 weight;\nuniform vec4 rows[%u];\n"
+            "vec3 moved(float n) { int i = int(n) * 3; vec4 p = vec4(pos, 1.0);\n"
+            "   return vec3(dot(rows[i], p), dot(rows[i + 1], p), dot(rows[i + 2], p)); }\n"
+            "void main() { gl_Position = vec4(%s, 1.0); }\n",
+            bones * SKIN_ROWS,
+            weights ? "moved(bone.x) * weight.x + moved(bone.y) * weight.y + "
+                      "moved(bone.z) * weight.z + moved(bone.w) * weight.w"
+                    : "moved(bone.x)");
+   const GLuint p =
+      uarr_program(what, vs, "#version 120\nvoid main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n");
+
+   if (!p)
+      return 0;
+   for (unsigned i = 0; i < SKIN_VERTS; i++) {
+      const unsigned q = i / UARR_VERTS;
+
+      pos[i][0] = 2.0f * (q % SKIN_GRID + corner[i % UARR_VERTS][0]) / SKIN_GRID - 1.0f;
+      pos[i][1] = 2.0f * (q / SKIN_GRID + corner[i % UARR_VERTS][1]) / SKIN_GRID - 1.0f;
+      for (unsigned k = 0; k < 4; k++) {
+         bone[i][k] = (q * 7 + k * 5) % bones;
+         weight[i][k] = 0.1f + 0.1f * k;
+      }
+   }
+   p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, pos);
+   p_glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 0, bone);
+   p_glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, 0, weight);
+   p_glEnableVertexAttribArray(0);
+   p_glEnableVertexAttribArray(2);
+   if (weights)
+      p_glEnableVertexAttribArray(3);
+   p_glClearColor(1, 0, 0, 1);
+   for (f = 0; us < SKIN_US; f++) {
+      if (f == SKIN_WARMUP) {
+         p_glFinish();
+         clock_gettime(CLOCK_MONOTONIC, &a);
+      }
+      /* (z is 0 in every vertex: its column may change from frame to frame) */
+      for (unsigned i = 0; i < bones * SKIN_ROWS; i++)
+         for (unsigned k = 0; k < 4; k++)
+            rows[i][k] = k == 2 ? (float)(f * 13 + i) : k == i % SKIN_ROWS;
+      p_glUniform4fv(p_glGetUniformLocation(p, "rows"), bones * SKIN_ROWS, rows[0]);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(GL_TRIANGLES, 0, SKIN_VERTS);
+      p_glFinish();
+      if (f < SKIN_WARMUP)
+         continue;
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      us = (b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) / 1e3;
+   }
+   printf("%s: %.3f ms a frame of %u vertices over %u frames\n", what, us / 1e3 / (f - SKIN_WARMUP),
+          SKIN_VERTS, f - SKIN_WARMUP);
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned i = 0; i < G21_SIZE_PX * G21_SIZE_PX; i++)
+      wrong += px[i * G21_CHANNELS] != 0 || px[i * G21_CHANNELS + 1] != G21_FULL;
+   printf("%s: %u of %u pixels wrong\n", what, wrong, G21_SIZE_PX * G21_SIZE_PX);
+   bad_cells += wrong != 0;
    return 1;
 }
 
@@ -3415,7 +5304,7 @@ main(int argc, char **argv)
    unsigned w, h;
    GLenum err;
 
-   if (!context(!strcmp(c, "hfloat")))
+   if (!context(!strcmp(c, "hfloat") || !strncmp(c, "npot", 4)))
       return 2;
    if (!strcmp(c, "version"))
       ran = case_version();
@@ -3473,10 +5362,62 @@ main(int argc, char **argv)
       ran = case_facing(1);
    else if (!strcmp(c, "hfloat"))
       ran = case_hfloat();
+   else if (!strcmp(c, "npotseam"))
+      ran = case_npotseam();
+   else if (!strncmp(c, "npot", 4))
+      ran = case_npotcost(c);
    else if (!strcmp(c, "border"))
       ran = case_border();
    else if (!strcmp(c, "logicop"))
       ran = case_logicop();
+   else if (!strcmp(c, "rect") || !strcmp(c, "tex1d"))
+      ran = case_rect(c[0] == 't');
+   else if (!strcmp(c, "grad"))
+      ran = case_grad();
+   else if (!strcmp(c, "packed3d"))
+      ran = case_packed3d();
+   else if (!strcmp(c, "rtmip"))
+      ran = case_rtmip();
+   else if (!strcmp(c, "rtcube"))
+      ran = case_rtcube();
+   else if (!strcmp(c, "rtkeep"))
+      ran = case_rtkeep();
+   else if (!strcmp(c, "varyings"))
+      ran = case_varyings();
+   else if (!strcmp(c, "varyfit"))
+      ran = case_varyfit(-1);
+   else if (!strcmp(c, "varyfitback"))
+      ran = case_varyfit_twoside(0);
+   else if (!strcmp(c, "varyfitback1"))
+      ran = case_varyfit_twoside(1);
+   else if (!strcmp(c, "varyfitinterp"))
+      ran = case_varyfit_interp();
+   else if (!strcmp(c, "varyfitsprite"))
+      ran = case_varyfit_sprite();
+   else if (!strncmp(c, "varyfit", 7))
+      ran = case_varyfit(atoi(c + 7));
+   else if (!strcmp(c, "arbtemps"))
+      ran = case_arbtemps();
+   else if (!strcmp(c, "uarrmany"))
+      ran = case_uarrmany();
+   else if (!strcmp(c, "uarrdraws"))
+      ran = case_uarrdraws();
+   else if (!strncmp(c, "uarrwild", 8))
+      ran = case_uarrwild(c, atoi(c + 8));
+   else if (!strncmp(c, "uarrfs", 6))
+      ran = case_uarr(c, atoi(c + 6), 1);
+   else if (!strncmp(c, "uarr", 4))
+      ran = case_uarr(c, atoi(c + 4), 0);
+   else if (!strncmp(c, "skin", 4))
+      ran = case_skin(c, atoi(c + 4), 1);
+   else if (!strncmp(c, "rigid", 5))
+      ran = case_skin(c, atoi(c + 5), 0);
+   else if (!strcmp(c, "attribs"))
+      ran = case_attribs();
+   else if (!strcmp(c, "manydraws"))
+      ran = case_manydraws();
+   else if (!strcmp(c, "edgeflag"))
+      ran = case_edgeflag();
    else if (!strcmp(c, "stipple"))
       ran = case_stipple();
    else if (!strcmp(c, "tex3d"))
@@ -3499,7 +5440,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
-                      "hfloat border logicop tex3d polymode alphatest clipplane stipple pointcoord depthonly fborows keptcoord zlsread800x600 zlstime800x600 "
+                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps attribs uarr21 uarrfs21 uarrmany uarrwild65 uarrdraws skin21 rigid21 depthonly fborows manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord keptcoord zlsread800x600 zlstime800x600 "
                       "depthin depthin100x60 depthinsteady\n");
       return 2;
    }

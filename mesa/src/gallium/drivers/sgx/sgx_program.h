@@ -38,6 +38,9 @@ bool sgx_lower_npot_cube(struct nir_builder *b, struct nir_tex_instr *tex, void 
  * it can't.  For points it keeps the point size st's program writes, which
  * every other draw goes without.  poly_off: a variant adding the polygon
  * offset's constant term, z += units*r*w (lower_poly_offset) */
+/* gl_Color, gl_SecondaryColor, their back colours and gl_FogFragCoord */
+#define SGX_BUILTIN_VARYING_SLOTS 5u
+
 struct sgx_pipe_shader *sgx_vs_for(struct sgx_context *ctx,
                                    struct sgx_pipe_shader *vs,
                                    const struct sgx_pipe_shader *fs,

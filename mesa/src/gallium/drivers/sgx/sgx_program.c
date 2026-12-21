@@ -330,9 +330,11 @@ rewrite_int_as_float(nir_builder *b, nir_def *def, nir_def *f)
 
          for (unsigned c = 0; c < alu->def.num_components; c++)
             swz[c] = alu->src[0].swizzle[c];
-         b->cursor = nir_after_instr(u);
+         b->cursor = nir_before_instr(u);
          nir_def_rewrite_uses(&alu->def,
                               nir_swizzle(b, f, swz, alu->def.num_components));
+         /* (left for DCE: a pass over the instructions may be about to visit it) */
+         nir_src_rewrite(use, nir_undef(b, def->num_components, def->bit_size));
       } else {
          if (!i) {
             b->cursor = nir_after_instr(nir_def_instr(f));
@@ -727,7 +729,10 @@ lower_plane_handle(nir_builder *b, nir_tex_instr *tex, void *data)
 /*
  * SGX_VS_PROBE=1 (a store) or 2 (a load, then a store): every USSE2 vertex program begins with a
  * probe of memory access from a vertex task, in a buffer of the context's own: a page of guard
- * words, the page the probe uses, a page of guard words.
+ * words, the page the probe uses, a page of guard words. SGX_VS_PROBE=3: each vertex its own dword of
+ * that page (gl_VertexID's): what a vertex program with a uniform named VS_PROBE_STORE_NAME writes to
+ * its first varying is stored there too (the varyings have lost their own names by then), and an input
+ * named VS_PROBE_LOAD_NAME reads it (mesa/tests/sgx_gl21_544.c vsmem).
  */
 #define SGX_O1_PROBE_ENV    "SGX_O1_PROBE" /* hex: every pixel program also writes it to o1 */
 #define SGX_VS_PROBE_ENV    "SGX_VS_PROBE"
@@ -737,6 +742,9 @@ lower_plane_handle(nir_builder *b, nir_tex_instr *tex, void *data)
 #define VS_PROBE_SRC_BYTES  (VS_PROBE_PAGE_BYTES + VS_PROBE_PAGE_BYTES / 2u)
 #define VS_PROBE_GUARD      0xa5a5a5a5u
 #define VS_PROBE_LOADED     0x10ad5eedu /* what the CPU leaves for the load */
+#define VS_PROBE_STORE_NAME "vsp_store"
+#define VS_PROBE_LOAD_NAME  "vsp_load"
+#define VS_PROBE_VERTS      512u /* the page's first half, under VS_PROBE_SRC_BYTES: a power of two */
 
 static unsigned
 vs_probe_mode(void)
@@ -744,6 +752,56 @@ vs_probe_mode(void)
    const char *v = getenv(SGX_VS_PROBE_ENV);
 
    return v ? (unsigned)atoi(v) : 0;
+}
+
+/* the address of the vertex's dword; a vertex past VS_PROBE_VERTS wraps, inside the page */
+static nir_def *
+vs_probe_addr(nir_builder *b, uint32_t va)
+{
+   nir_def *id = nir_iand_imm(b, nir_load_vertex_id(b), VS_PROBE_VERTS - 1);
+
+   return nir_iadd_imm(b, nir_imul_imm(b, id, sizeof(uint32_t)), va);
+}
+
+/* SGX_VS_PROBE=3 (above), on the program's variables */
+static void
+vs_probe_each(nir_shader *nir, uint32_t va)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   bool stores = false;
+
+   nir_foreach_variable_with_modes (var, nir, nir_var_uniform)
+      stores |= var->name && !strcmp(var->name, VS_PROBE_STORE_NAME);
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+
+         if (in->intrinsic != nir_intrinsic_load_deref && in->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         const nir_variable *var = nir_intrinsic_get_var(in, 0);
+
+         if (!var)
+            continue;
+         if (in->intrinsic == nir_intrinsic_store_deref && var->data.mode == nir_var_shader_out &&
+             stores && var->data.location == VARYING_SLOT_VAR0) {
+            b.cursor = nir_after_instr(instr);
+            nir_store_global(&b, nir_channel(&b, in->src[1].ssa, 0), vs_probe_addr(&b, va),
+                             .align_mul = sizeof(uint32_t));
+         } else if (in->intrinsic == nir_intrinsic_load_deref &&
+                    var->data.mode == nir_var_shader_in && var->name &&
+                    !strcmp(var->name, VS_PROBE_LOAD_NAME)) {
+            b.cursor = nir_before_instr(instr);
+            /* (st's attributes are vec4s: the word in the first component) */
+            nir_def *word = nir_load_global(&b, 1, 32, vs_probe_addr(&b, va),
+                                            .align_mul = sizeof(uint32_t));
+
+            nir_def_replace(&in->def, nir_pad_vector_imm_int(&b, word, 0, in->def.num_components));
+         }
+      }
+   }
 }
 
 void
@@ -1975,10 +2033,32 @@ vary_trim_on(void)
    return !v || atoi(v) != 0;
 }
 
+/* what a varying's set may be shared with (sgx_varying.kind). A pixel task iterates them all alike (a flat one is
+ * equal at a primitive's vertices, a noperspective one is divided by its w), so this only keeps the
+ * layout ready for a form of the iterator that doesn't */
+#define VARY_KIND_ANY                0u
+#define VARY_KIND_VAL_SMOOTH         1u
+#define VARY_KIND_VAL_FLAT           2u
+#define VARY_KIND_VAL_NOPERSPECTIVE  3u
+#define VARY_KIND_CENTROID_FLAG      0x4u
+
+static uint8_t
+varying_kind(const nir_variable *var)
+{
+   const uint8_t kind = var->data.interpolation == INTERP_MODE_FLAT ? VARY_KIND_VAL_FLAT
+                        : var->data.interpolation == INTERP_MODE_NOPERSPECTIVE
+                           ? VARY_KIND_VAL_NOPERSPECTIVE
+                           : VARY_KIND_VAL_SMOOTH;
+
+   return var->data.centroid && kind != VARY_KIND_VAL_FLAT ? kind | VARY_KIND_CENTROID_FLAG : kind;
+}
+
+/* fit: the layout that fits a program past the pixel task's sets: the built-ins are as wide as what the
+ * pixel program reads of them, not four components each */
 static void
 assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
                      bool legacy_flat, bool narrow, bool quiet, bool pack_shared,
-                     bool colour_set)
+                     bool colour_set, bool fit)
 {
    nir_variable_mode mode = nir->info.stage == MESA_SHADER_VERTEX
                                ? nir_var_shader_out
@@ -2065,7 +2145,7 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
        * writes and the PDS iterates no more (jellyfish's vWorld.xyz and vFresnel.r: 10 of 13
        * components; sgx544-a31.md "Iterating fewer components"). The vertex program follows the
        * fragment program's layout (vs_for), so both stages agree */
-      if (pack_shared && nir->info.stage == MESA_SHADER_FRAGMENT && !legacy && !frac &&
+      if (pack_shared && nir->info.stage == MESA_SHADER_FRAGMENT && (!legacy || fit) && !frac &&
           rows == 1 && !glsl_type_is_array(var->type) && !glsl_type_is_matrix(t) &&
           !glsl_base_type_is_integer(glsl_get_base_type(t)) && vary_trim_on()) {
          nir_component_mask_t read = sgx_frag_input_comps_read(nir, var);
@@ -2113,6 +2193,7 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
       v->precision = var->data.precision;
       v->noperspective =
          var->data.interpolation == INTERP_MODE_NOPERSPECTIVE;
+      v->kind = fit ? varying_kind(var) : VARY_KIND_ANY;
       v->flat = (!legacy || legacy_flat) &&
                 nir->info.stage == MESA_SHADER_FRAGMENT &&
                 var->data.interpolation == INTERP_MODE_FLAT;
@@ -2147,6 +2228,7 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
       v->rows = 1;
       v->comps = 1;
       v->precision = GLSL_PRECISION_HIGH;
+      v->kind = fit ? VARY_KIND_VAL_NOPERSPECTIVE : VARY_KIND_ANY;
       if (set < SGX_MAX_SETS)
          vary->set_comps[set] = MAX2(vary->set_comps[set], 1);
    }
@@ -2190,6 +2272,29 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
    vary->point_size = sprite || psize;
 }
 
+/* more than an SGX544 pixel task iterates, gl_FragCoord (frag_coord) one of its iterations */
+static bool
+past_pixel_sets(const struct sgx_varyings *vary, bool frag_coord)
+{
+   return vary->overflow || sgx_varying_sets_used(vary) + frag_coord > SGX2_PIXEL_SETS_MAX;
+}
+
+/* A USSE2 vertex program on its own: its draws' programs are made for the pixel program's layout, of what that
+ * reads. The one made at first only has to compile, so it leaves out the last varyings past the sets */
+static void
+drop_varyings(struct sgx_varyings *vary)
+{
+   while (past_pixel_sets(vary, false) && vary->n) {
+      unsigned k = vary->n - 1;
+
+      if (k && !strcmp(vary->v[k].name, SGX_NOPERSPECTIVE_W))
+         k--;
+      memmove(&vary->v[k], &vary->v[k + 1], (vary->n - k - 1) * sizeof(vary->v[0]));
+      vary->n--;
+      vary->overflow = !sgx_pack_varyings(vary, true);
+   }
+}
+
 /* Integers at full width first; only if that layout runs past the ten sets
  * do ES lowp/mediump integers narrow to one F32 dword each (ES allows it: a
  * program that would not link otherwise).  full_width: never narrow (a
@@ -2218,16 +2323,45 @@ assign_varyings(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
       saved[n].precision = var->data.precision;
       n++;
    }
-   assign_varyings_pass(nir, vary, sprite, legacy_flat, false, !full_width,
-                        pack_shared, colour_set);
-   if (!vary->overflow || full_width)
+   const bool own_vertex = pack_shared && nir->info.stage == MESA_SHADER_VERTEX;
+   const bool may_fit = pack_shared && nir->info.stage == MESA_SHADER_FRAGMENT;
+   nir_variable *pos = may_fit ? nir_find_variable_with_location(nir, mode, VARYING_SLOT_POS) : NULL;
+   const bool frag_coord = pos && frag_input_used(nir, pos);
+
+   assign_varyings_pass(nir, vary, sprite, legacy_flat, false, !full_width || pack_shared,
+                        pack_shared, colour_set, false);
+   if (own_vertex)
+      drop_varyings(vary);
+   if (may_fit ? !past_pixel_sets(vary, frag_coord) : !vary->overflow || full_width)
       return;
-   for (unsigned i = 0; i < n; i++) {
-      saved[i].var->name = saved[i].name;
-      saved[i].var->data.precision = saved[i].precision;
+   if (may_fit) {
+      /* (a two-sided colour is chosen as a vec4, whatever is read of the result) */
+      bool progress;
+
+      do {
+         progress = false;
+         NIR_PASS(progress, nir, nir_opt_shrink_vectors, true);
+         NIR_PASS(progress, nir, nir_opt_dce);
+      } while (progress);
    }
-   assign_varyings_pass(nir, vary, sprite, legacy_flat, true, false,
-                        pack_shared, colour_set);
+   for (unsigned narrow = may_fit ? 0 : 1; narrow < 2; narrow++) {
+      if (narrow && full_width)
+         break;
+      for (unsigned i = 0; i < n; i++) {
+         saved[i].var->name = saved[i].name;
+         saved[i].var->data.precision = saved[i].precision;
+      }
+      assign_varyings_pass(nir, vary, sprite, legacy_flat, narrow, !narrow && !full_width, pack_shared,
+                           colour_set, may_fit);
+      /* (sgx_pack_varyings lets sampled coordinates share a set past eight, not past seven) */
+      if (may_fit && !vary->overflow && past_pixel_sets(vary, frag_coord)) {
+         for (unsigned i = 0; i < vary->n; i++)
+            vary->v[i].coord = false;
+         vary->overflow = !sgx_pack_varyings(vary, true);
+      }
+      if (!vary->overflow)
+         return;
+   }
 }
 
 /* the same sets for the same varyings (the stages' precisions may differ) */
@@ -2610,6 +2744,25 @@ layout_first_free(void *data, enum sgx_layout_kind kind)
       }
    }
    return next;
+}
+
+/* A rectangle texture's read with gradients: its coordinate, and so its gradients, count texels, which
+ * nir_lower_tex's lower_txd would multiply by the size again. Its one level leaves the lod to choose
+ * the filter alone. */
+static bool
+lower_rect_txd(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->op != nir_texop_txd || tex->sampler_dim != GLSL_SAMPLER_DIM_RECT)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *dx = nir_steal_tex_src(tex, nir_tex_src_ddx);
+   nir_def *dy = nir_steal_tex_src(tex, nir_tex_src_ddy);
+   nir_def *rho2 = nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy));
+
+   /* log2(sqrt(rho2)) */
+   nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_fmul_imm(b, nir_flog2(b, rho2), 0.5));
+   tex->op = nir_texop_txl;
+   return true;
 }
 
 /* A projected sample on a unit the shader filters or wraps itself
@@ -5391,6 +5544,7 @@ lower_offset_level(nir_builder *b, nir_tex_instr *tex, nir_def *lod, bool lin)
 struct lod_ctl_data {
    uint32_t lod_ctl;
    const struct sgx_pipe_shader *so;
+   const struct sgx_level_reads *level_reads; /* a USSE2 program's units (sgx_lower_level_reads), or NULL */
 };
 
 static bool
@@ -5504,10 +5658,53 @@ lower_lod_ctl(nir_builder *b, nir_tex_instr *tex, void *data)
    }
    tex->op = nir_texop_txl;
    nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
+   /* (the state is taken once a quad, so a LOD that changes inside one is left to the sampler: the
+    * wrapped edge is then as the sampler reads it) */
+   if (lcd->level_reads && lcd->level_reads[tex->texture_index].levels && (vertex || quad_same))
+      tex->backend_flags |= SGX_TEX_LEVEL_READ;
    if (so->npot >> tex->texture_index & 1)
       npot_levels(b, tex, lod, quad_same, so);
    else if (so->ofs >> tex->texture_index & 1)
       lower_offset_level(b, tex, lod, so->ofs_lin >> tex->texture_index & 1);
+   return true;
+}
+
+/* A USSE2 program has no driver constants. Those of its textures are the draw's, as immediates: the
+ * first level's size (SGX_K_TEXSIZE: a rectangle texture's coordinates are divided by it, and a
+ * gradient's level of detail follows from it), from the T1 word that is in the program's key, and the
+ * sampler's bias and clamps (SGX_K_LOD) of the units read a level at a time. (A program tried at its
+ * creation has no textures yet: a size of 1) */
+static bool
+fold_tex_consts(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const struct sgx_usse2_spec *spec = data;
+   nir_def *v[NIR_MAX_VEC_COMPONENTS];
+
+   if (in->intrinsic != nir_intrinsic_load_uniform || !nir_src_is_const(in->src[0]) ||
+       in->def.bit_size != 32)
+      return false;
+   const unsigned k = nir_intrinsic_base(in) + nir_src_as_uint(in->src[0]);
+   const bool size = k >= SGX_K_TEXSIZE && k < SGX_K_TEXSIZE + 2 * SGX_K_TEXSIZE_UNITS;
+   const bool lod = k >= SGX_K_LOD && k < SGX_K_LOD + SGX_SPEC_LOD_WORDS * SGX_K_LOD_UNITS;
+   const unsigned first = size ? (k - SGX_K_TEXSIZE) / 2 : (k - SGX_K_LOD) / SGX_SPEC_LOD_WORDS;
+
+   if ((!size && !lod) || (lod && !spec->level_reads[first].levels) ||
+       (size && spec->specialised && !(spec->tex_mask >> first & 1)))
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   for (unsigned c = 0; c < in->def.num_components; c++) {
+      const unsigned i = k + c - (size ? SGX_K_TEXSIZE : SGX_K_LOD);
+
+      if (size) {
+         const uint32_t t1 = spec->tex[i / 2][SGX544_TEX_SIZE_WORD];
+
+         v[c] = nir_imm_float(b, (i % 2 ? FIELD_GET(SGX544_T1_HEIGHT_MASK, t1)
+                                        : FIELD_GET(SGX544_T1_WIDTH_MASK, t1)) + 1.0f);
+      } else {
+         v[c] = nir_imm_float(b, spec->lod[i / SGX_SPEC_LOD_WORDS][i % SGX_SPEC_LOD_WORDS]);
+      }
+   }
+   nir_def_replace(&in->def, nir_vec(b, v, in->def.num_components));
    return true;
 }
 
@@ -6155,7 +6352,7 @@ shape_u32(uint64_t h, uint32_t v)
 static bool
 tex_bases_fill(struct sgx_shader *out, const uint32_t (*tex)[SGX_DEP_TEX_WORDS])
 {
-   uint32_t placed = out->tex_base_units;
+   uint32_t placed = out->tex_base_units | out->tex_own_units;
 
    for (unsigned k = 0; k < out->n_tex_base; k++)
       if (!sgx_spec_limm_rewrite(&out->code[out->tex_base[k].word], 0,
@@ -6220,6 +6417,7 @@ spec_shape(const struct sgx_shader *out)
    h = shape_bytes(h, out->dep_read_unit, sizeof(out->dep_read_unit));
    /* where the addresses of the others are in the words (spec_patch_apply writes them there) */
    h = shape_u32(h, out->tex_base_units);
+   h = shape_u32(h, out->tex_own_units);
    for (unsigned k = 0; k < out->n_tex_base; k++) {
       h = shape_u32(h, out->tex_base[k].word);
       h = shape_u32(h, out->tex_base[k].unit);
@@ -6273,8 +6471,9 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    uint32_t old_code = so->prog.code;
 
    if (why) {
-      fprintf(stderr, "sgx: %s shader: not drawn on this core yet: %s\n",
-              vertex ? "vertex" : "fragment", why);
+      if (!so->umem_may_help)
+         fprintf(stderr, "sgx: %s shader: not drawn on this core yet: %s\n",
+                 vertex ? "vertex" : "fragment", why);
       return false;
    }
    if (ctx->usse2_capture) {
@@ -6305,6 +6504,7 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    so->spec.uniform_folded = out->uniform_folded;
    so->spec.shape = spec_shape(out);
    so->spec.tex_read = out->dep_tex_read;
+   so->spec.tex_own = out->tex_own_units;
    memset(&so->prog, 0, sizeof(so->prog));
    simple_mtx_lock(&screen->lock);
    sgxws_code_free(ctx->hw, old_code);
@@ -6689,6 +6889,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    struct sgx_shader out;
    struct prog_info info = {0};
    bool vertex = nir->info.stage == MESA_SHADER_VERTEX;
+   if (vertex && vs_probe_mode() == SGX_VS_PROBE_EACH && sgxws_bo_valid(&ctx->vs_probe_bo))
+      vs_probe_each(nir, ctx->vs_probe_bo.va + VS_PROBE_DST_BYTES);
    /* the other way round (SGX_DEBUG=nicheck): no diagnostics or dumps */
    bool quiet = native_ints != SGX_INTS_SCREEN;
    bool screen_ints = screen->base.shader_caps[nir->info.stage].integers != 0;
@@ -6743,6 +6945,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    /* uniform block n's address in constant SGX_K_UBO + n (fill_consts) */
    if (nir->info.num_ubos)
       opts.ubo_base_k = SGX_K_UBO;
+   if (so->umem)
+      opts.ubo_base_k = so->umem->k;
    if (vtx_fmt) {
       memcpy(opts.vtx_fmt, vtx_fmt, sizeof(opts.vtx_fmt));
       memcpy(so->vtx_fmt, vtx_fmt, sizeof(so->vtx_fmt));
@@ -6818,6 +7022,14 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, rescale_uniform,
             nir_metadata_control_flow, NULL);
    {
+      /* a read with gradients (GL_ARB_shader_texture_lod): a USSE2 smp has no known form for one, so
+       * its lod is worked out from them, before the passes below ask for the lod */
+      if (opts.usse2) {
+         const nir_lower_tex_options txd = {.lower_txd = true};
+
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_rect_txd, nir_metadata_control_flow, NULL);
+         NIR_PASS(_, nir, nir_lower_tex, &txd);
+      }
       /* a 1D texture is a 2D one a texel high (sgx_resource): its samples
        * become 2D ones on that row, dependent, so a projected one is divided
        * here and takes its LOD from lower_dep_lod; a rectangle texture's
@@ -6920,8 +7132,19 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                nir_metadata_control_flow, &es2_mag);
    /* a sampler's LOD bias and clamps, and on the other units the dependent
     * samples' LOD from derivatives */
-   if (lod_ctl) {
-      struct lod_ctl_data lcd = {lod_ctl, so};
+   if (opts.usse2) {
+      /* (a USSE2 program's are its draw's, for the units it reads a level at a time) */
+      struct lod_ctl_data lcd = {0, so, ctx->usse2_spec.level_reads};
+
+      for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
+         if (ctx->usse2_spec.level_reads[u].levels)
+            lcd.lod_ctl |= BITFIELD_BIT(u);
+      if (lcd.lod_ctl) {
+         nir_divergence_analysis(nir);
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_lod_ctl, nir_metadata_control_flow, &lcd);
+      }
+   } else if (lod_ctl) {
+      struct lod_ctl_data lcd = {lod_ctl, so, NULL};
 
       nir_divergence_analysis(nir);
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_lod_ctl,
@@ -6987,6 +7210,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, lower_tex_state_room);
    }
+   if (opts.usse2)
+      NIR_PASS(_, nir, sgx_lower_level_reads, ctx->usse2_spec.level_reads, SGX_SPEC_TEX_UNITS);
    /* a shadow compare is the sampler's: the sample marked SGX_TEX_PCF (the
     * compiler's .pcf), its reference clamped where GL clamps it, the view's
     * swizzle on the result; then a LINEAR sampler's four taps.  After
@@ -7015,6 +7240,9 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    /* (a vertex program's sizes from its own units, fill_consts) */
    NIR_PASS(_, nir, nir_shader_instructions_pass, lower_txs,
             nir_metadata_control_flow, &opts.native_integers);
+   if (opts.usse2)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_tex_consts, nir_metadata_control_flow,
+               (void *)&ctx->usse2_spec);
    if (vertex) {
       struct vertex_id_data vid = {.ints = opts.native_integers};
 
@@ -7345,6 +7573,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          }
          opts.dep_tex_mask = ctx->usse2_spec.tex_mask;
          opts.dep_tex_words = (const uint32_t(*)[SGX_DEP_TEX_WORDS])ctx->usse2_spec.tex;
+         opts.level_reads = ctx->usse2_spec.level_reads;
       }
       opts.f16 = opts.fs_mediump = false;
       opts.f16_samples = opts.dep_f16_samples = false;
@@ -7378,7 +7607,7 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    const bool hit = cached && sgx_disk_cache_load(screen, key, &out);
 
    if (!hit && sgx_compile(nir, &opts, &vary, &out)) {
-      if (!quiet)
+      if (!quiet && !so->umem_may_help)
          fprintf(stderr, "sgx: %s shader did not compile:\n%s\n",
                  vertex ? "vertex" : "fragment", out.log ? out.log : "");
       sgx_shader_free(&out);
@@ -8147,6 +8376,32 @@ spec_depth_words(const struct sgx_usse2_spec *spec, uint32_t *w)
    return n;
 }
 
+/* the units read a level at a time: each one's level count, its last level's place, its magnification's
+ * limit (the rest follows from its texture words) and its LOD's bias and clamps */
+#define SGX_SPEC_LEVEL_WORDS  (3u + SGX_SPEC_LOD_WORDS)
+#define SGX_SPEC_LEVELS_WORDS (1u + SGX_SPEC_TEX_UNITS * SGX_SPEC_LEVEL_WORDS)
+
+static unsigned
+spec_level_words(const struct sgx_usse2_spec *spec, uint32_t *w)
+{
+   unsigned n = 1;
+
+   w[0] = 0;
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
+      const struct sgx_level_reads *r = &spec->level_reads[u];
+
+      if (!r->levels)
+         continue;
+      w[0] |= BITFIELD_BIT(u);
+      w[n++] = r->levels;
+      w[n++] = r->at[r->levels - 1];
+      w[n++] = r->mag_half;
+      for (unsigned k = 0; k < SGX_SPEC_LOD_WORDS; k++)
+         w[n++] = fui(spec->lod[u][k]);
+   }
+   return n;
+}
+
 /* the 3D textures' words: their units, then each one's size and state */
 #define SGX_SPEC_SLICE_WORDS  (SGX_SLICE_AXES * 2u + 10u)
 #define SGX_SPEC_SLICES_WORDS (1u + SGX_SPEC_TEX_UNITS * SGX_SPEC_SLICE_WORDS)
@@ -8234,6 +8489,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
    n_key += spec_depth_words(spec, key + n_key);
    n_key += spec_border_words(spec, key + n_key);
    n_key += spec_slices_words(spec, key + n_key);
+   n_key += spec_level_words(spec, key + n_key);
    return n_key;
 }
 
@@ -8248,6 +8504,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
  * the new base goes to its sa words and to the program's key, so the program is kept as it is.
  * The units past the sa registers' room, and a vertex program's, have T2 in a limm: the new base is
  * written there, in the kept words (words544), which the caller uploads (words_stale).
+ * A unit whose address the program makes (sgx_shader.tex_own_units) is left: a new program.
  * The number of units rebased in sa.
  */
 static unsigned
@@ -8266,7 +8523,8 @@ spec_rebase_textures(struct sgx_pipe_shader *so, const uint32_t *key)
       for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
          others_same &= w == SGX544_TEX_BASE_WORD || key[words + w] == so->spec.key[words + w];
       pos = words + SGX_SPEC_TEX_WORDS;
-      if (!others_same || key[base] == so->spec.key[base])
+      if (!others_same || key[base] == so->spec.key[base] ||
+          (so->spec.tex_own >> u & 1))
          continue;
       bool in_sa = false;
 
@@ -8302,7 +8560,8 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
 {
    uint32_t shape[SGX_SPEC_TEX_UNITS * (SPEC_KEY_TEX_MASK_WORDS + SGX_SPEC_TEX_WORDS) +
                   SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS +
-                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS + SGX_SPEC_SLICES_WORDS];
+                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS + SGX_SPEC_SLICES_WORDS +
+                  SGX_SPEC_LEVELS_WORDS];
    const uint32_t used = so->nir ? so->nir->info.textures_used[0] : 0;
    unsigned n = 0;
 
@@ -8348,6 +8607,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
    n += spec_depth_words(spec, shape + n);
    n += spec_border_words(spec, shape + n);
    n += spec_slices_words(spec, shape + n);
+   n += spec_level_words(spec, shape + n);
    return XXH64(shape, n * sizeof(*shape), 0);
 }
 
@@ -8664,6 +8924,23 @@ sgx544_border(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
       spec->border_size[unit][0] = u_minify(v->texture->width0, first);
       spec->border_size[unit][1] = u_minify(v->texture->height0, first);
    }
+}
+
+/* unit u's levels, if the program has to read its mipmap a level at a time, and its sampler's LOD */
+static void
+spec_level_reads(const struct pipe_sampler_view *v, const struct pipe_sampler_state *ss, unsigned u,
+                 struct sgx_usse2_spec *spec)
+{
+   const float top = v->u.tex.last_level - v->u.tex.first_level;
+   const float least = CLAMP(ss->min_lod, 0.0f, top);
+
+   if (u >= MIN2(SGX_K_LOD_UNITS, SGX_K_TEXSIZE_UNITS) ||
+       FIELD_GET(SGX544_T1_LAYOUT_MASK, spec->tex[u][1]) != SGX544_T1_LAYOUT_VAL_2D ||
+       !sgx544_tex_level_reads(v, ss, &spec->level_reads[u]))
+      return;
+   spec->lod[u][0] = ss->lod_bias;
+   spec->lod[u][1] = least;
+   spec->lod[u][2] = CLAMP(ss->max_lod, least, top);
 }
 
 /* the 3D textures of a USSE2 pixel program's draw (one that can't be sampled is left out, and the
@@ -9102,12 +9379,17 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                  struct sgx_pipe_shader **chosen)
 {
    const mesa_shader_stage stage = so->nir->info.stage;
-   const uint32_t *cb = (const uint32_t *)sgx_draw_constants(ctx, stage);
-   const struct pipe_constant_buffer *cbuf = &ctx->constants[stage];
-   unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
+   unsigned avail;
+   const uint32_t *cb = sgx_umem_constants(ctx, so, &avail);
+
+   if (so->umem && !cb) {
+      SGX_DBG(DRAW, "SGX544: no memory for a program's uniform arrays\n");
+      return false;
+   }
    uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * (1 + SGX_SPEC_TEX_WORDS) +
                  SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS +
-                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS + SGX_SPEC_SLICES_WORDS];
+                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS + SGX_SPEC_SLICES_WORDS +
+                  SGX_SPEC_LEVELS_WORDS];
    unsigned n_key = 0;
    struct sgx_usse2_spec spec = {.values = cb, .n_values = avail, .specialised = true,
                                  .no_uniform_fold = so->spec.no_uniform_fold};
@@ -9209,6 +9491,10 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 
          if ((used >> u & 1) && sgx544_stage_unit_words(ctx, stage, u, spec.tex[u], &why)) {
             spec.tex_mask |= 1u << u;
+            if (!ctx->knobs.no_level_reads)
+               spec_level_reads((stage == MESA_SHADER_VERTEX ? ctx->vs_views : ctx->views)[u],
+                                (stage == MESA_SHADER_VERTEX ? ctx->vs_samplers : ctx->samplers)[u], u,
+                                &spec);
             /* the dependent read's state words are tried with another T0 or T3 while their
              * form is settled on the hardware (a stock program's dependent state has T3 3e000000
              * and no filter bits in T0; sgx544-a31.md "dependent reads") */
@@ -9416,16 +9702,56 @@ sgx_usse2_hoist_values(struct sgx_context *ctx, struct sgx_pipe_shader *so)
 {
    if (!so->n_hoist544)
       return;
-   const mesa_shader_stage stage = so->nir->info.stage;
-   const uint32_t *cb = (const uint32_t *)sgx_draw_constants(ctx, stage);
-   const struct pipe_constant_buffer *cbuf = &ctx->constants[stage];
-   unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
+   unsigned avail;
+   const uint32_t *cb = sgx_umem_values(ctx, so, &avail);
    uint32_t vals[SGX_HOIST_NODES_MAX];
 
    sgx_hoist_eval(so->hoist544, so->n_hoist544, cb, avail, vals);
    for (unsigned k = 0; k < so->prog.n_xsa544; k++)
       if (so->xsa544_node[k] >= 0 && (unsigned)so->xsa544_node[k] < so->n_hoist544)
          so->prog.xsa544[k] = vals[so->xsa544_node[k]];
+}
+
+/* A USSE2 shader's first compile. The arrays it reads at an index are in memory (sgx_umem.h) when they
+ * are larger than a few selects are worth. A shader that has no program that way is tried with other
+ * sizes of them there, and with none. SGX_UNIFORM_MEM says otherwise */
+static bool
+compile_with_arrays(struct sgx_context *ctx, struct sgx_pipe_shader *so)
+{
+   static const int by_size[] = {SGX_UMEM_SLOTS_KEPT, SGX_UNIFORM_LADDER_SLOTS_MAX, 0, SGX_UMEM_NEVER};
+   static const int when_needed[] = {SGX_UMEM_NEVER, SGX_UNIFORM_LADDER_SLOTS_MAX, 0};
+   const int mode = sgx_umem_mode();
+   const int *limit = mode == SGX_UMEM_DEFAULT ? by_size : mode == SGX_UMEM_WHEN_NEEDED ? when_needed : &mode;
+   const unsigned n = mode == SGX_UMEM_DEFAULT       ? ARRAY_SIZE(by_size)
+                      : mode == SGX_UMEM_WHEN_NEEDED ? ARRAY_SIZE(when_needed)
+                                                     : 1;
+   const bool again = n > 1 && sgx_umem_indexed(so);
+   nir_shader *st = again ? nir_shader_clone(NULL, so->nir) : NULL;
+   bool ok = false, kept = false; /* kept: tried with no array in memory */
+
+   so->umem_may_help = again;
+   for (unsigned k = 0; !ok && k < (again ? n : 1); k++) {
+      if (k) {
+         /* (the copies' bookkeeping, so->umem, is the shader's child) */
+         ralloc_free(so->nir);
+         so->nir = nir_shader_clone(NULL, st);
+         so->umem = NULL;
+      }
+      if (limit[k] < 0 || !sgx_umem_move(so, limit[k])) {
+         if (kept)
+            continue;
+         kept = true;
+      }
+      ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0, 0, 0,
+                          false, false);
+   }
+   ralloc_free(st);
+   so->umem_may_help = false;
+   /* (once more for the messages kept back) */
+   if (!ok && again)
+      ok = compile_shader(ctx, so, so->nir, NULL, 0, 0, NULL, 0, NULL, false, 0, NULL, 0, 0, 0, 0,
+                          false, false);
+   return ok;
 }
 
 static void sgx_delete_shader_state(struct pipe_context *pctx, void *hwcso);
@@ -9453,6 +9779,7 @@ sgx_create_shader_state(struct pipe_context *pctx,
    /* a host-tiled core: the draw module runs the vertex shader on the CPU,
     * and the pixel program is a fixed one (sgx_draw530.c) */
    bool host_tiled = sgx_screen(pctx->screen)->core->host_tiled;
+   const bool usse2 = sgx_screen(pctx->screen)->core->usse == SGX_USSE2;
 
    if (host_tiled && nir->info.stage == MESA_SHADER_VERTEX) {
       so->ht_nir = nir_shader_clone(NULL, nir);
@@ -9493,8 +9820,12 @@ sgx_create_shader_state(struct pipe_context *pctx,
          sgx_delete_shader_state(pctx, so);
          return NULL;
       }
-      bool ok = compile_shader(ctx, so, nir, NULL, 0, 0, NULL, 0, NULL, false,
-                               0, NULL, 0, 0, 0, 0, false, false);
+      bool ok = usse2 && sgx_umem_mode() != SGX_UMEM_NEVER
+                   ? compile_with_arrays(ctx, so)
+                   : compile_shader(ctx, so, nir, NULL, 0, 0, NULL, 0, NULL, false,
+                                    0, NULL, 0, 0, 0, 0, false, false);
+
+      nir = so->nir;
 
       /* more inputs than the pixel program's DOUTIs: the samples dependent
        * (the program samples them; no DOUTI each), the variants too */
@@ -9523,6 +9854,23 @@ sgx_create_shader_state(struct pipe_context *pctx,
                   "them out (a full-width integer's take two), where its ten texture "
                   "coordinate sets hold 40", comps);
          /* (st frees it) */
+         ((struct pipe_shader_state *)cso)->error_message = strdup(msg);
+         sgx_delete_shader_state(pctx, so);
+         return NULL;
+      }
+      /* USSE2: a program the linker let through for its built-ins (SGX_BUILTIN_VARYING_SLOTS) that needs
+       * more sets than there are */
+      const unsigned slots = util_bitcount64(nir->info.inputs_read &
+                                             ~(VARYING_BIT_POS | VARYING_BIT_FACE | VARYING_BIT_PNTC));
+      if (!ok && usse2 && nir->info.stage == MESA_SHADER_FRAGMENT && slots > SGX2_PIXEL_SETS_MAX &&
+          so->vary && cso->report_compile_error &&
+          past_pixel_sets(so->vary, nir->info.inputs_read & VARYING_BIT_POS)) {
+         char msg[160];
+
+         snprintf(msg, sizeof(msg),
+                  "too many varyings for the SGX544: %u sets of four components as it lays them out, "
+                  "where its pixel program iterates %u, gl_FragCoord's among them",
+                  sgx_varying_sets_used(so->vary), SGX2_PIXEL_SETS_MAX);
          ((struct pipe_shader_state *)cso)->error_message = strdup(msg);
          sgx_delete_shader_state(pctx, so);
          return NULL;

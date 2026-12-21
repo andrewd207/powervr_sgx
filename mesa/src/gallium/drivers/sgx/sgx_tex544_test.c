@@ -10,6 +10,7 @@
  * level offsets of a 16 x 16 and a 32 x 32 RGBA8888 chain, ETC1's swapped
  * halves, and T0 to T3 of the scenes whose words the round quotes.
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1141,6 +1142,164 @@ test_depth_copies(void)
    }
 }
 
+/* ---- a mipmap's wrapped edge (sgx544_tex_level_reads) ---- */
+
+#define SEAM_LEVELS_MAX  8u
+#define SEAM_STEPS       16u    /* coordinates a texel */
+#define SEAM_TOLERANCE   5.0f   /* of 255: the sampler's weights are in 64ths */
+
+/* one axis of the sampler's LINEAR filter: texels i0 and i1 and the second one's weight. clamps: the
+ * fault measured with mipmaps, texel i1 not wrapped past a REPEAT axis whose size is no power of two */
+static void
+seam_taps(unsigned wrap, float c, unsigned n, bool clamps, unsigned *i0, unsigned *i1, float *weight)
+{
+   const float p = (wrap == SGX544_T0_WRAP_VAL_REPEAT ? c - floorf(c) : CLAMP(c, 0.0f, 1.0f)) * n - 0.5f;
+   const int k = (int)floorf(p);
+   const bool repeat = wrap == SGX544_T0_WRAP_VAL_REPEAT;
+
+   *weight = p - k;
+   *i0 = k >= 0 ? k : repeat ? n - 1 : 0;
+   *i1 = k + 1 < (int)n ? k + 1 : repeat && !(clamps && !util_is_power_of_two_nonzero(n)) ? 0 : n - 1;
+}
+
+/* the first channel of the texel at (s, t) of one level, LINEAR, from the level's memory (or its
+ * linear copy, lin) */
+static float
+seam_read(const struct sgx544_tex_fmt *f, const uint8_t *mem, bool lin, unsigned w, unsigned h,
+          unsigned wrap_s, unsigned wrap_t, bool clamps, float s, float t)
+{
+   unsigned x[2], y[2];
+   float wx, wy, sum = 0.0f;
+
+   seam_taps(wrap_s, s, w, clamps, &x[0], &x[1], &wx);
+   seam_taps(wrap_t, t, h, clamps, &y[0], &y[1], &wy);
+   for (unsigned k = 0; k < 4; k++) {
+      const unsigned px = x[k & 1], py = y[k >> 1];
+      const size_t at = lin ? (size_t)py * w + px
+                            : sgx544_tex_twiddle(px, py, sgx544_tex_pad(w), sgx544_tex_pad(h));
+
+      sum += mem[at * f->unit_bytes] * (k & 1 ? wx : 1.0f - wx) * (k >> 1 ? wy : 1.0f - wy);
+   }
+   return sum;
+}
+
+static unsigned
+seam_size(uint32_t t1, uint32_t mask)
+{
+   return (mask == SGX544_T1_WIDTH_MASK ? FIELD_GET(SGX544_T1_WIDTH_MASK, t1)
+                                        : FIELD_GET(SGX544_T1_HEIGHT_MASK, t1)) + 1;
+}
+
+/* Every level of NPOT mipmaps, read across its edges by a model of the sampler with the fault the
+ * hardware showed, through the state the driver gives the read, against OpenGL's filter of the
+ * image. The mipmap's own words must fail it, or the model has not the fault */
+static void
+test_level_reads(void)
+{
+   static const uint16_t sizes[][2] = {{63, 57}, {17, 13}, {48, 64}, {64, 24}, {123, 107}, {5, 3}, {64, 32}};
+   static const enum pipe_format formats[] = {PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_L8_UNORM,
+                                              PIPE_FORMAT_L8A8_UNORM};
+   static const enum pipe_tex_wrap wraps[] = {PIPE_TEX_WRAP_REPEAT, PIPE_TEX_WRAP_CLAMP_TO_EDGE};
+   unsigned reads = 0, wrong = 0, wrong_mipmap = 0;
+
+   for (unsigned c = 0; c < ARRAY_LEN(sizes) * ARRAY_LEN(formats) * 4; c++) {
+      const unsigned w0 = sizes[c / 4 % ARRAY_LEN(sizes)][0], h0 = sizes[c / 4 % ARRAY_LEN(sizes)][1];
+      const enum pipe_format format = formats[c / 4 / ARRAY_LEN(sizes)];
+      const unsigned last = util_logbase2(MAX2(w0, h0));
+      const struct sgx544_tex_fmt f = fmt(format);
+      struct pipe_resource res = {.format = format, .width0 = w0, .height0 = h0, .depth0 = 1,
+                                  .array_size = 1, .last_level = last, .target = PIPE_TEXTURE_2D};
+      struct pipe_sampler_view view = {.texture = &res, .format = format, .target = PIPE_TEXTURE_2D};
+      const struct pipe_sampler_state ss = {
+         .wrap_s = wraps[c & 1], .wrap_t = wraps[c >> 1 & 1],
+         .min_img_filter = PIPE_TEX_FILTER_LINEAR, .mag_img_filter = PIPE_TEX_FILTER_LINEAR,
+         .min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST};
+      uint8_t *mem = calloc(sgx544_tex_chain_bytes(&f, w0, h0, last), 1);
+      uint8_t *lin[SEAM_LEVELS_MAX] = {NULL};
+      struct sgx_level_reads r;
+      uint32_t t[SGX544_TEX_WORDS];
+
+      view.u.tex.last_level = last;
+      for (unsigned l = 0; l <= last; l++) {
+         const unsigned w = MAX2(w0 >> l, 1), h = MAX2(h0 >> l, 1);
+
+         lin[l] = malloc((size_t)w * h * f.unit_bytes);
+         for (unsigned i = 0; i < w * h; i++) /* (bright on the right and at the bottom) */
+            memset(&lin[l][i * f.unit_bytes], (i % w * 160 / w) + (i / w * 90 / h), f.unit_bytes);
+         sgx544_tex_encode_box(&f, w, h, mem + sgx544_tex_level_offset(&f, w0, h0, l), lin[l],
+                               (size_t)w * f.unit_bytes, 0, 0, ~0u, ~0u);
+      }
+      CHECK(sgx544_tex_words(&view, &ss, 0, t), "no words");
+      const bool seam = (ss.wrap_s == PIPE_TEX_WRAP_REPEAT && !util_is_power_of_two_nonzero(w0)) ||
+                        (ss.wrap_t == PIPE_TEX_WRAP_REPEAT && !util_is_power_of_two_nonzero(h0));
+      const bool own = sgx544_tex_level_reads(&view, &ss, &r);
+      /* (the 1 and 2 byte chains whose small levels lie off the grid stay the sampler's) */
+      bool on_grid = true;
+
+      for (unsigned l = 0; l <= last; l++)
+         on_grid &= sgx544_tex_level_offset(&f, w0, h0, l) % SGX544_TEX_LEVEL_ALIGN == 0;
+      CHECK(own == (seam && on_grid), "%ux%u format %d: read a level at a time: %d", w0, h0, format, own);
+      CHECK(r.levels == (own ? last + 1 : 0), "%u levels", r.levels);
+      for (unsigned l = 0; l <= last && (on_grid || !seam); l++) {
+         const unsigned w = MAX2(w0 >> l, 1), h = MAX2(h0 >> l, 1);
+
+         for (unsigned i = 0; i < 2 * SEAM_STEPS * (w + h); i++) {
+            /* along s across a period and more, then along t */
+            const bool along_s = i < 2 * SEAM_STEPS * w;
+            const unsigned k = along_s ? i : i - 2 * SEAM_STEPS * w;
+            const float at = (k + 0.5f) / (SEAM_STEPS * (along_s ? w : h)) - 0.5f;
+            const float s = along_s ? at : 0.5f / w, u = along_s ? 0.5f / h : at;
+            const uint32_t t0 = own ? r.t0_min : t[0], t1 = own ? r.t1[l] : t[1];
+            const bool mips = FIELD_GET(SGX544_T0_B17_26_MASK, t0) != SGX544_T0_B17_26_VAL_NO_MIPS;
+            const unsigned rw = seam_size(t1, SGX544_T1_WIDTH_MASK) >> (mips ? l : 0);
+            const unsigned rh = seam_size(t1, SGX544_T1_HEIGHT_MASK) >> (mips ? l : 0);
+            const unsigned ws = FIELD_GET(SGX544_T0_WRAP_S_MASK, t0);
+            const unsigned wt = FIELD_GET(SGX544_T0_WRAP_T_MASK, t0);
+            const uint8_t *level = mem + (own ? r.at[l] : sgx544_tex_level_offset(&f, w0, h0, l));
+            const float want = seam_read(&f, lin[l], true, w, h, ws, wt, false, s, u);
+            const float got = seam_read(&f, level, false, MAX2(rw, 1), MAX2(rh, 1), ws, wt, mips, s, u);
+            const float plain = seam_read(&f, lin[l], true, w, h, ws, wt, true, s, u);
+
+            reads++;
+            wrong += fabsf(got - want) > SEAM_TOLERANCE;
+            wrong_mipmap += own && fabsf(plain - want) > SEAM_TOLERANCE;
+         }
+      }
+      for (unsigned l = 0; l <= last; l++)
+         free(lin[l]);
+      free(mem);
+   }
+   CHECK(reads > 10000, "%u reads", reads);
+   CHECK(!wrong, "%u of %u reads are not OpenGL's", wrong, reads);
+   CHECK(wrong_mipmap > 100, "the mipmap's own words fail only %u reads", wrong_mipmap);
+
+   /* the filters: each way's own, and the views that are left to the sampler */
+   struct pipe_resource res = {.format = PIPE_FORMAT_R8G8B8A8_UNORM, .width0 = 63, .height0 = 57,
+                               .depth0 = 1, .array_size = 4, .last_level = 5,
+                               .target = PIPE_TEXTURE_2D_ARRAY};
+   struct pipe_sampler_view view = {.texture = &res, .format = res.format, .target = res.target};
+   struct pipe_sampler_state ss = {.min_img_filter = PIPE_TEX_FILTER_NEAREST,
+                                   .mag_img_filter = PIPE_TEX_FILTER_LINEAR,
+                                   .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR};
+   struct sgx_level_reads r;
+
+   view.u.tex.first_level = 1;
+   view.u.tex.last_level = 4;
+   CHECK(sgx544_tex_level_reads(&view, &ss, &r) && r.levels == 4 && r.mip_linear && r.mag_half,
+         "an array from level 1: %u levels", r.levels);
+   CHECK((r.t0_mag & SGX544_T0_MIN_LINEAR_FLAG) && (r.t0_mag & SGX544_T0_MAG_LINEAR_FLAG) &&
+            !(r.t0_min & (SGX544_T0_MIN_LINEAR_FLAG | SGX544_T0_MAG_LINEAR_FLAG)),
+         "T0 %#x and %#x", r.t0_mag, r.t0_min);
+   CHECK(r.at[0] == 0 && seam_size(r.t1[0], SGX544_T1_WIDTH_MASK) == 31, "T1 %#x", r.t1[0]);
+   ss.seamless_cube_map = true;
+   CHECK(sgx544_tex_level_reads(&view, &ss, &r) && !r.mag_half, "an ES 3.0 context's limit is not 0");
+   ss.mag_img_filter = PIPE_TEX_FILTER_NEAREST;
+   CHECK(!sgx544_tex_level_reads(&view, &ss, &r) && !r.levels, "NEAREST both ways");
+   ss.mag_img_filter = PIPE_TEX_FILTER_LINEAR;
+   ss.min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
+   CHECK(!sgx544_tex_level_reads(&view, &ss, &r) && !r.levels, "no mipmap filter");
+}
+
 int
 main(void)
 {
@@ -1170,6 +1329,7 @@ main(void)
    test_slices();
    test_slices_levels();
    test_slices_agree();
+   test_level_reads();
    if (failures) {
       printf("%d failures\n", failures);
       return 1;

@@ -273,6 +273,8 @@ class sgx2_compile_test : public ::testing::Test {
       extra_opts.spill = true;
    }
 
+   void level_read(bool mip_linear, bool mag_half);
+
    /* a new pixel program, the last one freed (a test that compiles several) */
    void start_fragment()
    {
@@ -1044,6 +1046,85 @@ TEST_F(sgx2_compile_test, slices_of_a_mipmap)
       EXPECT_EQ(reads, form == 0 ? 1u : form == 1 ? 2u : 4u) << t;
       EXPECT_EQ(t.find("fdsx") == std::string::npos, own) << t;
    }
+}
+
+/* A read of one level of a mipmap (sgx_lower_level_reads, SGX_TEX_LEVEL_STATE), by its LOD in the
+ * varying's z. tools/usc/tests/levels/check.sh runs the words in the simulator and compares the state
+ * each smp gets with this table, so it holds the patterns a select made of float arithmetic breaks:
+ * denormals and NaNs */
+static const uint32_t level_words[1][SGX_DEP_TEX_WORDS] = {{0x07f80400, 0x0c03e038, 0x10000, 0x2000}};
+static const struct sgx_level_reads level_table = {
+   .levels = 6,
+   .t0_mag = 0xffc00001,
+   .t0_min = 0x07fe1400,
+   .t1 = {0x0c03e038, 0x0c01e01b, 0x0c00e00d, 0x0c006006, 0x7f900001, 0x00000001},
+   .at = {0, 0x4000, 0x5000, 0x5400, 0x7fc00040, 0x5550},
+};
+
+void
+sgx2_compile_test::level_read(bool mip_linear, bool mag_half)
+{
+   static struct sgx_level_reads r;
+   const unsigned want = mip_linear ? 2 : 1;
+
+   driver_options();
+   r = level_table;
+   r.mip_linear = mip_linear;
+   r.mag_half = mag_half;
+   extra_opts.dep_tex_mask = 1;
+   extra_opts.dep_tex_words = level_words;
+   extra_opts.level_reads = &r;
+   nir_def *v = nir_load_var(&b, varying("v", 3, VARYING_SLOT_VAR0));
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, v, 2));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, v, 2));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   colour(&tex->def);
+   /* (a sample without the mark is left) */
+   ASSERT_FALSE(sgx_lower_level_reads(b.shader, &r, 1));
+   tex->backend_flags = SGX_TEX_LEVEL_READ;
+   ASSERT_TRUE(sgx_lower_level_reads(b.shader, &r, 1));
+   ASSERT_TRUE(compile()) << out.log;
+   const std::string t = text();
+   unsigned reads = 0, bases = 0;
+
+   for (size_t p = 0; (p = t.find("smp.2d", p)) != std::string::npos; p++)
+      reads++;
+   for (size_t p = 0; (p = t.find("#65536\n", p)) != std::string::npos; p++)
+      bases++;
+   EXPECT_EQ(reads, want) << t;
+   /* each read has the unit's address in a limm the driver can write again, and nowhere else */
+   EXPECT_EQ(out.dep_tex_read, 1u);
+   EXPECT_EQ(out.tex_own_units, 0u);
+   EXPECT_EQ(out.tex_base_units, 1u);
+   EXPECT_EQ(out.n_tex_base, want);
+   EXPECT_EQ(bases, want) << t;
+}
+
+TEST_F(sgx2_compile_test, level_read_nearest)
+{
+   level_read(false, false);
+}
+
+TEST_F(sgx2_compile_test, level_read_nearest_half)
+{
+   level_read(false, true);
+}
+
+TEST_F(sgx2_compile_test, level_read_linear)
+{
+   level_read(true, false);
+}
+
+TEST_F(sgx2_compile_test, level_read_linear_half)
+{
+   level_read(true, true);
 }
 
 /* a colour mask keeping green and alpha, no blending: the products are the colour and
@@ -4770,6 +4851,55 @@ count_of(const std::string &t, const char *what)
    for (size_t at = t.find(what); at != std::string::npos; at = t.find(what, at + 1))
       n++;
    return n;
+}
+
+/* A uniform array in the driver's copy (sgx_umem.h; opts.ubo_base_k): its address is a constant, an index
+ * is bounded and added to it, and the elements are loaded. Two rows of one element share the address, a
+ * component nothing reads is not loaded (its register could be another load's before the wait), and
+ * a read at a constant index needs no arithmetic */
+constexpr unsigned UMEM_K = 4, UMEM_SLOTS = 65, UMEM_SLOT_BYTES = 16;
+constexpr uint32_t UMEM_VALUES[] = {0, 0, 0, 0, 0x40100000u};
+
+static nir_def *
+umem_read(nir_builder *b, nir_def *at)
+{
+   return nir_load_ubo(b, 4, 32, nir_imm_int(b, 0), at, .align_mul = UMEM_SLOT_BYTES, .range_base = 0,
+                       .range = UMEM_SLOTS * UMEM_SLOT_BYTES);
+}
+
+TEST_F(sgx2_compile_test, uniform_array_in_memory)
+{
+   nir_def *x = nir_load_var(&b, varying("x", 1, VARYING_SLOT_VAR0));
+   nir_def *at = nir_imul_imm(&b, nir_imul_imm(&b, nir_f2i32(&b, x), 3), UMEM_SLOT_BYTES);
+   nir_def *row0 = umem_read(&b, at), *row1 = umem_read(&b, nir_iadd_imm(&b, at, UMEM_SLOT_BYTES));
+   nir_def *last = umem_read(&b, nir_imm_int(&b, 5 * UMEM_SLOT_BYTES));
+
+   colour(nir_vec4(&b, nir_channel(&b, row0, 0), nir_channel(&b, row0, 2), nir_channel(&b, row1, 3),
+                   nir_channel(&b, last, 1)));
+   extra_opts.ubo_base_k = UMEM_K;
+   extra_opts.uniform_immediates = true;
+   extra_opts.uniform_values = UMEM_VALUES;
+   extra_opts.uniform_dwords = ARRAY_SIZE(UMEM_VALUES);
+   ASSERT_TRUE(compile()) << out.log;
+   const std::string t = text();
+
+   EXPECT_EQ(count_of(t, "ld.a.d"), 4u) << t;
+   EXPECT_EQ(count_of(t, "ima32"), 1u) << t; /* one address for both rows */
+   EXPECT_NE(t.find(", #0 "), std::string::npos) << t;
+   EXPECT_NE(t.find(", #2 "), std::string::npos) << t;
+   EXPECT_NE(t.find(", #7 "), std::string::npos) << t;
+   EXPECT_NE(t.find(", #21 "), std::string::npos) << t;
+}
+
+/* without a copy of the driver's the ladder is what there is, and it stops at 64 vec4s */
+TEST_F(sgx2_compile_test, uniform_array_past_the_ladder_refused)
+{
+   nir_def *x = nir_load_var(&b, varying("x", 1, VARYING_SLOT_VAR0));
+
+   colour(nir_load_uniform(&b, 4, 32, nir_imul_imm(&b, nir_f2i32(&b, x), LADDER_COMPS), .base = 0,
+                           .range = UMEM_SLOTS * LADDER_COMPS, .dest_type = nir_type_float32));
+   EXPECT_FALSE(compile());
+   EXPECT_NE(strstr(out.log, "indexed uniform array"), nullptr) << out.log;
 }
 
 /* a blur's taps: more reads than the pa window. Every read of the unit names the one state quad,

@@ -51,6 +51,8 @@
  *
  *   npotseam  a 63 x 57 mipmapped texture read across the wrap with every filter and level, against the
  *             filter worked out here (SGX_LEVEL_READS=0: the mipmaps left to the sampler)
+ *   npotkept, npotcycle, npotnew, npotrespec, npotfill  the time of a frame drawing with such a texture:
+ *             one kept, eight in turn, a new one or new images each frame, one over 1024 x 1024; never fails
  *   visindex  one visible quad in a query of its own, a render each, for SGX544_PROBE_VIS_INDEX and the
  *             module's probe_vis_log (the results are in dmesg); never fails
  *   viscost   prints the time of a frame of 8 draws with no query, one around them all and one each,
@@ -2580,6 +2582,114 @@ case_npotseam(void)
    return 1;
 }
 
+/* npotkept, npotcycle, npotnew, npotrespec: the time of a frame that draws with a repeated NPOT mipmap,
+ * whose address the program holds (sgx544_tex_level_reads): one texture kept, NPOTCOST_TEXTURES taken in
+ * turn, one made anew and one given its images again each frame. Against SGX_LEVEL_READS=0, where the
+ * sampler has the address; the compiles are in SGX_DEBUG=stats. npotfill: one texture kept, drawn over
+ * NPOTCOST_FILL_PX squared, for what the longer program costs a pixel */
+#define NPOTCOST_TEXTURES 8u
+#define NPOTCOST_WARMUP   16u
+#define NPOTCOST_FILL_PX  1024u /* npotfill's target, a side */
+#define NPOTCOST_US       5e6 /* long enough for SGX_DEBUG=stats, printed every 2 s */
+
+static void
+npotcost_images(const unsigned char *texels)
+{
+   for (unsigned l = 0; l <= NPOTSEAM_LEVEL_MAX; l++)
+      p_glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, NPOTSEAM_SIZE(NPOTMIP_W, l), NPOTSEAM_SIZE(NPOTMIP_H, l), 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, texels);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+}
+
+static int
+case_npotcost(const char *which)
+{
+   static const char *vs = "attribute vec2 pos;\n"
+                           "varying highp vec2 uv;\n"
+                           "void main() { uv = pos * 2.0; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+   static const char *fs = "precision highp float;\n"
+                           "uniform highp sampler2D s;\n"
+                           "varying highp vec2 uv;\n"
+                           "void main() { gl_FragColor = texture2D(s, uv); }\n";
+   static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+   const int cycle = !strcmp(which, "npotcycle"), anew = !strcmp(which, "npotnew");
+   const int respec = !strcmp(which, "npotrespec");
+   const int fill = !strcmp(which, "npotfill");
+   const unsigned n = cycle ? NPOTCOST_TEXTURES : 1;
+   unsigned char *texels = malloc(NPOTMIP_W * NPOTMIP_H * G21_CHANNELS);
+   GLuint p = p_glCreateProgram(), tex[NPOTCOST_TEXTURES];
+   struct timespec a, b;
+   double us = 0.0;
+   unsigned f;
+   GLint ok = 0;
+
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   p_glBindAttribLocation(p, 0, "pos");
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok || !texels) {
+      printf("%s: link failed\n", which);
+      free(texels);
+      return 0;
+   }
+   memset(texels, G21_FULL / 2, NPOTMIP_W * NPOTMIP_H * G21_CHANNELS);
+   p_glUseProgram(p);
+   p_glEnableVertexAttribArray(0);
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+   p_glViewport(0, 0, G21_SIZE_PX, G21_SIZE_PX);
+   if (fill) {
+      GLuint rt, fbo;
+
+      p_glGenTextures(1, &rt);
+      p_glBindTexture(GL_TEXTURE_2D, rt);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, NPOTCOST_FILL_PX, NPOTCOST_FILL_PX, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, NULL);
+      p_glGenFramebuffers(1, &fbo);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt, 0);
+      if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+         printf("%s: no framebuffer\n", which);
+         free(texels);
+         return 0;
+      }
+      p_glViewport(0, 0, NPOTCOST_FILL_PX, NPOTCOST_FILL_PX);
+   }
+   p_glGenTextures(n, tex);
+   for (unsigned i = 0; i < n; i++) {
+      p_glBindTexture(GL_TEXTURE_2D, tex[i]);
+      npotcost_images(texels);
+   }
+   for (f = 0; us < NPOTCOST_US; f++) {
+      if (f == NPOTCOST_WARMUP) {
+         p_glFinish();
+         clock_gettime(CLOCK_MONOTONIC, &a);
+      }
+      if (anew) {
+         p_glDeleteTextures(1, tex);
+         p_glGenTextures(1, tex);
+      }
+      p_glBindTexture(GL_TEXTURE_2D, tex[f % n]);
+      if (anew || respec)
+         npotcost_images(texels);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      p_glFinish();
+      if (f < NPOTCOST_WARMUP)
+         continue;
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      us = (b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) * 1e-3;
+   }
+   printf("NPOTCOST %s: %.1f us a frame, %u frames\n", which, us / (f - NPOTCOST_WARMUP), f - NPOTCOST_WARMUP);
+   p_glDeleteTextures(n, tex);
+   free(texels);
+   return 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2587,7 +2697,7 @@ main(int argc, char **argv)
    int ran;
    GLenum err;
 
-   if (!context(!strcmp(c, "hfloat") || !strcmp(c, "npotseam")))
+   if (!context(!strcmp(c, "hfloat") || !strncmp(c, "npot", 4)))
       return 2;
    if (!strcmp(c, "version"))
       ran = case_version();
@@ -2631,6 +2741,8 @@ main(int argc, char **argv)
       ran = case_hfloat();
    else if (!strcmp(c, "npotseam"))
       ran = case_npotseam();
+   else if (!strncmp(c, "npot", 4))
+      ran = case_npotcost(c);
    else if (!strcmp(c, "border"))
       ran = case_border();
    else if (!strcmp(c, "logicop"))

@@ -9712,8 +9712,8 @@ sgx_usse2_hoist_values(struct sgx_context *ctx, struct sgx_pipe_shader *so)
          so->prog.xsa544[k] = vals[so->xsa544_node[k]];
 }
 
-/* A USSE2 shader's first compile. The arrays it reads at an index are in memory (sgx_umem.h) when they
- * are larger than a few selects are worth. A shader that has no program that way is tried with other
+/* A USSE2 shader's first compile. The arrays it reads at an index are in memory (sgx_umem.h), but one of one or
+ * two vec4s (SGX_UMEM_SLOTS_KEPT). A shader that has no program that way is tried with other
  * sizes of them there, and with none. SGX_UNIFORM_MEM says otherwise */
 static bool
 compile_with_arrays(struct sgx_context *ctx, struct sgx_pipe_shader *so)

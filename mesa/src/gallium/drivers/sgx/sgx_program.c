@@ -6296,7 +6296,7 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
               out->fallback == SGX_FALLBACK_NO_MERGE   ? ", made again without the merged sample"
               : out->fallback == SGX_FALLBACK_NO_IREGS ? ", made again without the merged sample and internal registers"
                                                        : "",
-              out->remat_uses ? ", cheap values computed again at each use" : "");
+              out->remat == SGX_REMAT_USES ? ", cheap values computed again at each use" : "");
    if (so->prog.code)
       tex_bases_keep(so, out);
    so->kind = so->prog.code ? SGX_SHADER_COMPILED : SGX_SHADER_UNSUPPORTED;
@@ -7111,6 +7111,9 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       opts.uniform_dwords = ctx->usse2_spec.n_values;
       opts.no_uniform_fold = ctx->usse2_spec.no_uniform_fold;
       opts.uniform_distinct = ctx->usse2_spec.uniform_distinct;
+      /* (made again for other values: what the first such compile chose, not the choice again) */
+      if (opts.uniform_values)
+         opts.remat = so->spec.remat[opts.no_uniform_fold];
       /* a compositor's colours the cheap way (sgx_compile_options.cheap_colour): an RGBX
        * texel ORed with the alpha byte, a solid colour packed here; SGX_CHEAP_COLOUR=0 packs
        * them in the shader as before */
@@ -7240,6 +7243,8 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    }
    if (cached && !hit)
       sgx_disk_cache_store(screen, key, &out);
+   if (opts.usse2 && opts.uniform_values)
+      so->spec.remat[opts.no_uniform_fold] = out.remat;
    if (fill_bases && !tex_bases_fill(&out, tex_words)) {
       if (!quiet)
          fprintf(stderr, "sgx: %s shader: a texture's address has no known place in its program\n",

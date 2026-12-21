@@ -13181,8 +13181,10 @@ s2_compile_selections(struct sgx_ctx *c, struct sgx_shader *out, struct s2_times
             return ret ? ret : -1;
       }
    }
+   /* (kept_uses: past the fast window the program that computes the kept values again is made
+    * next, which gives registers back too; each selection takes as long as a compile) */
    if (ret || c->stage != MESA_SHADER_FRAGMENT || s2_window_of(out) <= s2_fast_window_of(out) ||
-       sgx_debug(c, SGX_DBG_NO_LEAN))
+       c->kept_uses || sgx_debug(c, SGX_DBG_NO_LEAN))
       return ret;
    for (unsigned k = 0; k < ARRAY_SIZE(leans); k++) {
       if (s2_tried_same(c, &tried, leans[k]))

@@ -1624,36 +1624,72 @@ TEST_F(sgx2_compile_test, uniform_test_kept_while_registers_last)
    two_selects_shader(&b, varying("x", 4, VARYING_SLOT_VAR0), varying("y", 4, VARYING_SLOT_VAR1),
                       var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor", FRAG_RESULT_COLOR));
    ASSERT_TRUE(compile()) << out.log;
-   EXPECT_FALSE(out.remat_uses);
+   EXPECT_EQ(out.remat, SGX_REMAT_NONE);
    EXPECT_LE(testmasks(text()), TEST_FORMS) << text();
 }
 
-/* tests each read by a select at the program's start and by one at its end, in the other order:
- * kept, they take more registers than the fast window has, so each is computed again */
-TEST_F(sgx2_compile_test, uniform_tests_recomputed_when_registers_run_short)
+/* tests each read by a select at the program's start and by one at its end, in the other order */
+static void
+long_lived_tests_shader(nir_builder *b, unsigned tests, nir_variable *x, nir_variable *y,
+                        nir_variable *col)
 {
-   constexpr unsigned TESTS = 24, COMPS = 4;
-   nir_variable *x = varying("x", COMPS, VARYING_SLOT_VAR0);
-   nir_variable *y = varying("y", COMPS, VARYING_SLOT_VAR1);
-   nir_variable *col =
-      var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor", FRAG_RESULT_COLOR);
-   nir_def *vx = nir_load_var(&b, x), *vy = nir_load_var(&b, y), *c[TESTS];
-   nir_def *sum = nir_channel(&b, vx, 0);
+   constexpr unsigned COMPS = 4;
+   nir_def *vx = nir_load_var(b, x), *vy = nir_load_var(b, y);
+   std::vector<nir_def *> c(tests);
+   nir_def *sum = nir_channel(b, vx, 0);
 
-   for (unsigned k = 0; k < TESTS; k++) {
-      nir_def *u = nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0), .base = (int)k, .range = 1,
+   for (unsigned k = 0; k < tests; k++) {
+      nir_def *u = nir_load_uniform(b, 1, 32, nir_imm_int(b, 0), .base = (int)k, .range = 1,
                                     .dest_type = nir_type_float32);
-      c[k] = nir_flt(&b, u, nir_channel(&b, vy, k % COMPS));
+      c[k] = nir_flt(b, u, nir_channel(b, vy, k % COMPS));
    }
-   for (unsigned k = 0; k < 2 * TESTS; k++) {
-      nir_def *test = c[k < TESTS ? k : 2 * TESTS - 1 - k];
+   for (unsigned k = 0; k < 2 * tests; k++) {
+      nir_def *test = c[k < tests ? k : 2 * tests - 1 - k];
 
-      sum = nir_fmul(&b, sum, nir_bcsel(&b, test, nir_channel(&b, vx, k % COMPS), sum));
+      sum = nir_fmul(b, sum, nir_bcsel(b, test, nir_channel(b, vx, k % COMPS), sum));
    }
-   nir_store_var(&b, col, nir_vec4(&b, sum, sum, sum, sum), 0xf);
-   ASSERT_TRUE(compile()) << out.log;
-   EXPECT_TRUE(out.remat_uses) << out.n_code << " words, " << out.n_temps << " temporaries";
+   nir_store_var(b, col, nir_vec4(b, sum, sum, sum, sum), 0xf);
 }
+
+/* 24 kept do not compile; 10 kept take more registers than the fast window has, but computed again
+ * more than twice the words */
+constexpr unsigned TESTS_PAST_THE_REGISTERS = 24, TESTS_PAST_THE_WINDOW = 10;
+
+TEST_F(sgx2_compile_test, uniform_tests_recomputed_when_keeping_them_fails)
+{
+   long_lived_tests_shader(&b, TESTS_PAST_THE_REGISTERS, varying("x", 4, VARYING_SLOT_VAR0),
+                           varying("y", 4, VARYING_SLOT_VAR1),
+                           var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor",
+                               FRAG_RESULT_COLOR));
+   /* (also when an earlier compile chose to keep them) */
+   extra_opts.remat = SGX_REMAT_KEEPS;
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(out.remat, SGX_REMAT_USES);
+}
+
+/* both programs made and the cheaper kept, then each as an earlier compile chose it */
+class sgx2_remat_choice_test : public sgx2_compile_test,
+                               public ::testing::WithParamInterface<enum sgx_remat> {};
+
+TEST_P(sgx2_remat_choice_test, past_the_fast_window)
+{
+   constexpr unsigned KEPT_TEMPS_MIN = 2 * TESTS_PAST_THE_WINDOW;
+   const enum sgx_remat given = GetParam();
+   long_lived_tests_shader(&b, TESTS_PAST_THE_WINDOW, varying("x", 4, VARYING_SLOT_VAR0),
+                           varying("y", 4, VARYING_SLOT_VAR1),
+                           var(nir_var_shader_out, glsl_vec4_type(), "gl_FragColor",
+                               FRAG_RESULT_COLOR));
+   extra_opts.remat = given;
+   ASSERT_TRUE(compile()) << out.log;
+   EXPECT_EQ(out.remat, given == SGX_REMAT_NONE ? SGX_REMAT_KEEPS : given) << out.n_temps;
+   if (given != SGX_REMAT_USES)
+      EXPECT_GE(out.n_temps, KEPT_TEMPS_MIN) << out.n_code;
+   else
+      EXPECT_LT(out.n_temps, KEPT_TEMPS_MIN) << out.n_code;
+}
+
+INSTANTIATE_TEST_SUITE_P(given, sgx2_remat_choice_test,
+                         ::testing::Values(SGX_REMAT_NONE, SGX_REMAT_KEEPS, SGX_REMAT_USES));
 
 /* SGX_COMPILER_DEBUG2=rematalways: the test is computed again at each use, not held in a register
  * pair from the first use to the last, as before */

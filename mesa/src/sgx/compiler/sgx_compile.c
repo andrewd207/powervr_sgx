@@ -8830,34 +8830,40 @@ sgx_shader_free(struct sgx_shader *s)
  * keeps them is made first. Only if it fails, or is a pixel program whose window is past the one
  * where a word starts to cost more (S2_COST_FAST_WINDOW_REGS, with dependent reads
  * S2_COST_TEX_FAST_WINDOW_REGS, both measured on the tablet), is the other made too, and the one
- * that costs less by s2_cost kept. A program that discards is always the other (sgx_lower). SGX_COMPILER_DEBUG2=rematalways: computed again at every use,
- * as before.
+ * that costs less by s2_cost kept. A program that discards is always the other (sgx_lower). A caller
+ * that makes a program again for other values says what was chosen (sgx_compile_options.remat).
+ * SGX_COMPILER_DEBUG2=rematalways: computed again at every use, as before.
  */
 static int
 sgx_compile_remat(nir_shader *nir, const struct sgx_compile_options *opts,
                   const struct sgx_varyings *vary, struct sgx_shader *out, bool *merged)
 {
    const uint64_t debug2 = debug_get_option_sgx_debug2() | opts->debug2;
-   const bool keep = opts->usse2 && !(debug2 & SGX_DBG2_REMAT_ALWAYS);
+   const bool choose = opts->usse2 && !(debug2 & SGX_DBG2_REMAT_ALWAYS);
+   const bool keep = choose && opts->remat != SGX_REMAT_USES;
    /* (the lowering changes the NIR) */
-   nir_shader *copy = keep ? nir_shader_clone(NULL, nir) : NULL;
+   nir_shader *copy = choose ? nir_shader_clone(NULL, nir) : NULL;
    struct sgx_compile_facts facts = {0};
    int ret = sgx_compile_once(nir, opts, vary, keep, out, &facts);
 
    *merged = facts.merged;
-   if (keep && facts.kept_uses &&
-       (ret || (out->stage == MESA_SHADER_FRAGMENT && sgx2_past_fast_window(out)))) {
+   if (choose)
+      out->remat = opts->remat;
+   if (choose && (keep ? facts.kept_uses : ret != 0) &&
+       (ret || (opts->remat == SGX_REMAT_NONE && out->stage == MESA_SHADER_FRAGMENT &&
+                sgx2_past_fast_window(out)))) {
       struct sgx_shader again;
-      const int ret2 = sgx_compile_once(copy, opts, vary, false, &again, &facts);
+      const int ret2 = sgx_compile_once(copy, opts, vary, !keep, &again, &facts);
 
       if (ret || (!ret2 && sgx2_better(debug2, &again, out))) {
          sgx_shader_free(out);
          *out = again;
-         out->remat_uses = true;
+         out->remat = keep ? SGX_REMAT_USES : SGX_REMAT_KEEPS;
          *merged = facts.merged;
          ret = ret2;
       } else {
          sgx_shader_free(&again);
+         out->remat = SGX_REMAT_KEEPS;
       }
    }
    ralloc_free(copy);

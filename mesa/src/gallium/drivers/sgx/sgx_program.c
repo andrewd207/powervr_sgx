@@ -5254,6 +5254,7 @@ lower_offset_level(nir_builder *b, nir_tex_instr *tex, nir_def *lod, bool lin)
 struct lod_ctl_data {
    uint32_t lod_ctl;
    const struct sgx_pipe_shader *so;
+   const struct sgx_level_reads *level_reads; /* a USSE2 program's units (sgx_lower_level_reads), or NULL */
 };
 
 static bool
@@ -5367,10 +5368,50 @@ lower_lod_ctl(nir_builder *b, nir_tex_instr *tex, void *data)
    }
    tex->op = nir_texop_txl;
    nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
+   /* (the state is taken once a quad, so a LOD that changes inside one is left to the sampler: the
+    * wrapped edge is then as the sampler reads it) */
+   if (lcd->level_reads && lcd->level_reads[tex->texture_index].levels && (vertex || quad_same))
+      tex->backend_flags |= SGX_TEX_LEVEL_READ;
    if (so->npot >> tex->texture_index & 1)
       npot_levels(b, tex, lod, quad_same, so);
    else if (so->ofs >> tex->texture_index & 1)
       lower_offset_level(b, tex, lod, so->ofs_lin >> tex->texture_index & 1);
+   return true;
+}
+
+/* A USSE2 program has no driver constants: the ones lower_lod_ctl reads for the units read a level at a
+ * time (SGX_K_TEXSIZE, the first level's size, and SGX_K_LOD, the sampler's bias and clamps) are the
+ * draw's, as immediates */
+static bool
+fold_lod_consts(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const struct sgx_usse2_spec *spec = data;
+   nir_def *v[NIR_MAX_VEC_COMPONENTS];
+
+   if (in->intrinsic != nir_intrinsic_load_uniform || !nir_src_is_const(in->src[0]) ||
+       in->def.bit_size != 32)
+      return false;
+   const unsigned k = nir_intrinsic_base(in) + nir_src_as_uint(in->src[0]);
+   const bool size = k >= SGX_K_TEXSIZE && k < SGX_K_TEXSIZE + 2 * SGX_K_TEXSIZE_UNITS;
+   const bool lod = k >= SGX_K_LOD && k < SGX_K_LOD + SGX_SPEC_LOD_WORDS * SGX_K_LOD_UNITS;
+   const unsigned first = size ? (k - SGX_K_TEXSIZE) / 2 : (k - SGX_K_LOD) / SGX_SPEC_LOD_WORDS;
+
+   if ((!size && !lod) || !spec->level_reads[first].levels)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   for (unsigned c = 0; c < in->def.num_components; c++) {
+      const unsigned i = k + c - (size ? SGX_K_TEXSIZE : SGX_K_LOD);
+
+      if (size) {
+         const uint32_t t1 = spec->tex[i / 2][1];
+
+         v[c] = nir_imm_float(b, (i % 2 ? FIELD_GET(SGX544_T1_HEIGHT_MASK, t1)
+                                        : FIELD_GET(SGX544_T1_WIDTH_MASK, t1)) + 1.0f);
+      } else {
+         v[c] = nir_imm_float(b, spec->lod[i / SGX_SPEC_LOD_WORDS][i % SGX_SPEC_LOD_WORDS]);
+      }
+   }
+   nir_def_replace(&in->def, nir_vec(b, v, in->def.num_components));
    return true;
 }
 
@@ -6018,7 +6059,7 @@ shape_u32(uint64_t h, uint32_t v)
 static bool
 tex_bases_fill(struct sgx_shader *out, const uint32_t (*tex)[SGX_DEP_TEX_WORDS])
 {
-   uint32_t placed = out->tex_base_units;
+   uint32_t placed = out->tex_base_units | out->tex_own_units;
 
    for (unsigned k = 0; k < out->n_tex_base; k++)
       if (!sgx_spec_limm_rewrite(&out->code[out->tex_base[k].word], 0,
@@ -6083,6 +6124,7 @@ spec_shape(const struct sgx_shader *out)
    h = shape_bytes(h, out->dep_read_unit, sizeof(out->dep_read_unit));
    /* where the addresses of the others are in the words (spec_patch_apply writes them there) */
    h = shape_u32(h, out->tex_base_units);
+   h = shape_u32(h, out->tex_own_units);
    for (unsigned k = 0; k < out->n_tex_base; k++) {
       h = shape_u32(h, out->tex_base[k].word);
       h = shape_u32(h, out->tex_base[k].unit);
@@ -6168,6 +6210,7 @@ usse2_finish(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    so->spec.uniform_folded = out->uniform_folded;
    so->spec.shape = spec_shape(out);
    so->spec.tex_read = out->dep_tex_read;
+   so->spec.tex_own = out->tex_own_units;
    memset(&so->prog, 0, sizeof(so->prog));
    simple_mtx_lock(&screen->lock);
    sgxws_code_free(ctx->hw, old_code);
@@ -6776,8 +6819,21 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                nir_metadata_control_flow, &es2_mag);
    /* a sampler's LOD bias and clamps, and on the other units the dependent
     * samples' LOD from derivatives */
-   if (lod_ctl) {
-      struct lod_ctl_data lcd = {lod_ctl, so};
+   if (opts.usse2) {
+      /* (a USSE2 program's are its draw's, for the units it reads a level at a time) */
+      struct lod_ctl_data lcd = {0, so, ctx->usse2_spec.level_reads};
+
+      for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
+         if (ctx->usse2_spec.level_reads[u].levels)
+            lcd.lod_ctl |= BITFIELD_BIT(u);
+      if (lcd.lod_ctl) {
+         nir_divergence_analysis(nir);
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_lod_ctl, nir_metadata_control_flow, &lcd);
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_lod_consts, nir_metadata_control_flow,
+                  (void *)&ctx->usse2_spec);
+      }
+   } else if (lod_ctl) {
+      struct lod_ctl_data lcd = {lod_ctl, so, NULL};
 
       nir_divergence_analysis(nir);
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_lod_ctl,
@@ -6843,6 +6899,9 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, lower_tex_state_room);
    }
+   if (opts.usse2)
+      NIR_PASS(_, nir, sgx_lower_level_reads, ctx->usse2_spec.level_reads, ctx->usse2_spec.tex,
+               SGX_SPEC_TEX_UNITS);
    /* a shadow compare is the sampler's: the sample marked SGX_TEX_PCF (the
     * compiler's .pcf), its reference clamped where GL clamps it, the view's
     * swizzle on the result; then a LINEAR sampler's four taps.  After
@@ -7972,6 +8031,32 @@ spec_border_words(const struct sgx_usse2_spec *spec, uint32_t *w)
    return n;
 }
 
+/* the units read a level at a time: each one's level count, its last level's place, its magnification's
+ * limit (the rest follows from its texture words) and its LOD's bias and clamps */
+#define SGX_SPEC_LEVEL_WORDS  (3u + SGX_SPEC_LOD_WORDS)
+#define SGX_SPEC_LEVELS_WORDS (1u + SGX_SPEC_TEX_UNITS * SGX_SPEC_LEVEL_WORDS)
+
+static unsigned
+spec_level_words(const struct sgx_usse2_spec *spec, uint32_t *w)
+{
+   unsigned n = 1;
+
+   w[0] = 0;
+   for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
+      const struct sgx_level_reads *r = &spec->level_reads[u];
+
+      if (!r->levels)
+         continue;
+      w[0] |= BITFIELD_BIT(u);
+      w[n++] = r->levels;
+      w[n++] = r->at[r->levels - 1];
+      w[n++] = r->mag_half;
+      for (unsigned k = 0; k < SGX_SPEC_LOD_WORDS; k++)
+         w[n++] = fui(spec->lod[u][k]);
+   }
+   return n;
+}
+
 /* the 3D textures' words: their units, then each one's size and state */
 #define SGX_SPEC_SLICE_WORDS  (SGX_SLICE_AXES * 2u + 10u)
 #define SGX_SPEC_SLICES_WORDS (1u + SGX_SPEC_TEX_UNITS * SGX_SPEC_SLICE_WORDS)
@@ -8058,6 +8143,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
       key[n_key++] = spec->compare[u];
    n_key += spec_border_words(spec, key + n_key);
    n_key += spec_slices_words(spec, key + n_key);
+   n_key += spec_level_words(spec, key + n_key);
    return n_key;
 }
 
@@ -8072,6 +8158,7 @@ spec_key(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *spec, co
  * the new base goes to its sa words and to the program's key, so the program is kept as it is.
  * The units past the sa registers' room, and a vertex program's, have T2 in a limm: the new base is
  * written there, in the kept words (words544), which the caller uploads (words_stale).
+ * A unit whose address the program makes (sgx_shader.tex_own_units) is left: a new program.
  * The number of units rebased in sa.
  */
 static unsigned
@@ -8090,7 +8177,8 @@ spec_rebase_textures(struct sgx_pipe_shader *so, const uint32_t *key)
       for (unsigned w = 0; w < SGX_SPEC_TEX_WORDS; w++)
          others_same &= w == SGX544_TEX_BASE_WORD || key[words + w] == so->spec.key[words + w];
       pos = words + SGX_SPEC_TEX_WORDS;
-      if (!others_same || key[base] == so->spec.key[base])
+      if (!others_same || key[base] == so->spec.key[base] ||
+          (so->spec.tex_own >> u & 1))
          continue;
       bool in_sa = false;
 
@@ -8126,7 +8214,8 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
 {
    uint32_t shape[SGX_SPEC_TEX_UNITS * (SPEC_KEY_TEX_MASK_WORDS + SGX_SPEC_TEX_WORDS) +
                   SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS +
-                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS + SGX_SPEC_SLICES_WORDS];
+                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS + SGX_SPEC_SLICES_WORDS +
+                  SGX_SPEC_LEVELS_WORDS];
    const uint32_t used = so->nir ? so->nir->info.textures_used[0] : 0;
    unsigned n = 0;
 
@@ -8171,6 +8260,7 @@ spec_shape_hash(const struct sgx_pipe_shader *so, const struct sgx_usse2_spec *s
       shape[n++] = spec->compare[u];
    n += spec_border_words(spec, shape + n);
    n += spec_slices_words(spec, shape + n);
+   n += spec_level_words(spec, shape + n);
    return XXH64(shape, n * sizeof(*shape), 0);
 }
 
@@ -8399,6 +8489,23 @@ sgx544_border(const struct sgx_context *ctx, const struct sgx_pipe_shader *so,
       spec->border_size[unit][0] = u_minify(v->texture->width0, first);
       spec->border_size[unit][1] = u_minify(v->texture->height0, first);
    }
+}
+
+/* unit u's levels, if the program has to read its mipmap a level at a time, and its sampler's LOD */
+static void
+spec_level_reads(const struct pipe_sampler_view *v, const struct pipe_sampler_state *ss, unsigned u,
+                 struct sgx_usse2_spec *spec)
+{
+   const float top = v->u.tex.last_level - v->u.tex.first_level;
+   const float least = CLAMP(ss->min_lod, 0.0f, top);
+
+   if (u >= MIN2(SGX_K_LOD_UNITS, SGX_K_TEXSIZE_UNITS) ||
+       FIELD_GET(SGX544_T1_LAYOUT_MASK, spec->tex[u][1]) != SGX544_T1_LAYOUT_VAL_2D ||
+       !sgx544_tex_level_reads(v, ss, &spec->level_reads[u]))
+      return;
+   spec->lod[u][0] = ss->lod_bias;
+   spec->lod[u][1] = least;
+   spec->lod[u][2] = CLAMP(ss->max_lod, least, top);
 }
 
 /* the 3D textures of a USSE2 pixel program's draw (one that can't be sampled is left out, and the
@@ -8842,7 +8949,8 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
    unsigned avail = cb ? MIN2(cbuf->buffer_size / sizeof(uint32_t), SGX_MAX_CONST_K) : 0;
    uint32_t key[SGX_MAX_CONST_K + SGX_SPEC_TEX_UNITS * (1 + SGX_SPEC_TEX_WORDS) +
                  SGX_SPEC_BLEND_WORDS + SGX_SPEC_FLAG_WORDS + SGX_SPEC_SWZ_WORDS +
-                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS + SGX_SPEC_SLICES_WORDS];
+                  SGX_SPEC_DEPTH_WORDS + SGX_SPEC_BORDER_WORDS + SGX_SPEC_SLICES_WORDS +
+                  SGX_SPEC_LEVELS_WORDS];
    unsigned n_key = 0;
    struct sgx_usse2_spec spec = {.values = cb, .n_values = avail, .specialised = true,
                                  .no_uniform_fold = so->spec.no_uniform_fold};
@@ -8943,6 +9051,10 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 
          if ((used >> u & 1) && sgx544_stage_unit_words(ctx, stage, u, spec.tex[u], &why)) {
             spec.tex_mask |= 1u << u;
+            if (!ctx->knobs.no_level_reads)
+               spec_level_reads((stage == MESA_SHADER_VERTEX ? ctx->vs_views : ctx->views)[u],
+                                (stage == MESA_SHADER_VERTEX ? ctx->vs_samplers : ctx->samplers)[u], u,
+                                &spec);
             /* the dependent read's state words are tried with another T0 or T3 while their
              * form is settled on the hardware (a stock program's dependent state has T3 3e000000
              * and no filter bits in T0; sgx544-a31.md "dependent reads") */

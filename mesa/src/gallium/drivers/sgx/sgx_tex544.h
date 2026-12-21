@@ -236,6 +236,9 @@ bool sgx544_tex_view_swizzle(enum pipe_format format, const uint8_t swz[4], uint
 
 #define SGX544_TEX_WORDS                 4u /* T0, T1, T2 (the base), T3: DOUTT's order */
 #define SGX544_TEX_BASE_WORD             2u /* T2's place among them: the texture's base address */
+/* the least alignment a level of a mipmap is addressed with as a texture of its own. A GUESS: the
+ * stock driver gives a texture no base off its own start, and no test has read such a level yet */
+#define SGX544_TEX_LEVEL_ALIGN           4u
 
 /* What a sampler asks of a texture: the words need these and the level size. */
 struct sgx544_tex_state {
@@ -256,6 +259,17 @@ bool sgx544_tex_words_raw(const struct sgx544_tex_fmt *f, unsigned w, unsigned h
  * sampler. base is the device address of the view's first level. */
 bool sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
                       uint32_t base, uint32_t t[SGX544_TEX_WORDS]);
+
+/* The levels of a mipmap the sampler wraps wrongly, for the program to read one at a time (struct
+ * sgx_level_reads); false, and 0 levels, for a view and sampler it reads right by itself.
+ * Measured (dEQP-GLES3 texture.filtering 2d and 2d_array combinations, 2026-12-20): with REPEAT on
+ * an axis whose size is no power of two, a mipmap's LINEAR filter takes the last texel again in
+ * place of the first one past the edge, at every level. The same size without mipmaps wraps right
+ * (sgx_tri544's 17x13 images), so each level is read as a texture of its own. (Those images had one
+ * filter both ways, the failing reads a NEAREST one to magnify: that the mipmap and not the two
+ * filters is what matters is a guess.) */
+bool sgx544_tex_level_reads(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
+                            struct sgx_level_reads *r);
 
 /* The words a render's background load samples its own target with (sgx_frame544.h
  * sgx544_load_program): the w x h image of format at va, rows pitch texels apart, nearest and

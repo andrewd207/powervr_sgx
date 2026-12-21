@@ -1046,6 +1046,105 @@ TEST_F(sgx2_compile_test, slices_of_a_mipmap)
    }
 }
 
+/* a mipmap read a level at a time: the level and the weight against OpenGL's (ES 3.0 3.8.10), the
+ * filter against the magnification's limit */
+TEST_F(sgx2_compile_test, level_reads_pick_the_level)
+{
+   unsigned wrong = 0, picks = 0;
+
+   b.constant_fold_alu = true;
+   for (unsigned form = 0; form < 8; form++) {
+      struct sgx_level_reads r = {};
+
+      r.levels = 6;
+      r.mip_linear = form & 1;
+      r.mag_half = form & 2;
+      r.t0_mag = 1;
+      r.t0_min = 2;
+      for (unsigned l = 0; l < r.levels; l++) {
+         r.t1[l] = 0x0c00000cu + l;
+         r.at[l] = 0x4000 * l;
+      }
+      for (int i = 0; i <= 80; i++) {
+         const float lod = i / 16.0f;
+         const bool whole = form & 4, two = r.mip_linear && !whole;
+         struct sgx_level_state st[2] = {};
+         nir_def *weight = NULL;
+         const float limit = r.mag_half ? 0.5f : 0.0f;
+         const float used = two && lod <= limit ? 0.0f : lod;
+         const unsigned near = two ? (unsigned)floorf(used)
+                                   : lod <= 0.5f ? 0 : (unsigned)ceilf(lod + 0.5f) - 1;
+
+         EXPECT_EQ(sgx_level_pick(&b, nir_imm_float(&b, lod), &r, whole, st, &weight), two);
+         ASSERT_TRUE(nir_def_is_const(st[0].t1) && nir_def_is_const(st[0].at) && nir_def_is_const(st[0].t0));
+         picks++;
+         wrong += nir_scalar_as_uint(nir_get_scalar(st[0].t0, 0)) != (lod > limit ? r.t0_min : r.t0_mag) ||
+                  nir_scalar_as_uint(nir_get_scalar(st[0].t1, 0)) != r.t1[near] ||
+                  nir_scalar_as_uint(nir_get_scalar(st[0].at, 0)) != r.at[near];
+         if (!two)
+            continue;
+         const unsigned next = MIN2(near + 1, r.levels - 1u);
+
+         wrong += nir_scalar_as_uint(nir_get_scalar(st[1].t1, 0)) != r.t1[next] ||
+                  nir_scalar_as_uint(nir_get_scalar(st[1].at, 0)) != r.at[next] ||
+                  nir_scalar_as_float(nir_get_scalar(weight, 0)) != used - floorf(used);
+      }
+   }
+   b.constant_fold_alu = false;
+   EXPECT_EQ(picks, 8u * 81u);
+   EXPECT_EQ(wrong, 0u);
+}
+
+/* ... and the program: one read of the nearest level, or two mixed, with the state in temporaries,
+ * no LOD, and the unit's address its own; a sample without the mark is left */
+TEST_F(sgx2_compile_test, level_reads_compile)
+{
+   static const uint32_t words[1][SGX_DEP_TEX_WORDS] = {{0x07f80400, 0x0c03e038, 0x10000, 0x2000}};
+
+   for (unsigned form = 0; form < 3; form++) {
+      struct sgx_level_reads r = {};
+
+      start_fragment();
+      driver_options();
+      extra_opts.dep_tex_mask = 1;
+      extra_opts.dep_tex_words = words;
+      r.levels = 6;
+      r.mip_linear = form == 1;
+      r.t0_mag = 0x07fe0000;
+      r.t0_min = 0x07fe1400;
+      for (unsigned l = 0; l < r.levels; l++) {
+         r.t1[l] = 0x0c000000u + l;
+         r.at[l] = 0x4000 * l;
+      }
+      nir_def *v = nir_load_var(&b, varying("v", 3, VARYING_SLOT_VAR0));
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->backend_flags = form == 2 ? 0 : SGX_TEX_LEVEL_READ;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, v, 2));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, v, 2));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      colour(&tex->def);
+      ASSERT_EQ(sgx_lower_level_reads(b.shader, &r, words, 1), form != 2);
+      if (form == 2)
+         continue;
+      ASSERT_TRUE(compile()) << "form " << form << ": " << out.log;
+      std::string t = text();
+      unsigned reads = 0;
+
+      for (size_t p = 0; (p = t.find("smp.2d", p)) != std::string::npos; p++)
+         reads++;
+      EXPECT_EQ(reads, form ? 2u : 1u) << t;
+      EXPECT_EQ(out.dep_tex_read, 1u);
+      EXPECT_EQ(out.tex_own_units, 1u);
+      EXPECT_EQ(out.tex_base_units, 0u);
+   }
+}
+
 /* a colour mask keeping green and alpha, no blending: the products are the colour and
  * nothing, then the kept bytes the tile and nothing */
 TEST_F(sgx2_compile_test, colour_mask_keeps_green_alpha)

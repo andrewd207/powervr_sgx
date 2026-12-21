@@ -338,6 +338,7 @@ struct nir_tex_instr *sgx2_pds_merge_pick(const struct sgx_ctx *c, struct nir_fu
 /* a pixel program of several reads that computes with a texel: all dependent (sgx2_compile.c) */
 bool sgx2_two_reads_in_arithmetic(const struct sgx_ctx *c, struct nir_function_impl *impl);
 bool sgx2_reads_a_cube(const struct sgx_ctx *c, struct nir_function_impl *impl);
+bool sgx2_reads_by_state(struct nir_function_impl *impl);
 bool sgx2_sample_beside_varyings(const struct sgx_ctx *c, struct nir_function_impl *impl);
 int sgx_finish_program(struct sgx_ctx *c, struct sgx_shader *out);
 /* the uniform component numbers that name a hoisted value (sgx2_hoist_uniforms): value j is

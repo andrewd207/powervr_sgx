@@ -221,7 +221,12 @@ struct sgx_draw_knobs {
     * SGX_RT_INPLACE_ANY, SGX_RT_SAMPLE_LAYOUT */
    bool rt_no_inplace, rt_inplace_any;
    int rt_sample_layout;
+   /* SGX_LEVEL_READS=0: every mipmap is the sampler's, the wrapped edge as it reads it (a control) */
+   bool no_level_reads;
 };
+
+/* a unit's words of its sampler's LOD: bias, least, most (SGX_K_LOD's three) */
+#define SGX_SPEC_LOD_WORDS 3u
 
 struct sgx_usse2_spec {
    const uint32_t *values; /* constant buffer 0 */
@@ -281,6 +286,11 @@ struct sgx_usse2_spec {
    /* a pixel program: the units with a 3D texture, their slices and wraps (sgx_lower_slices_fs);
     * size 0 for the others */
    struct sgx_slices slices[SGX_SPEC_TEX_UNITS];
+   /* the units whose mipmap the program reads a level at a time (sgx544_tex_level_reads,
+    * sgx_lower_level_reads), 0 levels for the others; and the bias and clamps of the LOD the program
+    * works out for them (lower_lod_ctl) */
+   struct sgx_level_reads level_reads[SGX_SPEC_TEX_UNITS];
+   float lod[SGX_SPEC_TEX_UNITS][SGX_SPEC_LOD_WORDS];
    /* a pixel program: the polygon stipple it discards by, its rows and its number (sgx_stipple);
     * 0 and unread for none */
    uint32_t stipple;
@@ -449,6 +459,7 @@ struct sgx_pipe_shader {
       unsigned n_key, uniform_dwords;
       /* the units a dependent read took (their words are in the key after the dwords) */
       uint32_t tex_read;
+      uint32_t tex_own; /* of those, the ones whose address the program makes (sgx_shader.tex_own_units) */
       /* the compiled program's shape (spec_shape): its registers, outputs, iterations */
       uint64_t shape;
       /* the uniform components whose values changed while the program was kept (dyn[k] for

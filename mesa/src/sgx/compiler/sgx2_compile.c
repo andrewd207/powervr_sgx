@@ -630,6 +630,7 @@ struct s2_ctx {
     * the colour is as it is (-1: none) */
    unsigned n_dep;
    uint32_t dep_units;
+   uint32_t dep_own_units; /* those with a T2 of the program's (sgx_shader.tex_own_units) */
    int dep_colour_pa;
    int dep_raw_pa; /* the register a raw-bits probe writes to o0 (SGX_DEP_RAW), -1 none */
    unsigned pa_extra; /* pa registers past the iterations and the coordinate pairs the program uses */
@@ -6030,8 +6031,11 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    /* the state quad: temporaries (not below dep_state_reg), or a pa quad (a probe: the smp may
     * address a temporary absolutely, where a shared register is the stock form's) */
    /* a vertex read: temporaries (the sa form is the pixel secondary's, the pa form a probe) */
-   bool state_sa = c->opts->dep_state_sa && !vtx;
-   const bool state_pa = c->opts->dep_state_in_pa && !vtx;
+   /* a read whose state the program makes (an array's layer, a mipmap's level: T0 to T2 of it; T3
+    * is the unit's) has it in temporaries, too */
+   const int base_i = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   bool state_sa = c->opts->dep_state_sa && !vtx && base_i < 0;
+   const bool state_pa = c->opts->dep_state_in_pa && !vtx && base_i < 0;
    unsigned t = 0;
    struct s2_ref state;
 
@@ -6077,6 +6081,13 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       state = s2_vref(t, 0);
    }
    for (unsigned k = 0; k < S2_DEP_TEX_STATE_REGS && !state_sa; k++) {
+      if (base_i >= 0 && k <= S2_DEP_T2_WORD) {
+         nir_legacy_src bs = nir_legacy_chase_src(&tex->src[base_i].src);
+
+         s2_copy(s, s2_vref(t, k), s2_src_comp(s, &bs, k));
+         s->dep_own_units |= BIT(unit);
+         continue;
+      }
       s2_limm(s, state_pa ? s2_ref(S2_PA, c->opts->dep_state_pa + k) : s2_vref(t, k),
               words[k] | (unorm && k == S2_DEP_T3_WORD ? S2_DEP_T3_UNORM_FLAG : 0));
       struct s2_ins *l = list_last_entry(&s->ins, struct s2_ins, link);
@@ -6084,7 +6095,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
       l->in.nosched |= !!(var & SGX_DEP_VARIANT_NOSCHED);
       if (k == S2_DEP_T2_WORD)
          l->tex_base = unit + 1;
-      if ((var & SGX_DEP_VARIANT_STATE_FIRST) && !c->state_late) {
+      if ((var & SGX_DEP_VARIANT_STATE_FIRST) && !c->state_late && base_i < 0) {
          c->state_first = true;
          /* the program's start: no temporary of the coordinate's arithmetic shares the quad */
          list_del(&l->link);
@@ -6172,6 +6183,19 @@ sgx2_reads_a_cube(const struct sgx_ctx *c, nir_function_impl *impl)
       nir_foreach_instr (instr, blk)
          if (instr->type == nir_instr_type_tex &&
              nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+            return true;
+   return false;
+}
+
+/* Whether a program gives a read its own texture state (nir_tex_src_texture_handle, a 2D array's
+ * layer): smp's state operand takes it, and the PDS's samples, whose words are the draw's, do not */
+bool
+sgx2_reads_by_state(nir_function_impl *impl)
+{
+   nir_foreach_block (blk, impl)
+      nir_foreach_instr (instr, blk)
+         if (instr->type == nir_instr_type_tex &&
+             nir_tex_instr_src_index(nir_instr_as_tex(instr), nir_tex_src_texture_handle) >= 0)
             return true;
    return false;
 }
@@ -6480,6 +6504,8 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
    int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
 
    bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   /* (a state of its own, a 2D array's layer, is one source more) */
+   const unsigned state_srcs = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0;
 
    /* a vertex program's read: texture2D, textureCube or their Lod forms, the explicit-lod smp
     * (usse2-isa.md "0x1c, texture reads in a vertex program"); no shadow compare has run */
@@ -6489,7 +6515,7 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
 
       if ((tex->op != nir_texop_tex && !lod) ||
           (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !vcube) ||
-          tex->is_array || tex->is_shadow || ci < 0 || tex->num_srcs != (lod ? 2u : 1u) ||
+          tex->is_array || tex->is_shadow || ci < 0 || tex->num_srcs != (lod ? 2u : 1u) + state_srcs ||
           tex->coord_components != (vcube ? 3u : 2u) || tex->def.num_components != S2_VEC4 ||
           tex->def.bit_size != 32) {
          sgx_fail(c, "USSE2: a vertex program samples only 2D and cube samplers, with or "
@@ -6513,7 +6539,7 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
 
    if (c->stage != MESA_SHADER_FRAGMENT || (tex->op != nir_texop_tex && !lodded) ||
        (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !cube) || tex->is_array || tex->is_shadow ||
-       ci < 0 || tex->num_srcs != (lodded ? 2u : 1u) || tex->coord_components != (cube ? 3u : 2u) ||
+       ci < 0 || tex->num_srcs != (lodded ? 2u : 1u) + state_srcs || tex->coord_components != (cube ? 3u : 2u) ||
        tex->def.num_components != S2_VEC4 || tex->def.bit_size != 32) {
       sgx_fail(c, "USSE2: only texture2D(sampler2D, varying) and textureCube(samplerCube, varying) "
                   "are sampled; a computed coordinate is a dependent read. Bias, lod, other "
@@ -12627,6 +12653,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
       out->n_out_regs = c->n_out_regs;
       /* (the units its reads take: the driver's key holds their texture words) */
       out->dep_tex_read = s->dep_units;
+      out->tex_own_units = s->dep_own_units;
       return s2_dump(s, out);
    }
 
@@ -12668,6 +12695,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
             };
          }
          out->dep_tex_read = s->dep_units;
+         out->tex_own_units = s->dep_own_units;
          out->dep_hw_clamp = s->c->dep_hw_clamp;
          out->dep_sa_base = s->dep_sa_base;
          out->n_dep_sa = s->n_dep_sa;
@@ -12697,6 +12725,7 @@ s2_finish(struct s2_ctx *s, struct sgx_shader *out)
    }
    out->n_pa = s2_pixel_pa_regs(s);
    out->dep_tex_read = s->dep_units;
+   out->tex_own_units = s->dep_own_units;
    out->dep_hw_clamp = s->c->dep_hw_clamp;
    out->dep_sa_base = s->dep_sa_base;
    out->n_dep_sa = s->n_dep_sa;
@@ -12885,6 +12914,7 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
 
    s.all_dep = c->opts->dep_force || c->opts->tex_float || s2_any_computed_coord(impl) ||
                sgx2_two_reads_in_arithmetic(c, impl) || sgx2_reads_a_cube(c, impl) ||
+               sgx2_reads_by_state(impl) ||
                sgx2_sample_beside_varyings(c, impl);
    s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
    s.dep_pa0_ok = s2_no_input_after_tex(impl);

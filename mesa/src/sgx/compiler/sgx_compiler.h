@@ -68,6 +68,7 @@ struct sgx_layout {
 
 /* a texture's state words as the SGX544's smp reads them (T0 to T3) */
 #define SGX_DEP_TEX_WORDS 4u
+#define SGX_DEP_TEX_BASE_WORD 2u /* T2: the texture's address */
 /* the dependent read's variants (sgx_compile_options.dep_variant) */
 #define SGX_DEP_VARIANT_STATE_FIRST 0x1u /* the four state limms start the program, the quad living on to the smp */
 #define SGX_DEP_VARIANT_PAD         0x2u /* nops after the coordinate copy and after the state limms */
@@ -465,6 +466,10 @@ struct sgx_compile_options {
  * T3 and the texel's first channel is the compare's result (bit 5: bits 2-3
  * are the plane, bit 4 is the derivative mark) */
 #define SGX_TEX_PCF 32
+/* a txl whose LOD is the same in a quad's four pixels, to be read through the state of the levels it
+ * picks (sgx_lower_level_reads), and one of those whose LOD is a level's whole number */
+#define SGX_TEX_LEVEL_READ 64
+#define SGX_TEX_WHOLE_LOD  128
 
 /* a vertex attribute's raw format in PA, unpacked by the shader. Components
  * a format doesn't hold read as 0, 0, 1 (y, z, w) */
@@ -738,6 +743,9 @@ struct sgx_shader {
     * are not in sa; tex_base_units: the units all of whose such limms are listed (the driver writes
     * a new address there, sgx_usse2_specialize) */
    uint32_t tex_base_units;
+   /* USSE2: the units with a read whose address the program makes from its texture state source (a 2D
+    * array's layer): the address is in its arithmetic, so a new one is a new program */
+   uint32_t tex_own_units;
    unsigned n_tex_base;
    struct sgx_tex_base tex_base[SGX_TEX_BASES_MAX];
    /* with sec_sa: the program's own values the draw's secondary writes, value k to
@@ -963,6 +971,31 @@ bool sgx_slice_coords(struct nir_builder *b, struct nir_def *str, const struct s
 /* a fragment program's 3D samples as samples of the tiles, units[u] (n of them) unit u's. Before
  * nir_lower_tex */
 bool sgx_lower_slices_fs(struct nir_shader *fs, const struct sgx_slices *units, unsigned n);
+
+/* A mipmapped texture whose levels the program reads one at a time, each as a texture of its own
+ * without mipmaps (the SGX544's sampler doesn't wrap a LINEAR filter's farther texel past the edge
+ * of a mipmapped texture whose size is no power of two): its levels' words */
+#define SGX_LEVEL_READS_MAX 13u /* 4096 texels a side */
+struct sgx_level_reads {
+   uint8_t levels;  /* 0 for a unit the sampler reads by itself */
+   bool mip_linear; /* two levels mixed, else the nearest one */
+   bool mag_half;   /* a level of detail up to 0.5, not 0, magnifies */
+   uint32_t t0_mag, t0_min;           /* a level's T0 when it is magnified, and when minified */
+   uint32_t t1[SGX_LEVEL_READS_MAX];  /* its size */
+   uint32_t at[SGX_LEVEL_READS_MAX];  /* its bytes from the first level's */
+};
+/* T0, T1 and the byte offset of a level, as raw words */
+struct sgx_level_state {
+   struct nir_def *t0, *t1, *at;
+};
+/* the state of the level that lod (from 0 to the last level, a float) reads, or with a LINEAR mip
+ * filter of both: then true, and the second one's weight. whole: lod is a level's number */
+bool sgx_level_pick(struct nir_builder *b, struct nir_def *lod, const struct sgx_level_reads *r,
+                    bool whole, struct sgx_level_state st[2], struct nir_def **weight);
+/* the SGX_TEX_LEVEL_READ samples of 2D textures as reads of single levels, units[u] and words[u] (T0
+ * to T3) unit u's. A sample with a state of its own (a 2D array's layer) keeps its T2 as the base */
+bool sgx_lower_level_reads(struct nir_shader *s, const struct sgx_level_reads *units,
+                           const uint32_t (*words)[SGX_DEP_TEX_WORDS], unsigned n);
 
 /* GLSL 1.30's texture functions on what smp has: textureGrad as an
  * explicit LOD, the Offset variants and rectangle textures through the

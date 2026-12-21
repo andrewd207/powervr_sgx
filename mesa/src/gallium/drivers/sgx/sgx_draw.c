@@ -3566,6 +3566,23 @@ out:
    }
 }
 
+/* the depth textures the program reads, of those bound to its stage, ready to be sampled
+ * (sgx_resource_zls_for_sampling). Only those: st/mesa leaves the views of the program before bound
+ * under one that samples nothing, so a shadow map is still bound while the next one is drawn into it.
+ * Taking it for a texture the draw reads ended the render its clear had begun, copied the clear and
+ * loaded it back. */
+static void
+zls_for_used_views(struct sgx_context *ctx, const struct sgx_pipe_shader *so,
+                   struct pipe_sampler_view *const *views, unsigned n_views)
+{
+   const uint32_t used = so ? sgx_fs_textures_used(so) : 0;
+
+   for (unsigned i = 0; i < n_views; i++)
+      if ((i >= PIPE_MAX_SAMPLERS || used >> i & 1) && views[i] && views[i]->texture &&
+          views[i]->target != PIPE_BUFFER)
+         sgx_resource_zls_for_sampling(ctx, sgx_resource(views[i]->texture));
+}
+
 static void
 sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
              unsigned drawid_offset,
@@ -3599,9 +3616,8 @@ sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
    }
    if (sgx_screen(pctx->screen)->core->usse == SGX_USSE2) {
-      for (unsigned i = 0; i < ctx->n_views; i++)
-         if (ctx->views[i] && ctx->views[i]->texture && ctx->views[i]->target != PIPE_BUFFER)
-            sgx_resource_zls_for_sampling(ctx, sgx_resource(ctx->views[i]->texture));
+      zls_for_used_views(ctx, ctx->fs, ctx->views, ctx->n_views);
+      zls_for_used_views(ctx, ctx->vs, ctx->vs_views, ctx->n_vs_views);
       sgx_draw544_vbo(ctx, info, drawid_offset, indirect, draws, num_draws);
       return;
    }

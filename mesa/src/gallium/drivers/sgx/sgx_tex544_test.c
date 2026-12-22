@@ -1300,6 +1300,205 @@ test_level_reads(void)
    CHECK(!sgx544_tex_level_reads(&view, &ss, &r) && !r.levels, "no mipmap filter");
 }
 
+/* ---- textures past 2048 texels a side (to T1's 4096) ---- */
+
+#define BIG_SIDE          4096u /* SGX544_T1_SIZE_MAX */
+#define BIG_HALF          2048u /* the old limit: the side's top bit */
+#define BIG_LEVELS        13u   /* 4096 to 1 */
+#define THIN_SIDE         16u
+/* a compositor's window at scale 2 (gtk4-widget-factory under Weston, 2026-12-20), padded */
+#define WIN_W             2486u
+#define WIN_H             1594u
+#define WIN_PAD_W         4096u
+#define WIN_PAD_H         2048u
+#define WIN_PITCH_TEXELS  2488u /* the width on 8 texels (layout 3) */
+#define WIN_STRIDED_PITCH 2560u
+/* a box that straddles x 2048 and the rows around 1024 */
+#define WIN_BOX_X0        2000u
+#define WIN_BOX_Y0        700u
+#define WIN_BOX_X1        2300u
+#define WIN_BOX_Y1        1100u
+#define TALL_NPOT_H       3000u
+#define BIG_BOXES         6u
+
+/* the bytes of a chain of square-or-not RGBA levels from w0 x h0, worked out here */
+static size_t
+rgba_chain_offset(unsigned w0, unsigned h0, unsigned level)
+{
+   size_t off = 0;
+
+   for (unsigned l = 0; l < level; l++)
+      off += (size_t)sgx544_tex_pad(MAX2(w0 >> l, 1)) * sgx544_tex_pad(MAX2(h0 >> l, 1)) * BYTES_RGBA;
+   return off;
+}
+
+static void
+test_past_2048(void)
+{
+   struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_B8G8R8A8_UNORM);
+   struct sgx544_tex_state s = STATE(PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, false,
+                                     false, PIPE_TEX_MIPFILTER_NONE, false);
+   uint32_t t[SGX544_TEX_WORDS];
+   unsigned layout;
+
+   /* the padding */
+   CHECK(sgx544_tex_pad(WIN_W) == WIN_PAD_W && sgx544_tex_pad(WIN_H) == WIN_PAD_H, "%u x %u pads to %u x %u",
+         WIN_W, WIN_H, sgx544_tex_pad(WIN_W), sgx544_tex_pad(WIN_H));
+   CHECK(sgx544_tex_pad(BIG_SIDE) == BIG_SIDE && sgx544_tex_pad(BIG_HALF + 1) == BIG_SIDE, "4096");
+   CHECK(sgx544_tex_level_bytes(&f, WIN_W, WIN_H) == (size_t)WIN_PAD_W * WIN_PAD_H * BYTES_RGBA,
+         "the window's level: %zu bytes", sgx544_tex_level_bytes(&f, WIN_W, WIN_H));
+
+   /* the top bit of each side: a square's x11 is index bit 23 (2048 * 2048 * 2), y11 bit 22; a thin image's squares
+    * follow one another, the 129th at 128 squares of 256 texels */
+   CHECK(sgx544_tex_twiddle(BIG_HALF, 0, BIG_SIDE, BIG_SIDE) == (size_t)BIG_HALF * BIG_HALF * 2, "x 2048 of 4096 x 4096: %#zx",
+         sgx544_tex_twiddle(BIG_HALF, 0, BIG_SIDE, BIG_SIDE));
+   CHECK(sgx544_tex_twiddle(0, BIG_HALF, BIG_SIDE, BIG_SIDE) == (size_t)BIG_HALF * BIG_HALF, "y 2048 of 4096 x 4096: %#zx",
+         sgx544_tex_twiddle(0, BIG_HALF, BIG_SIDE, BIG_SIDE));
+   CHECK(sgx544_tex_twiddle(BIG_SIDE - 1, BIG_SIDE - 1, BIG_SIDE, BIG_SIDE) ==
+            (size_t)BIG_SIDE * BIG_SIDE - 1,
+         "the last texel of 4096 x 4096");
+   CHECK(sgx544_tex_twiddle(BIG_HALF, 0, BIG_SIDE, THIN_SIDE) == (size_t)BIG_HALF * THIN_SIDE,
+         "x 2048 of 4096 x 16: %#zx", sgx544_tex_twiddle(BIG_HALF, 0, BIG_SIDE, THIN_SIDE));
+   CHECK(sgx544_tex_twiddle(0, BIG_HALF, THIN_SIDE, BIG_SIDE) == (size_t)BIG_HALF * THIN_SIDE,
+         "y 2048 of 16 x 4096: %#zx", sgx544_tex_twiddle(0, BIG_HALF, THIN_SIDE, BIG_SIDE));
+   CHECK(sgx544_tex_twiddle(BIG_HALF, 0, WIN_PAD_W, WIN_PAD_H) == (size_t)WIN_PAD_H * WIN_PAD_H,
+         "x 2048 of the window: the second square");
+   check_bijection(BIG_SIDE, THIN_SIDE);
+   check_bijection(THIN_SIDE, BIG_SIDE);
+   check_bijection(WIN_PAD_W, WIN_PAD_H);
+   check_bijection(BIG_SIDE, BIG_SIDE);
+
+   /* a chain of 13 levels: its offsets are the padded levels', 64 MiB for level 0 */
+   CHECK(sgx544_tex_level_offset(&f, BIG_SIDE, BIG_SIDE, 1) == (size_t)BIG_SIDE * BIG_SIDE * BYTES_RGBA,
+         "level 1 of 4096 x 4096");
+   for (unsigned l = 0; l < BIG_LEVELS; l++) {
+      CHECK(sgx544_tex_level_offset(&f, BIG_SIDE, BIG_SIDE, l) == rgba_chain_offset(BIG_SIDE, BIG_SIDE, l),
+            "level %u of 4096 x 4096 at %#zx", l, sgx544_tex_level_offset(&f, BIG_SIDE, BIG_SIDE, l));
+      CHECK(sgx544_tex_level_offset(&f, BIG_SIDE, THIN_SIDE, l) == rgba_chain_offset(BIG_SIDE, THIN_SIDE, l),
+            "level %u of 4096 x 16", l);
+      CHECK(sgx544_tex_level_offset(&f, WIN_W, WIN_H, l) == rgba_chain_offset(WIN_W, WIN_H, l),
+            "level %u of the window", l);
+   }
+   CHECK(sgx544_tex_chain_bytes(&f, BIG_SIDE, BIG_SIDE, BIG_LEVELS - 1) ==
+            rgba_chain_offset(BIG_SIDE, BIG_SIDE, BIG_LEVELS),
+         "the 4096 x 4096 chain: %zu bytes", sgx544_tex_chain_bytes(&f, BIG_SIDE, BIG_SIDE, BIG_LEVELS - 1));
+
+   /* both encoders, whole levels and boxes (one across x 2048), and back */
+   static const enum pipe_format big_formats[] = {PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8X8_UNORM,
+                                                  PIPE_FORMAT_L8A8_UNORM, PIPE_FORMAT_L8_UNORM,
+                                                  PIPE_FORMAT_ETC1_RGB8};
+   for (unsigned i = 0; i < ARRAY_LEN(big_formats); i++) {
+      compare_level(big_formats[i], BIG_SIDE, THIN_SIDE, false, BIG_BOXES);
+      compare_level(big_formats[i], THIN_SIDE, BIG_SIDE, false, BIG_BOXES);
+      compare_level(big_formats[i], WIN_W, WIN_H, false, BIG_BOXES);
+      compare_chains(big_formats[i], BIG_SIDE, THIN_SIDE, 1);
+      compare_chains(big_formats[i], THIN_SIDE, BIG_SIDE, 1);
+   }
+   compare_level(PIPE_FORMAT_B8G8R8A8_UNORM, BIG_SIDE, BIG_SIDE, false, BIG_BOXES);
+   {
+      const size_t stride = (size_t)WIN_W * BYTES_RGBA, lin_bytes = stride * WIN_H;
+      const size_t bytes = sgx544_tex_level_bytes(&f, WIN_W, WIN_H);
+      uint8_t *lin = malloc(lin_bytes), *back = malloc(lin_bytes), *a = malloc(bytes), *b = malloc(bytes);
+
+      rnd_fill(lin, lin_bytes);
+      {
+         uint8_t *before = malloc(bytes + GUARD_BYTES), *ra = malloc(bytes + GUARD_BYTES),
+                 *rb = malloc(bytes + GUARD_BYTES);
+
+         rnd_fill(before, bytes + GUARD_BYTES);
+         CHECK(same_box(&f, WIN_W, WIN_H, lin, stride, before, ra, rb, WIN_BOX_X0, WIN_BOX_Y0, WIN_BOX_X1,
+                        WIN_BOX_Y1),
+               "the window, a box across x 2048");
+         free(before);
+         free(ra);
+         free(rb);
+      }
+      rnd_fill(a, bytes);
+      memcpy(b, a, bytes);
+      sgx544_tex_encode_box_ref(&f, WIN_W, WIN_H, a, lin, stride, 0, 0, ~0u, ~0u);
+      sgx544_tex_encode_box(&f, WIN_W, WIN_H, b, lin, stride, 0, 0, ~0u, ~0u);
+      CHECK(!memcmp(a, b, bytes), "the window, whole");
+      sgx544_tex_decode_box(&f, WIN_W, WIN_H, back, stride, b, 0, 0, ~0u, ~0u);
+      CHECK(!memcmp(lin, back, lin_bytes), "the window does not round-trip");
+      /* a sub-image across x 2048 changes that box and nothing else */
+      for (unsigned y = WIN_BOX_Y0; y < WIN_BOX_Y1; y++)
+         for (unsigned x = WIN_BOX_X0; x < WIN_BOX_X1; x++)
+            lin[y * stride + x * BYTES_RGBA] ^= 0xff;
+      memcpy(a, b, bytes);
+      sgx544_tex_encode_box(&f, WIN_W, WIN_H, b, lin, stride, WIN_BOX_X0, WIN_BOX_Y0, WIN_BOX_X1, WIN_BOX_Y1);
+      unsigned changed = 0, outside = 0;
+
+      for (size_t k = 0; k < bytes; k++) {
+         if (a[k] == b[k])
+            continue;
+         unsigned x, y;
+
+         sgx544_tex_untwiddle(k / BYTES_RGBA, WIN_PAD_W, WIN_PAD_H, &x, &y);
+         changed++;
+         outside += x < WIN_BOX_X0 || x >= WIN_BOX_X1 || y < WIN_BOX_Y0 || y >= WIN_BOX_Y1;
+      }
+      CHECK(changed == (WIN_BOX_X1 - WIN_BOX_X0) * (WIN_BOX_Y1 - WIN_BOX_Y0) && !outside,
+            "the sub-image changed %u bytes, %u outside its box", changed, outside);
+      free(lin);
+      free(back);
+      free(a);
+      free(b);
+   }
+
+   /* the words: each side less one in 12 bits, 4096 too */
+   CHECK(sgx544_tex_words_raw(&f, BIG_SIDE, BIG_SIDE, &s, BASE_VA, t) &&
+            FIELD_GET(SGX544_T1_WIDTH_MASK, t[1]) == BIG_SIDE - 1 &&
+            FIELD_GET(SGX544_T1_HEIGHT_MASK, t[1]) == BIG_SIDE - 1,
+         "4096 x 4096: T1 %#x", t[1]);
+   CHECK(sgx544_tex_words_raw(&f, WIN_W, WIN_H, &s, BASE_VA, t) &&
+            FIELD_GET(SGX544_T1_WIDTH_MASK, t[1]) == WIN_W - 1 &&
+            FIELD_GET(SGX544_T1_HEIGHT_MASK, t[1]) == WIN_H - 1 &&
+            FIELD_GET(SGX544_T1_FORMAT_MASK, t[1]) == SGX544_T1_FORMAT_VAL_RGBA8888,
+         "the window: T1 %#x", t[1]);
+   CHECK(!sgx544_tex_words_raw(&f, BIG_SIDE, BIG_SIDE + 1, &s, BASE_VA, t), "4097 high has a word");
+   s.mipmapped = true;
+   s.mip_filter = PIPE_TEX_MIPFILTER_LINEAR;
+   CHECK(sgx544_tex_words_raw(&f, BIG_SIDE, THIN_SIDE, &s, BASE_VA, t) &&
+            FIELD_GET(SGX544_T0_B17_26_MASK, t[0]) == SGX544_T0_B17_26_VAL_MIPS,
+         "a 4096 x 16 mipmap: T0 %#x", t[0]);
+
+   /* sampled where it lies: the window at the 8-texel pitch, or strided */
+   CHECK(sgx544_tex_linear_layout(WIN_W, WIN_PITCH_TEXELS, &layout) && layout == SGX544_T1_LAYOUT_VAL_LINEAR,
+         "the window's rows: layout %u", layout);
+   CHECK(sgx544_tex_linear_layout(WIN_W, WIN_STRIDED_PITCH, &layout) &&
+            layout == SGX544_T1_LAYOUT_VAL_STRIDED,
+         "the window strided: layout %u", layout);
+   CHECK(sgx544_tex_linear_layout(BIG_SIDE, BIG_SIDE, &layout) && layout == SGX544_T1_LAYOUT_VAL_LINEAR,
+         "4096 rows: layout %u", layout);
+   CHECK(sgx544_tex_target_words(PIPE_FORMAT_B8G8R8A8_UNORM, WIN_W, WIN_H, BASE_VA, WIN_PITCH_TEXELS, t) &&
+            FIELD_GET(SGX544_T1_LAYOUT_MASK, t[1]) == SGX544_T1_LAYOUT_VAL_LINEAR &&
+            FIELD_GET(SGX544_T1_WIDTH_MASK, t[1]) == WIN_W - 1,
+         "the window's rows: T1 %#x", t[1]);
+
+   /* a 4096 mipmap read a level at a time: all 13 levels fit */
+   {
+      struct pipe_resource res = {.format = PIPE_FORMAT_R8G8B8A8_UNORM, .width0 = BIG_SIDE,
+                                  .height0 = TALL_NPOT_H, .depth0 = 1, .array_size = 1,
+                                  .last_level = BIG_LEVELS - 1, .target = PIPE_TEXTURE_2D};
+      struct pipe_sampler_view view = {.texture = &res, .format = res.format, .target = res.target};
+      struct pipe_sampler_state ss = {.wrap_s = PIPE_TEX_WRAP_REPEAT, .wrap_t = PIPE_TEX_WRAP_REPEAT,
+                                      .min_img_filter = PIPE_TEX_FILTER_LINEAR,
+                                      .mag_img_filter = PIPE_TEX_FILTER_LINEAR,
+                                      .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR};
+      struct sgx544_tex_fmt rgba = fmt(PIPE_FORMAT_R8G8B8A8_UNORM);
+      struct sgx_level_reads r;
+
+      view.u.tex.last_level = BIG_LEVELS - 1;
+      CHECK(sgx544_tex_level_reads(&view, &ss, &r) && r.levels == BIG_LEVELS, "4096 x 3000: %u levels",
+            r.levels);
+      CHECK(seam_size(r.t1[0], SGX544_T1_WIDTH_MASK) == BIG_SIDE &&
+               seam_size(r.t1[0], SGX544_T1_HEIGHT_MASK) == TALL_NPOT_H,
+            "level 0's T1 %#x", r.t1[0]);
+      CHECK(r.at[BIG_LEVELS - 1] == sgx544_tex_level_offset(&rgba, BIG_SIDE, TALL_NPOT_H, BIG_LEVELS - 1),
+            "the last level at %#x", r.at[BIG_LEVELS - 1]);
+   }
+}
+
 int
 main(void)
 {
@@ -1330,6 +1529,7 @@ main(void)
    test_slices_levels();
    test_slices_agree();
    test_level_reads();
+   test_past_2048();
    if (failures) {
       printf("%d failures\n", failures);
       return 1;

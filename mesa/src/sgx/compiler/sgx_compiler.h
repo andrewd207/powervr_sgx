@@ -1022,6 +1022,57 @@ struct sgx_level_reads {
  * A sample with a state of its own (a 2D array's layer) keeps its T2 as the base */
 bool sgx_lower_level_reads(struct nir_shader *s, const struct sgx_level_reads *units, unsigned n);
 
+/*
+ * A repeated or mirrored NPOT axis read LINEAR (sgx_seam544, hardware 2026-12-21): the SGX544's
+ * sampler clamps the tap past the texture's real edge, so the last half texel mixes the last texel
+ * with itself, not with texel 0, with mipmaps and without, in a plain (PDS), a dependent and a biased
+ * read alike; and MIRRORED_REPEAT reads a texel from the wrong end at a few pixels right on a
+ * period's edge. Writing into the padding changes nothing (it is not read). So the pixel program does
+ * such a unit's LINEAR filter along those axes itself (sgx_lower_npot_wrap): per axis it takes the
+ * two texels GL's filter mixes, wraps their indices itself, and reads each at its centre inside the
+ * first period, where the sampler's own filter along that axis gives that texel alone; the other
+ * axis stays the sampler's. Two reads for one axis, four for two, twice that for a LINEAR mip
+ * filter; NEAREST, POT, CLAMP and the other units keep their one read.
+ */
+#define SGX_NPOT_WRAP_S_SHIFT      0
+#define SGX_NPOT_WRAP_S_FLAG       BITFIELD_BIT(SGX_NPOT_WRAP_S_SHIFT)
+#define SGX_NPOT_WRAP_T_SHIFT      1
+#define SGX_NPOT_WRAP_T_FLAG       BITFIELD_BIT(SGX_NPOT_WRAP_T_SHIFT)
+#define SGX_NPOT_WRAP_AXES         2u
+/* the mip filter: none (one level read), the nearest level, two levels mixed */
+#define SGX_NPOT_WRAP_MIP_NONE     0u
+#define SGX_NPOT_WRAP_MIP_NEAREST  1u
+#define SGX_NPOT_WRAP_MIP_LINEAR   2u
+/* the centre's nudge, in texels: past the centre by half the sampler's weight step (1/64 texel,
+ * sgx544-a31.md "NPOT linear filtering is a fixed-point lerp"), so a position a hair under it still
+ * gives the next texel a weight of 0 */
+#define SGX_NPOT_WRAP_WEIGHT_STEPS 64.0f
+#define SGX_NPOT_WRAP_NUDGE        (0.5f / SGX_NPOT_WRAP_WEIGHT_STEPS)
+#define SGX_NPOT_WRAP_LOD_WORDS    3u /* the bias, the least and the most LOD */
+/* the LOD up to which a sampler magnifies: 0, or 0.5 beside a NEAREST_MIPMAP_* minification in
+ * OpenGL 2.1 and ES 2.0 (mag_half) */
+#define SGX_NPOT_WRAP_MAG_HALF     0.5f
+
+struct sgx_npot_wrap {
+   uint8_t axes;      /* SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG: the axes filtered in the program; 0 none */
+   uint8_t mirror;    /* the same bits: the axes whose wrap is MIRRORED_REPEAT (REPEAT the others) */
+   uint8_t mip;       /* SGX_NPOT_WRAP_MIP_*: NONE for a view of one level */
+   bool mag_linear, min_linear;
+   bool mag_half;     /* it magnifies up to a LOD of SGX_NPOT_WRAP_MAG_HALF, not 0 */
+   uint8_t top;       /* the view's last level, counted from its first */
+   uint16_t size[SGX_NPOT_WRAP_AXES]; /* the view's first level */
+   /* the sampler's LOD bias, least and most LOD (GL's clamps, not the levels') */
+   float lod[SGX_NPOT_WRAP_LOD_WORDS];
+};
+/* a fragment program's samples of 2D textures with the filter above, units[u] (n of them) unit u's.
+ * Before nir_lower_tex; after the divergence analysis */
+bool sgx_lower_npot_wrap(struct nir_shader *s, const struct sgx_npot_wrap *units, unsigned n);
+/* its arithmetic along one axis: the centres c[0] and c[1] (in the first period) of the two texels GL's
+ * filter mixes along an axis of a level sz texels wide (inv: 1 / sz, both floats) at coordinate x,
+ * with the wrap of a MIRRORED_REPEAT axis (mirror) or a REPEAT one; returns the second one's weight */
+struct nir_def *sgx_npot_wrap_axis(struct nir_builder *b, struct nir_def *x, struct nir_def *sz,
+                                   struct nir_def *inv, bool mirror, struct nir_def *c[2]);
+
 /* GLSL 1.30's texture functions on what smp has: textureGrad as an
  * explicit LOD, the Offset variants and rectangle textures through the
  * texture's size, 1D as 2D, texelFetch as an explicit-LOD read at the

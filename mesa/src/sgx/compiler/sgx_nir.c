@@ -737,6 +737,225 @@ sgx_lower_level_reads(nir_shader *s, const struct sgx_level_reads *units, unsign
    return nir_shader_tex_pass(s, lower_level_read, nir_metadata_control_flow, &d);
 }
 
+/*
+ * A repeated or mirrored NPOT axis read LINEAR (struct sgx_npot_wrap, sgx_compiler.h): the program does the filter along those axes. Per axis, at a level n texels
+ * wide, x = s * n - 0.5 gives GL's two texels floor(x) and floor(x) + 1 and the weight fract(x);
+ * each index is wrapped here (REPEAT: modulo n; MIRRORED_REPEAT: modulo 2n, then folded) and read at
+ * its centre in the first period, (j + 0.5 + SGX_NPOT_WRAP_NUDGE) / n, where the sampler's own filter
+ * gives that texel alone; the other axis keeps the read's own coordinate and the sampler's filter.
+ * One axis is two reads mixed by its weight, two axes four. Without mipmaps and with one filter the
+ * reads keep the sample's own form; otherwise the LOD is worked out here (lower_lod_ctl's way: the
+ * coordinate's coarse derivatives, a textureLod's or textureGrad's own, plus the bias, clamped), the
+ * reads take its level explicitly, a LINEAR mip filter mixing two levels' four or eight, and where the
+ * LOD asks for a NEAREST filter the sample stays the sampler's. A projected sample is divided first.
+ * Before nir_lower_tex: the view's swizzle goes onto each read. Not a sample with an offset, a
+ * compare, or in divergent flow when its LOD is implicit.
+ */
+#define NPOT_WRAP_HALF     0.5f
+
+struct npot_wrap_data {
+   const struct sgx_npot_wrap *units;
+   unsigned n;
+};
+
+nir_def *
+sgx_npot_wrap_axis(nir_builder *b, nir_def *x, nir_def *sz, nir_def *inv, bool mirror, nir_def *c[2])
+{
+   nir_def *p = nir_ffma(b, x, sz, nir_imm_float(b, -NPOT_WRAP_HALF));
+   nir_def *i = nir_ffloor(b, p);
+   /* the period: n texels, or 2n mirrored */
+   nir_def *period = mirror ? nir_fmul_imm(b, sz, 2.0) : sz;
+   nir_def *per_inv = mirror ? nir_fmul_imm(b, inv, NPOT_WRAP_HALF) : inv;
+
+   for (unsigned k = 0; k < 2; k++) {
+      nir_def *ik = k ? nir_fadd_imm(b, i, 1.0) : i;
+      /* (the index plus a half over the period is never a whole number: floor is exact) */
+      nir_def *q = nir_ffloor(b, nir_fmul(b, nir_fadd_imm(b, ik, NPOT_WRAP_HALF), per_inv));
+      nir_def *m = nir_ffma(b, nir_fneg(b, period), q, ik);
+
+      if (mirror)
+         m = nir_fmin(b, m, nir_fsub(b, nir_fadd_imm(b, period, -1.0), m));
+      c[k] = nir_fmul(b, nir_fadd_imm(b, m, NPOT_WRAP_HALF + SGX_NPOT_WRAP_NUDGE), inv);
+   }
+   return nir_fsub(b, p, i);
+}
+
+/* a read like tex's at coord, at level lod (an integer as a float) when not NULL */
+static nir_def *
+npot_wrap_read(nir_builder *b, nir_tex_instr *tex, nir_def *coord, nir_def *lod)
+{
+   nir_tex_instr *t = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+
+   nir_builder_instr_insert(b, &t->instr);
+   nir_src_rewrite(&t->src[nir_tex_instr_src_index(t, nir_tex_src_coord)].src, coord);
+   if (lod) {
+      static const nir_tex_src_type drop[] = {nir_tex_src_bias, nir_tex_src_ddx, nir_tex_src_ddy,
+                                              nir_tex_src_lod, nir_tex_src_min_lod};
+
+      for (unsigned k = 0; k < ARRAY_SIZE(drop); k++) {
+         const int j = nir_tex_instr_src_index(t, drop[k]);
+
+         if (j >= 0)
+            nir_tex_instr_remove_src(t, j);
+      }
+      t->op = nir_texop_txl;
+      nir_tex_instr_add_src(t, nir_tex_src_lod, lod);
+   }
+   return &t->def;
+}
+
+/* GL's filter along the unit's axes at one level (sz its size, inv 1 / sz; lod NULL: the read's
+ * own form) */
+static nir_def *
+npot_wrap_level(nir_builder *b, nir_tex_instr *tex, const struct sgx_npot_wrap *nw, nir_def *st,
+                nir_def *sz, nir_def *inv, nir_def *lod)
+{
+   nir_def *c[SGX_NPOT_WRAP_AXES][2], *f[SGX_NPOT_WRAP_AXES];
+
+   for (unsigned a = 0; a < SGX_NPOT_WRAP_AXES; a++) {
+      if (!(nw->axes & BITFIELD_BIT(a))) {
+         c[a][0] = c[a][1] = nir_channel(b, st, a);
+         f[a] = NULL;
+         continue;
+      }
+      f[a] = sgx_npot_wrap_axis(b, nir_channel(b, st, a), nir_channel(b, sz, a), nir_channel(b, inv, a),
+                            nw->mirror & BITFIELD_BIT(a), c[a]);
+   }
+   const unsigned n = tex->def.num_components, bits = tex->def.bit_size;
+   nir_def *row[2];
+
+   /* (row by row, each mixed before the next is read: fewer texels live at once) */
+   for (unsigned y = 0; y < (f[1] ? 2u : 1u); y++) {
+      nir_def *t0 = npot_wrap_read(b, tex, nir_vec2(b, c[0][0], c[1][y]), lod);
+
+      row[y] = f[0] ? nir_flrp(b, t0, npot_wrap_read(b, tex, nir_vec2(b, c[0][1], c[1][y]), lod),
+                               nir_f2fN(b, nir_replicate(b, f[0], n), bits))
+                    : t0;
+   }
+   return f[1] ? nir_flrp(b, row[0], row[1], nir_f2fN(b, nir_replicate(b, f[1], n), bits)) : row[0];
+}
+
+static bool
+lower_npot_wrap(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct npot_wrap_data *d = data;
+   const unsigned u = tex->texture_index;
+
+   if (u >= d->n || !d->units[u].axes || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+       tex->is_array || tex->is_shadow || nir_alu_type_get_base_type(tex->dest_type) != nir_type_float ||
+       (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl &&
+        tex->op != nir_texop_txd) ||
+       nir_tex_instr_src_index(tex, nir_tex_src_coord) < 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_deref) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0)
+      return false;
+   const struct sgx_npot_wrap *nw = &d->units[u];
+   const bool mips = nw->mip != SGX_NPOT_WRAP_MIP_NONE;
+   const bool mixed = nw->mag_linear != nw->min_linear;
+   const bool implicit = tex->op == nir_texop_tex || tex->op == nir_texop_txb;
+   /* the LOD is needed for the levels or to pick the filter */
+   const bool need_lod = mips || mixed;
+
+   if (need_lod && implicit && tex->instr.block->divergent)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *q = nir_steal_tex_src(tex, nir_tex_src_projector);
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+
+   if (q)
+      nir_src_rewrite(&tex->src[ci].src, nir_fmul(b, tex->src[ci].src.ssa, nir_frcp(b, q)));
+   nir_def *st = nir_f2f32(b, nir_trim_vector(b, tex->src[ci].src.ssa, 2));
+   nir_def *size0 = nir_imm_vec2(b, nw->size[0], nw->size[1]);
+   nir_def *inv0 = nir_imm_vec2(b, 1.0f / nw->size[0], 1.0f / nw->size[1]);
+   nir_def *lod = NULL;
+
+   if (need_lod) {
+      if (tex->op == nir_texop_txl) {
+         lod = nir_f2f32(b, tex->src[nir_tex_instr_src_index(tex, nir_tex_src_lod)].src.ssa);
+      } else {
+         nir_def *dx, *dy;
+
+         if (tex->op == nir_texop_txd) {
+            dx = nir_f2f32(b, nir_trim_vector(b, tex->src[nir_tex_instr_src_index(tex, nir_tex_src_ddx)].src.ssa, 2));
+            dy = nir_f2f32(b, nir_trim_vector(b, tex->src[nir_tex_instr_src_index(tex, nir_tex_src_ddy)].src.ssa, 2));
+         } else {
+            dx = nir_ddx_coarse(b, st);
+            dy = nir_ddy_coarse(b, st);
+         }
+         nir_def *sx = nir_fmul(b, dx, size0), *sy = nir_fmul(b, dy, size0);
+
+         lod = nir_fmul_imm(b, nir_flog2(b, nir_fmax(b, nir_fdot(b, sx, sx), nir_fdot(b, sy, sy))),
+                            NPOT_WRAP_HALF);
+         const int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+
+         if (bi >= 0)
+            lod = nir_fadd(b, lod, nir_f2f32(b, tex->src[bi].src.ssa));
+      }
+      lod = nir_fmin(b, nir_fmax(b, nir_fadd_imm(b, lod, nw->lod[0]), nir_imm_float(b, nw->lod[1])),
+                     nir_imm_float(b, nw->lod[2]));
+   }
+   /* the LOD up to which it magnifies */
+   const float mag_to = nw->mag_half ? SGX_NPOT_WRAP_MAG_HALF : 0.0f;
+   nir_def *e;
+
+   if (!mips || !nw->min_linear) {
+      /* one level: the first (no mipmaps, or LINEAR only to magnify). Its reads take the LOD the
+       * filter is picked by when there are two filters, so that the sampler's filter along the
+       * other axis is the one picked here, not one from the wrapped coordinate's derivatives */
+      e = npot_wrap_level(b, tex, nw, st, size0, inv0,
+                          mips ? nir_imm_float(b, 0.0f) : mixed ? lod : NULL);
+   } else {
+      const float top = nw->top;
+      nir_def *l0, *l1 = NULL, *fl = NULL;
+
+      if (nw->mip == SGX_NPOT_WRAP_MIP_NEAREST) {
+         /* GL: 0 up to a LOD of 0.5, then ceil(lod + 0.5) - 1 */
+         l0 = nir_fmin(b, nir_fmax(b, nir_fceil(b, nir_fadd_imm(b, lod, -NPOT_WRAP_HALF)), nir_imm_float(b, 0.0f)),
+                       nir_imm_float(b, top));
+      } else {
+         nir_def *lp = nir_fmax(b, lod, nir_imm_float(b, 0.0f));
+         nir_def *fi = nir_ffloor(b, lp);
+
+         l0 = nir_fmin(b, fi, nir_imm_float(b, top));
+         l1 = nir_fmin(b, nir_fadd_imm(b, fi, 1.0), nir_imm_float(b, top));
+         fl = nir_fsub(b, lp, fi);
+      }
+      nir_def *lv[2] = {l0, l1};
+      nir_def *v[2];
+
+      for (unsigned k = 0; k < (l1 ? 2u : 1u); k++) {
+         /* the level's size: the first one's halved, at least 1 */
+         nir_def *sz = nir_fmax(b, nir_ffloor(b, nir_fmul(b, size0, nir_fexp2(b, nir_fneg(b, lv[k])))),
+                                nir_imm_vec2(b, 1.0f, 1.0f));
+
+         v[k] = npot_wrap_level(b, tex, nw, st, sz, nir_frcp(b, sz), lv[k]);
+      }
+      e = l1 ? nir_flrp(b, v[0], v[1], nir_f2fN(b, nir_replicate(b, fl, tex->def.num_components),
+                                                    tex->def.bit_size))
+             : v[0];
+   }
+   if (!mixed) {
+      nir_def_replace(&tex->def, e);
+      return true;
+   }
+   /* the filter the LOD picks: where it is NEAREST the sampler's own read is right */
+   nir_def *mag = nir_fge(b, nir_imm_float(b, mag_to), lod);
+   nir_def *lin = nw->mag_linear ? mag : nir_inot(b, mag);
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def_rewrite_uses_after(&tex->def, nir_bcsel(b, lin, e, &tex->def));
+   return true;
+}
+
+bool
+sgx_lower_npot_wrap(nir_shader *s, const struct sgx_npot_wrap *units, unsigned n)
+{
+   struct npot_wrap_data d = {units, n};
+
+   return nir_shader_tex_pass(s, lower_npot_wrap, nir_metadata_control_flow, &d);
+}
+
 static bool
 has_noperspective(nir_shader *nir, bool vertex)
 {

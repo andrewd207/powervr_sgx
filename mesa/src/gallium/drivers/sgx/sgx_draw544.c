@@ -214,6 +214,7 @@ sgx544_rt_knobs_read(struct sgx_draw_knobs *k)
    k->rt_inplace_any = debug_get_bool_option("SGX_RT_INPLACE_ANY", false);
    k->rt_sample_layout = debug_get_num_option("SGX_RT_SAMPLE_LAYOUT", SGX544_LAYOUT_OVERRIDE_OFF);
    k->no_level_reads = !debug_get_bool_option("SGX_LEVEL_READS", false);
+   k->no_npot_wrap = !debug_get_bool_option("SGX_NPOT_WRAP", true);
 }
 
 /* Why a linear surface can't be sampled in place with this sampler and format, or NULL.

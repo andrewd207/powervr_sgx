@@ -972,6 +972,64 @@ sgx544_tex_level_reads(const struct pipe_sampler_view *view, const struct pipe_s
    return true;
 }
 
+/* an axis of n texels whose LINEAR taps the sampler takes wrongly at the wrap */
+static bool
+npot_wrap_axis(enum pipe_tex_wrap wrap, unsigned n)
+{
+   return (wrap == PIPE_TEX_WRAP_REPEAT || wrap == PIPE_TEX_WRAP_MIRROR_REPEAT) &&
+          !util_is_power_of_two_nonzero(n);
+}
+
+bool
+sgx544_tex_npot_wrap(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
+                     struct sgx_npot_wrap *w)
+{
+   const struct pipe_resource *prsc = view->texture;
+   const unsigned first = view->u.tex.first_level;
+   struct sgx544_tex_fmt f;
+
+   *w = (struct sgx_npot_wrap){0};
+   if (view->target != PIPE_TEXTURE_2D || prsc->target != PIPE_TEXTURE_2D ||
+       view->u.tex.last_level < first || !sgx544_tex_format(prsc->format, &f) ||
+       sgx544_tex_is_z24(prsc->format) || util_format_is_pure_integer(view->format) ||
+       (ss->min_img_filter != PIPE_TEX_FILTER_LINEAR && ss->mag_img_filter != PIPE_TEX_FILTER_LINEAR))
+      return false;
+   const unsigned size[SGX_NPOT_WRAP_AXES] = {minify(prsc->width0, first), minify(prsc->height0, first)};
+   const enum pipe_tex_wrap wrap[SGX_NPOT_WRAP_AXES] = {ss->wrap_s, ss->wrap_t};
+
+   for (unsigned a = 0; a < SGX_NPOT_WRAP_AXES; a++) {
+      if (!npot_wrap_axis(wrap[a], size[a]))
+         continue;
+      w->axes |= BITFIELD_BIT(a);
+      if (wrap[a] == PIPE_TEX_WRAP_MIRROR_REPEAT)
+         w->mirror |= BITFIELD_BIT(a);
+   }
+   if (!w->axes)
+      return false;
+   w->top = view->u.tex.last_level - first;
+   w->mip = !w->top                                          ? SGX_NPOT_WRAP_MIP_NONE
+            : ss->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR  ? SGX_NPOT_WRAP_MIP_LINEAR
+            : ss->min_mip_filter == PIPE_TEX_MIPFILTER_NEAREST ? SGX_NPOT_WRAP_MIP_NEAREST
+                                                               : SGX_NPOT_WRAP_MIP_NONE;
+   w->mag_linear = ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
+   w->min_linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR;
+   w->mag_half = w->mip != SGX_NPOT_WRAP_MIP_NONE && w->mag_linear && !w->min_linear &&
+                 magnifies_to_half(ss);
+   /* a LINEAR minification beside a NEAREST magnification on a mipmap, along one axis: the program
+    * reads the first level at a LOD of 0, where the sampler's filter along the other axis is the
+    * NEAREST one, not the LINEAR one GL asks for from a LOD above 0; left to the sampler */
+   if (w->mip != SGX_NPOT_WRAP_MIP_NONE && w->min_linear && !w->mag_linear &&
+       w->axes != (SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG)) {
+      *w = (struct sgx_npot_wrap){0};
+      return false;
+   }
+   if (w->mip == SGX_NPOT_WRAP_MIP_NONE)
+      w->top = 0;
+   w->size[0] = size[0];
+   w->size[1] = size[1];
+   return true;
+}
+
 bool
 sgx544_tex_slice_grid(unsigned w, unsigned h, unsigned d, unsigned levels, struct sgx_slices *s)
 {

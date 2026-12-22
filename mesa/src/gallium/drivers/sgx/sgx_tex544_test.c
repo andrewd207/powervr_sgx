@@ -1568,6 +1568,86 @@ test_npot_chain(void)
    free(own);
 }
 
+
+/* which views and samplers have their NPOT wrap filtered in the program (sgx544_tex_npot_wrap) */
+#define NW_NPOT_W 63u
+#define NW_NPOT_H 57u
+#define NW_POT    64u
+
+static bool
+npot_wrap_case(unsigned w, unsigned h, enum pipe_texture_target target, enum pipe_format format,
+               enum pipe_tex_wrap ws, enum pipe_tex_wrap wt, enum pipe_tex_filter mag,
+               enum pipe_tex_filter min, enum pipe_tex_mipfilter mip, unsigned last,
+               struct sgx_npot_wrap *nw)
+{
+   struct pipe_resource res = {.format = format, .width0 = w, .height0 = h, .depth0 = 1,
+                               .array_size = 1, .last_level = last, .target = target};
+   struct pipe_sampler_view view = {.texture = &res, .format = format, .target = target};
+   const struct pipe_sampler_state ss = {.wrap_s = ws, .wrap_t = wt, .mag_img_filter = mag,
+                                         .min_img_filter = min, .min_mip_filter = mip};
+
+   view.u.tex.last_level = last;
+   return sgx544_tex_npot_wrap(&view, &ss, nw);
+}
+
+static void
+test_npot_wrap_units(void)
+{
+   const enum pipe_format rgba = PIPE_FORMAT_R8G8B8A8_UNORM;
+   const enum pipe_tex_filter lin = PIPE_TEX_FILTER_LINEAR, near = PIPE_TEX_FILTER_NEAREST;
+   const enum pipe_tex_wrap rep = PIPE_TEX_WRAP_REPEAT, mir = PIPE_TEX_WRAP_MIRROR_REPEAT,
+                            clamp = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+   struct sgx_npot_wrap nw;
+
+   CHECK(npot_wrap_case(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, lin, lin,
+                        PIPE_TEX_MIPFILTER_NONE, 0, &nw) &&
+            nw.axes == (SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG) && !nw.mirror &&
+            nw.mip == SGX_NPOT_WRAP_MIP_NONE && nw.size[0] == NW_NPOT_W && nw.size[1] == NW_NPOT_H,
+         "63x57 REPEAT LINEAR: both axes");
+   CHECK(npot_wrap_case(NW_POT, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, lin, lin,
+                        PIPE_TEX_MIPFILTER_NONE, 0, &nw) && nw.axes == SGX_NPOT_WRAP_T_FLAG,
+         "64x57: t alone");
+   CHECK(npot_wrap_case(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, mir, clamp, lin, lin,
+                        PIPE_TEX_MIPFILTER_NONE, 0, &nw) && nw.axes == SGX_NPOT_WRAP_S_FLAG &&
+            nw.mirror == SGX_NPOT_WRAP_S_FLAG,
+         "MIRRORED_REPEAT s, CLAMP t: s, mirrored");
+   CHECK(npot_wrap_case(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, lin, lin,
+                        PIPE_TEX_MIPFILTER_LINEAR, 5, &nw) && nw.mip == SGX_NPOT_WRAP_MIP_LINEAR &&
+            nw.top == 5 && nw.mag_linear && nw.min_linear && !nw.mag_half,
+         "LINEAR_MIPMAP_LINEAR: two levels");
+   CHECK(npot_wrap_case(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, lin, near,
+                        PIPE_TEX_MIPFILTER_NEAREST, 5, &nw) && nw.mip == SGX_NPOT_WRAP_MIP_NEAREST &&
+            nw.mag_linear && !nw.min_linear && nw.mag_half,
+         "LINEAR to magnify beside NEAREST_MIPMAP_NEAREST: up to 0.5");
+   CHECK(npot_wrap_case(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, lin, lin,
+                        PIPE_TEX_MIPFILTER_NONE, 5, &nw) && nw.mip == SGX_NPOT_WRAP_MIP_NONE && !nw.top,
+         "levels without a mip filter: one");
+   CHECK(npot_wrap_case(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, near, lin,
+                        PIPE_TEX_MIPFILTER_LINEAR, 5, &nw) && nw.axes == (SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG),
+         "NEAREST to magnify, LINEAR to minify, both axes: done");
+   CHECK(!npot_wrap_case(NW_NPOT_W, NW_POT, PIPE_TEXTURE_2D, rgba, rep, rep, near, lin,
+                         PIPE_TEX_MIPFILTER_LINEAR, 5, &nw) && !nw.axes,
+         "NEAREST to magnify, LINEAR to minify, one axis: the sampler's");
+   CHECK(npot_wrap_case(NW_NPOT_W, NW_POT, PIPE_TEXTURE_2D, rgba, rep, rep, near, lin,
+                        PIPE_TEX_MIPFILTER_NONE, 0, &nw) && nw.axes == SGX_NPOT_WRAP_S_FLAG,
+         "NEAREST to magnify, LINEAR to minify, one level: done");
+   /* the draws that keep their one read */
+   CHECK(!npot_wrap_case(NW_POT, NW_POT, PIPE_TEXTURE_2D, rgba, rep, mir, lin, lin,
+                         PIPE_TEX_MIPFILTER_LINEAR, 6, &nw) && !nw.axes, "64x64: none");
+   CHECK(!npot_wrap_case(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, clamp, clamp, lin, lin,
+                         PIPE_TEX_MIPFILTER_NONE, 0, &nw) && !nw.axes, "CLAMP: none");
+   CHECK(!npot_wrap_case(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, near, near,
+                         PIPE_TEX_MIPFILTER_LINEAR, 5, &nw) && !nw.axes, "NEAREST both ways: none");
+   CHECK(!npot_wrap_case(NW_NPOT_W, NW_POT, PIPE_TEXTURE_2D, rgba, clamp, rep, lin, lin,
+                         PIPE_TEX_MIPFILTER_NONE, 0, &nw) && !nw.axes, "REPEAT on the POT axis only: none");
+   CHECK(!npot_wrap_case(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D_ARRAY, rgba, rep, rep, lin, lin,
+                         PIPE_TEX_MIPFILTER_NONE, 0, &nw), "a 2D array: none");
+   CHECK(!npot_wrap_case(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_RECT, rgba, rep, rep, lin, lin,
+                         PIPE_TEX_MIPFILTER_NONE, 0, &nw), "a rectangle: none");
+   CHECK(!npot_wrap_case(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, PIPE_FORMAT_Z24X8_UNORM, rep, rep, lin,
+                         lin, PIPE_TEX_MIPFILTER_NONE, 0, &nw), "a 24-bit depth texture: none");
+}
+
 int
 main(void)
 {
@@ -1587,6 +1667,7 @@ main(void)
    test_words();
    test_cube_face_stride();
    test_npot_chain();
+   test_npot_wrap_units();
    test_refused();
    test_srgb_formats();
    test_pipe_state();

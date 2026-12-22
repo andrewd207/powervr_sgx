@@ -114,8 +114,9 @@ static const struct sgx_core sgx_cores[] = {
       .usse = SGX_USSE2,           /* [HW] */
       .verified_on = NULL,         /* nothing GL has run yet */
 
-      .max_texture_size = 2048,    /* [HW] the 2048x2048 target run (a texture
-                                    * is a target: the FBO tests; round 32) */
+      .max_texture_size = 4096,    /* [G] T1 holds each side less one in 12 bits
+                                    * (sgx544-a31.md round 45); sampled only: a
+                                    * render target stops at rt_max_width */
       .max_cube_levels = 12,       /* [HW] 32 x 32 cubes ran (round 47); the PDS samples the vec3 */
       .samplers = 16,              /* the PDS samples one, further units are dependent reads (smp) */
       .vs_inputs = 16,             /* [G] */

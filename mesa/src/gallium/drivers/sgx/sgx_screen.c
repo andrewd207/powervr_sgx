@@ -376,10 +376,16 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
     * PBE resolves each tile into the 1-sample texture as it stores it
     * (docs/STATE.md "Multisampling (4x)"), so no 4-sample storage exists */
    caps->surface_sample_count = true;
-   /* a texture can be a render target: no bigger than the kernel takes one */
-   caps->max_texture_2d_size =
-      MIN3(f->max_texture_size, screen->info->rt_max_width,
-           screen->info->rt_max_height);
+   /* a texture as large as the sampler's words take; a render target, a texture's level included,
+    * no larger than the kernel takes one: st's renderbuffers and viewports stop there, and an
+    * attachment past it leaves a framebuffer unsupported (mesa/patches/0023). On the SGX544 the
+    * texture is 4096 and the target 2048: a compositor's window wider than 2048 (gtk4 at scale 2)
+    * was a glTexImage2D refused, sampled black */
+   caps->max_texture_2d_size = f->max_texture_size;
+   /* (the core's own limit too: the winsys records no larger frame, whatever the kernel says) */
+   caps->max_render_target_size =
+      MIN3(f->max_texture_size, MIN2(screen->info->rt_max_width, f->rt_max_width),
+           MIN2(screen->info->rt_max_height, f->rt_max_height));
    caps->max_texture_cube_levels = f->max_cube_levels;
    /* 3D textures: volumes to 256 (ES 3.0's minimum, the ICD's size)
     * (sgx_tex_volume); with SGX_DEBUG=notex3d one texel, sampled as a 1x1

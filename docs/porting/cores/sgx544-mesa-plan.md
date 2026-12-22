@@ -550,7 +550,8 @@ two things open (below).
 - The kernel's tail pointers are 16 bytes a tile; one word let a large target's run into
   the other core's and, at 2048 x 1536, off the end of the buffer; two words hung 2048 x 2048.
 - Proven on the tablet, pixel-exact: 512 x 512, 512 x 256, 256 x 512, 640 x 480, 2048 x 2048,
-  triangle and `full`, and 2048 x 1536 `full`. The limits (`sgx_core.c`) are 2048 a side.
+  triangle and `full`, and 2048 x 1536 `full`. Render targets stop at 2048 a side (`sgx_core.c`
+  `rt_max_*`); textures go to 4096 (gl21.md, "Textures past 2048").
 - Open: about half the 2048 x 1536 triangle runs lose 1-3 hypotenuse pixels (one covered
   pixel of a quad); the cause is not found.
 - Clipping: with the TA's viewport (round 38) a vertex far past the target is clipped,

@@ -9820,13 +9820,15 @@ sgx_usse2_hoist_values(struct sgx_context *ctx, struct sgx_pipe_shader *so)
          so->prog.xsa544[k] = vals[so->xsa544_node[k]];
 }
 
-/* A USSE2 shader's first compile. The arrays it reads at an index are in memory (sgx_umem.h), but one of one or
- * two vec4s (SGX_UMEM_SLOTS_KEPT). A shader that has no program that way is tried with other
- * sizes of them there, and with none. SGX_UNIFORM_MEM says otherwise */
+/* A USSE2 shader's first compile. The arrays it reads at an index are in memory (sgx_umem.h), but those its
+ * stage keeps as selects (sgx_umem_slots_kept: one vec4 in a vertex program, one or two in a pixel program). A
+ * shader that has no program that way is tried with other sizes of them there, and with none.
+ * SGX_UNIFORM_MEM says otherwise */
 static bool
 compile_with_arrays(struct sgx_context *ctx, struct sgx_pipe_shader *so)
 {
-   static const int by_size[] = {SGX_UMEM_SLOTS_KEPT, SGX_UNIFORM_LADDER_SLOTS_MAX, 0, SGX_UMEM_NEVER};
+   const int by_size[] = {(int)sgx_umem_slots_kept(so->nir->info.stage == MESA_SHADER_FRAGMENT),
+                          SGX_UNIFORM_LADDER_SLOTS_MAX, 0, SGX_UMEM_NEVER};
    static const int when_needed[] = {SGX_UMEM_NEVER, SGX_UNIFORM_LADDER_SLOTS_MAX, 0};
    const int mode = sgx_umem_mode();
    const int *limit = mode == SGX_UMEM_DEFAULT ? by_size : mode == SGX_UMEM_WHEN_NEEDED ? when_needed : &mode;

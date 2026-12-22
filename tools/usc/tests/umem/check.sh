@@ -8,10 +8,11 @@
 # compiler's chain of selects. usse_sim.py then runs the programs the driver made, with the array where the
 # program has its address, at indices in and out of it. An index in the array must give its element, one past
 # the end the last, and none may read what is in front of the array or past its window. (The simulator also
-# fails a register written by two loads before a wait.) Exit 1 if any value is wrong.
+# fails a register written by two loads before a wait.) Then the form the default gives each stage at one to three
+# vec4s (sgx_umem_slots_kept). Exit 1 if any value or form is wrong.
 BUILD=${1:?Mesa build directory} FAKE=${2:?libfakegpu.so} TEST=${3:?test program}
 shift 3
-[ $# -gt 0 ] || set -- 21 22 64 65 256
+[ $# -gt 0 ] || set -- 1 2 3 21 22 64 65 256
 LADDER_MAX=64
 WINDOW_BYTES=16384 PAD_BYTES=512 # SGX_UNIFORM_MEM_WINDOW_BYTES, SGX_UNIFORM_MEM_PAD_BYTES
 SIM=$(cd "$(dirname "$0")/../.." && pwd)/usse_sim.py
@@ -27,12 +28,15 @@ exec "$DISASM" "\$@"
 EOF
 chmod +x "$T/disasm"
 
-# programs CASE MODE: made with SGX_UNIFORM_MEM=MODE, into $T/code
+# programs CASE MODE [ENV...]: made with SGX_UNIFORM_MEM=MODE (none for "default") and ENV, into $T/code
 programs() {
+	local c=$1 mode=$2
+	shift 2
+	[ "$mode" = default ] || set -- SGX_UNIFORM_MEM="$mode" "$@"
 	command rm -rf "$T/code" && mkdir "$T/code"
 	env EGL_PLATFORM=surfaceless __EGL_VENDOR_LIBRARY_FILENAMES="$T/egl.json" LIBGL_DRIVERS_PATH="$BUILD/src/gallium/targets/dri" \
 		LD_LIBRARY_PATH="$BUILD/src/egl:$BUILD/src/gallium/targets/dri:$BUILD/src/gbm" LD_PRELOAD="$FAKE" \
-		MESA_SHADER_CACHE_DISABLE=1 SGX_DEBUG=noop SGX_UNIFORM_MEM="$2" SGX_DUMP_CODE="$T/code" "$TEST" "$1" > "$T/log" 2>&1
+		MESA_SHADER_CACHE_DISABLE=1 SGX_DEBUG=noop "$@" SGX_DUMP_CODE="$T/code" "$TEST" "$c" > "$T/log" 2>&1
 }
 
 # the stage's second program: the first is made without the uniforms' values, the third and fourth are the
@@ -95,5 +99,22 @@ for n in "$@"; do
 			[ $wrong = 0 ] || bad=1
 		done
 	done
+done
+
+# The default's form for each stage (sgx_umem_slots_kept): a vertex program reads an array of more than one vec4
+# from memory, a pixel program one of more than two; SGX_UMEM_VERTEX_KEPT=2 gives the vertex program a31-umem2's
+# limit and leaves the pixel program's. CASE:ENV:STAGE:FORM, ENV "-" for none
+for t in uarr1:-:vs:ladder uarr2:-:vs:memory uarr3:-:vs:memory \
+	uarr2:SGX_UMEM_VERTEX_KEPT=2:vs:ladder uarr3:SGX_UMEM_VERTEX_KEPT=2:vs:memory \
+	uarrfs1:-:fs:ladder uarrfs2:-:fs:ladder uarrfs3:-:fs:memory uarrfs2:SGX_UMEM_VERTEX_KEPT=2:fs:ladder; do
+	IFS=: read -r c e stage want <<< "$t"
+	label="$c default"
+	if [ "$e" = - ]; then programs "$c" default; else programs "$c" default "$e"; label="$label $e"; fi
+	code=$(program $stage)
+	[ -n "$code" ] || { echo "$label: no $stage program"; bad=1; continue; }
+	got=ladder
+	text "$code" | grep -q '^ld\.' && got=memory
+	echo "$label: $got"
+	[ $got = "$want" ] || { echo "$label: WRONG FORM, want $want"; bad=1; }
 done
 exit $bad

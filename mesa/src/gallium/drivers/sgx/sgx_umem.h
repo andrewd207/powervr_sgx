@@ -72,21 +72,29 @@ bool sgx_umem_indexed(const struct sgx_pipe_shader *so);
 /* Moves the arrays that shader reads at an index and that have more than max_slots vec4s; false when
  * there is none, or no way */
 bool sgx_umem_move(struct sgx_pipe_shader *so, unsigned max_slots);
-/* SGX_UNIFORM_MEM=N: the arrays of more than N vec4s are moved to memory from the start; -1: never; -2:
- * only those of a program that has no form with them as immediates. Without it (SGX_UMEM_DEFAULT) those
- * of more than SGX_UMEM_SLOTS_KEPT, and other sizes for a program that has no form that way */
+/* SGX_UNIFORM_MEM=N: the arrays of more than N vec4s are moved to memory from the start, in either program;
+ * -1: never; -2: only those of a program that has no form with them as immediates. Without it
+ * (SGX_UMEM_DEFAULT) those of more than the program's stage keeps (sgx_umem_slots_kept), and other sizes for a
+ * program that has no form that way */
 #define SGX_UMEM_DEFAULT     (-3)
 #define SGX_UMEM_WHEN_NEEDED (-2)
 #define SGX_UMEM_NEVER       (-1)
 /* A read as selects is a compare and a select for each element after the first (sgx_nir.c
  * uniform_ladder_instr); one from memory is a load and a wait whatever the size, and a copy of the
- * array when its values change. On the tablet memory was faster from the smallest array measured, three
- * vec4s (rigid1: 3.98 against 4.24 ms a frame, skin1: 5.84 against 6.80). The words of uarrN's programs, one
- * read each (tools/usc/tests/umem: vertex, pixel), are in memory 39 and 24 at any size, as selects 12 and
- * 3 for one vec4, 34 and 18 for two, 45 and 25 for three. So one and two vec4s are kept as selects:
- * fewer words, no wait, and values that change cost what those of any two vec4 uniforms do. A read at a
- * constant index never moves an array (umem_find); an array also read at an index moves whole */
-#define SGX_UMEM_SLOTS_KEPT 2
+ * array when its values change. The words of uarrN's programs, one read each (tools/usc/tests/umem: vertex,
+ * pixel), are in memory 39 and 24 at any size, as selects 12 and 3 for one vec4, 34 and 18 for two, 45 and
+ * 25 for three. On the tablet (job-umem2, ms a frame, selects against memory):
+ *   vertex program: pick1 5.44 / 5.71, pick2 5.77 / 5.57, pick3 5.94 / 5.63, rigid1 4.04 / 3.94,
+ *                   skin1 6.69 / 6.01 (rigid1 and skin1 three vec4s)
+ *   pixel program:  pickfs1 49.5 / 59.8, pickfs2 58.2 / 60.0, pickfs3 62.6 / 60.0
+ * So a vertex program keeps only an array of one vec4 as selects (its 12 words and no wait beat the load),
+ * and a pixel program those of one and two vec4s. A read at a constant index never moves an array
+ * (umem_find); an array also read at an index moves whole */
+#define SGX_UMEM_SLOTS_KEPT_VERTEX 1
+#define SGX_UMEM_SLOTS_KEPT_PIXEL  2
+/* SGX_UMEM_VERTEX_KEPT=N: a vertex program keeps arrays of up to N vec4s as selects (2 is a31-umem2's
+ * default), for a timing against the default without a rebuild. Read only without SGX_UNIFORM_MEM */
+unsigned sgx_umem_slots_kept(bool fragment);
 int sgx_umem_mode(void);
 
 /* the draw's constants for the shader and how many words there are: st's, or, with arrays in memory, those

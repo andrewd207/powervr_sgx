@@ -24,6 +24,7 @@
 #define UMEM_SLOT_BYTES 16u
 
 DEBUG_GET_ONCE_NUM_OPTION(sgx_uniform_mem, "SGX_UNIFORM_MEM", SGX_UMEM_DEFAULT)
+DEBUG_GET_ONCE_NUM_OPTION(sgx_umem_vertex_kept, "SGX_UMEM_VERTEX_KEPT", SGX_UMEM_SLOTS_KEPT_VERTEX)
 /* for a test: how many chunks a context has at most */
 DEBUG_GET_ONCE_NUM_OPTION(sgx_umem_chunks, "SGX_UMEM_CHUNKS", SGX_UMEM_CHUNKS_MAX)
 
@@ -31,6 +32,14 @@ int
 sgx_umem_mode(void)
 {
    return debug_get_option_sgx_uniform_mem();
+}
+
+unsigned
+sgx_umem_slots_kept(bool fragment)
+{
+   if (fragment)
+      return SGX_UMEM_SLOTS_KEPT_PIXEL;
+   return CLAMP(debug_get_option_sgx_umem_vertex_kept(), 0, SGX_UNIFORM_LADDER_SLOTS_MAX);
 }
 
 struct umem_move {

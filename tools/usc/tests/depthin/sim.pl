@@ -3,6 +3,9 @@
 # sim.pl WxH S T F C P PCF COPY.code ONE.code TWO.code: see check.sh. Prints the state and "ok", or what is wrong.
 use strict;
 my ($size, $s, $t, $f, $c, $p, $pcf, @code) = @ARGV;
+# SGX_DEPTH_PCF unset (check.sh PCF_UNSET): the driver's default form, SGX_DEPTH_PCF_VAL_DEFAULT, which filters
+my ($PCF_UNSET, $PCF_DEFAULT_FORM) = ('-', 2);
+my $form = $pcf eq $PCF_UNSET ? $PCF_DEFAULT_FORM : $pcf;
 my ($w, $h) = split /x/, $size;
 my @size = ($w, $h);
 my @wrap = ($s, $t); # 0 clamp, 1 repeat, 2 mirror
@@ -10,7 +13,7 @@ my @wrap = ($s, $t); # 0 clamp, 1 repeat, 2 mirror
 my ($BLOCK, $Z24_MAX, $POINTS) = (32, 16777215, $ENV{SIM_POINTS} // 10);
 my ($REF, $SPAN, $START) = ($ENV{SIM_REF} // 0.5, $ENV{SIM_SPAN} // 4, $ENV{SIM_START} // -1.5);
 my $name = join ' ', $size, qw(clamp repeat mirror)[$s, $t], (qw(nearest linear))[$f],
-	$c < 0 ? 'none' : (qw(never less equal lequal greater notequal gequal always))[$c], $p ? 'proj' : 'plain', $pcf ? "pcf$pcf" : 'one', defined $ENV{SIM_REF} ? "ref $REF" : ();
+	$c < 0 ? 'none' : (qw(never less equal lequal greater notequal gequal always))[$c], $p ? 'proj' : 'plain', $pcf eq $PCF_UNSET ? 'pcf unset' : $pcf ? "pcf$pcf" : 'one', defined $ENV{SIM_REF} ? "ref $REF" : ();
 
 sub f32 { unpack 'f<', pack 'f<', $_[0] }
 sub bits { unpack 'V', pack 'f<', $_[0] }
@@ -91,7 +94,7 @@ for my $n (1 .. $POINTS) {
 		$uv[$a] = (($i + $fr[$a]) / $size[$a] - $START) / $SPAN;
 	}
 	my $want;
-	if ($pcf && $f) {
+	if ($form && $f) {
 		my @b = map { fl($at[$_] + $fr[$_] - 0.5) } 0, 1;
 		my @m = map { $at[$_] + $fr[$_] - 0.5 - $b[$_] } 0, 1;
 		$want += cmp1(depth(texel($b[0] + ($_ & 1), $w, $s), texel($b[1] + ($_ >> 1), $h, $t))) *

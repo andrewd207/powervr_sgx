@@ -9016,6 +9016,18 @@ spec_level_reads(const struct pipe_sampler_view *v, const struct pipe_sampler_st
  * (sgx544_tex_npot_wrap), and its sampler's LOD. Not a unit read a level at a time, decoded or
  * unpacked after the read (sRGB, half floats, 24-bit depth), read where it was rendered, a 3D one
  * or one with a border axis: those keep their own lowering. After the units' flags are set. */
+/* BAND's band for a unit (SGX_NPOT_BAND, sgx_compiler.h SGX_NPOT_BAND_*): the knob's, AUTO by the
+ * mipmap, past AUTO the default's */
+static unsigned
+npot_band_pick(unsigned knob, const struct sgx_npot_wrap *nw)
+{
+   if (knob > SGX_NPOT_BAND_AUTO)
+      knob = SGX_NPOT_BAND_DEFAULT;
+   if (knob != SGX_NPOT_BAND_AUTO)
+      return knob;
+   return nw->mip != SGX_NPOT_WRAP_MIP_NONE ? SGX_NPOT_BAND_HW : SGX_NPOT_BAND_TWO_SIDED;
+}
+
 static void
 spec_npot_wrap(const struct pipe_sampler_view *v, const struct pipe_sampler_state *ss, unsigned u,
                const struct sgx_draw_knobs *k, struct sgx_usse2_spec *spec)
@@ -9032,8 +9044,7 @@ spec_npot_wrap(const struct pipe_sampler_view *v, const struct pipe_sampler_stat
    spec->npot_wrap[u].lod[1] = ss->min_lod;
    spec->npot_wrap[u].lod[2] = MAX2(ss->max_lod, ss->min_lod);
    if (spec->npot_wrap[u].form == SGX_NPOT_WRAP_FORM_BAND) {
-      spec->npot_wrap[u].band = k->npot_band < SGX_NPOT_BAND_ONE_SIDED + SGX_NPOT_BAND_CORNERS ? k->npot_band
-                                                                                             : SGX_NPOT_BAND_DEFAULT;
+      spec->npot_wrap[u].band = npot_band_pick(k->npot_band, &spec->npot_wrap[u]);
       spec->npot_wrap[u].lean = k->npot_lean == SGX_NPOT_LEAN_ON;
    }
 }

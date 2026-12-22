@@ -1088,13 +1088,18 @@ bool sgx_lower_level_reads(struct nir_shader *s, const struct sgx_level_reads *u
 /*
  * BAND's band of a 2 x 2 (SGX_NPOT_BAND, sgx_draw_knobs.npot_band). One pixel's test takes the branch
  * for all four (ISA.md "A divergent branch"), so the band is widened by the 2 x 2's reach.
- * TWO_SIDED (0, the default): |d/dx| + |d/dy| either side of the deciding pixel's coordinate.
+ * TWO_SIDED (0): |d/dx| + |d/dy| either side of the deciding pixel's coordinate.
  * ONE_SIDED to ONE_SIDED + 3: only toward the side the other three pixels lie on, the deciding pixel
  * at a corner, by the corner's SGX_NPOT_BAND_CORNER_* bits (the value less ONE_SIDED): the next column
  * at -d/dx with NEG_X (at +d/dx without), the next row at -d/dy with NEG_Y. The derivatives are the
  * hardware's own, fdsx and fdsy (not turned over for the target). ONE_SIDED itself: the deciding pixel
  * is the one the derivatives start from (ISA.md "Derivatives"), the others at +d/dx and +d/dy.
- * sgx_seam544 decider prints which it is on the hardware.
+ * sgx_seam544 decider prints which it is on the hardware: ONE_SIDED (job-band1, 2026-12-22: the
+ * first column and row of a framebuffer object's, the derivatives +1 both ways; the pbuffer the same
+ * pixel, its y turned over). AUTO (the default): HW for a mipmap, TWO_SIDED without one
+ * (sgx_program.c npot_band_pick): one-sided pays where the 2 x 2's reach is wide against the band,
+ * minified (wrapcost's wrap-st-mips-min 72.4 ms to 56.8); magnified the same 2 x 2s take the branch
+ * either way, and without a mipmap it costs one or two instructions more (wrap-s 10.5 to 11.7).
  */
 #define SGX_NPOT_BAND_TWO_SIDED         0u
 #define SGX_NPOT_BAND_ONE_SIDED         1u
@@ -1103,7 +1108,10 @@ bool sgx_lower_level_reads(struct nir_shader *s, const struct sgx_level_reads *u
 #define SGX_NPOT_BAND_CORNER_NEG_X_FLAG BITFIELD_BIT(SGX_NPOT_BAND_CORNER_NEG_X_SHIFT)
 #define SGX_NPOT_BAND_CORNER_NEG_Y_SHIFT 1
 #define SGX_NPOT_BAND_CORNER_NEG_Y_FLAG BITFIELD_BIT(SGX_NPOT_BAND_CORNER_NEG_Y_SHIFT)
-#define SGX_NPOT_BAND_DEFAULT           SGX_NPOT_BAND_TWO_SIDED
+#define SGX_NPOT_BAND_AUTO              (SGX_NPOT_BAND_ONE_SIDED + SGX_NPOT_BAND_CORNERS)
+/* the corner the hardware decides a 2 x 2 by (sgx_seam544 decider) */
+#define SGX_NPOT_BAND_HW                SGX_NPOT_BAND_ONE_SIDED
+#define SGX_NPOT_BAND_DEFAULT           SGX_NPOT_BAND_AUTO
 /*
  * BAND's instructions before its branch (SGX_NPOT_LEAN, sgx_draw_knobs.npot_lean; the values are the
  * same either way). 1 (the default): the band's test for all the axes at once, a level's constant band

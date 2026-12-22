@@ -1237,7 +1237,8 @@ test_level_reads(void)
       bool on_grid = true;
 
       for (unsigned l = 0; l <= last; l++)
-         on_grid &= sgx544_tex_level_offset(&f, w0, h0, l) % SGX544_TEX_LEVEL_ALIGN == 0;
+         on_grid &= sgx544_tex_level_offset(&f, w0, h0, l) % SGX544_TEX_LEVEL_ALIGN == 0 &&
+                    sgx544_tex_level_own(&f, w0, h0, l);
       CHECK(own == (seam && on_grid), "%ux%u format %d: read a level at a time: %d", w0, h0, format, own);
       CHECK(r.levels == (own ? last + 1 : 0), "%u levels", r.levels);
       for (unsigned l = 0; l <= last && (on_grid || !seam); l++) {
@@ -1321,14 +1322,15 @@ test_level_reads(void)
 #define TALL_NPOT_H       3000u
 #define BIG_BOXES         6u
 
-/* the bytes of a chain of square-or-not RGBA levels from w0 x h0, worked out here */
+/* the bytes of a chain of square-or-not RGBA levels from w0 x h0, worked out here: each level the
+ * padded level 0 halved (sgx544_tex_level_pad) */
 static size_t
 rgba_chain_offset(unsigned w0, unsigned h0, unsigned level)
 {
    size_t off = 0;
 
    for (unsigned l = 0; l < level; l++)
-      off += (size_t)sgx544_tex_pad(MAX2(w0 >> l, 1)) * sgx544_tex_pad(MAX2(h0 >> l, 1)) * BYTES_RGBA;
+      off += (size_t)MAX2(sgx544_tex_pad(w0) >> l, 1) * MAX2(sgx544_tex_pad(h0) >> l, 1) * BYTES_RGBA;
    return off;
 }
 
@@ -1475,7 +1477,8 @@ test_past_2048(void)
             FIELD_GET(SGX544_T1_WIDTH_MASK, t[1]) == WIN_W - 1,
          "the window's rows: T1 %#x", t[1]);
 
-   /* a 4096 mipmap read a level at a time: all 13 levels fit */
+   /* a 4096 mipmap read a level at a time: all 13 levels would fit, but level 10 is 4 x 2 in the
+    * chain's 4 x 4, not where a texture of its own has it, so the mipmap stays the sampler's */
    {
       struct pipe_resource res = {.format = PIPE_FORMAT_R8G8B8A8_UNORM, .width0 = BIG_SIDE,
                                   .height0 = TALL_NPOT_H, .depth0 = 1, .array_size = 1,
@@ -1489,14 +1492,80 @@ test_past_2048(void)
       struct sgx_level_reads r;
 
       view.u.tex.last_level = BIG_LEVELS - 1;
-      CHECK(sgx544_tex_level_reads(&view, &ss, &r) && r.levels == BIG_LEVELS, "4096 x 3000: %u levels",
-            r.levels);
-      CHECK(seam_size(r.t1[0], SGX544_T1_WIDTH_MASK) == BIG_SIDE &&
-               seam_size(r.t1[0], SGX544_T1_HEIGHT_MASK) == TALL_NPOT_H,
-            "level 0's T1 %#x", r.t1[0]);
-      CHECK(r.at[BIG_LEVELS - 1] == sgx544_tex_level_offset(&rgba, BIG_SIDE, TALL_NPOT_H, BIG_LEVELS - 1),
-            "the last level at %#x", r.at[BIG_LEVELS - 1]);
+      CHECK(!sgx544_tex_level_reads(&view, &ss, &r) && !r.levels, "4096 x 3000: %u levels", r.levels);
+      CHECK(!sgx544_tex_level_own(&rgba, BIG_SIDE, TALL_NPOT_H, BIG_LEVELS - 3) &&
+               sgx544_tex_level_own(&rgba, BIG_SIDE, TALL_NPOT_H, BIG_LEVELS - 4),
+            "4096 x 3000: levels 9 and 10 as textures of their own");
    }
+}
+
+
+/* an NPOT chain as the sampler walks it (sgx544_tex_level_pad): 17 x 13 is 32 x 16 halved each
+ * level, so its level 1 (8 x 6) is padded to 16 x 8 and level 2 starts 512 + 128 texels on; its real
+ * texels lie where an 8 x 8 texture's would, but level 3 (2 x 1 in 4 x 2) does not */
+#define CHAIN_W               17u
+#define CHAIN_H               13u
+#define CHAIN_LEVELS          5u
+#define CHAIN_L0_TEXELS       (32u * 16u)
+#define CHAIN_L1_TEXELS       (16u * 8u)
+#define CHAIN_L2_TEXELS       (8u * 4u)
+#define CHAIN_L3_TEXELS       (4u * 2u)
+#define CHAIN_LEVEL_OF_PAD    3u /* the first level not laid out as a texture of its own */
+
+static void
+test_npot_chain(void)
+{
+   const struct sgx544_tex_fmt f = fmt(PIPE_FORMAT_R8G8B8A8_UNORM);
+   static const size_t at[] = {0, CHAIN_L0_TEXELS, CHAIN_L0_TEXELS + CHAIN_L1_TEXELS,
+                               CHAIN_L0_TEXELS + CHAIN_L1_TEXELS + CHAIN_L2_TEXELS,
+                               CHAIN_L0_TEXELS + CHAIN_L1_TEXELS + CHAIN_L2_TEXELS + CHAIN_L3_TEXELS};
+   unsigned pw, ph;
+
+   for (unsigned l = 0; l < CHAIN_LEVELS; l++)
+      CHECK(sgx544_tex_level_offset(&f, CHAIN_W, CHAIN_H, l) == at[l] * BYTES_RGBA,
+            "17x13 level %u at %#zx, want %#zx", l, sgx544_tex_level_offset(&f, CHAIN_W, CHAIN_H, l),
+            at[l] * BYTES_RGBA);
+   sgx544_tex_level_pad(&f, CHAIN_W, CHAIN_H, 1, &pw, &ph);
+   CHECK(pw == 16 && ph == 8, "17x13 level 1 padded %ux%u", pw, ph);
+   for (unsigned l = 0; l < CHAIN_LEVELS; l++)
+      CHECK(sgx544_tex_level_own(&f, CHAIN_W, CHAIN_H, l) == (l < CHAIN_LEVEL_OF_PAD || l == CHAIN_LEVELS - 1),
+            "17x13 level %u as a texture of its own", l);
+   /* a power of two is its own chain */
+   for (unsigned l = 0; l < ARRAY_LEN(offsets32); l++)
+      CHECK(sgx544_tex_level_own(&f, SIZE_32, SIZE_16, l), "32x16 level %u", l);
+
+   /* every level encoded and decoded through the chain's pads; where a level is laid out as a
+    * texture of its own, the bytes of its real texels are the plain encoder's */
+   const size_t bytes = sgx544_tex_chain_bytes(&f, CHAIN_W, CHAIN_H, CHAIN_LEVELS - 1);
+   uint8_t *mem = calloc(bytes, 1), *own = calloc(bytes, 1);
+
+   for (unsigned l = 0; l < CHAIN_LEVELS; l++) {
+      const unsigned w = MAX2(CHAIN_W >> l, 1), h = MAX2(CHAIN_H >> l, 1);
+      const size_t stride = (size_t)w * BYTES_RGBA, off = sgx544_tex_level_offset(&f, CHAIN_W, CHAIN_H, l);
+      uint8_t *lin = malloc(stride * h), *back = calloc(stride * h, 1);
+
+      rnd_fill(lin, stride * h);
+      sgx544_tex_encode_level(&f, CHAIN_W, CHAIN_H, l, mem + off, lin, stride, 0, 0, ~0u, ~0u);
+      sgx544_tex_encode_box(&f, w, h, own + off, lin, stride, 0, 0, ~0u, ~0u);
+      sgx544_tex_decode_level(&f, CHAIN_W, CHAIN_H, l, back, stride, mem + off, 0, 0, ~0u, ~0u);
+      CHECK(!memcmp(lin, back, stride * h), "17x13 level %u back from its chain's layout", l);
+      sgx544_tex_level_pad(&f, CHAIN_W, CHAIN_H, l, &pw, &ph);
+      for (unsigned y = 0; y < h; y++)
+         for (unsigned x = 0; x < w; x++) {
+            const size_t i = sgx544_tex_twiddle(x, y, pw, ph) * BYTES_RGBA;
+
+            CHECK(!memcmp(mem + off + i, lin + y * stride + x * BYTES_RGBA, BYTES_RGBA),
+                  "17x13 level %u texel (%u,%u) at its chain place", l, x, y);
+            if (sgx544_tex_level_own(&f, CHAIN_W, CHAIN_H, l))
+               CHECK(!memcmp(own + off + sgx544_tex_twiddle(x, y, sgx544_tex_pad(w), sgx544_tex_pad(h)) * BYTES_RGBA,
+                             mem + off + i, BYTES_RGBA),
+                     "17x13 level %u texel (%u,%u) where its own size has it", l, x, y);
+         }
+      free(lin);
+      free(back);
+   }
+   free(mem);
+   free(own);
 }
 
 int
@@ -1517,6 +1586,7 @@ main(void)
    test_etc1();
    test_words();
    test_cube_face_stride();
+   test_npot_chain();
    test_refused();
    test_srgb_formats();
    test_pipe_state();

@@ -107,6 +107,22 @@ unsigned sgx544_tex_units_h(const struct sgx544_tex_fmt *f, unsigned h);
 /* the bytes of a w x h level in memory: its padded units */
 size_t sgx544_tex_level_bytes(const struct sgx544_tex_fmt *f, unsigned w, unsigned h);
 
+/* The padded units (pw x ph) of level `level` of a chain whose level 0 is w0 x h0, as the sampler
+ * walks the chain: level 0 padded to powers of two, then halved per level (at least one texel), not
+ * each level padded by its own size. The two differ only for an NPOT side whose level is a power of
+ * two before the last level: 17 x 13's level 1 is 8 x 6 in 16 x 8, so its level 2 starts 128 texels
+ * on, not 64. Deduced, not measured (sgx_seam544 2026-12-21: every read of that level 2 came back
+ * 0, alpha 0, in every wrap, the memory past the chain; the other sizes, whose chains are alike
+ * both ways, read right). SGX_NPOT_CHAIN=0 pads each level by its own size, as before. */
+void sgx544_tex_level_pad(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0, unsigned level,
+                          unsigned *pw, unsigned *ph);
+/* the bytes of that level in memory */
+size_t sgx544_tex_chain_level_bytes(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0,
+                                    unsigned level);
+/* whether that level's units lie where a texture of the level's own size has them (a level read as a
+ * texture of its own: sgx544_tex_level_reads) */
+bool sgx544_tex_level_own(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0, unsigned level);
+
 /* the byte offset of a level of a chain whose level 0 is w0 x h0, and the
  * bytes of the levels 0 to last */
 size_t sgx544_tex_level_offset(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0,
@@ -139,6 +155,12 @@ void sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned 
                            const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
                            unsigned x1, unsigned y1);
 
+/* the same for a box of level `level` of a chain whose level 0 is w0 x h0, laid out as the chain
+ * pads it (sgx544_tex_level_pad) */
+void sgx544_tex_encode_level(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0, unsigned level,
+                             uint8_t *dst, const uint8_t *src, size_t src_stride, unsigned x0,
+                             unsigned y0, unsigned x1, unsigned y1);
+
 /* pixels a side of a block of stored depth (one sample), its rows in order */
 #define SGX544_DEPTH_BLOCK 32u
 
@@ -164,6 +186,9 @@ void sgx544_tex_encode_box_ref(const struct sgx544_tex_fmt *f, unsigned w, unsig
 void sgx544_tex_decode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
                            size_t dst_stride, const uint8_t *src, unsigned x0, unsigned y0,
                            unsigned x1, unsigned y1);
+void sgx544_tex_decode_level(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0, unsigned level,
+                             uint8_t *dst, size_t dst_stride, const uint8_t *src, unsigned x0,
+                             unsigned y0, unsigned x1, unsigned y1);
 
 /* ---- 3D textures ---- */
 

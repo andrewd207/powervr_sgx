@@ -24,6 +24,10 @@
 #define TEX_ENCODE_REF_ENV "SGX_TEX_ENCODE_REF"
 DEBUG_GET_ONCE_BOOL_OPTION(sgx_tex_encode_ref, TEX_ENCODE_REF_ENV, false)
 
+/* SGX_NPOT_CHAIN=0: each level of a chain padded by its own size, as before (sgx544_tex_level_pad) */
+#define TEX_NPOT_CHAIN_ENV "SGX_NPOT_CHAIN"
+DEBUG_GET_ONCE_BOOL_OPTION(sgx_npot_chain, TEX_NPOT_CHAIN_ENV, true)
+
 /* the twiddle's interleave: each coordinate bit takes two index bits, y the
  * lower one (round 45, "Q3") */
 #define TWIDDLE_STEP_BITS      2u
@@ -245,13 +249,48 @@ minify(unsigned n, unsigned l)
    return n ? n : 1;
 }
 
+void
+sgx544_tex_level_pad(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0, unsigned level,
+                     unsigned *pw, unsigned *ph)
+{
+   if (!debug_get_option_sgx_npot_chain()) {
+      *pw = sgx544_tex_pad(sgx544_tex_units_w(f, minify(w0, level)));
+      *ph = sgx544_tex_pad(sgx544_tex_units_h(f, minify(h0, level)));
+      return;
+   }
+   *pw = sgx544_tex_units_w(f, minify(sgx544_tex_pad(w0), level));
+   *ph = sgx544_tex_units_h(f, minify(sgx544_tex_pad(h0), level));
+}
+
+size_t
+sgx544_tex_chain_level_bytes(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0, unsigned level)
+{
+   unsigned pw, ph;
+
+   sgx544_tex_level_pad(f, w0, h0, level, &pw, &ph);
+   return (size_t)pw * ph * f->unit_bytes;
+}
+
+bool
+sgx544_tex_level_own(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0, unsigned level)
+{
+   const unsigned uw = sgx544_tex_units_w(f, minify(w0, level));
+   const unsigned uh = sgx544_tex_units_h(f, minify(h0, level));
+   unsigned pw, ph;
+
+   /* (the twiddle's squares are the shorter padded side: alike, the real units sit where a
+    * texture of their own size has them) */
+   sgx544_tex_level_pad(f, w0, h0, level, &pw, &ph);
+   return (uw == 1 && uh == 1) || MIN2(pw, ph) == MIN2(sgx544_tex_pad(uw), sgx544_tex_pad(uh));
+}
+
 size_t
 sgx544_tex_level_offset(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0, unsigned level)
 {
    size_t off = 0;
 
    for (unsigned l = 0; l < level; l++)
-      off += sgx544_tex_level_bytes(f, minify(w0, l), minify(h0, l));
+      off += sgx544_tex_chain_level_bytes(f, w0, h0, l);
    return off;
 }
 
@@ -339,14 +378,12 @@ unit_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, unsigned x0, un
    b->uy1 = (y1 + f->block_h - 1) / f->block_h;
 }
 
-void
-sgx544_tex_encode_box_ref(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
-                          const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
-                          unsigned x1, unsigned y1)
+static void
+encode_box_ref(const struct sgx544_tex_fmt *f, const struct unit_box *bp, uint8_t *dst,
+               const uint8_t *src, size_t src_stride)
 {
-   struct unit_box b;
+   const struct unit_box b = *bp;
 
-   unit_box(f, w, h, x0, y0, x1, y1, &b);
    for (unsigned y = b.uy0; y < b.uy1; y++)
       for (unsigned x = b.ux0; x < b.ux1; x++)
          put_unit(f, dst + sgx544_tex_twiddle(x, y, b.pw, b.ph) * f->unit_bytes,
@@ -367,6 +404,17 @@ sgx544_tex_encode_box_ref(const struct sgx544_tex_fmt *f, unsigned w, unsigned h
             memcpy(dst + sgx544_tex_twiddle(x, y, b.pw, b.ph) * f->unit_bytes,
                    dst + sgx544_tex_twiddle(x, b.uy - 1, b.pw, b.ph) * f->unit_bytes,
                    f->unit_bytes);
+}
+
+void
+sgx544_tex_encode_box_ref(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
+                          const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
+                          unsigned x1, unsigned y1)
+{
+   struct unit_box b;
+
+   unit_box(f, w, h, x0, y0, x1, y1, &b);
+   encode_box_ref(f, &b, dst, src, src_stride);
 }
 
 /* ---- the encoder ----
@@ -528,18 +576,16 @@ encode_box(uint8_t *dst, const uint8_t *src, size_t stride, const struct unit_bo
    encode_units(dst, src, stride, b, bx1, by0, x1, by1, unit_bytes, force_alpha, etc1);
 }
 
-void
-sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
-                      const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
-                      unsigned x1, unsigned y1)
+static void
+encode_any(const struct sgx544_tex_fmt *f, const struct unit_box *bp, uint8_t *dst, const uint8_t *src,
+           size_t src_stride)
 {
-   struct unit_box b;
+   const struct unit_box b = *bp;
 
    if (debug_get_option_sgx_tex_encode_ref()) {
-      sgx544_tex_encode_box_ref(f, w, h, dst, src, src_stride, x0, y0, x1, y1);
+      encode_box_ref(f, &b, dst, src, src_stride);
       return;
    }
-   unit_box(f, w, h, x0, y0, x1, y1, &b);
    if (b.ux0 >= b.ux1 || b.uy0 >= b.uy1)
       return;
    /* a copy of the loops for each unit, so that a unit is a load and a store */
@@ -556,7 +602,38 @@ sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, ui
    else if (f->unit_bytes == 1)
       encode_box(dst, src, src_stride, &b, 1, false, false);
    else
-      sgx544_tex_encode_box_ref(f, w, h, dst, src, src_stride, x0, y0, x1, y1);
+      encode_box_ref(f, &b, dst, src, src_stride);
+}
+
+void
+sgx544_tex_encode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
+                      const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
+                      unsigned x1, unsigned y1)
+{
+   struct unit_box b;
+
+   unit_box(f, w, h, x0, y0, x1, y1, &b);
+   encode_any(f, &b, dst, src, src_stride);
+}
+
+/* a level's box as its chain pads it (sgx544_tex_level_pad) */
+static void
+level_box(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0, unsigned level, unsigned x0,
+          unsigned y0, unsigned x1, unsigned y1, struct unit_box *b)
+{
+   unit_box(f, minify(w0, level), minify(h0, level), x0, y0, x1, y1, b);
+   sgx544_tex_level_pad(f, w0, h0, level, &b->pw, &b->ph);
+}
+
+void
+sgx544_tex_encode_level(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0, unsigned level,
+                        uint8_t *dst, const uint8_t *src, size_t src_stride, unsigned x0, unsigned y0,
+                        unsigned x1, unsigned y1)
+{
+   struct unit_box b;
+
+   level_box(f, w0, h0, level, x0, y0, x1, y1, &b);
+   encode_any(f, &b, dst, src, src_stride);
 }
 
 /* ---- the sampled copy of a rendered depth buffer ----
@@ -716,6 +793,16 @@ sgx544_tex_encode_depth(uint8_t *dst, unsigned w, unsigned h, const uint32_t *de
    return true;
 }
 
+static void
+decode_any(const struct sgx544_tex_fmt *f, const struct unit_box *b, uint8_t *dst, size_t dst_stride,
+           const uint8_t *src)
+{
+   for (unsigned y = b->uy0; y < b->uy1; y++)
+      for (unsigned x = b->ux0; x < b->ux1; x++)
+         get_unit(f, dst + y * dst_stride + (size_t)x * f->unit_bytes,
+                  src + sgx544_tex_twiddle(x, y, b->pw, b->ph) * f->unit_bytes);
+}
+
 void
 sgx544_tex_decode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, uint8_t *dst,
                       size_t dst_stride, const uint8_t *src, unsigned x0, unsigned y0,
@@ -724,10 +811,18 @@ sgx544_tex_decode_box(const struct sgx544_tex_fmt *f, unsigned w, unsigned h, ui
    struct unit_box b;
 
    unit_box(f, w, h, x0, y0, x1, y1, &b);
-   for (unsigned y = b.uy0; y < b.uy1; y++)
-      for (unsigned x = b.ux0; x < b.ux1; x++)
-         get_unit(f, dst + y * dst_stride + (size_t)x * f->unit_bytes,
-                  src + sgx544_tex_twiddle(x, y, b.pw, b.ph) * f->unit_bytes);
+   decode_any(f, &b, dst, dst_stride, src);
+}
+
+void
+sgx544_tex_decode_level(const struct sgx544_tex_fmt *f, unsigned w0, unsigned h0, unsigned level,
+                        uint8_t *dst, size_t dst_stride, const uint8_t *src, unsigned x0, unsigned y0,
+                        unsigned x1, unsigned y1)
+{
+   struct unit_box b;
+
+   level_box(f, w0, h0, level, x0, y0, x1, y1, &b);
+   decode_any(f, &b, dst, dst_stride, src);
 }
 
 /* ---- the texture words ---- */
@@ -857,9 +952,11 @@ sgx544_tex_level_reads(const struct pipe_sampler_view *view, const struct pipe_s
       const size_t at = sgx544_tex_level_offset(&f, w, h, l);
       uint32_t t[SGX544_TEX_WORDS];
 
-      /* (one filter for both ways: the program knows which one the LOD asks for) */
+      /* (one filter for both ways: the program knows which one the LOD asks for; a level the
+       * chain pads more than its own size has no words as a texture of its own) */
       s.min_linear = s.mag_linear = min_linear;
-      if (at % SGX544_TEX_LEVEL_ALIGN || !sgx544_tex_words_raw(&f, minify(w, l), minify(h, l), &s, 0, t))
+      if (at % SGX544_TEX_LEVEL_ALIGN ||
+          !sgx544_tex_level_own(&f, w, h, l) || !sgx544_tex_words_raw(&f, minify(w, l), minify(h, l), &s, 0, t))
          return false;
       r->t0_min = t[0];
       r->t1[l] = t[1];

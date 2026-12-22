@@ -516,6 +516,9 @@ struct sgx544_frame {
     * sampling load_tex (T0-T3: the target's memory, nearest, clamped) instead of clearing */
    bool load;
    uint32_t load_tex[SGX544_TEX_WORDS_PER_SAMPLE];
+   /* the target's colour is the driver's own and nothing reads it (sgxws_target.no_colour):
+    * the end-of-tile task writes nothing (the empty write rectangle, SGX_DEPTH_ONLY=2) */
+   bool no_colour;
    /* the clear's depth, when clear_depth_write: the render's background
     * depth (else 1.0, the far plane) */
    float clear_depth;

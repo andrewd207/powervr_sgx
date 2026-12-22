@@ -137,6 +137,10 @@ struct sgxws_target {
    const struct sgxws_bo
       *bo;       /* the buffer (its renders are waited for through it) */
    bool scanout; /* the scanout buffer (stats only) */
+   /* the colour buffer is the driver's own, for a framebuffer with a depth buffer alone
+    * (a shadow map): nothing reads it, so the SGX544's background needn't load it and
+    * its end-of-tile task needn't store it (SGX_DEPTH_ONLY) */
+   bool no_colour;
    /* its format and layout (TEX.md sections 4, 11): the PBE's format code, and
     * how every tile's load samples it, T1's format and layout (6 strided,
     * 3 linear with the pitch rounded up to 8 texels, 0 twiddled, which the

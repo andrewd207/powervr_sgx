@@ -94,6 +94,16 @@ enum s544_pctl_b25_mode {
 #define CODE_KEY_LOAD_WORDS 3u
 /* SGX_NO_LOAD=1: a render that doesn't clear starts from colour 0 (the old background) */
 #define SGX544_NO_LOAD_ENV   "SGX_NO_LOAD"
+/* SGX_DEPTH_ONLY: a framebuffer with a depth buffer alone (a shadow map) renders into the
+ * driver's own colour buffer (sgxws_target.no_colour), which nothing reads.  0: as before,
+ * the background loads its colour and the end-of-tile task stores it; 1 (default): the
+ * background clears it (no load); 2: the end-of-tile task writes nothing either (the empty
+ * write rectangle, r4 1 and r5 0) */
+#define SGX544_DEPTH_ONLY_ENV          "SGX_DEPTH_ONLY"
+#define SGX544_DEPTH_ONLY_OFF          0u
+#define SGX544_DEPTH_ONLY_NO_LOAD      1u
+#define SGX544_DEPTH_ONLY_NO_STORE     2u
+#define SGX544_DEPTH_ONLY_DEFAULT      SGX544_DEPTH_ONLY_NO_LOAD
 /* SGX_LOAD_LOG=1: each render says whether its background loads or clears */
 #define SGX544_LOAD_LOG_ENV  "SGX_LOAD_LOG"
 /* SGX_REGION_KEEP=1: a render walks only the tiles its draws and its target's damage reach
@@ -130,6 +140,7 @@ struct s544_knobs {
    unsigned window_extra;
    bool vary_dump;                 /* SGX_VARY_DUMP set */
    bool no_load;                   /* SGX_NO_LOAD set */
+   unsigned depth_only;            /* SGX_DEPTH_ONLY's value (SGX544_DEPTH_ONLY_*) */
    bool load_log;                  /* SGX_LOAD_LOG set */
    bool region_keep;               /* SGX_REGION_KEEP set */
    bool ispa_set, ispb_set;        /* SGX544_DRAW_ISPA, SGX544_DRAW_ISPB set, and their values */
@@ -170,6 +181,8 @@ s544_knobs_read(struct s544_knobs *k)
    k->window_extra = e ? (unsigned)atoi(e) : 0;
    k->vary_dump = getenv(SGX544_VARY_DUMP_ENV) != NULL;
    k->no_load = getenv(SGX544_NO_LOAD_ENV) != NULL;
+   e = getenv(SGX544_DEPTH_ONLY_ENV);
+   k->depth_only = e ? (unsigned)atoi(e) : SGX544_DEPTH_ONLY_DEFAULT;
    k->load_log = getenv(SGX544_LOAD_LOG_ENV) != NULL;
    k->region_keep = getenv(SGX544_REGION_KEEP_ENV) != NULL;
    k->ispa_set = s544_env_hex_read(SGX544_DRAW_ISPA_ENV, &k->ispa);
@@ -203,6 +216,8 @@ s544_pctl_b25(const struct s544_knobs *k, uint32_t pctl, unsigned n_iters)
 /* the second store task's key (the end-of-tile task's is 4 words) */
 #define CODE_KEY_STORE2       0x5702u
 #define CODE_KEY_STORE2_WORDS 5u
+/* the depth-only target's end-of-tile task (the empty write rectangle): its own key */
+#define CODE_KEY_EOT_NO_COLOUR 0x5703u
 /* the end-of-tile task's: its target's address (no CODE_KEY_*), size and stride, and the samples */
 #define CODE_KEY_EOT_WORDS    5u
 /* the four dwords of a vertex stream's vec4 attribute */
@@ -524,6 +539,10 @@ sgxws_544_begin(struct sgxws_ctx *c)
 
    s->argb = 0;
    s->colour_cleared = false;
+   /* a depth-only framebuffer's colour buffer is the driver's own and nothing reads it:
+    * the background clears it instead of loading it (SGX_DEPTH_ONLY) */
+   if (c->target.no_colour && s->knobs.depth_only != SGX544_DEPTH_ONLY_OFF)
+      s->colour_cleared = true;
    s->clear_recorded = false;
    s->depth = 0.0f;
    s->depth_write = false;
@@ -804,6 +823,7 @@ fprint_frame_context(uint64_t h, const struct sgxws_ctx *c, const struct sgxws_5
    uint32_t tframe[SGX544_TA_TERM_FRAME_WORDS];
    bool load = !s->colour_cleared && t->tex544[SGX544_TEX_T2_INDEX] &&
                !s->knobs.no_load;
+   const bool no_colour = t->no_colour && s->knobs.depth_only >= SGX544_DEPTH_ONLY_NO_STORE;
    uint32_t pctl = 0, bound, n;
 
    h = sgx_fprint_u32(h, rt->w);
@@ -821,6 +841,7 @@ fprint_frame_context(uint64_t h, const struct sgxws_ctx *c, const struct sgxws_5
    h = sgx_fprint_u32(h, s->depth_write);
    h = sgx_fprint_f32(h, s->depth_write ? s->depth : 0.0f);
    h = sgx_fprint_u32(h, load);
+   h = sgx_fprint_u32(h, no_colour);
    h = fprint_tex_words(h, t->tex544, t->tex_fprint);
    h = sgx_fprint_u32(h, ta_pass);
 
@@ -842,7 +863,8 @@ fprint_frame_context(uint64_t h, const struct sgxws_ctx *c, const struct sgxws_5
    h = sgx_fprint_words(h, nop, n);
    n = sgx544_eor_task(eor);
    h = sgx_fprint_words(h, eor, n);
-   n = sgx544_eot_task(0, rt->w, rt->h, rt->w, t->samples, eot);
+   n = no_colour ? sgx544_store2_task(0, rt->w, rt->h, rt->w, eot)
+                 : sgx544_eot_task(0, rt->w, rt->h, rt->w, t->samples, eot);
    h = sgx_fprint_words(h, eot, n);
    n = sgx544_pixel_event(fprint_doutu_temps(SGX544_EOT_TEMPS),
                           fprint_doutu_temps(SGX544_EOR_REGS), pe);
@@ -2310,6 +2332,8 @@ sgxws_544_build(struct sgxws_ctx *c)
     * clear to colour 0 instead, as before the load) */
    f->load = !s->colour_cleared && c->target.tex544[SGX544_TEX_T2_INDEX] &&
              !s->knobs.no_load;
+   /* a depth-only target whose colour nothing reads: the end-of-tile task writes nothing */
+   f->no_colour = c->target.no_colour && s->knobs.depth_only >= SGX544_DEPTH_ONLY_NO_STORE;
    memcpy(f->load_tex, c->target.tex544, sizeof(f->load_tex));
    if (s->knobs.load_log)
       mesa_logi("sgx: SGX544: render %ux%u at %08x: %s (colour cleared %d), T0-T3 %08x %08x %08x %08x",
@@ -2359,9 +2383,12 @@ sgxws_544_build(struct sgxws_ctx *c)
       n = sgx544_clear_program(f->clear_argb, w);
       f->va.use_pixel = cached_code(c, false, key, 1, w, n);
    }
-   key[0] = f->va.target, key[1] = f->width, key[2] = f->height, key[3] = c->target.stride;
+   /* (a depth-only target's end-of-tile task is the empty-rectangle one, its own key) */
+   key[0] = f->no_colour ? CODE_KEY_EOT_NO_COLOUR : f->va.target;
+   key[1] = f->width, key[2] = f->height, key[3] = c->target.stride;
    key[4] = f->samples;
-   n = sgx544_eot_task(f->va.target, f->width, f->height, c->target.stride, f->samples, w);
+   n = f->no_colour ? sgx544_store2_task(f->va.target, f->width, f->height, c->target.stride, w)
+                    : sgx544_eot_task(f->va.target, f->width, f->height, c->target.stride, f->samples, w);
    f->va.use_eot = cached_code(c, false, key, CODE_KEY_EOT_WORDS, w, n);
    if (s->pe_form >= SGX544_PE_FORM_VAL_STOCK_RENDER) {
       key[0] = CODE_KEY_STORE2, key[1] = f->va.target, key[2] = f->width, key[3] = f->height;

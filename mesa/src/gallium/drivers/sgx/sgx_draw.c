@@ -281,6 +281,8 @@ begin_frame(struct sgx_context *ctx, bool zs_cleared)
               res->base.height0);
       return false;
    }
+   /* depth only: the colour buffer is the context's own (set_framebuffer_state), never read */
+   t.no_colour = !cbuf->texture;
    /* A volume's layer: the PBE writes the volume's 2D stand-in, holding the
     * layer set_framebuffer_state attached (sgx_resource_vol_prepare), and
     * the frame is the stand-in's */

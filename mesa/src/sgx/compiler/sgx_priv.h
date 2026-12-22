@@ -547,6 +547,10 @@ enum sgx_debug2 {
    SGX_DBG2_REMAT_ALWAYS = BITFIELD64_BIT(36),
    /* one wait after a run of uniform array reads (load_global_constant_offset), not one after each */
    SGX_DBG2_MEM_BATCH = BITFIELD64_BIT(37),
+   /* USSE2, for the depwrap check: every dependent read of a pixel program with two reads or more is
+    * unpacked after its wait and takes the pa of the window's first read again, as a program with more
+    * reads than the window does past it (s2_emit_dep_tex) */
+   SGX_DBG2_DEP_WRAP = BITFIELD64_BIT(38),
 };
 
 static inline bool

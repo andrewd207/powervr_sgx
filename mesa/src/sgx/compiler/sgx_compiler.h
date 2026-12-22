@@ -1022,6 +1022,92 @@ struct sgx_level_reads {
  * A sample with a state of its own (a 2D array's layer) keeps its T2 as the base */
 bool sgx_lower_level_reads(struct nir_shader *s, const struct sgx_level_reads *units, unsigned n);
 
+/*
+ * A repeated or mirrored NPOT axis read LINEAR (sgx_seam544, hardware 2026-12-21): the SGX544's
+ * sampler clamps the tap past the texture's real edge, so the last half texel mixes the last texel
+ * with itself, not with texel 0, with mipmaps and without, in a plain (PDS), a dependent and a biased
+ * read alike; and MIRRORED_REPEAT reads a texel from the wrong end at a few pixels right on a
+ * period's edge. Writing into the padding changes nothing (it is not read). So the pixel program does
+ * such a unit's LINEAR filter along those axes itself (sgx_lower_npot_wrap): per axis it takes the
+ * two texels GL's filter mixes, wraps their indices itself, and reads each at its centre inside the
+ * first period, where the sampler's own filter along that axis gives that texel alone; the other
+ * axis stays the sampler's. Two reads for one axis, four for two, twice that for a LINEAR mip
+ * filter; NEAREST, POT, CLAMP and the other units keep their one read.
+ */
+#define SGX_NPOT_WRAP_S_SHIFT      0
+#define SGX_NPOT_WRAP_S_FLAG       BITFIELD_BIT(SGX_NPOT_WRAP_S_SHIFT)
+#define SGX_NPOT_WRAP_T_SHIFT      1
+#define SGX_NPOT_WRAP_T_FLAG       BITFIELD_BIT(SGX_NPOT_WRAP_T_SHIFT)
+#define SGX_NPOT_WRAP_AXES         2u
+/* the mip filter: none (one level read), the nearest level, two levels mixed */
+#define SGX_NPOT_WRAP_MIP_NONE     0u
+#define SGX_NPOT_WRAP_MIP_NEAREST  1u
+#define SGX_NPOT_WRAP_MIP_LINEAR   2u
+/* the centre's nudge, in texels: past the centre by half the sampler's weight step (1/64 texel,
+ * sgx544-a31.md "NPOT linear filtering is a fixed-point lerp"), so a position a hair under it still
+ * gives the next texel a weight of 0 */
+#define SGX_NPOT_WRAP_WEIGHT_STEPS 64.0f
+#define SGX_NPOT_WRAP_NUDGE        (0.5f / SGX_NPOT_WRAP_WEIGHT_STEPS)
+#define SGX_NPOT_WRAP_LOD_WORDS    3u /* the bias, the least and the most LOD */
+/* the LOD up to which a sampler magnifies: 0, or 0.5 beside a NEAREST_MIPMAP_* minification in
+ * OpenGL 2.1 and ES 2.0 (mag_half) */
+#define SGX_NPOT_WRAP_MAG_HALF     0.5f
+/*
+ * The program's form (SGX_NPOT_WRAP=FORM, sgx_draw_knobs.npot_wrap; 0 leaves the unit to the sampler):
+ * FULL: every pixel's filter done by the program, as above (two to eight reads, the LOD worked out for
+ * every read). BAND: one read of the sampler's own, and the program's filter only on the pixels near a
+ * period's edge, where the sampler is wrong, in a branch (the band: from half a texel before the edge to
+ * SGX_NPOT_WRAP_BAND_GUARD after it, REPEAT; half a texel and the guard either side, MIRRORED_REPEAT;
+ * for a mipmap the band of the coarsest level the LOD reads; widened by the 2 x 2's reach, |dx| + |dy|,
+ * either side, since one pixel decides the branch for its 2 x 2). FLAT: BAND's arithmetic (the band of
+ * the pixel alone), both sides worked out and one picked, no branch (for the A/B of the branch, and
+ * BAND's form in divergent flow).
+ */
+#define SGX_NPOT_WRAP_FORM_FULL    1u
+#define SGX_NPOT_WRAP_FORM_BAND    2u
+#define SGX_NPOT_WRAP_FORM_FLAT    3u
+/* the form unless SGX_NPOT_WRAP says */
+#define SGX_NPOT_WRAP_FORM_DEFAULT SGX_NPOT_WRAP_FORM_BAND
+/* past the edge, in texels: the sampler's position is the product of the coordinate and the size a
+ * hair under (a relative 2e-6 to 2e-5), so a pixel just past the edge may still be in its wrong half
+ * texel; the band's other end is where GL's filter and the sampler's meet, and needs none */
+#define SGX_NPOT_WRAP_BAND_GUARD   0.25f
+/*
+ * The sampler's own LOD of an NPOT mipmap is not GL's (npotseam, 2026-12-21: NEAREST_MIPMAP_LINEAR
+ * reads of 63 x 57 along t mix the next level in by about log2(64 / 57) = 0.17 more than GL, along s
+ * by log2(64 / 63), lost in the tolerance): it is taken from the padded size. With lod_fix the fast
+ * read of BAND and FLAT, or a unit's one read, takes the program's LOD explicitly (SGX_NPOT_LOD:
+ * 0 never, 1 the units with a repeated or mirrored NPOT axis, 2 every NPOT mipmap).
+ */
+#define SGX_NPOT_LOD_OFF           0u
+#define SGX_NPOT_LOD_WRAP          1u
+#define SGX_NPOT_LOD_ALL           2u
+/* an explicit LOD that magnifies: the fast read's in the magnification range, any LOD at or below 0
+ * would do */
+#define SGX_NPOT_WRAP_MAG_LOD      (-1.0f)
+
+struct sgx_npot_wrap {
+   uint8_t axes;      /* SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG: the axes filtered in the program; 0 none */
+   uint8_t mirror;    /* the same bits: the axes whose wrap is MIRRORED_REPEAT (REPEAT the others) */
+   uint8_t mip;       /* SGX_NPOT_WRAP_MIP_*: NONE for a view of one level */
+   uint8_t form;      /* SGX_NPOT_WRAP_FORM_*; 0 for a unit with no axis */
+   bool lod_fix;      /* the read takes the program's LOD (a mipmap, BAND and FLAT only) */
+   bool mag_linear, min_linear;
+   bool mag_half;     /* it magnifies up to a LOD of SGX_NPOT_WRAP_MAG_HALF, not 0 */
+   uint8_t top;       /* the view's last level, counted from its first */
+   uint16_t size[SGX_NPOT_WRAP_AXES]; /* the view's first level */
+   /* the sampler's LOD bias, least and most LOD (GL's clamps, not the levels') */
+   float lod[SGX_NPOT_WRAP_LOD_WORDS];
+};
+/* a fragment program's samples of 2D textures with the filter above, units[u] (n of them) unit u's
+ * (a unit with axes or lod_fix). Before nir_lower_tex; after the divergence analysis */
+bool sgx_lower_npot_wrap(struct nir_shader *s, const struct sgx_npot_wrap *units, unsigned n);
+/* its arithmetic along one axis: the centres c[0] and c[1] (in the first period) of the two texels GL's
+ * filter mixes along an axis of a level sz texels wide (inv: 1 / sz, both floats) at coordinate x,
+ * with the wrap of a MIRRORED_REPEAT axis (mirror) or a REPEAT one; returns the second one's weight */
+struct nir_def *sgx_npot_wrap_axis(struct nir_builder *b, struct nir_def *x, struct nir_def *sz,
+                                   struct nir_def *inv, bool mirror, struct nir_def *c[2]);
+
 /* GLSL 1.30's texture functions on what smp has: textureGrad as an
  * explicit LOD, the Offset variants and rectangle textures through the
  * texture's size, 1D as 2D, texelFetch as an explicit-LOD read at the

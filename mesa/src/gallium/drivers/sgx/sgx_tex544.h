@@ -322,6 +322,15 @@ bool sgx544_tex_words(const struct pipe_sampler_view *view, const struct pipe_sa
 bool sgx544_tex_level_reads(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
                             struct sgx_level_reads *r);
 
+/* Whether a view and sampler need the program's filter along a repeated or mirrored NPOT axis
+ * (struct sgx_npot_wrap, sgx_compiler.h), and what it is, but its LOD words: a 2D
+ * texture (not an array, a cube, a rectangle or a depth one), an axis whose size is no power of two
+ * with REPEAT or MIRRORED_REPEAT, and a LINEAR filter either way; in the program's form form
+ * (SGX_NPOT_WRAP_FORM_*, 0 none). Or, past FULL, a mipmap whose LOD the program works out
+ * (lod_fix, as lod_mode says: SGX_NPOT_LOD_*). */
+bool sgx544_tex_npot_wrap(const struct pipe_sampler_view *view, const struct pipe_sampler_state *ss,
+                          unsigned form, unsigned lod_mode, struct sgx_npot_wrap *w);
+
 /* The words a render's background load samples its own target with (sgx_frame544.h
  * sgx544_load_program): the w x h image of format at va, rows pitch texels apart, nearest and
  * clamped, read where it lies in layout 3 (pitch the width rounded up to 8) or 6 (any other

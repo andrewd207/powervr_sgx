@@ -88,6 +88,10 @@
  *             filter worked out here (SGX_LEVEL_READS=1: the mipmaps read a level at a time)
  *   npotkept, npotcycle, npotnew, npotrespec, npotfill  the time of a frame drawing with such a texture:
  *             one kept, eight in turn, a new one or new images each frame, one over 1024 x 1024; never fails
+ *   costtab   the time of a frame of one pixel program over 1024 x 1024, an ingredient of a program each
+ *             (reads plain, dependent, at a LOD, biased, 2 to 8 at once; arithmetic; registers; branches)
+ *   wrapcost  the same for a plain read of NPOT REPEAT textures as the driver draws them (SGX_NPOT_WRAP);
+ *             both never fail
  *   visindex  one visible quad in a query of its own, a render each, for SGX544_PROBE_VIS_INDEX and the
  *             module's probe_vis_log (the results are in dmesg); never fails
  *   viscost   prints the time of a frame of 8 draws with no query, one around them all and one each,
@@ -3421,6 +3425,235 @@ case_npotcost(const char *which)
    return 1;
 }
 
+
+/* costtab and wrapcost: the time of a frame filling NPOTCOST_FILL_PX squared with one pixel program, for
+ * what each ingredient of a pixel program costs on its own (sgx_lower_npot_wrap's in particular).
+ * costtab: a 64 x 64 POT mipmap (REPEAT, so no program of the driver's own), magnified 4 times as
+ * npotfill's is: one plain read (the PDS's), one dependent, one at an explicit LOD, one with a bias;
+ * 2, 4 and 8 NEAREST reads and 8 LINEAR ones; 8 NEAREST ones at an explicit LOD; the LOD's arithmetic
+ * beside a plain read; chains of 16 and 32 scalar steps (two instructions each); 16 vec4 temporaries live at once; a branch over
+ * 4 reads never taken, taken on about one pixel in 50 (a thin column a texel), and always. wrapcost: a
+ * plain read of an NPOT REPEAT texture as the driver draws it (SGX_NPOT_WRAP picks the program): one NPOT
+ * axis without mipmaps (63 x 64), two (63 x 57), two with LINEAR_MIPMAP_LINEAR magnified (npotfill) and
+ * minified about 3 texels a pixel, and NEAREST_MIPMAP_LINEAR. Each prints "COSTTAB NAME: MS ms a frame";
+ * never fails */
+#define COSTTAB_US       1.5e6 /* a case's time */
+#define COSTTAB_WARMUP   8u
+#define COSTTAB_POT      64u   /* costtab's texture, a side */
+#define COSTTAB_POT_TOP  6u    /* its last level, 1 x 1 */
+#define COSTTAB_MAG_UV   2.0f  /* the coordinates' reach, -it to it over the target: 4 periods magnified */
+#define COSTTAB_MIN_UV   24.0f /* ... minified: 63 x 24 x 2 texels over 1024 pixels, about 3 a pixel */
+#define COSTTAB_STEP     0.001f /* the uniform offsets between reads, of a period */
+#define COSTTAB_LOD      0.25f /* the explicit LOD and the bias */
+#define COSTTAB_RARE     0.98f /* the branch's test: the last 2 % of each texel column */
+
+struct costtab_case {
+   const char *name;
+   const char *body; /* the pixel program's main, after the declarations below */
+   GLenum min, mag;
+};
+
+static const char costtab_head[] = "#version 120\n"
+                                   "#extension GL_ARB_shader_texture_lod : require\n"
+                                   "uniform sampler2D s;\n"
+                                   "uniform vec4 k;\n" /* the offset step, the LOD, the branch's limit */
+                                   "varying vec2 uv;\n";
+
+/* the time of a frame of program p over the bound target and texture, in ms */
+static double
+costtab_time(GLuint p)
+{
+   static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+   struct timespec a, b;
+   double us = 0.0;
+   unsigned f;
+
+   p_glUseProgram(p);
+   p_glUniform1i(p_glGetUniformLocation(p, "s"), 0);
+   p_glUniform4f(p_glGetUniformLocation(p, "k"), COSTTAB_STEP, COSTTAB_LOD, COSTTAB_RARE, 0.0f);
+   p_glEnableVertexAttribArray(0);
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+   for (f = 0; us < COSTTAB_US; f++) {
+      if (f == COSTTAB_WARMUP) {
+         p_glFinish();
+         clock_gettime(CLOCK_MONOTONIC, &a);
+      }
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      p_glFinish();
+      if (f < COSTTAB_WARMUP)
+         continue;
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      us = (b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) * 1e-3;
+   }
+   return us / (f - COSTTAB_WARMUP) * 1e-3;
+}
+
+/* a program of the vertex program below (its coordinates reach) and fs */
+static GLuint
+costtab_program(const char *fs, float reach)
+{
+   char vs[256];
+   GLuint p = p_glCreateProgram();
+   GLint ok = 0;
+
+   snprintf(vs, sizeof(vs), "#version 120\nattribute vec2 pos;\nvarying vec2 uv;\n"
+                            "void main() { uv = pos * %.1f; gl_Position = vec4(pos, 0.0, 1.0); }\n", reach);
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   p_glBindAttribLocation(p, 0, "pos");
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   return ok ? p : 0;
+}
+
+/* the target, NPOTCOST_FILL_PX squared */
+static int
+costtab_target(const char *which)
+{
+   GLuint rt, fbo;
+
+   p_glGenTextures(1, &rt);
+   p_glBindTexture(GL_TEXTURE_2D, rt);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, NPOTCOST_FILL_PX, NPOTCOST_FILL_PX, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt, 0);
+   if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      printf("%s: no framebuffer\n", which);
+      return 0;
+   }
+   p_glViewport(0, 0, NPOTCOST_FILL_PX, NPOTCOST_FILL_PX);
+   return 1;
+}
+
+/* a w x h texture with levels up to top (0: none), grey ramps, REPEAT */
+static GLuint
+costtab_texture(unsigned w, unsigned h, unsigned top)
+{
+   unsigned char *texels = malloc(w * h * G21_CHANNELS);
+   GLuint tex;
+
+   for (unsigned i = 0; texels && i < w * h * G21_CHANNELS; i++)
+      texels[i] = (unsigned char)(i * 7u);
+   p_glGenTextures(1, &tex);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   for (unsigned l = 0; texels && l <= top; l++)
+      p_glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, NPOTSEAM_SIZE(w, l), NPOTSEAM_SIZE(h, l), 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, texels);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, top);
+   free(texels);
+   return tex;
+}
+
+static void
+costtab_filters(GLenum min, GLenum mag)
+{
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag);
+}
+
+#define COSTTAB_READS(n, filter)                                                                    \
+   "vec4 c = vec4(0.0); for (int i = 1; i <= " #n "; i++) c += " filter "; gl_FragColor = c * (1.0 / " #n ".0);"
+#define COSTTAB_STEPS(n) "for (int i = 0; i < " #n "; i++) a = fract(a * 1.37 + uv.x);"
+#define COSTTAB_CHAIN(steps) "float a = texture2D(s, uv).x; " steps " gl_FragColor = vec4(a);"
+#define COSTTAB_BRANCH(test)                                                                        \
+   "vec4 c = texture2D(s, uv); if (" test ") { for (int i = 1; i <= 4; i++) "                       \
+   "c += texture2D(s, uv + k.x * float(i)); } gl_FragColor = c;"
+
+static int
+case_costtab(void)
+{
+   static const struct costtab_case cases[] = {
+      {"plain", "gl_FragColor = texture2D(s, uv);", GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+      {"dep", "gl_FragColor = texture2D(s, uv + k.x);", GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+      {"txl", "gl_FragColor = texture2DLod(s, uv, k.y);", GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+      {"bias", "gl_FragColor = texture2D(s, uv, k.y);", GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+      {"near2", COSTTAB_READS(2, "texture2D(s, uv + k.x * float(i))"), GL_NEAREST, GL_NEAREST},
+      {"near4", COSTTAB_READS(4, "texture2D(s, uv + k.x * float(i))"), GL_NEAREST, GL_NEAREST},
+      {"near8", COSTTAB_READS(8, "texture2D(s, uv + k.x * float(i))"), GL_NEAREST, GL_NEAREST},
+      {"lin8", COSTTAB_READS(8, "texture2D(s, uv + k.x * float(i))"), GL_LINEAR, GL_LINEAR},
+      {"txl8", COSTTAB_READS(8, "texture2DLod(s, uv + k.x * float(i), k.y)"), GL_NEAREST_MIPMAP_NEAREST,
+       GL_NEAREST},
+      {"lodmath",
+       "vec2 x = dFdx(uv) * 64.0, y = dFdy(uv) * 64.0;"
+       " float l = clamp(0.5 * log2(max(dot(x, x), dot(y, y))) + k.y, 0.0, 6.0);"
+       " gl_FragColor = texture2D(s, uv) + vec4(l * 0.001);",
+       GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+      {"alu16", COSTTAB_CHAIN(COSTTAB_STEPS(16)), GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+      {"alu32", COSTTAB_CHAIN(COSTTAB_STEPS(16) COSTTAB_STEPS(16)), GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+      {"regs",
+       "vec4 t[16]; for (int i = 0; i < 16; i++) t[i] = fract(uv.xyxy * (1.0 + float(i) * 0.37));"
+       " vec4 c = texture2D(s, uv); for (int i = 0; i < 16; i++) c += t[i] * t[15 - i];"
+       " gl_FragColor = c;",
+       GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+      {"brnever", COSTTAB_BRANCH("uv.x > 100.0"), GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+      {"brrare", COSTTAB_BRANCH("fract(uv.x * 64.0) > k.z"), GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+      {"bralways", COSTTAB_BRANCH("uv.x > -100.0"), GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+   };
+   char fs[1024];
+
+   if (!costtab_target("costtab"))
+      return 0;
+   costtab_texture(COSTTAB_POT, COSTTAB_POT, COSTTAB_POT_TOP);
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      snprintf(fs, sizeof(fs), "%svoid main() { %s }\n", costtab_head, cases[i].body);
+      const GLuint p = costtab_program(fs, COSTTAB_MAG_UV);
+
+      if (!p) {
+         printf("COSTTAB %s: link failed\n", cases[i].name);
+         continue;
+      }
+      costtab_filters(cases[i].min, cases[i].mag);
+      printf("COSTTAB %s: %.2f ms a frame\n", cases[i].name, costtab_time(p));
+      fflush(stdout);
+   }
+   return 1;
+}
+
+static int
+case_wrapcost(void)
+{
+   static const struct {
+      const char *name;
+      unsigned w, h, top;
+      float reach;
+      GLenum min, mag;
+   } cases[] = {
+      {"wrap-s", NPOTMIP_W, COSTTAB_POT, 0, COSTTAB_MAG_UV, GL_LINEAR, GL_LINEAR},
+      {"wrap-st", NPOTMIP_W, NPOTMIP_H, 0, COSTTAB_MAG_UV, GL_LINEAR, GL_LINEAR},
+      {"wrap-st-mips", NPOTMIP_W, NPOTMIP_H, NPOTSEAM_LEVEL_MAX, COSTTAB_MAG_UV, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+      {"wrap-st-mips-min", NPOTMIP_W, NPOTMIP_H, NPOTSEAM_LEVEL_MAX, COSTTAB_MIN_UV, GL_LINEAR_MIPMAP_LINEAR,
+       GL_LINEAR},
+      {"wrap-st-nearlin-min", NPOTMIP_W, NPOTMIP_H, NPOTSEAM_LEVEL_MAX, COSTTAB_MIN_UV, GL_NEAREST_MIPMAP_LINEAR,
+       GL_NEAREST},
+      {"pot-mips-min", COSTTAB_POT, COSTTAB_POT, COSTTAB_POT_TOP, COSTTAB_MIN_UV, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR},
+   };
+   char fs[256];
+
+   if (!costtab_target("wrapcost"))
+      return 0;
+   snprintf(fs, sizeof(fs), "%svoid main() { gl_FragColor = texture2D(s, uv); }\n", costtab_head);
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      const GLuint p = costtab_program(fs, cases[i].reach);
+      GLuint tex;
+
+      if (!p) {
+         printf("COSTTAB %s: link failed\n", cases[i].name);
+         continue;
+      }
+      tex = costtab_texture(cases[i].w, cases[i].h, cases[i].top);
+      costtab_filters(cases[i].min, cases[i].mag);
+      printf("COSTTAB %s: %.2f ms a frame\n", cases[i].name, costtab_time(p));
+      fflush(stdout);
+      p_glDeleteTextures(1, &tex);
+   }
+   return 1;
+}
 /* ------------------------------------------------------------------ the desktop texture targets */
 
 /* one colour a cell */
@@ -5524,6 +5757,10 @@ main(int argc, char **argv)
       ran = case_hfloat();
    else if (!strcmp(c, "npotseam"))
       ran = case_npotseam();
+   else if (!strcmp(c, "costtab"))
+      ran = case_costtab();
+   else if (!strcmp(c, "wrapcost"))
+      ran = case_wrapcost();
    else if (!strncmp(c, "npot", 4))
       ran = case_npotcost(c);
    else if (!strcmp(c, "border"))
@@ -5604,7 +5841,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
-                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps attribs uarr21 uarrfs21 uarrmany uarrwild65 uarrdraws skin21 rigid21 pick2 pickfs2 depthonly fborows manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord keptcoord zlsread800x600 zlstime800x600 "
+                      "hfloat npotseam npotfill costtab wrapcost border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps attribs uarr21 uarrfs21 uarrmany uarrwild65 uarrdraws skin21 rigid21 pick2 pickfs2 depthonly fborows manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord keptcoord zlsread800x600 zlstime800x600 "
                       "depthin depthin100x60 depthinsteady\n");
       return 2;
    }

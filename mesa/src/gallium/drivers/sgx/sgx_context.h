@@ -243,6 +243,10 @@ struct sgx_draw_knobs {
    /* every mipmap is the sampler's, its wrapped edge as it reads it: SGX_LEVEL_READS=1 clears it, for
     * tests (the reads a level at a time have the same edge, and more wrong) */
    bool no_level_reads;
+   /* a repeated or mirrored NPOT axis's LINEAR filter done in the pixel program (sgx_lower_npot_wrap),
+    * in the form SGX_NPOT_WRAP says (SGX_NPOT_WRAP_FORM_*; 0 leaves it to the sampler, for an A/B),
+    * and the NPOT mipmaps whose LOD the program works out (SGX_NPOT_LOD: SGX_NPOT_LOD_*) */
+   uint8_t npot_wrap, npot_lod;
 };
 
 /* a unit's words of its sampler's LOD: bias, least, most (SGX_K_LOD's three) */
@@ -316,6 +320,10 @@ struct sgx_usse2_spec {
     * works out for them (lower_lod_ctl) */
    struct sgx_level_reads level_reads[SGX_SPEC_TEX_UNITS];
    float lod[SGX_SPEC_TEX_UNITS][SGX_SPEC_LOD_WORDS];
+   /* a pixel program: the units whose LINEAR filter it does along a repeated or mirrored NPOT axis
+    * (sgx544_tex_npot_wrap, sgx_lower_npot_wrap), axes 0 for the others; their LOD's bias and clamps
+    * are its own lod */
+   struct sgx_npot_wrap npot_wrap[SGX_SPEC_TEX_UNITS];
    /* a pixel program: the polygon stipple it discards by, its rows and its number (sgx_stipple);
     * 0 and unread for none */
    uint32_t stipple;

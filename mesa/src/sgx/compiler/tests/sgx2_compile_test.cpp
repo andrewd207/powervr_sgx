@@ -274,6 +274,10 @@ class sgx2_compile_test : public ::testing::Test {
    }
 
    void level_read(bool mip_linear, bool mag_half);
+   void npot_wrap_reads(bool derivatives);
+   nir_scalar npot_wrap_folded(const struct sgx_npot_wrap &nw, float s, float t, float lod, bool mip);
+   nir_scalar npot_wrap_quad_folded(const struct sgx_npot_wrap &nw, float s, float t, float lod, bool mip,
+                                    const float dx[2], const float dy[2], int taken, bool *decided);
 
    /* a new pixel program, the last one freed (a test that compiles several) */
    void start_fragment()
@@ -1125,6 +1129,738 @@ TEST_F(sgx2_compile_test, level_read_linear)
 TEST_F(sgx2_compile_test, level_read_linear_half)
 {
    level_read(true, true);
+}
+
+/* ---- a repeated or mirrored NPOT axis's LINEAR filter in the program (sgx_lower_npot_wrap) ----
+ *
+ * A model of the sampler (sgx544-a31.md "NPOT linear filtering is a fixed-point lerp"): the position
+ * is u * n a hair under or over (NW_HAIR), its taps floor(position - 0.5) and the next, the weight the top
+ * 6 fraction bits. The program's reads must each land on one texel's centre in the first period with
+ * a weight of 0 for the next, and the mix of them must be GL's filter. */
+/* the position's error, in texels: the hardware fit allowed a relative 2e-5 of a 17-texel axis, 3.4e-4;
+ * a quarter of the nudge is far more, and a float's 24 bits at 4096 texels far less */
+#define NW_HAIR          (1.0 / 512.0)
+#define NW_WEIGHT_STEPS  64.0
+#define NW_TOLERANCE     1e-4f
+#define NW_STEPS         211u  /* coordinates a size (an odd count: no step on a texel edge) */
+#define NW_SPAN          7.0f  /* periods a sweep crosses, from NW_FROM */
+#define NW_FROM          -3.1f
+#define NW_MIN_LOD       -1000.0f
+#define NW_MAX_LOD       1000.0f
+
+/* GL's texel of index i (any integer) of an axis of n, REPEAT or MIRRORED_REPEAT */
+static int
+nw_gl_wrap(int i, int n, bool mirror)
+{
+   if (!mirror)
+      return ((i % n) + n) % n;
+   const int m = ((i % (2 * n)) + 2 * n) % (2 * n);
+
+   return m < n ? m : 2 * n - 1 - m;
+}
+
+/* the texel the model sampler reads at c along an axis of n, when its weight for the next is 0 at the
+ * position a hair under and a hair over; -1 otherwise (or outside the first period) */
+static int
+nw_sampler_texel(float c, unsigned n)
+{
+   int k = -1;
+
+   if (!(c >= 0.0f && c < 1.0f))
+      return -1;
+   for (int side = -1; side <= 1; side += 2) {
+      const double p = (double)c * n + side * NW_HAIR - 0.5;
+      const int i = (int)floor(p);
+
+      if (floor((p - i) * NW_WEIGHT_STEPS) != 0.0 || (k >= 0 && i != k))
+         return -1;
+      k = i;
+   }
+   return k;
+}
+
+TEST_F(sgx2_compile_test, npot_wrap_axis)
+{
+   static const unsigned sizes[] = {3, 5, 13, 17, 57, 63, 75, 100, 1000, 4095};
+   unsigned wrong = 0, reads = 0;
+
+   b.constant_fold_alu = true;
+   for (unsigned n : sizes)
+      for (int mirror = 0; mirror <= 1; mirror++)
+         for (unsigned k = 0; k < NW_STEPS; k++) {
+            const float x = NW_FROM + NW_SPAN * (k + 0.5f) / NW_STEPS;
+            nir_def *c[2];
+            nir_def *f = sgx_npot_wrap_axis(&b, nir_imm_float(&b, x), nir_imm_float(&b, n),
+                                            nir_imm_float(&b, 1.0f / n), mirror, c);
+            const double p = (double)x * n - 0.5;
+            const int i = (int)floor(p);
+
+            reads++;
+            for (unsigned t = 0; t < 2; t++)
+               wrong += nw_sampler_texel(nir_scalar_as_float(nir_get_scalar(c[t], 0)), n) !=
+                        nw_gl_wrap(i + (int)t, (int)n, mirror);
+            wrong += fabs(nir_scalar_as_float(nir_get_scalar(f, 0)) - (p - i)) > NW_TOLERANCE * n;
+         }
+   b.constant_fold_alu = false;
+   EXPECT_GT(reads, 4000u);
+   EXPECT_EQ(wrong, 0u);
+}
+
+/* the model texture: texel (x, y) of level l of a w0 x h0 mipmap */
+static float
+nw_texel(unsigned l, int x, int y)
+{
+   return (float)((x * 37 + y * 11 + l * 53) % 97) / 97.0f;
+}
+
+/* GL's LINEAR read of level l at (s, t): s wrapped as mirror_s says, t clamped */
+static float
+nw_gl_read(unsigned w0, unsigned h0, unsigned l, bool mirror_s, float s, float t)
+{
+   const int w = std::max(1u, w0 >> l), h = std::max(1u, h0 >> l);
+   const double ps = (double)s * w - 0.5, pt = (double)t * h - 0.5;
+   const int i = (int)floor(ps), j = (int)floor(pt);
+   const double fs = ps - i, ft = pt - j;
+   float v = 0.0f;
+
+   for (unsigned k = 0; k < 4; k++) {
+      const int x = nw_gl_wrap(i + (int)(k & 1), w, mirror_s);
+      const int y = std::min(std::max(j + (int)(k >> 1), 0), h - 1);
+
+      v += (float)((k & 1 ? fs : 1.0 - fs) * (k >> 1 ? ft : 1.0 - ft)) * nw_texel(l, x, y);
+   }
+   return v;
+}
+
+/* the model sampler's read of what the program asks for: s at a texel's centre (nw_sampler_texel), t
+ * filtered as GL does (a CLAMP axis the sampler reads right), at level lod */
+static float
+nw_sampler_read(unsigned w0, unsigned h0, float s, float t, float lod, bool *ok)
+{
+   const unsigned l = (unsigned)lod;
+   const int w = std::max(1u, w0 >> l), h = std::max(1u, h0 >> l);
+   const int x = nw_sampler_texel(s, w);
+   const double pt = (double)t * h - 0.5;
+   const int j = (int)floor(pt);
+   const double ft = pt - j;
+
+   *ok &= x >= 0 && lod == (float)l;
+   if (x < 0)
+      return 0.0f;
+   return (float)((1.0 - ft) * nw_texel(l, x, std::min(std::max(j, 0), h - 1)) +
+                  ft * nw_texel(l, x, std::min(std::max(j + 1, 0), h - 1)));
+}
+
+/* the value of a lowered program's colour: its texture reads through the model sampler, its mixes */
+static float
+nw_eval(nir_scalar s, unsigned w0, unsigned h0, bool *ok)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_float(s);
+   if (nir_scalar_is_alu(s)) {
+      const nir_op op = nir_scalar_alu_op(s);
+
+      if (op == nir_op_flrp) {
+         const float a = nw_eval(nir_scalar_chase_alu_src(s, 0), w0, h0, ok);
+         const float b = nw_eval(nir_scalar_chase_alu_src(s, 1), w0, h0, ok);
+         const float c = nw_eval(nir_scalar_chase_alu_src(s, 2), w0, h0, ok);
+
+         return a + (b - a) * c;
+      }
+      if (nir_op_is_vec_or_mov(op) || op == nir_op_f2f32)
+         return nw_eval(nir_scalar_chase_alu_src(s, op == nir_op_f2f32 ? 0 : s.comp), w0, h0, ok);
+      *ok = false;
+      return 0.0f;
+   }
+   if (nir_def_instr(s.def)->type != nir_instr_type_tex) {
+      *ok = false;
+      return 0.0f;
+   }
+   nir_tex_instr *tex = nir_instr_as_tex(nir_def_instr(s.def));
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   nir_scalar cs = nir_scalar_chase_movs(nir_get_scalar(tex->src[ci].src.ssa, 0));
+   nir_scalar ct = nir_scalar_chase_movs(nir_get_scalar(tex->src[ci].src.ssa, 1));
+   nir_scalar lv = li >= 0 ? nir_scalar_chase_movs(nir_get_scalar(tex->src[li].src.ssa, 0))
+                           : nir_get_scalar(tex->src[ci].src.ssa, 0);
+
+   if (!nir_scalar_is_const(cs) || !nir_scalar_is_const(ct) || (li >= 0 && !nir_scalar_is_const(lv))) {
+      *ok = false;
+      return 0.0f;
+   }
+   return nw_sampler_read(w0, h0, nir_scalar_as_float(cs), nir_scalar_as_float(ct),
+                          li >= 0 ? nir_scalar_as_float(lv) : 0.0f, ok);
+}
+
+/* the whole lowering by value: a read at a known coordinate (and a known LOD), folded to its reads'
+ * coordinates and weights, against GL's filter; along s, REPEAT and MIRRORED_REPEAT, one level and a
+ * LINEAR mip filter between two */
+TEST_F(sgx2_compile_test, npot_wrap_filter)
+{
+   static const uint16_t sizes[][2] = {{17, 13}, {63, 57}, {100, 75}, {5, 3}};
+   static const float lods[] = {0.0f, 0.25f, 1.6f, 2.0f};
+   unsigned wrong = 0, reads = 0;
+
+   for (const auto &z : sizes)
+      for (int mirror = 0; mirror <= 1; mirror++)
+         for (int mip = 0; mip <= 1; mip++)
+            for (unsigned k = 0; k < NW_STEPS; k++) {
+               const float s = NW_FROM + NW_SPAN * (k + 0.5f) / NW_STEPS;
+               const float t = (k % 7 + 0.3f) / 7.0f, lod = mip ? lods[k % ARRAY_SIZE(lods)] : 0.0f;
+               struct sgx_npot_wrap nw = {};
+
+               start_fragment();
+               nw.axes = SGX_NPOT_WRAP_S_FLAG;
+               nw.form = SGX_NPOT_WRAP_FORM_FULL;
+               nw.mirror = mirror ? SGX_NPOT_WRAP_S_FLAG : 0;
+               nw.mip = mip ? SGX_NPOT_WRAP_MIP_LINEAR : SGX_NPOT_WRAP_MIP_NONE;
+               nw.mag_linear = nw.min_linear = true;
+               nw.top = mip ? util_logbase2(std::max(z[0], z[1])) : 0;
+               nw.size[0] = z[0];
+               nw.size[1] = z[1];
+               nw.lod[2] = mip ? nw.top : 0.0f;
+               nir_tex_instr *tex = nir_tex_instr_create(b.shader, mip ? 2 : 1);
+
+               tex->op = mip ? nir_texop_txl : nir_texop_tex;
+               tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+               tex->coord_components = 2;
+               tex->dest_type = nir_type_float32;
+               tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, s, t));
+               if (mip)
+                  tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, lod));
+               nir_def_init(&tex->instr, &tex->def, 4, 32);
+               nir_builder_instr_insert(&b, &tex->instr);
+               colour(&tex->def);
+               nir_divergence_analysis(b.shader);
+               ASSERT_TRUE(sgx_lower_npot_wrap(b.shader, &nw, 1));
+               bool progress;
+               do {
+                  progress = false;
+                  NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+                  NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+                  NIR_PASS(progress, b.shader, nir_opt_dce);
+               } while (progress);
+               nir_intrinsic_instr *store = NULL;
+
+               nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader))
+                  nir_foreach_instr (in, blk)
+                     if (in->type == nir_instr_type_intrinsic &&
+                         nir_instr_as_intrinsic(in)->intrinsic == nir_intrinsic_store_deref)
+                        store = nir_instr_as_intrinsic(in);
+               ASSERT_NE(store, nullptr);
+               bool ok = true;
+               const float got = nw_eval(nir_get_scalar(store->src[1].ssa, 0), z[0], z[1], &ok);
+               /* GL: the LOD's level, or two levels mixed */
+               const float lp = std::max(lod, 0.0f);
+               const unsigned l0 = std::min((unsigned)lp, (unsigned)nw.top), l1 = std::min(l0 + 1, (unsigned)nw.top);
+               const float g0 = nw_gl_read(z[0], z[1], l0, mirror, s, t);
+               const float want = g0 + (nw_gl_read(z[0], z[1], l1, mirror, s, t) - g0) * (lp - floorf(lp));
+
+               reads++;
+               wrong += !ok || fabsf(got - want) > NW_TOLERANCE;
+               if (!ok || fabsf(got - want) > NW_TOLERANCE)
+                  ADD_FAILURE() << z[0] << "x" << z[1] << " mirror " << mirror << " mip " << mip << " s " << s
+                                << " t " << t << " lod " << lod << ": " << got << " for " << want
+                                << (ok ? "" : " (not folded to reads)");
+               if (wrong > 8)
+                  return;
+            }
+   EXPECT_GT(reads, 3000u);
+   EXPECT_EQ(wrong, 0u);
+}
+
+/* ---- BAND and FLAT: the sampler's own read off the band, the program's filter on it ----
+ *
+ * The model sampler's LINEAR read along s at any coordinate (nw_hw_read): the position s * n a hair off
+ * either way, folded into the first period (MIRRORED_REPEAT: the second half mirrored), the taps
+ * floor(position - 0.5) and the next, the weight in 64ths floored; with the fault, REPEAT's tap past the
+ * last texel is the last texel again (the half texel before the edge). A read at a fractional explicit LOD
+ * mixes its two levels (the last one alone past it). Each pixel of a lowered program must be GL's filter,
+ * or what a sampler without the fault gives there (its 64ths), for both hairs. */
+struct nw_hw {
+   unsigned w0, h0, top;
+   bool mirror;
+   int side;   /* the hair's side, -1 or 1 */
+   bool fault; /* the sampler's REPEAT fault */
+};
+
+static double
+nw_hw_level(const nw_hw &m, unsigned l, double s, double t)
+{
+   const int w = std::max(1u, m.w0 >> l), h = std::max(1u, m.h0 >> l);
+   const double period = m.mirror ? 2.0 * w : w;
+   double p = s * w + m.side * NW_HAIR;
+
+   p -= floor(p / period) * period;
+   if (m.mirror && p >= w)
+      p = period - p;
+   const int i = (int)floor(p - 0.5);
+   const double wt = floor((p - 0.5 - i) * NW_WEIGHT_STEPS) / NW_WEIGHT_STEPS;
+   int a = i, b = i + 1;
+
+   if (m.mirror) {
+      a = std::max(a, 0);
+      b = std::min(b, w - 1);
+   } else {
+      a = a < 0 ? w - 1 : a;
+      b = b >= w ? (m.fault ? w - 1 : 0) : b;
+   }
+   const double pt = t * h - 0.5;
+   const int j = (int)floor(pt);
+   const double ft = pt - j;
+   const int j0 = std::min(std::max(j, 0), h - 1), j1 = std::min(std::max(j + 1, 0), h - 1);
+   const double ra = (1.0 - ft) * nw_texel(l, a, j0) + ft * nw_texel(l, a, j1);
+   const double rb = (1.0 - ft) * nw_texel(l, b, j0) + ft * nw_texel(l, b, j1);
+
+   return (1.0 - wt) * ra + wt * rb;
+}
+
+static double
+nw_hw_read(const nw_hw &m, double s, double t, double lod)
+{
+   if (lod <= 0.0)
+      return nw_hw_level(m, 0, s, t);
+   const unsigned l0 = std::min((unsigned)lod, m.top), l1 = std::min(l0 + 1, m.top);
+   const double f = lod >= m.top ? 0.0 : lod - floor(lod);
+
+   return nw_hw_level(m, l0, s, t) * (1.0 - f) + nw_hw_level(m, l1, s, t) * f;
+}
+
+/* the value of a lowered program's colour with every read through the model sampler m */
+static double
+nw_eval_hw(nir_scalar s, const nw_hw &m, bool *ok)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_float(s);
+   if (nir_scalar_is_alu(s)) {
+      const nir_op op = nir_scalar_alu_op(s);
+
+      if (op == nir_op_flrp) {
+         const double a = nw_eval_hw(nir_scalar_chase_alu_src(s, 0), m, ok);
+         const double b = nw_eval_hw(nir_scalar_chase_alu_src(s, 1), m, ok);
+         const double c = nw_eval_hw(nir_scalar_chase_alu_src(s, 2), m, ok);
+
+         return a + (b - a) * c;
+      }
+      if (op == nir_op_bcsel) {
+         nir_scalar k = nir_scalar_chase_alu_src(s, 0);
+
+         if (!nir_scalar_is_const(k)) {
+            *ok = false;
+            return 0.0;
+         }
+         return nw_eval_hw(nir_scalar_chase_alu_src(s, nir_scalar_as_bool(k) ? 1 : 2), m, ok);
+      }
+      if (nir_op_is_vec_or_mov(op) || op == nir_op_f2f32)
+         return nw_eval_hw(nir_scalar_chase_alu_src(s, op == nir_op_f2f32 ? 0 : s.comp), m, ok);
+      *ok = false;
+      return 0.0;
+   }
+   if (nir_def_instr(s.def)->type != nir_instr_type_tex) {
+      *ok = false;
+      return 0.0;
+   }
+   nir_tex_instr *tex = nir_instr_as_tex(nir_def_instr(s.def));
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   nir_scalar cs = nir_scalar_chase_movs(nir_get_scalar(tex->src[ci].src.ssa, 0));
+   nir_scalar ct = nir_scalar_chase_movs(nir_get_scalar(tex->src[ci].src.ssa, 1));
+   nir_scalar lv = li >= 0 ? nir_scalar_chase_movs(nir_get_scalar(tex->src[li].src.ssa, 0))
+                           : nir_get_scalar(tex->src[ci].src.ssa, 0);
+
+   if (!nir_scalar_is_const(cs) || !nir_scalar_is_const(ct) || (li >= 0 && !nir_scalar_is_const(lv))) {
+      *ok = false;
+      return 0.0;
+   }
+   return nw_hw_read(m, nir_scalar_as_float(cs), nir_scalar_as_float(ct), li >= 0 ? nir_scalar_as_float(lv) : 0.0);
+}
+
+/* GL's filter of the model texture at a LOD (the levels mixed), along s at its 64ths (exact) or the
+ * sampler's own without the fault */
+static double
+nw_band_want(const nw_hw &m, float s, float t, float lod, bool exact)
+{
+   const float lp = std::max(lod, 0.0f);
+   const unsigned l0 = std::min((unsigned)lp, m.top), l1 = std::min(l0 + 1, m.top);
+   const double f = lp - floorf(lp);
+   nw_hw ideal = m;
+
+   ideal.fault = false;
+   const double g0 = exact ? nw_gl_read(m.w0, m.h0, l0, m.mirror, s, t) : nw_hw_level(ideal, l0, s, t);
+   const double g1 = exact ? nw_gl_read(m.w0, m.h0, l1, m.mirror, s, t) : nw_hw_level(ideal, l1, s, t);
+
+   return g0 + (g1 - g0) * (l1 == l0 ? 0.0 : f);
+}
+
+/* the folded colour of a read at (s, t) and lod (with mip) lowered in form */
+nir_scalar
+sgx2_compile_test::npot_wrap_folded(const struct sgx_npot_wrap &nw, float s, float t, float lod, bool mip)
+{
+   start_fragment();
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, mip ? 2 : 1);
+
+   tex->op = mip ? nir_texop_txl : nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, s, t));
+   if (mip)
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, lod));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   colour(&tex->def);
+   nir_divergence_analysis(b.shader);
+   if (!sgx_lower_npot_wrap(b.shader, &nw, 1))
+      return nir_get_scalar(nir_imm_float(&b, -1.0f), 0);
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_dead_cf);
+      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+      NIR_PASS(progress, b.shader, nir_opt_remove_phis);
+      NIR_PASS(progress, b.shader, nir_opt_dce);
+   } while (progress);
+   nir_intrinsic_instr *store = NULL;
+
+   nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader))
+      nir_foreach_instr (in, blk)
+         if (in->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(in)->intrinsic == nir_intrinsic_store_deref)
+            store = nir_instr_as_intrinsic(in);
+   return nir_get_scalar(store->src[1].ssa, 0);
+}
+
+/* BAND and FLAT by value, REPEAT and MIRRORED_REPEAT along s, one level and a LINEAR mip filter (at an
+ * explicit LOD: the fast read takes it as it is), both hairs; and that the fault itself would show in
+ * the fast read alone */
+TEST_F(sgx2_compile_test, npot_wrap_band)
+{
+   static const uint16_t sizes[][2] = {{17, 13}, {63, 57}, {100, 75}, {5, 3}};
+   static const float lods[] = {-1.0f, 0.0f, 0.25f, 1.6f, 2.0f, 3.5f};
+   static const uint8_t forms[] = {SGX_NPOT_WRAP_FORM_BAND, SGX_NPOT_WRAP_FORM_FLAT};
+   unsigned wrong = 0, reads = 0, slow = 0, one_level = 0;
+
+   for (uint8_t form : forms)
+      for (const auto &z : sizes)
+         for (int mirror = 0; mirror <= 1; mirror++)
+            for (int mip = 0; mip <= 1; mip++)
+               for (unsigned k = 0; k < NW_STEPS; k++) {
+                  const float s = NW_FROM + NW_SPAN * (k + 0.5f) / NW_STEPS;
+                  const float t = (k % 7 + 0.3f) / 7.0f, lod = mip ? lods[k % ARRAY_SIZE(lods)] : 0.0f;
+                  struct sgx_npot_wrap nw = {};
+
+                  nw.axes = SGX_NPOT_WRAP_S_FLAG;
+                  nw.form = form;
+                  nw.lod_fix = mip;
+                  nw.mirror = mirror ? SGX_NPOT_WRAP_S_FLAG : 0;
+                  nw.mip = mip ? SGX_NPOT_WRAP_MIP_LINEAR : SGX_NPOT_WRAP_MIP_NONE;
+                  nw.mag_linear = nw.min_linear = true;
+                  nw.top = mip ? util_logbase2(std::max(z[0], z[1])) : 0;
+                  nw.size[0] = z[0];
+                  nw.size[1] = z[1];
+                  nw.lod[1] = NW_MIN_LOD;
+                  nw.lod[2] = NW_MAX_LOD;
+                  const nir_scalar c = npot_wrap_folded(nw, s, t, lod, mip);
+                  unsigned n_tex = 0;
+
+                  nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader))
+                     nir_foreach_instr (in, blk)
+                        n_tex += in->type == nir_instr_type_tex;
+                  /* (BAND, one level of 17 texels or more: the band a few pixels of the sweep) */
+                  if (form == SGX_NPOT_WRAP_FORM_BAND && !mip && z[0] >= 17) {
+                     one_level++;
+                     slow += n_tex > 1;
+                  }
+                  for (int side = -1; side <= 1; side += 2) {
+                     const nw_hw m = {z[0], z[1], nw.top, (bool)mirror, side, true};
+                     bool ok = true;
+                     const double got = nw_eval_hw(c, m, &ok);
+                     const bool right = ok && (fabs(got - nw_band_want(m, s, t, lod, true)) < NW_TOLERANCE ||
+                                               fabs(got - nw_band_want(m, s, t, lod, false)) < NW_TOLERANCE);
+
+                     reads++;
+                     wrong += !right;
+                     if (!right)
+                        ADD_FAILURE() << "form " << (unsigned)form << " " << z[0] << "x" << z[1] << " mirror "
+                                      << mirror << " mip " << mip << " s " << s << " t " << t << " lod " << lod
+                                      << " hair " << side << ": " << got << " for "
+                                      << nw_band_want(m, s, t, lod, true) << " or "
+                                      << nw_band_want(m, s, t, lod, false) << (ok ? "" : " (not folded to reads)");
+                     if (wrong > 8)
+                        return;
+                  }
+               }
+   EXPECT_GT(reads, 12000u);
+   EXPECT_EQ(wrong, 0u);
+   /* the band is a few pixels of each sweep, not most */
+   EXPECT_GT(slow, 0u);
+   EXPECT_LT(slow, one_level / 10);
+}
+
+/* the control: the sampler's fault, read alone, is wrong on the half texel before each REPEAT edge */
+TEST_F(sgx2_compile_test, npot_wrap_band_control)
+{
+   const nw_hw m = {63, 57, 0, false, 1, true};
+   unsigned wrong = 0;
+
+   for (unsigned k = 0; k < NW_STEPS; k++) {
+      const float s = NW_FROM + NW_SPAN * (k + 0.5f) / NW_STEPS, t = 0.4f;
+
+      wrong += fabs(nw_hw_read(m, s, t, 0.0) - nw_band_want(m, s, t, 0.0f, true)) > NW_TOLERANCE &&
+               fabs(nw_hw_read(m, s, t, 0.0) - nw_band_want(m, s, t, 0.0f, false)) > NW_TOLERANCE;
+   }
+   EXPECT_GT(wrong, 0u);
+}
+
+/* ---- BAND's branch, taken or not by one pixel of a 2 x 2 for all four (ISA.md "A divergent branch") ----
+ *
+ * The probe on the tablet (2026-12-21, sgx_seam544 with SGX_NPOT_WRAP=2) read the sampler's own value
+ * half a texel before REPEAT's edge wherever the pixels were further apart than the band was wide (a
+ * minified read: "min", "l1", "l2"), the branch not taken for a pixel in the band because the pixel that
+ * decides for its 2 x 2 was not. The model: a 2 x 2's pixels dsdx and dsdy apart (each way round), the
+ * derivatives the program reads those, the branch taken as the deciding pixel's test says, every pixel
+ * through the model sampler (nw_eval_hw) */
+#define NW_QUAD_ROW_SHARE 0.3f /* dsdy, of dsdx */
+#define NW_QUAD_STEPS     37u  /* 2 x 2s a sweep */
+#define NW_QUAD_PIXELS    4u
+
+/* the folded colour of a read at (s, t) and lod with the program's derivatives dx and dy; the branch
+ * taken (taken 1), not (0), or as the program's own test says (-1). *decided: what the test said */
+nir_scalar
+sgx2_compile_test::npot_wrap_quad_folded(const struct sgx_npot_wrap &nw, float s, float t, float lod, bool mip,
+                                         const float dx[2], const float dy[2], int taken, bool *decided)
+{
+   start_fragment();
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, mip ? 2 : 1);
+
+   tex->op = mip ? nir_texop_txl : nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, s, t));
+   if (mip)
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, lod));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   colour(&tex->def);
+   nir_divergence_analysis(b.shader);
+   *decided = false;
+   if (!sgx_lower_npot_wrap(b.shader, &nw, 1))
+      return nir_get_scalar(nir_imm_float(&b, -1.0f), 0);
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_if *nif = NULL;
+
+   nir_foreach_block_safe (blk, impl) {
+      nir_cf_node *after = nir_cf_node_next(&blk->cf_node);
+
+      if (after && after->type == nir_cf_node_if)
+         nif = nir_cf_node_as_if(after);
+      nir_foreach_instr_safe (in, blk) {
+         if (in->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(in);
+         const float *d = ii->intrinsic == nir_intrinsic_ddx_coarse   ? dx
+                          : ii->intrinsic == nir_intrinsic_ddy_coarse ? dy
+                                                                      : NULL;
+         if (!d)
+            continue;
+         b.cursor = nir_before_instr(in);
+         nir_def_replace(&ii->def, nir_imm_vec2(&b, d[0], d[1]));
+      }
+   }
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+   } while (progress);
+   if (nif) {
+      nir_scalar c = nir_scalar_chase_movs(nir_get_scalar(nif->condition.ssa, 0));
+
+      if (nir_scalar_is_const(c))
+         *decided = nir_scalar_as_bool(c);
+      if (taken >= 0) {
+         b.cursor = nir_before_cf_node(&nif->cf_node);
+         nir_src_rewrite(&nif->condition, nir_imm_bool(&b, taken != 0));
+      }
+   }
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_dead_cf);
+      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+      NIR_PASS(progress, b.shader, nir_opt_remove_phis);
+      NIR_PASS(progress, b.shader, nir_opt_dce);
+   } while (progress);
+   nir_intrinsic_instr *store = NULL;
+
+   nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader))
+      nir_foreach_instr (in, blk)
+         if (in->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(in)->intrinsic == nir_intrinsic_store_deref)
+            store = nir_instr_as_intrinsic(in);
+   return nir_get_scalar(store->src[1].ssa, 0);
+}
+
+TEST_F(sgx2_compile_test, npot_wrap_band_quad)
+{
+   static const uint16_t sizes[][2] = {{17, 13}, {63, 57}, {100, 75}};
+   static const float steps[] = {0.05f, 0.4f, 1.68f, 3.0f}; /* level-0 texels between two pixels */
+   static const float lods[] = {-1.0f, 0.75f, 1.75f};
+   unsigned wrong[2] = {}, pixels = 0;
+
+   for (int reach = 0; reach <= 1; reach++)
+      for (const auto &z : sizes)
+         for (int mirror = 0; mirror <= 1; mirror++)
+            for (int mip = 0; mip <= 1; mip++)
+               for (float step : steps)
+                  for (unsigned k = 0; k < NW_QUAD_STEPS; k++) {
+                     const float dsdx = step / z[0], dsdy = dsdx * NW_QUAD_ROW_SHARE;
+                     const float s0 = NW_FROM + NW_SPAN * (k + 0.5f) / NW_QUAD_STEPS;
+                     const float t = (k % 7 + 0.3f) / 7.0f, lod = mip ? lods[k % ARRAY_SIZE(lods)] : 0.0f;
+                     /* the 2 x 2 each way round: the deciding pixel at a corner */
+                     const float sx = k & 1 ? -1.0f : 1.0f, sy = k & 2 ? -1.0f : 1.0f;
+                     struct sgx_npot_wrap nw = {};
+
+                     nw.axes = SGX_NPOT_WRAP_S_FLAG;
+                     nw.form = SGX_NPOT_WRAP_FORM_BAND;
+                     nw.lod_fix = mip;
+                     nw.mirror = mirror ? SGX_NPOT_WRAP_S_FLAG : 0;
+                     nw.mip = mip ? SGX_NPOT_WRAP_MIP_LINEAR : SGX_NPOT_WRAP_MIP_NONE;
+                     nw.mag_linear = nw.min_linear = true;
+                     nw.top = mip ? util_logbase2(std::max(z[0], z[1])) : 0;
+                     nw.size[0] = z[0];
+                     nw.size[1] = z[1];
+                     nw.lod[1] = NW_MIN_LOD;
+                     nw.lod[2] = NW_MAX_LOD;
+                     const float dx[2] = {reach ? sx * dsdx : 0.0f, 0.0f}, dy[2] = {reach ? sy * dsdy : 0.0f, 0.0f};
+                     bool taken;
+
+                     (void)npot_wrap_quad_folded(nw, s0, t, lod, mip, dx, dy, -1, &taken);
+                     for (unsigned p = 0; p < NW_QUAD_PIXELS; p++) {
+                        const float s = s0 + sx * dsdx * (p & 1) + sy * dsdy * (p >> 1);
+                        bool unused;
+                        const nir_scalar c = npot_wrap_quad_folded(nw, s, t, lod, mip, dx, dy, taken, &unused);
+
+                        pixels += reach;
+                        for (int side = -1; side <= 1; side += 2) {
+                           const nw_hw m = {z[0], z[1], nw.top, (bool)mirror, side, true};
+                           bool ok = true;
+                           const double got = nw_eval_hw(c, m, &ok);
+                           const bool right = ok && (fabs(got - nw_band_want(m, s, t, lod, true)) < NW_TOLERANCE ||
+                                                     fabs(got - nw_band_want(m, s, t, lod, false)) < NW_TOLERANCE);
+
+                           wrong[reach] += !right;
+                           if (!right && reach && wrong[reach] <= 8)
+                              ADD_FAILURE() << z[0] << "x" << z[1] << " mirror " << mirror << " mip " << mip
+                                            << " step " << step << " s " << s << " (decided at " << s0 << ", "
+                                            << (taken ? "taken" : "not taken") << ") lod " << lod << " hair "
+                                            << side << ": " << got << " for " << nw_band_want(m, s, t, lod, true)
+                                            << (ok ? "" : " (not folded to reads)");
+                        }
+                     }
+                  }
+   printf("npot_wrap_band_quad: %u of %u reads (two hairs a pixel) wrong with each pixel's own band, %u with "
+          "the 2 x 2's\n", wrong[0], 2 * pixels, wrong[1]);
+   EXPECT_GT(pixels, 3000u);
+   /* the control: each pixel's band alone, as on the tablet, misses pixels in it */
+   EXPECT_GT(wrong[0], 0u);
+   EXPECT_EQ(wrong[1], 0u);
+}
+
+/* the reads a lowered program makes, compiled: two along one axis, four along two, twice that for a
+ * LINEAR mip filter, and the sampler's own read beside them where a NEAREST filter may be picked */
+TEST_F(sgx2_compile_test, npot_wrap_reads)
+{
+   npot_wrap_reads(false);
+}
+
+/* (the forms whose LOD comes from the derivatives, which the simulator has not) */
+TEST_F(sgx2_compile_test, npot_wrap_reads_derivatives)
+{
+   npot_wrap_reads(true);
+}
+
+void
+sgx2_compile_test::npot_wrap_reads(bool derivatives)
+{
+   static const struct {
+      uint8_t axes, mirror, mip;
+      bool mag, min, half, lod;
+      unsigned reads;
+      bool derivatives;
+      uint8_t form; /* 0: FULL */
+   } forms[] = {
+      {SGX_NPOT_WRAP_S_FLAG, 0, SGX_NPOT_WRAP_MIP_NONE, true, true, false, false, 2, false},
+      {SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG, SGX_NPOT_WRAP_T_FLAG, SGX_NPOT_WRAP_MIP_NONE, true, true, false, false, 4, false},
+      {SGX_NPOT_WRAP_T_FLAG, 0, SGX_NPOT_WRAP_MIP_NEAREST, true, true, false, false, 2, true},
+      {SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG, 0, SGX_NPOT_WRAP_MIP_LINEAR, true, true, false, false, 8, true},
+      {SGX_NPOT_WRAP_S_FLAG, 0, SGX_NPOT_WRAP_MIP_NEAREST, true, false, true, false, 3, true},
+      {SGX_NPOT_WRAP_S_FLAG, SGX_NPOT_WRAP_S_FLAG, SGX_NPOT_WRAP_MIP_LINEAR, true, true, false, true, 4, false},
+      {SGX_NPOT_WRAP_T_FLAG, 0, SGX_NPOT_WRAP_MIP_NONE, false, true, false, false, 3, true},
+      /* BAND: the fast read and the program's filter (with the derivatives: the band is the 2 x 2's), FLAT
+       * the same without them; a NEAREST mipmap its LOD alone */
+      {SGX_NPOT_WRAP_S_FLAG, 0, SGX_NPOT_WRAP_MIP_NONE, true, true, false, false, 3, true, SGX_NPOT_WRAP_FORM_BAND},
+      {SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG, SGX_NPOT_WRAP_T_FLAG, SGX_NPOT_WRAP_MIP_NONE, true, true, false, false, 5, true, SGX_NPOT_WRAP_FORM_BAND},
+      {SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG, 0, SGX_NPOT_WRAP_MIP_LINEAR, true, true, false, true, 9, true, SGX_NPOT_WRAP_FORM_BAND},
+      {SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG, 0, SGX_NPOT_WRAP_MIP_LINEAR, true, true, false, false, 9, true, SGX_NPOT_WRAP_FORM_BAND},
+      {SGX_NPOT_WRAP_S_FLAG, SGX_NPOT_WRAP_S_FLAG, SGX_NPOT_WRAP_MIP_LINEAR, true, true, false, true, 5, false, SGX_NPOT_WRAP_FORM_FLAT},
+      {SGX_NPOT_WRAP_S_FLAG, 0, SGX_NPOT_WRAP_MIP_LINEAR, true, false, true, false, 3, true, SGX_NPOT_WRAP_FORM_BAND},
+      {0, 0, SGX_NPOT_WRAP_MIP_LINEAR, false, false, false, false, 1, true, SGX_NPOT_WRAP_FORM_BAND},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(forms); i++) {
+      const auto &f = forms[i];
+
+      if (f.derivatives != derivatives)
+         continue;
+      static struct sgx_npot_wrap nw;
+
+      start_fragment();
+      driver_options();
+      nw = {};
+      nw.axes = f.axes;
+      nw.form = f.form ? f.form : SGX_NPOT_WRAP_FORM_FULL;
+      nw.lod_fix = f.form && f.mip != SGX_NPOT_WRAP_MIP_NONE;
+      nw.mirror = f.mirror;
+      nw.mip = f.mip;
+      nw.mag_linear = f.mag;
+      nw.min_linear = f.min;
+      nw.mag_half = f.half;
+      nw.top = f.mip != SGX_NPOT_WRAP_MIP_NONE ? 5 : 0;
+      nw.size[0] = 63;
+      nw.size[1] = 57;
+      /* (GL's default clamps) */
+      nw.lod[1] = NW_MIN_LOD;
+      nw.lod[2] = NW_MAX_LOD;
+      nir_def *v = nir_load_var(&b, varying("v", 3, VARYING_SLOT_VAR0));
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, f.lod ? 2 : 1);
+
+      tex->op = f.lod ? nir_texop_txl : nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, v, 2));
+      if (f.lod)
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, v, 2));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      colour(&tex->def);
+      nir_divergence_analysis(b.shader);
+      /* (a unit without an axis is left as it is) */
+      struct sgx_npot_wrap none = {};
+      ASSERT_FALSE(sgx_lower_npot_wrap(b.shader, &none, 1));
+      ASSERT_TRUE(sgx_lower_npot_wrap(b.shader, &nw, 1));
+      ASSERT_TRUE(compile()) << "form " << i << ": " << out.log;
+      const std::string t = text();
+      unsigned reads = 0;
+
+      for (size_t p = 0; (p = t.find("smp.2d", p)) != std::string::npos; p++)
+         reads++;
+      EXPECT_EQ(reads, f.reads) << "form " << i << "\n" << t;
+      EXPECT_EQ(t.find("fdsx") != std::string::npos, f.derivatives) << "form " << i << "\n" << t;
+   }
 }
 
 /* a colour mask keeping green and alpha, no blending: the products are the colour and

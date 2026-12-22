@@ -276,6 +276,8 @@ class sgx2_compile_test : public ::testing::Test {
    void level_read(bool mip_linear, bool mag_half);
    void npot_wrap_reads(bool derivatives);
    nir_scalar npot_wrap_folded(const struct sgx_npot_wrap &nw, float s, float t, float lod, bool mip);
+   nir_scalar npot_wrap_quad_folded(const struct sgx_npot_wrap &nw, float s, float t, float lod, bool mip,
+                                    const float dx[2], const float dy[2], int taken, bool *decided);
 
    /* a new pixel program, the last one freed (a test that compiles several) */
    void start_fragment()
@@ -1612,6 +1614,161 @@ TEST_F(sgx2_compile_test, npot_wrap_band_control)
    EXPECT_GT(wrong, 0u);
 }
 
+/* ---- BAND's branch, taken or not by one pixel of a 2 x 2 for all four (ISA.md "A divergent branch") ----
+ *
+ * The probe on the tablet (2026-12-21, sgx_seam544 with SGX_NPOT_WRAP=2) read the sampler's own value
+ * half a texel before REPEAT's edge wherever the pixels were further apart than the band was wide (a
+ * minified read: "min", "l1", "l2"), the branch not taken for a pixel in the band because the pixel that
+ * decides for its 2 x 2 was not. The model: a 2 x 2's pixels dsdx and dsdy apart (each way round), the
+ * derivatives the program reads those, the branch taken as the deciding pixel's test says, every pixel
+ * through the model sampler (nw_eval_hw) */
+#define NW_QUAD_ROW_SHARE 0.3f /* dsdy, of dsdx */
+#define NW_QUAD_STEPS     37u  /* 2 x 2s a sweep */
+#define NW_QUAD_PIXELS    4u
+
+/* the folded colour of a read at (s, t) and lod with the program's derivatives dx and dy; the branch
+ * taken (taken 1), not (0), or as the program's own test says (-1). *decided: what the test said */
+nir_scalar
+sgx2_compile_test::npot_wrap_quad_folded(const struct sgx_npot_wrap &nw, float s, float t, float lod, bool mip,
+                                         const float dx[2], const float dy[2], int taken, bool *decided)
+{
+   start_fragment();
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, mip ? 2 : 1);
+
+   tex->op = mip ? nir_texop_txl : nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, s, t));
+   if (mip)
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, lod));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   colour(&tex->def);
+   nir_divergence_analysis(b.shader);
+   *decided = false;
+   if (!sgx_lower_npot_wrap(b.shader, &nw, 1))
+      return nir_get_scalar(nir_imm_float(&b, -1.0f), 0);
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_if *nif = NULL;
+
+   nir_foreach_block_safe (blk, impl) {
+      nir_cf_node *after = nir_cf_node_next(&blk->cf_node);
+
+      if (after && after->type == nir_cf_node_if)
+         nif = nir_cf_node_as_if(after);
+      nir_foreach_instr_safe (in, blk) {
+         if (in->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(in);
+         const float *d = ii->intrinsic == nir_intrinsic_ddx_coarse   ? dx
+                          : ii->intrinsic == nir_intrinsic_ddy_coarse ? dy
+                                                                      : NULL;
+         if (!d)
+            continue;
+         b.cursor = nir_before_instr(in);
+         nir_def_replace(&ii->def, nir_imm_vec2(&b, d[0], d[1]));
+      }
+   }
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+   } while (progress);
+   if (nif) {
+      nir_scalar c = nir_scalar_chase_movs(nir_get_scalar(nif->condition.ssa, 0));
+
+      if (nir_scalar_is_const(c))
+         *decided = nir_scalar_as_bool(c);
+      if (taken >= 0) {
+         b.cursor = nir_before_cf_node(&nif->cf_node);
+         nir_src_rewrite(&nif->condition, nir_imm_bool(&b, taken != 0));
+      }
+   }
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_dead_cf);
+      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+      NIR_PASS(progress, b.shader, nir_opt_remove_phis);
+      NIR_PASS(progress, b.shader, nir_opt_dce);
+   } while (progress);
+   nir_intrinsic_instr *store = NULL;
+
+   nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader))
+      nir_foreach_instr (in, blk)
+         if (in->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(in)->intrinsic == nir_intrinsic_store_deref)
+            store = nir_instr_as_intrinsic(in);
+   return nir_get_scalar(store->src[1].ssa, 0);
+}
+
+TEST_F(sgx2_compile_test, npot_wrap_band_quad)
+{
+   static const uint16_t sizes[][2] = {{17, 13}, {63, 57}, {100, 75}};
+   static const float steps[] = {0.05f, 0.4f, 1.68f, 3.0f}; /* level-0 texels between two pixels */
+   static const float lods[] = {-1.0f, 0.75f, 1.75f};
+   unsigned wrong[2] = {}, pixels = 0;
+
+   for (int reach = 0; reach <= 1; reach++)
+      for (const auto &z : sizes)
+         for (int mirror = 0; mirror <= 1; mirror++)
+            for (int mip = 0; mip <= 1; mip++)
+               for (float step : steps)
+                  for (unsigned k = 0; k < NW_QUAD_STEPS; k++) {
+                     const float dsdx = step / z[0], dsdy = dsdx * NW_QUAD_ROW_SHARE;
+                     const float s0 = NW_FROM + NW_SPAN * (k + 0.5f) / NW_QUAD_STEPS;
+                     const float t = (k % 7 + 0.3f) / 7.0f, lod = mip ? lods[k % ARRAY_SIZE(lods)] : 0.0f;
+                     /* the 2 x 2 each way round: the deciding pixel at a corner */
+                     const float sx = k & 1 ? -1.0f : 1.0f, sy = k & 2 ? -1.0f : 1.0f;
+                     struct sgx_npot_wrap nw = {};
+
+                     nw.axes = SGX_NPOT_WRAP_S_FLAG;
+                     nw.form = SGX_NPOT_WRAP_FORM_BAND;
+                     nw.lod_fix = mip;
+                     nw.mirror = mirror ? SGX_NPOT_WRAP_S_FLAG : 0;
+                     nw.mip = mip ? SGX_NPOT_WRAP_MIP_LINEAR : SGX_NPOT_WRAP_MIP_NONE;
+                     nw.mag_linear = nw.min_linear = true;
+                     nw.top = mip ? util_logbase2(std::max(z[0], z[1])) : 0;
+                     nw.size[0] = z[0];
+                     nw.size[1] = z[1];
+                     nw.lod[1] = NW_MIN_LOD;
+                     nw.lod[2] = NW_MAX_LOD;
+                     const float dx[2] = {reach ? sx * dsdx : 0.0f, 0.0f}, dy[2] = {reach ? sy * dsdy : 0.0f, 0.0f};
+                     bool taken;
+
+                     (void)npot_wrap_quad_folded(nw, s0, t, lod, mip, dx, dy, -1, &taken);
+                     for (unsigned p = 0; p < NW_QUAD_PIXELS; p++) {
+                        const float s = s0 + sx * dsdx * (p & 1) + sy * dsdy * (p >> 1);
+                        bool unused;
+                        const nir_scalar c = npot_wrap_quad_folded(nw, s, t, lod, mip, dx, dy, taken, &unused);
+
+                        pixels += reach;
+                        for (int side = -1; side <= 1; side += 2) {
+                           const nw_hw m = {z[0], z[1], nw.top, (bool)mirror, side, true};
+                           bool ok = true;
+                           const double got = nw_eval_hw(c, m, &ok);
+                           const bool right = ok && (fabs(got - nw_band_want(m, s, t, lod, true)) < NW_TOLERANCE ||
+                                                     fabs(got - nw_band_want(m, s, t, lod, false)) < NW_TOLERANCE);
+
+                           wrong[reach] += !right;
+                           if (!right && reach && wrong[reach] <= 8)
+                              ADD_FAILURE() << z[0] << "x" << z[1] << " mirror " << mirror << " mip " << mip
+                                            << " step " << step << " s " << s << " (decided at " << s0 << ", "
+                                            << (taken ? "taken" : "not taken") << ") lod " << lod << " hair "
+                                            << side << ": " << got << " for " << nw_band_want(m, s, t, lod, true)
+                                            << (ok ? "" : " (not folded to reads)");
+                        }
+                     }
+                  }
+   printf("npot_wrap_band_quad: %u of %u reads (two hairs a pixel) wrong with each pixel's own band, %u with "
+          "the 2 x 2's\n", wrong[0], 2 * pixels, wrong[1]);
+   EXPECT_GT(pixels, 3000u);
+   /* the control: each pixel's band alone, as on the tablet, misses pixels in it */
+   EXPECT_GT(wrong[0], 0u);
+   EXPECT_EQ(wrong[1], 0u);
+}
+
 /* the reads a lowered program makes, compiled: two along one axis, four along two, twice that for a
  * LINEAR mip filter, and the sampler's own read beside them where a NEAREST filter may be picked */
 TEST_F(sgx2_compile_test, npot_wrap_reads)
@@ -1642,10 +1799,11 @@ sgx2_compile_test::npot_wrap_reads(bool derivatives)
       {SGX_NPOT_WRAP_S_FLAG, 0, SGX_NPOT_WRAP_MIP_NEAREST, true, false, true, false, 3, true},
       {SGX_NPOT_WRAP_S_FLAG, SGX_NPOT_WRAP_S_FLAG, SGX_NPOT_WRAP_MIP_LINEAR, true, true, false, true, 4, false},
       {SGX_NPOT_WRAP_T_FLAG, 0, SGX_NPOT_WRAP_MIP_NONE, false, true, false, false, 3, true},
-      /* BAND: the fast read and the program's filter, FLAT the same; a NEAREST mipmap its LOD alone */
-      {SGX_NPOT_WRAP_S_FLAG, 0, SGX_NPOT_WRAP_MIP_NONE, true, true, false, false, 3, false, SGX_NPOT_WRAP_FORM_BAND},
-      {SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG, SGX_NPOT_WRAP_T_FLAG, SGX_NPOT_WRAP_MIP_NONE, true, true, false, false, 5, false, SGX_NPOT_WRAP_FORM_BAND},
-      {SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG, 0, SGX_NPOT_WRAP_MIP_LINEAR, true, true, false, true, 9, false, SGX_NPOT_WRAP_FORM_BAND},
+      /* BAND: the fast read and the program's filter (with the derivatives: the band is the 2 x 2's), FLAT
+       * the same without them; a NEAREST mipmap its LOD alone */
+      {SGX_NPOT_WRAP_S_FLAG, 0, SGX_NPOT_WRAP_MIP_NONE, true, true, false, false, 3, true, SGX_NPOT_WRAP_FORM_BAND},
+      {SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG, SGX_NPOT_WRAP_T_FLAG, SGX_NPOT_WRAP_MIP_NONE, true, true, false, false, 5, true, SGX_NPOT_WRAP_FORM_BAND},
+      {SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG, 0, SGX_NPOT_WRAP_MIP_LINEAR, true, true, false, true, 9, true, SGX_NPOT_WRAP_FORM_BAND},
       {SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG, 0, SGX_NPOT_WRAP_MIP_LINEAR, true, true, false, false, 9, true, SGX_NPOT_WRAP_FORM_BAND},
       {SGX_NPOT_WRAP_S_FLAG, SGX_NPOT_WRAP_S_FLAG, SGX_NPOT_WRAP_MIP_LINEAR, true, true, false, true, 5, false, SGX_NPOT_WRAP_FORM_FLAT},
       {SGX_NPOT_WRAP_S_FLAG, 0, SGX_NPOT_WRAP_MIP_LINEAR, true, false, true, false, 3, true, SGX_NPOT_WRAP_FORM_BAND},

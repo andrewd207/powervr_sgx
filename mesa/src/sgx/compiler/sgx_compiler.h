@@ -1058,8 +1058,10 @@ bool sgx_lower_level_reads(struct nir_shader *s, const struct sgx_level_reads *u
  * every read). BAND: one read of the sampler's own, and the program's filter only on the pixels near a
  * period's edge, where the sampler is wrong, in a branch (the band: from half a texel before the edge to
  * SGX_NPOT_WRAP_BAND_GUARD after it, REPEAT; half a texel and the guard either side, MIRRORED_REPEAT;
- * for a mipmap the band of the coarsest level the LOD reads). FLAT: BAND's arithmetic, both sides
- * worked out and one picked, no branch (for the A/B of the branch).
+ * for a mipmap the band of the coarsest level the LOD reads; widened by the 2 x 2's reach, |dx| + |dy|,
+ * either side, since one pixel decides the branch for its 2 x 2). FLAT: BAND's arithmetic (the band of
+ * the pixel alone), both sides worked out and one picked, no branch (for the A/B of the branch, and
+ * BAND's form in divergent flow).
  */
 #define SGX_NPOT_WRAP_FORM_FULL    1u
 #define SGX_NPOT_WRAP_FORM_BAND    2u

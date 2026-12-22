@@ -8599,6 +8599,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "USSE2: a cheap value read more than once is computed again at each use, as before, also where the registers do not run short"},
    {"membatch", SGX_DBG2_MEM_BATCH,
     "USSE2: the uniform array reads of a block that share an address are next to each other, with one wait, not one after each vec4 (a probe)"},
+   {"depwrap", SGX_DBG2_DEP_WRAP,
+    "USSE2: every dependent read of a pixel program with two or more unpacked after its wait, each in the pa of the window's first (the depwrap check)"},
    {"iregonelife", SGX_DBG2_IREG_ONE_LIFE,
     "USSE2: a word with no nosched bit is moved out of the one internal value's life it is in, as before, not out of the whole run of lives that meet it"},
    {"nou8const", SGX_DBG2_NO_U8_CONST,

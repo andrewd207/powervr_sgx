@@ -1800,20 +1800,22 @@ static struct s2_ref
 s2_dep_f32_channel(struct s2_ctx *s, unsigned read, unsigned pa, unsigned byte)
 {
    int *conv = s->dep_conv[read];
-
    /* normalised by the texture unit (S2_DEP_T3_UNORM_FLAG): the register as the read left it */
-   if (s2_dep_unorm(s)) {
-      const int tv = s->dep_tex_vreg[read];
+   const bool unorm = s2_dep_unorm(s);
+   const int tv = s->dep_tex_vreg[read];
 
+   /* but in a program with more reads than the pa window, where a later read takes this pa again
+    * (s2_emit_dep_tex): its pair is copied to temporaries by the unpack after the wait, by the
+    * multiply below by 1. Read from pa, the texel was the next read's on the tablet (the NPOT wrap's
+    * BAND form at a dependent coordinate, 2026-12-21) */
+   if (unorm && (tv >= 0 || !s->dep_eager))
       return tv >= 0 ? s2_vref((unsigned)tv, byte) : s2_pa(s, pa + byte);
-   }
 
    if (conv[byte] < 0) {
       unsigned first = byte & ~(S2_LANES - 1);
       unsigned lanes = (s->dep_f32_bytes[read] >> first) & BITFIELD_MASK(S2_LANES);
       /* a texel in temporaries (s2_dep_temps_ok) is scaled where it is: its pair written over
        * by the multiply, no other pair taken */
-      const int tv = s->dep_tex_vreg[read];
       unsigned t = tv >= 0 ? (unsigned)tv : s2_new_vreg(s, S2_LANES);
       unsigned base = tv >= 0 ? first : 0;
       struct s2_ref a[S2_LANES], b[S2_LANES];
@@ -1821,7 +1823,7 @@ s2_dep_f32_channel(struct s2_ctx *s, unsigned read, unsigned pa, unsigned byte)
       lanes |= BIT(byte - first);
       for (unsigned l = 0; l < S2_LANES; l++) {
          a[l] = tv >= 0 ? s2_vref(t, first + l) : s2_pa(s, pa + first + l);
-         b[l] = s2_ref(S2_K, fui(S2_U8_UNORM_SCALE));
+         b[l] = s2_ref(S2_K, unorm ? S2_F32_ONE_BITS : fui(S2_U8_UNORM_SCALE));
       }
       struct s2_dst d = {.vreg = t, .base = 0, .mask = lanes << base};
 
@@ -6120,8 +6122,12 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    const int lv = vtx ? (int)s2_new_vreg(s, S2_DEP_LOD_REGS) : -1;
    unsigned pa = pa0 ? 0 : MAX2(pa_base, s->dep_pa_next);
    /* past the window, a program whose texels are unpacked after their waits takes its pairs again
-    * from the window's start: every earlier texel is in temporaries by now */
-   if (s->dep_eager && pa && pa + regs > pa_base + S2_DEP_PA_WINDOW_REGS)
+    * from the window's start: every earlier texel is in temporaries by now (s2_dep_f32_channel). depwrap:
+    * a window of none, every read at its start */
+   const unsigned window =
+      c->stage == MESA_SHADER_FRAGMENT && sgx_debug2(c, SGX_DBG2_DEP_WRAP) ? 0 : S2_DEP_PA_WINDOW_REGS;
+
+   if (s->dep_eager && pa && pa + regs > pa_base + window)
       pa = pa_base;
    if (tv >= 0) {
       s2_vreg(s, tv)->contig = true;
@@ -13137,7 +13143,8 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
                sgx2_two_reads_in_arithmetic(c, impl) || sgx2_reads_a_cube(c, impl) ||
                sgx2_reads_by_state(impl) ||
                sgx2_sample_beside_varyings(c, impl);
-   s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS;
+   s.dep_eager = s.n_tex_instrs > S2_DEP_PA_WINDOW_READS ||
+                 (c->stage == MESA_SHADER_FRAGMENT && s.n_tex_instrs > 1 && sgx_debug2(c, SGX_DBG2_DEP_WRAP));
    s.dep_pa0_ok = s2_no_input_after_tex(impl);
    s2_plan_pds_merge(&s, impl);
    s2_plan_layouts(&s, impl);

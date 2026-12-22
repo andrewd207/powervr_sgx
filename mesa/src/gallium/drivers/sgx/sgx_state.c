@@ -1300,6 +1300,10 @@ blit_dst_ok(struct pipe_screen *pscreen, const struct sgx_resource *dst,
 {
    if (!dst->texture)
       return dst->bo.va && dst->pitch;
+   /* (a texture larger than a render target, sampled only: written on the CPU) */
+   if (pscreen->caps.max_render_target_size &&
+       MAX2(dst->base.width0, dst->base.height0) > pscreen->caps.max_render_target_size)
+      return false;
    /* (the SGX544 samples a texture from its twiddled copy, and a blit the PBE wrote into a
     * texture that was never rendered into is a layout it does not sample: sgx_tex544_shadow
     * refuses it, so a glCopyTexSubImage2D of an RGBA or RGB texture drew nothing right;

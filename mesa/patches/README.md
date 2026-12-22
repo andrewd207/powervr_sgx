@@ -30,6 +30,7 @@
 | 0020 | mesa: no counter bits for SAMPLES_PASSED when the driver cannot count |
 | 0021 | st/mesa: the edge flag's output base counts a point size added late |
 | 0022 | st/mesa: a texture whose type asks for a renderable format may be sampled only |
+| 0023 | st/mesa: render targets smaller than the largest texture (`max_render_target_size`) |
 
 ## Why 0013 is core and not the driver's
 

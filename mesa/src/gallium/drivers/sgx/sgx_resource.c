@@ -1393,14 +1393,22 @@ sgx_resource_zls_image(const struct sgx_resource *res, struct sgx_zls_image *img
 #define DEPTH_INPLACE_VAL_ON  1
 #define DEPTH_INPLACE_VAL_TWO 2 /* a test's: the image two blocks a row whatever its height */
 DEBUG_GET_ONCE_NUM_OPTION(sgx_depth_inplace, "SGX_DEPTH_INPLACE", DEPTH_INPLACE_VAL_ON)
-/* SGX_DEPTH_PCF=1: LINEAR depth textures are filtered. Off, a LINEAR one gives its nearest texel, as the
- * sampled copy's bytes always did */
-DEBUG_GET_ONCE_BOOL_OPTION(sgx_depth_pcf, "SGX_DEPTH_PCF", false)
+/* SGX_DEPTH_PCF=1 or 2: LINEAR depth textures are filtered (SGX_DEPTH_PCF_VAL_*). Off, a LINEAR one gives its
+ * nearest texel, as the sampled copy's bytes always did */
+DEBUG_GET_ONCE_NUM_OPTION(sgx_depth_pcf, "SGX_DEPTH_PCF", SGX_DEPTH_PCF_VAL_OFF)
+
+unsigned
+sgx_depth_taps_mode(void)
+{
+   const int64_t v = debug_get_option_sgx_depth_pcf();
+
+   return v < SGX_DEPTH_PCF_VAL_OFF || v > SGX_DEPTH_PCF_VAL_SHARED ? SGX_DEPTH_PCF_VAL_TAPS : (unsigned)v;
+}
 
 bool
 sgx_depth_taps_on(void)
 {
-   return debug_get_option_sgx_depth_pcf();
+   return sgx_depth_taps_mode() != SGX_DEPTH_PCF_VAL_OFF;
 }
 
 static void

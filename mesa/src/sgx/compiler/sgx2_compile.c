@@ -5450,14 +5450,24 @@ s2_emit_derivative(struct s2_ctx *s, nir_intrinsic_instr *in, struct s2_val *v, 
    };
 
    for (unsigned g = 0; g < DIV_ROUND_UP(n, S2_LANES); g++) {
-      const unsigned lanes = s2_group_lanes(d.mask, g), t = s2_new_vreg(s, S2_LANES);
-      struct s2_ref a[S2_LANES], b[S2_LANES];
+      const unsigned lanes = s2_group_lanes(d.mask, g);
+      struct s2_ref a[S2_LANES], b[S2_LANES], x[S2_LANES];
+
+      /* the source's copy, or one an earlier read of the same lanes made (a dFdx beside its dFdy,
+       * an LOD's pair: SGX_COMPILER_DEBUG=nopairreuse copies each time). Whichever instruction
+       * wrote it runs on the helper pixels too (s2_mark_helpers) */
+      for (unsigned l = 0; l < S2_LANES; l++)
+         x[l] = lanes & BIT(l) ? s2_src_comp(s, &ls, S2_LANES * g + l) : (struct s2_ref){0};
+      const struct s2_copy_cache *e = s2_copy_find(s, x, false, true);
+      const unsigned t = e ? e->vreg : s2_new_vreg(s, S2_LANES);
 
       for (unsigned l = 0; l < S2_LANES; l++) {
          a[l] = b[l] = s2_vref(t, lanes & BIT(l) ? l : 0);
-         if (lanes & BIT(l))
-            s2_copy(s, a[l], s2_src_comp(s, &ls, S2_LANES * g + l));
+         if (!e && (lanes & BIT(l)))
+            s2_copy(s, a[l], x[l]);
       }
+      if (!e)
+         s2_copy_add(s, x, false, t);
       s2_falu_pair(s, y ? SGX2_ISA_OPC_FDSY : SGX2_ISA_OPC_FDSX, &d, S2_LANES * g, lanes, a, b, false);
    }
    v->kind = S2_VAL_V;

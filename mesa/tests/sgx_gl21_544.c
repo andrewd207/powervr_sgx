@@ -5424,6 +5424,7 @@ case_zlstime(unsigned w, unsigned h)
 #define G21_DI_FINE       256.0f /* the second channel's scale */
 #define G21_DI_TOL        3.0f   /* of 255 */
 #define G21_DI_PCF_TOL    6.0f
+#define G21_DEPTH_PCF_UNSET_FILTERS 1 /* SGX_DEPTH_PCF unset: the driver filters a LINEAR depth read (SGX_DEPTH_PCF_VAL_DEFAULT) */
 #define G21_DI_FRAMES     60u
 
 static const struct {
@@ -5554,7 +5555,7 @@ static int
 case_depthin(unsigned w, unsigned h)
 {
    const char *one = getenv("G21_DEPTHIN"), *e = getenv("SGX_DEPTH_PCF");
-   const int pcf = e && atoi(e);
+   const int pcf = e ? atoi(e) != 0 : G21_DEPTH_PCF_UNSET_FILTERS; /* unset: the driver's default, the filter */
    const struct zr_size z = zr_size(w, h, G21_ZR_BLOCK_TEXELS);
    GLuint p[2][2], depth = zr_texture(GL_DEPTH_COMPONENT24, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
    GLuint dfbo = zr_framebuffer(depth, 1);

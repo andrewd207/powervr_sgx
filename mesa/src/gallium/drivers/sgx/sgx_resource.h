@@ -258,6 +258,7 @@ bool sgx_resource_depth_inplace(struct sgx_context *ctx, struct sgx_resource *re
 #define SGX_DEPTH_PCF_VAL_SHARED 2u /* the four taps' texels worked out together, two a side, and a unit read
                                      * in place reads its words at addresses made from them */
 bool sgx_depth_taps_on(void);
+#define SGX_DEPTH_PCF_VAL_DEFAULT SGX_DEPTH_PCF_VAL_SHARED /* SGX_DEPTH_PCF unset */
 unsigned sgx_depth_taps_mode(void); /* SGX_DEPTH_PCF_VAL_*; any other value is TAPS */
 
 /* brings res->cube0 up to date with level 0 (sgx_tex_words samples it) */

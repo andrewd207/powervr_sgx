@@ -245,8 +245,10 @@ struct sgx_draw_knobs {
    bool no_level_reads;
    /* a repeated or mirrored NPOT axis's LINEAR filter done in the pixel program (sgx_lower_npot_wrap),
     * in the form SGX_NPOT_WRAP says (SGX_NPOT_WRAP_FORM_*; 0 leaves it to the sampler, for an A/B),
-    * and the NPOT mipmaps whose LOD the program works out (SGX_NPOT_LOD: SGX_NPOT_LOD_*) */
-   uint8_t npot_wrap, npot_lod;
+    * and the NPOT mipmaps whose LOD the program works out (SGX_NPOT_LOD: SGX_NPOT_LOD_*); BAND's band
+    * of a 2 x 2 (SGX_NPOT_BAND: SGX_NPOT_BAND_*) and its instructions before the branch (SGX_NPOT_LEAN:
+    * SGX_NPOT_LEAN_*) */
+   uint8_t npot_wrap, npot_lod, npot_band, npot_lean;
 };
 
 /* a unit's words of its sampler's LOD: bias, least, most (SGX_K_LOD's three) */

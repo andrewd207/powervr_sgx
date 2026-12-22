@@ -760,6 +760,8 @@ sgx_lower_level_reads(nir_shader *s, const struct sgx_level_reads *units, unsign
 #define NPOT_WRAP_HALF     0.5f
 /* BAND's band widened by the 2 x 2's reach on both sides (npot_wrap_band) */
 #define NPOT_WRAP_REACH_SIDES 2.0f
+/* one-sided: half of twice the 2 x 2's reach ahead of the deciding pixel (npot_wrap_ahead) */
+#define NPOT_WRAP_AHEAD_HALF 0.5f
 
 struct npot_wrap_data {
    const struct sgx_npot_wrap *units;
@@ -910,24 +912,113 @@ npot_wrap_same_read(nir_builder *b, nir_tex_instr *tex)
    return &t->def;
 }
 
+/* BAND's and FLAT's fast read (lower_npot_wrap): the sampler's own, at the program's LOD for a mipmap
+ * with lod_fix (in the magnification range one that magnifies, past it no further than the last
+ * level) */
+static nir_def *
+npot_wrap_fast(nir_builder *b, nir_tex_instr *tex, const struct sgx_npot_wrap *nw, nir_def *st, nir_def *lod)
+{
+   if (nw->mip == SGX_NPOT_WRAP_MIP_NONE || !nw->lod_fix)
+      return npot_wrap_same_read(b, tex);
+   const float mag_to = nw->mag_half ? SGX_NPOT_WRAP_MAG_HALF : 0.0f;
+   /* (with one filter both ways the first level's magnification is its minification) */
+   nir_def *at = nir_fmin(b, lod, nir_imm_float(b, nw->top));
+
+   if (nw->mag_linear != nw->min_linear)
+      at = nir_bcsel(b, nir_fge(b, nir_imm_float(b, mag_to), lod), nir_imm_float(b, SGX_NPOT_WRAP_MAG_LOD), at);
+   return npot_wrap_read(b, tex, st, at);
+}
+
+/* the band's start and width before a REPEAT or MIRRORED_REPEAT edge, in texels of the level */
+static float
+npot_wrap_lead(bool mirror)
+{
+   return mirror ? NPOT_WRAP_HALF + SGX_NPOT_WRAP_BAND_GUARD : NPOT_WRAP_HALF;
+}
+
+static float
+npot_wrap_width(bool mirror)
+{
+   return mirror ? 2.0f * (NPOT_WRAP_HALF + SGX_NPOT_WRAP_BAND_GUARD) : NPOT_WRAP_HALF + SGX_NPOT_WRAP_BAND_GUARD;
+}
+
 /* BAND and FLAT: whether s is in the band of an axis whose coarsest level read has 1 / r texels (r is
  * 1 / n): REPEAT from half a texel before a period's end to the guard past it, MIRRORED_REPEAT half a
  * texel and the guard either side of it. fract(s + lead r) < width r; with reach (BAND; NULL for FLAT)
  * the band widened by it either side: whether any pixel of the 2 x 2, whose coordinates are within
- * reach of this one's (npot_wrap_reach), is in it */
+ * reach of this one's (npot_wrap_reach), is in it. With ahead too (a one-sided band, npot_wrap_ahead:
+ * twice how far the 2 x 2 reaches past this pixel's coordinate) the 2 x 2's coordinates are from
+ * s + (ahead - 2 reach) / 2 to s + ahead / 2: the band widened by reach on that side alone */
 static nir_def *
-npot_wrap_band(nir_builder *b, nir_def *s, nir_def *r, bool mirror, nir_def *reach)
+npot_wrap_band(nir_builder *b, nir_def *s, nir_def *r, bool mirror, nir_def *reach, nir_def *ahead)
 {
-   const float lead = mirror ? NPOT_WRAP_HALF + SGX_NPOT_WRAP_BAND_GUARD : NPOT_WRAP_HALF;
-   const float width = mirror ? 2.0f * (NPOT_WRAP_HALF + SGX_NPOT_WRAP_BAND_GUARD)
-                              : NPOT_WRAP_HALF + SGX_NPOT_WRAP_BAND_GUARD;
-   nir_def *from = nir_ffma(b, r, nir_imm_float(b, lead), s), *span = nir_fmul_imm(b, r, width);
+   nir_def *from = nir_ffma(b, r, nir_imm_float(b, npot_wrap_lead(mirror)), s);
+   nir_def *span = nir_fmul_imm(b, r, npot_wrap_width(mirror));
 
-   if (reach) {
+   if (ahead) {
+      from = nir_ffma(b, ahead, nir_imm_float(b, NPOT_WRAP_AHEAD_HALF), from);
+      span = nir_fadd(b, span, reach);
+   } else if (reach) {
       from = nir_fadd(b, from, reach);
       span = nir_ffma(b, reach, nir_imm_float(b, NPOT_WRAP_REACH_SIDES), span);
    }
    return nir_flt(b, nir_ffract(b, from), span);
+}
+
+/* the same for every axis of nw at once (SGX_NPOT_LEAN): st, r, reach and ahead of those axes alone;
+ * without mipmaps r is the first level's, and the band's start and width constants */
+static nir_def *
+npot_wrap_band_lean(nir_builder *b, const struct sgx_npot_wrap *nw, nir_def *st, nir_def *r, nir_def *reach,
+                    nir_def *ahead)
+{
+   const bool mips = nw->mip != SGX_NPOT_WRAP_MIP_NONE;
+   float lead[SGX_NPOT_WRAP_AXES], width[SGX_NPOT_WRAP_AXES];
+   unsigned n = 0;
+
+   for (unsigned a = 0; a < SGX_NPOT_WRAP_AXES; a++) {
+      if (!(nw->axes & BITFIELD_BIT(a)))
+         continue;
+      const bool mirror = nw->mirror & BITFIELD_BIT(a);
+      const float inv = mips ? 1.0f : 1.0f / nw->size[a];
+
+      lead[n] = npot_wrap_lead(mirror) * inv;
+      width[n] = npot_wrap_width(mirror) * inv;
+      n++;
+   }
+   nir_def *lv = nir_build_imm(b, n, 32, (nir_const_value[]){nir_const_value_for_float(lead[0], 32),
+                                                            nir_const_value_for_float(lead[n - 1], 32)});
+   nir_def *wv = nir_build_imm(b, n, 32, (nir_const_value[]){nir_const_value_for_float(width[0], 32),
+                                                            nir_const_value_for_float(width[n - 1], 32)});
+   nir_def *from = mips ? nir_ffma(b, r, lv, st) : nir_fadd(b, st, lv);
+   nir_def *span = mips ? nir_fmul(b, r, wv) : wv;
+
+   if (ahead) {
+      from = nir_ffma(b, ahead, nir_replicate(b, nir_imm_float(b, NPOT_WRAP_AHEAD_HALF), n), from);
+      span = nir_fadd(b, span, reach);
+   } else {
+      from = nir_fadd(b, from, reach);
+      span = nir_ffma(b, reach, nir_replicate(b, nir_imm_float(b, NPOT_WRAP_REACH_SIDES), n), span);
+   }
+   if (n == 1)
+      return nir_flt(b, nir_ffract(b, from), span);
+   /* in either axis's band: the least of the two distances into it below 0 (one test, no masks
+    * joined) */
+   nir_def *d = nir_fsub(b, nir_ffract(b, from), span);
+
+   return nir_flt(b, nir_fmin(b, nir_channel(b, d, 0), nir_channel(b, d, 1)), nir_imm_float(b, 0.0f));
+}
+
+/* a one-sided band's (SGX_NPOT_BAND_ONE_SIDED + corner) twice how far the 2 x 2's coordinates reach past
+ * the deciding pixel's, per axis: the other three at +-dx, +-dy and their sum, so reach plus the signed
+ * pair, |dx| + |dy| + (+-dx) + (+-dy) */
+static nir_def *
+npot_wrap_ahead(nir_builder *b, nir_def *dx, nir_def *dy, nir_def *reach, unsigned band)
+{
+   const unsigned corner = band - SGX_NPOT_BAND_ONE_SIDED;
+   nir_def *x = corner & SGX_NPOT_BAND_CORNER_NEG_X_FLAG ? nir_fneg(b, dx) : dx;
+   nir_def *y = corner & SGX_NPOT_BAND_CORNER_NEG_Y_FLAG ? nir_fneg(b, dy) : dy;
+
+   return nir_fadd(b, reach, nir_fadd(b, x, y));
 }
 
 /* how far the coordinates of the 2 x 2 reach from this pixel's, per axis: |d/dx| + |d/dy|. A branch
@@ -1048,37 +1139,40 @@ lower_npot_wrap(nir_builder *b, nir_tex_instr *tex, const struct npot_wrap_data 
    }
    /* BAND and FLAT. The fast read: the sampler's own (a copy, the read itself goes), at the program's
     * LOD for a mipmap with lod_fix (in the magnification range one that magnifies, past it no further
-    * than the last level) */
-   nir_def *fast;
+    * than the last level). Lean BAND reads it in its branch's else, where its LOD is explicit or not
+    * needed: an implicit one there would miss the later lowering of a read in uniform flow */
+   const bool lean = form == SGX_NPOT_WRAP_FORM_BAND && nw->lean && nw->axes;
+   const bool fast_else = lean && (mips ? nw->lod_fix : !mixed);
+   nir_def *fast = fast_else ? NULL : npot_wrap_fast(b, tex, nw, st, lod);
 
-   if (mips && nw->lod_fix) {
-      const float mag_to = nw->mag_half ? SGX_NPOT_WRAP_MAG_HALF : 0.0f;
-      /* (with one filter both ways the first level's magnification is its minification) */
-      nir_def *at = nir_fmin(b, lod, nir_imm_float(b, nw->top));
-
-      if (mixed)
-         at = nir_bcsel(b, nir_fge(b, nir_imm_float(b, mag_to), lod), nir_imm_float(b, SGX_NPOT_WRAP_MAG_LOD), at);
-
-      fast = npot_wrap_read(b, tex, st, at);
-   } else {
-      fast = npot_wrap_same_read(b, tex);
-   }
    if (!nw->axes) {
       nir_def_replace(&tex->def, fast);
       return true;
    }
    /* the band: of the coarsest level the LOD reads (npot_wrap_coarsest), which holds the finer one's.
-    * In BAND, of the 2 x 2 (npot_wrap_reach) */
+    * In BAND, of the 2 x 2 (npot_wrap_reach), one-sided toward the other three pixels with a
+    * SGX_NPOT_BAND_ONE_SIDED + corner band (npot_wrap_ahead) */
    nir_def *r = mips ? npot_wrap_coarsest(b, nw, lod) : nir_imm_vec2(b, 1.0f / nw->size[0], 1.0f / nw->size[1]);
    nir_def *reach = form == SGX_NPOT_WRAP_FORM_BAND ? npot_wrap_reach(b, sdx, sdy) : NULL;
+   const bool one_sided = reach && nw->band >= SGX_NPOT_BAND_ONE_SIDED &&
+                          nw->band < SGX_NPOT_BAND_ONE_SIDED + SGX_NPOT_BAND_CORNERS;
+   nir_def *ahead = one_sided ? npot_wrap_ahead(b, sdx, sdy, reach, nw->band) : NULL;
    nir_def *band = NULL;
 
-   for (unsigned a = 0; a < SGX_NPOT_WRAP_AXES; a++) {
-      if (!(nw->axes & BITFIELD_BIT(a)))
-         continue;
-      nir_def *in = npot_wrap_band(b, nir_channel(b, st, a), nir_channel(b, r, a), nw->mirror & BITFIELD_BIT(a),
-                                   reach ? nir_channel(b, reach, a) : NULL);
-      band = band ? nir_ior(b, band, in) : in;
+   if (lean) {
+      const unsigned mask = nw->axes & BITFIELD_MASK(SGX_NPOT_WRAP_AXES);
+
+      band = npot_wrap_band_lean(b, nw, nir_channels(b, st, mask), mips ? nir_channels(b, r, mask) : NULL,
+                                 nir_channels(b, reach, mask), ahead ? nir_channels(b, ahead, mask) : NULL);
+   } else {
+      for (unsigned a = 0; a < SGX_NPOT_WRAP_AXES; a++) {
+         if (!(nw->axes & BITFIELD_BIT(a)))
+            continue;
+         nir_def *in = npot_wrap_band(b, nir_channel(b, st, a), nir_channel(b, r, a), nw->mirror & BITFIELD_BIT(a),
+                                      reach ? nir_channel(b, reach, a) : NULL,
+                                      ahead ? nir_channel(b, ahead, a) : NULL);
+         band = band ? nir_ior(b, band, in) : in;
+      }
    }
    /* (a NEAREST filter has no seam: only where the LOD picks the LINEAR one) */
    if (mixed)
@@ -1089,6 +1183,10 @@ lower_npot_wrap(nir_builder *b, nir_tex_instr *tex, const struct npot_wrap_data 
    if (form == SGX_NPOT_WRAP_FORM_BAND) {
       nir_push_if(b, band);
       nir_def *e = npot_wrap_full(b, tex, nw, st, lod, nir_imm_float(b, 0.0f));
+      if (fast_else) {
+         nir_push_else(b, NULL);
+         fast = npot_wrap_fast(b, tex, nw, st, lod);
+      }
       nir_pop_if(b, NULL);
       v = nir_if_phi(b, e, fast);
    } else {

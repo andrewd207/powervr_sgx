@@ -18,6 +18,10 @@
  *   cost    the time of a frame that uploads a 1500 x 1000 NPOT image with REPEAT and draws with it
  *           ("upload"), that uploads its column 0 alone ("col0"), and that fills 1024 x 1024 with it
  *           ("fill"): what SGX_NPOT_PAD=1 costs against 0. Never fails.
+ *   decider which pixel of a 2 x 2 takes a branch for all four, and which way the derivatives point from
+ *           it: the corner BAND's one-sided band (SGX_NPOT_BAND) must assume. Prints DECIDER (a framebuffer
+ *           object) and DECIDER-WINSYS (the pbuffer) lines, each with the SGX_NPOT_BAND that fits; fails
+ *           unless one place decides every 2 x 2, the derivatives name their pixels, and the two agree.
  *
  * The probe's texels: R holds a code of the column, G of the row, B the level (LEVEL_STEP each),
  * A 255. Column 0's code is CODE_FIRST, the last column's CODE_LAST, the others a ramp between. With
@@ -46,7 +50,7 @@
  *     -I<mesa armhf install>/usr/include mesa/tests/sgx_seam544.c \
  *     -L<mesa armhf install>/usr/lib -lEGL -lm -o sgx_seam544
  * Run with EGL_PLATFORM=surfaceless:
- *   SGX_NPOT_PAD=0|1|2 sgx_seam544 probe|cost
+ *   SGX_NPOT_PAD=0|1|2 sgx_seam544 probe|cost|decider
  * Since the program filters such axes itself (SGX_NPOT_WRAP, default on) every line must be 0 wrong;
  * SGX_NPOT_WRAP=0 shows the sampler's fault again, and SGX_NPOT_CHAIN=0 the old mipmap layout.
  */
@@ -82,6 +86,8 @@
  * axis itself") and of the chain's layout, printed for the log */
 #define WRAP_ENV        "SGX_NPOT_WRAP"
 #define CHAIN_ENV       "SGX_NPOT_CHAIN"
+#define BAND_ENV        "SGX_NPOT_BAND"
+#define LEAN_ENV        "SGX_NPOT_LEAN"
 #define PAD_MODE_LAST   0
 #define PAD_MODE_WRAP   1
 #define PAD_MODE_MARK   2
@@ -625,6 +631,266 @@ case_probe(void)
    return 1;
 }
 
+/* ---- decider: which pixel of a 2 x 2 takes a branch for all four, and the derivatives' direction ----
+ *
+ * BAND's one-sided band (SGX_NPOT_BAND, sgx_compiler.h) widens the band only toward the other three pixels
+ * of the 2 x 2, as seen from the one whose test takes the branch for all four (ISA.md "A divergent
+ * branch"), in the program's own derivatives (fdsx, fdsy). Two draws over a 64 x 64 target find both:
+ *
+ *   branch  every pixel's test is true at one place of its 2 x 2 alone (pick: 0 even x even y, 1 odd x
+ *           even y, 2 even x odd y, 3 odd x odd y, of gl_FragCoord) and a read of a white texel inside the
+ *           branch: the deciding place is the one pick that lights all four pixels of every 2 x 2; with any
+ *           other pick none is lit. A branch taken per pixel lights one pixel of four (BRANCH PER PIXEL), and
+ *           anything else is UNCLEAR.
+ *   derivs  v = 2^place at each pixel, so dFdx(v) and dFdy(v) (red and green, as d + 8 in 16ths) name the
+ *           two pixels each is the difference of, in order. Their places and the decider's give where the
+ *           other three pixels lie: at +dFdx or -dFdx along the row (dsdx_sign), +dFdy or -dFdy along the
+ *           column (dsdy_sign).
+ *
+ * Into a framebuffer object, where GL's y and dFdy are the hardware's own (Mesa turns them over for a
+ * window system surface alone): the line DECIDER, and the SGX_NPOT_BAND that fits (ONE_SIDED plus the
+ * corner's bits). Then the same into the pbuffer (y turned over: its line DECIDER-WINSYS names the corner
+ * in GL's y and must come to the same SGX_NPOT_BAND). The 2 x 2s on the quad's diagonal, split between its
+ * two triangles, are counted apart (EDGE: what an uncovered deciding pixel does); the rest decide. */
+#define DC_PLACES       4u   /* pixels of a 2 x 2 */
+#define DC_QUAD_PX      2u
+#define DC_QUADS        (SM_PX / DC_QUAD_PX)
+#define DC_PLACE_X_BIT  1u   /* a place's odd x */
+#define DC_PLACE_Y_BIT  2u   /* ... odd y */
+#define DC_LIT          128  /* red at or above: the branch's white read */
+#define DC_D_BIAS       8.0f /* dFdx(v) + 8 over 16, v up to 8 */
+#define DC_D_STEPS      16.0f
+#define DC_BAND_ONE_SIDED 1u /* sgx_compiler.h SGX_NPOT_BAND_ONE_SIDED, and its corner's bits */
+#define DC_BAND_NEG_X   1u
+#define DC_BAND_NEG_Y   2u
+
+static const char *const dc_vs = "attribute vec2 pos;\n"
+                                 "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+static const char *const dc_fs_branch =
+   "uniform sampler2D s;\nuniform float pick;\n"
+   "void main() {\n"
+   "   vec2 p = mod(floor(gl_FragCoord.xy), 2.0);\n"
+   "   float place = p.x + 2.0 * p.y;\n"
+   "   vec4 c = vec4(0.0);\n"
+   /* (a read in the branch keeps it a branch: the compiler flattens arithmetic alone) */
+   "   if (abs(place - pick) < 0.5)\n"
+   "      c = texture2D(s, gl_FragCoord.xy / 64.0);\n"
+   "   gl_FragColor = vec4(c.r, place / 3.0, 0.0, 1.0);\n"
+   "}\n";
+static const char *const dc_fs_derivs = "void main() {\n"
+                                        "   vec2 p = mod(floor(gl_FragCoord.xy), 2.0);\n"
+                                        "   float v = exp2(p.x + 2.0 * p.y);\n"
+                                        "   gl_FragColor = vec4((dFdx(v) + 8.0) / 16.0, (dFdy(v) + 8.0) / 16.0,"
+                                        " 0.0, 1.0);\n"
+                                        "}\n";
+
+static GLuint
+dc_program(const char *fs)
+{
+   GLuint p = p_glCreateProgram();
+   GLint ok = 0;
+   char log[LOG_CHARS];
+
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, dc_vs));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   p_glBindAttribLocation(p, 0, "pos");
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      p_glGetProgramInfoLog(p, sizeof(log), NULL, log);
+      printf("link: %s\n", log);
+      bad++;
+   }
+   return p;
+}
+
+/* a 2 x 2 (qx, qy) on the quad's diagonal, its pixels in both triangles */
+static int
+dc_edge(unsigned qx, unsigned qy)
+{
+   return qx + qy == DC_QUADS - 1;
+}
+
+/* the pixel at place k of 2 x 2 (qx, qy) of px */
+static const unsigned char *
+dc_pixel(const unsigned char *px, unsigned qx, unsigned qy, unsigned k)
+{
+   const unsigned x = qx * DC_QUAD_PX + (k & DC_PLACE_X_BIT ? 1 : 0);
+   const unsigned y = qy * DC_QUAD_PX + (k & DC_PLACE_Y_BIT ? 1 : 0);
+
+   return px + ((size_t)y * SM_PX + x) * SM_CHANNELS;
+}
+
+/* the ordered places (a, b) with 2^a - 2^b == d, or 0 */
+static int
+dc_pair(int d, unsigned *a, unsigned *b)
+{
+   for (unsigned i = 0; i < DC_PLACES; i++)
+      for (unsigned j = 0; j < DC_PLACES; j++)
+         if (i != j && (1 << i) - (1 << j) == d) {
+            *a = i;
+            *b = j;
+            return 1;
+         }
+   return 0;
+}
+
+static int
+dc_decode(unsigned char c)
+{
+   return (int)lroundf(c * DC_D_STEPS / SM_FULL - DC_D_BIAS);
+}
+
+/* one target (fb 0: the pbuffer, flip: its y is turned over); returns the SGX_NPOT_BAND it fits, or -1 */
+static int
+dc_run(const char *tag, GLuint fb, int flip, GLuint prog_branch, GLuint prog_derivs, unsigned char *px)
+{
+   unsigned all4[DC_PLACES] = {0}, none[DC_PLACES] = {0}, own[DC_PLACES] = {0}, other[DC_PLACES] = {0};
+   unsigned edge_all4[DC_PLACES] = {0}, edge_quads = 0, quads = 0;
+   int decider = -1;
+
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+   p_glViewport(0, 0, SM_PX, SM_PX);
+   p_glUseProgram(prog_branch);
+   p_glUniform1i(p_glGetUniformLocation(prog_branch, "s"), 0);
+   for (unsigned pick = 0; pick < DC_PLACES; pick++) {
+      p_glUniform1f(p_glGetUniformLocation(prog_branch, "pick"), (float)pick);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      quad();
+      p_glReadPixels(0, 0, SM_PX, SM_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      for (unsigned qy = 0; qy < DC_QUADS; qy++)
+         for (unsigned qx = 0; qx < DC_QUADS; qx++) {
+            unsigned lit = 0, lit_own = 0;
+
+            for (unsigned k = 0; k < DC_PLACES; k++) {
+               const int on = dc_pixel(px, qx, qy, k)[0] >= DC_LIT;
+
+               lit += on;
+               lit_own += on && k == pick;
+            }
+            if (dc_edge(qx, qy)) {
+               edge_quads += !pick;
+               edge_all4[pick] += lit == DC_PLACES;
+               continue;
+            }
+            quads += !pick;
+            all4[pick] += lit == DC_PLACES;
+            none[pick] += lit == 0;
+            own[pick] += lit == 1 && lit_own;
+            other[pick] += lit != DC_PLACES && lit != 0 && !(lit == 1 && lit_own);
+         }
+      fprintf(detail, "%s branch pick %u (%s x, %s y): all four lit in %u of %u 2 x 2s, none %u, its own pixel alone %u, "
+                      "other %u; on the diagonal all four in %u of %u\n",
+              tag, pick, pick & DC_PLACE_X_BIT ? "odd" : "even", pick & DC_PLACE_Y_BIT ? "odd" : "even", all4[pick],
+              quads, none[pick], own[pick], other[pick], edge_all4[pick], edge_quads);
+   }
+   unsigned deciders = 0, per_pixel = 0;
+
+   for (unsigned k = 0; k < DC_PLACES; k++) {
+      if (all4[k] == quads)
+         deciders++, decider = k;
+      per_pixel += own[k] == quads;
+   }
+   int clean = deciders == 1;
+
+   for (unsigned k = 0; k < DC_PLACES && clean; k++)
+      clean = (int)k == decider || none[k] == quads;
+   if (!clean) {
+      printf("%s UNCLEAR: %s (all four lit by pick 0 1 2 3: %u %u %u %u of %u; none: %u %u %u %u)\n", tag,
+             per_pixel == DC_PLACES ? "BRANCH PER PIXEL, the branch was not one per 2 x 2 (flattened?)"
+                                    : "no one place decides",
+             all4[0], all4[1], all4[2], all4[3], quads, none[0], none[1], none[2], none[3]);
+      bad++;
+      return -1;
+   }
+
+   /* the derivatives */
+   p_glUseProgram(prog_derivs);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   quad();
+   p_glReadPixels(0, 0, SM_PX, SM_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   const unsigned char *first = dc_pixel(px, 0, 0, 0);
+   unsigned differ = 0;
+
+   for (unsigned qy = 0; qy < DC_QUADS; qy++)
+      for (unsigned qx = 0; qx < DC_QUADS; qx++)
+         for (unsigned k = 0; k < DC_PLACES && !dc_edge(qx, qy); k++) {
+            const unsigned char *c = dc_pixel(px, qx, qy, k);
+
+            differ += c[0] != first[0] || c[1] != first[1];
+         }
+   const int ddx = dc_decode(first[0]), ddy = dc_decode(first[1]);
+   unsigned xa, xb, ya, yb;
+
+   if (differ || !dc_pair(ddx, &xa, &xb) || !dc_pair(ddy, &ya, &yb) ||
+       (xa & DC_PLACE_Y_BIT) != (xb & DC_PLACE_Y_BIT) || (xa & DC_PLACE_X_BIT) == (xb & DC_PLACE_X_BIT) ||
+       (ya & DC_PLACE_X_BIT) != (yb & DC_PLACE_X_BIT) || (ya & DC_PLACE_Y_BIT) == (yb & DC_PLACE_Y_BIT)) {
+      printf("%s UNCLEAR: decider %u, but dFdx %d dFdy %d (red %u green %u), %u pixels with other values\n", tag,
+             decider, ddx, ddy, first[0], first[1], differ);
+      bad++;
+      return -1;
+   }
+   /* the other column from the decider's, and dFdx's direction (place a less place b), in x; so in y */
+   const int to_x = decider & DC_PLACE_X_BIT ? -1 : 1, dir_x = (xa & DC_PLACE_X_BIT ? 1 : 0) - (xb & DC_PLACE_X_BIT ? 1 : 0);
+   const int to_y = decider & DC_PLACE_Y_BIT ? -1 : 1, dir_y = (ya & DC_PLACE_Y_BIT ? 1 : 0) - (yb & DC_PLACE_Y_BIT ? 1 : 0);
+   const int sx = to_x * dir_x, sy = to_y * dir_y;
+   /* the hardware's dFdy is GL's turned over on a window system surface */
+   const int raw_sy = flip ? -sy : sy;
+   const int band = DC_BAND_ONE_SIDED + (sx < 0 ? DC_BAND_NEG_X : 0) + (raw_sy < 0 ? DC_BAND_NEG_Y : 0);
+
+   printf("%s corner=x%uy%u (%s x, %s y of gl_FragCoord) dsdx_sign=%+d dsdy_sign=%+d dFdx=p%u-p%u dFdy=p%u-p%u "
+          "derivatives start at the decider: %s; SGX_NPOT_BAND=%d\n",
+          tag, decider & DC_PLACE_X_BIT ? 1 : 0, decider & DC_PLACE_Y_BIT ? 1 : 0,
+          decider & DC_PLACE_X_BIT ? "odd" : "even", decider & DC_PLACE_Y_BIT ? "odd" : "even", sx, sy, xa, xb, ya,
+          yb, flip ? "n/a, y turned over" : (int)xb == decider && (int)yb == decider ? "yes" : "no", band);
+   fprintf(detail, "%s the diagonal's 2 x 2s lit whole by the decider's pick: %u of %u\n", tag, edge_all4[decider],
+           edge_quads);
+   return band;
+}
+
+static int
+case_decider(void)
+{
+   static const unsigned char white[SM_CHANNELS] = {SM_FULL, SM_FULL, SM_FULL, SM_FULL};
+   unsigned char *px = malloc(SM_PX * SM_PX * SM_CHANNELS);
+   const GLuint pb = dc_program(dc_fs_branch), pd = dc_program(dc_fs_derivs);
+   GLuint tex, rt, fb;
+
+   if (!px)
+      return 0;
+   p_glGenTextures(1, &tex);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glGenTextures(1, &rt);
+   p_glBindTexture(GL_TEXTURE_2D, rt);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SM_PX, SM_PX, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glGenFramebuffers(1, &fb);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt, 0);
+   if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      printf("decider: the 64 x 64 target is incomplete\n");
+      bad++;
+   }
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glClearColor(0, 0, 0, 0);
+   const int band = dc_run("DECIDER", fb, 0, pb, pd, px);
+   const int winsys = dc_run("DECIDER-WINSYS", 0, 1, pb, pd, px);
+
+   if (band < 0 || winsys != band) {
+      printf("DECIDER %s\n", band < 0 ? "UNCLEAR" : "WINSYS DISAGREES: the corner and y's turn do not fit together");
+      bad++;
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fb);
+   p_glDeleteTextures(1, &rt);
+   p_glDeleteTextures(1, &tex);
+   free(px);
+   return 1;
+}
+
 /* ---- cost ---- */
 
 static double
@@ -742,9 +1008,11 @@ main(int argc, char **argv)
       pad_mode = PAD_MODE_LAST;
    if (!context())
       return 2;
-   printf("GL_RENDERER %s, GL_VERSION %s, SGX_NPOT_PAD=%d SGX_NPOT_WRAP=%s SGX_NPOT_CHAIN=%s\n",
+   printf("GL_RENDERER %s, GL_VERSION %s, SGX_NPOT_PAD=%d SGX_NPOT_WRAP=%s SGX_NPOT_CHAIN=%s SGX_NPOT_BAND=%s "
+          "SGX_NPOT_LEAN=%s\n",
           (const char *)p_glGetString(GL_RENDERER), (const char *)p_glGetString(GL_VERSION), pad_mode,
-          getenv(WRAP_ENV) ? getenv(WRAP_ENV) : "default", getenv(CHAIN_ENV) ? getenv(CHAIN_ENV) : "default");
+          getenv(WRAP_ENV) ? getenv(WRAP_ENV) : "default", getenv(CHAIN_ENV) ? getenv(CHAIN_ENV) : "default",
+          getenv(BAND_ENV) ? getenv(BAND_ENV) : "default", getenv(LEAN_ENV) ? getenv(LEAN_ENV) : "default");
    detail = open_memstream(&detail_buf, &detail_len);
    if (!detail)
       return 2;
@@ -752,8 +1020,10 @@ main(int argc, char **argv)
       ran = case_probe();
    else if (!strcmp(c, "cost"))
       ran = cost = case_cost();
+   else if (!strcmp(c, "decider"))
+      ran = case_decider();
    else {
-      fprintf(stderr, "cases: probe cost\n");
+      fprintf(stderr, "cases: probe cost decider\n");
       return 2;
    }
    err = p_glGetError();

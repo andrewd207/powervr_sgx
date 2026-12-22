@@ -1652,7 +1652,9 @@ sgx544_frame_3d(struct sgx544_frame *f)
    if (!sgx544_nop_task(f->nop) ||
        !(f->load ? sgx544_load_program(f->width, f->height, f->pixel)
                  : sgx544_clear_program(f->clear_argb, f->pixel)) ||
-       !sgx544_eot_task(f->va.target, f->width, f->height, f->width, f->samples, f->eot) ||
+       !(f->no_colour ? sgx544_store2_task(f->va.target, f->width, f->height, f->width, f->eot)
+                      : sgx544_eot_task(f->va.target, f->width, f->height, f->width, f->samples,
+                                        f->eot)) ||
        !sgx544_eor_task(f->eor))
       return -EINVAL;
    static_assert(SGX544_PRIMARY_ITERATED_WORDS >= SGX544_PRIMARY_WORDS,

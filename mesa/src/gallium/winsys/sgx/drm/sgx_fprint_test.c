@@ -274,6 +274,8 @@ struct draw_params {
    uint32_t depth_func;
    uint32_t clear_argb;
    bool clear;
+   bool depth_clear_only; /* the clear writes depth alone (a shadow map's) */
+   bool no_colour;        /* the target's colour is the driver's own (sgxws_target.no_colour) */
    bool sample;
    uint32_t sample_tex[SGX544_TEX_WORDS_PER_SAMPLE];
    uint64_t tex_fprint;
@@ -352,6 +354,7 @@ run_draw(const struct draw_params *p, unsigned variant, bool nosubmit,
    t.t1_format = 0x0cu;
    t.t1_layout = 6;
    t.samples = 1;
+   t.no_colour = p->no_colour;
    memcpy(t.tex544, p->tex, sizeof(t.tex544));
 
    vs.vertex = true;
@@ -415,7 +418,7 @@ run_draw(const struct draw_params *p, unsigned variant, bool nosubmit,
          (float)(p->clear_argb >> 24 & 0xff) / 255.0f,
       };
 
-      CHECK(sgxws_clear(c, rgba, 0.5f, true, 0xf, -1) == 0, "clear");
+      CHECK(sgxws_clear(c, rgba, 0.5f, true, p->depth_clear_only ? 0 : 0xf, -1) == 0, "clear");
    }
    CHECK(sgxws_draw(c, &d) == 0, "draw");
    CHECK(sgxws_flush(c, 0) == 0, "flush");
@@ -615,6 +618,54 @@ test_clear(void)
    run_draw(&q, 0, false, &b);
    CHECK(a.hash != b.hash, "clear colour change did not change hash");
    printf("ok   clear job hashes\n");
+}
+
+/* a depth-only framebuffer renders into the driver's own colour buffer (no_colour): its
+ * background needn't load that colour and, with SGX_DEPTH_ONLY=2, the end-of-tile task
+ * needn't store it.  0 is the old path: the same frame words as an ordinary target's */
+static void
+test_depth_only(void)
+{
+   struct draw_params p = {0}, q;
+   struct run_result old, normal, none, nostore, dflt;
+
+   params_default(&p);
+   p.clear = true;
+   p.depth_clear_only = true;
+   p.color_mask = 0;
+   setenv("SGX_DEPTH_ONLY", "0", 1);
+   q = p;
+   q.no_colour = true;
+   run_draw(&q, 0, false, &old);
+   unsetenv("SGX_DEPTH_ONLY");
+   run_draw(&p, 0, false, &normal);
+   CHECK(old.n_fprints == normal.n_fprints && old.hash == normal.hash,
+         "SGX_DEPTH_ONLY=0 differs from an ordinary target: %016llx vs %016llx",
+         (unsigned long long)old.hash, (unsigned long long)normal.hash);
+   q = p;
+   q.no_colour = true;
+   setenv("SGX_DEPTH_ONLY", "1", 1);
+   run_draw(&q, 0, false, &none);
+   CHECK(none.kicks == 1 && none.waits == 0, "SGX_DEPTH_ONLY=1: %u kicks, %u waits",
+         none.kicks, none.waits);
+   CHECK(none.hash != old.hash, "SGX_DEPTH_ONLY=1 hashes as the old path");
+   setenv("SGX_DEPTH_ONLY", "2", 1);
+   run_draw(&q, 0, false, &nostore);
+   CHECK(nostore.kicks == 1 && nostore.waits == 0, "SGX_DEPTH_ONLY=2: %u kicks, %u waits",
+         nostore.kicks, nostore.waits);
+   CHECK(nostore.hash != none.hash && nostore.hash != old.hash,
+         "SGX_DEPTH_ONLY=2 hashes as another form");
+   /* unset is the default form, 2 */
+   unsetenv("SGX_DEPTH_ONLY");
+   run_draw(&q, 0, false, &dflt);
+   CHECK(dflt.hash == nostore.hash, "SGX_DEPTH_ONLY unset is not form 2");
+   /* an ordinary target ignores the knob */
+   setenv("SGX_DEPTH_ONLY", "2", 1);
+   q = p;
+   run_draw(&q, 0, false, &nostore);
+   CHECK(nostore.hash == normal.hash, "SGX_DEPTH_ONLY=2 changed an ordinary target");
+   unsetenv("SGX_DEPTH_ONLY");
+   printf("ok   depth-only target: SGX_DEPTH_ONLY 0, 1, 2 and unset (2)\n");
 }
 
 /* a scanout buffer asks the kernel for contiguous memory; any other colour buffer doesn't */
@@ -902,6 +953,7 @@ main(void)
    test_texture_content();
    test_spill_hash();
    test_clear();
+   test_depth_only();
    test_scanout_contiguous();
    test_nosubmit();
    test_many_draws();

@@ -3917,14 +3917,14 @@ lower_depth_taps(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
-/* the units a spec has sgx_lower_npot_wrap filter */
+/* the units a spec has sgx_lower_npot_wrap filter, or work out the LOD of */
 static uint32_t
 npot_wrap_units(const struct sgx_usse2_spec *spec)
 {
    uint32_t units = 0;
 
    for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++)
-      if (spec->npot_wrap[u].axes)
+      if (spec->npot_wrap[u].axes || spec->npot_wrap[u].lod_fix)
          units |= BITFIELD_BIT(u);
    return units;
 }
@@ -8434,6 +8434,9 @@ spec_level_words(const struct sgx_usse2_spec *spec, uint32_t *w)
 #define SGX_SPEC_NPOT_MIN_LINEAR_FLAG   BIT(SGX_SPEC_NPOT_MIN_LINEAR_SHIFT)
 #define SGX_SPEC_NPOT_MAG_HALF_SHIFT    26
 #define SGX_SPEC_NPOT_MAG_HALF_FLAG     BIT(SGX_SPEC_NPOT_MAG_HALF_SHIFT)
+#define SGX_SPEC_NPOT_LOD_FIX_SHIFT     27
+#define SGX_SPEC_NPOT_LOD_FIX_FLAG      BIT(SGX_SPEC_NPOT_LOD_FIX_SHIFT)
+#define SGX_SPEC_NPOT_FORM_MASK         GENMASK(29, 28)
 
 static unsigned
 spec_npot_words(const struct sgx_usse2_spec *spec, uint32_t *w)
@@ -8444,14 +8447,15 @@ spec_npot_words(const struct sgx_usse2_spec *spec, uint32_t *w)
    for (unsigned u = 0; u < SGX_SPEC_TEX_UNITS; u++) {
       const struct sgx_npot_wrap *nw = &spec->npot_wrap[u];
 
-      if (!nw->axes)
+      if (!nw->axes && !nw->lod_fix)
          continue;
       w[0] |= BITFIELD_BIT(u);
       w[n++] = FIELD_PREP(SGX_SPEC_NPOT_AXES_MASK, nw->axes) | FIELD_PREP(SGX_SPEC_NPOT_MIRROR_MASK, nw->mirror) |
                FIELD_PREP(SGX_SPEC_NPOT_MIP_MASK, nw->mip) |
                (nw->mag_linear ? SGX_SPEC_NPOT_MAG_LINEAR_FLAG : 0) |
                (nw->min_linear ? SGX_SPEC_NPOT_MIN_LINEAR_FLAG : 0) |
-               (nw->mag_half ? SGX_SPEC_NPOT_MAG_HALF_FLAG : 0);
+               (nw->mag_half ? SGX_SPEC_NPOT_MAG_HALF_FLAG : 0) | (nw->lod_fix ? SGX_SPEC_NPOT_LOD_FIX_FLAG : 0) |
+               FIELD_PREP(SGX_SPEC_NPOT_FORM_MASK, nw->form);
       w[n++] = nw->top;
       w[n++] = nw->size[0] | (uint32_t)nw->size[1] << SGX_SPEC_PAIR_SHIFT;
       for (unsigned k = 0; k < SGX_NPOT_WRAP_LOD_WORDS; k++)
@@ -9009,13 +9013,13 @@ spec_level_reads(const struct pipe_sampler_view *v, const struct pipe_sampler_st
  * or one with a border axis: those keep their own lowering. After the units' flags are set. */
 static void
 spec_npot_wrap(const struct pipe_sampler_view *v, const struct pipe_sampler_state *ss, unsigned u,
-               struct sgx_usse2_spec *spec)
+               const struct sgx_draw_knobs *k, struct sgx_usse2_spec *spec)
 {
    if (!v || !v->texture || !ss || spec->level_reads[u].levels || (spec->srgb >> u & 1) ||
        (spec->tex_float >> u & 1) || (spec->zunpack >> u & 1) || spec->inplace[u].size[0] ||
        spec->slices[u].size[0] || (spec->border >> (SGX_BORDER_AXES * u) & SGX_BORDER_AXES_VAL_ALL) ||
        FIELD_GET(SGX544_T1_LAYOUT_MASK, spec->tex[u][1]) != SGX544_T1_LAYOUT_VAL_2D ||
-       !sgx544_tex_npot_wrap(v, ss, &spec->npot_wrap[u]))
+       !sgx544_tex_npot_wrap(v, ss, k->npot_wrap, k->npot_lod, &spec->npot_wrap[u]))
       return;
    /* (GL's clamps of the LOD, not the levels': the filter is picked before the level is clamped to
     * the view's, which sgx_lower_npot_wrap does) */
@@ -9576,8 +9580,8 @@ usse2_specialize(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                spec_level_reads((stage == MESA_SHADER_VERTEX ? ctx->vs_views : ctx->views)[u],
                                 (stage == MESA_SHADER_VERTEX ? ctx->vs_samplers : ctx->samplers)[u], u,
                                 &spec);
-            if (stage == MESA_SHADER_FRAGMENT && !ctx->knobs.no_npot_wrap)
-               spec_npot_wrap(ctx->views[u], ctx->samplers[u], u, &spec);
+            if (stage == MESA_SHADER_FRAGMENT)
+               spec_npot_wrap(ctx->views[u], ctx->samplers[u], u, &ctx->knobs, &spec);
             /* the dependent read's state words are tried with another T0 or T3 while their
              * form is settled on the hardware (a stock program's dependent state has T3 3e000000
              * and no filter bits in T0; sgx544-a31.md "dependent reads") */

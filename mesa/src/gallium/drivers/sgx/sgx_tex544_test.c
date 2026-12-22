@@ -1575,10 +1575,10 @@ test_npot_chain(void)
 #define NW_POT    64u
 
 static bool
-npot_wrap_case(unsigned w, unsigned h, enum pipe_texture_target target, enum pipe_format format,
-               enum pipe_tex_wrap ws, enum pipe_tex_wrap wt, enum pipe_tex_filter mag,
-               enum pipe_tex_filter min, enum pipe_tex_mipfilter mip, unsigned last,
-               struct sgx_npot_wrap *nw)
+npot_wrap_case_form(unsigned w, unsigned h, enum pipe_texture_target target, enum pipe_format format,
+                    enum pipe_tex_wrap ws, enum pipe_tex_wrap wt, enum pipe_tex_filter mag,
+                    enum pipe_tex_filter min, enum pipe_tex_mipfilter mip, unsigned last, unsigned form,
+                    unsigned lod_mode, struct sgx_npot_wrap *nw)
 {
    struct pipe_resource res = {.format = format, .width0 = w, .height0 = h, .depth0 = 1,
                                .array_size = 1, .last_level = last, .target = target};
@@ -1587,7 +1587,18 @@ npot_wrap_case(unsigned w, unsigned h, enum pipe_texture_target target, enum pip
                                          .min_img_filter = min, .min_mip_filter = mip};
 
    view.u.tex.last_level = last;
-   return sgx544_tex_npot_wrap(&view, &ss, nw);
+   return sgx544_tex_npot_wrap(&view, &ss, form, lod_mode, nw);
+}
+
+/* (FULL, the first form, as its tests were written) */
+static bool
+npot_wrap_case(unsigned w, unsigned h, enum pipe_texture_target target, enum pipe_format format,
+               enum pipe_tex_wrap ws, enum pipe_tex_wrap wt, enum pipe_tex_filter mag,
+               enum pipe_tex_filter min, enum pipe_tex_mipfilter mip, unsigned last,
+               struct sgx_npot_wrap *nw)
+{
+   return npot_wrap_case_form(w, h, target, format, ws, wt, mag, min, mip, last, SGX_NPOT_WRAP_FORM_FULL,
+                              SGX_NPOT_LOD_WRAP, nw);
 }
 
 static void
@@ -1646,6 +1657,47 @@ test_npot_wrap_units(void)
                          PIPE_TEX_MIPFILTER_NONE, 0, &nw), "a rectangle: none");
    CHECK(!npot_wrap_case(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, PIPE_FORMAT_Z24X8_UNORM, rep, rep, lin,
                          lin, PIPE_TEX_MIPFILTER_NONE, 0, &nw), "a 24-bit depth texture: none");
+   /* BAND (and FLAT): the same units, with the form; and the NPOT mipmaps whose LOD the program works out */
+   const unsigned band = SGX_NPOT_WRAP_FORM_BAND;
+   CHECK(npot_wrap_case_form(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, lin, lin,
+                             PIPE_TEX_MIPFILTER_LINEAR, 5, band, SGX_NPOT_LOD_WRAP, &nw) &&
+            nw.form == band && nw.axes == (SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG) && nw.lod_fix,
+         "BAND LINEAR_MIPMAP_LINEAR: both axes, the program's LOD");
+   CHECK(npot_wrap_case_form(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, lin, lin,
+                             PIPE_TEX_MIPFILTER_NONE, 0, band, SGX_NPOT_LOD_WRAP, &nw) &&
+            nw.axes && !nw.lod_fix,
+         "BAND one level: no LOD of its own");
+   CHECK(npot_wrap_case_form(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, near, near,
+                             PIPE_TEX_MIPFILTER_LINEAR, 5, band, SGX_NPOT_LOD_WRAP, &nw) &&
+            !nw.axes && nw.lod_fix && nw.mip == SGX_NPOT_WRAP_MIP_LINEAR,
+         "BAND NEAREST_MIPMAP_LINEAR, NEAREST: the LOD alone");
+   CHECK(npot_wrap_case_form(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, lin, near,
+                             PIPE_TEX_MIPFILTER_LINEAR, 5, band, SGX_NPOT_LOD_WRAP, &nw) &&
+            nw.axes && nw.lod_fix && nw.mag_linear && !nw.min_linear && nw.mag_half,
+         "BAND NEAREST_MIPMAP_LINEAR, LINEAR to magnify: both");
+   CHECK(npot_wrap_case_form(NW_NPOT_W, NW_POT, PIPE_TEXTURE_2D, rgba, rep, rep, near, lin,
+                             PIPE_TEX_MIPFILTER_LINEAR, 5, band, SGX_NPOT_LOD_WRAP, &nw) &&
+            !nw.axes && nw.lod_fix,
+         "BAND NEAREST to magnify, LINEAR to minify, one axis: the LOD alone");
+   CHECK(!npot_wrap_case_form(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, near, near,
+                              PIPE_TEX_MIPFILTER_LINEAR, 5, band, SGX_NPOT_LOD_OFF, &nw),
+         "SGX_NPOT_LOD=0: NEAREST both ways, none");
+   CHECK(!npot_wrap_case_form(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, clamp, clamp, lin, lin,
+                              PIPE_TEX_MIPFILTER_LINEAR, 5, band, SGX_NPOT_LOD_WRAP, &nw),
+         "CLAMP NPOT mipmap, SGX_NPOT_LOD=1: none");
+   CHECK(npot_wrap_case_form(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, clamp, clamp, lin, lin,
+                             PIPE_TEX_MIPFILTER_LINEAR, 5, band, SGX_NPOT_LOD_ALL, &nw) &&
+            !nw.axes && nw.lod_fix,
+         "CLAMP NPOT mipmap, SGX_NPOT_LOD=2: the LOD alone");
+   CHECK(!npot_wrap_case_form(NW_POT, NW_POT, PIPE_TEXTURE_2D, rgba, rep, rep, lin, lin,
+                              PIPE_TEX_MIPFILTER_LINEAR, 6, band, SGX_NPOT_LOD_ALL, &nw),
+         "64x64, SGX_NPOT_LOD=2: none");
+   CHECK(!npot_wrap_case_form(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, lin, lin,
+                              PIPE_TEX_MIPFILTER_LINEAR, 5, 0, SGX_NPOT_LOD_ALL, &nw),
+         "SGX_NPOT_WRAP=0: none");
+   CHECK(npot_wrap_case_form(NW_NPOT_W, NW_NPOT_H, PIPE_TEXTURE_2D, rgba, rep, rep, near, near,
+                             PIPE_TEX_MIPFILTER_LINEAR, 5, SGX_NPOT_WRAP_FORM_FULL, SGX_NPOT_LOD_ALL, &nw) == false,
+         "FULL: no LOD of its own");
 }
 
 int

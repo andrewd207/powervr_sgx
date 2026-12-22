@@ -8437,6 +8437,11 @@ spec_level_words(const struct sgx_usse2_spec *spec, uint32_t *w)
 #define SGX_SPEC_NPOT_LOD_FIX_SHIFT     27
 #define SGX_SPEC_NPOT_LOD_FIX_FLAG      BIT(SGX_SPEC_NPOT_LOD_FIX_SHIFT)
 #define SGX_SPEC_NPOT_FORM_MASK         GENMASK(29, 28)
+#define SGX_SPEC_NPOT_LEAN_SHIFT        30
+#define SGX_SPEC_NPOT_LEAN_FLAG         BIT(SGX_SPEC_NPOT_LEAN_SHIFT)
+/* the second word: the top level, BAND's band */
+#define SGX_SPEC_NPOT_TOP_MASK          GENMASK(7, 0)
+#define SGX_SPEC_NPOT_BAND_MASK         GENMASK(15, 8)
 
 static unsigned
 spec_npot_words(const struct sgx_usse2_spec *spec, uint32_t *w)
@@ -8455,8 +8460,8 @@ spec_npot_words(const struct sgx_usse2_spec *spec, uint32_t *w)
                (nw->mag_linear ? SGX_SPEC_NPOT_MAG_LINEAR_FLAG : 0) |
                (nw->min_linear ? SGX_SPEC_NPOT_MIN_LINEAR_FLAG : 0) |
                (nw->mag_half ? SGX_SPEC_NPOT_MAG_HALF_FLAG : 0) | (nw->lod_fix ? SGX_SPEC_NPOT_LOD_FIX_FLAG : 0) |
-               FIELD_PREP(SGX_SPEC_NPOT_FORM_MASK, nw->form);
-      w[n++] = nw->top;
+               FIELD_PREP(SGX_SPEC_NPOT_FORM_MASK, nw->form) | (nw->lean ? SGX_SPEC_NPOT_LEAN_FLAG : 0);
+      w[n++] = FIELD_PREP(SGX_SPEC_NPOT_TOP_MASK, nw->top) | FIELD_PREP(SGX_SPEC_NPOT_BAND_MASK, nw->band);
       w[n++] = nw->size[0] | (uint32_t)nw->size[1] << SGX_SPEC_PAIR_SHIFT;
       for (unsigned k = 0; k < SGX_NPOT_WRAP_LOD_WORDS; k++)
          w[n++] = fui(nw->lod[k]);
@@ -9026,6 +9031,11 @@ spec_npot_wrap(const struct pipe_sampler_view *v, const struct pipe_sampler_stat
    spec->npot_wrap[u].lod[0] = ss->lod_bias;
    spec->npot_wrap[u].lod[1] = ss->min_lod;
    spec->npot_wrap[u].lod[2] = MAX2(ss->max_lod, ss->min_lod);
+   if (spec->npot_wrap[u].form == SGX_NPOT_WRAP_FORM_BAND) {
+      spec->npot_wrap[u].band = k->npot_band < SGX_NPOT_BAND_ONE_SIDED + SGX_NPOT_BAND_CORNERS ? k->npot_band
+                                                                                             : SGX_NPOT_BAND_DEFAULT;
+      spec->npot_wrap[u].lean = k->npot_lean == SGX_NPOT_LEAN_ON;
+   }
 }
 
 /* the 3D textures of a USSE2 pixel program's draw (one that can't be sampled is left out, and the

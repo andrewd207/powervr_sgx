@@ -1147,6 +1147,8 @@ TEST_F(sgx2_compile_test, level_read_linear_half)
 #define NW_FROM          -3.1f
 #define NW_MIN_LOD       -1000.0f
 #define NW_MAX_LOD       1000.0f
+/* t where the program filters t too: inside every level (the model wraps along s alone) */
+#define NW_T_MID         0.5f
 
 /* GL's texel of index i (any integer) of an axis of n, REPEAT or MIRRORED_REPEAT */
 static int
@@ -1383,6 +1385,8 @@ struct nw_hw {
    bool mirror;
    int side;   /* the hair's side, -1 or 1 */
    bool fault; /* the sampler's REPEAT fault */
+   bool t_steps; /* its weight along t in 64ths, as along s (a read the program filters along t: its
+                  * texel centres nudged) */
 };
 
 static double
@@ -1408,7 +1412,8 @@ nw_hw_level(const nw_hw &m, unsigned l, double s, double t)
    }
    const double pt = t * h - 0.5;
    const int j = (int)floor(pt);
-   const double ft = pt - j;
+   /* (with t_steps the sampler's 6-bit weight along t too) */
+   const double ft = m.t_steps ? floor((pt - j) * NW_WEIGHT_STEPS) / NW_WEIGHT_STEPS : pt - j;
    const int j0 = std::min(std::max(j, 0), h - 1), j1 = std::min(std::max(j + 1, 0), h - 1);
    const double ra = (1.0 - ft) * nw_texel(l, a, j0) + ft * nw_texel(l, a, j1);
    const double rb = (1.0 - ft) * nw_texel(l, b, j0) + ft * nw_texel(l, b, j1);
@@ -1542,16 +1547,23 @@ TEST_F(sgx2_compile_test, npot_wrap_band)
    static const uint8_t forms[] = {SGX_NPOT_WRAP_FORM_BAND, SGX_NPOT_WRAP_FORM_FLAT};
    unsigned wrong = 0, reads = 0, slow = 0, one_level = 0;
 
+   /* (BAND plain and lean, SGX_NPOT_LEAN; one axis and two, t away from its edges) */
+   static const uint8_t axes[] = {SGX_NPOT_WRAP_S_FLAG, SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG};
+
+   for (unsigned lean = 0; lean <= 1; lean++)
+   for (uint8_t ax : axes)
    for (uint8_t form : forms)
       for (const auto &z : sizes)
          for (int mirror = 0; mirror <= 1; mirror++)
             for (int mip = 0; mip <= 1; mip++)
                for (unsigned k = 0; k < NW_STEPS; k++) {
                   const float s = NW_FROM + NW_SPAN * (k + 0.5f) / NW_STEPS;
-                  const float t = (k % 7 + 0.3f) / 7.0f, lod = mip ? lods[k % ARRAY_SIZE(lods)] : 0.0f;
+                  const float t = ax & SGX_NPOT_WRAP_T_FLAG ? NW_T_MID : (k % 7 + 0.3f) / 7.0f;
+                  const float lod = mip ? lods[k % ARRAY_SIZE(lods)] : 0.0f;
                   struct sgx_npot_wrap nw = {};
 
-                  nw.axes = SGX_NPOT_WRAP_S_FLAG;
+                  nw.axes = ax;
+                  nw.lean = lean;
                   nw.form = form;
                   nw.lod_fix = mip;
                   nw.mirror = mirror ? SGX_NPOT_WRAP_S_FLAG : 0;
@@ -1574,7 +1586,7 @@ TEST_F(sgx2_compile_test, npot_wrap_band)
                      slow += n_tex > 1;
                   }
                   for (int side = -1; side <= 1; side += 2) {
-                     const nw_hw m = {z[0], z[1], nw.top, (bool)mirror, side, true};
+                     const nw_hw m = {z[0], z[1], nw.top, (bool)mirror, side, true, (ax & SGX_NPOT_WRAP_T_FLAG) != 0};
                      bool ok = true;
                      const double got = nw_eval_hw(c, m, &ok);
                      const bool right = ok && (fabs(got - nw_band_want(m, s, t, lod, true)) < NW_TOLERANCE ||
@@ -1767,6 +1779,149 @@ TEST_F(sgx2_compile_test, npot_wrap_band_quad)
    /* the control: each pixel's band alone, as on the tablet, misses pixels in it */
    EXPECT_GT(wrong[0], 0u);
    EXPECT_EQ(wrong[1], 0u);
+}
+
+/* ---- the one-sided band (SGX_NPOT_BAND), for each pixel of the 2 x 2 that may decide ----
+ *
+ * The derivatives the program reads are the same at all four pixels; which corner decides fixes where
+ * the other three lie: at +-dx along the row, +-dy along the column, and their sum (the corner,
+ * SGX_NPOT_BAND_CORNER_* bits: NEG_X the next column at -dx). Each 2 x 2 is laid out for each deciding
+ * corner, the branch decided by its corner's test with each band (two-sided, one-sided at each corner),
+ * plain and lean (SGX_NPOT_LEAN), one axis and two; every pixel then through the model sampler with the
+ * branch as decided. A band is right for a corner when no read is wrong */
+#define NW_CORNER_STEPS 13u /* 2 x 2s a sweep */
+/* every other pair of 2 x 2s steeper along the column than the row (dsdy of dsdx), so a band one-sided
+ * the wrong way along either is seen to miss */
+#define NW_CORNER_ROW_SHARE_TALL 2.5f
+#define NW_CORNER_TALL_BIT       1u
+/* each 2 x 2 with the coordinate's slope each way round */
+#define NW_CORNER_SLOPES         4u
+#define NW_CORNER_SLOPE_NEG_X_BIT 1u
+#define NW_CORNER_SLOPE_NEG_Y_BIT 2u
+/* the 2 x 2s' edges (whole s, from NW_FROM's), how far from them in level-0 texels besides the reach (the band
+ * at level 2 and some), and the golden ratio that scatters them */
+#define NW_CORNER_EDGES          7u
+#define NW_CORNER_EDGE_TEXELS    6.0f
+#define NW_CORNER_SCATTER        0.618034f
+#define NW_CORNER_LEANS 2u
+#define NW_CORNER_BANDS (SGX_NPOT_BAND_ONE_SIDED + SGX_NPOT_BAND_CORNERS)
+
+TEST_F(sgx2_compile_test, npot_wrap_band_corners)
+{
+   static const uint16_t sizes[][2] = {{17, 13}, {63, 57}, {100, 75}};
+   static const float steps[] = {0.05f, 0.4f, 1.68f, 3.0f}; /* level-0 texels between two pixels */
+   static const float lods[] = {-1.0f, 0.75f, 1.75f};
+   static const uint8_t axes[] = {SGX_NPOT_WRAP_S_FLAG, SGX_NPOT_WRAP_S_FLAG | SGX_NPOT_WRAP_T_FLAG};
+   /* wrong reads by axes, lean, band and deciding corner; 2 x 2s whose test lean and plain decide apart */
+   unsigned wrong[ARRAY_SIZE(axes)][NW_CORNER_LEANS][NW_CORNER_BANDS][SGX_NPOT_BAND_CORNERS] = {}, reads = 0;
+   unsigned apart = 0, quads = 0, taken_n[NW_CORNER_BANDS] = {};
+
+   for (const auto &z : sizes)
+         for (int mirror = 0; mirror <= 1; mirror++)
+            for (int mip = 0; mip <= 1; mip++)
+               for (float step : steps)
+                  for (unsigned i = 0; i < NW_CORNER_STEPS * NW_CORNER_SLOPES; i++) {
+                     /* the 2 x 2 k of the sweep, its slope g */
+                     const unsigned k = i / NW_CORNER_SLOPES, g = i % NW_CORNER_SLOPES;
+                     const float dsdx = step / z[0], dsdy = dsdx * (k & NW_CORNER_TALL_BIT ? NW_CORNER_ROW_SHARE_TALL : NW_QUAD_ROW_SHARE);
+                     /* near a period's edge, within the 2 x 2's reach and the band's width at the coarsest
+                      * level read, scattered */
+                     const float near = (step * (1.0f + NW_CORNER_ROW_SHARE_TALL) + NW_CORNER_EDGE_TEXELS) / z[0];
+                     const float u = k * NW_CORNER_SCATTER - floorf(k * NW_CORNER_SCATTER);
+                     const float s0 = floorf(NW_FROM) + k % NW_CORNER_EDGES + near * (2.0f * u - 1.0f);
+                     /* (t inside every level: the sampler's own read, off the band, the same with t filtered by the
+                      * program or not) */
+                     const float t = NW_T_MID, lod = mip ? lods[k % ARRAY_SIZE(lods)] : 0.0f;
+                     /* the coordinate's slope each way round, as the program's derivatives give it */
+                     const float gx = g & NW_CORNER_SLOPE_NEG_X_BIT ? -1.0f : 1.0f;
+                     const float gy = g & NW_CORNER_SLOPE_NEG_Y_BIT ? -1.0f : 1.0f;
+                     const float dx[2] = {gx * dsdx, 0.0f}, dy[2] = {gy * dsdy, 0.0f};
+                     struct sgx_npot_wrap nw = {};
+
+                     nw.axes = SGX_NPOT_WRAP_S_FLAG;
+                     nw.form = SGX_NPOT_WRAP_FORM_BAND;
+                     nw.lod_fix = mip;
+                     nw.mirror = mirror ? SGX_NPOT_WRAP_S_FLAG : 0;
+                     nw.mip = mip ? SGX_NPOT_WRAP_MIP_LINEAR : SGX_NPOT_WRAP_MIP_NONE;
+                     nw.mag_linear = nw.min_linear = true;
+                     nw.top = mip ? util_logbase2(std::max(z[0], z[1])) : 0;
+                     nw.size[0] = z[0];
+                     nw.size[1] = z[1];
+                     nw.lod[1] = NW_MIN_LOD;
+                     nw.lod[2] = NW_MAX_LOD;
+                     bool taken[ARRAY_SIZE(axes)][NW_CORNER_LEANS][NW_CORNER_BANDS];
+
+                     for (unsigned a = 0; a < ARRAY_SIZE(axes); a++) {
+                        for (unsigned lean = 0; lean < NW_CORNER_LEANS; lean++)
+                           for (unsigned band = 0; band < NW_CORNER_BANDS; band++) {
+                              struct sgx_npot_wrap d = nw;
+
+                              d.axes = axes[a];
+                              d.lean = lean;
+                              d.band = band;
+                              (void)npot_wrap_quad_folded(d, s0, t, lod, mip, dx, dy, -1, &taken[a][lean][band]);
+                           }
+                        for (unsigned band = 0; band < NW_CORNER_BANDS; band++)
+                           apart += taken[a][0][band] != taken[a][1][band];
+                     }
+                     quads++;
+                     for (unsigned band = 0; band < NW_CORNER_BANDS; band++)
+                        taken_n[band] += taken[0][1][band];
+                     for (unsigned c = 0; c < SGX_NPOT_BAND_CORNERS; c++) {
+                        const float cx = c & SGX_NPOT_BAND_CORNER_NEG_X_FLAG ? -1.0f : 1.0f;
+                        const float cy = c & SGX_NPOT_BAND_CORNER_NEG_Y_FLAG ? -1.0f : 1.0f;
+
+                        for (unsigned p = 0; p < NW_QUAD_PIXELS; p++) {
+                           const float s = s0 + cx * dx[0] * (p & 1) + cy * dy[0] * (p >> 1);
+                           /* the pixel's value with the branch not taken; taken, the program's filter is right
+                            * (npot_wrap_band_quad) */
+                           bool right[2] = {true, true}, unused;
+
+                           for (int tk = 0; tk <= 0; tk++) {
+                              const nir_scalar v = npot_wrap_quad_folded(nw, s, t, lod, mip, dx, dy, tk, &unused);
+
+                              for (int side = -1; side <= 1; side += 2) {
+                                 const nw_hw m = {z[0], z[1], nw.top, (bool)mirror, side, true, true};
+                                 bool ok = true;
+                                 const double got = nw_eval_hw(v, m, &ok);
+
+                                 right[tk] &= ok && (fabs(got - nw_band_want(m, s, t, lod, true)) < NW_TOLERANCE ||
+                                                     fabs(got - nw_band_want(m, s, t, lod, false)) < NW_TOLERANCE);
+                              }
+                           }
+                           reads++;
+                           for (unsigned a = 0; a < ARRAY_SIZE(axes); a++)
+                              for (unsigned lean = 0; lean < NW_CORNER_LEANS; lean++)
+                                 for (unsigned band = 0; band < NW_CORNER_BANDS; band++)
+                                    wrong[a][lean][band][c] += !right[taken[a][lean][band]];
+                        }
+                     }
+                  }
+   for (unsigned a = 0; a < ARRAY_SIZE(axes); a++)
+   for (unsigned lean = 0; lean < NW_CORNER_LEANS; lean++)
+      for (unsigned band = 0; band < NW_CORNER_BANDS; band++) {
+         printf("npot_wrap_band_corners: %s lean %u band %u (%s", axes[a] & SGX_NPOT_WRAP_T_FLAG ? "s+t" : "s", lean, band,
+                band == SGX_NPOT_BAND_TWO_SIDED ? "two-sided" : "one-sided, corner ");
+         if (band != SGX_NPOT_BAND_TWO_SIDED)
+            printf("%u", band - SGX_NPOT_BAND_ONE_SIDED);
+         printf("): wrong pixels of %u, deciding corner 0 1 2 3:", reads / SGX_NPOT_BAND_CORNERS);
+         for (unsigned c = 0; c < SGX_NPOT_BAND_CORNERS; c++)
+            printf(" %u", wrong[a][lean][band][c]);
+         printf("\n");
+         for (unsigned c = 0; c < SGX_NPOT_BAND_CORNERS; c++) {
+            /* two-sided right for every corner; one-sided for its own alone, and the others miss */
+            if (band == SGX_NPOT_BAND_TWO_SIDED || band - SGX_NPOT_BAND_ONE_SIDED == c)
+               EXPECT_EQ(wrong[a][lean][band][c], 0u) << "axes " << (unsigned)axes[a] << " lean " << lean << " band " << band << " corner " << c;
+            else
+               EXPECT_GT(wrong[a][lean][band][c], 0u) << "axes " << (unsigned)axes[a] << " lean " << lean << " band " << band << " corner " << c;
+         }
+      }
+   printf("npot_wrap_band_corners: %u 2 x 2 tests decided apart by lean and plain\n", apart);
+   printf("npot_wrap_band_corners: the branch taken (s, lean) in");
+   for (unsigned band = 0; band < NW_CORNER_BANDS; band++)
+      printf(" %u", taken_n[band]);
+   printf(" of %u 2 x 2s near an edge, by band 0 1 2 3 4\n", quads);
+   EXPECT_GT(reads, 10000u);
 }
 
 /* the reads a lowered program makes, compiled: two along one axis, four along two, twice that for a

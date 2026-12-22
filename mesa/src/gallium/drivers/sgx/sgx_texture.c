@@ -1048,12 +1048,12 @@ sgx_tex544_shadow(struct sgx_context *ctx, struct sgx_resource *res, const char 
             unsigned w = u_minify(res->base.width0, l), h = u_minify(res->base.height0, l);
             size_t stride = util_format_get_stride(res->base.format, w);
 
-            sgx544_tex_encode_box(&f, w, h,
-                                  (uint8_t *)res->shadow544.map + face * face_stride +
-                                     sgx544_tex_level_offset(&f, res->base.width0, res->base.height0, l),
-                                  (const uint8_t *)res->data + res->level_offset[l] +
-                                     face * stride * util_format_get_nblocksy(res->base.format, h),
-                                  stride, 0, 0, ~0u, ~0u);
+            sgx544_tex_encode_level(&f, res->base.width0, res->base.height0, l,
+                                    (uint8_t *)res->shadow544.map + face * face_stride +
+                                       sgx544_tex_level_offset(&f, res->base.width0, res->base.height0, l),
+                                    (const uint8_t *)res->data + res->level_offset[l] +
+                                       face * stride * util_format_get_nblocksy(res->base.format, h),
+                                    stride, 0, 0, ~0u, ~0u);
          }
       }
       res->shadow544_gen = res->write_gen544;
@@ -1731,12 +1731,12 @@ sgx_tex_encode_box(struct sgx_resource *res, unsigned level, unsigned layer,
    if (sgx_tex544_layout(&res->base) && sgx544_tex_format(res->base.format, &f544)) {
       unsigned w = u_minify(res->base.width0, level), h = u_minify(res->base.height0, level);
 
-      sgx544_tex_encode_box(&f544, w, h,
-                            (uint8_t *)res->bo.map + sgx_tex_offset(&res->base, level, layer),
-                            (const uint8_t *)res->data + res->level_offset[level] +
-                               (size_t)layer * util_format_get_stride(res->base.format, w) *
-                                  util_format_get_nblocksy(res->base.format, h),
-                            util_format_get_stride(res->base.format, w), x0, y0, x1, y1);
+      sgx544_tex_encode_level(&f544, res->base.width0, res->base.height0, level,
+                              (uint8_t *)res->bo.map + sgx_tex_offset(&res->base, level, layer),
+                              (const uint8_t *)res->data + res->level_offset[level] +
+                                 (size_t)layer * util_format_get_stride(res->base.format, w) *
+                                    util_format_get_nblocksy(res->base.format, h),
+                              util_format_get_stride(res->base.format, w), x0, y0, x1, y1);
       return;
    }
    if (sgx_tex_volume(&res->base)) {
@@ -1877,7 +1877,7 @@ sgx_tex_decode_box(struct sgx_resource *res, unsigned level, unsigned layer,
    if (sgx_tex544_slices(prsc, &s544))
       return; /* (the CPU copy is current) */
    if (sgx_tex544_layout(prsc) && sgx544_tex_format(prsc->format, &f544)) {
-      sgx544_tex_decode_box(&f544, w, h,
+      sgx544_tex_decode_level(&f544, prsc->width0, prsc->height0, level,
                             (uint8_t *)res->data + res->level_offset[level] +
                                (size_t)layer * util_format_get_stride(prsc->format, w) *
                                   util_format_get_nblocksy(prsc->format, h),

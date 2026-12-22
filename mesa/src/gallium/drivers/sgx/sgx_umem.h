@@ -78,10 +78,15 @@ bool sgx_umem_move(struct sgx_pipe_shader *so, unsigned max_slots);
 #define SGX_UMEM_DEFAULT     (-3)
 #define SGX_UMEM_WHEN_NEEDED (-2)
 #define SGX_UMEM_NEVER       (-1)
-/* The selects of a read of n vec4s are 11 words an element. A read from memory is some 27 words
- * whatever n is, and a wait of at most some 33 words' time (skin7 against rigid7 on the tablet), so
- * the two cost the same at five or six elements. Four are kept: the columns of a mat4 */
-#define SGX_UMEM_SLOTS_KEPT 4
+/* A read as selects is a compare and a select for each element after the first (sgx_nir.c
+ * uniform_ladder_instr); one from memory is a load and a wait whatever the size, and a copy of the
+ * array when its values change. On the tablet memory was faster from the smallest array measured, three
+ * vec4s (rigid1: 3.98 against 4.24 ms a frame, skin1: 5.84 against 6.80). The words of uarrN's programs, one
+ * read each (tools/usc/tests/umem: vertex, pixel), are in memory 39 and 24 at any size, as selects 12 and
+ * 3 for one vec4, 34 and 18 for two, 45 and 25 for three. So one and two vec4s are kept as selects:
+ * fewer words, no wait, and values that change cost what those of any two vec4 uniforms do. A read at a
+ * constant index never moves an array (umem_find); an array also read at an index moves whole */
+#define SGX_UMEM_SLOTS_KEPT 2
 int sgx_umem_mode(void);
 
 /* the draw's constants for the shader and how many words there are: st's, or, with arrays in memory, those

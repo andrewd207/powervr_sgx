@@ -49,6 +49,8 @@
  *             two draws of a frame; uarrfsN: by the pixel program; uarrmany: several arrays; uarrwildN:
  *             indices out of the array; uarrdraws: 600 draws a frame with new values each
  *   skinN     ms a frame of 6144 vertices, each moved by four of N bones (rigidN: by one)
+ *   pickN, pickfsN  ms a frame of four weighted reads of an array of N vec4s (N at most 16) at indices known
+ *             only at run time, in each of 6144 vertices, or in each pixel of 64 blended layers
  *   depthonly a framebuffer of a depth texture alone (a shadow map), then sampled
  *   zlsread1600x1200, zlstime1600x1200  (any size) a rendered depth texture's stored words read in place
  *             (SGX_DEPTH_RAW), each against the CPU's view of them; and the time of such a read. Without
@@ -4382,6 +4384,164 @@ case_skin(const char *what, unsigned bones, int weights)
    return 1;
 }
 
+/* pickN, pickfsN: the time of four reads of an array of N vec4s at indices known only at run time, weighted
+ * and summed: in each of SKIN_VERTS vertices (pickN), or in each pixel of PICK_LAYERS blended layers over the
+ * whole picture (pickfsN). Every component of every element is new in each frame, as a bone's would be, so
+ * that no value is the same twice. For the size from which an array is better in memory than as selects
+ * (SGX_UNIFORM_MEM); rigidN and skinN read three vec4s a bone */
+#define PICK_SIZE_MAX   16u
+#define PICK_READS      4u
+#define PICK_LAYERS     64u
+#define PICK_TOLERANCE  2
+#define PICK_NUDGE      1e-6f /* of a vertex's x, y and w: far less than a pixel */
+#define PICK_NUDGES     5u
+
+static const float pick_weight[PICK_READS] = {0.1f, 0.2f, 0.3f, 0.4f};
+
+/* the index of read k in cell or quad q */
+static unsigned
+pick_index(unsigned q, unsigned k, unsigned n)
+{
+   return (q * 7 + k * 5) % n;
+}
+
+/* element i in frame f: for a vertex, x, y and w nudged and z its own (pos.z is 0); for a pixel, a colour */
+static void
+pick_values(float e[PICK_SIZE_MAX][4], unsigned n, unsigned f, int fragment)
+{
+   for (unsigned i = 0; i < n; i++) {
+      if (fragment) {
+         e[i][0] = ((f * 7 + i * 37) & G21_FULL) / 255.0f;
+         e[i][1] = ((i * 53 + 11) & G21_FULL) / 255.0f;
+         e[i][2] = ((f + i * 19) & G21_FULL) / 255.0f;
+         e[i][3] = 1.0f;
+      } else {
+         e[i][0] = (f * 3 + i) % PICK_NUDGES * PICK_NUDGE;
+         e[i][1] = (f * 2 + i) % PICK_NUDGES * PICK_NUDGE;
+         e[i][2] = (float)(f * 13 + i);
+         e[i][3] = 1.0f + (f + i) % PICK_NUDGES * PICK_NUDGE;
+      }
+   }
+}
+
+static int
+case_pick(const char *what, unsigned n, int fragment)
+{
+   static const unsigned char corner[UARR_VERTS][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+   static float pos[SKIN_VERTS][3], bone[SKIN_VERTS][4], weight[SKIN_VERTS][4];
+   static unsigned char px[G21_SIZE_PX * G21_SIZE_PX * G21_CHANNELS];
+   static float e[PICK_SIZE_MAX][4];
+   const char *ix = fragment ? "c" : "bone", *wt = fragment ? "w" : "weight";
+   char sum[UARR_SOURCE / 2], vs[UARR_SOURCE], fs[UARR_SOURCE];
+   struct timespec a, b;
+   double us = 0.0;
+   unsigned f, wrong = 0;
+   /* a vertex is in quad i / UARR_VERTS of a grid of SKIN_GRID (pickN) or UARR_GRID (pickfsN) a side */
+   const unsigned grid = fragment ? UARR_GRID : SKIN_GRID, verts = grid * grid * UARR_VERTS;
+
+   if (!n || n > PICK_SIZE_MAX)
+      return 0;
+   snprintf(sum, sizeof(sum),
+            "e[int(%s.x)] * %s.x + e[int(%s.y)] * %s.y + e[int(%s.z)] * %s.z + e[int(%s.w)] * %s.w", ix, wt,
+            ix, wt, ix, wt, ix, wt);
+   if (fragment) {
+      snprintf(vs, sizeof(vs), "#version 120\nattribute vec3 pos;\nattribute vec4 bone;\nvarying vec4 c;\n"
+                               "void main() { gl_Position = vec4(pos, 1.0); c = bone + vec4(0.5); }\n");
+      snprintf(fs, sizeof(fs), "#version 120\nvarying vec4 c;\nuniform vec4 e[%u];\n"
+                               "const vec4 w = vec4(%.1f, %.1f, %.1f, %.1f);\n"
+                               "void main() { gl_FragColor = %s; }\n",
+               n, pick_weight[0], pick_weight[1], pick_weight[2], pick_weight[3], sum);
+   } else {
+      snprintf(vs, sizeof(vs), "#version 120\nattribute vec3 pos;\nattribute vec4 bone;\nattribute vec4 weight;\n"
+                               "uniform vec4 e[%u];\n"
+                               "void main() { vec4 s = %s;\n"
+                               "   gl_Position = vec4(pos.xy + s.xy, s.z * pos.z, s.w); }\n",
+               n, sum);
+      snprintf(fs, sizeof(fs), "#version 120\nvoid main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n");
+   }
+   const GLuint p = uarr_program(what, vs, fs);
+
+   if (!p)
+      return 0;
+   for (unsigned i = 0; i < verts; i++) {
+      const unsigned q = i / UARR_VERTS;
+
+      pos[i][0] = 2.0f * (q % grid + corner[i % UARR_VERTS][0]) / grid - 1.0f;
+      pos[i][1] = 2.0f * (q / grid + corner[i % UARR_VERTS][1]) / grid - 1.0f;
+      pos[i][2] = 0.0f;
+      for (unsigned k = 0; k < PICK_READS; k++) {
+         bone[i][k] = pick_index(q, k, n);
+         weight[i][k] = pick_weight[k];
+      }
+   }
+   p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, pos);
+   p_glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 0, bone);
+   p_glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, 0, weight);
+   p_glEnableVertexAttribArray(0);
+   p_glEnableVertexAttribArray(2);
+   if (!fragment)
+      p_glEnableVertexAttribArray(3);
+   if (fragment) {
+      /* (blended: no layer hides the one below, so every pixel of every layer runs the program) */
+      p_glEnable(GL_BLEND);
+      p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   }
+   p_glClearColor(1, 0, 0, 1);
+   const GLint at_e = p_glGetUniformLocation(p, "e");
+
+   for (f = 0; us < SKIN_US; f++) {
+      if (f == SKIN_WARMUP) {
+         p_glFinish();
+         clock_gettime(CLOCK_MONOTONIC, &a);
+      }
+      pick_values(e, n, f, fragment);
+      p_glUniform4fv(at_e, n, e[0]);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      for (unsigned l = 0; l < (fragment ? PICK_LAYERS : 1u); l++)
+         p_glDrawArrays(GL_TRIANGLES, 0, verts);
+      p_glFinish();
+      if (f < SKIN_WARMUP)
+         continue;
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      us = (b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) / 1e3;
+   }
+   if (fragment)
+      printf("%s: %.3f ms a frame of %u pixels over %u frames\n", what, us / 1e3 / (f - SKIN_WARMUP),
+             G21_SIZE_PX * G21_SIZE_PX * PICK_LAYERS, f - SKIN_WARMUP);
+   else
+      printf("%s: %.3f ms a frame of %u vertices over %u frames\n", what, us / 1e3 / (f - SKIN_WARMUP),
+             verts, f - SKIN_WARMUP);
+   p_glReadPixels(0, 0, G21_SIZE_PX, G21_SIZE_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   /* (the last frame's values) */
+   pick_values(e, n, f - 1, fragment);
+   for (unsigned i = 0; i < G21_SIZE_PX * G21_SIZE_PX; i++) {
+      const unsigned char *g = px + i * G21_CHANNELS;
+      int want[3] = {0, G21_FULL, 0};
+
+      if (fragment) {
+         const unsigned q = i / G21_SIZE_PX / UARR_CELL_PX * UARR_GRID + i % G21_SIZE_PX / UARR_CELL_PX;
+
+         for (unsigned ch = 0; ch < 3; ch++) {
+            float v = 0.0f;
+
+            for (unsigned k = 0; k < PICK_READS; k++)
+               v += e[pick_index(q, k, n)][ch] * pick_weight[k];
+            want[ch] = (int)(v * G21_FULL + 0.5f);
+         }
+      }
+      if (abs(g[0] - want[0]) <= PICK_TOLERANCE && abs(g[1] - want[1]) <= PICK_TOLERANCE &&
+          abs(g[2] - want[2]) <= PICK_TOLERANCE)
+         continue;
+      if (wrong++ < 4)
+         printf("%s: pixel %u: %u %u %u, not %d %d %d\n", what, i, g[0], g[1], g[2], want[0], want[1], want[2]);
+   }
+   printf("%s: %u of %u pixels wrong\n", what, wrong, G21_SIZE_PX * G21_SIZE_PX);
+   if (fragment)
+      p_glDisable(GL_BLEND);
+   bad_cells += wrong != 0;
+   return 1;
+}
+
 /* Framebuffers and textures whose rows, which a render writes, are made when something needs them:
  * depth or stencil alone, and targets first written by an upload, a copy or a blit. Each step leaves
  * one colour in the left half and another in the right, or says which it is not. */
@@ -5408,6 +5568,10 @@ main(int argc, char **argv)
       ran = case_uarr(c, atoi(c + 6), 1);
    else if (!strncmp(c, "uarr", 4))
       ran = case_uarr(c, atoi(c + 4), 0);
+   else if (!strncmp(c, "pickfs", 6))
+      ran = case_pick(c, atoi(c + 6), 1);
+   else if (!strncmp(c, "pick", 4))
+      ran = case_pick(c, atoi(c + 4), 0);
    else if (!strncmp(c, "skin", 4))
       ran = case_skin(c, atoi(c + 4), 1);
    else if (!strncmp(c, "rigid", 5))
@@ -5440,7 +5604,7 @@ main(int argc, char **argv)
       ran = case_pointcoord();
    else {
       fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
-                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps attribs uarr21 uarrfs21 uarrmany uarrwild65 uarrdraws skin21 rigid21 depthonly fborows manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord keptcoord zlsread800x600 zlstime800x600 "
+                      "hfloat border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps attribs uarr21 uarrfs21 uarrmany uarrwild65 uarrdraws skin21 rigid21 pick2 pickfs2 depthonly fborows manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord keptcoord zlsread800x600 zlstime800x600 "
                       "depthin depthin100x60 depthinsteady\n");
       return 2;
    }

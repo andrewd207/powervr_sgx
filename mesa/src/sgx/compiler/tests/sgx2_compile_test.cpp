@@ -274,6 +274,7 @@ class sgx2_compile_test : public ::testing::Test {
    }
 
    void level_read(bool mip_linear, bool mag_half);
+   void npot_wrap_reads(bool derivatives);
 
    /* a new pixel program, the last one freed (a test that compiles several) */
    void start_fragment()
@@ -1369,6 +1370,18 @@ TEST_F(sgx2_compile_test, npot_wrap_filter)
  * LINEAR mip filter, and the sampler's own read beside them where a NEAREST filter may be picked */
 TEST_F(sgx2_compile_test, npot_wrap_reads)
 {
+   npot_wrap_reads(false);
+}
+
+/* (the forms whose LOD comes from the derivatives, which the simulator has not) */
+TEST_F(sgx2_compile_test, npot_wrap_reads_derivatives)
+{
+   npot_wrap_reads(true);
+}
+
+void
+sgx2_compile_test::npot_wrap_reads(bool derivatives)
+{
    static const struct {
       uint8_t axes, mirror, mip;
       bool mag, min, half, lod;
@@ -1386,6 +1399,9 @@ TEST_F(sgx2_compile_test, npot_wrap_reads)
 
    for (unsigned i = 0; i < ARRAY_SIZE(forms); i++) {
       const auto &f = forms[i];
+
+      if (f.derivatives != derivatives)
+         continue;
       static struct sgx_npot_wrap nw;
 
       start_fragment();

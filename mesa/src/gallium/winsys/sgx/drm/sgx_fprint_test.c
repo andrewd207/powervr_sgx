@@ -627,7 +627,7 @@ static void
 test_depth_only(void)
 {
    struct draw_params p = {0}, q;
-   struct run_result old, normal, none, nostore;
+   struct run_result old, normal, none, nostore, dflt;
 
    params_default(&p);
    p.clear = true;
@@ -644,22 +644,28 @@ test_depth_only(void)
          (unsigned long long)old.hash, (unsigned long long)normal.hash);
    q = p;
    q.no_colour = true;
+   setenv("SGX_DEPTH_ONLY", "1", 1);
    run_draw(&q, 0, false, &none);
-   CHECK(none.kicks == 1 && none.waits == 0, "SGX_DEPTH_ONLY unset: %u kicks, %u waits",
+   CHECK(none.kicks == 1 && none.waits == 0, "SGX_DEPTH_ONLY=1: %u kicks, %u waits",
          none.kicks, none.waits);
-   CHECK(none.hash != old.hash, "SGX_DEPTH_ONLY unset hashes as the old path");
+   CHECK(none.hash != old.hash, "SGX_DEPTH_ONLY=1 hashes as the old path");
    setenv("SGX_DEPTH_ONLY", "2", 1);
    run_draw(&q, 0, false, &nostore);
    CHECK(nostore.kicks == 1 && nostore.waits == 0, "SGX_DEPTH_ONLY=2: %u kicks, %u waits",
          nostore.kicks, nostore.waits);
    CHECK(nostore.hash != none.hash && nostore.hash != old.hash,
          "SGX_DEPTH_ONLY=2 hashes as another form");
+   /* unset is the default form, 2 */
+   unsetenv("SGX_DEPTH_ONLY");
+   run_draw(&q, 0, false, &dflt);
+   CHECK(dflt.hash == nostore.hash, "SGX_DEPTH_ONLY unset is not form 2");
    /* an ordinary target ignores the knob */
+   setenv("SGX_DEPTH_ONLY", "2", 1);
    q = p;
    run_draw(&q, 0, false, &nostore);
    CHECK(nostore.hash == normal.hash, "SGX_DEPTH_ONLY=2 changed an ordinary target");
    unsetenv("SGX_DEPTH_ONLY");
-   printf("ok   depth-only target: SGX_DEPTH_ONLY 0, unset and 2\n");
+   printf("ok   depth-only target: SGX_DEPTH_ONLY 0, 1, 2 and unset (2)\n");
 }
 
 /* a scanout buffer asks the kernel for contiguous memory; any other colour buffer doesn't */

@@ -96,14 +96,14 @@ enum s544_pctl_b25_mode {
 #define SGX544_NO_LOAD_ENV   "SGX_NO_LOAD"
 /* SGX_DEPTH_ONLY: a framebuffer with a depth buffer alone (a shadow map) renders into the
  * driver's own colour buffer (sgxws_target.no_colour), which nothing reads.  0: as before,
- * the background loads its colour and the end-of-tile task stores it; 1 (default): the
+ * the background loads its colour and the end-of-tile task stores it; 1: the
  * background clears it (no load); 2: the end-of-tile task writes nothing either (the empty
- * write rectangle, r4 1 and r5 0) */
+ * write rectangle, r4 1 and r5 0; the default, job-shadow: glmark2 shadow 38 to 55 FPS) */
 #define SGX544_DEPTH_ONLY_ENV          "SGX_DEPTH_ONLY"
 #define SGX544_DEPTH_ONLY_OFF          0u
 #define SGX544_DEPTH_ONLY_NO_LOAD      1u
 #define SGX544_DEPTH_ONLY_NO_STORE     2u
-#define SGX544_DEPTH_ONLY_DEFAULT      SGX544_DEPTH_ONLY_NO_LOAD
+#define SGX544_DEPTH_ONLY_DEFAULT      SGX544_DEPTH_ONLY_NO_STORE
 /* SGX_LOAD_LOG=1: each render says whether its background loads or clears */
 #define SGX544_LOAD_LOG_ENV  "SGX_LOAD_LOG"
 /* SGX_REGION_KEEP=1: a render walks only the tiles its draws and its target's damage reach

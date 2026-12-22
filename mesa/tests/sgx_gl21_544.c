@@ -60,6 +60,13 @@
  *             and from the sampled copy (0) must both pass. G21_DEPTHIN="S T F C P" draws one of them
  *   depthinsteady  60 frames that render a shadow map, some of them empty, and read it in three draws: right
  *             in every frame, and after the first ones no program is made (the driver's statistics)
+ *   pcf, pcfWxH, pcfes, pcfesWxH  a depth texture of known depths, rendered and uploaded, read with a compare
+ *             (shadow2D; pcfes: OpenGL ES 2.0 and shadow2DEXT), NEAREST and LINEAR, four functions and four
+ *             references, against the nearest compare and GL's 2 x 2 filter of four worked out here
+ *   pcftime, pcftimeWxH  the time of a full draw over a rendered depth texture: plain reads and compares,
+ *             NEAREST and LINEAR, plain and projected (1024 x 1024); never fails
+ *   pcfscene, pcfsceneN  frames of a shadow-mapped scene, a depth pass into N x N (1024) and a lit pass of
+ *             800 x 600 through shadow2DProj, compare NEAREST then LINEAR: the time of a frame and the lit part
  *   keptcoord  a read at a varying's own s or t beside a worked out one, for a compiler fault it had
  *   fborows   framebuffers of depth and stencil alone, and targets first written by an upload, a copy or a
  *             blit: what a render writes into them, and what it leaves
@@ -5689,6 +5696,643 @@ case_depthinsteady(void)
    return 1;
 }
 
+
+/* pcf, pcfWxH, pcfes, pcfesWxH: a depth texture of known depths read with a compare (shadow2D; pcfes:
+ * OpenGL ES 2.0's shadow2DEXT), NEAREST and LINEAR, against the same worked out here. Each texel is one of
+ * 32 depths (n + 0.5) / 32 in no order, the references multiples of 1/32, so no reference is near a depth.
+ * Read from a render (in place) and from an upload (the sampled copy), clamped and repeated, four functions
+ * and four references. NEAREST must give the nearest texel's compare. LINEAR is GL's 2 x 2 filter of the
+ * four compares, weighted as the bilinear filter; GL leaves its details to the implementation but for the
+ * result lying between the four compares, so a LINEAR read is also told apart as the nearest texel's: with
+ * SGX_DEPTH_PCF set, the one it says (0: the nearest, else the filter), without it either. G21_PCF="SRC WRAP
+ * FILTER FUNC REF" draws one alone (numbers of the tables below), for the simulator. */
+#define G21_PCF_W            24u
+#define G21_PCF_H            20u
+#define G21_PCF_OUT_PX       128u
+#define G21_PCF_SPAN         1.5f /* the coordinate runs from -0.25 to 1.25 */
+#define G21_PCF_START        -0.25f
+#define G21_PCF_STEPS        32u  /* the depths are (n + 0.5) / 32 */
+#define G21_PCF_HALF_STEP    0.5f
+#define G21_PCF_ROW_MUL      4099u
+#define G21_PCF_HASH         2654435761u
+#define G21_PCF_HASH_SHIFT   8
+#define G21_PCF_TOL          3.0f /* of 255 */
+#define G21_PCF_FRAC_LO      8.0f /* a result between these is a fraction */
+#define G21_PCF_FRAC_HI      247.0f
+#define G21_PCF_EDGE         (1.0f / 64.0f) /* texels: nearer to a texel's edge either one is the nearest */
+#define G21_PCF_DEPTH_TOL    1e-4f
+#define G21_PCF_U32_ONE      4294967295.0
+#define G21_PCF_TRI_VERTS    6u /* a texel's two triangles */
+#define G21_PCF_POS          3u
+#define G21_PCF_TAPS         4u
+#define G21_PCF_SRCS         2u
+#define G21_PCF_WRAPS        2u /* di_wrap's clamp and repeat */
+#define G21_PCF_FILTERS      2u
+#define G21_GL_UNSET         (-1)
+
+static const float pcf_ref[] = {0.25f, 0.5f, 0.625f, 0.8125f};
+static const unsigned pcf_func[] = {3, 4, 1, 6}; /* di_func's lequal, greater, less, gequal */
+static const char *const pcf_src[G21_PCF_SRCS] = {"rendered", "uploaded"};
+
+#define G21_PCF_REFS  (sizeof(pcf_ref) / sizeof(pcf_ref[0]))
+#define G21_PCF_FUNCS (sizeof(pcf_func) / sizeof(pcf_func[0]))
+
+/* texel (x, y)'s depth */
+static float
+pcf_depth(unsigned x, unsigned y)
+{
+   unsigned k = (y * G21_PCF_ROW_MUL + x) * G21_PCF_HASH;
+
+   return ((k >> G21_PCF_HASH_SHIFT) % G21_PCF_STEPS + G21_PCF_HALF_STEP) / G21_PCF_STEPS;
+}
+
+static GLuint
+pcf_link(const char *vs, const char *fs)
+{
+   GLuint p = p_glCreateProgram();
+   GLint ok = 0;
+   char log[512];
+
+   p_glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+   p_glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+   p_glBindAttribLocation(p, 0, "pos");
+   p_glBindAttribLocation(p, 1, "nrm");
+   p_glLinkProgram(p);
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      p_glGetProgramInfoLog(p, sizeof(log), NULL, log);
+      printf("link: %s\n", log);
+      return 0;
+   }
+   return p;
+}
+
+/* a framebuffer of a depth texture alone; OpenGL ES has no draw buffer to turn off */
+static GLuint
+pcf_depth_fbo(GLuint t, int es)
+{
+   GLuint f;
+
+   if (!es)
+      return zr_framebuffer(t, 1);
+   p_glGenFramebuffers(1, &f);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, f);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, t, 0);
+   if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      printf("pcf: no framebuffer of a depth texture\n");
+      return 0;
+   }
+   return f;
+}
+
+/* every texel's depth drawn as two triangles of its own, the depth test passing everything */
+static void
+pcf_render(GLuint fbo, GLuint p, unsigned w, unsigned h)
+{
+   float *v = malloc(sizeof(float) * w * h * G21_PCF_TRI_VERTS * G21_PCF_POS), *o = v;
+   static const unsigned corner[G21_PCF_TRI_VERTS][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
+
+   if (!v)
+      return;
+   for (unsigned y = 0; y < h; y++) {
+      for (unsigned x = 0; x < w; x++) {
+         for (unsigned k = 0; k < G21_PCF_TRI_VERTS; k++) {
+            *o++ = 2.0f * (x + corner[k][0]) / w - 1.0f;
+            *o++ = 2.0f * (y + corner[k][1]) / h - 1.0f;
+            *o++ = 2.0f * pcf_depth(x, y) - 1.0f;
+         }
+      }
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glViewport(0, 0, w, h);
+   p_glUseProgram(p);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_ALWAYS);
+   p_glVertexAttribPointer(0, G21_PCF_POS, GL_FLOAT, GL_FALSE, 0, v);
+   p_glEnableVertexAttribArray(0);
+   p_glDrawArrays(GL_TRIANGLES, 0, w * h * G21_PCF_TRI_VERTS);
+   p_glDisableVertexAttribArray(0);
+   p_glDepthFunc(GL_LESS);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glFinish();
+   free(v);
+}
+
+/* what one draw's pixels are: the counts of those right as the filter, as the nearest, within the four
+ * compares, those whose four compares differ, and those that are a fraction */
+struct pcf_tally {
+   unsigned filtered, nearest, within, mixed, frac;
+};
+
+static struct pcf_tally
+pcf_check(const unsigned char *px, const float *depth, unsigned w, unsigned h, unsigned wrap, unsigned func,
+          float ref, const char *what)
+{
+   const unsigned size[2] = {w, h};
+   struct pcf_tally t = {0};
+   int first = 1;
+
+   for (unsigned i = 0; i < G21_PCF_OUT_PX * G21_PCF_OUT_PX; i++) {
+      const unsigned at[2] = {i % G21_PCF_OUT_PX, i / G21_PCF_OUT_PX};
+      const float red = px[i * G21_CHANNELS];
+      float c[2], lo = 1.0f, hi = 0.0f, sum = 0.0f;
+      int near = 0;
+
+      for (unsigned a = 0; a < 2; a++)
+         c[a] = ((at[a] + 0.5f) / G21_PCF_OUT_PX * G21_PCF_SPAN + G21_PCF_START) * size[a];
+      const float bx = floorf(c[0] - 0.5f), by = floorf(c[1] - 0.5f);
+      const float f[2] = {c[0] - 0.5f - bx, c[1] - 0.5f - by};
+
+      for (unsigned k = 0; k < G21_PCF_TAPS; k++) {
+         const float d = depth[di_texel((int)by + (k >> 1), h, wrap) * w + di_texel((int)bx + (k & 1), w, wrap)];
+         const float r = di_compare(func, ref, d);
+
+         sum += r * (k & 1 ? f[0] : 1 - f[0]) * (k >> 1 ? f[1] : 1 - f[1]);
+         lo = fminf(lo, r);
+         hi = fmaxf(hi, r);
+      }
+      for (unsigned k = 0; k < G21_PCF_TAPS && !near; k++) {
+         const int x = (int)floorf(c[0] + (k & 1 ? G21_PCF_EDGE : -G21_PCF_EDGE));
+         const int y = (int)floorf(c[1] + (k >> 1 ? G21_PCF_EDGE : -G21_PCF_EDGE));
+
+         near = fabsf(red - 255.0f * di_compare(func, ref, depth[di_texel(y, h, wrap) * w + di_texel(x, w, wrap)])) <=
+                G21_PCF_TOL;
+      }
+      const int filtered = fabsf(red - 255.0f * sum) <= G21_PCF_TOL;
+
+      t.filtered += filtered;
+      t.nearest += near;
+      t.within += red >= 255.0f * lo - G21_PCF_TOL && red <= 255.0f * hi + G21_PCF_TOL;
+      t.mixed += lo != hi;
+      t.frac += red > G21_PCF_FRAC_LO && red < G21_PCF_FRAC_HI;
+      if (first && !filtered && !near && what) {
+         printf("pcf %s: pixel %u, %u (texels %.3f, %.3f): %g, the filter's %.1f, compares %g to %g\n", what,
+                at[0], at[1], c[0], c[1], red, 255.0f * sum, 255.0f * lo, 255.0f * hi);
+         first = 0;
+      }
+   }
+   return t;
+}
+
+static int
+case_pcf(unsigned w, unsigned h, int es)
+{
+   const char *e = getenv("SGX_DEPTH_PCF"), *one = getenv("G21_PCF");
+   const int want = e ? atoi(e) != 0 : G21_GL_UNSET; /* LINEAR: 1 the filter, 0 the nearest, unset either */
+   const unsigned all = G21_PCF_OUT_PX * G21_PCF_OUT_PX;
+   char fs[1024];
+   const char *vs = es ? "attribute vec2 pos;\nvarying vec2 uv;\n"
+                         "void main() { uv = pos * 0.5 + 0.5; gl_Position = vec4(pos, 0.0, 1.0); }\n"
+                       : "#version 120\nattribute vec2 pos;\nvarying vec2 uv;\n"
+                         "void main() { uv = pos * 0.5 + 0.5; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+   const char *zvs = es ? "attribute vec3 pos;\nvoid main() { gl_Position = vec4(pos, 1.0); }\n"
+                        : "#version 120\nattribute vec3 pos;\nvoid main() { gl_Position = vec4(pos, 1.0); }\n";
+   const char *zfs = es ? "precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }\n"
+                        : "#version 120\nvoid main() { gl_FragColor = vec4(1.0); }\n";
+   GLuint p, zp, tex[G21_PCF_SRCS], dfbo, ofbo;
+   unsigned char *px = malloc(all * G21_CHANNELS);
+   float *d = malloc(w * h * sizeof(*d));
+   unsigned *u = malloc(w * h * sizeof(*u)), draws = 0, wrong = 0;
+   int s[5] = {0};
+
+   snprintf(fs, sizeof(fs),
+            "%s"
+            "uniform sampler2DShadow s;\nuniform float ref;\nvarying vec2 uv;\n"
+            "void main() {\n   vec2 st = uv * %.4f + %.4f;\n   float d = %s;\n"
+            "   gl_FragColor = vec4(d, 0.0, 0.0, 1.0);\n}\n",
+            es ? "#extension GL_EXT_shadow_samplers : require\nprecision highp float;\nprecision mediump sampler2DShadow;\n" : "#version 120\n",
+            G21_PCF_SPAN, G21_PCF_START, es ? "shadow2DEXT(s, vec3(st, ref))" : "shadow2D(s, vec3(st, ref)).r");
+   if (es && (!p_glGetString(GL_EXTENSIONS) || !strstr((const char *)p_glGetString(GL_EXTENSIONS), "GL_EXT_shadow_samplers"))) {
+      printf("pcf: no GL_EXT_shadow_samplers\n");
+      return 0;
+   }
+   p = pcf_link(vs, fs);
+   zp = pcf_link(zvs, zfs);
+   if (!p || !zp || !px || !d || !u)
+      return 0;
+   for (unsigned y = 0; y < h; y++)
+      for (unsigned x = 0; x < w; x++) {
+         d[y * w + x] = pcf_depth(x, y);
+         u[y * w + x] = (unsigned)(d[y * w + x] * G21_PCF_U32_ONE);
+      }
+   tex[0] = zr_texture(es ? GL_DEPTH_COMPONENT : GL_DEPTH_COMPONENT24, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+   tex[1] = zr_texture(es ? GL_DEPTH_COMPONENT : GL_DEPTH_COMPONENT24, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, u);
+   ofbo = zr_framebuffer(zr_texture(GL_RGBA, G21_PCF_OUT_PX, G21_PCF_OUT_PX, GL_RGBA, GL_UNSIGNED_BYTE, NULL), 0);
+   dfbo = pcf_depth_fbo(tex[0], es);
+   if (!dfbo || !ofbo)
+      return 0;
+   p_glBindTexture(GL_TEXTURE_2D, tex[0]);
+   pcf_render(dfbo, zp, w, h);
+   if (!es) {
+      /* (what the render stored; a read-back changes where the driver has it, so it is drawn again) */
+      float *got = malloc(w * h * sizeof(*got));
+      unsigned off = 0;
+
+      if (!got)
+         return 0;
+      p_glBindFramebuffer(GL_FRAMEBUFFER, dfbo);
+      p_glReadPixels(0, 0, w, h, GL_DEPTH_COMPONENT, GL_FLOAT, got);
+      for (unsigned i = 0; i < w * h; i++)
+         off += !(fabsf(got[i] - d[i]) <= G21_PCF_DEPTH_TOL);
+      printf("pcf %ux%u: the render stored %u of %u depths wrong\n", w, h, off, w * h);
+      bad_cells += off != 0;
+      free(got);
+      pcf_render(dfbo, zp, w, h);
+   }
+   for (unsigned src = 0; src < G21_PCF_SRCS; src++) {
+      unsigned lin[3] = {0}; /* LINEAR draws read as the filter, as the nearest, as neither */
+      unsigned mixed = 0, frac = 0;
+
+      for (unsigned i = 0; i < G21_PCF_WRAPS * G21_PCF_FILTERS * G21_PCF_FUNCS * G21_PCF_REFS; i++) {
+         unsigned wrap = i % G21_PCF_WRAPS, filter = i / G21_PCF_WRAPS % G21_PCF_FILTERS;
+         unsigned fn = i / (G21_PCF_WRAPS * G21_PCF_FILTERS) % G21_PCF_FUNCS;
+         unsigned r = i / (G21_PCF_WRAPS * G21_PCF_FILTERS * G21_PCF_FUNCS);
+         char what[160];
+
+         if (one) {
+            if (sscanf(one, "%d %d %d %d %d", &s[0], &s[1], &s[2], &s[3], &s[4]) != 5 || i ||
+                (unsigned)s[0] != src)
+               break;
+            wrap = s[1], filter = s[2], fn = s[3], r = s[4];
+         }
+         p_glBindTexture(GL_TEXTURE_2D, tex[src]);
+         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, di_wrap[wrap].e);
+         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, di_wrap[wrap].e);
+         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, di_filter[filter].e);
+         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, di_filter[filter].e);
+         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_R_TO_TEXTURE);
+         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, di_func[pcf_func[fn]].e);
+         p_glUseProgram(p);
+         p_glUniform1f(p_glGetUniformLocation(p, "ref"), pcf_ref[r]);
+         zr_draw(ofbo, G21_PCF_OUT_PX, G21_PCF_OUT_PX, p);
+         p_glReadPixels(0, 0, G21_PCF_OUT_PX, G21_PCF_OUT_PX, GL_RGBA, GL_UNSIGNED_BYTE, px);
+         draws++;
+         snprintf(what, sizeof(what), "%s%s %ux%u %s %s %s %.4f", es ? "es " : "", pcf_src[src], w, h,
+                  di_wrap[wrap].name, di_filter[filter].name, di_func[pcf_func[fn]].name, pcf_ref[r]);
+         const struct pcf_tally t = pcf_check(px, d, w, h, wrap, pcf_func[fn], pcf_ref[r], what);
+         int bad;
+
+         mixed += t.mixed;
+         frac += t.frac;
+         if (filter) {
+            const int is_f = t.filtered == all, is_n = t.nearest == all;
+
+            lin[is_f ? 0 : is_n ? 1 : 2]++;
+            bad = t.within != all || (want == 1 && !is_f) || (want == 0 && !is_n) || (!is_f && !is_n);
+         } else {
+            bad = t.nearest != all;
+         }
+         if (bad) {
+            printf("pcf %s: wrong: %u of %u pixels the filter's, %u the nearest's, %u within the compares\n", what,
+                   t.filtered, all, t.nearest, t.within);
+            wrong++;
+         }
+      }
+      printf("pcf %s%s %ux%u: LINEAR read as the 2 x 2 filter in %u draws, as the nearest texel in %u, neither in %u; "
+             "%u pixels of four different compares, %u fractions\n",
+             es ? "es " : "", pcf_src[src], w, h, lin[0], lin[1], lin[2], mixed, frac);
+   }
+   printf("pcf %s%ux%u: %u of %u draws wrong\n", es ? "es " : "", w, h, wrong, draws);
+   bad_cells += wrong;
+   free(px), free(d), free(u);
+   return 1;
+}
+
+/* pcftimeWxH: the time of a full W x H draw, waited for, over a rendered W x H depth texture (a sloped plane):
+ * no read, a plain depth read NEAREST and LINEAR, a compare NEAREST and LINEAR, and a projected compare
+ * LINEAR. What they draw means nothing; never fails */
+#define G21_PT_FRAMES 60u
+#define G21_PT_WARMUP 5u
+#define G21_PT_PROGRAMS 4u
+
+static int
+case_pcftime(unsigned w, unsigned h)
+{
+   static const char *const body[G21_PT_PROGRAMS] = {
+      "uniform sampler2D s;\nvarying vec2 uv;\nvoid main() { gl_FragColor = vec4(uv, uv); }\n",
+      "uniform sampler2D s;\nvarying vec2 uv;\nvoid main() { gl_FragColor = texture2D(s, uv); }\n",
+      "uniform sampler2DShadow s;\nvarying vec2 uv;\n"
+      "void main() { gl_FragColor = shadow2D(s, vec3(uv, 0.5)); }\n",
+      "uniform sampler2DShadow s;\nvarying vec2 uv;\n"
+      "void main() { gl_FragColor = shadow2DProj(s, vec4(uv, 0.5, 1.0) * 2.0); }\n",
+   };
+   static const struct {
+      const char *name;
+      unsigned prog;
+      int filter, compare;
+   } t[] = {
+      {"no read", 0, 0, 0},
+      {"depth read nearest", 1, 0, 0},
+      {"depth read linear", 1, 1, 0},
+      {"compare nearest", 2, 0, 1},
+      {"compare linear", 2, 1, 1},
+      {"projected compare nearest", 3, 0, 1},
+      {"projected compare linear", 3, 1, 1},
+   };
+   const char *in = getenv("SGX_DEPTH_INPLACE"), *e = getenv("SGX_DEPTH_PCF");
+   const struct zr_size z = zr_size(w, h, G21_ZR_BLOCK_TEXELS);
+   GLuint p[G21_PT_PROGRAMS];
+   GLuint depth = zr_texture(GL_DEPTH_COMPONENT24, w, h, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+   GLuint dfbo = zr_framebuffer(depth, 1);
+   GLuint ofbo = zr_framebuffer(zr_texture(GL_RGBA, w, h, GL_RGBA, GL_UNSIGNED_BYTE, NULL), 0);
+
+   if (!dfbo || !ofbo)
+      return 0;
+   for (unsigned i = 0; i < G21_PT_PROGRAMS; i++) {
+      char fs[512];
+
+      snprintf(fs, sizeof(fs), "#version 120\n%s", body[i]);
+      if (!(p[i] = program(fs)))
+         return 0;
+   }
+   p_glBindTexture(GL_TEXTURE_2D, depth);
+   zr_plane(dfbo, &z, 0);
+   for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+      struct timespec a, b;
+
+      p_glBindTexture(GL_TEXTURE_2D, depth);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, di_filter[t[i].filter].e);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, di_filter[t[i].filter].e);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, t[i].compare ? GL_COMPARE_R_TO_TEXTURE : GL_NONE);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+      for (unsigned f = 0; f < G21_PT_WARMUP + G21_PT_FRAMES; f++) {
+         if (f == G21_PT_WARMUP)
+            clock_gettime(CLOCK_MONOTONIC, &a);
+         zr_draw(ofbo, w, h, p[t[i].prog]);
+         p_glFinish();
+      }
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      printf("pcftime %s pcf=%s %ux%u: %s: %.2f ms a frame\n", in && !atoi(in) ? "copy" : "in place", e ? e : "-", w, h,
+             t[i].name, ((b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) * 1e-6) / G21_PT_FRAMES);
+   }
+   return 1;
+}
+
+/* pcfscene, pcfsceneN: a shadow-mapped scene, frames of a depth pass into an N x N depth texture (1024) from
+ * a light and a lit pass of 800 x 600 that samples it with shadow2DProj, compare NEAREST then LINEAR, a frame
+ * waited for. Prints the time of a whole frame and how much of the picture is lit. Fails if a frame's picture
+ * differs from the first one's, or NEAREST's and LINEAR's lit parts differ by more than a little */
+#define G21_PS_MAP         1024u
+#define G21_PS_W           800u
+#define G21_PS_H           600u
+#define G21_PS_FRAMES      60u
+#define G21_PS_WARMUP      5u
+#define G21_PS_GRID        3      /* boxes a side */
+#define G21_PS_BOX_STEP    2.0f   /* apart */
+#define G21_PS_BOX_HALF    0.4f
+#define G21_PS_BOX_TALL    0.6f   /* the first box's height, and how much each next one adds */
+#define G21_PS_BOX_RISE    0.1f
+#define G21_PS_GROUND      4.0f   /* the ground's half side */
+#define G21_PS_FACES       6u
+#define G21_PS_FACE_VERTS  6u
+#define G21_PS_VERT_FLOATS 6u     /* position, normal */
+#define G21_PS_LIGHT_FAR   8.0f   /* the light's distance from the middle */
+#define G21_PS_LIGHT_HALF  6.0f   /* its box's half side */
+#define G21_PS_LIGHT_NEAR  1.0f
+#define G21_PS_LIGHT_DEPTH 16.0f
+#define G21_PS_FOVY_DEG    45.0f
+#define G21_PS_CAM_NEAR    1.0f
+#define G21_PS_CAM_FAR     30.0f
+#define G21_PS_CAM_UP      6.0f
+#define G21_PS_CAM_BACK    9.0f
+#define G21_PS_LIT_TOL     0.02f  /* of the picture: NEAREST against LINEAR */
+#define G21_PS_LIT_MIN     0.1f
+#define G21_PS_LIT_MAX     0.95f
+#define G21_PS_DEG_TO_RAD  0.017453292519943295
+#define G21_MAT            16
+
+static const float ps_light_dir[3] = {0.5f, 1.0f, 0.3f};
+
+/* column-major: r = a b */
+static void
+ps_mul(float *r, const float *a, const float *b)
+{
+   float t[G21_MAT];
+
+   for (unsigned c = 0; c < 4; c++)
+      for (unsigned i = 0; i < 4; i++) {
+         t[c * 4 + i] = 0.0f;
+         for (unsigned k = 0; k < 4; k++)
+            t[c * 4 + i] += a[k * 4 + i] * b[c * 4 + k];
+      }
+   memcpy(r, t, sizeof(t));
+}
+
+static void
+ps_norm(float *v)
+{
+   const float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+
+   v[0] /= l, v[1] /= l, v[2] /= l;
+}
+
+static void
+ps_look(float *m, const float eye[3], const float up_in[3])
+{
+   float f[3] = {-eye[0], -eye[1], -eye[2]}, up[3] = {up_in[0], up_in[1], up_in[2]}, s[3], u[3];
+
+   ps_norm(f);
+   s[0] = f[1] * up[2] - f[2] * up[1], s[1] = f[2] * up[0] - f[0] * up[2], s[2] = f[0] * up[1] - f[1] * up[0];
+   ps_norm(s);
+   u[0] = s[1] * f[2] - s[2] * f[1], u[1] = s[2] * f[0] - s[0] * f[2], u[2] = s[0] * f[1] - s[1] * f[0];
+   memset(m, 0, sizeof(float) * G21_MAT);
+   for (unsigned i = 0; i < 3; i++) {
+      m[i * 4 + 0] = s[i];
+      m[i * 4 + 1] = u[i];
+      m[i * 4 + 2] = -f[i];
+   }
+   m[12] = -(s[0] * eye[0] + s[1] * eye[1] + s[2] * eye[2]);
+   m[13] = -(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]);
+   m[14] = f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2];
+   m[15] = 1.0f;
+}
+
+/* a box of half sides hx, hy, hz at (x, y, z) into v: its six faces, each two triangles */
+static float *
+ps_box(float *v, float x, float y, float z, float hx, float hy, float hz)
+{
+   static const float n[G21_PS_FACES][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+   static const float q[G21_PS_FACE_VERTS][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
+
+   for (unsigned f = 0; f < G21_PS_FACES; f++) {
+      const unsigned a = f / 2, b = (a + 1) % 3, c = (a + 2) % 3;
+
+      for (unsigned k = 0; k < G21_PS_FACE_VERTS; k++) {
+         float p[3];
+
+         p[a] = n[f][a];
+         p[b] = q[k][0];
+         p[c] = q[k][1];
+         *v++ = x + p[0] * hx, *v++ = y + p[1] * hy, *v++ = z + p[2] * hz;
+         *v++ = n[f][0], *v++ = n[f][1], *v++ = n[f][2];
+      }
+   }
+   return v;
+}
+
+/* the picture's mean red, 0 to 1, and whether it is the same as before (before NULL: kept) */
+static float
+ps_lit(unsigned char *px, unsigned char *before, unsigned *changed)
+{
+   unsigned long sum = 0;
+
+   p_glReadPixels(0, 0, G21_PS_W, G21_PS_H, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (unsigned i = 0; i < G21_PS_W * G21_PS_H; i++) {
+      sum += px[i * G21_CHANNELS];
+      if (before)
+         *changed += px[i * G21_CHANNELS] != before[i * G21_CHANNELS];
+   }
+   return sum / 255.0f / (G21_PS_W * G21_PS_H);
+}
+
+static int
+case_pcfscene(unsigned n)
+{
+   const unsigned boxes = G21_PS_GRID * G21_PS_GRID;
+   const unsigned verts = (boxes + 1) * G21_PS_FACES * G21_PS_FACE_VERTS;
+   float *v = malloc(sizeof(float) * verts * G21_PS_VERT_FLOATS), *o = v;
+   unsigned char *px = malloc(G21_PS_W * G21_PS_H * G21_CHANNELS), *first = malloc(G21_PS_W * G21_PS_H * G21_CHANNELS);
+   float light[G21_MAT], lproj[G21_MAT] = {0}, cam[G21_MAT], cproj[G21_MAT] = {0}, lvp[G21_MAT], cvp[G21_MAT];
+   float bias[G21_MAT] = {0.5f, 0, 0, 0, 0, 0.5f, 0, 0, 0, 0, 0.5f, 0, 0.5f, 0.5f, 0.5f, 1.0f}, tex[G21_MAT];
+   float ldir[3] = {ps_light_dir[0], ps_light_dir[1], ps_light_dir[2]}, leye[3];
+   static const float up[3] = {0, 1, 0};
+   const float ceye[3] = {0, G21_PS_CAM_UP, G21_PS_CAM_BACK};
+   float lit[2] = {0};
+   char fs[1024];
+   GLuint zp, lp, depth, dfbo, ofbo, rb;
+   int ok = 1;
+
+   if (!v || !px || !first)
+      return 0;
+   /* the ground, a flat box, and the boxes on it */
+   o = ps_box(o, 0, -G21_PS_BOX_HALF / 4, 0, G21_PS_GROUND, G21_PS_BOX_HALF / 4, G21_PS_GROUND);
+   for (unsigned b = 0; b < boxes; b++) {
+      const float tall = G21_PS_BOX_TALL + G21_PS_BOX_RISE * b;
+
+      o = ps_box(o, ((int)(b % G21_PS_GRID) - 1) * G21_PS_BOX_STEP, tall / 2,
+                 ((int)(b / G21_PS_GRID) - 1) * G21_PS_BOX_STEP, G21_PS_BOX_HALF, tall / 2, G21_PS_BOX_HALF);
+   }
+   ps_norm(ldir);
+   for (unsigned i = 0; i < 3; i++)
+      leye[i] = ldir[i] * G21_PS_LIGHT_FAR;
+   ps_look(light, leye, up);
+   lproj[0] = lproj[5] = 1.0f / G21_PS_LIGHT_HALF;
+   lproj[10] = -2.0f / (G21_PS_LIGHT_DEPTH - G21_PS_LIGHT_NEAR);
+   lproj[14] = -(G21_PS_LIGHT_DEPTH + G21_PS_LIGHT_NEAR) / (G21_PS_LIGHT_DEPTH - G21_PS_LIGHT_NEAR);
+   lproj[15] = 1.0f;
+   ps_mul(lvp, lproj, light);
+   ps_mul(tex, bias, lvp);
+   ps_look(cam, ceye, up);
+   {
+      const float f = 1.0f / tanf(G21_PS_FOVY_DEG * G21_PS_DEG_TO_RAD / 2);
+
+      cproj[0] = f * G21_PS_H / G21_PS_W;
+      cproj[5] = f;
+      cproj[10] = (G21_PS_CAM_FAR + G21_PS_CAM_NEAR) / (G21_PS_CAM_NEAR - G21_PS_CAM_FAR);
+      cproj[11] = -1.0f;
+      cproj[14] = 2.0f * G21_PS_CAM_FAR * G21_PS_CAM_NEAR / (G21_PS_CAM_NEAR - G21_PS_CAM_FAR);
+   }
+   ps_mul(cvp, cproj, cam);
+   zp = pcf_link("#version 120\nuniform mat4 mvp;\nattribute vec3 pos;\n"
+                 "void main() { gl_Position = mvp * vec4(pos, 1.0); }\n",
+                 "#version 120\nvoid main() { gl_FragColor = vec4(1.0); }\n");
+   snprintf(fs, sizeof(fs),
+            "#version 120\nuniform sampler2DShadow s;\nvarying vec4 lp;\nvarying float lit;\n"
+            "void main() {\n"
+            "   float sh = shadow2DProj(s, lp - vec4(0.0, 0.0, 0.004 * lp.w, 0.0)).r;\n"
+            "   gl_FragColor = vec4(vec3(0.2 + 0.8 * lit * sh), 1.0);\n}\n");
+   lp = pcf_link("#version 120\nuniform mat4 mvp, light;\nuniform vec4 dir;\nattribute vec3 pos;\nattribute vec3 nrm;\n"
+                 "varying vec4 lp;\nvarying float lit;\n"
+                 "void main() {\n   lp = light * vec4(pos, 1.0);\n   lit = max(dot(nrm, dir.xyz), 0.0);\n"
+                 "   gl_Position = mvp * vec4(pos, 1.0);\n}\n",
+                 fs);
+   depth = zr_texture(GL_DEPTH_COMPONENT24, n, n, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+   dfbo = zr_framebuffer(depth, 1);
+   ofbo = zr_framebuffer(zr_texture(GL_RGBA, G21_PS_W, G21_PS_H, GL_RGBA, GL_UNSIGNED_BYTE, NULL), 0);
+   if (!zp || !lp || !dfbo || !ofbo)
+      return 0;
+   p_glGenRenderbuffers(1, &rb);
+   p_glBindRenderbuffer(GL_RENDERBUFFER, rb);
+   p_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, G21_PS_W, G21_PS_H);
+   p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb);
+   if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      printf("pcfscene: no framebuffer of colour and depth\n");
+      return 0;
+   }
+   p_glUseProgram(zp);
+   p_glUniformMatrix4fv(p_glGetUniformLocation(zp, "mvp"), 1, GL_FALSE, lvp);
+   p_glUseProgram(lp);
+   p_glUniformMatrix4fv(p_glGetUniformLocation(lp, "mvp"), 1, GL_FALSE, cvp);
+   p_glUniformMatrix4fv(p_glGetUniformLocation(lp, "light"), 1, GL_FALSE, tex);
+   p_glUniform4f(p_glGetUniformLocation(lp, "dir"), ldir[0], ldir[1], ldir[2], 0.0f);
+   p_glUniform1i(p_glGetUniformLocation(lp, "s"), 0);
+   p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(float) * G21_PS_VERT_FLOATS, v);
+   p_glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(float) * G21_PS_VERT_FLOATS, v + 3);
+   p_glEnableVertexAttribArray(0);
+   p_glEnableVertexAttribArray(1);
+   for (unsigned filter = 0; filter < G21_PCF_FILTERS; filter++) {
+      struct timespec a, b;
+      unsigned changed = 0;
+
+      p_glBindTexture(GL_TEXTURE_2D, depth);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, di_filter[filter].e);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, di_filter[filter].e);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_R_TO_TEXTURE);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+      for (unsigned f = 0; f < G21_PS_WARMUP + G21_PS_FRAMES; f++) {
+         if (f == G21_PS_WARMUP)
+            clock_gettime(CLOCK_MONOTONIC, &a);
+         p_glEnable(GL_DEPTH_TEST);
+         p_glDepthFunc(GL_LESS);
+         p_glBindFramebuffer(GL_FRAMEBUFFER, dfbo);
+         p_glViewport(0, 0, n, n);
+         p_glClear(GL_DEPTH_BUFFER_BIT);
+         p_glUseProgram(zp);
+         p_glDrawArrays(GL_TRIANGLES, 0, verts);
+         p_glBindFramebuffer(GL_FRAMEBUFFER, ofbo);
+         p_glViewport(0, 0, G21_PS_W, G21_PS_H);
+         p_glClearColor(0, 0, 0, 1);
+         p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+         p_glUseProgram(lp);
+         p_glDrawArrays(GL_TRIANGLES, 0, verts);
+         p_glFinish();
+      }
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      p_glDisable(GL_DEPTH_TEST);
+      lit[filter] = ps_lit(px, NULL, NULL);
+      printf("pcfscene %u: compare %s: %.2f ms a frame, %.4f of the picture lit\n", n, di_filter[filter].name,
+             ((b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) * 1e-6) / G21_PS_FRAMES, lit[filter]);
+      /* (one more frame, the same picture) */
+      memcpy(first, px, G21_PS_W * G21_PS_H * G21_CHANNELS);
+      p_glEnable(GL_DEPTH_TEST);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, dfbo);
+      p_glViewport(0, 0, n, n);
+      p_glClear(GL_DEPTH_BUFFER_BIT);
+      p_glUseProgram(zp);
+      p_glDrawArrays(GL_TRIANGLES, 0, verts);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, ofbo);
+      p_glViewport(0, 0, G21_PS_W, G21_PS_H);
+      p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      p_glUseProgram(lp);
+      p_glDrawArrays(GL_TRIANGLES, 0, verts);
+      p_glDisable(GL_DEPTH_TEST);
+      ps_lit(px, first, &changed);
+      if (changed) {
+         printf("pcfscene %u: compare %s: %u pixels differ from the frame before\n", n, di_filter[filter].name, changed);
+         ok = 0;
+      }
+   }
+   p_glDisableVertexAttribArray(0);
+   p_glDisableVertexAttribArray(1);
+   if (fabsf(lit[0] - lit[1]) > G21_PS_LIT_TOL || lit[0] < G21_PS_LIT_MIN || lit[0] > G21_PS_LIT_MAX) {
+      printf("pcfscene %u: lit %.4f nearest, %.4f linear\n", n, lit[0], lit[1]);
+      ok = 0;
+   }
+   bad_cells += !ok;
+   free(v), free(px), free(first);
+   return 1;
+}
 int
 main(int argc, char **argv)
 {
@@ -5697,7 +6341,7 @@ main(int argc, char **argv)
    unsigned w, h;
    GLenum err;
 
-   if (!context(!strcmp(c, "hfloat") || !strncmp(c, "npot", 4)))
+   if (!context(!strcmp(c, "hfloat") || !strncmp(c, "npot", 4) || !strncmp(c, "pcfes", 5)))
       return 2;
    if (!strcmp(c, "version"))
       ran = case_version();
@@ -5741,6 +6385,22 @@ main(int argc, char **argv)
       ran = case_depthin(100, 60) && case_depthin(64, 64) && case_depthin(33, 97);
    else if (!strcmp(c, "depthinsteady"))
       ran = case_depthinsteady();
+   else if (!strcmp(c, "pcf"))
+      ran = case_pcf(G21_PCF_W, G21_PCF_H, 0);
+   else if (!strcmp(c, "pcfes"))
+      ran = case_pcf(G21_PCF_W, G21_PCF_H, 1);
+   else if (sscanf(c, "pcfes%ux%u", &w, &h) == 2 && w && h)
+      ran = case_pcf(w, h, 1);
+   else if (sscanf(c, "pcf%ux%u", &w, &h) == 2 && w && h)
+      ran = case_pcf(w, h, 0);
+   else if (!strcmp(c, "pcftime"))
+      ran = case_pcftime(G21_PS_MAP, G21_PS_MAP);
+   else if (sscanf(c, "pcftime%ux%u", &w, &h) == 2 && w && h)
+      ran = case_pcftime(w, h);
+   else if (!strcmp(c, "pcfscene"))
+      ran = case_pcfscene(G21_PS_MAP);
+   else if (sscanf(c, "pcfscene%u", &w) == 1 && w)
+      ran = case_pcfscene(w);
    else if (!strcmp(c, "keptcoord"))
       ran = case_keptcoord();
    else if (!strcmp(c, "fborows"))
@@ -5842,7 +6502,7 @@ main(int argc, char **argv)
    else {
       fprintf(stderr, "cases: version quads depthtex depthrt miplevel visindex viscost mscost shadow flat zls zlsflat polyoffset pounits query msaa64 msaa256 msaa1024 vtf facing twoside "
                       "hfloat npotseam npotfill costtab wrapcost border logicop rect tex1d grad packed3d rtmip rtcube rtkeep varyings arbtemps attribs uarr21 uarrfs21 uarrmany uarrwild65 uarrdraws skin21 rigid21 pick2 pickfs2 depthonly fborows manydraws edgeflag tex3d polymode alphatest clipplane stipple pointcoord keptcoord zlsread800x600 zlstime800x600 "
-                      "depthin depthin100x60 depthinsteady\n");
+                      "depthin depthin100x60 depthinsteady pcf pcf24x20 pcfes pcfes24x20 pcftime pcftime1024x1024 pcfscene pcfscene1024\n");
       return 2;
    }
    err = p_glGetError();

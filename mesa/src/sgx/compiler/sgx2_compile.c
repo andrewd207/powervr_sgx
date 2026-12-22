@@ -663,6 +663,10 @@ struct s2_ctx {
    /* the block's pair copies (struct s2_copy_cache), oldest first */
    struct s2_copy_cache copies[S2_COPY_CACHE_MAX];
    unsigned n_copies;
+   /* the last derivative's source copy (s2_emit_derivative), good while nothing follows it: its
+    * vreg, and the instruction count just past the derivative (0 none) */
+   struct s2_copy_cache deriv_copy;
+   unsigned deriv_copy_end;
    unsigned n_ins; /* instructions selected so far */
    /* s2_plan_layouts: the register each SSA value's components go to, by def index */
    struct s2_layout *layouts;
@@ -948,6 +952,7 @@ static void
 s2_copy_flush(struct s2_ctx *s)
 {
    s->n_copies = 0;
+   s->deriv_copy_end = 0;
 }
 
 /*
@@ -5429,6 +5434,22 @@ s2_emit_front_face(struct s2_ctx *s, struct s2_val *v)
    v->comp = m.comp;
 }
 
+/* whether the last derivative's source copy (s->deriv_copy) holds x's lanes and nothing was selected
+ * since it (no instruction, label or branch: s2_copy_flush clears it), so its source is unchanged */
+static bool
+s2_deriv_copy_follows(struct s2_ctx *s, const struct s2_ref x[S2_LANES])
+{
+   if (sgx_debug(s->c, SGX_DBG_NO_PAIR_REUSE) || (s->lean & S2_LEAN_NO_REUSE_FLAG) || !s->deriv_copy_end ||
+       s->deriv_copy_end != s->n_ins)
+      return false;
+   for (unsigned l = 0; l < S2_LANES; l++)
+      if (x[l].file != S2_NONE &&
+          (s->deriv_copy.r[l].file == S2_NONE || !s2_ref_equal(&s->deriv_copy.r[l], &x[l])))
+         return false;
+   s->lean_matters |= S2_LEAN_NO_REUSE_FLAG;
+   return true;
+}
+
 /*
  * dFdx and dFdy: class 0x01's sub-ops 3 and 4 with the value in both sources (sgx544-a31.md: exact on
  * a gradient, positive rightwards and downwards). What makes the value runs on the uncovered pixels of
@@ -5459,6 +5480,12 @@ s2_emit_derivative(struct s2_ctx *s, nir_intrinsic_instr *in, struct s2_val *v, 
       for (unsigned l = 0; l < S2_LANES; l++)
          x[l] = lanes & BIT(l) ? s2_src_comp(s, &ls, S2_LANES * g + l) : (struct s2_ref){0};
       const struct s2_copy_cache *e = s2_copy_find(s, x, false, true);
+
+      /* or the derivative just before's, nothing between, when the cache keeps no copy of the
+       * source (an iterated register a dependent read may write later): a dFdx and its dFdy of a
+       * varying */
+      if (!e && s2_deriv_copy_follows(s, x))
+         e = &s->deriv_copy;
       const unsigned t = e ? e->vreg : s2_new_vreg(s, S2_LANES);
 
       for (unsigned l = 0; l < S2_LANES; l++) {
@@ -5469,6 +5496,8 @@ s2_emit_derivative(struct s2_ctx *s, nir_intrinsic_instr *in, struct s2_val *v, 
       if (!e)
          s2_copy_add(s, x, false, t);
       s2_falu_pair(s, y ? SGX2_ISA_OPC_FDSY : SGX2_ISA_OPC_FDSX, &d, S2_LANES * g, lanes, a, b, false);
+      s->deriv_copy = (struct s2_copy_cache){.r = {x[0], x[1]}, .vreg = t};
+      s->deriv_copy_end = s->n_ins;
    }
    v->kind = S2_VAL_V;
    v->n = d.vreg;

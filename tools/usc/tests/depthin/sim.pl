@@ -6,9 +6,11 @@ my ($size, $s, $t, $f, $c, $p, $pcf, @code) = @ARGV;
 my ($w, $h) = split /x/, $size;
 my @size = ($w, $h);
 my @wrap = ($s, $t); # 0 clamp, 1 repeat, 2 mirror
+# the reference and the coordinate's span and start: depthin's, or SIM_REF, SIM_SPAN and SIM_START (the pcf case's); SIM_POINTS coordinates (10)
+my ($BLOCK, $Z24_MAX, $POINTS) = (32, 16777215, $ENV{SIM_POINTS} // 10);
+my ($REF, $SPAN, $START) = ($ENV{SIM_REF} // 0.5, $ENV{SIM_SPAN} // 4, $ENV{SIM_START} // -1.5);
 my $name = join ' ', $size, qw(clamp repeat mirror)[$s, $t], (qw(nearest linear))[$f],
-	$c < 0 ? 'none' : (qw(never less equal lequal greater notequal gequal always))[$c], $p ? 'proj' : 'plain', $pcf ? 'pcf' : 'one';
-my ($BLOCK, $Z24_MAX, $POINTS, $REF) = (32, 16777215, 10, 0.5);
+	$c < 0 ? 'none' : (qw(never less equal lequal greater notequal gequal always))[$c], $p ? 'proj' : 'plain', $pcf ? "pcf$pcf" : 'one', defined $ENV{SIM_REF} ? "ref $REF" : ();
 
 sub f32 { unpack 'f<', pack 'f<', $_[0] }
 sub bits { unpack 'V', pack 'f<', $_[0] }
@@ -82,11 +84,11 @@ my $bad = '';
 for my $n (1 .. $POINTS) {
 	my (@uv, @at, @fr);
 	for my $a (0, 1) {
-		my $i = fl(-1.5 * $size[$a]) + 1 + int rand(4 * $size[$a] - 2);
+		my $i = fl($START * $size[$a]) + 1 + int rand($SPAN * $size[$a] - 2);
 		$i = (0, $size[$a] - 1, -1, $size[$a])[$n - 1] if $n <= 4;
 		$fr[$a] = 0.1 + rand 0.8;
 		$at[$a] = $i;
-		$uv[$a] = (($i + $fr[$a]) / $size[$a] + 1.5) / 4;
+		$uv[$a] = (($i + $fr[$a]) / $size[$a] - $START) / $SPAN;
 	}
 	my $want;
 	if ($pcf && $f) {

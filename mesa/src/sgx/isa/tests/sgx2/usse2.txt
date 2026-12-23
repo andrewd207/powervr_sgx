@@ -2,12 +2,15 @@
 # SPDX-License-Identifier: MIT
 #
 # USSE2 (SGX544, sgx2.xml) in the text notation: "<text> ; <lo> <hi>".
-# The first part is every word docs/porting/cores/usse2-isa.md quotes in
-# full for the classes sgx2.xml describes; "page: <text>" is the page's own
-# text for it, which sgx2_tools_test.py compares with ours after dropping
-# the items the page leaves out ("page-differs:" lines are reported, not
-# failed: the page's text doesn't fit the word). This list lives apart from
-# ../*.txt, which are SGX545 lists.
+# The first part follows the forms docs/porting/cores/usse2-isa.md describes
+# for the classes sgx2.xml covers, each written as text and encoded by
+# sgx2-asm (other registers than the page's where the page gives no text);
+# "page: <text>" is the page's own text for it, which sgx2_tools_test.py
+# compares with ours after dropping the items the page leaves out
+# ("page-differs:" lines are reported, not failed: the page's text doesn't
+# fit the word). "hw:" words ran on the hardware; "constructed" words are
+# built from a field table. This list lives apart from ../*.txt, which are
+# SGX545 lists.
 
 # --- usse2-isa.md: nop and the end candidate ---------------------------------
 nop [nosched]                                  ; 00000000 f8000940 ; page: nop [nosched]
@@ -15,50 +18,57 @@ nop                                            ; 00000000 f8000140 ; page: nop
 nop [end]                                      ; 00000000 f8040140
 
 # --- usse2-isa.md: limm (the immediate's bit positions) ----------------------
-limm r124, #3072 [skipinv]                     ; 0f800c00 fca00000 ; page: limm r124, #3072
-limm r124, #1048576 [skipinv]                  ; 0f900000 fca00000 ; page: limm r124, #1048576
-limm r124, #2097152 [skipinv]                  ; 0f800000 fca00010 ; page: limm r124, #2097152
-limm r124, #4194304 [skipinv]                  ; 0f800000 fca00020 ; page: limm r124, #4194304
-limm r124, #33554432 [skipinv]                 ; 0f800000 fca00100 ; page: limm r124, #33554432
-limm r124, #67108864 [skipinv]                 ; 0f800000 fca01000 ; page: limm r124, #67108864
-limm r124, #1073741824 [skipinv]               ; 0f800000 fca10000 ; page: limm r124, #1073741824
-limm pa26, #4 [skipinv]                        ; 03400004 fca00002 ; page: limm pa26, #4
+limm r124, #3072                               ; 0f800c00 fc200000 ; page: limm r124, #3072
+limm r124, #1048576                            ; 0f900000 fc200000 ; page: limm r124, #1048576
+limm r124, #2097152                            ; 0f800000 fc200010 ; page: limm r124, #2097152
+limm r124, #4194304                            ; 0f800000 fc200020 ; page: limm r124, #4194304
+limm r124, #33554432                           ; 0f800000 fc200100 ; page: limm r124, #33554432
+limm r124, #67108864                           ; 0f800000 fc201000 ; page: limm r124, #67108864
+limm r124, #1073741824                         ; 0f800000 fc210000 ; page: limm r124, #1073741824
+limm pa26, #4                                  ; 03400004 fc200002 ; page: limm pa26, #4
 
 # --- usse2-isa.md: bitwise -----------------------------------------------------
-and o0, pa4, pa0 [skipinv rpt=4]               ; a0000200 50803001 ; page: and o0, pa4, pa0 [rpt=4]
-or o0, pa4, pa0 [skipinv rpt=4]                ; a0000200 50803009 ; page: or o0, pa4, pa0 [rpt=4]
-xor o0, pa4, pa0 [skipinv rpt=4]               ; a0000200 58803001 ; page: xor o0, pa4, pa0 [rpt=4]
-xor.inv o0, pa0, #0 [skipinv rpt=4]            ; a0000000 58813801 ; page: xor.inv o0, pa0, #0 [rpt=4]
-shl o0, pa0, pa4 [skipinv rpt=4]               ; a0000004 60803001 ; page: shl o0, pa0, pa4 [rpt=4]
-shr o0, pa0, pa4 [skipinv rpt=4]               ; a0000004 68803001 ; page: shr o0, pa0, pa4 [rpt=4]
-asr o0, pa0, pa4 [skipinv rpt=4]               ; a0000004 68803009 ; page: asr o0, pa0, pa4 [rpt=4]
-or r0, sa12, #0 [skipinv]                      ; e0000600 50810008 ; page: or r0, sa12, #0
-and o0, sa10, pa0 [skipinv rpt=4]              ; e0000500 50803001 ; page-differs: and o0, sa10, pa0
-and pa0, sa10, pa0 [skipinv]                   ; e0000500 50800002 ; page-differs: and o0, sa10, pa0
+and o0, pa4, pa0 [rpt=4]                       ; a0000200 50003001 ; page: and o0, pa4, pa0 [rpt=4]
+or o0, pa4, pa0 [rpt=4]                        ; a0000200 50003009 ; page: or o0, pa4, pa0 [rpt=4]
+xor o0, pa4, pa0 [rpt=4]                       ; a0000200 58003001 ; page: xor o0, pa4, pa0 [rpt=4]
+xor.inv o0, pa0, #0 [rpt=4]                    ; a0000000 58013801 ; page: xor.inv o0, pa0, #0 [rpt=4]
+shl o0, pa0, pa4 [rpt=4]                       ; a0000004 60003001 ; page: shl o0, pa0, pa4 [rpt=4]
+shr o0, pa0, pa4 [rpt=4]                       ; a0000004 68003001 ; page: shr o0, pa0, pa4 [rpt=4]
+asr o0, pa0, pa4 [rpt=4]                       ; a0000004 68003009 ; page: asr o0, pa0, pa4 [rpt=4]
+or r0, sa12, #0                                ; e0000600 50010008 ; page: or r0, sa12, #0
+and o0, sa10, pa0 [rpt=4]                      ; e0000500 50003001 ; page-differs: and o0, sa10, pa0
+and pa0, sa10, pa0                             ; e0000500 50000002 ; page-differs: and o0, sa10, pa0
 
 # --- usse2-isa.md: imae, ima16, ima32 -----------------------------------------
-imae.sgn pa0, pa1, #16, sa10 [skipinv t2=u32]  ; b000480a a8820886 ; page: imae.sgn pa0, pa1, #16, sa10 [t2=u32]
-imae pa26, pa26, g45, g17 [skipinv nosched t2=u32] ; 5346b6d1 a8c30086 ; page: imae pa26, pa26, g45, g17 [nosched t2=u32]
-imae pa0, r124, pa26, pa0 [skipinv t2=u32]     ; a01f0d00 a8800082 ; page: imae pa0, r124, pa26, pa0 [t2=u32]
+imae.sgn pa0, pa1, #16, sa10 [t2=u32]          ; b000480a a8020886 ; page: imae.sgn pa0, pa1, #16, sa10 [t2=u32]
+imae pa26, pa26, g45, g17 [nosched t2=u32]     ; 5346b6d1 a8430086 ; page: imae pa26, pa26, g45, g17 [nosched t2=u32]
+imae pa0, r124, pa26, pa0 [t2=u32]             ; a01f0d00 a8000082 ; page: imae pa0, r124, pa26, pa0 [t2=u32]
 ima32 pa0, r124, pa10, pa0                     ; a01f0500 d0000002 ; page: ima32 pa0, r124, pa10, pa0
-ima16.sgn idx1, r124, #2, sa10 [skipinv f1=u8] ; b03f010a a08a0842 ; page: ima16.sgn idx1, r124, #2, sa10 [f1=u8]
+ima16.sgn idx1, r124, #2, sa10 [f1=u8]         ; b03f010a a00a0842 ; page: ima16.sgn idx1, r124, #2, sa10 [f1=u8]
+
+# --- skipinv (h23), which the compiler's words set and the page's texts leave out
+and o0, pa8, pa2 [skipinv rpt=2]               ; a0000402 50801001
+ld.a.d r2, sa1, #0 [skipinv]                   ; a0404000 e8870004
+limm r120, #5 [skipinv]                        ; 0f000005 fca00000
+sopwm pa4, pa72, pa74 [skipinv c1=one c2=one]  ; a080244a 9180f802
+testmask.fsub.lt.dword pa8, pa4, pa10 [skipinv nosched h12_15=8] ; a113820a 78c086a2
 
 # --- usse2-isa.md: test and testmask (the page gives the condition) ------------
-testmask.fsub.gt.dword pa0, pa0, pa2 [skipinv nosched h12_15=8] ; a0138002 78c08aa2
-test.fsub.gt p0, pa0, pa6 [skipinv h12_15=12 chan=1]            ; a0038006 4888ca91
-testmask.fsub.ge.dword pa0, pa0, pa2 [skipinv nosched h12_15=8] ; a0138002 78c08922
-test.fsub.ge p0, pa0, pa6 [skipinv h12_15=12 chan=1]            ; a0038006 4888c911
-testmask.fsub.lt.dword pa0, pa0, pa2 [skipinv nosched h12_15=8] ; a0138002 78c086a2
-test.fsub.lt p0, pa0, pa6 [skipinv h12_15=12 chan=1]            ; a0038006 4888c691
-testmask.fsub.le.dword pa0, pa0, pa2 [skipinv nosched h12_15=8] ; a0138002 78c08522
-test.fsub.le p0, pa0, pa6 [skipinv h12_15=12 chan=1]            ; a0038006 4888c511
-testmask.fsub.eq.dword pa0, pa0, pa2 [skipinv nosched h12_15=8] ; a0138002 78c081a2
-test.fsub.eq p0, pa0, pa6 [skipinv h12_15=12 chan=1]            ; a0038006 4888c191
-testmask.fsub.ne.dword pa0, pa0, pa2 [skipinv nosched h12_15=8] ; a0138002 78c082a2
-test.fsub.ne p0, pa0, pa6 [skipinv h12_15=12 chan=1]            ; a0038006 4888c291
-test.and.ne p1, #0, #0 [skipinv]               ; a00c0000 488b0285 ; page: test.and.ne p1, #0, #0
-test.alu02.ge p0, sa5, r0 [skipinv h12_15=8 fmt] ; c0008280 488c8901 ; page: test.alu02.ge p0, sa5, r0
-test.alu02.lt p0, c6, r0 [skipinv h12_15=12 chan=1 fmt] ; 40008300 488ec691 ; page: test.alu02.lt p0, c6, r0
+testmask.fsub.gt.dword pa4, pa2, pa6 [nosched h12_15=8]  ; a0938106 78408aa2
+test.fsub.gt p0, pa2, pa8 [h12_15=12 chan=1]   ; a0038108 4808ca91
+testmask.fsub.ge.dword pa4, pa2, pa6 [nosched h12_15=8]  ; a0938106 78408922
+test.fsub.ge p0, pa2, pa8 [h12_15=12 chan=1]   ; a0038108 4808c911
+testmask.fsub.lt.dword pa4, pa2, pa6 [nosched h12_15=8]  ; a0938106 784086a2
+test.fsub.lt p0, pa2, pa8 [h12_15=12 chan=1]   ; a0038108 4808c691
+testmask.fsub.le.dword pa4, pa2, pa6 [nosched h12_15=8]  ; a0938106 78408522
+test.fsub.le p0, pa2, pa8 [h12_15=12 chan=1]   ; a0038108 4808c511
+testmask.fsub.eq.dword pa4, pa2, pa6 [nosched h12_15=8]  ; a0938106 784081a2
+test.fsub.eq p0, pa2, pa8 [h12_15=12 chan=1]   ; a0038108 4808c191
+testmask.fsub.ne.dword pa4, pa2, pa6 [nosched h12_15=8]  ; a0938106 784082a2
+test.fsub.ne p0, pa2, pa8 [h12_15=12 chan=1]   ; a0038108 4808c291
+test.and.ne p1, #0, #0                         ; a00c0000 480b0285 ; page: test.and.ne p1, #0, #0
+test.alu02.ge p0, sa5, r0 [h12_15=8 fmt]       ; c0008280 480c8901 ; page: test.alu02.ge p0, sa5, r0
+test.alu02.lt p0, c6, r0 [h12_15=12 chan=1 fmt]  ; 40008300 480ec691 ; page: test.alu02.lt p0, c6, r0
 
 # --- usse2-isa.md: branches ------------------------------------------------------
 (p0) br #6                                     ; 00000006 f9000040 ; page: (p0) br #6
@@ -68,13 +78,13 @@ lapc                                           ; 00000000 f8000080 ; page: lapc
 (!p0) br #6 [syncend]                          ; 00000006 fd800040 ; page: (!p0) br #6 [syncend]
 
 # --- usse2-isa.md: loads, stores, fences ----------------------------------------
-st.l.d sa0, sa10, pa0 [skipinv moe rpt=16]     ; e0000500 f0a4f404 ; page: st.l.d sa0, sa10, pa0 [moe rpt=16]
-st.l.d sa0, pa0, pa2 [skipinv moe]             ; a0000002 f0a40404 ; page: st.l.d sa0, pa0, pa2 [moe]
-st.l.d sa1, #32, pa0 [skipinv moe]             ; a0005000 f0a60404 ; page: st.l.d sa1, #32, pa0 [moe]
-ld.l.d pa2, sa0, sa10 [skipinv moe rpt=2]      ; e0400500 e8a51484 ; page: ld.l.d pa2, sa0, sa10 [moe rpt=2]
-ld.l.d pa4, sa0, sa16 [skipinv drc=1 moe rpt=2] ; e0800800 e8a51485 ; page: ld.l.d pa4, sa0, sa16 [drc=1 moe rpt=2]
-ld.a.d r0, sa0, #0 [skipinv]                   ; a0000000 e8870004 ; page: ld.a.d r0, sa0, #0
-ld.a.q r0, sa0, c0 [skipinv rpt=2]             ; 60000000 e8871034 ; page: ld.a.q r0, sa0, c0 [rpt=2]
+st.l.d sa0, sa10, pa0 [moe rpt=16]             ; e0000500 f024f404 ; page: st.l.d sa0, sa10, pa0 [moe rpt=16]
+st.l.d sa0, pa0, pa2 [moe]                     ; a0000002 f0240404 ; page: st.l.d sa0, pa0, pa2 [moe]
+st.l.d sa1, #32, pa0 [moe]                     ; a0005000 f0260404 ; page: st.l.d sa1, #32, pa0 [moe]
+ld.l.d pa2, sa0, sa10 [moe rpt=2]              ; e0400500 e8251484 ; page: ld.l.d pa2, sa0, sa10 [moe rpt=2]
+ld.l.d pa4, sa0, sa16 [drc=1 moe rpt=2]        ; e0800800 e8251485 ; page: ld.l.d pa4, sa0, sa16 [drc=1 moe rpt=2]
+ld.a.d r0, sa0, #0                             ; a0000000 e8070004 ; page: ld.a.d r0, sa0, #0
+ld.a.q r0, sa0, c0 [rpt=2]                     ; 60000000 e8071034 ; page: ld.a.q r0, sa0, c0 [rpt=2]
 wdf                                            ; 00000000 f9200000 ; page: wdf
 wdf [drc=1]                                    ; 00000000 f9200001 ; page: wdf [drc=1]
 
@@ -100,11 +110,11 @@ str #16383, r127
 # what it does is unknown; an event task runs it between emit and nop [end]
 fa440700                                       ; 00000000 fa440700
 
-# --- the discard's two-phase program (the stock-mini session 3 observation) ------
-# phase 0's header (pc 5, four temporaries), the kill, the closing word
-phas.i #5, #1 [wait=1]                         ; 00000005 fa440101
-(p1) atst8 pa0, pa0, sa3, sa4 [end]            ; f0000184 f9340406
-phas.i #0, #0 [end wait=7]                     ; 00000000 fa4c0700
+# --- a two-phase program's words (the discard form the compiler emits) ---------
+# a phase header (pc 3, two temporaries), the predicated kill, the closing word
+phas.i #3, #2 [wait=1]                         ; 00000003 fa440102
+(p1) atst8 pa2, pa0, sa5, sa6 [end]            ; f0400286 f9340406
+phas.i #0, #0 [end wait=5]                     ; 00000000 fa4c0500
 phas.i #262143, #255 [wait=3]                  ; 0003ffff fa4403ff
 atst8 o2, pa1, sa5, sa6                        ; f0404286 f9300005
 
@@ -256,16 +266,16 @@ fmad4 r4.y, r0.p4, i0.p4, i1.p4 [h11=1]        ; 00911100 18b18900 ; hw: r4 kept
 
 # --- usse2-isa.md: class 0x08, the pack and the dot's move ------------------------
 pck o0, r0.xyzw, r2                            ; 001d8002 40800c3d ; hw: o0 = 0x004080ff for r0-r3 = 1.0, 0.5, 0.25, 0.0
-pck pa0, pa0.xyzw, pa2                         ; a01d8002 40800c3e
-pck pa0, pa0.xyzw, pa0 [h9_11=5 h16=1]         ; a01d8000 40810a3e ; mediump
-pck pa0, r120.xyzw, pa0 [h16=1]                ; 201dbc00 40810c3e
+pck pa4, pa8.xyzw, pa10                        ; a09d840a 40800c3e
+pck pa2, pa4.xyzw, pa4 [h9_11=5 h16=1]         ; a05d8204 40810a3e ; mediump
+pck pa2, r116.xyzw, pa2 [h16=1]                ; 205dba02 40810c3e
 movi i0, r0.xyzw, r2                           ; 0f998002 40c00dbc ; hw: i0 = r0-r3, read by the dot (W1)
-movi i0, pa4.xyzw, pa6                         ; af998206 40c00dbc ; i0 = pa4..pa7, dot(a0, a1)
-movi i1, pa12.xyzw, pa14                       ; afb9860e 40c00dbc
-# indexed reads (lab/idx out6): the sources are sa[idx1 + offset] (field 0x30 | offset,
+movi i0, pa8.xyzw, pa10                        ; af99840a 40c00dbc ; i0 = pa4..pa7, dot(a0, a1)
+movi i1, pa16.xyzw, pa18                       ; afb98812 40c00dbc
+# indexed reads, the compiler's form with other registers: the sources are sa[idx1 + offset] (field 0x30 | offset,
 # h17_21=1 and h16 mark them); the assembler takes them as plain pair fields
-movi i0, r100.xyzw, r102 [h16=1 h17_21=1]       ; 0f99b266 40c30dbc ; indexed u[i], one vec4
-pck pa2.xy, r100.xwxx, r100 [l18=0 h7_8=3 h16=1 h17_21=1] ; 00433264 40830d8e ; indexed read in a pack
+movi i0, r104.xyzw, r106 [h16=1 h17_21=1]      ; 0f99b46a 40c30dbc ; indexed u[i], one vec4
+pck pa4.xy, r104.xwxx, r104 [l18=0 h7_8=3 h16=1 h17_21=1]  ; 00833468 40830d8e ; indexed read in a pack
 # constructed: the page gives the low words only; W1's move's high word
 movi i0, r4.xyzw, r2                           ; 0f998202 40c00dbc ; constructed: x,y pair 2, z,w pair 1 (E5)
 movi i0, r4.xyzw, r0                           ; 0f998200 40c00dbc ; constructed: pairs 2 and 0 (E6, E10-E12)
@@ -282,7 +292,7 @@ smp.2d pa2, pa0, sa0                           ; e0400000 e0010484
 # the uniform-coordinate anomaly: the fields sit where the table puts them,
 # the operands do not fit the main program's window (pair 5, pair 10, the
 # state in pa, the lod source the unused pattern for a replace lod)
-smp.2d.lod pa10, pa10, pa0, #0 [skipinv]       ; a1414000 e0810684
+smp.2d.lod pa12, pa12, pa2, #0                 ; a1818080 e0010684
 # the internal register i0 is the coordinate field's 124 (hardware, 2026-12-16);
 # i0 and r124 are the same register and assemble the same cube-coordinate word
 smp.3d r2, r124, sa2                           ; e05f0080 e0010800
@@ -291,49 +301,48 @@ smp.3d pa2, r124, sa2                          ; e05f0080 e0010880
 smp.3d pa2, i0, sa2 == smp.3d pa2, r124, sa2
 
 # --- usse2-isa.md: the lowp classes, "The lowp classes" -----------------------
-# the census words, one op per shader; usse1-fit: every word decodes with the
-# SGX545 tables and no unexplained bit, and the operands match the shader
+# the census forms, one op per shader, re-encoded with other registers; usse1-fit:
+# every form decodes with the SGX545 tables and no unexplained bit
 # (add_l a sopwm add of two varyings, mad_l an fpma of the same three, dp4_l
 # a dot4, mix_l a sop3l with c1=1-s0 c2=s0). SGX545 reads the operands under
 # the C10 format select and prints them .c10 (pa0.c10, pa2.c10); USSE2 has no
-# format control, so the number reads plainly (pa64, pa66) - the flag bit is
+# format control, so the number reads plainly (pa68, pa70) - the flag bit is
 # part of the number here.
-sopwm pa0, pa64, pa66 [skipinv c1=one c2=one]  ; a0002042 9180f802
-sopwm pa0, pa64, pa66 [skipinv c1=s2 c2=zero]  ; a0002042 90807982
-fpma pa0, pa68, pa64, pa66 [skipinv c0=s0 c1=s1 c2=s2 a0=s0a sat] ; a0112042 c8800806
-sop3 pa0, pa64, pa66, sa74 [skipinv c1=1-s2 c2=s0 a=1-s2a] ; b010214a 898071a6
-sopwm pa0, pa64, #0 [skipinv c1=one c2=one cop=max aop=max] ; a0002000 91b1fe02
-dot4 pa0, pa64, pa66 [skipinv a1=zero a2=x3]   ; a0002042 c1800602
-sopwm pa66, pa66, sa74 [skipinv c1=s2 c2=zero] ; b840214a 90807982
-fpma pa0, pa66, pa64, sa76 [skipinv c0=s0 c1=s1 c2=s2 a0=s0a sat] ; b010a04c c8800806
-sop3 pa10, pa76, pa74, pa78 [skipinv c1=one c2=s0 cop=sub a=one aop=sub] ; a153254e 89904226
-lrp1 pa0, pa64, c56, r64 [skipinv l1=zero l2=s2 cs=s0 c1=one c2=zero] ; 40101c40 89a21006
-sop2 pa0, pa0, c56 [skipinv c1=one c2=zero a1=zero a2=one] ; 90000038 81810006 ; page: sop2 pa0, pa0, c56 [c1=one c2=zero a1=zero a2=one]
-sop3 pa64, pa68, pa64, sa74 [skipinv c1=1-s2 c2=s0 a=1-s2a] ; b811204a 898071a6
-sopwm pa0, pa64, #0 [skipinv c1=one c2=zero]   ; a0002000 91817802
-sop3l pa0, pa68, pa66, pa64 [skipinv c1=1-s0 c2=s0 a1=s1a a2=s2a] ; a0112140 89803526
+sopwm pa2, pa68, pa70 [c1=one c2=one]          ; a0402246 9100f802
+sopwm pa2, pa68, pa70 [c1=s2 c2=zero]          ; a0402246 90007982
+fpma pa2, pa72, pa68, pa70 [c0=s0 c1=s1 c2=s2 a0=s0a sat]  ; a0522246 c8000806
+sop3 pa2, pa68, pa70, sa78 [c1=1-s2 c2=s0 a=1-s2a]  ; b051234e 890071a6
+sopwm pa2, pa68, #0 [c1=one c2=one cop=max aop=max]  ; a0402200 9131fe02
+dot4 pa2, pa68, pa70 [a1=zero a2=x3]           ; a0402246 c1000602
+sopwm pa70, pa70, sa78 [c1=s2 c2=zero]         ; b8c0234e 90007982
+fpma pa2, pa70, pa68, sa80 [c0=s0 c1=s1 c2=s2 a0=s0a sat]  ; b051a250 c8000806
+sop3 pa12, pa80, pa78, pa82 [c1=one c2=s0 cop=sub a=one aop=sub]  ; a1942752 89104226
+lrp1 pa2, pa68, c60, r68 [l1=zero l2=s2 cs=s0 c1=one c2=zero]  ; 40511e44 89221006
+sop2 pa0, pa0, c56 [c1=one c2=zero a1=zero a2=one]  ; 90000038 81010006 ; page: sop2 pa0, pa0, c56 [c1=one c2=zero a1=zero a2=one]
+sop3 pa68, pa72, pa68, sa78 [c1=1-s2 c2=s0 a=1-s2a]  ; b892224e 890071a6
+sopwm pa2, pa68, #0 [c1=one c2=zero]           ; a0402200 91017802
+sop3l pa2, pa72, pa70, pa68 [c1=1-s0 c2=s0 a1=s1a a2=s2a]  ; a0522344 89003526
 
 # --- usse2-isa.md: the vector move (class 0x07), "0x07: vector moves" ----------
 # the smallest vertex program, gl_Position = a: every bit it holds is a usual
 # value, so the text carries no item
 move                                            ; 83000000 38801521
-# the fsel / fbranch_vice word: slot 6, select y, and the bits that differ
-# from the smallest program's word
-move.y [slot=6 l7_8=2 l9_11=7 l18=1 l22_23=3 l26_29=3 l30_31=0 h0_2=0 h5=0 h11=1 h12_13=0] ; 0ff40f40 38800d00
+# the fsel / fbranch_vice form: a slot, select y, and raw fields that differ
+# from the smallest program's word (other values than the compiler's)
+move.y [slot=5 l7_8=1 l9_11=5 l18=1 l22_23=2 l26_29=2 l30_31=0 h0_2=0 h5=0 h11=1 h12_13=0]  ; 0bac0ac0 38800d00
 
 # --- usse2-isa.md: the select (class 0x05), "0x05: select" ----------------------
 # the if-converted if, else or ?: word after its testmask. l21-27 is the mask
 # register, the condition and the destination, counting single registers; the
 # two value operands are not decoded, so their bits print as raw fields when
-# they differ from the usual select word, which fif and fif_not share
-sel r126 [l0_20=1317829]                      ; dfd41bc5 28c40010
-# fifelse: the mask register is r125, and the operand bits differ
-sel r125 [l0_20=1345409 l28_31=8]               ; 8fb48781 28c40010
-# fnest2 and the fcmp family
-sel r0 [l0_20=1328003 l28_31=9 h0_3=1 h8=1]     ; 90144383 28c40111
-sel r125 [l0_20=1320838 l28_31=14]              ; efb42786 28c40010
-# the output select's fields (sgx544-a31.md: "the stock output word is not or"),
-# with l0_20 set to 1
+# they differ from the usual select word; the raw values here are made up
+sel r124 [l0_20=1048577]                       ; df900001 28c40010
+# fifelse's form: another mask register and l28_31
+sel r123 [l0_20=1048578 l28_31=8]              ; 8f700002 28c40010
+# fnest2's and the fcmp family's forms
+sel r2 [l0_20=1048579 l28_31=9 h0_3=1 h8=1]    ; 90500003 28c40111
+sel r121 [l0_20=1048580 l28_31=14]             ; ef300004 28c40010
+# the output select's fields (sgx544-a31.md, "0x05: select"), with l0_20 set to 1
 sel r0 [l0_20=1 l28_31=10 h0_3=1 h4=0 h12_15=1 h16_17=1 h19_26=16] ; a0000001 28851001
 
 # --- usse2-isa.md: a class sgx2.xml doesn't describe ------------------------

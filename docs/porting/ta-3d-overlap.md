@@ -137,7 +137,7 @@ run_job: the same register traffic as today in a different code path.
    reached).
 3. At a 3D stage the TA is idle: its own TA stage has finished, and the
    next TA stage can't start (rule 1, and run_job is single-threaded).
-4. Host register traffic is one agent at a time: run_job's TA stage and the
+4. Host register traffic has one writer at a time: run_job's TA stage and the
    completion path's 3D stage never run together (pending is set only at the
    end of the TA stage, under done_lock). The completion path's other
    accesses that can run beside a TA stage are the SLC write-back (0x4d2c),

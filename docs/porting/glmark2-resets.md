@@ -692,7 +692,7 @@ requestor 0x0, type 0, page 0) and a job time-out and reset, and every run
 recovered. **So the DCU-invalidate stall is not a two-process effect** (r6
 and r7 in §10 were two processes).
 
-What the logs (`scratchpad/regtime/res/*/dmesg.txt`) add:
+What the runs' kernel logs add:
 
 - **When it happens:** 6 of the 7 logged cases are the first error line
   after `parameter buffer: 0x1022 pages`, and the seventh the first after
@@ -793,7 +793,7 @@ The logs fit this:
   the reset follows only because the pass failed.
 
 The working driver has no such race: its microkernel does the TA's kicks
-and the invalidates itself, so only one agent writes `EVENT_HOST_CLEAR2`.
+and the invalidates itself, so only one side writes `EVENT_HOST_CLEAR2`.
 `docs/UKERNEL.md` ("At every kick") lists the stores and loads around a kick
 but no host-side DCU invalidate.
 
@@ -828,7 +828,7 @@ timed out` (the TCU's `0x0808` wait keeps the old name).
 
 ### 12.4 The next runs (8)
 
-The script is `scratchpad/gm-dcu/run.sh`. Each run loads `powervr_sgx-glmark-c.ko` with
+Each run loads `powervr_sgx-glmark-c.ko` with
 the render image (features 0x82). Weston runs use `tools/tablet/weston-run.sh` with
 `REUSE_MODULE=1`, as the bisect did.
 

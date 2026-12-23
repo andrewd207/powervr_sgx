@@ -227,7 +227,7 @@ each word is the same across the six.
 ### gl_FrontFacing: special register g16, bit 0 (oracle, 2026-12-19)
 
 **Status: spec side. Nothing here has run on the GPU.** Twelve fragment shaders in
-`gen.py`'s `facing` family (`lab/facing/genout/`): `gl_FrontFacing` in a `?:`, an
+`gen.py`'s `facing` family (the spec-side workspace): `gl_FrontFacing` in a `?:`, an
 `if/else`, `!`, `== false`, `== true`, `&&` with a uniform compare, and `if (...)
 discard`, with varying, uniform and literal arms and mediump/highp, plus the same
 shaders without it. Everything below is **oracle** (the compiler's words); the meaning
@@ -428,7 +428,7 @@ SGX545.
 Some register fields count **pairs**, where field n is r(2n); others count single registers,
 where field n is rN. The compiler's own words are consistent under either reading, so only
 the hardware tells them apart. Each probe loads r1 and r2 with different values and uses
-field 1 (`lab/pairs/probe/`, README.txt there). All gave one value on 4096/4096 pixels, with
+field 1 (the spec-side workspace, README.txt there). All gave one value on 4096/4096 pixels, with
 no faults.
 
 | Class | Source fields | Destination field |
@@ -471,7 +471,7 @@ no faults.
   address (i2). That is not r252: the pair rule doesn't apply to this range. Confirmed
   (`tm_dst_i2`: limm sentinel 0x33333333, read back 0x3f800000 on 4096/4096). Fields 124-127
   of the other pair-numbered classes are probably the same (**inferred**).
-- **The 0x05 select, as rewritten** (`lab/sel/probe/`): the compiler's fif select
+- **The 0x05 select, as rewritten** (the spec-side workspace): the compiler's fif select
   `dfd41b85 28c40010` with l21-27 moved from 126 to r10 left r10 unchanged. With mask
   0xffffffff, o0 was 0xffffffff; with mask 0, o0 was 0. So the rewrite did not select into
   r10. Its value operands were never set, and the word may need its condition in i2 (the
@@ -483,7 +483,7 @@ The class table above says the test classes (0x09, 0x0f) and the special class's
 forms keep the USSE1 layout. This section checks that against the stock compiler's own
 output on forms the old corpus did not cover, and reads what is new. One construct per
 shader, families changing one property at a time, in
-`firmware/work/usse2/lab/flow/` (`f_if.glsl`, `f_loop.glsl`, `f_disc.glsl`, `f_sel.glsl`,
+the spec-side workspace (`f_if.glsl`, `f_loop.glsl`, `f_disc.glsl`, `f_sel.glsl`,
 `f_cmp.glsl`, `f_whilef.glsl`, outputs `o_if` to `o_whilef`): 42 test/testmask words, 11
 branch words, 26 nops. Bodies are three ops each and conditions read uniforms and
 varyings, so nothing folds. **corpus** and **usse1-fit** are this page's own kinds;
@@ -680,7 +680,7 @@ render whose pixel event names an end-only task in word 4** (hardware-confirmed)
 
 The class table's rows for 0x09/0x0f and 0x1f stand as they are.
 
-Two probes are written to be run, not run (`lab/flow/probe/`): `a_pred.txt`, a test
+Two probes are written to be run, not run (the spec-side workspace): `a_pred.txt`, a test
 setting p0 then two predicated `limm o0` guarded by p0 and !p0, to settle whether a
 predicated limm honours its predicate (expected o0 = 0x111 honoured, 0x222 ignored); and
 `b_br.txt`, a forward `br #2` over one `limm o0`, to settle the target units on hardware
@@ -690,10 +690,10 @@ units, a fault for next-instruction relative).
 ### Vertex programs from the compiler (C 2026-12-15)
 
 **Status: spec side. Nothing here has run on the GPU.** 48 vertex shaders written to
-`firmware/work/usse2/lab/vert/` (`v_attr.glsl`, `v_out.glsl`, `v_mix.glsl`,
+the spec-side workspace (`v_attr.glsl`, `v_out.glsl`, `v_mix.glsl`,
 `v_const.glsl`, one compile per file, one property changed per shader; 44 compiled, the
 4 failures are our own invalid GLSL constructors), read with `usse2dis` and the USP
-headers read with `lab/vary/uspa.sh` and `od`. The fadd/fmul operand fields below are the
+headers read with a script in the spec-side workspace and `od`. The fadd/fmul operand fields below are the
 page's hardware-confirmed ones ("fma on hardware", "Ops on hardware"); everything else is
 **corpus**, and the few places the words do not add up are marked **open**.
 
@@ -856,7 +856,7 @@ the vertex programs touches them.
 
 **Status: spec side. Nothing here has run on the GPU.** kmscube's smooth cube vertex
 shader (our copy of the public demo), its source string compiled as written by the
-stock compiler (`lab/kmcube/kc.glsl`: 25 words), and small shaders of the same
+stock compiler (the spec-side workspace: 25 words), and small shaders of the same
 multiply (`gen.py`, the `kmscube` family). The multiply is read with the page's own
 hardware layouts (0x01: src l30-31 l6-11, addend l28-29 l0-5, dst h0-1 l22-27, mulmod
 h2, lane1 l18; 0x03: srcA l30-31 l0-5, four product selects l6-17, second operand in
@@ -960,7 +960,7 @@ records the idiom `movc.nz.i32 d, d, c52, c48` after every testmask, which is th
 shape — but the SGX545's fdual and movc encodings do not explain these bits. The class
 table's verdict for 0x00-0x05 stands: it differs.
 
-Two probes are written to be run, not run (`lab/sel/probe/`): `a_sel_a.txt` and
+Two probes are written to be run, not run (the spec-side workspace): `a_sel_a.txt` and
 `a_sel_b.txt`, the same select whose mask register holds 0xffffffff in one and 0x00000000
 in the other, so that the two expected outcomes of one word can be told apart on the
 pixel task.
@@ -1191,7 +1191,7 @@ program (the section of the same name above).
 
 The class table's rows for 0x09/0x0f and 0x1f stand as they are.
 
-Two probes are written to be run, not run (`lab/flow/probe/`): `a_pred.txt`, a test
+Two probes are written to be run, not run (the spec-side workspace): `a_pred.txt`, a test
 setting p0 then two predicated `limm o0` guarded by p0 and !p0, to settle whether a
 predicated limm honours its predicate (expected o0 = 0x111 honoured, 0x222 ignored); and
 `b_br.txt`, a forward `br #2` over one `limm o0`, to settle the target units on hardware
@@ -1201,10 +1201,10 @@ units, a fault for next-instruction relative).
 ### Vertex programs from the compiler (C 2026-12-15)
 
 **Status: spec side. Nothing here has run on the GPU.** 48 vertex shaders written to
-`firmware/work/usse2/lab/vert/` (`v_attr.glsl`, `v_out.glsl`, `v_mix.glsl`,
+the spec-side workspace (`v_attr.glsl`, `v_out.glsl`, `v_mix.glsl`,
 `v_const.glsl`, one compile per file, one property changed per shader; 44 compiled, the
 4 failures are our own invalid GLSL constructors), read with `usse2dis` and the USP
-headers read with `lab/vary/uspa.sh` and `od`. The fadd/fmul operand fields below are the
+headers read with a script in the spec-side workspace and `od`. The fadd/fmul operand fields below are the
 page's hardware-confirmed ones ("fma on hardware", "Ops on hardware"); everything else is
 **corpus**, and the few places the words do not add up are marked **open**.
 
@@ -1367,7 +1367,7 @@ the vertex programs touches them.
 
 **Status: spec side. Nothing here has run on the GPU.** kmscube's smooth cube vertex
 shader (our copy of the public demo), its source string compiled as written by the
-stock compiler (`lab/kmcube/kc.glsl`: 25 words), and small shaders of the same
+stock compiler (the spec-side workspace: 25 words), and small shaders of the same
 multiply (`gen.py`, the `kmscube` family). The multiply is read with the page's own
 hardware layouts (0x01: src l30-31 l6-11, addend l28-29 l0-5, dst h0-1 l22-27, mulmod
 h2, lane1 l18; 0x03: srcA l30-31 l0-5, four product selects l6-17, second operand in
@@ -1471,7 +1471,7 @@ records the idiom `movc.nz.i32 d, d, c52, c48` after every testmask, which is th
 shape — but the SGX545's fdual and movc encodings do not explain these bits. The class
 table's verdict for 0x00-0x05 stands: it differs.
 
-Two probes are written to be run, not run (`lab/sel/probe/`): `a_sel_a.txt` and
+Two probes are written to be run, not run (the spec-side workspace): `a_sel_a.txt` and
 `a_sel_b.txt`, the same select whose mask register holds 0xffffffff in one and 0x00000000
 in the other, so that the two expected outcomes of one word can be told apart on the
 pixel task.
@@ -1480,7 +1480,7 @@ pixel task.
 
 #### Control flow on hardware (C 2026-12-14)
 
-Probes in `lab/flow/probe/`, each run on the copy's pixel task (4096 pixels).
+Probes in the spec-side workspace, each run on the copy's pixel task (4096 pixels).
 - **Branch target: confirmed.** A forward `br #2` at index 1, over a `limm o0` at index 2, to the end at index 3. o0 kept its sentinel (0x515) on all 4096 pixels: the target counts 64-bit instructions from the branch itself. No fault.
 - **Predicates: confirmed.** These probes use `test.fsub.lt p0` (the compiler's fwhile word, its operands rewritten), then `limm o0, #0x111` guarded by p0 and `limm o0, #0x222` guarded by !p0. The blit's `--probe-dump` counted every value.
   - **A test writes p0.** Comparing r0 with itself (2 < 2, false) gave 0x222 on all 4096 pixels.
@@ -1566,14 +1566,14 @@ allocator moves. No program shape tried gave three or more temporaries in runs w
 - Every shader where the fma's result is the last meaning was folded into an attribute
   form or shrunk to one block, never kept.
 
-Manifests (compiler workspace, `usse2/lab/fmad4/`): `fmad4-src-read` (a label read back
+Manifests (compiler workspace, the spec-side workspace): `fmad4-src-read` (a label read back
 through a source field; every run warns), `fmad4-dst-a` (chains of 3 to 8 fmas: the word
 is not the fma, it warns), `fmad4-dst-b` (two variants, the multiply's word and class
 change, it warns). The shaders are `vfmad_tdst_*` and `vfmad_chain*` in `gen.py`.
 
 Manifests: `fmad3-dst` (the destination experiment), `fmad3-neg0/1/2`,
 `fmad3-abs0/1/2` (fixed-shape 0/1 pairs), `fmad3-src00/01/02`, `fmad3-src2u` (the
-sources, run with `OUTDIR` `usse2/lab/fmad2/o2`).
+sources, run with `OUTDIR` the spec-side workspace).
 
 **The product's two operands are multiplied into one word, whichever side is written
 first.** Swapping them gives identical words: `a0*a1` and `a1*a0` compile to the same
@@ -1595,7 +1595,7 @@ stays **not settled**.
 
 Manifests: `fmad3-dst` (the destination experiment), `fmad3-neg0/1/2`,
 `fmad3-abs0/1/2` (fixed-shape 0/1 pairs), `fmad3-src00/01/02`, `fmad3-src2u` (the
-sources, run with `OUTDIR` `usse2/lab/fmad2/o2`).
+sources, run with `OUTDIR` the spec-side workspace).
 
 **The modifier bits (oracle).** One-bit fields at the top of the high word carry the
 product's and addend's modifiers, in both the one-word and the two-word forms (below).
@@ -1768,7 +1768,7 @@ those two are the same word (`af4c720a`) from one shader's fourth instruction, s
 variant, not a family. No family here set it, and it never moved together with l0, l6 or l12
 in any of them. **open**, and effectively 0 in this class.
 
-Manifests (compiler workspace `usse2/lab/l0612/`): `manF3/man.txt` and `manF3/man_ty.txt`
+Manifests (compiler workspace the spec-side workspace): `manF3/man.txt` and `manF3/man_ty.txt`
 (the addend's kind, over `oF3/g*.txt`), `manK/man.txt` (the addend's constant value, over
 `oK/kk*.txt`), `manPE/man.txt` (the product's kind, over `oPE/e*.txt`), `manPC/man.txt`
 (the wider product set, over `oPC/n*.txt`), `manPN/man.txt` (the uniform-index sweep, over
@@ -1834,7 +1834,7 @@ different temporaries; GLSL ES 1.00 does not give me one.
 
 Bits that move only inside a family and were not chased: l23, l22, l14, l12, h0, h1.
 
-Manifests (compiler workspace `usse2/lab/fmaW/man`: the `gen.py` `vfma_*` shaders compiled
+Manifests (compiler workspace the spec-side workspace: the `gen.py` `vfma_*` shaders compiled
 there, the manifest copies and older `o1`/`o3` outputs beside them): `fmaW-aa851` (l28,
 l30), `fmaW-src1` (l28, l30), `fmaW-load` (l28, l30), `fmaW-shot` (h3, over 5 values),
 `fmaW-abs` (h6), `fmaW-absq` (h18, with l13), `fmaW-sub3` (h3), `fmaW-neg5` (h5),
@@ -1844,7 +1844,7 @@ dropped.) `fmad3-neg0` and `fmad3-abs0` as 4-value repeats print stray bits from
 that start before the "main" line; only their 0/1 reading is used.
 
 The register-number sweep's own manifests are in the compiler workspace
-`usse2/lab/qfma/`: `man5_add_w0/w1`, `man5_m0_w0/w1`, `man5_m1_w0/w1`, over the outputs
+the spec-side workspace: `man5_add_w0/w1`, `man5_m0_w0/w1`, `man5_m1_w0/w1`, over the outputs
 `sw5/addN.txt`, `sw5/m0_N.txt`, `sw5/m1_N.txt` (N = 3..18), one shader per value with a
 single UniFlex source rewritten. The width re-run is `manw31.txt` over `w31/wN.txt`
 (N = 3..31, 64 attributes). The type sweep that found no bank bit is `manty_{add,m0,m1}_w0/w1`
@@ -1860,7 +1860,7 @@ Class 0x00 words run as the `--copy` round's pixel task (sgx544-a31.md, "Instruc
 on the copy"). Each probe loads floats into r0-r3 (and pa0 or pa1) with `limm`, runs one
 fma, and reads the result either directly from o0 (dst o, pair 0) or through
 `or o0, rN, #0` after two nops. Every result below was uniform over 4096/4096 pixels with no
-fault. Probe files: `firmware/work/usse2/lab/fmahw/f*.txt`. The starting word was the
+fault. Probe files: the spec-side workspace. The starting word was the
 compiler's `a0000084 00a09185` (`gl_Position = a0*a1 + a2`), with the bank bits cleared.
 
 **One word is one fma over a register pair.** A class 0x00 word computes two lanes. Lane 0
@@ -1953,7 +1953,7 @@ undecoded high bits) is **open**.
 
 #### The fma's high bits (C 2026-12-14)
 
-**On hardware (C 2026-12-14).** Eight probes (`lab/fmahi/probe/`). Inputs r0-r3 = 2, 3, 0.5, 5;
+**On hardware (C 2026-12-14).** Eight probes (the spec-side workspace). Inputs r0-r3 = 2, 3, 0.5, 5;
 the fma `00400000 00a09180` writes pair 1 (r2, r3) from pair 0 and gives r3 = 12.0 (3*3 + 3). Each probe
 changes one bit:
 
@@ -1977,7 +1977,7 @@ All 4096/4096, no faults.
 
 The compiler settles three of the four groups left open above, on the PC only; the hardware
 has not run any of them. Each family below varies one property and holds the rest fixed, and
-the tables come from `fieldmap.sh` over the runs in `firmware/work/usse2/lab/fmahi/`
+the tables come from `fieldmap.sh` over the runs in the spec-side workspace
 (`w.glsl`, `g.glsl`, `s.glsl`, `bc.glsl`, `zz.glsl`, with the `oW`, `oG`, `oS`, `oBC`, `oZZ`
 outputs and the `man_*.mf` manifests).
 
@@ -2002,8 +2002,8 @@ warning, and the only fit is:
 
 So h7 enables the destination pair's lane 0 and h8 its lane 1 -- the same pair-local mask the
 dot products use at h7-8 ("The dot products on hardware"). The pair bit is not in the mask:
-it stays in l22 with the destination number. **corpus only**; the probes
-`lab/fmahi/probe/h7_mask.txt` and `h8_mask.txt` are the hardware test.
+it stays in l22 with the destination number. **corpus only**; two mask probes in
+the spec-side workspace are the hardware test.
 
 **h12, h15 and h21 say whether a source is a vector or a broadcast scalar.** Broadcasting one
 operand of `gl_Position = a0*a1 + a2` to `vec4(a.x,a.x,a.x,a.x)` and leaving the other two as
@@ -2120,7 +2120,7 @@ afterwards by the rounding lab below: **no bit does**, because sub-op 2 is one o
 arrives in one pa register already packed U8 (4 channels in one 32-bit register; the
 hardware record is sgx544-a31.md, round 45). This section asks how that packed value
 becomes floats for arithmetic. All **oracle**: the stock compiler on the PC, our own
-shaders, compiled into `firmware/work/usse2/lab/texunp/` (families `c.glsl`, `c2.glsl`,
+shaders, compiled into the spec-side workspace (families `c.glsl`, `c2.glsl`,
 `j.glsl`, `g.glsl`, `tr.glsl`, `st2.glsl`, `st3.glsl`, `chk.glsl` and `i8.txt`; manifests
 `texunp-src`, `texunp-fmt`, `texunp-ldep`).
 
@@ -2232,7 +2232,7 @@ and `wdf`'s high word is not a field any form names.
 texel used arithmetically, and a mediump varying, arrive as F16 pairs (sgx544-a31.md,
 round 46). How does the compiler do F16 arithmetic with them, and what does it emit to
 convert to and from float? All **oracle**: the stock compiler on the PC, our own
-shaders, compiled into `firmware/work/usse2/lab/f16/` (`keep/*.glsl`, the shaders;
+shaders, compiled into the spec-side workspace (`keep/*.glsl`, the shaders;
 `build.sh` recompiles them into `out/`; manifest `f16-src-half`, run with the lab
 folder as `OUTDIR`).
 
@@ -2375,7 +2375,7 @@ fieldmap results below (no selector bit) agree. The disassembler's `ffract` name
 the floor program's word.
 
 **Correction (C 2026-12-14): ceil is built from floor, not encoded the same.** The whole
-programs differ. In `lab/round/obo/` (`floor(a0) * a1 * a2` against `ceil(a0) * a1 * a2`),
+programs differ. In the spec-side workspace (`floor(a0) * a1 * a2` against `ceil(a0) * a1 * a2`),
 `ceil` adds a multiply before the shared rounding word that negates the input
 (`9f040001 08a51fa4`, negprod = 1), and the multiply after it has the opposite negate to
 `floor`'s (`8f0400bc 08a44f84` negprod = 0, against floor's `0f040f3d 08a44fa4` negprod = 1).
@@ -2397,7 +2397,7 @@ component, vertex and fragment, over 19 shader files and 96 class-0x01 sub-op-2 
   this frame), and differs from `fract`'s (`0f042f3c 08a44f84`) only in the operand and
   immediate fields, not in any selector: the differing bits are l8-l11, l18, l30, h2, h17,
   h18 and h21, none of them a sub-op or a mode bit. The sets are `fe.glsl`, `fg.glsl`,
-  `fl.glsl`, `fk.glsl` and `fm.glsl` under `usse2/lab/round/`, each its own file with its
+  `fl.glsl`, `fk.glsl` and `fm.glsl` under the spec-side workspace, each its own file with its
   own compile. **probable**, not confirmed, because the same shader shape was not held
   across two stages: only vertex shaders gave a fixed shape whose word could be read, the
   fragment stage's float work landing in the secondary program (read there, and the same
@@ -2415,7 +2415,7 @@ settles what reaches the word: rewriting `FRC` to `RND` in the multiply frame tu
 `fract`'s word into `floor`'s and `ceil`'s (`4f00203c 08824f80`), while rewriting `FLR`
 or `CEIL` to `RND` leaves all three words unchanged -- so `RND` is not a fourth rounding
 mode the word can name, and `FLR`/`CEIL` already share one word. The four rewrites and
-the baseline, one table: `usse2/lab/round/rndtable.sh` over `orn/`.
+the baseline, one table: a script in the spec-side workspace over `orn/`.
 
 **trunc is not an op at all.** GLSL ES 1.00 has no `trunc`, and the compiler's expansion
 of one written as `sign(x) * floor(abs(x))` is `ABS`, `FLR`, `SGN`, `MUL`, `SUB` -- five
@@ -2430,7 +2430,7 @@ So the l12-14 census reading stands, and the "floor family" is **one** operation
 family that a bit picks within.
 
 The field itself was pinned twice with no `warn:` and four distinct values, once per
-frame, and both print the same three lines. Over `usse2/lab/round/ofe` word 2
+frame, and both print the same three lines. Over its outputs, word 2
 (`m61.txt`: `sub=0 cmul.txt 2`, `sub=1 cadd.txt 2`, `sub=5 cmin.txt 2`, `sub=6 cmax.txt 2`,
 the four two-source ops at one program length):
 
@@ -2457,7 +2457,7 @@ those runs. A field is **confirmed** only when it is the sole fit with no warn, 
 three-variant run under four distinct values would be **probable** at best in any case,
 so nothing here is added to the confirmed set.
 
-Manifests (compiler workspace `usse2/lab/round/`): the shaders are `fe.glsl` to `fp.glsl`
+Manifests (compiler workspace the spec-side workspace): the shaders are `fe.glsl` to `fp.glsl`
 (one function per shader, fixed frames); `m61.txt` and `m70.txt` are the fieldmap runs
 that pin the field itself, `m62.txt`, `m71.txt` to `m74.txt` the ones that look for a
 bit inside sub-op 2 and find none. `tab.sh`/`tab.awk` print a shader's main-program
@@ -2523,14 +2523,14 @@ So the folded reading is out, and with it the separate-mode reading: sub-op 2 is
 operation whose word the compiler fills from the operands it chose, and `fract` is
 that same operation with a different operand set. **probable**, not confirmed -- the
 table above is the class-0x00 field table applied to class 0x01, and the hardware
-probe written for it (`usse2/lab/round/probe/round.txt`) has not been run.
+probe written for it (the spec-side workspace) has not been run.
 
 What is still open is the pair of bits h17 and h21, which the fma runs never varied
 and so have no name. They move with everything else, so they are as likely to be
 part of the operand block as a mode; nothing here separates them. The probe is the
 check, and it is written to be run, not run.
 
-**Probe** (`usse2/lab/round/probe/round.txt`, nine instructions, not run). Both
+**Probe** (the spec-side workspace, nine instructions, not run). Both
 words with the operand and bank fields rewritten so the input is read from r0
 (pair 0) and the result written to o0 (dst bank 1), the sub-op left alone, two nops
 between each ALU word and the next because a read straight after one returns its
@@ -2540,7 +2540,7 @@ written into the file's own comments: the destination bank and the two operand
 pair numbers follow the hardware's confirmed fields; `l12-17` is **not** rewritten
 because l12-14 is the sub-op and clearing the whole field would zero it.
 
-Manifests and shaders (compiler workspace `usse2/lab/round/frc/`): `hwfields.sh`
+Manifests and shaders (compiler workspace the spec-side workspace): `hwfields.sh`
 prints the field-by-field reading above; `probe.sh`/`probe2.sh` build the probe's
 words; `g1.glsl`/`h1.glsl`/`h2.glsl` are the operand-tracking shaders;
 `srcsweep.sh`/`srcsweep2.sh`/`ssweep.sh` sweep the op's source number and bank with
@@ -2604,7 +2604,7 @@ program's shape):
 there is no hardware sin/cos to map. `pow` likewise expands, to rsq, rcp, exp2 and log2
 words plus a class-0x01 multiply.
 
-Manifests (compiler workspace `usse2/lab/opmap/`): the shaders are `opmap.glsl` (the
+Manifests (compiler workspace the spec-side workspace): the shaders are `opmap.glsl` (the
 fragment set), `vops.glsl` (the vertex set and the derivatives), `ctrl.glsl` (add, mul,
 fma, sub controls) and `ops2.glsl` to `ops14.glsl` (the fixed-shape pairs); the outputs
 are `out2` to `out17`, one directory per shader set, each `NAME.txt` from
@@ -2613,7 +2613,7 @@ dump names for it; `pairsall.sh` does the same over every set; `bd.sh` prints wh
 differ between two words. `opcodes.txt` is the compiler's own opcode list
 (`usse2c -l`), and the `-d` dump's word 1 is its decimal opcode number.
 
-The census above ran over every lab output instead -- `usse2/lab/*/o*/*.txt` and
+The census above ran over every lab output instead -- the spec-side workspace and
 `.../*/*/o*/*.txt`, 2242 files, the 1185 class-0x01 words among them -- so its counts
 include the fma corner's own shaders and the u1 corpus, not only this corner's.
 
@@ -2637,7 +2637,7 @@ words decode the same way. So no bit of these classes is unexplained by the SGX5
 layout, and the layout column of the table changes from "unknown" to usse1-fit.
 Two things stay open below; neither is a bit the SGX545 tables fail to explain.
 
-**The census** (`usse2/lab/lowp/lowp.glsl`, 42 shaders: add, mul, mad, mix, clamp,
+**The census** (the spec-side workspace, 42 shaders: add, mul, mad, mix, clamp,
 dot and the blend `a * u + b * v`, each in lowp/mediump/highp, fragment and vertex;
 `pairs.glsl`, 21 more varying one property). The `-d` dump names the operation by
 its UniFlex opcode number (`opcodes.txt`): ADD 0, MUL 2, DOT4 6, LRP 19, MIN 21,
@@ -2748,7 +2748,7 @@ sopwm's source kind was run the same way and is **invalid**: `u * v`, both
 uniform, compiles its sopwm into the secondary program and leaves only an `or`
 move in main, so the run warns and pins nothing:
 
-    warn: lab/lowp/outp/s_mul_uu.txt word is class 0x0a, the first variant 0x12
+    warn: s_mul_uu.txt word is class 0x0a, the first variant 0x12
 
 The pairs that did stay in main say the source kind moves only the operand
 slots: `a*b` and `a*u` share the high word `90807982` and differ in the low;
@@ -2769,7 +2769,7 @@ the C10 output conversion saturates, or the compiler drops the bound, is not
 settled by the words. (3) sop3x has never been seen; its encoding is the
 SGX545's and nothing more.
 
-Manifests and outputs (`usse2/lab/lowp/`): `lowp.glsl` and `pairs.glsl` the
+Manifests and outputs (the spec-side workspace): `lowp.glsl` and `pairs.glsl` the
 shaders, `out/` and `outp/` their words, `m_op.mf`/`m_w.mf`/`m_src.mf`/`m_fp.mf`/
 `m_sm.mf` the fieldmap manifests and `f_op.txt`/`f_w.txt`/`f_src.txt`/`f_fp.txt`/
 `f_sm.txt` their runs. The forms are in `tools/usse2/usse2dis/usse2.def`
@@ -2783,7 +2783,7 @@ are temporaries, pa0 = r10). Each probe loads floats with `limm`, runs one word 
 banks and numbers rewritten to r, and writes o0 directly (dst bank 1, pair 0) or writes a
 register pair that an `or o0, rN, #0` reads back. Every result was uniform on 4096/4096
 pixels with no fault. 82 runs; probe files and the log are in
-`firmware/work/usse2/lab/ophw/` (`log.txt` holds each o0). The default value set is
+the spec-side workspace (`log.txt` holds each o0). The default value set is
 r0-r5 = 4, 0.5, 2, 16, 8, 0.25.
 
 **Class 0x06, the scalar functions, reads one scalar and writes it to the masked lanes of
@@ -2900,7 +2900,7 @@ These probes ran as the `--copy` round's pixel task on blitta40, as in "Ops on h
 
 Every result was uniform on 4096/4096 pixels with no fault. 35 probes. The probe files
 (text `.s`, words `.txt`), the runner and `log.txt` are in
-`firmware/work/usse2/lab/intshw/`. These ops are what the native-integer path (`SGX_NATIVE_INTS=1`)
+the spec-side workspace. These ops are what the native-integer path (`SGX_NATIVE_INTS=1`)
 selects. Its dEQP run failed every case that uses integer sub, negate, mul or div, or
 integer/boolean `==`/`!=`, and passed add, ++/--, the ordered compares and the logical ops.
 
@@ -2929,7 +2929,7 @@ So, with the multiplier in src1:
 **ima32's `hi` field (h36-38) changes nothing, and `cin` (h42-43) adds 1.** Same harness
 (blitta40, window 12). Each probe changed only the field, starting from I1's word
 `00600082 d0800000`. 63 probes; all uniform on 4096/4096 with no fault unless the table
-says otherwise. Probe files and the log are in the scratchpad set `ima/`. **confirmed**
+says otherwise. Probe files and the log are in the spec-side workspace. **confirmed**
 
 | field | r0 × r1 + r2 | o0 for every field value |
 |---|---|---|
@@ -3004,7 +3004,7 @@ The dot words run as the `--copy` round's pixel task on blitta40 (window 12: r0-
 temporaries, pa0 = r10), as in "Ops on hardware" above. Each probe loads floats with
 `limm`, fills an internal register with a class 0x08 move, runs one dot word and writes o0
 (or a register pair read back with `or o0, rN`). Probe files and the log are in
-`firmware/work/usse2/lab/dot/` (`log.txt`; the compiler runs are its `o1`-`o9`). Every
+the spec-side workspace (`log.txt`; the compiler runs are its `o1`-`o9`). Every
 result below was uniform on 4096/4096 pixels with no fault, unless noted. 75 runs (76 counted: run 47 ran nothing, E14 had 11 instructions and is void); battery 3.76 V throughout, no fault.
 
 **A dot reads one operand from the registers and the other from an internal register.**
@@ -3216,7 +3216,7 @@ h12`. `xyz` had to be dropped: it compiles to two words, so the run warns and it
 not evidence. So a 0x07 word carries no lane-enable field, which is the same negative
 result `vmov3`'s `mf_mask` found, and unlike class 0x08's pack (below), which does.
 
-Manifests (compiler workspace, `usse2/lab/vmov3/`): `mf_lane` (the broadcast family),
+Manifests (compiler workspace, the spec-side workspace): `mf_lane` (the broadcast family),
 `mf_slot` (the source slot), `mf_dst` (the destination slot), `mf_bank2` (the source
 bank), `mf_ord` and `mf_ord2` (the order two varying writes appear in, which confirms
 the select at two word positions), `mf_mask` (which lanes are written; nothing follows
@@ -3263,7 +3263,7 @@ second value; a copy of the first; two selects; and the two stores, to o0,o1 and
 o2,o3.
 
 The shaders are `gen.py`'s `s07cond_*` and `s07alse_*` (33 of them), compiled into
-`lab/sel07/`; the manifests are `sel07-*` in `tools/usse2/manifests/`. Everything here is
+the spec-side workspace; the manifests are `sel07-*` in `tools/usse2/manifests/`. Everything here is
 read off the compiler's words, from fieldmaps whose runs printed no `warn:`.
 
 - **The condition is a testmask, never a test or a predicate.** Its operator lives in the
@@ -3339,7 +3339,7 @@ this class, and the page's earlier note that a colour write is "class 0x08 too" 
 vertex shader never produces one of these words in the shaders tried here. The pack is the
 last word of a fragment program; when the value takes an operation first, the operation's
 words come before it and the pack word keeps its shape (`201dbc00 40810c3e` for
-`gl_FragColor = v * vec4(2.0)` after two words). All **corpus**, `usse2/lab/vmov/`.
+`gl_FragColor = v * vec4(2.0)` after two words). All **corpus**, the spec-side workspace.
 
 **The lane swizzle, four 2-bit selects.** Each output lane names its own input component,
 x = 0, y = 1, z = 2, w = 3, and the four codes sit in the low word at four places. Varying
@@ -3417,7 +3417,7 @@ word's h23, h27-31 and h30 are constant over every pack word here (h31-24 `01000
 h23-16 `10000000` or `10000001`, h15-8 `00001100` or `00001010`); h7-0 carries the write
 mask and h16 the broadcast flag. **unconfirmed** for anything else in the class.
 
-Manifests (`usse2/lab/vmov/`): `mf_sw8` (the eight non-broadcast swizzles), `mf_l0` to
+Manifests (the spec-side workspace): `mf_sw8` (the eight non-broadcast swizzles), `mf_l0` to
 `mf_l3` (one lane at a time), `mf_wm4` (the write mask, enable-packed), `mf_wm3` (the
 write mask, lane index), `mf_pq` and `mf_p2` (precision), `mf_bank` (source kind, five
 values). Shaders are `m/sw_*.glsl`, `m/swl*.glsl`, `m4/wm_*.glsl`, `m/pq_*.glsl` and
@@ -3432,7 +3432,7 @@ above carried 0x1c as "unknown (not needed by the microkernel)". This section re
 from the stock compiler on the PC: when the compiler emits a 0x1c word and when the PDS
 samples instead, which bits carry which field, and whether the SGX545's layout fits.
 The method is the page's own: families that change one property at a time, compiled
-into `usse2/lab/smp/` (shaders `src`, `sam`, `dim`, `lod`, `lmod`, `lframe`, `lframe2`,
+into the spec-side workspace (shaders `src`, `sam`, `dim`, `lod`, `lmod`, `lframe`, `lframe2`,
 `prec`, `dst`, `loop`, `vlod`, `csz`, `cframe`; outputs `osrc`, `osam`, `odim`, `olod`,
 `olmod`, `oframe`, `oframe2`, `oprec`, `odst`, `oloop`, `ovlod`, `ocsz`, `ocframe`),
 `fieldmap.sh` over same-length frames, and the `-d` dump's UniFlex opcodes as labels:
@@ -3577,7 +3577,7 @@ cannot say.
 **Status: spec side, 2026-12-15. Nothing here has run on the GPU.** The section above
 read the smp's fields; this one settles what the **dependent** read names and what the
 driver has to rewrite in it, to compile for a texture state of our own choosing. Shaders
-are `usse2/lab/smpdep/*.glsl`, minimally a varying `v` (and a second `w`), one or two
+are the spec-side workspace, minimally a varying `v` (and a second `w`), one or two
 `sampler2D`s and a bit of GLSL; `fieldmap` runs are `smp-dst-slot` (two
 members) and `smp-two-slot2` (three), and both prints `warn`-free over their
 genuine members only; each manifest's other members are reading aids, said so in
@@ -3709,7 +3709,7 @@ field stays at pair 1 whichever varying is read); and the coordinate-source fram
 destination, pair 0). Their value is negative: the varying's identity and the
 sampler's number do not reach the word.
 
-**The probe, prepared, not run** (`usse2/lab/smp/probe/smp_probe.txt`): the base word
+**The probe, prepared, not run** (the spec-side workspace): the base word
 as the `--copy` round's pixel task, with the coordinate at the texture's centre and
 the texel read back through o0. It needs the harness to put the bound texture's four
 state words in sa0-sa3 first — the compiler's word only names sa0, and on the real
@@ -3720,7 +3720,7 @@ numbering and the state operand together.
 
 The disassembler carries one `smp` form in `tools/usse2/usse2dis/usse2.def` (the
 confirmed lod field, the probable fields above, the mask raw) with the fifteen real
-words in `tests/known.txt` as indices 100-10e. Manifests (`usse2/lab/smp/`):
+words in `tests/known.txt` as indices 100-10e. Manifests (the spec-side workspace):
 `man_lod4.mf` (the confirmed run), `man_lod.mf`, `man_dim.mf`, `man_prec.mf`,
 `man_coord.mf` (the four-variant run that prints no field) and `man_dst.mf`; the
 dim, dst and coord runs warn on program length by design and are reading aids, not
@@ -3733,11 +3733,11 @@ reads the smp word alone. This one asks what the words *around* it must be for t
 read to execute: how many registers each operand takes, when a wait is needed and
 which one, and what a minimal hardware probe is. The corpus is our own GLSL, the
 `smpc_*` family in `gen.py` (`texture()` → `smp_seq()`; each shader declares only what
-it uses, so all of them compile; outputs in `usse2/lab/smp/geno/`). Manifests in
+it uses, so all of them compile; outputs in the spec-side workspace). Manifests in
 `tools/usse2/manifests/`: `smp-lod-frag` (no warn), `smp-pair-seq` (its first two members), `smp-dst-bank` (no warn, but its members differ in the lod mode too),
 `smp-drc`, `smp-dim-seq` and `smp-mask` (reading aid members, each says which).
 Words outside the family are named by file. The probes are
-`usse2/lab/smp/probe/seq_*.asm`, assembled by `sgx2-asm -c sgx544` to the words cited.
+the spec-side workspace, assembled by `sgx2-asm -c sgx544` to the words cited.
 Every word cited is class 0x1c.
 
 **Operand widths (confirmed for the destination; probable for the rest).** The
@@ -3790,7 +3790,7 @@ words are the draw's to place; `sgx544-a31.md`'s round-45 choice (sa10-sa13, S1N
 consecutive sa registers is the reading of that choice, **probable** here: no
 compiler word carries more than its name.
 
-**The minimal sequences** (assembled by `sgx2-asm -c sgx544`; sources in `firmware/work/usse2/lab/smp/probe/`). A read is one word of one register each, so "sample unit N at the coordinate in rA (rB = rA+1), result to rC" is one `smp.2d` with rC as its destination and rA as its coordinate; the register numbers count pairs, so rA is an even register or the internal i<n>. The unit number N is not in the word: the state pair is, and the driver writes the bound texture's four words there. Then the wait, then the use.
+**The minimal sequences** (assembled by `sgx2-asm -c sgx544`; sources in the spec-side workspace). A read is one word of one register each, so "sample unit N at the coordinate in rA (rB = rA+1), result to rC" is one `smp.2d` with rC as its destination and rA as its coordinate; the register numbers count pairs, so rA is an even register or the internal i<n>. The unit number N is not in the word: the state pair is, and the driver writes the bound texture's four words there. Then the wait, then the use.
 - **2D:** `smp.2d pa0, pa0, sa0` -> `e0000000 e0010484` (the compiler's own, `probe/seq_2d.asm`: nop, read, `wdf` `f9200000`, `or o0, pa0, #0 [rpt=3 skipinv]` `50812009`). The assembler writes `smp.2d pa0, pa0, sa0 [h12_15=0xc]` -> `e0000000 e001c484` for the consumed form.
 - **bias:** `smp.2d.bias pa0, pa0, sa0, sa10 [h12_15=0xc]` -> `f0000005 e000c584`: lod h8-9 = 1 and the lod source at sa10; the compiler's `f0000005 e000c500` differs only in S2E (h16, the source's extension) and in its state slot (see the gaps).
 - **explicit lod:** `smp.2d.lod pa0, pa0, sa0, sa10 [h12_15=0xc]` -> `f0000005 e000c684`, lod 2; the compiler's vertex word `f0008005 e080c604` has the same lod and skipinv.
@@ -3798,7 +3798,7 @@ compiler word carries more than its name.
 - **a dependent chain:** `smp.2d pa0, pa0, sa0`, `wdf`, `smp.2d pa0, pa0, sa2 [drc=1]`, `wdf [drc=1]`; the compiler's `e001c404`, `f9200000`, `e0010481`, `f9200001` (`probe/seq_chain.asm`) have drc 0 then 1 like this.
 - **the probe as a task** (`probe/seq_rd.asm`): `nop [nosched]`, the read, `wdf`, `fa440700` (the stock task's own word between sample and output), `or o0, pa0, #0 [rpt=3 skipinv]`, `nop [end]` -- `f8000940`, `e0010484`, `f9200000`, `fa440700`, `50812009`, `f8040140`. The harness sets pa0-pa1 to the texture's centre and puts the four state words at sa0-sa3 before the task runs.
 
-**Assembler gaps found (in `sgx2-asm`, not worked around).** Each line below is its own one-line source (`usse2/lab/smp/probe/gaps.txt` holds them):
+**Assembler gaps found (in `sgx2-asm`, not worked around).** Each line below is its own one-line source (kept in the spec-side workspace):
 - the smp state slot checks a pair number as a register: `smp.2d.bias pa0, pa0, sa5, sa10` and `smp.2d.bias pa0, pa0, sa0, sa5` both fail ("r5 is odd"), and `smp.2d pa0, sa5, pa0` too. With `sa0`/`sa10`, `smp.2d.bias pa0, pa0, sa0, sa5` writes the compiler's `f0000005 e0000584` (S1E 0, S2E 0, lod 1), and `smp.2d.bias pa0, pa0, sa0, sa10` fails on the lod source instead. So the bias with its uniform at sa pair 5 has no spelling whose state and source are both the compiler's: `f0000005 e000c584` (h16 set) at best.
 - **CB1 (h18)** is never written: `smp.2d pa0, r124, sa0` -> `e00f8000 e0010480`, and `i0` (which parses to r124) gives the same, where the compiler's cube word is `e01f0000 e001c800`. The extension bit needs its own path in `sgx2-isa-encode.c`; i0-i3 likely want their own 3-bit number (an operand with h18 set prints as r124 = i0, so i0 should encode 0).
 - `[copy]` is not an item: the mask's float semantics cannot be said.
@@ -3806,10 +3806,10 @@ compiler word carries more than its name.
 ### 0x1c, the cube read, and the bias, lod and gradient forms (oracle, 2026-12-16)
 
 **Status: spec side, 2026-12-16. Nothing here has run on the GPU.** The shaders are
-`usse2/lab/cubelod/q1.glsl` to `q19.glsl` (outputs `o1` to `o19`, chosen words in
+the spec-side workspace to `q19.glsl` (outputs `o1` to `o19`, chosen words in
 `gen/`), compiled by the same harness. Manifests are in `tools/usse2/manifests/`
 (`cubelod-lod`, `cubelod-lod-src-v`, `cubelod-bias-src`, `cubelod-src-bank`; OUTDIR
-`lab/cubelod`); the first two pin fields cleanly, the last two print no `warn:` but
+the spec-side workspace); the first two pin fields cleanly, the last two print no `warn:` but
 their labels move with each other, so they are read with the words. Every word cited
 is class 0x1c. The facts are the compiler's output and the ISA page's hardware notes;
 no new hardware run.
@@ -3938,7 +3938,7 @@ BGRA8888, so a printed RGBA pixel `p0 p1 p2 p3` is the register `p3<<24 | p0<<16
 p1<<8 | p2`. A 4x4 texture, nearest, with known bytes; both a constant coordinate
 (`SGX_DEP_COORD=0.375,0.625`, texel (1,2)) and one texel per pixel (`uv=0.1875,8.1875`
 under `op=dep`), read over rows 0-3 and columns 0-7, so both rows of each row pair and
-every texel. Runs, outputs and scripts: `lab/smp/` (matrix.sh, dn.sh, runs/).
+every texel. Runs, outputs and scripts: the spec-side workspace (matrix.sh, dn.sh, runs/).
 
 **One register, packed U8, in the stored order (confirmed).** The destination of a 2D
 dependent read holds the texel as four 8-bit lanes, exact on every pixel and on both
@@ -4135,7 +4135,7 @@ The compiler and usse_sim still refuse every such word; both could now allow the
 **Status: oracle, 2026-12-19.** The stock compiler on the PC, our own shaders: glmark2's
 jellyfish fragment shader and 24 variants of it (no dependent read, the read alone, more
 independent work before and after the read, two reads, the texel at each precision). Outputs in
-`firmware/work/usse2/lab/depread/out/` (`v.glsl`, `k.glsl`, `h.glsl`); manifests
+the spec-side workspace (`v.glsl`, `k.glsl`, `h.glsl`); manifests
 `wdf-nosched-ireg` and `smp-ret-prec`. The schedule in prose, and what it means for our
 compiler, is in the main repository's `research/runs-2026-12-19/depread/STOCK-PLACEMENT.md`.
 
@@ -4255,7 +4255,7 @@ giving 0-1 floats is the likely answer (G), not yet run.**
 **Status: oracle, 2026-12-19. Nothing here has run on the GPU.** The stock compiler's
 class 0x03 word with width (h20-22) 2 is the two-source float add it uses for three-lane
 and one-lane sums into internal registers, and for some pair-destination sums to o or pa.
-Shaders and fieldmap manifests are in the lab workspace `usse2/lab/c03w2/` (`c03w2-*`
+Shaders and fieldmap manifests are in the lab workspace the spec-side workspace (`c03w2-*`
 manifests); every manifest below ran with no `warn:`. All fields are **oracle**; hardware
 has not probed this form.
 
@@ -4342,7 +4342,7 @@ scalar sums and class 0x01 for vec2/vec4 sums.
 class 0x03 word with width (h20-22) 6 is the two-source float multiply it uses for
 products into internal registers and for some pair-destination products (including the
 one-lane multiply after `flog2` in `pow`). Shaders and fieldmap manifests are in the lab
-workspace `usse2/lab/c03w6/` (`c03w6-*` manifests); every manifest below ran with no
+workspace the spec-side workspace (`c03w6-*` manifests); every manifest below ran with no
 `warn:`. All fields are **oracle**; hardware has not probed this form.
 
 **The form.** `destination = A * B`, with no addend or C operand. In every width-6 word
@@ -4447,13 +4447,13 @@ and one fmul4 with distinct lane values would settle it.
 how the stock compiler encodes a texture read in a vertex program, and what it
 needs that the fragment read does not. All facts are the stock compiler's output
 on the PC (**oracle**): our own GLSL ES 1.00 vertex shaders in
-`firmware/work/usse2/lab/vtex/` (`explore.glsl`, `lit.glsl`, `coord.glsl`,
+the spec-side workspace (`explore.glsl`, `lit.glsl`, `coord.glsl`,
 `coord2.glsl`, `coord3.glsl`, `lodpair.glsl`, `lodpair2.glsl`, `lodunif.glsl`,
 `matrix.glsl`, `two.glsl`, `samestate.glsl`, `lodcalc.glsl`, `bank5.glsl`,
 `swap.glsl`, `bias.glsl`; outputs in the `*out` folders beside them), compared
-with fragment shaders in the same folder and `lab/smp/geno`. The manifests
+with fragment shaders in the same folder and the spec-side workspace. The manifests
 `vtex-coord`, `vtex-lodsrc` and `vtex-lodbank` are in `tools/usse2/manifests/`
-with OUTDIR `lab/vtex`; all three print no `warn:` line.
+with OUTDIR the spec-side workspace; all three print no `warn:` line.
 
 **The instruction.** Every vertex texture read is one class-0x1c `smp` word.
 `texture2D(s, coord)` and `texture2DLod(s, coord, lod)` compile to the same main
@@ -4914,11 +4914,11 @@ the probe page's address in a temporary by a `limm`; probes in
 the driver's pixel task, through its USP, which varying reaches which pa register, in
 what format, and which iteration samples a texture. 102 shaders (99 fragment, 3
 vertex), written into
-`firmware/work/usse2/lab/varypa/` (`vp*.glsl`, `ext*.glsl`, `src*.glsl`, one compile
+the spec-side workspace (`vp*.glsl`, `ext*.glsl`, `src*.glsl`, one compile
 per group), each one varying declaration changed in one way from the next — the number
 of vec4s, a varying's size, its precision, its order, whether it is moved to the
 output or read in an expression, and a `texture2D` after it — with five vertex shaders
-for the o side. The USP was read as raw u16s (`lab/varypa/uspdump.sh`,
+for the o side. The USP was read as raw u16s (the spec-side workspace,
 `uspfield.sh`): its header is 0x8c bytes, list A starts there, and an entry is 12
 bytes, three 32-bit words. Bit values come from the files, not from a tool run,
 wherever a run would mix two answers into one bit; the two runs kept warn only on
@@ -5016,11 +5016,11 @@ each iterator maps to (the list gives the order, not the PDS's number).
 ### Point sprites: gl_PointCoord and gl_PointSize (oracle, 2026-12-19)
 
 **Status: spec side. Nothing here has run on the GPU.** Shaders are in
-`firmware/work/usse2/lab/pointcoord/` (`corpus.glsl` for the manifests, and the `v*/`,
+the spec-side workspace (`corpus.glsl` for the manifests, and the `v*/`,
 `f*/`, `t*/`, `p*/` groups, one property changed per shader), compiled with the stock
 compiler. The USP list A was read as u16s as in the varyings section; the instruction
 fields below come from `tools/usse2/fieldmap.sh` over the `pointcoord-*` manifests
-(OUTDIR `lab/pointcoord/mf_out`), and no run quoted printed a `warn:` line. All
+(OUTDIR the spec-side workspace), and no run quoted printed a `warn:` line. All
 **oracle** unless marked.
 
 **gl_PointCoord arrives as an iterated input in list A, like a varying.** Every
@@ -5154,8 +5154,8 @@ list A entry itself carries no point-sprite flag; the only marker is in the driv
 PDS.
 
 Manifests: `pointcoord-swz`, `pointcoord-lane`, `pointcoord-slot`, `pointcoord-dst`,
-`pointcoord-or` (all from `lab/pointcoord/corpus.glsl`, compiled into
-`lab/pointcoord/mf_out`; the shader sources are ours). **Open:** which coordinate
+`pointcoord-or` (all from the spec-side workspace, compiled into
+the spec-side workspace; the shader sources are ours). **Open:** which coordinate
 slot the driver gives the point coordinate when the shader has varyings; what header
 0x80 counts; the F32/F16 choice for `vec4(gl_PointCoord, 0.0, 1.0)` against a vec4
 add; and whether the four lane-select bits of the class 0x01 scalar min are all

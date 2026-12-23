@@ -8517,10 +8517,6 @@ compile_shader_ints_mode(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       sgx_nir_apply_varying_sums(nir, fs_vary);
    else if (!screen->core->host_tiled && screen->core->usse == SGX_USSE2)
       n_sum = sgx_nir_fold_varying_sums(nir, sums, ARRAY_SIZE(sums));
-   if (vertex)
-      sgx_nir_apply_varying_sums(nir, fs_vary);
-   else if (!screen->core->host_tiled && screen->core->usse == SGX_USSE2)
-      n_sum = sgx_nir_fold_varying_sums(nir, sums, ARRAY_SIZE(sums));
    if (vertex) {
       memset(so->flat_copy, 0, sizeof(so->flat_copy));
       so->flat_inputs = flat_only_inputs(nir, fs_vary);

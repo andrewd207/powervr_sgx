@@ -20,7 +20,7 @@ struct sgx2_blend;
 
 const struct nir_shader_compiler_options *sgx_get_nir_options(bool host_tiled);
 uint32_t sgx_fs_program(struct sgx_context *ctx, struct sgx_pipe_shader *so,
-                        const struct sgxws_blend *b, bool ms4);
+                        const struct sgxws_blend *b, bool ms4, uint32_t *doutu1);
 
 /* Lower and compile a stage's NIR with the driver's passes and compiler
  * options, without uploading the program (for host tests: the same code path
@@ -61,6 +61,8 @@ bool sgx_depth_unit_inplace(struct sgx_context *ctx, struct sgx_pipe_shader *so,
 
 /* the texture units a shader, of either stage, samples (all, when it isn't known) */
 uint32_t sgx_fs_textures_used(const struct sgx_pipe_shader *fs);
+/* the units a shader only queries (textureSize): no TPU read */
+uint32_t sgx_shader_query_units(const struct sgx_pipe_shader *so);
 
 /* the bound fragment shader as the draw samples its textures: itself, or a
  * variant decoding the sRGB views it samples (for lines, one without its

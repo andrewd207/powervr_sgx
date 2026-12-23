@@ -6602,7 +6602,7 @@ sgx2_pds_merge_pick(const struct sgx_ctx *c, nir_function_impl *impl, struct sgx
             const struct sgx_iter *it = &c->iters[k];
 
             if ((int)it->pa == pa && it->comps == 2 && !it->f16 && !it->flat &&
-                !it->pointcoord && !it->colour && !it->sample && !it->proj) {
+                !it->pointcoord && !it->color && !it->sample && !it->proj) {
                pick = tex;
                coord = (int)k;
             }
@@ -6636,7 +6636,7 @@ sgx2_pds_merge_pick(const struct sgx_ctx *c, nir_function_impl *impl, struct sgx
 
       if ((int)k == coord)
          continue;
-      if (it->f16 || it->flat || it->pointcoord || it->colour || it->sample || it->proj ||
+      if (it->f16 || it->flat || it->pointcoord || it->color || it->sample || it->proj ||
           !it->comps || it->comps > S2_VEC4)
          return NULL;
       m->iter_pa[k] = (uint8_t)regs;
@@ -6701,7 +6701,7 @@ sgx2_sample_beside_varyings(const struct sgx_ctx *c, nir_function_impl *impl)
       if (coords & BITFIELD_BIT(k))
          continue;
       others++;
-      colour |= it->comps != S2_VEC4 || it->flat || it->pointcoord || it->colour || it->proj;
+      colour |= it->comps != S2_VEC4 || it->flat || it->pointcoord || it->color || it->proj;
    }
    return others > 1 || (others && (samples > 1 || colour));
 }
@@ -6831,7 +6831,7 @@ s2_emit_tex(struct s2_ctx *s, nir_tex_instr *tex)
    if (cv->kind == S2_VAL_PA) {
       for (unsigned k = 0; k < c->n_iters; k++) {
          const struct sgx_iter *i = &c->iters[k];
-         if (i->pa == cv->n && !i->f16 && !i->flat && !i->pointcoord && !i->colour &&
+         if (i->pa == cv->n && !i->f16 && !i->flat && !i->pointcoord && !i->color &&
              !i->sample && i->comps >= tex->coord_components)
             it = i;
       }
@@ -11679,7 +11679,7 @@ s2_sample_layout(struct s2_ctx *s)
       const struct sgx_iter *it = s->mixed ? &c->iters[s->mixed_iter] : NULL;
 
       if (!s->mixed || others != 1 || s->n_samples != 1 || it->flat || it->pointcoord ||
-          it->colour || it->proj || it->comps != S2_VEC4 || s->texel_colour >= 0) {
+          it->color || it->proj || it->comps != S2_VEC4 || s->texel_colour >= 0) {
          sgx_fail(c, "USSE2: a sample beside other varyings is run for one sample and one "
                      "four-component highp or mediump varying read as numbers");
          return false;

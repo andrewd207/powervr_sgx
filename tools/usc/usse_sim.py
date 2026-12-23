@@ -17,7 +17,7 @@ after an ALU word, or whose reader does not come right after it, is then warned 
 fails the run with --strict (usse2-isa.md "The dot products on hardware"; the simulator
 cannot model the randomness).
 
-The semantics are docs/ISA.md's: what is tagged hardware there is modelled as
+The semantics are docs/ISA.md's: what is tagged hardware there is modeled as
 measured, the rest as documented (oracle) or as the compiler assumes it
 (flagged ASSUMED below). This checks that emitted sequences compute what
 they should under those semantics; it is no substitute for hwt tests on the

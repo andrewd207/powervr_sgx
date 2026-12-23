@@ -105,8 +105,25 @@
 #define SGX_DEBUG_NO_SPEC_EARLY      (1ull << SGX_DEBUG_NO_SPEC_EARLY_SHIFT)
 #define SGX_DEBUG_NO_DISK_CACHE_SHIFT 63
 #define SGX_DEBUG_NO_DISK_CACHE      (1ull << SGX_DEBUG_NO_DISK_CACHE_SHIFT)
+/* SGX_DEBUG's second word, sgx_drv_debug2 (its own table, sgx_drv_debug2_options in sgx_screen.c,
+ * read from the same SGX_DEBUG string): the flags upstream has at bits 39-50 of the first word,
+ * where this word's bits are this branch's own. Named SGX_DEBUG2_* so that a use of one against
+ * sgx_drv_debug doesn't build. */
+#define SGX_DEBUG2_EXACT_EXP2        (1ull << 0)
+#define SGX_DEBUG2_SHADOW_PCF        (1ull << 1)
+#define SGX_DEBUG2_NO_INST_BATCH     (1ull << 2)
+#define SGX_DEBUG2_NO_NORM16         (1ull << 3)
+#define SGX_DEBUG2_NO_FLAT_MIXED     (1ull << 4)
+#define SGX_DEBUG2_NO_ZS_KEEP        (1ull << 5)
+#define SGX_DEBUG2_NO_SUBDATA_KEEP   (1ull << 6)
+#define SGX_DEBUG2_NO_DIRECT_UPLOAD  (1ull << 7)
+#define SGX_DEBUG2_CUBE_LOD          (1ull << 8)
+#define SGX_DEBUG2_NO_LAZY_CLEAR     (1ull << 9)
+#define SGX_DEBUG2_NO_ZLS_SAMPLE     (1ull << 10)
+#define SGX_DEBUG2_NO_FLAT_ZC        (1ull << 11)
 
 extern uint64_t sgx_drv_debug;
+extern uint64_t sgx_drv_debug2;
 struct sgx_screen;
 /* whether occlusion queries count in the ISP's visibility counters (the
  * kernel and microkernel collect them, and SGX_DEBUG=nocounters doesn't ask
@@ -149,6 +166,14 @@ sgx_bigvary(void)
 {
    return sgx_glsl130() && !(sgx_drv_debug & SGX_DEBUG_NO_BIGVARY);
 }
+
+/* 16-bit norm textures kept at 16 bits (F32 planes, sampled from a copy the
+ * TPU filters: sgx_tex_srgb16), unless nonorm16 */
+static inline bool
+sgx_norm16(void)
+{
+   return sgx_glsl130() && !(sgx_drv_debug2 & SGX_DEBUG2_NO_NORM16);
+}
 bool sgx_vtf(void);
 bool sgx_tbo(void);
 /* SGX_DUMP_CODE=dir: every compiled program's instructions written there */
@@ -171,6 +196,9 @@ struct sgx_screen {
    /* the services connection; one per screen, used under lock */
    struct sgxws_dev *dev;
    simple_mtx_t lock;
+   /* clears held back (sgx_resource.lazy), under lock */
+   struct sgx_lazy_clear *lazy[16];
+   unsigned n_lazy;
    uint64_t spare_bytes; /* textures' spare copies (p_atomic) */
    /* SGX544, SGX_DEBUG=stats (p_atomic): the own buffers (rows) of textures that are sampled
     * from a copy: their bytes, of them those a render or a sampler has used, and the time
@@ -185,7 +213,7 @@ struct sgx_screen {
     * the kernel's limit on sets is the file's (sgx_draw.c) */
    int rt_sets, rt_ctxs;
    /* The one hardware render context (CCB, parameter buffer) of the process,
-    * shared by every pipe context and serialised by the lock, as the DDK runs a
+    * shared by every pipe context and serialized by the lock, as the DDK runs a
     * GL client on one render context: a second render context with a parameter
     * buffer of its own makes the microkernel's renders slow and then lock up
     * (an application with two GL contexts).  A frame being
@@ -206,6 +234,7 @@ struct sgx_screen {
     * that frame is submitted (sgx_resource_destroy) */
    struct sgx_resource **doomed;
    unsigned n_doomed, max_doomed;
+   uint64_t doomed_bytes; /* their device copies (under lock) */
 
    /* Small buffers' device copies, cut from slabs of device memory
     * (sgx_buffer_vbo): a game that re-specifies its vertex buffer every draw
@@ -214,6 +243,10 @@ struct sgx_screen {
     * last read by is done */
    struct pb_slabs vbo_slabs;
    bool vbo_slabs_ok;
+
+   /* the screen's first context is made: it drew the warm-up render if one
+    * was due (sgx_context.c warm_up); under lock */
+   bool warmed;
 
    /* kmsro: the display device scanout buffers are allocated on */
    bool zero_copy; /* sgxws_device_info.zero_copy, unless SGX_DEBUG=nozerocopy */

@@ -14,7 +14,7 @@
  *  - fragment varyings: iterated by the PDS into pa, F32, one register per
  *    component, in the order of USP list A; a varying's iterator is its
  *    texture coordinate set + 1;
- *  - fragment colour: packed BGRA8 in a pa register (USP header 0x66-0x6c);
+ *  - fragment color: packed BGRA8 in a pa register (USP header 0x66-0x6c);
  *  - vertex attributes: attribute slot k at pa[4k..4k+3];
  *  - vertex outputs: position o0-o3, then the texture coordinate sets in
  *    order, each its size, then the point size.
@@ -194,6 +194,10 @@ struct sgx_compile_options {
     * saturate lowered as for the SGX530, sin/cos by polynomial */
    bool usse2;
    bool verbose;
+   /* highp fexp2 near one rebuilt as 1 + x*ln2 (sgx_nir.c lower_near_exp2):
+    * four more instructions an exp2, so pow, exp, sinh and tanh pay them
+    * too; off unless asked for (SGX_DEBUG=exactexp) */
+   bool exact_exp2;
    /* mediump/lowp arithmetic in F16 (NIR from Mesa's precision lowering):
     * F16 iteration, fmad16, F16/C10 uniforms */
    bool f16;
@@ -221,8 +225,8 @@ struct sgx_compile_options {
    unsigned poly_offset;
    /* fragment shader: bit n set, texture unit n's texels arrive with red and
     * blue swapped (an RGBA8 view sampled as T1 0x0d):
-    * byte 0 is blue, 2 red, the colour output's order. A texel that is the
-    * colour as it is then needs no instruction; other reads unpack zyxw */
+    * byte 0 is blue, 2 red, the color output's order. A texel that is the
+    * color as it is then needs no instruction; other reads unpack zyxw */
    uint32_t tex_bgra;
    /* USSE2 fragment programs: the cheap forms of a compositor's colours. A texel with its
     * alpha forced to one is the texel ORed with the alpha byte; arithmetic on the draw's
@@ -241,6 +245,14 @@ struct sgx_compile_options {
     * copy: two planes, each a 32-bit word of two unorm16 channels (R | G
     * << 16, then B | A << 16), one dependent read per plane */
    uint32_t tex_srgb16;
+   /* of those, the copies of a 16-bit norm texture (R16, RG16, RGBA16 and
+    * the snorm ones): n16_one, one plane (R | G << 16; B 0, A 1);
+    * n16_snorm, snorm16 halves */
+   uint32_t tex_n16_one, tex_n16_snorm;
+   /* of those, units whose plane reads the PDS may make (non-dependent, a
+    * varying as the coordinate): plane 0 from the unit's state, plane 1 from
+    * unit + SGX_N16_PLANE1_UNIT's, which the driver fills */
+   uint32_t tex_n16_pds;
    /* fragment shader: the driver's PDS samples a non-dependent texture from
     * the coordinate set itself, so a varying only such samples read needs no
     * plain iteration of its own (one PDS sample, no iteration).
@@ -258,9 +270,9 @@ struct sgx_compile_options {
     * Phase 0 (code)
     * runs for every rasterized fragment and computes only the discard test,
     * ending in the feedback nop; phase 1 (code1) runs for visible pixels
-    * only and computes the colour from the inputs again. Only PA carries
+    * only and computes the color from the inputs again. Only PA carries
     * over: both phases share one iteration list and one constant map.
-    * Straight-line programs with one discard and a colour store; others stay
+    * Straight-line programs with one discard and a color store; others stay
     * one block (n_code1 = 0) */
    bool split_phases;
    /* with f16_samples: the driver also sets the F16-return T3 bits in a
@@ -285,7 +297,7 @@ struct sgx_compile_options {
    unsigned ubo_base_k;
    /* fragment: bit i, output i (FRAG_RESULT_DATA0 + i) arrives as one 32-bit
     * word already packed for its render target's format (the driver's
-    * nir_format_pack): it goes to colour_pa as it is, with no BGRA8
+    * nir_format_pack): it goes to color_pa as it is, with no BGRA8
     * conversion. Only output 0 so far. A load_output of output 0 reads the
     * tile's word in o0, for a blend the driver writes in NIR */
    uint8_t rt_packed;
@@ -459,6 +471,13 @@ struct sgx_compile_options {
     * instance slots only: a USSE2 vertex task is one invocation per vertex and
     * never votes). 0: none, and such a loop keeps its plain break */
    unsigned group_k;
+   /* varyings past the sets (sgx_varying.mem, docs/GL3.md "Varyings past
+    * the ten sets"): the constant number whose word holds the draw piece's
+    * record block address; in a fragment program spill_k + 1 and + 2 hold
+    * the byte offsets of corners A and B from the provoking record.  The
+    * vertex program's records are numbered by the raw integer in
+    * PA[spill_slot_pa], and PA[spill_slot_pa + 1..3] is sgx_ov.  0: none */
+   unsigned spill_k, spill_slot_pa;
 };
 
 /* the instance slot buffer group_k points at, for each stage: 8192 slots of
@@ -468,10 +487,12 @@ struct sgx_compile_options {
 /* nir_tex_instr.backend_flags: a texelFetch lowered to txl (the driver's
  * lower_tex_array reads it too) */
 #define SGX_TEX_FETCH 1
-#define SGX_TEX_PLANAR 2 /* a plane of a tex_r32x4 / x2 unit: always dependent */
+#define SGX_TEX_PLANAR 2 /* a plane of a tex_r32x4 / x2 / srgb16 unit: dependent, but tex_n16_pds ones */
 #define SGX_TEX_PLANE_SHIFT 2
+/* the PDS state slot of a tex_n16_pds unit's plane 1: unit + this */
+#define SGX_N16_PLANE1_UNIT 16
 /* its texel feeds a ddx/ddy (or fwidth): the sample must run on the quad's
- * helper instances, or the neighbour holds another pixel's texel. Bit 4:
+ * helper instances, or the neighbor holds another pixel's texel. Bit 4:
  * bits 2-3 are the r32 plane index (SGX_TEX_PLANE_SHIFT), so this must not
  * share them or every marked plane read samples the next channel. */
 #define SGX_TEX_DERIV 16
@@ -501,6 +522,10 @@ struct sgx_compile_options {
  * none has (bit 6) */
 #define SGX_TEX_WORD 64
 
+/* a cube sample's explicit level from a temporary, as a fetch's (a constant
+ * level in a constant register reads other texels) */
+#define SGX_TEX_LOD_REG 64
+
 /* a vertex attribute's raw format in PA, unpacked by the shader. Components
  * a format doesn't hold read as 0, 0, 1 (y, z, w) */
 enum sgx_vtx_fmt {
@@ -510,8 +535,9 @@ enum sgx_vtx_fmt {
    SGX_VF_F32_3,
    SGX_VF_UNORM8_4,    /* one dword, x in the low byte, each / 255 */
    SGX_VF_SSCALED16_2, /* one dword, x the signed low half, y the high one, not
-                          normalised */
+                          normalized */
    SGX_VF_BGRA8_4,     /* UNORM8_4 with x in byte 2 and z in byte 0 */
+   SGX_VF_SSCALED16_4, /* two dwords of SSCALED16_2: x, y then z, w */
 };
 
 /* varying -> texture coordinate set (sgx_assign_varyings) */
@@ -546,6 +572,10 @@ struct sgx_varying {
    bool coord;
    /* 0, or how it is interpolated: varyings of different kinds don't share a set */
    uint8_t kind;
+   /* past the sets: rows * comps words of the vertex's record from dword,
+    * stored by the vertex program and loaded by the fragment one; no set */
+   bool mem;
+   uint8_t dword;
 };
 
 /* noperspective: the vertex shader writes v * w (gl_Position.w) and w
@@ -555,6 +585,12 @@ struct sgx_varying {
  * varying is noperspective */
 #define SGX_NOPERSPECTIVE_W "sgx_w"
 
+/* with varyings in memory: the provoking vertex's record number and the
+ * weights of corners A and B (highp, three components), the vertex
+ * program's from its spill input */
+#define SGX_SPILL_OV "sgx_ov"
+/* a record's words at most: ld's offset is 7 bits */
+#define SGX_MAX_SPILL_DWORDS 120
 /* a varying component the fragment program reads as a linear form of the vertex program's
  * outputs (sgx_nir_fold_varying_sums): the vertex program writes k + the sum of coef * output
  * component there, and the outputs the forms name are not laid out */
@@ -576,14 +612,16 @@ struct sgx_varyings {
    struct sgx_varying v[32];
    /* set 0 reserved (vertex shaders that write gl_PointSize) */
    bool point_size;
-   /* set 0 is the TA's vertex colour (output select b11): four F32
-    * components after the position, iterated by the PDS as the colour source
+   /* set 0 is the TA's vertex color (output select b11): four F32
+    * components after the position, iterated by the PDS as the color source
     * into one register as BGRA8 (B in byte 0, R in byte 2),
     * the one source it iterates flat */
-   bool colour;
+   bool color;
    unsigned set_comps[SGX_MAX_SETS];
    /* the varyings don't fit the ten sets of four, packed (sgx_pack_varyings) */
    bool overflow;
+   /* words a vertex's record holds (sgx_varying.mem); 0: none */
+   unsigned mem_dwords;
    /* the fragment layout's varying sums, for the vertex program (sgx_nir_apply_varying_sums) */
    unsigned n_sum;
    struct sgx_vary_sum sum[SGX_MAX_VARY_SUMS];
@@ -671,6 +709,10 @@ struct sgx_sample_info {
    /* dependent: the state is the program's, its 4 words in r<state_r> on
     * (a texture_handle source), not the block above */
    uint8_t state_in_r, state_r;
+   /* dependent: it ends the code before a label at the same index (an if's
+    * then arm that ends in it): a branch to the label doesn't run it, but
+    * does run the samples after the label */
+   uint8_t pre_label;
    uint64_t smp; /* dependent: the smp, destination r0, texture state #0 */
 };
 
@@ -733,7 +775,7 @@ struct sgx_shader {
    struct sgx_const_map consts[SGX_MAX_CONST_MAP];
    unsigned n_iters; /* fragment: PDS iterations, in PA order */
    struct sgx_iter_info iters[16];
-   unsigned colour_pa; /* fragment: packed BGRA8 colour register */
+   unsigned color_pa; /* fragment: packed BGRA8 color register */
    bool discards; /* fragment: p1 = keep at the feedback nop (USP labels 4/5) */
    /* USSE2 fragment that discards: two phases. Word 0 is phas.i naming phase 1, whose
     * first instruction is word phase1: the uploader adds the program's place in its code
@@ -858,6 +900,8 @@ bool sgx_narrow_precision(unsigned precision);
  * F32 dword (not lowp/mediump, or a packed slot listing several
  * contributors). */
 bool sgx_split_integer_varying(const struct nir_variable *var);
+/* Whether a highp flat float travels as two exact 16-bit rows. */
+bool sgx_split_flat_float(const struct nir_variable *var);
 /* The same in a layout past its ten sets: a packed slot goes by its own
  * precision, the widest it holds (mesa/patches/0014), and one carrying a
  * flat float's bits keeps its two rows (0015). */
@@ -1155,6 +1199,8 @@ struct nir_def *sgx_npot_wrap_axis(struct nir_builder *b, struct nir_def *x, str
  * to lower before sgx_compile. Call after the texture and sampler indices
  * are final */
 bool sgx_txd_lowered(const struct nir_tex_instr *tex, const void *data);
+/* one texelFetch as sgx_lower_tex makes it (false: left as it is) */
+bool sgx_txf_to_txl(struct nir_builder *b, struct nir_tex_instr *tex);
 bool sgx_lower_tex(struct nir_shader *s,
                    const struct sgx_compile_options *opts);
 
@@ -1162,11 +1208,7 @@ bool sgx_lower_tex(struct nir_shader *s,
 int sgx_compile(struct nir_shader *nir, const struct sgx_compile_options *opts,
                 const struct sgx_varyings *vary, struct sgx_shader *out);
 
-/* Units a 3D sample with a texel offset reads (none on host_tiled): the
- * driver keeps lower_lod_ctl on them. */
-uint32_t sgx_vol_offset_units(const struct nir_shader *nir, bool host_tiled);
-
-/* One colour word packed for the PBE (the driver's render-target packing).
+/* One color word packed for the PBE (the driver's render-target packing).
  * kind 0/1: B, G, R, A bytes; 2: R32; 3+c: channel c of an RG32/RGBA32 plane */
 struct nir_def *sgx_pack_word(struct nir_builder *b, struct nir_def *v,
                               unsigned wm, unsigned kind);

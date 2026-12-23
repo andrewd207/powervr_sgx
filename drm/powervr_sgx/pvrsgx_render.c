@@ -293,6 +293,18 @@ static unsigned int pvrsgx_sgx544_ovl_one_list;
 module_param_named(sgx544_ovl_one_list, pvrsgx_sgx544_ovl_one_list, uint, 0444);
 MODULE_PARM_DESC(sgx544_ovl_one_list, "SGX544 overlap, on trial: a TA beside a running 3D takes its pages from the live free list, which is loaded as new only when the GPU is idle; replaces sgx544_pb_halves (default 0)");
 
+/* Never given to a context, so never the GPU's: freed now, so the next PB gets the heap's base. */
+static void pb_free_unused(struct pvrsgx_device *sdev, struct pvrsgx_pb *pb)
+{
+	pvrsgx_kobj_free_unused(sdev, &pb->blocks);
+	pvrsgx_kobj_free_unused(sdev, &pb->desc);
+	pvrsgx_kobj_free_unused(sdev, &pb->freelist);
+	pvrsgx_kobj_free_unused(sdev, &pb->buf);
+	bitmap_free(pb->seen);
+	kvfree(pb->order);
+	kfree(pb);
+}
+
 static struct pvrsgx_pb *pb_create(struct pvrsgx_device *sdev, u32 req_pages)
 {
 	struct pvrsgx_pb *pb = kzalloc_obj(*pb);
@@ -359,14 +371,7 @@ static struct pvrsgx_pb *pb_create(struct pvrsgx_device *sdev, u32 req_pages)
 	return pb;
 
 fail:
-	/* Never sent to the GPU: freed now, so a retry gets the heap's base again. */
-	pvrsgx_kobj_free_unused(sdev, &pb->blocks);
-	pvrsgx_kobj_free_unused(sdev, &pb->desc);
-	pvrsgx_kobj_free_unused(sdev, &pb->freelist);
-	pvrsgx_kobj_free_unused(sdev, &pb->buf);
-	bitmap_free(pb->seen);
-	kvfree(pb->order);
-	kfree(pb);
+	pb_free_unused(sdev, pb);
 	return ERR_PTR(err);
 }
 
@@ -400,6 +405,12 @@ struct pvrsgx_pb *pvrsgx_pb_get(struct pvrsgx_device *sdev, u32 req_pages)
 		req_pages = cap;
 
 	mutex_lock(&sdev->pb_lock);
+	/* Made ahead at the default size, and no context has had it: made again at this one. */
+	if (sdev->pb && !sdev->pb->used && req_pages &&
+	    req_pages != (sdev->pb->req_pages ?: pvrsgx_pb_default_pages(sdev))) {
+		pb_free_unused(sdev, sdev->pb);
+		sdev->pb = NULL;
+	}
 	if (!sdev->pb) {
 		pb = pb_create(sdev, req_pages);
 		if (IS_ERR(pb)) {
@@ -416,9 +427,33 @@ struct pvrsgx_pb *pvrsgx_pb_get(struct pvrsgx_device *sdev, u32 req_pages)
 		return ERR_PTR(-EINVAL);
 	}
 	pb = sdev->pb;
+	pb->used = true;
 	kref_get(&pb->ref);
 	mutex_unlock(&sdev->pb_lock);
 	return pb;
+}
+
+/*
+ * The device's PB at the default size, ahead of the first context: making it
+ * (16 MiB written and switched to write-combined) was most of that context's
+ * creation after a boot. Its size in pages, or 0 if there was one already or
+ * it couldn't be made.
+ */
+u32 pvrsgx_pb_prewarm(struct pvrsgx_device *sdev)
+{
+	struct pvrsgx_pb *pb;
+	u32 pages = 0;
+
+	mutex_lock(&sdev->pb_lock);
+	if (!sdev->pb) {
+		pb = pb_create(sdev, 0);
+		if (!IS_ERR(pb)) {
+			sdev->pb = pb;
+			pages = pb->pages;
+		}
+	}
+	mutex_unlock(&sdev->pb_lock);
+	return pages;
 }
 
 static struct pvrsgx_kobj *pb_mapped(struct pvrsgx_pb *pb, int i)
@@ -989,7 +1024,7 @@ int pvrsgx_cmd_take(struct pvrsgx_device *sdev, const struct pvrsgx_cmd_def *def
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 /*
  * debugfs "render" keeps the last render submitted: a reference, swapped in
- * the ioctl, so the old one is put outside fence signalling. A new dataset
+ * the ioctl, so the old one is put outside fence signaling. A new dataset
  * forgets the last kick, so a freed dataset's address can't match it.
  */
 static struct pvrsgx_rt_dataset *dbg_track(struct pvrsgx_render_dbg *d,
@@ -1104,7 +1139,7 @@ void pvrsgx_render_job_fini(struct pvrsgx_job *job)
 /*
  * Where the render's visibility counters go (DRM_POWERVR_SGX_EXT_VIS_RESULTS):
  * the buffer is mapped here, at submit, as completion runs in the fence
- * signalling path, where a mapping can't be taken.
+ * signaling path, where a mapping can't be taken.
  */
 int pvrsgx_render_vis_init(struct drm_file *file, struct pvrsgx_job *job)
 {
@@ -1134,7 +1169,7 @@ int pvrsgx_render_vis_init(struct drm_file *file, struct pvrsgx_job *job)
 
 /*
  * A render done: its counters, which the microkernel summed into the
- * dataset's result block, to the client's buffer. In the fence signalling
+ * dataset's result block, to the client's buffer. In the fence signaling
  * path: no allocation, no lock that waits.
  */
 void pvrsgx_render_job_done(struct pvrsgx_job *job)

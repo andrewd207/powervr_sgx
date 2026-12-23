@@ -290,7 +290,7 @@
  * driver takes USSE2 code only with allow_unisolated=1.
  *
  * Cases, 64x64 BGRA8888:
- *   clear    nothing  -> strided            every pixel the clear shader's colour
+ *   clear    nothing  -> strided            every pixel the clear shader's color
  * and from a CPU-written pattern:
  *   copy   strided  -> strided            exact copy
  *   up     strided  -> twiddled           (texture upload)
@@ -906,8 +906,8 @@ static uint32_t clear_w = 64;
 static int event_at_0;
 static struct buf evb;
 
-/* phas.i #0, #0 [wait=7]; limm o0, #CLEAR_COLOUR [end] */
-static uint32_t CLEAR_COLOUR = 0xff00ff00u;
+/* phas.i #0, #0 [wait=7]; limm o0, #CLEAR_COLOR [end] */
+static uint32_t CLEAR_COLOR = 0xff00ff00u;
 static uint32_t clear_shader[4096] = { 0x00000000, 0xfa440700, 0x0000ff00, 0xfc27f181 };
 static uint32_t clear_words = 4;
 static int clear_user;	/* -S or -K given: the clear shader as given, on any core */
@@ -2823,14 +2823,14 @@ static uint32_t box(uint32_t x, uint32_t y)
 	return v;
 }
 
-static uint32_t clear_colour(uint32_t x, uint32_t y)
+static uint32_t clear_color(uint32_t x, uint32_t y)
 {
 	(void)x, (void)y;
-	return CLEAR_COLOUR;
+	return CLEAR_COLOR;
 }
 
 /*
- * USSE2 (SGX544): the clear as stores of CLEAR_COLOUR into the clear_w x clear_w
+ * USSE2 (SGX544): the clear as stores of CLEAR_COLOR into the clear_w x clear_w
  * block at dst (pitch 64), in a code object of its own; -t is its temporaries.
  */
 static void usse2_clear(uint32_t dst)
@@ -2898,11 +2898,11 @@ static void usse2_clear(uint32_t dst)
 			clear_shader[pre++] = 0;
 			clear_shader[pre++] = 0xfa440700;
 		}
-		sgxtex_usse2_limm(clear_shader + pre, 0, CLEAR_COLOUR);
+		sgxtex_usse2_limm(clear_shader + pre, 0, CLEAR_COLOR);
 		clear_shader[pre + 1] |= 1 | (pix_mode & 1 ? SKIPINV : 0) | (pix_mode & 2 && !(pix_mode & 16) ? 1u << 18 : 0);
 		pre += 2;
 		for (uint32_t o = 1; pix_mode & 32 && o < 8; o++, pre += 2) {	/* b5: o1-o7 the colour too */
-			sgxtex_usse2_limm(clear_shader + pre, o, CLEAR_COLOUR);
+			sgxtex_usse2_limm(clear_shader + pre, o, CLEAR_COLOR);
 			clear_shader[pre + 1] |= 1 | (pix_mode & 1 ? SKIPINV : 0);
 		}
 		if (pix_mode & 16) {	/* o0 read back and stored at the probe page + 8 (sgx2-asm words) */
@@ -2928,7 +2928,7 @@ static void usse2_clear(uint32_t dst)
 		}
 	}
 	clear_words = sgxtex_usse2_clear_stores(clear_shader + pre, sizeof(clear_shader) / 4 - pre, dst,
-						 CLEAR_COLOUR, clear_w, clear_w, 64, !no_end_word);
+						 CLEAR_COLOR, clear_w, clear_w, 64, !no_end_word);
 	if (!clear_words)
 		die("the clear of stores doesn't fit", EINVAL);
 	clear_words += pre;
@@ -4464,7 +4464,7 @@ int main(int argc, char **argv)
 			break;
 		}
 		case 'K':
-			CLEAR_COLOUR = 0x12345678;
+			CLEAR_COLOR = 0x12345678;
 			memcpy(clear_shader, clear_shader_k, sizeof(clear_shader_k));
 			clear_user = 1;
 			break;
@@ -4845,7 +4845,7 @@ int main(int argc, char **argv)
 				       "not the source's colour");
 			if (probeb.cpu && pix_mode >= 0 && pix_mode & 16)
 				printf("--pix o0 read back: 0x%08x (%s)\n", ((volatile uint32_t *)probeb.cpu)[2],
-				       ((volatile uint32_t *)probeb.cpu)[2] == CLEAR_COLOUR ? "o0 holds the colour" :
+				       ((volatile uint32_t *)probeb.cpu)[2] == CLEAR_COLOR ? "o0 holds the colour" :
 				       "not the colour");
 			if (probeb.cpu)
 				printf("probe 0x%08x: 0x%08x (%s)\n", probe_addr, *(volatile uint32_t *)probeb.cpu,
@@ -4857,7 +4857,7 @@ int main(int argc, char **argv)
 			if (tex_mode)
 				tex_order(&sb, tgt_px * tgt_px);
 			bad |= check("clear", e, &sb, clear_w, clear_w, tgt_px,
-				     tex_mode ? tex_texel : clear_colour);
+				     tex_mode ? tex_texel : clear_color);
 		if (probe_file && (ta_3d || copy_mode))
 			probe_report(&sb);
 		}

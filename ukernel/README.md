@@ -1,7 +1,7 @@
 # ukernel: an open SGX545 microkernel
 
 The open replacement for Imagination's USSE microkernel (the "EDM"). Written
-from the behavioural spec in `docs/UKERNEL.md` — what the DDK microkernel
+from the behavioral spec in `docs/UKERNEL.md` — what the DDK microkernel
 *does*, reproduced in our own code and layout — never translated from its
 bytes.
 
@@ -9,7 +9,7 @@ bytes.
 |---|---|
 | `ukernel.py` | the microkernel in USSE assembly (entries as labels; register-programming tables = docs/UKERNEL.md §7) |
 | `build.py` | assembles it with `sgx-asm` (built from `sgx.xml` by `sgx-asm.sh`; `SGX_ASM` points at it) into the firmware image, plus a JSON manifest of entry byte-offsets |
-| `test_emu.py` | drives each entry through the offline emulator (`tools/ukernel/`) and asserts docs/UKERNEL.md's behaviour; no GPU, no trace |
+| `test_emu.py` | drives each entry through the offline emulator (`tools/ukernel/`) and asserts docs/UKERNEL.md's behavior; no GPU, no trace |
 | `run_ours.py` | runs ours through a whole frame and lists the core registers it programs, per phase |
 | `usse2.py` | the USSE2 layer: the handlers' text for `sgx2-asm` (SGX544), and the forms it refuses |
 | `test_usse2.py` | offline checks of the SGX544 image (gaps refused, moe, end flag, branch targets, patch site) |
@@ -60,7 +60,7 @@ Implemented and validated offline (no hardware):
 
 `run_ours.py` confirms ours programs **every** struct-sourced core register
 with the same value as the DDK, per phase, for four frames (the reference DDK
-capture and three `frame-fake` scenes: default, a 320×200 clear+colour, and a
+capture and three `frame-fake` scenes: default, a 320×200 clear+color, and a
 depth test), and that the TA status-value writes to the sync heap match the
 DDK's (7 on the reference capture).
 
@@ -180,7 +180,7 @@ from it) declares the capabilities the loader must assume. Bits:
 | 1 (0x2) | `SECURE` | the background-object PDS block is written by the host (CPU) at submit, not by the microkernel's event-driven module, so the loader can isolate each client address space from the firmware's own heaps instead of mapping them into every context. Set by default (`UK_FEATURES`, default 2). |
 | 7 (0x80) | `RENDER_3D` | the image runs `CMD_RENDER_3D` (8): a render job's 3D in the render form, kicked in a render's order (0x043c's handshake after the invalidates) and completed on both EVENT_STATUS b18 and b0 (the SGX544 image, `cores/sgx544.py`, `RENDER_3D_FORM`). The driver sends it only to an image that declares it. |
 
-A loader keys its behaviour on these bits, not on the build id, so an image can
+A loader keys its behavior on these bits, not on the build id, so an image can
 state exactly which protocol it implements. The upstream DRM driver loads only
 images that declare `SECURE` (bit 1) unless a compat config is set, so a
 feature-0 image is a dev/test-only build; `UK_FEATURES` defaults to 2 so the

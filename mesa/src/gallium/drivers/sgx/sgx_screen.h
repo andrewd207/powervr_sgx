@@ -121,6 +121,8 @@
 #define SGX_DEBUG2_NO_LAZY_CLEAR     (1ull << 9)
 #define SGX_DEBUG2_NO_ZLS_SAMPLE     (1ull << 10)
 #define SGX_DEBUG2_NO_FLAT_ZC        (1ull << 11)
+#define SGX_DEBUG2_VIS_SPLIT         (1ull << 12)
+#define SGX_DEBUG2_VIS_SPILL         (1ull << 13)
 
 extern uint64_t sgx_drv_debug;
 extern uint64_t sgx_drv_debug2;

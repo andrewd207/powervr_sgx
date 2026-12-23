@@ -54,8 +54,8 @@ def macro_body(text, name):
     m = re.search(r"#define\s+" + re.escape(name) + r"\b(.*)", text)
     if not m:
         return None
-    # (.*) stops before the newline; the continuation lines start after it.
-    line, rest = m.group(1), text[m.end() + 1:]
+    # rest starts after the first line's newline, so continuations are read
+    line, rest = m.group(1), text[m.end():].split("\n", 1)[-1]
     while line.rstrip().endswith("\\"):
         nl = rest.split("\n", 1)
         line = line.rstrip()[:-1] + nl[0]

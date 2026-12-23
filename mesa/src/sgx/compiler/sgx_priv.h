@@ -565,6 +565,9 @@ enum sgx_debug2 {
     * quad's four does, as vertex loops do (an experiment, #279; the upstream SGX_COMPILER_DEBUG bit 35
     * is SGX_DBG_NO_PAIR_REUSE here, every one of that word's 64 bits being taken) */
    SGX_DBG2_FS_ANY_LOOPS = BITFIELD64_BIT(39),
+   /* every quad vote shares the group's flags through memory, even while the instance that decides
+    * still runs (upstream SGX_COMPILER_DEBUG bit 36, SGX_DBG_NO_PAIR_BCAST here) */
+   SGX_DBG2_NO_VOTE_SKIP = BITFIELD64_BIT(40),
 };
 
 static inline bool

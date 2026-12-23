@@ -177,14 +177,15 @@ from it) declares the capabilities the loader must assume. Bits:
 | bit | name | meaning |
 |---|---|---|
 | 0 (0x1) | `CLEANUP_V2` | the DDK's two-phase resource cleanup. **This image does NOT set it** — this microkernel uses a simpler defer-and-hold cleanup, so the loader must not expect the v2 protocol. |
-| 1 (0x2) | `SECURE` | the background-object PDS block is written by the host (CPU) at submit, not by the microkernel's event-driven module, so the loader can isolate each client address space from the firmware's own heaps instead of mapping them into every context. Set by default (`UK_FEATURES`, default 2). |
+| 1 (0x2) | `SECURE` | the background-object PDS block is written by the host (CPU) at submit, not by the microkernel's event-driven module, so the loader can isolate each client address space from the firmware's own heaps instead of mapping them into every context. Set by default. |
+| 4 (0x10) | `VIS_RESULTS` | (SGX545) at each render's completion the microkernel adds the ISP's eight visibility counters to the result block the render details name, so occlusion queries count in hardware. Set by default; the SGX545's `UK_FEATURES` default is 0x12. |
 | 7 (0x80) | `RENDER_3D` | the image runs `CMD_RENDER_3D` (8): a render job's 3D in the render form, kicked in a render's order (0x043c's handshake after the invalidates) and completed on both EVENT_STATUS b18 and b0 (the SGX544 image, `cores/sgx544.py`, `RENDER_3D_FORM`). The driver sends it only to an image that declares it. |
 
 A loader keys its behavior on these bits, not on the build id, so an image can
 state exactly which protocol it implements. The upstream DRM driver loads only
 images that declare `SECURE` (bit 1) unless a compat config is set, so a
-feature-0 image is a dev/test-only build; `UK_FEATURES` defaults to 2 so the
-default build is the upstream-loadable one.
+feature-0 image is a dev/test-only build; the default build sets `SECURE` so it
+is the upstream-loadable one.
 
 ## Manifest fields
 

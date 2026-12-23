@@ -450,10 +450,10 @@ enum sgx_debug {
 enum sgx_debug2 {
    /* USSE2: an instruction's destination never takes a pair one of its own operands reads for
     * the last time (s2_place) */
-   SGX_DBG2_NO_INPLACE = BITFIELD64_BIT(0),
+   SGX_DBG2_NO_INPLACE = BITFIELD64_BIT(18),
    /* USSE2: a program with dependent reads is scheduled for fewer temporaries only past the
     * window of 28 less its iterated pa, as other programs are (s2_sched_budget) */
-   SGX_DBG2_NO_TEX_BUDGET = BITFIELD64_BIT(1),
+   SGX_DBG2_NO_TEX_BUDGET = BITFIELD64_BIT(20),
    /* USSE2: a dependent read's repeat or mirror axis is wrapped in the shader, not by the texture
     * unit (lower_dep_wrap) */
    SGX_DBG2_NO_DEP_HW_WRAP = BITFIELD64_BIT(2),
@@ -501,12 +501,12 @@ enum sgx_debug2 {
    SGX_DBG2_NO_FMA_VY = BITFIELD64_BIT(17),
    /* the fragment program reads two float varyings it only adds as they are, as before, not
     * one varying the vertex program writes as their sum (sgx_vary_sum.c) */
-   SGX_DBG2_NO_VARY_SUM = BITFIELD64_BIT(18),
+   SGX_DBG2_NO_VARY_SUM = BITFIELD64_BIT(0),
    /* USSE2: no second late order once the copies are coalesced, as before (s2_late_again) */
    SGX_DBG2_NO_LATE_AGAIN = BITFIELD64_BIT(19),
    /* only sums of two whole varyings are read as one, as before, not every linear form with
     * constant coefficients (sgx_vary_sum.c) */
-   SGX_DBG2_NO_VARY_LIN = BITFIELD64_BIT(20),
+   SGX_DBG2_NO_VARY_LIN = BITFIELD64_BIT(1),
    /* USSE2: the packing may put a varying the program samples at as it is in a set with others,
     * as before, not in a set of its own (sgx_pack_varyings, sgx_varying.coord) */
    SGX_DBG2_NO_COORD_SET = BITFIELD64_BIT(21),

@@ -42,13 +42,7 @@
  *   -j         the ptoff event runs the end-of-tile program too
  *   -Y         the clear as one job per tile
  *   -U bits    ORed into the end-of-tile task's DOUTU word 0
- *   -H         a host-written parameter buffer for tile (0,0) (addresses printed), rendered
- *              through the SGX530 transfer extension (render type 0)
- *   -I off     its region array entry's low bits
- *   -J off=val,...   words poked into it (byte offsets; from 0x3000, the background block)
- *   -L         with -H, a stream and region header for every tile of the 64x64 target
- *   -o words   with -H, the object's own pixel shader (hex words, comma separated)
- *   -q n       with -H, n TSP words per vertex in the object (default 2), its vertex format 0x40 | n
+ *   -o words   the object's own pixel shader (hex words, comma separated)
  *   -x word    (SGX530) the textured primary program's DOUTI word
  *   -e i=x,... (SGX530) bits x flipped in word i of the end-of-tile program
  *   -i n       the pixel-event program's task words get b24-31 = n (the clear's are left alone)
@@ -223,8 +217,6 @@
  *              in halves of 32, y (bits 1-3, 2y) 0-7, b12 for y 4-7, b13 for the second half,
  *              b9 outside nx x ny tiles (2 x 2: 32-pixel tiles), w1 the stream (or w1=) for
  *              those inside, b26 on the first entry and last= (0x90000000) on the last inside;
- *              obj=1 the stream holds the stock clear's object (one triangle over the target,
- *              the background block's PDS words) instead of only the terminator;
  *              dpm=1-3 (with arr=1) a DPM set-up before the render (sgx544-a31.md, "DPM
  *              set-up"): a 0x222-page parameter buffer, its free list (prev << 16 | next
  *              per page, indexed from the 3D request base) and a zeroed state page, each
@@ -272,7 +264,7 @@
  *              same with the first (b26) and last (b31|b28) marks set as well, though the TA
  *              rewrites that byte of every entry from pa1 either way; st=1 each inside tile's
  *              stream 0x80000002, 0xc0000000 (the working streams' first word), st=2 the working
- *              clear's stream and object as --rgn obj=1 (the object at +0x4800, shared); the
+ *              clear's stream and object (the object at +0x4800, shared); the
  *              streams run from the block + 0x3800, one 64-byte slot per inside tile, so no two
  *              tiles share one and every stream offset is on a 64-byte boundary; notA=1 the 3D
  *              walks the host-built array with no TA pass before it (no kick, no wait; the tiling
@@ -490,7 +482,7 @@ static uint32_t eot_w0_or;
 static struct buf peblk;
 /* --rgn (bring-up, SGX544): the stock clear render's region headers */
 static int rgn_mode;
-static uint32_t rgn_n = 32, rgn_w1, rgn_last, rgn_term, rgn_arr, rgn_nx = 2, rgn_ny = 2, rgn_obj;
+static uint32_t rgn_n = 32, rgn_w1, rgn_last, rgn_term, rgn_arr, rgn_nx = 2, rgn_ny = 2;
 static uint32_t rgn_dpm;
 static struct buf rgnb, dpm_pb, dpm_fl, dpm_st;
 
@@ -514,8 +506,6 @@ static int parse_rgn(char *arg)
 			rgn_term = x;
 		else if (!strcmp(k, "arr"))
 			rgn_arr = x;
-		else if (!strcmp(k, "obj"))
-			rgn_obj = x;
 		else if (!strcmp(k, "dpm") && x <= 3)
 			rgn_dpm = x;
 		else if (!strcmp(k, "nx") && x && x <= 8)
@@ -879,22 +869,10 @@ static int parse_ta(char *arg)
 	return 0;
 }
 
-/* -H (bring-up): a host-written parameter buffer for tile (0,0): region array, region header,
- * control stream and one object (a triangle), stock-observed form; its addresses are printed */
-static int host_pb;
-/* -I off (bring-up): the region array entry's low bits (default 0) */
-static uint32_t hpb_ra_low;
-/* -J off=val,... (bring-up): words poked into the host PB (byte offsets) */
-static uint32_t hpb_poke[128][2];
-static int hpb_npoke;
-/* -L (bring-up): the host PB covers every tile, each stream holding the one object */
-static int hpb_all_tiles;
-/* -q n (bring-up): the host-PB object's TSP words per vertex (default 2: 1.0 and the colour) */
-static uint32_t hpb_tsp = 2;
 /* -x word (bring-up, SGX530): the textured primary program's DOUTI word (ds1[1]) */
 static uint32_t tex_douti;
 static int tex_douti_set;
-/* -o words (bring-up): the host-PB object's pixel shader, its PDS program at the clear's + 0x200 */
+/* -o words (bring-up): the object's pixel shader, its PDS program at the clear's + 0x200 */
 static uint32_t obj_shader[64];
 static uint32_t obj_words, obj_use;
 /* -y word (bring-up): the object's primary program also issues a DOUTI with this iterator word */
@@ -915,7 +893,6 @@ static struct buf objb;
 /* -F val (bring-up): tile (0,0) of the clear's destination starts as val */
 static int prefill_set;
 static uint32_t prefill;
-static struct buf hpb;
 static struct sgxtex_core core_cfg;
 /* -D (bring-up): list the destination's nonzero words after the check */
 static int dump_nonzero;
@@ -2195,8 +2172,6 @@ static void programs(void)
 	usse = bo(DRM_POWERVR_SGX_HEAP_USSE_PIXEL, 0x20000);
 	if (bg_pad)
 		bo(DRM_POWERVR_SGX_HEAP_GENERAL, bg_pad);
-	if (host_pb)		/* before the background block: with -B, at its 1 MiB base */
-		hpb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x3000);
 	bgb = bo(DRM_POWERVR_SGX_HEAP_GENERAL, 0x4800);
 	pdsc = bo(DRM_POWERVR_SGX_HEAP_PDS_PIXEL, 0x1800);
 	pdsp = bo(DRM_POWERVR_SGX_HEAP_PDS_PIXEL, 0x400);
@@ -2288,10 +2263,6 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 {
 	struct sgxtex_blit b;
 	struct drm_powervr_sgx_cmd_transfer t = { .head.size = sizeof(t) };
-	struct drm_powervr_sgx_ext_sgx530_transfer ht = {
-		.base.name = DRM_POWERVR_SGX_EXT_SGX530_TRANSFER,
-		.flags = DRM_POWERVR_SGX_EXT_SGX530_TRANSFER_HOST_TILED,
-	};
 	struct drm_powervr_sgx_ext_sgx544_transfer_regions rg = {
 		.base.name = DRM_POWERVR_SGX_EXT_SGX544_TRANSFER_REGIONS,
 	};
@@ -2374,10 +2345,6 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		}
 		put_pds(&pdsp, X.pds_primary + 0x200, op, 3, 4);
 	}
-	if (host_pb)		/* -J offsets from 0x3000: the background block, right after the PB */
-		for (int i = 0; i < hpb_npoke; i++)
-			if (hpb_poke[i][0] >= 0x3000 && hpb_poke[i][0] < 0x3000 + 4 * SGXTEX_BLIT_BG_WORDS)
-				b.bg[(hpb_poke[i][0] - 0x3000) / 4] = hpb_poke[i][1];
 	put(&bgb, X.bg, b.bg, SGXTEX_BLIT_BG_WORDS);
 	if (ta_mode)	/* --ta draw: the state block carries the block's PDS words */
 		ta_draw_stask(b.bg);
@@ -2387,7 +2354,7 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		 * (the stride ta_build()'s array uses, as a working render's are): the working streams'
 		 * first word 0x80000002, then with st=2 the working clear's object entry (0x4488ffff,
 		 * then 0x04000000 | its word 9's dword offset from the request base) and the object
-		 * itself at +0x4800 as --rgn obj=1, then 0xc0000000. Every tile names its own stream
+		 * itself at +0x4800, then 0xc0000000. Every tile names its own stream
 		 * (sgx530-host-tiling.md: one stream per tile), so the walk does not read one tile's
 		 * stream for the next.
 		 */
@@ -2436,76 +2403,6 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 		printf("--ta st=%u: %u streams from 0x%08x, 64 bytes apart:", ta_st_form, nt,
 		       ta_blk.va + 0x3800);
 		print_words(st, n);
-	}
-	if (rgn_mode && rgn_obj) {
-		/*
-		 * --rgn obj=1: the stock clear render's object (O, sgx544-a31.md): the background
-		 * block's PDS words, 1.0 and the colour per vertex, 01d00200 0000f000 4a304a30,
-		 * format 0x42, 0x40000000, then one triangle (0,0) (128,0) (0,128) at z 1.0, in the
-		 * page after the headers; the stream at +0x800 points at its word 9.
-		 */
-		uint32_t o[20] = { b.bg[0], b.bg[1], b.bg[2], 0x3f800000, 0xff4080bf, 0x3f800000,
-				   0xff4080bf, 0x3f800000, 0xff4080bf, 0x01d00200, 0x0000f000,
-				   0x4a304a30, 0x00000042, 0x40000000, 0x40004000, 0x3f800000,
-				   0x48004000, 0x3f800000, 0x40004800, 0x3f800000 };
-		uint32_t base = X.bg & 0xfff00000u, off = (rgnb.va + 0x1000 + 9 * 4 - base) / 4;
-		uint32_t st[4] = { 0x80000002, 0x4488ffff, 0x04000000 | off, 0xc0000000 };
-
-		put(&rgnb, rgnb.va + 0x1000, o, 20);
-		put(&rgnb, rgnb.va + 0x800, st, 4);
-		printf("--rgn obj: object at 0x%08x, stream %08x %08x %08x %08x\n",
-		       rgnb.va + 0x1000, st[0], st[1], st[2], st[3]);
-	}
-	if (host_pb) {
-		/* at 3D_REQ_BASE, as the stock frame's PB: object page 0, control streams page 1,
-		 * region array 0x2000 and region headers 0x2640 */
-		static uint32_t w[0x3000 / 4];
-		uint32_t base = X.bg & 0xfff00000u, *o = w + 3 + 3 * hpb_tsp;
-		static const uint32_t isp[] = {
-			0x01d00200, 0x000000f0, 0x46124612, 0x00000040, 0x40000000,
-			0x41004000, 0x3f000000, 0x40004100, 0x3f000000, 0x40004000, 0x3f000000,
-		};
-
-		memset(w, 0, sizeof(w));
-		w[0] = b.bg[0];			/* PDS: the clear's secondary, control, primary */
-		w[1] = b.bg[1];
-		w[2] = b.bg[2] + (obj_words ? 0x200 >> 4 : 0);	/* -o: the object's own program */
-		for (uint32_t i = 0; i < 3; i++) {	/* per vertex: 1.0, the colour, then zeros */
-			w[3 + i * hpb_tsp] = 0x3f800000;
-			if (hpb_tsp > 1)
-				w[4 + i * hpb_tsp] = 0xff00ff00;
-		}
-		memcpy(o, isp, sizeof(isp));
-		o[3] |= hpb_tsp;		/* the vertex format: TSP words per vertex */
-		w[0x1000 / 4] = 0x44a8ffff;		/* tile 0's stream: one object, at its ISP word A */
-		w[0x1000 / 4 + 1] = o - w;
-		w[0x1000 / 4 + 2] = 0xc0000000;
-		w[0x2000 / 4] = 0x90000000 | hpb_ra_low;	/* region array: tile 0, the last */
-		w[0x2640 / 4] = 0x90000000;		/* region header: tile (0,0), the last */
-		w[0x2640 / 4 + 1] = 0x1000;		/* its stream */
-		if (hpb_all_tiles) {	/* the stock frame's layout: headers row by row at 8-pixel positions */
-			uint32_t tw = 1u << core_cfg.tile_w_log2, nx = 64 / tw, ny = 64 / 16;
-
-			for (uint32_t t = 0; t < nx * ny; t++) {
-				uint32_t *st = w + (0x1000 + 0x40 * t) / 4, *h = w + 0x2640 / 4 + 3 * t;
-
-				st[0] = 0x44a8ffff;
-				st[1] = o - w;
-				st[2] = 0xc0000000;
-				h[0] = (t % nx) * tw / 8 << 16 | (t / nx) * 16 / 8;
-				h[1] = 0x1000 + 0x40 * t;
-				h[2] = 0;
-			}
-			w[0x2640 / 4 + 3 * (nx * ny - 1)] |= 0x90000000;
-		}
-		for (int i = 0; i < hpb_npoke; i++)
-			if (hpb_poke[i][0] < sizeof(w))
-				w[hpb_poke[i][0] / 4] = hpb_poke[i][1];
-		put(&hpb, hpb.va, w, 0x3000 / 4);
-		printf("host PB at 0x%08x (3D base 0x%08x): region array +0x2000, region header +0x2640; PDS %08x %08x %08x\n",
-		       hpb.va, base, b.bg[0], b.bg[1], b.bg[2]);
-		if (obj_words)
-			printf("object's own pixel program: PDS word 2 %08x, shader at 0x%08x\n", w[2], obj_use);
 	}
 	if (verbose)
 		printf("background block at 0x%08x\n", X.bg);
@@ -2623,9 +2520,6 @@ static int submit(const struct sgxtex_surface *src, const struct sgxtex_surface 
 			ta.height = dst->h;
 			rg.base.next = (uintptr_t)&ta;
 		}
-	} else if (host_pb) {	/* render type 0 over the host PB's region headers */
-		ht.region_headers_addr = hpb.va + 0x2640;
-		t.head.extensions = (uintptr_t)&ht;
 	}
 
 	if (ta_3d && ta_rj_set) {	/* rj=: the same render as a render job */
@@ -4225,7 +4119,7 @@ int main(int argc, char **argv)
 	int r_given = 0;
 
 	static const char *opts =
-		"35::6::7::vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:HI:J:F:o:Ly:q:x:zu:e:h:i:l:Nr:s:b:f:d:m:";
+		"35::6::7::vn:T2cCp:EB:w:ZKS:P:X:t:QV:W:O:A:a:1:GDg:R:k:M:jYU:F:o:y:x:zu:e:h:i:l:Nr:s:b:f:d:m:";
 
 	static const struct option lopts[] = {
 		{ "pe3", optional_argument, NULL, 0x100 },
@@ -4459,7 +4353,6 @@ int main(int argc, char **argv)
 			break;
 		case 'Q': pbe_ptr = 1; break;
 		case 'G': pe_tile535 = 1; break;
-		case 'L': hpb_all_tiles = 1; break;
 		case 'z': obj_dummy_tex = 1; break;
 		case 'h':
 			eot_npre = 0;
@@ -4480,7 +4373,6 @@ int main(int argc, char **argv)
 			break;
 		case 'u': obj_in_usse = strtoul(optarg, NULL, 0); break;
 		case 'x': tex_douti = strtoul(optarg, NULL, 0); tex_douti_set = 1; break;
-		case 'q': hpb_tsp = strtoul(optarg, NULL, 0); break;
 		case 'y': {
 			char *e;
 
@@ -4535,19 +4427,7 @@ int main(int argc, char **argv)
 		case 'j': ptoff_eot = 1; break;
 		case 'Y': per_tile_jobs = 1; break;
 		case 'U': eot_w0_or = strtoul(optarg, NULL, 0); break;
-		case 'H': host_pb = 1; break;
 		case 'F': prefill_set = 1; prefill = strtoul(optarg, NULL, 0); break;
-		case 'I': hpb_ra_low = strtoul(optarg, NULL, 0); break;
-		case 'J':
-			for (char *t = strtok(optarg, ","); t && hpb_npoke < 128; t = strtok(NULL, ",")) {
-				char *eq = strchr(t, '=');
-
-				if (!eq)
-					continue;
-				hpb_poke[hpb_npoke][0] = strtoul(t, NULL, 0);
-				hpb_poke[hpb_npoke++][1] = strtoul(eq + 1, NULL, 0);
-			}
-			break;
 		case 'k': ptoff_mask = strtoul(optarg, NULL, 0); break;
 		case 'M':
 			sscanf(optarg, "%i,%i,%i,%i,%i", (int *)&pe_words[0], (int *)&pe_words[1], (int *)&pe_words[2],

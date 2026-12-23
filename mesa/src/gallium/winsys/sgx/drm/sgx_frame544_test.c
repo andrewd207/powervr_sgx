@@ -769,7 +769,7 @@ test_words(void)
       check("pe T2 code 4: src2 row 1", FIELD_GET(SGX544_PDS_MOVS_SRC2_MASK, f[SGX544_PE_DATA_WORDS + 4]), 1);
       check("pe T2 code 4: the rest as T1",
             f[SGX544_PE_DATA_WORDS + 4] & ~SGX544_PDS_MOVS_SRC2_MASK, w[SGX544_PE_DATA_WORDS + 4]);
-      sgx544_pixel_event_form(&pt, SGX544_PE_FORM_VAL_STOCK_RENDER, f);
+      sgx544_pixel_event_form(&pt, SGX544_PE_FORM_VAL_STORE2, f);
       check("pe T3 word 2: the second store task", f[2], pt.store2_w0);
       check("pe T3 word 4", f[4], pt.end_w0);
       check("pe form 4 refused", sgx544_pixel_event_form(&pt, 4, f), 0);

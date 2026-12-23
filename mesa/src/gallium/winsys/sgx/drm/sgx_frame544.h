@@ -224,13 +224,12 @@ unsigned sgx544_pixel_event(uint32_t eot_w0, uint32_t eor_w0, uint32_t out[SGX54
 /*
  * The pixel-event program's forms (sgx544_words.h, "the render's form"), each adding to
  * the last: the transfer's (what renders used first); word 4 the end task (T1); and word 6
- * 0 with the third path's src2 row 1 (T2); and word 2 the second store task (T3, the stock
- * render's).
+ * 0 with the third path's src2 row 1 (T2); and word 2 the second store task (T3).
  */
 #define SGX544_PE_FORM_VAL_TRANSFER        0u
 #define SGX544_PE_FORM_VAL_END_TASK        1u
 #define SGX544_PE_FORM_VAL_ELSE_ROW1       2u
-#define SGX544_PE_FORM_VAL_STOCK_RENDER    3u
+#define SGX544_PE_FORM_VAL_STORE2          3u
 /* the renders' (sgx_frame544_rec.c): the first form with which a punch-through (discard)
  * render finishes on the tablet (2026-12-18, research/runs-2026-12-18/disc T2; T1 still timed
  * out); an opaque render is right in each */
@@ -238,7 +237,7 @@ unsigned sgx544_pixel_event(uint32_t eot_w0, uint32_t eor_w0, uint32_t out[SGX54
 struct sgx544_pe_tasks {
    uint32_t eot_w0, eor_w0; /* every form's */
    uint32_t end_w0;         /* from SGX544_PE_FORM_VAL_END_TASK on */
-   uint32_t store2_w0;      /* SGX544_PE_FORM_VAL_STOCK_RENDER's */
+   uint32_t store2_w0;      /* SGX544_PE_FORM_VAL_STORE2's */
 };
 /* the program in a form; 0 if the form is unknown */
 unsigned sgx544_pixel_event_form(const struct sgx544_pe_tasks *t, unsigned form,

@@ -760,8 +760,8 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
  *
  * Bank 0 holds the single-core layout, so these go at their offsets with no
  * core bank. What each one does is not known beyond the walk enable, the
- * deallocate and the region array; the rest are the stock render's, carried
- * over as they were.
+ * deallocate and the region array; the others hold values found to work on
+ * the hardware, with fields not yet known.
  *
  * Not here: MASTER_CORE (0x4000) and the TA's free-list hand-over (0x10200),
  * neither of which a 3D-only render needs (sgx544-a31.md, "Driver integration
@@ -811,8 +811,8 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 #define SGX544_XFER_MTILE_X			0x0520
 #define SGX544_XFER_MTILE_Y			0x0524
 #define SGX544_XFER_MT_TILES			0x0528
-#define SGX544_XFER_STOCK_ONE_VAL		1	/* 0x048c and 0x0490 */
-#define SGX544_XFER_STOCK_04CC_VAL		0x188
+#define SGX544_XFER_ZLS_STENCIL_OFF_VAL		1	/* 0x048c and 0x0490 with ZLS off */
+#define SGX544_XFER_04CC_VAL			0x188	/* found to work; fields unknown */
 
 /*
  * 0x04dc at every render: b9, the reset value, as stock gives a render whose pixel programs
@@ -878,8 +878,8 @@ static void sgx544_zls_setup(struct pvrsgx_device *sdev, const struct pvrsgx_tra
 
 	if (!tj->zls_depth) {
 		sgx_wr(sdev, SGX544_CR_ZLS_CTL, SGX544_ZLS_CTL_OFF_VAL);
-		sgx_wr(sdev, SGX544_CR_ZLS_STENCIL_LOAD, SGX544_XFER_STOCK_ONE_VAL);
-		sgx_wr(sdev, SGX544_CR_ZLS_STENCIL_STORE, SGX544_XFER_STOCK_ONE_VAL);
+		sgx_wr(sdev, SGX544_CR_ZLS_STENCIL_LOAD, SGX544_XFER_ZLS_STENCIL_OFF_VAL);
+		sgx_wr(sdev, SGX544_CR_ZLS_STENCIL_STORE, SGX544_XFER_ZLS_STENCIL_OFF_VAL);
 		return;
 	}
 	base = (u32)min(tj->zls_depth, tj->zls_stencil) & SGX544_ZLS_BASE_MASK;
@@ -1039,7 +1039,7 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
 		sgx_wr(sdev, SGX544_XFER_DEALLOC_3D, SGX544_XFER_DEALLOC_DONE_VAL);
 	sgx544_zls_setup(sdev, &job->transfer,
 			 (t->last_tile_x - t->first_tile_x + 1) * tiling.split);
-	sgx_wr(sdev, SGX544_XFER_REG_04CC, SGX544_XFER_STOCK_04CC_VAL);
+	sgx_wr(sdev, SGX544_XFER_REG_04CC, SGX544_XFER_04CC_VAL);
 	sgx_wr(sdev, SGX544_CR_04DC, probe_04dc ? probe_04dc :
 	       ms ? SGX544_CR_04DC_4X_VAL : SGX544_CR_04DC_DEFAULT_VAL);
 	sgx_wr(sdev, SGX544_CR_SAMPLE_POS,

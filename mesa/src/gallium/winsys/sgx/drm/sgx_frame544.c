@@ -509,11 +509,11 @@ sgx544_pixel_event_form(const struct sgx544_pe_tasks *t, unsigned form,
    uint32_t *c = out + SGX544_PE_DATA_WORDS;
    unsigned n = 0;
 
-   if (form > SGX544_PE_FORM_VAL_STOCK_RENDER)
+   if (form > SGX544_PE_FORM_VAL_STORE2)
       return 0;
    memset(out, 0, SGX544_PE_WORDS * sizeof(*out));
    out[SGX544_PE_EOT_WORD] = t->eot_w0;
-   out[SGX544_PE_EOR_WORD] = form >= SGX544_PE_FORM_VAL_STOCK_RENDER ? t->store2_w0 : t->eor_w0;
+   out[SGX544_PE_EOR_WORD] = form >= SGX544_PE_FORM_VAL_STORE2 ? t->store2_w0 : t->eor_w0;
    out[SGX544_PE_EOT_AGAIN_WORD] = form >= SGX544_PE_FORM_VAL_END_TASK ? t->end_w0 : t->eot_w0;
    out[SGX544_PE_W6_WORD] = form >= SGX544_PE_FORM_VAL_ELSE_ROW1 ? SGX544_PE_W6_RAW_RENDER
                                                               : SGX544_PE_W6_RAW;
@@ -1644,7 +1644,7 @@ sgx544_frame_3d(struct sgx544_frame *f)
    /* the forms that name the end task or the second store task need them placed */
    if ((f->sec_end || f->pe_form >= SGX544_PE_FORM_VAL_END_TASK) && !f->va.use_end)
       return -EINVAL;
-   if (f->pe_form >= SGX544_PE_FORM_VAL_STOCK_RENDER && !f->va.use_store2)
+   if (f->pe_form >= SGX544_PE_FORM_VAL_STORE2 && !f->va.use_store2)
       return -EINVAL;
    sec_w0 = sgx544_doutu_w0(&f->code, f->sec_end ? f->va.use_end : f->va.use_nop, 0);
    /* the background: the secondary runs fa440700; nop [end], the primary

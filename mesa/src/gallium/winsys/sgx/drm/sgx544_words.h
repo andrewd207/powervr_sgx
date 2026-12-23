@@ -532,9 +532,10 @@
 #define SGX544_DOUTS_B26_FLAG              BIT(SGX544_DOUTS_B26_SHIFT)
 #define SGX544_DOUTS_B27_SHIFT             27
 #define SGX544_DOUTS_B27_FLAG              BIT(SGX544_DOUTS_B27_SHIFT)
-/* the MOVS words as the stock programs ran them (the DOUTU's reads data
- * words 0-2; a DOUTI's the word at its place; a DOUTT's the four texture
- * words) */
+/* the MOVS words of a sampling program, whole (docs/PDS.md for the
+ * fields known; the rest are values found to work on the hardware): the
+ * DOUTU's reads data words 0-2; a DOUTI's the word at its place; a DOUTT's
+ * the four texture words */
 #define SGX544_PDS_RAW_DOUTU_SAMPLED       0x070001b5u
 #define SGX544_PDS_RAW_DOUTI_SAMPLE_FIRST  0x07040c02u /* data word 3 */
 #define SGX544_PDS_RAW_DOUTT_FIRST         0x07041004u /* data words 4-7 */
@@ -627,13 +628,13 @@
 #define SGX544_PE_EOR_WORD                 2u
 #define SGX544_PE_EOT_AGAIN_WORD           4u
 #define SGX544_PE_W6_WORD                  6u
-#define SGX544_PE_W6_RAW                   0x00020000u /* not read by the code traced */
+#define SGX544_PE_W6_RAW                   0x00020000u /* not read by the program */
 #define SGX544_PE_IN0_MASK_WORD            7u
 #define SGX544_PE_IN0_RAW_MASK             0xfffeffffu /* in0 with b16 clear */
 #define SGX544_PE_IN1_TEST_WORD            8u
 #define SGX544_PE_IN1_RAW_TEST             0x00000100u /* in1's b8, tested */
 #define SGX544_PE_W9_WORD                  9u
-#define SGX544_PE_W9_RAW                   0x00030000u /* not read by the code traced */
+#define SGX544_PE_W9_RAW                   0x00030000u /* not read by the program */
 #define SGX544_PE_IN0_OR_WORD              10u
 #define SGX544_PE_IN0_RAW_OR               0x00020000u /* ORed into in0's word */
 /*
@@ -1004,12 +1005,12 @@
 #define SGX544_PHAS_LO_PC_MASK             GENMASK(17, 0)
 /* the code base window when the kernel names none: 512 KiB */
 #define SGX544_USSE_WINDOW_LOG2_DEFAULT    19u
-/* the kill's two sa test words in a discarding draw (usse2-isa.md "discard"): the stock
- * driver's values. As the SGX545's depth and alpha words they test nothing that works
+/* the kill's two sa test words in a discarding draw (usse2-isa.md "discard"): values
+ * found to work on the hardware. As the SGX545's depth and alpha words they test nothing that works
  * (always-pass would be 0xe00f and 0xee00), and every pixel with p1 true survives, so only the
  * predicate kills (stock-mini session 3, 2026-12-18) */
-#define SGX544_KILL_SA_DEPTH_RAW_STOCK     0x0000e008u
-#define SGX544_KILL_SA_ALPHA_RAW_STOCK     0x00000000u
+#define SGX544_KILL_SA_DEPTH_RAW           0x0000e008u
+#define SGX544_KILL_SA_ALPHA_RAW           0x00000000u
 #define SGX544_KILL_SA_WORDS               2u
 /* The TA emits assemble from sgx2.xml's emit form: the state task ends
  * with emit.t1 o0, #0, #0 [end f3_20], the vertex task with

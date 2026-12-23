@@ -12503,7 +12503,7 @@ s2_movi_gaps(struct s2_ctx *s)
 #define S2_KILL_PHASE0_WAIT   1u
 #define S2_KILL_END_WAIT      7u
 /* the two sa words the atst8 reads: sa3 and sa4 as stock, unless the program uses them */
-#define S2_KILL_SA_STOCK      3u
+#define S2_KILL_SA_FIRST      3u
 #define S2_KILL_SA_WORDS      2u
 #define S2_SA_REGS            (S2_SA_LAST_REG + 1)
 
@@ -12553,8 +12553,8 @@ s2_kill_sa(struct s2_ctx *s)
    BITSET_DECLARE(used, S2_SA_REGS) = {0};
 
    s2_sa_used(s, used);
-   if (!BITSET_TEST_RANGE(used, S2_KILL_SA_STOCK, S2_KILL_SA_STOCK + S2_KILL_SA_WORDS - 1))
-      return S2_KILL_SA_STOCK;
+   if (!BITSET_TEST_RANGE(used, S2_KILL_SA_FIRST, S2_KILL_SA_FIRST + S2_KILL_SA_WORDS - 1))
+      return S2_KILL_SA_FIRST;
    int last = BITSET_LAST_BIT(used); /* one past the highest */
    return last + S2_KILL_SA_WORDS <= S2_SA_REGS ? last : -1;
 }

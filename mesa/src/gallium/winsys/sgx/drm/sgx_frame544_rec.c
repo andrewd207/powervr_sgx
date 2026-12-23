@@ -499,7 +499,7 @@ sgxws_544_init(struct sgxws_ctx *c)
       const char *e = getenv(SGX544_PE_FORM_ENV);
 
       s->pe_form = e ? (unsigned)atoi(e) : SGX544_PE_FORM_VAL_RENDER;
-      if (s->pe_form > SGX544_PE_FORM_VAL_STOCK_RENDER)
+      if (s->pe_form > SGX544_PE_FORM_VAL_STORE2)
          s->pe_form = SGX544_PE_FORM_VAL_RENDER;
       e = getenv(SGX544_SEC_END_ENV);
       s->sec_end = e && atoi(e) != 0;
@@ -2122,8 +2122,8 @@ s544_record(struct sgxws_ctx *c, const struct sgxws_draw *d, bool object)
    }
    if (fs->kill544) {
       /* a discarding program: its kill's two test words, the stock driver's values */
-      static const uint32_t kill_words[SGX544_KILL_SA_WORDS] = {SGX544_KILL_SA_DEPTH_RAW_STOCK,
-                                                               SGX544_KILL_SA_ALPHA_RAW_STOCK};
+      static const uint32_t kill_words[SGX544_KILL_SA_WORDS] = {SGX544_KILL_SA_DEPTH_RAW,
+                                                               SGX544_KILL_SA_ALPHA_RAW};
 
       if (r->n_sa + SGX544_KILL_SA_WORDS > SGX544_SECONDARY_SA_MAX) {
          mesa_loge("sgx: SGX544: a discarding program with %u sa values of its own: not drawn",
@@ -2390,7 +2390,7 @@ sgxws_544_build(struct sgxws_ctx *c)
    n = f->no_colour ? sgx544_store2_task(f->va.target, f->width, f->height, c->target.stride, w)
                     : sgx544_eot_task(f->va.target, f->width, f->height, c->target.stride, f->samples, w);
    f->va.use_eot = cached_code(c, false, key, CODE_KEY_EOT_WORDS, w, n);
-   if (s->pe_form >= SGX544_PE_FORM_VAL_STOCK_RENDER) {
+   if (s->pe_form >= SGX544_PE_FORM_VAL_STORE2) {
       key[0] = CODE_KEY_STORE2, key[1] = f->va.target, key[2] = f->width, key[3] = f->height;
       key[4] = c->target.stride;
       n = sgx544_store2_task(f->va.target, f->width, f->height, c->target.stride, w);

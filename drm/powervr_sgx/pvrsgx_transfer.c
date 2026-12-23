@@ -790,7 +790,7 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 #define SGX544_XFER_REG_04CC			0x04cc
 /*
  * 0x04dc, written at every render kick (O, the stock render details' +0x7c;
- * spec-speed FINDINGS.md section 1). Meaning unknown (U): stock gives 0x400 (b10)
+ * docs/porting/cores/sgx544-observed.md 7). Meaning unknown (U): stock gives 0x400 (b10)
  * when no pixel program of the render uses temporaries, 0x200 (b9, the reset
  * value) otherwise, and 0x008 (b3) to the system UI's renders.
  */
@@ -816,7 +816,7 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 
 /*
  * 0x04dc at every render: b9, the reset value, as stock gives a render whose pixel programs
- * use temporaries. On the tablet (research/runs-2026-12-19/dr) sm_jelly's jellyfish took 3D
+ * use temporaries. On the tablet (2026-12-19) sm_jelly's jellyfish took 3D
  * 37.8-38.7 ms with it against 42.9-43.4 ms with b10 (0x400, the value before), the same
  * pixels; b3 (0x008) was slower still.
  */
@@ -824,7 +824,7 @@ static bool pvrsgx_transfer_sgx544_render(const struct pvrsgx_job *job)
 
 /*
  * Bring-up (SGX544): the value 0x04dc gets at every render; 0 keeps
- * SGX544_CR_04DC_DEFAULT_VAL (spec-speed experiment 2). Behind
+ * SGX544_CR_04DC_DEFAULT_VAL (an A/B run). Behind
  * DRM_POWERVR_SGX_BRINGUP_PROBES: a normal build writes the default.
  */
 #if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)

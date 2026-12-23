@@ -467,7 +467,7 @@ enum sgx_debug2 {
    SGX_DBG2_DEP_F32_SCALE = BITFIELD64_BIT(8),
    /* USSE2: an internal-register multiply of a run by an internal register as one class 0x03
     * word of width 6 (usse2-isa.md "Class 0x03 width 6"), not class 0x01's four-lane form
-    * (s2_v4_c03_mul, s2_v4_c03_add); a probe. On the tablet (research/runs-2026-12-19/jg2 res-f)
+    * (s2_v4_c03_mul, s2_v4_c03_add); a probe. On the tablet (2026-12-19)
     * sm_jelly's colour came out wrong with it and 3D took longer: an operand reading of the
     * oracle decode is off, and the words are no cheaper than class 0x01's */
    SGX_DBG2_C03_FOUR = BITFIELD64_BIT(9),
@@ -476,7 +476,7 @@ enum sgx_debug2 {
    SGX_DBG2_IREGS_KEEP = BITFIELD64_BIT(10),
    /* USSE2: every word that reads or writes an internal register a scheduling barrier again, as
     * before a31-cmb8 (s2_sched_ireg_word); the vec3 chains kept (a probe: the 11 dynamic-indexing
-    * cases failed with it as without, research/runs-2026-12-19/int1 res-m1) */
+    * cases failed with it as without, 2026-12-19) */
    SGX_DBG2_NO_IREG_SCHED = BITFIELD64_BIT(11),
    /* USSE2: only the four-lane writes and the fmad4 words carry h11, not every word over an
     * internal value's life (s2_ireg_nosched), as before */

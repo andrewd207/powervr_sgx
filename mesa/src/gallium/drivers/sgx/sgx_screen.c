@@ -537,7 +537,7 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
    /* The SGX544 (USSE2) draws in sgx_draw544_vbo, not in sgx_draw.c's
     * paths the caps above describe; it reports only what that draw does,
     * so that an application skips what it would otherwise draw nothing
-    * with (research/runs-2026-12-19/gl-plan/PLAN.md step R0) */
+    * with (docs/porting/gl21.md) */
    if (f->usse == SGX_USSE2) {
       /* one colour buffer: EXT_draw_buffers reports one, and no
        * per-buffer blend */

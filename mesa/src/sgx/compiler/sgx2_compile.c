@@ -460,7 +460,7 @@ struct s2_layout {
 /* a colour byte's mask before it is shifted to its place */
 #define S2_COLOUR_BYTE_MASK   0xffu
 /* T3 b31 on an F32 read's state: the floats come back normalised, 0-1, not 0-255, so the program
- * does not scale them (the stock driver's dependent and PDS F32 reads, stock-jelly README §3;
+ * does not scale them (the stock driver's dependent and PDS F32 reads, sgx544-observed.md 2;
  * the PDS's F32 samples already set it, sgx544_tex_t3_f16). SGX_COMPILER_DEBUG2=depscale: clear,
  * scaled by 1/255 as before */
 #define S2_DEP_T3_WORD        3u
@@ -2280,7 +2280,7 @@ s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
     * vertex program srcb's select only: jellyfish's vertex program drew right with srcb's
     * select on a temporary pair (r14.vy), and the wrong colour with srca's on its first input
     * pair (pa0.vy for pa1, in place of a copy of pa1), though the simulator has the two the same
-    * (research/runs-2026-12-19/cc2, va and vb; sgx544-a31.md "A dependent read's coordinate
+    * (a tablet A/B, 2026-12-19; sgx544-a31.md "A dependent read's coordinate
     * bank, and the fma lane select in vertex programs"). vsvya: srca's too, a probe; novsvyb: srcb's not either) */
    const bool vy_on = !sgx_debug2(s->c, SGX_DBG2_NO_FMA_VY);
    const bool frag = s->c->stage == MESA_SHADER_FRAGMENT;
@@ -2360,7 +2360,7 @@ s2_fma(struct s2_ctx *s, const struct s2_dst *d, nir_alu_instr *alu)
  * that stage through i0/i1 (ffma, the dots) comes between, and i0-i2 hold the chain's live
  * values, the result and the scratch an op stages through. An op whose result goes on to
  * anything else writes its pairs from the internal values. Nothing here has run on the
- * hardware yet (the o0 probes in research/runs-2026-12-17/iprobe), so it is a debug knob.
+ * hardware yet (the o0 probes of 2026-12-17), so it is a debug knob.
  */
 #define S2_IREG_PAIR_FIRST        60u /* i<n> in a pair-numbered field: pair 60 + n, bank 0 */
 #define S2_C01_H9_11_VAL_I4_READ  7u  /* h9-10 = 3: four lanes into an internal register; h11: read later */
@@ -2410,7 +2410,7 @@ s2_v4_pair_codes(const uint8_t swz[S2_VEC4])
 
 /* an op the internal registers take: a vec4 fmul, fadd, fsub or ffma of F32, a source not a
  * constant, writing an SSA value whole. A vec3 one too, as the stock compiler does jellyfish's
- * colour sums (STOCK-PLACEMENT.md, 5): its words make a fourth lane as a copy of the third
+ * colour sums (sgx544-observed.md 3): its words make a fourth lane as a copy of the third
  * (s2_v4_lane). Not a vec3 held out of order (s2_plan_layouts), nor with
  * SGX_COMPILER_DEBUG2=nov3iregs */
 #define S2_V4_VEC3_COMPS 3u
@@ -4245,8 +4245,9 @@ s2_texel_alpha_one(struct s2_ctx *s, nir_alu_instr *alu)
  * vec4 of a dependent read's texel channels in their own lanes and constants (vec4(t.rgb, 0.6)),
  * read by nothing but the colour store, of a unit whose packed bytes are the colour's order:
  * the texel stays packed U8 (one register, no temporaries) and the colour is it with the
- * constant bytes masked in, an and and an or (the stock compiler's fs_dep form, spec-speed
- * FINDINGS.md 1B), not four F32 registers packed again. Not with SGX_COMPILER_DEBUG2=nou8const.
+ * constant bytes masked in, an and and an or (the stock compiler's fs_dep form,
+ * sgx544-observed.md 3), not four F32 registers packed again. Not with
+ * SGX_COMPILER_DEBUG2=nou8const.
  * kword: the constants' bytes in place; kmask: their bytes' mask.
  */
 static bool
@@ -6185,7 +6186,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
                                                                    : -1;
    /* its coordinate in the texel's bank: on the tablet jellyfish's caustics read took 1.85 ms
     * more a frame (3D, 2048x1536) with its coordinate over vWorld's dead pa and its texel in r0-r3
-    * than with both in r, the words otherwise the same (research/runs-2026-12-19/cc2, j0 and j1);
+    * than with both in r, the words otherwise the same (a tablet A/B, 2026-12-19);
     * fs_dep's, both in pa, is the fastest form of its read. SGX_COMPILER_DEBUG2=depcoordpa: the
     * coordinate may go to dead pa all the same */
    if (cv >= 0 && !sgx_debug2(c, SGX_DBG2_DEP_COORD_PA))
@@ -6360,7 +6361,7 @@ s2_emit_dep_tex(struct s2_ctx *s, nir_tex_instr *tex, int ci)
    if (var & SGX_DEP_VARIANT_PAD)
       for (unsigned k = 0; k < S2_DEP_PAD_NOPS; k++)
          s2_add(s, SGX2_ISA_OPC_NOP)->in.nosched = true;
-   /* the stock compiler's reads have no nop before the smp (STOCK-PLACEMENT.md); smpnop: as
+   /* the stock compiler's reads have no nop before the smp (sgx544-observed.md 3); smpnop: as
     * before */
    if (sgx_debug2(c, SGX_DBG2_SMP_NOP))
       s2_add(s, SGX2_ISA_OPC_NOP)->in.nosched = true;
@@ -9152,7 +9153,7 @@ s2_wdf_h11(struct s2_ctx *s)
 }
 
 /* The internal registers are lost when the task is descheduled, and that is not only at a wait:
- * on the tablet (research/runs-2026-12-19/int1 res-p1) the 11 dynamic-indexing programs whose
+ * on the tablet (2026-12-19) the 11 dynamic-indexing programs whose
  * values lived in i0-i2 over runs of other words (limm, testmask, pair words) read wrong values,
  * and all 11 passed once every word over those lives carried nosched. The reference compiler's
  * h11 on a four-lane word whose result a later word reads ("read later", usse2-isa.md) and on
@@ -9379,7 +9380,7 @@ s2_ireg_nosched(struct s2_ctx *s)
       for (unsigned k = ip; k < last; k++)
          hold[k] = true;
    }
-   /* and the word in front of a write. The tablet (research/runs-2026-12-19/iregfix2) lost the
+   /* and the word in front of a write. The tablet (2026-12-19) lost the
     * value of a write that was the last word of an eight-word line (64 bytes) though the write
     * itself carried h11, when the word before it had no nosched; the same words one place on,
     * or with h11 on the word before, were right. The bit costs nothing, so it is set wherever
@@ -9624,7 +9625,7 @@ s2_inplace_ok(const struct s2_ctx *s, const struct s2_ins *i, const struct s2_vr
  * its window whatever the program does with them, and once the program has read an iterated
  * value for the last time its register holds nothing. The stock compiler writes values there
  * (a dependent read's coordinate over the varying it is made from, an F32 texel over four dead
- * pa: research/runs-2026-12-19/depread/STOCK-PLACEMENT.md, usse2-isa.md "0x1c in a program").
+ * pa: sgx544-observed.md 3, usse2-isa.md "0x1c in a program").
  * s2_place puts a vreg pair in such a pa pair when every word that names the vreg has a pa bank
  * in that operand: the pair float words, fma, the smp's coordinate and destination, and the
  * single-register copy. A pa register is free for a vreg register from the word that reads its
@@ -12395,13 +12396,13 @@ s2_is_movi(const struct s2_ins *i)
 /*
  * An internal register's write (a movi's or a four-lane word's) that is the last word of an
  * eight-word instruction line (64 bytes) is lost for some of the instances when the word before it
- * has no nosched bit (research/runs-2026-12-19/iregfix2 and movifix). On the tablet, with every movi
+ * has no nosched bit (tablet runs, 2026-12-19). On the tablet, with every movi
  * of the program put at one place of its line:
  *  - vertex (dEQP's seven shaders.invariance.*.subexpression_precision_* cases): 7 of 7 right at
  *    places 0 to 6, 0 of 7 at place 7, also after a plain nop; 7 of 7 there after a held word;
  *  - pixel (a program without the chains): some 2000 pixels of 7 x 65536 unlike the first
  *    frame's at place 7, also after a plain nop; none at the other places, or after a held word.
- * This is what made vertex dots differ from run to run before (research/runs-2026-12-18/inv): the
+ * This is what made vertex dots differ from run to run before (2026-12-18): the
  * nop then put in front of each vertex movi moved most of them off the line's end, not all.
  *
  * So here, where every word's place is known (the program start, then a word each, and the kill
@@ -12487,8 +12488,8 @@ s2_movi_gaps(struct s2_ctx *s)
 }
 
 /*
- * A discarding pixel program's layout, the stock driver's on the SGX544 (the stock-mini
- * session 3 observation, 2026-12-18; usse2-isa.md "discard"):
+ * A discarding pixel program's layout, the stock driver's on the SGX544 (sgx544-observed.md 4;
+ * usse2-isa.md "discard"):
  *    phas.i #<phase 1>, #<temporaries / 4> [wait=1]
  *    phase 0: the program up to the keep test into p1
  *    (p1) atst8 pa0, pa0, sa<k>, sa<k + 1> [end]     h18 ends phase 0: p1 false kills
@@ -13238,11 +13239,11 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
 
 /*
  * What a pixel program costs, from the register-pressure sweep on the tablet (sgx_regpress544,
- * research/runs-2026-12-17/vec r3/r4: twelve chains, 1024x768, two program builds). Time grows
+ * tablet runs of 2026-12-17: twelve chains, 1024x768, two program builds). Time grows
  * with the words, about 0.4 ms a word up to a window of 36 registers and about 0.72 from 40 to
  * 56; a program past 128 words takes 1.6 to 3 times as long a word again, whatever its window
  * (151 words at a window of 32 took 174 ms, 123 words at 28 took 44). The window-slope check
- * (research/runs-2026-12-17/vec w1-p24-*: the same program at windows 32, 36, 40 and 44 took
+ * (tablet runs of 2026-12-17: the same program at windows 32, 36, 40 and 44 took
  * 27.9, 24.6, 43.0 and 42.2 ms) puts the step past 36, and the iregs results (r06 80 words at
  * a window of 40, 56.6 ms against 99 words at 32, 40.6 ms; r07 89 words at 44, 69.7 ms
  * against 116 words at 36, 44.4 ms) fit a factor of nine fifths (mean 0.41 ms a word fast,
@@ -13251,7 +13252,7 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
  * A program with dependent texture reads waits on each (smp, then wdf) while other tasks run,
  * so how many tasks fit counts from a smaller window: glmark2's desktop blur (five reads)
  * took 169.8 ms a frame at 269 words and a window of 24, and 278.4 and 243.6 ms at 232 and
- * 201 words and a window of 28 (research/runs-2026-12-17/vec r5, r6, s6): about 0.63 ms a
+ * 201 words and a window of 28 (tablet runs of 2026-12-17): about 0.63 ms a
  * word at 24 against 1.12 at 28. Its words count nine fifths past a window of 24. One shader
  * so far; a sweep of dependent reads over windows 20-36 is the tablet check.
  */
@@ -13265,7 +13266,7 @@ s2_compile_try(struct sgx_ctx *c, struct sgx_shader *out, unsigned lean,
 #define S2_COST_TEX_SLOW_NUM     45u /* nine fifths of a word past that window, in 1/25 units */
 #define S2_COST_WORD_UNIT        25u /* a word's cost in 1/25 units */
 /* a class 0x01 word over four lanes of an internal register costs about two words: sm_jelly's
- * dependent read at 2048x1536 (research/runs-2026-12-19/drd) took 48.3 ms of 3D a frame at 19
+ * dependent read at 2048x1536 (2026-12-19) took 48.3 ms of 3D a frame at 19
  * words with its sums over pairs (5 four-lane words fewer) and 55.5 ms at 19 words with five of
  * them four-lane, 1.35 ms more a four-lane word where a word there is 1.2-1.4 ms. Off with
  * SGX_COMPILER_DEBUG2=nofourcost */

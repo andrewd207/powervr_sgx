@@ -231,7 +231,7 @@ unsigned sgx544_pixel_event(uint32_t eot_w0, uint32_t eor_w0, uint32_t out[SGX54
 #define SGX544_PE_FORM_VAL_ELSE_ROW1       2u
 #define SGX544_PE_FORM_VAL_STORE2          3u
 /* the renders' (sgx_frame544_rec.c): the first form with which a punch-through (discard)
- * render finishes on the tablet (2026-12-18, research/runs-2026-12-18/disc T2; T1 still timed
+ * render finishes on the tablet (2026-12-18, sgx544-observed.md 5; the form before it still timed
  * out); an opaque render is right in each */
 #define SGX544_PE_FORM_VAL_RENDER          SGX544_PE_FORM_VAL_ELSE_ROW1
 struct sgx544_pe_tasks {

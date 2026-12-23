@@ -1723,7 +1723,7 @@ lower_tex_derefs(nir_shader *s, struct sgx_ctx *c)
  * mirror (SGX_COMPILER_DEBUG2=nodephwwrap wraps them in the shader as before: a computed or
  * partial coordinate brought into [0, 1) first). Left to the unit, the caustics read of glmark2's
  * jellyfish (repeat, linear) lost its two fract words: 3D phase 63.8 to 56.3 ms at 2048x1536
- * (research/runs-2026-12-18/tex), and its centre pixel became the stock driver's. Clamp to
+ * (2026-12-18), and its centre pixel became the stock driver's. Clamp to
  * edge in the shader: into [0.5 / size, 1 - 0.5 / size], the centres of the edge texels, where a
  * linear tap and a nearest one both read the edge texel as GL clamps. Repeat: the fraction.
  * Mirror: the folded position, 1 - |2 fract(c / 2) - 1|, held just under 1. The texture's own wrap words stay in force for the

@@ -3376,8 +3376,8 @@ phas.i.end has h19 set.
 		units from the task's code base (the heap's window, not the
 		program's buffer); temps4 h0-7: the next phase's temporaries in
 		fours; wait h8-10. Rate (h11-12), h13 and h14-17 are clear in every
-		word seen. Hardware (the stock discard program, the stock-mini
-		session 3 observation 2026-12-18): phase 0's word is wait 1 with
+		word seen. Hardware (the stock discard program,
+		docs/porting/cores/sgx544-observed.md 4): phase 0's word is wait 1 with
 		pc and temps4 set, the closing word phas.i #0, #0 [end wait=7].
 	</doc>
 	<field name="TARGET" low="0" high="17" type="uint"/>
@@ -3436,8 +3436,8 @@ h20-22 = 3: atst8, the visibility test (docs/ISA.md's SGX545 table and
 		depth and alpha test words. h18 ends the phase (on the SGX545 the
 		program). The other bits are those of the one word known, the
 		stock driver's: h3 (sel36) and h6 (write p0) clear. Hardware (the
-		stock discard program, the stock-mini session 3 observation
-		2026-12-18): (p1) atst8 pa0, pa0, sa3, sa4 [end] in a two-phase
+		stock discard program, docs/porting/cores/sgx544-observed.md
+		4): (p1) atst8 pa0, pa0, sa3, sa4 [end] in a two-phase
 		program kills the pixels with p1 false under ISPA pass type 4.
 	</doc>
 	<display>

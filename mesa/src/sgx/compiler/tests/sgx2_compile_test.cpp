@@ -3573,7 +3573,7 @@ tex_of(nir_builder &b, nir_variable *smp, nir_def *coord, nir_def *lod = nullptr
  *   vec4 color = texture2D(tex, curPos);
  *   if (color.w < 0.5) discard;
  *   gl_FragColor = color;
- * The NIR is the one the tablet log shows (research/runs-2026-12-18/pfdbg/res/gw/client.log):
+ * The NIR is the one the tablet log shows (a tablet run, 2026-12-18):
  * gl_FragCoord through the y-flip uniform, a computed coordinate (a dependent read), a
  * terminate_if on the texel's alpha, and the texel as the colour.
  */
@@ -3961,7 +3961,7 @@ TEST_F(sgx2_compile_test, texture_computed_coordinate_is_a_dependent_read)
 }
 
 /*
- * vec4(t.rgb, 0.6) of a dependent read (sm_jelly's fs_dep; spec-speed FINDINGS.md 1B): the texel
+ * vec4(t.rgb, 0.6) of a dependent read (sm_jelly's fs_dep; sgx544-observed.md 3): the texel
  * stays packed U8 in the read's pair, and the colour is it with the alpha byte masked in (0.6 is
  * byte 153): an and of the other bytes and an or of the constant, no temporaries for the texel.
  * SGX_COMPILER_DEBUG2=nou8const reads it as F32 and packs it again, as before.
@@ -4327,7 +4327,7 @@ expect_two_phases(const struct sgx_shader &out, const std::string &t, unsigned k
 /*
  * glmark2's ideas scene, ideas-logo-shadow.frag: gl_FragCoord.xy / 32 samples an RGBA
  * texture and discards alpha < 0.5. The NIR is the one the tablet log shows
- * (research/runs-2026-12-18/pfdbg/res/gw/client.log): a computed coordinate (a
+ * (a tablet run, 2026-12-18): a computed coordinate (a
  * dependent read) and a terminate_if on the texel's alpha. With
  * SGX_COMPILER_DEBUG=nodiscard (no_discard) the backend refuses the discard.
  */
@@ -5584,7 +5584,7 @@ class sgx2_dep_wrap_test : public sgx2_compile_test {
 };
 
 /* repeat is the texture unit's: no fraction before the read (usse2-isa.md "0x1c on hardware: the
- * texture's wrap", c5; glmark2 jellyfish's caustics, research/runs-2026-12-18/tex) */
+ * texture's wrap", c5; glmark2 jellyfish's caustics, 2026-12-18) */
 TEST_F(sgx2_dep_wrap_test, repeat_is_the_units)
 {
    ASSERT_TRUE(compile_wrap(DEP_WRAP_T0_REPEAT)) << out.log;
@@ -7293,7 +7293,7 @@ TEST_F(sgx2_invariance_test, shared_position_words_are_the_same)
 /*
  * A dot's movi at every place of an instruction line, by the number of adds ahead of it: on the
  * tablet the one that ends a line loses its value unless the word before it is held, a plain nop
- * not being enough (research/runs-2026-12-19/iregfix2: the vertex invariance cases 0 of 7 there and
+ * not being enough (a tablet run, 2026-12-19: the vertex invariance cases 0 of 7 there and
  * 7 of 7 anywhere else; pixel dots without the chains wrong there too). compile() checks every
  * program; here the unfixed form must have some to find.
  */
@@ -7830,8 +7830,8 @@ TEST_F(sgx2_jelly_test, jellyfish_fragment_nohoist)
  * written in place, words write the pair of an operand they read for the last time
  * (noinplace), and vFresnel.r is copied once for its square (nopacopycache: once for each
  * operand). On a31-cmb7 it was 22 words, 10 temporaries and 20 pa, a window of 32 */
-/* the driver's form with the dependent-read placement (2026-12-19, research/runs-2026-12-19/
- * depread/STOCK-PLACEMENT.md): the texel's sums in dead pa, no nop before the sample; 19 words,
+/* the driver's form with the dependent-read placement (2026-12-19, sgx544-observed.md 3):
+ * the texel's sums in dead pa, no nop before the sample; 19 words,
  * 4 temporaries. The internal registers' form (18 words, its five sums four-lane) took longer on
  * the tablet, and s2_cost counts a four-lane word as two (nofourcost: 18 words) */
 #define JELLY_DRV_WORDS_MAX 19u

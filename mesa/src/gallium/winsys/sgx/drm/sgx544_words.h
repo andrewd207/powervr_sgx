@@ -87,7 +87,7 @@
  * DOUTIs to 28 only: past it two DOUTIs with b25 hung at 40, 52 and 56 and ran without it
  * (the bigwin A/B, 2026-12-17), though 32 and 36 ran with it. Copied, not understood.
  * The stock's jellyfish task (four DOUTIs, a window of 20) has none of it: 0x2943e000
- * (stock-jelly README §1). sm_jelly without it ran its 3D in 46.0 ms against 48.3 at
+ * (sgx544-observed.md 1). sm_jelly without it ran its 3D in 46.0 ms against 48.3 at
  * 2048x1536, 9.70 against 9.84 at 800x600, the same pixels (jg2, 2026-12-19). So it is set
  * only to the one window the stock was seen setting it at (SGX544_PCTL_B25_WINDOW_REGS_MAX);
  * SGX_FS_PCTL_B25=to28 sets it to 28 as before */
@@ -478,7 +478,7 @@
  * word's place in its row (DS0 low, DS0 high, DS1 low, DS1 high), the second the next place.
  * b0-3 the destination, b4-5 the iteration's registers less one (SGX544_PDS_DOUTI_REGS_MASK).
  * Words 7-10 by this rule are **probable**: dEQP cases of five to eight sets draw right with
- * them (research/runs-2026-12-19/gl, res-v3). */
+ * them (a tablet run, 2026-12-19). */
 #define SGX544_PDS_DOUTI_MOVS_SRC1_ROW_MASK   GENMASK(23, 18)
 #define SGX544_PDS_DOUTI_MOVS_SRC2_ROW_MASK   GENMASK(17, 12)
 #define SGX544_PDS_DOUTI_MOVS_WORD_SEL_MASK   GENMASK(11, 10)
@@ -638,8 +638,8 @@
 #define SGX544_PE_IN0_OR_WORD              10u
 #define SGX544_PE_IN0_RAW_OR               0x00020000u /* ORed into in0's word */
 /*
- * The render's form of the program (stock-mini session 3, its README section 5: the stock
- * render's data against its transfer's, which ours used for both). Word 4, the third path's
+ * The render's form of the program (sgx544-observed.md 5: the render's data against the
+ * transfer's, which ours used for both). Word 4, the third path's
  * task (neither cc3 nor cc4), names a task that only ends (sgx544_end_task: 0 temporaries,
  * `phas.i #0, #0 [end wait=7]`) in place of a second end-of-tile store; word 6 is 0; the
  * third path's DOUTU takes its third word from src2 row 1, not row 0; word 2 names a second
@@ -1008,7 +1008,7 @@
 /* the kill's two sa test words in a discarding draw (usse2-isa.md "discard"): values
  * found to work on the hardware. As the SGX545's depth and alpha words they test nothing that works
  * (always-pass would be 0xe00f and 0xee00), and every pixel with p1 true survives, so only the
- * predicate kills (stock-mini session 3, 2026-12-18) */
+ * predicate kills (sgx544-observed.md 4) */
 #define SGX544_KILL_SA_DEPTH_RAW           0x0000e008u
 #define SGX544_KILL_SA_ALPHA_RAW           0x00000000u
 #define SGX544_KILL_SA_WORDS               2u

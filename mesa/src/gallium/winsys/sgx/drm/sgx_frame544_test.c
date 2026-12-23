@@ -746,7 +746,7 @@ test_words(void)
    check("pixel event word 2", w[2], blit_doutu(T_USE_EOR, 8));
    check("pixel event word 4", w[4], blit_doutu(T_USE_EOT, 8));
    {
-      /* the render's forms (stock-mini session 3, section 5): word 4 the end task, then word
+      /* the render's forms (sgx544-observed.md 5): word 4 the end task, then word
        * 6 0 and the third path's src2 row 1 (code word 4, b12-17), then word 2 the second
        * store task */
       const struct sgx544_pe_tasks pt = {
@@ -1991,7 +1991,7 @@ test_reuse(void)
  * iterations"): jellyfish's shape, three F32 vec4 sets as round 47's group 4 iterates them
  * (their DOUTI and MOVS words), the fourth set's DOUTI the round-47 iterate-and-sample word at
  * data word 6, the texture at 8-11 with T3's return bit, the DOUTT reading rows 2 for F32.
- * Provisional words: the tablet runs decide them (research/runs-2026-12-18/pds). */
+ * Provisional words: the tablet runs decide them (2026-12-18). */
 static void
 test_merged(void)
 {

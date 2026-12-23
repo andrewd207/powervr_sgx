@@ -394,10 +394,8 @@ What is in place for the first runs (2026-12-11), and what each run settles:
   difference either, with `-b all` or with words 43 and 44 alone (C 2026-12-11), so it is off
   by default (`UK_XFER_EXTRA` empty).
 - **Init writes and fault probes** (2026-12-11), bring-up, all off by default:
-  `probe_stock_init=mask` adds writes of the stock init script's part 2 ([sgx544-a31.md](sgx544-a31.md))
-  at every start, after the core's script, one bit each in the table's order (b9 0x0814 =
-  0xffff, also `probe_0814=1`; b3 0x0a74); `probe_init=reg,val,...` now works here too
-  (offsets up to 0xfffc). A job page fault also logs `BIF_INT_STAT`, `BIF_FAULT` whole (CID,
+  `probe_init=reg,val,...` adds register writes at every start, after the core's script, and
+  now works here too (offsets up to 0xfffc). A job page fault also logs `BIF_INT_STAT`, `BIF_FAULT` whole (CID,
   SB), `BIF_BANK0`, `BIF_BANK_SET` and each directory list base, naming the idle, firmware,
   reset and job directories. `probe_list_page=1` (the idle directory, list 0's when no
   `BIF_BANK0` index sends a requestor elsewhere), `=2` (the firmware's) or `=3` maps
@@ -408,7 +406,7 @@ What is in place for the first runs (2026-12-11), and what each run settles:
   init kick) left every job unconsumed (consumed 0, no events), while the same write by hand
   after the start let the transfer run into a page fault: requestor b10, through the
   firmware's list (CID 7), at 0x32062000 (C). `probe_init_late=1` holds the init writes
-  (`probe_stock_init`, `probe_0814`, `probe_init`) until the first job after each start, just
+  (`probe_init`) until the first job after each start, just
   before it is sent, to separate the two. The debugfs file `fwmap` lists the firmware
   directory: buffers, kernel objects and the mapped runs. On a fresh load with one transfer
   context the kernel-data objects end at 0x32021fff, so 0x32062000 is no buffer of ours.

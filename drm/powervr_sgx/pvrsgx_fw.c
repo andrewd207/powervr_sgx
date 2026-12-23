@@ -224,93 +224,11 @@ MODULE_PARM_DESC(probe_edm_info, "Bring-up (SGX530, edm_init): event PDS info wo
 #define PROBE_INIT_REG_ALIGN_MASK	GENMASK(1, 0)
 #define PROBE_INIT_REG_MAX_SGX544	0x10000	/* the SGX544's register window */
 #define PROBE_INIT_REG_MAX_SGX530	0x4000	/* the SGX530's, half of it */
-/* probe_stock_init's bits for the table's entries, in order. */
-#define STOCK_INIT_BIT_REQUESTOR	0
-#define STOCK_INIT_BIT_0A7C	1
-#define STOCK_INIT_BIT_0A80	2
-#define STOCK_INIT_BIT_0A74	3
-#define STOCK_INIT_BIT_0ABC	4
-#define STOCK_INIT_BIT_0AB8	5
-#define STOCK_INIT_BIT_0800	6
-#define STOCK_INIT_BIT_0818	7
-#define STOCK_INIT_BIT_0804	8
-#define STOCK_INIT_BIT_0814	9
-#define STOCK_INIT_BIT_0A00	10
-#define STOCK_INIT_BIT_0B30	11
-#define STOCK_INIT_BIT_4808	12
-#define STOCK_INIT_BIT_4144	13
-#define STOCK_INIT_BIT_414C	14
-#define STOCK_INIT_BIT_CBA0	15
-#define STOCK_INIT_BIT_8BA0	16
-#define STOCK_INIT_BIT_0BB4	17
 
 static unsigned int probe_init[PROBE_INIT_REGS_WORDS];
 static int probe_init_n;
 module_param_array(probe_init, uint, &probe_init_n, 0444);
 MODULE_PARM_DESC(probe_init, "Bring-up (SGX530, SGX544): reg,value pairs (up to 128) written after the init script, at every start (default none)");
-
-/*
- * Bring-up (SGX544, default off): registers of the stock init script's part 2
- * (docs/porting/cores/sgx544-a31.md, "Part 2 of the stock init script") that
- * the core's own script doesn't write, to test which of them a transfer needs.
- * probe_stock_init selects them by bit, in the table's order; probe_0814 is
- * bit 9 alone. Written after the core's script at every start (after every
- * reset), before probe_init's pairs. Bit 17 (0x0bb4 = 0) is in the SGX544's
- * init_regs and written at every start anyway; the bit is left so a run can
- * see the register twice and the rest of the table still tests one at a time.
- */
-/* The stock script's registers this tree doesn't otherwise name, and their values. */
-#define STOCK_INIT_012C_RAW		0x013c
-#define STOCK_INIT_0A7C_RAW		0x0a7c
-#define STOCK_INIT_0A80_RAW		0x0a80
-#define   STOCK_INIT_0A74_VAL		0x00208200
-#define STOCK_INIT_0ABC_RAW		0x0abc
-#define   STOCK_INIT_0ABC_VAL		0x00000040
-#define STOCK_INIT_0AB8_RAW		0x0ab8
-#define   STOCK_INIT_0AB8_VAL		0x00000001
-#define   STOCK_INIT_0800_VAL		0x00000010
-#define   STOCK_INIT_0804_VAL		0x00000c00
-#define   STOCK_INIT_0A00_VAL		0x0007c000
-#define   STOCK_INIT_0B30_VAL		0x00000100
-#define STOCK_INIT_4808_RAW		0x4808	/* the master's */
-#define   STOCK_INIT_4808_VAL		0x00000004
-#define STOCK_INIT_4144_RAW		0x4144	/* the master's */
-#define   STOCK_INIT_4144_VAL		0x000003e8
-#define STOCK_INIT_414C_RAW		0x414c	/* the master's */
-#define STOCK_INIT_CBA0_RAW		0xcba0	/* core 1's */
-#define   STOCK_INIT_CBA0_VAL		0x00002e0e
-#define STOCK_INIT_8BA0_RAW		0x8ba0	/* core 0's */
-#define   STOCK_INIT_8BA0_VAL		0x0000066c
-
-static const struct pvrsgx_core_init_reg sgx544_stock_init[] = {
-	{ STOCK_INIT_012C_RAW, 0 },		/* bit 0 */
-	{ STOCK_INIT_0A7C_RAW, 0 },		/* 1 */
-	{ STOCK_INIT_0A80_RAW, 0 },		/* 2 */
-	{ SGX544_CR_0A74, STOCK_INIT_0A74_VAL },	/* 3 */
-	{ STOCK_INIT_0ABC_RAW, STOCK_INIT_0ABC_VAL },	/* 4 */
-	{ STOCK_INIT_0AB8_RAW, STOCK_INIT_0AB8_VAL },	/* 5 */
-	{ SGX544_CR_0800, STOCK_INIT_0800_VAL },	/* 6 */
-	{ SGX544_CR_0818, 0 },			/* 7 */
-	{ SGX544_CR_0804, STOCK_INIT_0804_VAL },	/* 8 */
-	{ SGX544_CR_0814, SGX544_CR_0814_INIT },	/* 9 */
-	{ SGX545_CR_0A00_RAW, STOCK_INIT_0A00_VAL },	/* 10 */
-	{ SGX544_CR_0B30, STOCK_INIT_0B30_VAL },	/* 11 */
-	{ STOCK_INIT_4808_RAW, STOCK_INIT_4808_VAL },	/* 12, the master's */
-	{ STOCK_INIT_4144_RAW, STOCK_INIT_4144_VAL },	/* 13, the master's */
-	{ STOCK_INIT_414C_RAW, 0 },		/* 14, the master's */
-	{ STOCK_INIT_CBA0_RAW, STOCK_INIT_CBA0_VAL },	/* 15, core 1's */
-	{ STOCK_INIT_8BA0_RAW, STOCK_INIT_8BA0_VAL },	/* 16, core 0's */
-	{ SGX544_CR_0BB4, SGX544_CR_0BB4_LIST0 },	/* 17 */
-};
-/* probe_stock_init's bit for the 0x0814 write, the table's 9th entry. */
-#define STOCK_INIT_0814_SHIFT	9	/* the table's 0x0814 entry */
-#define STOCK_INIT_0814_FLAG	BIT(STOCK_INIT_0814_SHIFT)
-static unsigned int probe_stock_init;
-module_param(probe_stock_init, uint, 0444);
-MODULE_PARM_DESC(probe_stock_init, "Bring-up (SGX544): bit mask of the stock init script's part-2 writes to add at every start, in sgx544-a31.md's table order: b0 0x013c, b1 0x0a7c, b2 0x0a80, b3 0x0a74, b4 0x0abc, b5 0x0ab8, b6 0x0800, b7 0x0818, b8 0x0804, b9 0x0814, b10 0x0a00, b11 0x0b30, b12 0x4808, b13 0x4144, b14 0x414c, b15 0xcba0, b16 0x8ba0, b17 0x0bb4 (default 0)");
-static bool probe_0814;
-module_param(probe_0814, bool, 0444);
-MODULE_PARM_DESC(probe_0814, "Bring-up (SGX544): write 0x0814 = 0xffff at every start, as probe_stock_init bit 9 (default off)");
 #endif /* DRM_POWERVR_SGX_BRINGUP_PROBES */
 
 /*
@@ -359,25 +277,17 @@ static int sgx544_cache_on(struct pvrsgx_device *sdev)
 #if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_BRINGUP_PROBES)
 static bool probe_init_late;
 module_param(probe_init_late, bool, 0644);
-MODULE_PARM_DESC(probe_init_late, "Bring-up: write probe_stock_init, probe_0814 and probe_init when the first job after a microkernel start is sent, not in the init script before the init kick (default off)");
+MODULE_PARM_DESC(probe_init_late, "Bring-up: write probe_init when the first job after a microkernel start is sent, not in the init script before the init kick (default off)");
 
-/* The bring-up init writes: probe_stock_init (SGX544), then probe_init (SGX530, SGX544). */
+/* The bring-up init writes: probe_init's pairs (SGX530, SGX544). */
 static void probe_init_write(struct pvrsgx_device *sdev, const char *when)
 {
 	u32 core = sdev->family->core;
-	u32 stock = probe_stock_init | (probe_0814 ? STOCK_INIT_0814_FLAG : 0);
 	u32 limit = PROBE_INIT_REG_MAX_SGX530;
 
 	if (core == PVRSGX_CORE_SGX544)
 		limit = PROBE_INIT_REG_MAX_SGX544;
 
-	for (u32 i = 0; core == PVRSGX_CORE_SGX544 && i < ARRAY_SIZE(sgx544_stock_init); i++) {
-		if (!(stock & BIT(i)))
-			continue;
-		drm_warn(&sdev->base, "probe: stock init 0x%04x = 0x%08x%s\n",
-			 sgx544_stock_init[i].reg, sgx544_stock_init[i].val, when);
-		sgx_wr(sdev, sgx544_stock_init[i].reg, sgx544_stock_init[i].val);
-	}
 	for (int i = 0;
 	     (core == PVRSGX_CORE_SGX530 || core == PVRSGX_CORE_SGX544) &&
 	     i + PROBE_INIT_PAIR_WORDS <= probe_init_n; i += PROBE_INIT_PAIR_WORDS) {

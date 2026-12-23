@@ -13,7 +13,7 @@ that bank's offsets (0x4000, 0x8000, 0xc000) are read and compared, and the
 echo lines write them back through that bank.
 
 Left out of every list: the BIF (0x0c00-0x0cff, 0x0bb4: the driver's directory
-list 0 and probe_stock_init set them), the event and status registers, the code
+list 0 sets them), the event and status registers, the code
 bases, the counters, and the registers the transfer command programs (the
 microkernel's writes come after probe_xfer_regs and win). Values that look
 like device addresses (at least 0x02000000 and page-aligned, or at least
@@ -41,7 +41,7 @@ SKIP = {
     0x0110, 0x012c, 0x0130, 0x0138, 0x013c,   # events and their enables
     0x0a58, 0x0a68, 0x0a6c, 0x0a70,   # the event PDS (the microkernel's)
     0x0ac0, 0x0ac4, 0x0acc,           # event kick, kicker, event timer
-    0x0bb4,                           # 3D-side directory choice (probe_stock_init)
+    0x0bb4,                           # 3D-side directory choice (the driver's)
     0x0a74,                           # probe_init and the transfer's field
     0x0428,                           # the 3D kick
 }

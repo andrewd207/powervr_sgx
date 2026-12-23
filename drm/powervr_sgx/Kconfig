@@ -70,8 +70,8 @@ config DRM_POWERVR_SGX_BRINGUP_PROBES
 	bool "Bring-up register probes for the PowerVR SGX5xx driver"
 	depends on DRM_POWERVR_SGX
 	help
-	  The module's bring-up register overrides: probe_stock_init,
-	  probe_0814, probe_init and probe_init_late (init writes),
+	  The module's bring-up register overrides: probe_init and
+	  probe_init_late (init writes),
 	  probe_xfer (transfer command words) and probe_xfer_regs
 	  (registers written before each transfer, with its wait,
 	  hand-over and log pseudo-registers). A normal build carries

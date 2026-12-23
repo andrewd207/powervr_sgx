@@ -194,8 +194,8 @@ struct sgx_resource {
    /* a depth texture's CPU copy brought up from zls by a map, which its
     * sampled copy doesn't have yet (sgx_resource_zls_for_sampling) */
    bool zls_unsampled;
-   /* its sampled copy was made straight from zls (SGX_DEPTH_COPY): it has what the CPU copy, as long as
-    * zls_stored is set, doesn't */
+   /* the sampled copy holds what zls does: a GPU copy wrote it (sgx_zls_copy_gpu), or on the SGX544
+    * it was made straight from zls (SGX_DEPTH_COPY); the CPU copy may still be behind (zls_stored) */
    bool zls_sampled;
    /* the kick that stores into zls (use_seq is also that of one that only reads it) */
    uint32_t zls_seq;
@@ -203,9 +203,6 @@ struct sgx_resource {
     * copy was written into it), which a draw then samples in place
     * (sgx_resource_zls_direct); a write of the sampled copy alone clears it */
    bool zls_newest;
-   /* the sampled copy holds what zls does: a GPU copy wrote it
-    * (sgx_zls_copy_gpu), the CPU copy may still be behind (zls_stored) */
-   bool zls_sampled;
    /* its depth and stencil are undefined since the last render into it
     * (invalidate_resource): the next render loads neither, and the one being
     * recorded, if nothing more is drawn, doesn't store them */

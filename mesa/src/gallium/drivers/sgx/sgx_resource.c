@@ -1512,7 +1512,6 @@ zls_write(struct sgx_context *ctx, struct sgx_resource *res,
    /* (a part leaves the rest as new as it was) */
    if (!part)
       res->zls_newest = true;
-   res->zls_sampled = false;
    return 0;
 }
 

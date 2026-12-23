@@ -1871,13 +1871,14 @@ demote_sample_noperspective(nir_shader *nir)
 /* Whether a varying keeps two rows: at full width every integer does (all
  * highp there); a narrowing layout goes by a packed slot's own precision
  * (sgx_split_integer_varying_narrowing).  A highp flat float does in
- * both (sgx_split_flat_float). */
+ * both (sgx_split_flat_float), but on a USSE2 core (usse2): its compiler has no form for a split
+ * varying yet (sgx2_compile.c), so a flat float there keeps one F32 row, as before. */
 static bool
-split_integer(const nir_variable *var, bool narrow)
+split_integer(const nir_variable *var, bool narrow, bool usse2)
 {
    return (narrow ? sgx_split_integer_varying_narrowing(var)
                   : sgx_split_integer_varying(var)) ||
-          sgx_split_flat_float(var);
+          (!usse2 && sgx_split_flat_float(var));
 }
 
 /* The varyings' sets.  sprite: a fragment shader that reads gl_PointCoord
@@ -2344,7 +2345,7 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
    for (unsigned i = 0; i < n; i++) {
       unsigned slot = vars[i]->data.location - VARYING_SLOT_VAR0;
 
-      if (!split_integer(vars[i], narrow))
+      if (!split_integer(vars[i], narrow, pack_shared))
          continue;
       for (unsigned r = 0;
            r < glsl_count_vec4_slots(vars[i]->type, false, false); r++)
@@ -2392,7 +2393,7 @@ assign_varyings_pass(nir_shader *nir, struct sgx_varyings *vary, bool sprite,
       /* highp integers travel as two exact 16-bit rows; lowp/mediump ones
        * are converted to a single F32 dword by the compiler (emit_i2f /
        * emit_f2i) and keep their declared precision */
-      bool split = split_integer(var, narrow);
+      bool split = split_integer(var, narrow, pack_shared);
       /* a float sharing an integer's slot (another location_frac) is in the
        * slot's first set; one over several such slots would need every
        * other set, which a varying can't say */

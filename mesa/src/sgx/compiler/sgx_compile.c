@@ -8952,6 +8952,8 @@ static const struct debug_named_value sgx_debug2_options[] = {
     "Run a fragment loop whose pixels leave at different trips and that has no bound until none of its quad's four does, as in vertex programs (an experiment, #279; SGX_COMPILER_DEBUG2 here, as SGX_COMPILER_DEBUG's 64 bits are taken)"},
    {"novoteskip", SGX_DBG2_NO_VOTE_SKIP,
     "Share the group's flags through memory at every quad vote, even when the instance that decides is still running (SGX_COMPILER_DEBUG2 here, as SGX_COMPILER_DEBUG's 64 bits are taken)"},
+   {"sincosearly", SGX_DBG2_SINCOS_EARLY,
+    "USSE2: lower sin and cos before the optimisation loop, as the other cores do, not after it"},
    DEBUG_NAMED_VALUE_END,
 };
 

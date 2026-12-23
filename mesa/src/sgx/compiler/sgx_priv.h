@@ -568,6 +568,9 @@ enum sgx_debug2 {
    /* every quad vote shares the group's flags through memory, even while the instance that decides
     * still runs (upstream SGX_COMPILER_DEBUG bit 36, SGX_DBG_NO_PAIR_BCAST here) */
    SGX_DBG2_NO_VOTE_SKIP = BITFIELD64_BIT(40),
+   /* USSE2: sin and cos lowered before the optimisation loop, as on the other cores, not after
+    * it (sgx2_sincos_late) */
+   SGX_DBG2_SINCOS_EARLY = BITFIELD64_BIT(41),
 };
 
 static inline bool

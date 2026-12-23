@@ -1777,6 +1777,15 @@ lower_sincos(nir_shader *s, bool sgx530)
                               &sgx530);
 }
 
+/* USSE2: sin and cos lowered after the optimisation loop, not before it as on the other cores:
+ * glmark2's jellyfish vertex program, 162 instructions either way, needs 28 temporaries so and 38
+ * before (SGX_COMPILER_DEBUG2=sincosearly: before it) */
+static bool
+sgx2_sincos_late(const struct sgx_ctx *c)
+{
+   return c->opts->usse2 && !sgx_debug2(c, SGX_DBG2_SINCOS_EARLY);
+}
+
 /* fexp2 flushes its mantissa for small arguments: on the SGX545 the result
  * is exactly 1.0 for every |x| <= 11 * 2^-24 (measured on the hardware), and
  * only starts moving in one-ulp steps above that.  exp, pow, sinh and tanh
@@ -6460,9 +6469,14 @@ sgx_lower(struct sgx_ctx *c)
    /* before the loop: after it, the polynomial stays as written and the
     * SGX545's fragment programs with sin/cos grow (dEQP-GLES2
     * shaders.random.trigonometric.fragment, 20 programs: 908 -> 1025
-    * instructions) */
-   NIR_PASS(_, s, lower_sincos, c->opts->sgx530 || c->opts->usse2);
+    * instructions). USSE2 lowers them after the loop (sgx2_sincos_late) */
+   const bool sincos_late = sgx2_sincos_late(c);
+
+   if (!sincos_late)
+      NIR_PASS(_, s, lower_sincos, c->opts->sgx530 || c->opts->usse2);
    optimize(s);
+   if (sincos_late)
+      NIR_PASS(_, s, lower_sincos, c->opts->sgx530 || c->opts->usse2);
    if (c->opts->native_integers) {
       bool idiv = false;
       NIR_PASS(_, s, nir_shader_alu_pass, mersenne_umod_instr,

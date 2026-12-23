@@ -117,35 +117,37 @@ in h12-17, h23 skipinv (**usse1-fit**). Every immediate bit position is backed b
 **corpus** word: the secondary program loads the scratch stride of a temporary array with
 `limm r124, #n`, and n grows with the array (u1 `varr_*`, `varrf_*`):
 
-| shader | word | immediate | bits |
+| shader | immediate | bits | `limm r124, #n` (sgx2-asm) |
 |---|---|---|---|
-| varrf_3 | `0f800c00 fca00000` | 3072 | l10-11 |
-| varr_1024 | `0f900000 fca00000` | 0x100000 | l20 |
-| varr_2048 | `0f800000 fca00010` | 0x200000 | h4 = bit 21 |
-| varr_4096 | `0f800000 fca00020` | 0x400000 | h5 = bit 22 |
-| varr_32768 | `0f800000 fca00100` | 0x2000000 | h8 = bit 25 |
-| varr_65536 | `0f800000 fca01000` | 0x4000000 | h12 = bit 26 |
-| varr_1048576 | `0f800000 fca10000` | 0x40000000 | h16 = bit 30 |
+| varrf_3 | 3072 | l10-11 | `0f800c00 fc200000` |
+| varr_1024 | 0x100000 | l20 | `0f900000 fc200000` |
+| varr_2048 | 0x200000 | h4 = bit 21 | `0f800000 fc200010` |
+| varr_4096 | 0x400000 | h5 = bit 22 | `0f800000 fc200020` |
+| varr_32768 | 0x2000000 | h8 = bit 25 | `0f800000 fc200100` |
+| varr_65536 | 0x4000000 | h12 = bit 26 | `0f800000 fc201000` |
+| varr_1048576 | 0x40000000 | h16 = bit 30 | `0f800000 fc210000` |
 
 (The stride is 1024 × the array's dwords, so bits 27-29 and 31 have no word yet; their
 place follows from the field being contiguous, **usse1-fit**.) Destinations seen: r124
 (the internal register i0's alias) and pa10-pa29 (`03400004 fca00002`, `limm pa26, #4`:
-bank 2 = pa in the destination slot) (**corpus**).
+bank 2 = pa in the destination slot) (**corpus**). The words in the table are sgx2-asm's for
+the text (the compiler's set skipinv, h23, too).
 
 ### Bitwise: and, or, xor, not, shl, shr, asr
 
 From the rewrite set (**rewrite**): the operation is the one libusc was asked for, the
-words decode with the SGX545's bitwise classes (**usse1-fit**):
+words decode with the SGX545's bitwise classes (**usse1-fit**); the compiler's words also set
+skipinv (h23):
 
-| UniFlex op | word (vec4 `p OP q` into gl_Position) | text |
+| UniFlex op | word (sgx2-asm, from the text; vec4 `p OP q` into gl_Position) | text |
 |---|---|---|
-| AND | `a0000200 50803001` | `and o0, pa4, pa0 [rpt=4]` |
-| OR | `a0000200 50803009` | `or o0, pa4, pa0 [rpt=4]` |
-| XOR | `a0000200 58803001` | `xor o0, pa4, pa0 [rpt=4]` |
-| NOT | `a0000000 58813801` | `xor.inv o0, pa0, #0 [rpt=4]` (not = xor with ~0) |
-| SHL | `a0000004 60803001` | `shl o0, pa0, pa4 [rpt=4]` |
-| SHR | `a0000004 68803001` | `shr o0, pa0, pa4 [rpt=4]` |
-| ASR | `a0000004 68803009` | `asr o0, pa0, pa4 [rpt=4]` |
+| AND | `a0000200 50003001` | `and o0, pa4, pa0 [rpt=4]` |
+| OR | `a0000200 50003009` | `or o0, pa4, pa0 [rpt=4]` |
+| XOR | `a0000200 58003001` | `xor o0, pa4, pa0 [rpt=4]` |
+| NOT | `a0000000 58013801` | `xor.inv o0, pa0, #0 [rpt=4]` (not = xor with ~0) |
+| SHL | `a0000004 60003001` | `shl o0, pa0, pa4 [rpt=4]` |
+| SHR | `a0000004 68003001` | `shr o0, pa0, pa4 [rpt=4]` |
+| ASR | `a0000004 68003009` | `asr o0, pa0, pa4 [rpt=4]` |
 
 - Classes and sub-op: 0x0a h3 = 0 and / 1 or, 0x0b xor, 0x0c shl, 0x0d h3 = 0 shr / 1
   asr; h11 inv (src2 inverted). As the SGX545 (**rewrite**, **usse1-fit**). rol (0x0c h3)
@@ -180,15 +182,16 @@ words decode with the SGX545's bitwise classes (**usse1-fit**):
 No GLSL ES 1.00 integer operation reaches the integer ALU: `int` math compiles to float
 operations (u1 `vi_*`: `int(p.x) + int(q.x)` is truncations and a float add) (**corpus**),
 and UniFlex has no integer add. The compiler's address arithmetic does use them
-(**corpus**), decoding with the SGX545 layout (**usse1-fit**: dst = src0 × src1 + src2):
+(**corpus**), decoding with the SGX545 layout (**usse1-fit**: dst = src0 × src1 + src2); the
+compiler's own words also set skipinv:
 
-| word | text | where |
+| word (sgx2-asm, from the text) | text | where |
 |---|---|---|
-| `b000480a a8820886` | `imae.sgn pa0, pa1, #16, sa10 [t2=u32]` | index × 16 bytes + the array's offset (u1 `vst_tmp`) |
-| `5346b6d1 a8c30086` | `imae pa26, pa26, g45, g17 [nosched t2=u32]` | secondary program: scratch base from the instance (u1 `vld_tmp`; g17 is the per-instance stride on the SGX545 too) |
-| `a01f0d00 a8800082` | `imae pa0, r124, pa26, pa0 [t2=u32]` | stride (from `limm r124`) × instance + base |
+| `b000480a a8020886` | `imae.sgn pa0, pa1, #16, sa10 [t2=u32]` | index × 16 bytes + the array's offset (u1 `vst_tmp`) |
+| `5346b6d1 a8430086` | `imae pa26, pa26, g45, g17 [nosched t2=u32]` | secondary program: scratch base from the instance (u1 `vld_tmp`; g17 is the per-instance stride on the SGX545 too) |
+| `a01f0d00 a8000082` | `imae pa0, r124, pa26, pa0 [t2=u32]` | stride (from `limm r124`) × instance + base |
 | `a01f0500 d0000002` | `ima32 pa0, r124, pa10, pa0` | the same when the stride passes 16 bits (u1 `varr_1048576`, `varr_2048`) |
-| `b03f010a a08a0842` | `ima16.sgn idx1, r124, #2, sa10 [f1=u8]` | uniform array index into idx1 (c3 `vix_a`) |
+| `b03f010a a00a0842` | `ima16.sgn idx1, r124, #2, sa10 [f1=u8]` | uniform array index into idx1 (c3 `vix_a`) |
 
 So an add is `imae d, a, #1, b`, as the open microkernel writes it on the SGX545
 (**usse1-fit**; the `#1` form itself isn't in the corpus).
@@ -200,14 +203,17 @@ fields (h7 combine, h8-9 zero, h10-11 sign), the ALU op (l14-19) and the predica
 destination (h2-3) are where the SGX545 has them, and each GLSL comparison gets the
 SGX545's condition (**corpus**):
 
-| shader (u1 `vsel_*`, c3 `fl_*_y`) | testmask word | test word | condition |
-|---|---|---|---|
-| `a > b` | `a0138002 78c08aa2` | `a0038006 4888ca91` | gt |
-| `a >= b` | `a0138002 78c08922` | `a0038006 4888c911` | ge |
-| `a < b` | `a0138002 78c086a2` | `a0038006 4888c691` | lt |
-| `a <= b` | `a0138002 78c08522` | `a0038006 4888c511` | le |
-| `a == b` | `a0138002 78c081a2` | `a0038006 4888c191` | eq |
-| `a != b` | `a0138002 78c082a2` | `a0038006 4888c291` | ne |
+| shader (u1 `vsel_*`, c3 `fl_*_y`) | h10-11 sign | h8-9 zero | h7 combine | condition |
+|---|---|---|---|---|
+| `a > b` | 2 | 2 | 1 | gt |
+| `a >= b` | 2 | 1 | 0 | ge |
+| `a < b` | 1 | 2 | 1 | lt |
+| `a <= b` | 1 | 1 | 0 | le |
+| `a == b` | 0 | 1 | 1 | eq |
+| `a != b` | 0 | 2 | 1 | ne |
+
+The testmask and the test of one comparison carry the same condition fields; the rest of
+each word is the same across the six.
 
 - The ALU op is `fsub` (0x0e) for float compares; `test.and.ne p1, #0, #0` (c3
   `dc_always`, `a00c0000 488b0285`) shows the bitwise group (op 0x30) is there too
@@ -285,17 +291,13 @@ Flow-control group (h20-22 = 0), as the SGX545 (**usse1-fit**): op h6-8 (0 ba, 1
 h23 syncend. One difference:
 
 - **The target is 20 bits, l0-19, signed, relative to the branch itself.** Backward
-  branches have l18-19 set, which the SGX545's 18-bit field leaves out:
-  `000ffffa f9000040` is `(p0) br #-6`. u1 `vloop_n`
-  (`for (i = 0; i < 64; i++) { if (i >= n) break; x += p * q; }`) (**corpus**):
-
-  ```
-   4  c0008280 488c8901  test.alu02.ge p0, sa5, r0       i >= n
-   5  00000006 f9000040  (p0) br #6                      to 11, past the end
-   6  ...                                                x += p * q; i++
-   9  40008300 488ec691  test.alu02.lt p0, c6, r0        i < 64
-  10  000ffffa f9000040  (p0) br #-6                     to 4
-  ```
+  branches have l18-19 set, which the SGX545's 18-bit field leaves out: sgx2-asm writes
+  `(p0) br #-6` as `000ffffa f9000040` (l0-19 = 0xffffa). In u1 `vloop_n`
+  (`for (i = 0; i < 64; i++) { if (i >= n) break; x += p * q; }`) (**corpus**) the loop
+  starts with a `test.ge` of `n` against the counter into p0 and a predicated forward
+  branch of +6, which lands on the first instruction after the loop; the body follows;
+  the loop ends with a `test.lt` of the counter against the constant 64 into p0 and a
+  predicated branch of -6, back to the first test.
 
   Every forward and backward target in the corpus lands on the instruction the shader's
   control flow needs, counted from the branch's own index (**corpus**: c1 `loop4`,
@@ -315,17 +317,18 @@ h23 syncend. One difference:
 Classes 0x1d and 0x1e with the SGX545's fields (**usse1-fit**: all 106 words): dst
 l21-27 (bank h7: r or pa), base l14-20 with bank h2 + h18, offset in the src1 slot,
 data (st) in the src2 slot, h10-11 mode, h4-5 size, h12-15 repeat count - 1, h0 DRC,
-h21 moe, h22 nosched on stores.
+h21 moe, h22 nosched on stores. The words below are sgx2-asm's for the text; the compiler's
+stores and loads also set skipinv (h23).
 
-| word | text | shader |
+| word (sgx2-asm, from the text) | text | shader |
 |---|---|---|
-| `e0000500 f0a4f404` | `st.l.d sa0, sa10, pa0 [moe rpt=16]` | u1 `vld_tmp`: `vec4 m[4] = {p, q, r, t}` stored in one instruction, 16 dwords from pa0 |
-| `a0000002 f0a40404` | `st.l.d sa0, pa0, pa2 [moe]` | u1 `vst_tmp`: one dword to a computed offset |
-| `a0005000 f0a60404` | `st.l.d sa1, #32, pa0 [moe]` | c3 `ix_comp`: immediate offset |
-| `e0400500 e8a51484` | `ld.l.d pa2, sa0, sa10 [moe rpt=2]` | u1 `vst_tmp` |
-| `e0800800 e8a51485` | `ld.l.d pa4, sa0, sa16 [drc=1 moe rpt=2]` | u1 `vst_tmp`: the second DRC |
-| `a0000000 e8870004` | `ld.a.d r0, sa0, #0` | k_mem `vkm_0_1`: a float constant from memory |
-| `60000000 e8871034` | `ld.a.q r0, sa0, c0 [rpt=2]` | k_mem `vk_odd`: a vec4 constant from memory |
+| `e0000500 f024f404` | `st.l.d sa0, sa10, pa0 [moe rpt=16]` | u1 `vld_tmp`: `vec4 m[4] = {p, q, r, t}` stored in one instruction, 16 dwords from pa0 |
+| `a0000002 f0240404` | `st.l.d sa0, pa0, pa2 [moe]` | u1 `vst_tmp`: one dword to a computed offset |
+| `a0005000 f0260404` | `st.l.d sa1, #32, pa0 [moe]` | c3 `ix_comp`: immediate offset |
+| `e0400500 e8251484` | `ld.l.d pa2, sa0, sa10 [moe rpt=2]` | u1 `vst_tmp` |
+| `e0800800 e8251485` | `ld.l.d pa4, sa0, sa16 [drc=1 moe rpt=2]` | u1 `vst_tmp`: the second DRC |
+| `a0000000 e8070004` | `ld.a.d r0, sa0, #0` | k_mem `vkm_0_1`: a float constant from memory |
+| `60000000 e8071034` | `ld.a.q r0, sa0, c0 [rpt=2]` | k_mem `vk_odd`: a vec4 constant from memory |
 | `00000000 f9200000` | `wdf` | after every load, before the first use |
 | `00000000 f9200001` | `wdf [drc=1]` | after the drc=1 loads |
 
@@ -501,9 +504,8 @@ nothing here is hardware.
 | `sign` | no test word at all: class 0x07/0x08 moves and class 0x01 ops | no |
 
 The `if` family is if-converted: the select word after the testmask is a class 0x05 word
-in `fif`, `fifelse` and `fnest2` (`dfd41b85 28c40010`, `8fb48780 28c40010`,
-`90144382 28c40111`) and a class 0x07 move in `fsel` and `fbranch_vice`
-(`0ff40f40 38800d00`). Class 0x05 is the move class the bitwise section calls unknown on
+in `fif`, `fifelse` and `fnest2` (h27-31 = 0x05) and a class 0x07 move in `fsel` and
+`fbranch_vice`. Class 0x05 is the move class the bitwise section calls unknown on
 USSE2, so the select's own fields are not read here. A `?:` in the vertex stage is
 read in the float section ("0x07: the `?:` select"): a testmask, copies of the arms
 and two 0x07 selects, with no predicate. Flipping the condition changes only
@@ -608,12 +610,12 @@ the class 0x05/0x07 words between 12 and 31 are not decoded here. **open**.
 **discard.** `if (cond) discard` compiles to a test writing the keep predicate **p1**
 with the inverted condition, then a nop placeholder:
 
-| shader | test word | condition (keep) | aluop |
+| shader | condition (keep) | h10-11, h8-9, h7 | aluop |
 |---|---|---|---|
-| `if (a.x > b.y) discard` | `a0008100 488cc515` | le | 2 |
-| `if (a.x < b.y) discard` | `a0008100 488cc915` | ge | 2 |
-| `if (a.x == b.y) discard` | `a0008100 488cc295` | ne | 2 |
-| `if (u.x > 0.5) discard` | `d003828c 48898505` | le | 14 |
+| `if (a.x > b.y) discard` | le | 1, 1, 0 | 2 |
+| `if (a.x < b.y) discard` | ge | 2, 1, 0 | 2 |
+| `if (a.x == b.y) discard` | ne | 0, 2, 1 | 2 |
+| `if (u.x > 0.5) discard` | le | 1, 1, 0 | 14 |
 
 Then `00000000 f8000140` (nop, h18 clear, h8 set) at index 1, then the colour computation
 and pack. No instruction in the compiled program kills a pixel. On the SGX545 the
@@ -819,16 +821,12 @@ Field by field (the class 0x07 fields are the page's "0x07: vector moves"):
 - No write mask, no end bit. The program is this one instruction; the finalizer's end
   word is what ends the task, not anything in the compiled program.
 
-**A uniform matrix.** `gl_Position = u_mvp * a;` (vo_mvp) compiles to seven words:
-
-    0000  00000000 f8000940   nop [nosched]
-    0001  af998002 40c00dbc   movi: i0 = the attribute (pa0-pa3, lanes x,y from pair 0,
-                              z,w from pair 1, identity swizzle)
-    0002  cf44027c 08a40f84   fmul: r pair 61 = sa pair 9 * r pair 60
-    0003  cf451107 18b18f80   fop03 (class 0x03, h20-22 = 3)
-    0004  cf491105 18b18f80   fop03
-    0005  c00d110b 18b18181   fop03, dst o pair 0 (o0,o1)
-    0006  c04ed10c 18b18181   fop03, dst o pair 1 (o2,o3)
+**A uniform matrix.** `gl_Position = u_mvp * a;` (vo_mvp) compiles to seven
+instructions: the `nop [nosched]` every secondary update program starts with; a `movi`
+that loads the attribute (pa0-pa3; lanes x,y from pair 0, z,w from pair 1, identity
+swizzle) into i0; an fmul of a uniform (sa) pair by a temporary (r) pair into another r
+pair; and four class 0x03 words with h20-22 = 3 (fop03), the last two writing o pair 0
+(o0,o1) and o pair 1 (o2,o3).
 
 The op itself is not decoded — the page's hardware dots are h20-22 = 0 or 1, and the
 class's other ops (h20-22 = 2, 3, 6) are **open**, and vo_mvp's four are h20-22 = 3 — the
@@ -1023,9 +1021,8 @@ and the other field at 0.0 or at 2.0, which tells a zero test from a low-bit tes
 
 
 The `if` family is if-converted: the select word after the testmask is a class 0x05 word
-in `fif`, `fifelse` and `fnest2` (`dfd41b85 28c40010`, `8fb48780 28c40010`,
-`90144382 28c40111`) and a class 0x07 move in `fsel` and `fbranch_vice`
-(`0ff40f40 38800d00`). Class 0x05 is the move class the bitwise section calls unknown on
+in `fif`, `fifelse` and `fnest2` (h27-31 = 0x05) and a class 0x07 move in `fsel` and
+`fbranch_vice`. Class 0x05 is the move class the bitwise section calls unknown on
 USSE2, so the select's own fields are not read here. A `?:` in the vertex stage is
 read in the float section ("0x07: the `?:` select"): a testmask, copies of the arms
 and two 0x07 selects, with no predicate. Flipping the condition changes only
@@ -1130,12 +1127,12 @@ the class 0x05/0x07 words between 12 and 31 are not decoded here. **open**.
 **discard.** `if (cond) discard` compiles to a test writing the keep predicate **p1**
 with the inverted condition, then a nop placeholder:
 
-| shader | test word | condition (keep) | aluop |
+| shader | condition (keep) | h10-11, h8-9, h7 | aluop |
 |---|---|---|---|
-| `if (a.x > b.y) discard` | `a0008100 488cc515` | le | 2 |
-| `if (a.x < b.y) discard` | `a0008100 488cc915` | ge | 2 |
-| `if (a.x == b.y) discard` | `a0008100 488cc295` | ne | 2 |
-| `if (u.x > 0.5) discard` | `d003828c 48898505` | le | 14 |
+| `if (a.x > b.y) discard` | le | 1, 1, 0 | 2 |
+| `if (a.x < b.y) discard` | ge | 2, 1, 0 | 2 |
+| `if (a.x == b.y) discard` | ne | 0, 2, 1 | 2 |
+| `if (u.x > 0.5) discard` | le | 1, 1, 0 | 14 |
 
 Then `00000000 f8000140` (nop, h18 clear, h8 set) at index 1, then the colour computation
 and pack. No instruction in the compiled program kills a pixel. On the SGX545 the
@@ -1335,16 +1332,12 @@ Field by field (the class 0x07 fields are the page's "0x07: vector moves"):
 - No write mask, no end bit. The program is this one instruction; the finalizer's end
   word is what ends the task, not anything in the compiled program.
 
-**A uniform matrix.** `gl_Position = u_mvp * a;` (vo_mvp) compiles to seven words:
-
-    0000  00000000 f8000940   nop [nosched]
-    0001  af998002 40c00dbc   movi: i0 = the attribute (pa0-pa3, lanes x,y from pair 0,
-                              z,w from pair 1, identity swizzle)
-    0002  cf44027c 08a40f84   fmul: r pair 61 = sa pair 9 * r pair 60
-    0003  cf451107 18b18f80   fop03 (class 0x03, h20-22 = 3)
-    0004  cf491105 18b18f80   fop03
-    0005  c00d110b 18b18181   fop03, dst o pair 0 (o0,o1)
-    0006  c04ed10c 18b18181   fop03, dst o pair 1 (o2,o3)
+**A uniform matrix.** `gl_Position = u_mvp * a;` (vo_mvp) compiles to seven
+instructions: the `nop [nosched]` every secondary update program starts with; a `movi`
+that loads the attribute (pa0-pa3; lanes x,y from pair 0, z,w from pair 1, identity
+swizzle) into i0; an fmul of a uniform (sa) pair by a temporary (r) pair into another r
+pair; and four class 0x03 words with h20-22 = 3 (fop03), the last two writing o pair 0
+(o0,o1) and o pair 1 (o2,o3).
 
 The op itself is not decoded — the page's hardware dots are h20-22 = 0 or 1, and the
 class's other ops (h20-22 = 2, 3, 6) are **open**, and vo_mvp's four are h20-22 = 3 — the
@@ -2654,13 +2647,13 @@ pack):
 
 | shader | UniFlex | words | decode (SGX545 tables) |
 |---|---|---|---|
-| `a + b` | ADD | `a0002042 9180f802` | sopwm, c1=one c2=one, add |
-| `a * b` | MUL | `a0002042 90807982` | sopwm, c1=s2 c2=zero |
-| `a * b + c` | MUL, ADD fused | `a0112042 c8800806` | fpma, c0=s0 c1=s1 c2=s2 a0=s0a sat |
-| `mix(a, b, u)` | LRP | `b010214a 898071a6` | sop3, c1=1-s2 c2=s0 |
-| `clamp(a, 0.0, 1.0)` | MAX, MIN | `a0002000 91b1fe02` | sopwm, cop=max aop=max, against #0 |
-| `dot(a, b)` | DOT4 | `a0002042 c1800602` + pack | dot4, a1=zero a2=x3 |
-| `a * u + b * v` | MUL, MUL, ADD | `b840214a 90807982`, `b010a04c c8800806` | sopwm mul, then fpma |
+| `a + b` | ADD | 1 | sopwm, c1=one c2=one, add |
+| `a * b` | MUL | 1 | sopwm, c1=s2 c2=zero |
+| `a * b + c` | MUL, ADD fused | 1 | fpma, c0=s0 c1=s1 c2=s2 a0=s0a sat |
+| `mix(a, b, u)` | LRP | 1 | sop3, c1=1-s2 c2=s0 |
+| `clamp(a, 0.0, 1.0)` | MAX, MIN | 1 | sopwm, cop=max aop=max, against #0 |
+| `dot(a, b)` | DOT4 | 1 + pack | dot4, a1=zero a2=x3 |
+| `a * u + b * v` | MUL, MUL, ADD | 2 | sopwm mul, then fpma |
 
 The corpus adds the rest of each class: sub/div/min/max/sat/neg/pow/mod are sopwm;
 mod is also a sop3 (`a153254e 89904226`, `cop=sub`); normalize is an lrp1
@@ -3264,15 +3257,10 @@ The 0x07 select below reads its components the same way, in `l2-3` and `l26-27`.
 
 In the vertex stage a `?:`, and an `if`/`else` whose arms don't fold, compile to a
 **testmask** (0x0f), two **copies** of the arm values and two **class 0x07 selects**;
-two 0x07 vmovs then store the result. `p.x < q.x ? r : t` is:
-
-    0000 a0138002 78c086a2   testmask: the compare, 1.0/0.0 per lane (h10 active)
-    0001 8ff00000 38800d00   copy: the second value
-    0002 a3f7c184 38804d20   copy: the first value
-    0003 830001c0 38800d22   select
-    0004 acf7c005 38804d40   select
-    0005 03000f40 38800521   store o0,o1
-    0006 03040f40 38800559   store o2,o3
+two 0x07 vmovs then store the result. `p.x < q.x ? r : t` is seven instructions, in
+this order: the testmask (the compare, 1.0/0.0 per lane, h10 active); a copy of the
+second value; a copy of the first; two selects; and the two stores, to o0,o1 and to
+o2,o3.
 
 The shaders are `gen.py`'s `s07cond_*` and `s07alse_*` (33 of them), compiled into
 `lab/sel07/`; the manifests are `sel07-*` in `tools/usse2/manifests/`. Everything here is
@@ -3313,7 +3301,7 @@ read off the compiler's words, from fieldmaps whose runs printed no `warn:`.
   has no register a select could write.
 
 **Hardware probes (small `o0` programs) for the open parts**
-1. Words 1-4 of the listing by hand, with sentinels in `r4`, `pa0` and the second B
+1. The two copies and the two selects by hand, with sentinels in `r4`, `pa0` and the second B
    register: which value each select writes.
 2. The same with the compare's register 1.0 on lane 0 only and 0.0 elsewhere: per-lane or
    whole value.

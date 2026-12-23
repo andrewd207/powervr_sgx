@@ -920,10 +920,9 @@ What the docs say (`docs/porting/cores/usse2-isa.md`, "discard"; `docs/ISA.md`,
 - The stock SGX544 compiler emits `test.fsub.<keep> p1` (the inverted
   condition), then a `nop` placeholder (`00000000 f8000140`) at the feedback
   point, then the colour; no instruction in its compiled program kills a pixel.
-  The corpus words: `if (a.x > b.y) discard` is `a0008100 488cc515` (le),
-  `if (a.x < b.y) discard` is `a0008100 488cc915` (ge), `if (a.x == b.y)
-  discard` is `a0008100 488cc295` (ne), and `if (u.x > 0.5) discard` is
-  `d003828c 48898505` (le).
+  The keep condition is the inverse of the shader's: `a.x > b.y` keeps on le,
+  `a.x < b.y` on ge, `a.x == b.y` on ne (the condition fields are in
+  usse2-isa.md's discard table).
 - On the SGX545 the draw-time builder replaces the nop with `atst8` predicated
   on p1 (h9-10 = 2) and splits the program into two phases (`phas.i`, `pcoeff`,
   the depth plane iterated into pa<n>..). A false predicate kills the pixel

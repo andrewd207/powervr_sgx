@@ -4,7 +4,9 @@
 /*
  * The USSE2 code cache and JIT (usse2_jit.c). The interpreter (usse2.c,
  * usse2_float.c, usse2_lowp.c) stays the reference: everything here must leave
- * exactly the state it leaves. SGXEMU_JIT picks the mode:
+ * exactly the state it leaves. A USSE1 profile's words go through the same cache, the
+ * same modes and the same checks; usse1_jit.c makes and runs their kept decode
+ * (usse1_jit.h). SGXEMU_JIT picks the mode:
  *
  *   0  the interpreter alone: every instruction is fetched through the MMU
  *      and decoded each time it runs

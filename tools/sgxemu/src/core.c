@@ -724,8 +724,8 @@ struct sgxemu *sgxemu_create(const struct sgxemu_profile *p, const struct sgxemu
 	e->p = p;
 	e->host = *host;
 	sgxemu_power_on(e);
-	/* the code cache runs USSE2 words only */
-	e->jit = p->isa == SGXEMU_ISA_USSE2 ? sgxemu_jit_create(e) : NULL;
+	/* the code cache (usse2_jit.c; a USSE1 profile's words through usse1_jit.c) */
+	e->jit = sgxemu_jit_create(e);
 	sgxemu_time_create(e);
 	return e;
 }

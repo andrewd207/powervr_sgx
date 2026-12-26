@@ -1747,7 +1747,7 @@ bool sgxemu_usse_step(struct sgxemu *e, uint64_t *budget)
 	struct sgxemu_task *t = &e->task;
 
 	if (e->p->isa == SGXEMU_ISA_USSE1)
-		return sgxemu_usse1_step(e, budget);
+		return e->jit ? sgxemu_jit_usse_step(e, budget) : sgxemu_usse1_step(e, budget);
 	if (e->jit)
 		return sgxemu_jit_usse_step(e, budget);
 	while (*budget && e->task_live) {
@@ -1771,8 +1771,11 @@ int sgxemu_usse_task_step(struct sgxemu *e, struct sgxemu_task *t)
 	uint8_t b[USSE_INSN_BYTES];
 	uint64_t w = 0;
 
-	if (e->p->isa == SGXEMU_ISA_USSE1)
-		return sgxemu_usse1_task_step(e, t);
+	if (e->p->isa == SGXEMU_ISA_USSE1) {
+		int r = e->jit ? sgxemu_jit_task_step(e, t) : SGXEMU_JIT_NOT_CACHED;
+
+		return r != SGXEMU_JIT_NOT_CACHED ? r : sgxemu_usse1_task_step(e, t);
+	}
 	if (e->jit) {
 		int r = sgxemu_jit_task_step(e, t);
 
@@ -1794,7 +1797,7 @@ int sgxemu_usse_task_step(struct sgxemu *e, struct sgxemu_task *t)
 bool sgxemu_usse_run(struct sgxemu *e, struct sgxemu_task *t, uint64_t budget)
 {
 	if (e->p->isa == SGXEMU_ISA_USSE1)
-		return sgxemu_usse1_run(e, t, budget);
+		return e->jit ? sgxemu_jit_run(e, t, budget) : sgxemu_usse1_run(e, t, budget);
 	if (e->jit)
 		return sgxemu_jit_run(e, t, budget);
 	while (budget--) {

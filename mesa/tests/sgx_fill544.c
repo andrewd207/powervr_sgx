@@ -85,7 +85,7 @@
 /* the twiddled source: a power-of-two square with its mip chain, sampled to this v */
 #define PROBE_TWI_SIZE_PX 2048u
 #define PROBE_TWI_V_MAX 0.75f
-/* the window of win-load, centerd */
+/* the window of win-load, centered */
 #define PROBE_WIN_W_PX 800u
 #define PROBE_WIN_H_PX 600u
 /* the small triangle of *-tri, in pixels from the target's corner */

@@ -3,7 +3,7 @@
 
 /*
  * The code cache's own USSE1 handlers against the interpreter (usse1_jit.h): random words
- * of the classes they cover, and of each form they run, run by both from random task states, the MOE state included,
+ * of the classes they cover (fmad, fadm and fmsa among them), and of each form they run, run by both from random task states, the MOE state included,
  * on an SGX545 (ce5300) and an SGX530 (omap3630) device; the tasks, the secondary
  * attributes, the counters and the result must be the same. Under SGXEMU_JIT=2 each
  * private word also runs as a one-word host function.
@@ -37,8 +37,8 @@
 #define JT_SEED			0x2545f491u
 /* how sparse a word is: its bits ANDed with this many more random words, in turn */
 #define JT_SPARSE_STEPS		4
-/* the classes with handlers of the cache's own: mov, the bitwise class, the special one */
-static const unsigned int jt_classes[] = { 0x05, 0x0a, 0x0b, 0x0c, 0x0d, 0x1f };
+/* the classes with handlers of the cache's own: fmad, mov, the bitwise class, the special one */
+static const unsigned int jt_classes[] = { 0x00, 0x05, 0x0a, 0x0b, 0x0c, 0x0d, 0x1f };
 static const char *const jt_profiles[] = { "ce5300", "omap3630" };
 /*
  * The forms with handlers of the cache's own whose fixed bits random words rarely match:
@@ -61,10 +61,11 @@ static const struct {
 static uint64_t jt_state = 0x9e3779b97f4a7c15ull;
 static unsigned long words, handled, differs;
 /* the words handled, by SGXEMU_USSE1_JIT_* */
-#define JT_KINDS		(SGXEMU_USSE1_JIT_PHASI + 1)
+#define JT_KINDS		(SGXEMU_USSE1_JIT_FMAD + 1)
 static unsigned long by_kind[JT_KINDS];
 static const char *const kind_names[JT_KINDS] = {
 	"other", "mov", "bitwise", "limm", "ba", "br", "lapc", "nop/idf/wdf", "phas.i",
+	"fmad",
 };
 
 static uint64_t jt_rand(void)

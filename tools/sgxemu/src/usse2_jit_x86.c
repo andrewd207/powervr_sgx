@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "sgxemu_int.h"
+#include "usse1.h"
 #include "usse2_jit_x86.h"
 
 #if defined(__x86_64__) && defined(__linux__)
@@ -107,6 +108,32 @@
 #define X86_OP_XOR_REG		0x31u
 #define X86_OP_TEST_R8		0x84u	/* test r/m8, r8 */
 #define X86_SHIFT_COUNT_MAX	31u
+/* the f32 words: SSE2 on xmm0-3, each step rounded to f32 as usse1_float.c's f32_mul() and f32_add() */
+#define X86_XMM0		0u
+#define X86_XMM1		1u
+#define X86_XMM2		2u
+#define X86_XMM3		3u
+#define X86_PFX_OPSIZE		0x66u	/* movd, movapd */
+#define X86_PFX_SS		0xf3u	/* cvtss2sd */
+#define X86_PFX_SD		0xf2u	/* cvtsd2ss, mulsd, addsd */
+#define X86_OP_MOVD_TO_XMM	0x6eu	/* after the escape: movd xmm, r/m32 */
+#define X86_OP_MOVD_FROM_XMM	0x7eu	/* movd r/m32, xmm */
+#define X86_OP_MOVAPD		0x28u
+#define X86_OP_CVT		0x5au	/* cvtss2sd (f3), cvtsd2ss (f2) */
+#define X86_OP_MULSD		0x59u
+#define X86_OP_ADDSD		0x58u
+#define X86_OP_CMOVE		0x44u	/* after the escape */
+#define X86_OP_TEST_EAX_IMM	0xa9u
+#define X86_F32_EXP_MASK	0x7f800000u
+#define X86_F32_SIGN_FLAG	0x80000000u
+#define X86_F32_ABS_MASK	0x7fffffffu
+#define X86_FMAD_LANE_BYTES	384u	/* an fmad lane's code at most */
+#define X86_OP_UCOMISD		0x2eu	/* 66 0f: unordered compare, PF set for a NaN */
+#define X86_OP_JNP_REL32	0x8bu	/* after the escape */
+#define X86_OP_JMP_REL32	0xe9u
+/* x86_fmad()'s last argument: the sub-op, and the modifiers above it */
+#define X86_FMAD_SUB_MASK	0xffu
+#define X86_FMAD_MODS_SHIFT	8
 #define X86_RDI			7u
 #define X86_RSI			6u
 #define X86_RDX			2u
@@ -496,6 +523,138 @@ static void u1_alu(struct x86_emit *o, const struct jit_x86_op *op)
 	}
 }
 
+/* @pfx 0f @op with ModRM register-to-register @reg, @rm (SSE2, cmov) */
+static void op_rr(struct x86_emit *o, unsigned int pfx, unsigned int op, unsigned int reg,
+		  unsigned int rm)
+{
+	if (pfx)
+		b1(o, pfx);
+	b1(o, X86_OP_ESCAPE);
+	b1(o, op);
+	b1(o, X86_MOD_REG_VAL | reg << X86_MODRM_REG_SHIFT | rm);
+}
+
+/* eax with a zero exponent made a zero of its sign, as usse1_float.c's f32_get() and f32_put() */
+static void f32_flush_eax(struct x86_emit *o)
+{
+	/* mov ecx, eax; and ecx, sign; test eax, exponent; cmove eax, ecx */
+	b1(o, X86_OP_MOV_STORE);
+	b1(o, X86_MOD_REG_VAL | X86_EAX << X86_MODRM_REG_SHIFT | X86_ECX);
+	b1(o, X86_OP_GRP1_IMM32);
+	b1(o, X86_MOD_REG_VAL | X86_GRP1_AND << X86_MODRM_REG_SHIFT | X86_ECX);
+	b4(o, X86_F32_SIGN_FLAG);
+	b1(o, X86_OP_TEST_EAX_IMM);
+	b4(o, X86_F32_EXP_MASK);
+	op_rr(o, 0, X86_OP_CMOVE, X86_EAX, X86_ECX);
+}
+
+/* xmm@x = source @s as a double: flushed, its absolute value and negation applied */
+static void f32_source(struct x86_emit *o, const struct jit_x86_opnd *s, unsigned int x, bool abs,
+		       bool neg)
+{
+	load(o, X86_EAX, s, 0);
+	f32_flush_eax(o);
+	if (abs) {
+		b1(o, X86_OP_AND_EAX_IMM);
+		b4(o, X86_F32_ABS_MASK);
+	}
+	if (neg) {
+		b1(o, X86_OP_XOR_EAX_IMM);
+		b4(o, X86_F32_SIGN_FLAG);
+	}
+	op_rr(o, X86_PFX_OPSIZE, X86_OP_MOVD_TO_XMM, x, X86_EAX);
+	op_rr(o, X86_PFX_SS, X86_OP_CVT, x, x);
+}
+
+/* xmm@x rounded to f32 and back to a double: the C's (float) of a double sum or product */
+static void f32_round(struct x86_emit *o, unsigned int x, bool back)
+{
+	op_rr(o, X86_PFX_SD, X86_OP_CVT, x, x);
+	if (back)
+		op_rr(o, X86_PFX_SS, X86_OP_CVT, x, x);
+}
+
+/*
+ * A lane whose result is a NaN: usse1_float.c's own computation, since which NaN a sum or
+ * product of two keeps is its compiled code's
+ */
+static uint32_t x86_fmad(uint32_t a, uint32_t b, uint32_t c, uint32_t how)
+{
+	return sgxemu_usse1_fmad(how & X86_FMAD_SUB_MASK, how >> X86_FMAD_MODS_SHIFT, a, b, c);
+}
+
+/* the rel32 at @at made to reach the code's end now */
+static void land_here(struct x86_emit *o, uint8_t *at)
+{
+	uint32_t d = (uint32_t)(o->p - (at + X86_REL32_BYTES));
+
+	memcpy(at, &d, sizeof(d));
+}
+
+/* the lanes of a USSE1 fmad, fadm or fmsa word */
+static void u1_fmad(struct x86_emit *o, const struct jit_x86_op *op)
+{
+	unsigned int m = op->mods;
+
+	for (unsigned int i = 0; i < op->lanes; i++) {
+		const struct jit_x86_lane *l = &op->lane[i];
+		uint8_t *number, *done;
+
+		f32_source(o, &l->s0, X86_XMM0, m & SGXEMU_USSE1_JIT_S0ABS_FLAG,
+			   m & SGXEMU_USSE1_JIT_S0NEG_FLAG);
+		f32_source(o, &l->s1, X86_XMM1, m & SGXEMU_USSE1_JIT_S1ABS_FLAG,
+			   m & SGXEMU_USSE1_JIT_S1NEG_FLAG);
+		f32_source(o, &l->s2, X86_XMM2, m & SGXEMU_USSE1_JIT_S2ABS_FLAG,
+			   m & SGXEMU_USSE1_JIT_S2NEG_FLAG);
+		switch (op->fmad) {
+		case SGXEMU_USSE1_JIT_FMAD_MAD:		/* s0 * s1 + s2 */
+			op_rr(o, X86_PFX_SD, X86_OP_MULSD, X86_XMM0, X86_XMM1);
+			f32_round(o, X86_XMM0, true);
+			op_rr(o, X86_PFX_SD, X86_OP_ADDSD, X86_XMM0, X86_XMM2);
+			break;
+		case SGXEMU_USSE1_JIT_FMAD_ADM:		/* (s0 + s1) * s2 */
+			op_rr(o, X86_PFX_SD, X86_OP_ADDSD, X86_XMM0, X86_XMM1);
+			f32_round(o, X86_XMM0, true);
+			op_rr(o, X86_PFX_SD, X86_OP_MULSD, X86_XMM0, X86_XMM2);
+			break;
+		default:				/* s0 * s0 + s1 * s2 */
+			op_rr(o, X86_PFX_OPSIZE, X86_OP_MOVAPD, X86_XMM3, X86_XMM0);
+			op_rr(o, X86_PFX_SD, X86_OP_MULSD, X86_XMM0, X86_XMM3);
+			f32_round(o, X86_XMM0, true);
+			op_rr(o, X86_PFX_SD, X86_OP_MULSD, X86_XMM1, X86_XMM2);
+			f32_round(o, X86_XMM1, true);
+			op_rr(o, X86_PFX_SD, X86_OP_ADDSD, X86_XMM0, X86_XMM1);
+			break;
+		}
+		/* a NaN: x86_fmad(s0, s1, s2, how), the sources reread (no lane wrote yet) */
+		op_rr(o, X86_PFX_OPSIZE, X86_OP_UCOMISD, X86_XMM0, X86_XMM0);
+		b1(o, X86_OP_ESCAPE);
+		b1(o, X86_OP_JNP_REL32);
+		number = o->p;
+		b4(o, 0);
+		load(o, X86_RDI, &l->s0, 0);
+		load(o, X86_RSI, &l->s1, 0);
+		load(o, X86_RDX, &l->s2, 0);
+		b1(o, X86_OP_MOV_IMM_EAX + X86_ECX);
+		b4(o, op->fmad | m << X86_FMAD_MODS_SHIFT);
+		b1(o, X86_REX | X86_REX_W_FLAG);
+		b1(o, X86_OP_MOV_IMM64 + X86_EAX);
+		b8(o, (uint64_t)(uintptr_t)x86_fmad);
+		b1(o, X86_OP_CALL_GRP5);
+		b1(o, X86_MOD_REG_VAL | X86_GRP5_CALL << X86_MODRM_REG_SHIFT | X86_EAX);
+		b1(o, X86_OP_JMP_REL32);
+		done = o->p;
+		b4(o, 0);
+		land_here(o, number);
+		f32_round(o, X86_XMM0, false);
+		/* movd eax, xmm0 */
+		op_rr(o, X86_PFX_OPSIZE, X86_OP_MOVD_FROM_XMM, X86_XMM0, X86_EAX);
+		f32_flush_eax(o);
+		land_here(o, done);
+		store_eax(o, &l->d, 0);
+	}
+}
+
 /* eax = the task's code base + @off; then the task's word at @dst = eax */
 static void code_base_plus(struct x86_emit *o, uint32_t off, size_t dst)
 {
@@ -519,6 +678,8 @@ static size_t op_bytes(const struct jit_x86_op *op)
 {
 	if (op->kind == JIT_X86_U1_ALU)
 		return X86_OP_BYTES_MAX * (op->lanes + 1u);
+	if (op->kind == JIT_X86_U1_FMAD)
+		return X86_OP_BYTES_MAX + X86_FMAD_LANE_BYTES * op->lanes;
 	return X86_OP_BYTES_MAX * (op->kind == JIT_X86_BITWISE ? op->rpt + 1u : 1u);
 }
 
@@ -694,6 +855,11 @@ jit_x86_stretch jit_x86_compile(struct jit_x86 *x, uint32_t pc, const struct jit
 		case JIT_X86_U1_ALU:
 			skip = pred_skip(&o, op->pred);
 			u1_alu(&o, op);
+			pred_land(&o, skip);
+			break;
+		case JIT_X86_U1_FMAD:
+			skip = pred_skip(&o, op->pred);
+			u1_fmad(&o, op);
 			pred_land(&o, skip);
 			break;
 		case JIT_X86_U1_BRANCH:

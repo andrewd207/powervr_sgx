@@ -2807,6 +2807,12 @@ bool sgxemu_usse1_jit_describe(const struct sgxemu *e, uint64_t w, struct sgxemu
 		jf->target = (int32_t)USSE1_F(w, PHASI_PC_LO, PHASI_PC_HI);
 		ok = true;
 		break;
+	case F_NONE:
+		/* a float word: fmad, fadm and fmsa on f32 operands */
+		ok = sgxemu_usse1_float_describe(e, w, jf) && jit_opnd_ok(&jf->d, true) &&
+		     jit_opnd_ok(&jf->s0, false) && jit_opnd_ok(&jf->s1, false) &&
+		     jit_opnd_ok(&jf->s2, false);
+		break;
 	default:
 		break;
 	}

@@ -31,6 +31,7 @@ enum jit_x86_kind {
 	JIT_X86_U1_ALU,		/* USSE1 mov and bitwise: per lane d = s1, or d = s1 op s2 */
 	JIT_X86_U1_BRANCH,	/* USSE1 ba, br and lapc: the stretch's last word */
 	JIT_X86_U1_PHASI,	/* USSE1 phas.i with no [end]: phase 1's address */
+	JIT_X86_U1_FMAD,	/* USSE1 fmad, fadm, fmsa: per lane d = f(s0, s1, s2), f32 */
 };
 
 /* the banks an operand lies in: a register file of the task's, the core's sa, an immediate */
@@ -50,6 +51,7 @@ enum jit_x86_bw { JIT_X86_AND, JIT_X86_OR, JIT_X86_XOR, JIT_X86_SHL, JIT_X86_SHR
 #define JIT_X86_LANES_MAX	16
 struct jit_x86_lane {
 	struct jit_x86_opnd d, s1, s2;
+	struct jit_x86_opnd s0;		/* JIT_X86_U1_FMAD */
 };
 
 /* JIT_X86_U1_BRANCH's forms */
@@ -73,6 +75,8 @@ struct jit_x86_op {
 	bool link;		/* JIT_X86_U1_BRANCH: ba and br also set the link register */
 	bool fa44;		/* JIT_X86_U1_PHASI: the task's ran_fa44 too */
 	bool end;		/* a USSE1 word's [end]: the last op, the task ends if its predicate holds */
+	uint8_t fmad;		/* JIT_X86_U1_FMAD: SGXEMU_USSE1_JIT_FMAD_* (usse1.h) */
+	uint8_t mods;		/* JIT_X86_U1_FMAD: SGXEMU_USSE1_JIT_S*_FLAG, the sources' modifiers */
 	uint32_t tflags;	/* sgxemu_usse1_time_flags() of the word */
 	uint32_t target;	/* in bytes: br from the word, ba and phas.i from the code base */
 	uint64_t w;		/* the word, for the history ring */

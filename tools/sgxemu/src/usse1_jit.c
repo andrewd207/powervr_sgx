@@ -109,6 +109,48 @@ static void own_bitwise(struct sgxemu *e, struct sgxemu_task *t, const struct sg
 	}
 }
 
+/*
+ * fmad source or destination @o at repeat @k as usse1_float.c's opnd_at() finds it (an f32
+ * operand): @a, and the k to hand usse1_read() or usse1_write() for the MOE's own stepping
+ */
+static unsigned int fl_at(const struct usse1_opnd *o, uint8_t step, unsigned int k,
+			  struct usse1_opnd *a)
+{
+	*a = *o;
+	if (!k || step == SGXEMU_USSE1_JIT_STEP_NONE)
+		return 0;
+	if (step == SGXEMU_USSE1_JIT_STEP_MOE)
+		return k;
+	if (o->kind != USSE1_KIND_IMM)
+		a->num = (uint32_t)((int)o->num + (int)k);
+	return 0;
+}
+
+static void own_fmad(struct sgxemu *e, struct sgxemu_task *t, const struct sgxemu_usse1_jit_form *f)
+{
+	const struct usse1_opnd *src[SGXEMU_USSE1_JIT_SRCS] = { &f->s0, &f->s1, &f->s2 };
+	static const unsigned int slot[SGXEMU_USSE1_JIT_SRCS] = {
+		USSE1_SLOT_SRC0, USSE1_SLOT_SRC1, USSE1_SLOT_SRC2,
+	};
+	uint32_t iters = f->iters;
+
+	for (unsigned int k = 0; iters; k++, iters >>= 1) {
+		uint32_t v[SGXEMU_USSE1_JIT_SRCS];
+		struct usse1_opnd a;
+		unsigned int rk;
+
+		if (!(iters & 1))
+			continue;
+		for (unsigned int i = 0; i < SGXEMU_USSE1_JIT_SRCS; i++) {
+			rk = fl_at(src[i], f->step[i], k, &a);
+			usse1_read(e, t, &a, slot[i], rk, &v[i]);
+		}
+		rk = fl_at(&f->d, f->dstep, k, &a);
+		usse1_write(e, t, &a, USSE1_SLOT_DST, rk, sgxemu_usse1_fmad(f->sub, f->mods,
+									    v[0], v[1], v[2]));
+	}
+}
+
 bool usse1_jit_run_own(struct sgxemu *e, struct sgxemu_task *t, const struct usse1_jit_word *d)
 {
 	const struct sgxemu_usse1_jit_form *f = &d->f;
@@ -126,6 +168,9 @@ bool usse1_jit_run_own(struct sgxemu *e, struct sgxemu_task *t, const struct uss
 		break;
 	case SGXEMU_USSE1_JIT_BITWISE:
 		own_bitwise(e, t, f);
+		break;
+	case SGXEMU_USSE1_JIT_FMAD:
+		own_fmad(e, t, f);
 		break;
 	case SGXEMU_USSE1_JIT_LIMM:
 		usse1_write(e, t, &f->d, USSE1_SLOT_DST, 0, f->imm);
@@ -251,6 +296,42 @@ static bool x86_lanes(const struct sgxemu_task *t, const struct sgxemu_usse1_jit
 	return true;
 }
 
+/* own_fmad()'s iterations as lanes */
+static bool x86_fmad_lanes(const struct sgxemu_task *t, const struct sgxemu_usse1_jit_form *f,
+			   struct jit_x86_op *op)
+{
+	const struct usse1_opnd *src[SGXEMU_USSE1_JIT_SRCS] = { &f->s0, &f->s1, &f->s2 };
+	static const unsigned int slot[SGXEMU_USSE1_JIT_SRCS] = {
+		USSE1_SLOT_SRC0, USSE1_SLOT_SRC1, USSE1_SLOT_SRC2,
+	};
+	uint32_t iters = f->iters;
+
+	for (unsigned int k = 0; iters; k++, iters >>= 1) {
+		struct jit_x86_opnd *x[SGXEMU_USSE1_JIT_SRCS];
+		struct jit_x86_lane *l;
+		struct usse1_opnd a;
+		unsigned int rk;
+
+		if (!(iters & 1))
+			continue;
+		if (op->lanes == JIT_X86_LANES_MAX)
+			return false;
+		l = &op->lane[op->lanes++];
+		x[0] = &l->s0;
+		x[1] = &l->s1;
+		x[2] = &l->s2;
+		for (unsigned int i = 0; i < SGXEMU_USSE1_JIT_SRCS; i++) {
+			rk = fl_at(src[i], f->step[i], k, &a);
+			if (!x86_opnd(t, &a, slot[i], rk, false, x[i]))
+				return false;
+		}
+		rk = fl_at(&f->d, f->dstep, k, &a);
+		if (!x86_opnd(t, &a, USSE1_SLOT_DST, rk, true, &l->d))
+			return false;
+	}
+	return true;
+}
+
 bool usse1_jit_x86_op(const struct usse1_jit_word *d, const struct sgxemu_task *t,
 		      struct jit_x86_op *op)
 {
@@ -285,6 +366,12 @@ bool usse1_jit_x86_op(const struct usse1_jit_word *d, const struct sgxemu_task *
 		op->link = f->link;
 		op->target = (uint32_t)f->target * USSE1_INSN_BYTES;
 		return true;
+	case SGXEMU_USSE1_JIT_FMAD:
+		op->end = f->end;
+		op->kind = JIT_X86_U1_FMAD;
+		op->fmad = f->sub;
+		op->mods = f->mods;
+		return x86_fmad_lanes(t, f, op);
 	case SGXEMU_USSE1_JIT_NOTHING:
 		op->kind = JIT_X86_NOTHING;
 		return true;

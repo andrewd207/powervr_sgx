@@ -306,6 +306,24 @@ bool sgxemu_usse1_writes_moe(uint64_t w);
 #define SGXEMU_USSE1_JIT_LAPC		6
 #define SGXEMU_USSE1_JIT_NOTHING	7	/* nop, idf, wdf */
 #define SGXEMU_USSE1_JIT_PHASI		8	/* phas.i: phase 1's address, or the end */
+#define SGXEMU_USSE1_JIT_FMAD		9	/* fmad, fadm, fmsa: f32 sources and destination */
+
+/* SGXEMU_USSE1_JIT_FMAD's sub-ops (the word's own numbering) */
+#define SGXEMU_USSE1_JIT_FMAD_MAD	0	/* s0 * s1 + s2 */
+#define SGXEMU_USSE1_JIT_FMAD_ADM	1	/* (s0 + s1) * s2 */
+#define SGXEMU_USSE1_JIT_FMAD_MSA	2	/* s0 * s0 + s1 * s2 */
+/* how an fmad operand steps over the repeats: not, by the repeat's number, or by the MOE */
+#define SGXEMU_USSE1_JIT_STEP_NONE	0
+#define SGXEMU_USSE1_JIT_STEP_ONE	1
+#define SGXEMU_USSE1_JIT_STEP_MOE	2
+/* an fmad source's modifiers, in jf->mods: absolute value first, then negation */
+#define SGXEMU_USSE1_JIT_S0ABS_FLAG	BIT(0)
+#define SGXEMU_USSE1_JIT_S0NEG_FLAG	BIT(1)
+#define SGXEMU_USSE1_JIT_S1ABS_FLAG	BIT(2)
+#define SGXEMU_USSE1_JIT_S1NEG_FLAG	BIT(3)
+#define SGXEMU_USSE1_JIT_S2ABS_FLAG	BIT(4)
+#define SGXEMU_USSE1_JIT_S2NEG_FLAG	BIT(5)
+#define SGXEMU_USSE1_JIT_SRCS		3
 
 struct sgxemu_usse1_jit_form {
 	uint8_t kind;			/* SGXEMU_USSE1_JIT_* */
@@ -322,8 +340,20 @@ struct sgxemu_usse1_jit_form {
 	int32_t target;			/* ba: an instruction index; br: relative, in instructions; phas.i:
 					 * phase 1's index */
 	uint32_t tflags;		/* sgxemu_usse1_time_flags() */
+	uint8_t sub;			/* fmad: SGXEMU_USSE1_JIT_FMAD_* */
+	uint8_t mods;			/* fmad: SGXEMU_USSE1_JIT_S*_FLAG */
+	uint8_t step[SGXEMU_USSE1_JIT_SRCS];	/* fmad: each source's SGXEMU_USSE1_JIT_STEP_* */
+	uint8_t dstep;			/* fmad: the destination's */
 	struct usse1_opnd d, s1, s2;
+	struct usse1_opnd s0;		/* fmad */
 };
 bool sgxemu_usse1_jit_describe(const struct sgxemu *e, uint64_t w, struct sgxemu_usse1_jit_form *f);
+/*
+ * usse1_float.c's part of it: an fmad, fadm or fmsa word's fields (iters, sub, mods,
+ * steps, operands, pred), false for any other float word or one whose sources aren't f32
+ */
+bool sgxemu_usse1_float_describe(const struct sgxemu *e, uint64_t w, struct sgxemu_usse1_jit_form *f);
+/* an fmad word's result bits from its sources' bits, as usse1_float.c computes them */
+uint32_t sgxemu_usse1_fmad(unsigned int sub, unsigned int mods, uint32_t a, uint32_t b, uint32_t c);
 
 #endif /* SGXEMU_USSE1_H */

@@ -118,6 +118,7 @@ Out of tree it is passed as `CONFIG_DRM_POWERVR_SGX_EMU=y` on the make command l
 | `src/usse2_float.c` | The USSE2 float classes (fma, falu, fscalar, fdp, the pack and move forms, smp) |
 | `src/usse2_lowp.c` | The USSE2 lowp classes (sop2, the sop3 family, sopwm, the dot products, fpma) |
 | `src/usse2_jit.c`, `src/usse2_jit_x86.c` | Not a model: the USSE2 code cache and its x86-64 back end, which run the same programs faster ("The code cache and the JIT", below) |
+| `src/usse1_jit.c` | Not a model: the USSE1 words' side of the same code cache ("The code cache on the USSE1 cores", below) |
 | `src/profile.c` | The devices, below |
 
 ### Profiles
@@ -249,9 +250,62 @@ operation), smaller pixel task starts, and texture fetches.
 
 Nothing in the cache is SGX544-specific beyond the USSE2 decode it borrows from
 `usse2.c`. Another USSE2 core (the SGX543, the SGX554, or another SGX544 part) uses it as it
-is. A USSE1 core (SGX530, SGX545) would need its own `sgxemu_usse_describe()` and probe
-exclusions for its classes; the page cache, the epochs, the kept walks, the quad
-stretches and the x86-64 back end don't depend on the ISA.
+is. The USSE1 cores use it too, below.
+
+### The code cache on the USSE1 cores
+
+The SGX530, SGX535 and SGX545 profiles run their words through the same cache, under the
+same `SGXEMU_JIT`, `SGXEMU_JIT_CHECK`, `SGXEMU_JIT_STATS` and `make JIT=N`. `usse2_jit.c`
+keeps the pages, the epochs, the kept MMU walks, the quad stretches, the checks and the
+x86-64 back end for both ISAs; `usse1_jit.c` is the USSE1 words' side of it. The
+interpreter (`usse1.c`, `usse1_opnd.c`, `usse1_float.c`, `usse1_smp.c`) stays the reference.
+
+Sampled on the SGX545's dEQP-GLES2 guest run, QEMU spent about a third of its time
+in the MMU walk and QEMU's DMA path, much of it fetching USSE1 words: a walk and a read for
+each word, every time it ran. Another twelfth went to matching each word against every one of
+sgx.xml's patterns (`form_of()`). The cache removes both: a page's words are read once
+per epoch, and each word's form is found once and kept, so a word the cache has no handler
+for runs as `usse1.c`'s `exec_form()` of its kept form, which is `exec()` without the match.
+`exec()` itself is now that match and `exec_form()`, so there is one run of every word.
+
+Some words have handlers of the cache's own: mov, the bitwise class (and, or, xor, shl,
+rol, shr, asr), limm, ba, br, lapc, nop, idf, wdf and phas.i. Their fields come from
+`sgxemu_usse1_jit_describe()` in `usse1.c`, which only reads the word, so the decode stays in
+the interpreter's file. A word is described only where its run cannot stop the task but by
+its [end]: each operand is in a bank `usse1_read()` and `usse1_write()` always find (r, o,
+pa, sa, i, the indexed banks, and for sources the immediates and constants), no field
+the interpreter stops on is set, and the predicate is not pn. The handlers read and write
+through `usse1_opnd.c`'s own operand functions, so the MOE's increments and swizzles apply
+as they do in the interpreter, and they keep the counters, the time words and the task's
+history ring as `exec()` keeps them. Every other word, the float, pack, lowp, test, movc,
+smp, ld, st and emit words among them, runs as the interpreter's.
+
+The SGX545 3D's quads go through `sgxemu_jit_quad()` as the SGX544's do. Which words are
+private is measured as for the USSE2, on a scratch device with a USSE1 task; a sample, a
+derivative, ld, st, and every special word but the branches, the MOE and format-control
+words, limm, nop, idf and wdf are excluded first (`sgxemu_usse1_reaches_out()`). At
+`SGXEMU_JIT=2` a private stretch is one host function that calls each word's handler in
+turn: no USSE1 word is written out as host instructions, since even a single-iteration
+mov's register depends on the MOE swizzle the task has set.
+
+`make test` runs `sgxemu-usse1-jit-test`: random words of mov's, the bitwise classes and
+the special class, and words of each form the cache handles, through the cache's handler,
+the interpreter and a one-word mode-2 function, from random task states with random MOE
+increments and swizzles, index registers and internal registers, on the `ce5300` and
+`omap3630` profiles.
+
+On the SGX545's dEQP-GLES2 guest run (`ci/guest-deqp.sh`, `PROFILE=ce5300`, every 8th case
+from the first: 2146 cases, `SGXEMU_GUEST_TRACE=0`), QEMU took a median of 651 CPU seconds
+with the interpreter alone and 368 at `SGXEMU_JIT=2`, 1.8 times as fast; `SGXEMU_JIT=1` is as
+fast as 2 (366), since mode 2's host code for a USSE1 stretch only calls the same handlers in turn. About
+3.3 billion USSE1 instructions ran, 58% of them through the cache's own handlers, at about 9
+million a second against 5 million. With the driver's own job timeout some jobs time out on
+the slower runs and not the faster, so a few cases end differently between runs of either
+mode; with `job_timeout_ms=60000` no job timed out, and the interpreter (825 s) and mode 2
+(386 s) ended all 2146 cases with the same status. The microkernel's boot and
+`powervr_sgx_test`'s NULL jobs are too little work to time (about a second of CPU on both
+the `ce5300` and the `omap3630`, either way); 59% and 61% of their instructions ran through
+the cache's own handlers, and `SGXEMU_JIT_CHECK=1` found no difference on either.
 
 ### Where it stands
 

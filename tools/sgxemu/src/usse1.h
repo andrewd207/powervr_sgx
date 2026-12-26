@@ -266,4 +266,58 @@ int sgxemu_usse1_float_exec(struct sgxemu *e, struct sgxemu_task *t, uint64_t w)
 int sgxemu_usse1_smp_exec(struct sgxemu *e, struct sgxemu_task *t, uint64_t w);
 int sgxemu_usse1_float_format(uint64_t w, uint8_t fc, char *buf, size_t len);
 
+/*
+ * usse1.c, for the code cache (usse1_jit.c): a word's form, decoded once (an opaque number);
+ * the interpreter's run of a word, with its form given or not; a fetch and run of the
+ * task's next word (SGXEMU_USSE_FETCH_*, @budget taken one when the fetch worked); the
+ * task stopped as the interpreter stops it; and a word's time flags.
+ */
+int sgxemu_usse1_form(uint64_t w);
+bool sgxemu_usse1_exec(struct sgxemu *e, struct sgxemu_task *t, uint64_t w);
+bool sgxemu_usse1_exec_form(struct sgxemu *e, struct sgxemu_task *t, uint64_t w, int form);
+int sgxemu_usse1_fetch_exec(struct sgxemu *e, struct sgxemu_task *t, uint64_t *budget);
+bool sgxemu_usse1_stall(struct sgxemu *e, struct sgxemu_task *t, const char *why);
+uint32_t sgxemu_usse1_time_flags(uint64_t w);
+/*
+ * The forms that reach outside their task, whatever their fields (as usse2_jit.c's
+ * reaches_out()): a sample, a derivative, ld and st, and every special word but the
+ * branches, the MOE and format-control words, limm, nop, idf and wdf.
+ */
+bool sgxemu_usse1_reaches_out(uint64_t w);
+
+/*
+ * The words the code cache runs with handlers of its own: their fields, as usse1.c reads
+ * them. A word is described only where its run can't stop the task but by its [end]: every
+ * operand is in a bank usse1_read() or usse1_write() always finds, and no field the
+ * interpreter stops on is set. Anything else is SGXEMU_USSE1_JIT_OTHER.
+ */
+#define SGXEMU_USSE1_JIT_OTHER		0
+#define SGXEMU_USSE1_JIT_MOV		1	/* mov: d = s1, per iteration */
+#define SGXEMU_USSE1_JIT_BITWISE	2	/* and, or, xor, shl, rol, shr, asr */
+#define SGXEMU_USSE1_JIT_LIMM		3
+#define SGXEMU_USSE1_JIT_BA		4
+#define SGXEMU_USSE1_JIT_BR		5
+#define SGXEMU_USSE1_JIT_LAPC		6
+#define SGXEMU_USSE1_JIT_NOTHING	7	/* nop, idf, wdf */
+#define SGXEMU_USSE1_JIT_PHASI		8	/* phas.i: phase 1's address, or the end */
+
+struct sgxemu_usse1_jit_form {
+	uint8_t kind;			/* SGXEMU_USSE1_JIT_* */
+	uint8_t pred;			/* pred3's numbering, 0 always .. 6 !p1 */
+	uint8_t op;			/* bitwise: SGXEMU_USSE_BW_* */
+	bool end;			/* [end]: the task ends after it (when its predicate holds) */
+	bool link;			/* ba, br: the link register takes the next word's address */
+	bool inv;			/* bitwise: src2 inverted */
+	bool s2_imm;			/* bitwise: src2 is imm */
+	bool fa44;			/* phas.i: the event task's opening word (the task's ran_fa44) */
+	int form;			/* sgxemu_usse1_form() */
+	uint32_t iters;			/* mov, bitwise: the iterations run, as a mask */
+	uint32_t imm;			/* limm's value; a bitwise's immediate src2, rotated */
+	int32_t target;			/* ba: an instruction index; br: relative, in instructions; phas.i:
+					 * phase 1's index */
+	uint32_t tflags;		/* sgxemu_usse1_time_flags() */
+	struct usse1_opnd d, s1, s2;
+};
+bool sgxemu_usse1_jit_describe(const struct sgxemu *e, uint64_t w, struct sgxemu_usse1_jit_form *f);
+
 #endif /* SGXEMU_USSE1_H */

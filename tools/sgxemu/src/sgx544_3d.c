@@ -1143,6 +1143,7 @@ static void one_tile(struct sgxemu *e, struct sgxemu_tile *tile, unsigned int co
 	pixel_event(e, tile, SGXEMU_PDS_COND_PE_A_FLAG, x0 / SGXEMU_TILE_PX, y0 / SGXEMU_TILE_PX, last);
 	sgxemu_time_tile_end(e, tile);
 	e->stats.tiles++;
+	e->stats.core_tiles[core]++;
 }
 
 /* One core's part of the render: the tiles it walks; true if it walked any. */
@@ -1174,9 +1175,10 @@ static bool render_core(struct sgxemu *e, struct sgxemu_tile *tile, unsigned int
 	}
 	/*
 	 * core 0 walks its ISP region base, each further core a master word of its own from
-	 * core 1's 0x0510 up: core 2's 0x0514 (on the GT-I9500, 2026-12-24)
+	 * core 1's 0x0510 up: core 2's 0x0514 (on the GT-I9500, 2026-12-24), then past the
+	 * stride (SGX544_CR_RGN_WALK_CORE)
 	 */
-	uint32_t rgn = core ? e->master.w[SGX544_CR_RGN_WALK / 4 + (core - 1)] :
+	uint32_t rgn = core ? e->master.w[SGX544_CR_RGN_WALK_CORE(core) / 4] :
 			      b->w[SGX544_CR_ISP_RGN_BASE / 4];
 
 	for (unsigned int i = 0; rgn && i < RGN_ENTRIES_MAX; i++) {
@@ -1225,12 +1227,24 @@ void sgxemu_3d_run(struct sgxemu *e)
 	bool ended = false;
 	bool transfer = e->core[0].w[SGX544_CR_3D_RENDER_TYPE / 4] == SGX544_RENDER_TYPE_VAL_TRANSFER;
 
+	uint64_t tiles_before[SGX_MAX_CORES];
+
+	memcpy(tiles_before, e->stats.core_tiles, sizeof(tiles_before));
 	for (unsigned int c = 0; c < e->p->cores; c++) {
 		if (!(e->kick_3d & BIT(c)))
 			continue;
 		e->kick_3d &= ~BIT(c);
 		e->stats.renders++;
 		ended |= render_core(e, tile, c);
+	}
+	if (e->trace & SGXEMU_TRACE_RENDERS_FLAG) {
+		char line[SGXEMU_LOG_BYTES];
+		int n = snprintf(line, sizeof(line), "render: cores kicked 0x%x, tiles", kicked);
+
+		for (unsigned int c = 0; c < e->p->cores && n > 0 && (size_t)n < sizeof(line); c++)
+			n += snprintf(line + n, sizeof(line) - (size_t)n, " %llu",
+				      (unsigned long long)(e->stats.core_tiles[c] - tiles_before[c]));
+		sgxemu_logf(e, SGXEMU_TRACE_RENDERS_FLAG, "%s", line);
 	}
 	/*
 	 * One end-of-render pixel event a render, however many cores took part: on the A31's

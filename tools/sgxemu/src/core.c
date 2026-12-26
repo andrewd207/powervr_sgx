@@ -175,12 +175,25 @@ static void master_reset(struct sgxemu *e)
 	m->w[(SGX544_CR_MASTER_CORE_ID - SGX_MASTER_BANK_OFF) / 4] = e->p->master_core_id;
 	m->w[(SGX544_CR_MASTER_CORE_REVISION - SGX_MASTER_BANK_OFF) / 4] = e->p->master_core_rev;
 	m->w[(SGX544_CR_MASTER_CLKGATESTATUS_4008 - SGX_MASTER_BANK_OFF) / 4] =
-		e->p->master_clkgate_4008 ?: SGX544_CR_MASTER_CLKGATESTATUS_4008_RAW;
+		e->p->master_clkgate_4008 ?: SGX544_CR_MASTER_CLKGATESTATUS_4008_RAW_FOR(e->p->cores);
 	m->w[(SGX544_CR_MASTER_4808 - SGX_MASTER_BANK_OFF) / 4] = SGX544_CR_MASTER_4808_RESET_RAW;
 	m->w[(SGX544_CR_MASTER_4144 - SGX_MASTER_BANK_OFF) / 4] = SGX544_CR_MASTER_4144_RESET_RAW;
 	m->w[(SGX544_CR_MASTER_SLC_CTRL - SGX_MASTER_BANK_OFF) / 4] = SGX544_CR_MASTER_SLC_CTRL_RESET_RAW;
 	m->w[(SGX544_CR_MASTER_SLC_CTRL_BYPASS - SGX_MASTER_BANK_OFF) / 4] =
 		SGX544_CR_MASTER_SLC_CTRL_BYPASS_RESET_RAW;
+}
+
+/*
+ * The cores MASTER_CORE's value enables: its field + 1 (the cores - 1, sgx544-a31.md), at
+ * most the part's; every core of a part with no master.
+ */
+static unsigned int master_cores_on(const struct sgxemu *e, uint32_t v)
+{
+	unsigned int n = FIELD_GET(SGX544_CR_MASTER_CORE_ENABLED_MASK, v) + 1;
+
+	if (!e->p->master || n > e->p->cores)
+		return e->p->cores;
+	return n;
 }
 
 /* What a reset does to the work in flight: the task stops, the queues empty, the EDM may start again. */
@@ -205,6 +218,7 @@ void sgxemu_power_on(struct sgxemu *e)
 	for (unsigned int c = 0; c < e->p->cores; c++)
 		core_reset(e, c);
 	e->clocks_on = !e->p->clocks_off_at_power_on;
+	e->cores_on = master_cores_on(e, e->master.w[(SGX544_CR_MASTER_CORE - SGX_MASTER_BANK_OFF) / 4]);
 	e->ocp_debug_config = 0;
 	e->timer_base_ns = e->now_ns;
 	for (unsigned int c = 0; c < SGX_MAX_CORES; c++)
@@ -509,10 +523,14 @@ static void master_write(struct sgxemu *e, uint32_t off, uint32_t v)
 		m->w[moff / 4] = v;
 		/*
 		 * the first of the three clock writes; the model takes it as the one that turns the
-		 * cores on: the A31's 1, or every core of the part enabled (cores - 1, the MP3's 2)
+		 * cores on: the A31's 1, the MP3's 2 (every core), or any count up to the part's
+		 * (a kernel may run fewer). The cores it enables are
+		 * the ones the TA marks arrays for.
 		 */
-		if (v == SGX544_CR_MASTER_CORE_CLOCKS_ON_RAW || v == e->p->cores - 1)
+		if (FIELD_GET(SGX544_CR_MASTER_CORE_ENABLED_MASK, v) < e->p->cores) {
 			e->clocks_on = true;
+			e->cores_on = master_cores_on(e, v);
+		}
 		return;
 	case SGX544_CR_MASTER_SOFT_RESET:
 		/* the pulse: the cores' banks go back to their reset values when it is released */
@@ -594,12 +612,35 @@ static int window_bank(const struct sgxemu *e, uint32_t off)
 	return WIN_NONE;
 }
 
+/*
+ * A core's own bank with its 0x4004 field 0 hangs the bus (C on the MP3: 0xa, the MP2's,
+ * left core 2's stalling); ASSUMPTION: the same for every core of a virtual part. Only on
+ * a part whose clocks start off, as the hardware's do, and only for the core's own bank:
+ * bank 0's writes reach it.
+ */
+static bool core_gated(const struct sgxemu *e, int bank)
+{
+	if (bank < 0 || !e->p->master || !e->p->clocks_off_at_power_on)
+		return false;
+	return !(e->master.w[(SGX544_CR_MASTER_CLKGATECTL_4004 - SGX_MASTER_BANK_OFF) / 4] &
+		 SGX544_CR_MASTER_CLKGATECTL_4004_CORE_MASK((unsigned int)bank));
+}
+
 static bool hangs(struct sgxemu *e, int bank, uint32_t off, bool write)
 {
-	if (e->clocks_on || bank == WIN_MASTER || bank == WIN_NONE)
+	if (bank == WIN_MASTER || bank == WIN_NONE)
+		return false;
+	if (e->clocks_on && core_gated(e, bank)) {
+		e->stats.bus_hangs++;
+		sgxemu_fail(e, "bus hang: %s of 0x%05x, core %d's bank, with its 0x4004 field 0 "
+			    "(sgx544-emulator.md, \"Virtual parts\")",
+			    write ? "write" : "read", off, bank);
+		return true;
+	}
+	if (e->clocks_on)
 		return false;
 	e->stats.bus_hangs++;
-	sgxemu_fail(e, "bus hang: %s of 0x%04x with the cores' clocks off "
+	sgxemu_fail(e, "bus hang: %s of 0x%05x with the cores' clocks off "
 		    "(sgx544-a31.md, \"Core clocks before the first core access\")",
 		    write ? "write" : "read", off);
 	return true;

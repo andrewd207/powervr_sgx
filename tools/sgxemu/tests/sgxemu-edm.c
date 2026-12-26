@@ -20,7 +20,9 @@
  * data0= is EVENT_PDS_DATA0 (1); kick=kick2|timer|none (timer=: the timer
  * starts it, the model's tick at once); wr=OFF:V,... are register writes
  * before the kick. Prints, per run, the probe words that changed, the
- * model's error, and the tasks counted.
+ * model's error, and the tasks counted. SGXEMU_PROFILE names the part (default
+ * a31-mp2); the master's clock writes then enable every core it has, as our
+ * kernel's do (pvrsgx_device.c, mp_clocks_on).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,7 +58,8 @@
 #define EDM_PDS_MOVS_DOUTU_RAW	0x07000185u
 #define EDM_PDS_HALT_RAW	0xaf000000u
 #define EDM_CLOCK_WRITE_4020	0x2aau
-#define EDM_CLOCK_WRITE_4004	0xau
+#define EDM_CLOCK_GATE_AUTO	2u	/* each core's 0x4004 field: automatic (0xa for the A31's two) */
+#define EDM_DEFAULT_PROFILE	"a31-mp2"
 
 enum edm_kick { EDM_KICK_KICK2, EDM_KICK_TIMER, EDM_KICK_NONE };
 
@@ -121,12 +124,23 @@ static void run_one(const uint32_t *code, unsigned int n, const struct edm_param
 	else
 		for (unsigned int i = 0; i < sizeof(pds) / 4; i++)
 			testmem_w32(&m, EDM_AREA_VA + p->pds_off + 4 * i, pds[i]);
-	e = sgxemu_create(sgxemu_profile_find("a31-mp2"), &h);
+	const char *name = getenv("SGXEMU_PROFILE");
+	const struct sgxemu_profile *prof = sgxemu_profile_find(name ? name : EDM_DEFAULT_PROFILE);
+	uint32_t gate = 0;
+
+	if (!prof) {
+		fprintf(stderr, "sgxemu-edm: no profile %s\n", name);
+		exit(2);
+	}
+	e = sgxemu_create(prof, &h);
 	if (getenv("SGXEMU_EDM_VERBOSE"))
 		sgxemu_set_trace(e, SGXEMU_TRACE_TASKS_FLAG | SGXEMU_TRACE_INSNS_FLAG);
-	sgxemu_write(e, SGX544_CR_MASTER_CORE, SGX544_CR_MASTER_CORE_CLOCKS_ON_RAW);
+	for (unsigned int c = 0; c < sgxemu_profile_cores(prof); c++)
+		gate |= FIELD_PREP(SGX544_CR_MASTER_CLKGATECTL_4004_CORE_MASK(c), EDM_CLOCK_GATE_AUTO);
+	sgxemu_write(e, SGX544_CR_MASTER_CORE,
+		     FIELD_PREP(SGX544_CR_MASTER_CORE_ENABLED_MASK, sgxemu_profile_cores(prof) - 1));
 	sgxemu_write(e, SGX544_CR_MASTER_CLKGATECTL_4020, EDM_CLOCK_WRITE_4020);
-	sgxemu_write(e, SGX544_CR_MASTER_CLKGATECTL_4004, EDM_CLOCK_WRITE_4004);
+	sgxemu_write(e, SGX544_CR_MASTER_CLKGATECTL_4004, gate);
 	sgxemu_write(e, SGX_CR_BIF_CTRL, 0);
 	sgxemu_write(e, SGX_CR_BIF_DIR_LIST_BASE0, TESTMEM_PD_PA);
 	sgxemu_write(e, SGX_CR_USE_CODE_BASE_0 + 4 * EDM_CODE_BASE_KERNEL,

@@ -21,10 +21,17 @@
 #define SGX_BANK_BYTES			0x4000
 #define SGX_BANK_WORDS			(SGX_BANK_BYTES / 4)
 #define SGX_MASTER_BANK_OFF		0x4000
-/* core i at (i + 2) * 16 KiB */
+/*
+ * core i at (i + 2) * 16 KiB, the window (n + 2) * 16 KiB for n cores (C on two and
+ * three). SGX_MAX_CORES is the SGX544 family's most, for the virtual parts
+ * (profile.c, "virtual-mpN"): sixteen cores end at 0x48000.
+ */
 #define SGX_CORE_BANK_FIRST		2
-#define SGX_MAX_CORES			4
-#define SGX_WINDOW_MP_BYTES		0x10000
+#define SGX_MAX_CORES			16
+#define SGX_WINDOW_BYTES(cores)		(((cores) + SGX_CORE_BANK_FIRST) * SGX_BANK_BYTES)
+#define SGX_WINDOW_MP_BYTES		SGX_WINDOW_BYTES(2)
+/* the cores the bit masks of kicked cores hold (uint32_t) */
+_Static_assert(SGX_MAX_CORES <= 32, "a kicked-cores mask is 32 bits");
 
 /* ---- clock gating (sgx544-a31.md, "Unit clock gating") ------------------- */
 #define SGX_CR_CLKGATECTL		0x0000
@@ -255,12 +262,35 @@
 #define   SGX544_CR_DPM_3D_RETURN_KEEP_VAL	0
 
 /* ---- the master (pvrsgx_hw.h; sgx544-a31.md "Core clocks before the first core access") */
+/*
+ * MASTER_CORE: the enabled cores - 1. b0-1 C (the A31's 1, the MP3's 2); ASSUMPTION: b0-3
+ * for the virtual parts past four cores (docs/porting/sgx544-emulator.md, "Virtual parts").
+ */
 #define SGX544_CR_MASTER_CORE		0x4000
-#define   SGX544_CR_MASTER_CORE_ENABLED_MASK	GENMASK(1, 0)
+#define   SGX544_CR_MASTER_CORE_ENABLED_MASK	GENMASK(3, 0)
 #define   SGX544_CR_MASTER_CORE_RESET_RAW	0x00000003
+/*
+ * 0x4004: a 2-bit gate field per core, b(2c)-b(2c+1); 2 automatic (0xa on the MP2, 0x2a the
+ * MP3's). C: on the MP3, 0xa left core 2's bank stalling the bus. ASSUMPTION: any nonzero
+ * field lets its core's bank answer, a zero field hangs it, for every core.
+ */
 #define SGX544_CR_MASTER_CLKGATECTL_4004	0x4004
+#define   SGX544_CR_MASTER_CLKGATECTL_4004_CORE_BITS	2
+#define   SGX544_CR_MASTER_CLKGATECTL_4004_CORE_MASK(c)	\
+	GENMASK(SGX544_CR_MASTER_CLKGATECTL_4004_CORE_BITS * (c) + 1, \
+		SGX544_CR_MASTER_CLKGATECTL_4004_CORE_BITS * (c))
+/*
+ * 0x4008: core c's clock status at b(c), the bits b(n)-b3 above an n-core part's cores
+ * reading 1: the A31's 0xc (C), the MP3's 0x8 (C), 0 from four cores (ASSUMPTION). The
+ * cores' bits read 0, idle, as their CLKGATESTATUS does between tasks (model).
+ */
 #define SGX544_CR_MASTER_CLKGATESTATUS_4008	0x4008
-#define   SGX544_CR_MASTER_CLKGATESTATUS_4008_RAW	0x0000000c
+#define   SGX544_CR_MASTER_CLKGATESTATUS_4008_ABOVE_LAST	3
+#define   SGX544_CR_MASTER_CLKGATESTATUS_4008_RAW_FOR(cores)	\
+	((cores) > SGX544_CR_MASTER_CLKGATESTATUS_4008_ABOVE_LAST ? 0u : \
+	 GENMASK(SGX544_CR_MASTER_CLKGATESTATUS_4008_ABOVE_LAST, (cores)))
+#define   SGX544_CR_MASTER_CLKGATESTATUS_4008_RAW	SGX544_CR_MASTER_CLKGATESTATUS_4008_RAW_FOR(2)
+/* the count in b8-11 (C on two and three); ASSUMPTION: sixteen reads 0 there */
 #define SGX544_CR_MASTER_CORE_ID	0x4010
 #define   SGX544_CR_MASTER_CORE_ID_CORES_MASK	GENMASK(11, 8)
 #define SGX544_CR_MASTER_CORE_REVISION	0x4014
@@ -303,7 +333,10 @@
 /* b28 starts the MADD cache invalidate, done in EVENT_STATUS b26 (sgxsim.py cr804) */
 #define   SGX_CR_0804_MADD_INVAL_SHIFT		28
 #define   SGX_CR_0804_MADD_INVAL_FLAG		BIT(SGX_CR_0804_MADD_INVAL_SHIFT)
-/* the clock writes switch the cores on: the master's 0x4000 = 1 is the one the model checks */
+/*
+ * the clock writes switch the cores on: the A31's 0x4000 = 1; the model takes any write of
+ * 0x4000 that enables at most the part's cores as the one
+ */
 #define SGX544_CR_MASTER_CORE_CLOCKS_ON_RAW	0x00000001
 
 /* ---- TI's OCP wrapper (sgx544-omap4470.md) ------ */
@@ -346,6 +379,17 @@
 #define   SGX544_BG_OBJECT_BLOCK_MASK		GENMASK(23, 0)
 #define   SGX544_BG_OBJECT_BLOCK_UNIT_BYTES	16
 #define SGX544_CR_RGN_WALK			0x0510	/* the master's: core 1's region array, then core 2's... */
+/*
+ * Core c's region-array word in the master (c >= 1): 0x0510 + 4 (c - 1) for cores 1-3
+ * (cores 1 and 2 C), then past the stride word at 0x051c (SGX544_MASTER_RGN_STRIDE in
+ * drm/powervr_sgx/pvrsgx_transfer.c) from 0x0520 (ASSUMPTION).
+ */
+#define SGX544_CR_RGN_WALK_CORES_BEFORE_STRIDE	4
+#define SGX544_CR_RGN_WALK_PAST_STRIDE		0x0520
+#define SGX544_CR_RGN_WALK_CORE(c)					\
+	((c) < SGX544_CR_RGN_WALK_CORES_BEFORE_STRIDE ?			\
+	 SGX544_CR_RGN_WALK + 4u * ((c) - 1) :				\
+	 SGX544_CR_RGN_WALK_PAST_STRIDE + 4u * ((c) - SGX544_CR_RGN_WALK_CORES_BEFORE_STRIDE))
 #define SGX544_CR_PIXEL_EVENT_PDS		0x0a5c	/* word 9: the pixel-event program's address */
 #define SGX544_CR_PIXEL_EVENT_ROWS		0x0a60	/* word 10: its data rows */
 #define SGX_CR_BIF_TA_REQ_BASE			0x0c90	/* the TA's request base */

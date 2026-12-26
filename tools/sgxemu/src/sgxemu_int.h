@@ -10,6 +10,8 @@
 #include "../include/sgxemu.h"
 #include "sgxemu_hw.h"
 
+_Static_assert(SGX_MAX_CORES == SGXEMU_MAX_CORES, "struct sgxemu_stats counts every core");
+
 enum sgxemu_family {
 	SGXEMU_FAMILY_SGX544,
 	SGXEMU_FAMILY_SGX545,
@@ -69,7 +71,7 @@ struct sgxemu_profile {
 	unsigned int num_dir_lists;
 	bool pds_2dword_interleave;
 	bool clocks_off_at_power_on;	/* bank 0 and the cores hang the bus until the master's clock writes */
-	uint32_t master_clkgate_4008;	/* what the master's 0x4008 reads; 0: the A31's */
+	uint32_t master_clkgate_4008;	/* what the master's 0x4008 reads; 0: by the core count */
 	const char *dt_compatible;	/* the emulated device's, for the guest */
 	uint16_t pci_vendor, pci_device;
 	/* USE_CODE_BASE_n: the address field (b0 up) and its unit (pvrsgx_core.c's shifts) */
@@ -260,6 +262,7 @@ struct sgxemu {
 	struct sgxemu_stats stats;
 
 	bool clocks_on;			/* the master's clock writes have been made */
+	unsigned int cores_on;		/* the cores MASTER_CORE enables, at most the part's */
 	struct sgxemu_bank master;	/* the master's own (bank 0 on a one-core part is core 0) */
 	struct sgxemu_bank core[SGX_MAX_CORES];
 	uint32_t ocp_debug_config;

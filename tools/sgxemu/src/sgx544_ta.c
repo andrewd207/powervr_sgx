@@ -773,7 +773,8 @@ static void terminate(struct sgxemu *e, struct sgxemu_ta *ta, unsigned int tiles
 	uint32_t entries = grid * mt_side(tiles_x * split, grid) * grid * mt_side(tiles_y * split, grid);
 
 	ta->scene.closed = true;
-	for (unsigned int c = 0; c < e->p->cores; c++) {
+	/* the cores MASTER_CORE enables: a core left off has no array */
+	for (unsigned int c = 0; c < e->cores_on; c++) {
 		uint32_t rgn = e->core[c].w[SGX544_CR_TA_RGN / 4];
 		bool seen = false;
 

@@ -51,6 +51,9 @@ static int failures, checks;
 #define T_A31_CORES		2
 #define T_CORE0_BANK		0x8000u	/* core 0's own bank */
 #define T_EVENT_DATA0_KERNEL	1u	/* the kernel's EVENT_PDS_DATA0 */
+/* a virtual part's ID: the A31's with its count in b8-11, 0 for sixteen (profile.c) */
+#define VIRTUAL_T_ID(n)		((0x01191201u & ~SGX544_CR_MASTER_CORE_ID_CORES_MASK) | \
+				 FIELD_PREP(SGX544_CR_MASTER_CORE_ID_CORES_MASK, (n) % SGX_MAX_CORES))
 
 struct rig {
 	struct testmem *mem;
@@ -254,6 +257,113 @@ static void test_omap_gate(void)
 	CHECK_EQ(r.irq, 0, "OCP wrapper holds the line");
 	sgxemu_write(r.e, SGX_OCP_DEBUG_CONFIG, SGX_OCP_DEBUG_CONFIG_INT_BYPASS_FLAG);
 	CHECK_EQ(r.irq, 1, "INT_BYPASS lets it through");
+	rig_close(&r);
+}
+
+/* ---- the virtual parts: every per-core register by the core count ------------------------ */
+
+#define T_VIRTUAL_NAME_BYTES	16
+#define T_GATE_AUTO		2u	/* a 0x4004 field's automatic setting */
+#define T_CODE_BASE_SPARE_WORD	14u	/* USE_CODE_BASE 14: a register no test runs code from */
+#define T_CORE_MARK(c)		(0x0cc12340u + (uint32_t)(c))
+#define T_LDR_R7_R5_LO		0x00e00005u	/* ldr r7, r5 */
+#define T_LDR_REG_HI		0xfe200000u
+#define T_WDF_HI		0xf9200000u
+#define T_FA44_HI		0xfa440700u
+
+static const struct sgxemu_profile *t_virtual(unsigned int n)
+{
+	char name[T_VIRTUAL_NAME_BYTES];
+
+	snprintf(name, sizeof(name), "virtual-mp%u", n);
+	return sgxemu_profile_find(name);
+}
+
+/* The clock writes a kernel running @run of the part's @cores makes (pvrsgx_device.c, mp_clocks_on). */
+static void t_clocks_on_n(struct sgxemu *e, unsigned int cores, unsigned int run)
+{
+	uint32_t gate = 0;
+
+	for (unsigned int c = 0; c < cores; c++)
+		gate |= FIELD_PREP(SGX544_CR_MASTER_CLKGATECTL_4004_CORE_MASK(c), T_GATE_AUTO);
+	sgxemu_write(e, SGX544_CR_MASTER_CORE, FIELD_PREP(SGX544_CR_MASTER_CORE_ENABLED_MASK, run - 1));
+	sgxemu_write(e, SGX544_CR_MASTER_CLKGATECTL_4020, T_CLOCK_WRITE_4020);
+	sgxemu_write(e, SGX544_CR_MASTER_CLKGATECTL_4004, gate);
+}
+
+/*
+ * One to sixteen cores: the count in MASTER_CORE_ID (0 for sixteen), the window, 0x4008's
+ * bits above the cores (the A31's 0xc at two, the MP3's 0x8 at three), every core's bank
+ * answering once its 0x4004 field is on and hanging while it is 0, and MASTER_CORE's
+ * enabled cores.
+ */
+static void test_virtual_parts(void)
+{
+	static const unsigned int counts[] = { 1, 2, 3, 4, 8, 16 };
+	static const uint32_t want_4008[] = { 0xe, 0xc, 0x8, 0, 0, 0 };
+	struct sgxemu_stats s;
+	struct rig r;
+
+	for (unsigned int i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+		unsigned int n = counts[i];
+		const struct sgxemu_profile *p = t_virtual(n);
+		uint32_t last = SGX_WINDOW_BYTES(n - 1);	/* the last core's bank */
+
+		CHECK(p != NULL, "virtual-mp%u", n);
+		if (!p)
+			continue;
+		CHECK_EQ(sgxemu_profile_cores(p), n, "cores");
+		CHECK_EQ(sgxemu_profile_window_bytes(p), (n + 2) * 0x4000u, "window");
+		rig_open(&r, sgxemu_profile_name(p));
+		CHECK_EQ(FIELD_GET(SGX544_CR_MASTER_CORE_ID_CORES_MASK, sgxemu_read(r.e, SGX544_CR_MASTER_CORE_ID)),
+			 n % SGX_MAX_CORES, "the count field");
+		CHECK_EQ(sgxemu_read(r.e, SGX544_CR_MASTER_CLKGATESTATUS_4008), want_4008[i], "0x4008");
+		/* more cores than the part's enabled: not the clock write */
+		if (n < SGX_MAX_CORES) {
+			sgxemu_write(r.e, SGX544_CR_MASTER_CORE, n);
+			sgxemu_read(r.e, SGX544_CR_CORE_ID);
+			sgxemu_get_stats(r.e, &s);
+			CHECK_EQ(s.bus_hangs, 1, "MASTER_CORE past the cores leaves them off");
+		}
+		t_clocks_on_n(r.e, n, n);
+		CHECK_EQ(r.e->cores_on, n, "every core enabled");
+		CHECK_EQ(sgxemu_read(r.e, last + SGX544_CR_CORE_ID), VIRTUAL_T_ID(n), "the last core's CORE_ID");
+		sgxemu_write(r.e, last + SGX_CR_USE_CODE_BASE_0 + 4 * T_CODE_BASE_SPARE_WORD, T_CORE_MARK(n));
+		CHECK_EQ(sgxemu_read(r.e, last + SGX_CR_USE_CODE_BASE_0 + 4 * T_CODE_BASE_SPARE_WORD),
+			 T_CORE_MARK(n), "the last core's own bank");
+		/* the last core's gate field off: its bank hangs the bus, core 0's still answers */
+		sgxemu_write(r.e, SGX544_CR_MASTER_CLKGATECTL_4004,
+			     sgxemu_read(r.e, SGX544_CR_MASTER_CLKGATECTL_4004) &
+			     ~SGX544_CR_MASTER_CLKGATECTL_4004_CORE_MASK(n - 1));
+		sgxemu_get_stats(r.e, &s);
+		uint64_t hangs = s.bus_hangs;
+		sgxemu_read(r.e, last + SGX544_CR_CORE_ID);
+		sgxemu_get_stats(r.e, &s);
+		CHECK_EQ(s.bus_hangs, hangs + 1, "a gated core's bank hangs");
+		if (n > 1) {
+			sgxemu_read(r.e, T_CORE0_BANK + SGX544_CR_CORE_ID);
+			sgxemu_get_stats(r.e, &s);
+			CHECK_EQ(s.bus_hangs, hangs + 1, "core 0's answers");
+		}
+		/* three of the part's enabled (the kernel's default past three) */
+		if (n > 3) {
+			t_clocks_on_n(r.e, n, 3);
+			CHECK_EQ(r.e->cores_on, 3, "three enabled");
+		}
+		rig_close(&r);
+	}
+	/* the region-array words: cores 1-3 from 0x0510, then past the stride at 0x051c */
+	CHECK_EQ(SGX544_CR_RGN_WALK_CORE(1), 0x0510u, "core 1's word");
+	CHECK_EQ(SGX544_CR_RGN_WALK_CORE(2), 0x0514u, "core 2's word");
+	CHECK_EQ(SGX544_CR_RGN_WALK_CORE(3), 0x0518u, "core 3's word");
+	CHECK_EQ(SGX544_CR_RGN_WALK_CORE(4), 0x0520u, "core 4's word");
+	CHECK_EQ(SGX544_CR_RGN_WALK_CORE(15), 0x054cu, "core 15's word");
+	/* the A31's and the MP3's profiles keep their 0x4008 */
+	rig_open(&r, "a31-mp2");
+	CHECK_EQ(sgxemu_read(r.e, SGX544_CR_MASTER_CLKGATESTATUS_4008), 0xcu, "A31 0x4008");
+	rig_close(&r);
+	rig_open(&r, "exynos5410-mp3");
+	CHECK_EQ(sgxemu_read(r.e, SGX544_CR_MASTER_CLKGATESTATUS_4008), 0x8u, "MP3 0x4008");
 	rig_close(&r);
 }
 
@@ -1424,6 +1534,35 @@ static void test_ima32(void)
 	}
 }
 
+/*
+ * ldr with its index in a register reaches every core's bank in the model (ASSUMPTION,
+ * sgx544-emulator.md "Virtual parts": on the hardware only indexes below 0x4000 ran): on
+ * eight cores, core 7's USE_CODE_BASE 14 at word (9 x 0x4000 + 0x0a44) / 4.
+ */
+static void test_virtual_ldr_reach(void)
+{
+	const unsigned int n = 8, core = n - 1;
+	uint32_t reg = SGX_WINDOW_BYTES(core) + SGX_CR_USE_CODE_BASE_0 + 4 * T_CODE_BASE_SPARE_WORD;
+	const uint32_t prog[] = {
+		T_LIMM_LO(1, T_PROBE_VA), T_LIMM_HI,
+		T_LIMM_LO(5, reg / 4), T_LIMM_HI,
+		T_LDR_R7_R5_LO, T_LDR_REG_HI,
+		0, T_WDF_HI,
+		0x80004007, 0xf0220000,	/* st.a.d r1, #0, r7 [moe] */
+		0, T_FA44_HI, 0, T_NOP_END_HI,
+	};
+	struct rig r;
+
+	rig_open(&r, sgxemu_profile_name(t_virtual(n)));
+	edm_setup(&r, prog, sizeof(prog) / 4);
+	t_clocks_on_n(r.e, n, n);
+	sgxemu_write(r.e, reg, T_CORE_MARK(core));
+	kick(&r);
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA), T_CORE_MARK(core), "ldr r7, r5: core 7's bank");
+	CHECK_EQ(sgxemu_last_error(r.e)[0], 0, "no error");
+	rig_close(&r);
+}
+
 int main(void)
 {
 	test_profiles();
@@ -1432,6 +1571,7 @@ int main(void)
 	test_banks();
 	test_irq();
 	test_omap_gate();
+	test_virtual_parts();
 	test_mmu();
 	test_edm_store_rules();
 	test_edm_ten_ops();
@@ -1440,6 +1580,7 @@ int main(void)
 	test_edm_emit(0);
 	test_edm_moe_and_h1();
 	test_edm_ldr_forms();
+	test_virtual_ldr_reach();
 	test_edm_emit_rows(T_PDS_MOVS_DOUTU_RAW, 0, T_DOUTU1_UNLIMITED_RAW, T_EMIT_STORES);
 	test_edm_emit_rows(T_PDS_MOVS_DOUTU_RAW, 0, 0, 10);
 	test_edm_emit_rows(T_PDS_MOVS_DOUTU_SRC2_ROW1_RAW, 6, T_DOUTU1_UNLIMITED_RAW, T_EMIT_STORES);

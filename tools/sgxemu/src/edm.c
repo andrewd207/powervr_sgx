@@ -17,9 +17,13 @@
  *   event program with in0 0 and in2 b6 set; in2 b16 up count the doorbells before it
  *   since the reset, in every start (hardware, round 3). An unmapped EVENT_KICKER faults
  *   and starts nothing.
- * - The event timer starts the event program each period whatever EVENT_STATUS b29 holds,
- *   five times after a reset; after that the EDM starts no event task at all until the
- *   next reset (hardware, round 3: why is not known).
+ * - The event timer starts the event program each period whatever EVENT_STATUS b29 holds
+ *   (hardware, round 3). Round 3's five starts were the limited tasks' budget: ten memory
+ *   operations in all between resets, shared by every limited task (hardware, round 4);
+ *   a timer task of two stores runs five times, and the sixth stalls and holds the EDM.
+ *   With an unlimited event program the timer started its task every period.
+ * - The suspend word starts its task again from its first instruction, at once and over
+ *   and over, the registers kept (usse2.c K_SUSPEND).
  * - The SGX545 and SGX530 start the event program on EVENT_KICK's NOW bit, and have
  *   neither the limit nor the fa440700 rule (UKERNEL.md section 3).
  */
@@ -66,6 +70,7 @@ static void kick(struct sgxemu *e, unsigned int core, uint32_t in0, uint32_t in2
 	}
 	if (e->edm_wedged) {
 		sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "kick: the EDM starts no event task until a reset");
+		e->edm_refused = true;
 		return;
 	}
 	if (e->task_live || e->emit_n > e->emit_held) {
@@ -115,13 +120,6 @@ void sgxemu_edm_timer(struct sgxemu *e, unsigned int core)
 		en |= e->master.w[SGX_CR_EVENT_PDS_ENABLE / 4];
 	if (core || !(en & SGX_CR_EVENT_STATUS_TIMER_FLAG))
 		return;
-	if (e->timer_starts >= SGXEMU_EDM_TIMER_STARTS_MAX) {
-		if (!e->edm_wedged)
-			sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG,
-				    "event timer: past its five starts, the EDM takes no event");
-		e->edm_wedged = true;
-		return;
-	}
 	e->timer_starts++;
 	sgxemu_edm_kick(e, 0, SGXEMU_PDS_IN0_RAW_TIMER);
 }
@@ -179,14 +177,6 @@ void sgxemu_edm_task_end(struct sgxemu *e)
 	}
 	if (t->ran_fa44) {
 		e->tasks_ended_fa44++;
-		e->emit_held = 0;
-		return;
-	}
-	if (t->suspended) {
-		/*
-		 * hardware: the suspend word leaves 0x0b10 as it was and the EDM starting event
-		 * tasks. model: the held emits start, as after fa440700 (not tried there)
-		 */
 		e->emit_held = 0;
 		return;
 	}

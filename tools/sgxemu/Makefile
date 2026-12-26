@@ -91,7 +91,7 @@ lowp-test: $(O)/sgxemu-lowp-test
 
 test: $(O)/sgxemu-test $(O)/sgxemu-float-test $(O)/sgxemu-lowp-test $(O)/sgxemu-jit-test \
       $(O)/sgxemu-usse1-test $(O)/sgxemu-usse1-float-test $(O)/sgxemu-sgx545-ta-test \
-      $(O)/sgxemu-sgx545-3d-test $(O)/sgxemu-usse1-jit-test
+      $(O)/sgxemu-sgx545-3d-test $(O)/sgxemu-usse1-jit-test $(O)/sgxemu-edm
 	$(O)/sgxemu-test
 	$(O)/sgxemu-float-test
 	$(O)/sgxemu-lowp-test
@@ -101,6 +101,8 @@ test: $(O)/sgxemu-test $(O)/sgxemu-float-test $(O)/sgxemu-lowp-test $(O)/sgxemu-
 	$(O)/sgxemu-sgx545-ta-test
 	$(O)/sgxemu-sgx545-3d-test
 	$(O)/sgxemu-usse1-jit-test
+	$(O)/sgxemu-edm tests/edm-round4.lines | diff -u tests/edm-round4.expect - && \
+		echo "edm-round4: as expected"
 
 # The decoder against sgx2-disasm's text of the same program.
 check-dis: $(O)/sgxemu-dis

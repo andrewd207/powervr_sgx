@@ -1883,8 +1883,13 @@ static void test_round3_emit_operands(void)
 
 #define T_TIMER_PERIODS		8
 #define T_TACK_MARK_RAW		0x7a7a0001u
+#define T_TACK_STARTS		5u
 
-/* tack, tack2, cap: five starts, b29 never acknowledged; then no event task, KICK2's neither */
+/*
+ * tack, tack2, cap: five starts, b29 never acknowledged; then no event task, KICK2's neither.
+ * Round 4: the five are the limited tasks' shared ten operations, two stores a task; the
+ * sixth stalls, and the next start refused clears 0x0b10 b16
+ */
 static void test_round3_timer(void)
 {
 	struct rig r;
@@ -1901,7 +1906,7 @@ static void test_round3_timer(void)
 		sgxemu_run(r.e, T_RUN_INSNS);
 	}
 	b10 = sgxemu_read(r.e, T_CORE0_BANK + SGX544_CR_EDM_BUSY_A);
-	CHECK_EQ(b10 & SGX544_CR_EDM_BUSY_A_ENDS_MASK, (uint32_t)SGXEMU_EDM_TIMER_STARTS_MAX,
+	CHECK_EQ(b10 & SGX544_CR_EDM_BUSY_A_ENDS_MASK, T_TACK_STARTS,
 		 "five timer tasks");
 	CHECK_EQ(b10 & SGX544_CR_EDM_BUSY_IDLE_RAW, 0u, "0x0b10 b16 clear after them");
 	testmem_w32(r.mem, T_PROBE_VA + 4, 0);
@@ -1941,6 +1946,232 @@ static void test_round3_usse(void)
 	rig_close(&r);
 }
 
+
+/* ---- round 4: ld/st write-back, the shared budget, the timer, the suspend word ---------
+ *
+ * Each repeats a tablet result (sgx544-a31.md, "Round 4"); the rest of round 4's probes run
+ * through sgxemu-edm (tests/edm-round4.lines against tests/edm-round4.expect, make test).
+ */
+
+#define T_R4_A_VA		(T_PROBE_VA + 0x400u)	/* r1: A[k] = 0x1000 + k */
+#define T_R4_B_VA		(T_PROBE_VA + 0x800u)	/* r2: B[k] = 0x2000 + k */
+#define T_R4_A_RAW(k)		(0x1000u + (k))
+#define T_R4_B_RAW(k)		(0x2000u + (k))
+#define T_R4_DATA_WORDS		64u
+#define T_R4_ST0_RAW		0x51000000u	/* r20 */
+#define T_R4_ST1_RAW		0x51000001u	/* r21 */
+#define T_R4_NO_STORE		0xffffffffu
+
+/*
+ * limm r0, #0x30000; limm r1, #A; limm r2, #B; limm r20, #ST0; limm r21, #ST1; ACCESS; wdf;
+ * st.a.d r0, #0..3, r1, r2, r4, r5 [moe]; wdf; fa440700; nop [end]
+ */
+static const uint32_t t_r4_pre[] = {
+	0x00030000, 0xfc200000, 0x00230400, 0xfc200000, 0x00430800, 0xfc200000,
+	0x02800000, 0xfc214080, 0x02a00001, 0xfc214080,
+};
+static const uint32_t t_r4_post[] = {
+	0x00000000, 0xf9200000, 0x80000001, 0xf0220000, 0x80000082, 0xf0220000,
+	0x80000104, 0xf0220000, 0x80000185, 0xf0220000, 0x00000000, 0xf9200000,
+	0x00000000, 0xfa440700, 0x00000000, 0xf8040140,
+};
+
+static void test_round4_ldst(void)
+{
+	static const struct {
+		const char *text;
+		uint32_t lo, hi;
+		uint32_t r1, r2, r4, r5;
+		uint32_t st_a, st_b;	/* the stores' byte offsets in A and B, or T_R4_NO_STORE */
+	} cases[] = {
+		/* a repeated load without moe reads through its one base register, one operation */
+		{ "ld.a.d r4, r1, #27 [rpt=8]", 0xa0804d80, 0xe8037000,
+		  T_R4_A_VA, T_R4_B_VA, T_R4_A_RAW(28), T_R4_A_RAW(29), T_R4_NO_STORE, T_R4_NO_STORE },
+		{ "ld.a.d r4, r1, #5 [postinc rpt=2]", 0xa0804280, 0xe8031200,
+		  T_R4_A_VA + 8, T_R4_B_VA, T_R4_A_RAW(5), T_R4_A_RAW(6), T_R4_NO_STORE, T_R4_NO_STORE },
+		{ "ld.a.d r4, r1, #0 [preinc rpt=2]", 0xa0804000, 0xe8031100,
+		  T_R4_A_VA + 8, T_R4_B_VA, T_R4_A_RAW(1), T_R4_A_RAW(2), T_R4_NO_STORE, T_R4_NO_STORE },
+		{ "ld.a.d r4, r1, #3 [postinc moe rpt=2]", 0xa0804180, 0xe8231200,
+		  T_R4_A_VA + 12, T_R4_B_VA + 12, T_R4_A_RAW(0), T_R4_B_RAW(0), T_R4_NO_STORE,
+		  T_R4_NO_STORE },
+		{ "ld.a.d r4, r1, #2 [preinc moe]", 0xa0804100, 0xe8230100,
+		  T_R4_A_VA + 8, T_R4_B_VA, T_R4_A_RAW(2), 0, T_R4_NO_STORE, T_R4_NO_STORE },
+		{ "st.a.d r1, #6, r20 [postinc rpt=2]", 0x80004314, 0xf0021200,
+		  T_R4_A_VA, T_R4_B_VA + 8, 0, 0, 0x18, 0x1c },
+		{ "st.a.d r1, #0, r20 [preinc rpt=2]", 0x80004014, 0xf0021100,
+		  T_R4_A_VA, T_R4_B_VA + 8, 0, 0, 0x4, 0x8 },
+		{ "st.a.d r1, #1, r20 [postinc moe]", 0x80004094, 0xf0220200,
+		  T_R4_A_VA + 4, T_R4_B_VA, 0, 0, 0x0, T_R4_NO_STORE },
+	};
+	const unsigned int npre = sizeof(t_r4_pre) / 4;
+
+	for (unsigned int c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+		struct rig r;
+
+		rig_open(&r, "a31-mp2");
+		edm_setup(&r, t_r4_pre, npre);
+		testmem_w32(r.mem, T_CODE_VA + 4 * npre, cases[c].lo);
+		testmem_w32(r.mem, T_CODE_VA + 4 * npre + 4, cases[c].hi);
+		put_prog(r.mem, T_CODE_VA + 4 * npre + 8, t_r4_post, sizeof(t_r4_post) / 4);
+		for (unsigned int k = 0; k < T_R4_DATA_WORDS; k++) {
+			testmem_w32(r.mem, T_R4_A_VA + 4 * k, T_R4_A_RAW(k));
+			testmem_w32(r.mem, T_R4_B_VA + 4 * k, T_R4_B_RAW(k));
+		}
+		kick(&r);
+		CHECK(!sgxemu_last_error(r.e)[0], "%s: %s", cases[c].text, sgxemu_last_error(r.e));
+		CHECK(testmem_r32(r.mem, T_PROBE_VA) == cases[c].r1, "%s: r1 0x%08x", cases[c].text,
+		      testmem_r32(r.mem, T_PROBE_VA));
+		CHECK(testmem_r32(r.mem, T_PROBE_VA + 4) == cases[c].r2, "%s: r2 0x%08x", cases[c].text,
+		      testmem_r32(r.mem, T_PROBE_VA + 4));
+		CHECK(testmem_r32(r.mem, T_PROBE_VA + 8) == cases[c].r4, "%s: r4 0x%08x", cases[c].text,
+		      testmem_r32(r.mem, T_PROBE_VA + 8));
+		CHECK(testmem_r32(r.mem, T_PROBE_VA + 12) == cases[c].r5, "%s: r5 0x%08x", cases[c].text,
+		      testmem_r32(r.mem, T_PROBE_VA + 12));
+		if (cases[c].st_a != T_R4_NO_STORE)
+			CHECK(testmem_r32(r.mem, T_R4_A_VA + cases[c].st_a) == T_R4_ST0_RAW,
+			      "%s: the first store at A + 0x%x", cases[c].text, cases[c].st_a);
+		if (cases[c].st_b != T_R4_NO_STORE)
+			CHECK(testmem_r32(r.mem, T_R4_B_VA + cases[c].st_b) == T_R4_ST1_RAW,
+			      "%s: the second store at B + 0x%x", cases[c].text, cases[c].st_b);
+		rig_close(&r);
+	}
+}
+
+/* limm r0, #0x30000; limm r1, #0x600d0001; st.a.d r0, #0..5, r1 [moe]; wdf; fa440700; nop [end] */
+static const uint32_t t_r4_st6[] = {
+	0x00030000, 0xfc200000, 0x002d0001, 0xfc218000, 0x80000001, 0xf0220000,
+	0x80000081, 0xf0220000, 0x80000101, 0xf0220000, 0x80000181, 0xf0220000,
+	0x80000201, 0xf0220000, 0x80000281, 0xf0220000, 0x00000000, 0xf9200000,
+	0x00000000, 0xfa440700, 0x00000000, 0xf8040140,
+};
+#define T_R4_ST6_MARK_RAW	0x600d0001u
+#define T_R4_ST6_STORES		6u
+#define T_R4_ST6_WORDS		(sizeof(t_r4_st6) / 4)
+#define T_R4_STORE_WORDS	2u	/* a store's two words in t_r4_st6 */
+#define T_R4_ST6_FIRST_STORE	4u	/* its word index */
+
+static unsigned int r4_landed(struct rig *r)
+{
+	unsigned int n = 0;
+
+	for (unsigned int i = 0; i < T_R4_ST6_STORES; i++) {
+		n += testmem_r32(r->mem, T_PROBE_VA + 4 * i) == T_R4_ST6_MARK_RAW;
+		testmem_w32(r->mem, T_PROBE_VA + 4 * i, 0);
+	}
+	return n;
+}
+
+/*
+ * k4-lim6-a/b/c: limited KICK2 tasks of six stores with no reset between them land six, then
+ * four (the shared ten), then none; 0x0b10 b16 stays set through the stall and clears once
+ * the next KICK2 is refused
+ */
+static void test_round4_budget_kick(void)
+{
+	static const unsigned int want[] = { 6, 4, 0 };
+	static const bool b16[] = { true, true, false };
+	struct rig r;
+
+	rig_open(&r, "a31-mp2");
+	edm_setup(&r, t_r4_st6, T_R4_ST6_WORDS);
+	for (unsigned int i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+		kick(&r);
+		CHECK_EQ(r4_landed(&r), want[i], "KICK2 task's stores, no reset between");
+		CHECK_EQ((sgxemu_read(r.e, T_CORE0_BANK + SGX544_CR_EDM_BUSY_A) &
+			  SGX544_CR_EDM_BUSY_IDLE_RAW) != 0, b16[i], "0x0b10 b16");
+	}
+	CHECK(strstr(sgxemu_last_error(r.e), "eleventh"), "the stall: %s", sgxemu_last_error(r.e));
+	rig_close(&r);
+}
+
+#define T_R4_TIMER_PERIODS	32u
+#define T_R4_DOUTU1_UNLIMITED_RAW	(T_DOUTU1_RAW | T_DOUTU1_UNLIMITED_RAW)
+
+/* the timer for T_R4_TIMER_PERIODS periods over t_r4_st6 cut to @stores stores; 0x0b10 */
+static uint32_t r4_timer(unsigned int stores, uint32_t w1)
+{
+	struct rig r;
+	uint32_t b10;
+
+	rig_open(&r, "a31-mp2");
+	edm_setup(&r, t_r4_st6, T_R4_STORE_WORDS * 2);
+	put_prog(r.mem, T_CODE_VA + 4 * T_R4_ST6_FIRST_STORE, t_r4_st6 + T_R4_ST6_FIRST_STORE,
+		 stores * T_R4_STORE_WORDS);
+	put_prog(r.mem, T_CODE_VA + 4 * (T_R4_ST6_FIRST_STORE + stores * T_R4_STORE_WORDS),
+		 t_r4_st6 + T_R4_ST6_FIRST_STORE + T_R4_ST6_STORES * T_R4_STORE_WORDS,
+		 T_R4_ST6_WORDS - T_R4_ST6_FIRST_STORE - T_R4_ST6_STORES * T_R4_STORE_WORDS);
+	put_launch_pds_w1(r.mem, T_EVENT_PDS_VA, 0, w1);
+	sgxemu_write(r.e, T_CORE0_BANK + SGX_CR_EVENT_PDS_ENABLE, T_EVENT_ENABLE_TIMER);
+	sgxemu_write(r.e, T_CORE0_BANK + SGX_CR_EVENT_TIMER, T_EVENT_TIMER_RAW);
+	for (unsigned int i = 0; i < T_R4_TIMER_PERIODS; i++) {
+		sgxemu_set_time(r.e, sgxemu_next_event_ns(r.e));
+		sgxemu_run(r.e, T_RUN_INSNS);
+	}
+	b10 = sgxemu_read(r.e, T_CORE0_BANK + SGX544_CR_EDM_BUSY_A);
+	rig_close(&r);
+	return b10;
+}
+
+/*
+ * t4-lim-st1/2/4, t4-unl-st2: limited timer tasks of one, two and four stores ran ten, five
+ * and two times (0x0b10's count), b16 clear after; with the event program's DOUTU second word
+ * b0 set the timer starts its task every period
+ */
+static void test_round4_budget_timer(void)
+{
+	static const struct { unsigned int stores, runs; } lim[] = { { 1, 10 }, { 2, 5 }, { 4, 2 } };
+	uint32_t b10;
+
+	for (unsigned int i = 0; i < sizeof(lim) / sizeof(lim[0]); i++) {
+		b10 = r4_timer(lim[i].stores, T_DOUTU1_RAW);
+		CHECK(FIELD_GET(SGX544_CR_EDM_BUSY_A_ENDS_MASK, b10) == lim[i].runs,
+		      "limited timer task of %u stores: %u runs, want %u", lim[i].stores,
+		      FIELD_GET(SGX544_CR_EDM_BUSY_A_ENDS_MASK, b10), lim[i].runs);
+		CHECK_EQ(b10 & SGX544_CR_EDM_BUSY_IDLE_RAW, 0u, "0x0b10 b16 clear after them");
+	}
+	b10 = r4_timer(2, T_R4_DOUTU1_UNLIMITED_RAW);
+	CHECK_EQ(FIELD_GET(SGX544_CR_EDM_BUSY_A_ENDS_MASK, b10), T_R4_TIMER_PERIODS,
+		 "unlimited: a run every period");
+	CHECK_EQ(b10 & SGX544_CR_EDM_BUSY_IDLE_RAW, SGX544_CR_EDM_BUSY_IDLE_RAW, "unlimited: b16 set");
+}
+
+/*
+ * limm r0, #0x30000; limm r9, #1; ld.a.d r4, r0, #2 [moe]; wdf; imae r4, r4, #1, r9;
+ * st.a.d r0, #2, r4 [moe]; st.a.d r0, #3, r7 [moe]; imae r7, r7, #1, r9; wdf; suspend
+ */
+static const uint32_t t_r4_sus[] = {
+	0x00030000, 0xfc200000, 0x01200001, 0xfc200000, 0xa0800100, 0xe8230000,
+	0x00000000, 0xf9200000, 0x80810089, 0xa8020000, 0x80000104, 0xf0220000,
+	0x80000187, 0xf0220000, 0x80e1c089, 0xa8020000, 0x00000000, 0xf9200000,
+	0x00000000, 0xfac80000,
+};
+#define T_R4_SUS_RUNS_MIN	1000u
+
+/*
+ * k4-sus-lim, k5-sus-reg: a limited KICK2 task ending in the suspend word runs again and
+ * again from its first word (a memory count in word 2), r7 kept from run to run (word 3),
+ * far past the ten operations; the EDM stays busy
+ */
+static void test_round4_suspend(void)
+{
+	struct sgxemu_stats s;
+	struct rig r;
+	uint32_t runs;
+
+	rig_open(&r, "a31-mp2");
+	edm_setup(&r, t_r4_sus, sizeof(t_r4_sus) / 4);
+	kick(&r);
+	runs = testmem_r32(r.mem, T_PROBE_VA + 8);
+	sgxemu_get_stats(r.e, &s);
+	CHECK(runs >= T_R4_SUS_RUNS_MIN, "the suspended task's runs: %u", runs);
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 12), runs - 1, "r7 kept: the run count less one");
+	CHECK_EQ(s.event_tasks, 1u, "one event task");
+	CHECK(s.suspends + 1 >= runs, "the suspends counted: %llu", (unsigned long long)s.suspends);
+	CHECK(sgxemu_busy(r.e), "the EDM still busy");
+	CHECK_EQ(sgxemu_last_error(r.e)[0], 0, "no error");
+	rig_close(&r);
+}
+
 int main(void)
 {
 	test_profiles();
@@ -1976,6 +2207,10 @@ int main(void)
 	test_round3_emit_operands();
 	test_round3_timer();
 	test_round3_usse();
+	test_round4_ldst();
+	test_round4_budget_kick();
+	test_round4_budget_timer();
+	test_round4_suspend();
 	test_st_h1();
 	test_region_clear();
 	test_tex();

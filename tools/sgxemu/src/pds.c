@@ -289,9 +289,11 @@ static void doutd(struct pds *s, uint32_t src, uint32_t ctrl, uint32_t off)
 			return;
 		v = le32(b);
 		if ((s->sgx544 && s->sa_load) || (!s->sgx544 && (ctrl & PDS_DOUTD_SA_FLAG))) {
-			/* the secondaries persist in the core between tasks */
+			/* the secondaries persist in the core between tasks; from now on the
+			 * EDM's tasks' writes to them hold (hardware, round 4) */
 			if (reg + i < PDS_ATTRS)
 				s->e->sa[s->core][reg + i] = v;
+			s->e->sa_loaded[s->core] = true;
 			continue;
 		}
 		if (reg + i < PDS_ATTRS) {

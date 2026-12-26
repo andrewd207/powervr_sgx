@@ -310,10 +310,19 @@ _Static_assert(SGX_MAX_CORES <= 32, "a kicked-cores mask is 32 bits");
 /* the SLC step our kernel runs with the first kick's invalidates: a command, a poll of
  * the status's b2, an acknowledge (drm/powervr_sgx/pvrsgx_ta.c, sgx544_ta_first_seq b7) */
 #define SGX544_CR_MASTER_SLC_STATUS	0x4d10
+/* hardware (round 4): 5 at rest (b0 and b2); b1 set by a write to 0x4d2c */
+#define   SGX544_CR_MASTER_SLC_STATUS_RESET_RAW	0x00000005
+#define   SGX544_CR_MASTER_SLC_STATUS_FLUSHED_SHIFT	1
+#define   SGX544_CR_MASTER_SLC_STATUS_FLUSHED_FLAG	BIT(SGX544_CR_MASTER_SLC_STATUS_FLUSHED_SHIFT)
 #define   SGX544_CR_MASTER_SLC_STATUS_DONE_SHIFT	2
 #define   SGX544_CR_MASTER_SLC_STATUS_DONE_FLAG	BIT(SGX544_CR_MASTER_SLC_STATUS_DONE_SHIFT)
+#define   SGX544_CR_MASTER_SLC_STATUS_ACK_MASK	(SGX544_CR_MASTER_SLC_STATUS_FLUSHED_FLAG | \
+						 SGX544_CR_MASTER_SLC_STATUS_DONE_FLAG)
 #define SGX544_CR_MASTER_SLC_ACK	0x4d14
+/* the SLC command a task's other-group op 5 waits on (hardware, round 4; usse2.c K_SLCWAIT) */
+#define SGX544_CR_MASTER_SLC_FLUSH	0x4d2c
 #define SGX544_CR_MASTER_SLC_CMD	0x4d34
+#define   SGX544_CR_MASTER_SLC_CMD_RESET_RAW	0x000000f0	/* hardware: read at rest */
 /* the master's command handshake on its scene buffer (pvrsgx_ta.c, ta_master_cmd): a
  * command (1 clear, 2 load, 4 store), polls of 0x4360 b0 and of the command's bit in
  * 0x436c, then an acknowledge of the same bits */

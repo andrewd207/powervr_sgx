@@ -154,6 +154,14 @@ struct sgxemu_task_time {
 #define SGXEMU_TIME_WORD_SCALAR_SHIFT		2
 #define SGXEMU_TIME_WORD_SCALAR_FLAG		BIT(SGXEMU_TIME_WORD_SCALAR_SHIFT)
 
+/*
+ * the index registers (usse2.c's destination bank 6): two per core; an indexed operand
+ * reads the second's (hardware, round 4). Model: unwritten, an indexed read gives 0, as the
+ * tablet's first read after loading the module did
+ */
+#define SGXEMU_IDX_REGS			2
+#define SGXEMU_IDX_POWER_ON_RAW		0xffffffffu
+
 /* the MOE's operands: dst, src0, src1, src2 (usse2.c, smlsi) */
 #define SGXEMU_MOE_OPERANDS		4
 enum { SGXEMU_MOE_DST, SGXEMU_MOE_SRC0, SGXEMU_MOE_SRC1, SGXEMU_MOE_SRC2 };
@@ -169,6 +177,7 @@ struct sgxemu_task {
 	int8_t moe_inc[4];
 	bool moe_swz[4];
 	uint8_t moe_sel[4];
+	uint32_t entry;			/* its first instruction: the suspend word starts it there again */
 	uint32_t r[128], pa[128], o[SGXEMU_USSE_OUTPUTS], i[4];
 	/* USSE1: the last words run, for the stall note (usse1.c) */
 	uint32_t hist_pc[8];
@@ -180,9 +189,9 @@ struct sgxemu_task {
 	/* USSE2: an smlsi ran, and moe_inc (by SGXEMU_MOE_*) replaces the 1 each operand starts with */
 	bool moe_set;
 	unsigned int mem_ops;		/* memory operations so far */
-	bool limited;			/* ten memory operations at most */
+	bool limited;			/* shares the EDM's ten memory operations (sgxemu limited_ops) */
 	bool ran_fa44;			/* fa440700 ran: the EDM may start another event task */
-	bool suspended;			/* the suspend word ended it (usse2.c USSE_WORD_SUSPEND_RAW) */
+	bool suspended;			/* the suspend word started it again (usse2.c USSE_WORD_SUSPEND_RAW) */
 	bool event;			/* started by an event, not an emit */
 	unsigned int core;
 	/* a 3D task (pixel, end of tile): its pixel and tile; NULL for the EDM's tasks */
@@ -269,6 +278,16 @@ struct sgxemu {
 	int irq_level;
 	/* each core's secondary attributes: they persist between tasks */
 	uint32_t sa[SGX_MAX_CORES][128];
+	/*
+	 * an EDM task's write to sa holds only once a DOUTD has loaded the core's secondaries
+	 * since the reset (hardware, round 4); until then it is dropped
+	 */
+	bool sa_loaded[SGX_MAX_CORES];
+	/*
+	 * each core's index registers, written as destination bank 6 (usse2.c): they survive
+	 * the soft reset (hardware, round 4); SGXEMU_IDX_POWER_ON_RAW until written
+	 */
+	uint32_t idx[SGX_MAX_CORES][SGXEMU_IDX_REGS];
 
 	/* time */
 	uint64_t now_ns, timer_base_ns;
@@ -282,6 +301,13 @@ struct sgxemu {
 	uint32_t event_pending_in2[SGXEMU_TASK_QUEUE];	/* and their in2 (the doorbell's) */
 	uint32_t doorbells;		/* EVENT_KICK writes since the reset (in2 b16 up) */
 	unsigned int timer_starts;	/* the event timer's starts since the reset */
+	/*
+	 * the memory operations limited tasks have made since the reset: ten in all, shared by
+	 * every limited task (hardware, round 4); the eleventh stalls its task
+	 */
+	unsigned int limited_ops;
+	/* an event came while a stalled task held the EDM: 0x0b10 b16 reads clear (round 4) */
+	bool edm_refused;
 	uint32_t emit_queue[SGXEMU_TASK_QUEUE];
 	uint32_t emit_ctrl[SGXEMU_TASK_QUEUE];
 	uint32_t emit_in[SGXEMU_TASK_QUEUE];		/* the emit's third operand */
@@ -312,6 +338,17 @@ struct sgxemu {
 	/* the time estimate (sgx544_time.c), NULL unless SGXEMU_TIME is set */
 	struct sgxemu_time *time;
 };
+
+/*
+ * A task's write to sa is dropped: an EDM task's (not a 3D or TA task's) before a DOUTD has
+ * loaded its core's secondaries since the reset (hardware, round 4: limm and or to sa from
+ * event and emitted tasks did not hold until an h7 DOUTD had loaded sa0-47; after it both
+ * held, into the next run)
+ */
+static inline bool sgxemu_sa_write_dropped(const struct sgxemu *e, const struct sgxemu_task *t)
+{
+	return !t->pix && !t->ta && !e->sa_loaded[t->core];
+}
 
 /* core.c */
 void sgxemu_logf(struct sgxemu *e, uint32_t cls, const char *fmt, ...)
@@ -356,8 +393,8 @@ int sgxemu_mmu_walk(struct sgxemu *e, unsigned int core, enum sgxemu_req req, ui
 #define SGXEMU_PDS_IN2_DOORBELL_SHIFT	6
 #define SGXEMU_PDS_IN2_DOORBELL_FLAG	BIT(SGXEMU_PDS_IN2_DOORBELL_SHIFT)
 #define SGXEMU_PDS_IN2_DOORBELLS_MASK	GENMASK(31, 16)
-/* the event timer starts the event program this many times after a reset (round 3) */
-#define SGXEMU_EDM_TIMER_STARTS_MAX	5
+/* the memory operations all limited tasks share between resets (hardware, round 4) */
+#define SGXEMU_LIMITED_MEM_OPS		10
 /* an emitted program's own inputs from its emit's third operand (hardware, round 3) */
 #define SGXEMU_PDS_EMIT_IN0_MASK	GENMASK(23, 0)
 #define SGXEMU_PDS_EMIT_IN2_MASK	GENMASK(31, 24)

@@ -10,7 +10,7 @@
  *   sgxemu-edm [FILE]     one line per run, '#' lines are case names
  *
  * Each line: code=W0,W1,... (hex, low word first) and the harness's keys this
- * tool takes: fill=, wait_ms= (ignored), poke_off=, poke_val= (written after
+ * tool takes: fill=, wait_ms= (the timer's ticks, below), poke_off=, poke_val= (written after
  * the first EDM_POKE_INSNS instructions; the model has no time), the rest
  * ignored with a note; "run" ends the line. Parameters carry over from line to
  * line, as in the harness. The program's area sits at EDM_AREA_VA and the
@@ -21,10 +21,15 @@
  * starts it, the model's tick at once); wr=OFF:V,... are register writes
  * before the kick, wr2=OFF:V,... register writes after the first
  * EDM_POKE_INSNS instructions (after the poke; wr2_ms= is ignored), and
- * enable= is core 0's EVENT_PDS_ENABLE. Prints, per run, the probe words that changed, the
- * model's error, and the tasks counted. SGXEMU_PROFILE names the part (default
- * a31-mp2); the master's clock writes then enable every core it has, as our
- * kernel's do (pvrsgx_device.c, mp_clocks_on).
+ * enable= is core 0's EVENT_PDS_ENABLE. With kick=timer the model's time moves from tick
+ * to tick of the event timer for wait_ms= (100) of the model's time, at most
+ * EDM_TIMER_TICKS_MAX ticks. One device serves every line, as the tablet's GPU does:
+ * prereset=never runs without the reset before it (the master's soft-reset pulse), so
+ * what survives a reset (the index registers, 0x4d10 b1, the secondaries) or a run (the
+ * limited tasks' budget, a wedged EDM) carries over; auto and always reset. Prints, per
+ * run, the probe words that changed, the model's error, and the tasks counted in it.
+ * SGXEMU_PROFILE names the part (default a31-mp2); the master's clock writes then enable
+ * every core it has, as our kernel's do (pvrsgx_device.c, mp_clocks_on).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +53,7 @@
 #define EDM_LINE_MAX		16384
 #define EDM_DEFAULT_FILL	0x5a5a5a5au
 #define EDM_POKE_INSNS		2000u
+#define EDM_TICK_INSNS		20000u	/* a timer period's instructions at most */
 #define EDM_RUN_INSNS		2000000u
 #define EDM_MAX_CHANGED		64
 #define EDM_CODE_BASE_KERNEL	15u
@@ -59,6 +65,10 @@
 #define EDM_DOUTU2_RAW		0x00000001u
 #define EDM_PDS_MOVS_DOUTU_RAW	0x07000185u
 #define EDM_PDS_HALT_RAW	0xaf000000u
+#define EDM_DEFAULT_WAIT_MS	100u
+#define EDM_TIMER_TICKS_MAX	4096u
+#define EDM_NS_PER_MS		1000000ull
+#define EDM_RESET_PULSE_RAW	0x57fu
 #define EDM_CLOCK_WRITE_4020	0x2aau
 #define EDM_CLOCK_GATE_AUTO	2u	/* each core's 0x4004 field: automatic (0xa for the A31's two) */
 #define EDM_DEFAULT_PROFILE	"a31-mp2"
@@ -81,6 +91,8 @@ struct edm_params {
 	uint32_t poke_off;
 	uint32_t poke_val;
 	int poke;
+	uint32_t wait_ms;
+	int prereset;			/* the reset before the run (auto and always) */
 };
 
 static int mem_read(void *opaque, uint64_t pa, void *buf, size_t len)
@@ -121,9 +133,12 @@ static unsigned int parse_regs(char *val, uint32_t *off, uint32_t *v)
 	return n;
 }
 
+static struct testmem m;
+static struct sgxemu *e;
+static const struct sgxemu_profile *prof;
+
 static void run_one(const uint32_t *code, unsigned int n, const struct edm_params *p)
 {
-	static struct testmem m;
 	const struct sgxemu_host h = {
 		.opaque = &m, .dma_read = mem_read, .dma_write = mem_write, .irq = irq, .log = host_log,
 	};
@@ -131,8 +146,7 @@ static void run_one(const uint32_t *code, unsigned int n, const struct edm_param
 		EDM_DOUTU0_RAW, EDM_DOUTU1_RAW, EDM_DOUTU2_RAW, 0, EDM_PDS_MOVS_DOUTU_RAW,
 		EDM_PDS_HALT_RAW,
 	};
-	struct sgxemu *e;
-	struct sgxemu_stats s;
+	struct sgxemu_stats s, s0;
 	unsigned int changed = 0;
 
 	memset(&m, 0, sizeof(m));
@@ -147,17 +161,25 @@ static void run_one(const uint32_t *code, unsigned int n, const struct edm_param
 	else
 		for (unsigned int i = 0; i < sizeof(pds) / 4; i++)
 			testmem_w32(&m, EDM_AREA_VA + p->pds_off + 4 * i, pds[i]);
-	const char *name = getenv("SGXEMU_PROFILE");
-	const struct sgxemu_profile *prof = sgxemu_profile_find(name ? name : EDM_DEFAULT_PROFILE);
 	uint32_t gate = 0;
 
-	if (!prof) {
-		fprintf(stderr, "sgxemu-edm: no profile %s\n", name);
-		exit(2);
+	if (!e) {
+		const char *name = getenv("SGXEMU_PROFILE");
+
+		prof = sgxemu_profile_find(name ? name : EDM_DEFAULT_PROFILE);
+		if (!prof) {
+			fprintf(stderr, "sgxemu-edm: no profile %s\n", name);
+			exit(2);
+		}
+		e = sgxemu_create(prof, &h);
+		if (getenv("SGXEMU_EDM_VERBOSE"))
+			sgxemu_set_trace(e, SGXEMU_TRACE_TASKS_FLAG | SGXEMU_TRACE_INSNS_FLAG);
+	} else if (p->prereset) {
+		sgxemu_write(e, SGX544_CR_MASTER_SOFT_RESET, EDM_RESET_PULSE_RAW);
+		sgxemu_write(e, SGX544_CR_MASTER_SOFT_RESET, 0);
 	}
-	e = sgxemu_create(prof, &h);
-	if (getenv("SGXEMU_EDM_VERBOSE"))
-		sgxemu_set_trace(e, SGXEMU_TRACE_TASKS_FLAG | SGXEMU_TRACE_INSNS_FLAG);
+	sgxemu_get_stats(e, &s0);
+	sgxemu_clear_error(e);
 	for (unsigned int c = 0; c < sgxemu_profile_cores(prof); c++)
 		gate |= FIELD_PREP(SGX544_CR_MASTER_CLKGATECTL_4004_CORE_MASK(c), EDM_CLOCK_GATE_AUTO);
 	sgxemu_write(e, SGX544_CR_MASTER_CORE,
@@ -181,6 +203,15 @@ static void run_one(const uint32_t *code, unsigned int n, const struct edm_param
 		/* the model's time moves to the first tick at once */
 		sgxemu_set_time(e, sgxemu_next_event_ns(e));
 	}
+	if (p->kick == EDM_KICK_TIMER) {
+		uint64_t end = sgxemu_next_event_ns(e) + p->wait_ms * EDM_NS_PER_MS;
+
+		/* tick by tick for wait_ms */
+		for (unsigned int i = 0; i < EDM_TIMER_TICKS_MAX && sgxemu_next_event_ns(e) <= end; i++) {
+			sgxemu_run(e, EDM_TICK_INSNS);
+			sgxemu_set_time(e, sgxemu_next_event_ns(e));
+		}
+	}
 	if (p->poke || p->nwr2)
 		sgxemu_run(e, EDM_POKE_INSNS);
 	if (p->poke)
@@ -196,11 +227,12 @@ static void run_one(const uint32_t *code, unsigned int n, const struct edm_param
 	}
 	sgxemu_get_stats(e, &s);
 	printf("  %u words differ; event tasks %llu, emitted %llu, stalled %llu, faults %llu%s%s%s\n",
-	       changed, (unsigned long long)s.event_tasks, (unsigned long long)s.emitted_tasks,
-	       (unsigned long long)s.stalled_tasks, (unsigned long long)s.mmu_faults,
+	       changed, (unsigned long long)(s.event_tasks - s0.event_tasks),
+	       (unsigned long long)(s.emitted_tasks - s0.emitted_tasks),
+	       (unsigned long long)(s.stalled_tasks - s0.stalled_tasks),
+	       (unsigned long long)(s.mmu_faults - s0.mmu_faults),
 	       sgxemu_busy(e) ? ", still busy" : "", sgxemu_last_error(e)[0] ? "; error: " : "",
 	       sgxemu_last_error(e));
-	sgxemu_destroy(e);
 }
 
 int main(int argc, char **argv)
@@ -209,7 +241,7 @@ int main(int argc, char **argv)
 	static uint32_t code[EDM_MAX_WORDS];
 	static struct edm_params p = {
 		.fill = EDM_DEFAULT_FILL, .pds_off = EDM_EVENT_PDS_OFF, .data0 = EDM_DEFAULT_DATA0,
-		.enable = EDM_DEFAULT_ENABLE,
+		.enable = EDM_DEFAULT_ENABLE, .wait_ms = EDM_DEFAULT_WAIT_MS, .prereset = 1,
 	};
 	FILE *f = argc > 1 ? fopen(argv[1], "r") : stdin;
 
@@ -266,6 +298,10 @@ int main(int argc, char **argv)
 				p.poke_off = (uint32_t)strtoul(val, NULL, 0) % EDM_PROBE_BYTES;
 			} else if (!strcmp(tok, "poke_val")) {
 				p.poke_val = (uint32_t)strtoul(val, NULL, 0);
+			} else if (!strcmp(tok, "wait_ms")) {
+				p.wait_ms = (uint32_t)strtoul(val, NULL, 0);
+			} else if (!strcmp(tok, "prereset")) {
+				p.prereset = strcmp(val, "never") != 0;
 			} else if (!strcmp(tok, "poke_ms")) {
 				p.poke = strtoul(val, NULL, 0) != 0;
 			}
@@ -273,5 +309,7 @@ int main(int argc, char **argv)
 		if (n)
 			run_one(code, n, &p);
 	}
+	if (e)
+		sgxemu_destroy(e);
 	return 0;
 }

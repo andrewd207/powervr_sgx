@@ -125,11 +125,14 @@ struct sgxemu_stats {
 	uint64_t ta_kicks;
 	uint64_t vertex_tasks;		/* the TA's state and vertex tasks */
 	uint64_t ta_triangles;		/* triangles binned */
+	uint64_t suspends;		/* the suspend word's restarts of its task */
 };
 void sgxemu_get_stats(const struct sgxemu *e, struct sgxemu_stats *s);
 
 /* The last error the model stopped a task on (an unknown word, a fault); "" if none. */
 const char *sgxemu_last_error(const struct sgxemu *e);
+/* Forget it, so the next one shows (a host running one probe after another). */
+void sgxemu_clear_error(struct sgxemu *e);
 
 /*
  * Read or write GPU memory at device address @va as the 3D sees it (core 0's 3D page

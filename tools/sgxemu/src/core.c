@@ -181,6 +181,8 @@ static void master_reset(struct sgxemu *e)
 	m->w[(SGX544_CR_MASTER_SLC_CTRL - SGX_MASTER_BANK_OFF) / 4] = SGX544_CR_MASTER_SLC_CTRL_RESET_RAW;
 	m->w[(SGX544_CR_MASTER_SLC_CTRL_BYPASS - SGX_MASTER_BANK_OFF) / 4] =
 		SGX544_CR_MASTER_SLC_CTRL_BYPASS_RESET_RAW;
+	m->w[(SGX544_CR_MASTER_SLC_STATUS - SGX_MASTER_BANK_OFF) / 4] = SGX544_CR_MASTER_SLC_STATUS_RESET_RAW;
+	m->w[(SGX544_CR_MASTER_SLC_CMD - SGX_MASTER_BANK_OFF) / 4] = SGX544_CR_MASTER_SLC_CMD_RESET_RAW;
 }
 
 /*
@@ -209,6 +211,10 @@ static void edm_reset(struct sgxemu *e)
 	e->dcu_pending = 0;
 	e->doorbells = 0;
 	e->timer_starts = 0;
+	e->limited_ops = 0;
+	e->edm_refused = false;
+	/* the secondaries take an EDM task's writes again only after the next DOUTD load */
+	memset(e->sa_loaded, 0, sizeof(e->sa_loaded));
 }
 
 void sgxemu_power_on(struct sgxemu *e)
@@ -226,6 +232,9 @@ void sgxemu_power_on(struct sgxemu *e)
 	for (unsigned int c = 0; c < SGX_MAX_CORES; c++)
 		e->event_timer_next_ns[c] = UINT64_MAX;
 	edm_reset(e);
+	for (unsigned int c = 0; c < SGX_MAX_CORES; c++)
+		for (unsigned int i = 0; i < SGXEMU_IDX_REGS; i++)
+			e->idx[c][i] = SGXEMU_IDX_POWER_ON_RAW;
 	e->err[0] = 0;
 	sgxemu_update_irq(e);
 }
@@ -509,10 +518,13 @@ static uint32_t core_read(struct sgxemu *e, unsigned int c, uint32_t off)
 					SGX530_CR_BIF_INT_STAT_FLUSH_COMPLETE_FLAG :
 					SGX_CR_BIF_INT_STAT_FLUSH_COMPLETE_FLAG);
 	case SGX544_CR_EDM_BUSY_A:
-		/* hardware (round 3): b16 clears once the event timer is past its five starts */
+		/*
+		 * hardware (round 4): b16 clears once an event comes while a stalled task holds
+		 * the EDM (a limited task past the ten operations, then the next timer start or
+		 * KICK2); the stall alone leaves it set
+		 */
 		if (e->p->family == SGXEMU_FAMILY_SGX544)
-			return (c == 0 && e->timer_starts >= SGXEMU_EDM_TIMER_STARTS_MAX && e->edm_wedged ?
-				0 : SGX544_CR_EDM_BUSY_IDLE_RAW) |
+			return (c == 0 && e->edm_refused ? 0 : SGX544_CR_EDM_BUSY_IDLE_RAW) |
 			       FIELD_PREP(SGX544_CR_EDM_BUSY_A_ENDS_MASK, c ? 0 : e->tasks_ended_fa44);
 		break;
 	case SGX544_CR_0B04:
@@ -579,8 +591,15 @@ static void master_write(struct sgxemu *e, uint32_t off, uint32_t v)
 		if (!m->w[(SGX544_CR_MASTER_CMD_DONE - SGX_MASTER_BANK_OFF) / 4])
 			m->w[(SGX544_CR_MASTER_CMD_STATUS - SGX_MASTER_BANK_OFF) / 4] &= ~SGX544_CR_MASTER_CMD_STATUS_BUSY_FLAG;
 		return;
+	case SGX544_CR_MASTER_SLC_FLUSH:
+		/* hardware (round 4): the write sets the status's b1 at once, from the CPU or a
+		 * task's str; the value reads back */
+		m->w[moff / 4] = v;
+		m->w[(SGX544_CR_MASTER_SLC_STATUS - SGX_MASTER_BANK_OFF) / 4] |= SGX544_CR_MASTER_SLC_STATUS_FLUSHED_FLAG;
+		return;
 	case SGX544_CR_MASTER_SLC_ACK:
-		m->w[(SGX544_CR_MASTER_SLC_STATUS - SGX_MASTER_BANK_OFF) / 4] &= ~(v & SGX544_CR_MASTER_SLC_STATUS_DONE_FLAG);
+		/* hardware (round 4): clears the status bits written, b1 and b2 */
+		m->w[(SGX544_CR_MASTER_SLC_STATUS - SGX_MASTER_BANK_OFF) / 4] &= ~(v & SGX544_CR_MASTER_SLC_STATUS_ACK_MASK);
 		return;
 	}
 	if (master_only(moff) || moff == SGX_CR_EVENT_TIMER) {
@@ -839,6 +858,11 @@ void sgxemu_get_stats(const struct sgxemu *e, struct sgxemu_stats *s)
 const char *sgxemu_last_error(const struct sgxemu *e)
 {
 	return e->err;
+}
+
+void sgxemu_clear_error(struct sgxemu *e)
+{
+	e->err[0] = 0;
 }
 
 bool sgxemu_busy(const struct sgxemu *e)

@@ -116,6 +116,10 @@ _Static_assert(SGX_MAX_CORES <= 32, "a kicked-cores mask is 32 bits");
 #define SGX544_CR_EDM_BUSY_B		0x0b1c
 #define   SGX544_CR_EDM_BUSY_IDLE_RAW		0x00010000
 #define   SGX544_CR_EDM_BUSY_A_ENDS_MASK	GENMASK(15, 0)
+/* polled for b0 after an idf; reads b0 set in every bank (round 3), what it is not known */
+#define SGX544_CR_0B04			0x0b04
+#define   SGX544_CR_0B04_B0_SHIFT		0
+#define   SGX544_CR_0B04_B0_FLAG		BIT(SGX544_CR_0B04_B0_SHIFT)
 
 /* ---- the PDS cache invalidates (sgxsim.py install_hw_model) ------------- */
 #define SGX_CR_PDS_INV0			0x0ad0

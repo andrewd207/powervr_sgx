@@ -32,6 +32,16 @@
  * b25 sent nothing to the secondaries (hardware, sgx544-a31.md "A DOUTD in an
  * emitted program"). The words of a DOUTD in a program that starts no task
  * reached neither the next task's pa0-3 nor its sa0-7; the model drops them.
+ *
+ * Round 3 (hardware, sgx544-a31.md "Round 3"): a DOUT MOVS on the SGX544 takes
+ * the DOUTA's selects for its words: b10-11 the first (DOUTU's task word 0,
+ * DOUTD's address), b8-9 the second (the task word whose b0 lifts the limit,
+ * DOUTD's control), each 0/1 src1's row's words, 2/3 src2's. The limit's b0
+ * holds for an event program's task too. An emit whose word has h7 set
+ * (SGXEMU_PDS_RUN_SA_FLAG) sends its program's DOUTD words to the core's
+ * secondaries, from the control word's first register, where they stay for
+ * later tasks; and an emit's third operand reaches its program as in0 (its
+ * b0-23) and in2 (its b24-31).
  */
 #include <string.h>
 
@@ -127,6 +137,9 @@
 #define PDS544_BRA_INV_SHIFT		23
 #define PDS544_BRA_INV_FLAG		BIT(PDS544_BRA_INV_SHIFT)
 #define PDS544_BRA_TARGET_MASK		GENMASK(22, 0)
+/* a DOUTU's or DOUTD's two words: the DOUTA's selects (round 3) */
+#define PDS544_DOUT_SEL0_MASK		GENMASK(11, 10)
+#define PDS544_DOUT_SEL1_MASK		GENMASK(9, 8)
 
 struct pds {
 	struct sgxemu *e;
@@ -140,6 +153,7 @@ struct pds {
 	bool launched;
 	bool emitted;			/* an emit's program: the rules at the top */
 	bool sgx544;			/* the SGX544's forms (see the top) */
+	bool sa_load;			/* its DOUTD loads the core's secondaries (an emit's h7) */
 };
 
 /* The code's offset from its base, as word 0 of a DOUTU gives it. */
@@ -168,13 +182,14 @@ static uint32_t sel544(const struct pds *s, uint32_t w, unsigned int sel)
 					      row544(s, 1, r2, sel - PDS544_SEL_VAL_SRC2_LO);
 }
 
-/* The pair a DOUTU or DOUTD takes: b11 clear src1's row of DS0, set src2's of DS1. */
+/*
+ * The two words a DOUTU or DOUTD takes: the first by b10-11, the second by b8-9 (hardware,
+ * round 3; the forms 0x...185 and 0x...985 read as a pair of one row before).
+ */
 static void pair544(const struct pds *s, uint32_t w, uint32_t out[2])
 {
-	bool src2 = w & PDS_EMIT_PAIR_SRC2_FLAG;
-
-	for (unsigned int k = 0; k < PDS544_ROW_PAIR_WORDS; k++)
-		out[k] = sel544(s, w, (src2 ? PDS544_SEL_VAL_SRC2_LO : PDS544_SEL_VAL_SRC1_LO) + k);
+	out[0] = sel544(s, w, FIELD_GET(PDS544_DOUT_SEL0_MASK, w));
+	out[1] = sel544(s, w, FIELD_GET(PDS544_DOUT_SEL1_MASK, w));
 }
 
 static uint32_t le32(const uint8_t *b)
@@ -273,7 +288,7 @@ static void doutd(struct pds *s, uint32_t src, uint32_t ctrl, uint32_t off)
 				    src + off + 4 * i, b, sizeof(b)))
 			return;
 		v = le32(b);
-		if (!s->sgx544 && (ctrl & PDS_DOUTD_SA_FLAG)) {
+		if ((s->sgx544 && s->sa_load) || (!s->sgx544 && (ctrl & PDS_DOUTD_SA_FLAG))) {
 			/* the secondaries persist in the core between tasks */
 			if (reg + i < PDS_ATTRS)
 				s->e->sa[s->core][reg + i] = v;
@@ -411,12 +426,13 @@ int sgxemu_pds_code_start(const uint32_t *w, unsigned int n)
 }
 
 int sgxemu_pds_run(struct sgxemu *e, unsigned int core, uint32_t addr, bool event, int data_words,
-		   const uint32_t in[SGXEMU_PDS_EVENT_INPUTS])
+		   const uint32_t in[SGXEMU_PDS_EVENT_INPUTS], unsigned int flags)
 {
 	uint8_t raw[PDS_PROGRAM_MAX_WORDS * 4];
 	uint32_t w[PDS_PROGRAM_MAX_WORDS];
 	struct pds s = { .e = e, .core = core, .emitted = data_words >= 0,
-			  .sgx544 = e->p->family == SGXEMU_FAMILY_SGX544 };
+			  .sgx544 = e->p->family == SGXEMU_FAMILY_SGX544,
+			  .sa_load = flags & SGXEMU_PDS_RUN_SA_FLAG };
 	unsigned int n = PDS_PROGRAM_MAX_WORDS, pc, idx;
 	int start;
 	uint32_t base;
@@ -512,11 +528,11 @@ int sgxemu_pds_run(struct sgxemu *e, unsigned int core, uint32_t addr, bool even
 	if (!sgxemu_pds_doutu_reaches(e, s.doutu[0]))
 		return -1;
 	/*
-	 * an emit's task is limited unless its DOUTU's second word says not; an event's always
-	 * on the SGX544 and never elsewhere (UKERNEL.md "The SGX544")
+	 * the task is limited unless its second word's b0 is set: an emit's (hardware), and on the
+	 * SGX544 an event program's too (round 3); elsewhere an event's task never is (UKERNEL.md
+	 * "The SGX544")
 	 */
-	limited = s.emitted ? !(s.doutu[1] & PDS_DOUTU1_UNLIMITED_FLAG) :
-			      e->p->family == SGXEMU_FAMILY_SGX544;
+	limited = (s.emitted || s.sgx544) && !(s.doutu[1] & PDS_DOUTU1_UNLIMITED_FLAG);
 	base = sgxemu_code_base(e, core, FIELD_GET(PDS_DOUTU0_CODE_BASE_MASK, s.doutu[0]));
 	sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "PDS at 0x%08x: DOUTU %08x %08x %08x", addr,
 		    s.doutu[0], s.doutu[1], s.doutu[2]);

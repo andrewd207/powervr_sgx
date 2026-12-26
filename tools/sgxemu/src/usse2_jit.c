@@ -1136,6 +1136,10 @@ static jit_fn choose_own(const struct jit_slot *s)
 	/* limm and the bitwise class may end the task (usse2.c's h18) */
 	if (f->end && f->kind != SGXEMU_USSE_FORM_LIMM && f->kind != SGXEMU_USSE_FORM_BITWISE)
 		return NULL;
+	/* a write to sa is the interpreter's: an event task's is dropped (usse2.c's wr()) */
+	if ((f->kind == SGXEMU_USSE_FORM_LIMM || f->kind == SGXEMU_USSE_FORM_BITWISE) &&
+	    f->d.bank == SGXEMU_USSE_BANK_SA)
+		return NULL;
 	switch (f->kind) {
 	case SGXEMU_USSE_FORM_LIMM:
 		return reg_bank(f->d.bank) ? own_limm : NULL;

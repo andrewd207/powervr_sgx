@@ -207,6 +207,8 @@ static void edm_reset(struct sgxemu *e)
 	e->emit_held = 0;
 	e->tasks_ended_fa44 = 0;
 	e->dcu_pending = 0;
+	e->doorbells = 0;
+	e->timer_starts = 0;
 }
 
 void sgxemu_power_on(struct sgxemu *e)
@@ -269,7 +271,16 @@ void sgxemu_set_time(struct sgxemu *e, uint64_t now_ns)
 		/* one event however many periods passed: the host may have been away */
 		e->event_timer_next_ns[c] += period_ns ? ((now_ns - e->event_timer_next_ns[c]) /
 							  period_ns + 1) * period_ns : 0;
-		sgxemu_raise(e, c, SGX_CR_EVENT_STATUS, SGX_CR_EVENT_STATUS_TIMER_FLAG);
+		if (e->p->family != SGXEMU_FAMILY_SGX544) {
+			sgxemu_raise(e, c, SGX_CR_EVENT_STATUS, SGX_CR_EVENT_STATUS_TIMER_FLAG);
+			continue;
+		}
+		/* hardware (round 3): each period starts the event program, b29 set or not */
+		e->core[c].w[SGX_CR_EVENT_STATUS / 4] |= SGX_CR_EVENT_STATUS_TIMER_FLAG;
+		if (e->p->master)
+			e->master.w[SGX_CR_EVENT_STATUS / 4] |= SGX_CR_EVENT_STATUS_TIMER_FLAG;
+		sgxemu_update_irq(e);
+		sgxemu_edm_timer(e, c);
 	}
 }
 
@@ -357,13 +368,16 @@ static void core_write(struct sgxemu *e, unsigned int c, uint32_t off, uint32_t 
 			b->w[off / 4] = v;
 		return;
 	case SGX_CR_EVENT_KICK:
-		/* the SGX545's and SGX530's doorbell; on the SGX544 it starts nothing ("One event task per reset without fa440700") */
+		/*
+		 * the SGX545's and SGX530's start, by its NOW bit; on the SGX544 the doorbell
+		 * (hardware, round 3: any value starts the event program, EVENT_KICKER mapped)
+		 */
 		if (e->p->family != SGXEMU_FAMILY_SGX544) {
 			if (v & SGX_CR_EVENT_KICK_NOW_FLAG)
 				sgxemu_edm_kick(e, c, 0);
 			return;
 		}
-		sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "EVENT_KICK on core %u: starts nothing", c);
+		sgxemu_edm_doorbell(e, c);
 		return;
 	case SGX_CR_SOFT_RESET:
 		b->w[off / 4] = v;
@@ -495,9 +509,16 @@ static uint32_t core_read(struct sgxemu *e, unsigned int c, uint32_t off)
 					SGX530_CR_BIF_INT_STAT_FLUSH_COMPLETE_FLAG :
 					SGX_CR_BIF_INT_STAT_FLUSH_COMPLETE_FLAG);
 	case SGX544_CR_EDM_BUSY_A:
+		/* hardware (round 3): b16 clears once the event timer is past its five starts */
 		if (e->p->family == SGXEMU_FAMILY_SGX544)
-			return SGX544_CR_EDM_BUSY_IDLE_RAW |
+			return (c == 0 && e->timer_starts >= SGXEMU_EDM_TIMER_STARTS_MAX && e->edm_wedged ?
+				0 : SGX544_CR_EDM_BUSY_IDLE_RAW) |
 			       FIELD_PREP(SGX544_CR_EDM_BUSY_A_ENDS_MASK, c ? 0 : e->tasks_ended_fa44);
+		break;
+	case SGX544_CR_0B04:
+		/* hardware (round 3): b0 set in every bank, at rest and at once after an idf */
+		if (e->p->family == SGXEMU_FAMILY_SGX544)
+			return SGX544_CR_0B04_B0_FLAG;
 		break;
 	case SGX544_CR_EDM_BUSY_B:
 		if (e->p->family == SGXEMU_FAMILY_SGX544)
@@ -734,8 +755,11 @@ void sgxemu_window_write(struct sgxemu *e, uint32_t off, uint32_t v, bool from_g
 		}
 		if (is_dir_list(r))
 			e->master.w[r / 4] = v;
-		/* the event kick reaches core 0 alone: a kick per core would start one task each */
-		if (r == SGX544_CR_EVENT_KICK2) {
+		/*
+		 * the event kick reaches core 0 alone: a kick per core would start one task each;
+		 * so do the doorbell and its address (hardware, round 3: 0xcac4 stayed 0)
+		 */
+		if (r == SGX544_CR_EVENT_KICK2 || r == SGX_CR_EVENT_KICK || r == SGX_CR_EVENT_KICKER) {
 			core_write(e, 0, r, v);
 			return;
 		}

@@ -19,7 +19,9 @@
  * harness's bare DOUTU to code base 15's offset 0, or pds_words='s words.
  * data0= is EVENT_PDS_DATA0 (1); kick=kick2|timer|none (timer=: the timer
  * starts it, the model's tick at once); wr=OFF:V,... are register writes
- * before the kick. Prints, per run, the probe words that changed, the
+ * before the kick, wr2=OFF:V,... register writes after the first
+ * EDM_POKE_INSNS instructions (after the poke; wr2_ms= is ignored), and
+ * enable= is core 0's EVENT_PDS_ENABLE. Prints, per run, the probe words that changed, the
  * model's error, and the tasks counted. SGXEMU_PROFILE names the part (default
  * a31-mp2); the master's clock writes then enable every core it has, as our
  * kernel's do (pvrsgx_device.c, mp_clocks_on).
@@ -72,6 +74,9 @@ struct edm_params {
 	uint32_t timer;
 	uint32_t wr_off[EDM_MAX_REGS], wr_val[EDM_MAX_REGS];
 	unsigned int nwr;
+	uint32_t wr2_off[EDM_MAX_REGS], wr2_val[EDM_MAX_REGS];
+	unsigned int nwr2;
+	uint32_t enable;
 	uint32_t fill;
 	uint32_t poke_off;
 	uint32_t poke_val;
@@ -96,6 +101,24 @@ static void host_log(void *opaque, const char *line)
 
 static void irq(void *opaque, int level)
 {
+}
+
+/* OFF:V,... into @off and @val; their count */
+static unsigned int parse_regs(char *val, uint32_t *off, uint32_t *v)
+{
+	unsigned int n = 0;
+	char *s2 = NULL;
+
+	for (char *w = strtok_r(val, ",", &s2); w && n < EDM_MAX_REGS; w = strtok_r(NULL, ",", &s2)) {
+		char *c = strchr(w, ':');
+
+		if (!c)
+			continue;
+		*c++ = '\0';
+		off[n] = (uint32_t)strtoul(w, NULL, 0);
+		v[n++] = (uint32_t)strtoul(c, NULL, 0);
+	}
+	return n;
 }
 
 static void run_one(const uint32_t *code, unsigned int n, const struct edm_params *p)
@@ -147,7 +170,7 @@ static void run_one(const uint32_t *code, unsigned int n, const struct edm_param
 		     EDM_AREA_VA / EDM_USE_CODE_BASE_UNIT | EDM_USE_CODE_BASE_DM3);
 	sgxemu_write(e, SGX_CR_EVENT_PDS_BASE, EDM_AREA_VA + p->pds_off);
 	sgxemu_write(e, EDM_CORE0_BANK + SGX_CR_EVENT_PDS_DATA0, p->data0);
-	sgxemu_write(e, EDM_CORE0_BANK + SGX_CR_EVENT_PDS_ENABLE, EDM_DEFAULT_ENABLE);
+	sgxemu_write(e, EDM_CORE0_BANK + SGX_CR_EVENT_PDS_ENABLE, p->enable);
 	for (unsigned int i = 0; i < p->nwr; i++)
 		sgxemu_write(e, p->wr_off[i], p->wr_val[i]);
 	if (p->kick == EDM_KICK_KICK2)
@@ -158,10 +181,12 @@ static void run_one(const uint32_t *code, unsigned int n, const struct edm_param
 		/* the model's time moves to the first tick at once */
 		sgxemu_set_time(e, sgxemu_next_event_ns(e));
 	}
-	if (p->poke) {
+	if (p->poke || p->nwr2)
 		sgxemu_run(e, EDM_POKE_INSNS);
+	if (p->poke)
 		testmem_w32(&m, EDM_PROBE_VA + p->poke_off, p->poke_val);
-	}
+	for (unsigned int i = 0; i < p->nwr2; i++)
+		sgxemu_write(e, p->wr2_off[i], p->wr2_val[i]);
 	sgxemu_run(e, EDM_RUN_INSNS);
 	for (unsigned int i = 0; i < EDM_PROBE_BYTES; i += 4) {
 		uint32_t v = testmem_r32(&m, EDM_PROBE_VA + i);
@@ -184,6 +209,7 @@ int main(int argc, char **argv)
 	static uint32_t code[EDM_MAX_WORDS];
 	static struct edm_params p = {
 		.fill = EDM_DEFAULT_FILL, .pds_off = EDM_EVENT_PDS_OFF, .data0 = EDM_DEFAULT_DATA0,
+		.enable = EDM_DEFAULT_ENABLE,
 	};
 	FILE *f = argc > 1 ? fopen(argv[1], "r") : stdin;
 
@@ -229,19 +255,11 @@ int main(int argc, char **argv)
 			} else if (!strcmp(tok, "timer")) {
 				p.timer = (uint32_t)strtoul(val, NULL, 0);
 			} else if (!strcmp(tok, "wr")) {
-				char *s2 = NULL;
-
-				p.nwr = 0;
-				for (char *w = strtok_r(val, ",", &s2); w && p.nwr < EDM_MAX_REGS;
-				     w = strtok_r(NULL, ",", &s2)) {
-					char *c = strchr(w, ':');
-
-					if (!c)
-						continue;
-					*c++ = '\0';
-					p.wr_off[p.nwr] = (uint32_t)strtoul(w, NULL, 0);
-					p.wr_val[p.nwr++] = (uint32_t)strtoul(c, NULL, 0);
-				}
+				p.nwr = parse_regs(val, p.wr_off, p.wr_val);
+			} else if (!strcmp(tok, "wr2")) {
+				p.nwr2 = parse_regs(val, p.wr2_off, p.wr2_val);
+			} else if (!strcmp(tok, "enable")) {
+				p.enable = (uint32_t)strtoul(val, NULL, 0);
 			} else if (!strcmp(tok, "fill")) {
 				p.fill = (uint32_t)strtoul(val, NULL, 0);
 			} else if (!strcmp(tok, "poke_off")) {

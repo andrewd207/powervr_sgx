@@ -1563,6 +1563,384 @@ static void test_virtual_ldr_reach(void)
 	rig_close(&r);
 }
 
+/* ---- round 3: the doorbell, DOUT selects, emitted DOUTD to sa, emit operands, the timer -----
+ *
+ * Each repeats a tablet result (sgx544-a31.md, "Round 3"). The programs given as { word index,
+ * word } pairs are the probes of tools/edmprobe/src (gen3.sh) on the a31-pdsprobe branch, built
+ * for this layout (AREA 0x10000, PROBE 0x30000); zero words are left out.
+ */
+
+static const uint32_t t_evin12[][2] = {
+	{ 0x000, 0x00030000 }, { 0x001, 0xfc200000 }, { 0x002, 0x2100004b }, { 0x003, 0xfe210000 },
+	{ 0x005, 0xf9200000 }, { 0x006, 0xa0000000 }, { 0x007, 0xf0220000 }, { 0x008, 0xa0000081 },
+	{ 0x009, 0xf0220000 }, { 0x00a, 0xa0000102 }, { 0x00b, 0xf0220000 }, { 0x00c, 0xa0000183 },
+	{ 0x00d, 0xf0220000 }, { 0x00e, 0xa0000204 }, { 0x00f, 0xf0220000 }, { 0x010, 0xa0000285 },
+	{ 0x011, 0xf0220000 }, { 0x012, 0xa0000306 }, { 0x013, 0xf0220000 }, { 0x014, 0xa0000387 },
+	{ 0x015, 0xf0220000 }, { 0x016, 0xa0000408 }, { 0x017, 0xf0220000 }, { 0x018, 0xa0000489 },
+	{ 0x019, 0xf0220000 }, { 0x01a, 0xa000050a }, { 0x01b, 0xf0220000 }, { 0x01c, 0xa000058b },
+	{ 0x01d, 0xf0220000 }, { 0x01e, 0x80000608 }, { 0x01f, 0xf0220000 }, { 0x020, 0x003e0001 },
+	{ 0x021, 0xfc20f110 }, { 0x022, 0x80000681 }, { 0x023, 0xf0220000 }, { 0x025, 0xf9200000 },
+	{ 0x027, 0xfa440700 }, { 0x029, 0xf8040140 }, { 0x080, 0x00030000 }, { 0x081, 0xfc200000 },
+	{ 0x082, 0x002d0001 }, { 0x083, 0xfc218000 }, { 0x084, 0x80000801 }, { 0x085, 0xf0220000 },
+	{ 0x087, 0xf9200000 }, { 0x089, 0xfa440700 }, { 0x08b, 0xf8040140 }, { 0x090, 0x00030000 },
+	{ 0x091, 0xfc200000 }, { 0x092, 0x002d0101 }, { 0x093, 0xfc218000 }, { 0x094, 0x80000801 },
+	{ 0x095, 0xf0220000 }, { 0x097, 0xf9200000 }, { 0x099, 0xfa440700 }, { 0x09b, 0xf8040140 },
+	{ 0x0a0, 0x00030000 }, { 0x0a1, 0xfc200000 }, { 0x0a2, 0x002d0201 }, { 0x0a3, 0xfc218000 },
+	{ 0x0a4, 0x80000801 }, { 0x0a5, 0xf0220000 }, { 0x0a7, 0xf9200000 }, { 0x0a9, 0xfa440700 },
+	{ 0x0ab, 0xf8040140 }, { 0x0b0, 0x00030000 }, { 0x0b1, 0xfc200000 }, { 0x0b2, 0x002d0301 },
+	{ 0x0b3, 0xfc218000 }, { 0x0b4, 0x80000801 }, { 0x0b5, 0xf0220000 }, { 0x0b7, 0xf9200000 },
+	{ 0x0b9, 0xfa440700 }, { 0x0bb, 0xf8040140 }, { 0x0c0, 0x00030000 }, { 0x0c1, 0xfc200000 },
+	{ 0x0c2, 0x002d0401 }, { 0x0c3, 0xfc218000 }, { 0x0c4, 0x80000801 }, { 0x0c5, 0xf0220000 },
+	{ 0x0c7, 0xf9200000 }, { 0x0c9, 0xfa440700 }, { 0x0cb, 0xf8040140 }, { 0x0d0, 0x00030000 },
+	{ 0x0d1, 0xfc200000 }, { 0x0d2, 0x002d0501 }, { 0x0d3, 0xfc218000 }, { 0x0d4, 0x80000801 },
+	{ 0x0d5, 0xf0220000 }, { 0x0d7, 0xf9200000 }, { 0x0d9, 0xfa440700 }, { 0x0db, 0xf8040140 },
+	{ 0x0e0, 0x00030000 }, { 0x0e1, 0xfc200000 }, { 0x0e2, 0x002d0601 }, { 0x0e3, 0xfc218000 },
+	{ 0x0e4, 0x80000801 }, { 0x0e5, 0xf0220000 }, { 0x0e7, 0xf9200000 }, { 0x0e9, 0xfa440700 },
+	{ 0x0eb, 0xf8040140 }, { 0x0f0, 0x00030000 }, { 0x0f1, 0xfc200000 }, { 0x0f2, 0x002d0701 },
+	{ 0x0f3, 0xfc218000 }, { 0x0f4, 0x80000801 }, { 0x0f5, 0xf0220000 }, { 0x0f7, 0xf9200000 },
+	{ 0x0f9, 0xfa440700 }, { 0x0fb, 0xf8040140 },
+};
+static const uint32_t t_evin12_pds[] = {
+	0x0000000f, 0x04000001, 0x00000000, 0x00000100, 0x00000000, 0x00000000, 0x00000200,
+	0x00000300, 0x00000000, 0x00000000, 0x00000400, 0x00000500, 0x00000000, 0x00000000,
+	0x00000600, 0x00000700, 0x00000000, 0x00000000, 0x00000800, 0x00000900, 0x00000000,
+	0x00000000, 0x00000a00, 0x00000b00, 0x07800206, 0x07800706, 0x07841206, 0x07841706,
+	0x07882206, 0x07882706, 0x078c3206, 0x078c3706, 0x07904206, 0x07904706, 0x07945206,
+	0x07945706, 0x07000185, 0xaf000000,
+};
+static const uint32_t t_doutd3[][2] = {
+	{ 0x000, 0x00000900 }, { 0x001, 0xfc200040 }, { 0x002, 0x00401040 }, { 0x003, 0xfc200000 },
+	{ 0x004, 0x00800000 }, { 0x005, 0xfc200000 }, { 0x006, 0x00c00082 }, { 0x007, 0xfb20b188 },
+	{ 0x008, 0x00000900 }, { 0x009, 0xfc200040 }, { 0x00a, 0x00401050 }, { 0x00b, 0xfc200000 },
+	{ 0x00c, 0x00c00082 }, { 0x00d, 0xfb20b108 }, { 0x00f, 0xfa440700 }, { 0x011, 0xf8040140 },
+	{ 0x080, 0x00030000 }, { 0x081, 0xfc200000 }, { 0x082, 0xb0000000 }, { 0x083, 0xf0220000 },
+	{ 0x084, 0xb0000081 }, { 0x085, 0xf0220000 }, { 0x086, 0xb0000102 }, { 0x087, 0xf0220000 },
+	{ 0x088, 0xb0000183 }, { 0x089, 0xf0220000 }, { 0x08a, 0xa0000200 }, { 0x08b, 0xf0220000 },
+	{ 0x08c, 0xa0000281 }, { 0x08d, 0xf0220000 }, { 0x08e, 0xa0000302 }, { 0x08f, 0xf0220000 },
+	{ 0x090, 0xa0000383 }, { 0x091, 0xf0220000 }, { 0x092, 0xb0000404 }, { 0x093, 0xf0220000 },
+	{ 0x094, 0xb0000485 }, { 0x095, 0xf0220000 }, { 0x096, 0xb0000506 }, { 0x097, 0xf0220000 },
+	{ 0x098, 0xb0000587 }, { 0x099, 0xf0220000 }, { 0x09b, 0xf9200000 }, { 0x09d, 0xfa440700 },
+	{ 0x09f, 0xf8040140 }, { 0x0e1, 0xfa440700 }, { 0x0e3, 0xf8040140 }, { 0x100, 0x00010480 },
+	{ 0x101, 0x00000007 }, { 0x102, 0x0000070f }, { 0x103, 0x00000001 }, { 0x104, 0x07000183 },
+	{ 0x105, 0x07000985 }, { 0x106, 0xaf000000 }, { 0x120, 0x5d000030 }, { 0x121, 0x5d000031 },
+	{ 0x122, 0x5d000032 }, { 0x123, 0x5d000033 }, { 0x124, 0x5d000034 }, { 0x125, 0x5d000035 },
+	{ 0x126, 0x5d000036 }, { 0x127, 0x5d000037 }, { 0x142, 0x0000040f }, { 0x143, 0x00000001 },
+	{ 0x144, 0x07000985 }, { 0x145, 0xaf000000 },
+};
+static const uint32_t t_emit6_345[][2] = {
+	{ 0x001, 0xfc200000 }, { 0x002, 0x00200000 }, { 0x003, 0xfc200000 }, { 0x004, 0x00400000 },
+	{ 0x005, 0xfc200000 }, { 0x006, 0x00600000 }, { 0x007, 0xfc200000 }, { 0x008, 0x00800000 },
+	{ 0x009, 0xfc200000 }, { 0x00a, 0x00a00000 }, { 0x00b, 0xfc200000 }, { 0x00c, 0x00c00000 },
+	{ 0x00d, 0xfc200000 }, { 0x00e, 0x00e00000 }, { 0x00f, 0xfc200000 }, { 0x010, 0x01000000 },
+	{ 0x011, 0xfc200000 }, { 0x012, 0x01200000 }, { 0x013, 0xfc200000 }, { 0x014, 0x01400000 },
+	{ 0x015, 0xfc200000 }, { 0x016, 0x02000000 }, { 0x017, 0xfc200000 }, { 0x018, 0x02400000 },
+	{ 0x019, 0xfc200000 }, { 0x01a, 0x02800000 }, { 0x01b, 0xfc200000 }, { 0x01c, 0x00c00900 },
+	{ 0x01d, 0xfc2000c0 }, { 0x01e, 0x01001040 }, { 0x01f, 0xfc200000 }, { 0x020, 0x01500010 },
+	{ 0x021, 0xfc204000 }, { 0x022, 0x00c0c205 }, { 0x023, 0xfb20b108 }, { 0x025, 0xfa440700 },
+	{ 0x027, 0xf8040140 }, { 0x080, 0x00030000 }, { 0x081, 0xfc200000 }, { 0x082, 0xa0000000 },
+	{ 0x083, 0xf0220000 }, { 0x084, 0xa0000081 }, { 0x085, 0xf0220000 }, { 0x086, 0xa0000102 },
+	{ 0x087, 0xf0220000 }, { 0x088, 0xa0000183 }, { 0x089, 0xf0220000 }, { 0x08a, 0x002e0004 },
+	{ 0x08b, 0xfc21b130 }, { 0x08c, 0x80000201 }, { 0x08d, 0xf0220000 }, { 0x08f, 0xf9200000 },
+	{ 0x091, 0xfa440700 }, { 0x093, 0xf8040140 }, { 0x102, 0x0000040f }, { 0x103, 0x00000001 },
+	{ 0x107, 0x00000100 }, { 0x10a, 0x00000200 }, { 0x10b, 0x00000300 }, { 0x10c, 0x07801206 },
+	{ 0x10d, 0x07801706 }, { 0x10e, 0x07842206 }, { 0x10f, 0x07842706 }, { 0x110, 0x07000985 },
+	{ 0x111, 0xaf000000 },
+};
+static const uint32_t t_emit6_012[][2] = {
+	{ 0x001, 0xfc200000 }, { 0x002, 0x00200000 }, { 0x003, 0xfc200000 }, { 0x004, 0x00400000 },
+	{ 0x005, 0xfc200000 }, { 0x006, 0x00600000 }, { 0x007, 0xfc200000 }, { 0x008, 0x00800000 },
+	{ 0x009, 0xfc200000 }, { 0x00a, 0x00a00000 }, { 0x00b, 0xfc200000 }, { 0x00c, 0x00c00000 },
+	{ 0x00d, 0xfc200000 }, { 0x00e, 0x00e00000 }, { 0x00f, 0xfc200000 }, { 0x010, 0x01000000 },
+	{ 0x011, 0xfc200000 }, { 0x012, 0x01200000 }, { 0x013, 0xfc200000 }, { 0x014, 0x01400000 },
+	{ 0x015, 0xfc200000 }, { 0x016, 0x02000000 }, { 0x017, 0xfc200000 }, { 0x018, 0x02400000 },
+	{ 0x019, 0xfc200000 }, { 0x01a, 0x02800000 }, { 0x01b, 0xfc200000 }, { 0x01c, 0x00000900 },
+	{ 0x01d, 0xfc2000c0 }, { 0x01e, 0x00401040 }, { 0x01f, 0xfc200000 }, { 0x020, 0x008d1234 },
+	{ 0x021, 0xfc22a1e0 }, { 0x022, 0x00c00082 }, { 0x023, 0xfb20b108 }, { 0x025, 0xfa440700 },
+	{ 0x027, 0xf8040140 }, { 0x080, 0x00030000 }, { 0x081, 0xfc200000 }, { 0x082, 0xa0000000 },
+	{ 0x083, 0xf0220000 }, { 0x084, 0xa0000081 }, { 0x085, 0xf0220000 }, { 0x086, 0xa0000102 },
+	{ 0x087, 0xf0220000 }, { 0x088, 0xa0000183 }, { 0x089, 0xf0220000 }, { 0x08a, 0x002e0004 },
+	{ 0x08b, 0xfc21b130 }, { 0x08c, 0x80000201 }, { 0x08d, 0xf0220000 }, { 0x08f, 0xf9200000 },
+	{ 0x091, 0xfa440700 }, { 0x093, 0xf8040140 }, { 0x102, 0x0000040f }, { 0x103, 0x00000001 },
+	{ 0x107, 0x00000100 }, { 0x10a, 0x00000200 }, { 0x10b, 0x00000300 }, { 0x10c, 0x07801206 },
+	{ 0x10d, 0x07801706 }, { 0x10e, 0x07842206 }, { 0x10f, 0x07842706 }, { 0x110, 0x07000985 },
+	{ 0x111, 0xaf000000 },
+};
+static const uint32_t t_tack[][2] = {
+	{ 0x000, 0x00030000 }, { 0x001, 0xfc200000 }, { 0x002, 0x21000051 }, { 0x003, 0xfe210000 },
+	{ 0x005, 0xf9200000 }, { 0x006, 0x80000008 }, { 0x007, 0xf0220000 }, { 0x008, 0x003a0001 },
+	{ 0x009, 0xfc21e130 }, { 0x00a, 0x80000081 }, { 0x00b, 0xf0220000 }, { 0x00d, 0xf9200000 },
+	{ 0x00e, 0x00200000 }, { 0x00f, 0xfc208000 }, { 0x011, 0xf8000140 }, { 0x013, 0xf9200000 },
+	{ 0x015, 0xfa440700 }, { 0x017, 0xf8040140 },
+};
+static const uint32_t t_sus_limm[][2] = {
+	{ 0x000, 0x00030000 }, { 0x001, 0xfc200000 }, { 0x002, 0x00200001 }, { 0x003, 0xfc200000 },
+	{ 0x004, 0x0040031e }, { 0x005, 0xfc200000 }, { 0x006, 0x00600077 }, { 0x007, 0xfc200000 },
+	{ 0x008, 0x05800001 }, { 0x009, 0xfc280000 }, { 0x00a, 0x05a0031e }, { 0x00b, 0xfc280000 },
+	{ 0x00c, 0x05c00077 }, { 0x00d, 0xfc280000 }, { 0x00e, 0xb000002c }, { 0x00f, 0xf0220000 },
+	{ 0x010, 0xb00000ad }, { 0x011, 0xf0220000 }, { 0x012, 0xb000012e }, { 0x013, 0xf0220000 },
+	{ 0x014, 0x009e0003 }, { 0x015, 0xfc217120 }, { 0x016, 0x80000184 }, { 0x017, 0xf0220000 },
+	{ 0x019, 0xf9200000 }, { 0x01b, 0xfac80000 }, { 0x01c, 0x009e0004 }, { 0x01d, 0xfc217120 },
+	{ 0x01e, 0x80000204 }, { 0x01f, 0xf0220000 }, { 0x020, 0x2101801e }, { 0x021, 0xfe210000 },
+	{ 0x023, 0xf9200000 }, { 0x024, 0x80000288 }, { 0x025, 0xf0220000 }, { 0x027, 0xf9200000 },
+	{ 0x029, 0xfa440700 }, { 0x02b, 0xf8040140 },
+};
+static const uint32_t t_b04[][2] = {
+	{ 0x000, 0x00030000 }, { 0x001, 0xfc200000 }, { 0x002, 0x21014041 }, { 0x003, 0xfe210000 },
+	{ 0x005, 0xf9200000 }, { 0x006, 0x80000008 }, { 0x007, 0xf0220000 }, { 0x009, 0xf9200000 },
+	{ 0x00a, 0x00240001 }, { 0x00b, 0xfc202180 }, { 0x00d, 0xf8200000 }, { 0x00e, 0x21814041 },
+	{ 0x00f, 0xfe210000 }, { 0x011, 0xf9200000 }, { 0x012, 0x21414041 }, { 0x013, 0xfe210000 },
+	{ 0x015, 0xf9200000 }, { 0x016, 0x8000008c }, { 0x017, 0xf0220000 }, { 0x018, 0x8000010a },
+	{ 0x019, 0xf0220000 }, { 0x01a, 0x0024000f }, { 0x01b, 0xfc202180 }, { 0x01c, 0x80000181 },
+	{ 0x01d, 0xf0220000 }, { 0x01f, 0xf9200000 }, { 0x021, 0xfa440700 }, { 0x023, 0xf8040140 },
+};
+static const uint32_t t_ldh0[][2] = {
+	{ 0x000, 0x00030000 }, { 0x001, 0xfc200000 }, { 0x002, 0x008d0004 }, { 0x003, 0xfc237150 },
+	{ 0x004, 0x00ad0001 }, { 0x005, 0xfc2130a0 }, { 0x006, 0xa0800180 }, { 0x007, 0xe8230001 },
+	{ 0x009, 0xf9200001 }, { 0x00a, 0x80000004 }, { 0x00b, 0xf0220000 }, { 0x00c, 0x80000085 },
+	{ 0x00d, 0xf0220000 }, { 0x00f, 0xf9200000 }, { 0x011, 0xfa440700 }, { 0x013, 0xf8040140 },
+};
+static const uint32_t t_w20[][2] = {
+	{ 0x000, 0x00030000 }, { 0x001, 0xfc200000 }, { 0x002, 0x00300000 }, { 0x003, 0xfc22e160 },
+	{ 0x004, 0x80000081 }, { 0x005, 0xf0220000 }, { 0x007, 0xf9200000 }, { 0x009, 0xfa440700 },
+	{ 0x00b, 0xf8040140 }, { 0x080, 0x00030000 }, { 0x081, 0xfc200000 }, { 0x082, 0x00200000 },
+	{ 0x083, 0xfc208010 }, { 0x084, 0x80000801 }, { 0x085, 0xf0220000 }, { 0x086, 0x80000881 },
+	{ 0x087, 0xf0220000 }, { 0x088, 0x80000901 }, { 0x089, 0xf0220000 }, { 0x08a, 0x80000981 },
+	{ 0x08b, 0xf0220000 }, { 0x08c, 0x80000a01 }, { 0x08d, 0xf0220000 }, { 0x08e, 0x80000a81 },
+	{ 0x08f, 0xf0220000 }, { 0x090, 0x80000b01 }, { 0x091, 0xf0220000 }, { 0x092, 0x80000b81 },
+	{ 0x093, 0xf0220000 }, { 0x094, 0x80000c01 }, { 0x095, 0xf0220000 }, { 0x096, 0x80000c81 },
+	{ 0x097, 0xf0220000 }, { 0x098, 0x80000d01 }, { 0x099, 0xf0220000 }, { 0x09a, 0x80000d81 },
+	{ 0x09b, 0xf0220000 }, { 0x09c, 0x80000e01 }, { 0x09d, 0xf0220000 }, { 0x09e, 0x80000e81 },
+	{ 0x09f, 0xf0220000 }, { 0x0a0, 0x80000f01 }, { 0x0a1, 0xf0220000 }, { 0x0a2, 0x80000f81 },
+	{ 0x0a3, 0xf0220000 }, { 0x0a4, 0x80001001 }, { 0x0a5, 0xf0220000 }, { 0x0a6, 0x80001081 },
+	{ 0x0a7, 0xf0220000 }, { 0x0a8, 0x80001101 }, { 0x0a9, 0xf0220000 }, { 0x0aa, 0x80001181 },
+	{ 0x0ab, 0xf0220000 }, { 0x0ad, 0xf9200000 }, { 0x0af, 0xfa440700 }, { 0x0b1, 0xf8040140 },
+};
+static const uint32_t t_w20_pds[] = {
+	0x00000000, 0x0000040f, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x00000000, 0x07000585, 0xaf000000,
+};
+
+#define T_KICKER_VA		(T_PROBE_VA + 0x1000u)	/* EVENT_KICKER's word */
+#define T_KICKER_UNMAPPED_VA	0x3f000000u	/* as on the tablet (0 is mapped here) */
+#define T_EVIN12_DATA0		6u
+#define T_EVIN12_MARK_DWORD	13
+#define T_EVIN12_MARK_RAW	0x3e3e0001u
+#define T_IN2_DOORBELL_RAW	0x00000040u
+#define T_IN2_DOORBELLS_ONE_RAW	0x00010000u
+#define T_EVIN12_IN2_DWORD	2
+
+static void rig_evin12(struct rig *r, uint32_t enable)
+{
+	rig_open(r, "a31-mp2");
+	rig_edm(r, T_EVIN12_DATA0);
+	PUT_SPARSE(r->mem, T_CODE_VA, t_evin12);
+	put_prog(r->mem, T_EVENT_PDS_VA, t_evin12_pds, sizeof(t_evin12_pds) / 4);
+	sgxemu_write(r->e, T_CORE0_BANK + SGX_CR_EVENT_PDS_ENABLE, enable);
+}
+
+static void evin12_clear(struct rig *r)
+{
+	for (unsigned int i = 0; i <= T_EVIN12_MARK_DWORD; i++)
+		testmem_w32(r->mem, T_PROBE_VA + 4 * i, 0);
+}
+
+static void doorbell(struct rig *r, uint32_t bank)
+{
+	sgxemu_write(r->e, bank + SGX_CR_EVENT_KICK, 0);
+	sgxemu_run(r->e, T_RUN_INSNS);
+}
+
+/*
+ * door, door2, cap: a write of any value to EVENT_KICK (0x0ac8), core 0's bank or bank 0, with
+ * EVENT_KICKER (0x0ac4) at a mapped word starts the event program with in0 0 and in2 0x40 |
+ * the doorbells before it << 16; a KICK2 has that count in in2 too; an unmapped EVENT_KICKER faults
+ * with the PDS's requestor and starts nothing.  The event program's DOUTU pair has b0 of its
+ * second word set: all fourteen stores land.
+ */
+static void test_round3_doorbell(void)
+{
+	struct rig r;
+	uint32_t st;
+
+	rig_evin12(&r, T_EVENT_ENABLE_TIMER);
+	sgxemu_write(r.e, SGX_CR_EVENT_KICKER, T_KICKER_UNMAPPED_VA);
+	doorbell(&r, T_CORE0_BANK);
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 4 * T_EVIN12_MARK_DWORD), 0u, "unmapped: no task");
+	st = sgxemu_read(r.e, T_CORE0_BANK + SGX_CR_BIF_INT_STAT) & SGX_CR_BIF_INT_STAT_FAULT_REQ_MASK;
+	CHECK_EQ(st, BIT(SGX544_BIF_REQ_PDS_SHIFT), "unmapped: the PDS's fault");
+	CHECK_EQ(sgxemu_read(r.e, T_CORE0_BANK + SGX_CR_BIF_FAULT), T_KICKER_UNMAPPED_VA,
+		 "unmapped: the fault address");
+	rig_close(&r);
+
+	rig_evin12(&r, T_EVENT_ENABLE_TIMER);
+	sgxemu_write(r.e, SGX_CR_EVENT_KICKER, T_KICKER_VA);
+	CHECK_EQ(sgxemu_read(r.e, 0xc000 + SGX_CR_EVENT_KICKER), 0u, "bank 0's write: not core 1's");
+	doorbell(&r, T_CORE0_BANK);
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 4 * T_EVIN12_MARK_DWORD), T_EVIN12_MARK_RAW,
+		 "the doorbell's task: all fourteen stores");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA), 0u, "doorbell: in0");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 4 * T_EVIN12_IN2_DWORD), T_IN2_DOORBELL_RAW,
+		 "doorbell: in2");
+	evin12_clear(&r);
+	doorbell(&r, 0);
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 4 * T_EVIN12_IN2_DWORD),
+		 T_IN2_DOORBELL_RAW | T_IN2_DOORBELLS_ONE_RAW, "the second doorbell (bank 0): in2");
+	evin12_clear(&r);
+	kick(&r);
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA), T_IN0_KICK2_RAW, "KICK2 after: in0");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 4 * T_EVIN12_IN2_DWORD), 2 * T_IN2_DOORBELLS_ONE_RAW,
+		 "KICK2 after two doorbells: in2");
+	CHECK(!sgxemu_last_error(r.e)[0], "doorbell: %s", sgxemu_last_error(r.e));
+	rig_close(&r);
+}
+
+/* dsel, dsel2, em2: a DOUT MOVS's first word by b10-11, its second (the limit's b0) by b8-9 */
+static void test_round3_dout_selects(void)
+{
+	static const struct { uint32_t movs; unsigned int worker; } cases[] = {
+		{ 0x07000585, 1 }, { 0x07000d85, 3 }, { 0x07001d85, 7 }, { 0x07040585, 5 },
+		{ 0x07000545, 1 }, { 0x07000d45, 3 }, { 0x07001945, 6 }, { 0x07000145, 0 },
+	};
+	uint32_t p[10];
+	struct rig r;
+	unsigned int n = 0;
+
+	for (unsigned int k = 0; k < 8; k++)
+		p[k] = t_worker(k);
+	p[9] = T_PDS_HALT;
+	for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		p[8] = cases[i].movs;
+		CHECK(event_worker(p, 10, 2) == cases[i].worker + 1, "MOVS 0x%08x: worker %u",
+		      cases[i].movs, cases[i].worker);
+	}
+	/* pair (0, W20) with b10 and b8: the task's second word is W20 (b0 set): twenty stores */
+	rig_open(&r, "a31-mp2");
+	rig_edm(&r, 2);
+	PUT_SPARSE(r.mem, T_CODE_VA, t_w20);
+	put_prog(r.mem, T_EVENT_PDS_VA, t_w20_pds, sizeof(t_w20_pds) / 4);
+	kick(&r);
+	for (unsigned int i = 0; i < 20; i++)
+		n += testmem_r32(r.mem, T_PROBE_VA + 0x40 + 4 * i) != 0;
+	CHECK_EQ(n, 20u, "the b10 task's stores (its second word by b8-9)");
+	rig_close(&r);
+}
+
+#define T_DOUTD3_EMIT_HI_WORD	0x007	/* the first emit's high word: h7 set */
+#define T_DOUTD3_EMIT_HI_NOH7	0xfb20b108u
+#define T_DOUTD3_BLOCK_RAW(i)	(0x5d000030u + (i))	/* case 3's block */
+
+/*
+ * doutd3: with the emit word's h7 the program's DOUTD loads sa, which the next task sees. Its
+ * worker is limited (the second program's DOUTU pair has 0 in its second word): the tablet
+ * stored ten words, sa0-3, pa0-3 and sa4-5; the model stalls at the eleventh.
+ */
+static void test_round3_doutd_sa(bool h7)
+{
+	static const unsigned int sa_dword[] = { 0, 1, 2, 3, 8, 9 };
+	struct rig r;
+
+	rig_open(&r, "a31-mp2");
+	rig_edm(&r, T_EVENT_DATA0_KERNEL);
+	put_launch_pds(r.mem, T_EVENT_PDS_VA, 0);
+	PUT_SPARSE(r.mem, T_CODE_VA, t_doutd3);
+	if (!h7)
+		testmem_w32(r.mem, T_CODE_VA + 4 * T_DOUTD3_EMIT_HI_WORD, T_DOUTD3_EMIT_HI_NOH7);
+	kick(&r);
+	for (unsigned int i = 0; i < sizeof(sa_dword) / sizeof(sa_dword[0]); i++)
+		CHECK(h7 == (testmem_r32(r.mem, T_PROBE_VA + 4 * sa_dword[i]) == T_DOUTD3_BLOCK_RAW(i)),
+		      "sa%u: %s", i, h7 ? "the block in the next task's sa" : "not the block");
+	CHECK(strstr(sgxemu_last_error(r.e), "eleventh"), "doutd3: the limit, %s",
+	      sgxemu_last_error(r.e));
+	rig_close(&r);
+}
+
+/* emit6: the fields count pairs; the third reaches the program as in0 (b0-23) and in2 (b24-31) */
+static void test_round3_emit_operands(void)
+{
+	struct rig r;
+
+	rig_open(&r, "a31-mp2");
+	rig_edm(&r, T_EVENT_DATA0_KERNEL);
+	put_launch_pds(r.mem, T_EVENT_PDS_VA, 0);
+	PUT_SPARSE(r.mem, T_CODE_VA, t_emit6_345);
+	kick(&r);
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA), 0x00100010u, "fields 3 4 5, r10 0x10100010: in0");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 8), 0x10u, "in2");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 16), 0x6e6e0004u, "the worker ran");
+	rig_close(&r);
+
+	rig_open(&r, "a31-mp2");
+	rig_edm(&r, T_EVENT_DATA0_KERNEL);
+	put_launch_pds(r.mem, T_EVENT_PDS_VA, 0);
+	PUT_SPARSE(r.mem, T_CODE_VA, t_emit6_012);
+	kick(&r);
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA), 0x00cd1234u, "fields 0 1 2, r4 0xabcd1234: in0");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 4), 0u, "in1");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 8), 0xabu, "in2");
+	CHECK_EQ(sgxemu_last_error(r.e)[0], 0, "emit6: no error");
+	rig_close(&r);
+}
+
+#define T_TIMER_PERIODS		8
+#define T_TACK_MARK_RAW		0x7a7a0001u
+
+/* tack, tack2, cap: five starts, b29 never acknowledged; then no event task, KICK2's neither */
+static void test_round3_timer(void)
+{
+	struct rig r;
+	uint32_t b10;
+
+	rig_open(&r, "a31-mp2");
+	rig_edm(&r, T_EVENT_DATA0_KERNEL);
+	put_launch_pds(r.mem, T_EVENT_PDS_VA, 0);
+	PUT_SPARSE(r.mem, T_CODE_VA, t_tack);
+	sgxemu_write(r.e, T_CORE0_BANK + SGX_CR_EVENT_PDS_ENABLE, T_EVENT_ENABLE_TIMER);
+	sgxemu_write(r.e, T_CORE0_BANK + SGX_CR_EVENT_TIMER, T_EVENT_TIMER_RAW);
+	for (unsigned int i = 0; i < T_TIMER_PERIODS; i++) {
+		sgxemu_set_time(r.e, sgxemu_next_event_ns(r.e));
+		sgxemu_run(r.e, T_RUN_INSNS);
+	}
+	b10 = sgxemu_read(r.e, T_CORE0_BANK + SGX544_CR_EDM_BUSY_A);
+	CHECK_EQ(b10 & SGX544_CR_EDM_BUSY_A_ENDS_MASK, (uint32_t)SGXEMU_EDM_TIMER_STARTS_MAX,
+		 "five timer tasks");
+	CHECK_EQ(b10 & SGX544_CR_EDM_BUSY_IDLE_RAW, 0u, "0x0b10 b16 clear after them");
+	testmem_w32(r.mem, T_PROBE_VA + 4, 0);
+	kick(&r);
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 4), 0u, "a KICK2 after them starts nothing");
+	rig_close(&r);
+}
+
+#define T_LD_FILL_RAW		0x11223344u
+#define T_LD_SOURCE_DWORD	3
+
+/* sus, b04, ldh0: sa writes in an event task; 0x0b04 b0; the h0 load on DRC 1 */
+static void test_round3_usse(void)
+{
+	struct rig r;
+
+	run_sparse(&r, t_sus_limm, sizeof(t_sus_limm) / sizeof(t_sus_limm[0]));
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA), 0u, "limm sa44 in an event task: not held");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 12), 0x5e5e0003u, "the stores before the suspend");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 16), 0u, "none after");
+	rig_close(&r);
+
+	run_sparse(&r, t_b04, sizeof(t_b04) / sizeof(t_b04[0]));
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA), SGX544_CR_0B04_B0_FLAG, "0x0b04 before the idf");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 4), SGX544_CR_0B04_B0_FLAG, "at once after it");
+	CHECK_EQ(sgxemu_read(r.e, 0xc000 + SGX544_CR_0B04), SGX544_CR_0B04_B0_FLAG, "core 1's, CPU");
+	rig_close(&r);
+
+	rig_open(&r, "a31-mp2");
+	rig_edm(&r, T_EVENT_DATA0_KERNEL);
+	put_launch_pds(r.mem, T_EVENT_PDS_VA, 0);
+	PUT_SPARSE(r.mem, T_CODE_VA, t_ldh0);
+	testmem_w32(r.mem, T_PROBE_VA + 4 * T_LD_SOURCE_DWORD, T_LD_FILL_RAW);
+	kick(&r);
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA), T_LD_FILL_RAW, "ld with h0, wdf on DRC 1");
+	CHECK_EQ(sgxemu_last_error(r.e)[0], 0, "ldh0: no error");
+	rig_close(&r);
+}
+
 int main(void)
 {
 	test_profiles();
@@ -1591,6 +1969,13 @@ int main(void)
 	test_emit_doutd(0);
 	test_emit_doutd(T_DOUTD_CTL_REG4_RAW);
 	test_round2_usse();
+	test_round3_doorbell();
+	test_round3_dout_selects();
+	test_round3_doutd_sa(true);
+	test_round3_doutd_sa(false);
+	test_round3_emit_operands();
+	test_round3_timer();
+	test_round3_usse();
 	test_st_h1();
 	test_region_clear();
 	test_tex();

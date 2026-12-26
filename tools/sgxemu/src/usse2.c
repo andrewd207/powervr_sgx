@@ -124,6 +124,8 @@
  * seen (hardware, sgx544-a31.md "A store with h1"): the model runs it as the plain store.
  */
 #define USSE_LD_CACHE_POS		33
+/* a dword absolute load's h0: its data return counter, DRC 1 (hardware, round 3) */
+#define USSE_LD_DRC_POS			32
 /* the whole words with no fields */
 #define USSE_WORD_FA440700_RAW		0xfa44070000000000ull
 #define USSE_WORD_IDF_PATH0_RAW		0xf820000000000000ull
@@ -197,6 +199,14 @@
 /* emit: lo bits 21-25 name the unit (sgx544_words.h SGX544_EMIT_LO_L_MASK) */
 #define USSE_EMIT_L_LO			21
 #define USSE_EMIT_L_HI			25
+/*
+ * emit.t2 (the PDS start), hardware round 3: its three fields count temporaries in pairs
+ * (the control word in r(2 s0), the program's address >> 4 in r(2 s1), and a word in
+ * r(2 s2) that reaches the program as in0 = its b0-23 and in2 = its b24-31); h7 makes the
+ * program's DOUTD load the core's secondaries
+ */
+#define USSE_EMIT_PAIR_REGS		2
+#define USSE_EMIT_SA_POS		39
 
 /* operand banks, a 10-bit source = num | bank << 7 (sgx2.xml #src) */
 enum usse_bank {
@@ -754,9 +764,11 @@ static void decode(uint64_t w, struct insn *in)
 			return;
 		if (cls == USSE_CLASS_VAL_LD) {
 			in->d = (struct opnd){ B(w, 39) ? BANK_PA : BANK_R, F(w, 21, 27) };
-			if (B(w, 32) || F(w, 0, 6) || F(w, 28, 29) != USSE_BITWISE_IMM_BANK_RAW ||
+			if (F(w, 0, 6) || F(w, 28, 29) != USSE_BITWISE_IMM_BANK_RAW ||
 			    !B(w, 48) || B(w, 54))
 				return;
+			/* model: the load is done at once, whichever counter a wdf waits on */
+			in->drc = B(w, USSE_LD_DRC_POS);
 			in->k = K_LD;
 		} else {
 			in->s2 = src10(F(w, 0, 6), F(w, 28, 29), B(w, 48));
@@ -1171,6 +1183,8 @@ int sgxemu_usse2_format(uint32_t lo, uint32_t hi, char *buf, size_t len)
 			flags_add(fl, sizeof(fl), " moe", 0);
 		if (in.ldcache)
 			flags_add(fl, sizeof(fl), " f2_2", 0);
+		if (in.drc)
+			flags_add(fl, sizeof(fl), " drc=%u", in.drc);
 		if (in.rpt)
 			flags_add(fl, sizeof(fl), " rpt=%u", in.rpt + 1);
 		opnd_text(b, sizeof(b), in.s0);
@@ -1332,6 +1346,9 @@ static bool wr(struct sgxemu *e, struct sgxemu_task *t, struct opnd o, uint32_t 
 		t->dirty |= sgxemu_task_dirty_pa(o.num % USSE_TEMPS);
 		return true;
 	case BANK_SA:
+		/* hardware (round 3): limm and or to sa44-46 in an event task did not hold */
+		if (t->event)
+			return true;
 		e->sa[t->core][o.num % USSE_TEMPS] = v;
 		return true;
 	default:
@@ -1966,11 +1983,22 @@ static bool exec_insn(struct sgxemu *e, struct sgxemu_task *t, uint64_t w, const
 		}
 		if (t->pix)
 			return stall(e, t, "a 3D task's emit.t2");
-		if (!rd(e, t, in.s0, &a) || !rd(e, t, in.s2, &c))
-			return stall(e, t, "emit source bank");
 		if (in.tgt != EMIT_TGT_VAL_T2 || !in.f12 || !in.f13)
 			return stall(e, t, "emit form not modeled (only the PDS start)");
-		sgxemu_edm_emit(e, c << EMIT_PDS_ADDR_SHIFT, a);
+		if (in.s0.bank != BANK_R || in.s1.bank != BANK_R || in.s2.bank != BANK_R)
+			return stall(e, t, "emit.t2 operand bank (only temporaries, in pairs)");
+		{
+			uint32_t third;
+			struct opnd o0 = in.s0, o1 = in.s1, o2 = in.s2;
+
+			o0.num *= USSE_EMIT_PAIR_REGS;
+			o1.num *= USSE_EMIT_PAIR_REGS;
+			o2.num *= USSE_EMIT_PAIR_REGS;
+			if (!rd(e, t, o0, &a) || !rd(e, t, o1, &c) || !rd(e, t, o2, &third))
+				return stall(e, t, "emit source bank");
+			sgxemu_edm_emit(e, c << EMIT_PDS_ADDR_SHIFT, a, third,
+					B(w, USSE_EMIT_SA_POS) ? SGXEMU_PDS_RUN_SA_FLAG : 0);
+		}
 		if (in.end)
 			return false;
 		break;

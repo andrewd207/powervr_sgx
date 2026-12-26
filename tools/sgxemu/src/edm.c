@@ -12,8 +12,16 @@
  *   leaves the EDM starting no further event task until a reset (hardware,
  *   sgx544-a31.md "One event task per reset without fa440700").
  * - One task runs at a time (model: the EDM's tasks don't overlap).
- * - The SGX545 and SGX530 start the event program on EVENT_KICK instead, and
- *   have neither the limit nor the fa440700 rule (UKERNEL.md section 3).
+ * - The doorbell (a write of any value to EVENT_KICK, 0x0ac8, in core 0's bank or bank 0)
+ *   reads the word at EVENT_KICKER's address through the PDS's requestor and starts the
+ *   event program with in0 0 and in2 b6 set; in2 b16 up count the doorbells before it
+ *   since the reset, in every start (hardware, round 3). An unmapped EVENT_KICKER faults
+ *   and starts nothing.
+ * - The event timer starts the event program each period whatever EVENT_STATUS b29 holds,
+ *   five times after a reset; after that the EDM starts no event task at all until the
+ *   next reset (hardware, round 3: why is not known).
+ * - The SGX545 and SGX530 start the event program on EVENT_KICK's NOW bit, and have
+ *   neither the limit nor the fa440700 rule (UKERNEL.md section 3).
  */
 #include "sgxemu_int.h"
 
@@ -24,11 +32,16 @@ uint32_t sgxemu_code_base(struct sgxemu *e, unsigned int core, unsigned int idx)
 	return (v & e->p->code_base_addr_mask) << e->p->code_base_unit_shift;
 }
 
-/* @in0: the cause (SGXEMU_PDS_IN0_RAW_*); the timer's start has EVENT_TIMER in in4 */
-static void start_event(struct sgxemu *e, unsigned int core, uint32_t in0)
+/*
+ * @in0: the cause (SGXEMU_PDS_IN0_RAW_*); @in2: the doorbell's flag and count; the timer's
+ * start has EVENT_TIMER in in4
+ */
+static void start_event(struct sgxemu *e, unsigned int core, uint32_t in0, uint32_t in2)
 {
 	uint32_t base = e->core[core].w[SGX_CR_EVENT_PDS_BASE / 4];
 	uint32_t in[SGXEMU_PDS_EVENT_INPUTS] = { in0 };
+
+	in[SGXEMU_PDS_IN_DOORBELL] = in2;
 
 	if (e->p->event_pds_offset)
 		base += e->core[core].w[SGX_CR_PDS_EXEC_BASE / 4];
@@ -40,11 +53,11 @@ static void start_event(struct sgxemu *e, unsigned int core, uint32_t in0)
 		    core, base, in0, e->core[core].w[SGX_CR_EVENT_STATUS / 4],
 		    e->core[core].w[SGX_CR_EVENT_STATUS2 / 4]);
 	/* the ten-operation limit is the SGX544's (UKERNEL.md "The SGX544"); pds.c applies it */
-	if (sgxemu_pds_run(e, core, base, true, -1, in) == 0 && !e->task_live)
+	if (sgxemu_pds_run(e, core, base, true, -1, in, 0) == 0 && !e->task_live)
 		sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "event PDS started nothing");
 }
 
-void sgxemu_edm_kick(struct sgxemu *e, unsigned int core, uint32_t in0)
+static void kick(struct sgxemu *e, unsigned int core, uint32_t in0, uint32_t in2)
 {
 	if (core) {
 		/* only core 0's EDM was seen to start tasks */
@@ -56,12 +69,61 @@ void sgxemu_edm_kick(struct sgxemu *e, unsigned int core, uint32_t in0)
 		return;
 	}
 	if (e->task_live || e->emit_n > e->emit_held) {
-		if (e->event_pending < SGXEMU_TASK_QUEUE)
+		if (e->event_pending < SGXEMU_TASK_QUEUE) {
 			e->event_pending_in0[e->event_pending] = in0;
+			e->event_pending_in2[e->event_pending] = in2;
+		}
 		e->event_pending++;
 		return;
 	}
-	start_event(e, core, in0);
+	start_event(e, core, in0, in2);
+}
+
+void sgxemu_edm_kick(struct sgxemu *e, unsigned int core, uint32_t in0)
+{
+	kick(e, core, in0, FIELD_PREP(SGXEMU_PDS_IN2_DOORBELLS_MASK, e->doorbells));
+}
+
+void sgxemu_edm_doorbell(struct sgxemu *e, unsigned int core)
+{
+	uint32_t va = e->core[core].w[SGX_CR_EVENT_KICKER / 4], in2;
+	uint8_t b[4];
+
+	if (core) {
+		/* hardware: core 1's doorbell runs core 1's own event program (not modelled) */
+		sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "doorbell on core %u: ignored", core);
+		return;
+	}
+	/* the word is read (an unmapped address faults with the PDS's requestor); its value
+	 * reaches none of the inputs */
+	if (sgxemu_mmu_read(e, core, SGXEMU_REQ_EDM, SGX544_BIF_REQ_PDS_SHIFT, va, b, sizeof(b))) {
+		sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "doorbell: EVENT_KICKER 0x%08x faulted", va);
+		return;
+	}
+	in2 = SGXEMU_PDS_IN2_DOORBELL_FLAG | FIELD_PREP(SGXEMU_PDS_IN2_DOORBELLS_MASK, e->doorbells);
+	e->doorbells++;
+	sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "doorbell %u", e->doorbells);
+	kick(e, core, 0, in2);
+}
+
+void sgxemu_edm_timer(struct sgxemu *e, unsigned int core)
+{
+	uint32_t en = e->core[0].w[SGX_CR_EVENT_PDS_ENABLE / 4];
+
+	/* core 0's enable (hardware) or, as sgxemu_edm_event() has it, the master's (model) */
+	if (e->p->master)
+		en |= e->master.w[SGX_CR_EVENT_PDS_ENABLE / 4];
+	if (core || !(en & SGX_CR_EVENT_STATUS_TIMER_FLAG))
+		return;
+	if (e->timer_starts >= SGXEMU_EDM_TIMER_STARTS_MAX) {
+		if (!e->edm_wedged)
+			sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG,
+				    "event timer: past its five starts, the EDM takes no event");
+		e->edm_wedged = true;
+		return;
+	}
+	e->timer_starts++;
+	sgxemu_edm_kick(e, 0, SGXEMU_PDS_IN0_RAW_TIMER);
 }
 
 /*
@@ -84,7 +146,8 @@ void sgxemu_edm_event(struct sgxemu *e, unsigned int core, uint32_t bits, uint32
 	sgxemu_edm_kick(e, 0, (on & SGX_CR_EVENT_STATUS_TIMER_FLAG) ? SGXEMU_PDS_IN0_RAW_TIMER : 0);
 }
 
-void sgxemu_edm_emit(struct sgxemu *e, uint32_t pds_addr, uint32_t ctrl)
+void sgxemu_edm_emit(struct sgxemu *e, uint32_t pds_addr, uint32_t ctrl, uint32_t in,
+		     unsigned int flags)
 {
 	if (e->emit_n >= SGXEMU_TASK_QUEUE) {
 		sgxemu_fail(e, "emit queue full (%u)", SGXEMU_TASK_QUEUE);
@@ -92,6 +155,8 @@ void sgxemu_edm_emit(struct sgxemu *e, uint32_t pds_addr, uint32_t ctrl)
 	}
 	e->emit_queue[e->emit_n] = pds_addr;
 	e->emit_ctrl[e->emit_n] = ctrl;
+	e->emit_in[e->emit_n] = in;
+	e->emit_flags[e->emit_n] = flags;
 	e->emit_n++;
 	if (e->task.event)
 		e->emit_held++;
@@ -135,24 +200,32 @@ void sgxemu_edm_task_end(struct sgxemu *e)
 bool sgxemu_edm_next(struct sgxemu *e)
 {
 	if (e->emit_n > e->emit_held) {
-		uint32_t a = e->emit_queue[0], ctrl = e->emit_ctrl[0];
+		uint32_t a = e->emit_queue[0], ctrl = e->emit_ctrl[0], in[SGXEMU_PDS_EVENT_INPUTS] = { 0 };
+		unsigned int flags = e->emit_flags[0];
 
+		/* hardware: the emit's third operand reaches its program as in0 and in2 */
+		in[0] = FIELD_GET(SGXEMU_PDS_EMIT_IN0_MASK, e->emit_in[0]);
+		in[SGXEMU_PDS_IN_EMIT_HIGH] = FIELD_GET(SGXEMU_PDS_EMIT_IN2_MASK, e->emit_in[0]);
 		e->emit_n--;
 		for (unsigned int i = 0; i < e->emit_n; i++) {
 			e->emit_queue[i] = e->emit_queue[i + 1];
 			e->emit_ctrl[i] = e->emit_ctrl[i + 1];
+			e->emit_in[i] = e->emit_in[i + 1];
+			e->emit_flags[i] = e->emit_flags[i + 1];
 		}
 		e->stats.emitted_tasks++;
-		sgxemu_pds_run(e, 0, a, false, (int)sgxemu_usse_emit_data_words(ctrl), NULL);
+		sgxemu_pds_run(e, 0, a, false, (int)sgxemu_usse_emit_data_words(ctrl), in, flags);
 		return true;
 	}
 	if (e->event_pending && !e->edm_wedged) {
-		uint32_t in0 = e->event_pending_in0[0];
+		uint32_t in0 = e->event_pending_in0[0], in2 = e->event_pending_in2[0];
 
 		e->event_pending--;
-		for (unsigned int i = 0; i < e->event_pending && i + 1 < SGXEMU_TASK_QUEUE; i++)
+		for (unsigned int i = 0; i < e->event_pending && i + 1 < SGXEMU_TASK_QUEUE; i++) {
 			e->event_pending_in0[i] = e->event_pending_in0[i + 1];
-		start_event(e, 0, in0);
+			e->event_pending_in2[i] = e->event_pending_in2[i + 1];
+		}
+		start_event(e, 0, in0, in2);
 		return true;
 	}
 	return false;

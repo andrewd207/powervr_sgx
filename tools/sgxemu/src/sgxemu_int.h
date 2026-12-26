@@ -279,8 +279,13 @@ struct sgxemu {
 	bool edm_running;
 	unsigned int event_pending;	/* event tasks asked for while one ran */
 	uint32_t event_pending_in0[SGXEMU_TASK_QUEUE];	/* their causes, oldest first */
+	uint32_t event_pending_in2[SGXEMU_TASK_QUEUE];	/* and their in2 (the doorbell's) */
+	uint32_t doorbells;		/* EVENT_KICK writes since the reset (in2 b16 up) */
+	unsigned int timer_starts;	/* the event timer's starts since the reset */
 	uint32_t emit_queue[SGXEMU_TASK_QUEUE];
 	uint32_t emit_ctrl[SGXEMU_TASK_QUEUE];
+	uint32_t emit_in[SGXEMU_TASK_QUEUE];		/* the emit's third operand */
+	unsigned int emit_flags[SGXEMU_TASK_QUEUE];	/* SGXEMU_PDS_RUN_* */
 	unsigned int emit_n;
 	unsigned int emit_held;		/* of those, the live event task's: they start only if it ends with fa440700 */
 	struct sgxemu_task task;
@@ -346,8 +351,22 @@ int sgxemu_mmu_walk(struct sgxemu *e, unsigned int core, enum sgxemu_req req, ui
 #define SGXEMU_PDS_IN0_RAW_TIMER	0x00000002u
 /* the timer's start: EVENT_TIMER (its run flag and count) in in4 */
 #define SGXEMU_PDS_IN_TIMER		4
+/* in2: b6 on a doorbell's start, b16 up the doorbells before it since the reset (round 3) */
+#define SGXEMU_PDS_IN_DOORBELL		2
+#define SGXEMU_PDS_IN2_DOORBELL_SHIFT	6
+#define SGXEMU_PDS_IN2_DOORBELL_FLAG	BIT(SGXEMU_PDS_IN2_DOORBELL_SHIFT)
+#define SGXEMU_PDS_IN2_DOORBELLS_MASK	GENMASK(31, 16)
+/* the event timer starts the event program this many times after a reset (round 3) */
+#define SGXEMU_EDM_TIMER_STARTS_MAX	5
+/* an emitted program's own inputs from its emit's third operand (hardware, round 3) */
+#define SGXEMU_PDS_EMIT_IN0_MASK	GENMASK(23, 0)
+#define SGXEMU_PDS_EMIT_IN2_MASK	GENMASK(31, 24)
+#define SGXEMU_PDS_IN_EMIT_HIGH		2
+/* @flags: SGXEMU_PDS_RUN_SA_FLAG, the emit's h7: its DOUTD loads the core's secondaries */
+#define SGXEMU_PDS_RUN_SA_SHIFT		0
+#define SGXEMU_PDS_RUN_SA_FLAG		BIT(SGXEMU_PDS_RUN_SA_SHIFT)
 int sgxemu_pds_run(struct sgxemu *e, unsigned int core, uint32_t addr, bool event, int data_words,
-		   const uint32_t in[SGXEMU_PDS_EVENT_INPUTS]);
+		   const uint32_t in[SGXEMU_PDS_EVENT_INPUTS], unsigned int flags);
 /* where a program's code starts when nothing says (pds.c's heuristic), or -1 */
 int sgxemu_pds_code_start(const uint32_t *w, unsigned int n);
 /* a DOUTU word 0's code offset from its base, in bytes */
@@ -501,8 +520,13 @@ bool sgxemu_mmu_bypassed(struct sgxemu *e, unsigned int core);
 /* edm.c */
 /* @in0: the cause, SGXEMU_PDS_IN0_RAW_* (0 for an event the model knows no input of) */
 void sgxemu_edm_kick(struct sgxemu *e, unsigned int core, uint32_t in0);
+/* EVENT_KICK written on @core (the doorbell); the event timer's period on @core */
+void sgxemu_edm_doorbell(struct sgxemu *e, unsigned int core);
+void sgxemu_edm_timer(struct sgxemu *e, unsigned int core);
 void sgxemu_edm_event(struct sgxemu *e, unsigned int core, uint32_t bits, uint32_t master_bits);
-void sgxemu_edm_emit(struct sgxemu *e, uint32_t pds_addr, uint32_t ctrl);
+/* @in: the emit's third operand; @flags: SGXEMU_PDS_RUN_* for its program */
+void sgxemu_edm_emit(struct sgxemu *e, uint32_t pds_addr, uint32_t ctrl, uint32_t in,
+		     unsigned int flags);
 void sgxemu_edm_task_end(struct sgxemu *e);
 /* start the next waiting task, if any; false if none */
 bool sgxemu_edm_next(struct sgxemu *e);

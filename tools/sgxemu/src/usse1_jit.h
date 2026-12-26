@@ -19,8 +19,11 @@
 
 struct usse1_jit_word {
 	uint64_t w;
+	bool moe;				/* it changes the MOE state (sgxemu_usse1_writes_moe()) */
 	struct sgxemu_usse1_jit_form f;		/* usse1.c's decode of it */
 };
+
+struct jit_x86_op;
 
 /* @d made for word @w: true if the cache has a handler of its own for it */
 bool usse1_jit_decode(const struct sgxemu *e, uint64_t w, struct usse1_jit_word *d);
@@ -28,5 +31,11 @@ bool usse1_jit_decode(const struct sgxemu *e, uint64_t w, struct usse1_jit_word 
 bool usse1_jit_run_base(struct sgxemu *e, struct sgxemu_task *t, const struct usse1_jit_word *d);
 /* the cache's own handler for it: what the interpreter's run does, nothing else */
 bool usse1_jit_run_own(struct sgxemu *e, struct sgxemu_task *t, const struct usse1_jit_word *d);
+/*
+ * SGXEMU_JIT=2: the word as the x86-64 back end's own op (usse2_jit_x86.h), its operands
+ * resolved for task @t's MOE state; false if it has none (the back end calls its handler).
+ */
+bool usse1_jit_x86_op(const struct usse1_jit_word *d, const struct sgxemu_task *t,
+		      struct jit_x86_op *op);
 
 #endif /* SGXEMU_USSE1_JIT_H */

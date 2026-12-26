@@ -4,8 +4,10 @@
 /*
  * The code cache's x86-64 back end (usse2_jit_x86.h). The functions it writes keep the
  * device in rbx, the task in r12 and the task's core's row of secondary attributes in
- * r13, and use eax and ecx for the values. Only integer instructions are written: the
- * float words are calls of their handlers, so no float is ever computed differently.
+ * r13, and use eax, ecx and edx for the values. Only integer instructions are written:
+ * the float words are calls of their handlers, so no float is ever computed differently.
+ * A USSE1 word's operands come resolved for the MOE state in the function's guard
+ * (usse2_jit_x86.h); its words keep the task's history ring as usse1.c's exec() does.
  */
 #include <stddef.h>
 #include <string.h>
@@ -25,6 +27,14 @@
 #define X86_OP_BYTES_MAX	64u
 #define X86_COUNT_BYTES		32u	/* count(): its two adds, before a call or at the end */
 #define X86_FRAME_BYTES		(64u + X86_COUNT_BYTES)
+/* the guard (two compares of 8 bytes at most) and its exit */
+#define X86_GUARD_BYTES		96u
+/* hist_flush(): the counter's add and its time words, and the ring's last entries */
+#define X86_HIST_ENTRY_BYTES	40u
+#define X86_HIST_BYTES		(64u + X86_HIST_ENTRY_BYTES * X86_HIST_ENTRIES)
+/* usse1.c's history ring (sgxemu_int.h hist_pc, hist_w) */
+#define X86_HIST_ENTRIES	(sizeof(((struct sgxemu_task *)0)->hist_pc) / sizeof(uint32_t))
+#define X86_HIST_MASK		(X86_HIST_ENTRIES - 1)
 
 /* the register numbers in ModRM's fields */
 #define X86_EAX			0u
@@ -32,6 +42,7 @@
 #define X86_EBX			3u
 #define X86_R12			4u	/* with REX.B: its rm 100 needs a SIB byte */
 #define X86_R13			5u	/* with REX.B: rm 101 at mod 10 is [r13 + disp32] */
+#define X86_EDX			2u
 
 #define X86_REX			0x40u
 #define X86_REX_W_FLAG		BIT(3)
@@ -82,6 +93,20 @@
 #define X86_OP_JE_REL32		0x84u	/* after the escape */
 #define X86_OP_JNE_REL32	0x85u
 #define X86_SIB_RAX_RBX_VAL	0x03u	/* index rax, scale 1, base rbx */
+#define X86_SIB_SCALE_SHIFT	6
+#define X86_SIB_SCALE4_VAL	2u
+#define X86_SIB_SCALE8_VAL	3u
+#define X86_SIB_INDEX_SHIFT	3
+#define X86_OP_GRP1_IMM8	0x83u	/* /4 and r/m32, imm8 */
+#define X86_GRP1_AND		4u
+#define X86_OP_CMP_EAX_IMM	0x3du
+#define X86_OP_CMP_STORE	0x39u	/* cmp r/m, r */
+#define X86_OP_GRP2_CL		0xd3u	/* rol, shl, shr, sar r/m32 by cl */
+#define X86_OP_CMOVAE		0x43u	/* after the escape */
+#define X86_OP_CMOVA		0x47u
+#define X86_OP_XOR_REG		0x31u
+#define X86_OP_TEST_R8		0x84u	/* test r/m8, r8 */
+#define X86_SHIFT_COUNT_MAX	31u
 #define X86_RDI			7u
 #define X86_RSI			6u
 #define X86_RDX			2u
@@ -92,6 +117,8 @@
 
 /* the banks' sizes in registers */
 #define X86_REGS		128u
+/* a USSE1 task's internal registers, i0-i3 */
+#define X86_U1_IREGS		(sizeof(((struct sgxemu_task *)0)->i) / sizeof(uint32_t))
 #define X86_INSN_BYTES		8u
 /* pred3 numbers up to this one test a flag set, the later ones a flag clear */
 #define X86_PRED_LAST_PLAIN	4u
@@ -154,6 +181,10 @@ static void opnd_at(const struct jit_x86_opnd *d, unsigned int i, unsigned int *
 		*base = X86_R12;
 		*off = offsetof(struct sgxemu_task, pa) + 4 * ((d->num + i) % X86_REGS);
 		return;
+	case JIT_X86_BANK_I:
+		*base = X86_R12;
+		*off = offsetof(struct sgxemu_task, i) + 4 * ((d->num + i) % X86_U1_IREGS);
+		return;
 	default:	/* sa */
 		*base = X86_R13;
 		*off = 4 * ((d->num + i) % X86_REGS);
@@ -192,6 +223,9 @@ static void mark_dirty(struct x86_emit *o, const struct jit_x86_opnd *d, unsigne
 		bit = sgxemu_task_dirty_o((d->num + i) % SGXEMU_USSE_OUTPUTS);
 		if (!bit)
 			return;
+		break;
+	case JIT_X86_BANK_I:
+		bit = SGXEMU_TASK_DIRTY_IV_FLAG;
 		break;
 	default:
 		return;
@@ -324,6 +358,155 @@ static void op_reg(struct x86_emit *o, unsigned int bw)
 	b1(o, X86_MOD_REG_VAL | X86_ECX << X86_MODRM_REG_SHIFT | X86_EAX);
 }
 
+/* eax = eax shifted or rotated by ecx, as usse1.c's bitwise_op(): shl and shr by 32 or more
+ * give 0, asr by more than 31 shifts 31, rol takes the count modulo 32 */
+static void op_shift_reg(struct x86_emit *o, unsigned int bw)
+{
+	unsigned int grp;
+
+	switch (bw) {
+	case JIT_X86_ASR:
+		/* mov edx, 31; cmp ecx, edx; cmova ecx, edx */
+		b1(o, X86_OP_MOV_IMM_EAX + X86_EDX);
+		b4(o, X86_SHIFT_COUNT_MAX);
+		b1(o, X86_OP_CMP_STORE);
+		b1(o, X86_MOD_REG_VAL | X86_EDX << X86_MODRM_REG_SHIFT | X86_ECX);
+		b1(o, X86_OP_ESCAPE);
+		b1(o, X86_OP_CMOVA);
+		b1(o, X86_MOD_REG_VAL | X86_ECX << X86_MODRM_REG_SHIFT | X86_EDX);
+		grp = X86_GRP2_SAR;
+		break;
+	case JIT_X86_ROL:
+		grp = X86_GRP2_ROL;
+		break;
+	default:
+		grp = bw == JIT_X86_SHL ? X86_GRP2_SHL : X86_GRP2_SHR;
+		break;
+	}
+	b1(o, X86_OP_GRP2_CL);
+	b1(o, X86_MOD_REG_VAL | grp << X86_MODRM_REG_SHIFT | X86_EAX);
+	if (bw != JIT_X86_SHL && bw != JIT_X86_SHR)
+		return;
+	/* xor edx, edx; cmp ecx, 32; cmovae eax, edx */
+	b1(o, X86_OP_XOR_REG);
+	b1(o, X86_MOD_REG_VAL | X86_EDX << X86_MODRM_REG_SHIFT | X86_EDX);
+	b1(o, X86_OP_GRP1_IMM8);
+	b1(o, X86_MOD_REG_VAL | X86_GRP1_CMP << X86_MODRM_REG_SHIFT | X86_ECX);
+	b1(o, X86_SHIFT_BITS);
+	b1(o, X86_OP_ESCAPE);
+	b1(o, X86_OP_CMOVAE);
+	b1(o, X86_MOD_REG_VAL | X86_EAX << X86_MODRM_REG_SHIFT | X86_EDX);
+}
+
+/* the USSE1 words run since the last flush: their pcs and words, for the history ring */
+struct x86_hist {
+	unsigned int n;
+	uint32_t four, samples, scalar;	/* their time flags, summed */
+	uint32_t pc[X86_HIST_ENTRIES];	/* the last ones, in a ring of the same size */
+	uint64_t w[X86_HIST_ENTRIES];
+};
+
+static void hist_add(struct x86_hist *h, uint32_t pc, const struct jit_x86_op *op)
+{
+	h->pc[h->n & X86_HIST_MASK] = pc;
+	h->w[h->n & X86_HIST_MASK] = op->w;
+	h->n++;
+	h->four += (op->tflags >> SGXEMU_TIME_WORD_FOUR_LANE_SHIFT) & 1u;
+	h->samples += (op->tflags >> SGXEMU_TIME_WORD_SAMPLE_SHIFT) & 1u;
+	h->scalar += (op->tflags >> SGXEMU_TIME_WORD_SCALAR_SHIFT) & 1u;
+}
+
+static void add_task(struct x86_emit *o, size_t off, uint32_t v)
+{
+	if (!v)
+		return;
+	mem_op(o, 0, X86_OP_GRP1_IMM32, X86_GRP1_ADD, X86_R12, (uint32_t)off);
+	b4(o, v);
+}
+
+/*
+ * What exec() keeps for the USSE1 words since the last flush, before a call or the end:
+ * the time words' flags (count() adds the words), and the history ring's entries, of
+ * which only the last X86_HIST_ENTRIES can still be there.
+ */
+static void hist_flush(struct x86_emit *o, struct x86_hist *h)
+{
+	unsigned int first = h->n > X86_HIST_ENTRIES ? h->n - X86_HIST_ENTRIES : 0;
+
+	if (!h->n)
+		return;
+	add_task(o, offsetof(struct sgxemu_task, time.four_lane), h->four);
+	add_task(o, offsetof(struct sgxemu_task, time.samples), h->samples);
+	add_task(o, offsetof(struct sgxemu_task, time.scalar), h->scalar);
+	/* eax = hist_n */
+	mem_op(o, 0, X86_OP_MOV_LOAD, X86_EAX, X86_R12, offsetof(struct sgxemu_task, hist_n));
+	for (unsigned int k = first; k < h->n; k++) {
+		/* lea ecx, [rax + k]; and ecx, 7 */
+		b1(o, X86_OP_LEA);
+		b1(o, X86_MOD_DISP32_VAL | X86_ECX << X86_MODRM_REG_SHIFT | X86_EAX);
+		b4(o, k);
+		b1(o, X86_OP_GRP1_IMM8);
+		b1(o, X86_MOD_REG_VAL | X86_GRP1_AND << X86_MODRM_REG_SHIFT | X86_ECX);
+		b1(o, X86_HIST_MASK);
+		/* mov dword [r12 + rcx * 4 + hist_pc], pc */
+		b1(o, X86_REX | X86_REX_B_FLAG);
+		b1(o, X86_OP_MOV_IMM_RM);
+		b1(o, X86_MOD_DISP32_VAL | X86_RM_SIB);
+		b1(o, X86_SIB_SCALE4_VAL << X86_SIB_SCALE_SHIFT | X86_ECX << X86_SIB_INDEX_SHIFT | X86_R12);
+		b4(o, offsetof(struct sgxemu_task, hist_pc));
+		b4(o, h->pc[k & X86_HIST_MASK]);
+		/* mov rdx, w; mov [r12 + rcx * 8 + hist_w], rdx */
+		b1(o, X86_REX | X86_REX_W_FLAG);
+		b1(o, X86_OP_MOV_IMM64 + X86_EDX);
+		b8(o, h->w[k & X86_HIST_MASK]);
+		b1(o, X86_REX | X86_REX_W_FLAG | X86_REX_B_FLAG);
+		b1(o, X86_OP_MOV_STORE);
+		b1(o, X86_MOD_DISP32_VAL | X86_EDX << X86_MODRM_REG_SHIFT | X86_RM_SIB);
+		b1(o, X86_SIB_SCALE8_VAL << X86_SIB_SCALE_SHIFT | X86_ECX << X86_SIB_INDEX_SHIFT | X86_R12);
+		b4(o, offsetof(struct sgxemu_task, hist_w));
+	}
+	add_task(o, offsetof(struct sgxemu_task, hist_n), h->n);
+	memset(h, 0, sizeof(*h));
+}
+
+/* the lanes of a USSE1 mov or bitwise word */
+static void u1_alu(struct x86_emit *o, const struct jit_x86_op *op)
+{
+	for (unsigned int i = 0; i < op->lanes; i++) {
+		const struct jit_x86_lane *l = &op->lane[i];
+
+		load(o, X86_EAX, &l->s1, 0);
+		if (op->bw == JIT_X86_MOV) {
+			/* nothing more */
+		} else if (l->s2.bank == JIT_X86_BANK_IMM) {
+			/* an immediate s2 comes inverted already */
+			op_imm(o, op->bw, l->s2.num);
+		} else {
+			load(o, X86_ECX, &l->s2, 0);
+			if (op->inv) {
+				b1(o, X86_OP_GRP3);
+				b1(o, X86_MOD_REG_VAL | X86_GRP3_NOT << X86_MODRM_REG_SHIFT | X86_ECX);
+			}
+			if (op->bw <= JIT_X86_XOR)
+				op_reg(o, op->bw);
+			else
+				op_shift_reg(o, op->bw);
+		}
+		store_eax(o, &l->d, 0);
+	}
+}
+
+/* eax = the task's code base + @off; then the task's word at @dst = eax */
+static void code_base_plus(struct x86_emit *o, uint32_t off, size_t dst)
+{
+	mem_op(o, 0, X86_OP_MOV_LOAD, X86_EAX, X86_R12, offsetof(struct sgxemu_task, code_base));
+	/* add eax, imm32 */
+	b1(o, X86_OP_GRP1_IMM32);
+	b1(o, X86_MOD_REG_VAL | X86_GRP1_ADD << X86_MODRM_REG_SHIFT | X86_EAX);
+	b4(o, off);
+	mem_op(o, 0, X86_OP_MOV_STORE, X86_EAX, X86_R12, (uint32_t)dst);
+}
+
 static bool translatable(const struct jit_x86_op *op)
 {
 	if (op->kind != JIT_X86_BITWISE)
@@ -334,11 +517,59 @@ static bool translatable(const struct jit_x86_op *op)
 
 static size_t op_bytes(const struct jit_x86_op *op)
 {
+	if (op->kind == JIT_X86_U1_ALU)
+		return X86_OP_BYTES_MAX * (op->lanes + 1u);
 	return X86_OP_BYTES_MAX * (op->kind == JIT_X86_BITWISE ? op->rpt + 1u : 1u);
 }
 
+/* the guard: jump to the function's exit (patched later) where the task's bytes differ */
+static void guard(struct x86_emit *o, const struct jit_x86_guard *g, uint8_t **fail, unsigned int *nfail)
+{
+	for (uint32_t at = 0; at < g->len; ) {
+		uint64_t k8;
+		uint32_t k4;
+
+		if (g->len - at >= sizeof(k8)) {
+			/* mov rax, [r12 + off]; mov rcx, key; cmp rax, rcx */
+			memcpy(&k8, g->key + at, sizeof(k8));
+			mem_op(o, X86_REX_W_FLAG, X86_OP_MOV_LOAD, X86_EAX, X86_R12, g->off + at);
+			b1(o, X86_REX | X86_REX_W_FLAG);
+			b1(o, X86_OP_MOV_IMM64 + X86_ECX);
+			b8(o, k8);
+			b1(o, X86_REX | X86_REX_W_FLAG);
+			b1(o, X86_OP_CMP_STORE);
+			b1(o, X86_MOD_REG_VAL | X86_ECX << X86_MODRM_REG_SHIFT | X86_EAX);
+			at += sizeof(k8);
+		} else {
+			/* mov eax, [r12 + off]; cmp eax, key */
+			memcpy(&k4, g->key + at, sizeof(k4));
+			mem_op(o, 0, X86_OP_MOV_LOAD, X86_EAX, X86_R12, g->off + at);
+			b1(o, X86_OP_CMP_EAX_IMM);
+			b4(o, k4);
+			at += sizeof(k4);
+		}
+		b1(o, X86_OP_ESCAPE);
+		b1(o, X86_OP_JNE_REL32);
+		fail[(*nfail)++] = o->p;
+		b4(o, 0);
+	}
+}
+
+/* the function's return: @r (JIT_X86_*) in eax, the registers it took back */
+static void leave(struct x86_emit *o, uint32_t r)
+{
+	b1(o, X86_OP_MOV_IMM_EAX + X86_EAX);
+	b4(o, r);
+	b1(o, X86_REX | X86_REX_B_FLAG);
+	b1(o, X86_OP_POP + X86_R13);
+	b1(o, X86_REX | X86_REX_B_FLAG);
+	b1(o, X86_OP_POP + X86_R12);
+	b1(o, X86_OP_POP + X86_EBX);
+	b1(o, X86_OP_RET);
+}
+
 jit_x86_stretch jit_x86_compile(struct jit_x86 *x, uint32_t pc, const struct jit_x86_op *ops,
-				unsigned int n)
+				unsigned int n, const struct jit_x86_guard *g)
 {
 	size_t at = (x->used + X86_ALIGN_BYTES - 1) & ~(size_t)(X86_ALIGN_BYTES - 1);
 	/* written aside and copied in at once: stores next to code just run are slow */
@@ -346,13 +577,20 @@ jit_x86_stretch jit_x86_compile(struct jit_x86 *x, uint32_t pc, const struct jit
 	uint8_t *start = x->buf + at;
 	uint32_t pending = 0;	/* instructions run since the counter was last brought up */
 	bool pc_set = false;	/* the task's pc is up to date (a call set it) */
-	size_t need = X86_FRAME_BYTES;
+	bool left = false;	/* an [end] word's return is written */
+	size_t need = X86_FRAME_BYTES + X86_GUARD_BYTES + X86_HIST_BYTES;
+	struct x86_hist hist;
+	uint8_t *fail[JIT_X86_GUARD_BYTES_MAX / sizeof(uint32_t)];
+	unsigned int nfail = 0;
 
+	if (g && (g->len > JIT_X86_GUARD_BYTES_MAX || g->len % sizeof(uint32_t)))
+		return NULL;
 	for (unsigned int k = 0; k < n; k++)
 		need += ops[k].kind != JIT_X86_CALL && translatable(&ops[k]) ?
-				op_bytes(&ops[k]) : X86_OP_BYTES_MAX + X86_COUNT_BYTES;
+				op_bytes(&ops[k]) : X86_OP_BYTES_MAX + X86_COUNT_BYTES + X86_HIST_BYTES;
 	if (need > X86_STAGE_BYTES || at + need > X86_BUFFER_BYTES)
 		return NULL;
+	memset(&hist, 0, sizeof(hist));
 	b1(&o, X86_OP_PUSH + X86_EBX);
 	b1(&o, X86_REX | X86_REX_B_FLAG);
 	b1(&o, X86_OP_PUSH + X86_R12);
@@ -376,6 +614,8 @@ jit_x86_stretch jit_x86_compile(struct jit_x86 *x, uint32_t pc, const struct jit
 	b1(&o, X86_MOD_DISP32_VAL | X86_R13 << X86_MODRM_REG_SHIFT | X86_RM_SIB);
 	b1(&o, X86_SIB_RAX_RBX_VAL);
 	b4(&o, offsetof(struct sgxemu, sa));
+	if (g)
+		guard(&o, g, fail, &nfail);
 
 	for (unsigned int k = 0; k < n; k++) {
 		const struct jit_x86_op *op = &ops[k];
@@ -383,6 +623,7 @@ jit_x86_stretch jit_x86_compile(struct jit_x86 *x, uint32_t pc, const struct jit
 		uint8_t *skip;
 
 		if (op->kind == JIT_X86_CALL || !translatable(op)) {
+			hist_flush(&o, &hist);
 			count(&o, pending);
 			pending = 0;
 			task_pc(&o, insn_pc);
@@ -401,10 +642,23 @@ jit_x86_stretch jit_x86_compile(struct jit_x86 *x, uint32_t pc, const struct jit
 			b1(&o, X86_OP_CALL_GRP5);
 			b1(&o, X86_MOD_REG_VAL | X86_GRP5_CALL << X86_MODRM_REG_SHIFT | X86_EAX);
 			pc_set = true;
+			if (op->end) {
+				/* a USSE1 [end] word's handler: false is the task's end */
+				b1(&o, X86_OP_TEST_R8);
+				b1(&o, X86_MOD_REG_VAL | X86_EAX << X86_MODRM_REG_SHIFT | X86_EAX);
+				b1(&o, X86_OP_ESCAPE);
+				b1(&o, X86_OP_JNE_REL32);
+				skip = o.p;
+				b4(&o, 0);
+				leave(&o, JIT_X86_ENDED);
+				pred_land(&o, skip);
+			}
 			continue;
 		}
 		pending++;
 		pc_set = false;
+		if (op->u1)
+			hist_add(&hist, insn_pc, op);
 		switch (op->kind) {
 		case JIT_X86_NOTHING:
 			break;
@@ -437,17 +691,80 @@ jit_x86_stretch jit_x86_compile(struct jit_x86 *x, uint32_t pc, const struct jit
 			}
 			pred_land(&o, skip);
 			break;
+		case JIT_X86_U1_ALU:
+			skip = pred_skip(&o, op->pred);
+			u1_alu(&o, op);
+			pred_land(&o, skip);
+			break;
+		case JIT_X86_U1_BRANCH:
+			/* the next word's address, then the target's where the predicate holds */
+			task_pc(&o, insn_pc + X86_INSN_BYTES);
+			skip = pred_skip(&o, op->pred);
+			if (op->link) {
+				mem_op(&o, 0, X86_OP_MOV_IMM_RM, 0, X86_R12, offsetof(struct sgxemu_task, link));
+				b4(&o, insn_pc + X86_INSN_BYTES);
+			}
+			switch (op->branch) {
+			case JIT_X86_BRANCH_BA:
+				code_base_plus(&o, op->target, offsetof(struct sgxemu_task, pc));
+				break;
+			case JIT_X86_BRANCH_BR:
+				task_pc(&o, insn_pc + op->target);
+				break;
+			default:	/* lapc */
+				mem_op(&o, 0, X86_OP_MOV_LOAD, X86_EAX, X86_R12,
+				       offsetof(struct sgxemu_task, link));
+				mem_op(&o, 0, X86_OP_MOV_STORE, X86_EAX, X86_R12,
+				       offsetof(struct sgxemu_task, pc));
+				break;
+			}
+			pred_land(&o, skip);
+			pc_set = true;
+			break;
+		case JIT_X86_U1_PHASI:
+			if (op->fa44) {
+				mem_op(&o, 0, X86_OP_MOV_IMM8_RM, 0, X86_R12,
+				       offsetof(struct sgxemu_task, ran_fa44));
+				b1(&o, 1);
+			}
+			if (op->end)
+				break;
+			code_base_plus(&o, op->target, offsetof(struct sgxemu_task, phase1));
+			mem_op(&o, 0, X86_OP_MOV_IMM8_RM, 0, X86_R12, offsetof(struct sgxemu_task, has_phase1));
+			b1(&o, 1);
+			break;
+		}
+		if (op->end) {
+			/* the last word: the task ends where its predicate holds, its pc on the word */
+			hist_flush(&o, &hist);
+			count(&o, pending);
+			pending = 0;
+			skip = pred_skip(&o, op->pred);
+			task_pc(&o, insn_pc);
+			leave(&o, JIT_X86_ENDED);
+			pred_land(&o, skip);
+			task_pc(&o, insn_pc + X86_INSN_BYTES);
+			leave(&o, JIT_X86_RAN);
+			left = true;
+			break;
 		}
 	}
-	count(&o, pending);
-	if (!pc_set)
-		task_pc(&o, pc + n * X86_INSN_BYTES);
-	b1(&o, X86_REX | X86_REX_B_FLAG);
-	b1(&o, X86_OP_POP + X86_R13);
-	b1(&o, X86_REX | X86_REX_B_FLAG);
-	b1(&o, X86_OP_POP + X86_R12);
-	b1(&o, X86_OP_POP + X86_EBX);
-	b1(&o, X86_OP_RET);
+	if (!left) {
+		hist_flush(&o, &hist);
+		count(&o, pending);
+		if (!pc_set)
+			task_pc(&o, pc + n * X86_INSN_BYTES);
+		leave(&o, JIT_X86_RAN);
+	}
+	if (nfail) {
+		/* the guard failed: nothing has run */
+		for (unsigned int k = 0; k < nfail; k++) {
+			uint32_t d = (uint32_t)(o.p - (fail[k] + X86_REL32_BYTES));
+
+			memcpy(fail[k], &d, sizeof(d));
+		}
+		leave(&o, JIT_X86_TURNED_BACK);
+	}
 	memcpy(start, x->stage, (size_t)(o.p - x->stage));
 	x->used = at + (size_t)(o.p - x->stage);
 	return (jit_x86_stretch)(void *)start;
@@ -499,12 +816,13 @@ void jit_x86_destroy(struct jit_x86 *x)
 }
 
 jit_x86_stretch jit_x86_compile(struct jit_x86 *x, uint32_t pc, const struct jit_x86_op *ops,
-				unsigned int n)
+				unsigned int n, const struct jit_x86_guard *g)
 {
 	(void)x;
 	(void)pc;
 	(void)ops;
 	(void)n;
+	(void)g;
 	return NULL;
 }
 

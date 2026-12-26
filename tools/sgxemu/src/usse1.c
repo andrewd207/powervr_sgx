@@ -2833,8 +2833,21 @@ bool sgxemu_usse1_reaches_out(uint64_t w)
 	switch (form_of(w, NULL)) {
 	case F_BA: case F_BR: case F_LAPC: case F_SETL: case F_SAVL: case F_NOP:
 	case F_SMLSI: case F_SETFC: case F_IDF: case F_WDF: case F_LIMM:
+	/* phas.i keeps its next phase, and the event task's fa44, in its own task */
+	case F_PHASI:
 		return false;
 	default:
 		return true;
+	}
+}
+
+bool sgxemu_usse1_writes_moe(uint64_t w)
+{
+	switch ((enum form)sgxemu_usse1_form(w)) {
+	case F_SMOA: case F_SMR: case F_SMBO: case F_IMO: case F_SMLSI: case F_SMOA_R:
+	case F_SMR_R: case F_SMLSI_R: case F_SMBO_R: case F_OPFD:
+		return true;
+	default:
+		return false;
 	}
 }

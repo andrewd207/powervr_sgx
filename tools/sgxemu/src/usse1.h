@@ -191,6 +191,9 @@ bool usse1_read(struct sgxemu *e, struct sgxemu_task *t, const struct usse1_opnd
 		unsigned int slot, unsigned int k, uint32_t *v);
 bool usse1_write(struct sgxemu *e, struct sgxemu_task *t, const struct usse1_opnd *o,
 		 unsigned int slot, unsigned int k, uint32_t v);
+/* the register number a register operand @n of slot @slot names at repeat @k, as
+ * usse1_read() and usse1_write() step it (before its bank's wrap) */
+uint32_t usse1_moe_step(const struct sgxemu_task *t, unsigned int slot, unsigned int k, uint32_t n);
 
 /* an F16 operand's 16 bits in the register usse1_read() gave, and a write of them */
 static inline uint16_t usse1_half_get(const struct usse1_opnd *o, uint32_t reg)
@@ -281,9 +284,12 @@ uint32_t sgxemu_usse1_time_flags(uint64_t w);
 /*
  * The forms that reach outside their task, whatever their fields (as usse2_jit.c's
  * reaches_out()): a sample, a derivative, ld and st, and every special word but the
- * branches, the MOE and format-control words, limm, nop, idf and wdf.
+ * branches, the MOE and format-control words, limm, nop, idf, wdf and phas.i.
  */
 bool sgxemu_usse1_reaches_out(uint64_t w);
+/* the forms that change the MOE state (smlsi, smoa, smr, smbo, imo): the code cache's host
+ * code resolves the operands of the words after one at run time, through their handlers */
+bool sgxemu_usse1_writes_moe(uint64_t w);
 
 /*
  * The words the code cache runs with handlers of its own: their fields, as usse1.c reads

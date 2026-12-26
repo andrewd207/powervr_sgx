@@ -70,5 +70,7 @@ bool sgxemu_jit_quad(struct sgxemu *e, struct sgxemu_task *const t[SGXEMU_JIT_QU
 #define SGXEMU_JIT_TEST_NO_HANDLER	1	/* the interpreter runs it: nothing to compare */
 #define SGXEMU_JIT_TEST_DIFFERS		(-1)
 int sgxemu_jit_selftest_word(struct sgxemu *e, uint64_t w, uint32_t seed);
+/* how many USSE1 words the self-test has run as host instructions so far (SGXEMU_JIT=2) */
+uint64_t sgxemu_jit_selftest_native_words(void);
 
 #endif /* SGXEMU_USSE2_JIT_H */

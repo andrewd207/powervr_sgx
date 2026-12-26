@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "usse1_jit.h"
+#include "usse2_jit_x86.h"
 
 /* the task's last words (usse1.c's exec()): a ring of this many */
 #define USSE1_JIT_HIST		(sizeof(((struct sgxemu_task *)0)->hist_pc) / sizeof(uint32_t))
@@ -24,6 +25,7 @@ bool usse1_jit_decode(const struct sgxemu *e, uint64_t w, struct usse1_jit_word 
 {
 	memset(d, 0, sizeof(*d));
 	d->w = w;
+	d->moe = sgxemu_usse1_writes_moe(w);
 	return sgxemu_usse1_jit_describe(e, w, &d->f);
 }
 
@@ -156,4 +158,142 @@ bool usse1_jit_run_own(struct sgxemu *e, struct sgxemu_task *t, const struct uss
 		return false;
 	t->pc = next;
 	return true;
+}
+
+/* ---- SGXEMU_JIT=2: the back end's ops (usse2_jit_x86.c) ---------------------- */
+
+/* operand @o of slot @slot at repeat @k, where usse1_opnd.c would find it under @t's MOE */
+static bool x86_opnd(const struct sgxemu_task *t, const struct usse1_opnd *o, unsigned int slot,
+		     unsigned int k, bool write, struct jit_x86_opnd *x)
+{
+	uint32_t n;
+
+	switch (o->kind) {
+	case USSE1_KIND_R:
+		n = usse1_moe_step(t, slot, k, o->num) % USSE1_REGS;
+		/* i<n> aliases r(124 + n) */
+		if (n >= USSE1_IREG_ALIAS_FIRST)
+			*x = (struct jit_x86_opnd){ JIT_X86_BANK_I, n - USSE1_IREG_ALIAS_FIRST };
+		else
+			*x = (struct jit_x86_opnd){ JIT_X86_BANK_R, n };
+		return true;
+	case USSE1_KIND_O:
+		n = usse1_moe_step(t, slot, k, o->num) % SGXEMU_USSE_OUTPUTS;
+		*x = (struct jit_x86_opnd){ JIT_X86_BANK_O, n };
+		return true;
+	case USSE1_KIND_PA:
+		n = usse1_moe_step(t, slot, k, o->num) % USSE1_REGS;
+		*x = (struct jit_x86_opnd){ JIT_X86_BANK_PA, n };
+		return true;
+	case USSE1_KIND_SA:
+		n = usse1_moe_step(t, slot, k, o->num) % USSE1_REGS;
+		*x = (struct jit_x86_opnd){ JIT_X86_BANK_SA, n };
+		return true;
+	case USSE1_KIND_I:
+		n = usse1_moe_step(t, slot, k, o->num) % USSE1_IREGS;
+		*x = (struct jit_x86_opnd){ JIT_X86_BANK_I, n };
+		return true;
+	case USSE1_KIND_C:
+		if (write)
+			return false;
+		n = usse1_moe_step(t, slot, k, o->num) % USSE1_CONSTS;
+		*x = (struct jit_x86_opnd){ JIT_X86_BANK_IMM, usse1_const(n) };
+		return true;
+	case USSE1_KIND_IMM:
+		if (write)
+			return false;
+		*x = (struct jit_x86_opnd){ JIT_X86_BANK_IMM, o->num };
+		return true;
+	}
+	/* an indexed operand reads idx1 or idx2 as it runs: its handler */
+	return false;
+}
+
+static uint8_t x86_bw(uint8_t op)
+{
+	switch (op) {
+	case SGXEMU_USSE_BW_AND: return JIT_X86_AND;
+	case SGXEMU_USSE_BW_OR: return JIT_X86_OR;
+	case SGXEMU_USSE_BW_XOR: return JIT_X86_XOR;
+	case SGXEMU_USSE_BW_SHL: return JIT_X86_SHL;
+	case SGXEMU_USSE_BW_SHR: return JIT_X86_SHR;
+	case SGXEMU_USSE_BW_ASR: return JIT_X86_ASR;
+	}
+	return JIT_X86_ROL;
+}
+
+/* own_mov()'s and own_bitwise()'s iterations as lanes */
+static bool x86_lanes(const struct sgxemu_task *t, const struct sgxemu_usse1_jit_form *f,
+		      struct jit_x86_op *op)
+{
+	uint32_t iters = f->iters;
+
+	for (unsigned int k = 0; iters; k++, iters >>= 1) {
+		struct jit_x86_lane *l;
+
+		if (!(iters & 1))
+			continue;
+		if (op->lanes == JIT_X86_LANES_MAX)
+			return false;
+		l = &op->lane[op->lanes++];
+		if (!x86_opnd(t, &f->s1, USSE1_SLOT_SRC1, k, false, &l->s1) ||
+		    !x86_opnd(t, &f->d, USSE1_SLOT_DST, k, true, &l->d))
+			return false;
+		if (f->kind == SGXEMU_USSE1_JIT_MOV)
+			continue;
+		if (f->s2_imm)
+			l->s2 = (struct jit_x86_opnd){ JIT_X86_BANK_IMM, f->inv ? ~f->imm : f->imm };
+		else if (!x86_opnd(t, &f->s2, USSE1_SLOT_SRC2, k, false, &l->s2))
+			return false;
+		else if (l->s2.bank == JIT_X86_BANK_IMM && f->inv)
+			l->s2.num = ~l->s2.num;		/* a constant: inverted here, as an immediate */
+	}
+	return true;
+}
+
+bool usse1_jit_x86_op(const struct usse1_jit_word *d, const struct sgxemu_task *t,
+		      struct jit_x86_op *op)
+{
+	const struct sgxemu_usse1_jit_form *f = &d->f;
+
+	memset(op, 0, sizeof(*op));
+	op->u1 = true;
+	op->w = d->w;
+	op->tflags = f->tflags;
+	op->pred = f->pred;
+	switch (f->kind) {
+	case SGXEMU_USSE1_JIT_MOV:
+	case SGXEMU_USSE1_JIT_BITWISE:
+		op->end = f->end;
+		op->kind = JIT_X86_U1_ALU;
+		op->bw = f->kind == SGXEMU_USSE1_JIT_MOV ? JIT_X86_MOV : x86_bw(f->op);
+		op->inv = f->kind == SGXEMU_USSE1_JIT_BITWISE && f->inv && !f->s2_imm;
+		return x86_lanes(t, f, op);
+	case SGXEMU_USSE1_JIT_LIMM:
+		op->end = f->end;
+		op->kind = JIT_X86_U1_ALU;
+		op->bw = JIT_X86_MOV;
+		op->lanes = 1;
+		op->lane[0].s1 = (struct jit_x86_opnd){ JIT_X86_BANK_IMM, f->imm };
+		return x86_opnd(t, &f->d, USSE1_SLOT_DST, 0, true, &op->lane[0].d);
+	case SGXEMU_USSE1_JIT_BA:
+	case SGXEMU_USSE1_JIT_BR:
+	case SGXEMU_USSE1_JIT_LAPC:
+		op->kind = JIT_X86_U1_BRANCH;
+		op->branch = f->kind == SGXEMU_USSE1_JIT_BA ? JIT_X86_BRANCH_BA :
+			     f->kind == SGXEMU_USSE1_JIT_BR ? JIT_X86_BRANCH_BR : JIT_X86_BRANCH_LAPC;
+		op->link = f->link;
+		op->target = (uint32_t)f->target * USSE1_INSN_BYTES;
+		return true;
+	case SGXEMU_USSE1_JIT_NOTHING:
+		op->kind = JIT_X86_NOTHING;
+		return true;
+	case SGXEMU_USSE1_JIT_PHASI:
+		op->end = f->end;
+		op->kind = JIT_X86_U1_PHASI;
+		op->fa44 = f->fa44;
+		op->target = (uint32_t)f->target * USSE1_INSN_BYTES;
+		return true;
+	}
+	return false;
 }

@@ -147,13 +147,13 @@ image(VkFormat format, uint32_t w, uint32_t h, VkImageUsageFlags usage, VkImageA
    vkGetImageMemoryRequirements(dev, img, &req);
    while (type < memprops.memoryTypeCount && !(req.memoryTypeBits & (1u << type)))
       type++;
-   const VkMemoryDedicatedAllocateInfo ded = {
+   const VkMemoryDedicatedAllocateInfo dedicated = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
       .image = img,
    };
    const VkMemoryAllocateInfo ai = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .pNext = shared ? &ded : NULL,
+      .pNext = shared ? &dedicated : NULL,
       .allocationSize = req.size,
       .memoryTypeIndex = type,
    };

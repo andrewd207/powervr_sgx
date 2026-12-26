@@ -2396,8 +2396,8 @@ gsk_pipeline(const char *vpath, const char *fpath, VkRenderPass rp, VkPipelineLa
       printf(" VkResult %d", r);
    printf("\n");
    /* the color program drawn too: its two rectangles (DRAW_GSK) */
-   const size_t vlen = strlen(vpath), clen = strlen(GSK_COLOR_VS);
-   if (pipe && vlen >= clen && !strcmp(vpath + vlen - clen, GSK_COLOR_VS)) {
+   const size_t vlen = strlen(vpath), color_len = strlen(GSK_COLOR_VS);
+   if (pipe && vlen >= color_len && !strcmp(vpath + vlen - color_len, GSK_COLOR_VS)) {
       static uint32_t gpx[TARGET_PX * TARGET_PX];
       const struct render rd = {DRAW_GSK, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE};
 

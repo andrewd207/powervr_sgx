@@ -25,6 +25,8 @@ sed -n '/^static const float g_vertex_buffer_data\[\] = {/,/^};/p;/^static const
 grep -q g_uv_buffer_data "$GEN/glcube_mesh.h" || { echo "glcube: no mesh in $CUBE_DIR/cube.c" >&2; exit 1; }
 case $TARGET in
 native)
+	# pkg-config gives several flags: let them split
+	# shellcheck disable=SC2046
 	cc -O2 -std=gnu99 -Wall -I"$GEN" -I"$CUBE_DIR" "$HERE/glcube.c" -o "$OUT" \
 		$(pkg-config --cflags --libs egl glesv2 gbm libdrm) -lm ;;
 armhf)

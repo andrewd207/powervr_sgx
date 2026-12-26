@@ -54,13 +54,13 @@ case checks every pixel:
 
 ```sh
 SGXEMU_QUIET=1 LD_PRELOAD=libfakegpu-emu.so SGXV_ICD=BUILD/src/sgx/vulkan/libvulkan_sgx.so \
-	sgx_vk544 CASE
+  sgx_vk544 CASE
 # swapchain: the fake GPU exports no dma-bufs, so the WSI's CPU copy
 MESA_VK_WSI_DEBUG=sw SGXEMU_QUIET=1 LD_PRELOAD=libfakegpu-emu.so \
-	SGXV_ICD=BUILD/src/sgx/vulkan/libvulkan_sgx.so sgx_vk544 swapchain
+  SGXV_ICD=BUILD/src/sgx/vulkan/libvulkan_sgx.so sgx_vk544 swapchain
 # vkcube under Weston (headless, pixman: no dma-bufs, so the WSI's CPU copy)
 MESA_VK_WSI_DEBUG=sw SGXV_FRAME_DUMP=/tmp/cube LD_PRELOAD=libfakegpu-emu.so \
-	VK_DRIVER_FILES=BUILD/src/sgx/vulkan/sgx_devenv_icd.x86_64.json vkcube --wsi wayland --c 30
+  VK_DRIVER_FILES=BUILD/src/sgx/vulkan/sgx_devenv_icd.x86_64.json vkcube --wsi wayland --c 30
 ```
 
 `SGXV_FRAME_DUMP=prefix` writes presented frames as `prefix-NNNN.ppm`: every
@@ -73,8 +73,8 @@ is held for the same number of vblanks, N, so a frame that takes a little more t
 shows for two vblanks every time, not for one and then three. The present waits only for the
 vblank its frame is due at, which is the last hand-over plus N. It does not wait for its own
 render. The WSI's page flip waits for the render, so the render has until the vblank the frame
-is shown at, and the application records the next frame while this one's 3D runs. N starts at
-1. It steps up when a present comes after the vblank it was due at, or when most of the last
+is shown at, and the application records the next frame while this one's 3D runs. N starts
+at 1. It steps up when a present comes after the vblank it was due at, or when most of the last
 few frames came a vblank late. It steps down after a run of frames whose CPU time and GPU time
 together fit one vblank less with a margin to spare. A frame's GPU time is read from its render
 fence's signal time, through a sync file exported at the present and read at the next one, so

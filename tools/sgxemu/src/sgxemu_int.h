@@ -387,13 +387,14 @@ int sgxemu_mmu_walk(struct sgxemu *e, unsigned int core, enum sgxemu_req req, ui
  * in0, the event program's cause (hardware, sgx544-a31.md "Event programs with several data
  * rows" and "Round 5")
  */
+#define SGXEMU_PDS_IN_CAUSE		0	/* in0 */
 #define SGXEMU_PDS_IN0_RAW_KICK2	0x00010000u
 #define SGXEMU_PDS_IN0_RAW_TIMER	0x00000002u
 /*
  * in0 for an event the master's enable (0x4a58) started, one flag per event (round 5,
- * C 2026-12-26 on the S4 and the A31, b2 on the S4 only; probe_event_log): EVENT_STATUS b0 (the DPM's
- * commit or page return) gives b2, b18 (the render's end) b3, b13 (the TA finished) b4. An
- * event core 0's own enable started gives in0 0.
+ * C 2026-12-26 on the S4 and the A31, b2 on the S4 only): EVENT_STATUS b0 (the DPM's commit
+ * or page return) gives b2, b18 (the render's end) b3, b13 (the TA finished) b4. An event
+ * core 0's own enable started gives in0 0.
  */
 #define SGXEMU_PDS_IN0_DPM_COMMIT_SHIFT	2
 #define SGXEMU_PDS_IN0_DPM_COMMIT_FLAG	BIT(SGXEMU_PDS_IN0_DPM_COMMIT_SHIFT)

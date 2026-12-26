@@ -865,7 +865,7 @@ static void test_event_inputs(bool timer)
 }
 
 /*
- * Round 5 (the S4, the driver's probe_event_log): an event the master's enable (0x4a58)
+ * Round 5 (C 2026-12-26 on the S4 and the A31): an event the master's enable (0x4a58)
  * starts has its own in0 flag, b0's (the DPM commit) in0 b2; the same event through core
  * 0's own enable gives in0 0.
  */

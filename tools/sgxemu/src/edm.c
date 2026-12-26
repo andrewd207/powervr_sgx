@@ -38,19 +38,22 @@ uint32_t sgxemu_code_base(struct sgxemu *e, unsigned int core, unsigned int idx)
 
 /*
  * @in0: the cause (SGXEMU_PDS_IN0_*); @in2: the doorbell's flag and count; EVENT_TIMER in in4
- * (round 5: on the S4 every start the driver logged had it, the timer's as round 3 found)
+ * (round 5: on the S4 every start the driver logged had it, the timer's as round 3 found).
+ * These are the SGX544's; the other families' event programs get zeros, as before.
  */
 static void start_event(struct sgxemu *e, unsigned int core, uint32_t in0, uint32_t in2)
 {
 	uint32_t base = e->core[core].w[SGX_CR_EVENT_PDS_BASE / 4];
-	uint32_t in[SGXEMU_PDS_EVENT_INPUTS] = { in0 };
+	uint32_t in[SGXEMU_PDS_EVENT_INPUTS] = { 0 };
 
-	in[SGXEMU_PDS_IN_DOORBELL] = in2;
-
+	if (e->p->family == SGXEMU_FAMILY_SGX544) {
+		in[SGXEMU_PDS_IN_CAUSE] = in0;
+		in[SGXEMU_PDS_IN_DOORBELL] = in2;
+		/* hardware: the timer's start (round 3) and every other start (round 5) */
+		in[SGXEMU_PDS_IN_TIMER] = e->core[core].w[SGX_CR_EVENT_TIMER / 4];
+	}
 	if (e->p->event_pds_offset)
 		base += e->core[core].w[SGX_CR_PDS_EXEC_BASE / 4];
-	/* hardware: the timer's start (round 3) and every other start (round 5) */
-	in[SGXEMU_PDS_IN_TIMER] = e->core[core].w[SGX_CR_EVENT_TIMER / 4];
 
 	sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG,
 		    "core %u: event PDS at 0x%08x, in0 0x%08x (EVENT_STATUS 0x%08x, STATUS2 0x%08x)",

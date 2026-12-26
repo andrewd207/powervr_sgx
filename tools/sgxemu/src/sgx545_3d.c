@@ -56,6 +56,7 @@
 
 #include "sgx545.h"
 #include "sgx545_3d.h"
+#include "usse2_jit.h"
 
 /* the 3D's registers (UKERNEL.md section 7 and "Transfer"; STATE.md section 6) */
 #define SGX545_CR_TE_SCREEN			0x0210	/* last tile X b0-11, Y b12-23 */
@@ -809,6 +810,9 @@ static bool shade_quad(struct sgxemu *e, struct sgxemu_tile *tile,
 		if (c->in[i[k]])
 			e->stats.pixel_tasks++;
 	}
+	/* the code cache runs the quad's private stretches a task at a time (usse2_jit.c) */
+	if (e->jit)
+		sgxemu_jit_quad(e, q.t, running, &live, &budget);
 	while (live) {
 		for (unsigned int k = 0; k < SGXEMU_QUAD_TASKS; k++) {
 			if (!running[k])

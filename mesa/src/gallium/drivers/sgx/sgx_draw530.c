@@ -926,13 +926,12 @@ sgx_draw530_fini(struct sgx_context *ctx)
 }
 
 /* Vertex texture fetch: the draw module's samples, gallivm's, so with LLVM
- * only (DRAW_USE_LLVM=0 has no sampler).  Opt-in (SGX_DEBUG=vtf) until
- * dEQP-GLES2's cube and textureLod vertex cases match */
+ * only (DRAW_USE_LLVM=0 has no sampler) */
 bool
 sgx_draw530_vtf(void)
 {
    return DRAW_LLVM_AVAILABLE && draw_get_option_use_llvm() &&
-          (sgx_drv_debug & SGX_DEBUG_VTF) && !(sgx_drv_debug & SGX_DEBUG_NO_VTF);
+          !(sgx_drv_debug & SGX_DEBUG_NO_VTF);
 }
 
 /* The vertex shader's units for gallivm: each texture's texels where the
@@ -951,7 +950,17 @@ ht_vs_textures(struct sgx_context *ctx, struct draw_context *draw,
    if (!n || !sgx_draw530_vtf())
       return;
    n = MIN2(n, PIPE_MAX_SAMPLERS);
-   draw_set_samplers(draw, MESA_SHADER_VERTEX, ctx->vs_samplers, n);
+   struct pipe_sampler_state *smp[PIPE_MAX_SAMPLERS] = {0};
+   for (unsigned i = 0; i < n; i++) {
+      if (ctx->vs_samplers[i]) {
+         /* ES 2.0 and GL 2.1: magnified up to lod 0.5 under a LINEAR mag
+          * and a NEAREST_MIPMAP_* min (Mesa patch 0029) */
+         ctx->ht_vs_samplers[i] = *ctx->vs_samplers[i];
+         ctx->ht_vs_samplers[i].min_mag_switch_half = 1;
+         smp[i] = &ctx->ht_vs_samplers[i];
+      }
+   }
+   draw_set_samplers(draw, MESA_SHADER_VERTEX, smp, n);
    draw_set_sampler_views(draw, MESA_SHADER_VERTEX, ctx->vs_views, n);
    for (unsigned i = 0; i < n; i++) {
       struct pipe_sampler_view *view = ctx->vs_views[i];

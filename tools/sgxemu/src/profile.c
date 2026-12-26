@@ -19,6 +19,19 @@
 #define OMAP4470_CORE_ID_RAW		0x01190000	/* sgx544-omap4470.md */
 #define OMAP4470_CORE_REV_RAW		0x00010102
 #define OMAP4470_CLOCK_HZ		307200000
+/* C 2026-12-23 on the GT-I9500: the A31's ID with three in the cores field (b8-11), its 1.1.5 */
+#define MP3_CORE_ID_RAW			0x01191301
+#define MP3_CORE_REV_RAW		0x00010105
+/* GUESS: the Exynos 5410's GPU clock is not in our docs; the A31's is used */
+#define MP3_CLOCK_HZ			A31_CLOCK_HZ
+/* three cores: core 2 at (2 + 2) * 16 KiB, past the MP2's 64 KiB (C 2026-12-24, its bank answers) */
+#define MP3_WINDOW_BYTES		0x14000
+/*
+ * G: the master's 0x4008 with a clock bit per core, b0-2, every core idle as the model's
+ * CLKGATESTATUS is between tasks, and the two bits the A31 reads set above the cores' (its
+ * 0xc). The microkernel's end-of-render wait reads b2 for core 2 (UK_SGX544_CORES=3).
+ */
+#define MP3_MASTER_CLKGATE_4008_RAW	0x00000018
 #define SGX545_CORE_ID_RAW		0x01150000	/* pvrsgx_core.c families[0] */
 #define SGX545_CE5300_REV_RAW		0x0001000e
 #define SGX545_CEDARVIEW_REV_RAW	0x0001000d
@@ -75,6 +88,24 @@ static const struct sgxemu_profile profiles[] = {
 		.clock_hz = OMAP4470_CLOCK_HZ, .window_bytes = SGX_WINDOW_MP_BYTES,
 		/* the OMAP4's GPU address and interrupt are omap4.dtsi's, not in our docs */
 		.num_dir_lists = SGX544_DIR_LISTS,
+		.dt_compatible = SGX544_EMU_COMPATIBLE,
+		.emu_pci_device = SGX544_EMU_PCI_DEVICE,
+		.code_base_addr_mask = SGX544_USE_CODE_BASE_ADDR_MASK,
+		.code_base_unit_shift = SGX544_USE_CODE_BASE_UNIT_SHIFT,
+	},
+	{
+		.name = "exynos5410-mp3",
+		.desc = "Samsung Exynos 5410, SGX544MP3 (Galaxy S4 GT-I9500): GUESSED from the A31's",
+		.ops = &sgxemu_sgx544_ops,
+		.family = SGXEMU_FAMILY_SGX544, .isa = SGXEMU_ISA_USSE2, .bus = SGXEMU_BUS_MMIO,
+		.cores = 3, .master = true,
+		.core_id_off = SGX544_CR_CORE_ID, .core_rev_off = SGX544_CR_CORE_REVISION,
+		.core_id = MP3_CORE_ID_RAW, .core_rev = MP3_CORE_REV_RAW,
+		.master_core_id = MP3_CORE_ID_RAW, .master_core_rev = MP3_CORE_REV_RAW,
+		.clock_hz = MP3_CLOCK_HZ, .window_bytes = MP3_WINDOW_BYTES,
+		.master_clkgate_4008 = MP3_MASTER_CLKGATE_4008_RAW,
+		.num_dir_lists = SGX544_DIR_LISTS,
+		.clocks_off_at_power_on = true,
 		.dt_compatible = SGX544_EMU_COMPATIBLE,
 		.emu_pci_device = SGX544_EMU_PCI_DEVICE,
 		.code_base_addr_mask = SGX544_USE_CODE_BASE_ADDR_MASK,

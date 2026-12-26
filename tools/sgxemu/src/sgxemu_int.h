@@ -69,6 +69,7 @@ struct sgxemu_profile {
 	unsigned int num_dir_lists;
 	bool pds_2dword_interleave;
 	bool clocks_off_at_power_on;	/* bank 0 and the cores hang the bus until the master's clock writes */
+	uint32_t master_clkgate_4008;	/* what the master's 0x4008 reads; 0: the A31's */
 	const char *dt_compatible;	/* the emulated device's, for the guest */
 	uint16_t pci_vendor, pci_device;
 	/* USE_CODE_BASE_n: the address field (b0 up) and its unit (pvrsgx_core.c's shifts) */

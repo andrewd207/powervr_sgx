@@ -175,7 +175,7 @@ static void master_reset(struct sgxemu *e)
 	m->w[(SGX544_CR_MASTER_CORE_ID - SGX_MASTER_BANK_OFF) / 4] = e->p->master_core_id;
 	m->w[(SGX544_CR_MASTER_CORE_REVISION - SGX_MASTER_BANK_OFF) / 4] = e->p->master_core_rev;
 	m->w[(SGX544_CR_MASTER_CLKGATESTATUS_4008 - SGX_MASTER_BANK_OFF) / 4] =
-		SGX544_CR_MASTER_CLKGATESTATUS_4008_RAW;
+		e->p->master_clkgate_4008 ?: SGX544_CR_MASTER_CLKGATESTATUS_4008_RAW;
 	m->w[(SGX544_CR_MASTER_4808 - SGX_MASTER_BANK_OFF) / 4] = SGX544_CR_MASTER_4808_RESET_RAW;
 	m->w[(SGX544_CR_MASTER_4144 - SGX_MASTER_BANK_OFF) / 4] = SGX544_CR_MASTER_4144_RESET_RAW;
 	m->w[(SGX544_CR_MASTER_SLC_CTRL - SGX_MASTER_BANK_OFF) / 4] = SGX544_CR_MASTER_SLC_CTRL_RESET_RAW;
@@ -507,8 +507,11 @@ static void master_write(struct sgxemu *e, uint32_t off, uint32_t v)
 		return;
 	case SGX544_CR_MASTER_CORE:
 		m->w[moff / 4] = v;
-		/* the first of the three clock writes; the model takes it as the one that turns the cores on */
-		if (v == SGX544_CR_MASTER_CORE_CLOCKS_ON_RAW)
+		/*
+		 * the first of the three clock writes; the model takes it as the one that turns the
+		 * cores on: the A31's 1, or every core of the part enabled (cores - 1, the MP3's 2)
+		 */
+		if (v == SGX544_CR_MASTER_CORE_CLOCKS_ON_RAW || v == e->p->cores - 1)
 			e->clocks_on = true;
 		return;
 	case SGX544_CR_MASTER_SOFT_RESET:

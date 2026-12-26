@@ -345,7 +345,7 @@
 #define SGX544_CR_ISP_BG_OBJECT			0x04c4	/* word 0: 0x2000000 | block offset >> 4 */
 #define   SGX544_BG_OBJECT_BLOCK_MASK		GENMASK(23, 0)
 #define   SGX544_BG_OBJECT_BLOCK_UNIT_BYTES	16
-#define SGX544_CR_RGN_WALK			0x0510	/* the master's: the region array core 1 walks */
+#define SGX544_CR_RGN_WALK			0x0510	/* the master's: core 1's region array, then core 2's... */
 #define SGX544_CR_PIXEL_EVENT_PDS		0x0a5c	/* word 9: the pixel-event program's address */
 #define SGX544_CR_PIXEL_EVENT_ROWS		0x0a60	/* word 10: its data rows */
 #define SGX_CR_BIF_TA_REQ_BASE			0x0c90	/* the TA's request base */

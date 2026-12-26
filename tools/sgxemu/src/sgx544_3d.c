@@ -1172,7 +1172,12 @@ static bool render_core(struct sgxemu *e, struct sgxemu_tile *tile, unsigned int
 		sgxemu_fail(e, "3D: render type %u is not modeled", b->w[SGX544_CR_3D_RENDER_TYPE / 4]);
 		return false;
 	}
-	uint32_t rgn = core ? e->master.w[SGX544_CR_RGN_WALK / 4] : b->w[SGX544_CR_ISP_RGN_BASE / 4];
+	/*
+	 * core 0 walks its ISP region base, each further core a master word of its own from
+	 * core 1's 0x0510 up: core 2's 0x0514 (on the GT-I9500, 2026-12-24)
+	 */
+	uint32_t rgn = core ? e->master.w[SGX544_CR_RGN_WALK / 4 + (core - 1)] :
+			      b->w[SGX544_CR_ISP_RGN_BASE / 4];
 
 	for (unsigned int i = 0; rgn && i < RGN_ENTRIES_MAX; i++) {
 		bool ok = true;

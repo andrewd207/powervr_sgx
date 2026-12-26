@@ -7,7 +7,7 @@
 # edm-round4.expect, the model's output. The tm-* and t4-* cases run the event timer at our
 # own period, 0x01100000; the tablet's runs of them used a 1 ms period, which changes only
 # the timer register's value and the time-bound counts below. Where the model's words differ
-# from the tablet's (docs/porting/sgx544-emulator.md, "Round 4"): im-b49 and its b52 forms (an
+# from the tablet's (docs/porting/cores/sgx544-a31.md, "Round 4"): im-b49 and its b52 forms (an
 # indexed operand the tablet read stale), sa-run1/2 and sa5-run1 words 0-1 (the tablet's
 # secondaries held older values; the writes were dropped on both), o5-st-taskslc (the model's
 # SLC wait is done at once), the timer register's value (word 0 in the tim, b4 and sus

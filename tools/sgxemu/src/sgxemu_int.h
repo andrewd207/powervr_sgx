@@ -383,7 +383,10 @@ int sgxemu_mmu_walk(struct sgxemu *e, unsigned int core, enum sgxemu_req req, ui
 /* @data_words: an emit's program's data (its control word's rows), or -1 for the event's;
  * @in: an event program's inputs (rows 0x20 up), or NULL for zeros */
 #define SGXEMU_PDS_EVENT_INPUTS		12
-/* in0, the event program's cause (hardware, sgx544-a31.md "The event program's inputs") */
+/*
+ * in0, the event program's cause (hardware, sgx544-a31.md "Event programs with several data
+ * rows" and "Round 5")
+ */
 #define SGXEMU_PDS_IN0_RAW_KICK2	0x00010000u
 #define SGXEMU_PDS_IN0_RAW_TIMER	0x00000002u
 /*

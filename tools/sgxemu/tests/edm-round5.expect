@@ -6,7 +6,7 @@
 # PROBE=0x00030000): the sets smlsi, h21, mov07 and mov07w. make test runs them and compares
 # with edm-round5.expect, the model's output. The model's words match the chips' in every case
 # but the first three words of the q5 cases (the block addresses, which follow the layout).
-# docs/porting/sgx544-emulator.md, "Round 5", has each.
+# docs/porting/cores/sgx544-a31.md, "Round 5", has each.
 # q5-1-st-s0
   +0x0000 0x00030400
   +0x0004 0x00030800

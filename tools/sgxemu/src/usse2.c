@@ -455,7 +455,7 @@ struct insn {
 	bool ldcache;			/* ld: h1 (USSE_LD_CACHE_POS), sgx2-asm's f2_2 */
 	bool preinc, postinc;		/* ld/st: h8, h9 (USSE_LDST_PREINC_POS) */
 	int8_t moe_inc[SGXEMU_MOE_OPERANDS];	/* smlsi: dst, src0, src1, src2 */
-	bool moe_unmodelled;		/* smlsi: a swizzle or a limit */
+	bool moe_unmodeled;		/* smlsi: a swizzle or a limit */
 	bool skipinv, nosched, syncs, f2_26, f3_5, texf32;
 	unsigned int drc;
 	unsigned int emit_l;		/* emit: lo bits 21-25, the unit and its form */
@@ -665,7 +665,7 @@ static void decode_moe(uint64_t w, struct insn *in)
 
 		in->moe_inc[k] = (int8_t)F(w, lo, lo + USSE_SMLSI_BYTE_BITS - 1);
 	}
-	in->moe_unmodelled = F(w, USSE_SMLSI_SWIZZLE_LO, USSE_SMLSI_SWIZZLE_HI) ||
+	in->moe_unmodeled = F(w, USSE_SMLSI_SWIZZLE_LO, USSE_SMLSI_SWIZZLE_HI) ||
 			     F(w, USSE_SMLSI_LIMITS_LO, USSE_SMLSI_LIMITS_HI);
 	in->nosched = B(w, USSE_SMLSI_NOSCHED_POS);
 }
@@ -1295,7 +1295,7 @@ int sgxemu_usse2_format(uint32_t lo, uint32_t hi, char *buf, size_t len)
 	case K_SMLSI:
 		if (in.nosched)
 			flags_add(fl, sizeof(fl), " nosched", 0);
-		if (in.moe_unmodelled)
+		if (in.moe_unmodeled)
 			flags_add(fl, sizeof(fl), " swizzle/lim", 0);
 		return snprintf(buf, len, "smlsi #%d, #%d, #%d, #%d" FLAGS_FMT, in.moe_inc[0],
 				in.moe_inc[1], in.moe_inc[2], in.moe_inc[3], FLAGS_ARGS(fl));
@@ -2103,7 +2103,7 @@ static bool exec_insn(struct sgxemu *e, struct sgxemu_task *t, uint64_t w, const
 	}
 	case K_SMLSI:
 		/* model: the swizzle mode and the limits are not run */
-		if (in.moe_unmodelled)
+		if (in.moe_unmodeled)
 			return stall(e, t, "smlsi with a swizzle or a limit");
 		t->moe_set = true;
 		memcpy(t->moe_inc, in.moe_inc, sizeof(t->moe_inc));

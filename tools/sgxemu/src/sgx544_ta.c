@@ -902,7 +902,7 @@ void sgxemu_ta_run(struct sgxemu *e)
  * core's 0x021c for the grid the tiling registers give, macrotile by macrotile (0x0214 entries
  * apart), each macrotile's entries row by row: word 0 the tile's place and marks, word 2 zero,
  * word 1 left as it was. It is done within a millisecond, reads back 0 and raises EVENT_STATUS2
- * b5. model: at once; the 4 x 4 grid (not tried) is left as it was, and 4x isn't modelled.
+ * b5. model: at once; the 4 x 4 grid (not tried) is left as it was, and 4x isn't modeled.
  */
 #define CLEAR_MT_X			0x0208
 #define CLEAR_MT_Y			0x020c
@@ -951,7 +951,7 @@ void sgxemu_ta_region_clear(struct sgxemu *e, unsigned int core)
 
 	if (grid != MT_GRID_SMALL || (b->w[SGX544_CR_TA_SAMPLES / 4] &&
 				       b->w[SGX544_CR_TA_SAMPLES / 4] != SAMPLE_POS_1X_RAW)) {
-		sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "region-header clear of a 4 x 4 grid or at 4x: not modelled");
+		sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "region-header clear of a 4 x 4 grid or at 4x: not modeled");
 		return;
 	}
 	for (uint32_t m = 0; sx && sy && m < grid * grid; m++) {

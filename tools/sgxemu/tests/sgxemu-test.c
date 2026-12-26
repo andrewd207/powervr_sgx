@@ -710,9 +710,8 @@ static void test_edm_emit_rows(uint32_t movs, unsigned int at, uint32_t w1, int 
 /* ---- round 2: event programs, the core register store's forms, setl/savl and more ---------
  *
  * Each repeats a tablet result (sgx544-a31.md, "Event programs with several data rows" and the
- * sections after it). The programs whose words are given as { word index, word } pairs are the
- * probes of tools/edmprobe/src on the a31-pdsprobe branch, built for this layout (AREA 0x10000,
- * PROBE 0x30000); zero words are left out.
+ * sections after it). The programs whose words are given as { word index, word } pairs are our
+ * probes, built for this layout (AREA 0x10000, PROBE 0x30000); zero words are left out.
  */
 
 #define T_WORKERS		24
@@ -1744,8 +1743,9 @@ static void test_ima32(void)
 }
 
 /*
- * ldr with its index in a register reaches every core's bank in the model (ASSUMPTION,
- * sgx544-emulator.md "Virtual parts": on the hardware only indexes below 0x4000 ran): on
+ * ldr with its index in a register reaches every core's bank in the model (ASSUMPTION past
+ * three cores, sgx544-emulator.md "Virtual parts"; the S4 reached core 2's, sgx544-a31.md
+ * "Round 5"): on
  * eight cores, core 7's USE_CODE_BASE 14 at word (9 x 0x4000 + 0x0a44) / 4.
  */
 static void test_virtual_ldr_reach(void)
@@ -1775,8 +1775,8 @@ static void test_virtual_ldr_reach(void)
 /* ---- round 3: the doorbell, DOUT selects, emitted DOUTD to sa, emit operands, the timer -----
  *
  * Each repeats a tablet result (sgx544-a31.md, "Round 3"). The programs given as { word index,
- * word } pairs are the probes of tools/edmprobe/src (gen3.sh) on the a31-pdsprobe branch, built
- * for this layout (AREA 0x10000, PROBE 0x30000); zero words are left out.
+ * word } pairs are our probes, built for this layout (AREA 0x10000, PROBE 0x30000); zero
+ * words are left out.
  */
 
 static const uint32_t t_evin12[][2] = {

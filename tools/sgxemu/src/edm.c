@@ -95,7 +95,7 @@ void sgxemu_edm_doorbell(struct sgxemu *e, unsigned int core)
 	uint8_t b[4];
 
 	if (core) {
-		/* hardware: core 1's doorbell runs core 1's own event program (not modelled) */
+		/* hardware: core 1's doorbell runs core 1's own event program (not modeled) */
 		sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "doorbell on core %u: ignored", core);
 		return;
 	}

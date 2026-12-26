@@ -335,7 +335,7 @@ static void movs544(struct pds *s, uint32_t w)
 		s->launched = true;
 		break;
 	default:
-		sgxemu_logf(s->e, SGXEMU_TRACE_TASKS_FLAG, "PDS: dout%u not modelled",
+		sgxemu_logf(s->e, SGXEMU_TRACE_TASKS_FLAG, "PDS: dout%u not modeled",
 			    (unsigned int)FIELD_GET(PDS_MOVS_DEST_MASK, w));
 	}
 }

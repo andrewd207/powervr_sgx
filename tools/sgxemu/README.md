@@ -297,7 +297,10 @@ This builds `qemu-system-x86_64`, `-arm` and `-aarch64`, each with two devices:
     -machine q35,accel=kvm -device sgxemu-pci,profile=a31-mp2   # PCI 1b36:5440, BAR 0, INTx
     -machine virt          -device sgxemu,profile=omap4470      # platform bus, DT node
 
-Profiles are listed in `src/profile.c`: `a31-mp2`, `omap4470` and `ce5300` (the
+Profiles are listed in `src/profile.c`: `a31-mp2`, `omap4470`, `exynos5410-mp3` (the
+GT-I9500's three cores), `virtual-mp1` to `virtual-mp16` (virtual SGX544MPs with that many
+cores, whose per-core registers past three are ASSUMPTIONs: docs/porting/sgx544-emulator.md,
+"Virtual parts") and `ce5300` (the
 SGX545, which `sgxemu-pci` gives the CE5300's own PCI ID, 8086:089b, so the driver binds
 it as that part) and `omap3630` (the SGX530: on `sgxemu-pci` it has QEMU's vendor ID and
 device 0x5300, which a module built with `CONFIG_DRM_POWERVR_SGX_EMU` binds; there it has

@@ -875,3 +875,107 @@ void sgxemu_ta_run(struct sgxemu *e)
 				sgxemu_raise(e, c, SGX_CR_EVENT_STATUS, SGX544_EVENT_STATUS_TA_FINISHED_FLAG);
 	}
 }
+
+/*
+ * ---- The region-header clear (0x0380) ------------------------------------------------------
+ *
+ * Hardware (sgx544-a31.md "The region-header clear"): 0x0380 = 1 writes the array at the
+ * core's 0x021c for the grid the tiling registers give, macrotile by macrotile (0x0214 entries
+ * apart), each macrotile's entries row by row: word 0 the tile's place and marks, word 2 zero,
+ * word 1 left as it was. It is done within a millisecond, reads back 0 and raises EVENT_STATUS2
+ * b5. model: at once; the 4 x 4 grid (not tried) is left as it was, and 4x isn't modelled.
+ */
+#define CLEAR_MT_X			0x0208
+#define CLEAR_MT_Y			0x020c
+#define CLEAR_MT_SIDE_MASK		GENMASK(30, 22)	/* the first macrotile's side, in tiles */
+#define CLEAR_MT_GRID_LARGE_SHIFT	31		/* 0x0208's: the 4 x 4 grid */
+#define CLEAR_MT_GRID_LARGE_FLAG	BIT(CLEAR_MT_GRID_LARGE_SHIFT)
+#define CLEAR_MT_STRIDE			0x0214		/* a macrotile's entries apart */
+#define CLEAR_RGN_W0_Y_MASK		GENMASK(7, 0)	/* 16-pixel units */
+#define CLEAR_RGN_W0_X_MASK		GENMASK(23, 16)
+#define CLEAR_RGN_W0_MT_MASK		GENMASK(15, 12)
+#define CLEAR_RGN_W0_INSIDE_SHIFT	10		/* a tile inside the last tile's bound */
+#define CLEAR_RGN_W0_INSIDE_FLAG	BIT(CLEAR_RGN_W0_INSIDE_SHIFT)
+#define CLEAR_RGN_COORD_PER_TILE	2		/* 32-pixel tiles in 16-pixel units */
+#define CLEAR_RGN_W2_BYTE		8
+#define CLEAR_RGN_W2_RAW		0
+#define CLEAR_BLOCK_TILES		4		/* a macrotile's entries in blocks this wide */
+
+/* entry @j of a macrotile of @sx x @sy tiles: its place in the macrotile */
+static void clear_place(uint32_t j, uint32_t sx, uint32_t *x, uint32_t *y)
+{
+	uint32_t per_block = CLEAR_BLOCK_TILES * CLEAR_BLOCK_TILES;
+	uint32_t blocks_x = sx / CLEAR_BLOCK_TILES ? sx / CLEAR_BLOCK_TILES : 1;
+	uint32_t block = j / per_block, k = j % per_block;
+
+	if (sx < CLEAR_BLOCK_TILES) {
+		*x = j % sx;
+		*y = j / sx;
+		return;
+	}
+	*x = block % blocks_x * CLEAR_BLOCK_TILES + k % CLEAR_BLOCK_TILES;
+	*y = block / blocks_x * CLEAR_BLOCK_TILES + k / CLEAR_BLOCK_TILES;
+}
+
+void sgxemu_ta_region_clear(struct sgxemu *e, unsigned int core)
+{
+	const struct sgxemu_bank *b = &e->core[core];
+	uint32_t rgn = b->w[SGX544_CR_TA_RGN / 4], lt = b->w[SGX544_CR_TA_LAST_TILE / 4];
+	uint32_t mx = b->w[CLEAR_MT_X / 4], my = b->w[CLEAR_MT_Y / 4];
+	uint32_t grid = (mx & CLEAR_MT_GRID_LARGE_FLAG) ? MT_GRID_LARGE : MT_GRID_SMALL;
+	uint32_t sx = FIELD_GET(CLEAR_MT_SIDE_MASK, mx), sy = FIELD_GET(CLEAR_MT_SIDE_MASK, my);
+	uint32_t stride = b->w[CLEAR_MT_STRIDE / 4] ? b->w[CLEAR_MT_STRIDE / 4] : sx * sy;
+	uint32_t last_x = FIELD_GET(SGX544_TA_LAST_TILE_X_MASK, lt);
+	uint32_t last_y = FIELD_GET(SGX544_TA_LAST_TILE_Y_MASK, lt);
+	int64_t last = -1;
+	uint32_t last_w0 = 0;
+
+	if (grid != MT_GRID_SMALL || (b->w[SGX544_CR_TA_SAMPLES / 4] &&
+				       b->w[SGX544_CR_TA_SAMPLES / 4] != SAMPLE_POS_1X_RAW)) {
+		sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "region-header clear of a 4 x 4 grid or at 4x: not modelled");
+		return;
+	}
+	for (uint32_t m = 0; sx && sy && m < grid * grid; m++) {
+		/* macrotile m: column by column, each top to bottom (sgx544_words.h) */
+		uint32_t gx = m / grid, gy = m % grid;
+		int64_t mt_last = -1;
+		uint32_t mt_last_w0 = 0;
+		bool first = true;
+
+		for (uint32_t j = 0; j < sx * sy; j++) {
+			uint32_t x, y, w0;
+			uint64_t at = rgn + ((uint64_t)m * stride + j) * RGN_ENTRY_BYTES;
+
+			clear_place(j, sx, &x, &y);
+			x += gx * sx;
+			y += gy * sy;
+			w0 = FIELD_PREP(CLEAR_RGN_W0_X_MASK, x * CLEAR_RGN_COORD_PER_TILE) |
+			     FIELD_PREP(CLEAR_RGN_W0_Y_MASK, y * CLEAR_RGN_COORD_PER_TILE) |
+			     FIELD_PREP(CLEAR_RGN_W0_MT_MASK, m);
+			if (x <= last_x && y <= last_y) {
+				w0 |= CLEAR_RGN_W0_INSIDE_FLAG;
+				if (first)
+					w0 |= RGN_W0_FIRST_FLAG;
+				first = false;
+				mt_last = (int64_t)at;
+				mt_last_w0 = w0;
+			} else {
+				w0 |= RGN_W0_OUTSIDE_FLAG;
+			}
+			if (!wr32(e, (uint32_t)at, w0) ||
+			    !wr32(e, (uint32_t)at + CLEAR_RGN_W2_BYTE, CLEAR_RGN_W2_RAW)) {
+				sgxemu_fail(e, "region-header clear: write at 0x%08x faulted", (uint32_t)at);
+				return;
+			}
+		}
+		/* a macrotile's last tile inside: b28; the array's: b28 and b31 */
+		if (mt_last >= 0) {
+			wr32(e, (uint32_t)mt_last, mt_last_w0 | RGN_W0_B28_FLAG);
+			last = mt_last;
+			last_w0 = mt_last_w0 | RGN_W0_B28_FLAG;
+		}
+	}
+	if (last >= 0)
+		wr32(e, (uint32_t)last, last_w0 | RGN_W0_B31_FLAG);
+	sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "core %u: region headers cleared at 0x%08x", core, rgn);
+}

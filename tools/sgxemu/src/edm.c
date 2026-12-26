@@ -24,23 +24,27 @@ uint32_t sgxemu_code_base(struct sgxemu *e, unsigned int core, unsigned int idx)
 	return (v & e->p->code_base_addr_mask) << e->p->code_base_unit_shift;
 }
 
-static void start_event(struct sgxemu *e, unsigned int core)
+/* @in0: the cause (SGXEMU_PDS_IN0_RAW_*); the timer's start has EVENT_TIMER in in4 */
+static void start_event(struct sgxemu *e, unsigned int core, uint32_t in0)
 {
 	uint32_t base = e->core[core].w[SGX_CR_EVENT_PDS_BASE / 4];
+	uint32_t in[SGXEMU_PDS_EVENT_INPUTS] = { in0 };
 
 	if (e->p->event_pds_offset)
 		base += e->core[core].w[SGX_CR_PDS_EXEC_BASE / 4];
+	if (in0 == SGXEMU_PDS_IN0_RAW_TIMER)
+		in[SGXEMU_PDS_IN_TIMER] = e->core[core].w[SGX_CR_EVENT_TIMER / 4];
 
 	sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG,
-		    "core %u: event PDS at 0x%08x (EVENT_STATUS 0x%08x, STATUS2 0x%08x)", core, base,
-		    e->core[core].w[SGX_CR_EVENT_STATUS / 4], e->core[core].w[SGX_CR_EVENT_STATUS2 / 4]);
-	/* the ten-operation limit is the SGX544's (UKERNEL.md "The SGX544") */
-	if (sgxemu_pds_run(e, core, base, true, e->p->family == SGXEMU_FAMILY_SGX544) == 0 &&
-	    !e->task_live)
+		    "core %u: event PDS at 0x%08x, in0 0x%08x (EVENT_STATUS 0x%08x, STATUS2 0x%08x)",
+		    core, base, in0, e->core[core].w[SGX_CR_EVENT_STATUS / 4],
+		    e->core[core].w[SGX_CR_EVENT_STATUS2 / 4]);
+	/* the ten-operation limit is the SGX544's (UKERNEL.md "The SGX544"); pds.c applies it */
+	if (sgxemu_pds_run(e, core, base, true, -1, in) == 0 && !e->task_live)
 		sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "event PDS started nothing");
 }
 
-void sgxemu_edm_kick(struct sgxemu *e, unsigned int core)
+void sgxemu_edm_kick(struct sgxemu *e, unsigned int core, uint32_t in0)
 {
 	if (core) {
 		/* only core 0's EDM was seen to start tasks */
@@ -52,10 +56,12 @@ void sgxemu_edm_kick(struct sgxemu *e, unsigned int core)
 		return;
 	}
 	if (e->task_live || e->emit_n > e->emit_held) {
+		if (e->event_pending < SGXEMU_TASK_QUEUE)
+			e->event_pending_in0[e->event_pending] = in0;
 		e->event_pending++;
 		return;
 	}
-	start_event(e, core);
+	start_event(e, core, in0);
 }
 
 /*
@@ -74,7 +80,8 @@ void sgxemu_edm_event(struct sgxemu *e, unsigned int core, uint32_t bits, uint32
 	if (!on)
 		return;
 	sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "event 0x%08x starts the event program", on);
-	sgxemu_edm_kick(e, 0);
+	/* model: in0 for an event other than the timer's is not known */
+	sgxemu_edm_kick(e, 0, (on & SGX_CR_EVENT_STATUS_TIMER_FLAG) ? SGXEMU_PDS_IN0_RAW_TIMER : 0);
 }
 
 void sgxemu_edm_emit(struct sgxemu *e, uint32_t pds_addr, uint32_t ctrl)
@@ -110,6 +117,14 @@ void sgxemu_edm_task_end(struct sgxemu *e)
 		e->emit_held = 0;
 		return;
 	}
+	if (t->suspended) {
+		/*
+		 * hardware: the suspend word leaves 0x0b10 as it was and the EDM starting event
+		 * tasks. model: the held emits start, as after fa440700 (not tried there)
+		 */
+		e->emit_held = 0;
+		return;
+	}
 	/* the held emits never start, and no further event task does */
 	e->emit_n -= e->emit_held;
 	e->emit_held = 0;
@@ -128,12 +143,16 @@ bool sgxemu_edm_next(struct sgxemu *e)
 			e->emit_ctrl[i] = e->emit_ctrl[i + 1];
 		}
 		e->stats.emitted_tasks++;
-		sgxemu_pds_run(e, 0, a, false, sgxemu_usse_emit_limited(ctrl));
+		sgxemu_pds_run(e, 0, a, false, (int)sgxemu_usse_emit_data_words(ctrl), NULL);
 		return true;
 	}
 	if (e->event_pending && !e->edm_wedged) {
+		uint32_t in0 = e->event_pending_in0[0];
+
 		e->event_pending--;
-		start_event(e, 0);
+		for (unsigned int i = 0; i < e->event_pending && i + 1 < SGXEMU_TASK_QUEUE; i++)
+			e->event_pending_in0[i] = e->event_pending_in0[i + 1];
+		start_event(e, 0, in0);
 		return true;
 	}
 	return false;

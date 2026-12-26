@@ -399,6 +399,13 @@
 #define   SGX544_TA_LAST_TILE_Y_MASK		GENMASK(23, 12)
 #define SGX544_CR_TA_FLAGS			0x0218
 #define SGX544_CR_TA_RGN			0x021c	/* the region headers the TA marks */
+/* the region-header clear (sgx544_ta.c sgxemu_ta_region_clear): b0 starts it, it reads 0 */
+#define SGX544_CR_TA_RGN_CLEAR			0x0380
+#define   SGX544_TA_RGN_CLEAR_RUN_SHIFT		0
+#define   SGX544_TA_RGN_CLEAR_RUN_FLAG		BIT(SGX544_TA_RGN_CLEAR_RUN_SHIFT)
+/* EVENT_STATUS2 b5: the clear is done (hardware, with no OTPM write) */
+#define   SGX544_EVENT_STATUS2_RGN_CLEARED_SHIFT	5
+#define   SGX544_EVENT_STATUS2_RGN_CLEARED_FLAG	BIT(SGX544_EVENT_STATUS2_RGN_CLEARED_SHIFT)
 #define SGX544_CR_TA_VDM			0x0238	/* the VDM control stream */
 #define SGX544_CR_TA_SCREEN			0x0248	/* pixels less one: width b0 up, height b12 up */
 #define   SGX544_TA_SCREEN_WIDTH_MASK		GENMASK(11, 0)

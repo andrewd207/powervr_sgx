@@ -152,6 +152,10 @@ struct sgxemu_task_time {
 #define SGXEMU_TIME_WORD_SCALAR_SHIFT		2
 #define SGXEMU_TIME_WORD_SCALAR_FLAG		BIT(SGXEMU_TIME_WORD_SCALAR_SHIFT)
 
+/* the MOE's operands: dst, src0, src1, src2 (usse2.c, smlsi) */
+#define SGXEMU_MOE_OPERANDS		4
+enum { SGXEMU_MOE_DST, SGXEMU_MOE_SRC0, SGXEMU_MOE_SRC1, SGXEMU_MOE_SRC2 };
+
 struct sgxemu_task {
 	uint32_t pc;			/* device address of the next instruction */
 	uint32_t link;			/* br [link]'s return address, for lapc */
@@ -171,9 +175,12 @@ struct sgxemu_task {
 	/* the internal registers i0-i3, four 32-bit lanes each (usse2_float.c) */
 	uint32_t iv[SGXEMU_USSE_IREGS][SGXEMU_USSE_IREG_LANES];
 	bool p[4];
+	/* USSE2: an smlsi ran, and moe_inc (by SGXEMU_MOE_*) replaces the 1 each operand starts with */
+	bool moe_set;
 	unsigned int mem_ops;		/* memory operations so far */
 	bool limited;			/* ten memory operations at most */
 	bool ran_fa44;			/* fa440700 ran: the EDM may start another event task */
+	bool suspended;			/* the suspend word ended it (usse2.c USSE_WORD_SUSPEND_RAW) */
 	bool event;			/* started by an event, not an emit */
 	unsigned int core;
 	/* a 3D task (pixel, end of tile): its pixel and tile; NULL for the EDM's tasks */
@@ -268,6 +275,7 @@ struct sgxemu {
 	bool edm_wedged;		/* a task ended without fa440700 */
 	bool edm_running;
 	unsigned int event_pending;	/* event tasks asked for while one ran */
+	uint32_t event_pending_in0[SGXEMU_TASK_QUEUE];	/* their causes, oldest first */
 	uint32_t emit_queue[SGXEMU_TASK_QUEUE];
 	uint32_t emit_ctrl[SGXEMU_TASK_QUEUE];
 	unsigned int emit_n;
@@ -327,7 +335,16 @@ int sgxemu_mmu_walk(struct sgxemu *e, unsigned int core, enum sgxemu_req req, ui
 		    uint64_t *pa, uint64_t tables[SGXEMU_MMU_LEVELS]);
 
 /* pds.c: run the PDS program at @addr; launches what its DOUTU asks for */
-int sgxemu_pds_run(struct sgxemu *e, unsigned int core, uint32_t addr, bool event, bool limited);
+/* @data_words: an emit's program's data (its control word's rows), or -1 for the event's;
+ * @in: an event program's inputs (rows 0x20 up), or NULL for zeros */
+#define SGXEMU_PDS_EVENT_INPUTS		12
+/* in0, the event program's cause (hardware, sgx544-a31.md "The event program's inputs") */
+#define SGXEMU_PDS_IN0_RAW_KICK2	0x00010000u
+#define SGXEMU_PDS_IN0_RAW_TIMER	0x00000002u
+/* the timer's start: EVENT_TIMER (its run flag and count) in in4 */
+#define SGXEMU_PDS_IN_TIMER		4
+int sgxemu_pds_run(struct sgxemu *e, unsigned int core, uint32_t addr, bool event, int data_words,
+		   const uint32_t in[SGXEMU_PDS_EVENT_INPUTS]);
 /* where a program's code starts when nothing says (pds.c's heuristic), or -1 */
 int sgxemu_pds_code_start(const uint32_t *w, unsigned int n);
 /* a DOUTU word 0's code offset from its base, in bytes */
@@ -394,7 +411,8 @@ bool sgxemu_ta_emit(struct sgxemu *e, struct sgxemu_task *t);
 bool sgxemu_3d_pending(const struct sgxemu *e);
 /* run the 3D kicks that wait, each to its end */
 void sgxemu_3d_run(struct sgxemu *e);
-bool sgxemu_usse_emit_limited(uint32_t ctrl);
+/* the data words of the program an emit with control word @ctrl starts */
+unsigned int sgxemu_usse_emit_data_words(uint32_t ctrl);
 /* the text of one instruction, as sgx2-disasm prints the forms the model runs */
 int sgxemu_usse2_format(uint32_t lo, uint32_t hi, char *buf, size_t len);
 
@@ -478,7 +496,8 @@ bool sgxemu_usse2_lowp_describe(uint64_t w, struct sgxemu_lowp_form *f);
 bool sgxemu_mmu_bypassed(struct sgxemu *e, unsigned int core);
 
 /* edm.c */
-void sgxemu_edm_kick(struct sgxemu *e, unsigned int core);
+/* @in0: the cause, SGXEMU_PDS_IN0_RAW_* (0 for an event the model knows no input of) */
+void sgxemu_edm_kick(struct sgxemu *e, unsigned int core, uint32_t in0);
 void sgxemu_edm_event(struct sgxemu *e, unsigned int core, uint32_t bits, uint32_t master_bits);
 void sgxemu_edm_emit(struct sgxemu *e, uint32_t pds_addr, uint32_t ctrl);
 void sgxemu_edm_task_end(struct sgxemu *e);

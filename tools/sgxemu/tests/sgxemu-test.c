@@ -608,6 +608,85 @@ static void test_tex(void)
 	rig_close(&r);
 }
 
+/* ---- the F32, F32F32, UNORM16 and UNORM16X2 formats ---------------------- */
+
+#define T_TEX_FMT_F32		0x12u	/* T1 b24-28 */
+#define T_TEX_FMT_F32F32	0x1eu
+#define T_TEX_FMT_UNORM16	0x09u
+#define T_TEX_FMT_UNORM16X2	0x0fu
+#define T_TEX_WIDE_VA		(T_TEX_VA + 0x4000)
+#define T_F32_NAN_BITS		0x7fc12345u	/* a quiet NaN with payload: kept as written */
+#define T_F32_DENORMAL_BITS	0x00000001u
+#define T_UNORM16_MAX		0xffffu
+#define T_UNORM16_HALF		0x8000u
+
+static uint32_t tex_t1_fmt(unsigned int w, unsigned int h, unsigned int fmt)
+{
+	return (h - 1) | (w - 1) << T_TEX_WIDTH_SHIFT | fmt << T_TEX_FMT_SHIFT |
+	       T_TEX_LAYOUT_LINEAR << T_TEX_LAYOUT_SHIFT;
+}
+
+static uint32_t f32_bits(float f)
+{
+	uint32_t u;
+
+	memcpy(&u, &f, sizeof(u));
+	return u;
+}
+
+static void test_tex_wide_formats(void)
+{
+	struct rig r;
+	struct sgxemu_tex_coord tc = { 0 };
+	float c[SGXEMU_TEX_CHANNELS];
+	uint32_t t[4];
+
+	rig_open(&r, "a31-mp2");
+	clocks_on(r.e);
+	testmem_map_identity(r.mem);
+	sgxemu_write(r.e, SGX_CR_BIF_CTRL, 0);
+	sgxemu_write(r.e, SGX_CR_BIF_DIR_LIST_BASE0, TESTMEM_PD_PA);
+	sgxemu_write(r.e, SGX544_CR_0BB4, 0);
+	t[0] = T_TEX_T0_NO_MIPS;
+	t[2] = T_TEX_WIDE_VA;
+	t[3] = T_TEX_T3_B13;
+
+	/* F32: a 2 x 1 linear texture; a NaN's bits come back, and a linear request is nearest */
+	testmem_w32(r.mem, T_TEX_WIDE_VA, T_F32_NAN_BITS);
+	testmem_w32(r.mem, T_TEX_WIDE_VA + 4, T_F32_DENORMAL_BITS);
+	t[1] = tex_t1_fmt(2, 1, T_TEX_FMT_F32);
+	tc.u = 0.25f;
+	tc.v = 0.5f;
+	CHECK(sgxemu_tex544_sample(r.e, 0, t, &tc, c) == 0, "an F32 sample ran");
+	CHECK_EQ(f32_bits(c[0]), T_F32_NAN_BITS, "F32 keeps a NaN's bits");
+	CHECK_EQ(f32_bits(c[3]), f32_bits(1.0f), "F32's alpha reads 1");
+	t[0] = T_TEX_T0_NO_MIPS | T_TEX_T0_LINEAR;
+	tc.u = 0.75f;
+	CHECK(sgxemu_tex544_sample(r.e, 0, t, &tc, c) == 0, "an F32 linear sample ran");
+	CHECK_EQ(f32_bits(c[0]), T_F32_DENORMAL_BITS, "F32 linear is nearest: a denormal kept");
+
+	/* F32F32: two words a texel, both channels kept */
+	t[0] = T_TEX_T0_NO_MIPS;
+	t[1] = tex_t1_fmt(1, 1, T_TEX_FMT_F32F32);
+	tc.u = 0.5f;
+	CHECK(sgxemu_tex544_sample(r.e, 0, t, &tc, c) == 0, "an F32F32 sample ran");
+	CHECK_EQ(f32_bits(c[0]), T_F32_NAN_BITS, "F32F32's first word");
+	CHECK_EQ(f32_bits(c[1]), T_F32_DENORMAL_BITS, "F32F32's second word");
+	CHECK_EQ(f32_bits(c[2]), f32_bits(0.0f), "F32F32's third channel reads 0");
+
+	/* UNORM16 and UNORM16X2: n / 65535, little-endian halves */
+	testmem_w32(r.mem, T_TEX_WIDE_VA, T_UNORM16_MAX | T_UNORM16_HALF << 16);
+	t[1] = tex_t1_fmt(1, 1, T_TEX_FMT_UNORM16);
+	CHECK(sgxemu_tex544_sample(r.e, 0, t, &tc, c) == 0, "a UNORM16 sample ran");
+	CHECK_EQ(f32_bits(c[0]), f32_bits(1.0f), "UNORM16 0xffff reads 1");
+	CHECK_EQ(f32_bits(c[1]), f32_bits(0.0f), "UNORM16's second channel reads 0");
+	t[1] = tex_t1_fmt(1, 1, T_TEX_FMT_UNORM16X2);
+	CHECK(sgxemu_tex544_sample(r.e, 0, t, &tc, c) == 0, "a UNORM16X2 sample ran");
+	CHECK_EQ(f32_bits(c[1]), f32_bits((float)T_UNORM16_HALF / (float)T_UNORM16_MAX),
+		 "UNORM16X2's second half");
+	rig_close(&r);
+}
+
 /* ---- a discarding pixel program's two phases and its kill --------------- */
 
 #define T_PHAS0_LO(target)	((uint32_t)(target))	/* phas.i #target, #1 [wait=1] */
@@ -716,6 +795,7 @@ int main(void)
 	test_edm_emit(1);
 	test_edm_emit(0);
 	test_tex();
+	test_tex_wide_formats();
 	test_discard();
 	test_ima32();
 	printf("%d checks, %d failed\n", checks, failures);

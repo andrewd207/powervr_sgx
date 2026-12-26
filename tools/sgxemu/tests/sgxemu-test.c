@@ -1239,6 +1239,182 @@ static void test_region_clear(void)
 	region_clear(0x1001, 0x100, spread, sizeof(spread) / sizeof(spread[0]));
 }
 
+/* ---- facts of 2026-12-11 and 2026-12-15 (sgx544-emulator.md "Settled on the hardware") -- */
+
+/* 0x024c = 2, the state load's: EVENT_STATUS b21 (the tablet read 0x00200100 after the load) */
+#define T_DPM_LOAD_RAW		4u	/* 0x0694, 0x0698: the load */
+#define T_OTPM_LOAD_RAW		2u	/* 0x024c: the load's */
+#define T_OTPM_FLUSH_RAW	4u	/* 0x024c: the store's */
+#define T_EVENT_B21		0x00200000u
+#define T_EVENT_3D_LOADED	0x00000100u
+
+static void test_otpm_load_event(void)
+{
+	struct rig r;
+
+	rig_open(&r, "a31-mp2");
+	clocks_on(r.e);
+	sgxemu_write(r.e, T_CORE0_BANK + SGX_CR_OTPM, T_OTPM_FLUSH_RAW);
+	CHECK_EQ(sgxemu_read(r.e, T_CORE0_BANK + SGX_CR_EVENT_STATUS) & T_EVENT_B21, 0u,
+		 "0x024c = 4 raises no b21");
+	sgxemu_write(r.e, T_CORE0_BANK + SGX_CR_DPM_TA_STATE_CTL, T_DPM_LOAD_RAW);
+	sgxemu_write(r.e, T_CORE0_BANK + SGX_CR_DPM_3D_STATE_CTL, T_DPM_LOAD_RAW);
+	sgxemu_write(r.e, T_CORE0_BANK + SGX_CR_OTPM, T_OTPM_LOAD_RAW);
+	CHECK_EQ(sgxemu_read(r.e, T_CORE0_BANK + SGX_CR_EVENT_STATUS) & (T_EVENT_B21 | T_EVENT_3D_LOADED),
+		 T_EVENT_B21 | T_EVENT_3D_LOADED, "after the load, EVENT_STATUS b21 and b8");
+	CHECK_EQ(sgxemu_last_error(r.e)[0], 0, "no error");
+	rig_close(&r);
+}
+
+/*
+ * The pixel control word's b13 and b14: address bit 31 of the primary's and the secondary's
+ * fetch. The programs are only at 0x80800000 up (a page table of their own); the same
+ * addresses without bit 31 are not mapped, so a dropped bit faults there.
+ */
+#define T_HI_PT_PA		0x3000u		/* the page table for 0x80800000 up */
+#define T_HI_VA			0x80800000u
+#define T_PDE_SPAN_BYTES	0x00400000u	/* what one page directory entry maps */
+#define T_HI_PDE		(T_HI_VA / T_PDE_SPAN_BYTES)
+#define T_HI_PAGE_PA		0x00050000u	/* what 0x80800000 maps */
+#define T_PIX_PRIMARY_LOW	0x00800000u	/* the programs' addresses without bit 31 */
+#define T_PIX_SECONDARY_LOW	0x00800100u
+#define T_PIX_DATA_WORDS	4u
+#define T_PDS_STATE_ADDR_UNIT_BYTES	16u
+#define T_PDS_STATE_DATA_MASK	GENMASK(31, 27)	/* the data words over 4 */
+#define T_PIX_STATE(addr)	((addr) / T_PDS_STATE_ADDR_UNIT_BYTES | \
+				 FIELD_PREP(T_PDS_STATE_DATA_MASK, T_PIX_DATA_WORDS / 4u))
+#define T_PCTL_PRIMARY_B31_SHIFT	13
+#define T_PCTL_PRIMARY_B31_FLAG		BIT(T_PCTL_PRIMARY_B31_SHIFT)
+#define T_PCTL_SECONDARY_B31_SHIFT	14
+#define T_PCTL_SECONDARY_B31_FLAG	BIT(T_PCTL_SECONDARY_B31_SHIFT)
+#define T_PE_PDS_VA		0x00050400u	/* the pixel event's program: a halt */
+#define T_BG_BLOCK_VA		0x00051000u
+#define T_BG_WORDS		24u
+#define T_BG_SECONDARY_WORD	0u
+#define T_BG_PCTL_WORD		1u
+#define T_BG_PRIMARY_WORD	2u
+#define T_BG_WIDTH_WORD		18u
+#define T_BG_HEIGHT_WORD	20u
+#define T_BG_SIZE_BIAS_PX	0x1000u
+#define T_BG_WIDTH_MASK		GENMASK(31, 16)
+#define T_BG_HEIGHT_MASK	GENMASK(23, 8)
+#define T_BG_SIZE_32PX_W	FIELD_PREP(T_BG_WIDTH_MASK, T_BG_SIZE_BIAS_PX + 32u)
+#define T_BG_SIZE_32PX_H	FIELD_PREP(T_BG_HEIGHT_MASK, T_BG_SIZE_BIAS_PX + 32u)
+#define T_BG_OBJECT_TAG		0x02000000u
+
+static void put_halt_program(struct testmem *m, uint32_t pa)
+{
+	for (unsigned int i = 0; i < T_PIX_DATA_WORDS; i++)
+		testmem_w32(m, pa + 4 * i, 0);
+	testmem_w32(m, pa + 4 * T_PIX_DATA_WORDS, T_PDS_HALT_RAW);
+}
+
+static void pctl_render(uint32_t pctl, const char *want_fault)
+{
+	struct rig r;
+	const char *err;
+
+	rig_open(&r, "a31-mp2");
+	rig_edm(&r, T_EVENT_DATA0_KERNEL);
+	testmem_w32(r.mem, TESTMEM_PD_PA + 4 * T_HI_PDE, T_HI_PT_PA | TESTMEM_PTE_VALID_FLAG);
+	testmem_w32(r.mem, T_HI_PT_PA, T_HI_PAGE_PA | TESTMEM_PTE_VALID_FLAG);
+	put_halt_program(r.mem, T_HI_PAGE_PA + (T_PIX_PRIMARY_LOW % TESTMEM_PAGE_BYTES));
+	put_halt_program(r.mem, T_HI_PAGE_PA + (T_PIX_SECONDARY_LOW % TESTMEM_PAGE_BYTES));
+	testmem_w32(r.mem, T_PE_PDS_VA, T_PDS_HALT_RAW);
+	for (unsigned int i = 0; i < T_BG_WORDS; i++)
+		testmem_w32(r.mem, T_BG_BLOCK_VA + 4 * i, 0);
+	testmem_w32(r.mem, T_BG_BLOCK_VA + 4 * T_BG_SECONDARY_WORD, T_PIX_STATE(T_PIX_SECONDARY_LOW));
+	testmem_w32(r.mem, T_BG_BLOCK_VA + 4 * T_BG_PCTL_WORD, pctl);
+	testmem_w32(r.mem, T_BG_BLOCK_VA + 4 * T_BG_PRIMARY_WORD, T_PIX_STATE(T_PIX_PRIMARY_LOW));
+	testmem_w32(r.mem, T_BG_BLOCK_VA + 4 * T_BG_WIDTH_WORD, T_BG_SIZE_32PX_W);
+	testmem_w32(r.mem, T_BG_BLOCK_VA + 4 * T_BG_HEIGHT_WORD, T_BG_SIZE_32PX_H);
+	sgxemu_write(r.e, SGX_CR_BIF_3D_REQ_BASE, 0);
+	sgxemu_write(r.e, SGX544_CR_3D_RENDER_TYPE, SGX544_RENDER_TYPE_VAL_TRANSFER);
+	sgxemu_write(r.e, SGX544_CR_3D_FIRST_TILE, 0);
+	sgxemu_write(r.e, SGX544_CR_3D_LAST_TILE, 0);
+	sgxemu_write(r.e, SGX544_CR_ISP_BGOBJ, SGX544_ISP_BGOBJ_ON_FLAG);
+	sgxemu_write(r.e, SGX544_CR_ISP_BG_OBJECT, T_BG_OBJECT_TAG |
+		     T_BG_BLOCK_VA / SGX544_BG_OBJECT_BLOCK_UNIT_BYTES);
+	sgxemu_write(r.e, SGX544_CR_PIXEL_EVENT_PDS, T_PE_PDS_VA);
+	sgxemu_write(r.e, SGX544_CR_PIXEL_EVENT_ROWS, 0);
+	sgxemu_write(r.e, T_CORE0_BANK + SGX544_CR_3D_KICK, SGX544_CR_3D_KICK_START_FLAG);
+	sgxemu_run(r.e, T_RUN_INSNS);
+	err = sgxemu_last_error(r.e);
+	if (want_fault)
+		CHECK(strstr(err, want_fault) != NULL, "pctl 0x%08x: error \"%s\", want a fault at %s",
+		      pctl, err, want_fault);
+	else
+		CHECK(err[0] == 0, "pctl 0x%08x: error \"%s\"", pctl, err);
+	rig_close(&r);
+}
+
+static void test_pctl_addr_b31(void)
+{
+	pctl_render(T_PCTL_PRIMARY_B31_FLAG | T_PCTL_SECONDARY_B31_FLAG, NULL);
+	pctl_render(T_PCTL_PRIMARY_B31_FLAG, "0x00800100");	/* the secondary's bit dropped */
+	pctl_render(T_PCTL_SECONDARY_B31_FLAG, "0x00800000");	/* the primary's */
+}
+
+/*
+ * The TA writes the stream offsets: after a kick with a terminate, each inside tile's word 1
+ * is its stream's offset from the PB base, 0x1000, 0x1040, ... in array order (the tablet's
+ * 2 x 2 tiles: entries 0, 1, 4 and 5), and each stream is ended. Word 1 starts as garbage.
+ */
+#define T_PB_VA			0x00100000u	/* BIF_TA_REQ_BASE */
+#define T_VDM_VA		0x00052000u
+#define T_TERM_PDS_VA		0x00052100u
+#define T_VDM_TYPE_MASK		GENMASK(31, 28)
+#define T_VDM_TYPE_VAL_TERMINATE	6u
+#define T_VDM_PDS_UNIT_BYTES	16u
+#define T_VDM_TERMINATE_W0	(FIELD_PREP(T_VDM_TYPE_MASK, T_VDM_TYPE_VAL_TERMINATE) | \
+				 T_TERM_PDS_VA / T_VDM_PDS_UNIT_BYTES)
+#define T_VDM_END		0xc0000000u
+#define T_STREAM_END		0xc0000000u
+#define T_STREAM_FIRST		0x1000u
+#define T_STREAM_BLOCK		0x40u
+#define T_LAST_TILE_2X2		0x1001u
+#define T_MT_STRIDE_16		0x10u
+#define T_RGN_W1_BYTE		4u
+#define T_OUTSIDE_ENTRY		2u
+
+static void test_ta_stream_offsets(void)
+{
+	static const unsigned int inside[] = { 0, 1, 4, 5 };
+	struct rig r;
+
+	rig_open(&r, "a31-mp2");
+	rig_edm(&r, T_EVENT_DATA0_KERNEL);
+	for (unsigned int i = 0; i < T_RGN_FILL_BYTES; i += 4)
+		testmem_w32(r.mem, T_RGN_VA + i, T_RGN_FILL_RAW);
+	sgxemu_write(r.e, T_CR_MT_X, T_MT_4_RAW);
+	sgxemu_write(r.e, T_CR_MT_Y, T_MT_4_RAW);
+	sgxemu_write(r.e, T_CR_MT_STRIDE, T_MT_STRIDE_16);
+	sgxemu_write(r.e, SGX544_CR_TA_LAST_TILE, T_LAST_TILE_2X2);
+	sgxemu_write(r.e, SGX544_CR_TA_RGN, T_RGN_VA);
+	sgxemu_write(r.e, SGX544_CR_TA_RGN_CLEAR, SGX544_TA_RGN_CLEAR_RUN_FLAG);
+	sgxemu_write(r.e, SGX_CR_BIF_TA_REQ_BASE, T_PB_VA);
+	testmem_w32(r.mem, T_TERM_PDS_VA, T_PDS_HALT_RAW);
+	testmem_w32(r.mem, T_VDM_VA, T_VDM_TERMINATE_W0);
+	testmem_w32(r.mem, T_VDM_VA + 4, 0);
+	testmem_w32(r.mem, T_VDM_VA + 8, T_VDM_END);
+	sgxemu_write(r.e, SGX544_CR_TA_VDM, T_VDM_VA);
+	sgxemu_write(r.e, SGX544_CR_TA_KICK, SGX544_TA_KICK_RUN_FLAG);
+	sgxemu_run(r.e, T_RUN_INSNS);
+	CHECK(sgxemu_last_error(r.e)[0] == 0, "TA kick: error \"%s\"", sgxemu_last_error(r.e));
+	for (unsigned int k = 0; k < sizeof(inside) / sizeof(inside[0]); k++) {
+		uint32_t off = T_STREAM_FIRST + T_STREAM_BLOCK * k;
+
+		CHECK(testmem_r32(r.mem, T_RGN_VA + T_RGN_ENTRY_BYTES * inside[k] + T_RGN_W1_BYTE) == off,
+		      "entry %u's word 1: 0x%08x, want 0x%08x", inside[k],
+		      testmem_r32(r.mem, T_RGN_VA + T_RGN_ENTRY_BYTES * inside[k] + T_RGN_W1_BYTE), off);
+		CHECK_EQ(testmem_r32(r.mem, T_PB_VA + off), T_STREAM_END, "the stream is ended");
+	}
+	CHECK_EQ(testmem_r32(r.mem, T_RGN_VA + T_RGN_ENTRY_BYTES * T_OUTSIDE_ENTRY + T_RGN_W1_BYTE),
+		 T_RGN_FILL_RAW,
+		 "an outside entry's word 1 left as it was");
+	rig_close(&r);
+}
+
 /* ---- the texture unit ---------------------------------------------------- */
 
 #define T_TEX_VA		0x00040000u
@@ -2248,6 +2424,9 @@ int main(void)
 	test_round4_suspend();
 	test_st_h1();
 	test_region_clear();
+	test_otpm_load_event();
+	test_pctl_addr_b31();
+	test_ta_stream_offsets();
 	test_tex();
 	test_tex_wide_formats();
 	test_discard();

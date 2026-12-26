@@ -144,6 +144,16 @@
 /* a tile's control stream: its end, and the word of one nothing has written */
 #define STREAM_RAW_TERMINATE		0xc0000000u
 #define STREAM_UNWRITTEN_RAW		0
+/*
+ * The streams the TA lays out. C (2026-12-15, A31, a scene of 2 x 2 tiles): after the draw
+ * kick (state, draw, terminate) each used tile's word 1 holds its stream's offset from the PB
+ * base (0x0c90), 0x1000, 0x1040, 0x1080, 0x10c0 in region-array order: a 64-byte block a
+ * tile, from block 0x40. ASSUMPTION: the first block is always 0x40 (on the tablet the free
+ * list gave the PB's pages 0 and 1, the objects and the streams), and a second core's array
+ * takes the blocks after the first core's. model: they are written at the terminate.
+ */
+#define STREAM_FIRST_OFF_BYTES		0x1000
+#define STREAM_BLOCK_BYTES		0x40
 #define RGN_W0_OUTSIDE_SHIFT		9
 #define RGN_W0_OUTSIDE_FLAG		BIT(RGN_W0_OUTSIDE_SHIFT)
 #define RGN_W0_FIRST_SHIFT		26
@@ -725,13 +735,14 @@ static uint32_t mt_side(uint32_t tiles, uint32_t grid)
 }
 
 /*
- * One core's region headers: their first and last marks, and an end for each tile's
- * control stream that nothing wrote. On the hardware the TA writes the streams of a TA
- * scene; our driver's kernel path leaves them to it, zeroed. model: the triangles stay in
- * the model's scene (the 3D draws them from there), so the TA writes only the streams'
- * ends, and leaves a stream the host wrote as it is.
+ * One core's region headers: their first and last marks, and for each inside tile a stream
+ * from @next (its offset into word 1, the next block taken). On the hardware the TA writes
+ * the streams of a TA scene; our driver's kernel path leaves them to it, zeroed. model: the
+ * triangles stay in the model's scene (the 3D draws them from there), so the TA writes only
+ * the streams' ends, and leaves a stream the host wrote (word 1 at a readable, nonzero first
+ * word) as it is, word 1 included.
  */
-static void mark_regions(struct sgxemu *e, uint32_t rgn, uint32_t entries)
+static void mark_regions(struct sgxemu *e, uint32_t rgn, uint32_t entries, uint32_t *next)
 {
 	uint32_t req = e->core[0].w[SGX_CR_BIF_TA_REQ_BASE / 4];
 	uint32_t w0 = 0, w1 = 0, first = 0, last = 0, head = 0;
@@ -746,8 +757,14 @@ static void mark_regions(struct sgxemu *e, uint32_t rgn, uint32_t entries)
 		if (!(w0 & RGN_W0_OUTSIDE_FLAG)) {
 			lastin = (int)i;
 			last = w0;
-			if (rd32(e, req + w1, &head) && head == STREAM_UNWRITTEN_RAW)
-				wr32(e, req + w1, STREAM_RAW_TERMINATE);
+			if (rd32(e, req + w1, &head) && head != STREAM_UNWRITTEN_RAW)
+				continue;
+			w1 = *next;
+			*next += STREAM_BLOCK_BYTES;
+			if (!wr32(e, rgn + i * RGN_ENTRY_BYTES + RGN_W1_BYTE, w1) ||
+			    !wr32(e, req + w1, STREAM_RAW_TERMINATE))
+				sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG,
+					    "TA: region %u's stream at 0x%08x not written", i, req + w1);
 		}
 	}
 	if (lastin >= 0) {
@@ -771,6 +788,7 @@ static void terminate(struct sgxemu *e, struct sgxemu_ta *ta, unsigned int tiles
 				 TILE_SPLIT_4X : 1;
 	uint32_t grid = tiles_x * tiles_y >= MT_GRID_LARGE_MIN_TILES ? MT_GRID_LARGE : MT_GRID_SMALL;
 	uint32_t entries = grid * mt_side(tiles_x * split, grid) * grid * mt_side(tiles_y * split, grid);
+	uint32_t next = STREAM_FIRST_OFF_BYTES;
 
 	ta->scene.closed = true;
 	/* the cores MASTER_CORE enables: a core left off has no array */
@@ -781,7 +799,7 @@ static void terminate(struct sgxemu *e, struct sgxemu_ta *ta, unsigned int tiles
 		for (unsigned int k = 0; k < c; k++)
 			seen |= e->core[k].w[SGX544_CR_TA_RGN / 4] == rgn;
 		if (!seen) {
-			mark_regions(e, rgn, entries);
+			mark_regions(e, rgn, entries, &next);
 			sgxemu_time_ta_regions(e, entries);
 		}
 	}

@@ -482,6 +482,8 @@ static void core_write(struct sgxemu *e, unsigned int c, uint32_t off, uint32_t 
 			sgxemu_raise(e, c, SGX_CR_EVENT_STATUS, SGX_CR_EVENT_STATUS_OTPM_INVAL_FLAG);
 			sgxemu_raise(e, c, SGX_CR_EVENT_STATUS2, SGX_CR_EVENT_STATUS2_OTPM_INVAL_FLAG);
 		}
+		if (v & SGX_CR_OTPM_LOAD_FLAG)
+			sgxemu_raise(e, c, SGX_CR_EVENT_STATUS, SGX_CR_EVENT_STATUS_OTPM_LOADED_FLAG);
 		if (v & SGX_CR_OTPM_FLUSH_FLAG)
 			sgxemu_raise(e, c, SGX_CR_EVENT_STATUS, SGX_CR_EVENT_STATUS_OTPM_FLUSHED_FLAG);
 		if (v & SGX_CR_OTPM_CLEAR_FLAG)

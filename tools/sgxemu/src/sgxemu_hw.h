@@ -234,6 +234,9 @@ _Static_assert(SGX_MAX_CORES <= 32, "a kicked-cores mask is 32 bits");
 #define SGX_CR_OTPM			0x024c
 #define   SGX_CR_OTPM_INVAL_SHIFT		0
 #define   SGX_CR_OTPM_INVAL_FLAG		BIT(SGX_CR_OTPM_INVAL_SHIFT)
+/* the state load's bit (0x024c = 2 after the DPM loads), done in EVENT_STATUS b21 below */
+#define   SGX_CR_OTPM_LOAD_SHIFT		1
+#define   SGX_CR_OTPM_LOAD_FLAG			BIT(SGX_CR_OTPM_LOAD_SHIFT)
 #define   SGX_CR_OTPM_CLEAR_SHIFT		3
 #define   SGX_CR_OTPM_FLUSH_SHIFT		2	/* our kernel's store: 0x024c = 4 */
 #define   SGX_CR_OTPM_FLUSH_FLAG		BIT(SGX_CR_OTPM_FLUSH_SHIFT)
@@ -242,6 +245,9 @@ _Static_assert(SGX_MAX_CORES <= 32, "a kicked-cores mask is 32 bits");
 #define   SGX_CR_EVENT_STATUS_OTPM_FLUSHED_FLAG	BIT(SGX_CR_EVENT_STATUS_OTPM_FLUSHED_SHIFT)
 #define   SGX_CR_EVENT_STATUS_OTPM_INVAL_SHIFT	20
 #define   SGX_CR_EVENT_STATUS_OTPM_INVAL_FLAG	BIT(SGX_CR_EVENT_STATUS_OTPM_INVAL_SHIFT)
+/* C (2026-12-15, A31): after 0x0694 = 4, 0x0698 = 4, 0x024c = 2, EVENT_STATUS reads 0x00200100 */
+#define   SGX_CR_EVENT_STATUS_OTPM_LOADED_SHIFT	21
+#define   SGX_CR_EVENT_STATUS_OTPM_LOADED_FLAG	BIT(SGX_CR_EVENT_STATUS_OTPM_LOADED_SHIFT)
 #define   SGX_CR_EVENT_STATUS2_OTPM_CLEAR_SHIFT	12
 #define   SGX_CR_EVENT_STATUS2_OTPM_CLEAR_FLAG	BIT(SGX_CR_EVENT_STATUS2_OTPM_CLEAR_SHIFT)
 /* the invalidate's second event: our kernel's first-kick clear waits for it after

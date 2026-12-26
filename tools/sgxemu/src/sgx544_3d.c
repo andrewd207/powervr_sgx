@@ -53,6 +53,17 @@
 #define PDS_STATE_ADDR_UNIT_BYTES	16
 #define PDS_STATE_DATA_MASK		GENMASK(31, 27)
 #define PDS_STATE_DATA_UNIT_WORDS	4
+/*
+ * The pixel control word (an object's or the background's second PDS word). C (2026-12-11,
+ * A31): b13 sets address bit 31 of the primary program's fetch, b14 the secondary's, so
+ * programs can live from 0x80000000 up while the state word holds only b0-26 << 4.
+ */
+#define PCTL_PRIMARY_ADDR_B31_SHIFT	13
+#define PCTL_PRIMARY_ADDR_B31_FLAG	BIT(PCTL_PRIMARY_ADDR_B31_SHIFT)
+#define PCTL_SECONDARY_ADDR_B31_SHIFT	14
+#define PCTL_SECONDARY_ADDR_B31_FLAG	BIT(PCTL_SECONDARY_ADDR_B31_SHIFT)
+#define PDS_ADDR_B31_SHIFT		31
+#define PDS_ADDR_B31_FLAG		BIT(PDS_ADDR_B31_SHIFT)
 /* the region array (sgx544_words.h SGX544_RGN_*) */
 #define RGN_ENTRY_WORDS			3
 #define RGN_W0_Y_MASK			GENMASK(7, 0)
@@ -254,6 +265,12 @@ static float f32(uint32_t u)
 static uint32_t pds_addr(uint32_t state)
 {
 	return FIELD_GET(PDS_STATE_ADDR_MASK, state) * PDS_STATE_ADDR_UNIT_BYTES;
+}
+
+/* a pixel program's address: the state word's, plus bit 31 when @pctl has @b31_flag */
+static uint32_t pixel_pds_addr(uint32_t state, uint32_t pctl, uint32_t b31_flag)
+{
+	return pds_addr(state) | ((pctl & b31_flag) ? PDS_ADDR_B31_FLAG : 0);
 }
 
 /* the data words a state word gives, or -1 (then pds.c's heuristic) */
@@ -699,14 +716,18 @@ static void shade(struct sgxemu *e, struct sgxemu_tile *tile, const uint32_t pds
 	static struct shade_start start;
 
 	if (pds[BG_SECONDARY_WORD]) {
-		if (sgxemu_pds544_run(e, tile->core, pds_addr(pds[BG_SECONDARY_WORD]),
+		if (sgxemu_pds544_run(e, tile->core, pixel_pds_addr(pds[BG_SECONDARY_WORD],
+								     pds[BG_PCTL_WORD],
+								     PCTL_SECONDARY_ADDR_B31_FLAG),
 				      pds_data(pds[BG_SECONDARY_WORD]), NULL, 0, SGXEMU_PDS544_SECONDARY,
 				      &sec))
 			return;
 		if (sec.launched)
 			run_task(e, tile, sec.doutu[0], -1, -1, NULL, 0, NULL);
 	}
-	if (sgxemu_pds544_run(e, tile->core, pds_addr(pds[BG_PRIMARY_WORD]),
+	if (sgxemu_pds544_run(e, tile->core, pixel_pds_addr(pds[BG_PRIMARY_WORD],
+							     pds[BG_PCTL_WORD],
+							     PCTL_PRIMARY_ADDR_B31_FLAG),
 			      pds_data(pds[BG_PRIMARY_WORD]), NULL, 0, SGXEMU_PDS544_PRIMARY, &prim) ||
 	    !prim.launched)
 		return;

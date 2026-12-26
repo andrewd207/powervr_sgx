@@ -37,8 +37,8 @@ uint32_t sgxemu_code_base(struct sgxemu *e, unsigned int core, unsigned int idx)
 }
 
 /*
- * @in0: the cause (SGXEMU_PDS_IN0_RAW_*); @in2: the doorbell's flag and count; the timer's
- * start has EVENT_TIMER in in4
+ * @in0: the cause (SGXEMU_PDS_IN0_*); @in2: the doorbell's flag and count; EVENT_TIMER in in4
+ * (round 5: on the S4 every start the driver logged had it, the timer's as round 3 found)
  */
 static void start_event(struct sgxemu *e, unsigned int core, uint32_t in0, uint32_t in2)
 {
@@ -49,8 +49,8 @@ static void start_event(struct sgxemu *e, unsigned int core, uint32_t in0, uint3
 
 	if (e->p->event_pds_offset)
 		base += e->core[core].w[SGX_CR_PDS_EXEC_BASE / 4];
-	if (in0 == SGXEMU_PDS_IN0_RAW_TIMER)
-		in[SGXEMU_PDS_IN_TIMER] = e->core[core].w[SGX_CR_EVENT_TIMER / 4];
+	/* hardware: the timer's start (round 3) and every other start (round 5) */
+	in[SGXEMU_PDS_IN_TIMER] = e->core[core].w[SGX_CR_EVENT_TIMER / 4];
 
 	sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG,
 		    "core %u: event PDS at 0x%08x, in0 0x%08x (EVENT_STATUS 0x%08x, STATUS2 0x%08x)",
@@ -134,14 +134,28 @@ void sgxemu_edm_timer(struct sgxemu *e, unsigned int core)
 void sgxemu_edm_event(struct sgxemu *e, unsigned int core, uint32_t bits, uint32_t master_bits)
 {
 	uint32_t on = core ? 0 : bits & e->core[0].w[SGX_CR_EVENT_PDS_ENABLE / 4];
+	uint32_t mon = 0, in0 = 0;
 
 	if (e->p->master)
-		on |= master_bits & e->master.w[SGX_CR_EVENT_PDS_ENABLE / 4];
+		mon = master_bits & e->master.w[SGX_CR_EVENT_PDS_ENABLE / 4];
+	on |= mon;
 	if (!on)
 		return;
 	sgxemu_logf(e, SGXEMU_TRACE_TASKS_FLAG, "event 0x%08x starts the event program", on);
-	/* model: in0 for an event other than the timer's is not known */
-	sgxemu_edm_kick(e, 0, (on & SGX_CR_EVENT_STATUS_TIMER_FLAG) ? SGXEMU_PDS_IN0_RAW_TIMER : 0);
+	/*
+	 * Hardware (round 5): the master's events have an in0 flag each, core 0's own give 0.
+	 * ASSUMPTION: events rising together give their flags ORed, in one start (each was seen
+	 * alone); the timer's in0 wins, and an event with no flag known gives 0.
+	 */
+	if (mon & SGX_CR_EVENT_STATUS_DPM_COMMIT_FLAG)
+		in0 |= SGXEMU_PDS_IN0_DPM_COMMIT_FLAG;
+	if (mon & SGX_CR_EVENT_STATUS_PIXELBE_END_RENDER_FLAG)
+		in0 |= SGXEMU_PDS_IN0_END_RENDER_FLAG;
+	if (mon & SGX544_EVENT_STATUS_TA_FINISHED_FLAG)
+		in0 |= SGXEMU_PDS_IN0_TA_FINISHED_FLAG;
+	if (on & SGX_CR_EVENT_STATUS_TIMER_FLAG)
+		in0 = SGXEMU_PDS_IN0_RAW_TIMER;
+	sgxemu_edm_kick(e, 0, in0);
 }
 
 void sgxemu_edm_emit(struct sgxemu *e, uint32_t pds_addr, uint32_t ctrl, uint32_t in,

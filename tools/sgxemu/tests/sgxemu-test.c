@@ -617,8 +617,10 @@ static void test_edm_moe_and_h1(void)
 	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 16), 0x33u, "base held: the last of three data");
 	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 20), 0u, "the immediate offset doesn't step");
 	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 24), 0x33u, "the destination stepped to r9");
+	/* round 5 (the S4): without moe the base and data step by smlsi's src0 and src2, 0 here */
 	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 4), 0x11u, "no moe: r10 + 4(0 + 1)");
-	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 0x108), 0x22u, "no moe: r11 + 4(0 + 1 + 1)");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 8), 0x11u, "no moe: r10 + 4(0 + 1 + 1), r2 again");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 0x108), 0u, "no moe: r11 not the second base");
 	CHECK_EQ(sgxemu_last_error(r.e)[0], 0, "no error");
 	rig_close(&r);
 }
@@ -821,26 +823,32 @@ static void test_event_rows(void)
  * in4 into pa0, pa1 and pa4, then the task at code 0 stores them. @timer: the event timer
  * starts the program, not EVENT_KICK2.
  */
+static const uint32_t t_evin_pds[] = {
+	0x0000000f, 0x04000000, 0x00000000, 0x00000100,	/* row 0: DOUTU pair; 0, pa1's control */
+	0x00000000, 0x00000000, 0x00000200, 0x00000300,	/* row 1 */
+	0x00000000, 0x00000000, 0x00000400, 0x00000500,	/* row 2: pa4's control */
+	0x07800206, 0x07800706, 0x07882206, 0x07000185, T_PDS_HALT,
+};
+/* limm r1, #0x30000; st.a.d r1, #0, pa0 [moe]; #1, pa1; #2, pa4; wdf; fa440700; end */
+static const uint32_t t_evin_code[] = {
+	0x00230000, 0xfc200000, 0xa0004000, 0xf0220000, 0xa0004081, 0xf0220000,
+	0xa0004104, 0xf0220000, 0x00000000, 0xf9200000, 0x00000000, 0xfa440700,
+	0x00000000, 0xf8040140,
+};
+
+static void rig_evin(struct rig *r)
+{
+	rig_open(r, "a31-mp2");
+	rig_edm(r, 3);
+	put_prog(r->mem, T_CODE_VA, t_evin_code, sizeof(t_evin_code) / 4);
+	put_prog(r->mem, T_EVENT_PDS_VA, t_evin_pds, sizeof(t_evin_pds) / 4);
+}
+
 static void test_event_inputs(bool timer)
 {
-	static const uint32_t pds[] = {
-		0x0000000f, 0x04000000, 0x00000000, 0x00000100,	/* row 0: DOUTU pair; 0, pa1's control */
-		0x00000000, 0x00000000, 0x00000200, 0x00000300,	/* row 1 */
-		0x00000000, 0x00000000, 0x00000400, 0x00000500,	/* row 2: pa4's control */
-		0x07800206, 0x07800706, 0x07882206, 0x07000185, T_PDS_HALT,
-	};
-	/* limm r1, #0x30000; st.a.d r1, #0, pa0 [moe]; #1, pa1; #2, pa4; wdf; fa440700; end */
-	static const uint32_t code[] = {
-		0x00230000, 0xfc200000, 0xa0004000, 0xf0220000, 0xa0004081, 0xf0220000,
-		0xa0004104, 0xf0220000, 0x00000000, 0xf9200000, 0x00000000, 0xfa440700,
-		0x00000000, 0xf8040140,
-	};
 	struct rig r;
 
-	rig_open(&r, "a31-mp2");
-	rig_edm(&r, 3);
-	put_prog(r.mem, T_CODE_VA, code, sizeof(code) / 4);
-	put_prog(r.mem, T_EVENT_PDS_VA, pds, sizeof(pds) / 4);
+	rig_evin(&r);
 	if (timer) {
 		sgxemu_write(r.e, T_CORE0_BANK + SGX_CR_EVENT_PDS_ENABLE, T_EVENT_ENABLE_TIMER);
 		sgxemu_write(r.e, T_CORE0_BANK + SGX_CR_EVENT_TIMER, T_EVENT_TIMER_RAW);
@@ -853,6 +861,31 @@ static void test_event_inputs(bool timer)
 	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 4), 0u, "in1");
 	/* model: the timer's count is not run down; the hardware read 0x010ffe21 */
 	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 8), timer ? T_EVENT_TIMER_RAW : 0u, "in4");
+	CHECK_EQ(sgxemu_last_error(r.e)[0], 0, "no error");
+	rig_close(&r);
+}
+
+/*
+ * Round 5 (the S4, the driver's probe_event_log): an event the master's enable (0x4a58)
+ * starts has its own in0 flag, b0's (the DPM commit) in0 b2; the same event through core
+ * 0's own enable gives in0 0.
+ */
+#define T_IN0_DPM_COMMIT	0x00000004u
+#define T_MASTER_BANK		0x4000u
+
+static void test_event_input_master(bool master)
+{
+	struct rig r;
+
+	rig_evin(&r);
+	sgxemu_write(r.e, T_MASTER_BANK + SGX_CR_EVENT_PDS_ENABLE,
+		     master ? SGX_CR_EVENT_STATUS_DPM_COMMIT_FLAG : 0);
+	sgxemu_write(r.e, T_CORE0_BANK + SGX_CR_EVENT_PDS_ENABLE,
+		     master ? 0 : SGX_CR_EVENT_STATUS_DPM_COMMIT_FLAG);
+	sgxemu_write(r.e, T_CORE0_BANK + SGX544_CR_DPM_COMMIT, SGX544_CR_DPM_COMMIT_RUN_FLAG);
+	sgxemu_run(r.e, T_RUN_INSNS);
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA), master ? T_IN0_DPM_COMMIT : 0u, "event in0");
+	CHECK_EQ(testmem_r32(r.mem, T_PROBE_VA + 4), 0u, "event in1");
 	CHECK_EQ(sgxemu_last_error(r.e)[0], 0, "no error");
 	rig_close(&r);
 }
@@ -2196,6 +2229,8 @@ int main(void)
 	test_event_rows();
 	test_event_inputs(false);
 	test_event_inputs(true);
+	test_event_input_master(true);
+	test_event_input_master(false);
 	test_event_tst();
 	test_emit_doutd(0);
 	test_emit_doutd(T_DOUTD_CTL_REG4_RAW);

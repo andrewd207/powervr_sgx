@@ -103,6 +103,8 @@ test: $(O)/sgxemu-test $(O)/sgxemu-float-test $(O)/sgxemu-lowp-test $(O)/sgxemu-
 	$(O)/sgxemu-usse1-jit-test
 	$(O)/sgxemu-edm tests/edm-round4.lines | diff -u tests/edm-round4.expect - && \
 		echo "edm-round4: as expected"
+	$(O)/sgxemu-edm tests/edm-round5.lines | diff -u tests/edm-round5.expect - && \
+		echo "edm-round5: as expected"
 
 # The decoder against sgx2-disasm's text of the same program.
 check-dis: $(O)/sgxemu-dis

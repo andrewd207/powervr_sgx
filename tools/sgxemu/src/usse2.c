@@ -709,7 +709,9 @@ static void decode(uint64_t w, struct insn *in)
 		in->rpt = F(w, 44, 47);
 		in->end = B(w, USSE_END_POS);
 		in->skipinv = B(w, USSE_SKIPINV_POS);
-		if (in->bw == BW_NONE || B(w, 34) || B(w, 52) || B(w, 53))
+		/* h21 (b53) changes nothing seen: the count and the results of a
+		 * repeated OR matched those without it (round 5, C 2026-12-26 on the S4 and the A31) */
+		if (in->bw == BW_NONE || B(w, 34) || B(w, 52))
 			return;
 		if (in->s2.bank == BANK_IMM)
 			in->s2.num = F(w, 0, 6) | F(w, 14, 20) << 7 | F(w, 36, 37) << 14;
@@ -1858,17 +1860,21 @@ static struct opnd step_by(struct opnd o, unsigned int i, int inc)
 /*
  * Hardware (usse2-isa.md "Loads and stores from a pixel task", round 4): with moe the base,
  * the data and the destination step by the MOE's increments (smlsi; 1 each by default) and
- * the address is base + 4 off; without moe the data and the destination step by 1, a
- * store's base register by 1 and a load's not at all (round 4: a repeated load reads
- * through its one base register), and the address is base + 4 (off + 1 + i). h8 and h9
- * (USSE_LDST_PREINC_POS) as there. A load without moe is one memory operation whatever
- * its repeat; a store, or a load with moe, one per iteration.
+ * the address is base + 4 off; without moe the address is base + 4 (off + 1 + i), a load's
+ * base register is held (round 4: a repeated load reads through its one base register) and
+ * its destination steps by 1 whatever smlsi set, and a store's base register and data step
+ * by the MOE's src0 and src2 increments as with moe (round 5, C 2026-12-26 on the S4 and the A31: after
+ * smlsi src0 0 the base was held, after src0 2 it stepped by two registers, after src2 0
+ * both stores carried the first data register). h8 and h9 (USSE_LDST_PREINC_POS) as there.
+ * A load without moe is one memory operation whatever its repeat; a store, or a load with
+ * moe, one per iteration.
  */
 static bool ldst(struct sgxemu *e, struct sgxemu_task *t, const struct insn *in)
 {
 	bool ld = in->k == K_LD;
-	int inc_base = in->moe ? moe_inc(t, SGXEMU_MOE_SRC0) : ld ? 0 : 1;
-	int inc_data = in->moe ? moe_inc(t, ld ? SGXEMU_MOE_DST : SGXEMU_MOE_SRC2) : 1;
+	int inc_base = ld && !in->moe ? 0 : moe_inc(t, SGXEMU_MOE_SRC0);
+	int inc_data = ld ? (in->moe ? moe_inc(t, SGXEMU_MOE_DST) : 1) :
+			    moe_inc(t, SGXEMU_MOE_SRC2);
 	bool wback = in->preinc || in->postinc;
 	struct opnd last = in->s0;
 	uint32_t off;

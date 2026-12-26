@@ -386,7 +386,20 @@ int sgxemu_mmu_walk(struct sgxemu *e, unsigned int core, enum sgxemu_req req, ui
 /* in0, the event program's cause (hardware, sgx544-a31.md "The event program's inputs") */
 #define SGXEMU_PDS_IN0_RAW_KICK2	0x00010000u
 #define SGXEMU_PDS_IN0_RAW_TIMER	0x00000002u
-/* the timer's start: EVENT_TIMER (its run flag and count) in in4 */
+/*
+ * in0 for an event the master's enable (0x4a58) started, one flag per event (round 5,
+ * C 2026-12-26 on the S4 and the A31, b2 on the S4 only; probe_event_log): EVENT_STATUS b0 (the DPM's
+ * commit or page return) gives b2, b18 (the render's end) b3, b13 (the TA finished) b4. An
+ * event core 0's own enable started gives in0 0.
+ */
+#define SGXEMU_PDS_IN0_DPM_COMMIT_SHIFT	2
+#define SGXEMU_PDS_IN0_DPM_COMMIT_FLAG	BIT(SGXEMU_PDS_IN0_DPM_COMMIT_SHIFT)
+#define SGXEMU_PDS_IN0_END_RENDER_SHIFT	3
+#define SGXEMU_PDS_IN0_END_RENDER_FLAG	BIT(SGXEMU_PDS_IN0_END_RENDER_SHIFT)
+#define SGXEMU_PDS_IN0_TA_FINISHED_SHIFT	4
+#define SGXEMU_PDS_IN0_TA_FINISHED_FLAG	BIT(SGXEMU_PDS_IN0_TA_FINISHED_SHIFT)
+/* EVENT_TIMER (its run flag and count) in in4: the timer's start (round 3) and every other
+ * start the S4 logged (round 5, C 2026-12-26) */
 #define SGXEMU_PDS_IN_TIMER		4
 /* in2: b6 on a doorbell's start, b16 up the doorbells before it since the reset (round 3) */
 #define SGXEMU_PDS_IN_DOORBELL		2

@@ -2488,13 +2488,15 @@ static uint32_t time_flags(uint64_t w)
 	return 0;
 }
 
-/* Run one word; false when the task ended, was killed or stalled. */
-static bool exec(struct sgxemu *e, struct sgxemu_task *t, uint64_t w)
+/*
+ * Run one word, @f being its form_of() (F_NONE for the float classes); false when the task
+ * ended, was killed or stalled.
+ */
+static bool exec_form(struct sgxemu *e, struct sgxemu_task *t, uint64_t w, enum form f)
 {
 	unsigned int cls = USSE1_F(w, USSE1_CLASS_LO, USSE1_CLASS_HI);
 	uint32_t next = t->pc + USSE1_INSN_BYTES;
 	bool bad = false, end = false, ok;
-	enum form f;
 
 	e->stats.insns++;
 	t->hist_pc[t->hist_n % 8] = t->pc;
@@ -2519,8 +2521,6 @@ static bool exec(struct sgxemu *e, struct sgxemu_task *t, uint64_t w)
 		if (r == SGXEMU_FLOAT_FAILED)
 			return stall(e, t, "a float-class instruction the model can't run");
 		f = F_NONE;
-	} else {
-		f = form_of(w, NULL);
 	}
 	if (f == F_NONE) {
 		e->stats.unknown_insns++;
@@ -2590,6 +2590,14 @@ static bool exec(struct sgxemu *e, struct sgxemu_task *t, uint64_t w)
 	return true;
 }
 
+/* Run one word; false when the task ended, was killed or stalled. */
+static bool exec(struct sgxemu *e, struct sgxemu_task *t, uint64_t w)
+{
+	unsigned int cls = USSE1_F(w, USSE1_CLASS_LO, USSE1_CLASS_HI);
+
+	return exec_form(e, t, w, class_mine(cls) ? form_of(w, NULL) : F_NONE);
+}
+
 /* ---- the task's entry points ----------------------------------------------- */
 
 void sgxemu_usse1_task_init(struct sgxemu_task *t)
@@ -2654,4 +2662,198 @@ bool sgxemu_usse1_run(struct sgxemu *e, struct sgxemu_task *t, uint64_t budget)
 			return !t->failed;
 	}
 	return stall(e, t, "ran past the instruction budget");
+}
+
+/* ---- for the code cache (usse1_jit.c) ------------------------------------- */
+
+int sgxemu_usse1_form(uint64_t w)
+{
+	unsigned int cls = USSE1_F(w, USSE1_CLASS_LO, USSE1_CLASS_HI);
+
+	return class_mine(cls) ? (int)form_of(w, NULL) : (int)F_NONE;
+}
+
+bool sgxemu_usse1_exec(struct sgxemu *e, struct sgxemu_task *t, uint64_t w)
+{
+	return exec(e, t, w);
+}
+
+bool sgxemu_usse1_exec_form(struct sgxemu *e, struct sgxemu_task *t, uint64_t w, int form)
+{
+	return exec_form(e, t, w, (enum form)form);
+}
+
+int sgxemu_usse1_fetch_exec(struct sgxemu *e, struct sgxemu_task *t, uint64_t *budget)
+{
+	uint64_t w;
+
+	if (!fetch(e, t, &w)) {
+		stall(e, t, "instruction fetch fault");
+		return SGXEMU_USSE_FETCH_FAULT;
+	}
+	if (budget)
+		(*budget)--;
+	return exec(e, t, w) ? SGXEMU_USSE_FETCH_RAN : SGXEMU_USSE_FETCH_STOPPED;
+}
+
+bool sgxemu_usse1_stall(struct sgxemu *e, struct sgxemu_task *t, const char *why)
+{
+	return stall(e, t, why);
+}
+
+uint32_t sgxemu_usse1_time_flags(uint64_t w)
+{
+	return time_flags(w);
+}
+
+/* an operand the cache's handlers read (@write false) or write with no failure: the same
+ * banks usse1_read() and usse1_write() always find */
+static bool jit_opnd_ok(const struct usse1_opnd *o, bool write)
+{
+	switch (o->kind) {
+	case USSE1_KIND_R:
+	case USSE1_KIND_O:
+	case USSE1_KIND_PA:
+	case USSE1_KIND_SA:
+	case USSE1_KIND_I:
+		return o->fmt == USSE1_FMT_F32;
+	case USSE1_KIND_IX:
+		return o->fmt == USSE1_FMT_F32 && o->ibank <= USSE1_KIND_SA;
+	case USSE1_KIND_IMM:
+	case USSE1_KIND_C:
+		return !write;
+	}
+	return false;
+}
+
+static const uint8_t jit_bw_ops[] = {
+	[F_AND] = SGXEMU_USSE_BW_AND, [F_OR] = SGXEMU_USSE_BW_OR, [F_XOR] = SGXEMU_USSE_BW_XOR,
+	[F_SHL] = SGXEMU_USSE_BW_SHL, [F_ROL] = SGXEMU_USSE_BW_ROL, [F_SHR] = SGXEMU_USSE_BW_SHR,
+	[F_ASR] = SGXEMU_USSE_BW_ASR,
+};
+
+bool sgxemu_usse1_jit_describe(const struct sgxemu *e, uint64_t w, struct sgxemu_usse1_jit_form *jf)
+{
+	enum form f = (enum form)sgxemu_usse1_form(w);
+	bool ok = false;
+
+	memset(jf, 0, sizeof(*jf));
+	jf->kind = SGXEMU_USSE1_JIT_OTHER;
+	jf->form = (int)f;
+	jf->tflags = time_flags(w);
+	jf->end = USSE1_B(w, USSE1_END_POS);
+	switch (f) {
+	case F_MOV:
+		jf->kind = SGXEMU_USSE1_JIT_MOV;
+		jf->pred = (uint8_t)USSE1_F(w, USSE1_PRED3_LO, USSE1_PRED3_HI);
+		jf->iters = rm_iters(e, w, true);
+		jf->d = usse1_dst(usse1_dst_raw(w), USSE1_MODE_PLAIN);
+		jf->s1 = usse1_src(usse1_src1_raw(w), USSE1_MODE_PLAIN);
+		ok = jit_opnd_ok(&jf->d, true) && jit_opnd_ok(&jf->s1, false);
+		break;
+	case F_AND: case F_OR: case F_XOR: case F_SHL: case F_ROL: case F_SHR: case F_ASR:
+		jf->kind = SGXEMU_USSE1_JIT_BITWISE;
+		jf->pred = (uint8_t)USSE1_F(w, USSE1_PRED3_LO, USSE1_PRED3_HI);
+		jf->op = jit_bw_ops[f];
+		jf->iters = rm_iters(e, w, false);
+		jf->d = usse1_dst(usse1_dst_raw(w), USSE1_MODE_PLAIN);
+		jf->s1 = usse1_src(usse1_src1_raw(w), USSE1_MODE_PLAIN);
+		jf->s2 = usse1_src(usse1_src2_raw(w), USSE1_MODE_PLAIN);
+		jf->s2_imm = bw_imm(w);
+		jf->inv = USSE1_B(w, BW_INV_POS);
+		if (jf->s2_imm)
+			jf->imm = rotl32(bw_imm16(w), USSE1_F(w, BW_ROT_LO, BW_ROT_HI));
+		ok = !USSE1_B(w, BW_PARTIAL_POS) &&
+		     (jf->s2_imm || !USSE1_F(w, BW_ROT_LO, BW_ROT_HI)) &&
+		     jit_opnd_ok(&jf->d, true) && jit_opnd_ok(&jf->s1, false) &&
+		     (jf->s2_imm || jit_opnd_ok(&jf->s2, false));
+		break;
+	case F_LIMM:
+		jf->kind = SGXEMU_USSE1_JIT_LIMM;
+		jf->pred = (uint8_t)USSE1_F(w, LIMM_PRED_LO, LIMM_PRED_HI);
+		jf->d = usse1_dst(usse1_dst_raw(w), USSE1_MODE_PLAIN);
+		jf->imm = limm_value(w);
+		ok = jit_opnd_ok(&jf->d, true);
+		break;
+	case F_BA:
+	case F_BR:
+		jf->kind = f == F_BA ? SGXEMU_USSE1_JIT_BA : SGXEMU_USSE1_JIT_BR;
+		jf->pred = (uint8_t)USSE1_F(w, USSE1_PRED3_LO, USSE1_PRED3_HI);
+		jf->link = USSE1_B(w, FL_LINK_POS);
+		jf->target = f == F_BA ? (int32_t)USSE1_F(w, FL_TARGET_LO, FL_TARGET_HI) :
+					 sext(USSE1_F(w, FL_TARGET_LO, FL_TARGET_HI), FL_TARGET_BITS);
+		jf->end = false;
+		ok = true;
+		break;
+	case F_LAPC:
+		jf->kind = SGXEMU_USSE1_JIT_LAPC;
+		jf->pred = (uint8_t)USSE1_F(w, USSE1_PRED3_LO, USSE1_PRED3_HI);
+		jf->end = false;
+		ok = true;
+		break;
+	case F_NOP:
+	case F_IDF:
+	case F_WDF:
+		/* the special class: no predicate; a nop's [end] is the interpreter's */
+		jf->kind = SGXEMU_USSE1_JIT_NOTHING;
+		ok = f != F_NOP || !jf->end;
+		jf->end = false;
+		break;
+	case F_PHASI:
+		/* the special class: no predicate; [end] is h19 */
+		jf->kind = SGXEMU_USSE1_JIT_PHASI;
+		jf->fa44 = w == PHAS_WORD_RAW_EVENT_START;
+		jf->end = USSE1_B(w, PH_END_POS);
+		jf->target = (int32_t)USSE1_F(w, PHASI_PC_LO, PHASI_PC_HI);
+		ok = true;
+		break;
+	case F_NONE:
+		/* a float word: fmad, fadm and fmsa on f32 operands */
+		ok = sgxemu_usse1_float_describe(e, w, jf) && jit_opnd_ok(&jf->d, true) &&
+		     jit_opnd_ok(&jf->s0, false) && jit_opnd_ok(&jf->s1, false) &&
+		     jit_opnd_ok(&jf->s2, false);
+		break;
+	default:
+		break;
+	}
+	if (jf->pred == USSE1_PRED3_VAL_PN)
+		ok = false;
+	if (!ok)
+		jf->kind = SGXEMU_USSE1_JIT_OTHER;
+	return ok;
+}
+
+bool sgxemu_usse1_reaches_out(uint64_t w)
+{
+	switch (USSE1_F(w, USSE1_CLASS_LO, USSE1_CLASS_HI)) {
+	case USSE1_CLASS_VAL_FDERIV:
+	case USSE1_CLASS_VAL_SMP:
+	case USSE1_CLASS_VAL_LD:
+	case USSE1_CLASS_VAL_ST:
+		return true;
+	case USSE1_CLASS_VAL_SPECIAL:
+		break;
+	default:
+		return false;
+	}
+	switch (form_of(w, NULL)) {
+	case F_BA: case F_BR: case F_LAPC: case F_SETL: case F_SAVL: case F_NOP:
+	case F_SMLSI: case F_SETFC: case F_IDF: case F_WDF: case F_LIMM:
+	/* phas.i keeps its next phase, and the event task's fa44, in its own task */
+	case F_PHASI:
+		return false;
+	default:
+		return true;
+	}
+}
+
+bool sgxemu_usse1_writes_moe(uint64_t w)
+{
+	switch ((enum form)sgxemu_usse1_form(w)) {
+	case F_SMOA: case F_SMR: case F_SMBO: case F_IMO: case F_SMLSI: case F_SMOA_R:
+	case F_SMR_R: case F_SMLSI_R: case F_SMBO_R: case F_OPFD:
+		return true;
+	default:
+		return false;
+	}
 }

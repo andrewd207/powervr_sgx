@@ -25,11 +25,9 @@
 #   debian  a native build on Debian (mesa/debian: CI) for /opt/sgx, for users;
 #           $SGX_MESA_LIBDIR (default lib) is its libdir under /opt/sgx: the
 #           i386 package uses lib/i386-linux-gnu, beside amd64's lib.
-#           $SGX_MESA_MESON_ARGS adds meson setup options (a cross file, werror)
-#           and $SGX_NINJA_ARGS ninja's (-k 0).
-# $SGX_VULKAN_DRIVERS (default none) is -Dvulkan-drivers for the zig builds: "sgx" adds the
-# sgx Vulkan driver (src/sgx/vulkan, libvulkan_sgx.so and its ICD file), which draws on the
-# SGX544 and enumerates no device on the other cores. It is read when a build is first set up.
+	f="'-mcpu=cortex_a8'"
+	case $arch in armhf|armhf-glibc) ;; *) f="'$SC'" ;; esac
+	sed -i.bak "s|^c = \[\(.*\)\]|c = [\1, $f]|; s|^cpp = \[\(.*\)\]|cpp = [\1, $f]|" "$O/cross.ini"
 # Installs into $SGX_MESA_BUILD/<arch>/install (lib/libEGL.so.1,
 # lib/libGLESv2.so.2, lib/libgallium-<ver>.so, ...), and copies the winsys
 # tests (sgx_frame_test, sgx_hwt) next to it.
@@ -45,6 +43,7 @@ TREE=$B/mesa-$MESA_VERSION
 TARBALL=$B/mesa-$MESA_VERSION.tar.xz
 FALLBACK=$B/mesa-$MESA_VERSION-gitlab.tar.gz
 ARCHES=${*:-x86_64 i386}
+SC=-fstack-clash-protection
 
 fetch() {
 	curl -fL --retry 5 --retry-all-errors --retry-delay 15 --connect-timeout 30 \
@@ -116,6 +115,7 @@ for arch in $ARCHES; do
 				-Dgallium-drivers=sgx -Dvulkan-drivers= -Dopengl=true \
 				-Dgles1=enabled -Dgles2=enabled -Degl=enabled -Dgbm=enabled -Dllvm=disabled \
 				-Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled \
+				-Dc_args="$SC ${SGX_MESA_C_ARGS:-}" -Dcpp_args="$SC ${SGX_MESA_CPP_ARGS:-}" \
 				-Dc_link_args="-Wl,-rpath,/opt/sgx/$L" -Dcpp_link_args="-Wl,-rpath,/opt/sgx/$L" \
 				${SGX_MESA_MESON_ARGS:-}
 		ninja -C "$O/build" ${SGX_NINJA_ARGS:-} all src/gallium/winsys/sgx/drm/sgx_frame_test src/gallium/winsys/sgx/drm/sgx_hwt
@@ -129,8 +129,8 @@ for arch in $ARCHES; do
 	mkdir -p "$O"
 	sed -e "s|@ZIGCC@|$HERE/cross/zigcc|" -e "s|@TARGET@|$target|" -e "s|@FAMILY@|$family|" \
 		-e "s|@CPU@|$cpu|" "$HERE/cross/cross.ini.in" > "$O/cross.ini"
-	[ "$arch" = armhf ] &&
-		sed -i.bak "s|^c = \[\(.*\)\]|c = [\1, '-mcpu=cortex_a8']|; s|^cpp = \[\(.*\)\]|cpp = [\1, '-mcpu=cortex_a8']|" "$O/cross.ini"
+	f="'-mcpu=cortex_a8'"; [ "$arch" = armhf ] || f="'$SC'"
+	sed -i.bak "s|^c = \[\(.*\)\]|c = [\1, $f]|; s|^cpp = \[\(.*\)\]|cpp = [\1, $f]|" "$O/cross.ini"
 	api="-Dopengl=false -Dglvnd=disabled"
 	if [ "$arch" = x86_64-gl ]; then
 		# a plain sysroot (usr/lib/pkgconfig) or a Debian one (multiarch)

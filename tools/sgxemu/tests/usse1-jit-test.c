@@ -179,6 +179,9 @@ int main(int argc, char **argv)
 	}
 	for (unsigned int k = 1; k < JT_KINDS; k++)
 		printf("  %s: %lu words\n", kind_names[k], by_kind[k]);
+	/* SGXEMU_JIT=2 (x86-64): each private one also as host instructions, and its MOE guard */
+	printf("  as host instructions: %llu runs, each with its MOE guard turned back once\n",
+	       (unsigned long long)sgxemu_jit_selftest_native_words());
 	printf("%lu words, %lu with the cache's own handler; %lu checks, %lu failed\n", words,
 	       handled, handled, differs);
 	return differs ? 1 : 0;
